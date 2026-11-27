@@ -192,13 +192,19 @@ static void clockPathJson()
   path.set_capture_clock_transition(TransType::kRise);
   path.set_analysis_type(AnalysisType::kMax);
   path.set_check_type(TimingCheckType::kSetup);
-  path.set_slack(-0.1);
+  path.set_slack(-0.0);
+  auto& point = path.get_point_list().emplace_back();
+  point.set_arc_delay(-0.0);
+  point.set_arrival(-0.0);
   PathGroup group;
   group.setName("clk");
   group.endpointPaths()["ff:D"].push_back(path);
   db.pathGroups().push_back(std::move(group));
 
+  // Force display publication to fail after the timing JSON stream has opened.
+  std::filesystem::create_directory(directory / "timing_paths.gdisplay");
   TimingJsonWriter(db, config).write();
+  require(!std::filesystem::exists(directory / "timing_paths.gdisplay.tmp"), "failed timing display left a temporary file");
   std::ifstream input(directory / "timing_paths.json");
   std::string json((std::istreambuf_iterator<char>(input)), {});
   require(json.find("\"launch_clock_source_pin\":\"clk\"") != std::string::npos && json.find("\"launch_clock_endpoint_pin\":\"ff:CK\"") != std::string::npos
@@ -207,6 +213,9 @@ static void clockPathJson()
           "timing JSON did not export physical clock endpoints");
   const auto document = nlohmann::json::parse(json);
   const auto& json_path = document.at("paths").at(0);
+  for (double zero : {json_path.at("slack_ns").get<double>(), json_path.at("stages")[0].at("incremental_delay_ns").get<double>(),
+                      json_path.at("stages")[0].at("arrival_ns").get<double>()})
+    require(zero == 0.0 && !std::signbit(zero), "timing JSON retained negative zero");
   require(json_path.at("launch_clock_path").at(0).at("kind") == "point" && json_path.at("launch_clock_path").at(0).at("pin") == "clk"
               && json_path.at("capture_clock_path").at(0).at("pin") == "clk" && json.find("\"pin\":\"buf:A\"") != std::string::npos
               && json.find("\"pin\":\"buf:Y\"") != std::string::npos,

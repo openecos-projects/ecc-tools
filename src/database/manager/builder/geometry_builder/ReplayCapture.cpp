@@ -1,12 +1,13 @@
 #include "ReplayCapture.h"
-#include "ReplayRoutingDelta.h"
 
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 
@@ -14,6 +15,7 @@
 #include "GeometryStore.h"
 #include "IdbDesign.h"
 #include "IdbLayout.h"
+#include "ReplayRoutingDelta.h"
 
 namespace ecc::replay {
 using Json = nlohmann::json;
@@ -28,8 +30,8 @@ void failure(const char* message) noexcept
 {
   try {
     std::cerr << "Replay capture failed: " << message << '\n';
-    if (enabled())
-      std::ofstream(std::filesystem::path(std::getenv("ECC_REPLAY_CAPTURE_DIR")) / "error.json") << "{\"error\":\"native capture failed\"}";
+    if (const char* dir_env = std::getenv("ECC_REPLAY_CAPTURE_DIR"); dir_env && *dir_env)
+      std::ofstream(std::filesystem::path(dir_env) / "error.json") << "{\"error\":\"native capture failed\"}";
   } catch (...) {
   }
 }
@@ -38,17 +40,21 @@ Json instance(idb::IdbInstance& inst)
 {
   auto* b = inst.get_bounding_box();
   Json pins = Json::object();
-  for (auto* pin : inst.get_pin_list()->get_pin_list()) {
-    auto* coordinate = pin->get_average_coordinate();
-    pins[pin->get_pin_name()] = {{"net", pin->get_net_name()}, {"position", {coordinate->get_x(), coordinate->get_y()}}};
-  }
-  return {{"kind", inst.get_cell_master()->is_block() ? "macro" : "instance"},
+  auto* master = inst.get_cell_master();
+  if (inst.get_pin_list())
+    for (auto* pin : inst.get_pin_list()->get_pin_list()) {
+      if (!pin || !pin->get_average_coordinate())
+        continue;
+      auto* coordinate = pin->get_average_coordinate();
+      pins[pin->get_pin_name()] = {{"net", pin->get_net_name()}, {"position", {coordinate->get_x(), coordinate->get_y()}}};
+    }
+  return {{"kind", master && master->is_block() ? "macro" : "instance"},
           {"name", inst.get_name()},
-          {"master", inst.get_cell_master()->get_name()},
-          {"bbox", {b->get_low_x(), b->get_low_y(), b->get_high_x(), b->get_high_y()}},
+          {"master", master ? master->get_name() : ""},
+          {"bbox", b ? Json{b->get_low_x(), b->get_low_y(), b->get_high_x(), b->get_high_y()} : Json{0, 0, 0, 0}},
           {"orient", static_cast<int>(inst.get_orient())},
           {"fixed", inst.is_fixed()},
-          {"placed", inst.is_placed() || inst.is_fixed()},
+          {"placed", inst.is_placed() || inst.is_fixed() || inst.is_cover()},
           {"pins", pins}};
 }
 
@@ -63,8 +69,10 @@ Json geometry(idb::IdbDesign& design, idb::IdbLayout& layout)
         = std::string(reinterpret_cast<const char*>(store.name_payloads().data() + name.name_offset), name.name_size);
   }
   std::map<unsigned, std::string> layers;
-  for (auto* layer : layout.get_layers()->get_layers())
-    layers[layer->get_id()] = layer->get_name();
+  if (layout.get_layers())
+    for (auto* layer : layout.get_layers()->get_layers())
+      if (layer)
+        layers[layer->get_id()] = layer->get_name();
   Json objects = Json::object();
   std::map<std::string, size_t> duplicates;
   for (const auto& shape : store.records()) {
@@ -109,51 +117,75 @@ Json geometry(idb::IdbDesign& design, idb::IdbLayout& layout)
       key = "halo:" + name;
     objects[key] = std::move(object);
   }
-  for (auto* inst : design.get_instance_list()->get_instance_list())
-    objects["inst:" + inst->get_name()] = instance(*inst);
+  if (design.get_instance_list())
+    for (auto* inst : design.get_instance_list()->get_instance_list())
+      if (inst)
+        objects["inst:" + inst->get_name()] = instance(*inst);
   return objects;
 }
 
 void sample(const std::string& phase, const std::string& subflow, Json objects, const std::string& scope, const std::string& domain,
             Json metrics) noexcept
 {
-  if (!enabled())
-    return;
-  static std::mutex mutex;
-  static std::string previous;
-  static RoutingDelta routing_delta;
-  static uint64_t sequence = 0;
-  static std::chrono::steady_clock::time_point started;
-  static int64_t offset = 0;
-  static std::string producer;
-  std::lock_guard lock(mutex);
-  const std::string directory = std::getenv("ECC_REPLAY_CAPTURE_DIR");
   try {
+    const char* dir_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+    if (!dir_env || !*dir_env)
+      return;
+    static std::mutex mutex;
+    static std::string previous, producer;
+    static RoutingDelta routing_delta;
+    static uint64_t sequence = 0;
+    static std::chrono::steady_clock::time_point started;
+    static int64_t offset = 0;
+    std::lock_guard lock(mutex);
+    std::string directory(dir_env);
+    std::filesystem::create_directories(directory);
     if (directory != previous) {
-      previous = directory;
-      routing_delta.reset();
+      int64_t new_offset = 0;
+      if (const char* anchor = std::getenv("ECC_REPLAY_OFFSET_NS"); anchor && *anchor) {
+        const char* end = anchor + std::strlen(anchor);
+        auto result = std::from_chars(anchor, end, new_offset);
+        if (result.ec != std::errc{} || result.ptr != end) {
+          std::cerr << "Invalid replay offset, using zero\n";
+          new_offset = 0;
+        }
+      }
+      auto now = std::chrono::steady_clock::now();
+      auto new_producer = "ecc-tools-" + std::to_string(now.time_since_epoch().count());
+      previous.swap(directory);
+      producer.swap(new_producer);
+      offset = new_offset;
       sequence = 0;
-      started = std::chrono::steady_clock::now();
-      const char* anchor = std::getenv("ECC_REPLAY_OFFSET_NS");
-      offset = anchor ? std::stoll(anchor) : 0;
-      producer = "ecc-tools-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      started = now;
+      routing_delta.reset();
     }
-    const auto elapsed = offset + std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+    const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+    const auto limit = std::numeric_limits<int64_t>::max();
+    const auto elapsed = offset > limit - duration ? limit : offset + duration;
     Json frame = {{"sequence", sequence},         {"producer", producer},   {"elapsed_ns", elapsed}, {"phase", phase},
                   {"subflow", subflow},           {"state_domain", domain}, {"scope", scope},        {"objects", std::move(objects)},
                   {"metrics", std::move(metrics)}};
-    routing_delta.compact(frame);
-    auto path = std::filesystem::path(directory) / (producer + "-" + std::to_string(sequence++) + ".json");
+    auto next = routing_delta.prepare(frame);
+    auto path = std::filesystem::path(previous) / (producer + "-" + std::to_string(sequence) + ".json");
     auto temp = path;
     temp += ".tmp";
-    std::ofstream stream(temp);
-    stream.exceptions(std::ios::failbit | std::ios::badbit);
-    stream << frame.dump();
-    stream.close();
-    std::filesystem::rename(temp, path);
-  } catch (const std::exception& error) {
-    std::cerr << "Replay capture failed: " << error.what() << '\n';
-    std::ofstream(std::filesystem::path(directory) / "error.json") << "{\"error\":\"native capture failed\"}";
+    try {
+      std::ofstream stream(temp);
+      stream.exceptions(std::ios::failbit | std::ios::badbit);
+      stream << frame.dump();
+      stream.close();
+      std::filesystem::rename(temp, path);
+    } catch (...) {
+      std::error_code ec;
+      std::filesystem::remove(temp, ec);
+      throw;
+    }
+    routing_delta.commit(next);
+    ++sequence;
+  } catch (const std::exception& e) {
+    failure(e.what());
+  } catch (...) {
+    failure("unknown replay capture error");
   }
 }
 
@@ -164,8 +196,9 @@ void database(idb::IdbDesign& design, idb::IdbLayout& layout, const std::string&
   try {
     ecc::replay::sample(phase, subflow, geometry(design, layout), "full", "native_committed");
   } catch (const std::exception& error) {
-    std::cerr << "Replay database failed: " << error.what() << '\n';
-    std::ofstream(std::filesystem::path(std::getenv("ECC_REPLAY_CAPTURE_DIR")) / "error.json") << "{\"error\":\"database capture failed\"}";
+    failure(error.what());
+  } catch (...) {
+    failure("unknown database capture error");
   }
 }
 }  // namespace ecc::replay

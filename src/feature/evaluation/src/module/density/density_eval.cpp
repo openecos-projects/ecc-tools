@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -20,6 +21,22 @@
 #include "map_layout_writer.h"
 
 namespace ieval {
+
+namespace {
+template <typename ValueAt>
+void writeDensityDisplay(const std::string& path, int32_t rows, int32_t cols, ValueAt value_at)
+try {
+  std::vector<std::vector<double>> values(rows, std::vector<double>(cols));
+  for (int32_t row = 0; row < rows; ++row)
+    for (int32_t col = 0; col < cols; ++col)
+      values[row][col] = value_at(row, col);
+  writeMapDisplay(path, values, true);
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "Density display export failed: %s\n", e.what());
+} catch (...) {
+  std::fputs("Density display export failed\n", stderr);
+}
+}  // namespace
 
 using namespace std;
 
@@ -172,8 +189,9 @@ std::string DensityEval::evalDensity(DensityCells cells, DensityRegion region, i
   }
 
   csv_file.close();
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy);
-  writeMapDisplay(output_path, density_grid, true);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy)) {
+    writeMapDisplay(output_path, density_grid, true);
+  }
 
   return getAbsoluteFilePath(output_path);
 }
@@ -268,8 +286,9 @@ std::string DensityEval::evalPinDensity(DensityPins pins, DensityRegion region, 
   }
 
   csv_file.close();
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy);
-  writeMapDisplay(output_path, density_grid, true);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy)) {
+    writeMapDisplay(output_path, density_grid, true);
+  }
 
   return getAbsoluteFilePath(output_path);
 }
@@ -370,11 +389,9 @@ std::string DensityEval::evalNetDensity(DensityNets nets, DensityRegion region, 
     }
     csv_file.close();
   }
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy);
-  std::vector<std::vector<double>> display_values;
-  for (const auto& row : net_count)
-    display_values.emplace_back(row.begin(), row.end());
-  writeMapDisplay(output_path, display_values, true);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy)) {
+    writeDensityDisplay(output_path, grid_rows, grid_cols, [&](int32_t row, int32_t col) { return net_count[row][col]; });
+  }
 
   return getAbsoluteFilePath(output_path);
 }
@@ -473,12 +490,10 @@ std::string DensityEval::evalMargin(DensityCells cells, DensityRegion die, Densi
   }
 
   csv_file.close();
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, die.lx, die.ly, die.ux, die.uy);
-  std::vector<std::vector<double>> display_values(grid_rows, std::vector<double>(grid_cols));
-  for (int32_t row = 0; row < grid_rows; ++row)
-    for (int32_t col = 0; col < grid_cols; ++col)
-      display_values[row][col] = margin_grid[row * grid_cols + col].margin;
-  writeMapDisplay(output_path, display_values, true);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, die.lx, die.ly, die.ux, die.uy)) {
+    writeDensityDisplay(output_path, grid_rows, grid_cols,
+                        [&](int32_t row, int32_t col) { return margin_grid[row * grid_cols + col].margin; });
+  }
 
   return getAbsoluteFilePath(output_path);
 }

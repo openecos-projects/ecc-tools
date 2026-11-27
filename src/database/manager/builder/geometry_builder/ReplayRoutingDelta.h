@@ -9,16 +9,15 @@ class RoutingDelta
 {
  public:
   void reset() { _previous = nullptr; }
-  void compact(nlohmann::json& frame)
+  void commit(nlohmann::json& next) noexcept { _previous.swap(next); }
+  nlohmann::json prepare(nlohmann::json& frame) const
   {
     if (frame.at("scope") != "routing") {
-      reset();
-      return;
+      return nullptr;
     }
     auto& current = frame.at("objects");
     if (_previous.is_null()) {
-      _previous = current;
-      return;
+      return current;
     }
     auto changed = nlohmann::json::object();
     auto removed = nlohmann::json::array();
@@ -30,10 +29,11 @@ class RoutingDelta
     for (auto it = _previous.begin(); it != _previous.end(); ++it)
       if (!current.contains(it.key()))
         removed.push_back(it.key());
-    _previous.swap(current);
+    auto next = std::move(current);
     current = std::move(changed);
     frame["remove"] = std::move(removed);
     frame["scope"] = "patch";
+    return next;
   }
 
  private:

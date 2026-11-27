@@ -1,11 +1,10 @@
 #pragma once
 
-#include <string>
+#include <string_view>
 
 namespace ifp {
 // No model traversal or allocation when capture is disabled.
 void beginReplayCapture();
-void captureReplay(const std::string& phase, const std::string& subflow,
-                   const std::string& domain = "algorithm_state");
+void captureReplay(std::string_view phase, std::string_view subflow, std::string_view domain = "algorithm_state");
 void endReplayCapture();
 }  // namespace ifp

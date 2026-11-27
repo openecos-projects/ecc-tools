@@ -855,6 +855,12 @@ bool checkEMStatesAndReports(const std::filesystem::path& directory)
   db.get_power_graph_map()["VSS"].get_node_list()[0].set_voltage(std::numeric_limits<double>::infinity());
   EMIREA.analyze();
   ok = ok && edges[0].get_em_evaluation().status == Status::kNonFiniteInput;
+  db.get_power_graph_map().try_emplace("EMPTY");
+  iemir::EMIRReporter::initInst();
+  EMIRER.report();
+  iemir::EMIRReporter::destroyInst();
+  ok = ok && checkReport((directory / "ir_drop.json").string(), "\"value\":null") && checkReport((directory / "em-0.gdisplay").string(), "\"network\":\"VSS\"")
+       && checkReport((directory / "ir-0-nodes.gdisplay").string(), "\"network\":\"VSS\"") && !std::filesystem::exists(directory / "em-1.gdisplay");
   iemir::EMAnalyzer::destroyInst();
   db.get_power_graph_map().clear();
   db.get_em_tech().clear();

@@ -3,16 +3,42 @@
 
 #include "DataManager.hpp"
 #include "GeometryDisplayWriter.h"
+#include "Logger.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <memory>
+#include <vector>
 
 namespace ipw {
 
 void PowerReporter::outputInstancePowerGeometry()
 {
   const auto& config = PWDM.getConfig();
-  const std::filesystem::path destination(config.replay_geometry_directory);
-  const auto staging = destination.parent_path() / "power.tmp";
+  auto destination = std::filesystem::path(config.replay_geometry_directory).lexically_normal();
+  if (!destination.has_filename())
+    destination = destination.parent_path();
+  if (!destination.has_filename() || destination.filename() == "." || destination.filename() == "..")
+    throw std::runtime_error("Expected a power geometry directory name");
+  const auto staging = destination.parent_path() / (destination.filename().string() + ".tmp");
+  if (!staging.parent_path().empty())
+    std::filesystem::create_directories(staging.parent_path());
   std::filesystem::remove_all(staging);
+  struct Cleanup
+  {
+    const std::filesystem::path& path;
+    bool active = true;
+    ~Cleanup()
+    {
+      if (active) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+      }
+    }
+  } cleanup{staging};
   std::filesystem::create_directories(staging / "power_map");
 
   auto open = [&](const std::filesystem::path& name) {
@@ -38,6 +64,41 @@ void PowerReporter::outputInstancePowerGeometry()
   auto& peak = database.get_peak_power_summary();
   const bool is_peak = peak.get_is_enabled();
   size_t reported = 0, matched = 0;
+  struct Row
+  {
+    std::string name;
+    std::array<int32_t, 4> bounds;
+    std::array<double, 4> values;
+  };
+  std::vector<Row> matched_rows;
+  for (auto& [name, instance] : database.get_instance_map()) {
+    PowerValue* value;
+    if (is_peak) {
+      auto* p = peak.findInstancePeakValue(instance.get_instance_id());
+      if (!p)
+        continue;
+      value = &p->get_power_value();
+    } else {
+      value = &powers.at(instance.get_instance_id()).get_power_value();
+    }
+    ++reported;
+    const auto bounds = config.replay_instance_bounds.find(name);
+    if (bounds == config.replay_instance_bounds.end())
+      continue;
+    const auto& b = bounds->second;
+    const double raw_internal = value->get_internal_power();
+    const double internal = std::isfinite(raw_internal) ? std::max(0.0, raw_internal) : raw_internal;
+    const std::array<double, 4> values
+        = {internal,
+           value->get_switching_power(),
+           value->get_leakage_power(),
+           internal + value->get_switching_power() + value->get_leakage_power()};
+    if (std::any_of(values.begin(), values.end(), [](double v) { return !std::isfinite(v) || v < 0.0; })) {
+      PWLOG.warn(Loc::current(), "Skipping invalid power for instance ", name);
+      continue;
+    }
+    matched_rows.push_back({name, b, values});
+  }
   Writer names(
       std::filesystem::path(config.pr_temp_directory_path) / "power-instances.gdisplay",
       {{"kind", "power_instances"}, {"key", "power:instances"}, {"label", "Power instances"}},
@@ -55,39 +116,18 @@ void PowerReporter::outputInstancePowerGeometry()
             {"unit", "W"},
             {"coordinate_unit", "dbu"},
             {"component", components[i]},
-            {"rows", config.replay_instance_bounds.size()},
+            {"rows", matched_rows.size()},
             {"columns", 1},
             {"basis", is_peak ? "per_instance_peak" : "average"}},
         Writer::Encoding::kCells
     );
   }
-  for (auto& [name, instance] : database.get_instance_map()) {
-    auto& normal = powers.at(instance.get_instance_id());
-    auto* value = &normal.get_power_value();
-    if (is_peak) {
-      auto* p = peak.findInstancePeakValue(instance.get_instance_id());
-      if (!p)
-        continue;
-      value = &p->get_power_value();
-    }
-    ++reported;
-    const auto bounds = config.replay_instance_bounds.find(name);
-    if (bounds == config.replay_instance_bounds.end())
-      continue;
-    const auto& b = bounds->second;
-    const double internal = std::max(0.0, value->get_internal_power());
-    const std::array<double, 4> values
-        = {internal,
-           value->get_switching_power(),
-           value->get_leakage_power(),
-           internal + value->get_switching_power() + value->get_leakage_power()};
+  for (const auto& [name, b, values] : matched_rows) {
     names.record(name);
     geometry << name;
     for (auto coordinate : b)
       geometry << '\t' << coordinate;
     for (size_t i = 0; i < components.size(); ++i) {
-      if (!std::isfinite(values[i]) || values[i] < 0.0)
-        throw std::runtime_error("Invalid instance power value");
       geometry << '\t' << values[i];
       maps[i] << values[i] << '\n';
       binary[i]->cell(matched, 0, b, values[i]);
@@ -109,8 +149,16 @@ void PowerReporter::outputInstancePowerGeometry()
                                            ? "per_instance_peak" : "average"}}).dump(2);
   metadata.close();
   // Readers only see the directory after all files have been closed successfully.
-  std::filesystem::remove_all(destination);
+  if (std::filesystem::exists(destination)) {
+    for (const auto& entry : std::filesystem::directory_iterator(destination)) {
+      const auto filename = entry.path().filename();
+      if (filename != "metadata.json" && filename != "instance_power_geometry.tsv" && filename != "power_map")
+        throw std::runtime_error("Power geometry destination contains unrelated files");
+    }
+    std::filesystem::remove_all(destination);
+  }
   std::filesystem::rename(staging, destination);
+  cleanup.active = false;
 }
 
 }  // namespace ipw

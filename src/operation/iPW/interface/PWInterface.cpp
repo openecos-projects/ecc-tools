@@ -257,6 +257,7 @@ void PWInterface::input(std::map<std::string, std::any>& config_map)
 
 void PWInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 {
+  PWDM.getConfig().replay_instance_bounds.clear();
   /////////////////////////////////////////////
   PWDM.getConfig().temp_directory_path
       = PWUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./pw_temp_directory");

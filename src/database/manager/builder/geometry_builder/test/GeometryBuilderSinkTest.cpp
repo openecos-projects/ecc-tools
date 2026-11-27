@@ -4025,10 +4025,30 @@ void test_geometry_snapshot_apply_edit_on_reloaded_store_is_incremental_without_
   std::filesystem::remove_all(output_dir);
 }
 
+void test_snapshot_display_failure_preserves_manifest()
+{
+  const auto directory = std::filesystem::temp_directory_path() / "geometry_oversized_net_test";
+  std::filesystem::remove_all(directory);
+  GeometryStore store;
+  GeometrySnapshotWriter writer;
+  SnapshotWriteOptions options{directory};
+  const auto first = writer.write(store, options);
+  assert(first.ok);
+  const auto previous_nets = manifest_value(first.manifest_path, "nets");
+  options.nets.push_back({std::string(64 * 1024 * 1024, 'n'), "signal"});
+  const auto failed = writer.write(store, options);
+  assert(!failed.ok);
+  assert(manifest_value(first.manifest_path, "nets") == previous_nets);
+  const auto display = directory / "epochs" / std::to_string(failed.epoch) / "geometry.nets.gdisplay";
+  assert(!std::filesystem::exists(display) && !std::filesystem::exists(display.string() + ".tmp"));
+  std::filesystem::remove_all(directory);
+}
+
 }  // namespace
 
 int main()
 {
+  test_snapshot_display_failure_preserves_manifest();
   test_geometry_edit_json_parses_resize_rect_op();
   test_geometry_snapshot_workflow_skips_rebuild_for_restored_apply_edit_snapshot();
   test_geometry_edit_applier_moves_instance_bbox_back_to_idb();

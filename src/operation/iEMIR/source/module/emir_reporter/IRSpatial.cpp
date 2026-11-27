@@ -1,9 +1,11 @@
 // Full precision solved IR samples for both the standalone viewer and Replay.
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <unordered_map>
 
 #include "DataManager.hpp"
 #include "EMIRReporter.hpp"
@@ -19,9 +21,19 @@ void EMIRReporter::outputIRSpatial()
   // Retain the public text export for scripts and inspection, but stream nodes
   // so compatibility output does not create a second in-memory result tree.
   const auto text_path = directory / "ir_drop.json";
+  const std::filesystem::path temporary = text_path.string() + ".tmp";
+  struct Cleanup
+  {
+    const std::filesystem::path& path;
+    ~Cleanup()
+    {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } cleanup{temporary};
   std::ofstream text;
   text.exceptions(std::ios::failbit | std::ios::badbit);
-  text.open(text_path.string() + ".tmp");
+  text.open(temporary);
   text << "{\"schema\":\"ecos.emir.ir.v1\",\"coordinate_unit\":\"dbu\",\"dbu_per_micron\":" << EMIRDM.getDatabase().get_micron_dbu() << ",\"views\":[";
   uint32_t network = 0;
   for (auto& [net, graph] : EMIRDM.getDatabase().get_power_graph_map()) {
@@ -34,7 +46,9 @@ void EMIRReporter::outputIRSpatial()
       ly = std::min(ly, int64_t(node.get_y()));
       hx = std::max(hx, int64_t(node.get_x()));
       hy = std::max(hy, int64_t(node.get_y()));
-      maximum = std::max(maximum, getIRSeverity(graph, node));
+      const double severity = getIRSeverity(graph, node);
+      if (std::isfinite(severity))
+        maximum = std::max(maximum, severity);
     }
     if (hx == INT32_MAX || hy == INT32_MAX)
       throw std::runtime_error("IR spatial bounds overflow");
@@ -69,27 +83,44 @@ void EMIRReporter::outputIRSpatial()
     raw_meta["key"] = prefix + ":nodes";
     Writer raw(directory / (prefix + "-nodes.gdisplay"), raw_meta, Writer::Encoding::kRecords);
     std::map<std::string, std::map<uint64_t, double>> grids;
+    std::unordered_map<int, std::string> layer_names;
+    auto& nets = EMIRDM.getDatabase().get_power_net_map();
+    if (auto it = nets.find(graph.get_net_name()); it != nets.end()) {
+      auto remember = [&](int idx, const std::string& name) {
+        if (!name.empty())
+          layer_names.try_emplace(idx, name);
+      };
+      for (auto& wire : it->second.get_wire_segment_list())
+        remember(wire.get_layer_idx(), wire.get_layer_name());
+      for (auto& via : it->second.get_via_list()) {
+        remember(via.get_bottom_layer_idx(), via.get_bottom_layer_name());
+        remember(via.get_top_layer_idx(), via.get_top_layer_name());
+      }
+    }
     double ideal = graph.get_source_voltage();
     if (graph.get_net_type() == PowerNetType::kPower && ideal <= EMIR_ERROR)
       ideal = getSupplyVoltage(graph);
     for (auto& node : graph.get_node_list()) {
       const double value = getIRSeverity(graph, node);
-      const auto layer = getLayerName(graph, node.get_layer_idx());
+      const auto it = layer_names.find(node.get_layer_idx());
+      const auto layer = it == layer_names.end() ? "LAYER" + std::to_string(node.get_layer_idx()) : it->second;
       if (!first_node)
         text << ',';
       first_node = false;
       text << Json({{"label", net + ":" + std::to_string(node.get_node_id())},
-                    {"value", value},
+                    {"value", std::isfinite(value) ? Json(value) : Json(nullptr)},
                     {"bboxes", {{node.get_x(), node.get_y(), node.get_x(), node.get_y()}}},
                     {"details", {{"voltage_v", node.get_voltage()}, {"ideal_voltage_v", ideal}, {"source", node.get_is_source()}, {"layer", layer}}}})
                   .dump();
       raw.record({{"x", node.get_x()},
                   {"y", node.get_y()},
                   {"layer", layer},
-                  {"value", value},
+                  {"value", std::isfinite(value) ? Json(value) : Json(nullptr)},
                   {"voltage_v", node.get_voltage()},
                   {"ideal_voltage_v", ideal},
                   {"source", node.get_is_source()}});
+      if (!std::isfinite(value))
+        continue;
       const uint32_t col = ((int64_t(node.get_x()) - lx + 1) * cols - 1) / width;
       const uint32_t row = rows - 1 - ((int64_t(node.get_y()) - ly + 1) * rows - 1) / height;
       const uint64_t cell = uint64_t(row) * cols + col;
@@ -119,6 +150,6 @@ void EMIRReporter::outputIRSpatial()
   }
   text << "]}";
   text.close();
-  std::filesystem::rename(text_path.string() + ".tmp", text_path);
+  std::filesystem::rename(temporary, text_path);
 }
 }  // namespace iemir

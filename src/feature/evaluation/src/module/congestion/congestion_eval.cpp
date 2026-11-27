@@ -350,8 +350,9 @@ string CongestionEval::evalRUDY(CongestionNets nets, CongestionRegion region, in
   }
 
   csv_file.close();
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy);
-  writeMapDisplay(output_path, density_grid, true);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy)) {
+    writeMapDisplay(output_path, density_grid, true);
+  }
 
   return getAbsoluteFilePath(output_path);
 }
@@ -472,8 +473,9 @@ string CongestionEval::evalLUTRUDY(CongestionNets nets, CongestionRegion region,
   }
 
   csv_file.close();
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy);
-  writeMapDisplay(output_path, density_grid, true);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy)) {
+    writeMapDisplay(output_path, density_grid, true);
+  }
 
   return getAbsoluteFilePath(output_path);
 }

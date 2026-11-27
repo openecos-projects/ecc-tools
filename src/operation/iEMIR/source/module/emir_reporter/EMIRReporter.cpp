@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "EMIRReporter.hpp"
 
+#include <cstdio>
+
 #include "DataManager.hpp"
 #include "InstancePower.hpp"
 #include "Logger.hpp"
@@ -126,10 +128,17 @@ void EMIRReporter::report()
   buildViaGeometryIndex();
   ERModel er_model = initERModel();
   outputIRReport(er_model);
-  outputIRSpatial();
   outputEMReport(er_model);
   outputResNetworkReport();
-  outputReplayAnalysis();
+  for (auto export_display : {&EMIRReporter::outputIRSpatial, &EMIRReporter::outputReplayAnalysis}) {
+    try {
+      (this->*export_display)();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "Warning: display export failed: %s\n", e.what());
+    } catch (...) {
+      std::fputs("Warning: Display export failed\n", stderr);
+    }
+  }
   _via_geometry_index.clear();
 
   EMIRLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());

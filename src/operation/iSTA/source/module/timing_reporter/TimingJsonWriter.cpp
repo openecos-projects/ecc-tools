@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -93,11 +94,25 @@ void TimingJsonWriter::write()
   const std::string corner = _config.timing_corner.empty() ? "unknown" : _config.timing_corner;
 
   json_file << "{\n  \"schema_version\": 1,\n  \"corner\": \"" << escapeJsonString(corner) << "\",\n  \"path_limit\": " << path_limit << ",\n  \"paths\": [";
-  auto binary_path = std::filesystem::path(getTimingPathsJsonFilePath());
-  binary_path.replace_extension(".gdisplay");
-  ecc::geometry::GeometryDisplayWriter binary(
-      binary_path, {{"kind", "timing"}, {"key", "timing:" + corner}, {"label", corner + " timing paths"}, {"corner", corner}, {"unit", "ns"}},
-      ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
+  std::optional<ecc::geometry::GeometryDisplayWriter> binary;
+  auto write_display = [&](auto&& operation) {
+    try {
+      operation();
+    } catch (const std::exception& e) {
+      binary.reset();
+      std::fprintf(stderr, "Warning: display export failed: %s\n", e.what());
+    } catch (...) {
+      binary.reset();
+      std::fputs("Warning: Display export failed\n", stderr);
+    }
+  };
+  write_display([&] {
+    auto binary_path = std::filesystem::path(getTimingPathsJsonFilePath());
+    binary_path.replace_extension(".gdisplay");
+    binary.emplace(binary_path,
+                   nlohmann::json{{"kind", "timing"}, {"key", "timing:" + corner}, {"label", corner + " timing paths"}, {"corner", corner}, {"unit", "ns"}},
+                   ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
+  });
   bool first_path = true;
   for (DelayType delay_type : {DelayType::kMax, DelayType::kMin}) {
     std::vector<std::pair<std::string, TimingPath*>> timing_paths;
@@ -119,7 +134,8 @@ void TimingJsonWriter::write()
       }
       std::string group_name = path_group_name;
       auto value = timingPathValue(*timing_path, group_name, delay_type);
-      binary.record(value);
+      if (binary)
+        write_display([&] { binary->record(value); });
       json_file << value.dump();
       first_path = false;
       output_count++;
@@ -127,7 +143,8 @@ void TimingJsonWriter::write()
   }
   json_file << "]\n}\n";
   STAUTIL.finishOutputFile(json_file);
-  binary.finish();
+  if (binary)
+    write_display([&] { binary->finish(); });
 }
 
 std::string TimingJsonWriter::getTimingPathsJsonFilePath()
@@ -146,7 +163,8 @@ nlohmann::json TimingJsonWriter::timingPathValue(TimingPath& timing_path, std::s
                           {"launch_clock", clock_name},
                           {"capture_clock", timing_path.get_capture_clock_name()},
                           {"check_type", GetTimingCheckTypeName()(timing_path.get_check_type())}};
-  auto number = [&](const char* key, double x) { value[key] = std::isfinite(x) ? nlohmann::json(x) : nlohmann::json(nullptr); };
+  auto norm = [](double x) { return x == 0.0 ? 0.0 : x; };
+  auto number = [&](const char* key, double x) { value[key] = std::isfinite(x) ? nlohmann::json(norm(x)) : nlohmann::json(nullptr); };
   number("slack_ns", timing_path.get_slack());
   number("arrival_ns", timing_path.get_path_delay());
   number("required_ns", timing_path.get_required_time());
@@ -184,8 +202,8 @@ nlohmann::json TimingJsonWriter::timingPathValue(TimingPath& timing_path, std::s
                             {"instance", point.get_instance_name()},
                             {"cell", point.get_cell_name()},
                             {"transition", GetTransTypeName()(point.get_trans_type())}};
-    stage["incremental_delay_ns"] = std::isfinite(point.get_arc_delay()) ? nlohmann::json(point.get_arc_delay()) : nlohmann::json(nullptr);
-    stage["arrival_ns"] = std::isfinite(point.get_arrival()) ? nlohmann::json(point.get_arrival()) : nlohmann::json(nullptr);
+    stage["incremental_delay_ns"] = std::isfinite(point.get_arc_delay()) ? nlohmann::json(norm(point.get_arc_delay())) : nlohmann::json(nullptr);
+    stage["arrival_ns"] = std::isfinite(point.get_arrival()) ? nlohmann::json(norm(point.get_arrival())) : nlohmann::json(nullptr);
     if (point.rcFailed())
       stage["rc_failed"] = true;
     if (point.rcNonbounding()) {

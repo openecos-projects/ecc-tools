@@ -3624,7 +3624,13 @@ void DetailedRouter::patchFinalMinArea(DRModel& dr_model)
       }
       updateRepairDRModel(dr_model, box_result);
     }
-    captureReplayRegions(dr_model, "minimum_area_patch_wave", patch_box_rect_list, &patch_box_idx_list);
+    ecc::replay::guarded([&] {
+      std::vector<PlanarRect> real_boxes;
+      real_boxes.reserve(patch_box_rect_list.size());
+      for (auto& grid_rect : patch_box_rect_list)
+        real_boxes.push_back(RTUTIL.getRealRectByGCell(grid_rect, RTDM.getDatabase().get_gcell_axis()));
+      captureReplayRegions(dr_model, "minimum_area_patch_wave", real_boxes, &patch_box_idx_list);
+    });
   }
 
   if (new_patch_num > 0) {

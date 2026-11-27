@@ -143,7 +143,7 @@ void SPEFWriter::writeSPEF(SWModel& sw_model, SPEFNameMap& spef_name_map, int32_
     display_path.replace_extension(".gdisplay");
     display = std::make_unique<Display>(display_path,
                                         nlohmann::json{{"kind", "rcx"},
-                                                       {"key", "rcx:" + corner_data.get_corner_name()},
+                                                       {"key", "rcx:" + display_path.stem().string()},
                                                        {"label", spef_file_path.stem().string() + " · SPEF extraction"},
                                                        {"corner", corner_data.get_corner_name()},
                                                        {"unit", "fF"}},
@@ -390,6 +390,9 @@ void SPEFWriter::writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>
       display->record({{"label", net.get_net_name()}, {"nets", {net.get_net_name()}}, {"value", total_capacitance}});
     } catch (const std::exception& error) {
       ecc::replay::failure(error.what());
+      display.reset();
+    } catch (...) {
+      ecc::replay::failure("unknown SPEF display failure");
       display.reset();
     }
   }

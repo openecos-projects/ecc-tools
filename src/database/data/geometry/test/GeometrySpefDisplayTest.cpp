@@ -1,3 +1,5 @@
+#include <unistd.h>
+
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
@@ -8,7 +10,7 @@ using ecc::geometry::writeSpefDisplay;
 
 int main()
 {
-  const auto root = std::filesystem::temp_directory_path() / "ecos_spef_display_test";
+  const auto root = std::filesystem::temp_directory_path() / ("ecos_spef_display_test-" + std::to_string(getpid()));
   std::filesystem::create_directories(root);
   const auto source = root / "corner.spef";
   const auto destination = root / "corner.gdisplay";

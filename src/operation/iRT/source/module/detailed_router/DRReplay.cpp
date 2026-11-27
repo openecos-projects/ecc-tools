@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <set>
+
 #include "DetailedRouter.hpp"
 #include "ReplayCapture.h"
 #include "ReplayRouting.hpp"

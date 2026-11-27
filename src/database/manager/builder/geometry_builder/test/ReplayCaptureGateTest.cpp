@@ -17,7 +17,8 @@ int main()
   Json restored;
   for (const auto& objects : {first, changed, first}) {
     Json frame = {{"scope", "routing"}, {"objects", objects}};
-    delta.compact(frame);
+    auto next = delta.prepare(frame);
+    delta.commit(next);
     if (frame["scope"] == "routing")
       restored = frame["objects"];
     else {
@@ -29,7 +30,8 @@ int main()
   }
   delta.reset();
   Json new_attempt = {{"scope", "routing"}, {"objects", changed}};
-  delta.compact(new_attempt);
+  auto next = delta.prepare(new_attempt);
+  delta.commit(next);
   assert(new_attempt == Json({{"scope", "routing"}, {"objects", changed}}));
   unsetenv("ECC_REPLAY_CAPTURE_DIR");
   size_t calls = 0;
@@ -59,6 +61,29 @@ int main()
     ++samples;
   }
   assert(samples == 1);
+  for (const char* anchor : {"", "invalid", "2ns"}) {
+    auto root = std::filesystem::path(name) / (std::string("offset-") + anchor);
+    setenv("ECC_REPLAY_CAPTURE_DIR", root.c_str(), 1);
+    setenv("ECC_REPLAY_OFFSET_NS", anchor, 1);
+    ecc::replay::sample("first", "route", first, "routing");
+    auto initial = std::filesystem::directory_iterator(root)->path();
+    auto baseline = Json::parse(std::ifstream(initial));
+    auto producer = baseline.at("producer").get<std::string>();
+    assert(!producer.empty() && initial.filename() == producer + "-0.json");
+    assert(baseline.at("sequence") == 0 && baseline.at("objects") == first);
+    auto retry = root / (producer + "-1.json");
+    std::filesystem::create_directory(retry);  // Fail at rename after writing the entire frame.
+    ecc::replay::sample("blocked", "route", changed, "routing");
+    assert(std::filesystem::exists(root / "error.json"));
+    assert(!std::filesystem::exists(retry.string() + ".tmp"));
+    std::filesystem::remove(retry);
+    ecc::replay::sample("retry", "route", changed, "routing");
+    auto patch = Json::parse(std::ifstream(retry));
+    assert(patch.at("sequence") == 1 && patch.at("scope") == "patch");
+    assert(patch.at("objects") == Json({{"wire:b", changed.at("wire:b")}}));
+    assert(patch.at("remove") == Json::array({"wire:a"}));
+  }
+  unsetenv("ECC_REPLAY_OFFSET_NS");
   unsetenv("ECC_REPLAY_CAPTURE_DIR");
   std::filesystem::remove_all(name);
 }

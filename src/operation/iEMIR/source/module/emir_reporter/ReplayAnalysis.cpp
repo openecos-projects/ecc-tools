@@ -14,16 +14,25 @@ void EMIRReporter::outputReplayAnalysis()
     using Json = nlohmann::json;
     uint32_t network = 0;
     for (auto& [net, graph] : EMIRDM.getDatabase().get_power_graph_map()) {
+      if (graph.get_node_list().empty())
+        continue;
       using Writer = ecc::geometry::GeometryDisplayWriter;
       const auto key = "em-" + std::to_string(network++);
       Writer binary(std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path) / (key + ".gdisplay"),
-                    {{"kind", "em"}, {"key", key}, {"label", net + " · EM evaluation"}, {"unit", "%"}}, Writer::Encoding::kRecords);
+                    {{"kind", "em"},
+                     {"key", key},
+                     {"label", net + " · EM evaluation"},
+                     {"unit", "%"},
+                     {"network", net},
+                     {"coordinate_unit", "dbu"},
+                     {"dbu_per_micron", EMIRDM.getDatabase().get_micron_dbu()}},
+                    Writer::Encoding::kRecords);
       for (auto& edge : graph.get_edge_list()) {
         if (!edge.get_is_em_checkable())
           continue;
         const auto& evaluation = edge.get_em_evaluation();
         const bool checked = evaluation.status == EMEvalStatus::kEvaluated;
-        if (edge.get_first_node_id() < 0 || edge.get_second_node_id() < 0 || static_cast<size_t>(edge.get_first_node_id()) >= graph.get_node_list().size()
+        if (static_cast<size_t>(edge.get_first_node_id()) >= graph.get_node_list().size()
             || static_cast<size_t>(edge.get_second_node_id()) >= graph.get_node_list().size())
           continue;
         auto& first = graph.get_node_list().at(edge.get_first_node_id());

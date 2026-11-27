@@ -1,22 +1,36 @@
 #include "ReplayCapture.hpp"
 
+#include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
+#include <limits>
+
 #include "DataManager.hpp"
 #include "json.hpp"
 
 namespace ifp {
 namespace {
 std::string directory;
+std::string producer;
 std::chrono::steady_clock::time_point started;
 int64_t offset = 0;
 uint64_t sequence = 0;
 using Json = nlohmann::json;
 template <typename Rect> Json bounds(const Rect& rect) {
   return {rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()};
+}
+void failure(const char* message) noexcept
+{
+  try {
+    std::fprintf(stderr, "iFP replay capture failed: %s\n", message);
+    if (!directory.empty())
+      std::ofstream(std::filesystem::path(directory) / "error.json") << "{\"error\":\"iFP capture failed\"}";
+  } catch (...) {
+  }
 }
 }  // namespace
 
@@ -27,19 +41,35 @@ void beginReplayCapture() {
   try {
     directory = path;
     const auto* anchor = std::getenv("ECC_REPLAY_OFFSET_NS");
-    offset = anchor ? std::stoll(anchor) : 0;
+    if (anchor && *anchor) {
+      const auto* end = anchor + std::strlen(anchor);
+      const auto result = std::from_chars(anchor, end, offset);
+      if (result.ec != std::errc{} || result.ptr != end) {
+        std::fputs("Invalid replay offset, using zero\n", stderr);
+        offset = 0;
+      }
+    }
+    std::filesystem::create_directories(directory);
     started = std::chrono::steady_clock::now();
+    producer = "ifp-" + std::to_string(started.time_since_epoch().count());
   } catch (const std::exception& e) {
-    std::cerr << "Replay disabled: " << e.what() << '\n';
+    failure(e.what());
+    endReplayCapture();
+  } catch (...) {
+    failure("initialization failed");
     endReplayCapture();
   }
 }
 
-void captureReplay(const std::string& phase, const std::string& subflow, const std::string& domain) {
-  if (directory.empty()) return;
+void captureReplay(std::string_view phase, std::string_view subflow, std::string_view domain)
+{
+  const auto* path_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+  if (!path_env || !*path_env || directory.empty())
+    return;
   try {
-    auto elapsed = offset + std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - started).count();
+    const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+    const auto limit = std::numeric_limits<int64_t>::max();
+    const auto elapsed = offset > limit - duration ? limit : offset + duration;
     auto& db = FPDM.getDatabase();
     Json objects = Json::object();
     auto put = [&](const std::string& id, const std::string& kind, Json bbox, const std::string& layer = "") {
@@ -80,6 +110,11 @@ void captureReplay(const std::string& phase, const std::string& subflow, const s
     for (auto& pin : db.get_io_pin_list()) {
       if (!pin.get_placed() && !pin.get_fixed()) continue;
       size_t port_id = 0;
+      if (pin.get_new_port_list().empty()) {
+        for (const auto& port : pin.get_port_list())
+          put("pin:" + pin.get_name() + ":" + std::to_string(port_id++), "pin", bounds(port), port.get_layer_name());
+        continue;
+      }
       for (auto& port : pin.get_new_port_list()) {
         const auto x = port.get_placed() ? port.get_x() : pin.get_x();
         const auto y = port.get_placed() ? port.get_y() : pin.get_y();
@@ -91,29 +126,46 @@ void captureReplay(const std::string& phase, const std::string& subflow, const s
     for (const auto& segment : db.get_pg_segment_list()) {
       // PG via envelopes are explicitly bounds, not individual cut polygons.
       Json rect = bounds(segment);
+      std::string layer = segment.get_layer_name();
       if (segment.get_type() == PGSegmentType::kVia) {
+        for (const auto* candidate : {&segment.get_cut_layer_name(), &segment.get_bottom_layer_name(), &segment.get_top_layer_name()}) {
+          if (!candidate->empty()) {
+            layer = *candidate;
+            break;
+          }
+        }
         const int64_t x = segment.get_start_x(), y = segment.get_start_y();
         rect = {x - segment.get_via_width()/2, y - segment.get_via_height()/2,
                 x + segment.get_via_width()/2, y + segment.get_via_height()/2};
       }
-      auto key = segment.get_net_name() + ":" + segment.get_layer_name() + ":" + rect.dump();
-      put("pg:" + key + ":" + std::to_string(counts[key]++), "pdn", rect, segment.get_layer_name());
+      auto key = segment.get_net_name() + ":" + layer + ":" + rect.dump();
+      put("pg:" + key + ":" + std::to_string(counts[key]++), "pdn", rect, layer);
     }
     const char* step = std::getenv("ECC_REPLAY_STEP");
     const std::string step_name = step ? step : "";
     const bool post_floorplan = step_name == "post_floorplan" || step_name == "postFloorplan";
-    const std::string stage = post_floorplan && subflow == "init floorplan" ? "create tracks" : subflow;
-    Json frame = {{"sequence", sequence++}, {"elapsed_ns", elapsed}, {"phase", phase},
-                  {"subflow", stage}, {"state_domain", domain}, {"objects", objects},
-                  {"metrics", {{"dbu_per_micron", db.get_micron_dbu()}, {"objects", objects.size()}}}};
-    auto path = std::filesystem::path(directory) / ("fp-" + std::to_string(sequence) + ".json");
+    const std::string_view stage = post_floorplan && subflow == "init floorplan" ? "create tracks" : subflow;
+    Json frame = {{"sequence", sequence},   {"producer", producer}, {"scope", "full"},
+                  {"elapsed_ns", elapsed},  {"phase", phase},       {"subflow", stage},
+                  {"state_domain", domain}, {"objects", objects},   {"metrics", {{"dbu_per_micron", db.get_micron_dbu()}, {"objects", objects.size()}}}};
+    auto path = std::filesystem::path(directory) / (producer + "-" + std::to_string(sequence) + ".json");
     auto temp = path; temp += ".tmp";
-    std::ofstream out(temp); out.exceptions(std::ios::failbit | std::ios::badbit);
-    out << frame.dump(); out.close(); std::filesystem::rename(temp, path);
+    try {
+      std::ofstream out(temp);
+      out.exceptions(std::ios::failbit | std::ios::badbit);
+      out << frame.dump();
+      out.close();
+      std::filesystem::rename(temp, path);
+    } catch (...) {
+      std::error_code ec;
+      std::filesystem::remove(temp, ec);
+      throw;
+    }
+    ++sequence;
   } catch (const std::exception& e) {
-    std::cerr << "Replay capture failed: " << e.what() << '\n';
-    std::ofstream(std::filesystem::path(directory) / "error.json") << "{\"error\":\"iFP capture failed\"}";
-    endReplayCapture();
+    failure(e.what());
+  } catch (...) {
+    failure("unknown capture failure");
   }
 }
 

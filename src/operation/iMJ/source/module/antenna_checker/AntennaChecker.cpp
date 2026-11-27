@@ -17,6 +17,8 @@
 
 #include "AntennaChecker.hpp"
 
+#include <cstdio>
+
 #include "ACEdge.hpp"
 #include "ACGraphNode.hpp"
 #include "ACNormRect.hpp"
@@ -1978,23 +1980,18 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
     if (!json_path.parent_path().empty()) {
       std::filesystem::create_directories(json_path.parent_path());
     }
-    nlohmann::json payload = {
-        {"schema_version", 1},
-        {"step", "antenna_check"},
-        {"antenna_check",
-         {{"violation_count", ac_model.get_violation_num()},
-          {"signal_net_count", ac_model.get_signal_net_cnt()},
-          {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
-          {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
-          {"components_without_gate", ac_model.get_comps_without_gate().load()},
-          {"skipped_segments", ac_model.get_skipped_segments().load()},
-          {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
-          {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
-        {"violations", nlohmann::json::array()}};
-    auto binary_path = json_path;
-    binary_path.replace_extension(".gdisplay");
-    ecc::geometry::GeometryDisplayWriter binary(binary_path, {{"kind", "antenna"}, {"key", "antenna"}, {"label", "Antenna violations"}},
-                                                ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
+    nlohmann::json payload = {{"schema_version", 1},
+                              {"step", "antenna_check"},
+                              {"antenna_check",
+                               {{"violation_count", ac_model.get_violation_num()},
+                                {"signal_net_count", ac_model.get_signal_net_cnt()},
+                                {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
+                                {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
+                                {"components_without_gate", ac_model.get_comps_without_gate().load()},
+                                {"skipped_segments", ac_model.get_skipped_segments().load()},
+                                {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
+                                {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
+                              {"violations", nlohmann::json::array()}};
     for (const ACViolation& violation : ac_model.get_violation_list()) {
       nlohmann::json row = {
           {"net", violation.net_name},
@@ -2011,16 +2008,32 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
           {"cut_area", violation.cut_area},
           {"location", {{"lx", violation.lx}, {"ly", violation.ly}, {"hx", violation.hx}, {"hy", violation.hy}}},
       };
-      binary.record(row);
       payload["violations"].push_back(std::move(row));
     }
-    binary.finish();
     std::ofstream output(json_path);
     if (!output.is_open()) {
       MJLOG.error(Loc::current(), "Failed to write antenna step JSON: ", json_path.string());
       return;
     }
     output << payload.dump(2) << '\n';
+    output.close();
+    if (!output) {
+      MJLOG.warn(Loc::current(), "Failed to finish antenna JSON: ", json_path.string());
+      return;
+    }
+    try {
+      auto binary_path = json_path;
+      binary_path.replace_extension(".gdisplay");
+      ecc::geometry::GeometryDisplayWriter binary(binary_path, {{"kind", "antenna"}, {"key", "antenna"}, {"label", "Antenna violations"}},
+                                                  ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
+      for (const auto& row : payload["violations"])
+        binary.record(row);
+      binary.finish();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+    } catch (...) {
+      std::fputs("Warning: Antenna display export failed\n", stderr);
+    }
   }
 }
 

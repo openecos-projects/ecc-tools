@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,12 @@ int main()
   std::filesystem::remove_all(out_dir);
   std::filesystem::create_directories(out_dir);
 
+  if (ieval::writeMapLayoutCsv(out_dir.string(), 1, 1, 10, 50, 50, 0, 0))
+    return 1;
+  ieval::writeMapDisplay((out_dir / "missing.csv").string(), {{1.0}}, false);
+  if (std::filesystem::exists(out_dir / "missing.gdisplay"))
+    return 1;
+
   const bool ok = ieval::writeMapLayoutCsv(out_dir.string(), 3, 2, 10, 100, 200, 125, 218);
   if (!ok) {
     ECCLOG.warn(ecc::Loc::current(), "writeMapLayoutCsv returned false\n");
@@ -58,7 +65,8 @@ int main()
 
   // A top-left display cell must use the high-Y native row and preserve f64.
   const double peak = 0.12345678901234567;
-  ieval::writeMapDisplay((out_dir / "density.csv").string(), {{1.0, 2.0, 3.0}, {peak, 5.0, 6.0}}, true);
+  ieval::writeMapDisplay((out_dir / "density.csv").string(), {{1.0, 2.0, 3.0}, {peak, std::numeric_limits<double>::quiet_NaN(), 6.0}},
+                         true);
   std::ifstream binary(out_dir / "density.gdisplay", std::ios::binary);
   auto integer = [&](unsigned size) {
     uint64_t value = 0;
@@ -69,7 +77,7 @@ int main()
   binary.seekg(16);
   const auto metadata_size = integer(4);
   binary.seekg(24);
-  if (integer(8) != 6)
+  if (integer(8) != 5)
     return 1;
   binary.seekg(40 + metadata_size);
   std::array<int32_t, 6> coordinates;

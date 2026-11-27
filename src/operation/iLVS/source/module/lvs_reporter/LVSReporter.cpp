@@ -16,6 +16,10 @@
 // ***************************************************************************************
 #include "LVSReporter.hpp"
 
+#include <cstdio>
+#include <memory>
+#include <optional>
+
 #include "GeometryDisplayWriter.h"
 #include "LVSHeader.hpp"
 #include "Logger.hpp"
@@ -424,12 +428,27 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
          {"total", row.get_total_num()}});
   }
 
-  auto binary_path = std::filesystem::path(lr_model.get_json_file_path());
-  binary_path.replace_extension(".gdisplay");
-  ecc::geometry::GeometryDisplayWriter binary(
-      binary_path, {{"kind", "lvs"}, {"key", "lvs"}, {"label", "LVS violations"}, {"entity", entity_json}, {"connectivity", connectivity_json}},
-      ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
-  std::ofstream* json_file = LVSUTIL.getOutputFileStream(lr_model.get_json_file_path());
+  std::optional<ecc::geometry::GeometryDisplayWriter> binary;
+  auto write_display = [&](auto&& operation) {
+    try {
+      operation();
+    } catch (const std::exception& e) {
+      binary.reset();
+      std::fprintf(stderr, "Warning: display export failed: %s\n", e.what());
+    } catch (...) {
+      binary.reset();
+      std::fputs("Warning: Display export failed\n", stderr);
+    }
+  };
+  write_display([&] {
+    auto binary_path = std::filesystem::path(lr_model.get_json_file_path());
+    binary_path.replace_extension(".gdisplay");
+    binary.emplace(binary_path,
+                   nlohmann::json{{"kind", "lvs"}, {"key", "lvs"}, {"label", "LVS violations"}, {"entity", entity_json}, {"connectivity", connectivity_json}},
+                   ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
+  });
+  auto close_file = [](std::ofstream* stream) { LVSUTIL.closeFileStream(stream); };
+  std::unique_ptr<std::ofstream, decltype(close_file)> json_file(LVSUTIL.getOutputFileStream(lr_model.get_json_file_path()), close_file);
   *json_file << "{\n";
   *json_file << "  \"entity\": " << entity_json.dump(2) << ",\n";
   *json_file << "  \"connectivity\": " << connectivity_json.dump(2) << ",\n";
@@ -465,7 +484,8 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
     if (violation_idx > 0) {
       *json_file << ",";
     }
-    binary.record(violation_json);
+    if (binary)
+      write_display([&] { binary->record(violation_json); });
     *json_file << "\n" << violation_json.dump(2);
   }
   if (!violation_list.empty()) {
@@ -473,8 +493,9 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
   }
   *json_file << "  ]\n";
   *json_file << "}\n";
-  LVSUTIL.closeFileStream(json_file);
-  binary.finish();
+  json_file.reset();
+  if (binary)
+    write_display([&] { binary->finish(); });
 }
 
 void LVSReporter::printSummary(const std::vector<fort::char_table>& summary_table_list)

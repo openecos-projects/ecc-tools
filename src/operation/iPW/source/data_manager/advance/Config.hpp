@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <array>
+#include <map>
 #include "PWHeader.hpp"
 
 namespace ipw {

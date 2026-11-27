@@ -8,6 +8,8 @@
 #include "map_layout_writer.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -28,22 +30,34 @@ bool writeCells(const std::string& map_dir, const std::vector<MapLayoutCell>& ce
   }
 
   layout_file << "pixel_row,pixel_col,grid_x,grid_y,lx,ly,ux,uy\n";
-  using Writer = ecc::geometry::GeometryDisplayWriter;
-  Writer binary(std::filesystem::path(map_dir) / "layout.glayout", {{"kind", "layout"}, {"key", "layout"}, {"label", "layout"}},
-                Writer::Encoding::kCells);
   for (const MapLayoutCell& cell : cells) {
-    binary.cell(cell.pixel_row, cell.pixel_col, {cell.lx, cell.ly, cell.ux, cell.uy}, 0.0);
     layout_file << cell.pixel_row << "," << cell.pixel_col << "," << cell.grid_x << "," << cell.grid_y << "," << cell.lx << "," << cell.ly
                 << "," << cell.ux << "," << cell.uy << "\n";
   }
-  binary.finish();
+  layout_file.close();
+  if (!layout_file)
+    return false;
+  try {
+    using Writer = ecc::geometry::GeometryDisplayWriter;
+    Writer binary(std::filesystem::path(map_dir) / "layout.glayout", {{"kind", "layout"}, {"key", "layout"}, {"label", "layout"}},
+                  Writer::Encoding::kCells);
+    for (const MapLayoutCell& cell : cells) {
+      binary.cell(cell.pixel_row, cell.pixel_col, {cell.lx, cell.ly, cell.ux, cell.uy}, 0.0);
+    }
+    binary.finish();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "Map layout display failed: %s\n", e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
 
   return true;
 }
 }  // namespace
 
 void writeMapDisplay(const std::string& csv_path, const std::vector<std::vector<double>>& matrix, bool reverse_rows)
-{
+try {
   using Writer = ecc::geometry::GeometryDisplayWriter;
   if (matrix.empty() || matrix.front().empty())
     return;
@@ -89,24 +103,33 @@ void writeMapDisplay(const std::string& csv_path, const std::vector<std::vector<
     const auto& values = matrix[reverse_rows ? matrix.size() - 1 - row : row];
     if (values.size() != matrix.front().size())
       throw std::runtime_error("Ragged map matrix");
-    output.cell(row, col, bounds, values[col]);
+    if (std::isfinite(values[col]))
+      output.cell(row, col, bounds, values[col]);
   }
   output.finish();
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "Map display export failed: %s\n", e.what());
+} catch (...) {
+  std::fputs("Map display export failed\n", stderr);
 }
 
 void writeEGRMapDisplay(const std::string& csv_path, const std::string& gcell_info_path, const std::vector<std::vector<double>>& matrix)
-{
+try {
   if (matrix.empty() || matrix.front().empty())
     return;
   const auto map_dir = std::filesystem::path(csv_path).parent_path().string();
   if (writeEGRLayoutCsv(map_dir, gcell_info_path, static_cast<int32_t>(matrix.front().size()), static_cast<int32_t>(matrix.size()))) {
     writeMapDisplay(csv_path, matrix, false);
   }
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "Map layout export failed: %s\n", e.what());
+} catch (...) {
+  std::fputs("Map layout export failed\n", stderr);
 }
 
 bool writeMapLayoutCsv(const std::string& map_dir, int32_t grid_cols, int32_t grid_rows, int32_t grid_size, int32_t lx, int32_t ly,
                        int32_t ux, int32_t uy)
-{
+try {
   if (map_dir.empty() || grid_cols <= 0 || grid_rows <= 0 || grid_size <= 0 || lx >= ux || ly >= uy) {
     return false;
   }
@@ -125,6 +148,12 @@ bool writeMapLayoutCsv(const std::string& map_dir, int32_t grid_cols, int32_t gr
   }
 
   return writeCells(map_dir, cells);
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "Map layout export failed: %s\n", e.what());
+  return false;
+} catch (...) {
+  std::fputs("Map layout export failed\n", stderr);
+  return false;
 }
 
 bool writeMapLayoutCsv(const std::string& map_dir, const std::vector<MapLayoutCell>& cells)

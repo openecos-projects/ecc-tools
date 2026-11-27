@@ -15,6 +15,7 @@
 // ***************************************************************************************
 #include "PowerReporter.hpp"
 
+#include <cstdio>
 #include <algorithm>
 
 #include "DataManager.hpp"
@@ -59,7 +60,13 @@ void PowerReporter::report()
   outputPowerReport();
   outputInstancePower();
   if (!PWDM.getConfig().replay_geometry_directory.empty()) {
-    outputInstancePowerGeometry();
+    try {
+      outputInstancePowerGeometry();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "Warning: Power geometry export failed: %s\n", e.what());
+    } catch (...) {
+      std::fputs("Warning: Power geometry export failed\n", stderr);
+    }
   }
 
   PWLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());

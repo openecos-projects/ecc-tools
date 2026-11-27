@@ -117,7 +117,7 @@ bool write_legacy_drc_file(const std::filesystem::path& path, const GeometryDrcD
 }
 
 bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
-{
+try {
   auto text_path = path;
   text_path.replace_extension(".json");
   if (!write_legacy_drc_file(text_path, distribution))
@@ -143,6 +143,8 @@ bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribu
   }
   writer.finish();
   return true;
+} catch (...) {
+  return false;
 }
 
 bool file_bytes_equal(const std::filesystem::path& path, const std::vector<char>& bytes)
@@ -575,7 +577,7 @@ bool write_grid_metadata_file(const std::filesystem::path& path, std::span<const
 }
 
 bool write_connectivity_metadata_file(const std::filesystem::path& path, std::span<const GeometryConnectivityMetadata> connectivity)
-{
+try {
   auto text_path = path;
   text_path.replace_extension(".txt");
   std::ofstream file(text_path);
@@ -598,12 +600,17 @@ bool write_connectivity_metadata_file(const std::filesystem::path& path, std::sp
          << sanitize_layer_text(endpoint.pin_name, "") << '\t' << sanitize_layer_text(endpoint.master_name, "") << '\n';
   }
 
+  file.close();
+  if (!file)
+    return false;
   binary.finish();
-  return static_cast<bool>(file);
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool write_net_metadata_file(const std::filesystem::path& path, std::span<const GeometryNetMetadata> nets)
-{
+try {
   auto text_path = path;
   text_path.replace_extension(".txt");
   std::ofstream file(text_path);
@@ -618,12 +625,17 @@ bool write_net_metadata_file(const std::filesystem::path& path, std::span<const 
     file << sanitize_layer_text(net.name, "") << '\t' << sanitize_layer_text(net.kind, "other") << '\n';
   }
 
+  file.close();
+  if (!file)
+    return false;
   binary.finish();
-  return static_cast<bool>(file);
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool write_bus_metadata_file(const std::filesystem::path& path, std::span<const GeometryBusMetadata> buses)
-{
+try {
   auto text_path = path;
   text_path.replace_extension(".txt");
   std::ofstream file(text_path);
@@ -647,12 +659,17 @@ bool write_bus_metadata_file(const std::filesystem::path& path, std::span<const 
          << join_metadata_names(bus.pin_names) << '\n';
   }
 
+  file.close();
+  if (!file)
+    return false;
   binary.finish();
-  return static_cast<bool>(file);
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool write_group_metadata_file(const std::filesystem::path& path, std::span<const GeometryGroupMetadata> groups)
-{
+try {
   auto text_path = path;
   text_path.replace_extension(".txt");
   std::ofstream file(text_path);
@@ -671,8 +688,13 @@ bool write_group_metadata_file(const std::filesystem::path& path, std::span<cons
          << '\t' << join_metadata_names(group.instance_names) << '\n';
   }
 
+  file.close();
+  if (!file)
+    return false;
   binary.finish();
-  return static_cast<bool>(file);
+  return true;
+} catch (...) {
+  return false;
 }
 
 std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
@@ -701,7 +723,7 @@ std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
 }  // namespace
 
 SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const SnapshotWriteOptions& options) const
-{
+try {
   SnapshotWriteResult result;
   result.shape_count = static_cast<uint64_t>(store.records().size());
   result.owner_count = static_cast<uint64_t>(store.owners().size());
@@ -721,6 +743,20 @@ SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const Sn
   if (result.epoch == 0) {
     return result;
   }
+
+  // Only a published manifest can reference this newly allocated epoch.
+  struct UnpublishedEpoch
+  {
+    const std::filesystem::path& path;
+    bool published = false;
+    ~UnpublishedEpoch()
+    {
+      if (!published) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+      }
+    }
+  } epoch{epoch_dir};
 
   result.dirty_lod_tile_count = static_cast<uint64_t>(store.dirty_lod_tile_count());
   store.rebuild_dirty_lod_tiles();
@@ -873,8 +909,11 @@ SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const Sn
                            && wrote_connectivity && wrote_nets && wrote_buses && wrote_groups && wrote_drc && wrote_clock_tree;
   const bool wrote_manifest = wrote_files && publish_manifest(options.output_dir, result, paths, options);
 
-  result.ok = wrote_files && wrote_manifest;
+  epoch.published = wrote_manifest;
+  result.ok = wrote_manifest;
   return result;
+} catch (...) {
+  return {};
 }
 
 }  // namespace ecc::geometry
