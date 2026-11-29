@@ -1,5 +1,5 @@
 [workspace]
-members = ["eccdb-format", "eccdb-reader"]
+members = ["eccdb-format", "eccdb-reader", "eccdb-sys", "eccdb"]
 resolver = "2"
 
 [workspace.package]
