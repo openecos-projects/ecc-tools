@@ -4,6 +4,9 @@
 #include "context/DatabaseContext.h"
 
 #include <algorithm>
+#include <boost/container/small_vector.hpp>
+
+#include "design/DesignStore.h"
 
 namespace eccdb {
 
@@ -17,8 +20,27 @@ DatabaseContext::DatabaseContext(TechStore& technology, LibraryStore& library, D
 {
 }
 
+DatabaseContext::ReadFreezeGuard::ReadFreezeGuard(const DatabaseContext& context) : ReadFreezeGuard(context.design())
+{
+}
+
+DatabaseContext::ReadFreezeGuard::ReadFreezeGuard(const DesignStore& design) : _guard(design.freezeReads())
+{
+}
+
+DesignAccess::WriteGuard DatabaseContext::writeGuard() const
+{
+  {
+    std::lock_guard lock(_observer_mutex);
+    if (_notification_depth != 0)
+      throw std::logic_error("database mutation during notification");
+  }
+  return _design->writeGuard();
+}
+
 void DatabaseContext::addObserver(DatabaseObserver& observer)
 {
+  std::lock_guard lock(_observer_mutex);
   if (std::find(_observers.begin(), _observers.end(), &observer) == _observers.end()) {
     _observers.push_back(&observer);
   }
@@ -26,18 +48,39 @@ void DatabaseContext::addObserver(DatabaseObserver& observer)
 
 void DatabaseContext::removeObserver(DatabaseObserver& observer) noexcept
 {
+  std::lock_guard lock(_observer_mutex);
   std::erase(_observers, &observer);
 }
 
 void DatabaseContext::notifyBefore(const DatabaseChange& change) noexcept
 {
-  for (auto* observer : _observers) observer->beforeChange(change);
+  notify(change, true);
 }
 
 void DatabaseContext::notifyAfter(const DatabaseChange& change) noexcept
 {
-  ++_revision;
-  for (auto* observer : _observers) observer->afterChange(change);
+  notify(change, false);
+}
+
+void DatabaseContext::notify(const DatabaseChange& change, bool before) noexcept
+{
+  std::lock_guard lock(_observer_mutex);
+  if (_notification_depth != 0)
+    return;
+  const boost::container::small_vector<DatabaseObserver*, 8> observers(_observers.begin(), _observers.end());
+  ++_notification_depth;
+  if (!before)
+    ++_revision;
+  for (auto* observer : observers) {
+    // A callback can remove a later observer and release its lifetime.
+    if (std::find(_observers.begin(), _observers.end(), observer) == _observers.end())
+      continue;
+    if (before)
+      observer->beforeChange(change);
+    else
+      observer->afterChange(change);
+  }
+  --_notification_depth;
 }
 
 }  // namespace eccdb

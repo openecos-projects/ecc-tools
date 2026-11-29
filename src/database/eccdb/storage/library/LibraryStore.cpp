@@ -28,17 +28,17 @@ LibraryStore::LibraryStore(const TechRegistry& tech_registry, LibraryStoreOption
 {
 }
 
-void LibraryStore::validateRestoredGeometry() const
+void LibraryStore::validateRestoredGeometry()
 {
-  const auto& objects = _registry.registry();
-  const auto& geometry = _geometry.geometryRegistry();
+  auto& objects = _registry.registry();
+  auto& geometry = _geometry.geometryRegistry();
   const auto& geometry_registry = geometry.registry();
   // Bounds are derived runtime data and are not serialized. Reattach the
   // component to restored library entities and geometry primitives before
   // validating relations; all entries start dirty and can be rebuilt lazily.
   const auto attach = [&objects](auto view) {
     for (const auto entity : view) {
-      static_cast<void>(const_cast<LibraryRegistry::registry_type&>(objects).get_or_emplace<GeometryBounds>(entity));
+      static_cast<void>(objects.get_or_emplace<GeometryBounds>(entity));
     }
   };
   attach(objects.view<LibraryCellMaster>());

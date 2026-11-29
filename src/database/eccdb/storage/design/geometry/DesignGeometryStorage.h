@@ -5,6 +5,7 @@
 
 #include <concepts>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -13,13 +14,13 @@
 #include <variant>
 #include <vector>
 
-#include "design/geometry/DesignGeometryComponents.h"
 #include "design/common/DesignGeometryValidation.h"
-#include "design/netlist/model/NetlistComponents.h"
+#include "design/geometry/DesignGeometryComponents.h"
 #include "design/guide/model/GuideComponents.h"
+#include "design/netlist/model/NetlistComponents.h"
+#include "design/routing/storage/DesignRoutingStorage.h"
 #include "design/via/component/ViaComponents.h"
 #include "geometry/DomainGeometryComponents.h"
-#include "design/routing/storage/DesignRoutingStorage.h"
 
 namespace eccdb {
 
@@ -87,6 +88,7 @@ class DesignGeometryStorage
   // Resolves only placed VIA shapes. It visits canonical per-layer primitive
   // bounds without constructing a detached physical-geometry payload.
   [[nodiscard]] bool forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor) const;
+  [[nodiscard]] std::map<uint64_t, Rect> viaLayerEnvelopes(ShapeHandle id) const;
   [[nodiscard]] Rect localBounds(ShapeHandle id) const;
   void validateRestoredState() const;
   [[nodiscard]] std::vector<GeometryShapeId> shapes(GeometryOwner owner) const;
@@ -96,6 +98,7 @@ class DesignGeometryStorage
   template <typename Payload>
   void replaceShape(GeometryShapeId id, Payload value)
   {
+    const auto write = _routing.designRegistry().writeGuard();
     if (!registry().has<Payload>(id)) throw std::invalid_argument("geometry payload type cannot change in place");
     validatePayload(value);
     registry().replace(id, std::move(value));
@@ -128,11 +131,13 @@ class DesignGeometryStorage
   [[nodiscard]] ShapeHandle createRouteShape(DesignWireId wire, DesignRouteShape value,
                                                  std::optional<DesignRouteShapeAttributes> attributes = std::nullopt)
   {
+    const auto write = _routing.designRegistry().writeGuard();
     return _routing.createShape(wire, std::move(value), std::move(attributes));
   }
   void updateRouteShape(ShapeHandle id, DesignRouteShape value,
                         std::optional<DesignRouteShapeAttributes> attributes = std::nullopt)
   {
+    const auto write = _routing.designRegistry().writeGuard();
     _routing.updateShape(id, std::move(value), std::move(attributes));
   }
   // Replace the geometry in place while preserving the entity handle.  The

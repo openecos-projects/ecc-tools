@@ -5,13 +5,14 @@
 
 #include <concepts>
 #include <entt/entt.hpp>
+#include <span>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <span>
 
 #include "common/GeometryBounds.h"
-#include "geometry/GeometryEntity.h"
 #include "geometry/DomainGeometryComponents.h"
+#include "geometry/GeometryEntity.h"
 
 namespace eccdb {
 
@@ -40,7 +41,7 @@ class GeometryRegistry
       // Bounds are a derived cache. Do not allocate a component for every
       // primitive at creation time: large routed designs can contain tens of
       // millions of shapes, while most of them are never queried for an
-      // exact box. ensureBounds() materializes the cache on first use.
+      // exact box. Only mutable callers materialize a cache component.
       return GeometryShapeId{entity};
     } catch (...) {
       if (_registry.valid(entity)) {
@@ -107,12 +108,36 @@ class GeometryRegistry
     return _registry.get_or_emplace<GeometryBounds>(id.entity());
   }
 
-  // Const query services may refresh this derived cache without changing the
-  // canonical entity or payload.  This is intentionally the only mutable
-  // operation exposed through a const registry facade.
-  [[nodiscard]] GeometryBounds& ensureBounds(GeometryShapeId id) const
+  // Domain-dependent bounds (for example a placed VIA) are resolved by the
+  // owning store. The const path uses a usable cache or computes a value.
+  template <class Compute>
+  [[nodiscard]] Rect ensureBounds(GeometryShapeId id, Compute&& compute, uint64_t epoch = 0) const
   {
-    return const_cast<GeometryRegistry*>(this)->ensureBounds(id);
+    const auto* cached = tryBounds(id);
+    if (cached && cached->usable() && cached->space == BoundsSpace::kLocal && cached->source_epoch == epoch) {
+      return cached->rect;
+    }
+    return std::forward<Compute>(compute)();
+  }
+
+  [[nodiscard]] Rect ensureBounds(GeometryShapeId id) const
+  {
+    return ensureBounds(id, [&] {
+      if (const auto* payload = tryGet<GeometryRectangle>(id))
+        return payload->rectangle;
+      const std::vector<Point>* points = nullptr;
+      if (const auto* payload = tryGet<GeometryPolygon>(id))
+        points = &payload->points;
+      if (const auto* payload = tryGet<GeometryBoundary>(id))
+        points = &payload->points;
+      if (!points || points->empty())
+        throw std::out_of_range("geometry bounds require a valid primitive or resolver");
+      const auto first = points->front();
+      Rect result{first.x, first.y, first.x, first.y};
+      for (const auto point : *points)
+        result = result.united({point.x, point.y, point.x, point.y});
+      return result;
+    });
   }
 
   [[nodiscard]] const GeometryBounds* tryBounds(GeometryShapeId id) const noexcept

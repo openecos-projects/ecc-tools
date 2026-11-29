@@ -42,6 +42,7 @@ bool isValidInstanceSource(DesignInstanceSource source)
 
 DesignInstanceId DesignNetlistStorage::createInstance(DesignInstance instance, std::span<const Rect> region_bounds)
 {
+  const auto write = _design_registry.writeGuard();
   if (!instance.region_bounds.empty()) {
     throw std::invalid_argument("new design instance inline regions must use the region-bounds input");
   }
@@ -123,11 +124,13 @@ DesignInstanceId DesignNetlistStorage::createInstance(DesignInstance instance, s
     _design_registry.markGeometryChanged();
   }
   _instance_pin_count += static_cast<uint32_t>(master.terms.size());
+  _design_registry.markInstanceChanged(id);
   return id;
 }
 
 void DesignNetlistStorage::updateInstance(DesignInstanceId id, DesignInstance instance, std::span<const Rect> region_bounds)
 {
+  const auto write = _design_registry.writeGuard();
   ensureInstance(id);
   const auto& stored = _registry.get<const DesignInstance>(id.entity());
   if (instance.master != stored.master) {
@@ -199,10 +202,12 @@ void DesignNetlistStorage::updateInstance(DesignInstanceId id, DesignInstance in
     }
     _design_registry.markGeometryChanged();
   }
+  _design_registry.markInstanceChanged(id);
 }
 
 void DesignNetlistStorage::swapMasterCompatible(DesignInstanceId id, LibraryCellMasterId master)
 {
+  const auto write = _design_registry.writeGuard();
   ensureInstance(id);
   const auto& libraries = _library_registry.registry();
   if (!master || !libraries.valid(master.entity()) || !libraries.all_of<LibraryCellMaster>(master.entity())) {
@@ -250,10 +255,12 @@ void DesignNetlistStorage::swapMasterCompatible(DesignInstanceId id, LibraryCell
   instance.master = master;
   bounds.invalidate();
   _design_registry.markGeometryChanged();
+  _design_registry.markInstanceChanged(id);
 }
 
 bool DesignNetlistStorage::destroyInstance(DesignInstanceId id)
 {
+  const auto write = _design_registry.writeGuard();
   if (!contains(id)) {
     return false;
   }
@@ -286,6 +293,7 @@ bool DesignNetlistStorage::destroyInstance(DesignInstanceId id)
     _design_registry.markGeometryChanged();
   }
   _registry.destroy(id.entity());
+  _design_registry.markInstanceChanged(id);
   return true;
 }
 

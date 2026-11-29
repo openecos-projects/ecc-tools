@@ -219,18 +219,26 @@ bool DesignGeometryStorage::forEachViaLayerBounds(ShapeHandle id, const ViaLayer
   return _routing.forEachViaLayerBounds(id, visitor);
 }
 
+std::map<uint64_t, Rect> DesignGeometryStorage::viaLayerEnvelopes(ShapeHandle id) const
+{
+  std::map<uint64_t, Rect> envelopes;
+  static_cast<void>(_routing.forEachViaLayerBounds(
+      id,
+      [&](TechLayerId layer, Rect box) {
+        const auto [found, inserted] = envelopes.try_emplace(layer.packed(), box);
+        if (!inserted)
+          found->second = found->second.united(box);
+      },
+      true));
+  return envelopes;
+}
+
 Rect DesignGeometryStorage::localBounds(ShapeHandle id) const
 {
   if (id.isCompactWire()) return _routing.shapeBoundingBox(id);
   if (!registry().contains(id)) throw std::out_of_range("invalid geometry entity");
-  auto& cached = registry().ensureBounds(id);
-  const auto epoch = geometryEpoch();
-  if (cached.usable() && cached.space == BoundsSpace::kLocal && cached.source_epoch == epoch) {
-    return cached.rect;
-  }
-  const auto result = computeLocalBounds(id);
-  cached.set(result, BoundsSpace::kLocal, epoch);
-  return result;
+  return registry().ensureBounds(
+      id, [&] { return computeLocalBounds(id); }, geometryEpoch());
 }
 
 Rect DesignGeometryStorage::computeLocalBounds(ShapeHandle id) const
@@ -333,21 +341,25 @@ GeometryShapeId DesignGeometryStorage::createNetPayload(DesignNetId net, DesignG
 
 GeometryShapeId DesignGeometryStorage::appendNetShape(DesignNetId net, DesignNetRectangle value)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   return createNetPayload(net, std::move(value));
 }
 
 GeometryShapeId DesignGeometryStorage::appendNetShape(DesignNetId net, DesignNetPolygon value)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   return createNetPayload(net, std::move(value));
 }
 
 GeometryShapeId DesignGeometryStorage::appendNetShape(DesignNetId net, DesignNetVia value)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   return createNetPayload(net, std::move(value));
 }
 
 void DesignGeometryStorage::moveShape(ShapeHandle id, int32_t dx, int32_t dy)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   if (!contains(id)) throw std::out_of_range("invalid geometry shape");
   const auto metadata = this->metadata(id);
   if (metadata.owner.domain == GeometryOwnerDomain::kNone) throw std::invalid_argument("geometry has no owner");
@@ -479,11 +491,13 @@ void DesignGeometryStorage::moveShape(ShapeHandle id, int32_t dx, int32_t dy)
 
 void DesignGeometryStorage::reorderWireShapes(DesignWireId wire, std::span<const GeometryShapeId> order)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   _routing.reorderShapes(wire, order);
 }
 
 void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetRectangle value)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   if (!registry().contains(id) || registry().shape(id).owner.domain != GeometryOwnerDomain::kDesignNet
       || registry().shape(id).kind != GeometryShapeKind::kRectangle) {
     throw std::invalid_argument("geometry is not a standalone net rectangle");
@@ -498,6 +512,7 @@ void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetRectang
 
 void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetPolygon value)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   if (!registry().contains(id) || registry().shape(id).owner.domain != GeometryOwnerDomain::kDesignNet
       || registry().shape(id).kind != GeometryShapeKind::kPolygon) {
     throw std::invalid_argument("geometry is not a standalone net polygon");
@@ -512,6 +527,7 @@ void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetPolygon
 
 void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetVia value)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   if (!registry().contains(id) || registry().shape(id).owner.domain != GeometryOwnerDomain::kDesignNet
       || registry().shape(id).kind != GeometryShapeKind::kNetVia) {
     throw std::invalid_argument("geometry is not a standalone net via");
@@ -525,6 +541,7 @@ void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetVia val
 
 bool DesignGeometryStorage::destroy(ShapeHandle id)
 {
+  const auto write = _routing.designRegistry().writeGuard();
   if (id.isCompactWire()) return _routing.destroyShape(id);
   if (!registry().contains(id)) return false;
   const auto owner = registry().shape(id).owner;

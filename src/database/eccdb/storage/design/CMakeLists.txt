@@ -31,6 +31,7 @@ add_library(eccdb_design
   common/DesignGeometryValidation.cpp
   geometry/DesignGeometryStorage.cpp
   geometry/DesignGeometrySpatialIndex.cpp
+  geometry/DesignInstanceSpatialIndex.cpp
   geometry/DesignGeometryOverview.cpp
   constraint/storage/DesignConstraintStorage.cpp
   fill/storage/DesignFillStorage.cpp

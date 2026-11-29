@@ -230,6 +230,7 @@ void GeometryEditService::notifyChange(const DatabaseChange& change) noexcept
 void GeometryEditService::moveShape(uint64_t id, int32_t dx, int32_t dy)
 {
   if (!_context) throw std::logic_error("GeometryEditService has no database");
+  const auto write = _context->writeGuard();
   auto& design = _context->design();
   const auto shape = toShapeId(id);
   const auto mutation = detail::captureGeometryMutation(design, shape);
@@ -241,6 +242,7 @@ void GeometryEditService::moveShape(uint64_t id, int32_t dx, int32_t dy)
 bool GeometryEditService::destroyShape(uint64_t id)
 {
   if (!_context) return false;
+  const auto write = _context->writeGuard();
   auto& design = _context->design();
   const auto shape = toShapeId(id);
   if (!design.geometryStorage().contains(shape)) return false;
@@ -258,6 +260,7 @@ bool GeometryEditService::destroyShape(uint64_t id)
 DesignFillId GeometryEditService::createFill(DesignFillInput fill)
 {
   if (!_context) throw std::logic_error("GeometryEditService has no database");
+  const auto write = _context->writeGuard();
   auto& design = _context->design();
   const auto epoch = design.geometryStorage().geometryEpoch();
   const auto id = design.fillStorage().createFill(std::move(fill));
@@ -270,6 +273,7 @@ DesignFillId GeometryEditService::createFill(DesignFillInput fill)
 void GeometryEditService::updateFill(DesignFillId id, DesignFillInput fill)
 {
   if (!_context) throw std::logic_error("GeometryEditService has no database");
+  const auto write = _context->writeGuard();
   auto& design = _context->design();
   const auto epoch = design.geometryStorage().geometryEpoch();
   design.fillStorage().updateFill(id, std::move(fill));
@@ -280,7 +284,11 @@ void GeometryEditService::updateFill(DesignFillId id, DesignFillInput fill)
 
 bool GeometryEditService::destroyFill(DesignFillId id)
 {
-  if (!_context || !_context->design().fillStorage().contains(id)) return false;
+  if (!_context)
+    return false;
+  const auto write = _context->writeGuard();
+  if (!_context->design().fillStorage().contains(id))
+    return false;
   auto& design = _context->design();
   const auto epoch = design.geometryStorage().geometryEpoch();
   if (!design.fillStorage().destroyFill(id)) return false;
@@ -292,6 +300,7 @@ bool GeometryEditService::destroyFill(DesignFillId id)
 
 bool GeometryEditService::removeShape(uint64_t id)
 {
+  const auto write = _context->writeGuard();
   auto& design = _context->design();
   auto& geometry = design.geometryStorage();
   const auto shape = toShapeId(id);
@@ -346,6 +355,7 @@ bool GeometryEditService::removeShape(uint64_t id)
 
 bool GeometryEditService::restoreShape(uint64_t id)
 {
+  const auto write = _context->writeGuard();
   const auto iterator = _journal->entries.find(id);
   if (iterator == _journal->entries.end() || !iterator->second.removed) return false;
   auto& design = _context->design();
@@ -401,6 +411,7 @@ bool GeometryEditService::restoreShape(uint64_t id)
 
 bool GeometryEditService::removeShapes(std::span<const uint64_t> ids)
 {
+  const auto write = _context->writeGuard();
   const auto batch = [&]() {
   struct BatchGuard { uint32_t& depth; explicit BatchGuard(uint32_t& value) : depth(value) { ++depth; } ~BatchGuard() { --depth; } } guard{_batch_depth};
   std::vector<uint64_t> removed;
@@ -430,6 +441,7 @@ bool GeometryEditService::removeShapes(std::span<const uint64_t> ids)
 
 bool GeometryEditService::restoreShapes(std::span<const uint64_t> ids)
 {
+  const auto write = _context->writeGuard();
   const auto batch = [&]() {
   struct BatchGuard { uint32_t& depth; explicit BatchGuard(uint32_t& value) : depth(value) { ++depth; } ~BatchGuard() { --depth; } } guard{_batch_depth};
   // The caller may supply a set in a different order. The journal records

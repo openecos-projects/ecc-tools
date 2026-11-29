@@ -78,18 +78,21 @@ void FloorplanService::invalidateBlockPinBounds(DesignBlockPinId pin) const
 
 void FloorplanService::setDieArea(DesignDieAreaInput area)
 {
+  const auto write = _context.writeGuard();
   design().globalStorage().setDieArea(std::move(area));
   notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry);
 }
 
 void FloorplanService::setCoreArea(DesignCoreAreaInput area)
 {
+  const auto write = _context.writeGuard();
   design().floorplanStorage().setCoreArea(std::move(area));
   notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry);
 }
 
 DesignRowId FloorplanService::createRow(DesignRow row)
 {
+  const auto write = _context.writeGuard();
   const auto id = design().floorplanStorage().createRow(std::move(row));
   notifyAfter(DatabaseChangeDomain::kFloorplan);
   return id;
@@ -97,12 +100,14 @@ DesignRowId FloorplanService::createRow(DesignRow row)
 
 void FloorplanService::updateRow(DesignRowId id, DesignRow row)
 {
+  const auto write = _context.writeGuard();
   design().floorplanStorage().updateRow(id, std::move(row));
   notifyAfter(DatabaseChangeDomain::kFloorplan);
 }
 
 bool FloorplanService::destroyRow(DesignRowId id)
 {
+  const auto write = _context.writeGuard();
   const auto removed = design().floorplanStorage().destroyRow(id);
   if (removed) {
     notifyAfter(DatabaseChangeDomain::kFloorplan);
@@ -112,6 +117,7 @@ bool FloorplanService::destroyRow(DesignRowId id)
 
 std::vector<DesignRowId> FloorplanService::replaceRows(std::vector<DesignRow> rows)
 {
+  const auto write = _context.writeGuard();
   const auto result = design().floorplanStorage().replaceRows(std::move(rows));
   notifyAfter(DatabaseChangeDomain::kFloorplan);
   return result;
@@ -119,6 +125,7 @@ std::vector<DesignRowId> FloorplanService::replaceRows(std::vector<DesignRow> ro
 
 DesignTrackGridId FloorplanService::createTrackGrid(DesignTrackGrid grid)
 {
+  const auto write = _context.writeGuard();
   const auto assignments = trackAssignmentOwners();
   const auto id = design().floorplanStorage().createTrackGrid(std::move(grid));
   notifyTracksChanged(assignments);
@@ -127,6 +134,7 @@ DesignTrackGridId FloorplanService::createTrackGrid(DesignTrackGrid grid)
 
 void FloorplanService::updateTrackGrid(DesignTrackGridId id, DesignTrackGrid grid)
 {
+  const auto write = _context.writeGuard();
   const auto assignments = trackAssignmentOwners();
   design().floorplanStorage().updateTrackGrid(id, std::move(grid));
   notifyTracksChanged(assignments);
@@ -134,6 +142,7 @@ void FloorplanService::updateTrackGrid(DesignTrackGridId id, DesignTrackGrid gri
 
 bool FloorplanService::destroyTrackGrid(DesignTrackGridId id)
 {
+  const auto write = _context.writeGuard();
   if (!design().floorplanStorage().contains(id)) return false;
   const auto assignments = trackAssignmentOwners();
   const auto removed = design().floorplanStorage().destroyTrackGrid(id);
@@ -145,6 +154,7 @@ bool FloorplanService::destroyTrackGrid(DesignTrackGridId id)
 
 std::vector<DesignTrackGridId> FloorplanService::replaceTrackGrids(std::vector<DesignTrackGrid> grids)
 {
+  const auto write = _context.writeGuard();
   const auto assignments = trackAssignmentOwners();
   auto& floorplan = design().floorplanStorage();
   const auto old_ids = floorplan.trackGrids();
@@ -190,6 +200,7 @@ void FloorplanService::notifyTracksChanged(std::span<const GeometryOwner> assign
 
 DesignGCellGridId FloorplanService::createGCellGrid(DesignGCellGrid grid)
 {
+  const auto write = _context.writeGuard();
   const auto id = design().floorplanStorage().createGCellGrid(std::move(grid));
   notifyAfter(DatabaseChangeDomain::kFloorplan);
   return id;
@@ -197,12 +208,14 @@ DesignGCellGridId FloorplanService::createGCellGrid(DesignGCellGrid grid)
 
 void FloorplanService::updateGCellGrid(DesignGCellGridId id, DesignGCellGrid grid)
 {
+  const auto write = _context.writeGuard();
   design().floorplanStorage().updateGCellGrid(id, std::move(grid));
   notifyAfter(DatabaseChangeDomain::kFloorplan);
 }
 
 bool FloorplanService::destroyGCellGrid(DesignGCellGridId id)
 {
+  const auto write = _context.writeGuard();
   const auto removed = design().floorplanStorage().destroyGCellGrid(id);
   if (removed) {
     notifyAfter(DatabaseChangeDomain::kFloorplan);
@@ -212,6 +225,7 @@ bool FloorplanService::destroyGCellGrid(DesignGCellGridId id)
 
 std::vector<DesignGCellGridId> FloorplanService::replaceGCellGrids(std::vector<DesignGCellGrid> grids)
 {
+  const auto write = _context.writeGuard();
   auto& floorplan = design().floorplanStorage();
   const auto old_ids = floorplan.gcellGrids();
   std::vector<DesignGCellGridId> staged;
@@ -238,6 +252,7 @@ void FloorplanService::placeBlockPin(DesignBlockPinId pin,
                                      DesignOrientation orientation,
                                      DesignPlacementStatus placement_status)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   auto input = blockPinInput(netlist, pin);
   input.flags |= DesignIoPinPortFlag::kHasPlacement;
@@ -249,6 +264,7 @@ void FloorplanService::placeBlockPin(DesignBlockPinId pin,
 
 DesignBlockPinId FloorplanService::createBlockPin(DesignBlockTermId term, DesignBlockPinInput pin)
 {
+  const auto write = _context.writeGuard();
   const auto id = design().netlistStorage().createBlockPin(term, std::move(pin));
   invalidateBlockTermBounds(term);
   notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kPinAccess);
@@ -257,11 +273,13 @@ DesignBlockPinId FloorplanService::createBlockPin(DesignBlockTermId term, Design
 
 void FloorplanService::updateBlockPin(DesignBlockPinId pin, DesignBlockPinInput value)
 {
+  const auto write = _context.writeGuard();
   updateBlockPinValue(pin, std::move(value));
 }
 
 bool FloorplanService::destroyBlockPin(DesignBlockPinId pin)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   if (!netlist.contains(pin)) {
     return false;
@@ -282,12 +300,14 @@ std::vector<DesignBlockPinId> FloorplanService::replaceSelectedBlockPinPorts(
     std::span<const DesignBlockPinId> retired,
     std::vector<DesignBlockPinInput> replacements)
 {
+  const auto write = _context.writeGuard();
   return replaceBlockPinPorts(term, retired, std::move(replacements));
 }
 
 std::vector<DesignBlockPinId> FloorplanService::replaceAllBlockPinPorts(DesignBlockTermId term,
                                                                           std::vector<DesignBlockPinInput> replacements)
 {
+  const auto write = _context.writeGuard();
   const auto& netlist = design().netlistStorage();
   const auto ports = netlist.blockPins(term);
   const std::vector<DesignBlockPinId> retired{ports.begin(), ports.end()};
@@ -296,6 +316,7 @@ std::vector<DesignBlockPinId> FloorplanService::replaceAllBlockPinPorts(DesignBl
 
 void FloorplanService::updateBlockPinValue(DesignBlockPinId pin, DesignBlockPinInput value)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   const auto term = netlist.blockPin(pin).term;
   netlist.updateBlockPin(pin, std::move(value));
@@ -310,6 +331,7 @@ std::vector<DesignBlockPinId> FloorplanService::replaceBlockPinPorts(DesignBlock
                                                                        std::span<const DesignBlockPinId> retired,
                                                                        std::vector<DesignBlockPinInput> replacements)
 {
+  const auto write = _context.writeGuard();
   std::vector<GeometryOwner> owner_replacements;
   owner_replacements.reserve(retired.size());
   for (const auto pin : retired) {
@@ -325,6 +347,7 @@ std::vector<DesignBlockPinId> FloorplanService::replaceBlockPinPorts(DesignBlock
 
 void FloorplanService::setInstanceHalo(DesignInstanceId instance, DesignInstanceHalo halo, bool soft)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   auto value = netlist.instance(instance);
   value.halo = halo;
@@ -342,6 +365,7 @@ void FloorplanService::setInstanceHalo(DesignInstanceId instance, DesignInstance
 
 void FloorplanService::clearInstanceHalo(DesignInstanceId instance)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   auto value = netlist.instance(instance);
   value.halo = {};
@@ -354,6 +378,7 @@ void FloorplanService::clearInstanceHalo(DesignInstanceId instance)
 
 void FloorplanService::setInstanceRouteHalo(DesignInstanceId instance, DesignInstanceRouteHalo halo)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   auto value = netlist.instance(instance);
   value.route_halo = halo;
@@ -365,6 +390,7 @@ void FloorplanService::setInstanceRouteHalo(DesignInstanceId instance, DesignIns
 
 void FloorplanService::clearInstanceRouteHalo(DesignInstanceId instance)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   auto value = netlist.instance(instance);
   value.route_halo = {};

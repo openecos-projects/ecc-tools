@@ -153,6 +153,7 @@ void ConnectivityService::notifyAfter(DatabaseChangeDomain domains,
 
 DesignNetId ConnectivityService::createNet(DesignNet net, bool special)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   const auto id = special ? netlist.createSpecialNet(std::move(net)) : netlist.createNet(std::move(net));
   const std::array nets{id};
@@ -162,6 +163,7 @@ DesignNetId ConnectivityService::createNet(DesignNet net, bool special)
 
 bool ConnectivityService::deleteNet(DesignNetId net)
 {
+  const auto write = _context.writeGuard();
   if (!design().netlistStorage().contains(net)) {
     return false;
   }
@@ -215,6 +217,7 @@ bool ConnectivityService::deleteNet(DesignNetId net)
 
 void ConnectivityService::renameNet(DesignNetId net, std::string name)
 {
+  const auto write = _context.writeGuard();
   ensureNet(net);
   auto& netlist = design().netlistStorage();
   auto replacement = netlist.net(net);
@@ -226,6 +229,7 @@ void ConnectivityService::renameNet(DesignNetId net, std::string name)
 
 void ConnectivityService::setNetProperties(DesignNetId net, DesignNet properties)
 {
+  const auto write = _context.writeGuard();
   ensureNet(net);
   auto& netlist = design().netlistStorage();
   const bool was_must_join = isMustJoin(netlist, net);
@@ -242,6 +246,7 @@ void ConnectivityService::setNetProperties(DesignNetId net, DesignNet properties
 
 void ConnectivityService::setNetOptions(DesignNetId net, DesignNetOptions options)
 {
+  const auto write = _context.writeGuard();
   ensureNet(net);
   design().netlistStorage().setNetOptions(net, std::move(options));
   const std::array nets{net};
@@ -251,6 +256,7 @@ void ConnectivityService::setNetOptions(DesignNetId net, DesignNetOptions option
 
 void ConnectivityService::setNetAliases(DesignNetId net, DesignNetAliases aliases)
 {
+  const auto write = _context.writeGuard();
   ensureNet(net);
   design().netlistStorage().setNetAliases(net, std::move(aliases));
   const std::array nets{net};
@@ -261,6 +267,7 @@ void ConnectivityService::connect(DesignInstanceTermId term,
                                   DesignNetId net,
                                   std::span<const DesignNetId> allowed_source_nets)
 {
+  const auto write = _context.writeGuard();
   ensureInstanceTerm(term);
   ensureNet(net);
 
@@ -294,6 +301,7 @@ void ConnectivityService::connect(DesignBlockTermId term,
                                   DesignNetId net,
                                   std::span<const DesignNetId> allowed_source_nets)
 {
+  const auto write = _context.writeGuard();
   ensureBlockTerm(term);
   ensureNet(net);
 
@@ -337,6 +345,7 @@ void ConnectivityService::reconnect(DesignBlockTermId term,
 
 void ConnectivityService::disconnect(DesignInstanceTermId term, DesignNetId net)
 {
+  const auto write = _context.writeGuard();
   ensureInstanceTerm(term);
   ensureNet(net);
   auto& netlist = design().netlistStorage();
@@ -355,6 +364,7 @@ void ConnectivityService::disconnect(DesignInstanceTermId term, DesignNetId net)
 
 void ConnectivityService::disconnect(DesignBlockTermId term, DesignNetId net)
 {
+  const auto write = _context.writeGuard();
   ensureBlockTerm(term);
   ensureNet(net);
   auto& netlist = design().netlistStorage();
@@ -372,6 +382,7 @@ void ConnectivityService::disconnect(DesignBlockTermId term, DesignNetId net)
 
 void ConnectivityService::disconnect(DesignInstanceTermId term)
 {
+  const auto write = _context.writeGuard();
   ensureInstanceTerm(term);
   auto& netlist = design().netlistStorage();
   const auto& value = netlist.instanceTerm(term);
@@ -392,6 +403,7 @@ void ConnectivityService::disconnect(DesignInstanceTermId term)
 
 void ConnectivityService::disconnect(DesignBlockTermId term)
 {
+  const auto write = _context.writeGuard();
   ensureBlockTerm(term);
   auto& netlist = design().netlistStorage();
   const auto& value = netlist.blockTerm(term);
@@ -411,6 +423,7 @@ void ConnectivityService::disconnect(DesignBlockTermId term)
 
 void ConnectivityService::disconnectAll(DesignNetId net)
 {
+  const auto write = _context.writeGuard();
   ensureNet(net);
   auto& netlist = design().netlistStorage();
   const auto instance_terms = netlist.resolvedInstancePins(net);
@@ -436,6 +449,7 @@ void ConnectivityService::replaceNetConnections(DesignNetId net,
                                                  std::span<const DesignBlockTermId> block_terms,
                                                  std::span<const DesignNetId> allowed_source_nets)
 {
+  const auto write = _context.writeGuard();
   ensureNet(net);
   ensureAllowedSources(net, allowed_source_nets);
   auto& netlist = design().netlistStorage();
@@ -500,6 +514,7 @@ void ConnectivityService::replaceNetConnections(DesignNetId net,
 
 DesignBlockTermId ConnectivityService::createBlockTerm(DesignBlockTerm term, std::vector<DesignBlockPinInput> pins)
 {
+  const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
   const bool has_geometry = !pins.empty();
   const auto id = netlist.createBlockTerm(std::move(term), std::move(pins));
@@ -511,6 +526,7 @@ DesignBlockTermId ConnectivityService::createBlockTerm(DesignBlockTerm term, std
 
 bool ConnectivityService::deleteBlockTerm(DesignBlockTermId term)
 {
+  const auto write = _context.writeGuard();
   if (!design().netlistStorage().contains(term)) {
     return false;
   }
@@ -541,6 +557,7 @@ bool ConnectivityService::deleteBlockTerm(DesignBlockTermId term)
 
 void ConnectivityService::renameBlockTerm(DesignBlockTermId term, std::string name)
 {
+  const auto write = _context.writeGuard();
   ensureBlockTerm(term);
   auto& netlist = design().netlistStorage();
   auto replacement = netlist.blockTerm(term);
