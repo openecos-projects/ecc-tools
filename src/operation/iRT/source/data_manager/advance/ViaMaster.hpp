@@ -38,6 +38,7 @@ class ViaMaster
   std::vector<PlanarRect>& get_cut_shape_list() { return _cut_shape_list; }
   int32_t get_cut_layer_idx() const { return _cut_layer_idx; }
   // const getter
+  const std::string& get_via_name() const { return _via_name; }
   const LayerRect& get_above_enclosure() const { return _above_enclosure; }
   const LayerRect& get_below_enclosure() const { return _below_enclosure; }
   // setter

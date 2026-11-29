@@ -148,3 +148,4 @@ bool VerilogRead::createDbAutoTop(std::string file, const verilog::SourceOptions
   return createDb(std::move(file), {}, options);
 }
 }  // namespace idb
+

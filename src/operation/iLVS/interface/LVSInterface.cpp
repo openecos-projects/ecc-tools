@@ -39,6 +39,8 @@
 #include "Utility.hpp"
 #include "idm.h"
 
+#include <utility>
+
 namespace ilvs {
 
 // public
@@ -49,6 +51,11 @@ LVSInterface& LVSInterface::getInst()
     _lvs_interface_instance = new LVSInterface();
   }
   return *_lvs_interface_instance;
+}
+
+void LVSInterface::setDatabaseWrapper(std::function<void()> database_wrapper)
+{
+  _database_wrapper = std::move(database_wrapper);
 }
 
 void LVSInterface::destroyInst()
@@ -141,6 +148,19 @@ void LVSInterface::destroyLVS()
   Logger::destroyInst();
 }
 
+void LVSInterface::abortLVS() noexcept
+{
+  try {
+    LVSReporter::destroyInst();
+    PDNChecker::destroyInst();
+    RoutingChecker::destroyInst();
+    EntityChecker::destroyInst();
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  } catch (...) {
+  }
+}
+
 #endif
 
 #endif
@@ -166,6 +186,10 @@ void LVSInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
 void LVSInterface::wrapDatabase()
 {
+  if (_database_wrapper) {
+    _database_wrapper();
+    return;
+  }
   Monitor wrap_monitor;
   if (dmInst->get_config().get_def_path().empty()) {
     LVSLOG.error(Loc::current(), "Direct iLVS database wrapping requires def_init before init_lvs.");

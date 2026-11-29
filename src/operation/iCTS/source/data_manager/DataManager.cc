@@ -348,6 +348,11 @@ auto DataManager::getInst() -> DataManager&
   return *_instance;
 }
 
+auto DataManager::setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void
+{
+  _design_source = std::move(source);
+}
+
 void DataManager::destroyInst()
 {
   _instance = nullptr;
@@ -408,13 +413,22 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     return status;
   }
 
-  auto* idb_builder = dmInst->get_idb_builder();
-  if (idb_builder == nullptr) {
-    _state = CTSRunState::kFailed;
-    CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-    return failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable.");
+  if (_design_source != nullptr) {
+    if (!_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
+      _state = CTSRunState::kFailed;
+      CTSLOG.warn(Loc::current(), "CTS design source is not ready.");
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready");
+    }
+    _wrapper.init(_design_source);
+  } else {
+    auto* idb_builder = dmInst->get_idb_builder();
+    if (idb_builder == nullptr) {
+      _state = CTSRunState::kFailed;
+      CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable.");
+    }
+    _wrapper.init(idb_builder);
   }
-  _wrapper.init(idb_builder);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
 
   auto status = readClockData();
@@ -443,22 +457,23 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
 auto DataManager::readClockData() -> DataManagerStatus
 {
   SdcClockData sdc_clock_data;
-  const auto sdc_path = dmInst->get_config().get_sdc_path();
-  if (!sdc_path.empty()) {
+  if (_design_source != nullptr) {
+    sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
+  } else if (!dmInst->get_config().get_sdc_path().empty()) {
     // Populate the shared raw Liberty generation once; native STA reuses it.
     static_cast<void>(_wrapper.queryLibertyRevision());
     sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir());
-    if (!sdc_clock_data.ok()) {
-      auto status = failureStatus(DataManagerStatusCode::kExternalDataError, "sdc_constraints_rejected");
-      status.diagnostics = std::move(sdc_clock_data.diagnostics);
-      bool first_diagnostic = true;
-      for (const auto& diagnostic : status.diagnostics) {
-        status.message += first_diagnostic ? ": " : "; ";
-        status.message += diagnostic;
-        first_diagnostic = false;
-      }
-      return status;
+  }
+  if (!sdc_clock_data.ok()) {
+    auto status = failureStatus(DataManagerStatusCode::kExternalDataError, "sdc_constraints_rejected");
+    status.diagnostics = std::move(sdc_clock_data.diagnostics);
+    bool first_diagnostic = true;
+    for (const auto& diagnostic : status.diagnostics) {
+      status.message += first_diagnostic ? ": " : "; ";
+      status.message += diagnostic;
+      first_diagnostic = false;
     }
+    return status;
   }
   // The design rules are settled before anything downstream reads a budget, because
   // SDC is their authority and the configuration is only the fallback.
@@ -621,7 +636,9 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       .worker_count = Wrapper::queryParallelWorkerCount(),
   });
   Monitor graph_monitor;
-  _timing_graph = _wrapper.collectTimingGraph();
+  // External sources resolve the model layer and optional physical anchor.
+  // The legacy wrapper retains its platform configuration.
+  _timing_graph = _wrapper.collectTimingGraph(routing_layers.front(), _config.get_routing_layer_1st());
   const double graph_wall_s = graph_monitor.getElapsedSeconds();
   const double graph_cpu_s = graph_monitor.getCPUSeconds();
   if (!_timing_graph->complete()) {

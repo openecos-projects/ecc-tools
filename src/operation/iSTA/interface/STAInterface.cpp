@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "ClockTreeGraphExporter.hpp"
 #include "MinTimingDataExporter.hpp"
@@ -132,6 +133,16 @@ STAInterface& STAInterface::getInst()
   return *_sta_interface_instance;
 }
 
+void STAInterface::setDatabaseWrapper(std::function<void(const NativeTimingInputs&)> database_wrapper)
+{
+  _database_wrapper = std::move(database_wrapper);
+}
+
+void STAInterface::setTimingInputs(NativeTimingInputs inputs)
+{
+  _native_timing_inputs = std::move(inputs);
+}
+
 void STAInterface::destroyInst()
 {
   if (_sta_interface_instance != nullptr) {
@@ -176,16 +187,19 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   STALOG.info(Loc::current(), "Starting...");
 
   DataManager::initInst();
-  readDesign(config_map);
+  readDesign(config_map, scope);
   DelayCalculator::initInst();
   SdcCommand::initInst();
   sdc::registerSdcCommands(SdcCommand::getInst());
   if (config_map.contains("-hierarchy_verilog")) {
     const auto file = std::any_cast<std::string>(config_map.at("-hierarchy_verilog"));
+    if (!file.empty() && _database_wrapper) {
+      throw std::invalid_argument("-hierarchy_verilog is unsupported with an external design source");
+    }
     if (!file.empty())
       readHierarchy(STADM.getDatabase().network(), *dmInst->get_idb_layout(), file);
   }
-  if (scope == InputScope::kTiming)
+  if (scope == InputScope::kTiming && !_database_wrapper)
     ReadParasitics(STADM.getDatabase().parasitics(), STADM.getDatabase().network()).read();
   // Simulation values are derived from constraints and are rebuilt by analysis.
   STADM.getDatabase().graph().simValues().clear();
@@ -351,6 +365,24 @@ void STAInterface::destroySTA()
 #endif
 }
 
+void STAInterface::abortSTA() noexcept
+{
+  try {
+    // The current iSTA lifecycle only owns these session singletons.  Their
+    // destroy functions are idempotent, so this also covers failures between
+    // DataManager and SdcCommand initialization.
+    DelayCalculator::destroyInst();
+    SdcCommand::destroyInst();
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  } catch (...) {
+  }
+  _initialized = false;
+  _model_ready = false;
+  _timing_ready = false;
+  _analyzed_sdc_revision = 0;
+}
+
 bool STAInterface::isTimingReady() const
 {
   return _initialized && _timing_ready && DataManager::isInitialized() && _analyzed_sdc_revision == STADM.getDatabase().sdc().revision();
@@ -396,14 +428,38 @@ ClockTreeGraphData STAInterface::exportClockTreeGraph()
   return ista::exportClockTreeGraph(STADM.getDatabase());
 }
 
-void STAInterface::readDesign(std::map<std::string, std::any>& config_map)
+void STAInterface::wrapDatabase()
+{
+  wrapDatabase(InputScope::kTiming);
+}
+
+void STAInterface::wrapDatabase(InputScope scope)
+{
+  if (_database_wrapper) {
+    STADM.getDatabase().sdc().set_sdc_file_path(_native_timing_inputs.sdc_path);
+    if (scope == InputScope::kConstraints) {
+      _database_wrapper(NativeTimingInputs{.liberty_libraries = _native_timing_inputs.liberty_libraries,
+                                          .sdc_path = _native_timing_inputs.sdc_path});
+    } else {
+      _database_wrapper(_native_timing_inputs);
+    }
+    return;
+  }
+
+  STADM.getDatabase().sdc().set_sdc_file_path(dmInst->get_config().get_sdc_path());
+  readNetwork(STADM.getDatabase().network());
+  ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).read(STADM.getConfig().min_lib_paths);
+}
+
+void STAInterface::readDesign(std::map<std::string, std::any>& config_map, InputScope scope)
 {
   Monitor monitor;
   STALOG.info(Loc::current(), "Starting...");
   STADM.readConfig(config_map);
-  STADM.getDatabase().sdc().set_sdc_file_path(dmInst->get_config().get_sdc_path());
-  readNetwork(STADM.getDatabase().network());
-  ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).read(STADM.getConfig().min_lib_paths);
+  wrapDatabase(scope);
+  if (_database_wrapper) {
+    ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).checkCellReferences();
+  }
   STADM.buildDesign();
   STALOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }

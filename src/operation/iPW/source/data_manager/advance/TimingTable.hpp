@@ -27,6 +27,12 @@ class TimingTable
   TimingTable() = default;
   ~TimingTable() = default;
   // getter
+  // These views are intentionally read-only.  Power-adapter diagnostics need
+  // to compare the Liberty tables consumed by iPW without exposing mutable
+  // table storage to callers.
+  TimingTableVariableType get_variable_type1() const { return _variable_type1; }
+  const std::vector<std::vector<double>>& get_axis_list() const { return _axis_list; }
+  const std::vector<double>& get_value_list() const { return _value_list; }
   // setter
   void set_variable_type1(const TimingTableVariableType& variable_type1) { _variable_type1 = variable_type1; }
   void set_axis_list(const std::vector<std::vector<double>>& axis_list) { _axis_list = axis_list; }

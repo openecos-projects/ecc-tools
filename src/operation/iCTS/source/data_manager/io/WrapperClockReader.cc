@@ -41,6 +41,7 @@
 #include "LibParserCpp.hh"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "CtsDesignSource.hh"
 #include "adapter/sdc/ClockTrace.hh"
 #include "builder.h"
 #include "def_service.h"
@@ -1155,11 +1156,22 @@ class Wrapper::CtsClockReader
 
 auto Wrapper::readClocks(Design& design, const std::vector<std::pair<std::string, std::string>>& clock_net_pairs) -> bool
 {
+  if (_design_source != nullptr) {
+    std::vector<ClockTraceClockTarget> targets;
+    targets.reserve(clock_net_pairs.size());
+    for (const auto& [clock_name, net_name] : clock_net_pairs) {
+      targets.push_back(ClockTraceClockTarget{.clock_name = clock_name, .clock_net_name = net_name});
+    }
+    return _design_source->readTraceClockTargets(design, targets);
+  }
   return CtsClockReader(*this, design).readClocks(clock_net_pairs);
 }
 
 auto Wrapper::readTraceClockTargets(Design& design, const std::vector<ClockTraceClockTarget>& clock_targets) -> bool
 {
+  if (_design_source != nullptr) {
+    return _design_source->readTraceClockTargets(design, clock_targets);
+  }
   return CtsClockReader(*this, design).readTraceClockTargets(clock_targets);
 }
 

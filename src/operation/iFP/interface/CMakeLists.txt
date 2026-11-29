@@ -6,9 +6,7 @@ else()
     set(CMAKE_BUILD_TYPE "Release")
 endif()
 
-add_library(ifp_interface
-    ${IFP_INTERFACE}/FPInterface.cpp
-)
+add_library(ifp_interface ${IFP_INTERFACE}/FPInterface.cpp)
 
 target_link_libraries(ifp_interface
     PRIVATE

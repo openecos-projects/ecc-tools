@@ -347,7 +347,7 @@ void PinAccessor::initAccessPointList(PAModel& pa_model, bool enable_via_candida
       access_point_list = getAccessPointList(pa_model, pa_pin->get_pin_idx(), legal_shape_list);
     }
     if (access_point_list.empty()) {
-      RTLOG.error(Loc::current(), "No access point was generated!");
+      RTLOG.error(Loc::current(), "No access point was generated for pin ", pa_pin->get_pin_name(), "!");
     }
     if (enable_via_candidates && selected_access_point.get_real_coord() != PlanarCoord(-1, -1)) {
       bool selected_coord_exists = false;

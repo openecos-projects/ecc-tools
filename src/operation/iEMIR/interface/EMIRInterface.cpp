@@ -17,6 +17,7 @@
 #include "EMIRInterface.hpp"
 
 #include <filesystem>
+#include <utility>
 
 #include "DataManager.hpp"
 #include "EMAnalyzer.hpp"
@@ -46,6 +47,11 @@ EMIRInterface& EMIRInterface::getInst()
     _emir_interface_instance = new EMIRInterface();
   }
   return *_emir_interface_instance;
+}
+
+void EMIRInterface::setDatabaseWrapper(std::function<void()> database_wrapper)
+{
+  _database_wrapper = std::move(database_wrapper);
 }
 
 void EMIRInterface::destroyInst()
@@ -104,7 +110,7 @@ void EMIRInterface::initEMIR(std::map<std::string, std::any> config_map)
     }
     if (!fs::is_regular_file(input)) throw std::invalid_argument("cannot read input file: " + path);
   }
-  if (!dmInst->get_idb_design() || !dmInst->get_idb_layout())
+  if (!hasDatabaseWrapper() && (!dmInst->get_idb_design() || !dmInst->get_idb_layout()))
     throw std::invalid_argument("load DEF/LEF before initializing EMIR");
   // clang-format off
   EMIRLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
@@ -181,6 +187,19 @@ void EMIRInterface::destroyEMIR()
   Logger::destroyInst();
 }
 
+void EMIRInterface::abortEMIR() noexcept
+{
+  try {
+    EMIRReporter::destroyInst();
+    EMAnalyzer::destroyInst();
+    IRAnalyzer::destroyInst();
+    GraphBuilder::destroyInst();
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  } catch (...) {
+  }
+}
+
 #endif
 
 #endif
@@ -234,6 +253,10 @@ void EMIRInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
 void EMIRInterface::wrapDatabase()
 {
+  if (_database_wrapper) {
+    _database_wrapper();
+    return;
+  }
   wrapDBInfo();
   wrapInstanceIdSet();
   wrapPowerNetList();

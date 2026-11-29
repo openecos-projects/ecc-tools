@@ -480,12 +480,14 @@ void IdbViaMaster::set_layer_shape(IdbViaLayerIndex layer_index)
       _layer_shape_bottom->set_type_rect();
       enclosure_x = master_generate->get_enclosure_bottom_x();
       enclosure_y = master_generate->get_enclosure_bottom_y();
+      const int32_t offset_x = master_generate->get_offset_bottom_x();
+      const int32_t offset_y = master_generate->get_offset_bottom_y();
 
       IdbRect* cut_bouding_rect = master_generate->get_cut_bouding_rect();
-      int ll_x = cut_bouding_rect->get_low_x() - enclosure_x;
-      int ll_y = cut_bouding_rect->get_low_y() - enclosure_y;
-      int ur_x = cut_bouding_rect->get_high_x() + enclosure_x;
-      int ur_y = cut_bouding_rect->get_high_y() + enclosure_y;
+      int ll_x = cut_bouding_rect->get_low_x() - enclosure_x + offset_x;
+      int ll_y = cut_bouding_rect->get_low_y() - enclosure_y + offset_y;
+      int ur_x = cut_bouding_rect->get_high_x() + enclosure_x + offset_x;
+      int ur_y = cut_bouding_rect->get_high_y() + enclosure_y + offset_y;
       _layer_shape_bottom->add_rect(IdbRect(ll_x, ll_y, ur_x, ur_y));
 
     } else if (layer_index == IdbViaLayerIndex::kLayerTop) {
@@ -493,12 +495,14 @@ void IdbViaMaster::set_layer_shape(IdbViaLayerIndex layer_index)
       _layer_shape_top->set_type_rect();
       enclosure_x = master_generate->get_enclosure_top_x();
       enclosure_y = master_generate->get_enclosure_top_y();
+      const int32_t offset_x = master_generate->get_offset_top_x();
+      const int32_t offset_y = master_generate->get_offset_top_y();
 
       IdbRect* cut_bouding_rect = master_generate->get_cut_bouding_rect();
-      int ll_x = cut_bouding_rect->get_low_x() - enclosure_x;
-      int ll_y = cut_bouding_rect->get_low_y() - enclosure_y;
-      int ur_x = cut_bouding_rect->get_high_x() + enclosure_x;
-      int ur_y = cut_bouding_rect->get_high_y() + enclosure_y;
+      int ll_x = cut_bouding_rect->get_low_x() - enclosure_x + offset_x;
+      int ll_y = cut_bouding_rect->get_low_y() - enclosure_y + offset_y;
+      int ur_x = cut_bouding_rect->get_high_x() + enclosure_x + offset_x;
+      int ur_y = cut_bouding_rect->get_high_y() + enclosure_y + offset_y;
       _layer_shape_top->add_rect(IdbRect(ll_x, ll_y, ur_x, ur_y));
     } else {
       _layer_shape_cut->set_layer(master_generate->get_layer_cut());

@@ -735,6 +735,14 @@ void PyPlaceDB::set(idm::DataManager* db, int numRoutingGridsX, int numRoutingGr
   yl = core->get_bounding_box()->get_low_y();
   xh = core->get_bounding_box()->get_high_x();
   yh = core->get_bounding_box()->get_high_y();
+  // A placement-only database has no routing capacities or demand maps.
+  // Keep its optional routing extent defined instead of exporting garbage.
+  routing_grid_xl = xl;
+  routing_grid_yl = yl;
+  routing_grid_xh = xh;
+  routing_grid_yh = yh;
+  routing_grids_size_x = 0;
+  routing_grids_size_y = 0;
 
   assert(yl >= 0 && xl >= 0 && xh > xl && yh > yl);
   row_height = db->get_idb_layout()->get_rows()->get_row_height();

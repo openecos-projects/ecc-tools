@@ -2,14 +2,39 @@
 #pragma once
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "ClockTreeData.hpp"
 #include "TimingData.hpp"
 
+namespace idb {
+class LibLibrary;
+}  // namespace idb
+
+namespace spef {
+class SpefReader;
+}  // namespace spef
+
+namespace vcd {
+class VcdReader;
+}  // namespace vcd
+
 namespace ista {
 #define STAI (ista::STAInterface::getInst())
+
+// External design sources borrow timing inputs from the surrounding command
+// layer. The caller owns every pointed-to reader and library.
+struct NativeTimingInputs
+{
+  std::vector<idb::LibLibrary*> liberty_libraries;
+  spef::SpefReader* spef_reader = nullptr;
+  vcd::VcdReader* vcd_reader = nullptr;
+  std::string sdc_path;
+  std::string spef_path;
+};
 
 // Cross-tool entry to the shared STA session. Calls must be serialized with
 // design/database mutation; this interface does not provide independent sessions.
@@ -19,7 +44,7 @@ class STAInterface
   static STAInterface& getInst();
   static void destroyInst();
 
-  // Uses the design already loaded in iDB. runSTA() makes timing export ready.
+  // Uses the design loaded in iDB or provided by an external source. runSTA() makes timing export ready.
   bool initSTA(std::map<std::string, std::any> config_map);
   // Load only the native Network, shared Liberty and SDC; do not import SPEF or
   // run timing. Exceptions become owned diagnostics. Caller owns session cleanup.
@@ -31,6 +56,17 @@ class STAInterface
   // Export the effective constraints after initSTA(); timing need not be run.
   void writeSdc(const std::string& file_path);
   void destroySTA();
+  // Release a failed or partly initialized session without emitting output.
+  void abortSTA() noexcept;
+
+  // Passing an empty callback restores the normal iDB input path. The current
+  // inputs are supplied at invocation so callers may update them between runs.
+  void setDatabaseWrapper(std::function<void(const NativeTimingInputs&)> database_wrapper);
+  void setTimingInputs(NativeTimingInputs inputs);
+  // Populate iSTA's owned domains from the selected source. This is public for
+  // focused source-adapter tests; normal callers should use initSTA().
+  void wrapDatabase();
+
   bool isInitialized() const { return _initialized; }
   bool isModelReady() const { return _model_ready; }
   bool isTimingReady() const;
@@ -54,7 +90,11 @@ class STAInterface
     kConstraints
   };
   bool initialize(std::map<std::string, std::any> config_map, InputScope scope);
-  void readDesign(std::map<std::string, std::any>& config_map);
+  void readDesign(std::map<std::string, std::any>& config_map, InputScope scope);
+  void wrapDatabase(InputScope scope);
+
+  std::function<void(const NativeTimingInputs&)> _database_wrapper;
+  NativeTimingInputs _native_timing_inputs;
 
   bool _initialized = false;
   bool _model_ready = false;

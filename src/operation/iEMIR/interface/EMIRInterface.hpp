@@ -19,6 +19,7 @@
 #include <any>
 #include <cstdint>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -58,6 +59,8 @@ class EMIRInterface
   void initEMIR(std::map<std::string, std::any> config_map);
   void runEMIR();
   void destroyEMIR();
+  // Releases an incomplete read-only session without producing reports.
+  void abortEMIR() noexcept;
 #endif
 
 #endif
@@ -70,6 +73,9 @@ class EMIRInterface
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
+  // An empty provider uses the unchanged main iDB projection.
+  void setDatabaseWrapper(std::function<void()> database_wrapper);
+  [[nodiscard]] bool hasDatabaseWrapper() const noexcept { return static_cast<bool>(_database_wrapper); }
   void wrapDBInfo();
   void wrapInstanceIdSet();
   void wrapPowerNetList();
@@ -94,6 +100,7 @@ class EMIRInterface
 
  private:
   static EMIRInterface* _emir_interface_instance;
+  std::function<void()> _database_wrapper;
 
   EMIRInterface() = default;
   EMIRInterface(const EMIRInterface& other) = delete;

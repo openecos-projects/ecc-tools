@@ -54,6 +54,7 @@ class RawLibertyGeneration;
 
 namespace icts {
 
+class CtsDesignSource;
 class Clock;
 class Config;
 class Design;
@@ -319,6 +320,8 @@ class Wrapper
 
   // Initialize with idb builder
   auto init(idb::IdbBuilder* idb) -> void;
+  // Use a backend without exposing its database types to CTS.
+  auto init(std::shared_ptr<CtsDesignSource> source) -> void;
 
   // Reset wrapper
   auto reset() -> void;
@@ -375,11 +378,11 @@ class Wrapper
   };
 
   auto queryDbUnit() const -> std::optional<int32_t>;
+  auto is_design_ready() const -> bool;
+  auto is_layout_ready() const -> bool;
   auto queryCellSupplyVoltage(const std::string& cell_master) const -> std::optional<double>;
   auto queryLibertyRevision() const -> std::uint64_t;
   static auto queryParallelWorkerCount() -> std::size_t;
-  auto is_design_ready() const -> bool { return _idb_design != nullptr; }
-  auto is_layout_ready() const -> bool { return _idb != nullptr && _idb_layout != nullptr; }
   auto queryWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
   auto queryWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
   auto queryRequiredWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> double;
@@ -433,7 +436,10 @@ class Wrapper
   auto writeClocks(Design& design, const std::vector<Clock*>& clocks) -> bool;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
-  auto collectTimingGraph() const -> WrapperTimingGraph;
+  // An external source maps model routing layers to its physical technology.
+  // The legacy iDB implementation retains its platform-configured anchor.
+  auto collectTimingGraph(std::optional<unsigned> routing_layer = std::nullopt,
+                          std::string_view routing_anchor_name = {}) const -> WrapperTimingGraph;
   auto withinCore(int32_t point_x, int32_t point_y) const -> std::optional<bool>;
 
  private:
@@ -474,6 +480,7 @@ class Wrapper
   mutable std::uint64_t _liberty_revision = 0U;
   mutable std::shared_ptr<const idm::RawLibertyGeneration> _liberty_generation;
   mutable std::unordered_map<std::string, idb::LibCell*> _lib_cell_by_master;
+  std::shared_ptr<CtsDesignSource> _design_source;
 
   std::unordered_map<Inst*, idb::IdbInstance*> _cts2idb_inst_map;
   std::unordered_map<idb::IdbInstance*, Inst*> _idb2cts_inst_map;

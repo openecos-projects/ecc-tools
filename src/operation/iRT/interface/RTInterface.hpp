@@ -19,6 +19,7 @@
 #include <any>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -39,6 +40,7 @@ class IdbRegularWireSegment;
 }  // namespace idb
 
 namespace irt {
+class RTDesignSource;
 class RoutingLayer;
 class CutLayer;
 class Violation;
@@ -81,6 +83,9 @@ class RTInterface
   void runERT(std::map<std::string, std::any> config_map);
   bool runRT();
   void destroyRT();
+  // Releases a partially initialized run without publishing routing results.
+  // Callers use this after an algorithm failure before detaching the source.
+  void abortRT();
 #endif
 
 #endif
@@ -90,6 +95,9 @@ class RTInterface
 #if 1  // TopData
 
 #if 1  // input
+  // The source and its backing database outlive the routing session. A null
+  // source selects the original iDB input/output path.
+  void setDesignSource(std::shared_ptr<RTDesignSource> source);
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
@@ -150,14 +158,20 @@ class RTInterface
 
  private:
   static RTInterface* _rt_interface_instance;
+  std::shared_ptr<RTDesignSource> _design_source;
 
   RTInterface() = default;
   RTInterface(const RTInterface& other) = delete;
   RTInterface(RTInterface&& other) = delete;
-  ~RTInterface() = default;
+  ~RTInterface();
   RTInterface& operator=(const RTInterface& other) = delete;
   RTInterface& operator=(RTInterface&& other) = delete;
+  void abortIDRC();
   // function
+  bool _rt_initialized = false;
+  bool _topo_initialized = false;
+  bool _drc_engine_initialized = false;
+  bool _idrc_initialized = false;
   void initRegionRoute();
   void initNetSteinerLengthMap();
   void destroyRT(bool write_result);

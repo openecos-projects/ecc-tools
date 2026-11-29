@@ -54,6 +54,10 @@ class ReadLiberty
  public:
   ReadLiberty(LibertyLibrary& liberty, const Network& network) : _liberty(liberty), _network(network) {}
   void read(const std::vector<std::string>& min_lib_paths = {});
+  // Native database users supply the already parsed libraries explicitly.
+  // This overload deliberately has no DataManager dependency.
+  void read(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths = {});
+  void checkCellReferences() const;
   void readPort(LibertyCell& timing_cell, idb::LibPort* lib_port);
   LogicExpression readLogicExpression(const std::string& expression_string);
 
@@ -61,7 +65,6 @@ class ReadLiberty
   LibertyLibrary& _liberty;
   const Network& _network;
   void readCells(const std::vector<idb::LibLibrary*>& lib_list, const std::vector<std::string>& min_lib_paths);
-  void checkCellReferences() const;
   void readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list);
   idb::LibLibrary* findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list);
   TimingCapacitiveUnit capacitanceUnit(idb::LibLibrary* lib_library);

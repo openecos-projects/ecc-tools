@@ -55,10 +55,19 @@ void DataManager::destroyInst()
 
 void DataManager::input(std::map<std::string, std::any>& config_map)
 {
+  input(config_map, {});
+}
+
+void DataManager::input(std::map<std::string, std::any>& config_map, std::function<void()> database_wrapper)
+{
   auto monitor = Monitor::create();
   DRCLOG.info(Loc::current(), "Starting...");
   wrapConfig(config_map);
-  wrapDatabase();
+  if (database_wrapper) {
+    database_wrapper();
+  } else {
+    wrapDatabase();
+  }
   buildConfig();
   buildDatabase();
   printConfig();
@@ -68,16 +77,10 @@ void DataManager::input(std::map<std::string, std::any>& config_map)
 
 void DataManager::inputDatabase(std::map<std::string, std::any>& config_map, Database database)
 {
-  auto monitor = Monitor::create();
-  DRCLOG.info(Loc::current(), "Starting...");
-  wrapConfig(config_map);
-  _database = std::move(database);
-  wrapLayerInfo();
-  buildConfig();
-  buildDatabase();
-  printConfig();
-  printDatabase();
-  DRCLOG.info(Loc::current(), "Completed", monitor ? monitor->getStatsInfo() : "");
+  input(config_map, [&] {
+    _database = std::move(database);
+    wrapLayerInfo();
+  });
 }
 
 #if 1  // 获得唯一的pitch

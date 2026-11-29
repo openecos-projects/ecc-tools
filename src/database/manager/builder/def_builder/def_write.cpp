@@ -538,6 +538,18 @@ int32_t DefWrite::write_via()
           master_generate->get_enclosure_bottom_y(), master_generate->get_enclosure_top_x(), master_generate->get_enclosure_top_y(),
           master_generate->get_cut_rows(), master_generate->get_cut_cols());
 
+      const auto origin_x = master_generate->get_original_offset_x();
+      const auto origin_y = master_generate->get_original_offset_y();
+      if (origin_x != 0 || origin_y != 0) {
+        writestr(" + ORIGIN %d %d\n", origin_x, origin_y);
+      }
+      const auto bottom_x = master_generate->get_offset_bottom_x();
+      const auto bottom_y = master_generate->get_offset_bottom_y();
+      const auto top_x = master_generate->get_offset_top_x();
+      const auto top_y = master_generate->get_offset_top_y();
+      if (bottom_x != 0 || bottom_y != 0 || top_x != 0 || top_y != 0) {
+        writestr(" + OFFSET %d %d %d %d\n", bottom_x, bottom_y, top_x, top_y);
+      }
       if (nullptr != master_generate->get_patttern()) {
         writestr(" + PATTERN %s \n", master_generate->get_patttern()->get_pattern_string().c_str());
       }
@@ -756,6 +768,10 @@ int32_t DefWrite::write_blockage()
       IdbPlacementBlockage* placement_blockage = dynamic_cast<IdbPlacementBlockage*>(blockage);
 
       writestr("    - PLACEMENT ");
+
+      if (placement_blockage->is_soft()) {
+        writestr("+ SOFT ");
+      }
 
       if (placement_blockage->is_pushdown() == true) {
         writestr("+ PUSHDOWN ");

@@ -16,6 +16,9 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "RTInterface.hpp"
+#include "RTDesignSource.hpp"
+
+#include <utility>
 
 #include "DRCEngine.hpp"
 #include "DRCInterface.hpp"
@@ -54,6 +57,13 @@ void RTInterface::destroyInst()
   }
 }
 
+RTInterface::~RTInterface() = default;
+
+void RTInterface::setDesignSource(std::shared_ptr<RTDesignSource> source)
+{
+  _design_source = std::move(source);
+}
+
 #if 1  // 外部调用RT的API
 
 #if 1  // iRT
@@ -82,6 +92,7 @@ void RTInterface::initRT(std::map<std::string, std::any> config_map)
   TOPOBuilder::initInst();
   DRCEngine::initInst();
   GDSPlotter::initInst();
+  _rt_initialized = true;
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -92,6 +103,7 @@ void RTInterface::runERT(std::map<std::string, std::any> config_map)
   RTLOG.info(Loc::current(), "Starting...");
 
   RTTB.init();
+  _topo_initialized = true;
   RTGP.init();
 
   EarlyRouter::initInst();
@@ -99,6 +111,7 @@ void RTInterface::runERT(std::map<std::string, std::any> config_map)
   EarlyRouter::destroyInst();
 
   RTTB.destroy();
+  _topo_initialized = false;
   RTGP.destroy();
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -112,7 +125,9 @@ bool RTInterface::runRT()
   RTLOG.info(Loc::current(), "Starting...");
 
   RTTB.init();
+  _topo_initialized = true;
   RTGP.init();
+  _drc_engine_initialized = true;
   RTDE.init();
 
   PinAccessor::initInst();
@@ -148,8 +163,10 @@ bool RTInterface::runRT()
   }
 
   RTTB.destroy();
+  _topo_initialized = false;
   RTGP.destroy();
   RTDE.destroy();
+  _drc_engine_initialized = false;
 
   RTLOG.info(Loc::current(), completed ? "Completed" : "Stopped early", monitor.getStatsInfo());
   if (!completed) {
@@ -255,6 +272,43 @@ void RTInterface::destroyRT()
   destroyRT(true);
 }
 
+void RTInterface::abortRT()
+{
+  // runRT owns these short-lived workers between their init/destroy pairs.
+  // An exception skips the pair's trailing destroy call, so release them
+  // before the persistent DataManager is torn down.
+  PinAccessor::destroyInst();
+  GlobalRouter::destroyInst();
+  TARouter::destroyInst();
+  DetailedRouter::destroyInst();
+  ViolationReporter::destroyInst();
+  EarlyRouter::destroyInst();
+  // RTDE may fail while iDRC is still only partially initialized, so do not
+  // rely on _idrc_initialized as the cleanup gate.
+  if (_drc_engine_initialized || _idrc_initialized) {
+    abortIDRC();
+  }
+  _drc_engine_initialized = false;
+  if (_topo_initialized) {
+    RTTB.destroy();
+  }
+  _topo_initialized = false;
+
+  if (_rt_initialized) {
+    RTGP.destroy();
+    destroyRT(false);
+    return;
+  }
+
+  // initRT can fail before publishing _rt_initialized.  Static destruction
+  // is null-safe and releases the partially created persistent modules.
+  GDSPlotter::destroyInst();
+  DRCEngine::destroyInst();
+  TOPOBuilder::destroyInst();
+  DataManager::destroyInst();
+  Logger::destroyInst();
+}
+
 void RTInterface::destroyRT(bool write_result)
 {
   if (!DataManager::hasInst()) {
@@ -271,6 +325,7 @@ void RTInterface::destroyRT(bool write_result)
   }
   DataManager::destroyInst();
   RTUTIL.releaseMemory("DataManager");
+  _rt_initialized = false;
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 
@@ -317,6 +372,10 @@ void RTInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
 void RTInterface::wrapDatabase()
 {
+  if (_design_source) {
+    _design_source->wrapDatabase(RTDM.getDatabase(), RTDM.getConfig());
+    return;
+  }
   wrapDBInfo();
   wrapMicronDBU();
   wrapManufactureGrid();
@@ -1402,6 +1461,10 @@ void RTInterface::output()
 
 void RTInterface::outputTrackGrid()
 {
+  if (_design_source) {
+    _design_source->outputTrackGrid(RTDM.getDatabase());
+    return;
+  }
   idb::IdbLayers* idb_layer_list = dmInst->get_idb_def_service()->get_layout()->get_layers();
   idb::IdbTrackGridList* idb_track_grid_list = dmInst->get_idb_def_service()->get_layout()->get_track_grid_list();
   std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
@@ -1447,6 +1510,10 @@ void RTInterface::outputTrackGrid()
 
 void RTInterface::outputGCellGrid()
 {
+  if (_design_source) {
+    _design_source->outputGCellGrid(RTDM.getDatabase());
+    return;
+  }
   idb::IdbGCellGridList* idb_gcell_grid_list = dmInst->get_idb_lef_service()->get_layout()->get_gcell_grid_list();
   ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
 
@@ -1472,6 +1539,10 @@ void RTInterface::outputGCellGrid()
 
 void RTInterface::outputNetList()
 {
+  if (_design_source) {
+    _design_source->outputNetList(RTDM);
+    return;
+  }
   Die& die = RTDM.getDatabase().get_die();
   std::vector<Net>& net_list = RTDM.getDatabase().get_net_list();
 
@@ -1730,11 +1801,22 @@ void RTInterface::initIDRC()
   config_map.insert({"-temp_directory_path", RTUTIL.getString(temp_directory_path, "other_tools/idrc/")});
   config_map.insert({"-thread_number", thread_number});
   DRCI.initDRC(config_map, true);
+  _idrc_initialized = true;
 }
 
 void RTInterface::destroyIDRC()
 {
+  if (!_idrc_initialized) {
+    return;
+  }
   DRCI.destroyDRC();
+  _idrc_initialized = false;
+}
+
+void RTInterface::abortIDRC()
+{
+  DRCI.abortDRC();
+  _idrc_initialized = false;
 }
 
 std::vector<Violation> RTInterface::getViolationList(std::vector<std::pair<EXTLayerRect*, bool>>& env_shape_list,

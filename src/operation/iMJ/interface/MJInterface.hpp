@@ -17,9 +17,11 @@
 #pragma once
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if 1  // 前向声明
@@ -72,6 +74,54 @@ class FeatureManager;
 
 namespace imj {
 
+struct NativeAntennaSummary
+{
+  bool checked = false;
+  bool coverage_complete = false;
+  uint64_t net_count = 0;
+  uint64_t connected_net_count = 0;
+  uint64_t wire_count = 0;
+  uint64_t violation_count = 0;
+  uint64_t rule_layer_count = 0;
+  uint64_t covered_rule_layer_count = 0;
+  uint64_t skipped_rule_layer_count = 0;
+  // Diagnostic only: routed nets without an explicit ANTENNAGATEAREA. A
+  // diffusion-only terminal can still provide a valid antenna denominator.
+  uint64_t nets_without_gate = 0;
+  // Final per-net coverage diagnostic: routed nets with neither positive gate
+  // nor positive diffusion antenna area on any terminal.
+  uint64_t nets_without_terminal_antenna_info = 0;
+  uint64_t pins_missing_antenna_info = 0;
+  uint64_t pins_with_gate_area = 0;
+  // Per-layer-event diagnostic. A component can gain a gate through a later
+  // layer/via event, so this is not a final net-coverage failure by itself.
+  uint64_t components_without_gate = 0;
+  uint64_t skipped_segments = 0;
+  uint64_t conductors_out_of_range = 0;
+  uint64_t partial_areas_dropped = 0;
+  // Number of antenna oxide models omitted because native checking currently
+  // selects only the default/first model.
+  uint64_t unsupported_oxide_model_count = 0;
+  uint64_t unsupported_polygon_count = 0;
+  uint64_t unsupported_route_shape_count = 0;
+  uint64_t via_geometry_count = 0;
+  std::string rule_file;
+  std::string report_path;
+  std::vector<std::string> violations;
+  std::vector<std::string> coverage_diagnostics;
+};
+
+using MJConfigMap = std::map<std::string, std::any>;
+
+// An external physical-design backend supplies only the operations that need
+// its storage.  The iMJ algorithms and legacy iDB path remain backend-neutral.
+struct DesignOperations
+{
+  std::function<void(MJConfigMap&)> insert_filler;
+  std::function<void(MJConfigMap&)> insert_metal;
+  std::function<NativeAntennaSummary(MJConfigMap&)> check_antenna;
+};
+
 #define MJI (imj::MJInterface::getInst())
 
 class MJInterface
@@ -89,15 +139,16 @@ class MJInterface
 #if 1  // 外部调用MJ的API
 
 #if 1  // iMJ
-  void initMJ(std::map<std::string, std::any> config_map);
-  void insertFiller(std::map<std::string, std::any> config_map);
-  void insertMetal(std::map<std::string, std::any> config_map);
-  void checkAntenna(std::map<std::string, std::any> config_map);
-  bool repairAntenna(std::map<std::string, std::any> config_map);
-  void flattenDef(std::map<std::string, std::any> config_map);
+  void initMJ(MJConfigMap config_map);
+  void insertFiller(MJConfigMap config_map);
+  void insertMetal(MJConfigMap config_map);
+  void checkAntenna(MJConfigMap config_map);
+  bool repairAntenna(MJConfigMap config_map);
+  void flattenDef(MJConfigMap config_map);
   void analyzeDriver();
-  void cutDEF(std::map<std::string, std::any> config_map);
+  void cutDEF(MJConfigMap config_map);
   void destroyMJ();
+  void abortMJ() noexcept;
 #endif
 
 #endif
@@ -107,8 +158,8 @@ class MJInterface
 #if 1  // TopData
 
 #if 1  // input
-  void input(std::map<std::string, std::any>& config_map);
-  void wrapConfig(std::map<std::string, std::any>& config_map);
+  void input(MJConfigMap& config_map);
+  void wrapConfig(MJConfigMap& config_map);
   void wrapDriverDesign(DAModel& da_model);
   std::set<std::string> getDriverPGNetNameSet(idb::IdbDesign* design);
   std::vector<idb::IdbPin*> getSpecialNetPinList(idb::IdbDesign* design, idb::IdbSpecialNet* net, bool is_io);
@@ -135,8 +186,21 @@ class MJInterface
 
 #endif
 
+  // Supplying any operation selects an external design source. Clearing the
+  // group restores the legacy iDB implementation for all iMJ stages.
+  void setDesignOperations(DesignOperations operations);
+  void clearDesignOperations() noexcept { _design_operations = {}; }
+  [[nodiscard]] bool hasDesignOperations() const noexcept;
+
+  // Runtime-only result from an external design operation. The legacy checker
+  // keeps its upstream reporting API; its adaptor returns a summary separately.
+  // A zero violation count must be read with checked/coverage_complete.
+  [[nodiscard]] const NativeAntennaSummary& lastAntennaSummary() const noexcept { return _last_antenna_summary; }
+
  private:
   static MJInterface* _mj_interface_instance;
+  DesignOperations _design_operations;
+  NativeAntennaSummary _last_antenna_summary;
 
   MJInterface() = default;
   MJInterface(const MJInterface& other) = delete;

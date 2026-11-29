@@ -90,6 +90,19 @@ void ReadLiberty::read(const std::vector<std::string>& min_lib_paths)
               ", active_workers=", active_workers, ", conversion_seconds=", conversion_seconds, monitor.getStatsInfo());
 }
 
+void ReadLiberty::read(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths)
+{
+  std::vector<idb::LibLibrary*> lib_list;
+  lib_list.reserve(libraries.size());
+  for (auto* library : libraries) {
+    if (library != nullptr) {
+      lib_list.push_back(library);
+    }
+  }
+  readCells(lib_list, min_lib_paths);
+  readLibraryInfo(lib_list);
+}
+
 void ReadLiberty::checkCellReferences() const
 {
   std::map<std::string, std::set<std::string>> missing;

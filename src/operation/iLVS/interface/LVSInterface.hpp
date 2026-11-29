@@ -17,6 +17,7 @@
 #pragma once
 
 #include <any>
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_set>
@@ -63,6 +64,8 @@ class LVSInterface
   void initLVS(std::map<std::string, std::any> config_map);
   void runLVS();
   void destroyLVS();
+  // Releases an incomplete read-only LVS session without producing reports.
+  void abortLVS() noexcept;
 #endif
 
 #endif
@@ -75,6 +78,9 @@ class LVSInterface
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
+  // A backend adapter can replace legacy iDB wrapping for one session.
+  // Clearing the hook restores the direct iDB path.
+  void setDatabaseWrapper(std::function<void()> database_wrapper);
   NetlistData wrapNetlistData(idb::IdbDesign* idb_design);
   DefData wrapDefData(idb::IdbDesign* idb_design);
   void wrapDie(idb::IdbDesign* idb_design, DefData& def_data);
@@ -114,6 +120,7 @@ class LVSInterface
 
  private:
   static LVSInterface* _lvs_interface_instance;
+  std::function<void()> _database_wrapper;
 
   LVSInterface() = default;
   LVSInterface(const LVSInterface& other) = delete;

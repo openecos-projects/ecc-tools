@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cassert>
 #include <unordered_set>
+#include <utility>
 
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -38,6 +39,7 @@
 #include "PowerPropagator.hpp"
 #include "PowerReporter.hpp"
 #include "PWHeader.hpp"
+#include "SdcCommand.hpp"
 #include "SignalPropagator.hpp"
 #include "Utility.hpp"
 #include "VcdParser.hh"
@@ -54,6 +56,16 @@ PWInterface& PWInterface::getInst()
     _pw_interface_instance = new PWInterface();
   }
   return *_pw_interface_instance;
+}
+
+void PWInterface::setDatabaseWrapper(std::function<void(const NativePowerInputs&)> database_wrapper)
+{
+  _database_wrapper = std::move(database_wrapper);
+}
+
+void PWInterface::setPowerInputs(NativePowerInputs inputs)
+{
+  _native_power_inputs = std::move(inputs);
 }
 
 void PWInterface::destroyInst()
@@ -159,7 +171,7 @@ void PWInterface::runPeakPower()
   PowerPropagator::initInst();
   PowerAnalyzer::initInst();
   PeakPowerEngine::initInst();
-  PWPE.run(dmInst->get_config().get_vcd_path());
+  PWPE.run(hasDatabaseWrapper() ? _native_power_inputs.vcd_path : dmInst->get_config().get_vcd_path());
   PeakPowerEngine::destroyInst();
 
   PowerReporter::initInst();
@@ -201,6 +213,24 @@ void PWInterface::destroyPW()
   // the process RSS. Hand every freeable heap page back to the OS here.
   malloc_trim(0);
 #endif
+}
+
+void PWInterface::abortPW() noexcept
+{
+  try {
+    PeakPowerEngine::destroyInst();
+    PowerReporter::destroyInst();
+    PowerAnalyzer::destroyInst();
+    PowerPropagator::destroyInst();
+    SignalPropagator::destroyInst();
+    ClockPropagator::destroyInst();
+    GraphBuilder::destroyInst();
+    DelayCalculator::destroyInst();
+    SdcCommand::destroyInst();
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  } catch (...) {
+  }
 }
 
 void PWInterface::reportCellPower(const std::string& directory_path, const int32_t top_num, const bool is_all)
@@ -265,13 +295,17 @@ void PWInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   PWDM.getConfig().replay_geometry_directory
       = PWUTIL.getConfigValue<std::string>(config_map, "-replay_geometry_directory", "");
   PWDM.getConfig().min_slew_degradation = 1;
-  PWDM.getConfig().sdc_file_path = dmInst->get_config().get_sdc_path();
+  PWDM.getConfig().sdc_file_path = hasDatabaseWrapper() ? _native_power_inputs.sdc_path : dmInst->get_config().get_sdc_path();
   omp_set_num_threads(std::max(PWDM.getConfig().thread_number, 1));
   /////////////////////////////////////////////
 }
 
 void PWInterface::wrapDatabase()
 {
+  if (_database_wrapper) {
+    _database_wrapper(_native_power_inputs);
+    return;
+  }
   wrapDBInfo();
   wrapInstanceList();
   wrapPortList();
@@ -306,7 +340,7 @@ void PWInterface::wrapPowerIndex()
 
 void PWInterface::wrapVcdActivity()
 {
-  vcd::VcdReader* vcd_reader = dmInst->get_vcd_reader();
+  vcd::VcdReader* vcd_reader = hasDatabaseWrapper() ? _native_power_inputs.vcd_reader : dmInst->get_vcd_reader();
   if (vcd_reader == nullptr) {
     return;
   }
@@ -522,9 +556,15 @@ void PWInterface::wrapTimingLibrary()
   Monitor monitor;
   PWLOG.info(Loc::current(), "Starting...");
   LogicExpression::invalidateThreadBddCache();
-  auto liberty_generation = dmInst->get_liberty_generation();
   std::vector<idb::LibLibrary*> lib_list;
-  if (liberty_generation != nullptr) {
+  if (hasDatabaseWrapper()) {
+    lib_list.reserve(_native_power_inputs.liberty_libraries.size());
+    for (idb::LibLibrary* library : _native_power_inputs.liberty_libraries) {
+      if (library != nullptr) {
+        lib_list.push_back(library);
+      }
+    }
+  } else if (auto liberty_generation = dmInst->get_liberty_generation(); liberty_generation != nullptr) {
     lib_list.reserve(liberty_generation->get_libraries().size());
     for (const auto& library : liberty_generation->get_libraries()) {
       if (library != nullptr) {
@@ -1165,7 +1205,7 @@ void PWInterface::wrapParasiticLibrary()
 {
   Database& database = PWDM.getDatabase();
   database.get_parasitic_net_map().clear();
-  spef::SpefReader* spef_reader = dmInst->get_spef_reader();
+  spef::SpefReader* spef_reader = hasDatabaseWrapper() ? _native_power_inputs.spef_reader : dmInst->get_spef_reader();
   if (spef_reader == nullptr || spef_reader->getSpefFile() == nullptr) {
     return;
   }

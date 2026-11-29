@@ -43,6 +43,7 @@
 #include "Monitor.hh"
 #include "Type.hh"
 #include "Wrapper.hh"
+#include "CtsDesignSource.hh"
 #include "config/Config.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
@@ -406,6 +407,10 @@ auto Wrapper::queryParallelWorkerCount() -> std::size_t
 
 auto Wrapper::loadLibertyIfNeeded() const -> void
 {
+  if (_design_source != nullptr) {
+    // The external source owns its Liberty data.
+    return;
+  }
   const auto current_generation = dmInst->get_liberty_generation();
   const auto& configured_paths = dmInst->get_config().get_lib_paths();
   if (_liberty_loaded && current_generation == _liberty_generation
@@ -480,6 +485,9 @@ auto Wrapper::findLibertyCell(const std::string& cell_master) const -> idb::LibC
 {
   if (cell_master.empty()) {
     return nullptr;
+  }
+  if (_design_source != nullptr) {
+    return _design_source->findLibertyCell(cell_master);
   }
   loadLibertyIfNeeded();
   const auto iter = _lib_cell_by_master.find(cell_master);
@@ -670,6 +678,9 @@ auto Wrapper::queryPinSlewLimit(const Config& config, const Pin* pin) const -> s
 
 auto Wrapper::queryCellHeightUm(const std::string& cell_master) const -> std::optional<double>
 {
+  if (_design_source != nullptr) {
+    return _design_source->queryCellHeightUm(cell_master);
+  }
   if (_idb_layout == nullptr || _idb_layout->get_cell_master_list() == nullptr || _idb_layout->get_units() == nullptr) {
     return std::nullopt;
   }
@@ -690,6 +701,9 @@ auto Wrapper::queryCellHeightUm(const std::string& cell_master) const -> std::op
 
 auto Wrapper::queryCellAreaUm2(const std::string& cell_master) const -> std::optional<double>
 {
+  if (_design_source != nullptr) {
+    return _design_source->queryCellAreaUm2(cell_master);
+  }
   if (_idb_layout == nullptr || _idb_layout->get_cell_master_list() == nullptr || _idb_layout->get_units() == nullptr) {
     return std::nullopt;
   }

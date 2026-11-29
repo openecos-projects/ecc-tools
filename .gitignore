@@ -7,6 +7,51 @@ tags
 
 bin
 build
+# Native/standalone builds use several names besides the default build/.
+# Keep these directory patterns scoped so build.sh and builder sources remain visible.
+/build-*/
+/build_*/
+/src/database/eccdb/build-*/
+/src/database/eccdb/build_*/
+cmake-build-*/
+.build/
+_build/
+_skbuild/
+/out/
+/dist/
+
+# CMake/Ninja intermediates, including leftovers from an in-source configure.
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+DartConfiguration.tcl
+install_manifest.txt
+compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+CMakeUserPresets.json
+Testing/
+_deps/
+
+# Compiled outputs and Python tooling caches are rebuildable.
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.pyd
+*.exe
+*.gcda
+*.gcno
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
 catboost_info
 *.rpt
 *.idx
@@ -56,6 +101,36 @@ test
 test/**
 !test/conftest.py
 !test/native_scenarios.py
+!test/native/
+!test/native/*.py
+!test/native/*.md
+!test/native/ifp_pair_probe.cpp
+!test/native/ipw_pair_probe.cpp
+!test/native/imj_pair_probe.cpp
+!test/native/imj_metal_kernel_test.cpp
+!test/native/imj_antenna_kernel_test.cpp
+!test/native/def_semantic_probe.cpp
+!test/native/ifp_odb_snapshot.tcl
+!test/native/fixtures/
+!test/native/fixtures/imj-antenna/
+!test/native/fixtures/imj-antenna/*.lef
+!test/native/fixtures/imj-antenna/*.def
+!test/native/fixtures/imj-antenna/*.json
+!test/native/fixtures/imj-antenna/*.md
+!test/native/fixtures/imj-ecc-py/
+!test/native/fixtures/imj-ecc-py/*.lef
+!test/native/fixtures/imj-ecc-py/*.def
+!test/native/ilvs_ecc_py_smoke.py
+!test/native/fixtures/ilvs-ecc-py/
+!test/native/fixtures/ilvs-ecc-py/*.lef
+!test/native/fixtures/ilvs-ecc-py/*.def
+!test/native/fixtures/ilvs-ecc-py/*.v
+!test/native/fixtures/ilvs-ecc-py/*.md
+!test/native/data/
+!test/native/data/verilog_alias/
+!test/native/data/verilog_alias/*.lef
+!test/native/data/verilog_alias/*.def
+!test/native/data/verilog_alias/*.v
 !test/support.py
 !test/refresh_ics55_fixture.py
 !test/data/
@@ -82,6 +157,7 @@ test/**
 !test/fixtures/gcd/config/db_ecc.json
 !test/fixtures/gcd/config/drc_ecc.json
 !test/fixtures/gcd/config/floorplan_ecc.json
+!test/fixtures/gcd/config/floorplan_nangate45.json
 !test/fixtures/gcd/config/gcd.sdc
 !test/fixtures/gcd/config/rcx_ecc.json
 !test/fixtures/gcd/config/route_ecc.json
@@ -102,3 +178,41 @@ test/**/__pycache__/
 !test/fixtures/gcd/v1/**
 !test/fixtures/gcd/v2/
 !test/fixtures/gcd/v2/**
+
+# Experiments: keep reproduction code and written conclusions, not generated
+# traces, snapshots, large JSON dumps, reports or extensionless probe binaries.
+# Reopen directories so the source/document exceptions below remain discoverable.
+/artifacts/**
+!/artifacts/**/
+!/artifacts/**/*.md
+!/artifacts/**/*.py
+!/artifacts/**/*.sh
+!/artifacts/**/*.tcl
+!/artifacts/**/*.awk
+!/artifacts/**/*.cpp
+!/artifacts/**/*.cc
+!/artifacts/**/*.h
+!/artifacts/**/*.hpp
+
+# Small hand-written smoke inputs; generated output/ remains ignored.
+!/artifacts/native-adapter-smoke-20261008/emir-synthetic/emir_manifest.json
+!/artifacts/native-adapter-smoke-20261008/emir-synthetic/emir_synthetic.sdc
+!/artifacts/native-adapter-smoke-20261008/emir-synthetic/emir_synthetic.def
+!/artifacts/native-adapter-smoke-20261008/emir-synthetic/synthetic_stdcell.lef
+!/artifacts/native-adapter-smoke-20261008/rcx-synthetic/rcx-sta-manifest.json
+!/artifacts/native-adapter-smoke-20261008/rcx-synthetic/rcx.json
+!/artifacts/native-adapter-smoke-20261008/rcx-synthetic/mapping.map
+!/artifacts/native-adapter-smoke-20261008/rcx-synthetic/synthetic.itf
+!/artifacts/native-adapter-smoke-20261008/rcx-synthetic/synthetic.captab
+
+# Hand-written configurations directly consumed by the reproduction scripts.
+!/artifacts/operation-coverage-20261010/ifp/floorplan-nangate45.json
+!/artifacts/operation-differential-20261010/izh/configs/filler.json
+!/artifacts/operation-differential-20261010/izh/configs/metal.json
+!/artifacts/tinyrocket-dreamplace/tinyrocket-idb.json
+
+# Operation emits a copy of its plotting script with each routing result.
+/artifacts/**/data_manager/plot.py
+
+# Independent upstream checkout: never add it as an embedded repository.
+/artifacts/rocket-chip/

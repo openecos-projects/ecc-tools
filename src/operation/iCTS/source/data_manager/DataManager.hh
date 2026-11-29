@@ -38,6 +38,7 @@
 #include "config/Config.hh"
 #include "design/ClockLayout.hh"
 #include "design/Design.hh"
+#include "io/CtsDesignSource.hh"
 #include "io/Wrapper.hh"
 #include "stage/StageSummary.hh"
 
@@ -93,6 +94,8 @@ class DataManager final
   static void initInst();
   static auto getInst() -> DataManager&;
   static void destroyInst();
+
+  auto setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void;
 
   auto input(const DataManagerInput& input) -> DataManagerStatus;
   void reset();
@@ -179,6 +182,7 @@ class DataManager final
   OptimizationSummary _optimization_summary;
   InstantiationSummary _instantiation_summary;
   EvaluationState _evaluation_state;
+  std::shared_ptr<CtsDesignSource> _design_source;
   CTSRunState _state = CTSRunState::kEmpty;
 };
 

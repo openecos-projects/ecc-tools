@@ -39,6 +39,7 @@
 #include "IdbTerm.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "CtsDesignSource.hh"
 #include "design/Clock.hh"
 #include "design/ClockDAG.hh"
 #include "design/Design.hh"
@@ -748,11 +749,17 @@ class Wrapper::CtsClockIdbWriter
 
 auto Wrapper::writeClock(Design& design, Clock& clock) -> bool
 {
+  if (_design_source != nullptr) {
+    return _design_source->writeClocks(design, {&clock}).success;
+  }
   return CtsClockIdbWriter(*this, design).writeClocksDetailed({&clock}).success;
 }
 
 auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary
 {
+  if (_design_source != nullptr) {
+    return _design_source->writeClocks(design, clocks);
+  }
   return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks);
 }
 

@@ -18,6 +18,7 @@
 
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -52,7 +53,12 @@ namespace spef {
 struct ConnEntry;
 struct Net;
 struct ResCap;
+class SpefReader;
 }  // namespace spef
+
+namespace vcd {
+class VcdReader;
+}  // namespace vcd
 
 struct LibertyExpr;
 
@@ -81,6 +87,18 @@ namespace ipw {
 
 #define PWI (ipw::PWInterface::getInst())
 
+// An external design source borrows analysis inputs from the surrounding flow.
+// The caller owns every pointer and must keep it valid for the PW session.
+struct NativePowerInputs
+{
+  std::vector<idb::LibLibrary*> liberty_libraries;
+  spef::SpefReader* spef_reader = nullptr;
+  vcd::VcdReader* vcd_reader = nullptr;
+  std::string sdc_path;
+  std::string spef_path;
+  std::string vcd_path;
+};
+
 class PWInterface
 {
  public:
@@ -93,6 +111,8 @@ class PWInterface
   void initPW(std::map<std::string, std::any> config_map);
   void runPW(bool is_peak = false, bool is_avg = false);
   void destroyPW();
+  // Releases an incomplete PW session without producing reports.
+  void abortPW() noexcept;
   void reportCellPower(const std::string& directory_path, const int32_t top_num, const bool is_all);
   void reportNetPower(const std::string& directory_path, const int32_t top_num, const bool is_all);
   void reportPeakPowerWaveform(const std::string& file_path);
@@ -108,6 +128,12 @@ class PWInterface
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
+  // An empty wrapper restores the legacy iDB projection. The active analysis
+  // inputs are supplied at execution time so callers may update them between
+  // sessions without rebinding the source.
+  void setDatabaseWrapper(std::function<void(const NativePowerInputs&)> database_wrapper);
+  [[nodiscard]] bool hasDatabaseWrapper() const noexcept { return static_cast<bool>(_database_wrapper); }
+  void setPowerInputs(NativePowerInputs inputs);
   void wrapVcdActivity();
   void wrapDBInfo();
   void wrapInstanceList();
@@ -191,6 +217,8 @@ class PWInterface
   void runPeakPower();
 
   static PWInterface* _pw_interface_instance;
+  std::function<void(const NativePowerInputs&)> _database_wrapper;
+  NativePowerInputs _native_power_inputs;
 
   PWInterface() = default;
   PWInterface(const PWInterface& other) = delete;

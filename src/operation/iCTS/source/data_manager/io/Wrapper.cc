@@ -43,6 +43,7 @@
 #include "design/Design.hh"
 #include "lef_service.h"
 #include "spatial/Point.hh"
+#include "CtsDesignSource.hh"
 
 namespace icts {
 namespace {
@@ -81,9 +82,18 @@ Wrapper::~Wrapper() = default;
 
 auto Wrapper::init(idb::IdbBuilder* idb) -> void
 {
+  _design_source.reset();
+  _liberty_generation.reset();
+  _liberty_loaded = false;
   _idb = idb;
   _idb_design = _idb->get_def_service()->get_design();
   _idb_layout = _idb->get_lef_service()->get_layout();
+}
+
+auto Wrapper::init(std::shared_ptr<CtsDesignSource> source) -> void
+{
+  reset();
+  _design_source = std::move(source);
 }
 
 auto Wrapper::reset() -> void
@@ -94,12 +104,23 @@ auto Wrapper::reset() -> void
   _liberty_loaded = false;
   _lib_cell_by_master.clear();
   _liberty_generation.reset();
+  _design_source.reset();
   _cts2idb_inst_map.clear();
   _idb2cts_inst_map.clear();
   _cts2idb_net_map.clear();
   _idb2cts_net_map.clear();
   _cts2idb_pin_map.clear();
   _idb2cts_pin_map.clear();
+}
+
+auto Wrapper::is_design_ready() const -> bool
+{
+  return _design_source != nullptr ? _design_source->isDesignReady() : _idb_design != nullptr;
+}
+
+auto Wrapper::is_layout_ready() const -> bool
+{
+  return _design_source != nullptr ? _design_source->isLayoutReady() : (_idb != nullptr && _idb_layout != nullptr);
 }
 
 auto Wrapper::clearCtsBindings() -> void
@@ -114,6 +135,9 @@ auto Wrapper::clearCtsBindings() -> void
 
 auto Wrapper::queryDbUnit() const -> std::optional<int32_t>
 {
+  if (_design_source != nullptr) {
+    return _design_source->queryDbUnit();
+  }
   if (_idb_design == nullptr || _idb_design->get_units() == nullptr) {
     return std::nullopt;
   }
@@ -123,6 +147,9 @@ auto Wrapper::queryDbUnit() const -> std::optional<int32_t>
 
 auto Wrapper::withinCore(int32_t point_x, int32_t point_y) const -> std::optional<bool>
 {
+  if (_design_source != nullptr) {
+    return _design_source->withinCore(point_x, point_y);
+  }
   if (_idb_layout == nullptr) {
     return std::nullopt;
   }
@@ -160,6 +187,9 @@ auto Wrapper::ctsToIdb(const Point<int>& loc) -> idb::IdbCoordinate<int32_t>
 
 auto Wrapper::traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild
 {
+  if (_design_source != nullptr) {
+    return _design_source->traceSdcClocks(input);
+  }
   if (input.clock_data == nullptr) {
     CTSLOG.error(Loc::current(), "Wrapper: SDC clock trace requires clock data.");
   }
@@ -173,6 +203,9 @@ auto Wrapper::traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTrac
 
 auto Wrapper::collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>
 {
+  if (_design_source != nullptr) {
+    return _design_source->collectLogicCellGeometries();
+  }
   std::vector<WrapperCellGeometry> geometries;
   if (_idb_design == nullptr || _idb_design->get_instance_list() == nullptr) {
     CTSLOG.warn(Loc::current(), "Cannot collect iDB logic-cell geometry: iDB design or instance list is not ready.");
@@ -199,6 +232,9 @@ auto Wrapper::collectLogicCellGeometries() const -> std::vector<WrapperCellGeome
 
 auto Wrapper::queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>
 {
+  if (_design_source != nullptr) {
+    return _design_source->queryInstGeometry(inst_name);
+  }
   if (inst_name.empty()) {
     return std::nullopt;
   }

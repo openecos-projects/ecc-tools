@@ -21,9 +21,13 @@ namespace ista {
 
 void ReadParasitics::read()
 {
-  _parasitics.set_spef_file_path(dmInst->get_config().get_spef_path());
+  read(dmInst->get_spef_reader(), dmInst->get_config().get_spef_path());
+}
+
+void ReadParasitics::read(spef::SpefReader* spef_reader, const std::string& spef_path)
+{
+  _parasitics.set_spef_file_path(spef_path);
   _parasitics.nets().clear();
-  spef::SpefReader* spef_reader = dmInst->get_spef_reader();
   if (spef_reader == nullptr || spef_reader->getSpefFile() == nullptr) {
     return;
   }
