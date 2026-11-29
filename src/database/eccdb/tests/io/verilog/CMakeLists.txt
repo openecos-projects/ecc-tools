@@ -1,0 +1,5 @@
+find_package(GTest REQUIRED)
+include(GoogleTest)
+add_executable(eccdb_verilog_export_test VerilogNetlistExporterTest.cpp)
+target_link_libraries(eccdb_verilog_export_test PRIVATE eccdb_verilog_export eccdb_session verilog GTest::gtest_main)
+gtest_discover_tests(eccdb_verilog_export_test)

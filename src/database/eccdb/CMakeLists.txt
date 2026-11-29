@@ -144,10 +144,27 @@ add_subdirectory(io/idb)
 add_subdirectory(io/lef)
 add_subdirectory(io/def)
 add_subdirectory(io/thumbnail)
+add_subdirectory(io/tcl)
+add_subdirectory(io/verilog)
+add_subdirectory(session)
+add_subdirectory(storage/design/hierarchy)
 add_subdirectory(database)
 add_subdirectory(viewer)
 
 if(ECCDB_BUILD_TESTS)
+  if(ECCDB_STANDALONE AND ECCDB_STANDALONE_LEF_DEF AND NOT TARGET verilog)
+    add_subdirectory("${ECCDB_ECC_TOOLS_ROOT}/src/database/parsers/verilog"
+      "${CMAKE_CURRENT_BINARY_DIR}/standalone/verilog")
+  endif()
+  add_subdirectory(tests/session)
+  add_subdirectory(tests/unit/hierarchy)
+  add_subdirectory(tests/io/tcl)
+  if(TARGET verilog)
+    add_subdirectory(tests/io/verilog)
+  endif()
+  if(TARGET eccdb_lef_import)
+    add_subdirectory(tests/io/lef)
+  endif()
   add_subdirectory(tests/io/thumbnail)
   add_subdirectory(tests/unit/geometry)
   add_subdirectory(tests/unified_geometry)
@@ -169,6 +186,10 @@ if(ECCDB_BUILD_BENCHMARKS)
 endif()
 
 set(_eccdb_database_targets
+  eccdb_hierarchy
+  eccdb_session
+  eccdb_macro_tcl_export
+  eccdb_verilog_export
   eccdb_binary_export
   eccdb_binary_import
   eccdb_binary_persistence
@@ -206,6 +227,10 @@ set(ECCDB_INSTALL_CMAKEDIR
     CACHE STRING "Install directory for the EccDB CMake package")
 
 set(_eccdb_export_targets
+  eccdb_hierarchy
+  eccdb_session
+  eccdb_macro_tcl_export
+  eccdb_verilog_export
   eccdb_entt
   eccdb_boost_pfr
   eccdb_geometry
@@ -291,7 +316,14 @@ install(DIRECTORY "${ECCDB_SOURCE_DIR}/service/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/service"
   FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
-foreach(_eccdb_io_header_dir IN ITEMS binary lef def)
+install(DIRECTORY "${ECCDB_SOURCE_DIR}/session/"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/session"
+  FILES_MATCHING PATTERN "*.h"
+)
+install(FILES "${ECCDB_ECC_TOOLS_ROOT}/src/database/data/geometry/ClockTreeSchema.h"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/session"
+)
+foreach(_eccdb_io_header_dir IN ITEMS binary lef def tcl verilog)
   install(DIRECTORY "${ECCDB_SOURCE_DIR}/io/${_eccdb_io_header_dir}/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/io/${_eccdb_io_header_dir}"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"

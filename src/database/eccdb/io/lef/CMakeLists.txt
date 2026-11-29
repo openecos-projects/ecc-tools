@@ -2,6 +2,7 @@
 # Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 add_library(eccdb_lef_export
+  AbstractLefExporter.cpp
   LefExportFormat.cpp
   LefLibraryExporter.cpp
   LefTechExporter.cpp
@@ -11,6 +12,7 @@ set_target_properties(eccdb_lef_export PROPERTIES EXPORT_NAME lef_export)
 target_link_libraries(eccdb_lef_export
   PUBLIC
     eccdb_library
+    eccdb_design
     eccdb_tech_database
     eccdb_service
 )

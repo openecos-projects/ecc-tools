@@ -1,0 +1,5 @@
+find_package(GTest REQUIRED)
+include(GoogleTest)
+add_executable(eccdb_wp06b1_lef_test AbstractLefExporterTest.cpp)
+target_link_libraries(eccdb_wp06b1_lef_test PRIVATE eccdb_lef_import eccdb_lef_export eccdb_session GTest::gtest_main)
+gtest_discover_tests(eccdb_wp06b1_lef_test)
