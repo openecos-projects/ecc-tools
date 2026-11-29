@@ -320,13 +320,11 @@ install(DIRECTORY "${ECCDB_SOURCE_DIR}/session/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/session"
   FILES_MATCHING PATTERN "*.h"
 )
-install(FILES "${ECCDB_ECC_TOOLS_ROOT}/src/database/data/geometry/ClockTreeSchema.h"
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/session"
-)
 foreach(_eccdb_io_header_dir IN ITEMS binary lef def tcl verilog)
   install(DIRECTORY "${ECCDB_SOURCE_DIR}/io/${_eccdb_io_header_dir}/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/io/${_eccdb_io_header_dir}"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+      PATTERN "LefImport.h" EXCLUDE
   )
 endforeach()
 unset(_eccdb_io_header_dir)
