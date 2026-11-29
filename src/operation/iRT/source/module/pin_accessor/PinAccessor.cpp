@@ -115,7 +115,8 @@ void PinAccessor::routePAModel(PAModel& pa_model)
     setPAIterParam(pa_model, iter, pa_iter_param_list[i]);
     initPABoxMap(pa_model);
     buildPinOwner(pa_model);
-    captureReplay(pa_model, "pin_access_partition");
+    if (iter == 1)
+      captureReplay(pa_model, "pin_access_partition");
     // Boxes capture the initial-routing flag before subsequent iterations clear it.
     pa_model.set_initial_routing(false);
     buildBoxSchedule(pa_model);
@@ -129,7 +130,6 @@ void PinAccessor::routePAModel(PAModel& pa_model)
     // debugPlotPAModel(pa_model, "after");
     updateSummary(pa_model);
     printSummary(pa_model);
-    captureReplay(pa_model, "pin_access_iteration");
     outputNetCSV(pa_model);
     outputViolationCSV(pa_model);
     RTLOG.info(Loc::current(), "***** End Iteration ", iter, "/", pa_iter_param_list.size(), "(", RTUTIL.getPercentage(iter, pa_iter_param_list.size()), ")",
@@ -144,7 +144,6 @@ void PinAccessor::routePAModel(PAModel& pa_model)
     }
   }
   selectBestResult(pa_model);
-  captureReplay(pa_model, "pin_access_best_restored");
 }
 
 void PinAccessor::routePABoxMap(PAModel& pa_model)

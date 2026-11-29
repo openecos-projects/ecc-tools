@@ -21,15 +21,24 @@ void PinAccessor::captureReplay(PAModel& model, std::string_view phase)
       for (int y = 0; y < boxes.get_y_size(); ++y)
         appendReplayRegion(objects, "PA:" + std::to_string(x) + ":" + std::to_string(y), boxes[x][y].get_box_rect().get_real_rect(), false);
     size_t selected = 0, candidates = 0, total_candidates = 0;
+    constexpr size_t kMaxCandidates = 4096;
+    if (phase == "pin_access_candidates") {
+      for (auto& net : model.get_pa_net_list())
+        for (auto& pin : net.get_pa_pin_list())
+          total_candidates += pin.get_access_point_list().size();
+    }
+    const size_t stride = std::max<size_t>(1, (total_candidates + kMaxCandidates - 1) / kMaxCandidates);
+    size_t candidate_index = 0;
     auto& layers = RTDM.getDatabase().get_routing_layer_list();
     size_t unmapped = 0;
     for (auto& net : model.get_pa_net_list()) {
       for (auto& pin : net.get_pa_pin_list()) {
-        if (phase == "pin_access_candidates" || phase == "pin_access_partition") {
+        if (phase == "pin_access_partition")
+          continue;
+        if (phase == "pin_access_candidates") {
           for (const auto& candidate : pin.get_access_point_list()) {
-            ++total_candidates;
             // Bound candidate preview; selected points and routing remain complete.
-            if (candidates >= 100000)
+            if (candidate_index++ % stride != 0)
               continue;
             const auto layer = candidate.get_layer_idx();
             if (layer < 0 || static_cast<size_t>(layer) >= layers.size())

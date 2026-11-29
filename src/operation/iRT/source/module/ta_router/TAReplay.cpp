@@ -3,7 +3,7 @@
 #include "TARouter.hpp"
 
 namespace irt {
-void TARouter::captureReplay(std::string_view phase, int iteration, std::optional<size_t> conflicts_before)
+void TARouter::captureReplayInitial()
 {
   ecc::replay::guarded([&] {
     std::map<int32_t, std::vector<Segment<LayerCoord>>> routes;
@@ -20,10 +20,7 @@ void TARouter::captureReplay(std::string_view phase, int iteration, std::optiona
           routes[net.net_idx].emplace_back(LayerCoord(edge.track_coord, a.get_y(), edge.layer_idx), LayerCoord(edge.track_coord, b.get_y(), edge.layer_idx));
       }
     }
-    nlohmann::json metrics = {{"geometry", "selected_tracks"}};
-    if (conflicts_before)
-      metrics["conflicting_nets_before"] = *conflicts_before;
-    captureReplayRouting(phase, routes, {}, iteration, -1, nullptr, std::move(metrics));
+    captureReplayRouting("track_assignment_initial", routes, {}, 0, -1, nullptr, {{"geometry", "selected_tracks"}});
   });
 }
 }  // namespace irt

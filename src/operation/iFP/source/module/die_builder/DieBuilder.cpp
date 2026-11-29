@@ -70,7 +70,6 @@ void DieBuilder::build()
   buildFloorplan();
   captureReplay("die_core_rows", "init floorplan");
   buildTrackList();
-  captureReplay("tracks", "init floorplan");
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }

@@ -17,6 +17,8 @@ target_link_libraries(ifp_data_manager
 )
 
 target_include_directories(ifp_data_manager
+    PRIVATE
+    ${HOME_DATABASE}/manager/builder/geometry_builder
     PUBLIC
     ${IFP_DATA_MANAGER}/basic
     ${IFP_DATA_MANAGER}/advance

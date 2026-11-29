@@ -165,12 +165,18 @@ bool DetailedRouter::routeDRModel(DRModel& dr_model)
   int32_t step_iter = 0;
   normal_iter = 0;
   int32_t prev_violation_num = 0;
+  const bool replay_on = ecc::replay::enabled();
+  int32_t last_sampled_step = 0;
   bool abort_routing = false;
   for (DRStep& step : step_list) {
     ++step_iter;
     if (!step.is_repair) {
       ++normal_iter;
       runNormalIteration(dr_model, step.iter_param, normal_iter, normal_iter_num, step_iter);
+      if (replay_on && (normal_iter == 1 || normal_iter == 2 || normal_iter == 4 || normal_iter == 8)) {
+        captureReplay(dr_model, "detailed_route_iteration");
+        last_sampled_step = step_iter;
+      }
 
       int32_t curr_violation_num = getRouteViolationNum(dr_model);
       if (9 <= normal_iter && prev_violation_num + 1000 < curr_violation_num) {
@@ -206,8 +212,9 @@ bool DetailedRouter::routeDRModel(DRModel& dr_model)
     }
   }
 
+  if (replay_on && last_sampled_step != dr_model.get_iter())
+    captureReplay(dr_model, "detailed_route_iteration");
   selectBestResult(dr_model);
-  captureReplay(dr_model, "best_route_restored");
   if (!abort_routing) {
     for (DRIterParam& repair_param : final_repair_param_list) {
       if (stopIteration(dr_model)) {
@@ -248,7 +255,6 @@ void DetailedRouter::runNormalIteration(DRModel& dr_model, DRIterParam& iter_par
   updateNetPatch(dr_model);
   updateViolation(dr_model);
   freeDRBoxMap(dr_model);
-  captureReplay(dr_model, "detailed_route_normalized");
   patchFinalMinArea(dr_model);
   updateBestResult(dr_model);
   // debugPlotDRModel(dr_model, "after");
@@ -257,7 +263,6 @@ void DetailedRouter::runNormalIteration(DRModel& dr_model, DRIterParam& iter_par
   outputNetCSV(dr_model);
   outputViolationCSV(dr_model);
 
-  captureReplay(dr_model, "detailed_route_iteration");
   RTLOG.info(Loc::current(), "***** End normal iteration ", normal_iter, "/", normal_iter_num, "(", RTUTIL.getPercentage(normal_iter, normal_iter_num), ")",
              monitor.getStatsInfo(), " *****");
 }
@@ -662,7 +667,6 @@ void DetailedRouter::routeDRBoxMap(DRModel& dr_model)
   for (std::vector<DRBoxId>& dr_box_id_list : dr_model.get_dr_box_id_list_list()) {
     Monitor stage_monitor;
     routeDRBoxList(dr_model, dr_box_id_list);
-    captureReplay(dr_model, "detailed_route_wave", ReplayState::kDistributed, &dr_box_id_list);
     routed_box_num += dr_box_id_list.size();
     RTLOG.info(Loc::current(), "Routed ", routed_box_num, "/", total_box_num, "(", RTUTIL.getPercentage(routed_box_num, total_box_num), ") boxes with ",
                getRouteViolationNum(dr_model), " violations", stage_monitor.getStatsInfo());
@@ -3383,9 +3387,6 @@ bool DetailedRouter::runRepairIteration(DRModel& dr_model, DRIterParam& repair_i
     updateBestResult(dr_box);
     routeDRBox(dr_model, dr_box);
     updateRepairDRModel(dr_model, dr_box.get_curr_result());
-    ecc::replay::guarded([&] {
-      captureReplayRegions(dr_model, "violation_repair_box", {dr_box.get_box_rect().get_real_rect()});
-    });
     repaired_box_num++;
     RTLOG.info(Loc::current(), "Repaired ", repaired_box_num, "/", repair_box_rect_list.size(), "(",
                RTUTIL.getPercentage(repaired_box_num, repair_box_rect_list.size()), ") boxes", box_monitor.getStatsInfo());
@@ -3408,7 +3409,6 @@ bool DetailedRouter::runRepairIteration(DRModel& dr_model, DRIterParam& repair_i
   printSummary(dr_model);
   outputNetCSV(dr_model);
   outputViolationCSV(dr_model);
-  captureReplay(dr_model, accepted ? "violation_repair_accepted" : "violation_repair_restored");
   RTLOG.info(Loc::current(), "***** End repair step ", step_iter, " *****", monitor.getStatsInfo());
   return accepted;
 }
@@ -3624,18 +3624,10 @@ void DetailedRouter::patchFinalMinArea(DRModel& dr_model)
       }
       updateRepairDRModel(dr_model, box_result);
     }
-    ecc::replay::guarded([&] {
-      std::vector<PlanarRect> real_boxes;
-      real_boxes.reserve(patch_box_rect_list.size());
-      for (auto& grid_rect : patch_box_rect_list)
-        real_boxes.push_back(RTUTIL.getRealRectByGCell(grid_rect, RTDM.getDatabase().get_gcell_axis()));
-      captureReplayRegions(dr_model, "minimum_area_patch_wave", real_boxes, &patch_box_idx_list);
-    });
   }
 
   if (new_patch_num > 0) {
     updateViolation(dr_model);
-    captureReplay(dr_model, "minimum_area_patch_checked");
   }
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());

@@ -185,7 +185,6 @@ void FPInterface::runFP()
 
   DieBuilder::initInst();
   FPDB.build();
-  captureReplay("floorplan_tracks", "create tracks");
   DieBuilder::destroyInst();
 
   IOPlacer::initInst();
@@ -206,7 +205,6 @@ void FPInterface::runFP()
 
   PhyPlacer::initInst();
   FPPP.place();
-  captureReplay("physical_cells", "tap cell");
   PhyPlacer::destroyInst();
 
   PDNGenerator::initInst();

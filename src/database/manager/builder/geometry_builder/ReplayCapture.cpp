@@ -1,4 +1,5 @@
 #include "ReplayCapture.h"
+#include "ReplayShapeKey.h"
 
 #include <charconv>
 #include <chrono>
@@ -69,12 +70,10 @@ Json geometry(idb::IdbDesign& design, idb::IdbLayout& layout)
         = std::string(reinterpret_cast<const char*>(store.name_payloads().data() + name.name_offset), name.name_size);
   }
   std::map<unsigned, std::string> layers;
-  if (layout.get_layers())
-    for (auto* layer : layout.get_layers()->get_layers())
-      if (layer)
-        layers[layer->get_id()] = layer->get_name();
+  for (const auto& meta : GeometryBuilder().collect_layer_metadata(layout))
+    layers[meta.layer_id] = meta.name;
   Json objects = Json::object();
-  std::map<std::string, size_t> duplicates;
+  ecc::replay::ShapeKeys keys;
   for (const auto& shape : store.records()) {
     const auto& owner = store.owners()[shape.owner_index];
     if (owner.type == OwnerType::kInstancePinPortShape || owner.type == OwnerType::kObs)
@@ -109,12 +108,13 @@ Json geometry(idb::IdbDesign& design, idb::IdbLayout& layout)
       object["segment"] = {{"begin", {line.begin.x, line.begin.y}}, {"end", {line.end.x, line.end.y}}, {"width", line.width}};
     }
     // Geometry identity preserves duplicate multiplicity without transient database IDs.
-    const auto identity = object.dump();
-    auto key = kind + ":" + identity + ":" + std::to_string(duplicates[identity]++);
+    std::string key;
     if (kind == "die" || kind == "core")
       key = kind;
-    if (kind == "halo")
+    else if (kind == "halo")
       key = "halo:" + name;
+    else
+      key = keys.next("g:" + kind + ":", object.dump());
     objects[key] = std::move(object);
   }
   if (design.get_instance_list())
@@ -125,7 +125,7 @@ Json geometry(idb::IdbDesign& design, idb::IdbLayout& layout)
 }
 
 void sample(const std::string& phase, const std::string& subflow, Json objects, const std::string& scope, const std::string& domain,
-            Json metrics) noexcept
+            Json metrics, bool skip_unchanged_routing) noexcept
 {
   try {
     const char* dir_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
@@ -166,6 +166,8 @@ void sample(const std::string& phase, const std::string& subflow, Json objects, 
                   {"subflow", subflow},           {"state_domain", domain}, {"scope", scope},        {"objects", std::move(objects)},
                   {"metrics", std::move(metrics)}};
     auto next = routing_delta.prepare(frame);
+    if (skip_unchanged_routing && frame.contains("remove") && frame.at("remove").empty() && frame.at("objects").empty())
+      return;
     auto path = std::filesystem::path(previous) / (producer + "-" + std::to_string(sequence) + ".json");
     auto temp = path;
     temp += ".tmp";

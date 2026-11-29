@@ -2,13 +2,14 @@
 
 #include "DataManager.hpp"
 #include "ReplayCapture.h"
+#include "ReplayShapeKey.h"
 
 namespace irt {
 nlohmann::json replayRoutingObjects(const std::map<int32_t, std::vector<Segment<LayerCoord>>>& routes,
                                     const std::map<int32_t, std::vector<EXTLayerRect>>& patches)
 {
   auto objects = nlohmann::json::object();
-  std::map<std::string, size_t> duplicates;
+  ecc::replay::ShapeKeys keys;
   auto& database = RTDM.getDatabase();
   auto put = [&](int net, const LayerRect& shape, bool routing, const std::string& kind, const std::string& via_master = "") {
     const auto name = database.get_net_list().at(net).get_net_name();
@@ -18,8 +19,7 @@ nlohmann::json replayRoutingObjects(const std::map<int32_t, std::vector<Segment<
         = {{"kind", kind}, {"name", name}, {"layer", layer}, {"bbox", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}};
     if (!via_master.empty())
       object["via_master"] = via_master;
-    const auto identity = object.dump();
-    objects["rt:" + identity + ":" + std::to_string(duplicates[identity]++)] = std::move(object);
+    objects[keys.next("rt:" + kind + ":", object.dump())] = std::move(object);
   };
   for (const auto& [net, segments] : routes) {
     for (auto segment : segments) {
@@ -47,7 +47,7 @@ void appendReplayRegion(nlohmann::json& objects, const std::string& id, const Pl
 void appendReplayViolations(nlohmann::json& objects, const std::vector<Violation>& violations)
 {
   auto& database = RTDM.getDatabase();
-  std::map<std::string, size_t> duplicates;
+  ecc::replay::ShapeKeys keys;
   for (const auto& violation : violations) {
     const auto& shape = violation.get_violation_shape();
     const auto& rect = shape.get_real_rect();
@@ -61,8 +61,7 @@ void appendReplayViolations(nlohmann::json& objects, const std::vector<Violation
                              {"required_size", violation.get_required_size()},
                              {"is_routing", violation.get_is_routing()},
                              {"units", "DBU"}};
-    const auto identity = object.dump();
-    objects["violation:" + identity + ":" + std::to_string(duplicates[identity]++)] = std::move(object);
+    objects[keys.next("violation:", object.dump())] = std::move(object);
   }
 }
 

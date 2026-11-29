@@ -325,19 +325,30 @@ void FillerInserter::buildAvailableSegmentList(FIModel& fi_model)
 
 void FillerInserter::addFillerCell(FIModel& fi_model, idb::IdbDesign* idb_design)
 {
-  for (FIRow& fi_row : fi_model.get_row_list()) {
-    const auto first = ecc::replay::enabled() ? idb_design->get_instance_list()->get_instance_list().size() : 0;
+  constexpr size_t kMaxFillerFrames = 12;
+  const bool replay_on = ecc::replay::enabled();
+  const size_t total_rows = fi_model.get_row_list().size();
+  const size_t rows_per_frame = std::max<size_t>(1, (total_rows + kMaxFillerFrames - 1) / kMaxFillerFrames);
+  size_t first = replay_on ? idb_design->get_instance_list()->get_instance_list().size() : 0;
+  for (size_t row = 0; row < total_rows; ++row) {
+    auto& fi_row = fi_model.get_row_list()[row];
     for (FISegment& fi_segment : fi_row.get_available_segment_list()) {
       addFillerToSegment(fi_model, fi_row, fi_segment, idb_design);
     }
-    ecc::replay::guarded([&] {
-      auto objects = nlohmann::json::object();
-      const auto& instances = idb_design->get_instance_list()->get_instance_list();
-      for (size_t i = first; i < instances.size(); ++i)
-        objects["inst:" + instances[i]->get_name()] = ecc::replay::instance(*instances[i]);
-      if (!objects.empty())
-        ecc::replay::sample("filler_row", "run filler", std::move(objects), "patch", "native_committed");
-    });
+    if (replay_on && ((row + 1) % rows_per_frame == 0 || row + 1 == total_rows)) {
+      ecc::replay::guarded([&] {
+        auto objects = nlohmann::json::object();
+        const auto& instances = idb_design->get_instance_list()->get_instance_list();
+        for (; first < instances.size(); ++first) {
+          auto object = ecc::replay::instance(*instances[first]);
+          if (object.at("pins").empty())
+            object.erase("pins");
+          objects["inst:" + instances[first]->get_name()] = std::move(object);
+        }
+        if (!objects.empty())
+          ecc::replay::sample("filler_row", "run filler", std::move(objects), "patch", "native_committed");
+      });
+    }
   }
 }
 

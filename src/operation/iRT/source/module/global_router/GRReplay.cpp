@@ -1,6 +1,7 @@
 #include "DataManager.hpp"
 #include "GlobalRouter.hpp"
 #include "ReplayCapture.h"
+#include "ReplayShapeKey.h"
 #include "Utility.hpp"
 
 namespace irt {
@@ -10,7 +11,7 @@ void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics)
     auto objects = nlohmann::json::object();
     auto& database = RTDM.getDatabase();
     auto& axis = database.get_gcell_axis();
-    std::map<std::string, size_t> duplicates;
+    ecc::replay::ShapeKeys keys;
     for (const auto& net : net_list_) {
       auto put = [&](const LayerCoord& a, const LayerCoord& b) {
         const auto first = RTUTIL.getRealRectByGCell(PlanarCoord(a.get_x(), a.get_y()), axis).getMidPoint();
@@ -22,8 +23,7 @@ void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics)
                                  {"bbox", {std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2)}},
                                  {"segment", {{"begin", {x1, y1}}, {"end", {x2, y2}}, {"width", 0}}},
                                  {"target_layer", database.get_routing_layer_list().at(b.get_layer_idx()).get_layer_name()}};
-        const auto identity = object.dump();
-        objects["guide:" + identity + ":" + std::to_string(duplicates[identity]++)] = std::move(object);
+        objects[keys.next("guide:", object.dump())] = std::move(object);
       };
       for (const auto& wire : net.get_tree().wire_list)
         put(wire.first, wire.second);
@@ -41,6 +41,8 @@ void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics)
           demand += edge.getDemand();
           supply += edge.getUsableSupply();
           overflow += edge.getOverflow();
+          if (edge.getDemand() == 0 && edge.getOverflow() == 0)
+            continue;
           const auto rect = RTUTIL.getRealRectByGCell(PlanarCoord(x, y), axis);
           objects["congestion:" + std::to_string(layer) + ":" + std::to_string(x) + ":" + std::to_string(y)]
               = {{"kind", "route_congestion"},
@@ -59,7 +61,8 @@ void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics)
     metrics["demand"] = demand;
     metrics["capacity"] = supply;
     metrics["overflow"] = overflow;
-    ecc::replay::sample(std::string(phase), "run routing", std::move(objects), "routing", "algorithm_state", std::move(metrics));
+    const bool intermediate = phase != "global_supply_ready" && phase != "global_route_complete";
+    ecc::replay::sample(std::string(phase), "run routing", std::move(objects), "routing", "algorithm_state", std::move(metrics), intermediate);
   });
 }
 }  // namespace irt

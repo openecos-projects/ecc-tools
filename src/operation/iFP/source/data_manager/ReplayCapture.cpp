@@ -1,4 +1,5 @@
 #include "ReplayCapture.hpp"
+#include "ReplayShapeKey.h"
 
 #include <charconv>
 #include <chrono>
@@ -72,15 +73,16 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
     const auto elapsed = offset > limit - duration ? limit : offset + duration;
     auto& db = FPDM.getDatabase();
     Json objects = Json::object();
-    auto put = [&](const std::string& id, const std::string& kind, Json bbox, const std::string& layer = "") {
+    auto put = [&](const std::string& id, const std::string& kind, Json bbox, const std::string& layer = "", const std::string& name = "") {
       if (bbox[2].get<int64_t>() <= bbox[0].get<int64_t>() || bbox[3].get<int64_t>() <= bbox[1].get<int64_t>()) return;
-      objects[id] = {{"kind", kind}, {"bbox", bbox}, {"layer", layer}, {"name", id}};
+      objects[id] = {{"kind", kind}, {"bbox", bbox}, {"layer", layer}, {"name", name.empty() ? id : name}};
     };
     put("die", "die", bounds(db.get_die()));
     put("core", "core", bounds(db.get_core()));
+    ecc::replay::ShapeKeys keys;
     for (const auto& row : db.get_row_list()) {
       const auto rect = bounds(row);
-      put("row:" + row.get_name() + ":" + rect.dump(), "row", rect);
+      put(keys.next("row:", Json{row.get_name(), rect}.dump()), "row", rect, "", row.get_name());
     }
     for (const auto& inst : db.get_instance_list()) {
       if (!inst.get_placed() || inst.is_delete_instance()) continue;
@@ -122,7 +124,6 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
             {port.get_ll_x()+x, port.get_ll_y()+y, port.get_ur_x()+x, port.get_ur_y()+y}, port.get_layer_name());
       }
     }
-    std::map<std::string, int> counts;
     for (const auto& segment : db.get_pg_segment_list()) {
       // PG via envelopes are explicitly bounds, not individual cut polygons.
       Json rect = bounds(segment);
@@ -138,8 +139,8 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
         rect = {x - segment.get_via_width()/2, y - segment.get_via_height()/2,
                 x + segment.get_via_width()/2, y + segment.get_via_height()/2};
       }
-      auto key = segment.get_net_name() + ":" + layer + ":" + rect.dump();
-      put("pg:" + key + ":" + std::to_string(counts[key]++), "pdn", rect, layer);
+      auto key = keys.next("pg:", Json{segment.get_net_name(), layer, rect}.dump());
+      put(key, "pdn", rect, layer, segment.get_net_name());
     }
     const char* step = std::getenv("ECC_REPLAY_STEP");
     const std::string step_name = step ? step : "";

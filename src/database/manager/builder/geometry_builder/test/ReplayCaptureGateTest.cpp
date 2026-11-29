@@ -2,12 +2,41 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 
+#include "IdbDesign.h"
 #include "ReplayCapture.h"
 #include "ReplayRoutingDelta.h"
 
+static void test_shape_keys_and_layers()
+{
+  idb::IdbLayout layout;
+  idb::IdbDesign design(&layout);
+  auto* metal = layout.get_layers()->set_layer("M1", "ROUTING");
+  auto* cut = layout.get_layers()->set_layer("V1", "CUT");
+  assert(metal->get_id() == cut->get_id());
+  for (auto* layer : {metal, cut}) {
+    auto* fill = design.get_fill_list()->add_fill_layer(layer);
+    fill->add_rect(1, 2, 3, 4);
+    fill->add_rect(1, 2, 3, 4);
+  }
+
+  const auto scene = ecc::replay::geometry(design, layout);
+  assert(scene == ecc::replay::geometry(design, layout));
+  std::map<std::string, int> counts;
+  for (auto it = scene.begin(); it != scene.end(); ++it) {
+    if (it.value().at("kind") == "fill") {
+      assert(it.key().starts_with("g:fill:"));
+      assert(it.key().size() == std::string("g:fill:").size() + 16 + 2);
+      ++counts[it.value().at("layer").get<std::string>()];
+    }
+  }
+  assert(counts.size() == 2 && counts["M1"] == 2 && counts["V1"] == 2);
+}
+
 int main()
 {
+  test_shape_keys_and_layers();
   // The payload represents expensive geometry traversal/allocation. Off must
   // never enter it, even if accidentally wired at a hot algorithm boundary.
   using Json = nlohmann::json;
@@ -71,6 +100,7 @@ int main()
     auto producer = baseline.at("producer").get<std::string>();
     assert(!producer.empty() && initial.filename() == producer + "-0.json");
     assert(baseline.at("sequence") == 0 && baseline.at("objects") == first);
+    ecc::replay::sample("unchanged", "route", first, "routing", "algorithm_state", Json::object(), true);
     auto retry = root / (producer + "-1.json");
     std::filesystem::create_directory(retry);  // Fail at rename after writing the entire frame.
     ecc::replay::sample("blocked", "route", changed, "routing");
