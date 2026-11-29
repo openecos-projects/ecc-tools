@@ -1,4 +1,4 @@
-add_library(eccdb_session ChipSession.cpp)
-eccdb_storage_target(eccdb_session)
-set_target_properties(eccdb_session PROPERTIES EXPORT_NAME session)
-target_link_libraries(eccdb_session PUBLIC eccdb_core)
+eccdb_core_module(eccdb_session ChipSession.cpp)
+eccdb_storage_target(eccdb_session_objects)
+set_target_properties(eccdb_session_objects PROPERTIES EXPORT_NAME session)
+target_link_libraries(eccdb_session_objects PUBLIC eccdb_service_objects)

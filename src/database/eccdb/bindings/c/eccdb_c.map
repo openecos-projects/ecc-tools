@@ -1,0 +1,4 @@
+ECCDB_C_1.0 {
+  global: eccdb_*;
+  local: *;
+};

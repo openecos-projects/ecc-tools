@@ -179,7 +179,7 @@ std::vector<ShapeHandle> GeometryQueryService::queryLayerSample(uint64_t layer, 
 }
 
 SpatialQueryPrefix<ShapeHandle> GeometryQueryService::queryLayerPrefix(uint64_t layer, Rect box, std::size_t max_candidates,
-                                                                       const std::atomic<bool>* cancel) const
+                                                                       SpatialCancel cancel) const
 {
   return _context->design().geometryIndex().queryLayerPrefix(layer, box, max_candidates, cancel);
 }

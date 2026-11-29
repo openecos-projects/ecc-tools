@@ -110,7 +110,7 @@ class GeometryQueryService
   void prepareLayerQueries() const;
   [[nodiscard]] std::vector<ShapeHandle> queryLayerSample(uint64_t layer, Rect box, std::size_t max_candidates) const;
   [[nodiscard]] SpatialQueryPrefix<ShapeHandle> queryLayerPrefix(uint64_t layer, Rect box, std::size_t max_candidates,
-                                                                 const std::atomic<bool>* cancel = nullptr) const;
+                                                                 SpatialCancel cancel = {}) const;
   [[nodiscard]] std::optional<Rect> shapeBounds(ShapeHandle id) const;
   [[nodiscard]] std::vector<DesignInstanceId> queryInstances(Rect box) const;
   [[nodiscard]] SpatialQueryPrefix<DesignInstanceId> queryInstancesPrefix(Rect box, std::size_t max_candidates,
