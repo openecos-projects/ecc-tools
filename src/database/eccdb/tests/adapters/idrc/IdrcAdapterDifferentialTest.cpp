@@ -1064,7 +1064,7 @@ TEST(Source, PublicInitUsesNativeDatabaseWrapperWithoutIdb)
   dmInst->reset();
 }
 
-TEST(Shapes, DISABLED_UsesViaExitLayerAndAllSegmentsForRegularWire)
+TEST(Shapes, UsesViaExitLayerAndAllSegmentsForRegularWire)
 {
   constexpr std::string_view def_text = R"DEF(VERSION 5.8 ;
 DESIGN routed_shape ;

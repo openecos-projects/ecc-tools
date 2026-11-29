@@ -46,7 +46,7 @@ if(ECCDB_BOOST_JSON_LIBRARY)
   if(ECCDB_BUILD_TESTS)
     add_executable(eccdb_drt_trace_test DrtTraceTest.cpp)
     target_compile_features(eccdb_drt_trace_test PRIVATE cxx_std_20)
-    target_link_libraries(eccdb_drt_trace_test PRIVATE ${ECCDB_BOOST_JSON_LIBRARY})
+    target_link_libraries(eccdb_drt_trace_test PRIVATE eccdb_boost_pfr ${ECCDB_BOOST_JSON_LIBRARY})
     add_test(NAME eccdb_drt_trace_test COMMAND eccdb_drt_trace_test)
   endif()
   add_executable(eccdb_db_only_benchmark
@@ -57,6 +57,7 @@ if(ECCDB_BOOST_JSON_LIBRARY)
     PRIVATE
       eccdb_design
       eccdb_tech_database
+      eccdb_boost_pfr
       ${ECCDB_BOOST_JSON_LIBRARY}
   )
   set_property(TARGET eccdb_db_only_benchmark PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
@@ -72,6 +73,7 @@ if(TARGET eccdb_lef_import AND TARGET eccdb_def_import AND ECCDB_BOOST_JSON_LIBR
       eccdb_lef_import
       eccdb_def_import
       eccdb_service
+      eccdb_boost_pfr
       ${ECCDB_BOOST_JSON_LIBRARY}
   )
 endif()
@@ -90,6 +92,7 @@ if(TARGET IdbBuilder AND ECCDB_BOOST_JSON_LIBRARY)
   target_link_libraries(eccdb_db_only_idb_benchmark
     PRIVATE
       IdbBuilder
+      eccdb_boost_pfr
       ${ECCDB_BOOST_JSON_LIBRARY}
   )
   set_property(TARGET eccdb_db_only_idb_benchmark PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
@@ -108,6 +111,7 @@ if(TARGET IdbBuilder AND ECCDB_BOOST_JSON_LIBRARY)
         eccdb_lef_import
         eccdb_def_import
         IdbBuilder
+        eccdb_boost_pfr
         ${ECCDB_BOOST_JSON_LIBRARY}
     )
     set_property(TARGET eccdb_idb_comparison_benchmark PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)

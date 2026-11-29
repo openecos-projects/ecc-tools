@@ -4,10 +4,10 @@
 # Memory probes and text-import RSS comparisons live outside semantic tests.
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET IdbBuilder AND TARGET eccdb_lef_import)
-  find_package(GTest REQUIRED)
-  include(GoogleTest)
+  if(ECCDB_BUILD_TESTS AND TARGET eccdb_def_import)
+    find_package(GTest REQUIRED)
+    include(GoogleTest)
 
-  if(TARGET eccdb_def_import)
     add_executable(eccdb_def_memory_comparison_test
       DefMemoryComparisonTest.cpp
     )
@@ -46,4 +46,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET eccdb_lef_import AND TARGET ecc
       eccdb_lef_import
       eccdb_def_import
   )
+  if(ECCDB_BUILD_TESTS)
+    set(_memory_fixture "${ECCDB_ECC_TOOLS_ROOT}/test/native/fixtures/ilvs-ecc-py")
+    add_test(NAME eccdb_entt_memory_probe_smoke
+      COMMAND eccdb_entt_memory_probe
+        "${_memory_fixture}/tech.lef"
+        "${_memory_fixture}/cells.lef"
+        "${_memory_fixture}/design.def"
+    )
+  endif()
 endif()

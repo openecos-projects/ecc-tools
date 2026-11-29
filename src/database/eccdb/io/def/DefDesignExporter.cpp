@@ -795,15 +795,11 @@ bool sameRoutingPoint(const DesignWirePoint& lhs, const DesignWirePoint& rhs) no
   return lhs.position == rhs.position && lhs.flags == rhs.flags && lhs.extension == rhs.extension;
 }
 
-bool sameShapeAttributes(const std::optional<DesignRouteShapeAttributes>& lhs,
-                         const DesignRouteShapeAttributes* rhs) noexcept
+bool samePathAttributes(const DesignRouteShapeAttributes& lhs, const DesignRouteShapeAttributes* attributes) noexcept
 {
-  if (lhs.has_value() != (rhs != nullptr)) {
-    return false;
-  }
-  return !lhs.has_value()
-         || (lhs->width == rhs->width && lhs->mask == rhs->mask && lhs->taper_rule == rhs->taper_rule
-             && lhs->shape == rhs->shape && lhs->style == rhs->style);
+  const DesignRouteShapeAttributes empty;
+  const auto& rhs = attributes == nullptr ? empty : *attributes;
+  return lhs.width == rhs.width && lhs.taper_rule == rhs.taper_rule && lhs.shape == rhs.shape && lhs.style == rhs.style;
 }
 
 int32_t relativeCoordinate(int32_t coordinate, int32_t anchor, const char* field)
@@ -864,9 +860,6 @@ void writeShapePathFirstPointOptions(DefTextOutput& output, const DesignRouteSha
 {
   const DesignWirePathExtra empty_attributes;
   const auto& extra = attributes == nullptr ? empty_attributes : *attributes;
-  if ((shape.flags & DesignWirePathFlag::kHasMask) != 0u) {
-    output << " MASK " << extra.mask;
-  }
   if (special && (shape.flags & DesignWirePathFlag::kTaper) != 0u) {
     output << " TAPER";
   }
@@ -907,6 +900,7 @@ class ShapePathWriter
               begin(shape, attributes);
               writeFirstPoint(shape, attributes, geometry.begin);
             }
+            writeMask(shape, attributes);
             writeContinuationPoint(geometry.end);
           } else if constexpr (std::is_same_v<Geometry, DesignRouteVia>) {
             if (!compatible(shape, attributes) || !_last_point.has_value() || !sameRoutingPoint(*_last_point, geometry.origin)) {
@@ -921,6 +915,7 @@ class ShapePathWriter
               begin(shape, attributes);
               writeFirstPoint(shape, attributes, geometry.anchor);
             }
+            writeMask(shape, attributes);
             _output.writeRoutingRectangle(relativeRouteRectangle(geometry.rectangle, geometry.anchor.position));
             _last_point = geometry.anchor;
           } else {
@@ -937,8 +932,18 @@ class ShapePathWriter
  private:
   [[nodiscard]] bool compatible(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) const noexcept
   {
-    return _open && _source_path == shape.source_path && _flags == shape.flags && _active_layer == shape.layer
-           && sameShapeAttributes(_attributes, attributes);
+    return _open && _source_path == shape.source_path && _flags == (shape.flags & ~DesignWirePathFlag::kHasMask)
+           && _active_layer == shape.layer && samePathAttributes(_attributes, attributes);
+  }
+
+  void writeMask(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes)
+  {
+    if ((shape.flags & DesignWirePathFlag::kHasMask) != 0u) {
+      if (attributes == nullptr) {
+        throw std::logic_error("route Shape has MASK flag but no attributes during DEF export");
+      }
+      _output << " MASK " << attributes->mask;
+    }
   }
 
   void begin(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes)
@@ -947,9 +952,9 @@ class ShapePathWriter
     _first = false;
     _open = true;
     _source_path = shape.source_path;
-    _flags = shape.flags;
+    _flags = shape.flags & ~DesignWirePathFlag::kHasMask;
     _active_layer = shape.layer;
-    _attributes = attributes == nullptr ? std::nullopt : std::optional<DesignRouteShapeAttributes>{*attributes};
+    _attributes = attributes == nullptr ? DesignRouteShapeAttributes{} : *attributes;
     _last_point.reset();
   }
 
@@ -978,7 +983,7 @@ class ShapePathWriter
   uint32_t _source_path = std::numeric_limits<uint32_t>::max();
   uint32_t _flags = 0u;
   TechRoutingLayerId _active_layer;
-  std::optional<DesignRouteShapeAttributes> _attributes;
+  DesignRouteShapeAttributes _attributes;
   std::optional<DesignWirePoint> _last_point;
 };
 

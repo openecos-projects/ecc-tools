@@ -33,6 +33,7 @@
         root = ./.;
         fileset = unions [
           ./src
+          ./ecc_tools_bin
           ./CMakeLists.txt
           ./pyproject.toml
           ./uv.lock

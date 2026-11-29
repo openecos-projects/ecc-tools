@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 # Copyright (c) 2026 Peng Cheng Laboratory
 
-# This library is the single native scripting boundary used by both the Python
-# and Tcl frontends.  It intentionally depends on existing Operation adapters
-# rather than defining a second database or runner model.
+# Python and Tcl share these native Database commands and Operation adapters.
 add_library(eccdb_scripting EccdbCommands.cpp)
 target_compile_features(eccdb_scripting PUBLIC cxx_std_20)
 target_include_directories(eccdb_scripting

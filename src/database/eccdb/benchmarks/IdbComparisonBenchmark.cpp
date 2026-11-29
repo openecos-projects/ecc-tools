@@ -192,65 +192,78 @@ struct Entt
           throw std::runtime_error("standalone SPECIALNET RECT/POLYGON/VIA is outside the wire-path comparison");
         }
       }
-      for (const auto wire : routing.wireIds(net)) {
+      for (const auto wire_id : routing.wireIds(net)) {
         ++out.geometry.wires;
-        routing.forEachShape(wire, [&](eccdb::DesignRouteShapeId, const eccdb::DesignRouteShape& shape,
-                                       const eccdb::DesignRouteShapeAttributes* attributes) {
-          const auto append_path = [&](Path value) {
-            if constexpr (Validate) {
-              out.path(value);
-            } else {
-              ++out.geometry.paths;
-              out.geometry.points += value.points.size();
-              out.geometry.vias += value.vias.size();
-              out.geometry.rectangles += value.rectangles.size();
-              for (const auto point : value.points) {
-                checksum = mix(checksum, static_cast<uint32_t>(point.x));
-                checksum = mix(checksum, static_cast<uint32_t>(point.y));
-              }
-              for (const auto& via : value.vias) {
-                checksum = mix(checksum, static_cast<uint32_t>(via.origin.x));
-                checksum = mix(checksum, static_cast<uint32_t>(via.origin.y));
-              }
-              for (const auto& rect : value.rectangles) {
-                checksum = mix(checksum, static_cast<uint32_t>(rect.ll_x));
-                checksum = mix(checksum, static_cast<uint32_t>(rect.ll_y));
-                checksum = mix(checksum, static_cast<uint32_t>(rect.ur_x));
-                checksum = mix(checksum, static_cast<uint32_t>(rect.ur_y));
-              }
+        const auto& wire = routing.wire(wire_id);
+        for (const auto shape_id : wire.shapes) {
+          const auto& shape = routing.shape(shape_id);
+          if constexpr (Validate) {
+            const auto* attributes = routing.shapeAttributes(shape_id);
+            Path value;
+            value.special = special;
+            value.status = status(wire.status);
+            value.net = net_value.name;
+            value.layer = tech.layerInfo(eccdb::TechLayerId{shape.layer.entity()}).name;
+            if (special && attributes != nullptr) {
+              value.width = attributes->width;
+              value.shape = attributes->shape;
+              if ((shape.flags & eccdb::DesignWirePathFlag::kHasStyle) != 0u) value.style = attributes->style;
             }
-          };
-          Path value;
-          value.special = special;
-          value.status = status(routing.wire(wire).status);
-          value.net = net_value.name;
-          value.layer = tech.layerInfo(eccdb::TechLayerId{shape.layer.entity()}).name;
-          if (special && attributes != nullptr) {
-            value.width = attributes->width;
-            value.shape = attributes->shape;
-            if ((shape.flags & eccdb::DesignWirePathFlag::kHasStyle) != 0u) value.style = attributes->style;
+            std::visit(
+                [&](const auto& geometry) {
+                  using Geometry = std::remove_cvref_t<decltype(geometry)>;
+                  if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteSegment>) {
+                    value.points = {geometry.begin.position, geometry.end.position};
+                  } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
+                    value.points = {geometry.origin.position};
+                    const auto& via = geometry.via;
+                    const auto name = via.tech_via ? tech.viaMasterStorage().viaMaster(via.tech_via).name
+                                                   : routing.via(via.design_via).name;
+                    value.vias.push_back({name, geometry.origin.position});
+                  } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
+                    value.points = {geometry.anchor.position};
+                    value.rectangles.push_back(geometry.rectangle);
+                  } else {
+                    value.points = {geometry.point.position};
+                  }
+                },
+                shape.geometry);
+            out.path(value);
+          } else {
+            ++out.geometry.paths;
+            const auto mix_point = [&](eccdb::Point point) {
+              checksum = mix(checksum, static_cast<uint32_t>(point.x));
+              checksum = mix(checksum, static_cast<uint32_t>(point.y));
+            };
+            const auto count_point = [&](eccdb::Point point) {
+              ++out.geometry.points;
+              mix_point(point);
+            };
+            std::visit(
+                [&](const auto& geometry) {
+                  using Geometry = std::remove_cvref_t<decltype(geometry)>;
+                  if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteSegment>) {
+                    count_point(geometry.begin.position);
+                    count_point(geometry.end.position);
+                  } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
+                    count_point(geometry.origin.position);
+                    ++out.geometry.vias;
+                    mix_point(geometry.origin.position);
+                  } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
+                    count_point(geometry.anchor.position);
+                    ++out.geometry.rectangles;
+                    const auto& rect = geometry.rectangle;
+                    checksum = mix(checksum, static_cast<uint32_t>(rect.ll_x));
+                    checksum = mix(checksum, static_cast<uint32_t>(rect.ll_y));
+                    checksum = mix(checksum, static_cast<uint32_t>(rect.ur_x));
+                    checksum = mix(checksum, static_cast<uint32_t>(rect.ur_y));
+                  } else {
+                    count_point(geometry.point.position);
+                  }
+                },
+                shape.geometry);
           }
-          std::visit(
-              [&](const auto& geometry) {
-                using Geometry = std::remove_cvref_t<decltype(geometry)>;
-                if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteSegment>) {
-                  value.points = {geometry.begin.position, geometry.end.position};
-                } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
-                  value.points = {geometry.origin.position};
-                  const auto& via = geometry.via;
-                  const auto name = via.tech_via ? tech.viaMasterStorage().viaMaster(via.tech_via).name
-                                                 : routing.via(via.design_via).name;
-                  value.vias.push_back({name, geometry.origin.position});
-                } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
-                  value.points = {geometry.anchor.position};
-                  value.rectangles.push_back(geometry.rectangle);
-                } else {
-                  value.points = {geometry.point.position};
-                }
-              },
-              shape.geometry);
-          append_path(std::move(value));
-        });
+        }
       }
     };
     if (special) netlist.forEachSpecialNet(visit_net);

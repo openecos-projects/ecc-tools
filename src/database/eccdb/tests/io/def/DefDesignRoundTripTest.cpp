@@ -634,34 +634,40 @@ TEST_F(DefDesignRoundTripTest, KeepsDefinedViaBetweenSegmentsInOnePath)
   ASSERT_NE(reimported_segment, reimported_shapes.end());
 }
 
-TEST_F(DefDesignRoundTripTest, DISABLED_PreservesRectAfterViaAtTheSamePoint)
+TEST_F(DefDesignRoundTripTest, PreservesRectAfterViaAtTheSamePoint)
 {
-  const auto input = writeInput(singleRouteDef("M1 ( 100 100 ) LOCAL12 RECT ( -2 -2 2 2 ) ( 100 200 )", kLocalVia12),
+  const auto input = writeInput(singleRouteDef("M1 ( 100 100 ) RECT ( -4 -4 4 4 ) LOCAL12 RECT ( -2 -2 2 2 ) ( 100 200 )",
+                                             kLocalVia12),
                                 "eccdb_rect_after_via.def");
   DesignStore design{tech, library.libraryRegistry()};
   DefDesignImporter(design).import(input);
 
+  const auto& routing = design.routingStorage();
+  const auto wires = routing.wires(design.netlistStorage().findRegularNet("signal"));
+  ASSERT_EQ(wires.size(), 1u);
+  const auto& shapes = routing.wire(wires.front()).shapes;
+  ASSERT_EQ(shapes.size(), 4u);
+  const auto& first_patch = routing.shape(shapes[0]);
+  const auto& via = routing.shape(shapes[1]);
+  const auto& second_patch = routing.shape(shapes[2]);
+  ASSERT_TRUE(std::holds_alternative<DesignRoutePatch>(first_patch.geometry));
+  ASSERT_TRUE(std::holds_alternative<DesignRouteVia>(via.geometry));
+  ASSERT_TRUE(std::holds_alternative<DesignRoutePatch>(second_patch.geometry));
+  EXPECT_EQ(first_patch.layer, via.layer);
+  EXPECT_EQ(second_patch.layer, std::get<DesignRouteVia>(via.geometry).exit_layer);
   const auto output = DefDesignExporter(design).exportText();
-  const auto via = output.find(" LOCAL12", output.find("NETS 1 ;"));
-  const auto rectangle = output.find(" RECT ( -2 -2 2 2 )");
-  ASSERT_NE(via, std::string::npos);
-  ASSERT_NE(rectangle, std::string::npos);
-  EXPECT_LT(via, rectangle) << "RECT follows VIA and belongs to the exit layer";
+  EXPECT_NE(output.find(" RECT ( -4 -4 4 4 ) LOCAL12 RECT ( -2 -2 2 2 ) ( * 200 )"), std::string::npos);
 }
 
-TEST_F(DefDesignRoundTripTest, DISABLED_PreservesMaskChangesWithinOnePath)
+TEST_F(DefDesignRoundTripTest, PreservesMaskChangesWithinOnePath)
 {
-  const auto input = writeInput(singleRouteDef("M1 ( 100 100 ) MASK 1 ( 200 100 ) MASK 2 ( 300 100 )"),
+  const auto input = writeInput(singleRouteDef("M1 ( 100 100 ) MASK 1 ( 200 100 ) ( 300 100 ) MASK 2 ( 400 100 )"),
                                 "eccdb_mid_path_masks.def");
   DesignStore design{tech, library.libraryRegistry()};
   DefDesignImporter(design).import(input);
 
   const auto output = DefDesignExporter(design).exportText();
-  const auto first_mask = output.find(" MASK 1");
-  const auto second_mask = output.find(" MASK 2");
-  ASSERT_NE(first_mask, std::string::npos) << "the first MASK was overwritten during import";
-  ASSERT_NE(second_mask, std::string::npos);
-  EXPECT_LT(first_mask, second_mask);
+  EXPECT_NE(output.find("M1 ( 100 100 ) MASK 1 ( 200 * ) ( 300 * ) MASK 2 ( 400 * )"), std::string::npos);
 }
 
 TEST_F(DefDesignRoundTripTest, ReportsBufferedOutputFailure)

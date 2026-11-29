@@ -33,3 +33,10 @@ target_link_libraries(
     liberty
     salt
 )
+
+if(ECCDB_BUILD_TESTS AND NOT ECCDB_STANDALONE)
+  add_subdirectory(
+    ${ECCDB_SOURCE_DIR}/tests/adapters/icts
+    ${CMAKE_CURRENT_BINARY_DIR}/adapter_tests
+  )
+endif()

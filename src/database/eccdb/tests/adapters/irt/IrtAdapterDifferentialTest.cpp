@@ -894,7 +894,7 @@ BuiltOrderSnapshot captureBuiltOrder()
   return snapshot;
 }
 
-std::string compareBuiltOrder(const BuiltOrderSnapshot& left, const BuiltOrderSnapshot& right)
+void expectBuiltOrderEquivalent(const BuiltOrderSnapshot& left, const BuiltOrderSnapshot& right)
 {
   std::ostringstream out;
   auto compareSize = [&out](std::string_view tag, size_t left_size, size_t right_size) {
@@ -985,9 +985,14 @@ std::string compareBuiltOrder(const BuiltOrderSnapshot& left, const BuiltOrderSn
   std::sort(sorted_routing_right.begin(), sorted_routing_right.end());
   std::sort(sorted_cut_left.begin(), sorted_cut_left.end());
   std::sort(sorted_cut_right.begin(), sorted_cut_right.end());
-  out << "routing_obstacle_set_equal=" << (sorted_routing_left == sorted_routing_right ? "true" : "false") << '\n';
-  out << "cut_obstacle_set_equal=" << (sorted_cut_left == sorted_cut_right ? "true" : "false") << '\n';
-  return out.str();
+  // Obstacle enumeration order depends on the backend. Compare the sorted
+  // geometry while retaining the first order difference in the diagnostic.
+  EXPECT_EQ(net_order_mismatch_count, 0u);
+  EXPECT_EQ(pin_order_mismatch_count, 0u);
+  EXPECT_EQ(left.nets.size(), right.nets.size());
+  EXPECT_EQ(sorted_routing_left, sorted_routing_right);
+  EXPECT_EQ(sorted_cut_left, sorted_cut_right);
+  std::cout << "[BUILD_ORDER_DIAGNOSTIC]\n" << out.str();
 }
 
 std::map<std::string, std::any> buildOnlyConfig(const std::filesystem::path& temp_directory)
@@ -1006,7 +1011,7 @@ BuiltOrderSnapshot runIdbBuildOnce(const std::filesystem::path& lef, const std::
   eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
   RTI.initRT(buildOnlyConfig(temp_directory));
   BuiltOrderSnapshot snapshot = captureBuiltOrder();
-  RTI.destroyRT();
+  RTI.abortRT();
   eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
   dmInst->reset();
   return snapshot;
@@ -1027,7 +1032,7 @@ BuiltOrderSnapshot runEccdbBuildOnce(const std::filesystem::path& lef, const std
   eccdb::adapters::bindRtSource(RTI, design.get(), &tech, library.get());
   RTI.initRT(buildOnlyConfig(temp_directory));
   BuiltOrderSnapshot snapshot = captureBuiltOrder();
-  RTI.destroyRT();
+  RTI.abortRT();
   eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
   dmInst->reset();
   return snapshot;
@@ -1574,7 +1579,7 @@ TEST(SourceLifecycle, DetachReturnsToLegacyIdbInput)
   EXPECT_EQ(cut_count(legacy_drc_shapes), 6);
 }
 
-TEST(Diagnostic, DISABLED_Ispd19Test2BuildOrder)
+TEST(Diagnostic, Ispd19Test2BuildOrder)
 {
   const auto root = ispd19Source();
   if (root.empty()) {
@@ -1588,9 +1593,8 @@ TEST(Diagnostic, DISABLED_Ispd19Test2BuildOrder)
 
   const auto idb = runIdbBuildOnce(compatible_lef, def, workspace.path("idb-build"));
   const auto eccdb = runEccdbBuildOnce(compatible_lef, def, workspace.path("eccdb-build"));
-  const std::string mismatch = compareBuiltOrder(idb, eccdb);
-  std::cout << "[BUILD_ORDER_DIAGNOSTIC]\n" << (mismatch.empty() ? "equal\n" : mismatch);
-  SUCCEED();
+  ASSERT_FALSE(idb.nets.empty());
+  expectBuiltOrderEquivalent(idb, eccdb);
 }
 
 TEST(RunSnapshot, Ispd18Sample3IdbOnce)
