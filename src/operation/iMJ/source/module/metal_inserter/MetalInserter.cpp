@@ -19,7 +19,15 @@
 
 #include <functional>
 
-#include "GeometryBuilder.h"
+#include "GeometryLayerMetadata.h"
+#include "GeometryStore.h"
+#include "IdbBlockages.h"
+#include "IdbNet.h"
+#include "IdbRegularWire.h"
+#include "IdbSlot.h"
+#include "IdbSpecialNet.h"
+#include "IdbSpecialWire.h"
+#include "IdbVias.h"
 #include "IdbDesign.h"
 #include "IdbFill.h"
 #include "IdbLayout.h"
@@ -28,6 +36,175 @@
 #include "idm.h"
 
 namespace imj {
+
+namespace {
+
+using namespace ecc::geometry;
+
+LayerId physicalLayerId(idb::IdbLayer* layer)
+{
+  if (layer == nullptr) return 0;
+  return static_cast<LayerId>(std::max<int32_t>(layer->get_id(), layer->get_order() + 1));
+}
+
+OwnerRef physicalViaOwner(OwnerRef parent)
+{
+  parent.owner_id = (static_cast<OwnerId>(parent.type) << 56U) | (parent.owner_id & 0x00ffffffffffffffULL);
+  parent.type = OwnerType::kVia;
+  return parent;
+}
+
+Rect32 physicalRect(idb::IdbRect* rect)
+{
+  if (!rect) return {};
+  return {rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()};
+}
+
+Rect32 specialWireRect(idb::IdbSpecialWireSegment& segment)
+{
+  if (segment.is_rect()) return physicalRect(segment.get_delta_rect());
+  const auto box = physicalRect(segment.get_bounding_box());
+  if (box.lx < box.hx && box.ly < box.hy) return box;
+  if (segment.get_point_num() < 2 || segment.get_route_width() <= 0) return {};
+  auto* start = segment.get_point_start();
+  auto* end = segment.get_point_second();
+  if (!start || !end) return {};
+  const auto width = segment.get_route_width();
+  const auto low = width / 2;
+  const auto high = width - low;
+  if (start->get_y() == end->get_y()) {
+    return {std::min(start->get_x(), end->get_x()), start->get_y() - low,
+            std::max(start->get_x(), end->get_x()), start->get_y() + high};
+  }
+  return {start->get_x() - low, std::min(start->get_y(), end->get_y()),
+          start->get_x() + high, std::max(start->get_y(), end->get_y())};
+}
+
+}  // namespace
+
+// The fill and stub-router queries share only physical obstacles. Owner IDs
+// agree with the stub router's pin/net maps so it can exclude same-net shapes.
+void collectIdbMetalObstacles(idb::IdbDesign& design, ecc::geometry::GeometryStore& store)
+{
+  const auto rect = [&](idb::IdbLayer* layer, Rect32 box, OwnerRef owner) {
+    if (layer && box.lx < box.hx && box.ly < box.hy) store.add_rect(physicalLayerId(layer), box, owner);
+  };
+  const auto layer_shape = [&](idb::IdbLayerShape& shape, OwnerRef owner) {
+    for (auto* box : shape.get_rect_list()) rect(shape.get_layer(), physicalRect(box), owner);
+  };
+  const auto via = [&](idb::IdbVia* object, OwnerRef owner, idb::IdbCoordinate<int32_t>* origin = nullptr) {
+    if (!object || !object->get_instance()) return;
+    if (origin) {
+      for (auto* source : {object->get_instance()->get_bottom_layer_shape(), object->get_instance()->get_cut_layer_shape(),
+                           object->get_instance()->get_top_layer_shape()}) {
+        idb::IdbLayerShape shape;
+        source->clone(shape);
+        shape.moveToLocation(origin);
+        layer_shape(shape, owner);
+      }
+      return;
+    }
+    auto bottom = object->get_bottom_layer_shape();
+    auto cut = object->get_cut_layer_shape();
+    auto top = object->get_top_layer_shape();
+    for (auto* shape : {&bottom, &cut, &top}) layer_shape(*shape, owner);
+  };
+  const auto pins = [&](idb::IdbPins* list, OwnerType type, OwnerId instance_index) {
+    if (!list) return;
+    uint32_t index = 0;
+    for (auto* pin : list->get_pin_list()) {
+      const auto path = index++;
+      if (!pin) continue;
+      const OwnerRef owner{.type = type, .owner_id = pin->get_id() ? pin->get_id() : (instance_index << 32U) | path};
+      for (auto* shape : pin->get_port_box_list()) {
+        if (shape) layer_shape(*shape, owner);
+      }
+      for (auto* placement : pin->get_via_list()) via(placement, physicalViaOwner(owner));
+    }
+  };
+
+  if (auto* list = design.get_instance_list()) {
+    OwnerId index = 0;
+    for (auto* instance : list->get_instance_list()) {
+      const auto path = index++;
+      if (!instance || (!instance->is_placed() && !instance->is_fixed() && !instance->is_cover())) continue;
+      pins(instance->get_pin_list(), OwnerType::kInstancePinPortShape, path);
+      if (!instance->get_cell_master()) continue;
+      const OwnerRef owner{.type = OwnerType::kObs, .owner_id = instance->get_id() ? instance->get_id() : path};
+      instance->set_obs_box_list();
+      for (auto* shape : instance->get_obs_box_list()) {
+        if (shape) layer_shape(*shape, owner);
+      }
+    }
+  }
+  pins(design.get_io_pin_list(), OwnerType::kIoPinPortShape, 0);
+
+  const auto nets = [&](auto* list, OwnerType type, const auto& emit) {
+    if (!list) return;
+    OwnerId index = 0;
+    for (auto* net : list->get_net_list()) {
+      const auto path = index++;
+      if (!net || !net->get_wire_list()) continue;
+      auto owner_id = path;
+      if constexpr (requires { net->get_id(); }) {
+        if (net->get_id()) owner_id = net->get_id();
+      }
+      const OwnerRef owner{.type = type, .owner_id = owner_id};
+      for (auto* wire : net->get_wire_list()->get_wire_list()) {
+        if (!wire) continue;
+        for (auto* segment : wire->get_segment_list()) {
+          if (segment) emit(*segment, owner);
+        }
+      }
+    }
+  };
+  nets(design.get_net_list(), OwnerType::kNetWireSegment, [&](idb::IdbRegularWireSegment& segment, OwnerRef owner) {
+    if (segment.get_layer() && (segment.is_wire() || (segment.is_rect() && segment.get_delta_rect()))) {
+      auto box = segment.get_segment_rect();
+      rect(segment.get_layer(), physicalRect(&box), owner);
+    }
+    for (auto* placement : segment.get_via_list()) via(placement, physicalViaOwner(owner));
+  });
+  nets(design.get_special_net_list(), OwnerType::kSpecialWireSegment, [&](idb::IdbSpecialWireSegment& segment, OwnerRef owner) {
+    if (!segment.is_via()) rect(segment.get_layer(), specialWireRect(segment), owner);
+    via(segment.get_via(), physicalViaOwner(owner));
+  });
+  if (auto* list = design.get_blockage_list()) {
+    OwnerId index = 0;
+    for (auto* blockage : list->get_blockage_list()) {
+      const auto path = index++;
+      if (auto* routing = dynamic_cast<idb::IdbRoutingBlockage*>(blockage)) {
+        for (auto* box : routing->get_rect_list()) {
+          rect(routing->get_layer(), physicalRect(box), {.type = OwnerType::kBlockage, .owner_id = path});
+        }
+      }
+    }
+  }
+  if (auto* list = design.get_fill_list()) {
+    OwnerId index = 0;
+    for (auto* fill : list->get_fill_list()) {
+      const OwnerRef owner{.type = OwnerType::kFill, .owner_id = index++};
+      if (!fill) continue;
+      if (fill->get_type() == idb::IdbFill::IdbFillType::kLayer && fill->get_layer()) {
+        for (auto* box : fill->get_layer()->get_rect_list()) rect(fill->get_layer()->get_layer(), physicalRect(box), owner);
+      } else if (fill->get_type() == idb::IdbFill::IdbFillType::kVia && fill->get_via()) {
+        for (auto* origin : fill->get_via()->get_coordinate_list()) {
+          if (origin) via(fill->get_via()->get_via(), owner, origin);
+        }
+      }
+    }
+  }
+  if (auto* list = design.get_slot_list()) {
+    OwnerId index = 0;
+    for (auto* slot : list->get_slot_list()) {
+      const OwnerRef owner{.type = OwnerType::kSlot, .owner_id = index++};
+      if (slot) {
+        for (auto* box : slot->get_rect_list()) rect(slot->get_layer(), physicalRect(box), owner);
+      }
+    }
+  }
+  store.clear_delta_events();
+}
 
 // public
 
@@ -117,8 +294,7 @@ void MetalInserter::initMILayerList(MIModel& mi_model)
     MJLOG.error(Loc::current(), "The iDB routing layer list is null!");
   }
 
-  ecc::geometry::GeometryBuilder geometry_builder;
-  std::vector<ecc::geometry::GeometryLayerMetadata> geometry_layer_list = geometry_builder.collect_layer_metadata(*idb_layout);
+
   std::vector<idb::IdbLayer*>& idb_routing_layer_list = idb_layout->get_layers()->get_routing_layers();
   if (idb_routing_layer_list.empty()) {
     MJLOG.error(Loc::current(), "The iDB routing layer list is empty!");
@@ -137,6 +313,10 @@ void MetalInserter::initMILayerList(MIModel& mi_model)
     MJLOG.error(Loc::current(), "The metal fill layer range is invalid: ", mi_com_param.get_min_fill_layer(), " to ", mi_com_param.get_max_fill_layer());
   }
 
+  std::vector<ecc::geometry::GeometryLayerMetadata> geometry_layer_list;
+  for (auto* layer : idb_routing_layer_list) {
+    if (layer) geometry_layer_list.push_back({.layer_id = physicalLayerId(layer), .name = layer->get_name()});
+  }
   std::vector<MILayer> mi_layer_list;
   for (int32_t layer_idx = min_fill_layer_idx; layer_idx <= max_fill_layer_idx; ++layer_idx) {
     idb::IdbLayer* idb_layer = idb_routing_layer_list[layer_idx];
@@ -314,8 +494,7 @@ void MetalInserter::buildGeometryStore(ecc::geometry::GeometryStore& geometry_st
   if (idb_design == nullptr || idb_layout == nullptr) {
     MJLOG.error(Loc::current(), "The iDB design or layout is null!");
   }
-  ecc::geometry::GeometryBuilder geometry_builder;
-  geometry_builder.rebuild_from_design(*idb_design, *idb_layout, geometry_store);
+  collectIdbMetalObstacles(*idb_design, geometry_store);
 }
 
 idb::IdbLayerRouting* MetalInserter::getRoutingLayer(const std::string& layer_name)

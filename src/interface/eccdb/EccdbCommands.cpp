@@ -470,7 +470,7 @@ void runNativeStage(Abort&& abort, Detach&& detach, Stage&& stage)
   detach();
 }
 
-void runFp(eccdb::Database& database, const std::filesystem::path& config, const Json& options)
+void runFp(eccdb::DatabaseContext& context, const std::filesystem::path& config, const Json& options)
 {
   if (config.empty()) {
     throw std::invalid_argument("fp requires a native iFP JSON configuration path");
@@ -486,7 +486,7 @@ void runFp(eccdb::Database& database, const std::filesystem::path& config, const
   }
   auto& interface = FPI;
   runNativeStage([&] { interface.abortFP(); }, [&] { eccdb::adapters::bindFpSource(interface, nullptr); }, [&] {
-    eccdb::adapters::bindFpSource(interface, &database.context());
+    eccdb::adapters::bindFpSource(interface, &context);
     interface.initFP({{"-config", config.string()}});
     if (boolOption(options, "simple")) {
       interface.runSimpleFP();
@@ -497,7 +497,7 @@ void runFp(eccdb::Database& database, const std::filesystem::path& config, const
   });
 }
 
-void runCts(eccdb::Database& database, const std::filesystem::path& config, const Json& options)
+void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config, const Json& options)
 {
   if (config.empty() || !std::filesystem::is_regular_file(config)) {
     throw std::invalid_argument("cts requires an existing native iCTS JSON configuration path");
@@ -509,7 +509,7 @@ void runCts(eccdb::Database& database, const std::filesystem::path& config, cons
   }
   LibertyInputs liberty{liberty_paths};
   auto source = std::make_shared<eccdb::adapter::icts::CtsEccdbAdapter>(
-      database.context(), [&liberty](const std::string& master_name) { return liberty.findCell(master_name); }, sdc_path, liberty.raw());
+      context, [&liberty](const std::string& master_name) { return liberty.findCell(master_name); }, sdc_path, liberty.raw());
   auto& api = icts::CTSAPI::getInst();
   const auto work_dir = optionalString(options, "work_dir").value_or(config.parent_path().string());
   runNativeStage(
@@ -528,14 +528,14 @@ void runCts(eccdb::Database& database, const std::filesystem::path& config, cons
       });
 }
 
-void runRt(eccdb::Database& database, const ConfigMap& config)
+void runRt(eccdb::DatabaseContext& context, const ConfigMap& config)
 {
   auto& interface = RTI;
   runNativeStage(
       [&] { interface.abortRT(); },
       [&] { eccdb::adapters::bindRtSource(interface, static_cast<eccdb::DatabaseContext*>(nullptr)); },
       [&] {
-        eccdb::adapters::bindRtSource(interface, &database.context());
+        eccdb::adapters::bindRtSource(interface, &context);
         interface.initRT(config);
         if (!interface.runRT()) {
           throw std::runtime_error("Routing stopped before completing");
@@ -544,35 +544,35 @@ void runRt(eccdb::Database& database, const ConfigMap& config)
       });
 }
 
-void runDrc(eccdb::Database& database, const ConfigMap& config)
+void runDrc(eccdb::DatabaseContext& context, const ConfigMap& config)
 {
   auto& interface = DRCI;
   runNativeStage([&] { interface.abortDRC(); }, [&] { eccdb::adapters::bindDrcSource(interface, nullptr); }, [&] {
-    eccdb::adapters::bindDrcSource(interface, &database.context());
+    eccdb::adapters::bindDrcSource(interface, &context);
     interface.initDRC(config, true);
     interface.runDRC();
     interface.destroyDRC();
   });
 }
 
-void runRcx(eccdb::Database& database, const std::filesystem::path& config, const Json& options)
+void runRcx(eccdb::DatabaseContext& context, const std::filesystem::path& config, const Json& options)
 {
   if (!std::filesystem::is_regular_file(config)) {
-    throw std::invalid_argument("rcx requires an existing native iRCX JSON configuration path");
+    throw std::invalid_argument("RCX is not supported without an existing native iRCX JSON configuration path");
   }
   if (!options.empty()) {
     throw std::invalid_argument("rcx configuration overrides are unsupported; update its iRCX JSON file instead");
   }
   auto& interface = RCXI;
   runNativeStage([&] { interface.abortRCX(); }, [&] { eccdb::adapters::bindRcxSource(interface, nullptr); }, [&] {
-    eccdb::adapters::bindRcxSource(interface, &database.context());
+    eccdb::adapters::bindRcxSource(interface, &context);
     interface.initRCX({{"-config", config.string()}});
     interface.runRCX();
     interface.destroyRCX();
   });
 }
 
-void runSta(eccdb::Database& database, const Json& options, const ConfigMap& config)
+void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
 {
   LibertyInputs liberty{stringList(options, "liberty_files", true)};
   auto spef = loadSpef(options);
@@ -581,7 +581,7 @@ void runSta(eccdb::Database& database, const Json& options, const ConfigMap& con
       [&] { interface.abortSTA(); },
       [&] { eccdb::adapters::bindStaSource(interface, nullptr); },
       [&] {
-        eccdb::adapters::bindStaSource(interface, &database.context(),
+        eccdb::adapters::bindStaSource(interface, &context,
                                   {.liberty_libraries = liberty.raw(),
                                    .spef_reader = spef.get(),
                                    .sdc_path = optionalString(options, "sdc_file").value_or(""),
@@ -594,7 +594,7 @@ void runSta(eccdb::Database& database, const Json& options, const ConfigMap& con
       });
 }
 
-void runPw(eccdb::Database& database, const Json& options, const ConfigMap& config)
+void runPw(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
 {
   const bool peak = boolOption(options, "peak");
   const bool average = boolOption(options, "average");
@@ -610,7 +610,7 @@ void runPw(eccdb::Database& database, const Json& options, const ConfigMap& conf
       [&] { interface.abortPW(); },
       [&] { eccdb::adapters::bindPwSource(interface, nullptr); },
       [&] {
-        eccdb::adapters::bindPwSource(interface, &database.context(),
+        eccdb::adapters::bindPwSource(interface, &context,
                                  {.liberty_libraries = liberty.raw(),
                                   .spef_reader = spef.get(),
                                   .vcd_reader = vcd.get(),
@@ -623,23 +623,23 @@ void runPw(eccdb::Database& database, const Json& options, const ConfigMap& conf
       });
 }
 
-void runEmir(eccdb::Database& database, const ConfigMap& config)
+void runEmir(eccdb::DatabaseContext& context, const ConfigMap& config)
 {
   auto& interface = EMIRI;
   runNativeStage([&] { interface.abortEMIR(); }, [&] { eccdb::adapters::bindEmirSource(interface, nullptr); }, [&] {
-    eccdb::adapters::bindEmirSource(interface, &database.context());
+    eccdb::adapters::bindEmirSource(interface, &context);
     interface.initEMIR(config);
     interface.runEMIR();
     interface.destroyEMIR();
   });
 }
 
-void runMj(eccdb::Database& database, const Json& options, const ConfigMap& config)
+void runMj(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
 {
   const auto operation = lower(requiredString(options, "operation"));
   auto& interface = MJI;
   runNativeStage([&] { interface.abortMJ(); }, [&] { eccdb::adapters::bindMjSource(interface, nullptr); }, [&] {
-    eccdb::adapters::bindMjSource(interface, &database.context());
+    eccdb::adapters::bindMjSource(interface, &context);
     interface.initMJ(config);
     if (operation == "filler") {
       interface.insertFiller(config);
@@ -664,14 +664,13 @@ void runMj(eccdb::Database& database, const Json& options, const ConfigMap& conf
   });
 }
 
-void runLvs(eccdb::Database& database, const Json& options, const ConfigMap& config)
+void runLvs(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
 {
   const auto reference_file = requiredString(options, "reference_verilog");
   if (!std::filesystem::is_regular_file(reference_file)) {
     throw std::invalid_argument("lvs reference_verilog does not exist: " + reference_file);
   }
 
-  const auto& context = database.context();
   auto* technology = context.technology();
   auto* library = context.library();
   if (technology == nullptr || library == nullptr) {
@@ -702,7 +701,7 @@ void runLvs(eccdb::Database& database, const Json& options, const ConfigMap& con
         eccdb::adapters::bindLvsSource(interface, nullptr, nullptr);
       },
       [&] {
-        eccdb::adapters::bindLvsSource(interface, &database.context(), &reference);
+        eccdb::adapters::bindLvsSource(interface, &context, &reference);
         interface.initLVS(config);
         interface.runLVS();
         interface.destroyLVS();
@@ -716,7 +715,7 @@ std::vector<std::string> supportedTools()
   return {"fp", "cts", "rt", "drc", "sta", "pw", "emir", "mj", "lvs", "rcx"};
 }
 
-void runTool(eccdb::Database& database, const std::string& requested_tool,
+void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
              const std::filesystem::path& config, const std::string& options_json)
 {
   const auto tool = lower(requested_tool);
@@ -734,7 +733,7 @@ void runTool(eccdb::Database& database, const std::string& requested_tool,
   // explicit frontend inputs below; change native CTS fields in its JSON file.
   const Json raw_options = toolSection(readOptions(options_json), tool);
   if (tool == "rcx") {
-    runRcx(database, config, raw_options);
+    runRcx(context, config, raw_options);
     return;
   }
   if (tool == "fp" || tool == "cts") {
@@ -745,32 +744,45 @@ void runTool(eccdb::Database& database, const std::string& requested_tool,
           throw std::invalid_argument("cts configuration overrides are unsupported; update its iCTS JSON file instead");
         }
       }
-      runCts(database, config, options);
+      runCts(context, config, options);
     } else {
-      runFp(database, config, options);
+      runFp(context, config, options);
     }
     return;
   }
 
   const Json options = mergedToolOptions(config, tool, options_json);
-  const ConfigMap tool_config = configMapFromJson(options);
+  auto native_options = options;
+  if (tool == "sta") {
+    // ChipCompiler passes the corner-level inputs separately.
+    native_options.erase("-liberty");
+    native_options.erase("-signoff");
+    native_options.erase("-max_parallel_corners");
+  }
+  const ConfigMap tool_config = configMapFromJson(native_options);
   if (tool == "rt") {
-    runRt(database, tool_config);
+    runRt(context, tool_config);
   } else if (tool == "drc") {
-    runDrc(database, tool_config);
+    runDrc(context, tool_config);
   } else if (tool == "sta") {
-    runSta(database, options, tool_config);
+    runSta(context, options, tool_config);
   } else if (tool == "pw") {
-    runPw(database, options, tool_config);
+    runPw(context, options, tool_config);
   } else if (tool == "emir") {
-    runEmir(database, tool_config);
+    runEmir(context, tool_config);
   } else if (tool == "mj") {
-    runMj(database, options, tool_config);
+    runMj(context, options, tool_config);
   } else if (tool == "lvs") {
-    runLvs(database, options, tool_config);
+    runLvs(context, options, tool_config);
   } else {
     throw std::invalid_argument("unsupported EccDB tool: " + requested_tool);
   }
+}
+
+void runTool(eccdb::Database& database, const std::string& requested_tool,
+             const std::filesystem::path& config, const std::string& options_json)
+{
+  runTool(database.context(), requested_tool, config, options_json);
 }
 
 std::string databaseInfo(const eccdb::Database& database)

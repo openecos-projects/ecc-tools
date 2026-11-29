@@ -15,7 +15,10 @@ PUBLIC
         ecc_report
         ecc_logger
         ecc_feature
-        geometry_builder
+        eccdb_idb_import
+        eccdb_def_import
+        eccdb_legacy_view
+        geometry_data
 )
 target_include_directories(py_idb
 PUBLIC

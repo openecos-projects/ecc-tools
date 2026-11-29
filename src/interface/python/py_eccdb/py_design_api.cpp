@@ -5,6 +5,7 @@
 #include <pybind11/stl/filesystem.h>
 #include <zlib.h>
 
+#include <array>
 #include <fstream>
 
 #include "ThumbnailRenderer.h"
@@ -12,9 +13,12 @@
 #include "bindings.h"
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
+#include "design/geometry/DesignInstanceSpatialIndex.h"
 #include "file_utils.h"
 #include "gds/GdsDesignExporter.h"
 #include "geometry/GeometryQueryService.h"
+#include "geometry/PhysicalDesignService.h"
+#include "legacy_view/EccdbLegacyViewExporter.h"
 #include "lef/AbstractLefExporter.h"
 #include "lef/LefCombinedImporter.h"
 #include "tcl/MacroTclExporter.h"
@@ -268,6 +272,124 @@ py::dict databaseInfo(Database& db)
   return result;
 }
 
+namespace {
+
+struct InstanceMetrics
+{
+  uint64_t count = 0;
+  uint64_t pins = 0;
+  double area = 0.0;
+};
+
+py::dict reportSummary(Database& database)
+{
+  using namespace py::literals;
+  const auto& session = database.session();
+  const auto freeze = session.design().freezeReads();
+  const PhysicalDesignService physical(session.context());
+  const auto ratio = [](double part, double whole) { return whole > 0 ? part / whole : 0.0; };
+  const auto dbu = physical.hasDesignInfo() ? physical.databaseUnitsPerMicron() : 0;
+  const auto microns = [dbu](double value) { return dbu > 0 ? value / dbu : 0.0; };
+  const auto die = physical.hasDieArea() ? physical.dieBounds() : Rect{};
+  const bool has_core = physical.hasCoreArea() || session.design().floorplanStorage().rowCount() != 0;
+  const auto core = has_core ? physical.coreBounds() : Rect{};
+  const auto die_area = microns(microns(die.area()));
+  const auto core_area = microns(microns(core.area()));
+  enum Category { kTotal, kMacros, kLogic, kPads, kClock };
+  std::array<InstanceMetrics, 5> metrics;
+  physical.forEachInstance([&](auto, const DesignInstance& instance, auto terms) {
+    using Type = LibraryCellMasterType;
+    const auto& master = physical.master(instance.master);
+    const auto add = [&](Category category) {
+      auto& metric = metrics[category];
+      ++metric.count;
+      metric.pins += terms.size();
+      metric.area += microns(master.width) * microns(master.height);
+    };
+    add(kTotal);
+    if (master.type >= Type::kBlock && master.type <= Type::kBlockSoft) {
+      add(kMacros);
+    } else if (master.type >= Type::kPad && master.type <= Type::kPadAreaIo) {
+      add(kPads);
+    } else {
+      add(kLogic);
+    }
+    for (const auto term : terms) {
+      const auto& pin = physical.instanceTerm(term);
+      if (pin.net && session.design().netlistStorage().net(pin.net).use == DesignSignalUse::kClock) {
+        add(kClock);
+        break;
+      }
+    }
+  });
+  const auto& total = metrics[kTotal];
+  py::dict instances;
+  const std::array categories{"total", "macros", "logic", "iopads", "clock"};
+  for (size_t i = 0; i < metrics.size(); ++i) {
+    const auto& value = metrics[i];
+    instances[categories[i]] = py::dict("num"_a = value.count, "num_ratio"_a = ratio(value.count, total.count),
+                                        "area"_a = value.area, "area_ratio"_a = ratio(value.area, total.area),
+                                        "core_usage"_a = ratio(value.area, core_area), "die_usage"_a = ratio(value.area, die_area),
+                                        "pin_num"_a = value.pins, "pin_ratio"_a = ratio(value.pins, total.pins));
+  }
+  const auto& netlist = session.design().netlistStorage();
+  py::dict result;
+  result["Design Information"] = py::dict("design_name"_a = physical.hasDesignInfo() ? physical.designInfo().name : "",
+                                          "design_version"_a = "5.8", "eda_tool"_a = "ecc");
+  result["Design Layout"] = py::dict("design_dbu"_a = dbu, "die_area"_a = die_area, "core_area"_a = core_area,
+                                     "die_bounding_width"_a = microns(die.width()), "die_bounding_height"_a = microns(die.height()),
+                                     "core_bounding_width"_a = microns(core.width()), "core_bounding_height"_a = microns(core.height()),
+                                     "die_usage"_a = ratio(total.area, die_area), "core_usage"_a = ratio(total.area, core_area));
+  result["Design Statis"] = py::dict("num_instances"_a = total.count, "num_iopins"_a = netlist.ioPinCount(),
+                                     "num_nets"_a = netlist.regularNets().size(), "num_pdn"_a = netlist.specialNets().size());
+  result["Instances"] = std::move(instances);
+  return result;
+}
+
+std::optional<Point> pinCenter(const std::function<void(const PhysicalGeometryVisitor&)>& visit)
+{
+  std::optional<Rect> bounds;
+  const auto add = [&](Rect box) { bounds = bounds ? bounds->united(box) : box; };
+  visit({[&](const auto& shape) { add(shape.rectangle); },
+         [&](const auto& polygon) { for (auto p : polygon.points) add({p.x, p.y, p.x, p.y}); }, {}});
+  return bounds ? std::optional{bounds->center()} : std::nullopt;
+}
+
+py::dict placementEval(Database& database)
+{
+  using namespace py::literals;
+  const auto& session = database.session();
+  const auto freeze = session.design().freezeReads();
+  const PhysicalDesignService physical(session.context());
+  int64_t hpwl = 0;
+  uint64_t placed = 0;
+  uint64_t unplaced = 0;
+  physical.forEachInstance([&](auto id, const auto&, auto) { physical.isPlaced(id) ? ++placed : ++unplaced; });
+  physical.forEachRegularNet([&](auto id, const DesignNet& net) {
+    if (net.use == DesignSignalUse::kPower || net.use == DesignSignalUse::kGround) return;
+    std::optional<Rect> bounds;
+    const auto add = [&](Point p) {
+      const Rect point{p.x, p.y, p.x, p.y};
+      bounds = bounds ? bounds->united(point) : point;
+    };
+    physical.forEachNetPin(id, {
+        [&](auto pin, const DesignInstancePin&, const DesignInstance& instance, const auto&) {
+          if (instance.placement_status == DesignPlacementStatus::kUnplaced) return;
+          add(pinCenter([&](const auto& visitor) { physical.forEachPlacedInstancePinGeometry(pin, visitor); }).value_or(instance.origin));
+        },
+        [&](auto pin, const DesignIoPin&) {
+          if (const auto point = pinCenter([&](const auto& visitor) { physical.forEachIoPinGeometry(pin, visitor); })) add(*point);
+        }});
+    if (bounds) hpwl += bounds->width() + bounds->height();
+  });
+  const auto dbu = physical.hasDesignInfo() ? physical.databaseUnitsPerMicron() : 0;
+  return py::dict("Wirelength"_a = py::dict("HPWL"_a = hpwl), "hpwl_dbu"_a = hpwl,
+                  "hpwl_um"_a = dbu > 0 ? static_cast<double>(hpwl) / dbu : 0.0,
+                  "placed_instances"_a = placed, "unplaced_instances"_a = unplaced);
+}
+
+}  // namespace
+
 void bindDesignApi(py::module_& module, DatabaseClass& db)
 {
   using namespace py::literals;
@@ -294,6 +416,18 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "verilog_file"_a, "top_module"_a = "", "flatten_hierarchy"_a = true)
       .def(
           "write_def", [](Database& database, const Path& path) { DefDesignExporter(database.session().design()).write(path); }, "path"_a)
+      .def(
+          "export_legacy_view",
+          [](Database& database, const Path& directory, bool drc, bool clock_tree, const Path& thumbnail, bool render_thumbnail) {
+            auto session = database.sessionHandle();
+            py::gil_scoped_release release;
+            return EccdbLegacyViewExporter::write(*session, directory,
+                                                  {.include_drc = drc, .include_clock_tree = clock_tree,
+                                                   .render_thumbnail = render_thumbnail, .thumbnail_path = thumbnail});
+          },
+          "output_dir"_a, "include_drc"_a = true, "include_clock_tree"_a = true, "thumbnail_path"_a = "", "render_thumbnail"_a = true)
+      .def("report_summary", reportSummary)
+      .def("placement_eval", placementEval)
       .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd")
       .def(
           "write_binary",

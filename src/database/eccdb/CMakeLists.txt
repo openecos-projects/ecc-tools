@@ -156,6 +156,7 @@ add_subdirectory(io/lef)
 add_subdirectory(io/def)
 add_subdirectory(io/gds)
 add_subdirectory(io/thumbnail)
+add_subdirectory(io/legacy_view)
 add_subdirectory(io/tcl)
 add_subdirectory(io/verilog)
 add_subdirectory(session)
@@ -217,6 +218,7 @@ if(ECCDB_BUILD_TESTS)
     add_subdirectory(tests/io/lef)
   endif()
   add_subdirectory(tests/io/thumbnail)
+  add_subdirectory(tests/io/legacy_view)
   add_subdirectory(tests/unit/geometry)
   add_subdirectory(tests/unified_geometry)
   add_subdirectory(tests/unit/design)
@@ -337,11 +339,12 @@ install(DIRECTORY "${ECCDB_SOURCE_DIR}/session/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/session"
   FILES_MATCHING PATTERN "*.h"
 )
-foreach(_eccdb_io_header_dir IN ITEMS binary lef def gds tcl verilog)
+foreach(_eccdb_io_header_dir IN ITEMS binary lef def gds tcl verilog legacy_view)
   install(DIRECTORY "${ECCDB_SOURCE_DIR}/io/${_eccdb_io_header_dir}/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/io/${_eccdb_io_header_dir}"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
       PATTERN "LefImport.h" EXCLUDE
+      PATTERN "LegacyViewWriter.h" EXCLUDE
   )
 endforeach()
 unset(_eccdb_io_header_dir)

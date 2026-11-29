@@ -6,8 +6,10 @@
 
 #include "EccdbCommands.h"
 #include "binary/BinaryDatabaseExporter.h"
+#include "binary/BinarySchema.h"
+#include "binary/v3/ArchiveSection.h"
+#include "binary/v3/ChunkData.h"
 #include "bindings.h"
-#include "file_utils.h"
 
 namespace python_interface::sdk {
 using namespace eccdb;
@@ -76,31 +78,107 @@ std::unique_ptr<ChipSession> adoptLegacy(eccdb::Database& legacy)
 
 namespace {
 
+// The v3 read view already holds the design's logical projections. Build a
+// transient native STA context from them and the library/technology domains.
+std::unique_ptr<ChipSession> timingSession(const Database& db)
+{
+  using namespace eccdb::binary_detail;
+  using namespace v3::detail;
+  using enum v3::BinaryV3ChunkType;
+  auto session = std::make_unique<ChipSession>();
+  auto& reader = *db.partial->reader;
+  const auto verify = [](std::span<const char> archive, uint64_t expected) {
+    Fingerprint hash;
+    hash.update(archive);
+    if (hash.digest().low64 != expected) throw std::runtime_error("Binary v3 timing dependency fingerprint mismatch");
+  };
+  const auto tech_chunk = reader.read(kTechRulesOpaque);
+  verify(tech_chunk.bytes, reader.header().dep_tech_hash);
+  auto& tech = session->technology();
+  TechRegistry::registry_type tech_registry;
+  GeometryRegistry::registry_type tech_geometry;
+  ArchiveInput tech_input(tech_chunk.bytes);
+  readRegistrySnapshot<TechEntity>(tech_registry, tech_input.archive, TechBinaryComponents{});
+  readRegistrySnapshot<GeometryEntity>(tech_geometry, tech_input.archive, DomainGeometryBinaryComponents{});
+  tech_input.finish();
+  if (!tech_registry.all_of<TechRoot>(tech.techRootId().entity())) {
+    throw std::runtime_error("Binary v3 timing technology root mismatch");
+  }
+  tech.techRegistry().registry().swap(tech_registry);
+  tech.geometryRegistry().registry().swap(tech_geometry);
+
+  const auto library_chunk = reader.read(kLibMastersPod);
+  const ChunkView library_view(library_chunk.bytes);
+  const auto library_header = library_view.at<v3::LibMastersHeader>();
+  const auto library_archive = library_view.slice(library_header.archive);
+  verify(library_archive, reader.header().dep_lib_hash);
+  ArchiveInput library_input(library_archive);
+  auto& library = session->library();
+  readRegistrySnapshot<LibraryEntity>(library.libraryRegistry().registry(), library_input.archive, LibraryBinaryComponents{});
+  readRegistrySnapshot<GeometryEntity>(library.geometryRegistry().registry(), library_input.archive, LibraryGeometryBinaryComponents{});
+  library_input.finish();
+  library.validateRestoredGeometry();
+  library.masterTermStorage().rebuildNameIndexes();
+  const auto masters = library_view.table<v3::CellMasterPod>(library_header.masters);
+  const auto terms = library_view.table<v3::MasterTermPod>(library_header.terms);
+
+  const auto global = ChunkView(findChunk(db, kDesignGlobalPod)->bytes).at<v3::DesignGlobalPod>();
+  const auto name = [&](uint32_t symbol) { return std::string(archiveSymbol(db, symbol)); };
+  auto& design = session->design();
+  design.globalStorage().setInfo({name(global.design_name_sym), global.dbu_per_micron});
+  auto& netlist = design.netlistStorage();
+  const ChunkView instance_view(findChunk(db, kDesignInstancesPod)->bytes);
+  std::vector<DesignInstanceId> instances;
+  for (const auto& row : instance_view.table<v3::InstancePod>(instance_view.at<v3::InstanceTableHeader>().records)) {
+    instances.push_back(netlist.createInstance({.name = name(row.name_sym),
+                                                .master = LibraryCellMasterId{static_cast<LibraryEntity>(masters.at(row.master_idx).id)},
+                                                .origin = {row.x, row.y},
+                                                .orientation = static_cast<DesignOrientation>(row.orient),
+                                                .placement_status = static_cast<DesignPlacementStatus>(row.status)}));
+  }
+
+  const ChunkView net_view(findChunk(db, kDesignNetlistCsrPod)->bytes);
+  const auto header = net_view.at<v3::NetlistCsrHeader>();
+  std::vector<DesignNetId> nets;
+  for (const auto& row : net_view.table<v3::NetPod>(header.nets)) {
+    DesignNet net{.name = name(row.name_sym), .use = static_cast<DesignSignalUse>(row.use)};
+    nets.push_back(row.special ? netlist.createSpecialNet(std::move(net)) : netlist.createNet(std::move(net)));
+  }
+  std::vector<DesignBlockTermId> ports;
+  for (const auto& row : net_view.table<v3::BlockTermPod>(header.block_terms)) {
+    ports.push_back(netlist.createBlockTerm({.name = name(row.name_sym),
+                                            .direction = static_cast<DesignIoPinDirection>(row.direction),
+                                            .use = static_cast<DesignSignalUse>(row.use), .flags = row.flags}));
+  }
+  const auto connect = [&](auto pin, const v3::NetPinPod& row) {
+    if (!pin) throw std::runtime_error("Binary v3 timing pin does not belong to its master");
+    if (row.net_index != v3::kNoIndex) netlist.connect(pin, nets.at(row.net_index));
+    if (row.special_net_index != v3::kNoIndex) netlist.connect(pin, nets.at(row.special_net_index));
+  };
+  for (const auto& row : net_view.table<v3::NetPinPod>(header.pins)) {
+    if (row.instance_index == v3::kNoIndex) {
+      connect(ports.at(row.terminal_index), row);
+    } else {
+      const auto term = LibraryMasterTermId{static_cast<LibraryEntity>(terms.at(row.terminal_index).id)};
+      connect(netlist.findInstanceTerm(instances.at(row.instance_index), term), row);
+    }
+  }
+  return session;
+}
+
 void runTool(Database& db, const std::string& tool, const std::optional<fs::path>& config, const py::object& options)
 {
   if (!options.is_none() && !py::isinstance<py::dict>(options)) {
     throw py::type_error("options must be a dict or None");
   }
   const auto json = options.is_none() ? std::string("{}") : py::module_::import("json").attr("dumps")(options).cast<std::string>();
-  auto& session = db.session();
-  // The scripting entry point currently takes the legacy Database owner.
-  // Keep the session authoritative and publish stage changes only on success.
-  const ScratchDirectory scratch;
-  const BinaryFiles files{scratch.path / "tech.bin", scratch.path / "lib.bin", scratch.path / "design.bin"};
-  writeLegacy(session, files);
-  auto native = eccdb::Database::open(Config{.input = BinaryInput{files}});
-  ecc::scripting::runTool(native, tool, config.value_or(fs::path{}), json);
-  if (native.context().revision() == 1)
+  db.checkAccess();
+  if (tool == "sta" && db.partial && findChunk(db, v3::BinaryV3ChunkType::kDesignNetlistCsrPod)) {
+    auto session = timingSession(db);
+    ecc::scripting::runTool(session->context(), tool, config.value_or(fs::path{}), json);
     return;
-  auto updated = adoptLegacy(native);
-  updated->hierarchy() = session.hierarchy();
-  for (const auto kind : {DomainPackKind::kTiming, DomainPackKind::kParasitic, DomainPackKind::kPower, DomainPackKind::kSignoff,
-                          DomainPackKind::kClockTree}) {
-    if (auto pack = session.removePack(kind)) {
-      updated->attachPack(std::move(pack));
-    }
   }
-  db.replace(std::move(updated));
+  ecc::scripting::runTool(db.context(), tool, config.value_or(fs::path{}), json);
 }
 
 }  // namespace
@@ -112,7 +190,6 @@ void bindTools(py::module_& module, DatabaseClass& db)
   module.def("run_tool", runTool, "database"_a, "tool"_a, "config"_a = "", "options"_a = py::none());
   db.def("run_tool", runTool, "tool"_a, "config"_a = "", "options"_a = py::none());
   auto tools = ecc::scripting::supportedTools();
-  tools.emplace_back("rcx");
   tools.emplace_back("ifp");
   for (const auto& name : tools) {
     const auto method = "run_" + name;

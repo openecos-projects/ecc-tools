@@ -4,7 +4,6 @@ add_subdirectory(lef_builder)
 add_subdirectory(verilog_builder)
 add_subdirectory(gds_builder)
 add_subdirectory(json_builder)
-add_subdirectory(geometry_builder)
 
 if(BUILD_STATIC_LIB)
     add_library(IdbBuilder
@@ -23,7 +22,7 @@ else()
 
 endif()
 
-target_link_libraries(IdbBuilder def_service def_builder lef_service lef_builder verilog_builder gds_builder json_builder geometry_builder data_process geometry_db ecc_logger)
+target_link_libraries(IdbBuilder def_service def_builder lef_service lef_builder verilog_builder gds_builder json_builder data_process geometry_db ecc_logger)
 
 target_include_directories(IdbBuilder
     PUBLIC

@@ -17,7 +17,7 @@ target_link_libraries(imj_metal_inserter
     imj_module
     imj_toolkit
     idm
-    geometry_builder
+    geometry_data
 )
 
 target_include_directories(imj_metal_inserter

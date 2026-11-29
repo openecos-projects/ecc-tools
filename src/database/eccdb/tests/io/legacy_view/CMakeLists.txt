@@ -1,0 +1,11 @@
+find_package(GTest REQUIRED)
+add_executable(EccdbLegacyViewExporterTest EccdbLegacyViewExporterTest.cpp)
+target_include_directories(EccdbLegacyViewExporterTest PRIVATE
+  "${ECCDB_SOURCE_DIR}/tests/io/def" "${ECCDB_ECC_TOOLS_ROOT}/src/database/data/geometry")
+target_link_libraries(EccdbLegacyViewExporterTest PRIVATE eccdb_legacy_view eccdb_service GTest::gtest_main)
+if(TARGET eccdb_lef_import AND TARGET eccdb_def_import)
+  target_compile_definitions(EccdbLegacyViewExporterTest PRIVATE ECCDB_LEGACY_VIEW_HAS_LEF_DEF)
+  target_include_directories(EccdbLegacyViewExporterTest PRIVATE "${ECCDB_SOURCE_DIR}/benchmarks")
+  target_link_libraries(EccdbLegacyViewExporterTest PRIVATE eccdb_lef_import eccdb_def_import ZLIB::ZLIB)
+endif()
+add_test(NAME EccdbLegacyViewExporterTest COMMAND EccdbLegacyViewExporterTest)
