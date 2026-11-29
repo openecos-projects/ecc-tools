@@ -36,6 +36,8 @@
 #include "VerilogConstantNet.hh"
 #include "idm.h"
 
+#include <utility>
+
 namespace ilvs {
 
 namespace {
@@ -356,6 +358,11 @@ LVSInterface& LVSInterface::getInst()
   return *_lvs_interface_instance;
 }
 
+void LVSInterface::setDatabaseWrapper(std::function<void()> database_wrapper)
+{
+  _database_wrapper = std::move(database_wrapper);
+}
+
 void LVSInterface::destroyInst()
 {
   if (_lvs_interface_instance != nullptr) {
@@ -470,8 +477,48 @@ void LVSInterface::destroyLVS()
   Logger::destroyInst();
 }
 
-Database LVSInterface::wrapDatabase()
+void LVSInterface::abortLVS() noexcept
 {
+  try {
+    LVSReporter::destroyInst();
+    PDNChecker::destroyInst();
+    RoutingChecker::destroyInst();
+    EntityChecker::destroyInst();
+    DataManager::destroyInst();
+    Logger::destroyInst();
+  } catch (...) {
+  }
+}
+
+#endif
+
+#endif
+
+#if 1  // LVS调用外部的API
+
+#if 1  // 顶层数据
+
+#if 1  // 输入
+
+void LVSInterface::input(std::map<std::string, std::any>& config_map)
+{
+  wrapConfig(config_map);
+  wrapDatabase();
+}
+
+void LVSInterface::wrapConfig(std::map<std::string, std::any>& config_map)
+{
+  LVSDM.getConfig().temp_directory_path = LVSUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./lvs_temp_directory");
+  LVSDM.getConfig().thread_number = LVSUTIL.getConfigValue<int32_t>(config_map, "-thread_number", 128);
+  omp_set_num_threads(std::max(LVSDM.getConfig().thread_number, 1));
+}
+
+void LVSInterface::wrapDatabase()
+{
+  if (_database_wrapper) {
+    _database_wrapper();
+    return;
+  }
   Monitor wrap_monitor;
   if (dmInst->get_config().get_def_path().empty()) {
     LVSLOG.error(Loc::current(), "Direct iLVS database wrapping requires def_init before init_lvs.");

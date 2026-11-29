@@ -20,10 +20,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "FPDesignSource.hpp"
 
 #if 1  // 前向声明
 
@@ -87,6 +90,12 @@ class FPInterface
   void runMacroPlacement();
   void runFP();
   void destroyFP();
+  // Drops the private iFP work model after a failed stage.  Unlike destroyFP,
+  // this deliberately does not submit partially computed data to a database.
+  void abortFP();
+#endif
+
+#if 1  // debug iFP
   void debugInputMacro(std::map<std::string, std::any> config_map);
 #endif
 
@@ -97,6 +106,9 @@ class FPInterface
 #if 1  // TopData
 
 #if 1  // input
+  // A non-null source selects an external database adapter. Clearing it
+  // restores the legacy iDB path for callers that still use it.
+  void setDesignSource(std::shared_ptr<FPDesignSource> source);
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
@@ -180,6 +192,7 @@ class FPInterface
   std::map<std::string, std::vector<PGViaLayerRect>> _pg_via_shapes_cache;
   std::map<CoreObsViaCapKey, int32_t> _core_obs_max_via_height_cache;
   size_t _adjusted_via_count = 0;
+  std::shared_ptr<FPDesignSource> _design_source;
 
   FPInterface() = default;
   FPInterface(const FPInterface& other) = delete;

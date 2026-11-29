@@ -275,24 +275,15 @@ std::string unescapeNonStructural(std::string_view name, const std::string& stru
 {
   std::string result;
   result.reserve(name.size());
-  for (std::size_t idx = 0; idx < name.size(); ++idx) {
-    if (name[idx] == '\\' && idx + 1 < name.size()) {
-      const char next = name[idx + 1];
-      // An escape before an identifier character in a map value quotes that
-      // character. In a direct name or pin suffix the backslash is literal.
-      if (structural.find(next) != std::string::npos) {
-        result.push_back('\\');
-      } else if (std::isalnum(static_cast<unsigned char>(next)) || next == '_') {
-        if (!mapped)
-          result.push_back('\\');
-        else if (quoted_identifier)
-          *quoted_identifier = true;
-      }
-      result.push_back(next);
-      ++idx;
-      continue;
+  for (std::size_t index = 0; index < name.size(); ++index) {
+    // SPEF identifiers use a slash only as an escape marker for the
+    // following character.  Removing every slash merges a literal escaped
+    // slash ("\\\\") with no slash at all.  Keep an unmatched trailing slash
+    // visible rather than silently dropping input data.
+    if (name[index] == '\\' && index + 1u < name.size()) {
+      ++index;
     }
-    result.push_back(name[idx]);
+    result.push_back(name[index]);
   }
   return result;
 }
@@ -323,23 +314,15 @@ std::string expandNameWith(const Exchange& exchange, const std::string& name, ch
   const char* end = name.data() + name.size();
   const auto [suffix, error] = std::from_chars(name.data() + 1, end, index);
   const auto map_it = exchange.index_to_name_map.find(index);
-  if (error != std::errc{} || (suffix != end && (*suffix != pin_delimiter || suffix + 1 == end))
-      || map_it == exchange.index_to_name_map.end()) {
-    if (origin)
-      origin->mapped_prefix_length = NameOrigin::kUnresolved;
-    ECCLOG.warn(ecc::Loc::current(), exchange.file_name, " invalid or undefined NAME_MAP reference ", name);
-    return name;
+  if (map_it == exchange.index_to_name_map.end()) {
+    return removeEscapes(name);
   }
 
-  bool quoted_identifier = false;
-  std::string expanded = unescapeNonStructural(map_it->second, structural, true, &quoted_identifier);
-  if (origin) {
-    origin->mapped_prefix_length = expanded.size();
-    if (quoted_identifier && literals)
-      origin->literal_prefix_id = literals->intern(index, map_it->second, structural);
-  }
-  if (suffix != end) {
-    expanded += unescapeNonStructural(std::string_view(suffix, end), structural);
+  std::string expanded = removeEscapes(map_it->second);
+  if (colon != std::string::npos) {
+    // The suffix is still a SPEF identifier fragment.  It can therefore
+    // contain escaped pin text rather than only a numeric parasitic node.
+    expanded += removeEscapes(name.substr(colon));
   }
   return expanded;
 }

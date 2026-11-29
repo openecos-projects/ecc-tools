@@ -24,7 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,6 +32,8 @@
 #include "CTSStatus.hh"
 
 namespace icts {
+
+class CtsDesignSource;
 
 #define CTS_API_INST (icts::CTSAPI::getInst())
 
@@ -154,7 +156,12 @@ class CTSAPI
   static auto report(const std::string& save_dir) -> CTSStatus;
 
   // Lifecycle API
+  // A source and its Liberty data stay fixed for one CTS session. Replacing
+  // this setting while initialized affects the next init() call only.
+  auto setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void;
   static auto destroyCTS() -> CTSStatus;
+  // Destroy transient CTS state and release the configured input source.
+  static auto abortCTS() -> CTSStatus;
   static auto init(const std::string& config_file, const std::string& work_dir = "") -> CTSStatus;
   static auto lastStatus() -> CTSStatus;
   static auto lastStatusSnapshot() -> CTSStatusSnapshot;
@@ -178,7 +185,7 @@ class CTSAPI
 
   mutable std::mutex _status_mutex;
   CTSStatus _last_status;
-  std::vector<std::string> _init_diagnostics;
+  std::shared_ptr<CtsDesignSource> _design_source;
   bool _initialized = false;
 };
 

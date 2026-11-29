@@ -16,6 +16,12 @@
 # ***************************************************************************************
 
 cmake_minimum_required(VERSION 3.11)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    message(FATAL_ERROR
+        "In-source builds are not supported. Use cmake -S . -B build/tools instead.")
+endif()
+
 project(ecc)
 
 include(CTest)
@@ -32,7 +38,7 @@ string(TOLOWER "${LINKER}" LINKER_CHOICE)
 
 
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-set(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -Wall -Werror=return-type")
+set(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -DNDEBUG -Wall -Werror=return-type")
 set(CMAKE_CXX_FLAGS_DEBUG "$ENV{CXXFLAGS} -O0 -g -Wall -Werror=return-type")
 # set(CMAKE_BUILD_TYPE "Release")
 set(BUILD_ECOS ON)
@@ -186,6 +192,11 @@ endif()
 
 # Disable building tests and examples in libfort project
 set(FORT_ENABLE_TESTING OFF CACHE INTERNAL "")
+
+if(BUILD_PYTHON)
+    # Extension modules need headers and module support, not libpython embedding.
+    find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+endif()
 
 add_subdirectory(src/third_party)
 add_subdirectory(src/utility)

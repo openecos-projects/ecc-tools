@@ -41,10 +41,28 @@
 namespace icts {
 namespace {
 
-// The externally configurable surface: the values a design owner decides.
-// Unrecognized keys are reported as warnings and ignored.
-constexpr std::array<std::string_view, 9> kSupportedConfigKeys = {
-    "skew_bound", "max_buf_tran", "root_input_slew", "max_sink_tran", "max_cap", "max_fanout", "routing_layer", "buffer_type", "wire_width",
+// The externally configurable surface: the values a design owner decides. The sweep
+// and iteration counts are not among them - how finely the characterization samples,
+// how many wirelength points it sweeps, and how many iterations it allows are
+// properties of the characterizer, not of the design - so a config naming one is
+// reported as an unrecognized key rather than silently taking effect.
+constexpr std::array<std::string_view, 16> kSupportedConfigKeys = {
+    "skew_bound",
+    "max_buf_tran",
+    "root_input_slew",
+    "max_sink_tran",
+    "max_cap",
+    "max_fanout",
+    "routing_layer",
+    "routing_layer_1st",
+    "buffer_type",
+    "wirelength_unit_um",
+    "wire_width",
+    "char_buf_redundancy_pct",
+    "force_branch_buffer",
+    "htree_topology_tolerance",
+    "enable_analytical_htree",
+    "enable_sink_clustering",
 };
 
 template <std::size_t N>
@@ -317,6 +335,12 @@ auto Config::parse(const std::string& json_file) -> bool
   }
   if (!ApplyRoutingLayersIfPresent(json, *this, json_file)) {
     return false;
+  }
+  if (json.contains("routing_layer_1st")) {
+    if (!json.at("routing_layer_1st").is_string()) {
+      return setConfigParseError(*this, json_file, "routing_layer_1st", json.at("routing_layer_1st"), "string");
+    }
+    set_routing_layer_1st(trim_copy(json.at("routing_layer_1st").get<std::string>()));
   }
   ApplyBufferTypesIfPresent(json, *this);
   if (!ApplyDoubleIfPresent(json, "wire_width", *this, &Config::set_wire_width, json_file)) {

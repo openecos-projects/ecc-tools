@@ -67,6 +67,7 @@
 #include "Wrapper.hh"
 #include "WrapperLayerCap.hh"
 #include "dm_config.h"
+#include "CtsDesignSource.hh"
 #include "idm.h"
 #include "liberty/Lib.hh"
 
@@ -445,59 +446,13 @@ auto Wrapper::querySignalRoutingAuthority(std::string_view anchor_name) const ->
   return result;
 }
 
-auto Wrapper::rebuildSignalNetRc(const std::vector<Point<int>>& terminal_locations, WrapperTimingNet& net) const -> bool
+auto Wrapper::collectTimingGraph(std::optional<unsigned> routing_layer, std::string_view routing_anchor_name) const -> WrapperTimingGraph
 {
-  std::vector<std::pair<int32_t, int32_t>> locations;
-  locations.reserve(terminal_locations.size());
-  for (const auto& location : terminal_locations) {
-    locations.emplace_back(location.get_x(), location.get_y());
+  // The external source supplies a CTS timing graph; keep the legacy path below.
+  if (_design_source != nullptr) {
+    return _design_source->collectTimingGraph(routing_anchor_name, routing_layer);
   }
-  net.rc_segments.clear();
-  return buildNetWireModel(queryConfiguredSignalRoutingAuthority(), queryDbUnit().value_or(0), locations, net);
-}
 
-auto Wrapper::timingPinName(const idb::IdbPin* pin) -> std::string
-{
-  return canonicalPinName(const_cast<idb::IdbPin*>(pin));
-}
-
-auto Wrapper::timingPinInstance(const idb::IdbPin* pin) -> const std::string&
-{
-  static const std::string empty;
-  const auto* instance = const_cast<idb::IdbPin*>(pin)->get_instance();
-  return instance == nullptr ? empty : const_cast<idb::IdbInstance*>(instance)->get_name();
-}
-
-auto Wrapper::timingNetName(const idb::IdbNet* net) -> const std::string&
-{
-  return net->get_net_name();
-}
-
-auto Wrapper::findTimingNet(const std::string& name) const -> const idb::IdbNet*
-{
-  return _idb_design == nullptr || _idb_design->get_net_list() == nullptr ? nullptr : _idb_design->get_net_list()->find_net(name);
-}
-
-auto Wrapper::findTimingPin(const std::string& name) const -> const idb::IdbPin*
-{
-  if (_idb_design == nullptr) {
-    return nullptr;
-  }
-  // Top-level pins can themselves contain a slash.
-  if (auto* top = _idb_design->get_io_pin_list()->find_pin(name)) {
-    return top;
-  }
-  const auto separator = name.rfind('/');
-  if (separator == std::string::npos) {
-    return nullptr;
-  }
-  auto* instance = _idb_design->get_instance_list()->find_instance(name.substr(0U, separator));
-  return instance == nullptr ? nullptr : instance->get_pin(name.substr(separator + 1U));
-}
-
-auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGraph&)>& consume, std::vector<ClockWireRect>* ordered_signal_bounds) const
-    -> WrapperTimingGraph
-{
   const auto graph_start = std::chrono::steady_clock::now();
   WrapperTimingGraph result;
   if (_idb_design == nullptr || _idb_design->get_net_list() == nullptr || _idb_design->get_instance_list() == nullptr) {

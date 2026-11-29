@@ -19,6 +19,13 @@
 #include <span>
 #include <string>
 
+namespace spef {
+struct ConnEntry;
+struct Net;
+struct ResCap;
+class SpefReader;
+}  // namespace spef
+
 namespace ista {
 class ParasiticNet;
 class ParasiticNode;
@@ -34,6 +41,9 @@ class ReadParasitics
  public:
   ReadParasitics(Parasitics& parasitics, const Network& network) : _parasitics(parasitics), _network(network) {}
   void read();
+  // Native database users supply the parsed SPEF and source path explicitly.
+  // This overload deliberately has no DataManager dependency.
+  void read(spef::SpefReader* reader, const std::string& spef_path);
 
  private:
   Parasitics& _parasitics;

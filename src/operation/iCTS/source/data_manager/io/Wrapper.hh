@@ -67,6 +67,7 @@ class RawLibertyGeneration;
 
 namespace icts {
 
+class CtsDesignSource;
 class Clock;
 struct FastStaParasiticNetFact;
 class Config;
@@ -371,6 +372,8 @@ class Wrapper
 
   // Initialize with idb builder
   auto init(idb::IdbBuilder* idb) -> void;
+  // Use a backend without exposing its database types to CTS.
+  auto init(std::shared_ptr<CtsDesignSource> source) -> void;
 
   // Reset wrapper
   auto reset() -> void;
@@ -421,12 +424,14 @@ class Wrapper
   };
 
   auto queryDbUnit() const -> std::optional<int32_t>;
+  auto is_design_ready() const -> bool;
+  auto is_layout_ready() const -> bool;
   auto queryCellSupplyVoltage(const std::string& cell_master) const -> std::optional<double>;
   auto prepareClockLiberty(const Config& config) -> std::shared_ptr<const idm::RawLibertyGeneration>;
   auto queryLibertyRevision() const -> std::uint64_t;
   static auto queryParallelWorkerCount() -> std::size_t;
-  auto is_design_ready() const -> bool { return _idb_design != nullptr; }
-  auto is_layout_ready() const -> bool { return _idb != nullptr && _idb_layout != nullptr; }
+  auto queryWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
+  auto queryWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
   auto queryRequiredWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> double;
   auto queryRequiredWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> double;
   auto queryRequiredWireCapacitanceProfile(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const
@@ -531,20 +536,11 @@ class Wrapper
                            std::span<const FastStaParasiticNetFact> routes = {}) -> WrapperWriteSummary;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
-  auto queryInstOrientation(const std::string& name) const -> std::optional<CellOrientation>;
-  // The consumer receives nodes, nets, and cell records in canonical order.
-  // Each batch remains valid only until the consumer returns.
-  auto collectTimingGraph(const std::function<bool(const WrapperTimingGraph&)>& consume = {}, std::vector<ClockWireRect>* ordered_signal_bounds = nullptr) const
-      -> WrapperTimingGraph;
-  static auto timingPinName(const idb::IdbPin* pin) -> std::string;
-  static auto timingPinInstance(const idb::IdbPin* pin) -> const std::string&;
-  static auto timingNetName(const idb::IdbNet* net) -> const std::string&;
-  [[nodiscard]] auto findTimingNet(const std::string& name) const -> const idb::IdbNet*;
-  [[nodiscard]] auto findTimingPin(const std::string& name) const -> const idb::IdbPin*;
-  auto rebuildSignalNetRc(const std::vector<Point<int>>& terminal_locations, WrapperTimingNet& net) const -> bool;
-
-  auto queryClockPlacementEnvironment(bool footprints_only = false) const -> std::optional<CellPlacementEnvironment>;
-  auto queryInstFenceRects(const std::string& inst_name) const -> std::optional<std::vector<Rect<int>>>;
+  // An external source maps model routing layers to its physical technology.
+  // The legacy iDB implementation retains its platform-configured anchor.
+  auto collectTimingGraph(std::optional<unsigned> routing_layer = std::nullopt,
+                          std::string_view routing_anchor_name = {}) const -> WrapperTimingGraph;
+  auto withinCore(int32_t point_x, int32_t point_y) const -> std::optional<bool>;
 
  private:
   class CtsClockReader;
@@ -616,15 +612,7 @@ class Wrapper
   mutable std::shared_ptr<const idm::RawLibertyGeneration> _liberty_generation;
   std::shared_ptr<const idm::RawLibertyGeneration> _clock_liberty_generation;
   mutable std::unordered_map<std::string, idb::LibCell*> _lib_cell_by_master;
-  mutable std::vector<std::shared_ptr<const idm::RawLibertyGeneration>> _clock_replacement_liberty;
-  void loadClockReplacementMasters(const std::set<std::string>& reference_masters) const;
-  auto resolveClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output,
-                                 std::set<std::string>* prefetch) const -> std::vector<std::string>;
-  void loadMissingClockMasters(const std::set<std::string>& missing) const;
-  mutable std::set<std::map<std::string, idb::IdbConnectDirection>> _loaded_replacement_signatures;
-  mutable std::set<std::string> _requested_clock_replacement_masters;
-  mutable std::map<std::string, std::map<std::string, LibertyElectricalPin, std::less<>>, std::less<>> _liberty_electrical_pins;
-  mutable LefCapacitanceWarningLog _lef_capacitance_warning_log;
+  std::shared_ptr<CtsDesignSource> _design_source;
 
   std::unordered_map<Inst*, idb::IdbInstance*> _cts2idb_inst_map;
   std::unordered_map<idb::IdbInstance*, Inst*> _idb2cts_inst_map;

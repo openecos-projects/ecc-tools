@@ -17,6 +17,7 @@
 #pragma once
 
 #include <any>
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -62,8 +63,9 @@ class LVSInterface
   void initLVS(std::map<std::string, std::any> config_map);
   void runLVS();
   void destroyLVS();
-  NetlistData wrapNetlistData(idb::IdbDesign* idb_design, const idb::IdbBusBitChars* bus_bit_chars = nullptr);
-  DefData wrapDefData(idb::IdbDesign* idb_design, const idb::IdbBusBitChars* bus_bit_chars = nullptr);
+  // Releases an incomplete read-only LVS session without producing reports.
+  void abortLVS() noexcept;
+#endif
 
  private:
   struct WrapConnectivityCache
@@ -75,7 +77,15 @@ class LVSInterface
     std::vector<idb::IdbSpecialNet*> wildcard_special_net_list;
   };
 
-  Database wrapDatabase();
+#if 1  // 输入
+  void input(std::map<std::string, std::any>& config_map);
+  void wrapConfig(std::map<std::string, std::any>& config_map);
+  void wrapDatabase();
+  // A backend adapter can replace legacy iDB wrapping for one session.
+  // Clearing the hook restores the direct iDB path.
+  void setDatabaseWrapper(std::function<void()> database_wrapper);
+  NetlistData wrapNetlistData(idb::IdbDesign* idb_design);
+  DefData wrapDefData(idb::IdbDesign* idb_design);
   void wrapDie(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapDesignData(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
   void wrapInstanceList(idb::IdbDesign* idb_design, DesignData& design_data);
@@ -108,12 +118,7 @@ class LVSInterface
   struct DesignNameNormalizer;
 
   static LVSInterface* _lvs_interface_instance;
-  DesignNameNormalizer* _active_name_normalizer = nullptr;
-
-  std::string getNormalizedDesignName(const std::string& design_name) const;
-  std::string getNormalizedInstanceName(const std::string& instance_name) const;
-  std::string getNormalizedIOPinName(const std::string& io_pin_name) const;
-  std::string getNormalizedNetName(const std::string& net_name) const;
+  std::function<void()> _database_wrapper;
 
   LVSInterface() = default;
   LVSInterface(const LVSInterface& other) = delete;

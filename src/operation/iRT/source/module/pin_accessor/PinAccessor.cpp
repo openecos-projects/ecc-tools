@@ -859,33 +859,34 @@ void PinAccessor::initAccessPointList(PAModel& pa_model)
       net_pin_pair_list.emplace_back(pa_net.get_net_idx(), &pa_pin);
     }
   }
-#pragma omp parallel for schedule(dynamic, 256)
-  for (auto& [net_idx, pin] : net_pin_pair_list) {
-    pin->get_access_point_list() = buildPinAccessPoints(pa_model, net_idx, *pin, false);
-  }
-  RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-}
-
-std::vector<AccessPoint> PinAccessor::buildPinAccessPoints(PAModel& pa_model, int32_t net_idx, PAPin& pin, bool expand_vias)
-{
-  const std::map<int32_t, std::vector<ViaMaster*>> default_vias;
-  const auto generate = [&](const auto& via_map, bool allow_raw_fallback, bool* default_blocked = nullptr) {
-    auto shapes = getLegalShapeList(net_idx, pin, via_map, allow_raw_fallback);
-    return getAccessPointList(pa_model, net_idx, pin.get_pin_idx(), shapes, default_blocked);
-  };
-
-  std::vector<AccessPoint> points;
-  if (pin.get_is_core()) {
-    bool default_blocked = false;
-    if (!expand_vias) {
-      points = generate(default_vias, false, &default_blocked);
+#pragma omp parallel for
+  for (std::pair<int32_t, PAPin*>& net_pin_pair : net_pin_pair_list) {
+    PAPin* pa_pin = net_pin_pair.second;
+    AccessPoint selected_access_point = pa_pin->get_access_point();
+    std::vector<AccessPoint>& access_point_list = pa_pin->get_access_point_list();
+    pa_pin->get_target_coord_list().clear();
+    access_point_list.clear();
+    if (pa_pin->get_is_core() && enable_via_candidates) {
+      std::vector<PALegalShape> legal_shape_list = getLegalShapeList(net_pin_pair.first, *pa_pin, selected_via_master_list_map);
+      access_point_list = getAccessPointList(pa_model, pa_pin->get_pin_idx(), legal_shape_list);
     }
-    const bool needs_via_expansion = expand_vias || default_blocked || points.empty() || !hasFullOnTrackAccessPoint(points);
-    if (needs_via_expansion) {
-      auto expanded = generate(_selected_via_master_list_map, false);
-      if (!expanded.empty()) {
-        points = std::move(expanded);
-        pin.set_via_candidates_expanded(true);
+    if (access_point_list.empty()) {
+      std::vector<PALegalShape> legal_shape_list = getLegalShapeList(net_pin_pair.first, *pa_pin, empty_via_master_list_map);
+      access_point_list = getAccessPointList(pa_model, pa_pin->get_pin_idx(), legal_shape_list);
+    }
+    if (access_point_list.empty()) {
+      RTLOG.error(Loc::current(), "No access point was generated for pin ", pa_pin->get_pin_name(), "!");
+    }
+    if (enable_via_candidates && selected_access_point.get_real_coord() != PlanarCoord(-1, -1)) {
+      bool selected_coord_exists = false;
+      for (const AccessPoint& access_point : access_point_list) {
+        if (access_point.get_real_coord() == selected_access_point.get_real_coord() && access_point.get_layer_idx() == selected_access_point.get_layer_idx()) {
+          selected_coord_exists = true;
+          break;
+        }
+      }
+      if (!selected_coord_exists) {
+        access_point_list.push_back(selected_access_point);
       }
     }
     if (points.empty() && expand_vias) {

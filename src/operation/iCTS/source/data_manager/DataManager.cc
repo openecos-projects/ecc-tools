@@ -324,6 +324,11 @@ auto DataManager::getInst() -> DataManager&
   return *_instance;
 }
 
+auto DataManager::setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void
+{
+  _design_source = std::move(source);
+}
+
 void DataManager::destroyInst()
 {
   _instance = nullptr;
@@ -385,13 +390,22 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error()));
   }
 
-  auto* idb_builder = dmInst->get_idb_builder();
-  if (idb_builder == nullptr) {
-    _state = CTSRunState::kFailed;
-    CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-    return with_config_warnings(failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable."));
+  if (_design_source != nullptr) {
+    if (!_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
+      _state = CTSRunState::kFailed;
+      CTSLOG.warn(Loc::current(), "CTS design source is not ready.");
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready");
+    }
+    _wrapper.init(_design_source);
+  } else {
+    auto* idb_builder = dmInst->get_idb_builder();
+    if (idb_builder == nullptr) {
+      _state = CTSRunState::kFailed;
+      CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable.");
+    }
+    _wrapper.init(idb_builder);
   }
-  _wrapper.init(idb_builder);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
 
   auto status = readClockData();
@@ -416,25 +430,23 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
 auto DataManager::readClockData() -> DataManagerStatus
 {
   SdcClockData sdc_clock_data;
-  const auto sdc_path = dmInst->get_config().get_sdc_path();
-  if (!sdc_path.empty()) {
-    const auto liberty = _wrapper.prepareClockLiberty(_config);
-    (void) Utility::releaseMemory();
-    Monitor sdc_monitor;
-    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir(), liberty);
-    (void) Utility::releaseMemory();
-    CTSLOG.info(Loc::current(), "CTS SDC read: wall_s=", sdc_monitor.getElapsedSeconds(), ", cpu_s=", sdc_monitor.getCPUSeconds());
-    if (!sdc_clock_data.ok()) {
-      auto status = failureStatus(DataManagerStatusCode::kExternalDataError, "sdc_constraints_rejected");
-      status.diagnostics = std::move(sdc_clock_data.diagnostics);
-      bool first_diagnostic = true;
-      for (const auto& diagnostic : status.diagnostics) {
-        status.message += first_diagnostic ? ": " : "; ";
-        status.message += diagnostic;
-        first_diagnostic = false;
-      }
-      return status;
+  if (_design_source != nullptr) {
+    sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
+  } else if (!dmInst->get_config().get_sdc_path().empty()) {
+    // Populate the shared raw Liberty generation once; native STA reuses it.
+    static_cast<void>(_wrapper.queryLibertyRevision());
+    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir());
+  }
+  if (!sdc_clock_data.ok()) {
+    auto status = failureStatus(DataManagerStatusCode::kExternalDataError, "sdc_constraints_rejected");
+    status.diagnostics = std::move(sdc_clock_data.diagnostics);
+    bool first_diagnostic = true;
+    for (const auto& diagnostic : status.diagnostics) {
+      status.message += first_diagnostic ? ": " : "; ";
+      status.message += diagnostic;
+      first_diagnostic = false;
     }
+    return status;
   }
   Monitor trace_monitor;
   // The design rules are settled before anything downstream reads a budget, because
@@ -634,6 +646,28 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       .worker_count = Wrapper::queryParallelWorkerCount(),
       .clock_wire_technology = technology ? std::make_shared<const ClockWireTechnology>(std::move(*technology)) : nullptr,
   });
+  Monitor graph_monitor;
+  // External sources resolve the model layer and optional physical anchor.
+  // The legacy wrapper retains its platform configuration.
+  _timing_graph = _wrapper.collectTimingGraph(routing_layers.front(), _config.get_routing_layer_1st());
+  const double graph_wall_s = graph_monitor.getElapsedSeconds();
+  const double graph_cpu_s = graph_monitor.getCPUSeconds();
+  if (!_timing_graph->complete()) {
+    return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_graph_unavailable:" + _timing_graph->diagnostic);
+  }
+  const auto& graph = *_timing_graph;
+  CTSLOG.info(Loc::current(), "FastSTA timing graph: nodes=", graph.nodes.size(), ", nets=", graph.nets.size(), ", arcs=", graph.arcs.size(),
+              ", launches=", graph.launches.size(), ", checks=", graph.checks.size(), ", graph_construction_runtime_s=", graph.graph_construction_runtime_s,
+              ", logic_rc_construction_runtime_s=", graph.logic_rc_construction_runtime_s, ", snapshot_wall_s=", graph_wall_s, ", snapshot_cpu_s=", graph_cpu_s,
+              ", phase=pre_synthesis.");
+  if (graph.signal_routing_authority.complete() && graph.signal_routing_authority.horizontal.has_value()
+      && graph.signal_routing_authority.vertical.has_value()) {
+    const auto& horizontal = *graph.signal_routing_authority.horizontal;
+    const auto& vertical = *graph.signal_routing_authority.vertical;
+    CTSLOG.info(Loc::current(), "FastSTA signal routing RC: layers[h/v]=", horizontal.name, "/", vertical.name,
+                ", unit_r_ohm_per_um[h/v]=", horizontal.resistance_ohm_per_um, "/", vertical.resistance_ohm_per_um,
+                ", unit_c_pf_per_um[h/v]=", horizontal.capacitance_pf_per_um, "/", vertical.capacitance_pf_per_um, ".");
+  }
   const auto status = buildTimingContexts(*_design, _clock_layout, true, _timing_contexts);
   if (!status.ok()) {
     releaseTimingContexts(_timing_contexts);

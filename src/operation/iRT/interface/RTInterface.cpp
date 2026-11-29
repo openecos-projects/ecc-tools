@@ -15,6 +15,9 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "RTInterface.hpp"
+#include "RTDesignSource.hpp"
+
+#include <utility>
 
 #include <algorithm>
 #include <array>
@@ -766,6 +769,13 @@ void RTInterface::destroyInst()
   }
 }
 
+RTInterface::~RTInterface() = default;
+
+void RTInterface::setDesignSource(std::shared_ptr<RTDesignSource> source)
+{
+  _design_source = std::move(source);
+}
+
 #if 1  // 外部调用RT的API
 
 #if 1  // iRT
@@ -794,6 +804,7 @@ void RTInterface::initRT(std::map<std::string, std::any> config_map)
   TOPOBuilder::initInst();
   DRCEngine::initInst();
   GDSPlotter::initInst();
+  _rt_initialized = true;
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -823,6 +834,7 @@ void RTInterface::runERT(std::map<std::string, std::any> config_map)
   RTLOG.info(Loc::current(), "Starting...");
 
   RTTB.init();
+  _topo_initialized = true;
   RTGP.init();
 
   EarlyRouter::initInst();
@@ -830,6 +842,7 @@ void RTInterface::runERT(std::map<std::string, std::any> config_map)
   EarlyRouter::destroyInst();
 
   RTTB.destroy();
+  _topo_initialized = false;
   RTGP.destroy();
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -940,10 +953,11 @@ bool RTInterface::runRT()
   const auto load = [&](CheckpointStage stage) { loadStageCheckpoint(checkpoint_dir, stage, db, config); };
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
-  if (needs_topology) {
-    RTTB.init();
-  }
+
+  RTTB.init();
+  _topo_initialized = true;
   RTGP.init();
+  _drc_engine_initialized = true;
   RTDE.init();
   const auto destroy_stage_services = [&] {
     if (needs_topology) {
@@ -1041,7 +1055,11 @@ bool RTInterface::runRT()
     ViolationReporter::destroyInst();
   }
 
-  destroy_stage_services();
+  RTTB.destroy();
+  _topo_initialized = false;
+  RTGP.destroy();
+  RTDE.destroy();
+  _drc_engine_initialized = false;
 
   RTLOG.info(Loc::current(), completed ? "Completed" : "Stopped early", monitor.getStatsInfo());
   if (!completed) {
@@ -1147,6 +1165,43 @@ void RTInterface::destroyRT()
   destroyRT(true);
 }
 
+void RTInterface::abortRT()
+{
+  // runRT owns these short-lived workers between their init/destroy pairs.
+  // An exception skips the pair's trailing destroy call, so release them
+  // before the persistent DataManager is torn down.
+  PinAccessor::destroyInst();
+  GlobalRouter::destroyInst();
+  TARouter::destroyInst();
+  DetailedRouter::destroyInst();
+  ViolationReporter::destroyInst();
+  EarlyRouter::destroyInst();
+  // RTDE may fail while iDRC is still only partially initialized, so do not
+  // rely on _idrc_initialized as the cleanup gate.
+  if (_drc_engine_initialized || _idrc_initialized) {
+    abortIDRC();
+  }
+  _drc_engine_initialized = false;
+  if (_topo_initialized) {
+    RTTB.destroy();
+  }
+  _topo_initialized = false;
+
+  if (_rt_initialized) {
+    RTGP.destroy();
+    destroyRT(false);
+    return;
+  }
+
+  // initRT can fail before publishing _rt_initialized.  Static destruction
+  // is null-safe and releases the partially created persistent modules.
+  GDSPlotter::destroyInst();
+  DRCEngine::destroyInst();
+  TOPOBuilder::destroyInst();
+  DataManager::destroyInst();
+  Logger::destroyInst();
+}
+
 void RTInterface::destroyRT(bool write_result)
 {
   if (!DataManager::hasInst()) {
@@ -1163,6 +1218,7 @@ void RTInterface::destroyRT(bool write_result)
   }
   DataManager::destroyInst();
   RTUTIL.releaseMemory("DataManager");
+  _rt_initialized = false;
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 
@@ -1209,6 +1265,10 @@ void RTInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
 void RTInterface::wrapDatabase()
 {
+  if (_design_source) {
+    _design_source->wrapDatabase(RTDM.getDatabase(), RTDM.getConfig());
+    return;
+  }
   wrapDBInfo();
   wrapMicronDBU();
   wrapManufactureGrid();
@@ -2398,6 +2458,10 @@ void RTInterface::output(bool release_routes)
 
 void RTInterface::outputTrackGrid()
 {
+  if (_design_source) {
+    _design_source->outputTrackGrid(RTDM.getDatabase());
+    return;
+  }
   idb::IdbLayers* idb_layer_list = dmInst->get_idb_def_service()->get_layout()->get_layers();
   idb::IdbTrackGridList* idb_track_grid_list = dmInst->get_idb_def_service()->get_layout()->get_track_grid_list();
   std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
@@ -2446,6 +2510,10 @@ void RTInterface::outputTrackGrid()
 
 void RTInterface::outputGCellGrid()
 {
+  if (_design_source) {
+    _design_source->outputGCellGrid(RTDM.getDatabase());
+    return;
+  }
   idb::IdbGCellGridList* idb_gcell_grid_list = dmInst->get_idb_lef_service()->get_layout()->get_gcell_grid_list();
   ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
 
@@ -2471,12 +2539,25 @@ void RTInterface::outputGCellGrid()
 
 void RTInterface::outputNetList(bool release_routes)
 {
-  auto& database = RTDM.getDatabase();
-  auto* def_service = dmInst->get_idb_def_service();
-  auto* idb_layers = def_service->get_layout()->get_layers();
-  auto* lef_vias = dmInst->get_idb_lef_service()->get_layout()->get_via_list();
-  auto* def_vias = def_service->get_design()->get_via_list();
-  auto* idb_net_list = def_service->get_design()->get_net_list();
+  if (_design_source) {
+    _design_source->outputNetList(RTDM);
+    return;
+  }
+  Die& die = RTDM.getDatabase().get_die();
+  std::vector<Net>& net_list = RTDM.getDatabase().get_net_list();
+
+  std::map<int32_t, std::vector<idb::IdbRegularWireSegment*>> net_idb_segment_map;
+  for (auto& [net_idx, segment_set] : RTDM.getNetDetailedResultMap(die)) {
+    for (Segment<LayerCoord>* segment : segment_set) {
+      net_idb_segment_map[net_idx].push_back(getIDBSegmentByNetResult(net_idx, *segment));
+    }
+  }
+  for (auto& [net_idx, patch_set] : RTDM.getNetDetailedPatchMap(die)) {
+    for (EXTLayerRect* patch : patch_set) {
+      net_idb_segment_map[net_idx].push_back(getIDBSegmentByNetPatch(net_idx, *patch));
+    }
+  }
+  idb::IdbNetList* idb_net_list = dmInst->get_idb_def_service()->get_design()->get_net_list();
   if (idb_net_list == nullptr) {
     RTLOG.error(Loc::current(), "The idb net list is empty!");
   }
@@ -2757,11 +2838,22 @@ void RTInterface::initIDRC()
   config_map.insert({"-temp_directory_path", RTUTIL.getString(temp_directory_path, "other_tools/idrc/")});
   config_map.insert({"-thread_number", thread_number});
   DRCI.initDRC(config_map, true);
+  _idrc_initialized = true;
 }
 
 void RTInterface::destroyIDRC()
 {
+  if (!_idrc_initialized) {
+    return;
+  }
   DRCI.destroyDRC();
+  _idrc_initialized = false;
+}
+
+void RTInterface::abortIDRC()
+{
+  DRCI.abortDRC();
+  _idrc_initialized = false;
 }
 
 int32_t RTInterface::getDRCClusterPitch()

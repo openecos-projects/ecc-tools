@@ -16,7 +16,8 @@
 // ***************************************************************************************
 #include "MJInterface.hpp"
 
-#include <type_traits>
+#include <stdexcept>
+#include <utility>
 
 #include "AntennaChecker.hpp"
 #include "AntennaRepairer.hpp"
@@ -45,11 +46,22 @@ void MJInterface::destroyInst()
   }
 }
 
+void MJInterface::setDesignOperations(DesignOperations operations)
+{
+  _design_operations = std::move(operations);
+}
+
+bool MJInterface::hasDesignOperations() const noexcept
+{
+  return static_cast<bool>(_design_operations.insert_filler) || static_cast<bool>(_design_operations.insert_metal)
+         || static_cast<bool>(_design_operations.check_antenna);
+}
+
 #if 1  // 外部调用MJ的API
 
 #if 1  // iMJ
 
-void MJInterface::initMJ(std::map<std::string, std::any> config_map)
+void MJInterface::initMJ(MJConfigMap config_map)
 {
   Logger::initInst();
   // clang-format off
@@ -74,23 +86,44 @@ void MJInterface::initMJ(std::map<std::string, std::any> config_map)
   MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-MJInterface::FillResult MJInterface::insertFiller(std::map<std::string, std::any> config_map)
+void MJInterface::insertFiller(MJConfigMap config_map)
 {
+  if (hasDesignOperations()) {
+    if (!_design_operations.insert_filler) {
+      throw std::logic_error("iMJ external design source does not support filler insertion");
+    }
+    _design_operations.insert_filler(config_map);
+    return;
+  }
   FillerInserter::initInst();
-  const auto stats = MJFI.insert(config_map);
+  MJFI.insert(config_map);
   FillerInserter::destroyInst();
-  return {stats.inserted, stats.unfilled_sites, stats.short_gaps, stats.inserted_area_dbu2};
 }
 
-void MJInterface::insertMetal(std::map<std::string, std::any> config_map)
+void MJInterface::insertMetal(MJConfigMap config_map)
 {
+  if (hasDesignOperations()) {
+    if (!_design_operations.insert_metal) {
+      throw std::logic_error("iMJ external design source does not support metal insertion");
+    }
+    _design_operations.insert_metal(config_map);
+    return;
+  }
   MetalInserter::initInst();
   MJMI.insert(config_map);
   MetalInserter::destroyInst();
 }
 
-void MJInterface::checkAntenna(std::map<std::string, std::any> config_map)
+void MJInterface::checkAntenna(MJConfigMap config_map)
 {
+  _last_antenna_summary = {};
+  if (hasDesignOperations()) {
+    if (!_design_operations.check_antenna) {
+      throw std::logic_error("iMJ external design source does not support antenna checking");
+    }
+    _last_antenna_summary = _design_operations.check_antenna(config_map);
+    return;
+  }
   AntennaChecker::initInst();
   MJAC.check(config_map);
   AntennaChecker::destroyInst();
@@ -104,8 +137,11 @@ bool MJInterface::repairAntenna(std::map<std::string, std::any> config_map)
   return summary.ok;
 }
 
-void MJInterface::flattenDef(std::map<std::string, std::any> config_map)
+void MJInterface::flattenDef(MJConfigMap config_map)
 {
+  if (hasDesignOperations()) {
+    throw std::logic_error("iMJ flattenDef is unavailable for an external design source");
+  }
   DefFlattener::initInst();
   MJDF.flatten(config_map);
   DefFlattener::destroyInst();
@@ -113,13 +149,19 @@ void MJInterface::flattenDef(std::map<std::string, std::any> config_map)
 
 void MJInterface::analyzeDriver()
 {
+  if (hasDesignOperations()) {
+    throw std::logic_error("iMJ analyzeDriver is unavailable for an external design source");
+  }
   DriverAnalyzer::initInst();
   MJDA.analyze();
   DriverAnalyzer::destroyInst();
 }
 
-void MJInterface::cutDEF(std::map<std::string, std::any> config_map)
+void MJInterface::cutDEF(MJConfigMap config_map)
 {
+  if (hasDesignOperations()) {
+    throw std::logic_error("iMJ cutDEF is unavailable for an external design source");
+  }
   DEFCutter::initInst();
   MJDC.cut(config_map);
   DEFCutter::destroyInst();
@@ -148,6 +190,16 @@ void MJInterface::destroyMJ()
   Logger::destroyInst();
 }
 
+void MJInterface::abortMJ() noexcept
+{
+  AntennaChecker::destroyInst();
+  FillerInserter::destroyInst();
+  MetalInserter::destroyInst();
+  DefFlattener::destroyInst();
+  DataManager::destroyInst();
+  Logger::destroyInst();
+}
+
 #endif
 
 #endif
@@ -158,12 +210,12 @@ void MJInterface::destroyMJ()
 
 #if 1  // input
 
-void MJInterface::input(std::map<std::string, std::any>& config_map)
+void MJInterface::input(MJConfigMap& config_map)
 {
   wrapConfig(config_map);
 }
 
-void MJInterface::wrapConfig(std::map<std::string, std::any>& config_map)
+void MJInterface::wrapConfig(MJConfigMap& config_map)
 {
   MJDM.getConfig().temp_directory_path = MJUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./mj_temp_directory");
 }

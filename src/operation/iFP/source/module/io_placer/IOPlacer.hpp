@@ -55,7 +55,17 @@ class IOPlacer
   // function
 
   void placeIOCell();
-  void placePins(bool from_file);
+  void placeIOPin();
+  void resetIOPinPlacement();
+  void placeIOPinsFromFile(const std::string& file_path);
+  void autoPlacePins(std::vector<std::string>& layer_name_list);
+  int32_t getLayerMinWidth(std::string layer_name);
+  int64_t getLayerMinArea(std::string layer_name);
+  int32_t getTrackPitch(std::string layer_name);
+  int32_t getTrackOffset(std::string layer_name);
+  int32_t calculatePinDepth(IOEdgeType edge_type, int32_t width, const std::string& pin_layer_name, const std::string& access_layer_name);
+  void addIOPinPort(IOPin& io_pin, IOEdgeType edge_type, int32_t x, int32_t y, int32_t width, int32_t depth, std::string layer_name);
+  void syncPinLocation(IOPin& io_pin, IOPort& io_port, int32_t x, int32_t y);
   void buildNetIOPinIndex();
   void updateNetIOPin(IOPin& io_pin);
 

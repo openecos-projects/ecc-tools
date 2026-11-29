@@ -16,6 +16,15 @@
 // ***************************************************************************************
 
 #include "DRCInterface.hpp"
+#include "ReplayCapture.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <array>
 #include <cstdlib>
@@ -27,13 +36,39 @@
 #include "IdbBlockages.h"
 #include "IdbViaMaster.h"
 #include "Monitor.hpp"
-#include "ReplayCapture.h"
 #include "RuleValidator.hpp"
 #include "Utility.hpp"
 #include "feature_manager.h"
 #include "idm.h"
 #include "utility/logger/Logger.hpp"
 namespace idrc {
+namespace {
+
+std::string getNetName(int32_t net_idx, const std::vector<idb::IdbNet*>& net_list,
+                       const std::vector<idb::IdbSpecialNet*>& special_net_list, const std::string& fallback_name);
+
+// DEF routing points describe a centerline.  Unlike generic query expansion,
+// its physical wire envelope must remain outside the die when the centerline
+// is on a die edge; RuleValidator::verifyOutOfDie consumes that geometry.
+PlanarRect wireSegmentEnvelope(const PlanarCoord& first, const PlanarCoord& second, int32_t ll_x_offset,
+                               int32_t ll_y_offset, int32_t ur_x_offset, int32_t ur_y_offset)
+{
+  if (first.get_x() != second.get_x() && first.get_y() != second.get_y()) {
+    DRCLOG.error(Loc::current(), "The segment is oblique!");
+  }
+
+  // Offsets belong to the geometrically lower/upper endpoints, not the
+  // source-point order.  The caller resolves a DEF flush-point extension
+  // before this projection, including explicit zero extensions.  Do not use
+  // Utility::getEnlargedRect here: its generic lower-side expansion clamps
+  // coordinates at zero, which hides real out-of-die routing geometry.
+  return PlanarRect(std::min(first.get_x(), second.get_x()) - ll_x_offset,
+                    std::min(first.get_y(), second.get_y()) - ll_y_offset,
+                    std::max(first.get_x(), second.get_x()) + ur_x_offset,
+                    std::max(first.get_y(), second.get_y()) + ur_y_offset);
+}
+
+}  // namespace
 
 // public
 
@@ -59,6 +94,9 @@ void DRCInterface::destroyInst()
 
 void DRCInterface::initDRC(std::map<std::string, std::any> config_map, bool enable_quiet)
 {
+  if (_design_source) {
+    _design_source->beginRun();
+  }
   Logger::initInst();
   DRCLOG.setQuiet(enable_quiet);
   // clang-format off
@@ -78,10 +116,11 @@ void DRCInterface::initDRC(std::map<std::string, std::any> config_map, bool enab
   DRCLOG.info(Loc::current(), "Starting...");
 
   DataManager::initInst();
-  DRCDM.input(config_map);
+  input(config_map);
   GDSPlotter::initInst();
   DRCGP.init();
   RuleValidator::initInst();
+  _drc_initialized = true;
 
   DRCLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -91,37 +130,68 @@ void DRCInterface::runDRC()
   bool origin_quiet = DRCLOG.isQuiet();
   DRCLOG.disableQuiet();
 
-  ecc::replay::analysisPhase("drc_shapes_started", "run DRC");
-  std::vector<DRCShape> env_shape_list = buildEnvShapeList();
-  std::vector<DRCShape> result_shape_list = buildResultShapeList();
-  ecc::replay::analysisPhase("drc_shapes_completed", "run DRC");
-  std::vector<ids::Violation> violation_list = getViolationList(std::move(env_shape_list), std::move(result_shape_list), {}, {});
-
   std::map<std::string, std::vector<ids::Violation>> type_violation_map;
-  ecc::replay::analysisPhase("drc_checks_completed", "run DRC");
-  for (ids::Violation& violation : violation_list) {
-    type_violation_map[violation.violation_type].push_back(std::move(violation));
+  ecc::replay::analysisPhase("drc_shapes_started", "run DRC");
+  if (_design_source) {
+    std::set<size_t> obs_shape_idx_set;
+    std::vector<ids::Shape> env_shape_list = _design_source->environmentShapes(&obs_shape_idx_set);
+    auto result_shape_list = _design_source->resultShapes();
+    ecc::replay::analysisPhase("drc_shapes_completed", "run DRC");
+    for (ids::Violation& ids_violation : getViolationList(env_shape_list, result_shape_list, {}, {}, obs_shape_idx_set)) {
+      type_violation_map[ids_violation.violation_type].push_back(std::move(ids_violation));
+    }
+  } else {
+    std::vector<DRCShape> env_shape_list = buildEnvShapeList();
+    std::vector<DRCShape> result_shape_list = buildResultShapeList();
+    ecc::replay::analysisPhase("drc_shapes_completed", "run DRC");
+    for (ids::Violation& ids_violation : getViolationList(std::move(env_shape_list), std::move(result_shape_list), {}, {})) {
+      type_violation_map[ids_violation.violation_type].push_back(std::move(ids_violation));
+    }
   }
+  ecc::replay::analysisPhase("drc_checks_completed", "run DRC");
   printSummary(type_violation_map);
   outputViolationJson(type_violation_map);
+  ecc::replay::analysisPhase("drc_report_completed", "run DRC");
   outputViolationFile(type_violation_map);
   outputTofeature(type_violation_map);
-  ecc::replay::analysisPhase("drc_report_completed", "run DRC");
 
   DRCLOG.setQuiet(origin_quiet);
 }
 
+void DRCInterface::abortDRC()
+{
+  // An initDRC failure can happen before _drc_initialized is published.  The
+  // normal finish path intentionally stays guarded, while abort must release
+  // every singleton that may have been constructed by a partial init.
+  RuleValidator::destroyInst();
+  GDSPlotter::destroyInst();
+  DataManager::destroyInst();
+  _drc_initialized = false;
+  if (_design_source) {
+    _design_source->endRun();
+  }
+  Logger::destroyInst();
+}
+
 void DRCInterface::destroyDRC()
 {
-  Monitor monitor;
+  if (!_drc_initialized) {
+    return;
+  }
+
+  auto monitor = Monitor::create();
   DRCLOG.info(Loc::current(), "Starting...");
 
   RuleValidator::destroyInst();
   DRCGP.destroy();
   GDSPlotter::destroyInst();
   DataManager::destroyInst();
+  _drc_initialized = false;
+  if (_design_source) {
+    _design_source->endRun();
+  }
 
-  DRCLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  DRCLOG.info(Loc::current(), "Completed", monitor ? monitor->getStatsInfo() : "");
 
   DRCLOG.printLogFilePath();
   // clang-format off
@@ -166,38 +236,31 @@ std::vector<ids::Violation> DRCInterface::getViolationList(const std::vector<ids
                                                            const std::vector<ids::Shape>& ids_check_region_list, const ids::VerificationOptions* options,
                                                            bool check_default_macro)
 {
-  std::shared_ptr<std::vector<DRCShape>> shared_env_shapes;
-  if (options && options->env_cache_key != 0) {
-    for (const auto* source : {static_cast<const ids::RVClusterCache*>(options->cluster_cache), options->env_cluster_cache}) {
-      if (source && *source && (*source)->get_env_cache_key() == options->env_cache_key
-          && (*source)->get_database_revision() == DRCDM.getDatabaseRevision() && (*source)->get_shared_env_shapes()) {
-        shared_env_shapes = (*source)->get_shared_env_shapes();
-        break;
-      }
-    }
+  return getViolationList(ids_env_shape_list, ids_result_shape_list, ids_check_type_set, ids_check_region_list, std::set<size_t>{});
+}
+
+std::vector<ids::Violation> DRCInterface::getViolationList(const std::vector<ids::Shape>& ids_env_shape_list,
+                                                           const std::vector<ids::Shape>& ids_result_shape_list,
+                                                           const std::set<std::string>& ids_check_type_set,
+                                                           const std::vector<ids::Shape>& ids_check_region_list,
+                                                           const std::set<size_t>& obs_shape_idx_set)
+{
+  std::vector<DRCShape> drc_env_shape_list;
+  drc_env_shape_list.reserve(ids_env_shape_list.size());
+  for (size_t shape_idx = 0; shape_idx < ids_env_shape_list.size(); ++shape_idx) {
+    drc_env_shape_list.push_back(convertToDRCShape(ids_env_shape_list[shape_idx]));
+    drc_env_shape_list.back().set_is_obs(obs_shape_idx_set.contains(shape_idx));
   }
-  const bool allow_parallel = !omp_in_parallel() && (!options || options->max_threads != 1);
-  const int threads = options && options->max_threads > 0 ? options->max_threads : omp_get_max_threads();
-  const auto convert = [&](const auto& ids_shapes, auto transform) {
-    std::vector<DRCShape> shapes(ids_shapes.size());
-    if (allow_parallel && shapes.size() >= 8192) {
-#pragma omp parallel for schedule(static) num_threads(threads)
-      for (size_t i = 0; i < shapes.size(); ++i) {
-        shapes[i] = transform(ids_shapes[i]);
-      }
-    } else {
-      std::ranges::transform(ids_shapes, shapes.begin(), transform);
-    }
-    return shapes;
-  };
-  auto drc_env_shape_list
-      = shared_env_shapes ? std::vector<DRCShape>{} : convert(ids_env_shape_list, [&](const auto& shape) { return convertToDRCShape(shape); });
-  const int32_t regular_net_num = static_cast<int32_t>(dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list().size());
-  auto drc_result_shape_list = convert(ids_result_shape_list, [&](const auto& shape) {
-    auto converted = convertToDRCShape(shape);
-    converted.set_is_special_net(shape.net_idx >= regular_net_num);
-    return converted;
-  });
+  std::vector<DRCShape> drc_result_shape_list;
+  drc_result_shape_list.reserve(ids_result_shape_list.size());
+  const int32_t regular_net_num
+      = _design_source
+            ? _design_source->regularNetCount()
+            : static_cast<int32_t>(dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list().size());
+  for (const ids::Shape& ids_result_shape : ids_result_shape_list) {
+    drc_result_shape_list.push_back(convertToDRCShape(ids_result_shape));
+    drc_result_shape_list.back().set_is_special_net(ids_result_shape.net_idx >= regular_net_num);
+  }
   std::set<ViolationType> drc_check_type_set;
   for (const std::string& ids_check_type : ids_check_type_set) {
     drc_check_type_set.insert(GetViolationTypeByName()(ids_check_type));
@@ -461,7 +524,11 @@ std::vector<ids::Violation> DRCInterface::getViolationList(std::vector<DRCShape>
 
 void DRCInterface::input(std::map<std::string, std::any>& config_map)
 {
-  DRCDM.input(config_map);
+  if (_design_source) {
+    DRCDM.input(config_map, [this] { wrapDatabase(); });
+  } else {
+    DRCDM.input(config_map);
+  }
 }
 
 void DRCInterface::wrapConfig(std::map<std::string, std::any>& config_map)
@@ -469,9 +536,21 @@ void DRCInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   DRCDM.wrapConfig(config_map);
 }
 
+void DRCInterface::setDesignSource(std::shared_ptr<DRCDesignSource> source)
+{
+  if (_design_source) {
+    _design_source->endRun();
+  }
+  _design_source = std::move(source);
+}
+
 void DRCInterface::wrapDatabase()
 {
-  DRCDM.wrapDatabase();
+  if (_design_source) {
+    _design_source->wrapDatabase();
+  } else {
+    DRCDM.wrapDatabase();
+  }
 }
 
 void DRCInterface::wrapDBInfo()
@@ -559,8 +638,8 @@ std::vector<DRCShape> DRCInterface::buildEnvShapeList()
 
   auto* idb_design = dmInst->get_idb_def_service()->get_design();
   std::vector<idb::IdbInstance*>& idb_instance_list = idb_design->get_instance_list()->get_instance_list();
-  std::vector<idb::IdbNet*>& idb_net_list = idb_design->get_net_list()->get_net_list();
-  std::vector<idb::IdbSpecialNet*>& idb_special_net_list = idb_design->get_special_net_list()->get_net_list();
+  const std::vector<idb::IdbNet*>& idb_net_list = idb_design->get_net_list()->get_net_list();
+  const std::vector<idb::IdbSpecialNet*>& idb_special_net_list = idb_design->get_special_net_list()->get_net_list();
   std::vector<idb::IdbPin*>& idb_io_pin_list = idb_design->get_io_pin_list()->get_pin_list();
   std::vector<idb::IdbBlockage*> idb_blockage_list = idb_design->get_blockage_list()->get_blockage_list();
   std::map<idb::IdbSpecialNet*, int32_t> special_net_idx_map;
@@ -777,8 +856,9 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
   Monitor monitor;
   DRCLOG.info(Loc::current(), "Starting...");
 
-  std::vector<idb::IdbNet*>& idb_net_list = dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list();
-  std::vector<idb::IdbSpecialNet*>& idb_special_net_list = dmInst->get_idb_def_service()->get_design()->get_special_net_list()->get_net_list();
+  const std::vector<idb::IdbNet*>& idb_net_list = dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list();
+  const std::vector<idb::IdbSpecialNet*>& idb_special_net_list
+      = dmInst->get_idb_def_service()->get_design()->get_special_net_list()->get_net_list();
 
   size_t estimated_shapes = 0;
   for (auto* net : idb_net_list) {
@@ -802,22 +882,45 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
     for (const auto& rect : segment->get_metal_rects()) {
       append_metal(net_id, segment->get_layer(), rect, source);
     }
-    for (auto* via : segment->get_via_list()) {
-      appendWireViaShapeList(result_shape_list, via, net_id, source);
-    }
-  };
-
-  for (auto* net : idb_net_list) {
-    const auto net_id = static_cast<int32_t>(net->get_id());
-    net->for_each_segment([&](auto* segment) {
-      if constexpr (std::is_same_v<decltype(segment), idb::IdbSpecialWireSegment*>) {
-        // kSpecialWire changes the OBS short rule and is reserved for independent PG nets.
-        append_special(segment, net_id, Source::kRegularWire);
-      } else {
-        const auto begin = result_shape_list.size();
-        auto* layer = segment->get_layer();
-        if (dynamic_cast<idb::IdbLayerRouting*>(layer)) {
-          segment->for_each_wire_rect([&](size_t, const idb::IdbRect& rect) { append_metal(net_id, layer, rect, Source::kRegularWire); });
+  }
+  result_shape_list.reserve(total_result_shape_num);
+  // net
+  for (idb::IdbNet* idb_net : idb_net_list) {
+    for (idb::IdbRegularWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
+      for (idb::IdbRegularWireSegment* idb_segment : idb_wire->get_segment_list()) {
+        if (idb_segment->get_point_number() >= 2) {
+          auto* point_start = idb_segment->get_point_start();
+          auto* point_second = idb_segment->get_point_second();
+          PlanarCoord first_coord(point_start->get_x(), point_start->get_y());
+          PlanarCoord second_coord(point_second->get_x(), point_second->get_y());
+          int32_t half_width = dynamic_cast<IdbLayerRouting*>(idb_segment->get_layer())->get_width() / 2;
+          /// a flush point ends the metal exactly ext beyond it, a plain point extends half the width past it
+          int32_t ll_x_offset = half_width;
+          int32_t ur_x_offset = half_width;
+          int32_t ll_y_offset = half_width;
+          int32_t ur_y_offset = half_width;
+          if (point_start->get_y() == point_second->get_y()) {
+            // horizontal: the run direction is x
+            auto lower_end_ext = point_start->get_x() <= point_second->get_x() ? idb_segment->get_point_ext(point_start)
+                                                                               : idb_segment->get_point_ext(point_second);
+            auto upper_end_ext = point_start->get_x() <= point_second->get_x() ? idb_segment->get_point_ext(point_second)
+                                                                               : idb_segment->get_point_ext(point_start);
+            ll_x_offset = lower_end_ext.value_or(half_width);
+            ur_x_offset = upper_end_ext.value_or(half_width);
+          } else {
+            // vertical: the run direction is y
+            auto lower_end_ext = point_start->get_y() <= point_second->get_y() ? idb_segment->get_point_ext(point_start)
+                                                                               : idb_segment->get_point_ext(point_second);
+            auto upper_end_ext = point_start->get_y() <= point_second->get_y() ? idb_segment->get_point_ext(point_second)
+                                                                               : idb_segment->get_point_ext(point_start);
+            ll_y_offset = lower_end_ext.value_or(half_width);
+            ur_y_offset = upper_end_ext.value_or(half_width);
+          }
+          PlanarRect rect = wireSegmentEnvelope(first_coord, second_coord, ll_x_offset, ll_y_offset, ur_x_offset,
+                                                 ur_y_offset);
+          DRCShape drc_shape(static_cast<int32_t>(idb_net->get_id()), LayerRect(rect, idb_segment->get_layer()->get_id()), true);
+          drc_shape.set_source_type(ids::Shape::SourceType::kRegularWire);
+          result_shape_list.push_back(std::move(drc_shape));
         }
         for (auto* via : segment->get_via_list()) {
           appendWireViaShapeList(result_shape_list, via, net_id, Source::kRegularWire);
@@ -859,7 +962,20 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
   return result_shape_list;
 }
 
+std::string DRCInterface::getNetName(int32_t net_idx)
+{
+  if (net_idx == -1) {
+    return "obs";
+  }
+  if (_design_source) {
+    return _design_source->netName(net_idx, _drc_initialized);
+  }
 
+  auto* idb_design = dmInst->get_idb_def_service()->get_design();
+  const std::vector<idb::IdbNet*>& idb_net_list = idb_design->get_net_list()->get_net_list();
+  const std::vector<idb::IdbSpecialNet*>& special_nets = idb_design->get_special_net_list()->get_net_list();
+  return idrc::getNetName(net_idx, idb_net_list, special_nets, DRCUTIL.getString("<invalid_idb_net:", net_idx, ">"));
+}
 
 void DRCInterface::printSummary(std::map<std::string, std::vector<ids::Violation>>& type_violation_map)
 {
@@ -892,8 +1008,7 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
   std::vector<RoutingLayer>& routing_layer_list = DRCDM.getDatabase().get_routing_layer_list();
   std::string& temp_directory_path = DRCDM.getConfig().temp_directory_path;
 
-  std::vector<idb::IdbNet*>& idb_net_list = dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list();
-  std::vector<idb::IdbSpecialNet*>& idb_special_net_list = dmInst->get_idb_def_service()->get_design()->get_special_net_list()->get_net_list();
+  std::vector<nlohmann::json> violation_json_list;
   std::string violation_json_file_path = DRCUTIL.getString(temp_directory_path, "violation_map.json");
   std::ofstream* violation_json_file = DRCUTIL.getOutputFileStream(violation_json_file_path);
   *violation_json_file << '[';
@@ -904,13 +1019,6 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
     for (ids::Violation& violation : violation_list) {
       nlohmann::json violation_json;
       violation_json["type"] = violation.violation_type;
-      if (violation.soft_spacing) {
-        violation_json["soft_spacing"] = true;
-      }
-      violation_json["required_size"] = violation.required_size;
-      violation_json["is_routing"] = violation.is_routing;
-      violation_json["original_layer"] = violation.is_routing ? routing_layer_list.at(violation.layer_idx).get_layer_name()
-                                                              : DRCDM.getDatabase().get_cut_layer_list().at(violation.layer_idx).get_layer_name();
 
       int32_t layer_idx = violation.layer_idx;
       if (!violation.is_routing) {
@@ -920,7 +1028,7 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
       const std::string& mapped_layer = routing_layer_list[layer_idx].get_layer_name();
       violation_json["shape"] = {violation.ll_x, violation.ll_y, violation.ur_x, violation.ur_y, mapped_layer};
       for (int32_t net_idx : violation.violation_net_set) {
-        violation_json["net"].push_back(getNetName(net_idx, idb_net_list, idb_special_net_list, "obs"));
+        violation_json["net"].push_back(getNetName(net_idx));
       }
       if (total_violations == 0) {
         sample_violation = {{"rule", violation.violation_type},
@@ -969,8 +1077,6 @@ void DRCInterface::outputViolationFile(std::map<std::string, std::vector<ids::Vi
   std::vector<CutLayer>& cut_layer_list = DRCDM.getDatabase().get_cut_layer_list();
   std::string& temp_directory_path = DRCDM.getConfig().temp_directory_path;
 
-  std::vector<idb::IdbNet*>& idb_net_list = dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list();
-  std::vector<idb::IdbSpecialNet*>& idb_special_net_list = dmInst->get_idb_def_service()->get_design()->get_special_net_list()->get_net_list();
   for (auto& [type, violation_list] : type_violation_map) {
     std::ofstream* violation_file = DRCUTIL.getOutputFileStream(DRCUTIL.getString(temp_directory_path, type, ".txt"));
     for (ids::Violation& violation : violation_list) {
@@ -984,7 +1090,11 @@ void DRCInterface::outputViolationFile(std::map<std::string, std::vector<ids::Vi
 
       DRCUTIL.pushStream(violation_file, "{ ");
       for (int32_t net_idx : violation.violation_net_set) {
-        DRCUTIL.pushStream(violation_file, getNetName(net_idx, idb_net_list, idb_special_net_list, "-1"), " ");
+        if (net_idx != -1) {
+          DRCUTIL.pushStream(violation_file, getNetName(net_idx), " ");
+        } else {
+          DRCUTIL.pushStream(violation_file, "-1", " ");
+        }
       }
       DRCUTIL.pushStream(violation_file, "}", " ");
 

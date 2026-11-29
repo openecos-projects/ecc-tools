@@ -9,6 +9,12 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 # DEFINE PYTHON MODULE & CMAKE TARGET
 pybind11_add_module(ecc_py python_moodule.cc)
 
+# Build EccDB before the wheel install step. This is a build-order dependency,
+# not a link dependency from the Python module to the EccDB shared library.
+if(TARGET eccdb_database_owner)
+    add_dependencies(ecc_py eccdb_database_owner)
+endif()
+
 # ecc_py statically incorporates a large part of the native ECC stack.  Leaving
 # those implementation symbols in the module's dynamic symbol table lets later
 # Python extensions resolve against ECC's private C++ implementation instead of
@@ -45,6 +51,12 @@ add_subdirectory(py_imj)
 add_subdirectory(py_report)
 add_subdirectory(py_feature)
 add_subdirectory(py_imp)
+
+if(TARGET eccdb_scripting)
+    add_subdirectory(py_eccdb)
+    target_link_libraries(ecc_py PRIVATE py_eccdb)
+    target_compile_definitions(ecc_py PRIVATE ECCDB_PYTHON_NATIVE=1)
+endif()
 
 # ADD SOURCE FILES
 # file(GLOB_RECURSE PYTHON_INTERFACE_SRC CONFIGURE_DEPENDS ./*.cpp ./*.cc)

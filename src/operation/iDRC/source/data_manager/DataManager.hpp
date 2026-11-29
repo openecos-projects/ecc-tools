@@ -16,8 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
+#include <functional>
 
 #include "Config.hpp"
 #include "Database.hpp"
@@ -46,6 +45,8 @@ class DataManager
   static void destroyInst();
   // function
   void input(std::map<std::string, std::any>& config_map);
+  // The source populates the working database before the common build stages.
+  void input(std::map<std::string, std::any>& config_map, std::function<void()> database_wrapper);
   // Same as input(), but takes the technology from an already populated database instead of idb.
   // Layer indices in the database are treated like idb layer ids and remapped by buildDatabase().
   void inputDatabase(std::map<std::string, std::any>& config_map, Database database);

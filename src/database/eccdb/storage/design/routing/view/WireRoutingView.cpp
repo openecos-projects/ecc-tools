@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MulanPSL-2.0
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+
+#include "design/routing/view/WireRoutingView.h"
+
+#include <stdexcept>
+
+namespace eccdb {
+
+DesignWirePoint DesignWirePointRange::operator[](std::size_t index) const
+{
+  if (index >= size()) {
+    throw std::out_of_range("wire point index is out of range");
+  }
+  return _values[index];
+}
+
+DesignWireVia DesignWireViaRange::operator[](std::size_t index) const
+{
+  if (index >= size()) {
+    throw std::out_of_range("wire VIA index is out of range");
+  }
+  return _values[index];
+}
+
+}  // namespace eccdb

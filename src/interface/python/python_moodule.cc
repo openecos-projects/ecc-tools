@@ -32,6 +32,9 @@
 #include "py_register_imj.h"
 #include "py_register_report.h"
 #include "python_module.h"
+#if defined(ECCDB_PYTHON_NATIVE)
+#include "py_eccdb.h"
+#endif
 
 namespace python_interface {
 
@@ -54,6 +57,9 @@ PYBIND11_MODULE(ecc_py, m)
   register_imj(m);
   register_report(m);
   register_feature(m);
+#if defined(ECCDB_PYTHON_NATIVE)
+  register_eccdb(m);
+#endif
 }
 
 }  // namespace python_interface

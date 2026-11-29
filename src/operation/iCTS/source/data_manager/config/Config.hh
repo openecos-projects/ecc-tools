@@ -85,6 +85,9 @@ class Config
     _sdc_max_cap_pf = std::nullopt;
     _sdc_clock_transition_ns.clear();
     _max_fanout = 32;
+    _routing_layer_1st.clear();
+    _wirelength_unit_um = 0.0;
+    _wirelength_iterations = 3;
     _routing_layers.clear();
     _buffer_types.clear();
     _wire_width = 0.0;
@@ -127,6 +130,11 @@ class Config
   auto get_wire_width() const -> double { return _wire_width; }
   auto get_max_fanout() const -> unsigned { return _max_fanout; }
   auto get_routing_layers() const -> const std::vector<unsigned>& { return _routing_layers; }
+  // Named lower signal-routing anchor used by database adapters.  This is
+  // deliberately separate from routing_layer, whose numeric value belongs to
+  // the CTS characterization/configuration space and is not portable across
+  // technology layer registries.
+  auto get_routing_layer_1st() const -> const std::string& { return _routing_layer_1st; }
   auto get_buffer_types() const -> const std::vector<std::string>& { return _buffer_types; }
 
   // file
@@ -162,6 +170,7 @@ class Config
     _has_max_fanout = true;
   }
   auto set_routing_layers(const std::vector<unsigned>& routing_layers) -> void { _routing_layers = routing_layers; }
+  auto set_routing_layer_1st(const std::string& routing_layer) -> void { _routing_layer_1st = routing_layer; }
   auto set_buffer_types(const std::vector<std::string>& types) -> void { _buffer_types = types; }
 
   // file
@@ -196,6 +205,7 @@ class Config
   double _wire_width = 0.0;
   unsigned _max_fanout = 32;
   std::vector<unsigned> _routing_layers;
+  std::string _routing_layer_1st;
   std::vector<std::string> _buffer_types;
 
   // file

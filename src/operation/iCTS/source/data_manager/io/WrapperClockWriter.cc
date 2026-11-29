@@ -43,11 +43,7 @@
 #include "IdbTerm.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
-#include "adapter/fast_sta/state/FastSTATypes.hh"
-#include "boost/geometry/geometries/box.hpp"
-#include "boost/geometry/geometries/point.hpp"
-#include "boost/geometry/index/rtree.hpp"
-#include "design/CellPlacement.hh"
+#include "CtsDesignSource.hh"
 #include "design/Clock.hh"
 #include "design/ClockDAG.hh"
 #include "design/Design.hh"
@@ -1615,8 +1611,23 @@ class Wrapper::CtsClockIdbWriter
   std::string _failure_reason;
 };
 
-auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks, const ClockWireTechnology* technology,
-                                  std::span<const FastStaParasiticNetFact> routes) -> WrapperWriteSummary
+auto Wrapper::writeClock(Design& design, Clock& clock) -> bool
+{
+  if (_design_source != nullptr) {
+    return _design_source->writeClocks(design, {&clock}).success;
+  }
+  return CtsClockIdbWriter(*this, design).writeClocksDetailed({&clock}).success;
+}
+
+auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary
+{
+  if (_design_source != nullptr) {
+    return _design_source->writeClocks(design, clocks);
+  }
+  return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks);
+}
+
+auto Wrapper::writeClocks(Design& design, const std::vector<Clock*>& clocks) -> bool
 {
   return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks, technology, routes);
 }

@@ -207,10 +207,11 @@ void DieBuilder::buildTrackList()
       continue;
     }
 
-    int32_t fallback_offset = std::max(routing_layer.get_prefer_track_offset(), 0);
-    int32_t x_offset = routing_layer.get_offset_x() >= 0 ? routing_layer.get_offset_x() : fallback_offset;
-    int32_t y_offset = routing_layer.get_offset_y() >= 0 ? routing_layer.get_offset_y() : fallback_offset;
-    buildTrack(routing_layer.get_name(), x_offset, x_pitch, y_offset, y_pitch);
+    int32_t offset = std::max(routing_layer.get_prefer_track_offset(), 0);
+    const auto& die = database.get_die();
+    const auto x_grid = boundedTrackGrid(die.get_ll_x(), die.get_ur_x(), offset, x_pitch);
+    const auto y_grid = boundedTrackGrid(die.get_ll_y(), die.get_ur_y(), offset, y_pitch);
+    buildTrack(routing_layer.get_name(), x_grid.start, x_pitch, y_grid.start, y_pitch);
   }
 }
 

@@ -36,7 +36,7 @@
 #include "IdbVias.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
-#include "WrapperLayerCap.hh"
+#include "CtsDesignSource.hh"
 #include "config/Config.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 #include "wire/ClockWireGeometry.hh"
@@ -251,9 +251,63 @@ auto requireCapacitanceProfile(const Wrapper::WireCapacitanceProfile& profile) -
 
 }  // namespace
 
+auto Wrapper::queryWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> std::optional<double>
+{
+  if (_design_source != nullptr) {
+    return _design_source->queryWireResistance(routing_layer, length_um, wire_width_um);
+  }
+  if (routing_layer <= 0 || !std::isfinite(length_um) || length_um < 0.0) {
+    return std::nullopt;
+  }
+  if (length_um == 0.0) {
+    return 0.0;
+  }
+  if (!is_layout_ready()) {
+    return std::nullopt;
+  }
+  auto* layer = findRoutingLayer(_idb_layout, routing_layer);
+  const auto width_um = queryWidthUm(_idb_layout, layer, wire_width_um);
+  if (layer == nullptr || !width_um.has_value()) {
+    return std::nullopt;
+  }
+  const double resistance_ohm = layer->get_resistance() * length_um / *width_um;
+  return std::isfinite(resistance_ohm) && resistance_ohm >= 0.0 ? std::optional<double>{resistance_ohm} : std::nullopt;
+}
+
+auto Wrapper::queryWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> std::optional<double>
+{
+  if (_design_source != nullptr) {
+    const auto profile = _design_source->queryWireCapacitanceProfile(routing_layer, length_um, wire_width_um);
+    return profile.has_value() ? std::optional<double>{profile->total_cap_pf} : std::nullopt;
+  }
+  if (routing_layer <= 0 || !std::isfinite(length_um) || length_um < 0.0) {
+    return std::nullopt;
+  }
+  if (length_um == 0.0) {
+    return 0.0;
+  }
+  if (!is_layout_ready()) {
+    return std::nullopt;
+  }
+  auto* layer = findRoutingLayer(_idb_layout, routing_layer);
+  const auto width_um = queryWidthUm(_idb_layout, layer, wire_width_um);
+  if (layer == nullptr || !width_um.has_value()) {
+    return std::nullopt;
+  }
+  const auto profile = buildWireCapacitanceProfile(layer, length_um, *width_um);
+  return isValidCapacitanceProfile(profile) ? std::optional<double>{profile.total_cap_pf} : std::nullopt;
+}
+
 auto Wrapper::queryRequiredWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> double
 {
   requireWireRcQuery("resistance", routing_layer, length_um);
+  if (_design_source != nullptr) {
+    const auto resistance = _design_source->queryWireResistance(routing_layer, length_um, wire_width_um);
+    if (!resistance.has_value()) {
+      CTSLOG.error(Loc::current(), "Wrapper: external source wire resistance is unavailable.");
+    }
+    return requireFiniteNonNegative(resistance.value_or(0.0), "resistance");
+  }
   if (length_um == 0.0) {
     return 0.0;
   }
@@ -265,6 +319,13 @@ auto Wrapper::queryRequiredWireResistance(int routing_layer, double length_um, s
 auto Wrapper::queryRequiredWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> double
 {
   requireWireRcQuery("capacitance", routing_layer, length_um);
+  if (_design_source != nullptr) {
+    const auto profile = _design_source->queryWireCapacitanceProfile(routing_layer, length_um, wire_width_um);
+    if (!profile.has_value()) {
+      CTSLOG.error(Loc::current(), "Wrapper: external source wire capacitance is unavailable.");
+    }
+    return requireFiniteNonNegative(profile.has_value() ? profile->total_cap_pf : 0.0, "capacitance");
+  }
   if (length_um == 0.0) {
     return 0.0;
   }
@@ -276,6 +337,14 @@ auto Wrapper::queryRequiredWireCapacitance(int routing_layer, double length_um, 
 auto Wrapper::queryRequiredWireCapacitanceProfile(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> WireCapacitanceProfile
 {
   requireWireRcQuery("capacitance", routing_layer, length_um);
+  if (_design_source != nullptr) {
+    const auto profile = _design_source->queryWireCapacitanceProfile(routing_layer, length_um, wire_width_um);
+    if (!profile.has_value()) {
+      CTSLOG.error(Loc::current(), "Wrapper: external source wire capacitance profile is unavailable.");
+    }
+    return requireCapacitanceProfile(profile.value_or(WireCapacitanceProfile{
+        .timing_coupling_factor = kOppositeSwitchingCouplingFactor}));
+  }
   if (length_um == 0.0) {
     return {};
   }
