@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MulanPSL-2.0
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+
+#include "adapters/place/PlaceSession.h"
+#include "connectivity/ConnectivityService.h"
+#include "def/DefDesignImporter.h"
+#include "instance/InstanceService.h"
+#include "lef/LefLibraryImporter.h"
+#include "lef/LefTechImporter.h"
+#include "session/ChipSession.h"
+
+namespace {
+using namespace eccdb;
+
+template <class T>
+const auto& column(const std::shared_ptr<PlaceTable>& table, const char* name)
+{
+  return std::get<std::vector<T>>(table->columns.at(name).data);
+}
+
+class PlaceSessionTest : public testing::Test
+{
+ protected:
+  void SetUp() override
+  {
+    db = std::make_shared<ChipSession>();
+    db->design().globalStorage().setInfo({.name = "place_fixture", .database_units_per_micron = 1000});
+    site = db->library().siteStorage().createSite({.name = "site", .width = 100, .height = 200});
+    small = makeMaster("BUF1", 100);
+    large = makeMaster("BUF2", 200);
+    bad = makeMaster("INCOMPATIBLE", 300, LibraryMasterTermDirection::kInOut);
+    auto& floorplan = db->design().floorplanStorage();
+    floorplan.setCoreArea({.boundary = {{0, 0}, {12000, 12000}}});
+    for (int y = 11800; y >= 0; y -= 200) {
+      static_cast<void>(floorplan.createRow({.name = "row_" + std::to_string(y),
+                                             .site = site,
+                                             .origin = {0, y},
+                                             .orientation = y % 400 ? DesignOrientation::kFS : DesignOrientation::kN,
+                                             .repeat_count_x = 120,
+                                             .step_x = 100}));
+    }
+    auto instances = InstanceService(db->context());
+    driver = instances.create({.name = "driver", .master = small, .origin = {0, 0}, .placement_status = DesignPlacementStatus::kPlaced});
+    sink = instances.create({.name = "sink", .master = small, .origin = {400, 0}, .placement_status = DesignPlacementStatus::kPlaced});
+    auto connectivity = ConnectivityService(db->context());
+    signal = connectivity.createNet({.name = "signal", .use = DesignSignalUse::kSignal});
+    const auto& netlist = db->design().netlistStorage();
+    connectivity.connect(netlist.findInstanceTerm(driver, "Y"), signal);
+    connectivity.connect(netlist.findInstanceTerm(sink, "A"), signal);
+    session = std::make_unique<PlaceSession>(db);
+  }
+
+  LibraryCellMasterId makeMaster(const std::string& name, int32_t width,
+                                 LibraryMasterTermDirection output = LibraryMasterTermDirection::kOutput)
+  {
+    auto& library = db->library();
+    const auto id = library.cellMasterStorage().createCellMaster(
+        {.name = name, .type = LibraryCellMasterType::kCore, .site = site, .width = static_cast<uint32_t>(width), .height = 200});
+    auto& terms = library.masterTermStorage();
+    static_cast<void>(terms.createMasterTerm(id, {.name = "A", .direction = LibraryMasterTermDirection::kInput}));
+    static_cast<void>(terms.createMasterTerm(id, {.name = "Y", .direction = output}));
+    return id;
+  }
+
+  std::shared_ptr<ChipSession> db;
+  std::unique_ptr<PlaceSession> session;
+  LibrarySiteId site;
+  LibraryCellMasterId small, large, bad;
+  DesignInstanceId driver, sink;
+  DesignNetId signal;
+};
+
+TEST_F(PlaceSessionTest, PlacementUsesRowsAndPublishesOneRevision)
+{
+  const auto before = session->physicalTable();
+  EXPECT_EQ(before->strings.at("node_names"), (std::vector<std::string>{"driver", "sink"}));
+  EXPECT_EQ(column<int32_t>(before, "flat_net2pin_map"), (std::vector<int32_t>{0, 1}));
+  const auto revision = db->context().revision();
+  const std::array x{100.0, 500.0}, y{11800.0, 200.0};
+  EXPECT_EQ(session->applyPlacement(x, y, "row"), 2);
+  EXPECT_EQ(db->context().revision(), revision + 1);
+  const auto& driver_inst = db->design().netlistStorage().instance(driver);
+  const auto& sink_inst = db->design().netlistStorage().instance(sink);
+  EXPECT_EQ(driver_inst.origin, (Point{100, 11800}));
+  EXPECT_EQ(sink_inst.origin, (Point{500, 200}));
+  EXPECT_EQ(driver_inst.orientation, DesignOrientation::kFS);
+  EXPECT_EQ(sink_inst.orientation, DesignOrientation::kFS);
+  EXPECT_EQ(column<float>(before, "node_x"), (std::vector<float>{0, 400}));
+  EXPECT_EQ(column<float>(session->physicalTable(), "node_x"), (std::vector<float>{100, 500}));
+}
+
+TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
+{
+  const auto revision = db->context().revision();
+  const auto& netlist = db->design().netlistStorage();
+  const auto pin = netlist.findInstanceTerm(driver, "Y");
+  const std::array nodes{0, 1};
+  const std::array<std::string, 2> rejected{"BUF2", "INCOMPATIBLE"};
+  EXPECT_THROW(session->applySizing(nodes, rejected), std::invalid_argument);
+  EXPECT_EQ(db->context().revision(), revision);
+  EXPECT_EQ(netlist.instance(driver).master, small);
+  EXPECT_EQ(netlist.findInstanceTerm(driver, "Y"), pin);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
+  const std::array<std::string, 2> valid{"BUF2", "BUF2"};
+  EXPECT_EQ(session->applySizing(nodes, valid), 2);
+  EXPECT_EQ(db->context().revision(), revision + 1);
+  EXPECT_EQ(netlist.instance(driver).master, large);
+  EXPECT_EQ(netlist.findInstanceTerm(driver, "Y"), pin);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
+}
+
+TEST_F(PlaceSessionTest, OverlappingBufferBranchesRollBackAfterFirstInsertion)
+{
+  auto revision = db->context().revision();
+  const auto& netlist = db->design().netlistStorage();
+  const auto pin = netlist.findInstanceTerm(sink, "A");
+  const PlaceBufferAction first{.action_id = "first",
+                                .source_net = "signal",
+                                .instance_name = "inserted",
+                                .net_name = "branch",
+                                .master = "BUF1",
+                                .input_pin = "A",
+                                .output_pin = "Y",
+                                .sink_pins = {"sink:A"},
+                                .position = {200, 0}};
+  auto second = first;
+  second.action_id = "second";
+  second.instance_name = "inserted2";
+  second.net_name = "branch2";
+  const std::array actions{first, second};
+  EXPECT_THROW(session->applyBufferActions(actions, "invalid"), std::invalid_argument);
+  EXPECT_THROW(session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), std::invalid_argument);
+  EXPECT_EQ(db->context().revision(), revision);
+  EXPECT_EQ(netlist.instanceCount(), 2);
+  EXPECT_EQ(netlist.netCount(), 1);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
+
+  second.parent_action_id = first.action_id;
+  const std::array nested{second, first};
+  EXPECT_EQ(session->applyBufferActions(nested, PlaceSession::bufferActionDigest(nested)), 2);
+  EXPECT_EQ(db->context().revision(), revision + 1);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, netlist.findRegularNet("branch2"));
+  const auto input = netlist.findInstanceTerm(netlist.findInstance("inserted2"), "A");
+  EXPECT_EQ(netlist.instanceTerm(input).net, netlist.findRegularNet("branch"));
+}
+
+TEST(PlaceSessionRouterTest, NativeGridDoesNotWriteCsv)
+{
+  auto pattern = (std::filesystem::temp_directory_path() / "place-session-test-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+  const std::filesystem::path directory(pattern);
+  struct SaveDirectory
+  {
+    std::filesystem::path cwd, scratch;
+    ~SaveDirectory()
+    {
+      std::filesystem::current_path(cwd);
+      std::filesystem::remove_all(scratch);
+    }
+  } restore{std::filesystem::current_path(), directory};
+  std::filesystem::current_path(directory);
+  std::ofstream("test.lef") << R"(VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS DATABASE MICRONS 1000 ; END UNITS
+MANUFACTURINGGRID 0.001 ;
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.20 ;
+  WIDTH 0.10 ;
+  AREA 0.01 ;
+  SPACING 0.10 ;
+END M1
+LAYER V1
+  TYPE CUT ;
+  SPACING 0.10 ;
+END V1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.20 ;
+  WIDTH 0.10 ;
+  AREA 0.01 ;
+  SPACING 0.10 ;
+END M2
+VIA VIA12 DEFAULT
+  LAYER M1 ; RECT -0.08 -0.08 0.08 0.08 ;
+  LAYER V1 ; RECT -0.04 -0.04 0.04 0.04 ;
+  LAYER M2 ; RECT -0.08 -0.08 0.08 0.08 ;
+END VIA12
+SITE CORE
+  CLASS CORE ;
+  SIZE 0.20 BY 0.40 ;
+END CORE
+END LIBRARY
+)";
+  std::ofstream("test.def") << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN egr_place ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 12000 12000 ) ;
+ROW ROW0 CORE 0 0 N DO 60 BY 1 STEP 200 0 ;
+TRACKS Y 100 DO 60 STEP 200 LAYER M1 ;
+TRACKS X 100 DO 60 STEP 200 LAYER M2 ;
+COMPONENTS 0 ;
+END COMPONENTS
+PINS 2 ;
+- A + NET signal + DIRECTION INPUT + USE SIGNAL
+  + PORT + LAYER M1 ( -50 -50 ) ( 50 50 ) + PLACED ( 200 200 ) N ;
+- B + NET signal + DIRECTION OUTPUT + USE SIGNAL
+  + PORT + LAYER M2 ( -50 -50 ) ( 50 50 ) + PLACED ( 8800 8800 ) N ;
+END PINS
+NETS 1 ;
+- signal ( PIN A ) ( PIN B ) + USE SIGNAL ;
+END NETS
+END DESIGN
+)";
+  auto db = std::make_shared<ChipSession>();
+  LefTechImporter(db->technology()).import("test.lef");
+  LefLibraryImporter(db->technology(), db->library()).import("test.lef");
+  DefDesignImporter(db->design()).import("test.def");
+  PlaceSession session(db);
+  const auto revision = db->context().revision();
+  const auto grid = session.computeEgrCongestion(5, 3, "sum", "egr2D", "low");
+  const auto& data = column<float>(grid, "congestion");
+  EXPECT_EQ(data.size(), 15);
+  EXPECT_TRUE(std::ranges::all_of(data, [](auto x) { return std::isfinite(x) && x >= 0; }));
+  EXPECT_GT(*std::ranges::max_element(data), 0);
+  EXPECT_EQ(db->context().revision(), revision);
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(directory))
+    EXPECT_NE(entry.path().extension(), ".csv");
+}
+}  // namespace
