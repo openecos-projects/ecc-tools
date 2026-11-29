@@ -1,0 +1,9 @@
+[package]
+name = "eccdb-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+serde = { version = "1.0", features = ["derive"] }

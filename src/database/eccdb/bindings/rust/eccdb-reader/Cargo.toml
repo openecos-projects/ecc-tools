@@ -1,0 +1,20 @@
+[package]
+name = "eccdb-reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["zstd"]
+zstd = ["dep:ruzstd"]
+
+[dependencies]
+eccdb-format = { path = "../eccdb-format" }
+bytemuck.workspace = true
+memmap2 = "0.9"
+thiserror = "2.0"
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+rstar = "0.13"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+ruzstd = { version = "0.9", optional = true }
