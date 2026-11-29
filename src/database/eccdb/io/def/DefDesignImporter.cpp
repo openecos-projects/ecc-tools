@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -26,6 +27,9 @@
 #include "defiBlockage.hpp"
 #include "defiComponent.hpp"
 #include "defiFill.hpp"
+#include "defiPinProp.hpp"
+#include "defiProp.hpp"
+#include "defiSlot.hpp"
 #include "defiGroup.hpp"
 #include "defiNet.hpp"
 #include "defiNonDefault.hpp"
@@ -117,7 +121,7 @@ struct DirectContext
   std::vector<PendingRegion> pending_regions;
   std::vector<PendingGroupRegion> pending_group_regions;
   std::optional<GroupContext> current_group;
-  entt::dense_map<std::string, std::size_t> diagnostics;
+  entt::dense_map<std::string, DefDesignImportDiagnostic> diagnostics;
   std::exception_ptr callback_failure;
   std::size_t must_join_index = 0;
 };
@@ -188,17 +192,44 @@ DesignPropertyType propertyType(char parser_type, std::string_view value)
   if (parser_type == 'R') {
     return DesignPropertyType::kReal;
   }
-  if (parser_type == 'S') {
+  if (parser_type == 'S' || parser_type == 'Q') {
     return DesignPropertyType::kString;
   }
-  if (value.find_first_of(".eE") != std::string_view::npos) {
-    return DesignPropertyType::kReal;
+  if (value.empty()) return DesignPropertyType::kString;
+  if (value.front() == '+') value.remove_prefix(1);
+  double number = 0;
+  const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
+  if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return DesignPropertyType::kString;
+  return value.find_first_of(".eE") == std::string_view::npos ? DesignPropertyType::kInteger : DesignPropertyType::kReal;
+}
+
+template <typename Source>
+std::vector<DesignProperty> readProperties(const Source& source)
+{
+  std::vector<DesignProperty> properties;
+  properties.reserve(source.numProps());
+  for (int i = 0; i < source.numProps(); ++i) {
+    std::string value = source.propValue(i);
+    auto type = propertyType(source.propType(i), value);
+    if (source.propIsNumber(i)) {
+      char buffer[64];
+      const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), source.propNumber(i),
+                                           std::chars_format::general);
+      if (formatted.ec != std::errc{}) throw std::runtime_error("invalid DEF property number");
+      value.assign(buffer, formatted.ptr);
+    }
+    properties.push_back({requiredText(source.propName(i), "PROPERTY name"), std::move(value), type});
   }
-  const std::size_t first_digit = !value.empty() && (value.front() == '+' || value.front() == '-') ? 1u : 0u;
-  const bool integer_text
-      = first_digit < value.size()
-        && std::all_of(value.begin() + first_digit, value.end(), [](unsigned char character) { return std::isdigit(character) != 0; });
-  return integer_text ? DesignPropertyType::kInteger : DesignPropertyType::kString;
+  return properties;
+}
+
+template <typename Source>
+void storeProperties(DirectContext& context, DesignEntity entity, const Source& source)
+{
+  if (source.numProps() != 0) {
+    context.design.designRegistry().registry().emplace_or_replace<DesignObjectProperties>(
+        entity, DesignObjectProperties{readProperties(source)});
+  }
 }
 
 DesignOrientation orientation(const char* value)
@@ -764,6 +795,7 @@ void rollbackImport(DesignStore& design) noexcept
     design.geometryRegistry().registry().clear();
     design.designRegistry().markGeometryChanged();
     if (registry.valid(design.rootId().entity())) {
+      registry.remove<DefFloorplanExtensions>(design.rootId().entity());
       registry.remove<DesignInfo>(design.rootId().entity());
       registry.remove<DesignDieArea>(design.rootId().entity());
     }
@@ -775,9 +807,13 @@ void rollbackImport(DesignStore& design) noexcept
   }
 }
 
-void directDiagnostic(DirectContext& context, std::string_view statement, std::size_t count = 1)
+void directDiagnostic(DirectContext& context, std::string_view statement, std::size_t count = 1,
+                      bool stored_in_def_extensions = false)
 {
-  if (count != 0u) context.diagnostics[std::string{statement}] += count;
+  if (count == 0) return;
+  auto& diagnostic = context.diagnostics[std::string(statement)];
+  diagnostic.occurrence_count += count;
+  diagnostic.stored_in_def_extensions = stored_in_def_extensions;
 }
 
 template <typename Function>
@@ -832,7 +868,7 @@ void directConnectIoPin(DirectContext& context, DesignIoPinId pin_id, DesignNetI
     return;
   }
   if (previous) {
-    context.diagnostics["DUPLICATE NET CONNECTION"] += 1;
+    directDiagnostic(context, "DUPLICATE NET CONNECTION");
   }
   netlist.connect(pin_id, net_id);
 }
@@ -846,7 +882,7 @@ void directConnectInstancePin(DirectContext& context, DesignInstancePinId pin_id
     return;
   }
   if (previous) {
-    context.diagnostics["DUPLICATE NET CONNECTION"] += 1;
+    directDiagnostic(context, "DUPLICATE NET CONNECTION");
   }
   netlist.connect(pin_id, net_id);
 }
@@ -1009,14 +1045,7 @@ int directRowCallback(defrCallbackType_e type, defiRow* source, defiUserData use
         row.step_y = exactInt32(source->yStep(), "ROW STEP y");
       }
     }
-    row.properties.reserve(static_cast<std::size_t>(source->numProps()));
-    for (int index = 0; index < source->numProps(); ++index) {
-      const auto name = requiredText(source->propName(index), "ROW PROPERTY name");
-      const auto* raw_value = source->propValue(index);
-      if (raw_value == nullptr) throw std::runtime_error("ROW PROPERTY value is required");
-      const std::string value = raw_value;
-      row.properties.push_back(DesignProperty{.name = name, .value = value, .type = propertyType(source->propType(index), value)});
-    }
+    row.properties = readProperties(*source);
     static_cast<void>(context.design.floorplanStorage().createRow(std::move(row)));
   });
 }
@@ -1166,20 +1195,14 @@ int directNdrCallback(defrCallbackType_e type, defiNonDefault* source, defiUserD
       target.min_cuts.push_back(DesignNdrMinCutsRule{.layer = TechCutLayerId{requiredMapped(context.layers, requiredText(source->cutLayerName(index), "NONDEFAULTRULE MINCUTS layer")).entity()},
                                                      .cut_count = exactUint32(source->numCuts(index), "MINCUTS count")});
     }
-    target.properties.reserve(static_cast<std::size_t>(source->numProps()));
-    for (int index = 0; index < source->numProps(); ++index) {
-      const std::string value = source->propValue(index) == nullptr ? std::string{} : source->propValue(index);
-      target.properties.push_back(DesignProperty{.name = requiredText(source->propName(index), "NONDEFAULTRULE PROPERTY name"),
-                                                  .value = value,
-                                                  .type = propertyType(source->propType(index), value)});
-    }
+    target.properties = readProperties(*source);
     static_cast<void>(context.design.routingStorage().createNonDefaultRule(std::move(target)));
   });
 }
 
 int directComponentCallback(defrCallbackType_e type, defiComponent* source, defiUserData user_data) noexcept
 {
-  return directGuardedCallback(user_data, [&](DirectContext& context) {
+  const auto status = directGuardedCallback(user_data, [&](DirectContext& context) {
     if (type != defrComponentCbkType || source == nullptr) throw std::runtime_error("invalid SI2 COMPONENT callback");
     const auto name = requiredText(source->id(), "COMPONENT name");
     if (context.design.netlistStorage().findInstance(name)) throw std::runtime_error("duplicate DEF COMPONENT: " + name);
@@ -1224,11 +1247,15 @@ int directComponentCallback(defrCallbackType_e type, defiComponent* source, defi
       instance.route_halo.max_layer = directRoutingLayer(context, requiredText(source->maxLayer(), "COMPONENT ROUTEHALO maximum layer"), "COMPONENT ROUTEHALO");
     }
     directDiagnostic(context, "COMPONENT EEQ/GENERATE/FOREIGN", static_cast<std::size_t>(source->hasEEQ() + source->hasGenerate() + source->hasForeignName()));
-    directDiagnostic(context, "COMPONENT PROPERTY", static_cast<std::size_t>(source->numProps()));
     directDiagnostic(context, "COMPONENT MASKSHIFT", static_cast<std::size_t>(source->maskShiftSize()));
     const auto id = context.design.netlistStorage().createInstance(std::move(instance), region_bounds);
+    storeProperties(context, id.entity(), *source);
     if (!region_name.empty() && !context.design.constraintStorage().findRegion(region_name)) context.pending_regions.push_back({.instance = id, .name = region_name});
   });
+  // Si2 normally frees a component's property strings when the next
+  // component begins. Its destructor omits those strings for the last one.
+  if (source != nullptr && source->numProps() != 0) source->clear();
+  return status;
 }
 
 void directSetPinPlacement(DesignBlockPinInput& pin, DesignPlacementStatus status, Point origin, DesignOrientation orient)
@@ -1513,7 +1540,7 @@ int directNetCallback(defrCallbackType_e type, defiNet* source, defiUserData use
       wire.component.net = net_id;
       static_cast<void>(createParsedWire(context, std::move(wire)));
     }
-    directDiagnostic(context, "NET PROPERTY", static_cast<std::size_t>(source->numProps()));
+    storeProperties(context, net_id.entity(), *source);
     directDiagnostic(context, "NET SUBNET", static_cast<std::size_t>(source->numSubnets()));
     directDiagnostic(context, "NET VPIN", static_cast<std::size_t>(source->numVpins()));
     directDiagnostic(context, "NET obsolete WIDTH", static_cast<std::size_t>(source->numWidthRules()));
@@ -1530,10 +1557,8 @@ int directRegionCallback(defrCallbackType_e type, defiRegion* source, defiUserDa
     if (source->hasType()) target.type = regionType(source->type());
     target.rectangles.reserve(static_cast<std::size_t>(source->numRectangles()));
     for (int index = 0; index < source->numRectangles(); ++index) target.rectangles.push_back(Rect{source->xl(index), source->yl(index), source->xh(index), source->yh(index)}.normalized());
-    directDiagnostic(context, "REGION PROPERTY", static_cast<std::size_t>(source->numProps()));
-    const auto name = target.name;
     const auto id = context.design.constraintStorage().createRegion(std::move(target));
-    static_cast<void>(id);
+    storeProperties(context, id.entity(), *source);
   });
 }
 
@@ -1561,8 +1586,8 @@ int directGroupCallback(defrCallbackType_e type, defiGroup* source, defiUserData
     if (type != defrGroupCbkType || source == nullptr || !context.current_group) throw std::runtime_error("invalid SI2 GROUP callback");
     if (source->hasRegionName()) context.current_group->region = requiredText(source->regionName(), "GROUP REGION");
     directDiagnostic(context, "GROUP obsolete REGION box", static_cast<std::size_t>(source->hasRegionBox()));
-    directDiagnostic(context, "GROUP SOFT/property",
-                     static_cast<std::size_t>(source->hasMaxX() + source->hasMaxY() + source->hasPerim() + source->numProps()));
+    directDiagnostic(context, "GROUP SOFT",
+                     static_cast<std::size_t>(source->hasMaxX() + source->hasMaxY() + source->hasPerim()));
     DesignGroup group{.name = context.current_group->name};
     const auto region_name = context.current_group->region;
     if (!region_name.empty()) {
@@ -1579,6 +1604,7 @@ int directGroupCallback(defrCallbackType_e type, defiGroup* source, defiUserData
       }
     }
     const auto group_id = context.design.constraintStorage().createGroup(std::move(group));
+    storeProperties(context, group_id.entity(), *source);
     if (!region_name.empty() && !context.design.constraintStorage().findRegion(region_name)) {
       context.pending_group_regions.push_back({.group = group_id, .name = region_name});
     }
@@ -1625,21 +1651,99 @@ int directBlockageCallback(defrCallbackType_e type, defiBlockage* source, defiUs
   });
 }
 
-int directFillCallback(defrCallbackType_e type, defiFill* source, defiUserData user_data) noexcept
+template <typename Source>
+std::vector<Rect> floorplanRectangles(const Source& source)
+{
+  std::vector<Rect> rectangles;
+  rectangles.reserve(source.numRectangles());
+  for (int i = 0; i < source.numRectangles(); ++i) {
+    rectangles.push_back(Rect{source.xl(i), source.yl(i), source.xh(i), source.yh(i)}.normalized());
+  }
+  return rectangles;
+}
+
+template <typename Source>
+std::vector<std::vector<Point>> floorplanPolygons(const Source& source, std::string_view section)
+{
+  std::vector<std::vector<Point>> polygons;
+  polygons.reserve(source.numPolygons());
+  for (int i = 0; i < source.numPolygons(); ++i) {
+    polygons.push_back(points(source.getPolygon(i), section));
+  }
+  return polygons;
+}
+
+int directSlotCallback(defrCallbackType_e, defiSlot* source, defiUserData user_data) noexcept
 {
   return directGuardedCallback(user_data, [&](DirectContext& context) {
-    if (type != defrFillCbkType || source == nullptr) throw std::runtime_error("invalid SI2 FILL callback");
-    if (source->hasVia()) { directDiagnostic(context, "FILL VIA"); return; }
-    if (!source->hasLayer()) throw std::runtime_error("DEF FILL must specify LAYER or VIA");
-    directDiagnostic(context, "FILL POLYGON", static_cast<std::size_t>(source->numPolygons()));
-    if (source->numRectangles() == 0) return;
-    const auto layer_name = requiredText(source->layerName(), "FILL LAYER");
-    DesignFillInput target{.layer = requiredMapped(context.layers, layer_name)};
-    if (source->hasLayerOpc()) target.flags |= DesignFillFlag::kOpc;
-    if (source->layerMask() != 0) { if (source->layerMask() < 0) throw std::runtime_error("FILL MASK must be non-negative"); target.flags |= DesignFillFlag::kHasMask; target.mask = static_cast<uint32_t>(source->layerMask()); }
-    target.rectangles.reserve(static_cast<std::size_t>(source->numRectangles()));
-    for (int index = 0; index < source->numRectangles(); ++index) target.rectangles.push_back(Rect{source->xl(index), source->yl(index), source->xh(index), source->yh(index)}.normalized());
-    static_cast<void>(context.design.fillStorage().createFill(std::move(target)));
+    const auto layer = requiredMapped(context.layers, requiredText(source->layerName(), "SLOT LAYER"));
+    context.design.floorplanStorage().editDefExtensions().slots.push_back(
+        {layer, floorplanRectangles(*source), floorplanPolygons(*source, "SLOT POLYGON")});
+  });
+}
+
+int directFillCallback(defrCallbackType_e, defiFill* source, defiUserData user_data) noexcept
+{
+  return directGuardedCallback(user_data, [&](DirectContext& context) {
+    if (source->hasVia()) {
+      const auto name = requiredText(source->viaName(), "FILL VIA");
+      const auto tech = context.tech_vias.find(name);
+      DesignViaFill fill{.design_via = context.design.routingStorage().findVia(name),
+                         .opc = source->hasViaOpc() != 0,
+                         .mask = source->viaTopMask() * 100 + source->viaCutMask() * 10 + source->viaBottomMask()};
+      if (tech != context.tech_vias.end()) fill.tech_via = tech->second;
+      if (static_cast<bool>(fill.tech_via) == static_cast<bool>(fill.design_via)) {
+        throw std::runtime_error("FILL VIA must resolve to exactly one VIA: " + name);
+      }
+      for (int i = 0; i < source->numViaPts(); ++i) {
+        const auto origins = points(source->getViaPts(i), "FILL VIA", 1);
+        fill.origins.insert(fill.origins.end(), origins.begin(), origins.end());
+      }
+      context.design.floorplanStorage().editDefExtensions().via_fills.push_back(std::move(fill));
+      directDiagnostic(context, "FILL VIA", 1, /*stored_in_def_extensions=*/true);
+      return;
+    }
+
+    const auto layer = requiredMapped(context.layers, requiredText(source->layerName(), "FILL LAYER"));
+    auto rectangles = floorplanRectangles(*source);
+    auto polygons = floorplanPolygons(*source, "FILL POLYGON");
+    directDiagnostic(context, "FILL POLYGON", polygons.size(), /*stored_in_def_extensions=*/true);
+    const bool opc = source->hasLayerOpc();
+    const int mask = source->layerMask();
+    if (mask < 0) throw std::runtime_error("FILL MASK must be non-negative");
+    if (rectangles.empty()) {
+      context.design.floorplanStorage().editDefExtensions().polygon_fills.push_back(
+          {layer, opc, mask, {std::move(polygons)}});
+      return;
+    }
+    const auto id = context.design.fillStorage().createFill(
+        {.layer = layer, .flags = (opc ? DesignFillFlag::kOpc : 0u) | (mask ? DesignFillFlag::kHasMask : 0u),
+         .mask = static_cast<uint32_t>(mask), .rectangles = std::move(rectangles)});
+    if (!polygons.empty()) {
+      context.design.designRegistry().registry().emplace<DesignLayerFillPolygons>(id.entity(), std::move(polygons));
+    }
+  });
+}
+
+int directPropertyDefinitionCallback(defrCallbackType_e, defiProp* source, defiUserData user_data) noexcept
+{
+  return directGuardedCallback(user_data, [&](DirectContext& context) {
+    DesignPropertyDefinition property{.object_type = upper(source->propType()),
+                                      .name = source->propName(),
+                                      .type = propertyType(source->dataType(), {}),
+                                      .name_map_string = source->hasNameMapString() != 0};
+    if (source->hasRange()) property.range.emplace(source->left(), source->right());
+    if (source->hasNumber()) property.number = source->number();
+    if (source->dataType() == 'Q' || property.name_map_string) property.text = source->string();
+    context.design.floorplanStorage().editDefExtensions().property_definitions.push_back(std::move(property));
+  });
+}
+
+int directPinPropertyCallback(defrCallbackType_e, defiPinProp* source, defiUserData user_data) noexcept
+{
+  return directGuardedCallback(user_data, [&](DirectContext& context) {
+    context.design.floorplanStorage().editDefExtensions().pin_properties.push_back(
+        {source->isPin() ? "PIN" : source->instName(), source->pinName(), {readProperties(*source)}});
   });
 }
 
@@ -1669,6 +1773,9 @@ class DirectParserSession
     defrSetGroupCbk(directGroupCallback);
     defrSetBlockageCbk(directBlockageCallback);
     defrSetFillCbk(directFillCallback);
+    defrSetSlotCbk(directSlotCallback);
+    defrSetPropCbk(directPropertyDefinitionCallback);
+    defrSetPinPropCbk(directPinPropertyCallback);
     defrSetAddPathToNet();
   }
 
@@ -1710,8 +1817,9 @@ std::vector<DefDesignImportDiagnostic> buildDiagnostics(const DirectContext& con
 {
   std::vector<DefDesignImportDiagnostic> result;
   result.reserve(context.diagnostics.size());
-  for (const auto& [statement, count] : context.diagnostics) {
-    result.push_back(DefDesignImportDiagnostic{.statement = statement, .occurrence_count = count});
+  for (const auto& [statement, diagnostic] : context.diagnostics) {
+    result.push_back(diagnostic);
+    result.back().statement = statement;
   }
   std::sort(result.begin(), result.end(), [](const auto& lhs, const auto& rhs) { return lhs.statement < rhs.statement; });
   return result;

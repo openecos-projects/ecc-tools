@@ -21,8 +21,7 @@
 
 #if ECCDB_HAS_LEF_DEF
 #include "def/DefDesignImporter.h"
-#include "lef/LefLibraryImporter.h"
-#include "lef/LefTechImporter.h"
+#include "lef/LefCombinedImporter.h"
 #endif
 
 namespace eccdb {
@@ -88,6 +87,19 @@ Database Database::open(const Config& config)
   std::unique_ptr<DesignStore> design;
   std::vector<ImportDiagnostic> diagnostics;
 
+#if ECCDB_HAS_LEF_DEF
+  const auto load_lefs = [&](const auto& paths) {
+    technology = std::make_unique<TechStore>();
+    library = std::make_unique<LibraryStore>(technology->techRegistry());
+    LefCombinedImporter import(*technology, *library);
+    import.import(paths);
+    for (const auto& diagnostic : import.diagnostics()) {
+      diagnostics.push_back({.source = "LEF", .statement = diagnostic.statement,
+                             .occurrence_count = diagnostic.occurrence_count});
+    }
+  };
+#endif
+
   if (const auto* binary = std::get_if<BinaryInput>(&config.input)) {
     if (config.binary_cache) {
       throw std::invalid_argument("binary_cache is only valid with LEF/DEF input");
@@ -106,17 +118,7 @@ Database Database::open(const Config& config)
     requirePath(lef_verilog->verilog_file, "Verilog");
 
 #if ECCDB_HAS_LEF_DEF
-    technology = std::make_unique<TechStore>();
-    LefTechImporter(*technology).import(lef_verilog->lef_files);
-
-    library = std::make_unique<LibraryStore>(technology->techRegistry());
-    LefLibraryImporter library_importer(*technology, *library);
-    library_importer.import(lef_verilog->lef_files);
-    for (const auto& diagnostic : library_importer.diagnostics()) {
-      diagnostics.push_back(ImportDiagnostic{.source = "LEF",
-                                            .statement = diagnostic.statement,
-                                            .occurrence_count = diagnostic.occurrence_count});
-    }
+    load_lefs(lef_verilog->lef_files);
     design = std::make_unique<DesignStore>(technology->techRegistry(), library->libraryRegistry(),
                                            &technology->geometryRegistry());
 #else
@@ -134,23 +136,13 @@ Database Database::open(const Config& config)
     requirePath(lef_def.def_file, "DEF");
 
 #if ECCDB_HAS_LEF_DEF
-    technology = std::make_unique<TechStore>();
-    LefTechImporter(*technology).import(lef_def.lef_files);
-
-    library = std::make_unique<LibraryStore>(technology->techRegistry());
-    LefLibraryImporter library_importer(*technology, *library);
-    library_importer.import(lef_def.lef_files);
-    for (const auto& diagnostic : library_importer.diagnostics()) {
-      diagnostics.push_back(ImportDiagnostic{.source = "LEF",
-                                            .statement = diagnostic.statement,
-                                            .occurrence_count = diagnostic.occurrence_count});
-    }
-
+    load_lefs(lef_def.lef_files);
     design = std::make_unique<DesignStore>(technology->techRegistry(), library->libraryRegistry(),
                                          &technology->geometryRegistry());
     DefDesignImporter design_importer(*design);
     design_importer.import(lef_def.def_file);
     for (const auto& diagnostic : design_importer.diagnostics()) {
+      if (diagnostic.stored_in_def_extensions) continue;
       diagnostics.push_back(ImportDiagnostic{.source = "DEF",
                                             .statement = diagnostic.statement,
                                             .occurrence_count = diagnostic.occurrence_count});

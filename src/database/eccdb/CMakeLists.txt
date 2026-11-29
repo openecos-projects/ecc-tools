@@ -113,6 +113,11 @@ option(ECCDB_INSTALL_SDK "Install the native EccDB SDK and CMake package" ${_ecc
 unset(_eccdb_default_build_tests)
 unset(_eccdb_default_install_sdk)
 
+if(ECCDB_STANDALONE AND ECCDB_STANDALONE_LEF_DEF AND NOT TARGET verilog)
+  add_subdirectory("${ECCDB_ECC_TOOLS_ROOT}/src/database/parsers/verilog"
+    "${CMAKE_CURRENT_BINARY_DIR}/standalone/verilog")
+endif()
+
 add_subdirectory(storage)
 add_subdirectory(service)
 
@@ -143,19 +148,19 @@ add_subdirectory(io/binary)
 add_subdirectory(io/idb)
 add_subdirectory(io/lef)
 add_subdirectory(io/def)
+add_subdirectory(io/gds)
 add_subdirectory(io/thumbnail)
 add_subdirectory(io/tcl)
 add_subdirectory(io/verilog)
 add_subdirectory(session)
 add_subdirectory(storage/design/hierarchy)
+if(TARGET eccdb_verilog_import)
+  target_link_libraries(eccdb_verilog_import PRIVATE eccdb_hierarchy)
+endif()
 add_subdirectory(database)
 add_subdirectory(viewer)
 
 if(ECCDB_BUILD_TESTS)
-  if(ECCDB_STANDALONE AND ECCDB_STANDALONE_LEF_DEF AND NOT TARGET verilog)
-    add_subdirectory("${ECCDB_ECC_TOOLS_ROOT}/src/database/parsers/verilog"
-      "${CMAKE_CURRENT_BINARY_DIR}/standalone/verilog")
-  endif()
   add_subdirectory(tests/session)
   add_subdirectory(tests/unit/hierarchy)
   add_subdirectory(tests/io/tcl)
@@ -177,6 +182,9 @@ if(ECCDB_BUILD_TESTS)
   if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
     add_subdirectory(tests/io/def)
   endif()
+  if(TARGET eccdb_lef_import AND TARGET eccdb_def_import)
+    add_subdirectory(tests/io/gds)
+  endif()
   add_subdirectory(tests/differential)
 endif()
 
@@ -194,6 +202,7 @@ set(_eccdb_database_targets
   eccdb_binary_import
   eccdb_binary_persistence
   eccdb_def_export
+  eccdb_gds_export
   eccdb_design
   eccdb_lef_export
   eccdb_library
@@ -251,6 +260,7 @@ set(_eccdb_export_targets
   eccdb_binary_export
   eccdb_lef_export
   eccdb_def_export
+  eccdb_gds_export
   eccdb_database_owner
   eccdb_viewer
 )
@@ -320,7 +330,7 @@ install(DIRECTORY "${ECCDB_SOURCE_DIR}/session/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/session"
   FILES_MATCHING PATTERN "*.h"
 )
-foreach(_eccdb_io_header_dir IN ITEMS binary lef def tcl verilog)
+foreach(_eccdb_io_header_dir IN ITEMS binary lef def gds tcl verilog)
   install(DIRECTORY "${ECCDB_SOURCE_DIR}/io/${_eccdb_io_header_dir}/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/io/${_eccdb_io_header_dir}"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"

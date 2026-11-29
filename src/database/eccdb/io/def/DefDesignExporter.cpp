@@ -542,6 +542,131 @@ void writePolygon(DefTextOutput& output, const std::vector<Point>& polygon)
   }
 }
 
+void writeProperties(DefTextOutput& output, const std::vector<DesignProperty>& properties)
+{
+  if (properties.empty()) return;
+  output << " + PROPERTY";
+  for (const auto& property : properties) {
+    output << ' ' << property.name << ' ';
+    if (property.type == DesignPropertyType::kString) {
+      writeDefString(output, property.value);
+    } else {
+      output << property.value;
+    }
+  }
+}
+
+void writeObjectProperties(DefTextOutput& output, const DesignStore& design, DesignEntity entity)
+{
+  const auto* properties = design.designRegistry().registry().try_get<DesignObjectProperties>(entity);
+  if (properties != nullptr) writeProperties(output, properties->values);
+}
+
+void writePropertyDefinitions(DefTextOutput& output, const std::vector<DesignPropertyDefinition>& properties)
+{
+  if (properties.empty()) return;
+  const auto number = [&](double value) {
+    char buffer[64];
+    const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general);
+    if (formatted.ec != std::errc{}) throw std::runtime_error("failed to format DEF property definition number");
+    output << std::string_view(buffer, formatted.ptr - buffer);
+  };
+  output << "PROPERTYDEFINITIONS\n";
+  for (const auto& property : properties) {
+    output << "  " << property.object_type << ' ' << property.name << ' ';
+    if (property.type == DesignPropertyType::kInteger) output << "INTEGER";
+    if (property.type == DesignPropertyType::kReal) output << "REAL";
+    if (property.type == DesignPropertyType::kString) output << (property.name_map_string ? "NAMEMAPSTRING" : "STRING");
+    if (property.range) {
+      output << " RANGE ";
+      number(property.range->first);
+      output << ' ';
+      number(property.range->second);
+    }
+    if (property.number) {
+      output << ' ';
+      number(*property.number);
+    }
+    if (property.text) {
+      output << ' ';
+      if (property.name_map_string) output << *property.text;
+      else writeDefString(output, *property.text);
+    }
+    output << " ;\n";
+  }
+  output << "END PROPERTYDEFINITIONS\n\n";
+}
+
+void writeFloorplanRect(DefTextOutput& output, Rect rectangle)
+{
+  output << "\n  RECT ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( "
+         << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
+}
+
+void writeFloorplanPolygons(DefTextOutput& output, const std::vector<std::vector<Point>>& polygons)
+{
+  for (const auto& polygon : polygons) {
+    output << "\n  POLYGON";
+    writePolygon(output, polygon);
+  }
+}
+
+void writeFillOptions(DefTextOutput& output, uint32_t mask, bool has_mask, bool opc)
+{
+  if (has_mask) output << " + MASK " << mask;
+  if (opc) output << " + OPC";
+}
+
+void writeSlotsAndFills(DefTextOutput& output, const DefNameCache& names, const DesignStore& design,
+                        const DefFloorplanExtensions& extensions)
+{
+  if (!extensions.slots.empty()) {
+    output << "SLOTS " << extensions.slots.size() << " ;\n";
+    for (const auto& slot : extensions.slots) {
+      output << "- LAYER " << names.layerInfo(slot.layer).name;
+      for (const auto rect : slot.rectangles) writeFloorplanRect(output, rect);
+      writeFloorplanPolygons(output, slot.polygons);
+      output << " ;\n";
+    }
+    output << "END SLOTS\n\n";
+  }
+
+  const auto& storage = design.fillStorage();
+  const auto fills = storage.fills();
+  const auto count = fills.size() + extensions.polygon_fills.size() + extensions.via_fills.size();
+  if (count == 0) return;
+  output << "FILLS " << count << " ;\n";
+  for (const auto id : fills) {
+    const auto& fill = storage.fill(id);
+    output << "- LAYER " << names.layerInfo(fill.layer).name;
+    writeFillOptions(output, fill.mask, (fill.flags & DesignFillFlag::kHasMask) != 0u,
+                     (fill.flags & DesignFillFlag::kOpc) != 0u);
+    for (const auto shape : fill.rectangles) {
+      writeFloorplanRect(output, design.geometryRegistry().get<GeometryRectangle>(shape).rectangle);
+    }
+    if (const auto* polygons = design.designRegistry().registry().try_get<DesignLayerFillPolygons>(id.entity())) {
+      writeFloorplanPolygons(output, polygons->polygons);
+    }
+    output << " ;\n";
+  }
+  for (const auto& fill : extensions.polygon_fills) {
+    output << "- LAYER " << names.layerInfo(fill.layer).name;
+    writeFillOptions(output, fill.mask, fill.mask != 0, fill.opc);
+    writeFloorplanPolygons(output, fill.geometry.polygons);
+    output << " ;\n";
+  }
+  for (const auto& fill : extensions.via_fills) {
+    output << "- VIA " << (fill.tech_via ? names.viaName(fill.tech_via) : names.viaName(fill.design_via));
+    if (fill.mask != 0) {
+      output << " + MASK " << (fill.mask / 100) << ((fill.mask / 10) % 10) << (fill.mask % 10);
+    }
+    if (fill.opc) output << " + OPC";
+    writePolygon(output, fill.origins);
+    output << " ;\n";
+  }
+  output << "END FILLS\n\n";
+}
+
 void writePinShapeOptions(DefTextOutput& output, uint32_t flags, uint32_t mask, int32_t spacing, int32_t design_rule_width)
 {
   if ((flags & DesignPinShapeFlag::kHasMask) != 0u) {
@@ -1062,6 +1187,7 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
         path_writer.append(shape, attributes);
       });
     }
+    writeObjectProperties(output, design, id.entity());
     output << "\n  ;\n";
   }
   output << "END " << section << "\n\n";
@@ -1088,6 +1214,11 @@ void DefDesignExporter::write(std::ostream& stream) const
   output << "DESIGN " << info.name << " ;\n";
   output << "UNITS DISTANCE MICRONS " << info.database_units_per_micron << " ;\n\n";
 
+  const DefFloorplanExtensions empty_extensions;
+  const auto* stored_extensions = _design.floorplanStorage().defExtensions();
+  const auto& extensions = stored_extensions ? *stored_extensions : empty_extensions;
+  writePropertyDefinitions(output, extensions.property_definitions);
+
   output << "DIEAREA";
   for (const auto point : global.dieBoundary()) {
     output << " ( " << point.x << ' ' << point.y << " )";
@@ -1107,17 +1238,7 @@ void DefDesignExporter::write(std::ostream& stream) const
         output << " STEP " << row.step_x << ' ' << row.step_y;
       }
     }
-    if (!row.properties.empty()) {
-      output << " + PROPERTY";
-      for (const auto& property : row.properties) {
-        output << ' ' << property.name << ' ';
-        if (property.type == DesignPropertyType::kString) {
-          writeDefString(output, property.value);
-        } else {
-          output << property.value;
-        }
-      }
-    }
+    writeProperties(output, row.properties);
     output << " ;\n";
   }
   auto track_grids = floorplan.trackGrids();
@@ -1249,14 +1370,7 @@ void DefDesignExporter::write(std::ostream& stream) const
       for (const auto& min_cuts : rule.min_cuts) {
         output << "\n  + MINCUTS " << names.layerInfo(TechLayerId{min_cuts.layer.entity()}).name << ' ' << min_cuts.cut_count;
       }
-      for (const auto& property : rule.properties) {
-        output << "\n  + PROPERTY " << property.name << ' ';
-        if (property.type == DesignPropertyType::kString) {
-          writeDefString(output, property.value);
-        } else {
-          output << property.value;
-        }
-      }
+      writeProperties(output, rule.properties);
       output << "\n  ;\n";
     }
     output << "END NONDEFAULTRULES\n\n";
@@ -1326,6 +1440,7 @@ void DefDesignExporter::write(std::ostream& stream) const
       if (instance.placement_status != DesignPlacementStatus::kUnplaced) {
         output << " ( " << instance.origin.x << ' ' << instance.origin.y << " ) " << orientationName(instance.orientation);
       }
+      writeObjectProperties(output, _design, id.entity());
       output << "\n  ;\n";
     }
     output << "END COMPONENTS\n\n";
@@ -1417,27 +1532,7 @@ void DefDesignExporter::write(std::ostream& stream) const
     output << "END BLOCKAGES\n\n";
   }
 
-  const auto& fill_storage = _design.fillStorage();
-  const auto fills = fill_storage.fills();
-  if (!fills.empty()) {
-    output << "FILLS " << fills.size() << " ;\n";
-    for (const auto id : fills) {
-      const auto& fill = fill_storage.fill(id);
-      output << "- LAYER " << names.layerInfo(fill.layer).name;
-      if ((fill.flags & DesignFillFlag::kHasMask) != 0u) {
-        output << " + MASK " << fill.mask;
-      }
-      if ((fill.flags & DesignFillFlag::kOpc) != 0u) {
-        output << " + OPC";
-      }
-      for (const auto shape : fill.rectangles) {
-        const auto& rectangle = geometry.get<GeometryRectangle>(shape).rectangle;
-        output << "\n  RECT ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( " << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
-      }
-      output << " ;\n";
-    }
-    output << "END FILLS\n\n";
-  }
+  writeSlotsAndFills(output, names, _design, extensions);
 
   if (!regions.empty() || !inline_region_names.empty()) {
     output << "REGIONS " << regions.size() + inline_region_names.size() << " ;\n";
@@ -1448,7 +1543,9 @@ void DefDesignExporter::write(std::ostream& stream) const
         const auto& rectangle = geometry.get<GeometryRectangle>(shape).rectangle;
         output << " ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( " << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
       }
-      output << " + TYPE " << (region.type == DesignRegionType::kFence ? "FENCE" : "GUIDE") << " ;\n";
+      output << " + TYPE " << (region.type == DesignRegionType::kFence ? "FENCE" : "GUIDE");
+      writeObjectProperties(output, _design, id.entity());
+      output << " ;\n";
     }
     for (const auto id : instances) {
       const auto found = inline_region_names.find(id.packed());
@@ -1477,6 +1574,7 @@ void DefDesignExporter::write(std::ostream& stream) const
       if ((group.flags & DesignGroupFlag::kHasRegion) != 0u) {
         output << "\n  + REGION " << constraints.region(group.region).name;
       }
+      writeObjectProperties(output, _design, id.entity());
       output << " ;\n";
     }
     output << "END GROUPS\n\n";
@@ -1492,6 +1590,15 @@ void DefDesignExporter::write(std::ostream& stream) const
                    [&](auto lhs, auto rhs) { return wildcard_order(lhs) < wildcard_order(rhs); });
   writeNetSection(output, _design, names, special_nets, "SPECIALNETS");
   writeNetSection(output, _design, names, netlist.regularNets(), "NETS");
+  if (!extensions.pin_properties.empty()) {
+    output << "PINPROPERTIES " << extensions.pin_properties.size() << " ;\n";
+    for (const auto& pin : extensions.pin_properties) {
+      output << "- " << pin.instance << ' ' << pin.pin;
+      writeProperties(output, pin.properties.values);
+      output << " ;\n";
+    }
+    output << "END PINPROPERTIES\n\n";
+  }
   output << "END DESIGN\n";
   output.flush();
   if (!stream) {

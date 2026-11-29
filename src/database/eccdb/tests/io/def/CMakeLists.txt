@@ -16,3 +16,17 @@ target_link_libraries(eccdb_def_design_roundtrip_test
 )
 
 gtest_discover_tests(eccdb_def_design_roundtrip_test)
+
+if(TARGET eccdb_lef_import)
+  add_executable(eccdb_def58_extensions_test Def58ExtensionsTest.cpp)
+  target_link_libraries(eccdb_def58_extensions_test PRIVATE eccdb_database_owner eccdb_def_export GTest::gtest_main)
+  find_program(WP06B2_OPENROAD NAMES openroad)
+  if(WP06B2_OPENROAD)
+    target_compile_definitions(eccdb_def58_extensions_test PRIVATE WP06B2_OPENROAD="${WP06B2_OPENROAD}")
+  endif()
+  find_program(WP06B2_SIZER NAMES Sizer HINTS "$ENV{HOME}/.local/bin")
+  if(WP06B2_SIZER)
+    target_compile_definitions(eccdb_def58_extensions_test PRIVATE WP06B2_SIZER="${WP06B2_SIZER}")
+  endif()
+  gtest_discover_tests(eccdb_def58_extensions_test PROPERTIES TIMEOUT 30)
+endif()

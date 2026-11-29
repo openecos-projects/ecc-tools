@@ -5,11 +5,13 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include "context/DatabaseContext.h"
+#include "design/hierarchy/DesignHierarchyStorage.h"
 
 namespace eccdb {
 
@@ -17,6 +19,7 @@ struct VerilogNetlistImportOptions
 {
   std::filesystem::path file;
   std::string top_module;
+  // When false, return the elaborated hierarchy without modifying the design.
   bool flatten_hierarchy = true;
 };
 
@@ -28,6 +31,7 @@ struct VerilogNetlistImportResult
   std::size_t block_terms = 0;
   std::size_t nets = 0;
   std::size_t aliases = 0;
+  std::shared_ptr<const DesignHierarchyStorage> hierarchy;
 };
 
 class VerilogNetlistImportError : public std::runtime_error
