@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: MulanPSL-2.0
+# Copyright (c) 2026 Peng Cheng Laboratory
+
+import ctypes
+import gc
+import importlib
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ecc_py import eccdb
+
+FIXTURE = Path(__file__).resolve().parents[1] / "native" / "fixtures" / "ilvs-ecc-py"
+GCD_WORKSPACE = Path("/tmp/wp01_gcd_ics55v2/gcd_proj/default")
+GCD_DEF = GCD_WORKSPACE / "12_filler_ecc/output/gcd_filler.def.gz"
+PLACEMENT_DTYPES = {
+    "instance_ids": "uint64",
+    "x": "int32",
+    "y": "int32",
+    "width": "int32",
+    "height": "int32",
+    "orient": "uint8",
+    "status": "uint8",
+}
+
+
+@pytest.fixture
+def lefs():
+    return [FIXTURE / "tech.lef", FIXTURE / "cells.lef"]
+
+
+@pytest.fixture
+def db(lefs, tmp_path):
+    definition = tmp_path / "placed.def"
+    source = (FIXTURE / "design.def").read_text()
+    source = source.replace(
+        "COMPONENTS 2", "ROW CORE_0 CORE 0 0 N DO 4 BY 1 STEP 1000 0 ;\nCOMPONENTS 2"
+    )
+    definition.write_text(
+        source.replace(
+            "END DESIGN",
+            """REGIONS 1 ;
+- place_here ( 0 0 ) ( 1000 1000 ) + TYPE FENCE ;
+END REGIONS
+BLOCKAGES 1 ;
+- PLACEMENT + SOFT RECT ( 0 0 ) ( 100 100 ) ;
+END BLOCKAGES
+END DESIGN""",
+        )
+    )
+    return eccdb.Database.open_lef_def(lefs, definition)
+
+
+def xy(point):
+    return point.x, point.y
+
+
+def rect(value):
+    return value.ll_x, value.ll_y, value.ur_x, value.ur_y
+
+
+def test_unified_types_and_legacy_entry_points(db, lefs):
+    assert importlib.import_module("ecc_py.eccdb").Database is type(db)
+    assert type(eccdb.open_lef_def(lefs, FIXTURE / "design.def")) is type(db)
+    assert eccdb.GeometryQueryService(db).geometry_epoch == db.geometry_query().geometry_epoch
+    assert eccdb.DesignModelService(db).list("instance").records
+    assert importlib.util.find_spec("eccdb_viewer") is None
+    assert eccdb.Database.create_empty().netlist.instance_count() == 0
+    assert json.loads(db.info_json()) == db.info()
+    assert all(isinstance(item, eccdb.ImportDiagnostic) for item in db.diagnostics())
+    assert "drc" in eccdb.supported_tools()
+    with pytest.raises(ValueError, match="unsupported EccDB tool"):
+        eccdb.run_tool(db, "invalid")
+    with pytest.raises(ValueError, match="RCX is not supported"):
+        db.run_rcx()
+
+
+@pytest.mark.parametrize("codec", ["none", eccdb.BinaryCodec.kZstd], ids=["none", "zstd"])
+def test_binary_load_masks_and_exports(db, lefs, tmp_path, codec):
+    archive = tmp_path / "bundle.edb"
+    db.write_binary(archive, codec=codec)
+    for mask in ("global_only", eccdb.BinaryLoadMask.kNetlistOnly, "viewer_first_frame", "full"):
+        reopened = eccdb.Database.open_binary(archive, load_mask=mask)
+        assert type(reopened) is type(db)
+        assert reopened.info()["name"] == "top"
+        assert rect(reopened.floorplan.die_bounds) == (0, 0, 4000, 1000)
+        assert reopened.netlist.instance_count() == 2
+        if mask == eccdb.BinaryLoadMask.kNetlistOnly:
+            assert reopened.netlist.find_instance_id("U1") == db.netlist.find_instance_id("U1")
+            assert reopened.netlist.find_net_id("MID") == db.netlist.find_net_id("MID")
+        if mask == "viewer_first_frame":
+            layer = reopened.tech.find_layer("M1")
+            assert layer["name"] == "M1"
+            assert reopened.overview_tiles(0, layer["id"], reopened.floorplan.die_bounds).tiles
+        assert reopened.netlist.find_instance("U1")["id"] == db.netlist.find_instance("U1")["id"]
+
+    if codec == "none":
+        technology, library, design = (
+            tmp_path / f"{name}.edb" for name in ("tech", "library", "design")
+        )
+        db.write_binary(technology, "tech", "none")
+        db.write_binary(library, "library", "none")
+        db.write_binary(design, "design", "none")
+        separate = eccdb.Database.open_binary(design, tech_dep=technology, lib_dep=library)
+        assert separate.netlist.net_count() == db.netlist.net_count()
+
+    outputs = {
+        "write_def": "design.def",
+        "write_verilog": "design.v",
+        "write_gds": "design.gds",
+        "write_abstract_lef": "abstract.lef",
+        "write_macro_tcl": "macros.tcl",
+        "render_thumbnail_png": "thumbnail.png",
+    }
+    for method, name in outputs.items():
+        target = tmp_path / name
+        getattr(reopened, method)(target)
+        assert target.is_file()
+        if method != "write_macro_tcl":  # No macros qualify in this fixture.
+            assert target.stat().st_size > 0
+    assert (tmp_path / "design.gds").read_bytes()[2:4] == b"\x00\x02"
+    png = (tmp_path / "thumbnail.png").read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">II", png[16:24]) == (1024, 1024)
+    assert eccdb.Database.open_lef_def(lefs, tmp_path / "design.def").netlist.net_count() == 3
+    assert (
+        eccdb.Database.open_lef_verilog(lefs, tmp_path / "design.v", "top").netlist.instance_count()
+        == 2
+    )
+
+
+def test_legacy_binary_directory(db, tmp_path):
+    files = [tmp_path / f"{name}.eccdb" for name in ("technology", "library", "design")]
+    db.write_binary(*files)
+    for reopened in (eccdb.Database.open_binary(tmp_path), eccdb.open_binary(*files)):
+        assert reopened.netlist.find_instance("U0")["id"] == db.netlist.find_instance("U0")["id"]
+        assert reopened.routing.compact_wire_counts() == db.routing.compact_wire_counts()
+
+
+def test_verilog_import_modes(db, lefs):
+    path = FIXTURE / "reference.v"
+    parsed = db.import_verilog(path, top_module="top", flatten_hierarchy=False)
+    assert parsed["top_module"] == "top"
+    assert db.netlist.instance_count() == 2
+    logical = eccdb.Database.open_lef_verilog(lefs, path)
+    assert logical.netlist.instance_count() == 2
+    assert logical.netlist.find_instance("U0")["status"] == eccdb.PlacementStatus.UNPLACED
+
+
+def test_object_crud_and_transactions(db):
+    netlist = db.netlist
+    library = db.library
+    master = library.find_cell_master("BUF")["id"]
+    assert library.sites()[0]["name"] == "CORE"
+    terms = library.master_terms(master)
+    assert {term["name"] for term in terms} == {"A", "Y"}
+    assert library.pin_geometry(terms[0]["id"])
+    assert library.obs_geometry(master) == []
+    assert db.tech.rules_count() >= 0
+    assert db.tech.via_masters() == []
+    assert db.floorplan.rows()[0]["name"] == "CORE_0"
+    assert db.floorplan.core_bounds is None  # The fixture has no explicit core area.
+    assert db.routing.compact_wire_counts()["segments"] == 3
+    assert len(db.routing.wires()) == 3
+    assert db.constraints.regions()[0]["name"] == "place_here"
+    assert len(db.constraints.blockages()) == 1
+    assert {term["name"] for term in netlist.block_terms()} == {"IN", "OUT"}
+
+    start_revision = db.revision
+    with db.transaction() as current:
+        assert current is db
+        inst = netlist.create_instance("U2", master)
+        net = netlist.create_net("NEW")
+        netlist.place_instance(inst, eccdb.Point(3000, 0), eccdb.Orientation.FN)
+        netlist.connect_pin(inst, "A", net)
+        assert netlist.find_net("NEW")["instance_terms"]
+    assert db.revision > start_revision
+    assert xy(netlist.find_instance("U2")["origin"]) == (3000, 0)
+
+    model = db.model()
+    with pytest.raises(RuntimeError, match="undo placement"), db.transaction():
+        assert netlist.destroy_instance(inst)
+        assert netlist.destroy_net(net)
+        netlist.create_net("DISCARD")
+        db.packs.add_drc_violation(eccdb.Rect(0, 0, 10, 10), "spacing", "M1")
+        raise RuntimeError("undo placement")
+    assert model.find("instance", "U2") is not None
+    assert netlist.find_instance("U2")["id"] == inst
+    assert netlist.find_net("DISCARD") is None
+    assert db.packs.drc_violations() == []
+    assert db.packs.clock_tree_summary() is None
+    netlist.disconnect_pin(inst, "A", net)
+    assert netlist.find_net("NEW")["instance_terms"] == []
+    assert netlist.destroy_instance(inst)
+    assert netlist.destroy_net(net)
+
+
+def test_drc_pack_crud_and_archive(db, tmp_path):
+    box = eccdb.Rect(0, 0, 20, 10)
+    packs = db.packs
+    index = packs.add_drc_violation(box, "spacing", "M1", [0, 1], 50)
+    packs.update_drc_violation(index, box, "width", "M1")
+    path = tmp_path / "pack.edb"
+    db.write_binary(path)
+    (violation,) = eccdb.Database.open_binary(path).packs.drc_violations()
+    assert violation["type"] == "width"
+    assert rect(violation["bounds"]) == rect(box)
+    packs.delete_drc_violation(index)
+    assert packs.drc_violations() == []
+
+
+def test_live_geometry_services_and_structured_arrays(db):
+    box = db.floorplan.die_bounds
+    layer_id = db.tech.find_layer("M1")["id"]
+    query = db.geometry_query()
+    assert not query.index_ready
+    sample = db.query_layer_sample(layer_id, box, 2)
+    assert 0 < len(sample) <= 2
+    prefix = db.query_layer_prefix(layer_id, box, 1)
+    assert len(prefix.handles) == 1 and prefix.truncated and not prefix.cancelled
+    cancel = eccdb.CancelFlag()
+    cancel.cancel()
+    assert db.query_layer_prefix(layer_id, box, 10, cancel).cancelled
+
+    instance = db.netlist.find_instance("U0")
+    assert instance["id"] in db.query_instances_in_rect(box)
+    assert db.model().find("instance", "U0") is not None
+    assert db.occurrences().fetch_instance_pins([instance["id"]]).occurrence_count == 2
+    tiles = db.overview_tiles(0, layer_id, box).tiles
+    assert tiles and all([layer.layer for layer in tile.layers] == [layer_id] for tile in tiles)
+    refs = query.query_refs(box).records
+    batch = db.geometry_payload().query_geometry(box)
+    headers = batch.headers_array()
+    segments = batch.segments_array()
+    assert headers.dtype.names == (
+        "id",
+        "kind",
+        "owner_domain",
+        "owner",
+        "net",
+        "wire",
+        "layer",
+        "ll_x",
+        "ll_y",
+        "ur_x",
+        "ur_y",
+        "flags",
+        "source_path",
+    )
+    assert segments.dtype["width"] == np.dtype("int32")
+    assert segments.dtype["begin_cap"] == np.dtype("float64")
+    assert not headers.flags.writeable and not segments.flags.writeable
+    assert set(headers["id"]) == {row.id for row in refs}
+    assert np.all(segments["header_index"] < len(headers))
+    for plane in ("rectangles", "polygons", "polygon_points", "points", "vias"):
+        array = getattr(batch, f"{plane}_array")()
+        assert not array.flags.writeable
+
+    routed = next(row for row in refs if row.wire != (1 << 64) - 1)
+    edit = db.geometry_edit()
+    edit.move_shape(routed.id, 1, 0)
+    changed = next(row for row in query.query_refs(box).records if row.id == routed.id)
+    assert changed.bounds.ll_x == routed.bounds.ll_x + 1
+    assert edit.remove_shape(routed.id) and not query.contains(routed.id)
+    assert edit.restore_shape(routed.id) and query.contains(routed.id)
+    db.prepare_read_views()
+    assert query.index_ready
+
+
+def test_placement_numpy_and_atomic_apply(db):
+    arrays = db.export_placement_arrays()
+    assert tuple(arrays.keys()) == tuple(PLACEMENT_DTYPES)
+    for name, dtype in PLACEMENT_DTYPES.items():
+        column = arrays[name]
+        assert column.shape == (2,) and column.dtype == np.dtype(dtype)
+        assert not column.flags.writeable and type(column.base).__name__ == "PyCapsule"
+        assert column.flags.c_contiguous
+    ids, x, y = (arrays[name] for name in ("instance_ids", "x", "y"))
+    old_placement = {int(i): (int(xi), int(yi)) for i, xi, yi in zip(ids, x, y, strict=True)}
+    with pytest.raises(ValueError, match="invalid orientation"):
+        db.apply_placement_arrays(ids, x + 50, y + 100, np.array([0, 255], dtype=np.uint8))
+    np.testing.assert_array_equal(db.export_placement_arrays()["x"], x)
+    db.apply_placement_arrays(
+        ids, x + 50, y + 100, np.full(2, int(eccdb.Orientation.S), dtype=np.uint8)
+    )
+    assert {row["id"]: xy(row["origin"]) for row in db.netlist.instances()} == {
+        i: (xi + 50, yi + 100) for i, (xi, yi) in old_placement.items()
+    }
+    db.apply_placement_arrays(ids, x, y)
+    assert all(row["orient"] == eccdb.Orientation.S for row in db.netlist.instances())
+    del arrays, db
+    gc.collect()
+    assert (
+        dict(zip(ids.tolist(), zip(x.tolist(), y.tolist(), strict=True), strict=True))
+        == old_placement
+    )
+    empty = eccdb.Database.create_empty().export_placement_arrays()["x"]
+    assert (
+        empty.size == 0 and not empty.flags.writeable and type(empty.base).__name__ == "PyCapsule"
+    )
+
+
+def test_torch_and_dlpack_reuse_numpy_pointer(db):
+    x = db.export_placement_arrays()["x"]
+    torch = pytest.importorskip("torch")
+    tensor = torch.from_numpy(x)
+    assert tensor.data_ptr() == x.ctypes.data
+    dlpack_view = np.from_dlpack(x)
+    assert dlpack_view.ctypes.data == x.ctypes.data and not dlpack_view.flags.writeable
+
+
+class ArrowArray(ctypes.Structure):
+    pass
+
+
+ArrowArray._fields_ = [
+    ("length", ctypes.c_int64),
+    ("null_count", ctypes.c_int64),
+    ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+    ("children", ctypes.POINTER(ctypes.POINTER(ArrowArray))),
+    ("dictionary", ctypes.c_void_p),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+def test_arrow_capsules_share_numpy_buffers(db):
+    arrays = db.export_placement_arrays()
+    schema, array = arrays.__arrow_c_array__()
+    valid = ctypes.pythonapi.PyCapsule_IsValid
+    valid.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    valid.restype = ctypes.c_int
+    assert valid(schema, b"arrow_schema") and valid(array, b"arrow_array")
+    pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    pointer.restype = ctypes.c_void_p
+    header = ctypes.cast(pointer(array, b"arrow_array"), ctypes.POINTER(ArrowArray)).contents
+    assert (header.length, header.n_children) == (2, 7)
+    assert header.release
+    for index, name in enumerate(PLACEMENT_DTYPES):
+        assert header.children[index].contents.buffers[1] == arrays[name].ctypes.data
+
+
+def test_pyarrow_import_and_lifetime(db):
+    pa = pytest.importorskip("pyarrow")
+    arrays = db.export_placement_arrays()
+    placement = pa.array(arrays)
+    assert placement.field("x").buffers()[1].address == arrays["x"].ctypes.data
+    want = {name: arrays[name].tolist() for name in arrays}
+    requested = placement.type.__arrow_c_schema__()
+    assert arrays.__arrow_c_array__(requested)
+    assert pa.array(db).equals(placement)
+    del db, arrays
+    gc.collect()
+    assert {name: placement.field(name).to_pylist() for name in want} == want
+
+
+@pytest.mark.skipif(not GCD_DEF.is_file(), reason="ICS55 v2 gcd filler DEF is unavailable")
+def test_ics55_v2_gcd(tmp_path):
+    inputs = json.loads((GCD_WORKSPACE / "config/db_ecc.json").read_text())["INPUT"]
+    db = eccdb.Database.open_lef_def([inputs["tech_lef_path"], *inputs["lef_paths"]], GCD_DEF)
+    assert db.info()["name"] == "gcd"
+    assert db.tech.find_layer("MET1") is not None
+    assert db.library.cell_masters()
+    arrays = db.export_placement_arrays()
+    assert arrays["instance_ids"].size == db.netlist.instance_count() > 900
+    archive = tmp_path / "gcd.edb"
+    db.write_binary(archive)
+    restored = eccdb.Database.open_binary(archive)
+    np.testing.assert_array_equal(restored.export_placement_arrays()["x"], arrays["x"])
+    drc = tmp_path / "drc"
+    restored.run_drc(options={"temp_directory_path": str(drc), "thread_number": 2})
+    assert (drc / "violation_map.json").is_file()
+    png = tmp_path / "gcd.png"
+    restored.render_thumbnail_png(png, width=320, height=240)
+    assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"

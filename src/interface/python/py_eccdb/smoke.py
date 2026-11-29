@@ -13,8 +13,6 @@ second object model and can be used against any small valid design fixture:
 # Copyright (c) 2026 Peng Cheng Laboratory
 # ***************************************************************************************
 
-from __future__ import annotations
-
 import argparse
 import importlib
 import json
@@ -30,12 +28,12 @@ def parse_args() -> argparse.Namespace:
     viewer.add_argument(
         "--viewer-first",
         action="store_true",
-        help="import eccdb_viewer before ecc_py to exercise pybind module-local registration",
+        help="resolve the EccDB submodule before importing ecc_py explicitly",
     )
     viewer.add_argument(
         "--skip-viewer",
         action="store_true",
-        help="exercise the runtime wheel, which omits the optional eccdb_viewer module",
+        help="exercise the runtime without querying geometry",
     )
     return parser.parse_args()
 
@@ -45,12 +43,15 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
 
     if args.viewer_first:
-        importlib.import_module("eccdb_viewer")
+        first = importlib.import_module("ecc_py.eccdb")
 
     ecc_py = importlib.import_module("ecc_py")
     if not hasattr(ecc_py, "eccdb"):
         raise RuntimeError("ecc_py was built without the native EccDB scripting entry")
-    assert callable(ecc_py.eccdb.run_tool)
+    native = ecc_py.eccdb
+    if args.viewer_first:
+        assert first.Database is native.Database
+    assert callable(native.run_tool)
 
     database = ecc_py.eccdb.open_lef_def(args.lef, args.def_file)
     info = json.loads(database.info_json())
@@ -75,9 +76,9 @@ def main() -> None:
     else:
         raise AssertionError("unsupported tool did not report an error")
 
-    # Importing Viewer after ecc_py verifies the inverse registration order.
-    if not (args.viewer_first or args.skip_viewer):
-        importlib.import_module("eccdb_viewer")
+    if not args.skip_viewer:
+        assert importlib.import_module("ecc_py.eccdb").Database is type(database)
+        assert database.geometry_query().design_bounds() is not None
 
     print("ecc_py.eccdb smoke: PASS")
 

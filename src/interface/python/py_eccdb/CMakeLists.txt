@@ -3,7 +3,17 @@
 
 add_library(py_eccdb
     py_eccdb.cpp
+    py_core_types.cpp
+    py_design_api.cpp
+    py_design_views.cpp
+    py_tech_lib.cpp
+    py_geometry_view.cpp
+    py_geometry_payload.cpp
+    py_columnar.cpp
+    py_tools.cpp
 )
+
+set_target_properties(py_eccdb PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 target_link_libraries(py_eccdb
     PUBLIC
@@ -15,3 +25,20 @@ target_include_directories(py_eccdb
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
+
+target_include_directories(py_eccdb PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/database/eccdb/service
+    ${PROJECT_SOURCE_DIR}/src/database/eccdb/io
+    ${PROJECT_SOURCE_DIR}/src/database/eccdb/storage
+)
+find_package(ZLIB REQUIRED)
+target_link_libraries(py_eccdb PRIVATE EccDB::viewer eccdb_binary_v3 ZLIB::ZLIB)
+
+if(ECCDB_BUILD_TESTS AND TARGET eccdb_lef_import AND TARGET eccdb_def_import)
+    add_test(NAME eccdb_service_bindings_smoke
+        COMMAND "${CMAKE_COMMAND}" -E env
+            "PYTHONPATH=$<TARGET_FILE_DIR:ecc_py>"
+            "${Python_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/src/database/eccdb/tests/unified_geometry/ServiceBindingsSmoke.py"
+    )
+endif()

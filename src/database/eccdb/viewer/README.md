@@ -25,24 +25,18 @@ native geometry services live in `service/geometry`. Other business operations
 are organized into Instance, Connectivity, Routing, Floorplan and Constraint
 services; see [Service layer](../doc/Service_Layer_20261007.md).
 
-The optional Python extension is enabled with:
-
-```text
--DECCDB_BUILD_VIEWER_PYTHON=ON
-```
-
 Python usage is intentionally batch-oriented:
 
 ```python
-import eccdb_viewer
+from ecc_py import eccdb
 
-db = eccdb_viewer.Database.open_binary("tech.bin", "library.bin", "design.bin")
-query = eccdb_viewer.GeometryQueryService(db)
-edit = eccdb_viewer.GeometryEditService(db)
-payload = eccdb_viewer.GeometryPayloadService(db)
-filter = eccdb_viewer.GeometryQueryFilter()
+db = eccdb.Database.open_binary("chip.edb")
+query = db.geometry_query()
+edit = db.geometry_edit()
+payload = db.geometry_payload()
+filter = eccdb.GeometryQueryFilter()
 filter.layers = [2, 3]  # Real technology layer IDs, not routing ordinals.
-box = eccdb_viewer.Rect(0, 0, 100000, 100000)
+box = eccdb.Rect(0, 0, 100000, 100000)
 batch = payload.query_geometry(box, filter)
 headers = batch.headers_array()  # Read-only structured array; id is uint64.
 segments = batch.segments_array()
@@ -53,7 +47,7 @@ polygon_points = batch.polygon_points_array()
 # At overview zoom, request derived sparse tiles instead of individual shapes.
 # The tile batch contains occupancy/layer summaries only; the database keeps
 # the canonical shapes and the same query service can be used after zooming in.
-overview = query.query_overview(eccdb_viewer.Rect(0, 0, 100000, 100000), level=2)
+overview = query.query_overview(eccdb.Rect(0, 0, 100000, 100000), level=2)
 overview_tiles = overview.as_array()
 
 # Edits are explicit and use the same stable shape IDs returned by the query
@@ -66,7 +60,7 @@ if len(headers):
 
 # Persist current canonical state. The session undo journal is not serialized.
 db.write_def("edited.def")
-db.write_binary("tech.bin", "library.bin", "edited-design.bin")
+db.write_binary("edited.edb")
 ```
 
 Each NumPy array keeps its native snapshot alive through its base object. This
@@ -77,7 +71,7 @@ metadata are needed. Multi-layer vias are filtered after expansion on their
 actual primitive layers.
 
 Editing geometry does not automatically repair connectivity or establish DRC
-legality. The journal belongs to its edit-service instance. Save/reload retains
+legality. The journal belongs to the current database session. Save/reload retains
 the edited database state, not the ability to undo a prior process's removal.
 Deletion or child-geometry replacement through another business service
 invalidates detached journal entries for that owner, preventing stale restores.
