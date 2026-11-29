@@ -102,7 +102,6 @@ class TARouter
   std::pair<int32_t, int32_t> getEdgeScaleRange(const TANet& ta_net, const TAEdge& edge, bool is_horizontal, bool use_pin_terminal) const;
   // output
   void outputNet(TANet& ta_net);
-  void captureReplayInitial();
   void updateSummary();
   void printSummary();
   void addWireSegment(std::vector<Segment<LayerCoord>>& segment_list, const LayerCoord& first_coord, const LayerCoord& second_coord);

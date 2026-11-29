@@ -123,22 +123,18 @@ bool GlobalRouter::route()
   analyzeSupply();
   initNetList();
   trialRouteReserveSupply();
-  captureReplay("global_supply_ready");
 
   patternRoute("");
   reportDetourStat("GR pattern");
   captureReplay("patternRoute");
   detourRoute();
   reportDetourStat("GR detour");
-  captureReplay("detourRoute");
   mazeRouteFailedNets();
   reportDetourStat("GR maze failed");
-  captureReplay("mazeRouteFailedNets");
   mazeRerouteOverflowNets();
   reportDetourStat("GR maze overflow");
   fallbackRoute();
   reportDetourStat("GR fallback");
-  captureReplay("fallbackRoute");
   cleanupDetourNets();
   reportDetourStat("GR cleanup");
   // debugPlot("after_route");
@@ -512,8 +508,6 @@ void GlobalRouter::mazeRouteFailedNets()
 void GlobalRouter::mazeRerouteOverflowNets()
 {
   constexpr int32_t kMaxIteration = 5;
-  nlohmann::json pending_metrics;
-  // Keep only metrics between samples. At an early exit the grid still owns the last result.
   for (int32_t iteration = 0; iteration < kMaxIteration; iteration++) {
     bool is_layer_overflow_below_threshold = true;
     double max_overflow = 0.0;
@@ -557,22 +551,19 @@ void GlobalRouter::mazeRerouteOverflowNets()
         net.set_tree(std::move(old_tree));
       }
     }
-    ecc::replay::guarded([&] {
-      pending_metrics = {{"iteration", iteration + 1}, {"affected_nets", net_idx_list.size()}, {"before_overflow", before_overflow},
-                         {"candidate_overflow", after_overflow}, {"before_cost", before_cost}, {"candidate_cost", after_cost},
-                         {"accepted", is_accepted}};
-      if (!is_accepted || iteration == 0 || iteration == kMaxIteration / 2) {
-        captureReplay(is_accepted ? "global_reroute_accepted" : "global_reroute_restored", std::move(pending_metrics));
-      }
-    });
+    if (is_accepted && iteration == 0) {
+      ecc::replay::guarded([&] {
+        captureReplay("global_reroute_accepted",
+                      {{"iteration", iteration + 1}, {"affected_nets", net_idx_list.size()}, {"before_overflow", before_overflow},
+                       {"candidate_overflow", after_overflow}, {"before_cost", before_cost}, {"candidate_cost", after_cost}, {"accepted", true}});
+      });
+    }
     if (!is_accepted)
       break;
     if (params_.cost_weight < params_.max_cost_weight) {
       params_.cost_weight = std::min(params_.cost_weight * 2.0, params_.max_cost_weight);
     }
   }
-  if (!pending_metrics.is_null())
-    captureReplay("global_reroute_accepted", std::move(pending_metrics));
 }
 
 double GlobalRouter::getTotalRoutingCost() const

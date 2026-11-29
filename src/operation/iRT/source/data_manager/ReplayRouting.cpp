@@ -5,6 +5,7 @@
 #include "ReplayShapeKey.h"
 
 namespace irt {
+namespace {
 nlohmann::json replayRoutingObjects(const std::map<int32_t, std::vector<Segment<LayerCoord>>>& routes,
                                     const std::map<int32_t, std::vector<EXTLayerRect>>& patches)
 {
@@ -38,12 +39,6 @@ nlohmann::json replayRoutingObjects(const std::map<int32_t, std::vector<Segment<
   return objects;
 }
 
-void appendReplayRegion(nlohmann::json& objects, const std::string& id, const PlanarRect& area, bool active)
-{
-  objects["region:" + id] = {{"kind", "route_region"}, {"name", id}, {"active", active},
-      {"bbox", {area.get_ll_x(), area.get_ll_y(), area.get_ur_x(), area.get_ur_y()}}};
-}
-
 void appendReplayViolations(nlohmann::json& objects, const std::vector<Violation>& violations)
 {
   auto& database = RTDM.getDatabase();
@@ -64,6 +59,8 @@ void appendReplayViolations(nlohmann::json& objects, const std::vector<Violation
     objects[keys.next("violation:", object.dump())] = std::move(object);
   }
 }
+
+}  // namespace
 
 void captureReplayRouting(std::string_view phase, const std::map<int32_t, std::vector<Segment<LayerCoord>>>& routes,
                           const std::map<int32_t, std::vector<EXTLayerRect>>& patches, int iteration, int violations,

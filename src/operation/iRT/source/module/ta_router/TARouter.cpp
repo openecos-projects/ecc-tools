@@ -74,7 +74,6 @@ void TARouter::route()
     assignTracks(ta_net);
   }
 
-  captureReplayInitial();
   rerouteOverflowNets();
 
   for (TANet& ta_net : ta_net_list_) {

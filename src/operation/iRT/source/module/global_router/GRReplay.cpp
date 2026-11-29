@@ -61,7 +61,7 @@ void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics)
     metrics["demand"] = demand;
     metrics["capacity"] = supply;
     metrics["overflow"] = overflow;
-    const bool intermediate = phase != "global_supply_ready" && phase != "global_route_complete";
+    const bool intermediate = phase != "global_route_complete";
     ecc::replay::sample(std::string(phase), "run routing", std::move(objects), "routing", "algorithm_state", std::move(metrics), intermediate);
   });
 }

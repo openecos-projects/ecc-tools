@@ -172,7 +172,6 @@ void FPInterface::initFP(std::map<std::string, std::any> config_map)
 
   DataManager::initInst();
   FPDM.input(config_map);
-  captureReplay("initialized", "init floorplan");
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -200,7 +199,6 @@ void FPInterface::runFP()
 
   MacroPlacer::initInst();
   FPMP.place();
-  captureReplay("macro_halo_row_cut", "place io pins");
   MacroPlacer::destroyInst();
 
   PhyPlacer::initInst();
@@ -233,7 +231,7 @@ void FPInterface::runSimpleFP()
     return;
   }
   FPIP.placeAuto();
-  captureReplay("io_auto", "init floorplan");
+  captureReplay("io_placement", "init floorplan");
   IOPlacer::destroyInst();
 
   outputFloorplan();

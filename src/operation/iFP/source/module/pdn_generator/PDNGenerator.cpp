@@ -439,7 +439,6 @@ void PDNGenerator::generatePDN(PGModel& pg_model)
   buildMacroConnect(pg_model);
   // Repair needs the full mesh span; IO routing needs the trimmed endpoints.
   repairPGConnectivity(pg_model);
-  captureReplay("layer_macro_connect", "PDN");
   trimStripeEnds();
   buildIOCoreConnect(pg_model);
   mergeIoWireSegmentList();
@@ -447,7 +446,6 @@ void PDNGenerator::generatePDN(PGModel& pg_model)
   // Now that the IO wires exist, trim every unused stripe tail in one final
   // pass; real contacts (including IO wires and vias) are preserved.
   trimStripeEnds(false, "stripe_trim_after_io.rpt");
-  captureReplay("io_core_connect", "PDN");
   mergeOverlappingViaStacks();
   trimDanglingFollowPins();
   pruneUnneededMacroGapStripes(pg_model);
