@@ -229,6 +229,138 @@ void checkLibertyCellFamilies()
   require(coordinates == expected, "Liberty-derived family coordinates changed");
 }
 
+LogicExpression portExpr(const std::string& port_name, bool inverted = false)
+{
+  LogicExpression expr;
+  LogicExpressionTerm term;
+  term.set_operation_type(LogicOperationType::kPort);
+  term.set_port_name(port_name);
+  expr.get_term_list().push_back(term);
+  if (inverted) {
+    term.set_operation_type(LogicOperationType::kNot);
+    term.set_port_name("");
+    expr.get_term_list().push_back(term);
+  }
+  return expr;
+}
+
+void addSequentialCell(
+    LibertyLibrary& library,
+    const std::string& name,
+    const std::string& library_name,
+    double area,
+    double leakage,
+    double resistance,
+    const std::string& state_q,
+    const std::string& state_qn,
+    bool output_uses_qn = false,
+    bool negedge_clk = false,
+    const std::string& clear_port = "",
+    const std::string& preset_port = "",
+    const std::string& clear_preset_var1 = "")
+{
+  auto& cell = library.get_cell_map()[name];
+  cell.set_cell_name(name);
+  cell.set_library_name(library_name);
+  cell.set_area(area);
+  cell.set_leakage_power(leakage);
+  cell.set_is_sequential(true);
+
+  auto& ck = cell.get_port_map()["CK"];
+  ck.set_port_name("CK");
+  ck.set_is_input(true);
+  ck.set_is_clock(true);
+  auto& d = cell.get_port_map()["D"];
+  d.set_port_name("D");
+  d.set_is_input(true);
+  auto& q = cell.get_port_map()["Q"];
+  q.set_port_name("Q");
+  q.set_is_output(true);
+  q.set_function_expression(portExpr(output_uses_qn ? state_qn : state_q));
+
+  LibertySequentialGroup group;
+  group.is_latch = false;
+  group.state_variables = {state_q, state_qn};
+  group.expressions.emplace("clocked_on", portExpr("CK", negedge_clk));
+  group.expressions.emplace("next_state", portExpr("D"));
+  if (!clear_port.empty()) {
+    auto& rn = cell.get_port_map()[clear_port];
+    rn.set_port_name(clear_port);
+    rn.set_is_input(true);
+    group.expressions.emplace("clear", portExpr(clear_port, true));
+  }
+  if (!preset_port.empty()) {
+    auto& sn = cell.get_port_map()[preset_port];
+    sn.set_port_name(preset_port);
+    sn.set_is_input(true);
+    group.expressions.emplace("preset", portExpr(preset_port, true));
+  }
+  if (!clear_preset_var1.empty())
+    group.raw_attributes.emplace("clear_preset_var1", clear_preset_var1);
+  cell.get_sequential_groups().push_back(std::move(group));
+
+  TimingTable table;
+  table.set_variable_type1(TimingTableVariableType::kInputTransition);
+  table.set_variable_type2(TimingTableVariableType::kOutputCapacitance);
+  table.set_axis_list({{0.1}, {0.0, 1.0}});
+  table.set_value_list({0.0, resistance});
+  TimingArc arc;
+  arc.set_time_unit_scale(1.0);
+  arc.set_cap_unit_scale(1.0);
+  arc.set_sense(TimingArcSense::kNonUnate);
+  arc.set_trigger_trans_type(negedge_clk ? TransType::kFall : TransType::kRise);
+  arc.get_delay_table_map()[TransType::kRise] = table;
+  TimingCellArc cell_arc;
+  cell_arc.set_source_port("CK");
+  cell_arc.set_sink_port("Q");
+  cell_arc.get_timing_arc_list().push_back(arc);
+  cell.get_cell_arc_list().push_back(cell_arc);
+}
+
+void checkSequentialCellFamilies()
+{
+  LibertyLibrary library;
+  // Equivalent DFFQ drives and VTs, even when internal state names differ across libraries.
+  addSequentialCell(library, "dffq_x1_hvt", "hvt_lib", 4.0, 1.0, 8.0, "IQ", "IQN");
+  addSequentialCell(library, "dffq_x2_hvt", "hvt_lib", 6.0, 1.5, 4.0, "IQ", "IQN");
+  addSequentialCell(library, "dffq_x1_lvt", "lvt_lib", 4.0, 3.0, 6.0, "S0", "S1");
+  addSequentialCell(library, "dffq_x2_lvt", "lvt_lib", 6.0, 4.5, 3.0, "S0", "S1");
+  // Distinct sequential semantics must stay in separate families.
+  addSequentialCell(library, "dffq_inv_out", "hvt_lib", 4.0, 1.0, 8.0, "IQ", "IQN", true);
+  addSequentialCell(library, "dffnq_x1", "hvt_lib", 4.0, 1.0, 8.0, "IQ", "IQN", false, true);
+  addSequentialCell(library, "dffrq_x1", "hvt_lib", 5.0, 1.0, 8.0, "IQ", "IQN", false, false, "RN");
+  addSequentialCell(library, "dffsr_h", "hvt_lib", 6.0, 1.0, 8.0, "IQ", "IQN", false, false, "RN", "SN", "H");
+  addSequentialCell(library, "dffsr_l", "hvt_lib", 6.0, 1.0, 8.0, "IQ", "IQN", false, false, "RN", "SN", "L");
+  // Unannotated sequential blackbox (no ff/latch group) and clock gate stay singletons.
+  addSequentialCell(library, "dffq_unannotated_a", "hvt_lib", 4.0, 1.0, 8.0, "IQ", "IQN");
+  addSequentialCell(library, "dffq_unannotated_b", "hvt_lib", 6.0, 1.5, 4.0, "IQ", "IQN");
+  library.get_cell_map().at("dffq_unannotated_a").get_sequential_groups().clear();
+  library.get_cell_map().at("dffq_unannotated_b").get_sequential_groups().clear();
+  addSequentialCell(library, "icg_a", "hvt_lib", 4.0, 1.0, 8.0, "IQ", "IQN");
+  addSequentialCell(library, "icg_b", "hvt_lib", 6.0, 1.5, 4.0, "IQ", "IQN");
+  library.get_cell_map().at("icg_a").set_is_clock_gating(true);
+  library.get_cell_map().at("icg_b").set_is_clock_gating(true);
+
+  std::map<std::string, std::tuple<int32_t, int32_t, int32_t>> coordinates;
+  for (const auto& cell : LibertyDataExporter::exportCells(library, TimingTimeUnit::kNS, TimingCapacitiveUnit::kPF))
+    coordinates.emplace(cell.name, std::make_tuple(cell.main_id, cell.size_index, cell.vt_index));
+
+  const int32_t dffq = std::get<0>(coordinates.at("dffq_x1_hvt"));
+  require(coordinates.at("dffq_x1_hvt") == std::make_tuple(dffq, 1, 0), "dffq_x1_hvt coordinates wrong");
+  require(coordinates.at("dffq_x2_hvt") == std::make_tuple(dffq, 2, 0), "dffq_x2_hvt coordinates wrong");
+  require(coordinates.at("dffq_x1_lvt") == std::make_tuple(dffq, 1, 1), "dffq_x1_lvt coordinates wrong");
+  require(coordinates.at("dffq_x2_lvt") == std::make_tuple(dffq, 2, 1), "dffq_x2_lvt coordinates wrong");
+  require(std::get<0>(coordinates.at("dffq_inv_out")) != dffq, "inverted Q output shared a sequential family");
+  require(std::get<0>(coordinates.at("dffnq_x1")) != dffq, "falling-edge FF shared a rising-edge family");
+  require(std::get<0>(coordinates.at("dffrq_x1")) != dffq, "async-clear FF shared a plain FF family");
+  require(std::get<0>(coordinates.at("dffsr_h")) != std::get<0>(coordinates.at("dffsr_l")),
+          "clear/preset priority conflict shared a sequential family");
+  require(std::get<0>(coordinates.at("dffq_unannotated_a")) != std::get<0>(coordinates.at("dffq_unannotated_b")),
+          "sequential cells without ff/latch state equations shared a family");
+  require(std::get<0>(coordinates.at("icg_a")) != std::get<0>(coordinates.at("icg_b")),
+          "clock-gating cells shared a sizing family");
+}
+
 void checkEndpointIdentity()
 {
   for (bool reverse : {false, true}) {
@@ -328,6 +460,7 @@ int main()
   checkTransitionCapacitanceExport();
   checkScopedModelExport();
   checkLibertyCellFamilies();
+  checkSequentialCellFamilies();
   checkTriStateEnableSplitsFamilies();
   checkDiagnosticOrder();
   checkSdcElectricalLimitExport();
