@@ -144,6 +144,7 @@ target_link_libraries(eccdb_core
 # those target names as explicit link dependencies.
 add_subdirectory(adapters)
 
+find_package(ZLIB REQUIRED)
 add_subdirectory(io/binary)
 add_subdirectory(io/idb)
 add_subdirectory(io/lef)
@@ -201,6 +202,7 @@ set(_eccdb_database_targets
   eccdb_binary_export
   eccdb_binary_import
   eccdb_binary_persistence
+  eccdb_binary_v3
   eccdb_def_export
   eccdb_gds_export
   eccdb_design
@@ -256,6 +258,7 @@ set(_eccdb_export_targets
   eccdb_service
   eccdb_core
   eccdb_binary_persistence
+  eccdb_binary_v3
   eccdb_binary_import
   eccdb_binary_export
   eccdb_lef_export
@@ -349,6 +352,10 @@ install(DIRECTORY "${ECCDB_ECC_TOOLS_ROOT}/src/third_party/entt/entt/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/third_party/entt/entt"
   FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
+set(ECCDB_V3_USES_ZSTD OFF)
+if(ECCDB_ZSTD_LIBRARY AND (ECCDB_ZSTD_INCLUDE_DIR OR ECCDB_ZSTD_SYSTEM_HEADER))
+  set(ECCDB_V3_USES_ZSTD ON)
+endif()
 configure_package_config_file(
   "${ECCDB_SOURCE_DIR}/cmake/EccDBConfig.cmake.in"
   "${CMAKE_CURRENT_BINARY_DIR}/EccDBConfig.cmake"

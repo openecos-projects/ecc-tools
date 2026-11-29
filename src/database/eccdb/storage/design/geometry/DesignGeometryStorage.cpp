@@ -60,13 +60,18 @@ DesignOrientation inverse(DesignOrientation orientation)
 
 Rect placed(Rect box, const DesignBlockPin& pin)
 {
-  auto first = orient({box.ll_x, box.ll_y}, pin.orientation);
-  auto second = orient({box.ur_x, box.ur_y}, pin.orientation);
-  return Rect{translated(first.x, pin.origin.x), translated(first.y, pin.origin.y),
-              translated(second.x, pin.origin.x), translated(second.y, pin.origin.y)}.normalized();
+  const auto first = DesignGeometryStorage::placeBlockPinPoint({box.ll_x, box.ll_y}, pin);
+  const auto second = DesignGeometryStorage::placeBlockPinPoint({box.ur_x, box.ur_y}, pin);
+  return Rect{first.x, first.y, second.x, second.y}.normalized();
 }
 
 }  // namespace
+
+Point DesignGeometryStorage::placeBlockPinPoint(Point point, const DesignBlockPin& pin)
+{
+  const auto oriented = orient(point, pin.orientation);
+  return {translated(oriented.x, pin.origin.x), translated(oriented.y, pin.origin.y)};
+}
 
 bool DesignGeometryStorage::intersects(Rect lhs, Rect rhs) noexcept
 {

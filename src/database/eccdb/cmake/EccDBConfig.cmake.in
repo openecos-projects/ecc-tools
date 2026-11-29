@@ -5,6 +5,18 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(Boost 1.75)
+find_dependency(ZLIB)
+
+if(NOT TARGET EccDBV3::xxhash)
+  find_library(EccDB_XXHASH_LIBRARY NAMES xxhash libxxhash.so.0 REQUIRED)
+  add_library(EccDBV3::xxhash UNKNOWN IMPORTED)
+  set_target_properties(EccDBV3::xxhash PROPERTIES IMPORTED_LOCATION "${EccDB_XXHASH_LIBRARY}")
+endif()
+if(@ECCDB_V3_USES_ZSTD@ AND NOT TARGET EccDBV3::zstd)
+  find_library(EccDB_ZSTD_LIBRARY NAMES zstd REQUIRED)
+  add_library(EccDBV3::zstd UNKNOWN IMPORTED)
+  set_target_properties(EccDBV3::zstd PROPERTIES IMPORTED_LOCATION "${EccDB_ZSTD_LIBRARY}")
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/EccDBTargets.cmake")
 
@@ -23,6 +35,7 @@ foreach(_eccdb_component IN ITEMS
     database
     viewer
     binary_persistence
+    binary_v3
     binary_import
     binary_export
     lef_export

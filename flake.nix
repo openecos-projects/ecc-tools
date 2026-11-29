@@ -8,6 +8,7 @@
       python3Packages,
       stdenv,
       zlib,
+      xxHash,
       tcl,
       boost191,
       eigen,
@@ -51,6 +52,7 @@
       buildInputs = [
         stdenv.cc.cc.lib
         zlib
+        xxHash
         tcl
         boost191
         eigen

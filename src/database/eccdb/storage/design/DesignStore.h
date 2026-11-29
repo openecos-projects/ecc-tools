@@ -22,6 +22,7 @@
 namespace eccdb {
 
 class BinaryDatabaseImporter;
+namespace binary_v3 { class BinaryV3Archive; }
 
 // Composition root for one physical design. Tech and Library registries are
 // non-owning dependencies and must outlive this database. While Design pins
@@ -130,6 +131,7 @@ class DesignStore
 
  private:
   friend class BinaryDatabaseImporter;
+  friend class binary_v3::BinaryV3Archive;
 
   void resetForBinaryLoad();
   void bindBinaryLoadedRoot();
