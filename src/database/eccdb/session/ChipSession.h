@@ -9,6 +9,7 @@
 
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
+#include "design/hierarchy/DesignHierarchyStorage.h"
 #include "library/LibraryStore.h"
 #include "session/DomainPack.h"
 #include "tech/TechStore.h"
@@ -30,6 +31,9 @@ class ChipSession
   [[nodiscard]] const DesignStore& design() const noexcept { return _design; }
   [[nodiscard]] DatabaseContext& context() noexcept { return _context; }
   [[nodiscard]] const DatabaseContext& context() const noexcept { return _context; }
+
+  [[nodiscard]] DesignHierarchyStorage& hierarchy() noexcept { return _hierarchy; }
+  [[nodiscard]] const DesignHierarchyStorage& hierarchy() const noexcept { return _hierarchy; }
 
   // Takes ownership and returns the former pack of this kind, if any.
   std::unique_ptr<DomainPack> attachPack(std::unique_ptr<DomainPack> pack);
@@ -55,6 +59,7 @@ class ChipSession
   LibraryStore _library;
   DesignStore _design;
   DatabaseContext _context;
+  DesignHierarchyStorage _hierarchy;
   std::map<DomainPackKind, std::unique_ptr<DomainPack>> _packs;
 };
 

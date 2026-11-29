@@ -245,7 +245,8 @@ class BinaryOutputArchive
 class BinaryInputArchive
 {
  public:
-  explicit BinaryInputArchive(std::istream& input) : _input(input) {}
+  explicit BinaryInputArchive(std::istream& input, uint64_t byte_limit = std::numeric_limits<uint64_t>::max())
+      : _input(input), _byte_limit(byte_limit) {}
 
   template <typename... Values>
   void operator()(Values&... values)
@@ -258,7 +259,7 @@ class BinaryInputArchive
   {
     uint64_t size = 0;
     read(size);
-    if (size > values.max_size()) {
+    if (size > values.max_size() || size > remaining() / sizeof(Value)) {
       throw std::length_error("binary vector exceeds host limits");
     }
     values.resize(static_cast<std::size_t>(size));
@@ -277,8 +278,11 @@ class BinaryInputArchive
   [[nodiscard]] uint64_t byteCount() const noexcept { return _byte_count; }
 
  private:
+  [[nodiscard]] uint64_t remaining() const noexcept { return _byte_limit - _byte_count; }
+
   void readBytes(void* data, std::size_t size)
   {
+    if (size > remaining()) throw std::runtime_error("truncated binary archive section");
     auto* destination = static_cast<char*>(data);
     _byte_count += size;
     while (size != 0u) {
@@ -312,7 +316,7 @@ class BinaryInputArchive
     Unsigned bits = 0;
     if constexpr (std::endian::native == std::endian::little) {
       const auto available = _buffered_bytes - _buffer_position;
-      if (available >= sizeof(bits)) {
+      if (available >= sizeof(bits) && remaining() >= sizeof(bits)) {
         std::memcpy(&bits, _buffer.data() + _buffer_position, sizeof(bits));
         _buffer_position += sizeof(bits);
         _byte_count += sizeof(bits);
@@ -360,7 +364,7 @@ class BinaryInputArchive
     } else if constexpr (std::is_same_v<Type, std::string>) {
       uint64_t size = 0;
       read(size);
-      if (size > value.max_size()) {
+      if (size > value.max_size() || size > remaining()) {
         throw std::length_error("binary string exceeds host limits");
       }
       value.resize(static_cast<std::size_t>(size));
@@ -368,7 +372,7 @@ class BinaryInputArchive
     } else if constexpr (IsVector<Type>::value) {
       uint64_t size = 0;
       read(size);
-      if (size > value.max_size()) {
+      if (size > value.max_size() || size > remaining()) {
         throw std::length_error("binary vector exceeds host limits");
       }
       value.resize(static_cast<std::size_t>(size));
@@ -378,7 +382,7 @@ class BinaryInputArchive
     } else if constexpr (IsDenseMap<Type>::value) {
       uint64_t size = 0;
       read(size);
-      if (size > value.max_size()) {
+      if (size > value.max_size() || size > remaining()) {
         throw std::length_error("binary dense_map exceeds host limits");
       }
       value.clear();
@@ -419,6 +423,7 @@ class BinaryInputArchive
   }
 
   std::istream& _input;
+  uint64_t _byte_limit;
   std::array<char, 64u * 1024u> _buffer{};
   std::size_t _buffer_position = 0;
   std::size_t _buffered_bytes = 0;

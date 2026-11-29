@@ -84,3 +84,12 @@ if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
   )
   gtest_discover_tests(eccdb_design_binary_database_archive_test)
 endif()
+
+if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
+  add_executable(eccdb_binary_v3_archive_test BinaryV3ArchiveTest.cpp)
+  eccdb_storage_target(eccdb_binary_v3_archive_test)
+  target_include_directories(eccdb_binary_v3_archive_test PRIVATE ../def ../../../benchmarks)
+  target_link_libraries(eccdb_binary_v3_archive_test PRIVATE eccdb_binary_v3 eccdb_hierarchy
+    eccdb_lef_import eccdb_lef_export eccdb_def_import eccdb_def_export ZLIB::ZLIB GTest::gtest_main)
+  gtest_discover_tests(eccdb_binary_v3_archive_test DISCOVERY_MODE PRE_TEST)
+endif()

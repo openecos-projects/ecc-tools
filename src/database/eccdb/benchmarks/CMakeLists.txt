@@ -135,3 +135,11 @@ if(TARGET eccdb_lef_import AND TARGET eccdb_def_import
       eccdb_def_export
   )
 endif()
+
+if(TARGET eccdb_lef_import AND TARGET eccdb_def_import AND TARGET eccdb_def_export)
+  add_executable(eccdb_binary_v3_archive_benchmark BinaryV3ArchiveBenchmark.cpp)
+  eccdb_storage_target(eccdb_binary_v3_archive_benchmark)
+  target_include_directories(eccdb_binary_v3_archive_benchmark PRIVATE ../tests/io/def)
+  target_link_libraries(eccdb_binary_v3_archive_benchmark PRIVATE eccdb_binary_v3 eccdb_lef_import
+    eccdb_def_import eccdb_def_export ZLIB::ZLIB)
+endif()

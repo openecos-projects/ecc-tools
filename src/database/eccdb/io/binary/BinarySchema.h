@@ -239,11 +239,11 @@ using DesignBinaryComponents = DesignBinaryComponentsWith<DesignWire, DesignSpec
 using DesignBinaryComponentsV16 = DesignBinaryComponentsWith<LegacyDesignWire, DesignSpecialNetWildcard>;
 using DesignBinaryComponentsV15 = DesignBinaryComponentsWith<LegacyDesignWire>;
 
-template <typename Entity, typename Registry, typename Archive, typename... Components>
+template <typename Entity, bool IncludeEntities = true, typename Registry, typename Archive, typename... Components>
 void writeRegistrySnapshot(const Registry& registry, Archive& archive, BinaryTypeList<Components...>)
 {
   entt::basic_snapshot snapshot{registry};
-  snapshot.template get<Entity>(archive);
+  if constexpr (IncludeEntities) snapshot.template get<Entity>(archive);
   const auto write_component = [&]<typename Component>() {
     if constexpr (entt::component_traits<Component, Entity>::in_place_delete) {
       // Stable deletion leaves tombstones in component storage. Persist only

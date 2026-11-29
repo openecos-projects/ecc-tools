@@ -29,3 +29,5 @@ add_library(eccdb_binary_export
 eccdb_storage_target(eccdb_binary_export)
 set_target_properties(eccdb_binary_export PROPERTIES EXPORT_NAME binary_export)
 target_link_libraries(eccdb_binary_export PUBLIC eccdb_binary_persistence)
+
+add_subdirectory(v3)

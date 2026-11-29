@@ -90,6 +90,7 @@ class DesignGeometryStorage
   [[nodiscard]] bool forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor) const;
   [[nodiscard]] std::map<uint64_t, Rect> viaLayerEnvelopes(ShapeHandle id) const;
   [[nodiscard]] Rect localBounds(ShapeHandle id) const;
+  [[nodiscard]] static Point placeBlockPinPoint(Point point, const DesignBlockPin& pin);
   void validateRestoredState() const;
   [[nodiscard]] std::vector<GeometryShapeId> shapes(GeometryOwner owner) const;
 

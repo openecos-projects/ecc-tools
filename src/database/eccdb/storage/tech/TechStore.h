@@ -26,6 +26,7 @@ namespace eccdb {
 using TechGeometryStorage = DomainGeometryStorage;
 
 class BinaryDatabaseImporter;
+namespace binary_v3 { class BinaryV3Archive; }
 
 struct TechStoreOptions
 {
@@ -96,6 +97,7 @@ class TechStore
 
  private:
   friend class BinaryDatabaseImporter;
+  friend class binary_v3::BinaryV3Archive;
 
   void resetForBinaryLoad();
   void bindBinaryLoadedRoot();

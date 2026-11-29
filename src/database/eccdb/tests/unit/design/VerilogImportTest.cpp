@@ -23,20 +23,20 @@ namespace {
   return std::filesystem::path(ECCDB_TEST_DATA_ROOT) / "reference/ispd2019/ispd19_test1/ispd19_test1.input.lef";
 }
 
-class TemporaryVerilog
+class TemporaryFixture
 {
  public:
-  TemporaryVerilog(std::string_view filename, std::string_view contents)
+  TemporaryFixture(std::string_view filename, std::string_view contents)
       : _path(std::filesystem::temp_directory_path() / filename)
   {
     std::ofstream output(_path);
     if (!output) {
-      throw std::runtime_error("failed to create temporary Verilog fixture");
+      throw std::runtime_error("failed to create temporary import fixture");
     }
     output << contents;
   }
 
-  ~TemporaryVerilog()
+  ~TemporaryFixture()
   {
     std::error_code ignored;
     std::filesystem::remove(_path, ignored);
@@ -50,57 +50,67 @@ class TemporaryVerilog
 
 [[nodiscard]] Database openLefVerilog(const std::filesystem::path& verilog, std::string_view top_module = {})
 {
+  const auto open = [&](const std::filesystem::path& lef) {
+    return Database::open(Config{.input = LefVerilogInput{.lef_files = {lef},
+                                                          .verilog_file = verilog,
+                                                          .top_module = std::string(top_module)}});
+  };
   const auto lef = testLef();
-  if (!std::filesystem::exists(lef)) {
-    throw std::runtime_error("missing LEF fixture: " + lef.string());
-  }
-  return Database::open(Config{.input = LefVerilogInput{.lef_files = std::vector<std::filesystem::path>{lef},
-                                                        .verilog_file = verilog,
-                                                        .top_module = std::string(top_module)}});
+  if (std::filesystem::exists(lef)) return open(lef);
+
+  TemporaryFixture synthetic{verilog.filename().string() + ".lef", R"(VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.1 ;
+  WIDTH 0.05 ;
+END M1
+MACRO XOR2X1
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+  PIN A
+    DIRECTION INPUT ;
+  END A
+  PIN B
+    DIRECTION INPUT ;
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+  END Y
+END XOR2X1
+END LIBRARY
+)"};
+  return open(synthetic.path());
 }
 
 TEST(VerilogImportTest, ImportsInstancesTermsAndConnectivity)
 {
-  const auto lef = testLef();
-  ASSERT_TRUE(std::filesystem::exists(lef));
+  TemporaryFixture verilog{"eccdb-verilog-import-test.v", R"(module top (A, Y);
+input A;
+output Y;
+wire N;
+XOR2X1 u0 (.A(A), .B(A), .Y(N));
+XOR2X1 u1 (.A(N), .B(A), .Y(Y));
+endmodule
+)"};
+  auto database = openLefVerilog(verilog.path(), "top");
+  const auto& result = database.context().design().netlistStorage();
+  EXPECT_EQ(result.instances().size(), 2u);
+  EXPECT_EQ(result.blockTerms().size(), 2u);
+  EXPECT_EQ(result.nets().size(), 3u);
 
-  const auto verilog = std::filesystem::temp_directory_path() / "eccdb-verilog-import-test.v";
-  {
-    std::ofstream output(verilog);
-    ASSERT_TRUE(output);
-    output << "module top (A, Y);\n"
-              "input A;\n"
-              "output Y;\n"
-              "wire N;\n"
-              "XOR2X1 u0 (.A(A), .B(A), .Y(N));\n"
-              "XOR2X1 u1 (.A(N), .B(A), .Y(Y));\n"
-              "endmodule\n";
-  }
-
-  const auto cleanup = [&] { std::error_code ignored; std::filesystem::remove(verilog, ignored); };
-  try {
-    auto database = Database::open(Config{.input = LefVerilogInput{.lef_files = std::vector<std::filesystem::path>{lef},
-                                                                    .verilog_file = verilog,
-                                                                    .top_module = "top"}});
-    const auto result = database.context().design().netlistStorage();
-    EXPECT_EQ(result.instances().size(), 2u);
-    EXPECT_EQ(result.blockTerms().size(), 2u);
-    EXPECT_EQ(result.nets().size(), 3u);
-
-    const auto net_a = result.findNet("A");
-    ASSERT_TRUE(net_a);
-    EXPECT_EQ(result.instanceTerms(net_a).size(), 3u);
-    EXPECT_EQ(result.blockTerms(net_a).size(), 1u);
-  } catch (...) {
-    cleanup();
-    throw;
-  }
-  cleanup();
+  const auto net_a = result.findNet("A");
+  ASSERT_TRUE(net_a);
+  EXPECT_EQ(result.instanceTerms(net_a).size(), 3u);
+  EXPECT_EQ(result.blockTerms(net_a).size(), 1u);
 }
 
 TEST(VerilogImportTest, SelectsSingleEscapedTopModuleAutomatically)
 {
-  TemporaryVerilog verilog{"eccdb-verilog-escaped-auto-top.v", R"(module \top ;
+  TemporaryFixture verilog{"eccdb-verilog-escaped-auto-top.v", R"(module \top ;
 endmodule
 )"};
 
@@ -111,7 +121,7 @@ endmodule
 
 TEST(VerilogImportTest, SelectsEscapedTopModuleExplicitlyAndFlattensByRawSpelling)
 {
-  TemporaryVerilog verilog{"eccdb-verilog-escaped-explicit-top.v", R"(module \top ;
+  TemporaryFixture verilog{"eccdb-verilog-escaped-explicit-top.v", R"(module \top ;
   LEAF u0 ();
 endmodule
 module LEAF ;
@@ -126,7 +136,7 @@ endmodule
 
 TEST(VerilogImportTest, PreservesLiteralLeadingSlashInEscapedTopModuleName)
 {
-  TemporaryVerilog verilog{"eccdb-verilog-escaped-literal-slash-top.v", R"(module \\literal_top ;
+  TemporaryFixture verilog{"eccdb-verilog-escaped-literal-slash-top.v", R"(module \\literal_top ;
 endmodule
 )"};
   constexpr std::string_view semantic_top = R"(\literal_top)";
@@ -144,7 +154,7 @@ TEST(VerilogImportTest, PreservesAliasGroupWithPhysicalRepresentative)
 {
   for (const auto* assignments : {"assign OUT=alias; assign alias=physical; assign SECOND=physical;",
                                   "assign SECOND=physical; assign alias=physical; assign OUT=alias;"}) {
-    TemporaryVerilog verilog{"eccdb-verilog-alias-group.v",
+    TemporaryFixture verilog{"eccdb-verilog-alias-group.v",
                               std::string("module top(input A, output OUT, output SECOND); wire alias, physical; ")
                                   + assignments + " XOR2X1 u0(.A(A),.B(A),.Y(physical)); endmodule"};
     auto database = openLefVerilog(verilog.path());
@@ -164,7 +174,7 @@ TEST(VerilogImportTest, PreservesAliasGroupWithPhysicalRepresentative)
 
 TEST(VerilogImportTest, SharesInputAliasAndInputWidthRules)
 {
-  TemporaryVerilog verilog{"eccdb-verilog-input-alias-width.v", R"(module top(input [1:0] A, output Y);
+  TemporaryFixture verilog{"eccdb-verilog-input-alias-width.v", R"(module top(input [1:0] A, output Y);
 wire internal;
 assign internal=A[0];
 XOR2X1 u0(.A(A),.B(internal),.Y(Y));
@@ -184,9 +194,9 @@ endmodule
 
 TEST(VerilogImportTest, RejectsAssignmentDriverConflictsBeforeMutation)
 {
-  TemporaryVerilog empty{"eccdb-verilog-empty-base.v", "module top; endmodule"};
+  TemporaryFixture empty{"eccdb-verilog-empty-base.v", "module top; endmodule"};
   auto database = openLefVerilog(empty.path());
-  TemporaryVerilog invalid{"eccdb-verilog-driver-conflict.v", R"(module top(input A, output Y);
+  TemporaryFixture invalid{"eccdb-verilog-driver-conflict.v", R"(module top(input A, output Y);
 assign Y=A;
 XOR2X1 u0(.A(A),.B(A),.Y(Y));
 endmodule

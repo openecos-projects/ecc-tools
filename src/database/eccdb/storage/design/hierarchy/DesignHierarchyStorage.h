@@ -11,11 +11,14 @@ namespace eccdb {
 class DesignNetlistStorage;
 
 // Opt-in hierarchy state, independent of flat DesignNetlistStorage.
+namespace binary_v3 { class BinaryV3Archive; }
+
 class DesignHierarchyStorage
 {
  public:
   [[nodiscard]] DesignModuleId addModule(DesignModule module);
   [[nodiscard]] const DesignModule& module(DesignModuleId id) const { return _modules.at(id); }
+  [[nodiscard]] std::size_t moduleCount() const noexcept { return _modules.size(); }
   void setTop(DesignModuleId id);
 
   // Inserts the selected hierarchy using '/' for hierarchy paths and '[i]'
@@ -23,6 +26,7 @@ class DesignHierarchyStorage
   void flattenTo(DesignNetlistStorage& target) const;
 
  private:
+  friend class binary_v3::BinaryV3Archive;
   std::vector<DesignModule> _modules;
   std::optional<DesignModuleId> _top;
 };
