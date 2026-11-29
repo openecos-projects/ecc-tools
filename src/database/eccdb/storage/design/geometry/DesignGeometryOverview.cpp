@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
+#include <type_traits>
 
 #include "design/DesignStore.h"
 
@@ -19,15 +21,31 @@ DesignGeometryOverview::DesignGeometryOverview(const DesignStore& design, int64_
 void DesignGeometryOverview::setBaseTileSize(int64_t value)
 {
   if (value <= 0) throw std::invalid_argument("geometry overview tile size must be positive");
+  std::lock_guard lock(_mutex);
   if (_base_tile_size != value) {
     _base_tile_size = value;
-    invalidate();
+    clearCache();
   }
+}
+
+int64_t DesignGeometryOverview::baseTileSize() const noexcept
+{
+  std::lock_guard lock(_mutex);
+  return _base_tile_size;
 }
 
 void DesignGeometryOverview::invalidate() noexcept
 {
+  std::lock_guard lock(_mutex);
+  clearCache();
+}
+
+void DesignGeometryOverview::clearCache() const noexcept
+{
   _tiles.clear();
+  _lru.clear();
+  _layer_tiles.clear();
+  _large_shapes.clear();
   _cached_epoch = 0;
 }
 
@@ -55,9 +73,19 @@ int64_t DesignGeometryOverview::floorDivide(int64_t value, int64_t divisor) noex
 
 int64_t DesignGeometryOverview::tileSize(uint8_t level) const noexcept
 {
+  std::lock_guard lock(_mutex);
+  return tileSizeUnlocked(level);
+}
+
+int64_t DesignGeometryOverview::tileSizeUnlocked(uint8_t level) const noexcept
+{
   constexpr auto max_value = std::numeric_limits<int64_t>::max();
   auto value = _base_tile_size;
-  for (uint8_t index = 0; index < level && value <= max_value / 2; ++index) value *= 2;
+  for (unsigned index = 0; index < level; ++index) {
+    if (value > max_value / 2)
+      return max_value;
+    value *= 2;
+  }
   return value;
 }
 
@@ -69,26 +97,47 @@ int32_t DesignGeometryOverview::clampCoordinate(int64_t value) noexcept
 
 Rect DesignGeometryOverview::tileBounds(TileKey key) const noexcept
 {
-  const auto size = tileSize(key.level);
-  const auto lower_x = key.x * size;
-  const auto lower_y = key.y * size;
-  return Rect{clampCoordinate(lower_x), clampCoordinate(lower_y), clampCoordinate(lower_x + size),
-              clampCoordinate(lower_y + size)};
+  std::lock_guard lock(_mutex);
+  return tileBoundsUnlocked(key);
+}
+
+Rect DesignGeometryOverview::tileBoundsUnlocked(TileKey key) const noexcept
+{
+  const auto size = tileSizeUnlocked(key.level);
+  const auto edge = [size](int64_t index) {
+    if (index < floorDivide(INT32_MIN, size))
+      return INT32_MIN;
+    if (index > INT32_MAX / size)
+      return INT32_MAX;
+    return clampCoordinate(index * size);
+  };
+  const auto end = [&](int64_t index) { return edge(index == INT64_MAX ? index : index + 1); };
+  return {edge(key.x), edge(key.y), end(key.x), end(key.y)};
 }
 
 void DesignGeometryOverview::ensureEpoch() const
 {
   const auto epoch = _design.geometryStorage().geometryEpoch();
   if (_cached_epoch != epoch) {
-    // Keep the sparse key set. Individual tiles are rebuilt only when a GUI
-    // view asks for them again, which avoids rebuilding an unrelated viewport
-    // after a small edit. `invalidate()` remains available to bound the cache
-    // at a transaction/frame boundary.
+    clearCache();
     _cached_epoch = epoch;
   }
 }
 
-void DesignGeometryOverview::addLayer(Tile& tile, uint64_t layer, Rect shape_bounds) noexcept
+bool DesignGeometryOverview::isLarge(Rect bounds, uint8_t level) const noexcept
+{
+  const auto size = tileSizeUnlocked(level);
+  // Tile boxes are closed: a shape exactly on an edge can touch both tiles.
+  const auto span = [size](int32_t lo, int32_t hi) {
+    const auto extra = lo % size == 0 && lo != INT32_MIN;
+    return static_cast<uint64_t>(floorDivide(hi, size) - floorDivide(lo, size) + 1 + extra);
+  };
+  const auto columns = span(bounds.ll_x, bounds.ur_x);
+  const auto rows = span(bounds.ll_y, bounds.ur_y);
+  return columns > max_tile_refs_per_shape / rows;
+}
+
+void DesignGeometryOverview::addLayer(Tile& tile, uint64_t layer, Rect shape_bounds)
 {
   for (auto& summary : tile.layers) {
     if (summary.layer == layer) {
@@ -124,8 +173,8 @@ void DesignGeometryOverview::markOccupancy(std::array<uint64_t, 4>& occupancy, R
   // coverage thin when it spans many cells; otherwise one long wire fills a
   // solid rectangle and quickly destroys the thumbnail's spatial signal.
   if (thin && (last_column - first_column > 2u || last_row - first_row > 2u)) {
-    const auto center_column = column((clipped.ll_x + clipped.ur_x) / 2);
-    const auto center_row = row((clipped.ll_y + clipped.ur_y) / 2);
+    const auto center_column = column((int64_t{clipped.ll_x} + clipped.ur_x) / 2);
+    const auto center_row = row((int64_t{clipped.ll_y} + clipped.ur_y) / 2);
     if (last_column - first_column >= last_row - first_row) {
       for (uint32_t x = first_column; x <= last_column; ++x) {
         const auto bit = center_row * 16u + x;
@@ -152,47 +201,233 @@ void DesignGeometryOverview::markOccupancy(Tile& tile, Rect shape_bounds, bool t
   markOccupancy(tile.occupancy, tile.bounds, shape_bounds, thin);
 }
 
-void DesignGeometryOverview::applyChange(Rect old_bounds, std::optional<Rect> new_bounds,
-                                         uint64_t previous_epoch) const
+void DesignGeometryOverview::eraseTile(TileKey key) const
 {
+  const auto entry = _tiles.find(key);
+  for (const auto layer : entry->second.layers)
+    eraseLayerTile(key, layer);
+  _lru.erase(entry->second.lru);
+  _tiles.erase(entry);
+}
+
+void DesignGeometryOverview::eraseLayerTile(TileKey key, uint64_t layer) const
+{
+  const auto group = _layer_tiles.find({key.level, layer});
+  if (group == _layer_tiles.end())
+    return;
+  group->second.erase(key);
+  if (group->second.empty())
+    _layer_tiles.erase(group);
+}
+
+void DesignGeometryOverview::cacheTile(Tile tile) const
+{
+  constexpr std::size_t kTileCapacity = 4096;
+  const auto key = tile.key;
+  if (_tiles.contains(key))
+    eraseTile(key);
+  if (_tiles.size() == kTileCapacity)
+    eraseTile(_lru.back());
+  _lru.push_front(key);
+  auto& entry = _tiles[key];
+  entry.lru = _lru.begin();
+  entry.layers.reserve(tile.layers.size());
+  for (const auto& layer : tile.layers) {
+    _layer_tiles[{key.level, layer.layer}].emplace(key, layer);
+    entry.layers.push_back(layer.layer);
+  }
+  tile.layers = {};
+  entry.tile = std::move(tile);
+}
+
+DesignGeometryOverview::Tile DesignGeometryOverview::cachedTile(const CachedTile& entry) const
+{
+  auto tile = entry.tile;
+  tile.layers.reserve(entry.layers.size());
+  for (const auto layer : entry.layers)
+    tile.layers.push_back(_layer_tiles.at({tile.key.level, layer}).at(tile.key));
+  return tile;
+}
+
+void DesignGeometryOverview::applyChange(Rect old_bounds, std::optional<Rect> new_bounds, uint64_t previous_epoch,
+                                         std::optional<uint64_t> layer) const
+{
+  std::lock_guard lock(_mutex);
   if (_cached_epoch != previous_epoch) return;
   _cached_epoch = _design.geometryStorage().geometryEpoch();
-  for (auto iterator = _tiles.begin(); iterator != _tiles.end();) {
-    if (iterator->second.bounds.intersects(old_bounds)
-        || (new_bounds && iterator->second.bounds.intersects(*new_bounds))) {
-      iterator = _tiles.erase(iterator);
-    } else {
-      iterator->second.geometry_epoch = _cached_epoch;
-      ++iterator;
+  for (auto it = _tiles.begin(); it != _tiles.end();) {
+    auto& entry = it->second;
+    const auto& tile = entry.tile;
+    const bool intersects = tile.bounds.intersects(old_bounds) || (new_bounds && tile.bounds.intersects(*new_bounds));
+    if (intersects && !layer) {
+      eraseTile((it++)->first);
+      continue;
     }
+    if (intersects) {
+      eraseLayerTile(it->first, *layer);
+      std::erase(entry.layers, *layer);
+      entry.dirty = true;
+    }
+    entry.tile.geometry_epoch = _cached_epoch;
+    ++it;
   }
+  std::erase_if(_large_shapes, [&](const auto& group) { return !layer || group.first.second == *layer; });
+}
+
+uint64_t DesignGeometryOverview::cachedEpoch() const noexcept
+{
+  std::lock_guard lock(_mutex);
+  return _cached_epoch;
+}
+
+std::size_t DesignGeometryOverview::cachedTileCount() const noexcept
+{
+  std::lock_guard lock(_mutex);
+  return std::count_if(_tiles.begin(), _tiles.end(), [](const auto& entry) { return !entry.second.dirty; });
 }
 
 bool DesignGeometryOverview::seed(std::span<const Tile> tiles, uint64_t epoch) const
 {
-  if (epoch == 0 || epoch != _design.geometryStorage().geometryEpoch()) return false;
-  if (tiles.empty()) {
-    // An empty sidecar is still a valid snapshot of the current epoch. Do not
-    // disturb a cache that may already contain incrementally maintained tiles.
-    if (_cached_epoch == 0) _cached_epoch = epoch;
-    return _cached_epoch == epoch;
-  }
+  std::lock_guard lock(_mutex);
+  return seedTiles(tiles, epoch);
+}
+
+bool DesignGeometryOverview::seedTiles(std::span<const Tile> tiles, uint64_t epoch) const
+{
+  if (epoch == 0 || epoch != _design.geometryStorage().geometryEpoch())
+    return false;
   for (const auto& value : tiles) {
-    if (value.geometry_epoch != epoch || value.key.level > 63u) return false;
-    if (value.bounds != tileBounds(value.key)) return false;
+    if (value.geometry_epoch != epoch || value.key.level > 63u || value.bounds != tileBoundsUnlocked(value.key)) {
+      return false;
+    }
   }
-  if (_cached_epoch != 0 && _cached_epoch != epoch) {
-    _tiles.clear();
-  }
-  _cached_epoch = epoch;
-  if (_tiles.size() + tiles.size() > 4096u) _tiles.clear();
-  for (const auto& value : tiles) _tiles.insert_or_assign(value.key, value);
+  ensureEpoch();
+  for (const auto& value : tiles)
+    cacheTile(value);
   return true;
+}
+
+bool DesignGeometryOverview::seed(std::span<const TilePod> tiles, uint64_t epoch) const
+{
+  std::vector<Tile> decoded;
+  std::unordered_map<TileKey, std::size_t, TileKeyHash> positions;
+  std::map<GroupKey, std::vector<LargeShapeSummary>> large;
+  for (const auto& row : tiles) {
+    if (row.geometry_epoch != epoch || row.key.level > 63u)
+      return false;
+    if (row.kind == RecordKind::kAggregate) {
+      if (!positions.emplace(row.key, decoded.size()).second)
+        return false;
+      decoded.push_back(Tile{.key = row.key,
+                             .bounds = row.bounds,
+                             .occupied = row.occupied,
+                             .shape_count = row.shape_count,
+                             .covered_area = row.covered_area,
+                             .occupancy = row.occupancy,
+                             .geometry_epoch = row.geometry_epoch});
+    }
+  }
+  for (const auto& row : tiles) {
+    if (row.kind == RecordKind::kAggregate)
+      continue;
+    if (row.kind == RecordKind::kLargeShape) {
+      if (!row.shape || !row.occupied.isValid())
+        return false;
+      large[{row.key.level, row.layer}].push_back({row.shape, row.occupied, row.shape_kind});
+      continue;
+    }
+    if (row.kind != RecordKind::kLayer)
+      return false;
+    const auto found = positions.find(row.key);
+    if (found == positions.end())
+      return false;
+    auto& tile = decoded[found->second];
+    if (tile.bounds != row.bounds || row.shape_count == 0 || !row.occupied.intersects(tile.bounds)
+        || std::any_of(tile.layers.begin(), tile.layers.end(), [&](const LayerSummary& summary) { return summary.layer == row.layer; }))
+      return false;
+    tile.layers.push_back({row.layer, row.shape_count, row.occupied, row.occupancy});
+  }
+  std::lock_guard lock(_mutex);
+  if (!seedTiles(decoded, epoch))
+    return false;
+  for (auto& [group, values] : large)
+    _large_shapes.insert_or_assign(group, std::move(values));
+  return true;
+}
+
+std::vector<DesignGeometryOverview::TilePod> DesignGeometryOverview::exportTiles() const
+{
+  static_assert(std::is_trivially_copyable_v<TilePod> && std::is_standard_layout_v<TilePod>);
+  std::lock_guard lock(_mutex);
+  ensureEpoch();
+  std::vector<TilePod> rows;
+  rows.reserve(_tiles.size());
+  for (const auto& [key, entry] : _tiles) {
+    if (entry.dirty)
+      continue;
+    const auto& tile = entry.tile;
+    rows.push_back({.key = key,
+                    .bounds = tile.bounds,
+                    .occupied = tile.occupied,
+                    .covered_area = tile.covered_area,
+                    .geometry_epoch = _cached_epoch,
+                    .shape_count = tile.shape_count,
+                    .occupancy = tile.occupancy});
+  }
+  for (const auto& [group, tiles] : _layer_tiles) {
+    for (const auto& [key, layer] : tiles) {
+      const auto& entry = _tiles.at(key);
+      if (entry.dirty)
+        continue;
+      rows.push_back({.key = key,
+                      .bounds = entry.tile.bounds,
+                      .occupied = layer.bounds,
+                      .layer = layer.layer,
+                      .geometry_epoch = _cached_epoch,
+                      .shape_count = layer.shape_count,
+                      .kind = RecordKind::kLayer,
+                      .occupancy = layer.occupancy});
+    }
+  }
+  for (const auto& [group, shapes] : _large_shapes) {
+    for (const auto& shape : shapes) {
+      rows.push_back({.key = {.level = group.first},
+                      .occupied = shape.bounds,
+                      .layer = group.second,
+                      .geometry_epoch = _cached_epoch,
+                      .kind = RecordKind::kLargeShape,
+                      .shape = shape.id,
+                      .shape_kind = shape.kind});
+    }
+  }
+  std::sort(rows.begin(), rows.end(), [](const TilePod& a, const TilePod& b) {
+    return std::tuple{a.kind, a.key.level, a.layer, a.key.y, a.key.x, a.shape.packed()}
+           < std::tuple{b.kind, b.key.level, b.layer, b.key.y, b.key.x, b.shape.packed()};
+  });
+  return rows;
+}
+
+std::vector<DesignGeometryOverview::LargeShapeSummary> DesignGeometryOverview::largeShapes(uint8_t level, uint64_t layer) const
+{
+  std::lock_guard lock(_mutex);
+  ensureEpoch();
+  const auto key = GroupKey{level, layer};
+  if (const auto found = _large_shapes.find(key); found != _large_shapes.end())
+    return found->second;
+
+  std::vector<LargeShapeSummary> result;
+  _design.geometryIndex().forEachLayerRecord(layer, [&](const GeometrySpatialRecord& record) {
+    if (record.bounds.isValid() && isLarge(record.bounds, level)) {
+      result.push_back({record.id, record.bounds, record.kind});
+    }
+  });
+  std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.id.packed() < b.id.packed(); });
+  return _large_shapes.emplace(key, std::move(result)).first->second;
 }
 
 DesignGeometryOverview::Tile DesignGeometryOverview::buildTile(TileKey key) const
 {
-  Tile result{.key = key, .bounds = tileBounds(key), .geometry_epoch = _cached_epoch};
+  Tile result{.key = key, .bounds = tileBoundsUnlocked(key), .geometry_epoch = _cached_epoch};
   // The spatial index already stores the exact BBox used for every entry.
   // Consume those records directly for a summary tile; resolving every typed
   // Shape and recomputing bounds here made a broad zoom rebuild walk hundreds
@@ -202,7 +437,7 @@ DesignGeometryOverview::Tile DesignGeometryOverview::buildTile(TileKey key) cons
   result.layers.reserve(4);
   bool has_occupied_bounds = false;
   const auto append = [&](uint64_t layer, Rect shape_bounds, bool thin, bool& source_counted) {
-    if (!shape_bounds.isValid() || !shape_bounds.intersects(result.bounds)) {
+    if (!shape_bounds.isValid() || !shape_bounds.intersects(result.bounds) || isLarge(shape_bounds, key.level)) {
       return;
     }
     const auto clipped = Rect{std::max(shape_bounds.ll_x, result.bounds.ll_x),
@@ -213,7 +448,8 @@ DesignGeometryOverview::Tile DesignGeometryOverview::buildTile(TileKey key) cons
       ++result.shape_count;
       source_counted = true;
     }
-    result.covered_area += static_cast<uint64_t>(std::max<int64_t>(0, clipped.area()));
+    const auto area = static_cast<uint64_t>(clipped.width()) * static_cast<uint64_t>(clipped.height());
+    result.covered_area += std::min(area, UINT64_MAX - result.covered_area);
     result.occupied = has_occupied_bounds ? result.occupied.united(clipped) : clipped;
     has_occupied_bounds = true;
     addLayer(result, layer, clipped);
@@ -229,24 +465,24 @@ DesignGeometryOverview::Tile DesignGeometryOverview::buildTile(TileKey key) cons
     }
   };
 
-  bool via_source_counted = false;
-  const DesignGeometryStorage::ViaLayerBoundsVisitor append_via =
-      [&append, &via_source_counted](TechLayerId layer, Rect bounds) {
-        append(layer.packed(), bounds, false, via_source_counted);
-      };
   for (const auto& record : records) {
-    if (!record.bounds.isValid()) {
+    if (!record.bounds.isValid())
       continue;
-    }
     const bool via = record.kind == GeometryShapeKind::kVia || record.kind == GeometryShapeKind::kNetVia
                      || record.kind == GeometryShapeKind::kPinVia;
     if (via) {
-      // Indexed VIA records retain their broad union BBox for candidate
-      // lookup only. Overview aggregation resolves the placed physical
-      // bottom/cut/top pieces, so an unlayered record never paints all VIA
-      // metal into its route-entry layer.
-      via_source_counted = false;
-      static_cast<void>(geometry.forEachViaLayerBounds(record.id, append_via));
+      const auto envelopes = isLarge(record.bounds, key.level) ? geometry.viaLayerEnvelopes(record.id) : std::map<uint64_t, Rect>{};
+      if (!envelopes.empty()
+          && std::all_of(envelopes.begin(), envelopes.end(), [&](const auto& layer) { return isLarge(layer.second, key.level); })) {
+        continue;
+      }
+      bool source_counted = false;
+      static_cast<void>(geometry.forEachViaLayerBounds(record.id, [&](TechLayerId layer, Rect bounds) {
+        const auto envelope = envelopes.find(layer.packed());
+        if (envelope != envelopes.end() && isLarge(envelope->second, key.level))
+          return;
+        append(layer.packed(), bounds, false, source_counted);
+      }));
       continue;
     }
     bool source_counted = false;
@@ -258,42 +494,65 @@ DesignGeometryOverview::Tile DesignGeometryOverview::buildTile(TileKey key) cons
 
 DesignGeometryOverview::Tile DesignGeometryOverview::tile(TileKey key) const
 {
+  std::lock_guard lock(_mutex);
   ensureEpoch();
-  if (const auto iterator = _tiles.find(key); iterator != _tiles.end()
-      && iterator->second.geometry_epoch == _cached_epoch) {
-    return iterator->second;
+  return getTile(key);
+}
+
+DesignGeometryOverview::Tile DesignGeometryOverview::getTile(TileKey key) const
+{
+  if (const auto found = _tiles.find(key); found != _tiles.end() && !found->second.dirty) {
+    _lru.splice(_lru.begin(), _lru, found->second.lru);
+    return cachedTile(found->second);
   }
-  // Keep this derived cache bounded during long pan sessions.
-  if (_tiles.size() >= 4096) _tiles.clear();
-  auto [iterator, inserted] = _tiles.insert_or_assign(key, buildTile(key));
-  static_cast<void>(inserted);
-  return iterator->second;
+  auto result = buildTile(key);
+  cacheTile(result);
+  return result;
+}
+
+std::optional<DesignGeometryOverview::LayerSummary> DesignGeometryOverview::layerTile(TileKey key, uint64_t layer) const
+{
+  std::lock_guard lock(_mutex);
+  ensureEpoch();
+  if (const auto group = _layer_tiles.find({key.level, layer}); group != _layer_tiles.end()) {
+    if (const auto found = group->second.find(key); found != group->second.end()) {
+      _lru.splice(_lru.begin(), _lru, _tiles.at(key).lru);
+      return found->second;
+    }
+  }
+  const auto tile = getTile(key);
+  const auto found
+      = std::find_if(tile.layers.begin(), tile.layers.end(), [layer](const LayerSummary& summary) { return summary.layer == layer; });
+  return found == tile.layers.end() ? std::nullopt : std::optional<LayerSummary>{*found};
 }
 
 std::vector<DesignGeometryOverview::Tile> DesignGeometryOverview::tiles(Rect viewport, uint8_t level) const
 {
   if (!viewport.isValid()) return {};
+  std::lock_guard lock(_mutex);
   ensureEpoch();
-  const auto size = tileSize(level);
+  const auto size = tileSizeUnlocked(level);
   const auto first_x = floorDivide(viewport.ll_x, size);
   const auto last_x = floorDivide(viewport.ur_x, size);
   const auto first_y = floorDivide(viewport.ll_y, size);
   const auto last_y = floorDivide(viewport.ur_y, size);
   const auto count_x = static_cast<uint64_t>(last_x - first_x + 1);
   const auto count_y = static_cast<uint64_t>(last_y - first_y + 1);
+  if (count_x > 1'000'000ULL / count_y) {
+    throw std::invalid_argument("geometry overview viewport contains too many tiles");
+  }
   const auto count = count_x * count_y;
-  if (count > 1'000'000ULL) throw std::invalid_argument("geometry overview viewport contains too many tiles");
   std::vector<Tile> result;
   result.reserve(static_cast<std::size_t>(count));
   for (auto y = first_y; y <= last_y; ++y) {
-    for (auto x = first_x; x <= last_x; ++x) result.push_back(tile(TileKey{level, x, y}));
+    for (auto x = first_x; x <= last_x; ++x)
+      result.push_back(getTile(TileKey{level, x, y}));
   }
   return result;
 }
 
 std::vector<DesignGeometryOverview::ShapeId> DesignGeometryOverview::exactShapes(Rect viewport) const
 {
-  ensureEpoch();
   return _design.geometryIndex().query(viewport);
 }
 

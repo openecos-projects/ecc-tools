@@ -519,7 +519,7 @@ Rect DesignRoutingStorage::viaPlacementBounds(TechViaMasterId tech_via, DesignVi
                                    .via = {.tech_via = tech_via, .design_via = design_via, .orientation = orientation}});
 }
 
-bool DesignRoutingStorage::forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor) const
+bool DesignRoutingStorage::forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor, bool array_envelope) const
 {
   if (!visitor || (id.isCompactWire() ? !contains(id) : !_geometry_registry.contains(id))) return false;
   const auto kind = id.isCompactWire() ? GeometryShapeKind::kVia : _geometry_registry.shape(id).kind;
@@ -548,17 +548,23 @@ bool DesignRoutingStorage::forEachViaLayerBounds(ShapeHandle id, const ViaLayerB
       if (route_via->via.rows == 0u || route_via->via.columns == 0u) {
         return false;
       }
+      const auto visit_at = [&](uint32_t row, uint32_t column) {
+        const auto origin
+            = checkedPoint(static_cast<int64_t>(route_via->origin.position.x) + static_cast<int64_t>(column) * route_via->via.step_x,
+                           static_cast<int64_t>(route_via->origin.position.y) + static_cast<int64_t>(row) * route_via->via.step_y);
+        return visit_definition(route_via->via.tech_via, route_via->via.design_via, origin, route_via->via.orientation, visitor);
+      };
+      if (array_envelope) {
+        // Unioning the two extreme placements covers every translated
+        // occurrence, regardless of the signs of the array steps.
+        const auto first = visit_at(0, 0);
+        const auto last = visit_at(route_via->via.rows - 1, route_via->via.columns - 1);
+        return first || last;
+      }
       bool emitted = false;
       for (uint32_t row = 0; row < route_via->via.rows; ++row) {
         for (uint32_t column = 0; column < route_via->via.columns; ++column) {
-          const auto origin = checkedPoint(
-              static_cast<int64_t>(route_via->origin.position.x)
-                  + static_cast<int64_t>(column) * route_via->via.step_x,
-              static_cast<int64_t>(route_via->origin.position.y)
-                  + static_cast<int64_t>(row) * route_via->via.step_y);
-          emitted = visit_definition(route_via->via.tech_via, route_via->via.design_via, origin,
-                                     route_via->via.orientation, visitor)
-                    || emitted;
+          emitted = visit_at(row, column) || emitted;
         }
       }
       return emitted;

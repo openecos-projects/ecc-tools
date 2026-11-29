@@ -114,7 +114,7 @@ class DesignRoutingStorage
   // Expand one placed VIA shape into physical per-layer primitive bounds.
   // Returns false for non-VIA geometry or when a technology VIA's separate
   // canonical geometry registry was not bound by the owning DesignStore.
-  [[nodiscard]] bool forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor) const;
+  [[nodiscard]] bool forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor, bool array_envelope = false) const;
   // Technology geometry is owned by TechStore, not copied into DesignStore.
   // Rebinding invalidates derived Design geometry views once through the
   // common epoch; the caller retains lifetime ownership of the registry.

@@ -34,15 +34,26 @@ DesignStore::DesignStore(const TechRegistry& tech_registry, const LibraryRegistr
       _geometry(_routing),
       _geometry_index(*this),
       _geometry_overview(*this),
+      _instance_index(*this),
       _guides(_registry, _tech_registry),
       _pin_access(_registry, _tech_registry, _library_registry, _netlist, _root),
       _constraints(_registry, _tech_registry),
       _fills(_registry, _tech_registry)
 {
+  _registry.bindInstanceIndex(_instance_index);
+}
+
+void DesignRegistry::markInstanceChanged(DesignInstanceId id) noexcept
+{
+  ++_instances_epoch;
+  if (_instance_index)
+    _instance_index->markChanged(id);
 }
 
 void DesignStore::resetForBinaryLoad()
 {
+  const auto write = writeGuard();
+  _registry.markInstanceChanged({});
   _routing.clearGeometry();
   _registry.registry() = DesignRegistry::registry_type{};
   _netlist.validateRestoredInstancePins();
@@ -58,6 +69,8 @@ void DesignStore::resetForBinaryLoad()
 
 void DesignStore::bindBinaryLoadedRoot()
 {
+  const auto write = writeGuard();
+  _registry.markInstanceChanged({});
   auto view = _registry.registry().view<DesignRoot>();
   auto current = view.begin();
   if (current == view.end()) {

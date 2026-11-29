@@ -71,12 +71,6 @@ template <typename Id>
   return std::clamp(requested == 0u ? std::size_t{256} : requested, std::size_t{1}, DesignModelAdapter::kMaxPageSize);
 }
 
-[[nodiscard]] bool placed(DesignPlacementStatus status) noexcept
-{
-  return status == DesignPlacementStatus::kPlaced || status == DesignPlacementStatus::kFixed
-         || status == DesignPlacementStatus::kCover;
-}
-
 [[nodiscard]] std::optional<int32_t> checkedCoordinate(int64_t value) noexcept
 {
   if (value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max()) {
@@ -85,84 +79,12 @@ template <typename Id>
   return static_cast<int32_t>(value);
 }
 
-[[nodiscard]] std::optional<Point> placeMasterPoint(Point point, const DesignInstance& instance,
-                                                     const LibraryCellMaster& master) noexcept
-{
-  const int64_t x = point.x;
-  const int64_t y = point.y;
-  const int64_t width = master.width;
-  const int64_t height = master.height;
-  int64_t transformed_x = 0;
-  int64_t transformed_y = 0;
-  switch (instance.orientation) {
-    case DesignOrientation::kN:
-      transformed_x = x;
-      transformed_y = y;
-      break;
-    case DesignOrientation::kW:
-      transformed_x = -y + height;
-      transformed_y = x;
-      break;
-    case DesignOrientation::kS:
-      transformed_x = -x + width;
-      transformed_y = -y + height;
-      break;
-    case DesignOrientation::kE:
-      transformed_x = y;
-      transformed_y = -x + width;
-      break;
-    case DesignOrientation::kFN:
-      transformed_x = -x + width;
-      transformed_y = y;
-      break;
-    case DesignOrientation::kFS:
-      transformed_x = x;
-      transformed_y = -y + height;
-      break;
-    case DesignOrientation::kFW:
-      transformed_x = y;
-      transformed_y = x;
-      break;
-    case DesignOrientation::kFE:
-      transformed_x = -y + height;
-      transformed_y = -x + width;
-      break;
-    default: return std::nullopt;
-  }
-  const auto final_x = checkedCoordinate(transformed_x + instance.origin.x);
-  const auto final_y = checkedCoordinate(transformed_y + instance.origin.y);
-  if (!final_x || !final_y) return std::nullopt;
-  return Point{.x = *final_x, .y = *final_y};
-}
-
 [[nodiscard]] std::optional<Rect> masterEnvelope(const LibraryCellMaster& master) noexcept
 {
   const auto width = checkedCoordinate(master.width);
   const auto height = checkedCoordinate(master.height);
   if (!width || !height) return std::nullopt;
   return Rect{.ll_x = 0, .ll_y = 0, .ur_x = *width, .ur_y = *height};
-}
-
-[[nodiscard]] std::optional<Rect> instanceEnvelope(const ModelContext& context, const DesignInstance& instance)
-{
-  if (!placed(instance.placement_status)) return std::nullopt;
-  const auto* master = context.library_registry.try_get<const LibraryCellMaster>(instance.master.entity());
-  if (master == nullptr) return std::nullopt;
-  const auto master_bounds = masterEnvelope(*master);
-  if (!master_bounds) return std::nullopt;
-
-  const std::array<Point, 4> local{{{master_bounds->ll_x, master_bounds->ll_y},
-                                    {master_bounds->ur_x, master_bounds->ll_y},
-                                    {master_bounds->ll_x, master_bounds->ur_y},
-                                    {master_bounds->ur_x, master_bounds->ur_y}}};
-  std::optional<Rect> result;
-  for (const auto point : local) {
-    const auto transformed = placeMasterPoint(point, instance, *master);
-    if (!transformed) return std::nullopt;
-    const Rect singleton{.ll_x = transformed->x, .ll_y = transformed->y, .ur_x = transformed->x, .ur_y = transformed->y};
-    result = result ? result->united(singleton) : singleton;
-  }
-  return result;
 }
 
 template <typename IdRange>
@@ -218,7 +140,7 @@ template <typename IdRange>
       .object = ref(kInstance, packed(id)),
       .name = instance.name,
       .master = ref(kMaster, packed(instance.master)),
-      .bounds = instanceEnvelope(context, instance),
+      .bounds = placedInstanceBounds(context.design.libraryRegistry(), instance),
       .status = static_cast<uint8_t>(instance.placement_status),
       .orientation = static_cast<uint8_t>(instance.orientation),
       .has_origin = true,
@@ -1000,84 +922,21 @@ std::vector<ModelTrackGridRecord> DesignModelAdapter::trackGrids(std::optional<u
 ModelEntityPage DesignModelAdapter::listPlacedInstances(Rect viewport, uint64_t offset, std::size_t limit) const
 {
   if (_context == nullptr) return {};
-  const auto context = std::optional<ModelContext>{contextFor(*_context)};
+  const auto context = contextFor(*_context);
+  const auto ids = context.design.instanceIndex().queryInstances(viewport);
   ModelEntityPage result;
-  const auto maximum = pageSize(limit);
-  const auto requested_offset = offset;
-
-  // DesignInstance::region_bounds are canonical geometry entries owned by the
-  // same registry as route/pin shapes.  Reuse that already-maintained R-tree
-  // instead of scanning every placed instance for every viewport refresh.
-  // The index is derived and rebuilt lazily, just like route queries; no
-  // second component geometry store is introduced here.
-  GeometryQueryFilter filter;
-  filter.owner_domain = GeometryOwnerDomain::kDesignInstance;
-  filter.kind_mask = uint32_t{1} << static_cast<uint32_t>(GeometryShapeKind::kRectangle);
-  const auto& geometry = context->design.geometryStorage();
-  // A legacy binary can contain instances without the derived region_bounds
-  // relation. Detect that once per call before choosing the indexed path; an
-  // empty viewport must still remain a cheap indexed query for modern DBs.
-  bool has_instance_bounds = false;
-  const auto instance_view = context->design_registry.view<const DesignInstance>();
-  for (const auto entity : instance_view) {
-    if (!instance_view.get<const DesignInstance>(entity).region_bounds.empty()) {
-      has_instance_bounds = true;
-      break;
-    }
-  }
-  if (has_instance_bounds) {
-    const auto instance_shapes = context->design.geometryIndex().query(viewport, filter);
-    // The index returns one row per region-bound shape, while this API is
-    // occurrence-based. Deduplicate before pagination so a multi-rectangle
-    // instance cannot consume page slots or make the GUI show a different
-    // component after a viewport change.
-    std::vector<uint64_t> instance_ids;
-    instance_ids.reserve(instance_shapes.size());
-    std::unordered_set<uint64_t> seen_instances;
-    seen_instances.reserve(instance_shapes.size());
-    for (const auto shape_id : instance_shapes) {
-      const auto owner = geometry.owner(shape_id);
-      if (owner.domain != GeometryOwnerDomain::kDesignInstance) continue;
-      const auto id = DesignInstanceId{designEntity(owner.value)};
-      const auto& instance = context->design.netlistStorage().instance(id);
-      if (!placed(instance.placement_status)) continue;
-      const auto packed_id = packed(id);
-      if (seen_instances.insert(packed_id).second) instance_ids.push_back(packed_id);
-    }
-    std::sort(instance_ids.begin(), instance_ids.end());
-    for (const auto packed_id : instance_ids) {
-      const auto id = DesignInstanceId{designEntity(packed_id)};
-      if (offset != 0) {
-        --offset;
-        continue;
-      }
-      if (result.records.size() == maximum) {
-        result.has_more = true;
-        break;
-      }
-      result.records.push_back(modelInstance(*context, id, false));
-    }
-    result.next_offset = requested_offset + result.records.size();
+  result.next_offset = offset;
+  if (offset >= ids.size())
     return result;
-  }
 
-  // Older/partial databases may not persist instance region bounds. Preserve
-  // the previous behavior for that case instead of making components vanish.
-  uint64_t ordinal = 0;
-  const auto view = context->design_registry.view<const DesignInstance>();
-  for (const auto entity : view) {
-    const auto id = DesignInstanceId{entity};
-    const auto& instance = view.get<const DesignInstance>(entity);
-    const auto bounds = instanceEnvelope(*context, instance);
-    if (!bounds || !bounds->intersects(viewport)) continue;
-    if (ordinal++ < offset) continue;
-    if (result.records.size() == maximum) {
-      result.has_more = true;
-      break;
-    }
-    result.records.push_back(modelInstance(*context, id, false));
+  const auto first = static_cast<std::size_t>(offset);
+  const auto count = std::min(pageSize(limit), ids.size() - first);
+  result.records.reserve(count);
+  for (auto i = first; i < first + count; ++i) {
+    result.records.push_back(modelInstance(context, ids[i], false));
   }
-  result.next_offset = offset + result.records.size();
+  result.next_offset += count;
+  result.has_more = first + count < ids.size();
   return result;
 }
 

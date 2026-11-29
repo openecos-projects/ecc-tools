@@ -7,29 +7,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
-#include <unordered_map>
+#include <shared_mutex>
 #include <utility>
 #include <vector>
 
-#include <boost/geometry.hpp>
-#include <boost/geometry/geometries/box.hpp>
-#include <boost/geometry/geometries/point_xy.hpp>
-#include <boost/geometry/index/rtree.hpp>
-
 #include "common/GeometryTypes.h"
 #include "design/common/DesignTypes.h"
-#include "geometry/GeometryEntity.h"
+#include "design/geometry/SpatialQuery.h"
+#include "geometry/ShapeHandle.h"
 
 namespace eccdb {
 
 class DesignStore;
 
 // Optional filters for viewport references. UINT64_MAX means "not set" for
-// numeric identifiers; kNone means no owner-domain restriction. The filter
-// is evaluated against compact side metadata after the single global R-tree
-// produces spatial candidates, so adding a layer filter does not duplicate
-// the index for every technology layer.
+// numeric identifiers; kNone means no owner-domain restriction.
 struct GeometryQueryFilter
 {
   static constexpr uint64_t kUnspecified = UINT64_MAX;
@@ -57,10 +51,7 @@ struct GeometryQueryFilter
   }
 };
 
-// Lightweight records for derived overview construction.  The R-tree already
-// owns the exact BBox used for a shape, so callers that only need spatial
-// summaries should consume this record instead of resolving each typed payload
-// and recomputing its bounds.
+// Geometry records keep exact DBU bounds available without touching the payload.
 struct GeometrySpatialRecord
 {
   ShapeHandle id;
@@ -69,24 +60,21 @@ struct GeometrySpatialRecord
   uint64_t layer = GeometryQueryFilter::kUnspecified;
 };
 
-// Rebuildable spatial view over the canonical GeometryRegistry. The R-tree
-// owns only Shape IDs, cached bounding boxes, and the Net/Wire relation needed
-// for filtering. Geometry payloads remain in the registry.
-//
-// Edits increment the routing geometry epoch. The next query rebuilds this
-// derived index, matching KLayout's derived-and-lazy spatial-index model.
 class DesignGeometrySpatialIndex
 {
  public:
   using ShapeId = ShapeHandle;
   using ShapePredicate = std::function<bool(ShapeId)>;
 
-  explicit DesignGeometrySpatialIndex(const DesignStore& design) noexcept : _design(design) {}
+  explicit DesignGeometrySpatialIndex(const DesignStore& design) noexcept;
+  ~DesignGeometrySpatialIndex();
 
   DesignGeometrySpatialIndex(const DesignGeometrySpatialIndex&) = delete;
   DesignGeometrySpatialIndex& operator=(const DesignGeometrySpatialIndex&) = delete;
 
   void invalidate() noexcept;
+  // Prepare contiguous records and the layer directory. Trees remain cold.
+  void prepare() const;
   void rebuild() const;
   // A known single-Shape edit can maintain a warm index. Unknown external
   // edits still invalidate by epoch and use the normal full rebuild path.
@@ -95,10 +83,15 @@ class DesignGeometrySpatialIndex
   // deletion callers release that bookkeeping after applying their edit.
   void forgetRemovedSlot(ShapeId id) const noexcept;
 
-  [[nodiscard]] bool isBuilt() const noexcept { return _built; }
-  [[nodiscard]] uint64_t indexedEpoch() const noexcept { return _indexed_epoch; }
-  [[nodiscard]] std::size_t indexedShapeCount() const noexcept { return _tree.size(); }
-  [[nodiscard]] std::size_t pendingRestoreSlotCount() const noexcept { return _removed_slots.size(); }
+  [[nodiscard]] bool isBuilt() const;
+  [[nodiscard]] uint64_t indexedEpoch() const;
+  [[nodiscard]] std::size_t indexedShapeCount() const;
+  [[nodiscard]] std::size_t pendingRestoreSlotCount() const;
+  [[nodiscard]] std::size_t builtLayerCount() const;
+  [[nodiscard]] std::optional<Rect> bounds(ShapeId id) const;
+  [[nodiscard]] std::vector<ShapeId> queryLayerSample(uint64_t layer, Rect box, std::size_t max_candidates) const;
+  [[nodiscard]] SpatialQueryPrefix<ShapeId> queryLayerPrefix(uint64_t layer, Rect box, std::size_t max_candidates,
+                                                             const std::atomic<bool>* cancel = nullptr) const;
 
   [[nodiscard]] std::vector<ShapeId> query(Rect box) const;
   [[nodiscard]] std::vector<ShapeId> query(Rect box, const GeometryQueryFilter& filter) const;
@@ -111,52 +104,25 @@ class DesignGeometrySpatialIndex
   [[nodiscard]] bool any(Rect box, const GeometryQueryFilter& filter = {},
                          const ShapePredicate& predicate = {}) const;
   [[nodiscard]] std::vector<GeometrySpatialRecord> queryRecords(Rect box) const;
+  void forEachLayerRecord(uint64_t layer, const std::function<void(const GeometrySpatialRecord&)>& visitor) const;
   [[nodiscard]] std::vector<ShapeId> query(DesignNetId net, Rect box) const;
   [[nodiscard]] std::vector<ShapeId> query(DesignWireId wire, Rect box) const;
   [[nodiscard]] std::vector<ShapeId> query(GeometryOwner owner, Rect box) const;
 
  private:
-  using IndexPoint = boost::geometry::model::d2::point_xy<int32_t>;
-  using IndexBox = boost::geometry::model::box<IndexPoint>;
-
-  struct Entry
-  {
-    ShapeId id;
-    GeometryShapeKind kind = GeometryShapeKind::kInvalid;
-    uint64_t layer = GeometryQueryFilter::kUnspecified;
-    // The spatial box is owned by the R-tree value. Keeping another Rect in
-    // every side entry duplicated 32 bytes for every shape and made the cold
-    // index several GiB larger on test10. Query predicates use the exact
-    // same box that was inserted into the tree, so a second copy is not
-    // needed here.
-    DesignNetId net;
-    DesignWireId wire;
-    GeometryOwner owner;
-  };
-
-  // Keep only a compact entry index in the R-tree. The relation/filter
-  // metadata stays in one contiguous side array and is not duplicated in
-  // every tree value.
-  using RTreeValue = std::pair<IndexBox, uint32_t>;
-  using RTree = boost::geometry::index::rtree<RTreeValue, boost::geometry::index::quadratic<16>>;
-
+  struct Entry;
+  struct LayerSpatialSlot;
+  struct Directory;
   class CompiledFilter;
 
-  void ensureCurrent() const;
-  void rebuildImpl() const;
+  [[nodiscard]] std::shared_lock<std::shared_mutex> readDirectory() const;
   [[nodiscard]] Entry entryFor(ShapeId id) const;
-  [[nodiscard]] static IndexBox indexBox(Rect box) noexcept;
-  [[nodiscard]] static Rect rectFromIndexBox(const IndexBox& box) noexcept;
-  [[nodiscard]] std::vector<ShapeId> queryImpl(Rect box, const GeometryQueryFilter& filter) const;
+  template <class Visitor>
+  bool visit(Rect box, const GeometryQueryFilter& filter, Visitor&& visitor) const;
 
   const DesignStore& _design;
-  mutable bool _built = false;
-  mutable uint64_t _indexed_epoch = 0;
-  mutable std::vector<Entry> _entries;
-  // Session-deleted entries retain their side slot until undo or an explicit
-  // permanent-deletion release. Reusing it on undo avoids a full-index rebuild.
-  mutable std::unordered_map<uint64_t, uint32_t> _removed_slots;
-  mutable RTree _tree;
+  mutable std::shared_mutex _directory_mutex;
+  mutable std::unique_ptr<Directory> _directory;
 };
 
 }  // namespace eccdb

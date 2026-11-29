@@ -51,7 +51,7 @@ class LibraryStore
 
   // Binary import invokes this after restoring both library registries.
   // Normal reads intentionally remain unchecked.
-  void validateRestoredGeometry() const;
+  void validateRestoredGeometry();
 
  private:
   const TechRegistry& _tech_registry;

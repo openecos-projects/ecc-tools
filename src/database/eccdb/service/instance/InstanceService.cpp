@@ -94,6 +94,7 @@ void InstanceService::notifyAfter(DatabaseChangeDomain domains,
 
 DesignInstanceId InstanceService::create(DesignInstance instance, std::span<const Rect> region_bounds)
 {
+  const auto write = _context.writeGuard();
   const auto id = design().netlistStorage().createInstance(std::move(instance), region_bounds);
   // A newly placed master occurrence is observable geometry even if it has no
   // inline COMPONENT REGION rectangles.  The storage only advances its epoch
@@ -108,6 +109,7 @@ DesignInstanceId InstanceService::create(DesignInstance instance, std::span<cons
 
 bool InstanceService::destroy(DesignInstanceId instance)
 {
+  const auto write = _context.writeGuard();
   if (!design().netlistStorage().contains(instance)) {
     return false;
   }
@@ -171,6 +173,7 @@ void InstanceService::update(DesignInstanceId instance,
                              DesignInstance value,
                              std::span<const Rect> region_bounds)
 {
+  const auto write = _context.writeGuard();
   ensureInstance(instance);
   auto& netlist = design().netlistStorage();
   const auto& previous = netlist.instance(instance);
@@ -232,6 +235,7 @@ void InstanceService::place(DesignInstanceId instance,
                             DesignOrientation orientation,
                             DesignPlacementStatus placement_status)
 {
+  const auto write = _context.writeGuard();
   ensureInstance(instance);
   auto value = design().netlistStorage().instance(instance);
   value.origin = origin;
@@ -242,6 +246,7 @@ void InstanceService::place(DesignInstanceId instance,
 
 void InstanceService::move(DesignInstanceId instance, int32_t dx, int32_t dy)
 {
+  const auto write = _context.writeGuard();
   ensureInstance(instance);
   auto value = design().netlistStorage().instance(instance);
   const auto x = static_cast<int64_t>(value.origin.x) + dx;
@@ -256,6 +261,7 @@ void InstanceService::move(DesignInstanceId instance, int32_t dx, int32_t dy)
 
 void InstanceService::rename(DesignInstanceId instance, std::string name)
 {
+  const auto write = _context.writeGuard();
   ensureInstance(instance);
   auto& netlist = design().netlistStorage();
   const auto nets = connectedNets(instance);
@@ -271,6 +277,7 @@ void InstanceService::rename(DesignInstanceId instance, std::string name)
 
 void InstanceService::swapMasterCompatible(DesignInstanceId instance, LibraryCellMasterId master)
 {
+  const auto write = _context.writeGuard();
   ensureInstance(instance);
   if (design().netlistStorage().instance(instance).master == master) {
     return;

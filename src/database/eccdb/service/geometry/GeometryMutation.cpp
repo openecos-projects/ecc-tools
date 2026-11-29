@@ -47,6 +47,11 @@ GeometryMutation captureGeometryMutation(DesignStore& design, GeometryShapeId sh
       .previous_epoch = geometry.geometryEpoch(),
   };
 
+  if (metadata.kind != GeometryShapeKind::kVia && metadata.kind != GeometryShapeKind::kNetVia
+      && metadata.kind != GeometryShapeKind::kPinVia) {
+    result.layer = geometry.effectiveLayer(shape).packed();
+  }
+
   const auto owner = static_cast<DesignEntity>(metadata.owner.value);
   switch (metadata.owner.domain) {
     case GeometryOwnerDomain::kDesignWire:
@@ -87,7 +92,7 @@ void finishGeometryMutation(DesignStore& design, const GeometryMutation& mutatio
   const auto new_bounds = geometry.contains(mutation.shape)
                               ? std::optional<Rect>{geometry.boundsUncached(mutation.shape)}
                               : std::nullopt;
-  design.geometryOverview().applyChange(mutation.old_bounds, new_bounds, mutation.previous_epoch);
+  design.geometryOverview().applyChange(mutation.old_bounds, new_bounds, mutation.previous_epoch, mutation.layer);
   if (permanently_deleted) design.geometryIndex().forgetRemovedSlot(mutation.shape);
 }
 

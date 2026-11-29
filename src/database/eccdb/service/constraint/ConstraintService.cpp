@@ -110,6 +110,7 @@ void ConstraintService::notifyAfter(DatabaseChangeDomain domains,
 
 DesignRegionId ConstraintService::createRegion(DesignRegionInput region)
 {
+  const auto write = _context.writeGuard();
   auto& constraints = design().constraintStorage();
   const auto id = constraints.createRegion(std::move(region));
   notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry, {}, constraints.region(id).rectangles);
@@ -118,6 +119,7 @@ DesignRegionId ConstraintService::createRegion(DesignRegionInput region)
 
 void ConstraintService::updateRegion(DesignRegionId region, DesignRegionInput value)
 {
+  const auto write = _context.writeGuard();
   ensureRegion(region);
   auto& constraints = design().constraintStorage();
   constraints.updateRegion(region, std::move(value));
@@ -128,6 +130,7 @@ void ConstraintService::updateRegion(DesignRegionId region, DesignRegionInput va
 
 bool ConstraintService::deleteRegion(DesignRegionId region)
 {
+  const auto write = _context.writeGuard();
   auto& constraints = design().constraintStorage();
   if (!constraints.contains(region)) {
     return false;
@@ -181,6 +184,7 @@ bool ConstraintService::deleteRegion(DesignRegionId region)
 
 DesignGroupId ConstraintService::createGroup(DesignGroup group)
 {
+  const auto write = _context.writeGuard();
   const auto instances = group.instances;
   const auto id = design().constraintStorage().createGroup(std::move(group));
   notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kInstances, instances);
@@ -189,6 +193,7 @@ DesignGroupId ConstraintService::createGroup(DesignGroup group)
 
 void ConstraintService::updateGroup(DesignGroupId group, DesignGroup value)
 {
+  const auto write = _context.writeGuard();
   ensureGroup(group);
   const auto& before = design().constraintStorage().group(group);
   const auto instances = changedMembers(before, value);
@@ -198,6 +203,7 @@ void ConstraintService::updateGroup(DesignGroupId group, DesignGroup value)
 
 bool ConstraintService::deleteGroup(DesignGroupId group)
 {
+  const auto write = _context.writeGuard();
   auto& constraints = design().constraintStorage();
   if (!constraints.contains(group)) {
     return false;
@@ -214,6 +220,7 @@ bool ConstraintService::deleteGroup(DesignGroupId group)
 
 void ConstraintService::replaceGroupMembers(DesignGroupId group, std::span<const DesignInstanceId> members)
 {
+  const auto write = _context.writeGuard();
   ensureGroup(group);
   auto replacement = design().constraintStorage().group(group);
   replacement.instances.assign(members.begin(), members.end());
@@ -222,6 +229,7 @@ void ConstraintService::replaceGroupMembers(DesignGroupId group, std::span<const
 
 void ConstraintService::assignGroupRegion(DesignGroupId group, std::optional<DesignRegionId> region)
 {
+  const auto write = _context.writeGuard();
   ensureGroup(group);
   if (region.has_value()) {
     ensureRegion(*region);
@@ -242,6 +250,7 @@ void ConstraintService::assignGroupRegion(DesignGroupId group, std::optional<Des
 
 DesignBlockageId ConstraintService::createBlockage(DesignBlockageInput blockage)
 {
+  const auto write = _context.writeGuard();
   std::vector<DesignInstanceId> instances;
   if (blockage.component) {
     instances.push_back(blockage.component);
@@ -255,6 +264,7 @@ DesignBlockageId ConstraintService::createBlockage(DesignBlockageInput blockage)
 
 void ConstraintService::updateBlockage(DesignBlockageId blockage, DesignBlockageInput value)
 {
+  const auto write = _context.writeGuard();
   ensureBlockage(blockage);
   std::vector<DesignInstanceId> instances;
   auto& constraints = design().constraintStorage();
@@ -269,6 +279,7 @@ void ConstraintService::updateBlockage(DesignBlockageId blockage, DesignBlockage
 
 bool ConstraintService::deleteBlockage(DesignBlockageId blockage)
 {
+  const auto write = _context.writeGuard();
   auto& constraints = design().constraintStorage();
   if (!constraints.contains(blockage)) {
     return false;
@@ -293,6 +304,7 @@ bool ConstraintService::deleteBlockage(DesignBlockageId blockage)
 
 void ConstraintService::assignInstanceRegion(DesignInstanceId instance, std::optional<DesignRegionId> region)
 {
+  const auto write = _context.writeGuard();
   ensureInstance(instance);
   if (region.has_value()) {
     ensureRegion(*region);
@@ -321,6 +333,7 @@ void ConstraintService::assignInstanceRegion(DesignInstanceId instance, std::opt
 
 bool ConstraintService::clearInstanceRegion(DesignInstanceId instance)
 {
+  const auto write = _context.writeGuard();
   ensureInstance(instance);
   const auto& value = design().netlistStorage().instance(instance);
   if (!value.region && (value.flags & DesignInstanceFlag::kHasRegion) == 0u) {

@@ -168,6 +168,38 @@ std::optional<Rect> GeometryQueryService::designBounds() const
   return std::nullopt;
 }
 
+void GeometryQueryService::prepareLayerQueries() const
+{
+  _context->design().geometryIndex().prepare();
+}
+
+std::vector<ShapeHandle> GeometryQueryService::queryLayerSample(uint64_t layer, Rect box, std::size_t max_candidates) const
+{
+  return _context->design().geometryIndex().queryLayerSample(layer, box, max_candidates);
+}
+
+SpatialQueryPrefix<ShapeHandle> GeometryQueryService::queryLayerPrefix(uint64_t layer, Rect box, std::size_t max_candidates,
+                                                                       const std::atomic<bool>* cancel) const
+{
+  return _context->design().geometryIndex().queryLayerPrefix(layer, box, max_candidates, cancel);
+}
+
+std::optional<Rect> GeometryQueryService::shapeBounds(ShapeHandle id) const
+{
+  return _context->design().geometryIndex().bounds(id);
+}
+
+std::vector<DesignInstanceId> GeometryQueryService::queryInstances(Rect box) const
+{
+  return _context->design().instanceIndex().queryInstances(box);
+}
+
+SpatialQueryPrefix<DesignInstanceId> GeometryQueryService::queryInstancesPrefix(Rect box, std::size_t max_candidates,
+                                                                                const std::atomic<bool>* cancel) const
+{
+  return _context->design().instanceIndex().queryInstancesPrefix(box, max_candidates, cancel);
+}
+
 void GeometryQueryService::warmupIndex() const
 {
   if (!indexReady()) _context->design().geometryIndex().rebuild();
@@ -219,6 +251,17 @@ GeometryOverviewBatch GeometryQueryService::queryOverview(Rect box, uint8_t leve
     result.tiles.push_back(std::move(record));
   }
   return result;
+}
+
+std::vector<DesignGeometryOverview::LargeShapeSummary> GeometryQueryService::queryOverviewLargeShapes(uint64_t layer, Rect box,
+                                                                                                      uint8_t level) const
+{
+  if (!box.isValid())
+    return {};
+  const auto& design = _context->design();
+  auto shapes = design.geometryOverview().largeShapes(level, layer);
+  std::erase_if(shapes, [&](const auto& shape) { return !shape.bounds.intersects(box); });
+  return shapes;
 }
 
 bool GeometryQueryService::seedOverview(const GeometryOverviewBatch& batch) const

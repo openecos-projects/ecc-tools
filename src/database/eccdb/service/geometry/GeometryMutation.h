@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 #include "common/GeometryTypes.h"
 #include "context/DatabaseContext.h"
@@ -26,6 +27,7 @@ struct GeometryMutation
   GeometryShapeId shape;
   GeometryOwner owner;
   Rect old_bounds;
+  std::optional<uint64_t> layer;
   uint64_t previous_epoch = 0;
   DatabaseChangeDomain domains = DatabaseChangeDomain::kGeometry;
   std::array<DesignNetId, 2> nets{};

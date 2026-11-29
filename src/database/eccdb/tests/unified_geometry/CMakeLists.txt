@@ -44,3 +44,10 @@ if(TARGET def AND TARGET lef AND TARGET eccdb_def_import AND TARGET eccdb_lef_im
   )
   gtest_discover_tests(eccdb_geometry_persistence_test)
 endif()
+
+find_package(Threads REQUIRED)
+add_executable(eccdb_spatial_query_test SpatialQueryTest.cpp)
+eccdb_storage_target(eccdb_spatial_query_test)
+target_include_directories(eccdb_spatial_query_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../unit/design")
+target_link_libraries(eccdb_spatial_query_test PRIVATE eccdb_core GTest::gtest_main Threads::Threads)
+gtest_discover_tests(eccdb_spatial_query_test DISCOVERY_MODE PRE_TEST)

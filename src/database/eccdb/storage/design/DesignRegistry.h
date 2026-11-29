@@ -6,11 +6,13 @@
 #include <entt/entt.hpp>
 
 #include "common/SymbolTable.h"
-
+#include "design/DesignAccess.h"
 #include "design/common/DesignTypes.h"
 #include "geometry/GeometryRegistry.h"
 
 namespace eccdb {
+
+class DesignInstanceSpatialIndex;
 
 class DesignRegistry
 {
@@ -23,6 +25,13 @@ class DesignRegistry
   [[nodiscard]] GeometryRegistry& geometryRegistry() noexcept { return _geometry; }
   [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _geometry; }
 
+  [[nodiscard]] auto writeGuard() { return DesignAccess::WriteGuard{_access}; }
+  [[nodiscard]] auto freezeReads() const { return DesignAccess::ReadFreezeGuard{_access}; }
+  void checkWritable() const { _access.checkWritable(); }
+  void bindInstanceIndex(DesignInstanceSpatialIndex& index) noexcept { _instance_index = &index; }
+  void markInstanceChanged(DesignInstanceId id) noexcept;
+  [[nodiscard]] uint64_t instancesEpoch() const noexcept { return _instances_epoch; }
+
   // Geometry also depends on Design metadata, such as a Net's NDR width.
   // Keep one runtime revision for both routing and netlist edits.
   [[nodiscard]] uint64_t geometryEpoch() const noexcept { return _geometry_epoch; }
@@ -32,6 +41,9 @@ class DesignRegistry
   [[nodiscard]] const SymbolTable& symbols() const noexcept { return _symbols; }
 
  private:
+  DesignAccess _access;
+  DesignInstanceSpatialIndex* _instance_index = nullptr;
+  uint64_t _instances_epoch = 1;
   SymbolTable _symbols;
   registry_type _registry;
   GeometryRegistry _geometry;
