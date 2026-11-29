@@ -193,7 +193,20 @@ endif()
 add_subdirectory(viewer)
 add_subdirectory(bindings/c)
 
+add_library(eccdb_sdk INTERFACE)
+add_library(EccDB::sdk ALIAS eccdb_sdk)
+set_target_properties(eccdb_sdk PROPERTIES EXPORT_NAME sdk)
+target_compile_features(eccdb_sdk INTERFACE cxx_std_20)
+target_link_libraries(eccdb_sdk INTERFACE eccdb_c)
+target_include_directories(eccdb_sdk INTERFACE
+  $<BUILD_INTERFACE:${ECCDB_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${ECCDB_SOURCE_DIR}/bindings/c/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+
 if(ECCDB_BUILD_TESTS)
+  if(ECCDB_STANDALONE)
+    add_subdirectory(tests/package)
+  endif()
   add_subdirectory(tests/session)
   add_subdirectory(tests/unit/hierarchy)
   add_subdirectory(tests/io/tcl)
@@ -270,7 +283,7 @@ set(ECCDB_INSTALL_CMAKEDIR
     CACHE STRING "Install directory for the EccDB CMake package")
 
 set(_eccdb_export_targets
-  eccdb_core_shared eccdb_core eccdb_entt eccdb_boost_pfr eccdb_viewer ${_eccdb_modules})
+  eccdb_core_shared eccdb_core eccdb_entt eccdb_boost_pfr eccdb_viewer eccdb_sdk ${_eccdb_modules})
 
 # Licenses accompany both the native SDK and the Python runtime wheel.
 install(FILES
@@ -302,6 +315,9 @@ install(TARGETS ${_eccdb_export_targets}
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
   INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
 )
+install(DIRECTORY "${ECCDB_SOURCE_DIR}/include/eccdb/sdk/"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/sdk"
+  FILES_MATCHING PATTERN "*.hpp")
 install(DIRECTORY "${ECCDB_SOURCE_DIR}/database/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/database"
   FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
