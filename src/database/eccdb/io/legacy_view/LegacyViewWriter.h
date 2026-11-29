@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: MulanPSL-2.0
+
 #pragma once
 
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -12,7 +15,9 @@
 #include "GeometryLayerMetadata.h"
 #include "GeometryStore.h"
 
-namespace ecc::geometry {
+namespace eccdb::legacy_view {
+
+using namespace ecc::geometry;
 
 struct SnapshotWriteOptions
 {
@@ -62,10 +67,12 @@ struct SnapshotWriteResult
   uint64_t epoch = 0;
 };
 
+bool writeMetadata(const std::filesystem::path& directory, const SnapshotWriteOptions& options);
+
 class GeometrySnapshotWriter
 {
  public:
   SnapshotWriteResult write(GeometryStore& store, const SnapshotWriteOptions& options) const;
 };
 
-}  // namespace ecc::geometry
+}  // namespace eccdb::legacy_view

@@ -26,7 +26,7 @@
 
 #include <boost/polygon/polygon.hpp>
 
-#include "GeometryBuilder.h"
+#include "GeometryLayerMetadata.h"
 #include "IdbBlockages.h"
 #include "IdbCutLayerLef58Property.h"
 #include "IdbDie.h"
@@ -41,6 +41,8 @@
 #include "StubMazeSearch.hpp"
 
 namespace imj {
+
+void collectIdbMetalObstacles(idb::IdbDesign& design, ecc::geometry::GeometryStore& store);
 namespace {
 
 constexpr ecc::geometry::OwnerId kDerivedOwnerPayloadMask = 0x00ffffffffffffffULL;
@@ -358,9 +360,22 @@ bool LocalStubRouter::init(idb::IdbDesign* design)
   idb::IdbLayout* layout = _design->get_layout();
   _mfg_grid = std::max<int32_t>(1, layout->get_munufacture_grid());
 
-  ecc::geometry::GeometryBuilder builder;
-  builder.rebuild_from_design(*_design, *layout, _store);
-  const std::vector<ecc::geometry::GeometryLayerMetadata> layer_meta = builder.collect_layer_metadata(*layout);
+  collectIdbMetalObstacles(*_design, _store);
+  std::vector<ecc::geometry::GeometryLayerMetadata> layer_meta;
+  for (auto* layer : layout->get_layers()->get_layers()) {
+    if (!layer) continue;
+    const auto order = layer->get_order();
+    auto& metadata = layer_meta.emplace_back();
+    metadata.layer_id = static_cast<ecc::geometry::LayerId>(std::max<int32_t>(layer->get_id(), order + 1));
+    metadata.order = order;
+    if (auto* cut = dynamic_cast<idb::IdbLayerCut*>(layer)) {
+      for (auto* spacing : cut->get_spacings()) {
+        if (spacing && spacing->get_spacing() > 0 && (metadata.cut_spacing == 0 || spacing->get_spacing() < metadata.cut_spacing)) {
+          metadata.cut_spacing = spacing->get_spacing();
+        }
+      }
+    }
+  }
 
   initLayersAndMetadata(layout, layer_meta);
   if (_layers.empty()) {

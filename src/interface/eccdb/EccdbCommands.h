@@ -9,6 +9,7 @@
 
 namespace eccdb {
 class Database;
+class DatabaseContext;
 }
 
 namespace ecc::scripting {
@@ -24,6 +25,9 @@ namespace ecc::scripting {
 // top_module) into a separate logical design sharing the loaded library.
 // Unsupported or insufficient inputs raise an error
 // instead of falling through to the legacy iDB path.
+void runTool(eccdb::DatabaseContext& context, const std::string& tool,
+             const std::filesystem::path& config, const std::string& options_json);
+
 void runTool(eccdb::Database& database, const std::string& tool,
              const std::filesystem::path& config = {}, const std::string& options_json = "{}");
 

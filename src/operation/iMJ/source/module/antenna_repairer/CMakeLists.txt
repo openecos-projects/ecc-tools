@@ -20,7 +20,7 @@ add_library(imj_antenna_repairer
 
 target_link_libraries(imj_antenna_repairer
     PUBLIC
-    geometry_builder
+    imj_metal_inserter
     imj_antenna_checker
     imj_data_manager
     imj_toolkit

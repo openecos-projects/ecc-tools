@@ -18,11 +18,19 @@
 
 #include <idm.h>
 
+#include <bit>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
-#include "GeometryEditSession.h"
-#include "GeometrySnapshotExporter.h"
+#include "def/DefDesignImporter.h"
+#include "io/idb/IdbLibraryImporter.h"
+#include "io/idb/IdbTechImporter.h"
+#include "legacy_view/EccdbLegacyViewExporter.h"
+#include "py_eccdb/file_utils.h"
+#include "session/ChipSession.h"
+#include "session/ClockTreePack.h"
+#include "session/SignoffDrcPack.h"
 #include "IdbDesign.h"
 #include "IdbNet.h"
 #include "IdbSpecialNet.h"
@@ -33,71 +41,15 @@
 namespace python_interface {
 namespace {
 
-ecc::geometry::GeometryEditSession& geometry_edit_session()
-{
-  static ecc::geometry::GeometryEditSession session;
-  return session;
-}
+// Legacy editing clients can reload a fresh snapshot after a placement
+// change. The EccDB exporter writes a complete snapshot for that reload.
+const idb::IdbDesign* geometry_session_design = nullptr;
 
-pybind11::dict rect_to_dict(const ecc::geometry::Rect32& rect)
+template <class To, class From>
+void copyClockRecords(std::vector<To>& result, const std::vector<From>& records)
 {
-  pybind11::dict result;
-  result["lx"] = rect.lx;
-  result["ly"] = rect.ly;
-  result["hx"] = rect.hx;
-  result["hy"] = rect.hy;
-  return result;
-}
-
-const char* delta_op_name(ecc::geometry::GeometryDeltaOp op)
-{
-  switch (op) {
-    case ecc::geometry::GeometryDeltaOp::kInsert:
-      return "insert";
-    case ecc::geometry::GeometryDeltaOp::kUpdate:
-      return "update";
-    case ecc::geometry::GeometryDeltaOp::kDelete:
-      return "delete";
-    default:
-      return "none";
-  }
-}
-
-pybind11::dict owner_to_dict(const ecc::geometry::OwnerRef& owner)
-{
-  pybind11::dict result;
-  result["type"] = std::string(ecc::geometry::owner_type_label(owner.type));
-  result["ownerId"] = owner.owner_id;
-  result["path0"] = owner.path0;
-  result["path1"] = owner.path1;
-  result["path2"] = owner.path2;
-  result["path3"] = owner.path3;
-  return result;
-}
-
-pybind11::dict delta_to_dict(const ecc::geometry::GeometryDeltaShape& delta)
-{
-  pybind11::dict result;
-  result["sequenceId"] = delta.event.sequence_id;
-  result["commandId"] = delta.event.command_id;
-  result["op"] = delta_op_name(delta.event.op);
-  result["shapeId"] = delta.event.shape_id;
-  result["oldVersion"] = delta.event.old_version;
-  result["newVersion"] = delta.event.new_version;
-  result["oldBbox"] = rect_to_dict(delta.event.old_bbox);
-  result["newBbox"] = rect_to_dict(delta.event.new_bbox);
-  if (delta.has_shape) {
-    pybind11::dict shape;
-    shape["id"] = delta.shape.id;
-    shape["version"] = delta.shape.version;
-    shape["layerId"] = delta.shape.layer_id;
-    shape["kind"] = static_cast<uint8_t>(delta.shape.kind);
-    shape["state"] = static_cast<uint8_t>(delta.shape.state);
-    shape["bbox"] = rect_to_dict(delta.shape.bbox);
-    result["shape"] = std::move(shape);
-    result["owner"] = owner_to_dict(delta.owner);
-  }
-  return result;
+  result.reserve(records.size());
+  for (const auto& record : records) result.push_back(std::bit_cast<To>(record));
 }
 
 }  // namespace
@@ -225,80 +177,93 @@ bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_
     return false;
   }
 
-  std::optional<ecc::geometry::GeometryDrcDistribution> drc;
-  if (include_drc) {
-    drc.emplace();
-    const auto& nets = design->get_net_list()->get_net_list();
-    const auto& special_nets = design->get_special_net_list()->get_net_list();
-    for (const auto& [type, layers] : featureInst->get_type_layer_violation_map()) {
-      for (const auto& [layer, violations] : layers) {
-        auto& records = (*drc)[type][layer];
-        records.reserve(violations.size());
-        for (const ids::Violation& violation : violations) {
-          ecc::geometry::GeometryDrcViolation record;
-          record.bbox = {violation.ll_x, violation.ll_y, violation.ur_x, violation.ur_y};
-          record.required_size = violation.required_size;
-          for (int32_t net_idx : violation.violation_net_set) {
-            if (net_idx >= 0 && net_idx < static_cast<int32_t>(nets.size())) {
-              record.nets.push_back(nets[net_idx]->get_net_name());
-            } else {
-              const int32_t special_idx = net_idx - static_cast<int32_t>(nets.size());
-              record.nets.push_back(special_idx >= 0 && special_idx < static_cast<int32_t>(special_nets.size())
-                                        ? special_nets[special_idx]->get_net_name()
-                                        : "obs");
+  if (output_dir.empty()) return false;
+  eccdb::ChipSession session;
+  try {
+    // The legacy manager owns the current design, including unsaved edits.
+    // Reuse its DEF writer and the native parser for the design bridge.
+    const sdk::ScratchDirectory scratch;
+    const auto def = scratch.path / "current.def";
+    if (!dmInst->saveDef(def.string())) return false;
+    eccdb::IdbTechImporter tech(session.technology());
+    tech.import(*layout);
+    eccdb::IdbLibraryImporter(session.library(), tech).import(*layout);
+    eccdb::DefDesignImporter(session.design()).import(def);
+    if (layout->get_rows() && layout->get_rows()->get_row_num() > 0) {
+      const auto* core = layout->get_core()->get_bounding_box();
+      session.design().floorplanStorage().setCoreArea(
+          {{{core->get_low_x(), core->get_low_y()}, {core->get_high_x(), core->get_high_y()}}});
+    }
+
+    if (include_drc) {
+      auto drc = std::make_unique<eccdb::SignoffDrcPack>();
+      const auto& netlist = session.design().netlistStorage();
+      std::unordered_map<std::string_view, int32_t> snapshot_indices;
+      int32_t index = 0;
+      for (const auto net : netlist.regularNets()) snapshot_indices.emplace(netlist.net(net).name, index++);
+      for (const auto net : netlist.specialNets()) snapshot_indices.emplace(netlist.net(net).name, index++);
+      std::vector<int32_t> legacy_indices;
+      const auto map_indices = [&](const auto& nets) {
+        for (auto* net : nets) {
+          const auto entry = snapshot_indices.find(net->get_net_name());
+          legacy_indices.push_back(entry == snapshot_indices.end() ? -1 : entry->second);
+        }
+      };
+      map_indices(design->get_net_list()->get_net_list());
+      map_indices(design->get_special_net_list()->get_net_list());
+      for (const auto& [type, layers] : featureInst->get_type_layer_violation_map()) {
+        const auto type_id = session.symbols().intern(type);
+        for (const auto& [layer, violations] : layers) {
+          const auto layer_id = session.symbols().intern(layer);
+          for (const auto& violation : violations) {
+            auto& result = drc->violations.emplace_back(eccdb::SignoffDrcViolation{
+                {violation.ll_x, violation.ll_y, violation.ur_x, violation.ur_y}, type_id, layer_id, {}, violation.required_size});
+            for (const int32_t net : violation.violation_net_set) {
+              result.net_indices.push_back(net >= 0 && static_cast<size_t>(net) < legacy_indices.size() ? legacy_indices[net] : -1);
             }
           }
-          records.push_back(std::move(record));
         }
       }
+      session.attachPack(std::move(drc));
     }
-  }
-
-  std::optional<ecc::geometry::ClockTreeCollectOptions> clock_tree_options;
-  std::optional<ecc::geometry::ClockTreeSnapshot> clock_tree_snapshot;
-  if (clock_tree_stage) {
-    ecc::geometry::ClockTreeCollectOptions options;
-    if (*clock_tree_stage == "post_floorplan" || *clock_tree_stage == "postFloorplan") {
-      options.stage = ecc::geometry::ClockTreeStage::kPostFloorplan;
-      options.timing_unavailable_reason = "post_floorplan clock network has topology only; insertion delay was not requested";
-    } else if (*clock_tree_stage == "cts" || *clock_tree_stage == "CTS") {
-      options.stage = ecc::geometry::ClockTreeStage::kCts;
-      options.analysis_source = ecc::geometry::ClockTreeAnalysisSource::kCtsFastSta;
-      options.timing_unavailable_reason = "CTS clock topology is available; committed FastSTA edge-level timing was unavailable";
-      if (!clock_tree_graph.is_none()) {
-        std::uint32_t dbu_per_micron = 0;
-        if (design->get_units() != nullptr) {
-          dbu_per_micron = static_cast<std::uint32_t>(design->get_units()->get_micron_dbu());
-        } else if (layout->get_units() != nullptr) {
-          dbu_per_micron = static_cast<std::uint32_t>(layout->get_units()->get_micron_dbu());
-        }
-        clock_tree_snapshot = python_interface::clockTreeSnapshotFromPython(clock_tree_graph, dbu_per_micron);
+    if (clock_tree_stage) {
+      auto clock = std::make_unique<eccdb::ClockTreePack>();
+      const auto units = session.design().globalStorage().info().database_units_per_micron;
+      clock->meta.dbu_per_micron = units;
+      if (*clock_tree_stage == "post_floorplan" || *clock_tree_stage == "postFloorplan") {
+        clock->meta.stage = static_cast<uint16_t>(eccdb::ClockTreeStage::kPostFloorplan);
+      } else if (*clock_tree_stage == "cts" || *clock_tree_stage == "CTS") {
+        clock->meta.stage = static_cast<uint16_t>(eccdb::ClockTreeStage::kCts);
+        clock->meta.analysis_source = static_cast<uint16_t>(eccdb::ClockTreeAnalysisSource::kCtsFastSta);
+      } else if (*clock_tree_stage == "filler") {
+        clock->meta.stage = static_cast<uint16_t>(eccdb::ClockTreeStage::kFiller);
+        clock->meta.analysis_source = static_cast<uint16_t>(eccdb::ClockTreeAnalysisSource::kIstaTypical);
+        clock->meta.temperature_c = 25.0;
+      } else {
+        return false;
       }
-    } else if (*clock_tree_stage == "filler") {
-      options.stage = ecc::geometry::ClockTreeStage::kFiller;
-      options.analysis_source = ecc::geometry::ClockTreeAnalysisSource::kIstaTypical;
-      options.rc_corner = "TYPICAL";
-      options.liberty_corner = "TYP";
-      options.temperature_c = 25.0;
-      options.timing_unavailable_reason = "filler clock topology is available; TYPICAL RC/iSTA timing capture was unavailable";
       if (!clock_tree_graph.is_none()) {
-        std::uint32_t dbu_per_micron = 0;
-        if (design->get_units() != nullptr) {
-          dbu_per_micron = static_cast<std::uint32_t>(design->get_units()->get_micron_dbu());
-        } else if (layout->get_units() != nullptr) {
-          dbu_per_micron = static_cast<std::uint32_t>(layout->get_units()->get_micron_dbu());
+        if (const auto graph = clockTreeSnapshotFromPython(clock_tree_graph, units)) {
+          clock->meta = std::bit_cast<eccdb::ClockTreeMetaRecord>(graph->meta);
+          copyClockRecords(clock->clocks, graph->clocks);
+          copyClockRecords(clock->nodes, graph->nodes);
+          copyClockRecords(clock->edges, graph->edges);
+          copyClockRecords(clock->timing, graph->timing);
+          clock->roots = graph->roots;
+          clock->strings = graph->strings;
         }
-        clock_tree_snapshot = python_interface::clockTreeSnapshotFromPython(clock_tree_graph, dbu_per_micron);
       }
-    } else {
-      return false;
+      session.attachPack(std::move(clock));
     }
-    clock_tree_options = std::move(options);
+    eccdb::EccdbLegacyViewExporter::write(session, output_dir,
+                                       {.include_drc = include_drc, .include_clock_tree = clock_tree_stage.has_value(),
+                                        .render_thumbnail = thumbnail_path.has_value(),
+                                        .thumbnail_path = thumbnail_path.value_or(std::filesystem::path{})});
+    return true;
+  } catch (const std::exception& error) {
+    ECCLOG.warn(ecc::Loc::current(), "Geometry snapshot export failed: ", error.what());
+    return false;
   }
-  return ecc::geometry::export_geometry_snapshot(*design, *layout, output_dir, std::move(drc),
-                                                 thumbnail_path.value_or(std::filesystem::path{}), std::move(clock_tree_options),
-                                                 std::move(clock_tree_snapshot))
-      .ok;
 }
 
 bool placeInstance(const std::string& inst_name, int llx, int lly, const std::string& orient, const std::string& cellmaster,
@@ -315,7 +280,8 @@ bool initializeGeometrySession()
     return false;
   }
 
-  return geometry_edit_session().begin(*design, *layout);
+  geometry_session_design = design;
+  return true;
 }
 
 pybind11::dict syncInstanceGeometry(const std::string& inst_name)
@@ -329,45 +295,26 @@ pybind11::dict syncInstanceGeometry(const std::string& inst_name)
   result["missingShapeCount"] = 0;
   result["events"] = pybind11::list();
 
-  if (!geometry_edit_session().initialized()) {
-    return result;
-  }
-
-  idb::IdbDesign* design = dmInst->get_idb_design();
-  if (design == nullptr || design->get_instance_list() == nullptr) {
-    return result;
-  }
-
-  idb::IdbInstance* instance = design->get_instance_list()->find_instance(inst_name);
-  if (instance == nullptr) {
+  auto* design = dmInst->get_idb_design();
+  if (!design || design != geometry_session_design || !design->get_instance_list()) return result;
+  if (!design->get_instance_list()->find_instance(inst_name)) {
     result["missingShapeCount"] = 1;
     return result;
   }
-
-  const ecc::geometry::GeometryInstanceSyncResult sync = geometry_edit_session().sync_instance(*instance);
-  result["ok"] = sync.ok;
-  result["snapshotRequired"] = sync.snapshot_required;
-  result["updatedShapeCount"] = sync.sync.updated_shape_count;
-  result["insertedShapeCount"] = sync.sync.added_shape_count;
-  result["deletedShapeCount"] = sync.sync.deleted_shape_count;
-  result["missingShapeCount"] = sync.sync.missing_shape_count;
-
-  pybind11::list events;
-  for (const ecc::geometry::GeometryDeltaShape& delta : sync.events) {
-    events.append(delta_to_dict(delta));
-  }
-  result["events"] = std::move(events);
+  result["ok"] = true;
   return result;
 }
 
 bool saveGeometrySessionSnapshot(const std::filesystem::path& output_dir)
 {
-  return geometry_edit_session().write_snapshot(output_dir).ok;
+  const auto* design = dmInst->get_idb_design();
+  return design && design == geometry_session_design
+         && saveGeometrySnapshot(output_dir, false, std::nullopt, std::nullopt, pybind11::none());
 }
 
 bool resetGeometrySession()
 {
-  geometry_edit_session().reset();
+  geometry_session_design = nullptr;
   return true;
 }
 
@@ -380,7 +327,7 @@ bool resetData()
 {
   // resetData destroys the IDB objects retained by the process-wide geometry
   // edit session. Drop those raw pointers before releasing the database.
-  geometry_edit_session().reset();
+  geometry_session_design = nullptr;
   dmInst->resetData();
   return true;
 }
@@ -391,7 +338,7 @@ bool loadData(const std::filesystem::path& path)
   // session must be cleared before it can invalidate its design/layout
   // pointers. Callers initialize a new geometry session after a successful
   // load.
-  geometry_edit_session().reset();
+  geometry_session_design = nullptr;
   return dmInst->loadData(path.string());
 }
 

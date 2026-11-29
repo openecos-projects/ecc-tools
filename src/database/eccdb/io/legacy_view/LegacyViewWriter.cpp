@@ -1,4 +1,6 @@
-#include "GeometrySnapshotWriter.h"
+// SPDX-License-Identifier: MulanPSL-2.0
+
+#include "LegacyViewWriter.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,11 +15,10 @@
 #include <vector>
 
 #include "ClockTreeSchema.h"
-#include "GeometryDisplayWriter.h"
 #include "GeometrySnapshotSchema.h"
 #include "json.hpp"
 
-namespace ecc::geometry {
+namespace eccdb::legacy_view {
 namespace {
 
 struct SnapshotManifestPaths
@@ -79,7 +80,7 @@ bool write_file_bytes(const std::filesystem::path& path, const std::vector<char>
   return static_cast<bool>(file);
 }
 
-bool write_legacy_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
+bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
 {
   nlohmann::json drc;
   drc["number"] = 0;
@@ -114,37 +115,6 @@ bool write_legacy_drc_file(const std::filesystem::path& path, const GeometryDrcD
   }
   file << nlohmann::json{{"drc", std::move(drc)}}.dump() << '\n';
   return static_cast<bool>(file);
-}
-
-bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
-try {
-  auto text_path = path;
-  text_path.replace_extension(".json");
-  if (!write_legacy_drc_file(text_path, distribution))
-    return false;
-  GeometryDisplayWriter writer(path, {{"kind", "drc"}, {"key", "drc"}, {"label", "DRC violations"}},
-                               GeometryDisplayWriter::Encoding::kRecords);
-  for (const auto& [type, layers] : distribution) {
-    for (const auto& [layer, violations] : layers) {
-      for (const auto& violation : violations) {
-        nlohmann::json entry = {{"type", type},
-                                {"layer", layer},
-                                {"llx", violation.bbox.lx},
-                                {"lly", violation.bbox.ly},
-                                {"urx", violation.bbox.hx},
-                                {"ury", violation.bbox.hy},
-                                {"net", violation.nets},
-                                {"inst", violation.instances}};
-        if (violation.required_size)
-          entry["required_size"] = *violation.required_size;
-        writer.record(entry);
-      }
-    }
-  }
-  writer.finish();
-  return true;
-} catch (...) {
-  return false;
 }
 
 bool file_bytes_equal(const std::filesystem::path& path, const std::vector<char>& bytes)
@@ -368,7 +338,7 @@ bool publish_manifest(const std::filesystem::path& output_dir, const SnapshotWri
                       const SnapshotWriteOptions& options)
 {
   const std::filesystem::path manifest_path = output_dir / "geometry.manifest";
-  const std::filesystem::path temporary_path = output_dir / "geometry.manifest.tmp";
+  const std::filesystem::path temporary_path = output_dir / "epochs" / std::to_string(result.epoch) / "geometry.manifest.tmp";
   std::error_code error;
   std::filesystem::remove(temporary_path, error);
   if (!write_manifest(temporary_path, result, paths, options)) {
@@ -429,274 +399,6 @@ std::vector<GeometryViewTileRecord> make_view_tile_records(std::span<const Geome
   return view_records;
 }
 
-std::string sanitize_layer_text(const std::string& value, const std::string& fallback)
-{
-  std::string sanitized = value.empty() ? fallback : value;
-  for (char& ch : sanitized) {
-    if (ch == '\t' || ch == '\r' || ch == '\n') {
-      ch = ' ';
-    }
-  }
-  return sanitized;
-}
-
-std::string join_metadata_names(const std::vector<std::string>& names)
-{
-  std::string joined;
-  for (const std::string& name : names) {
-    const std::string sanitized = sanitize_layer_text(name, "");
-    if (sanitized.empty()) {
-      continue;
-    }
-    if (!joined.empty()) {
-      joined += ",";
-    }
-    joined += sanitized;
-  }
-  return joined;
-}
-
-std::vector<GeometryLayerMetadata> make_layer_metadata(std::span<const GeometryLayerMetadata> configured_layers)
-{
-  std::map<LayerId, GeometryLayerMetadata> by_layer;
-  for (const GeometryLayerMetadata& metadata : configured_layers) {
-    GeometryLayerMetadata normalized = metadata;
-    normalized.name = sanitize_layer_text(normalized.name, "L" + std::to_string(normalized.layer_id));
-    normalized.type = sanitize_layer_text(normalized.type, "unknown");
-    normalized.direction = sanitize_layer_text(normalized.direction, "unknown");
-    normalized.enclosure_below = sanitize_layer_text(normalized.enclosure_below, "");
-    normalized.enclosure_above = sanitize_layer_text(normalized.enclosure_above, "");
-    by_layer[metadata.layer_id] = normalized;
-  }
-
-  std::vector<GeometryLayerMetadata> layers;
-  layers.reserve(by_layer.size());
-  for (const auto& [layer_id, metadata] : by_layer) {
-    layers.push_back(metadata);
-  }
-  std::sort(layers.begin(), layers.end(), [](const GeometryLayerMetadata& lhs, const GeometryLayerMetadata& rhs) {
-    if (lhs.order != rhs.order) {
-      return lhs.order < rhs.order;
-    }
-    return lhs.layer_id < rhs.layer_id;
-  });
-  return layers;
-}
-
-bool write_layer_metadata_file(const std::filesystem::path& path, std::span<const GeometryLayerMetadata> layers)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
-  }
-
-  file << "layer_id\torder\ttype\tdirection\twidth\tpitch_x\tpitch_y\tname\tmin_spacing\tmin_area\tmin_step\tcut_spacing\t"
-          "enclosure_below\tenclosure_above\tlef58_rule_count\n";
-  for (const GeometryLayerMetadata& layer : layers) {
-    file << layer.layer_id << '\t' << layer.order << '\t' << sanitize_layer_text(layer.type, "unknown") << '\t'
-         << sanitize_layer_text(layer.direction, "unknown") << '\t' << layer.width << '\t' << layer.pitch_x << '\t' << layer.pitch_y << '\t'
-         << sanitize_layer_text(layer.name, "L" + std::to_string(layer.layer_id)) << '\t' << layer.min_spacing << '\t' << layer.min_area
-         << '\t' << layer.min_step << '\t' << layer.cut_spacing << '\t' << sanitize_layer_text(layer.enclosure_below, "") << '\t'
-         << sanitize_layer_text(layer.enclosure_above, "") << '\t' << layer.lef58_rule_count << '\n';
-  }
-
-  return static_cast<bool>(file);
-}
-
-bool write_site_metadata_file(const std::filesystem::path& path, std::span<const GeometrySiteMetadata> sites)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
-  }
-
-  file << "name\tclass\tsymmetry\torient\twidth\theight\tis_overlap\n";
-  for (const GeometrySiteMetadata& site : sites) {
-    file << sanitize_layer_text(site.name, "") << '\t' << sanitize_layer_text(site.site_class, "unknown") << '\t'
-         << sanitize_layer_text(site.symmetry, "") << '\t' << sanitize_layer_text(site.orient, "") << '\t' << site.width << '\t'
-         << site.height << '\t' << (site.is_overlap ? 1 : 0) << '\n';
-  }
-
-  return static_cast<bool>(file);
-}
-
-bool write_master_metadata_file(const std::filesystem::path& path, std::span<const GeometryMasterMetadata> masters)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
-  }
-
-  file << "name\ttype\tsite\tsymmetry\torigin_x\torigin_y\twidth\theight\tterm_count\tobs_count\n";
-  for (const GeometryMasterMetadata& master : masters) {
-    file << sanitize_layer_text(master.name, "") << '\t' << sanitize_layer_text(master.master_type, "unknown") << '\t'
-         << sanitize_layer_text(master.site, "") << '\t' << sanitize_layer_text(master.symmetry, "") << '\t' << master.origin_x << '\t'
-         << master.origin_y << '\t' << master.width << '\t' << master.height << '\t' << master.term_count << '\t' << master.obs_count
-         << '\n';
-  }
-
-  return static_cast<bool>(file);
-}
-
-bool write_via_metadata_file(const std::filesystem::path& path, std::span<const GeometryViaMetadata> vias)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
-  }
-
-  file << "name\tmaster\ttype\trule\tbottom\tcut\ttop\tcut_width\tcut_height\tcut_spacing_x\tcut_spacing_y"
-          "\tenclosure_bottom_x\tenclosure_bottom_y\tenclosure_top_x\tenclosure_top_y\trows\tcols\tdefault\n";
-  for (const GeometryViaMetadata& via : vias) {
-    file << sanitize_layer_text(via.name, "") << '\t' << sanitize_layer_text(via.master_name, "") << '\t'
-         << sanitize_layer_text(via.via_type, "unknown") << '\t' << sanitize_layer_text(via.rule_name, "") << '\t'
-         << sanitize_layer_text(via.bottom_layer, "") << '\t' << sanitize_layer_text(via.cut_layer, "") << '\t'
-         << sanitize_layer_text(via.top_layer, "") << '\t' << via.cut_width << '\t' << via.cut_height << '\t' << via.cut_spacing_x << '\t'
-         << via.cut_spacing_y << '\t' << via.enclosure_bottom_x << '\t' << via.enclosure_bottom_y << '\t' << via.enclosure_top_x << '\t'
-         << via.enclosure_top_y << '\t' << via.rows << '\t' << via.cols << '\t' << (via.is_default ? 1 : 0) << '\n';
-  }
-
-  return static_cast<bool>(file);
-}
-
-bool write_grid_metadata_file(const std::filesystem::path& path, std::span<const GeometryGridMetadata> grids)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
-  }
-
-  file << "type\tindex\tdirection\tstart\tstep\tcount\twidth\tlayers\n";
-  for (const GeometryGridMetadata& grid : grids) {
-    file << sanitize_layer_text(grid.grid_type, "unknown") << '\t' << grid.index << '\t' << sanitize_layer_text(grid.direction, "unknown")
-         << '\t' << grid.start << '\t' << grid.step << '\t' << grid.count << '\t' << grid.width << '\t'
-         << join_metadata_names(grid.layer_names) << '\n';
-  }
-
-  return static_cast<bool>(file);
-}
-
-bool write_connectivity_metadata_file(const std::filesystem::path& path, std::span<const GeometryConnectivityMetadata> connectivity)
-try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
-  }
-
-  GeometryDisplayWriter binary(path, {{"kind", "connectivity"}, {"key", "connectivity"}, {"label", "connectivity"}},
-                               GeometryDisplayWriter::Encoding::kRecords);
-  file << "net\tkind\tendpoint_type\tinstance\tpin\tmaster\n";
-  for (const GeometryConnectivityMetadata& endpoint : connectivity) {
-    binary.record({{"net_name", endpoint.net_name},
-                   {"net_kind", endpoint.net_kind},
-                   {"endpoint_type", endpoint.endpoint_type},
-                   {"instance_name", endpoint.instance_name},
-                   {"pin_name", endpoint.pin_name},
-                   {"master_name", endpoint.master_name}});
-    file << sanitize_layer_text(endpoint.net_name, "") << '\t' << sanitize_layer_text(endpoint.net_kind, "other") << '\t'
-         << sanitize_layer_text(endpoint.endpoint_type, "unknown") << '\t' << sanitize_layer_text(endpoint.instance_name, "") << '\t'
-         << sanitize_layer_text(endpoint.pin_name, "") << '\t' << sanitize_layer_text(endpoint.master_name, "") << '\n';
-  }
-
-  file.close();
-  if (!file)
-    return false;
-  binary.finish();
-  return true;
-} catch (...) {
-  return false;
-}
-
-bool write_net_metadata_file(const std::filesystem::path& path, std::span<const GeometryNetMetadata> nets)
-try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
-  }
-
-  GeometryDisplayWriter binary(path, {{"kind", "net"}, {"key", "net"}, {"label", "net"}}, GeometryDisplayWriter::Encoding::kRecords);
-  file << "name\tkind\n";
-  for (const GeometryNetMetadata& net : nets) {
-    binary.record({{"name", net.name}, {"kind", net.kind}});
-    file << sanitize_layer_text(net.name, "") << '\t' << sanitize_layer_text(net.kind, "other") << '\n';
-  }
-
-  file.close();
-  if (!file)
-    return false;
-  binary.finish();
-  return true;
-} catch (...) {
-  return false;
-}
-
-bool write_bus_metadata_file(const std::filesystem::path& path, std::span<const GeometryBusMetadata> buses)
-try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
-  }
-
-  GeometryDisplayWriter binary(path, {{"kind", "bus"}, {"key", "bus"}, {"label", "bus"}}, GeometryDisplayWriter::Encoding::kRecords);
-  file << "name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins\n";
-  for (const GeometryBusMetadata& bus : buses) {
-    binary.record({{"name", bus.name},
-                   {"bus_type", bus.bus_type},
-                   {"left", bus.left},
-                   {"right", bus.right},
-                   {"net_count", bus.net_count},
-                   {"pin_count", bus.pin_count},
-                   {"net_names", bus.net_names},
-                   {"pin_names", bus.pin_names}});
-    file << sanitize_layer_text(bus.name, "") << '\t' << sanitize_layer_text(bus.bus_type, "unknown") << '\t' << bus.left << '\t'
-         << bus.right << '\t' << bus.net_count << '\t' << bus.pin_count << '\t' << join_metadata_names(bus.net_names) << '\t'
-         << join_metadata_names(bus.pin_names) << '\n';
-  }
-
-  file.close();
-  if (!file)
-    return false;
-  binary.finish();
-  return true;
-} catch (...) {
-  return false;
-}
-
-bool write_group_metadata_file(const std::filesystem::path& path, std::span<const GeometryGroupMetadata> groups)
-try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
-  }
-
-  GeometryDisplayWriter binary(path, {{"kind", "group"}, {"key", "group"}, {"label", "group"}}, GeometryDisplayWriter::Encoding::kRecords);
-  file << "name\tregion\tinstance_count\tinstances\n";
-  for (const GeometryGroupMetadata& group : groups) {
-    binary.record({{"name", group.name},
-                   {"region_name", group.region_name},
-                   {"instance_count", group.instance_count},
-                   {"instance_names", group.instance_names}});
-    file << sanitize_layer_text(group.name, "") << '\t' << sanitize_layer_text(group.region_name, "") << '\t' << group.instance_count
-         << '\t' << join_metadata_names(group.instance_names) << '\n';
-  }
-
-  file.close();
-  if (!file)
-    return false;
-  binary.finish();
-  return true;
-} catch (...) {
-  return false;
-}
-
 std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
 {
   GeometryFileHeader header;
@@ -723,7 +425,7 @@ std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
 }  // namespace
 
 SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const SnapshotWriteOptions& options) const
-try {
+{
   SnapshotWriteResult result;
   result.shape_count = static_cast<uint64_t>(store.records().size());
   result.owner_count = static_cast<uint64_t>(store.owners().size());
@@ -744,20 +446,6 @@ try {
     return result;
   }
 
-  // Only a published manifest can reference this newly allocated epoch.
-  struct UnpublishedEpoch
-  {
-    const std::filesystem::path& path;
-    bool published = false;
-    ~UnpublishedEpoch()
-    {
-      if (!published) {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-      }
-    }
-  } epoch{epoch_dir};
-
   result.dirty_lod_tile_count = static_cast<uint64_t>(store.dirty_lod_tile_count());
   store.rebuild_dirty_lod_tiles();
   result.dirty_lod_rebuild_candidate_count = static_cast<uint64_t>(store.last_dirty_lod_rebuild_candidate_count());
@@ -771,11 +459,7 @@ try {
   const std::vector<GeometrySidMapRecord> sidmap_records = make_sidmap_records(records, owners);
   const std::vector<GeometryTileSummary> lod_summaries = store.lod_summaries();
   const std::vector<GeometryViewTileRecord> view_records = make_view_tile_records(lod_summaries);
-  // The physical-layer catalog is defined exclusively by IDB-derived options.layers.
-  // Geometry records may use the internal layout layer or legacy unknown layers,
-  // but must not manufacture technology entries for the viewer controls.
-  const std::vector<GeometryLayerMetadata> layers = make_layer_metadata(options.layers);
-  result.layer_count = static_cast<uint64_t>(layers.size());
+  result.layer_count = static_cast<uint64_t>(options.layers.size());
   result.site_count = static_cast<uint64_t>(options.sites.size());
   result.master_count = static_cast<uint64_t>(options.masters.size());
   result.via_count = static_cast<uint64_t>(options.vias.size());
@@ -851,12 +535,12 @@ try {
   paths.masters = (std::filesystem::path(file_prefix) / "geometry.masters.txt").generic_string();
   paths.vias = (std::filesystem::path(file_prefix) / "geometry.vias.txt").generic_string();
   paths.grids = (std::filesystem::path(file_prefix) / "geometry.grids.txt").generic_string();
-  paths.connectivity = (std::filesystem::path(file_prefix) / "geometry.connectivity.gdisplay").generic_string();
-  paths.nets = (std::filesystem::path(file_prefix) / "geometry.nets.gdisplay").generic_string();
-  paths.buses = (std::filesystem::path(file_prefix) / "geometry.buses.gdisplay").generic_string();
-  paths.groups = (std::filesystem::path(file_prefix) / "geometry.groups.gdisplay").generic_string();
+  paths.connectivity = (std::filesystem::path(file_prefix) / "geometry.connectivity.txt").generic_string();
+  paths.nets = (std::filesystem::path(file_prefix) / "geometry.nets.txt").generic_string();
+  paths.buses = (std::filesystem::path(file_prefix) / "geometry.buses.txt").generic_string();
+  paths.groups = (std::filesystem::path(file_prefix) / "geometry.groups.txt").generic_string();
   if (options.drc) {
-    paths.drc = (std::filesystem::path(file_prefix) / "geometry.drc.gdisplay").generic_string();
+    paths.drc = (std::filesystem::path(file_prefix) / "geometry.drc.json").generic_string();
   }
   bool wrote_clock_tree = true;
   if (options.clock_tree) {
@@ -886,34 +570,18 @@ try {
     }
   }
 
-  const bool wrote_layers = write_layer_metadata_file(output_dir / paths.layers, layers);
-  const bool wrote_sites = write_site_metadata_file(output_dir / paths.sites, options.sites);
-  const bool wrote_masters = write_master_metadata_file(output_dir / paths.masters, options.masters);
-  const bool wrote_vias = write_via_metadata_file(output_dir / paths.vias, options.vias);
-  const bool wrote_grids = write_grid_metadata_file(output_dir / paths.grids, options.grids);
-  const bool wrote_connectivity = write_connectivity_metadata_file(output_dir / paths.connectivity, options.connectivity);
-  const bool wrote_nets = write_net_metadata_file(output_dir / paths.nets, options.nets);
-  const bool wrote_buses = write_bus_metadata_file(output_dir / paths.buses, options.buses);
-  const bool wrote_groups = write_group_metadata_file(output_dir / paths.groups, options.groups);
+  const bool wrote_metadata = writeMetadata(epoch_dir, options);
   const bool wrote_drc = !options.drc || write_drc_file(output_dir / paths.drc, *options.drc);
-  result.written_side_file_count += static_cast<uint64_t>(wrote_layers) + static_cast<uint64_t>(wrote_sites)
-                                    + static_cast<uint64_t>(wrote_masters) + static_cast<uint64_t>(wrote_vias)
-                                    + static_cast<uint64_t>(wrote_grids) + static_cast<uint64_t>(wrote_connectivity)
-                                    + static_cast<uint64_t>(wrote_nets) + static_cast<uint64_t>(wrote_buses)
-                                    + static_cast<uint64_t>(wrote_groups) + static_cast<uint64_t>(options.clock_tree.has_value()) * 5U;
+  result.written_side_file_count += (wrote_metadata ? 9U : 0U) + (options.clock_tree ? 5U : 0U);
   if (options.drc && wrote_drc) {
     ++result.written_side_file_count;
   }
   const bool wrote_files = wrote_meta && wrote_shapes && wrote_owners && wrote_payload && wrote_names && wrote_name_index && wrote_sidmap
-                           && wrote_delta && wrote_view && wrote_layers && wrote_sites && wrote_masters && wrote_vias && wrote_grids
-                           && wrote_connectivity && wrote_nets && wrote_buses && wrote_groups && wrote_drc && wrote_clock_tree;
+                           && wrote_delta && wrote_view && wrote_metadata && wrote_drc && wrote_clock_tree;
   const bool wrote_manifest = wrote_files && publish_manifest(options.output_dir, result, paths, options);
 
-  epoch.published = wrote_manifest;
-  result.ok = wrote_manifest;
+  result.ok = wrote_files && wrote_manifest;
   return result;
-} catch (...) {
-  return {};
 }
 
-}  // namespace ecc::geometry
+}  // namespace eccdb::legacy_view
