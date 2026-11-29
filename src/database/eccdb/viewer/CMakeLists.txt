@@ -35,30 +35,10 @@ if(UNIX AND NOT APPLE)
   set_target_properties(eccdb_viewer PROPERTIES INSTALL_RPATH "$ORIGIN")
 endif()
 
-include(GNUInstallDirs)
-option(ECCDB_BUILD_VIEWER_PYTHON "Build the optional standalone eccdb_viewer Python module" OFF)
-if(ECCDB_BUILD_VIEWER_PYTHON)
-  find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
-  if(NOT TARGET pybind11::module)
-    add_subdirectory("${ECCDB_ECC_TOOLS_ROOT}/src/third_party/pybind11"
-                     "${CMAKE_BINARY_DIR}/eccdb_viewer_pybind11")
-  endif()
-  pybind11_add_module(eccdb_viewer_py MODULE PythonModule.cpp)
-  target_compile_features(eccdb_viewer_py PRIVATE cxx_std_20)
-  target_include_directories(eccdb_viewer_py PRIVATE "${ECCDB_SOURCE_DIR}/service")
-  target_link_libraries(eccdb_viewer_py PRIVATE eccdb_viewer EccDB::database pybind11::module)
-  set_target_properties(eccdb_viewer_py PROPERTIES OUTPUT_NAME eccdb_viewer)
-  if(UNIX AND NOT APPLE)
-    set_target_properties(eccdb_viewer_py PROPERTIES INSTALL_RPATH "$ORIGIN")
-  endif()
-  if(ECCDB_BUILD_TESTS AND TARGET eccdb_lef_import AND TARGET eccdb_def_import)
-    add_test(NAME eccdb_service_bindings_smoke
-      COMMAND "${CMAKE_COMMAND}" -E env
-              "PYTHONPATH=$<TARGET_FILE_DIR:eccdb_viewer_py>"
-              "${Python3_EXECUTABLE}"
-              "${ECCDB_SOURCE_DIR}/tests/unified_geometry/ServiceBindingsSmoke.py")
-  endif()
-  install(TARGETS eccdb_viewer_py
-    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+# The full Python runtime loads the same adapter library as native clients.
+# SDK installs already export this target from the EccDB root.
+if(NOT ECCDB_INSTALL_SDK)
+  install(TARGETS eccdb_viewer
+    LIBRARY DESTINATION ecc_tools_bin/lib
+    RUNTIME DESTINATION ecc_tools_bin/lib)
 endif()

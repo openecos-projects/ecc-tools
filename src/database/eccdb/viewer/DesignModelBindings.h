@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #pragma once
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+
 #include "DesignModelAdapter.h"
-#include "database/Database.h"
+#include "bindings.h"
 
 namespace eccdb::viewer {
 namespace py = pybind11;
@@ -14,7 +16,7 @@ namespace py = pybind11;
 inline void bindDesignModel(py::module_& module)
 {
   py::class_<ModelObjectRef>(module, "ModelObjectRef")
-      .def(py::init<std::string,uint64_t>(), py::arg("kind"), py::arg("id"))
+      .def(py::init<std::string, uint64_t>(), py::arg("kind"), py::arg("id"))
       .def_readonly("kind", &ModelObjectRef::kind)
       .def_readonly("id", &ModelObjectRef::id);
   py::class_<ModelEntity>(module, "ModelEntity")
@@ -63,15 +65,19 @@ inline void bindDesignModel(py::module_& module)
       .def_readonly("step", &ModelTrackGridRecord::step)
       .def_readonly("flags", &ModelTrackGridRecord::flags)
       .def_readonly("mask", &ModelTrackGridRecord::mask);
-  py::class_<DesignModelAdapter>(module, "DesignModelService")
-      .def(py::init([](Database& database) { return DesignModelAdapter{database.context()}; }), py::keep_alive<1,2>())
-      .def("list", &DesignModelAdapter::list, py::arg("kind"), py::arg("offset") = 0, py::arg("limit") = 256, py::arg("parent") = std::nullopt)
-      .def("list_ids", &DesignModelAdapter::listIds, py::arg("kind"), py::arg("offset") = 0, py::arg("limit") = 256, py::arg("parent") = std::nullopt)
-      .def("describe", &DesignModelAdapter::describe)
-      .def("find", &DesignModelAdapter::find, py::arg("kind"), py::arg("name"), py::arg("parent") = std::nullopt)
-      .def("layers", &DesignModelAdapter::layers)
-      .def("track_grids", &DesignModelAdapter::trackGrids, py::arg("layer") = std::nullopt)
-      .def("list_placed_instances", &DesignModelAdapter::listPlacedInstances, py::arg("viewport"), py::arg("offset") = 0,
-           py::arg("limit") = 256, py::call_guard<py::gil_scoped_release>());
+  using namespace python_interface::sdk;
+  using View = ServiceView<DesignModelAdapter>;
+  py::class_<View>(module, "DesignModelService")
+      .def(py::init([](std::shared_ptr<python_interface::sdk::Database> db) { return View{std::move(db)}; }))
+      .def("list", serviceMethod(&DesignModelAdapter::list), py::arg("kind"), py::arg("offset") = 0, py::arg("limit") = 256,
+           py::arg("parent") = std::nullopt)
+      .def("list_ids", serviceMethod(&DesignModelAdapter::listIds), py::arg("kind"), py::arg("offset") = 0, py::arg("limit") = 256,
+           py::arg("parent") = std::nullopt)
+      .def("describe", serviceMethod(&DesignModelAdapter::describe))
+      .def("find", serviceMethod(&DesignModelAdapter::find), py::arg("kind"), py::arg("name"), py::arg("parent") = std::nullopt)
+      .def("layers", serviceMethod(&DesignModelAdapter::layers))
+      .def("track_grids", serviceMethod(&DesignModelAdapter::trackGrids), py::arg("layer") = std::nullopt)
+      .def("list_placed_instances", serviceMethod(&DesignModelAdapter::listPlacedInstances), py::arg("viewport"), py::arg("offset") = 0,
+           py::arg("limit") = 256);
 }
 }  // namespace eccdb::viewer

@@ -26,7 +26,7 @@ ecc_py.eccdb.run_drc(db, "drc.json")
 
 print(db.info_json())
 db.write_def("routed.def")
-db.write_binary("technology.eccdb", "library.eccdb", "design.eccdb")
+db.write_binary("chip.edb")
 ```
 
 `supports_lef_def()` reports whether this build includes the native LEF/DEF
@@ -96,12 +96,30 @@ The MJ temporary directory is recreated by the tool. Give each stage its own
 output directory. In this checkout, PW uses the averaged `runPW()` API;
 `peak=True` raises an error because the newer peak-flow API is unavailable.
 
-EccDB binary files are an EccDB-specific three-file snapshot.  They are not
-interchangeable with iDB's archive formats.  Liberty, SDC, SPEF, and power
-inputs remain explicit tool options because they are not part of an EccDB
-physical design snapshot.
+Binary v3 supports a single bundle or separate technology, library, and design
+archives. Use `Database.open_binary("chip.edb", load_mask="viewer_first_frame")`
+to read first-frame metadata before loading the full design. The three-file
+legacy format remains readable. Liberty, SDC, and SPEF files are explicit tool
+inputs.
 
-`ecc_py.eccdb.Database` intentionally has its own Python binding from the GUI
-extension's `eccdb_viewer.Database`, so both modules can be imported in either
-order.  Create a database through the module whose API you intend to use;
-database objects are not passed between those two extensions.
+Use the same database for tooling, inspection, placement, and geometry:
+
+```python
+from ecc_py import eccdb
+
+db = eccdb.Database.open_binary("chip.edb")
+layer = db.tech.find_layer("M1")
+shapes = db.query_layer_sample(layer["id"], db.floorplan.die_bounds, 256)
+payload = db.geometry_payload().fetch_shapes(shapes)
+headers = payload.headers_array()
+
+placement = db.export_placement_arrays()
+with db.transaction():
+    db.apply_placement_arrays(placement["instance_ids"], placement["x"] + 20, placement["y"])
+```
+
+Placement columns are read-only snapshots. NumPy and Arrow share the same
+buffers when exported from one `PlacementArrays` object. NumPy provides the
+DLPack protocol for consumers that support read-only DLPack 1.0 exports.
+Transactions restore the design on exception. View objects resolve the current
+database state on each call.

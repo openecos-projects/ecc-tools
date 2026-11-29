@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MulanPSL-2.0
-# Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+# Copyright (c) 2023-2025 Peng Cheng Laboratory
+# Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+# Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 """Exercise native Context services through the existing Python viewer API."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import eccdb_viewer as native
-
+from ecc_py import eccdb as native
 
 LEF = """VERSION 5.8 ;
 BUSBITCHARS "[]" ;
@@ -99,10 +100,12 @@ def run(directory: Path) -> None:
     restored = native.Database.open_binary(*binary)
     restored_query = native.GeometryQueryService(restored)
     assert len(restored_query.query_refs(viewport).records) == 4
-    restored_shape = next(record for record in restored_query.query_refs(viewport).records if record.id == shape.id)
+    restored_shape = next(
+        record for record in restored_query.query_refs(viewport).records if record.id == shape.id
+    )
     assert restored_shape.bounds.ll_x == original_x + 100
     assert native.DesignModelService(restored).list("instance").records[0].name == "U1"
-    print("PASS: Context-backed query/payload/occurrence/model/edit, stable Shape ID, DEF and binary round trips")
+    print("PASS: unified geometry services and DEF/binary round trips")
 
 
 if __name__ == "__main__":
