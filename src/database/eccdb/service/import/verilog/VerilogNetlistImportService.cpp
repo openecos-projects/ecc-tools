@@ -3,10 +3,12 @@
 
 #include "VerilogNetlistImportService.h"
 
+#include <algorithm>
 #include <charconv>
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,11 +16,9 @@
 #include <utility>
 #include <vector>
 
-#include "connectivity/ConnectivityService.h"
 #include "design/DesignStore.h"
 #include "design/global/model/DesignGlobalComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
-#include "instance/InstanceService.h"
 #include "library/LibraryStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
@@ -111,6 +111,180 @@ class LibraryLookup
   const LibraryStore& _library;
   std::map<std::string, idb::verilog::ImportCellInterface> _cells;
 };
+
+// The parser resolves electrical aliases before projection. Keep local
+// representatives in their scope, and pass shared nets through child ports.
+class HierarchyProjection
+{
+ public:
+  HierarchyProjection(const idb::verilog::VerilogImportPlan& plan, const LibraryStore& library,
+                      const DesignNetlistStorage& target, bool flatten)
+  {
+    for (const auto& net : plan.nets) {
+      if (flatten && target.findRegularNet(net.name)) throw std::invalid_argument("duplicate design net: " + net.name);
+      _net_names.insert(net.name);
+      _net_names.insert(std::string(localName(net.name)));
+    }
+    for (const auto& instance : plan.instances) {
+      if (flatten && target.findInstance(instance.name)) throw std::invalid_argument("duplicate design instance: " + instance.name);
+      _instance_names.insert(instance.name);
+    }
+    for (const auto& port : plan.ports) {
+      if (flatten && target.findBlockTerm(port.name)) throw std::invalid_argument("duplicate design port: " + port.name);
+      _port_names.insert(port.name);
+    }
+
+    _root.module.name = plan.top;
+    for (const auto& port : plan.hierarchical_ports) {
+      if (validPath(port.instance) && !hasLeafAncestor(port.instance)) {
+        static_cast<void>(scopeFor(port.instance));
+      }
+    }
+    std::vector<Scope*> scopes;
+    scopes.reserve(plan.instances.size());
+    for (const auto& cell : plan.instances) {
+      auto& key = instance_keys.emplace_back(cell.name);
+      const auto prefix = pathPrefix(key);
+      // Escaped leaf identifiers may contain the hierarchy separator.
+      if (!validPath(key) || hasLeafAncestor(prefix) || _scopes.contains(key)) {
+        key = temporaryName(_instance_names, [&](const auto& name) { return target.findInstance(name); });
+      }
+      const auto parent = pathPrefix(key);
+      scopes.push_back(parent.empty() ? &_root : &scopeFor(parent));
+    }
+
+    std::vector<Scope*> owners;
+    owners.reserve(plan.nets.size());
+    for (const auto& net : plan.nets) {
+      const auto found = _scopes.find(pathPrefix(net.name));
+      owners.push_back(found != _scopes.end() && validPath(net.name) ? found->second : &_root);
+    }
+    for (const auto& port : plan.ports) owners.at(port.net) = &_root;
+    for (std::size_t i = 0; i < plan.instances.size(); ++i) {
+      for (const auto& pin : plan.instances[i].pins) {
+        auto*& owner = owners.at(pin.net);
+        if (owner != &_root && owner != scopes[i] && !scopes[i]->path.starts_with(owner->path + '/')) owner = &_root;
+      }
+    }
+
+    for (std::size_t i = 0; i < plan.nets.size(); ++i) {
+      const auto& net = plan.nets[i];
+      auto name = net.name;
+      if (owners[i] != &_root) name = localName(net.name);
+      else if (net.name.find('/') != std::string::npos) {
+        name = temporaryName(_net_names, [&](const auto& key) { return target.findRegularNet(key); });
+      }
+      net_keys.push_back(owners[i] == &_root ? name : net.name);
+      owners[i]->local_nets.emplace(i, owners[i]->module.nets.size());
+      owners[i]->module.nets.push_back({std::move(name), toUse(net.type)});
+    }
+    for (const auto& port : plan.ports) {
+      auto name = port.name;
+      if (name.find('/') != std::string::npos) {
+        name = temporaryName(_port_names, [&](const auto& key) { return target.findBlockTerm(key); });
+      }
+      port_keys.push_back(name);
+      _root.module.ports.push_back({std::move(name), _root.local_nets.at(port.net), toIoDir(port.direction)});
+    }
+    for (std::size_t i = 0; i < plan.instances.size(); ++i) {
+      const auto& cell = plan.instances[i];
+      auto& scope = *scopes[i];
+      DesignModInst leaf{.name = std::string(localName(instance_keys[i])),
+                         .master = library.cellMasterStorage().findCellMaster(cell.master)};
+      for (const auto& pin : cell.pins) leaf.bindings.push_back({pin.name, localNet(scope, pin.net)});
+      scope.module.instances.push_back(std::move(leaf));
+    }
+    hierarchy.setTop(install(_root));
+  }
+
+  DesignHierarchyStorage hierarchy;
+  std::vector<std::string> net_keys;
+  std::vector<std::string> port_keys;
+  std::vector<std::string> instance_keys;
+
+ private:
+  struct Scope
+  {
+    DesignModule module;
+    std::string path;
+    std::map<std::size_t, std::size_t> local_nets;
+    std::map<std::size_t, std::string> parent_ports;
+    std::map<std::string, Scope> children;
+  };
+
+  static bool validPath(std::string_view path)
+  {
+    return !path.empty() && !path.starts_with('/') && !path.ends_with('/') && path.find("//") == std::string_view::npos;
+  }
+
+  static std::string_view pathPrefix(std::string_view path)
+  {
+    const auto separator = path.rfind('/');
+    return separator == std::string_view::npos ? std::string_view{} : path.substr(0, separator);
+  }
+
+  static std::string_view localName(std::string_view path) { return path.substr(path.rfind('/') + 1); }
+
+  bool hasLeafAncestor(std::string_view path) const
+  {
+    for (; !path.empty(); path = pathPrefix(path)) {
+      if (_instance_names.contains(path)) return true;
+    }
+    return false;
+  }
+
+  Scope& scopeFor(std::string_view path)
+  {
+    const auto found = _scopes.find(path);
+    if (found != _scopes.end()) return *found->second;
+    auto& parent = pathPrefix(path).empty() ? _root : scopeFor(pathPrefix(path));
+    auto& scope = parent.children[std::string(localName(path))];
+    scope.path = path;
+    scope.module.name = localName(path);
+    _scopes.emplace(scope.path, &scope);
+    return scope;
+  }
+
+  std::size_t localNet(Scope& scope, std::size_t canonical)
+  {
+    const auto [it, inserted] = scope.local_nets.try_emplace(canonical, scope.module.nets.size());
+    if (inserted) {
+      auto name = temporaryName(_net_names, [](const auto&) { return false; });
+      scope.parent_ports.emplace(canonical, name);
+      scope.module.nets.push_back({name});
+      scope.module.ports.push_back({std::move(name), it->second});
+    }
+    return it->second;
+  }
+
+  DesignModuleId install(Scope& scope)
+  {
+    for (auto& [name, child] : scope.children) {
+      DesignModInst instance{.name = name, .module = install(child)};
+      for (const auto& [canonical, port] : child.parent_ports) {
+        instance.bindings.push_back({port, localNet(scope, canonical)});
+      }
+      scope.module.instances.push_back(std::move(instance));
+    }
+    return hierarchy.addModule(std::move(scope.module));
+  }
+
+  std::string temporaryName(std::set<std::string, std::less<>>& names, const auto& exists)
+  {
+    for (;;) {
+      auto name = "__ecc_verilog_import_" + std::to_string(_next_name++);
+      if (!exists(name) && names.insert(name).second) return name;
+    }
+  }
+
+  Scope _root;
+  std::map<std::string, Scope*, std::less<>> _scopes;
+  std::set<std::string, std::less<>> _net_names;
+  std::set<std::string, std::less<>> _instance_names;
+  std::set<std::string, std::less<>> _port_names;
+  std::size_t _next_name = 0;
+};
+
 }
 
 VerilogNetlistImportError::VerilogNetlistImportError(std::size_t line, std::string message)
@@ -137,35 +311,76 @@ VerilogNetlistImportResult VerilogNetlistImportService::import(const VerilogNetl
     throw VerilogNetlistImportError(0, "failed to plan Verilog input");
   }
   result.design.reset();
-  const auto& plan = *planned.plan;
+  auto& plan = *planned.plan;
+  VerilogNetlistImportResult imported{.top_module = plan.top, .instances = plan.instances.size(),
+                                     .block_terms = plan.ports.size(), .nets = plan.nets.size(),
+                                     .aliases = plan.alias_count};
+  for (const auto& instance : plan.instances) imported.instance_terms += instance.pins.size();
+
   auto& design = _context.design();
-  if (!design.globalStorage().hasInfo()) design.globalStorage().setInfo(DesignInfo{.name = plan.top, .database_units_per_micron = 1000});
-
-  ConnectivityService connectivity(_context); InstanceService instance_service(_context); auto& netlist = design.netlistStorage();
-  std::vector<DesignNetId> net_ids;
-  net_ids.reserve(plan.nets.size());
-  for (const auto& net : plan.nets) {
-    const auto id = connectivity.createNet(DesignNet{.name = net.name, .use = toUse(net.type), .source = DesignNetSource::kNetlist});
-    net_ids.push_back(id);
-    if (!net.aliases.empty()) connectivity.setNetAliases(id, DesignNetAliases{net.aliases});
-  }
-
-  for (const auto& port : plan.ports) {
-    const auto term = connectivity.createBlockTerm(DesignBlockTerm{.name = port.name, .direction = toIoDir(port.direction), .use = DesignSignalUse::kSignal});
-    connectivity.connect(term, net_ids.at(port.net));
-  }
-
-  std::size_t instance_terms = 0;
-  for (const auto& cell : plan.instances) {
-    const auto master = library->cellMasterStorage().findCellMaster(cell.master);
-    const auto instance = instance_service.create(DesignInstance{.name = cell.name, .master = master, .source = DesignInstanceSource::kNetlist});
-    for (const auto& pin : cell.pins) {
-      const auto term = netlist.findInstanceTerm(instance, pin.name);
-      connectivity.connect(term, net_ids.at(pin.net));
-      ++instance_terms;
+  auto& netlist = design.netlistStorage();
+  try {
+    HierarchyProjection projection(plan, *library, netlist, options.flatten_hierarchy);
+    if (!options.flatten_hierarchy) {
+      imported.hierarchy = std::make_shared<DesignHierarchyStorage>(std::move(projection.hierarchy));
+      return imported;
     }
+
+    std::vector<DesignNetId> nets;
+    std::vector<DesignInstanceId> instances;
+    std::vector<DesignBlockTermId> ports;
+    nets.reserve(plan.nets.size());
+    instances.reserve(plan.instances.size());
+    ports.reserve(plan.ports.size());
+    const bool add_info = !design.globalStorage().hasInfo();
+    bool flattened = false;
+    try {
+      if (add_info) design.globalStorage().setInfo({.name = plan.top, .database_units_per_micron = 1000});
+      projection.hierarchy.flattenTo(netlist);
+      flattened = true;
+      for (const auto& key : projection.net_keys) nets.push_back(netlist.findRegularNet(key));
+      for (const auto& key : projection.instance_keys) instances.push_back(netlist.findInstance(key));
+      for (const auto& key : projection.port_keys) ports.push_back(netlist.findBlockTerm(key));
+      for (std::size_t i = 0; i < nets.size(); ++i) {
+        auto& net = plan.nets[i];
+        if (net.name != projection.net_keys[i]) {
+          auto value = netlist.net(nets[i]);
+          value.name = std::move(net.name);
+          netlist.updateNet(nets[i], std::move(value));
+        }
+        if (!net.aliases.empty()) netlist.setNetAliases(nets[i], {std::move(net.aliases)});
+      }
+      for (std::size_t i = 0; i < instances.size(); ++i) {
+        if (plan.instances[i].name != projection.instance_keys[i]) {
+          auto value = netlist.instance(instances[i]);
+          value.name = std::move(plan.instances[i].name);
+          netlist.updateInstance(instances[i], std::move(value));
+        }
+      }
+      for (std::size_t i = 0; i < ports.size(); ++i) {
+        auto value = netlist.blockTerm(ports[i]);
+        if (value.name != plan.ports[i].name || value.use != DesignSignalUse::kSignal) {
+          value.name = std::move(plan.ports[i].name);
+          value.use = DesignSignalUse::kSignal;
+          netlist.updateBlockTerm(ports[i], std::move(value));
+        }
+      }
+    } catch (...) {
+      if (flattened) {
+        for (const auto id : nets) netlist.disconnectAll(id);
+        for (const auto id : ports) static_cast<void>(netlist.destroyBlockTerm(id));
+        for (const auto id : instances) static_cast<void>(netlist.destroyInstance(id));
+        for (const auto id : nets) static_cast<void>(netlist.destroyNet(id));
+      }
+      if (add_info) design.designRegistry().registry().remove<DesignInfo>(design.rootId().entity());
+      throw;
+    }
+    _context.notifyAfter({.domains = DatabaseChangeDomain::kInstances | DatabaseChangeDomain::kConnectivity |
+                                    DatabaseChangeDomain::kGeometry,
+                          .instances = instances, .nets = nets});
+  } catch (const std::invalid_argument& error) {
+    throw VerilogNetlistImportError(0, error.what());
   }
-  return VerilogNetlistImportResult{.top_module = plan.top, .instances = plan.instances.size(), .instance_terms = instance_terms,
-                                    .block_terms = plan.ports.size(), .nets = net_ids.size(), .aliases = plan.alias_count};
+  return imported;
 }
 }  // namespace eccdb

@@ -30,7 +30,7 @@ if(TARGET eccdb_lef_import AND TARGET eccdb_def_import)
   list(APPEND _eccdb_design_test_sources DatabaseOpenTest.cpp)
 endif()
 if(TARGET eccdb_verilog_import AND TARGET eccdb_lef_import AND TARGET eccdb_def_import)
-  list(APPEND _eccdb_design_test_sources VerilogImportTest.cpp)
+  list(APPEND _eccdb_design_test_sources VerilogImportTest.cpp VerilogHierarchyImportTest.cpp)
 endif()
 
 add_executable(eccdb_design_test ${_eccdb_design_test_sources})

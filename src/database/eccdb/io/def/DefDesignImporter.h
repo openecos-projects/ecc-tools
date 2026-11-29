@@ -16,6 +16,9 @@ struct DefDesignImportDiagnostic
 {
   std::string statement;
   std::size_t occurrence_count = 0;
+  // Legacy fill diagnostics also identify forms stored in DEF extensions,
+  // outside the rectangle-only fill API and binary archive.
+  bool stored_in_def_extensions = false;
 };
 
 // One-shot importer from SI2 DEF callbacks into one empty DesignStore.

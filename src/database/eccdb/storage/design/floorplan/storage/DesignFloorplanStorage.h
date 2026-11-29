@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "design/DesignRegistry.h"
-#include "design/floorplan/model/FloorplanComponents.h"
+#include "design/floorplan/model/DefFloorplanComponents.h"
 #include "geometry/GeometryRegistry.h"
 
 namespace eccdb {
@@ -32,6 +32,15 @@ class DesignFloorplanStorage
   [[nodiscard]] registry_type& registry() noexcept { return _registry; }
   [[nodiscard]] const registry_type& registry() const noexcept { return _registry; }
   void rebindRoot(DesignRootId root) noexcept { _root = root; }
+
+  [[nodiscard]] const DefFloorplanExtensions* defExtensions() const noexcept
+  {
+    return _registry.try_get<DefFloorplanExtensions>(_root.entity());
+  }
+  DefFloorplanExtensions& editDefExtensions()
+  {
+    return _registry.get_or_emplace<DefFloorplanExtensions>(_root.entity());
+  }
 
   [[nodiscard]] DesignRowId createRow(DesignRow row);
   void updateRow(DesignRowId id, DesignRow row);
