@@ -14,6 +14,13 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../library" "${CMAKE_CURRENT_BINARY_DIR}/library")
 endif()
 
+if(NOT COMMAND eccdb_core_module)
+  function(eccdb_core_module target)
+    add_library(${target}_objects ${ARGN})
+    add_library(${target} ALIAS ${target}_objects)
+  endfunction()
+endif()
+
 if(NOT TARGET eccdb_entt OR NOT TARGET eccdb_library)
   message(FATAL_ERROR "eccdb_design requires eccdb_entt and eccdb_library")
 endif()
@@ -26,7 +33,7 @@ if(NOT ECCDB_DESIGN_ENTITY_BITS MATCHES "^(32|64)$")
   message(FATAL_ERROR "ECCDB_DESIGN_ENTITY_BITS must be 32 or 64")
 endif()
 
-add_library(eccdb_design
+eccdb_core_module(eccdb_design
   DesignStore.cpp
   common/DesignGeometryValidation.cpp
   geometry/DesignGeometryStorage.cpp
@@ -51,20 +58,20 @@ add_library(eccdb_design
   routing/storage/DesignRoutingDefinitions.cpp
   routing/view/WireRoutingView.cpp
 )
-target_compile_features(eccdb_design PUBLIC cxx_std_20)
-set_target_properties(eccdb_design PROPERTIES EXPORT_NAME design)
-target_include_directories(eccdb_design
+target_compile_features(eccdb_design_objects PUBLIC cxx_std_20)
+set_target_properties(eccdb_design_objects PROPERTIES EXPORT_NAME design)
+target_include_directories(eccdb_design_objects
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/..>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/eccdb/storage>
 )
-target_compile_definitions(eccdb_design
+target_compile_definitions(eccdb_design_objects
   PUBLIC
     ECCDB_DESIGN_ENTITY_BITS=${ECCDB_DESIGN_ENTITY_BITS}
 )
-target_link_libraries(eccdb_design
+target_link_libraries(eccdb_design_objects
   PUBLIC
     eccdb_entt
-    eccdb_library
+    eccdb_library_objects
     eccdb_boost_pfr
 )

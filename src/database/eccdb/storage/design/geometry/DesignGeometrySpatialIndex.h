@@ -91,7 +91,7 @@ class DesignGeometrySpatialIndex
   [[nodiscard]] std::optional<Rect> bounds(ShapeId id) const;
   [[nodiscard]] std::vector<ShapeId> queryLayerSample(uint64_t layer, Rect box, std::size_t max_candidates) const;
   [[nodiscard]] SpatialQueryPrefix<ShapeId> queryLayerPrefix(uint64_t layer, Rect box, std::size_t max_candidates,
-                                                             const std::atomic<bool>* cancel = nullptr) const;
+                                                             SpatialCancel cancel = {}) const;
 
   [[nodiscard]] std::vector<ShapeId> query(Rect box) const;
   [[nodiscard]] std::vector<ShapeId> query(Rect box, const GeometryQueryFilter& filter) const;

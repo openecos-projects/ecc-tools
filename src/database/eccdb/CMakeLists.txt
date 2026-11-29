@@ -15,7 +15,7 @@ set(ECCDB_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   set(ECCDB_STANDALONE ON)
-  project(eccdb LANGUAGES CXX)
+  project(eccdb LANGUAGES C CXX)
   enable_testing()
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -118,25 +118,30 @@ if(ECCDB_STANDALONE AND ECCDB_STANDALONE_LEF_DEF AND NOT TARGET verilog)
     "${CMAKE_CURRENT_BINARY_DIR}/standalone/verilog")
 endif()
 
+# Object modules use each other's compile requirements. The original target
+# names are link interfaces so every consumer uses the same implementation.
+add_library(eccdb_core_shared SHARED)
+add_library(EccDB::internal_core ALIAS eccdb_core_shared)
+set_target_properties(eccdb_core_shared PROPERTIES
+  EXPORT_NAME internal_core OUTPUT_NAME eccdb_core VERSION 1.0.0 SOVERSION 1)
+eccdb_storage_target(eccdb_core_shared)
+target_link_libraries(eccdb_core_shared PUBLIC eccdb_entt eccdb_boost_pfr)
+
+function(eccdb_core_module target)
+  add_library(${target}_objects OBJECT ${ARGN})
+  add_library(${target} INTERFACE)
+  target_link_libraries(${target} INTERFACE eccdb_core_shared)
+  target_sources(eccdb_core_shared PRIVATE $<TARGET_OBJECTS:${target}_objects>)
+  set_property(GLOBAL APPEND PROPERTY ECCDB_CORE_MODULES ${target})
+endfunction()
+
 add_subdirectory(storage)
 add_subdirectory(service)
 
-# The native SDK boundary is the stores plus their single-threaded services.
-# Keep this interface target separate from the Database owner so native users
-# can construct stores and services without acquiring a second DTO layer.
 add_library(eccdb_core INTERFACE)
 add_library(EccDB::core ALIAS eccdb_core)
 set_target_properties(eccdb_core PROPERTIES EXPORT_NAME core)
-target_compile_features(eccdb_core INTERFACE cxx_std_20)
-target_link_libraries(eccdb_core
-  INTERFACE
-    eccdb_context
-    eccdb_service
-    eccdb_geometry
-    eccdb_design
-    eccdb_library
-    eccdb_tech_database
-)
+target_link_libraries(eccdb_core INTERFACE eccdb_core_shared)
 
 # Operation-facing EccDB adaptors live at the SDK boundary.  They are only
 # meaningful in the full ecc-tools build, where the corresponding Operation
@@ -156,10 +161,37 @@ add_subdirectory(io/verilog)
 add_subdirectory(session)
 add_subdirectory(storage/design/hierarchy)
 if(TARGET eccdb_verilog_import)
-  target_link_libraries(eccdb_verilog_import PRIVATE eccdb_hierarchy)
+  target_link_libraries(eccdb_verilog_import_objects PRIVATE eccdb_hierarchy_objects)
 endif()
 add_subdirectory(database)
+
+get_property(_eccdb_modules GLOBAL PROPERTY ECCDB_CORE_MODULES)
+foreach(_target IN LISTS _eccdb_modules)
+  get_target_property(_name ${_target}_objects EXPORT_NAME)
+  if(_name)
+    set_target_properties(${_target} PROPERTIES EXPORT_NAME "${_name}")
+  endif()
+endforeach()
+target_compile_definitions(eccdb_core_shared PUBLIC ECCDB_DESIGN_ENTITY_BITS=${ECCDB_DESIGN_ENTITY_BITS})
+target_include_directories(eccdb_core_shared PUBLIC
+  $<BUILD_INTERFACE:${ECCDB_SOURCE_DIR}/io/thumbnail>)
+target_link_libraries(eccdb_core_shared PRIVATE ZLIB::ZLIB ecc_gds_writer EccDBV3::xxhash)
+target_link_libraries(eccdb_thumbnail INTERFACE $<BUILD_INTERFACE:ZLIB::ZLIB>)
+foreach(_dependency IN ITEMS lef def verilog EccDBV3::zstd)
+  if(TARGET ${_dependency})
+    target_link_libraries(eccdb_core_shared PRIVATE ${_dependency})
+  endif()
+endforeach()
+if(UNIX AND NOT APPLE)
+  set(_eccdb_core_map "${ECCDB_SOURCE_DIR}/cmake/eccdb_core.map")
+  target_link_options(eccdb_core_shared PRIVATE
+    "LINKER:--version-script,${_eccdb_core_map}" "LINKER:--exclude-libs,ALL" "LINKER:-z,defs")
+  set_property(TARGET eccdb_core_shared APPEND PROPERTY LINK_DEPENDS "${_eccdb_core_map}")
+  set_target_properties(eccdb_core_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
+
 add_subdirectory(viewer)
+add_subdirectory(bindings/c)
 
 if(ECCDB_BUILD_TESTS)
   add_subdirectory(tests/session)
@@ -238,40 +270,7 @@ set(ECCDB_INSTALL_CMAKEDIR
     CACHE STRING "Install directory for the EccDB CMake package")
 
 set(_eccdb_export_targets
-  eccdb_hierarchy
-  eccdb_session
-  eccdb_macro_tcl_export
-  eccdb_verilog_export
-  eccdb_entt
-  eccdb_boost_pfr
-  eccdb_geometry
-  eccdb_tech_layers
-  eccdb_tech_global
-  eccdb_tech_via_master
-  eccdb_tech_via_rule
-  eccdb_tech_via_rule_generate
-  eccdb_tech_non_default_rule
-  eccdb_tech_database
-  eccdb_library
-  eccdb_design
-  eccdb_context
-  eccdb_service
-  eccdb_core
-  eccdb_binary_persistence
-  eccdb_binary_v3
-  eccdb_binary_import
-  eccdb_binary_export
-  eccdb_lef_export
-  eccdb_def_export
-  eccdb_gds_export
-  eccdb_database_owner
-  eccdb_viewer
-)
-foreach(_target IN ITEMS eccdb_lef_import eccdb_def_import)
-  if(TARGET ${_target})
-    list(APPEND _eccdb_export_targets ${_target})
-  endif()
-endforeach()
+  eccdb_core_shared eccdb_core eccdb_entt eccdb_boost_pfr eccdb_viewer ${_eccdb_modules})
 
 # Licenses accompany both the native SDK and the Python runtime wheel.
 install(FILES
@@ -290,20 +289,9 @@ install(FILES
 )
 
 if(NOT ECCDB_INSTALL_SDK)
-  # ecc_py loads the database owner and optional LEF/DEF import boundaries.
-  # Keep SDK-only shared targets, such as eccdb_viewer, out of the wheel.
-  set(_eccdb_runtime_targets eccdb_database_owner)
-  foreach(_target IN ITEMS eccdb_lef_import eccdb_def_import)
-    if(TARGET ${_target})
-      list(APPEND _eccdb_runtime_targets ${_target})
-    endif()
-  endforeach()
-  if(_eccdb_runtime_targets)
-    install(TARGETS ${_eccdb_runtime_targets}
-      LIBRARY DESTINATION "ecc_tools_bin/lib"
-      RUNTIME DESTINATION "ecc_tools_bin/lib"
-    )
-  endif()
+  install(TARGETS eccdb_core_shared
+    LIBRARY DESTINATION "ecc_tools_bin/lib"
+    RUNTIME DESTINATION "ecc_tools_bin/lib")
   return()
 endif()
 
@@ -352,10 +340,6 @@ install(DIRECTORY "${ECCDB_ECC_TOOLS_ROOT}/src/third_party/entt/entt/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/third_party/entt/entt"
   FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
-set(ECCDB_V3_USES_ZSTD OFF)
-if(ECCDB_ZSTD_LIBRARY AND (ECCDB_ZSTD_INCLUDE_DIR OR ECCDB_ZSTD_SYSTEM_HEADER))
-  set(ECCDB_V3_USES_ZSTD ON)
-endif()
 configure_package_config_file(
   "${ECCDB_SOURCE_DIR}/cmake/EccDBConfig.cmake.in"
   "${CMAKE_CURRENT_BINARY_DIR}/EccDBConfig.cmake"
@@ -363,7 +347,7 @@ configure_package_config_file(
 )
 write_basic_package_version_file(
   "${CMAKE_CURRENT_BINARY_DIR}/EccDBConfigVersion.cmake"
-  VERSION "0.1.0"
+  VERSION "1.0.0"
   COMPATIBILITY SameMajorVersion
 )
 install(EXPORT EccDBTargets

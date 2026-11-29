@@ -15,6 +15,14 @@ namespace eccdb {
 
 class DesignStore;
 
+struct InstancePlacement
+{
+  DesignInstanceId instance;
+  Point origin;
+  DesignOrientation orientation;
+  DesignPlacementStatus status;
+};
+
 // Coordinates instance lifecycle changes that span the design netlist,
 // connectivity, geometry-cache and pin-access stores.  Read-only instance and
 // terminal traversal remains on DesignNetlistStorage; this service owns the
@@ -35,6 +43,8 @@ class InstanceService
              Point origin,
              DesignOrientation orientation,
              DesignPlacementStatus placement_status);
+  // Validate and allocate before publishing any placement in the batch.
+  void placeBatch(std::span<const InstancePlacement> placements);
   void move(DesignInstanceId instance, int32_t dx, int32_t dy);
   void rename(DesignInstanceId instance, std::string name);
 

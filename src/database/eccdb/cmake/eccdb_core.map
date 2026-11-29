@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: MulanPSL-2.0 */
+{
+  global:
+    extern "C++" {
+      eccdb::*;
+    };
+    _ZTI*N5eccdb*;
+    _ZTS*N5eccdb*;
+    _ZTV*N5eccdb*;
+    _ZTh*N5eccdb*;
+    _ZTv*N5eccdb*;
+  local: *;
+};

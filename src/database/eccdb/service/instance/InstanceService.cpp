@@ -244,6 +244,57 @@ void InstanceService::place(DesignInstanceId instance,
   update(instance, std::move(value));
 }
 
+void InstanceService::placeBatch(std::span<const InstancePlacement> placements)
+{
+  const auto write = _context.writeGuard();
+  auto& store = design();
+  auto& registry = store.designRegistry().registry();
+  std::vector<DesignInstanceId> instances;
+  std::vector<DesignNetId> nets;
+  instances.reserve(placements.size());
+  for (const auto& placement : placements) {
+    ensureInstance(placement.instance);
+    if (!isValidDesignOrientation(placement.orientation) || placement.status > DesignPlacementStatus::kCover) {
+      throw std::invalid_argument("invalid instance placement");
+    }
+
+    const auto related = connectedNets(placement.instance);
+    nets.insert(nets.end(), related.begin(), related.end());
+    instances.push_back(placement.instance);
+    // Ensure any derived bounds storage exists before applying the batch.
+    static_cast<void>(registry.get_or_emplace<GeometryBounds>(placement.instance.entity()));
+  }
+
+  const auto sortUnique = [](auto& ids) {
+    std::ranges::sort(ids, {}, [](auto id) { return id.packed(); });
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  };
+  sortUnique(instances);
+  sortUnique(nets);
+
+  bool changed = false;
+  for (const auto& placement : placements) {
+    auto& instance = registry.get<DesignInstance>(placement.instance.entity());
+    if (instance.origin == placement.origin && instance.orientation == placement.orientation
+        && instance.placement_status == placement.status) {
+      continue;
+    }
+    instance.origin = placement.origin;
+    instance.orientation = placement.orientation;
+    instance.placement_status = placement.status;
+    clearPinAccess(placement.instance);
+    invalidateInstanceBounds(placement.instance);
+    store.designRegistry().markInstanceChanged(placement.instance);
+    changed = true;
+  }
+
+  if (changed) {
+    store.designRegistry().markGeometryChanged();
+    notifyAfter(DatabaseChangeDomain::kInstances | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kPinAccess,
+                instances, nets);
+  }
+}
+
 void InstanceService::move(DesignInstanceId instance, int32_t dx, int32_t dy)
 {
   const auto write = _context.writeGuard();

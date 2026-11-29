@@ -523,7 +523,7 @@ std::vector<DesignGeometrySpatialIndex::ShapeId> DesignGeometrySpatialIndex::que
 
 SpatialQueryPrefix<DesignGeometrySpatialIndex::ShapeId> DesignGeometrySpatialIndex::queryLayerPrefix(uint64_t layer, Rect box,
                                                                                                      std::size_t max_candidates,
-                                                                                                     const std::atomic<bool>* cancel) const
+                                                                                                     SpatialCancel cancel) const
 {
   SpatialQueryPrefix<ShapeId> result;
   result.cancelled = detail::spatialQueryCancelled(cancel);

@@ -94,6 +94,15 @@ uint64_t dependencyHash(std::span<const char> data)
 BinaryV3FileHeader BinaryV3Archive::save(const std::filesystem::path& path, const ChipSession& session,
                                        BinaryDomainKind domain, BinaryWriteOptions options)
 {
+  uint64_t tech_hash = 0;
+  uint64_t library_hash = 0;
+  const auto chunks = encodeBundle(session, domain, tech_hash, library_hash);
+  return BinaryV3Writer::write(path, domain, chunks, options, tech_hash, library_hash);
+}
+
+std::vector<BinaryV3Chunk> BinaryV3Archive::encodeBundle(const ChipSession& session, BinaryDomainKind domain,
+                                                        uint64_t& tech_hash, uint64_t& library_hash)
+{
   if (domain < BinaryDomainKind::kTech || domain > BinaryDomainKind::kBundle) {
     throw std::invalid_argument("invalid Binary v3 archive domain");
   }
@@ -169,9 +178,24 @@ BinaryV3FileHeader BinaryV3Archive::save(const std::filesystem::path& path, cons
     encodePacks(chunks, session);
   }
   chunks.insert(chunks.begin(), encodeSymbols(symbols, design_symbol_count));
-  return BinaryV3Writer::write(path, domain, chunks, options,
-                               domain == BinaryDomainKind::kTech ? 0 : dependencyHash(raw(tech)),
-                               design_in_file ? dependencyHash(raw(library)) : 0);
+  tech_hash = domain == BinaryDomainKind::kTech ? 0 : dependencyHash(raw(tech));
+  library_hash = design_in_file ? dependencyHash(raw(library)) : 0;
+  return chunks;
+}
+
+std::unique_ptr<ChipSession> BinaryV3Archive::clone(const ChipSession& source)
+{
+  // Restore a detached snapshot in memory, preserving registry identities.
+  uint64_t tech_hash = 0;
+  uint64_t library_hash = 0;
+  const auto chunks = encodeBundle(source, BinaryDomainKind::kBundle, tech_hash, library_hash);
+  auto session = std::make_unique<ChipSession>();
+  restoreTech(*session, required(chunks, kTechRulesOpaque).bytes);
+  restoreLibrary(*session, archiveSection<LibMastersHeader>(required(chunks, kLibMastersPod)));
+  BinaryV3FileHeader header{};
+  if constexpr (sizeof(DesignEntity) == 8) header.flags |= kEntity64;
+  restoreDesign(*session, chunks, header);
+  return session;
 }
 
 void BinaryV3Archive::restoreTech(ChipSession& session, std::span<const char> data)
@@ -243,6 +267,11 @@ void BinaryV3Archive::restoreDesign(ChipSession& session, std::span<const Binary
 std::unique_ptr<ChipSession> BinaryV3Archive::load(const std::filesystem::path& path, const BinaryDependencies& dependencies)
 {
   BinaryV3Reader reader(path);
+  return load(reader, dependencies);
+}
+
+std::unique_ptr<ChipSession> BinaryV3Archive::load(BinaryV3Reader& reader, const BinaryDependencies& dependencies)
+{
   const auto domain = static_cast<BinaryDomainKind>(reader.header().domain_kind);
   const auto require = [&reader](std::initializer_list<BinaryV3ChunkType> types) {
     for (const auto type : types) {

@@ -25,7 +25,13 @@ class BinaryV3Archive
   [[nodiscard]] static std::unique_ptr<ChipSession> load(const std::filesystem::path& path,
                                                           const BinaryDependencies& dependencies = {});
 
+  [[nodiscard]] static std::unique_ptr<ChipSession> load(BinaryV3Reader& reader,
+                                                          const BinaryDependencies& dependencies = {});
+  [[nodiscard]] static std::unique_ptr<ChipSession> clone(const ChipSession& session);
+
  private:
+  static std::vector<BinaryV3Chunk> encodeBundle(const ChipSession& session, BinaryDomainKind domain,
+                                                  uint64_t& tech_hash, uint64_t& library_hash);
   static void restoreTech(ChipSession& session, std::span<const char> data);
   static void restoreLibrary(ChipSession& session, std::span<const char> data);
   static void restoreDesign(ChipSession& session, std::span<const BinaryV3Chunk> chunks,
