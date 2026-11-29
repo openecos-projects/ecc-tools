@@ -52,7 +52,7 @@ std::vector<DesignNetId> InstanceService::connectedNets(DesignInstanceId instanc
   for (const auto pin : pins) {
     const auto& value = netlist.instanceTerm(pin);
     appendUnique(nets, value.net);
-    appendUnique(nets, value.special_net);
+    appendUnique(nets, netlist.specialNetForInstancePin(pin));
   }
   return nets;
 }
@@ -123,17 +123,14 @@ bool InstanceService::destroy(DesignInstanceId instance)
   }
   std::vector<std::pair<DesignGroupId, DesignGroup>> groups_to_update;
   std::vector<DesignBlockageId> blockages_to_destroy;
-  for (const auto group_id : constraints.groups()) {
-    const auto& group = constraints.group(group_id);
-    if (std::find(group.instances.begin(), group.instances.end(), instance) != group.instances.end()) {
-      auto replacement = group;
+  for (const auto entity : constraints.instanceConstraints(instance)) {
+    const DesignGroupId group_id{entity};
+    if (constraints.contains(group_id)) {
+      auto replacement = constraints.group(group_id);
       std::erase(replacement.instances, instance);
       groups_to_update.emplace_back(group_id, std::move(replacement));
-    }
-  }
-  for (const auto blockage_id : constraints.blockages()) {
-    if (constraints.blockage(blockage_id).component == instance) {
-      blockages_to_destroy.push_back(blockage_id);
+    } else {
+      blockages_to_destroy.emplace_back(entity);
     }
   }
   const bool storage_destroys_geometry = !netlist.instance(instance).region_bounds.empty() || !blockages_to_destroy.empty();

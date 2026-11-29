@@ -784,12 +784,13 @@ void PhysicalDesignService::forEachNetPin(DesignNetId net, const PhysicalNetPinV
   const auto& design_registry = _design.designRegistry().registry();
   const auto& netlist = _design.netlistStorage();
   if (visitor.instance_pin) {
-    if (const auto* connections = design_registry.try_get<const DesignNetInstancePins>(net.entity()); connections != nullptr) {
-      for (const auto pin_id : connections->values) {
-        const auto& pin = netlist.instanceTerm(pin_id);
-        visitor.instance_pin(pin_id, pin, *pin.instance_ptr, *pin.master_term_ptr);
+    const auto& terms = _library.masterTermStorage();
+    netlist.forEachConnectedInstancePin(net, [&](const auto pin_id) {
+      const auto& pin = netlist.instanceTerm(pin_id);
+      if (terms.contains(pin.master_term)) {
+        visitor.instance_pin(pin_id, pin, netlist.instance(pin.instance), terms.masterTerm(pin.master_term));
       }
-    }
+    });
   }
   if (visitor.io_pin) {
     if (const auto* connections = design_registry.try_get<const DesignNetIoPins>(net.entity()); connections != nullptr) {
@@ -816,7 +817,7 @@ bool PhysicalDesignService::isNetConnectedByAbutment(DesignNetId net) const
 {
   const auto& netlist = _design.netlistStorage();
   const auto instance_pins = netlist.instancePins(net);
-  if (instance_pins.size() > 2u || !netlist.ioPins(net).empty()) {
+  if (instance_pins.size() > 2u || !netlist.ioPins(net).empty() || netlist.specialNetWildcard(net) != nullptr) {
     return false;
   }
 

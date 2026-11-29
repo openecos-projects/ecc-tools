@@ -426,8 +426,8 @@ struct NetSkipInfo
   int32_t port_pin_count = 0;
 };
 
-using NetSkipCache = entt::dense_map<uint32_t, NetSkipInfo>;
-using NetIndexMap = entt::dense_map<uint32_t, int32_t>;
+using NetSkipCache = entt::dense_map<uint64_t, NetSkipInfo>;
+using NetIndexMap = entt::dense_map<uint64_t, int32_t>;
 
 NetSkipInfo analyzeNetSkip(const eccdb::DesignStore& design, const eccdb::LibraryStore& library,
                            eccdb::DesignNetId net)
@@ -475,7 +475,7 @@ bool netIsSkipping(const eccdb::DesignStore& design, const eccdb::LibraryStore& 
   if (!net) {
     return true;
   }
-  const auto key = static_cast<uint32_t>(net.packed());
+  const auto key = net.packed();
   auto it = cache.find(key);
   if (it == cache.end()) {
     it = cache.emplace(key, analyzeNetSkip(design, library, net)).first;
@@ -488,10 +488,10 @@ NetIndexMap netIndexMap(const eccdb::DesignStore& design)
   NetIndexMap map;
   int32_t index = 0;
   for (const auto net_id : design.netlistStorage().regularNets()) {
-    map.emplace(static_cast<uint32_t>(net_id.packed()), index++);
+    map.emplace(net_id.packed(), index++);
   }
   for (const auto net_id : design.netlistStorage().specialNets()) {
-    map.emplace(static_cast<uint32_t>(net_id.packed()), index++);
+    map.emplace(net_id.packed(), index++);
   }
   return map;
 }
@@ -501,7 +501,7 @@ int32_t netIndex(eccdb::DesignNetId net, const NetIndexMap& net_index_map)
   if (!net) {
     return -1;
   }
-  const auto it = net_index_map.find(static_cast<uint32_t>(net.packed()));
+  const auto it = net_index_map.find(net.packed());
   return it == net_index_map.end() ? -1 : it->second;
 }
 
@@ -1308,8 +1308,8 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
       const auto& pin = design.netlistStorage().instancePin(pin_id);
       int32_t net_idx = -1;
       const auto pin_net = instancePinNet(pin);
-      if (pin.special_net) {
-        net_idx = netIndex(pin.special_net, net_index_map);
+      if (const auto special_net = design.netlistStorage().specialNetForInstancePin(pin_id)) {
+        net_idx = netIndex(special_net, net_index_map);
       } else if (!netIsSkipping(design, library, pin_net, skip_cache)) {
         net_idx = netIndex(pin_net, net_index_map);
       }

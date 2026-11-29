@@ -5,6 +5,8 @@
 
 #include <entt/entt.hpp>
 
+#include "common/SymbolTable.h"
+
 #include "design/common/DesignTypes.h"
 #include "geometry/GeometryRegistry.h"
 
@@ -26,7 +28,11 @@ class DesignRegistry
   [[nodiscard]] uint64_t geometryEpoch() const noexcept { return _geometry_epoch; }
   void markGeometryChanged() noexcept { ++_geometry_epoch; }
 
+  [[nodiscard]] SymbolTable& symbols() noexcept { return _symbols; }
+  [[nodiscard]] const SymbolTable& symbols() const noexcept { return _symbols; }
+
  private:
+  SymbolTable _symbols;
   registry_type _registry;
   GeometryRegistry _geometry;
   uint64_t _geometry_epoch = 1;

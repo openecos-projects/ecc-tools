@@ -1016,6 +1016,11 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
     } else {
       output << "- " << net.name;
     }
+    if (const auto* wildcard = netlist.specialNetWildcard(id)) {
+      for (const auto& selector : wildcard->selectors) {
+        output << "\n  ( * " << selector.term_name << " )";
+      }
+    }
     for (std::size_t index = first_instance_pin; index < instance_pins.size(); ++index) {
       const auto pin_id = instance_pins[index];
       const auto& pin = netlist.instancePin(pin_id);
@@ -1479,7 +1484,15 @@ void DefDesignExporter::write(std::ostream& stream) const
     output << "END GROUPS\n\n";
   }
 
-  writeNetSection(output, _design, names, netlist.specialNets(), "SPECIALNETS");
+  auto special_nets = netlist.specialNets();
+  // Emit overlapping wildcard declarations in their original order.
+  const auto wildcard_order = [&](DesignNetId net) {
+    const auto* wildcard = netlist.specialNetWildcard(net);
+    return wildcard == nullptr ? UINT64_MAX : wildcard->selectors.front().order;
+  };
+  std::stable_sort(special_nets.begin(), special_nets.end(),
+                   [&](auto lhs, auto rhs) { return wildcard_order(lhs) < wildcard_order(rhs); });
+  writeNetSection(output, _design, names, special_nets, "SPECIALNETS");
   writeNetSection(output, _design, names, netlist.regularNets(), "NETS");
   output << "END DESIGN\n";
   output.flush();

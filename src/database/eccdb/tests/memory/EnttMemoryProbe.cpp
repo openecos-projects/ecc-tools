@@ -383,25 +383,9 @@ MemoryBreakdown memoryBreakdown(const DesignStore& design, uint64_t allocator_in
   }
   for (const auto entity : registry.view<const DesignInstancePins>()) {
     const auto& pins = registry.get<const DesignInstancePins>(entity);
-    using InstanceTermNameIndex = std::remove_cvref_t<decltype(pins.names)>;
-    const auto name_capacity_lower_bound = static_cast<uint64_t>(pins.names.size());
-    const auto bucket_count = static_cast<uint64_t>(pins.names.bucket_count());
-    const auto name_capacity_bytes_lower_bound
-        = name_capacity_lower_bound * (sizeof(std::size_t) + sizeof(typename InstanceTermNameIndex::value_type));
-    const auto bucket_bytes_lower_bound = bucket_count * sizeof(std::size_t);
     const auto id_vector_capacity_bytes = static_cast<uint64_t>(pins.values.capacity()) * sizeof(DesignInstancePinId);
-    result.instance_term_name_index_count += pins.names.size();
-    result.instance_term_name_index_capacity_lower_bound += name_capacity_lower_bound;
-    result.instance_term_name_index_capacity_bytes_lower_bound += name_capacity_bytes_lower_bound;
-    result.instance_term_name_index_bucket_count += bucket_count;
-    result.instance_term_name_index_bucket_bytes_lower_bound += bucket_bytes_lower_bound;
     result.instance_term_id_vector_capacity_bytes += id_vector_capacity_bytes;
-    result.netlist_nested_capacity_bytes
-        += name_capacity_bytes_lower_bound + bucket_bytes_lower_bound + id_vector_capacity_bytes;
-    for (const auto& [name, unused] : pins.names) {
-      static_cast<void>(unused);
-      result.dynamic_string_capacity_estimate_bytes += dynamicStringCapacityBytes(name);
-    }
+    result.netlist_nested_capacity_bytes += id_vector_capacity_bytes;
   }
   for (const auto entity : registry.view<const DesignNetInstancePins>()) {
     result.netlist_nested_capacity_bytes

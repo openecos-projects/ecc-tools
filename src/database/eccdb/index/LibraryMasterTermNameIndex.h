@@ -5,7 +5,7 @@
 
 #include <cstddef>
 #include <functional>
-#include <string>
+#include <string_view>
 
 #include <entt/container/dense_map.hpp>
 #include <entt/entity/component.hpp>
@@ -24,7 +24,7 @@ struct LibraryMasterTermNameIndexEntry
 // Derived, non-persistent map attached to each LibraryCellMaster. The ordinal
 // follows LibraryCellMaster::terms and is rebuilt after a restore.
 using LibraryMasterTermNameIndex
-    = entt::dense_map<std::string, LibraryMasterTermNameIndexEntry, index::TransparentStringHash, std::equal_to<>>;
+    = entt::dense_map<std::string_view, LibraryMasterTermNameIndexEntry, index::TransparentStringHash, std::equal_to<>>;
 
 }  // namespace eccdb
 

@@ -14,6 +14,12 @@
 
 namespace eccdb {
 
+// Derived from group membership and component-owned blockages.
+struct DesignInstanceConstraintReferences
+{
+  std::vector<DesignEntity> values;
+};
+
 enum class DesignRegionType : uint8_t
 {
   kFence,

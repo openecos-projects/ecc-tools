@@ -12,9 +12,38 @@
 #include "tech/TechRegistry.h"
 #include "tech/common/TechLayerTypes.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
+#include "common/VectorCapacity.h"
 
 namespace eccdb {
 namespace {
+
+// Allocate before publishing a constraint so the reverse link can be added
+// without allocating after the forward relation changes.
+void prepareInstanceReference(DesignRegistry::registry_type& registry, DesignInstanceId id)
+{
+  if (id) {
+    detail::reserveAppendSlot(registry.get_or_emplace<DesignInstanceConstraintReferences>(id.entity()).values);
+  }
+}
+
+void addInstanceReference(DesignRegistry::registry_type& registry, DesignInstanceId id, DesignEntity constraint)
+{
+  if (id) {
+    registry.get<DesignInstanceConstraintReferences>(id.entity()).values.push_back(constraint);
+  }
+}
+
+void removeInstanceReference(DesignRegistry::registry_type& registry, DesignInstanceId id, DesignEntity constraint)
+{
+  if (id) {
+    auto& values = registry.get<DesignInstanceConstraintReferences>(id.entity()).values;
+    const auto found = std::find(values.begin(), values.end(), constraint);
+    if (found != values.end()) {
+      *found = values.back();
+      values.pop_back();
+    }
+  }
+}
 
 bool isValidRegionType(DesignRegionType type)
 {
@@ -138,12 +167,18 @@ std::vector<DesignRegionId> DesignConstraintStorage::regions() const
 DesignGroupId DesignConstraintStorage::createGroup(DesignGroup group)
 {
   validateGroup(group);
+  for (const auto member : group.instances) {
+    prepareInstanceReference(_registry, member);
+  }
   const auto entity = _registry.create();
   try {
     _registry.emplace<DesignGroup>(entity, std::move(group));
   } catch (...) {
     _registry.destroy(entity);
     throw;
+  }
+  for (const auto member : _registry.get<const DesignGroup>(entity).instances) {
+    addInstanceReference(_registry, member, entity);
   }
   return DesignGroupId{entity};
 }
@@ -152,13 +187,25 @@ void DesignConstraintStorage::updateGroup(DesignGroupId id, DesignGroup group)
 {
   ensureGroup(id);
   validateGroup(group, id);
-  _registry.replace<DesignGroup>(id.entity(), std::move(group));
+  for (const auto member : group.instances) {
+    prepareInstanceReference(_registry, member);
+  }
+  for (const auto member : this->group(id).instances) {
+    removeInstanceReference(_registry, member, id.entity());
+  }
+  const auto& updated = _registry.replace<DesignGroup>(id.entity(), std::move(group));
+  for (const auto member : updated.instances) {
+    addInstanceReference(_registry, member, id.entity());
+  }
 }
 
 bool DesignConstraintStorage::destroyGroup(DesignGroupId id)
 {
   if (!contains(id)) {
     return false;
+  }
+  for (const auto member : group(id).instances) {
+    removeInstanceReference(_registry, member, id.entity());
   }
   _registry.destroy(id.entity());
   return true;
@@ -194,6 +241,7 @@ std::vector<DesignGroupId> DesignConstraintStorage::groups() const
 DesignBlockageId DesignConstraintStorage::createBlockage(DesignBlockageInput blockage)
 {
   validateBlockage(blockage);
+  prepareInstanceReference(_registry, blockage.component);
   const auto entity = _registry.create();
   const DesignBlockageId id{entity};
   DesignBlockage materialized;
@@ -207,6 +255,7 @@ DesignBlockageId DesignConstraintStorage::createBlockage(DesignBlockageInput blo
     }
     throw;
   }
+  addInstanceReference(_registry, this->blockage(id).component, id.entity());
   _design_registry.markGeometryChanged();
   return id;
 }
@@ -215,6 +264,7 @@ void DesignConstraintStorage::updateBlockage(DesignBlockageId id, DesignBlockage
 {
   ensureBlockage(id);
   validateBlockage(blockage);
+  prepareInstanceReference(_registry, blockage.component);
   const auto old = this->blockage(id);
   auto replacement = materializeBlockage(id, std::move(blockage));
   try {
@@ -223,6 +273,8 @@ void DesignConstraintStorage::updateBlockage(DesignBlockageId id, DesignBlockage
     destroyBlockageGeometry(replacement);
     throw;
   }
+  removeInstanceReference(_registry, old.component, id.entity());
+  addInstanceReference(_registry, this->blockage(id).component, id.entity());
   destroyBlockageGeometry(old);
   _design_registry.markGeometryChanged();
 }
@@ -233,6 +285,7 @@ bool DesignConstraintStorage::destroyBlockage(DesignBlockageId id)
     return false;
   }
   const auto value = blockage(id);
+  removeInstanceReference(_registry, value.component, id.entity());
   _registry.destroy(id.entity());
   destroyBlockageGeometry(value);
   _design_registry.markGeometryChanged();
@@ -257,24 +310,33 @@ std::vector<DesignBlockageId> DesignConstraintStorage::blockages() const
 
 bool DesignConstraintStorage::referencesInstance(DesignInstanceId id) const
 {
-  if (!id) {
-    return false;
-  }
-  const auto group_view = _registry.view<const DesignGroup>();
-  for (const auto entity : group_view) {
-    for (const auto member : group_view.get<const DesignGroup>(entity).instances) {
-      if (member == id) {
-        return true;
-      }
+  return !instanceConstraints(id).empty();
+}
+
+std::span<const DesignEntity> DesignConstraintStorage::instanceConstraints(DesignInstanceId id) const
+{
+  const auto* references = _registry.try_get<const DesignInstanceConstraintReferences>(id.entity());
+  return references == nullptr ? std::span<const DesignEntity>{} : std::span<const DesignEntity>{references->values};
+}
+
+void DesignConstraintStorage::rebuildInstanceReferences()
+{
+  _registry.clear<DesignInstanceConstraintReferences>();
+  const auto add = [&](DesignInstanceId id, DesignEntity entity) {
+    if (id && (!_registry.valid(id.entity()) || !_registry.all_of<DesignInstance>(id.entity()))) {
+      throw std::logic_error("restored constraint references an invalid design instance");
+    }
+    prepareInstanceReference(_registry, id);
+    addInstanceReference(_registry, id, entity);
+  };
+  for (const auto [entity, group] : _registry.view<const DesignGroup>().each()) {
+    for (const auto member : group.instances) {
+      add(member, entity);
     }
   }
-  const auto blockage_view = _registry.view<const DesignBlockage>();
-  for (const auto entity : blockage_view) {
-    if (blockage_view.get<const DesignBlockage>(entity).component == id) {
-      return true;
-    }
+  for (const auto [entity, blockage] : _registry.view<const DesignBlockage>().each()) {
+    add(blockage.component, entity);
   }
-  return false;
 }
 
 uint32_t DesignConstraintStorage::regionCount() const
@@ -311,7 +373,7 @@ void DesignConstraintStorage::validateGroup(const DesignGroup& value, DesignGrou
     throw std::invalid_argument("design group region and flags are inconsistent");
   }
 
-  entt::dense_set<uint32_t> members;
+  entt::dense_set<uint64_t> members;
   members.reserve(value.instances.size());
   for (const auto instance : value.instances) {
     if (!instance || !_registry.valid(instance.entity()) || !_registry.all_of<DesignInstance>(instance.entity())

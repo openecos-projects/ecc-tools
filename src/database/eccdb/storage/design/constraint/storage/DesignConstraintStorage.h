@@ -63,6 +63,8 @@ class DesignConstraintStorage
   }
   [[nodiscard]] std::vector<DesignBlockageId> blockages() const;
 
+  void rebuildInstanceReferences();
+  [[nodiscard]] std::span<const DesignEntity> instanceConstraints(DesignInstanceId id) const;
   [[nodiscard]] bool referencesInstance(DesignInstanceId id) const;
   [[nodiscard]] uint32_t regionCount() const;
   [[nodiscard]] uint32_t groupCount() const;

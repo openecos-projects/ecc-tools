@@ -186,6 +186,18 @@ struct MasterTermPointerTable
 struct BenchInstancePinLookupSlot
 {
   const eccdb::DesignInstanceTerms* terms = nullptr;
+  const eccdb::LibraryMasterTermNameIndex* names = nullptr;
+
+  [[nodiscard]] eccdb::DesignInstancePinId find(std::string_view name) const
+  {
+    if (names == nullptr) {
+      return {};
+    }
+    const auto found = names->find(name);
+    return found == names->end() || found->second.ordinal >= terms->values.size()
+               ? eccdb::DesignInstancePinId{}
+               : terms->values[found->second.ordinal];
+  }
 };
 
 struct BenchInstancePinLookupTable
@@ -860,6 +872,8 @@ void validateMasterTermPointerTable(const eccdb::PhysicalDesignService& physical
     const auto index = static_cast<std::size_t>(entt::to_entity(instance_id.entity()));
     auto& slot = table.slots[index];
     slot.terms = &design_registry.get<const eccdb::DesignInstanceTerms>(instance_id.entity());
+    const auto master = design_registry.get<const eccdb::DesignInstance>(instance_id.entity()).master;
+    slot.names = physical.library().libraryRegistry().registry().try_get<const eccdb::LibraryMasterTermNameIndex>(master.entity());
     ++table.instances;
   }
   table.build_ns = elapsedNs(begin);
@@ -889,9 +903,7 @@ void validateBenchInstancePinLookupTable(const eccdb::PhysicalDesignService& phy
   for (const auto& probe : cache.pins) {
     const auto& slot = table.get(probe.instance);
     require(slot.terms != nullptr, "shadow instance-pin lookup has a null component pointer");
-    const auto found = slot.terms->names.find(probe.term_name);
-    require(found != slot.terms->names.end(), "shadow instance-pin lookup is missing a master-term name");
-    require(found->second == probe.expected,
+    require(slot.find(probe.term_name) == probe.expected,
             "shadow instance-pin lookup result differs from the service result");
   }
 }
@@ -988,8 +1000,7 @@ void validateBenchCachedPinTable(const eccdb::PhysicalDesignService& physical, c
   for (const auto index : cache.query_indices.pins) {
     const auto& probe = cache.pins[index];
     const auto& slot = table.get(probe.instance);
-    const auto found = slot.terms->names.find(probe.term_name);
-    const auto id = found == slot.terms->names.end() ? eccdb::DesignInstancePinId{} : found->second;
+    const auto id = slot.find(probe.term_name);
     checksum = foldChecksum(checksum, static_cast<uint64_t>(id.packed()));
   }
   return checksum;

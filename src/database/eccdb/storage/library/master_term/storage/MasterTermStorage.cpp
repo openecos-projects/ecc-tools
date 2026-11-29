@@ -13,17 +13,10 @@
 #include "common/GeometryBounds.h"
 #include "library/master_port/model/MasterPortComponents.h"
 
+#include "common/DenseMapCapacity.h"
+
 namespace eccdb {
 namespace {
-
-void reserveNameInsert(LibraryMasterTermNameIndex& index)
-{
-  const auto next_size = index.size() + 1u;
-  const auto bucket_capacity = static_cast<std::size_t>(static_cast<float>(index.bucket_count()) * index.max_load_factor());
-  if (next_size > bucket_capacity) {
-    index.reserve(std::max(next_size, index.size() * 2u));
-  }
-}
 
 bool isCurrentMasterTermNameEntry(const LibraryMasterTermStorage::registry_type& registry, LibraryCellMasterId owner,
                                   std::string_view name, const LibraryMasterTermNameIndexEntry& entry)
@@ -43,7 +36,7 @@ bool isCurrentMasterTermNameEntry(const LibraryMasterTermStorage::registry_type&
 }
 
 LibraryMasterTermNameIndex makeMasterTermNameIndex(const LibraryMasterTermStorage::registry_type& registry,
-                                                   LibraryCellMasterId owner)
+                                                   LibraryCellMasterId owner, SymbolTable& symbols)
 {
   LibraryMasterTermNameIndex result;
   if (!owner || !registry.valid(owner.entity()) || !registry.all_of<LibraryCellMaster>(owner.entity())) {
@@ -61,7 +54,7 @@ LibraryMasterTermNameIndex makeMasterTermNameIndex(const LibraryMasterTermStorag
     if (term.master != owner) {
       throw std::logic_error("corrupt library master-term owner");
     }
-    static_cast<void>(result.try_emplace(term.name, LibraryMasterTermNameIndexEntry{.term = id, .ordinal = ordinal}));
+    static_cast<void>(result.try_emplace(symbols.view(symbols.intern(term.name)), LibraryMasterTermNameIndexEntry{.term = id, .ordinal = ordinal}));
   }
   return result;
 }
@@ -78,8 +71,8 @@ void updateMasterTermNameIndexForRename(LibraryMasterTermNameIndex& index,
   const auto found = index.find(new_name);
   const LibraryMasterTermNameIndexEntry entry{.term = id, .ordinal = ordinal};
   if (found == index.end()) {
-    reserveNameInsert(index);
-    static_cast<void>(index.emplace(std::string{new_name}, entry));
+    detail::reserveDenseMapInsert(index);
+    static_cast<void>(index.emplace(new_name, entry));
   } else if (!isCurrentMasterTermNameEntry(registry, owner, new_name, found->second)) {
     found->second = entry;
   }
@@ -109,7 +102,7 @@ LibraryMasterTermId LibraryMasterTermStorage::createMasterTerm(LibraryCellMaster
 LibraryMasterTermId LibraryMasterTermStorage::createMasterTermTrusted(LibraryCellMasterId owner, LibraryMasterTerm term)
 {
   ensureMaster(owner);
-  const auto name = term.name;
+  const auto name = _symbols.view(_symbols.intern(term.name));
   term.master = owner;
   term.ports.clear();
 
@@ -126,7 +119,7 @@ LibraryMasterTermId LibraryMasterTermStorage::createMasterTermTrusted(LibraryCel
     }
     // Reserve before mutating the registry so dense_map insertion cannot need
     // a rehash after the term has been made visible.
-    reserveNameInsert(*index);
+    detail::reserveDenseMapInsert(*index);
     entity = _registry.create();
     id = LibraryMasterTermId{*entity};
     _registry.emplace<LibraryMasterTerm>(*entity, std::move(term));
@@ -251,8 +244,8 @@ void LibraryMasterTermStorage::updateMasterTerm(LibraryMasterTermId id, LibraryM
   const auto ordinal = static_cast<std::size_t>(position - terms.begin());
 
   const auto* current_index = _registry.try_get<const LibraryMasterTermNameIndex>(master.entity());
-  auto next_index = current_index == nullptr ? makeMasterTermNameIndex(_registry, master) : *current_index;
-  updateMasterTermNameIndexForRename(next_index, _registry, master, id, ordinal, stored.name, term.name);
+  auto next_index = current_index == nullptr ? makeMasterTermNameIndex(_registry, master, _symbols) : *current_index;
+  updateMasterTermNameIndexForRename(next_index, _registry, master, id, ordinal, stored.name, _symbols.view(_symbols.intern(term.name)));
 
   if (current_index != nullptr) {
     auto& index = _registry.get<LibraryMasterTermNameIndex>(master.entity());
@@ -337,7 +330,7 @@ void LibraryMasterTermStorage::rebuildNameIndexes()
   pending.reserve(_registry.storage<LibraryCellMaster>().size());
   for (const auto entity : masters) {
     pending.push_back(PendingIndex{.entity = entity,
-                                   .index = makeMasterTermNameIndex(_registry, LibraryCellMasterId{entity}),
+                                   .index = makeMasterTermNameIndex(_registry, LibraryCellMasterId{entity}, _symbols),
                                    .had_index = _registry.all_of<LibraryMasterTermNameIndex>(entity)});
   }
 

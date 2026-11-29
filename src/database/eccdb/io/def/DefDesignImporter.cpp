@@ -779,7 +779,8 @@ void rollbackImport(DesignStore& design) noexcept
       registry.remove<DesignDieArea>(design.rootId().entity());
     }
     design.netlistStorage().rebuildNameIndexes();
-    design.netlistStorage().rebuildLibraryCaches();
+    design.netlistStorage().rebuildSpecialNetWildcards();
+    design.netlistStorage().validateRestoredInstancePins();
     design.routingStorage().rebuildWireIndex();
   } catch (...) {
   }
@@ -842,7 +843,6 @@ void directConnectIoPin(DirectContext& context, DesignIoPinId pin_id, DesignNetI
     return;
   }
   if (previous) {
-    netlist.disconnect(pin_id, previous);
     context.diagnostics["DUPLICATE NET CONNECTION"] += 1;
   }
   netlist.connect(pin_id, net_id);
@@ -857,7 +857,6 @@ void directConnectInstancePin(DirectContext& context, DesignInstancePinId pin_id
     return;
   }
   if (previous) {
-    netlist.disconnect(pin_id, previous);
     context.diagnostics["DUPLICATE NET CONNECTION"] += 1;
   }
   netlist.connect(pin_id, net_id);
@@ -880,12 +879,7 @@ void directConnect(DirectContext& context, DesignNetId net_id, bool special, std
     if (!special) {
       throw std::runtime_error("wildcard COMPONENT connection is only valid for SPECIALNETS");
     }
-    for (const auto instance_id : netlist.instances()) {
-      const auto pin_id = netlist.findInstancePin(instance_id, pin);
-      if (pin_id) {
-        directConnectInstancePin(context, pin_id, net_id, special);
-      }
-    }
+    netlist.addSpecialNetWildcard(net_id, pin);
     return;
   }
   const auto instance_id = netlist.findInstance(instance);
@@ -1589,7 +1583,7 @@ int directGroupCallback(defrCallbackType_e type, defiGroup* source, defiUserData
         group.region = region;
       }
     }
-    entt::dense_set<uint32_t> added;
+    entt::dense_set<uint64_t> added;
     for (const auto& pattern : context.current_group->member_patterns) {
       for (const auto id : context.design.netlistStorage().instances()) {
         if (globMatches(pattern, context.design.netlistStorage().instance(id).name) && added.emplace(id.packed()).second) group.instances.push_back(id);

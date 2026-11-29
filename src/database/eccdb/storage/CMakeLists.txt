@@ -3,8 +3,10 @@
 
 add_library(eccdb_geometry
   geometry/PolygonRectDecomposer.cpp
+  common/SymbolTable.cpp
 )
 eccdb_storage_target(eccdb_geometry)
+target_link_libraries(eccdb_geometry PUBLIC eccdb_entt)
 target_link_libraries(eccdb_geometry PRIVATE eccdb_boost_pfr)
 set_target_properties(eccdb_geometry PROPERTIES EXPORT_NAME geometry)
 

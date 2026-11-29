@@ -315,14 +315,15 @@ template <typename IdRange>
 
 [[nodiscard]] ModelEntity modelInstanceTerm(const ModelContext& context, DesignInstanceTermId id, bool with_relations)
 {
-  const auto& term = context.design.netlistStorage().instanceTerm(id);
+  const auto& netlist = context.design.netlistStorage();
+  const auto& term = netlist.instanceTerm(id);
   const auto& master_term = context.library_registry.get<const LibraryMasterTerm>(term.master_term.entity());
   ModelEntity result{
       .object = ref(kInstanceTerm, packed(id)),
       .name = master_term.name,
       .parent = ref(kInstance, packed(term.instance)),
       .master = ref(kMasterTerm, packed(term.master_term)),
-      .net = netRef(term.net ? term.net : term.special_net),
+      .net = netRef(term.net ? term.net : netlist.specialNetForInstancePin(id)),
       .status = static_cast<uint8_t>(master_term.direction),
       .flags = static_cast<uint32_t>(master_term.use),
   };
@@ -632,8 +633,9 @@ ModelEntityPage DesignModelAdapter::list(std::string_view kind, uint64_t offset,
     if (validParent(parent, kNet)) {
       const auto net = DesignNetId{designEntity(parent->id)};
       if (!netlist.contains(net)) return {};
-      return pageFrom<decltype(netlist.instanceTerms(net)), DesignInstanceTermId>(
-          netlist.instanceTerms(net), offset, limit,
+      const auto terms = netlist.resolvedInstancePins(net);
+      return pageFrom<decltype(terms), DesignInstanceTermId>(
+          terms, offset, limit,
           [&context](DesignInstanceTermId id) { return modelInstanceTerm(*context, id, false); });
     }
     const auto view = context->design_registry.view<const DesignInstanceTerm>();
@@ -766,7 +768,7 @@ std::vector<ModelObjectRef> DesignModelAdapter::listIds(std::string_view kind, u
     if (validParent(parent, kNet)) {
       const auto net = DesignNetId{designEntity(parent->id)};
       if (!netlist.contains(net)) return {};
-      const auto terms = netlist.instanceTerms(net);
+      const auto terms = netlist.resolvedInstancePins(net);
       return idPageFrom<decltype(terms), DesignInstanceTermId>(terms, kind, offset, limit);
     }
     const auto view = context->design_registry.view<const DesignInstanceTerm>();
