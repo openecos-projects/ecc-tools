@@ -12,7 +12,7 @@ class FPDesignSource
 {
  public:
   virtual ~FPDesignSource() = default;
-  virtual void wrapDatabase(Database& database) = 0;
+  virtual void wrapDatabase(Database& database, bool use_macro_placement) = 0;
   virtual void output(Database& database) = 0;
 };
 

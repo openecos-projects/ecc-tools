@@ -63,11 +63,6 @@ class AntennaChecker
   static void checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::IdbNet* net, std::vector<ACViolation>& out_violations);
   static void readPinAntennaInfo(ACModel& ac_model, idb::IdbPin* pin, bool instance_pin, double& gate_area, double& diff_area,
                                  bool& provides_diff);
-  static const ACAntennaRule* pickRule(const ACModel& ac_model, int layer_order, bool routing);
-  static void unionArea(const std::vector<idb::IdbRect>& rects, int micron_dbu, double& area_um);
-  static void unionAreaPerimeter(const std::vector<idb::IdbRect>& rects, int micron_dbu, double& area_um, double& perimeter_um);
-  static ACThresholdPick pickThreshold(double plain_ratio, double diff_ratio, const std::vector<std::pair<double, double>>& diff_pwl,
-                                       double diff_area, bool diff_connected);
   void writeReport(const ACModel& ac_model) const;
 };
 

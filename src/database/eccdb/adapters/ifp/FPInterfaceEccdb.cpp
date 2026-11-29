@@ -403,7 +403,7 @@ void appendMacroPinRectangle(Instance& target, std::string_view pin_name, const 
   target.get_pin_shape_list().push_back(std::move(shape));
 }
 
-void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, const eccdb::DesignInstance& source,
+void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, bool use_master_geometry,
                           std::span<const eccdb::DesignInstanceTermId> terms, Instance& target)
 {
   const auto append_via = [&](std::string_view pin_name, const eccdb::PhysicalViaPlacement& placement) {
@@ -429,7 +429,7 @@ void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, const ec
         .rectangle = append_geometry,
         .via = [&](const eccdb::PhysicalViaPlacement& placement) { append_via(master_term.name, placement); }};
     for (const auto master_pin : physical.masterPins(instance_term.master_term)) {
-      if (source.placement_status == eccdb::DesignPlacementStatus::kUnplaced) {
+      if (use_master_geometry) {
         // Legacy iFP exposes unplaced macro PORT rectangles in master-local
         // coordinates.  Keep that contract while the placed case is fully
         // transformed by PhysicalDesignService.
@@ -1325,7 +1325,7 @@ class EccdbFpSource final : public FPDesignSource
   {
   }
 
-  void wrapDatabase(Database& database) override;
+  void wrapDatabase(Database& database, bool use_macro_placement) override;
   void output(Database& database) override;
 
  private:
@@ -1333,7 +1333,7 @@ class EccdbFpSource final : public FPDesignSource
   eccdb::DatabaseContext* _database_context;
 };
 
-void EccdbFpSource::wrapDatabase(Database& database)
+void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
 {
   if (_database_context == nullptr || _database_context->technology() == nullptr || _database_context->library() == nullptr) {
     throw std::logic_error("iFP native adapter requires a complete DatabaseContext");
@@ -1444,7 +1444,7 @@ void EccdbFpSource::wrapDatabase(Database& database)
       target.set_bounding_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
     }
     if (target.get_macro()) {
-      appendMacroPinShapes(physical, source, terms, target);
+      appendMacroPinShapes(physical, use_macro_placement || !target.get_placed(), terms, target);
     }
     cell_area += static_cast<double>(master.width) * static_cast<double>(master.height)
                  / (static_cast<double>(info.database_units_per_micron) * info.database_units_per_micron);

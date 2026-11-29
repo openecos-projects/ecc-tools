@@ -4,7 +4,7 @@ These adaptors connect EccDB to the Operation tools. An adaptor reads EccDB
 into the tool's working model and writes results through EccDB services where
 the tool updates a design. Tool algorithms consume their own working models.
 
-iFP, iCTS, iRT, iDRC, iSTA, iPW, iEMIR, iLVS and iMJ expose database-neutral input hooks. Their EccDB
+iFP, iCTS, iRT, iDRC, iSTA, iPW, iEMIR, iLVS, iMJ and iRCX expose database-neutral input hooks. Their EccDB
 Context, projection and binding logic lives here, rather than in the Operation
 interface. Link the appropriate adaptor target and bind the caller-owned
 Context for the duration of the run:
@@ -19,6 +19,7 @@ Context for the duration of the run:
 | iDRC | `idrc/DRCInterfaceEccdb.h` | `bindDrcSource(tool, context)` | `eccdb_idrc_adapter` |
 | iEMIR | `iemir/EMIRInterfaceEccdb.h` | `bindEmirSource(tool, context)` | `eccdb_iemir_adapter` |
 | iLVS | `ilvs/LVSInterfaceEccdb.h` | `bindLvsSource(tool, context, reference)` | `eccdb_ilvs_adapter` |
+| iRCX | `ircx/RCXInterfaceEccdb.h` | `bindRcxSource(tool, context)` | `eccdb_ircx_adapter` |
 | iMJ | `imj/MJInterfaceEccdb.h` | `bindMjSource(tool, context)` | `eccdb_imj_adapter` |
 
 Pass a null Context to detach and restore the tool's iDB default. iLVS also
@@ -43,30 +44,17 @@ bound through `destroyFP()`, which publishes the result, then detach. Failed
 sessions use `abortFP()` without writing results. iSTA/iPW bind a database wrapper
 and retain their existing explicit timing/power inputs. The caller owns the
 Context, Liberty libraries and SPEF/VCD readers until the session is destroyed or
-aborted; detaching clears the wrapper and borrowed inputs. Operation libraries
-never link these concrete adaptors. These source-boundary migrations do not
-change rule checking, IR solving, alias matching, or the disabled status of the
-native iRCX bridge.
+aborted. iRCX uses its normal process, capture-table and layer-map inputs with
+the routing and density geometry supplied by EccDB.
 
 The experimental OpenROAD/TritonRoute bridge, external patches and local build
 scripts are maintained outside this repository. They are not Operation adaptors.
 The independent OpenDB replay projections belong to `../benchmarks/odb/`.
 
-The EccDB-only antenna graph, numerical implementation and internal run summary
-live in `imj/antenna/` and are compiled by `eccdb_imj_adapter`. The legacy iDB
-`AntennaChecker` remains identical to upstream. `imj/AntennaIdb.*` runs that
-checker once and reads its existing structured `-step_json` output; coverage
-diagnostics and the differential result conversion stay in the adaptor. It
-does not parse human-readable logs or run the EccDB numerical kernel over iDB.
-Legacy CLOCK-net and RECT-route omissions remain visible in differential tests.
-The two antenna backends do not share an algorithm implementation.
-
-The legacy iDB metal-fill path keeps the upstream `MetalInserter` unchanged.
-The EccDB path owns its input projection, geometry/spacing source, fill planner
-(`imj/metal/MetalFillKernel.*`) and native Fill writeback in this adaptor.
-The planner follows the legacy calculation, but the two backends do not share
-an algorithm implementation; differential tests check their results. Operation
-does not include or call the native planner.
+iMJ owns the antenna evaluator, metal-fill planner, and filler master selection
+under `src/operation/iMJ/source/module`. The EccDB and legacy wrappers supply
+geometry and rules to those algorithms. The antenna comparison probe under
+`tests/adapters/izh` reads the legacy checker’s structured report.
 
 Use `EccDB` for the database name in documentation and diagnostics, `Eccdb`
 in C++ identifiers, and `eccdb` in variables and paths. Backend-specific input

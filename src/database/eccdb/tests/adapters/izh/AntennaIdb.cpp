@@ -105,7 +105,7 @@ using Json = nlohmann::json;
   if (payload.at("schema_version").get<int64_t>() != 1) {
     throw std::runtime_error("unsupported legacy iDB antenna step JSON schema");
   }
-  if (payload.at("step").get<std::string>() != "antennaCheck") {
+  if (payload.at("step").get<std::string>() != "antenna_check") {
     throw std::runtime_error("legacy iDB antenna step JSON has an unexpected step name");
   }
 

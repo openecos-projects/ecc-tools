@@ -285,11 +285,27 @@ double number(const nlohmann::json& value, const char* path, double minimum, boo
   if (!value.is_number()) {
     FPLOG.error(Loc::current(), path, " must be a number.");
   }
-  const double result = value.get<double>();
-  if (!std::isfinite(result) || result < minimum || (!inclusive && result == minimum) || result > maximum) {
-    FPLOG.error(Loc::current(), path, " is outside the supported numeric range.");
+
+  // A native source has already projected the nets. Refresh the coordinates
+  // of connected macro terminals using the newly applied placement.
+  if (_design_source) {
+    for (Net& net : database.get_net_list()) {
+      for (NetPin& pin : net.get_net_pin_list()) {
+        if (!pin.get_io() && placed_macro_names.contains(pin.get_instance_name())) {
+          Instance& instance = *instance_map.at(pin.get_instance_name());
+          idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
+          idb::IdbCoordinate<int32_t> coord(origin.get_x() + pin.get_offset_x(), origin.get_y() + pin.get_offset_y());
+          idb::IdbOrientTransform transform(unwrapPlacementOrientation(instance.get_orient()), &origin, instance.get_width(), instance.get_height());
+          transform.transformCoordinate(&coord);
+          pin.set_coord(coord.get_x(), coord.get_y());
+          pin.set_placed(true);
+        }
+      }
+    }
   }
-  return result;
+
+  FPLOG.info(Loc::current(), "Loaded ", placement_list.size(), " fixed macro placement(s) from '", macro_place_file_path,
+             "' directly into the iFP database.");
 }
 
 const nlohmann::json& optionalArray(const nlohmann::json& object, const char* key, const char* path)
@@ -674,7 +690,9 @@ void FPInterface::wrapDatabase()
 {
   FPDM.getDatabase().get_instance_rename_map().clear();
   if (_design_source) {
-    _design_source->wrapDatabase(FPDM.getDatabase());
+    const auto& macro_path = FPDM.getConfig().input_macro_path;
+    _design_source->wrapDatabase(FPDM.getDatabase(), !macro_path.empty());
+    inputMacroPlacement(macro_path);
     return;
   }
   wrapDBInfo();

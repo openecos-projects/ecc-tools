@@ -16,6 +16,7 @@
 #include "Net.hpp"
 #include "Pin.hpp"
 #include "PinDirection.hpp"
+#include "adapters/common/LogicConstants.h"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "spef/SpefParser.hh"
@@ -206,6 +207,7 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
   const eccdb::PhysicalDesignService physical{context};
   const auto& design = context.design();
   const auto& netlist = design.netlistStorage();
+  const eccdb::adapters::LogicConstants constants{physical};
   const auto& library = *context.library();
   auto& database = PWDM.getDatabase();
   database.get_instance_map().clear();
@@ -270,6 +272,9 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
       target_pin.set_pin_name(pin_name);
       target_pin.set_instance_name(instance_name);
       target_pin.set_direction(toDirection(term.direction));
+      if (const auto value = constants.pinValue(source_pin.net, source_pin.special_net)) {
+        target_pin.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
+      }
       database.get_pin_map().try_emplace(full_name, std::move(target_pin));
       instance_pin_names.emplace(static_cast<uint64_t>(pin_id.packed()), full_name);
     }
@@ -285,6 +290,9 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
     Pin target;
     target.set_pin_name(pin_name);
     target.set_direction(toDirection(source.direction));
+    if (const auto value = constants.pinValue(source.net, source.special_net)) {
+      target.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
+    }
     target.set_is_port(true);
     database.get_pin_map().try_emplace(pin_name, std::move(target));
     io_pin_names.emplace(static_cast<uint64_t>(pin_id.packed()), pin_name);

@@ -3,6 +3,12 @@
 
 #include "MJInterfaceEccdb.h"
 
+#include "AntennaRepairEccdb.h"
+#include "DefCutEccdb.h"
+#include "DefFlattenEccdb.h"
+#include "DriverDesignEccdb.h"
+#include "FillerPlanner.hpp"
+
 #include "MJInterface.hpp"
 
 #include "AntennaEccdb.h"
@@ -128,7 +134,8 @@ std::vector<std::string> splitNames(std::string names)
 
 bool isCoreFiller(const eccdb::LibraryStore& library, const eccdb::LibraryCellMaster& master)
 {
-  if (master.type < eccdb::LibraryCellMasterType::kCore || master.width == 0u || master.height == 0u) {
+  if (master.type < eccdb::LibraryCellMasterType::kCore || master.type >= eccdb::LibraryCellMasterType::kEndcap
+      || master.width == 0u || master.height == 0u) {
     return false;
   }
   if (master.terms.empty()) {
@@ -216,7 +223,9 @@ std::vector<FillerMaster> collectFillerMasters(const eccdb::LibraryStore& librar
   };
 
   if (requested.empty()) {
-    for (const auto id : library.cellMasterStorage().cellMasters()) {
+    auto master_ids = library.cellMasterStorage().cellMasters();
+    std::ranges::sort(master_ids, std::ranges::less{}, [](auto id) { return id.packed(); });
+    for (const auto id : master_ids) {
       if (isCoreFiller(library, library.cellMasterStorage().cellMaster(id))) {
         add_master(id);
       }
@@ -230,12 +239,7 @@ std::vector<FillerMaster> collectFillerMasters(const eccdb::LibraryStore& librar
       add_master(id);
     }
   }
-  std::sort(result.begin(), result.end(), [](const FillerMaster& lhs, const FillerMaster& rhs) {
-    if (lhs.site_count != rhs.site_count) {
-      return lhs.site_count > rhs.site_count;
-    }
-    return lhs.name < rhs.name;
-  });
+  sortFillerMasters(result, [](const FillerMaster& master) { return master.site_count; });
   if (result.empty()) {
     throw std::invalid_argument("iMJ native filler insertion requires at least one core filler master");
   }
@@ -352,15 +356,10 @@ void insertFillerEccdb(eccdb::DatabaseContext& context, MJConfigMap& config_map)
         std::size_t cursor = begin;
         while (end > cursor && static_cast<int64_t>(end - cursor) >= min_filler_sites) {
           const int32_t free_sites = static_cast<int32_t>(end - cursor);
-          const FillerMaster* chosen = nullptr;
-          for (const auto& master : masters->second) {
-            const int32_t remaining = free_sites - master.site_count;
-            if (remaining >= 0 && (remaining == 0 || remaining >= min_filler_sites)) {
-              chosen = &master;
-              break;
-            }
-          }
-          if (chosen == nullptr) {
+          const auto& order = masters->second;
+          const auto chosen = chooseFillerMaster(order, free_sites, min_filler_sites,
+                                                 [](const FillerMaster& master) { return master.site_count; });
+          if (chosen == order.end()) {
             break;
           }
           placements.push_back({.master = chosen->id,
@@ -418,10 +417,14 @@ void bindMjSource(imj::MJInterface& interface, DatabaseContext* context)
     return;
   }
 
-  interface.setDesignOperations({
+  interface.setDesignSource({
       .insert_filler = [context](imj::MJConfigMap& config) { imj::detail::insertFillerEccdb(*context, config); },
       .insert_metal = [context](imj::MJConfigMap& config) { imj::detail::insertMetalEccdb(*context, config); },
       .check_antenna = [context](imj::MJConfigMap& config) { return imj::detail::checkAntennaEccdb(*context, config); },
+      .wrap_driver_design = [context](imj::DAModel& model) { wrapMjDriverDesign(*context, model); },
+      .flatten_def = [context](imj::MJConfigMap& config) { flattenMjDef(*context, config); },
+      .cut_def = [context](imj::MJConfigMap& config) { cutMjDef(*context, config); },
+      .repair_antenna = [context](imj::MJConfigMap& config) { return repairMjAntenna(*context, config); },
   });
 }
 

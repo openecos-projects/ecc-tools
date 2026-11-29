@@ -55,7 +55,7 @@ class CountingDesignSource final : public ifp::FPDesignSource
  public:
   explicit CountingDesignSource(std::shared_ptr<SourceLifecycleState> state) : _state(std::move(state)) {}
 
-  void wrapDatabase(ifp::Database&) override { ++_state->wrap_count; }
+  void wrapDatabase(ifp::Database&, bool) override { ++_state->wrap_count; }
   void output(ifp::Database&) override { ++_state->output_count; }
 
  private:

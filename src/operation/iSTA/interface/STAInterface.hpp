@@ -35,6 +35,7 @@ struct NativeTimingInputs
   vcd::VcdReader* vcd_reader = nullptr;
   std::string sdc_path;
   std::string spef_path;
+  std::string hierarchy_verilog;
 };
 
 // Cross-tool entry to the shared STA session. Calls must be serialized with
@@ -94,7 +95,7 @@ class STAInterface
   };
   bool initialize(std::map<std::string, std::any> config_map, InputScope scope);
   void readDesign(std::map<std::string, std::any>& config_map, InputScope scope);
-  void wrapDatabase(InputScope scope);
+  void wrapDatabase(InputScope scope, std::string hierarchy_verilog = {});
 
   std::function<void(const NativeTimingInputs&)> _database_wrapper;
   NativeTimingInputs _native_timing_inputs;

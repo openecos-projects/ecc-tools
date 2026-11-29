@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include "EarlyRouteCongestionGrid.hpp"
+
 #include <any>
 #include <cstdint>
 #include <filesystem>
@@ -84,6 +86,11 @@ class RTInterface
 #if 1  // iRT
   void initRT(std::map<std::string, std::any> config_map);
   void runERT(std::map<std::string, std::any> config_map);
+  // Available after EGR 2D or later, until the next initialization or abort.
+  [[nodiscard]] const EarlyRouteCongestionGrid& exportEarlyRouteCongestionGrid() const noexcept
+  {
+    return _early_route_congestion;
+  }
   bool runRT();
   enum class CheckpointStage : uint32_t { kPA = 1, kGR, kTA, kDR };
   static void saveStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
@@ -184,6 +191,7 @@ class RTInterface
 
   static RTInterface* _rt_interface_instance;
   std::shared_ptr<RTDesignSource> _design_source;
+  EarlyRouteCongestionGrid _early_route_congestion;
 
   RTInterface() = default;
   RTInterface(const RTInterface& other) = delete;

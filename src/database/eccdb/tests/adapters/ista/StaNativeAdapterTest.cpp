@@ -153,6 +153,51 @@ class StaNativeAdapterTest : public testing::Test
   eccdb::DesignNetId net;
 };
 
+TEST_F(StaNativeAdapterTest, ProjectsSupplyAndTieDriverConstants)
+{
+  const auto tie = library.cellMasterStorage().createCellMaster(
+      {.name = "TIEHI", .type = eccdb::LibraryCellMasterType::kCoreTieHigh});
+  const auto tie_output = library.masterTermStorage().createMasterTerm(
+      tie, {.name = "H", .direction = eccdb::LibraryMasterTermDirection::kOutput});
+  auto& netlist = design.netlistStorage();
+  eccdb::InstanceService instances(context);
+  eccdb::ConnectivityService connectivity(context);
+  const auto driver = instances.create({.name = "tie", .master = tie});
+  const auto load = instances.create({.name = "load", .master = master});
+  const auto tied = connectivity.createNet({.name = "tied", .use = eccdb::DesignSignalUse::kTieOff});
+  const auto ground = connectivity.createNet({.name = "ground", .use = eccdb::DesignSignalUse::kGround});
+  connectivity.connect(netlist.findInstanceTerm(driver, tie_output), tied);
+  connectivity.connect(netlist.findInstanceTerm(load, input), tied);
+  connectivity.connect(netlist.findInstanceTerm(load, escaped_input), ground);
+  STAI.wrapDatabase();
+  const auto& pins = STADM.getDatabase().network().pins();
+  EXPECT_EQ(pins.at("tie:H").get_constant_value(), ista::TimingCaseValue::kOne);
+  EXPECT_EQ(pins.at("load:A").get_constant_value(), ista::TimingCaseValue::kOne);
+  EXPECT_EQ(pins.at(R"(load:B\[0\])").get_constant_value(), ista::TimingCaseValue::kZero);
+}
+
+TEST_F(StaNativeAdapterTest, LinksHierarchyVerilogToFlatEccdbNames)
+{
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  auto& netlist = design.netlistStorage();
+  eccdb::InstanceService instances(context);
+  eccdb::ConnectivityService connectivity(context);
+  const auto leaf = instances.create({.name = "u/leaf", .master = master});
+  const auto external = connectivity.createBlockTerm({.name = "A", .direction = eccdb::DesignIoPinDirection::kInput});
+  const auto input_net = connectivity.createNet({.name = "top_in", .use = eccdb::DesignSignalUse::kSignal});
+  connectivity.connect(netlist.findInstanceTerm(leaf, input), input_net);
+  connectivity.connect(external, input_net);
+  TemporarySpef source(R"(
+    module child(input A); BUF leaf(.A(A)); endmodule
+    module top(input A); child u(.A(A)); endmodule
+  )");
+  STAI.setTimingInputs({.hierarchy_verilog = source.path().string()});
+  STAI.wrapDatabase();
+  auto& network = STADM.getDatabase().network();
+  ASSERT_TRUE(network.hierarchyPins().contains("u:A"));
+  EXPECT_EQ(network.hierarchyPins().at("u:A").net, "top_in");
+}
+
 TEST_F(StaNativeAdapterTest, EscapedDefNamesMatchActualSpefConnections)
 {
   TemporarySpef fixture{kEscapedSpef};

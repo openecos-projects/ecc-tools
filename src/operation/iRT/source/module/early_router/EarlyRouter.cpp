@@ -95,7 +95,7 @@ void EarlyRouter::destroyInst()
 
 // function
 
-void EarlyRouter::route(std::map<std::string, std::any> config_map)
+EarlyRouteCongestionGrid EarlyRouter::route(std::map<std::string, std::any> config_map)
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
@@ -172,6 +172,40 @@ void EarlyRouter::route(std::map<std::string, std::any> config_map)
   }
   uploadERModel(er_model);
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  EarlyRouteCongestionGrid grid;
+  if (er_model.get_er_com_param().get_stage() < ERStage::kEgr2D) {
+    return grid;
+  }
+  const auto& gcells = RTDM.getDatabase().get_gcell_map();
+  const auto& horizontal = er_model.get_planar_h_edge_map();
+  const auto& vertical = er_model.get_planar_v_edge_map();
+  grid.gcell_x = gcells.get_x_size();
+  grid.gcell_y = gcells.get_y_size();
+  for (int32_t x = 0; x < grid.gcell_x; ++x) {
+    grid.x_boundaries.push_back(gcells[x][0].get_ll_x());
+  }
+  grid.x_boundaries.push_back(gcells[grid.gcell_x - 1][0].get_ur_x());
+  for (int32_t y = 0; y < grid.gcell_y; ++y) {
+    grid.y_boundaries.push_back(gcells[0][y].get_ll_y());
+  }
+  grid.y_boundaries.push_back(gcells[0][grid.gcell_y - 1].get_ur_y());
+  const auto& die = RTDM.getDatabase().get_die();
+  grid.die_bounds = {die.get_real_ll_x(), die.get_real_ll_y(), die.get_real_ur_x(), die.get_real_ur_y()};
+  const EREdge boundary;
+  const auto cells = static_cast<size_t>(grid.gcell_x) * grid.gcell_y;
+  grid.supply.reserve(cells);
+  grid.demand.reserve(cells);
+  grid.overflow.reserve(cells);
+  for (int32_t y = 0; y < grid.gcell_y; ++y) {
+    for (int32_t x = 0; x < grid.gcell_x; ++x) {
+      const EREdge& h = horizontal.isInside(x, y) ? horizontal[x][y] : boundary;
+      const EREdge& v = vertical.isInside(x, y) ? vertical[x][y] : boundary;
+      grid.supply.push_back(h.get_supply() + v.get_supply());
+      grid.demand.push_back(h.get_demand() + v.get_demand());
+      grid.overflow.push_back(h.get_overflow() + v.get_overflow());
+    }
+  }
+  return grid;
 }
 
 // private

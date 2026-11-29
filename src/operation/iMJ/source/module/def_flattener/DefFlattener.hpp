@@ -61,8 +61,6 @@ class DefFlattener
 #if 1  // build
 
   bool buildDFModel(DFModel& df_model, std::map<std::string, std::any>& config_map);
-  bool buildDFConfig(DFModel& df_model, std::map<std::string, std::any>& config_map);
-  bool buildDFPGConnectList(DFConfig& df_config, std::string pg_connect_list_string);
   bool buildDFSourceMap(DFModel& df_model);
   bool buildDFSourceMasterList(DFModel& df_model, idb::IdbLayout* layout);
   bool buildDFSourceViaList(DFModel& df_model);

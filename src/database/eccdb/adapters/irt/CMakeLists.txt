@@ -22,8 +22,6 @@ target_link_libraries(
     irt_source
     idrc_interface
     eccdb_idrc_adapter
-    ecc_feature
-    idm
     eccdb_core
 )
 

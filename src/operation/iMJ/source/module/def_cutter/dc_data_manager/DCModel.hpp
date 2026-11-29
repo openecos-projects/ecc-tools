@@ -17,6 +17,7 @@
 #pragma once
 
 #include "DCGrid.hpp"
+#include "DCDesignSource.hpp"
 #include "DCIOPin.hpp"
 #include "DCNet.hpp"
 #include "DCObject.hpp"
@@ -44,6 +45,8 @@ class DCModel
   std::vector<DCObject>& get_fill_list() { return _fill_list; }
   std::vector<DCObject>& get_region_list() { return _region_list; }
   std::vector<DCObject>& get_slot_list() { return _slot_list; }
+  std::map<std::string, DCRoutingLayer>& routingLayers() { return _routing_layers; }
+  int32_t& manufacturingGrid() { return _manufacturing_grid; }
   // const getter
   const std::string& get_design_name() const { return _design_name; }
   int32_t get_micron_dbu() const { return _micron_dbu; }
@@ -79,6 +82,8 @@ class DCModel
   // function
 
  private:
+  std::map<std::string, DCRoutingLayer> _routing_layers;
+  int32_t _manufacturing_grid = 1;
   std::string _design_name;
   int32_t _micron_dbu = -1;
   DCRect _input_die;

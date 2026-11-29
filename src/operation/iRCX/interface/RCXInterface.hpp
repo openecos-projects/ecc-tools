@@ -16,7 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
-#include "FieldSolverConfig.hpp"
+#include <memory>
+
+#include "RCXDesignSource.hpp"
 #include "RCXHeader.hpp"
 
 #if 1
@@ -56,6 +58,8 @@ class RCXInterface
   void captabGen(std::map<std::string, std::any> config_map);
   void runFSFRW();
   void destroyRCX();
+  void abortRCX() noexcept;
+  void setDesignSource(std::shared_ptr<RCXDesignSource> source) { _design_source = std::move(source); }
   void compareSpef(std::map<std::string, std::any> config_map);
   void dumpNetShape();
   void runRCXFromTopo(std::map<std::string, std::any> config_map);
@@ -105,6 +109,7 @@ class RCXInterface
 
  private:
   static RCXInterface* _rcx_interface_instance;
+  std::shared_ptr<RCXDesignSource> _design_source;
 
   RCXInterface() = default;
   RCXInterface(const RCXInterface& other) = delete;
