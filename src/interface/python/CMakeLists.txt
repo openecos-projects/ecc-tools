@@ -1,12 +1,9 @@
-# add_subdirectory(${HOME_THIRDPARTY}/pybind11 binary_dir)
-
 SET(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 
 # Headers shared by the py_* binding modules (for example py_path_utils.h) live
 # in this directory, so every module can include them without a relative path.
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
-# DEFINE PYTHON MODULE & CMAKE TARGET
 pybind11_add_module(ecc_py python_moodule.cc)
 
 # Build EccDB before the wheel install step. This is a build-order dependency,
@@ -58,11 +55,7 @@ if(TARGET eccdb_scripting)
     target_compile_definitions(ecc_py PRIVATE ECCDB_PYTHON_NATIVE=1)
 endif()
 
-# ADD SOURCE FILES
-# file(GLOB_RECURSE PYTHON_INTERFACE_SRC CONFIGURE_DEPENDS ./*.cpp ./*.cc)
 file(GLOB PYTHON_INTERFACE_SRC CONFIGURE_DEPENDS *.cpp .h)
-
-# SET SOURCE FILES
 target_sources(ecc_py PUBLIC ${PYTHON_INTERFACE_SRC})
 
 target_link_libraries(ecc_py

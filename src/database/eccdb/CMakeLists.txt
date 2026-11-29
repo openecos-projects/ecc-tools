@@ -150,6 +150,7 @@ if(ECCDB_BUILD_TESTS)
   add_subdirectory(tests/unit/geometry)
   add_subdirectory(tests/unified_geometry)
   add_subdirectory(tests/unit/design)
+  add_subdirectory(tests/unit/tech)
   if(TARGET eccdb_binary_export AND TARGET eccdb_binary_import
      AND TARGET eccdb_lef_export AND TARGET eccdb_lef_import)
     add_subdirectory(tests/io/binary)
@@ -162,6 +163,7 @@ endif()
 
 if(ECCDB_BUILD_BENCHMARKS)
   add_subdirectory(benchmarks)
+  add_subdirectory(tests/memory)
 endif()
 
 set(_eccdb_database_targets

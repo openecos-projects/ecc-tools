@@ -194,6 +194,20 @@ jobs:
           ECC_LOGGER_THROW_ON_ERROR: '1'
         run: ../.venv-test/bin/python -m pytest data operations -v --maxfail=1
 
+      - name: Run native EccDB Python smokes
+        working-directory: test
+        run: |
+          python=../.venv-test/bin/python
+          export PYTHONPATH="$("$python" -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/ecc_tools_bin"
+          "$python" -c 'from ecc_tools_bin import ecc_py'
+          fixture=native/fixtures/ilvs-ecc-py
+          "$python" ../src/interface/python/py_eccdb/smoke.py --skip-viewer \
+            --lef "$fixture/tech.lef" --lef "$fixture/cells.lef" \
+            --def "$fixture/design.def" --output ../test-artifacts/eccdb
+          "$python" native/ilvs_ecc_py_smoke.py --out ../test-artifacts/eccdb-ilvs
+          "$python" native/imj_ecc_py_smoke.py --out ../test-artifacts/eccdb-imj
+          "$python" native/verilog_alias_ecc_py_smoke.py --output-root ../test-artifacts/eccdb-verilog-alias
+
       - name: Upload Python API artifacts
         if: failure()
         uses: actions/upload-artifact@v4
@@ -201,6 +215,47 @@ jobs:
           name: ecc-tools-python-api-artifacts-${{ matrix.variant }}
           if-no-files-found: ignore
           path: test-artifacts/
+
+  eccdb-tests:
+    name: EccDB Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install standalone build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build bison flex zlib1g-dev libgtest-dev
+          mkdir -p .deps
+          curl --fail --location --retry 3 --output .deps/boost.tar.bz2 \
+            https://archives.boost.io/release/1.91.0/source/boost_1_91_0.tar.bz2
+          echo 'de5e6b0e4913395c6bdfa90537febd9028ea4c0735d2cdb0cd9b45d5f51264f5  .deps/boost.tar.bz2' | sha256sum --check
+          tar -xf .deps/boost.tar.bz2 -C .deps
+          echo "BOOST_INCLUDEDIR=$PWD/.deps/boost_1_91_0" >> "$GITHUB_ENV"
+
+      - name: Run standalone EccDB tests
+        run: |
+          cmake -S src/database/eccdb -B build/eccdb -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBoost_NO_BOOST_CMAKE=ON \
+            -DECCDB_STANDALONE_LEF_DEF=ON -DECCDB_BUILD_TESTS=ON -DECCDB_BUILD_BENCHMARKS=ON
+          cmake --build build/eccdb --parallel 2
+          ctest --test-dir build/eccdb --output-on-failure --no-tests=error --parallel 2
+
+      - name: Run focused ASan and UBSan tests
+        env:
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          cmake -S src/database/eccdb -B build/eccdb-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug -DBoost_NO_BOOST_CMAKE=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
+            -DECCDB_STANDALONE_LEF_DEF=ON -DECCDB_BUILD_TESTS=ON
+          cmake --build build/eccdb-asan --parallel 2 --target eccdb_def_design_roundtrip_test \
+            eccdb_cut_layer_test eccdb_routing_layer_test eccdb_non_routing_layer_test
+          ctest --test-dir build/eccdb-asan --output-on-failure --no-tests=error --parallel 2 \
+            -R '^(DefDesignRoundTripTest|CutLayerStorageTest|RoutingLayerStorageTest|NonRoutingLayerStorageTest|TechRegistryTest)\.'
 
   nix-build:
     name: Nix Build (flake checks)

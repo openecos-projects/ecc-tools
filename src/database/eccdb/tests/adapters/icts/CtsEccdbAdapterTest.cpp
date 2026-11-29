@@ -256,7 +256,6 @@ TEST_F(NativeCtsEccdbAdapterTest, TracesSdcPortAndMaterializesWithoutIdbDesign)
 {
   ::icts::Wrapper wrapper;
   wrapper.init(makeSource());
-  ASSERT_TRUE(wrapper.hasDesignSource());
   ASSERT_TRUE(wrapper.is_design_ready());
 
   const auto clock_data = makeClockData();

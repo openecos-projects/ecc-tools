@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <entt/container/dense_map.hpp>
@@ -430,10 +431,27 @@ void resolveWireVia(DirectContext& context, DesignWireVia& via, std::string_view
   }
 }
 
-void parsePath(DirectContext& context, const defiPath& source, std::vector<DesignWirePath>& paths)
+struct ParsedPathElement
 {
-  // Parser-local value only. Storage consumes it into independent Shapes.
-  DesignWirePath path;
+  std::variant<DesignWirePoint, DesignWireVia, Rect> geometry;
+  uint32_t mask;
+};
+
+struct ParsedPath
+{
+  TechRoutingLayerId layer;
+  uint32_t flags = 0;
+  DesignRouteShapeAttributes attributes;
+  std::vector<ParsedPathElement> elements;
+};
+
+ParsedPath parsePath(DirectContext& context, const defiPath& source)
+{
+  ParsedPath path;
+  uint32_t pending_mask = 0;
+  const auto append = [&](auto geometry) {
+    path.elements.push_back({std::move(geometry), std::exchange(pending_mask, 0u)});
+  };
   std::optional<std::array<uint32_t, 3>> pending_via_mask;
   source.initTraverse();
   while (const auto token = source.next()) {
@@ -446,32 +464,31 @@ void parsePath(DirectContext& context, const defiPath& source, std::vector<Desig
         break;
       case DEFIPATH_WIDTH:
         path.flags |= DesignWirePathFlag::kHasWidth;
-        path.width = source.getWidth();
+        path.attributes.width = source.getWidth();
         break;
       case DEFIPATH_MASK:
-        path.flags |= DesignWirePathFlag::kHasMask;
-        path.mask = static_cast<uint32_t>(source.getMask());
+        pending_mask = static_cast<uint32_t>(source.getMask());
         break;
       case DEFIPATH_TAPER:
         path.flags |= DesignWirePathFlag::kTaper;
         break;
       case DEFIPATH_TAPERRULE:
         path.flags |= DesignWirePathFlag::kHasTaperRule;
-        path.taper_rule = requiredText(source.getTaperRule(), "wire TAPERRULE");
+        path.attributes.taper_rule = requiredText(source.getTaperRule(), "wire TAPERRULE");
         break;
       case DEFIPATH_SHAPE:
         path.flags |= DesignWirePathFlag::kHasShape;
-        path.shape = requiredText(source.getShape(), "special wire SHAPE");
+        path.attributes.shape = requiredText(source.getShape(), "special wire SHAPE");
         break;
       case DEFIPATH_STYLE:
         path.flags |= DesignWirePathFlag::kHasStyle;
-        path.style = source.getStyle();
+        path.attributes.style = source.getStyle();
         break;
       case DEFIPATH_POINT: {
         int x = 0;
         int y = 0;
         source.getPoint(&x, &y);
-        path.points.push_back(DesignWirePoint{.position = {x, y}});
+        append(DesignWirePoint{.position = {x, y}});
         break;
       }
       case DEFIPATH_FLUSHPOINT: {
@@ -479,7 +496,7 @@ void parsePath(DirectContext& context, const defiPath& source, std::vector<Desig
         int y = 0;
         int extension = 0;
         source.getFlushPoint(&x, &y, &extension);
-        path.points.push_back(
+        append(
             DesignWirePoint{.position = {x, y}, .flags = DesignWirePointFlag::kHasExtension, .extension = extension});
         break;
       }
@@ -487,7 +504,7 @@ void parsePath(DirectContext& context, const defiPath& source, std::vector<Desig
         int x = 0;
         int y = 0;
         source.getVirtualPoint(&x, &y);
-        path.points.push_back(DesignWirePoint{.position = {x, y}, .flags = DesignWirePointFlag::kVirtual});
+        append(DesignWirePoint{.position = {x, y}, .flags = DesignWirePointFlag::kVirtual});
         break;
       }
       case DEFIPATH_VIAMASK:
@@ -496,10 +513,7 @@ void parsePath(DirectContext& context, const defiPath& source, std::vector<Desig
                                                    static_cast<uint32_t>(source.getViaBottomMask())};
         break;
       case DEFIPATH_VIA: {
-        if (path.points.empty()) {
-          throw std::runtime_error("wire VIA requires a preceding point");
-        }
-        DesignWireVia via{.point_index = exactSizeUint32(path.points.size() - 1u, "wire VIA point index")};
+        DesignWireVia via;
         resolveWireVia(context, via, requiredText(source.getVia(), "wire VIA"));
         if (pending_via_mask) {
           via.flags |= DesignWireViaFlag::kHasMask;
@@ -508,45 +522,38 @@ void parsePath(DirectContext& context, const defiPath& source, std::vector<Desig
           via.bottom_mask = (*pending_via_mask)[2];
           pending_via_mask.reset();
         }
-        path.vias.push_back(via);
+        append(via);
         break;
       }
       case DEFIPATH_VIAROTATION:
-        if (path.vias.empty()) {
-          throw std::runtime_error("wire VIA orientation appears before VIA");
-        }
-        path.vias.back().orientation = orientation(source.getViaRotationStr());
-        break;
       case DEFIPATH_VIADATA: {
-        if (path.vias.empty()) {
-          throw std::runtime_error("wire VIA array appears before VIA");
+        auto* via = path.elements.empty() ? nullptr : std::get_if<DesignWireVia>(&path.elements.back().geometry);
+        if (via == nullptr) {
+          throw std::runtime_error("wire VIA option requires a preceding VIA");
+        }
+        if (token == DEFIPATH_VIAROTATION) {
+          via->orientation = orientation(source.getViaRotationStr());
+          break;
         }
         int columns = 0;
         int rows = 0;
         int step_x = 0;
         int step_y = 0;
         source.getViaData(&columns, &rows, &step_x, &step_y);
-        auto& via = path.vias.back();
-        via.flags |= DesignWireViaFlag::kHasArray;
-        via.columns = static_cast<uint32_t>(columns);
-        via.rows = static_cast<uint32_t>(rows);
-        via.step_x = step_x;
-        via.step_y = step_y;
+        via->flags |= DesignWireViaFlag::kHasArray;
+        via->columns = static_cast<uint32_t>(columns);
+        via->rows = static_cast<uint32_t>(rows);
+        via->step_x = step_x;
+        via->step_y = step_y;
         break;
       }
       case DEFIPATH_RECT: {
-        if (path.points.empty()) {
-          throw std::runtime_error("wire RECT requires a preceding point");
-        }
         int ll_x = 0;
         int ll_y = 0;
         int ur_x = 0;
         int ur_y = 0;
         source.getViaRect(&ll_x, &ll_y, &ur_x, &ur_y);
-        path.rectangles.push_back(
-            DesignWireRectangle{.point_index
-                                = exactSizeUint32(path.points.size() - 1u, "wire RECT point index"),
-                                .delta = Rect{ll_x, ll_y, ur_x, ur_y}.normalized()});
+        append(Rect{ll_x, ll_y, ur_x, ur_y}.normalized());
         break;
       }
       default:
@@ -560,7 +567,7 @@ void parsePath(DirectContext& context, const defiPath& source, std::vector<Desig
     throw std::runtime_error("wire path requires a layer");
   }
 
-  paths.push_back(std::move(path));
+  return path;
 }
 
 struct ParsedWire
@@ -568,7 +575,7 @@ struct ParsedWire
   DesignWire component;
   // Parser-local values only. They are expanded into canonical Shape
   // entities immediately after the owning Wire has been created.
-  std::vector<DesignWirePath> paths;
+  std::vector<ParsedPath> paths;
 };
 
 ParsedWire parseWire(DirectContext& context, const defiWire& source)
@@ -583,27 +590,12 @@ ParsedWire parseWire(DirectContext& context, const defiWire& source)
     if (path == nullptr) {
       throw std::runtime_error("SI2 returned a null wire path");
     }
-    parsePath(context, *path, target.paths);
+    target.paths.push_back(parsePath(context, *path));
   }
   return target;
 }
 
-std::optional<DesignRouteShapeAttributes> shapeAttributes(const DesignWirePath& path)
-{
-  constexpr uint32_t value_flags = DesignWirePathFlag::kHasWidth | DesignWirePathFlag::kHasMask
-                                   | DesignWirePathFlag::kHasTaperRule | DesignWirePathFlag::kHasShape
-                                   | DesignWirePathFlag::kHasStyle;
-  if ((path.flags & value_flags) == 0u) {
-    return std::nullopt;
-  }
-  return DesignRouteShapeAttributes{.width = path.width,
-                                    .mask = path.mask,
-                                    .taper_rule = path.taper_rule,
-                                    .shape = path.shape,
-                                    .style = path.style};
-}
-
-Rect absoluteShapeRectangle(const DesignWireRectangle& rectangle, Point anchor)
+Rect absoluteShapeRectangle(Rect delta, Point anchor)
 {
   const auto checked = [](int64_t value) -> int32_t {
     if (value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max()) {
@@ -611,67 +603,56 @@ Rect absoluteShapeRectangle(const DesignWireRectangle& rectangle, Point anchor)
     }
     return static_cast<int32_t>(value);
   };
-  return Rect{.ll_x = checked(static_cast<int64_t>(rectangle.delta.ll_x) + anchor.x),
-              .ll_y = checked(static_cast<int64_t>(rectangle.delta.ll_y) + anchor.y),
-              .ur_x = checked(static_cast<int64_t>(rectangle.delta.ur_x) + anchor.x),
-              .ur_y = checked(static_cast<int64_t>(rectangle.delta.ur_y) + anchor.y)}
+  return Rect{.ll_x = checked(static_cast<int64_t>(delta.ll_x) + anchor.x),
+              .ll_y = checked(static_cast<int64_t>(delta.ll_y) + anchor.y),
+              .ur_x = checked(static_cast<int64_t>(delta.ur_x) + anchor.x),
+              .ur_y = checked(static_cast<int64_t>(delta.ur_y) + anchor.y)}
       .normalized();
 }
 
-void appendParsedPathShapes(DirectContext& context, DesignWireId wire_id, const DesignWirePath& path,
-                            uint32_t source_path)
+void appendParsedPathShapes(DirectContext& context, DesignWireId wire_id, const ParsedPath& path, uint32_t source_path)
 {
-  if (path.points.empty()) {
-    throw std::invalid_argument("design wire path requires a point");
+  if (path.elements.empty() || !std::holds_alternative<DesignWirePoint>(path.elements.front().geometry)) {
+    throw std::invalid_argument("design wire path must begin with a point");
   }
 
   auto& routing = context.design.routingStorage();
-  const auto attributes = shapeAttributes(path);
-  std::size_t via_index = 0u;
-  std::size_t rectangle_index = 0u;
   TechRoutingLayerId current_layer = path.layer;
+  DesignWirePoint anchor = std::get<DesignWirePoint>(path.elements.front().geometry);
+  constexpr uint32_t value_flags = DesignWirePathFlag::kHasWidth | DesignWirePathFlag::kHasMask | DesignWirePathFlag::kHasTaperRule
+                                   | DesignWirePathFlag::kHasShape | DesignWirePathFlag::kHasStyle;
 
-  const auto append = [&](TechRoutingLayerId layer, DesignRouteGeometry geometry) {
+  const auto append = [&](DesignRouteGeometry geometry, uint32_t mask) {
+    const auto flags = path.flags | (mask == 0 ? 0u : DesignWirePathFlag::kHasMask);
+    std::optional<DesignRouteShapeAttributes> attributes;
+    if ((flags & value_flags) != 0u) {
+      attributes = path.attributes;
+      attributes->mask = mask;
+    }
     return routing.createShape(wire_id,
                                DesignRouteShape{.wire = wire_id,
-                                                .layer = layer,
-                                                .flags = path.flags,
+                                                .layer = current_layer,
+                                                .flags = flags,
                                                 .source_path = source_path,
                                                 .geometry = std::move(geometry)},
-                               attributes);
+                               std::move(attributes));
   };
 
-  for (std::size_t point_index = 0u; point_index < path.points.size(); ++point_index) {
-    const auto point = path.points[point_index];
-    if (point_index != 0u) {
-      static_cast<void>(append(current_layer,
-                               DesignRouteSegment{.begin = path.points[point_index - 1u], .end = point}));
-    }
-
-    while (rectangle_index < path.rectangles.size() && path.rectangles[rectangle_index].point_index == point_index) {
-      const auto& rectangle = path.rectangles[rectangle_index++];
-      static_cast<void>(append(current_layer,
-                               DesignRoutePatch{.anchor = point,
-                                                .rectangle = absoluteShapeRectangle(rectangle, point.position)}));
-    }
-
-    while (via_index < path.vias.size() && path.vias[via_index].point_index == point_index) {
-      auto via = path.vias[via_index++];
-      via.point_index = 0u;
-      const auto shape_id = append(current_layer,
-                                   DesignRouteVia{.origin = point, .via = std::move(via), .exit_layer = {}});
-      // createShape resolves and stores the via exit layer. Reading it back
-      // keeps the next segment on the correct side of the via without making
-      // the parser duplicate technology-via resolution logic.
+  for (std::size_t index = 1; index < path.elements.size(); ++index) {
+    const auto& [geometry, mask] = path.elements[index];
+    if (const auto* point = std::get_if<DesignWirePoint>(&geometry)) {
+      append(DesignRouteSegment{.begin = anchor, .end = *point}, mask);
+      anchor = *point;
+    } else if (const auto* via = std::get_if<DesignWireVia>(&geometry)) {
+      const auto shape_id = append(DesignRouteVia{.origin = anchor, .via = *via, .exit_layer = {}}, mask);
       current_layer = std::get<DesignRouteVia>(routing.shape(shape_id).geometry).exit_layer;
+    } else {
+      append(DesignRoutePatch{.anchor = anchor, .rectangle = absoluteShapeRectangle(std::get<Rect>(geometry), anchor.position)}, mask);
     }
   }
 
-  if (rectangle_index != path.rectangles.size() || via_index != path.vias.size()) {
-    throw std::invalid_argument("wire path primitive anchor is out of range");
-  }
-  if (path.points.size() == 1u && path.vias.empty() && path.rectangles.empty()) {
-    static_cast<void>(append(path.layer, DesignRoutePoint{.point = path.points.front()}));
+  if (path.elements.size() == 1) {
+    append(DesignRoutePoint{.point = anchor}, path.elements.front().mask);
   }
 }
 

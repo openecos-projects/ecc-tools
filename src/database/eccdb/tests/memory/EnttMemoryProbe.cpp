@@ -641,21 +641,21 @@ void printMemoryBreakdown(const MemoryBreakdown& value)
 
 int main(int argc, char** argv)
 {
-  if (argc != 3) {
-    std::cerr << "usage: eccdb_entt_memory_probe <lef> <def>\n";
+  if (argc < 3) {
+    std::cerr << "usage: eccdb_entt_memory_probe <lef> [<lef> ...] <def>\n";
     return 2;
   }
 
   try {
-    const std::filesystem::path lef = argv[1];
-    const std::filesystem::path def = argv[2];
+    const std::vector<std::filesystem::path> lefs(argv + 1, argv + argc - 1);
+    const std::filesystem::path def = argv[argc - 1];
     const auto baseline = eccdb::settledMemory();
 
     const auto lef_start = std::chrono::steady_clock::now();
     eccdb::TechStore technology;
-    eccdb::LefTechImporter(technology).import(lef);
+    eccdb::LefTechImporter(technology).import(lefs);
     eccdb::LibraryStore library(technology.techRegistry());
-    eccdb::LefLibraryImporter(technology, library).import(lef);
+    eccdb::LefLibraryImporter(technology, library).import(lefs);
     const auto lef_milliseconds = eccdb::elapsedMilliseconds(lef_start);
     const auto after_lef = eccdb::settledMemory();
 

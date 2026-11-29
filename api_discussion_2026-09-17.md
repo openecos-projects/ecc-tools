@@ -1,5 +1,7 @@
 # ECCDB API 讨论整理
 
+> **历史讨论（2026-09-17）**。本文记录早期 C ABI、Rust crate 和 DTO 方案。现行 C++ 接口、原生存储类型和持久化约定见 [EccDB 原生接口](src/database/eccdb/doc/Native_API.md)。
+
 ## 讨论目标
 
 本次讨论围绕 ECCDB 如何为 Rust viewer 和其他本地工具提供稳定 API 展开。结论是：先保持现有 C++ 数据库内核和 storage，不让业务代码直接接触 EnTT 或内部存储；在此基础上分层提供 C ABI 和 Rust crate。

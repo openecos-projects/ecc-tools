@@ -1,5 +1,7 @@
 # EccDB 原生 Service 层（2026-10-07）
 
+> 本文记录 2026-10-07/08 的 Service 层设计。构建方式和公开接口见 [EccDB 构建指南](../BUILDING.md) 与 [原生接口](Native_API.md)。
+
 此版本共用借用 Store 的 `DatabaseContext`。业务修改入口为 Instance、Connectivity、Floorplan、Constraint、Routing 五组；Geometry 是原生查询/修改支撑与 session 编辑机制，不能把六个目录理解成六个同级业务领域。Service 负责关联操作；Storage 保持原生实体、几何 payload、索引和局部 CRUD。只读调用可直接使用 Storage 的引用、span、view 或业务查询，不再复制一套 getter 数据库。
 
 ## 业务分组
@@ -17,7 +19,7 @@
 
 Geometry 的多个入口属于同一业务组，各自保留不同工作负载的批量查询或编辑接口，不加一个重复包装所有方法的总 façade。`RouteShape`/`NetRouteSnapshot` 是路由器边界上的物理投影，不是第二份 canonical Storage；原始 mask、path metadata 等由 native Shape/attributes 保存并用于 DEF 导出。
 
-GUI 的 `ModelEntity` 层次面板投影移到 `viewer/DesignModelAdapter`。Python 中原有 `DesignModelService` 名称暂保留，但对应的是这个 viewer adapter；颜色、相机、selection 和工具状态不进入业务 Service。
+GUI 的 `ModelEntity` 层次面板由 [DesignModelAdapter](../viewer/DesignModelAdapter.h) 提供投影，Python viewer 绑定将它公开为 `DesignModelService`。颜色、相机、选择和工具状态由 GUI 管理。
 
 ## Context 和通知
 
@@ -35,7 +37,7 @@ GUI 的 `ModelEntity` 层次面板投影移到 `viewer/DesignModelAdapter`。Pyt
 
 **Compatible master swap**：名称、方向、用途匹配后保留原 ITerm ID 和两类 Net 连接，更新 master-term 引用及顺序，清实例派生 PA，失效 Bounds。不通过销毁旧 ITerm 再造新 ID 来实现。
 
-2026-10-08 起 ITerm 是 DesignRegistry 中的独立 entity；Instance 上的 `DesignInstanceTerms` 只保存有序 TermId 和派生名称索引。Instance 删除最后级联销毁这些 entity 与其附加 Component；Net 和 PA 仍通过完整 TermId（含 generation）引用。Term payload 不重复保存自身 ID，旧单调 OID/指针表已移除。名称和 runtime pointer cache 在 schema 13 恢复时重建，详见 [原生接口](Native_API.md#instanceterm-身份与所有权)。
+2026-10-08 起 ITerm 是 DesignRegistry 中的独立 entity；Instance 上的 `DesignInstanceTerms` 只保存有序 TermId 和派生名称索引。Instance 删除最后级联销毁这些 entity 与其附加 Component；Net 和 PA 仍通过完整 TermId（含 generation）引用。Term payload 不重复保存自身 ID，旧单调 OID/指针表已移除。读取二进制存档时重建名称索引和运行时指针缓存，详见 [原生接口](Native_API.md#instanceterm-身份与所有权)。
 
 **Net 删除**：断所有本 Net 同类型关系，销毁其 Wire、standalone Net geometry、Guide 和 Track Assignment。BTerm 是独立逻辑对象，保留；另一个 Net 类型的连接保留。
 
@@ -85,17 +87,17 @@ const auto wire = routing.createWire(eccdb::DesignWire{.net = net});
 // 返回原生 ID；实际 payload 可以通过 design 的 Storage 直接读取。
 ```
 
-加载与保存由原生 `Database` 持有容器负责，旧 `api/` 与重复 DTO/Ref 已删除；业务 Service 直接使用 Storage 中的类型与 ID。当前 Design binary schema 为 13，独立 InstanceTerm 的恢复策略见 [原生接口](Native_API.md)。这不意味着所有 Operation 的内部工作数据库均已迁移；RC/STA 模型仍是独立后续范围。
+原生 `Database` 负责加载与保存，Service 使用 Storage 的类型与 ID。Design binary schema 15 保存独立 InstanceTerm 和可选 Net alias 溯源数据，版本定义见 [BinarySchema.h](../io/binary/BinarySchema.h)。RC 和 STA 继续维护各自的分析模型。
 
-## Operation 覆盖复核（2026-10-08）
+## Operation 适配
 
-当前第一版业务组织尚非九个 Operation 的完整替代。只读数据可直接取 native Storage；写回应进入共同 Context 的业务边界。iRT/iDRC 有可注入 native adapter；本轮已把 iRT Track/GCell 输出接到 Floorplan、非空详细布线结果接到 Routing 多 Net 提交，仍未补其 routing-blockage 输入。iDRC 全量输入仍漏 blockage/standalone Net geometry，并缺 unplaced 过滤。其他七工具尚无完整 native adapter。
+完整 ecc-tools 构建通过 [eccdb_adapters](../adapters/CMakeLists.txt) 提供 iCTS、iDRC、iEMIR、iFP、iLVS、iMJ、iPW、iRT 和 iSTA 的原生适配器。iRT 读取 routing blockage，并通过 Floorplan 提交 Track/GCell，通过 Routing 提交非空详细布线结果。iDRC 读取 routing blockage 和独立 Net geometry，收集 BPin 几何时过滤未放置的 BPin。
 
 按 EccDB 原生业务梳理后，首版重点是既有 BTerm 下 BPin 图形编辑、Fill owner 生命周期、route result 的修改范围/失败策略、CTS 连贯写回和 native adapter。完整 Instance 可一次 create，不强制拆成 create/place/setSource；Site 选择可先作为工具配置；批量 placement、Site 持久化、standalone special geometry 写入口按实际场景决定。`swapMasterCompatible` 不支持任意不兼容端口替换。
 
 分析工具需要 driver/代表坐标策略、外部 provider 和 native 输入适配；新 power artifact 使用 native 身份与来源约定，不强制保留 iDB ID。LVS 传两个 Context/read view；首版提交后全量重建工具模型即可，不将 timing/RC 私有模型塞入物理库。
 
-需求基线见 [daily 原生业务需求](</home/zhuxu1/workspace/daily/2026年10月8日/ECCDB_Operation_Native_Requirements_20261008.md>)；逐工具源码证据见 [daily 覆盖报告](</home/zhuxu1/workspace/daily/2026年10月8日/ECCDB_Service_Operation_Coverage_Audit_20261008.md>)。此前只读覆盖复核与本轮实施需分开看：本轮改动及验证记录在实施日志中，未跑九工具端到端；Service 单元测试/DRT 适配测试通过不能替代该验证。
+原生命令的工具入口见 [EccdbCommands.cpp](../../../interface/eccdb/EccdbCommands.cpp)，各工具的差分用例与运行方法见 [差分测试手册](Differential_Testing.zh-CN.md)。
 
 ## 2026-10-08 的层级修正与实施
 
@@ -111,6 +113,6 @@ const auto wire = routing.createWire(eccdb::DesignWire{.net = net});
 
 Routing 已落实 Guide→Track Assignment 的派生关系：Guide 替换成功后清同 Net 旧 Assignment，同时提交新 Guide/Assignment 则组合 staging 后保留新结果。Wire 和其他 Net 保留。外部 DRT 的 `writeContext` 使用同一 Net 的组合命令；`SAVE_GUIDE_UPDATES` 关闭时只换 TA，不清旧 Guide。
 
-外部 DRT adapter、TritonRoute 和 native runner 已改为借用调用方长期 Context，共享 revision 与 observers；PA 输入直接读原生 Storage，输出一次提交明确 owner 的候选和选择。typed Routing 与 generic Geometry Shape 编辑复用 `detail::GeometryMutation` 的 R-tree/overview 增量后处理；helper 不发通知，外层边界通知一次。真实集成状态和验证以 [daily 实施日志](</home/zhuxu1/workspace/daily/2026年10月8日/ECCDB_Service_Consistent_Boundaries_Implementation_20261008.md>) 为准，不能用历史测试替代本轮验证。
+外部 DRT adapter、TritonRoute 和 native runner 借用调用方长期 Context，共享 revision 与 observers；PA 输入直接读原生 Storage，输出一次提交明确 owner 的候选和选择。Routing 与 Geometry Shape 编辑复用 `detail::GeometryMutation` 的 R-tree/overview 增量后处理，由外层业务入口发出一次通知。写回的差分验证见 [iRT 适配测试](../tests/adapters/irt/IrtAdapterDifferentialTest.cpp)。
 
 iRT 的 `setDesignSource(DatabaseContext&)` 借用调用方 Context，旧三 Store 指针入口持有一个 attachment 生命周期的 fallback Context。没有输出详细布线的 Net 保留现有路由，不能将缺结果解释成 Clear；只替换明确输出 Net 的 Routed Wire，Fixed/Cover/special 保留。Track/GCell 与详细布线分别是业务提交，整个 iRT 输出不是一个覆盖所有领域的全库事务。

@@ -78,7 +78,7 @@ auto restored = eccdb::Database::open({
 
 三个文件对应独立的技术、库和设计 Registry。`binary_cache` 在成功文本导入后写快照，不自动判断或命中已有缓存。读取 binary 时不能再指定文本导入缓存。
 
-当前 Design binary schema 为 **13**：分别保存 Instance、Term entity、所有权列表和连接，恢复时重建名称与指针缓存。旧 schema 12 的内嵌 Term 快照会明确拒绝读取，需要从原始 LEF/DEF 重建；本轮没有旧快照转换器，Tech/Library schema 不变。
+当前 Design binary schema 为 **15**。存档保存独立 InstanceTerm、所有权列表和连接，以及可选的 Net alias 溯源数据。读取时重建名称索引与运行时指针缓存。旧 Design schema 的快照需要从原始设计输入重建。
 
 ## CMake 消费
 

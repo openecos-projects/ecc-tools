@@ -26,10 +26,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lef", action="append", required=True, type=Path)
     parser.add_argument("--def", dest="def_file", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument(
+    viewer = parser.add_mutually_exclusive_group()
+    viewer.add_argument(
         "--viewer-first",
         action="store_true",
         help="import eccdb_viewer before ecc_py to exercise pybind module-local registration",
+    )
+    viewer.add_argument(
+        "--skip-viewer",
+        action="store_true",
+        help="exercise the runtime wheel, which omits the optional eccdb_viewer module",
     )
     return parser.parse_args()
 
@@ -70,7 +76,7 @@ def main() -> None:
         raise AssertionError("unsupported tool did not report an error")
 
     # Importing Viewer after ecc_py verifies the inverse registration order.
-    if not args.viewer_first:
+    if not (args.viewer_first or args.skip_viewer):
         importlib.import_module("eccdb_viewer")
 
     print("ecc_py.eccdb smoke: PASS")

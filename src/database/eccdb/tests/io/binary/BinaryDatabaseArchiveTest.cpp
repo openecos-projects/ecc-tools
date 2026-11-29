@@ -586,8 +586,12 @@ TEST(BinaryDatabaseArchiveTest, RejectsRestoredLibraryGeometryWithAmbiguousOrOrp
 
 TEST(BinaryDatabaseArchiveTest, FullSky130AndIhp130ReachBinaryFixedPoint)
 {
-  auto corpus = lef_test::fullSky130Corpus(std::filesystem::path{ECC_TOOLS_SOURCE_DIR});
-  auto ihp = lef_test::fullIhp130Corpus(std::filesystem::path{ECC_TOOLS_SOURCE_DIR});
+  const std::filesystem::path root{ECC_TOOLS_SOURCE_DIR};
+  if (!std::filesystem::is_directory(root / "scripts/foundry")) {
+    GTEST_SKIP() << "set ECCDB_TEST_DATA_ROOT at configure time to a checkout with the Sky130 and IHP130 LEF corpora";
+  }
+  auto corpus = lef_test::fullSky130Corpus(root);
+  auto ihp = lef_test::fullIhp130Corpus(root);
   corpus.insert(corpus.end(), ihp.begin(), ihp.end());
   for (const auto& domain : corpus) {
     SCOPED_TRACE(domain.name);
