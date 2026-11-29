@@ -573,8 +573,6 @@ ParsedPath parsePath(DirectContext& context, const defiPath& source)
 struct ParsedWire
 {
   DesignWire component;
-  // Parser-local values only. They are expanded into canonical Shape
-  // entities immediately after the owning Wire has been created.
   std::vector<ParsedPath> paths;
 };
 
@@ -582,7 +580,7 @@ ParsedWire parseWire(DirectContext& context, const defiWire& source)
 {
   ParsedWire target{.component = DesignWire{.status = wireStatus(source.wireType())}};
   if (target.component.status == DesignWireStatus::kShield) {
-    target.component.shield_net = requiredText(source.wireShieldNetName(), "SHIELD net name");
+    target.component.shield_net = context.design.designRegistry().symbols().intern(requiredText(source.wireShieldNetName(), "SHIELD net name"));
   }
   target.paths.reserve(static_cast<std::size_t>(source.numPaths()));
   for (int index = 0; index < source.numPaths(); ++index) {
@@ -610,13 +608,14 @@ Rect absoluteShapeRectangle(Rect delta, Point anchor)
       .normalized();
 }
 
-void appendParsedPathShapes(DirectContext& context, DesignWireId wire_id, const ParsedPath& path, uint32_t source_path)
+void appendParsedPathShapes(DirectContext& context, DesignWire& wire, const ParsedPath& path)
 {
   if (path.elements.empty() || !std::holds_alternative<DesignWirePoint>(path.elements.front().geometry)) {
     throw std::invalid_argument("design wire path must begin with a point");
   }
 
   auto& routing = context.design.routingStorage();
+  const auto source_path = exactSizeUint32(wire.order.size(), "wire source path");
   TechRoutingLayerId current_layer = path.layer;
   DesignWirePoint anchor = std::get<DesignWirePoint>(path.elements.front().geometry);
   constexpr uint32_t value_flags = DesignWirePathFlag::kHasWidth | DesignWirePathFlag::kHasMask | DesignWirePathFlag::kHasTaperRule
@@ -629,9 +628,7 @@ void appendParsedPathShapes(DirectContext& context, DesignWireId wire_id, const 
       attributes = path.attributes;
       attributes->mask = mask;
     }
-    return routing.createShape(wire_id,
-                               DesignRouteShape{.wire = wire_id,
-                                                .layer = current_layer,
+    routing.appendShape(wire, DesignRouteShape{.layer = current_layer,
                                                 .flags = flags,
                                                 .source_path = source_path,
                                                 .geometry = std::move(geometry)},
@@ -644,8 +641,8 @@ void appendParsedPathShapes(DirectContext& context, DesignWireId wire_id, const 
       append(DesignRouteSegment{.begin = anchor, .end = *point}, mask);
       anchor = *point;
     } else if (const auto* via = std::get_if<DesignWireVia>(&geometry)) {
-      const auto shape_id = append(DesignRouteVia{.origin = anchor, .via = *via, .exit_layer = {}}, mask);
-      current_layer = std::get<DesignRouteVia>(routing.shape(shape_id).geometry).exit_layer;
+      append(DesignRouteVia{.origin = anchor, .via = *via, .exit_layer = {}}, mask);
+      current_layer = wire.vias.back().exit_layer;
     } else {
       append(DesignRoutePatch{.anchor = anchor, .rectangle = absoluteShapeRectangle(std::get<Rect>(geometry), anchor.position)}, mask);
     }
@@ -662,16 +659,8 @@ DesignWireId createParsedWire(DirectContext& context, ParsedWire parsed)
     throw std::invalid_argument("design wire requires at least one path");
   }
   auto& routing = context.design.routingStorage();
-  const auto wire_id = routing.createWire(std::move(parsed.component));
-  try {
-    for (std::size_t path_index = 0u; path_index < parsed.paths.size(); ++path_index) {
-      appendParsedPathShapes(context, wire_id, parsed.paths[path_index], exactSizeUint32(path_index, "wire source path"));
-    }
-  } catch (...) {
-    static_cast<void>(routing.destroyWire(wire_id));
-    throw;
-  }
-  return wire_id;
+  for (const auto& path : parsed.paths) appendParsedPathShapes(context, parsed.component, path);
+  return routing.createWire(std::move(parsed.component));
 }
 
 struct FileCloser

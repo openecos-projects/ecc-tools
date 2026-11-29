@@ -588,7 +588,7 @@ void requireSameRouteShape(const eccdb::RouteShape& actual, const eccdb::RouteSh
       const auto wire_id = input_wires[wire_index];
       const auto& input_wire = routing.wire(wire_id);
       const auto& actual_wire = snapshot.wires[wire_index];
-      require(actual_wire.wire == wire_id && actual_wire.status == input_wire.status && actual_wire.shield_net == input_wire.shield_net,
+      require(actual_wire.wire == wire_id && actual_wire.status == input_wire.status && actual_wire.shield_net == routing.shieldNet(input_wire),
               "route snapshot wire metadata mismatch for '" + std::string(net.name) + "'");
       std::size_t actual_shape_index = 0;
       routing.forEachShape(

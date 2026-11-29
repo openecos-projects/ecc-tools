@@ -94,7 +94,7 @@ TEST_F(RoutingServiceTest, RawShapeEditsKeepMetadataInSyncAndNotifyOnce)
   ASSERT_EQ(observer.events.size(), 2u);
   EXPECT_EQ(service.shape(shape).source_path, 7u);
   EXPECT_TRUE(std::holds_alternative<DesignRoutePatch>(service.shape(shape).geometry));
-  const auto& metadata = design.geometryStorage().registry().shape(shape);
+  const auto& metadata = design.geometryStorage().metadata(shape);
   EXPECT_EQ(metadata.kind, GeometryShapeKind::kPatch);
   EXPECT_EQ(metadata.layer, m1);
   EXPECT_EQ(metadata.flags, 0u);
@@ -217,8 +217,8 @@ TEST_F(RoutingServiceTest, FailedRoutedReplacementKeepsPublishedRouteAndEmitsNoA
   EXPECT_TRUE(observer.events.front().before);
   EXPECT_TRUE(service.contains(fixed));
   EXPECT_TRUE(service.contains(routed));
-  ASSERT_EQ(service.wire(routed).shapes.size(), 1u);
-  EXPECT_EQ(service.wire(routed).shapes.front(), old_shape);
+  ASSERT_EQ(design.routingStorage().shapeIds(routed).size(), 1u);
+  EXPECT_EQ(design.routingStorage().shapeIds(routed).front(), old_shape);
   EXPECT_TRUE(service.contains(old_shape));
 }
 
@@ -322,9 +322,9 @@ TEST_F(RoutingServiceTest, MultiNetResultsRetireOnlyExplicitRoutedOutputsAndNoti
   EXPECT_FALSE(service.contains(routed));
   EXPECT_FALSE(service.contains(cleared));
   for (const auto wire : {fixed, cover, skipped, failed, untouched, special}) EXPECT_TRUE(service.contains(wire));
-  EXPECT_EQ(service.shape(service.wire(replacements.front()).shapes.front()).source_path, 12u);
-  ASSERT_NE(service.shapeAttributes(service.wire(replacements.front()).shapes.front()), nullptr);
-  EXPECT_EQ(service.shapeAttributes(service.wire(replacements.front()).shapes.front())->mask, 2u);
+  EXPECT_EQ(service.shape(design.routingStorage().shapeIds(replacements.front()).front()).source_path, 12u);
+  ASSERT_NE(service.shapeAttributes(design.routingStorage().shapeIds(replacements.front()).front()), nullptr);
+  EXPECT_EQ(service.shapeAttributes(design.routingStorage().shapeIds(replacements.front()).front())->mask, 2u);
   EXPECT_EQ(context.revision(), revision + 1u);
   ASSERT_EQ(observer.events.size(), 2u);
   EXPECT_EQ(observer.events.back().nets, (std::vector<DesignNetId>{net, clear_net}));

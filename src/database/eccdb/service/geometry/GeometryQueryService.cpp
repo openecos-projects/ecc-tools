@@ -19,11 +19,6 @@ namespace eccdb {
 
 namespace {
 
-GeometryShapeId toShapeId(uint64_t value)
-{
-  return GeometryShapeId{static_cast<GeometryEntity>(value)};
-}
-
 [[nodiscard]] bool isViaKind(GeometryShapeKind kind) noexcept
 {
   return kind == GeometryShapeKind::kVia || kind == GeometryShapeKind::kNetVia
@@ -44,23 +39,22 @@ GeometryShapeId toShapeId(uint64_t value)
 }
 
 [[nodiscard]] bool matchesQueryRef(const DesignGeometryStorage& geometry, DatabaseContext& context,
-                                    GeometryShapeId id, const GeometryQueryFilter& filter)
+                                    ShapeHandle id, const GeometryQueryFilter& filter)
 {
   if (!geometry.contains(id)) return false;
-  if (!hasLayerFilter(filter) || !isViaKind(geometry.shape(id).metadata->kind)) return true;
+  if (!hasLayerFilter(filter) || !isViaKind(geometry.metadata(id).kind)) return true;
   const std::array<uint64_t, 1> via_id{id.packed()};
   return viaTouchesFilteredLayer(GeometryPayloadService{context}.fetchShapes(via_id), filter);
 }
 
-GeometryShapeRecord recordFor(const DesignStore& design, GeometryShapeId id)
+GeometryShapeRecord recordFor(const DesignStore& design, ShapeHandle id)
 {
   const auto& geometry = design.geometryStorage();
-  const auto view = geometry.shape(id);
   // Query records are detached/read-only results. Computing the box without
   // populating the per-shape cache keeps a large GUI query from allocating a
   // Bounds component for every returned shape.
   const auto bounds = geometry.boundsUncached(id);
-  const auto& metadata = *view.metadata;
+  const auto metadata = geometry.metadata(id);
   GeometryShapeRecord result{
       .id = id.packed(),
       .kind = static_cast<uint8_t>(metadata.kind),
@@ -151,7 +145,7 @@ bool GeometryQueryService::hasShapes(Rect box, const GeometryQueryFilter& filter
   if (!_context) throw std::logic_error("GeometryQueryService has no database");
   const auto& design = _context->design();
   const auto& geometry = design.geometryStorage();
-  return design.geometryIndex().any(box.normalized(), filter, [&](GeometryShapeId id) {
+  return design.geometryIndex().any(box.normalized(), filter, [&](ShapeHandle id) {
     return matchesQueryRef(geometry, *_context, id, filter);
   });
 }
@@ -299,7 +293,7 @@ std::vector<uint64_t> GeometryQueryService::queryShapeIds(
 bool GeometryQueryService::contains(uint64_t id) const
 {
   if (!_context) return false;
-  return _context->design().geometryStorage().contains(toShapeId(id));
+  return _context->design().geometryStorage().contains(ShapeHandle{id});
 }
 
 std::vector<uint64_t> GeometryQueryService::intersectShapes(Rect box, const GeometryQueryFilter& filter) const

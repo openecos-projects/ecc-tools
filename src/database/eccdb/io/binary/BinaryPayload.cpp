@@ -31,6 +31,8 @@ void writeDesignPayload(std::ostream& output, const DesignStore& database)
   BinaryOutputArchive archive(output);
   auto entity_mode = ActiveDesignEntitySchema::mode;
   archive(entity_mode);
+  const auto symbols = database.designRegistry().symbols().exportBulk();
+  archive(symbols.bytes, symbols.ranges);
   writeRegistrySnapshot<DesignEntity>(database.designRegistry().registry(), archive, DesignBinaryComponents{});
   writeRegistrySnapshot<GeometryEntity>(database.geometryRegistry().registry(), archive, DesignGeometryBinaryComponents{});
   archive.flush();

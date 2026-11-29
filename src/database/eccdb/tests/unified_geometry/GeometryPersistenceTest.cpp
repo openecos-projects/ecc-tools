@@ -136,7 +136,7 @@ struct ImportedDesign
 {
   const auto& routing = design.routingStorage();
   for (const auto wire : routing.wireIds(net)) {
-    for (const auto id : routing.wire(wire).shapes) {
+    for (const auto id : routing.shapeIds(wire)) {
       if (std::holds_alternative<DesignRouteSegment>(routing.shape(id).geometry)) {
         return id;
       }
@@ -149,7 +149,7 @@ struct ImportedDesign
 {
   const auto& routing = design.routingStorage();
   for (const auto wire : routing.wireIds(net)) {
-    for (const auto id : routing.wire(wire).shapes) {
+    for (const auto id : routing.shapeIds(wire)) {
       const auto* attributes = routing.shapeAttributes(id);
       if (attributes != nullptr && attributes->width == width) {
         return id;
@@ -163,10 +163,10 @@ void expectRectangle(const DesignStore& design, GeometryShapeId id, DesignNetId 
 {
   const auto view = design.geometryStorage().shape(id);
   ASSERT_TRUE(view.valid());
-  ASSERT_NE(view.metadata, nullptr);
-  EXPECT_EQ(view.metadata->kind, GeometryShapeKind::kRectangle);
-  EXPECT_EQ(view.metadata->owner.domain, GeometryOwnerDomain::kDesignNet);
-  EXPECT_EQ(view.metadata->owner.value, owner.packed());
+  ASSERT_TRUE(view.valid());
+  EXPECT_EQ(view.metadata.kind, GeometryShapeKind::kRectangle);
+  EXPECT_EQ(view.metadata.owner.domain, GeometryOwnerDomain::kDesignNet);
+  EXPECT_EQ(view.metadata.owner.value, owner.packed());
   const auto* rectangle = std::get_if<const DesignGeometryRectangle*>(&view.payload);
   ASSERT_NE(rectangle, nullptr);
   EXPECT_EQ((*rectangle)->rectangle, expected);
@@ -414,7 +414,7 @@ TEST(GeometryPersistenceTest, BinarySnapshotPreservesEditedCanonicalEntitiesAndR
   expectSegmentCenterline(*restored, edits.moved_route, {25, 190}, {225, 190});
   const auto restored_route_wire = restored->routingStorage().shape(edits.moved_route).wire;
   EXPECT_EQ(restored_route_wire, fixture.design.routingStorage().shape(edits.moved_route).wire);
-  const auto& restored_route_ids = restored->routingStorage().wire(restored_route_wire).shapes;
+  const auto& restored_route_ids = restored->routingStorage().shapeIds(restored_route_wire);
   EXPECT_NE(std::find(restored_route_ids.begin(), restored_route_ids.end(), edits.moved_route), restored_route_ids.end());
   const auto* width_attributes = restored->routingStorage().shapeAttributes(edits.special_width_shape);
   ASSERT_NE(width_attributes, nullptr);

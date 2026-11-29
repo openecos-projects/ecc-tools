@@ -8,7 +8,7 @@
 
 #include "common/EnttId.h"
 #include "design/schema/DesignEntitySchema.h"
-#include "geometry/GeometryEntity.h"
+#include "geometry/ShapeHandle.h"
 
 namespace eccdb {
 
@@ -71,9 +71,7 @@ using DesignIoPinId = DesignBlockTermId;
 using DesignBlockPinId = EnttId<DesignEntity, DesignBlockPin>;
 using DesignNetId = EnttId<DesignEntity, DesignNet>;
 using DesignWireId = EnttId<DesignEntity, DesignWire>;
-// Compatibility spelling only. Route geometry IDs belong to GeometryEntity's
-// independent registry; they are no longer DesignRegistry entities.
-using DesignRouteShapeId = GeometryShapeId;
+using DesignRouteShapeId = ShapeHandle;
 using DesignViaId = EnttId<DesignEntity, DesignVia>;
 using DesignNonDefaultRuleId = EnttId<DesignEntity, DesignNonDefaultRule>;
 using DesignRegionId = EnttId<DesignEntity, DesignRegion>;

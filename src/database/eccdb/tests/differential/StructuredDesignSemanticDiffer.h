@@ -415,7 +415,7 @@ inline CanonicalNet canonicalNet(const DesignStore& design, DesignNetId id)
                   if (structured::pointLess(second.position, first.position)) std::swap(first, second);
                   result.segments.push_back(CanonicalSegment{.layer = layer,
                                                              .status = wire.status,
-                                                             .shield_net = wire.shield_net,
+                                                             .shield_net = std::string{design.routingStorage().shieldNet(wire)},
                                                              .path_flags = shape.flags,
                                                              .width = width,
                                                              .mask = mask,
@@ -431,7 +431,7 @@ inline CanonicalNet canonicalNet(const DesignStore& design, DesignNetId id)
                 } else if constexpr (std::is_same_v<Geometry, DesignRoutePoint>) {
                   result.points.push_back(CanonicalPoint{.layer = layer,
                                                          .status = wire.status,
-                                                         .shield_net = wire.shield_net,
+                                                         .shield_net = std::string{design.routingStorage().shieldNet(wire)},
                                                          .path_flags = shape.flags,
                                                          .width = width,
                                                          .mask = mask,
@@ -444,7 +444,7 @@ inline CanonicalNet canonicalNet(const DesignStore& design, DesignNetId id)
                 } else if constexpr (std::is_same_v<Geometry, DesignRouteVia>) {
                   const auto& via = geometry.via;
                   result.wire_vias.push_back(CanonicalWireVia{.status = wire.status,
-                                                              .shield_net = wire.shield_net,
+                                                              .shield_net = std::string{design.routingStorage().shieldNet(wire)},
                                                               .anchor = geometry.origin.position,
                                                               .anchor_flags = geometry.origin.flags,
                                                               .anchor_extension = geometry.origin.extension,
@@ -461,7 +461,7 @@ inline CanonicalNet canonicalNet(const DesignStore& design, DesignNetId id)
                 } else {
                   result.wire_rectangles.push_back(CanonicalWireRectangle{.layer = layer,
                                                                            .status = wire.status,
-                                                                           .shield_net = wire.shield_net,
+                                                                           .shield_net = std::string{design.routingStorage().shieldNet(wire)},
                                                                            .path_flags = shape.flags,
                                                                            .width = width,
                                                                            .mask = mask,

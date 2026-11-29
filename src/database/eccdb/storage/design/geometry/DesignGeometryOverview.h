@@ -11,7 +11,7 @@
 #include <span>
 
 #include "common/GeometryTypes.h"
-#include "geometry/GeometryEntity.h"
+#include "geometry/ShapeHandle.h"
 
 namespace eccdb {
 
@@ -27,7 +27,7 @@ class DesignStore;
 class DesignGeometryOverview
 {
  public:
-  using ShapeId = GeometryShapeId;
+  using ShapeId = ShapeHandle;
 
   struct TileKey
   {

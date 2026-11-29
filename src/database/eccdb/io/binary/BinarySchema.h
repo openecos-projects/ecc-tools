@@ -4,6 +4,7 @@
 #pragma once
 
 #include <concepts>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -107,6 +108,38 @@ void binaryArchive(Archive& archive, DesignRouteShape& value)
   }
 }
 
+template <typename Archive, typename Wire>
+  requires std::is_same_v<std::remove_cv_t<Wire>, DesignWire>
+void binaryArchive(Archive& archive, Wire& wire)
+{
+  archive(wire.net, wire.status, wire.shield_net);
+  // These buffers have the same field-wise and native little-endian layout.
+  // The archive provides the field-wise fallback on big-endian hosts.
+  if constexpr (std::is_const_v<Wire>) {
+    archive.writeByteCompatibleSequence(std::span<const uint32_t>{wire.order});
+    archive.writeByteCompatibleSequence(std::span<const CompactRouteSegment>{wire.segments});
+    archive.writeByteCompatibleSequence(std::span<const CompactRouteVia>{wire.vias});
+    archive.writeByteCompatibleSequence(std::span<const CompactRoutePatch>{wire.patches});
+  } else {
+    archive.readByteCompatibleSequence(wire.order);
+    archive.readByteCompatibleSequence(wire.segments);
+    archive.readByteCompatibleSequence(wire.vias);
+    archive.readByteCompatibleSequence(wire.patches);
+  }
+  archive(wire.lone_points, wire.next_source_path, wire.last_source_path);
+  if constexpr (std::is_const_v<Wire>) {
+    archive(static_cast<bool>(wire.cold));
+    if (wire.cold) archive(*wire.cold);
+  } else {
+    bool has_cold = false;
+    archive(has_cold);
+    if (has_cold) {
+      wire.cold = std::make_unique<CompactWireColdData>();
+      archive(*wire.cold);
+    }
+  }
+}
+
 namespace binary_detail {
 
 // GeometryEntity is a 64-bit EnTT identifier.  Its width is part of each
@@ -120,7 +153,17 @@ inline constexpr uint32_t kLibrarySchemaVersion = 6;
 // Version 15 adds optional DesignNetAliases provenance metadata.
 inline constexpr uint32_t kDesignSchemaVersionBeforeWildcards = 15;
 // Version 16 adds compact DEF special-net wildcard selectors.
-inline constexpr uint32_t kDesignSchemaVersion = 16;
+inline constexpr uint32_t kDesignSchemaVersionBeforeCompactWires = 16;
+inline constexpr uint32_t kDesignSchemaVersion = 17;
+
+struct LegacyDesignWire
+{
+  DesignNetId net;
+  DesignWireStatus status = DesignWireStatus::kRouted;
+  std::string shield_net;
+  std::vector<GeometryShapeId> shapes;
+  uint32_t next_source_path = 0;
+};
 
 template <typename... Types>
 struct BinaryTypeList
@@ -172,26 +215,29 @@ using LibraryBinaryComponents = BinaryTypeList<LibrarySite, LibraryCellMaster, L
 using DomainGeometryBinaryComponents = BinaryTypeList<GeometryShape, GeometryRectangle, GeometryPolygon>;
 using LibraryGeometryBinaryComponents = BinaryTypeList<GeometryShape, GeometryRectangle, GeometryPolygon, LibraryViaPlacement>;
 
-using DesignGeometryBinaryComponents = BinaryTypeList<GeometryShape, DesignRouteShape, DesignRouteShapeAttributes,
-                                                        DesignGeometryRectangle, DesignGeometryPolygon, DesignGeometryNetVia,
+template <typename... LegacyComponents>
+using DesignGeometryBinaryComponentsWith = BinaryTypeList<GeometryShape, LegacyComponents..., DesignGeometryRectangle, DesignGeometryPolygon, DesignGeometryNetVia,
                                                         GeometryRectangle, GeometryPolygon, GeometryBoundary,
                                                         DesignPinRectangle, DesignPinPolygon, DesignPinVia,
                                                         DesignViaRectangle, DesignViaPolygon,
                                                         DesignRouteGuide, DesignTrackAssignmentShape>;
 
-// Shapes own geometry. Wire owns Shape IDs; DEF paths and bbox are derived.
-template <typename... Additional>
+using DesignGeometryBinaryComponents = DesignGeometryBinaryComponentsWith<>;
+using LegacyDesignGeometryBinaryComponents = DesignGeometryBinaryComponentsWith<DesignRouteShape, DesignRouteShapeAttributes>;
+
+template <typename Wire, typename... Additional>
 using DesignBinaryComponentsWith
     = BinaryTypeList<DesignRoot, DesignInfo, DesignDieArea, DesignCoreArea, DesignRow, DesignTrackGrid, DesignGCellGrid,
                      DesignInstance, DesignInstanceTerms, DesignInstanceTerm, DesignBlockTerm, DesignBlockTermAntenna, DesignBlockPin, DesignNet,
                      DesignNetInstancePins,
-                     DesignNetIoPins, DesignSpecialNet, DesignNetOptions, DesignNetAliases, DesignWire, DesignNetGeometry, DesignVia,
+                     DesignNetIoPins, DesignSpecialNet, DesignNetOptions, DesignNetAliases, Wire, DesignNetGeometry, DesignVia,
                      DesignNonDefaultRule, DesignRegion, DesignGroup, DesignBlockage, DesignFill, DesignNetRouteGuides,
                      DesignNetTrackAssignments, DesignPinAccessCatalog, DesignInstancePinAccessGroupIndex,
                      DesignInstancePreferredPinAccess, DesignBlockPinAccessGroups, Additional...>;
 
-using DesignBinaryComponents = DesignBinaryComponentsWith<DesignSpecialNetWildcard>;
-using DesignBinaryComponentsV15 = DesignBinaryComponentsWith<>;
+using DesignBinaryComponents = DesignBinaryComponentsWith<DesignWire, DesignSpecialNetWildcard>;
+using DesignBinaryComponentsV16 = DesignBinaryComponentsWith<LegacyDesignWire, DesignSpecialNetWildcard>;
+using DesignBinaryComponentsV15 = DesignBinaryComponentsWith<LegacyDesignWire>;
 
 template <typename Entity, typename Registry, typename Archive, typename... Components>
 void writeRegistrySnapshot(const Registry& registry, Archive& archive, BinaryTypeList<Components...>)

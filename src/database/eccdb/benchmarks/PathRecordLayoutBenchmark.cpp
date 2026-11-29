@@ -367,11 +367,20 @@ LayoutSize currentSize(const DesignRoutingStorage& storage, const std::vector<De
     result.buffers += !values.empty();
   };
   for (const auto id : ids) {
-    addVector(storage.wire(id).shapes);
+    const auto& wire = storage.wire(id);
+    addVector(wire.order);
+    addVector(wire.segments);
+    addVector(wire.vias);
+    addVector(wire.patches);
+    addVector(wire.lone_points);
+    if (wire.cold) {
+      result.capacity_bytes += sizeof(CompactWireColdData);
+      addVector(wire.cold->extras);
+      addVector(wire.cold->point_layers);
+      addVector(wire.cold->permutation);
+    }
     storage.forEachShape(id, [&](DesignRouteShapeId, const DesignRouteShape&, const DesignRouteShapeAttributes* extra) {
-      result.capacity_bytes += sizeof(DesignRouteShape);
       if (extra == nullptr) return;
-      result.capacity_bytes += sizeof(DesignRouteShapeAttributes);
       const auto dynamicBytes = [](const std::string& text) {
         const auto pointer = reinterpret_cast<uintptr_t>(text.data());
         const auto object = reinterpret_cast<uintptr_t>(&text);
@@ -432,7 +441,7 @@ int main(int argc, char** argv)
     const double build_ms = elapsedMs([&] {
       for (const auto id : ids) {
         RouteWire wire;
-        wire.paths.reserve(storage.wire(id).shapes.size());
+        wire.paths.reserve(storage.wire(id).order.size());
         storage.forEachShape(id, [&](DesignRouteShapeId, const DesignRouteShape& shape,
                                      const DesignRouteShapeAttributes* attributes) {
           primitive_lengths.push_back(1u);
@@ -467,7 +476,7 @@ int main(int argc, char** argv)
       const auto wire_index = static_cast<std::size_t>(largest - candidate.begin());
       edited_shapes = largest->paths.size();
       const int repeats = edited_shapes > 1000u ? 10 : 100;
-      const auto shape_ids = storage.wire(ids[wire_index]).shapes;
+      const auto shape_ids = storage.shapeIds(ids[wire_index]);
       if (!shape_ids.empty()) {
         const auto shape_id = shape_ids.front();
         const auto original = storage.shape(shape_id);

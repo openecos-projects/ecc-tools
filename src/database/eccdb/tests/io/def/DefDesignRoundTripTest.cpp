@@ -292,7 +292,7 @@ void expectComplexRouting(const DesignStore& design)
   ASSERT_EQ(regular_wires.size(), 1u);
   std::vector<DesignRouteShapeId> regular_path0;
   std::vector<DesignRouteShapeId> regular_path1;
-  for (const auto shape_id : routing.wire(regular_wires.front()).shapes) {
+  for (const auto shape_id : routing.shapeIds(regular_wires.front())) {
     const auto source_path = routing.shape(shape_id).source_path;
     (source_path == 0u ? regular_path0 : regular_path1).push_back(shape_id);
   }
@@ -351,7 +351,7 @@ void expectComplexRouting(const DesignStore& design)
   const auto special_wires = routing.wires(special_net);
   ASSERT_EQ(special_wires.size(), 1u);
   std::vector<DesignRouteShapeId> special_path0;
-  for (const auto shape_id : routing.wire(special_wires.front()).shapes) {
+  for (const auto shape_id : routing.shapeIds(special_wires.front())) {
     if (routing.shape(shape_id).source_path == 0u) special_path0.push_back(shape_id);
   }
   ASSERT_FALSE(special_path0.empty());
@@ -591,7 +591,7 @@ TEST_F(DefDesignRoundTripTest, EditedDisconnectedShapesExportAsNewPathsWithoutAd
   const auto net = design.netlistStorage().findNet("signal");
   ASSERT_TRUE(net);
   const auto wire = routing.wires(net).front();
-  const auto ids = routing.wire(wire).shapes;
+  const auto ids = routing.shapeIds(wire);
   ASSERT_EQ(ids.size(), 2u);
 
   auto edited = routing.shape(ids[1]);
@@ -599,8 +599,8 @@ TEST_F(DefDesignRoundTripTest, EditedDisconnectedShapesExportAsNewPathsWithoutAd
   segment.begin.position = {200, 0};
   segment.end.position = {200, 100};
   routing.updateShape(ids[1], edited);
-  EXPECT_EQ(routing.wire(wire).shapes, ids);
-  EXPECT_EQ(routing.wire(wire).shapes.size(), 2u);
+  EXPECT_EQ(routing.shapeIds(wire), ids);
+  EXPECT_EQ(routing.shapeIds(wire).size(), 2u);
 
   const auto text = DefDesignExporter{design}.exportText();
   EXPECT_NE(text.find("NEW M1"), std::string::npos);
@@ -609,11 +609,11 @@ TEST_F(DefDesignRoundTripTest, EditedDisconnectedShapesExportAsNewPathsWithoutAd
   const auto restored_net = restored.netlistStorage().findNet("signal");
   ASSERT_TRUE(restored_net);
   const auto restored_wire = restored.routingStorage().wires(restored_net).front();
-  const auto& restored_ids = restored.routingStorage().wire(restored_wire).shapes;
+  const auto& restored_ids = restored.routingStorage().shapeIds(restored_wire);
   ASSERT_EQ(restored_ids.size(), 2u);
   for (std::size_t index = 0; index < ids.size(); ++index) {
-    const auto& expected = std::get<DesignRouteSegment>(routing.shape(ids[index]).geometry);
-    const auto& actual = std::get<DesignRouteSegment>(restored.routingStorage().shape(restored_ids[index]).geometry);
+    const auto expected = std::get<DesignRouteSegment>(routing.shape(ids[index]).geometry);
+    const auto actual = std::get<DesignRouteSegment>(restored.routingStorage().shape(restored_ids[index]).geometry);
     EXPECT_EQ(actual.begin.position, expected.begin.position);
     EXPECT_EQ(actual.end.position, expected.end.position);
     EXPECT_EQ(restored.routingStorage().shape(restored_ids[index]).layer, routing.shape(ids[index]).layer);
@@ -639,17 +639,18 @@ TEST_F(DefDesignRoundTripTest, KeepsDefinedViaBetweenSegmentsInOnePath)
   ASSERT_TRUE(net);
   const auto wires = design.routingStorage().wires(net);
   ASSERT_EQ(wires.size(), 1u);
-  const auto& wire_shapes = design.routingStorage().wire(wires.front()).shapes;
+  const auto& wire_shapes = design.routingStorage().shapeIds(wires.front());
   ASSERT_EQ(wire_shapes.size(), 3u);
   const auto local_via_shape = std::find_if(wire_shapes.begin(), wire_shapes.end(), [&](const auto shape_id) {
     return std::holds_alternative<DesignRouteVia>(design.routingStorage().shape(shape_id).geometry);
   });
   ASSERT_NE(local_via_shape, wire_shapes.end());
-  const auto& via_shape = std::get<DesignRouteVia>(design.routingStorage().shape(*local_via_shape).geometry);
+  const auto via_shape = std::get<DesignRouteVia>(design.routingStorage().shape(*local_via_shape).geometry);
   EXPECT_EQ(via_shape.via.design_via, local_via);
   EXPECT_EQ(via_shape.origin.position, (Point{200, 100}));
   const auto final_segment = std::find_if(wire_shapes.begin(), wire_shapes.end(), [&](const auto shape_id) {
-    const auto* segment = std::get_if<DesignRouteSegment>(&design.routingStorage().shape(shape_id).geometry);
+    const auto shape = design.routingStorage().shape(shape_id);
+    const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry);
     return segment != nullptr && segment->end.position == Point{200, 300};
   });
   ASSERT_NE(final_segment, wire_shapes.end());
@@ -665,7 +666,7 @@ TEST_F(DefDesignRoundTripTest, KeepsDefinedViaBetweenSegmentsInOnePath)
   ASSERT_TRUE(reimported_net);
   const auto reimported_wire = reimported.routingStorage().wires(reimported_net);
   ASSERT_EQ(reimported_wire.size(), 1u);
-  const auto& reimported_shapes = reimported.routingStorage().wire(reimported_wire.front()).shapes;
+  const auto& reimported_shapes = reimported.routingStorage().shapeIds(reimported_wire.front());
   ASSERT_EQ(reimported_shapes.size(), 3u);
   const auto reimported_via = std::find_if(reimported_shapes.begin(), reimported_shapes.end(), [&](const auto shape_id) {
     return std::holds_alternative<DesignRouteVia>(reimported.routingStorage().shape(shape_id).geometry);
@@ -674,7 +675,8 @@ TEST_F(DefDesignRoundTripTest, KeepsDefinedViaBetweenSegmentsInOnePath)
   EXPECT_EQ(std::get<DesignRouteVia>(reimported.routingStorage().shape(*reimported_via).geometry).via.design_via,
             reimported.routingStorage().findVia("LOCAL12"));
   const auto reimported_segment = std::find_if(reimported_shapes.begin(), reimported_shapes.end(), [&](const auto shape_id) {
-    const auto* segment = std::get_if<DesignRouteSegment>(&reimported.routingStorage().shape(shape_id).geometry);
+    const auto shape = reimported.routingStorage().shape(shape_id);
+    const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry);
     return segment != nullptr && segment->end.position == Point{200, 300};
   });
   ASSERT_NE(reimported_segment, reimported_shapes.end());
@@ -691,7 +693,7 @@ TEST_F(DefDesignRoundTripTest, PreservesRectAfterViaAtTheSamePoint)
   const auto& routing = design.routingStorage();
   const auto wires = routing.wires(design.netlistStorage().findRegularNet("signal"));
   ASSERT_EQ(wires.size(), 1u);
-  const auto& shapes = routing.wire(wires.front()).shapes;
+  const auto& shapes = routing.shapeIds(wires.front());
   ASSERT_EQ(shapes.size(), 4u);
   const auto& first_patch = routing.shape(shapes[0]);
   const auto& via = routing.shape(shapes[1]);

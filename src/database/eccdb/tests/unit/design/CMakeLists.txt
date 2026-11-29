@@ -18,6 +18,7 @@ set(_eccdb_design_test_sources
   SymbolTableTest.cpp
   DesignPinAccessStorageTest.cpp
   DesignRouteShapeTest.cpp
+  CompactWireBufferTest.cpp
   RoutingViaServiceTest.cpp
   RoutingRouteServiceTest.cpp
   RoutingServiceTest.cpp

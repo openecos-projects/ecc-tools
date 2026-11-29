@@ -146,7 +146,8 @@ class SemanticModel
     auto replacement = design.routingStorage().shape(route_via_shape);
     auto& route_via = std::get<DesignRouteVia>(replacement.geometry);
     route_via.via.design_via = missing;
-    design.geometryRegistry().registry().replace<DesignRouteShape>(route_via_shape.entity(), std::move(replacement));
+    auto& routing = design.routingStorage();
+    routing.wire(replacement.wire).store(ShapeHandle{route_via_shape}.orderIndex(), replacement, std::nullopt);
   }
 
   TechStore technology;

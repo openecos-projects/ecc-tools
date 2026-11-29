@@ -349,13 +349,12 @@ bool RoutingService::destroyWire(DesignWireId id)
     return false;
   }
   const auto net = routing.wire(id).net;
-  const auto shapes = routing.wire(id).shapes;
   auto changed_net = net;
-  notifyBefore(routingGeometryDomains(), {}, one(changed_net), shapes);
+  notifyBefore(routingGeometryDomains(), {}, one(changed_net));
   if (!routing.destroyWire(id)) {
     return false;
   }
-  notifyAfter(routingGeometryDomains(), {}, one(changed_net), shapes);
+  notifyAfter(routingGeometryDomains(), {}, one(changed_net));
   return true;
 }
 
@@ -369,7 +368,7 @@ const DesignWire& RoutingService::wire(DesignWireId id) const
   return design().routingStorage().wire(id);
 }
 
-GeometryShapeId RoutingService::createShape(DesignWireId wire_id,
+ShapeHandle RoutingService::createShape(DesignWireId wire_id,
                                             DesignRouteShape shape,
                                             std::optional<DesignRouteShapeAttributes> attributes)
 {
@@ -377,12 +376,12 @@ GeometryShapeId RoutingService::createShape(DesignWireId wire_id,
   auto net = routing.wire(wire_id).net;
   notifyBefore(routingGeometryDomains(), {}, one(net));
   const auto id = routing.createShape(wire_id, std::move(shape), std::move(attributes));
-  auto changed_shape = id;
+  GeometryShapeId changed_shape = id;
   notifyAfter(routingGeometryDomains(), {}, one(net), one(changed_shape));
   return id;
 }
 
-void RoutingService::updateShape(GeometryShapeId id,
+void RoutingService::updateShape(ShapeHandle id,
                                  DesignRouteShape shape,
                                  std::optional<DesignRouteShapeAttributes> attributes)
 {
@@ -393,7 +392,7 @@ void RoutingService::updateShape(GeometryShapeId id,
   _context.notifyAfter(mutation.change());
 }
 
-bool RoutingService::destroyShape(GeometryShapeId id)
+bool RoutingService::destroyShape(ShapeHandle id)
 {
   auto& routing = design().routingStorage();
   if (!routing.contains(id)) {
@@ -409,22 +408,22 @@ bool RoutingService::destroyShape(GeometryShapeId id)
   return true;
 }
 
-bool RoutingService::contains(GeometryShapeId id) const
+bool RoutingService::contains(ShapeHandle id) const
 {
   return design().routingStorage().contains(id);
 }
 
-const DesignRouteShape& RoutingService::shape(GeometryShapeId id) const
+DesignRouteShape RoutingService::shape(ShapeHandle id) const
 {
   return design().routingStorage().shape(id);
 }
 
-const DesignRouteShapeAttributes* RoutingService::shapeAttributes(GeometryShapeId id) const
+const DesignRouteShapeAttributes* RoutingService::shapeAttributes(ShapeHandle id) const
 {
   return design().routingStorage().shapeAttributes(id);
 }
 
-Rect RoutingService::shapeBoundingBox(GeometryShapeId id) const
+Rect RoutingService::shapeBoundingBox(ShapeHandle id) const
 {
   return design().routingStorage().shapeBoundingBox(id);
 }
@@ -436,17 +435,29 @@ NetRouteSnapshot RoutingService::snapshot(DesignNetId net) const
   const auto& routing = design().routingStorage();
   NetRouteSnapshot result;
   result.net = net;
-  for (const auto wire_id : routing.wireIds(net)) {
-    const auto& wire_value = routing.wire(wire_id);
+  routing.forEachWire(net, [&](DesignWireId wire_id, const DesignWire& wire_value) {
     auto& snapshot_value = result.wires.emplace_back();
     snapshot_value.wire = wire_id;
     snapshot_value.status = wire_value.status;
-    snapshot_value.shield_net = wire_value.shield_net;
-    snapshot_value.shapes.reserve(wire_value.shapes.size());
-    routing.forEachShape(wire_id, [&](GeometryShapeId, const DesignRouteShape& shape_value, const DesignRouteShapeAttributes*) {
-      snapshot_value.shapes.emplace_back(projectShape(shape_value));
-    });
-  }
+    snapshot_value.shield_net = routing.shieldNet(wire_value);
+    snapshot_value.shapes.reserve(wire_value.order.size());
+    if (!wire_value.cold && wire_value.segmentsInOrder()) {
+      for (const auto& segment : wire_value.segments) {
+        if (segment.flags & CompactRouteFlag::kDeleted) continue;
+        snapshot_value.shapes.emplace_back(RouteSegment{
+            .layer = segment.layer,
+            .begin = {segment.x0, segment.y0},
+            .end = {segment.x1, segment.y1},
+            .begin_extension = (segment.flags & CompactRouteSegment::kHasBeginExt) ? std::optional<int32_t>{0} : std::nullopt,
+            .end_extension = (segment.flags & CompactRouteSegment::kHasEndExt) ? std::optional<int32_t>{0} : std::nullopt,
+            .tapered = (segment.flags & CompactRouteFlag::kTaper) != 0u});
+      }
+    } else {
+      routing.forEachShape(wire_id, [&](ShapeHandle, const DesignRouteShape& shape_value, const DesignRouteShapeAttributes*) {
+        snapshot_value.shapes.emplace_back(projectShape(shape_value));
+      });
+    }
+  });
   return result;
 }
 
@@ -479,7 +490,7 @@ DesignWireId RoutingService::replaceRouted(DesignNetId net,
       replaced_wires.push_back(wire_id);
       if (profile != nullptr) {
         ++profile->replaced_wires;
-        profile->replaced_shapes += wire_value.shapes.size();
+        profile->replaced_shapes += wire_value.order.size();
       }
     }
   }
@@ -504,42 +515,23 @@ DesignWireId RoutingService::replaceRouted(DesignNetId net,
     }
     record(&NetRouteWriteProfile::destroy_old_ns);
   } else {
-    DesignWire replacement_wire;
-    replacement_wire.net = net;
-    replacement_wire.status = DesignWireStatus::kRouted;
+    if (shapes.size() > ShapeHandle::kOrderMask + 1u) throw std::overflow_error("compact wire order is full");
+    std::array<std::size_t, std::variant_size_v<RouteShape>> counts{};
+    for (const auto& shape : shapes) ++counts[shape.index()];
+    DesignWire replacement_wire{.net = net, .status = DesignWireStatus::kRouted};
+    replacement_wire.order.reserve(shapes.size());
+    replacement_wire.segments.reserve(counts[0]);
+    replacement_wire.vias.reserve(counts[1]);
+    replacement_wire.patches.reserve(counts[2]);
+    // storedShape validates the adapter input and resolves VIA layers before
+    // encoding. The finished buffers are published together.
+    for (uint32_t index = 0; index < shapes.size(); ++index) {
+      replacement_wire.store(index, storedShape(design(), *technology, shapes[index], index), std::nullopt);
+    }
+    replacement_wire.next_source_path = static_cast<uint32_t>(shapes.size());
+    record(&NetRouteWriteProfile::append_shapes_ns);
     const auto replacement = routing.createWire(std::move(replacement_wire));
     record(&NetRouteWriteProfile::create_wire_ns);
-    try {
-      auto& owner = routing.wire(replacement);
-      auto& registry = routing.geometryRegistry().registry();
-      auto& metadata_storage = registry.storage<GeometryShape>();
-      auto& shape_storage = registry.storage<DesignRouteShape>();
-      owner.shapes.reserve(shapes.size());
-      for (std::size_t index = 0; index < shapes.size(); ++index) {
-        auto value = storedShape(design(), *technology, shapes[index], static_cast<uint32_t>(index));
-        value.wire = replacement;
-        GeometryShape metadata{.owner = GeometryOwner::from(GeometryOwnerDomain::kDesignWire, replacement),
-                               .kind = routeShapeKind(value),
-                               .layer = value.layer,
-                               .flags = value.flags,
-                               .source_path = value.source_path};
-        const auto entity = registry.create();
-        try {
-          metadata_storage.emplace(entity, std::move(metadata));
-          shape_storage.emplace(entity, std::move(value));
-          owner.shapes.emplace_back(entity);
-        } catch (...) {
-          registry.destroy(entity);
-          throw;
-        }
-      }
-      owner.next_source_path = static_cast<uint32_t>(shapes.size());
-      routing.markGeometryChanged();
-    } catch (...) {
-      static_cast<void>(routing.destroyWire(replacement));
-      throw;
-    }
-    record(&NetRouteWriteProfile::append_shapes_ns);
     for (const auto wire_id : replaced_wires) {
       if (!routing.destroyWire(wire_id)) {
         throw std::logic_error("routed Wire disappeared during replacement");
@@ -594,12 +586,14 @@ std::vector<DesignWireId> RoutingService::commitRoutedResults(std::span<const Ro
     for (const auto& target : targets) {
       const auto& result = results[target.index];
       if (result.outcome != RoutedResultOutcome::kReplace) continue;
-      const auto wire = routing.createWire(DesignWire{.net = result.net, .status = DesignWireStatus::kRouted});
-      replacements[target.index] = wire;
+      DesignWire replacement{.net = result.net, .status = DesignWireStatus::kRouted};
+      replacement.order.reserve(result.shapes.size());
       for (std::size_t index = 0; index < result.shapes.size(); ++index) {
-        static_cast<void>(routing.createShape(wire, result.shapes[index],
-                                               result.attributes.empty() ? std::nullopt : result.attributes[index]));
+        if (result.shapes[index].wire) throw std::invalid_argument("replacement primitive already has a Wire owner");
+        routing.appendShape(replacement, result.shapes[index],
+                            result.attributes.empty() ? std::nullopt : result.attributes[index]);
       }
+      replacements[target.index] = routing.createWire(std::move(replacement));
     }
   } catch (...) {
     for (const auto wire : replacements) if (wire) static_cast<void>(routing.destroyWire(wire));
