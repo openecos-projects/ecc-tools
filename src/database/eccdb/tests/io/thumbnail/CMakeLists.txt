@@ -1,0 +1,5 @@
+find_package(GTest REQUIRED)
+add_executable(ThumbnailRendererTest ThumbnailRendererTest.cpp)
+target_link_libraries(ThumbnailRendererTest PRIVATE eccdb_thumbnail GTest::gtest_main)
+add_test(NAME ThumbnailRendererTest COMMAND ThumbnailRendererTest)
+set_tests_properties(ThumbnailRendererTest PROPERTIES RUN_SERIAL TRUE)
