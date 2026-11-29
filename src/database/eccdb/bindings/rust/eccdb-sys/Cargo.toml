@@ -1,0 +1,10 @@
+[package]
+name = "eccdb-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+links = "eccdb_c"
+
+[build-dependencies]
+bindgen = { version = "0.69.5", default-features = false, features = ["runtime"] }
+pkg-config = "0.3"

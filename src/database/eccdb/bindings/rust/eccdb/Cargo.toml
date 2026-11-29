@@ -1,0 +1,13 @@
+[package]
+name = "eccdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eccdb-sys = { path = "../eccdb-sys" }
+thiserror = "2.0"
+
+[dev-dependencies]
+eccdb-reader = { path = "../eccdb-reader" }
+tempfile = "3"
