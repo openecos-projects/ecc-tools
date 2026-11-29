@@ -147,6 +147,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   )
 
   add_subdirectory(icts)
+  add_subdirectory(place)
 
   if(ECCDB_BUILD_TESTS)
     add_subdirectory(
@@ -191,6 +192,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
       eccdb_irt_adapter
       eccdb_ista_adapter
       eccdb_icts_adapter
+      eccdb_place_adapter
   )
   target_link_libraries(eccdb_adapters INTERFACE ${eccdb_adapter_targets})
   add_dependencies(eccdb_adapters ${eccdb_adapter_targets})

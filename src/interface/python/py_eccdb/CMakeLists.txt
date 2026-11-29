@@ -10,8 +10,13 @@ add_library(py_eccdb
     py_geometry_view.cpp
     py_geometry_payload.cpp
     py_columnar.cpp
+    py_place_session.cpp
     py_tools.cpp
 )
+
+if(DEFINED ECC_PY_BUILD_OUTPUT_DIRECTORY)
+    set_target_properties(ecc_py PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${ECC_PY_BUILD_OUTPUT_DIRECTORY}")
+endif()
 
 set_target_properties(py_eccdb PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
@@ -32,7 +37,7 @@ target_include_directories(py_eccdb PRIVATE
     ${PROJECT_SOURCE_DIR}/src/database/eccdb/storage
 )
 find_package(ZLIB REQUIRED)
-target_link_libraries(py_eccdb PRIVATE EccDB::viewer eccdb_binary_v3 ZLIB::ZLIB)
+target_link_libraries(py_eccdb PRIVATE EccDB::viewer eccdb_binary_v3 eccdb_place_adapter ZLIB::ZLIB)
 
 if(ECCDB_BUILD_TESTS AND TARGET eccdb_lef_import AND TARGET eccdb_def_import)
     add_test(NAME eccdb_service_bindings_smoke

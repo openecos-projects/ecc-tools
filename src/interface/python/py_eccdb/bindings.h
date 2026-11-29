@@ -90,6 +90,7 @@ void bindDesignApi(py::module_& module, DatabaseClass& db);
 void bindDesignViews(py::module_& module, DatabaseClass& db);
 void bindGeometryView(py::module_& module, DatabaseClass& db);
 void bindColumnar(py::module_& module, DatabaseClass& db);
+void bindPlaceSession(py::module_& module);
 void bindTools(py::module_& module, DatabaseClass& db);
 
 eccdb::BinaryFiles legacyFiles(const std::filesystem::path& directory);
