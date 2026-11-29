@@ -1,5 +1,4 @@
 add_library(gds_builder
-    gds_layer_map.cpp
     gds_write.cpp
 )
 
@@ -13,4 +12,4 @@ target_include_directories(gds_builder
         ${HOME_DATABASE}/manager/service/lef_service
 )
 
-target_link_libraries(gds_builder PRIVATE idb gdstk::gdstk geometry_db ecc_logger)
+target_link_libraries(gds_builder PRIVATE ecc_gds_writer idb geometry_db ecc_logger)

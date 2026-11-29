@@ -18,55 +18,55 @@
 #include "utility/logger/Logger.hpp"
 #include "gds_write.h"
 
-#include <gdstk/gdstk.hpp>
+#include "GdsWriter.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
-#include <cstdlib>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <utility>
 
 #include "../../../data/design/IdbDesign.h"
 
 namespace idb {
 namespace {
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kPiOver2 = kPi / 2.0;
+constexpr double kUserUnitInMeters = 1e-6;
 
-void setReferenceOrient(gdstk::Reference* ref, IdbOrient orient, int32_t width, int32_t height, int32_t& origin_x, int32_t& origin_y)
+ecc::gds::Transform referenceTransform(IdbOrient orient, int32_t width, int32_t height, int32_t& origin_x, int32_t& origin_y)
 {
-  if (ref == nullptr) {
-    return;
-  }
-
+  ecc::gds::Transform transform;
   switch (orient) {
     case IdbOrient::kW_R90:
-      ref->rotation = kPiOver2;
+      transform.angle_degrees = 90;
       origin_x += height;
       break;
     case IdbOrient::kS_R180:
-      ref->rotation = kPi;
+      transform.angle_degrees = 180;
       origin_x += width;
       origin_y += height;
       break;
     case IdbOrient::kE_R270:
-      ref->rotation = -kPiOver2;
+      transform.angle_degrees = -90;
       origin_y += width;
       break;
     case IdbOrient::kFN_MY:
-      ref->x_reflection = true;
-      ref->rotation = kPi;
+      transform.reflect_x = true;
+      transform.angle_degrees = 180;
       origin_x += width;
       break;
     case IdbOrient::kFS_MX:
-      ref->x_reflection = true;
+      transform.reflect_x = true;
       origin_y += height;
       break;
     case IdbOrient::kFW_MX90:
-      ref->x_reflection = true;
-      ref->rotation = kPiOver2;
+      transform.reflect_x = true;
+      transform.angle_degrees = 90;
       break;
     case IdbOrient::kFE_MY90:
-      ref->x_reflection = true;
-      ref->rotation = -kPiOver2;
+      transform.reflect_x = true;
+      transform.angle_degrees = -90;
       origin_x += height;
       origin_y += width;
       break;
@@ -76,16 +76,41 @@ void setReferenceOrient(gdstk::Reference* ref, IdbOrient orient, int32_t width, 
     default:
       break;
   }
+  return transform;
 }
 }  // namespace
 
-Def2GdsWrite::Def2GdsWrite(IdbDefService* def_service) : _def_service(def_service), _library(std::make_unique<gdstk::Library>())
+struct Def2GdsWrite::GdsCell
+{
+  struct Rectangle
+  {
+    ecc::gds::Point lower;
+    ecc::gds::Point upper;
+    uint16_t layer;
+    uint16_t datatype;
+  };
+
+  struct Reference
+  {
+    const GdsCell* child;
+    ecc::gds::Point origin;
+    ecc::gds::Transform transform{};
+    int32_t columns = 0;
+    int32_t rows = 0;
+    int32_t pitch_x = 0;
+    int32_t pitch_y = 0;
+  };
+
+  string name;
+  vector<Rectangle> rectangles;
+  vector<Reference> references;
+};
+
+Def2GdsWrite::Def2GdsWrite(IdbDefService* def_service) : _def_service(def_service)
 {
 }
 
-Def2GdsWrite::~Def2GdsWrite()
-{
-}
+Def2GdsWrite::~Def2GdsWrite() = default;
 
 bool Def2GdsWrite::writeDb(const char* file, const char* layer_map_path)
 {
@@ -96,24 +121,63 @@ bool Def2GdsWrite::writeDb(const char* file, const char* layer_map_path)
     return false;
   }
 
-  if (!writeChip() || _mapping_error) {
-    _library->free_all();
-    return false;
-  }
-
-  return finishWrite(file);
+  const bool written = writeChip() && !_mapping_error && finishWrite(file);
+  clearCells();
+  return written;
 }
 
-bool Def2GdsWrite::finishWrite(const char* file)
+bool Def2GdsWrite::finishWrite(const char* file) const
 {
-  auto error = _library->write_gds(file, 8190, nullptr);
-  _library->free_all();
+  std::ofstream output(file, std::ios::binary);
+  if (!output) {
+    return false;
+  }
+  const auto now = std::time(nullptr);
+  std::tm timestamp{};
+  localtime_r(&now, &timestamp);
+  const double precision = kUserUnitInMeters / _unit_microns;
+  const double scaling = kUserUnitInMeters / precision;
+  const auto dbPoint = [&](double x, double y) -> ecc::gds::Point {
+    return {static_cast<int32_t>(std::lround(x * scaling)), static_cast<int32_t>(std::lround(y * scaling))};
+  };
+  ecc::gds::GdsWriter writer(output, "ecc", precision / kUserUnitInMeters, precision, timestamp);
+  for (const auto& cell : _cells) {
+    writer.beginStructure(cell->name);
+    for (const auto& rect : cell->rectangles) {
+      const auto lo = rect.lower;
+      const auto hi = rect.upper;
+      writer.boundary(rect.layer, rect.datatype, std::array{lo, ecc::gds::Point{hi.x, lo.y}, hi, ecc::gds::Point{lo.x, hi.y}});
+    }
+    for (const auto& ref : cell->references) {
+      // Keep the legacy rounding of array endpoints in user units.
+      const double x = transDB2Unit(ref.origin.x);
+      const double y = transDB2Unit(ref.origin.y);
+      const auto origin = dbPoint(x, y);
+      if (ref.columns == 0) {
+        writer.sref(ref.child->name, origin, ref.transform);
+      } else {
+        if (ref.columns > std::numeric_limits<uint16_t>::max() || ref.rows > std::numeric_limits<uint16_t>::max()) {
+          return false;
+        }
+        writer.aref(ref.child->name, origin, dbPoint(x + ref.columns * transDB2Unit(ref.pitch_x), y),
+                    dbPoint(x, y + ref.rows * transDB2Unit(ref.pitch_y)), ref.columns, ref.rows);
+      }
+    }
+    writer.endStructure();
+  }
+  writer.finish();
+  output.close();
+  return static_cast<bool>(output);
+}
+
+void Def2GdsWrite::clearCells()
+{
+  _cells.clear();
   _top_cell = nullptr;
   _cell_name_count.clear();
   _component_master_cells.clear();
   _generated_via_cut_cells.clear();
   _used_cell_names.clear();
-  return error == gdstk::ErrorCode::NoError;
 }
 
 bool Def2GdsWrite::writeChip()
@@ -186,7 +250,7 @@ bool Def2GdsWrite::resolveVirtualLayer(const string& layer_name, const string& p
   }
 }
 
-bool Def2GdsWrite::mapRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose)
+bool Def2GdsWrite::mapRect(GdsCell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose)
 {
   int32_t layer_id = 0;
   int32_t datatype = 0;
@@ -215,7 +279,6 @@ int32_t Def2GdsWrite::set_units()
     return kDbFail;
   }
 
-  _library->init("ecc", 1.0e-6, 1.0e-6 / _unit_microns);
   return kDbSuccess;
 }
 
@@ -252,57 +315,43 @@ string Def2GdsWrite::sanitizeCellName(const string& name)
   return candidate;
 }
 
-gdstk::Cell* Def2GdsWrite::createCell(const string& name)
+Def2GdsWrite::GdsCell* Def2GdsWrite::createCell(const string& name)
 {
-  auto* cell = (gdstk::Cell*) gdstk::allocate_clear(sizeof(gdstk::Cell));
-  string safe_name = sanitizeCellName(name);
-  cell->init(safe_name.c_str());
-  _library->cell_array.append(cell);
-  return cell;
+  auto cell = std::make_unique<GdsCell>();
+  cell->name = sanitizeCellName(name);
+  return _cells.emplace_back(std::move(cell)).get();
 }
 
-bool Def2GdsWrite::removeEmptyCell(gdstk::Cell* cell)
+bool Def2GdsWrite::removeEmptyCell(GdsCell* cell)
 {
-  if (cell == nullptr || cell->polygon_array.count != 0 || cell->reference_array.count != 0 || cell->flexpath_array.count != 0
-      || cell->robustpath_array.count != 0 || cell->label_array.count != 0) {
+  if (cell == nullptr || !cell->rectangles.empty() || !cell->references.empty()) {
     return false;
   }
-
-  if (_library->cell_array.remove_item(cell)) {
-    cell->free_all();
-    gdstk::free_allocation(cell);
-  }
+  std::erase_if(_cells, [cell](const auto& entry) { return entry.get() == cell; });
   return true;
 }
 
-void Def2GdsWrite::addReferenceDefault(gdstk::Cell* child)
+void Def2GdsWrite::addReferenceDefault(GdsCell* child)
 {
   if (_top_cell == nullptr || child == nullptr || child == _top_cell) {
     return;
   }
-
-  auto* ref = (gdstk::Reference*) gdstk::allocate_clear(sizeof(gdstk::Reference));
-  ref->init(child);
-  ref->origin = gdstk::Vec2{0, 0};
-  _top_cell->reference_array.append(ref);
+  _top_cell->references.push_back({child, {0, 0}});
 }
 
-void Def2GdsWrite::addInstanceReference(gdstk::Cell* child, IdbInstance* instance)
+void Def2GdsWrite::addInstanceReference(GdsCell* child, IdbInstance* instance)
 {
   if (_top_cell == nullptr || child == nullptr || instance == nullptr || instance->get_coordinate() == nullptr) {
     return;
   }
 
-  auto* ref = (gdstk::Reference*) gdstk::allocate_clear(sizeof(gdstk::Reference));
-  ref->init(child);
   int32_t origin_x = instance->get_coordinate()->get_x();
   int32_t origin_y = instance->get_coordinate()->get_y();
   auto* cell_master = instance->get_cell_master();
   int32_t width = cell_master == nullptr ? 0 : cell_master->get_width();
   int32_t height = cell_master == nullptr ? 0 : cell_master->get_height();
-  setReferenceOrient(ref, instance->get_orient(), width, height, origin_x, origin_y);
-  ref->origin = gdstk::Vec2{transDB2Unit(origin_x), transDB2Unit(origin_y)};
-  _top_cell->reference_array.append(ref);
+  const auto transform = referenceTransform(instance->get_orient(), width, height, origin_x, origin_y);
+  _top_cell->references.push_back({child, {origin_x, origin_y}, transform});
 }
 
 bool Def2GdsWrite::createTopCell()
@@ -383,7 +432,7 @@ int32_t Def2GdsWrite::write_track_grid()
   return kDbSuccess;
 }
 
-void Def2GdsWrite::packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_shape, const string& purpose)
+void Def2GdsWrite::packLayerShape(GdsCell* gds_cell, IdbLayerShape* layer_shape, const string& purpose)
 {
   if (gds_cell == nullptr || layer_shape == nullptr) {
     return;
@@ -403,7 +452,7 @@ void Def2GdsWrite::packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_sh
   }
 }
 
-void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, IdbRect* rect, int32_t layer_id)
+void Def2GdsWrite::packRect(GdsCell* gds_cell, IdbRect* rect, int32_t layer_id)
 {
   if (rect == nullptr) {
     return;
@@ -412,7 +461,7 @@ void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, IdbRect* rect, int32_t layer_
   packRect(gds_cell, rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(), layer_id, 0);
 }
 
-void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer)
+void Def2GdsWrite::packRect(GdsCell* gds_cell, IdbRect* rect, IdbLayer* layer)
 {
   if (rect == nullptr) {
     return;
@@ -424,12 +473,12 @@ void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* laye
   packRect(gds_cell, rect, order);
 }
 
-void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose)
+void Def2GdsWrite::packRect(GdsCell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose)
 {
   mapRect(gds_cell, rect, layer, purpose);
 }
 
-void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer)
+void Def2GdsWrite::packRect(GdsCell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer)
 {
   IdbLayout* layout = _def_service->get_layout();
   auto layer_list = layout == nullptr ? nullptr : layout->get_layers();
@@ -437,14 +486,14 @@ void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, i
   packRect(gds_cell, ll_x, ll_y, ur_x, ur_y, order, 0);
 }
 
-void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer,
+void Def2GdsWrite::packRect(GdsCell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer,
                             const string& purpose)
 {
   IdbRect rect(ll_x, ll_y, ur_x, ur_y);
   mapRect(gds_cell, &rect, layer, purpose);
 }
 
-void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, int32_t layer_id,
+void Def2GdsWrite::packRect(GdsCell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, int32_t layer_id,
                             int32_t datatype)
 {
   if (gds_cell == nullptr || ll_x == ur_x || ll_y == ur_y) {
@@ -456,14 +505,11 @@ void Def2GdsWrite::packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, i
   int32_t x1 = std::max(ll_x, ur_x);
   int32_t y1 = std::max(ll_y, ur_y);
 
-  auto* polygon = (gdstk::Polygon*) gdstk::allocate_clear(sizeof(gdstk::Polygon));
-  *polygon = gdstk::rectangle(gdstk::Vec2{transDB2Unit(x0), transDB2Unit(y0)}, gdstk::Vec2{transDB2Unit(x1), transDB2Unit(y1)},
-                              gdstk::make_tag(static_cast<uint32_t>(std::max(layer_id, 0)),
-                                               static_cast<uint32_t>(std::max(datatype, 0))));
-  gds_cell->polygon_array.append(polygon);
+  gds_cell->rectangles.push_back({{x0, y0}, {x1, y1}, static_cast<uint16_t>(std::max(layer_id, 0)),
+                                  static_cast<uint16_t>(std::max(datatype, 0))});
 }
 
-void Def2GdsWrite::packVia(gdstk::Cell* gds_cell, IdbVia* via, const string& purpose)
+void Def2GdsWrite::packVia(GdsCell* gds_cell, IdbVia* via, const string& purpose)
 {
   if (gds_cell == nullptr || via == nullptr) {
     return;
@@ -483,7 +529,7 @@ void Def2GdsWrite::packVia(gdstk::Cell* gds_cell, IdbVia* via, const string& pur
   packLayerShape(gds_cell, &bottom_layer_shape, purpose);
 }
 
-gdstk::Cell* Def2GdsWrite::getGeneratedViaCutCell(IdbViaMasterGenerate* master_generate, const string& purpose)
+Def2GdsWrite::GdsCell* Def2GdsWrite::getGeneratedViaCutCell(IdbViaMasterGenerate* master_generate, const string& purpose)
 {
   if (master_generate == nullptr || master_generate->get_layer_cut() == nullptr) {
     return nullptr;
@@ -508,7 +554,7 @@ gdstk::Cell* Def2GdsWrite::getGeneratedViaCutCell(IdbViaMasterGenerate* master_g
   return cell;
 }
 
-bool Def2GdsWrite::packGeneratedVia(gdstk::Cell* gds_cell, IdbVia* via, const string& purpose)
+bool Def2GdsWrite::packGeneratedVia(GdsCell* gds_cell, IdbVia* via, const string& purpose)
 {
   auto* master = via == nullptr ? nullptr : via->get_instance();
   if (gds_cell == nullptr || master == nullptr || !master->is_generate()) {
@@ -549,22 +595,14 @@ bool Def2GdsWrite::packGeneratedVia(gdstk::Cell* gds_cell, IdbVia* via, const st
 
   int64_t cut_width_total = static_cast<int64_t>(cols) * cut_width + static_cast<int64_t>(cols - 1) * master_generate->get_cut_spcing_x();
   int64_t cut_height_total = static_cast<int64_t>(rows) * cut_height + static_cast<int64_t>(rows - 1) * master_generate->get_cut_spcing_y();
-  double origin_x = transDB2Unit(static_cast<int32_t>(coord->get_x() - cut_width_total / 2 + master_generate->get_original_offset_x()));
-  double origin_y = transDB2Unit(static_cast<int32_t>(coord->get_y() - cut_height_total / 2 + master_generate->get_original_offset_y()));
-
-  auto* ref = (gdstk::Reference*) gdstk::allocate_clear(sizeof(gdstk::Reference));
-  ref->init(cut_cell);
-  ref->origin = gdstk::Vec2{origin_x, origin_y};
-  ref->repetition.type = gdstk::RepetitionType::Rectangular;
-  ref->repetition.columns = static_cast<uint64_t>(cols);
-  ref->repetition.rows = static_cast<uint64_t>(rows);
-  ref->repetition.spacing = gdstk::Vec2{transDB2Unit(pitch_x), transDB2Unit(pitch_y)};
-  gds_cell->reference_array.append(ref);
+  const auto origin_x = static_cast<int32_t>(coord->get_x() - cut_width_total / 2 + master_generate->get_original_offset_x());
+  const auto origin_y = static_cast<int32_t>(coord->get_y() - cut_height_total / 2 + master_generate->get_original_offset_y());
+  gds_cell->references.push_back({cut_cell, {origin_x, origin_y}, {}, cols, rows, pitch_x, pitch_y});
 
   return true;
 }
 
-void Def2GdsWrite::packTerm(gdstk::Cell* gds_cell, IdbTerm* term)
+void Def2GdsWrite::packTerm(GdsCell* gds_cell, IdbTerm* term)
 {
   if (gds_cell == nullptr || term == nullptr || !term->is_port_exist()) {
     return;
@@ -586,7 +624,7 @@ void Def2GdsWrite::packTerm(gdstk::Cell* gds_cell, IdbTerm* term)
   }
 }
 
-gdstk::Cell* Def2GdsWrite::getComponentMasterCell(IdbCellMaster* cell_master)
+Def2GdsWrite::GdsCell* Def2GdsWrite::getComponentMasterCell(IdbCellMaster* cell_master)
 {
   if (cell_master == nullptr) {
     return nullptr;
@@ -624,7 +662,7 @@ gdstk::Cell* Def2GdsWrite::getComponentMasterCell(IdbCellMaster* cell_master)
   return cell;
 }
 
-void Def2GdsWrite::packPin(gdstk::Cell* gds_cell, IdbPin* pin)
+void Def2GdsWrite::packPin(GdsCell* gds_cell, IdbPin* pin)
 {
   if (gds_cell == nullptr || pin == nullptr || pin->get_term() == nullptr) {
     return;
@@ -642,7 +680,7 @@ void Def2GdsWrite::packPin(gdstk::Cell* gds_cell, IdbPin* pin)
   }
 }
 
-void Def2GdsWrite::packSegment(gdstk::Cell* gds_cell, IdbLayerRouting* routing_layer, IdbCoordinate<int32_t>* point_1,
+void Def2GdsWrite::packSegment(GdsCell* gds_cell, IdbLayerRouting* routing_layer, IdbCoordinate<int32_t>* point_1,
                                IdbCoordinate<int32_t>* point_2, int32_t width, const string& purpose,
                                std::optional<int32_t> ext_1, std::optional<int32_t> ext_2)
 {
@@ -782,7 +820,7 @@ int32_t Def2GdsWrite::write_blockage()
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_specialnet_wire_segment_points(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
+int32_t Def2GdsWrite::write_specialnet_wire_segment_points(GdsCell* gds_cell, IdbSpecialWireSegment* segment)
 {
   if (segment->get_point_list().size() < _POINT_MAX_) {
     ECCLOG.info(ecc::Loc::current(), "Specialnet wire points are less than 2...");
@@ -803,7 +841,7 @@ int32_t Def2GdsWrite::write_specialnet_wire_segment_points(gdstk::Cell* gds_cell
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_specialnet_wire_segment_via(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
+int32_t Def2GdsWrite::write_specialnet_wire_segment_via(GdsCell* gds_cell, IdbSpecialWireSegment* segment)
 {
   if (segment->get_point_list().size() <= 0 || segment->get_layer() == nullptr || segment->get_via() == nullptr) {
     ECCLOG.info(ecc::Loc::current(), "No net wire segment via...");
@@ -819,7 +857,7 @@ int32_t Def2GdsWrite::write_specialnet_wire_segment_via(gdstk::Cell* gds_cell, I
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_specialnet_wire_segment_rect(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
+int32_t Def2GdsWrite::write_specialnet_wire_segment_rect(GdsCell* gds_cell, IdbSpecialWireSegment* segment)
 {
   if (segment->get_layer() == nullptr || segment->get_delta_rect() == nullptr) {
     ECCLOG.info(ecc::Loc::current(), "No special wire segment rect...");
@@ -833,7 +871,7 @@ int32_t Def2GdsWrite::write_specialnet_wire_segment_rect(gdstk::Cell* gds_cell, 
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_specialnet_wire_segment(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
+int32_t Def2GdsWrite::write_specialnet_wire_segment(GdsCell* gds_cell, IdbSpecialWireSegment* segment)
 {
   if (segment == nullptr) {
     return kDbFail;
@@ -848,7 +886,7 @@ int32_t Def2GdsWrite::write_specialnet_wire_segment(gdstk::Cell* gds_cell, IdbSp
   return write_specialnet_wire_segment_points(gds_cell, segment);
 }
 
-int32_t Def2GdsWrite::write_specialnet_wire(gdstk::Cell* gds_cell, IdbSpecialWire* wire)
+int32_t Def2GdsWrite::write_specialnet_wire(GdsCell* gds_cell, IdbSpecialWire* wire)
 {
   if (wire == nullptr) {
     return kDbFail;
@@ -932,7 +970,7 @@ int32_t Def2GdsWrite::write_net()
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_net_wire(gdstk::Cell* gds_cell, IdbRegularWire* wire)
+int32_t Def2GdsWrite::write_net_wire(GdsCell* gds_cell, IdbRegularWire* wire)
 {
   if (wire == nullptr) {
     return kDbFail;
@@ -945,7 +983,7 @@ int32_t Def2GdsWrite::write_net_wire(gdstk::Cell* gds_cell, IdbRegularWire* wire
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_net_wire_segment(gdstk::Cell* gds_cell, IdbRegularWireSegment* segment)
+int32_t Def2GdsWrite::write_net_wire_segment(GdsCell* gds_cell, IdbRegularWireSegment* segment)
 {
   if (segment == nullptr) {
     return kDbFail;
@@ -960,7 +998,7 @@ int32_t Def2GdsWrite::write_net_wire_segment(gdstk::Cell* gds_cell, IdbRegularWi
   return write_net_wire_segment_points(gds_cell, segment);
 }
 
-int32_t Def2GdsWrite::write_net_wire_segment_points(gdstk::Cell* gds_cell, IdbRegularWireSegment* segment)
+int32_t Def2GdsWrite::write_net_wire_segment_points(GdsCell* gds_cell, IdbRegularWireSegment* segment)
 {
   if (segment->get_point_list().size() < _POINT_MAX_ || segment->get_layer() == nullptr) {
     return kDbFail;
@@ -975,7 +1013,7 @@ int32_t Def2GdsWrite::write_net_wire_segment_points(gdstk::Cell* gds_cell, IdbRe
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_net_wire_segment_via(gdstk::Cell* gds_cell, IdbRegularWireSegment* segment)
+int32_t Def2GdsWrite::write_net_wire_segment_via(GdsCell* gds_cell, IdbRegularWireSegment* segment)
 {
   if (segment->get_point_list().size() <= 0 || segment->get_layer() == nullptr || segment->get_via_list().size() <= 0) {
     ECCLOG.info(ecc::Loc::current(), "No net wire segment via...");
@@ -991,7 +1029,7 @@ int32_t Def2GdsWrite::write_net_wire_segment_via(gdstk::Cell* gds_cell, IdbRegul
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_net_wire_segment_rect(gdstk::Cell* gds_cell, IdbRegularWireSegment* segment)
+int32_t Def2GdsWrite::write_net_wire_segment_rect(GdsCell* gds_cell, IdbRegularWireSegment* segment)
 {
   if (segment->get_point_list().size() <= 0 || segment->get_layer() == nullptr || segment->get_delta_rect() == nullptr) {
     ECCLOG.info(ecc::Loc::current(), "No net wire segment rect...");

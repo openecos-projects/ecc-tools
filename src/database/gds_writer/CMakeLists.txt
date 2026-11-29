@@ -1,0 +1,10 @@
+add_library(ecc_gds_writer GdsWriter.cpp GdsLayerMap.cpp)
+target_compile_features(ecc_gds_writer PUBLIC cxx_std_20)
+target_include_directories(ecc_gds_writer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+if(BUILD_TESTING)
+  find_package(GTest REQUIRED)
+  add_executable(GdsWriterTest tests/GdsWriterTest.cpp)
+  target_link_libraries(GdsWriterTest PRIVATE ecc_gds_writer GTest::gtest_main)
+  add_test(NAME GdsWriterTest COMMAND GdsWriterTest)
+endif()

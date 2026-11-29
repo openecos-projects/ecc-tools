@@ -1,4 +1,4 @@
-#include "gds_layer_map.h"
+#include "GdsLayerMap.h"
 
 #include <algorithm>
 #include <cctype>
@@ -6,7 +6,7 @@
 #include <sstream>
 #include <vector>
 
-namespace idb {
+namespace ecc::gds {
 
 std::string GdsLayerMap::trim(const std::string& value)
 {
@@ -160,4 +160,4 @@ bool GdsLayerMap::resolve(const std::string& layer_name, const std::string& purp
   return false;
 }
 
-}  // namespace idb
+}  // namespace ecc::gds
