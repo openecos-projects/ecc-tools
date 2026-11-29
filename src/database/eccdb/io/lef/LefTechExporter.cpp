@@ -295,13 +295,7 @@ class TechLefWriter
   {
     const auto& globals = _database.globalStorage();
     if (globals.hasUseMinSpacingObs()) {
-      _output << "USEMINSPACING OBS " << (globals.getUseMinSpacingObs() ? "ON" : "OFF") << " ;\n";
-    }
-    if (globals.hasUseMinSpacingPin()) {
-      _output << "USEMINSPACING PIN " << (globals.getUseMinSpacingPin() ? "ON" : "OFF") << " ;\n";
-    }
-    if (globals.hasUseMinSpacingObs() || globals.hasUseMinSpacingPin()) {
-      _output << '\n';
+      _output << "USEMINSPACING OBS " << (globals.getUseMinSpacingObs() ? "ON" : "OFF") << " ;\n\n";
     }
   }
 
@@ -792,7 +786,7 @@ class TechLefWriter
     writeRoutingScalars(layer);
     writeRoutingNativeRules(id, properties);
     writeLayerAntenna(TechLayerId{id.entity()});
-    requireRoutingLef58Properties(id, properties);
+    writeSynthesizedRoutingLef58Properties(id, properties);
     writeLayerProperties(info, properties);
   }
 
@@ -946,28 +940,38 @@ class TechLefWriter
       }
       _output << " ;\n";
     }
-    // LEF58_SPACINGTABLE is preserved as raw PROPERTY text. The current model
-    // does not retain an origin bit for a PRL row, so mixed native and LEF58
-    // tables on one layer are intentionally rejected instead of guessing.
-    const bool has_lef58_spacing_table = hasProperty(properties, "LEF58_SPACINGTABLE");
-    const bool has_native_tables = !storage.prlSpacingTableRules(owner).empty() || !storage.influenceSpacingTableRules(owner).empty()
-                                   || !storage.twoWidthsSpacingTableRules(owner).empty();
-    if (has_lef58_spacing_table && has_native_tables) {
+    const auto prl = storage.prlSpacingTableRules(owner);
+    const auto preserved_prl = std::ranges::count_if(properties, [](const TechProperty& property) {
+      return property.name == "LEF58_SPACINGTABLE" && property.value.find("PARALLELRUNLENGTH") != std::string::npos;
+    });
+    const auto extended_prl = std::ranges::count_if(prl, [&](auto id) { return isLef58Prl(storage.rule(id)); });
+    if (preserved_prl != 0 && std::cmp_not_equal(preserved_prl, prl.size()) && preserved_prl != extended_prl && !prl.empty()) {
       throw std::logic_error("cannot distinguish native and LEF58 SPACINGTABLE rows on one ROUTING layer");
     }
-    if (!has_lef58_spacing_table) {
-      for (const auto id : storage.prlSpacingTableRules(owner)) {
-        writePrlSpacingTable(storage.rule(id));
+    if (std::cmp_not_equal(preserved_prl, prl.size())) {
+      for (const auto id : prl) {
+        const auto& rule = storage.rule(id);
+        if (!isLef58Prl(rule)) {
+          writePrlSpacingTable(rule);
+        }
       }
-      for (const auto id : storage.influenceSpacingTableRules(owner)) {
-        writeInfluenceSpacingTable(storage.rule(id));
-      }
-      for (const auto id : storage.twoWidthsSpacingTableRules(owner)) {
-        writeTwoWidthsSpacingTable(storage.rule(id));
-      }
+    }
+    for (const auto id : storage.influenceSpacingTableRules(owner)) {
+      writeInfluenceSpacingTable(storage.rule(id));
+    }
+    for (const auto id : storage.twoWidthsSpacingTableRules(owner)) {
+      writeTwoWidthsSpacingTable(storage.rule(id));
     }
     for (const auto id : storage.currentDensityRules(owner)) {
       writeRoutingCurrentDensity(storage.rule(id));
+    }
+    if (preserved_prl == 0) {
+      for (const auto id : prl) {
+        const auto& rule = storage.rule(id);
+        if (isLef58Prl(rule)) {
+          writeLef58PrlSpacingTable(rule);
+        }
+      }
     }
   }
 
@@ -1007,12 +1011,48 @@ class TechLefWriter
     _output << " ;\n";
   }
 
+  static bool isLef58Prl(const TechRoutingPrlSpacingTableRule& rule)
+  {
+    return (rule.flags & ~TechRoutingPrlSpacingTableRuleFlag::kNonIncreasingWidths) != 0u || !rule.except_withins.empty()
+           || !rule.influences.empty();
+  }
+
+  void writeLef58PrlSpacingTable(const TechRoutingPrlSpacingTableRule& rule)
+  {
+    using namespace TechRoutingPrlSpacingTableRuleFlag;
+    std::ostringstream value;
+    value << "SPACINGTABLE PARALLELRUNLENGTH";
+    if (hasFlag(rule.flags, kWrongDirection))
+      value << " WRONGDIRECTION";
+    if (hasFlag(rule.flags, kSameMask))
+      value << " SAMEMASK";
+    if (hasFlag(rule.flags, kExceptEol) || hasFlag(rule.flags, kHasEolWidth))
+      value << " EXCEPTEOL " << distance(rule.eol_width);
+    for (const auto length : rule.parallel_run_lengths)
+      value << ' ' << distance(length);
+    const auto columns = rule.parallel_run_lengths.size();
+    for (size_t row = 0; row < rule.widths.size(); ++row) {
+      value << " WIDTH " << distance(rule.widths[row]);
+      const auto exception = std::ranges::find(rule.except_withins, row, &TechRoutingPrlSpacingTableExceptWithin::width_index);
+      if (exception != rule.except_withins.end()) {
+        value << " EXCEPTWITHIN " << distance(exception->low) << ' ' << distance(exception->high);
+      }
+      for (size_t column = 0; column < columns; ++column) {
+        value << ' ' << distance(rule.cells[row * columns + column]);
+      }
+    }
+    if (!rule.influences.empty()) {
+      value << " SPACINGTABLE INFLUENCE";
+      for (const auto& entry : rule.influences) {
+        value << " WIDTH " << distance(entry.width) << " WITHIN " << distance(entry.within) << " SPACING " << distance(entry.spacing);
+      }
+      value << " ;";
+    }
+    writeProperty("LEF58_SPACINGTABLE", value.str() + " ;");
+  }
+
   void writePrlSpacingTable(const TechRoutingPrlSpacingTableRule& rule)
   {
-    if ((rule.flags & ~TechRoutingPrlSpacingTableRuleFlag::kNonIncreasingWidths) != 0u || !rule.except_withins.empty()
-        || !rule.influences.empty()) {
-      throw std::logic_error("extended ROUTING PRL SPACINGTABLE requires LEF58 PROPERTY preservation");
-    }
     _output << "  SPACINGTABLE\n    PARALLELRUNLENGTH";
     for (const auto length : rule.parallel_run_lengths) {
       _output << ' ' << distance(length);
@@ -1057,45 +1097,280 @@ class TechLefWriter
     _output << "    ;\n";
   }
 
-  void requireRoutingLef58Properties(TechRoutingLayerId owner, const std::vector<TechProperty>& properties) const
+  void writeSynthesizedRoutingLef58Properties(TechRoutingLayerId owner, const std::vector<TechProperty>& properties)
   {
     const auto& storage = _database.routingLayerStorage();
-    const auto& layer = storage.routingLayer(owner);
-    if ((hasFlag(layer.flags, TechRoutingLayerFlag::kLef58RectOnly)
-         || hasFlag(layer.flags, TechRoutingLayerFlag::kLef58RectOnlyExceptNonCorePins))
-        && !hasProperty(properties, "LEF58_RECTONLY")) {
-      throw std::logic_error("LEF58_RECTONLY component has no preserved PROPERTY text");
+    const auto flags = storage.routingLayer(owner).flags;
+    if (hasFlag(flags, TechRoutingLayerFlag::kLef58RectOnly) && !hasProperty(properties, "LEF58_RECTONLY")) {
+      writeProperty("LEF58_RECTONLY",
+                    hasFlag(flags, TechRoutingLayerFlag::kLef58RectOnlyExceptNonCorePins) ? "RECTONLY EXCEPTNONCOREPINS ;" : "RECTONLY ;");
     }
-    if ((hasFlag(layer.flags, TechRoutingLayerFlag::kLef58RightWayOnGridOnly)
-         || hasFlag(layer.flags, TechRoutingLayerFlag::kLef58RightWayOnGridOnlyCheckMask))
-        && !hasProperty(properties, "LEF58_RIGHTWAYONGRIDONLY")) {
-      throw std::logic_error("LEF58_RIGHTWAYONGRIDONLY component has no preserved PROPERTY text");
+    if (hasFlag(flags, TechRoutingLayerFlag::kLef58RightWayOnGridOnly) && !hasProperty(properties, "LEF58_RIGHTWAYONGRIDONLY")) {
+      writeProperty("LEF58_RIGHTWAYONGRIDONLY", hasFlag(flags, TechRoutingLayerFlag::kLef58RightWayOnGridOnlyCheckMask)
+                                                    ? "RIGHTWAYONGRIDONLY CHECKMASK ;"
+                                                    : "RIGHTWAYONGRIDONLY ;");
     }
-    if (!storage.lef58AreaRules(owner).empty() && !hasProperty(properties, "LEF58_AREA")) {
-      throw std::logic_error("LEF58_AREA components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_AREA")) {
+      for (const auto id : storage.lef58AreaRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        using namespace TechRoutingLef58AreaRuleFlag;
+        value << "AREA " << area(rule.min_area);
+        if (hasFlag(rule.flags, kHasMask))
+          value << " MASK " << rule.mask;
+        if (hasFlag(rule.flags, kHasExceptMinWidth))
+          value << " EXCEPTMINWIDTH " << distance(rule.except_min_width);
+        if (hasFlag(rule.flags, kHasExceptEdgeLength)) {
+          value << " EXCEPTEDGELENGTH";
+          if (hasFlag(rule.flags, kHasExceptMinEdgeLength))
+            value << ' ' << distance(rule.except_min_edge_length);
+          value << ' ' << distance(rule.except_max_edge_length);
+        }
+        if (!rule.except_min_sizes.empty()) {
+          value << " EXCEPTMINSIZE";
+          for (const auto& size : rule.except_min_sizes)
+            value << ' ' << distance(size.min_width) << ' ' << distance(size.min_length);
+        }
+        if (hasFlag(rule.flags, kHasExceptStep))
+          value << " EXCEPTSTEP " << distance(rule.except_step_x) << ' ' << distance(rule.except_step_y);
+        if (hasFlag(rule.flags, kHasRectWidth))
+          value << " RECTWIDTH " << distance(rule.rect_width);
+        if (hasFlag(rule.flags, kExceptRectangle))
+          value << " EXCEPTRECTANGLE";
+        if (hasFlag(rule.flags, kHasTrimLayer))
+          value << " LAYER " << rule.trim_layer_name;
+        if (hasFlag(rule.flags, kHasOverlap))
+          value << " OVERLAP " << rule.overlap;
+        writeProperty("LEF58_AREA", value.str() + " ;");
+      }
     }
-    if (!storage.lef58CornerFillSpacingRules(owner).empty() && !hasProperty(properties, "LEF58_CORNERFILLSPACING")) {
-      throw std::logic_error("LEF58_CORNERFILLSPACING components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_CORNERFILLSPACING")) {
+      for (const auto id : storage.lef58CornerFillSpacingRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        value << "CORNERFILLSPACING " << distance(rule.spacing) << " EDGELENGTH " << distance(rule.edge_length1) << ' '
+              << distance(rule.edge_length2) << " ADJACENTEOL " << distance(rule.eol_width);
+        writeProperty("LEF58_CORNERFILLSPACING", value.str() + " ;");
+      }
     }
-    if (!storage.lef58CornerSpacingRules(owner).empty() && !hasProperty(properties, "LEF58_CORNERSPACING")) {
-      throw std::logic_error("LEF58_CORNERSPACING components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_CORNERSPACING")) {
+      for (const auto id : storage.lef58CornerSpacingRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        using namespace TechRoutingLef58CornerSpacingRuleFlag;
+        value << "CORNERSPACING " << (rule.type == TechRoutingLef58CornerType::kConvex ? "CONVEXCORNER" : "CONCAVECORNER");
+        if (hasFlag(rule.flags, kCornerToCorner))
+          value << " CORNERTOCORNER";
+        if (hasFlag(rule.flags, kHasExceptEol))
+          value << " EXCEPTEOL " << distance(rule.except_eol);
+        for (const auto& pair : rule.width_spacings)
+          value << " WIDTH " << distance(pair.width) << " SPACING " << distance(pair.spacing);
+        writeProperty("LEF58_CORNERSPACING", value.str() + " ;");
+      }
     }
-    if (!storage.lef58MinimumCutRules(owner).empty() && !hasProperty(properties, "LEF58_MINIMUMCUT")) {
-      throw std::logic_error("LEF58_MINIMUMCUT components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_MINIMUMCUT")) {
+      for (const auto id : storage.lef58MinimumCutRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        using namespace TechRoutingLef58MinimumCutRuleFlag;
+        value << "MINIMUMCUT";
+        if (hasFlag(rule.flags, kHasNumCuts))
+          value << ' ' << rule.num_cuts;
+        for (const auto& cut : rule.cutclasses)
+          value << " CUTCLASS " << cut.cutclass_name << ' ' << cut.num_cuts;
+        value << " WIDTH " << distance(rule.width);
+        if (hasFlag(rule.flags, kHasWithinCutDistance))
+          value << " WITHIN " << distance(rule.within_cut_distance);
+        if (rule.orient != TechRoutingMinimumCutOrient::kNone)
+          value << ' ' << routingMinimumCutOrientName(rule.orient);
+        if (hasFlag(rule.flags, kHasLength))
+          value << " LENGTH " << distance(rule.length) << " WITHIN " << distance(rule.length_distance);
+        if (hasFlag(rule.flags, kHasArea))
+          value << " AREA " << area(rule.area);
+        if (hasFlag(rule.flags, kHasAreaWithinDistance))
+          value << " WITHIN " << distance(rule.area_within_distance);
+        if (hasFlag(rule.flags, kSameMetalOverlap))
+          value << " SAMEMETALOVERLAP";
+        if (hasFlag(rule.flags, kFullyEnclosed))
+          value << " FULLYENCLOSED";
+        writeProperty("LEF58_MINIMUMCUT", value.str() + " ;");
+      }
     }
-    if (!storage.lef58MinStepRules(owner).empty() && !hasProperty(properties, "LEF58_MINSTEP")) {
-      throw std::logic_error("LEF58_MINSTEP components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_MINSTEP")) {
+      for (const auto id : storage.lef58MinStepRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        using namespace TechRoutingLef58MinStepRuleFlag;
+        value << "MINSTEP " << distance(rule.min_step_length);
+        if (hasFlag(rule.flags, kHasType))
+          value << ' ' << routingMinStepTypeName(rule.type);
+        if (hasFlag(rule.flags, kHasMaxLengthSum))
+          value << " LENGTHSUM " << distance(rule.max_length_sum);
+        if (hasFlag(rule.flags, kHasMaxEdges))
+          value << " MAXEDGES " << rule.max_edges;
+        if (hasFlag(rule.flags, kExceptRectangle))
+          value << " EXCEPTRECTANGLE";
+        if (hasFlag(rule.flags, kHasMinAdjacentLength))
+          value << " MINADJACENTLENGTH " << distance(rule.min_adjacent_length);
+        if (hasFlag(rule.flags, kHasSecondMinAdjacentLength))
+          value << ' ' << distance(rule.min_adjacent_length2);
+        if (hasFlag(rule.flags, kConvexCorner))
+          value << " CONVEXCORNER";
+        if (hasFlag(rule.flags, kHasExceptWithin))
+          value << " EXCEPTWITHIN " << distance(rule.except_within);
+        if (hasFlag(rule.flags, kConcaveCorner))
+          value << " CONCAVECORNER";
+        if (hasFlag(rule.flags, kThreeConcaveCorners))
+          value << " THREECONCAVECORNERS";
+        if (hasFlag(rule.flags, kHasCenterWidth))
+          value << " CENTERWIDTH " << distance(rule.center_width);
+        if (hasFlag(rule.flags, kHasMinBetweenLength))
+          value << " MINBETWEENLENGTH " << distance(rule.min_between_length);
+        if (hasFlag(rule.flags, kExceptSameCorners))
+          value << " EXCEPTSAMECORNERS";
+        if (hasFlag(rule.flags, kHasNoAdjacentEol))
+          value << " NOADJACENTEOL " << distance(rule.no_adjacent_eol_width);
+        if (hasFlag(rule.flags, kHasExceptAdjacentLength))
+          value << " EXCEPTADJACENTLENGTH " << distance(rule.except_adjacent_length);
+        if (hasFlag(rule.flags, kHasFollowupMinAdjacentLength))
+          value << " MINADJACENTLENGTH " << distance(rule.followup_min_adjacent_length);
+        if (hasFlag(rule.flags, kConcaveCorners))
+          value << " CONCAVECORNERS";
+        if (hasFlag(rule.flags, kHasNoBetweenEol))
+          value << " NOBETWEENEOL " << distance(rule.no_between_eol_width);
+        writeProperty("LEF58_MINSTEP", value.str() + " ;");
+      }
     }
-    if (!storage.lef58WidthTableRules(owner).empty() && !hasProperty(properties, "LEF58_WIDTHTABLE")) {
-      throw std::logic_error("LEF58_WIDTHTABLE components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_WIDTHTABLE")) {
+      for (const auto id : storage.lef58WidthTableRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        using namespace TechRoutingLef58WidthTableRuleFlag;
+        value << "WIDTHTABLE";
+        for (const auto width : rule.widths)
+          value << ' ' << distance(width);
+        if (hasFlag(rule.flags, kWrongDirection))
+          value << " WRONGDIRECTION";
+        if (hasFlag(rule.flags, kOrthogonal))
+          value << " ORTHOGONAL";
+        writeProperty("LEF58_WIDTHTABLE", value.str() + " ;");
+      }
     }
-    if ((!storage.lef58SpacingEolRules(owner).empty() || !storage.lef58SpacingNotchLengthRules(owner).empty())
-        && !hasProperty(properties, "LEF58_SPACING")) {
-      throw std::logic_error("LEF58_SPACING components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_SPACING")) {
+      for (const auto id : storage.lef58SpacingEolRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        writeEolSpacing(value, rule);
+        writeProperty("LEF58_SPACING", value.str() + " ;");
+      }
     }
-    if (!storage.lef58SpacingTableJogToJogRules(owner).empty() && !hasProperty(properties, "LEF58_SPACINGTABLE")) {
-      throw std::logic_error("LEF58_SPACINGTABLE components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_SPACING")) {
+      for (const auto id : storage.lef58SpacingNotchLengthRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        using namespace TechRoutingLef58SpacingNotchLengthRuleFlag;
+        value << "SPACING " << distance(rule.min_spacing) << " NOTCHLENGTH " << distance(rule.min_notch_length);
+        if (hasFlag(rule.flags, kHasConcaveEndsSideOfNotchWidth)) {
+          value << " CONCAVEENDS " << distance(rule.concave_ends_side_of_notch_width);
+        }
+        writeProperty("LEF58_SPACING", value.str() + " ;");
+      }
     }
+    if (std::ranges::none_of(properties, [](const TechProperty& property) {
+          return property.name == "LEF58_SPACINGTABLE" && property.value.find("JOGTOJOGSPACING") != std::string::npos;
+        })) {
+      for (const auto id : storage.lef58SpacingTableJogToJogRules(owner)) {
+        const auto& rule = storage.rule(id);
+        std::ostringstream value;
+        value << "SPACINGTABLE JOGTOJOGSPACING " << distance(rule.jog_to_jog_spacing) << " JOGWIDTH " << distance(rule.jog_width)
+              << " SHORTJOGSPACING " << distance(rule.short_jog_spacing);
+        for (const auto& width : rule.widths) {
+          value << " WIDTH " << distance(width.width) << " PARALLEL " << distance(width.parallel_length) << " WITHIN "
+                << distance(width.parallel_within) << " LONGJOGSPACING " << distance(width.long_jog_spacing);
+        }
+        writeProperty("LEF58_SPACINGTABLE", value.str() + " ;");
+      }
+    }
+  }
+
+  void writeEolSpacing(std::ostringstream& value, const TechRoutingLef58SpacingEolRule& rule) const
+  {
+    using namespace TechRoutingLef58SpacingEolRuleFlag;
+    const auto flag = [&](uint64_t bit) { return (rule.flags & bit) != 0; };
+    const auto optional = [&](uint64_t bit, std::string_view keyword, int32_t dbu) {
+      if (flag(bit))
+        value << keyword << distance(dbu);
+    };
+    value << "SPACING " << distance(rule.eol_space) << " ENDOFLINE " << distance(rule.eol_width);
+    if (flag(kExactWidth))
+      value << " EXACTWIDTH";
+    optional(kHasWrongDirSpace, " WRONGDIRSPACING ", rule.wrong_dir_space);
+    optional(kHasOppositeWidth, " OPPOSITEWIDTH ", rule.opposite_width);
+    optional(kHasEolWithin, " WITHIN ", rule.eol_within);
+    optional(kHasWrongDirWithin, " ", rule.wrong_dir_within);
+    if (flag(kSameMask))
+      value << " SAMEMASK";
+    if (flag(kHasExceptExactWidth)) {
+      value << " EXCEPTEXACTWIDTH " << distance(rule.except_exact_width1) << ' ' << distance(rule.except_exact_width2);
+    }
+    optional(kHasFillConcaveCorner, " FILLCONCAVECORNER ", rule.fill_concave_corner_width);
+    if (flag(kHasWithCut)) {
+      value << " WITHCUT";
+      if (flag(kHasWithCutClass))
+        value << " CUTCLASS " << rule.with_cut_class_name;
+      if (flag(kWithCutAbove))
+        value << " ABOVE";
+      value << ' ' << distance(rule.with_cut_space);
+      optional(kHasEnclosureEndWidth, " ENCLOSUREEND ", rule.enclosure_end_width);
+      optional(kHasEnclosureEndWithin, " WITHIN ", rule.enclosure_end_within);
+    }
+    if (flag(kHasEndPrlSpacing))
+      value << " ENDPRLSPACING " << distance(rule.end_prl_space) << " PRL " << distance(rule.end_prl);
+    if (flag(kHasEndToEnd)) {
+      value << " ENDTOEND " << distance(rule.end_to_end_space);
+      optional(kHasOneCutSpace, " ", rule.one_cut_space);
+      optional(kHasTwoCutSpace, " ", rule.two_cut_space);
+      optional(kHasExtension, " EXTENSION ", rule.extension);
+      optional(kHasWrongDirExtension, " ", rule.wrong_dir_extension);
+      optional(kHasOtherEndWidth, " OTHERENDWIDTH ", rule.other_end_width);
+    }
+    optional(kHasAdjacentMaxLength, " MAXLENGTH ", rule.adjacent_max_length);
+    optional(kHasAdjacentMinLength, " MINLENGTH ", rule.adjacent_min_length);
+    if (flag(kTwoSides))
+      value << " TWOSIDES";
+    if (flag(kEqualRectWidth))
+      value << " EQUALRECTWIDTH";
+    if (flag(kHasParallelEdge)) {
+      value << " PARALLELEDGE";
+      if (flag(kSubtractEolWidth))
+        value << " SUBTRACTEOLWIDTH";
+      value << ' ' << distance(rule.parallel_space) << " WITHIN " << distance(rule.parallel_within);
+      optional(kHasParallelRunLength, " PRL ", rule.parallel_run_length);
+      optional(kHasParallelMinLength, " MINLENGTH ", rule.parallel_min_length);
+      if (flag(kTwoEdges))
+        value << " TWOEDGES";
+      if (flag(kSameMetal))
+        value << " SAMEMETAL";
+      if (flag(kNonEolCornerOnly))
+        value << " NONEOLCORNERONLY";
+      if (flag(kParallelSameMask))
+        value << " PARALLELSAMEMASK";
+    }
+    if (flag(kHasEncloseCut)) {
+      value << " ENCLOSECUT";
+      if (rule.enclose_cut_side != CutLayerSide::kUnknown)
+        value << ' ' << cutSideName(rule.enclose_cut_side);
+      value << ' ' << distance(rule.enclose_distance) << " CUTSPACING " << distance(rule.cut_to_metal_spacing);
+      if (flag(kAllCuts))
+        value << " ALLCUTS";
+    }
+    if (flag(kHasToConcaveCorner)) {
+      value << " TOCONCAVECORNER";
+      optional(kHasToConcaveCornerMinLength, " MINLENGTH ", rule.to_concave_corner_min_length);
+      optional(kHasToConcaveCornerMinAdjacentLength, " MINADJACENTLENGTH ", rule.to_concave_corner_min_adjacent_length1);
+      optional(kHasToConcaveCornerTwoMinAdjacentLengths, " ", rule.to_concave_corner_min_adjacent_length2);
+    }
+    optional(kHasToNotchLength, " TONOTCHLENGTH ", rule.notch_length);
   }
 
   void writeCutLayer(TechCutLayerId id, const TechLayerInfo& info)
@@ -1112,7 +1387,7 @@ class TechLefWriter
     }
     writeCutNativeRules(id);
     writeLayerAntenna(TechLayerId{id.entity()});
-    requireCutLef58Properties(id, properties);
+    writeAdditionalCutLef58Properties(id, properties);
     writeSynthesizedCutLef58Properties(id, properties);
     writeLayerProperties(info, properties);
   }
@@ -1242,20 +1517,98 @@ class TechLefWriter
     _output << " ;\n";
   }
 
-  void requireCutLef58Properties(TechCutLayerId owner, const std::vector<TechProperty>& properties) const
+  void writeAdditionalCutLef58Properties(TechCutLayerId owner, const std::vector<TechProperty>& properties)
   {
     const auto& storage = _database.cutLayerStorage();
-    if (!storage.lef58CutClassRules(owner).empty() && !hasProperty(properties, "LEF58_CUTCLASS")) {
-      throw std::logic_error("LEF58_CUTCLASS components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_CUTCLASS")) {
+      using namespace TechCutLef58CutClassRuleFlag;
+      for (const auto id : storage.lef58CutClassRules(owner)) {
+        const auto& rule = storage.lef58CutClassRule(id);
+        std::ostringstream value;
+        value << "CUTCLASS " << rule.name << " WIDTH " << distance(rule.via_width);
+        if (hasFlag(rule.flags, kHasViaLength))
+          value << " LENGTH " << distance(rule.via_length);
+        if (hasFlag(rule.flags, kHasNumCut))
+          value << " CUTS " << rule.num_cut;
+        if (rule.orient != CutDirection::kUnknown)
+          value << " ORIENT " << cutDirectionName(rule.orient);
+        writeProperty("LEF58_CUTCLASS", value.str() + " ;");
+      }
     }
-    if (!storage.lef58EnclosureEdgeRules(owner).empty() && !hasProperty(properties, "LEF58_ENCLOSUREEDGE")) {
-      throw std::logic_error("LEF58_ENCLOSUREEDGE components have no preserved PROPERTY text");
+    if (!hasProperty(properties, "LEF58_ENCLOSUREEDGE")) {
+      using namespace TechCutLef58EnclosureEdgeRuleFlag;
+      for (const auto id : storage.lef58EnclosureEdgeRules(owner)) {
+        const auto& rule = storage.lef58EnclosureEdgeRule(id);
+        std::ostringstream value;
+        value << "ENCLOSUREEDGE";
+        if (!rule.cutclass_name.empty())
+          value << " CUTCLASS " << rule.cutclass_name;
+        if (rule.side != CutLayerSide::kUnknown)
+          value << ' ' << cutSideName(rule.side);
+        value << ' ' << distance(rule.overhang);
+        if (hasFlag(rule.flags, kHasConvexCorners)) {
+          value << " CONVEXCORNERS " << distance(rule.convex_length) << ' ' << distance(rule.adjacent_length) << " PARALLEL "
+                << distance(rule.convex_par_within) << " LENGTH " << distance(rule.convex_corner_length);
+        } else {
+          value << " WIDTH " << distance(rule.min_width) << " PARALLEL " << distance(rule.par_length) << " WITHIN "
+                << distance(rule.par_within);
+          if (hasFlag(rule.flags, kExceptExtraCut))
+            value << " EXCEPTEXTRACUT";
+          if (hasFlag(rule.flags, kHasCutWithin))
+            value << ' ' << distance(rule.cut_within);
+          if (hasFlag(rule.flags, kExceptTwoEdges))
+            value << " EXCEPTTWOEDGES";
+          if (hasFlag(rule.flags, kHasExceptWithin))
+            value << ' ' << distance(rule.except_within);
+        }
+        writeProperty("LEF58_ENCLOSUREEDGE", value.str() + " ;");
+      }
     }
-    if (storage.lef58EolEnclosureRule(owner) && !hasProperty(properties, "LEF58_EOLENCLOSURE")) {
-      throw std::logic_error("LEF58_EOLENCLOSURE component has no preserved PROPERTY text");
+    if (const auto id = storage.lef58EolEnclosureRule(owner); id && !hasProperty(properties, "LEF58_EOLENCLOSURE")) {
+      using namespace TechCutLef58EolEnclosureRuleFlag;
+      const auto& rule = storage.lef58EolEnclosureRule(id);
+      std::ostringstream value;
+      value << "EOLENCLOSURE " << distance(rule.eol_width);
+      if (hasFlag(rule.flags, kHasMinEolWidth))
+        value << " MINEOLWIDTH " << distance(rule.min_eol_width);
+      if (rule.edge_direction != CutDirection::kUnknown)
+        value << ' ' << cutDirectionName(rule.edge_direction);
+      if (hasFlag(rule.flags, kEqualRectWidth))
+        value << " EQUALRECTWIDTH";
+      if (!rule.cutclass_name.empty())
+        value << " CUTCLASS " << rule.cutclass_name;
+      if (rule.side != CutLayerSide::kUnknown)
+        value << ' ' << cutSideName(rule.side);
+      if (rule.application == Lef58EolEnclosureApplication::kLongEdgeOnly)
+        value << " LONGEDGEONLY";
+      if (rule.application == Lef58EolEnclosureApplication::kShortEdgeOnly)
+        value << " SHORTEDGEONLY";
+      value << ' ' << distance(rule.overhang);
+      if (hasFlag(rule.flags, kHasExtractOverhang))
+        value << ' ' << distance(rule.extract_overhang);
+      if (hasFlag(rule.flags, kHasParallelSpace))
+        value << " PARALLELEDGE " << distance(rule.parallel_space);
+      if (hasFlag(rule.flags, kHasExtension))
+        value << " EXTENSION " << distance(rule.backward_ext) << ' ' << distance(rule.forward_ext);
+      if (hasFlag(rule.flags, kHasMinLength))
+        value << " MINLENGTH " << distance(rule.min_length);
+      if (hasFlag(rule.flags, kAllSides))
+        value << " ALLSIDES";
+      writeProperty("LEF58_EOLENCLOSURE", value.str() + " ;");
     }
-    if (storage.lef58EolSpacingRule(owner) && !hasProperty(properties, "LEF58_EOLSPACING")) {
-      throw std::logic_error("LEF58_EOLSPACING component has no preserved PROPERTY text");
+    if (const auto id = storage.lef58EolSpacingRule(owner); id && !hasProperty(properties, "LEF58_EOLSPACING")) {
+      const auto& rule = storage.lef58EolSpacingRule(id);
+      std::ostringstream value;
+      value << "EOLSPACING " << distance(rule.cut_spacing1) << ' ' << distance(rule.cut_spacing2);
+      if (!rule.cutclass_name.empty())
+        value << " CUTCLASS " << rule.cutclass_name;
+      for (const auto& to : rule.to_classes) {
+        value << " TO " << to.cutclass_name << ' ' << distance(to.cut_spacing1) << ' ' << distance(to.cut_spacing2);
+      }
+      value << " ENDWIDTH " << distance(rule.eol_width) << " PRL " << distance(rule.prl) << " ENCLOSURE " << distance(rule.smaller_overhang)
+            << ' ' << distance(rule.equal_overhang) << " EXTENSION " << distance(rule.side_ext) << ' ' << distance(rule.backward_ext)
+            << " SPANLENGTH " << distance(rule.span_length);
+      writeProperty("LEF58_EOLSPACING", value.str() + " ;");
     }
   }
 

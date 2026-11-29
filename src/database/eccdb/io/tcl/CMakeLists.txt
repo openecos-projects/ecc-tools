@@ -1,0 +1,4 @@
+add_library(eccdb_macro_tcl_export MacroTclExporter.cpp)
+eccdb_storage_target(eccdb_macro_tcl_export)
+set_target_properties(eccdb_macro_tcl_export PROPERTIES EXPORT_NAME macro_tcl_export)
+target_link_libraries(eccdb_macro_tcl_export PUBLIC eccdb_design eccdb_library)

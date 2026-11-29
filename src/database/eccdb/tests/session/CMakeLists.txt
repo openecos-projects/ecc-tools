@@ -1,0 +1,5 @@
+find_package(GTest REQUIRED)
+include(GoogleTest)
+add_executable(eccdb_session_test ChipSessionTest.cpp)
+target_link_libraries(eccdb_session_test PRIVATE eccdb_session GTest::gtest_main)
+gtest_discover_tests(eccdb_session_test)

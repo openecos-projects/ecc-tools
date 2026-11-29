@@ -1,0 +1,4 @@
+add_library(eccdb_hierarchy DesignHierarchyStorage.cpp)
+eccdb_storage_target(eccdb_hierarchy)
+set_target_properties(eccdb_hierarchy PROPERTIES EXPORT_NAME hierarchy)
+target_link_libraries(eccdb_hierarchy PUBLIC eccdb_design)
