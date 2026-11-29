@@ -99,6 +99,52 @@ class DefDesignRoundTripTest : public testing::Test
   LibraryStore library{tech};
 };
 
+TEST_F(DefDesignRoundTripTest, PreservesCompactSpecialNetWildcardConnections)
+{
+  constexpr std::string_view input = R"DEF(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN wildcard ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 1000 1000 ) ;
+COMPONENTS 2 ;
+- u1 INVX1 ;
+- u2 INVX1 ;
+END COMPONENTS
+SPECIALNETS 2 ;
+- VDD ( * A ) ( u1 Y ) + USE POWER ;
+- VSS ( u2 A ) + USE GROUND ;
+END SPECIALNETS
+END DESIGN
+)DEF";
+  DesignStore first(tech, library.libraryRegistry());
+  DefDesignImporter(first).import(writeInput(input, "eccdb_wildcard_source.def"));
+  const auto verify = [](const DesignStore& design) {
+    const auto& netlist = design.netlistStorage();
+    const auto vdd = netlist.findSpecialNet("VDD");
+    const auto vss = netlist.findSpecialNet("VSS");
+    ASSERT_TRUE(vdd);
+    ASSERT_TRUE(vss);
+    const auto* wildcard = netlist.specialNetWildcard(vdd);
+    ASSERT_NE(wildcard, nullptr);
+    ASSERT_EQ(wildcard->selectors.size(), 1u);
+    EXPECT_EQ(wildcard->selectors.front().term_name, "A");
+    EXPECT_EQ(netlist.instancePins(vdd).size(), 1u);
+    EXPECT_EQ(netlist.resolvedInstancePins(vdd).size(), 2u);
+    const auto u1 = netlist.findInstance("u1");
+    const auto u2 = netlist.findInstance("u2");
+    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstancePin(u1, "A")), vdd);
+    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstancePin(u2, "A")), vss);
+  };
+  verify(first);
+  const auto output = DefDesignExporter(first).exportText();
+  EXPECT_NE(output.find("( * A )"), std::string::npos);
+  EXPECT_EQ(output.find("( u1 A )"), std::string::npos);
+  DesignStore second(tech, library.libraryRegistry());
+  DefDesignImporter(second).import(writeInput(output, "eccdb_wildcard_roundtrip.def"));
+  verify(second);
+}
+
 constexpr std::string_view kComplexDef = R"DEF(VERSION 5.8 ;
 DIVIDERCHAR "/" ;
 BUSBITCHARS "[]" ;
@@ -725,7 +771,7 @@ END DESIGN
   EXPECT_TRUE(design.netlistStorage().findInstance("u1"));
   EXPECT_TRUE(design.netlistStorage().findRegularNet("n1"));
   EXPECT_EQ(design.netlistStorage().instancePinCount(), 2u);
-  EXPECT_NO_THROW(design.netlistStorage().rebuildLibraryCaches());
+  EXPECT_NO_THROW(design.netlistStorage().validateRestoredInstancePins());
 }
 
 TEST_F(DefDesignRoundTripTest, ImportsAndExportsGeneratedDefVia)

@@ -4,17 +4,14 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
-
-#include <entt/container/dense_map.hpp>
 
 #include "tech/common/AntennaRuleTypes.h"
 #include "common/GeometryTypes.h"
 #include "design/common/DesignTypes.h"
 #include "geometry/GeometryEntity.h"
-#include "index/NameHash.h"
+#include "design/netlist/model/NetPinList.h"
 #include "library/common/LibraryTypes.h"
 #include "tech/common/TechLayerIds.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
@@ -96,23 +93,20 @@ struct DesignInstanceTerm
   static constexpr bool in_place_delete = true;
 
   DesignInstanceId instance;
-  // Runtime-only; DesignInstance uses in-place deletion for address stability.
-  const DesignInstance* instance_ptr = nullptr;
   LibraryMasterTermId master_term;
-  // Runtime-only; Library terms must not be removed or reordered while referenced.
-  const LibraryMasterTerm* master_term_ptr = nullptr;
+  uint16_t term_ordinal = 0;
+  uint16_t flags = 0;
   DesignNetId net;
   DesignNetId special_net;
 };
+
+static_assert(sizeof(DesignInstanceTerm) <= 32);
 
 struct DesignInstanceTerms
 {
   // Ordered dbITerm IDs owned by this dbInst, preserving LibraryMaster term
   // order for existing span APIs.
   std::vector<DesignInstanceTermId> values;
-  // Per-instance dbMTerm-name lookup. Values reference the independent term
-  // entities above; this relation deliberately stores no duplicate payload.
-  entt::dense_map<std::string, DesignInstanceTermId, index::TransparentStringHash, std::equal_to<>> names;
 };
 
 enum class DesignSignalUse : uint8_t
@@ -293,20 +287,28 @@ struct DesignNet
 // Optional reverse connectivity components attached to a DesignNet entity.
 // Pin-side net references and these vectors are updated together by Storage;
 // keeping the two pin kinds separate avoids an ID variant in hot traversals.
-struct DesignNetInstancePins
+struct DesignNetInstancePins : NetPinList<DesignInstanceTermId>
 {
-  std::vector<DesignInstanceTermId> values;
 };
 
-struct DesignNetIoPins
+struct DesignNetIoPins : NetPinList<DesignBlockTermId>
 {
-  std::vector<DesignBlockTermId> values;
 };
 
 // Presence distinguishes DEF SPECIALNETS from ordinary NETS while preserving
 // one common DesignNet component and ID type.
 struct DesignSpecialNet
 {
+};
+
+struct DesignSpecialNetWildcard
+{
+  struct Selector
+  {
+    std::string term_name;
+    uint64_t order;
+  };
+  std::vector<Selector> selectors;
 };
 
 enum class DesignNetPattern : uint8_t

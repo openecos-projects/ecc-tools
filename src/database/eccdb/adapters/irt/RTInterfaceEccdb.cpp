@@ -874,7 +874,7 @@ struct NetSkipCache
 {
   struct Entry
   {
-    uint32_t packed = 0;
+    uint64_t packed = 0;
     NetSkipInfo info;
     bool valid = false;
   };
@@ -884,7 +884,7 @@ struct NetSkipCache
   [[nodiscard]] const NetSkipInfo* find(eccdb::DesignNetId net) const noexcept
   {
     const auto entity = static_cast<size_t>(entt::to_entity(net.entity()));
-    if (entity >= values.size() || !values[entity].valid || values[entity].packed != static_cast<uint32_t>(net.packed())) {
+    if (entity >= values.size() || !values[entity].valid || values[entity].packed != net.packed()) {
       return nullptr;
     }
     return &values[entity].info;
@@ -1061,7 +1061,7 @@ class OrientedGeometryCache
   template <typename Id, typename Builder>
   const Geometry& get(Id id, eccdb::DesignOrientation orientation, Builder&& builder)
   {
-    auto& entries = _values[static_cast<uint32_t>(id.packed())];
+    auto& entries = _values[id.packed()];
     auto& entry = entries[static_cast<size_t>(orientation)];
     if (!entry.has_value()) {
       entry.emplace(std::invoke(std::forward<Builder>(builder)));
@@ -1072,7 +1072,7 @@ class OrientedGeometryCache
   template <typename Id>
   [[nodiscard]] const Geometry& at(Id id, eccdb::DesignOrientation orientation) const
   {
-    const auto found = _values.find(static_cast<uint32_t>(id.packed()));
+    const auto found = _values.find(id.packed());
     if (found == _values.end()) {
       throw std::out_of_range("missing oriented geometry cache entry");
     }
@@ -1080,7 +1080,7 @@ class OrientedGeometryCache
   }
 
  private:
-  entt::dense_map<uint32_t, std::array<std::optional<Geometry>, 8>> _values;
+  entt::dense_map<uint64_t, std::array<std::optional<Geometry>, 8>> _values;
 };
 
 struct CachedMasterGeometry
@@ -1275,7 +1275,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
   skip_cache.values.resize(has_regular_net ? static_cast<size_t>(max_net_entity) + 1u : 0u);
   design.netlistStorage().forEachRegularNet([&](const auto net_id, const auto&) {
     auto& entry = skip_cache.values[static_cast<size_t>(entt::to_entity(net_id.entity()))];
-    entry.packed = static_cast<uint32_t>(net_id.packed());
+    entry.packed = net_id.packed();
     entry.info = analyzeNetSkip(design, entities, net_id);
     entry.valid = true;
   });

@@ -89,8 +89,8 @@ class DesignStore
   DesignRootId _root;
   DesignGlobalStorage _global;
   DesignFloorplanStorage _floorplan;
-  DesignNetlistStorage _netlist;
   DesignRoutingStorage _routing;
+  DesignNetlistStorage _netlist;
   DesignGeometryStorage _geometry;
   DesignGeometrySpatialIndex _geometry_index;
   DesignGeometryOverview _geometry_overview;

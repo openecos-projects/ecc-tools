@@ -18,10 +18,10 @@
 #include "design/DesignRegistry.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "geometry/GeometryRegistry.h"
-#include "index/NameHash.h"
 
 namespace eccdb {
 
+class DesignRoutingStorage;
 class LibraryRegistry;
 class TechRegistry;
 
@@ -30,8 +30,10 @@ class DesignNetlistStorage
  public:
   using registry_type = DesignRegistry::registry_type;
 
-  DesignNetlistStorage(DesignRegistry& design_registry, const TechRegistry& tech_registry, const LibraryRegistry& library_registry)
-      : _design_registry(design_registry), _registry(design_registry.registry()), _tech_registry(tech_registry), _library_registry(library_registry)
+  DesignNetlistStorage(DesignRegistry& design_registry, const TechRegistry& tech_registry, const LibraryRegistry& library_registry,
+                       const DesignRoutingStorage& routing)
+      : _design_registry(design_registry), _registry(design_registry.registry()), _tech_registry(tech_registry),
+        _library_registry(library_registry), _routing(routing), _symbols(design_registry.symbols())
   {
   }
 
@@ -245,8 +247,17 @@ class DesignNetlistStorage
   void setNetAliases(DesignNetId net, DesignNetAliases aliases);
   [[nodiscard]] const DesignNetAliases* netAliases(DesignNetId net) const;
 
-  // Unchecked: IDs must be live in this storage, and the pin's relation for
-  // this net kind must be empty. Caller guarantees valid MUSTJOIN connectivity.
+  // Stored reverse links contain explicit connections. Resolve DEF
+  // wildcard selectors on demand when reading effective connectivity.
+  void addSpecialNetWildcard(DesignNetId net, std::string_view term_name);
+  [[nodiscard]] const DesignSpecialNetWildcard* specialNetWildcard(DesignNetId net) const;
+  [[nodiscard]] DesignNetId specialNetForInstancePin(DesignInstancePinId pin) const;
+  void forEachConnectedInstancePin(DesignNetId net, const std::function<void(DesignInstancePinId)>& visitor) const;
+  [[nodiscard]] std::vector<DesignInstancePinId> resolvedInstancePins(DesignNetId net) const;
+  void rebuildSpecialNetWildcards();
+
+  // Unchecked: IDs must be live in this storage. Moves an existing explicit
+  // connection of the same kind. Caller guarantees valid MUSTJOIN connectivity.
   void connect(DesignInstancePinId pin, DesignNetId net);
   void disconnect(DesignInstancePinId pin);
   void disconnect(DesignInstancePinId pin, DesignNetId net);
@@ -273,8 +284,8 @@ class DesignNetlistStorage
   // Name indexes are derived acceleration data. Rebuild them after a direct
   // registry restore or rollback; they are intentionally not serialized.
   void rebuildNameIndexes();
-  // Rebind runtime-only Library IDs and pointers after a binary restore.
-  void rebuildLibraryCaches();
+  // Validate stored pin IDs and restore derived ordinals and counts.
+  void validateRestoredInstancePins();
 
  private:
   [[nodiscard]] DesignNetId createNet(DesignNet net, bool special);
@@ -298,6 +309,7 @@ class DesignNetlistStorage
   void ensureIoPin(DesignIoPinId id) const;
   void ensureBlockPin(DesignBlockPinId id) const;
   void ensureNet(DesignNetId id) const;
+  void clearSpecialNetWildcards(DesignNetId net);
   [[nodiscard]] DesignInstancePin& uncheckedInstancePin(DesignInstancePinId id) noexcept;
   [[nodiscard]] const DesignInstancePin& uncheckedInstancePin(DesignInstancePinId id) const noexcept;
 
@@ -305,10 +317,20 @@ class DesignNetlistStorage
   registry_type& _registry;
   const TechRegistry& _tech_registry;
   const LibraryRegistry& _library_registry;
-  entt::dense_map<std::string, DesignInstanceId, index::TransparentStringHash, std::equal_to<>> _instance_names;
-  entt::dense_map<std::string, DesignIoPinId, index::TransparentStringHash, std::equal_to<>> _io_pin_names;
-  entt::dense_map<std::string, DesignNetId, index::TransparentStringHash, std::equal_to<>> _regular_net_names;
-  entt::dense_map<std::string, DesignNetId, index::TransparentStringHash, std::equal_to<>> _special_net_names;
+  const DesignRoutingStorage& _routing;
+  SymbolTable& _symbols;
+  struct WildcardOwner
+  {
+    DesignNetId net;
+    uint64_t order;
+  };
+  entt::dense_map<SymbolId, std::vector<WildcardOwner>> _wildcards_by_name;
+  uint64_t _wildcard_order = 0;
+  uint32_t _instance_pin_count = 0;
+  entt::dense_map<SymbolId, DesignInstanceId> _instance_names;
+  entt::dense_map<SymbolId, DesignIoPinId> _io_pin_names;
+  entt::dense_map<SymbolId, DesignNetId> _regular_net_names;
+  entt::dense_map<SymbolId, DesignNetId> _special_net_names;
 };
 
 }  // namespace eccdb

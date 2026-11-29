@@ -182,6 +182,9 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDefSemanticsShapeRoutingAndIndex
   const std::vector<std::string> source_aliases{R"(\rtl_n1[0])", "n1", R"(\rtl_n1[0])"};
   ASSERT_TRUE(source_regular);
   source_netlist.setNetAliases(source_regular, DesignNetAliases{.names = source_aliases});
+  const auto source_power = source_netlist.findSpecialNet("VDD");
+  ASSERT_TRUE(source_power);
+  source_netlist.addSpecialNetWildcard(source_power, "Y");
   const auto expected = test::makeDesignSemanticSnapshot(fixture.design);
   const auto expected_def = DefDesignExporter(fixture.design).exportText();
   const auto expected_statistics = fixture.design.routingStorage().routingStatistics();
@@ -192,26 +195,14 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDefSemanticsShapeRoutingAndIndex
   ASSERT_TRUE(source_term_id);
   auto& source_registry = fixture.design.designRegistry().registry();
   auto& source_terms = source_registry.get<DesignInstanceTerms>(source_instance.entity());
-  ASSERT_EQ(source_terms.values.size(), source_terms.names.size());
-  const auto source_name = source_terms.names.find("A");
-  ASSERT_NE(source_name, source_terms.names.end());
-  EXPECT_EQ(source_name->second, source_term_id);
-  auto& source_term_value = source_registry.get<DesignInstanceTerm>(source_term_id.entity());
-  const auto source_master_term = source_term_value.master_term;
-  const auto* cached_instance = source_term_value.instance_ptr;
-  const auto* cached_term = source_term_value.master_term_ptr;
-  EXPECT_EQ(source_term_value.instance, source_instance);
-  ASSERT_EQ(cached_instance, &source_netlist.instance(source_instance));
-  ASSERT_EQ(cached_term, &fixture.library.masterTermStorage().masterTerm(source_master_term));
-  EXPECT_EQ(source_netlist.instanceTerm(source_term_id).master_term, source_master_term);
-  auto source_names = std::move(source_terms.names);
-  source_terms.names.clear();
-  source_term_value.instance_ptr = nullptr;
-  source_term_value.master_term_ptr = nullptr;
+  auto& source_term = source_registry.get<DesignInstanceTerm>(source_term_id.entity());
+  const auto source_master_term = source_term.master_term;
+  const auto ordinal = source_term.term_ordinal;
+  EXPECT_EQ(source_term.instance, source_instance);
+  EXPECT_EQ(source_terms.values.at(ordinal), source_term_id);
+  source_term.term_ordinal = UINT16_MAX;
   BinaryDatabaseExporter::saveDesign(transient.path(), fixture.design);
-  source_terms.names = std::move(source_names);
-  source_term_value.instance_ptr = cached_instance;
-  source_term_value.master_term_ptr = cached_term;
+  source_term.term_ordinal = ordinal;
   expectSameFile(binary.path(), transient.path());
 
   auto restored = BinaryDatabaseImporter::loadDesign(binary.path(), fixture.technology, fixture.library);
@@ -224,31 +215,25 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDefSemanticsShapeRoutingAndIndex
   const auto* restored_aliases = restored->netlistStorage().netAliases(restored_regular);
   ASSERT_NE(restored_aliases, nullptr);
   EXPECT_EQ(restored_aliases->names, source_aliases);
-  EXPECT_TRUE(restored->netlistStorage().findSpecialNet("VDD"));
+  EXPECT_EQ(restored->netlistStorage().findSpecialNet("VDD"), source_power);
+  const auto* wildcard = restored->netlistStorage().specialNetWildcard(source_power);
+  ASSERT_NE(wildcard, nullptr);
+  ASSERT_EQ(wildcard->selectors.size(), 1u);
+  EXPECT_EQ(wildcard->selectors.front().term_name, "Y");
+  EXPECT_EQ(restored->netlistStorage().resolvedInstancePins(source_power),
+            source_netlist.resolvedInstancePins(source_power));
   EXPECT_EQ(restored->routingStorage().wires(restored_regular).size(), 1u);
 
   const auto restored_instance = restored->netlistStorage().findInstance("u1");
   const auto& restored_registry = std::as_const(restored->designRegistry().registry());
   const auto& restored_terms = restored_registry.get<const DesignInstanceTerms>(restored_instance.entity());
-  EXPECT_EQ(restored_terms.values.size(), restored_terms.names.size());
   EXPECT_EQ(restored_terms.values, source_terms.values);
-  EXPECT_EQ(restored_terms.names.size(), source_terms.names.size());
-  for (const auto& [name, source_term_id] : source_terms.names) {
-    const auto restored_name = restored_terms.names.find(name);
-    ASSERT_NE(restored_name, restored_terms.names.end());
-    EXPECT_EQ(restored_name->second, source_term_id);
-    const auto& source_term = source_registry.get<const DesignInstanceTerm>(source_term_id.entity());
-    const auto& restored_term = restored_registry.get<const DesignInstanceTerm>(restored_name->second.entity());
-    EXPECT_EQ(restored_term.master_term, source_term.master_term);
-  }
-  ASSERT_NE(restored_terms.names.find("A"), restored_terms.names.end());
   const auto restored_term_id = restored->netlistStorage().findInstanceTerm(restored_instance, "A");
   ASSERT_TRUE(restored_term_id);
   const auto& restored_term = restored->netlistStorage().instanceTerm(restored_term_id);
   EXPECT_EQ(restored_term.instance, restored_instance);
   EXPECT_EQ(restored_term.master_term, source_master_term);
-  EXPECT_EQ(restored_term.instance_ptr, &restored->netlistStorage().instance(restored_instance));
-  EXPECT_EQ(restored_term.master_term_ptr, &fixture.library.masterTermStorage().masterTerm(restored_term.master_term));
+  EXPECT_EQ(restored_term.term_ordinal, ordinal);
   EXPECT_NE(restored_registry.storage<DesignInstanceTerm>(), nullptr);
   EXPECT_TRUE(restored_registry.all_of<DesignInstanceTerm>(restored_term_id.entity()));
 
@@ -319,11 +304,6 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDeletedInstanceTermsAndReusedSlo
     EXPECT_FALSE(restored_netlist.contains(term));
   }
 
-  const auto& replacement_relation
-      = restored->designRegistry().registry().get<const DesignInstanceTerms>(replacement.entity());
-  const auto replacement_name = replacement_relation.names.find("A");
-  ASSERT_NE(replacement_name, replacement_relation.names.end());
-  EXPECT_EQ(replacement_name->second, replacement_term);
   restored_netlist.connect(replacement_term, restored_regular);
   EXPECT_EQ(restored_netlist.instanceTerm(replacement_term).net, restored_regular);
 
@@ -343,11 +323,6 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDeletedInstanceTermsAndReusedSlo
   EXPECT_EQ(entt::to_entity(round_tripped_term.entity()), entt::to_entity(replacement_term.entity()));
   EXPECT_EQ(entt::to_version(round_tripped_term.entity()), entt::to_version(replacement_term.entity()));
   EXPECT_EQ(round_tripped_netlist.instanceTerm(round_tripped_term).net, round_tripped_netlist.findRegularNet("n1"));
-  const auto& round_tripped_relation
-      = round_tripped->designRegistry().registry().get<const DesignInstanceTerms>(round_tripped_replacement.entity());
-  const auto round_tripped_name = round_tripped_relation.names.find("A");
-  ASSERT_NE(round_tripped_name, round_tripped_relation.names.end());
-  EXPECT_EQ(round_tripped_name->second, round_tripped_term);
   for (const auto term : replacement_terms) {
     EXPECT_TRUE(round_tripped_netlist.contains(term));
     EXPECT_EQ(round_tripped_netlist.instanceTerm(term).instance, round_tripped_replacement);

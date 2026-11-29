@@ -75,7 +75,7 @@ void writeBinaryFile(const std::filesystem::path& path, BinaryFileHeader header,
 }
 
 void readBinaryFile(const std::filesystem::path& path, BinaryDatabaseKind expected_kind, uint32_t expected_schema_version,
-                    const BinaryPayloadReader& reader)
+                    const BinaryPayloadReader& reader, uint32_t compatible_schema_version)
 {
   std::ifstream header_input(path, std::ios::binary);
   if (!header_input) {
@@ -85,7 +85,8 @@ void readBinaryFile(const std::filesystem::path& path, BinaryDatabaseKind expect
   if (header.kind != expected_kind) {
     throw std::runtime_error("binary database kind does not match the requested loader");
   }
-  if (header.schema_version != expected_schema_version) {
+  if (header.schema_version != expected_schema_version
+      && (compatible_schema_version == 0 || header.schema_version != compatible_schema_version)) {
     throw std::runtime_error("unsupported binary database schema version");
   }
   header_input.close();

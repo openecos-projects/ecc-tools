@@ -14,6 +14,8 @@ set(_eccdb_design_test_sources
   DesignFloorplanStorageTest.cpp
   DesignGuideStorageTest.cpp
   DesignNetlistStorageTest.cpp
+  NetlistScaleTest.cpp
+  SymbolTableTest.cpp
   DesignPinAccessStorageTest.cpp
   DesignRouteShapeTest.cpp
   RoutingViaServiceTest.cpp

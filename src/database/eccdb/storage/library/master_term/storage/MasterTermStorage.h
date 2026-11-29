@@ -25,7 +25,7 @@ class LibraryMasterTermStorage
   using registry_type = LibraryRegistry::registry_type;
 
   LibraryMasterTermStorage(LibraryRegistry& registry, DomainGeometryStorage& geometry)
-      : _registry(registry.registry()), _geometry(geometry)
+      : _registry(registry.registry()), _symbols(registry.symbols()), _geometry(geometry)
   {
   }
 
@@ -52,6 +52,7 @@ class LibraryMasterTermStorage
   void validateMasterTerm(LibraryCellMasterId owner, const LibraryMasterTerm& term, LibraryMasterTermId ignored = {}) const;
 
   registry_type& _registry;
+  SymbolTable& _symbols;
   DomainGeometryStorage& _geometry;
 };
 

@@ -29,6 +29,6 @@ using BinaryPayloadReader = std::function<void(std::istream&, const BinaryFileHe
 
 void writeBinaryFile(const std::filesystem::path& path, BinaryFileHeader header, const BinaryPayloadWriter& writer);
 void readBinaryFile(const std::filesystem::path& path, BinaryDatabaseKind expected_kind, uint32_t expected_schema_version,
-                    const BinaryPayloadReader& reader);
+                    const BinaryPayloadReader& reader, uint32_t compatible_schema_version = 0);
 
 }  // namespace eccdb::binary_detail

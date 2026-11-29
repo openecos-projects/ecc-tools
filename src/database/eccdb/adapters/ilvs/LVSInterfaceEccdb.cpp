@@ -315,9 +315,9 @@ NetlistData wrapLvsNetlist(const eccdb::DatabaseContext& context)
     target.get_terminal_name_list() = LVSUTIL.getSortedUniqueList(std::move(target.get_terminal_name_list()));
   };
   const auto markPowerGroundPins = [&](const eccdb::DesignNetId net_id, const ConnectType type) {
-    for (const auto pin_id : netlist.instanceTerms(net_id)) {
+    netlist.forEachConnectedInstancePin(net_id, [&](const auto pin_id) {
       result.get_terminal_connect_type_map()[terminalName(pin_id)] = type;
-    }
+    });
     for (const auto pin_id : netlist.blockTerms(net_id)) {
       result.get_terminal_connect_type_map()[ioTerminalName(netlist.blockTerm(pin_id).name)] = type;
     }

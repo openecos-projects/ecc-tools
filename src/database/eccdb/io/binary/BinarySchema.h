@@ -58,23 +58,19 @@ void binaryArchive(Archive& archive, TechConductorLayerRef& value)
   archive(value.kind, value.entity);
 }
 
-// The ordered owner relation is canonical. The name cache is rebuilt from
-// the independent term components and their LibraryMasterTerm references.
-template <typename Archive>
-void binaryArchive(Archive& archive, const DesignInstanceTerms& value)
+// The serialized relationships retain the schema 15 field order. Ordinals
+// and reverse list positions are derived from the ordered vectors on load.
+template <typename Archive, typename Value>
+  requires std::is_same_v<std::remove_cv_t<Value>, DesignNetInstancePins>
+           || std::is_same_v<std::remove_cv_t<Value>, DesignNetIoPins>
+void binaryArchive(Archive& archive, Value& value)
 {
   archive(value.values);
+  if constexpr (!std::is_const_v<Value>) {
+    value.rebuildPositions();
+  }
 }
 
-template <typename Archive>
-void binaryArchive(Archive& archive, DesignInstanceTerms& value)
-{
-  archive(value.values);
-  value.names.clear();
-}
-
-// Persistent IDs and net relations are retained; instance and master-term
-// pointers are runtime caches rebuilt after load.
 template <typename Archive>
 void binaryArchive(Archive& archive, const DesignInstanceTerm& value)
 {
@@ -85,8 +81,6 @@ template <typename Archive>
 void binaryArchive(Archive& archive, DesignInstanceTerm& value)
 {
   archive(value.instance, value.master_term, value.net, value.special_net);
-  value.instance_ptr = nullptr;
-  value.master_term_ptr = nullptr;
 }
 
 template <typename Archive>
@@ -124,7 +118,9 @@ inline constexpr uint32_t kLibrarySchemaVersion = 6;
 // independent DesignRegistry entities. Older payloads have a different
 // component layout and are intentionally rejected rather than migrated.
 // Version 15 adds optional DesignNetAliases provenance metadata.
-inline constexpr uint32_t kDesignSchemaVersion = 15;
+inline constexpr uint32_t kDesignSchemaVersionBeforeWildcards = 15;
+// Version 16 adds compact DEF special-net wildcard selectors.
+inline constexpr uint32_t kDesignSchemaVersion = 16;
 
 template <typename... Types>
 struct BinaryTypeList
@@ -184,14 +180,18 @@ using DesignGeometryBinaryComponents = BinaryTypeList<GeometryShape, DesignRoute
                                                         DesignRouteGuide, DesignTrackAssignmentShape>;
 
 // Shapes own geometry. Wire owns Shape IDs; DEF paths and bbox are derived.
-using DesignBinaryComponents
+template <typename... Additional>
+using DesignBinaryComponentsWith
     = BinaryTypeList<DesignRoot, DesignInfo, DesignDieArea, DesignCoreArea, DesignRow, DesignTrackGrid, DesignGCellGrid,
                      DesignInstance, DesignInstanceTerms, DesignInstanceTerm, DesignBlockTerm, DesignBlockTermAntenna, DesignBlockPin, DesignNet,
                      DesignNetInstancePins,
                      DesignNetIoPins, DesignSpecialNet, DesignNetOptions, DesignNetAliases, DesignWire, DesignNetGeometry, DesignVia,
                      DesignNonDefaultRule, DesignRegion, DesignGroup, DesignBlockage, DesignFill, DesignNetRouteGuides,
                      DesignNetTrackAssignments, DesignPinAccessCatalog, DesignInstancePinAccessGroupIndex,
-                     DesignInstancePreferredPinAccess, DesignBlockPinAccessGroups>;
+                     DesignInstancePreferredPinAccess, DesignBlockPinAccessGroups, Additional...>;
+
+using DesignBinaryComponents = DesignBinaryComponentsWith<DesignSpecialNetWildcard>;
+using DesignBinaryComponentsV15 = DesignBinaryComponentsWith<>;
 
 template <typename Entity, typename Registry, typename Archive, typename... Components>
 void writeRegistrySnapshot(const Registry& registry, Archive& archive, BinaryTypeList<Components...>)

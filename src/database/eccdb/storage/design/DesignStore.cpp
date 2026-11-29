@@ -29,8 +29,8 @@ DesignStore::DesignStore(const TechRegistry& tech_registry, const LibraryRegistr
       _root(createRoot(_registry)),
       _global(_registry, _root),
       _floorplan(_registry, _tech_registry, _library_registry, _root),
-      _netlist(_registry, _tech_registry, _library_registry),
       _routing(_registry, _tech_registry, tech_geometry_registry),
+      _netlist(_registry, _tech_registry, _library_registry, _routing),
       _geometry(_routing),
       _geometry_index(*this),
       _geometry_overview(*this),
@@ -45,11 +45,13 @@ void DesignStore::resetForBinaryLoad()
 {
   _routing.clearGeometry();
   _registry.registry() = DesignRegistry::registry_type{};
+  _netlist.validateRestoredInstancePins();
   _root = {};
   _global.rebindRoot(_root);
   _floorplan.rebindRoot(_root);
   _pin_access.rebindRoot(_root);
   _netlist.rebuildNameIndexes();
+  _netlist.rebuildSpecialNetWildcards();
   _routing.rebuildWireIndex();
   _routing.markGeometryChanged();
 }
@@ -70,6 +72,7 @@ void DesignStore::bindBinaryLoadedRoot()
   _floorplan.rebindRoot(_root);
   _pin_access.rebindRoot(_root);
   _netlist.rebuildNameIndexes();
+  _netlist.rebuildSpecialNetWildcards();
   _routing.rebuildWireIndex();
   _routing.markGeometryChanged();
   // GeometryBounds is a rebuildable runtime component and is intentionally
@@ -90,7 +93,8 @@ void DesignStore::bindBinaryLoadedRoot()
   _routing.validateRestoredRoutingState();
   _geometry.validateRestoredState();
   _guides.validateRestoredState();
-  _netlist.rebuildLibraryCaches();
+  _netlist.validateRestoredInstancePins();
+  _constraints.rebuildInstanceReferences();
   _pin_access.validateRestoredState();
 }
 

@@ -27,8 +27,10 @@ endif()
 if(NOT TARGET eccdb_geometry)
   add_library(eccdb_geometry
     "${CMAKE_CURRENT_LIST_DIR}/../geometry/PolygonRectDecomposer.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../common/SymbolTable.cpp"
   )
   target_compile_features(eccdb_geometry PUBLIC cxx_std_20)
+  target_link_libraries(eccdb_geometry PUBLIC eccdb_entt)
   target_include_directories(eccdb_geometry
     PUBLIC
       "${CMAKE_CURRENT_LIST_DIR}/.."

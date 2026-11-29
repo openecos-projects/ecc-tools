@@ -308,12 +308,12 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
         appendUnique(target, name->second);
       }
     }
-    for (const auto pin_id : netlist.instancePins(net_id)) {
+    netlist.forEachConnectedInstancePin(net_id, [&](const auto pin_id) {
       const auto name = instance_pin_names.find(static_cast<uint64_t>(pin_id.packed()));
       if (name != instance_pin_names.end()) {
         appendUnique(target, name->second);
       }
-    }
+    });
     database.get_net_map().try_emplace(net_name, std::move(target));
   });
 

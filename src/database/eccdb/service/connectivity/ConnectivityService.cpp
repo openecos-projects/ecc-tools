@@ -11,7 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/VectorCapacity.h"
 #include "design/DesignStore.h"
 #include "design/geometry/DesignGeometryStorage.h"
 #include "design/guide/storage/DesignGuideStorage.h"
@@ -172,7 +171,7 @@ bool ConnectivityService::deleteNet(DesignNetId net)
   auto& geometry = store.geometryStorage();
   auto& guides = store.guideStorage();
 
-  const auto instance_terms = netlist.instanceTerms(net);
+  const auto instance_terms = netlist.resolvedInstancePins(net);
   std::vector<DesignInstanceId> changed_instances;
   changed_instances.reserve(instance_terms.size());
   for (const auto term : instance_terms) {
@@ -287,14 +286,6 @@ void ConnectivityService::connect(DesignInstanceTermId term,
   const auto changed_net_span = source ? std::span<const DesignNetId>{changed_nets}
                                        : std::span<const DesignNetId>{changed_nets}.subspan(1u);
 
-  // Prepare capacity before detaching the source, using geometric growth so
-  // repeated connections to a high-degree Net remain amortized O(1).
-  auto& registry = design().designRegistry().registry();
-  auto& target = registry.get_or_emplace<DesignNetInstancePins>(net.entity()).values;
-  detail::reserveAppendSlot(target);
-  if (source && source != net) {
-    netlist.disconnect(term, source);
-  }
   netlist.connect(term, net);
   notifyAfter(DatabaseChangeDomain::kConnectivity, instances, changed_net_span);
 }
@@ -326,12 +317,6 @@ void ConnectivityService::connect(DesignBlockTermId term,
   const auto changed_net_span = source ? std::span<const DesignNetId>{changed_nets}
                                        : std::span<const DesignNetId>{changed_nets}.subspan(1u);
 
-  auto& registry = design().designRegistry().registry();
-  auto& target = registry.get_or_emplace<DesignNetIoPins>(net.entity()).values;
-  detail::reserveAppendSlot(target);
-  if (source && source != net) {
-    netlist.disconnect(term, source);
-  }
   netlist.connect(term, net);
   notifyAfter(connectionDomains(true), std::span<const DesignInstanceId>{}, changed_net_span);
 }
@@ -428,9 +413,9 @@ void ConnectivityService::disconnectAll(DesignNetId net)
 {
   ensureNet(net);
   auto& netlist = design().netlistStorage();
-  const auto instance_terms = netlist.instanceTerms(net);
+  const auto instance_terms = netlist.resolvedInstancePins(net);
   const auto block_terms = netlist.blockTerms(net);
-  if (instance_terms.empty() && block_terms.empty()) {
+  if (instance_terms.empty() && block_terms.empty() && netlist.specialNetWildcard(net) == nullptr) {
     return;
   }
   ensureMayDetachFromMustJoin(netlist, net);
@@ -461,7 +446,7 @@ void ConnectivityService::replaceNetConnections(DesignNetId net,
 
   const bool special = netlist.isSpecialNet(net);
   ensureMustJoinReplacement(netlist, net, instance_terms, block_terms);
-  const auto current_instance_terms = netlist.instanceTerms(net);
+  const auto current_instance_terms = netlist.resolvedInstancePins(net);
   const auto current_block_terms = netlist.blockTerms(net);
   const bool same_instance_terms = current_instance_terms.size() == instance_terms.size()
                                    && std::equal(current_instance_terms.begin(), current_instance_terms.end(), instance_terms.begin());

@@ -38,6 +38,9 @@ add_library(eccdb_design
   global/storage/DesignGlobalStorage.cpp
   guide/storage/DesignGuideStorage.cpp
   netlist/storage/DesignNetlistStorage.cpp
+  netlist/storage/DesignBlockTermStorage.cpp
+  netlist/storage/DesignInstanceStorage.cpp
+  netlist/storage/DesignSpecialNetWildcard.cpp
   pin_access/storage/DesignPinAccessStorage.cpp
   routing/component/WireRouting.cpp
   routing/storage/DesignRoutingStorage.cpp
