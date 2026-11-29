@@ -102,8 +102,9 @@ void DesignGeometrySpatialIndex::rebuild() const
 DesignGeometrySpatialIndex::Entry DesignGeometrySpatialIndex::entryFor(ShapeId id) const
 {
   const auto& geometry = _design.geometryStorage();
-  const auto& metadata = geometry.registry().shape(id);
-  Entry entry{.id = id, .kind = metadata.kind, .layer = geometry.effectiveLayer(id).packed(),
+  const auto& metadata = geometry.metadata(id);
+  Entry entry{.id = id, .kind = metadata.kind,
+              .layer = metadata.layer ? metadata.layer.packed() : geometry.effectiveLayer(id).packed(),
               .net = {}, .wire = {}, .owner = metadata.owner};
   const auto entity = static_cast<DesignEntity>(metadata.owner.value);
   switch (metadata.owner.domain) {
@@ -175,13 +176,19 @@ void DesignGeometrySpatialIndex::rebuildImpl() const
   const auto view = geometry.registry().registry().view<const GeometryShape>();
   _entries.reserve(view.size());
 
-  // Design geometry entities are unique in the registry. Their owner relation
-  // provides the filter metadata directly; a routed Shape obtains its Net
-  // from the owning Wire.
+  // Registry ownership supplies the filter metadata for standalone shapes.
   for (const auto entity : view) {
     const auto id = ShapeId{entity};
     Entry entry = entryFor(id);
     _entries.push_back(std::move(entry));
+  }
+  const auto& routing = _design.routingStorage();
+  for (const auto wire : routing.wires()) {
+    const auto net = routing.wire(wire).net;
+    routing.forEachShape(wire, [&](ShapeHandle id, const DesignRouteShape& route, const DesignRouteShapeAttributes*) {
+      _entries.push_back({.id = id, .kind = routeShapeKind(route), .layer = route.layer.packed(),
+                          .net = net, .wire = wire, .owner = designWireOwner(wire)});
+    });
   }
 
   // Bulk packing avoids N incremental insert/rebalance operations on cold

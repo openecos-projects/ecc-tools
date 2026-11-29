@@ -85,45 +85,69 @@ class DesignRoutingStorage
   [[nodiscard]] const DesignNonDefaultRule& nonDefaultRule(DesignNonDefaultRuleId id) const;
   [[nodiscard]] std::vector<DesignNonDefaultRuleId> nonDefaultRules() const;
 
-  // Shape-first API. A Wire may be empty while being edited; it owns only IDs.
   [[nodiscard]] DesignWireId createWire(DesignWire wire);
-  [[nodiscard]] GeometryShapeId createShape(DesignWireId wire, DesignRouteShape shape,
-                                            std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  // Omitted attributes retain the current values; clearing value flags removes
-  // them. A geometry-only edit does not discard DEF width/mask metadata.
-  void updateShape(GeometryShapeId id, DesignRouteShape shape,
+  [[nodiscard]] ShapeHandle createShape(DesignWireId wire, DesignRouteShape shape,
+                                        std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
+  void updateShape(ShapeHandle id, DesignRouteShape shape,
                    std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  [[nodiscard]] bool destroyShape(GeometryShapeId id);
-  [[nodiscard]] bool contains(GeometryShapeId id) const;
-  // Live ID contract, like instanceTerm(): no repeated hot-path validation.
-  [[nodiscard]] const DesignRouteShape& shape(GeometryShapeId id) const
+  [[nodiscard]] bool destroyShape(ShapeHandle id);
+  [[nodiscard]] bool restoreShape(ShapeHandle id);
+  [[nodiscard]] bool contains(ShapeHandle id) const noexcept;
+  [[nodiscard]] DesignRouteShape shape(ShapeHandle id) const;
+  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(ShapeHandle id) const;
+  [[nodiscard]] static ShapeHandle shapeHandle(DesignWireId wire, uint32_t index) noexcept;
+  [[nodiscard]] static DesignWireId shapeWire(ShapeHandle id) noexcept;
+  [[nodiscard]] std::vector<GeometryShapeId> shapeIds(DesignWireId wire) const;
+  [[nodiscard]] Rect shapeBoundingBox(ShapeHandle id) const;
+  [[nodiscard]] std::string_view shieldNet(const DesignWire& wire) const noexcept
   {
-    return _geometry_registry.registry().get<const DesignRouteShape>(id.entity());
+    return _design_registry.symbols().view(wire.shield_net);
   }
-  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(GeometryShapeId id) const
-  {
-    return _geometry_registry.registry().try_get<const DesignRouteShapeAttributes>(id.entity());
-  }
-  [[nodiscard]] Rect shapeBoundingBox(GeometryShapeId id) const;
+  [[nodiscard]] std::string_view shieldNet(DesignWireId id) const { return shieldNet(wire(id)); }
+  // For already constructed wire buffers, append the validated primitive with
+  // no registry lookup or epoch update. createWire publishes the finished wire.
+  void appendShape(DesignWire& wire, DesignRouteShape shape,
+                   std::optional<DesignRouteShapeAttributes> attributes = std::nullopt) const;
+  void reorderShapes(DesignWireId wire, std::span<const GeometryShapeId> order);
   [[nodiscard]] Rect viaPlacementBounds(TechViaMasterId tech_via, DesignViaId design_via,
                                         Point origin, DesignOrientation orientation) const;
   // Expand one placed VIA shape into physical per-layer primitive bounds.
   // Returns false for non-VIA geometry or when a technology VIA's separate
   // canonical geometry registry was not bound by the owning DesignStore.
-  [[nodiscard]] bool forEachViaLayerBounds(GeometryShapeId id, const ViaLayerBoundsVisitor& visitor) const;
+  [[nodiscard]] bool forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor) const;
   // Technology geometry is owned by TechStore, not copied into DesignStore.
   // Rebinding invalidates derived Design geometry views once through the
   // common epoch; the caller retains lifetime ownership of the registry.
   void setTechnologyGeometryRegistry(const GeometryRegistry* tech_geometry_registry) noexcept;
-  // Derived BBox indexes use this revision to detect geometry edits. Shape IDs
-  // are entity handles and remain independent of any traversal order.
+  // Derived BBox indexes use this revision to detect geometry edits.
   [[nodiscard]] uint64_t geometryEpoch() const noexcept { return _design_registry.geometryEpoch(); }
   void markGeometryChanged() noexcept { _design_registry.markGeometryChanged(); }
   template <typename Function>
+  void forEachShapeId(DesignWireId id, Function&& function) const
+  {
+    const auto& wire = _registry.get<const DesignWire>(id.entity());
+    const auto* permutation = wire.cold && !wire.cold->permutation.empty() ? &wire.cold->permutation : nullptr;
+    for (uint32_t ordinal = 0; ordinal < wire.order.size(); ++ordinal) {
+      const auto index = permutation ? (*permutation)[ordinal] : ordinal;
+      if (!wire.deleted(index)) std::invoke(function, shapeHandle(id, index));
+    }
+  }
+
+  // Each decoded payload and its attributes are borrowed for the duration of
+  // the callback. Callbacks must not mutate wire storage.
+  template <typename Function>
   void forEachShape(DesignWireId id, Function&& function) const
   {
-    for (const auto shape_id : _registry.get<const DesignWire>(id.entity()).shapes) {
-      std::invoke(function, shape_id, shape(shape_id), shapeAttributes(shape_id));
+    const auto& wire = _registry.get<const DesignWire>(id.entity());
+    const auto* permutation = wire.cold && !wire.cold->permutation.empty() ? &wire.cold->permutation : nullptr;
+    uint32_t source = 0;
+    for (uint32_t ordinal = 0; ordinal < wire.order.size(); ++ordinal) {
+      const auto index = permutation ? (*permutation)[ordinal] : ordinal;
+      const auto flags = wire.primitiveFlags(index);
+      if (permutation || !(flags & CompactRouteFlag::kSameSource)) source = wire.sourcePath(index);
+      if (!(flags & CompactRouteFlag::kDeleted)) {
+        std::invoke(function, shapeHandle(id, index), wire.decode(id, index, source), wire.attributes(index));
+      }
     }
   }
 
@@ -192,6 +216,7 @@ class DesignRoutingStorage
   void validateVia(const DesignViaInput& via, DesignViaId ignored = {}) const;
   void validateVia(const DesignVia& via, DesignViaId id) const;
   void validateNonDefaultRule(const DesignNonDefaultRule& rule, DesignNonDefaultRuleId ignored = {}) const;
+  void normalizeVia(TechRoutingLayerId layer, DesignRouteVia& via) const;
   [[nodiscard]] TechRoutingLayerId viaExitLayer(TechRoutingLayerId layer, const DesignWireVia& via) const;
   void validateNetGeometry(DesignNetId net, const DesignNetGeometry& geometry) const;
   [[nodiscard]] bool viaNameInUse(std::string_view name, DesignViaId ignored = {}) const;

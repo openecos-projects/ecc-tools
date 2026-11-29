@@ -637,10 +637,10 @@ inline bool pointLess(Point lhs, Point rhs)
   return lhs.x < rhs.x || (lhs.x == rhs.x && lhs.y < rhs.y);
 }
 
-inline void appendWireSemantics(SemanticKey& key, const DesignWire& wire)
+inline void appendWireSemantics(SemanticKey& key, const DesignStore& design, const DesignWire& wire)
 {
   key.unsignedValue(static_cast<uint8_t>(wire.status));
-  key.text(wire.shield_net);
+  key.text(design.routingStorage().shieldNet(wire));
 }
 
 inline void appendWireShapeSemantics(SemanticKey& key, const DesignStore& design, const DesignWire& wire,
@@ -654,7 +654,7 @@ inline void appendWireShapeSemantics(SemanticKey& key, const DesignStore& design
   const auto style = attributes == nullptr ? 0 : attributes->style;
   const bool drop_mask = ignore_unrepresented_mask && width == 0 && mask == 1u;
   key.unsignedValue(static_cast<uint8_t>(wire.status));
-  key.text(wire.shield_net);
+  key.text(design.routingStorage().shieldNet(wire));
   key.text(layerName(design, shape.layer));
   key.unsignedValue(drop_mask ? shape.flags & ~DesignWirePathFlag::kHasMask : shape.flags);
   key.signedValue(width);
@@ -691,7 +691,7 @@ inline std::vector<std::string> wirePrimitiveKeys(const DesignStore& design, Des
                 } else if constexpr (std::is_same_v<Geometry, DesignRouteVia>) {
                   SemanticKey key;
                   key.text("via");
-                  appendWireSemantics(key, wire);
+                  appendWireSemantics(key, design, wire);
                   key.point(geometry.origin.position);
                   key.unsignedValue(geometry.origin.flags);
                   key.signedValue(geometry.origin.extension);

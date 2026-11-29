@@ -36,7 +36,7 @@ bool hasOccupancy(const std::array<uint64_t, 4>& occupancy)
   return std::any_of(occupancy.begin(), occupancy.end(), [](uint64_t word) { return word != 0u; });
 }
 
-TEST_F(DesignStorageTest, RouteShapeViewPointsAtNativePayload)
+TEST_F(DesignStorageTest, RouteShapeViewDecodesCompactPayload)
 {
   const auto net = design.netlistStorage().createNet(DesignNet{.name = "N1"});
   const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
@@ -47,20 +47,16 @@ TEST_F(DesignStorageTest, RouteShapeViewPointsAtNativePayload)
 
   const auto view = design.geometryStorage().shape(handle);
   ASSERT_TRUE(view.valid());
-  const auto* payload = std::get<const DesignRouteShape*>(view.payload);
+  const auto* payload = std::get_if<DesignRouteShape>(&view.payload);
   ASSERT_NE(payload, nullptr);
-  EXPECT_EQ(payload, &design.routingStorage().shape(handle));
-  const auto* before_bounds = design.geometryStorage().registry().tryBounds(handle);
-  EXPECT_EQ(before_bounds, nullptr);
+  EXPECT_EQ(payload->wire, wire);
+  EXPECT_EQ(std::get<DesignRouteSegment>(payload->geometry).end.position, (Point{30, 20}));
+  EXPECT_TRUE(handle.isCompactWire());
   EXPECT_EQ(design.geometryStorage().bounds(handle), (Rect{10, 20, 30, 20}));
-  const auto* cached_bounds = design.geometryStorage().registry().tryBounds(handle);
-  ASSERT_NE(cached_bounds, nullptr);
-  EXPECT_TRUE(cached_bounds->usable());
-  EXPECT_EQ(cached_bounds->space, BoundsSpace::kLocal);
-  EXPECT_EQ(cached_bounds->rect, (Rect{10, 20, 30, 20}));
+  EXPECT_FALSE(design.geometryStorage().registry().contains(handle));
 }
 
-TEST_F(DesignStorageTest, RouteEditKeepsTheIndependentGeometryEntity)
+TEST_F(DesignStorageTest, RouteEditKeepsTheCompactHandle)
 {
   const auto net = design.netlistStorage().createNet(DesignNet{.name = "N1"});
   const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
@@ -74,9 +70,9 @@ TEST_F(DesignStorageTest, RouteEditKeepsTheIndependentGeometryEntity)
   design.geometryStorage().updateRouteShape(old_handle, std::move(edited));
 
   EXPECT_TRUE(design.geometryStorage().contains(old_handle));
-  EXPECT_EQ(design.geometryStorage().registry().shape(old_handle).kind, GeometryShapeKind::kPatch);
+  EXPECT_EQ(design.geometryStorage().metadata(old_handle).kind, GeometryShapeKind::kPatch);
   EXPECT_EQ(design.geometryStorage().bounds(old_handle), (Rect{4, 4, 6, 6}));
-  EXPECT_TRUE(design.geometryStorage().registry().tryBounds(old_handle)->usable());
+  EXPECT_FALSE(design.geometryStorage().registry().contains(old_handle));
 }
 
 TEST_F(DesignStorageTest, StandaloneNetShapeKeepsIndependentEntityId)
@@ -253,7 +249,7 @@ TEST_F(DesignStorageTest, GeometryOverviewBuildsSparseLodTilesWithoutShapeCopies
   design.geometryStorage().moveShape(first, 2'000, 0);
   const auto edited = overview.tile({.level = 0, .x = 1, .y = 0});
   EXPECT_EQ(edited.shape_count, 1u);
-  EXPECT_EQ(overview.exactShapes(Rect{1'900, 0, 2'200, 200}), std::vector<GeometryShapeId>{first});
+  EXPECT_EQ(overview.exactShapes(Rect{1'900, 0, 2'200, 200}), std::vector<ShapeHandle>{first});
   EXPECT_TRUE(design.geometryStorage().contains(second));
 }
 
@@ -455,8 +451,8 @@ TEST_F(DesignStorageTest, SpatialTreePrunesBranchesAndFiltersNetAndWire)
   const auto other_net = design.netlistStorage().createNet(DesignNet{.name = "N2"});
   const auto wire = design.routingStorage().createWire(DesignWire{.net = net});
   const auto other_wire = design.routingStorage().createWire(DesignWire{.net = other_net});
-  std::vector<GeometryShapeId> expected;
-  std::vector<GeometryShapeId> expected_net;
+  std::vector<ShapeHandle> expected;
+  std::vector<ShapeHandle> expected_net;
   const Rect window{-25, -5, 25, 5};
   for (int index = 0; index < 40; ++index) {
     const int x = (index - 20) * 10;
@@ -470,7 +466,7 @@ TEST_F(DesignStorageTest, SpatialTreePrunesBranchesAndFiltersNetAndWire)
       if (owner == wire) expected_net.push_back(id);
     }
   }
-  const auto sorted = [](std::vector<GeometryShapeId> values) {
+  const auto sorted = [](std::vector<ShapeHandle> values) {
     std::sort(values.begin(), values.end(), [](auto lhs, auto rhs) { return lhs.packed() < rhs.packed(); });
     return values;
   };
@@ -498,11 +494,11 @@ TEST_F(DesignStorageTest, SpatialTreeFiltersLayerAndGeometryKindWithoutSecondInd
   filter.layer = routing_layer.packed();
   filter.kind_mask = uint32_t{1} << static_cast<uint8_t>(GeometryShapeKind::kSegment);
   const auto segments = design.geometryIndex().query(Rect{-10, -10, 30, 30}, filter);
-  EXPECT_EQ(segments, std::vector<GeometryShapeId>{segment});
+  EXPECT_EQ(segments, std::vector<ShapeHandle>{segment});
 
   filter.kind_mask = uint32_t{1} << static_cast<uint8_t>(GeometryShapeKind::kPatch);
   const auto patches = design.geometryIndex().query(Rect{-10, -10, 30, 30}, filter);
-  EXPECT_EQ(patches, std::vector<GeometryShapeId>{patch});
+  EXPECT_EQ(patches, std::vector<ShapeHandle>{patch});
 }
 
 TEST_F(DesignStorageTest, SpatialIndexTracksNetAndRuleWidthChanges)
@@ -521,7 +517,7 @@ TEST_F(DesignStorageTest, SpatialIndexTracksNetAndRuleWidthChanges)
   value.design_non_default_rule = rule;
   value.flags |= DesignNetFlag::kHasNonDefaultRule;
   design.netlistStorage().updateNet(net, std::move(value));
-  EXPECT_EQ(design.geometryIndex().query(near_line), std::vector<GeometryShapeId>{id});
+  EXPECT_EQ(design.geometryIndex().query(near_line), std::vector<ShapeHandle>{id});
 
   design.routingStorage().updateNonDefaultRule(
       rule, DesignNonDefaultRule{.name = "RULE", .layer_rules = {{.layer = layer, .width = 4}}});
@@ -641,7 +637,7 @@ TEST_F(DesignStorageTest, OwnerGeometryUsesSharedRegistryWithoutNetMisclassifica
   expect_owner(guide_shape, designGuideOwner(net));
   expect_owner(assignment_shape, designTrackAssignmentOwner(net));
 
-  const auto contains = [](const std::vector<GeometryShapeId>& values, GeometryShapeId id) {
+  const auto contains = [](const std::vector<ShapeHandle>& values, ShapeHandle id) {
     return std::find(values.begin(), values.end(), id) != values.end();
   };
   const Rect window{-30, -30, 130, 130};
@@ -668,9 +664,9 @@ TEST_F(DesignStorageTest, OwnerGeometryUsesSharedRegistryWithoutNetMisclassifica
   EXPECT_FALSE(contains(net_shapes, fill_shape));
   EXPECT_FALSE(contains(net_shapes, instance_shape));
   EXPECT_FALSE(contains(net_shapes, via_shape));
-  EXPECT_EQ(design.geometryIndex().query(wire, window), std::vector<GeometryShapeId>{net_shape});
-  EXPECT_EQ(design.geometryIndex().query(designRegionOwner(region), window), std::vector<GeometryShapeId>{region_shape});
-  EXPECT_EQ(design.geometryIndex().query(designViaOwner(via), window), std::vector<GeometryShapeId>{via_shape});
+  EXPECT_EQ(design.geometryIndex().query(wire, window), std::vector<ShapeHandle>{net_shape});
+  EXPECT_EQ(design.geometryIndex().query(designRegionOwner(region), window), std::vector<ShapeHandle>{region_shape});
+  EXPECT_EQ(design.geometryIndex().query(designViaOwner(via), window), std::vector<ShapeHandle>{via_shape});
 
   design.guideStorage().clearGuides(net);
   design.guideStorage().clearTrackAssignments(net);

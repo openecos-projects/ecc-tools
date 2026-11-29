@@ -324,10 +324,6 @@ MemoryBreakdown memoryBreakdown(const DesignStore& design, uint64_t allocator_in
   addComponentStorage<DesignRouteGuide>(geometry_registry, result);
   addComponentStorage<DesignTrackAssignmentShape>(geometry_registry, result);
 
-  for (const auto entity : registry.view<const DesignWire>()) {
-    const auto& wire = registry.get<const DesignWire>(entity);
-    result.dynamic_string_capacity_estimate_bytes += dynamicStringCapacityBytes(wire.shield_net);
-  }
 
   const auto routing_vectors = design.routingStorage().routingStatistics();
   result.route_shape_count = routing_vectors.shapes.count;

@@ -54,7 +54,7 @@ class RoutingRouteServiceTest : public testing::Test
   {
     auto& routing = design.routingStorage();
     const auto wire = routing.createWire(
-        DesignWire{.net = target, .status = status, .shield_net = std::move(shield_net)});
+        DesignWire{.net = target, .status = status, .shield_net = design.designRegistry().symbols().intern(shield_net)});
     try {
       for (std::size_t path_index = 0; path_index < paths.size(); ++path_index) {
         auto& path = paths[path_index];
@@ -224,7 +224,7 @@ TEST_F(RoutingRouteServiceTest, ReplacesOnlyRoutedWiresAndCanonicalizesMixedShap
   EXPECT_FALSE(design.routingStorage().contains(old_routed));
   EXPECT_TRUE(design.routingStorage().contains(fixed));
   EXPECT_EQ(design.routingStorage().wire(fixed).status, DesignWireStatus::kFixed);
-  EXPECT_EQ(design.routingStorage().wire(replacement).shapes.size(), replacement_shapes.size());
+  EXPECT_EQ(design.routingStorage().shapeIds(replacement).size(), replacement_shapes.size());
 
   const auto snapshot = service.snapshot(net);
   ASSERT_EQ(snapshot.wires.size(), 2u);
@@ -265,8 +265,8 @@ TEST_F(RoutingRouteServiceTest, RejectsLateInvalidReplacementWithoutLeakingStage
                               {DesignWirePath{.layer = m1,
                                               .points = {DesignWirePoint{.position = {0, 0}},
                                                          DesignWirePoint{.position = {10, 0}}}}});
-  const auto routed_shapes = routing.wire(routed).shapes;
-  const auto fixed_shapes = routing.wire(fixed).shapes;
+  const auto routed_shapes = routing.shapeIds(routed);
+  const auto fixed_shapes = routing.shapeIds(fixed);
   ASSERT_EQ(routed_shapes.size(), 1u);
   const auto& routed_shape_before = routing.shape(routed_shapes.front());
   const auto routed_before = std::get<DesignRouteSegment>(routed_shape_before.geometry);
@@ -296,9 +296,9 @@ TEST_F(RoutingRouteServiceTest, RejectsLateInvalidReplacementWithoutLeakingStage
   EXPECT_TRUE(routing.contains(fixed));
   EXPECT_EQ(routing.wire(routed).net, net);
   EXPECT_EQ(routing.wire(routed).status, DesignWireStatus::kRouted);
-  EXPECT_EQ(routing.wire(routed).shapes, routed_shapes);
+  EXPECT_EQ(routing.shapeIds(routed), routed_shapes);
   EXPECT_EQ(routing.wire(fixed).status, DesignWireStatus::kFixed);
-  EXPECT_EQ(routing.wire(fixed).shapes, fixed_shapes);
+  EXPECT_EQ(routing.shapeIds(fixed), fixed_shapes);
   EXPECT_EQ(routing.shape(routed_shapes.front()).layer, routed_layer_before);
   EXPECT_EQ(routing.shape(routed_shapes.front()).source_path, routed_source_path_before);
   EXPECT_EQ(std::get<DesignRouteSegment>(routing.shape(routed_shapes.front()).geometry).begin.position, routed_before.begin.position);
@@ -323,14 +323,14 @@ TEST_F(RoutingRouteServiceTest, SuccessfulReplacementAdvancesDefSourcePathForLat
   const auto replacement_wire = service.replaceRouted(net, std::span<const RouteShape>{replacement});
   auto& routing = design.routingStorage();
   EXPECT_FALSE(routing.contains(old_wire));
-  ASSERT_EQ(routing.wire(replacement_wire).shapes.size(), replacement.size());
+  ASSERT_EQ(routing.shapeIds(replacement_wire).size(), replacement.size());
 
   const auto appended = routing.createShape(
       replacement_wire,
       DesignRouteShape{.layer = m1,
                        .geometry = DesignRouteSegment{.begin = {.position = {40, 0}}, .end = {.position = {60, 0}}}});
 
-  const auto& shapes = routing.wire(replacement_wire).shapes;
+  const auto& shapes = routing.shapeIds(replacement_wire);
   ASSERT_EQ(shapes.size(), replacement.size() + 1u);
   EXPECT_EQ(routing.shape(shapes[0]).source_path, 0u);
   EXPECT_EQ(routing.shape(shapes[1]).source_path, 1u);
@@ -364,7 +364,7 @@ TEST_F(RoutingRouteServiceTest, PreservesShieldWireMetadataAndLeavesItUntouched)
   EXPECT_FALSE(service.replaceRouted(net, std::span<const RouteShape>{empty}));
   EXPECT_TRUE(design.routingStorage().contains(shield));
   EXPECT_FALSE(design.routingStorage().contains(routed));
-  EXPECT_EQ(design.routingStorage().wire(shield).shield_net, "VSS");
+  EXPECT_EQ(design.routingStorage().shieldNet(shield), "VSS");
 }
 
 TEST_F(RoutingRouteServiceTest, ReplacesRoutedWiresWithDirectShapeInput)

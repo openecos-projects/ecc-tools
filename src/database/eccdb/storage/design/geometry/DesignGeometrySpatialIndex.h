@@ -63,7 +63,7 @@ struct GeometryQueryFilter
 // and recomputing its bounds.
 struct GeometrySpatialRecord
 {
-  GeometryShapeId id;
+  ShapeHandle id;
   Rect bounds{};
   GeometryShapeKind kind = GeometryShapeKind::kInvalid;
   uint64_t layer = GeometryQueryFilter::kUnspecified;
@@ -78,7 +78,7 @@ struct GeometrySpatialRecord
 class DesignGeometrySpatialIndex
 {
  public:
-  using ShapeId = GeometryShapeId;
+  using ShapeId = ShapeHandle;
   using ShapePredicate = std::function<bool(ShapeId)>;
 
   explicit DesignGeometrySpatialIndex(const DesignStore& design) noexcept : _design(design) {}

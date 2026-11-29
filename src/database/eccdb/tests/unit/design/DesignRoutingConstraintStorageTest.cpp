@@ -52,7 +52,7 @@ TEST_F(DesignStorageTest, StoresWireShapesAndStandaloneNetGeometry)
                                                     .rectangle = {118, -2, 122, 2}}},
       DesignRouteShapeAttributes{.width = 20});
 
-  ASSERT_EQ(routing.wire(wire).shapes, (std::vector<DesignRouteShapeId>{segment, via, patch}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, via, patch}));
   EXPECT_EQ(routing.shape(segment).source_path, 0u);
   EXPECT_EQ(routing.shape(patch).source_path, 1u);
   // SPECIALNETS points default to zero extension along the segment.

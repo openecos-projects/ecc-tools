@@ -9,8 +9,8 @@
 
 namespace eccdb {
 
-// Parser/export adapter value, never a database component. Canonical geometry
-// consists of independent DesignRouteShape entities, not a path program.
+// Temporary path value used by parsers and exporters. The wire stores its
+// primitives in typed buffers.
 struct DesignWirePath
 {
   TechRoutingLayerId layer;

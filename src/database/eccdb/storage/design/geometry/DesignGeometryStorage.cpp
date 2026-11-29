@@ -96,57 +96,76 @@ Rect DesignGeometryStorage::viaBounds(const DesignGeometryNetVia& via) const
   return result;
 }
 
-DesignGeometryShapeView DesignGeometryStorage::shape(GeometryShapeId id) const
+GeometryOwner DesignGeometryStorage::owner(ShapeHandle id) const noexcept
 {
-  if (!registry().contains(id)) throw std::out_of_range("invalid geometry entity");
-  const auto& metadata = registry().shape(id);
-  switch (metadata.kind) {
+  if (!contains(id)) return {};
+  if (id.isCompactWire()) return designWireOwner(DesignRoutingStorage::shapeWire(id));
+  return registry().shape(id).owner;
+}
+
+GeometryShape DesignGeometryStorage::metadata(ShapeHandle id) const
+{
+  if (!id.isCompactWire()) return registry().shape(id);
+  const auto route = _routing.shape(id);
+  return {.owner = designWireOwner(route.wire), .kind = routeShapeKind(route),
+          .layer = route.layer, .flags = route.flags, .source_path = route.source_path};
+}
+
+DesignGeometryShapeView DesignGeometryStorage::shape(ShapeHandle id) const
+{
+  if (!contains(id)) throw std::out_of_range("invalid geometry shape");
+  if (id.isCompactWire()) {
+    auto route = _routing.shape(id);
+    const GeometryShape info{.owner = designWireOwner(route.wire), .kind = routeShapeKind(route),
+                             .layer = route.layer, .flags = route.flags, .source_path = route.source_path};
+    return {.handle = id, .metadata = info, .payload = std::move(route)};
+  }
+  const auto info = metadata(id);
+  switch (info.kind) {
     case GeometryShapeKind::kSegment:
     case GeometryShapeKind::kVia:
     case GeometryShapeKind::kPatch:
     case GeometryShapeKind::kPoint:
-      if (const auto* value = registry().tryGet<const DesignRouteShape>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
       break;
     case GeometryShapeKind::kRectangle:
       if (const auto* value = registry().tryGet<const DesignGeometryRectangle>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       if (const auto* value = registry().tryGet<const GeometryRectangle>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       if (const auto* value = registry().tryGet<const DesignPinRectangle>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       if (const auto* value = registry().tryGet<const DesignViaRectangle>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       break;
     case GeometryShapeKind::kPolygon:
       if (const auto* value = registry().tryGet<const DesignGeometryPolygon>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       if (const auto* value = registry().tryGet<const GeometryPolygon>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       if (const auto* value = registry().tryGet<const DesignPinPolygon>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       if (const auto* value = registry().tryGet<const DesignViaPolygon>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       break;
     case GeometryShapeKind::kNetVia:
       if (const auto* value = registry().tryGet<const DesignGeometryNetVia>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       break;
     case GeometryShapeKind::kPinVia:
       if (const auto* value = registry().tryGet<const DesignPinVia>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       break;
     case GeometryShapeKind::kBoundary:
       if (const auto* value = registry().tryGet<const GeometryBoundary>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       break;
     case GeometryShapeKind::kGuide:
       if (const auto* value = registry().tryGet<const DesignRouteGuide>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       break;
     case GeometryShapeKind::kTrackAssignment:
       if (const auto* value = registry().tryGet<const DesignTrackAssignmentShape>(id))
-        return {.handle = id, .metadata = &metadata, .payload = value};
+        return {.handle = id, .metadata = info, .payload = value};
       break;
     case GeometryShapeKind::kInvalid:
     case GeometryShapeKind::kLibraryVia:
@@ -155,9 +174,9 @@ DesignGeometryShapeView DesignGeometryStorage::shape(GeometryShapeId id) const
   throw std::out_of_range("geometry entity has no typed payload");
 }
 
-TechLayerId DesignGeometryStorage::effectiveLayer(GeometryShapeId id) const
+TechLayerId DesignGeometryStorage::effectiveLayer(ShapeHandle id) const
 {
-  const auto& metadata = registry().shape(id);
+  const auto metadata = this->metadata(id);
   if (metadata.layer) return TechLayerId{metadata.layer.entity()};
   const auto result = std::visit([](auto pointer) -> TechLayerId {
     if constexpr (requires { pointer->layer; }) return TechLayerId{pointer->layer.entity()};
@@ -173,7 +192,7 @@ TechLayerId DesignGeometryStorage::effectiveLayer(GeometryShapeId id) const
   return {};
 }
 
-Rect DesignGeometryStorage::bounds(GeometryShapeId id) const
+Rect DesignGeometryStorage::bounds(ShapeHandle id) const
 {
   const auto box = localBounds(id);
   const auto relation = owner(id);
@@ -184,7 +203,7 @@ Rect DesignGeometryStorage::bounds(GeometryShapeId id) const
   return box;
 }
 
-Rect DesignGeometryStorage::boundsUncached(GeometryShapeId id) const
+Rect DesignGeometryStorage::boundsUncached(ShapeHandle id) const
 {
   const auto box = computeLocalBounds(id);
   const auto relation = owner(id);
@@ -195,13 +214,14 @@ Rect DesignGeometryStorage::boundsUncached(GeometryShapeId id) const
   return box;
 }
 
-bool DesignGeometryStorage::forEachViaLayerBounds(GeometryShapeId id, const ViaLayerBoundsVisitor& visitor) const
+bool DesignGeometryStorage::forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor) const
 {
   return _routing.forEachViaLayerBounds(id, visitor);
 }
 
-Rect DesignGeometryStorage::localBounds(GeometryShapeId id) const
+Rect DesignGeometryStorage::localBounds(ShapeHandle id) const
 {
+  if (id.isCompactWire()) return _routing.shapeBoundingBox(id);
   if (!registry().contains(id)) throw std::out_of_range("invalid geometry entity");
   auto& cached = registry().ensureBounds(id);
   const auto epoch = geometryEpoch();
@@ -213,15 +233,16 @@ Rect DesignGeometryStorage::localBounds(GeometryShapeId id) const
   return result;
 }
 
-Rect DesignGeometryStorage::computeLocalBounds(GeometryShapeId id) const
+Rect DesignGeometryStorage::computeLocalBounds(ShapeHandle id) const
 {
+  if (id.isCompactWire()) return _routing.shapeBoundingBox(id);
   if (!registry().contains(id)) throw std::out_of_range("invalid geometry entity");
   const auto view = shape(id);
   const auto result = std::visit([&](auto pointer) -> Rect {
     using Payload = std::remove_cvref_t<decltype(pointer)>;
     if constexpr (std::is_same_v<Payload, std::monostate>) {
       throw std::out_of_range("empty geometry shape view");
-    } else if constexpr (std::is_same_v<Payload, const DesignRouteShape*>) {
+    } else if constexpr (std::is_same_v<Payload, DesignRouteShape>) {
       return _routing.shapeBoundingBox(id);
     } else if constexpr (requires { pointer->rectangle; }) {
       return pointer->rectangle;
@@ -238,9 +259,9 @@ Rect DesignGeometryStorage::computeLocalBounds(GeometryShapeId id) const
   return result;
 }
 
-std::span<const GeometryShapeId> DesignGeometryStorage::wireShapeIds(DesignWireId wire) const
+std::vector<GeometryShapeId> DesignGeometryStorage::wireShapeIds(DesignWireId wire) const
 {
-  return _routing.wire(wire).shapes;
+  return _routing.shapeIds(wire);
 }
 
 std::span<const GeometryShapeId> DesignGeometryStorage::netShapeIds(DesignNetId net) const
@@ -325,15 +346,15 @@ GeometryShapeId DesignGeometryStorage::appendNetShape(DesignNetId net, DesignNet
   return createNetPayload(net, std::move(value));
 }
 
-void DesignGeometryStorage::moveShape(GeometryShapeId id, int32_t dx, int32_t dy)
+void DesignGeometryStorage::moveShape(ShapeHandle id, int32_t dx, int32_t dy)
 {
-  if (!registry().contains(id)) throw std::out_of_range("invalid geometry entity");
-  const auto metadata = registry().shape(id);
+  if (!contains(id)) throw std::out_of_range("invalid geometry shape");
+  const auto metadata = this->metadata(id);
   if (metadata.owner.domain == GeometryOwnerDomain::kNone) throw std::invalid_argument("geometry has no owner");
 
   if (metadata.owner.domain == GeometryOwnerDomain::kDesignWire) {
-    auto value = registry().get<const DesignRouteShape>(id);
-    const auto* current_attributes = registry().tryGet<const DesignRouteShapeAttributes>(id);
+    auto value = _routing.shape(id);
+    const auto* current_attributes = _routing.shapeAttributes(id);
     const auto attributes = current_attributes == nullptr
                                 ? std::optional<DesignRouteShapeAttributes>{}
                                 : std::optional<DesignRouteShapeAttributes>{*current_attributes};
@@ -375,7 +396,7 @@ void DesignGeometryStorage::moveShape(GeometryShapeId id, int32_t dx, int32_t dy
     std::visit([&](auto pointer) {
       using Pointer = std::remove_cvref_t<decltype(pointer)>;
       if constexpr (std::is_same_v<Pointer, std::monostate>
-                    || std::is_same_v<Pointer, const DesignRouteShape*>
+                    || std::is_same_v<Pointer, DesignRouteShape>
                     || std::is_same_v<Pointer, const DesignGeometryNetVia*>) {
         throw std::invalid_argument("geometry has no movable payload");
       } else {
@@ -458,22 +479,7 @@ void DesignGeometryStorage::moveShape(GeometryShapeId id, int32_t dx, int32_t dy
 
 void DesignGeometryStorage::reorderWireShapes(DesignWireId wire, std::span<const GeometryShapeId> order)
 {
-  auto& owner = _routing.wire(wire);
-  if (order.size() != owner.shapes.size()) throw std::invalid_argument("wire shape order has a different size");
-  entt::dense_map<GeometryEntity, bool> seen;
-  seen.reserve(order.size());
-  const auto expected_owner = designWireOwner(wire);
-  for (const auto id : order) {
-    if (!registry().contains(id) || registry().shape(id).owner.domain != expected_owner.domain
-        || registry().shape(id).owner.value != expected_owner.value || !seen.emplace(id.entity(), true).second) {
-      throw std::invalid_argument("wire shape order contains an invalid or duplicate entity");
-    }
-  }
-  for (const auto id : owner.shapes) {
-    if (!seen.contains(id.entity())) throw std::invalid_argument("wire shape order omits an owned entity");
-  }
-  owner.shapes.assign(order.begin(), order.end());
-  _routing.markGeometryChanged();
+  _routing.reorderShapes(wire, order);
 }
 
 void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetRectangle value)
@@ -517,15 +523,15 @@ void DesignGeometryStorage::replaceNetShape(GeometryShapeId id, DesignNetVia val
   _routing.markGeometryChanged();
 }
 
-bool DesignGeometryStorage::destroy(GeometryShapeId id)
+bool DesignGeometryStorage::destroy(ShapeHandle id)
 {
+  if (id.isCompactWire()) return _routing.destroyShape(id);
   if (!registry().contains(id)) return false;
   const auto owner = registry().shape(id).owner;
-  if (owner.domain == GeometryOwnerDomain::kDesignWire) return _routing.destroyShape(id);
   if (owner.domain == GeometryOwnerDomain::kDesignNet) {
     const auto net = DesignNetId{static_cast<DesignEntity>(owner.value)};
     if (auto* relation = _routing.netGeometry(net); relation != nullptr) {
-      std::erase(relation->shapes, id);
+      std::erase(relation->shapes, static_cast<GeometryShapeId>(id));
       if (relation->shapes.empty()) {
         static_cast<void>(_routing.pruneEmptyNetGeometry(net));
         return registry().destroy(id);
@@ -534,7 +540,7 @@ bool DesignGeometryStorage::destroy(GeometryShapeId id)
   } else {
     auto& objects = _routing.designRegistry().registry();
     const auto entity = static_cast<DesignEntity>(owner.value);
-    const auto erase = [id](auto& ids) { std::erase(ids, id); };
+    const auto erase = [id](auto& ids) { std::erase(ids, static_cast<GeometryShapeId>(id)); };
     switch (owner.domain) {
       case GeometryOwnerDomain::kDesignBlockPin: {
         auto& pin = objects.get<DesignBlockPin>(entity);
@@ -631,7 +637,7 @@ std::vector<GeometryShapeId> DesignGeometryStorage::shapes(GeometryOwner relatio
   std::vector<GeometryShapeId> result;
   const auto append = [&](const auto& ids) { result.insert(result.end(), ids.begin(), ids.end()); };
   switch (relation.domain) {
-    case GeometryOwnerDomain::kDesignWire: append(objects.get<const DesignWire>(entity).shapes); break;
+    case GeometryOwnerDomain::kDesignWire: return _routing.shapeIds(DesignWireId{entity});
     case GeometryOwnerDomain::kDesignNet: append(objects.get<const DesignNetGeometry>(entity).shapes); break;
     case GeometryOwnerDomain::kDesignBlockPin: {
       const auto& pin = objects.get<const DesignBlockPin>(entity);
@@ -666,8 +672,7 @@ void DesignGeometryStorage::validateRestoredState() const
   // exact query actually needs them.
   entt::dense_set<GeometryEntity> claimed;
   const auto payloadCount = [&geometry_registry](GeometryEntity entity) {
-    return static_cast<unsigned>(geometry_registry.all_of<DesignRouteShape>(entity))
-           + static_cast<unsigned>(geometry_registry.all_of<DesignGeometryRectangle>(entity))
+    return static_cast<unsigned>(geometry_registry.all_of<DesignGeometryRectangle>(entity))
            + static_cast<unsigned>(geometry_registry.all_of<DesignGeometryPolygon>(entity))
            + static_cast<unsigned>(geometry_registry.all_of<DesignGeometryNetVia>(entity))
            + static_cast<unsigned>(geometry_registry.all_of<GeometryRectangle>(entity))
@@ -700,10 +705,6 @@ void DesignGeometryStorage::validateRestoredState() const
       validate(view.template get<const Component>(entity), relation);
     }
   };
-  const auto isRouteShape = [this](GeometryShapeId id, const GeometryShape& metadata) {
-    const auto* payload = registry().tryGet<const DesignRouteShape>(id);
-    return payload != nullptr && metadata.kind == routeShapeKind(*payload);
-  };
   const auto isNetShape = [this](GeometryShapeId id, const GeometryShape& metadata) {
     switch (metadata.kind) {
       case GeometryShapeKind::kRectangle: return registry().has<DesignGeometryRectangle>(id);
@@ -718,9 +719,6 @@ void DesignGeometryStorage::validateRestoredState() const
     });
   };
 
-  owners.template operator()<DesignWire>(GeometryOwnerDomain::kDesignWire, [&](const auto& value, GeometryOwner relation) {
-    claim(relation, value.shapes, isRouteShape);
-  });
   owners.template operator()<DesignNetGeometry>(GeometryOwnerDomain::kDesignNet, [&](const auto& value, GeometryOwner relation) {
     claim(relation, value.shapes, isNetShape);
   });
@@ -778,7 +776,6 @@ void DesignGeometryStorage::validateRestoredState() const
       }
     }
   };
-  validatePayloadMetadata.template operator()<DesignRouteShape>();
   validatePayloadMetadata.template operator()<DesignGeometryRectangle>();
   validatePayloadMetadata.template operator()<DesignGeometryPolygon>();
   validatePayloadMetadata.template operator()<DesignGeometryNetVia>();
@@ -798,8 +795,7 @@ std::vector<GeometryShapeId> DesignGeometryStorage::shapes(DesignNetId net) cons
 {
   std::vector<GeometryShapeId> result;
   for (const auto wire : _routing.wireIds(net)) {
-    const auto& ids = _routing.wire(wire).shapes;
-    result.insert(result.end(), ids.begin(), ids.end());
+    _routing.forEachShapeId(wire, [&](ShapeHandle id) { result.push_back(id); });
   }
   if (const auto* geometry = _routing.netGeometry(net); geometry != nullptr)
     result.insert(result.end(), geometry->shapes.begin(), geometry->shapes.end());

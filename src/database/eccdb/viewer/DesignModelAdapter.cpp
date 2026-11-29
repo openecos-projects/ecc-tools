@@ -416,27 +416,44 @@ template <typename IdRange>
 
 [[nodiscard]] ModelEntity modelWire(const ModelContext& context, DesignWireId id, bool with_relations)
 {
-  const auto& wire = context.design.routingStorage().wire(id);
+  const auto& routing = context.design.routingStorage();
+  const auto& wire = routing.wire(id);
+  const auto ids = routing.shapeIds(id);
   ModelEntity result{
       .object = ref(kWire, packed(id)),
       .parent = ref(kNet, packed(wire.net)),
       .net = ref(kNet, packed(wire.net)),
-      .bounds = boundsForShapes(context, wire.shapes),
+      .bounds = boundsForShapes(context, ids),
       .status = static_cast<uint8_t>(wire.status),
   };
   if (with_relations) {
-    result.relations.reserve(wire.shapes.size() + 1u);
+    result.relations.reserve(ids.size() + 1u);
     result.relations.push_back(*result.net);
-    for (const auto shape : wire.shapes) result.relations.push_back(ref(kShape, packed(shape)));
+    for (const auto shape : ids) result.relations.push_back(ref(kShape, packed(shape)));
   }
   return result;
+}
+
+template <typename Emit>
+void appendRoutePage(const DesignRoutingStorage& routing, uint64_t offset, std::size_t limit, Emit emit)
+{
+  for (const auto wire : routing.wires()) {
+    routing.forEachShapeId(wire, [&](ShapeHandle id) {
+      if (offset != 0) --offset;
+      else if (limit != 0) {
+        emit(id);
+        --limit;
+      }
+    });
+    if (limit == 0) return;
+  }
 }
 
 [[nodiscard]] ModelEntity modelShape(const ModelContext& context, GeometryShapeId id, bool with_relations)
 {
   const auto& geometry = context.design.geometryStorage();
   const auto view = geometry.shape(id);
-  const auto& metadata = *view.metadata;
+  const auto& metadata = view.metadata;
   ModelEntity result{
       .object = ref(kShape, packed(id)),
       .parent = ownerRef(metadata.owner),
@@ -709,8 +726,18 @@ ModelEntityPage DesignModelAdapter::list(std::string_view kind, uint64_t offset,
                                                        [&context](GeometryShapeId id) { return modelShape(*context, id, false); });
     }
     const auto view = geometry.registry().registry().view<const GeometryShape>();
-    return pageFrom<decltype(view), GeometryShapeId>(view, offset, limit,
-                                                      [&context](GeometryShapeId id) { return modelShape(*context, id, false); });
+    auto page = pageFrom<decltype(view), GeometryShapeId>(
+        view, offset, limit, [&context](GeometryShapeId id) { return modelShape(*context, id, false); });
+    if (!page.has_more) {
+      const auto maximum = pageSize(limit);
+      appendRoutePage(routing, offset > view.size() ? offset - view.size() : 0, maximum - page.records.size() + 1,
+                      [&](ShapeHandle id) {
+        if (page.records.size() == maximum) page.has_more = true;
+        else page.records.push_back(modelShape(*context, id, false));
+      });
+      page.next_offset = offset + page.records.size();
+    }
+    return page;
   }
   return {};
 }
@@ -834,7 +861,10 @@ std::vector<ModelObjectRef> DesignModelAdapter::listIds(std::string_view kind, u
       return idPageFrom<decltype(ids), GeometryShapeId>(ids, kind, offset, limit);
     }
     const auto view = geometry.registry().registry().view<const GeometryShape>();
-    return idPageFrom<decltype(view), GeometryShapeId>(view, kind, offset, limit);
+    auto page = idPageFrom<decltype(view), GeometryShapeId>(view, kind, offset, limit);
+    appendRoutePage(routing, offset > view.size() ? offset - view.size() : 0, pageSize(limit) - page.size(),
+                    [&](ShapeHandle id) { page.push_back(ref(kShape, packed(id))); });
+    return page;
   }
   return {};
 }

@@ -40,7 +40,7 @@ TEST_F(DesignStorageTest, ShapeCrudKeepsIdsBoundingBoxesAndWireOwnership)
                        .geometry = DesignRoutePoint{.point = {.position = {60, 70}, .flags = DesignWirePointFlag::kVirtual}}},
       DesignRouteShapeAttributes{.width = 20});
 
-  ASSERT_EQ(routing.wire(wire).shapes, (std::vector<DesignRouteShapeId>{segment, patch, point}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, patch, point}));
   ASSERT_TRUE(routing.contains(segment));
   ASSERT_TRUE(routing.contains(patch));
   ASSERT_NE(routing.shapeAttributes(segment), nullptr);
@@ -63,11 +63,11 @@ TEST_F(DesignStorageTest, ShapeCrudKeepsIdsBoundingBoxesAndWireOwnership)
   EXPECT_EQ(routing.shapeBoundingBox(patch), (Rect{35, 45, 55, 65}));
   EXPECT_TRUE(routing.contains(patch));
   EXPECT_TRUE(routing.contains(point));
-  ASSERT_EQ(routing.wire(wire).shapes, (std::vector<DesignRouteShapeId>{segment, patch, point}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, patch, point}));
 
   EXPECT_TRUE(routing.destroyShape(patch));
   EXPECT_FALSE(routing.contains(patch));
-  ASSERT_EQ(routing.wire(wire).shapes, (std::vector<DesignRouteShapeId>{segment, point}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, point}));
 
   EXPECT_TRUE(routing.destroyWire(wire));
   EXPECT_FALSE(routing.contains(wire));
@@ -166,7 +166,7 @@ TEST_F(DesignStorageTest, ShapesKeepLayerTransitionsAndDetectDisconnectedEdit)
                        .source_path = 0,
                        .geometry = DesignRouteSegment{.begin = {.position = {100, 0}}, .end = {.position = {100, 100}}}});
 
-  ASSERT_EQ(routing.wire(wire).shapes.size(), 3u);
+  ASSERT_EQ(routing.shapeIds(wire).size(), 3u);
   EXPECT_EQ(routing.shape(first_segment).source_path, 0u);
   EXPECT_EQ(routing.shape(via).source_path, 0u);
   EXPECT_EQ(routing.shape(second_segment).source_path, 0u);
@@ -177,7 +177,7 @@ TEST_F(DesignStorageTest, ShapesKeepLayerTransitionsAndDetectDisconnectedEdit)
   std::get<DesignRouteSegment>(disconnected.geometry).begin.position = {200, 0};
   routing.updateShape(second_segment, std::move(disconnected));
 
-  EXPECT_EQ(routing.wire(wire).shapes.size(), 3u);
+  EXPECT_EQ(routing.shapeIds(wire).size(), 3u);
   EXPECT_EQ(std::get<DesignRouteSegment>(routing.shape(second_segment).geometry).begin.position, (Point{200, 0}));
   EXPECT_EQ(routing.shape(second_segment).layer, m2);
   EXPECT_NE(std::get<DesignRouteSegment>(routing.shape(first_segment).geometry).end.position,

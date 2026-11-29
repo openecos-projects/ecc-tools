@@ -1193,7 +1193,7 @@ std::vector<RoutedPrimitiveLocation> routedPrimitiveLocations(const DesignStore&
                 } else if constexpr (std::is_same_v<Geometry, DesignRouteVia>) {
                   primitive = "via";
                   key.text("via");
-                  test::detail::appendWireSemantics(key, wire);
+                  test::detail::appendWireSemantics(key, design, wire);
                   key.point(geometry.origin.position);
                   key.unsignedValue(geometry.origin.flags);
                   key.signedValue(geometry.origin.extension);

@@ -39,7 +39,7 @@ GeometryMutation captureGeometryMutation(DesignStore& design, GeometryShapeId sh
   auto& geometry = design.geometryStorage();
   if (!geometry.contains(shape)) throw std::out_of_range("invalid geometry entity");
 
-  const auto& metadata = geometry.registry().shape(shape);
+  const auto& metadata = geometry.metadata(shape);
   GeometryMutation result{
       .shape = shape,
       .owner = metadata.owner,

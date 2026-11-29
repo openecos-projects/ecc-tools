@@ -146,7 +146,7 @@ class IfpNativeAdapterTest : public testing::Test
     const eccdb::RoutingService routing{context};
     std::vector<PlacedVia> result;
     for (const auto wire_id : design.routingStorage().wires(vdd)) {
-      for (const auto shape_id : routing.wire(wire_id).shapes) {
+      for (const auto shape_id : design.routingStorage().shapeIds(wire_id)) {
         const auto& shape = routing.shape(shape_id);
         if (const auto* via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry)) {
           result.push_back({shape.layer, *via});
@@ -1153,14 +1153,14 @@ TEST_F(IfpNativeAdapterTest, GeneratedPowerStripesCoverViaEnclosuresInBothDirect
   for (const auto& test_case : cases) {
     bool found_stripe = false;
     eccdb::Rect stripe_bounds;
-    const eccdb::DesignRouteVia* output_via = nullptr;
+    std::optional<eccdb::DesignRouteVia> output_via;
     for (const auto wire : design.routingStorage().wires(vdd)) {
       design.routingStorage().forEachShape(
           wire, [&](eccdb::GeometryShapeId, const eccdb::DesignRouteShape& shape,
                     const eccdb::DesignRouteShapeAttributes* attributes) {
             if (const auto* via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry)) {
               if (via->origin.position == test_case.via_origin) {
-                output_via = via;
+                output_via = *via;
               }
               return;
             }
@@ -1192,7 +1192,7 @@ TEST_F(IfpNativeAdapterTest, GeneratedPowerStripesCoverViaEnclosuresInBothDirect
           });
     }
     ASSERT_TRUE(found_stripe);
-    ASSERT_NE(output_via, nullptr);
+    ASSERT_TRUE(output_via.has_value());
     ASSERT_TRUE(output_via->via.design_via);
 
     std::vector<eccdb::Rect> via_enclosures;

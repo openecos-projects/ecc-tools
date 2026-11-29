@@ -260,7 +260,7 @@ struct PrimitiveAttributes
 [[nodiscard]] GeometryShapeRef headerFor(const DesignStore& design, GeometryShapeId id)
 {
   const auto& geometry = design.geometryStorage();
-  const auto& metadata = geometry.registry().shape(id);
+  const auto& metadata = geometry.metadata(id);
   const auto layer = geometry.effectiveLayer(id);
   GeometryShapeRef result{.id = id.packed(),
                           .kind = static_cast<uint8_t>(metadata.kind),
@@ -316,12 +316,13 @@ class PayloadBuilder
       throw std::out_of_range("geometry payload references a missing shape");
     }
     const auto& registry = geometry.registry();
-    const auto& metadata = registry.shape(id);
+    const auto metadata = geometry.metadata(id);
     const auto header_index = checkedIndex(_batch.headers.size(), "header index");
     _batch.headers.push_back(headerFor(_design, id));
 
-    if (const auto* route = registry.tryGet<const DesignRouteShape>(id)) {
-      appendRouteShape(id, header_index, metadata, *route, _design.routingStorage().shapeAttributes(id));
+    if (ShapeHandle{id}.isCompactWire()) {
+      const auto& routing = _design.routingStorage();
+      appendRouteShape(id, header_index, metadata, routing.shape(id), routing.shapeAttributes(id));
       return;
     }
     if (const auto* rectangle = registry.tryGet<const DesignGeometryRectangle>(id)) {

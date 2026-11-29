@@ -42,8 +42,12 @@ add_library(eccdb_design
   netlist/storage/DesignInstanceStorage.cpp
   netlist/storage/DesignSpecialNetWildcard.cpp
   pin_access/storage/DesignPinAccessStorage.cpp
+  routing/component/CompactWireBuffer.cpp
   routing/component/WireRouting.cpp
   routing/storage/DesignRoutingStorage.cpp
+  routing/storage/DesignNetGeometryStorage.cpp
+  routing/storage/DesignRoutingBounds.cpp
+  routing/storage/DesignRoutingDefinitions.cpp
   routing/view/WireRoutingView.cpp
 )
 target_compile_features(eccdb_design PUBLIC cxx_std_20)

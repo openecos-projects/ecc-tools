@@ -40,13 +40,13 @@ TEST_F(DesignStorageTest, SessionDeleteRestoresIdentityOwnerOrderAndDefAttribute
   query.warmupIndex();
   EXPECT_TRUE(edit.removeShape(b.packed()));
   EXPECT_FALSE(query.contains(b.packed()));
-  EXPECT_TRUE(design.geometryRegistry().registry().valid(b.entity()));
-  EXPECT_EQ(design.routingStorage().wire(wire).shapes, (std::vector<GeometryShapeId>{a,c}));
+  EXPECT_TRUE(design.routingStorage().wire(wire).deleted(b.orderIndex()));
+  EXPECT_EQ(design.routingStorage().shapeIds(wire), (std::vector<GeometryShapeId>{a,c}));
   EXPECT_TRUE(query.indexReady());
   EXPECT_EQ(query.indexedShapeCount(), 2u);
   EXPECT_TRUE(edit.restoreShape(b.packed()));
   EXPECT_TRUE(query.contains(b.packed()));
-  EXPECT_EQ(design.routingStorage().wire(wire).shapes, (std::vector<GeometryShapeId>{a,b,c}));
+  EXPECT_EQ(design.routingStorage().shapeIds(wire), (std::vector<GeometryShapeId>{a,b,c}));
   ASSERT_NE(design.routingStorage().shapeAttributes(b), nullptr);
   EXPECT_EQ(design.routingStorage().shapeAttributes(b)->width, 6);
   EXPECT_TRUE(query.indexReady());
@@ -301,7 +301,7 @@ TEST_F(DesignStorageTest, ServiceParentDeletionReleasesDetachedJournalSlots)
   ConnectivityService connectivity(context);
   query.warmupIndex();
   ASSERT_TRUE(edit.removeShape(shape.packed()));
-  ASSERT_TRUE(design.geometryRegistry().registry().valid(shape.entity()));
+  ASSERT_TRUE(design.routingStorage().wire(wire).deleted(shape.orderIndex()));
   ASSERT_TRUE(connectivity.deleteNet(net));
   EXPECT_FALSE(design.routingStorage().contains(wire));
   EXPECT_FALSE(design.geometryRegistry().registry().valid(shape.entity()));
@@ -490,7 +490,7 @@ TEST_F(DesignStorageTest, TypedRoutingDeletionCommitsPendingSessionOrdinalOnlyAf
   ASSERT_TRUE(routing.destroyShape(a));
   EXPECT_TRUE(query.indexReady());
   ASSERT_TRUE(edit.restoreShape(b.packed()));
-  EXPECT_EQ(design.routingStorage().wire(wire).shapes, (std::vector<GeometryShapeId>{b, c}));
+  EXPECT_EQ(design.routingStorage().shapeIds(wire), (std::vector<GeometryShapeId>{b, c}));
   EXPECT_NO_THROW(design.geometryStorage().validateRestoredState());
 }
 

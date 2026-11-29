@@ -125,24 +125,24 @@ class RoutingService
   void updateVia(DesignViaId id, DesignViaInput via);
   [[nodiscard]] bool destroyVia(DesignViaId id);
 
-  // Canonical editable route geometry. A Wire owns an ordered set of Geometry
-  // Shape IDs, while each Shape stores the actual segment/VIA/patch/point data.
+  // A wire owns its compact primitives. Their handles remain stable through
+  // in-place edits and ordering changes.
   [[nodiscard]] DesignWireId createWire(DesignWire wire);
   [[nodiscard]] bool destroyWire(DesignWireId id);
   [[nodiscard]] bool contains(DesignWireId id) const;
   [[nodiscard]] const DesignWire& wire(DesignWireId id) const;
 
-  [[nodiscard]] GeometryShapeId createShape(DesignWireId wire,
+  [[nodiscard]] ShapeHandle createShape(DesignWireId wire,
                                              DesignRouteShape shape,
                                              std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  void updateShape(GeometryShapeId id,
+  void updateShape(ShapeHandle id,
                    DesignRouteShape shape,
                    std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  [[nodiscard]] bool destroyShape(GeometryShapeId id);
-  [[nodiscard]] bool contains(GeometryShapeId id) const;
-  [[nodiscard]] const DesignRouteShape& shape(GeometryShapeId id) const;
-  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(GeometryShapeId id) const;
-  [[nodiscard]] Rect shapeBoundingBox(GeometryShapeId id) const;
+  [[nodiscard]] bool destroyShape(ShapeHandle id);
+  [[nodiscard]] bool contains(ShapeHandle id) const;
+  [[nodiscard]] DesignRouteShape shape(ShapeHandle id) const;
+  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(ShapeHandle id) const;
+  [[nodiscard]] Rect shapeBoundingBox(ShapeHandle id) const;
 
   // Adapter projection for ordinary DEF NETS. Snapshot needs only canonical
   // design data. Replacement additionally requires the context TechStore to

@@ -23,12 +23,10 @@
 
 namespace eccdb {
 
-// A GUI handle is the EnTT entity itself. There is no owner-plus-ordinal
-// encoding and no second pool locator.
-using GeometryShapeHandle = GeometryShapeId;
+using GeometryShapeHandle = ShapeHandle;
 
 using DesignGeometryPayload = std::variant<std::monostate,
-                                           const DesignRouteShape*,
+                                           DesignRouteShape,
                                            const DesignGeometryRectangle*,
                                            const DesignGeometryPolygon*,
                                            const DesignGeometryNetVia*,
@@ -46,15 +44,15 @@ using DesignGeometryPayload = std::variant<std::monostate,
 struct DesignGeometryShapeView
 {
   GeometryShapeHandle handle;
-  const GeometryShape* metadata = nullptr;
+  GeometryShape metadata;
   DesignGeometryPayload payload;
 
-  [[nodiscard]] bool valid() const noexcept { return metadata != nullptr && !std::holds_alternative<std::monostate>(payload); }
+  [[nodiscard]] bool valid() const noexcept { return metadata.kind != GeometryShapeKind::kInvalid && !std::holds_alternative<std::monostate>(payload); }
 };
 
 // Design-domain view/edit API over DesignRegistry's shared GeometryRegistry.
-// It follows KLayout's typed proxy model: the view
-// resolves an entity to its typed component and never owns a geometry copy.
+// Registry payloads are borrowed. Compact route payloads are decoded into
+// the returned view, so both kinds can be read without allocating.
 class DesignGeometryStorage
 {
  public:
@@ -64,31 +62,32 @@ class DesignGeometryStorage
 
   [[nodiscard]] GeometryRegistry& registry() noexcept { return _routing.geometryRegistry(); }
   [[nodiscard]] const GeometryRegistry& registry() const noexcept { return _routing.geometryRegistry(); }
-  [[nodiscard]] bool contains(GeometryShapeId id) const noexcept { return registry().contains(id); }
-  [[nodiscard]] GeometryOwner owner(GeometryShapeId id) const noexcept
+  [[nodiscard]] bool contains(ShapeHandle id) const noexcept
   {
-    return registry().contains(id) ? registry().shape(id).owner : GeometryOwner{};
+    return id.isCompactWire() ? _routing.contains(id) : id.isRegistry() && registry().contains(id);
   }
+  [[nodiscard]] GeometryOwner owner(ShapeHandle id) const noexcept;
+  [[nodiscard]] GeometryShape metadata(ShapeHandle id) const;
 
   // Geometry edits share the routing storage revision. A caller can keep a
   // snapshot and detect stale GUI/query views without a transaction layer.
   [[nodiscard]] uint64_t geometryEpoch() const noexcept { return _routing.geometryEpoch(); }
   [[nodiscard]] bool dirtySince(uint64_t epoch) const noexcept { return geometryEpoch() != epoch; }
 
-  [[nodiscard]] DesignGeometryShapeView shape(GeometryShapeId id) const;
+  [[nodiscard]] DesignGeometryShapeView shape(ShapeHandle id) const;
   // Layer metadata on generic owner shapes may be absent. Resolve the
   // canonical typed payload/owner rather than treating an invalid layer as M1.
-  [[nodiscard]] TechLayerId effectiveLayer(GeometryShapeId id) const;
-  [[nodiscard]] Rect bounds(GeometryShapeId id) const;
+  [[nodiscard]] TechLayerId effectiveLayer(ShapeHandle id) const;
+  [[nodiscard]] Rect bounds(ShapeHandle id) const;
   // Compute a box without populating the per-shape Bounds cache.  Cold
   // derived indexes use this path so a full-chip rebuild does not materialize
   // a runtime component for every shape merely to copy its box into R-tree
   // nodes.
-  [[nodiscard]] Rect boundsUncached(GeometryShapeId id) const;
+  [[nodiscard]] Rect boundsUncached(ShapeHandle id) const;
   // Resolves only placed VIA shapes. It visits canonical per-layer primitive
   // bounds without constructing a detached physical-geometry payload.
-  [[nodiscard]] bool forEachViaLayerBounds(GeometryShapeId id, const ViaLayerBoundsVisitor& visitor) const;
-  [[nodiscard]] Rect localBounds(GeometryShapeId id) const;
+  [[nodiscard]] bool forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor) const;
+  [[nodiscard]] Rect localBounds(ShapeHandle id) const;
   void validateRestoredState() const;
   [[nodiscard]] std::vector<GeometryShapeId> shapes(GeometryOwner owner) const;
 
@@ -102,10 +101,9 @@ class DesignGeometryStorage
     registry().replace(id, std::move(value));
     notifyEdit(id);
   }
-  // Owner relations are the editable order source, just like a KLayout
-  // Shapes container.  These spans do not allocate; the IDs remain valid
-  // until the corresponding owner is edited.
-  [[nodiscard]] std::span<const GeometryShapeId> wireShapeIds(DesignWireId wire) const;
+  // Wire IDs are projected from stable order slots. Standalone net IDs
+  // can be borrowed directly from the owner's relation.
+  [[nodiscard]] std::vector<GeometryShapeId> wireShapeIds(DesignWireId wire) const;
   [[nodiscard]] std::span<const GeometryShapeId> netShapeIds(DesignNetId net) const;
   [[nodiscard]] std::vector<GeometryShapeId> shapes(DesignNetId net) const;
   [[nodiscard]] std::vector<GeometryShapeId> query(DesignNetId net, Rect box) const;
@@ -115,7 +113,7 @@ class DesignGeometryStorage
   void forEachNetShape(DesignNetId net, Function&& function) const
   {
     for (const auto wire : _routing.wireIds(net)) {
-      for (const auto id : wireShapeIds(wire)) std::invoke(function, id, shape(id));
+      _routing.forEachShapeId(wire, [&](ShapeHandle id) { std::invoke(function, id, shape(id)); });
     }
     for (const auto id : netShapeIds(net)) std::invoke(function, id, shape(id));
   }
@@ -127,12 +125,12 @@ class DesignGeometryStorage
     forEachNetShape(net, std::forward<Function>(function));
   }
 
-  [[nodiscard]] GeometryShapeId createRouteShape(DesignWireId wire, DesignRouteShape value,
+  [[nodiscard]] ShapeHandle createRouteShape(DesignWireId wire, DesignRouteShape value,
                                                  std::optional<DesignRouteShapeAttributes> attributes = std::nullopt)
   {
     return _routing.createShape(wire, std::move(value), std::move(attributes));
   }
-  void updateRouteShape(GeometryShapeId id, DesignRouteShape value,
+  void updateRouteShape(ShapeHandle id, DesignRouteShape value,
                         std::optional<DesignRouteShapeAttributes> attributes = std::nullopt)
   {
     _routing.updateShape(id, std::move(value), std::move(attributes));
@@ -140,11 +138,10 @@ class DesignGeometryStorage
   // Replace the geometry in place while preserving the entity handle.  The
   // operation is the canonical edit boundary for GUI and router clients;
   // callers must not mutate a payload pointer returned by shape().
-  void moveShape(GeometryShapeId id, int32_t dx, int32_t dy);
-  // Reorders only the owner relation.  Shape entities and their IDs remain
-  // unchanged, which preserves DEF path order and GUI selections.
+  void moveShape(ShapeHandle id, int32_t dx, int32_t dy);
+  // Reorders traversal while preserving stable handles and GUI selections.
   void reorderWireShapes(DesignWireId wire, std::span<const GeometryShapeId> order);
-  [[nodiscard]] bool destroy(GeometryShapeId id);
+  [[nodiscard]] bool destroy(ShapeHandle id);
 
   [[nodiscard]] GeometryShapeId appendNetShape(DesignNetId net, DesignNetRectangle value);
   [[nodiscard]] GeometryShapeId appendNetShape(DesignNetId net, DesignNetPolygon value);
@@ -158,7 +155,7 @@ class DesignGeometryStorage
   [[nodiscard]] static bool intersects(Rect lhs, Rect rhs) noexcept;
   [[nodiscard]] static Rect polygonBounds(const std::vector<Point>& points);
   [[nodiscard]] Rect viaBounds(const DesignGeometryNetVia& via) const;
-  [[nodiscard]] Rect computeLocalBounds(GeometryShapeId id) const;
+  [[nodiscard]] Rect computeLocalBounds(ShapeHandle id) const;
   [[nodiscard]] GeometryShapeId createNetPayload(DesignNetId net, DesignGeometryRectangle value);
   [[nodiscard]] GeometryShapeId createNetPayload(DesignNetId net, DesignGeometryPolygon value);
   [[nodiscard]] GeometryShapeId createNetPayload(DesignNetId net, DesignGeometryNetVia value);

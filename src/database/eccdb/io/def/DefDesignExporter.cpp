@@ -1055,9 +1055,7 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
     for (const auto wire_id : routing.wireIds(id)) {
       const auto& wire = routing.wire(wire_id);
       output << "\n  + " << wireStatusName(wire.status);
-      if (!wire.shield_net.empty()) {
-        output << ' ' << wire.shield_net;
-      }
+      if (const auto shield = routing.shieldNet(wire); !shield.empty()) output << ' ' << shield;
       ShapePathWriter path_writer{output, names, special};
       routing.forEachShape(wire_id, [&](DesignRouteShapeId, const DesignRouteShape& shape,
                                         const DesignRouteShapeAttributes* attributes) {

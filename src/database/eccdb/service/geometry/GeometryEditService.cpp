@@ -26,7 +26,7 @@ GeometryShapeId toShapeId(uint64_t value)
   return GeometryShapeId{static_cast<GeometryEntity>(value)};
 }
 
-using SavedPayload = std::variant<DesignRouteShape, DesignGeometryRectangle, DesignGeometryPolygon,
+using SavedPayload = std::variant<std::monostate, DesignGeometryRectangle, DesignGeometryPolygon,
     DesignGeometryNetVia, GeometryRectangle, GeometryPolygon, GeometryBoundary, DesignPinRectangle,
     DesignPinPolygon, DesignPinVia, DesignViaRectangle, DesignViaPolygon, DesignRouteGuide,
     DesignTrackAssignmentShape>;
@@ -36,7 +36,6 @@ std::vector<GeometryShapeId>& ownerSequence(DesignStore& design, const GeometryS
   auto& objects = design.designRegistry().registry();
   const auto entity = static_cast<DesignEntity>(metadata.owner.value);
   switch (metadata.owner.domain) {
-    case GeometryOwnerDomain::kDesignWire: return objects.get<DesignWire>(entity).shapes;
     case GeometryOwnerDomain::kDesignNet:
       return restoring ? objects.get_or_emplace<DesignNetGeometry>(entity).shapes : objects.get<DesignNetGeometry>(entity).shapes;
     case GeometryOwnerDomain::kDesignBlockPin: {
@@ -82,7 +81,6 @@ struct GeometryEditService::Journal
   struct Entry {
     GeometryShape metadata;
     SavedPayload payload;
-    std::optional<DesignRouteShapeAttributes> attributes;
     std::size_t ordinal;
     Rect bounds;
     bool removed = false;
@@ -140,11 +138,10 @@ GeometryEditService::~GeometryEditService()
   _context->removeObserver(*this);
   auto& registry = _context->design().geometryStorage().registry().registry();
   for (const auto& [id, entry] : _journal->entries) {
-    const auto entity = toShapeId(id).entity();
-    if (entry.removed && registry.valid(entity)) {
-      registry.destroy(entity);
-      _context->design().geometryIndex().forgetRemovedSlot(toShapeId(id));
-    }
+    if (!entry.removed) continue;
+    const ShapeHandle handle{id};
+    if (handle.isRegistry() && registry.valid(handle.entity())) registry.destroy(handle.entity());
+    _context->design().geometryIndex().forgetRemovedSlot(handle);
   }
 }
 
@@ -155,8 +152,8 @@ void GeometryEditService::beforeChange(const DatabaseChange& change) noexcept
     auto& design = _context->design();
     auto& geometry = design.geometryStorage();
     for (const auto shape : change.geometry_deletions) {
-      if (!geometry.contains(shape)) continue;
-      const auto& metadata = geometry.registry().shape(shape);
+      if (ShapeHandle{shape}.isCompactWire() || !geometry.contains(shape)) continue;
+      const auto metadata = geometry.metadata(shape);
       const bool has_pending = std::any_of(_journal->entries.begin(), _journal->entries.end(), [&](const auto& saved) {
         return saved.second.removed && Journal::sameSequence(saved.second.metadata, metadata);
       });
@@ -211,12 +208,12 @@ void GeometryEditService::afterChange(const DatabaseChange& change) noexcept
     }
     const bool replaced = std::find(change.geometry_replacements.begin(), change.geometry_replacements.end(),
                                     entry.metadata.owner) != change.geometry_replacements.end();
-    if (replaced || !objects.valid(static_cast<DesignEntity>(entry.metadata.owner.value))) {
-      const auto shape = toShapeId(it->first);
-      if (entry.removed && registry.valid(shape.entity())) {
-        registry.destroy(shape.entity());
-        design.geometryIndex().forgetRemovedSlot(shape);
-      }
+    const ShapeHandle shape{it->first};
+    const auto owner = static_cast<DesignEntity>(entry.metadata.owner.value);
+    const bool owner_alive = shape.isCompactWire() ? design.routingStorage().contains(DesignWireId{owner}) : objects.valid(owner);
+    if (replaced || !owner_alive) {
+      if (shape.isRegistry() && registry.valid(shape.entity())) registry.destroy(shape.entity());
+      design.geometryIndex().forgetRemovedSlot(shape);
       it = _journal->entries.erase(it);
     } else {
       ++it;
@@ -300,36 +297,47 @@ bool GeometryEditService::removeShape(uint64_t id)
   const auto shape = toShapeId(id);
   if (!geometry.contains(shape)) return false;
   const auto mutation = detail::captureGeometryMutation(design, shape);
+  const ShapeHandle handle{id};
+  if (handle.isCompactWire()) {
+    _journal->entries.insert_or_assign(id, Journal::Entry{geometry.metadata(handle), std::monostate{},
+                                                         handle.orderIndex(), mutation.old_bounds, true,
+                                                         _journal->next_removal_order++});
+    static_cast<void>(design.routingStorage().destroyShape(handle));
+    detail::finishGeometryMutation(design, mutation);
+    notifyChange(mutation.change());
+    return true;
+  }
   const auto view = geometry.shape(shape);
-  auto& sequence = ownerSequence(design, *view.metadata);
+  auto& sequence = ownerSequence(design, view.metadata);
   const auto position = std::find(sequence.begin(), sequence.end(), shape);
   if (position == sequence.end()) throw std::logic_error("geometry is missing its owner relation");
-  if (sequence.size() == 1 && (view.metadata->owner.domain == GeometryOwnerDomain::kDesignRegion
-                              || view.metadata->owner.domain == GeometryOwnerDomain::kDesignFill))
+  if (sequence.size() == 1 && (view.metadata.owner.domain == GeometryOwnerDomain::kDesignRegion
+                              || view.metadata.owner.domain == GeometryOwnerDomain::kDesignFill))
     throw std::invalid_argument("cannot delete the final structural owner geometry");
-  if (view.metadata->owner.domain == GeometryOwnerDomain::kDesignBlockage) {
+  if (view.metadata.owner.domain == GeometryOwnerDomain::kDesignBlockage) {
     const auto& owner = design.designRegistry().registry().get<DesignBlockage>(
-        static_cast<DesignEntity>(view.metadata->owner.value));
+        static_cast<DesignEntity>(view.metadata.owner.value));
     if (owner.rectangles.size() + owner.polygons.size() == 1)
       throw std::invalid_argument("cannot delete the final blockage geometry");
   }
   auto payload = std::visit([](auto pointer) -> SavedPayload {
-    if constexpr (std::is_same_v<decltype(pointer), std::monostate>) throw std::logic_error("missing payload");
+    if constexpr (std::is_same_v<decltype(pointer), std::monostate> || std::is_same_v<decltype(pointer), DesignRouteShape>) throw std::logic_error("missing payload");
     else return *pointer;
   }, view.payload);
   auto& registry = geometry.registry().registry();
-  const auto* attributes = registry.try_get<DesignRouteShapeAttributes>(shape.entity());
-  Journal::Entry entry{*view.metadata, std::move(payload),
-      attributes ? std::optional<DesignRouteShapeAttributes>{*attributes} : std::nullopt,
-      _journal->ordinalIncludingRemoved(*view.metadata, static_cast<std::size_t>(position - sequence.begin())),
+  Journal::Entry entry{view.metadata, std::move(payload),
+      _journal->ordinalIncludingRemoved(view.metadata, static_cast<std::size_t>(position - sequence.begin())),
       mutation.old_bounds, true, _journal->next_removal_order++};
   // Complete all potentially allocating journal work before changing state.
   auto [saved, inserted] = _journal->entries.insert_or_assign(id, std::move(entry));
   static_cast<void>(inserted);
   sequence.erase(position);
   updateOwnerAfterRemoval(design, saved->second.metadata, sequence.empty());
-  std::visit([&](const auto& value) { registry.remove<std::remove_cvref_t<decltype(value)>>(shape.entity()); }, saved->second.payload);
-  registry.remove<GeometryShape, GeometryBounds, DesignRouteShapeAttributes>(shape.entity());
+  std::visit([&](const auto& value) {
+    using Payload = std::remove_cvref_t<decltype(value)>;
+    if constexpr (!std::is_same_v<Payload, std::monostate>) registry.remove<Payload>(shape.entity());
+  }, saved->second.payload);
+  registry.remove<GeometryShape, GeometryBounds>(shape.entity());
   design.routingStorage().markGeometryChanged();
   detail::finishGeometryMutation(design, mutation);
   notifyChange(mutation.change());
@@ -342,22 +350,38 @@ bool GeometryEditService::restoreShape(uint64_t id)
   if (iterator == _journal->entries.end() || !iterator->second.removed) return false;
   auto& design = _context->design();
   auto& saved = iterator->second;
+  const ShapeHandle handle{id};
+  const auto epoch = design.geometryStorage().geometryEpoch();
+  if (handle.isCompactWire()) {
+    if (!design.routingStorage().restoreShape(handle)) return false;
+    saved.removed = false;
+    auto mutation = detail::captureGeometryMutation(design, handle);
+    mutation.old_bounds = saved.bounds;
+    mutation.previous_epoch = epoch;
+    detail::finishGeometryMutation(design, mutation);
+    notifyChange(mutation.change());
+    return true;
+  }
   auto& sequence = ownerSequence(design, saved.metadata, true);
   auto& registry = design.geometryStorage().registry().registry();
   const auto shape = toShapeId(id);
   if (!registry.valid(shape.entity())) throw std::logic_error("removed geometry slot was released");
   detail::reserveAppendSlot(sequence);
-  const auto epoch = design.geometryStorage().geometryEpoch();
   try {
-    std::visit([&](const auto& value) { registry.emplace<std::remove_cvref_t<decltype(value)>>(shape.entity(), value); }, saved.payload);
+    std::visit([&](const auto& value) {
+      using Payload = std::remove_cvref_t<decltype(value)>;
+      if constexpr (!std::is_same_v<Payload, std::monostate>) registry.emplace<Payload>(shape.entity(), value);
+    }, saved.payload);
     registry.emplace<GeometryShape>(shape.entity(), saved.metadata);
     // Bounds are a derived cache. Restoration keeps the canonical payload and
     // handle; the cache is materialized only if an edit/query explicitly asks
     // for it.
-    if (saved.attributes) registry.emplace<DesignRouteShapeAttributes>(shape.entity(), *saved.attributes);
   } catch (...) {
-    std::visit([&](const auto& value) { registry.remove<std::remove_cvref_t<decltype(value)>>(shape.entity()); }, saved.payload);
-    registry.remove<GeometryShape, GeometryBounds, DesignRouteShapeAttributes>(shape.entity());
+    std::visit([&](const auto& value) {
+      using Payload = std::remove_cvref_t<decltype(value)>;
+      if constexpr (!std::is_same_v<Payload, std::monostate>) registry.remove<Payload>(shape.entity());
+    }, saved.payload);
+    registry.remove<GeometryShape, GeometryBounds>(shape.entity());
     throw;
   }
   sequence.insert(sequence.begin() + std::min(_journal->activeOrdinal(saved), sequence.size()), shape);
@@ -423,7 +447,11 @@ bool GeometryEditService::restoreShapes(std::span<const uint64_t> ids)
   restored.reserve(ordered.size());
   try {
     for (const auto id : ordered) {
-      static_cast<void>(restoreShape(id));
+      if (!restoreShape(id)) {
+        for (auto iterator = restored.rbegin(); iterator != restored.rend(); ++iterator)
+          static_cast<void>(removeShape(*iterator));
+        return false;
+      }
       restored.push_back(id);
     }
   } catch (...) {

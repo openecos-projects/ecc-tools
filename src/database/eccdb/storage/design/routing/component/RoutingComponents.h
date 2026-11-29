@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <limits>
 #include <type_traits>
@@ -10,8 +11,10 @@
 #include <vector>
 
 #include "common/GeometryTypes.h"
+#include "common/SymbolTable.h"
 #include "design/common/DesignTypes.h"
 #include "design/routing/component/WireRouting.h"
+#include "design/routing/component/CompactWireBuffer.h"
 #include "geometry/GeometryRegistry.h"
 #include "tech/common/TechLayerIds.h"
 #include "tech/via_master/model/ViaMasterComponents.h"
@@ -27,16 +30,38 @@ enum class DesignWireStatus : uint8_t
   kNoShield
 };
 
-// Wire is a status/ownership group, not a DEF program or a topology edge.
-// Geometry lives in the independent GeometryRegistry; this vector stores only
-// the ordered relation between a wire and its geometry entities.
+struct DesignRouteShape;
+
 struct DesignWire
 {
   DesignNetId net;
   DesignWireStatus status = DesignWireStatus::kRouted;
-  std::string shield_net;
-  std::vector<GeometryShapeId> shapes;
+  SymbolId shield_net = SymbolId::kInvalid;
+  std::vector<uint32_t> order;
+  std::vector<CompactRouteSegment> segments;
+  std::vector<CompactRouteVia> vias;
+  std::vector<CompactRoutePatch> patches;
+  std::vector<DesignWirePoint> lone_points;
+  std::unique_ptr<CompactWireColdData> cold;
   uint32_t next_source_path = 0;
+  uint32_t last_source_path = UINT32_MAX;
+
+  [[nodiscard]] bool segmentsInOrder() const noexcept
+  {
+    return order.size() == segments.size() && vias.empty() && patches.empty() && lone_points.empty()
+           && (!cold || cold->permutation.empty());
+  }
+  [[nodiscard]] uint16_t primitiveFlags(uint32_t index) const;
+  [[nodiscard]] uint32_t sourcePath(uint32_t index) const;
+  [[nodiscard]] const DesignWirePathExtra* attributes(uint32_t index) const;
+  [[nodiscard]] DesignRouteShape decode(DesignWireId wire, uint32_t index, uint32_t source) const;
+  [[nodiscard]] bool deleted(uint32_t index) const;
+  void setDeleted(uint32_t index, bool deleted);
+  void store(uint32_t index, const DesignRouteShape& shape, std::optional<DesignWirePathExtra> attributes);
+  void validateBuffers() const;
+
+ private:
+  [[nodiscard]] const CompactRouteExtra* extra(uint32_t index) const;
 };
 
 struct DesignRouteSegment
