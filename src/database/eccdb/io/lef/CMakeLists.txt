@@ -22,6 +22,8 @@ if(TARGET lef)
   # importer would otherwise expose the non-exported in-tree `lef` target to
   # every installed consumer.
   add_library(eccdb_lef_import SHARED
+    LefCombinedImporter.cpp
+    detail/LefImport.cpp
     LefLibraryImporter.cpp
     LefTechImporter.cpp
     detail/LefParserMutex.cpp

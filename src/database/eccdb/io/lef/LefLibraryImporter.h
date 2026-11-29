@@ -33,8 +33,8 @@ struct LefLibraryImportTiming
 };
 
 // One-shot importer from SI2 LEF callbacks into one LibraryStore. Parser
-// callbacks create EnTT objects while the file is being read; only the
-// geometry belonging to the current callback is temporarily materialized.
+// callbacks create EnTT objects while the file is being read, buffering
+// only the current macro's geometry.
 // Unsupported attributes are counted in diagnostics; supported antenna
 // metadata is retained on its service-owned component.
 class LefLibraryImporter

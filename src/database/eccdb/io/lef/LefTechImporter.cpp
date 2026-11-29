@@ -7,12 +7,8 @@
 #include <array>
 #include <cctype>
 #include <cmath>
-#include <cstdio>
-#include <exception>
 #include <iomanip>
 #include <limits>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -26,7 +22,7 @@
 
 #include "tech/common/TechLayerAntennaComponents.h"
 #include "antenna/AntennaService.h"
-#include "lef/detail/LefParserMutex.h"
+#include "lef/detail/LefImport.h"
 #include "lef/detail/LefTechLayerProperties.h"
 #include "lef/detail/LefTechLayerRules.h"
 #include "lef/detail/LefTechObjects.h"
@@ -122,7 +118,9 @@ struct StagedLayer
   std::optional<TechLayerAntenna> antenna;
 };
 
-struct Staging
+}  // namespace
+
+struct lef_detail::TechImport::State
 {
   std::optional<TechGlobalUnits> units;
   std::optional<double> manufacturing_grid;
@@ -132,8 +130,11 @@ struct Staging
   std::vector<StagedLayer> layers;
   lef_detail::StagedTechObjects objects;
   entt::dense_set<std::string> layer_names;
-  std::exception_ptr callback_failure;
 };
+
+namespace {
+
+using Staging = lef_detail::TechImport::State;
 
 struct PreparedImplantSpacing
 {
@@ -661,68 +662,52 @@ StagedLayer stageLayer(lefiLayer& source)
                      .antenna = stageLayerAntenna(source, type == "CUT")};
 }
 
-template <typename Function>
-int guardedCallback(lefiUserData user_data, Function&& function) noexcept
+}  // namespace
+
+void lef_detail::TechImport::readUnits(State& staging, const lefiUnits& source, std::optional<double> database_units)
 {
-  auto* staging = static_cast<Staging*>(user_data);
-  if (staging == nullptr || staging->callback_failure) {
-    return PARSE_ERROR;
+  TechGlobalUnits units;
+  if (source.hasTime()) {
+    units.flags |= TechGlobalUnitsFlag::kHasNanoseconds;
+    units.nanoseconds = checkedPositiveInteger(source.time(), "LEF TIME NANOSECONDS");
   }
-  try {
-    function(*staging);
-    return PARSE_OK;
-  } catch (...) {
-    staging->callback_failure = std::current_exception();
-    return PARSE_ERROR;
+  if (source.hasCapacitance()) {
+    units.flags |= TechGlobalUnitsFlag::kHasPicofarads;
+    units.picofarads = checkedPositiveInteger(source.capacitance(), "LEF CAPACITANCE PICOFARADS");
   }
+  if (source.hasResistance()) {
+    units.flags |= TechGlobalUnitsFlag::kHasOhms;
+    units.ohms = checkedPositiveInteger(source.resistance(), "LEF RESISTANCE OHMS");
+  }
+  if (source.hasPower()) {
+    units.flags |= TechGlobalUnitsFlag::kHasMilliwatts;
+    units.milliwatts = checkedPositiveInteger(source.power(), "LEF POWER MILLIWATTS");
+  }
+  if (source.hasCurrent()) {
+    units.flags |= TechGlobalUnitsFlag::kHasMilliamps;
+    units.milliamps = checkedPositiveInteger(source.current(), "LEF CURRENT MILLIAMPS");
+  }
+  if (source.hasVoltage()) {
+    units.flags |= TechGlobalUnitsFlag::kHasVolts;
+    units.volts = checkedPositiveInteger(source.voltage(), "LEF VOLTAGE VOLTS");
+  }
+  if (database_units) {
+    units.flags |= TechGlobalUnitsFlag::kHasDatabaseUnitsPerMicron;
+    units.database_units_per_micron = checkedPositiveInteger(*database_units, "LEF DATABASE MICRONS");
+  }
+  if (source.hasFrequency()) {
+    units.flags |= TechGlobalUnitsFlag::kHasMegahertz;
+    units.megahertz = checkedPositiveInteger(source.frequency(), "LEF FREQUENCY MEGAHERTZ");
+  }
+  mergeUnits(staging, units);
 }
 
-int unitsCallback(lefrCallbackType_e type, lefiUnits* source, lefiUserData user_data) noexcept
-{
-  return guardedCallback(user_data, [&](Staging& staging) {
-    if (type != lefrUnitsCbkType || source == nullptr) {
-      throw std::runtime_error("invalid SI2 UNITS callback");
-    }
-    TechGlobalUnits units;
-    if (source->hasTime()) {
-      units.flags |= TechGlobalUnitsFlag::kHasNanoseconds;
-      units.nanoseconds = checkedPositiveInteger(source->time(), "LEF TIME NANOSECONDS");
-    }
-    if (source->hasCapacitance()) {
-      units.flags |= TechGlobalUnitsFlag::kHasPicofarads;
-      units.picofarads = checkedPositiveInteger(source->capacitance(), "LEF CAPACITANCE PICOFARADS");
-    }
-    if (source->hasResistance()) {
-      units.flags |= TechGlobalUnitsFlag::kHasOhms;
-      units.ohms = checkedPositiveInteger(source->resistance(), "LEF RESISTANCE OHMS");
-    }
-    if (source->hasPower()) {
-      units.flags |= TechGlobalUnitsFlag::kHasMilliwatts;
-      units.milliwatts = checkedPositiveInteger(source->power(), "LEF POWER MILLIWATTS");
-    }
-    if (source->hasCurrent()) {
-      units.flags |= TechGlobalUnitsFlag::kHasMilliamps;
-      units.milliamps = checkedPositiveInteger(source->current(), "LEF CURRENT MILLIAMPS");
-    }
-    if (source->hasVoltage()) {
-      units.flags |= TechGlobalUnitsFlag::kHasVolts;
-      units.volts = checkedPositiveInteger(source->voltage(), "LEF VOLTAGE VOLTS");
-    }
-    if (source->hasDatabase()) {
-      units.flags |= TechGlobalUnitsFlag::kHasDatabaseUnitsPerMicron;
-      units.database_units_per_micron = checkedPositiveInteger(source->databaseNumber(), "LEF DATABASE MICRONS");
-    }
-    if (source->hasFrequency()) {
-      units.flags |= TechGlobalUnitsFlag::kHasMegahertz;
-      units.megahertz = checkedPositiveInteger(source->frequency(), "LEF FREQUENCY MEGAHERTZ");
-    }
-    mergeUnits(staging, units);
-  });
-}
+namespace {
 
 int manufacturingCallback(lefrCallbackType_e type, double value, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging& staging) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState& parser) {
+    auto& staging = *parser.tech;
     if (type != lefrManufacturingCbkType) {
       throw std::runtime_error("invalid SI2 MANUFACTURINGGRID callback");
     }
@@ -732,7 +717,8 @@ int manufacturingCallback(lefrCallbackType_e type, double value, lefiUserData us
 
 int useMinSpacingCallback(lefrCallbackType_e type, lefiUseMinSpacing* source, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging& staging) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState& parser) {
+    auto& staging = *parser.tech;
     if (type != lefrUseMinSpacingCbkType || source == nullptr) {
       throw std::runtime_error("invalid SI2 USEMINSPACING callback");
     }
@@ -742,7 +728,8 @@ int useMinSpacingCallback(lefrCallbackType_e type, lefiUseMinSpacing* source, le
 
 int maxViaStackCallback(lefrCallbackType_e type, lefiMaxStackVia* source, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging& staging) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState& parser) {
+    auto& staging = *parser.tech;
     if (type != lefrMaxStackViaCbkType || source == nullptr) {
       throw std::runtime_error("invalid SI2 MAXVIASTACK callback");
     }
@@ -764,7 +751,8 @@ int maxViaStackCallback(lefrCallbackType_e type, lefiMaxStackVia* source, lefiUs
 
 int layerCallback(lefrCallbackType_e type, lefiLayer* source, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging& staging) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState& parser) {
+    auto& staging = *parser.tech;
     if (type != lefrLayerCbkType || source == nullptr) {
       throw std::runtime_error("invalid SI2 LAYER callback");
     }
@@ -774,7 +762,8 @@ int layerCallback(lefrCallbackType_e type, lefiLayer* source, lefiUserData user_
 
 int viaCallback(lefrCallbackType_e type, lefiVia* source, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging& staging) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState& parser) {
+    auto& staging = *parser.tech;
     if (type != lefrViaCbkType || source == nullptr) {
       throw std::runtime_error("invalid SI2 VIA callback");
     }
@@ -784,7 +773,8 @@ int viaCallback(lefrCallbackType_e type, lefiVia* source, lefiUserData user_data
 
 int viaRuleCallback(lefrCallbackType_e type, lefiViaRule* source, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging& staging) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState& parser) {
+    auto& staging = *parser.tech;
     if (type != lefrViaRuleCbkType || source == nullptr) {
       throw std::runtime_error("invalid SI2 VIARULE callback");
     }
@@ -794,7 +784,8 @@ int viaRuleCallback(lefrCallbackType_e type, lefiViaRule* source, lefiUserData u
 
 int nonDefaultCallback(lefrCallbackType_e type, lefiNonDefault* source, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging& staging) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState& parser) {
+    auto& staging = *parser.tech;
     if (type != lefrNonDefaultCbkType || source == nullptr) {
       throw std::runtime_error("invalid SI2 NONDEFAULTRULE callback");
     }
@@ -804,70 +795,11 @@ int nonDefaultCallback(lefrCallbackType_e type, lefiNonDefault* source, lefiUser
 
 int spacingCallback(lefrCallbackType_e type, lefiSpacing*, lefiUserData user_data) noexcept
 {
-  return guardedCallback(user_data, [&](Staging&) {
+  return lef_detail::guardedCallback(user_data, [&](lef_detail::ParserState&) {
     if (type != lefrSpacingCbkType) {
       throw std::runtime_error("invalid SI2 SPACING callback");
     }
   });
-}
-
-class ParserSession
-{
- public:
-  ParserSession()
-  {
-    if (lefrInit() != 0) {
-      throw std::runtime_error("failed to initialize SI2 LEF parser session");
-    }
-    lefrSetUnitsCbk(unitsCallback);
-    lefrSetManufacturingCbk(manufacturingCallback);
-    lefrSetUseMinSpacingCbk(useMinSpacingCallback);
-    lefrSetMaxStackViaCbk(maxViaStackCallback);
-    lefrSetLayerCbk(layerCallback);
-    lefrSetViaCbk(viaCallback);
-    lefrSetViaRuleCbk(viaRuleCallback);
-    lefrSetNonDefaultCbk(nonDefaultCallback);
-    // SI2 only materializes pre-5.6 NONDEFAULTRULE SAMENET rows when this
-    // callback is installed, although the callback itself is not invoked for
-    // rows owned by an NDR.
-    lefrSetSpacingCbk(spacingCallback);
-  }
-
-  ~ParserSession() { static_cast<void>(lefrClear()); }
-
-  ParserSession(const ParserSession&) = delete;
-  ParserSession& operator=(const ParserSession&) = delete;
-};
-
-struct FileCloser
-{
-  void operator()(FILE* file) const noexcept
-  {
-    if (file != nullptr) {
-      static_cast<void>(std::fclose(file));
-    }
-  }
-};
-
-void parseFile(const std::filesystem::path& path, Staging& staging)
-{
-  if (path.empty()) {
-    throw std::invalid_argument("LEF path must not be empty");
-  }
-  ParserSession session;
-  std::unique_ptr<FILE, FileCloser> file(std::fopen(path.c_str(), "r"));
-  if (!file) {
-    throw std::runtime_error("cannot open LEF file: " + path.string());
-  }
-
-  staging.callback_failure = nullptr;
-  const auto result = lefrRead(file.get(), path.c_str(), &staging);
-  if (staging.callback_failure) {
-    std::rethrow_exception(staging.callback_failure);
-  }
-  if (result != 0) {
-    throw std::runtime_error("SI2 failed to parse LEF file: " + path.string());
-  }
 }
 
 int32_t databaseUnitsPerMicron(const Staging& staging)
@@ -1264,6 +1196,38 @@ void commitImport(TechStore& database, const PreparedImport& prepared)
 
 }  // namespace
 
+lef_detail::TechImport::TechImport(TechStore& technology)
+    : _technology(technology), _state(std::make_unique<State>())
+{
+  ensureEmptyTarget(_technology);
+}
+
+lef_detail::TechImport::~TechImport() = default;
+
+void lef_detail::TechImport::registerCallbacks()
+{
+  lefrSetManufacturingCbk(manufacturingCallback);
+  lefrSetUseMinSpacingCbk(useMinSpacingCallback);
+  lefrSetMaxStackViaCbk(maxViaStackCallback);
+  lefrSetLayerCbk(layerCallback);
+  lefrSetViaCbk(viaCallback);
+  lefrSetViaRuleCbk(viaRuleCallback);
+  lefrSetNonDefaultCbk(nonDefaultCallback);
+  // SI2 only materializes pre-5.6 NONDEFAULTRULE SAMENET rows when this
+  // callback is installed.
+  lefrSetSpacingCbk(spacingCallback);
+}
+
+void lef_detail::TechImport::commit()
+{
+  commitImport(_technology, prepareImport(*_state));
+}
+
+void lef_detail::TechImport::rollback() noexcept
+{
+  rollbackImport(_technology);
+}
+
 void LefTechImporter::import(const std::filesystem::path& file)
 {
   const std::array files{file};
@@ -1279,17 +1243,9 @@ void LefTechImporter::import(std::span<const std::filesystem::path> files)
   if (files.empty()) {
     throw std::invalid_argument("direct LEF technology importer requires at least one file");
   }
-  ensureEmptyTarget(_database);
-
-  Staging staging;
-  {
-    const std::scoped_lock lock(lef_detail::parserMutex());
-    for (const auto& file : files) {
-      parseFile(file, staging);
-    }
-  }
-  const auto prepared = prepareImport(staging);
-  commitImport(_database, prepared);
+  lef_detail::TechImport technology(_database);
+  lef_detail::parseLefFiles(files, &technology, nullptr);
+  technology.commit();
 }
 
 }  // namespace eccdb
