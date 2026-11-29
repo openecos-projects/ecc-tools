@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include "EarlyRouteCongestionGrid.hpp"
+
 #include <any>
 #include <cstdint>
 #include <map>
@@ -81,6 +83,11 @@ class RTInterface
 #if 1  // iRT
   void initRT(std::map<std::string, std::any> config_map);
   void runERT(std::map<std::string, std::any> config_map);
+  // Available after EGR 2D or later, until the next initialization or abort.
+  [[nodiscard]] const EarlyRouteCongestionGrid& exportEarlyRouteCongestionGrid() const noexcept
+  {
+    return _early_route_congestion;
+  }
   bool runRT();
   void destroyRT();
   // Releases a partially initialized run without publishing routing results.
@@ -159,6 +166,7 @@ class RTInterface
  private:
   static RTInterface* _rt_interface_instance;
   std::shared_ptr<RTDesignSource> _design_source;
+  EarlyRouteCongestionGrid _early_route_congestion;
 
   RTInterface() = default;
   RTInterface(const RTInterface& other) = delete;

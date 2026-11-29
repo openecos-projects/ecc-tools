@@ -200,6 +200,18 @@ void RCXInterface::destroyRCX()
   Logger::destroyInst();
 }
 
+void RCXInterface::abortRCX() noexcept
+{
+  TopoBuilder::destroyInst();
+  EnvBuilder::destroyInst();
+  VarProcessor::destroyInst();
+  ResExtractor::destroyInst();
+  CapExtractor::destroyInst();
+  SPEFWriter::destroyInst();
+  DataManager::destroyInst();
+  Logger::destroyInst();
+}
+
 void RCXInterface::compareSpef(std::map<std::string, std::any> config_map)
 {
   Monitor monitor;
@@ -328,7 +340,7 @@ void RCXInterface::plotSpef(std::map<std::string, std::any> config_map)
 
 void RCXInterface::input(std::map<std::string, std::any>& config_map)
 {
-  if (dmInst == nullptr || dmInst->get_idb_lef_service() == nullptr || dmInst->get_idb_def_service() == nullptr) {
+  if (!_design_source && (dmInst == nullptr || dmInst->get_idb_lef_service() == nullptr || dmInst->get_idb_def_service() == nullptr)) {
     RCXLOG.error(Loc::current(), "iRCX requires an initialized LEF layout and DEF design. Load LEF and DEF before initializing iRCX.");
   }
   wrapConfig(config_map);
@@ -459,6 +471,10 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
 void RCXInterface::wrapDatabase()
 {
+  if (_design_source) {
+    _design_source->wrapDatabase(RCXDM.getDatabase());
+    return;
+  }
   if (dmInst == nullptr) {
     return;
   }
@@ -511,6 +527,15 @@ void RCXInterface::wrapLayerList()
   }
   for (idb::IdbLayer* idb_layer : idb_layers->get_cut_layers()) {
     layer_table.register_design_layer(layer_idx, idb_layer->get_name());
+    if (auto* cut = dynamic_cast<idb::IdbLayerCut*>(idb_layer)) {
+      int32_t spacing = 0;
+      for (const auto* rule : cut->get_spacings()) {
+        if (rule && rule->get_spacing() > 0 && (spacing == 0 || rule->get_spacing() < spacing)) {
+          spacing = rule->get_spacing();
+        }
+      }
+      layer_table.set_design_layer_rules(layer_idx, {cut->get_width(), spacing});
+    }
     layer_idx++;
   }
 
@@ -529,6 +554,8 @@ void RCXInterface::wrapRoutingLayer(idb::IdbLayerRouting* idb_routing_layer)
   routing_layer.set_layer_idx(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_routing_layer->get_name()));
   routing_layer.set_layer_name(idb_routing_layer->get_name());
   routing_layer.set_layer_width(idb_routing_layer->get_width());
+  RCXDM.getDatabase().get_layer_table().set_design_layer_rules(
+      routing_layer.get_layer_idx(), {idb_routing_layer->get_width(), idb_routing_layer->get_spacing(idb_routing_layer->get_width())});
   if (idb_routing_layer->is_horizontal()) {
     routing_layer.set_is_prefer_horizontal(true);
   }

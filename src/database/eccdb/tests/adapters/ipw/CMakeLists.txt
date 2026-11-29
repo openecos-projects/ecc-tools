@@ -24,3 +24,10 @@ target_link_libraries(ipw_pair_probe PRIVATE
 )
 set_target_properties(ipw_pair_probe PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+find_package(GTest REQUIRED)
+include(GoogleTest)
+add_executable(ipw_native_adapter_test PwPeakAdapterTest.cpp)
+target_compile_features(ipw_native_adapter_test PRIVATE cxx_std_20)
+target_link_libraries(ipw_native_adapter_test PRIVATE eccdb_scripting GTest::gtest_main)
+gtest_discover_tests(ipw_native_adapter_test PROPERTIES RUN_SERIAL TRUE)

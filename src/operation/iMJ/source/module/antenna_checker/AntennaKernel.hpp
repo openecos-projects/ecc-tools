@@ -14,9 +14,7 @@
 
 namespace imj {
 
-// EccDB adapter-only graph kernel. The legacy iDB checker retains its
-// established numerical implementation as an independent differential
-// reference.
+// Shared antenna evaluation over backend-neutral graphs.
 class AntennaKernel
 {
  public:

@@ -50,13 +50,19 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
         ${ECCDB_SOURCE_DIR}
   )
 
+  add_library(eccdb_ircx_adapter ircx/RCXInterfaceEccdb.cpp)
+  target_compile_features(eccdb_ircx_adapter PRIVATE cxx_std_20)
+  target_include_directories(eccdb_ircx_adapter PUBLIC ${ECCDB_SOURCE_DIR})
+  target_link_libraries(eccdb_ircx_adapter PUBLIC ircx_interface PRIVATE ircx_source eccdb_core)
+
   add_library(eccdb_imj_adapter
       ${CMAKE_CURRENT_LIST_DIR}/imj/MJInterfaceEccdb.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/imj/DriverDesignEccdb.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/imj/DefFlattenEccdb.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/imj/DefCutEccdb.cpp
       ${CMAKE_CURRENT_LIST_DIR}/imj/MetalFillEccdb.cpp
-      ${CMAKE_CURRENT_LIST_DIR}/imj/metal/MetalFillKernel.cpp
       ${CMAKE_CURRENT_LIST_DIR}/imj/AntennaEccdb.cpp
-      ${CMAKE_CURRENT_LIST_DIR}/imj/AntennaIdb.cpp
-      ${CMAKE_CURRENT_LIST_DIR}/imj/antenna/AntennaKernel.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/imj/AntennaRepairEccdb.cpp
   )
   target_link_libraries(eccdb_imj_adapter
       PUBLIC
@@ -64,6 +70,8 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
       PRIVATE
         imj_source
         eccdb_core
+        eccdb_def_import
+        eccdb_idrc_adapter
   )
   target_include_directories(eccdb_imj_adapter
       PUBLIC
@@ -118,12 +126,14 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
 
   add_library(eccdb_ista_adapter
       ${CMAKE_CURRENT_LIST_DIR}/ista/STAInterfaceEccdb.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/ista/StaHierarchyEccdb.cpp
   )
   target_link_libraries(eccdb_ista_adapter
       PUBLIC
         ista_interface
       PRIVATE
         eccdb_core
+        verilog
   )
   target_include_directories(eccdb_ista_adapter
       PUBLIC
@@ -139,6 +149,10 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   add_subdirectory(icts)
 
   if(ECCDB_BUILD_TESTS)
+    add_subdirectory(
+        ${ECCDB_SOURCE_DIR}/tests/adapters/ircx
+        ${CMAKE_CURRENT_BINARY_DIR}/ircx_adapter_tests
+    )
     add_subdirectory(
         ${ECCDB_SOURCE_DIR}/tests/adapters/ifp
         ${CMAKE_CURRENT_BINARY_DIR}/ifp_adapter_tests
@@ -160,21 +174,24 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   # One link target is the public full ecc-tools boundary.  Keep the
   # per-operation targets above so tests and selective consumers can choose a
   # single adaptor, while scripting/frontends can depend on this aggregate.
-  add_library(eccdb_adapters INTERFACE)
+  add_library(eccdb_adapters INTERFACE CMakeLists.txt)
   add_library(EccDB::adapters ALIAS eccdb_adapters)
   target_compile_features(eccdb_adapters INTERFACE cxx_std_20)
   target_include_directories(eccdb_adapters INTERFACE
       $<BUILD_INTERFACE:${ECCDB_SOURCE_DIR}>
   )
-  target_link_libraries(eccdb_adapters INTERFACE
+  set(eccdb_adapter_targets
       eccdb_idrc_adapter
       eccdb_iemir_adapter
       eccdb_ilvs_adapter
       eccdb_imj_adapter
+      eccdb_ircx_adapter
       eccdb_ifp_adapter
       eccdb_ipw_adapter
       eccdb_irt_adapter
       eccdb_ista_adapter
       eccdb_icts_adapter
   )
+  target_link_libraries(eccdb_adapters INTERFACE ${eccdb_adapter_targets})
+  add_dependencies(eccdb_adapters ${eccdb_adapter_targets})
 endif()

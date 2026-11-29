@@ -38,9 +38,10 @@ namespace idb {
 class IdbDesign;
 }  // namespace idb
 
+#include "ARProgress.hpp"
+
 namespace imj {
 
-inline constexpr double kAntennaRepairEps = 1e-9;
 
 struct PGSpecialNets
 {

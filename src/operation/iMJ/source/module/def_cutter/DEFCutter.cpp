@@ -44,11 +44,11 @@ void DEFCutter::destroyInst()
   _dc_instance = nullptr;
 }
 
-void DEFCutter::cut(std::map<std::string, std::any>& config_map)
+void DEFCutter::cut(std::map<std::string, std::any>& config_map, DCDesignSource* source)
 {
   Monitor monitor;
   MJLOG.info(Loc::current(), "Starting...");
-  DCModel dc_model = initDCModel(config_map);
+  DCModel dc_model = initDCModel(config_map, source);
   cutGridList(dc_model);
   selectObjectList(dc_model.get_instance_list(), dc_model.get_die());
   selectObjectList(dc_model.get_io_pin_list(), dc_model.get_die());
@@ -58,18 +58,24 @@ void DEFCutter::cut(std::map<std::string, std::any>& config_map)
   cutObjectList(dc_model.get_fill_list(), dc_model.get_die());
   cutObjectList(dc_model.get_region_list(), dc_model.get_die());
   cutObjectList(dc_model.get_slot_list(), dc_model.get_die());
-  placeIOPinList(dc_model);
-  updateDesign(dc_model);
+  placeIOPinList(dc_model, source);
+  if (source) source->commit(dc_model);
+  else updateDesign(dc_model);
   writeReport(dc_model);
   MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-DCModel DEFCutter::initDCModel(std::map<std::string, std::any>& config_map)
+DCModel DEFCutter::initDCModel(std::map<std::string, std::any>& config_map, DCDesignSource* source)
 {
   DCModel dc_model;
-  MJI.wrapCutDesign(dc_model);
+  if (source) {
+    source->wrap(dc_model);
+  } else {
+    MJI.wrapCutDesign(dc_model);
+    wrapLegacyRoutingLayers(dc_model);
+  }
   for (const auto& [key, value] : config_map) {
-    if (key != "-rect") {
+    if (key != "-rect" && key != "-temp_directory_path") {
       MJLOG.error(Loc::current(), "Unsupported cut_def option: ", key);
     }
   }
@@ -310,8 +316,8 @@ void DEFCutter::buildIOPinList(DCModel& dc_model)
 std::string DEFCutter::getIOPinLayerName(DCModel& dc_model, std::vector<int32_t>& net_idx_list)
 {
   std::map<int32_t, std::string> layer_order_map;
-  for (idb::IdbLayer* layer : dmInst->get_idb_layout()->get_layers()->get_routing_layers()) {
-    layer_order_map[layer->get_order()] = layer->get_name();
+  for (const auto& [name, layer] : dc_model.routingLayers()) {
+    layer_order_map[layer.order] = name;
   }
   std::vector<std::string> layer_name_list;
   std::map<std::string, int32_t> layer_idx_map;
@@ -432,7 +438,7 @@ void DEFCutter::cutObjectList(std::vector<DCObject>& object_list, DCRect& bounda
   }
 }
 
-void DEFCutter::placeIOPinList(DCModel& dc_model)
+void DEFCutter::placeIOPinList(DCModel& dc_model, const DCDesignSource* source)
 {
   int32_t unplaced_pin_num = 0;
   for (DCIOPin& pin : dc_model.get_cut_pin_list()) {
@@ -443,13 +449,13 @@ void DEFCutter::placeIOPinList(DCModel& dc_model)
   }
   DCIOModel io_model;
   io_model.set_slot_list(buildIOSlotList(dc_model));
-  buildIOSlotRTree(io_model);
+  buildIOSlotRTree(dc_model, io_model);
   std::vector<DCIOSlot>& slot_list = io_model.get_slot_list();
-  std::map<std::string, std::vector<DCRect>> obstacle_map = buildIOObstacleMap(dc_model);
+  std::map<std::string, std::vector<DCRect>> obstacle_map = buildIOObstacleMap(dc_model, source);
   for (auto& [layer_name, rect_list] : obstacle_map) {
     for (DCRect& rect : rect_list) {
       DCLayerRect obstacle(layer_name, rect);
-      blockIOSlotList(io_model, obstacle);
+      blockIOSlotList(dc_model, io_model, obstacle);
     }
   }
   for (DCIOPin& pin : dc_model.get_cut_pin_list()) {
@@ -476,51 +482,67 @@ void DEFCutter::placeIOPinList(DCModel& dc_model)
     DCLayerRect shape = slot_list[best_idx].get_shape();
     pin.get_shape_list().push_back(shape);
     unplaced_pin_num--;
-    blockIOSlotList(io_model, shape);
+    blockIOSlotList(dc_model, io_model, shape);
+  }
+}
+
+void DEFCutter::wrapLegacyRoutingLayers(DCModel& model)
+{
+  auto* layout = dmInst->get_idb_layout();
+  model.manufacturingGrid() = std::max(layout->get_munufacture_grid(), 1);
+  for (auto* base : layout->get_layers()->get_routing_layers()) {
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(base);
+    model.routingLayers().emplace(layer->get_name(), DCRoutingLayer{
+        .order = static_cast<int32_t>(layer->get_order()), .horizontal = layer->is_horizontal(),
+        .vertical = layer->is_vertical(), .width = layer->get_min_width() > 0 ? layer->get_min_width() : layer->get_width(),
+        .area = layer->get_area(), .offset = layer->get_offset_prefer(), .pitch = layer->get_pitch_prefer(),
+        .max_spacing = getIOMaxSpacing(layer),
+        .spacing = [layer](int32_t width, int32_t length) { return layer->get_spacing(width, length); }});
+  }
+  for (auto& grid : model.get_track_list()) {
+    for (auto* layer : layout->get_track_grid_list()->get_track_grid_list()[grid.get_source_idx()]->get_layer_list()) {
+      grid.layers.push_back(layer->get_name());
+    }
   }
 }
 
 std::vector<DCIOSlot> DEFCutter::buildIOSlotList(DCModel& dc_model)
 {
-  idb::IdbLayout* layout = dmInst->get_idb_layout();
   std::vector<DCIOSlot> slot_list;
-  for (idb::IdbLayer* base : layout->get_layers()->get_routing_layers()) {
-    idb::IdbLayerRouting* layer = dynamic_cast<idb::IdbLayerRouting*>(base);
-    if (!layer->is_horizontal() && !layer->is_vertical()) {
-      continue;
-    }
-    int32_t axis = layer->is_horizontal() ? 1 : 0;
+  std::map<int32_t, std::string> layer_order;
+  for (const auto& [name, layer] : dc_model.routingLayers()) layer_order.emplace(layer.order, name);
+  for (const auto& [order, name] : layer_order) {
+    const auto& layer = dc_model.routingLayers().at(name);
+    if (!layer.horizontal && !layer.vertical) continue;
+    const int32_t axis = layer.horizontal ? 1 : 0;
     bool has_track = false;
-    for (DCGrid& grid : dc_model.get_track_list()) {
-      idb::IdbTrackGrid* track = layout->get_track_grid_list()->get_track_grid_list()[grid.get_source_idx()];
-      if (grid.get_axis() != axis || std::find(track->get_layer_list().begin(), track->get_layer_list().end(), layer) == track->get_layer_list().end()) {
-        continue;
-      }
+    for (const auto& grid : dc_model.get_track_list()) {
+      if (grid.get_axis() != axis || std::ranges::find(grid.layers, name) == grid.layers.end()) continue;
       has_track = true;
-      buildIOEdgeSlotList(dc_model, layer, grid.get_origin()[axis], grid.get_step()[axis], grid.get_count()[axis], slot_list);
+      buildIOEdgeSlotList(dc_model, name, layer, grid.get_origin()[axis], grid.get_step()[axis], grid.get_count()[axis], slot_list);
     }
     if (!has_track) {
-      int32_t origin = std::max(layer->get_offset_prefer(), 0);
-      int32_t pitch = layer->get_pitch_prefer();
-      int32_t high = axis == 0 ? dc_model.get_die().get_ur_x() : dc_model.get_die().get_ur_y();
+      const int32_t origin = std::max(layer.offset, 0);
+      const int32_t pitch = layer.pitch;
+      const int32_t high = axis == 0 ? dc_model.get_die().get_ur_x() : dc_model.get_die().get_ur_y();
       if (pitch > 0 && high >= origin) {
-        int32_t count = static_cast<int32_t>((static_cast<double>(high) - origin) / pitch) + 1;
-        buildIOEdgeSlotList(dc_model, layer, origin, pitch, count, slot_list);
+        const auto count = static_cast<int32_t>((static_cast<double>(high) - origin) / pitch) + 1;
+        buildIOEdgeSlotList(dc_model, name, layer, origin, pitch, count, slot_list);
       }
     }
   }
   return slot_list;
 }
 
-void DEFCutter::buildIOEdgeSlotList(DCModel& dc_model, idb::IdbLayerRouting* layer, int32_t origin, int32_t pitch, int32_t count,
+void DEFCutter::buildIOEdgeSlotList(DCModel& dc_model, const std::string& name, const DCRoutingLayer& layer, int32_t origin, int32_t pitch, int32_t count,
                                    std::vector<DCIOSlot>& slot_list)
 {
-  int32_t width = layer->get_min_width() > 0 ? layer->get_min_width() : layer->get_width();
+  int32_t width = layer.width;
   if (width <= 0 || pitch <= 0 || count <= 0) {
     return;
   }
   DCRect& die = dc_model.get_die();
-  bool horizontal = layer->is_horizontal();
+  bool horizontal = layer.horizontal;
   int32_t low = horizontal ? die.get_ll_y() : die.get_ll_x();
   int32_t high = horizontal ? die.get_ur_y() : die.get_ur_x();
   int32_t lower_half = width / 2;
@@ -544,52 +566,48 @@ void DEFCutter::buildIOEdgeSlotList(DCModel& dc_model, idb::IdbLayerRouting* lay
         rect = DCRect(coord - lower_half, y, coord + upper_half, y + depth);
       }
       DCIOSlot slot;
-      slot.set_shape(DCLayerRect(layer->get_name(), rect));
+      slot.set_shape(DCLayerRect(name, rect));
       slot_list.push_back(slot);
     }
   }
 }
 
-int32_t DEFCutter::getIOPinDepth(DCModel& dc_model, idb::IdbLayerRouting* layer, int32_t width, bool low_side)
+int32_t DEFCutter::getIOPinDepth(DCModel& dc_model, const DCRoutingLayer& layer, int32_t width, bool low_side)
 {
   DCRect& die = dc_model.get_die();
-  int32_t boundary = layer->is_horizontal() ? (low_side ? die.get_ll_x() : die.get_ur_x()) : (low_side ? die.get_ll_y() : die.get_ur_y());
+  int32_t boundary = layer.horizontal ? (low_side ? die.get_ll_x() : die.get_ur_x()) : (low_side ? die.get_ll_y() : die.get_ur_y());
   int32_t half_width = (width + 1) / 2;
-  int32_t min_depth = std::max(width, static_cast<int32_t>(std::ceil(layer->get_area() / static_cast<double>(width))));
+  int32_t min_depth = std::max(width, static_cast<int32_t>(std::ceil(layer.area / static_cast<double>(width))));
   int32_t min_distance = std::max(half_width, min_depth - half_width);
   double target = static_cast<double>(boundary) + (low_side ? min_distance : -min_distance);
   int32_t best_order_distance = std::numeric_limits<int32_t>::max();
   int32_t depth = min_depth;
-  idb::IdbLayout* layout = dmInst->get_idb_layout();
   for (DCGrid& grid : dc_model.get_track_list()) {
     int32_t axis = grid.get_axis();
-    if (axis != (layer->is_horizontal() ? 0 : 1) || grid.get_count()[axis] <= 0 || grid.get_step()[axis] <= 0) {
+    if (axis != (layer.horizontal ? 0 : 1) || grid.get_count()[axis] <= 0 || grid.get_step()[axis] <= 0) {
       continue;
     }
-    idb::IdbTrackGrid* track = layout->get_track_grid_list()->get_track_grid_list()[grid.get_source_idx()];
-    for (idb::IdbLayer* base : track->get_layer_list()) {
-      idb::IdbLayerRouting* access_layer = dynamic_cast<idb::IdbLayerRouting*>(base);
-      if (access_layer == nullptr || access_layer->is_horizontal() == layer->is_horizontal()) {
-        continue;
-      }
+    for (const auto& name : grid.layers) {
+      const auto& access_layer = dc_model.routingLayers().at(name);
+      if (access_layer.horizontal == layer.horizontal) continue;
       double idx = (target - grid.get_origin()[axis]) / grid.get_step()[axis];
       idx = low_side ? std::max(0.0, std::ceil(idx)) : std::min(static_cast<double>(grid.get_count()[axis] - 1), std::floor(idx));
       if (idx < 0 || idx >= grid.get_count()[axis]) {
         continue;
       }
       int32_t candidate = static_cast<int32_t>(std::abs(grid.get_origin()[axis] + idx * grid.get_step()[axis] - boundary)) + half_width;
-      int32_t order_distance = std::abs(static_cast<int32_t>(access_layer->get_order()) - static_cast<int32_t>(layer->get_order()));
+      int32_t order_distance = std::abs(access_layer.order - layer.order);
       if (order_distance < best_order_distance || (order_distance == best_order_distance && candidate < depth)) {
         best_order_distance = order_distance;
         depth = candidate;
       }
     }
   }
-  int32_t grid = std::max(layout->get_munufacture_grid(), 1);
+  int32_t grid = dc_model.manufacturingGrid();
   return static_cast<int32_t>(std::ceil(depth / static_cast<double>(grid))) * grid;
 }
 
-void DEFCutter::buildIOSlotRTree(DCIOModel& io_model)
+void DEFCutter::buildIOSlotRTree(DCModel& model, DCIOModel& io_model)
 {
   std::map<std::string, std::vector<DCIOModel::SlotRTree::value_type>> layer_value_map;
   std::vector<DCIOSlot>& slot_list = io_model.get_slot_list();
@@ -601,8 +619,7 @@ void DEFCutter::buildIOSlotRTree(DCIOModel& io_model)
   }
   for (auto& [layer_name, value_list] : layer_value_map) {
     io_model.get_layer_slot_rtree_map().emplace(layer_name, DCIOModel::SlotRTree(value_list.begin(), value_list.end()));
-    idb::IdbLayerRouting* layer = dynamic_cast<idb::IdbLayerRouting*>(dmInst->get_idb_layout()->get_layers()->find_layer(layer_name));
-    io_model.get_layer_max_spacing_map()[layer_name] = getIOMaxSpacing(layer);
+    io_model.get_layer_max_spacing_map()[layer_name] = model.routingLayers().at(layer_name).max_spacing;
   }
 }
 
@@ -623,7 +640,7 @@ int32_t DEFCutter::getIOMaxSpacing(idb::IdbLayerRouting* layer)
   return max_spacing;
 }
 
-std::map<std::string, std::vector<DCRect>> DEFCutter::buildIOObstacleMap(DCModel& dc_model)
+std::map<std::string, std::vector<DCRect>> DEFCutter::buildIOObstacleMap(DCModel& dc_model, const DCDesignSource* source)
 {
   std::map<std::string, std::vector<DCRect>> obstacle_map;
   for (DCNet& net : dc_model.get_net_list()) {
@@ -647,6 +664,10 @@ std::map<std::string, std::vector<DCRect>> DEFCutter::buildIOObstacleMap(DCModel
     for (DCLayerRect& shape : pin.get_shape_list()) {
       obstacle_map[shape.get_layer_name()].push_back(shape.get_rect());
     }
+  }
+  if (source) {
+    source->appendIOObstacles(dc_model, obstacle_map);
+    return obstacle_map;
   }
   idb::IdbDesign* design = dmInst->get_idb_design();
   for (DCObject& object : dc_model.get_instance_list()) {
@@ -704,7 +725,7 @@ std::map<std::string, std::vector<DCRect>> DEFCutter::buildIOObstacleMap(DCModel
   return obstacle_map;
 }
 
-void DEFCutter::blockIOSlotList(DCIOModel& io_model, DCLayerRect& obstacle)
+void DEFCutter::blockIOSlotList(DCModel& model, DCIOModel& io_model, DCLayerRect& obstacle)
 {
   auto layer_iter = io_model.get_layer_slot_rtree_map().find(obstacle.get_layer_name());
   if (layer_iter == io_model.get_layer_slot_rtree_map().end()) {
@@ -721,25 +742,24 @@ void DEFCutter::blockIOSlotList(DCIOModel& io_model, DCLayerRect& obstacle)
   DCIOModel::SlotRTree& slot_rtree = layer_iter->second;
   for (auto iter = slot_rtree.qbegin(bgi::intersects(query_rect)); iter != slot_rtree.qend(); ++iter) {
     DCIOSlot& slot = io_model.get_slot_list()[iter->second];
-    if (slot.get_available() && !hasIOPinSpacing(slot.get_shape(), obstacle)) {
+    if (slot.get_available() && !hasIOPinSpacing(model.routingLayers().at(obstacle.get_layer_name()), slot.get_shape(), obstacle)) {
       slot.set_available(false);
     }
   }
 }
 
-bool DEFCutter::hasIOPinSpacing(DCLayerRect& first, DCLayerRect& second)
+bool DEFCutter::hasIOPinSpacing(const DCRoutingLayer& layer, DCLayerRect& first, DCLayerRect& second)
 {
   if (first.get_layer_name() != second.get_layer_name()) {
     return true;
   }
   DCRect& first_rect = first.get_rect();
   DCRect& second_rect = second.get_rect();
-  idb::IdbLayerRouting* layer = dynamic_cast<idb::IdbLayerRouting*>(dmInst->get_idb_layout()->get_layers()->find_layer(first.get_layer_name()));
   int32_t first_width = std::min(first_rect.get_ur_x() - first_rect.get_ll_x(), first_rect.get_ur_y() - first_rect.get_ll_y());
   int32_t second_width = std::min(second_rect.get_ur_x() - second_rect.get_ll_x(), second_rect.get_ur_y() - second_rect.get_ll_y());
-  int32_t parallel_length = layer->is_horizontal() ? std::min(first_rect.get_ur_x(), second_rect.get_ur_x()) - std::max(first_rect.get_ll_x(), second_rect.get_ll_x())
+  int32_t parallel_length = layer.horizontal ? std::min(first_rect.get_ur_x(), second_rect.get_ur_x()) - std::max(first_rect.get_ll_x(), second_rect.get_ll_x())
                                                  : std::min(first_rect.get_ur_y(), second_rect.get_ur_y()) - std::max(first_rect.get_ll_y(), second_rect.get_ll_y());
-  int32_t spacing = layer->get_spacing(std::max(first_width, second_width), std::max(parallel_length, 0));
+  int32_t spacing = layer.spacing(std::max(first_width, second_width), std::max(parallel_length, 0));
   double x_gap = std::max(static_cast<double>(first_rect.get_ll_x()) - second_rect.get_ur_x(), static_cast<double>(second_rect.get_ll_x()) - first_rect.get_ur_x());
   double y_gap = std::max(static_cast<double>(first_rect.get_ll_y()) - second_rect.get_ur_y(), static_cast<double>(second_rect.get_ll_y()) - first_rect.get_ur_y());
   return !first_rect.intersect(second_rect).isValid() && (x_gap >= spacing || y_gap >= spacing);

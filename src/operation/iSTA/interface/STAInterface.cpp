@@ -191,11 +191,8 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   DelayCalculator::initInst();
   SdcCommand::initInst();
   sdc::registerSdcCommands(SdcCommand::getInst());
-  if (config_map.contains("-hierarchy_verilog")) {
+  if (!_database_wrapper && config_map.contains("-hierarchy_verilog")) {
     const auto file = std::any_cast<std::string>(config_map.at("-hierarchy_verilog"));
-    if (!file.empty() && _database_wrapper) {
-      throw std::invalid_argument("-hierarchy_verilog is unsupported with an external design source");
-    }
     if (!file.empty())
       readHierarchy(STADM.getDatabase().network(), *dmInst->get_idb_layout(), file);
   }
@@ -433,16 +430,20 @@ void STAInterface::wrapDatabase()
   wrapDatabase(InputScope::kTiming);
 }
 
-void STAInterface::wrapDatabase(InputScope scope)
+void STAInterface::wrapDatabase(InputScope scope, std::string hierarchy_verilog)
 {
   if (_database_wrapper) {
-    STADM.getDatabase().sdc().set_sdc_file_path(_native_timing_inputs.sdc_path);
-    if (scope == InputScope::kConstraints) {
-      _database_wrapper(NativeTimingInputs{.liberty_libraries = _native_timing_inputs.liberty_libraries,
-                                          .sdc_path = _native_timing_inputs.sdc_path});
-    } else {
-      _database_wrapper(_native_timing_inputs);
+    auto inputs = _native_timing_inputs;
+    STADM.getDatabase().sdc().set_sdc_file_path(inputs.sdc_path);
+    if (!hierarchy_verilog.empty()) {
+      inputs.hierarchy_verilog = std::move(hierarchy_verilog);
     }
+    if (scope == InputScope::kConstraints) {
+      inputs.spef_reader = nullptr;
+      inputs.vcd_reader = nullptr;
+      inputs.spef_path.clear();
+    }
+    _database_wrapper(inputs);
     return;
   }
 
@@ -456,7 +457,8 @@ void STAInterface::readDesign(std::map<std::string, std::any>& config_map, Input
   Monitor monitor;
   STALOG.info(Loc::current(), "Starting...");
   STADM.readConfig(config_map);
-  wrapDatabase(scope);
+  const auto hierarchy = config_map.find("-hierarchy_verilog");
+  wrapDatabase(scope, _database_wrapper && hierarchy != config_map.end() ? std::any_cast<std::string>(hierarchy->second) : "");
   if (_database_wrapper) {
     ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).checkCellReferences();
   }

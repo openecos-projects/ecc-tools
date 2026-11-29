@@ -13,6 +13,7 @@ target_include_directories(
     ${CMAKE_CURRENT_LIST_DIR}
   PRIVATE
     ${HOME_DATABASE}/manager/parser/liberty
+    ${HOME_DATABASE}/manager/parser
     ${HOME_OPERATION}/iSTA/source
     ${ECCDB_SOURCE_DIR}/adapters/ista
 )
@@ -29,7 +30,6 @@ target_link_libraries(
     ista_data_manager
     icts_source_data_manager_design
     icts_source_toolkit_logger
-    idm
     liberty
     salt
 )

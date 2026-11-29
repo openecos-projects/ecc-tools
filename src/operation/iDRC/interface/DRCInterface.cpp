@@ -148,7 +148,9 @@ void DRCInterface::runDRC()
   outputViolationJson(type_violation_map);
   ecc::replay::analysisPhase("drc_report_completed", "run DRC");
   outputViolationFile(type_violation_map);
-  outputTofeature(type_violation_map);
+  if (!_design_source) {
+    outputTofeature(type_violation_map);
+  }
 
   DRCLOG.setQuiet(origin_quiet);
 }

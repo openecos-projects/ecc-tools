@@ -23,6 +23,12 @@ namespace ircx {
 class LayerTable
 {
  public:
+  struct DesignLayerRules
+  {
+    int32_t width = 0;
+    int32_t spacing = 0;
+  };
+
   LayerTable() = default;
   ~LayerTable() = default;
   // getter
@@ -57,6 +63,12 @@ class LayerTable
     _design_idx_to_name_map[design_idx] = design_name;
     _design_name_to_idx_map[design_name] = design_idx;
   }
+  void set_design_layer_rules(int32_t design_idx, DesignLayerRules rules) { _design_layer_rules[design_idx] = rules; }
+  DesignLayerRules get_design_layer_rules(int32_t design_idx) const
+  {
+    const auto it = _design_layer_rules.find(design_idx);
+    return it == _design_layer_rules.end() ? DesignLayerRules{} : it->second;
+  }
   void register_process_layer(int32_t process_idx, const std::string& process_name)
   {
     _process_idx_to_name_map[process_idx] = process_name;
@@ -81,6 +93,7 @@ class LayerTable
   }
 
  private:
+  std::unordered_map<int32_t, DesignLayerRules> _design_layer_rules;
   std::unordered_map<int32_t, std::string> _design_idx_to_name_map;
   std::unordered_map<std::string, int32_t> _design_name_to_idx_map;
   std::unordered_map<int32_t, std::string> _process_idx_to_name_map;

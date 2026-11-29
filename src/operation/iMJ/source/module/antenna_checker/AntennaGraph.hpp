@@ -40,6 +40,10 @@ struct AntennaGraphNode
   double diff_area = 0.0;
   bool provides_diff = false;
   std::vector<AntennaShape> shapes;
+  int pin_id = -1;
+  int layer_order = -1;
+  std::string pin_name;
+  std::string instance_name;
 };
 
 struct AntennaGraphEdge

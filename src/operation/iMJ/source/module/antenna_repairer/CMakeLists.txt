@@ -8,6 +8,7 @@ endif()
 
 add_library(imj_antenna_repairer
     ${IMJ_MODULE}/antenna_repairer/ARReporter.cpp
+    ${IMJ_MODULE}/antenna_repairer/ARProgress.cpp
     ${IMJ_MODULE}/antenna_repairer/AntennaRepairer.cpp
     ${IMJ_MODULE}/antenna_repairer/DiodeLibrary.cpp
     ${IMJ_MODULE}/antenna_repairer/LocalStubRouter.cpp

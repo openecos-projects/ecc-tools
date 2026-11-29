@@ -18,8 +18,17 @@
 
 #include "DCModel.hpp"
 #include "DCIOModel.hpp"
-#include "IdbDesign.h"
-#include "IdbLayout.h"
+#include <any>
+#include <map>
+
+namespace idb {
+class IdbDesign;
+class IdbLayout;
+class IdbLayerRouting;
+class IdbNet;
+class IdbPin;
+class IdbSpecialNet;
+}  // namespace idb
 
 namespace imj {
 
@@ -32,7 +41,7 @@ class DEFCutter
   static DEFCutter& getInst();
   static void destroyInst();
   // function
-  void cut(std::map<std::string, std::any>& config_map);
+  void cut(std::map<std::string, std::any>& config_map, DCDesignSource* source = nullptr);
 
  private:
   static DEFCutter* _dc_instance;
@@ -44,7 +53,8 @@ class DEFCutter
   DEFCutter& operator=(const DEFCutter& other) = delete;
   DEFCutter& operator=(DEFCutter&& other) = delete;
   // function
-  DCModel initDCModel(std::map<std::string, std::any>& config_map);
+  DCModel initDCModel(std::map<std::string, std::any>& config_map, DCDesignSource* source);
+  void wrapLegacyRoutingLayers(DCModel& model);
   void cutGridList(DCModel& dc_model);
   void cutGrid(DCGrid& grid, DCRect& boundary, bool is_row);
   void selectObjectList(std::vector<DCObject>& object_list, DCRect& boundary);
@@ -56,16 +66,16 @@ class DEFCutter
   DCPinType getIOPinType(DCModel& dc_model, std::vector<int32_t>& net_idx_list);
   std::array<int32_t, 2> getIOPinTargetCoord(DCModel& dc_model, std::vector<int32_t>& net_idx_list);
   void cutObjectList(std::vector<DCObject>& object_list, DCRect& boundary);
-  void placeIOPinList(DCModel& dc_model);
+  void placeIOPinList(DCModel& dc_model, const DCDesignSource* source);
   std::vector<DCIOSlot> buildIOSlotList(DCModel& dc_model);
-  void buildIOEdgeSlotList(DCModel& dc_model, idb::IdbLayerRouting* layer, int32_t origin, int32_t pitch, int32_t count,
+  void buildIOEdgeSlotList(DCModel& dc_model, const std::string& name, const DCRoutingLayer& layer, int32_t origin, int32_t pitch, int32_t count,
                            std::vector<DCIOSlot>& slot_list);
-  int32_t getIOPinDepth(DCModel& dc_model, idb::IdbLayerRouting* layer, int32_t width, bool low_side);
-  void buildIOSlotRTree(DCIOModel& io_model);
+  int32_t getIOPinDepth(DCModel& dc_model, const DCRoutingLayer& layer, int32_t width, bool low_side);
+  void buildIOSlotRTree(DCModel& model, DCIOModel& io_model);
   int32_t getIOMaxSpacing(idb::IdbLayerRouting* layer);
-  std::map<std::string, std::vector<DCRect>> buildIOObstacleMap(DCModel& dc_model);
-  void blockIOSlotList(DCIOModel& io_model, DCLayerRect& obstacle);
-  bool hasIOPinSpacing(DCLayerRect& first, DCLayerRect& second);
+  std::map<std::string, std::vector<DCRect>> buildIOObstacleMap(DCModel& dc_model, const DCDesignSource* source);
+  void blockIOSlotList(DCModel& model, DCIOModel& io_model, DCLayerRect& obstacle);
+  bool hasIOPinSpacing(const DCRoutingLayer& layer, DCLayerRect& first, DCLayerRect& second);
   double getIOPinDistance(DCIOPin& pin, const DCRect& rect);
   void updateDesign(DCModel& dc_model);
   void buildFloorplan(DCModel& dc_model, idb::IdbLayout* layout);

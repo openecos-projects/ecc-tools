@@ -1362,6 +1362,59 @@ TEST(SelfCheck, RoutedBoundingBoxesSurviveSnapshotAndDetectDifferences)
   EXPECT_NONFATAL_FAILURE(expectRoutedSnapshotsEqual(expected, actual), "net_bounding_boxes");
 }
 
+TEST(EarlyRouteCongestion, ExportsNativeGridWithoutCsv)
+{
+  TemporaryWorkspace workspace;
+  const auto lef = workspace.path("egr.lef");
+  const auto def = workspace.path("egr.def");
+  const auto output = workspace.path("egr-output");
+  writeText(lef, kGeneratedViaLef);
+  auto design_text = std::string{kWritebackDef};
+  const auto expand = [&](std::string_view before, std::string_view after) {
+    design_text.replace(design_text.find(before), before.size(), after);
+  };
+  expand("( 2000 2000 )", "( 12000 12000 )");
+  expand("DO 10 BY", "DO 60 BY");
+  expand("TRACKS Y 100 DO 10", "TRACKS Y 100 DO 60");
+  expand("TRACKS X 100 DO 10", "TRACKS X 100 DO 60");
+  expand("( 800 800 )", "( 8800 8800 )");
+  expand("( 1200 1400 )", "( 9200 9400 )");
+  writeText(def, design_text);
+  EccdbDesignFixture fixture(lef, def);
+  eccdb::DatabaseContext context(fixture.technology, fixture.library, fixture.design);
+
+  eccdb::adapters::bindRtSource(RTI, &context);
+  std::map<std::string, std::any> config{{"-temp_directory_path", output.string()},
+                                        {"-thread_number", 1},
+                                        {"-output_inter_result", 0},
+                                        {"-enable_notification", 0},
+                                        {"-enable_timing", 0}};
+  RTI.initRT(config);
+  EXPECT_TRUE(RTI.exportEarlyRouteCongestionGrid().supply.empty());
+  RTI.runERT({{"-stage", std::string{"egr2D"}}, {"-resolve_congestion", std::string{"low"}}});
+  const auto grid = RTI.exportEarlyRouteCongestionGrid();
+  RTI.abortRT();
+  eccdb::adapters::bindRtSource(RTI, static_cast<eccdb::DatabaseContext*>(nullptr));
+  ASSERT_GT(grid.gcell_x, 0);
+  ASSERT_GT(grid.gcell_y, 0);
+  EXPECT_EQ(grid.die_bounds, (std::array<int32_t, 4>{0, 0, 12000, 12000}));
+  EXPECT_EQ(grid.x_boundaries.size(), static_cast<size_t>(grid.gcell_x) + 1);
+  EXPECT_EQ(grid.y_boundaries.size(), static_cast<size_t>(grid.gcell_y) + 1);
+  const auto cells = static_cast<size_t>(grid.gcell_x) * grid.gcell_y;
+  ASSERT_EQ(grid.supply.size(), cells);
+  ASSERT_EQ(grid.demand.size(), cells);
+  ASSERT_EQ(grid.overflow.size(), cells);
+  EXPECT_GT(*std::max_element(grid.supply.begin(), grid.supply.end()), 0);
+  EXPECT_GT(*std::max_element(grid.demand.begin(), grid.demand.end()), 0);
+  for (size_t i = 0; i < cells; ++i) {
+    EXPECT_GE(grid.overflow[i], 0);
+    EXPECT_LE(grid.overflow[i], grid.demand[i]);
+  }
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(output)) {
+    EXPECT_NE(entry.path().extension(), ".csv");
+  }
+}
+
 TEST(Writeback, NativeEccdbMatchesLegacyIdbDefAndRoundTrips)
 {
   TemporaryWorkspace workspace;

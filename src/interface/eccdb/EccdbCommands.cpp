@@ -37,6 +37,7 @@
 #include "MJInterface.hpp"
 #include "NetlistData.hpp"
 #include "PWInterface.hpp"
+#include "RCXInterface.hpp"
 #include "RTInterface.hpp"
 #include "STAInterface.hpp"
 #include "SpefParser.hh"
@@ -47,6 +48,7 @@
 #include "adapters/ilvs/LVSInterfaceEccdb.h"
 #include "adapters/imj/MJInterfaceEccdb.h"
 #include "adapters/ipw/PWInterfaceEccdb.h"
+#include "adapters/ircx/RCXInterfaceEccdb.h"
 #include "adapters/irt/RTInterfaceEccdb.h"
 #include "adapters/ista/STAInterfaceEccdb.h"
 #include "context/DatabaseContext.h"
@@ -553,6 +555,23 @@ void runDrc(eccdb::Database& database, const ConfigMap& config)
   });
 }
 
+void runRcx(eccdb::Database& database, const std::filesystem::path& config, const Json& options)
+{
+  if (!std::filesystem::is_regular_file(config)) {
+    throw std::invalid_argument("rcx requires an existing native iRCX JSON configuration path");
+  }
+  if (!options.empty()) {
+    throw std::invalid_argument("rcx configuration overrides are unsupported; update its iRCX JSON file instead");
+  }
+  auto& interface = RCXI;
+  runNativeStage([&] { interface.abortRCX(); }, [&] { eccdb::adapters::bindRcxSource(interface, nullptr); }, [&] {
+    eccdb::adapters::bindRcxSource(interface, &database.context());
+    interface.initRCX({{"-config", config.string()}});
+    interface.runRCX();
+    interface.destroyRCX();
+  });
+}
+
 void runSta(eccdb::Database& database, const Json& options, const ConfigMap& config)
 {
   LibertyInputs liberty{stringList(options, "liberty_files", true)};
@@ -585,7 +604,7 @@ void runPw(eccdb::Database& database, const Json& options, const ConfigMap& conf
   }
   LibertyInputs liberty{stringList(options, "liberty_files", true)};
   auto spef = loadSpef(options);
-  auto vcd = peak && !average ? nullptr : loadVcd(options);
+  auto vcd = loadVcd(options);
   auto& interface = PWI;
   runNativeStage(
       [&] { interface.abortPW(); },
@@ -628,8 +647,18 @@ void runMj(eccdb::Database& database, const Json& options, const ConfigMap& conf
       interface.insertMetal(config);
     } else if (operation == "antenna") {
       interface.checkAntenna(config);
+    } else if (operation == "flatten_def") {
+      interface.flattenDef(config);
+    } else if (operation == "repair_antenna") {
+      if (!interface.repairAntenna(config)) {
+        throw std::runtime_error("MJ antenna repair did not complete");
+      }
+    } else if (operation == "cut_def") {
+      interface.cutDEF(config);
+    } else if (operation == "analyze_driver") {
+      interface.analyzeDriver();
     } else {
-      throw std::invalid_argument("mj operation must be one of: filler, metal, antenna");
+      throw std::invalid_argument("mj operation must be one of: filler, metal, antenna, repair_antenna, flatten_def, analyze_driver, cut_def");
     }
     interface.destroyMJ();
   });
@@ -684,9 +713,7 @@ void runLvs(eccdb::Database& database, const Json& options, const ConfigMap& con
 
 std::vector<std::string> supportedTools()
 {
-  // RCX remains external; its extraction collateral is not represented by
-  // this scripting boundary. LVS accepts an independent reference Verilog.
-  return {"fp", "cts", "rt", "drc", "sta", "pw", "emir", "mj", "lvs"};
+  return {"fp", "cts", "rt", "drc", "sta", "pw", "emir", "mj", "lvs", "rcx"};
 }
 
 void runTool(eccdb::Database& database, const std::string& requested_tool,
@@ -695,9 +722,6 @@ void runTool(eccdb::Database& database, const std::string& requested_tool,
   const auto tool = lower(requested_tool);
   if (tool.empty()) {
     throw std::invalid_argument("EccDB tool name must not be empty");
-  }
-  if (tool == "rcx") {
-    throw std::invalid_argument("native EccDB RCX is not supported; provide external SPEF to sta or pw");
   }
   const auto tools = supportedTools();
   if (std::find(tools.begin(), tools.end(), tool) == tools.end()) {
@@ -709,6 +733,10 @@ void runTool(eccdb::Database& database, const std::string& requested_tool,
   // through the generic map would duplicate its parser. CTS only accepts the
   // explicit frontend inputs below; change native CTS fields in its JSON file.
   const Json raw_options = toolSection(readOptions(options_json), tool);
+  if (tool == "rcx") {
+    runRcx(database, config, raw_options);
+    return;
+  }
   if (tool == "fp" || tool == "cts") {
     const Json options = canonicalizeToolOptions(raw_options, "tool options");
     if (tool == "cts") {

@@ -17,6 +17,7 @@
 
 #include "ACModel.hpp"
 #include "ACUnionFind.hpp"
+#include "ACGraphNode.hpp"
 #include "AntennaChecker.hpp"
 #include "Utility.hpp"
 

@@ -16,6 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
+#include <memory>
+
+#include "RCXDesignSource.hpp"
 #include "RCXHeader.hpp"
 
 #if 1  // 前向声明
@@ -50,6 +53,8 @@ class RCXInterface
   void initRCX(std::map<std::string, std::any> config_map);
   void runRCX();
   void destroyRCX();
+  void abortRCX() noexcept;
+  void setDesignSource(std::shared_ptr<RCXDesignSource> source) { _design_source = std::move(source); }
   void compareSpef(std::map<std::string, std::any> config_map);
   void dumpNetShape();
   void runRCXFromTopo(std::map<std::string, std::any> config_map);
@@ -97,6 +102,7 @@ class RCXInterface
 
  private:
   static RCXInterface* _rcx_interface_instance;
+  std::shared_ptr<RCXDesignSource> _design_source;
 
   RCXInterface() = default;
   RCXInterface(const RCXInterface& other) = delete;

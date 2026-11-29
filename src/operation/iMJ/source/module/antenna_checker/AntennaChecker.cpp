@@ -18,6 +18,7 @@
 #include "AntennaChecker.hpp"
 
 #include <cstdio>
+#include "AntennaKernel.hpp"
 
 #include "ACEdge.hpp"
 #include "ACGraphNode.hpp"
@@ -622,14 +623,11 @@ void AntennaChecker::initLayers(ACModel& ac_model, idb::IdbDesign* design)
 void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::IdbNet* net,
                               std::vector<ACViolation>& out_violations)
 {
-  const int micron_dbu = ac_model.get_micron_dbu();
-  const std::vector<double>& thickness_by_order = ac_model.get_thickness_by_order();
-  const std::vector<bool>& conductive_order = ac_model.get_conductive_order();
+  const auto& conductive_order = ac_model.get_conductive_order();
   const int max_layer_order = ac_model.get_max_layer_order();
-  std::atomic<int64_t>& comps_without_gate = ac_model.get_comps_without_gate();
-  std::atomic<int64_t>& skipped_segments = ac_model.get_skipped_segments();
-  std::atomic<int64_t>& conductors_out_of_range = ac_model.get_conductors_out_of_range();
-  std::atomic<int64_t>& partial_areas_dropped = ac_model.get_partial_areas_dropped();
+  auto& skipped_segments = ac_model.get_skipped_segments();
+  auto& conductors_out_of_range = ac_model.get_conductors_out_of_range();
+  auto& partial_areas_dropped = ac_model.get_partial_areas_dropped();
   if (net == nullptr) {
     return;
   }
@@ -656,9 +654,6 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
   nodes.reserve(estimated_nodes);
   all_edges.reserve(estimated_nodes * 2);
 
-  int max_time = 0;
-  int max_shape_layer = 0;
-
   auto addEdge = [&](int a, int b, int t) {
     if (a < 0 || b < 0 || a == b) {
       return;
@@ -673,7 +668,6 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
       return;
     }
 
-    max_time = std::max(max_time, t);
     all_edges.push_back({a, b, t});
   };
 
@@ -722,8 +716,6 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
       n.shapes.push_back({order, r});
     }
 
-    max_time = std::max(max_time, order);
-    max_shape_layer = std::max(max_shape_layer, order);
 
     nodes.push_back(std::move(n));
     return static_cast<int>(nodes.size()) - 1;
@@ -753,7 +745,6 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
     n.is_cut = is_cut;
     n.declared_area = area;
 
-    max_time = std::max(max_time, order);
     nodes.push_back(std::move(n));
     return static_cast<int>(nodes.size()) - 1;
   };
@@ -1214,446 +1205,36 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
     }
   }
 
-  if (nodes.empty()) {
-    return;
+  AntennaGraphInput graph;
+  graph.net_name = net_name;
+  graph.nodes.reserve(nodes.size());
+  graph.edges.reserve(all_edges.size());
+  for (const auto& node : nodes) {
+    AntennaGraphNode normalized{.id = node.id,
+                                .time = node.time,
+                                .is_conductor = node.is_conductor,
+                                .is_routing = node.is_routing,
+                                .is_cut = node.is_cut,
+                                .is_side = node.is_side,
+                                .declared_area = node.declared_area,
+                                .gate_area = node.gate_area,
+                                .diff_area = node.diff_area,
+                                .provides_diff = node.provides_diff,
+                                .pin_id = node.pin_id,
+                                .layer_order = node.layer_order,
+                                .pin_name = node.pin_name,
+                                .instance_name = node.instance_name};
+    normalized.shapes.reserve(node.shapes.size());
+    for (const auto& shape : node.shapes) {
+      const auto& rect = shape.rect;
+      normalized.shapes.push_back({shape.layer_order, {rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y()}});
+    }
+    graph.nodes.push_back(std::move(normalized));
   }
-
-  int max_layer_idx = std::max(max_time, max_shape_layer);
-  if (max_layer_idx < 0) {
-    return;
+  for (const auto& edge : all_edges) {
+    graph.edges.push_back({edge.a, edge.b, edge.time});
   }
-
-  // 4. Same-layer geometric overlap edges
-  std::vector<std::vector<std::pair<BGRectInt, int>>> items_by_layer(static_cast<size_t>(max_layer_idx) + 1);
-
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    if (!nodes[i].is_conductor) {
-      continue;
-    }
-
-    for (const auto& s : nodes[i].shapes) {
-      if (s.layer_order < 0 || s.layer_order > max_layer_idx) {
-        continue;
-      }
-
-      BGPointInt p_min(s.rect.get_low_x(), s.rect.get_low_y());
-      BGPointInt p_max(s.rect.get_high_x(), s.rect.get_high_y());
-      BGRectInt b_rect(p_min, p_max);
-
-      items_by_layer[s.layer_order].emplace_back(b_rect, static_cast<int>(i));
-    }
-  }
-
-  constexpr size_t kBruteForceThreshold = 8;
-  using RTree = bgi::rtree<std::pair<BGRectInt, int>, bgi::quadratic<16>>;
-
-  std::vector<std::optional<RTree>> rtrees(static_cast<size_t>(max_layer_idx) + 1);
-
-  for (int layer = 0; layer <= max_layer_idx; ++layer) {
-    auto& items = items_by_layer[layer];
-    if (items.empty()) {
-      continue;
-    }
-
-    if (items.size() < kBruteForceThreshold) {
-      for (size_t a = 0; a < items.size(); ++a) {
-        for (size_t b = a + 1; b < items.size(); ++b) {
-          if (items[a].second == items[b].second) {
-            continue;
-          }
-
-          if (bg::intersects(items[a].first, items[b].first)) {
-            addEdge(items[a].second, items[b].second, layer);
-          }
-        }
-      }
-    } else {
-      rtrees[layer].emplace(items.begin(), items.end());
-    }
-  }
-
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    if (!nodes[i].is_conductor) {
-      continue;
-    }
-
-    for (const auto& s : nodes[i].shapes) {
-      if (s.layer_order < 0 || s.layer_order > max_layer_idx) {
-        continue;
-      }
-
-      auto& items = items_by_layer[s.layer_order];
-      if (items.size() < kBruteForceThreshold) {
-        continue;
-      }
-
-      BGPointInt p_min(s.rect.get_low_x(), s.rect.get_low_y());
-      BGPointInt p_max(s.rect.get_high_x(), s.rect.get_high_y());
-      BGRectInt b_rect(p_min, p_max);
-
-      std::vector<std::pair<BGRectInt, int>> results;
-      if (rtrees[s.layer_order].has_value()) {
-        rtrees[s.layer_order]->query(bgi::intersects(b_rect), std::back_inserter(results));
-      }
-
-      for (const auto& res : results) {
-        if (res.second > static_cast<int>(i)) {
-          addEdge(static_cast<int>(i), res.second, s.layer_order);
-        }
-      }
-    }
-  }
-
-  // 5. Bucket edges by time
-  std::vector<std::vector<ACEdge>> edges_by_time(static_cast<size_t>(max_time) + 1);
-  for (auto& e : all_edges) {
-    if (e.time >= 0 && e.time <= max_time) {
-      edges_by_time[e.time].push_back(std::move(e));
-    }
-  }
-  std::vector<ACEdge>().swap(all_edges);
-
-  std::vector<std::vector<int>> nodes_by_time(static_cast<size_t>(max_time) + 1);
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    if (!nodes[i].is_conductor) {
-      continue;
-    }
-
-    int t = nodes[i].time;
-    if (t >= 0 && t <= max_time) {
-      nodes_by_time[t].push_back(static_cast<int>(i));
-    }
-  }
-
-  ACUnionFind uf(static_cast<int>(nodes.size()), nodes);
-
-  std::vector<std::vector<int>> comps_by_root(nodes.size());
-  std::vector<int> active_roots;
-
-  std::vector<idb::IdbRect> routing_rects;
-  std::vector<idb::IdbRect> cut_rects;
-
-  auto edgeCmp = [](const ACEdge& a, const ACEdge& b) {
-    return std::tie(a.time, a.a, a.b) < std::tie(b.time, b.a, b.b);
-  };
-
-  auto edgeEq = [](const ACEdge& a, const ACEdge& b) {
-    return a.time == b.time && a.a == b.a && a.b == b.b;
-  };
-
-  // 6. Layer-by-layer antenna calculation
-  for (int T = 0; T <= max_time; ++T) {
-    auto& edges = edges_by_time[T];
-
-    if (!edges.empty()) {
-      std::sort(edges.begin(), edges.end(), edgeCmp);
-      edges.erase(std::unique(edges.begin(), edges.end(), edgeEq), edges.end());
-
-      for (const auto& e : edges) {
-        uf.merge(e.a, e.b);
-      }
-    }
-
-    if (nodes_by_time[T].empty()) {
-      continue;
-    }
-
-    const ACAntennaRule* routing_rule = pickRule(ac_model, T, true);
-    const ACAntennaRule* cut_rule = pickRule(ac_model, T, false);
-
-    active_roots.clear();
-
-    for (int u : nodes_by_time[T]) {
-      int root = uf.find(u);
-
-      if (comps_by_root[root].empty()) {
-        active_roots.push_back(root);
-      }
-
-      comps_by_root[root].push_back(u);
-    }
-
-    if (active_roots.empty()) {
-      continue;
-    }
-
-    if (routing_rule == nullptr && cut_rule == nullptr) {
-      for (int root : active_roots) {
-        ACUFNode& root_data = uf.d[root];
-        if (!Utility::equalDoubleByError(root_data.gate_area, 0.0, MJ_ERROR)) {
-          for (int u : comps_by_root[root]) {
-            if (nodes[u].is_conductor && nodes[u].declared_area > 0.0) {
-              if (nodes[u].is_cut) {
-                root_data.cum_cut_num += nodes[u].declared_area;
-              } else if (nodes[u].is_side) {
-                root_data.cum_side_num += nodes[u].declared_area;
-              } else if (nodes[u].is_routing) {
-                root_data.cum_area_num += nodes[u].declared_area;
-              }
-            }
-          }
-        }
-        comps_by_root[root].clear();
-      }
-      continue;
-    }
-
-    for (int root : active_roots) {
-      auto& comp_nodes = comps_by_root[root];
-      ACUFNode& root_data = uf.d[root];
-
-      routing_rects.clear();
-      cut_rects.clear();
-
-      bool has_bbox = false;
-      int32_t bbox_lx = std::numeric_limits<int32_t>::max();
-      int32_t bbox_ly = std::numeric_limits<int32_t>::max();
-      int32_t bbox_hx = std::numeric_limits<int32_t>::min();
-      int32_t bbox_hy = std::numeric_limits<int32_t>::min();
-
-      auto addRectToBBox = [&](const idb::IdbRect& r) {
-        int32_t lx = std::min(r.get_low_x(), r.get_high_x());
-        int32_t ly = std::min(r.get_low_y(), r.get_high_y());
-        int32_t hx = std::max(r.get_low_x(), r.get_high_x());
-        int32_t hy = std::max(r.get_low_y(), r.get_high_y());
-
-        bbox_lx = std::min(bbox_lx, lx);
-        bbox_ly = std::min(bbox_ly, ly);
-        bbox_hx = std::max(bbox_hx, hx);
-        bbox_hy = std::max(bbox_hy, hy);
-        has_bbox = true;
-      };
-
-      double declared_routing_area = 0.0;
-      double declared_side_area = 0.0;
-      double declared_cut_area = 0.0;
-
-      for (int u : comp_nodes) {
-        if (!nodes[u].is_conductor) {
-          continue;
-        }
-
-        if (nodes[u].declared_area > 0.0) {
-          if (nodes[u].is_cut) {
-            declared_cut_area += nodes[u].declared_area;
-          } else if (nodes[u].is_side) {
-            declared_side_area += nodes[u].declared_area;
-          } else if (nodes[u].is_routing) {
-            declared_routing_area += nodes[u].declared_area;
-          }
-        }
-
-        for (const auto& s : nodes[u].shapes) {
-          if (s.layer_order != T) {
-            continue;
-          }
-
-          if (nodes[u].is_routing) {
-            routing_rects.push_back(s.rect);
-            addRectToBBox(s.rect);
-          } else if (nodes[u].is_cut) {
-            cut_rects.push_back(s.rect);
-            addRectToBBox(s.rect);
-          }
-        }
-      }
-
-      if (!Utility::equalDoubleByError(root_data.gate_area, 0.0, MJ_ERROR)) {
-        if (routing_rule == nullptr) {
-          root_data.cum_area_num += declared_routing_area;
-          root_data.cum_side_num += declared_side_area;
-        }
-        if (cut_rule == nullptr) {
-          root_data.cum_cut_num += declared_cut_area;
-        }
-      }
-
-      double cut_area_um = declared_cut_area;
-      if (!cut_rects.empty()) {
-        double physical_cut_area_um = 0.0;
-        unionArea(cut_rects, micron_dbu, physical_cut_area_um);
-        cut_area_um += physical_cut_area_um;
-      }
-
-      double metal_area_um = declared_routing_area;
-      double side_area_um = declared_side_area;
-      if (!routing_rects.empty()) {
-        double physical_metal_area_um = 0.0;
-        double physical_metal_perimeter_um = 0.0;
-        unionAreaPerimeter(routing_rects, micron_dbu, physical_metal_area_um, physical_metal_perimeter_um);
-        metal_area_um += physical_metal_area_um;
-
-        double thickness_um = routing_rule ? routing_rule->thickness_um : 0.0;
-        if (thickness_um <= 0.0 && static_cast<size_t>(T) < thickness_by_order.size()) {
-          thickness_um = thickness_by_order[T];
-        }
-        side_area_um += physical_metal_perimeter_um * thickness_um;
-      }
-
-      const bool has_routing = !Utility::equalDoubleByError(metal_area_um, 0.0, MJ_ERROR) ||
-                               !Utility::equalDoubleByError(side_area_um, 0.0, MJ_ERROR);
-      const bool has_cut = !Utility::equalDoubleByError(cut_area_um, 0.0, MJ_ERROR);
-
-      if (!has_routing && !has_cut) {
-        comps_by_root[root].clear();
-        continue;
-      }
-
-      const bool diff_active = root_data.diff_connected ||
-                               !Utility::equalDoubleByError(root_data.diff_area, 0.0, MJ_ERROR);
-
-      auto factor = [&](double f, bool diffuse_only) {
-        if (f >= 0.0 && (!diffuse_only || diff_active)) {
-          return f;
-        }
-        return 1.0;
-      };
-
-      if (!has_bbox) {
-        for (int u : comp_nodes) {
-          if (has_bbox) break;
-          for (const auto& s : nodes[u].shapes) {
-            addRectToBBox(s.rect);
-          }
-        }
-      }
-
-      auto emit = [&](const std::string& layer_name, ACViolationType type, double ratio, double threshold) {
-        if (ratio > threshold) {
-          ACViolation v;
-          v.net_name = net_name;
-          v.layer_name = layer_name;
-          v.type = type;
-          v.ratio = ratio;
-          v.threshold = threshold;
-          v.gate_area = root_data.gate_area;
-          v.diff_area = root_data.diff_area;
-          v.metal_area = metal_area_um;
-          v.side_area = side_area_um;
-          v.cut_area = cut_area_um;
-          if (root_data.gate_node_idx >= 0) {
-            v.pin_name = nodes[root_data.gate_node_idx].pin_name;
-            v.instance_name = nodes[root_data.gate_node_idx].instance_name;
-          }
-
-          if (has_bbox) {
-            v.bbox_lx = bbox_lx;
-            v.lx = Utility::getRatio(bbox_lx, micron_dbu);
-            v.bbox_ly = bbox_ly;
-            v.ly = Utility::getRatio(bbox_ly, micron_dbu);
-            v.bbox_hx = bbox_hx;
-            v.hx = Utility::getRatio(bbox_hx, micron_dbu);
-            v.bbox_hy = bbox_hy;
-            v.hy = Utility::getRatio(bbox_hy, micron_dbu);
-          }
-
-          out_violations.push_back(v);
-        }
-      };
-
-      bool checked_any_gate = false;
-
-      // Cut layer PAR/CAR
-      if (has_cut && cut_rule != nullptr && !Utility::equalDoubleByError(cut_area_um, 0.0, MJ_ERROR)) {
-        const double gate_plus_diff_factor = (cut_rule->gate_plus_diff >= 0.0) ? cut_rule->gate_plus_diff : 0.0;
-        const double eff_gate = root_data.gate_area + gate_plus_diff_factor * root_data.diff_area;
-
-        if (!Utility::equalDoubleByError(root_data.gate_area, 0.0, MJ_ERROR) &&
-            !Utility::equalDoubleByError(eff_gate, 0.0, MJ_ERROR)) {
-          checked_any_gate = true;
-          const double cut_scale = factor(cut_rule->area_factor, cut_rule->area_factor_diffuse_only);
-          const double reduce_factor = Utility::getPWLValue(cut_rule->area_diff_reduce_pwl, root_data.diff_area, 1.0);
-          const double minus_diff = (cut_rule->area_minus_diff >= 0.0) ? cut_rule->area_minus_diff * root_data.diff_area : 0.0;
-          const double par_cut_num = (cut_scale * cut_area_um) * reduce_factor - minus_diff;
-          const double prev_cut_num = cut_rule->cum_routing_plus_cut ? root_data.cum_area_num : root_data.cum_cut_num;
-          root_data.cum_cut_num = std::max(0.0, prev_cut_num + par_cut_num);
-
-          const double par_cut_check = std::max(0.0, Utility::getRatio(par_cut_num, eff_gate));
-          const double cut_car = Utility::getRatio(root_data.cum_cut_num, eff_gate);
-
-          ACThresholdPick p = pickThreshold(cut_rule->area_ratio, cut_rule->diff_area_ratio, cut_rule->diff_area_ratio_pwl,
-                                             root_data.diff_area, root_data.diff_connected);
-
-          if (p.available) {
-            emit(cut_rule->layer_name, p.is_diff ? ACViolationType::kAntennaDiffCutPar : ACViolationType::kAntennaCutPar, par_cut_check,
-                 p.threshold);
-          }
-
-          p = pickThreshold(cut_rule->cum_area_ratio, cut_rule->cum_diff_area_ratio, cut_rule->cum_diff_area_ratio_pwl,
-                            root_data.diff_area, root_data.diff_connected);
-
-          if (p.available) {
-            emit(cut_rule->layer_name, p.is_diff ? ACViolationType::kAntennaDiffCutCar : ACViolationType::kAntennaCutCar, cut_car,
-                 p.threshold);
-          }
-        }
-      }
-
-      // Routing layer PAR/CAR/PSR/CSR
-      if (has_routing && routing_rule != nullptr &&
-          (!Utility::equalDoubleByError(metal_area_um, 0.0, MJ_ERROR) ||
-           !Utility::equalDoubleByError(side_area_um, 0.0, MJ_ERROR))) {
-        const double gate_plus_diff_factor = (routing_rule->gate_plus_diff >= 0.0) ? routing_rule->gate_plus_diff : 0.0;
-        const double eff_gate = root_data.gate_area + gate_plus_diff_factor * root_data.diff_area;
-
-        if (!Utility::equalDoubleByError(root_data.gate_area, 0.0, MJ_ERROR) &&
-            !Utility::equalDoubleByError(eff_gate, 0.0, MJ_ERROR)) {
-          checked_any_gate = true;
-          const double area_scale = factor(routing_rule->area_factor, routing_rule->area_factor_diffuse_only);
-          const double side_scale = factor(routing_rule->side_area_factor, routing_rule->side_area_factor_diffuse_only);
-          const double area_reduce = Utility::getPWLValue(routing_rule->area_diff_reduce_pwl, root_data.diff_area, 1.0);
-          const double minus_diff = (routing_rule->area_minus_diff >= 0.0) ? routing_rule->area_minus_diff * root_data.diff_area : 0.0;
-
-          const double par_area_num = (area_scale * metal_area_um) * area_reduce - minus_diff;
-          const double par_side_num = side_scale * side_area_um;
-          const double prev_area_num = routing_rule->cum_routing_plus_cut ? root_data.cum_cut_num : root_data.cum_area_num;
-          root_data.cum_area_num = std::max(0.0, prev_area_num + par_area_num);
-          root_data.cum_side_num = std::max(0.0, root_data.cum_side_num + par_side_num);
-
-          const double par_area_check = std::max(0.0, Utility::getRatio(par_area_num, eff_gate));
-          const double par_side_check = std::max(0.0, Utility::getRatio(par_side_num, eff_gate));
-          const double car = Utility::getRatio(root_data.cum_area_num, eff_gate);
-          const double csr = Utility::getRatio(root_data.cum_side_num, eff_gate);
-
-          ACThresholdPick p = pickThreshold(routing_rule->area_ratio, routing_rule->diff_area_ratio, routing_rule->diff_area_ratio_pwl,
-                                             root_data.diff_area, root_data.diff_connected);
-
-          if (p.available) {
-            emit(routing_rule->layer_name, p.is_diff ? ACViolationType::kAntennaDiffPar : ACViolationType::kAntennaPar, par_area_check,
-                 p.threshold);
-          }
-
-          p = pickThreshold(routing_rule->cum_area_ratio, routing_rule->cum_diff_area_ratio, routing_rule->cum_diff_area_ratio_pwl,
-                            root_data.diff_area, root_data.diff_connected);
-
-          if (p.available) {
-            emit(routing_rule->layer_name, p.is_diff ? ACViolationType::kAntennaDiffCar : ACViolationType::kAntennaCar, car, p.threshold);
-          }
-
-          p = pickThreshold(routing_rule->side_area_ratio, routing_rule->diff_side_area_ratio, routing_rule->diff_side_area_ratio_pwl,
-                            root_data.diff_area, root_data.diff_connected);
-
-          if (p.available) {
-            emit(routing_rule->layer_name, p.is_diff ? ACViolationType::kAntennaDiffPsr : ACViolationType::kAntennaPsr, par_side_check,
-                 p.threshold);
-          }
-
-          p = pickThreshold(routing_rule->cum_side_area_ratio, routing_rule->cum_diff_side_area_ratio,
-                            routing_rule->cum_diff_side_area_ratio_pwl, root_data.diff_area, root_data.diff_connected);
-
-          if (p.available) {
-            emit(routing_rule->layer_name, p.is_diff ? ACViolationType::kAntennaDiffCsr : ACViolationType::kAntennaCsr, csr, p.threshold);
-          }
-        }
-      }
-
-      if (!checked_any_gate) {
-        comps_without_gate.fetch_add(1, std::memory_order_relaxed);
-      }
-
-      comps_by_root[root].clear();
-    }
-  }
+  AntennaKernel::checkNet(ac_model, graph, out_violations);
 }
 
 void AntennaChecker::readPinAntennaInfo(ACModel& ac_model, idb::IdbPin* pin, const bool instance_pin, double& gate_area,
@@ -1700,253 +1281,6 @@ void AntennaChecker::readPinAntennaInfo(ACModel& ac_model, idb::IdbPin* pin, con
   if (instance_pin && !term->has_antenna_gate_area() && !term->has_antenna_diff_area() && !has_layer_gate && !has_layer_diff) {
     pins_missing_antenna_info.fetch_add(1, std::memory_order_relaxed);
   }
-}
-
-const ACAntennaRule* AntennaChecker::pickRule(const ACModel& ac_model, const int layer_order, const bool routing)
-{
-  const std::vector<std::vector<const ACAntennaRule*>>& rule_map = ac_model.get_rule_map();
-  if (layer_order < 0 || static_cast<size_t>(layer_order) >= rule_map.size()) {
-    return nullptr;
-  }
-
-  for (const ACAntennaRule* rule : rule_map[layer_order]) {
-    if (rule != nullptr && rule->is_routing == routing) {
-      return rule;
-    }
-  }
-
-  return nullptr;
-}
-
-void AntennaChecker::unionArea(const std::vector<idb::IdbRect>& rects, int micron_dbu, double& area_um)
-{
-  double unused_perimeter_um = 0.0;
-  unionAreaPerimeter(rects, micron_dbu, area_um, unused_perimeter_um);
-}
-
-void AntennaChecker::unionAreaPerimeter(const std::vector<idb::IdbRect>& rects, int micron_dbu, double& area_um, double& perimeter_um)
-{
-  area_um = 0.0;
-  perimeter_um = 0.0;
-
-  if (rects.empty() || micron_dbu <= 0) {
-    return;
-  }
-
-  std::vector<ACNormRect> rs;
-  std::vector<int64_t> ys;
-
-  rs.reserve(rects.size());
-  ys.reserve(rects.size() * 2);
-
-  for (const auto& r : rects) {
-    int64_t x1 = std::min(r.get_low_x(), r.get_high_x());
-    int64_t x2 = std::max(r.get_low_x(), r.get_high_x());
-    int64_t y1 = std::min(r.get_low_y(), r.get_high_y());
-    int64_t y2 = std::max(r.get_low_y(), r.get_high_y());
-
-    if (x2 <= x1 || y2 <= y1) {
-      continue;
-    }
-
-    rs.push_back({x1, x2, y1, y2});
-    ys.push_back(y1);
-    ys.push_back(y2);
-  }
-
-  if (rs.empty()) {
-    return;
-  }
-
-  const long double dbu = static_cast<long double>(micron_dbu);
-
-  auto finalize = [&](long double area_dbu, long double perimeter_dbu) {
-    if (area_dbu < 0.0L) {
-      area_dbu = 0.0L;
-    }
-    if (perimeter_dbu < 0.0L) {
-      perimeter_dbu = 0.0L;
-    }
-    area_um = static_cast<double>(area_dbu / (dbu * dbu));
-    perimeter_um = static_cast<double>(perimeter_dbu / dbu);
-  };
-
-  if (rs.size() == 1) {
-    long double w = static_cast<long double>(rs[0].x2 - rs[0].x1);
-    long double h = static_cast<long double>(rs[0].y2 - rs[0].y1);
-    finalize(w * h, 2.0L * (w + h));
-    return;
-  }
-
-  if (rs.size() <= 64) {
-    bool need_union = false;
-
-    for (size_t i = 0; i < rs.size() && !need_union; ++i) {
-      for (size_t j = i + 1; j < rs.size(); ++j) {
-        if (!(rs[i].x2 < rs[j].x1 || rs[j].x2 < rs[i].x1 || rs[i].y2 < rs[j].y1 || rs[j].y2 < rs[i].y1)) {
-          need_union = true;
-          break;
-        }
-      }
-    }
-
-    if (!need_union) {
-      long double area = 0.0L;
-      long double per = 0.0L;
-
-      for (const auto& r : rs) {
-        long double w = static_cast<long double>(r.x2 - r.x1);
-        long double h = static_cast<long double>(r.y2 - r.y1);
-        area += w * h;
-        per += 2.0L * (w + h);
-      }
-
-      finalize(area, per);
-      return;
-    }
-  }
-
-  std::sort(ys.begin(), ys.end());
-  ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-
-  const int y_interval_count = static_cast<int>(ys.size()) - 1;
-  if (y_interval_count <= 0) {
-    return;
-  }
-
-  std::vector<ACSweepEvent> events;
-  events.reserve(rs.size() * 2);
-
-  auto yIndex = [&](int64_t v) -> int {
-    return static_cast<int>(std::lower_bound(ys.begin(), ys.end(), v) - ys.begin());
-  };
-
-  for (const auto& r : rs) {
-    int y1 = yIndex(r.y1);
-    int y2 = yIndex(r.y2) - 1;
-
-    if (y1 > y2) {
-      continue;
-    }
-
-    events.push_back({r.x1, y1, y2, +1});
-    events.push_back({r.x2, y1, y2, -1});
-  }
-
-  if (events.empty()) {
-    return;
-  }
-
-  std::sort(events.begin(), events.end(), [](const ACSweepEvent& a, const ACSweepEvent& b) {
-    return a.x < b.x;
-  });
-
-  ACSegmentTree tree;
-  tree.init(ys);
-
-  long double area = 0.0L;
-  long double perimeter = 0.0L;
-
-  bool has_prev_x = false;
-  int64_t prev_x = 0;
-
-  std::vector<std::pair<int, int>> left_ranges;
-  std::vector<std::pair<int, int>> right_ranges;
-
-  auto addVerticalContribution = [&](std::vector<std::pair<int, int>>& ranges) {
-    if (ranges.empty()) {
-      return;
-    }
-
-    std::sort(ranges.begin(), ranges.end());
-
-    size_t i = 0;
-    while (i < ranges.size()) {
-      int a = ranges[i].first;
-      int b = ranges[i].second;
-
-      size_t j = i + 1;
-      while (j < ranges.size() && ranges[j].first <= b + 1) {
-        b = std::max(b, ranges[j].second);
-        ++j;
-      }
-
-      long double range_len = static_cast<long double>(ys[b + 1] - ys[a]);
-      long double covered = tree.queryCovered(a, b);
-      long double uncovered = range_len - covered;
-
-      if (uncovered > 0.0L) {
-        perimeter += uncovered;
-      }
-
-      i = j;
-    }
-  };
-
-  size_t i = 0;
-  while (i < events.size()) {
-    int64_t x = events[i].x;
-
-    if (has_prev_x) {
-      long double dx = static_cast<long double>(x - prev_x);
-      if (dx > 0.0L) {
-        area += tree.coveredLength() * dx;
-        perimeter += 2.0L * static_cast<long double>(tree.intervalCount()) * dx;
-      }
-    }
-
-    size_t j = i;
-    left_ranges.clear();
-    right_ranges.clear();
-
-    while (j < events.size() && events[j].x == x) {
-      if (events[j].delta > 0) {
-        left_ranges.emplace_back(events[j].y1, events[j].y2);
-      } else {
-        right_ranges.emplace_back(events[j].y1, events[j].y2);
-      }
-      ++j;
-    }
-
-    addVerticalContribution(left_ranges);
-
-    for (size_t k = i; k < j; ++k) {
-      tree.update(events[k].y1, events[k].y2, events[k].delta);
-    }
-
-    addVerticalContribution(right_ranges);
-
-    has_prev_x = true;
-    prev_x = x;
-    i = j;
-  }
-
-  finalize(area, perimeter);
-}
-
-ACThresholdPick AntennaChecker::pickThreshold(const double plain_ratio, const double diff_ratio,
-                                             const std::vector<std::pair<double, double>>& diff_pwl, const double diff_area,
-                                             const bool diff_connected)
-{
-  const bool has_diff = (diff_ratio >= 0.0) || (!diff_pwl.empty());
-  const bool has_plain = (plain_ratio >= 0.0);
-  const bool diff_active = diff_connected || !Utility::equalDoubleByError(diff_area, 0.0, MJ_ERROR);
-  bool use_diff = has_diff && (diff_active || !has_plain);
-
-  if (use_diff && !diff_pwl.empty() && Utility::equalDoubleByError(diff_area, 0.0, MJ_ERROR) && has_plain) {
-    use_diff = false;
-  }
-
-  if (use_diff) {
-    const double threshold = !diff_pwl.empty() ? Utility::getPWLValue(diff_pwl, diff_area, diff_ratio) : diff_ratio;
-    return {true, threshold, true};
-  }
-
-  if (has_plain) {
-    return {true, plain_ratio, false};
-  }
-
-  return {};
 }
 
 void AntennaChecker::writeReport(const ACModel& ac_model) const

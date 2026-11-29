@@ -11,7 +11,7 @@
 
 namespace imj {
 
-// One physical bounding box projected by the EccDB adapter. A single object
+// One physical bounding box projected by a design source. A single object
 // can contribute to density, blockage, or both.
 struct MetalFillOccupancy
 {
@@ -34,9 +34,7 @@ class MetalFillSource
   [[nodiscard]] virtual int32_t spacing(const MILayer& mi_layer, int32_t wire_width, int32_t parallel_length) const = 0;
 };
 
-// EccDB-adapter-only numerical planner. Legacy MetalInserter retains its
-// original iDB implementation and never includes or calls this planner.
-// It preserves the existing valid-input fill algorithm: density is reported
+// Shared metal fill planner. Density is reported
 // and updated but does not terminate creation based on min/max density.
 class MetalFillKernel
 {

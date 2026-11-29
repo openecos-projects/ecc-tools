@@ -70,6 +70,7 @@ void RTInterface::setDesignSource(std::shared_ptr<RTDesignSource> source)
 
 void RTInterface::initRT(std::map<std::string, std::any> config_map)
 {
+  _early_route_congestion = {};
   Logger::initInst();
   // clang-format off
   RTLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
@@ -107,7 +108,8 @@ void RTInterface::runERT(std::map<std::string, std::any> config_map)
   RTGP.init();
 
   EarlyRouter::initInst();
-  RTER.route(std::move(config_map));
+  _early_route_congestion = {};
+  _early_route_congestion = RTER.route(std::move(config_map));
   EarlyRouter::destroyInst();
 
   RTTB.destroy();
@@ -274,6 +276,7 @@ void RTInterface::destroyRT()
 
 void RTInterface::abortRT()
 {
+  _early_route_congestion = {};
   // runRT owns these short-lived workers between their init/destroy pairs.
   // An exception skips the pair's trailing destroy call, so release them
   // before the persistent DataManager is torn down.
@@ -1456,7 +1459,9 @@ void RTInterface::output()
   outputTrackGrid();
   outputGCellGrid();
   outputNetList();
-  outputSummary();
+  if (!_design_source) {
+    outputSummary();
+  }
 }
 
 void RTInterface::outputTrackGrid()

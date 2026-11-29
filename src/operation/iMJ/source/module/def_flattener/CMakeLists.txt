@@ -1,5 +1,6 @@
 add_library(imj_def_flattener
     ${IMJ_MODULE}/def_flattener/DefFlattener.cpp
+    ${IMJ_MODULE}/def_flattener/FlattenDefConfig.cpp
 )
 
 target_link_libraries(imj_def_flattener

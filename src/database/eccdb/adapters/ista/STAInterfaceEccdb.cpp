@@ -3,6 +3,8 @@
 
 #include "STAInterfaceEccdb.h"
 
+#include "StaHierarchyEccdb.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -22,6 +24,7 @@
 #include "ReadLiberty.hpp"
 #include "ReadParasitics.hpp"
 #include "spef/SpefParser.hh"
+#include "adapters/common/LogicConstants.h"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "storage/design/DesignStore.h"
@@ -244,6 +247,7 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
   const eccdb::PhysicalDesignService physical{context};
   const auto& design = context.design();
   const auto& netlist = design.netlistStorage();
+  const eccdb::adapters::LogicConstants constants{physical};
   const auto& library = *context.library();
   auto& database = STADM.getDatabase();
   auto& network = database.network();
@@ -308,6 +312,9 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
       target_pin.set_full_name(full_name);
       target_pin.set_instance_name(instance_name);
       target_pin.set_direction(toDirection(term.direction));
+      if (const auto value = constants.pinValue(instance_pin.net, instance_pin.special_net)) {
+        target_pin.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
+      }
       BoundsAccumulator bounds;
       if (physical.isPlaced(instance_id)) {
         physical.forEachPlacedInstancePinGeometry(
@@ -321,7 +328,8 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
   });
 
   netlist.forEachIoPin([&](const auto pin_id, const auto& pin) {
-    if (!isSignal(pin.use)) {
+    if (!isSignal(pin.use) || (pin.net && !isSignal(netlist.net(pin.net).use))
+        || (pin.special_net && !isSignal(netlist.net(pin.special_net).use))) {
       return;
     }
     const auto pin_name = spef_names.ioPinName(pin.name);
@@ -330,6 +338,9 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
     target.set_pin_name(pin_name);
     target.set_full_name(pin_name);
     target.set_direction(toDirection(pin.direction));
+    if (const auto value = constants.pinValue(pin.net, pin.special_net)) {
+      target.set_constant_value(*value ? TimingCaseValue::kOne : TimingCaseValue::kZero);
+    }
     target.set_is_port(true);
     BoundsAccumulator bounds;
     physical.forEachIoPinGeometry(pin_id, {.rectangle = [&](const auto& rectangle) { bounds.add(rectangle.rectangle); },
@@ -351,12 +362,14 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
                            {.instance_pin = [&](const auto pin_id, const auto&, const auto&, const auto&) {
                               const auto name = instance_pin_names.find(static_cast<uint64_t>(pin_id.packed()));
                               if (name != instance_pin_names.end() && network.pins().count(name->second) != 0u) {
+                                network.pins().at(name->second).set_net_name(net_name);
                                 target.get_pin_name_list().push_back(name->second);
                               }
                             },
                             .io_pin = [&](const auto pin_id, const auto&) {
                               const auto name = io_pin_names.find(static_cast<uint64_t>(pin_id.packed()));
                               if (name != io_pin_names.end() && network.pins().count(name->second) != 0u) {
+                                network.pins().at(name->second).set_net_name(net_name);
                                 target.get_pin_name_list().push_back(name->second);
                               }
                             }});
@@ -367,6 +380,9 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
   // the legacy iDB data manager.
   ReadLiberty(database.liberty(), network).read(timing_inputs.liberty_libraries, STADM.getConfig().min_lib_paths);
   ReadParasitics(database.parasitics(), network).read(timing_inputs.spef_reader, timing_inputs.spef_path);
+  if (!timing_inputs.hierarchy_verilog.empty()) {
+    readEccdbHierarchy(network, physical, timing_inputs.hierarchy_verilog);
+  }
 }
 
 }  // namespace detail

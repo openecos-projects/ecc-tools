@@ -732,6 +732,9 @@ void wrapTrackAxisFromEccdb(RoutingLayer& routing_layer, const eccdb::TechRoutin
       return;
     }
   }
+  // LEF provides the routing pitch before DEF tracks are materialized.
+  const auto pitch = prefer_horizontal && tech_layer.pitch_y > 0 ? tech_layer.pitch_y : tech_layer.pitch_x;
+  if (pitch > 0) routing_layer.set_pitch(pitch);
 }
 
 void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRoutingLayerId layer_id,

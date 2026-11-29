@@ -179,10 +179,9 @@ TEST_F(ImjNativeAdapterTest, FillerReadsRowsAndWritesDistributionInstances)
   }
 }
 
-TEST_F(ImjNativeAdapterTest, ExternalSourceRejectsUnsupportedLegacyStages)
+TEST_F(ImjNativeAdapterTest, DetachingSourceRestoresLegacyPath)
 {
   EXPECT_TRUE(MJI.hasDesignOperations());
-  EXPECT_THROW(MJI.flattenDef({}), std::logic_error);
 
   eccdb::adapters::bindMjSource(MJI, nullptr);
   EXPECT_FALSE(MJI.hasDesignOperations());

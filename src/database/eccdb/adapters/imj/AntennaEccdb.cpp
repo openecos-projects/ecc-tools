@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "MJInterface.hpp"
-#include "antenna/AntennaKernel.hpp"
+#include "AntennaKernel.hpp"
 #include "ACModel.hpp"
 #include "ACViolationType.hpp"
 #include "context/DatabaseContext.h"
@@ -456,7 +456,7 @@ void appendWireGeometry(NetGraphBuilder& builder,
   builder.saw_route_geometry = builder.saw_route_geometry || builder.graph.nodes.size() > node_count_before;
 }
 
-void appendViolationStrings(NativeAntennaSummary& summary, std::vector<ACViolation> violations)
+void appendViolationStrings(NativeAntennaSummary& summary, std::vector<ACViolation>& violations)
 {
   std::sort(violations.begin(), violations.end(), [](const auto& lhs, const auto& rhs) {
     return std::tie(lhs.net_name, lhs.layer_name, lhs.type, lhs.ratio, lhs.threshold, lhs.lx, lhs.ly, lhs.hx, lhs.hy)
@@ -500,7 +500,7 @@ void maybeWriteReport(const NativeAntennaSummary& summary, const std::map<std::s
 
 }  // namespace
 
-NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map<std::string, std::any>& config)
+NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map<std::string, std::any>& config, std::vector<ACViolation>* details)
 {
   if (context.technology() == nullptr || context.library() == nullptr) {
     throw std::logic_error("iMJ EccDB antenna checking requires Technology and Library stores");
@@ -511,6 +511,7 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
   ACModel model;
   model.get_micron_dbu() = physical.databaseUnitsPerMicron();
   NativeAntennaSummary summary;
+  if (details) details->clear();
 
   physical.forEachRoutingLayer([&](eccdb::TechRoutingLayerId layer,
                                    uint32_t,
@@ -563,7 +564,7 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
     physical.forEachNetPin(net_id, {
                                         .instance_pin = [&](eccdb::DesignInstanceTermId term_id,
                                                             const eccdb::DesignInstanceTerm& term,
-                                                            const eccdb::DesignInstance&,
+                                                            const eccdb::DesignInstance& instance,
                                                             const eccdb::LibraryMasterTerm& master_term) {
                                           builder.saw_pin = true;
                                           const auto* pin_antenna = antenna.masterTermAntenna(term.master_term);
@@ -578,6 +579,10 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
                                             ++summary.pins_with_gate_area;
                                           }
                                           const int gate = builder.addGate(info);
+                                          if (gate >= 0) {
+                                            builder.graph.nodes[gate].pin_name = master_term.name;
+                                            builder.graph.nodes[gate].instance_name = instance.name;
+                                          }
                                           const int first = builder.appendPinGeometry(
                                               [&](const eccdb::PhysicalGeometryVisitor& visitor) {
                                                 physical.forEachPlacedInstancePinGeometry(term_id, visitor);
@@ -654,7 +659,8 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
     summary.coverage_diagnostics.push_back(std::to_string(summary.pins_missing_antenna_info)
                                            + " instance pins have no antenna gate/diffusion annotation");
   }
-  appendViolationStrings(summary, std::move(violations));
+  appendViolationStrings(summary, violations);
+  if (details) *details = std::move(violations);
   summary.checked = true;
   summary.coverage_complete = summary.net_count != 0u && summary.skipped_rule_layer_count == 0u
                               && summary.unsupported_polygon_count == 0u && summary.unsupported_route_shape_count == 0u

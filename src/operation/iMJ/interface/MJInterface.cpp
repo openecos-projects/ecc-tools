@@ -46,15 +46,17 @@ void MJInterface::destroyInst()
   }
 }
 
-void MJInterface::setDesignOperations(DesignOperations operations)
+void MJInterface::setDesignSource(MJDesignSource source)
 {
-  _design_operations = std::move(operations);
+  _design_source = std::move(source);
 }
 
 bool MJInterface::hasDesignOperations() const noexcept
 {
-  return static_cast<bool>(_design_operations.insert_filler) || static_cast<bool>(_design_operations.insert_metal)
-         || static_cast<bool>(_design_operations.check_antenna);
+  return static_cast<bool>(_design_source.insert_filler) || static_cast<bool>(_design_source.insert_metal)
+         || static_cast<bool>(_design_source.check_antenna) || static_cast<bool>(_design_source.wrap_driver_design)
+         || static_cast<bool>(_design_source.flatten_def) || static_cast<bool>(_design_source.cut_def)
+         || static_cast<bool>(_design_source.repair_antenna);
 }
 
 #if 1  // 外部调用MJ的API
@@ -89,10 +91,10 @@ void MJInterface::initMJ(MJConfigMap config_map)
 void MJInterface::insertFiller(MJConfigMap config_map)
 {
   if (hasDesignOperations()) {
-    if (!_design_operations.insert_filler) {
+    if (!_design_source.insert_filler) {
       throw std::logic_error("iMJ external design source does not support filler insertion");
     }
-    _design_operations.insert_filler(config_map);
+    _design_source.insert_filler(config_map);
     return;
   }
   FillerInserter::initInst();
@@ -103,10 +105,10 @@ void MJInterface::insertFiller(MJConfigMap config_map)
 void MJInterface::insertMetal(MJConfigMap config_map)
 {
   if (hasDesignOperations()) {
-    if (!_design_operations.insert_metal) {
+    if (!_design_source.insert_metal) {
       throw std::logic_error("iMJ external design source does not support metal insertion");
     }
-    _design_operations.insert_metal(config_map);
+    _design_source.insert_metal(config_map);
     return;
   }
   MetalInserter::initInst();
@@ -118,10 +120,10 @@ void MJInterface::checkAntenna(MJConfigMap config_map)
 {
   _last_antenna_summary = {};
   if (hasDesignOperations()) {
-    if (!_design_operations.check_antenna) {
+    if (!_design_source.check_antenna) {
       throw std::logic_error("iMJ external design source does not support antenna checking");
     }
-    _last_antenna_summary = _design_operations.check_antenna(config_map);
+    _last_antenna_summary = _design_source.check_antenna(config_map);
     return;
   }
   AntennaChecker::initInst();
@@ -131,6 +133,12 @@ void MJInterface::checkAntenna(MJConfigMap config_map)
 
 bool MJInterface::repairAntenna(std::map<std::string, std::any> config_map)
 {
+  if (hasDesignOperations()) {
+    if (!_design_source.repair_antenna) {
+      throw std::logic_error("iMJ external design source does not support antenna repair");
+    }
+    return _design_source.repair_antenna(config_map);
+  }
   AntennaRepairer::initInst();
   ARSummary summary = MJAR.repair(config_map);
   AntennaRepairer::destroyInst();
@@ -140,7 +148,11 @@ bool MJInterface::repairAntenna(std::map<std::string, std::any> config_map)
 void MJInterface::flattenDef(MJConfigMap config_map)
 {
   if (hasDesignOperations()) {
-    throw std::logic_error("iMJ flattenDef is unavailable for an external design source");
+    if (!_design_source.flatten_def) {
+      throw std::logic_error("iMJ external design source does not support DEF flattening");
+    }
+    _design_source.flatten_def(config_map);
+    return;
   }
   DefFlattener::initInst();
   MJDF.flatten(config_map);
@@ -149,9 +161,6 @@ void MJInterface::flattenDef(MJConfigMap config_map)
 
 void MJInterface::analyzeDriver()
 {
-  if (hasDesignOperations()) {
-    throw std::logic_error("iMJ analyzeDriver is unavailable for an external design source");
-  }
   DriverAnalyzer::initInst();
   MJDA.analyze();
   DriverAnalyzer::destroyInst();
@@ -160,7 +169,11 @@ void MJInterface::analyzeDriver()
 void MJInterface::cutDEF(MJConfigMap config_map)
 {
   if (hasDesignOperations()) {
-    throw std::logic_error("iMJ cutDEF is unavailable for an external design source");
+    if (!_design_source.cut_def) {
+      throw std::logic_error("iMJ external design source does not support DEF cutting");
+    }
+    _design_source.cut_def(config_map);
+    return;
   }
   DEFCutter::initInst();
   MJDC.cut(config_map);
@@ -192,6 +205,10 @@ void MJInterface::destroyMJ()
 
 void MJInterface::abortMJ() noexcept
 {
+  DriverAnalyzer::destroyInst();
+  DEFCutter::destroyInst();
+  DefFlattener::destroyInst();
+  AntennaRepairer::destroyInst();
   AntennaChecker::destroyInst();
   FillerInserter::destroyInst();
   MetalInserter::destroyInst();
@@ -222,6 +239,13 @@ void MJInterface::wrapConfig(MJConfigMap& config_map)
 
 void MJInterface::wrapDriverDesign(DAModel& da_model)
 {
+  if (hasDesignOperations()) {
+    if (!_design_source.wrap_driver_design) {
+      throw std::logic_error("iMJ external design source does not support driver analysis");
+    }
+    _design_source.wrap_driver_design(da_model);
+    return;
+  }
   idb::IdbDesign* design = dmInst->get_idb_design();
   if (design == nullptr) {
     MJLOG.error(Loc::current(), "No design loaded for driver analysis.");

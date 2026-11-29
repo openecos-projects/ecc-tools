@@ -15,9 +15,11 @@
 #include "VerilogLibrary.hh"
 #include "network/Network.hpp"
 #include "verilog/VerilogFrontend.hh"
+#include "verilog/VerilogImportPlan.hh"
 
 namespace ista {
-void linkHierarchy(Network& network, const idb::verilog_import::VerilogImportPlan& plan)
+template <typename Plan>
+void linkHierarchyPlan(Network& network, const Plan& plan)
 {
   if (plan.top != network.name())
     throw std::invalid_argument("hierarchy Verilog top does not match the physical design: " + plan.top);
@@ -103,6 +105,16 @@ void linkHierarchy(Network& network, const idb::verilog_import::VerilogImportPla
   network.setNetSegments(std::move(segments));
   network.hierarchyPins() = std::move(pins);
   network.hierarchyIndices() = std::move(instance_index);
+}
+
+void linkHierarchy(Network& network, const idb::verilog_import::VerilogImportPlan& plan)
+{
+  linkHierarchyPlan(network, plan);
+}
+
+void linkHierarchy(Network& network, const idb::verilog::VerilogImportPlan& plan)
+{
+  linkHierarchyPlan(network, plan);
 }
 
 void readHierarchy(Network& network, idb::IdbLayout& layout, const std::string& file)

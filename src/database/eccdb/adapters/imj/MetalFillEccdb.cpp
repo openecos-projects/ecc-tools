@@ -23,7 +23,7 @@
 #include <boost/geometry/index/predicates.hpp>
 #include <boost/geometry/index/rtree.hpp>
 
-#include "metal/MetalFillKernel.hpp"
+#include "MetalFillKernel.hpp"
 #include "context/DatabaseContext.h"
 #include "design/fill/model/FillComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"

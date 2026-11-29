@@ -5,6 +5,8 @@
 
 #include "AntennaKernel.hpp"
 
+#include "ACUnionFind.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -421,54 +423,7 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
     }
   }
 
-  // ACUnionFind is legacy-data-model specific. Build its equivalent state
-  // locally so this kernel remains independent from iDB geometry classes.
-  struct UnionData {
-    int parent = -1;
-    uint32_t rank = 0;
-    double gate_area = 0.0;
-    double diff_area = 0.0;
-    bool diff_connected = false;
-    double cumulative_area = 0.0;
-    double cumulative_side = 0.0;
-    double cumulative_cut = 0.0;
-  };
-  std::vector<UnionData> union_data(nodes.size());
-  for (size_t index = 0; index < nodes.size(); ++index) {
-    union_data[index] = {.parent = static_cast<int>(index),
-                         .gate_area = nodes[index].gate_area,
-                         .diff_area = nodes[index].diff_area,
-                         .diff_connected = nodes[index].provides_diff || hasValue(nodes[index].diff_area)};
-  }
-  const auto find = [&](auto&& self, int index) -> int {
-    if (union_data[static_cast<size_t>(index)].parent == index) {
-      return index;
-    }
-    union_data[static_cast<size_t>(index)].parent = self(self, union_data[static_cast<size_t>(index)].parent);
-    return union_data[static_cast<size_t>(index)].parent;
-  };
-  const auto merge = [&](int first, int second) {
-    int left = find(find, first);
-    int right = find(find, second);
-    if (left == right) {
-      return;
-    }
-    if (union_data[static_cast<size_t>(left)].rank < union_data[static_cast<size_t>(right)].rank) {
-      std::swap(left, right);
-    }
-    auto& lhs = union_data[static_cast<size_t>(left)];
-    auto& rhs = union_data[static_cast<size_t>(right)];
-    rhs.parent = left;
-    if (lhs.rank == rhs.rank) {
-      ++lhs.rank;
-    }
-    lhs.gate_area += rhs.gate_area;
-    lhs.diff_area += rhs.diff_area;
-    lhs.diff_connected = lhs.diff_connected || rhs.diff_connected;
-    lhs.cumulative_area += rhs.cumulative_area;
-    lhs.cumulative_side += rhs.cumulative_side;
-    lhs.cumulative_cut += rhs.cumulative_cut;
-  };
+  ACUnionFind union_find(static_cast<int>(nodes.size()), nodes);
 
   const int dbu = model.get_micron_dbu();
   if (dbu <= 0) {
@@ -486,7 +441,7 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
                      }),
                      time_edges.end());
     for (const auto& edge : time_edges) {
-      merge(edge.first, edge.second);
+      union_find.merge(edge.first, edge.second);
     }
     if (nodes_by_time[static_cast<size_t>(time)].empty()) {
       continue;
@@ -494,7 +449,7 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
 
     active_roots.clear();
     for (const int node : nodes_by_time[static_cast<size_t>(time)]) {
-      const int root = find(find, node);
+      const int root = union_find.find(node);
       if (component_nodes[static_cast<size_t>(root)].empty()) {
         active_roots.push_back(root);
       }
@@ -504,7 +459,7 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
     const auto* cut_rule = pickRule(model, time, false);
     for (const int root : active_roots) {
       auto& members = component_nodes[static_cast<size_t>(root)];
-      auto& state = union_data[static_cast<size_t>(root)];
+      auto& state = union_find.d[static_cast<size_t>(root)];
       std::vector<AntennaRect> routing_rectangles;
       std::vector<AntennaRect> cut_rectangles;
       double declared_routing = 0.0;
@@ -574,10 +529,20 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
         }
         ACViolation violation;
         violation.net_name = input.net_name;
+        if (state.gate_node_idx >= 0) {
+          const auto& pin = nodes[static_cast<size_t>(state.gate_node_idx)];
+          violation.pin_name = pin.pin_name;
+          violation.instance_name = pin.instance_name;
+        }
         violation.layer_name = layer;
         violation.type = type;
         violation.ratio = ratio;
         violation.threshold = threshold;
+        violation.gate_area = state.gate_area;
+        violation.diff_area = state.diff_area;
+        violation.metal_area = metal_area;
+        violation.side_area = side_area;
+        violation.cut_area = cut_area;
         if (has_bbox) {
           violation.lx = Utility::getRatio(bbox.ll_x, dbu);
           violation.ly = Utility::getRatio(bbox.ll_y, dbu);
@@ -587,12 +552,16 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
         violations.push_back(std::move(violation));
       };
 
+      const bool has_routing = hasValue(metal_area) || hasValue(side_area);
+      const bool has_cut = hasValue(cut_area);
+      const bool has_gate = hasValue(state.gate_area);
+      bool checked = false;
       const auto evaluate = [&](const ACAntennaRule& rule, bool cut) {
         const double effective_gate = state.gate_area + (rule.gate_plus_diff >= 0.0 ? rule.gate_plus_diff * state.diff_area : 0.0);
-        if (!hasValue(effective_gate)) {
-          model.get_comps_without_gate().fetch_add(1, std::memory_order_relaxed);
+        if (!has_gate || !hasValue(effective_gate)) {
           return;
         }
+        checked = true;
         const double raw_area = cut ? cut_area : metal_area;
         const double raw_side = cut ? 0.0 : side_area;
         const double scaled_area = factor(rule.area_factor, rule.area_factor_diffuse_only, diff_active) * raw_area;
@@ -603,9 +572,9 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
         const double par = Utility::getRatio(area_numerator, effective_gate);
         const double psr = Utility::getRatio(side_numerator, effective_gate);
         if (cut) {
-          const double prior = rule.cum_routing_plus_cut ? state.cumulative_area : state.cumulative_cut;
-          state.cumulative_cut = std::max(0.0, prior + reduced_area);
-          const double car = Utility::getRatio(state.cumulative_cut, effective_gate);
+          const double prior = rule.cum_routing_plus_cut ? state.cum_area_num : state.cum_cut_num;
+          state.cum_cut_num = std::max(0.0, prior + reduced_area);
+          const double car = Utility::getRatio(state.cum_cut_num, effective_gate);
           auto threshold = pickThreshold(rule.area_ratio, rule.diff_area_ratio, rule.diff_area_ratio_pwl, state.diff_area, state.diff_connected);
           if (threshold.available) {
             emit(rule.layer_name, threshold.is_diff ? ACViolationType::kAntennaDiffCutPar : ACViolationType::kAntennaCutPar, par,
@@ -619,11 +588,11 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
           }
           return;
         }
-        const double prior = rule.cum_routing_plus_cut ? state.cumulative_cut : state.cumulative_area;
-        state.cumulative_area = std::max(0.0, prior + reduced_area);
-        state.cumulative_side = std::max(0.0, state.cumulative_side + side_numerator);
-        const double car = Utility::getRatio(state.cumulative_area, effective_gate);
-        const double csr = Utility::getRatio(state.cumulative_side, effective_gate);
+        const double prior = rule.cum_routing_plus_cut ? state.cum_cut_num : state.cum_area_num;
+        state.cum_area_num = std::max(0.0, prior + reduced_area);
+        state.cum_side_num = std::max(0.0, state.cum_side_num + side_numerator);
+        const double car = Utility::getRatio(state.cum_area_num, effective_gate);
+        const double csr = Utility::getRatio(state.cum_side_num, effective_gate);
         auto threshold = pickThreshold(rule.area_ratio, rule.diff_area_ratio, rule.diff_area_ratio_pwl, state.diff_area, state.diff_connected);
         if (threshold.available) {
           emit(rule.layer_name, threshold.is_diff ? ACViolationType::kAntennaDiffPar : ACViolationType::kAntennaPar, par,
@@ -649,16 +618,21 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
         }
       };
 
-      if (routing_rule != nullptr) {
-        evaluate(*routing_rule, false);
-      } else {
-        state.cumulative_area += declared_routing;
-        state.cumulative_side += declared_side;
+      if (has_gate && !cut_rule) {
+        state.cum_cut_num += declared_cut;
       }
-      if (cut_rule != nullptr) {
+      if (has_gate && !routing_rule) {
+        state.cum_area_num += declared_routing;
+        state.cum_side_num += declared_side;
+      }
+      if (cut_rule && has_cut) {
         evaluate(*cut_rule, true);
-      } else {
-        state.cumulative_cut += declared_cut;
+      }
+      if (routing_rule && has_routing) {
+        evaluate(*routing_rule, false);
+      }
+      if ((routing_rule || cut_rule) && (has_routing || has_cut) && !checked) {
+        model.get_comps_without_gate().fetch_add(1, std::memory_order_relaxed);
       }
       members.clear();
     }

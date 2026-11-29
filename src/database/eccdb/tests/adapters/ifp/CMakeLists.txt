@@ -6,10 +6,14 @@ include(GoogleTest)
 
 add_executable(ifp_native_adapter_test
   IfpNativeAdapterTest.cpp
+  IfpMacroPlacementDifferentialTest.cpp
   IfpIoPortUpdateTest.cpp
 )
 
 target_compile_features(ifp_native_adapter_test PUBLIC cxx_std_20)
+target_compile_definitions(ifp_native_adapter_test PRIVATE
+    IFP_TEST_CONFIG="${CMAKE_SOURCE_DIR}/test/fixtures/gcd/v2/config/floorplan_ecc.json")
+
 
 target_link_libraries(ifp_native_adapter_test
   PRIVATE
@@ -18,6 +22,7 @@ target_link_libraries(ifp_native_adapter_test
     ifp_source
     idm
     eccdb_core
+    eccdb_database_owner
     eccdb_def_export
     GTest::gtest_main
 )

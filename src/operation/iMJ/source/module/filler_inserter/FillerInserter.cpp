@@ -17,6 +17,8 @@
 // ***************************************************************************************
 #include "FillerInserter.hpp"
 
+#include "FillerPlanner.hpp"
+
 #include "IdbBlockages.h"
 #include "IdbTerm.h"
 #include "Utility.hpp"
@@ -215,7 +217,7 @@ void FillerInserter::initFillerMasterList(FIModel& fi_model, idb::IdbLayout* idb
     fi_master.set_site_count(master_width / site_width);
     fi_master_list.push_back(fi_master);
   }
-  std::sort(fi_master_list.begin(), fi_master_list.end(), [](const FIMaster& a, const FIMaster& b) { return a.get_width() > b.get_width(); });
+  sortFillerMasters(fi_master_list, [](const FIMaster& master) { return master.get_site_count(); });
   fi_model.set_filler_master_list(fi_master_list);
   if (fi_model.get_filler_master_list().empty()) {
     MJLOG.error(Loc::current(), "The filler master list is empty!");
@@ -357,25 +359,14 @@ void FillerInserter::addFillerToSegment(FIModel& fi_model, FIRow& fi_row, FISegm
   int32_t left_site_idx = fi_segment.get_begin_site_idx();
   int32_t right_site_idx = fi_segment.get_end_site_idx();
   while (right_site_idx - left_site_idx + 1 >= fi_model.get_min_filler_site_count()) {
-    int32_t free_site_count = right_site_idx - left_site_idx + 1;
-    bool added = false;
-    for (FIMaster& fi_master : fi_model.get_filler_master_list()) {
-      int32_t filler_site_count = fi_master.get_site_count();
-      int32_t remain_site_count = free_site_count - filler_site_count;
-      if (filler_site_count <= 0 || remain_site_count < 0) {
-        continue;
-      }
-      if (remain_site_count < fi_model.get_min_filler_site_count() && remain_site_count != 0) {
-        continue;
-      }
-      addFillerInstance(fi_model, fi_row, fi_master, left_site_idx, idb_design);
-      left_site_idx += filler_site_count;
-      added = true;
+    auto& masters = fi_model.get_filler_master_list();
+    const auto filler = chooseFillerMaster(masters, right_site_idx - left_site_idx + 1, fi_model.get_min_filler_site_count(),
+                                           [](const FIMaster& master) { return master.get_site_count(); });
+    if (filler == masters.end()) {
       break;
     }
-    if (!added) {
-      break;
-    }
+    addFillerInstance(fi_model, fi_row, *filler, left_site_idx, idb_design);
+    left_site_idx += filler->get_site_count();
   }
 }
 
