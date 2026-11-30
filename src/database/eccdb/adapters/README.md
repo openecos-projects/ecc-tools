@@ -22,7 +22,7 @@ Context for the duration of the run:
 | iRCX | `ircx/RCXInterfaceEccdb.h` | `bindRcxSource(tool, context)` | `eccdb_ircx_adapter` |
 | iMJ | `imj/MJInterfaceEccdb.h` | `bindMjSource(tool, context)` | `eccdb_imj_adapter` |
 
-Pass a null Context to detach and restore the tool's iDB default. iLVS also
+Pass a null Context to detach the EccDB source. iLVS also
 borrows an independent logical reference for the run; `wrapLvsNetlist(context)`
 projects that reference without modifying the physical database. The source
 and reference must outlive the binding. Detach after both success and failure.
@@ -52,9 +52,12 @@ scripts are maintained outside this repository. They are not Operation adaptors.
 The independent OpenDB replay projections belong to `../benchmarks/odb/`.
 
 iMJ owns the antenna evaluator, metal-fill planner, and filler master selection
-under `src/operation/iMJ/source/module`. The EccDB and legacy wrappers supply
-geometry and rules to those algorithms. The antenna comparison probe under
-`tests/adapters/izh` reads the legacy checker’s structured report.
+under `src/operation/iMJ/source/module`. The EccDB adapter supplies the geometry
+and rules those algorithms consume.
+
+`adapters/place` owns the native placement session used by DreamPlace. It
+projects the design and timing inputs into placement columns and applies
+placement results through EccDB services.
 
 Use `EccDB` for the database name in documentation and diagnostics, `Eccdb`
 in C++ identifiers, and `eccdb` in variables and paths. Backend-specific input

@@ -27,6 +27,8 @@
 #include <json.hpp>
 
 #include "CTSAPI.hh"
+#include "ClockTreeData.hpp"
+#include "ClockTreePackBuilder.h"
 #include "CtsEccdbAdapter.hh"
 #include "DRCInterface.hpp"
 #include "EMIRInterface.hpp"
@@ -146,7 +148,9 @@ std::mutex g_native_stage_mutex;
   const auto plain = undashed(key);
   return plain == "liberty_files" || plain == "sdc_file" || plain == "spef_file" || plain == "vcd_file" || plain == "work_dir"
          || plain == "simple" || plain == "operation" || plain == "peak" || plain == "average" || plain == "reference_verilog"
-         || plain == "top_module" || plain == "extract_lib" || plain == "step_json" || plain == "timing_json";
+         || plain == "top_module" || plain == "extract_lib" || plain == "step_json" || plain == "timing_json"
+         || plain == "capture_clock_tree" || plain == "clock_tree_stage" || plain == "clock_tree_rc_corner"
+         || plain == "clock_tree_liberty_corner" || plain == "clock_tree_temperature_c" || plain == "clock_tree_diagnostics";
 }
 
 [[nodiscard]] bool isIntegerOption(std::string_view key)
@@ -498,7 +502,8 @@ void runFp(eccdb::DatabaseContext& context, const std::filesystem::path& config,
   });
 }
 
-void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config, const Json& options)
+void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config, const Json& options,
+            std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree)
 {
   if (config.empty() || !std::filesystem::is_regular_file(config)) {
     throw std::invalid_argument("cts requires an existing native iCTS JSON configuration path");
@@ -508,6 +513,7 @@ void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config
   if (!std::filesystem::is_regular_file(sdc_path)) {
     throw std::invalid_argument("cts sdc_file does not exist: " + sdc_path);
   }
+  const bool capture = out_clock_tree && boolOption(options, "capture_clock_tree");
   LibertyInputs liberty{liberty_paths};
   auto source = std::make_shared<eccdb::adapter::icts::CtsEccdbAdapter>(
       context, [&liberty](const std::string& master_name) { return liberty.findCell(master_name); }, sdc_path, liberty.raw());
@@ -532,8 +538,10 @@ void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config
         if (const auto path = optionalString(options, "timing_json"); path && !path->empty()) {
           writeCtsTiming(*path);
         }
+        auto clock_tree = capture ? buildCtsClockTreePack(context, icts::CTSAPI::outputClockGraph()) : nullptr;
         const auto destroyed = icts::CTSAPI::destroyCTS();
         if (!destroyed.ok()) throw std::runtime_error("CTS writeback failed: " + destroyed.message);
+        if (clock_tree) *out_clock_tree = std::move(clock_tree);
       });
 }
 
@@ -584,11 +592,23 @@ void runRcx(eccdb::DatabaseContext& context, const std::filesystem::path& config
   });
 }
 
-void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
+void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config,
+            std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree)
 {
   LibertyInputs liberty{stringList(options, "liberty_files", true)};
   auto spef = loadSpef(options);
   const bool extract_lib = boolOption(options, "extract_lib");
+  std::optional<ClockTreeMetadata> metadata;
+  if (out_clock_tree && boolOption(options, "capture_clock_tree")) {
+    const auto* temperature = findValue(options, "clock_tree_temperature_c");
+    metadata = ClockTreeMetadata{
+        .stage = parseClockTreeStage(optionalString(options, "clock_tree_stage").value_or("filler")),
+        .source = eccdb::ClockTreeAnalysisSource::kIstaTypical,
+        .rc_corner = optionalString(options, "clock_tree_rc_corner").value_or(""),
+        .liberty_corner = optionalString(options, "clock_tree_liberty_corner").value_or(""),
+        .temperature_c = temperature ? jsonDouble(*temperature, "clock_tree_temperature_c") : 0.0,
+        .diagnostics = stringList(options, "clock_tree_diagnostics")};
+  }
   auto& interface = STAI;
   runNativeStage(
       [&] { interface.abortSTA(); },
@@ -607,7 +627,9 @@ void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
         } else {
           interface.runSTA();
         }
+        auto clock_tree = metadata ? buildStaClockTreePack(context, interface.exportClockTreeGraph(), *metadata) : nullptr;
         interface.destroySTA();
+        if (clock_tree) *out_clock_tree = std::move(clock_tree);
       });
 }
 
@@ -755,9 +777,16 @@ std::vector<std::string> supportedTools()
   return {"fp", "cts", "rt", "drc", "sta", "pw", "emir", "mj", "lvs", "rcx"};
 }
 
-void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
-             const std::filesystem::path& config, const std::string& options_json)
+bool staCapturesClockTree(const std::filesystem::path& config, const std::string& options_json)
 {
+  return boolOption(mergedToolOptions(config, "sta", options_json), "capture_clock_tree");
+}
+
+void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
+             const std::filesystem::path& config, const std::string& options_json,
+             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree)
+{
+  if (out_clock_tree) out_clock_tree->reset();
   const auto tool = lower(requested_tool);
   if (tool.empty()) {
     throw std::invalid_argument("EccDB tool name must not be empty");
@@ -784,7 +813,7 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
           throw std::invalid_argument("cts configuration overrides are unsupported; update its iCTS JSON file instead");
         }
       }
-      runCts(context, config, options);
+      runCts(context, config, options, out_clock_tree);
     } else {
       runFp(context, config, options);
     }
@@ -805,7 +834,7 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
   } else if (tool == "drc") {
     runDrc(context, tool_config);
   } else if (tool == "sta") {
-    runSta(context, options, tool_config);
+    runSta(context, options, tool_config, out_clock_tree);
   } else if (tool == "pw") {
     runPw(context, options, tool_config);
   } else if (tool == "emir") {
