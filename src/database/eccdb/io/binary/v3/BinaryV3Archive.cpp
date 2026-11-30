@@ -163,7 +163,8 @@ std::vector<BinaryV3Chunk> BinaryV3Archive::encodeBundle(const ChipSession& sess
       global.dbu_per_micron = global_storage.info().database_units_per_micron;
     }
     if (global_storage.hasDieArea()) global.die_bbox = rect(global_storage.dieBounds());
-    if (design.floorplanStorage().hasCoreArea()) global.core_bbox = rect(design.floorplanStorage().coreBounds());
+    const auto& floorplan = design.floorplanStorage();
+    if (floorplan.hasCoreArea() || floorplan.rowCount() != 0) global.core_bbox = rect(floorplan.coreBounds());
     const auto grid = session.technology().globalStorage().tryGetManufacturingGrid();
     if (grid) global.mfg_grid = grid->value;
     global.instance_count = indices.instances.size();

@@ -241,6 +241,18 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
           },
           "name"_a)
       .def(
+          "mark_clock_net",
+          [](const Netlist& view, const std::string& name) {
+            const auto& store = view.design().netlistStorage();
+            const auto id = store.findNet(name);
+            if (!id) return false;
+            auto properties = store.net(id);
+            properties.use = DesignSignalUse::kClock;
+            ConnectivityService(view.db->context()).setNetProperties(id, std::move(properties));
+            return true;
+          },
+          "name"_a)
+      .def(
           "create_net",
           [](const Netlist& view, const std::string& name, bool special) {
             return ConnectivityService(view.db->context()).createNet({.name = name}, special).packed();
