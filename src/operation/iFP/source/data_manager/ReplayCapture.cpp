@@ -118,13 +118,13 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
         }
         rect = {inst.get_x(), inst.get_y(), inst.get_x() + width, inst.get_y() + height};
       }
-      put(id, inst.get_macro() ? "macro" : "instance", rect);
+      put(id, inst.get_macro() ? "macro" : "instance", rect, "", inst.get_name());
       if (!objects.contains(id)) continue;
       objects[id]["master"] = inst.get_master_name();
       objects[id]["orient"] = static_cast<int>(inst.get_orient());
       objects[id]["fixed"] = inst.get_fixed();
       if (inst.get_macro()) {
-        put("halo:" + inst.get_name(), "halo", bounds(inst.get_placement_halo_rect()));
+        put("halo:" + inst.get_name(), "halo", bounds(inst.get_placement_halo_rect()), "", inst.get_name());
       }
     }
     // Newly generated ports are relative to their pin/port anchor.
@@ -133,14 +133,14 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
       size_t port_id = 0;
       if (pin.get_new_port_list().empty()) {
         for (const auto& port : pin.get_port_list())
-          put("pin:" + pin.get_name() + ":" + std::to_string(port_id++), "pin", bounds(port), port.get_layer_name());
+          put("pin:" + pin.get_name() + ":" + std::to_string(port_id++), "pin", bounds(port), port.get_layer_name(), pin.get_name());
         continue;
       }
       for (auto& port : pin.get_new_port_list()) {
         const auto x = port.get_placed() ? port.get_x() : pin.get_x();
         const auto y = port.get_placed() ? port.get_y() : pin.get_y();
         put("pin:" + pin.get_name() + ":" + std::to_string(port_id++), "pin",
-            {port.get_ll_x()+x, port.get_ll_y()+y, port.get_ur_x()+x, port.get_ur_y()+y}, port.get_layer_name());
+            {port.get_ll_x() + x, port.get_ll_y() + y, port.get_ur_x() + x, port.get_ur_y() + y}, port.get_layer_name(), pin.get_name());
       }
     }
     for (const auto& segment : db.get_pg_segment_list()) {
