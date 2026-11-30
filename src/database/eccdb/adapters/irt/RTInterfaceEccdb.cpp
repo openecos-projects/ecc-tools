@@ -57,6 +57,7 @@
 #include "library/master_term/model/MasterTermComponents.h"
 #include "service/floorplan/FloorplanService.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/geometry/RouteViaArray.h"
 #include "service/routing/RoutingService.h"
 #include "tech/TechStore.h"
 
@@ -465,130 +466,19 @@ struct ViaShapes
   std::vector<LayeredRect> cut;
 };
 
-ViaShapes techViaShapes(const eccdb::TechStore& tech, eccdb::TechViaMasterId via_id, eccdb::Point origin)
+ViaShapes resolveViaShapes(const eccdb::PhysicalDesignService& physical, const eccdb::PhysicalViaPlacement& via)
 {
   ViaShapes shapes;
-  const auto& geometry = tech.viaMasterStorage().geometry(via_id);
-  auto append = [&](eccdb::TechLayerId layer, const std::vector<eccdb::Rect>& rects, bool cut) {
-    for (const auto& rect : rects) {
-      LayeredRect placed{.layer = layer, .rect = rect.offset(origin.x, origin.y)};
-      if (cut) {
-        shapes.cut.push_back(placed);
-      } else {
-        shapes.routing.push_back(placed);
-      }
-    }
+  const auto append = [&](eccdb::TechLayerId layer, eccdb::Rect rect) {
+    auto& target = physical.layerKind(layer) == eccdb::GeometryLayerKind::kCut ? shapes.cut : shapes.routing;
+    target.push_back({.layer = layer, .rect = rect});
   };
-  append(geometry.bottom_layer.layer(), geometryRects(tech.geometryStorage(), geometry.bottom_geometry), false);
-  append(eccdb::TechLayerId{geometry.cut_layer.entity()}, geometryRects(tech.geometryStorage(), geometry.cut_geometry), true);
-  append(geometry.top_layer.layer(), geometryRects(tech.geometryStorage(), geometry.top_geometry), false);
+  eccdb::visitViaPlacement(physical, via, {
+      .rectangle = [&](const auto& shape) { append(shape.layer, shape.rectangle); },
+      .polygon = [&](const auto& shape) {
+        for (const auto& rect : eccdb::decomposePolygonToRectangles(shape.points)) append(shape.layer, rect);
+      }});
   return shapes;
-}
-
-ViaShapes generatedViaShapes(const eccdb::DesignVia& via, eccdb::Point origin)
-{
-  // Generated VIA cut rectangles share ORIGIN; OFFSET shifts only the
-  // corresponding bottom/top routing-layer enclosure.
-  ViaShapes shapes;
-  const auto& generated = via.generated;
-  const int32_t rows = static_cast<int32_t>(std::max(generated.row_count, 1u));
-  const int32_t columns = static_cast<int32_t>(std::max(generated.column_count, 1u));
-  const int32_t origin_x
-      = (generated.flags & eccdb::DesignGeneratedViaFlag::kHasOrigin) != 0 ? generated.origin.x : 0;
-  const int32_t origin_y
-      = (generated.flags & eccdb::DesignGeneratedViaFlag::kHasOrigin) != 0 ? generated.origin.y : 0;
-  const int32_t bottom_offset_x
-      = (generated.flags & eccdb::DesignGeneratedViaFlag::kHasOffset) != 0 ? generated.bottom_offset.x : 0;
-  const int32_t bottom_offset_y
-      = (generated.flags & eccdb::DesignGeneratedViaFlag::kHasOffset) != 0 ? generated.bottom_offset.y : 0;
-  const int32_t top_offset_x
-      = (generated.flags & eccdb::DesignGeneratedViaFlag::kHasOffset) != 0 ? generated.top_offset.x : 0;
-  const int32_t top_offset_y
-      = (generated.flags & eccdb::DesignGeneratedViaFlag::kHasOffset) != 0 ? generated.top_offset.y : 0;
-  const int32_t cut_width_total = columns * generated.cut_size_x + (columns - 1) * generated.cut_spacing_x;
-  const int32_t cut_height_total = rows * generated.cut_size_y + (rows - 1) * generated.cut_spacing_y;
-  const int32_t ll_x_min = (-cut_width_total / 2) + origin_x;
-  const int32_t ll_y_min = (-cut_height_total / 2) + origin_y;
-
-  auto append = [&](eccdb::TechLayerId layer, eccdb::Rect rect, bool cut) {
-    LayeredRect placed{.layer = layer, .rect = rect.offset(origin.x, origin.y)};
-    if (cut) {
-      shapes.cut.push_back(placed);
-    } else {
-      shapes.routing.push_back(placed);
-    }
-  };
-
-  for (int32_t row = 0; row < rows; ++row) {
-    for (int32_t column = 0; column < columns; ++column) {
-      const int32_t ll_x = ll_x_min + column * (generated.cut_size_x + generated.cut_spacing_x);
-      const int32_t ll_y = ll_y_min + row * (generated.cut_size_y + generated.cut_spacing_y);
-      append(eccdb::TechLayerId{generated.cut_layer.entity()},
-             eccdb::Rect{.ll_x = ll_x, .ll_y = ll_y, .ur_x = ll_x + generated.cut_size_x, .ur_y = ll_y + generated.cut_size_y},
-             true);
-    }
-  }
-
-  const eccdb::Rect cut_box{.ll_x = ll_x_min,
-                                    .ll_y = ll_y_min,
-                                    .ur_x = ll_x_min + cut_width_total,
-                                    .ur_y = ll_y_min + cut_height_total};
-  append(eccdb::TechLayerId{generated.bottom_layer.entity()},
-         eccdb::Rect{.ll_x = cut_box.ll_x - generated.bottom_enclosure_x + bottom_offset_x,
-                     .ll_y = cut_box.ll_y - generated.bottom_enclosure_y + bottom_offset_y,
-                     .ur_x = cut_box.ur_x + generated.bottom_enclosure_x + bottom_offset_x,
-                     .ur_y = cut_box.ur_y + generated.bottom_enclosure_y + bottom_offset_y},
-         false);
-  append(eccdb::TechLayerId{generated.top_layer.entity()},
-         eccdb::Rect{.ll_x = cut_box.ll_x - generated.top_enclosure_x + top_offset_x,
-                     .ll_y = cut_box.ll_y - generated.top_enclosure_y + top_offset_y,
-                     .ur_x = cut_box.ur_x + generated.top_enclosure_x + top_offset_x,
-                     .ur_y = cut_box.ur_y + generated.top_enclosure_y + top_offset_y},
-         false);
-  return shapes;
-}
-
-ViaShapes designViaShapes(const eccdb::DesignStore& design, const eccdb::TechStore& tech,
-                          eccdb::DesignViaId via_id, eccdb::Point origin)
-{
-  const auto& via = design.routingStorage().via(via_id);
-  if ((via.flags & eccdb::DesignViaFlag::kGenerated) != 0) {
-    return generatedViaShapes(via, origin);
-  }
-
-  ViaShapes shapes;
-  const auto& geometry = design.geometryRegistry();
-  auto append_rect = [&](eccdb::TechLayerId layer, eccdb::Rect rect) {
-    LayeredRect placed{.layer = layer, .rect = rect.offset(origin.x, origin.y)};
-    if (tech.cutLayerStorage().contains(eccdb::TechCutLayerId{layer.entity()})) {
-      shapes.cut.push_back(placed);
-    } else {
-      shapes.routing.push_back(placed);
-    }
-  };
-  for (const auto id : via.rectangles) {
-    const auto& rect = geometry.get<eccdb::DesignViaRectangle>(id);
-    append_rect(rect.layer, rect.rectangle);
-  }
-  for (const auto id : via.polygons) {
-    const auto& polygon = geometry.get<eccdb::DesignViaPolygon>(id);
-    for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
-      append_rect(polygon.layer, rect);
-    }
-  }
-  return shapes;
-}
-
-ViaShapes resolveViaShapes(const eccdb::DesignStore& design, const eccdb::TechStore& tech,
-                           eccdb::TechViaMasterId tech_via, eccdb::DesignViaId design_via, eccdb::Point origin)
-{
-  if (tech_via) {
-    return techViaShapes(tech, tech_via, origin);
-  }
-  if (design_via) {
-    return designViaShapes(design, tech, design_via, origin);
-  }
-  return {};
 }
 
 void fillPrlTable(SpacingTable& table, const std::vector<int32_t>& widths, const std::vector<int32_t>& parallels,
@@ -653,7 +543,7 @@ void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRout
   } else if (!lef58_notch_ids.empty()) {
     routing_layer.set_notch_spacing(storage.rule(lef58_notch_ids.front()).min_spacing);
   } else {
-    RTLOG.warn(Loc::current(), "The idb layer ", name, " notch spacing is empty!");
+    RTLOG.warn(Loc::current(), "Technology layer ", name, " notch spacing is unavailable.");
     routing_layer.set_notch_spacing(0);
   }
 
@@ -692,7 +582,7 @@ void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRout
       }
       fillPrlTable(routing_layer.get_prl_spacing_table(), widths, {0}, cells);
     } else {
-      RTLOG.warn(Loc::current(), "The idb layer ", name, " spacing table is empty!");
+      RTLOG.warn(Loc::current(), "Technology layer ", name, " spacing table is unavailable.");
       fillPrlTable(routing_layer.get_prl_spacing_table(), {0}, {0}, {0});
     }
   }
@@ -705,7 +595,7 @@ void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRout
                                                                                                                  : 0);
     routing_layer.set_eol_within(src.eol_within);
   } else {
-    RTLOG.warn(Loc::current(), "The idb layer ", name, " eol_spacing is empty!");
+    RTLOG.warn(Loc::current(), "Technology layer ", name, " eol_spacing is unavailable.");
     routing_layer.set_eol_spacing(0);
     routing_layer.set_eol_ete(0);
     routing_layer.set_eol_within(0);
@@ -738,7 +628,7 @@ void wrapCutDesignRuleFromEccdb(CutLayer& cut_layer, eccdb::TechCutLayerId layer
       cut_layer.set_curr_prl(-1 * same_table->prl);
       cut_layer.set_curr_prl_spacing(cell.cut_spacing2);
     } else {
-      RTLOG.warn(Loc::current(), "The idb layer ", name, " curr layer spacing is empty!");
+      RTLOG.warn(Loc::current(), "Technology layer ", name, " curr layer spacing is unavailable.");
       cut_layer.set_curr_spacing(0);
       cut_layer.set_curr_prl(0);
       cut_layer.set_curr_prl_spacing(0);
@@ -752,7 +642,7 @@ void wrapCutDesignRuleFromEccdb(CutLayer& cut_layer, eccdb::TechCutLayerId layer
     cut_layer.set_curr_eol_prl(-1 * src.prl);
     cut_layer.set_curr_eol_prl_spacing(src.cut_spacing2);
   } else {
-    RTLOG.warn(Loc::current(), "The idb layer ", name, " eol_spacing is empty!");
+    RTLOG.warn(Loc::current(), "Technology layer ", name, " eol_spacing is unavailable.");
     cut_layer.set_curr_eol_spacing(0);
     cut_layer.set_curr_eol_prl(0);
     cut_layer.set_curr_eol_prl_spacing(0);
@@ -774,22 +664,8 @@ void wrapCutDesignRuleFromEccdb(CutLayer& cut_layer, eccdb::TechCutLayerId layer
     cut_layer.set_below_spacing(0);
     cut_layer.set_below_prl(0);
     cut_layer.set_below_prl_spacing(0);
-    RTLOG.warn(Loc::current(), "The idb layer ", name, " below layer spacing is empty!");
+    RTLOG.warn(Loc::current(), "Technology layer ", name, " below layer spacing is unavailable.");
   }
-}
-
-eccdb::Rect wireSegmentBox(eccdb::Point a, eccdb::Point b, int32_t width)
-{
-  if (a.y == b.y) {
-    return eccdb::Rect{.ll_x = std::min(a.x, b.x),
-                               .ll_y = a.y - width / 2,
-                               .ur_x = std::max(a.x, b.x),
-                               .ur_y = a.y - width / 2 + width};
-  }
-  return eccdb::Rect{.ll_x = a.x - width / 2,
-                             .ll_y = std::min(a.y, b.y),
-                             .ur_x = a.x - width / 2 + width,
-                             .ur_y = std::max(a.y, b.y)};
 }
 
 struct ObstacleSink
@@ -1182,6 +1058,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
   const auto& design = *_design;
   const auto& tech = *_tech;
   const auto& library = *_library;
+  const eccdb::PhysicalDesignService physical(tech, library, design);
   // The wrapper only reads the imported registries; use direct component views
   // in its hot loops to avoid repeating storage-layer validity checks.
   const auto& design_registry = design.designRegistry().registry();
@@ -1224,7 +1101,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
       for (const auto shape : obs->vias) {
         const auto& via = library.geometryRegistry().get<eccdb::LibraryViaPlacement>(shape);
         const auto placed = placeMasterPoint(via.origin, {}, orientation, width, height);
-        auto shapes = techViaShapes(tech, via.via, placed);
+        auto shapes = resolveViaShapes(physical, {.tech_via = via.via, .origin = placed, .orientation = orientation});
         resolveCachedLayers(shapes, layers);
         geometry.vias.push_back(std::move(shapes));
       }
@@ -1257,7 +1134,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
       for (const auto shape : port.vias) {
         const auto& via = library.geometryRegistry().get<eccdb::LibraryViaPlacement>(shape);
         const auto placed = placeMasterPoint(via.origin, {}, orientation, width, height);
-        auto shapes = techViaShapes(tech, via.via, placed);
+        auto shapes = resolveViaShapes(physical, {.tech_via = via.via, .origin = placed, .orientation = orientation});
         resolveCachedLayers(shapes, layers);
         geometry.vias.push_back(std::move(shapes));
       }
@@ -1353,7 +1230,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
     auto& layer_via_master_list = database.get_layer_via_master_list();
     layer_via_master_list.resize(static_cast<size_t>(std::max(layers.routingCount(), 0)));
     if (layer_via_master_list.empty()) {
-      RTLOG.error(Loc::current(), "Via list in tech lef is empty!");
+      RTLOG.error(Loc::current(), "Via list in tech lef is unavailable.");
     }
     for (const auto via_id : tech.viaMasterStorage().viaMasters()) {
       const auto& master = tech.viaMasterStorage().viaMaster(via_id);
@@ -1430,6 +1307,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
     size_t instance_cut_count = 0;
 
     design.netlistStorage().forEachInstance([&](const auto, const auto& instance, const auto instance_pins) {
+      if (instance.placement_status == eccdb::DesignPlacementStatus::kUnplaced) return;
       const auto& obs_geometry = obs_geometry_cache.get(instance.master, instance.orientation, [&] {
         return build_obs_geometry(instance.master, instance.orientation);
       });
@@ -1466,90 +1344,42 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
     std::vector<Obstacle> trailing_cut_obstacles;
     ObstacleSink sink{trailing_routing_obstacles, trailing_cut_obstacles, layers};
 
-    design.netlistStorage().forEachSpecialNet([&](const auto net_id, const auto&) {
-      design.routingStorage().forEachWire(net_id, [&](const auto wire_id, const auto&) {
-        design.routingStorage().forEachShape(
-            wire_id, [&](eccdb::DesignRouteShapeId, const eccdb::DesignRouteShape& shape,
-                         const eccdb::DesignRouteShapeAttributes* attributes) {
-              std::visit(
-                  [&](const auto& geometry) {
-                    using Geometry = std::decay_t<decltype(geometry)>;
-                    const auto layer = eccdb::TechLayerId{shape.layer.entity()};
-                    if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteSegment>) {
-                      const int32_t width = attributes == nullptr ? 0 : attributes->width;
-                      appendObstacle(sink, layer,
-                                     wireSegmentBox(geometry.begin.position, geometry.end.position, width));
-                    } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
-                      const auto& via = geometry.via;
-                      const uint32_t rows = std::max(via.rows, 1u);
-                      const uint32_t columns = std::max(via.columns, 1u);
-                      for (uint32_t row = 0; row < rows; ++row) {
-                        for (uint32_t column = 0; column < columns; ++column) {
-                          const eccdb::Point origin{geometry.origin.position.x + static_cast<int32_t>(column) * via.step_x,
-                                                    geometry.origin.position.y + static_cast<int32_t>(row) * via.step_y};
-                          const auto shapes = resolveViaShapes(design, tech, via.tech_via, via.design_via, origin);
-                          for (const auto& via_shape : shapes.routing) {
-                            appendObstacle(sink, via_shape);
-                          }
-                          for (const auto& via_shape : shapes.cut) {
-                            appendObstacle(sink, via_shape);
-                          }
-                        }
-                      }
-                    } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
-                      appendObstacle(sink, layer, geometry.rectangle);
-                    } else {
-                      // Point-only Shapes preserve DEF syntax but do not represent metal.
-                    }
-                  },
-                  shape.geometry);
-            });
-      });
-      const auto& geometry_registry = design.routingStorage().geometryRegistry();
-      if (const auto* geometry = design.routingStorage().netGeometry(net_id); geometry != nullptr) {
-        for (const auto shape_id : geometry->shapes) {
-          const auto& metadata = geometry_registry.shape(shape_id);
-          if (metadata.owner.domain != eccdb::GeometryOwnerDomain::kDesignNet) {
-            continue;
-          }
-          switch (metadata.kind) {
-            case eccdb::GeometryShapeKind::kRectangle: {
-              const auto* rect = geometry_registry.tryGet<eccdb::DesignGeometryRectangle>(shape_id);
-              if (rect != nullptr) {
-                appendObstacle(sink, eccdb::TechLayerId{rect->layer.entity()}, rect->rectangle);
-              }
-              break;
-            }
-            case eccdb::GeometryShapeKind::kPolygon: {
-              const auto* polygon = geometry_registry.tryGet<eccdb::DesignGeometryPolygon>(shape_id);
-              if (polygon != nullptr) {
-                for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon->points)) {
-                  appendObstacle(sink, eccdb::TechLayerId{polygon->layer.entity()}, rect);
-                }
-              }
-              break;
-            }
-            case eccdb::GeometryShapeKind::kNetVia: {
-              const auto* via = geometry_registry.tryGet<eccdb::DesignGeometryNetVia>(shape_id);
-              if (via != nullptr) {
-                for (const auto& origin : via->origins) {
-                  const auto shapes = resolveViaShapes(design, tech, via->tech_via, via->design_via, origin);
-                  for (const auto& shape : shapes.routing) {
-                    appendObstacle(sink, shape);
-                  }
-                  for (const auto& shape : shapes.cut) {
-                    appendObstacle(sink, shape);
-                  }
-                }
-              }
-              break;
-            }
-            default:
-              break;
-          }
+    const auto append_via_obstacle = [&](const eccdb::PhysicalViaPlacement& via) {
+      const auto shapes = resolveViaShapes(physical, via);
+      for (const auto& shape : shapes.routing) appendObstacle(sink, shape);
+      for (const auto& shape : shapes.cut) appendObstacle(sink, shape);
+    };
+    const auto append_net_obstacles = [&](eccdb::DesignNetId net, bool special) {
+      physical.forEachNetWireShape(net, [&](auto, const auto& wire, auto shape_id, const auto& shape, const auto*) {
+        // The router replaces ordinary regular routes. Fixed and cover wires
+        // retain physical authority when projecting obstacles.
+        if (!special && wire.status != eccdb::DesignWireStatus::kFixed && wire.status != eccdb::DesignWireStatus::kCover) return;
+        const auto layer = eccdb::TechLayerId{shape.layer.entity()};
+        if (std::holds_alternative<eccdb::DesignRouteSegment>(shape.geometry)) {
+          appendObstacle(sink, layer, physical.routeShapeBounds(shape_id));
+        } else if (const auto* via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry)) {
+          eccdb::forEachRouteViaPlacement(*via, append_via_obstacle);
+        } else if (const auto* patch = std::get_if<eccdb::DesignRoutePatch>(&shape.geometry)) {
+          appendObstacle(sink, layer, patch->rectangle);
         }
-      }
-    });
+      });
+      if (!special) return;
+      physical.forEachNetGeometry(net, {
+          .rectangle = [&](const auto& rect) { appendObstacle(sink, eccdb::TechLayerId{rect.layer.entity()}, rect.rectangle); },
+          .polygon = [&](const auto& polygon) {
+            for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
+              appendObstacle(sink, eccdb::TechLayerId{polygon.layer.entity()}, rect);
+            }
+          },
+          .via = [&](const auto& via) {
+            for (const auto origin : via.origins) {
+              append_via_obstacle({.tech_via = via.tech_via, .design_via = via.design_via, .origin = origin,
+                                   .orientation = via.orientation});
+            }
+          }});
+    };
+    physical.forEachSpecialNet([&](auto net, const auto&) { append_net_obstacles(net, true); });
+    physical.forEachRegularNet([&](auto net, const auto&) { append_net_obstacles(net, false); });
 
     design.netlistStorage().forEachIoPin([&](const auto, const auto& io_pin) {
       if (!netIsSkipping(design, entities, ioPinNet(io_pin), skip_cache, false)) {
@@ -1557,27 +1387,19 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
       }
       for (const auto block_pin_id : io_pin.pins) {
         const auto& block_pin = entities.block_pins.get(block_pin_id.entity());
-        const auto& geometry = design.geometryRegistry();
         if (block_pin.placement_status == eccdb::DesignPlacementStatus::kUnplaced
             && (block_pin.flags & eccdb::DesignIoPinPortFlag::kHasPlacement) == 0) {
           continue;
         }
-        for (const auto id : block_pin.rectangles) {
-          const auto& rect = geometry.get<eccdb::DesignPinRectangle>(id);
-          appendObstacle(sink, rect.layer,
-                         placeMasterRect(rect.rectangle, block_pin.origin, block_pin.orientation, 0, 0));
-        }
-        for (const auto id : block_pin.polygons) {
-          const auto& polygon = geometry.get<eccdb::DesignPinPolygon>(id);
-          for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
-            appendObstacle(sink, polygon.layer,
-                           placeMasterRect(rect, block_pin.origin, block_pin.orientation, 0, 0));
-          }
-        }
+        physical.forEachBlockPinGeometry(block_pin_id, {
+            .rectangle = [&](const auto& rect) { appendObstacle(sink, rect.layer, rect.rectangle); },
+            .polygon = [&](const auto& polygon) {
+              for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) appendObstacle(sink, polygon.layer, rect);
+            },
+            .via = append_via_obstacle});
       }
     });
 
-    const eccdb::PhysicalDesignService physical(tech, library, design);
     physical.forEachRoutingBlockage([&](const auto blockage_id, const auto&) {
       physical.forEachRoutingBlockageGeometry(
           blockage_id,
@@ -1688,6 +1510,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
   {
     auto& macro_list = database.get_macro_list();
     design.netlistStorage().forEachInstance([&](const auto, const auto& instance, const auto) {
+      if (instance.placement_status == eccdb::DesignPlacementStatus::kUnplaced) return;
       const auto& master = entities.masters.get(instance.master.entity());
       if (master.type != eccdb::LibraryCellMasterType::kBlock
           && master.type != eccdb::LibraryCellMasterType::kBlockBlackbox
@@ -1751,6 +1574,7 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
             continue;
           }
           const auto& instance = entities.instances.get(instance_pin.instance.entity());
+          if (instance.placement_status == eccdb::DesignPlacementStatus::kUnplaced) continue;
           const auto& master = entities.masters.get(instance.master.entity());
           Pin pin;
           pin.set_pin_name(RTUTIL.getString(instance.name, ":", term.name));
@@ -1849,7 +1673,8 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
             for (const auto id : block_pin.vias) {
               const auto& via = geometry.get<eccdb::DesignPinVia>(id);
               const auto placed = placeMasterPoint(via.origin, block_pin.origin, block_pin.orientation, 0, 0);
-              appendViaToPin(pin, resolveViaShapes(design, tech, via.tech_via, via.design_via, placed), layers, via_boxes_scratch);
+              appendViaToPin(pin, resolveViaShapes(physical, {.tech_via = via.tech_via, .design_via = via.design_via,
+                  .origin = placed, .orientation = block_pin.orientation}), layers, via_boxes_scratch);
             }
           }
           pin_list.push_back(std::move(pin));

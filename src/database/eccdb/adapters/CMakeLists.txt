@@ -148,6 +148,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   add_subdirectory(place)
 
   if(ECCDB_BUILD_TESTS)
+    add_subdirectory(${ECCDB_SOURCE_DIR}/tests/adapters/routed_via ${CMAKE_CURRENT_BINARY_DIR}/routed_via_tests)
     add_subdirectory(
         ${ECCDB_SOURCE_DIR}/tests/adapters/ifp
         ${CMAKE_CURRENT_BINARY_DIR}/ifp_adapter_tests

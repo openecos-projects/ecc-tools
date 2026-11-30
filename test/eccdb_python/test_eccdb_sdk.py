@@ -3,8 +3,10 @@
 
 import ctypes
 import gc
+import gzip
 import importlib
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -13,8 +15,7 @@ import pytest
 from ecc_py import eccdb
 
 FIXTURE = Path(__file__).resolve().parents[1] / "native" / "fixtures" / "ilvs-ecc-py"
-GCD_WORKSPACE = Path("/tmp/wp01_gcd_ics55v2/gcd_proj/default")
-GCD_DEF = GCD_WORKSPACE / "12_filler_ecc/output/gcd_filler.def.gz"
+GCD_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "gcd" / "v2"
 PLACEMENT_DTYPES = {
     "instance_ids": "uint64",
     "x": "int32",
@@ -81,6 +82,11 @@ def test_unified_types_and_legacy_entry_points(db, lefs):
 def test_binary_load_masks_and_exports(db, lefs, tmp_path, codec):
     archive = tmp_path / "bundle.edb"
     db.write_binary(archive, codec=codec)
+    bundle = archive.read_bytes()
+    toc_offset, chunk_count = struct.unpack_from("<QI", bundle, 48)
+    expected_codec = 0 if codec == "none" else int(eccdb.available_binary_codec(codec))
+    assert chunk_count > 0
+    assert {bundle[toc_offset + i * 40 + 8] for i in range(chunk_count)} == {expected_codec}
     for mask in ("global_only", eccdb.BinaryLoadMask.kNetlistOnly, "viewer_first_frame", "full"):
         reopened = eccdb.Database.open_binary(archive, load_mask=mask)
         assert type(reopened) is type(db)
@@ -269,6 +275,18 @@ def test_live_geometry_services_and_structured_arrays(db):
     assert query.index_ready
 
 
+def test_place_session_exports_read_only_numpy_columns(db):
+    columns = [
+        value for value in vars(eccdb.PlaceSession(db).physical_table()).values()
+        if isinstance(value, np.ndarray)
+    ]
+    assert columns
+    assert any(column.size == 0 for column in columns)
+    assert any(column.size > 0 for column in columns)
+    assert all(not column.flags.writeable for column in columns)
+    assert all(type(column.base).__name__ == "PyCapsule" for column in columns)
+
+
 def test_placement_numpy_and_atomic_apply(db):
     arrays = db.export_placement_arrays()
     assert tuple(arrays.keys()) == tuple(PLACEMENT_DTYPES)
@@ -360,10 +378,18 @@ def test_pyarrow_import_and_lifetime(db):
     assert {name: placement.field(name).to_pylist() for name in want} == want
 
 
-@pytest.mark.skipif(not GCD_DEF.is_file(), reason="ICS55 v2 gcd filler DEF is unavailable")
 def test_ics55_v2_gcd(tmp_path):
-    inputs = json.loads((GCD_WORKSPACE / "config/db_ecc.json").read_text())["INPUT"]
-    db = eccdb.Database.open_lef_def([inputs["tech_lef_path"], *inputs["lef_paths"]], GCD_DEF)
+    pdk = os.environ.get("ECC_PDK_ROOT")
+    if not pdk:
+        pytest.skip("set ECC_PDK_ROOT to the ICS55 v2 PDK")
+    inputs = json.loads((GCD_FIXTURE / "config/db_ecc.json").read_text())["INPUT"]
+    lefs = [Path(pdk) / Path(name).relative_to("icsprout55-pdk")
+            for name in [inputs["tech_lef_path"], *inputs["lef_paths"]]]
+    if not all(path.is_file() for path in lefs):
+        pytest.skip("ECC_PDK_ROOT does not contain the required ICS55 v2 LEFs")
+    definition = tmp_path / "gcd.def"
+    definition.write_bytes(gzip.decompress((GCD_FIXTURE / "input/harden_in.def.gz").read_bytes()))
+    db = eccdb.Database.open_lef_def(lefs, definition)
     assert db.info()["name"] == "gcd"
     assert db.tech.find_layer("MET1") is not None
     assert db.library.cell_masters()

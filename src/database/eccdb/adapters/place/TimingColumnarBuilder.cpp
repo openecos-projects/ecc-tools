@@ -594,7 +594,7 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     pin_pred_start.push_back(pin_pred_pin.size());
     pin_succ_start.push_back(pin_succ_pin.size());
     const std::string name = pin_names[pin_id];
-    const std::size_t separator = name.find(':');
+    const std::size_t separator = name.rfind(':');
     const std::string owner = separator == std::string::npos ? name : name.substr(0, separator);
     pin_to_inst_id.push_back(mapId(node_ids, owner));
     pin_to_node_id.push_back(mapId(node_ids, owner));

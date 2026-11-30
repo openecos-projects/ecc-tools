@@ -139,6 +139,9 @@ void GlobalRouter::uploadGRResult()
         continue;
       }
       for (int32_t layer = via_stack.bottom_layer_idx; layer < via_stack.top_layer_idx; ++layer) {
+        if (layer < 0 || static_cast<std::size_t>(layer) >= via_masters.size() || via_masters[layer].empty()) {
+          continue;
+        }
         ++summary.cut_via_num_map[via_masters[layer].front().get_cut_layer_idx()];
         ++summary.total_via_num;
       }

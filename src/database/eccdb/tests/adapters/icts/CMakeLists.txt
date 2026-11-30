@@ -5,6 +5,7 @@ target_link_libraries(icts_eccdb_adapter_test PRIVATE
   icts_test_main
   eccdb_icts_adapter
   eccdb_core
+  liberty
 )
 
 include(GoogleTest)

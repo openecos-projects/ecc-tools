@@ -26,6 +26,7 @@
 #include "Shape.hpp"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/geometry/RouteViaArray.h"
 #include "storage/design/DesignStore.h"
 #include "storage/library/LibraryStore.h"
 #include "storage/tech/TechStore.h"
@@ -180,9 +181,7 @@ void appendRouteShape(NetRoutingGraph& routing, const eccdb::PhysicalDesignServi
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
           appendRoutingShape(routing, toRoutingShape(physical, eccdb::TechLayerId{shape.layer.entity()}, geometry.rectangle));
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
-          appendVia(routing, physical,
-                    {.tech_via = geometry.via.tech_via, .design_via = geometry.via.design_via, .origin = geometry.origin.position,
-                     .orientation = geometry.via.orientation});
+          eccdb::forEachRouteViaPlacement(geometry, [&](const auto& via) { appendVia(routing, physical, via); });
         }
       },
       shape.geometry);
@@ -191,16 +190,17 @@ void appendRouteShape(NetRoutingGraph& routing, const eccdb::PhysicalDesignServi
 void appendPinGeometry(std::vector<RoutingShape>& target, const eccdb::PhysicalDesignService& physical,
                        const std::function<void(const eccdb::PhysicalGeometryVisitor&)>& visit)
 {
-  visit({.rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
-           if (physical.layerKind(rectangle.layer) == eccdb::GeometryLayerKind::kRouting) {
-             target.push_back(toRoutingShape(physical, rectangle.layer, rectangle.rectangle));
-           }
-         },
-         .polygon = [&](const eccdb::PhysicalLayerPolygon& polygon) {
-           if (physical.layerKind(polygon.layer) == eccdb::GeometryLayerKind::kRouting) {
-             target.push_back(toRoutingShape(physical, polygon.layer, polygonBounds(polygon.points)));
-           }
-         }});
+  const auto append = [&](eccdb::TechLayerId layer, eccdb::Rect bounds) {
+    if (physical.layerKind(layer) == eccdb::GeometryLayerKind::kRouting) {
+      target.push_back(toRoutingShape(physical, layer, bounds));
+    }
+  };
+  const eccdb::PhysicalGeometryVisitor shapes{
+      .rectangle = [&](const auto& rect) { append(rect.layer, rect.rectangle); },
+      .polygon = [&](const auto& polygon) { append(polygon.layer, polygonBounds(polygon.points)); }};
+  auto pin_shapes = shapes;
+  pin_shapes.via = [&](const auto& via) { eccdb::visitViaPlacement(physical, via, shapes); };
+  visit(pin_shapes);
 }
 
 bool isSubstrateOnly(const eccdb::PhysicalDesignService& physical,
@@ -293,9 +293,15 @@ void appendNetRouting(DefData& def_data, const eccdb::PhysicalDesignService& phy
   physical.forEachNetGeometry(
       net_id,
       {.rectangle = [&](const eccdb::DesignGeometryRectangle& rectangle) {
+         if (physical.layerKind(eccdb::TechLayerId{rectangle.layer.entity()}) != eccdb::GeometryLayerKind::kRouting) {
+           return;
+         }
          appendRoutingShape(routing, toRoutingShape(physical, eccdb::TechLayerId{rectangle.layer.entity()}, rectangle.rectangle));
        },
        .polygon = [&](const eccdb::DesignGeometryPolygon& polygon) {
+         if (physical.layerKind(eccdb::TechLayerId{polygon.layer.entity()}) != eccdb::GeometryLayerKind::kRouting) {
+           return;
+         }
          appendRoutingShape(routing, toRoutingShape(physical, eccdb::TechLayerId{polygon.layer.entity()}, polygonBounds(polygon.points)));
        },
        .via = [&](const eccdb::DesignGeometryNetVia& via) {
@@ -426,7 +432,14 @@ void wrapDatabaseFromEccdb(eccdb::DatabaseContext* context, const NetlistData* r
          .io_pin = [&](const auto, const auto& pin) { target.get_terminal_name_list().push_back(ioTerminalName(pin.name)); }});
     target.get_terminal_name_list() = LVSUTIL.getSortedUniqueList(std::move(target.get_terminal_name_list()));
     def_data.get_net_map()[net_name] = std::move(target);
-    appendNetPins(def_data, physical, net_id, net_name, false, false);
+    const bool power = isPower(net.use);
+    const bool ground = isGround(net.use);
+    if (power) {
+      def_data.get_physical_graph().get_power_net_name_set().insert(net_name);
+    } else if (ground) {
+      def_data.get_physical_graph().get_ground_net_name_set().insert(net_name);
+    }
+    appendNetPins(def_data, physical, net_id, net_name, power, ground);
     appendNetRouting(def_data, physical, net_id, net_name);
   });
 

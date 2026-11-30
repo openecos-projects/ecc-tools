@@ -2,7 +2,7 @@
 
 # iCTS keeps the algorithm and legacy iDB wrapper in Operation. This target
 # supplies the EccDB implementation of its backend-neutral CtsDesignSource.
-add_library(eccdb_icts_adapter STATIC CtsEccdbAdapter.cpp)
+add_library(eccdb_icts_adapter STATIC CtsEccdbAdapter.cpp CtsClockTraceEccdb.cpp)
 
 target_compile_features(eccdb_icts_adapter PUBLIC cxx_std_20)
 

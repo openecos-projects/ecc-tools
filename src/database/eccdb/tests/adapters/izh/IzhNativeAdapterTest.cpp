@@ -4,7 +4,9 @@
 #include <gtest/gtest.h>
 
 #include <any>
+#include <array>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -31,6 +33,7 @@
 #include "service/connectivity/ConnectivityService.h"
 #include "service/floorplan/FloorplanService.h"
 #include "service/instance/InstanceService.h"
+#include "service/geometry/PhysicalDesignService.h"
 #include "service/routing/RoutingService.h"
 #include "tech/common/TechLayerAntennaComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
@@ -39,6 +42,23 @@
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
 namespace {
+
+class TemporaryDirectory
+{
+ public:
+  TemporaryDirectory() : path((std::filesystem::temp_directory_path() / "eccdb-imj-XXXXXX").string())
+  {
+    if (!mkdtemp(path.data())) throw std::runtime_error("cannot create iMJ test directory");
+  }
+
+  ~TemporaryDirectory()
+  {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+
+  std::string path;
+};
 
 class ImjNativeAdapterTest : public testing::Test
 {
@@ -294,6 +314,118 @@ TEST_F(ImjNativeAdapterTest, MetalReadsTracksAndWritesNativeFill)
   const auto& fill = design.fillStorage().fill(fills.front());
   EXPECT_EQ(fill.layer, eccdb::TechLayerId{routing_layer.entity()});
   EXPECT_FALSE(fill.rectangles.empty());
+}
+
+TEST_F(ImjNativeAdapterTest, FlattenedLeafPinsStayOnWiresAcrossBlockOrientations)
+{
+  using namespace eccdb;
+  const auto block = library.cellMasterStorage().createCellMaster(
+      {.name = "child", .type = LibraryCellMasterType::kBlock, .width = 100, .height = 80});
+  const auto pin = library.masterTermStorage().createMasterTerm(blocker, {.name = "A", .direction = LibraryMasterTermDirection::kInput});
+  static_cast<void>(library.masterPortStorage().createMasterPort(pin,
+      {.layer_clauses = {{.layer = TechLayerId{routing_layer.entity()}, .geometry = {.rects = {{2, 1, 6, 3}}}}}}));
+  const std::array orientations{DesignOrientation::kN, DesignOrientation::kS, DesignOrientation::kE, DesignOrientation::kW,
+                                DesignOrientation::kFN, DesignOrientation::kFS, DesignOrientation::kFE, DesignOrientation::kFW};
+  InstanceService instances(context);
+  for (std::size_t i = 0; i < orientations.size(); ++i) {
+    static_cast<void>(instances.create({.name = "block" + std::to_string(i), .master = block,
+        .origin = {static_cast<int32_t>(i) * 200, 100}, .orientation = orientations[i],
+        .placement_status = DesignPlacementStatus::kPlaced}));
+  }
+  const TemporaryDirectory temp;
+  const auto child = std::filesystem::path(temp.path) / "child.def";
+  std::ofstream(child) << R"(VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN child ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 100 80 ) ;
+COMPONENTS 1 ;
+- leaf BLOCK + PLACED ( 30 20 ) W ;
+END COMPONENTS
+NETS 1 ;
+- wire ( leaf A ) + ROUTED M1 ( 38 24 ) ( 70 24 ) ;
+END NETS
+END DESIGN
+)";
+  ASSERT_NO_THROW(MJI.flattenDef({{"-hierarchy", child.string()}}));
+  const PhysicalDesignService physical(context);
+  for (std::size_t i = 0; i < orientations.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto prefix = "block" + std::to_string(i) + "__";
+    const auto leaf = physical.findInstance(prefix + "leaf");
+    ASSERT_TRUE(leaf);
+    const auto term = physical.findInstanceTerm(leaf, "A");
+    ASSERT_TRUE(term);
+    std::optional<Rect> box;
+    physical.forEachPlacedInstancePinGeometry(term, {.rectangle = [&](const auto& shape) { box = shape.rectangle; }});
+    ASSERT_TRUE(box);
+    const auto net = physical.instanceTerm(term).net;
+    ASSERT_TRUE(net);
+    unsigned count = 0;
+    physical.forEachNetWireShape(net, [&](auto, const auto&, auto, const auto& shape, const auto*) {
+      if (const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry)) {
+        const auto contains = [&](Point p) { return p.x >= box->ll_x && p.x <= box->ur_x && p.y >= box->ll_y && p.y <= box->ur_y; };
+        EXPECT_TRUE(contains(segment->begin.position) || contains(segment->end.position));
+        ++count;
+      }
+    });
+    EXPECT_EQ(count, 1);
+  }
+}
+
+TEST_F(ImjNativeAdapterTest, RepairsUpperMetalAndCutViolationsWithM1Diode)
+{
+  using namespace eccdb;
+  const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 6});
+  const auto upper = technology.createRoutingLayer({.name = "M2"},
+      {.direction = TechRoutingDirection::kVertical, .width = 10, .min_width = 10, .pitch_x = 40, .pitch_y = 40});
+  const auto signal = createRoutedAntennaNet("UPPER", LibraryMasterTermDirection::kInput,
+      {.flags = LibraryMasterTermAntennaFlag::kHasValues, .values = {{.metric = AntennaMetric::kGateArea, .value = 0.0001}}});
+  const auto diode = library.cellMasterStorage().createCellMaster({.name = "DIODE", .type = LibraryCellMasterType::kCoreAntennaCell,
+      .site = site, .width = 10, .height = 10});
+  const auto diode_pin = library.masterTermStorage().createMasterTerm(diode,
+      {.name = "A", .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kSignal});
+  static_cast<void>(library.masterPortStorage().createMasterPort(diode_pin,
+      {.layer_clauses = {{.layer = TechLayerId{routing_layer.entity()}, .geometry = {.rects = {{2, 2, 8, 8}}}}}}));
+  AntennaService(context).setMasterTermAntenna(diode_pin, {.flags = LibraryMasterTermAntennaFlag::kHasValues,
+      .values = {{.metric = AntennaMetric::kDiffArea, .value = 0.01}}});
+  RoutingService routing(context);
+  const auto via = routing.createVia({.name = "V12", .rectangles = {
+      {TechLayerId{routing_layer.entity()}, {-5, -5, 5, 5}}, {TechLayerId{cut.entity()}, {-3, -3, 3, 3}},
+      {TechLayerId{upper.entity()}, {-5, -5, 5, 5}}}});
+  const auto wire = routing.createWire({.net = signal.net});
+  static_cast<void>(routing.createShape(wire, {.wire = wire, .layer = routing_layer,
+      .geometry = DesignRouteVia{.origin = {.position = {15, 20}}, .via = {.design_via = via}}}));
+  static_cast<void>(routing.createShape(wire, {.wire = wire, .layer = upper,
+      .geometry = DesignRouteSegment{.begin = {.position = {15, 20}}, .end = {.position = {75, 20}}}}));
+
+  const TemporaryDirectory temp;
+  MJI.initMJ({{"-temp_directory_path", temp.path}});
+  struct Cleanup
+  {
+    ~Cleanup() { MJI.destroyMJ(); }
+  } cleanup;
+  const std::vector<AntennaValue> thresholds{{.metric = AntennaMetric::kAreaRatio, .value = 0.1},
+                                             {.metric = AntennaMetric::kDiffAreaRatio, .value = 100.0}};
+  for (const auto layer : {TechLayerId{upper.entity()}, TechLayerId{cut.entity()}}) {
+    const auto& name = technology.layerInfo(layer).name;
+    SCOPED_TRACE(name);
+    setAntennaRule(layer, thresholds);
+    MJI.checkAntenna({});
+    ASSERT_EQ(MJI.lastAntennaSummary().violation_count, 1U);
+    EXPECT_NE(MJI.lastAntennaSummary().violations.front().find(name), std::string::npos);
+    ASSERT_TRUE(MJI.repairAntenna({{"-diode", std::string("DIODE")}, {"-max_iter", 1},
+                                   {"-temp_directory_path", temp.path}, {"-search_radius_um", 0.035}}));
+    MJI.checkAntenna({});
+    EXPECT_EQ(MJI.lastAntennaSummary().violation_count, 0U);
+    const PhysicalDesignService physical(context);
+    const auto inserted = physical.findInstance("__antenna_diode_0");
+    ASSERT_TRUE(inserted);
+    EXPECT_EQ(physical.instanceTerm(physical.findInstanceTerm(inserted, "A")).net, signal.net);
+    static_cast<void>(InstanceService(context).destroy(inserted));
+    setAntennaRule(layer, {});
+  }
 }
 
 TEST_F(ImjNativeAdapterTest, AntennaReadsNativeMetadataAndRouteGeometry)

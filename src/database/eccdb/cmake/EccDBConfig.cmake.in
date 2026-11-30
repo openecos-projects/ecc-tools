@@ -50,7 +50,20 @@ foreach(_eccdb_component IN ITEMS
     lef_export
     def_export
     lef_import
-    def_import)
+    def_import
+    session
+    hierarchy
+    design
+    library
+    service
+    tech_database
+    gds_export
+    verilog_export
+    verilog_import
+    macro_tcl_export
+    entt
+    boost_pfr
+    thumbnail)
   if(TARGET EccDB::${_eccdb_component})
     set(EccDB_${_eccdb_component}_FOUND TRUE)
   endif()

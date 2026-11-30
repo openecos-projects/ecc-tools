@@ -12,6 +12,7 @@
 #include "design/DesignStore.h"
 #include "geometry/PolygonRectDecomposer.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/geometry/RouteViaArray.h"
 
 namespace eccdb::adapters {
 namespace {
@@ -148,6 +149,7 @@ void RcxProjection::loadPins(DesignNetId net_id, ircx::Net& net)
   const auto& netlist = _physical.design().netlistStorage();
   for (const auto id : netlist.ioPins(net_id)) {
     const auto& port = netlist.ioPin(id);
+    if (isSupply(port.use) || (port.flags & DesignIoPinFlag::kSpecial)) continue;
     const unsigned rank = port.direction == DesignIoPinDirection::kInput ? 1
                           : port.direction == DesignIoPinDirection::kInOut ? 2 : 3;
     append_pin(ircx::escapeSPEFName(port.name), pinDirection(port.direction), rank,
@@ -206,18 +208,22 @@ void RcxProjection::appendVia(TechViaMasterId tech, DesignViaId design, Point or
             .polygon = [&](const auto& shape) {
               for (const auto rect : decomposePolygonToRectangles(shape.points)) append_shape(shape.layer, rect);
             }});
-  // The extraction model represents a single rectangular cut and two
-  // rectangular landings. Complex vias still contribute density metal.
-  if (!net || routing.size() != 2 || cuts.size() != 1 || routing.begin()->second.size() != 1
-      || routing.rbegin()->second.size() != 1) {
+  if (!net || routing.size() != 2 || cuts.empty()) {
     return;
   }
   ircx::Via via;
   via.set_via_name(ircx::escapeSPEFName(_physical.viaName(tech, design)));
   via.set_point(rcxPoint(origin));
-  via.set_bottom_layer_shape(routing.begin()->second.front());
-  via.set_top_layer_shape(routing.rbegin()->second.front());
-  via.set_cut_layer_shape(cuts.front());
+  const auto bounds = [](auto& shapes) {
+    auto box = shapes.front().get_shape();
+    for (auto& shape : shapes) {
+      boost::polygon::encompass(box, shape.get_shape());
+    }
+    return ircx::LayerShape(shapes.front().get_layer_idx(), box);
+  };
+  via.set_bottom_layer_shape(bounds(routing.begin()->second));
+  via.set_top_layer_shape(bounds(routing.rbegin()->second));
+  via.set_cut_layer_shape(bounds(cuts));
   net->get_via_list().push_back(std::move(via));
 }
 
@@ -246,18 +252,9 @@ void RcxProjection::loadWires(DesignNetId net_id, ircx::Net& net, bool special)
         net.get_patch_list().push_back(std::move(patch));
       }
     } else if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry)) {
-      const auto& placement = via->via;
-      for (uint32_t row = 0; row < placement.rows; ++row) {
-        for (uint32_t col = 0; col < placement.columns; ++col) {
-          const auto x = int64_t{via->origin.position.x} + int64_t{col} * placement.step_x;
-          const auto y = int64_t{via->origin.position.y} + int64_t{row} * placement.step_y;
-          if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(y)) {
-            throw std::overflow_error("iRCX via array lies outside the DBU coordinate range");
-          }
-          appendVia(placement.tech_via, placement.design_via, {static_cast<int32_t>(x), static_cast<int32_t>(y)},
-                    placement.orientation, special ? nullptr : &net);
-        }
-      }
+      forEachRouteViaPlacement(*via, [&](const auto& via) {
+        appendVia(via.tech_via, via.design_via, via.origin, via.orientation, special ? nullptr : &net);
+      });
     }
   });
   if (special) {
@@ -315,14 +312,14 @@ void RcxProjection::loadDensityGeometry()
 void RcxProjection::load()
 {
   auto& layout = _output.get_layout_data();
-  layout.set_design_name(_physical.designInfo().name);
+  if (_physical.hasDesignInfo()) layout.set_design_name(_physical.designInfo().name);
   layout.set_dbu_per_micron(_physical.databaseUnitsPerMicron());
-  layout.set_die_shape(rcxRect(_physical.dieBounds()));
+  if (_physical.hasDieArea()) layout.set_die_shape(rcxRect(_physical.dieBounds()));
   loadLayers();
 
   auto& names = _output.get_spef_name_data();
   _physical.forEachBlockTerm([&](auto, const auto& port) {
-    if (!port.net || (port.flags & DesignIoPinFlag::kSpecial)) return;
+    if (!port.net || isSupply(port.use) || (port.flags & DesignIoPinFlag::kSpecial)) return;
     names.get_port_name_list().push_back(ircx::escapeSPEFName(port.name));
     const auto direction = port.direction == DesignIoPinDirection::kInput ? ircx::Direction::kInput
                            : port.direction == DesignIoPinDirection::kOutput ? ircx::Direction::kOutput : ircx::Direction::kInOut;

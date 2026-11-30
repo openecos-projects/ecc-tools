@@ -121,7 +121,7 @@ def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
     })
 
     cts = json.loads(summary.read_text())["cts"]
-    assert cts["buffer_num"] > 0
+    assert cts["buffer_num"] == 6
     assert cts["buffer_area"] > 0
     assert 0 < cts["clock_path_min_buffer"] <= cts["clock_path_max_buffer"]
     assert 0 < cts["max_clock_wirelength"] <= cts["total_clock_wirelength"]
@@ -130,11 +130,32 @@ def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
     facts = json.loads(timing.read_text())
     assert facts["availability"] == "available"
     assert facts["analysis_stage"] == "cts_fast_sta_post_optimization"
-    assert facts["clock_count"] == len(facts["clocks"]) > 0
+    assert facts["clock_count"] == len(facts["clocks"]) == 1
+    assert facts["clocks"][0]["sink_count"] == 36
+    assert db.packs.clock_tree_summary()["nodes"] == 51
     assert facts["worst_optimized_skew_ns"] == max(c["optimized_skew_ns"] for c in facts["clocks"])
     assert facts["worst_max_insertion_latency_ns"] == max(c["max_insertion_latency_ns"] for c in facts["clocks"])
     assert facts["target_unmet_count"] == sum(not c["target_met"] for c in facts["clocks"])
     _clock_tree_round_trip(db, tmp_path, stage=2, source=1, status=4, has_timing=True)
+
+
+def test_native_egr_placement_map(gcd_inputs, tmp_path):
+    open_design, _ = gcd_inputs
+    db = open_design("cts")
+    quick = db.placement_eval()
+    output = tmp_path / "place.map.json"
+    result = db.eval_map(output, work_dir=tmp_path, threads=2)
+    assert json.loads(output.read_text()) == result
+    assert result["Wirelength"]["HPWL"] == quick["Wirelength"]["HPWL"]
+    assert result["Wirelength"]["GRWL"] > 0
+    assert "Congestion" not in quick
+    overflow = result["Congestion"]["overflow"]
+    assert set(overflow) == {"max", "total", "top_average"}
+    for metric in overflow.values():
+        assert set(metric) == {"horizontal", "vertical", "union"}
+        assert all(value >= 0 for value in metric.values())
+    total = overflow["total"]
+    assert total["union"] == total["horizontal"] + total["vertical"]
 
 
 def test_native_rt_writes_layer_and_iteration_reports(gcd_inputs, tmp_path):

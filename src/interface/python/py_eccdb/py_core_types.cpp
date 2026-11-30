@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 // Copyright (c) 2026 Peng Cheng Laboratory
 
+#include "binary/v3/BinaryV3Writer.h"
+
 #include "bindings.h"
 #include "common/GeometryTypes.h"
 
@@ -143,6 +145,7 @@ void bindCoreTypes(py::module_& module, DatabaseClass& db)
       .value("kViewerFirstFrame", M::kViewerFirstFrame)
       .value("kFull", M::kFull);
   using C = v3::BinaryCodec;
+  module.def("available_binary_codec", &v3::BinaryV3Writer::availableCodec);
   py::enum_<C>(module, "BinaryCodec").value("kNone", C::kNone).value("kZstd", C::kZstd).value("kZlib", C::kZlib);
   using D = v3::BinaryDomainKind;
   py::enum_<D>(module, "BinaryDomainKind")

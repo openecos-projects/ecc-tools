@@ -21,6 +21,12 @@ struct EarlyRouteCongestionGrid
   std::vector<int32_t> supply;
   std::vector<int32_t> demand;
   std::vector<int32_t> overflow;
+
+  // Optional 3D routing metrics, using the same preferred-layer overflow
+  // filter and gcell-center wire length as the legacy EGR reports.
+  int64_t wire_length_dbu = 0;
+  std::vector<int32_t> reported_horizontal_overflow;
+  std::vector<int32_t> reported_vertical_overflow;
 };
 
 }  // namespace irt
