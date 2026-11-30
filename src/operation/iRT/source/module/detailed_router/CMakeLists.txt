@@ -17,6 +17,8 @@ target_link_libraries(irt_detailed_router
     irt_data_manager
     irt_module
     irt_toolkit
+    PRIVATE
+    irt_replay_routing
 )
 
 target_include_directories(irt_detailed_router
