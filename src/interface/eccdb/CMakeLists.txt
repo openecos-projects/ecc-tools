@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 # Copyright (c) 2026 Peng Cheng Laboratory
 
-# Python and Tcl share these native Database commands and Operation adapters.
-add_library(eccdb_scripting EccdbCommands.cpp StepReports.cpp)
+# Python bindings use these native Database commands and Operation adapters.
+add_library(eccdb_scripting EccdbCommands.cpp ClockTreePackBuilder.cpp StepReports.cpp)
 target_compile_features(eccdb_scripting PUBLIC cxx_std_20)
 target_include_directories(eccdb_scripting
   PUBLIC

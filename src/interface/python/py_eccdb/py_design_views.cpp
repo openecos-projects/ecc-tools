@@ -7,7 +7,7 @@
 #include "bindings.h"
 #include "connectivity/ConnectivityService.h"
 #include "instance/InstanceService.h"
-#include "session/ClockTreePack.h"
+#include "ClockTreePackBuilder.h"
 #include "session/SignoffDrcPack.h"
 
 namespace python_interface::sdk {
@@ -415,15 +415,29 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
              drcPack(view.db->session()).clear();
              view.db->changed();
            })
+      .def("capture_clock_tree_topology",
+           [](const Packs& view, std::string_view stage) {
+             auto pack = ecc::scripting::buildTopologyClockTreePack(view.db->context(), ecc::scripting::parseClockTreeStage(stage));
+             view.db->session().attachPack(std::move(pack));
+             view.db->changed();
+           },
+           "stage"_a = "post_floorplan")
+      .def("clear_clock_tree", [](const Packs& view) {
+        if (view.db->session().removePack(DomainPackKind::kClockTree)) view.db->changed();
+      })
       .def("clock_tree_summary", [](const Packs& view) -> py::object {
         const auto* pack = view.db->session().findPack<ClockTreePack>();
         if (!pack)
           return py::none();
         const auto& meta = pack->meta;
+        const auto text = [&](uint32_t offset, uint32_t size) { return pack->strings.substr(offset, size); };
         return py::dict("schema_version"_a = meta.schema_version, "dbu_per_micron"_a = meta.dbu_per_micron, "stage"_a = meta.stage,
                         "status"_a = meta.status, "analysis_source"_a = meta.analysis_source, "flags"_a = meta.flags,
                         "clocks"_a = pack->clocks.size(), "roots"_a = pack->roots.size(), "nodes"_a = pack->nodes.size(),
-                        "edges"_a = pack->edges.size(), "timings"_a = pack->timing.size(), "temperature_c"_a = meta.temperature_c);
+                        "edges"_a = pack->edges.size(), "timings"_a = pack->timing.size(), "temperature_c"_a = meta.temperature_c,
+                        "rc_corner"_a = text(meta.rc_corner_offset, meta.rc_corner_size),
+                        "liberty_corner"_a = text(meta.liberty_corner_offset, meta.liberty_corner_size),
+                        "diagnostics"_a = text(meta.diagnostics_offset, meta.diagnostics_size));
       });
 
   db.def_property_readonly("netlist", [](std::shared_ptr<Database> database) { return Netlist{std::move(database)}; })

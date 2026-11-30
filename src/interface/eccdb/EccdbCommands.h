@@ -4,17 +4,22 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace eccdb {
 class Database;
 class DatabaseContext;
+class ClockTreePack;
 }
 
 namespace ecc::scripting {
 
 [[nodiscard]] std::vector<std::string> supportedTools();
+
+// Clock capture requires physical geometry even when STA can run from a logical read view.
+[[nodiscard]] bool staCapturesClockTree(const std::filesystem::path& config, const std::string& options_json);
 
 // Runs one complete native stage: initialize, execute, publish, and detach.
 // `config` is a tool configuration JSON path when that tool has one. For
@@ -23,10 +28,10 @@ namespace ecc::scripting {
 // they only accept explicit frontend inputs such as liberty_files, sdc_file,
 // spef_file and vcd_file. LVS imports reference_verilog (and optional
 // top_module) into a separate logical design sharing the loaded library.
-// Unsupported or insufficient inputs raise an error
-// instead of falling through to the legacy iDB path.
+// CTS and STA can return a native clock tree when capture_clock_tree is set.
 void runTool(eccdb::DatabaseContext& context, const std::string& tool,
-             const std::filesystem::path& config, const std::string& options_json);
+             const std::filesystem::path& config, const std::string& options_json,
+             std::unique_ptr<eccdb::ClockTreePack>* out_clock_tree = nullptr);
 
 void runTool(eccdb::Database& database, const std::string& tool,
              const std::filesystem::path& config = {}, const std::string& options_json = "{}");

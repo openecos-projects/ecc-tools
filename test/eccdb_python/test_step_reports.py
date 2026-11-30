@@ -4,6 +4,7 @@
 import gzip
 import json
 import os
+import struct
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,76 @@ def gcd_inputs(tmp_path):
     return open_design, libs
 
 
+def _clock_tree_round_trip(db, tmp_path, *, stage, source, status, has_timing):
+    summary = db.packs.clock_tree_summary()
+    assert (summary["stage"], summary["analysis_source"], summary["status"]) == (stage, source, status)
+    assert summary["clocks"] > 0
+    assert summary["roots"] > 0
+    assert summary["nodes"] > summary["roots"]
+    assert summary["edges"] > 0
+    assert bool(summary["timings"]) == has_timing
+
+    archive = tmp_path / "clock.edb"
+    db.write_binary(archive, codec="zlib")
+    restored = eccdb.Database.open_binary(archive)
+    assert restored.packs.clock_tree_summary() == summary
+    return restored
+
+
+def _chunk_kinds(archive):
+    bundle = archive.read_bytes()
+    toc_offset, chunk_count = struct.unpack_from("<QI", bundle, 48)
+    return {struct.unpack_from("<I", bundle, toc_offset + i * 40)[0] for i in range(chunk_count)}
+
+
+def test_topology_capture_round_trip_and_clear(gcd_inputs, tmp_path):
+    open_design, _ = gcd_inputs
+    db = open_design("cts")
+    db.packs.capture_clock_tree_topology()
+    restored = _clock_tree_round_trip(db, tmp_path, stage=1, source=0, status=2, has_timing=False)
+    assert 0x000F in _chunk_kinds(tmp_path / "clock.edb")  # PackClockTreePod
+
+    restored.packs.clear_clock_tree()
+    assert restored.packs.clock_tree_summary() is None
+    cleared = tmp_path / "cleared.edb"
+    restored.write_binary(cleared)
+    assert 0x000F not in _chunk_kinds(cleared)
+    assert eccdb.Database.open_binary(cleared).packs.clock_tree_summary() is None
+
+
+def test_topology_capture_without_clocks():
+    db = eccdb.Database.create_empty()
+    db.packs.capture_clock_tree_topology()
+    summary = db.packs.clock_tree_summary()
+    assert (summary["status"], summary["clocks"], summary["nodes"]) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("load_mask", ["full", "netlist_only"])
+def test_sta_captures_filler_clock_tree(gcd_inputs, tmp_path, load_mask):
+    open_design, libs = gcd_inputs
+    archive = tmp_path / "routed.edb"
+    open_design("harden").write_binary(archive)
+    db = eccdb.Database.open_binary(archive, load_mask=load_mask)
+    db.run_sta(FIXTURE / "config/sta_ecc.json", {
+        "liberty_files": list(map(str, libs)),
+        "sdc_file": str(FIXTURE / "config/gcd.sdc"),
+        "spef_file": str(FIXTURE / "spef/gcd_TYPICAL_25C.spef"),
+        "temp_directory_path": str(tmp_path),
+        "output_timing_reports": 0,
+        "output_timing_features": 0,
+        "capture_clock_tree": True,
+        "clock_tree_stage": "filler",
+        "clock_tree_rc_corner": "TYPICAL",
+        "clock_tree_liberty_corner": "TYP",
+        "clock_tree_temperature_c": 25.0,
+        "clock_tree_diagnostics": ["Fixture TYPICAL parasitics"],
+    })
+    summary = db.packs.clock_tree_summary()
+    assert (summary["rc_corner"], summary["liberty_corner"], summary["temperature_c"]) == ("TYPICAL", "TYP", 25.0)
+    assert "Fixture TYPICAL parasitics" in summary["diagnostics"]
+    _clock_tree_round_trip(db, tmp_path, stage=3, source=2, status=4, has_timing=True)
+
+
 def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
     open_design, libs = gcd_inputs
     db = open_design("cts")
@@ -46,6 +117,7 @@ def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
         "work_dir": str(tmp_path),
         "step_json": str(summary),
         "timing_json": str(timing),
+        "capture_clock_tree": True,
     })
 
     cts = json.loads(summary.read_text())["cts"]
@@ -62,6 +134,7 @@ def test_native_cts_writes_qor_and_fast_sta_reports(gcd_inputs, tmp_path):
     assert facts["worst_optimized_skew_ns"] == max(c["optimized_skew_ns"] for c in facts["clocks"])
     assert facts["worst_max_insertion_latency_ns"] == max(c["max_insertion_latency_ns"] for c in facts["clocks"])
     assert facts["target_unmet_count"] == sum(not c["target_met"] for c in facts["clocks"])
+    _clock_tree_round_trip(db, tmp_path, stage=2, source=1, status=4, has_timing=True)
 
 
 def test_native_rt_writes_layer_and_iteration_reports(gcd_inputs, tmp_path):

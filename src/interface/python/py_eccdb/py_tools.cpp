@@ -10,6 +10,7 @@
 #include "binary/v3/ArchiveSection.h"
 #include "binary/v3/ChunkData.h"
 #include "bindings.h"
+#include "session/ClockTreePack.h"
 
 namespace python_interface::sdk {
 using namespace eccdb;
@@ -173,12 +174,19 @@ void runTool(Database& db, const std::string& tool, const std::optional<fs::path
   }
   const auto json = options.is_none() ? std::string("{}") : py::module_::import("json").attr("dumps")(options).cast<std::string>();
   db.checkAccess();
-  if (tool == "sta" && db.partial && findChunk(db, v3::BinaryV3ChunkType::kDesignNetlistCsrPod)) {
+  const auto config_path = config.value_or(fs::path{});
+  std::unique_ptr<ClockTreePack> clock_tree;
+  if (tool == "sta" && db.partial && findChunk(db, v3::BinaryV3ChunkType::kDesignNetlistCsrPod)
+      && !ecc::scripting::staCapturesClockTree(config_path, json)) {
     auto session = timingSession(db);
-    ecc::scripting::runTool(session->context(), tool, config.value_or(fs::path{}), json);
+    ecc::scripting::runTool(session->context(), tool, config_path, json);
     return;
   }
-  ecc::scripting::runTool(db.context(), tool, config.value_or(fs::path{}), json);
+  ecc::scripting::runTool(db.context(), tool, config_path, json, &clock_tree);
+  if (clock_tree) {
+    db.session().attachPack(std::move(clock_tree));
+    db.changed();
+  }
 }
 
 }  // namespace
