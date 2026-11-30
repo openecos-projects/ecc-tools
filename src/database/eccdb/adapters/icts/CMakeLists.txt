@@ -12,8 +12,8 @@ target_include_directories(
     ${ECCDB_SOURCE_DIR}
     ${CMAKE_CURRENT_LIST_DIR}
   PRIVATE
-    ${HOME_DATABASE}/manager/parser/liberty
-    ${HOME_DATABASE}/manager/parser
+    ${HOME_DATABASE}/parsers/liberty
+    ${HOME_DATABASE}/parsers
     ${HOME_OPERATION}/iSTA/source
     ${ECCDB_SOURCE_DIR}/adapters/ista
 )

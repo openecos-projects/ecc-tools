@@ -2,12 +2,14 @@
 # Copyright (c) 2026 Peng Cheng Laboratory
 
 # Python and Tcl share these native Database commands and Operation adapters.
-add_library(eccdb_scripting EccdbCommands.cpp)
+add_library(eccdb_scripting EccdbCommands.cpp StepReports.cpp)
 target_compile_features(eccdb_scripting PUBLIC cxx_std_20)
 target_include_directories(eccdb_scripting
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/src/database/eccdb
+  PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
 )
 target_link_libraries(eccdb_scripting
   PUBLIC

@@ -16,7 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
-#include "RTHeader.hpp"
+#include <cstdint>
+#include <map>
+#include <string>
 
 namespace irt {
 

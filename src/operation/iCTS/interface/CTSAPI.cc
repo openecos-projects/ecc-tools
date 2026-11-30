@@ -311,7 +311,12 @@ auto CTSAPI::lastStatus() -> CTSStatus
 }
 
 
-auto CTSAPI::initDiagnostics() -> std::vector<std::string>
+auto CTSAPI::outputSummary() -> QorSummary
+{
+  return getInst()._initialized ? CTSDM.getEvaluationState().summary : QorSummary{};
+}
+
+auto CTSAPI::outputClockTiming() -> std::vector<CTSTimingClock>
 {
   const auto& api = getInst();
   const std::lock_guard lock(api._status_mutex);

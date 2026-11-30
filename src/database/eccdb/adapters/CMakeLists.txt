@@ -110,7 +110,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
       PUBLIC
         ${ECCDB_SOURCE_DIR}
       PRIVATE
-        ${CMAKE_SOURCE_DIR}/src/database/manager/parser
+        ${CMAKE_SOURCE_DIR}/src/database/parsers
   )
 
   if(ECCDB_BUILD_TESTS)
@@ -141,7 +141,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
         ${CMAKE_SOURCE_DIR}/src/operation/iSTA/source/module/reader
         ${CMAKE_SOURCE_DIR}/src/operation/iSTA/source/toolkit/common
         ${CMAKE_SOURCE_DIR}/src/operation/iSTA/source/toolkit/logger
-        ${CMAKE_SOURCE_DIR}/src/database/manager/parser
+        ${CMAKE_SOURCE_DIR}/src/database/parsers
   )
 
   add_subdirectory(icts)

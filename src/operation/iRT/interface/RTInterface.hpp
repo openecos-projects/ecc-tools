@@ -34,6 +34,7 @@
 
 namespace irt {
 class RTDesignSource;
+class Summary;
 class RoutingLayer;
 class CutLayer;
 class Violation;
@@ -80,9 +81,7 @@ class RTInterface
     return _early_route_congestion;
   }
   bool runRT();
-  enum class CheckpointStage : uint32_t { kPA = 1, kGR, kTA, kDR };
-  static void saveStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
-  static void loadStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
+  [[nodiscard]] const Summary& summary() const;
   void destroyRT();
   // Releases a partially initialized run without publishing routing results.
   // Callers use this after an algorithm failure before detaching the source.

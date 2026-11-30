@@ -412,10 +412,8 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
           "index"_a)
       .def("clear_drc_violations",
            [](const Packs& view) {
-             if (auto* pack = view.db->session().findPack<SignoffDrcPack>()) {
-               pack->clear();
-               view.db->changed();
-             }
+             drcPack(view.db->session()).clear();
+             view.db->changed();
            })
       .def("clock_tree_summary", [](const Packs& view) -> py::object {
         const auto* pack = view.db->session().findPack<ClockTreePack>();
