@@ -75,7 +75,13 @@ auto Instantiation::run() -> InstantiationSummary
     }
   }
   if (summary.success && ecc::replay::enabled()) {
-    ecc::replay::database(*dmInst->get_idb_design(), *dmInst->get_idb_layout(), "clock_instantiation_committed", "run CTS");
+    auto* idb_design = dmInst->get_idb_design();
+    auto* idb_layout = dmInst->get_idb_layout();
+    if (idb_design && idb_layout) {
+      ecc::replay::database(*idb_design, *idb_layout, "clock_instantiation_committed", "run CTS");
+    } else {
+      ecc::replay::failure("CTS replay requires an iDB design and layout");
+    }
   }
   EmitLogTable(Loc::current(), "CTS Instantiation Overview", {"Property", "Value"},
                {{"Design Ready", ToLogTableCell(summary.design_ready)},
