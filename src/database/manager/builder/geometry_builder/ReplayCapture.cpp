@@ -1,14 +1,11 @@
 #include "ReplayCapture.h"
-#include "ReplayShapeKey.h"
 
-#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <limits>
 #include <map>
 #include <mutex>
 
@@ -17,14 +14,59 @@
 #include "IdbDesign.h"
 #include "IdbLayout.h"
 #include "ReplayRoutingDelta.h"
+#include "ReplayShapeKey.h"
+#include "ReplayTiming.h"
 
 namespace ecc::replay {
 using Json = nlohmann::json;
 
-bool enabled()
+namespace {
+struct CaptureState
+{
+  std::mutex mutex;
+  std::string directory, producer, offset_setting;
+  RoutingDelta routing_delta;
+  uint64_t sequence = 0;
+  uint64_t generation = 0;
+  std::chrono::steady_clock::time_point started;
+  int64_t offset = 0;
+
+  void clear()
+  {
+    directory.clear();
+    producer.clear();
+    offset_setting.clear();
+    routing_delta.reset();
+    sequence = 0;
+    offset = 0;
+  }
+};
+
+CaptureState& captureState()
+{
+  static CaptureState state;
+  return state;
+}
+}  // namespace
+
+void reset() noexcept
+{
+  try {
+    auto& state = captureState();
+    std::lock_guard lock(state.mutex);
+    state.clear();
+  } catch (...) {
+    failure("could not reset capture state");
+  }
+}
+
+bool enabled() noexcept
 {
   const auto* path = std::getenv("ECC_REPLAY_CAPTURE_DIR");
-  return path && *path;
+  if (path && *path)
+    return true;
+  reset();
+  return false;
 }
 
 void failure(const char* message) noexcept
@@ -128,47 +170,32 @@ void sample(const std::string& phase, const std::string& subflow, Json objects, 
             Json metrics, bool skip_unchanged_routing) noexcept
 {
   try {
-    const char* dir_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
-    if (!dir_env || !*dir_env)
+    auto& state = captureState();
+    std::lock_guard lock(state.mutex);
+    const auto* path_setting = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+    if (!path_setting || !*path_setting) {
+      state.clear();
       return;
-    static std::mutex mutex;
-    static std::string previous, producer;
-    static RoutingDelta routing_delta;
-    static uint64_t sequence = 0;
-    static std::chrono::steady_clock::time_point started;
-    static int64_t offset = 0;
-    std::lock_guard lock(mutex);
-    std::string directory(dir_env);
-    std::filesystem::create_directories(directory);
-    if (directory != previous) {
-      int64_t new_offset = 0;
-      if (const char* anchor = std::getenv("ECC_REPLAY_OFFSET_NS"); anchor && *anchor) {
-        const char* end = anchor + std::strlen(anchor);
-        auto result = std::from_chars(anchor, end, new_offset);
-        if (result.ec != std::errc{} || result.ptr != end) {
-          std::cerr << "Invalid replay offset, using zero\n";
-          new_offset = 0;
-        }
-      }
-      auto now = std::chrono::steady_clock::now();
-      auto new_producer = "ecc-tools-" + std::to_string(now.time_since_epoch().count());
-      previous.swap(directory);
-      producer.swap(new_producer);
-      offset = new_offset;
-      sequence = 0;
-      started = now;
-      routing_delta.reset();
     }
-    const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
-    const auto limit = std::numeric_limits<int64_t>::max();
-    const auto elapsed = offset > limit - duration ? limit : offset + duration;
-    Json frame = {{"sequence", sequence},         {"producer", producer},   {"elapsed_ns", elapsed}, {"phase", phase},
-                  {"subflow", subflow},           {"state_domain", domain}, {"scope", scope},        {"objects", std::move(objects)},
+    const std::string directory(path_setting);
+    const auto setting = captureOffsetSetting();
+    std::filesystem::create_directories(directory);
+    if (directory != state.directory || setting != state.offset_setting) {
+      state.clear();
+      state.offset_setting = setting;
+      state.offset = captureOffset(setting);
+      state.started = std::chrono::steady_clock::now();
+      state.producer = "ecc-tools-" + std::to_string(state.started.time_since_epoch().count()) + "-" + std::to_string(state.generation++);
+      state.directory = directory;
+    }
+    const auto elapsed = captureElapsed(state.started, state.offset);
+    Json frame = {{"sequence", state.sequence},   {"producer", state.producer}, {"elapsed_ns", elapsed}, {"phase", phase},
+                  {"subflow", subflow},           {"state_domain", domain},     {"scope", scope},        {"objects", std::move(objects)},
                   {"metrics", std::move(metrics)}};
-    auto next = routing_delta.prepare(frame);
+    auto next = state.routing_delta.prepare(frame);
     if (skip_unchanged_routing && frame.contains("remove") && frame.at("remove").empty() && frame.at("objects").empty())
       return;
-    auto path = std::filesystem::path(previous) / (producer + "-" + std::to_string(sequence) + ".json");
+    auto path = std::filesystem::path(state.directory) / (state.producer + "-" + std::to_string(state.sequence) + ".json");
     auto temp = path;
     temp += ".tmp";
     try {
@@ -182,8 +209,8 @@ void sample(const std::string& phase, const std::string& subflow, Json objects, 
       std::filesystem::remove(temp, ec);
       throw;
     }
-    routing_delta.commit(next);
-    ++sequence;
+    state.routing_delta.commit(next);
+    ++state.sequence;
   } catch (const std::exception& e) {
     failure(e.what());
   } catch (...) {

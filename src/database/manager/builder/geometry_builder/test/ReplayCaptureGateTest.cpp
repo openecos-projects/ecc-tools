@@ -113,6 +113,34 @@ int main()
     assert(patch.at("objects") == Json({{"wire:b", changed.at("wire:b")}}));
     assert(patch.at("remove") == Json::array({"wire:a"}));
   }
+  const auto repeated = std::filesystem::path(name) / "same-directory";
+  setenv("ECC_REPLAY_CAPTURE_DIR", repeated.c_str(), 1);
+  setenv("ECC_REPLAY_OFFSET_NS", "-9223372036854775808", 1);
+  ecc::replay::sample("negative", "route", first, "routing");
+  ecc::replay::sample("continued", "route", changed, "routing");
+  ecc::replay::reset();
+  ecc::replay::sample("reset", "route", first, "routing");
+  unsetenv("ECC_REPLAY_CAPTURE_DIR");
+  assert(!ecc::replay::enabled());
+  setenv("ECC_REPLAY_CAPTURE_DIR", repeated.c_str(), 1);
+  ecc::replay::sample("re-enabled", "route", first, "routing");
+  setenv("ECC_REPLAY_OFFSET_NS", "9223372036854775807", 1);
+  ecc::replay::sample("offset-change", "route", first, "routing");
+
+  std::map<std::string, Json> runs;
+  for (const auto& file : std::filesystem::directory_iterator(repeated)) {
+    auto frame = Json::parse(std::ifstream(file.path()));
+    runs.emplace(frame.at("phase").get<std::string>(), std::move(frame));
+  }
+  assert(runs.size() == 5);
+  for (const auto* phase : {"negative", "reset", "re-enabled", "offset-change"}) {
+    const auto& frame = runs.at(phase);
+    assert(frame.at("sequence") == 0 && frame.at("scope") == "routing");
+    assert(frame.at("objects") == first && frame.at("elapsed_ns").get<int64_t>() >= 0);
+  }
+  assert(runs.at("continued").at("sequence") == 1 && runs.at("continued").at("scope") == "patch");
+  assert(runs.at("offset-change").at("elapsed_ns") == INT64_MAX);
+  ecc::replay::reset();
   unsetenv("ECC_REPLAY_OFFSET_NS");
   unsetenv("ECC_REPLAY_CAPTURE_DIR");
   std::filesystem::remove_all(name);

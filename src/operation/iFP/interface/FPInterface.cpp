@@ -147,6 +147,7 @@ void FPInterface::destroyInst()
 
 void FPInterface::initFP(std::map<std::string, std::any> config_map)
 {
+  ReplayCaptureGuard replay_capture;
   beginReplayCapture();
   _run_failed = false;
   _pg_via_min_size_cache.clear();
@@ -174,10 +175,12 @@ void FPInterface::initFP(std::map<std::string, std::any> config_map)
   FPDM.input(config_map);
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  replay_capture.release();
 }
 
 void FPInterface::runFP()
 {
+  ReplayCaptureGuard replay_capture;
   _run_failed = true;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
@@ -212,10 +215,12 @@ void FPInterface::runFP()
 
   _run_failed = false;
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  replay_capture.release();
 }
 
 void FPInterface::runSimpleFP()
 {
+  ReplayCaptureGuard replay_capture;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
@@ -238,10 +243,12 @@ void FPInterface::runSimpleFP()
   outputIOPinList();
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  replay_capture.release();
 }
 
 void FPInterface::destroyFP()
 {
+  ReplayCaptureGuard replay_capture;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
@@ -258,7 +265,6 @@ void FPInterface::destroyFP()
     // transferred IO ports at this point and is no longer a complete scene.
   }
   DataManager::destroyInst();
-  endReplayCapture();
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
   FPLOG.printLogFilePath();

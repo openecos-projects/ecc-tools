@@ -12,7 +12,8 @@ class IdbInstance;
 }  // namespace idb
 
 namespace ecc::replay {
-bool enabled();
+bool enabled() noexcept;
+void reset() noexcept;
 void failure(const char* message) noexcept;
 template <typename Capture>
 void guarded(Capture&& capture) noexcept

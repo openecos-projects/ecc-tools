@@ -1,25 +1,27 @@
 #include "ReplayCapture.hpp"
-#include "ReplayShapeKey.h"
 
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <limits>
+#include <mutex>
 
 #include "DataManager.hpp"
+#include "ReplayShapeKey.h"
+#include "ReplayTiming.h"
 #include "json.hpp"
 
 namespace ifp {
 namespace {
+std::mutex capture_mutex;
 std::string directory;
+std::string offset_setting;
 std::string producer;
 std::chrono::steady_clock::time_point started;
 int64_t offset = 0;
 uint64_t sequence = 0;
+uint64_t generation = 0;
 using Json = nlohmann::json;
 template <typename Rect> Json bounds(const Rect& rect) {
   return {rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()};
@@ -28,49 +30,66 @@ void failure(const char* message) noexcept
 {
   try {
     std::fprintf(stderr, "iFP replay capture failed: %s\n", message);
-    if (!directory.empty())
-      std::ofstream(std::filesystem::path(directory) / "error.json") << "{\"error\":\"iFP capture failed\"}";
+    if (const auto* path = std::getenv("ECC_REPLAY_CAPTURE_DIR"); path && *path)
+      std::ofstream(std::filesystem::path(path) / "error.json") << "{\"error\":\"iFP capture failed\"}";
   } catch (...) {
   }
 }
+void clearCapture()
+{
+  directory.clear();
+  producer.clear();
+  offset_setting.clear();
+  sequence = 0;
+  offset = 0;
+}
+
+void startCapture(const char* path, std::string_view setting)
+{
+  std::string next_directory(path);
+  std::filesystem::create_directories(next_directory);
+  started = std::chrono::steady_clock::now();
+  producer = "ifp-" + std::to_string(started.time_since_epoch().count()) + "-" + std::to_string(generation++);
+  offset_setting = setting;
+  offset = ecc::replay::captureOffset(setting);
+  sequence = 0;
+  directory.swap(next_directory);
+}
 }  // namespace
 
-void beginReplayCapture() {
-  endReplayCapture();
+void beginReplayCapture() noexcept
+{
+  std::lock_guard lock(capture_mutex);
+  clearCapture();
   const auto* path = std::getenv("ECC_REPLAY_CAPTURE_DIR");
-  if (path == nullptr || *path == '\0') return;
+  if (!path || !*path)
+    return;
   try {
-    directory = path;
-    const auto* anchor = std::getenv("ECC_REPLAY_OFFSET_NS");
-    if (anchor && *anchor) {
-      const auto* end = anchor + std::strlen(anchor);
-      const auto result = std::from_chars(anchor, end, offset);
-      if (result.ec != std::errc{} || result.ptr != end) {
-        std::fputs("Invalid replay offset, using zero\n", stderr);
-        offset = 0;
-      }
-    }
-    std::filesystem::create_directories(directory);
-    started = std::chrono::steady_clock::now();
-    producer = "ifp-" + std::to_string(started.time_since_epoch().count());
+    startCapture(path, ecc::replay::captureOffsetSetting());
   } catch (const std::exception& e) {
     failure(e.what());
-    endReplayCapture();
+    clearCapture();
   } catch (...) {
     failure("initialization failed");
-    endReplayCapture();
+    clearCapture();
   }
 }
 
 void captureReplay(std::string_view phase, std::string_view subflow, std::string_view domain)
 {
-  const auto* path_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
-  if (!path_env || !*path_env || directory.empty())
+  std::lock_guard lock(capture_mutex);
+  const auto* path = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+  if (!path || !*path) {
+    clearCapture();
+    return;
+  }
+  if (directory.empty())
     return;
   try {
-    const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
-    const auto limit = std::numeric_limits<int64_t>::max();
-    const auto elapsed = offset > limit - duration ? limit : offset + duration;
+    const auto setting = ecc::replay::captureOffsetSetting();
+    if (path != directory || setting != offset_setting)
+      startCapture(path, setting);
+    const auto elapsed = ecc::replay::captureElapsed(started, offset);
     auto& db = FPDM.getDatabase();
     Json objects = Json::object();
     auto put = [&](const std::string& id, const std::string& kind, Json bbox, const std::string& layer = "", const std::string& name = "") {
@@ -170,5 +189,9 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
   }
 }
 
-void endReplayCapture() { directory.clear(); sequence = 0; offset = 0; }
+void endReplayCapture() noexcept
+{
+  std::lock_guard lock(capture_mutex);
+  clearCapture();
+}
 }  // namespace ifp
