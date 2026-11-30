@@ -528,7 +528,7 @@ void FPInterface::input(std::map<std::string, std::any>& config_map)
 {
   wrapConfig(config_map);
   const Config& config = FPDM.getConfig();
-  if (config.io_placer_mode == IOPlacerMode::kIOCell) {
+  if (!_design_source && config.io_placer_mode == IOPlacerMode::kIOCell) {
     idb::IdbDesign* design = dmInst->get_idb_design();
     for (const PGGlobalConnect& rule : config.pg_connect_list) {
       const std::string& name = rule.get_net_name();

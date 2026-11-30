@@ -145,7 +145,7 @@ std::mutex g_native_stage_mutex;
   const auto plain = undashed(key);
   return plain == "liberty_files" || plain == "sdc_file" || plain == "spef_file" || plain == "vcd_file" || plain == "work_dir"
          || plain == "simple" || plain == "operation" || plain == "peak" || plain == "average" || plain == "reference_verilog"
-         || plain == "top_module";
+         || plain == "top_module" || plain == "extract_lib";
 }
 
 [[nodiscard]] bool isIntegerOption(std::string_view key)
@@ -523,6 +523,8 @@ void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config
         if (!initialized.ok()) throw std::runtime_error("CTS initialization failed: " + initialized.message);
         const auto executed = icts::CTSAPI::runCTS();
         if (!executed.ok()) throw std::runtime_error("CTS execution failed: " + executed.message);
+        const auto reported = icts::CTSAPI::report(work_dir);
+        if (!reported.ok()) throw std::runtime_error("CTS report failed: " + reported.message);
         const auto destroyed = icts::CTSAPI::destroyCTS();
         if (!destroyed.ok()) throw std::runtime_error("CTS writeback failed: " + destroyed.message);
       });
@@ -576,6 +578,7 @@ void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
 {
   LibertyInputs liberty{stringList(options, "liberty_files", true)};
   auto spef = loadSpef(options);
+  const bool extract_lib = boolOption(options, "extract_lib");
   auto& interface = STAI;
   runNativeStage(
       [&] { interface.abortSTA(); },
@@ -589,7 +592,11 @@ void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
         if (!interface.initSTA(config)) {
           throw std::runtime_error("STA initialization failed while loading SDC");
         }
-        interface.runSTA();
+        if (extract_lib) {
+          interface.extractLib();
+        } else {
+          interface.runSTA();
+        }
         interface.destroySTA();
       });
 }
@@ -634,6 +641,26 @@ void runEmir(eccdb::DatabaseContext& context, const ConfigMap& config)
   });
 }
 
+void writeAntennaStep(const std::string& path, const imj::NativeAntennaSummary& summary)
+{
+  const Json payload{
+      {"schema_version", 1},
+      {"step", "antenna_check"},
+      {"antenna_check", {{"violation_count", summary.violation_count}, {"signal_net_count", summary.net_count},
+                         {"checked", summary.checked}, {"coverage_complete", summary.coverage_complete},
+                         {"pins_missing_antenna_info", summary.pins_missing_antenna_info},
+                         {"pins_with_gate_area", summary.pins_with_gate_area},
+                         {"components_without_gate", summary.components_without_gate},
+                         {"skipped_segments", summary.skipped_segments},
+                         {"conductors_out_of_range", summary.conductors_out_of_range},
+                         {"partial_areas_dropped", summary.partial_areas_dropped}}},
+      {"coverage_diagnostics", summary.coverage_diagnostics},
+      {"violations", summary.violations}};
+  std::ofstream output(path);
+  output << payload.dump(2) << '\n';
+  if (!output) throw std::runtime_error("cannot write antenna step JSON: " + path);
+}
+
 void runMj(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
 {
   const auto operation = lower(requiredString(options, "operation"));
@@ -647,6 +674,9 @@ void runMj(eccdb::DatabaseContext& context, const Json& options, const ConfigMap
       interface.insertMetal(config);
     } else if (operation == "antenna") {
       interface.checkAntenna(config);
+      if (const auto path = optionalString(options, "step_json"); path && !path->empty()) {
+        writeAntennaStep(*path, interface.lastAntennaSummary());
+      }
     } else if (operation == "flatten_def") {
       interface.flattenDef(config);
     } else if (operation == "repair_antenna") {

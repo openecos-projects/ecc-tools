@@ -28,6 +28,7 @@
 #include "service/geometry/PhysicalDesignService.h"
 #include "storage/design/DesignStore.h"
 #include "storage/library/LibraryStore.h"
+#include "storage/tech/TechStore.h"
 
 namespace ilvs::detail {
 namespace {
@@ -202,6 +203,22 @@ void appendPinGeometry(std::vector<RoutingShape>& target, const eccdb::PhysicalD
          }});
 }
 
+bool isSubstrateOnly(const eccdb::PhysicalDesignService& physical,
+                     const std::function<void(const eccdb::PhysicalGeometryVisitor&)>& visit)
+{
+  bool saw_shape = false;
+  bool substrate_only = true;
+  const auto inspect = [&](eccdb::TechLayerId layer) {
+    saw_shape = true;
+    substrate_only &= physical.isMastersliceLayer(layer)
+                      || physical.tech().implantLayerStorage().contains(eccdb::TechImplantLayerId{layer.entity()});
+  };
+  visit({.rectangle = [&](const auto& shape) { inspect(shape.layer); },
+         .polygon = [&](const auto& shape) { inspect(shape.layer); },
+         .via = [&](const auto&) { substrate_only = false; }});
+  return saw_shape && substrate_only;
+}
+
 void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physical, const eccdb::DesignNetId net_id,
                    const std::string& net_name, const bool power, const bool ground)
 {
@@ -214,6 +231,14 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
          const std::string terminal_name = instanceTerminalName(instance, term);
          const ConnectType type = power ? ConnectType::kPower : (ground ? ConnectType::kGround : ConnectType::kNone);
          def_data.get_terminal_connect_type_map()[terminal_name] = type;
+         const bool placed = physical.isPlaced(instance_pin.instance);
+         const auto visit = [&](const eccdb::PhysicalGeometryVisitor& visitor) {
+           physical.forEachPlacedInstancePinGeometry(pin_id, visitor);
+         };
+         if ((power || ground) && placed && isSubstrateOnly(physical, visit)) {
+           physical_graph.get_non_routing_supply_pin_net_map()[terminal_name] = net_name;
+           return;
+         }
          if (power) {
            physical_graph.get_power_instance_pin_net_map()[terminal_name] = net_name;
          } else if (ground) {
@@ -222,13 +247,9 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
          if (isDriver(term.direction) && routing.get_driver_terminal_name().empty()) {
            routing.set_driver_terminal_name(terminal_name);
          }
-         if (!physical.isPlaced(instance_pin.instance)) {
-           return;
-         }
+         if (!placed) return;
          std::vector<RoutingShape> shapes;
-         appendPinGeometry(shapes, physical, [&](const eccdb::PhysicalGeometryVisitor& visitor) {
-           physical.forEachPlacedInstancePinGeometry(pin_id, visitor);
-         });
+         appendPinGeometry(shapes, physical, visit);
          if (!shapes.empty()) {
            auto& shape_indices = routing.get_terminal_shape_idx_map()[terminal_name];
            shape_indices.reserve(shape_indices.size() + shapes.size());

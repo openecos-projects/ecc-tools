@@ -368,13 +368,21 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
     physical.forEachNetPin(
         net_id,
         {.instance_pin = [&](const auto pin_id, const auto& instance_pin, const auto& instance, const auto& term) {
+           const auto instance_id = static_cast<uint64_t>(instance_pin.instance.packed());
+           bool& has_geometry = target.get_pin_has_geometry()[{instance_id, term.name}];
            if (!physical.isPlaced(instance_pin.instance)) {
+             has_geometry = true;
              return;
            }
            for (const auto master_pin : physical.masterPins(instance_pin.master_term)) {
              const auto& port = physical.library().masterPortStorage().masterPin(master_pin);
              const auto& geometry = physical.library().geometryStorage();
              for (const auto& clause : port.layer_clauses) {
+               if (physical.isMastersliceLayer(clause.layer)
+                   || physical.tech().implantLayerStorage().contains(eccdb::TechImplantLayerId{clause.layer.entity()})) {
+                 continue;
+               }
+               has_geometry |= !clause.geometry.empty();
                std::optional<eccdb::Rect> bounds;
                for (const auto shape : clause.geometry) {
                  if (!geometry.geometryRegistry().template has<eccdb::GeometryRectangle>(shape)) {
@@ -384,7 +392,7 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
                  includeBounds(bounds, placed);
                }
                if (bounds) {
-                 appendPin(target, static_cast<uint64_t>(instance_pin.instance.packed()), instance, term,
+                 appendPin(target, instance_id, instance, term,
                            eccdb::PhysicalLayerRect{.layer = clause.layer, .rectangle = *bounds});
                }
              }
