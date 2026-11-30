@@ -17,10 +17,9 @@
 #include "ResExtractor.hpp"
 
 #include <cmath>
-#include <exception>
-#include <stdexcept>
 
 #include "EdgeEtchInterval.hpp"
+#include "ProcessBinding.hpp"
 #include "ProcessConductor.hpp"
 #include "ProcessEffectType.hpp"
 #include "ProcessVia.hpp"
@@ -28,6 +27,13 @@
 #include "Utility.hpp"
 
 namespace ircx {
+namespace {
+double temperatureFactor(double temperature, double nominal, double first, double second)
+{
+  const double delta = temperature - nominal;
+  return 1.0 + first * delta + second * delta * delta;
+}
+}  // namespace
 
 // public
 
@@ -86,31 +92,22 @@ void ResExtractor::extractCornerResistance(int32_t corner_idx)
 {
   const double scale = RCXDM.getDatabase().get_corner_data_list()[corner_idx].get_half_node_scale_factor();
   if (!std::isfinite(scale) || scale <= 0.0) {
-    throw std::runtime_error("invalid resistance HALF_NODE_SCALE_FACTOR");
+    RCXLOG.error(Loc::current(), "invalid resistance HALF_NODE_SCALE_FACTOR");
   }
   int32_t net_num = RCXDM.getDatabase().get_layout_data().get_regular_net_num();
   int32_t thread_num = RCXUTIL.getThreadNum(net_num, RCXDM.getConfig().thread_number);
-  std::exception_ptr extraction_error;
+  std::vector<std::string> errors(net_num);
 #pragma omp parallel for schedule(dynamic) num_threads(thread_num)
   for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-    try {
-      extractNetResistance(corner_idx, net_idx);
-    } catch (...) {
-      // Exceptions must leave the OpenMP region on the calling thread.
-#pragma omp critical(ircx_resistance_error)
-      {
-        if (!extraction_error) {
-          extraction_error = std::current_exception();
-        }
-      }
-    }
+    errors[net_idx] = extractNetResistance(corner_idx, net_idx);
   }
-  if (extraction_error) {
-    std::rethrow_exception(extraction_error);
+  for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
+    if (!errors[net_idx].empty())
+      RCXLOG.error(Loc::current(), "Resistance extraction failed for net ", net_idx, ": ", errors[net_idx]);
   }
 }
 
-void ResExtractor::extractNetResistance(int32_t corner_idx, int32_t net_idx)
+std::string ResExtractor::extractNetResistance(int32_t corner_idx, int32_t net_idx)
 {
   Database& database = RCXDM.getDatabase();
   CornerData& corner_data = database.get_corner_data_list()[corner_idx];
@@ -121,24 +118,30 @@ void ResExtractor::extractNetResistance(int32_t corner_idx, int32_t net_idx)
   for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(edge_list.size()); ++edge_idx) {
     TopoEdge& edge = edge_list[edge_idx];
     if (edge.get_is_via()) {
-      ProcessVia* via = getProcessVia(corner_data, edge.get_layer_idx());
-      if (via != nullptr) {
-        resistance_list[edge_idx] = extractViaResistance(corner_data, *via, edge);
-      }
+      const ProcessVia* via = getProcessVia(corner_data, edge.get_layer_idx());
+      if (!via)
+        return "missing via process binding for design layer " + std::to_string(edge.get_layer_idx());
+      auto value = extractViaResistance(corner_data, *via, edge);
+      if (!value)
+        return value.error;
+      resistance_list[edge_idx] = *value;
       continue;
     }
 
-    ProcessConductor* conductor = getProcessConductor(corner_data, edge.get_layer_idx());
-    if (conductor == nullptr) {
-      continue;
-    }
+    const ProcessConductor* conductor = getProcessConductor(corner_data, edge.get_layer_idx());
+    if (!conductor)
+      return "missing conductor process binding for design layer " + std::to_string(edge.get_layer_idx());
 
     std::span<EdgeEtchInterval> edge_interval_list = net_etch_profile.get_edge_interval_list(edge_idx);
-    resistance_list[edge_idx] = extractWireResistance(corner_data, *conductor, edge, edge_interval_list);
+    auto value = extractWireResistance(corner_data, *conductor, edge, edge_interval_list);
+    if (!value)
+      return value.error;
+    resistance_list[edge_idx] = *value;
   }
+  return {};
 }
 
-double ResExtractor::extractWireResistance(CornerData& corner_data, ProcessConductor& conductor, TopoEdge& edge, std::span<EdgeEtchInterval> edge_interval_list)
+ProcessResult<double> ResExtractor::extractWireResistance(CornerData& corner_data, const ProcessConductor& conductor, TopoEdge& edge, std::span<EdgeEtchInterval> edge_interval_list)
 {
   Database& database = RCXDM.getDatabase();
   TopoNode& start_node = database.get_topo_pool().get_node(edge.get_start_node_idx());
@@ -179,14 +182,14 @@ double ResExtractor::extractWireResistance(CornerData& corner_data, ProcessCondu
       const double upper_etch = etch.get_table().query(width, upper_spacing).value_or(0.0);
       width -= lower_etch + upper_etch;
       if (!std::isfinite(width) || width <= 0.0) {
-        throw std::runtime_error("invalid resistance wire width after etch table on " + conductor.get_layer_name());
+        return "invalid resistance wire width after etch table on " + conductor.get_layer_name();
       }
     }
     // ITF scalar etch is per sidewall and follows the width/spacing tables.
     // Negative etch expands the conductor; CAPACITIVE_ONLY_ETCH does not enter R.
     width -= 2.0 * (conductor.get_etch() + conductor.get_resistive_only_etch());
     if (!std::isfinite(width) || width <= 0.0) {
-      throw std::runtime_error("invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH on " + conductor.get_layer_name());
+      return "invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH on " + conductor.get_layer_name();
     }
     double thickness = edge_interval.get_thickness();
     if (thickness <= 0.0) {
@@ -213,12 +216,12 @@ double ResExtractor::extractWireResistance(CornerData& corner_data, ProcessCondu
     double tmpr_coefficient2 = 0.0;
     conductor.query_tmpr_coefficient(width, tmpr_coefficient1, tmpr_coefficient2);
     double nominal_tmpr = conductor.get_has_nominal_tmpr() ? conductor.get_nominal_tmpr() : corner_data.get_global_tmpr();
-    resistance += base_resistance * getTmprFactor(corner_data.get_tmpr(), nominal_tmpr, tmpr_coefficient1, tmpr_coefficient2);
+    resistance += base_resistance * temperatureFactor(corner_data.get_tmpr(), nominal_tmpr, tmpr_coefficient1, tmpr_coefficient2);
   }
   return resistance;
 }
 
-double ResExtractor::extractViaResistance(CornerData& corner_data, ProcessVia& via, TopoEdge& edge)
+ProcessResult<double> ResExtractor::extractViaResistance(CornerData& corner_data, const ProcessVia& via, TopoEdge& edge)
 {
   Database& database = RCXDM.getDatabase();
   double micron_per_dbu = 1 / 1.0 / database.get_layout_data().get_dbu_per_micron();
@@ -227,72 +230,41 @@ double ResExtractor::extractViaResistance(CornerData& corner_data, ProcessVia& v
   double y_span = (RCXUTIL.maxY(via_shape) - RCXUTIL.minY(via_shape)) * micron_per_dbu;
   double length = std::max(x_span, y_span) * corner_data.get_half_node_scale_factor();
   double width = std::min(x_span, y_span) * corner_data.get_half_node_scale_factor();
-  ViaEtch etch = via.query_etch(ProcessEffectType::kResistance, width, length);
-  length = std::max<double>(0.0, length - 2.0 * etch.get_length());
-  width = std::max<double>(0.0, width - 2.0 * etch.get_width());
-  double area = length * width;
-  std::optional<double> base_resistance = via.query_resistance(area);
-  if (!base_resistance.has_value()) {
-    return 0.0;
+  double length_etch = 0.0, width_etch = 0.0;
+  for (const auto& table : via.get_etch_table_list()) {
+    if (table.get_effect_type() == ProcessEffectType::kCapacitance) continue;
+    length_etch += table.get_length_table().query(width, length).value_or(0.0);
+    width_etch += table.get_width_table().query(width, length).value_or(0.0);
   }
-
-  double tmpr_coefficient1 = 0.0;
-  double tmpr_coefficient2 = 0.0;
-  via.query_tmpr_coefficient(area, tmpr_coefficient1, tmpr_coefficient2);
-  double nominal_tmpr = via.get_has_nominal_tmpr() ? via.get_nominal_tmpr() : corner_data.get_global_tmpr();
-  return base_resistance.value() * getTmprFactor(corner_data.get_tmpr(), nominal_tmpr, tmpr_coefficient1, tmpr_coefficient2);
+  length = std::max(0.0, length - 2.0 * length_etch);
+  width = std::max(0.0, width - 2.0 * width_etch);
+  const double area = length * width;
+  if (!std::isfinite(area) || area <= 0.0)
+    return "invalid resistance cut area for via " + via.get_layer_name();
+  double base = 0.0;
+  if (via.get_resistance() > 0.0) {
+    if (!std::isfinite(via.get_area()) || via.get_area() <= 0.0)
+      return "RPV requires a positive finite AREA for via " + via.get_layer_name();
+    base = via.get_resistance() * (via.get_area() / area);
+    if (!std::isfinite(base) || base <= 0.0)
+      return "invalid area-scaled resistance for via " + via.get_layer_name();
+  } else {
+    base = via.get_resistance_by_area_table().query(area).value_or(0.0);
+  }
+  double first = 0.0, second = 0.0;
+  via.query_tmpr_coefficient(area, first, second);
+  const double nominal = via.get_has_nominal_tmpr() ? via.get_nominal_tmpr() : corner_data.get_global_tmpr();
+  return base * temperatureFactor(corner_data.get_tmpr(), nominal, first, second);
 }
 
-double ResExtractor::getTmprFactor(double tmpr, double nominal_tmpr, double tmpr_coefficient1, double tmpr_coefficient2)
+const ProcessVia* ResExtractor::getProcessVia(CornerData& corner_data, int32_t design_layer_idx)
 {
-  double tmpr_delta = tmpr - nominal_tmpr;
-  return 1.0 + tmpr_coefficient1 * tmpr_delta + tmpr_coefficient2 * tmpr_delta * tmpr_delta;
+  return findProcessVia(corner_data, RCXDM.getDatabase().get_layer_table(), design_layer_idx);
 }
 
-ProcessVia* ResExtractor::getProcessVia(CornerData& corner_data, int32_t design_layer_idx)
+const ProcessConductor* ResExtractor::getProcessConductor(CornerData& corner_data, int32_t design_layer_idx)
 {
-  LayerTable& layer_table = RCXDM.getDatabase().get_layer_table();
-  std::unordered_map<int32_t, std::string>& design_idx_to_name_map = layer_table.get_design_idx_to_name_map();
-  if (design_idx_to_name_map.count(design_layer_idx) == 0) {
-    return nullptr;
-  }
-
-  std::string& design_layer_name = design_idx_to_name_map[design_layer_idx];
-  std::unordered_map<std::string, std::string>& design_name_to_process_name_map = layer_table.get_design_name_to_process_name_map();
-  if (design_name_to_process_name_map.count(design_layer_name) == 0) {
-    return nullptr;
-  }
-
-  std::string& process_layer_name = design_name_to_process_name_map[design_layer_name];
-  for (ProcessVia& via : corner_data.get_process_via_list()) {
-    if (via.get_layer_name() == process_layer_name) {
-      return &via;
-    }
-  }
-  return nullptr;
-}
-
-ProcessConductor* ResExtractor::getProcessConductor(CornerData& corner_data, int32_t design_layer_idx)
-{
-  LayerTable& layer_table = RCXDM.getDatabase().get_layer_table();
-  std::unordered_map<int32_t, std::string>& design_idx_to_name_map = layer_table.get_design_idx_to_name_map();
-  if (design_idx_to_name_map.count(design_layer_idx) == 0) {
-    return nullptr;
-  }
-
-  std::string& design_layer_name = design_idx_to_name_map[design_layer_idx];
-  std::unordered_map<std::string, std::string>& design_name_to_process_name_map = layer_table.get_design_name_to_process_name_map();
-  if (design_name_to_process_name_map.count(design_layer_name) == 0) {
-    return nullptr;
-  }
-
-  std::string& process_layer_name = design_name_to_process_name_map[design_layer_name];
-  for (ProcessConductor& conductor : corner_data.get_process_conductor_list()) {
-    if (conductor.get_layer_name() == process_layer_name) {
-      return &conductor;
-    }
-  }
-  return nullptr;
+  return findProcessConductor(corner_data, RCXDM.getDatabase().get_layer_table(), design_layer_idx);
 }
 
 }  // namespace ircx

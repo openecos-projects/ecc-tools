@@ -53,8 +53,8 @@ class VarProcessor
   void buildNetEtchProfile(int32_t corner_idx, int32_t net_idx);
   void applyCornerNetEffectiveGeometryList();
   void applyNetEffectiveGeometry(int32_t corner_idx, int32_t net_idx);
-  void applyEdgeEffectiveGeometry(ProcessConductor& conductor, EdgeEtchInterval& edge_interval);
-  ProcessConductor* getProcessConductor(CornerData& corner_data, int32_t design_layer_idx);
+  void applyEdgeEffectiveGeometry(const ProcessConductor& conductor, EdgeEtchInterval& edge_interval);
+  const ProcessConductor* getProcessConductor(CornerData& corner_data, int32_t design_layer_idx);
 };
 
 }  // namespace ircx

@@ -8,9 +8,9 @@ endif()
 
 add_library(ircx_interface
     ${IRCX_INTERFACE}/RCXInterface.cpp
+    ${IRCX_INTERFACE}/RCXMetalShapes.cpp
 )
 
-add_subdirectory(${IRCX_INTERFACE}/ics55)
 add_subdirectory(${IRCX_INTERFACE}/spef_tools)
 
 target_link_libraries(ircx_interface
