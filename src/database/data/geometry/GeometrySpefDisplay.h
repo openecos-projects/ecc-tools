@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -30,11 +32,40 @@ inline void writeSpefDisplay(const std::filesystem::path& source)
   std::unordered_map<std::string, std::string> names;
   bool name_map = false;
   double scale = std::numeric_limits<double>::quiet_NaN();
-  std::string line;
+  bool block_comment = false;
+  bool quoted = false;
+  std::string line, uncommented;
   while (std::getline(input, line)) {
-    std::istringstream fields(line);
+    for (size_t i = 0; i < line.size(); ++i) {
+      const char ch = line[i];
+      const char next = i + 1 < line.size() ? line[i + 1] : '\0';
+      if (block_comment) {
+        if (ch == '*' && next == '/') {
+          block_comment = false;
+          ++i;
+        }
+      } else if (ch == '\\' && i + 1 < line.size()) {
+        uncommented += ch;
+        uncommented += line[++i];
+      } else if (!quoted && ch == '/' && next == '/') {
+        break;
+      } else if (!quoted && ch == '/' && next == '*') {
+        block_comment = true;
+        uncommented += ' ';
+        ++i;
+      } else {
+        uncommented += ch;
+        if (ch == '"')
+          quoted = !quoted;
+      }
+    }
+    if (block_comment)
+      continue;
+    std::istringstream fields(std::move(uncommented));
+    uncommented.clear();
+    quoted = false;
     std::string directive;
-    if (!(fields >> directive) || directive.starts_with("//"))
+    if (!(fields >> directive))
       continue;
     if (directive == "*NAME_MAP") {
       name_map = true;
@@ -43,6 +74,7 @@ inline void writeSpefDisplay(const std::filesystem::path& source)
       std::string unit;
       if (!(fields >> value >> unit) || !std::isfinite(value) || value <= 0)
         throw std::runtime_error("Invalid SPEF capacitance units");
+      std::ranges::transform(unit, unit.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
       if (unit == "FF")
         scale = value;
       else if (unit == "PF")
@@ -85,6 +117,8 @@ inline void writeSpefDisplay(const std::filesystem::path& source)
   }
   if (input.bad())
     throw std::runtime_error("Cannot read RCX SPEF: " + source.string());
+  if (block_comment)
+    throw std::runtime_error("Unterminated SPEF block comment");
   writer.finish();
 }
 }  // namespace ecc::geometry
