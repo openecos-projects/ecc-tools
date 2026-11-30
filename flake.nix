@@ -8,6 +8,7 @@
       python3Packages,
       stdenv,
       zlib,
+      zstd,
       xxHash,
       tcl,
       boost191,
@@ -43,15 +44,18 @@
 
       build-system = [
         python3Packages.scikit-build-core
+        python3Packages.numpy
       ];
 
       dependencies = with python3Packages; [
         matplotlib
+        numpy
       ];
 
       buildInputs = [
         stdenv.cc.cc.lib
         zlib
+        zstd
         xxHash
         tcl
         boost191

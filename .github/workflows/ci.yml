@@ -38,15 +38,15 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
         run: |
           cmake -S . -B build -DBUILD_TESTING=ON -DECCDB_BUILD_TESTS=ON
-          cmake --build build --target imj_native_adapter_test imj_antenna_kernel_test imj_metal_kernel_test ifp_native_adapter_test test_ifp_phy_placer test_lvs_flow test_lvs_physical_graph test_ista_liberty_export_contract --parallel 2
-          ctest --test-dir build -R '^(Imj|Ifp|test_ifp_phy_placer|test_lvs_(flow|physical_graph)|ista_liberty_export_contract)' --output-on-failure --no-tests=error
+          cmake --build build --target imj_native_adapter_test imj_antenna_kernel_test imj_metal_kernel_test ifp_native_adapter_test test_ifp_phy_placer test_lvs_flow test_lvs_physical_graph test_ista_liberty_export_contract icts_eccdb_adapter_test eccdb_lvs_routed_via_test eccdb_rcx_routed_via_test --parallel 2
+          ctest --test-dir build -R '^(Imj|Ifp|test_ifp_phy_placer|test_lvs_(flow|physical_graph)|ista_liberty_export_contract|NativeCtsEccdbAdapterTest|RoutedViaFixture\.(Lvs|Rcx))' --output-on-failure --no-tests=error
 
       - name: Run per-supply power and EMIR regressions
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          cmake --build build --target test_ipw_supply_power iemir_supply_current_test iemir_ir_em_test liberty_statement_terminator_test --parallel 2
-          ctest --test-dir build -R '^(ipw_supply_power|iemir_supply_current_test|iemir_ir_em_test|liberty_statement_terminator_test)$' --output-on-failure --no-tests=error
+          cmake --build build --target test_ipw_supply_power iemir_supply_current_test iemir_ir_em_test liberty_statement_terminator_test eccdb_emir_routed_via_test --parallel 2
+          ctest --test-dir build -R '^(ipw_supply_power|iemir_supply_current_test|iemir_ir_em_test|liberty_statement_terminator_test|RoutedViaFixture\.EmirExpandsRotatedPowerViaArray)$' --output-on-failure --no-tests=error
 
       - name: Upload repaired wheel
         uses: actions/upload-artifact@v4
@@ -128,7 +128,7 @@ jobs:
       - name: Install standalone build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build bison flex zlib1g-dev libgtest-dev
+          sudo apt-get install -y ninja-build bison flex zlib1g-dev libgtest-dev libxxhash-dev libzstd-dev
           mkdir -p .deps
           curl --fail --location --retry 3 --output .deps/boost.tar.bz2 \
             https://archives.boost.io/release/1.91.0/source/boost_1_91_0.tar.bz2
