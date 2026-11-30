@@ -30,7 +30,6 @@
 #include "DataManager.hpp"
 #include "DelayCalculator.hpp"
 #include "GraphBuilder.hpp"
-#include "IdbSpecialNet.h"
 #include "Lib.hh"
 #include "Logger.hpp"
 #include "PeakPowerEngine.hpp"
@@ -43,8 +42,7 @@
 #include "SignalPropagator.hpp"
 #include "Utility.hpp"
 #include "VcdParser.hh"
-#include "idm.h"
-#include "spef/SpefParser.hh"
+#include "SpefParser.hh"
 
 namespace ipw {
 
@@ -171,7 +169,7 @@ void PWInterface::runPeakPower()
   PowerPropagator::initInst();
   PowerAnalyzer::initInst();
   PeakPowerEngine::initInst();
-  PWPE.run(hasDatabaseWrapper() ? _native_power_inputs.vcd_path : dmInst->get_config().get_vcd_path());
+  PWPE.run(_native_power_inputs.vcd_path);
   PeakPowerEngine::destroyInst();
 
   PowerReporter::initInst();
@@ -295,27 +293,17 @@ void PWInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   PWDM.getConfig().replay_geometry_directory
       = PWUTIL.getConfigValue<std::string>(config_map, "-replay_geometry_directory", "");
   PWDM.getConfig().min_slew_degradation = 1;
-  PWDM.getConfig().sdc_file_path = hasDatabaseWrapper() ? _native_power_inputs.sdc_path : dmInst->get_config().get_sdc_path();
+  PWDM.getConfig().sdc_file_path = _native_power_inputs.sdc_path;
   omp_set_num_threads(std::max(PWDM.getConfig().thread_number, 1));
   /////////////////////////////////////////////
 }
 
 void PWInterface::wrapDatabase()
 {
-  if (_database_wrapper) {
-    _database_wrapper(_native_power_inputs);
-    return;
+  if (!_database_wrapper) {
+    throw std::logic_error("iPW requires an EccDB design source");
   }
-  wrapDBInfo();
-  wrapInstanceList();
-  wrapPortList();
-  wrapNetList();
-  // VCD 注解（wrapVcdActivity）需要按 pin 索引写入，因此索引与每窗口容器
-  // 必须在它之前准备好。
-  wrapPowerIndex();
-  wrapTimingLibrary();
-  wrapParasiticLibrary();
-  wrapVcdActivity();
+  _database_wrapper(_native_power_inputs);
 }
 
 // 给 instance/pin/net 分配稠密索引，并分配按 id 索引的每窗口容器。
@@ -340,7 +328,7 @@ void PWInterface::wrapPowerIndex()
 
 void PWInterface::wrapVcdActivity()
 {
-  vcd::VcdReader* vcd_reader = hasDatabaseWrapper() ? _native_power_inputs.vcd_reader : dmInst->get_vcd_reader();
+  auto* vcd_reader = _native_power_inputs.vcd_reader;
   if (vcd_reader == nullptr) {
     return;
   }
@@ -357,219 +345,15 @@ void PWInterface::wrapVcdActivity()
   );
 }
 
-void PWInterface::wrapDBInfo()
-{
-  PWDM.getDatabase().set_design_name(dmInst->get_idb_design()->get_design_name());
-}
-
-void PWInterface::wrapInstanceList()
-{
-  idb::IdbDesign* idb_design = dmInst->get_idb_design();
-  for (idb::IdbInstance* idb_instance : idb_design->get_instance_list()->get_instance_list()) {
-    wrapInstance(idb_instance);
-    wrapInstancePinList(idb_instance);
-  }
-}
-
-void PWInterface::wrapInstance(idb::IdbInstance* idb_instance)
-{
-  Instance instance;
-  instance.set_instance_id(idb_instance->get_id());
-  instance.set_instance_name(idb_instance->get_name());
-  instance.set_cell_name(idb_instance->get_cell_master()->get_name());
-  instance.set_is_io_cell(idb_instance->get_cell_master()->is_io_cell());
-  if (!PWDM.getConfig().replay_geometry_directory.empty()
-      && (idb_instance->is_placed() || idb_instance->is_fixed() || idb_instance->is_cover())) {
-    if (auto* bbox = idb_instance->get_bounding_box(); bbox != nullptr && bbox->get_width() > 0 && bbox->get_height() > 0) {
-      PWDM.getConfig().replay_instance_bounds[instance.get_instance_name()]
-          = {bbox->get_low_x(), bbox->get_low_y(), bbox->get_high_x(), bbox->get_high_y()};
-    }
-  }
-  PWDM.getDatabase().get_instance_map()[instance.get_instance_name()] = instance;
-}
-
-void PWInterface::wrapInstancePinList(idb::IdbInstance* idb_instance)
-{
-  for (idb::IdbPin* idb_pin : idb_instance->get_pin_list()->get_pin_list()) {
-    wrapInstancePin(idb_instance, idb_pin);
-  }
-}
-
-void PWInterface::wrapInstancePin(idb::IdbInstance* idb_instance, idb::IdbPin* idb_pin)
-{
-  if (!wrapSignalConnectType(idb_pin->get_term()->get_type())) {
-    return;
-  }
-
-  std::string full_name = wrapInstancePinName(idb_instance, idb_pin);
-  Pin pin;
-  pin.set_pin_name(idb_pin->get_pin_name());
-  pin.set_instance_name(idb_instance->get_name());
-  pin.set_direction(wrapPinDirection(idb_pin->get_term()->get_direction()));
-  pin.set_constant_value(wrapConstantValue(idb_pin));
-  PWDM.getDatabase().get_pin_map()[full_name] = pin;
-}
-
-bool PWInterface::wrapSignalConnectType(idb::IdbConnectType connect_type)
-{
-  return connect_type == idb::IdbConnectType::kNone || connect_type == idb::IdbConnectType::kSignal
-         || connect_type == idb::IdbConnectType::kClock || connect_type == idb::IdbConnectType::kReset
-         || connect_type == idb::IdbConnectType::kScan || connect_type == idb::IdbConnectType::kTieOff;
-}
-
-std::string PWInterface::wrapInstancePinName(idb::IdbInstance* idb_instance, idb::IdbPin* idb_pin)
-{
-  return idb_instance->get_name() + ":" + idb_pin->get_pin_name();
-}
-
-PinDirection PWInterface::wrapPinDirection(idb::IdbConnectDirection idb_direction)
-{
-  switch (idb_direction) {
-    case idb::IdbConnectDirection::kInput:
-      return PinDirection::kInput;
-    case idb::IdbConnectDirection::kOutput:
-    case idb::IdbConnectDirection::kOutputTriState:
-      return PinDirection::kOutput;
-    case idb::IdbConnectDirection::kInOut:
-      return PinDirection::kInout;
-    default:
-      PWLOG.error(Loc::current(), "Unrecognized type!");
-      break;
-  }
-  return PinDirection::kNone;
-}
-
-TimingCaseValue PWInterface::wrapConstantValue(idb::IdbPin* idb_pin)
-{
-  idb::IdbConnectType type = idb::IdbConnectType::kNone;
-  if (idb_pin->get_net() != nullptr) {
-    type = idb_pin->get_net()->get_connect_type();
-  } else if (idb_pin->get_special_net() != nullptr) {
-    type = idb_pin->get_special_net()->get_connect_type();
-  }
-  if (type == idb::IdbConnectType::kPower) {
-    return TimingCaseValue::kOne;
-  }
-  if (type == idb::IdbConnectType::kGround) {
-    return TimingCaseValue::kZero;
-  }
-  return TimingCaseValue::kNone;
-}
-
-void PWInterface::wrapPortList()
-{
-  idb::IdbDesign* idb_design = dmInst->get_idb_design();
-  for (idb::IdbPin* idb_pin : idb_design->get_io_pin_list()->get_pin_list()) {
-    wrapPortPin(idb_pin);
-  }
-}
-
-void PWInterface::wrapPortPin(idb::IdbPin* idb_pin)
-{
-  if (!wrapSignalConnectType(idb_pin->get_term()->get_type())) {
-    return;
-  }
-
-  std::string full_name = wrapPinName(idb_pin);
-  Pin pin;
-  pin.set_pin_name(idb_pin->get_pin_name());
-  pin.set_direction(wrapPinDirection(idb_pin->get_term()->get_direction()));
-  pin.set_is_port(true);
-  PWDM.getDatabase().get_pin_map()[full_name] = pin;
-}
-
-std::string PWInterface::wrapPinName(idb::IdbPin* idb_pin)
-{
-  return idb_pin->get_pin_name();
-}
-
-void PWInterface::wrapNetList()
-{
-  idb::IdbDesign* idb_design = dmInst->get_idb_design();
-  for (idb::IdbNet* idb_net : idb_design->get_net_list()->get_net_list()) {
-    wrapNet(idb_net);
-  }
-}
-
-void PWInterface::wrapNet(idb::IdbNet* idb_net)
-{
-  if (!wrapSignalConnectType(idb_net->get_connect_type())) {
-    return;
-  }
-
-  Net net;
-  wrapNetPinList(idb_net, net);
-  wrapNetToDatabase(idb_net->get_net_name(), net);
-}
-
-void PWInterface::wrapNetPinList(idb::IdbNet* idb_net, Net& net)
-{
-  wrapNetPinList(idb_net->get_io_pins(), idb_net->get_instance_pin_list(), net);
-}
-
-void PWInterface::wrapNetPinList(idb::IdbPins* io_pin_list, idb::IdbPins* instance_pin_list, Net& net)
-{
-  for (idb::IdbPin* idb_pin : io_pin_list->get_pin_list()) {
-    wrapNetPin(idb_pin, net);
-  }
-  for (idb::IdbPin* idb_pin : instance_pin_list->get_pin_list()) {
-    wrapNetPin(idb_pin, net);
-  }
-}
-
-void PWInterface::wrapNetPin(idb::IdbPin* idb_pin, Net& net)
-{
-  std::string pin_name;
-  if (idb_pin->is_io_pin()) {
-    pin_name = wrapNetIOPinName(idb_pin);
-  } else {
-    pin_name = wrapNetInstancePinName(idb_pin);
-  }
-  wrapNetPinNameList(net, pin_name);
-}
-
-std::string PWInterface::wrapNetIOPinName(idb::IdbPin* idb_pin)
-{
-  return idb_pin->get_pin_name();
-}
-
-std::string PWInterface::wrapNetInstancePinName(idb::IdbPin* idb_pin)
-{
-  return idb_pin->get_instance()->get_name() + ":" + idb_pin->get_pin_name();
-}
-
-void PWInterface::wrapNetPinNameList(Net& net, std::string& pin_name)
-{
-  std::vector<std::string>& pin_name_list = net.get_pin_name_list();
-  if (!PWUTIL.exist(pin_name_list, pin_name)) {
-    pin_name_list.push_back(pin_name);
-  }
-}
-
-void PWInterface::wrapNetToDatabase(const std::string& net_name, Net& net)
-{
-  PWDM.getDatabase().get_net_map()[net_name] = net;
-}
-
 void PWInterface::wrapTimingLibrary()
 {
   Monitor monitor;
   PWLOG.info(Loc::current(), "Starting...");
   LogicExpression::invalidateThreadBddCache();
   std::vector<idb::LibLibrary*> lib_list;
-  if (hasDatabaseWrapper()) {
-    lib_list.reserve(_native_power_inputs.liberty_libraries.size());
-    for (idb::LibLibrary* library : _native_power_inputs.liberty_libraries) {
-      if (library != nullptr) {
-        lib_list.push_back(library);
-      }
-    }
-  } else if (auto liberty_generation = dmInst->get_liberty_generation(); liberty_generation != nullptr) {
-    lib_list.reserve(liberty_generation->get_libraries().size());
-    for (const auto& library : liberty_generation->get_libraries()) {
-      if (library != nullptr) {
-        lib_list.push_back(library.get());
-      }
+  for (auto* library : _native_power_inputs.liberty_libraries) {
+    if (library != nullptr) {
+      lib_list.push_back(library);
     }
   }
   wrapTimingCellMap(lib_list);
@@ -1205,7 +989,7 @@ void PWInterface::wrapParasiticLibrary()
 {
   Database& database = PWDM.getDatabase();
   database.get_parasitic_net_map().clear();
-  spef::SpefReader* spef_reader = hasDatabaseWrapper() ? _native_power_inputs.spef_reader : dmInst->get_spef_reader();
+  auto* spef_reader = _native_power_inputs.spef_reader;
   if (spef_reader == nullptr || spef_reader->getSpefFile() == nullptr) {
     return;
   }

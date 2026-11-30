@@ -19,11 +19,4 @@ namespace eccdb::test {
 // than the production iDRC API.
 std::string compareIdrcWrappedDatabase(idrc::Database& left, idrc::Database& right);
 
-// The legacy iDB helpers expose DRCShape while EccDB sources expose ids::Shape.
-// Keep the DRCShape conversion in the test support implementation so users of
-// this header do not need an iDRC DRCShape definition (iRT has same-named
-// internal headers).
-std::vector<ids::Shape> legacyIdrcEnvironmentShapes(idrc::DRCInterface& interface);
-std::vector<ids::Shape> legacyIdrcResultShapes(idrc::DRCInterface& interface);
-
 }  // namespace eccdb::test

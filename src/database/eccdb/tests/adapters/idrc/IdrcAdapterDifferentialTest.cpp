@@ -30,7 +30,6 @@
 #include "design/DesignStore.h"
 #include "design/geometry/DesignGeometryStorage.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "idm.h"
 #include "def/DefDesignImporter.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
@@ -273,52 +272,6 @@ void writeText(const std::filesystem::path& path, std::string_view contents)
   }
 }
 
-std::pair<std::filesystem::path, std::filesystem::path> ispd18LefDef(const std::filesystem::path& root, const Ispd18Case& test_case)
-{
-  const auto lef = root / test_case.name / (test_case.name + ".input.lef");
-  const auto def = root / test_case.name / (test_case.name + ".input.def");
-  if (!std::filesystem::exists(lef) || !std::filesystem::exists(def)) {
-    throw std::runtime_error("missing ISPD18 lef/def for " + test_case.name);
-  }
-  return {lef, def};
-}
-
-void loadIspd18IntoIdb(const std::filesystem::path& lef, const std::filesystem::path& def)
-{
-  dmInst->reset();
-  if (!dmInst->readLef(std::vector<std::string>{lef.string()}, true)) {
-    throw std::runtime_error("readLef failed: " + lef.string());
-  }
-  if (!dmInst->readDef(def.string())) {
-    throw std::runtime_error("readDef failed: " + def.string());
-  }
-}
-
-Database wrapCurrentSource()
-{
-  DataManager::initInst();
-  DRCI.wrapDatabase();
-  Database database = std::move(DRCDM.getDatabase());
-  DataManager::destroyInst();
-  return database;
-}
-
-void expectWrappedEqual(Database& left, Database& right)
-{
-  const std::string mismatch = eccdb::test::compareIdrcWrappedDatabase(left, right);
-  ASSERT_TRUE(mismatch.empty()) << mismatch;
-}
-
-std::vector<ids::Shape> legacyEnvironmentShapes()
-{
-  return eccdb::test::legacyIdrcEnvironmentShapes(DRCI);
-}
-
-std::vector<ids::Shape> legacyResultShapes()
-{
-  return eccdb::test::legacyIdrcResultShapes(DRCI);
-}
-
 struct NativeEnvironmentShapes
 {
   std::vector<ids::Shape> shapes;
@@ -353,21 +306,6 @@ std::vector<ids::Shape> nativeResultShapes(eccdb::DesignStore& design, eccdb::Te
 }
 
 using NetNames = std::vector<std::string>;
-
-NetNames idbNetNames()
-{
-  auto* design = dmInst->get_idb_def_service()->get_design();
-  NetNames names;
-  const auto& regular = design->get_net_list()->get_net_list();
-  names.reserve(regular.size() + design->get_special_net_list()->get_net_list().size());
-  for (auto* net : regular) {
-    names.push_back(net->get_net_name());
-  }
-  for (auto* net : design->get_special_net_list()->get_net_list()) {
-    names.push_back(net->get_net_name());
-  }
-  return names;
-}
 
 NetNames eccdbNetNames(const eccdb::DesignStore& design)
 {
@@ -529,238 +467,6 @@ void expectViolationListsEqual(std::string_view tag, const std::vector<ids::Viol
 
 }  // namespace
 
-void compareIdbAndEccdb(const Ispd18Case& test_case, const std::filesystem::path& root, const char* skip_message)
-{
-  if (root.empty()) {
-    GTEST_SKIP() << skip_message;
-  }
-
-  const auto [lef, def] = ispd18LefDef(root, test_case);
-
-  eccdb::TechStore tech;
-  std::unique_ptr<eccdb::LibraryStore> library;
-  std::unique_ptr<eccdb::DesignStore> design;
-
-  // SI2 LEF/DEF parsers are process-global. Clear leftover callback and
-  // parser state before starting the EccDB import sequence.
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
-  eccdb::LefTechImporter(tech).import(lef);
-  library = std::make_unique<eccdb::LibraryStore>(tech.techRegistry());
-  eccdb::LefLibraryImporter(tech, *library).import(lef);
-  design = std::make_unique<eccdb::DesignStore>(tech.techRegistry(), library->libraryRegistry());
-  eccdb::DefDesignImporter(*design).import(def);
-  loadIspd18IntoIdb(lef, def);
-
-  Logger::initInst();
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  Database idb_database = wrapCurrentSource();
-  eccdb::adapters::bindDrcSource(DRCI, design.get(), &tech, library.get());
-  Database eccdb_database = wrapCurrentSource();
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  expectWrappedEqual(idb_database, eccdb_database);
-  dmInst->reset();
-}
-
-TEST(SelfCheck, TwoIdbWrapsMatch)
-{
-  const std::filesystem::path root = ispd18Source();
-  if (root.empty()) {
-    GTEST_SKIP() << "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus";
-  }
-
-  const Ispd18Case test_case{"ispd18_sample"};
-  const auto [lef, def] = ispd18LefDef(root, test_case);
-  loadIspd18IntoIdb(lef, def);
-
-  Logger::initInst();
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  Database left = wrapCurrentSource();
-  Database right = wrapCurrentSource();
-  expectWrappedEqual(left, right);
-  dmInst->reset();
-}
-
-TEST(Shapes, GeneratedViaAndRegularWireMatch)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("shape-fixture.lef");
-  const auto def = workspace.path("shape-fixture.def");
-  writeText(lef, kShapeFixtureLef);
-  writeText(def, kShapeFixtureDef);
-
-  eccdb::TechStore tech;
-  std::unique_ptr<eccdb::LibraryStore> library;
-  std::unique_ptr<eccdb::DesignStore> design;
-
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
-  eccdb::LefTechImporter(tech).import(lef);
-  library = std::make_unique<eccdb::LibraryStore>(tech.techRegistry());
-  eccdb::LefLibraryImporter(tech, *library).import(lef);
-  design = std::make_unique<eccdb::DesignStore>(tech.techRegistry(), library->libraryRegistry());
-  eccdb::DefDesignImporter(*design).import(def);
-  loadIspd18IntoIdb(lef, def);
-  const auto idb_names = idbNetNames();
-  const auto eccdb_names = eccdbNetNames(*design);
-
-  Logger::initInst();
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  DataManager::initInst();
-  DRCI.wrapDatabase();
-  const auto idb_env = legacyEnvironmentShapes();
-  const auto idb_result = legacyResultShapes();
-  DataManager::destroyInst();
-
-  const auto eccdb_environment = nativeEnvironmentShapeBatch(*design, tech, *library);
-  const auto& eccdb_env = eccdb_environment.shapes;
-  const auto eccdb_result = nativeResultShapes(*design, tech, *library);
-
-  expectShapeListsEqual("env", idb_env, idb_names, eccdb_env, eccdb_names);
-  expectShapeListsEqual("result", idb_result, idb_names, eccdb_result, eccdb_names);
-  const auto env_keys = canonicalShapes(eccdb_env, eccdb_names);
-  const auto has_env_shape = [&](const ShapeKey& expected) {
-    return std::find(env_keys.begin(), env_keys.end(), expected) != env_keys.end();
-  };
-  EXPECT_TRUE(has_env_shape(ShapeKey{.net_name = "<invalid>", .layer_idx = 0, .is_routing = true,
-                                     .ll_x = 200, .ll_y = 400, .ur_x = 400, .ur_y = 600}))
-      << "placed instance obstruction must be part of the environment";
-  EXPECT_FALSE(has_env_shape(ShapeKey{.net_name = "<invalid>", .layer_idx = 0, .is_routing = true,
-                                      .ll_x = 0, .ll_y = 0, .ur_x = 200, .ur_y = 200}))
-      << "unplaced instance obstruction must be excluded from the environment";
-  EXPECT_TRUE(has_env_shape(ShapeKey{.net_name = "<invalid>", .layer_idx = 1, .is_routing = true,
-                                     .ll_x = 1400, .ll_y = 1400, .ur_x = 1600, .ur_y = 1600}))
-      << "routing blockage must be part of the environment";
-  EXPECT_FALSE(eccdb_environment.obstacle_indices.empty()) << "placed macro OBS must retain obstacle provenance";
-  for (const auto index : eccdb_environment.obstacle_indices) {
-    ASSERT_LT(index, eccdb_env.size());
-    EXPECT_TRUE(eccdb_env[index].is_routing) << "only routing obstructions are DRC obstacle inputs";
-  }
-  const auto result_keys = canonicalShapes(idb_result, idb_names);
-  EXPECT_NE(std::find(result_keys.begin(), result_keys.end(),
-                      ShapeKey{.net_name = "a_sig", .layer_idx = 0, .is_routing = true, .ll_x = 50, .ll_y = 250, .ur_x = 550, .ur_y = 350}),
-            result_keys.end())
-      << "a_sig should retain its semantic net name";
-  EXPECT_NE(std::find(result_keys.begin(), result_keys.end(),
-                      ShapeKey{.net_name = "z_sig", .layer_idx = 0, .is_routing = true, .ll_x = 50, .ll_y = 50, .ur_x = 550, .ur_y = 150}),
-            result_keys.end())
-      << "z_sig should retain its semantic net name";
-
-  auto run_violations = [&](bool use_eccdb_source, std::string_view temp_name) {
-    std::shared_ptr<DRCDesignSource> source;
-    if (use_eccdb_source) {
-      source = eccdb::adapters::makeDrcSource(*design, tech, *library);
-      DRCI.setDesignSource(source);
-    } else {
-      DRCI.setDesignSource(nullptr);
-    }
-    std::map<std::string, std::any> config_map;
-    config_map.insert({"-temp_directory_path", workspace.path(temp_name).string()});
-    config_map.insert({"-thread_number", 1});
-    DRCI.initDRC(config_map, true);
-    const auto environment = source ? source->environmentShapes(nullptr) : legacyEnvironmentShapes();
-    const auto result = source ? source->resultShapes() : legacyResultShapes();
-    const auto violations = DRCI.getViolationList(environment, result, {}, {});
-    DRCI.destroyDRC();
-    DRCI.setDesignSource(nullptr);
-    return violations;
-  };
-
-  const auto idb_violations = run_violations(false, "idb-drc");
-  const auto eccdb_violations = run_violations(true, "eccdb-drc");
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  expectViolationListsEqual("violations", idb_violations, idb_names, eccdb_violations, eccdb_names);
-
-  const auto count_source = eccdb::adapters::makeDrcSource(*design, tech, *library);
-  DRCI.setDesignSource(count_source);
-  std::map<std::string, std::any> count_config;
-  const auto count_directory = workspace.path("eccdb-counts");
-  count_config.insert({"-temp_directory_path", count_directory.string()});
-  count_config.insert({"-thread_number", 1});
-  DRCI.initDRC(count_config, true);
-  DRCI.runDRC();
-  EXPECT_EQ(DRCDM.getDatabase().get_design_name(), "idrc_shape_fixture")
-      << "runDRC must retain the working model until explicit destroyDRC";
-  EXPECT_FALSE(DRCDM.getDatabase().get_routing_layer_list().empty())
-      << "runDRC must retain wrapped technology until explicit destroyDRC";
-  const auto report_path = count_directory / "violation_map.json";
-  std::ifstream report(report_path, std::ios::binary);
-  if (!report) {
-    ADD_FAILURE() << "runDRC must write " << report_path;
-  } else {
-    const std::string report_text((std::istreambuf_iterator<char>(report)), std::istreambuf_iterator<char>());
-    EXPECT_FALSE(report_text.empty());
-    if (!report_text.empty()) {
-      EXPECT_EQ(report_text.front(), '[');
-    }
-    EXPECT_NE(report_text.find("\"type\""), std::string::npos);
-  }
-  DRCI.destroyDRC();
-  DRCI.setDesignSource(nullptr);
-  dmInst->reset();
-
-  const auto special = design->netlistStorage().findSpecialNet("VDD");
-  ASSERT_TRUE(special);
-  const auto m2 = eccdb::TechRoutingLayerId{tech.findLayer("M2").entity()};
-  static_cast<void>(design->geometryStorage().appendNetShape(
-      special, eccdb::DesignNetRectangle{.layer = m2, .rectangle = {1500, 300, 1600, 400}}));
-  const auto standalone_result = nativeResultShapes(*design, tech, *library);
-  const auto standalone_keys = canonicalShapes(standalone_result, eccdbNetNames(*design));
-  EXPECT_NE(std::find(standalone_keys.begin(), standalone_keys.end(),
-                      ShapeKey{.net_name = "VDD", .layer_idx = 1, .is_routing = true,
-                               .ll_x = 1500, .ll_y = 300, .ur_x = 1600, .ur_y = 400}),
-            standalone_keys.end())
-      << "standalone SPECIALNET geometry must reach iDRC result input";
-}
-
-TEST(Shapes, GeneratedViaOriginOffsetMatchesAndShiftsOnlyMetal)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("generated-via-origin-offset.lef");
-  const auto def = workspace.path("generated-via-origin-offset.def");
-  writeText(lef, kShapeFixtureLef);
-  auto def_text = std::string{kShapeFixtureDef};
-  const auto row_col = def_text.find("  + ROWCOL 2 3\n");
-  ASSERT_NE(row_col, std::string::npos);
-  def_text.insert(row_col + std::string_view{"  + ROWCOL 2 3\n"}.size(), "  + ORIGIN 10 -20\n  + OFFSET 3 4 -5 -6\n");
-  writeText(def, def_text);
-
-  eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
-  eccdb::LefTechImporter(tech).import(lef);
-  eccdb::LibraryStore library{tech.techRegistry()};
-  eccdb::LefLibraryImporter(tech, library).import(lef);
-  eccdb::DesignStore design{tech.techRegistry(), library.libraryRegistry()};
-  eccdb::DefDesignImporter(design).import(def);
-  loadIspd18IntoIdb(lef, def);
-
-  Logger::initInst();
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  DataManager::initInst();
-  DRCI.wrapDatabase();
-  const auto idb_result = legacyResultShapes();
-  DataManager::destroyInst();
-
-  const auto eccdb_result = nativeResultShapes(design, tech, library);
-
-  const auto idb_names = idbNetNames();
-  const auto eccdb_names = eccdbNetNames(design);
-  expectShapeListsEqual("generated via origin/offset", idb_result, idb_names, eccdb_result, eccdb_names);
-
-  const auto result_keys = canonicalShapes(idb_result, idb_names);
-  const auto has_result = [&](const ShapeKey& expected) {
-    return std::find(result_keys.begin(), result_keys.end(), expected) != result_keys.end();
-  };
-  EXPECT_TRUE(has_result(ShapeKey{.net_name = "VDD", .layer_idx = 0, .is_routing = true,
-                                   .ll_x = 813, .ll_y = 809, .ur_x = 1213, .ur_y = 1159}));
-  EXPECT_TRUE(has_result(ShapeKey{.net_name = "VDD", .layer_idx = 1, .is_routing = true,
-                                   .ll_x = 785, .ll_y = 779, .ur_x = 1225, .ur_y = 1169}));
-  EXPECT_TRUE(has_result(ShapeKey{.net_name = "VDD", .layer_idx = 0, .is_routing = false,
-                                   .ll_x = 840, .ll_y = 845, .ur_x = 940, .ur_y = 965}));
-  dmInst->reset();
-}
-
 TEST(Shapes, BoundaryWireKeepsNegativeEnvelopeAndViaFootprint)
 {
   TemporaryWorkspace workspace;
@@ -770,33 +476,17 @@ TEST(Shapes, BoundaryWireKeepsNegativeEnvelopeAndViaFootprint)
   writeText(def, kBoundaryWireFixtureDef);
 
   eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
   eccdb::LefTechImporter(tech).import(lef);
   eccdb::LibraryStore library{tech.techRegistry()};
   eccdb::LefLibraryImporter(tech, library).import(lef);
   eccdb::DesignStore design{tech.techRegistry(), library.libraryRegistry()};
   eccdb::DefDesignImporter(design).import(def);
-  loadIspd18IntoIdb(lef, def);
-
-  Logger::initInst();
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  DataManager::initInst();
-  DRCI.wrapDatabase();
-  const auto idb_env = legacyEnvironmentShapes();
-  const auto idb_result = legacyResultShapes();
-  DataManager::destroyInst();
-
   const auto eccdb_env = nativeEnvironmentShapes(design, tech, library);
   const auto eccdb_result = nativeResultShapes(design, tech, library);
 
-  const auto idb_names = idbNetNames();
   const auto eccdb_names = eccdbNetNames(design);
-  expectShapeListsEqual("boundary env", idb_env, idb_names, eccdb_env, eccdb_names);
-  expectShapeListsEqual("boundary result", idb_result, idb_names, eccdb_result, eccdb_names);
-
-  const auto env_keys = canonicalShapes(idb_env, idb_names);
-  const auto result_keys = canonicalShapes(idb_result, idb_names);
+  const auto env_keys = canonicalShapes(eccdb_env, eccdb_names);
+  const auto result_keys = canonicalShapes(eccdb_result, eccdb_names);
   const auto has_env = [&](const ShapeKey& expected) {
     return std::find(env_keys.begin(), env_keys.end(), expected) != env_keys.end();
   };
@@ -817,61 +507,6 @@ TEST(Shapes, BoundaryWireKeepsNegativeEnvelopeAndViaFootprint)
                                    .ll_x = 420, .ll_y = -80, .ur_x = 580, .ur_y = 80}))
       << "the upper routing footprint of VIA12 must retain negative coordinates";
 
-  dmInst->reset();
-}
-
-TEST(Shapes, IdbProjectionPreservesNegativeEnvelopeAndFlushExtension)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("flush-projection.lef");
-  const auto def = workspace.path("flush-projection.def");
-  writeText(lef, kShapeFixtureLef);
-  writeText(def, kFlushProjectionFixtureDef);
-
-  eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
-  eccdb::LefTechImporter(tech).import(lef);
-  eccdb::LibraryStore library{tech.techRegistry()};
-  eccdb::LefLibraryImporter(tech, library).import(lef);
-  eccdb::DesignStore design{tech.techRegistry(), library.libraryRegistry()};
-  eccdb::DefDesignImporter(design).import(def);
-  loadIspd18IntoIdb(lef, def);
-  const auto idb_names = idbNetNames();
-  const auto eccdb_names = eccdbNetNames(design);
-
-  Logger::initInst();
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  DataManager::initInst();
-  DRCI.wrapDatabase();
-  const auto idb_result = legacyResultShapes();
-  DataManager::destroyInst();
-
-  const auto eccdb_result = nativeResultShapes(design, tech, library);
-
-  expectShapeListsEqual("flush extension result", idb_result, idb_names, eccdb_result, eccdb_names);
-  const auto idb_keys = canonicalShapes(idb_result, idb_names);
-  const auto eccdb_keys = canonicalShapes(eccdb_result, eccdb_names);
-  const auto has_shape = [](const std::vector<ShapeKey>& keys, const ShapeKey& expected) {
-    return std::find(keys.begin(), keys.end(), expected) != keys.end();
-  };
-  const auto expect_for_both = [&](const ShapeKey& expected) {
-    EXPECT_TRUE(has_shape(idb_keys, expected)) << "iDB projection misses " << shapeToString(expected);
-    EXPECT_TRUE(has_shape(eccdb_keys, expected)) << "EccDB projection misses " << shapeToString(expected);
-  };
-
-  expect_for_both(ShapeKey{.net_name = "boundary_plain", .layer_idx = 0, .is_routing = true,
-                            .ll_x = 200, .ll_y = -50, .ur_x = 550, .ur_y = 50});
-  // The input starts at x=500 and marks that endpoint flush with ext=0. Its
-  // metal must end at x=500, while the reversed plain endpoint expands by
-  // half the M1 width to x=200.
-  expect_for_both(ShapeKey{.net_name = "boundary_reversed_flush", .layer_idx = 0, .is_routing = true,
-                            .ll_x = 200, .ll_y = 50, .ur_x = 500, .ur_y = 150});
-  // Cover the matching vertical branch: the first point is the geometrically
-  // upper endpoint despite appearing first in the DEF path.
-  expect_for_both(ShapeKey{.net_name = "boundary_reversed_vertical_flush", .layer_idx = 0, .is_routing = true,
-                            .ll_x = 50, .ll_y = 200, .ur_x = 150, .ur_y = 500});
-  dmInst->reset();
 }
 
 TEST(NetIndex, EccdbRunSnapshotTracksShapeOrdinalsAndRefreshesAfterStructuralChanges)
@@ -883,8 +518,6 @@ TEST(NetIndex, EccdbRunSnapshotTracksShapeOrdinalsAndRefreshesAfterStructuralCha
   writeText(def, kShapeFixtureDef);
 
   eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
   eccdb::LefTechImporter(tech).import(lef);
   eccdb::LibraryStore library{tech.techRegistry()};
   eccdb::LefLibraryImporter(tech, library).import(lef);
@@ -984,14 +617,11 @@ TEST(Source, DatabaseContextCanAttachAndDetachNativeSource)
   writeText(def, kShapeFixtureDef);
 
   eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
   eccdb::LefTechImporter(tech).import(lef);
   eccdb::LibraryStore library{tech.techRegistry()};
   eccdb::LefLibraryImporter(tech, library).import(lef);
   eccdb::DesignStore design{tech.techRegistry(), library.libraryRegistry()};
   eccdb::DefDesignImporter(design).import(def);
-  loadIspd18IntoIdb(lef, def);
 
   Logger::initInst();
   eccdb::DatabaseContext context(tech, library, design);
@@ -1011,17 +641,13 @@ TEST(Source, DatabaseContextCanAttachAndDetachNativeSource)
   run_bound_source("context-pointer", "idrc_shape_fixture");
   const auto from_pointer = nativeResultShapes(design, tech, library);
   eccdb::adapters::bindDrcSource(DRCI, nullptr);
-  run_bound_source("context-detach", "idrc_shape_fixture");
-  const auto after_detach = legacyResultShapes();
   eccdb::adapters::bindDrcSource(DRCI, &context);
   run_bound_source("context-reattach", "idrc_shape_fixture");
   const auto after_reattach = nativeResultShapes(design, tech, library);
   eccdb::adapters::bindDrcSource(DRCI, nullptr);
 
   expectShapeListsEqual("context pointer", from_reference, eccdbNetNames(design), from_pointer, eccdbNetNames(design));
-  expectShapeListsEqual("context detach", from_reference, eccdbNetNames(design), after_detach, idbNetNames());
   expectShapeListsEqual("context reattach", from_reference, eccdbNetNames(design), after_reattach, eccdbNetNames(design));
-  dmInst->reset();
 }
 
 TEST(Source, PublicInitUsesNativeDatabaseWrapperWithoutIdb)
@@ -1033,8 +659,6 @@ TEST(Source, PublicInitUsesNativeDatabaseWrapperWithoutIdb)
   writeText(def, kShapeFixtureDef);
 
   eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
   eccdb::LefTechImporter(tech).import(lef);
   eccdb::LibraryStore library{tech.techRegistry()};
   eccdb::LefLibraryImporter(tech, library).import(lef);
@@ -1043,7 +667,6 @@ TEST(Source, PublicInitUsesNativeDatabaseWrapperWithoutIdb)
 
   // Do not populate iDB.  This exercises initDRC's public native path, which
   // previously re-entered DataManager's unconditional iDB wrapper.
-  dmInst->reset();
   Logger::initInst();
   const auto source = eccdb::adapters::makeDrcSource(design, tech, library);
   DRCI.setDesignSource(source);
@@ -1061,7 +684,6 @@ TEST(Source, PublicInitUsesNativeDatabaseWrapperWithoutIdb)
 
   DRCI.destroyDRC();
   DRCI.setDesignSource(nullptr);
-  dmInst->reset();
 }
 
 TEST(Shapes, UsesViaExitLayerAndAllSegmentsForRegularWire)
@@ -1083,8 +705,6 @@ END DESIGN
   writeText(def, def_text);
 
   eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
   eccdb::LefTechImporter(tech).import(lef);
   eccdb::LibraryStore library{tech.techRegistry()};
   eccdb::LefLibraryImporter(tech, library).import(lef);
@@ -1108,74 +728,5 @@ END DESIGN
       << "the RECT after VIA12 belongs to M2";
 }
 
-TEST(Wrap, Ispd18Sample) { compareIdbAndEccdb({"ispd18_sample"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Sample2) { compareIdbAndEccdb({"ispd18_sample2"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Sample3) { compareIdbAndEccdb({"ispd18_sample3"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test1) { compareIdbAndEccdb({"ispd18_test1"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test2) { compareIdbAndEccdb({"ispd18_test2"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test3) { compareIdbAndEccdb({"ispd18_test3"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test4) { compareIdbAndEccdb({"ispd18_test4"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test5) { compareIdbAndEccdb({"ispd18_test5"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test6) { compareIdbAndEccdb({"ispd18_test6"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test7) { compareIdbAndEccdb({"ispd18_test7"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test8) { compareIdbAndEccdb({"ispd18_test8"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test9) { compareIdbAndEccdb({"ispd18_test9"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test10) { compareIdbAndEccdb({"ispd18_test10"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd19Sample)
-{
-  compareIdbAndEccdb({"ispd19_sample"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Sample2)
-{
-  compareIdbAndEccdb({"ispd19_sample2"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Sample3)
-{
-  compareIdbAndEccdb({"ispd19_sample3"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Sample4)
-{
-  compareIdbAndEccdb({"ispd19_sample4"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test1)
-{
-  compareIdbAndEccdb({"ispd19_test1"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test2)
-{
-  compareIdbAndEccdb({"ispd19_test2"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test3)
-{
-  compareIdbAndEccdb({"ispd19_test3"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test4)
-{
-  compareIdbAndEccdb({"ispd19_test4"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test5)
-{
-  compareIdbAndEccdb({"ispd19_test5"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test6)
-{
-  compareIdbAndEccdb({"ispd19_test6"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test7)
-{
-  compareIdbAndEccdb({"ispd19_test7"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test8)
-{
-  compareIdbAndEccdb({"ispd19_test8"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test9)
-{
-  compareIdbAndEccdb({"ispd19_test9"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test10)
-{
-  compareIdbAndEccdb({"ispd19_test10"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
 
 }  // namespace idrc

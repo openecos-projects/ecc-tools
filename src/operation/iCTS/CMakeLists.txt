@@ -25,6 +25,8 @@ set(ICTS_TEST ${HOME_ICTS}/test)
 
 add_subdirectory(${ICTS_SOURCE})
 add_subdirectory(${ICTS_INTERFACE})
-add_subdirectory(${ICTS_TEST})
+if(BUILD_TESTING)
+  add_subdirectory(${ICTS_TEST})
+endif()
 
 message(STATUS "############## CTS: END CMAKE ##############")

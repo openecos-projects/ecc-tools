@@ -27,10 +27,7 @@
 
 #include "ClockTreeGraphExporter.hpp"
 #include "MinTimingDataExporter.hpp"
-#include "ReadHierarchy.hpp"
 #include "ReadLiberty.hpp"
-#include "ReadNetwork.hpp"
-#include "ReadParasitics.hpp"
 #include "SdcWriter.hpp"
 #include "SparseTimingSnapshot.hpp"
 #include "TimingDataExporter.hpp"
@@ -54,7 +51,6 @@
 #include "TimingAnalyzer.hpp"
 #include "TimingReporter.hpp"
 #include "Utility.hpp"
-#include "idm.h"
 #include "sdc/TimingClock.hpp"
 #include "sdc/TimingPortConstraint.hpp"
 
@@ -191,14 +187,6 @@ bool STAInterface::initialize(std::map<std::string, std::any> config_map, InputS
   DelayCalculator::initInst();
   SdcCommand::initInst();
   sdc::registerSdcCommands(SdcCommand::getInst());
-  if (!_database_wrapper && config_map.contains("-hierarchy_verilog")) {
-    const auto file = std::any_cast<std::string>(config_map.at("-hierarchy_verilog"));
-    if (!file.empty())
-      readHierarchy(STADM.getDatabase().network(), *dmInst->get_idb_layout(), file);
-  }
-  if (scope == InputScope::kTiming && !_database_wrapper)
-    ReadParasitics(STADM.getDatabase().parasitics(), STADM.getDatabase().network()).read();
-  // Simulation values are derived from constraints and are rebuilt by analysis.
   STADM.getDatabase().graph().simValues().clear();
   if (!readSdc(STADM.getDatabase().sdc())) {
     return false;
@@ -432,24 +420,20 @@ void STAInterface::wrapDatabase()
 
 void STAInterface::wrapDatabase(InputScope scope, std::string hierarchy_verilog)
 {
-  if (_database_wrapper) {
-    auto inputs = _native_timing_inputs;
-    STADM.getDatabase().sdc().set_sdc_file_path(inputs.sdc_path);
-    if (!hierarchy_verilog.empty()) {
-      inputs.hierarchy_verilog = std::move(hierarchy_verilog);
-    }
-    if (scope == InputScope::kConstraints) {
-      inputs.spef_reader = nullptr;
-      inputs.vcd_reader = nullptr;
-      inputs.spef_path.clear();
-    }
-    _database_wrapper(inputs);
-    return;
+  if (!_database_wrapper) {
+    throw std::logic_error("iSTA requires an EccDB design source");
   }
-
-  STADM.getDatabase().sdc().set_sdc_file_path(dmInst->get_config().get_sdc_path());
-  readNetwork(STADM.getDatabase().network());
-  ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).read(STADM.getConfig().min_lib_paths);
+  auto inputs = _native_timing_inputs;
+  STADM.getDatabase().sdc().set_sdc_file_path(inputs.sdc_path);
+  if (!hierarchy_verilog.empty()) {
+    inputs.hierarchy_verilog = std::move(hierarchy_verilog);
+  }
+  if (scope == InputScope::kConstraints) {
+    inputs.spef_reader = nullptr;
+    inputs.vcd_reader = nullptr;
+    inputs.spef_path.clear();
+  }
+  _database_wrapper(inputs);
 }
 
 void STAInterface::readDesign(std::map<std::string, std::any>& config_map, InputScope scope)
@@ -458,10 +442,8 @@ void STAInterface::readDesign(std::map<std::string, std::any>& config_map, Input
   STALOG.info(Loc::current(), "Starting...");
   STADM.readConfig(config_map);
   const auto hierarchy = config_map.find("-hierarchy_verilog");
-  wrapDatabase(scope, _database_wrapper && hierarchy != config_map.end() ? std::any_cast<std::string>(hierarchy->second) : "");
-  if (_database_wrapper) {
-    ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).checkCellReferences();
-  }
+  wrapDatabase(scope, hierarchy != config_map.end() ? std::any_cast<std::string>(hierarchy->second) : "");
+  ReadLiberty(STADM.getDatabase().liberty(), STADM.getDatabase().network()).checkCellReferences();
   STADM.buildDesign();
   STALOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }

@@ -77,12 +77,10 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
       PUBLIC
         ${ECCDB_SOURCE_DIR}
         ${CMAKE_CURRENT_LIST_DIR}/imj
+        ${HOME_OPERATION}/iMJ/source/module/filler_inserter
   )
 
-  # Operation-facing native providers are kept in dedicated targets so the
-  # Operation interfaces retain their legacy/iDB implementation boundary.
-  # The concrete sources implement Operation-owned contracts; consumers bind
-  # them here without adding a reverse link from Operation to EccDB.
+  # EccDB implements the source interfaces declared by each operation.
   add_library(eccdb_ifp_adapter
       ${CMAKE_CURRENT_LIST_DIR}/ifp/FPInterfaceEccdb.cpp
   )
@@ -150,10 +148,6 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   add_subdirectory(place)
 
   if(ECCDB_BUILD_TESTS)
-    add_subdirectory(
-        ${ECCDB_SOURCE_DIR}/tests/adapters/ircx
-        ${CMAKE_CURRENT_BINARY_DIR}/ircx_adapter_tests
-    )
     add_subdirectory(
         ${ECCDB_SOURCE_DIR}/tests/adapters/ifp
         ${CMAKE_CURRENT_BINARY_DIR}/ifp_adapter_tests

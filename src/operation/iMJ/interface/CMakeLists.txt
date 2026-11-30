@@ -14,8 +14,6 @@ target_link_libraries(imj_interface
     PRIVATE
     imj_source
     idrc_interface
-    ecc_feature
-    idm
 )
 
 target_include_directories(imj_interface

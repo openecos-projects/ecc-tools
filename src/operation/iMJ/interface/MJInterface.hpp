@@ -28,20 +28,6 @@
 
 #if 1  // 前向声明
 
-namespace idb {
-class IdbDesign;
-class IdbLayout;
-class IdbRect;
-class IdbVia;
-class IdbSpecialNet;
-class IdbLayerRouting;
-class IdbLayerCut;
-class IdbNet;
-class IdbPin;
-enum class IdbLayerDirection : uint8_t;
-enum class IdbConnectType : uint8_t;
-class IdbRegularWireSegment;
-}  // namespace idb
 
 namespace imj {
 class DAModel;
@@ -67,10 +53,6 @@ class TAPanel;
 class PlanarCoord;
 }  // namespace imj
 
-namespace ecc_feature {
-class MJSummary;
-class FeatureManager;
-}  // namespace ecc_feature
 
 #endif
 
@@ -117,20 +99,6 @@ class MJInterface
   void input(MJConfigMap& config_map);
   void wrapConfig(MJConfigMap& config_map);
   void wrapDriverDesign(DAModel& da_model);
-  std::set<std::string> getDriverPGNetNameSet(idb::IdbDesign* design);
-  std::vector<idb::IdbPin*> getSpecialNetPinList(idb::IdbDesign* design, idb::IdbSpecialNet* net, bool is_io);
-  DAPin wrapDriverPin(idb::IdbPin* pin, bool is_io);
-  void wrapCutDesign(DCModel& dc_model);
-  void wrapCutFloorplan(DCModel& dc_model);
-  DCRect wrapCutRect(idb::IdbRect* rect);
-  void wrapCutObjectList(DCModel& dc_model);
-  std::vector<DCLayerRect> wrapCutPinShapeList(idb::IdbPin* pin);
-  std::vector<DCLayerRect> wrapCutViaShapeList(idb::IdbVia* via);
-  DCRect wrapCutViaRect(idb::IdbVia* via);
-  void wrapCutNetList(DCModel& dc_model);
-  DCPinType wrapCutPinType(idb::IdbPin* pin);
-  std::set<std::string> wrapCutPinLayerNameSet(idb::IdbPin* pin);
-  void wrapCutRouteList(DCNet& net);
   DCRect wrapCutWireRect(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t width, int32_t ext1, int32_t ext2);
 #endif
 

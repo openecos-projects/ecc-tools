@@ -27,10 +27,6 @@
 #if 1  // 前向声明
 
 namespace idb {
-class IdbInstance;
-class IdbNet;
-class IdbPin;
-class IdbPins;
 class LibArc;
 class LibArcSet;
 class LibAxis;
@@ -45,8 +41,6 @@ class LibPowerArc;
 class LibPowerArcSet;
 class LibTable;
 class LibTableModel;
-enum class IdbConnectType : uint8_t;
-enum class IdbConnectDirection : uint8_t;
 }  // namespace idb
 
 namespace spef {
@@ -128,35 +122,14 @@ class PWInterface
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
-  // An empty wrapper restores the legacy iDB projection. The active analysis
+  // The active analysis
   // inputs are supplied at execution time so callers may update them between
   // sessions without rebinding the source.
   void setDatabaseWrapper(std::function<void(const NativePowerInputs&)> database_wrapper);
   [[nodiscard]] bool hasDatabaseWrapper() const noexcept { return static_cast<bool>(_database_wrapper); }
   void setPowerInputs(NativePowerInputs inputs);
   void wrapVcdActivity();
-  void wrapDBInfo();
-  void wrapInstanceList();
-  void wrapInstance(idb::IdbInstance* idb_instance);
-  void wrapInstancePinList(idb::IdbInstance* idb_instance);
-  void wrapInstancePin(idb::IdbInstance* idb_instance, idb::IdbPin* idb_pin);
-  bool wrapSignalConnectType(idb::IdbConnectType connect_type);
-  std::string wrapInstancePinName(idb::IdbInstance* idb_instance, idb::IdbPin* idb_pin);
-  PinDirection wrapPinDirection(idb::IdbConnectDirection idb_direction);
-  TimingCaseValue wrapConstantValue(idb::IdbPin* idb_pin);
-  void wrapPortList();
-  void wrapPortPin(idb::IdbPin* idb_pin);
-  std::string wrapPinName(idb::IdbPin* idb_pin);
-  void wrapNetList();
   void wrapPowerIndex();
-  void wrapNet(idb::IdbNet* idb_net);
-  void wrapNetPinList(idb::IdbNet* idb_net, Net& net);
-  void wrapNetPinList(idb::IdbPins* io_pin_list, idb::IdbPins* instance_pin_list, Net& net);
-  void wrapNetPin(idb::IdbPin* idb_pin, Net& net);
-  std::string wrapNetIOPinName(idb::IdbPin* idb_pin);
-  std::string wrapNetInstancePinName(idb::IdbPin* idb_pin);
-  void wrapNetPinNameList(Net& net, std::string& pin_name);
-  void wrapNetToDatabase(const std::string& net_name, Net& net);
   void wrapTimingLibrary();
   void wrapTimingCellMap(const std::vector<idb::LibLibrary*>& lib_list);
   // 按需 wrap 一个库 cell（惰性 wrap 的兜底路径，供 SDC 命令使用）。

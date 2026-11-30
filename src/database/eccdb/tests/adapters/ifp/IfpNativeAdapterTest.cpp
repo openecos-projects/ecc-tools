@@ -60,6 +60,8 @@ class CountingDesignSource final : public ifp::FPDesignSource
 
  private:
   std::shared_ptr<SourceLifecycleState> _state;
+  std::vector<ifp::InstancePinShape> pgViaShapes(const ifp::PGSegment&) override { return {}; }
+  std::pair<int32_t, int32_t> pgViaMinSize(const std::string&, const std::string&) override { return {}; }
 };
 
 class IfpNativeAdapterTest : public testing::Test

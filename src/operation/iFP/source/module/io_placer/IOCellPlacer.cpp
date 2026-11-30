@@ -23,7 +23,7 @@
 #include <tuple>
 
 #include "DataManager.hpp"
-#include "IdbOrientTransform.h"
+#include "PlacementTransform.hpp"
 #include "Logger.hpp"
 
 namespace ifp {
@@ -137,7 +137,7 @@ struct EmbeddedPort
 {
   int32_t x = 0;
   int32_t y = 0;
-  idb::IdbRect rect;
+  PlanarRect rect;
 };
 
 int64_t alignDown(int64_t value, int64_t step)
@@ -150,13 +150,13 @@ int64_t alignUp(int64_t value, int64_t step)
   return alignDown(value + step - 1, step);
 }
 
-std::optional<EmbeddedPort> tryBuildEmbeddedPort(const idb::IdbRect& pad_rect, int64_t min_w, int64_t max_w, int64_t min_area,
+std::optional<EmbeddedPort> tryBuildEmbeddedPort(const PlanarRect& pad_rect, int64_t min_w, int64_t max_w, int64_t min_area,
                                                  int64_t snap)
 {
-  const int64_t bx0 = alignUp(pad_rect.get_low_x(), snap);
-  const int64_t bx1 = alignDown(pad_rect.get_high_x(), snap);
-  const int64_t by0 = alignUp(pad_rect.get_low_y(), snap);
-  const int64_t by1 = alignDown(pad_rect.get_high_y(), snap);
+  const int64_t bx0 = alignUp(pad_rect.get_ll_x(), snap);
+  const int64_t bx1 = alignDown(pad_rect.get_ur_x(), snap);
+  const int64_t by0 = alignUp(pad_rect.get_ll_y(), snap);
+  const int64_t by1 = alignDown(pad_rect.get_ur_y(), snap);
   const int64_t avail_w = bx1 - bx0;
   const int64_t avail_h = by1 - by0;
   if (avail_w < min_w || avail_h < min_w) {
@@ -220,10 +220,10 @@ std::optional<EmbeddedPort> tryBuildEmbeddedPort(const idb::IdbRect& pad_rect, i
   };
   const auto [cx, ll_x, ur_x] = place_axis(bx0, bx1, w);
   const auto [cy, ll_y, ur_y] = place_axis(by0, by1, h);
-  return EmbeddedPort{cx, cy, idb::IdbRect(ll_x, ll_y, ur_x, ur_y)};
+  return EmbeddedPort{cx, cy, PlanarRect(ll_x, ll_y, ur_x, ur_y)};
 }
 
-std::optional<EmbeddedPort> buildEmbeddedPort(const idb::IdbRect& pad_rect, const RoutingLayer& layer, int32_t manufacture_grid)
+std::optional<EmbeddedPort> buildEmbeddedPort(const PlanarRect& pad_rect, const RoutingLayer& layer, int32_t manufacture_grid)
 {
   const int64_t min_w = std::max<int64_t>(1, layer.get_min_width());
   const int64_t max_w = std::max<int64_t>(0, layer.get_max_width());
@@ -1183,7 +1183,7 @@ bool IOCellPlacer::updateIOPinPorts()
         if (layer == nullptr) {
           continue;
         }
-        const idb::IdbRect local_rect(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
+        const PlanarRect local_rect(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
         if (!buildEmbeddedPort(local_rect, *layer, 1).has_value()) {
           continue;
         }
@@ -1201,43 +1201,7 @@ bool IOCellPlacer::updateIOPinPorts()
                     binding.pin_name, "'.");
         return false;
       }
-      idb::IdbOrient orient = idb::IdbOrient::kNone;
-      switch (instance.get_orient()) {
-        case PlacementOrientation::kN:
-          orient = idb::IdbOrient::kN_R0;
-          break;
-        case PlacementOrientation::kE:
-          orient = idb::IdbOrient::kE_R270;
-          break;
-        case PlacementOrientation::kS:
-          orient = idb::IdbOrient::kS_R180;
-          break;
-        case PlacementOrientation::kW:
-          orient = idb::IdbOrient::kW_R90;
-          break;
-        case PlacementOrientation::kFN:
-          orient = idb::IdbOrient::kFN_MY;
-          break;
-        case PlacementOrientation::kFS:
-          orient = idb::IdbOrient::kFS_MX;
-          break;
-        case PlacementOrientation::kFE:
-          orient = idb::IdbOrient::kFE_MY90;
-          break;
-        case PlacementOrientation::kFW:
-          orient = idb::IdbOrient::kFW_MX90;
-          break;
-        default:
-          FPLOG.error(Loc::current(), "Invalid orientation for IO Cell '", binding.instance_name, "'.");
-          return false;
-      }
-      // IDB already normalizes LEF ORIGIN when loading the master. Its rectangles
-      // are bbox-local here, including for previously placed PAD instances.
-      idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
-      idb::IdbRect rect(access->get_ll_x() + instance.get_x(), access->get_ll_y() + instance.get_y(), access->get_ur_x() + instance.get_x(),
-                        access->get_ur_y() + instance.get_y());
-      idb::IdbOrientTransform transform(orient, &origin, instance.get_width(), instance.get_height());
-      transform.transformRect(&rect);
+      const auto rect = placeRect(instance, {access->get_ll_x(), access->get_ll_y(), access->get_ur_x(), access->get_ur_y()});
       const std::optional<EmbeddedPort> embedded = buildEmbeddedPort(rect, *access_layer, database.get_manufacture_grid());
       if (!embedded.has_value()) {
         FPLOG.error(Loc::current(), "Failed to build legal embedded port for IO pin '", io_pin.get_name(), "' on PAD '", binding.instance_name,
@@ -1246,14 +1210,14 @@ bool IOCellPlacer::updateIOPinPorts()
       }
       const int32_t x = embedded->x;
       const int32_t y = embedded->y;
-      const idb::IdbRect& port_rect = embedded->rect;
+      const PlanarRect& port_rect = embedded->rect;
       IOPort port;
       port.set_layer_name(access->get_layer_name());
       port.set_coord(x, y);
       port.set_placed(true);
-      port.set_rect(port_rect.get_low_x(), port_rect.get_low_y(), port_rect.get_high_x(), port_rect.get_high_y());
+      port.set_rect(port_rect.get_ll_x(), port_rect.get_ll_y(), port_rect.get_ur_x(), port_rect.get_ur_y());
       absolute_ports.push_back(port);
-      port.set_rect(port_rect.get_low_x() - x, port_rect.get_low_y() - y, port_rect.get_high_x() - x, port_rect.get_high_y() - y);
+      port.set_rect(port_rect.get_ll_x() - x, port_rect.get_ll_y() - y, port_rect.get_ur_x() - x, port_rect.get_ur_y() - y);
       relative_ports.push_back(port);
     }
     io_pin.set_instance_name(bindings.size() == 1 ? bindings.front().instance_name : "");

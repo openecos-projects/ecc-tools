@@ -1,7 +1,6 @@
 add_library(
   icts_test_data_manager_realtech_load_factory
   STATIC
-  ${ICTS_TEST}/data_manager/realtech/load/RealTechLoadFactory.cc
 )
 
 target_link_libraries(

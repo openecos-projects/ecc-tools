@@ -60,22 +60,9 @@ option(ECCDB_STANDALONE_LEF_DEF
   "In a standalone configure, build the SI2 parsers and LEF/DEF differential tests"
   OFF
 )
-option(ECCDB_STANDALONE_LEGACY_IDB
-  "In a standalone configure, build the minimal legacy iDB LEF adapter and differential tests"
-  OFF
-)
-
-if(ECCDB_STANDALONE_LEGACY_IDB AND NOT ECCDB_STANDALONE_LEF_DEF)
-  set(ECCDB_STANDALONE_LEF_DEF ON CACHE BOOL
-      "In a standalone configure, build the SI2 parsers and LEF/DEF differential tests" FORCE)
-endif()
-
 if(ECCDB_STANDALONE AND ECCDB_STANDALONE_LEF_DEF)
   include(cmake/StandaloneDependencies.cmake)
   eccdb_add_standalone_lef_def_dependencies()
-  if(ECCDB_STANDALONE_LEGACY_IDB)
-    eccdb_add_standalone_legacy_idb_dependencies()
-  endif()
 endif()
 
 add_library(eccdb_entt INTERFACE)
@@ -151,12 +138,10 @@ add_subdirectory(adapters)
 
 find_package(ZLIB REQUIRED)
 add_subdirectory(io/binary)
-add_subdirectory(io/idb)
 add_subdirectory(io/lef)
 add_subdirectory(io/def)
 add_subdirectory(io/gds)
 add_subdirectory(io/thumbnail)
-add_subdirectory(io/legacy_view)
 add_subdirectory(io/tcl)
 add_subdirectory(io/verilog)
 add_subdirectory(session)
@@ -218,7 +203,6 @@ if(ECCDB_BUILD_TESTS)
     add_subdirectory(tests/io/lef)
   endif()
   add_subdirectory(tests/io/thumbnail)
-  add_subdirectory(tests/io/legacy_view)
   add_subdirectory(tests/unit/geometry)
   add_subdirectory(tests/unified_geometry)
   add_subdirectory(tests/unit/design)
@@ -238,7 +222,6 @@ endif()
 
 if(ECCDB_BUILD_BENCHMARKS)
   add_subdirectory(benchmarks)
-  add_subdirectory(tests/memory)
 endif()
 
 set(_eccdb_database_targets
@@ -262,8 +245,6 @@ set(_eccdb_database_targets
 )
 foreach(_target IN ITEMS
     eccdb_def_import
-    eccdb_idb_import
-    eccdb_legacy_lef_reader
     eccdb_lef_import)
   if(TARGET ${_target})
     list(APPEND _eccdb_database_targets ${_target})
@@ -339,7 +320,7 @@ install(DIRECTORY "${ECCDB_SOURCE_DIR}/session/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/session"
   FILES_MATCHING PATTERN "*.h"
 )
-foreach(_eccdb_io_header_dir IN ITEMS binary lef def gds tcl verilog legacy_view)
+foreach(_eccdb_io_header_dir IN ITEMS binary lef def gds tcl verilog)
   install(DIRECTORY "${ECCDB_SOURCE_DIR}/io/${_eccdb_io_header_dir}/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/io/${_eccdb_io_header_dir}"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"

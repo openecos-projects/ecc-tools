@@ -1,5 +1,3 @@
-add_subdirectory(basic)
-add_subdirectory(data)
 add_subdirectory(gds_writer)
-add_subdirectory(manager)
+add_subdirectory(parsers)
 add_subdirectory(eccdb)

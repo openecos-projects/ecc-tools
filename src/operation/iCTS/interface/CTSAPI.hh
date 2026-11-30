@@ -30,9 +30,6 @@
 
 #include "CTSStatus.hh"
 
-namespace ecc_feature {
-struct CTSSummary;
-}  // namespace ecc_feature
 
 namespace icts {
 
@@ -139,7 +136,6 @@ class CTSAPI
   static auto lastStatus() -> CTSStatus;
 
   // Feature API
-  static auto outputSummary() -> ecc_feature::CTSSummary;
   static auto outputClockTiming() -> std::vector<CTSTimingClock>;
   static auto outputClockGraph() -> CTSClockGraph;
   CTSAPI(const CTSAPI& other) = delete;

@@ -45,7 +45,7 @@ class STAInterface
   static STAInterface& getInst();
   static void destroyInst();
 
-  // Uses the design loaded in iDB or provided by an external source. runSTA() makes timing export ready.
+  // Loads the bound design source. runSTA() makes timing export ready.
   bool initSTA(std::map<std::string, std::any> config_map);
   // Load only the native Network, shared Liberty and SDC; do not import SPEF or
   // run timing. Exceptions become owned diagnostics. Caller owns session cleanup.
@@ -60,7 +60,7 @@ class STAInterface
   // Release a failed or partly initialized session without emitting output.
   void abortSTA() noexcept;
 
-  // Passing an empty callback restores the normal iDB input path. The current
+  // The current
   // inputs are supplied at invocation so callers may update them between runs.
   void setDatabaseWrapper(std::function<void(const NativeTimingInputs&)> database_wrapper);
   void setTimingInputs(NativeTimingInputs inputs);

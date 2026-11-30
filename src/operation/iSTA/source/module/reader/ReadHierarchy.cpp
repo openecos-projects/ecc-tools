@@ -11,8 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include "VerilogImportPlan.hh"
-#include "VerilogLibrary.hh"
 #include "network/Network.hpp"
 #include "verilog/VerilogFrontend.hh"
 #include "verilog/VerilogImportPlan.hh"
@@ -107,26 +105,10 @@ void linkHierarchyPlan(Network& network, const Plan& plan)
   network.hierarchyIndices() = std::move(instance_index);
 }
 
-void linkHierarchy(Network& network, const idb::verilog_import::VerilogImportPlan& plan)
-{
-  linkHierarchyPlan(network, plan);
-}
 
 void linkHierarchy(Network& network, const idb::verilog::VerilogImportPlan& plan)
 {
   linkHierarchyPlan(network, plan);
 }
 
-void readHierarchy(Network& network, idb::IdbLayout& layout, const std::string& file)
-{
-  idb::verilog_import::VerilogLibrary library(layout);
-  auto flat = idb::verilog::compileFiles({file}, network.name(), {}, [&](std::string_view cell) { return library.lookup(cell); });
-  if (!flat)
-    throw std::invalid_argument("hierarchy Verilog: " + flat.diagnostics.front().text());
-  auto plan = idb::verilog_import::makeImportPlan(*flat.design, library);
-  if (!plan)
-    throw std::invalid_argument("hierarchy connectivity: " + plan.diagnostics.front().text());
-  flat.design.reset();
-  linkHierarchy(network, *plan.plan);
-}
 }  // namespace ista

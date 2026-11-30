@@ -20,13 +20,12 @@ usage() {
   configure standalone|tools
   build GROUP         配置并构建对应目标
   test GROUP          检查依赖、配置、构建、运行，输出日志和 JUnit
-  benchmark           分进程串行运行 iDB/EccDB/二进制性能测量
+  benchmark           分进程串行运行 EccDB 二进制性能测量
 
-GROUP：unit | io | binary | diff | irt | idrc | route-smoke | route | all
+GROUP：unit | io | binary | diff | irt | idrc | all
   diff：DEF corpus 语义固定点与 OpenDB normalization 差分
   irt：Wrap.* + SelfCheck.* + Writeback.*（已有失败也会如实报告）
-  route-smoke：ISPD18 sample；route：IspdUnder100k/*，逐 case 新进程
-  all：unit io binary diff irt idrc route-smoke，失败后继续其他组并汇总
+  all：unit io binary diff irt idrc，失败后继续其他组并汇总
 
 选项：
   --config FILE       Bash 配置文件（仅加载你信任的文件，建议放仓库外）
@@ -44,7 +43,6 @@ GROUP：unit | io | binary | diff | irt | idrc | route-smoke | route | all
   ./run_tests.sh doctor
   ./run_tests.sh test io
   ./run_tests.sh test irt --filter 'Wrap.*:SelfCheck.*'
-  ./run_tests.sh test route --filter 'IspdUnder100k/*/Ispd19Sample3'
   ./run_tests.sh benchmark --case ispd19_test8 --case ispd19_test10 --repeat 3
 EOF
 }
@@ -151,16 +149,6 @@ for tool in ['cmake','ninja','python3']:
     if not shutil.which(tool): errors.append('command: '+tool)
 repo=Path(e['ECCDB_SRC'])
 need(repo/'src/third_party/entt/entt/entt.hpp')
-if group in ['irt','idrc','route','all']:
-    for year,total_samples in [(18,3),(19,4)]:
-        root=Path(e[f'ECCDB_ISPD{year}_ROOT'])
-        for name in [f'ispd{year}_sample'+('' if i==1 else str(i)) for i in range(1,total_samples+1)]+[f'ispd{year}_test{i}' for i in range(1,11)]:
-            for ext in ['lef','def']:need(root/name/f'{name}.input.{ext}')
-if group in ['irt','all']:
-    need(e['ECCDB_IRT_WRAP_LEF']);need(e['ECCDB_IRT_WRAP_DEF'])
-if group=='route-smoke':
-    root=Path(e['ECCDB_ISPD18_ROOT'])/'ispd18_sample'
-    for ext in ['lef','def']:need(root/f'ispd18_sample.input.{ext}')
 if group=='benchmark':
     for name in sys.argv[2:]:
         for ext in ['lef','def']:need(Path(e['ECCDB_ISPD19_ROOT'])/name/f'{name}.input.{ext}')
@@ -174,10 +162,10 @@ case $command_name in
   sources) cat "$script_dir/Data_Sources.zh-CN.md"; exit;;
   doctor)
     group=${group:-all}
-    case $group in unit|io|binary|diff|irt|idrc|route-smoke|route|all|benchmark) :;; *) die "未知检查组：$group";; esac
+    case $group in unit|io|binary|diff|irt|idrc|all|benchmark) :;; *) die "未知检查组：$group";; esac
     print_env; check_data "$group"; exit;;
   configure) [[ $group == standalone || $group == tools ]] || die 'configure 需要 standalone 或 tools';;
-  build|test) case $group in unit|io|binary|diff|irt|idrc|route-smoke|route|all) :;; *) die '请指定有效 GROUP，见 --help';; esac;;
+  build|test) case $group in unit|io|binary|diff|irt|idrc|all) :;; *) die '请指定有效 GROUP，见 --help';; esac;;
   benchmark) [[ -z $group ]] || die 'benchmark 用 --case 指定用例';group=benchmark;;
   *) die "未知命令：$command_name";;
 esac
@@ -206,7 +194,7 @@ configure_build() {
   local opts=()
   if [[ $kind == standalone ]]; then
     build=$ECCDB_DIFF_BUILD;source=$ECCDB_SRC/src/database/eccdb
-    opts+=(-DECCDB_STANDALONE_LEF_DEF=ON -DECCDB_STANDALONE_LEGACY_IDB=ON)
+    opts+=(-DECCDB_STANDALONE_LEF_DEF=ON)
   else
     build=$ECCDB_TOOLS_BUILD;source=$ECCDB_SRC
     opts+=(-DECCDB_BUILD_BENCHMARKS=ON)
@@ -238,12 +226,9 @@ select_group() {
     diff) targets=("${diff_targets[@]}");;
     irt) kind=tools;targets=(irt_adapter_differential_test);selection='Wrap.*:SelfCheck.*:Writeback.*';;
     idrc) kind=tools;targets=(idrc_adapter_differential_test);selection='Wrap.*:Shapes.*:SelfCheck.*';;
-    route-smoke) kind=tools;targets=(irt_adapter_differential_test);selection='IspdUnder100k/*/Ispd18Sample';;
-    route) kind=tools;targets=(irt_adapter_differential_test);selection='IspdUnder100k/*';;
     benchmark)
       kind=tools
-      targets=(irt_input_benchmark eccdb_binary_archive_benchmark)
-      echo '[范围] legacy DB-only/trace benchmark 已退役；仅运行 iRT input 与 binary archive 基准。'
+      targets=(eccdb_binary_archive_benchmark)
       ;;
   esac
   [[ -z $filter ]] || selection=$filter
@@ -278,7 +263,7 @@ find_binary() {
 if [[ $command_name == configure ]]; then configure_build "$group"; exit; fi
 failures=0 executed=0
 run_test_group() {
-  local target binary listfile name index=0
+  local target binary listfile
   for target in "${targets[@]}"; do
     binary=$(find_binary "$target")
     listfile=$result_dir/$active_group-$target.list
@@ -296,31 +281,15 @@ for line in open(sys.argv[1]):
         if not any(part.startswith('DISABLED_') for part in name.replace('.','/').split('/')):print(name)
 PY
     [[ -s $listfile.names ]] || { echo "[未匹配] $target: $selection"; continue; }
-    if [[ $active_group == route || $active_group == route-smoke ]]; then
-      while IFS= read -r name; do
-        index=$((index+1));executed=$((executed+1))
-        if run_logged "$active_group-$index" "$binary" "--gtest_filter=$name" "--gtest_output=xml:$result_dir/$active_group-$index.xml"; then :; else failures=$((failures+1)); fi
-      done < "$listfile.names"
-    else
-      executed=$((executed+1))
-      if run_logged "$active_group-$target" "$binary" "--gtest_filter=$selection" "--gtest_output=xml:$result_dir/$active_group-$target.xml"; then :; else failures=$((failures+1)); fi
-    fi
+    executed=$((executed+1))
+    if run_logged "$active_group-$target" "$binary" "--gtest_filter=$selection" "--gtest_output=xml:$result_dir/$active_group-$target.xml"; then :; else failures=$((failures+1)); fi
   done
 }
 run_benchmark() {
-  local repeat name source target binary prefix
-  local sources=()
+  local repeat name binary prefix
   for ((repeat=1;repeat<=repeats;repeat++)); do
-    sources=(idb entt); ((repeat%2)) || sources=(entt idb)
     for name in "${cases[@]}"; do
       local lef=$ECCDB_ISPD19_ROOT/$name/$name.input.lef def=$ECCDB_ISPD19_ROOT/$name/$name.input.def
-      for target in irt_input_benchmark; do
-        binary=$(find_binary "$target")
-        for source in "${sources[@]}"; do
-          prefix=$name-r$repeat-$target-$source
-          if run_logged "$prefix" "$binary" --lef "$lef" --def "$def" --source "$source" --output "$result_dir/$prefix.jsonl"; then :; else failures=$((failures+1)); fi
-        done
-      done
       prefix=$name-r$repeat-binary-archive;binary=$(find_binary eccdb_binary_archive_benchmark)
       if run_logged "$prefix" "$binary" --lef "$lef" --def "$def" --archive-dir "$result_dir/$prefix-archives" --output "$result_dir/$prefix.jsonl"; then :; else failures=$((failures+1)); fi
     done
@@ -328,7 +297,7 @@ run_benchmark() {
 }
 groups=("$group")
 if [[ $group == all ]]; then
-  groups=(unit io binary diff irt idrc route-smoke)
+  groups=(unit io binary diff irt idrc)
 fi
 for active_group in "${groups[@]}"; do
   select_group "$active_group"

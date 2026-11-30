@@ -13,8 +13,6 @@ add_library(ilvs_interface
 target_link_libraries(ilvs_interface
     PRIVATE
     ilvs_source
-    geometry_builder
-    idm
 )
 
 target_include_directories(ilvs_interface

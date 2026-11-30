@@ -23,6 +23,8 @@
 
 #include "DataManager.hh"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -50,8 +52,6 @@
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
-#include "idm.h"
 #include "routing/ClockRouteSegmentRC.hh"
 
 namespace icts {
@@ -413,22 +413,12 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     return status;
   }
 
-  if (_design_source != nullptr) {
-    if (!_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
-      _state = CTSRunState::kFailed;
-      CTSLOG.warn(Loc::current(), "CTS design source is not ready.");
-      return failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready");
-    }
-    _wrapper.init(_design_source);
-  } else {
-    auto* idb_builder = dmInst->get_idb_builder();
-    if (idb_builder == nullptr) {
-      _state = CTSRunState::kFailed;
-      CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-      return failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable.");
-    }
-    _wrapper.init(idb_builder);
+  if (!_design_source || !_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
+    _state = CTSRunState::kFailed;
+    CTSLOG.warn(Loc::current(), "CTS design source is not ready.");
+    return failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready");
   }
+  _wrapper.init(_design_source);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
 
   auto status = readClockData();
@@ -444,7 +434,6 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     _timing_graph.reset();
     _timing_constraints = {};
     (*_design).reset();
-    _wrapper.clearCtsBindings();
     _state = CTSRunState::kFailed;
     return status;
   }
@@ -456,14 +445,7 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
 
 auto DataManager::readClockData() -> DataManagerStatus
 {
-  SdcClockData sdc_clock_data;
-  if (_design_source != nullptr) {
-    sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
-  } else if (!dmInst->get_config().get_sdc_path().empty()) {
-    // Populate the shared raw Liberty generation once; native STA reuses it.
-    static_cast<void>(_wrapper.queryLibertyRevision());
-    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir());
-  }
+  auto sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
   if (!sdc_clock_data.ok()) {
     auto status = failureStatus(DataManagerStatusCode::kExternalDataError, "sdc_constraints_rejected");
     status.diagnostics = std::move(sdc_clock_data.diagnostics);
@@ -499,19 +481,6 @@ auto DataManager::readClockData() -> DataManagerStatus
         .clock_data = &sdc_clock_data,
         .max_fanout = _config.get_max_fanout(),
     });
-    // A fanout scaffold is not a clock tree. Bypass every stage the trace crossed that
-    // placement does not pin, then trace again so the targets, the materialized clocks and
-    // the tree CTS builds all describe the netlist CTS owns.
-    if (trace.ok()) {
-      const auto dissolve = _wrapper.dissolveSynthesisClockBuffers(trace.output.clock_targets);
-      logClockTreeDissolve(dissolve);
-      if (dissolve.dissolved > 0U) {
-        trace = _wrapper.traceSdcClocks(SdcClockTraceInput{
-            .clock_data = &sdc_clock_data,
-            .max_fanout = _config.get_max_fanout(),
-        });
-      }
-    }
     // A stage whose select is not pinned can be driven by more than one declared clock.
     // Ownership stays with the primary clock, but the tree downstream of that stage must
     // satisfy the tightest clock that can reach it, so its budget is taken from the
@@ -633,7 +602,7 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       .max_sink_tran_ns = max_sink_tran_ns,
       .sdc_max_transition_ns = _config.has_sdc_max_transition() ? std::optional<double>{_config.get_sdc_max_transition_ns()} : std::nullopt,
       .max_fanout = static_cast<double>(_config.get_max_fanout()),
-      .worker_count = Wrapper::queryParallelWorkerCount(),
+      .worker_count = static_cast<std::size_t>(std::max(1, omp_get_max_threads())),
   });
   Monitor graph_monitor;
   // External sources resolve the model layer and optional physical anchor.
@@ -1127,7 +1096,6 @@ void DataManager::replaceCommittedDesign(std::unique_ptr<Design> design, ClockLa
 {
   releaseTimingContexts(_optimization_timing_contexts);
   releaseTimingContexts(_timing_contexts);
-  _wrapper.clearCtsBindings();
   _design = std::move(design);
   _clock_layout = std::move(clock_layout);
   _timing_contexts = std::move(contexts);

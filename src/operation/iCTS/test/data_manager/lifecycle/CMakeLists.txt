@@ -1,8 +1,3 @@
-icts_add_test_executable(
-  icts_test_data_manager_lifecycle
-  SOURCES
-    ${ICTS_TEST}/data_manager/lifecycle/CTSAPILifecycleTest.cc
-)
 
 add_executable(
   icts_test_data_manager_lifecycle_exit

@@ -7,7 +7,6 @@ target_link_libraries(ipw_interface
     PRIVATE
     ipw_source
     ipw_sdc_command
-    idm
     liberty
     spef
 )

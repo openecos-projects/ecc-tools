@@ -40,7 +40,6 @@
 #include "design/Clock.hh"
 #include "design/Inst.hh"
 #include "evaluation/Evaluation.hh"
-#include "feature_icts.h"
 #include "instantiation/Instantiation.hh"
 #include "optimization/Optimization.hh"
 #include "output/Output.hh"
@@ -51,18 +50,6 @@
 namespace icts {
 namespace {
 
-auto buildFeatureSummary(const QorSummary& qor_summary) -> ecc_feature::CTSSummary
-{
-  ecc_feature::CTSSummary summary{};
-  summary.buffer_num = qor_summary.final_clock_buffer_count;
-  summary.buffer_area = qor_summary.final_buffer_area_um2;
-  summary.clock_path_min_buffer = qor_summary.clock_path_min_buffer;
-  summary.clock_path_max_buffer = qor_summary.clock_path_max_buffer;
-  summary.max_level_of_clock_tree = qor_summary.max_clock_network_level;
-  summary.max_clock_wirelength = qor_summary.max_clock_net_wirelength_dbu;
-  summary.total_clock_wirelength = qor_summary.total_clock_network_wirelength_dbu;
-  return summary;
-}
 
 auto buildOkStatus(std::string message, std::vector<std::string> diagnostics = {}) -> CTSStatus
 {
@@ -250,11 +237,6 @@ auto CTSAPI::lastStatus() -> CTSStatus
   return getInst()._last_status;
 }
 
-auto CTSAPI::outputSummary() -> ecc_feature::CTSSummary
-{
-  const auto& api = getInst();
-  return api._initialized ? buildFeatureSummary(CTSDM.getEvaluationState().summary) : ecc_feature::CTSSummary{};
-}
 
 auto CTSAPI::outputClockTiming() -> std::vector<CTSTimingClock>
 {

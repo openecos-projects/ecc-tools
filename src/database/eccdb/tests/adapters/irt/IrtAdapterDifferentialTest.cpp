@@ -42,7 +42,6 @@
 #include "../../../service/context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "def/DefDesignExporter.h"
-#include "idm.h"
 #include "def/DefDesignImporter.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
@@ -438,32 +437,12 @@ std::pair<std::filesystem::path, std::filesystem::path> ispd19LefDef(const std::
   return {lef, def};
 }
 
-void loadIntoIdb(const std::filesystem::path& lef, const std::filesystem::path& def)
-{
-  dmInst->reset();
-  if (!dmInst->readLef(std::vector<std::string>{lef.string()}, true)) {
-    throw std::runtime_error("readLef failed: " + lef.string());
-  }
-  if (!dmInst->readDef(def.string())) {
-    throw std::runtime_error("readDef failed: " + def.string());
-  }
-  auto& nets = dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list();
-  std::sort(nets.begin(), nets.end(), [](idb::IdbNet* lhs, idb::IdbNet* rhs) {
-    if (lhs->get_net_name() != rhs->get_net_name()) {
-      return lhs->get_net_name() < rhs->get_net_name();
-    }
-    return lhs->get_id() < rhs->get_id();
-  });
-}
-
 class EccdbDesignFixture
 {
  public:
   EccdbDesignFixture(const std::filesystem::path& lef, const std::filesystem::path& def)
       : library(technology.techRegistry()), design(technology.techRegistry(), library.libraryRegistry())
   {
-    static_cast<void>(LefDefParser::lefrClear());
-    static_cast<void>(LefDefParser::defrClear());
     eccdb::LefTechImporter(technology).import(lef);
     eccdb::LefLibraryImporter(technology, library).import(lef);
     eccdb::DefDesignImporter(design).import(def);
@@ -601,11 +580,6 @@ std::vector<ids::Shape> nativeDrcResultShapes(eccdb::DesignStore& design, eccdb:
   return shapes;
 }
 
-std::vector<ids::Shape> legacyDrcResultShapes()
-{
-  return eccdb::test::legacyIdrcResultShapes(DRCI);
-}
-
 std::vector<eccdb::test::structured::CanonicalNet> canonicalSpecialNets(const eccdb::DesignStore& design)
 {
   std::vector<eccdb::test::structured::CanonicalNet> result;
@@ -614,48 +588,6 @@ std::vector<eccdb::test::structured::CanonicalNet> canonicalSpecialNets(const ec
   }
   std::sort(result.begin(), result.end(), [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; });
   return result;
-}
-
-Database wrapCurrentSource()
-{
-  DataManager::initInst();
-  RTI.wrapDatabase();
-  Database database = std::move(RTDM.getDatabase());
-  DataManager::destroyInst();
-  return database;
-}
-
-void expectWrappedEqual(Database& left, Database& right)
-{
-  const std::string mismatch = eccdb::test::compareIrtWrappedDatabase(left, right);
-  ASSERT_TRUE(mismatch.empty()) << mismatch;
-}
-
-std::pair<Database, Database> wrapIdbAndEccdb(const std::filesystem::path& lef, const std::filesystem::path& def)
-{
-  eccdb::TechStore tech;
-  std::unique_ptr<eccdb::LibraryStore> library;
-  std::unique_ptr<eccdb::DesignStore> design;
-
-  // SI2 LEF/DEF parsers are process-global. Clear leftover callback and
-  // parser state before starting the EccDB import sequence.
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
-  eccdb::LefTechImporter(tech).import(lef);
-  library = std::make_unique<eccdb::LibraryStore>(tech.techRegistry());
-  eccdb::LefLibraryImporter(tech, *library).import(lef);
-  design = std::make_unique<eccdb::DesignStore>(tech.techRegistry(), library->libraryRegistry());
-  eccdb::DefDesignImporter(*design).import(def);
-  loadIntoIdb(lef, def);
-
-  Logger::initInst();
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  Database idb_database = wrapCurrentSource();
-  eccdb::adapters::bindRtSource(RTI, design.get(), &tech, library.get());
-  Database eccdb_database = wrapCurrentSource();
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  dmInst->reset();
-  return {std::move(idb_database), std::move(eccdb_database)};
 }
 
 using RoutedSegmentKey = std::tuple<std::string, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t>;
@@ -758,31 +690,10 @@ RoutedSnapshot captureRoutedSnapshot()
   return snapshot;
 }
 
-RoutedSnapshot runIdbRoutingOnce(const std::filesystem::path& lef, const std::filesystem::path& def,
-                                 const std::filesystem::path& temp_directory)
-{
-  loadIntoIdb(lef, def);
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  std::map<std::string, std::any> config{{"-temp_directory_path", temp_directory.string()},
-                                         {"-thread_number", routingThreadNumber()},
-                                         {"-output_inter_result", 0},
-                                         {"-enable_notification", 0},
-                                         {"-enable_timing", 0}};
-  RTI.initRT(config);
-  RTI.runRT();
-  RoutedSnapshot snapshot = captureRoutedSnapshot();
-  RTI.destroyRT();
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  dmInst->reset();
-  return snapshot;
-}
-
 RoutedSnapshot runEccdbRoutingOnce(const std::filesystem::path& lef, const std::filesystem::path& def,
                                   const std::filesystem::path& temp_directory)
 {
   eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
   eccdb::LefTechImporter(tech).import(lef);
   auto library = std::make_unique<eccdb::LibraryStore>(tech.techRegistry());
   eccdb::LefLibraryImporter(tech, *library).import(lef);
@@ -800,7 +711,6 @@ RoutedSnapshot runEccdbRoutingOnce(const std::filesystem::path& lef, const std::
   RoutedSnapshot snapshot = captureRoutedSnapshot();
   RTI.destroyRT();
   eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  dmInst->reset();
   return snapshot;
 }
 
@@ -820,24 +730,6 @@ void expectRoutedSnapshotsEqual(const RoutedSnapshot& expected, const RoutedSnap
   EXPECT_EQ(expected.among_net_violation_count, actual.among_net_violation_count);
 }
 
-RoutedSnapshot runIdbRoutingAndWriteDef(const std::filesystem::path& lef, const std::filesystem::path& def,
-                                        const std::filesystem::path& temp_directory, const std::filesystem::path& output_def)
-{
-  loadIntoIdb(lef, def);
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  RTI.initRT(buildOnlyConfig(temp_directory));
-  RTI.runRT();
-  RoutedSnapshot snapshot = captureRoutedSnapshot();
-  RTI.destroyRT();
-  static_cast<void>(dmInst->saveDef(output_def.string()));
-  if (!std::filesystem::is_regular_file(output_def) || std::filesystem::file_size(output_def) == 0u) {
-    throw std::runtime_error("iDB did not write routed DEF: " + output_def.string());
-  }
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  dmInst->reset();
-  return snapshot;
-}
-
 RoutedSnapshot runEccdbRoutingAndWriteback(EccdbDesignFixture& fixture, const std::filesystem::path& temp_directory)
 {
   eccdb::adapters::bindRtSource(RTI, &fixture.design, &fixture.technology, &fixture.library);
@@ -846,7 +738,6 @@ RoutedSnapshot runEccdbRoutingAndWriteback(EccdbDesignFixture& fixture, const st
   RoutedSnapshot snapshot = captureRoutedSnapshot();
   RTI.destroyRT();
   eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  dmInst->reset();
   return snapshot;
 }
 
@@ -1004,25 +895,10 @@ std::map<std::string, std::any> buildOnlyConfig(const std::filesystem::path& tem
           {"-enable_timing", 0}};
 }
 
-BuiltOrderSnapshot runIdbBuildOnce(const std::filesystem::path& lef, const std::filesystem::path& def,
-                                   const std::filesystem::path& temp_directory)
-{
-  loadIntoIdb(lef, def);
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  RTI.initRT(buildOnlyConfig(temp_directory));
-  BuiltOrderSnapshot snapshot = captureBuiltOrder();
-  RTI.abortRT();
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  dmInst->reset();
-  return snapshot;
-}
-
 BuiltOrderSnapshot runEccdbBuildOnce(const std::filesystem::path& lef, const std::filesystem::path& def,
                                     const std::filesystem::path& temp_directory)
 {
   eccdb::TechStore tech;
-  static_cast<void>(LefDefParser::lefrClear());
-  static_cast<void>(LefDefParser::defrClear());
   eccdb::LefTechImporter(tech).import(lef);
   auto library = std::make_unique<eccdb::LibraryStore>(tech.techRegistry());
   eccdb::LefLibraryImporter(tech, *library).import(lef);
@@ -1034,7 +910,6 @@ BuiltOrderSnapshot runEccdbBuildOnce(const std::filesystem::path& lef, const std
   BuiltOrderSnapshot snapshot = captureBuiltOrder();
   RTI.abortRT();
   eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  dmInst->reset();
   return snapshot;
 }
 
@@ -1148,203 +1023,7 @@ RoutedSnapshot readRoutedSnapshot(const std::filesystem::path& path)
   return snapshot;
 }
 
-template <typename Worker>
-pid_t launchRoutingWorker(const std::filesystem::path& log_path, Worker&& worker)
-{
-  const pid_t pid = fork();
-  if (pid < 0) {
-    throw std::runtime_error("failed to fork routing worker");
-  }
-  if (pid != 0) {
-    return pid;
-  }
-
-  const int log_fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (log_fd < 0 || dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0) {
-    _exit(125);
-  }
-  close(log_fd);
-  try {
-    worker();
-    std::cout.flush();
-    std::cerr.flush();
-    _exit(0);
-  } catch (const std::exception& error) {
-    dprintf(STDERR_FILENO, "routing worker failed: %s\n", error.what());
-  } catch (...) {
-    dprintf(STDERR_FILENO, "routing worker failed with an unknown exception\n");
-  }
-  _exit(1);
-}
-
-int waitRoutingWorker(pid_t pid)
-{
-  int status = 0;
-  pid_t waited = -1;
-  do {
-    waited = waitpid(pid, &status, 0);
-  } while (waited < 0 && errno == EINTR);
-  if (waited != pid) {
-    throw std::runtime_error("failed to wait for routing worker");
-  }
-  return status;
-}
-
-bool workerSucceeded(int status)
-{
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
-std::pair<std::filesystem::path, std::filesystem::path> routedCaseLefDef(const IspdRoutedWritebackCase& test_case,
-                                                                        const std::filesystem::path& root)
-{
-  if (test_case.corpus == IspdCorpus::k2018) {
-    return ispd18LefDef(root, Ispd18Case{test_case.design_name});
-  }
-  return ispd19LefDef(root, test_case.design_name);
-}
-
 }  // namespace
-
-void compareIdbAndEccdb(const Ispd18Case& test_case, const std::filesystem::path& root, const char* skip_message)
-{
-  if (root.empty()) {
-    GTEST_SKIP() << skip_message;
-  }
-
-  TemporaryWorkspace workspace;
-  const auto [lef, original_def] = ispd18LefDef(root, test_case);
-  const auto shifted_def = workspace.path(test_case.name + ".shifted.def");
-  writeOriginShiftedDef(original_def, shifted_def);
-
-  auto [idb_database, eccdb_database] = wrapIdbAndEccdb(lef, shifted_def);
-  expectWrappedEqual(idb_database, eccdb_database);
-}
-
-class IspdRoutedWritebackDifferentialTest : public testing::TestWithParam<IspdRoutedWritebackCase>
-{
-};
-
-TEST_P(IspdRoutedWritebackDifferentialTest, NativeEccdbMatchesLegacyIdbAfterRouting)
-{
-  const auto& test_case = GetParam();
-  const auto root = test_case.corpus == IspdCorpus::k2018 ? ispd18Source() : ispd19Source();
-  if (root.empty()) {
-    GTEST_SKIP() << "set " << (test_case.corpus == IspdCorpus::k2018 ? "ECCDB_ISPD18_ROOT" : "ECCDB_ISPD19_ROOT")
-                 << " to the extracted ISPD corpus";
-  }
-
-  TemporaryWorkspace workspace;
-  const auto [original_lef, original_def] = routedCaseLefDef(test_case, root);
-  const auto compatible_lef = workspace.path(test_case.parameter_name + "-uniform-pitch.lef");
-  const auto input_def = workspace.path(test_case.parameter_name + "-origin-zero.def");
-  const auto idb_output_def = workspace.path(test_case.parameter_name + "-idb-routed.def");
-  const auto eccdb_output_def = workspace.path(test_case.parameter_name + "-eccdb-routed.def");
-  const auto idb_snapshot_path = workspace.path(test_case.parameter_name + "-idb.snapshot");
-  const auto eccdb_snapshot_path = workspace.path(test_case.parameter_name + "-eccdb.snapshot");
-  const auto idb_log = workspace.path(test_case.parameter_name + "-idb.log");
-  const auto eccdb_log = workspace.path(test_case.parameter_name + "-eccdb.log");
-  writeUniformRoutingGridLef(original_lef, compatible_lef, "0.100000", "0.050000");
-  writeOriginShiftedDef(original_def, input_def);
-
-  const pid_t idb_pid = launchRoutingWorker(idb_log, [&] {
-    const auto snapshot = runIdbRoutingAndWriteDef(compatible_lef, input_def, workspace.path("idb-run"), idb_output_def);
-    writeRoutedSnapshot(idb_snapshot_path, snapshot);
-  });
-  const pid_t eccdb_pid = launchRoutingWorker(eccdb_log, [&] {
-    EccdbDesignFixture fixture(compatible_lef, input_def);
-    const auto snapshot = runEccdbRoutingAndWriteback(fixture, workspace.path("eccdb-run"));
-    eccdb::DefDesignExporter(fixture.design).write(eccdb_output_def);
-    writeRoutedSnapshot(eccdb_snapshot_path, snapshot);
-  });
-
-  const int idb_status = waitRoutingWorker(idb_pid);
-  const int eccdb_status = waitRoutingWorker(eccdb_pid);
-  ASSERT_TRUE(workerSucceeded(idb_status)) << "iDB routing worker failed; inspect " << idb_log;
-  ASSERT_TRUE(workerSucceeded(eccdb_status)) << "EccDB routing worker failed; inspect " << eccdb_log;
-
-  const auto idb_snapshot = readRoutedSnapshot(idb_snapshot_path);
-  const auto eccdb_snapshot = readRoutedSnapshot(eccdb_snapshot_path);
-  SCOPED_TRACE(test_case.parameter_name);
-  expectRoutedSnapshotsEqual(idb_snapshot, eccdb_snapshot);
-
-  EccdbDesignFixture input(compatible_lef, input_def);
-  EccdbDesignFixture actual(compatible_lef, eccdb_output_def);
-  ASSERT_EQ(actual.design.netlistStorage().instanceCount(), test_case.component_count);
-  ASSERT_LE(actual.design.netlistStorage().instanceCount(), test_case.component_limit);
-  EXPECT_EQ(canonicalSpecialNets(actual.design), canonicalSpecialNets(input.design));
-  EXPECT_GT(actual.design.routingStorage().wireCount(), 0u);
-
-  EccdbDesignFixture expected(compatible_lef, idb_output_def);
-  // iRT does not modify design VIA definitions. The legacy iDB DEF writer does
-  // not preserve their ordering and all generated-VIA metadata, so compare the
-  // routed NET references here and leave full VIA round-trip coverage to EccDB.
-  expectWritebackSemanticsEqual(expected.design, actual.design, false);
-
-  const auto idb_shapes = canonicalDrcShapes(nativeDrcResultShapes(expected.design, expected.technology, expected.library),
-                                             eccdbNetNames(expected.design));
-  const auto eccdb_shapes = canonicalDrcShapes(nativeDrcResultShapes(actual.design, actual.technology, actual.library),
-                                               eccdbNetNames(actual.design));
-  EXPECT_EQ(eccdb_shapes, idb_shapes);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    IspdUnder100k, IspdRoutedWritebackDifferentialTest,
-    testing::Values(IspdRoutedWritebackCase{"Ispd18Sample", "ispd18_sample", IspdCorpus::k2018, 22},
-                    IspdRoutedWritebackCase{"Ispd18Sample2", "ispd18_sample2", IspdCorpus::k2018, 23},
-                    IspdRoutedWritebackCase{"Ispd18Sample3", "ispd18_sample3", IspdCorpus::k2018, 6},
-                    IspdRoutedWritebackCase{"Ispd18Test1", "ispd18_test1", IspdCorpus::k2018, 8879},
-                    IspdRoutedWritebackCase{"Ispd18Test2", "ispd18_test2", IspdCorpus::k2018, 35913},
-                    IspdRoutedWritebackCase{"Ispd18Test3", "ispd18_test3", IspdCorpus::k2018, 35977},
-                    IspdRoutedWritebackCase{"Ispd18Test4", "ispd18_test4", IspdCorpus::k2018, 72094},
-                    IspdRoutedWritebackCase{"Ispd18Test5", "ispd18_test5", IspdCorpus::k2018, 71954},
-                    IspdRoutedWritebackCase{"Ispd19Sample", "ispd19_sample", IspdCorpus::k2019, 22},
-                    IspdRoutedWritebackCase{"Ispd19Sample2", "ispd19_sample2", IspdCorpus::k2019, 23},
-                    IspdRoutedWritebackCase{"Ispd19Sample3", "ispd19_sample3", IspdCorpus::k2019, 6},
-                    IspdRoutedWritebackCase{"Ispd19Sample4", "ispd19_sample4", IspdCorpus::k2019, 67},
-                    IspdRoutedWritebackCase{"Ispd19Test1", "ispd19_test1", IspdCorpus::k2019, 8879},
-                    IspdRoutedWritebackCase{"Ispd19Test2", "ispd19_test2", IspdCorpus::k2019, 72094},
-                    IspdRoutedWritebackCase{"Ispd19Test3", "ispd19_test3", IspdCorpus::k2019, 8283},
-                    IspdRoutedWritebackCase{"Ispd19Test5", "ispd19_test5", IspdCorpus::k2019, 28920}),
-    [](const testing::TestParamInfo<IspdRoutedWritebackCase>& info) { return info.param.parameter_name; });
-
-INSTANTIATE_TEST_SUITE_P(
-    IspdAround100k, IspdRoutedWritebackDifferentialTest,
-    testing::Values(IspdRoutedWritebackCase{"Ispd18Test6", "ispd18_test6", IspdCorpus::k2018, 107919, 120000}),
-    [](const testing::TestParamInfo<IspdRoutedWritebackCase>& info) { return info.param.parameter_name; });
-
-TEST(SelfCheck, TwoIdbWrapsMatch)
-{
-  const std::filesystem::path root = ispd18Source();
-  if (root.empty()) {
-    GTEST_SKIP() << "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus";
-  }
-
-  TemporaryWorkspace workspace;
-  const Ispd18Case test_case{"ispd18_sample"};
-  const auto [lef, original_def] = ispd18LefDef(root, test_case);
-  const auto shifted_def = workspace.path(test_case.name + ".shifted.def");
-  writeOriginShiftedDef(original_def, shifted_def);
-  loadIntoIdb(lef, shifted_def);
-
-  Logger::initInst();
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  Database left = wrapCurrentSource();
-  Database right = wrapCurrentSource();
-  expectWrappedEqual(left, right);
-  dmInst->reset();
-
-  ASSERT_FALSE(right.get_net_list().empty());
-  auto& net = right.get_net_list().front();
-  // A derived cache difference is not an imported geometry difference.
-  net.get_bounding_box().set_real_rect(PlanarRect(-10, -20, 30, 40));
-  EXPECT_TRUE(eccdb::test::compareIrtWrappedDatabase(left, right).empty());
-  ASSERT_FALSE(net.get_pin_list().empty());
-  auto& shapes = net.get_pin_list().front().get_routing_shape_list();
-  ASSERT_FALSE(shapes.empty());
-  shapes.front().set_real_ll_x(shapes.front().get_real_ll_x() + 1);
-  EXPECT_NE(eccdb::test::compareIrtWrappedDatabase(left, right).find("routing_shapes"), std::string::npos);
-}
 
 TEST(SelfCheck, RoutedBoundingBoxesSurviveSnapshotAndDetectDifferences)
 {
@@ -1413,76 +1092,6 @@ TEST(EarlyRouteCongestion, ExportsNativeGridWithoutCsv)
   for (const auto& entry : std::filesystem::recursive_directory_iterator(output)) {
     EXPECT_NE(entry.path().extension(), ".csv");
   }
-}
-
-TEST(Writeback, NativeEccdbMatchesLegacyIdbDefAndRoundTrips)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("writeback.lef");
-  const auto input_def = workspace.path("writeback.def");
-  const auto idb_output_def = workspace.path("idb-output.def");
-  const auto eccdb_output_def = workspace.path("eccdb-output.def");
-  writeText(lef, kGeneratedViaLef);
-  writeText(input_def, kWritebackDef);
-
-  loadIntoIdb(lef, input_def);
-  runInjectedWriteback(workspace.path("idb-run"));
-  static_cast<void>(dmInst->saveDef(idb_output_def.string()));
-  ASSERT_TRUE(std::filesystem::is_regular_file(idb_output_def));
-  ASSERT_GT(std::filesystem::file_size(idb_output_def), 0u);
-  dmInst->reset();
-
-  EccdbDesignFixture actual(lef, input_def);
-  const auto special_id = actual.design.netlistStorage().findSpecialNet("VDD");
-  ASSERT_TRUE(special_id);
-  const auto special_before = eccdb::test::structured::canonicalNet(actual.design, special_id);
-  runInjectedWriteback(workspace.path("eccdb-run"), &actual.design, &actual.technology, &actual.library);
-
-  EccdbDesignFixture expected(lef, idb_output_def);
-  expectWritebackSemanticsEqual(expected.design, actual.design);
-  EXPECT_EQ(special_before, eccdb::test::structured::canonicalNet(actual.design, special_id));
-
-  eccdb::DefDesignExporter(actual.design).write(eccdb_output_def);
-  eccdb::DesignStore roundtripped(actual.technology.techRegistry(), actual.library.libraryRegistry());
-  eccdb::DefDesignImporter(roundtripped).import(eccdb_output_def);
-  expectWritebackSemanticsEqual(actual.design, roundtripped);
-
-  const auto first_export = eccdb::DefDesignExporter(actual.design).exportText();
-  const auto first_wire_count = actual.design.routingStorage().wireCount();
-  const auto first_track_count = actual.design.floorplanStorage().trackGridCount();
-  const auto first_gcell_count = actual.design.floorplanStorage().gcellGridCount();
-  const auto first_statistics = actual.design.routingStorage().routingStatistics();
-  runInjectedWriteback(workspace.path("eccdb-repeat-run"), &actual.design, &actual.technology, &actual.library);
-  const auto second_statistics = actual.design.routingStorage().routingStatistics();
-  EXPECT_EQ(actual.design.routingStorage().wireCount(), first_wire_count);
-  EXPECT_EQ(actual.design.floorplanStorage().trackGridCount(), first_track_count);
-  EXPECT_EQ(actual.design.floorplanStorage().gcellGridCount(), first_gcell_count);
-  EXPECT_EQ(eccdb::DefDesignExporter(actual.design).exportText(), first_export);
-  EXPECT_EQ(special_before, eccdb::test::structured::canonicalNet(actual.design, special_id));
-  expectWritebackSemanticsEqual(expected.design, actual.design);
-  std::cout << "[EccDB writeback routing] paths=" << first_statistics.paths.count << "->" << second_statistics.paths.count
-            << " points=" << first_statistics.points.count << "->" << second_statistics.points.count << " vias="
-            << first_statistics.vias.count << "->" << second_statistics.vias.count
-            << " rectangles=" << first_statistics.rectangles.count << "->" << second_statistics.rectangles.count << '\n';
-
-  loadIntoIdb(lef, idb_output_def);
-  eccdb::adapters::bindDrcSource(DRCI, nullptr, nullptr, nullptr);
-  const auto idb_names = [&]() {
-    std::vector<std::string> names;
-    auto* idb_design = dmInst->get_idb_def_service()->get_design();
-    for (auto* net : idb_design->get_net_list()->get_net_list()) {
-      names.push_back(net->get_net_name());
-    }
-    for (auto* net : idb_design->get_special_net_list()->get_net_list()) {
-      names.push_back(net->get_net_name());
-    }
-    return names;
-  }();
-  const auto idb_shapes = canonicalDrcShapes(legacyDrcResultShapes(), idb_names);
-  const auto eccdb_shapes = canonicalDrcShapes(nativeDrcResultShapes(actual.design, actual.technology, actual.library),
-                                               eccdbNetNames(actual.design));
-  dmInst->reset();
-  EXPECT_EQ(eccdb_shapes, idb_shapes);
 }
 
 TEST(Writeback, NativeEccdbResolvesRepeatedOutputViasAsDesignVias)
@@ -1584,90 +1193,6 @@ TEST(Writeback, NativeEccdbAbortDoesNotPublishPartialResultsAndCanRestart)
   EXPECT_GT(context.revision(), before_revision);
 }
 
-TEST(SourceLifecycle, DetachReturnsToLegacyIdbInput)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("detach-source.lef");
-  const auto native_def = workspace.path("detach-native.def");
-  const auto legacy_def = workspace.path("detach-legacy.def");
-  writeText(lef, kGeneratedViaLef);
-  writeText(native_def, kWritebackDef);
-  writeText(legacy_def, kGeneratedViaDef);
-
-  EccdbDesignFixture native_fixture(lef, native_def);
-  loadIntoIdb(lef, legacy_def);
-
-  Logger::initInst();
-  eccdb::adapters::bindRtSource(RTI, &native_fixture.design, &native_fixture.technology, &native_fixture.library);
-  EXPECT_THROW(eccdb::adapters::bindRtSource(RTI, &native_fixture.design, nullptr, &native_fixture.library), std::invalid_argument);
-  Database native_database = wrapCurrentSource();
-  RTI.initRT(buildOnlyConfig(workspace.path("native-idrc")));
-  RTI.initIDRC();
-  const auto native_drc_shapes = nativeDrcResultShapes(native_fixture.design, native_fixture.technology, native_fixture.library);
-  RTI.destroyIDRC();
-  RTI.abortRT();
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-  Logger::initInst();
-  Database legacy_database = wrapCurrentSource();
-  RTI.initRT(buildOnlyConfig(workspace.path("legacy-idrc")));
-  RTI.initIDRC();
-  const auto legacy_drc_shapes = legacyDrcResultShapes();
-  RTI.destroyIDRC();
-  RTI.abortRT();
-  dmInst->reset();
-
-  ASSERT_EQ(native_database.get_design_name(), "irt_writeback");
-  ASSERT_EQ(legacy_database.get_design_name(), "generated_via_wrap");
-  EXPECT_EQ(native_database.get_net_list().size(), 2u);
-  EXPECT_TRUE(legacy_database.get_net_list().empty());
-  const auto cut_count = [](const auto& shapes) {
-    return std::count_if(shapes.begin(), shapes.end(), [](const auto& shape) { return !shape.is_routing; });
-  };
-  // The native fixture has two signal segments and a one-cut PG via. The
-  // legacy fixture contains only a generated PG via with ROWCOL 2 3. Their
-  // distinct geometry verifies that detaching RT also switches iDRC's source.
-  EXPECT_EQ(native_drc_shapes.size(), 5u);
-  EXPECT_EQ(cut_count(native_drc_shapes), 1);
-  EXPECT_EQ(legacy_drc_shapes.size(), 8u);
-  EXPECT_EQ(cut_count(legacy_drc_shapes), 6);
-}
-
-TEST(Diagnostic, Ispd19Test2BuildOrder)
-{
-  const auto root = ispd19Source();
-  if (root.empty()) {
-    GTEST_SKIP() << "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus";
-  }
-
-  TemporaryWorkspace workspace;
-  const auto [original_lef, def] = ispd19LefDef(root, "ispd19_test2");
-  const auto compatible_lef = workspace.path("test2-uniform-pitch.lef");
-  writeUniformRoutingGridLef(original_lef, compatible_lef, "0.100000", "0.050000");
-
-  const auto idb = runIdbBuildOnce(compatible_lef, def, workspace.path("idb-build"));
-  const auto eccdb = runEccdbBuildOnce(compatible_lef, def, workspace.path("eccdb-build"));
-  ASSERT_FALSE(idb.nets.empty());
-  expectBuiltOrderEquivalent(idb, eccdb);
-}
-
-TEST(RunSnapshot, Ispd18Sample3IdbOnce)
-{
-  const auto root = ispd18Source();
-  if (root.empty()) {
-    GTEST_SKIP() << "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus";
-  }
-  TemporaryWorkspace workspace;
-  const auto [original_lef, def] = ispd18LefDef(root, {"ispd18_sample3"});
-  const auto compatible_lef = workspace.path("sample3-uniform-pitch.lef");
-  writeUniformRoutingGridLef(original_lef, compatible_lef, "0.100000", "0.050000");
-  const auto snapshot = runIdbRoutingOnce(compatible_lef, def, workspace.path("run"));
-  const auto output = envPath("ECCDB_RT_SNAPSHOT_OUT");
-  if (output.empty()) {
-    GTEST_FAIL() << "set ECCDB_RT_SNAPSHOT_OUT to the snapshot output path";
-  }
-  writeRoutedSnapshot(output, snapshot);
-}
-
 TEST(RunSnapshot, Ispd18Sample3EccdbOnce)
 {
   const auto root = ispd18Source();
@@ -1679,42 +1204,6 @@ TEST(RunSnapshot, Ispd18Sample3EccdbOnce)
   const auto compatible_lef = workspace.path("sample3-uniform-pitch.lef");
   writeUniformRoutingGridLef(original_lef, compatible_lef, "0.100000", "0.050000");
   const auto snapshot = runEccdbRoutingOnce(compatible_lef, def, workspace.path("run"));
-  const auto output = envPath("ECCDB_RT_SNAPSHOT_OUT");
-  if (output.empty()) {
-    GTEST_FAIL() << "set ECCDB_RT_SNAPSHOT_OUT to the snapshot output path";
-  }
-  writeRoutedSnapshot(output, snapshot);
-}
-
-TEST(RunSnapshot, Ispd19Test9IdbOnce)
-{
-  const auto root = ispd19Source();
-  if (root.empty()) {
-    GTEST_SKIP() << "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus";
-  }
-  TemporaryWorkspace workspace;
-  const auto [original_lef, def] = ispd18LefDef(root, {"ispd19_test9"});
-  const auto compatible_lef = workspace.path("test9-uniform-pitch.lef");
-  writeUniformRoutingGridLef(original_lef, compatible_lef, "0.100000", "0.050000");
-  const auto snapshot = runIdbRoutingOnce(compatible_lef, def, workspace.path("run"));
-  const auto output = envPath("ECCDB_RT_SNAPSHOT_OUT");
-  if (output.empty()) {
-    GTEST_FAIL() << "set ECCDB_RT_SNAPSHOT_OUT to the snapshot output path";
-  }
-  writeRoutedSnapshot(output, snapshot);
-}
-
-TEST(RunSnapshot, Ispd19Test2IdbOnce)
-{
-  const auto root = ispd19Source();
-  if (root.empty()) {
-    GTEST_SKIP() << "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus";
-  }
-  TemporaryWorkspace workspace;
-  const auto [original_lef, def] = ispd19LefDef(root, "ispd19_test2");
-  const auto compatible_lef = workspace.path("test2-uniform-pitch.lef");
-  writeUniformRoutingGridLef(original_lef, compatible_lef, "0.100000", "0.050000");
-  const auto snapshot = runIdbRoutingOnce(compatible_lef, def, workspace.path("run"));
   const auto output = envPath("ECCDB_RT_SNAPSHOT_OUT");
   if (output.empty()) {
     GTEST_FAIL() << "set ECCDB_RT_SNAPSHOT_OUT to the snapshot output path";
@@ -1738,22 +1227,6 @@ TEST(RunSnapshot, Ispd19Test2EccdbOnce)
     GTEST_FAIL() << "set ECCDB_RT_SNAPSHOT_OUT to the snapshot output path";
   }
   writeRoutedSnapshot(output, snapshot);
-}
-
-TEST(Wrap, GeneratedDefViaMaterializesAtSpecialNetPoint)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("generated-via.lef");
-  const auto def = workspace.path("generated-via.def");
-  writeText(lef, kGeneratedViaLef);
-  writeText(def, kGeneratedViaDef);
-
-  auto [idb_database, eccdb_database] = wrapIdbAndEccdb(lef, def);
-  EXPECT_EQ(idb_database.get_routing_obstacle_list().size(), 2u);
-  EXPECT_EQ(eccdb_database.get_routing_obstacle_list().size(), 2u);
-  EXPECT_EQ(idb_database.get_cut_obstacle_list().size(), 6u);
-  EXPECT_EQ(eccdb_database.get_cut_obstacle_list().size(), 6u);
-  expectWrappedEqual(idb_database, eccdb_database);
 }
 
 TEST(ViaMasterOrdering, ComparatorKeepsNameOnlyTiesEquivalent)
@@ -1855,65 +1328,12 @@ TEST(Wrap, NativeEccdbSortsDefaultViaMaterializationWithoutChangingGeometry)
     EccdbDesignFixture fixture(lef, def);
     Logger::initInst();
     eccdb::adapters::bindRtSource(RTI, &fixture.design, &fixture.technology, &fixture.library);
-    Database native_database = wrapCurrentSource();
+    DataManager::initInst();
+    RTI.wrapDatabase();
+    EXPECT_EQ(first_layer_names(RTDM.getDatabase()), expected_native_order);
+    DataManager::destroyInst();
     eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
-
-    loadIntoIdb(lef, def);
-    Database legacy_database = wrapCurrentSource();
-    dmInst->reset();
-
-    EXPECT_EQ(first_layer_names(native_database), expected_native_order);
-    EXPECT_EQ(first_layer_names(legacy_database),
-              (std::vector<std::string>{"VIA12", std::string{source_orders[index][0]}, std::string{source_orders[index][1]}}));
-    EXPECT_EQ(first_layer_geometries(native_database), first_layer_geometries(legacy_database));
   }
-}
-
-TEST(Wrap, GeneratedDefViaAppliesOriginAndOffset)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("generated-via-origin-offset.lef");
-  const auto def = workspace.path("generated-via-origin-offset.def");
-  writeText(lef, kGeneratedViaLef);
-  auto def_text = std::string{kGeneratedViaDef};
-  const auto row_col = def_text.find("  + ROWCOL 2 3\n");
-  ASSERT_NE(row_col, std::string::npos);
-  def_text.insert(row_col + std::string_view{"  + ROWCOL 2 3\n"}.size(), "  + ORIGIN 10 -20\n  + OFFSET 3 4 -5 -6\n");
-  writeText(def, def_text);
-
-  auto [idb_database, eccdb_database] = wrapIdbAndEccdb(lef, def);
-  const auto has_routing_rect = [](Database& database, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y) {
-    return std::any_of(database.get_routing_obstacle_list().begin(), database.get_routing_obstacle_list().end(),
-                       [=](const auto& obstacle) {
-                         return obstacle.get_real_ll_x() == ll_x && obstacle.get_real_ll_y() == ll_y
-                                && obstacle.get_real_ur_x() == ur_x && obstacle.get_real_ur_y() == ur_y;
-                       });
-  };
-
-  // The generated cut array receives ORIGIN.  OFFSET is applied independently
-  // to only the bottom and top routing metal enclosures.
-  EXPECT_TRUE(has_routing_rect(idb_database, 813, 809, 1213, 1159));
-  EXPECT_TRUE(has_routing_rect(idb_database, 785, 779, 1225, 1169));
-  EXPECT_TRUE(has_routing_rect(eccdb_database, 813, 809, 1213, 1159));
-  EXPECT_TRUE(has_routing_rect(eccdb_database, 785, 779, 1225, 1169));
-  expectWrappedEqual(idb_database, eccdb_database);
-}
-
-TEST(Wrap, OmittedRoutingAreaUsesLegacySentinel)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("generated-via-without-area.lef");
-  const auto def = workspace.path("generated-via-without-area.def");
-  auto lef_text = std::string{kGeneratedViaLef};
-  constexpr std::string_view kArea{"  AREA 0.01 ;\n"};
-  for (auto position = lef_text.find(kArea); position != std::string::npos; position = lef_text.find(kArea)) {
-    lef_text.erase(position, kArea.size());
-  }
-  writeText(lef, lef_text);
-  writeText(def, kGeneratedViaDef);
-
-  auto [idb_database, eccdb_database] = wrapIdbAndEccdb(lef, def);
-  expectWrappedEqual(idb_database, eccdb_database);
 }
 
 TEST(Wrap, NativeEccdbIncludesRoutingBlockage)
@@ -1928,164 +1348,15 @@ TEST(Wrap, NativeEccdbIncludesRoutingBlockage)
   def_text.insert(end_design, "BLOCKAGES 1 ;\n- LAYER M1 RECT ( 1400 1400 ) ( 1600 1600 ) ;\nEND BLOCKAGES\n");
   writeText(def, def_text);
 
-  auto [idb_database, eccdb_database] = wrapIdbAndEccdb(lef, def);
-  EXPECT_EQ(idb_database.get_routing_obstacle_list().size(), 3u);
-  EXPECT_EQ(eccdb_database.get_routing_obstacle_list().size(), 3u);
-  expectWrappedEqual(idb_database, eccdb_database);
+  EccdbDesignFixture fixture(lef, def);
+  Logger::initInst();
+  DataManager::initInst();
+  eccdb::adapters::bindRtSource(RTI, &fixture.design, &fixture.technology, &fixture.library);
+  RTI.wrapDatabase();
+  EXPECT_EQ(RTDM.getDatabase().get_routing_obstacle_list().size(), 3u);
+  DataManager::destroyInst();
+  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
 }
 
-TEST(Writeback, IdbGeneratedViaPreservesOriginAndOffset)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("generated-via.lef");
-  const auto def = workspace.path("generated-via-with-offset.def");
-  const auto output = workspace.path("generated-via-with-offset-output.def");
-  writeText(lef, kGeneratedViaLef);
-  auto def_text = std::string{kGeneratedViaDef};
-  const auto row_col = def_text.find("  + ROWCOL 2 3\n");
-  ASSERT_NE(row_col, std::string::npos);
-  def_text.insert(row_col + std::string_view{"  + ROWCOL 2 3\n"}.size(), "  + ORIGIN 10 -20\n  + OFFSET 3 4 -5 -6\n");
-  writeText(def, def_text);
-
-  loadIntoIdb(lef, def);
-  ASSERT_TRUE(dmInst->saveDef(output.string()));
-  const auto output_text = readText(output);
-  EXPECT_NE(output_text.find("+ ORIGIN 10 -20"), std::string::npos);
-  EXPECT_NE(output_text.find("+ OFFSET 3 4 -5 -6"), std::string::npos);
-  dmInst->reset();
-
-  auto [idb_roundtrip, eccdb_roundtrip] = wrapIdbAndEccdb(lef, output);
-  const auto has_routing_rect = [](Database& database, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y) {
-    return std::any_of(database.get_routing_obstacle_list().begin(), database.get_routing_obstacle_list().end(),
-                       [=](const auto& obstacle) {
-                         return obstacle.get_real_ll_x() == ll_x && obstacle.get_real_ll_y() == ll_y
-                                && obstacle.get_real_ur_x() == ur_x && obstacle.get_real_ur_y() == ur_y;
-                       });
-  };
-  EXPECT_TRUE(has_routing_rect(idb_roundtrip, 813, 809, 1213, 1159));
-  EXPECT_TRUE(has_routing_rect(idb_roundtrip, 785, 779, 1225, 1169));
-  expectWrappedEqual(idb_roundtrip, eccdb_roundtrip);
-}
-
-TEST(Writeback, IdbGeneratedViaExplicitZeroUsesEquivalentDefaults)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("generated-via-zero-origin-offset.lef");
-  const auto def = workspace.path("generated-via-zero-origin-offset.def");
-  const auto output = workspace.path("generated-via-zero-origin-offset-output.def");
-  writeText(lef, kGeneratedViaLef);
-  auto def_text = std::string{kGeneratedViaDef};
-  const auto row_col = def_text.find("  + ROWCOL 2 3\n");
-  ASSERT_NE(row_col, std::string::npos);
-  def_text.insert(row_col + std::string_view{"  + ROWCOL 2 3\n"}.size(), "  + ORIGIN 0 0\n  + OFFSET 0 0 0 0\n");
-  writeText(def, def_text);
-
-  loadIntoIdb(lef, def);
-  ASSERT_TRUE(dmInst->saveDef(output.string()));
-  const auto output_text = readText(output);
-  // DEF 5.8 defines zero as the default for both optional clauses. The
-  // bundled Si2 parser intentionally exposes their numeric value rather than
-  // lexical presence, so saveDef may normalize explicit zero clauses away.
-  EXPECT_EQ(output_text.find("+ ORIGIN 0 0"), std::string::npos);
-  EXPECT_EQ(output_text.find("+ OFFSET 0 0 0 0"), std::string::npos);
-  dmInst->reset();
-
-  auto [idb_roundtrip, eccdb_roundtrip] = wrapIdbAndEccdb(lef, output);
-  const auto has_routing_rect = [](Database& database, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y) {
-    return std::any_of(database.get_routing_obstacle_list().begin(), database.get_routing_obstacle_list().end(),
-                       [=](const auto& obstacle) {
-                         return obstacle.get_real_ll_x() == ll_x && obstacle.get_real_ll_y() == ll_y
-                                && obstacle.get_real_ur_x() == ur_x && obstacle.get_real_ur_y() == ur_y;
-                       });
-  };
-  EXPECT_TRUE(has_routing_rect(idb_roundtrip, 800, 825, 1200, 1175));
-  EXPECT_TRUE(has_routing_rect(idb_roundtrip, 780, 805, 1220, 1195));
-  expectWrappedEqual(idb_roundtrip, eccdb_roundtrip);
-}
-
-TEST(Wrap, ExternalLefDef)
-{
-  const auto lef = envPath("ECCDB_IRT_WRAP_LEF");
-  const auto def = envPath("ECCDB_IRT_WRAP_DEF");
-  if (lef.empty() || def.empty()) {
-    GTEST_SKIP() << "set ECCDB_IRT_WRAP_LEF and ECCDB_IRT_WRAP_DEF";
-  }
-  if (!std::filesystem::is_regular_file(lef) || !std::filesystem::is_regular_file(def)) {
-    throw std::runtime_error("missing external wrapper differential LEF/DEF");
-  }
-
-  auto [idb_database, eccdb_database] = wrapIdbAndEccdb(lef, def);
-  expectWrappedEqual(idb_database, eccdb_database);
-}
-
-TEST(Wrap, Ispd18Sample) { compareIdbAndEccdb({"ispd18_sample"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Sample2) { compareIdbAndEccdb({"ispd18_sample2"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Sample3) { compareIdbAndEccdb({"ispd18_sample3"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test1) { compareIdbAndEccdb({"ispd18_test1"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test2) { compareIdbAndEccdb({"ispd18_test2"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test3) { compareIdbAndEccdb({"ispd18_test3"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test4) { compareIdbAndEccdb({"ispd18_test4"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test5) { compareIdbAndEccdb({"ispd18_test5"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test6) { compareIdbAndEccdb({"ispd18_test6"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test7) { compareIdbAndEccdb({"ispd18_test7"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test8) { compareIdbAndEccdb({"ispd18_test8"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test9) { compareIdbAndEccdb({"ispd18_test9"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd18Test10) { compareIdbAndEccdb({"ispd18_test10"}, ispd18Source(), "set ECCDB_ISPD18_ROOT to the extracted ISPD18 corpus"); }
-TEST(Wrap, Ispd19Sample)
-{
-  compareIdbAndEccdb({"ispd19_sample"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Sample2)
-{
-  compareIdbAndEccdb({"ispd19_sample2"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Sample3)
-{
-  compareIdbAndEccdb({"ispd19_sample3"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Sample4)
-{
-  compareIdbAndEccdb({"ispd19_sample4"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test1)
-{
-  compareIdbAndEccdb({"ispd19_test1"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test2)
-{
-  compareIdbAndEccdb({"ispd19_test2"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test3)
-{
-  compareIdbAndEccdb({"ispd19_test3"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test4)
-{
-  compareIdbAndEccdb({"ispd19_test4"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test5)
-{
-  compareIdbAndEccdb({"ispd19_test5"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test6)
-{
-  compareIdbAndEccdb({"ispd19_test6"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test7)
-{
-  compareIdbAndEccdb({"ispd19_test7"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test8)
-{
-  compareIdbAndEccdb({"ispd19_test8"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test9)
-{
-  compareIdbAndEccdb({"ispd19_test9"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
-TEST(Wrap, Ispd19Test10)
-{
-  compareIdbAndEccdb({"ispd19_test10"}, ispd19Source(), "set ECCDB_ISPD19_ROOT to the extracted ISPD19 corpus");
-}
 
 }  // namespace irt

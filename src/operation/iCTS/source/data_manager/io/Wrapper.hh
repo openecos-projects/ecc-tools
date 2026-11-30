@@ -36,21 +36,8 @@
 #include "spatial/Point.hh"
 
 namespace idb {
-class IdbBuilder;
-class IdbDesign;
-class IdbInstance;
-class IdbLayout;
-class IdbLayerRouting;
-class IdbNet;
-class IdbPin;
-template <typename T>
-class IdbCoordinate;
 class LibCell;
-}  // namespace idb
-
-namespace idm {
-class RawLibertyGeneration;
-}  // namespace idm
+}
 
 namespace icts {
 
@@ -319,13 +306,11 @@ class Wrapper
   auto operator=(Wrapper&& rhs) -> Wrapper& = delete;
 
   // Initialize with idb builder
-  auto init(idb::IdbBuilder* idb) -> void;
   // Use a backend without exposing its database types to CTS.
   auto init(std::shared_ptr<CtsDesignSource> source) -> void;
 
   // Reset wrapper
   auto reset() -> void;
-  auto clearCtsBindings() -> void;
 
   struct RootDriverCost
   {
@@ -382,7 +367,6 @@ class Wrapper
   auto is_layout_ready() const -> bool;
   auto queryCellSupplyVoltage(const std::string& cell_master) const -> std::optional<double>;
   auto queryLibertyRevision() const -> std::uint64_t;
-  static auto queryParallelWorkerCount() -> std::size_t;
   auto queryWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
   auto queryWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
   auto queryRequiredWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> double;
@@ -392,9 +376,6 @@ class Wrapper
   auto queryRequiredClockTimingWireCapacitanceProfile(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const
       -> WireCapacitanceProfile;
   auto queryConfiguredClockRouteSegmentRc(const Config& config) const -> ClockRouteSegmentRc;
-  auto queryConfiguredSignalRoutingAuthority() const -> WrapperSignalRoutingAuthority;
-  auto querySignalRoutingAuthority(std::string_view anchor_name) const -> WrapperSignalRoutingAuthority;
-  static auto deriveSignalRoutingLayer(idb::IdbLayerRouting& layer, int32_t dbu_per_um) -> std::optional<WrapperSignalRoutingLayer>;
   auto queryCellOutPinCapLimit(const std::string& cell_master) const -> std::optional<double>;
   auto queryCellOutPinCapTableAxisMax(const std::string& cell_master) const -> std::optional<double>;
   auto queryClockSourceDriveCapLimit(const ClockSourceDriveCapLimitInput& input) const -> std::optional<double>;
@@ -419,77 +400,25 @@ class Wrapper
   auto findLibertyCell(const std::string& cell_master) const -> idb::LibCell*;
 
   // Setter
-  auto set_idb_design(idb::IdbDesign* design) -> void { _idb_design = design; }
-  auto set_idb_layout(idb::IdbLayout* layout) -> void { _idb_layout = layout; }
 
   // Interface
   auto read(Design& design) -> void;
   auto readClocks(Design& design, const std::vector<std::pair<std::string, std::string>>& clock_net_pairs) -> bool;
   auto readTraceClockTargets(Design& design, const std::vector<ClockTraceClockTarget>& clock_targets) -> bool;
   auto traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild;
-  // Bypass the combinational BUF/INV stages the trace crossed on the clock network, except
-  // the ones placement pins (FIXED/COVER), so the tree CTS synthesizes is built from the
-  // real clock sinks instead of from a synthesis fanout scaffold.
-  auto dissolveSynthesisClockBuffers(const std::vector<ClockTraceClockTarget>& clock_targets) -> WrapperClockTreeDissolveResult;
   auto writeClock(Design& design, Clock& clock) -> bool;
   auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary;
   auto writeClocks(Design& design, const std::vector<Clock*>& clocks) -> bool;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
   // An external source maps model routing layers to its physical technology.
-  // The legacy iDB implementation retains its platform-configured anchor.
   auto collectTimingGraph(std::optional<unsigned> routing_layer = std::nullopt,
                           std::string_view routing_anchor_name = {}) const -> WrapperTimingGraph;
   auto withinCore(int32_t point_x, int32_t point_y) const -> std::optional<bool>;
 
  private:
-  class CtsClockReader;
-  class CtsClockIdbWriter;
-  friend class CtsClockReader;
-  friend class CtsClockIdbWriter;
-
-  // DB to CTS
-  static auto idbToCts(idb::IdbCoordinate<int32_t>& coord) -> Point<int>;
-
-  // CTS to DB
-  static auto ctsToIdb(const Point<int>& loc) -> idb::IdbCoordinate<int32_t>;
-
-  // cross reference
-  auto crossRef(idb::IdbPin* idb_pin, Pin* cts_pin) -> void
-  {
-    _idb2cts_pin_map[idb_pin] = cts_pin;
-    _cts2idb_pin_map[cts_pin] = idb_pin;
-  }
-  auto crossRef(idb::IdbInstance* idb_inst, Inst* cts_inst) -> void
-  {
-    _idb2cts_inst_map[idb_inst] = cts_inst;
-    _cts2idb_inst_map[cts_inst] = idb_inst;
-  }
-  auto crossRef(idb::IdbNet* idb_net, Net* cts_net) -> void
-  {
-    _idb2cts_net_map[idb_net] = cts_net;
-    _cts2idb_net_map[cts_net] = idb_net;
-  }
-
-  auto loadLibertyIfNeeded() const -> void;
-
-  idb::IdbBuilder* _idb = nullptr;
-  idb::IdbDesign* _idb_design = nullptr;
-  idb::IdbLayout* _idb_layout = nullptr;
-  mutable bool _liberty_loaded = false;
-  mutable std::uint64_t _liberty_revision = 0U;
-  mutable std::shared_ptr<const idm::RawLibertyGeneration> _liberty_generation;
-  mutable std::unordered_map<std::string, idb::LibCell*> _lib_cell_by_master;
+  std::uint64_t _liberty_revision = 0;
   std::shared_ptr<CtsDesignSource> _design_source;
-
-  std::unordered_map<Inst*, idb::IdbInstance*> _cts2idb_inst_map;
-  std::unordered_map<idb::IdbInstance*, Inst*> _idb2cts_inst_map;
-
-  std::unordered_map<Net*, idb::IdbNet*> _cts2idb_net_map;
-  std::unordered_map<idb::IdbNet*, Net*> _idb2cts_net_map;
-
-  std::unordered_map<Pin*, idb::IdbPin*> _cts2idb_pin_map;
-  std::unordered_map<idb::IdbPin*, Pin*> _idb2cts_pin_map;
 };
 
 }  // namespace icts

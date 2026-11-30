@@ -1,9 +1,7 @@
 # `ecc_py.eccdb`
 
-This optional Python submodule owns one native `eccdb::Database` and runs
-EccDB-aware Operation adapters against that same in-memory design.  It is
-compiled when the host builds the native EccDB database target; legacy top-level `ecc_py` iDB
-commands keep their existing behavior.
+The Python extension exposes one native `eccdb::Database` and runs
+EccDB operation adapters against that same in-memory design.
 
 ```python
 import ecc_py

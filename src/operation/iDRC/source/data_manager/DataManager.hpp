@@ -21,11 +21,6 @@
 #include "Config.hpp"
 #include "Database.hpp"
 
-namespace idb {
-class IdbLayerRouting;
-class IdbLayerCut;
-enum class IdbLayerDirection : uint8_t;
-}  // namespace idb
 
 namespace idrc {
 
@@ -40,7 +35,6 @@ class DataManager
   static DataManager& getInst();
   static void destroyInst();
   // function
-  void input(std::map<std::string, std::any>& config_map);
   // The source populates the working database before the common build stages.
   void input(std::map<std::string, std::any>& config_map, std::function<void()> database_wrapper);
   // Same as input(), but takes the technology from an already populated database instead of idb.
@@ -74,19 +68,7 @@ class DataManager
   DataManager& operator=(DataManager&& other) = delete;
 
   void wrapConfig(std::map<std::string, std::any>& config_map);
-  void wrapDatabase();
-  void wrapDBInfo();
-  void wrapMicronDBU();
-  void wrapManufactureGrid();
-  void wrapDie();
-  void wrapDesignRule();
-  void wrapLayerList();
-  void wrapMacroObsList();
-  void wrapTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapRoutingDesignRule(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_layer);
   void wrapLayerInfo();
-  Direction getDRCDirectionByDB(idb::IdbLayerDirection idb_direction);
 
 #if 1  // build
   void buildConfig();

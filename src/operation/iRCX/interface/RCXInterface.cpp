@@ -36,11 +36,9 @@
 #include "TopoBuilder.hpp"
 #include "Utility.hpp"
 #include "VarProcessor.hpp"
-#include "builder.h"
 #include "config/CompareSpefConfig.hh"
 #include "config/PlotSpefConfig.hh"
 #include "config/RunRCXFromTopologyConfig.hh"
-#include "idm.h"
 
 namespace ircx {
 
@@ -109,9 +107,7 @@ void RCXInterface::destroyInst()
   }
 }
 
-#if 1  // 外部调用RCX的API
 
-#if 1  // iRCX
 
 void RCXInterface::initRCX(std::map<std::string, std::any> config_map)
 {
@@ -328,21 +324,13 @@ void RCXInterface::plotSpef(std::map<std::string, std::any> config_map)
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-#endif
 
-#endif
 
-#if 1  // RCX调用外部的API
 
-#if 1  // TopData
 
-#if 1  // input
 
 void RCXInterface::input(std::map<std::string, std::any>& config_map)
 {
-  if (!_design_source && (dmInst == nullptr || dmInst->get_idb_lef_service() == nullptr || dmInst->get_idb_def_service() == nullptr)) {
-    RCXLOG.error(Loc::current(), "iRCX requires an initialized LEF layout and DEF design. Load LEF and DEF before initializing iRCX.");
-  }
   wrapConfig(config_map);
   wrapDatabase();
 }
@@ -467,379 +455,21 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   omp_set_num_threads(config.thread_number);
 }
 
-#if 1  // database
 
 void RCXInterface::wrapDatabase()
 {
-  if (_design_source) {
-    _design_source->wrapDatabase(RCXDM.getDatabase());
-    return;
+  if (!_design_source) {
+    throw std::logic_error("iRCX requires an EccDB design source");
   }
-  if (dmInst == nullptr) {
-    return;
-  }
-
-  wrapDBInfo();
-  wrapLayerList();
-  wrapSPEFNameData();
-  wrapNetList();
-  wrapSpecialNet();
-  wrapDensityMetal();
+  _design_source->wrapDatabase(RCXDM.getDatabase());
 }
-
-void RCXInterface::wrapDBInfo()
-{
-  idb::IdbDesign* idb_design = dmInst->get_idb_def_service()->get_design();
-  idb::IdbLayout* idb_layout = dmInst->get_idb_lef_service()->get_layout();
-  if (idb_design == nullptr || idb_layout == nullptr) {
-    return;
-  }
-
-  LayoutData& layout_data = RCXDM.getDatabase().get_layout_data();
-  layout_data.set_design_name(idb_design->get_design_name());
-
-  idb::IdbDie* idb_die = idb_layout->get_die();
-  if (idb_die != nullptr) {
-    idb::IdbRect* idb_die_shape = idb_die->get_bounding_box();
-    layout_data.set_die_shape(GTLRectInt(idb_die_shape->get_low_x(), idb_die_shape->get_low_y(), idb_die_shape->get_high_x(), idb_die_shape->get_high_y()));
-  }
-
-  idb::IdbUnits* idb_units = idb_design->get_units();
-  if (idb_units != nullptr) {
-    layout_data.set_dbu_per_micron(idb_units->get_micron_dbu());
-  }
-}
-
-void RCXInterface::wrapLayerList()
-{
-  idb::IdbLayers* idb_layers = dmInst->get_idb_lef_service()->get_layout()->get_layers();
-  if (idb_layers == nullptr) {
-    return;
-  }
-
-  LayerTable& layer_table = RCXDM.getDatabase().get_layer_table();
-  layer_table.register_design_layer(0, "SUBSTRATE");
-
-  int32_t layer_idx = 1;
-  for (idb::IdbLayer* idb_layer : idb_layers->get_routing_layers()) {
-    layer_table.register_design_layer(layer_idx, idb_layer->get_name());
-    layer_idx++;
-  }
-  for (idb::IdbLayer* idb_layer : idb_layers->get_cut_layers()) {
-    layer_table.register_design_layer(layer_idx, idb_layer->get_name());
-    if (auto* cut = dynamic_cast<idb::IdbLayerCut*>(idb_layer)) {
-      int32_t spacing = 0;
-      for (const auto* rule : cut->get_spacings()) {
-        if (rule && rule->get_spacing() > 0 && (spacing == 0 || rule->get_spacing() < spacing)) {
-          spacing = rule->get_spacing();
-        }
-      }
-      layer_table.set_design_layer_rules(layer_idx, {cut->get_width(), spacing});
-    }
-    layer_idx++;
-  }
-
-  for (idb::IdbLayer* idb_layer : idb_layers->get_routing_layers()) {
-    idb::IdbLayerRouting* idb_routing_layer = dynamic_cast<idb::IdbLayerRouting*>(idb_layer);
-    if (idb_routing_layer == nullptr) {
-      continue;
-    }
-    wrapRoutingLayer(idb_routing_layer);
-  }
-}
-
-void RCXInterface::wrapRoutingLayer(idb::IdbLayerRouting* idb_routing_layer)
-{
-  RoutingLayer routing_layer;
-  routing_layer.set_layer_idx(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_routing_layer->get_name()));
-  routing_layer.set_layer_name(idb_routing_layer->get_name());
-  routing_layer.set_layer_width(idb_routing_layer->get_width());
-  RCXDM.getDatabase().get_layer_table().set_design_layer_rules(
-      routing_layer.get_layer_idx(), {idb_routing_layer->get_width(), idb_routing_layer->get_spacing(idb_routing_layer->get_width())});
-  if (idb_routing_layer->is_horizontal()) {
-    routing_layer.set_is_prefer_horizontal(true);
-  }
-
-  TrackInfo track_info;
-  for (idb::IdbTrackGrid* idb_track_grid : idb_routing_layer->get_track_grid_list()) {
-    idb::IdbTrack* idb_track = idb_track_grid->get_track();
-    if (idb_track->get_direction() == idb::IdbTrackDirection::kDirectionX) {
-      track_info.set_x_origin(idb_track->get_start());
-      track_info.set_x_step(idb_track->get_pitch());
-      track_info.set_x_count(idb_track_grid->get_track_num());
-    } else if (idb_track->get_direction() == idb::IdbTrackDirection::kDirectionY) {
-      track_info.set_y_origin(idb_track->get_start());
-      track_info.set_y_step(idb_track->get_pitch());
-      track_info.set_y_count(idb_track_grid->get_track_num());
-    }
-  }
-  routing_layer.set_track_info(track_info);
-  RCXDM.getDatabase().get_layout_data().get_routing_layer_map()[routing_layer.get_layer_idx()] = std::move(routing_layer);
-}
-
-void RCXInterface::wrapSPEFNameData()
-{
-  idb::IdbDesign* idb_design = dmInst->get_idb_def_service()->get_design();
-  if (idb_design == nullptr) {
-    return;
-  }
-
-  SPEFNameData& spef_name_data = RCXDM.getDatabase().get_spef_name_data();
-  for (idb::IdbNet* idb_net : idb_design->get_net_list()->get_net_list()) {
-    if (idb_net->is_pdn()) {
-      continue;
-    }
-    spef_name_data.get_net_name_list().push_back(getSPEFName(idb_net->get_net_name()));
-  }
-
-  for (idb::IdbPin* idb_pin : idb_design->get_io_pin_list()->get_pin_list()) {
-    if (idb_pin->is_special_net_pin() || idb_pin->get_net() == nullptr) {
-      continue;
-    }
-
-    spef_name_data.get_port_name_list().push_back(getSPEFName(idb_pin->get_pin_name()));
-    if (idb_pin->is_primary_input()) {
-      spef_name_data.get_port_direction_list().push_back(Direction::kInput);
-    } else if (idb_pin->is_primary_output()) {
-      spef_name_data.get_port_direction_list().push_back(Direction::kOutput);
-    } else {
-      spef_name_data.get_port_direction_list().push_back(Direction::kInOut);
-    }
-  }
-
-  for (idb::IdbInstance* idb_instance : idb_design->get_instance_list()->get_instance_list()) {
-    std::string instance_name = getSPEFName(idb_instance->get_name());
-    spef_name_data.get_instance_name_list().push_back(instance_name);
-    spef_name_data.get_instance_name_to_cell_name_map()[instance_name] = getSPEFName(idb_instance->get_cell_master()->get_name());
-  }
-}
-
-void RCXInterface::wrapNetList()
-{
-  idb::IdbNetList* idb_net_list = dmInst->get_idb_def_service()->get_design()->get_net_list();
-  if (idb_net_list == nullptr) {
-    return;
-  }
-
-  std::vector<idb::IdbNet*>& idb_net_list_ref = idb_net_list->get_net_list();
-  std::vector<Net>& net_list = RCXDM.getDatabase().get_layout_data().get_net_list();
-  net_list.resize(idb_net_list_ref.size());
-  for (int32_t net_idx = 0; net_idx < static_cast<int32_t>(idb_net_list_ref.size()); ++net_idx) {
-    wrapNet(net_list[net_idx], idb_net_list_ref[net_idx], net_idx);
-  }
-}
-
-void RCXInterface::wrapNet(Net& net, idb::IdbNet* idb_net, int32_t net_idx)
-{
-  net.set_net_idx(net_idx);
-  net.set_net_name(getSPEFName(idb_net->get_net_name()));
-  wrapPinList(net, idb_net);
-  wrapSegmentList(net, idb_net);
-}
-
-void RCXInterface::wrapPinList(Net& net, idb::IdbNet* idb_net)
-{
-  idb::IdbPin* idb_driver_pin = idb_net->get_driving_pin();
-  if (idb_driver_pin != nullptr) {
-    wrapPin(net, idb_driver_pin, true);
-  }
-
-  for (idb::IdbPin* idb_load_pin : idb_net->get_load_pins()) {
-    if (idb_load_pin == nullptr) {
-      continue;
-    }
-    wrapPin(net, idb_load_pin, false);
-  }
-}
-
-void RCXInterface::wrapPin(Net& net, idb::IdbPin* idb_pin, bool is_driver)
-{
-  Pin pin;
-  if (idb_pin->is_io_pin()) {
-    pin.set_pin_name(getSPEFName(idb_pin->get_pin_name()));
-  } else {
-    pin.set_pin_name(RCXUTIL.getString(getSPEFName(idb_pin->get_instance()->get_name()), ":", getSPEFName(idb_pin->get_pin_name())));
-  }
-  pin.set_is_driver(is_driver);
-
-  idb::IdbTerm* idb_term = idb_pin->get_term();
-  if (idb_term != nullptr) {
-    idb::IdbConnectDirection direction = idb_term->get_direction();
-    if (direction == idb::IdbConnectDirection::kInput) {
-      pin.set_direction(Direction::kInput);
-    } else if (direction == idb::IdbConnectDirection::kOutput || direction == idb::IdbConnectDirection::kOutputTriState) {
-      pin.set_direction(Direction::kOutput);
-    } else if (direction == idb::IdbConnectDirection::kInOut || direction == idb::IdbConnectDirection::kFeedThru) {
-      pin.set_direction(Direction::kInOut);
-    }
-  }
-
-  for (idb::IdbLayerShape* idb_layer_shape : idb_pin->get_port_box_list()) {
-    if (idb_layer_shape == nullptr || idb_layer_shape->get_layer() == nullptr) {
-      continue;
-    }
-
-    int32_t layer_idx = RCXDM.getDatabase().get_layer_table().get_design_idx(idb_layer_shape->get_layer()->get_name());
-    for (idb::IdbRect* idb_rect : idb_layer_shape->get_rect_list()) {
-      if (idb_rect == nullptr) {
-        continue;
-      }
-      pin.get_layer_shape_list().emplace_back(layer_idx,
-                                              GTLRectInt(idb_rect->get_low_x(), idb_rect->get_low_y(), idb_rect->get_high_x(), idb_rect->get_high_y()));
-    }
-  }
-  net.get_pin_list().push_back(std::move(pin));
-}
-
-std::string RCXInterface::getSPEFName(std::string name)
-{
-  return escapeSPEFName(name);
-}
-
-void RCXInterface::wrapSegmentList(Net& net, idb::IdbNet* idb_net)
-{
-  idb::IdbRegularWireList* idb_wire_list = idb_net->get_wire_list();
-  if (idb_wire_list == nullptr || idb_wire_list->get_num() == 0) {
-    return;
-  }
-
-  for (idb::IdbRegularWire* idb_wire : idb_wire_list->get_wire_list()) {
-    for (idb::IdbRegularWireSegment* idb_segment : idb_wire->get_segment_list()) {
-      if (idb_segment->is_wire()) {
-        wrapSegment(net, idb_segment);
-      }
-      if (idb_segment->is_rect()) {
-        wrapPatch(net, idb_segment);
-      }
-      wrapViaList(net, idb_segment);
-    }
-  }
-}
-
-void RCXInterface::wrapSegment(Net& net, idb::IdbRegularWireSegment* idb_segment)
-{
-  idb::IdbCoordinate<int32_t>* idb_start_point = idb_segment->get_point_start();
-  idb::IdbCoordinate<int32_t>* idb_end_point = idb_segment->get_point_end();
-  idb::IdbLayer* idb_layer = idb_segment->get_layer();
-  if (idb_start_point == nullptr || idb_end_point == nullptr || idb_layer == nullptr) {
-    return;
-  }
-
-  idb::IdbRect idb_shape = idb_segment->get_segment_rect();
-  Segment segment;
-  segment.set_layer_idx(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_layer->get_name()));
-  segment.set_start_point(GTLPointInt(idb_start_point->get_x(), idb_start_point->get_y()));
-  segment.set_end_point(GTLPointInt(idb_end_point->get_x(), idb_end_point->get_y()));
-  segment.set_shape(GTLRectInt(idb_shape.get_low_x(), idb_shape.get_low_y(), idb_shape.get_high_x(), idb_shape.get_high_y()));
-  net.get_segment_list().push_back(std::move(segment));
-}
-
-void RCXInterface::wrapPatch(Net& net, idb::IdbRegularWireSegment* idb_segment)
-{
-  idb::IdbRect* idb_delta_shape = idb_segment->get_delta_rect();
-  idb::IdbCoordinate<int32_t>* idb_anchor_point = idb_segment->get_point(0);
-  idb::IdbLayer* idb_layer = idb_segment->get_layer();
-  if (idb_delta_shape == nullptr || idb_anchor_point == nullptr || idb_layer == nullptr) {
-    return;
-  }
-
-  Patch patch;
-  patch.set_layer_idx(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_layer->get_name()));
-  patch.set_shape(GTLRectInt(idb_anchor_point->get_x() + idb_delta_shape->get_low_x(), idb_anchor_point->get_y() + idb_delta_shape->get_low_y(),
-                             idb_anchor_point->get_x() + idb_delta_shape->get_high_x(), idb_anchor_point->get_y() + idb_delta_shape->get_high_y()));
-  net.get_patch_list().push_back(std::move(patch));
-}
-
-void RCXInterface::wrapViaList(Net& net, idb::IdbRegularWireSegment* idb_segment)
-{
-  for (idb::IdbVia* idb_via : idb_segment->get_via_list()) {
-    wrapVia(net, idb_via);
-  }
-}
-
-void RCXInterface::wrapVia(Net& net, idb::IdbVia* idb_via)
-{
-  if (idb_via == nullptr || idb_via->get_coordinate() == nullptr) {
-    return;
-  }
-
-  idb::IdbLayerShape idb_top_layer_shape = idb_via->get_top_layer_shape();
-  idb::IdbLayerShape idb_cut_layer_shape = idb_via->get_cut_layer_shape();
-  idb::IdbLayerShape idb_bottom_layer_shape = idb_via->get_bottom_layer_shape();
-  if (idb_top_layer_shape.get_layer() == nullptr || idb_cut_layer_shape.get_layer() == nullptr || idb_bottom_layer_shape.get_layer() == nullptr
-      || idb_top_layer_shape.get_rect_list().size() != 1 || idb_cut_layer_shape.get_rect_list().size() != 1
-      || idb_bottom_layer_shape.get_rect_list().size() != 1) {
-    return;
-  }
-
-  Via via;
-  via.set_via_name(getSPEFName(idb_via->get_name()));
-  via.set_point(GTLPointInt(idb_via->get_coordinate()->get_x(), idb_via->get_coordinate()->get_y()));
-
-  idb::IdbRect* idb_top_shape = idb_top_layer_shape.get_rect_list().front();
-  idb::IdbRect* idb_cut_shape = idb_cut_layer_shape.get_rect_list().front();
-  idb::IdbRect* idb_bottom_shape = idb_bottom_layer_shape.get_rect_list().front();
-  via.set_top_layer_shape(
-      LayerShape(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_top_layer_shape.get_layer()->get_name()),
-                 GTLRectInt(idb_top_shape->get_low_x(), idb_top_shape->get_low_y(), idb_top_shape->get_high_x(), idb_top_shape->get_high_y())));
-  via.set_cut_layer_shape(
-      LayerShape(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_cut_layer_shape.get_layer()->get_name()),
-                 GTLRectInt(idb_cut_shape->get_low_x(), idb_cut_shape->get_low_y(), idb_cut_shape->get_high_x(), idb_cut_shape->get_high_y())));
-  via.set_bottom_layer_shape(
-      LayerShape(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_bottom_layer_shape.get_layer()->get_name()),
-                 GTLRectInt(idb_bottom_shape->get_low_x(), idb_bottom_shape->get_low_y(), idb_bottom_shape->get_high_x(), idb_bottom_shape->get_high_y())));
-  net.get_via_list().push_back(std::move(via));
-}
-
-void RCXInterface::wrapSpecialNet()
-{
-  idb::IdbSpecialNetList* idb_special_net_list = dmInst->get_idb_def_service()->get_design()->get_special_net_list();
-  if (idb_special_net_list == nullptr) {
-    return;
-  }
-
-  Net& special_net = RCXDM.getDatabase().get_layout_data().get_special_net();
-  for (idb::IdbSpecialNet* idb_special_net : idb_special_net_list->get_net_list()) {
-    for (idb::IdbSpecialWire* idb_special_wire : idb_special_net->get_wire_list()->get_wire_list()) {
-      for (idb::IdbSpecialWireSegment* idb_special_segment : idb_special_wire->get_segment_list()) {
-        if (idb_special_segment->is_via()) {
-          continue;
-        }
-
-        idb::IdbLayer* idb_layer = idb_special_segment->get_layer();
-        idb::IdbRect* idb_shape = idb_special_segment->get_bounding_box();
-        idb::IdbCoordinate<int32_t>* idb_start_point = idb_special_segment->get_point_start();
-        idb::IdbCoordinate<int32_t>* idb_end_point = idb_special_segment->get_point_second();
-        if (idb_layer == nullptr || idb_shape == nullptr || idb_start_point == nullptr || idb_end_point == nullptr) {
-          continue;
-        }
-
-        Segment segment;
-        segment.set_layer_idx(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_layer->get_name()));
-        segment.set_start_point(GTLPointInt(idb_start_point->get_x(), idb_start_point->get_y()));
-        segment.set_end_point(GTLPointInt(idb_end_point->get_x(), idb_end_point->get_y()));
-        segment.set_shape(GTLRectInt(idb_shape->get_low_x(), idb_shape->get_low_y(), idb_shape->get_high_x(), idb_shape->get_high_y()));
-        special_net.get_segment_list().push_back(std::move(segment));
-      }
-    }
-  }
-}
-
-#endif
-
-#endif
-
-#if 1  // output
 
 void RCXInterface::output()
 {
 }
 
-#endif
 
-#endif
 
-#endif
 
 // private
 

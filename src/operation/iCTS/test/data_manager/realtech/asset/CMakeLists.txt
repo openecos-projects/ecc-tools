@@ -1,8 +1,6 @@
 add_library(
   icts_test_data_manager_realtech_asset_loader
   STATIC
-  ${ICTS_TEST}/data_manager/realtech/asset/RealTechAssetLoader.cc
-  ${ICTS_TEST}/data_manager/realtech/asset/RealTechPinCapProbe.cc
 )
 
 target_link_libraries(

@@ -23,13 +23,6 @@
 
 #if 1  // 前向声明
 
-namespace idb {
-class IdbLayerRouting;
-class IdbNet;
-class IdbPin;
-class IdbRegularWireSegment;
-class IdbVia;
-}  // namespace idb
 
 namespace ircx {
 class Net;
@@ -73,22 +66,6 @@ class RCXInterface
 
 #if 1  // database
   void wrapDatabase();
-  void wrapDBInfo();
-  void wrapLayerList();
-  void wrapRoutingLayer(idb::IdbLayerRouting* idb_routing_layer);
-  void wrapSPEFNameData();
-  void wrapNetList();
-  void wrapNet(Net& net, idb::IdbNet* idb_net, int32_t net_idx);
-  void wrapPinList(Net& net, idb::IdbNet* idb_net);
-  void wrapPin(Net& net, idb::IdbPin* idb_pin, bool is_driver);
-  std::string getSPEFName(std::string name);
-  void wrapSegmentList(Net& net, idb::IdbNet* idb_net);
-  void wrapSegment(Net& net, idb::IdbRegularWireSegment* idb_segment);
-  void wrapPatch(Net& net, idb::IdbRegularWireSegment* idb_segment);
-  void wrapViaList(Net& net, idb::IdbRegularWireSegment* idb_segment);
-  void wrapVia(Net& net, idb::IdbVia* idb_via);
-  void wrapSpecialNet();
-  void wrapDensityMetal();
 #endif
 #endif
 

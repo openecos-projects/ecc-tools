@@ -33,15 +33,6 @@ class Design;
 class Wrapper;
 }  // namespace icts
 
-namespace idb {
-class IdbPin;
-class IdbInstance;
-class IdbNet;
-class IdbRegularWireSegment;
-class IdbLayerShape;
-class FeatureSummary;
-}  // namespace idb
-
 namespace ito {
 class Tree;
 }  // namespace ito

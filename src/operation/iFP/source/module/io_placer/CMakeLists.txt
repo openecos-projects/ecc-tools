@@ -16,7 +16,6 @@ target_link_libraries(ifp_io_placer
     ifp_data_manager
     ifp_module
     ifp_toolkit
-    idb
 )
 
 target_include_directories(ifp_io_placer

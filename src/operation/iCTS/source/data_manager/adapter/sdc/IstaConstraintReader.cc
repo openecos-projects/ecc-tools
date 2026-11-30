@@ -39,8 +39,6 @@
 #include "common/TimingCaseValue.hpp"
 #include "common/TransType.hpp"
 #include "data_manager/DataManager.hpp"
-#include "dm_config.h"
-#include "idm.h"
 #include "network/Network.hpp"
 #include "network/Pin.hpp"
 #include "sdc/ElectricalLimits.hpp"
@@ -180,41 +178,6 @@ struct OwnedStaSession
 
 }  // namespace
 
-auto IstaConstraintReader::read(const std::string& work_dir) -> SdcClockData
-{
-  // Check ownership before even initializing the shared STA logger/database.
-  auto& sta = ista::STAInterface::getInst();
-  if (ista::DataManager::isInitialized() || sta.isInitialized()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "ista_session_in_use");
-  }
-  const auto& path = dmInst->get_config().get_sdc_path();
-  std::error_code error;
-  if (path.empty() || !std::filesystem::is_regular_file(path, error)) {
-    return rejected(SdcConstraintStatusCode::kFileError, "missing_sdc_file:" + path);
-  }
-  if (dmInst->get_idb_design() == nullptr || dmInst->get_idb_layout() == nullptr) {
-    return rejected(SdcConstraintStatusCode::kFileError, "loaded_idb_design_required");
-  }
-  const auto generation = dmInst->get_liberty_generation();
-  if (generation == nullptr || generation->get_libraries().empty()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "loaded_liberty_generation_required");
-  }
-  if (generation->get_paths() != dmInst->get_config().get_lib_paths()) {
-    return rejected(SdcConstraintStatusCode::kFileError, "stale_liberty_generation");
-  }
-  const OwnedStaSession owned{&sta};
-  std::string diagnostic;
-  const std::map<std::string, std::any> config = {
-      {"-temp_directory_path", (std::filesystem::path(work_dir) / "native_sta_constraints").string()},
-      {"-thread_number", dmInst->get_config().get_thread_number()},
-      {"-output_timing_reports", int32_t{0}},
-      {"-output_timing_features", int32_t{0}},
-  };
-  if (!sta.tryInitConstraints(config, diagnostic)) {
-    return rejected(SdcConstraintStatusCode::kUnsupported, diagnostic);
-  }
-  return snapshot(ista::DataManager::getInst().getDatabase());
-}
 
 auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
 {

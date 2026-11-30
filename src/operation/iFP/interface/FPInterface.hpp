@@ -28,15 +28,6 @@
 
 #if 1  // 前向声明
 
-namespace idb {
-class IdbInstance;
-class IdbLayerCut;
-class IdbLayerRouting;
-class IdbSpecialWire;
-class IdbVia;
-enum class IdbConnectDirection : uint8_t;
-enum class IdbOrient : uint8_t;
-}  // namespace idb
 
 #endif
 
@@ -90,7 +81,6 @@ class FPInterface
 #endif
 
 #if 1  // debug iFP
-  void debugInputMacro(std::map<std::string, std::any> config_map);
 #endif
 
 #endif
@@ -100,63 +90,25 @@ class FPInterface
 #if 1  // TopData
 
 #if 1  // input
-  // A non-null source selects an external database adapter. Clearing it
-  // restores the legacy iDB path for callers that still use it.
+  // Bind the design source before starting a floorplan session.
   void setDesignSource(std::shared_ptr<FPDesignSource> source);
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
-  void wrapDBInfo();
-  void wrapMicronDBU();
-  void wrapManufactureGrid();
-  void wrapCellArea();
-  void wrapSiteMap();
-  void wrapCellMasterMap();
   std::vector<InstancePinShape> getPlacedShapes(const Instance& instance, const std::vector<InstancePinShape>& shapes);
-  void wrapRoutingLayerList();
-  void wrapInstanceList();
-  void wrapMacroPinShapeList(idb::IdbInstance* idb_instance, Instance& instance);
-  void wrapPlacedMacroPinShapeList(idb::IdbInstance* idb_instance, Instance& instance);
-  void wrapUnplacedMacroPinShapeList(idb::IdbInstance* idb_instance, Instance& instance);
-  PlacementOrientation wrapPlacementOrientation(idb::IdbOrient idb_orient);
-  void wrapNetList();
-  void wrapIOPinList();
 #endif
 
 #if 1  // output
   void output();
-  void outputInstanceNameChanges();
-  void outputFloorplan();
-  void outputDie();
-  void outputCore();
-  void outputRowList();
-  idb::IdbOrient unwrapPlacementOrientation(PlacementOrientation orient);
-  void outputTrackList();
-  void outputPGNetList();
   void resetPGViaAdjustment();
-  idb::IdbConnectDirection unwrapIOPinDirection(IOPinDirection io_pin_direction);
-  void outputIOPinList();
-  void outputIOInstancePlacement();
-  void outputMacroPlacement();
-  void outputMacroHalo();
-  void outputMacroRouteHalo();
-  void outputNewInstanceList();
-  void outputPGSegmentList();
   void adjustPGLineSegmentListByViaEnclosure();
-  idb::IdbVia* getIDBVia(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
-  std::vector<idb::IdbVia*> getPGViaStack(PGSegment& pg_segment);
   // Minimum per-axis span that can host one cut between two layers.
   std::pair<int32_t, int32_t> getPGViaMinSize(const std::string& bottom_layer_name, const std::string& top_layer_name);
   // Minimum square span that satisfies every cut rule between two layers.
   int32_t getPGViaMinSpan(const std::string& bottom_layer_name, const std::string& top_layer_name);
   std::vector<InstancePinShape> getPGViaShapes(PGSegment& pg_segment);
-  idb::IdbVia* buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
-  PGViaGeometry getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
-  bool adjustIDBViaEnclosureArea(idb::IdbLayerRouting* idb_layer, int32_t cut_width, int32_t cut_height, PGSegment& pg_segment,
-                                 int32_t& enclosure_x, int32_t& enclosure_y);
   bool adjustLineSegmentByViaEnclosure(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y, int32_t enclosure_ur_x,
                                        int32_t enclosure_ur_y);
-  bool outputPGVia(idb::IdbSpecialWire* idb_special_wire, PGSegment& pg_segment);
 #endif
 
 #endif
@@ -167,9 +119,6 @@ class FPInterface
   static FPInterface* _fp_interface_instance;
   bool _run_failed = false;
   // Cleared when a new design is loaded; keyed by layer names / via geometry.
-  std::map<std::pair<std::string, std::string>, std::pair<int32_t, int32_t>> _pg_via_min_size_cache;
-  std::map<std::string, std::vector<idb::IdbVia*>> _pg_via_stack_cache;
-  std::map<std::string, std::vector<PGViaLayerRect>> _pg_via_shapes_cache;
   size_t _adjusted_via_count = 0;
   std::shared_ptr<FPDesignSource> _design_source;
 

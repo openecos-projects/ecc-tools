@@ -1,4 +1,3 @@
-add_subdirectory(fixture)
 
 icts_add_test_executable(
   icts_test_module_characterization
@@ -10,24 +9,6 @@ icts_add_test_executable(
     ${ICTS_TEST}/module/characterization/PrunerTest.cc
 )
 
-if(ICTS_BUILD_REALTECH_TESTS)
-  icts_add_test_executable(
-    icts_test_module_characterization_realtech
-    REALTECH
-    SOURCES
-      ${ICTS_TEST}/module/characterization/CharacterizationRealTechSmokeTest.cc
-    LIBS
-      icts_test_module_characterization_fixture
-      icts_test_data_manager_realtech_setup
-      icts_test_toolkit_io
-  )
-
-  target_compile_definitions(
-    icts_test_module_characterization_realtech
-    PRIVATE
-      ICTS_ENABLE_SLOW_REALTECH_REGRESSION=0
-  )
-endif()
 
 if(ICTS_BUILD_REALTECH_TESTS AND ICTS_BUILD_SLOW_REALTECH_TESTS)
   icts_add_test_executable(

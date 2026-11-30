@@ -1,8 +1,4 @@
-SET(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
-
-# Headers shared by the py_* binding modules (for example py_path_utils.h) live
-# in this directory, so every module can include them without a relative path.
-include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
 pybind11_add_module(ecc_py python_moodule.cc)
 
@@ -32,51 +28,8 @@ if(UNIX AND NOT APPLE)
     )
 endif()
 
-add_subdirectory(py_idb)
-add_subdirectory(py_config)
-add_subdirectory(py_flow)
-add_subdirectory(py_icts)
-add_subdirectory(py_idrc)
-add_subdirectory(py_ifp)
-add_subdirectory(py_iemir)
-add_subdirectory(py_ilvs)
-add_subdirectory(py_irt)
-add_subdirectory(py_ircx)
-add_subdirectory(py_ista)
-add_subdirectory(py_ipw)
-add_subdirectory(py_imj)
-add_subdirectory(py_report)
-add_subdirectory(py_feature)
-add_subdirectory(py_imp)
-
-if(TARGET eccdb_scripting)
-    add_subdirectory(py_eccdb)
-    target_link_libraries(ecc_py PRIVATE py_eccdb)
-    target_compile_definitions(ecc_py PRIVATE ECCDB_PYTHON_NATIVE=1)
-endif()
-
-file(GLOB PYTHON_INTERFACE_SRC CONFIGURE_DEPENDS *.cpp .h)
-target_sources(ecc_py PUBLIC ${PYTHON_INTERFACE_SRC})
-
-target_link_libraries(ecc_py
-    PRIVATE
-        py_idb
-        py_config
-        py_flow
-        py_icts
-        py_idrc
-        py_ifp
-        py_iemir
-        py_ilvs
-        py_irt
-        py_ircx
-        py_ista
-        py_ipw
-        py_imj
-        py_report
-        py_feature
-        py_imp
-)
+add_subdirectory(py_eccdb)
+target_link_libraries(ecc_py PRIVATE py_eccdb)
 
 set_target_properties(ecc_py PROPERTIES
     INSTALL_RPATH "$ORIGIN/lib"

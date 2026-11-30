@@ -125,21 +125,3 @@ auto restored = eccdb::Database::open(
 A standalone build without `ECCDB_STANDALONE_LEF_DEF=ON` can still open and
 write binary databases. `Database::supportsLefDef()` reports whether the
 installed library contains the direct text importers.
-
-## Legacy iDB LEF adapter differential tests
-
-```bash
-cmake -S src/database/eccdb -B build/eccdb-legacy-differential -G Ninja \
-  -DECCDB_BUILD_TESTS=ON \
-  -DECCDB_STANDALONE_LEGACY_IDB=ON
-cmake --build build/eccdb-legacy-differential \
-  --target eccdb_differential_tests --parallel 128
-ctest --test-dir build/eccdb-legacy-differential --output-on-failure \
-  --parallel 128 --label-regex eccdb_differential
-```
-
-This option implies `ECCDB_STANDALONE_LEF_DEF`. It adds only the legacy
-layout objects, geometry, LEF service, and LEF builder required to compare the
-direct EnTT importer with the legacy iDB materialization path. It does not add
-the complete `IdbBuilder` or the DEF, Verilog, GDS, JSON, GUI, Python, iRT, and
-iDRC target trees.

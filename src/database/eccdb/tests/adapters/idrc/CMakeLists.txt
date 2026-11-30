@@ -36,8 +36,6 @@ target_link_libraries(idrc_adapter_differential_test
     eccdb_idrc_adapter_test_support
     idrc_data_manager
     idrc_source
-    idm
-    ecc_feature
     eccdb_design
     eccdb_context
     eccdb_tech_database

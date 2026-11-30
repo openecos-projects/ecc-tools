@@ -1,7 +1,6 @@
 add_library(
   icts_test_data_manager_realtech_setup
   STATIC
-  ${ICTS_TEST}/data_manager/realtech/setup/RealTechDesignSetup.cc
 )
 
 target_link_libraries(
