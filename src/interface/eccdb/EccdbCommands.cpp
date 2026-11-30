@@ -40,6 +40,7 @@
 #include "RCXInterface.hpp"
 #include "RTInterface.hpp"
 #include "STAInterface.hpp"
+#include "StepReports.h"
 #include "SpefParser.hh"
 #include "VcdParser.hh"
 #include "adapters/idrc/DRCInterfaceEccdb.h"
@@ -145,7 +146,7 @@ std::mutex g_native_stage_mutex;
   const auto plain = undashed(key);
   return plain == "liberty_files" || plain == "sdc_file" || plain == "spef_file" || plain == "vcd_file" || plain == "work_dir"
          || plain == "simple" || plain == "operation" || plain == "peak" || plain == "average" || plain == "reference_verilog"
-         || plain == "top_module" || plain == "extract_lib";
+         || plain == "top_module" || plain == "extract_lib" || plain == "step_json" || plain == "timing_json";
 }
 
 [[nodiscard]] bool isIntegerOption(std::string_view key)
@@ -525,12 +526,18 @@ void runCts(eccdb::DatabaseContext& context, const std::filesystem::path& config
         if (!executed.ok()) throw std::runtime_error("CTS execution failed: " + executed.message);
         const auto reported = icts::CTSAPI::report(work_dir);
         if (!reported.ok()) throw std::runtime_error("CTS report failed: " + reported.message);
+        if (const auto path = optionalString(options, "step_json"); path && !path->empty()) {
+          writeCtsStep(*path);
+        }
+        if (const auto path = optionalString(options, "timing_json"); path && !path->empty()) {
+          writeCtsTiming(*path);
+        }
         const auto destroyed = icts::CTSAPI::destroyCTS();
         if (!destroyed.ok()) throw std::runtime_error("CTS writeback failed: " + destroyed.message);
       });
 }
 
-void runRt(eccdb::DatabaseContext& context, const ConfigMap& config)
+void runRt(eccdb::DatabaseContext& context, const Json& options, const ConfigMap& config)
 {
   auto& interface = RTI;
   runNativeStage(
@@ -541,6 +548,9 @@ void runRt(eccdb::DatabaseContext& context, const ConfigMap& config)
         interface.initRT(config);
         if (!interface.runRT()) {
           throw std::runtime_error("Routing stopped before completing");
+        }
+        if (const auto path = optionalString(options, "step_json"); path && !path->empty()) {
+          writeRoutingStep(*path, interface.summary());
         }
         interface.destroyRT();
       });
@@ -791,7 +801,7 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
   }
   const ConfigMap tool_config = configMapFromJson(native_options);
   if (tool == "rt") {
-    runRt(context, tool_config);
+    runRt(context, options, tool_config);
   } else if (tool == "drc") {
     runDrc(context, tool_config);
   } else if (tool == "sta") {

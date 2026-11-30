@@ -452,7 +452,7 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
   std::vector<RoutingLayer>& routing_layer_list = DRCDM.getDatabase().get_routing_layer_list();
   std::string& temp_directory_path = DRCDM.getConfig().temp_directory_path;
 
-  std::vector<nlohmann::json> violation_json_list;
+  auto& cut_layer_list = DRCDM.getDatabase().get_cut_layer_list();
   std::string violation_json_file_path = DRCUTIL.getString(temp_directory_path, "violation_map.json");
   std::ofstream* violation_json_file = DRCUTIL.getOutputFileStream(violation_json_file_path);
   *violation_json_file << '[';
@@ -461,6 +461,10 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
     for (ids::Violation& violation : violation_list) {
       nlohmann::json violation_json;
       violation_json["type"] = violation.violation_type;
+      violation_json["is_routing"] = violation.is_routing;
+      violation_json["required_size"] = violation.required_size;
+      violation_json["layer"] = violation.is_routing ? routing_layer_list[violation.layer_idx].get_layer_name()
+                                                      : cut_layer_list[violation.layer_idx].get_layer_name();
 
       int32_t layer_idx = violation.layer_idx;
       if (!violation.is_routing) {

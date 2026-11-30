@@ -253,6 +253,11 @@ void RTInterface::initNetSteinerLengthMap()
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
+const Summary& RTInterface::summary() const
+{
+  return RTDM.getDatabase().get_summary();
+}
+
 void RTInterface::destroyRT()
 {
   destroyRT(true);

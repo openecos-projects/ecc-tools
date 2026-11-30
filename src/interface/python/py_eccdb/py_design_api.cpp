@@ -6,6 +6,9 @@
 #include <zlib.h>
 
 #include <array>
+#include <cstdlib>
+#include <map>
+#include <set>
 #include <fstream>
 
 #include "ThumbnailRenderer.h"
@@ -21,6 +24,7 @@
 #include "lef/AbstractLefExporter.h"
 #include "lef/LefCombinedImporter.h"
 #include "tcl/MacroTclExporter.h"
+#include "tech/TechStore.h"
 #include "verilog/VerilogNetlistExporter.h"
 
 namespace python_interface::sdk {
@@ -280,13 +284,115 @@ struct InstanceMetrics
   double area = 0.0;
 };
 
+double ratio(double part, double whole)
+{
+  return whole > 0 ? part / whole : 0.0;
+}
+
+void appendRoutingSummary(py::dict& result, const ChipSession& session, int dbu)
+{
+  using namespace py::literals;
+  struct WireMetrics {
+    int64_t length = 0;
+    size_t segments = 0;
+    size_t patches = 0;
+  };
+  std::map<uint32_t, WireMetrics> wire_layers;
+  std::map<uint32_t, size_t> via_layers;
+  const auto& tech = session.technology();
+  const auto& netlist = session.design().netlistStorage();
+  const auto& routing = session.design().routingStorage();
+  size_t nets = 0, signals = 0, clocks = 0, pins = 0, vias = 0, layer_vias = 0;
+  int64_t signal_length = 0, clock_length = 0;
+  WireMetrics total;
+
+  const auto count_via_layers = [&](ShapeHandle id) {
+    // A definition can contain several cut rectangles on the same layer.
+    std::set<uint32_t> cuts;
+    (void) routing.forEachViaLayerBounds(id, [&](TechLayerId layer, Rect) {
+      if (tech.cutLayerStorage().contains(TechCutLayerId{layer.entity()})) {
+        cuts.insert(layer.packed());
+      }
+    }, true);
+    for (auto layer : cuts) {
+      ++via_layers[layer];
+      ++layer_vias;
+    }
+  };
+  for (const auto net : netlist.regularNets()) {
+    const auto use = netlist.net(net).use;
+    const bool signal = use == DesignSignalUse::kSignal || use == DesignSignalUse::kNone;
+    const bool clock = use == DesignSignalUse::kClock;
+    ++nets;
+    signals += signal;
+    clocks += clock;
+    pins += netlist.instanceTerms(net).size() + netlist.blockTerms(net).size();
+    int64_t length = 0;
+    for (const auto wire : routing.wireIds(net)) {
+      routing.forEachShape(wire, [&](ShapeHandle id, const DesignRouteShape& shape, const auto*) {
+        if (const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry)) {
+          const auto begin = segment->begin.position;
+          const auto end = segment->end.position;
+          const auto distance = std::abs(int64_t{end.x} - begin.x) + std::abs(int64_t{end.y} - begin.y);
+          auto& layer = wire_layers[shape.layer.packed()];
+          layer.length += distance;
+          ++layer.segments;
+          ++total.segments;
+          length += distance;
+        } else if (std::holds_alternative<DesignRoutePatch>(shape.geometry)) {
+          ++wire_layers[shape.layer.packed()].patches;
+          ++total.patches;
+        } else if (std::holds_alternative<DesignRouteVia>(shape.geometry)) {
+          ++vias;
+          count_via_layers(id);
+        }
+      });
+    }
+    total.length += length;
+    if (signal) signal_length += length;
+    if (clock) clock_length += length;
+  }
+  for (const auto net : netlist.specialNets()) {
+    for (const auto wire : routing.wireIds(net)) {
+      routing.forEachShape(wire, [&](ShapeHandle id, const DesignRouteShape& shape, const auto*) {
+        if (std::holds_alternative<DesignRouteVia>(shape.geometry)) count_via_layers(id);
+      });
+    }
+  }
+  const auto microns = [dbu](int64_t length) { return ratio(length, dbu); };
+  const auto wire_length = microns(total.length);
+  result["Nets"] = py::dict("num_total"_a = nets, "num_signal"_a = signals, "num_clock"_a = clocks, "num_pins"_a = pins,
+                            "num_segment"_a = total.segments + total.patches + vias, "num_via"_a = vias,
+                            "num_wire"_a = total.segments, "num_patch"_a = total.patches, "wire_len"_a = wire_length,
+                            "wire_len_signal"_a = microns(signal_length), "ratio_signal"_a = ratio(microns(signal_length), wire_length),
+                            "wire_len_clock"_a = microns(clock_length), "ratio_clock"_a = ratio(microns(clock_length), wire_length));
+
+  py::list routing_layers, cut_layers;
+  const auto& layers = tech.layerSequence();
+  for (size_t order = 0; order < layers.size(); ++order) {
+    const auto layer = layers[order];
+    const auto& name = tech.layerInfo(layer).name;
+    if (tech.routingLayerStorage().contains(TechRoutingLayerId{layer.entity()})) {
+      const auto& stats = wire_layers[layer.packed()];
+      const auto length = microns(stats.length);
+      routing_layers.append(py::dict("layer_name"_a = name, "layer_order"_a = order, "wire_len"_a = length,
+                                     "wire_ratio"_a = ratio(length, wire_length), "wire_num"_a = stats.segments, "patch_num"_a = stats.patches));
+    } else if (tech.cutLayerStorage().contains(TechCutLayerId{layer.entity()})) {
+      const auto count = via_layers[layer.packed()];
+      cut_layers.append(py::dict("layer_name"_a = name, "layer_order"_a = order, "via_num"_a = count,
+                                 "via_ratio"_a = ratio(count, layer_vias)));
+    }
+  }
+  result["Layers"] = py::dict("num_layers"_a = layers.size(), "num_layers_routing"_a = routing_layers.size(),
+                              "num_layers_cut"_a = cut_layers.size(), "routing_layers"_a = routing_layers, "cut_layers"_a = cut_layers);
+}
+
 py::dict reportSummary(Database& database)
 {
   using namespace py::literals;
   const auto& session = database.session();
   const auto freeze = session.design().freezeReads();
   const PhysicalDesignService physical(session.context());
-  const auto ratio = [](double part, double whole) { return whole > 0 ? part / whole : 0.0; };
   const auto dbu = physical.hasDesignInfo() ? physical.databaseUnitsPerMicron() : 0;
   const auto microns = [dbu](double value) { return dbu > 0 ? value / dbu : 0.0; };
   const auto die = physical.hasDieArea() ? physical.dieBounds() : Rect{};
@@ -296,21 +402,26 @@ py::dict reportSummary(Database& database)
   const auto core_area = microns(microns(core.area()));
   enum Category { kTotal, kMacros, kLogic, kPads, kClock };
   std::array<InstanceMetrics, 5> metrics;
+  double functional_area = 0.0;
   physical.forEachInstance([&](auto, const DesignInstance& instance, auto terms) {
     using Type = LibraryCellMasterType;
     const auto& master = physical.master(instance.master);
+    const auto area = microns(master.width) * microns(master.height);
     const auto add = [&](Category category) {
       auto& metric = metrics[category];
       ++metric.count;
       metric.pins += terms.size();
-      metric.area += microns(master.width) * microns(master.height);
+      metric.area += area;
     };
     add(kTotal);
+    const bool filler = instance.source == DesignInstanceSource::kDist || master.core_filler || master.pad_filler
+                        || master.type == Type::kCoreSpacer || master.type == Type::kPadSpacer;
+    if (!filler) functional_area += area;
     if (master.type >= Type::kBlock && master.type <= Type::kBlockSoft) {
       add(kMacros);
     } else if (master.type >= Type::kPad && master.type <= Type::kPadAreaIo) {
       add(kPads);
-    } else {
+    } else if (!filler) {
       add(kLogic);
     }
     for (const auto term : terms) {
@@ -338,10 +449,11 @@ py::dict reportSummary(Database& database)
   result["Design Layout"] = py::dict("design_dbu"_a = dbu, "die_area"_a = die_area, "core_area"_a = core_area,
                                      "die_bounding_width"_a = microns(die.width()), "die_bounding_height"_a = microns(die.height()),
                                      "core_bounding_width"_a = microns(core.width()), "core_bounding_height"_a = microns(core.height()),
-                                     "die_usage"_a = ratio(total.area, die_area), "core_usage"_a = ratio(total.area, core_area));
+                                     "die_usage"_a = ratio(functional_area, die_area), "core_usage"_a = ratio(functional_area, core_area));
   result["Design Statis"] = py::dict("num_instances"_a = total.count, "num_iopins"_a = netlist.ioPinCount(),
                                      "num_nets"_a = netlist.regularNets().size(), "num_pdn"_a = netlist.specialNets().size());
   result["Instances"] = std::move(instances);
+  appendRoutingSummary(result, session, dbu);
   return result;
 }
 

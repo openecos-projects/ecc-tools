@@ -238,6 +238,11 @@ auto CTSAPI::lastStatus() -> CTSStatus
 }
 
 
+auto CTSAPI::outputSummary() -> QorSummary
+{
+  return getInst()._initialized ? CTSDM.getEvaluationState().summary : QorSummary{};
+}
+
 auto CTSAPI::outputClockTiming() -> std::vector<CTSTimingClock>
 {
   std::vector<CTSTimingClock> clock_timing;

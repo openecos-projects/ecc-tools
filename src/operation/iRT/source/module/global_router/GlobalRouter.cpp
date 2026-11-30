@@ -736,27 +736,6 @@ void GlobalRouter::cleanupDetourNets()
              monitor.getStatsInfo());
 }
 
-void GlobalRouter::uploadGRResult()
-{
-  for (GRNet& net : net_list_) {
-    int32_t net_idx = net.get_origin_net()->get_net_idx();
-    std::vector<Segment<LayerCoord>>& result_list = RTDM.getDatabase().get_net_global_result_map()[net_idx];
-    result_list.reserve(result_list.size() + net.get_tree().wire_list.size() + net.get_tree().via_list.size());
-    for (const GRWireSegment& wire_segment : net.get_tree().wire_list) {
-      if (wire_segment.first == wire_segment.second) {
-        continue;
-      }
-      result_list.emplace_back(wire_segment.first, wire_segment.second);
-    }
-    for (const GRViaStack& via_stack : net.get_tree().via_list) {
-      if (via_stack.bottom_layer_idx >= via_stack.top_layer_idx) {
-        continue;
-      }
-      result_list.emplace_back(LayerCoord(via_stack.coord, via_stack.bottom_layer_idx), LayerCoord(via_stack.coord, via_stack.top_layer_idx));
-    }
-  }
-}
-
 void GlobalRouter::reportDetourStat(const std::string& stage)
 {
   GridMap<PlanarRect>& gcell_map = RTDM.getDatabase().get_gcell_map();
@@ -770,88 +749,6 @@ void GlobalRouter::reportDetourStat(const std::string& stage)
     routed_length_map[net.get_origin_net()->get_net_idx()] = routed_length;
   }
   DetourStat::report(routed_length_map, RTDM.getDatabase().get_net_steiner_length_map(), RTDM.getDatabase().get_net_list(), stage);
-}
-
-bool GlobalRouter::reportAndCheckRoutingOverflow() const
-{
-  constexpr double kMaxEdgeOverflow = 4.0;
-  constexpr double kMaxTotalOverflowRatio = 0.01;
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-
-  double total_supply = 0.0;
-  double total_demand = 0.0;
-  double total_overflow = 0.0;
-  double max_overflow = 0.0;
-  int32_t overflow_edge_num = 0;
-
-  fort::char_table summary_table;
-  summary_table.set_cell_text_align(fort::text_align::right);
-  summary_table << fort::header << "routing"
-                << "supply"
-                << "demand"
-                << "overflow"
-                << "max_overflow"
-                << "overflow_edge" << fort::endr;
-
-  for (int32_t layer_idx = grid_graph_.getBottomLayerIdx(); layer_idx <= grid_graph_.getTopLayerIdx(); layer_idx++) {
-    GRLayerUsage layer_usage = grid_graph_.getLayerUsage(layer_idx);
-    summary_table << routing_layer_list[layer_idx].get_layer_name() << layer_usage.supply << layer_usage.demand << layer_usage.overflow
-                  << layer_usage.max_overflow << layer_usage.overflow_edge_num << fort::endr;
-    total_supply += layer_usage.supply;
-    total_demand += layer_usage.demand;
-    total_overflow += layer_usage.overflow;
-    max_overflow = std::max(max_overflow, layer_usage.max_overflow);
-    overflow_edge_num += layer_usage.overflow_edge_num;
-  }
-  summary_table << fort::header << "Total" << total_supply << total_demand << total_overflow << max_overflow << overflow_edge_num << fort::endr;
-
-  RTUTIL.printTableList({summary_table});
-
-  double total_overflow_limit = kMaxTotalOverflowRatio * total_supply;
-  if (max_overflow >= kMaxEdgeOverflow || total_overflow > total_overflow_limit) {
-    RTLOG.warn(Loc::current(), "Routing stopped after global routing due to congestion. Max edge overflow: ", max_overflow, " (must be < ",
-               kMaxEdgeOverflow, "), total overflow: ", total_overflow, " (must be <= ", total_overflow_limit, ", ", 100.0 * kMaxTotalOverflowRatio,
-               "% of total usable supply ", total_supply, ").");
-    return false;
-  }
-  return true;
-}
-
-void GlobalRouter::reportSupplyReserve(const std::string& stage) const
-{
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-
-  double total_raw_supply = 0.0;
-  double total_blocked_demand = 0.0;
-  double total_reserved_supply = 0.0;
-  double total_usable_supply = 0.0;
-  int32_t total_reserved_edge_num = 0;
-
-  fort::char_table reserve_table;
-  reserve_table.set_cell_text_align(fort::text_align::right);
-  reserve_table << fort::header << "routing"
-                << "raw_supply"
-                << "blocked"
-                << "reserved"
-                << "usable"
-                << "reserved_edge" << fort::endr;
-
-  for (int32_t layer_idx = grid_graph_.getBottomLayerIdx(); layer_idx <= grid_graph_.getTopLayerIdx(); layer_idx++) {
-    GRLayerUsage layer_usage = grid_graph_.getLayerUsage(layer_idx);
-    reserve_table << routing_layer_list[layer_idx].get_layer_name() << layer_usage.raw_supply << layer_usage.blocked_demand << layer_usage.reserved_supply
-                  << layer_usage.supply << layer_usage.reserved_edge_num << fort::endr;
-    total_raw_supply += layer_usage.raw_supply;
-    total_blocked_demand += layer_usage.blocked_demand;
-    total_reserved_supply += layer_usage.reserved_supply;
-    total_usable_supply += layer_usage.supply;
-    total_reserved_edge_num += layer_usage.reserved_edge_num;
-  }
-  reserve_table << fort::header << "Total" << total_raw_supply << total_blocked_demand << total_reserved_supply << total_usable_supply
-                << total_reserved_edge_num << fort::endr;
-
-  RTUTIL.printTableList({reserve_table});
-  RTLOG.info(Loc::current(), stage, ": raw supply ", total_raw_supply, ", blocked ", total_blocked_demand, ", reserved ", total_reserved_supply, ", usable ",
-             total_usable_supply, ", reserved edge num ", total_reserved_edge_num);
 }
 
 bool GlobalRouter::isLayerInRange(int32_t layer_idx) const

@@ -33,6 +33,8 @@
 
 namespace icts {
 
+struct QorSummary;
+
 class CtsDesignSource;
 
 #define CTS_API_INST (icts::CTSAPI::getInst())
@@ -136,6 +138,7 @@ class CTSAPI
   static auto lastStatus() -> CTSStatus;
 
   // Feature API
+  static auto outputSummary() -> QorSummary;
   static auto outputClockTiming() -> std::vector<CTSTimingClock>;
   static auto outputClockGraph() -> CTSClockGraph;
   CTSAPI(const CTSAPI& other) = delete;

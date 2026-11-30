@@ -33,6 +33,7 @@
 
 namespace irt {
 class RTDesignSource;
+class Summary;
 class RoutingLayer;
 class CutLayer;
 class Violation;
@@ -79,6 +80,7 @@ class RTInterface
     return _early_route_congestion;
   }
   bool runRT();
+  [[nodiscard]] const Summary& summary() const;
   void destroyRT();
   // Releases a partially initialized run without publishing routing results.
   // Callers use this after an algorithm failure before detaching the source.

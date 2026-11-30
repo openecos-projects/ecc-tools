@@ -45,7 +45,7 @@ target_include_directories(
   PRIVATE
   ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
   ${ICTS_DATA_MANAGER}
-  ${HOME_DATABASE}/manager/parser
+  ${HOME_DATABASE}/parsers
 )
 
 target_include_directories(

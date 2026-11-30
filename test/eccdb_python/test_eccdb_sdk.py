@@ -379,3 +379,92 @@ def test_ics55_v2_gcd(tmp_path):
     png = tmp_path / "gcd.png"
     restored.render_thumbnail_png(png, width=320, height=240)
     assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_report_summary_excludes_fillers_and_counts_regular_routing(db, lefs, tmp_path):
+    tech, cells = lefs
+    layers = """
+LAYER CUT12
+  TYPE CUT ;
+  SPACING 0.1 ;
+END CUT12
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END M2
+VIA V12 DEFAULT
+  LAYER M1 ;
+    RECT -0.05 -0.05 0.05 0.05 ;
+  LAYER CUT12 ;
+    RECT -0.02 -0.02 0.02 0.02 ;
+  LAYER M2 ;
+    RECT -0.05 -0.05 0.05 0.05 ;
+END V12
+"""
+    spacers = """
+MACRO FILL
+  CLASS CORE SPACER ;
+  SIZE 1 BY 1 ;
+  SITE CORE ;
+END FILL
+"""
+    tech_path = tmp_path / "routing.lef"
+    tech_path.write_text(tech.read_text().replace("END LIBRARY", layers + "END LIBRARY"))
+    cells_path = tmp_path / "spacer.lef"
+    cells_path.write_text(cells.read_text().replace("END LIBRARY", spacers + "END LIBRARY"))
+    filled_def = tmp_path / "filled.def"
+    filled_def.write_text(
+        (tmp_path / "placed.def").read_text()
+        .replace("COMPONENTS 2", "COMPONENTS 4")
+        .replace(
+            "END COMPONENTS",
+            "- F0 FILL + PLACED ( 0 0 ) N ;\n"
+            "- F1 BUF + SOURCE DIST + PLACED ( 3000 0 ) N ;\nEND COMPONENTS",
+        )
+        .replace("( U1 A ) + USE SIGNAL", "( U1 A ) + USE CLOCK")
+        .replace("( 1950 500 ) ( 2050 500 )", "( 1950 500 ) ( 2050 500 ) V12 RECT ( -20 -20 20 20 )")
+    )
+
+    baseline = db.report_summary()
+    filled = eccdb.Database.open_lef_def([tech_path, cells_path], filled_def).report_summary()
+    assert filled["Design Layout"] == baseline["Design Layout"]
+    assert filled["Design Layout"]["core_usage"] == filled["Design Layout"]["die_usage"] == 0.5
+    assert filled["Instances"]["logic"]["num"] == filled["Instances"]["logic"]["area"] == 2
+    assert filled["Instances"]["total"]["num"] == filled["Design Statis"]["num_instances"] == 4
+    assert filled["Nets"] == {
+        "num_total": 3, "num_signal": 2, "num_clock": 1, "num_pins": 6,
+        "num_segment": 5, "num_via": 1, "num_wire": 3, "num_patch": 1,
+        "wire_len": 2.1, "wire_len_signal": 2.0, "ratio_signal": 2.0 / 2.1,
+        "wire_len_clock": 0.1, "ratio_clock": 0.1 / 2.1,
+    }
+    assert filled["Layers"] == {
+        "num_layers": 3,
+        "num_layers_routing": 2,
+        "num_layers_cut": 1,
+        "routing_layers": [
+            {"layer_name": "M1", "layer_order": 0, "wire_len": 2.1, "wire_ratio": 1.0, "wire_num": 3, "patch_num": 0},
+            {"layer_name": "M2", "layer_order": 2, "wire_len": 0.0, "wire_ratio": 0.0, "wire_num": 0, "patch_num": 1},
+        ],
+        "cut_layers": [
+            {"layer_name": "CUT12", "layer_order": 1, "via_num": 1, "via_ratio": 1.0},
+        ],
+    }
+
+
+def test_unrouted_summary_has_zero_ratios():
+    summary = eccdb.Database.create_empty().report_summary()
+    assert summary["Nets"]["wire_len"] == summary["Nets"]["ratio_signal"] == summary["Nets"]["ratio_clock"] == 0.0
+
+
+def test_clear_drc_attaches_empty_archive_chunk(db, tmp_path):
+    db.packs.clear_drc_violations()
+    path = tmp_path / "clean.edb"
+    db.write_binary(path)
+    bundle = path.read_bytes()
+    toc_offset, chunk_count = struct.unpack_from("<QI", bundle, 48)
+    kinds = {struct.unpack_from("<I", bundle, toc_offset + i * 40)[0] for i in range(chunk_count)}
+    assert 0x000E in kinds  # PackDrcPod
+    assert eccdb.Database.open_binary(path).packs.drc_violations() == []
