@@ -1,6 +1,9 @@
 #pragma once
 
+#include <unistd.h>
+
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -25,7 +28,7 @@ class GeometryDisplayWriter
   };
 
   GeometryDisplayWriter(const std::filesystem::path& path, nlohmann::json metadata, Encoding encoding)
-      : _path(path), _temporary(path.string() + ".tmp"), _encoding(encoding)
+      : _path(path), _temporary(temporaryPath(path)), _encoding(encoding)
   {
     for (const auto* field : {"kind", "key", "label"}) {
       if (!metadata.contains(field) || !metadata[field].is_string() || metadata[field].get<std::string>().empty())
@@ -35,7 +38,8 @@ class GeometryDisplayWriter
     if (text.size() > 1024 * 1024)
       throw std::runtime_error("Geometry display metadata exceeds 1 MiB");
     _metadata_size = static_cast<uint32_t>(text.size());
-    std::filesystem::create_directories(path.parent_path());
+    if (!path.parent_path().empty())
+      std::filesystem::create_directories(path.parent_path());
     _output.exceptions(std::ios::badbit | std::ios::failbit);
     try {
       _output.open(_temporary, std::ios::binary | std::ios::trunc);
@@ -113,6 +117,12 @@ class GeometryDisplayWriter
   }
 
  private:
+  static std::filesystem::path temporaryPath(const std::filesystem::path& path)
+  {
+    static std::atomic<uint64_t> sequence{0};
+    return path.string() + ".tmp." + std::to_string(getpid()) + "." + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+  }
+
   static void sanitize(nlohmann::json& value)
   {
     if (value.is_number_float() && !std::isfinite(value.get<double>())) {

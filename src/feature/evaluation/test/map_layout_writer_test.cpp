@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "GeometryDisplayWriter.h"
 #include "utility/logger/Logger.hpp"
 namespace {
 std::vector<std::string> readLines(const std::filesystem::path& path)
@@ -22,6 +23,12 @@ std::vector<std::string> readLines(const std::filesystem::path& path)
     lines.push_back(line);
   }
   return lines;
+}
+
+std::string readBytes(const std::filesystem::path& path)
+{
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
 void expectEqual(const std::string& actual, const std::string& expected, const std::string& message)
@@ -110,7 +117,12 @@ int main()
   const auto gcell_info = out_dir / "gcell.info";
   {
     std::ofstream file(gcell_info);
-    file << "0,0,100,200,110,210\n0,1,100,210,110,220\n"
+    file << "grid_x,grid_y,lx,ly,ux,uy\n"
+            "0,0,100,200,110,210\n0,1, 100,210,+110,220\r\n"
+            "1,0,,200,120,210\n"
+            "1,0,110junk,200,120,210\n"
+            "1,0,2147483648,200,120,210\n"
+            "1,0,110,200,100,210\n"
             "1,0,110,200,120,210\n1,1,110,210,120,220\n"
             "2,0,120,200,130,210\n2,1,120,210,130,220\n"
             "3,0,130,200,140,210\n";
@@ -135,6 +147,36 @@ int main()
   if (std::filesystem::exists(gcell_dir / "new_overflow.gdisplay")) {
     return 1;
   }
+  const auto previous_binary = readBytes(gcell_dir / "layout.glayout");
+  const std::vector<ieval::MapLayoutCell> invalid = {{0, 0, 0, 0, 100, 200, 50, 60}};
+  if (ieval::writeMapLayoutCsv(gcell_dir.string(), invalid) || readLines(gcell_dir / "layout.csv") != egr_lines
+      || readBytes(gcell_dir / "layout.glayout") != previous_binary)
+    return 1;
+
+  const auto blocked = out_dir / "blocked";
+  std::filesystem::create_directories(blocked / "layout.glayout");
+  if (ieval::writeMapLayoutCsv(blocked.string(), gcell_layout) || std::filesystem::exists(blocked / "layout.csv")
+      || !std::filesystem::is_directory(blocked / "layout.glayout"))
+    return 1;
+  for (const auto& entry : std::filesystem::directory_iterator(blocked)) {
+    if (entry.path().filename().string().starts_with(".layout-"))
+      return 1;
+  }
+
+  // Keep two writers open for the same destination and publish them in order.
+  using Writer = ecc::geometry::GeometryDisplayWriter;
+  const auto shared = out_dir / "shared.gdisplay";
+  Writer first(shared, {{"kind", "test"}, {"key", "first"}, {"label", "First writer"}}, Writer::Encoding::kRecords);
+  first.record(1);
+  Writer second(shared, {{"kind", "test"}, {"key", "second"}, {"label", "Second writer"}}, Writer::Encoding::kRecords);
+  second.record(2);
+  first.finish();
+  if (readBytes(shared).find("\"key\":\"first\"") == std::string::npos)
+    return 1;
+  second.finish();
+  if (readBytes(shared).find("\"key\":\"second\"") == std::string::npos)
+    return 1;
+
   std::filesystem::remove_all(out_dir);
   return 0;
 }
