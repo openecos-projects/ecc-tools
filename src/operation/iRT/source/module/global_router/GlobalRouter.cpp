@@ -17,8 +17,12 @@
 #include "GlobalRouter.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <numeric>
 #include <set>
 #include <string>
 #include <utility>
@@ -83,6 +87,36 @@ double getRoutedLength(const GRNet& net, GridMap<PlanarRect>& gcell_map, int32_t
     routed_length += RTUTIL.getManhattanDistance(first_rect.getMidPoint(), second_rect.getMidPoint()) / micron_dbu;
   }
   return routed_length;
+}
+
+void reportACE(const GRGridGraph& grid_graph)
+{
+  constexpr std::array kPercentList{0.5, 1.0, 2.0, 5.0};
+  std::vector<double> utilization_list;
+  for (int32_t layer_idx = grid_graph.getBottomLayerIdx(); layer_idx <= grid_graph.getTopLayerIdx(); layer_idx++) {
+    const GridMap<GRWireEdge>& edge_map = grid_graph.getEdgeMap(layer_idx);
+    for (int32_t x = 0; x < edge_map.get_x_size(); x++) {
+      for (int32_t y = 0; y < edge_map.get_y_size(); y++) {
+        const GRWireEdge& edge = edge_map[x][y];
+        double capacity = edge.getUsableSupply();
+        if (capacity > 0.0) {
+          utilization_list.push_back(edge.getDemand() / capacity);
+        }
+      }
+    }
+  }
+
+  size_t top_edge_num = static_cast<size_t>(std::ceil(kPercentList.back() * utilization_list.size() / 100.0));
+  std::partial_sort(utilization_list.begin(), utilization_list.begin() + top_edge_num, utilization_list.end(), std::greater<double>());
+  for (double percent : kPercentList) {
+    size_t edge_num = static_cast<size_t>(std::ceil(percent * utilization_list.size() / 100.0));
+    if (edge_num == 0) {
+      RTLOG.info(Loc::current(), "ACE(", percent, ", 100%) = N/A, edges = ", edge_num);
+      continue;
+    }
+    double total_utilization = std::accumulate(utilization_list.begin(), utilization_list.begin() + edge_num, 0.0);
+    RTLOG.info(Loc::current(), "ACE(", percent, ", 100%) = ", 100.0 * total_utilization / edge_num, "%, edges = ", edge_num);
+  }
 }
 
 }  // namespace
@@ -795,6 +829,7 @@ bool GlobalRouter::reportAndCheckRoutingOverflow() const
   summary_table << fort::header << "Total" << total_supply << total_demand << total_overflow << max_overflow << overflow_edge_num << fort::endr;
 
   RTUTIL.printTableList({summary_table});
+  reportACE(grid_graph_);
 
   double total_overflow_limit = kMaxTotalOverflowRatio * total_supply;
   if (max_overflow >= kMaxEdgeOverflow || total_overflow > total_overflow_limit) {
