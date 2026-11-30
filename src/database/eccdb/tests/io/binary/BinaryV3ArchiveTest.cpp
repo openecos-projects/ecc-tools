@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sstream>
@@ -103,6 +105,28 @@ END PINPROPERTIES
     return path;
   }
 };
+
+TEST(BinaryV3ArchiveTest, RejectsCorruptedClockTreeRangesAndIndices)
+{
+  Fixture fixture;
+  std::vector<BinaryV3Chunk> chunks;
+  detail::encodePacks(chunks, fixture.session);
+  const auto clock = std::ranges::find_if(chunks, [](const auto& chunk) {
+    return chunk.entry.chunk_type == static_cast<uint32_t>(kPackClockTreePod);
+  });
+  ASSERT_NE(clock, chunks.end());
+  constexpr auto clock_offset = sizeof(ClockTreeMetaRecord);
+  constexpr auto root_offset = clock_offset + sizeof(ClockRecord);
+  for (const auto offset : {offsetof(ClockTreeMetaRecord, rc_corner_offset),
+                            clock_offset + offsetof(ClockRecord, node_first),
+                            clock_offset + offsetof(ClockRecord, edge_count),
+                            clock_offset + offsetof(ClockRecord, root_node_count), root_offset}) {
+    auto corrupted = *clock;
+    std::memset(corrupted.bytes.data() + offset, 0xff, sizeof(uint32_t));
+    ChipSession restored;
+    EXPECT_THROW(detail::restorePack(corrupted, restored), std::runtime_error) << offset;
+  }
+}
 
 std::vector<uint32_t> kinds(const std::vector<BinaryV3Chunk>& chunks)
 {

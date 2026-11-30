@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 
+#include "CtsClockTraceEccdb.h"
+#include "CtsWritebackRollback.h"
 #include "CtsEccdbAdapter.hh"
 
 #include <algorithm>
@@ -54,8 +56,7 @@ constexpr double kOppositeSwitchingCouplingFactor = 2.0;
 
 auto isOutputLike(LibraryMasterTermDirection direction) -> bool
 {
-  return direction == LibraryMasterTermDirection::kOutput || direction == LibraryMasterTermDirection::kOutputTriState
-         || direction == LibraryMasterTermDirection::kInOut;
+  return direction == LibraryMasterTermDirection::kOutput || direction == LibraryMasterTermDirection::kOutputTriState;
 }
 
 auto isLogicMaster(LibraryCellMasterType type) -> bool
@@ -288,6 +289,13 @@ auto resolveDriverIndex(const std::vector<NativeEndpoint>& endpoints) -> std::op
       candidates.push_back(index);
     }
   }
+  if (candidates.empty()) {
+    for (std::size_t index = 0U; index < endpoints.size(); ++index) {
+      if (endpoints[index].is_instance && endpoints[index].instance_direction == LibraryMasterTermDirection::kInOut) {
+        candidates.push_back(index);
+      }
+    }
+  }
   return candidates.size() == 1U ? std::optional<std::size_t>{candidates.front()} : std::nullopt;
 }
 
@@ -400,13 +408,9 @@ class NativeDesignMaterializer
     _net_by_id.clear();
 
     for (const auto& target : targets) {
-      const auto net_id = _physical.findRegularNet(target.clock_net_name);
-      if (!net_id) {
-        ::icts::Logger::getInst().warn(::icts::Loc::current(), "CTS native input: SDC target net \"", target.clock_net_name,
-                                       "\" is not in EccDB.");
-        return false;
-      }
-      if (!materializeClock(target.clock_name, target.clock_net_name, net_id)) {
+      if (!materializeClock(target)) {
+        _design.clearClocks();
+        _design.clearTopologyObjects();
         return false;
       }
     }
@@ -414,51 +418,105 @@ class NativeDesignMaterializer
   }
 
  private:
-  auto materializeClock(const std::string& clock_name, const std::string& clock_net_name, DesignNetId net_id) -> bool
+  auto materializeClock(const ::icts::ClockTraceClockTarget& target) -> bool
   {
-    auto* clock = _design.makeClock(clock_name, clock_net_name);
-    if (clock == nullptr) {
-      return false;
-    }
-    clock->set_clock_source(nullptr);
-    clock->set_clock_source_net(nullptr);
-    clock->clear_loads();
-    clock->clearMembership();
+    auto* clock = _design.makeClock(target.clock_name, target.clock_net_name);
+    if (!clock) return false;
+    auto* root = materializeNet(target.clock_net_name);
+    if (!root) return false;
+    clock->set_clock_source(root->get_driver());
+    clock->set_clock_source_net(root);
 
-    auto* net = ensureNet(net_id);
-    if (net == nullptr) {
-      return false;
-    }
-    net->set_driver(nullptr);
-    net->set_loads({});
-    clock->set_clock_source_net(net);
-
-    const auto endpoints = collectEndpoints(_physical, net_id);
-    const auto driver_index = resolveDriverIndex(endpoints);
-    if (!driver_index.has_value()) {
-      ::icts::Logger::getInst().warn(::icts::Loc::current(), "CTS native input: clock net \"", clock_net_name,
-                                     "\" has no unique driver.");
-      return false;
-    }
-
-    std::vector<::icts::Pin*> loads;
-    loads.reserve(endpoints.size() - 1U);
-    for (std::size_t index = 0U; index < endpoints.size(); ++index) {
-      auto* pin = ensurePin(endpoints[index]);
-      if (pin == nullptr) {
+    std::unordered_set<::icts::Pin*> propagation_inputs;
+    for (const auto& step : target.propagation_steps) {
+      auto* input = materializeNet(step.input_net_name);
+      auto* output = materializeNet(step.output_net_name);
+      auto* inst = _design.findInst(step.inst_name);
+      if (!input || !output || !inst) return false;
+      const auto input_pin = std::ranges::find_if(input->get_loads(), [&](auto* pin) {
+        return pin->get_inst() == inst && pin->get_name() == step.input_pin_name;
+      });
+      auto* output_pin = output->get_driver();
+      if (input_pin == input->get_loads().end() || output_pin->get_inst() != inst || output_pin->get_name() != step.output_pin_name) {
         return false;
       }
+
+      using TraceKind = ::icts::ClockTracePropagationKind;
+      using PropagationKind = ::icts::ClockPropagationKind;
+      auto kind = PropagationKind::kBuffer;
+      switch (step.kind) {
+        case TraceKind::kBuffer: break;
+        case TraceKind::kInverter: kind = PropagationKind::kInverter; break;
+        case TraceKind::kClockGate: kind = PropagationKind::kClockGate; break;
+        case TraceKind::kIoPad:
+          kind = PropagationKind::kIoPad;
+          inst->set_type(::icts::InstType::kIoPad);
+          (*input_pin)->set_type(::icts::PinType::kIn);
+          break;
+        case TraceKind::kClockMux:
+          kind = PropagationKind::kClockMux;
+          inst->set_type(::icts::InstType::kMux);
+          break;
+      }
+      output_pin->set_type(::icts::PinType::kOut);
+      if (input != root) clock->add_net(input);
+      if (output != root) clock->add_net(output);
+      const auto status = clock->addPropagationArc({.inst = inst, .input_pin = *input_pin, .output_pin = output_pin, .kind = kind,
+          .origin = ::icts::ClockPropagationOrigin::kTracedInput,
+          .path_buffer_weight = kind == PropagationKind::kClockGate ? 0 : 1});
+      if (!status.ok()) {
+        ::icts::Logger::getInst().warn(::icts::Loc::current(), "CTS native input: ", status.message);
+        return false;
+      }
+      propagation_inputs.insert(*input_pin);
+    }
+
+    const auto add_loads = [&](const ::icts::Net& net) {
+      for (auto* pin : net.get_loads()) {
+        if (!propagation_inputs.contains(pin) || pin->get_inst()->is_clock_gate()) clock->add_load(pin);
+      }
+    };
+    if (target.terminal_net_names.empty()) add_loads(*root);
+    for (const auto& name : target.terminal_net_names) {
+      auto* net = materializeNet(name);
+      if (!net) return false;
+      if (net != root) clock->add_net(net);
+      add_loads(*net);
+    }
+    return true;
+  }
+
+  auto materializeNet(const std::string& name) -> ::icts::Net*
+  {
+    const auto net_id = _physical.findRegularNet(name);
+    if (!net_id) return nullptr;
+    if (const auto iter = _net_by_id.find(idKey(net_id)); iter != _net_by_id.end()) return iter->second;
+    auto* net = ensureNet(net_id);
+    if (!net) return nullptr;
+
+    const auto endpoints = collectEndpoints(_physical, net_id);
+    const auto driver = resolveDriverIndex(endpoints);
+    if (!driver) {
+      ::icts::Logger::getInst().warn(::icts::Loc::current(), "CTS native input: clock net \"", name, "\" has no unique driver.");
+      return nullptr;
+    }
+
+    for (std::size_t index = 0; index < endpoints.size(); ++index) {
+      auto* pin = ensurePin(endpoints[index]);
+      if (!pin) return nullptr;
       pin->set_net(net);
-      if (index == *driver_index) {
+      if (index == *driver) {
         net->set_driver(pin);
-        clock->set_clock_source(pin);
+      } else if (pin->is_io()) {
+        net->add_ignore_load(pin);
       } else {
-        loads.push_back(pin);
+        if (pin->get_inst()->get_type() == ::icts::InstType::kUnknown) {
+          pin->get_inst()->set_type(::icts::InstType::kBoundaryLoad);
+        }
+        net->add_load(pin);
       }
     }
-    net->set_loads(loads);
-    clock->set_loads(loads);
-    return true;
+    return net;
   }
 
   auto ensureNet(DesignNetId net_id) -> ::icts::Net*
@@ -669,7 +727,7 @@ auto appendNativeTimingNode(const NativeEndpoint& endpoint, idb::LibCell* lib_ce
 
   ::icts::WrapperTimingNode node;
   node.pin_name = endpoint.debug_name;
-  node.inst_name = endpoint.is_instance ? endpoint.debug_name.substr(0, endpoint.debug_name.find('/')) : std::string{};
+  node.inst_name = endpoint.is_instance ? endpoint.debug_name.substr(0, endpoint.debug_name.rfind('/')) : std::string{};
   node.cell_master = endpoint.cell_master;
   node.port_name = endpoint.port_name;
   node.top_level = !endpoint.is_instance;
@@ -810,13 +868,13 @@ auto makeNativeRoutingAuthority(const PhysicalDesignService& physical, int32_t d
         return candidate.info != nullptr && candidate.info->name == anchor_name;
       });
     } else if (anchor_level.has_value()) {
-      // Routing levels exclude CUT layers.  A legacy ordinal is only useful
-      // when the technology has no exact routing-level match; combining both
-      // predicates in one search can select an earlier sequence match over a
-      // later, exact routing level.
-      iter = std::ranges::find_if(candidates, [&](const Candidate& candidate) { return candidate.level == *anchor_level; });
-      if (iter == candidates.end()) {
-        iter = std::ranges::find_if(candidates, [&](const Candidate& candidate) { return candidate.sequence + 1U == *anchor_level; });
+      // The one-based signal anchor indexes the interconnect stack,
+      // including cuts. LEF masterslice and overlap layers precede it.
+      auto first = candidates.front().sequence;
+      physical.forEachCutLayer([&](auto, uint32_t sequence, const auto&, const auto&) { first = std::min(first, sequence); });
+      if (*anchor_level > 0U) {
+        const auto sequence = uint64_t{first} + *anchor_level - 1U;
+        iter = std::ranges::find_if(candidates, [&](const Candidate& candidate) { return candidate.sequence >= sequence; });
       }
     }
     if (iter == candidates.end()) {
@@ -829,7 +887,7 @@ auto makeNativeRoutingAuthority(const PhysicalDesignService& physical, int32_t d
     anchor_index = static_cast<std::size_t>(std::distance(candidates.begin(), iter));
   }
   result.anchor_name = candidates[anchor_index].info == nullptr ? std::string{} : candidates[anchor_index].info->name;
-  result.anchor_order = candidates[anchor_index].level;
+  result.anchor_order = candidates[anchor_index].sequence;
   for (std::size_t index = anchor_index; index < candidates.size(); ++index) {
     const auto& candidate = candidates[index];
     if (candidate.info == nullptr || candidate.layer == nullptr) {
@@ -1065,8 +1123,8 @@ std::optional<::icts::WrapperCellGeometry> CtsEccdbAdapter::queryInstGeometry(co
     return ::icts::WrapperCellGeometry{.name = instance.name,
                                        .cell_master = master.name,
                                        .origin = ::icts::Point<int>{instance.origin.x, instance.origin.y},
-                                       .width_dbu = static_cast<int32_t>(master.width),
-                                       .height_dbu = static_cast<int32_t>(master.height)};
+                                       .width_dbu = static_cast<int32_t>(isQuarterTurnOrientation(instance.orientation) ? master.height : master.width),
+                                       .height_dbu = static_cast<int32_t>(isQuarterTurnOrientation(instance.orientation) ? master.width : master.height)};
   } catch (const std::exception&) {
     return std::nullopt;
   }
@@ -1088,8 +1146,8 @@ std::vector<::icts::WrapperCellGeometry> CtsEccdbAdapter::collectLogicCellGeomet
         geometries.push_back(::icts::WrapperCellGeometry{.name = instance.name,
                                                           .cell_master = master.name,
                                                           .origin = ::icts::Point<int>{instance.origin.x, instance.origin.y},
-                                                          .width_dbu = static_cast<int32_t>(master.width),
-                                                          .height_dbu = static_cast<int32_t>(master.height)});
+                                                          .width_dbu = static_cast<int32_t>(isQuarterTurnOrientation(instance.orientation) ? master.height : master.width),
+                                                          .height_dbu = static_cast<int32_t>(isQuarterTurnOrientation(instance.orientation) ? master.width : master.height)});
       });
   return geometries;
 }
@@ -1391,12 +1449,7 @@ std::optional<::icts::Wrapper::WireCapacitanceProfile> CtsEccdbAdapter::queryWir
       }
       const auto timing_type = arc->get_timing_type();
       if (nativeIsCombinationalArc(arc)) {
-        if (!node_index.contains(input_name) && !node_index.contains(output_name)) {
-          continue;
-        }
-        if (!input_term || !output_term || !netlist.instanceTerm(input_term).net || !netlist.instanceTerm(output_term).net
-            || !node_index.contains(input_name) || !node_index.contains(output_name)) {
-          ++result.unsupported_arc_count;
+        if (!node_index.contains(input_name) || !node_index.contains(output_name)) {
           continue;
         }
         result.arcs.push_back(::icts::WrapperTimingArc{.inst_name = instance.name,
@@ -1411,8 +1464,7 @@ std::optional<::icts::Wrapper::WireCapacitanceProfile> CtsEccdbAdapter::queryWir
         continue;
       }
       if ((timing_type == idb::LibArc::TimingType::kRisingEdge || timing_type == idb::LibArc::TimingType::kFallingEdge) && node_index.contains(output_name)) {
-        if (!input_term || !output_term || input_name.empty() || output_name.empty()) {
-          ++result.unsupported_arc_count;
+        if (!input_term || !output_term || !netlist.instanceTerm(input_term).net) {
           continue;
         }
         result.launches.push_back(::icts::WrapperTimingLaunch{.inst_name = instance.name,
@@ -1425,8 +1477,7 @@ std::optional<::icts::Wrapper::WireCapacitanceProfile> CtsEccdbAdapter::queryWir
         continue;
       }
       if ((arc->isSetupArc() != 0U || arc->isHoldArc() != 0U) && node_index.contains(output_name)) {
-        if (!input_term || !output_term || input_name.empty() || output_name.empty()) {
-          ++result.unsupported_arc_count;
+        if (!input_term || !output_term || !netlist.instanceTerm(input_term).net) {
           continue;
         }
         result.checks.push_back(::icts::WrapperTimingCheck{.inst_name = instance.name,
@@ -1483,11 +1534,6 @@ std::optional<::icts::Wrapper::WireCapacitanceProfile> CtsEccdbAdapter::queryWir
                           return std::tie(check.clock_pin, check.data_pin, check.kind, check.clock_transition);
                         }).begin(),
                      result.checks.end());
-  if (result.unsupported_arc_count > 0U) {
-    result.status = ::icts::WrapperTimingGraphStatus::kUnsupported;
-    result.diagnostic = "native Liberty arcs cannot be joined to live EccDB instance terms";
-    return result;
-  }
   result.status = ::icts::WrapperTimingGraphStatus::kComplete;
   const auto total_runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - graph_start).count();
   result.logic_rc_construction_runtime_s = logic_rc_runtime_s;
@@ -1497,123 +1543,11 @@ std::optional<::icts::Wrapper::WireCapacitanceProfile> CtsEccdbAdapter::queryWir
 
 ::icts::ClockTraceBuild CtsEccdbAdapter::traceSdcClocks(const ::icts::SdcClockTraceInput& input) const
 {
-  ::icts::ClockTraceBuild build;
   if (!isDesignReady() || input.clock_data == nullptr) {
-    build.status = ::icts::ClockTraceBuildStatusCode::kAmbiguousOwnership;
-    build.message = "native_clock_trace_requires_eccdb_context_and_sdc_data";
-    return build;
+    return {.status = ::icts::ClockTraceBuildStatusCode::kAmbiguousOwnership,
+            .message = "native_clock_trace_requires_eccdb_context_and_sdc_data"};
   }
-
-  const auto& netlist = _context->design().netlistStorage();
-  const PhysicalDesignService physical{*_context};
-  std::map<std::string, std::vector<DesignNetId>> nets_by_clock;
-  std::map<std::string, std::string> owner_by_net_name;
-
-  const auto resolve_ref = [&](const ::icts::SdcObjectRef& ref) {
-    std::vector<DesignNetId> result;
-    std::unordered_set<uint64_t> resolved_net_ids;
-    const auto& name = ref.name;
-    if (name.empty()) {
-      return result;
-    }
-    const auto append = [&result, &resolved_net_ids](DesignNetId net) {
-      if (net && resolved_net_ids.insert(net.packed()).second) {
-        result.push_back(net);
-      }
-    };
-    switch (ref.kind) {
-      case ::icts::SdcObjectKind::kNet:
-        append(physical.findRegularNet(name));
-        break;
-      case ::icts::SdcObjectKind::kPort:
-        netlist.forEachBlockTerm([&](DesignBlockTermId, const DesignBlockTerm& port) {
-          if (port.name == name) {
-            append(port.net);
-          }
-        });
-        break;
-      case ::icts::SdcObjectKind::kPin:
-        netlist.forEachInstance([&](DesignInstanceId instance_id, const DesignInstance& instance, std::span<const DesignInstancePinId>) {
-          for (const auto term_id : netlist.instanceTerms(instance_id)) {
-            const auto& term = netlist.instanceTerm(term_id);
-            const auto& master_term = _context->library()->masterTermStorage().masterTerm(term.master_term);
-            if (instance.name + "/" + master_term.name == name) {
-              append(term.net);
-            }
-          }
-        });
-        break;
-      case ::icts::SdcObjectKind::kClock:
-        if (const auto iter = nets_by_clock.find(name); iter != nets_by_clock.end()) {
-          for (const auto net : iter->second) {
-            append(net);
-          }
-        }
-        break;
-      case ::icts::SdcObjectKind::kUnknown:
-        if (const auto net = physical.findRegularNet(name); net) {
-          append(net);
-        }
-        break;
-    }
-    return result;
-  };
-
-  for (const auto& declaration : input.clock_data->clocks) {
-    if (declaration.is_virtual || declaration.clock_name.empty()) {
-      continue;
-    }
-    std::vector<DesignNetId> resolved_nets;
-    std::unordered_set<uint64_t> resolved_net_ids;
-    const auto& refs = declaration.targets.empty() ? declaration.generated_sources : declaration.targets;
-    for (const auto& ref : refs) {
-      for (const auto net : resolve_ref(ref)) {
-        if (resolved_net_ids.insert(net.packed()).second) {
-          resolved_nets.push_back(net);
-        }
-      }
-    }
-
-    if (resolved_nets.empty()) {
-      build.summary.records.push_back(::icts::ClockTraceRecord{.clock_name = declaration.clock_name,
-                                                                 .status = "rejected",
-                                                                 .target_kind = "native",
-                                                                 .reason = "sdc_target_not_found_in_eccdb",
-                                                                 .clock_kind = declaration.kind == ::icts::SdcClockDecl::Kind::kGenerated ? "generated" : "primary",
-                                                                 .master_clock_name = declaration.master_clock_name.empty() ? "n/a" : declaration.master_clock_name});
-      continue;
-    }
-
-    nets_by_clock[declaration.clock_name] = resolved_nets;
-    for (const auto net : resolved_nets) {
-      const auto& net_data = netlist.net(net);
-      const auto owner = owner_by_net_name.find(net_data.name);
-      if (owner != owner_by_net_name.end() && owner->second != declaration.clock_name) {
-        build.status = ::icts::ClockTraceBuildStatusCode::kAmbiguousOwnership;
-        build.message = "native_clock_trace_ambiguous_net:" + net_data.name;
-        build.summary.records.push_back(::icts::ClockTraceRecord{.clock_name = declaration.clock_name,
-                                                                   .net_name = net_data.name,
-                                                                   .status = "ambiguous",
-                                                                   .target_kind = "native",
-                                                                   .reason = build.message,
-                                                                   .clock_kind = declaration.kind == ::icts::SdcClockDecl::Kind::kGenerated ? "generated" : "primary",
-                                                                   .master_clock_name = declaration.master_clock_name.empty() ? "n/a" : declaration.master_clock_name});
-        continue;
-      }
-      owner_by_net_name.emplace(net_data.name, declaration.clock_name);
-      build.output.clock_targets.push_back(::icts::ClockTraceClockTarget{.clock_name = declaration.clock_name,
-                                                                            .clock_net_name = net_data.name});
-      build.summary.records.push_back(::icts::ClockTraceRecord{.clock_name = declaration.clock_name,
-                                                                 .net_name = net_data.name,
-                                                                 .status = "accepted",
-                                                                 .target_kind = "native",
-                                                                 .reason = "sdc_target_resolved_in_eccdb",
-                                                                 .clock_kind = declaration.kind == ::icts::SdcClockDecl::Kind::kGenerated ? "generated" : "primary",
-                                                                 .master_clock_name = declaration.master_clock_name.empty() ? "n/a" : declaration.master_clock_name,
-                                                                 .dominance = "native_direct"});
-    }
-  }
-  return build;
+  return traceNativeClocks(PhysicalDesignService{*_context}, *input.clock_data, _liberty_cell_lookup);
 }
 
 bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::vector<::icts::ClockTraceClockTarget>& clock_targets)
@@ -1625,6 +1559,8 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
     NativeDesignMaterializer materializer{*_context, _liberty_cell_lookup, design};
     return materializer.materialize(clock_targets);
   } catch (const std::exception& error) {
+    design.clearClocks();
+    design.clearTopologyObjects();
     ::icts::Logger::getInst().warn(::icts::Loc::current(), "CTS native input failed while materializing EccDB clock objects: ", error.what());
     return false;
   }
@@ -1644,6 +1580,7 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
     return summary;
   }
 
+  const auto write = _context->writeGuard();
   auto& netlist = _context->design().netlistStorage();
   auto& library = *_context->library();
   const auto& masters = library.cellMasterStorage();
@@ -1737,6 +1674,7 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
   try {
     InstanceService instance_service{*_context};
     ConnectivityService connectivity_service{*_context};
+    CtsWritebackRollback rollback(*_context, instances.size(), nets.size());
 
     for (const auto& plan : instances) {
       const auto existing = netlist.findInstance(plan.cts->get_name());
@@ -1746,15 +1684,14 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
         if (!is_timing_instance) {
           continue;
         }
+        rollback.rememberInstance(existing);
         if (current.master != plan.master) {
           instance_service.swapMasterCompatible(existing, plan.master);
         }
-        if (is_timing_instance) {
-          instance_service.place(existing, Point{plan.cts->get_location().get_x(), plan.cts->get_location().get_y()}, DesignOrientation::kN,
-                                 DesignPlacementStatus::kPlaced);
-        }
+        instance_service.place(existing, Point{plan.cts->get_location().get_x(), plan.cts->get_location().get_y()}, DesignOrientation::kN,
+                               DesignPlacementStatus::kPlaced);
       } else {
-        static_cast<void>(instance_service.create(DesignInstance{.name = plan.cts->get_name(),
+        rollback.created_instances.push_back(instance_service.create(DesignInstance{.name = plan.cts->get_name(),
                                                                    .master = plan.master,
                                                                    .origin = Point{plan.cts->get_location().get_x(), plan.cts->get_location().get_y()},
                                                                    .orientation = DesignOrientation::kN,
@@ -1784,7 +1721,10 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
         if (source && source != binding.net) {
           throw std::logic_error("CTS PG binding changed during instance writeback");
         }
-        connectivity_service.connect(term, binding.net);
+        if (!source) {
+          rollback.added_pg_bindings.emplace_back(term, binding.net);
+          connectivity_service.connect(term, binding.net);
+        }
       }
     }
 
@@ -1792,8 +1732,10 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
       auto net = netlist.findRegularNet(cts_net->get_name());
       if (!net) {
         net = connectivity_service.createNet(DesignNet{.name = cts_net->get_name(), .use = DesignSignalUse::kClock, .source = DesignNetSource::kTiming});
+        rollback.created_nets.push_back(net);
         ++summary.inserted_net_count;
       } else {
+        rollback.rememberNet(net);
         auto properties = netlist.net(net);
         properties.use = DesignSignalUse::kClock;
         connectivity_service.setNetProperties(net, std::move(properties));
@@ -1814,6 +1756,7 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
           }
           instance_terms.push_back(term);
           if (const auto source = netlist.instanceTerm(term).net; source && source != net) {
+            rollback.rememberNet(source);
             allowed_source_nets.push_back(source);
           }
         } else {
@@ -1823,12 +1766,16 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
           }
           block_terms.push_back(term);
           if (const auto source = netlist.blockTerm(term).net; source && source != net) {
+            rollback.rememberNet(source);
             allowed_source_nets.push_back(source);
           }
         }
       };
       append_pin(cts_net->get_driver());
       for (const auto* load : cts_net->get_loads()) {
+        append_pin(load);
+      }
+      for (const auto* load : cts_net->get_ignore_loads()) {
         append_pin(load);
       }
       std::sort(instance_terms.begin(), instance_terms.end(), [](const auto lhs, const auto rhs) { return lhs.packed() < rhs.packed(); });
@@ -1839,7 +1786,10 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
       allowed_source_nets.erase(std::unique(allowed_source_nets.begin(), allowed_source_nets.end()), allowed_source_nets.end());
       connectivity_service.replaceNetConnections(net, instance_terms, block_terms, allowed_source_nets);
     }
+    rollback.commit();
   } catch (const std::exception& error) {
+    summary.inserted_inst_count = 0;
+    summary.inserted_net_count = 0;
     summary.reason = error.what();
     return summary;
   }

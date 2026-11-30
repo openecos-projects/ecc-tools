@@ -205,6 +205,32 @@ EarlyRouteCongestionGrid EarlyRouter::route(std::map<std::string, std::any> conf
       grid.overflow.push_back(h.get_overflow() + v.get_overflow());
     }
   }
+  if (const auto option = config_map.find("-collect_egr_metrics");
+      er_model.get_er_com_param().get_stage() >= ERStage::kEgr3D && option != config_map.end()
+      && std::any_cast<bool>(option->second)) {
+    grid.reported_horizontal_overflow.resize(cells);
+    grid.reported_vertical_overflow.resize(cells);
+    for (auto& layer : RTDM.getDatabase().get_routing_layer_list()) {
+      const auto index = layer.get_layer_idx();
+      const auto& edges = layer.isPreferH() ? er_model.get_layer_h_edge_map()[index] : er_model.get_layer_v_edge_map()[index];
+      auto& overflow = layer.isPreferH() ? grid.reported_horizontal_overflow : grid.reported_vertical_overflow;
+      for (int32_t y = 0; y < edges.get_y_size(); ++y) {
+        for (int32_t x = 0; x < edges.get_x_size(); ++x) {
+          overflow[static_cast<std::size_t>(y) * grid.gcell_x + x] += getReportedOverflow(edges, x, y);
+        }
+      }
+    }
+    for (auto& entry : RTDM.getDatabase().get_net_global_result_map()) {
+      for (auto& segment : entry.second) {
+        const auto& first = segment.get_first();
+        const auto& second = segment.get_second();
+        if (first.get_layer_idx() == second.get_layer_idx()) {
+          grid.wire_length_dbu += RTUTIL.getManhattanDistance(gcells[first.get_x()][first.get_y()].getMidPoint(),
+                                                            gcells[second.get_x()][second.get_y()].getMidPoint());
+        }
+      }
+    }
+  }
   return grid;
 }
 

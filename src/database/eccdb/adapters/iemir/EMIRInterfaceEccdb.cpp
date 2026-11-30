@@ -24,6 +24,7 @@
 #include "PowerWireSegment.hpp"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/geometry/RouteViaArray.h"
 #include "storage/design/DesignStore.h"
 #include "storage/library/LibraryStore.h"
 #include "storage/tech/TechStore.h"
@@ -235,9 +236,7 @@ void appendRouteShape(PowerNet& power_net, const eccdb::PhysicalDesignService& p
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
           appendRectangle(power_net, physical, shape.layer, geometry.rectangle);
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
-          appendVia(power_net, physical,
-                    {.tech_via = geometry.via.tech_via, .design_via = geometry.via.design_via, .origin = geometry.origin.position,
-                     .orientation = geometry.via.orientation});
+          eccdb::forEachRouteViaPlacement(geometry, [&](const auto& via) { appendVia(power_net, physical, via); });
         }
       },
       shape.geometry);
@@ -250,8 +249,8 @@ void appendPin(PowerNet& power_net, const uint64_t instance_id, const eccdb::Des
   target.set_instance_id(instance_id);
   target.set_pin_name(instance.name + ":" + term.name);
   target.set_layer_idx(layerIndex(rectangle.layer));
-  target.set_x((rectangle.rectangle.ll_x + rectangle.rectangle.ur_x) / 2);
-  target.set_y((rectangle.rectangle.ll_y + rectangle.rectangle.ur_y) / 2);
+  target.set_x((int64_t{rectangle.rectangle.ll_x} + rectangle.rectangle.ur_x) / 2);
+  target.set_y((int64_t{rectangle.rectangle.ll_y} + rectangle.rectangle.ur_y) / 2);
   target.set_low_x(rectangle.rectangle.ll_x);
   target.set_low_y(rectangle.rectangle.ll_y);
   target.set_high_x(rectangle.rectangle.ur_x);
@@ -265,8 +264,8 @@ void appendIoPin(PowerNet& power_net, const eccdb::DesignIoPin& pin, const eccdb
   PowerPin target;
   target.set_pin_name(pin.name);
   target.set_layer_idx(layerIndex(rectangle.layer));
-  target.set_x((rectangle.rectangle.ll_x + rectangle.rectangle.ur_x) / 2);
-  target.set_y((rectangle.rectangle.ll_y + rectangle.rectangle.ur_y) / 2);
+  target.set_x((int64_t{rectangle.rectangle.ll_x} + rectangle.rectangle.ur_x) / 2);
+  target.set_y((int64_t{rectangle.rectangle.ll_y} + rectangle.rectangle.ur_y) / 2);
   target.set_low_x(rectangle.rectangle.ll_x);
   target.set_low_y(rectangle.rectangle.ll_y);
   target.set_high_x(rectangle.rectangle.ur_x);

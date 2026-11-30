@@ -615,7 +615,10 @@ void cutMjDef(DatabaseContext& context, imj::MJConfigMap& config)
 {
   CutSource source(context);
   imj::DEFCutter::initInst();
+  struct CutterScope
+  {
+    ~CutterScope() { imj::DEFCutter::destroyInst(); }
+  } cutter_scope;
   MJDC.cut(config, &source);
-  imj::DEFCutter::destroyInst();
 }
 }  // namespace eccdb::adapters

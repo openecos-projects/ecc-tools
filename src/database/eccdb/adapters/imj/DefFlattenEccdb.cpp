@@ -549,7 +549,13 @@ void Flattener::copyLeaf(Scope& scope, DesignInstanceId id, const DesignInstance
 {
   auto value = source;
   value.name = uniqueName(scope.prefix + source.name, [&](auto name) { return _target.netlistStorage().findInstance(name); });
-  value.origin = scope.transform.point(source.origin);
+  const auto& master = _library.cellMasterStorage().cellMaster(source.master);
+  const bool rotated = isQuarterTurnOrientation(source.orientation);
+  const auto width = static_cast<int32_t>(rotated ? master.height : master.width);
+  const auto height = static_cast<int32_t>(rotated ? master.width : master.height);
+  const auto bounds_in_scope = scope.transform.rectangle(
+      {source.origin.x, source.origin.y, source.origin.x + width, source.origin.y + height});
+  value.origin = {bounds_in_scope.ll_x, bounds_in_scope.ll_y};
   value.orientation = scope.transform.orient(source.orientation);
   if (value.region) value.region = scope.regions.at(value.region);
   std::vector<Rect> bounds;

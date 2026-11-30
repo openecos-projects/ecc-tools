@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include "adapters/common/NativeStageMutex.h"
+#include "adapters/common/ParallelLibertyLoader.h"
 #include <optional>
 #include <stdexcept>
 #include <unordered_set>
@@ -17,17 +19,11 @@ namespace eccdb {
 
 struct PlaceSession::LibertyInputs
 {
-  explicit LibertyInputs(const std::vector<std::string>& paths)
+  explicit LibertyInputs(const std::vector<std::string>& paths) : owners(adapters::loadLibertyLibrariesParallel(paths))
   {
-    for (const auto& path : paths) {
-      idb::LibertyReader reader(path.c_str());
-      if (!reader.readLib() || !reader.linkLib())
-        throw std::runtime_error("cannot parse Liberty file " + path);
-      auto library = reader.takeLib();
-      if (!library)
-        throw std::runtime_error("Liberty parser returned no library for " + path);
+    libraries.reserve(owners.size());
+    for (const auto& library : owners) {
       libraries.push_back(library.get());
-      owners.push_back(std::move(library));
     }
   }
 
@@ -48,6 +44,7 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
 {
   if (mode != "full_rebuild" && mode != "incremental_sizing")
     throw std::invalid_argument("unknown placement timing refresh mode");
+  std::lock_guard sta_lock(adapters::nativeStageMutex());
   const auto guard = _db->context().freezeReads();
   const auto revision = _db->context().revision();
   if (mode == "incremental_sizing" && _timing && _timing_revision == revision)
@@ -57,8 +54,6 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
   if (_options.liberty_paths.empty())
     throw std::invalid_argument("placement timing requires Liberty files");
   auto geometry = physicalTableLocked();
-  static std::mutex sta_mutex;
-  std::lock_guard sta_lock(sta_mutex);
   if (STAI.isInitialized())
     throw std::runtime_error("another STA session is active");
   if (!_liberty)
@@ -94,7 +89,7 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
       _liberty->parasitics.reset();
 
       const PhysicalDesignService physical(_db->context());
-      std::unordered_set<uint32_t> changed;
+      std::unordered_set<uint64_t> changed;
       for (auto id : _sizing_instances)
         changed.insert(id.packed());
       for (auto& [name, inst] : timing.network().instances()) {

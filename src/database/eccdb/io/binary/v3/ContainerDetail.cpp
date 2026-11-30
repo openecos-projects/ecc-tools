@@ -3,6 +3,8 @@
 #include "binary/v3/ContainerDetail.h"
 #include "binary/v3/BinaryV3Writer.h"
 
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 
@@ -112,15 +114,37 @@ std::vector<char> decompress(const BinaryV3ChunkEntry& entry, std::vector<char> 
   }
 #endif
   if (codec != BinaryCodec::kZlib) throw std::runtime_error("unsupported Binary v3 chunk codec");
-  if (entry.raw_bytes > std::numeric_limits<uLongf>::max() || data.size() > std::numeric_limits<uLong>::max()) {
-    throw std::runtime_error("Binary v3 zlib size exceeds host limits");
+  z_stream stream{};
+  if (inflateInit(&stream) != Z_OK) {
+    throw std::runtime_error("Binary v3 zlib initialization failed");
   }
-  std::vector<char> raw(entry.raw_bytes);
-  uLongf length = raw.size();
-  uLong input_length = data.size();
-  if (uncompress2(reinterpret_cast<Bytef*>(raw.data()), &length, reinterpret_cast<const Bytef*>(data.data()),
-                  &input_length) != Z_OK || length != raw.size() || input_length != data.size()) {
-    throw std::runtime_error("Binary v3 zlib decompression failed");
+  struct InflateScope
+  {
+    z_stream& stream;
+    ~InflateScope() { inflateEnd(&stream); }
+  } scope{stream};
+
+  std::vector<char> raw;
+  std::array<char, 64 * 1024> block;
+  std::size_t consumed = 0;
+  int result;
+  do {
+    if (stream.avail_in == 0 && consumed < data.size()) {
+      stream.avail_in = std::min<std::size_t>(data.size() - consumed, std::numeric_limits<uInt>::max());
+      stream.next_in = reinterpret_cast<Bytef*>(data.data() + consumed);
+      consumed += stream.avail_in;
+    }
+    stream.next_out = reinterpret_cast<Bytef*>(block.data());
+    stream.avail_out = block.size();
+    result = inflate(&stream, Z_NO_FLUSH);
+    const auto length = block.size() - stream.avail_out;
+    if ((result != Z_OK && result != Z_STREAM_END) || length > entry.raw_bytes - raw.size()) {
+      throw std::runtime_error("Binary v3 zlib decompression failed");
+    }
+    raw.insert(raw.end(), block.data(), block.data() + length);
+  } while (result != Z_STREAM_END);
+  if (raw.size() != entry.raw_bytes || consumed - stream.avail_in != data.size()) {
+    throw std::runtime_error("Binary v3 zlib size mismatch");
   }
   return raw;
 }

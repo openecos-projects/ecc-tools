@@ -58,7 +58,11 @@ std::size_t PlaceSession::applyPlacement(std::span<const double> x, std::span<co
       continue;
     const auto instance = _node_to_instance[i];
     const auto& inst = netlist.instance(instance);
-    const Point position{coordinate(x[i]), coordinate(y[i])};
+    if (inst.placement_status == DesignPlacementStatus::kCover)
+      continue;
+    const bool haloed = inst.flags & DesignInstanceFlag::kHasHalo;
+    const Point position{coordinate(x[i] + (haloed ? inst.halo.left : 0)),
+                         coordinate(y[i] + (haloed ? inst.halo.bottom : 0))};
     auto orient = inst.orientation;
     if (orient_mode == "row") {
       const auto row

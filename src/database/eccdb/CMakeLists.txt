@@ -269,19 +269,24 @@ set(_eccdb_export_targets
   eccdb_core_shared eccdb_core eccdb_entt eccdb_boost_pfr eccdb_viewer eccdb_sdk ${_eccdb_modules})
 
 # Licenses accompany both the native SDK and the Python runtime wheel.
+if(ECCDB_INSTALL_SDK)
+  set(_eccdb_license_dir "${CMAKE_INSTALL_DATADIR}/licenses/eccdb")
+else()
+  set(_eccdb_license_dir "ecc_tools_bin/licenses/eccdb")
+endif()
 install(FILES
   "${ECCDB_SOURCE_DIR}/LICENSE"
   "${ECCDB_SOURCE_DIR}/NOTICE"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/eccdb"
+  DESTINATION "${_eccdb_license_dir}"
 )
 install(FILES "${ECCDB_ECC_TOOLS_ROOT}/src/third_party/entt/LICENSE"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/eccdb/entt"
+  DESTINATION "${_eccdb_license_dir}/entt"
 )
 install(FILES
   "${ECCDB_ECC_TOOLS_ROOT}/src/third_party/lefdef/LICENSE"
   "${ECCDB_ECC_TOOLS_ROOT}/src/third_party/lefdef/lef/LICENSE.TXT"
   "${ECCDB_ECC_TOOLS_ROOT}/src/third_party/lefdef/def/LICENSE.TXT"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/eccdb/lefdef"
+  DESTINATION "${_eccdb_license_dir}/lefdef"
 )
 
 if(NOT ECCDB_INSTALL_SDK)

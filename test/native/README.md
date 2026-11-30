@@ -18,7 +18,7 @@ cmake -S . -B /path/to/native-build \
 
 The retired orchestration scripts and their instructions are archived outside
 the repository at
-`/home/zhuxu1/workspace/daily/2026年10月26日/merge-source-backup-20261026/original-native-removal-source.tar.gz`.
+`original-native-removal-source.tar.gz`.
 Their historical Tiny/RV64 results do not constitute a new run. Standalone
 iFP, iPW and iMJ probes and comparators below remain supported.
 

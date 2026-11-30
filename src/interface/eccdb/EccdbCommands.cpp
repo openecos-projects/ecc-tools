@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 // Copyright (c) 2026 Peng Cheng Laboratory
 
+#include "adapters/common/NativeStageMutex.h"
+#include "adapters/common/ParallelLibertyLoader.h"
 #include "EccdbCommands.h"
 
 #include <algorithm>
@@ -66,11 +68,6 @@ namespace {
 
 using Json = nlohmann::json;
 using ConfigMap = std::map<std::string, std::any>;
-
-// Operation interfaces own process-wide singleton state.  A scripting caller
-// may own many Database objects, but they cannot run native stages concurrently
-// until those interfaces become session based.
-std::mutex g_native_stage_mutex;
 
 [[nodiscard]] std::string lower(std::string value)
 {
@@ -398,22 +395,11 @@ std::mutex g_native_stage_mutex;
 class LibertyInputs
 {
  public:
-  explicit LibertyInputs(const std::vector<std::string>& paths)
+  explicit LibertyInputs(const std::vector<std::string>& paths) : _libraries(eccdb::adapters::loadLibertyLibrariesParallel(paths))
   {
-    _libraries.reserve(paths.size());
-    _raw.reserve(paths.size());
-    for (const auto& path : paths) {
-      if (path.empty()) throw std::invalid_argument("liberty_files contains an empty path");
-      idb::LibertyReader reader(path.c_str());
-      if (!reader.readLib() || !reader.linkLib()) {
-        throw std::runtime_error("failed to parse or link Liberty file: " + path);
-      }
-      auto library = reader.takeLib();
-      if (library == nullptr) {
-        throw std::runtime_error("Liberty parser returned no library for: " + path);
-      }
+    _raw.reserve(_libraries.size());
+    for (const auto& library : _libraries) {
       _raw.push_back(library.get());
-      _libraries.push_back(std::move(library));
     }
   }
 
@@ -796,7 +782,7 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
     throw std::invalid_argument("unsupported EccDB tool: " + requested_tool);
   }
 
-  std::scoped_lock lock{g_native_stage_mutex};
+  std::scoped_lock lock{eccdb::adapters::nativeStageMutex()};
   // iFP and iCTS own richer nested configuration documents. Passing either
   // through the generic map would duplicate its parser. CTS only accepts the
   // explicit frontend inputs below; change native CTS fields in its JSON file.

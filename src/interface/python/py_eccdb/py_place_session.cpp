@@ -71,8 +71,10 @@ py::dict exportTable(const std::shared_ptr<PlaceTable>& table)
           shape.front() = values.size() / stride;
           // NumPy treats a null pointer as an allocation request, even when the
           // array is empty. Keep the same capsule-based ownership in that case.
-          static T empty{};
-          return py::array_t<T>(shape, values.empty() ? &empty : values.data(), owner);
+          static const T empty{};
+          auto array = py::array_t<T>(shape, values.empty() ? &empty : values.data(), owner);
+          array.attr("flags").attr("writeable") = false;
+          return array;
         },
         column.data);
     result[py::str(key)] = array;

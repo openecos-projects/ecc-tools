@@ -109,7 +109,8 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     const auto type = physical.master(inst.master).type;
     const auto status = inst.placement_status;
     const bool fixed
-        = status == DesignPlacementStatus::kFixed || ((macro(type) || pad(type)) && status != DesignPlacementStatus::kUnplaced);
+        = status == DesignPlacementStatus::kFixed || status == DesignPlacementStatus::kCover
+          || ((macro(type) || pad(type)) && status != DesignPlacementStatus::kUnplaced);
     instances.push_back({id, static_cast<int32_t>(instances.size()), fixed});
   });
   // EnTT views iterate in reverse dense order. Consume insertion order to
@@ -119,7 +120,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     instances[i].ordinal = i;
   const auto fixed_begin = std::stable_partition(instances.begin(), instances.end(), [](const auto& row) { return !row.fixed; });
   const int32_t movable = static_cast<int32_t>(fixed_begin - instances.begin());
-  std::unordered_map<uint32_t, int32_t> instance_nodes, io_nodes;
+  std::unordered_map<uint64_t, int32_t> instance_nodes, io_nodes;
   PolygonSet bodies, halos, rows, blockages, rails, rail_density;
   for (const auto& entry : instances) {
     const auto& inst = netlist.instance(entry.id);
@@ -224,15 +225,17 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     const auto& term = netlist.blockTerm(id);
     PinCenter center;
     Point fallback{-1, -1};
+    bool placed = false;
     if (!term.pins.empty()) {
       const auto& pin = netlist.blockPin(term.pins.front());
-      if (pin.flags & DesignIoPinPortFlag::kHasPlacement)
+      placed = (pin.flags & DesignIoPinPortFlag::kHasPlacement) && pin.placement_status != DesignPlacementStatus::kUnplaced;
+      if (placed)
         fallback = pin.origin;
       if (pin.flags & DesignIoPinPortFlag::kExplicit)
         physical.forEachBlockPinGeometry(term.pins.front(), center.visitor());
     }
     Point point = center.value(fallback);
-    if ((point.x < 0 || point.y < 0) && term.net) {
+    if (!placed && term.net) {
       physical.forEachNetPin(term.net, {.instance_pin = [&](auto pin, const auto&, const auto& inst, const auto& master_term) {
                                if (master_term.name == "PAD" && pad(physical.master(inst.master).type)
                                    && inst.placement_status != DesignPlacementStatus::kUnplaced) {
@@ -257,7 +260,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   auto& net_pins = t.column<int32_t>("flat_net2pin_map");
   auto& net_start = t.column<int32_t>("flat_net2pin_start_map");
   auto& weights = t.column<float>("net_weights");
-  std::unordered_map<uint32_t, int32_t> instance_pins, block_pins;
+  std::unordered_map<uint64_t, int32_t> instance_pins, block_pins;
   int32_t movable_pins = 0;
   net_start.push_back(0);
   const auto regular_nets = netlist.regularNets();
@@ -338,7 +341,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   fence_map.assign(names.size(), std::numeric_limits<int32_t>::max());
   auto& region_boxes = t.column<int32_t>("flat_region_boxes", {4});
   auto& region_start = t.column<int32_t>("flat_region_boxes_start");
-  std::unordered_map<uint32_t, int32_t> fence_ids;
+  std::unordered_map<uint64_t, int32_t> fence_ids;
   const auto regions = constraints.regions();
   for (auto id : std::views::reverse(regions)) {
     const auto& region = constraints.region(id);

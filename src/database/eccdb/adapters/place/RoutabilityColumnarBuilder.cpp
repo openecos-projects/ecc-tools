@@ -1,47 +1,16 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
 #include <stdexcept>
 #include <unordered_map>
 
 #include "PlaceSession.h"
-#include "RTInterface.hpp"
-#include "adapters/irt/RTInterfaceEccdb.h"
+#include "adapters/irt/NativeEarlyRoute.h"
 #include "geometry/PhysicalDesignService.h"
 #include "session/ChipSession.h"
 
 namespace eccdb {
 namespace {
-
-class RoutingRun
-{
- public:
-  explicit RoutingRun(DatabaseContext& db)
-  {
-    auto pattern = (std::filesystem::temp_directory_path() / "eccdb-egr-XXXXXX").string();
-    const auto* directory = ::mkdtemp(pattern.data());
-    if (!directory)
-      throw std::runtime_error("cannot create early-router scratch directory");
-    path = directory;
-    try {
-      adapters::bindRtSource(RTI, &db);
-    } catch (...) {
-      std::filesystem::remove_all(path);
-      throw;
-    }
-  }
-
-  ~RoutingRun()
-  {
-    RTI.abortRT();
-    adapters::bindRtSource(RTI, static_cast<DatabaseContext*>(nullptr));
-    std::error_code error;
-    std::filesystem::remove_all(path, error);
-  }
-
-  std::string path;
-};
 
 double overlap(double low, double high, double other_low, double other_high)
 {
@@ -65,18 +34,17 @@ void PlaceSession::buildRoutability(PlaceTable& t)
   auto& widths = t.column<int32_t>("min_wire_widths");
   auto& spacings = t.column<int32_t>("min_wire_spacings");
   std::unordered_map<uint32_t, std::size_t> layer_index;
-  std::vector<std::vector<std::pair<DesignAxis, uint32_t>>> tracks;
+  std::vector<std::vector<std::pair<DesignAxis, int64_t>>> tracks;
   physical.forEachRoutingLayer([&](auto layer, auto, auto, const auto&, const TechRoutingLayer& rule) {
     layer_index.emplace(layer.packed(), widths.size());
     const auto width = rule.min_width > 0 ? rule.min_width : rule.width;
     widths.push_back(width);
     spacings.push_back(physical.routingSpacing(layer, width));
     int64_t tracks_x = 0, tracks_y = 0;
-    auto& layer_tracks = tracks.emplace_back();
     physical.forEachTrackGrid(layer, [&](auto, const DesignTrackGrid& grid) {
-      layer_tracks.emplace_back(grid.axis, grid.track_count);
       (grid.axis == DesignAxis::kX ? tracks_x : tracks_y) += grid.track_count;
     });
+    tracks.push_back({{DesignAxis::kX, tracks_x}, {DesignAxis::kY, tracks_y}});
     horizontal.push_back(tracks_y / (ny * dy));
     vertical.push_back(tracks_x / (nx * dx));
   });
@@ -137,26 +105,8 @@ std::shared_ptr<PlaceTable> PlaceSession::computeEgrCongestion(int nx, int ny, c
     throw std::invalid_argument("early-route stage must be egr2D, egr3D or edr");
   if (resolve != "low" && resolve != "high")
     throw std::invalid_argument("invalid congestion resolution");
-  static std::mutex router_mutex;
-  std::scoped_lock lock(_mutex, router_mutex);
-  const auto guard = _db->context().freezeReads();
-  const PhysicalDesignService physical(_db->context());
-  physical.forEachRegularNet([&](auto id, const DesignNet& net) {
-    if (net.use == DesignSignalUse::kPower || net.use == DesignSignalUse::kGround || net.use == DesignSignalUse::kAnalog)
-      return;
-    physical.forEachNetPin(id, {.instance_pin = [&](auto, const auto& term, const auto& instance, const auto&) {
-                             if (!physical.isPlaced(term.instance))
-                               throw std::invalid_argument("early routing requires placed instance " + instance.name);
-                           }});
-  });
-  RoutingRun run(_db->context());
-  RTI.initRT({{"-temp_directory_path", run.path},
-              {"-thread_number", _options.threads},
-              {"-output_inter_result", 0},
-              {"-enable_notification", 0},
-              {"-enable_timing", 0}});
-  RTI.runERT({{"-stage", stage}, {"-resolve_congestion", resolve}});
-  const auto& source = RTI.exportEarlyRouteCongestionGrid();
+  std::lock_guard lock(_mutex);
+  const auto source = adapters::runNativeEarlyRoute(_db->context(), _options.threads, stage, resolve);
   if (source.gcell_x <= 0 || source.gcell_y <= 0)
     throw std::runtime_error("early router returned an empty congestion grid");
   const auto [xl, yl, xh, yh] = source.die_bounds;

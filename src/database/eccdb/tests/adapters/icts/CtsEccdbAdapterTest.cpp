@@ -15,16 +15,19 @@
 
 #include "CtsEccdbAdapter.hh"
 #include "CTSAPI.hh"
+#include "Lib.hh"
 #include "Wrapper.hh"
 #include "adapter/sdc/ClockTrace.hh"
 #include "context/DatabaseContext.h"
 #include "design/Clock.hh"
 #include "design/Design.hh"
+#include "design/Inst.hh"
 #include "design/DesignStore.h"
 #include "design/netlist/storage/DesignNetlistStorage.h"
 #include "library/LibraryStore.h"
 #include "library/master_port/storage/MasterPortInput.h"
 #include "tech/TechStore.h"
+#include "service/instance/InstanceService.h"
 
 namespace eccdb {
 namespace {
@@ -277,6 +280,131 @@ TEST_F(NativeCtsEccdbAdapterTest, TracesSdcPortAndMaterializesWithoutIdbDesign)
   EXPECT_EQ(clock->get_loads().size(), 2U);
 }
 
+TEST_F(NativeCtsEccdbAdapterTest, TracesIcgAndMaterializesGatedSinks)
+{
+  idb::LibCell gate("ICG", nullptr);
+  gate.set_is_clock_gating_integrated_cell(true);
+  auto arc = std::make_unique<idb::LibArc>();
+  arc->set_src_port("CK");
+  arc->set_snk_port("Q");
+  arc->set_timing_type("combinational");
+  arc->set_timing_sense("positive_unate");
+  gate.addLibertyArc(std::move(arc));
+
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "ICG", .type = LibraryCellMasterType::kCore,
+                                                                   .width = 100, .height = 100});
+  static_cast<void>(library.masterTermStorage().createMasterTerm(
+      master, {.name = "CK", .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kClock}));
+  static_cast<void>(library.masterTermStorage().createMasterTerm(master, {.name = "Q", .direction = LibraryMasterTermDirection::kOutput}));
+  auto& netlist = design.netlistStorage();
+  const auto inst = InstanceService(*context).create({.name = "u_top/u_clk/u_gate", .master = master,
+                                                      .placement_status = DesignPlacementStatus::kPlaced});
+  const auto gated = netlist.createNet({.name = "gated"});
+  netlist.connect(netlist.findInstanceTerm(inst, "CK"), source_net);
+  netlist.connect(netlist.findInstanceTerm(inst, "Q"), gated);
+  netlist.disconnect(sink_two_clock);
+  netlist.connect(sink_two_clock, gated);
+  const auto output = netlist.createBlockTerm({.name = "clock_observer", .direction = DesignIoPinDirection::kOutput});
+  netlist.connect(output, gated);
+
+  auto source = makeSource({}, [&](const std::string& name) { return name == "ICG" ? &gate : nullptr; });
+  const auto data = makeClockData();
+  const auto trace = source->traceSdcClocks({.clock_data = &data});
+  ASSERT_TRUE(trace.ok()) << trace.message;
+  ASSERT_EQ(trace.output.clock_targets.size(), 1);
+  const auto& target = trace.output.clock_targets.front();
+  EXPECT_EQ(target.terminal_net_names, (std::vector<std::string>{"clk_src", "gated"}));
+  ASSERT_EQ(target.propagation_steps.size(), 1);
+  EXPECT_EQ(target.propagation_steps.front().kind, ::icts::ClockTracePropagationKind::kClockGate);
+
+  ::icts::Design materialized;
+  ASSERT_TRUE(source->readTraceClockTargets(materialized, trace.output.clock_targets));
+  ASSERT_TRUE(materialized.rebuildClockDAG());
+  const auto* clock = materialized.findClock("CLK", "clk_src");
+  ASSERT_NE(clock, nullptr);
+  ASSERT_EQ(clock->get_propagation_arcs().size(), 1);
+  EXPECT_EQ(clock->get_propagation_arcs().front().inst->get_name(), "u_top/u_clk/u_gate");
+  EXPECT_EQ(clock->get_loads().size(), 3);
+  ASSERT_EQ(clock->get_nets().size(), 1);
+  EXPECT_EQ(clock->get_nets().front()->get_ignore_loads().size(), 1);
+
+  auto stopped = data;
+  stopped.case_analyses.push_back({.value = ::icts::SdcCaseValue::kZero,
+      .objects = {{.kind = ::icts::SdcObjectKind::kPin, .name = "u_top/u_clk/u_gate/CK"}}});
+  const auto stopped_trace = source->traceSdcClocks({.clock_data = &stopped});
+  ASSERT_TRUE(stopped_trace.ok());
+  ASSERT_EQ(stopped_trace.output.clock_targets.size(), 1);
+  EXPECT_TRUE(stopped_trace.output.clock_targets.front().propagation_steps.empty());
+
+  auto generated = data;
+  generated.clocks.push_back({.kind = ::icts::SdcClockDecl::Kind::kGenerated, .clock_name = "GATED",
+      .targets = {{.kind = ::icts::SdcObjectKind::kPin, .name = "u_top/u_clk/u_gate/Q"}},
+      .master_clock_name = "CLK"});
+  const auto boundary = source->traceSdcClocks({.clock_data = &generated});
+  ASSERT_TRUE(boundary.ok());
+  ASSERT_EQ(boundary.output.clock_targets.size(), 2);
+  EXPECT_TRUE(boundary.output.clock_targets[0].propagation_steps.empty());
+  EXPECT_EQ(boundary.output.clock_targets[1].clock_net_name, "gated");
+
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, TimingGraphKeepsHierarchicalNameAndSkipsDisconnectedAndSupplyArcs)
+{
+  idb::LibLibrary liberty("test");
+  liberty.set_time_unit(idb::TimeUnit::kNS);
+  liberty.set_cap_unit(idb::CapacitiveUnit::kPF);
+  idb::LibCell buffer("BUF_X1", &liberty);
+  for (const auto* input : {"A", "P_SUPPLY", "G_RETURN"}) {
+    auto arc = std::make_unique<idb::LibArc>();
+    arc->set_src_port(input);
+    arc->set_snk_port("Y");
+    arc->set_timing_type("combinational");
+    buffer.addLibertyArc(std::move(arc));
+  }
+  auto add_port = [&](const char* name, const char* direction) {
+    auto port = std::make_unique<idb::LibPort>(name);
+    port->set_port_type(direction);
+    port->set_port_cap(0.001);
+    buffer.addLibertyPort(std::move(port));
+  };
+  add_port("A", "input");
+  add_port("Y", "output");
+
+  auto& netlist = design.netlistStorage();
+  netlist.disconnect(sink_one_clock);
+  netlist.disconnect(sink_two_clock);
+  const auto inst = InstanceService(*context).create({.name = "u_core/u_alu/u_buffer", .master = buffer_master,
+                                                      .placement_status = DesignPlacementStatus::kPlaced});
+  netlist.connect(netlist.findInstanceTerm(inst, "A"), source_net);
+  netlist.connect(netlist.findInstanceTerm(inst, "P_SUPPLY"), power_net);
+  netlist.connect(netlist.findInstanceTerm(inst, "G_RETURN"), ground_net);
+  auto source = makeSource({}, [&](const std::string& name) { return name == "BUF_X1" ? &buffer : nullptr; });
+  const auto graph = source->collectTimingGraph("M1", 1U);
+  ASSERT_EQ(graph.status, ::icts::WrapperTimingGraphStatus::kComplete) << graph.diagnostic;
+  const auto node = std::ranges::find(graph.nodes, "u_core/u_alu/u_buffer/A", &::icts::WrapperTimingNode::pin_name);
+  ASSERT_NE(node, graph.nodes.end());
+  EXPECT_EQ(node->inst_name, "u_core/u_alu/u_buffer");
+  EXPECT_EQ(graph.unsupported_arc_count, 0U);
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, ReportsRotatedLogicGeometry)
+{
+  auto source = makeSource();
+  auto instances = InstanceService(*context);
+  for (const auto orientation : {DesignOrientation::kE, DesignOrientation::kW, DesignOrientation::kFE, DesignOrientation::kFW}) {
+    instances.place(sink_one, {500, 100}, orientation, DesignPlacementStatus::kPlaced);
+    const auto geometry = source->queryInstGeometry("sink_one");
+    ASSERT_TRUE(geometry);
+    EXPECT_EQ(geometry->width_dbu, 100);
+    EXPECT_EQ(geometry->height_dbu, 200);
+    const auto cells = source->collectLogicCellGeometries();
+    const auto found = std::ranges::find(cells, "sink_one", &::icts::WrapperCellGeometry::name);
+    ASSERT_NE(found, cells.end());
+    EXPECT_EQ(found->width_dbu, 100);
+    EXPECT_EQ(found->height_dbu, 200);
+  }
+}
+
 TEST_F(NativeCtsEccdbAdapterTest, NamedSignalRoutingAnchorOverridesNumericCtsLayer)
 {
   // The CTS model layer need not identify the lowest signal metal.  In a
@@ -308,11 +436,9 @@ TEST_F(NativeCtsEccdbAdapterTest, NamedSignalRoutingAnchorOverridesNumericCtsLay
   EXPECT_EQ(invalid.signal_routing_authority.status, ::icts::WrapperSignalRoutingStatus::kAnchorUnavailable);
 }
 
-TEST_F(NativeCtsEccdbAdapterTest, NumericRoutingLevelWinsOverEarlierSequenceFallback)
+TEST_F(NativeCtsEccdbAdapterTest, NumericRoutingAnchorUsesStackSequenceIncludingCuts)
 {
-  // M2 has sequence 2, so the legacy ordinal fallback for 3 would select it
-  // first. M3 is the real routing level 3 and must take precedence. The CUT
-  // creates the meaningful sequence gap that exposed the old combined search.
+  // The third interconnect layer is M2 when the cut between M1 and M2 is included.
   static_cast<void>(technology.createCutLayer(TechLayerInfo{.name = "VIA1"}, TechCutLayer{.width = 90}));
   static_cast<void>(technology.createRoutingLayer(TechLayerInfo{.name = "M3"},
                                                   TechRoutingLayer{.direction = TechRoutingDirection::kHorizontal,
@@ -332,10 +458,10 @@ TEST_F(NativeCtsEccdbAdapterTest, NumericRoutingLevelWinsOverEarlierSequenceFall
   const auto graph = wrapper.collectTimingGraph(3U);
   const auto& authority = graph.signal_routing_authority;
   ASSERT_TRUE(authority.complete()) << authority.diagnostic;
-  EXPECT_EQ(authority.anchor_name, "M3");
-  EXPECT_EQ(authority.anchor_order, 3U);
+  EXPECT_EQ(authority.anchor_name, "M2");
+  EXPECT_EQ(authority.anchor_order, 2U);
   EXPECT_EQ(authority.horizontal->name, "M3");
-  EXPECT_EQ(authority.vertical->name, "M4");
+  EXPECT_EQ(authority.vertical->name, "M2");
 }
 
 TEST_F(NativeCtsEccdbAdapterTest, TracesOverlappingSdcReferencesOnlyOnceInFirstMatchOrder)
@@ -455,6 +581,27 @@ TEST_F(NativeCtsEccdbAdapterTest, WritesBufferTreeThroughServicesAndPreservesFan
   EXPECT_TRUE(containsId(netlist.instanceTerms(buffered_net_id), buffer_output_term));
   EXPECT_TRUE(containsId(netlist.instanceTerms(buffered_net_id), sink_one_clock));
   EXPECT_TRUE(containsId(netlist.instanceTerms(buffered_net_id), sink_two_clock));
+}
+
+TEST_F(NativeCtsEccdbAdapterTest, RollsBackClockWritebackAfterInvalidEndpoint)
+{
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design cts_design;
+  auto* clock = makeBufferedClockTree(wrapper, cts_design, "rollback_buffer");
+  ASSERT_NE(clock, nullptr);
+  auto* nonexistent = cts_design.makePin("nonexistent_port");
+  ASSERT_NE(nonexistent, nullptr);
+  clock->get_nets().front()->add_load(nonexistent);
+
+  const auto result = makeSource()->writeClocks(cts_design, {clock});
+  EXPECT_FALSE(result.success);
+  auto& netlist = design.netlistStorage();
+  EXPECT_FALSE(netlist.findInstance("rollback_buffer"));
+  EXPECT_FALSE(netlist.findRegularNet("clk_rollback_buffer"));
+  EXPECT_EQ(netlist.instanceTerm(sink_one_clock).net, source_net);
+  EXPECT_EQ(netlist.instanceTerm(sink_two_clock).net, source_net);
+  EXPECT_EQ(netlist.blockTerm(clock_port).net, source_net);
 }
 
 TEST_F(NativeCtsEccdbAdapterTest, RejectsAmbiguousPowerRailBindingsBeforeWritingClockTree)

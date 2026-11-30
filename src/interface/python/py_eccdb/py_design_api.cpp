@@ -8,10 +8,13 @@
 #include <array>
 #include <cstdlib>
 #include <map>
+#include <numeric>
 #include <set>
 #include <fstream>
 
 #include "ThumbnailRenderer.h"
+#include "adapters/irt/NativeEarlyRoute.h"
+#include "service/context/DatabaseContext.h"
 #include "binary/v3/ChunkData.h"
 #include "bindings.h"
 #include "def/DefDesignExporter.h"
@@ -420,7 +423,7 @@ py::dict reportSummary(Database& database)
     if (master.type >= Type::kBlock && master.type <= Type::kBlockSoft) {
       add(kMacros);
     } else if (master.type >= Type::kPad && master.type <= Type::kPadAreaIo) {
-      add(kPads);
+      if (!filler) add(kPads);
     } else if (!filler) {
       add(kLogic);
     }
@@ -499,6 +502,58 @@ py::dict placementEval(Database& database)
                   "placed_instances"_a = placed, "unplaced_instances"_a = unplaced);
 }
 
+struct OverflowStats
+{
+  int32_t max = 0;
+  double top_average = 0.0;
+  int64_t total = 0;
+};
+
+OverflowStats summarizeOverflow(std::vector<int32_t>& values)
+{
+  if (values.empty()) return {};
+  const auto count = [&](std::size_t divisor) { return (values.size() - 1) / divisor + 1; };
+  std::partial_sort(values.begin(), values.begin() + count(20), values.end(), std::greater<>{});
+  const auto sum = [&](std::size_t size) { return std::accumulate(values.begin(), values.begin() + size, int64_t{0}); };
+  // Match the historical feature map weighting for the top 0.5, 1, 2 and 5 percent.
+  const double top = (0.4 * sum(count(200)) + 0.3 * sum(count(100)) + 0.2 * sum(count(50)) + 0.1 * sum(count(20))) / 4;
+  return {values.front(), top, sum(values.size())};
+}
+
+py::dict evalMap(Database& database, const std::optional<Path>& json_path, const std::optional<Path>& work_dir, int threads)
+{
+  using namespace py::literals;
+  auto& context = database.session().context();
+  const auto revision = context.revision();
+  auto result = placementEval(database);
+  irt::EarlyRouteCongestionGrid grid;
+  std::array<OverflowStats, 3> overflow;
+  {
+    const py::gil_scoped_release release;
+    grid = adapters::runNativeEarlyRoute(context, threads, "egr3D", "low", work_dir.value_or(Path{}), true);
+    if (revision != context.revision()) {
+      throw std::runtime_error("database changed while evaluating placement and routing");
+    }
+    auto& horizontal = grid.reported_horizontal_overflow;
+    auto& vertical = grid.reported_vertical_overflow;
+    auto combined = horizontal;
+    std::transform(combined.begin(), combined.end(), vertical.begin(), combined.begin(), std::plus<>{});
+    overflow = {summarizeOverflow(horizontal), summarizeOverflow(vertical), summarizeOverflow(combined)};
+  }
+  const auto directions = [&](auto field) {
+    return py::dict("horizontal"_a = overflow[0].*field, "vertical"_a = overflow[1].*field, "union"_a = overflow[2].*field);
+  };
+  result["Wirelength"]["GRWL"] = grid.wire_length_dbu;
+  result["Congestion"] = py::dict("overflow"_a = py::dict("max"_a = directions(&OverflowStats::max),
+      "top_average"_a = directions(&OverflowStats::top_average), "total"_a = directions(&OverflowStats::total)));
+  if (json_path && !json_path->empty()) {
+    const auto serialized = py::module_::import("json").attr("dumps")(result).cast<std::string>();
+    std::ofstream stream(*json_path);
+    if (!(stream << serialized << '\n')) throw std::runtime_error("cannot write placement map: " + json_path->string());
+  }
+  return result;
+}
+
 }  // namespace
 
 void bindDesignApi(py::module_& module, DatabaseClass& db)
@@ -529,6 +584,7 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "write_def", [](Database& database, const Path& path) { DefDesignExporter(database.session().design()).write(path); }, "path"_a)
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
+      .def("eval_map", evalMap, "json_path"_a = py::none(), "work_dir"_a = py::none(), "threads"_a = 1)
       .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd")
       .def(
           "write_binary",

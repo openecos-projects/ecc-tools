@@ -9,6 +9,9 @@
 #include <numeric>
 #include <set>
 #include <tuple>
+#include <unordered_map>
+
+#include "storage/tech/TechStore.h"
 #include <utility>
 
 #include "ACViolation.hpp"
@@ -24,6 +27,7 @@
 #include "service/connectivity/ConnectivityService.h"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/geometry/RouteViaArray.h"
 #include "service/instance/InstanceService.h"
 #include "service/routing/RoutingService.h"
 
@@ -120,8 +124,10 @@ class Repair
   std::vector<Diode> diodes(std::string_view selected) const;
   std::vector<Site> sites(const Diode& diode, Point anchor, int64_t radius) const;
   std::vector<Rect> goals(DesignNetId net, TechRoutingLayerId layer) const;
+  DesignNetId supplyFor(const LibraryMasterTerm& term, Point origin) const;
+  TechRoutingLayerId landingLayer(TechLayerId violation) const;
   std::optional<imj::ARPlacedDiode> insert(const Diode& diode, const Site& site, DesignNetId net, TechRoutingLayerId layer,
-      const std::vector<const imj::ACViolation*>& before, const std::vector<Rect>& landing, int64_t radius,
+      const std::vector<const imj::ACViolation*>& before, int64_t radius,
       const DrcSession& drc, const DrcViolations& baseline);
   std::vector<imj::ACViolation> check() const;
 
@@ -213,7 +219,7 @@ std::vector<Site> Repair::sites(const Diode& diode, Point anchor, int64_t radius
     if (master.width % step != 0 || row.repeat_count_x < master.width / step) return;
     const int64_t first = std::max<int64_t>(0, (int64_t{anchor.x} - radius - row.origin.x) / step);
     const int64_t last = std::min<int64_t>(row.repeat_count_x - master.width / step, (int64_t{anchor.x} + radius - row.origin.x) / step);
-    for (uint32_t row_index = 0; row_index < row.repeat_count_y; ++row_index) {
+    for (uint32_t row_index = 0; row_index < std::max(row.repeat_count_y, 1u); ++row_index) {
       const int64_t y = int64_t{row.origin.y} + int64_t{row_index} * row.step_y;
       if (y < die.ll_y || y + master.height > die.ur_y || std::abs(y - anchor.y) > radius) continue;
       for (int64_t column = first; column <= last; ++column) {
@@ -252,7 +258,12 @@ std::vector<Rect> Repair::goals(DesignNetId net, TechRoutingLayerId layer) const
     .io_pin = [&](auto id, const auto&) { _physical.forEachIoPinGeometry(id, visitor); }
   });
   _physical.forEachNetWireShape(net, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
-    if (shape.layer == layer && (std::holds_alternative<DesignRouteSegment>(shape.geometry)
+    if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry)) {
+      forEachRouteViaPlacement(*via, [&](const auto& placement) {
+        if (placement.tech_via) _physical.forEachTechViaGeometry(placement.tech_via, placement.origin, placement.orientation, visitor);
+        else _physical.forEachDesignViaGeometry(placement.design_via, placement.origin, placement.orientation, visitor);
+      });
+    } else if (shape.layer == layer && (std::holds_alternative<DesignRouteSegment>(shape.geometry)
                                  || std::holds_alternative<DesignRoutePatch>(shape.geometry))) {
       result.push_back(_physical.routeShapeBounds(id));
     }
@@ -260,8 +271,48 @@ std::vector<Rect> Repair::goals(DesignNetId net, TechRoutingLayerId layer) const
   return result;
 }
 
+DesignNetId Repair::supplyFor(const LibraryMasterTerm& term, Point origin) const
+{
+  const auto use = term.use == LibraryMasterTermUse::kPower ? DesignSignalUse::kPower : DesignSignalUse::kGround;
+  DesignNetId exact, closest, fallback;
+  int64_t best = INT64_MAX;
+  _physical.forEachSpecialNet([&](auto id, const DesignNet& net) {
+    if (net.use != use) return;
+    if (net.name == term.name) exact = id;
+    if (!fallback || net.name < _physical.design().netlistStorage().net(fallback).name) fallback = id;
+    _physical.forEachNetPin(id, {.instance_pin = [&](auto, const auto& pin, const auto& inst, const auto& master_term) {
+      if (master_term.use != term.use || !_physical.isPlaced(pin.instance)) return;
+      const auto cost = distance(origin, inst.origin);
+      if (cost < best || (cost == best && net.name < _physical.design().netlistStorage().net(closest).name)) {
+        best = cost;
+        closest = id;
+      }
+    }});
+  });
+  return closest ? closest : exact ? exact : fallback;
+}
+
+TechRoutingLayerId Repair::landingLayer(TechLayerId violation) const
+{
+  if (!violation) return {};
+  const auto kind = _physical.layerKind(violation);
+  if (kind == GeometryLayerKind::kRouting) return TechRoutingLayerId{violation.entity()};
+  if (kind != GeometryLayerKind::kCut) return {};
+  const auto& stack = _physical.tech().layerSequence();
+  const auto cut = std::ranges::find(stack, violation);
+  for (auto layer = cut; layer != stack.begin();) {
+    --layer;
+    if (_physical.layerKind(*layer) == GeometryLayerKind::kRouting) return TechRoutingLayerId{layer->entity()};
+  }
+  // The first cut can connect into the lowest routing layer.
+  for (auto layer = cut; layer != stack.end(); ++layer) {
+    if (_physical.layerKind(*layer) == GeometryLayerKind::kRouting) return TechRoutingLayerId{layer->entity()};
+  }
+  return {};
+}
+
 std::optional<imj::ARPlacedDiode> Repair::insert(const Diode& diode, const Site& site, DesignNetId net, TechRoutingLayerId layer,
-    const std::vector<const imj::ACViolation*>& before, const std::vector<Rect>& landing, int64_t radius,
+    const std::vector<const imj::ACViolation*>& before, int64_t radius,
     const DrcSession& drc, const DrcViolations& baseline)
 {
   const auto& netlist = _physical.design().netlistStorage();
@@ -279,42 +330,49 @@ std::optional<imj::ARPlacedDiode> Repair::insert(const Diode& diode, const Site&
   };
   try {
     const auto pin = netlist.findInstanceTerm(instance, diode.signal);
-    _nets.connect(pin, net);
     for (const auto term : _physical.instanceTerms(instance)) {
-      const auto use = _physical.masterTerm(_physical.instanceTerm(term).master_term).use;
-      if (!isSupply(use)) continue;
-      std::vector<DesignNetId> supplies;
-      _physical.forEachSpecialNet([&](auto id, const DesignNet& source) {
-        if ((use == LibraryMasterTermUse::kPower && source.use == DesignSignalUse::kPower)
-            || (use == LibraryMasterTermUse::kGround && source.use == DesignSignalUse::kGround)) supplies.push_back(id);
-      });
-      if (supplies.size() != 1) {
+      const auto& master_term = _physical.masterTerm(_physical.instanceTerm(term).master_term);
+      if (!isSupply(master_term.use)) continue;
+      const auto supply = supplyFor(master_term, site.origin);
+      if (!supply) {
         rollback();
         return std::nullopt;
       }
-      _nets.connect(term, supplies.front());
+      _nets.connect(term, supply);
     }
 
-    std::vector<std::pair<Point, Point>> endpoints;
+    struct Candidate
+    {
+      TechRoutingLayerId layer;
+      Point begin;
+      Point end;
+    };
+    std::unordered_map<uint64_t, std::vector<Rect>> landing;
+    std::vector<Candidate> endpoints;
     _physical.forEachPlacedInstancePinGeometry(pin, {.rectangle = [&](const auto& value) {
-      if (value.layer.entity() != layer.entity()) return;
+      if (_physical.layerKind(value.layer) != GeometryLayerKind::kRouting) return;
+      const auto pin_layer = TechRoutingLayerId{value.layer.entity()};
+      const auto [entry, inserted] = landing.try_emplace(pin_layer.packed());
+      if (inserted) entry->second = goals(net, pin_layer);
       const auto begin = center(value.rectangle);
-      for (const auto& goal : landing) {
+      for (const auto& goal : entry->second) {
         const Point end{std::clamp(begin.x, goal.ll_x, goal.ur_x), std::clamp(begin.y, goal.ll_y, goal.ur_y)};
-        if (distance(begin, end) <= radius) endpoints.emplace_back(begin, end);
+        if (distance(begin, end) <= radius) endpoints.push_back({pin_layer, begin, end});
       }
     }});
     std::ranges::sort(endpoints, [&](const auto& a, const auto& b) {
-      return distance(a.first, a.second) < distance(b.first, b.second);
+      return std::tuple{a.layer != layer, distance(a.begin, a.end)}
+             < std::tuple{b.layer != layer, distance(b.begin, b.end)};
     });
 
-    for (const auto& [begin, end] : endpoints) {
+    _nets.connect(pin, net);
+    for (const auto& [pin_layer, begin, end] : endpoints) {
       for (const auto bend : {Point{begin.x, end.y}, Point{end.x, begin.y}}) {
         int segments = 0;
         for (const auto& [a, b] : std::array{std::pair{begin, bend}, std::pair{bend, end}}) {
           if (a.x == b.x && a.y == b.y) continue;
           if (!wire) wire = _routing.createWire({.net = net});
-          static_cast<void>(_routing.createShape(wire, {.wire = wire, .layer = layer,
+          static_cast<void>(_routing.createShape(wire, {.wire = wire, .layer = pin_layer,
               .geometry = DesignRouteSegment{.begin = {.position = a}, .end = {.position = b}}}));
           ++segments;
         }
@@ -372,18 +430,15 @@ imj::ARSummary Repair::run(const imj::ARConfig& config)
         std::set<std::string> checked_layers;
         for (const auto* issue : net_violations) {
           if (done || !checked_layers.insert(issue->layer_name).second) continue;
-          const auto level = _physical.findLayer(issue->layer_name);
-          if (!level || _physical.layerKind(level) != GeometryLayerKind::kRouting) continue;
-          const auto layer = TechRoutingLayerId{level.entity()};
-          const auto landing = goals(id, layer);
-          if (landing.empty()) continue;
+          const auto layer = landingLayer(_physical.findLayer(issue->layer_name));
+          if (!layer) continue;
           const auto dbu = _physical.databaseUnitsPerMicron();
           const Point anchor{static_cast<int32_t>(std::llround((issue->lx + issue->hx) * dbu / 2)),
                              static_cast<int32_t>(std::llround((issue->ly + issue->hy) * dbu / 2))};
           for (const auto& diode : masters) {
             if (done) break;
             for (const auto& site : sites(diode, anchor, radius)) {
-              auto placement = insert(diode, site, id, layer, net_violations, landing, radius, drc, baseline);
+              auto placement = insert(diode, site, id, layer, net_violations, radius, drc, baseline);
               if (!placement) continue;
               used.insert(placement->master_name);
               repaired.insert(name);

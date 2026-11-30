@@ -55,6 +55,50 @@ std::unique_ptr<ClockTreePack> decodeClock(const BinaryV3Chunk& chunk)
   decode(pack->timing, meta.timing_count);
   const auto arena = view.slice({offset, meta.string_size});
   if (!arena.empty()) pack->strings.assign(arena.data(), arena.size());
+  const auto validate_range = [](uint32_t first, uint32_t count, std::size_t size) {
+    if (first > size || count > size - first) {
+      throw std::runtime_error("invalid Binary v3 clock tree range");
+    }
+  };
+  const auto validate_string = [&](uint32_t first, uint32_t count) {
+    validate_range(first, count, pack->strings.size());
+  };
+  const auto validate_node = [&](uint32_t node) {
+    if (node >= pack->nodes.size()) {
+      throw std::runtime_error("invalid Binary v3 clock tree node index");
+    }
+  };
+  validate_string(meta.rc_corner_offset, meta.rc_corner_size);
+  validate_string(meta.liberty_corner_offset, meta.liberty_corner_size);
+  validate_string(meta.diagnostics_offset, meta.diagnostics_size);
+  for (const auto& clock : pack->clocks) {
+    validate_string(clock.name_offset, clock.name_size);
+    validate_string(clock.diagnostics_offset, clock.diagnostics_size);
+    validate_range(clock.node_first, clock.node_count, pack->nodes.size());
+    validate_range(clock.edge_first, clock.edge_count, pack->edges.size());
+    validate_range(clock.root_node_first, clock.root_node_count, pack->roots.size());
+  }
+  for (const auto root : pack->roots) {
+    validate_node(root);
+  }
+  for (const auto& node : pack->nodes) {
+    validate_string(node.instance_offset, node.instance_size);
+    validate_string(node.pin_offset, node.pin_size);
+    validate_string(node.master_offset, node.master_size);
+  }
+  for (const auto& edge : pack->edges) {
+    validate_node(edge.from_node);
+    validate_node(edge.to_node);
+    validate_string(edge.net_offset, edge.net_size);
+    validate_string(edge.cell_offset, edge.cell_size);
+  }
+  for (const auto& timing : pack->timing) {
+    validate_node(timing.node_id);
+    if (timing.flags & kClockTimingPredecessorValid) {
+      validate_node(timing.predecessor_node);
+    }
+    validate_string(timing.scenario_offset, timing.scenario_size);
+  }
   return pack;
 }
 
