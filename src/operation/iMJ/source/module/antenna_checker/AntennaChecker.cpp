@@ -1406,16 +1406,16 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
       cut_rects.clear();
 
       bool has_bbox = false;
-      int64_t bbox_lx = std::numeric_limits<int64_t>::max();
-      int64_t bbox_ly = std::numeric_limits<int64_t>::max();
-      int64_t bbox_hx = std::numeric_limits<int64_t>::min();
-      int64_t bbox_hy = std::numeric_limits<int64_t>::min();
+      int32_t bbox_lx = std::numeric_limits<int32_t>::max();
+      int32_t bbox_ly = std::numeric_limits<int32_t>::max();
+      int32_t bbox_hx = std::numeric_limits<int32_t>::min();
+      int32_t bbox_hy = std::numeric_limits<int32_t>::min();
 
       auto addRectToBBox = [&](const idb::IdbRect& r) {
-        int64_t lx = std::min(r.get_low_x(), r.get_high_x());
-        int64_t ly = std::min(r.get_low_y(), r.get_high_y());
-        int64_t hx = std::max(r.get_low_x(), r.get_high_x());
-        int64_t hy = std::max(r.get_low_y(), r.get_high_y());
+        int32_t lx = std::min(r.get_low_x(), r.get_high_x());
+        int32_t ly = std::min(r.get_low_y(), r.get_high_y());
+        int32_t hx = std::max(r.get_low_x(), r.get_high_x());
+        int32_t hy = std::max(r.get_low_y(), r.get_high_y());
 
         bbox_lx = std::min(bbox_lx, lx);
         bbox_ly = std::min(bbox_ly, ly);
@@ -1537,9 +1537,13 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
           }
 
           if (has_bbox) {
+            v.bbox_lx = bbox_lx;
             v.lx = Utility::getRatio(bbox_lx, micron_dbu);
+            v.bbox_ly = bbox_ly;
             v.ly = Utility::getRatio(bbox_ly, micron_dbu);
+            v.bbox_hx = bbox_hx;
             v.hx = Utility::getRatio(bbox_hx, micron_dbu);
+            v.bbox_hy = bbox_hy;
             v.hy = Utility::getRatio(bbox_hy, micron_dbu);
           }
 
@@ -2024,10 +2028,18 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
     try {
       auto binary_path = json_path;
       binary_path.replace_extension(".gdisplay");
-      ecc::geometry::GeometryDisplayWriter binary(binary_path, {{"kind", "antenna"}, {"key", "antenna"}, {"label", "Antenna violations"}},
-                                                  ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
-      for (const auto& row : payload["violations"])
+      using Writer = ecc::geometry::GeometryDisplayWriter;
+      Writer binary(
+          binary_path,
+          {{"kind", "antenna"}, {"key", "antenna"}, {"label", "Antenna violations"}, {"coordinate_unit", "dbu"}, {"dbu_per_micron", ac_model.get_micron_dbu()}},
+          Writer::Encoding::kRecords);
+      const auto& violations = ac_model.get_violation_list();
+      for (size_t i = 0; i < violations.size(); ++i) {
+        const auto& violation = violations[i];
+        auto row = payload["violations"][i];
+        row["location"] = {{"lx", violation.bbox_lx}, {"ly", violation.bbox_ly}, {"hx", violation.bbox_hx}, {"hy", violation.bbox_hy}};
         binary.record(row);
+      }
       binary.finish();
     } catch (const std::exception& e) {
       std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
