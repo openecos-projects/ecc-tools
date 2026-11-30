@@ -23,6 +23,13 @@ void PowerReporter::outputInstancePowerGeometry()
     destination = destination.parent_path();
   if (!destination.has_filename() || destination.filename() == "." || destination.filename() == "..")
     throw std::runtime_error("Expected a power geometry directory name");
+  if (std::filesystem::exists(destination)) {
+    for (const auto& entry : std::filesystem::directory_iterator(destination)) {
+      const auto filename = entry.path().filename();
+      if (filename != "metadata.json" && filename != "instance_power_geometry.tsv" && filename != "power_map")
+        throw std::runtime_error("Power geometry destination contains unrelated files");
+    }
+  }
   const auto staging = destination.parent_path() / (destination.filename().string() + ".tmp");
   if (!staging.parent_path().empty())
     std::filesystem::create_directories(staging.parent_path());
@@ -135,9 +142,6 @@ void PowerReporter::outputInstancePowerGeometry()
     geometry << '\n';
     layout << matched++ << ",0," << b[0] << ',' << b[1] << ',' << b[2] << ',' << b[3] << '\n';
   }
-  names.finish();
-  for (auto& writer : binary)
-    writer->finish();
   geometry.close();
   layout.close();
   for (auto& map : maps) map.close();
@@ -149,16 +153,12 @@ void PowerReporter::outputInstancePowerGeometry()
                                            ? "per_instance_peak" : "average"}}).dump(2);
   metadata.close();
   // Readers only see the directory after all files have been closed successfully.
-  if (std::filesystem::exists(destination)) {
-    for (const auto& entry : std::filesystem::directory_iterator(destination)) {
-      const auto filename = entry.path().filename();
-      if (filename != "metadata.json" && filename != "instance_power_geometry.tsv" && filename != "power_map")
-        throw std::runtime_error("Power geometry destination contains unrelated files");
-    }
-    std::filesystem::remove_all(destination);
-  }
+  std::filesystem::remove_all(destination);
   std::filesystem::rename(staging, destination);
   cleanup.active = false;
+  names.finish();
+  for (auto& writer : binary)
+    writer->finish();
 }
 
 }  // namespace ipw

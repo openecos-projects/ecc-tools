@@ -41,6 +41,10 @@ bool initPwConfigMapByJSON(const std::string& config, std::map<std::string, std:
   if (!value.empty()) {
     config_map.insert(std::make_pair("-thread_number", std::stoi(value)));
   }
+  value = ecc::getJsonData(json, {"PW", "-replay_geometry_directory"});
+  if (!value.empty()) {
+    config_map["-replay_geometry_directory"] = value;
+  }
   return true;
 }
 

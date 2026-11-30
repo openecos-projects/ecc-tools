@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "DataManager.hpp"
+#include "DisplayPublication.hpp"
 #include "EMIRReporter.hpp"
 #include "GeometryDisplayWriter.h"
 #include "PowerNetType.hpp"
@@ -18,6 +19,8 @@ void EMIRReporter::outputIRSpatial()
   using Writer = ecc::geometry::GeometryDisplayWriter;
   using Json = nlohmann::json;
   const auto directory = std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path);
+  std::filesystem::create_directories(directory);
+  std::set<std::filesystem::path> published;
   // Retain the public text export for scripts and inspection, but stream nodes
   // so compatibility output does not create a second in-memory result tree.
   const auto text_path = directory / "ir_drop.json";
@@ -81,7 +84,8 @@ void EMIRReporter::outputIRSpatial()
     Json raw_meta = common;
     raw_meta["kind"] = "ir_nodes";
     raw_meta["key"] = prefix + ":nodes";
-    Writer raw(directory / (prefix + "-nodes.gdisplay"), raw_meta, Writer::Encoding::kRecords);
+    const auto raw_filename = prefix + "-nodes.gdisplay";
+    Writer raw(directory / raw_filename, raw_meta, Writer::Encoding::kRecords);
     // Replay requires an all-layer grid even when no sample has a finite severity.
     std::map<std::string, std::map<uint64_t, double>> grids{{"", {}}};
     std::unordered_map<int, std::string> layer_names;
@@ -141,7 +145,8 @@ void EMIRReporter::outputIRSpatial()
       auto meta = common;
       meta["layer"] = layer;
       meta["key"] = prefix + ":" + layer;
-      Writer writer(directory / (prefix + "-" + std::to_string(layer_id++) + ".gdisplay"), meta, Writer::Encoding::kCells);
+      const auto filename = prefix + "-" + std::to_string(layer_id++) + ".gdisplay";
+      Writer writer(directory / filename, meta, Writer::Encoding::kCells);
       for (const auto& [index, value] : cells) {
         const uint32_t row = index / cols, col = index % cols;
         writer.cell(row, col,
@@ -150,11 +155,14 @@ void EMIRReporter::outputIRSpatial()
                     value);
       }
       writer.finish();
+      published.emplace(filename);
     }
     raw.finish();
+    published.emplace(raw_filename);
   }
   text << "]}";
   text.close();
   std::filesystem::rename(temporary, text_path);
+  removeStaleDisplays(directory, "ir-", published);
 }
 }  // namespace iemir

@@ -119,6 +119,32 @@ TEST_F(SupplyPowerTest, LibertyRailsDriveVoltageAndPerRailLeakageExport)
   EXPECT_THROW(PWPR.report(), std::runtime_error);
 }
 
+TEST_F(SupplyPowerTest, InvalidGeometryDestinationPreservesDisplays)
+{
+  auto& config = PWDM.getConfig();
+  config.pr_temp_directory_path = directory.string() + "/";
+  const auto destination = directory / "geometry";
+  std::filesystem::create_directory(destination);
+  const auto unrelated = destination / "keep.txt";
+  std::ofstream(unrelated) << "unrelated";
+  const auto display = directory / "power-instances.gdisplay";
+  std::ofstream(display) << "previous generation";
+  config.replay_geometry_directory = destination.string();
+  PWPR.report();
+  std::ifstream input(display);
+  std::string contents;
+  std::getline(input, contents);
+  EXPECT_EQ(contents, "previous generation");
+  EXPECT_TRUE(std::filesystem::exists(unrelated));
+  EXPECT_FALSE(std::filesystem::exists(directory / "total-power.gdisplay"));
+  EXPECT_FALSE(std::filesystem::exists(directory / "geometry.tmp"));
+
+  std::filesystem::remove(unrelated);
+  PWPR.report();
+  EXPECT_TRUE(std::filesystem::exists(destination / "metadata.json"));
+  EXPECT_TRUE(std::filesystem::exists(directory / "total-power.gdisplay"));
+}
+
 TEST_F(SupplyPowerTest, RejectMissingVoltageAndPreserveUnknownGround)
 {
   auto* raw = library->findCell("PAD");

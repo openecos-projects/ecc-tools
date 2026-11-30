@@ -873,6 +873,16 @@ bool checkEMStatesAndReports(const std::filesystem::path& directory)
   while (std::getline(normal_lines, line)) {
     if (line.rfind("via ", 0) == 0) ok = ok && worst_report.find(line + "\n") != std::string::npos;
   }
+  // Publish a second solved network, then remove it and republish.
+  auto smaller_graph = buildPowerGraph("VDD", iemir::PowerNetType::kPower);
+  db.get_power_graph_map()["VDD"] = std::move(smaller_graph);
+  iemir::EMIRReporter::initInst();
+  EMIRER.report();
+  iemir::EMIRReporter::destroyInst();
+  ok = ok && std::filesystem::exists(directory / "em-1.gdisplay") && std::filesystem::exists(directory / "ir-1-0.gdisplay")
+       && std::filesystem::exists(directory / "ir-1-nodes.gdisplay");
+  db.get_power_graph_map().erase("VDD");
+
   // Rule replacement must be reflected even when the analyzer singleton is reused.
   db.get_em_tech().get_metal_rule_map()["MET1"].set_em_limit_ma_per_um(2.0);
   EMIREA.analyze();
@@ -896,7 +906,8 @@ bool checkEMStatesAndReports(const std::filesystem::path& directory)
        && std::ranges::all_of(
            ir_items, [](const auto& item) { return item.at("value").is_null() && item.at("voltage_v").is_null() && item.at("ideal_voltage_v").is_null(); })
        && checkReport(all_layer.string(), "\"layer\":\"\"") && !std::filesystem::exists(directory / "em-1.gdisplay")
-       && checkReport((directory / "ir_drop.json").string(), "\"value\":null");
+       && checkReport((directory / "ir_drop.json").string(), "\"value\":null") && !std::filesystem::exists(directory / "ir-0-1.gdisplay")
+       && !std::filesystem::exists(directory / "ir-1-0.gdisplay") && !std::filesystem::exists(directory / "ir-1-nodes.gdisplay");
 
   using Writer = ecc::geometry::GeometryDisplayWriter;
   const auto nested_path = directory / "nested.gdisplay";
