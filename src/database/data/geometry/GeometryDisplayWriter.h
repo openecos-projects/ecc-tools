@@ -79,10 +79,13 @@ class GeometryDisplayWriter
     ++_count;
   }
 
-  void record(const nlohmann::json& value)
+  static nlohmann::json finiteOrNull(double value) { return std::isfinite(value) ? nlohmann::json(value) : nlohmann::json(nullptr); }
+
+  void record(nlohmann::json value)
   {
     if (_encoding != Encoding::kRecords)
       throw std::runtime_error("Geometry display encoding mismatch");
+    sanitize(value);
     auto bytes = nlohmann::json::to_msgpack(value);
     if (bytes.size() > 64 * 1024 * 1024)
       throw std::runtime_error("Geometry display record exceeds 64 MiB");
@@ -110,6 +113,16 @@ class GeometryDisplayWriter
   }
 
  private:
+  static void sanitize(nlohmann::json& value)
+  {
+    if (value.is_number_float() && !std::isfinite(value.get<double>())) {
+      value = nullptr;
+    } else if (value.is_structured()) {
+      for (auto& child : value)
+        sanitize(child);
+    }
+  }
+
   void integer(uint64_t value, unsigned bytes)
   {
     for (unsigned i = 0; i < bytes; ++i)

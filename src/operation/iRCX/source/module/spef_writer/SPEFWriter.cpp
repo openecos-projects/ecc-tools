@@ -387,7 +387,8 @@ void SPEFWriter::writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>
 
   if (display) {
     try {
-      display->record({{"label", net.get_net_name()}, {"nets", {net.get_net_name()}}, {"value", total_capacitance}});
+      display->record(
+          {{"label", net.get_net_name()}, {"nets", {net.get_net_name()}}, {"value", ecc::geometry::GeometryDisplayWriter::finiteOrNull(total_capacitance)}});
     } catch (const std::exception& error) {
       ecc::replay::failure(error.what());
       display.reset();

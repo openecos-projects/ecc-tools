@@ -42,18 +42,18 @@ void EMIRReporter::outputReplayAnalysis()
                       {{std::min(first.get_x(), second.get_x()), std::min(first.get_y(), second.get_y()), std::max(first.get_x(), second.get_x()),
                         std::max(first.get_y(), second.get_y())}}},
                      {"details",
-                      {{"current_a", edge.get_current()},
-                       {"resistance_ohm", edge.get_resistance()},
+                      {{"current_a", Writer::finiteOrNull(edge.get_current())},
+                       {"resistance_ohm", Writer::finiteOrNull(edge.get_resistance())},
                        {"status", emStatusName(evaluation.status)},
                        {"rule", edge.get_em_rule_name()},
                        {"layer", edge.get_layer_name()},
                        {"via", edge.get_via_name()}}}};
         if (checked) {
-          item["value"] = edge.get_em_ratio_percent();
-          item["details"]["limit_a"] = edge.get_em_limit();
+          item["value"] = Writer::finiteOrNull(edge.get_em_ratio_percent());
+          item["details"]["limit_a"] = Writer::finiteOrNull(edge.get_em_limit());
           item["details"]["violation"] = edge.get_is_violation();
         }
-        binary.record(item);
+        binary.record(std::move(item));
       }
       binary.finish();
     }

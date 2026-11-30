@@ -82,7 +82,8 @@ void EMIRReporter::outputIRSpatial()
     raw_meta["kind"] = "ir_nodes";
     raw_meta["key"] = prefix + ":nodes";
     Writer raw(directory / (prefix + "-nodes.gdisplay"), raw_meta, Writer::Encoding::kRecords);
-    std::map<std::string, std::map<uint64_t, double>> grids;
+    // Replay requires an all-layer grid even when no sample has a finite severity.
+    std::map<std::string, std::map<uint64_t, double>> grids{{"", {}}};
     std::unordered_map<int, std::string> layer_names;
     auto& nets = EMIRDM.getDatabase().get_power_net_map();
     if (auto it = nets.find(graph.get_net_name()); it != nets.end()) {
@@ -108,16 +109,20 @@ void EMIRReporter::outputIRSpatial()
         text << ',';
       first_node = false;
       text << Json({{"label", net + ":" + std::to_string(node.get_node_id())},
-                    {"value", std::isfinite(value) ? Json(value) : Json(nullptr)},
+                    {"value", Writer::finiteOrNull(value)},
                     {"bboxes", {{node.get_x(), node.get_y(), node.get_x(), node.get_y()}}},
-                    {"details", {{"voltage_v", node.get_voltage()}, {"ideal_voltage_v", ideal}, {"source", node.get_is_source()}, {"layer", layer}}}})
+                    {"details",
+                     {{"voltage_v", Writer::finiteOrNull(node.get_voltage())},
+                      {"ideal_voltage_v", Writer::finiteOrNull(ideal)},
+                      {"source", node.get_is_source()},
+                      {"layer", layer}}}})
                   .dump();
       raw.record({{"x", node.get_x()},
                   {"y", node.get_y()},
                   {"layer", layer},
-                  {"value", std::isfinite(value) ? Json(value) : Json(nullptr)},
-                  {"voltage_v", node.get_voltage()},
-                  {"ideal_voltage_v", ideal},
+                  {"value", Writer::finiteOrNull(value)},
+                  {"voltage_v", Writer::finiteOrNull(node.get_voltage())},
+                  {"ideal_voltage_v", Writer::finiteOrNull(ideal)},
                   {"source", node.get_is_source()}});
       if (!std::isfinite(value))
         continue;
@@ -131,7 +136,6 @@ void EMIRReporter::outputIRSpatial()
       }
     }
     text << "]}";
-    raw.finish();
     uint32_t layer_id = 0;
     for (const auto& [layer, cells] : grids) {
       auto meta = common;
@@ -147,6 +151,7 @@ void EMIRReporter::outputIRSpatial()
       }
       writer.finish();
     }
+    raw.finish();
   }
   text << "]}";
   text.close();
