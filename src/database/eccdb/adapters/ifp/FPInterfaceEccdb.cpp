@@ -1328,11 +1328,91 @@ class EccdbFpSource final : public FPDesignSource
 
   void wrapDatabase(Database& database, bool use_macro_placement) override;
   void output(Database& database) override;
+  std::vector<InstancePinShape> pgViaShapes(const PGSegment& segment) override;
+  std::pair<int32_t, int32_t> pgViaMinSize(const std::string& bottom, const std::string& top) override;
 
  private:
   FPInterface* _interface;
   eccdb::DatabaseContext* _database_context;
+  std::optional<PgViaTechnology> _via_technology;
 };
+
+std::vector<InstancePinShape> EccdbFpSource::pgViaShapes(const PGSegment& segment)
+{
+  const eccdb::PhysicalDesignService physical{*_database_context};
+  if (!_via_technology) {
+    _via_technology.emplace(physical);
+  }
+  const auto& technology = *_via_technology;
+  if (!physical.findLayer(segment.get_bottom_layer_name())
+      || !physical.findLayer(segment.get_top_layer_name())) {
+    return {};
+  }
+  std::vector<InstancePinShape> shapes;
+  const eccdb::Point origin{segment.get_start_x(), segment.get_start_y()};
+  for (const auto& edge : pgViaEdges(physical, technology, segment)) {
+    const auto spec = generatedPgViaSpec(physical, technology, edge, segment);
+    if (!spec) {
+      return {};
+    }
+    const int64_t width = int64_t(spec->columns) * spec->cut_size_x + int64_t(spec->columns - 1) * spec->cut_spacing_x;
+    const int64_t height = int64_t(spec->rows) * spec->cut_size_y + int64_t(spec->rows - 1) * spec->cut_spacing_y;
+    auto append = [&](eccdb::TechRoutingLayerId layer, int32_t enclosure_x, int32_t enclosure_y) {
+      auto& shape = shapes.emplace_back();
+      shape.set_layer_name(physical.layerInfo(eccdb::TechLayerId{layer.entity()}).name);
+      shape.set_rect(origin.x - width / 2 - enclosure_x, origin.y - height / 2 - enclosure_y,
+                     origin.x + (width + 1) / 2 + enclosure_x, origin.y + (height + 1) / 2 + enclosure_y);
+    };
+    append(spec->bottom_layer, spec->bottom_enclosure_x, spec->bottom_enclosure_y);
+    append(spec->top_layer, spec->top_enclosure_x, spec->top_enclosure_y);
+  }
+  return shapes;
+}
+
+std::pair<int32_t, int32_t> EccdbFpSource::pgViaMinSize(const std::string& bottom, const std::string& top)
+{
+  const eccdb::PhysicalDesignService physical{*_database_context};
+  if (!_via_technology) {
+    _via_technology.emplace(physical);
+  }
+  const auto& technology = *_via_technology;
+  if (bottom == top || !physical.findLayer(bottom) || !physical.findLayer(top)) {
+    return {};
+  }
+  PGSegment segment;
+  segment.set_bottom_layer_name(bottom);
+  segment.set_top_layer_name(top);
+  std::pair<int32_t, int32_t> required;
+  for (const auto& edge : pgViaEdges(physical, technology, segment)) {
+    const auto rules = technology.rules_by_cut.find(edge.cut.packed());
+    if (rules == technology.rules_by_cut.end()) {
+      return {};
+    }
+    std::pair<int32_t, int32_t> best;
+    int64_t best_span = std::numeric_limits<int64_t>::max();
+    for (const auto rule : rules->second) {
+      const auto& lower = physical.techViaRuleGenerateBottomLayer(rule);
+      const auto& upper = physical.techViaRuleGenerateTopLayer(rule);
+      const auto& cut = physical.techViaRuleGenerateCutLayer(rule).cut_rect;
+      for (const auto& [bx, by] : {std::pair{lower.enclosure_overhang1, lower.enclosure_overhang2},
+                                    std::pair{lower.enclosure_overhang2, lower.enclosure_overhang1}}) {
+        for (const auto& [tx, ty] : {std::pair{upper.enclosure_overhang1, upper.enclosure_overhang2},
+                                      std::pair{upper.enclosure_overhang2, upper.enclosure_overhang1}}) {
+          const auto width = cut.ur_x - cut.ll_x + 2 * std::max({bx, tx, 0});
+          const auto height = cut.ur_y - cut.ll_y + 2 * std::max({by, ty, 0});
+          const auto span = std::max(width, height);
+          if (span < best_span) {
+            best_span = span;
+            best = {width, height};
+          }
+        }
+      }
+    }
+    required.first = std::max(required.first, best.first);
+    required.second = std::max(required.second, best.second);
+  }
+  return required;
+}
 
 void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
 {

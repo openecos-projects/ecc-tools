@@ -8,14 +8,11 @@ endif()
 
 add_library(imj_antenna_checker
     ## module antenna_checker
-    ${IMJ_MODULE}/antenna_checker/AntennaChecker.cpp
     ${IMJ_MODULE}/antenna_checker/AntennaKernel.cpp
 )
 
 target_link_libraries(imj_antenna_checker
     PUBLIC
-    geometry_db
-    geometry_builder
     imj_data_manager
     imj_module
     imj_toolkit

@@ -1206,7 +1206,6 @@ void EccdbDrcSource::wrapDatabase()
   if (design.globalStorage().hasDieArea()) {
     const auto die_bounds = design.globalStorage().dieBounds();
     auto& die = DRCDM.getDatabase().get_die();
-    // dmInst normalizes the whole design when either DIE lower bound is
     // negative. Mirror its wrapped DIE coordinates for the EccDB source.
     if (die_bounds.ll_x < 0 || die_bounds.ll_y < 0) {
       die.set_ll(0, 0);

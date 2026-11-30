@@ -135,33 +135,6 @@ std::string describeFirstMismatch(const std::vector<std::string>& left, const st
 
 }  // namespace
 
-std::vector<ids::Shape> toIdsShapes(const std::vector<idrc::DRCShape>& shapes)
-{
-  std::vector<ids::Shape> result;
-  result.reserve(shapes.size());
-  for (const auto& shape : shapes) {
-    result.push_back(ids::Shape{.net_idx = shape.get_net_idx(),
-                                .ll_x = shape.get_ll_x(),
-                                .ll_y = shape.get_ll_y(),
-                                .ur_x = shape.get_ur_x(),
-                                .ur_y = shape.get_ur_y(),
-                                .layer_idx = shape.get_layer_idx(),
-                                .is_routing = shape.get_is_routing(),
-                                .source_type = shape.get_source_type()});
-  }
-  return result;
-}
-
-std::vector<ids::Shape> legacyIdrcEnvironmentShapes(idrc::DRCInterface& interface)
-{
-  return toIdsShapes(interface.buildEnvShapeList());
-}
-
-std::vector<ids::Shape> legacyIdrcResultShapes(idrc::DRCInterface& interface)
-{
-  return toIdsShapes(interface.buildResultShapeList());
-}
-
 std::string compareIdrcWrappedDatabase(idrc::Database& left, idrc::Database& right)
 {
   const auto fail = [](const std::string& message) { return message; };

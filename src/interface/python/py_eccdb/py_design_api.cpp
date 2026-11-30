@@ -18,7 +18,6 @@
 #include "gds/GdsDesignExporter.h"
 #include "geometry/GeometryQueryService.h"
 #include "geometry/PhysicalDesignService.h"
-#include "legacy_view/EccdbLegacyViewExporter.h"
 #include "lef/AbstractLefExporter.h"
 #include "lef/LefCombinedImporter.h"
 #include "tcl/MacroTclExporter.h"
@@ -416,16 +415,6 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "verilog_file"_a, "top_module"_a = "", "flatten_hierarchy"_a = true)
       .def(
           "write_def", [](Database& database, const Path& path) { DefDesignExporter(database.session().design()).write(path); }, "path"_a)
-      .def(
-          "export_legacy_view",
-          [](Database& database, const Path& directory, bool drc, bool clock_tree, const Path& thumbnail, bool render_thumbnail) {
-            auto session = database.sessionHandle();
-            py::gil_scoped_release release;
-            return EccdbLegacyViewExporter::write(*session, directory,
-                                                  {.include_drc = drc, .include_clock_tree = clock_tree,
-                                                   .render_thumbnail = render_thumbnail, .thumbnail_path = thumbnail});
-          },
-          "output_dir"_a, "include_drc"_a = true, "include_clock_tree"_a = true, "thumbnail_path"_a = "", "render_thumbnail"_a = true)
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
       .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd")

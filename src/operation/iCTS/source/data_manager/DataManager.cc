@@ -23,6 +23,8 @@
 
 #include "DataManager.hh"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -52,10 +54,7 @@
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "dm_config.h"
-#include "idm.h"
-#include "toolkit/utility/Utility.hh"
-#include "wire/ClockRouteSegmentRC.hh"
+#include "routing/ClockRouteSegmentRC.hh"
 
 namespace icts {
 namespace {
@@ -390,22 +389,12 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error()));
   }
 
-  if (_design_source != nullptr) {
-    if (!_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
-      _state = CTSRunState::kFailed;
-      CTSLOG.warn(Loc::current(), "CTS design source is not ready.");
-      return failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready");
-    }
-    _wrapper.init(_design_source);
-  } else {
-    auto* idb_builder = dmInst->get_idb_builder();
-    if (idb_builder == nullptr) {
-      _state = CTSRunState::kFailed;
-      CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-      return failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable.");
-    }
-    _wrapper.init(idb_builder);
+  if (!_design_source || !_design_source->isDesignReady() || !_design_source->isLayoutReady()) {
+    _state = CTSRunState::kFailed;
+    CTSLOG.warn(Loc::current(), "CTS design source is not ready.");
+    return failureStatus(DataManagerStatusCode::kExternalDataError, "cts_design_source_not_ready");
   }
+  _wrapper.init(_design_source);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
 
   auto status = readClockData();
@@ -417,7 +406,6 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     _fast_sta.reset();
     _timing_constraints = {};
     (*_design).reset();
-    _wrapper.clearCtsBindings();
     _state = CTSRunState::kFailed;
     return with_config_warnings(std::move(status));
   }
@@ -429,14 +417,7 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
 
 auto DataManager::readClockData() -> DataManagerStatus
 {
-  SdcClockData sdc_clock_data;
-  if (_design_source != nullptr) {
-    sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
-  } else if (!dmInst->get_config().get_sdc_path().empty()) {
-    // Populate the shared raw Liberty generation once; native STA reuses it.
-    static_cast<void>(_wrapper.queryLibertyRevision());
-    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir());
-  }
+  auto sdc_clock_data = _design_source->readClockData(_config.get_work_dir());
   if (!sdc_clock_data.ok()) {
     auto status = failureStatus(DataManagerStatusCode::kExternalDataError, "sdc_constraints_rejected");
     status.diagnostics = std::move(sdc_clock_data.diagnostics);
@@ -643,8 +624,7 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       .sdc_max_transition_ns = _config.has_sdc_max_transition() ? std::optional<double>{_config.get_sdc_max_transition_ns()} : std::nullopt,
       .sdc_clock_transitions_ns = _config.get_sdc_clock_transitions(),
       .max_fanout = static_cast<double>(_config.get_max_fanout()),
-      .worker_count = Wrapper::queryParallelWorkerCount(),
-      .clock_wire_technology = technology ? std::make_shared<const ClockWireTechnology>(std::move(*technology)) : nullptr,
+      .worker_count = static_cast<std::size_t>(std::max(1, omp_get_max_threads())),
   });
   Monitor graph_monitor;
   // External sources resolve the model layer and optional physical anchor.
@@ -1241,7 +1221,6 @@ auto DataManager::getCommittedEvaluationState() const -> const EvaluationState*
 void DataManager::replaceCommittedDesign(std::unique_ptr<Design> design, ClockLayout clock_layout, TimingContextSet contexts)
 {
   releaseTimingContexts(_timing_contexts);
-  _wrapper.clearCtsBindings();
   _design = std::move(design);
   _clock_layout = std::move(clock_layout);
   _timing_contexts = std::move(contexts);

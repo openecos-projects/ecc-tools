@@ -21,14 +21,6 @@
 #include <any>
 #include <map>
 
-namespace idb {
-class IdbDesign;
-class IdbLayout;
-class IdbLayerRouting;
-class IdbNet;
-class IdbPin;
-class IdbSpecialNet;
-}  // namespace idb
 
 namespace imj {
 
@@ -41,7 +33,7 @@ class DEFCutter
   static DEFCutter& getInst();
   static void destroyInst();
   // function
-  void cut(std::map<std::string, std::any>& config_map, DCDesignSource* source = nullptr);
+  void cut(std::map<std::string, std::any>& config_map, DCDesignSource* source);
 
  private:
   static DEFCutter* _dc_instance;
@@ -54,7 +46,6 @@ class DEFCutter
   DEFCutter& operator=(DEFCutter&& other) = delete;
   // function
   DCModel initDCModel(std::map<std::string, std::any>& config_map, DCDesignSource* source);
-  void wrapLegacyRoutingLayers(DCModel& model);
   void cutGridList(DCModel& dc_model);
   void cutGrid(DCGrid& grid, DCRect& boundary, bool is_row);
   void selectObjectList(std::vector<DCObject>& object_list, DCRect& boundary);
@@ -72,20 +63,10 @@ class DEFCutter
                            std::vector<DCIOSlot>& slot_list);
   int32_t getIOPinDepth(DCModel& dc_model, const DCRoutingLayer& layer, int32_t width, bool low_side);
   void buildIOSlotRTree(DCModel& model, DCIOModel& io_model);
-  int32_t getIOMaxSpacing(idb::IdbLayerRouting* layer);
   std::map<std::string, std::vector<DCRect>> buildIOObstacleMap(DCModel& dc_model, const DCDesignSource* source);
   void blockIOSlotList(DCModel& model, DCIOModel& io_model, DCLayerRect& obstacle);
   bool hasIOPinSpacing(const DCRoutingLayer& layer, DCLayerRect& first, DCLayerRect& second);
   double getIOPinDistance(DCIOPin& pin, const DCRect& rect);
-  void updateDesign(DCModel& dc_model);
-  void buildFloorplan(DCModel& dc_model, idb::IdbLayout* layout);
-  void buildInstanceList(DCModel& dc_model, idb::IdbDesign* design);
-  void buildPinList(DCModel& dc_model, idb::IdbDesign* design);
-  void copyPin(idb::IdbPin* source, idb::IdbPin* pin);
-  void buildNetList(DCModel& dc_model, idb::IdbDesign* design);
-  void connectPin(idb::IdbDesign* design, idb::IdbPin* pin, idb::IdbNet* net, idb::IdbSpecialNet* special_net);
-  void buildShapeList(DCModel& dc_model, idb::IdbDesign* design);
-  void updateFloorplan(idb::IdbLayout& layout);
 #if 1  // exhibit
   void writeReport(DCModel& dc_model);
 #endif

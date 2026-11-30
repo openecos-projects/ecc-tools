@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 """Regression for native EccDB Verilog alias-aware iLVS comparison.
 
-Run after building the Python extension.  The native and legacy imports are
-deliberately made in separate worker processes because both paths own native
-singletons:
+The cases execute in separate processes to isolate native state.
 
   PYTHONPATH=bin:build/merge-main-20261029/pythonpath \\
     python3 test/native/verilog_alias_ecc_py_smoke.py \\
@@ -33,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = ROOT / "test/native/data/verilog_alias"
 TECH_LEF = FIXTURE_ROOT / "tech.lef"
 CELL_LEF = FIXTURE_ROOT / "cells.lef"
-BACKENDS = ("legacy", "eccdb")
+BACKENDS = ("eccdb",)
 
 
 @dataclass(frozen=True)
@@ -56,11 +54,6 @@ CASES_BY_NAME = {case.name: case for case in CASES}
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
-
-
-def require_success(value: object, label: str) -> None:
-    if value is False:
-        raise RuntimeError(f"{label} returned False")
 
 
 def write_json(path: Path, value: object) -> None:
@@ -191,17 +184,9 @@ def validate_report(case: Case, backend: str, report: dict[str, Any]) -> list[st
         require_clean_small_routing(report, context)
         checks.extend(("two real endpoint Net differences", "BAD/IN U0/A terminals retained", "3/3 clean Routing"))
     elif case.name == "physical_out_alias":
-        if backend == "eccdb":
-            require(net_difference(report) == 0, f"{context}: EccDB alias fallback did not match OUT to net16")
-            require(not net_violations(report), f"{context}: EccDB alias fallback left Net violations")
-            checks.append("EccDB alias fallback accepted OUT physical net")
-        else:
-            expected_terminals = {"PIN/OUT", "U0/Y"}
-            actual = {str(row["net"]): set(str(term) for term in row["terminals"]) for row in net_violations(report)}
-            expected = {"NETLIST/net16": expected_terminals, "DEF/OUT": expected_terminals}
-            require(net_difference(report) == 2, f"{context}: legacy path must retain its unsaved alias-name pair")
-            require(actual == expected, f"{context}: legacy result was not the expected name-only alias pair: {actual}")
-            checks.append("legacy retains its two unsaved alias-name differences")
+        require(net_difference(report) == 0, f"{context}: EccDB alias resolution did not match OUT to net16")
+        require(not net_violations(report), f"{context}: EccDB alias resolution left Net violations")
+        checks.append("EccDB resolved the OUT physical alias")
     elif case.name == "physical_split_alias":
         require(net_difference(report) > 0, f"{context}: split physical net was incorrectly consumed as an alias")
         require("NETLIST/PIN/OUT" in violation_terminals(report, "net16"),
@@ -233,33 +218,6 @@ def read_report(lvs_root: Path) -> tuple[dict[str, Any], dict[str, object]]:
         raise AssertionError(f"invalid iLVS JSON report: {report_path}") from error
     require(isinstance(report, dict), f"iLVS JSON report is not an object: {report_path}")
     return report, {"json": file_record(report_path), "text": file_record(text_path)}
-
-
-def run_legacy(def_file: Path, reference: Path, work: Path, threads: int) -> tuple[dict[str, float], str]:
-    from ecc_tools_bin import ecc_py
-
-    config_path = work / "legacy-platform-config.json"
-    write_json(config_path, {"LayerSettings": {"routing_layer_1st": "met1"}})
-    timings: dict[str, float] = {}
-    import_started = time.monotonic()
-    require_success(ecc_py.db_init(config_path=str(config_path), output_path=str(work / "legacy-idb")), "db_init")
-    require_success(ecc_py.tech_lef_init(str(TECH_LEF.resolve())), "tech_lef_init")
-    require_success(ecc_py.lef_init([str(CELL_LEF.resolve())]), "lef_init")
-    require_success(ecc_py.def_init(str(def_file.resolve())), "def_init")
-    require_success(ecc_py.lvs_verilog_init(str(reference.resolve()), "top"), "lvs_verilog_init")
-    timings["import_ms"] = (time.monotonic() - import_started) * 1000.0
-    lvs_root = work / "lvs"
-    lvs_started = time.monotonic()
-    initialized = False
-    try:
-        require_success(ecc_py.init_lvs(str(lvs_root), threads), "init_lvs")
-        initialized = True
-        require_success(ecc_py.run_lvs(), "run_lvs")
-    finally:
-        if initialized:
-            require_success(ecc_py.destroy_lvs(), "destroy_lvs")
-    timings["lvs_ms"] = (time.monotonic() - lvs_started) * 1000.0
-    return timings, str(Path(ecc_py.__file__).resolve())
 
 
 def run_eccdb(def_file: Path, reference: Path, work: Path, threads: int) -> tuple[dict[str, float], str]:
@@ -311,10 +269,7 @@ def run_worker(args: argparse.Namespace) -> int:
         },
     }
     try:
-        if args.backend == "legacy":
-            timings, module_path = run_legacy(def_file, reference, work, args.threads)
-        else:
-            timings, module_path = run_eccdb(def_file, reference, work, args.threads)
+        timings, module_path = run_eccdb(def_file, reference, work, args.threads)
         report, report_files = read_report(work / "lvs")
         result["ecc_py_module"] = module_path
         result["stages_ms"] = timings

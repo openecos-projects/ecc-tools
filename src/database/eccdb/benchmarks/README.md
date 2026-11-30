@@ -2,10 +2,10 @@
 
 [简体中文：完整性能测试指南](../doc/Benchmark.zh-CN.md)
 
-The main executables measure database access (`eccdb_benchmark`), iRT input
-materialization (`irt_input_benchmark`), and EccDB binary persistence
-(`eccdb_binary_archive_benchmark`). These are performance workloads, not a
-replacement for semantic differential tests or an end-to-end routing benchmark.
+The executables measure LEF/DEF import (`eccdb_ispd18_import_benchmark`),
+logical netlist access (`eccdb_db_only_benchmark`), and EccDB binary
+persistence (`eccdb_binary_archive_benchmark` and
+`eccdb_binary_v3_archive_benchmark`).
 
 The OpenDB trace replay helpers live in `odb/`. Compile
 `DrtTraceOdb.cpp`, `DrtTraceOdbWire.cpp`, and
@@ -91,112 +91,6 @@ machine; omit `--output-base` and `--offline` for an initial dependency fetch
 elsewhere. The helper always disables Bazel's remote cache. Use a consistent
 CPU affinity and toolchain when making performance claims; a small build-time
 difference is sensitive to host load.
-
-## IDB/EccDB DB-only and native-wire comparison
-
-`IdbComparison.py` has two separate modes. `db-only` replays one deterministic
-logical-netlist fixture into fresh IDB and EccDB databases. It measures instance
-and net creation, pre-resolved instance-pin connection, name lookup, and
-traversal. Fixture JSON parsing, library/master construction, fixture
-validation, and output are outside the timers. The master and connection-pin
-inputs are resolved before the timed phases. Timed lookup/traversal results are
-folded into backend-local checksums so the compiler cannot eliminate them.
-Counts must match between backends; native checksums are deliberately not
-compared because they can encode backend-specific handles.
-Pin resolution and untimed fixture checks touch objects before subsequent
-phases, so connect/find/traverse results are not cold-cache measurements.
-
-`wire` imports the same LEF/DEF natively into each backend, then measures only
-regular- and special-wire scans. LEF/DEF import and shared-field validation are
-outside the wire-read timers. Before the three formal alternating repetitions,
-the runner emits one canonical JSONL snapshot per backend and requires the two
-files to be byte-identical. Raw native JSON, stdout/stderr, snapshots, input
-SHA-256 values, and executable SHA-256 values are retained with `--keep-raw`.
-
-Use a fresh top-level build directory with `-DNDEBUG`: this root project builds
-its Release flags from `CXXFLAGS`, so a plain Release configuration does not by
-itself guarantee that assertions are disabled in both backends.
-
-```bash
-repo=/home/zhuxu1/workspace/ecc-tools
-build="$repo/build/adapter-differential-release-ndebug"
-export CXXFLAGS=-DNDEBUG
-cmake -S "$repo" -B "$build" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DECCDB_BUILD_BENCHMARKS=ON \
-  -DECCDB_BUILD_TESTS=OFF
-cmake --build "$build" --parallel "$(nproc)" --target \
-  eccdb_db_only_idb_benchmark \
-  eccdb_db_only_benchmark \
-  eccdb_idb_comparison_benchmark
-bin="$repo/bin"
-reference=/home/zhuxu1/workspace/reference
-test6="$reference/ispd2018/ispd18_test6"
-mkdir -p "$build/idb-comparison"
-```
-
-The IDB targets require the complete top-level build, where `IdbBuilder` is
-available; the standalone `build/eccdb-differential` configuration does not
-provide it.
-
-### DB-only fixture replay
-
-```bash
-fixture="$build/idb-comparison/ispd18-test6-logical.json"
-python3 "$repo/src/database/eccdb/benchmarks/DbOnlyFixture.py" \
-  --lef "$test6/ispd18_test6.input.lef" \
-  --def "$test6/ispd18_test6.input.def" \
-  --output "$fixture"
-taskset -c 24 python3 "$repo/src/database/eccdb/benchmarks/IdbComparison.py" \
-  --mode db-only --fixture "$fixture" \
-  --idb "$bin/eccdb_db_only_idb_benchmark" \
-  --eccdb "$bin/eccdb_db_only_benchmark" \
-  --repeat 3 --keep-raw \
-  --output "$build/idb-comparison/ispd18-test6-db-only.json"
-```
-
-### Native wire scans
-
-The routed ISPD18 test6 input has no `SPECIALNETS`; its special result is
-therefore reported as `no_workload`, not as a performance ratio. For the
-regular-wire case, supply the routed DEF produced by the routing flow:
-
-```bash
-routed_def=/path/to/ispd18-test6.routed.def
-taskset -c 24 python3 "$repo/src/database/eccdb/benchmarks/IdbComparison.py" \
-  --mode wire \
-  --lef "$test6/ispd18_test6.input.lef" \
-  --def "$routed_def" \
-  --wire-benchmark "$bin/eccdb_idb_comparison_benchmark" \
-  --repeat 3 --keep-raw \
-  --output "$build/idb-comparison/ispd18-test6-regular-wire.json"
-```
-
-The shared regular-wire snapshot contains all 2,957,852 comparable paths for
-the routed test6 fixture. This is not complete DEF equivalence: the canonical
-subset accepts two-point Manhattan lines and single-point VIA/RECT paths, and
-normalizes two-point direction because IDB sorts regular points. It also omits
-regular-wire attributes that IDB drops, including extensions and masks.
-Special-path width, SHAPE, and STYLE are included in the untimed comparison.
-EccDB enumerates nets with the non-allocating EnTT-view APIs, rather than
-constructing a temporary Net-ID vector inside the wire timer. The timer reads
-point coordinates, via origins, and rectangle coordinates, not Service-level
-RouteShape projection or the complete TritonRoute import.
-
-Use the prepared real-ISPD19 test6 special-only input for special routing. It
-retains the DEF header, `VIAS`, and `SPECIALNETS` needed for this isolated
-workload and contains 8,378 paths:
-
-```bash
-special_def="$repo/build/eccdb-differential/idb-comparison/ispd19_test6.special-only.def"
-taskset -c 24 python3 "$repo/src/database/eccdb/benchmarks/IdbComparison.py" \
-  --mode wire \
-  --lef "$reference/ispd2019/ispd19_test6/ispd19_test6.input.lef" \
-  --def "$special_def" \
-  --wire-benchmark "$bin/eccdb_idb_comparison_benchmark" \
-  --repeat 3 --keep-raw \
-  --output "$build/idb-comparison/ispd19-test6-special-wire.json"
-```
 
 ## TritonRoute-facing ODB/EccDB API comparison
 
@@ -329,7 +223,7 @@ cmake -S . -B build/eccdb-benchmark \
   -DCMAKE_BUILD_TYPE=Release \
   -DECCDB_BUILD_BENCHMARKS=ON -DECCDB_BUILD_TESTS=OFF
 cmake --build build/eccdb-benchmark --parallel 2 --target \
-  eccdb_benchmark irt_input_benchmark eccdb_binary_archive_benchmark
+  eccdb_benchmark eccdb_binary_archive_benchmark
 ```
 
 The resulting executable is `bin/eccdb_benchmark`.
@@ -386,27 +280,6 @@ Legacy iDB emits the same access operations and `def_write`. Its
 `saveLef` operation is deliberately excluded: iDB uses that API to export a
 design as macro LEF, not to write the input technology/library LEF, so it is
 not comparable with `lef_tech_write` or `lef_library_write`.
-
-## iRT input materialization
-
-`irt_input_benchmark` measures the main database-facing iRT workload without
-running routing algorithms: materializing the loaded source database into
-iRT's `Database`. Run EnTTDB and iDB in separate processes so their retained
-RSS values do not contaminate each other:
-
-```bash
-./bin/irt_input_benchmark --lef design.lef --def design.def \
-  --source entt --output results/irt-input-entt.jsonl
-./bin/irt_input_benchmark --lef design.lef --def design.def \
-  --source idb --output results/irt-input-idb.jsonl
-```
-
-The `irt_database_wrap` record reports elapsed time, source-database RSS before
-the wrap, incremental and total RSS after the wrap, and the materialized net,
-pin, pin-shape, obstacle, layer, and via-master counts. LEF/DEF parsing is
-deliberately outside the timed interval. `materialized_shapes` is the sum of
-pin routing/cut shapes and routing/cut obstacles; `throughput_shapes_per_s`
-normalizes the wrap time by that workload.
 
 ## Metrics
 

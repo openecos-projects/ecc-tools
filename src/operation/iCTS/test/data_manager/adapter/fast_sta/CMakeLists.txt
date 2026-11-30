@@ -6,10 +6,7 @@ icts_add_test_executable(
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAClockRouteClearanceTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAPowerTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAIncrementalTest.cc
-    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTALifecycleTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/fixture/FastSTATestModel.cc
-    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAInputFactsTest.cc
-    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTALogicPreparationTest.cc
   LIBS
     icts_source_data_manager_adapter_fast_sta
     icts_source_data_manager_adapter_sdc

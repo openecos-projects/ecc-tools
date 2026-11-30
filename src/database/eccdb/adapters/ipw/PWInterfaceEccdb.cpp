@@ -326,7 +326,6 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
   });
 
   // These helpers select NativePowerInputs while this wrapper is active and
-  // never dereference dmInst in the external-source branch.
   interface.wrapPowerIndex();
   interface.wrapTimingLibrary();
   interface.wrapParasiticLibrary();

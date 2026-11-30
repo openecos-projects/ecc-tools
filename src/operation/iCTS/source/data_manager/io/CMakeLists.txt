@@ -2,8 +2,6 @@ add_library(
   icts_source_data_manager_io
   ${ICTS_DATA_MANAGER_IO}/Wrapper.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperLiberty.cc
-  ${ICTS_DATA_MANAGER_IO}/WrapperClockSource.cc
-  ${ICTS_DATA_MANAGER_IO}/WrapperLogicTiming.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperRC.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockWire.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockPinAccess.cc
@@ -21,10 +19,6 @@ target_include_directories(
   ${ICTS_DATA_MANAGER_IO}
   ${ICTS_DATA_MANAGER}
   PRIVATE
-  ${HOME_DATABASE}/data/design
-  ${HOME_DATABASE}/data/design/db_design
-  ${HOME_DATABASE}/data/design/db_layout
-  ${HOME_DATABASE}/manager/builder
 )
 
 target_link_libraries(
@@ -35,7 +29,6 @@ target_link_libraries(
   icts_source_data_manager_constraints
   icts_source_toolkit_geometry
   PRIVATE
-  idm
   icts_source_data_manager_adapter_sdc
   icts_source_data_manager_adapter_fast_sta_liberty_model
   icts_source_toolkit_logger

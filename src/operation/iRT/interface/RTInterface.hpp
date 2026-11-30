@@ -31,18 +31,6 @@
 
 #if 1  // 前向声明
 
-namespace idb {
-class IdbLayer;
-class IdbVia;
-class IdbLayerRouting;
-class IdbLayerCut;
-class IdbNet;
-class IdbPin;
-class IdbInstance;
-enum class IdbLayerDirection : uint8_t;
-enum class IdbConnectType : uint8_t;
-class IdbRegularWireSegment;
-}  // namespace idb
 
 namespace irt {
 class RTDesignSource;
@@ -114,43 +102,19 @@ class RTInterface
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
-  void wrapDBInfo();
-  void wrapMicronDBU();
-  void wrapManufactureGrid();
-  void wrapDie();
-  void wrapRow();
-  void wrapLayerList();
-  void wrapTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapRoutingDesignRule(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
-  void wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_layer);
   void wrapLayerInfo();
-  void wrapLayerViaMasterList();
-  void wrapObstacleList();
-  void wrapMacroList();
-  void wrapMacroObsList();
-  void wrapNetList();
-  bool isSkipping(idb::IdbNet* idb_net, bool with_log);
-  void wrapPinList(Net& net, idb::IdbNet* idb_net);
-  void wrapPinShapeList(Pin& pin, idb::IdbPin* idb_pin);
   MacroPinEdge getMacroPinEdge(Pin& pin);
   int32_t getPreferredConnLayerIdx(Pin& pin);
-  void wrapDrivenPin(Net& net, idb::IdbNet* idb_net);
-  Direction getRTDirectionByDB(idb::IdbLayerDirection idb_direction);
-  ConnectType getRTConnectTypeByDB(idb::IdbConnectType idb_connect_type);
 #endif
 
 #if 1  // output
   void output(bool release_routes = false);
   void outputTrackGrid();
   void outputGCellGrid();
-  void outputNetList(bool release_routes = false);
-  void outputSummary();
+  void outputNetList();
 #endif
 
 #if 1  // convert idb
-  idb::IdbRegularWireSegment* getIDBSegmentByNetPatch(const EXTLayerRect& patch, idb::IdbLayer* layer);
-  idb::IdbRegularWireSegment* getIDBWire(const Segment<LayerCoord>& segment, idb::IdbLayer* layer);
-  idb::IdbRegularWireSegment* getIDBVia(const Segment<LayerCoord>& segment, idb::IdbVia* via, idb::IdbLayer* top_layer);
 #endif
 
 #endif
@@ -208,7 +172,6 @@ class RTInterface
   void initRegionRoute();
   void initNetSteinerLengthMap();
   void destroyRT(bool write_result);
-  void outputDef(const std::string& def_name);
 };
 
 }  // namespace irt

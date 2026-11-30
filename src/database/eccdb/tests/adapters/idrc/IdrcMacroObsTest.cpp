@@ -28,7 +28,6 @@
 #include "PlanarRect.hpp"
 #include "adapters/idrc/DRCInterfaceEccdb.h"
 #include "def/DefDesignImporter.h"
-#include "idm.h"
 #include "IdrcWrappedDatabaseCompare.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
@@ -260,17 +259,6 @@ void writeText(const std::filesystem::path& path, std::string_view contents)
   }
 }
 
-void loadIdb(const std::filesystem::path& lef, const std::filesystem::path& def)
-{
-  dmInst->reset();
-  if (!dmInst->readLef(std::vector<std::string>{lef.string()}, true)) {
-    throw std::runtime_error("readLef failed: " + lef.string());
-  }
-  if (!dmInst->readDef(def.string())) {
-    throw std::runtime_error("readDef failed: " + def.string());
-  }
-}
-
 struct ImportedCase
 {
   TemporaryWorkspace workspace;
@@ -284,21 +272,17 @@ struct ImportedCase
   {
     writeText(lef, lef_contents);
     writeText(def, def_contents);
-    static_cast<void>(LefDefParser::lefrClear());
-    static_cast<void>(LefDefParser::defrClear());
     eccdb::LefTechImporter(technology).import(lef);
     library = std::make_unique<eccdb::LibraryStore>(technology.techRegistry());
     eccdb::LefLibraryImporter(technology, *library).import(lef);
     design = std::make_unique<eccdb::DesignStore>(technology.techRegistry(), library->libraryRegistry());
     eccdb::DefDesignImporter(*design).import(def);
-    loadIdb(lef, def);
   }
 
   ~ImportedCase()
   {
     DRCI.abortDRC();
     DRCI.setDesignSource(nullptr);
-    dmInst->reset();
   }
 
   [[nodiscard]] std::shared_ptr<DRCDesignSource> nativeSource()
@@ -391,22 +375,16 @@ void expectOneMacroViolation(const std::vector<ids::Violation>& violations, int3
   EXPECT_EQ(violations.front().layer_idx, layer_idx);
 }
 
-TEST(MacroObs, ProjectsRoutingSpacingPinExemptionsAndTransformsForBothSources)
+TEST(MacroObs, ProjectsRoutingSpacingPinExemptionsAndTransforms)
 {
   ImportedCase fixture{kRoutingMacroObsLef};
 
-  Database idb = captureWrappedDatabase(nullptr, fixture.workspace.path("idb-wrap"));
   Database native = captureWrappedDatabase(fixture.nativeSource(), fixture.workspace.path("native-wrap"));
 
-  ASSERT_EQ(idb.get_macro_obs_list().size(), 2U) << "legacy iDB wrapper must materialize both BLOCK instances";
   ASSERT_EQ(native.get_macro_obs_list().size(), 2U) << "native adaptor must materialize both BLOCK instances";
-  const std::string wrapped_mismatch = eccdb::test::compareIdrcWrappedDatabase(idb, native);
-  EXPECT_TRUE(wrapped_mismatch.empty()) << wrapped_mismatch;
 
   const PlanarRect n_m1_obs{1600, 1200, 2000, 1600};
   const PlanarRect fs_m1_obs{4600, 2400, 5000, 2800};
-  expectLayer(idb, n_m1_obs, 0, true, 200, {n_m1_obs}, {{1400, 1200, 1600, 1400}});
-  expectLayer(idb, fs_m1_obs, 0, true, 200, {fs_m1_obs}, {{4400, 2600, 4600, 2800}});
   expectLayer(native, n_m1_obs, 0, true, 200, {n_m1_obs}, {{1400, 1200, 1600, 1400}});
   expectLayer(native, fs_m1_obs, 0, true, 200, {fs_m1_obs}, {{4400, 2600, 4600, 2800}});
 
@@ -419,34 +397,12 @@ TEST(MacroObs, ProjectsRoutingSpacingPinExemptionsAndTransformsForBothSources)
   // FS instance proves the physical transform is not N-only.
   const auto near_fs = shape(5050, 2450, 5150, 2550, 0, true);
   const auto on_pin_fs = shape(4450, 2650, 4550, 2750, 0, true);
-  for (const auto use_native : {false, true}) {
-    const auto source = use_native ? fixture.nativeSource() : std::shared_ptr<DRCDesignSource>{};
-    const auto name = use_native ? "native" : "idb";
-    expectOneMacroViolation(macroViolations(source, fixture.workspace.path(std::string(name) + "-near-n"), {near_n}), 200, 0);
-    EXPECT_TRUE(macroViolations(source, fixture.workspace.path(std::string(name) + "-at-spacing-n"), {at_spacing_n}).empty());
-    EXPECT_TRUE(macroViolations(source, fixture.workspace.path(std::string(name) + "-pin-n"), {on_pin_n}).empty());
-    expectOneMacroViolation(macroViolations(source, fixture.workspace.path(std::string(name) + "-near-fs"), {near_fs}), 200, 0);
-    EXPECT_TRUE(macroViolations(source, fixture.workspace.path(std::string(name) + "-pin-fs"), {on_pin_fs}).empty());
-  }
+  expectOneMacroViolation(macroViolations(fixture.nativeSource(), fixture.workspace.path("near-n"), {near_n}), 200, 0);
+  EXPECT_TRUE(macroViolations(fixture.nativeSource(), fixture.workspace.path("at-spacing-n"), {at_spacing_n}).empty());
+  EXPECT_TRUE(macroViolations(fixture.nativeSource(), fixture.workspace.path("pin-n"), {on_pin_n}).empty());
+  expectOneMacroViolation(macroViolations(fixture.nativeSource(), fixture.workspace.path("-near-fs"), {near_fs}), 200, 0);
+  EXPECT_TRUE(macroViolations(fixture.nativeSource(), fixture.workspace.path("-pin-fs"), {on_pin_fs}).empty());
 
-}
-
-TEST(MacroObs, DiagnosesLegacyCutLayerPinIndexCollision)
-{
-  ImportedCase fixture;
-  Database idb = captureWrappedDatabase(nullptr, fixture.workspace.path("collision-idb"));
-  Database native = captureWrappedDatabase(fixture.nativeSource(), fixture.workspace.path("collision-native"));
-
-  const PlanarRect n_v1_obs{2200, 1200, 2300, 1300};
-  const std::vector<PlanarRect> n_m1_pin{{1400, 1200, 1600, 1400}};
-  // M1 and V1 both use local index zero. The legacy iDB helper keys only by
-  // that integer, so it leaks M1's pin rectangle into V1. EccDB keys by
-  // (index, is_routing), which is the actual iDRC layer identity.
-  expectLayer(idb, n_v1_obs, 0, false, 100, {n_v1_obs}, n_m1_pin);
-  expectLayer(native, n_v1_obs, 0, false, 100, {n_v1_obs}, {});
-  const std::string mismatch = eccdb::test::compareIdrcWrappedDatabase(idb, native);
-  EXPECT_FALSE(mismatch.empty());
-  EXPECT_NE(mismatch.find("macro_obs"), std::string::npos) << mismatch;
 }
 
 TEST(MacroObsComparer, CoversContentsAndIgnoresContainerOrdering)
@@ -477,30 +433,6 @@ TEST(MacroObsComparer, CoversContentsAndIgnoresContainerOrdering)
   EXPECT_FALSE(eccdb::test::compareIdrcWrappedDatabase(native, missing_pin).empty());
 }
 
-TEST(WireProjection, RejectsObliqueLegacyDefSegments)
-{
-  TemporaryWorkspace workspace;
-  const auto lef = workspace.path("oblique-wire.lef");
-  const auto def = workspace.path("oblique-wire.def");
-  writeText(lef, kMacroObsLef);
-  writeText(def, kObliqueWireDef);
-  loadIdb(lef, def);
-
-  ScopedEnvironmentValue logger_error_mode{"ECC_LOGGER_THROW_ON_ERROR"};
-  ASSERT_EQ(setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1), 0);
-  {
-    ActiveDrcRun run(std::shared_ptr<DRCDesignSource>{}, workspace.path("oblique-run"));
-    bool threw_oblique = false;
-    try {
-      DRCI.runDRC();
-    } catch (const std::runtime_error& error) {
-      threw_oblique = true;
-      EXPECT_NE(std::string(error.what()).find("oblique"), std::string::npos) << error.what();
-    }
-    EXPECT_TRUE(threw_oblique) << "legacy oblique DEF segments must remain rejected";
-  }
-  dmInst->reset();
-}
 
 }  // namespace
 }  // namespace idrc

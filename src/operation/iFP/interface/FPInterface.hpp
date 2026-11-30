@@ -30,17 +30,6 @@
 
 #if 1  // 前向声明
 
-namespace idb {
-class IdbInstance;
-class IdbLayout;
-class IdbLayerCut;
-class IdbLayerRouting;
-class IdbPin;
-class IdbSpecialWire;
-class IdbVia;
-enum class IdbConnectDirection : uint8_t;
-enum class IdbOrient : uint8_t;
-}  // namespace idb
 
 #endif
 
@@ -96,7 +85,6 @@ class FPInterface
 #endif
 
 #if 1  // debug iFP
-  void debugInputMacro(std::map<std::string, std::any> config_map);
 #endif
 
 #endif
@@ -106,68 +94,26 @@ class FPInterface
 #if 1  // TopData
 
 #if 1  // input
-  // A non-null source selects an external database adapter. Clearing it
-  // restores the legacy iDB path for callers that still use it.
+  // Bind the design source before starting a floorplan session.
   void setDesignSource(std::shared_ptr<FPDesignSource> source);
   void input(std::map<std::string, std::any>& config_map);
   void wrapConfig(std::map<std::string, std::any>& config_map);
   void wrapDatabase();
-  void wrapDBInfo();
-  void wrapMicronDBU();
-  void wrapManufactureGrid();
-  void wrapCellArea();
-  void wrapSiteMap();
-  void wrapCellMasterMap();
   std::vector<InstancePinShape> getPlacedShapes(const Instance& instance, const std::vector<InstancePinShape>& shapes);
-  void wrapRoutingLayerList();
-  void wrapInstanceList();
-  void wrapMacroPinShapeList(idb::IdbInstance* idb_instance, Instance& instance);
-  void wrapPlacedMacroPinShapeList(idb::IdbInstance* idb_instance, Instance& instance);
-  void wrapUnplacedMacroPinShapeList(idb::IdbInstance* idb_instance, Instance& instance);
-  PlacementOrientation wrapPlacementOrientation(idb::IdbOrient idb_orient);
-  void wrapNetList();
-  void wrapIOPinList();
 #endif
 
 #if 1  // output
   void output();
-  void outputInstanceNameChanges();
-  void outputFloorplan();
-  void outputDie();
-  void outputCore();
-  void outputRowList();
-  idb::IdbOrient unwrapPlacementOrientation(PlacementOrientation orient);
-  void outputTrackList();
-  void outputPGNetList();
-  void outputPGIOPinList();
   void resetPGViaAdjustment();
-  idb::IdbConnectDirection unwrapIOPinDirection(IOPinDirection io_pin_direction);
-  void outputIOPinList();
-  void outputIOInstancePlacement();
-  void outputMacroPlacement();
-  void outputMacroHalo();
-  void outputMacroRouteHalo();
-  void outputMacroRoutingBlockages();
-  void outputNewInstanceList();
-  void outputPGSegmentList();
   void adjustPGLineSegmentListByViaEnclosure();
-  idb::IdbVia* getIDBVia(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
-  std::vector<idb::IdbVia*> getPGViaStack(PGSegment& pg_segment);
   // Minimum per-axis span that can host one cut between two layers.
   std::pair<int32_t, int32_t> getPGViaMinSize(const std::string& bottom_layer_name, const std::string& top_layer_name);
   // Minimum square span that satisfies every cut rule between two layers.
   int32_t getPGViaMinSpan(const std::string& bottom_layer_name, const std::string& top_layer_name);
   int32_t getRoutingLayerSpacing(const std::string& layer_name, int32_t width, int32_t parallel_length = 0);
   std::vector<InstancePinShape> getPGViaShapes(PGSegment& pg_segment);
-  idb::IdbVia* buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
-  PGViaGeometry getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
-  int32_t getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer, int32_t via_width = 0);
-  PGSegment resolveEffectiveViaSegment(idb::IdbLayerCut* idb_cut_layer, const PGSegment& pg_segment);
-  bool adjustIDBViaEnclosureArea(idb::IdbLayerRouting* idb_layer, int32_t cut_width, int32_t cut_height, PGSegment& pg_segment, int32_t& enclosure_x,
-                                 int32_t& enclosure_y);
   bool adjustLineSegmentByViaEnclosure(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y, int32_t enclosure_ur_x,
                                        int32_t enclosure_ur_y);
-  bool outputPGVia(idb::IdbSpecialWire* idb_special_wire, PGSegment& pg_segment);
 #endif
 
 #endif
@@ -186,11 +132,6 @@ class FPInterface
   RunCommitState _run_state = RunCommitState::kFailed;
   int _previous_max_threads = 0;
   // Cleared when a new design is loaded; keyed by layer names / via geometry.
-  using CoreObsViaCapKey = std::tuple<const idb::IdbLayout*, const idb::IdbLayerRouting*, int32_t, size_t, size_t>;
-  std::map<std::pair<std::string, std::string>, std::pair<int32_t, int32_t>> _pg_via_min_size_cache;
-  std::map<std::string, std::vector<idb::IdbVia*>> _pg_via_stack_cache;
-  std::map<std::string, std::vector<PGViaLayerRect>> _pg_via_shapes_cache;
-  std::map<CoreObsViaCapKey, int32_t> _core_obs_max_via_height_cache;
   size_t _adjusted_via_count = 0;
   std::shared_ptr<FPDesignSource> _design_source;
 

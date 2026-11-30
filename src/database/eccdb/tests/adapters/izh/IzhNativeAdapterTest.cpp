@@ -179,14 +179,6 @@ TEST_F(ImjNativeAdapterTest, FillerReadsRowsAndWritesDistributionInstances)
   }
 }
 
-TEST_F(ImjNativeAdapterTest, DetachingSourceRestoresLegacyPath)
-{
-  EXPECT_TRUE(MJI.hasDesignOperations());
-
-  eccdb::adapters::bindMjSource(MJI, nullptr);
-  EXPECT_FALSE(MJI.hasDesignOperations());
-  eccdb::adapters::bindMjSource(MJI, &context);
-}
 
 TEST_F(ImjNativeAdapterTest, FillerSpatialRowsPreserveRotatedCrossRowAndTouchingSemantics)
 {

@@ -22,9 +22,6 @@
 #include "gds/GdsDesignExporter.h"
 #include "gds/GdsLibrary.h"
 
-#ifdef WP06B2_LEGACY_GDS
-#include "builder.h"
-#endif
 
 namespace eccdb {
 namespace {
@@ -240,25 +237,6 @@ Layout exportGds(const std::vector<std::filesystem::path>& lefs, const std::file
   return Layout(stream.str());
 }
 
-#ifdef WP06B2_LEGACY_GDS
-Layout legacyGds(const test::TemporaryDirectory& temporary, const std::vector<std::filesystem::path>& lefs,
-                 const std::filesystem::path& def, const std::filesystem::path& layer_map)
-{
-  idb::IdbBuilder builder;
-  std::vector<std::string> paths;
-  for (const auto& lef : lefs)
-    paths.push_back(lef.string());
-  if (!builder.buildLef(paths))
-    throw std::runtime_error("legacy LEF load failed");
-  if (!(def.extension() == ".gz" ? builder.buildDefGzip(def.string()) : builder.buildDef(def.string()))) {
-    throw std::runtime_error("legacy DEF load failed");
-  }
-  const auto out = temporary.path("legacy.gds");
-  if (!builder.saveGDSII(out.string(), layer_map.string()))
-    throw std::runtime_error("legacy stream export failed");
-  return Layout(test::read(out));
-}
-#endif
 
 void expectParity(const Polygons& actual, const Polygons& legacy)
 {
@@ -289,9 +267,6 @@ TEST(GdsDesignExporterTest, RoutedGeometryAndBinaryRecords)
   const auto actual = gds.flattened("top");
   RecordProperty("polygon_count", std::to_string(actual.size()));
   expectParity(actual, expected);
-#ifdef WP06B2_LEGACY_GDS
-  expectParity(actual, legacyGds(temporary, lefs, def, mapping).flattened("top"));
-#endif
 }
 
 TEST(GdsDesignExporterTest, ExportsBlockagesSlotsLayerAndViaFills)
@@ -361,9 +336,6 @@ TEST(GdsDesignExporterTest, Ics55V2Gcd)
   const auto actual = exportGds(lefs, def, {.layer_map = map}).flattened("gcd");
   EXPECT_GT(actual.size(), 1000);
   RecordProperty("polygon_count", std::to_string(actual.size()));
-#ifdef WP06B2_LEGACY_GDS
-  expectParity(actual, legacyGds(temporary, lefs, def, map).flattened("gcd"));
-#endif
 }
 
 }  // namespace

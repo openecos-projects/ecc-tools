@@ -1,29 +1,29 @@
-if(DEBUG_ICTS_SOURCE_DATA_MANAGER_ADAPTER_SDC)
-  if(MSVC)
-    add_compile_options(/Zi /Od /Ob0)
-    add_link_options(/DEBUG)
-  else()
-    add_compile_options(-g3 -O0 -fno-inline -fno-omit-frame-pointer)
-  endif()
-endif()
-
-add_subdirectory(reader)
-add_subdirectory(generated_clock)
-add_subdirectory(clock_trace)
-
-add_library(icts_source_data_manager_adapter_sdc INTERFACE)
+add_library(
+  icts_source_data_manager_adapter_sdc
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/IstaConstraintReader.cc
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/SDCGeneratedClockResolver.cc
+)
 
 target_include_directories(
   icts_source_data_manager_adapter_sdc
   INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${ICTS_DATA_MANAGER_ADAPTER}
+  ${ICTS_DATA_MANAGER}
+  PRIVATE
+  ${ICTS_TOOLKIT}
+  ${HOME_OPERATION}/iSTA/source
+  ${HOME_OPERATION}/iSTA/source/data_manager
 )
 
 target_link_libraries(
   icts_source_data_manager_adapter_sdc
-  INTERFACE
-  icts_source_data_manager_adapter_sdc_reader
-  icts_source_data_manager_adapter_sdc_generated_clock
-  icts_source_data_manager_adapter_sdc_clock_trace
+  PUBLIC
+  icts_source_data_manager_timing
+  PRIVATE
+  icts_source_data_manager_config
+  icts_source_toolkit_logger
+  liberty
+  ista_interface
+  ista_data_manager
 )

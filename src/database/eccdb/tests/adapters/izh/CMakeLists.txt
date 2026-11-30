@@ -6,8 +6,6 @@ include(GoogleTest)
 
 add_executable(imj_native_adapter_test
   IzhNativeAdapterTest.cpp
-  MjDesignToolsDifferentialTest.cpp
-  AntennaIdb.cpp
 )
 
 target_compile_features(imj_native_adapter_test PUBLIC cxx_std_20)
@@ -24,8 +22,6 @@ target_link_libraries(imj_native_adapter_test
     eccdb_scripting
     imj_source
     idrc_interface
-    ecc_feature
-    idm
     eccdb_core
     GTest::gtest_main
 )
@@ -34,25 +30,6 @@ gtest_discover_tests(imj_native_adapter_test
   PROPERTIES
     RUN_SERIAL TRUE
 )
-
-# iMJ's iDB and EccDB providers need separate processes because their legacy
-# singleton state cannot coexist in one address space.  This probe owns an
-# EccDB Database directly and hands only its Context to iMJ.
-add_executable(imj_pair_probe EXCLUDE_FROM_ALL
-  ${CMAKE_SOURCE_DIR}/test/native/imj_pair_probe.cpp
-  AntennaIdb.cpp
-)
-target_compile_features(imj_pair_probe PRIVATE cxx_std_20)
-target_include_directories(imj_pair_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(imj_pair_probe PRIVATE
-  imj_interface
-  eccdb_imj_adapter
-  imj_source
-  eccdb_database_owner
-  idm
-)
-set_target_properties(imj_pair_probe PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # Exercise the common graph-level antenna kernel.
 add_executable(imj_antenna_kernel_test

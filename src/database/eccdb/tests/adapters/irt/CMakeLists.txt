@@ -20,8 +20,6 @@ target_link_libraries(irt_adapter_differential_test
     idrc_interface
     eccdb_idrc_adapter
     eccdb_idrc_adapter_test_support
-    idm
-    ecc_feature
     eccdb_design
     eccdb_tech_database
     eccdb_library

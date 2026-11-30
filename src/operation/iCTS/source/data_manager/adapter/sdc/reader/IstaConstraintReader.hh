@@ -38,9 +38,6 @@ namespace icts {
 class IstaConstraintReader
 {
  public:
-  // The current iDB design and shared raw Liberty generation must already be loaded.
-  // The temporary native session is destroyed before this call returns.
-  static auto read(const std::string& work_dir, std::shared_ptr<const idm::RawLibertyGeneration> liberty = {}) -> SdcClockData;
   // Value-only extraction; no Tcl interpretation or object-query resolution.
   static auto snapshot(ista::Database& database) -> SdcClockData;
 };

@@ -31,6 +31,7 @@
 #include "../../../feature/database/feature_icts.h"
 #include "CTSStatus.hh"
 
+
 namespace icts {
 
 class CtsDesignSource;
@@ -168,9 +169,8 @@ class CTSAPI
   static auto initDiagnostics() -> std::vector<std::string>;
 
   // Feature API
-  static auto outputSummaryResult() -> CTSSummaryResult;
-  static auto outputClockTimingResult() -> CTSClockTimingResult;
-  static auto outputClockGraph() -> CTSClockGraphResult;
+  static auto outputClockTiming() -> std::vector<CTSTimingClock>;
+  static auto outputClockGraph() -> CTSClockGraph;
   CTSAPI(const CTSAPI& other) = delete;
   CTSAPI(CTSAPI&& other) = delete;
   auto operator=(const CTSAPI& other) -> CTSAPI& = delete;

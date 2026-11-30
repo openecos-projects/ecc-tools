@@ -23,7 +23,6 @@
 #include "Monitor.hpp"
 #include "ReadNetwork.hpp"
 #include "Utility.hpp"
-#include "idm.h"
 #include "liberty/LibertyLibrary.hpp"
 #include "network/Network.hpp"
 
@@ -64,38 +63,6 @@ double nominalVoltage(idb::LibLibrary& library)
   return library.get_nom_voltage() * scale;
 }
 }  // namespace
-
-void ReadLiberty::read(const std::vector<std::string>& min_lib_paths, std::shared_ptr<const idm::RawLibertyGeneration> generation)
-{
-  Monitor monitor;
-  const auto conversion_start = std::chrono::steady_clock::now();
-  auto liberty_generation = generation ? std::move(generation) : dmInst->get_liberty_generation();
-  std::vector<idb::LibLibrary*> lib_list;
-  int32_t configured_workers = 0;
-  size_t active_workers = 0U;
-  if (liberty_generation != nullptr) {
-    configured_workers = liberty_generation->get_configured_workers();
-    active_workers = liberty_generation->get_active_workers();
-    lib_list.reserve(liberty_generation->get_libraries().size());
-    for (const auto& library : liberty_generation->get_libraries()) {
-      if (library != nullptr) {
-        lib_list.push_back(library.get());
-      }
-    }
-  }
-  STALOG.info(Loc::current(), "Liberty conversion starting: libraries=", lib_list.size(), ", configured_workers=", configured_workers,
-              ", active_workers=", active_workers, ".");
-  readCells(lib_list, min_lib_paths);
-  checkCellReferences();
-  MasterCounts counts;
-  for (const auto& [name, instance] : _network.instances()) {
-    ++counts[instance.get_cell_name()];
-  }
-  readLibraryInfo(lib_list, counts);
-  const double conversion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - conversion_start).count();
-  STALOG.info(Loc::current(), "Liberty conversion completed: libraries=", lib_list.size(), ", configured_workers=", configured_workers,
-              ", active_workers=", active_workers, ", conversion_seconds=", conversion_seconds, monitor.getStatsInfo());
-}
 
 void ReadLiberty::read(const std::vector<idb::LibLibrary*>& libraries, const std::vector<std::string>& min_lib_paths)
 {

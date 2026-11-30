@@ -8,18 +8,11 @@
 #include <vector>
 
 #include "Logger.hpp"
-#include "SpefBinding.hpp"
-#include "idm.h"
 #include "network/Network.hpp"
 #include "parasitics/Parasitics.hpp"
 #include "spef/SpefParser.hh"
 
 namespace ista {
-
-void ReadParasitics::read()
-{
-  read(dmInst->get_spef_reader(), dmInst->get_config().get_spef_path());
-}
 
 void ReadParasitics::read(spef::SpefReader* spef_reader, const std::string& spef_path)
 {

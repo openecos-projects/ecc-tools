@@ -50,21 +50,6 @@ target_link_libraries(eccdb_antenna_owner_model_test
 )
 gtest_discover_tests(eccdb_antenna_owner_model_test)
 
-if(TARGET eccdb_idb_import)
-  add_executable(eccdb_idb_antenna_import_test
-    IdbAntennaImportTest.cpp
-  )
-  eccdb_storage_target(eccdb_idb_antenna_import_test)
-  target_link_libraries(eccdb_idb_antenna_import_test
-    PRIVATE
-      eccdb_idb_import
-      eccdb_service
-      idb
-      GTest::gtest_main
-  )
-  gtest_discover_tests(eccdb_idb_antenna_import_test)
-endif()
-
 if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
   add_executable(eccdb_design_binary_database_archive_test
     DesignBinaryDatabaseArchiveTest.cpp
