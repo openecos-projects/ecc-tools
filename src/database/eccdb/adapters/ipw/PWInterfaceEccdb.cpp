@@ -226,6 +226,7 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
   std::unordered_map<uint64_t, std::string> instance_pin_names;
   std::unordered_map<uint64_t, std::string> io_pin_names;
 
+  auto& config = PWDM.getConfig();
   physical.forEachInstance([&](const auto instance_id, const auto& source, const auto instance_pins) {
     const auto& master = library.cellMasterStorage().cellMaster(source.master);
     bool has_exact_spef_pin = false;
@@ -255,6 +256,11 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
     target.set_cell_name(master.name);
     target.set_is_io_cell(isIoCell(master.type));
     database.get_instance_map().try_emplace(instance_name, std::move(target));
+    if (!config.replay_geometry_directory.empty()) {
+      if (const auto box = eccdb::placedInstanceBounds(design.libraryRegistry(), source); box && box->hasArea()) {
+        config.replay_instance_bounds[instance_name] = {box->ll_x, box->ll_y, box->ur_x, box->ur_y};
+      }
+    }
 
     for (const auto pin_id : instance_pins) {
       const auto& source_pin = netlist.instanceTerm(pin_id);

@@ -544,6 +544,10 @@ void AntennaKernel::checkNet(ACModel& model, const AntennaGraphInput& input, std
         violation.side_area = side_area;
         violation.cut_area = cut_area;
         if (has_bbox) {
+          violation.bbox_lx = bbox.ll_x;
+          violation.bbox_ly = bbox.ll_y;
+          violation.bbox_hx = bbox.ur_x;
+          violation.bbox_hy = bbox.ur_y;
           violation.lx = Utility::getRatio(bbox.ll_x, dbu);
           violation.ly = Utility::getRatio(bbox.ll_y, dbu);
           violation.hx = Utility::getRatio(bbox.ur_x, dbu);

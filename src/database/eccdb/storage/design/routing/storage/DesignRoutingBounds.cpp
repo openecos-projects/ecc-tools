@@ -436,13 +436,9 @@ int32_t defaultSegmentWidth(const DesignRoutingStorage::registry_type& design, c
   return tech.get<const TechRoutingLayer>(shape.layer.entity()).width;
 }
 
-Rect segmentBounds(const DesignRoutingStorage::registry_type& design, const TechRegistry::registry_type& tech,
-                   const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes)
+Rect segmentBounds(const DesignRoutingStorage::registry_type& design, const DesignRouteShape& shape, int32_t width)
 {
   const auto& segment = std::get<DesignRouteSegment>(shape.geometry);
-  const int32_t width = (shape.flags & DesignWirePathFlag::kHasWidth) != 0u
-                            ? (attributes == nullptr ? throw std::invalid_argument("route Shape width is missing") : attributes->width)
-                            : defaultSegmentWidth(design, tech, shape);
   const int64_t lower_half = static_cast<int64_t>(width) / 2;
   const int64_t upper_half = static_cast<int64_t>(width) - lower_half;
   const int64_t begin_x = segment.begin.position.x;
@@ -485,6 +481,17 @@ Rect segmentBounds(const DesignRoutingStorage::registry_type& design, const Tech
 
 }  // namespace
 
+int32_t DesignRoutingStorage::segmentWidth(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) const
+{
+  if ((shape.flags & DesignWirePathFlag::kHasWidth) == 0u) {
+    return defaultSegmentWidth(_registry, _tech_registry.registry(), shape);
+  }
+  if (attributes == nullptr) {
+    throw std::invalid_argument("route Shape width is missing");
+  }
+  return attributes->width;
+}
+
 Rect DesignRoutingStorage::shapeBoundingBox(ShapeHandle id) const
 {
   if (!contains(id)) {
@@ -498,7 +505,7 @@ Rect DesignRoutingStorage::shapeBoundingBox(ShapeHandle id) const
       [&](const auto& geometry) -> Rect {
         using Geometry = std::remove_cvref_t<decltype(geometry)>;
         if constexpr (std::is_same_v<Geometry, DesignRouteSegment>) {
-          return segmentBounds(_registry, _tech_registry.registry(), value, attributes);
+          return segmentBounds(_registry, value, segmentWidth(value, attributes));
         } else if constexpr (std::is_same_v<Geometry, DesignRouteVia>) {
           return viaBounds(_registry, _geometry_registry, _tech_registry.registry(), geometry);
         } else if constexpr (std::is_same_v<Geometry, DesignRoutePatch>) {

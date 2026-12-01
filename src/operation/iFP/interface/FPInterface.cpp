@@ -227,10 +227,17 @@ void FPInterface::destroyFP()
     }
   } cleanup{std::exchange(_previous_max_threads, 0)};
 
-  if (_run_state == RunCommitState::kPendingFullOutput) {
-    _run_state = RunCommitState::kFailed;
-    Monitor monitor;
-    FPLOG.info(Loc::current(), "Starting...");
+  if (_run_failed) {
+    FPLOG.warn(Loc::current(), "Skipping floorplan output because the run failed.");
+    DieBuilder::destroyInst();
+    IOPlacer::destroyInst();
+    MacroPlacer::destroyInst();
+    PhyPlacer::destroyInst();
+    PDNGenerator::destroyInst();
+  } else {
+    FPDM.output();
+  }
+  DataManager::destroyInst();
 
     output();
     _run_state = RunCommitState::kCommitted;

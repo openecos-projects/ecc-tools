@@ -14,11 +14,10 @@ add_library(ircx_spef_writer
 
 target_link_libraries(ircx_spef_writer
     PUBLIC
-    geometry_data
+    eccdb_replay
     ircx_data_manager
     ircx_toolkit
     PRIVATE
-    geometry_builder
     ecc_gzip
 )
 

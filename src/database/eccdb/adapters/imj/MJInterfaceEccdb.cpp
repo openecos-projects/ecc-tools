@@ -8,6 +8,7 @@
 #include "DefFlattenEccdb.h"
 #include "DriverDesignEccdb.h"
 #include "FillerPlanner.hpp"
+#include "ReplayCapture.h"
 
 #include "MJInterface.hpp"
 
@@ -44,6 +45,7 @@
 #include "library/LibraryStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/site/model/SiteComponents.h"
+#include "geometry/PhysicalDesignService.h"
 #include "service/instance/InstanceService.h"
 #include "tech/TechStore.h"
 
@@ -277,6 +279,9 @@ void insertFillerEccdb(eccdb::DatabaseContext& context, MJConfigMap& config_map)
     throw std::invalid_argument("iMJ native filler insertion requires placement rows");
   }
 
+  ecc::replay::analysisPhase("filler_start", "run filler");
+  const bool capture = ecc::replay::enabled();
+  std::vector<std::size_t> row_ends;
   std::vector<FillerPlacement> placements;
   // Filler numbering follows physical row order and is independent of ECS
   // storage traversal. Each master has its own insertion ordinal.
@@ -371,6 +376,9 @@ void insertFillerEccdb(eccdb::DatabaseContext& context, MJConfigMap& config_map)
         }
         begin = end;
       }
+      if (capture && (row_ends.empty() || row_ends.back() != placements.size()) && !placements.empty()) {
+        row_ends.push_back(placements.size());
+      }
     }
   }
 
@@ -391,6 +399,22 @@ void insertFillerEccdb(eccdb::DatabaseContext& context, MJConfigMap& config_map)
       static_cast<void>(instances.destroy(*it));
     }
     throw;
+  }
+  if (capture) {
+    ecc::replay::guarded([&] {
+      const eccdb::PhysicalDesignService service(context);
+      std::size_t first = 0;
+      for (const auto end : row_ends) {
+        auto objects = nlohmann::json::object();
+        for (; first < end; ++first) {
+          const auto id = created[first];
+          auto object = ecc::replay::instance(service, id);
+          if (object.at("pins").empty()) object.erase("pins");
+          objects["inst:" + service.instance(id).name] = std::move(object);
+        }
+        ecc::replay::sample("filler_row", "run filler", std::move(objects), "patch", "native_committed");
+      }
+    });
   }
 }
 

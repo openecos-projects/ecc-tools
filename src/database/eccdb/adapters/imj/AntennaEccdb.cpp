@@ -20,7 +20,9 @@
 #include <variant>
 #include <vector>
 
+#include "AntennaDisplay.h"
 #include "MJInterface.hpp"
+#include "ReplayCapture.h"
 #include "AntennaKernel.hpp"
 #include "ACModel.hpp"
 #include "ACViolationType.hpp"
@@ -506,12 +508,22 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
     throw std::logic_error("iMJ EccDB antenna checking requires Technology and Library stores");
   }
 
+  ecc::replay::analysisPhase("antenna_check_started", "check antenna");
   eccdb::PhysicalDesignService physical(context);
   eccdb::AntennaService antenna(context);
   ACModel model;
   model.get_micron_dbu() = physical.databaseUnitsPerMicron();
   NativeAntennaSummary summary;
   if (details) details->clear();
+  const auto report = [&](std::span<const ACViolation> violations) {
+    ecc::replay::analysisPhase("antenna_check_completed", "check antenna");
+    maybeWriteReport(summary, config);
+    if (const auto path = config.find("-antenna_report_file"); path != config.end()) {
+      summary.report_path = std::any_cast<std::string>(path->second);
+    }
+    writeAntennaDisplay(config, model.get_micron_dbu(), violations);
+    ecc::replay::analysisPhase("antenna_report_completed", "check antenna");
+  };
 
   physical.forEachRoutingLayer([&](eccdb::TechRoutingLayerId layer,
                                    uint32_t,
@@ -539,10 +551,7 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
   summary.rule_layer_count = model.get_rule_list().size();
   if (model.get_rule_list().empty()) {
     summary.coverage_diagnostics.push_back("technology LEF contains no supported antenna layer rule; no antenna ratios were evaluated");
-    maybeWriteReport(summary, config);
-    if (const auto report = config.find("-antenna_report_file"); report != config.end()) {
-      summary.report_path = std::any_cast<std::string>(report->second);
-    }
+    report({});
     return summary;
   }
 
@@ -660,7 +669,6 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
                                            + " instance pins have no antenna gate/diffusion annotation");
   }
   appendViolationStrings(summary, violations);
-  if (details) *details = std::move(violations);
   summary.checked = true;
   summary.coverage_complete = summary.net_count != 0u && summary.skipped_rule_layer_count == 0u
                               && summary.unsupported_polygon_count == 0u && summary.unsupported_route_shape_count == 0u
@@ -673,10 +681,8 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
   if (!summary.coverage_complete && summary.coverage_diagnostics.empty()) {
     summary.coverage_diagnostics.push_back("antenna graph did not establish complete gate/routing coverage");
   }
-  maybeWriteReport(summary, config);
-  if (const auto report = config.find("-antenna_report_file"); report != config.end()) {
-    summary.report_path = std::any_cast<std::string>(report->second);
-  }
+  report(violations);
+  if (details) *details = std::move(violations);
   return summary;
 }
 

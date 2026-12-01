@@ -13,7 +13,7 @@ add_library(irt_data_manager
 target_link_libraries(irt_data_manager
     PUBLIC
     irt_toolkit
-    geometry_builder
+    eccdb_replay
 )
 
 target_include_directories(irt_data_manager

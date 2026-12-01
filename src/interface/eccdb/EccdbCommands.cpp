@@ -296,7 +296,7 @@ using ConfigMap = std::map<std::string, std::any>;
         throw std::invalid_argument("EccDB option '-allow_unmapped_pg_pins' must be a boolean");
       }
       result[key] = value.get<bool>();
-    } else if (value.is_string()) {
+    } else if (key == "-replay_geometry_directory" || value.is_string()) {
       result[key] = value.get<std::string>();
     } else if (value.is_boolean()) {
       result[key] = int32_t{value.get<bool>() ? 1 : 0};
@@ -691,10 +691,11 @@ void runMj(eccdb::DatabaseContext& context, const Json& options, const ConfigMap
     } else if (operation == "metal") {
       interface.insertMetal(config);
     } else if (operation == "antenna") {
-      interface.checkAntenna(config);
-      if (const auto path = optionalString(options, "step_json"); path && !path->empty()) {
-        writeAntennaStep(*path, interface.lastAntennaSummary());
-      }
+      const auto path = optionalString(options, "step_json").value_or("");
+      auto antenna_config = config;
+      if (!path.empty()) antenna_config["-step_json"] = path;
+      interface.checkAntenna(std::move(antenna_config));
+      if (!path.empty()) writeAntennaStep(path, interface.lastAntennaSummary());
     } else if (operation == "flatten_def") {
       interface.flattenDef(config);
     } else if (operation == "repair_antenna") {

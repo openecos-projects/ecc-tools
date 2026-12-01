@@ -18,7 +18,9 @@
 #include "adapters/irt/NativeRudyEval.h"
 #include "service/context/DatabaseContext.h"
 #include "binary/v3/ChunkData.h"
+#include "ReplayCapture.h"
 #include "bindings.h"
+#include "geometry/PhysicalDesignService.h"
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
 #include "design/geometry/DesignInstanceSpatialIndex.h"
@@ -585,6 +587,9 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "verilog_file"_a, "top_module"_a = "", "flatten_hierarchy"_a = true)
       .def(
           "write_def", [](Database& database, const Path& path) { DefDesignExporter(database.session().design()).write(path); }, "path"_a)
+      .def("replay_geometry", [](Database& database) {
+        return ecc::replay::geometry(PhysicalDesignService{database.context()}).dump();
+      })
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
       .def("eval_map", evalMap, "json_path"_a = py::none(), "work_dir"_a = py::none(), "threads"_a = 1)
