@@ -1034,8 +1034,96 @@ TEST_F(IfpNativeAdapterTest, PowerPinNamesAreUniqueAndWritebackConnectsNewOccurr
   const auto added = instances.create({.name = "new_pg_cell", .master = master});
   const auto term = design.netlistStorage().findInstanceTerm(added, vdd_term);
   ASSERT_NO_THROW(FPI.output());
-  EXPECT_EQ(design.netlistStorage().instanceTerm(term).special_net, vdd);
-  EXPECT_EQ(design.netlistStorage().instanceTerms(vdd).size(), 129u);
+  const auto& netlist = design.netlistStorage();
+  const auto* wildcard = netlist.specialNetWildcard(vdd);
+  ASSERT_NE(wildcard, nullptr);
+  ASSERT_EQ(wildcard->selectors.size(), 1u);
+  EXPECT_EQ(wildcard->selectors.front().term_name, "VDD");
+  EXPECT_EQ(netlist.specialNetForInstancePin(term), vdd);
+  EXPECT_EQ(netlist.resolvedInstancePins(vdd).size(), 129u);
+  EXPECT_TRUE(netlist.instanceTerms(vdd).empty());
+}
+
+TEST_F(IfpNativeAdapterTest, PgWildcardsConnectPostFloorplanInstancesAndSurviveRoundTrip)
+{
+  static_cast<void>(library.masterTermStorage().createMasterTerm(
+      master, {.name = "VSS", .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kGround}));
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  ifp::PGNet ground;
+  ground.set_name("VSS");
+  ground.set_type(ifp::PGNetType::kGround);
+  ground.add_instance_pin("VSS");
+  FPDM.getDatabase().get_pg_net_list().push_back(std::move(ground));
+  ASSERT_NO_THROW(FPI.output());
+
+  eccdb::InstanceService instances{context};
+  const auto added = instances.create({.name = "post_floorplan", .master = master});
+  const auto& netlist = design.netlistStorage();
+  const auto vss = netlist.findSpecialNet("VSS");
+  ASSERT_TRUE(vss);
+  const auto assert_connections = [&] {
+    const auto def = eccdb::DefDesignExporter{design}.exportText();
+    for (const auto& [name, net] : {std::pair{"VDD", vdd}, std::pair{"VSS", vss}}) {
+      const auto term = netlist.findInstanceTerm(added, name);
+      ASSERT_TRUE(term);
+      EXPECT_EQ(netlist.specialNetForInstancePin(term), net);
+      std::size_t matches = 0;
+      netlist.forEachConnectedInstancePin(net, [&](auto pin) { matches += pin == term; });
+      EXPECT_EQ(matches, 1u);
+      EXPECT_TRUE(netlist.instanceTerms(net).empty());
+      EXPECT_NE(def.find(std::string{"( * "} + name + " )"), std::string::npos);
+      EXPECT_EQ(def.find(std::string{"( post_floorplan "} + name + " )"), std::string::npos);
+    }
+  };
+  assert_connections();
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  ASSERT_NO_THROW(FPI.output());
+  assert_connections();
+}
+
+TEST_F(IfpNativeAdapterTest, PgWildcardPreservesScopedPowerDomainOverride)
+{
+  const auto macro = library.cellMasterStorage().createCellMaster(
+      {.name = "MACRO", .type = eccdb::LibraryCellMasterType::kBlock, .width = 20, .height = 20});
+  static_cast<void>(library.masterTermStorage().createMasterTerm(
+      macro, {.name = "VDD", .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kPower}));
+  eccdb::InstanceService instances{context};
+  const auto macro_instance = instances.create({.name = "u_macro", .master = macro});
+  eccdb::ConnectivityService{context}.disconnect(design.netlistStorage().findInstanceTerm(instance, vdd_term), vdd);
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  for (const auto& [net_name, scoped] : {std::pair{"VDD_CORE", false}, std::pair{"VDD_MACRO", true}}) {
+    ifp::PGNet supply;
+    supply.set_name(net_name);
+    supply.set_type(ifp::PGNetType::kPower);
+    if (scoped) {
+      supply.add_instance_pin("u_macro", "VDD");
+    } else {
+      supply.add_instance_pin("VDD");
+      supply.add_instance_pin("u_macro", "VDD");
+    }
+    FPDM.getDatabase().get_pg_net_list().push_back(std::move(supply));
+  }
+  ASSERT_NO_THROW(FPI.output());
+
+  const auto added = instances.create({.name = "post_floorplan", .master = master});
+  const auto& netlist = design.netlistStorage();
+  const auto core_net = netlist.findSpecialNet("VDD_CORE");
+  const auto macro_net = netlist.findSpecialNet("VDD_MACRO");
+  ASSERT_TRUE(core_net);
+  ASSERT_TRUE(macro_net);
+  const auto macro_pin = netlist.findInstanceTerm(macro_instance, "VDD");
+  const auto assert_domains = [&] {
+    EXPECT_EQ(netlist.instanceTerm(macro_pin).special_net, macro_net);
+    EXPECT_EQ(netlist.specialNetForInstancePin(macro_pin), macro_net);
+    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstanceTerm(instance, vdd_term)), core_net);
+    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstanceTerm(added, vdd_term)), core_net);
+    EXPECT_TRUE(netlist.instanceTerms(core_net).empty());
+    EXPECT_EQ(netlist.instanceTerms(macro_net).size(), 1u);
+  };
+  assert_domains();
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  ASSERT_NO_THROW(FPI.output());
+  assert_domains();
 }
 
 TEST_F(IfpNativeAdapterTest, WritesGeneratedPowerViaAsNativeDesignVia)
@@ -1279,19 +1367,27 @@ TEST_F(IfpNativeAdapterTest, RepeatedCompletedOutputDoesNotDuplicateUpdatedIoOrG
   const auto expected_shapes = count_shapes();
   const auto expected_vias = design.routingStorage().viaCount();
   const auto expected_ports = design.netlistStorage().blockPins(term).size();
-  const auto expected_terms = design.netlistStorage().instanceTerms(vdd).size();
+  const auto expected_terms = design.netlistStorage().resolvedInstancePins(vdd);
   ASSERT_EQ(expected_wires, 2u);
   ASSERT_EQ(expected_shapes, 3u);
   ASSERT_EQ(expected_vias, 1u);
   ASSERT_EQ(expected_ports, 1u);
-  ASSERT_EQ(expected_terms, 1u);
+  ASSERT_EQ(expected_terms.size(), 1u);
+  const auto* wildcard = design.netlistStorage().specialNetWildcard(vdd);
+  ASSERT_NE(wildcard, nullptr);
+  ASSERT_EQ(wildcard->selectors.size(), 1u);
+  const auto expected_order = wildcard->selectors.front().order;
 
   ASSERT_NO_THROW(FPI.output());
   EXPECT_EQ(design.routingStorage().wires(vdd).size(), expected_wires);
   EXPECT_EQ(count_shapes(), expected_shapes);
   EXPECT_EQ(design.routingStorage().viaCount(), expected_vias);
   EXPECT_EQ(design.netlistStorage().blockPins(term).size(), expected_ports);
-  EXPECT_EQ(design.netlistStorage().instanceTerms(vdd).size(), expected_terms);
+  EXPECT_EQ(design.netlistStorage().resolvedInstancePins(vdd), expected_terms);
+  wildcard = design.netlistStorage().specialNetWildcard(vdd);
+  ASSERT_NE(wildcard, nullptr);
+  ASSERT_EQ(wildcard->selectors.size(), 1u);
+  EXPECT_EQ(wildcard->selectors.front().order, expected_order);
 }
 
 TEST_F(IfpNativeAdapterTest, ReusesFixedDesignViaWithoutGenerateRule)

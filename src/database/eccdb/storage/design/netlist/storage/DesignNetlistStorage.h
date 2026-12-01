@@ -250,6 +250,7 @@ class DesignNetlistStorage
   // Stored reverse links contain explicit connections. Resolve DEF
   // wildcard selectors on demand when reading effective connectivity.
   void addSpecialNetWildcard(DesignNetId net, std::string_view term_name);
+  void clearSpecialNetWildcards(DesignNetId net);
   [[nodiscard]] const DesignSpecialNetWildcard* specialNetWildcard(DesignNetId net) const;
   [[nodiscard]] DesignNetId specialNetForInstancePin(DesignInstancePinId pin) const;
   void forEachConnectedInstancePin(DesignNetId net, const std::function<void(DesignInstancePinId)>& visitor) const;
@@ -309,7 +310,6 @@ class DesignNetlistStorage
   void ensureIoPin(DesignIoPinId id) const;
   void ensureBlockPin(DesignBlockPinId id) const;
   void ensureNet(DesignNetId id) const;
-  void clearSpecialNetWildcards(DesignNetId net);
   [[nodiscard]] DesignInstancePin& uncheckedInstancePin(DesignInstancePinId id) noexcept;
   [[nodiscard]] const DesignInstancePin& uncheckedInstancePin(DesignInstancePinId id) const noexcept;
 

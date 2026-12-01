@@ -5,6 +5,7 @@
 
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "context/DatabaseContext.h"
@@ -31,6 +32,7 @@ class ConnectivityService
   void setNetProperties(DesignNetId net, DesignNet properties);
   void setNetOptions(DesignNetId net, DesignNetOptions options);
   void setNetAliases(DesignNetId net, DesignNetAliases aliases);
+  void setSpecialNetWildcards(DesignNetId net, std::span<const std::string_view> term_names);
 
   // Connect/reconnect selects the relation matching the target Net kind.
   // A regular and a special relation can therefore coexist on one Term. A

@@ -603,7 +603,7 @@ void expectNet(const DesignStore& expected, const DesignStore& actual, std::stri
 
   auto pin_keys = [](const DesignStore& design, DesignNetId net) {
     std::vector<std::string> keys;
-    for (const auto pin_id : design.netlistStorage().instancePins(net)) {
+    for (const auto pin_id : design.netlistStorage().resolvedInstancePins(net)) {
       const auto& pin = design.netlistStorage().instancePin(pin_id);
       const auto& instance = design.netlistStorage().instance(pin.instance);
       const auto& term = design.libraryRegistry().registry().get<const LibraryMasterTerm>(pin.master_term.entity());
@@ -922,6 +922,30 @@ TEST(StructuredDesignSemanticDifferTest, DetectsRoutedWireCoordinateChange)
   ASSERT_TRUE(mismatch.has_value());
   EXPECT_EQ(mismatch->name, "n1");
   EXPECT_NE(mismatch->section.find("wire.segments"), std::string::npos);
+}
+
+TEST(StructuredDesignSemanticDifferTest, ExplicitAndWildcardPgConnectionsCompareEqual)
+{
+  TemporaryWorkspace workspace;
+  const auto lef = workspace.write("input.lef", testLef());
+  const auto explicit_def = workspace.write("explicit.def", testDef());
+  std::string wildcard_text{testDef()};
+  constexpr std::string_view explicit_pins = "( u1 Y )\n  ( u2 Y )";
+  const auto endpoint = wildcard_text.find(explicit_pins);
+  ASSERT_NE(endpoint, std::string::npos);
+  wildcard_text.replace(endpoint, explicit_pins.size(), "( * Y )");
+  const auto wildcard_def = workspace.write("wildcard.def", wildcard_text);
+
+  TechStore technology;
+  ASSERT_NO_THROW(LefTechImporter(technology).import(lef));
+  LibraryStore library(technology.techRegistry());
+  ASSERT_NO_THROW(LefLibraryImporter(technology, library).import(lef));
+  DesignStore expected(technology.techRegistry(), library.libraryRegistry());
+  DesignStore actual(technology.techRegistry(), library.libraryRegistry());
+  ASSERT_NO_THROW(DefDesignImporter(expected).import(explicit_def));
+  ASSERT_NO_THROW(DefDesignImporter(actual).import(wildcard_def));
+  EXPECT_EQ(test::makeDesignSemanticSnapshot(expected), test::makeDesignSemanticSnapshot(actual));
+  test::expectStructuredNetSemantics(expected, actual);
 }
 
 // OpenROAD's Si2 "complete" files are grammar corpora, not a consistent

@@ -263,6 +263,42 @@ void ConnectivityService::setNetAliases(DesignNetId net, DesignNetAliases aliase
   notifyAfter(DatabaseChangeDomain::kConnectivity, std::span<const DesignInstanceId>{}, nets);
 }
 
+void ConnectivityService::setSpecialNetWildcards(DesignNetId net, std::span<const std::string_view> term_names)
+{
+  const auto write = _context.writeGuard();
+  ensureNet(net);
+  auto& netlist = design().netlistStorage();
+  if (!netlist.isSpecialNet(net)) {
+    throw std::invalid_argument("wildcard selectors require a special net");
+  }
+
+  // Own the input names before clearing selectors that may back the views.
+  std::vector<std::string> names;
+  names.reserve(term_names.size());
+  for (const auto name : term_names) {
+    if (name.empty()) {
+      throw std::invalid_argument("wildcard selector requires a terminal name");
+    }
+    if (std::find(names.begin(), names.end(), name) == names.end()) {
+      names.emplace_back(name);
+    }
+  }
+
+  const auto* current = netlist.specialNetWildcard(net);
+  if (current == nullptr ? names.empty()
+                         : std::equal(names.begin(), names.end(), current->selectors.begin(), current->selectors.end(),
+                                      [](const auto& name, const auto& selector) { return name == selector.term_name; })) {
+    return;
+  }
+
+  netlist.clearSpecialNetWildcards(net);
+  for (const auto& name : names) {
+    netlist.addSpecialNetWildcard(net, name);
+  }
+  const std::array nets{net};
+  notifyAfter(DatabaseChangeDomain::kConnectivity, {}, nets);
+}
+
 void ConnectivityService::connect(DesignInstanceTermId term,
                                   DesignNetId net,
                                   std::span<const DesignNetId> allowed_source_nets)
