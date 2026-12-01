@@ -61,6 +61,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
       ${CMAKE_CURRENT_LIST_DIR}/imj/DefFlattenEccdb.cpp
       ${CMAKE_CURRENT_LIST_DIR}/imj/DefCutEccdb.cpp
       ${CMAKE_CURRENT_LIST_DIR}/imj/MetalFillEccdb.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/imj/AntennaDisplay.cpp
       ${CMAKE_CURRENT_LIST_DIR}/imj/AntennaEccdb.cpp
       ${CMAKE_CURRENT_LIST_DIR}/imj/AntennaRepairEccdb.cpp
   )
@@ -69,6 +70,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
         imj_interface
       PRIVATE
         imj_source
+        eccdb_replay
         eccdb_core
         eccdb_def_import
         eccdb_idrc_adapter

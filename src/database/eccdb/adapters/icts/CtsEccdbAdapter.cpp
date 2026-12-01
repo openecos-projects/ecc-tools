@@ -40,6 +40,7 @@
 #include "design/Inst.hh"
 #include "design/Pin.hh"
 #include "design/netlist/storage/DesignNetlistStorage.h"
+#include "ReplayCapture.h"
 #include "geometry/PhysicalDesignService.h"
 #include "instance/InstanceService.h"
 #include "library/LibraryStore.h"
@@ -1795,6 +1796,10 @@ bool CtsEccdbAdapter::readTraceClockTargets(::icts::Design& design, const std::v
   }
 
   summary.success = true;
+  if (ecc::replay::enabled()) {
+    const PhysicalDesignService eccdb_service{*_context};
+    ecc::replay::database(eccdb_service, "clock_instantiation_committed", "run CTS");
+  }
   return summary;
 }
 

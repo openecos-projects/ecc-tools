@@ -99,6 +99,7 @@ class DesignRoutingStorage
   [[nodiscard]] static DesignWireId shapeWire(ShapeHandle id) noexcept;
   [[nodiscard]] std::vector<GeometryShapeId> shapeIds(DesignWireId wire) const;
   [[nodiscard]] Rect shapeBoundingBox(ShapeHandle id) const;
+  [[nodiscard]] int32_t segmentWidth(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) const;
   [[nodiscard]] std::string_view shieldNet(const DesignWire& wire) const noexcept
   {
     return _design_registry.symbols().view(wire.shield_net);

@@ -200,8 +200,6 @@ void FPInterface::destroyFP()
     PDNGenerator::destroyInst();
   } else {
     FPDM.output();
-    // The ECC runner captures the committed IDB after export. FPDM has already
-    // transferred IO ports at this point and is no longer a complete scene.
   }
   DataManager::destroyInst();
 

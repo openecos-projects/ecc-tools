@@ -134,6 +134,9 @@ target_link_libraries(eccdb_core INTERFACE eccdb_core_shared)
 # meaningful in the full ecc-tools build, where the corresponding Operation
 # targets are provided later by src/operation; the adaptor CMake file keeps
 # those target names as explicit link dependencies.
+if(NOT ECCDB_STANDALONE)
+  add_subdirectory(replay)
+endif()
 add_subdirectory(adapters)
 
 find_package(ZLIB REQUIRED)

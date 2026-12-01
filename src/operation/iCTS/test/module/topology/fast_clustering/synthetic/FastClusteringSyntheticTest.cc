@@ -232,6 +232,7 @@ TEST(FastClusteringSyntheticTest, EmitsBoundedElectricalSummary)
   ASSERT_FALSE(result.clusters.empty());
   std::ifstream log_stream(log_path);
   const std::string log_text{std::istreambuf_iterator<char>(log_stream), std::istreambuf_iterator<char>()};
+  log_stream.close();
   const auto table_begin = log_text.rfind("CTS Clustering Summary");
   ASSERT_NE(table_begin, std::string::npos);
   const auto table_text = log_text.substr(table_begin);

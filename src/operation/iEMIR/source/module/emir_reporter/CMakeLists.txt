@@ -14,7 +14,7 @@ add_library(iemir_emir_reporter
 
 target_link_libraries(iemir_emir_reporter
     PUBLIC
-    geometry_builder
+    eccdb_replay
     iemir_data_manager
     iemir_toolkit
 )

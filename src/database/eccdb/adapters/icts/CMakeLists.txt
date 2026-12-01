@@ -26,6 +26,7 @@ target_link_libraries(
     icts_source_data_manager_adapter_sdc
   PRIVATE
     eccdb_core
+    eccdb_replay
     eccdb_ista_adapter
     ista_data_manager
     icts_source_data_manager_design

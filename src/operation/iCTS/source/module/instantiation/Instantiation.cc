@@ -29,10 +29,8 @@
 #include "LogTable.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
-#include "ReplayCapture.h"
 #include "data_manager/DataManager.hh"
 #include "design/Design.hh"
-#include "idm.h"
 #include "io/Wrapper.hh"
 
 namespace icts {
@@ -72,15 +70,6 @@ auto Instantiation::run() -> InstantiationSummary
     if (!commit_status.ok()) {
       summary.success = false;
       summary.failure_reason = commit_status.message;
-    }
-  }
-  if (summary.success && ecc::replay::enabled()) {
-    auto* idb_design = dmInst->get_idb_design();
-    auto* idb_layout = dmInst->get_idb_layout();
-    if (idb_design && idb_layout) {
-      ecc::replay::database(*idb_design, *idb_layout, "clock_instantiation_committed", "run CTS");
-    } else {
-      ecc::replay::failure("CTS replay requires an iDB design and layout");
     }
   }
   EmitLogTable(Loc::current(), "CTS Instantiation Overview", {"Property", "Value"},
