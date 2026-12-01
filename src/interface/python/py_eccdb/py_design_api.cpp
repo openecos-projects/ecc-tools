@@ -13,7 +13,9 @@
 #include <fstream>
 
 #include "ThumbnailRenderer.h"
+#include "adapters/common/PinCenter.h"
 #include "adapters/irt/NativeEarlyRoute.h"
+#include "adapters/irt/NativeRudyEval.h"
 #include "service/context/DatabaseContext.h"
 #include "binary/v3/ChunkData.h"
 #include "bindings.h"
@@ -460,15 +462,6 @@ py::dict reportSummary(Database& database)
   return result;
 }
 
-std::optional<Point> pinCenter(const std::function<void(const PhysicalGeometryVisitor&)>& visit)
-{
-  std::optional<Rect> bounds;
-  const auto add = [&](Rect box) { bounds = bounds ? bounds->united(box) : box; };
-  visit({[&](const auto& shape) { add(shape.rectangle); },
-         [&](const auto& polygon) { for (auto p : polygon.points) add({p.x, p.y, p.x, p.y}); }, {}});
-  return bounds ? std::optional{bounds->center()} : std::nullopt;
-}
-
 py::dict placementEval(Database& database)
 {
   using namespace py::literals;
@@ -489,10 +482,10 @@ py::dict placementEval(Database& database)
     physical.forEachNetPin(id, {
         [&](auto pin, const DesignInstancePin&, const DesignInstance& instance, const auto&) {
           if (instance.placement_status == DesignPlacementStatus::kUnplaced) return;
-          add(pinCenter([&](const auto& visitor) { physical.forEachPlacedInstancePinGeometry(pin, visitor); }).value_or(instance.origin));
+          add(adapters::pinCenter([&](const auto& visitor) { physical.forEachPlacedInstancePinGeometry(pin, visitor); }).value_or(instance.origin));
         },
         [&](auto pin, const DesignIoPin&) {
-          if (const auto point = pinCenter([&](const auto& visitor) { physical.forEachIoPinGeometry(pin, visitor); })) add(*point);
+          if (const auto point = adapters::pinCenter([&](const auto& visitor) { physical.forEachIoPinGeometry(pin, visitor); })) add(*point);
         }});
     if (bounds) hpwl += bounds->width() + bounds->height();
   });
@@ -528,9 +521,11 @@ py::dict evalMap(Database& database, const std::optional<Path>& json_path, const
   auto result = placementEval(database);
   irt::EarlyRouteCongestionGrid grid;
   std::array<OverflowStats, 3> overflow;
+  adapters::RudyUtilization utilization;
   {
     const py::gil_scoped_release release;
     grid = adapters::runNativeEarlyRoute(context, threads, "egr3D", "low", work_dir.value_or(Path{}), true);
+    utilization = adapters::evaluateNativeRudy(context);
     if (revision != context.revision()) {
       throw std::runtime_error("database changed while evaluating placement and routing");
     }
@@ -543,9 +538,17 @@ py::dict evalMap(Database& database, const std::optional<Path>& json_path, const
   const auto directions = [&](auto field) {
     return py::dict("horizontal"_a = overflow[0].*field, "vertical"_a = overflow[1].*field, "union"_a = overflow[2].*field);
   };
+  const auto utilization_dict = [](const adapters::DirectionalUtilization& stats) {
+    const auto values = [&](auto field) {
+      return py::dict("horizontal"_a = stats.horizontal.*field, "vertical"_a = stats.vertical.*field, "union"_a = stats.combined.*field);
+    };
+    return py::dict("max"_a = values(&adapters::UtilizationStats::max),
+                    "top_average"_a = values(&adapters::UtilizationStats::top_average));
+  };
   result["Wirelength"]["GRWL"] = grid.wire_length_dbu;
   result["Congestion"] = py::dict("overflow"_a = py::dict("max"_a = directions(&OverflowStats::max),
-      "top_average"_a = directions(&OverflowStats::top_average), "total"_a = directions(&OverflowStats::total)));
+      "top_average"_a = directions(&OverflowStats::top_average), "total"_a = directions(&OverflowStats::total)),
+      "utilization"_a = py::dict("rudy"_a = utilization_dict(utilization.rudy), "lutrudy"_a = utilization_dict(utilization.lutrudy)));
   if (json_path && !json_path->empty()) {
     const auto serialized = py::module_::import("json").attr("dumps")(result).cast<std::string>();
     std::ofstream stream(*json_path);
