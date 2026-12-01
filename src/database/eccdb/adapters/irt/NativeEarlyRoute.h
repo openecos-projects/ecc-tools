@@ -3,14 +3,24 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include "EarlyRouteCongestionGrid.hpp"
 
 namespace eccdb {
 class DatabaseContext;
+class PhysicalDesignService;
 
 namespace adapters {
+
+struct EarlyRouteLayerBounds
+{
+  std::string bottom;
+  std::string top;
+};
+
+std::optional<EarlyRouteLayerBounds> defaultEarlyRouteLayerBounds(const PhysicalDesignService& physical);
 
 irt::EarlyRouteCongestionGrid runNativeEarlyRoute(DatabaseContext& context, int threads, const std::string& stage,
                                                     const std::string& resolve, const std::filesystem::path& work_dir = {},

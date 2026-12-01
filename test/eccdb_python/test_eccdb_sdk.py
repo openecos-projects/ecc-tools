@@ -6,6 +6,7 @@ import gc
 import gzip
 import importlib
 import json
+import math
 import os
 import struct
 from pathlib import Path
@@ -60,6 +61,70 @@ def xy(point):
 
 def rect(value):
     return value.ll_x, value.ll_y, value.ur_x, value.ur_y
+
+
+def test_eval_map_reports_overflow_and_utilization(tmp_path):
+    tech = tmp_path / "tech.lef"
+    tech.write_text(
+        (FIXTURE / "tech.lef")
+        .read_text()
+        .replace(
+            "END LIBRARY",
+            """
+LAYER V1
+  TYPE CUT ;
+  SPACING 0.100 ;
+END V1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.200 ;
+  WIDTH 0.100 ;
+  SPACING 0.100 ;
+END M2
+VIA V12 DEFAULT
+  LAYER M1 ;
+    RECT -0.050 -0.050 0.050 0.050 ;
+  LAYER V1 ;
+    RECT -0.025 -0.025 0.025 0.025 ;
+  LAYER M2 ;
+    RECT -0.050 -0.050 0.050 0.050 ;
+END V12
+END LIBRARY
+""",
+        )
+    )
+    definition = tmp_path / "placed.def"
+    source = (FIXTURE / "design.def").read_text()
+    source = source.replace("+ FIXED ( 0 0 )", "+ FIXED ( 400 0 )").replace(
+        "+ FIXED ( 3900 0 )", "+ FIXED ( 3500 0 )"
+    )
+    definition.write_text(
+        source.replace(
+            "COMPONENTS 2",
+            """
+ROW ROW0 CORE 0 0 N DO 4 BY 1 STEP 1000 0 ;
+TRACKS Y 100 DO 5 STEP 200 LAYER M1 ;
+TRACKS X 100 DO 20 STEP 200 LAYER M2 ;
+COMPONENTS 2
+""".rstrip(),
+        )
+    )
+    db = eccdb.Database.open_lef_def([tech, FIXTURE / "cells.lef"], definition)
+    destination = tmp_path / "placement.map.json"
+    result = db.eval_map(json_path=destination, work_dir=tmp_path)
+    assert json.loads(destination.read_text()) == result
+    congestion = result["Congestion"]
+    assert set(congestion["overflow"]) == {"max", "top_average", "total"}
+    assert set(congestion["utilization"]) == {"rudy", "lutrudy"}
+    for model in congestion["utilization"].values():
+        assert set(model) == {"max", "top_average"}
+        for stats in model.values():
+            assert set(stats) == {"horizontal", "vertical", "union"}
+            assert all(
+                isinstance(value, float) and math.isfinite(value) and value >= 0 for value in stats.values()
+            )
+        assert model["max"]["union"] > 0
 
 
 def test_unified_types_and_legacy_entry_points(db, lefs):

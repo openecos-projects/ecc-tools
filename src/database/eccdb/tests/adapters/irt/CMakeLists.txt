@@ -40,3 +40,7 @@ gtest_discover_tests(irt_adapter_differential_test
   PROPERTIES
     RUN_SERIAL TRUE
 )
+
+add_executable(irt_native_eval_test NativeEarlyRouteEvalTest.cpp)
+target_link_libraries(irt_native_eval_test PRIVATE eccdb_irt_adapter eccdb_core GTest::gtest_main)
+gtest_discover_tests(irt_native_eval_test)
