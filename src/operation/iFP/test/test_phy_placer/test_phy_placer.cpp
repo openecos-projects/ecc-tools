@@ -14,11 +14,16 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 
+#include <filesystem>
+#include <fstream>
+
 #include "DataManager.hpp"
 #include "Logger.hpp"
 #include "MacroPlacer.hpp"
 #include "PhyPlacer.hpp"
+#include "ReplayCapture.hpp"
 #include "Utility.hpp"
+#include "json.hpp"
 
 namespace ifp {
 
@@ -376,6 +381,50 @@ bool testMacroCutRow(int32_t narrow_width, int32_t expected_side_count)
   return passed;
 }
 
+bool testReplayObjectNames()
+{
+  initFixture(1200);
+  auto& db = FPDM.getDatabase();
+  auto& inst = db.get_instance_list().emplace_back();
+  inst.set_name("U1");
+  inst.set_placed(true);
+  inst.set_bounding_rect(0, 0, 20, 10);
+  IOPort port;
+  port.set_rect(2, 3, 8, 9);
+  port.set_layer_name("M1");
+  auto& existing = db.get_io_pin_list().emplace_back();
+  existing.set_name("clk");
+  existing.set_placed(true);
+  existing.set_port_list({port});
+  auto& generated = db.get_io_pin_list().emplace_back();
+  generated.set_name("reset");
+  generated.set_placed(true);
+  generated.set_new_port_list({port});
+
+  auto path = (std::filesystem::temp_directory_path() / "ifp-replay-names-XXXXXX").string();
+  if (!mkdtemp(path.data()))
+    return false;
+  setenv("ECC_REPLAY_CAPTURE_DIR", path.c_str(), 1);
+  {
+    ReplayCaptureGuard capture;
+    beginReplayCapture();
+    captureReplay("test", "floorplan");
+  }
+  unsetenv("ECC_REPLAY_CAPTURE_DIR");
+  nlohmann::json frame;
+  for (const auto& entry : std::filesystem::directory_iterator(path))
+    frame = nlohmann::json::parse(std::ifstream(entry.path()));
+  std::filesystem::remove_all(path);
+
+  const auto objects = frame.value("objects", nlohmann::json::object());
+  for (const auto& [id, name] : std::map<std::string, std::string>{
+           {"inst:U1", "U1"}, {"inst:MACRO", "MACRO"}, {"halo:MACRO", "MACRO"}, {"pin:clk:0", "clk"}, {"pin:reset:0", "reset"}}) {
+    if (!check(objects.contains(id) && objects.at(id).at("name") == name, "Replay display name must be bare for " + id))
+      return false;
+  }
+  return true;
+}
+
 }  // namespace ifp
 
 int main()
@@ -396,6 +445,7 @@ int main()
   passed = ifp::testSparseRowGrid() && passed;
   passed = ifp::testSparseRowPlacedCell(2000) && passed;
   passed = ifp::testSparseRowPlacedCell(14800) && passed;
+  passed = ifp::testReplayObjectNames() && passed;
   ifp::MacroPlacer::destroyInst();
   ifp::PhyPlacer::destroyInst();
   ifp::DataManager::destroyInst();

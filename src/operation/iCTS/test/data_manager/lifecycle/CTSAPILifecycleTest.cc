@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -818,7 +819,23 @@ TEST(CTSAPILifecycleTest, NativeNonNoOpFlowConvergesPlannedCommittedWrittenAndEv
   EXPECT_FALSE(fast_sta.queryAnalysisStatus(*synthesized_timing).has_value());
   expect_reused_points(*optimized_timing);
 
+  // The CTS wrapper retains the builder-owned layout. Detach the data
+  // manager's layout service for replay at the commit boundary.
+  const auto capture_dir = external_idb.workDir() / "replay";
+  std::filesystem::create_directories(capture_dir);
+  const auto* capture_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+  const std::optional<std::string> previous_capture = capture_env ? std::make_optional(std::string(capture_env)) : std::nullopt;
+  ASSERT_EQ(setenv("ECC_REPLAY_CAPTURE_DIR", capture_dir.c_str(), 1), 0);
+  auto* lef_service = dmInst->get_idb_lef_service();
+  dmInst->set_idb_lef_service(nullptr);
   const auto instantiation = icts::Instantiation::run();
+  dmInst->set_idb_lef_service(lef_service);
+  if (previous_capture) {
+    setenv("ECC_REPLAY_CAPTURE_DIR", previous_capture->c_str(), 1);
+  } else {
+    unsetenv("ECC_REPLAY_CAPTURE_DIR");
+  }
+  EXPECT_TRUE(std::filesystem::exists(capture_dir / "error.json"));
   ASSERT_TRUE(instantiation.success) << instantiation.failure_reason;
   EXPECT_EQ(instantiation.inserted_inst_count, synthesis.inserted_inst_count);
   EXPECT_EQ(instantiation.inserted_net_count, synthesis.inserted_net_count);

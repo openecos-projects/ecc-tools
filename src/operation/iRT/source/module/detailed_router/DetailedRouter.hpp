@@ -15,8 +15,8 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-
 #include <optional>
+#include <string_view>
 
 #include "ChangeType.hpp"
 #include "Config.hpp"
@@ -77,6 +77,7 @@ class DetailedRouter
   void splitNetResult(DRModel& dr_model);
   std::set<DRBoxId, CmpDRBoxId> getDRBoxIdSet(DRModel& dr_model, PlanarRect real_rect);
   void routeDRBoxMap(DRModel& dr_model);
+  void captureReplay(DRModel& model, std::string_view phase);
   void routeDRBoxList(DRModel& dr_model, const std::vector<DRBoxId>& dr_box_id_list);
   void routeDRBox(DRModel& dr_model, DRBox& dr_box);
   void rerouteCleanDRBox(DRModel& dr_model, DRBox& dr_box);

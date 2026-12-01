@@ -14,6 +14,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "PDNGenerator.hpp"
+#include "ReplayCapture.hpp"
 #include <array>
 #include <cmath>
 #include <fnmatch.h>
@@ -427,9 +428,11 @@ void PDNGenerator::generatePDN(PGModel& pg_model)
 {
   buildPGNet(pg_model);
   buildRail(pg_model);
+  captureReplay("rails", "PDN");
   buildStripe(pg_model);
   addUncoveredEdgeStripes(pg_model);
   alignStripeSegmentList();
+  captureReplay("stripes", "PDN");
   initPowerLayerPair(pg_model);
   pruneDeadEndStripes();
   buildLayerConnect(pg_model);

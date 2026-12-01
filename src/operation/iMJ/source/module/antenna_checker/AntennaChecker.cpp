@@ -17,6 +17,8 @@
 
 #include "AntennaChecker.hpp"
 
+#include <cstdio>
+
 #include "ACEdge.hpp"
 #include "ACGraphNode.hpp"
 #include "ACNormRect.hpp"
@@ -26,6 +28,7 @@
 #include "ACUFNode.hpp"
 #include "ACUnionFind.hpp"
 #include "DataManager.hpp"
+#include "GeometryDisplayWriter.h"
 #include "IdbDesign.h"
 #include "IdbInstance.h"
 #include "IdbLayer.h"
@@ -36,6 +39,7 @@
 #include "IdbTerm.h"
 #include "IdbUnits.h"
 #include "IdbVias.h"
+#include "ReplayCapture.h"
 #include "Utility.hpp"
 #include "idm.h"
 
@@ -76,9 +80,12 @@ void AntennaChecker::check(std::map<std::string, std::any> config_map)
 
   MJLOG.info(Loc::current(), "Starting...");
 
+  ecc::replay::analysisPhase("antenna_check_started", "check antenna");
   ACModel ac_model = initACModel(config_map);
   runACModel(ac_model);
+  ecc::replay::analysisPhase("antenna_check_completed", "check antenna");
   reportACModel(ac_model);
+  ecc::replay::analysisPhase("antenna_report_completed", "check antenna");
 
   MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -1399,16 +1406,16 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
       cut_rects.clear();
 
       bool has_bbox = false;
-      int64_t bbox_lx = std::numeric_limits<int64_t>::max();
-      int64_t bbox_ly = std::numeric_limits<int64_t>::max();
-      int64_t bbox_hx = std::numeric_limits<int64_t>::min();
-      int64_t bbox_hy = std::numeric_limits<int64_t>::min();
+      int32_t bbox_lx = std::numeric_limits<int32_t>::max();
+      int32_t bbox_ly = std::numeric_limits<int32_t>::max();
+      int32_t bbox_hx = std::numeric_limits<int32_t>::min();
+      int32_t bbox_hy = std::numeric_limits<int32_t>::min();
 
       auto addRectToBBox = [&](const idb::IdbRect& r) {
-        int64_t lx = std::min(r.get_low_x(), r.get_high_x());
-        int64_t ly = std::min(r.get_low_y(), r.get_high_y());
-        int64_t hx = std::max(r.get_low_x(), r.get_high_x());
-        int64_t hy = std::max(r.get_low_y(), r.get_high_y());
+        int32_t lx = std::min(r.get_low_x(), r.get_high_x());
+        int32_t ly = std::min(r.get_low_y(), r.get_high_y());
+        int32_t hx = std::max(r.get_low_x(), r.get_high_x());
+        int32_t hy = std::max(r.get_low_y(), r.get_high_y());
 
         bbox_lx = std::min(bbox_lx, lx);
         bbox_ly = std::min(bbox_ly, ly);
@@ -1530,9 +1537,13 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
           }
 
           if (has_bbox) {
+            v.bbox_lx = bbox_lx;
             v.lx = Utility::getRatio(bbox_lx, micron_dbu);
+            v.bbox_ly = bbox_ly;
             v.ly = Utility::getRatio(bbox_ly, micron_dbu);
+            v.bbox_hx = bbox_hx;
             v.hx = Utility::getRatio(bbox_hx, micron_dbu);
+            v.bbox_hy = bbox_hy;
             v.hy = Utility::getRatio(bbox_hy, micron_dbu);
           }
 
@@ -1973,21 +1984,20 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
     if (!json_path.parent_path().empty()) {
       std::filesystem::create_directories(json_path.parent_path());
     }
-    nlohmann::json payload = {
-        {"schema_version", 1},
-        {"step", "antenna_check"},
-        {"antenna_check",
-         {{"violation_count", ac_model.get_violation_num()},
-          {"signal_net_count", ac_model.get_signal_net_cnt()},
-          {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
-          {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
-          {"components_without_gate", ac_model.get_comps_without_gate().load()},
-          {"skipped_segments", ac_model.get_skipped_segments().load()},
-          {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
-          {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
-        {"violations", nlohmann::json::array()}};
+    nlohmann::json payload = {{"schema_version", 1},
+                              {"step", "antenna_check"},
+                              {"antenna_check",
+                               {{"violation_count", ac_model.get_violation_num()},
+                                {"signal_net_count", ac_model.get_signal_net_cnt()},
+                                {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
+                                {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
+                                {"components_without_gate", ac_model.get_comps_without_gate().load()},
+                                {"skipped_segments", ac_model.get_skipped_segments().load()},
+                                {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
+                                {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
+                              {"violations", nlohmann::json::array()}};
     for (const ACViolation& violation : ac_model.get_violation_list()) {
-      payload["violations"].push_back({
+      nlohmann::json row = {
           {"net", violation.net_name},
           {"layer", violation.layer_name},
           {"type", GetACViolationTypeName()(violation.type)},
@@ -2001,7 +2011,8 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
           {"side_area", violation.side_area},
           {"cut_area", violation.cut_area},
           {"location", {{"lx", violation.lx}, {"ly", violation.ly}, {"hx", violation.hx}, {"hy", violation.hy}}},
-      });
+      };
+      payload["violations"].push_back(std::move(row));
     }
     std::ofstream output(json_path);
     if (!output.is_open()) {
@@ -2009,6 +2020,32 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
       return;
     }
     output << payload.dump(2) << '\n';
+    output.close();
+    if (!output) {
+      MJLOG.warn(Loc::current(), "Failed to finish antenna JSON: ", json_path.string());
+      return;
+    }
+    try {
+      auto binary_path = json_path;
+      binary_path.replace_extension(".gdisplay");
+      using Writer = ecc::geometry::GeometryDisplayWriter;
+      Writer binary(
+          binary_path,
+          {{"kind", "antenna"}, {"key", "antenna"}, {"label", "Antenna violations"}, {"coordinate_unit", "dbu"}, {"dbu_per_micron", ac_model.get_micron_dbu()}},
+          Writer::Encoding::kRecords);
+      const auto& violations = ac_model.get_violation_list();
+      for (size_t i = 0; i < violations.size(); ++i) {
+        const auto& violation = violations[i];
+        auto row = payload["violations"][i];
+        row["location"] = {{"lx", violation.bbox_lx}, {"ly", violation.bbox_ly}, {"hx", violation.bbox_hx}, {"hy", violation.bbox_hy}};
+        binary.record(row);
+      }
+      binary.finish();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+    } catch (...) {
+      std::fputs("Warning: Antenna display export failed\n", stderr);
+    }
   }
 }
 

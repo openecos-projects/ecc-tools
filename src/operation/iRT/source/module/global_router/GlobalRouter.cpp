@@ -33,6 +33,7 @@
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "Net.hpp"
+#include "ReplayCapture.h"
 #include "RoutingLayer.hpp"
 #include "Segment.hpp"
 #include "Utility.hpp"
@@ -125,6 +126,7 @@ bool GlobalRouter::route()
 
   patternRoute("");
   reportDetourStat("GR pattern");
+  captureReplay("patternRoute");
   detourRoute();
   reportDetourStat("GR detour");
   mazeRouteFailedNets();
@@ -144,6 +146,7 @@ bool GlobalRouter::route()
   RTDM.getDatabase().get_net_global_result_map().clear();
   uploadGRResult();
   RTDM.rebuildGlobalResultRTree();
+  captureReplay("global_route_complete");
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
   return true;
@@ -547,8 +550,16 @@ void GlobalRouter::mazeRerouteOverflowNets()
         net.commitUsage(grid_graph_, params_, old_tree);
         net.set_tree(std::move(old_tree));
       }
-      break;
     }
+    if (is_accepted && iteration == 0) {
+      ecc::replay::guarded([&] {
+        captureReplay("global_reroute_accepted",
+                      {{"iteration", iteration + 1}, {"affected_nets", net_idx_list.size()}, {"before_overflow", before_overflow},
+                       {"candidate_overflow", after_overflow}, {"before_cost", before_cost}, {"candidate_cost", after_cost}, {"accepted", true}});
+      });
+    }
+    if (!is_accepted)
+      break;
     if (params_.cost_weight < params_.max_cost_weight) {
       params_.cost_weight = std::min(params_.cost_weight * 2.0, params_.max_cost_weight);
     }

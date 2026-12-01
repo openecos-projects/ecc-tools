@@ -23,6 +23,7 @@
 #include <sstream>
 
 #include "DataManager.hpp"
+#include "ReplayCapture.hpp"
 #include "DieBuilder.hpp"
 #include "IOPlacer.hpp"
 #include "IdbHalo.h"
@@ -146,6 +147,8 @@ void FPInterface::destroyInst()
 
 void FPInterface::initFP(std::map<std::string, std::any> config_map)
 {
+  ReplayCaptureGuard replay_capture;
+  beginReplayCapture();
   _run_failed = false;
   _pg_via_min_size_cache.clear();
   _pg_via_stack_cache.clear();
@@ -172,10 +175,12 @@ void FPInterface::initFP(std::map<std::string, std::any> config_map)
   FPDM.input(config_map);
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  replay_capture.release();
 }
 
 void FPInterface::runFP()
 {
+  ReplayCaptureGuard replay_capture;
   _run_failed = true;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
@@ -192,6 +197,7 @@ void FPInterface::runFP()
     return;
   }
   FPIP.place();
+  captureReplay("io_placement", "place io pins");
   IOPlacer::destroyInst();
 
   MacroPlacer::initInst();
@@ -204,14 +210,17 @@ void FPInterface::runFP()
 
   PDNGenerator::initInst();
   FPPG.generate();
+  captureReplay("pdn_complete", "PDN");
   PDNGenerator::destroyInst();
 
   _run_failed = false;
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  replay_capture.release();
 }
 
 void FPInterface::runSimpleFP()
 {
+  ReplayCaptureGuard replay_capture;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
@@ -227,16 +236,19 @@ void FPInterface::runSimpleFP()
     return;
   }
   FPIP.placeAuto();
+  captureReplay("io_placement", "init floorplan");
   IOPlacer::destroyInst();
 
   outputFloorplan();
   outputIOPinList();
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  replay_capture.release();
 }
 
 void FPInterface::destroyFP()
 {
+  ReplayCaptureGuard replay_capture;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
@@ -249,6 +261,8 @@ void FPInterface::destroyFP()
     PDNGenerator::destroyInst();
   } else {
     FPDM.output();
+    // The ECC runner captures the committed IDB after export. FPDM has already
+    // transferred IO ports at this point and is no longer a complete scene.
   }
   DataManager::destroyInst();
 

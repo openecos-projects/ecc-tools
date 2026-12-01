@@ -19,6 +19,7 @@
 #include "DRCEngine.hpp"
 #include "GDSPlotter.hpp"
 #include "RTInterface.hpp"
+#include "ReplayCapture.h"
 #include "Utility.hpp"
 
 namespace irt {
@@ -58,6 +59,11 @@ void ViolationReporter::report()
   uploadViolation(vr_model);
   // debugPlotVRModel(vr_model, "best");
   updateSummary(vr_model);
+  ecc::replay::guarded([&] {
+    const auto& summary = RTDM.getDatabase().get_summary().vr_summary;
+    ecc::replay::sample("routing_check_complete", "run routing", nlohmann::json::object(), "patch", "analysis_state",
+                        {{"check_scope", "router_drc"}, {"violations", summary.within_net_total_violation_num + summary.among_net_total_violation_num}});
+  });
   printSummary(vr_model);
   outputNetCSV(vr_model);
   outputViolationCSV(vr_model);

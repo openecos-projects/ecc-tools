@@ -1,3 +1,4 @@
+#include "ReplayRouting.hpp"
 // ***************************************************************************************
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
@@ -15,6 +16,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "DetailedRouter.hpp"
+#include "ReplayCapture.h"
 
 #include "DRBox.hpp"
 #include "DRBoxId.hpp"
@@ -163,12 +165,18 @@ bool DetailedRouter::routeDRModel(DRModel& dr_model)
   int32_t step_iter = 0;
   normal_iter = 0;
   int32_t prev_violation_num = 0;
+  const bool replay_on = ecc::replay::enabled();
+  int32_t last_sampled_step = 0;
   bool abort_routing = false;
   for (DRStep& step : step_list) {
     ++step_iter;
     if (!step.is_repair) {
       ++normal_iter;
       runNormalIteration(dr_model, step.iter_param, normal_iter, normal_iter_num, step_iter);
+      if (replay_on && (normal_iter == 1 || normal_iter == 2 || normal_iter == 4 || normal_iter == 8)) {
+        captureReplay(dr_model, "detailed_route_iteration");
+        last_sampled_step = step_iter;
+      }
 
       int32_t curr_violation_num = getRouteViolationNum(dr_model);
       if (9 <= normal_iter && prev_violation_num + 1000 < curr_violation_num) {
@@ -204,6 +212,8 @@ bool DetailedRouter::routeDRModel(DRModel& dr_model)
     }
   }
 
+  if (replay_on && last_sampled_step != dr_model.get_iter())
+    captureReplay(dr_model, "detailed_route_iteration");
   selectBestResult(dr_model);
   if (!abort_routing) {
     for (DRIterParam& repair_param : final_repair_param_list) {
@@ -221,6 +231,7 @@ bool DetailedRouter::routeDRModel(DRModel& dr_model)
     }
   }
   reportDetourStat(dr_model, "DR final");
+  captureReplay(dr_model, "detailed_route_final");
   uploadDRModel(dr_model);
   return !abort_routing;
 }

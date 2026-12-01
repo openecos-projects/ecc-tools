@@ -27,7 +27,6 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
 #include "idm.h"
 
 #include <algorithm>
@@ -36,6 +35,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "ReplayCapture.h"
+#include "utility/logger/Logger.hpp"
 namespace idm {
 
 namespace {
@@ -95,6 +97,7 @@ bool DataManager::init(string config_path)
 
 void DataManager::reset()
 {
+  ecc::replay::reset();
   resetData();
   _config = DataConfig();
 }

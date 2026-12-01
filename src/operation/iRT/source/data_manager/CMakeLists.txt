@@ -13,6 +13,7 @@ add_library(irt_data_manager
 target_link_libraries(irt_data_manager
     PUBLIC
     irt_toolkit
+    geometry_builder
 )
 
 target_include_directories(irt_data_manager
@@ -21,3 +22,8 @@ target_include_directories(irt_data_manager
     ${IRT_DATA_MANAGER}/basic
     ${IRT_DATA_MANAGER}
 )
+
+# Replay is called by routing modules in a static-library cycle.
+# Keep its implementation in a dependency outside that cycle.
+add_library(irt_replay_routing STATIC ${IRT_DATA_MANAGER}/ReplayRouting.cpp)
+target_link_libraries(irt_replay_routing PRIVATE irt_data_manager)
