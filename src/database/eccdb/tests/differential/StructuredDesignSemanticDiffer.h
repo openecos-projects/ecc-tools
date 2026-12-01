@@ -380,12 +380,12 @@ inline CanonicalNet canonicalNet(const DesignStore& design, DesignNetId id)
     canonicalSort(result.options.spacing_rules, std::less{});
   }
 
-  for (const auto pin_id : design.netlistStorage().instancePins(id)) {
+  for (const auto pin_id : design.netlistStorage().resolvedInstancePins(id)) {
     const auto& pin = design.netlistStorage().instancePin(pin_id);
     result.pins.push_back(CanonicalPin{.instance = detail::instanceName(design, pin.instance),
                                        .master_term = detail::masterTermName(design, pin.master_term),
                                        .net = netReference(design, pin.net),
-                                       .special_net = netReference(design, pin.special_net)});
+                                       .special_net = netReference(design, design.netlistStorage().specialNetForInstancePin(pin_id))});
   }
   for (const auto pin_id : design.netlistStorage().ioPins(id)) {
     const auto& pin = design.netlistStorage().ioPin(pin_id);

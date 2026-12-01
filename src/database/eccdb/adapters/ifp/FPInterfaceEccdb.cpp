@@ -733,13 +733,16 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
 {
   const eccdb::PhysicalDesignService physical{context};
   eccdb::ConnectivityService connectivity{context};
-  // Unscoped pin rules still use master pin names. Index those occurrences
-  // once while keeping scoped instance/terminal assignments explicit.
-  std::unordered_map<std::string_view, std::vector<eccdb::DesignInstanceTermId>> terms_by_name;
-  physical.forEachInstanceTerm([&](eccdb::DesignInstanceTermId term_id, const eccdb::DesignInstanceTerm& term) {
-    const auto& name = physical.masterTerm(term.master_term).name;
-    terms_by_name[name].push_back(term_id);
-  });
+  const auto& netlist = context.design().netlistStorage();
+  struct PgBinding
+  {
+    eccdb::DesignNetId net;
+    std::unordered_set<std::string_view> wildcard_names;
+  };
+  std::vector<PgBinding> bindings;
+  bindings.reserve(database.get_pg_net_list().size());
+
+  // Register all wildcards before resolving any scoped connections.
   for (const auto& pg_net : database.get_pg_net_list()) {
     auto id = physical.findSpecialNet(pg_net.get_name());
     if (!id) {
@@ -747,6 +750,20 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
                                                     .source = eccdb::DesignNetSource::kDist},
                                   true);
     }
+    PgBinding binding{.net = id, .wildcard_names = {}};
+    std::vector<std::string_view> wildcards;
+    for (const auto& name : pg_net.get_instance_pin_name_list()) {
+      if (!name.empty() && binding.wildcard_names.insert(name).second) {
+        wildcards.push_back(name);
+      }
+    }
+    connectivity.setSpecialNetWildcards(id, wildcards);
+    bindings.push_back(std::move(binding));
+  }
+
+  std::size_t index = 0;
+  for (const auto& pg_net : database.get_pg_net_list()) {
+    const auto& [id, wildcard_names] = bindings[index++];
     for (const auto& [pin_name, direction] : pg_net.get_io_pin_name_to_direction_map()) {
       auto term = physical.findBlockTerm(pin_name);
       if (!term) {
@@ -755,23 +772,35 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
       }
       connectivity.connect(term, id);
     }
+
+    if (!wildcard_names.empty()) {
+      const auto terms = netlist.instanceTerms(id);
+      const std::vector<eccdb::DesignInstanceTermId> snapshot(terms.begin(), terms.end());
+      for (const auto term : snapshot) {
+        const auto& name = physical.masterTerm(netlist.instanceTerm(term).master_term).name;
+        if (wildcard_names.contains(name)) {
+          connectivity.disconnect(term, id);
+          if (netlist.specialNetForInstancePin(term) != id) {
+            connectivity.connect(term, id);
+          }
+        }
+      }
+    }
+
     for (const auto& [instance_name, pin_name] : pg_net.get_instance_pins()) {
       const auto instance = requireInstance(physical, instance_name);
       const auto term = physical.findInstanceTerm(instance, pin_name);
       if (!term) {
         throw std::invalid_argument("iFP native adapter cannot find PG terminal: " + instance_name + "/" + pin_name);
       }
-      connectivity.connect(term, id);
-    }
-    std::unordered_set<std::string_view> connected_names;
-    for (const auto& term_name : pg_net.get_instance_pin_name_list()) {
-      if (!connected_names.insert(term_name).second) {
-        continue;
-      }
-      if (const auto found = terms_by_name.find(term_name); found != terms_by_name.end()) {
-        for (const auto term_id : found->second) {
-          connectivity.connect(term_id, id);
+      if (const auto explicit_net = netlist.instanceTerm(term).special_net) {
+        if (explicit_net == id && !wildcard_names.contains(pin_name)) {
+          continue;
         }
+        connectivity.disconnect(term, explicit_net);
+      }
+      if (netlist.specialNetForInstancePin(term) != id) {
+        connectivity.connect(term, id);
       }
     }
   }
@@ -1579,10 +1608,12 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   // Preserve a whole-design PG binding only when all existing occurrences of
   // that terminal agree. Multiple supply domains keep explicit bindings.
   std::unordered_map<std::string_view, eccdb::DesignNetId> pin_net_by_name;
-  physical.forEachInstanceTerm([&](eccdb::DesignInstanceTermId, const eccdb::DesignInstanceTerm& term) {
+  const auto& netlist = _database_context->design().netlistStorage();
+  physical.forEachInstanceTerm([&](eccdb::DesignInstanceTermId term_id, const eccdb::DesignInstanceTerm& term) {
     const auto& name = physical.masterTerm(term.master_term).name;
-    auto [existing, inserted] = pin_net_by_name.try_emplace(name, term.special_net);
-    if (!inserted && existing->second != term.special_net) {
+    const auto special_net = netlist.specialNetForInstancePin(term_id);
+    auto [existing, inserted] = pin_net_by_name.try_emplace(name, special_net);
+    if (!inserted && existing->second != special_net) {
       existing->second = {};
     }
   });
@@ -1590,6 +1621,11 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     PGNet target;
     target.set_name(net.name);
     target.set_type(toPgNetType(net.use));
+    if (const auto* wildcard = netlist.specialNetWildcard(id)) {
+      for (const auto& selector : wildcard->selectors) {
+        target.add_instance_pin(selector.term_name);
+      }
+    }
     physical.forEachNetPin(id, {.instance_pin = [&](eccdb::DesignInstanceTermId, const eccdb::DesignInstanceTerm&,
                                                    const eccdb::DesignInstance& instance, const eccdb::LibraryMasterTerm& term) {
                                  target.add_instance_pin(instance.name, term.name);

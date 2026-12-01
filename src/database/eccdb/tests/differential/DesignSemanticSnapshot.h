@@ -419,7 +419,7 @@ inline std::vector<std::string> instancePinKeys(const DesignStore& design)
       key.text(instanceName(design, pin.instance));
       key.text(masterTermName(design, pin.master_term));
       key.text(netName(design, pin.net));
-      key.text(netName(design, pin.special_net));
+      key.text(netName(design, design.netlistStorage().specialNetForInstancePin(pin_id)));
       result.push_back(key.str());
     }
   }
