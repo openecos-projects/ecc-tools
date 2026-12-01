@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -35,6 +36,7 @@
 #include <vector>
 
 #include "ClockTrace.hh"
+#include "FastSTACondition.hh"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbEnum.h"
@@ -105,6 +107,71 @@ auto IsCaseConstrained(idb::IdbPin* pin, const CaseConstraintSet& case_constrain
   }
   auto* net = pin->get_net();
   return net != nullptr && case_constraints.net_names.contains(net->get_net_name());
+}
+
+auto caseValue(idb::IdbPin* pin, const CaseConstraintSet& facts) -> std::optional<bool>
+{
+  const auto pin_value = facts.pin_values.find(PinFullName(pin));
+  auto* net = pin == nullptr ? nullptr : pin->get_net();
+  const auto net_value = net == nullptr ? facts.net_values.end() : facts.net_values.find(net->get_net_name());
+  if (pin_value != facts.pin_values.end()) {
+    if (net_value != facts.net_values.end() && pin_value->second != net_value->second)
+      return std::nullopt;
+    return pin_value->second;
+  }
+  return net_value == facts.net_values.end() ? std::nullopt : net_value->second;
+}
+
+auto isThreeStateDisabled(idb::LibPort* port, const std::vector<idb::IdbPin*>& inputs, const CaseConstraintSet& facts) -> bool
+{
+  if (port == nullptr || port->get_three_state_expr_str().empty()) {
+    return false;
+  }
+  const auto lookup = [&](const std::string& name) -> std::optional<bool> {
+    const auto pin = std::ranges::find_if(inputs, [&](auto* item) -> bool { return TermName(item) == name; });
+    return pin == inputs.end() ? std::nullopt : caseValue(*pin, facts);
+  };
+  return FastStaCondition::evaluate(port->get_three_state_expr_str(), lookup) == FastStaLogicValue::kOne;
+}
+
+auto selectModeInput(const std::string& function, const std::vector<idb::IdbPin*>& inputs, const CaseConstraintSet& facts,
+                     const idb::IdbPin* toggled_control = nullptr) -> std::optional<idb::IdbPin*>
+{
+  const auto lookup = [&](const std::string& name) -> std::optional<bool> {
+    const auto pin = std::ranges::find_if(inputs, [&](auto* item) -> bool { return TermName(item) == name; });
+    if (pin == inputs.end())
+      return std::nullopt;
+    const auto value = caseValue(*pin, facts);
+    if (*pin == toggled_control && value)
+      return !*value;
+    return value;
+  };
+  idb::IdbPin* selected = nullptr;
+  for (auto* input : inputs) {
+    if (caseValue(input, facts).has_value())
+      continue;
+    const auto sensitivity = FastStaCondition::isSensitized(function, TermName(input), lookup);
+    if (sensitivity == FastStaLogicValue::kUnknown || sensitivity == FastStaLogicValue::kInvalid)
+      return std::nullopt;
+    if (sensitivity == FastStaLogicValue::kOne) {
+      if (selected != nullptr)
+        return std::nullopt;
+      selected = input;
+    }
+  }
+  return selected;
+}
+
+auto selectsDifferentClockInput(const std::string& function, const std::vector<idb::IdbPin*>& inputs, const CaseConstraintSet& facts,
+                                const idb::IdbPin* active_input) -> bool
+{
+  // Changing a selector must make the output depend on a different input.
+  return std::ranges::any_of(inputs, [&](auto* control) -> bool {
+    if (!caseValue(control, facts))
+      return false;
+    const auto alternative = selectModeInput(function, inputs, facts, control);
+    return alternative && *alternative != nullptr && *alternative != active_input;
+  });
 }
 
 auto OtherInputsCaseConstrained(idb::IdbInstance* inst, idb::IdbPin* clock_input_pin, const CaseConstraintSet& case_constraints) -> bool
@@ -343,6 +410,8 @@ auto PropagationOwnershipReason(ClockTracePropagationKind kind) -> const char*
       return "liberty_io_pad_transition";
     case ClockTracePropagationKind::kClockMux:
       return "sdc_primary_clock_mux_transition";
+    case ClockTracePropagationKind::kModeSelectedMux:
+      return "sdc_case_selected_clock_mux_transition";
     case ClockTracePropagationKind::kBuffer:
     case ClockTracePropagationKind::kInverter:
       break;
@@ -429,6 +498,27 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
       continue;
     }
 
+    auto* cell_master = inst->get_cell_master();
+    if (cell_master != nullptr && cell_master->is_pad()) {
+      // Keep the physical PAD identity even when its receiver function is a
+      // simple buffer/inverter, matching Wrapper's instance classification.
+      if (CountInputPinsOnNet(inst, net) != 1U) {
+        continue;
+      }
+      const auto pad_inputs = CollectInputPins(inst);
+      for (auto* output_pin : CollectOutputPins(inst)) {
+        if (output_pin == nullptr || output_pin == load_pin || output_pin->get_net() == nullptr
+            || isThreeStateDisabled(FindLibPort(lib_cell, output_pin), pad_inputs, case_constraints)) {
+          continue;
+        }
+        if (!OutputFunctionUsesInput(lib_cell, output_pin, load_pin)) {
+          continue;
+        }
+        AddOutputTransition(transitions, load_pin, output_pin, "io_pad_receiver", ClockTracePropagationKind::kIoPad);
+      }
+      continue;
+    }
+
     if (lib_cell != nullptr && (lib_cell->isBuffer() || lib_cell->isInverter())) {
       idb::LibPort* input_port = nullptr;
       idb::LibPort* output_port = nullptr;
@@ -460,27 +550,6 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
       continue;
     }
 
-    auto* cell_master = inst->get_cell_master();
-    if (cell_master != nullptr && cell_master->is_pad()) {
-      // An IO pad is its own propagation stage: the receiver output follows the PAD
-      // input through the pad's enable logic. LEF marks the cell CLASS PAD, so the
-      // boundary is recognized instead of silently dropped when the clock enters the
-      // die. Cross it only while exactly one input pin carries this net.
-      if (CountInputPinsOnNet(inst, net) != 1U) {
-        continue;
-      }
-      for (auto* output_pin : CollectOutputPins(inst)) {
-        if (output_pin == nullptr || output_pin->get_net() == nullptr) {
-          continue;
-        }
-        if (!OutputFunctionUsesInput(lib_cell, output_pin, load_pin)) {
-          continue;
-        }
-        AddOutputTransition(transitions, load_pin, output_pin, "io_pad_receiver", ClockTracePropagationKind::kIoPad);
-      }
-      continue;
-    }
-
     const auto input_pins = CollectInputPins(inst);
     const auto output_pins = CollectOutputPins(inst);
     const bool single_input_output_trace = input_pins.size() == 1U && input_pins.front() == load_pin && output_pins.size() == 1U;
@@ -490,17 +559,41 @@ auto CollectSafeTransitions(const SdcLibertyCellLookup& liberty_cell_lookup, idb
     const bool constrained_output_count = output_pins.size() == 1U || clock_target_output_count == 1U;
     const bool control_candidate_gate = constrained_output_count && single_clock_provenance_input
                                         && OtherInputsAreControlCandidates(inst, load_pin, lib_cell, case_constraints, liberty_cell_lookup);
-    if (!single_input_output_trace && !constrained_gate && !control_candidate_gate) {
+    const bool has_mode_controls
+        = input_pins.size() > 1U && std::ranges::any_of(input_pins, [&](auto* input) -> bool { return caseValue(input, case_constraints).has_value(); });
+    if (!single_input_output_trace && !constrained_gate && !control_candidate_gate && !has_mode_controls) {
       continue;
     }
 
     for (auto* output_pin : output_pins) {
       auto* output_net = output_pin == nullptr ? nullptr : output_pin->get_net();
-      if (output_net == nullptr) {
+      if (output_net == nullptr || output_pin == load_pin) {
+        continue;
+      }
+      auto* output_port = FindLibPort(lib_cell, output_pin);
+      if (isThreeStateDisabled(output_port, input_pins, case_constraints)) {
         continue;
       }
       const auto output_stats = CountDirectClockSinks(liberty_cell_lookup, output_net);
       const bool output_reaches_clock = IsClockTarget(output_stats) || NetLeadsToClockSinks(liberty_cell_lookup, output_net);
+      if (has_mode_controls && constrained_output_count && output_reaches_clock) {
+        const auto function = output_port == nullptr ? std::string{} : output_port->get_func_expr_str();
+        if (!function.empty()) {
+          const auto selected = selectModeInput(function, input_pins, case_constraints);
+          if (selected.has_value()) {
+            if (*selected == load_pin) {
+              if (selectsDifferentClockInput(function, input_pins, case_constraints, load_pin)) {
+                AddOutputTransition(transitions, load_pin, output_pin, "case_selected_clock_input", ClockTracePropagationKind::kModeSelectedMux);
+              } else {
+                AddOutputTransition(transitions, load_pin, output_pin, "case_constrained_comb_clock_gate");
+              }
+            }
+            continue;
+          }
+        }
+      }
+      if (!single_input_output_trace && !constrained_gate && !control_candidate_gate)
+        continue;
       if (!OutputFunctionUsesInput(lib_cell, output_pin, load_pin) && !(control_candidate_gate && output_reaches_clock)) {
         continue;
       }
@@ -643,11 +736,30 @@ auto ResolveRefNets(idb::IdbDesign* idb_design, const SdcObjectRef& ref) -> std:
   return nets;
 }
 
-auto BuildCaseConstraintSet(const SdcClockData& clock_data) -> CaseConstraintSet
+auto BuildCaseConstraintSet(idb::IdbDesign* design, const SdcClockData& clock_data) -> CaseConstraintSet
 {
   CaseConstraintSet constraints;
+  const auto record = [](auto& values, const std::string& name, bool value) -> void {
+    const auto [position, inserted] = values.try_emplace(name, value);
+    if (!inserted && position->second != value)
+      position->second.reset();
+  };
   for (const auto& analysis : clock_data.case_analyses) {
+    const bool boolean_value = analysis.value == SdcCaseValue::kZero || analysis.value == SdcCaseValue::kOne;
+    const bool value = analysis.value == SdcCaseValue::kOne;
     for (const auto& object : analysis.objects) {
+      if (boolean_value) {
+        if (object.kind == SdcObjectKind::kPin)
+          record(constraints.pin_values, object.name, value);
+        for (auto* net : ResolveRefNets(design, object)) {
+          auto* driver = CollectNetPins(net).driver;
+          // A case on a receiving pin constrains that input alone. Only a
+          // declared net or its actual driver supplies a value to other loads.
+          const bool driven = driver != nullptr && (PinFullName(driver) == object.name || (driver->is_io_pin() && TermName(driver) == object.name));
+          if (object.kind == SdcObjectKind::kNet || driven)
+            record(constraints.net_values, net->get_net_name(), value);
+        }
+      }
       if (object.kind == SdcObjectKind::kPin) {
         constraints.pin_names.insert(object.name);
       } else if (object.kind == SdcObjectKind::kNet) {
@@ -740,7 +852,8 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
       accepted.propagation_steps = node.propagation_steps;
       for (auto& step : accepted.propagation_steps) {
         step.clock_name = clock.clock_name;
-        step.ownership_reason = "sdc_reachable_owned_transition";
+        if (step.kind != ClockTracePropagationKind::kModeSelectedMux)
+          step.ownership_reason = "sdc_reachable_owned_transition";
       }
       records.push_back(std::move(accepted));
     }

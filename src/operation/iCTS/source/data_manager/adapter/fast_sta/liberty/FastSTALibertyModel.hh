@@ -55,6 +55,7 @@ struct FastStaLibertyAxis
 {
   FastStaLibertyAxisKind kind = FastStaLibertyAxisKind::kUnknown;
   std::vector<double> values;
+  auto operator==(const FastStaLibertyAxis&) const -> bool = default;
 };
 
 struct FastStaLibertyTable
@@ -67,6 +68,8 @@ struct FastStaLibertyTable
   [[nodiscard]] auto empty() const -> bool { return values.empty(); }
   [[nodiscard]] auto valid() const -> bool;
   [[nodiscard]] auto lookup(double input_slew_ns, double output_load_pf) const -> std::optional<double>;
+
+  auto operator==(const FastStaLibertyTable&) const -> bool = default;
 
  private:
   friend class fast_sta_dmp::DriverRampSolver;
@@ -92,6 +95,7 @@ struct FastStaLibertyArc
   std::vector<FastStaLibertyTable> delay_tables;
   std::vector<FastStaLibertyTable> slew_tables;
   std::vector<FastStaLibertyTable> internal_power_tables;
+  auto operator==(const FastStaLibertyArc&) const -> bool = default;
 };
 
 struct FastStaClockGateModel
@@ -106,6 +110,7 @@ struct FastStaClockGateModel
   std::string latch_enable_expression = "";
   std::string output_expression = "";
   bool latch_based = false;
+  auto operator==(const FastStaClockGateModel&) const -> bool = default;
 };
 
 struct FastStaLibertyCell
@@ -135,6 +140,7 @@ struct FastStaLibertyCell
   std::vector<FastStaLibertyArc> timing_arcs;
   std::optional<FastStaClockGateModel> clock_gate = std::nullopt;
   bool input_cap_profile_available = false;
+  auto operator==(const FastStaLibertyCell&) const -> bool = default;
 };
 
 }  // namespace icts

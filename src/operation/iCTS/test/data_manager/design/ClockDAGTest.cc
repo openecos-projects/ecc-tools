@@ -43,9 +43,9 @@
 #include "data_manager/io/Wrapper.hh"
 #include "data_manager/spatial/Point.hh"
 #include "gtest/gtest.h"
-#include "module/evaluation/qor/QOREvaluation.hh"
+#include "module/evaluation/metrics/QOREvaluation.hh"
 #include "module/synthesis/realization/ClockTreeRealization.hh"
-#include "stage/StageSummary.hh"
+#include "summary/StageSummary.hh"
 
 namespace icts_test {
 namespace {
@@ -165,30 +165,6 @@ auto makeSink(const std::string& name, icts::InstType type, int x) -> icts::Pin*
   return makePin("CLK", icts::PinType::kClock, inst, inst->get_location());
 }
 
-TEST(DesignIndexTest, RemoveClockMembershipObjectsErasesRecordedInstAndNetNames)
-{
-  const ScopedDesignReset scoped_design_reset;
-
-  auto clock_pins = makeClock("clk", "clk_net");
-  auto buffer = makeBuffer("buffer_to_remove", 10);
-  auto* sink = makeSink("sink", icts::InstType::kFlipFlop, 20);
-  auto* removed_net = connectNet("net_to_remove", buffer.output, {sink});
-  addBufferArc(clock_pins.clock, buffer);
-  clock_pins.clock->add_net(removed_net);
-  clock_pins.clock->add_load(sink);
-
-  buffer.inst->set_name("renamed_buffer_to_remove");
-  removed_net->set_name("renamed_net_to_remove");
-
-  auto& design = CTSDM.getDesign();
-  design.removeClockMembershipObjects(*clock_pins.clock);
-
-  EXPECT_EQ(design.findInst("buffer_to_remove"), nullptr);
-  EXPECT_EQ(design.findInst("renamed_buffer_to_remove"), nullptr);
-  EXPECT_EQ(design.findNet("net_to_remove"), nullptr);
-  EXPECT_EQ(design.findNet("renamed_net_to_remove"), nullptr);
-}
-
 TEST(DesignIndexTest, RemovingOneClocksSynthesizedNetClearsEveryCrossClockBorrowedReference)
 {
   const ScopedDesignReset scoped_design_reset;
@@ -271,9 +247,8 @@ TEST(ClockDAGTest, NestedBranchedTracedTopologyUsesOnlyDeterministicTopLevelAndU
   const auto frontier_partition = icts::ClockTreeRealization::partitionClockSinks(frontier.pins);
   EXPECT_TRUE(frontier_partition.macro_sinks.empty());
   EXPECT_EQ(frontier_partition.regular_sinks, frontier.pins);
-  const auto restored_frontier = icts::ClockTreeRealization::restoreClockSourceNetToSynthesisFrontier(*clock_pins.clock);
-  EXPECT_EQ(restored_frontier.pins, frontier.pins);
-  EXPECT_EQ(clock_pins.source_net->get_loads(), frontier.pins);
+  icts::ClockTreeRealization::restoreSynthesizedSubtreesToParentNets(*clock_pins.clock);
+  EXPECT_EQ(clock_pins.source_net->get_loads(), (std::vector<icts::Pin*>{top_buffer.input, uncovered_sink}));
   EXPECT_EQ(branched_net->get_loads().size(), 3U);
   EXPECT_EQ(leaf_net_a->get_loads(), std::vector<icts::Pin*>({nested_sink_a}));
   EXPECT_EQ(leaf_net_b->get_loads(), std::vector<icts::Pin*>({nested_sink_b}));
@@ -389,11 +364,6 @@ TEST(ClockDAGTest, LargeStarUsesLinearWorkAccountingAndDeterministicReadyOrder)
   clock_pins.clock->set_clock_source_net(clock_pins.source_net);
 
   ASSERT_TRUE(CTSDM.getDesign().rebuildClockDAG());
-  const auto* first_graph = CTSDM.getDesign().get_clock_dag().graphForClock(clock_pins.clock);
-  ASSERT_NE(first_graph, nullptr);
-  EXPECT_EQ(first_graph->build_work.ready_push_count, sink_count + 1U);
-  EXPECT_EQ(first_graph->build_work.ready_pop_count, sink_count + 1U);
-  EXPECT_EQ(first_graph->build_work.arc_relaxation_count, sink_count);
   const auto first_topological_pins = CTSDM.getDesign().get_clock_dag().topologicalPins(clock_pins.clock);
   ASSERT_EQ(first_topological_pins.size(), sink_count + 1U);
 
@@ -401,11 +371,6 @@ TEST(ClockDAGTest, LargeStarUsesLinearWorkAccountingAndDeterministicReadyOrder)
   std::ranges::reverse(reversed_sinks);
   clock_pins.source_net->set_loads(reversed_sinks);
   ASSERT_TRUE(CTSDM.getDesign().rebuildClockDAG());
-  const auto* second_graph = CTSDM.getDesign().get_clock_dag().graphForClock(clock_pins.clock);
-  ASSERT_NE(second_graph, nullptr);
-  EXPECT_EQ(second_graph->build_work.ready_push_count, sink_count + 1U);
-  EXPECT_EQ(second_graph->build_work.ready_pop_count, sink_count + 1U);
-  EXPECT_EQ(second_graph->build_work.arc_relaxation_count, sink_count);
   const auto second_topological_pins = CTSDM.getDesign().get_clock_dag().topologicalPins(clock_pins.clock);
   ASSERT_EQ(second_topological_pins.size(), first_topological_pins.size());
   for (std::size_t index = 0U; index < first_topological_pins.size(); ++index) {
@@ -529,15 +494,6 @@ TEST(ClockDAGTest, DesignRemovalAndTopologyClearInvalidateEveryBorrowedClockRefe
   clock_pins.clock->add_load(sink);
   ASSERT_TRUE(design.rebuildClockDAG());
 
-  design.removeClockMembershipObjects(*clock_pins.clock);
-  EXPECT_EQ(design.findInst("owned_buffer"), nullptr);
-  EXPECT_EQ(design.findNet("leaf_net"), nullptr);
-  EXPECT_TRUE(clock_pins.clock->get_propagation_arcs().empty());
-  EXPECT_TRUE(clock_pins.clock->get_insts().empty());
-  EXPECT_TRUE(clock_pins.clock->get_nets().empty());
-  EXPECT_TRUE(clock_pins.clock->get_loads().empty());
-  EXPECT_TRUE(design.rebuildClockDAG());
-
   design.clearTopologyObjects();
   EXPECT_EQ(clock_pins.clock->get_clock_source(), nullptr);
   EXPECT_EQ(clock_pins.clock->get_clock_source_net(), nullptr);
@@ -624,7 +580,6 @@ TEST(ClockDAGTest, CycleInvalidatesTopologyAndPathStats)
   clock_pins.clock->add_net(loop_net);
 
   EXPECT_FALSE(CTSDM.getDesign().rebuildClockDAG());
-  EXPECT_TRUE(CTSDM.getDesign().get_clock_dag().hasCycle(clock_pins.clock));
   const auto stats = CTSDM.getDesign().get_clock_dag().pathBufferStats(clock_pins.clock);
   EXPECT_FALSE(stats.available);
   EXPECT_EQ(stats.status, "invalid_topology");
@@ -699,7 +654,7 @@ TEST(ClockDAGTest, QorEvaluationPathDepthFieldsUseSourceToFlipFlopDAGStats)
       .state = {},
   };
   icts::QorEvaluation::evaluate(model);
-  const auto summary = icts::QorEvaluation::outputSummary(model.state);
+  const auto& summary = model.state.summary;
 
   EXPECT_EQ(summary.final_clock_buffer_count, 3);
   EXPECT_EQ(summary.clock_member_buffer_count, 3);
@@ -733,7 +688,7 @@ TEST(ClockDAGTest, QorEvaluationNoFlipFlopPathDepthIsUnavailableZeroNotTotalBuff
       .state = {},
   };
   icts::QorEvaluation::evaluate(model);
-  const auto summary = icts::QorEvaluation::outputSummary(model.state);
+  const auto& summary = model.state.summary;
 
   EXPECT_EQ(summary.final_clock_buffer_count, 1);
   EXPECT_EQ(summary.clock_member_buffer_count, 1);

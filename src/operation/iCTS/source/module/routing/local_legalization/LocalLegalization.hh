@@ -23,8 +23,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
+#include "CellPlacement.hh"
 #include "Point.hh"
 #include "Rect.hh"
 #include "Region.hh"
@@ -67,6 +72,97 @@ class LocalLegalization
     bool success = false;
   };
 
+  struct CellPose
+  {
+    PointType origin;
+    std::optional<CellOrientation> orientation;
+    CellPose(PointType cell_origin, std::optional<CellOrientation> cell_orientation) : origin(cell_origin), orientation(cell_orientation) {}
+  };
+
+  struct CellRequest
+  {
+    std::string name;
+    PointType desired_output;
+    ClockCellGeometry geometry;
+    // A hard physical pose constraint, not a nearby placement objective.
+    std::optional<CellPose> required_pose = std::nullopt;
+    // A declared edit may move its origin while preserving its known facing.
+    std::optional<CellOrientation> required_orientation = std::nullopt;
+    // Optional DEF FENCE union constraint; when non-empty, cell footprint must lie inside it.
+    std::vector<RectType> allowed_region_rects = {};
+    // Other terminals of the two adjacent physical nets. Their HPWL growth is
+    // a separable convex placement objective; it does not certify routed RC.
+    std::optional<RectType> output_net_bounds = std::nullopt;
+    std::optional<RectType> input_net_bounds = std::nullopt;
+  };
+
+  struct PreparedCellEnvironment;
+
+  struct CellProblem
+  {
+    CellPlacementEnvironment environment{};
+    std::vector<CellRequest> cells;
+    // Owned immutable preparation. When present it supplies the environment;
+    // the original mutable input is not borrowed or reread between proposals.
+    std::shared_ptr<const PreparedCellEnvironment> prepared_environment;
+    std::vector<RectType> additional_reserved_rects;
+  };
+
+  struct CellPlacement
+  {
+    PointType origin;
+    CellOrientation orientation = CellOrientation::kN;
+    ClockCellGeometry geometry;
+  };
+
+  struct CellOutput
+  {
+    bool success = false;
+    std::string failure_reason;
+    std::vector<CellPlacement> placements;
+    int64_t total_displacement = 0;
+  };
+
+  // Provisional CTS anchors on compatible rows/sites, avoiding hard obstacles.
+  // Ordinary placed core cells are occupancy facts, not fixed reservations;
+  // final overlap removal belongs to the external legalizer. Failed planning
+  // publishes no partial anchors. Declared blockage semantics are retained.
+  static auto prepareCellEnvironment(const CellPlacementEnvironment& environment) -> std::shared_ptr<const PreparedCellEnvironment>;
+  static auto planCellAnchors(const CellProblem& problem) -> CellOutput;
+  // Check provisional footprints as one batch without reserving them against
+  // each other. External legalization owns temporary clock-cell overlaps.
+  static auto checkCellAnchors(const CellProblem& problem) -> CellOutput;
+  struct RowReflowCell
+  {
+    std::string name;
+    RectType bounds;
+    // A caller-supplied, already validated edit-authority fact. This primitive
+    // never infers movability from placement status, instance name or geometry.
+    bool movable = false;
+  };
+
+  struct RowReflowProblem
+  {
+    PlacementRow row;
+    std::vector<RowReflowCell> cells;
+    std::string inserted_name;
+    RectType inserted_bounds;
+  };
+
+  struct RowReflowOutput
+  {
+    bool success = false;
+    std::string failure_reason;
+    // Same order as problem.cells. Failed results contain no partial poses.
+    std::vector<PointType> original_origins;
+    PointType inserted_origin = PointType(-1, -1);
+    int64_t total_displacement = 0;
+  };
+
+  // Fixed insertion in one contiguous-site row. Initial cells must be legal;
+  // preserve their order, orientation and row, and minimize original-cell L1
+  // displacement. This is not a multi-row/global placer or an edit authority.
+  static auto reflowRow(const RowReflowProblem& problem) -> RowReflowOutput;
   LocalLegalization() = delete;
   ~LocalLegalization() = default;
 
@@ -78,6 +174,7 @@ class LocalLegalization
                        const RegionType& block_region, const Config& config) -> Output;
 
  private:
+  static auto planCellAnchorsImpl(const CellProblem& problem, bool reserve_cells) -> CellOutput;
   struct CandidateSite
   {
     PointType point = PointType(-1, -1);

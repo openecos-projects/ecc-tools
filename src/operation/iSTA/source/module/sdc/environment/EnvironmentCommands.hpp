@@ -86,4 +86,28 @@ class TclSetCaseAnalysis : public SdcTclCmd
   unsigned exec() override;
 };
 
+class TclSetDontTouch : public SdcTclCmd
+{
+ public:
+  TclSetDontTouch(const char* cmd_name, ClientData client_data);
+  unsigned check() override { return 1; }
+  unsigned exec() override;
+};
+
+class TclSetDontTouchNetwork : public SdcTclCmd
+{
+ public:
+  TclSetDontTouchNetwork(const char* cmd_name, ClientData client_data);
+  unsigned check() override { return 1; }
+  unsigned exec() override;
+};
+
+class TclSetSizeOnly : public SdcTclCmd
+{
+ public:
+  TclSetSizeOnly(const char* cmd_name, ClientData client_data);
+  unsigned check() override { return 1; }
+  unsigned exec() override;
+};
+
 }  // namespace ista::sdc

@@ -33,7 +33,6 @@ struct FastStaDirtyRegion;
 namespace fast_sta {
 auto ResetTiming(FastStaContext& context) -> void;
 auto ResetTiming(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> void;
-auto PrepareRegionalClockTiming(FastStaContext& context, const FastStaDirtyRegion& dirty_region, std::queue<FastStaNodeId>& ready) -> bool;
 auto HasCompleteSinkTiming(const FastStaContext& context) -> bool;
 auto HasTimingPropagationState(const FastStaContext& context) -> bool;
 auto PropagateReadyQueue(FastStaContext& context, std::queue<FastStaNodeId>& ready_nodes, bool clock_only = false) -> void;

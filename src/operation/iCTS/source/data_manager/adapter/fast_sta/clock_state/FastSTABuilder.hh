@@ -31,15 +31,15 @@
 #include "clock_state/FastSTAClockState.hh"
 
 namespace icts {
+struct PreexistingClockEdits;
 struct SdcClockData;
-}
+}  // namespace icts
 
 namespace icts {
 
-class Net;
+class ClockLayout;
+class Design;
 struct WrapperTimingGraph;
-template <typename T>
-class ClockSteinerTree;
 
 class FastStaBuilder
 {
@@ -56,10 +56,15 @@ class FastStaBuilder
 
   static auto buildContext(const FastStaEnvironment& environment, const FastStaBuildInput& input, const FastStaContext* prepared_context = nullptr)
       -> BuildResult;
-  static auto spliceClockContext(FastStaContext& context, FastStaContext overlay, const SdcClockData& constraints) -> std::optional<std::string>;
-  static auto extractClockContext(const FastStaContext& source, const FastStaBuildInput& input) -> BuildResult;
+  static auto buildSharedClockOverlay(const FastStaEnvironment& environment, const Design& draft, const ClockLayout& layout, const SdcClockData& constraints,
+                                      const FastStaContext* prepared_context = nullptr) -> BuildResult;
+  static auto spliceClockContext(FastStaContext& context, FastStaContext overlay, const SdcClockData& constraints,
+                                 const PreexistingClockEdits* source_edits = nullptr) -> std::optional<std::string>;
+  static auto projectSourceEdits(Wrapper& wrapper, const PreexistingClockEdits& edits, WrapperTimingGraph& graph) -> std::optional<std::string>;
+  static auto needsResidentSourceEdits(const FastStaContext& context, const PreexistingClockEdits& edits) -> bool;
+  static auto projectResidentClockBridges(FastStaContext& context, const FastStaContext& authority, const Design* committed_design,
+                                          std::vector<FastStaNodeId>* out_owned_nodes = nullptr) -> void;
   static auto matchesClockInput(const FastStaContext& context, const FastStaBuildInput& input) -> bool;
-  static auto injectNetRouteTree(FastStaContext& context, const Net& net, const ClockSteinerTree<int>& route_tree) -> bool;
   static auto validateTimingGraphJoins(const WrapperTimingGraph& graph, const FastStaContext& context) -> std::optional<std::string>;
 
  private:

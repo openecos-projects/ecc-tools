@@ -24,24 +24,30 @@
 #include "synthesis/topology/layout/ClockLayoutBuilder.hh"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
 #include "ClockLayout.hh"
+#include "Logger.hh"
 #include "Point.hh"
 #include "SteinerTree.hh"
 #include "design/Clock.hh"
+#include "design/Design.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
+#include "io/Wrapper.hh"
 #include "router/Router.hh"
-#include "synthesis/distribution/ClockDistribution.hh"
-#include "synthesis/htree/HTree.hh"
-#include "synthesis/topology/trunk/SourceTrunk.hh"
 
 namespace icts {
 namespace {
@@ -110,7 +116,7 @@ auto appendClockTreeNetSegments(const Clock& clock, std::size_t clock_index, con
     return;
   }
 
-  auto route_tree = Router::buildClockNetTree(net);
+  const auto route_tree = Router::buildRoutedClockNetTree(net);
   if (route_tree.node_count() == 0U || route_tree.edge_count() == 0U) {
     appendPinToPinSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kDegradedPins);
     return;
@@ -149,8 +155,10 @@ auto makeLayoutNet(const Clock& clock, std::size_t clock_index, const Net& net, 
       .routed_segments = {},
       .flyline_segments = {},
   };
-  appendClockTreeNetSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kRoutedTree);
-  appendClockTreeNetSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kFlylinePins);
+  if (!clock.isExternalPadBoundaryNet(net)) {
+    appendClockTreeNetSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kRoutedTree);
+    appendClockTreeNetSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kFlylinePins);
+  }
   return layout_net;
 }
 
@@ -187,12 +195,9 @@ auto makeSinkLayoutInst(const Clock& clock, std::size_t clock_index, const Pin& 
   return layout_inst;
 }
 
-auto inferNetTopologyLevel(LayoutNetRole role, ClockLayoutPhase synthesis_phase, int selected_depth) -> int
+auto inferNetTopologyLevel(LayoutNetRole role, int selected_depth) -> int
 {
   if (role == LayoutNetRole::kSinkTree) {
-    return selected_depth >= 0 ? selected_depth : 0;
-  }
-  if (role == LayoutNetRole::kSourceToRoot && synthesis_phase == ClockLayoutPhase::kSourceToRootHTree) {
     return selected_depth >= 0 ? selected_depth : 0;
   }
   return 0;
@@ -203,32 +208,143 @@ auto selectedDepthToInt(const std::optional<unsigned>& selected_depth) -> int
   return selected_depth.has_value() ? static_cast<int>(*selected_depth) : -1;
 }
 
-auto findInsertedInstLevel(const std::vector<HTree::InsertedInstLevel>& levels, const Inst* inst) -> int
+auto findInsertedInstLevel(const std::vector<Topology::InsertedInstLevel>& levels, const Inst* inst) -> int
 {
   if (inst == nullptr) {
     return -1;
   }
-  const auto iter = std::ranges::find_if(levels, [inst](const HTree::InsertedInstLevel& level) -> bool { return level.inst == inst; });
+  const auto iter = std::ranges::find_if(levels, [inst](const Topology::InsertedInstLevel& level) -> bool { return level.inst == inst; });
   return iter == levels.end() ? -1 : iter->topology_level;
 }
 
-auto findInsertedNetLevel(const std::vector<HTree::InsertedNetLevel>& levels, const Net* net) -> std::optional<int>
+auto findInsertedNetLevel(const std::vector<Topology::InsertedNetLevel>& levels, const Net* net) -> std::optional<int>
 {
   if (net == nullptr) {
     return std::nullopt;
   }
-  const auto iter = std::ranges::find_if(levels, [net](const HTree::InsertedNetLevel& level) -> bool { return level.net == net; });
+  const auto iter = std::ranges::find_if(levels, [net](const Topology::InsertedNetLevel& level) -> bool { return level.net == net; });
   return iter == levels.end() ? std::nullopt : std::optional<int>{iter->topology_level};
 }
 
-auto resolveNetTopologyLevel(const std::vector<HTree::InsertedNetLevel>& levels, const Net* net, LayoutNetRole role, ClockLayoutPhase synthesis_phase,
-                             int selected_depth) -> int
+auto resolveNetTopologyLevel(const std::vector<Topology::InsertedNetLevel>& levels, const Net* net, LayoutNetRole role, int selected_depth) -> int
 {
   const auto inserted_level = findInsertedNetLevel(levels, net);
-  return inserted_level.has_value() ? *inserted_level : inferNetTopologyLevel(role, synthesis_phase, selected_depth);
+  return inserted_level.has_value() ? *inserted_level : inferNetTopologyLevel(role, selected_depth);
 }
 
 }  // namespace
+
+auto ClockLayoutBuilder::refreshNetGeometry(ClockLayout& clock_layout, const Design& design) -> ClockLayoutGeometryStatus
+{
+  auto candidate = clock_layout;
+  const auto clocks = design.get_clocks();
+  for (auto& layout_clock : candidate.get_clocks()) {
+    if (layout_clock.clock_index >= clocks.size()) {
+      return {.failure_reason = "clock_layout_clock_index_invalid:" + layout_clock.clock_name};
+    }
+    const auto* clock = clocks[layout_clock.clock_index];
+    if (clock == nullptr || clock->get_clock_name() != layout_clock.clock_name || clock->get_clock_net_name() != layout_clock.clock_net_name) {
+      return {.failure_reason = "clock_layout_clock_identity_mismatch:" + layout_clock.clock_name + ":" + layout_clock.clock_net_name};
+    }
+    std::erase_if(layout_clock.nets,
+                  [&](const auto& net) -> bool { return design.preexisting_clock_edits().absorbed_preexisting_net_names.contains(net.net_name); });
+    for (auto& layout_net : layout_clock.nets) {
+      const auto* net = design.findNet(layout_net.net_name);
+      if (net != nullptr && clock->isExternalPadBoundaryNet(*net)) {
+        layout_net.routed_segments.clear();
+        layout_net.flyline_segments.clear();
+        continue;
+      }
+      if (net == nullptr || net->get_driver() == nullptr || !isValidLocation(net->get_driver()->get_location())) {
+        return {.failure_reason = "clock_layout_net_driver_unavailable:" + layout_net.net_name};
+      }
+      const auto source = net->get_driver()->get_location();
+      bool coincident = true;
+      for (const auto* load : net->get_loads()) {
+        if (load == nullptr || !isValidLocation(load->get_location())) {
+          return {.failure_reason = "clock_layout_load_location_unavailable:" + layout_net.net_name};
+        }
+        coincident = coincident && load->get_location().get_x() == source.get_x() && load->get_location().get_y() == source.get_y();
+      }
+      layout_net.routed_segments.clear();
+      layout_net.flyline_segments.clear();
+      appendClockTreeNetSegments(*clock, layout_clock.clock_index, *net, layout_net.role, layout_net.sink_domain, layout_net.synthesis_phase, layout_net,
+                                 ClockLayoutSegmentSource::kRoutedTree);
+      appendClockTreeNetSegments(*clock, layout_clock.clock_index, *net, layout_net.role, layout_net.sink_domain, layout_net.synthesis_phase, layout_net,
+                                 ClockLayoutSegmentSource::kFlylinePins);
+      if (!coincident && (layout_net.routed_segments.empty() || std::ranges::any_of(layout_net.routed_segments, [](const auto& segment) -> bool {
+                            return !segment.routed || segment.degraded;
+                          }))) {
+        return {.failure_reason = "clock_layout_route_tree_unavailable:" + layout_net.net_name};
+      }
+    }
+  }
+  clock_layout = std::move(candidate);
+  return {.success = true, .failure_reason = {}};
+}
+
+auto ClockLayoutBuilder::appendPreservedInputNets(ClockLayout& layout, const Design& design, const Design& previous, const Wrapper& wrapper)
+    -> ClockLayoutGeometryStatus
+{
+  const auto synthesized_outputs = [](const Design& tree) -> std::unordered_set<const Pin*> {
+    std::unordered_set<const Pin*> outputs;
+    for (const auto* clock : tree.get_clocks()) {
+      if (clock == nullptr) {
+        continue;
+      }
+      for (const auto& arc : clock->get_propagation_arcs()) {
+        if (arc.origin == ClockPropagationOrigin::kSynthesized && arc.output_pin != nullptr) {
+          outputs.insert(arc.output_pin);
+        }
+      }
+    }
+    return outputs;
+  };
+  const auto previous_outputs = synthesized_outputs(previous);
+  const auto draft_outputs = synthesized_outputs(design);
+  auto candidate = layout;
+  const auto clocks = design.get_clocks();
+  for (std::size_t index = 0U; index < clocks.size(); ++index) {
+    const auto* clock = clocks[index];
+    if (clock == nullptr)
+      return {.failure_reason = "clock_layout_input_clock_unavailable"};
+    const auto* projected = candidate.findClock(index);
+    if (projected != nullptr && (projected->clock_name != clock->get_clock_name() || projected->clock_net_name != clock->get_clock_net_name()))
+      return {.failure_reason = "clock_layout_input_clock_identity_mismatch:" + clock->get_clock_name()};
+    candidate.ensureClock(clock->get_clock_name(), clock->get_clock_net_name(), index);
+    if (const auto* original = previous.findClock(clock->get_clock_name(), clock->get_clock_net_name()); original != nullptr) {
+      for (const auto* net : original->get_nets()) {
+        if (net != nullptr && !previous_outputs.contains(net->get_driver()) && design.findNet(net->get_name()) == nullptr
+            && !design.preexisting_clock_edits().absorbed_preexisting_net_names.contains(net->get_name())) {
+          return {.failure_reason = "clock_layout_dropped_input_net:" + net->get_name()};
+        }
+      }
+    }
+    auto* source_net = clock->get_clock_source_net();
+    if (source_net == nullptr && clock->get_clock_source() != nullptr)
+      source_net = clock->get_clock_source()->get_net();
+    auto nets = clock->get_nets();
+    if (source_net != nullptr && std::ranges::find(nets, source_net) == nets.end())
+      nets.push_back(source_net);
+    for (const auto* net : nets) {
+      if (net == nullptr || net->get_driver() == nullptr)
+        return {.failure_reason = "clock_layout_input_net_unavailable:" + clock->get_clock_name()};
+      if (wrapper.isPreexistingRoutedNet(net->get_name()))
+        return {.failure_reason = "preexisting_routed_clock_net_unsupported:" + net->get_name()};
+      if (candidate.findNet(index, net->get_name()) != nullptr)
+        continue;
+      const auto* prior_net = previous.findNet(net->get_name());
+      if (prior_net == nullptr || previous_outputs.contains(prior_net->get_driver()) || draft_outputs.contains(net->get_driver())) {
+        return {.failure_reason = "clock_layout_generated_net_missing:" + clock->get_clock_name() + ":" + net->get_name()};
+      }
+      auto preserved = makeLayoutNet(*clock, index, *net, net == source_net ? LayoutNetRole::kClockSource : LayoutNetRole::kDownstream,
+                                     SinkDomainKind::kUnknown, ClockLayoutPhase::kReadData, -1, 0, 0);
+      candidate.addNet(std::move(preserved));
+    }
+  }
+  layout = std::move(candidate);
+  return {.success = true, .failure_reason = {}};
+}
 
 auto ClockLayoutBuilder::appendSinkInsts(ClockLayout& clock_layout, const Clock& clock, std::size_t clock_index, const std::vector<Pin*>& sinks,
                                          SinkDomainKind sink_domain) -> void
@@ -247,71 +363,27 @@ auto ClockLayoutBuilder::appendSinkInsts(ClockLayout& clock_layout, const Clock&
   }
 }
 
-auto ClockLayoutBuilder::appendDirectSinkDomain(ClockLayout& clock_layout, const Clock& clock, std::size_t clock_index,
-                                                const ClockDistributionContext& sink_domain) -> void
+auto ClockLayoutBuilder::makeMergeDomainLayout(const Clock& clock, std::size_t clock_index, SinkDomainKind sink_domain, const Topology::Build& synthesis_build)
+    -> ClockLayout
 {
-  if (sink_domain.root_buffer != nullptr) {
-    clock_layout.addInst(makeLayoutInst(clock, clock_index, *sink_domain.root_buffer, LayoutInstRole::kRootBuffer, sink_domain.sink_domain,
-                                        ClockLayoutPhase::kDownstreamHTree, -1, -1));
-  }
-  if (sink_domain.downstream_net != nullptr) {
-    clock_layout.addNet(makeLayoutNet(clock, clock_index, *sink_domain.downstream_net, LayoutNetRole::kDownstream, sink_domain.sink_domain,
-                                      ClockLayoutPhase::kDownstreamHTree, -1, 0,
-                                      inferNetTopologyLevel(LayoutNetRole::kDownstream, ClockLayoutPhase::kDownstreamHTree, -1)));
-  }
-}
-
-auto ClockLayoutBuilder::makeSinkDomainLayout(const Clock& clock, std::size_t clock_index, const ClockDistributionContext& sink_domain,
-                                              const Topology::Build& synthesis_build) -> ClockLayout
-{
-  const int selected_depth = selectedDepthToInt(synthesis_build.summary.selected_htree_depth);
-  const int topology_level_count = static_cast<int>(synthesis_build.summary.selected_htree_level_count);
+  const int selected_depth = selectedDepthToInt(synthesis_build.summary.topology_depth);
+  const int topology_level_count = static_cast<int>(synthesis_build.summary.topology_level_count);
   ClockLayout clock_layout;
-  if (sink_domain.root_buffer != nullptr) {
-    clock_layout.addInst(makeLayoutInst(clock, clock_index, *sink_domain.root_buffer, LayoutInstRole::kRootBuffer, sink_domain.sink_domain,
-                                        ClockLayoutPhase::kDownstreamHTree, selected_depth, -1));
-  }
-  if (sink_domain.downstream_net != nullptr) {
-    clock_layout.addNet(makeLayoutNet(clock, clock_index, *sink_domain.downstream_net, LayoutNetRole::kDownstream, sink_domain.sink_domain,
-                                      ClockLayoutPhase::kDownstreamHTree, selected_depth, topology_level_count,
-                                      inferNetTopologyLevel(LayoutNetRole::kDownstream, ClockLayoutPhase::kDownstreamHTree, selected_depth)));
+  if (synthesis_build.output.tree_output.root_net != nullptr) {
+    clock_layout.addNet(makeLayoutNet(clock, clock_index, *synthesis_build.output.tree_output.root_net, LayoutNetRole::kSourceToRoot, sink_domain,
+                                      ClockLayoutPhase::kSourceToRootSegment, selected_depth, topology_level_count, 0));
   }
   for (const auto& inst : synthesis_build.output.inserted_insts) {
     if (inst != nullptr) {
-      clock_layout.addInst(makeLayoutInst(clock, clock_index, *inst, LayoutInstRole::kHTreeBuffer, sink_domain.sink_domain, ClockLayoutPhase::kDownstreamHTree,
-                                          selected_depth, findInsertedInstLevel(synthesis_build.output.inserted_inst_levels, inst.get())));
-    }
-  }
-  for (const auto& net : synthesis_build.output.inserted_nets) {
-    if (net != nullptr) {
-      clock_layout.addNet(makeLayoutNet(clock, clock_index, *net, LayoutNetRole::kSinkTree, sink_domain.sink_domain, ClockLayoutPhase::kDownstreamHTree,
-                                        selected_depth, topology_level_count,
-                                        resolveNetTopologyLevel(synthesis_build.output.inserted_net_levels, net.get(), LayoutNetRole::kSinkTree,
-                                                                ClockLayoutPhase::kDownstreamHTree, selected_depth)));
-    }
-  }
-  return clock_layout;
-}
-
-auto ClockLayoutBuilder::makeSourceToRootLayout(const Clock& clock, std::size_t clock_index, const Net& source_net,
-                                                const topology::SourceTrunkBuild& synthesis_build, ClockLayoutPhase synthesis_phase) -> ClockLayout
-{
-  const int selected_depth = selectedDepthToInt(synthesis_build.summary.selected_depth);
-  const int topology_level_count = static_cast<int>(synthesis_build.summary.selected_level_count);
-  ClockLayout clock_layout;
-  clock_layout.addNet(makeLayoutNet(clock, clock_index, source_net, LayoutNetRole::kSourceToRoot, SinkDomainKind::kSourceToRoot, synthesis_phase,
-                                    selected_depth, topology_level_count, 0));
-  for (const auto& inst : synthesis_build.output.inserted_insts) {
-    if (inst != nullptr) {
-      clock_layout.addInst(makeLayoutInst(clock, clock_index, *inst, LayoutInstRole::kSourceRootBuffer, SinkDomainKind::kSourceToRoot, synthesis_phase,
+      clock_layout.addInst(makeLayoutInst(clock, clock_index, *inst, LayoutInstRole::kTopologyBuffer, sink_domain, ClockLayoutPhase::kDownstreamTopology,
                                           selected_depth, findInsertedInstLevel(synthesis_build.output.inserted_inst_levels, inst.get())));
     }
   }
   for (const auto& net : synthesis_build.output.inserted_nets) {
     if (net != nullptr) {
       clock_layout.addNet(makeLayoutNet(
-          clock, clock_index, *net, LayoutNetRole::kSourceToRoot, SinkDomainKind::kSourceToRoot, synthesis_phase, selected_depth, topology_level_count,
-          resolveNetTopologyLevel(synthesis_build.output.inserted_net_levels, net.get(), LayoutNetRole::kSourceToRoot, synthesis_phase, selected_depth)));
+          clock, clock_index, *net, LayoutNetRole::kSinkTree, sink_domain, ClockLayoutPhase::kDownstreamTopology, selected_depth, topology_level_count,
+          resolveNetTopologyLevel(synthesis_build.output.inserted_net_levels, net.get(), LayoutNetRole::kSinkTree, selected_depth)));
     }
   }
   return clock_layout;
@@ -319,10 +391,20 @@ auto ClockLayoutBuilder::makeSourceToRootLayout(const Clock& clock, std::size_t 
 
 auto ClockLayoutBuilder::merge(ClockLayout& target, const ClockLayout& source) -> void
 {
+  // Route through addNet/addInst so a net keeps a single projection: the latest one.
+  // The source net is projected twice in the merge flow (once by the merge domain's
+  // tree, once after the source trunk reworks it), and a raw append would keep the
+  // stale first projection and double-model the net in the FastSTA route geometry.
   for (const auto& source_clock : source.get_clocks()) {
-    auto& target_clock = target.ensureClock(source_clock.clock_name, source_clock.clock_net_name, source_clock.clock_index);
-    target_clock.nets.insert(target_clock.nets.end(), source_clock.nets.begin(), source_clock.nets.end());
-    target_clock.insts.insert(target_clock.insts.end(), source_clock.insts.begin(), source_clock.insts.end());
+    // Net/instance projections alone cannot carry the declaration-level net
+    // identity. Preserve it when folding a completed per-clock projection.
+    target.ensureClock(source_clock.clock_name, source_clock.clock_net_name, source_clock.clock_index);
+    for (const auto& source_net : source_clock.nets) {
+      target.addNet(source_net);
+    }
+    for (const auto& source_inst : source_clock.insts) {
+      target.addInst(source_inst);
+    }
   }
 }
 

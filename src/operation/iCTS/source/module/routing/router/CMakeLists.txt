@@ -1,20 +1,18 @@
 add_library(
   icts_source_module_routing
   ${ICTS_MODULE_ROUTING}/router/Router.cc
+  ${ICTS_MODULE_ROUTING}/router/ClockCellPlacement.cc
 )
 
 target_link_libraries(
   icts_source_module_routing
   PUBLIC
-  icts_source_data_manager_routing
-  icts_source_data_manager_timing
+  icts_source_data_manager_wire
   icts_source_module_routing_local_legalization
   PRIVATE
   icts_source_data_manager_design
+  icts_source_data_manager_io
   icts_source_module_routing_flute
-  icts_source_module_routing_bst
-  icts_source_module_routing_cbs
-  icts_source_module_routing_salt
   icts_source_module_routing_helper
   icts_source_toolkit_geometry
   icts_source_toolkit_logger

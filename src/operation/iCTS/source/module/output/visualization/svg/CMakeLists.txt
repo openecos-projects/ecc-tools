@@ -5,7 +5,6 @@ target_link_libraries(
   PRIVATE
   icts_source_data_manager_config
   icts_source_module_output_visualization_drawing
-  icts_source_toolkit_visualization
   icts_source_toolkit_logger
 )
 

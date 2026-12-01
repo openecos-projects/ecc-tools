@@ -91,17 +91,21 @@ auto appendPinNode(ClockPinStates& pin_states, Pin* pin, FastStaContext& context
       .pin_name = pin->get_name(),
       .cell_master = inst != nullptr ? inst->get_cell_master() : std::string{},
       .location = location,
+      .physical_orientation = inst == nullptr ? std::nullopt : inst->get_orientation(),
       .output_net_ids = {},
       .timing = {},
       .early_timing = {},
       .late_timing = {},
+      .clock_worst_slew_timing = {},
       .arrival_seed_early_ns = 0.0,
       .arrival_seed_late_ns = 0.0,
       .slew_seed_early_ns = 0.0,
       .slew_seed_late_ns = 0.0,
       .clock_arrival_early_ns = 0.0,
       .clock_arrival_late_ns = 0.0,
+      .top_level = pin->is_io(),
       .domain = FastStaNodeDomain::kClock,
+      .port_name = pin->get_name(),
   });
   if (!inst_name.empty()) {
     if (node_kind == FastStaNodeKind::kBufferInput) {
@@ -111,25 +115,6 @@ auto appendPinNode(ClockPinStates& pin_states, Pin* pin, FastStaContext& context
     }
   }
   return node_id;
-}
-
-auto appendRouteGeometry(const FastStaClockNetRouteGeometry& clock_net_route, FastStaContext& context) -> void
-{
-  const auto net_iter = context.net_id_by_name.find(clock_net_route.net_name);
-  if (net_iter == context.net_id_by_name.end() || net_iter->second >= context.nets.size()) {
-    return;
-  }
-
-  std::vector<FastStaRcSegment> segments;
-  segments.reserve(clock_net_route.routed_segments.size());
-  segments.insert(segments.end(), clock_net_route.routed_segments.begin(), clock_net_route.routed_segments.end());
-  if (!segments.empty()) {
-    context.nets.at(net_iter->second).parasitic.rc_nodes.clear();
-    context.nets.at(net_iter->second).parasitic.rc_edges.clear();
-    context.nets.at(net_iter->second).parasitic.rc_node_id_by_name.clear();
-    context.nets.at(net_iter->second).parasitic.valid = false;
-    (void) FastStaParasitics::buildNetParasiticFromSegments(context, net_iter->second, segments);
-  }
 }
 
 }  // namespace
@@ -172,6 +157,11 @@ auto FastStaClockTree::buildFromClock(const Clock& clock) -> FastStaContext
       continue;
     }
     for (auto* pin : inst->get_pins()) {
+      // Source normalization also records the mux's logic-only pin geometry
+      // for writeback. Its signal nets join through the resident logic graph.
+      if (inst->is_mux() && pin != nullptr && pin->get_net() == nullptr && !pin_states.contains(pin)) {
+        continue;
+      }
       (void) appendPinNode(pin_states, pin, context);
     }
   }
@@ -187,6 +177,7 @@ auto FastStaClockTree::buildFromClock(const Clock& clock) -> FastStaContext
     const auto net_id = net_iter->second;
     FastStaNet fast_net;
     fast_net.name = net->get_name();
+    fast_net.external_pad_boundary = clock.isExternalPadBoundaryNet(*net);
     fast_net.load_node_ids.reserve(net->get_loads().size());
     fast_net.driver_node_id = appendPinNode(pin_states, net->get_driver(), context);
     if (fast_net.driver_node_id != kInvalidFastStaNodeId) {
@@ -218,34 +209,6 @@ auto FastStaClockTree::buildFromClock(const Clock& clock) -> FastStaContext
     append_net(net);
   }
   return context;
-}
-
-auto FastStaClockTree::buildFromClockRouteGeometry(const Clock& clock, const FastStaClockRouteGeometry& route_geometry) -> FastStaContext
-{
-  auto context = buildFromClock(clock);
-  context.dbu_per_um = route_geometry.design_dbu_per_um;
-  return context;
-}
-
-auto FastStaClockTree::applyRouteGeometry(FastStaContext& context, const FastStaClockRouteGeometry& route_geometry) -> void
-{
-  const auto route_geometry_dbu_per_um = route_geometry.design_dbu_per_um;
-  if (route_geometry_dbu_per_um <= 0) {
-    CTSLOG.error(Loc::current(), "FastStaClockTree: clock route geometry DBU-per-micron is invalid.");
-  }
-  if (context.dbu_per_um <= 0) {
-    CTSLOG.error(Loc::current(), "FastStaClockTree: Fast STA DBU-per-micron is invalid.");
-  }
-  if (context.dbu_per_um != route_geometry_dbu_per_um) {
-    CTSLOG.error(Loc::current(), "FastStaClockTree: Fast STA DBU-per-micron (", context.dbu_per_um, ") does not match clock route geometry DBU-per-micron (",
-                 route_geometry_dbu_per_um, ").");
-  }
-  if (context.routing_layer <= 0) {
-    CTSLOG.error(Loc::current(), "FastStaClockTree: routing layer must be initialized before route-geometry RC extraction.");
-  }
-  for (const auto& clock_net_route : route_geometry.clock_nets) {
-    appendRouteGeometry(clock_net_route, context);
-  }
 }
 
 }  // namespace icts

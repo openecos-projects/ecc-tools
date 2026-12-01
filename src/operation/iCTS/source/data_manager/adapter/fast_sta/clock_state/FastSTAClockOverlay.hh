@@ -30,12 +30,13 @@
 
 namespace icts {
 class Clock;
+struct FastStaClockScope;
 struct FastStaContext;
 struct FastStaNode;
 
 namespace fast_sta {
 auto RequiresPropagationBufferModel(const FastStaNode& node) -> bool;
-auto AppendClock(const Clock& clock, bool owner, FastStaContext& context, std::string& failure_reason) -> bool;
+auto AppendClock(const Clock& clock, bool owner, FastStaContext& context, std::string& failure_reason, FastStaClockScope* out_scope = nullptr) -> bool;
 auto CollectClocks(const FastStaBuildInput& input) -> std::vector<const Clock*>;
 auto CollectRoutes(const FastStaBuildInput& input) -> std::vector<FastStaClockRouteGeometry>;
 auto RoutesMatch(const std::vector<FastStaClockRouteGeometry>& lhs, const std::vector<FastStaClockRouteGeometry>& rhs) -> bool;

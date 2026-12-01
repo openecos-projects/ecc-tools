@@ -77,7 +77,7 @@ auto routeSemanticLabel(const DrawingSegment& segment) -> std::string
       }
       return "downstream_root";
     case LayoutNetRole::kSinkTree:
-      return "htree_buffer";
+      return "topology_buffer";
     case LayoutNetRole::kSourceToRoot:
       return "source_to_root";
     case LayoutNetRole::kClockSource:
@@ -93,8 +93,7 @@ auto routeUsesTopologyLevel(const DrawingSegment& segment) -> bool
   if (segment.net_role == LayoutNetRole::kSinkTree) {
     return true;
   }
-  return segment.net_role == LayoutNetRole::kSourceToRoot
-         && (segment.synthesis_phase == ClockLayoutPhase::kSourceToRootHTree || segment.synthesis_phase == ClockLayoutPhase::kSourceToRootSegment);
+  return segment.net_role == LayoutNetRole::kSourceToRoot && segment.synthesis_phase == ClockLayoutPhase::kSourceToRootSegment;
 }
 
 }  // namespace
@@ -157,12 +156,12 @@ auto LayerPolicy::instLayer(const DrawingInst& inst) -> std::optional<GdsLayerKe
           .display_name = inst.clock_name + " root buffers",
           .color = colorFor(inst.clock_index, 0, 2U),
       });
-    case LayoutInstRole::kHTreeBuffer:
+    case LayoutInstRole::kTopologyBuffer:
     case LayoutInstRole::kSourceRootBuffer: {
       const int level = normalizeTopologyLevel(inst.topology_level, inst.topology_depth);
       return getLayer(LayerDescriptor{
-          .key = LayerKey{.kind = LayerKind::kHTreeBuffer, .clock_index = inst.clock_index, .topology_level = level},
-          .display_name = inst.clock_name + " htree_buffer level " + std::to_string(level),
+          .key = LayerKey{.kind = LayerKind::kTopologyBuffer, .clock_index = inst.clock_index, .topology_level = level},
+          .display_name = inst.clock_name + " topology_buffer level " + std::to_string(level),
           .color = colorFor(inst.clock_index, level, 3U),
       });
     }

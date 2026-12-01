@@ -28,6 +28,7 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -101,6 +102,13 @@ class NativeStaConstraintsTestInterface : public testing::Test
     }
     auto* inst = design->get_instance_list()->add_instance("u0");
     inst->set_cell_master(master);
+    auto* mid_driver = design->get_instance_list()->add_instance("u_mid_drv");
+    mid_driver->set_cell_master(master);
+    auto* mid_load = design->get_instance_list()->add_instance("u_mid_load");
+    mid_load->set_cell_master(master);
+    auto* mid_net = design->createOrFindNet("mid", idb::IdbConnectType::kSignal);
+    ASSERT_TRUE(design->connectPinToNet(mid_driver->get_pin_by_term("Y"), mid_net));
+    ASSERT_TRUE(design->connectPinToNet(mid_load->get_pin_by_term("A"), mid_net));
     for (const auto* name : {"clk", "out", "mode", "extra"}) {
       auto* port = design->get_io_pin_list()->add_pin_list(name);
       port->set_as_io();
@@ -113,6 +121,8 @@ class NativeStaConstraintsTestInterface : public testing::Test
         ASSERT_TRUE(design->connectPinToNet(inst->get_pin_by_term("A"), net));
       } else if (std::string(name) == "out") {
         ASSERT_TRUE(design->connectPinToNet(inst->get_pin_by_term("Y"), net));
+      } else if (std::string(name) == "extra") {
+        ASSERT_TRUE(design->connectPinToNet(mid_driver->get_pin_by_term("A"), net));
       }
     }
     ASSERT_TRUE(loadLibrary(kLibrary));
@@ -161,6 +171,58 @@ class NativeStaConstraintsTestInterface : public testing::Test
   idb::IdbDefService _def{_lef.get_layout()};
   std::filesystem::path _directory;
 };
+
+TEST_F(NativeStaConstraintsTestInterface, SinglePassReadResolvesEditProtectionIncludesAndGlobs)
+{
+  const auto script = _directory / "included.tcl";
+  std::ofstream(script) << "# set_dont_touch [get_cells unknown]\nset_size_only [get_cells u?]\n";
+  const auto facts = read("source \"" + script.string() + "\"\n" + "set_dont_touch \\\n  [get_pins {u0/Y}]\nset_dont_touch_network [get_nets \"mo*\"]\n"
+                          + "create_clock -period 2 [get_ports clk]\n" + "set_max_capacitance 0.2 [get_ports extra]\n");
+  ASSERT_TRUE(facts.ok()) << (facts.diagnostics.empty() ? "" : facts.diagnostics.front());
+  EXPECT_TRUE(facts.edit_constraints_resolved);
+  EXPECT_EQ(facts.dont_touch_insts, (std::set<std::string>{"u0"}));
+  EXPECT_EQ(facts.size_only_insts, (std::set<std::string>{"u0"}));
+  EXPECT_EQ(facts.dont_touch_nets, (std::set<std::string>{"mode", "out"}));
+  EXPECT_EQ(facts.constrained_nets, (std::set<std::string>{"clk", "extra", "mode", "out"}));
+}
+
+TEST_F(NativeStaConstraintsTestInterface, BareAndTypedSetLoadProduceIdenticalConstrainedNets)
+{
+  const auto bare = read("create_clock -period 2 [get_ports clk]\nset_load 0.1 mid\n");
+  const auto typed = read("create_clock -period 2 [get_ports clk]\nset_load 0.1 [get_nets mid]\n");
+  ASSERT_TRUE(bare.ok());
+  ASSERT_TRUE(typed.ok());
+  EXPECT_TRUE(bare.edit_constraints_resolved);
+  EXPECT_TRUE(typed.edit_constraints_resolved);
+  EXPECT_EQ(bare.constrained_nets, typed.constrained_nets);
+  EXPECT_TRUE(bare.constrained_nets.contains("mid"));
+}
+
+TEST_F(NativeStaConstraintsTestInterface, DynamicTclControlFlowResolvesEditProtectionAndRejectsInvalidCommands)
+{
+  const auto dynamic = read(
+      "set c [get_cells u0]\n"
+      "set_dont_touch $c\n"
+      "if {1} {set_size_only $c}\n"
+      "set f 100\n"
+      "set_max_fanout 32 [get_designs {top}]\n"
+      "set p [expr 1000.0 / $f]\n"
+      "set n [get_object_name [get_ports clk]]\n");
+  ASSERT_TRUE(dynamic.ok());
+  EXPECT_TRUE(dynamic.edit_constraints_resolved);
+  EXPECT_EQ(dynamic.dont_touch_insts, (std::set<std::string>{"u0"}));
+  EXPECT_EQ(dynamic.size_only_insts, (std::set<std::string>{"u0"}));
+
+  const auto released = read("set_dont_touch [get_cells u0]\nset_dont_touch [get_cells u0] false\n");
+  ASSERT_TRUE(released.ok());
+  EXPECT_TRUE(released.edit_constraints_resolved);
+  EXPECT_FALSE(released.dont_touch_insts.contains("u0"));
+
+  for (const auto* invalid : {"set_dont_touch [get_cells missing_cell]\n", "unknown_edit_cmd [get_cells u0]\n"}) {
+    const auto bad = read(invalid);
+    EXPECT_FALSE(bad.ok()) << invalid;
+  }
+}
 
 TEST_F(NativeStaConstraintsTestInterface, CurrentDesignAndLiteralDesignNameAreNativeEquivalent)
 {
@@ -426,6 +488,176 @@ TEST_F(NativeStaConstraintsTestInterface, MissingFileDoesNotCreateSession)
   EXPECT_FALSE(data.ok());
   EXPECT_FALSE(ista::DataManager::isInitialized());
   EXPECT_TRUE(data.clocks.empty());
+}
+
+TEST_F(NativeStaConstraintsTestInterface, DontTouchNetworkPropagatesAcrossCombinationalBuffersAndStopsAtSequentialPins)
+{
+  auto* design = _def.get_design();
+  auto* master = _lef.get_layout()->get_cell_master_list()->find_cell_master("BUF");
+  ASSERT_NE(master, nullptr);
+  auto* ff_master = _lef.get_layout()->get_cell_master_list()->set_cell_master("DFF");
+  ff_master->set_width(1000U);
+  ff_master->set_height(1000U);
+  auto* ck_term = ff_master->add_term("CK");
+  ck_term->set_direction(idb::IdbConnectDirection::kInput);
+  ck_term->set_type(idb::IdbConnectType::kClock);
+  auto* d_term = ff_master->add_term("D");
+  d_term->set_direction(idb::IdbConnectDirection::kInput);
+  d_term->set_type(idb::IdbConnectType::kSignal);
+  auto* q_term = ff_master->add_term("Q");
+  q_term->set_direction(idb::IdbConnectDirection::kOutput);
+  q_term->set_type(idb::IdbConnectType::kSignal);
+
+  const std::string chain_lib = std::string(kLibrary).substr(0, std::string(kLibrary).rfind('}'))
+                                + "  cell(DFF) {\n"
+                                  "    area : 2;\n"
+                                  "    ff(IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; }\n"
+                                  "    pin(CK) { direction : input; clock : true; capacitance : 0.01; }\n"
+                                  "    pin(D) {\n"
+                                  "      direction : input;\n"
+                                  "      capacitance : 0.01;\n"
+                                  "      timing() {\n"
+                                  "        related_pin : \"CK\";\n"
+                                  "        timing_type : setup_rising;\n"
+                                  "        rise_constraint(scalar) { values(\"0.1\"); }\n"
+                                  "        fall_constraint(scalar) { values(\"0.1\"); }\n"
+                                  "      }\n"
+                                  "    }\n"
+                                  "    pin(Q) { direction : output; function : \"IQ\"; }\n"
+                                  "  }\n}\n";
+  ASSERT_TRUE(loadLibrary(chain_lib));
+
+  auto* src_port = design->get_io_pin_list()->add_pin_list("chain_clk");
+  src_port->set_as_io();
+  auto* src_term = src_port->set_term();
+  src_term->set_direction(idb::IdbConnectDirection::kInput);
+  src_term->set_type(idb::IdbConnectType::kClock);
+
+  auto* b1 = design->get_instance_list()->add_instance("u_chain_b1");
+  b1->set_cell_master(master);
+  auto* b2 = design->get_instance_list()->add_instance("u_chain_b2");
+  b2->set_cell_master(master);
+  auto* ff = design->get_instance_list()->add_instance("u_chain_ff");
+  ff->set_cell_master(ff_master);
+
+  auto* net0 = design->createOrFindNet("chain_src", idb::IdbConnectType::kClock);
+  auto* net1 = design->createOrFindNet("chain_n1", idb::IdbConnectType::kClock);
+  auto* net2 = design->createOrFindNet("chain_n2", idb::IdbConnectType::kClock);
+  auto* net_q = design->createOrFindNet("chain_q", idb::IdbConnectType::kSignal);
+  ASSERT_TRUE(design->connectPinToNet(src_port, net0));
+  ASSERT_TRUE(design->connectPinToNet(b1->get_pin_by_term("A"), net0));
+  ASSERT_TRUE(design->connectPinToNet(b1->get_pin_by_term("Y"), net1));
+  ASSERT_TRUE(design->connectPinToNet(b2->get_pin_by_term("A"), net1));
+  ASSERT_TRUE(design->connectPinToNet(b2->get_pin_by_term("Y"), net2));
+  ASSERT_TRUE(design->connectPinToNet(ff->get_pin_by_term("CK"), net2));
+  ASSERT_TRUE(design->connectPinToNet(ff->get_pin_by_term("Q"), net_q));
+  const auto data = read("create_clock -name CHAIN -period 4 [get_ports chain_clk]\nset_dont_touch_network [get_clocks CHAIN]\n");
+  ASSERT_TRUE(data.ok()) << (data.diagnostics.empty() ? "" : data.diagnostics.front());
+  EXPECT_TRUE(data.dont_touch_nets.contains("chain_src"));
+  EXPECT_TRUE(data.dont_touch_nets.contains("chain_n1"));
+  EXPECT_TRUE(data.dont_touch_nets.contains("chain_n2"));
+  EXPECT_TRUE(data.dont_touch_insts.contains("u_chain_b1"));
+  EXPECT_TRUE(data.dont_touch_insts.contains("u_chain_b2"));
+  EXPECT_FALSE(data.dont_touch_insts.contains("u_chain_ff"));
+  EXPECT_FALSE(data.dont_touch_nets.contains("chain_q"));
+}
+
+TEST_F(NativeStaConstraintsTestInterface, DontTouchNetworkIsolatesMultiOutputArcsAndAvoidsPortNetNameCollisions)
+{
+  auto* design = _def.get_design();
+  auto* layout = _lef.get_layout();
+  auto* dual_master = layout->get_cell_master_list()->set_cell_master("DUAL_BUF");
+  dual_master->set_width(1000U);
+  dual_master->set_height(1000U);
+  for (const auto* name : {"A", "B"}) {
+    auto* term = dual_master->add_term(name);
+    term->set_direction(idb::IdbConnectDirection::kInput);
+  }
+  for (const auto* name : {"Y", "Z"}) {
+    auto* term = dual_master->add_term(name);
+    term->set_direction(idb::IdbConnectDirection::kOutput);
+  }
+  auto* ff_master = layout->get_cell_master_list()->set_cell_master("DFF");
+  ff_master->set_width(1000U);
+  ff_master->set_height(1000U);
+  auto* ck_term = ff_master->add_term("CK");
+  ck_term->set_direction(idb::IdbConnectDirection::kInput);
+  ck_term->set_type(idb::IdbConnectType::kClock);
+  auto* d_term = ff_master->add_term("D");
+  d_term->set_direction(idb::IdbConnectDirection::kInput);
+  auto* q_term = ff_master->add_term("Q");
+  q_term->set_direction(idb::IdbConnectDirection::kOutput);
+
+  const std::string ext_lib
+      = std::string(kLibrary).substr(0, std::string(kLibrary).rfind('}'))
+        + "  cell(DUAL_BUF) {\n"
+          "    area : 2;\n"
+          "    pin(A) { direction : input; capacitance : 0.01; }\n"
+          "    pin(B) { direction : input; capacitance : 0.01; }\n"
+          "    pin(Y) {\n"
+          "      direction : output; function : \"A\";\n"
+          "      timing() { related_pin : \"A\"; timing_sense : positive_unate; cell_rise(scalar) { values(\"0.1\"); } }\n"
+          "    }\n"
+          "    pin(Z) {\n"
+          "      direction : output; function : \"B\";\n"
+          "      timing() { related_pin : \"B\"; timing_sense : positive_unate; cell_rise(scalar) { values(\"0.1\"); } }\n"
+          "    }\n"
+          "  }\n"
+          "  cell(DFF) {\n"
+          "    area : 2;\n"
+          "    ff(IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; }\n"
+          "    pin(CK) { direction : input; clock : true; capacitance : 0.01; }\n"
+          "    pin(D) {\n"
+          "      direction : input; capacitance : 0.01;\n"
+          "      timing() { related_pin : \"CK\"; timing_type : setup_rising; rise_constraint(scalar) { values(\"0.1\"); } fall_constraint(scalar) { values(\"0.1\"); } }\n"
+          "    }\n"
+          "    pin(Q) { direction : output; function : \"IQ\"; }\n"
+          "  }\n}\n";
+  ASSERT_TRUE(loadLibrary(ext_lib));
+
+  auto* col_port = design->get_io_pin_list()->add_pin_list("COL_CLK");
+  col_port->set_as_io();
+  auto* col_term = col_port->set_term();
+  col_term->set_direction(idb::IdbConnectDirection::kInput);
+  col_term->set_type(idb::IdbConnectType::kClock);
+
+  auto* other_port = design->get_io_pin_list()->add_pin_list("B_CLK");
+  other_port->set_as_io();
+  auto* other_term = other_port->set_term();
+  other_term->set_direction(idb::IdbConnectDirection::kInput);
+  other_term->set_type(idb::IdbConnectType::kClock);
+
+  auto* u_dual = design->get_instance_list()->add_instance("u_dual");
+  u_dual->set_cell_master(dual_master);
+  auto* u_col_ff = design->get_instance_list()->add_instance("u_col_ff");
+  u_col_ff->set_cell_master(ff_master);
+
+  auto* n_port = design->createOrFindNet("col_port_net", idb::IdbConnectType::kClock);
+  auto* n_b = design->createOrFindNet("b_in_net", idb::IdbConnectType::kClock);
+  auto* n_y = design->createOrFindNet("y_out_net", idb::IdbConnectType::kClock);
+  auto* n_z = design->createOrFindNet("z_out_net", idb::IdbConnectType::kClock);
+  auto* n_unrelated = design->createOrFindNet("COL_CLK", idb::IdbConnectType::kClock);
+  ASSERT_TRUE(design->connectPinToNet(col_port, n_port));
+  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("A"), n_port));
+  ASSERT_TRUE(design->connectPinToNet(other_port, n_b));
+  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("B"), n_b));
+  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("Y"), n_y));
+  ASSERT_TRUE(design->connectPinToNet(u_dual->get_pin_by_term("Z"), n_z));
+  ASSERT_TRUE(design->connectPinToNet(u_col_ff->get_pin_by_term("CK"), n_unrelated));
+
+  const auto clock_only = read("create_clock -name C_COL -period 4 [get_ports COL_CLK]\n");
+  ASSERT_TRUE(clock_only.ok());
+  EXPECT_EQ(clock_only.constrained_nets, (std::set<std::string>{"col_port_net"}));
+
+  const auto data = read(
+      "create_clock -name C_COL -period 4 [get_ports COL_CLK]\n"
+      "set_dont_touch_network [get_clocks C_COL]\n");
+  ASSERT_TRUE(data.ok()) << (data.diagnostics.empty() ? "" : data.diagnostics.front());
+  EXPECT_TRUE(data.dont_touch_nets.contains("col_port_net"));
+  EXPECT_TRUE(data.dont_touch_nets.contains("y_out_net"));
+  EXPECT_FALSE(data.dont_touch_nets.contains("b_in_net"));
+  EXPECT_FALSE(data.dont_touch_nets.contains("z_out_net"));
+  EXPECT_FALSE(data.dont_touch_nets.contains("COL_CLK"));
 }
 
 }  // namespace

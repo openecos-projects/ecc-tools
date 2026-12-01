@@ -1,4 +1,8 @@
-add_library(icts_source_module_routing_local_legalization ${ICTS_MODULE_ROUTING}/local_legalization/LocalLegalization.cc)
+add_library(icts_source_module_routing_local_legalization
+  ${ICTS_MODULE_ROUTING}/local_legalization/LocalLegalization.cc
+  ${ICTS_MODULE_ROUTING}/local_legalization/CellLegalization.cc
+  ${ICTS_MODULE_ROUTING}/local_legalization/RowReflow.cc
+)
 
 target_link_libraries(
   icts_source_module_routing_local_legalization

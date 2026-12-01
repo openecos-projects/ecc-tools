@@ -51,7 +51,6 @@ class DomainStatusRecorder
   auto append(const Clock& clock, DomainStatus status, SinkDomainKind sink_domain, std::size_t valid_sinks, std::size_t sink_domain_sinks,
               const std::string& detail) -> void;
   auto appendNoDomain(const Clock& clock, DomainStatus status, std::size_t valid_sinks, std::size_t sink_domain_sinks, const std::string& detail) -> void;
-  auto appendNullClock(DomainStatus status, const std::string& detail) -> void;
 
  private:
   std::vector<SynthesisTraceStatusRecord>* _records = nullptr;

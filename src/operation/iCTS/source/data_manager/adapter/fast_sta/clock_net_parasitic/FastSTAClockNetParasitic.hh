@@ -50,6 +50,7 @@ struct FastStaPiModel
   double near_cap_pf = 0.0;
   double resistance_ohm = 0.0;
   double far_cap_pf = 0.0;
+  auto operator==(const FastStaPiModel&) const -> bool = default;
 };
 
 struct FastStaRcNode
@@ -59,6 +60,10 @@ struct FastStaRcNode
   double coupling_cap_pf = 0.0;
   double wire_cap_pf = 0.0;
   double driver_wire_cap_pf = 0.0;
+  // Lateral (LEF edge) share of wire_cap_pf. It is grounded in the early
+  // analysis and fully Miller-coupled in the late analysis, which bounds the
+  // unknown neighbor switching without fabricating neighbor geometry.
+  double lateral_cap_pf = 0.0;
   double pin_cap_pf = 0.0;
   double cap_pf = 0.0;
   double driver_cap_pf = 0.0;
@@ -68,6 +73,8 @@ struct FastStaRcNode
   std::array<std::array<double, 2U>, 2U> elmore_delay_ns_by_timing{};
   FastStaNodeId terminal_node_id = kInvalidFastStaNodeId;
   std::vector<FastStaNodeId> terminal_node_ids;
+  FastStaPoint location{};
+  int routing_layer = -1;
 };
 
 struct FastStaRcEdge
@@ -97,8 +104,14 @@ struct FastStaNetParasitic
   double timing_coupling_factor = 0.0;
   double total_cap_pf = 0.0;
   double driver_total_cap_pf = 0.0;
+  // Sum of the RC nodes' lateral shares added to the nominal load at late.
+  // The stored load stays nominal for power; spatial cap checks use late load.
+  double lateral_cap_pf = 0.0;
   bool pre_reduced_pi_elmore = false;
   bool valid = false;
+  // Driver followed by ordered loads, captured when this geometry is built.
+  // Scalar sizing can update node masters while retaining the existing RC.
+  std::vector<std::string> terminal_cell_masters;
 };
 
 }  // namespace icts

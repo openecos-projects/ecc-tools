@@ -25,40 +25,11 @@
 
 #include <utility>
 
-#include "ClockLayout.hh"
-#include "Logger.hh"
 #include "design/Clock.hh"
 #include "design/Pin.hh"
 #include "synthesis/realization/ClockTreeRealization.hh"
-#include "synthesis/trace/domain_status/DomainStatusRecorder.hh"
 
 namespace icts {
-namespace {
-
-auto addRootBuffer(const ClockDistributionInput& input, const std::string& domain_prefix) -> SinkDomainRootBufferOutput
-{
-  if (input.root_buffer_spec == nullptr) {
-    return ClockTreeRealization::addRootBufferForSinkDomain(SinkDomainRootBufferSelectionInput{
-        .design = input.design,
-        .clock = input.clock,
-        .wrapper = input.wrapper,
-        .domain_prefix = domain_prefix,
-        .buffer_types = input.root_buffer_types,
-        .sinks = input.sinks,
-    });
-  }
-  return ClockTreeRealization::addRootBufferForSinkDomain(SinkDomainRootBufferInput{
-      .design = input.design,
-      .clock = input.clock,
-      .domain_prefix = domain_prefix,
-      .sinks = input.sinks,
-      .cell_master = input.root_buffer_spec->cell_master,
-      .input_pin_name = input.root_buffer_spec->input_pin_name,
-      .output_pin_name = input.root_buffer_spec->output_pin_name,
-  });
-}
-
-}  // namespace
 
 auto ClockDistribution::partitionSinkDomains(const Clock& clock) -> ClockDistributionPartition
 {
@@ -73,68 +44,6 @@ auto ClockDistribution::partitionSinkDomains(const std::vector<Pin*>& sinks) -> 
   partition.regular_sinks = std::move(sink_partition.regular_sinks);
   partition.valid_sink_count = partition.macro_sinks.size() + partition.regular_sinks.size();
   return partition;
-}
-
-auto ClockDistribution::prepare(const ClockDistributionInput& input) -> std::optional<ClockDistributionContext>
-{
-  if (input.design == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockDistribution: design is null.");
-  }
-  if (input.clock == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockDistribution: clock is null.");
-  }
-  if (input.wrapper == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockDistribution: Wrapper is null.");
-  }
-  if (input.status_recorder == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockDistribution: status recorder is null.");
-  }
-
-  if (input.sinks.empty()) {
-    return ClockDistributionContext{};
-  }
-
-  auto& design = *input.design;
-  auto& clock = *input.clock;
-  auto& status_recorder = *input.status_recorder;
-  const auto* const sink_domain_label = ToString(input.sink_domain);
-  ClockDistributionContext context;
-  context.sink_domain = input.sink_domain;
-  context.domain_prefix = ClockTreeRealization::makeSinkDomainPrefix(clock, input.clock_index, input.sink_domain) + clock.get_synthesis_region_suffix();
-  context.sinks = input.sinks;
-  context.previous_sink_net = input.sinks.front()->get_net();
-  for (auto* sink : input.sinks) {
-    if (sink == nullptr || sink->get_net() != context.previous_sink_net) {
-      context.previous_sink_net = nullptr;
-      break;
-    }
-  }
-
-  const auto root_buffer_output = addRootBuffer(input, context.domain_prefix);
-  context.root_buffer = root_buffer_output.root_buffer;
-  context.root_input = root_buffer_output.root_input;
-  context.root_output = root_buffer_output.root_output;
-  if (context.root_buffer == nullptr || context.root_input == nullptr || context.root_output == nullptr) {
-    status_recorder.append(clock, DomainStatus::kFailed, input.sink_domain, input.valid_sinks, input.sinks.size(), "failed to insert root buffer");
-    CTSLOG.warn(Loc::current(), "ClockDistribution: clock \"", clock.get_clock_name(), "\" sink domain ", sink_domain_label,
-                " failed because root-buffer insertion failed.");
-    return std::nullopt;
-  }
-
-  context.downstream_net = ClockTreeRealization::connectSinkDomainDownstreamNet(SinkDomainDownstreamNetInput{
-      .design = &design,
-      .clock = &clock,
-      .domain_prefix = context.domain_prefix,
-      .root_output = context.root_output,
-      .sinks = input.sinks,
-  });
-  if (context.downstream_net == nullptr) {
-    status_recorder.append(clock, DomainStatus::kFailed, input.sink_domain, input.valid_sinks, input.sinks.size(), "failed to create downstream net");
-    CTSLOG.warn(Loc::current(), "ClockDistribution: clock \"", clock.get_clock_name(), "\" sink domain ", sink_domain_label,
-                " failed because downstream net creation failed.");
-    return std::nullopt;
-  }
-  return context;
 }
 
 }  // namespace icts

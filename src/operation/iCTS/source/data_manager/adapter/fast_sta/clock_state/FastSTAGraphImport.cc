@@ -78,7 +78,9 @@ auto matchesSnapshotNet(const WrapperTimingNet& snapshot, const FastStaNet& net,
             });
 }
 
-auto applySnapshotRc(const WrapperTimingNet& source, FastStaNetId net_id, FastStaContext& context, std::string& failure_reason) -> bool
+}  // namespace
+
+auto ApplySignalNetRc(const WrapperTimingNet& source, FastStaNetId net_id, FastStaContext& context, std::string& failure_reason) -> bool
 {
   std::vector<FastStaRcSegment> segments;
   segments.reserve(source.rc_segments.size());
@@ -92,7 +94,8 @@ auto applySnapshotRc(const WrapperTimingNet& source, FastStaNetId net_id, FastSt
     });
   }
   if (!FastStaParasitics::buildNetParasiticFromSegments(context, net_id, segments)) {
-    failure_reason = (source.physically_zero_length ? "timing_graph_zero_length_rc_failed:" : "timing_graph_rc_tree_failed:") + source.net_name;
+    failure_reason = (source.physically_zero_length ? "timing_graph_zero_length_rc_failed:" : "timing_graph_rc_tree_failed:") + source.net_name + ":"
+                     + context.timing_summary.fallback_reason;
     return false;
   }
   auto& net = context.nets.at(net_id);
@@ -101,8 +104,6 @@ auto applySnapshotRc(const WrapperTimingNet& source, FastStaNetId net_id, FastSt
   net.total_wirelength_dbu = source.total_wirelength_dbu;
   return true;
 }
-
-}  // namespace
 
 auto MergeLibertyCell(FastStaLibertyCell model, FastStaContext& context) -> void
 {
@@ -127,6 +128,7 @@ auto MergeLibertyCell(FastStaLibertyCell model, FastStaContext& context) -> void
 
 auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool
 {
+  context.clock_wire_physical_environment.reset();
   if (!graph.complete()) {
     failure_reason = graph.diagnostic.empty() ? "timing_graph_unavailable" : graph.diagnostic;
     return false;
@@ -160,13 +162,14 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
         node.input_cap_pf = source_node.input_cap_pf;
         node.input_cap_pf_by_timing = source_node.input_cap_pf_by_timing;
         node.input_cap_profile_available = source_node.input_cap_profile_available;
-        node.max_slew_ns = source_node.max_slew_ns;
-        node.slew_limit_from_master = source_node.slew_limit_from_master;
+        node.setUniformSlewLimit(source_node.max_slew_ns, source_node.slew_limit_from_master);
       }
       node.port_name = source_node.port_name;
       node.logic_function = source_node.logic_function;
+      node.three_state_function = source_node.three_state_function;
       node.input = source_node.input;
       node.output = source_node.output;
+      node.inout = source_node.inout;
       node.clock_pin = source_node.clock_pin;
       node.top_level = source_node.top_level;
       node_ids.emplace(source_node.pin_name, existing->second);
@@ -180,6 +183,7 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
                                         .pin_name = source_node.pin_name,
                                         .cell_master = source_node.cell_master,
                                         .location = FastStaPoint{.x_dbu = source_node.x_dbu, .y_dbu = source_node.y_dbu},
+                                        .physical_orientation = source_node.physical_orientation,
                                         .input_cap_pf = std::max(0.0, source_node.input_cap_pf),
                                         .input_cap_pf_by_timing = source_node.input_cap_pf_by_timing,
                                         .max_slew_ns = std::max(0.0, source_node.max_slew_ns),
@@ -191,6 +195,7 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
                                         .area_um2 = 0.0,
                                         .early_timing = {},
                                         .late_timing = {},
+                                        .clock_worst_slew_timing = {},
                                         .arrival_seed_early_ns = 0.0,
                                         .arrival_seed_late_ns = 0.0,
                                         .slew_seed_early_ns = 0.0,
@@ -201,11 +206,13 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
                                         .domain = FastStaNodeDomain::kLogic,
                                         .port_name = source_node.port_name,
                                         .logic_function = source_node.logic_function,
+                                        .three_state_function = source_node.three_state_function,
                                         .input = source_node.input,
                                         .output = source_node.output,
+                                        .inout = source_node.inout,
                                         .clock_pin = source_node.clock_pin});
     context.nodes.back().input_cap_profile_available = source_node.input_cap_profile_available;
-    context.nodes.back().slew_limit_from_master = source_node.slew_limit_from_master;
+    context.nodes.back().setUniformSlewLimit(std::max(0.0, source_node.max_slew_ns), source_node.slew_limit_from_master);
     context.node_id_by_location.emplace(std::pair(source_node.x_dbu, source_node.y_dbu), node_id);
     node_ids.emplace(source_node.pin_name, node_id);
   }
@@ -223,8 +230,8 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
       const auto& net = context.nets.at(existing->second);
       // A routed candidate owns its RC. An unchanged, unrouted clock net may
       // reuse the physical input RC only with identical terminals and positions.
-      if (net.parasitic.rc_nodes.empty() && matchesSnapshotNet(source_net, net, context, snapshot_nodes)
-          && !applySnapshotRc(source_net, existing->second, context, failure_reason)) {
+      if (!net.external_pad_boundary && net.parasitic.rc_nodes.empty() && matchesSnapshotNet(source_net, net, context, snapshot_nodes)
+          && !ApplySignalNetRc(source_net, existing->second, context, failure_reason)) {
         return false;
       }
       continue;
@@ -269,7 +276,7 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
     context.net_id_by_name.emplace(net.name, net_id);
     context.nodes.at(net.driver_node_id).output_net_ids.push_back(net_id);
     context.nets.push_back(std::move(net));
-    if (!applySnapshotRc(source_net, net_id, context, failure_reason)) {
+    if (!ApplySignalNetRc(source_net, net_id, context, failure_reason)) {
       return false;
     }
   }
@@ -361,39 +368,9 @@ auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimin
         .clock_gating = source_check.clock_gating,
     });
   }
-  if (context.sdc_max_transition_ns.has_value()) {
-    for (auto& node : context.nodes) {
-      if (node.domain != FastStaNodeDomain::kLogic) {
-        continue;
-      }
-      const auto master_limit = node.max_slew_ns;
-      node.slew_limit_from_master = master_limit > 0.0 && master_limit < *context.sdc_max_transition_ns;
-      node.max_slew_ns = node.slew_limit_from_master ? master_limit : *context.sdc_max_transition_ns;
-    }
-  }
   for (auto& net : context.nets) {
-    if (net.domain != FastStaNetDomain::kLogic) {
-      continue;
-    }
-    // The design-wide budget governs every net, including one whose driver the graph
-    // does not know, so it is recorded before the driver lookup can skip the net.
-    net.max_fanout = std::max(0.0, environment.max_fanout);
-    if (context.sdc_max_cap_pf.has_value()) {
-      net.max_cap_pf = *context.sdc_max_cap_pf;
-      net.cap_limit_from_master = false;
-    }
-    if (net.driver_node_id >= context.nodes.size()) {
-      continue;
-    }
-    const auto& driver = context.nodes.at(net.driver_node_id);
-    const auto liberty_iter = context.liberty_cell_by_master.find(driver.cell_master);
-    if (liberty_iter != context.liberty_cell_by_master.end()) {
-      net.max_cap_pf = std::max(0.0, liberty_iter->second.output_cap_limit_pf);
-      net.cap_limit_from_master = true;
-      if (context.sdc_max_cap_pf.has_value()) {
-        net.cap_limit_from_master = net.max_cap_pf > 0.0 && net.max_cap_pf < *context.sdc_max_cap_pf;
-        net.max_cap_pf = net.cap_limit_from_master ? net.max_cap_pf : *context.sdc_max_cap_pf;
-      }
+    if (net.domain == FastStaNetDomain::kLogic) {
+      net.max_fanout = std::max(0.0, environment.max_fanout);
     }
   }
   return true;

@@ -56,6 +56,7 @@
 #include "IstaConstraintReader.hh"
 #include "SdcCommand.hpp"
 #include "TimingConstraints.hh"
+#include "clock_net_parasitic/FastSTAClockNetParasitic.hh"
 #include "clock_state/FastSTAClockState.hh"
 #include "dm_config.h"
 #include "gtest/gtest.h"
@@ -66,6 +67,7 @@
 #include "liberty/Lib.hh"
 #include "network/Network.hpp"
 #include "network/Pin.hpp"
+#include "timing/FastSTADmpCeff.hh"
 
 namespace icts_test {
 namespace {
@@ -181,6 +183,35 @@ class FastSTAInputFactsTestInterface : public ::testing::Test
   idb::IdbLayout _layout;
   icts::Wrapper _wrapper;
 };
+
+TEST_F(FastSTAInputFactsTestInterface, ConstructionAndPropagationShareTableSlewAcrossDeratesAndTimeUnits)
+{
+  for (const double derate : {0.5, 1.0, 2.0}) {
+    for (const bool picoseconds : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "derate=" << derate << ", ps=" << picoseconds);
+      auto text
+          = ReplaceInput(_library, "delay_model : table_lookup;", "delay_model : table_lookup;\n  slew_derate_from_library : " + std::to_string(derate) + ";");
+      if (picoseconds)
+        text = ReplaceInput(std::move(text), "time_unit : \"1ns\";", "time_unit : \"1ps\";");
+      const auto model = loadModel(text);
+      if (!model.has_value()) {
+        ADD_FAILURE() << "Expected the parsed derated Liberty model";
+        return;
+      }
+      const double unit = picoseconds ? 0.001 : 1.0;
+      // This fixture declares constant rise/fall values 0.04/0.08. The
+      // construction scalar is their maximum in the propagated table units.
+      double maximum_slew = 0.0;
+      const icts::FastStaPiModel pi{.near_cap_pf = 0.1};
+      for (const auto edge : {icts::FastStaTransition::kRise, icts::FastStaTransition::kFall}) {
+        const auto propagated = icts::FastStaDmpCeff::calcDriverTiming(*model, pi, edge, 0.05);
+        ASSERT_TRUE(propagated.valid);
+        maximum_slew = std::max(maximum_slew, propagated.driver_slew_ns);
+      }
+      EXPECT_NEAR(maximum_slew, 0.08 * unit, 1e-12);
+    }
+  }
+}
 
 TEST_F(FastSTAInputFactsTestInterface, SourceToSequentialPinsUsesTheirLibraryWithUnrelatedIoLoaded)
 {
@@ -334,9 +365,20 @@ auto ParsedClockGraph(const std::string& commands) -> icts::FastStaContext
   context.nodes.at(3U).incoming_net_id = 0U;
   context.nodes.at(2U).output_net_ids = {1U};
   context.nodes.at(4U).incoming_net_id = 1U;
-  context.nets
-      = {{.name = "root", .driver_node_id = 1U, .load_node_ids = {2U, 3U}, .load_rc_node_ids = {}, .ignore_terminals = {}, .driver_timing_by_state = {}},
-         {.name = "child", .driver_node_id = 2U, .load_node_ids = {4U}, .load_rc_node_ids = {}, .ignore_terminals = {}, .driver_timing_by_state = {}}};
+  context.nets = {{.name = "root",
+                   .driver_node_id = 1U,
+                   .load_node_ids = {2U, 3U},
+                   .load_rc_node_ids = {},
+                   .ignore_terminals = {},
+                   .driver_timing_by_state = {},
+                   .clock_worst_slew_driver_timing = {}},
+                  {.name = "child",
+                   .driver_node_id = 2U,
+                   .load_node_ids = {4U},
+                   .load_rc_node_ids = {},
+                   .ignore_terminals = {},
+                   .driver_timing_by_state = {},
+                   .clock_worst_slew_driver_timing = {}}};
   return context;
 }
 
@@ -399,15 +441,22 @@ TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClock
       {.kind = icts::FastStaNodeKind::kSource,
        .name = "ref",
        .output_net_ids = {},
+       .clock_worst_slew_timing = {},
        .top_level = true,
        .domain = icts::FastStaNodeDomain::kLogic,
        .input = true},
-      {.kind = icts::FastStaNodeKind::kSink, .name = "PLL/CKOUT", .output_net_ids = {}, .domain = icts::FastStaNodeDomain::kLogic, .output = true},
+      {.kind = icts::FastStaNodeKind::kSink,
+       .name = "PLL/CKOUT",
+       .output_net_ids = {},
+       .clock_worst_slew_timing = {},
+       .domain = icts::FastStaNodeDomain::kLogic,
+       .output = true},
       {.kind = icts::FastStaNodeKind::kBufferInput,
        .name = "buf/A",
        .inst_name = "buf",
        .pin_name = "A",
        .output_net_ids = {},
+       .clock_worst_slew_timing = {},
        .domain = icts::FastStaNodeDomain::kLogic,
        .input = true},
       {.kind = icts::FastStaNodeKind::kBufferOutput,
@@ -415,6 +464,7 @@ TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClock
        .inst_name = "buf",
        .pin_name = "Y",
        .output_net_ids = {},
+       .clock_worst_slew_timing = {},
        .domain = icts::FastStaNodeDomain::kLogic,
        .output = true},
       {.kind = icts::FastStaNodeKind::kSink,
@@ -422,6 +472,7 @@ TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClock
        .inst_name = "sink",
        .pin_name = "CLK",
        .output_net_ids = {},
+       .clock_worst_slew_timing = {},
        .domain = icts::FastStaNodeDomain::kLogic,
        .input = true},
   };
@@ -431,8 +482,20 @@ TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClock
   context.nodes.at(3U).output_net_ids = {1U};
   context.nodes.at(4U).incoming_net_id = 1U;
   context.nets = {
-      {.name = "pll_clock", .driver_node_id = 1U, .load_node_ids = {2U}, .load_rc_node_ids = {}, .ignore_terminals = {}, .driver_timing_by_state = {}},
-      {.name = "leaf_clock", .driver_node_id = 3U, .load_node_ids = {4U}, .load_rc_node_ids = {}, .ignore_terminals = {}, .driver_timing_by_state = {}},
+      {.name = "pll_clock",
+       .driver_node_id = 1U,
+       .load_node_ids = {2U},
+       .load_rc_node_ids = {},
+       .ignore_terminals = {},
+       .driver_timing_by_state = {},
+       .clock_worst_slew_driver_timing = {}},
+      {.name = "leaf_clock",
+       .driver_node_id = 3U,
+       .load_node_ids = {4U},
+       .load_rc_node_ids = {},
+       .ignore_terminals = {},
+       .driver_timing_by_state = {},
+       .clock_worst_slew_driver_timing = {}},
   };
   context.buffer_input_node_id_by_inst = {{"buf", 2U}};
   context.buffer_output_node_id_by_inst = {{"buf", 3U}};
@@ -449,149 +512,228 @@ TEST(FastSTAParsedInputTest, GeneratedClockSeedsBlackBoxTargetAndDownstreamClock
   EXPECT_NE(std::ranges::find(context.clock_source_node_ids, 1U), context.clock_source_node_ids.end());
 }
 
-TEST_F(FastSTAInputFactsTestInterface, PrimaryClockSourcesKeepTheirSeedsAcrossUpstreamMasterEdits)
+TEST_F(FastSTAInputFactsTestInterface, ResolveClockArcCellSelectsActiveConditionalArcOrUnconstrainedSet)
 {
-  const auto good = loadModel(_library);
-  if (!good.has_value()) {
-    FAIL() << "Expected good to have a value.";
+  const std::string cond_cell = R"lib(
+  cell(CONDPAD) {
+    area : 2;
+    cell_leakage_power : 0;
+    pin(PAD) { direction : input; capacitance : 0; }
+    pin(CS) { direction : input; capacitance : 0; }
+    pin(C) {
+      direction : output;
+      function : "PAD";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "PAD";
+        when : "!CS";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.1, 0.1", "0.1, 0.1"); }
+        cell_fall(delay) { values("0.2, 0.2", "0.2, 0.2"); }
+        rise_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        fall_transition(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+      timing() {
+        related_pin : "PAD";
+        when : "CS";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.3, 0.3", "0.3, 0.3"); }
+        cell_fall(delay) { values("0.4, 0.4", "0.4, 0.4"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.09, 0.09", "0.09, 0.09"); }
+      }
+      internal_power() {
+        related_pin : "PAD";
+        rise_power(power) { values("0, 0", "0, 0"); }
+        fall_power(power) { values("0, 0", "0, 0"); }
+      }
+    }
   }
-  auto* slow_master = _layout.get_cell_master_list()->set_cell_master("SLOWBUF");
-  slow_master->set_width(1000U);
-  slow_master->set_height(1000U);
-  const auto slow = icts::FastStaLiberty::extractBufferCell(_wrapper, "SLOWBUF");
-  if (!slow.has_value()) {
-    FAIL() << "Expected slow to have a value.";
-  }
-  const auto make_graph = [&](const std::string& master) -> icts::WrapperTimingGraph {
-    const auto& upstream = master == "GOODBUF" ? *good : *slow;
-    icts::WrapperTimingGraph graph;
-    graph.status = icts::WrapperTimingGraphStatus::kComplete;
-    graph.nodes = {{.pin_name = "clk", .input = true, .top_level = true},
-                   {.pin_name = "up/A",
-                    .inst_name = "up",
-                    .cell_master = master,
-                    .x_dbu = 1000,
-                    .input_cap_pf = upstream.input_cap_pf,
-                    .input_cap_pf_by_timing = upstream.input_cap_pf_by_timing,
-                    .input = true,
-                    .port_name = "A",
-                    .input_cap_profile_available = true},
-                   {.pin_name = "up/Y", .inst_name = "up", .cell_master = master, .x_dbu = 1000, .output = true, .port_name = "Y", .logic_function = "A"},
-                   {.pin_name = "buf/A",
-                    .inst_name = "buf",
-                    .cell_master = "GOODBUF",
-                    .x_dbu = 2000,
-                    .input_cap_pf = good->input_cap_pf,
-                    .input_cap_pf_by_timing = good->input_cap_pf_by_timing,
-                    .input = true,
-                    .port_name = "A",
-                    .input_cap_profile_available = true},
-                   {.pin_name = "buf/Y", .inst_name = "buf", .cell_master = "GOODBUF", .x_dbu = 2000, .output = true, .port_name = "Y", .logic_function = "A"},
-                   {.pin_name = "sink",
-                    .x_dbu = 3000,
-                    .input_cap_pf = .01,
-                    .input_cap_pf_by_timing = {{{.01, .01}, {.01, .01}}},
-                    .output = true,
-                    .top_level = true,
-                    .input_cap_profile_available = true}};
-    graph.nets = {{.net_name = "root",
-                   .driver_pin = "clk",
-                   .load_pins = {"up/A"},
-                   .rc_segments = {{.begin_x_dbu = 0, .end_x_dbu = 1000, .resistance_ohm = 10, .capacitance_pf = .01}}},
-                  {.net_name = "middle",
-                   .driver_pin = "up/Y",
-                   .load_pins = {"buf/A"},
-                   .rc_segments = {{.begin_x_dbu = 1000, .end_x_dbu = 2000, .resistance_ohm = 10, .capacitance_pf = .01}}},
-                  {.net_name = "leaf",
-                   .driver_pin = "buf/Y",
-                   .load_pins = {"sink"},
-                   .rc_segments = {{.begin_x_dbu = 2000, .end_x_dbu = 3000, .resistance_ohm = 10, .capacitance_pf = .01}}}};
-    graph.arcs
-        = {{.inst_name = "up", .cell_master = master, .input_port = "A", .output_port = "Y", .input_pin = "up/A", .output_pin = "up/Y", .positive_unate = true},
-           {.inst_name = "buf",
-            .cell_master = "GOODBUF",
-            .input_port = "A",
-            .output_port = "Y",
-            .input_pin = "buf/A",
-            .output_pin = "buf/Y",
-            .positive_unate = true}};
-    return graph;
-  };
-  // Output targets cut a cell arc; input targets cut a net edge while retaining
-  // the target input's own buffer propagation. Both are declared primary clocks.
-  for (const auto* source_pin : {"buf/Y", "buf/A"}) {
-    SCOPED_TRACE(source_pin);
-    // No set_clock_latency: iCTS reads clock identity, transition, case analysis
-    // and propagation, so a source carries no declared insertion delay here.
-    const ScopedTimingInput sdc(std::string("create_clock -name ROOT -period 10 [get_ports clk]\n") + "create_clock -name SECOND -period 20 [get_pins "
-                                + source_pin + "]\n" + "set_clock_transition 0.12 [get_clocks SECOND]\n" + "set_propagated_clock [get_clocks {ROOT SECOND}]\n");
+)lib";
+  const ScopedTimingInput lib_file(ReplaceInput(_library, "  cell(GOODBUF) {", cond_cell + "\n  cell(GOODBUF) {"));
+  ASSERT_TRUE(lib_file.ready());
+  dmInst->get_config().set_lib_paths({lib_file.path()});
+  ASSERT_TRUE(dmInst->readLib({lib_file.path()}));
+  auto* pad_master = _layout.get_cell_master_list()->set_cell_master("CONDPAD");
+  pad_master->set_width(1000U);
+  pad_master->set_height(1000U);
+
+  icts::WrapperTimingGraph graph;
+  graph.status = icts::WrapperTimingGraphStatus::kComplete;
+  graph.nodes = {
+      {.pin_name = "clk", .input = true, .top_level = true},
+      {.pin_name = "up/PAD",
+       .inst_name = "up",
+       .cell_master = "CONDPAD",
+       .x_dbu = 1000,
+       .input = true,
+       .port_name = "PAD",
+       .input_cap_profile_available = true},
+      {.pin_name = "up/CS", .inst_name = "up", .cell_master = "CONDPAD", .x_dbu = 1000, .input = true, .port_name = "CS", .input_cap_profile_available = true},
+      {.pin_name = "up/C", .inst_name = "up", .cell_master = "CONDPAD", .x_dbu = 1000, .output = true, .port_name = "C", .logic_function = "PAD"},
+      {.pin_name = "sink",
+       .x_dbu = 2000,
+       .input_cap_pf = 0.01,
+       .input_cap_pf_by_timing = {{{0.01, 0.01}, {0.01, 0.01}}},
+       .output = true,
+       .top_level = true,
+       .input_cap_profile_available = true}};
+  graph.nets = {{.net_name = "clk",
+                 .driver_pin = "clk",
+                 .load_pins = {"up/PAD"},
+                 .rc_segments = {{.begin_x_dbu = 0, .end_x_dbu = 1000, .resistance_ohm = 10, .capacitance_pf = 0.01}}},
+                {.net_name = "leaf",
+                 .driver_pin = "up/C",
+                 .load_pins = {"sink"},
+                 .rc_segments = {{.begin_x_dbu = 1000, .end_x_dbu = 2000, .resistance_ohm = 10, .capacitance_pf = 0.01}}}};
+  graph.arcs = {{.inst_name = "up",
+                 .cell_master = "CONDPAD",
+                 .input_port = "PAD",
+                 .output_port = "C",
+                 .input_pin = "up/PAD",
+                 .output_pin = "up/C",
+                 .positive_unate = true}};
+
+  for (const bool constrained : {true, false}) {
+    SCOPED_TRACE(constrained);
+    const std::string sdc_text = std::string("create_clock -name ROOT -period 10 [get_ports clk]\nset_propagated_clock [get_clocks ROOT]\n")
+                                 + (constrained ? "set_case_analysis 1 [get_pins up/CS]\n" : "");
+    const ScopedTimingInput sdc(sdc_text);
     ASSERT_TRUE(sdc.ready());
-    const auto constraints = NativeConstraintFacts(sdc.path());
+    const auto constraints = NativeConstraintFacts(sdc.path(), {"up/PAD", "up/CS", "up/C"});
     ASSERT_TRUE(constraints.ok());
-    ASSERT_EQ(constraints.clocks.size(), 2U);
-    const auto primary_clock = std::ranges::find(constraints.clocks, std::string{"SECOND"}, &icts::SdcClockDecl::clock_name);
-    ASSERT_NE(primary_clock, constraints.clocks.end());
-    ASSERT_EQ(primary_clock->waveform_ns.size(), 2U);
     icts::FastSTA authority;
     authority.bindEnvironment(
-        {.wrapper = &_wrapper, .dbu_per_um = 1000, .routing_layer = 1, .root_input_slew_ns = .03, .worker_count = icts::Wrapper::queryParallelWorkerCount()});
-    const auto graph = make_graph("GOODBUF");
-    const auto cold_graph = make_graph("SLOWBUF");
-    const auto original = authority.buildContext({.timing_graph = &graph, .constraints = &constraints, .require_power = true});
-    if (!original.context_id.has_value()) {
-      FAIL() << original.failure_reason;
+        {.wrapper = &_wrapper, .dbu_per_um = 1000, .routing_layer = 1, .root_input_slew_ns = 0.03, .worker_count = icts::Wrapper::queryParallelWorkerCount()});
+    const auto built = authority.buildContext({.timing_graph = &graph, .constraints = &constraints, .require_power = false});
+    if (!built.context_id.has_value()) {
+      FAIL() << built.failure_reason;
     }
-    const auto cold = authority.buildContext({.timing_graph = &cold_graph, .constraints = &constraints, .require_power = true});
-    if (!cold.context_id.has_value()) {
-      FAIL() << cold.failure_reason;
+    icts::FastStaLibertyCell resolved;
+    ASSERT_TRUE(authority.resolveClockArcCell(*built.context_id, "up", "CONDPAD", "PAD", "C", resolved));
+    EXPECT_FALSE(resolved.timing_arc.conditional);
+    if (constrained) {
+      ASSERT_EQ(resolved.timing_arcs.size(), 1U);
+      EXPECT_EQ(resolved.timing_arc.when, "CS");
+      EXPECT_DOUBLE_EQ(resolved.timing_arc.delay_tables.front().values.front(), 0.3);
+    } else {
+      EXPECT_EQ(resolved.timing_arcs.size(), 2U);
+      EXPECT_TRUE(std::ranges::none_of(resolved.timing_arcs, [](const auto& arc) -> bool { return arc.conditional; }));
     }
-    const auto before = authority.collectTimingPointFacts(*original.context_id);
-    std::size_t source_states = 0U;
-    for (const auto& point : before) {
-      if (point.pin_name == source_pin) {
-        ++source_states;
-        EXPECT_EQ(point.launch_pin_name, source_pin);
-        const auto event_index = point.transition == icts::FastStaTransition::kRise ? 0U : 1U;
-        EXPECT_DOUBLE_EQ(point.arrival_ns, primary_clock->waveform_ns.at(event_index));
-        EXPECT_DOUBLE_EQ(point.slew_ns, .12);
+  }
+}
+
+TEST_F(FastSTAInputFactsTestInterface, ResolveClockArcCellKeepsOneEdgeClockGateArcWhenBothEdgesSurvive)
+{
+  const std::string icg_cell = R"lib(
+  cell(CONDICG) {
+    area : 2;
+    cell_leakage_power : 0;
+    clock_gating_integrated_cell : "latch_posedge_precontrol";
+    latch(M, MN) {
+      data_in : "E | TE";
+      enable : "!CK";
+    }
+    pin(CK) { direction : input; clock : true; capacitance : 0.01; }
+    pin(E) { direction : input; capacitance : 0.01; clock_gate_enable_pin : true; }
+    pin(TE) { direction : input; capacitance : 0.01; clock_gate_test_pin : true; }
+    pin(Q) {
+      direction : output;
+      function : "CK & M";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "CK";
+        when : "E&!TE";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.1, 0.1", "0.1, 0.1"); }
+        cell_fall(delay) { values("0.2, 0.2", "0.2, 0.2"); }
+        rise_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        fall_transition(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+      timing() {
+        related_pin : "CK";
+        when : "!E&!TE";
+        timing_sense : positive_unate;
+        timing_type : combinational_fall;
+        cell_fall(delay) { values("0.3, 0.3", "0.3, 0.3"); }
+        fall_transition(delay) { values("0.09, 0.09", "0.09, 0.09"); }
+      }
+      internal_power() {
+        related_pin : "CK";
+        rise_power(power) { values("0, 0", "0, 0"); }
+        fall_power(power) { values("0, 0", "0, 0"); }
       }
     }
-    EXPECT_EQ(source_states, 4U);
-    const auto compare_points = [](const auto& expected, const auto& actual) -> void {
-      ASSERT_EQ(expected.size(), actual.size());
-      for (const auto& point : expected) {
-        const auto found = std::ranges::find_if(actual, [&](const auto& other) -> bool {
-          return point.pin_name == other.pin_name && point.transition == other.transition && point.analysis == other.analysis;
-        });
-        ASSERT_NE(found, actual.end()) << point.pin_name;
-        EXPECT_EQ(point.launch_pin_name, found->launch_pin_name);
-        EXPECT_DOUBLE_EQ(point.arrival_ns, found->arrival_ns) << point.pin_name;
-        EXPECT_DOUBLE_EQ(point.slew_ns, found->slew_ns) << point.pin_name;
-      }
-    };
-    const auto pending = authority.beginContextTransaction(*original.context_id);
-    if (!pending.context_id.has_value()) {
-      FAIL() << pending.failure_reason;
+  }
+)lib";
+  const ScopedTimingInput lib_file(ReplaceInput(_library, "  cell(GOODBUF) {", icg_cell + "\n  cell(GOODBUF) {"));
+  ASSERT_TRUE(lib_file.ready());
+  dmInst->get_config().set_lib_paths({lib_file.path()});
+  ASSERT_TRUE(dmInst->readLib({lib_file.path()}));
+  auto* icg_master = _layout.get_cell_master_list()->set_cell_master("CONDICG");
+  icg_master->set_width(1000U);
+  icg_master->set_height(1000U);
+
+  icts::WrapperTimingGraph graph;
+  graph.status = icts::WrapperTimingGraphStatus::kComplete;
+  graph.nodes = {
+      {.pin_name = "clk", .input = true, .top_level = true},
+      {.pin_name = "up/CK", .inst_name = "up", .cell_master = "CONDICG", .x_dbu = 1000, .input = true, .port_name = "CK", .input_cap_profile_available = true},
+      {.pin_name = "up/E", .inst_name = "up", .cell_master = "CONDICG", .x_dbu = 1000, .input = true, .port_name = "E", .input_cap_profile_available = true},
+      {.pin_name = "up/TE", .inst_name = "up", .cell_master = "CONDICG", .x_dbu = 1000, .input = true, .port_name = "TE", .input_cap_profile_available = true},
+      {.pin_name = "up/Q", .inst_name = "up", .cell_master = "CONDICG", .x_dbu = 1000, .output = true, .port_name = "Q", .logic_function = "CK & M"},
+      {.pin_name = "sink",
+       .x_dbu = 2000,
+       .input_cap_pf = 0.01,
+       .input_cap_pf_by_timing = {{{0.01, 0.01}, {0.01, 0.01}}},
+       .output = true,
+       .top_level = true,
+       .input_cap_profile_available = true}};
+  graph.nets = {{.net_name = "clk",
+                 .driver_pin = "clk",
+                 .load_pins = {"up/CK"},
+                 .rc_segments = {{.begin_x_dbu = 0, .end_x_dbu = 1000, .resistance_ohm = 10, .capacitance_pf = 0.01}}},
+                {.net_name = "leaf",
+                 .driver_pin = "up/Q",
+                 .load_pins = {"sink"},
+                 .rc_segments = {{.begin_x_dbu = 1000, .end_x_dbu = 2000, .resistance_ohm = 10, .capacitance_pf = 0.01}}}};
+  graph.arcs = {{.inst_name = "up",
+                 .cell_master = "CONDICG",
+                 .input_port = "CK",
+                 .output_port = "Q",
+                 .input_pin = "up/CK",
+                 .output_pin = "up/Q",
+                 .positive_unate = true,
+                 .clock_gate_boundary = true}};
+
+  for (const bool enable_disabled : {false, true}) {
+    SCOPED_TRACE(enable_disabled);
+    const std::string sdc_text
+        = std::string("create_clock -name ROOT -period 10 [get_ports clk]\nset_propagated_clock [get_clocks ROOT]\nset_case_analysis 0 [get_pins up/TE]\n")
+          + (enable_disabled ? "set_case_analysis 0 [get_pins up/E]\n" : "");
+    const ScopedTimingInput sdc(sdc_text);
+    ASSERT_TRUE(sdc.ready());
+    const auto constraints = NativeConstraintFacts(sdc.path(), {"up/CK", "up/E", "up/TE", "up/Q"});
+    ASSERT_TRUE(constraints.ok());
+    icts::FastSTA authority;
+    authority.bindEnvironment(
+        {.wrapper = &_wrapper, .dbu_per_um = 1000, .routing_layer = 1, .root_input_slew_ns = 0.03, .worker_count = icts::Wrapper::queryParallelWorkerCount()});
+    const auto built = authority.buildContext({.timing_graph = &graph, .constraints = &constraints, .require_power = false});
+    ASSERT_TRUE(built.context_id.has_value()) << built.failure_reason;
+    icts::FastStaLibertyCell resolved;
+    const bool ok = authority.resolveClockArcCell(*built.context_id, "up", "CONDICG", "CK", "Q", resolved);
+    if (enable_disabled) {
+      EXPECT_FALSE(ok);
+    } else {
+      ASSERT_TRUE(ok);
+      ASSERT_EQ(resolved.timing_arcs.size(), 2U);
+      EXPECT_FALSE(resolved.timing_arc.fall_only);
+      EXPECT_FALSE(resolved.timing_arc.rise_only);
+      EXPECT_TRUE(std::ranges::none_of(resolved.timing_arcs, [](const auto& arc) -> bool { return arc.conditional; }));
     }
-    ASSERT_TRUE(authority.changeInstanceMasters(*pending.context_id, {{.inst_name = "up", .cell_master = "SLOWBUF"}}));
-    const auto updated = authority.collectTimingPointFacts(*pending.context_id);
-    compare_points(authority.collectTimingPointFacts(*cold.context_id), updated);
-    for (const auto& point : before) {
-      if (point.pin_name != source_pin && point.pin_name != "sink") {
-        continue;
-      }
-      const auto found = std::ranges::find_if(updated, [&](const auto& other) -> bool {
-        return point.pin_name == other.pin_name && point.transition == other.transition && point.analysis == other.analysis;
-      });
-      ASSERT_NE(found, updated.end());
-      EXPECT_DOUBLE_EQ(point.arrival_ns, found->arrival_ns);
-      EXPECT_DOUBLE_EQ(point.slew_ns, found->slew_ns);
-      EXPECT_EQ(found->launch_pin_name, source_pin);
-    }
-    EXPECT_GT(*authority.queryClockNodeArrival(*pending.context_id, 2U), *authority.queryClockNodeArrival(*original.context_id, 2U));
-    compare_points(before, authority.collectTimingPointFacts(*original.context_id));
-    ASSERT_TRUE(authority.discardContextTransaction(*pending.context_id));
-    compare_points(before, authority.collectTimingPointFacts(*original.context_id));
   }
 }
 

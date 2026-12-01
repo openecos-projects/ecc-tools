@@ -1,7 +1,7 @@
 add_library(
   icts_source_data_manager_adapter_sdc
-  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/IstaConstraintReader.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/SDCGeneratedClockResolver.cc
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/reader/IstaConstraintReader.cc
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/generated_clock/SDCGeneratedClockResolver.cc
   ${ICTS_DATA_MANAGER_ADAPTER_SDC}/clock_trace/ClockTraceResolver.cc
   ${ICTS_DATA_MANAGER_ADAPTER_SDC}/clock_trace/ClockTracePins.cc
   ${ICTS_DATA_MANAGER_ADAPTER_SDC}/clock_trace/ClockTraceOwnership.cc
@@ -15,10 +15,13 @@ target_include_directories(
   # configuration, not the Liberty parser's own Config.hh.
   ${ICTS_DATA_MANAGER}/config
   ${ICTS_DATA_MANAGER_ADAPTER_SDC}
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/clock_trace
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/reader
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/generated_clock
   ${ICTS_DATA_MANAGER_ADAPTER}
   ${ICTS_DATA_MANAGER}
   PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_SDC}/clock_trace
+  ${ICTS_DATA_MANAGER_ADAPTER}/fast_sta/liberty
   ${ICTS_TOOLKIT}
   ${HOME_DATABASE}/data/design
   ${HOME_DATABASE}/data/design/db_design
@@ -31,10 +34,11 @@ target_include_directories(
 target_link_libraries(
   icts_source_data_manager_adapter_sdc
   PUBLIC
-  icts_source_data_manager_timing
+  icts_source_data_manager_constraints
   PRIVATE
   idm
   icts_source_data_manager_config
+  icts_source_data_manager_adapter_fast_sta_liberty_model
   icts_source_toolkit_logger
   liberty
   ista_interface

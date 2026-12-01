@@ -42,7 +42,6 @@ class Design;
 class Inst;
 class Net;
 class Pin;
-class Wrapper;
 enum class SinkDomainKind;
 
 struct ClockSinkPartitionOutput
@@ -69,50 +68,6 @@ struct NetConnectionInput
   std::vector<Pin*> loads;
 };
 
-struct SourceToRootNetReuseInput
-{
-  Clock* clock = nullptr;
-  Pin* clock_source = nullptr;
-  std::vector<Pin*> root_buffer_inputs;
-};
-
-struct SinkDomainRootBufferInput
-{
-  Design* design = nullptr;
-  Clock* clock = nullptr;
-  std::string domain_prefix;
-  std::vector<Pin*> sinks;
-  std::string cell_master;
-  std::string input_pin_name;
-  std::string output_pin_name;
-};
-
-struct SinkDomainRootBufferOutput
-{
-  Inst* root_buffer = nullptr;
-  Pin* root_input = nullptr;
-  Pin* root_output = nullptr;
-};
-
-struct SinkDomainRootBufferSelectionInput
-{
-  Design* design = nullptr;
-  Clock* clock = nullptr;
-  Wrapper* wrapper = nullptr;
-  std::string domain_prefix;
-  std::vector<std::string> buffer_types;
-  std::vector<Pin*> sinks;
-};
-
-struct SinkDomainDownstreamNetInput
-{
-  Design* design = nullptr;
-  Clock* clock = nullptr;
-  std::string domain_prefix;
-  Pin* root_output = nullptr;
-  std::vector<Pin*> sinks;
-};
-
 struct InsertedObjectCommitInput
 {
   Design* design = nullptr;
@@ -131,12 +86,8 @@ class ClockTreeRealization
   static auto partitionClockSinks(const std::vector<Pin*>& sinks) -> ClockSinkPartitionOutput;
   static auto deriveSynthesisFrontier(const Clock& clock, unsigned max_fanout) -> ClockSynthesisFrontier;
   static auto makeSinkDomainPrefix(const Clock& clock, std::size_t clock_index, SinkDomainKind sink_domain) -> std::string;
-  static auto addRootBufferForSinkDomain(const SinkDomainRootBufferSelectionInput& input) -> SinkDomainRootBufferOutput;
-  static auto addRootBufferForSinkDomain(const SinkDomainRootBufferInput& input) -> SinkDomainRootBufferOutput;
   static auto reconnectNet(const NetConnectionInput& input) -> void;
-  static auto connectSinkDomainDownstreamNet(const SinkDomainDownstreamNetInput& input) -> Net*;
-  static auto restoreClockSourceNetToSynthesisFrontier(Clock& clock) -> ClockSynthesisFrontier;
-  static auto reuseClockSourceNetAsSourceToRootBuffers(const SourceToRootNetReuseInput& input) -> Net*;
+  static auto restoreSynthesizedSubtreesToParentNets(Clock& clock) -> void;
   static auto commitInsertedObjects(const InsertedObjectCommitInput& input) -> bool;
 };
 

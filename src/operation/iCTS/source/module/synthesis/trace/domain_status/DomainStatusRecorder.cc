@@ -28,7 +28,7 @@
 
 #include "ClockLayout.hh"
 #include "design/Clock.hh"
-#include "stage/StageSummary.hh"
+#include "summary/StageSummary.hh"
 
 namespace icts {
 namespace {
@@ -74,19 +74,6 @@ auto DomainStatusRecorder::appendNoDomain(const Clock& clock, DomainStatus statu
                                           const std::string& detail) -> void
 {
   append(clock, status, SinkDomainKind::kUnknown, valid_sinks, sink_domain_sinks, detail);
-}
-
-auto DomainStatusRecorder::appendNullClock(DomainStatus status, const std::string& detail) -> void
-{
-  _records->push_back(SynthesisTraceStatusRecord{
-      .clock_name = {},
-      .clock_net_name = {},
-      .status = ToString(status),
-      .sink_domain = "none",
-      .valid_sink_count = 0U,
-      .sink_domain_sink_count = 0U,
-      .detail = detail,
-  });
 }
 
 }  // namespace icts

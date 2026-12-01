@@ -34,7 +34,7 @@
 #include "Monitor.hh"
 #include "QOR.hh"
 #include "data_manager/DataManager.hh"
-#include "evaluation/qor/QOREvaluation.hh"
+#include "evaluation/metrics/QOREvaluation.hh"
 
 namespace icts {
 
@@ -89,19 +89,9 @@ auto Evaluation::run() -> EvaluationBuild
   return build;
 }
 
-auto Evaluation::outputSummary(const EvaluationState& state) -> QorSummary
-{
-  return QorEvaluation::outputSummary(state);
-}
-
 auto Evaluation::isEvaluationReady(const EvaluationState& state) -> bool
 {
   return QorEvaluation::isEvaluationReady(state);
-}
-
-auto Evaluation::reset(EvaluationState& state) -> void
-{
-  QorEvaluation::reset(state);
 }
 
 }  // namespace icts

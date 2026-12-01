@@ -32,6 +32,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -43,7 +44,6 @@
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "io/Wrapper.hh"
 #include "spatial/Point.hh"
 
 namespace icts {
@@ -90,202 +90,6 @@ auto makeSinkDomainName(SinkDomainKind sink_domain) -> std::string
       return "unknown";
   }
   return "unknown";
-}
-
-auto resolveBufferDriveCap(Wrapper& wrapper, const std::string& cell_master) -> std::optional<double>
-{
-  auto drive_cap_pf = wrapper.queryCellOutPinCapLimit(cell_master);
-  if (!drive_cap_pf.has_value()) {
-    drive_cap_pf = wrapper.queryCellOutPinCapTableAxisMax(cell_master);
-  }
-  return drive_cap_pf;
-}
-
-auto resolveBufferPortsAndDrive(Wrapper& wrapper, const std::string& cell_master, bool require_output_drive, std::string& input_pin_name,
-                                std::string& output_pin_name, double& output_drive_cap_pf) -> bool
-{
-  input_pin_name.clear();
-  output_pin_name.clear();
-  output_drive_cap_pf = 0.0;
-  if (cell_master.empty()) {
-    return false;
-  }
-
-  const auto ports = wrapper.queryBufferPorts(cell_master);
-  if (!ports.has_value()) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: skip buffer master \"", cell_master, "\" because buffer ports are unresolved.");
-    return false;
-  }
-
-  if (require_output_drive) {
-    const auto drive_cap_pf = resolveBufferDriveCap(wrapper, cell_master);
-    if (!drive_cap_pf.has_value()) {
-      CTSLOG.warn(Loc::current(), "ClockTreeRealization: skip buffer master \"", cell_master, "\" because output drive cap is unresolved.");
-      return false;
-    }
-    output_drive_cap_pf = *drive_cap_pf;
-  }
-
-  input_pin_name = ports->input;
-  output_pin_name = ports->output;
-  return true;
-}
-
-auto resolveMinimumDriveRootBuffer(Wrapper& wrapper, const std::vector<std::string>& buffer_types, std::string& cell_master, std::string& input_pin_name,
-                                   std::string& output_pin_name) -> bool
-{
-  cell_master.clear();
-  input_pin_name.clear();
-  output_pin_name.clear();
-
-  if (buffer_types.empty()) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: no configured buffer types are available for root-buffer insertion.");
-    return false;
-  }
-
-  std::string best_cell_master;
-  std::string best_input_pin;
-  std::string best_output_pin;
-  double best_drive_cap_pf = std::numeric_limits<double>::infinity();
-  for (const auto& candidate_cell_master : buffer_types) {
-    std::string candidate_input_pin;
-    std::string candidate_output_pin;
-    double candidate_drive_cap_pf = 0.0;
-    if (!resolveBufferPortsAndDrive(wrapper, candidate_cell_master, true, candidate_input_pin, candidate_output_pin, candidate_drive_cap_pf)) {
-      continue;
-    }
-
-    if (best_cell_master.empty() || candidate_drive_cap_pf < best_drive_cap_pf
-        || (candidate_drive_cap_pf == best_drive_cap_pf && candidate_cell_master < best_cell_master)) {
-      best_cell_master = candidate_cell_master;
-      best_input_pin = std::move(candidate_input_pin);
-      best_output_pin = std::move(candidate_output_pin);
-      best_drive_cap_pf = candidate_drive_cap_pf;
-    }
-  }
-
-  if (best_cell_master.empty()) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: failed to resolve a minimum-drive root buffer from configured buffer types.");
-    return false;
-  }
-
-  cell_master = std::move(best_cell_master);
-  input_pin_name = std::move(best_input_pin);
-  output_pin_name = std::move(best_output_pin);
-  return true;
-}
-
-auto resolveSinkDomainLocation(Pin* clock_source, const std::vector<Pin*>& sinks) -> Point<int>
-{
-  long long sum_x = 0;
-  long long sum_y = 0;
-  std::size_t count = 0U;
-  for (const auto* sink : sinks) {
-    if (sink == nullptr) {
-      continue;
-    }
-    const auto location = sink->get_location();
-    if (location.get_x() < 0 || location.get_y() < 0) {
-      continue;
-    }
-    sum_x += location.get_x();
-    sum_y += location.get_y();
-    ++count;
-  }
-
-  if (count > 0U) {
-    return Point<int>(static_cast<int>(sum_x / static_cast<long long>(count)), static_cast<int>(sum_y / static_cast<long long>(count)));
-  }
-  if (clock_source != nullptr) {
-    return clock_source->get_location();
-  }
-  return Point<int>(0, 0);
-}
-
-auto createInsertedBuffer(Design& design, Clock& clock, const std::string& inst_name, const std::string& cell_master, const std::string& input_pin_name,
-                          const std::string& output_pin_name, const Point<int>& location, Inst*& buffer, Pin*& input_pin, Pin*& output_pin) -> bool
-{
-  buffer = nullptr;
-  input_pin = nullptr;
-  output_pin = nullptr;
-  if (inst_name.empty() || cell_master.empty() || input_pin_name.empty() || output_pin_name.empty()) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: reject root-buffer insertion because the inst, master, or pin name is empty.");
-    return false;
-  }
-  if (input_pin_name == output_pin_name) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: reject root-buffer insertion for \"", inst_name,
-                "\" because input and output pin names both resolve to \"", input_pin_name, "\".");
-    return false;
-  }
-  if (design.findInst(inst_name) != nullptr) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: reject root-buffer insertion because inst \"", inst_name, "\" already exists.");
-    return false;
-  }
-
-  auto buffer_owner = std::make_unique<Inst>(inst_name, cell_master, InstType::kBuffer, location);
-  auto* buffer_ptr = buffer_owner.get();
-  auto input_pin_owner = std::make_unique<Pin>(input_pin_name, PinType::kIn, location, buffer_ptr, nullptr, false);
-  auto* input_pin_ptr = input_pin_owner.get();
-  auto output_pin_owner = std::make_unique<Pin>(output_pin_name, PinType::kOut, location, buffer_ptr, nullptr, false);
-  auto* output_pin_ptr = output_pin_owner.get();
-  buffer_ptr->add_pin(input_pin_ptr);
-  buffer_ptr->add_pin(output_pin_ptr);
-
-  std::vector<std::unique_ptr<Inst>> inserted_insts;
-  inserted_insts.push_back(std::move(buffer_owner));
-  std::vector<std::unique_ptr<Pin>> inserted_pins;
-  inserted_pins.push_back(std::move(input_pin_owner));
-  inserted_pins.push_back(std::move(output_pin_owner));
-  std::vector<std::unique_ptr<Net>> inserted_nets;
-  std::vector<ClockPropagationArc> propagation_arcs;
-  propagation_arcs.push_back(ClockPropagationArc{
-      .inst = buffer_ptr,
-      .input_pin = input_pin_ptr,
-      .output_pin = output_pin_ptr,
-      .kind = ClockPropagationKind::kBuffer,
-      .origin = ClockPropagationOrigin::kSynthesized,
-      .path_buffer_weight = 1,
-  });
-  if (!ClockTreeRealization::commitInsertedObjects(InsertedObjectCommitInput{
-          .design = &design,
-          .clock = &clock,
-          .inserted_insts = &inserted_insts,
-          .inserted_pins = &inserted_pins,
-          .inserted_nets = &inserted_nets,
-          .propagation_arcs = &propagation_arcs,
-      })) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: failed to commit root-buffer propagation for \"", inst_name, "\".");
-    return false;
-  }
-  buffer = buffer_ptr;
-  input_pin = input_pin_ptr;
-  output_pin = output_pin_ptr;
-  return true;
-}
-
-auto createInsertedNet(Design& design, Clock& clock, const std::string& net_name, Pin* driver, const std::vector<Pin*>& loads) -> Net*
-{
-  if (net_name.empty()) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: reject inserted net creation because the net name is empty.");
-    return nullptr;
-  }
-  if (design.findNet(net_name) != nullptr) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: reject inserted net creation because net \"", net_name, "\" already exists.");
-    return nullptr;
-  }
-
-  auto* net_ptr = design.makeNet(net_name);
-  if (net_ptr == nullptr) {
-    CTSLOG.warn(Loc::current(), "ClockTreeRealization: failed to create inserted net \"", net_name, "\".");
-    return nullptr;
-  }
-  ClockTreeRealization::reconnectNet(NetConnectionInput{
-      .net = net_ptr,
-      .driver = driver,
-      .loads = loads,
-  });
-  clock.add_net(net_ptr);
-  return net_ptr;
 }
 
 }  // namespace
@@ -348,8 +152,8 @@ auto ClockTreeRealization::deriveSynthesisFrontier(const Clock& clock, unsigned 
     // limit cannot serve as the sinks' cover: the structure under it must be synthesized.
     // A boundary stage (pad/mux/gate) is left alone here -- its own downstream region
     // continues the distribution from its output.
-    const bool tree_stage_over_limit
-        = max_fanout != 0U && load_driver != nullptr && traced_tree_outputs.contains(load_driver) && load_net->get_loads().size() > max_fanout;
+    const bool tree_stage_over_limit = max_fanout != 0U && load_driver != nullptr && traced_tree_outputs.contains(load_driver)
+                                       && load_net->get_loads().size() + load_net->get_ignore_loads().size() > max_fanout;
     if (!is_driven_by_traced_output(terminal_load) || tree_stage_over_limit) {
       frontier.uncovered_terminal_loads.push_back(terminal_load);
     }
@@ -370,53 +174,6 @@ auto ClockTreeRealization::deriveSynthesisFrontier(const Clock& clock, unsigned 
 auto ClockTreeRealization::makeSinkDomainPrefix(const Clock& clock, std::size_t clock_index, SinkDomainKind sink_domain) -> std::string
 {
   return makeClockPrefix(clock, clock_index) + "_" + makeSinkDomainName(sink_domain);
-}
-
-auto ClockTreeRealization::addRootBufferForSinkDomain(const SinkDomainRootBufferSelectionInput& input) -> SinkDomainRootBufferOutput
-{
-  if (input.design == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: root-buffer insertion design is null.");
-  }
-  if (input.clock == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: root-buffer insertion clock is null.");
-  }
-  if (input.wrapper == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: root-buffer insertion Wrapper is null.");
-  }
-
-  std::string cell_master;
-  std::string input_pin_name;
-  std::string output_pin_name;
-  if (!resolveMinimumDriveRootBuffer(*input.wrapper, input.buffer_types, cell_master, input_pin_name, output_pin_name)) {
-    return SinkDomainRootBufferOutput{};
-  }
-  return addRootBufferForSinkDomain(SinkDomainRootBufferInput{
-      .design = input.design,
-      .clock = input.clock,
-      .domain_prefix = input.domain_prefix,
-      .sinks = input.sinks,
-      .cell_master = cell_master,
-      .input_pin_name = input_pin_name,
-      .output_pin_name = output_pin_name,
-  });
-}
-
-auto ClockTreeRealization::addRootBufferForSinkDomain(const SinkDomainRootBufferInput& input) -> SinkDomainRootBufferOutput
-{
-  if (input.design == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: root-buffer insertion design is null.");
-  }
-  if (input.clock == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: root-buffer insertion clock is null.");
-  }
-
-  SinkDomainRootBufferOutput output;
-  if (!createInsertedBuffer(*input.design, *input.clock, input.domain_prefix + "_root_buf", input.cell_master, input.input_pin_name, input.output_pin_name,
-                            resolveSinkDomainLocation(input.clock->get_clock_source(), input.sinks), output.root_buffer, output.root_input,
-                            output.root_output)) {
-    return SinkDomainRootBufferOutput{};
-  }
-  return output;
 }
 
 auto ClockTreeRealization::reconnectNet(const NetConnectionInput& input) -> void
@@ -455,56 +212,75 @@ auto ClockTreeRealization::reconnectNet(const NetConnectionInput& input) -> void
   }
 }
 
-auto ClockTreeRealization::connectSinkDomainDownstreamNet(const SinkDomainDownstreamNetInput& input) -> Net*
+auto ClockTreeRealization::restoreSynthesizedSubtreesToParentNets(Clock& clock) -> void
 {
-  if (input.design == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: downstream-net connection design is null.");
+  std::unordered_map<const Pin*, Pin*> synthesized_output_by_input;
+  std::unordered_set<const Pin*> synthesized_outputs;
+  for (const auto& arc : clock.get_propagation_arcs()) {
+    if (arc.origin != ClockPropagationOrigin::kSynthesized || arc.input_pin == nullptr || arc.output_pin == nullptr) {
+      continue;
+    }
+    synthesized_output_by_input.emplace(arc.input_pin, arc.output_pin);
+    synthesized_outputs.insert(arc.output_pin);
   }
-  if (input.clock == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: downstream-net connection clock is null.");
+  if (synthesized_output_by_input.empty()) {
+    return;
   }
-  return createInsertedNet(*input.design, *input.clock, input.domain_prefix + "_downstream_net", input.root_output, input.sinks);
-}
 
-auto ClockTreeRealization::restoreClockSourceNetToSynthesisFrontier(Clock& clock) -> ClockSynthesisFrontier
-{
-  auto frontier = deriveSynthesisFrontier(clock, 0U);
-  auto* clock_source = clock.get_clock_source();
+  std::vector<Net*> candidate_nets = clock.get_nets();
   auto* clock_source_net = clock.get_clock_source_net();
-  if (clock_source_net == nullptr && clock_source != nullptr) {
-    clock_source_net = clock_source->get_net();
-    clock.set_clock_source_net(clock_source_net);
+  if (clock_source_net == nullptr && clock.get_clock_source() != nullptr) {
+    clock_source_net = clock.get_clock_source()->get_net();
   }
-  if (clock_source_net != nullptr) {
+  if (clock_source_net != nullptr && std::ranges::find(candidate_nets, clock_source_net) == candidate_nets.end()) {
+    candidate_nets.push_back(clock_source_net);
+  }
+
+  for (auto* net : candidate_nets) {
+    if (net == nullptr || synthesized_outputs.contains(net->get_driver())) {
+      continue;
+    }
+    const bool has_synthesized_child = std::ranges::any_of(
+        net->get_loads(), [&synthesized_output_by_input](const Pin* load) -> bool { return load != nullptr && synthesized_output_by_input.contains(load); });
+    if (!has_synthesized_child) {
+      continue;
+    }
+
+    std::vector<Pin*> restored_loads;
+    std::unordered_set<const Pin*> seen_loads;
+    std::unordered_set<const Pin*> visited_inputs;
+    const auto collect_subtree_loads = [&](auto& self, Pin* pin) -> void {
+      if (pin == nullptr) {
+        return;
+      }
+      const auto arc = synthesized_output_by_input.find(pin);
+      if (arc == synthesized_output_by_input.end()) {
+        if (seen_loads.insert(pin).second) {
+          restored_loads.push_back(pin);
+        }
+        return;
+      }
+      if (!visited_inputs.insert(pin).second) {
+        return;
+      }
+      auto* synth_net = arc->second == nullptr ? nullptr : arc->second->get_net();
+      if (synth_net == nullptr) {
+        return;
+      }
+      for (auto* child_load : synth_net->get_loads()) {
+        self(self, child_load);
+      }
+    };
+
+    for (auto* load : net->get_loads()) {
+      collect_subtree_loads(collect_subtree_loads, load);
+    }
     reconnectNet(NetConnectionInput{
-        .net = clock_source_net,
-        .driver = clock_source,
-        .loads = frontier.pins,
+        .net = net,
+        .driver = net->get_driver(),
+        .loads = restored_loads,
     });
   }
-  return frontier;
-}
-
-auto ClockTreeRealization::reuseClockSourceNetAsSourceToRootBuffers(const SourceToRootNetReuseInput& input) -> Net*
-{
-  if (input.clock == nullptr) {
-    CTSLOG.error(Loc::current(), "ClockTreeRealization: source-to-root net reuse clock is null.");
-  }
-  auto& clock = *input.clock;
-  auto* clock_source = input.clock_source;
-  auto* clock_source_net = clock.get_clock_source_net();
-  if (clock_source_net == nullptr && clock_source != nullptr) {
-    clock_source_net = clock_source->get_net();
-    clock.set_clock_source_net(clock_source_net);
-  }
-  if (clock_source_net != nullptr) {
-    reconnectNet(NetConnectionInput{
-        .net = clock_source_net,
-        .driver = clock_source,
-        .loads = input.root_buffer_inputs,
-    });
-  }
-  return clock_source_net;
 }
 
 auto ClockTreeRealization::commitInsertedObjects(const InsertedObjectCommitInput& input) -> bool

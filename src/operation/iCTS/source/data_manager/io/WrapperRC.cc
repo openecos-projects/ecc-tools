@@ -24,9 +24,7 @@
 #include <cstddef>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "IdbLayer.h"
@@ -34,13 +32,13 @@
 #include "IdbUnits.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "WrapperLayerCap.hh"
 #include "config/Config.hh"
-#include "routing/ClockRouteSegmentRC.hh"
+#include "wire/ClockRouteSegmentRC.hh"
+#include "wire/ClockWireGeometry.hh"
 
 namespace icts {
 namespace {
-
-constexpr double kOppositeSwitchingCouplingFactor = 2.0;
 
 auto requireLayout(idb::IdbLayout* layout, const char* metric) -> idb::IdbLayout*
 {
@@ -100,19 +98,6 @@ auto queryRoutingLayer(idb::IdbLayout* layout, int routing_layer, const char* me
   return layer;
 }
 
-auto findRoutingLayer(idb::IdbLayout* layout, int routing_layer) -> idb::IdbLayerRouting*
-{
-  if (layout == nullptr || layout->get_units() == nullptr || layout->get_layers() == nullptr || routing_layer <= 0) {
-    return nullptr;
-  }
-  auto& routing_layers = layout->get_layers()->get_routing_layers();
-  const auto layer_index = static_cast<std::size_t>(routing_layer - 1);
-  if (layer_index >= routing_layers.size()) {
-    return nullptr;
-  }
-  return dynamic_cast<idb::IdbLayerRouting*>(routing_layers.at(layer_index));
-}
-
 auto queryWidthUm(idb::IdbLayout* layout, idb::IdbLayerRouting* layer, std::optional<double> wire_width_um) -> std::optional<double>
 {
   if (wire_width_um.has_value()) {
@@ -137,41 +122,58 @@ auto resolveWidthUm(idb::IdbLayout* layout, idb::IdbLayerRouting* layer, std::op
   return *width_um;
 }
 
-// iDB keeps the LEF "attribute not specified" sentinel (-1) for routing layers
-// whose LEF omits CAPACITANCE/EDGECAPACITANCE. Treat that sentinel as "not
-// modelled" (0) instead of feeding a negative capacitance into the RC model.
-auto definedOrZero(double value, idb::IdbLayerRouting* layer, const char* attribute) -> double
+auto resolveLefLayerCapacitanceOrZero(double value, idb::IdbLayerRouting* layer, const char* attribute, Wrapper::LefCapacitanceWarningLog& warning_log)
+    -> std::optional<double>
 {
-  if (std::isfinite(value) && value >= 0.0) {
-    return value;
+  const auto resolved = wrapper_io::LefLayerCapacitanceOrZero(value);
+  if (!resolved.has_value()) {
+    return std::nullopt;
   }
-  static std::mutex mutex;
-  static std::set<std::string> reported;
-  const std::string name = layer != nullptr ? layer->get_name() : std::string{"<unknown>"};
-  {
-    const std::scoped_lock lock(mutex);
-    if (!reported.insert(name + "/" + attribute).second) {
-      return 0.0;
+  if (value == -1.0) {
+    const std::string name = layer != nullptr ? layer->get_name() : std::string{"<unknown>"};
+    bool should_warn = false;
+    {
+      std::scoped_lock lock(warning_log.mutex);
+      should_warn = warning_log.reported.insert(name + "/" + attribute).second;
+    }
+    if (should_warn) {
+      CTSLOG.warn(Loc::current(), "Wrapper: routing layer '", name, "' has no LEF ", attribute, "; using 0 instead of the -1 sentinel.");
     }
   }
-  CTSLOG.warn(Loc::current(), "Wrapper: routing layer '", name, "' has no LEF ", attribute, "; using 0 instead of the -1 sentinel.");
-  return 0.0;
+  return resolved;
 }
 
-auto buildWireCapacitanceProfile(idb::IdbLayerRouting* layer, double length_um, double width_um) -> Wrapper::WireCapacitanceProfile
+auto requireDefinedLayerCapacitance(double value, idb::IdbLayerRouting* layer, const char* attribute, Wrapper::LefCapacitanceWarningLog& warning_log) -> double
 {
-  const double area_cap_pf = definedOrZero(layer->get_capacitance(), layer, "CAPACITANCE") * length_um * width_um;
-  const double edge_cap_pf = definedOrZero(layer->get_edge_capacitance(), layer, "EDGECAPACITANCE") * 2.0 * (length_um + width_um);
-  const double ground_cap_pf = area_cap_pf;
-  const double coupling_cap_pf = edge_cap_pf;
+  const auto resolved = resolveLefLayerCapacitanceOrZero(value, layer, attribute, warning_log);
+  if (!resolved.has_value()) {
+    const std::string name = layer != nullptr ? layer->get_name() : std::string{"<unknown>"};
+    CTSLOG.error(Loc::current(), "Wrapper: routing layer '", name, "' has invalid LEF ", attribute, " capacitance=", value, ".");
+  }
+  return *resolved;
+}
+
+auto buildWireCapacitanceProfile(idb::IdbLayerRouting* layer, double length_um, double width_um, Wrapper::LefCapacitanceWarningLog& warning_log)
+    -> Wrapper::WireCapacitanceProfile
+{
+  const double area_cap_pf = requireDefinedLayerCapacitance(layer->get_capacitance(), layer, "CAPACITANCE", warning_log) * length_um * width_um;
+  const double edge_cap_pf
+      = requireDefinedLayerCapacitance(layer->get_edge_capacitance(), layer, "EDGECAPACITANCE", warning_log) * 2.0 * (length_um + width_um);
+  // LEF/DEF 5.8 defines EDGECAPACITANCE as scalar peripheral capacitance,
+  // not an explicit aggressor coupling. This nominal profile stays grounded
+  // and is what capacitance limits are checked against. The coupled corner
+  // (peripheral share counted twice) is applied by its consumers: FastSTA's
+  // late analysis and the affine clock segment timing model.
+  const double ground_cap_pf = area_cap_pf + edge_cap_pf;
+  const double coupling_cap_pf = 0.0;
   return Wrapper::WireCapacitanceProfile{
       .area_cap_pf = area_cap_pf,
       .edge_cap_pf = edge_cap_pf,
       .ground_cap_pf = ground_cap_pf,
       .coupling_cap_pf = coupling_cap_pf,
-      .timing_coupling_factor = kOppositeSwitchingCouplingFactor,
+      .timing_coupling_factor = 0.0,
       .total_cap_pf = ground_cap_pf + coupling_cap_pf,
-      .timing_effective_cap_pf = ground_cap_pf + kOppositeSwitchingCouplingFactor * coupling_cap_pf,
+      .timing_effective_cap_pf = ground_cap_pf,
   };
 }
 
@@ -194,55 +196,7 @@ auto requireCapacitanceProfile(const Wrapper::WireCapacitanceProfile& profile) -
   return profile;
 }
 
-auto isValidCapacitanceProfile(const Wrapper::WireCapacitanceProfile& profile) -> bool
-{
-  return std::isfinite(profile.area_cap_pf) && profile.area_cap_pf >= 0.0 && std::isfinite(profile.edge_cap_pf) && profile.edge_cap_pf >= 0.0
-         && std::isfinite(profile.ground_cap_pf) && profile.ground_cap_pf >= 0.0 && std::isfinite(profile.coupling_cap_pf) && profile.coupling_cap_pf >= 0.0
-         && std::isfinite(profile.total_cap_pf) && profile.total_cap_pf >= 0.0 && std::isfinite(profile.timing_effective_cap_pf)
-         && profile.timing_effective_cap_pf >= 0.0;
-}
-
 }  // namespace
-
-auto Wrapper::queryWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> std::optional<double>
-{
-  if (routing_layer <= 0 || !std::isfinite(length_um) || length_um < 0.0) {
-    return std::nullopt;
-  }
-  if (length_um == 0.0) {
-    return 0.0;
-  }
-  if (!is_layout_ready()) {
-    return std::nullopt;
-  }
-  auto* layer = findRoutingLayer(_idb_layout, routing_layer);
-  const auto width_um = queryWidthUm(_idb_layout, layer, wire_width_um);
-  if (layer == nullptr || !width_um.has_value()) {
-    return std::nullopt;
-  }
-  const double resistance_ohm = layer->get_resistance() * length_um / *width_um;
-  return std::isfinite(resistance_ohm) && resistance_ohm >= 0.0 ? std::optional<double>{resistance_ohm} : std::nullopt;
-}
-
-auto Wrapper::queryWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> std::optional<double>
-{
-  if (routing_layer <= 0 || !std::isfinite(length_um) || length_um < 0.0) {
-    return std::nullopt;
-  }
-  if (length_um == 0.0) {
-    return 0.0;
-  }
-  if (!is_layout_ready()) {
-    return std::nullopt;
-  }
-  auto* layer = findRoutingLayer(_idb_layout, routing_layer);
-  const auto width_um = queryWidthUm(_idb_layout, layer, wire_width_um);
-  if (layer == nullptr || !width_um.has_value()) {
-    return std::nullopt;
-  }
-  const auto profile = buildWireCapacitanceProfile(layer, length_um, *width_um);
-  return isValidCapacitanceProfile(profile) ? std::optional<double>{profile.total_cap_pf} : std::nullopt;
-}
 
 auto Wrapper::queryRequiredWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> double
 {
@@ -263,18 +217,18 @@ auto Wrapper::queryRequiredWireCapacitance(int routing_layer, double length_um, 
   }
   auto* layer = queryRoutingLayer(_idb_layout, routing_layer, "capacitance");
   const double width_um = resolveWidthUm(_idb_layout, layer, wire_width_um);
-  return requireCapacitanceProfile(buildWireCapacitanceProfile(layer, length_um, width_um)).total_cap_pf;
+  return requireCapacitanceProfile(buildWireCapacitanceProfile(layer, length_um, width_um, _lef_capacitance_warning_log)).total_cap_pf;
 }
 
 auto Wrapper::queryRequiredWireCapacitanceProfile(int routing_layer, double length_um, std::optional<double> wire_width_um) const -> WireCapacitanceProfile
 {
   requireWireRcQuery("capacitance", routing_layer, length_um);
   if (length_um == 0.0) {
-    return WireCapacitanceProfile{.timing_coupling_factor = kOppositeSwitchingCouplingFactor};
+    return {};
   }
   auto* layer = queryRoutingLayer(_idb_layout, routing_layer, "capacitance");
   const double width_um = resolveWidthUm(_idb_layout, layer, wire_width_um);
-  return requireCapacitanceProfile(buildWireCapacitanceProfile(layer, length_um, width_um));
+  return requireCapacitanceProfile(buildWireCapacitanceProfile(layer, length_um, width_um, _lef_capacitance_warning_log));
 }
 
 auto Wrapper::queryRequiredClockTimingWireCapacitanceProfile(int routing_layer, double length_um, std::optional<double> wire_width_um) const
@@ -295,7 +249,32 @@ auto Wrapper::queryConfiguredClockRouteSegmentRc(const Config& config) const -> 
       .dbu_per_um = *dbu_per_um,
       .resistance_per_um_ohm = queryRequiredWireResistance(routing_layer, 1.0, wire_width_um),
       .capacitance_per_um_pf = queryRequiredWireCapacitance(routing_layer, 1.0, wire_width_um),
+      .timing_capacitance_per_um_pf = queryRequiredClockTimingWireCapacitanceProfile(routing_layer, 1.0, wire_width_um).timing_effective_cap_pf,
   };
+}
+
+auto Wrapper::queryConfiguredClockRouteSegmentRcAffine(const Config& config, const ClockWireTechnology* technology) const -> ClockRouteSegmentRc
+{
+  auto rc = queryConfiguredClockRouteSegmentRc(config);
+  const auto routing_layer = requireRoutingLayer(config);
+  auto* layer = queryRoutingLayer(_idb_layout, routing_layer, "capacitance");
+  const double width_um = resolveWidthUm(_idb_layout, layer, resolveWireWidth(config));
+  // LEF perimeter capacitance is 2 * edge_cap * (length + width).
+  // Only its length term scales with a branch; its width term occurs once.
+  const double edge_capacitance = requireDefinedLayerCapacitance(layer->get_edge_capacitance(), layer, "EDGECAPACITANCE", _lef_capacitance_warning_log);
+  rc.capacitance_end_pf = 2.0 * edge_capacitance * width_um;
+  rc.capacitance_per_um_pf -= rc.capacitance_end_pf;
+  // The driver load is the coupled (late) corner that FastSTA balances against:
+  // the lateral (edge) share switches against an opposing neighbor and counts
+  // twice. Legality and distributed wire delay keep the grounded LEF value.
+  rc.timing_capacitance_end_pf = 2.0 * rc.capacitance_end_pf;
+  rc.timing_capacitance_per_um_pf = rc.capacitance_per_um_pf + 2.0 * edge_capacitance;
+  const auto index = static_cast<std::size_t>(routing_layer - 1);
+  if (technology != nullptr && index < technology->layers.size()) {
+    rc.coupling_layer = DescribeClockWireCoupling(*technology, index);
+    rc.metal_width_um = static_cast<double>(std::llround(ClockWireWidthDbu(*technology, index, resolveWireWidth(config)))) / technology->dbu_per_um;
+  }
+  return rc;
 }
 
 }  // namespace icts

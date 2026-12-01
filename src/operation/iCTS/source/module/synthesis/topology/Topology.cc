@@ -34,108 +34,30 @@
 #include "design/Design.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "geometry/Geometry.hh"
 #include "io/Wrapper.hh"
-#include "stage/StageSummary.hh"
-#include "synthesis/distribution/ClockDistribution.hh"
+#include "summary/StageSummary.hh"
 #include "synthesis/realization/ClockTreeRealization.hh"
-#include "synthesis/topology/SourceTrunkStage.hh"
+#include "synthesis/topology/buffer/BufferInsertion.hh"
 #include "synthesis/topology/layout/ClockLayoutBuilder.hh"
-#include "synthesis/topology/sink/SinkBranch.hh"
-#include "synthesis/topology/trunk/SourceTrunk.hh"
 #include "synthesis/trace/domain_status/DomainStatusRecorder.hh"
 
 namespace icts {
 namespace {
 
-constexpr std::size_t kMinSynthesisSinkCount = 2U;
-
 auto recordSynthesisBuild(SynthesisTraceSummary& summary, const Topology::Build& build) -> void
 {
-  summary.selected_htree_level_count = std::max(summary.selected_htree_level_count, build.summary.selected_htree_level_count);
-  if (build.summary.selected_htree_depth.has_value()) {
-    summary.selected_htree_depth = std::max(summary.selected_htree_depth, *build.summary.selected_htree_depth);
+  summary.topology_level_count = std::max(summary.topology_level_count, build.summary.topology_level_count);
+  if (build.summary.topology_depth.has_value()) {
+    summary.topology_depth = std::max(summary.topology_depth, *build.summary.topology_depth);
   }
-  summary.htree_inserted_buffer_count += build.summary.htree_inserted_buffer_count;
-  summary.htree_inserted_net_count += build.summary.htree_inserted_net_count;
-}
-
-auto recordSourceTrunkBuild(SynthesisTraceSummary& summary, const topology::SourceTrunkBuild& build) -> void
-{
-  if (build.summary.selected_depth.has_value()) {
-    summary.selected_htree_depth = std::max(summary.selected_htree_depth, *build.summary.selected_depth);
-  }
-  summary.selected_htree_level_count = std::max(summary.selected_htree_level_count, build.summary.selected_level_count);
-  summary.htree_inserted_buffer_count += build.summary.inserted_buffer_count;
-  summary.htree_inserted_net_count += build.summary.inserted_net_count;
-}
-
-auto sourceTrunkSynthesisPhase(SourceTrunkStage stage) -> ClockLayoutPhase
-{
-  switch (stage) {
-    case SourceTrunkStage::kSegment:
-      return ClockLayoutPhase::kSourceToRootSegment;
-    case SourceTrunkStage::kHTree:
-      return ClockLayoutPhase::kSourceToRootHTree;
-    case SourceTrunkStage::kUnknown:
-      return ClockLayoutPhase::kUnknown;
-  }
-  return ClockLayoutPhase::kUnknown;
-}
-
-auto makeLogContext(const Clock& clock, const std::string& sink_domain, const std::string& stage, const std::string& object_name_prefix) -> HTree::LogContext
-{
-  return HTree::LogContext{
-      .clock_name = clock.get_clock_name(),
-      .clock_net_name = clock.get_clock_net_name(),
-      .sink_domain = sink_domain,
-      .stage = stage,
-      .object_name_prefix = object_name_prefix,
-  };
+  summary.topology_inserted_buffer_count += build.summary.topology_inserted_buffer_count;
+  summary.topology_inserted_net_count += build.summary.topology_inserted_net_count;
 }
 
 auto clearClockSynthesizedMembership(Design& design, Clock& clock) -> void
 {
-  (void) ClockTreeRealization::restoreClockSourceNetToSynthesisFrontier(clock);
+  ClockTreeRealization::restoreSynthesizedSubtreesToParentNets(clock);
   design.removeClockSynthesizedObjects(clock);
-}
-
-auto collectRootInputs(const std::vector<ClockDistributionContext>& sink_domains) -> std::vector<Pin*>
-{
-  std::vector<Pin*> root_inputs;
-  root_inputs.reserve(sink_domains.size());
-  for (const auto& context : sink_domains) {
-    if (context.root_input != nullptr) {
-      root_inputs.push_back(context.root_input);
-    }
-  }
-  return root_inputs;
-}
-
-auto collectSourceTrunkLengthsUm(Wrapper& wrapper, Pin* clock_source, const std::vector<Pin*>& root_inputs) -> std::optional<std::vector<double>>
-{
-  std::vector<double> lengths_um;
-  if (clock_source == nullptr || root_inputs.empty()) {
-    return lengths_um;
-  }
-
-  const auto dbu_per_um_value = wrapper.queryDbUnit();
-  if (!dbu_per_um_value.has_value()) {
-    return std::nullopt;
-  }
-  const auto dbu_per_um = static_cast<double>(*dbu_per_um_value);
-  lengths_um.reserve(root_inputs.size());
-  for (const auto* root_input : root_inputs) {
-    if (root_input == nullptr) {
-      continue;
-    }
-    const int distance_dbu = geometry::Manhattan(clock_source->get_location(), root_input->get_location());
-    const double length_um = static_cast<double>(std::max(distance_dbu, 0)) / dbu_per_um;
-    if (length_um > 0.0) {
-      lengths_um.push_back(length_um);
-    }
-  }
-  return lengths_um;
 }
 
 class ClockTopologySynthesis
@@ -146,222 +68,114 @@ class ClockTopologySynthesis
         _design(input.design),
         _wrapper(input.wrapper),
         _fast_sta(input.fast_sta),
+        _clock_timing_context(input.clock_timing_context),
         _clock(input.clock),
         _clock_index(input.clock_index),
         _clock_layout(input.clock_layout),
         _summary(input.summary),
         _status_recorder(input.status_recorder),
-        _characterization_library(input.characterization_library),
         _valid_sinks(input.valid_sinks),
-        _sink_domains(input.sink_domains)
+        _net_sink_groups(input.net_sink_groups),
+        _timing_owner(input.timing_owner),
+        _build_shared_net(input.build_shared_net)
   {
   }
 
   auto synthesize() -> bool
   {
-    auto root_inputs = collectRootInputs(*_sink_domains);
-    // When the traced chain separates the declared source net from the frontier net that
-    // carried the domain sinks (a pad or mux plus pre-existing buffers), the source-to-root
-    // trunk must reconnect the frontier net so those traced stages stay connected to the
-    // sinks; otherwise the historical source net is kept.
-    auto* frontier_net = resolveCommonFrontierNet();
-    auto* trunk_source = _clock->get_clock_source();
-    if (frontier_net == nullptr || frontier_net->get_driver() == nullptr || frontier_net == _clock->get_clock_source_net()) {
-      frontier_net = nullptr;
-    } else {
-      trunk_source = frontier_net->get_driver();
-    }
-    const auto source_trunk_lengths_um = collectSourceTrunkLengthsUm(*_wrapper, trunk_source, root_inputs);
-    if (!source_trunk_lengths_um.has_value()) {
-      CTSLOG.warn(Loc::current(), "Topology: DBU-per-micron is unavailable for clock \"", _clock->get_clock_name(), "\".");
-      return false;
-    }
-    for (const auto& context : *_sink_domains) {
-      if (!buildAndCommitSinkDomain(context, *source_trunk_lengths_um)) {
+    const auto base_prefix
+        = ClockTreeRealization::makeSinkDomainPrefix(*_clock, _clock_index, SinkDomainKind::kRegular) + _clock->get_synthesis_region_suffix();
+    for (std::size_t group_index = 0U; group_index < _net_sink_groups.size(); ++group_index) {
+      const auto prefix = _net_sink_groups.size() > 1U ? base_prefix + "_n" + std::to_string(group_index) : base_prefix;
+      if (!buildAndCommitSharedNetDomain(_net_sink_groups[group_index], prefix)) {
         return false;
       }
     }
-    return buildAndCommitSourceTrunk(root_inputs, frontier_net);
+    return true;
   }
 
  private:
-  auto commitSinkDomainBuild(const ClockDistributionContext& context, Topology::Build& synthesis_build, std::string& failure_reason) -> bool
+  auto buildAndCommitSharedNetDomain(const std::vector<Pin*>& group_sinks, const std::string& domain_prefix) -> bool
   {
-    auto pending_clock_layout = ClockLayoutBuilder::makeSinkDomainLayout(*_clock, _clock_index, context, synthesis_build);
-    if (!ClockTreeRealization::commitInsertedObjects(InsertedObjectCommitInput{
-            .design = _design,
-            .clock = _clock,
-            .inserted_insts = &synthesis_build.output.inserted_insts,
-            .inserted_pins = &synthesis_build.output.inserted_pins,
-            .inserted_nets = &synthesis_build.output.inserted_nets,
-            .propagation_arcs = &synthesis_build.output.propagation_arcs,
-        })) {
-      ClockTreeRealization::reconnectNet(NetConnectionInput{
-          .net = context.downstream_net,
-          .driver = context.downstream_net->get_driver(),
-          .loads = context.sinks,
-      });
-      failure_reason = "failed to commit inserted synthesis objects";
+    const auto sink_domain = SinkDomainKind::kRegular;
+    auto* root_net = group_sinks.empty() || group_sinks.front() == nullptr ? nullptr : group_sinks.front()->get_net();
+    if (root_net == nullptr || root_net->get_driver() == nullptr || _build_shared_net == nullptr || _timing_owner == nullptr) {
+      _status_recorder->append(*_clock, DomainStatus::kFailed, sink_domain, _valid_sinks, group_sinks.size(), "shared-net domain unavailable");
       Topology::resetClockTopology(*_design, *_clock);
       return false;
     }
-
-    ClockLayoutBuilder::merge(*_clock_layout, pending_clock_layout);
-    recordSynthesisBuild(*_summary, synthesis_build);
-    return true;
-  }
-
-  auto buildAndCommitSinkDomain(const ClockDistributionContext& context, const std::vector<double>& source_trunk_lengths_um) -> bool
-  {
-    const auto* const sink_domain_label = ToString(context.sink_domain);
-    if (context.sinks.size() < kMinSynthesisSinkCount) {
-      ClockLayoutBuilder::appendDirectSinkDomain(*_clock_layout, *_clock, _clock_index, context);
-      _status_recorder->append(*_clock, DomainStatus::kFinished, context.sink_domain, _valid_sinks, context.sinks.size(), "direct");
+    if (_design->dont_touch_nets().contains(root_net->get_name())) {
+      CTSLOG.info(Loc::current(), "Topology: preserve dont_touch clock net \"", root_net->get_name(), "\" on clock \"", _clock->get_clock_name(), "\".");
+      _status_recorder->append(*_clock, DomainStatus::kFinished, sink_domain, _valid_sinks, group_sinks.size(), "dont_touch_net_preserved");
       return true;
     }
+    if (_wrapper != nullptr && _wrapper->isPreexistingRoutedNet(root_net->get_name())) {
+      const auto reason = "preexisting_routed_clock_net_unsupported:" + root_net->get_name();
+      _status_recorder->append(*_clock, DomainStatus::kFailed, sink_domain, _valid_sinks, group_sinks.size(), reason);
+      Topology::resetClockTopology(*_design, *_clock);
+      return false;
+    }
 
-    Topology::Input synthesis_input{
-        .config = _config,
-        .design = _design,
+    topology::SourceNetSideEffectGuard root_net_side_effects(*root_net, root_net->get_driver(), {});
+    auto build = _build_shared_net({
         .wrapper = _wrapper,
+        .config = _config,
         .fast_sta = _fast_sta,
-        .root_net = context.downstream_net,
-        .object_name_prefix = context.domain_prefix,
-        .characterization_library = _characterization_library,
-        .additional_characterization_lengths_um = source_trunk_lengths_um,
-        .clock_period_ns = _clock->get_clock_period_ns(),
-        .clock_period_source = _clock->get_clock_period_source(),
-        .log_context = makeLogContext(*_clock, sink_domain_label, "downstream_htree", context.domain_prefix),
-    };
-    Topology::Config synthesis_config{
-        .enable_sink_clustering = _config->is_enable_sink_clustering(),
-    };
-
+        .timing_context = _clock_timing_context,
+        .timing_owner = _timing_owner,
+        .root_net = root_net,
+        .sinks = group_sinks,
+        .name_prefix = domain_prefix,
+    });
     std::string failure_reason;
-    auto synthesis_build = Topology::build(synthesis_input, synthesis_config);
-    if (!synthesis_build.summary.success) {
-      failure_reason = synthesis_build.summary.failure_reason.empty() ? "sink-domain synthesis failed" : synthesis_build.summary.failure_reason;
+    if (!build.summary.success || build.output.tree_output.root_input_pins.empty()) {
+      failure_reason = build.summary.failure_reason.empty() ? "shared-net topology build has no root inputs" : build.summary.failure_reason;
     } else {
-      (void) commitSinkDomainBuild(context, synthesis_build, failure_reason);
-    }
-
-    if (!failure_reason.empty()) {
-      _status_recorder->append(*_clock, DomainStatus::kFailed, context.sink_domain, _valid_sinks, context.sinks.size(), failure_reason);
-      CTSLOG.warn(Loc::current(), "Topology: clock \"", _clock->get_clock_name(), "\" sink domain ", sink_domain_label, " failed: ", failure_reason);
-      Topology::resetClockTopology(*_design, *_clock);
-      return false;
-    }
-
-    _status_recorder->append(*_clock, DomainStatus::kFinished, context.sink_domain, _valid_sinks, context.sinks.size(), "synthesis");
-    return true;
-  }
-
-  // The net the domain sinks came from (recorded by ClockDistribution::prepare); all
-  // domains must agree on it, otherwise the trunk keeps the declared source net.
-  auto resolveCommonFrontierNet() const -> Net*
-  {
-    Net* common = nullptr;
-    for (const auto& context : *_sink_domains) {
-      auto* net = context.previous_sink_net;
-      if (net == nullptr) {
-        return nullptr;
+      topology::ReconnectExistingNet({
+          .net = root_net,
+          .driver = root_net->get_driver(),
+          .sinks = build.output.tree_output.root_input_pins,
+      });
+      auto pending_clock_layout = ClockLayoutBuilder::makeMergeDomainLayout(*_clock, _clock_index, sink_domain, build);
+      if (ClockTreeRealization::commitInsertedObjects({
+              .design = _design,
+              .clock = _clock,
+              .inserted_insts = &build.output.inserted_insts,
+              .inserted_pins = &build.output.inserted_pins,
+              .inserted_nets = &build.output.inserted_nets,
+              .propagation_arcs = &build.output.propagation_arcs,
+          })) {
+        ClockLayoutBuilder::merge(*_clock_layout, pending_clock_layout);
+        recordSynthesisBuild(*_summary, build);
+        _status_recorder->append(*_clock, DomainStatus::kFinished, sink_domain, _valid_sinks, group_sinks.size(), "unified_cluster");
+        return true;
       }
-      if (common == nullptr) {
-        common = net;
-      } else if (common != net) {
-        return nullptr;
-      }
+      failure_reason = "failed to commit shared-net topology objects";
     }
-    return common;
-  }
-
-  auto buildAndCommitSourceTrunk(const std::vector<Pin*>& root_inputs, Net* frontier_net) -> bool
-  {
-    const auto source_trunk_domain = SinkDomainKind::kSourceToRoot;
-    const auto* const source_trunk_label = ToString(source_trunk_domain);
-    auto* clock_source = _clock->get_clock_source();
-    auto* clock_source_net = _clock->get_clock_source_net();
-    if (clock_source_net == nullptr && clock_source != nullptr) {
-      clock_source_net = clock_source->get_net();
-      _clock->set_clock_source_net(clock_source_net);
-    }
-    auto* source_net = frontier_net != nullptr ? frontier_net : clock_source_net;
-    auto* source_pin = frontier_net != nullptr ? frontier_net->get_driver() : clock_source;
-    if (source_pin == nullptr || source_net == nullptr) {
-      _status_recorder->append(*_clock, DomainStatus::kFailed, source_trunk_domain, _valid_sinks, root_inputs.size(), "missing clock source or source net");
-      CTSLOG.warn(Loc::current(), "Topology: clock \"", _clock->get_clock_name(), "\" source trunk formation failed because the source pin or net is missing.");
-      Topology::resetClockTopology(*_design, *_clock);
-      return false;
-    }
-
-    const auto source_trunk_prefix
-        = ClockTreeRealization::makeSinkDomainPrefix(*_clock, _clock_index, source_trunk_domain) + _clock->get_synthesis_region_suffix();
-    topology::SourceTrunkInput source_trunk_input{
-        .config = _config,
-        .design = _design,
-        .wrapper = _wrapper,
-        .fast_sta = _fast_sta,
-        .source_net = source_net,
-        .clock_source = source_pin,
-        .root_inputs = root_inputs,
-        .object_name_prefix = source_trunk_prefix,
-        .characterization_library = _characterization_library,
-        .clock_period_ns = _clock->get_clock_period_ns(),
-        .clock_period_source = _clock->get_clock_period_source(),
-        .log_context = makeLogContext(*_clock, source_trunk_label, "source_to_root", source_trunk_prefix),
-    };
-    auto source_trunk_build = topology::BuildSourceTrunkTree(source_trunk_input);
-    const auto source_trunk_phase = sourceTrunkSynthesisPhase(source_trunk_build.summary.stage);
-    if (!source_trunk_build.summary.success) {
-      const auto failure_reason
-          = source_trunk_build.summary.failure_reason.empty() ? "source trunk formation failed" : source_trunk_build.summary.failure_reason;
-      _status_recorder->append(*_clock, DomainStatus::kFailed, source_trunk_domain, _valid_sinks, root_inputs.size(), failure_reason);
-      CTSLOG.warn(Loc::current(), "Topology: clock \"", _clock->get_clock_name(), "\" source trunk formation failed: ", failure_reason);
-      Topology::resetClockTopology(*_design, *_clock);
-      return false;
-    }
-
-    auto pending_clock_layout = ClockLayoutBuilder::makeSourceToRootLayout(*_clock, _clock_index, *source_net, source_trunk_build, source_trunk_phase);
-    if (!ClockTreeRealization::commitInsertedObjects(InsertedObjectCommitInput{
-            .design = _design,
-            .clock = _clock,
-            .inserted_insts = &source_trunk_build.output.inserted_insts,
-            .inserted_pins = &source_trunk_build.output.inserted_pins,
-            .inserted_nets = &source_trunk_build.output.inserted_nets,
-            .propagation_arcs = &source_trunk_build.output.propagation_arcs,
-        })) {
-      _status_recorder->append(*_clock, DomainStatus::kFailed, source_trunk_domain, _valid_sinks, root_inputs.size(), "failed to commit source trunk objects");
-      CTSLOG.warn(Loc::current(), "Topology: clock \"", _clock->get_clock_name(), "\" source trunk formation failed while committing inserted objects.");
-      Topology::resetClockTopology(*_design, *_clock);
-      return false;
-    }
-    ClockLayoutBuilder::merge(*_clock_layout, pending_clock_layout);
-    recordSourceTrunkBuild(*_summary, source_trunk_build);
-    _status_recorder->append(*_clock, DomainStatus::kFinished, source_trunk_domain, _valid_sinks, root_inputs.size(),
-                             ToString(source_trunk_build.summary.stage));
-    return true;
+    root_net_side_effects.restore();
+    _status_recorder->append(*_clock, DomainStatus::kFailed, sink_domain, _valid_sinks, group_sinks.size(), failure_reason);
+    CTSLOG.warn(Loc::current(), "Topology: clock \"", _clock->get_clock_name(), "\" unified cluster domain failed: ", failure_reason);
+    Topology::resetClockTopology(*_design, *_clock);
+    return false;
   }
 
   const Config* _config = nullptr;
   Design* _design = nullptr;
   Wrapper* _wrapper = nullptr;
   FastSTA* _fast_sta = nullptr;
+  std::optional<std::size_t> _clock_timing_context;
   Clock* _clock = nullptr;
   std::size_t _clock_index = 0U;
   ClockLayout* _clock_layout = nullptr;
   SynthesisTraceSummary* _summary = nullptr;
   DomainStatusRecorder* _status_recorder = nullptr;
-  CharacterizationLibrary* _characterization_library = nullptr;
   std::size_t _valid_sinks = 0U;
-  const std::vector<ClockDistributionContext>* _sink_domains = nullptr;
+  std::vector<std::vector<Pin*>> _net_sink_groups;
+  const Clock* _timing_owner;
+  decltype(ClockTopologyInput::build_shared_net) _build_shared_net;
 };
 
 }  // namespace
-
-auto Topology::build(const Input& input, const Config& config) -> Build
-{
-  return topology::BuildSinkTree(input, config);
-}
 
 auto Topology::resetClockTopology(Design& design, Clock& clock) -> void
 {
@@ -393,12 +207,6 @@ auto Topology::formClock(const ClockTopologyInput& input) -> bool
   }
   if (input.status_recorder == nullptr) {
     CTSLOG.error(Loc::current(), "Topology: clock topology status recorder is null.");
-  }
-  if (input.characterization_library == nullptr) {
-    CTSLOG.error(Loc::current(), "Topology: clock topology characterization library is null.");
-  }
-  if (input.sink_domains == nullptr) {
-    CTSLOG.error(Loc::current(), "Topology: clock topology sink domains are null.");
   }
 
   ClockTopologySynthesis synthesis(input);

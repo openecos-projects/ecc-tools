@@ -42,6 +42,7 @@ add_library(ista_sdc_frontend
     environment/SetElectricalLimit.cpp
     environment/SetTimingDerate.cpp
     environment/SetCaseAnalysis.cpp
+    environment/SetEditProtection.cpp
     exception/PathExceptionCommand.cpp
     shell/ResetPath.cpp
     exception/SetFalsePath.cpp

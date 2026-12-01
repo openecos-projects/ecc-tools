@@ -25,8 +25,10 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 
 #include "data_manager/design/Inst.hh"
+#include "data_manager/design/Net.hh"
 #include "data_manager/design/Pin.hh"
 
 namespace icts {
@@ -66,6 +68,25 @@ auto Clock::findPropagationArc(const Pin* pin) const -> const ClockPropagationAr
   const auto iter
       = std::ranges::find_if(_propagation_arcs, [pin](const ClockPropagationArc& arc) -> bool { return arc.input_pin == pin || arc.output_pin == pin; });
   return iter == _propagation_arcs.end() ? nullptr : &(*iter);
+}
+
+auto Clock::isExternalPadBoundaryNet(const Net& net) const -> bool
+{
+  if (net.get_driver() == nullptr || net.get_loads().size() != 1U || net.get_loads().front() == nullptr || !net.get_ignore_loads().empty())
+    return false;
+  const auto* external = net.get_driver();
+  const auto* pad_pin = net.get_loads().front();
+  if (!external->is_io())
+    std::swap(external, pad_pin);
+  const auto* pad = pad_pin->get_inst();
+  const auto located = [](const Pin* pin) -> bool { return pin->get_location().get_x() >= 0 && pin->get_location().get_y() >= 0; };
+  if (!external->is_io() || external->get_inst() != nullptr || located(external) || pad == nullptr || !pad->is_io_pad() || !located(pad_pin)
+      || (pad->get_placement_status() != PlacementStatus::kFixed && pad->get_placement_status() != PlacementStatus::kCover) || external->get_net() != &net
+      || pad_pin->get_net() != &net)
+    return false;
+  const auto* arc = findPropagationArc(pad);
+  return arc != nullptr && arc->origin == ClockPropagationOrigin::kTracedInput && arc->kind == ClockPropagationKind::kIoPad
+         && (pad_pin == arc->input_pin || pad_pin == arc->output_pin);
 }
 
 auto Clock::validatePropagationArc(const ClockPropagationArc& arc) const -> ClockPropagationMutationStatus

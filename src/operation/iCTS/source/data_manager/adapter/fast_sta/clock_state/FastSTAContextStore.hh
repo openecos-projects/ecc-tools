@@ -35,9 +35,8 @@
 
 #include "FastSTA.hh"
 #include "clock_state/FastSTAClockState.hh"
-#include "segment_char/FastSTAChar.hh"
+#include "constraints/TimingConstraints.hh"
 #include "timing/FastSTAClockTiming.hh"
-#include "timing/TimingConstraints.hh"
 
 namespace icts {
 struct FastStaDirtyRegion;
@@ -53,6 +52,7 @@ struct FastSTA::ContextStore
     FastStaTimingPoint scalar;
     std::array<FastStaTimingPoint, 2U> early;
     std::array<FastStaTimingPoint, 2U> late;
+    FastStaClockSlewStates<FastStaTimingPoint> clock_worst_slew;
     std::array<std::vector<FastStaTimingPoint>, 2U> tagged_early;
     std::array<std::vector<FastStaTimingPoint>, 2U> tagged_late;
 
@@ -94,8 +94,11 @@ struct FastSTA::ContextStore
     std::unordered_map<std::string, FastStaNodeId> initial_outputs;
     std::unordered_map<std::string, FastStaNodeId> inputs;
     std::unordered_map<std::string, FastStaNodeId> outputs;
+    std::unordered_map<FastStaNodeId, std::vector<FastStaClockCellArc>> clock_cell_inputs;
+    std::unordered_map<FastStaNodeId, FastStaNodeId> clock_cell_outputs;
     std::unordered_map<std::string, bool> case_values;
     std::unordered_map<FastStaNodeId, std::array<std::array<double, 2U>, 2U>> io_caps;
+    std::unordered_map<std::string, FastStaLibertyCell> clock_receiver_liberty_by_master;
     SdcClockData constraints;
     std::vector<FastStaNodeId> clock_sources;
     std::vector<FastStaNodeId> owned_nodes;
@@ -108,35 +111,13 @@ struct FastSTA::ContextStore
     std::string clock_name;
     double period;
     bool owner_scope;
+    bool has_resident_owned_clock_nodes;
+    bool has_reconvergent_clock_cells;
+    std::shared_ptr<const FastStaClockOverlayMembership> clock_overlay_membership;
+    std::vector<FastStaClockScope> clock_scopes;
+    std::optional<std::size_t> active_clock_scope_index;
 
     ClockTopologySnapshot(const FastStaContext& context, const std::unordered_set<FastStaNodeId>& complete_nodes);
-
-    void swap(FastStaContext& context);
-  };
-
-  struct ClockTrialNodeSnapshot
-  {
-    FastStaNodeId id;
-    FastStaTimingPoint timing;
-    std::array<FastStaTimingPoint, 2U> early;
-    std::array<FastStaTimingPoint, 2U> late;
-    std::array<double, 3U> power;
-    bool inactive;
-
-    ClockTrialNodeSnapshot(FastStaNodeId node_id, const FastStaNode& node);
-
-    void swap(FastStaContext& context);
-  };
-
-  struct ClockTrialNetSnapshot
-  {
-    FastStaNetId id;
-    std::vector<std::array<FastStaDmpDriverResult, 2U>> drivers;
-    double switching_power_w;
-    double max_cap_pf;
-    bool cap_limit_from_master;
-
-    ClockTrialNetSnapshot(FastStaNetId net_id, FastStaNet& net);
 
     void swap(FastStaContext& context);
   };
@@ -145,8 +126,6 @@ struct FastSTA::ContextStore
   {
     std::vector<std::pair<FastStaNodeId, FastStaNode>> nodes;
     std::vector<std::pair<FastStaNetId, FastStaNet>> nets;
-    std::vector<ClockTrialNodeSnapshot> clock_nodes;
-    std::vector<ClockTrialNetSnapshot> clock_nets;
     std::vector<std::pair<std::size_t, FastStaTimingArc>> arcs;
     std::vector<LogicTimingSnapshot> logic;
     std::vector<std::pair<FastStaNodeId, std::array<double, 3U>>> additional_node_power;
@@ -163,10 +142,8 @@ struct FastSTA::ContextStore
     bool power_valid = false;
     bool logic_tags_valid = false;
     bool clock_timing_valid = false;
-    bool clock_trial_active = false;
 
-    TimingEditSnapshot(FastStaContext& context, const std::vector<FastStaBufferMasterChange>& changes, const FastStaDirtyRegion* region = nullptr,
-                       const std::vector<FastStaNodeId>* affected_logic = nullptr);
+    TimingEditSnapshot(FastStaContext& context, const FastStaDirtyRegion* region = nullptr, const std::vector<FastStaNodeId>* affected_logic = nullptr);
 
     // Swapping is an exact inverse, including published tags/relations and
     // electrical reductions. No propagation or library access occurs here.
@@ -183,13 +160,9 @@ struct FastSTA::ContextStore
     void activate(FastStaContext& context, bool pending);
   };
 
-  static auto applyBufferMasters(FastStaContext& context, const std::vector<FastStaBufferMasterChange>& changes, bool update_power,
-                                 ContextTransaction* transaction = nullptr) -> bool;
+  std::shared_ptr<FastStaDriverResponseMemo> driver_response_memo;
   std::vector<std::unique_ptr<FastStaContext>> contexts;
   std::vector<bool> context_valid;
-  std::vector<std::unique_ptr<FastStaChar::Context>> char_contexts;
-  std::vector<bool> char_context_valid;
-  std::unordered_map<FastStaContextId, TimingEditSnapshot> clock_trials;
   std::unordered_map<FastStaContextId, ContextTransaction> transactions;
   std::unordered_map<FastStaContextId, FastStaContextId> pending_by_committed;
 };

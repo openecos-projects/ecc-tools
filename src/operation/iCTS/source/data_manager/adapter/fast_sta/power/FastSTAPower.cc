@@ -37,10 +37,10 @@
 #include "FastSTACondition.hh"
 #include "FastSTALibertyModel.hh"
 #include "Logger.hh"
-#include "clock_sizing/FastSTAClockSizingEdit.hh"
 #include "io/Wrapper.hh"
 #include "timing/FastSTAClockTiming.hh"
 #include "timing/FastSTAConstraints.hh"
+#include "timing/FastSTADirtyRegion.hh"
 
 namespace icts {
 namespace {
@@ -269,50 +269,6 @@ auto FastStaPower::update(FastStaContext& context) -> bool
                   "\" cannot be modeled: ", reason, ".");
       context.power = {};
       return false;
-    }
-  }
-  context.power = sumPower(context);
-  context.power_valid = true;
-  return true;
-}
-
-auto FastStaPower::updateRegion(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> bool
-{
-  if (!dirty_region.valid) {
-    return false;
-  }
-  if (!context.power_valid) {
-    return update(context);
-  }
-  return updatePreparedRegion(context, dirty_region);
-}
-
-auto FastStaPower::updatePreparedRegion(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> bool
-{
-  if (!context.timing_valid && !context.clock_timing_valid) {
-    context.power_valid = false;
-    return false;
-  }
-  for (const auto net_id : dirty_region.net_ids) {
-    if (net_id < context.nets.size()) {
-      auto& net = context.nets.at(net_id);
-      const auto switching_power = calcNetSwitchingPowerW(context, net);
-      if (!switching_power.has_value()) {
-        context.power = {};
-        context.power_valid = false;
-        return false;
-      }
-      net.switching_power_w = *switching_power;
-    }
-  }
-  for (const auto node_id : dirty_region.node_ids) {
-    if (node_id < context.nodes.size() && context.nodes.at(node_id).kind == FastStaNodeKind::kBufferOutput) {
-      const auto activity_density = nodeActivityDensity(context, context.nodes.at(node_id));
-      if (!activity_density.has_value() || calcBufferPower(context, node_id, *activity_density) != nullptr) {
-        context.power = {};
-        context.power_valid = false;
-        return false;
-      }
     }
   }
   context.power = sumPower(context);

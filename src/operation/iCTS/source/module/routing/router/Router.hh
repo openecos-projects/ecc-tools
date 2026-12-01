@@ -23,17 +23,17 @@
 
 #pragma once
 
+#include <cstdint>
 #include <vector>
 
 #include "LocalLegalization.hh"
-#include "routing/RoutingTerminal.hh"
-#include "routing/SteinerTree.hh"
-#include "timing/RCTree.hh"
+#include "Point.hh"
+#include "wire/ClockWireTechnology.hh"
+#include "wire/RoutingTerminal.hh"
+#include "wire/SteinerTree.hh"
 
 namespace icts {
 
-struct BSTRoutingConfig;
-struct ClockRouteSegmentRc;
 class Net;
 class Pin;
 
@@ -42,7 +42,6 @@ class Router
  public:
   using ClockTerminal = ClockRoutingTerminal;
   using ClockSteinerTreeType = ClockSteinerTree<>;
-  using RCTreeType = RCTree;
   using LegalizationRegion = LocalLegalization::RegionType;
   using LegalizationConfig = LocalLegalization::Config;
   using LegalizationOutput = LocalLegalization::Output;
@@ -51,17 +50,19 @@ class Router
   ~Router() = default;
 
   static auto buildFluteTree(const ClockTerminal& driver_terminal, const std::vector<ClockTerminal>& load_terminals) -> ClockSteinerTreeType;
-  static auto buildSaltTree(const ClockTerminal& driver_terminal, const std::vector<ClockTerminal>& load_terminals) -> ClockSteinerTreeType;
-  static auto buildBstTree(const std::vector<ClockTerminal>& load_terminals, const BSTRoutingConfig& parameters) -> ClockSteinerTreeType;
-  static auto buildCbsTree(const std::vector<ClockTerminal>& load_terminals, const BSTRoutingConfig& parameters) -> ClockSteinerTreeType;
   static auto buildClockNetTree(const Net& net) -> ClockSteinerTreeType;
+  static auto buildRoutedClockNetTree(const Net& net) -> ClockSteinerTreeType;
+
+  // The regions of the design a vertical and a horizontal clock wire cannot cross. Every clock tree
+  // this process builds afterwards, and every length it measures, follows the routes around them.
+  static auto installClockRouteObstructions(std::vector<ClockWireRect> vertical_blocked, std::vector<ClockWireRect> horizontal_blocked,
+                                            std::vector<ClockWireRect> via_blocked = {}) -> void;
+  static auto clearClockRouteObstructions() -> void;
 
   static auto legalizePins(std::vector<Pin*>& movable_pins, const std::vector<Pin*>& fixed_pins, const LegalizationRegion& feasible_region,
                            const LegalizationRegion& block_region) -> LegalizationOutput;
   static auto legalizePins(std::vector<Pin*>& movable_pins, const std::vector<Pin*>& fixed_pins, const LegalizationRegion& feasible_region,
                            const LegalizationRegion& block_region, const LegalizationConfig& config) -> LegalizationOutput;
-
-  static auto buildRCTree(const ClockSteinerTreeType& clock_tree, const ClockRouteSegmentRc& route_segment_rc) -> RCTreeType;
 };
 
 }  // namespace icts

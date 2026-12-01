@@ -38,19 +38,6 @@
 #include "design/Pin.hh"
 
 namespace icts::topology {
-namespace {
-
-auto isDesignPin(const Design& design, const Pin* pin) -> bool
-{
-  if (pin == nullptr) {
-    return false;
-  }
-
-  const auto pins = design.get_pins();
-  return std::ranges::find_if(pins, [pin](const auto* candidate) -> bool { return candidate == pin; }) != pins.end();
-}
-
-}  // namespace
 
 auto MakeObjectName(const std::string& prefix, const std::string& suffix) -> std::string
 {
@@ -63,34 +50,6 @@ auto MakeObjectName(const std::string& prefix, const std::string& suffix) -> std
 auto HasValidLocation(const Point<int>& location) -> bool
 {
   return location.get_x() >= 0 && location.get_y() >= 0;
-}
-
-auto FindRenderableLocation(const Pin* pin) -> Point<int>
-{
-  if (pin == nullptr) {
-    return Point<int>(-1, -1);
-  }
-
-  const auto pin_location = pin->get_location();
-  if (HasValidLocation(pin_location)) {
-    return pin_location;
-  }
-  if (pin->get_inst() != nullptr && HasValidLocation(pin->get_inst()->get_location())) {
-    return pin->get_inst()->get_location();
-  }
-  return Point<int>(-1, -1);
-}
-
-auto CollectValidLoads(const Net& net) -> std::vector<Pin*>
-{
-  std::vector<Pin*> loads;
-  loads.reserve(net.get_loads().size());
-  for (auto* load : net.get_loads()) {
-    if (load != nullptr) {
-      loads.push_back(load);
-    }
-  }
-  return loads;
 }
 
 auto ConnectNet(const TopologyNetConnectionInput& input) -> void
@@ -132,30 +91,12 @@ auto ReconnectExistingNet(const TopologyNetConnectionInput& input) -> void
   ConnectNet(input);
 }
 
-// Reconnect the net to the new sinks while keeping its other attached loads (e.g. a
-// traced stage input); only the sinks being taken over are replaced.
-auto ReconnectExistingNetPreservingLoads(const TopologyNetConnectionInput& input) -> void
-{
-  auto& net = *input.net;
-  std::vector<Pin*> loads;
-  loads.reserve(net.get_loads().size() + input.sinks.size());
-  for (auto* load : net.get_loads()) {
-    if (load != nullptr && load->get_net() == &net) {
-      loads.push_back(load);
-    }
-  }
-  loads.insert(loads.end(), input.sinks.begin(), input.sinks.end());
-  ReconnectExistingNet(TopologyNetConnectionInput{
-      .net = input.net,
-      .driver = input.driver,
-      .sinks = loads,
-  });
-}
-
 auto CreateBufferInstance(Topology::Build& result, const std::string& inst_name, const std::string& cell_master, const std::string& input_pin_name,
                           const std::string& output_pin_name, const Point<int>& location) -> BufferCreation
 {
   auto inst = std::make_unique<Inst>(inst_name, cell_master, InstType::kBuffer, location);
+  // A cell the engine is adding, not one read from the DEF (see the same note in Embedding.cc).
+  inst->set_placement_status(PlacementStatus::kUnplaced);
   auto* inst_ptr = inst.get();
 
   auto input_pin = std::make_unique<Pin>(input_pin_name, PinType::kIn, location, inst_ptr, nullptr, false);
@@ -196,70 +137,6 @@ auto CreateNet(Topology::Build& result, const std::string& net_name, Pin* driver
   });
   result.output.inserted_nets.push_back(std::move(net));
   return net_ptr;
-}
-
-RootNetSideEffectGuard::RootNetSideEffectGuard(Design& design, Net& root_net, Pin* root_driver)
-    : _design(design), _root_net(root_net), _root_driver(root_driver), _original_root_loads(root_net.get_loads())
-{
-  appendPinNet(_root_driver);
-  for (auto* sink : _original_root_loads) {
-    appendPinNet(sink);
-  }
-
-  if (_root_driver != nullptr) {
-    _root_driver_inst = _root_driver->get_inst();
-  }
-  if (_root_driver_inst != nullptr) {
-    _root_driver_cell_master = _root_driver_inst->get_cell_master();
-    for (auto* pin : _root_driver_inst->get_pins()) {
-      if (pin == nullptr) {
-        continue;
-      }
-      _root_pin_names.emplace_back(pin, pin->get_name());
-      appendPinNet(pin);
-    }
-  } else if (_root_driver != nullptr) {
-    _root_pin_names.emplace_back(_root_driver, _root_driver->get_name());
-  }
-}
-
-auto RootNetSideEffectGuard::restore() -> void
-{
-  if (_root_driver_inst != nullptr) {
-    _root_driver_inst->set_cell_master(_root_driver_cell_master);
-  }
-  for (const auto& [pin, name] : _root_pin_names) {
-    if (pin == nullptr || pin->get_name() == name) {
-      continue;
-    }
-    if (isDesignPin(_design, pin)) {
-      (void) _design.renamePin(pin, name);
-    } else {
-      pin->set_name(name);
-    }
-  }
-
-  ConnectNet(TopologyNetConnectionInput{
-      .net = &_root_net,
-      .driver = _root_driver,
-      .sinks = _original_root_loads,
-  });
-  for (const auto& [pin, net] : _pin_nets) {
-    if (pin != nullptr) {
-      pin->set_net(net);
-    }
-  }
-}
-
-auto RootNetSideEffectGuard::appendPinNet(Pin* pin) -> void
-{
-  if (pin == nullptr) {
-    return;
-  }
-  const auto iter = std::ranges::find_if(_pin_nets, [pin](const auto& pin_net) -> bool { return pin_net.first == pin; });
-  if (iter == _pin_nets.end()) {
-    _pin_nets.emplace_back(pin, pin->get_net());
-  }
 }
 
 SourceNetSideEffectGuard::SourceNetSideEffectGuard(Net& source_net, Pin* clock_source, const std::vector<Pin*>& root_inputs)

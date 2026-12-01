@@ -2,11 +2,14 @@ add_library(
   icts_source_data_manager_io
   ${ICTS_DATA_MANAGER_IO}/Wrapper.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperLiberty.cc
+  ${ICTS_DATA_MANAGER_IO}/WrapperClockSource.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperLogicTiming.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperRC.cc
+  ${ICTS_DATA_MANAGER_IO}/WrapperClockWire.cc
+  ${ICTS_DATA_MANAGER_IO}/WrapperClockPinAccess.cc
+  ${ICTS_DATA_MANAGER_IO}/WrapperPlacement.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockReader.cc
   ${ICTS_DATA_MANAGER_IO}/WrapperClockWriter.cc
-  ${ICTS_DATA_MANAGER_IO}/WrapperClockDissolve.cc
 )
 
 target_include_directories(
@@ -25,11 +28,12 @@ target_link_libraries(
   icts_source_data_manager_io
   PUBLIC
   icts_source_data_manager_spatial
-  icts_source_data_manager_routing
-  icts_source_data_manager_timing
+  icts_source_data_manager_wire
+  icts_source_data_manager_constraints
   PRIVATE
   idm
   icts_source_data_manager_adapter_sdc
+  icts_source_data_manager_adapter_fast_sta_liberty_model
   icts_source_data_manager_design
   icts_source_toolkit_logger
   icts_source_toolkit_monitor

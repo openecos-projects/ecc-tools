@@ -27,8 +27,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -37,26 +39,24 @@ namespace icts {
 class Clock;
 class ClockLayout;
 class Design;
-class Net;
 class Wrapper;
 struct WrapperTimingGraph;
 struct SdcClockData;
 struct FastStaContext;
-template <typename T>
-class ClockSteinerTree;
+struct FastStaLibertyCell;
+struct ClockWireTechnology;
+class ClockWireOccupancyMap;
 
 }  // namespace icts
 
 namespace icts {
 
 using FastStaContextId = std::size_t;
-using FastStaCharContextId = std::size_t;
 using FastStaNodeId = std::size_t;
 using FastStaNetId = std::size_t;
 using FastStaRcNodeId = std::size_t;
 
 constexpr auto kInvalidFastStaContextId = std::numeric_limits<FastStaContextId>::max();
-constexpr auto kInvalidFastStaCharContextId = std::numeric_limits<FastStaCharContextId>::max();
 constexpr auto kInvalidFastStaNodeId = std::numeric_limits<FastStaNodeId>::max();
 constexpr auto kInvalidFastStaNetId = std::numeric_limits<FastStaNetId>::max();
 constexpr auto kInvalidFastStaRcNodeId = std::numeric_limits<FastStaRcNodeId>::max();
@@ -65,6 +65,7 @@ struct FastStaPoint
 {
   int x_dbu = 0;
   int y_dbu = 0;
+  auto operator==(const FastStaPoint&) const -> bool = default;
 };
 
 struct FastStaRcSegment
@@ -74,6 +75,7 @@ struct FastStaRcSegment
   double resistance_ohm = 0.0;
   double capacitance_pf = 0.0;
   bool electrical_values_valid = false;
+  auto operator==(const FastStaRcSegment&) const -> bool = default;
 };
 
 enum class FastStaTransition
@@ -92,6 +94,7 @@ struct FastStaClockNetRouteGeometry
 {
   std::string net_name = "";
   std::vector<FastStaRcSegment> routed_segments;
+  auto operator==(const FastStaClockNetRouteGeometry&) const -> bool = default;
 };
 
 struct FastStaClockRouteGeometry
@@ -100,52 +103,18 @@ struct FastStaClockRouteGeometry
   std::vector<FastStaClockNetRouteGeometry> clock_nets;
 };
 
-struct FastStaClockNetRcTreeCounts
-{
-  std::size_t rc_node_count = 0U;
-  std::size_t rc_edge_count = 0U;
-};
-
-struct FastStaGraphProfile
-{
-  std::size_t node_count = 0U;
-  std::size_t owned_clock_node_count = 0U;
-  std::size_t net_count = 0U;
-  std::size_t sink_count = 0U;
-  std::size_t buffer_input_count = 0U;
-  std::size_t buffer_output_count = 0U;
-  std::size_t logic_node_count = 0U;
-  std::size_t logic_net_count = 0U;
-  std::size_t timing_arc_count = 0U;
-  std::size_t timing_check_count = 0U;
-};
-
-struct FastStaAnalysisStatus
-{
-  bool timing_valid = false;
-  bool power_valid = false;
-  bool clock_timing_valid = false;
-};
-
 struct FastStaClockElectricalScope
 {
+  // Explicit CTS physical views select the owned clock overlay and actual load
+  // pins. Graph-only views retain their SDC-resolved electrical scope.
   std::vector<FastStaNodeId> node_ids;
   std::vector<FastStaNetId> net_ids;
-};
-
-struct FastStaClockSizingBuffer
-{
-  FastStaNodeId node_id = kInvalidFastStaNodeId;
-  std::string inst_name = "";
-  std::string cell_master = "";
-};
-
-struct FastStaClockSinkArrival
-{
-  FastStaNodeId node_id = kInvalidFastStaNodeId;
-  std::string sink_name = "";
-  double arrival_ns = 0.0;
-  double slew_ns = 0.0;
+  // Retain externally constrained PAD load facts separately from in-chip CTS
+  // nets. Direct cap/fanout queries still report their actual violations.
+  std::vector<FastStaNetId> external_pad_boundary_net_ids;
+  // Keep original declaration-only paths visible without certifying them as a
+  // constructed clock tree. Full timing/power and direct DRV queries retain them.
+  std::vector<FastStaNetId> declaration_only_net_ids;
 };
 
 enum class FastStaClockPointKind
@@ -154,14 +123,6 @@ enum class FastStaClockPointKind
   kBufferInput,
   kBufferOutput,
   kSink
-};
-
-struct FastStaClockPointFact
-{
-  std::string pin_name = "";
-  FastStaClockPointKind kind = FastStaClockPointKind::kSink;
-  double arrival_ns = 0.0;
-  double slew_ns = 0.0;
 };
 
 enum class FastStaClockGraphTransition
@@ -184,6 +145,8 @@ struct FastStaClockGraphTimingState
   FastStaNodeId predecessor_node_id = kInvalidFastStaNodeId;
   double arrival_ns = 0.0;
   double slew_ns = 0.0;
+  // Electrical worst slew for this analysis and pair of transitions.
+  std::optional<double> worst_slew_ns = std::nullopt;
 };
 
 struct FastStaClockGraphNode
@@ -224,13 +187,6 @@ struct FastStaClockGraph
   std::string diagnostic = "";
 };
 
-struct FastStaClockTreeTopology
-{
-  FastStaNodeId source_node_id = kInvalidFastStaNodeId;
-  std::vector<FastStaNodeId> parent_by_node;
-  std::vector<std::vector<FastStaNodeId>> children_by_node;
-};
-
 enum class FastStaSlewRole
 {
   kUnknown,
@@ -246,8 +202,22 @@ struct FastStaCapStatus
   double max_cap_pf = 0.0;
   bool violated = false;
   bool constraint_available = false;
+  bool limit_from_master = false;                               // Preserve the authority of a context/external bound across a master change.
+  std::optional<double> coplanar_miller_cap_pf = std::nullopt;  // Spatial late load includes this increment over physical load.
+  std::optional<double> driver_max_cap_pf = std::nullopt;
+  bool driver_limit_forced = false;
 };
 
+struct FastStaFanoutStatus
+{
+  FastStaNetId net_id = kInvalidFastStaNetId;
+  std::string net_name;
+  // Physical load-pin count, including ignored IO, not Liberty fanout_load.
+  std::size_t fanout = 0U;
+  double max_fanout = 0.0;
+  bool violated = false;
+  bool constraint_available = false;
+};
 struct FastStaSlewStatus
 {
   FastStaNodeId node_id = kInvalidFastStaNodeId;
@@ -255,8 +225,13 @@ struct FastStaSlewStatus
   FastStaSlewRole role = FastStaSlewRole::kUnknown;
   double slew_ns = 0.0;
   double max_slew_ns = 0.0;
+  double clock_slew_budget_ns = 0.0;
   bool violated = false;
   bool constraint_available = false;
+  bool limit_from_master = false;
+  std::array<std::optional<double>, 2U> slew_by_edge_ns{};
+  std::array<double, 2U> max_slew_by_edge_ns{0.0, 0.0};
+  std::array<bool, 2U> limit_available_by_edge{};
 };
 
 struct FastStaSkewSummary
@@ -281,18 +256,6 @@ struct FastStaPowerSummary
   double total_power_w = 0.0;
   double area_um2 = 0.0;
   std::size_t unknown_gate_activity_count = 0U;
-};
-
-struct FastStaBufferMasterChange
-{
-  FastStaNodeId node_id = kInvalidFastStaNodeId;
-  std::string cell_master = "";
-};
-
-struct FastStaInstanceMasterChange
-{
-  std::string inst_name = "";
-  std::string cell_master = "";
 };
 
 struct FastStaTimingUncertainty
@@ -334,49 +297,11 @@ enum class FastStaAnalysisKind
   kLate
 };
 
-struct FastStaTimingPointFact
-{
-  std::string pin_name = "";
-  std::string launch_pin_name = "";
-  FastStaTransition transition = FastStaTransition::kRise;
-  FastStaAnalysisKind analysis = FastStaAnalysisKind::kEarly;
-  double arrival_ns = 0.0;
-  double slew_ns = 0.0;
-};
-
-enum class FastStaTimingStage
-{
-  kLaunch,
-  kCellOutput,
-  kNetLoad
-};
-
-struct FastStaTimingStageFact
-{
-  std::string pin_name = "";
-  std::string input_pin_name = "";
-  std::string launch_pin_name = "";
-  std::string cell_master = "";
-  std::string from_port = "";
-  std::string to_port = "";
-  std::string net_name = "";
-  std::string driver_library_name = "";
-  std::string load_library_name = "";
-  FastStaTransition transition = FastStaTransition::kRise;
-  FastStaTransition input_transition = FastStaTransition::kRise;
-  FastStaAnalysisKind analysis = FastStaAnalysisKind::kEarly;
-  FastStaTimingStage stage = FastStaTimingStage::kNetLoad;
-  std::size_t selected_variant_index = std::numeric_limits<std::size_t>::max();
-  double input_arrival_ns = 0.0;
-  double input_slew_ns = 0.0;
-  double arrival_ns = 0.0;
-  double slew_ns = 0.0;
-  double stage_delay_ns = 0.0;
-};
-
 struct FastStaParasiticNodeFact
 {
   std::string node_name = "";
+  FastStaPoint location{};
+  int routing_layer = -1;
   std::vector<std::string> terminal_pin_names;
   double capacitance_pf = 0.0;
   double wire_capacitance_pf = 0.0;
@@ -388,6 +313,9 @@ struct FastStaParasiticEdgeFact
   std::size_t source_node_index = 0U;
   std::size_t target_node_index = 0U;
   double resistance_ohm = 0.0;
+  double capacitance_pf = 0.0;
+  double ground_capacitance_pf = 0.0;
+  double coupling_capacitance_pf = 0.0;
 };
 
 struct FastStaParasiticNetFact
@@ -399,86 +327,9 @@ struct FastStaParasiticNetFact
   std::vector<FastStaParasiticEdgeFact> edges;
 };
 
-struct FastStaPinCapacitanceFact
-{
-  std::string pin_name = "";
-  std::array<std::array<double, 2U>, 2U> capacitance_pf{};
-};
-
-struct FastStaPiElmoreFact
-{
-  std::string net_name = "";
-  std::string driver_pin_name = "";
-  std::string load_pin_name = "";
-  FastStaAnalysisKind analysis = FastStaAnalysisKind::kEarly;
-  FastStaTransition transition = FastStaTransition::kRise;
-  double near_cap_pf = 0.0;
-  double far_cap_pf = 0.0;
-  double resistance_ohm = 0.0;
-  double elmore_ns = 0.0;
-};
-
 struct FastStaTimingSeedSet
 {
   std::vector<std::size_t> relation_indexes;
-};
-
-struct FastStaClockArrivalDelta
-{
-  // Local insertion change at this physical clock point. It adds to every
-  // reachable downstream clock point; nested insertions add, duplicate IDs fail.
-  FastStaNodeId clock_node_id = kInvalidFastStaNodeId;
-  double delta_ns = 0.0;
-};
-
-struct FastStaSeparationQuery
-{
-  std::vector<FastStaClockArrivalDelta> clock_deltas;
-  double setup_floor_ns = 0.0;
-  double hold_floor_ns = 0.0;
-  double near_active_ns = 0.0;
-  std::size_t maximum_near_active = 0U;
-};
-
-struct FastStaSeparationResult
-{
-  bool complete = false;
-  std::vector<FastStaTimingRelationFact> violated;
-  std::vector<FastStaTimingRelationFact> near_active;
-  std::size_t evaluated_check_count = 0U;
-  double runtime_s = 0.0;
-  std::string diagnostic = "";
-};
-
-struct FastStaCharTopologySpec
-{
-  Wrapper* wrapper = nullptr;
-  std::string source_cell_master = "";
-  std::string sink_cell_master = "";
-  std::vector<std::string> buffer_cell_masters;
-  std::vector<double> wire_segments_um;
-  std::optional<int32_t> dbu_per_um = std::nullopt;
-  int routing_layer = 0;
-  std::optional<double> wire_width_um = std::nullopt;
-  double clock_period_ns = 0.0;
-  double root_input_slew_ns = 0.0;
-};
-
-struct FastStaCharSampleResult
-{
-  bool valid = false;
-  double delay_ns = 0.0;
-  double output_slew_ns = 0.0;
-  double power_w = 0.0;
-  double source_boundary_net_switch_power_w = 0.0;
-};
-
-struct FastStaCharBuildResult
-{
-  std::optional<FastStaCharContextId> context_id = std::nullopt;
-  std::string failure_reason = "";
-
-  auto ok() const -> bool { return context_id.has_value(); }
 };
 
 struct FastStaEnvironment
@@ -492,15 +343,21 @@ struct FastStaEnvironment
   // A design-wide SDC capacitance limit, kept apart from `max_cap_pf` because it must be
   // honoured against the driver's Liberty rule instead of replacing it outright.
   std::optional<double> sdc_max_cap_pf = std::nullopt;
+  // Positive configured clock-topology load-pin count, including source/shared
+  // nets and ignored timing loads. Not Liberty-weighted SDC fanout_load.
+  std::optional<std::size_t> max_fanout_count = std::nullopt;
+  double max_buf_tran_ns = 0.0;
   double max_sink_tran_ns = 0.0;
-  // A design-wide SDC transition limit, kept apart from `max_sink_tran_ns` because it
-  // must be honoured against the cell's Liberty rule instead of only when that rule is
-  // missing.
+  // The design-wide rule also governs logic pins. Clock budgets are resolved
+  // by name and apply to the internal pins of the materialized clock tree.
   std::optional<double> sdc_max_transition_ns = std::nullopt;
+  std::optional<std::map<std::string, double>> sdc_clock_transitions_ns = std::nullopt;
   // Design-wide fanout budget the logic summary is checked against. Zero means no
   // budget was established, so no violation can be reported.
   double max_fanout = 0.0;
   std::size_t worker_count = 4U;
+  std::shared_ptr<const ClockWireTechnology> clock_wire_technology = nullptr;
+  std::shared_ptr<const ClockWireOccupancyMap> clock_wire_occupancy = nullptr;
 };
 
 struct FastStaBuildInput
@@ -509,7 +366,6 @@ struct FastStaBuildInput
   const FastStaClockRouteGeometry* route_geometry = nullptr;
   const WrapperTimingGraph* timing_graph = nullptr;
   const SdcClockData* constraints = nullptr;
-  bool defer_timing_update = false;
   // Timing-only consumers do not fabricate missing Liberty power tables.
   bool require_power = true;
   // Borrowed only during construction; every context overlays all committed
@@ -529,58 +385,13 @@ struct FastStaBuildResult
   auto ok() const -> bool { return context_id.has_value(); }
 };
 
-struct FastStaBranchState
+struct FastStaClockProposalBatch
 {
-  bool valid = false;
-  double arrival_ns = 0.0;
-  double slew_ns = 0.0;
-  FastStaTransition source_transition = FastStaTransition::kRise;
-};
+  std::optional<FastStaContextId> shared_context_id = std::nullopt;
+  std::vector<FastStaContextId> per_clock_context_ids;
+  std::string failure_reason = "";
 
-using FastStaBranchStates = std::array<std::array<FastStaBranchState, 2U>, 2U>;
-
-struct FastStaBranchLoad
-{
-  // Canonical committed pin identity; geometry and candidate labels are not lookup keys.
-  std::string pin_name = "";
-  FastStaPoint location{};
-};
-
-struct FastStaBranchRequest
-{
-  std::string component_id = "";
-  std::string candidate_label = "";
-  std::string representative_pin_name = "";
-  std::string driver_cell_master = "";
-  std::string driver_input_port = "";
-  std::string driver_output_port = "";
-  FastStaPoint driver_location{};
-  FastStaBranchStates input_states{};
-  std::vector<FastStaBranchLoad> loads;
-  std::vector<FastStaRcSegment> rc_segments;
-  // Required for conditional/gated drivers: canonical instance whose controls
-  // supply case facts. Candidate labels and geometry never identify controls.
-  std::string driver_inst_name = "";
-};
-
-struct FastStaBranchLoadResult
-{
-  std::string pin_name = "";
-  FastStaBranchStates states{};
-  bool clock_inactive = false;
-};
-
-struct FastStaBranchResult
-{
-  bool complete = false;
-  std::string diagnostic = "";
-  std::string component_id = "";
-  std::string candidate_label = "";
-  std::array<std::array<double, 2U>, 2U> upstream_input_cap_pf{};
-  std::vector<FastStaBranchLoadResult> loads;
-  std::size_t rc_node_count = 0U;
-  std::size_t rc_edge_count = 0U;
-  double runtime_s = 0.0;
+  auto ok() const -> bool { return shared_context_id.has_value() || !per_clock_context_ids.empty(); }
 };
 
 enum class FastStaTimingStatus
@@ -652,70 +463,41 @@ class FastSTA
   auto operator=(FastSTA&& rhs) -> FastSTA& = delete;
 
   auto bindEnvironment(const FastStaEnvironment& environment) -> void;
-  auto buildContext(const FastStaBuildInput& input) -> FastStaBuildResult;
-  auto buildClockSizingContext(FastStaContextId source_context_id, const FastStaBuildInput& input) -> FastStaBuildResult;
-  // A successful replacement returns a NEW monotonically allocated graph ID
-  // and invalidates the old ID (including all node IDs cached under it).
-  // Validation happens on an owned candidate; failure preserves the old context.
-  auto replaceContext(FastStaContextId context_id, const FastStaBuildInput& input) -> FastStaBuildResult;
+  auto buildContext(const FastStaBuildInput& input, std::optional<FastStaContextId> prepared_context = std::nullopt) -> FastStaBuildResult;
+  // Price an unpublished physical clock view against the same validated SDC
+  // authority. Off-view declarations/case facts remain owned by the complete
+  // source; this view is never sufficient for a complete-context publication.
+  auto buildClockProposalContext(FastStaContextId source_context_id, const FastStaBuildInput& input,
+                                 std::optional<FastStaContextId> prepared_context = std::nullopt) -> FastStaBuildResult;
+  auto buildClockProposalBatch(std::span<const FastStaContextId> source_context_ids, const Design& draft, const ClockLayout& layout,
+                               const SdcClockData& constraints, std::optional<FastStaContextId> prepared_context = std::nullopt, bool require_power = false)
+      -> FastStaClockProposalBatch;
+  auto selectClockScope(FastStaContextId context_id, std::size_t scope_index) -> bool;
   auto synchronizeClockContext(FastStaContextId pending_id, const FastStaBuildInput& input) -> FastStaBuildResult;
-  auto matchesClockInput(FastStaContextId context_id, const FastStaBuildInput& input) const -> bool;
-  auto changeInstanceMasters(FastStaContextId context_id, const std::vector<FastStaInstanceMasterChange>& changes) -> bool;
   auto beginContextTransaction(FastStaContextId context_id) -> FastStaBuildResult;
   auto commitContextTransaction(FastStaContextId pending_id) -> bool;
+  auto commitContextTransactions(std::span<const FastStaContextId> pending_ids) -> bool;
   auto discardContextTransaction(FastStaContextId pending_id) -> bool;
   static auto collectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_index) -> FastStaClockRouteGeometry;
   auto eraseContext(FastStaContextId context_id) -> bool;
   auto reset() -> void;
 
-  auto buildCharContext(const FastStaCharTopologySpec& spec) -> FastStaCharBuildResult;
-  auto eraseCharContext(FastStaCharContextId char_context_id) -> bool;
-  auto setCharLoad(FastStaCharContextId char_context_id, double effective_load_pf) -> bool;
-  auto runCharSample(FastStaCharContextId char_context_id, double input_slew_ns) -> FastStaCharSampleResult;
-
-  auto changeBufferMasters(FastStaContextId context_id, const std::vector<FastStaBufferMasterChange>& changes) -> bool;
-  auto changeBufferMastersTimingOnly(FastStaContextId context_id, const std::vector<FastStaBufferMasterChange>& changes) -> bool;
-  auto beginBufferMastersClockTrial(FastStaContextId context_id, const std::vector<FastStaBufferMasterChange>& changes) -> bool;
-  auto restoreBufferMastersClockTrial(FastStaContextId context_id) -> bool;
-  auto commitBufferMastersClockTrial(FastStaContextId context_id) -> bool;
-  auto updateTiming(FastStaContextId context_id) -> bool;
-  auto updatePower(FastStaContextId context_id) -> bool;
-  auto injectNetRouteTree(FastStaContextId context_id, const Net& net, const ClockSteinerTree<int>& route_tree, FastStaClockNetRcTreeCounts& rc_tree_counts)
-      -> bool;
-
-  auto queryGraphProfile(FastStaContextId context_id) const -> std::optional<FastStaGraphProfile>;
-  auto queryAnalysisStatus(FastStaContextId context_id) const -> std::optional<FastStaAnalysisStatus>;
   auto queryClockElectricalScope(FastStaContextId context_id) const -> std::optional<FastStaClockElectricalScope>;
-  auto queryTimingSummary(FastStaContextId context_id) const -> std::optional<FastStaTimingSummary>;
-  auto queryClockTreeTopology(FastStaContextId context_id) const -> std::optional<FastStaClockTreeTopology>;
-  auto collectClockSizingBuffers(FastStaContextId context_id) const -> std::vector<FastStaClockSizingBuffer>;
-  auto collectClockSinkArrivals(FastStaContextId context_id) const -> std::vector<FastStaClockSinkArrival>;
-  // Full-graph clock electrical diagnostics, including propagated gate outputs
-  // beyond the physical owner boundary. Sizing buffers, sink arrivals and skew
-  // are separately restricted to the context's physical Clock owner.
-  auto collectClockPointFacts(FastStaContextId context_id) const -> std::vector<FastStaClockPointFact>;
   // Owned clock topology and committed early/late timing states. The graph is
   // a value snapshot: callers may retain it after the context is erased.
   auto collectClockGraph(FastStaContextId context_id) const -> std::optional<FastStaClockGraph>;
-  auto queryClockNodeArrival(FastStaContextId context_id, FastStaNodeId node_id) const -> std::optional<double>;
-  auto querySkew(FastStaContextId context_id) const -> FastStaSkewSummary;
+  auto resolveClockArcCell(FastStaContextId context_id, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
+                           const std::string& output_port, FastStaLibertyCell& out) const -> bool;
   auto queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>;
+  auto queryFanoutStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaFanoutStatus>;
   auto querySlewStatus(FastStaContextId context_id, FastStaNodeId node_id) const -> std::optional<FastStaSlewStatus>;
-  auto queryPower(FastStaContextId context_id) const -> std::optional<FastStaPowerSummary>;
-  auto collectTimingRelations(FastStaContextId context_id) const -> std::vector<FastStaTimingRelationFact>;
-  auto collectTimingPointFacts(FastStaContextId context_id) const -> std::vector<FastStaTimingPointFact>;
-  auto collectTimingStageFacts(FastStaContextId context_id, std::optional<FastStaNodeId> node_filter = std::nullopt) const
-      -> std::vector<FastStaTimingStageFact>;
   auto collectParasiticNetFacts(FastStaContextId context_id) const -> std::vector<FastStaParasiticNetFact>;
-  auto collectPinCapacitanceFacts(FastStaContextId context_id) const -> std::vector<FastStaPinCapacitanceFact>;
-  auto collectPiElmoreFacts(FastStaContextId context_id) const -> std::vector<FastStaPiElmoreFact>;
-  auto evaluateBranch(FastStaContextId context_id, const FastStaBranchRequest& request) const -> FastStaBranchResult;
-  auto collectTimingRelationSeeds(FastStaContextId context_id) const -> FastStaTimingSeedSet;
-  auto separateTimingRelations(FastStaContextId context_id, const FastStaSeparationQuery& query) const -> FastStaSeparationResult;
 
  private:
   struct ContextStore;
 
+  auto buildContextImpl(const FastStaBuildInput& input, std::optional<FastStaContextId> prepared_context,
+                        std::optional<FastStaContextId> constraint_source = std::nullopt) -> FastStaBuildResult;
   auto queryContext(FastStaContextId context_id) const -> const FastStaContext*;
   auto mutableContext(FastStaContextId context_id) -> FastStaContext*;
 

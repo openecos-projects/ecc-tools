@@ -79,6 +79,8 @@ struct FastStaDmpDriverResult
   double gate_delay_ns = 0.0;
   double driver_slew_ns = 0.0;
   double driver_waveform_delay_ns = 0.0;
+  // Raw pi slew in Liberty units, used to measure the load's incremental slew.
+  double driver_waveform_slew_ns = 0.0;
   double ramp_start_ns = 0.0;
   double ramp_duration_ns = 0.0;
   double near_cap_pf = 0.0;
@@ -98,6 +100,7 @@ struct FastStaDmpDriverResult
   double waveform_slope = 0.0;
   double first_pole_weight = 0.0;
   double second_pole_weight = 0.0;
+  auto operator==(const FastStaDmpDriverResult&) const -> bool = default;
 };
 
 struct FastStaDmpLoadResult

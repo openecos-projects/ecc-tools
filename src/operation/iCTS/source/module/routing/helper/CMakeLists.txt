@@ -1,5 +1,6 @@
 add_library(
   icts_source_module_routing_helper
+  ${ICTS_MODULE_ROUTING}/helper/ClockRouteObstacles.cc
   ${ICTS_MODULE_ROUTING}/helper/PinLocationHelper.cc
   ${ICTS_MODULE_ROUTING}/helper/SaltPinBuilder.cc
 )
@@ -7,7 +8,7 @@ add_library(
 target_link_libraries(
   icts_source_module_routing_helper
   PUBLIC
-  icts_source_data_manager_routing
+  icts_source_data_manager_wire
   icts_source_data_manager_spatial
   PRIVATE
   icts_source_data_manager_design

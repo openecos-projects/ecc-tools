@@ -21,6 +21,7 @@
  * @brief Pin, liberty, and transition helpers for SDC clock tracing.
  */
 
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>

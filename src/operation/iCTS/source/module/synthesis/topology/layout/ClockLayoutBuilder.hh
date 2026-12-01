@@ -24,6 +24,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
 #include <vector>
 
 #include "design/ClockLayout.hh"
@@ -32,26 +34,35 @@
 namespace icts {
 
 class Clock;
+class Design;
 class Net;
 class Pin;
-struct ClockDistributionContext;
-namespace topology {
-struct SourceTrunkBuild;
-}  // namespace topology
+class Wrapper;
+
+struct ClockLayoutGeometryStatus
+{
+  bool success = false;
+  std::string failure_reason;
+
+  auto ok() const -> bool { return success; }
+};
 
 class ClockLayoutBuilder
 {
  public:
   ClockLayoutBuilder() = delete;
 
+  // Rebuild projections from the current authoritative Pin coordinates. Failure
+  // preserves the old projection; zero-length coincident nets remain valid.
+  static auto refreshNetGeometry(ClockLayout& clock_layout, const Design& design) -> ClockLayoutGeometryStatus;
+  // Project preserved input nets as well as the newly built trees. Missing
+  // generated nets remain an error. The previous design can also contain synthesized nets.
+  static auto appendPreservedInputNets(ClockLayout& layout, const Design& design, const Design& previous, const Wrapper& wrapper) -> ClockLayoutGeometryStatus;
+
   static auto appendSinkInsts(ClockLayout& clock_layout, const Clock& clock, std::size_t clock_index, const std::vector<Pin*>& sinks,
                               SinkDomainKind sink_domain) -> void;
-  static auto appendDirectSinkDomain(ClockLayout& clock_layout, const Clock& clock, std::size_t clock_index, const ClockDistributionContext& sink_domain)
-      -> void;
-  static auto makeSinkDomainLayout(const Clock& clock, std::size_t clock_index, const ClockDistributionContext& sink_domain,
-                                   const Topology::Build& synthesis_build) -> ClockLayout;
-  static auto makeSourceToRootLayout(const Clock& clock, std::size_t clock_index, const Net& source_net, const topology::SourceTrunkBuild& synthesis_build,
-                                     ClockLayoutPhase synthesis_phase) -> ClockLayout;
+  static auto makeMergeDomainLayout(const Clock& clock, std::size_t clock_index, SinkDomainKind sink_domain, const Topology::Build& synthesis_build)
+      -> ClockLayout;
   static auto merge(ClockLayout& target, const ClockLayout& source) -> void;
 };
 

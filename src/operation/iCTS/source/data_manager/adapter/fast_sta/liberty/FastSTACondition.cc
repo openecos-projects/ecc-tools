@@ -26,14 +26,18 @@
 #include <cctype>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace icts {
 namespace {
+
+constexpr std::size_t kMaxCompiledExpressions = 256U;
 
 enum class BooleanOperation
 {
@@ -57,20 +61,18 @@ struct BooleanNode
 class BooleanExpression
 {
  public:
-  explicit BooleanExpression(std::string_view expression) : _expression(expression) {}
+  explicit BooleanExpression(std::string_view expression) : _expression(expression) { _root = parse(); }
 
-  auto evaluate(const FastStaCondition::PinValueLookup& lookup, std::string switching_pin = {}) -> FastStaLogicValue
+  auto evaluate(const FastStaCondition::PinValueLookup& lookup, const std::string& switching_pin = {}) const -> FastStaLogicValue
   {
-    _switching_pin = std::move(switching_pin);
-    const auto root = parse();
-    if (!root.has_value()) {
+    if (!_root.has_value()) {
       return FastStaLogicValue::kInvalid;
     }
     std::map<std::string, bool> assignments;
     std::vector<std::string> unknown;
     for (const auto& [name, unused] : _variables) {
       (void) unused;
-      if (name == _switching_pin) {
+      if (name == switching_pin) {
         assignments[name] = false;
         continue;
       }
@@ -80,7 +82,7 @@ class BooleanExpression
         unknown.push_back(name);
       }
     }
-    const auto possibilities = enumerate(*root, assignments, unknown);
+    const auto possibilities = enumerate(*_root, assignments, unknown, switching_pin);
     if (possibilities == 1U) {
       return FastStaLogicValue::kZero;
     }
@@ -261,14 +263,15 @@ class BooleanExpression
     return values.at(node_id);
   }
 
-  auto enumerate(std::size_t root, std::map<std::string, bool>& assignments, const std::vector<std::string>& unknown) const -> unsigned
+  auto enumerate(std::size_t root, std::map<std::string, bool>& assignments, const std::vector<std::string>& unknown, const std::string& switching_pin) const
+      -> unsigned
   {
     unsigned possibilities = 0U;
     while (true) {
-      if (!_switching_pin.empty()) {
-        assignments[_switching_pin] = false;
+      if (!switching_pin.empty()) {
+        assignments[switching_pin] = false;
         const auto zero = value(root, assignments);
-        assignments[_switching_pin] = true;
+        assignments[switching_pin] = true;
         possibilities |= zero != value(root, assignments) ? 2U : 1U;
       } else {
         possibilities |= value(root, assignments) ? 2U : 1U;
@@ -291,23 +294,38 @@ class BooleanExpression
     }
   }
 
-  std::string_view _expression;
+  std::string _expression;
   std::size_t _position = 0U;
   std::vector<BooleanNode> _nodes;
   std::map<std::string, bool> _variables;
-  std::string _switching_pin;
+  std::optional<std::size_t> _root;
 };
+
+// Syntax is independent of the library generation and instance case facts. The
+// cache owns immutable trees only; assignments and sensitization remain local
+// to each evaluation. Thread ownership also covers parallel timing workers.
+auto compiledExpression(const std::string& expression) -> std::shared_ptr<const BooleanExpression>
+{
+  thread_local std::unordered_map<std::string, std::shared_ptr<const BooleanExpression>> syntax;
+  if (const auto found = syntax.find(expression); found != syntax.end())
+    return found->second;
+  auto parsed = std::make_shared<const BooleanExpression>(expression);
+  if (syntax.size() >= kMaxCompiledExpressions)
+    syntax.clear();
+  syntax.emplace(expression, parsed);
+  return parsed;
+}
 
 }  // namespace
 
 auto FastStaCondition::evaluate(const std::string& expression, const PinValueLookup& lookup) -> FastStaLogicValue
 {
-  return expression.empty() ? FastStaLogicValue::kOne : BooleanExpression(expression).evaluate(lookup);
+  return expression.empty() ? FastStaLogicValue::kOne : compiledExpression(expression)->evaluate(lookup);
 }
 
 auto FastStaCondition::isSensitized(const std::string& expression, const std::string& switching_pin, const PinValueLookup& lookup) -> FastStaLogicValue
 {
-  return expression.empty() || switching_pin.empty() ? FastStaLogicValue::kInvalid : BooleanExpression(expression).evaluate(lookup, switching_pin);
+  return expression.empty() || switching_pin.empty() ? FastStaLogicValue::kInvalid : compiledExpression(expression)->evaluate(lookup, switching_pin);
 }
 
 }  // namespace icts

@@ -2,30 +2,30 @@ icts_add_test_executable(
   icts_test_data_manager_adapter_fast_sta
   SOURCES
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTATest.cc
+    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAClockWireGeometryTest.cc
+    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAClockRouteClearanceTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAPowerTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAIncrementalTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTALifecycleTest.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/fixture/FastSTATestModel.cc
     ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTAInputFactsTest.cc
-    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTACharTest.cc
-    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTATrialTest.cc
+    ${ICTS_TEST}/data_manager/adapter/fast_sta/FastSTALogicPreparationTest.cc
   LIBS
     icts_source_data_manager_adapter_fast_sta
     icts_source_data_manager_adapter_sdc
     ista_sdc_frontend
     ista_data_manager
     icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-    icts_source_data_manager_adapter_fast_sta_clock_sizing
     icts_source_data_manager_adapter_fast_sta_power
     icts_source_data_manager_adapter_fast_sta_timing
-    icts_source_module_optimization_preparation
+    icts_source_module_routing_helper
 )
 
 target_include_directories(
   icts_test_data_manager_adapter_fast_sta
   PRIVATE
   ${ICTS_SOURCE}/data_manager/adapter/fast_sta/clock_net_parasitic
-  ${ICTS_SOURCE}/data_manager/adapter/fast_sta/clock_sizing
+  ${ICTS_SOURCE}/data_manager/adapter/fast_sta/clock_state
   ${ICTS_SOURCE}/data_manager/adapter/fast_sta/power
   ${ICTS_SOURCE}/data_manager/adapter/fast_sta/timing
 )

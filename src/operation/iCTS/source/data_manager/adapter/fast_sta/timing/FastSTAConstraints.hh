@@ -49,7 +49,7 @@ struct FastStaClockGateModel;
 class FastStaConstraints
 {
  public:
-  static auto prepare(FastStaContext& context) -> std::optional<std::string>;
+  static auto prepare(FastStaContext& context, const FastStaContext* complete_source = nullptr) -> std::optional<std::string>;
   static auto caseLookup(const FastStaContext& context, const std::string& inst_name) -> FastStaCondition::PinValueLookup;
   static auto gateActive(const FastStaContext& context, const std::string& inst_name, const FastStaClockGateModel& gate) -> FastStaLogicValue;
   static auto matches(const FastStaContext& context, const SdcObjectRef& object, FastStaNodeId node_id, const std::string& clock_name = {}) -> bool;

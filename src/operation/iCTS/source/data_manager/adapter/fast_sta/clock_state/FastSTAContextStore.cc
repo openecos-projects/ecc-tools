@@ -31,10 +31,8 @@
 #include <vector>
 
 #include "FastSTAClockNetParasitic.hh"
-#include "FastSTAClockSizingEdit.hh"
 #include "FastSTAClockState.hh"
-#include "clock_sizing/FastSTAIncremental.hh"
-#include "power/FastSTAPower.hh"
+#include "FastSTADirtyRegion.hh"
 #include "timing/FastSTAClockTiming.hh"
 #include "timing/FastSTATiming.hh"
 
@@ -45,6 +43,7 @@ FastSTA::ContextStore::LogicTimingSnapshot::LogicTimingSnapshot(FastStaNodeId no
       scalar(node.timing),
       early(node.early_timing),
       late(node.late_timing),
+      clock_worst_slew(node.clock_worst_slew_timing),
       tagged_early(node.tagged_early_timing),
       tagged_late(node.tagged_late_timing)
 {
@@ -56,6 +55,7 @@ void FastSTA::ContextStore::LogicTimingSnapshot::swap(FastStaContext& context)
   std::swap(scalar, node.timing);
   std::swap(early, node.early_timing);
   std::swap(late, node.late_timing);
+  std::swap(clock_worst_slew, node.clock_worst_slew_timing);
   std::swap(tagged_early, node.tagged_early_timing);
   std::swap(tagged_late, node.tagged_late_timing);
 }
@@ -104,8 +104,11 @@ FastSTA::ContextStore::ClockTopologySnapshot::ClockTopologySnapshot(const FastSt
       initial_outputs(context.initial_buffer_outputs),
       inputs(context.buffer_input_node_id_by_inst),
       outputs(context.buffer_output_node_id_by_inst),
+      clock_cell_inputs(context.clock_cell_inputs_by_output),
+      clock_cell_outputs(context.clock_cell_output_by_input),
       case_values(context.case_values),
       io_caps(context.unconstrained_io_caps),
+      clock_receiver_liberty_by_master(context.clock_receiver_liberty_by_master),
       constraints(context.constraints),
       clock_sources(context.clock_source_node_ids),
       owned_nodes(context.owned_clock_node_ids),
@@ -117,7 +120,12 @@ FastSTA::ContextStore::ClockTopologySnapshot::ClockTopologySnapshot(const FastSt
       source(context.source_node_id),
       clock_name(context.clock_name),
       period(context.clock_period_ns),
-      owner_scope(context.owner_clock_scope_available)
+      owner_scope(context.owner_clock_scope_available),
+      has_resident_owned_clock_nodes(context.has_resident_owned_clock_nodes),
+      has_reconvergent_clock_cells(context.has_reconvergent_clock_cells),
+      clock_overlay_membership(context.clock_overlay_membership),
+      clock_scopes(context.clock_scopes),
+      active_clock_scope_index(context.active_clock_scope_index)
 {
   for (FastStaNodeId id = 0U; id < context.input_node_count; ++id) {
     if (!complete_nodes.contains(id)) {
@@ -172,8 +180,11 @@ void FastSTA::ContextStore::ClockTopologySnapshot::swap(FastStaContext& context)
   std::swap(initial_outputs, context.initial_buffer_outputs);
   std::swap(inputs, context.buffer_input_node_id_by_inst);
   std::swap(outputs, context.buffer_output_node_id_by_inst);
+  std::swap(clock_cell_inputs, context.clock_cell_inputs_by_output);
+  std::swap(clock_cell_outputs, context.clock_cell_output_by_input);
   std::swap(case_values, context.case_values);
   std::swap(io_caps, context.unconstrained_io_caps);
+  std::swap(clock_receiver_liberty_by_master, context.clock_receiver_liberty_by_master);
   std::swap(constraints, context.constraints);
   std::swap(clock_sources, context.clock_source_node_ids);
   std::swap(owned_nodes, context.owned_clock_node_ids);
@@ -186,50 +197,15 @@ void FastSTA::ContextStore::ClockTopologySnapshot::swap(FastStaContext& context)
   std::swap(clock_name, context.clock_name);
   std::swap(period, context.clock_period_ns);
   std::swap(owner_scope, context.owner_clock_scope_available);
+  std::swap(has_resident_owned_clock_nodes, context.has_resident_owned_clock_nodes);
+  std::swap(has_reconvergent_clock_cells, context.has_reconvergent_clock_cells);
+  std::swap(clock_overlay_membership, context.clock_overlay_membership);
+  std::swap(clock_scopes, context.clock_scopes);
+  std::swap(active_clock_scope_index, context.active_clock_scope_index);
 }
 
-FastSTA::ContextStore::ClockTrialNodeSnapshot::ClockTrialNodeSnapshot(FastStaNodeId node_id, const FastStaNode& node)
-    : id(node_id),
-      timing(node.timing),
-      early(node.early_timing),
-      late(node.late_timing),
-      power{node.internal_power_w, node.leakage_power_w, node.area_um2},
-      inactive(node.clock_inactive)
-{
-}
-
-void FastSTA::ContextStore::ClockTrialNodeSnapshot::swap(FastStaContext& context)
-{
-  auto& node = context.nodes.at(id);
-  std::swap(node.timing, timing);
-  std::swap(node.early_timing, early);
-  std::swap(node.late_timing, late);
-  std::swap(node.internal_power_w, power.at(0U));
-  std::swap(node.leakage_power_w, power.at(1U));
-  std::swap(node.area_um2, power.at(2U));
-  std::swap(node.clock_inactive, inactive);
-}
-
-FastSTA::ContextStore::ClockTrialNetSnapshot::ClockTrialNetSnapshot(FastStaNetId net_id, FastStaNet& net)
-    : id(net_id),
-      drivers(std::move(net.driver_timing_by_state)),
-      switching_power_w(net.switching_power_w),
-      max_cap_pf(net.max_cap_pf),
-      cap_limit_from_master(net.cap_limit_from_master)
-{
-}
-
-void FastSTA::ContextStore::ClockTrialNetSnapshot::swap(FastStaContext& context)
-{
-  auto& net = context.nets.at(id);
-  std::swap(net.driver_timing_by_state, drivers);
-  std::swap(net.switching_power_w, switching_power_w);
-  std::swap(net.max_cap_pf, max_cap_pf);
-  std::swap(net.cap_limit_from_master, cap_limit_from_master);
-}
-
-FastSTA::ContextStore::TimingEditSnapshot::TimingEditSnapshot(FastStaContext& context, const std::vector<FastStaBufferMasterChange>& changes,
-                                                              const FastStaDirtyRegion* region, const std::vector<FastStaNodeId>* affected_logic)
+FastSTA::ContextStore::TimingEditSnapshot::TimingEditSnapshot(FastStaContext& context, const FastStaDirtyRegion* region,
+                                                              const std::vector<FastStaNodeId>* affected_logic)
     : skew(context.skew),
       summary(context.timing_summary),
       power(context.power),
@@ -237,8 +213,7 @@ FastSTA::ContextStore::TimingEditSnapshot::TimingEditSnapshot(FastStaContext& co
       timing_valid(context.timing_valid),
       power_valid(context.power_valid),
       logic_tags_valid(context.logic_tags_valid),
-      clock_timing_valid(context.clock_timing_valid),
-      clock_trial_active(context.clock_trial_active)
+      clock_timing_valid(context.clock_timing_valid)
 {
   // Only explicit recovery from an invalid starting state needs a cold
   // snapshot. Normal complete updates keep unchanged logic topology/RC resident.
@@ -246,52 +221,14 @@ FastSTA::ContextStore::TimingEditSnapshot::TimingEditSnapshot(FastStaContext& co
     cold_state = std::make_unique<FastStaContext>(context);
     return;
   }
-  const bool prepared_clock_trial = affected_logic == nullptr && context.power_valid;
   std::unordered_set<FastStaNodeId> node_ids(region->node_ids.begin(), region->node_ids.end());
   std::unordered_set<FastStaNetId> net_ids(region->net_ids.begin(), region->net_ids.end());
-  std::unordered_set<FastStaNodeId> changed_node_ids;
-  std::unordered_set<FastStaNetId> additional_net_ids;
-  for (const auto& change : changes) {
-    const auto& changed_node = context.nodes.at(change.node_id);
-    const auto input = context.buffer_input_node_id_by_inst.at(changed_node.inst_name);
-    const auto output = context.buffer_output_node_id_by_inst.at(changed_node.inst_name);
-    node_ids.insert(input);
-    node_ids.insert(output);
-    changed_node_ids.insert(input);
-    changed_node_ids.insert(output);
-    const auto incoming = context.nodes.at(input).incoming_net_id;
-    if (incoming < context.nets.size() && net_ids.insert(incoming).second) {
-      additional_net_ids.insert(incoming);
-    }
-    for (const auto net_id : context.nodes.at(output).output_net_ids) {
-      if (net_ids.insert(net_id).second) {
-        additional_net_ids.insert(net_id);
-      }
-    }
-  }
-  nodes.reserve(prepared_clock_trial ? changed_node_ids.size() : node_ids.size());
-  if (prepared_clock_trial) {
-    clock_nodes.reserve(node_ids.size() - changed_node_ids.size());
-    clock_nets.reserve(net_ids.size());
-  }
+  nodes.reserve(node_ids.size());
   for (const auto id : node_ids) {
-    if (prepared_clock_trial && !changed_node_ids.contains(id)) {
-      clock_nodes.emplace_back(id, context.nodes.at(id));
-    } else {
-      nodes.emplace_back(id, context.nodes.at(id));
-    }
+    nodes.emplace_back(id, context.nodes.at(id));
   }
-  const auto& load_update_ids = region->load_update_net_ids.empty() ? region->net_ids : region->load_update_net_ids;
-  const std::unordered_set<FastStaNetId> load_update_nets(load_update_ids.begin(), load_update_ids.end());
   for (const auto id : net_ids) {
-    if (prepared_clock_trial && !load_update_nets.contains(id) && !additional_net_ids.contains(id)) {
-      // Regional propagation resets these drivers before reading them.
-      // Keep their unchanged topology/RC resident and move the old result
-      // into the undo record. Load-changing nets retain the full RC state.
-      clock_nets.emplace_back(id, context.nets.at(id));
-    } else {
-      nets.emplace_back(id, context.nets.at(id));
-    }
+    nets.emplace_back(id, context.nets.at(id));
   }
   if (!context.power_valid) {
     for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
@@ -308,8 +245,7 @@ FastSTA::ContextStore::TimingEditSnapshot::TimingEditSnapshot(FastStaContext& co
   }
   for (std::size_t index = 0; index < context.timing_arcs.size(); ++index) {
     const auto& arc = context.timing_arcs.at(index);
-    const auto& arc_nodes = prepared_clock_trial ? changed_node_ids : node_ids;
-    if (arc_nodes.contains(arc.from_node_id) || arc_nodes.contains(arc.to_node_id)) {
+    if (node_ids.contains(arc.from_node_id) || node_ids.contains(arc.to_node_id)) {
       arcs.emplace_back(index, arc);
     }
   }
@@ -339,12 +275,6 @@ void FastSTA::ContextStore::TimingEditSnapshot::swap(FastStaContext& context)
   for (auto& [id, net] : nets) {
     std::swap(context.nets.at(id), net);
   }
-  for (auto& state : clock_nodes) {
-    state.swap(context);
-  }
-  for (auto& state : clock_nets) {
-    state.swap(context);
-  }
   for (auto& [id, arc] : arcs) {
     std::swap(context.timing_arcs.at(id), arc);
   }
@@ -371,7 +301,6 @@ void FastSTA::ContextStore::TimingEditSnapshot::swap(FastStaContext& context)
   std::swap(context.clock_timing_valid, clock_timing_valid);
   std::swap(context.power_valid, power_valid);
   std::swap(context.logic_tags_valid, logic_tags_valid);
-  std::swap(context.clock_trial_active, clock_trial_active);
 }
 
 void FastSTA::ContextStore::ContextTransaction::activate(FastStaContext& context, bool pending)
@@ -389,49 +318,6 @@ void FastSTA::ContextStore::ContextTransaction::activate(FastStaContext& context
     }
   }
   pending_active = pending;
-}
-
-auto FastSTA::ContextStore::applyBufferMasters(FastStaContext& context, const std::vector<FastStaBufferMasterChange>& changes, bool update_power,
-                                               ContextTransaction* transaction) -> bool
-{
-  if (!FastStaIncremental::validateBufferMasterChanges(context, changes)) {
-    return false;
-  }
-  if (!context.timing_valid || ((!context.constraints.clocks.empty()) && !context.logic_tags_valid)) {
-    if (transaction != nullptr) {
-      return false;
-    }
-    TimingEditSnapshot original(context, changes);
-    if (!FastStaIncremental::changeBufferMasters(context, changes) || !FastStaTiming::update(context) || (update_power && !FastStaPower::update(context))) {
-      original.swap(context);
-      return false;
-    }
-    context.timing_summary.used_full_rebuild = true;
-    context.timing_summary.fallback_reason = "master_edit_fallback:prior_timing_state_unavailable";
-    return true;
-  }
-  const auto region = FastStaIncremental::describeBufferMasterRegion(context, changes);
-  if (!region.has_value()) {
-    return false;
-  }
-  const auto affected_logic = FastStaTiming::collectAffectedLogicNodes(context, *region);
-  if (!affected_logic.has_value()) {
-    return false;
-  }
-  TimingEditSnapshot original(context, changes, &*region, &*affected_logic);
-  const auto changed = FastStaIncremental::changeBufferMastersIncremental(context, changes);
-  if (!changed.has_value() || !FastStaTiming::updateRegion(context, *changed)
-      || (update_power && !(original.power_valid ? FastStaPower::updatePreparedRegion(context, *changed) : FastStaPower::update(context)))) {
-    original.swap(context);
-    return false;
-  }
-  if (!update_power) {
-    context.power_valid = false;
-  }
-  if (transaction != nullptr) {
-    transaction->edits.push_back(std::move(original));
-  }
-  return true;
 }
 
 }  // namespace icts

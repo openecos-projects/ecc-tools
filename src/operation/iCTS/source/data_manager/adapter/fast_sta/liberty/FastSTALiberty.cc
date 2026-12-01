@@ -62,7 +62,7 @@ auto convertLibTimeToNs(idb::LibCell* lib_cell, double time_value) -> double
 
 auto queryLibPortCapacitancePf(idb::LibCell* lib_cell, idb::LibPort* lib_port) -> std::optional<double>
 {
-  if (lib_cell == nullptr || lib_port == nullptr || lib_port->isInput() == 0U) {
+  if (lib_cell == nullptr || lib_port == nullptr || (lib_port->isInput() == 0U && lib_port->isInout() == 0U)) {
     return std::nullopt;
   }
 
@@ -318,6 +318,20 @@ auto appendPowerArcTables(idb::LibCell* lib_cell, idb::LibPowerArcSet* power_arc
   }
 }
 
+auto applyWaveformConvention(FastStaLibertyCell& cell, idb::LibLibrary& library) -> void
+{
+  cell.input_threshold_rise = percentOrDefault(library.get_input_threshold_pct_rise(), 0.5);
+  cell.input_threshold_fall = percentOrDefault(library.get_input_threshold_pct_fall(), 0.5);
+  cell.output_threshold_rise = percentOrDefault(library.get_output_threshold_pct_rise(), 0.5);
+  cell.output_threshold_fall = percentOrDefault(library.get_output_threshold_pct_fall(), 0.5);
+  cell.slew_lower_threshold_rise = percentOrDefault(library.get_slew_lower_threshold_pct_rise(), 0.3);
+  cell.slew_lower_threshold_fall = percentOrDefault(library.get_slew_lower_threshold_pct_fall(), 0.3);
+  cell.slew_upper_threshold_rise = percentOrDefault(library.get_slew_upper_threshold_pct_rise(), 0.7);
+  cell.slew_upper_threshold_fall = percentOrDefault(library.get_slew_upper_threshold_pct_fall(), 0.7);
+  if (const auto derate = library.get_slew_derate_from_library(); std::isfinite(derate) && derate > 0.0)
+    cell.slew_derate_from_library = derate;
+}
+
 auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::LibPort* input_override = nullptr, idb::LibPort* output_override = nullptr,
                                std::optional<idb::LibArc::TimingType> timing_type = std::nullopt) -> std::optional<FastStaLibertyCell>
 {
@@ -387,17 +401,6 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
       .output_cap_limit_pf = output_cap_limit_pf.value_or(0.0),
       .input_slew_limit_ns = input_slew_limit_ns.value_or(0.0),
       .output_slew_limit_ns = output_slew_limit_ns.value_or(0.0),
-      .input_threshold_rise = owner_lib != nullptr ? percentOrDefault(owner_lib->get_input_threshold_pct_rise(), 0.5) : 0.5,
-      .input_threshold_fall = owner_lib != nullptr ? percentOrDefault(owner_lib->get_input_threshold_pct_fall(), 0.5) : 0.5,
-      .output_threshold_rise = owner_lib != nullptr ? percentOrDefault(owner_lib->get_output_threshold_pct_rise(), 0.5) : 0.5,
-      .output_threshold_fall = owner_lib != nullptr ? percentOrDefault(owner_lib->get_output_threshold_pct_fall(), 0.5) : 0.5,
-      .slew_lower_threshold_rise = owner_lib != nullptr ? percentOrDefault(owner_lib->get_slew_lower_threshold_pct_rise(), 0.3) : 0.3,
-      .slew_lower_threshold_fall = owner_lib != nullptr ? percentOrDefault(owner_lib->get_slew_lower_threshold_pct_fall(), 0.3) : 0.3,
-      .slew_upper_threshold_rise = owner_lib != nullptr ? percentOrDefault(owner_lib->get_slew_upper_threshold_pct_rise(), 0.7) : 0.7,
-      .slew_upper_threshold_fall = owner_lib != nullptr ? percentOrDefault(owner_lib->get_slew_upper_threshold_pct_fall(), 0.7) : 0.7,
-      .slew_derate_from_library = owner_lib != nullptr && owner_lib->get_slew_derate_from_library() > 0.0
-                                      ? owner_lib->get_slew_derate_from_library()
-                                      : 1.0,
       .area_um2 = area_um2.value_or(0.0),
       .voltage_v = owner_lib != nullptr ? owner_lib->get_nom_voltage() : 0.0,
       .leakage_power_w = calcLeakagePowerW(lib_cell),
@@ -415,6 +418,9 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
       .input_cap_profile_available = true,
   };
 
+  if (owner_lib != nullptr) {
+    applyWaveformConvention(cell, *owner_lib);
+  }
   const auto timing_arc_sets = matchingArcSets(lib_cell, input_port_name, output_port_name, timing_type);
   idb::LibArc* preferred_arc = nullptr;
   std::size_t variant_index = 0U;
@@ -503,6 +509,28 @@ auto extractCellArcFromLibCell(Wrapper& wrapper, idb::LibCell* lib_cell, idb::Li
 
 }  // namespace
 
+auto FastStaLiberty::extractReceiverCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>
+{
+  auto* lib_cell = wrapper.findLibertyCell(cell_master);
+  if (lib_cell == nullptr || lib_cell->get_owner_lib() == nullptr)
+    return std::nullopt;
+  auto& library = *lib_cell->get_owner_lib();
+  FastStaLibertyCell receiver;
+  receiver.library_name = library.get_lib_name();
+  receiver.cell_master = cell_master;
+  applyWaveformConvention(receiver, library);
+  return receiver;
+}
+
+auto FastStaReceiverCellCache::get(Wrapper& wrapper, const std::string& cell_master) -> const FastStaLibertyCell*
+{
+  auto [entry, inserted] = _cells.try_emplace(cell_master);
+  if (inserted) {
+    entry->second = FastStaLiberty::extractReceiverCell(wrapper, cell_master);
+  }
+  return entry->second ? &*entry->second : nullptr;
+}
+
 auto FastStaLiberty::extractBufferCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>
 {
   auto* lib_cell = wrapper.findLibertyCell(cell_master);
@@ -521,7 +549,7 @@ auto FastStaLiberty::extractCellArc(Wrapper& wrapper, const std::string& cell_ma
   }
   auto* input = lib_cell->get_cell_port_or_port_bus(input_port.c_str());
   auto* output = lib_cell->get_cell_port_or_port_bus(output_port.c_str());
-  if (input == nullptr || output == nullptr || input->isInput() == 0U || output->isOutput() == 0U) {
+  if (input == nullptr || output == nullptr || (input->isInput() == 0U && input->isInout() == 0U) || (output->isOutput() == 0U && output->isInout() == 0U)) {
     return std::nullopt;
   }
   return extractCellArcFromLibCell(wrapper, lib_cell, input, output);

@@ -24,7 +24,7 @@
 
 #include <memory>
 
-#include "stage/StageSummary.hh"
+#include "summary/StageSummary.hh"
 
 namespace icts {
 

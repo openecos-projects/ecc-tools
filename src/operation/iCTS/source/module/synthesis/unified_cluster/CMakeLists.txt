@@ -1,0 +1,39 @@
+add_library(
+  icts_source_module_synthesis_unified_cluster
+  ClusterLevel.cc
+  ClusterRouting.cc
+  CostDrivenKMeans.cc
+  DriverCandidatePlacement.cc
+  MacroCrossings.cc
+  TierTimingModel.cc
+  TopologyClosure.cc
+  TopologyMaterialization.cc
+  UnifiedClusterEngine.cc
+  UnifiedClusterInputs.cc
+)
+
+target_link_libraries(
+  icts_source_module_synthesis_unified_cluster
+  PUBLIC
+  icts_source_data_manager_adapter_fast_sta
+  icts_source_data_manager_adapter_fast_sta_timing
+  icts_source_data_manager_adapter_fast_sta_liberty_model
+  icts_source_data_manager_adapter_fast_sta_liberty
+  icts_source_module_routing_helper
+  icts_source_module_routing_local_legalization
+  icts_source_data_manager_spatial
+  icts_source_module_synthesis_topology
+  PRIVATE
+  icts_source_data_manager_config
+  icts_source_data_manager_io
+  icts_source_module_routing_flute
+  icts_source_module_synthesis_topology_buffer
+  icts_source_toolkit_logger
+)
+
+target_include_directories(
+  icts_source_module_synthesis_unified_cluster
+  PUBLIC
+  ${ICTS_SOURCE}
+  ${ICTS_MODULE}
+)

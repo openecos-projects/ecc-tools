@@ -25,6 +25,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -35,6 +36,7 @@
 
 #include "FastSTA.hh"
 #include "FastSTAClockTiming.hh"
+#include "FastSTADriverResponseMemo.hh"
 #include "clock_state/FastSTAClockState.hh"
 
 namespace icts {
@@ -136,6 +138,7 @@ struct CellResponse
 
 struct LogicResponseCache
 {
+  std::optional<FastStaDriverResponseMemo::Frame> driver_memo = std::nullopt;
   std::vector<std::vector<CellResponse>> cell_responses;
   std::vector<std::array<std::array<std::optional<FastStaDmpDriverResult>, 2U>, 2U>> net_drivers;
   std::vector<std::array<std::array<std::vector<FastStaDmpLoadResult>, 2U>, 2U>> net_loads;
@@ -145,14 +148,18 @@ auto LogicNetLoad(const FastStaContext& context, const FastStaNet& net) -> doubl
 auto ProposedDelta(const std::unordered_map<FastStaNodeId, double>& deltas, FastStaNodeId node_id) -> double;
 auto TimingSources(const LogicAnalysis& analysis, FastStaNodeId node, std::size_t transition, bool early) -> std::span<const FastStaTimingPoint>;
 auto MakeLogicPreparation(const FastStaContext& context) -> std::shared_ptr<const FastStaLogicPreparation>;
-auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result) -> bool;
+auto PrepareLogicTopology(FastStaContext& context) -> bool;
+auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result,
+                     const LogicResponseCache* response_cache = nullptr) -> bool;
 auto SeedLogicRootSlew(const FastStaContext& context, const std::vector<std::size_t>& indegree, LogicAnalysis& result) -> void;
 auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& traversal, LogicAnalysis& result, LogicResponseCache* response_cache = nullptr,
                           const LogicAnalysis* slew_analysis = nullptr) -> bool;
 auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas) -> LogicAnalysis;
-auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const std::vector<std::vector<LogicEdge>>& outgoing)
-    -> std::vector<bool>;
-auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> LogicAnalysis;
+auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const std::vector<std::vector<LogicEdge>>& outgoing,
+                        const std::vector<FastStaNodeId>* changed_launch_clocks = nullptr) -> std::vector<bool>;
+auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region,
+                        const std::vector<FastStaNodeId>* changed_launch_clocks = nullptr,
+                        const std::function<void(const std::vector<bool>&)>& before_logic = {}) -> LogicAnalysis;
 auto FillLogicSummary(const FastStaContext& context, const LogicAnalysis& analysis, FastStaTimingSummary& summary) -> void;
 auto PublishLogicAnalysis(FastStaContext& context, LogicAnalysis analysis) -> void;
 }  // namespace fast_sta

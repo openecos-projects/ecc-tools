@@ -24,9 +24,11 @@
 #pragma once
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "spatial/CellPlacement.hh"
 #include "spatial/Point.hh"
 namespace icts {
 class Pin;
@@ -46,6 +48,26 @@ enum class InstType
   kUnknown
 };
 
+// The placement status the input DEF declared for an instance, mirrored here so the clock-tree
+// passes can decide what they are allowed to touch without reaching back into iDB. The spelling
+// matches idb::IdbPlacementStatus deliberately: a status that has no counterpart here (kNone,
+// kMax) maps to kUnknown, and kUnknown is treated as "not editable" by every caller.
+enum class PlacementStatus
+{
+  kFixed,     // DEF said FIXED: neither position nor master may change
+  kCover,     // bump / cover class: physical constraint, not CTS's to edit
+  kPlaced,    // placed but not fixed: CTS may move and resize
+  kUnplaced,  // not placed yet: CTS places it anyway
+  kUnknown    // never resolved, or a status with no counterpart: treat as not editable
+};
+
+// Stored coordinates retain the imported/legacy convention. Master-derived pins
+// use the explicitly known canonical orientation; missing orientation is not N.
+enum class InstPinGeometry
+{
+  kStored,
+  kMaster
+};
 class Inst
 {
  public:
@@ -65,12 +87,27 @@ class Inst
   auto get_cell_master() const -> const std::string& { return _cell_master; }
   auto get_type() const -> InstType { return _type; }
   auto get_location() const -> const Point<int>& { return _location; }
+  auto get_pin_geometry() const -> InstPinGeometry { return _pin_geometry; }
+  auto get_orientation() const -> std::optional<CellOrientation> { return _orientation; }
+  auto get_placement_status() const -> PlacementStatus { return _placement_status; }
+  auto is_dont_touch() const -> bool { return _dont_touch; }
+  auto is_size_only() const -> bool { return _size_only; }
 
   // Setter
   auto set_name(const std::string& name) -> void { _name = name; }
   auto set_cell_master(const std::string& cell_master) -> void { _cell_master = cell_master; }
   auto set_type(InstType type) -> void { _type = type; }
   auto set_location(const Point<int>& location) -> void { _location = location; }
+  auto set_pin_geometry(InstPinGeometry geometry) -> void { _pin_geometry = geometry; }
+  auto set_orientation(std::optional<CellOrientation> orientation) -> void { _orientation = orientation; }
+  auto set_master_pin_geometry(CellOrientation orientation) -> void
+  {
+    _pin_geometry = InstPinGeometry::kMaster;
+    _orientation = orientation;
+  }
+  auto set_placement_status(PlacementStatus status) -> void { _placement_status = status; }
+  auto set_dont_touch(bool dont_touch) -> void { _dont_touch = dont_touch; }
+  auto set_size_only(bool size_only) -> void { _size_only = size_only; }
 
   auto get_pins() const -> const std::vector<Pin*>& { return _pins; }
   auto get_pins() -> std::vector<Pin*>& { return _pins; }
@@ -101,7 +138,15 @@ class Inst
   std::string _cell_master = "";
   InstType _type = InstType::kUnknown;
   Point<int> _location = Point<int>(-1, -1);
+  InstPinGeometry _pin_geometry = InstPinGeometry::kStored;
+  std::optional<CellOrientation> _orientation;
   std::vector<Pin*> _pins;
+  PlacementStatus _placement_status = PlacementStatus::kUnknown;
+  // User constraints that forbid editing this instance. Both default to false, and their absence is
+  // only safe because InstEditAuthority refuses to edit while the constraint source is unreadable;
+  // see docs/plans/10-21-cts-inst-editing-safety.md section 1.3.
+  bool _dont_touch = false;
+  bool _size_only = false;
 };
 
 }  // namespace icts

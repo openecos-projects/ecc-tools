@@ -41,7 +41,7 @@
 #include "LibParserCpp.hh"
 #include "Logger.hh"
 #include "Wrapper.hh"
-#include "adapter/sdc/ClockTrace.hh"
+#include "adapter/sdc/clock_trace/ClockTrace.hh"
 #include "builder.h"
 #include "def_service.h"
 #include "design/Clock.hh"
@@ -672,7 +672,7 @@ class Wrapper::CtsClockReader
     // and it runs again for pins outside the traced path.
     for (const auto& clock_target : clock_targets) {
       for (const auto& step : clock_target.propagation_steps) {
-        if (step.kind != ClockTracePropagationKind::kClockMux) {
+        if (step.kind != ClockTracePropagationKind::kClockMux && step.kind != ClockTracePropagationKind::kModeSelectedMux) {
           continue;
         }
         auto* cts_inst = _design->findInst(step.inst_name);
@@ -687,6 +687,7 @@ class Wrapper::CtsClockReader
  private:
   auto clearClockReadData() -> void
   {
+    _wrapper->_clock_wire_occupancy.reset();
     _wrapper->_cts2idb_inst_map.clear();
     _wrapper->_idb2cts_inst_map.clear();
     _wrapper->_cts2idb_net_map.clear();
@@ -810,6 +811,192 @@ class Wrapper::CtsClockReader
     return clock;
   }
 
+  static auto toClockPropagationKind(ClockTracePropagationKind kind) -> ClockPropagationKind
+  {
+    switch (kind) {
+      case ClockTracePropagationKind::kBuffer:
+        return ClockPropagationKind::kBuffer;
+      case ClockTracePropagationKind::kInverter:
+        return ClockPropagationKind::kInverter;
+      case ClockTracePropagationKind::kClockGate:
+        return ClockPropagationKind::kClockGate;
+      case ClockTracePropagationKind::kIoPad:
+        return ClockPropagationKind::kIoPad;
+      case ClockTracePropagationKind::kClockMux:
+      case ClockTracePropagationKind::kModeSelectedMux:
+        return ClockPropagationKind::kClockMux;
+    }
+    return ClockPropagationKind::kBuffer;
+  }
+
+  auto materializeTracedNet(idb::IdbNetList* idb_net_list, const std::string& net_name, std::unordered_map<std::string, Net*>& cts_net_by_name) -> Net*
+  {
+    if (const auto iter = cts_net_by_name.find(net_name); iter != cts_net_by_name.end()) {
+      return iter->second;
+    }
+    auto* idb_net = idb_net_list->find_net(net_name);
+    auto* cts_net = buildNetFromIdbNet(idb_net);
+    if (cts_net != nullptr) {
+      cts_net->set_driver(nullptr);
+      cts_net->set_loads({});
+      cts_net_by_name.emplace(net_name, cts_net);
+    }
+    return cts_net;
+  }
+
+  auto materializeTracedPin(idb::IdbPin* idb_pin) -> Pin*
+  {
+    if (idb_pin == nullptr) {
+      return nullptr;
+    }
+    Inst* cts_inst = nullptr;
+    if (auto* idb_inst = idb_pin->get_instance(); idb_inst != nullptr) {
+      cts_inst = buildInstFromIdbInst(idb_inst);
+      if (cts_inst == nullptr) {
+        return nullptr;
+      }
+    } else if (!idb_pin->is_io_pin()) {
+      return nullptr;
+    }
+    auto* cts_pin = buildOrFindPinFromIdbPin(idb_pin, cts_inst);
+    if (cts_pin != nullptr && cts_inst != nullptr) {
+      cts_inst->add_pin(cts_pin);
+    }
+    return cts_pin;
+  }
+
+  auto populateTracedClockSource(Clock* clock, const std::string& clock_name, idb::IdbNetList* idb_net_list, idb::IdbNet* source_idb_net,
+                                 std::unordered_map<std::string, Net*>& cts_net_by_name) -> Net*
+  {
+    auto* source_cts_net = materializeTracedNet(idb_net_list, source_idb_net->get_net_name(), cts_net_by_name);
+    const auto source_pins = collectIdbClockNetPins(*_wrapper, source_idb_net);
+    auto* source_pin = materializeTracedPin(source_pins.driver);
+    if (source_cts_net == nullptr || source_pin == nullptr) {
+      return nullptr;
+    }
+    source_pin->set_net(source_cts_net);
+    source_cts_net->set_driver(source_pin);
+    clock->set_clock_source(source_pin);
+    clock->set_clock_source_net(source_cts_net);
+    for (auto* idb_ignore_pin : source_pins.ignore_loads) {
+      if (!attachIgnoreLoad(clock_name, source_cts_net, idb_ignore_pin)) {
+        return nullptr;
+      }
+    }
+    return source_cts_net;
+  }
+
+  auto addTracedPropagationSteps(Clock* clock, const ClockTraceClockTarget& clock_target, Net* source_cts_net, idb::IdbNetList* idb_net_list,
+                                 std::unordered_map<std::string, Net*>& cts_net_by_name, std::unordered_set<Pin*>& explicit_inputs,
+                                 std::unordered_set<const Inst*>& mode_selected_muxes) -> bool
+  {
+    for (const auto& step : clock_target.propagation_steps) {
+      auto* idb_inst = findIdbInstOrError(clock_target.clock_name, step.inst_name);
+      auto* input_idb_pin = findIdbInstPinOrError(clock_target.clock_name, idb_inst, step.input_pin_name);
+      auto* output_idb_pin = findIdbInstPinOrError(clock_target.clock_name, idb_inst, step.output_pin_name);
+      if ((!step.clock_name.empty() && step.clock_name != clock_target.clock_name) || idb_inst == nullptr || input_idb_pin == nullptr
+          || output_idb_pin == nullptr || input_idb_pin->get_net() == nullptr || output_idb_pin->get_net() == nullptr
+          || input_idb_pin->get_net()->get_net_name() != step.input_net_name || output_idb_pin->get_net()->get_net_name() != step.output_net_name) {
+        CTSLOG.warn(Loc::current(), "CTS clock read failed for clock \"", clock_target.clock_name,
+                    "\": propagation trace evidence no longer matches iDB for inst \"", step.inst_name, "\".");
+        return false;
+      }
+      auto* input_net = materializeTracedNet(idb_net_list, step.input_net_name, cts_net_by_name);
+      auto* output_net = materializeTracedNet(idb_net_list, step.output_net_name, cts_net_by_name);
+      auto* input_pin = materializeTracedPin(input_idb_pin);
+      auto* output_pin = materializeTracedPin(output_idb_pin);
+      auto* cts_inst = _design->findInst(step.inst_name);
+      if (input_net == nullptr || output_net == nullptr || input_pin == nullptr || output_pin == nullptr || cts_inst == nullptr) {
+        return false;
+      }
+      const bool mode_selected_mux = step.kind == ClockTracePropagationKind::kModeSelectedMux;
+      if (mode_selected_mux) {
+        mode_selected_muxes.insert(cts_inst);
+      }
+      if (step.kind == ClockTracePropagationKind::kClockMux || mode_selected_mux || step.kind == ClockTracePropagationKind::kIoPad) {
+        // LEF marks a pad's PAD pin bidirectional, and an undecidable-select stage is not
+        // classified as a mux by liberty alone. The trace step is the evidence for how
+        // this instance takes part in the clock network, so it decides the model shape.
+        if (step.kind == ClockTracePropagationKind::kIoPad) {
+          input_pin->set_type(PinType::kIn);
+        } else if (!cts_inst->is_mux()) {
+          cts_inst->set_type(InstType::kMux);
+        }
+      }
+      input_pin->set_net(input_net);
+      output_pin->set_net(output_net);
+      input_net->add_load(input_pin);
+      if (output_net->get_driver() != nullptr && output_net->get_driver() != output_pin) {
+        return false;
+      }
+      output_net->set_driver(output_pin);
+      explicit_inputs.insert(input_pin);
+      if (input_net != source_cts_net) {
+        clock->add_net(input_net);
+      }
+      if (output_net != source_cts_net) {
+        clock->add_net(output_net);
+      }
+      const auto kind = toClockPropagationKind(step.kind);
+      const auto arc_status = clock->addPropagationArc({.inst = cts_inst,
+                                                        .input_pin = input_pin,
+                                                        .output_pin = output_pin,
+                                                        .kind = kind,
+                                                        .origin = ClockPropagationOrigin::kTracedInput,
+                                                        .path_buffer_weight = kind == ClockPropagationKind::kClockGate ? 0 : 1,
+                                                        .mode_selected_mux = mode_selected_mux});
+      if (!arc_status.ok()) {
+        CTSLOG.warn(Loc::current(), "CTS clock read failed for clock \"", clock_target.clock_name, "\": ", arc_status.message, ".");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  auto populateTracedTerminalNets(Clock* clock, const ClockTraceClockTarget& clock_target, Net* source_cts_net, idb::IdbNetList* idb_net_list,
+                                  std::unordered_map<std::string, Net*>& cts_net_by_name, const std::unordered_set<Pin*>& explicit_inputs,
+                                  const std::unordered_set<const Inst*>& mode_selected_muxes) -> bool
+  {
+    std::vector<Pin*> terminal_loads;
+    for (const auto& terminal_net_name : clock_target.terminal_net_names) {
+      auto* idb_net = idb_net_list->find_net(terminal_net_name);
+      auto* cts_net = materializeTracedNet(idb_net_list, terminal_net_name, cts_net_by_name);
+      if (idb_net == nullptr || cts_net == nullptr) {
+        return false;
+      }
+      const auto pins = collectIdbClockNetPins(*_wrapper, idb_net);
+      auto* driver = materializeTracedPin(pins.driver);
+      if (driver == nullptr || (cts_net->get_driver() != nullptr && cts_net->get_driver() != driver)) {
+        return false;
+      }
+      driver->set_net(cts_net);
+      cts_net->set_driver(driver);
+      for (auto* idb_load : pins.loads) {
+        auto* load = materializeTracedPin(idb_load);
+        if (load == nullptr) {
+          return false;
+        }
+        load->set_net(cts_net);
+        cts_net->add_load(load);
+        // An unselected mux input still loads its physical net.
+        if ((!explicit_inputs.contains(load) && !mode_selected_muxes.contains(load->get_inst()))
+            || (load->get_inst() != nullptr && load->get_inst()->is_clock_gate())) {
+          terminal_loads.push_back(load);
+        }
+      }
+      for (auto* idb_ignore_pin : pins.ignore_loads) {
+        if (!attachIgnoreLoad(clock_target.clock_name, cts_net, idb_ignore_pin)) {
+          return false;
+        }
+      }
+      if (cts_net != source_cts_net) {
+        clock->add_net(cts_net);
+      }
+    }
+    clock->set_loads(terminal_loads);
+    return true;
+  }
+
   auto buildTracedClockFromTraceTarget(const ClockTraceClockTarget& clock_target, idb::IdbNet* source_idb_net) -> Clock*
   {
     if (source_idb_net == nullptr || clock_target.terminal_net_names.empty()) {
@@ -830,165 +1017,21 @@ class Wrapper::CtsClockReader
     if (idb_net_list == nullptr) {
       return nullptr;
     }
-    std::unordered_map<std::string, Net*> cts_net_by_name;
-    auto materialize_net = [&](const std::string& net_name) -> Net* {
-      if (const auto iter = cts_net_by_name.find(net_name); iter != cts_net_by_name.end()) {
-        return iter->second;
-      }
-      auto* idb_net = idb_net_list->find_net(net_name);
-      auto* cts_net = buildNetFromIdbNet(idb_net);
-      if (cts_net != nullptr) {
-        cts_net->set_driver(nullptr);
-        cts_net->set_loads({});
-        cts_net_by_name.emplace(net_name, cts_net);
-      }
-      return cts_net;
-    };
-    auto materialize_pin = [&](idb::IdbPin* idb_pin) -> Pin* {
-      if (idb_pin == nullptr) {
-        return nullptr;
-      }
-      Inst* cts_inst = nullptr;
-      if (auto* idb_inst = idb_pin->get_instance(); idb_inst != nullptr) {
-        cts_inst = buildInstFromIdbInst(idb_inst);
-        if (cts_inst == nullptr) {
-          return nullptr;
-        }
-      } else if (!idb_pin->is_io_pin()) {
-        return nullptr;
-      }
-      auto* cts_pin = buildOrFindPinFromIdbPin(idb_pin, cts_inst);
-      if (cts_pin != nullptr && cts_inst != nullptr) {
-        cts_inst->add_pin(cts_pin);
-      }
-      return cts_pin;
-    };
 
-    auto* source_cts_net = materialize_net(source_idb_net->get_net_name());
-    const auto source_pins = collectIdbClockNetPins(*_wrapper, source_idb_net);
-    auto* source_pin = materialize_pin(source_pins.driver);
-    if (source_cts_net == nullptr || source_pin == nullptr) {
+    std::unordered_map<std::string, Net*> cts_net_by_name;
+    auto* source_cts_net = populateTracedClockSource(clock, clock_target.clock_name, idb_net_list, source_idb_net, cts_net_by_name);
+    if (source_cts_net == nullptr) {
       return nullptr;
-    }
-    source_pin->set_net(source_cts_net);
-    source_cts_net->set_driver(source_pin);
-    clock->set_clock_source(source_pin);
-    clock->set_clock_source_net(source_cts_net);
-    for (auto* idb_ignore_pin : source_pins.ignore_loads) {
-      if (!attachIgnoreLoad(clock_target.clock_name, source_cts_net, idb_ignore_pin)) {
-        return nullptr;
-      }
     }
 
     std::unordered_set<Pin*> explicit_inputs;
-    for (const auto& step : clock_target.propagation_steps) {
-      auto* idb_inst = findIdbInstOrError(clock_target.clock_name, step.inst_name);
-      auto* input_idb_pin = findIdbInstPinOrError(clock_target.clock_name, idb_inst, step.input_pin_name);
-      auto* output_idb_pin = findIdbInstPinOrError(clock_target.clock_name, idb_inst, step.output_pin_name);
-      if ((!step.clock_name.empty() && step.clock_name != clock_target.clock_name) || idb_inst == nullptr || input_idb_pin == nullptr
-          || output_idb_pin == nullptr || input_idb_pin->get_net() == nullptr || output_idb_pin->get_net() == nullptr
-          || input_idb_pin->get_net()->get_net_name() != step.input_net_name || output_idb_pin->get_net()->get_net_name() != step.output_net_name) {
-        CTSLOG.warn(Loc::current(), "CTS clock read failed for clock \"", clock_target.clock_name,
-                    "\": propagation trace evidence no longer matches iDB for inst \"", step.inst_name, "\".");
-        return nullptr;
-      }
-      auto* input_net = materialize_net(step.input_net_name);
-      auto* output_net = materialize_net(step.output_net_name);
-      auto* input_pin = materialize_pin(input_idb_pin);
-      auto* output_pin = materialize_pin(output_idb_pin);
-      auto* cts_inst = _design->findInst(step.inst_name);
-      if (input_net == nullptr || output_net == nullptr || input_pin == nullptr || output_pin == nullptr || cts_inst == nullptr) {
-        return nullptr;
-      }
-      if (step.kind == ClockTracePropagationKind::kClockMux || step.kind == ClockTracePropagationKind::kIoPad) {
-        // LEF marks a pad's PAD pin bidirectional, and an undecidable-select stage is not
-        // classified as a mux by liberty alone. The trace step is the evidence for how
-        // this instance takes part in the clock network, so it decides the model shape.
-        if (step.kind == ClockTracePropagationKind::kIoPad) {
-          input_pin->set_type(PinType::kIn);
-        } else if (!cts_inst->is_mux()) {
-          cts_inst->set_type(InstType::kMux);
-        }
-      }
-      input_pin->set_net(input_net);
-      output_pin->set_net(output_net);
-      input_net->add_load(input_pin);
-      if (output_net->get_driver() != nullptr && output_net->get_driver() != output_pin) {
-        return nullptr;
-      }
-      output_net->set_driver(output_pin);
-      explicit_inputs.insert(input_pin);
-      if (input_net != source_cts_net) {
-        clock->add_net(input_net);
-      }
-      if (output_net != source_cts_net) {
-        clock->add_net(output_net);
-      }
-      ClockPropagationKind kind = ClockPropagationKind::kBuffer;
-      switch (step.kind) {
-        case ClockTracePropagationKind::kBuffer:
-          kind = ClockPropagationKind::kBuffer;
-          break;
-        case ClockTracePropagationKind::kInverter:
-          kind = ClockPropagationKind::kInverter;
-          break;
-        case ClockTracePropagationKind::kClockGate:
-          kind = ClockPropagationKind::kClockGate;
-          break;
-        case ClockTracePropagationKind::kIoPad:
-          kind = ClockPropagationKind::kIoPad;
-          break;
-        case ClockTracePropagationKind::kClockMux:
-          kind = ClockPropagationKind::kClockMux;
-          break;
-      }
-      const auto arc_status = clock->addPropagationArc({.inst = cts_inst,
-                                                        .input_pin = input_pin,
-                                                        .output_pin = output_pin,
-                                                        .kind = kind,
-                                                        .origin = ClockPropagationOrigin::kTracedInput,
-                                                        .path_buffer_weight = kind == ClockPropagationKind::kClockGate ? 0 : 1});
-      if (!arc_status.ok()) {
-        CTSLOG.warn(Loc::current(), "CTS clock read failed for clock \"", clock_target.clock_name, "\": ", arc_status.message, ".");
-        return nullptr;
-      }
+    std::unordered_set<const Inst*> mode_selected_muxes;
+    if (!addTracedPropagationSteps(clock, clock_target, source_cts_net, idb_net_list, cts_net_by_name, explicit_inputs, mode_selected_muxes)) {
+      return nullptr;
     }
-
-    std::vector<Pin*> terminal_loads;
-    for (const auto& terminal_net_name : clock_target.terminal_net_names) {
-      auto* idb_net = idb_net_list->find_net(terminal_net_name);
-      auto* cts_net = materialize_net(terminal_net_name);
-      if (idb_net == nullptr || cts_net == nullptr) {
-        return nullptr;
-      }
-      const auto pins = collectIdbClockNetPins(*_wrapper, idb_net);
-      auto* driver = materialize_pin(pins.driver);
-      if (driver == nullptr || (cts_net->get_driver() != nullptr && cts_net->get_driver() != driver)) {
-        return nullptr;
-      }
-      driver->set_net(cts_net);
-      cts_net->set_driver(driver);
-      for (auto* idb_load : pins.loads) {
-        auto* load = materialize_pin(idb_load);
-        if (load == nullptr) {
-          return nullptr;
-        }
-        load->set_net(cts_net);
-        cts_net->add_load(load);
-        if (!explicit_inputs.contains(load) || (load->get_inst() != nullptr && load->get_inst()->is_clock_gate())) {
-          terminal_loads.push_back(load);
-        }
-      }
-      for (auto* idb_ignore_pin : pins.ignore_loads) {
-        if (!attachIgnoreLoad(clock_target.clock_name, cts_net, idb_ignore_pin)) {
-          return nullptr;
-        }
-      }
-      if (cts_net != source_cts_net) {
-        clock->add_net(cts_net);
-      }
+    if (!populateTracedTerminalNets(clock, clock_target, source_cts_net, idb_net_list, cts_net_by_name, explicit_inputs, mode_selected_muxes)) {
+      return nullptr;
     }
-    clock->set_loads(terminal_loads);
     return clock;
   }
 
@@ -1015,8 +1058,30 @@ class Wrapper::CtsClockReader
     const auto classification = classifyCtsInstFromIdbInst(*_wrapper, idb_inst);
     cts_inst->set_type(classification.type);
     cts_inst->set_location(Wrapper::idbToCts(*coord));
+    // Mirror the DEF's placement status so later passes can tell a cell they may move from one they
+    // may not. A status with no CTS counterpart maps to kUnknown, and every caller treats that as
+    // "not editable", so an unrecognised status can never be mistaken for a free one.
+    cts_inst->set_placement_status(toCtsPlacementStatus(idb_inst->get_status()));
     bindIdbInst(idb_inst, cts_inst);
     return cts_inst;
+  }
+
+  // DEF placement status, mirrored into the CTS instance. kNone and kMax have no counterpart: they
+  // mean the design never resolved the instance, which is not the same as leaving it free.
+  static auto toCtsPlacementStatus(idb::IdbPlacementStatus status) -> PlacementStatus
+  {
+    switch (status) {
+      case idb::IdbPlacementStatus::kFixed:
+        return PlacementStatus::kFixed;
+      case idb::IdbPlacementStatus::kCover:
+        return PlacementStatus::kCover;
+      case idb::IdbPlacementStatus::kPlaced:
+        return PlacementStatus::kPlaced;
+      case idb::IdbPlacementStatus::kUnplaced:
+        return PlacementStatus::kUnplaced;
+      default:
+        return PlacementStatus::kUnknown;
+    }
   }
 
   auto buildOrFindPinFromIdbPin(idb::IdbPin* idb_pin, Inst* cts_inst) -> Pin*

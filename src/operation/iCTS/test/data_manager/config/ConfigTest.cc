@@ -103,5 +103,17 @@ TEST(ConfigTest, InvalidRoutingLayerItemFails)
   EXPECT_NE(config.get_last_error().find("invalid unsigned integer list value for key \"routing_layer\""), std::string::npos);
 }
 
+TEST(ConfigTest, MissingConfigFileFailsWithPathDiagnostic)
+{
+  const auto missing_path = writeConfigFile("missing_target.json", "{}").parent_path() / "does_not_exist.json";
+  std::error_code error_code;
+  std::filesystem::remove(missing_path, error_code);
+  icts::Config config;
+
+  EXPECT_FALSE(config.init(missing_path.string()));
+  EXPECT_NE(config.get_last_error().find("failed to open iCTS config file"), std::string::npos);
+  EXPECT_NE(config.get_last_error().find(missing_path.string()), std::string::npos);
+}
+
 }  // namespace
 }  // namespace icts_test

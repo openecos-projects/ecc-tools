@@ -5,9 +5,8 @@ add_library(
 
 target_link_libraries(
   icts_source_module_synthesis_distribution
-  PUBLIC
-  icts_source_data_manager_design
   PRIVATE
+  icts_source_data_manager_design
   icts_source_data_manager_io
   icts_source_data_manager_spatial
   icts_source_module_synthesis_realization

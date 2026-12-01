@@ -55,7 +55,7 @@ class LayerPolicy
     kRegularSink,
     kMacroSink,
     kRootBuffer,
-    kHTreeBuffer,
+    kTopologyBuffer,
     kRouteSegment
   };
 

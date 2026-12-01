@@ -24,13 +24,15 @@
 #include "Router.hh"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "ClockRouteSegmentRC.hh"
+#include "ClockRouteObstacles.hh"
 #include "Inst.hh"
 #include "LocalLegalization.hh"
 #include "Logger.hh"
@@ -40,60 +42,11 @@
 #include "Point.hh"
 #include "RoutingTerminal.hh"
 #include "SteinerTree.hh"
-#include "bound_skew_tree/BSTRouter.hh"
-#include "concurrent_bst_salt/CBSRouter.hh"
 #include "flute/FLUTERouter.hh"
 #include "geometry/Geometry.hh"
-#include "salt/SALTRouter.hh"
 
 namespace icts {
 namespace {
-
-auto ValidateClockRouteSegmentRc(const ClockRouteSegmentRc& route_segment_rc) -> void
-{
-  if (route_segment_rc.dbu_per_um <= 0) {
-    CTSLOG.error(Loc::current(), "Router: DBU-per-micron is unavailable for RC-tree construction.");
-  }
-  if (!std::isfinite(route_segment_rc.resistance_per_um_ohm) || route_segment_rc.resistance_per_um_ohm <= 0.0) {
-    CTSLOG.error(Loc::current(), "Router: clock route segment resistance must be positive for RC-tree construction.");
-  }
-  if (!std::isfinite(route_segment_rc.capacitance_per_um_pf) || route_segment_rc.capacitance_per_um_pf <= 0.0) {
-    CTSLOG.error(Loc::current(), "Router: clock route segment capacitance must be positive for RC-tree construction.");
-  }
-}
-
-auto QueryArcParasitics(int route_distance_dbu, const ClockRouteSegmentRc& route_segment_rc) -> std::pair<double, double>
-{
-  const auto route_distance_um = static_cast<double>(std::max(route_distance_dbu, 0)) / static_cast<double>(route_segment_rc.dbu_per_um);
-  if (route_distance_um <= 0.0) {
-    return {0.0, 0.0};
-  }
-
-  const auto resistance = route_distance_um * route_segment_rc.resistance_per_um_ohm;
-  const auto capacitance = route_distance_um * route_segment_rc.capacitance_per_um_pf;
-  return {resistance, capacitance};
-}
-
-auto ResolveVertexName(const Router::ClockSteinerTreeType::NodeType& node, const Router::RCTreeType& rc_tree) -> std::string
-{
-  if (!node.name.empty() && !rc_tree.hasVertex(node.name)) {
-    return node.name;
-  }
-
-  const auto base_name = node.is_terminal ? std::string("terminal_") : std::string("steiner_");
-  auto name = base_name + std::to_string(node.id);
-  std::size_t suffix = 0;
-  while (rc_tree.hasVertex(name)) {
-    ++suffix;
-    name = base_name + std::to_string(node.id) + "_" + std::to_string(suffix);
-  }
-  return name;
-}
-
-auto GetWireDistance(const Router::ClockSteinerTreeType::EdgeType& edge) -> int
-{
-  return std::max(edge.distance, edge.routed_distance);
-}
 
 auto WriteBackPinLocations(const std::vector<Pin*>& pins, const std::vector<Point<int>>& points) -> void
 {
@@ -111,7 +64,7 @@ auto WriteBackPinLocations(const std::vector<Pin*>& pins, const std::vector<Poin
   }
 }
 
-auto MakeTerminal(Pin* pin) -> Router::ClockTerminal
+auto MakeTerminal(const Pin* pin) -> Router::ClockTerminal
 {
   Router::ClockTerminal terminal;
   if (pin == nullptr) {
@@ -209,53 +162,6 @@ auto BuildClockStarTree(const Router::ClockTerminal& driver_terminal, const std:
   return route_tree.validate() ? route_tree : Router::ClockSteinerTreeType{};
 }
 
-auto BuildClockRCTree(const Router::ClockSteinerTreeType& tree, const ClockRouteSegmentRc& route_segment_rc) -> Router::RCTreeType
-{
-  Router::RCTreeType rc_tree;
-  if (tree.node_count() == 0) {
-    return rc_tree;
-  }
-
-  ValidateClockRouteSegmentRc(route_segment_rc);
-  if (!tree.validate()) {
-    CTSLOG.error(Loc::current(), "Routing tree is invalid before RCTree conversion.");
-  }
-
-  rc_tree.reserveVertices(tree.node_count());
-  rc_tree.reserveArcs(tree.edge_count());
-
-  std::vector<std::size_t> node_to_vertex_id(tree.node_count(), Router::RCTreeType::kInvalidId);
-  for (const auto& node : tree.get_nodes()) {
-    auto vertex_name = ResolveVertexName(node, rc_tree);
-    auto vertex_id = rc_tree.addVertex(vertex_name, node.is_terminal, node.pin_cap);
-    if (vertex_id == Router::RCTreeType::kInvalidId) {
-      CTSLOG.error(Loc::current(), "Failed to add RCTree vertex for routing node: ", vertex_name);
-    }
-    node_to_vertex_id.at(node.id) = vertex_id;
-  }
-
-  rc_tree.setRoot(node_to_vertex_id.at(tree.get_root()));
-
-  for (const auto& edge : tree.get_edges()) {
-    auto source_vertex_id = node_to_vertex_id.at(edge.source_node_id);
-    auto sink_vertex_id = node_to_vertex_id.at(edge.target_node_id);
-    if (source_vertex_id == Router::RCTreeType::kInvalidId || sink_vertex_id == Router::RCTreeType::kInvalidId) {
-      CTSLOG.error(Loc::current(), "Routing edge endpoint is missing during RCTree conversion.");
-    }
-
-    const auto [arc_resistance, arc_capacitance] = QueryArcParasitics(GetWireDistance(edge), route_segment_rc);
-    auto arc_id = rc_tree.addArc(source_vertex_id, sink_vertex_id, arc_resistance, arc_capacitance);
-    if (arc_id == Router::RCTreeType::kInvalidId) {
-      CTSLOG.error(Loc::current(), "Failed to add RCTree arc when converting routing tree edge ", edge.id);
-    }
-  }
-
-  if (!rc_tree.validate()) {
-    CTSLOG.error(Loc::current(), "Constructed RCTree is invalid after routing conversion.");
-  }
-  return rc_tree;
-}
-
 }  // namespace
 
 auto Router::buildFluteTree(const ClockTerminal& driver_terminal, const std::vector<ClockTerminal>& load_terminals) -> Router::ClockSteinerTreeType
@@ -263,19 +169,19 @@ auto Router::buildFluteTree(const ClockTerminal& driver_terminal, const std::vec
   return FLUTERouter::buildTree(driver_terminal, LegalizeFluteLoadTerminals(driver_terminal, load_terminals));
 }
 
-auto Router::buildSaltTree(const ClockTerminal& driver_terminal, const std::vector<ClockTerminal>& load_terminals) -> Router::ClockSteinerTreeType
+auto Router::installClockRouteObstructions(std::vector<ClockWireRect> vertical_blocked, std::vector<ClockWireRect> horizontal_blocked,
+                                           std::vector<ClockWireRect> via_blocked) -> void
 {
-  return SALTRouter::buildTree(driver_terminal, load_terminals);
+  if (vertical_blocked.empty() && horizontal_blocked.empty() && via_blocked.empty()) {
+    ClockRouteObstacles::install(nullptr);
+    return;
+  }
+  ClockRouteObstacles::install(std::make_shared<const ClockRouteObstacles>(std::move(vertical_blocked), std::move(horizontal_blocked), std::move(via_blocked)));
 }
 
-auto Router::buildBstTree(const std::vector<ClockTerminal>& load_terminals, const BSTRoutingConfig& parameters) -> Router::ClockSteinerTreeType
+auto Router::clearClockRouteObstructions() -> void
 {
-  return BSTRouter::buildTree(load_terminals, parameters);
-}
-
-auto Router::buildCbsTree(const std::vector<ClockTerminal>& load_terminals, const BSTRoutingConfig& parameters) -> Router::ClockSteinerTreeType
-{
-  return CBSRouter::buildTree(load_terminals, parameters);
+  ClockRouteObstacles::install(nullptr);
 }
 
 auto Router::buildClockNetTree(const Net& net) -> Router::ClockSteinerTreeType
@@ -304,6 +210,26 @@ auto Router::buildClockNetTree(const Net& net) -> Router::ClockSteinerTreeType
   return buildFluteTree(driver_terminal, load_terminals);
 }
 
+auto Router::buildRoutedClockNetTree(const Net& net) -> ClockSteinerTreeType
+{
+  if (net.get_driver() == nullptr) {
+    return {};
+  }
+  const auto driver = MakeTerminal(net.get_driver());
+  std::set<std::pair<int, int>> locations{{driver.location.get_x(), driver.location.get_y()}};
+  std::vector<ClockTerminal> loads;
+  loads.reserve(net.get_loads().size());
+  for (const auto* load : net.get_loads()) {
+    if (load != nullptr && locations.emplace(load->get_location().get_x(), load->get_location().get_y()).second) {
+      loads.push_back(MakeTerminal(load));
+    }
+  }
+  // FastSTA attaches co-located terminals to the same route vertex. Moving
+  // them apart here would create geometry that was never priced by clustering.
+  const auto topology = loads.size() < 2U ? BuildClockStarTree(driver, loads) : FLUTERouter::buildTree(driver, loads);
+  return RouteClockTree(topology);
+}
+
 auto Router::legalizePins(std::vector<Pin*>& movable_pins, const std::vector<Pin*>& fixed_pins, const LegalizationRegion& feasible_region,
                           const LegalizationRegion& block_region) -> Router::LegalizationOutput
 {
@@ -323,11 +249,6 @@ auto Router::legalizePins(std::vector<Pin*>& movable_pins, const std::vector<Pin
     WriteBackPinLocations(movable_pins, result.legalized_points);
   }
   return result;
-}
-
-auto Router::buildRCTree(const ClockSteinerTreeType& clock_tree, const ClockRouteSegmentRc& route_segment_rc) -> Router::RCTreeType
-{
-  return BuildClockRCTree(clock_tree, route_segment_rc);
 }
 
 }  // namespace icts

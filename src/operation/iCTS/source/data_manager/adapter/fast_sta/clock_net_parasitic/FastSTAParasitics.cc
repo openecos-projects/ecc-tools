@@ -39,10 +39,11 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockState.hh"
+#include "FastSTAClockWire.hh"
 #include "Logger.hh"
 #include "design/Net.hh"
 #include "io/Wrapper.hh"
-#include "routing/SteinerTree.hh"
+#include "wire/SteinerTree.hh"
 
 namespace icts {
 namespace {
@@ -251,6 +252,7 @@ auto updateGroundCouplingTotals(FastStaNetParasitic& parasitic) -> void
 
 auto resetNetParasitic(FastStaNetParasitic& parasitic) -> void
 {
+  parasitic.terminal_cell_masters.clear();
   parasitic.rc_nodes.clear();
   parasitic.rc_edges.clear();
   parasitic.rc_node_id_by_name.clear();
@@ -264,6 +266,7 @@ auto resetNetParasitic(FastStaNetParasitic& parasitic) -> void
   parasitic.timing_coupling_factor = 0.0;
   parasitic.total_cap_pf = 0.0;
   parasitic.driver_total_cap_pf = 0.0;
+  parasitic.lateral_cap_pf = 0.0;
   parasitic.pre_reduced_pi_elmore = false;
   parasitic.valid = false;
 }
@@ -293,6 +296,8 @@ auto appendRcEdgeWithCapacitanceProfile(FastStaContext& context, FastStaNetParas
   parasitic.rc_nodes.at(to_id).wire_cap_pf += capacitance_pf / 2.0;
   parasitic.rc_nodes.at(from_id).driver_wire_cap_pf += driver_capacitance_pf / 2.0;
   parasitic.rc_nodes.at(to_id).driver_wire_cap_pf += driver_capacitance_pf / 2.0;
+  parasitic.rc_nodes.at(from_id).lateral_cap_pf += capacitance_profile.edge_cap_pf / 2.0;
+  parasitic.rc_nodes.at(to_id).lateral_cap_pf += capacitance_profile.edge_cap_pf / 2.0;
 }
 
 auto appendRcEdgeWithElectricalValues(FastStaNetParasitic& parasitic, FastStaRcNodeId from_id, FastStaRcNodeId to_id, double resistance_ohm,
@@ -332,6 +337,7 @@ auto appendRcNode(FastStaContext& context, FastStaNet& net, const FastStaPoint& 
       .name = name,
       .terminal_node_id = kInvalidFastStaNodeId,
       .terminal_node_ids = {},
+      .location = point,
   });
   return rc_node_id;
 }
@@ -394,11 +400,6 @@ auto allNetTerminalsCoincident(const FastStaContext& context, const FastStaNet& 
   });
 }
 
-auto routedEdgeDistanceDbu(const ClockSteinerTree<int>::EdgeType& edge) -> int
-{
-  return std::max(edge.distance, edge.routed_distance);
-}
-
 auto updateNetLoad(FastStaContext& context, FastStaNet& net) -> void
 {
   if (!net.parasitic.rc_nodes.empty()) {
@@ -447,6 +448,10 @@ auto timingNodeCapPf(const FastStaContext& context, const FastStaRcNode& rc_node
     -> double
 {
   auto cap_pf = std::max(0.0, driver_cap ? rc_node.driver_wire_cap_pf : rc_node.wire_cap_pf);
+  // Early uses physical load. Late adds only the coplanar Miller increment
+  // (the isolated fallback keeps its legacy LEF fringe increment).
+  if (analysis_index == 1U)
+    cap_pf += std::max(0.0, rc_node.lateral_cap_pf);
   std::unordered_set<FastStaNodeId> terminals(rc_node.terminal_node_ids.begin(), rc_node.terminal_node_ids.end());
   if (rc_node.terminal_node_id != kInvalidFastStaNodeId) {
     terminals.insert(rc_node.terminal_node_id);
@@ -494,6 +499,28 @@ auto FastStaParasitics::buildNetParasiticFromSegments(FastStaContext& context, F
   context.timing_valid = false;
   context.power_valid = false;
 
+  if (net.external_pad_boundary) {
+    // The unlocated port names the fixed pad terminal. It is an electrical
+    // alias, not a route from the port's invalid coordinate to the die.
+    if (!segments.empty() || net.driver_node_id >= context.nodes.size() || net.load_node_ids.size() != 1U || net.load_node_ids.front() >= context.nodes.size())
+      return rejectParasitic(context, net, "external_pad_boundary_identity_or_geometry_invalid");
+    const auto load = net.load_node_ids.front();
+    const auto driver_location = context.nodes.at(net.driver_node_id).location;
+    const auto load_location = context.nodes.at(load).location;
+    const auto located = [](FastStaPoint point) -> bool { return point.x_dbu >= 0 && point.y_dbu >= 0; };
+    if (located(driver_location) == located(load_location))
+      return rejectParasitic(context, net, "external_pad_boundary_anchor_unavailable");
+    parasitic.root_rc_node_id = appendRcNode(context, net, located(driver_location) ? driver_location : load_location);
+    auto& root = parasitic.rc_nodes.at(parasitic.root_rc_node_id);
+    root.terminal_node_id = net.driver_node_id;
+    root.terminal_node_ids = {net.driver_node_id, load};
+    net.load_rc_node_ids = {parasitic.root_rc_node_id};
+    if (const auto issue = validateParasitic(context, net); issue.has_value())
+      return rejectParasitic(context, net, *issue);
+    updateNetLoad(context, net);
+    return true;
+  }
+
   if (segments.empty()) {
     if (!allNetTerminalsCoincident(context, net)) {
       return rejectParasitic(context, net, "segments_missing_for_noncoincident_terminals");
@@ -502,6 +529,10 @@ auto FastStaParasitics::buildNetParasiticFromSegments(FastStaContext& context, F
     if (!attachNetTerminals(context, net)) {
       resetNetParasitic(parasitic);
       return rejectParasitic(context, net, "terminal_attachment_failed");
+    }
+    if (net.domain == FastStaNetDomain::kClock) {
+      if (const auto issue = FastStaClockWire::expand(context, net); issue)
+        return rejectParasitic(context, net, *issue);
     }
     if (const auto issue = validateParasitic(context, net); issue.has_value()) {
       return rejectParasitic(context, net, *issue);
@@ -542,6 +573,11 @@ auto FastStaParasitics::buildNetParasiticFromSegments(FastStaContext& context, F
     resetNetParasitic(parasitic);
     return rejectParasitic(context, net, "terminal_attachment_failed");
   }
+  if (net.domain == FastStaNetDomain::kClock
+      && std::ranges::none_of(segments, [](const FastStaRcSegment& segment) -> bool { return segment.electrical_values_valid; })) {
+    if (const auto issue = FastStaClockWire::expand(context, net); issue)
+      return rejectParasitic(context, net, *issue);
+  }
   if (const auto issue = validateParasitic(context, net); issue.has_value()) {
     return rejectParasitic(context, net, *issue);
   }
@@ -549,76 +585,17 @@ auto FastStaParasitics::buildNetParasiticFromSegments(FastStaContext& context, F
   return true;
 }
 
-auto FastStaParasitics::buildNetParasiticFromRouteTree(FastStaContext& context, FastStaNetId net_id, const Net& net, const ClockSteinerTree<int>& route_tree)
-    -> bool
+auto FastStaParasitics::rejectPreexistingRoutedClocks(const FastStaContext& context) -> std::optional<std::string>
 {
-  if (net_id >= context.nets.size() || route_tree.node_count() == 0 || route_tree.edge_count() == 0) {
-    return false;
+  if (context.wrapper == nullptr) {
+    return std::nullopt;
   }
-  if (!route_tree.validate()) {
-    return false;
-  }
-  auto& fast_net = context.nets.at(net_id);
-  if (fast_net.name != net.get_name()) {
-    return false;
-  }
-
-  auto& parasitic = fast_net.parasitic;
-  resetNetParasitic(parasitic);
-  fast_net.load_rc_node_ids.clear();
-  context.timing_valid = false;
-  context.power_valid = false;
-
-  std::vector<FastStaRcNodeId> rc_node_by_route_node(route_tree.node_count(), kInvalidFastStaRcNodeId);
-  for (const auto& route_node : route_tree.get_nodes()) {
-    if (route_node.id >= rc_node_by_route_node.size()) {
-      return rejectParasitic(context, fast_net, "route_node_id_invalid");
+  for (const auto& net : context.nets) {
+    if (net.domain == FastStaNetDomain::kClock && context.wrapper->isPreexistingRoutedNet(net.name)) {
+      return "preexisting_routed_clock_net_unsupported:" + net.name;
     }
-
-    auto terminal_node_id = kInvalidFastStaNodeId;
-    if (route_node.is_terminal) {
-      const auto terminal_iter = context.node_id_by_name.find(route_node.name);
-      if (terminal_iter == context.node_id_by_name.end() || terminal_iter->second >= context.nodes.size()) {
-        return rejectParasitic(context, fast_net, "route_terminal_unresolved:" + route_node.name);
-      }
-      terminal_node_id = terminal_iter->second;
-    }
-
-    const auto rc_node_id = parasitic.rc_nodes.size();
-    rc_node_by_route_node.at(route_node.id) = rc_node_id;
-    parasitic.rc_node_id_by_name[route_node.name] = rc_node_id;
-    parasitic.rc_nodes.push_back(FastStaRcNode{
-        .name = route_node.name,
-        .terminal_node_id = terminal_node_id,
-        .terminal_node_ids = terminal_node_id == kInvalidFastStaNodeId ? std::vector<FastStaNodeId>{} : std::vector<FastStaNodeId>{terminal_node_id},
-    });
   }
-
-  for (const auto& route_edge : route_tree.get_edges()) {
-    if (route_edge.source_node_id >= rc_node_by_route_node.size() || route_edge.target_node_id >= rc_node_by_route_node.size()) {
-      return rejectParasitic(context, fast_net, "route_edge_endpoint_invalid");
-    }
-    const auto from_id = rc_node_by_route_node.at(route_edge.source_node_id);
-    const auto to_id = rc_node_by_route_node.at(route_edge.target_node_id);
-    if (from_id == kInvalidFastStaRcNodeId || to_id == kInvalidFastStaRcNodeId || from_id == to_id) {
-      return rejectParasitic(context, fast_net, "route_edge_identity_invalid");
-    }
-
-    const auto distance_dbu = routedEdgeDistanceDbu(route_edge);
-    appendRcEdgeWithCapacitanceProfile(context, parasitic, from_id, to_id, distance_dbu);
-  }
-
-  const auto root_route_node_id = route_tree.get_root();
-  if (root_route_node_id >= rc_node_by_route_node.size()) {
-    return rejectParasitic(context, fast_net, "route_root_invalid");
-  }
-  parasitic.root_rc_node_id = rc_node_by_route_node.at(root_route_node_id);
-  if (const auto issue = validateParasitic(context, fast_net); issue.has_value()) {
-    return rejectParasitic(context, fast_net, *issue);
-  }
-  updateGroundCouplingTotals(parasitic);
-  updateNetLoad(context, fast_net);
-  return true;
+  return std::nullopt;
 }
 
 auto FastStaParasitics::reduceToPiElmore(FastStaContext& context, FastStaNetId net_id) -> bool
@@ -627,6 +604,9 @@ auto FastStaParasitics::reduceToPiElmore(FastStaContext& context, FastStaNetId n
     return false;
   }
   auto& net = context.nets.at(net_id);
+  if (net.domain == FastStaNetDomain::kAbsorbed) {
+    return true;
+  }
   auto& parasitic = net.parasitic;
   parasitic.valid = false;
   // An absent RC graph is only a legitimate zero-wire model when every real
@@ -759,6 +739,9 @@ auto FastStaParasitics::reduceToPiElmore(FastStaContext& context, FastStaNetId n
     return result;
   };
 
+  parasitic.lateral_cap_pf = 0.0;
+  for (const auto& node : parasitic.rc_nodes)
+    parasitic.lateral_cap_pf += std::max(0.0, node.lateral_cap_pf);
   for (std::size_t analysis_index = 0U; analysis_index < 2U; ++analysis_index) {
     for (std::size_t transition_index = 0U; transition_index < 2U; ++transition_index) {
       std::vector<double> downstream_by_node;
@@ -785,9 +768,11 @@ auto FastStaParasitics::reduceToPiElmore(FastStaContext& context, FastStaNetId n
       }
       parasitic.driver_pi_by_timing.at(analysis_index).at(transition_index) = driver_result.pi;
       if (analysis_index == 1U && transition_index == 0U) {
-        parasitic.total_cap_pf = physical_result.total_cap_pf;
+        // Preserve nominal capacitance for the net's stored load and power.
+        // The electrical query can read the full late load from the pi models.
+        parasitic.total_cap_pf = std::max(0.0, physical_result.total_cap_pf - parasitic.lateral_cap_pf);
         parasitic.pi = physical_result.pi;
-        parasitic.driver_total_cap_pf = driver_result.total_cap_pf;
+        parasitic.driver_total_cap_pf = std::max(0.0, driver_result.total_cap_pf - parasitic.lateral_cap_pf);
         parasitic.driver_pi = driver_result.pi;
         for (std::size_t node_id = 0U; node_id < parasitic.rc_nodes.size(); ++node_id) {
           auto& node = parasitic.rc_nodes.at(node_id);

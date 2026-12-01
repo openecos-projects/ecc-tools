@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <exception>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -84,10 +85,14 @@ auto findLogicArcIndexes(const FastStaContext& context, const FastStaTimingArc& 
   if (cell == context.liberty_cell_by_master.end()) {
     return {};
   }
+  const auto& target = context.nodes.at(arc.to_node_id);
+  const auto lookup = FastStaConstraints::caseLookup(context, target.inst_name);
+  if (!target.three_state_function.empty() && FastStaCondition::evaluate(target.three_state_function, lookup) == FastStaLogicValue::kOne) {
+    return {};
+  }
   return SelectArcIndexes(cell->second, [&](const auto& candidate) -> bool {
     return candidate.from_port == arc.from_port && candidate.to_port == arc.to_port && !candidate.edge_triggered
-           && FastStaCondition::evaluate(candidate.when, FastStaConstraints::caseLookup(context, context.nodes.at(arc.to_node_id).inst_name))
-                  != FastStaLogicValue::kZero;
+           && FastStaCondition::evaluate(candidate.when, lookup) != FastStaLogicValue::kZero;
   });
 }
 
@@ -158,8 +163,15 @@ auto logicDriverPi(const FastStaContext& context, FastStaNodeId node_id, std::si
                                        : context.nets.at(*net_iter).parasitic.driver_pi_by_timing.at(analysis_index).at(transition_index);
 }
 
-auto logicDriverTiming(const FastStaContext& context, const FastStaTimingPoint& point, FastStaTransition transition, const FastStaPiModel& pi)
-    -> FastStaDmpDriverResult
+auto calculateDriver(const LogicResponseCache* cache, FastStaNodeId driver, const FastStaLibertyCell& cell, std::size_t arc, const FastStaPiModel& pi,
+                     FastStaTransition transition, double slew) -> FastStaDmpDriverResult
+{
+  return cache != nullptr && cache->driver_memo ? cache->driver_memo->calculate(driver, cell, arc, pi, transition, slew)
+                                                : FastStaDmpCeff::calcDriverTiming(cell, cell.timing_arcs.at(arc), pi, transition, slew);
+}
+
+auto logicDriverTiming(const FastStaContext& context, const FastStaTimingPoint& point, FastStaTransition transition, const FastStaPiModel& pi,
+                       const LogicResponseCache* cache) -> FastStaDmpDriverResult
 {
   const auto has_slew_driver = point.slew_driver_model_index != std::numeric_limits<std::size_t>::max()
                                && point.slew_driver_arc_variant_index != std::numeric_limits<std::size_t>::max();
@@ -169,11 +181,13 @@ auto logicDriverTiming(const FastStaContext& context, const FastStaTimingPoint& 
   const auto driver_is_launch = has_slew_driver ? point.slew_driver_is_launch : point.driver_is_launch;
   const FastStaLibertyArc* model = nullptr;
   const FastStaLibertyCell* cell = nullptr;
+  FastStaNodeId driver = kInvalidFastStaNodeId;
   if (driver_is_launch) {
     if (driver_model_index >= context.timing_launches.size()) {
       return {};
     }
     const auto& launch = context.timing_launches.at(driver_model_index);
+    driver = launch.output_node_id;
     const auto cell_iter = context.liberty_cell_by_master.find(launch.cell_master);
     cell = cell_iter == context.liberty_cell_by_master.end() ? nullptr : &cell_iter->second;
     if (cell != nullptr && driver_arc_variant_index < cell->timing_arcs.size()) {
@@ -187,6 +201,7 @@ auto logicDriverTiming(const FastStaContext& context, const FastStaTimingPoint& 
       return {};
     }
     const auto& arc = context.timing_arcs.at(driver_model_index);
+    driver = arc.to_node_id;
     const auto cell_iter = context.liberty_cell_by_master.find(arc.cell_master);
     cell = cell_iter == context.liberty_cell_by_master.end() ? nullptr : &cell_iter->second;
     if (cell != nullptr && driver_arc_variant_index < cell->timing_arcs.size()) {
@@ -199,7 +214,7 @@ auto logicDriverTiming(const FastStaContext& context, const FastStaTimingPoint& 
   if (model == nullptr || cell == nullptr) {
     return {};
   }
-  return FastStaDmpCeff::calcDriverTiming(*cell, *model, pi, transition, driver_input_slew_ns);
+  return calculateDriver(cache, driver, *cell, driver_arc_variant_index, pi, transition, driver_input_slew_ns);
 }
 
 }  // namespace
@@ -275,7 +290,8 @@ auto mergeLogicPoint(LogicAnalysis& analysis, FastStaNodeId node, FastStaTransit
 
 }  // namespace
 
-auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result) -> bool
+auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result,
+                     const LogicResponseCache* response_cache) -> bool
 {
   for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
     const auto& node = context.nodes.at(node_id);
@@ -372,8 +388,7 @@ auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<Fas
           }
           const auto analysis_index = early ? 0U : 1U;
           const auto driver_pi = logicDriverPi(context, launch.output_node_id, analysis_index, TransitionIndex(transition));
-          const auto driver
-              = FastStaDmpCeff::calcDriverTiming(cell_iter->second, cell_iter->second.timing_arcs.at(arc_index), driver_pi, transition, clock_timing.slew_ns);
+          const auto driver = calculateDriver(response_cache, launch.output_node_id, cell_iter->second, arc_index, driver_pi, transition, clock_timing.slew_ns);
           if (!driver.valid) {
             continue;
           }
@@ -497,6 +512,12 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
     }
     for (const auto& [node_id, edge] : traversal.incoming.at(target_node_id)) {
       if (edge.net) {
+        const auto& driver_node = context.nodes.at(node_id);
+        if (!driver_node.three_state_function.empty()
+            && FastStaCondition::evaluate(driver_node.three_state_function, FastStaConstraints::caseLookup(context, driver_node.inst_name))
+                   == FastStaLogicValue::kOne) {
+          continue;
+        }
         const auto& net = context.nets.at(edge.model_index);
         for (const auto transition : {FastStaTransition::kRise, FastStaTransition::kFall}) {
           const auto index = TransitionIndex(transition);
@@ -511,7 +532,7 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
               {
                 const std::scoped_lock driver_guard(net_locks.at(edge.model_index));
                 if (!cached_driver.has_value()) {
-                  cached_driver = logicDriverTiming(context, source, transition, driver_pi);
+                  cached_driver = logicDriverTiming(context, source, transition, driver_pi, response_cache);
                 }
               }
               const auto& driver = *cached_driver;
@@ -521,7 +542,9 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
               auto& load_timing = cached_loads.at(edge.load_index);
               if (!load_timing.valid) {
                 if (driver.valid) {
-                  load_timing = FastStaDmpCeff::calcLoadDelaySlew(driver, delay_ns, FindLoadLibertyCell(context, edge.to_node_id));
+                  const auto* receiver = FindLoadLibertyCell(context, edge.to_node_id);
+                  load_timing = response_cache->driver_memo ? response_cache->driver_memo->calculateLoad(node_id, edge.to_node_id, driver, delay_ns, receiver)
+                                                            : FastStaDmpCeff::calcLoadDelaySlew(driver, delay_ns, receiver);
                 } else if (source.slew_driver_model_index == std::numeric_limits<std::size_t>::max()
                            && source.driver_model_index == std::numeric_limits<std::size_t>::max()) {
                   load_timing = FastStaDmpCeff::calcInputPortDelaySlew(source.slew_ns, delay_ns, transition, FindLoadLibertyCell(context, edge.to_node_id));
@@ -597,7 +620,8 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
                   driver_slew_ns = response_iter->driver_slew_ns;
                   driver_valid = response_iter->valid;
                 } else {
-                  computed_driver = FastStaDmpCeff::calcDriverTiming(cell_iter->second, model, driver_pi, output_transition, source.slew_ns);
+                  computed_driver
+                      = calculateDriver(response_cache, edge.to_node_id, cell_iter->second, arc_index, driver_pi, output_transition, source.slew_ns);
                   gate_delay_ns = computed_driver.gate_delay_ns;
                   driver_slew_ns = computed_driver.driver_slew_ns;
                   driver_valid = computed_driver.valid;
@@ -673,11 +697,22 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
     }
     result.visited_logic_node_count += affected_level.size();
     std::atomic<bool> level_complete{true};
+    std::exception_ptr worker_exception;
 #pragma omp parallel for schedule(static) num_threads(worker_count)
     for (auto index = std::ptrdiff_t{0}; index < std::ssize(affected_level); ++index) {
-      if (!propagate_target(affected_level.at(static_cast<std::size_t>(index)))) {
-        level_complete.store(false, std::memory_order_relaxed);
+      try {
+        if (!propagate_target(affected_level.at(static_cast<std::size_t>(index)))) {
+          level_complete.store(false, std::memory_order_relaxed);
+        }
+      } catch (...) {
+#pragma omp critical
+        if (!worker_exception) {
+          worker_exception = std::current_exception();
+        }
       }
+    }
+    if (worker_exception) {
+      std::rethrow_exception(worker_exception);
     }
     if (!level_complete.load(std::memory_order_relaxed)) {
       return false;

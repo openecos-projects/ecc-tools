@@ -1,0 +1,188 @@
+/* Synthetic source-normalization models with independent receiver and driver limits. */
+library(ClockSourceNormalization) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit(1, pf);
+  voltage_unit : "1V";
+  nom_voltage : 1;
+  default_max_transition : 1;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+  lu_table_template(delay) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1("0.01, 1");
+    index_2("0, 1");
+  }
+  cell(CLOCK_PAD) {
+    pin(PAD) { direction : inout; capacitance : 0.01; }
+    pin(MODE) { direction : input; capacitance : 0.01; }
+    pin(C) {
+      direction : output;
+      function : "PAD";
+      timing() {
+        related_pin : "PAD";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "MODE";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+      timing() {
+        related_pin : "PAD";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!MODE";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.25, 0.25", "0.25, 0.25"); }
+        fall_transition(delay) { values("0.25, 0.25", "0.25, 0.25"); }
+      }
+    }
+  }
+  cell(CTS_REPEATER) {
+    pin(A) { direction : input; capacitance : 0.01; max_transition : 0.5; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 0.3;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+    }
+  }
+  cell(DFF_X1) {
+    pin(CLK) { direction : input; capacitance : 0.01; }
+  }
+  cell(MUX2_X1) {
+    pin(A1) { direction : input; capacitance : 0.01; max_transition : 0.5; }
+    pin(A2) { direction : input; capacitance : 0.01; }
+    pin(S) { direction : input; capacitance : 0.01; }
+    pin(Z) {
+      direction : output;
+      function : "(A1 & !S) | (A2 & S)";
+      max_capacitance : 0.1;
+      timing() {
+        related_pin : "A1";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!S";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+      timing() {
+        related_pin : "A2";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "S";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+      timing() {
+        related_pin : "S";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+    }
+  }
+  cell(MUX2_X2) {
+    pin(A1) { direction : input; capacitance : 0.02; max_transition : 0.5; }
+    pin(A2) { direction : input; capacitance : 0.01; }
+    pin(S) { direction : input; capacitance : 0.01; }
+    pin(Z) {
+      direction : output;
+      function : "(A1 & !S) | (A2 & S)";
+      max_capacitance : 0.4;
+      timing() {
+        related_pin : "A1";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!S";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+      timing() {
+        related_pin : "A2";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "S";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+      timing() {
+        related_pin : "S";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+    }
+  }
+  cell(MUX2_X3) {
+    pin(A1) { direction : input; capacitance : 0.03; max_transition : 0.5; }
+    pin(A2) { direction : input; capacitance : 0.01; }
+    pin(S) { direction : input; capacitance : 0.01; }
+    pin(Z) {
+      direction : output;
+      function : "(A1 & !S) | (A2 & S)";
+      max_capacitance : 0.5;
+      timing() {
+        related_pin : "A1";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!S";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+      timing() {
+        related_pin : "A2";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "S";
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+      timing() {
+        related_pin : "S";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        cell_fall(delay) { values("0.03125, 0.046875", "0.03125, 0.046875"); }
+        rise_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+        fall_transition(delay) { values("0.0625, 0.0625", "0.0625, 0.0625"); }
+      }
+    }
+  }
+}

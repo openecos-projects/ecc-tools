@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace icts {
@@ -30,8 +31,10 @@ struct FastStaContext;
 struct FastStaEnvironment;
 struct FastStaLibertyCell;
 struct WrapperTimingGraph;
+struct WrapperTimingNet;
 
 namespace fast_sta {
+auto ApplySignalNetRc(const WrapperTimingNet& source, std::size_t net_id, FastStaContext& context, std::string& failure_reason) -> bool;
 auto MergeLibertyCell(FastStaLibertyCell model, FastStaContext& context) -> void;
 auto AppendTimingGraph(const FastStaEnvironment& environment, const WrapperTimingGraph& graph, FastStaContext& context, std::string& failure_reason) -> bool;
 }  // namespace fast_sta

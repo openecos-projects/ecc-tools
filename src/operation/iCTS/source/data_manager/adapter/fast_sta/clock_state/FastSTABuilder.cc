@@ -25,11 +25,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <optional>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -39,6 +43,7 @@
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockOverlay.hh"
 #include "FastSTAClockState.hh"
+#include "FastSTAClockWire.hh"
 #include "FastSTAGraphImport.hh"
 #include "FastSTALiberty.hh"
 #include "FastSTALibertyModel.hh"
@@ -63,6 +68,23 @@ using fast_sta::RequiresPropagationBufferModel;
 
 namespace {
 
+auto physicalClockWirelength(const FastStaContext& context) -> int64_t
+{
+  int64_t length = 0;
+  for (const auto& net : context.nets) {
+    if (net.domain != FastStaNetDomain::kClock)
+      continue;
+    for (const auto& edge : net.parasitic.rc_edges) {
+      const auto& a = net.parasitic.rc_nodes.at(edge.from);
+      const auto& b = net.parasitic.rc_nodes.at(edge.to);
+      if (a.routing_layer >= 0 && a.routing_layer == b.routing_layer) {
+        length += std::abs(static_cast<int64_t>(a.location.x_dbu) - b.location.x_dbu) + std::abs(static_cast<int64_t>(a.location.y_dbu) - b.location.y_dbu);
+      }
+    }
+  }
+  return length;
+}
+
 auto applyEnvironment(const FastStaEnvironment& environment, FastStaContext& context) -> void
 {
   if (environment.wrapper == nullptr) {
@@ -78,16 +100,22 @@ auto applyEnvironment(const FastStaEnvironment& environment, FastStaContext& con
   context.liberty_revision = environment.wrapper->queryLibertyRevision();
   context.dbu_per_um = environment.dbu_per_um;
   context.routing_layer = environment.routing_layer;
+  context.clock_wire_technology = environment.clock_wire_technology;
+  context.clock_wire_occupancy = environment.clock_wire_occupancy;
   context.wire_width_um = environment.wire_width_um;
   context.root_input_slew_ns = std::max(0.0, environment.root_input_slew_ns);
   context.sdc_max_cap_pf = environment.sdc_max_cap_pf.has_value() && *environment.sdc_max_cap_pf > 0.0 ? environment.sdc_max_cap_pf : std::nullopt;
   context.sdc_max_transition_ns
       = environment.sdc_max_transition_ns.has_value() && *environment.sdc_max_transition_ns > 0.0 ? environment.sdc_max_transition_ns : std::nullopt;
+  context.configured_max_cap_pf = environment.max_cap_pf;
+  context.configured_buffer_slew_ns = environment.max_buf_tran_ns;
+  context.configured_sink_slew_ns = environment.max_sink_tran_ns;
+  context.clock_slew_targets_ns = environment.sdc_clock_transitions_ns;
   context.worker_count = std::max<std::size_t>(1U, environment.worker_count);
 }
 
-auto collectPropagationBufferModelsAndNetLimits(const FastStaEnvironment& environment, const std::vector<const Clock*>& clocks, FastStaContext& context,
-                                                std::string& failure_reason) -> bool
+auto collectPropagationBufferModelsAndFanoutLimits(const FastStaEnvironment& environment, const std::vector<const Clock*>& clocks, FastStaContext& context,
+                                                   std::string& failure_reason) -> bool
 {
   auto& wrapper = *environment.wrapper;
   std::unordered_set<std::string> loaded_buffer_models;
@@ -141,66 +169,24 @@ auto collectPropagationBufferModelsAndNetLimits(const FastStaEnvironment& enviro
       node.input_cap_pf_by_timing = liberty_cell.input_cap_pf_by_timing;
       node.input_cap_profile_available = liberty_cell.input_cap_profile_available;
       if (node.slew_limit_from_master || node.max_slew_ns <= 0.0) {
-        node.max_slew_ns = liberty_cell.input_slew_limit_ns;
-        node.slew_limit_from_master = true;
+        node.setUniformSlewLimit(liberty_cell.input_slew_limit_ns, true);
       }
       node.port_name = liberty_cell.input_port;
       node.input = true;
     } else {
       if (node.slew_limit_from_master || node.max_slew_ns <= 0.0) {
-        node.max_slew_ns = liberty_cell.output_slew_limit_ns;
-        node.slew_limit_from_master = true;
+        node.setUniformSlewLimit(liberty_cell.output_slew_limit_ns, true);
       }
       node.port_name = liberty_cell.output_port;
       node.output = true;
-      if (!liberty_cell.clock_gate.has_value() && liberty_cell.timing_arc.positive_unate != liberty_cell.timing_arc.negative_unate) {
+      if (!gate_ports_by_inst.contains(node.inst_name) && liberty_cell.timing_arc.positive_unate != liberty_cell.timing_arc.negative_unate) {
         node.logic_function = (liberty_cell.timing_arc.negative_unate ? "!" : "") + liberty_cell.input_port;
       }
     }
-    if (context.sdc_max_transition_ns.has_value()) {
-      const auto master_limit = node.kind == FastStaNodeKind::kBufferInput ? liberty_cell.input_slew_limit_ns : liberty_cell.output_slew_limit_ns;
-      node.slew_limit_from_master = master_limit > 0.0 && master_limit < *context.sdc_max_transition_ns;
-      node.max_slew_ns = node.slew_limit_from_master ? master_limit : *context.sdc_max_transition_ns;
-    }
   }
-  // Each net's capacitance limit comes from its driver's Liberty rule. A design-wide
-  // limit then either replaces it (the configured value keeps its historical authority)
-  // or tightens it (an SDC rule may only restrict what the cell already allows).
-  const auto sdc_cap_limit = context.sdc_max_cap_pf.has_value() && *context.sdc_max_cap_pf > 0.0 ? *context.sdc_max_cap_pf : 0.0;
-  const auto configured_cap_limit = environment.max_cap_pf.has_value() && *environment.max_cap_pf > 0.0 ? *environment.max_cap_pf : 0.0;
   for (auto& net : context.nets) {
-    // The driver's own rule, without any configured or SDC override.
-    std::optional<double> liberty_limit;
-    const auto source_clock = std::ranges::find_if(clocks, [&](const Clock* clock) -> bool {
-      const auto* source_net = clock->get_clock_source_net();
-      return source_net != nullptr && net.name == source_net->get_name();
-    });
-    if (source_clock != clocks.end()) {
-      liberty_limit = wrapper.queryLibertyClockSourceDriveCapLimit((*source_clock)->get_clock_source());
-    } else if (net.driver_node_id != kInvalidFastStaNodeId) {
-      const auto& driver = context.nodes.at(net.driver_node_id);
-      if (const auto iter = context.liberty_cell_by_master.find(driver.cell_master); iter != context.liberty_cell_by_master.end()) {
-        liberty_limit = iter->second.output_cap_limit_pf;
-      }
-    }
-    if (liberty_limit.has_value() && !(*liberty_limit > 0.0)) {
-      liberty_limit.reset();
-    }
-
-    if (sdc_cap_limit > 0.0) {
-      const bool cell_is_tighter = liberty_limit.has_value() && *liberty_limit < sdc_cap_limit;
-      net.max_cap_pf = cell_is_tighter ? *liberty_limit : sdc_cap_limit;
-      net.cap_limit_from_master = cell_is_tighter;
-      continue;
-    }
-    if (configured_cap_limit > 0.0) {
-      net.max_cap_pf = configured_cap_limit;
-      net.cap_limit_from_master = false;
-      continue;
-    }
-    if (liberty_limit.has_value()) {
-      net.max_cap_pf = *liberty_limit;
-      net.cap_limit_from_master = true;
+    if (net.domain == FastStaNetDomain::kClock && environment.max_fanout_count) {
+      net.max_fanout = static_cast<double>(*environment.max_fanout_count);
     }
   }
   FastStaParasitics::updateNetLoads(context);
@@ -210,41 +196,119 @@ auto collectPropagationBufferModelsAndNetLimits(const FastStaEnvironment& enviro
 auto collectSinkPinCaps(const FastStaEnvironment& environment, const Clock& clock, FastStaContext& context, std::string& failure_reason) -> bool
 {
   auto& wrapper = *environment.wrapper;
-  for (auto* pin : clock.get_loads()) {
+  struct SinkPinFacts
+  {
+    double input_cap_pf = 0.0;
+    std::array<std::array<double, 2U>, 2U> input_cap_pf_by_timing{};
+    double max_slew_ns = 0.0;
+  };
+  // Liberty and the slew policy are constant throughout this build.
+  std::unordered_map<std::string_view, std::unordered_map<std::string_view, SinkPinFacts>> facts_by_master_port;
+  const auto collect = [&](const Pin* pin, bool retained_mux_input) -> bool {
     if (pin == nullptr) {
-      continue;
+      return true;
     }
     const auto node_iter = context.node_id_by_name.find(Design::getPinFullName(pin));
     if (node_iter == context.node_id_by_name.end() || node_iter->second >= context.nodes.size()) {
-      continue;
+      return true;
     }
     auto& node = context.nodes.at(node_iter->second);
-    const auto input_cap_pf = wrapper.queryPinCapacitance(pin);
-    const auto max_slew_ns = wrapper.queryPinSlewLimit(
-        {.pin = pin, .configured_max_sink_tran_ns = environment.max_sink_tran_ns, .sdc_max_transition_ns = environment.sdc_max_transition_ns});
-    if (!input_cap_pf.has_value()) {
-      failure_reason = "sink_pin_capacitance_unavailable:";
-      failure_reason += Design::getPinFullName(pin);
-      return false;
+    if (retained_mux_input && (node.kind != FastStaNodeKind::kSink || node.input_cap_profile_available)) {
+      return true;
     }
-    node.input_cap_pf = *input_cap_pf;
-    for (const auto& [analysis_index, early] : {std::pair{0U, true}, std::pair{1U, false}}) {
-      for (const auto& [transition_index, transition] : {std::pair{0U, WrapperTimingTransition::kRise}, std::pair{1U, WrapperTimingTransition::kFall}}) {
-        const auto cap = wrapper.queryPinCapacitance(pin, early, transition);
-        if (!cap.has_value()) {
-          failure_reason = "sink_pin_capacitance_profile_unavailable:" + Design::getPinFullName(pin);
-          return false;
-        }
-        node.input_cap_pf_by_timing.at(analysis_index).at(transition_index) = *cap;
+    if (node.kind == FastStaNodeKind::kSink && !node.cell_master.empty() && !context.liberty_cell_by_master.contains(node.cell_master)
+        && !context.clock_receiver_liberty_by_master.contains(node.cell_master)) {
+      if (auto receiver = FastStaLiberty::extractReceiverCell(wrapper, node.cell_master)) {
+        context.clock_receiver_liberty_by_master.emplace(node.cell_master, std::move(*receiver));
       }
     }
+    const auto* inst = pin->get_inst();
+    const auto [entry, inserted] = facts_by_master_port[inst == nullptr ? std::string_view{} : inst->get_cell_master()].try_emplace(pin->get_name());
+    auto& facts = entry->second;
+    if (inserted) {
+      const auto input_cap_pf = wrapper.queryPinCapacitance(pin);
+      if (!input_cap_pf.has_value()) {
+        failure_reason = "sink_pin_capacitance_unavailable:" + Design::getPinFullName(pin);
+        return false;
+      }
+      facts.input_cap_pf = *input_cap_pf;
+      for (const auto& [analysis_index, early] : {std::pair{0U, true}, std::pair{1U, false}}) {
+        for (const auto& [transition_index, transition] : {std::pair{0U, WrapperTimingTransition::kRise}, std::pair{1U, WrapperTimingTransition::kFall}}) {
+          const auto cap = wrapper.queryPinCapacitance(pin, early, transition);
+          if (!cap.has_value()) {
+            failure_reason = "sink_pin_capacitance_profile_unavailable:" + Design::getPinFullName(pin);
+            return false;
+          }
+          facts.input_cap_pf_by_timing.at(analysis_index).at(transition_index) = *cap;
+        }
+      }
+      facts.max_slew_ns = wrapper.queryLibertyPinSlewLimit(pin).value_or(0.0);
+    }
+    node.input_cap_pf = facts.input_cap_pf;
+    node.input_cap_pf_by_timing = facts.input_cap_pf_by_timing;
     node.input_cap_profile_available = true;
-    node.max_slew_ns = max_slew_ns.value_or(0.0);
+    node.setUniformSlewLimit(facts.max_slew_ns, true);
+    return true;
+  };
+  for (const auto* pin : clock.get_loads()) {
+    if (!collect(pin, false)) {
+      return false;
+    }
+  }
+  if (std::ranges::none_of(clock.get_propagation_arcs(), &ClockPropagationArc::mode_selected_mux)) {
+    return true;
+  }
+  const auto collect_mux_loads = [&](const Net* net) -> bool {
+    return net == nullptr || std::ranges::all_of(net->get_loads(), [&](const Pin* pin) -> bool {
+             const auto* inst = pin != nullptr ? pin->get_inst() : nullptr;
+             const auto* arc = inst != nullptr && inst->is_mux() ? clock.findPropagationArc(inst) : nullptr;
+             return arc == nullptr || !arc->mode_selected_mux || pin == arc->input_pin || collect(pin, true);
+           });
+  };
+  const auto* source = clock.get_clock_source_net();
+  return collect_mux_loads(source) && std::ranges::all_of(clock.get_nets(), [&](const Net* net) -> bool { return net == source || collect_mux_loads(net); });
+}
+
+auto copyMatchingParasitic(FastStaContext& context, FastStaNet& net, const FastStaContext& prepared, bool require_master_match) -> bool
+{
+  const auto found = prepared.net_id_by_name.find(net.name);
+  if (found == prepared.net_id_by_name.end() || found->second >= prepared.nets.size())
+    return false;
+  const auto& previous = prepared.nets[found->second];
+  if (!previous.parasitic.valid || previous.external_pad_boundary != net.external_pad_boundary || previous.load_node_ids.size() != net.load_node_ids.size()
+      || (require_master_match && previous.parasitic.terminal_cell_masters.size() != net.load_node_ids.size() + 1U))
+    return false;
+  const auto same_pin = [&](FastStaNodeId current_id, FastStaNodeId previous_id) -> bool {
+    if (current_id >= context.nodes.size() || previous_id >= prepared.nodes.size())
+      return false;
+    const auto& current = context.nodes[current_id];
+    const auto& original = prepared.nodes[previous_id];
+    return current.name == original.name && current.location == original.location && current.physical_orientation == original.physical_orientation
+           && (!require_master_match || (current.kind == original.kind && current.cell_master == original.cell_master));
+  };
+  if (!same_pin(net.driver_node_id, previous.driver_node_id)
+      || (require_master_match && context.nodes[net.driver_node_id].cell_master != previous.parasitic.terminal_cell_masters.front()))
+    return false;
+  for (std::size_t i = 0; i < net.load_node_ids.size(); ++i)
+    if (!same_pin(net.load_node_ids[i], previous.load_node_ids[i])
+        || (require_master_match && context.nodes[net.load_node_ids[i]].cell_master != previous.parasitic.terminal_cell_masters[i + 1U]))
+      return false;
+  const auto remap = [&](FastStaNodeId id) -> FastStaNodeId {
+    return id < prepared.nodes.size() ? context.node_id_by_name.at(prepared.nodes[id].name) : kInvalidFastStaNodeId;
+  };
+  net.parasitic = previous.parasitic;
+  for (auto& node : net.parasitic.rc_nodes) {
+    node.terminal_node_id = remap(node.terminal_node_id);
+    for (auto& id : node.terminal_node_ids)
+      id = remap(id);
   }
   return true;
 }
 
-auto applyClockRoutes(const FastStaClockRouteGeometry& geometry, FastStaContext& context, std::string& failure_reason) -> bool
+using ClockRouteIndex = std::unordered_map<std::string, const FastStaClockNetRouteGeometry*>;
+
+auto applyClockRoutes(const FastStaClockRouteGeometry& geometry, FastStaContext& context, std::string& failure_reason, const FastStaContext* prepared,
+                      const ClockRouteIndex& previous_routes, std::size_t& reused, std::size_t& rebuilt) -> bool
 {
   if (geometry.clock_nets.empty()) {
     return true;
@@ -259,10 +323,179 @@ auto applyClockRoutes(const FastStaClockRouteGeometry& geometry, FastStaContext&
       failure_reason = "clock_route_net_unavailable:" + route.net_name;
       return false;
     }
-    if (!route.routed_segments.empty() && !FastStaParasitics::buildNetParasiticFromSegments(context, net->second, route.routed_segments)) {
-      failure_reason = "clock_route_rc_tree_invalid:" + route.net_name;
+    if (route.routed_segments.empty())
+      continue;
+    const auto previous = previous_routes.find(route.net_name);
+    if (prepared != nullptr && previous != previous_routes.end() && *previous->second == route
+        && copyMatchingParasitic(context, context.nets[net->second], *prepared, true)) {
+      ++reused;
+      continue;
+    }
+    ++rebuilt;
+    if (!FastStaParasitics::buildNetParasiticFromSegments(context, net->second, route.routed_segments)) {
+      failure_reason = "clock_route_rc_tree_invalid:" + route.net_name + ":" + context.timing_summary.fallback_reason;
       return false;
     }
+  }
+  return true;
+}
+
+auto validateBuildEnvironment(const FastStaEnvironment& environment) -> std::optional<std::string>
+{
+  if (environment.wrapper == nullptr) {
+    return "fast_sta_environment_wrapper_unavailable";
+  }
+  if (environment.dbu_per_um <= 0) {
+    return "fast_sta_environment_dbu_unavailable";
+  }
+  if (environment.routing_layer <= 0) {
+    return "fast_sta_environment_routing_layer_unavailable";
+  }
+  if (environment.max_cap_pf.has_value() && (!std::isfinite(*environment.max_cap_pf) || *environment.max_cap_pf <= 0.0)) {
+    return "fast_sta_environment_cap_limit_invalid";
+  }
+  if (environment.max_fanout_count.has_value() && *environment.max_fanout_count == 0U) {
+    return "fast_sta_environment_fanout_limit_invalid";
+  }
+  return std::nullopt;
+}
+
+auto initContextEnvironment(const FastStaEnvironment& environment, const SdcClockData* constraints, bool propagate_all_clocks,
+                            const FastStaContext* prepared_context, FastStaContext& context, std::string& failure_reason) -> bool
+{
+  applyEnvironment(environment, context);
+  if (prepared_context != nullptr
+      && (prepared_context->wrapper != context.wrapper || prepared_context->liberty_revision != context.liberty_revision
+          || prepared_context->dbu_per_um != context.dbu_per_um || prepared_context->routing_layer != context.routing_layer
+          || prepared_context->wire_width_um != context.wire_width_um)) {
+    failure_reason = "clock_topology_input_generation_mismatch";
+    return false;
+  }
+  context.propagate_all_clocks = propagate_all_clocks;
+  if (constraints != nullptr) {
+    context.constraints = *constraints;
+    context.input_constraints = *constraints;
+  }
+  context.electrical_limits = std::make_shared<const ScopedElectricalLimits>(context.input_constraints);
+  return true;
+}
+
+auto populateClockOverlayRoutesAndRc(const FastStaEnvironment& environment, const std::vector<const Clock*>& clocks,
+                                     std::vector<FastStaClockRouteGeometry> routes, const WrapperTimingGraph* timing_graph, const Design* committed_design,
+                                     const FastStaContext* prepared_context, FastStaContext& context, std::chrono::steady_clock::time_point started,
+                                     std::string& failure_reason) -> bool
+{
+  for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
+    context.clock_overlay_node_ids.push_back(id);
+  }
+  for (FastStaNetId id = 0U; id < context.nets.size(); ++id) {
+    context.clock_overlay_net_ids.push_back(id);
+    const auto& net = context.nets.at(id);
+    if (context.wrapper != nullptr && context.wrapper->isPreexistingRoutedNet(net.name)) {
+      failure_reason = "preexisting_routed_clock_net_unsupported:" + net.name;
+      return false;
+    }
+  }
+  context.clock_routes = std::move(routes);
+  ClockRouteIndex previous_routes;
+  std::unordered_set<std::string_view> previously_routed_nets;
+  if (prepared_context != nullptr) {
+    for (const auto& geometry : prepared_context->clock_routes) {
+      for (const auto& route : geometry.clock_nets) {
+        previous_routes.emplace(route.net_name, &route);
+        if (!route.routed_segments.empty()) {
+          previously_routed_nets.insert(route.net_name);
+        }
+      }
+    }
+  }
+  std::size_t reused_routes = 0U;
+  std::size_t rebuilt_routes = 0U;
+  for (const auto& geometry : context.clock_routes) {
+    if (!applyClockRoutes(geometry, context, failure_reason, prepared_context, previous_routes, reused_routes, rebuilt_routes)) {
+      return false;
+    }
+  }
+
+  if (timing_graph != nullptr) {
+    const auto* graph = timing_graph;
+    std::optional<WrapperTimingGraph> projected;
+    if (committed_design != nullptr) {
+      const auto& edits = committed_design->preexisting_clock_edits();
+      if (!edits.inst_edits.empty() || !edits.absorbed_insts.empty()) {
+        projected = *graph;
+        if (const auto failure = FastStaBuilder::projectSourceEdits(*environment.wrapper, edits, *projected); failure) {
+          failure_reason = *failure;
+          return false;
+        }
+        graph = &*projected;
+      }
+    }
+    if (!AppendTimingGraph(environment, *graph, context, failure_reason)) {
+      return false;
+    }
+  }
+
+  if (prepared_context != nullptr) {
+    if (prepared_context->wrapper != context.wrapper || prepared_context->liberty_revision != context.liberty_revision
+        || prepared_context->dbu_per_um != context.dbu_per_um) {
+      failure_reason = "clock_topology_input_generation_mismatch";
+      return false;
+    }
+    for (auto& net : context.nets) {
+      if (!net.parasitic.rc_nodes.empty()) {
+        continue;
+      }
+      const auto found = prepared_context->net_id_by_name.find(net.name);
+      if (found == prepared_context->net_id_by_name.end() || found->second >= prepared_context->input_net_count) {
+        continue;
+      }
+      // Unchanged traced-input nets retain the input graph's RC authority.
+      // Removed synthesized route geometry must not reuse an older route.
+      if (previously_routed_nets.contains(net.name)) {
+        continue;
+      }
+      // Input RC is a fixed external graph, including its terminal access.
+      // Scalar master changes refresh receiver capacitance on that graph.
+      (void) copyMatchingParasitic(context, net, *prepared_context, false);
+    }
+  }
+
+  if (committed_design != nullptr) {
+    for (std::size_t net_id = 0U; net_id < context.nets.size(); ++net_id) {
+      const auto& net = context.nets.at(net_id);
+      if (net.domain == FastStaNetDomain::kClock && net.parasitic.rc_nodes.empty() && !FastStaParasitics::buildNetParasiticFromSegments(context, net_id, {})) {
+        failure_reason = "clock_route_rc_unavailable:" + net.name;
+        return false;
+      }
+    }
+  }
+  for (const auto* clock : clocks) {
+    if (!collectSinkPinCaps(environment, *clock, context, failure_reason)) {
+      return false;
+    }
+  }
+  if (!clocks.empty() && !collectPropagationBufferModelsAndFanoutLimits(environment, clocks, context, failure_reason)) {
+    return false;
+  }
+  for (auto& net : context.nets) {
+    if (net.parasitic.rc_nodes.empty() && !net.parasitic.pre_reduced_pi_elmore) {
+      continue;
+    }
+    auto& masters = net.parasitic.terminal_cell_masters;
+    masters.clear();
+    masters.reserve(net.load_node_ids.size() + 1U);
+    masters.push_back(context.nodes.at(net.driver_node_id).cell_master);
+    for (const auto id : net.load_node_ids) {
+      masters.push_back(context.nodes.at(id).cell_master);
+    }
+  }
+  context.input_node_count = context.nodes.size();
+  context.input_net_count = context.nets.size();
+  if (prepared_context != nullptr) {
+    CTSLOG.info(Loc::current(), "FastSTA physical route reuse: reused_clock_nets=", reused_routes, ", rebuilt_clock_nets=", rebuilt_routes,
+                ", physical_wirelength_dbu=", physicalClockWirelength(context), ", dbu_per_um=", context.dbu_per_um,
+                ", build_wall_s=", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), ".");
   }
   return true;
 }
@@ -271,14 +504,9 @@ auto applyClockRoutes(const FastStaClockRouteGeometry& geometry, FastStaContext&
 
 auto FastStaBuilder::buildContext(const FastStaEnvironment& environment, const FastStaBuildInput& input, const FastStaContext* prepared_context) -> BuildResult
 {
-  if (environment.wrapper == nullptr) {
-    return BuildResult{.failure_reason = "fast_sta_environment_wrapper_unavailable"};
-  }
-  if (environment.dbu_per_um <= 0) {
-    return BuildResult{.failure_reason = "fast_sta_environment_dbu_unavailable"};
-  }
-  if (environment.routing_layer <= 0) {
-    return BuildResult{.failure_reason = "fast_sta_environment_routing_layer_unavailable"};
+  const auto started = std::chrono::steady_clock::now();
+  if (const auto env_error = validateBuildEnvironment(environment); env_error.has_value()) {
+    return BuildResult{.failure_reason = *env_error};
   }
   if (input.route_geometry != nullptr && input.route_geometry->design_dbu_per_um != environment.dbu_per_um) {
     return BuildResult{.failure_reason = "route_geometry_dbu_mismatch"};
@@ -303,97 +531,56 @@ auto FastStaBuilder::buildContext(const FastStaEnvironment& environment, const F
       context.source_node_id = source->second;
     }
   }
-
-  applyEnvironment(environment, context);
-  context.propagate_all_clocks = input.propagate_all_clocks;
-  if (input.constraints != nullptr) {
-    context.constraints = *input.constraints;
-    context.input_constraints = *input.constraints;
-  }
-
-  for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-    context.clock_overlay_node_ids.push_back(id);
-  }
-  for (FastStaNetId id = 0U; id < context.nets.size(); ++id) {
-    context.clock_overlay_net_ids.push_back(id);
-  }
-  context.clock_routes = CollectRoutes(input);
-  for (const auto& geometry : context.clock_routes) {
-    if (!applyClockRoutes(geometry, context, failure_reason)) {
-      return BuildResult{.failure_reason = std::move(failure_reason)};
-    }
-  }
-
-  if (input.timing_graph != nullptr && !AppendTimingGraph(environment, *input.timing_graph, context, failure_reason)) {
+  if (!initContextEnvironment(environment, input.constraints, input.propagate_all_clocks, prepared_context, context, failure_reason)) {
     return BuildResult{.failure_reason = std::move(failure_reason)};
   }
-
-  if (prepared_context != nullptr) {
-    if (prepared_context->wrapper != context.wrapper || prepared_context->liberty_revision != context.liberty_revision
-        || prepared_context->dbu_per_um != context.dbu_per_um) {
-      return {.failure_reason = "clock_topology_input_generation_mismatch"};
-    }
-    for (auto& net : context.nets) {
-      if (!net.parasitic.rc_nodes.empty()) {
-        continue;
-      }
-      const auto found = prepared_context->net_id_by_name.find(net.name);
-      if (found == prepared_context->net_id_by_name.end() || found->second >= prepared_context->input_net_count) {
-        continue;
-      }
-      // Unchanged traced-input nets retain the input graph's RC authority.
-      // Removed synthesized route geometry must not reuse an older route.
-      const bool had_routed_geometry = std::ranges::any_of(prepared_context->clock_routes, [&](const auto& route) -> bool {
-        return std::ranges::any_of(route.clock_nets,
-                                   [&](const auto& route_net) -> bool { return route_net.net_name == net.name && !route_net.routed_segments.empty(); });
-      });
-      const auto& previous = prepared_context->nets.at(found->second);
-      if (had_routed_geometry || previous.load_node_ids.size() != net.load_node_ids.size()) {
-        continue;
-      }
-      const auto same_pin = [&](FastStaNodeId current_id, FastStaNodeId previous_id) -> bool {
-        const auto& current = context.nodes.at(current_id);
-        const auto& original = prepared_context->nodes.at(previous_id);
-        return current.name == original.name && current.location.x_dbu == original.location.x_dbu && current.location.y_dbu == original.location.y_dbu;
-      };
-      bool matching = same_pin(net.driver_node_id, previous.driver_node_id);
-      for (std::size_t index = 0U; matching && index < net.load_node_ids.size(); ++index) {
-        matching = same_pin(net.load_node_ids.at(index), previous.load_node_ids.at(index));
-      }
-      if (!matching) {
-        continue;
-      }
-      net.parasitic = previous.parasitic;
-      const auto remap = [&](FastStaNodeId id) -> FastStaNodeId {
-        return id < prepared_context->nodes.size() ? context.node_id_by_name.at(prepared_context->nodes.at(id).name) : kInvalidFastStaNodeId;
-      };
-      for (auto& rc : net.parasitic.rc_nodes) {
-        rc.terminal_node_id = remap(rc.terminal_node_id);
-        for (auto& id : rc.terminal_node_ids) {
-          id = remap(id);
-        }
-      }
-    }
-  }
-
-  if (input.committed_design != nullptr) {
-    for (std::size_t net_id = 0U; net_id < context.nets.size(); ++net_id) {
-      const auto& net = context.nets.at(net_id);
-      if (net.domain == FastStaNetDomain::kClock && net.parasitic.rc_nodes.empty() && !FastStaParasitics::buildNetParasiticFromSegments(context, net_id, {})) {
-        return BuildResult{.failure_reason = "clock_route_rc_unavailable:" + net.name};
-      }
-    }
-  }
-  for (const auto* clock : clocks) {
-    if (!collectSinkPinCaps(environment, *clock, context, failure_reason)) {
-      return BuildResult{.failure_reason = std::move(failure_reason)};
-    }
-  }
-  if (!clocks.empty() && !collectPropagationBufferModelsAndNetLimits(environment, clocks, context, failure_reason)) {
+  if (!populateClockOverlayRoutesAndRc(environment, clocks, CollectRoutes(input), input.timing_graph, input.committed_design, prepared_context, context,
+                                       started, failure_reason)) {
     return BuildResult{.failure_reason = std::move(failure_reason)};
   }
-  context.input_node_count = context.nodes.size();
-  context.input_net_count = context.nets.size();
+  return BuildResult{.context = std::move(context), .failure_reason = {}};
+}
+
+auto FastStaBuilder::buildSharedClockOverlay(const FastStaEnvironment& environment, const Design& draft, const ClockLayout& layout,
+                                             const SdcClockData& constraints, const FastStaContext* prepared_context) -> BuildResult
+{
+  const auto started = std::chrono::steady_clock::now();
+  if (const auto env_error = validateBuildEnvironment(environment); env_error.has_value()) {
+    return BuildResult{.failure_reason = *env_error};
+  }
+  const auto& design_clocks = draft.get_clocks();
+  if (design_clocks.empty()) {
+    return BuildResult{.failure_reason = "clock_context_is_empty"};
+  }
+  FastStaContext context;
+  std::string failure_reason;
+  std::vector<const Clock*> clocks;
+  clocks.reserve(design_clocks.size());
+  context.clock_scopes.reserve(design_clocks.size());
+  for (const auto* clock : design_clocks) {
+    if (clock == nullptr) {
+      return BuildResult{.failure_reason = "clock_context_is_null"};
+    }
+    FastStaClockScope scope;
+    if (!AppendClock(*clock, false, context, failure_reason, &scope)) {
+      return BuildResult{.failure_reason = std::move(failure_reason)};
+    }
+    clocks.push_back(clock);
+    context.clock_scopes.push_back(std::move(scope));
+  }
+  const auto& first_scope = context.clock_scopes.front();
+  context.clock_name = first_scope.clock_name;
+  context.clock_net_name = first_scope.clock_net_name;
+  context.clock_period_ns = first_scope.clock_period_ns;
+  context.source_node_id = first_scope.source_node_id;
+  context.owner_clock_scope_available = false;
+  if (!initContextEnvironment(environment, &constraints, true, prepared_context, context, failure_reason)) {
+    return BuildResult{.failure_reason = std::move(failure_reason)};
+  }
+  auto routes = CollectRoutes({.committed_design = &draft, .committed_layout = &layout});
+  if (!populateClockOverlayRoutesAndRc(environment, clocks, std::move(routes), nullptr, &draft, prepared_context, context, started, failure_reason)) {
+    return BuildResult{.failure_reason = std::move(failure_reason)};
+  }
   return BuildResult{.context = std::move(context), .failure_reason = {}};
 }
 
@@ -421,15 +608,6 @@ auto FastStaBuilder::validateTimingGraphJoins(const WrapperTimingGraph& graph, c
     }
   }
   return std::nullopt;
-}
-
-auto FastStaBuilder::injectNetRouteTree(FastStaContext& context, const Net& net, const ClockSteinerTree<int>& route_tree) -> bool
-{
-  const auto net_iter = context.net_id_by_name.find(net.get_name());
-  if (net_iter == context.net_id_by_name.end() || net_iter->second >= context.nets.size()) {
-    return false;
-  }
-  return FastStaParasitics::buildNetParasiticFromRouteTree(context, net_iter->second, net, route_tree);
 }
 
 }  // namespace icts

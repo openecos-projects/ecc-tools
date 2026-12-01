@@ -23,16 +23,15 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "FastSTA.hh"
 
 namespace icts {
 
-class Net;
 struct FastStaContext;
-template <typename T>
-class ClockSteinerTree;
 
 class FastStaParasitics
 {
@@ -41,8 +40,8 @@ class FastStaParasitics
   static auto updateNetLoads(FastStaContext& context) -> void;
   static auto updateNetLoads(FastStaContext& context, const std::vector<FastStaNetId>& net_ids) -> void;
   static auto buildNetParasiticFromSegments(FastStaContext& context, FastStaNetId net_id, const std::vector<FastStaRcSegment>& segments) -> bool;
-  static auto buildNetParasiticFromRouteTree(FastStaContext& context, FastStaNetId net_id, const Net& net, const ClockSteinerTree<int>& route_tree) -> bool;
   static auto reduceToPiElmore(FastStaContext& context, FastStaNetId net_id) -> bool;
+  static auto rejectPreexistingRoutedClocks(const FastStaContext& context) -> std::optional<std::string>;
 };
 
 }  // namespace icts
