@@ -727,6 +727,16 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
   if (accepted && source_load_trial == nullptr) {
     _area = next_area;
     ++_edits;
+    if (_track_sizing_edits) {
+      // The rollback snapshots contain each modified pre-existing node once.
+      for (const auto& [id, before] : trial.saved) {
+        const auto& retained = _nodes[id];
+        if (before.active && retained.active && before.cell != nullptr && retained.cell != nullptr && before.cell != retained.cell
+            && before.cell->cell_master != retained.cell->cell_master) {
+          ++_sizing_edits;
+        }
+      }
+    }
   } else {
     for (const auto id : trial.roots) {
       indexRoot(id, false);

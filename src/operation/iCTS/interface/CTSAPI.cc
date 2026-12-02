@@ -137,12 +137,8 @@ auto CTSAPI::runCTS() -> CTSStatus
   try {
     CTSLOG.info(Loc::current(), "Starting CTS flow...");
     ecc::replay::guarded([&] { ecc::replay::sample("cts_start", "run CTS", nlohmann::json::object(), "patch", "analysis_state"); });
-    const auto synthesis = ecc::replay::enabled()
-                               ? Synthesis::run([] {
-                                   ecc::replay::guarded(
-                                       [&] { ecc::replay::sample("synthesis_complete", "run CTS", nlohmann::json::object(), "patch", "analysis_state"); });
-                                 })
-                               : Synthesis::run();
+    const auto synthesis
+        = ecc::replay::enabled() ? Synthesis::run([] { ecc::replay::analysisPhase("synthesis_complete", "run CTS"); }, true) : Synthesis::run();
     if (synthesis.outcome == SynthesisOutcome::kNoOp) {
       logFlowRuntime(monitor);
       CTSLOG.info(Loc::current(), "Completed CTS flow with no work", monitor.getStatsInfo());
@@ -163,8 +159,9 @@ auto CTSAPI::runCTS() -> CTSStatus
       return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS optimization failed: " + reason, .diagnostics = {}});
     }
     ecc::replay::guarded([&] {
-      ecc::replay::sample("optimization_complete", "run CTS", nlohmann::json::object(), "patch", "analysis_state",
-                          {{"accepted_sizing_edits", optimization.accepted_edit_count}});
+      ecc::replay::sample(
+          "optimization_complete", "run CTS", nlohmann::json::object(), "patch", "analysis_state",
+          {{"accepted_sizing_edits", optimization.accepted_sizing_edit_count.value_or(0U)}, {"accepted_physical_edits", optimization.accepted_edit_count}});
     });
     const auto instantiation = Instantiation::run();
     if (!instantiation.success) {
@@ -179,15 +176,18 @@ auto CTSAPI::runCTS() -> CTSStatus
     }
 
     const auto& qor = CTSDM.getEvaluationState().summary;
-    EmitLogTable(Loc::current(), "CTS Key Results", {"Metric", "Value"},
-                 {{"Final Clock Buffers", ToLogTableCell(qor.final_clock_buffer_count)},
-                  {"Final Buffer Area (um^2)", qor.final_buffer_area_um2.has_value() ? ToLogTableCell(*qor.final_buffer_area_um2) : "unavailable"},
-                  {"Accepted Sizing Edits", ToLogTableCell(optimization.accepted_edit_count)},
-                  {"Maximum Clock Net Wirelength (um)", ToLogTableCell(qor.max_clock_net_wirelength_um)},
-                  {"Total Clock Network Wirelength (um)", ToLogTableCell(qor.total_clock_network_wirelength_um)},
-                  {"Path Buffer Minimum", ToLogTableCell(qor.clock_path_min_buffer)},
-                  {"Path Buffer Maximum", ToLogTableCell(qor.clock_path_max_buffer)},
-                  {"Maximum Clock Level", ToLogTableCell(qor.max_clock_network_level)}});
+    LogTableRows key_results{{"Final Clock Buffers", ToLogTableCell(qor.final_clock_buffer_count)},
+                             {"Final Buffer Area (um^2)", qor.final_buffer_area_um2.has_value() ? ToLogTableCell(*qor.final_buffer_area_um2) : "unavailable"},
+                             {"Accepted Physical Edits", ToLogTableCell(optimization.accepted_edit_count)},
+                             {"Maximum Clock Net Wirelength (um)", ToLogTableCell(qor.max_clock_net_wirelength_um)},
+                             {"Total Clock Network Wirelength (um)", ToLogTableCell(qor.total_clock_network_wirelength_um)},
+                             {"Path Buffer Minimum", ToLogTableCell(qor.clock_path_min_buffer)},
+                             {"Path Buffer Maximum", ToLogTableCell(qor.clock_path_max_buffer)},
+                             {"Maximum Clock Level", ToLogTableCell(qor.max_clock_network_level)}};
+    if (optimization.accepted_sizing_edit_count.has_value()) {
+      key_results.push_back({"Accepted Sizing Edits", ToLogTableCell(*optimization.accepted_sizing_edit_count)});
+    }
+    EmitLogTable(Loc::current(), "CTS Key Results", {"Metric", "Value"}, key_results);
     logFlowRuntime(monitor);
     CTSLOG.info(Loc::current(), "Completed CTS flow", monitor.getStatsInfo());
     return api.setLastStatus(buildOkStatus("CTS flow finished."));

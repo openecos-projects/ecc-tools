@@ -92,7 +92,10 @@ struct OptimizationSummary
   bool optimized = false;
   std::size_t clock_count = 0U;
   std::size_t optimized_clock_count = 0U;
+  // Retained physical edit transactions.
   std::size_t accepted_edit_count = 0U;
+  // Retained master changes when sizing is tracked.
+  std::optional<std::size_t> accepted_sizing_edit_count = std::nullopt;
   std::string status = "no_op";
   std::string reason = "n/a";
   std::vector<ClockTimingSummary> clock_timing;

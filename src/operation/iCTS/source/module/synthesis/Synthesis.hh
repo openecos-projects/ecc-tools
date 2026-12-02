@@ -43,7 +43,7 @@ class Synthesis
   Synthesis() = delete;
 
   static auto run() -> SynthesisTraceSummary;
-  static auto run(std::function<void()> on_synthesis_complete) -> SynthesisTraceSummary;
+  static auto run(std::function<void()> on_synthesis_complete, bool track_sizing_edits = false) -> SynthesisTraceSummary;
 };
 
 }  // namespace icts

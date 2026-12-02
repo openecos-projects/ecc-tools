@@ -538,16 +538,23 @@ auto makeFailureSummary(std::string reason) -> OptimizationSummary
   };
 }
 
+struct EditCounts
+{
+  std::size_t physical = 0U;
+  std::size_t sizing = 0U;
+};
+
 auto confirmRefinements(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, ClockOptContext& facts,
                         ScopedFastStaContext& retained_context, Checkpoint checkpoint, const std::vector<ClockEvalState>& before,
                         const std::vector<ClockEvalState>& rejected, std::vector<std::vector<ClockTreeEdit>>& batches,
-                        std::optional<std::vector<ClockEvalState>>& confirmed, std::vector<bool>* confirmed_clocks = nullptr) -> std::size_t
+                        std::optional<std::vector<ClockEvalState>>& confirmed, bool track_sizing_edits, std::vector<bool>* confirmed_clocks = nullptr)
+    -> EditCounts
 {
   constexpr unsigned max_confirmation_retries = 3U;
   const auto checkpoint_index = static_cast<unsigned>(checkpoint);
   const bool polish = checkpoint == Checkpoint::kPolish;
   const double target_ns = facts.environment.target_ns;
-  std::size_t retained_edits = 0U;
+  EditCounts retained_edits;
   // Each clock is a transaction. Recheck previously retained clocks before
   // publishing another one, since the materialized design is shared.
   for (std::size_t clock_index = 0; clock_index < before.size(); ++clock_index) {
@@ -579,6 +586,9 @@ auto confirmRefinements(DataManager& manager, std::unique_ptr<Design>& retained_
       std::optional<icts::StageTimingModel> clock_timing;
       auto environment = makeClockEnvironment(facts, eval_state, clock_timing);
       ClockTreeModel tree(environment, eval_state.branches, polish ? eval_state.area_um2 : std::numeric_limits<double>::infinity());
+      if (track_sizing_edits) {
+        tree.trackSizingEdits();
+      }
       const auto baseline = tree.window();
       const auto remaining = active.size();
       std::vector<ClockTreeEdit> replayed;
@@ -620,7 +630,10 @@ auto confirmRefinements(DataManager& manager, std::unique_ptr<Design>& retained_
                   ", confirmed_edits=", keep ? tree.edits() : 0U, ", retained=", keep,
                   ", area_recovered_um2=", measured && keep ? eval_state.area_um2 - (*measured)[clock_index].area_um2 : 0.0);
       if (keep) {
-        retained_edits += tree.edits();
+        retained_edits.physical += tree.edits();
+        if (track_sizing_edits) {
+          retained_edits.sizing += tree.sizingEdits();
+        }
         if (confirmed_clocks != nullptr && tree.edits() > 0U) {
           (*confirmed_clocks)[clock_index] = true;
         }
@@ -641,9 +654,9 @@ auto confirmRefinements(DataManager& manager, std::unique_ptr<Design>& retained_
 }
 
 auto repairMaterializedViolations(Design& candidate, ClockLayout& layout, ClockOptContext& facts, const std::vector<ClockEvalState>& measured,
-                                  std::vector<bool>* repaired_clocks = nullptr) -> std::optional<std::size_t>
+                                  bool track_sizing_edits, std::vector<bool>* repaired_clocks = nullptr) -> std::optional<EditCounts>
 {
-  std::size_t edits = 0;
+  EditCounts edits;
   for (std::size_t clock = 0; clock < measured.size(); ++clock) {
     if (measured[clock].violations.total() == 0U) {
       continue;
@@ -651,6 +664,9 @@ auto repairMaterializedViolations(Design& candidate, ClockLayout& layout, ClockO
     std::optional<icts::StageTimingModel> clock_timing;
     auto environment = makeClockEnvironment(facts, measured[clock], clock_timing);
     ClockTreeModel tree(environment, measured[clock].branches);
+    if (track_sizing_edits) {
+      tree.trackSizingEdits();
+    }
     RepairClockDrv(tree);
     if (!tree.changed()) {
       continue;
@@ -659,12 +675,15 @@ auto repairMaterializedViolations(Design& candidate, ClockLayout& layout, ClockO
     if (!ApplyClockTreeEdits(candidate, layout, clock, static_cast<unsigned>(Checkpoint::kAreaBudgetedDelayReduction), tree, facts.balancing_cells)) {
       return std::nullopt;
     }
-    edits += tree.edits();
+    edits.physical += tree.edits();
+    if (track_sizing_edits) {
+      edits.sizing += tree.sizingEdits();
+    }
     if (repaired_clocks != nullptr && tree.edits() > 0U) {
       (*repaired_clocks)[clock] = true;
     }
   }
-  if (edits > 0U && (!candidate.rebuildClockDAG() || !ClockLayoutProjection::refreshNetGeometry(layout, candidate).ok())) {
+  if (edits.physical > 0U && (!candidate.rebuildClockDAG() || !ClockLayoutProjection::refreshNetGeometry(layout, candidate).ok())) {
     return std::nullopt;
   }
   return edits;
@@ -830,7 +849,7 @@ auto ExceedsSkewTarget(const TimingWindow& endpoints, double target_ns) -> bool
   return endpoints.skew() > target_ns;
 }
 
-auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout) -> OptimizationSummary
+auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, bool track_sizing_edits) -> OptimizationSummary
 {
   Monitor initial_monitor;
   auto facts = captureFacts(manager);
@@ -858,7 +877,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
   std::vector<double> delay_baseline(retained->size());
   std::vector<bool> skew_exceeds_target(retained->size(), false);
   bool repair_consumed_delay_refresh = false;
-  std::size_t accepted_edit_count = 0U;
+  EditCounts accepted_edits;
   std::vector<bool> clock_optimized(retained->size(), false);
   for (const auto& stage : kCheckpointPlan) {
     const auto checkpoint = stage.checkpoint;
@@ -886,7 +905,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     std::unique_ptr<Design> candidate;
     ClockLayout candidate_layout;
     auto balancing = facts->balancing_cells;
-    std::size_t edits = 0;
+    EditCounts edits;
     std::vector<bool> clock_edited(retained->size(), false);
     bool materialized = true;
     for (std::size_t clock = 0; clock < retained->size(); ++clock) {
@@ -898,6 +917,9 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       std::optional<icts::StageTimingModel> clock_timing;
       auto environment = makeClockEnvironment(*facts, eval_state, clock_timing);
       ClockTreeModel tree(environment, eval_state.branches, edit_ceiling);
+      if (track_sizing_edits) {
+        tree.trackSizingEdits();
+      }
       if (stage.refine) {
         tree.captureEdits();
       }
@@ -913,7 +935,10 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       if (!materialized) {
         break;
       }
-      edits += tree.edits();
+      edits.physical += tree.edits();
+      if (track_sizing_edits) {
+        edits.sizing += tree.sizingEdits();
+      }
       clock_edited[clock] = clock_edited[clock] || tree.edits() > 0U;
       if (stage.refine) {
         batches[clock] = tree.takeCapturedEdits();
@@ -961,13 +986,16 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       continue;
     }
     if (stage.allow_electrical_repair && !allLegal(*next) && countViolations(*next) < countViolations(*retained)) {
-      report(*candidate, *next, checkpoint, monitor.getCPUSeconds(), edits, false);
-      const auto repaired = repairMaterializedViolations(*candidate, candidate_layout, *facts, *next, &clock_edited);
-      if (!repaired || *repaired == 0U) {
+      report(*candidate, *next, checkpoint, monitor.getCPUSeconds(), edits.physical, false);
+      const auto repaired = repairMaterializedViolations(*candidate, candidate_layout, *facts, *next, track_sizing_edits, &clock_edited);
+      if (!repaired || repaired->physical == 0U) {
         return makeFailureSummary("unified_opt_materialized_drv_unresolved");
       }
       repair_consumed_delay_refresh = true;
-      edits += *repaired;
+      edits.physical += repaired->physical;
+      if (track_sizing_edits) {
+        edits.sizing += repaired->sizing;
+      }
       ScopedFastStaContext repaired_context;
       next = collect(manager, *candidate, candidate_layout, *facts, repaired_context, next_context.id() ? next_context.id() : retained_context.id());
       next_context = std::move(repaired_context);
@@ -986,28 +1014,31 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
         }
       }
     } else {
-      report(*retained_design, *next, checkpoint, monitor.getCPUSeconds(), edits, false);
+      report(*retained_design, *next, checkpoint, monitor.getCPUSeconds(), edits.physical, false);
       facts->balancing_cells = std::move(old_balancing);
       next_context.reset();
       if (!allLegal(*retained)) {
         return makeFailureSummary("unified_opt_materialized_drv_unresolved");
       }
-      edits = 0U;
+      edits = {};
       if (stage.refine) {
         candidate.reset();
         std::optional<std::vector<ClockEvalState>> confirmed;
         edits = confirmRefinements(manager, retained_design, layout, *facts, retained_context, checkpoint, *retained, *next, batches, confirmed,
-                                   &clock_optimized);
+                                   track_sizing_edits, &clock_optimized);
         if (confirmed) {
           retained = std::move(confirmed);
         }
       }
-      if (stage.verify_placement && edits == 0U && !verifyPlacement(*retained_design, manager.getWrapper()).valid) {
+      if (stage.verify_placement && edits.physical == 0U && !verifyPlacement(*retained_design, manager.getWrapper()).valid) {
         return makeFailureSummary("unified_opt_final_placement_invalid");
       }
     }
-    accepted_edit_count += edits;
-    report(*retained_design, *retained, checkpoint, monitor.getCPUSeconds(), edits, true);
+    accepted_edits.physical += edits.physical;
+    if (track_sizing_edits) {
+      accepted_edits.sizing += edits.sizing;
+    }
+    report(*retained_design, *retained, checkpoint, monitor.getCPUSeconds(), edits.physical, true);
   }
   auto clock_timing = reportOptimizationResult(*retained_design, *retained, initial_skews, facts->environment.target_ns);
   if (!writeCapacitance(statistics_dir / "clock_final_capacitance.tsv", *retained_design, layout, *retained)) {
@@ -1019,7 +1050,8 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       .optimized = true,
       .clock_count = retained->size(),
       .optimized_clock_count = optimized_clock_count,
-      .accepted_edit_count = accepted_edit_count,
+      .accepted_edit_count = accepted_edits.physical,
+      .accepted_sizing_edit_count = track_sizing_edits ? std::optional{accepted_edits.sizing} : std::nullopt,
       .status = "optimized",
       .reason = "n/a",
       .clock_timing = std::move(clock_timing),

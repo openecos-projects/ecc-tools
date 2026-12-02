@@ -265,6 +265,8 @@ class ClockTreeModel
   [[nodiscard]] auto stageIds() const -> std::vector<NodeId>;
   [[nodiscard]] auto changed() const -> bool { return _edits != 0U; }
   [[nodiscard]] auto edits() const -> std::size_t { return _edits; }
+  auto trackSizingEdits() -> void { _track_sizing_edits = true; }
+  [[nodiscard]] auto sizingEdits() const -> std::size_t { return _sizing_edits; }
   auto captureEdits() -> void { _capture_edits = true; }
   [[nodiscard]] auto takeCapturedEdits() -> std::vector<ClockTreeEdit>;
   auto replayEdit(const ClockTreeEdit& saved_edit, const TimingWindow* baseline) -> bool;
@@ -349,6 +351,8 @@ class ClockTreeModel
   double _area_ceiling;
   double _area = 0.0;
   std::size_t _edits = 0U;
+  bool _track_sizing_edits = false;
+  std::size_t _sizing_edits = 0U;
   bool _capture_edits = false;
   std::vector<ClockTreeEdit> _captured_edits;
 };
