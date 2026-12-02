@@ -1210,6 +1210,49 @@ TEST(CTSAPILifecycleTest, FailedInitializationUsesCanonicalCleanupAndLeavesAPIUn
   RemoveOutputDir(output_dir);
 }
 
+TEST(CTSAPILifecycleTest, FailedInitializationRetainsMigrationDiagnosticsUntilReinitOrDestroy)
+{
+  const auto output_dir = MakeUniqueOutputDir("failed_init_migration");
+  ASSERT_TRUE(std::filesystem::create_directories(output_dir));
+  const auto config_path = (output_dir / "cts_config.json").string();
+  const auto work_dir = output_dir.string();
+  const std::string retired_config = R"({"max_length": 12})";
+  const std::vector<std::string> warnings{"retired config key \"max_length\" in " + config_path
+                                          + " has no effect in this iCTS version; remove the override to acknowledge migration."};
+  dmInst->reset();
+
+  ASSERT_TRUE(WriteTextFile(config_path, retired_config));
+  const auto status = icts::CTSAPI::init(config_path, work_dir);
+  EXPECT_EQ(status.code, icts::CTSStatusCode::kConfigError);
+  EXPECT_EQ(status.message, "iDB builder is unavailable.");
+  EXPECT_EQ(status.diagnostics, warnings);
+  EXPECT_EQ(icts::CTSAPI::initDiagnostics(), warnings);
+
+  EXPECT_EQ(icts::CTSAPI::report(work_dir).code, icts::CTSStatusCode::kNotInitialized);
+  EXPECT_EQ(icts::CTSAPI::initDiagnostics(), warnings);
+  const auto after_report = icts::CTSAPI::lastStatusSnapshot();
+  EXPECT_EQ(after_report.status.code, icts::CTSStatusCode::kNotInitialized);
+  EXPECT_TRUE(after_report.status.diagnostics.empty());
+  EXPECT_EQ(after_report.init_diagnostics, warnings);
+
+  ASSERT_TRUE(WriteTextFile(config_path, "{}"));
+  const auto next_init = icts::CTSAPI::init(config_path, work_dir);
+  EXPECT_EQ(next_init.message, "iDB builder is unavailable.");
+  EXPECT_TRUE(next_init.diagnostics.empty());
+  EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
+
+  ASSERT_TRUE(WriteTextFile(config_path, retired_config));
+  EXPECT_EQ(icts::CTSAPI::init(config_path, work_dir).diagnostics, warnings);
+  const auto destroy_status = icts::CTSAPI::destroyCTS();
+  EXPECT_TRUE(destroy_status.ok());
+  const auto after_destroy = icts::CTSAPI::lastStatusSnapshot();
+  EXPECT_EQ(after_destroy.status.message, destroy_status.message);
+  EXPECT_TRUE(after_destroy.init_diagnostics.empty());
+  EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
+
+  RemoveOutputDir(output_dir);
+}
+
 TEST(CTSAPILifecycleTest, DestroyReleasesRepresentativeSessionAndFreshOwnerStartsEmpty)
 {
   icts::DataManager::initInst();
@@ -1232,6 +1275,8 @@ TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
 
   const auto first_init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
   ASSERT_EQ(first_init.code, icts::CTSStatusCode::kOk) << first_init.message;
+  EXPECT_TRUE(first_init.diagnostics.empty());
+  EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
   EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
   {
     const auto capture_dir = external_idb.workDir() / "replay";
@@ -1250,6 +1295,33 @@ TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNoOp);
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
+}
+
+TEST(CTSAPILifecycleTest, MigrationDiagnosticsSurviveRunAndReportUntilDestroy)
+{
+  const ScopedNativeClockExternalIdb external_idb("migration_diagnostics");
+  ASSERT_TRUE(external_idb.ready());
+  const auto config_path = external_idb.configPath().string();
+  const auto work_dir = external_idb.workDir().string();
+  auto config = nlohmann::json::parse(std::ifstream(config_path));
+  config["enable_analytical_htree"] = false;
+  ASSERT_TRUE(WriteTextFile(config_path, config.dump()));
+  const std::vector<std::string> warnings{"retired config key \"enable_analytical_htree\" in " + config_path
+                                          + " has no effect in this iCTS version; remove the override to acknowledge migration."};
+
+  const auto run_status = icts::CTSAPI::runCTS(config_path, work_dir);
+  ASSERT_EQ(run_status.code, icts::CTSStatusCode::kOk) << run_status.message;
+  EXPECT_TRUE(run_status.diagnostics.empty());
+  EXPECT_EQ(icts::CTSAPI::initDiagnostics(), warnings);
+
+  const auto report_status = icts::CTSAPI::report(external_idb.reportDir().string());
+  ASSERT_EQ(report_status.code, icts::CTSStatusCode::kOk) << report_status.message;
+  EXPECT_EQ(icts::CTSAPI::lastStatus().message, report_status.message);
+  EXPECT_TRUE(icts::CTSAPI::lastStatus().diagnostics.empty());
+  EXPECT_EQ(icts::CTSAPI::initDiagnostics(), warnings);
+
+  EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
+  EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
 }
 
 TEST(CTSAPILifecycleTest, InvalidGraphCommitPreservesCanonicalStateAndStoredSummary)

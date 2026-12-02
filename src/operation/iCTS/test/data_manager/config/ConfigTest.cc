@@ -25,6 +25,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -44,14 +45,9 @@ auto writeConfigFile(const std::string& file_name, const std::string& content) -
   return config_path;
 }
 
-auto containsText(const std::vector<std::string>& values, const std::string& expected_text) -> bool
+auto retiredWarning(const std::string& key, const std::filesystem::path& path) -> std::string
 {
-  for (const auto& value : values) {
-    if (value.find(expected_text) != std::string::npos) {
-      return true;
-    }
-  }
-  return false;
+  return "retired config key \"" + key + "\" in " + path.string() + " has no effect in this iCTS version; remove the override to acknowledge migration.";
 }
 
 TEST(ConfigTest, MissingOptionalValuesUseDefaults)
@@ -77,8 +73,57 @@ TEST(ConfigTest, UnknownKeysWarnAndDoNotFail)
   EXPECT_TRUE(config.init(config_path.string()));
   EXPECT_DOUBLE_EQ(config.get_skew_bound(), 0.10);
   EXPECT_TRUE(config.get_last_error().empty());
-  EXPECT_EQ(config.get_warnings().size(), 1U);
-  EXPECT_TRUE(containsText(config.get_warnings(), "invalid config key \"unexpected_key\""));
+  EXPECT_EQ(config.get_warnings(), std::vector<std::string>{"invalid config key \"unexpected_key\" in " + config_path.string() + "; ignored."});
+}
+
+TEST(ConfigTest, EachRetiredKeyWarnsAndLeavesTheSavedFileUntouched)
+{
+  for (const std::string key :
+       {"wirelength_unit_um", "char_buf_redundancy_pct", "force_branch_buffer", "htree_topology_tolerance", "enable_analytical_htree", "enable_sink_clustering",
+        "wirelength_iterations", "slew_steps", "cap_steps", "htree_depth_explore_window", "max_length", "use_netlist", "net_list"}) {
+    SCOPED_TRACE(key);
+    const auto contents = "{\"" + key + "\": null}\n";
+    const auto path = writeConfigFile("retired.json", contents);
+    icts::Config config;
+
+    ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
+    EXPECT_EQ(config.get_warnings(), std::vector<std::string>{retiredWarning(key, path)});
+    std::ifstream input(path);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), {}), contents);
+  }
+}
+
+TEST(ConfigTest, RetiredKeysDoNotChangeSupportedOverrides)
+{
+  const auto path = writeConfigFile("retired_and_supported.json", R"json({
+    "enable_analytical_htree": false,
+    "max_length": 12,
+    "skew_bound": " 0.10 ",
+    "max_fanout": "16",
+    "wire_width": "0.12",
+    "routing_layer": [],
+    "buffer_type": []
+  })json");
+  icts::Config config;
+
+  ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
+  EXPECT_EQ(config.get_warnings(), (std::vector<std::string>{retiredWarning("enable_analytical_htree", path), retiredWarning("max_length", path)}));
+  EXPECT_DOUBLE_EQ(config.get_skew_bound(), 0.10);
+  EXPECT_EQ(config.get_max_fanout(), 16U);
+  EXPECT_DOUBLE_EQ(config.get_wire_width(), 0.12);
+  EXPECT_TRUE(config.get_routing_layers().empty());
+  EXPECT_TRUE(config.get_buffer_types().empty());
+}
+
+TEST(ConfigTest, ShippedGcdConfigsParseWithoutWarnings)
+{
+  for (const auto* version : {"v1", "v2"}) {
+    const auto path = std::filesystem::path(ICTS_GCD_CONFIG_FIXTURES) / version / "config" / "cts_ecc.json";
+    SCOPED_TRACE(path.string());
+    icts::Config config;
+    ASSERT_TRUE(config.init(path.string())) << config.get_last_error();
+    EXPECT_TRUE(config.get_warnings().empty());
+  }
 }
 
 TEST(ConfigTest, InvalidPresentNumericValueFails)
