@@ -29,6 +29,7 @@ class Design;
 
 namespace icts::optimization {
 
-auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout) -> OptimizationSummary;
+auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, bool track_sizing_edits = false)
+    -> OptimizationSummary;
 
 }  // namespace icts::optimization

@@ -635,7 +635,7 @@ auto CommitSynthesisCandidate(DataManager& data_manager, std::unique_ptr<Design>
 namespace {
 
 template <typename Callback>
-auto RunSynthesis(const Callback& on_synthesis_complete) -> SynthesisTraceSummary
+auto RunSynthesis(const Callback& on_synthesis_complete, bool track_sizing_edits) -> SynthesisTraceSummary
 {
   Monitor monitor;
   CTSLOG.info(Loc::current(), "Starting CTS synthesis...");
@@ -800,7 +800,7 @@ auto RunSynthesis(const Callback& on_synthesis_complete) -> SynthesisTraceSummar
         on_synthesis_complete();
       }
     }
-    optimization_summary = optimization::OptimizeClockTree(CTSDM, local_design, clock_layout);
+    optimization_summary = optimization::OptimizeClockTree(CTSDM, local_design, clock_layout, track_sizing_edits);
     if (!optimization_summary.success) {
       summary.success = false;
       summary.outcome = SynthesisOutcome::kFailed;
@@ -872,12 +872,12 @@ auto RunSynthesis(const Callback& on_synthesis_complete) -> SynthesisTraceSummar
 
 auto Synthesis::run() -> SynthesisTraceSummary
 {
-  return RunSynthesis(nullptr);
+  return RunSynthesis(nullptr, false);
 }
 
-auto Synthesis::run(std::function<void()> on_synthesis_complete) -> SynthesisTraceSummary
+auto Synthesis::run(std::function<void()> on_synthesis_complete, bool track_sizing_edits) -> SynthesisTraceSummary
 {
-  return RunSynthesis(on_synthesis_complete);
+  return RunSynthesis(on_synthesis_complete, track_sizing_edits);
 }
 
 }  // namespace icts

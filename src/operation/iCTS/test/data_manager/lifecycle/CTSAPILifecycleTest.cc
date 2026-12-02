@@ -275,6 +275,12 @@ void ExpectReplayPhases(const std::filesystem::path& directory, std::initializer
     EXPECT_EQ(frame.at("subflow"), "run CTS");
     EXPECT_EQ(frame.at("scope"), committed ? "full" : "patch");
     EXPECT_EQ(frame.at("state_domain"), committed ? "native_committed" : "analysis_state");
+    if (std::string_view(phase) == "optimization_complete") {
+      const auto& optimization = CTSDM.getOptimizationSummary();
+      ASSERT_TRUE(optimization.accepted_sizing_edit_count.has_value());
+      EXPECT_EQ(frame.at("metrics").at("accepted_sizing_edits"), *optimization.accepted_sizing_edit_count);
+      EXPECT_EQ(frame.at("metrics").at("accepted_physical_edits"), optimization.accepted_edit_count);
+    }
   }
 }
 
@@ -1946,6 +1952,26 @@ TEST(CTSAPILifecycleTest, ReplayCapturesPublishedZeroEditOptimization)
   ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
   ASSERT_TRUE(CTSDM.getOptimizationSummary().success);
   EXPECT_EQ(CTSDM.getOptimizationSummary().accepted_edit_count, 0U);
+  EXPECT_EQ(CTSDM.getOptimizationSummary().accepted_sizing_edit_count, 0U);
+  ExpectReplayPhases(capture_dir, {"cts_start", "synthesis_complete", "optimization_complete", "clock_instantiation_committed"});
+}
+
+TEST(CTSAPILifecycleTest, ReplayDistinguishesPhysicalEditsFromSizingEdits)
+{
+  const ScopedNativeClockExternalIdb external_idb("split_net_preserved_buffers");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  CTSDM.getConfig().set_max_fanout(2U);
+  const auto capture_dir = external_idb.workDir() / "replay";
+  const ScopedReplayCapture capture(capture_dir.c_str());
+
+  const auto status = icts::CTSAPI::runCTS();
+
+  ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
+  const auto& optimization = CTSDM.getOptimizationSummary();
+  EXPECT_GT(optimization.accepted_edit_count, 0U);
+  EXPECT_EQ(optimization.accepted_sizing_edit_count, 0U);
   ExpectReplayPhases(capture_dir, {"cts_start", "synthesis_complete", "optimization_complete", "clock_instantiation_committed"});
 }
 
@@ -1994,6 +2020,7 @@ TEST(CTSAPILifecycleTest, DisabledReplayCreatesNoCaptureFiles)
     const ScopedReplayCapture disabled(nullptr);
     const auto status = icts::CTSAPI::runCTS(external_idb.configPath().string(), external_idb.workDir().string());
     ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
+    EXPECT_EQ(CTSDM.getOptimizationSummary().accepted_sizing_edit_count, std::nullopt);
   }
   ExpectReplayPhases(capture_dir, {"capture_before_disable"});
 }
