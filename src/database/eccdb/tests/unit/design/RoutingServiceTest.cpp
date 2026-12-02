@@ -3,7 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include "context/DatabaseContext.h"
@@ -356,6 +359,50 @@ TEST_F(RoutingServiceTest, MultiNetStageFailureLeavesEveryOldRouteAndNoCommitted
   EXPECT_THROW((void)service.commitRoutedResults(std::vector<RoutedNetResult>{
       {.net = net, .outcome = RoutedResultOutcome::kReplace}}), std::invalid_argument);
   EXPECT_TRUE(service.contains(old_first));
+}
+
+TEST_F(RoutingServiceTest, StreamStagesBorrowedShapesAndRollsBackOnProducerFailure)
+{
+  RoutingService service{context};
+  const auto other_net = design.netlistStorage().createNet(DesignNet{.name = "other"});
+  const auto old_first = service.createWire(DesignWire{.net = net});
+  const auto old_second = service.createWire(DesignWire{.net = other_net});
+  RecordingObserver observer;
+  context.addObserver(observer);
+  const auto revision = context.revision();
+  const auto initial_epoch = design.geometryStorage().geometryEpoch();
+  bool fail = true;
+  const auto produce = [&](const RoutingService::RoutedResultSink& emit) {
+    DesignRouteShape scratch{.layer = m1,
+        .geometry = DesignRouteSegment{.begin = {.position = {0, 0}}, .end = {.position = {20, 0}}}};
+    emit({.net = net, .outcome = RoutedResultOutcome::kReplace, .shapes = {&scratch, 1}});
+    std::get<DesignRouteSegment>(scratch.geometry).end.position.x = 40;
+    emit({.net = other_net, .outcome = RoutedResultOutcome::kReplace, .shapes = {&scratch, 1}});
+    if (fail) throw std::runtime_error("producer failed after staging");
+  };
+
+  EXPECT_THROW((void)service.commitRoutedResults(2, produce), std::runtime_error);
+  EXPECT_TRUE(observer.events.empty());
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(design.geometryStorage().geometryEpoch(), initial_epoch);
+  EXPECT_TRUE(std::ranges::equal(design.routingStorage().wireIds(net), std::array{old_first}));
+  EXPECT_TRUE(std::ranges::equal(design.routingStorage().wireIds(other_net), std::array{old_second}));
+
+  fail = false;
+  const auto replacements = service.commitRoutedResults(2, produce);
+  ASSERT_EQ(replacements.size(), 2u);
+  EXPECT_FALSE(service.contains(old_first));
+  EXPECT_FALSE(service.contains(old_second));
+  for (std::size_t index = 0; index < replacements.size(); ++index) {
+    const auto shapes = design.routingStorage().shapeIds(replacements[index]);
+    ASSERT_EQ(shapes.size(), 1u);
+    EXPECT_EQ(std::get<DesignRouteSegment>(service.shape(shapes.front()).geometry).end.position.x, (index == 0 ? 20 : 40));
+  }
+  EXPECT_EQ(context.revision(), revision + 1u);
+  ASSERT_EQ(observer.events.size(), 2u);
+  EXPECT_TRUE(observer.events.front().before);
+  EXPECT_FALSE(observer.events.back().before);
+  EXPECT_EQ(observer.events.back().nets, (std::vector<DesignNetId>{net, other_net}));
 }
 
 }  // namespace

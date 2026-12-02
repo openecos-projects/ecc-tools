@@ -561,59 +561,69 @@ DesignWireId RoutingService::replaceRouted(DesignNetId net,
 
 std::vector<DesignWireId> RoutingService::commitRoutedResults(std::span<const RoutedNetResult> results)
 {
+  return commitRoutedResults(results.size(), [&](const RoutedResultSink& emit) {
+    for (const auto& result : results) emit(result);
+  });
+}
+
+std::vector<DesignWireId> RoutingService::commitRoutedResults(
+    std::size_t result_count_hint, const std::function<void(const RoutedResultSink&)>& produce)
+{
   const auto write = _context.writeGuard();
-  struct Target { std::size_t index; std::vector<DesignWireId> old_wires; };
-  std::vector<Target> targets;
+  struct StagedReplacement
+  {
+    std::size_t index;
+    DesignWire wire;
+  };
+  std::vector<StagedReplacement> staged;
+  std::vector<DesignWireId> old_wires;
   std::vector<DesignNetId> changed_nets;
-  std::vector<DesignWireId> replacements(results.size());
+  std::vector<DesignWireId> replacements;
   std::unordered_set<uint64_t> seen;
-  targets.reserve(results.size());
-  changed_nets.reserve(results.size());
-  seen.reserve(results.size());
+  replacements.reserve(result_count_hint);
+  changed_nets.reserve(result_count_hint);
+  seen.reserve(result_count_hint);
   auto& routing = design().routingStorage();
-  for (std::size_t index = 0; index < results.size(); ++index) {
-    const auto& result = results[index];
+  produce([&](const RoutedNetResult& result) {
     if (!seen.insert(result.net.packed()).second) throw std::invalid_argument("duplicate Net in routed results");
+    const auto result_index = replacements.size();
+    replacements.emplace_back();
     if (result.outcome == RoutedResultOutcome::kPreserve || result.outcome == RoutedResultOutcome::kSkipped
-        || result.outcome == RoutedResultOutcome::kFailed) continue;
+        || result.outcome == RoutedResultOutcome::kFailed) return;
     ensureRegularNet(design(), result.net);
     if ((result.outcome == RoutedResultOutcome::kClear && !result.shapes.empty())
         || (result.outcome == RoutedResultOutcome::kReplace && result.shapes.empty())
         || (!result.attributes.empty() && result.attributes.size() != result.shapes.size())
         || (result.outcome != RoutedResultOutcome::kClear && result.outcome != RoutedResultOutcome::kReplace))
       throw std::invalid_argument("routed result requires explicit Clear or nonempty Replace");
-    Target target{.index = index};
+
+    const auto old_wire_count = old_wires.size();
     for (const auto wire : routing.wireIds(result.net)) {
-      if (routing.wire(wire).status == DesignWireStatus::kRouted) target.old_wires.push_back(wire);
+      if (routing.wire(wire).status == DesignWireStatus::kRouted) old_wires.push_back(wire);
     }
-    if (!target.old_wires.empty() || !result.shapes.empty()) {
-      targets.push_back(std::move(target));
-      changed_nets.push_back(result.net);
+    if (old_wires.size() != old_wire_count || !result.shapes.empty()) changed_nets.push_back(result.net);
+    if (result.outcome == RoutedResultOutcome::kClear) return;
+
+    DesignWire replacement{.net = result.net, .status = DesignWireStatus::kRouted};
+    replacement.order.reserve(result.shapes.size());
+    for (std::size_t index = 0; index < result.shapes.size(); ++index) {
+      if (result.shapes[index].wire) throw std::invalid_argument("replacement primitive already has a Wire owner");
+      routing.appendShape(replacement, result.shapes[index],
+                          result.attributes.empty() ? std::nullopt : result.attributes[index]);
     }
-  }
-  if (targets.empty()) return replacements;
+    staged.push_back({result_index, std::move(replacement)});
+  });
   try {
-    for (const auto& target : targets) {
-      const auto& result = results[target.index];
-      if (result.outcome != RoutedResultOutcome::kReplace) continue;
-      DesignWire replacement{.net = result.net, .status = DesignWireStatus::kRouted};
-      replacement.order.reserve(result.shapes.size());
-      for (std::size_t index = 0; index < result.shapes.size(); ++index) {
-        if (result.shapes[index].wire) throw std::invalid_argument("replacement primitive already has a Wire owner");
-        routing.appendShape(replacement, result.shapes[index],
-                            result.attributes.empty() ? std::nullopt : result.attributes[index]);
-      }
-      replacements[target.index] = routing.createWire(std::move(replacement));
+    for (auto& item : staged) {
+      replacements[item.index] = routing.createWire(std::move(item.wire));
     }
   } catch (...) {
     for (const auto wire : replacements) if (wire) static_cast<void>(routing.destroyWire(wire));
     throw;
   }
-  // The single-threaded commit suffix cannot allocate: all replacements and
-  // notifications were prepared while the original routes were still intact.
+  if (changed_nets.empty()) return replacements;
   notifyBefore(routingGeometryDomains(), {}, changed_nets);
-  for (const auto& target : targets)
-    for (const auto wire : target.old_wires) static_cast<void>(routing.destroyWire(wire));
+  for (const auto wire : old_wires) static_cast<void>(routing.destroyWire(wire));
   notifyAfter(routingGeometryDomains(), {}, changed_nets);
   return replacements;
 }

@@ -16,6 +16,7 @@ target_link_libraries(ista_native_adapter_test
     eccdb_ista_adapter
     ista_data_manager
     ista_reader
+    liberty
     spef
     eccdb_core
     GTest::gtest_main

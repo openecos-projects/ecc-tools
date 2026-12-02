@@ -1762,19 +1762,19 @@ void EccdbRtDesignSource::wrapDatabase(Database& database, const Config& config)
 
 namespace {
 
-eccdb::TechRoutingLayerId requireEccdbRoutingLayer(const eccdb::TechStore& tech,
-                                                          std::vector<RoutingLayer>& routing_layers, int32_t layer_idx)
+eccdb::TechRoutingLayerId findEccdbRoutingLayer(const eccdb::TechStore& tech, const std::string& name)
 {
-  if (layer_idx < 0 || layer_idx >= static_cast<int32_t>(routing_layers.size())) {
-    throw std::out_of_range("iRT output routing layer index is out of range: " + std::to_string(layer_idx));
-  }
-  const auto layer = tech.findLayer(routing_layers[static_cast<std::size_t>(layer_idx)].get_layer_name());
+  const auto layer = tech.findLayer(name);
   const eccdb::TechRoutingLayerId routing_layer{layer.entity()};
-  if (!layer || !tech.routingLayerStorage().contains(routing_layer)) {
-    throw std::runtime_error("iRT output cannot resolve routing layer: "
-                             + routing_layers[static_cast<std::size_t>(layer_idx)].get_layer_name());
+  return layer && tech.routingLayerStorage().contains(routing_layer) ? routing_layer : eccdb::TechRoutingLayerId{};
+}
+
+eccdb::TechRoutingLayerId requireEccdbRoutingLayer(eccdb::TechRoutingLayerId layer, const std::string& name)
+{
+  if (!layer) {
+    throw std::runtime_error("iRT output cannot resolve routing layer: " + name);
   }
-  return routing_layer;
+  return layer;
 }
 
 auto canonicalSegmentKey(const Segment<LayerCoord>* segment)
@@ -1801,7 +1801,8 @@ void EccdbRtDesignSource::outputTrackGrid(Database& database)
   auto& routing_layers = database.get_routing_layer_list();
   std::vector<eccdb::DesignTrackGrid> replacements;
   for (int32_t index = static_cast<int32_t>(routing_layers.size()) - 1; index >= 0; --index) {
-    const auto layer = requireEccdbRoutingLayer(*_tech, routing_layers, index);
+    const auto& name = routing_layers[static_cast<std::size_t>(index)].get_layer_name();
+    const auto layer = requireEccdbRoutingLayer(findEccdbRoutingLayer(*_tech, name), name);
     auto& axis = routing_layers[static_cast<std::size_t>(index)].get_track_axis();
     for (const ScaleGrid& grid : axis.get_x_grid_list()) {
       replacements.push_back(eccdb::DesignTrackGrid{.axis = eccdb::DesignAxis::kX,
@@ -1844,20 +1845,26 @@ void EccdbRtDesignSource::outputGCellGrid(Database& database)
 
 void EccdbRtDesignSource::outputNetList(DataManager& results)
 {
-  struct RoutedNetShapes
-  {
-    eccdb::DesignNetId net;
-    std::vector<eccdb::DesignRouteShape> shapes;
-  };
-
   auto& routing_storage = _design->routingStorage();
   auto& netlist = _design->netlistStorage();
   auto& database = results.getDatabase();
-  auto& die = database.get_die();
   auto& rt_nets = database.get_net_list();
   auto& routing_layers = database.get_routing_layer_list();
-  const auto result_map = results.getNetDetailedResultMap(die);
-  const auto patch_map = results.getNetDetailedPatchMap(die);
+  const auto& raw_result_map = database.get_net_detailed_result_map();
+  const auto& raw_patch_map = database.get_net_detailed_patch_map();
+
+  std::vector<eccdb::TechRoutingLayerId> layer_ids;
+  layer_ids.reserve(routing_layers.size());
+  for (auto& layer : routing_layers) {
+    layer_ids.push_back(findEccdbRoutingLayer(*_tech, layer.get_layer_name()));
+  }
+  const auto requireLayer = [&](int32_t layer_idx) {
+    if (layer_idx < 0 || layer_idx >= static_cast<int32_t>(layer_ids.size())) {
+      throw std::out_of_range("iRT output routing layer index is out of range: " + std::to_string(layer_idx));
+    }
+    const auto index = static_cast<std::size_t>(layer_idx);
+    return requireEccdbRoutingLayer(layer_ids[index], routing_layers[index].get_layer_name());
+  };
 
   // Design VIA definitions stay unchanged throughout this writeback. Build
   // their name index once instead of linearly scanning them for every routed
@@ -1868,6 +1875,25 @@ void EccdbRtDesignSource::outputNetList(DataManager& results)
   for (const auto via_id : via_ids) {
     design_vias.emplace(routing_storage.via(via_id).name, via_id);
   }
+  const auto& layer_vias = database.get_layer_via_master_list();
+  std::vector<std::vector<std::optional<eccdb::DesignWireVia>>> resolved_vias(layer_vias.size());
+  for (std::size_t layer = 0; layer < layer_vias.size(); ++layer) {
+    resolved_vias[layer].resize(layer_vias[layer].size());
+  }
+  const auto requireVia = [&](std::size_t below_layer, std::size_t via_idx) -> const eccdb::DesignWireVia& {
+    auto& resolved = resolved_vias[below_layer][via_idx];
+    if (!resolved) {
+      const std::string& via_name = layer_vias[below_layer][via_idx].get_via_name();
+      const auto tech_via = _tech->viaMasterStorage().findViaMaster(via_name);
+      const auto found_via = design_vias.find(via_name);
+      const auto design_via = found_via != design_vias.end() ? found_via->second : eccdb::DesignViaId{};
+      if (static_cast<bool>(tech_via) == static_cast<bool>(design_via)) {
+        throw std::runtime_error("iRT output VIA must resolve exactly once in EccDB: " + via_name);
+      }
+      resolved = eccdb::DesignWireVia{.tech_via = tech_via, .design_via = design_via};
+    }
+    return *resolved;
+  };
 
   std::vector<int32_t> net_order(rt_nets.size());
   for (int32_t index = 0; index < static_cast<int32_t>(rt_nets.size()); ++index) {
@@ -1877,113 +1903,102 @@ void EccdbRtDesignSource::outputNetList(DataManager& results)
     return rt_nets[static_cast<std::size_t>(lhs)].get_net_name() < rt_nets[static_cast<std::size_t>(rhs)].get_net_name();
   });
 
-  std::vector<RoutedNetShapes> pending;
-  pending.reserve(net_order.size());
-  for (const int32_t net_idx : net_order) {
-    const std::string& net_name = rt_nets[static_cast<std::size_t>(net_idx)].get_net_name();
-    const auto net = netlist.findRegularNet(net_name);
-    if (!net) {
-      RTLOG.info(Loc::current(), "The EccDB regular net named ", net_name, " cannot be found!");
-      continue;
-    }
-
+  const auto produce = [&](const eccdb::RoutingService::RoutedResultSink& emit) {
     std::vector<eccdb::DesignRouteShape> shapes;
-    uint32_t source_path = 0u;
-    const auto nextSourcePath = [&]() {
-      if (source_path == std::numeric_limits<uint32_t>::max()) {
-        throw std::overflow_error("iRT output source path count exceeds uint32 range");
+    std::vector<const Segment<LayerCoord>*> segments;
+    std::vector<const EXTLayerRect*> patches;
+    for (const int32_t net_idx : net_order) {
+      const std::string& net_name = rt_nets[static_cast<std::size_t>(net_idx)].get_net_name();
+      const auto net = netlist.findRegularNet(net_name);
+      if (!net) {
+        RTLOG.info(Loc::current(), "The EccDB regular net named ", net_name, " cannot be found!");
+        continue;
       }
-      return source_path++;
-    };
-    if (const auto found = result_map.find(net_idx); found != result_map.end()) {
-      std::vector<Segment<LayerCoord>*> segments(found->second.begin(), found->second.end());
-      std::sort(segments.begin(), segments.end(), [](const auto* lhs, const auto* rhs) {
-        return canonicalSegmentKey(lhs) < canonicalSegmentKey(rhs);
-      });
-      for (const auto* segment : segments) {
-        const LayerCoord& first = segment->get_first();
-        const LayerCoord& second = segment->get_second();
-        if (first.get_layer_idx() == second.get_layer_idx()) {
-          const auto layer = requireEccdbRoutingLayer(*_tech, routing_layers, first.get_layer_idx());
-          shapes.push_back(eccdb::DesignRouteShape{.layer = layer,
-                                                   .source_path = nextSourcePath(),
-                                                   .geometry = eccdb::DesignRouteSegment{
-                                                       .begin = {.position = {first.get_x(), first.get_y()}},
-                                                       .end = {.position = {second.get_x(), second.get_y()}}}});
-        } else {
-          const int32_t below_layer = std::min(first.get_layer_idx(), second.get_layer_idx());
-          const int32_t top_layer = std::max(first.get_layer_idx(), second.get_layer_idx());
-          const auto& layer_vias = database.get_layer_via_master_list();
-          if (below_layer < 0 || below_layer >= static_cast<int32_t>(layer_vias.size())
-              || layer_vias[static_cast<std::size_t>(below_layer)].empty()) {
-            throw std::runtime_error("iRT output cannot resolve a via below routing layer " + std::to_string(below_layer));
-          }
-          const irt::ViaMaster* via_master = &layer_vias[static_cast<std::size_t>(below_layer)].front();
-          if (segment->hasValidViaMaster()) {
-            const auto& via_master_idx = segment->get_via_master_idx();
-            const int32_t via_idx = via_master_idx.get_via_idx();
-            if (via_master_idx.get_below_layer_idx() == below_layer && via_idx >= 0
-                && via_idx < static_cast<int32_t>(layer_vias[static_cast<std::size_t>(below_layer)].size())) {
-              via_master = &layer_vias[static_cast<std::size_t>(below_layer)][static_cast<std::size_t>(via_idx)];
+
+      shapes.clear();
+      uint32_t source_path = 0u;
+      const auto nextSourcePath = [&]() {
+        if (source_path == std::numeric_limits<uint32_t>::max()) {
+          throw std::overflow_error("iRT output source path count exceeds uint32 range");
+        }
+        return source_path++;
+      };
+      if (const auto found = raw_result_map.find(net_idx); found != raw_result_map.end()) {
+        segments.clear();
+        segments.reserve(found->second.size());
+        for (const auto& segment : found->second) segments.push_back(&segment);
+        std::sort(segments.begin(), segments.end(), [](const auto* lhs, const auto* rhs) {
+          return canonicalSegmentKey(lhs) < canonicalSegmentKey(rhs);
+        });
+        for (const auto* segment : segments) {
+          const LayerCoord& first = segment->get_first();
+          const LayerCoord& second = segment->get_second();
+          if (first.get_layer_idx() == second.get_layer_idx()) {
+            const auto layer = requireLayer(first.get_layer_idx());
+            shapes.push_back(eccdb::DesignRouteShape{.layer = layer,
+                                                     .source_path = nextSourcePath(),
+                                                     .geometry = eccdb::DesignRouteSegment{
+                                                         .begin = {.position = {first.get_x(), first.get_y()}},
+                                                         .end = {.position = {second.get_x(), second.get_y()}}}});
+          } else {
+            const int32_t below_layer = std::min(first.get_layer_idx(), second.get_layer_idx());
+            const int32_t top_layer = std::max(first.get_layer_idx(), second.get_layer_idx());
+            if (below_layer < 0 || below_layer >= static_cast<int32_t>(layer_vias.size())
+                || layer_vias[static_cast<std::size_t>(below_layer)].empty()) {
+              throw std::runtime_error("iRT output cannot resolve a via below routing layer " + std::to_string(below_layer));
             }
+            std::size_t via_index = 0;
+            if (segment->hasValidViaMaster()) {
+              const auto& via_master_idx = segment->get_via_master_idx();
+              const int32_t via_idx = via_master_idx.get_via_idx();
+              if (via_master_idx.get_below_layer_idx() == below_layer && via_idx >= 0
+                  && via_idx < static_cast<int32_t>(layer_vias[static_cast<std::size_t>(below_layer)].size())) {
+                via_index = static_cast<std::size_t>(via_idx);
+              }
+            }
+            const auto& via = requireVia(static_cast<std::size_t>(below_layer), via_index);
+            // Keep the existing iRT/IDB writeback convention: a via shape is
+            // emitted on its top routing layer and exits toward the lower one.
+            // The route segment is undirected; choosing this canonical side
+            // keeps DEF output stable across the old and Shape-first paths.
+            const auto entry_layer = requireLayer(top_layer);
+            const auto exit_layer = requireLayer(below_layer);
+            shapes.push_back(eccdb::DesignRouteShape{
+                .layer = entry_layer,
+                .source_path = nextSourcePath(),
+                .geometry = eccdb::DesignRouteVia{
+                    .origin = {.position = {first.get_x(), first.get_y()}},
+                    .via = via,
+                    .exit_layer = exit_layer}});
           }
-          const std::string& via_name = via_master->get_via_name();
-          const auto tech_via = _tech->viaMasterStorage().findViaMaster(via_name);
-          const auto found_via = design_vias.find(via_name);
-          const auto design_via = found_via != design_vias.end() ? found_via->second : eccdb::DesignViaId{};
-          if (static_cast<bool>(tech_via) == static_cast<bool>(design_via)) {
-            throw std::runtime_error("iRT output VIA must resolve exactly once in EccDB: " + via_name);
-          }
-          // Keep the existing iRT/IDB writeback convention: a via shape is
-          // emitted on its top routing layer and exits toward the lower one.
-          // The route segment is undirected; choosing this canonical side
-          // keeps DEF output stable across the old and Shape-first paths.
-          const auto entry_layer = requireEccdbRoutingLayer(*_tech, routing_layers, top_layer);
-          const auto exit_layer = requireEccdbRoutingLayer(*_tech, routing_layers, below_layer);
-          shapes.push_back(eccdb::DesignRouteShape{
-              .layer = entry_layer,
-              .source_path = nextSourcePath(),
-              .geometry = eccdb::DesignRouteVia{
-                  .origin = {.position = {first.get_x(), first.get_y()}},
-                  .via = eccdb::DesignWireVia{.tech_via = tech_via, .design_via = design_via},
-                  .exit_layer = exit_layer}});
         }
       }
-    }
-    if (const auto found = patch_map.find(net_idx); found != patch_map.end()) {
-      std::vector<EXTLayerRect*> patches(found->second.begin(), found->second.end());
-      std::sort(patches.begin(), patches.end(), [](const auto* lhs, const auto* rhs) {
-        return canonicalPatchKey(lhs) < canonicalPatchKey(rhs);
-      });
-      for (const auto* patch : patches) {
-        const auto anchor = eccdb::DesignWirePoint{.position = {patch->get_real_ll_x(), patch->get_real_ll_y()}};
-        shapes.push_back(eccdb::DesignRouteShape{
-            .layer = requireEccdbRoutingLayer(*_tech, routing_layers, patch->get_layer_idx()),
-            .source_path = nextSourcePath(),
-            .geometry = eccdb::DesignRoutePatch{
-                .anchor = anchor,
-                .rectangle = {.ll_x = patch->get_real_ll_x(),
-                              .ll_y = patch->get_real_ll_y(),
-                              .ur_x = patch->get_real_ur_x(),
-                              .ur_y = patch->get_real_ur_y()}}});
+      if (const auto found = raw_patch_map.find(net_idx); found != raw_patch_map.end()) {
+        patches.clear();
+        patches.reserve(found->second.size());
+        for (const auto& patch : found->second) patches.push_back(&patch);
+        std::sort(patches.begin(), patches.end(), [](const auto* lhs, const auto* rhs) {
+          return canonicalPatchKey(lhs) < canonicalPatchKey(rhs);
+        });
+        for (const auto* patch : patches) {
+          const auto anchor = eccdb::DesignWirePoint{.position = {patch->get_real_ll_x(), patch->get_real_ll_y()}};
+          shapes.push_back(eccdb::DesignRouteShape{
+              .layer = requireLayer(patch->get_layer_idx()),
+              .source_path = nextSourcePath(),
+              .geometry = eccdb::DesignRoutePatch{
+                  .anchor = anchor,
+                  .rectangle = {.ll_x = patch->get_real_ll_x(),
+                                .ll_y = patch->get_real_ll_y(),
+                                .ur_x = patch->get_real_ur_x(),
+                                .ur_y = patch->get_real_ur_y()}}});
+        }
       }
+      // Omitting a Net with no detailed results preserves its existing routes.
+      if (!shapes.empty()) emit({.net = net, .outcome = eccdb::RoutedResultOutcome::kReplace, .shapes = shapes});
     }
-    if (!shapes.empty()) {
-      pending.push_back(RoutedNetShapes{.net = net, .shapes = std::move(shapes)});
-    }
-  }
-
-  // A missing detailed result does not mean that iRT proved the Net unrouted.
-  // Commit only materialized nonempty results; `kReplace` retains the native
-  // staged-create/retire-old transaction while omitted Nets stay untouched.
-  std::vector<eccdb::RoutedNetResult> routed_results;
-  routed_results.reserve(pending.size());
-  for (const auto& routed : pending) {
-    routed_results.push_back(eccdb::RoutedNetResult{.net = routed.net,
-                                                    .outcome = eccdb::RoutedResultOutcome::kReplace,
-                                                    .shapes = routed.shapes});
-  }
-  static_cast<void>(eccdb::RoutingService{databaseContext()}.commitRoutedResults(routed_results));
+  };
+  const auto result_count_hint = std::min(net_order.size(), raw_result_map.size() + raw_patch_map.size());
+  static_cast<void>(eccdb::RoutingService{databaseContext()}.commitRoutedResults(result_count_hint, produce));
 }
 
 }  // namespace irt
