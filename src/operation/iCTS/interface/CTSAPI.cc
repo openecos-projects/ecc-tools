@@ -137,7 +137,12 @@ auto CTSAPI::runCTS() -> CTSStatus
   try {
     CTSLOG.info(Loc::current(), "Starting CTS flow...");
     ecc::replay::guarded([&] { ecc::replay::sample("cts_start", "run CTS", nlohmann::json::object(), "patch", "analysis_state"); });
-    const auto synthesis = Synthesis::run();
+    const auto synthesis = ecc::replay::enabled()
+                               ? Synthesis::run([] {
+                                   ecc::replay::guarded(
+                                       [&] { ecc::replay::sample("synthesis_complete", "run CTS", nlohmann::json::object(), "patch", "analysis_state"); });
+                                 })
+                               : Synthesis::run();
     if (synthesis.outcome == SynthesisOutcome::kNoOp) {
       logFlowRuntime(monitor);
       CTSLOG.info(Loc::current(), "Completed CTS flow with no work", monitor.getStatsInfo());
@@ -150,7 +155,6 @@ auto CTSAPI::runCTS() -> CTSStatus
       return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = "CTS synthesis failed: " + reason, .diagnostics = {}});
     }
 
-    ecc::replay::guarded([&] { ecc::replay::sample("synthesis_complete", "run CTS", nlohmann::json::object(), "patch", "analysis_state"); });
     // Unified synthesis completes its local optimization before publication.
     const auto& optimization = CTSDM.getOptimizationSummary();
     if (!optimization.success) {
