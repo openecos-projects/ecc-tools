@@ -120,6 +120,12 @@ struct CTSClockGraphResult
   auto ok() const -> bool { return status.ok(); }
 };
 
+struct CTSStatusSnapshot
+{
+  CTSStatus status;
+  std::vector<std::string> init_diagnostics;
+};
+
 class CTSAPI
 {
  public:
@@ -138,6 +144,8 @@ class CTSAPI
   static auto destroyCTS() -> CTSStatus;
   static auto init(const std::string& config_file, const std::string& work_dir = "") -> CTSStatus;
   static auto lastStatus() -> CTSStatus;
+  static auto lastStatusSnapshot() -> CTSStatusSnapshot;
+  static auto initDiagnostics() -> std::vector<std::string>;
 
   // Feature API
   static auto outputSummary() -> ecc_feature::CTSSummary;
@@ -153,9 +161,11 @@ class CTSAPI
   ~CTSAPI();
 
   auto setLastStatus(CTSStatus status) -> CTSStatus;
+  auto setLifecycleStatus(CTSStatus status) -> CTSStatus;
 
   mutable std::mutex _status_mutex;
   CTSStatus _last_status;
+  std::vector<std::string> _init_diagnostics;
   bool _initialized = false;
 };
 

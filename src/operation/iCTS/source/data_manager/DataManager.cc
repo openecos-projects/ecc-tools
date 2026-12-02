@@ -357,6 +357,11 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
   reset();
 
   const bool config_loaded = _config.init(input_data.config_file);
+  const auto with_config_warnings = [&](DataManagerStatus status) {
+    const auto& warnings = _config.get_warnings();
+    status.diagnostics.insert(status.diagnostics.end(), warnings.begin(), warnings.end());
+    return status;
+  };
   const auto work_dir = std::filesystem::path(input_data.work_dir.empty() ? _config.get_work_dir() : input_data.work_dir);
   _config.set_work_dir(work_dir.string());
   _config.set_log_file((work_dir / "cts.log").string());
@@ -368,25 +373,21 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
       || !ensureDirectory(_config.get_statistics_dir(), directory_error)) {
     _state = CTSRunState::kFailed;
     CTSLOG.warn(Loc::current(), "CTS data input failed: ", directory_error);
-    auto status = failureStatus(DataManagerStatusCode::kConfigError, directory_error);
-    status.diagnostics = _config.get_warnings();
-    return status;
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, directory_error));
   }
   CTSLOG.openLogFileStream(_config.get_log_file());
 
   if (!config_loaded) {
     _state = CTSRunState::kFailed;
     CTSLOG.warn(Loc::current(), "CTS data input failed for config file ", input_data.config_file, ": ", _config.get_last_error());
-    auto status = failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error());
-    status.diagnostics = _config.get_warnings();
-    return status;
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error()));
   }
 
   auto* idb_builder = dmInst->get_idb_builder();
   if (idb_builder == nullptr) {
     _state = CTSRunState::kFailed;
     CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-    return failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable.");
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable."));
   }
   _wrapper.init(idb_builder);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
@@ -395,8 +396,6 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
   if (status.ok()) {
     status = initializeTiming();
   }
-  const auto& config_warnings = _config.get_warnings();
-  status.diagnostics.insert(status.diagnostics.end(), config_warnings.begin(), config_warnings.end());
   if (!status.ok()) {
     releaseTimingContexts(_timing_contexts);
     _fast_sta.reset();
@@ -405,12 +404,12 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     (*_design).reset();
     _wrapper.clearCtsBindings();
     _state = CTSRunState::kFailed;
-    return status;
+    return with_config_warnings(std::move(status));
   }
 
   _state = CTSRunState::kInputReady;
   CTSLOG.info(Loc::current(), "CTS data input completed with ", _design->get_clocks().size(), " clock(s)", monitor.getStatsInfo());
-  return status;
+  return with_config_warnings(std::move(status));
 }
 
 auto DataManager::readClockData() -> DataManagerStatus

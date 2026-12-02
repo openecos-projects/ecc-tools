@@ -117,6 +117,15 @@ auto CTSAPI::setLastStatus(CTSStatus status) -> CTSStatus
   return status;
 }
 
+auto CTSAPI::setLifecycleStatus(CTSStatus status) -> CTSStatus
+{
+  auto snapshot = CTSStatusSnapshot{.status = status, .init_diagnostics = status.diagnostics};
+  const std::lock_guard lock(_status_mutex);
+  _last_status = std::move(snapshot.status);
+  _init_diagnostics = std::move(snapshot.init_diagnostics);
+  return status;
+}
+
 auto CTSAPI::runCTS(const std::string& config_file, const std::string& work_dir) -> CTSStatus
 {
   auto init_status = init(config_file, work_dir);
@@ -234,7 +243,7 @@ auto CTSAPI::destroyCTS() -> CTSStatus
   Router::clearClockRouteObstructions();
   api._initialized = false;
   const auto memory_stats = Utility::releaseMemory();
-  const auto status = api.setLastStatus(buildOkStatus("CTS destruction completed."));
+  const auto status = api.setLifecycleStatus(buildOkStatus("CTS destruction completed."));
   if (memory_stats.supported) {
     CTSLOG.info(Loc::current(), "Completed CTS destruction; allocator release supported, RSS before=", Utility::formatFixed(memory_stats.rss_before_mb, 2),
                 " MiB, RSS after=", Utility::formatFixed(memory_stats.rss_after_mb, 2), " MiB.");
@@ -251,6 +260,14 @@ auto CTSAPI::init(const std::string& config_file, const std::string& work_dir) -
   auto& api = getInst();
   Logger::initInst();
   Monitor monitor;
+  const auto handle_exception = [&](const char* message) {
+    auto status = CTSStatus{.code = CTSStatusCode::kConfigError, .message = message, .diagnostics = {}};
+    if (DataManager::hasInst()) {
+      status.diagnostics = CTSDM.getConfig().get_warnings();
+    }
+    (void) destroyCTS();
+    return api.setLifecycleStatus(std::move(status));
+  };
   try {
     CTSLOG.info(Loc::current(), "Starting CTS initialization...");
     DataManager::initInst();
@@ -262,20 +279,18 @@ auto CTSAPI::init(const std::string& config_file, const std::string& work_dir) -
     if (!input_status.ok()) {
       CTSLOG.warn(Loc::current(), "CTS initialization failed: ", input_status.message, monitor.getStatsInfo());
       (void) destroyCTS();
-      return api.setLastStatus(std::move(status));
+    } else {
+      api._initialized = true;
+      CTSLOG.info(Loc::current(), "Completed CTS initialization", monitor.getStatsInfo());
+      CTSLOG.printLogFilePath();
     }
-    api._initialized = true;
-    CTSLOG.info(Loc::current(), "Completed CTS initialization", monitor.getStatsInfo());
-    CTSLOG.printLogFilePath();
-    return api.setLastStatus(std::move(status));
+    return api.setLifecycleStatus(std::move(status));
   } catch (const CtsError& ex) {
     CTSLOG.warn(Loc::current(), "CTS initialization failed: ", ex.what());
-    (void) destroyCTS();
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kConfigError, .message = ex.what(), .diagnostics = {}});
+    return handle_exception(ex.what());
   } catch (const std::exception& ex) {
     CTSLOG.warn(Loc::current(), "CTS initialization threw an exception: ", ex.what());
-    (void) destroyCTS();
-    return api.setLastStatus(CTSStatus{.code = CTSStatusCode::kConfigError, .message = ex.what(), .diagnostics = {}});
+    return handle_exception(ex.what());
   }
 }
 
@@ -284,6 +299,20 @@ auto CTSAPI::lastStatus() -> CTSStatus
   const auto& api = getInst();
   const std::lock_guard lock(api._status_mutex);
   return api._last_status;
+}
+
+auto CTSAPI::lastStatusSnapshot() -> CTSStatusSnapshot
+{
+  const auto& api = getInst();
+  const std::lock_guard lock(api._status_mutex);
+  return {.status = api._last_status, .init_diagnostics = api._init_diagnostics};
+}
+
+auto CTSAPI::initDiagnostics() -> std::vector<std::string>
+{
+  const auto& api = getInst();
+  const std::lock_guard lock(api._status_mutex);
+  return api._init_diagnostics;
 }
 
 auto CTSAPI::outputSummary() -> ecc_feature::CTSSummary

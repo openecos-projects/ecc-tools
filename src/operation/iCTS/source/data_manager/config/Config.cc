@@ -288,7 +288,12 @@ auto Config::parse(const std::string& json_file) -> bool
     if (containsKey(kSupportedConfigKeys, key)) {
       continue;
     }
-    _warnings.push_back(buildInvalidConfigKeyWarning(key, json_file));
+    if (containsKey(kRetiredConfigKeys, key)) {
+      _warnings.push_back("retired config key \"" + key + "\" in " + json_file
+                          + " has no effect in this iCTS version; remove the override to acknowledge migration.");
+    } else {
+      _warnings.push_back(buildInvalidConfigKeyWarning(key, json_file));
+    }
     CTSLOG.warn(Loc::current(), "CTS config warning: ", _warnings.back());
   }
 

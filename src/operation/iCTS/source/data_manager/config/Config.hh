@@ -24,6 +24,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <optional>
 #include <string>
@@ -32,6 +33,22 @@
 #include <vector>
 
 namespace icts {
+
+inline constexpr std::array<std::string_view, 13> kRetiredConfigKeys = {
+    "wirelength_unit_um",
+    "char_buf_redundancy_pct",
+    "force_branch_buffer",
+    "htree_topology_tolerance",
+    "enable_analytical_htree",
+    "enable_sink_clustering",
+    "wirelength_iterations",
+    "slew_steps",
+    "cap_steps",
+    "htree_depth_explore_window",
+    "max_length",
+    "use_netlist",
+    "net_list",
+};
 
 class Config
 {
