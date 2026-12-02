@@ -346,7 +346,8 @@ void PWInterface::wrapInstance(idb::IdbInstance* idb_instance)
   instance.set_is_io_cell(idb_instance->get_cell_master()->is_io_cell());
   if (!PWDM.getConfig().replay_geometry_directory.empty()
       && (idb_instance->is_placed() || idb_instance->is_fixed() || idb_instance->is_cover())) {
-    if (auto* bbox = idb_instance->get_bounding_box(); bbox != nullptr && bbox->get_width() > 0 && bbox->get_height() > 0) {
+    if (auto* bbox = idb_instance->get_bounding_box();
+        bbox != nullptr && bbox->get_width() > 0 && bbox->get_height() > 0) {
       PWDM.getConfig().replay_instance_bounds[instance.get_instance_name()]
           = {bbox->get_low_x(), bbox->get_low_y(), bbox->get_high_x(), bbox->get_high_y()};
     }
@@ -554,8 +555,9 @@ void PWInterface::wrapTimingLibrary()
   std::sort(cell_names.begin(), cell_names.end());
   cell_names.erase(std::unique(cell_names.begin(), cell_names.end()), cell_names.end());
   timing_library.set_cell_name_list(std::move(cell_names));
-  timing_library.set_cell_wrap_resolver([this](const std::string& cell_name) { return wrapTimingCellByName(cell_name); }
-  );
+  timing_library.set_cell_wrap_resolver([this](const std::string& cell_name) {
+    return wrapTimingCellByName(cell_name);
+  });
   PWLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
@@ -694,6 +696,7 @@ void PWInterface::wrapTimingCell(idb::LibCell* lib_cell)
   wrapTimingCellSequential(timing_cell, lib_cell);
   wrapTimingCellPower(timing_cell, lib_cell);
   wrapTimingCellLeakagePower(timing_cell, lib_cell);
+  normalizeLibertyPowerTables(timing_cell);
   wrapTimingCellPowerConditions(timing_cell);
 
   for (std::unique_ptr<idb::LibArcSet>& lib_arc_set : lib_cell->get_cell_arcs()) {
