@@ -2,13 +2,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
 
 #include "adapters/place/PlaceSession.h"
 #include "connectivity/ConnectivityService.h"
 #include "def/DefDesignImporter.h"
+#include "geometry/GeometryEditService.h"
 #include "instance/InstanceService.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
@@ -22,6 +27,15 @@ const auto& column(const std::shared_ptr<PlaceTable>& table, const char* name)
 {
   return std::get<std::vector<T>>(table->columns.at(name).data);
 }
+
+struct ChangeObserver final : DatabaseObserver
+{
+  void beforeChange(const DatabaseChange&) noexcept override { ++before; }
+  void afterChange(const DatabaseChange&) noexcept override { ++after; }
+
+  unsigned before = 0;
+  unsigned after = 0;
+};
 
 class PlaceSessionTest : public testing::Test
 {
@@ -114,9 +128,166 @@ TEST_F(PlaceSessionTest, InvalidSizingPreservesMasterConnectivityAndRevision)
   EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
 }
 
+TEST_F(PlaceSessionTest, SizingAndBufferCommitsPublishBeforeConcurrentReads)
+{
+  struct PublicationObserver final : DatabaseObserver
+  {
+    explicit PublicationObserver(DatabaseContext& context) : context(context) {}
+
+    void afterChange(const DatabaseChange&) noexcept override
+    {
+      ++publications;
+      EXPECT_THROW(static_cast<void>(context.freezeReads()), std::logic_error);
+      startReader();
+      reader_started.wait(false);
+    }
+
+    void startReader()
+    {
+      publishing.store(true);
+      publishing.notify_one();
+    }
+
+    DatabaseContext& context;
+    std::atomic<bool> publishing{false};
+    std::atomic<bool> reader_started{false};
+    unsigned publications = 0;
+  };
+
+  auto pattern = (std::filesystem::temp_directory_path() / "place-timing-test-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+  struct ScratchDirectory
+  {
+    std::filesystem::path path;
+    ~ScratchDirectory() { std::filesystem::remove_all(path); }
+  } scratch{pattern};
+  const auto liberty = scratch.path / "buffers.lib";
+  {
+    std::ofstream output(liberty);
+    ASSERT_TRUE(output);
+    output << R"(library (buffers) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit (1, pf);
+  nom_voltage : 1;
+)";
+    for (const auto* cell : {"BUF1", "BUF2"}) {
+      output << "  cell (" << cell << R"() {
+    pin (A) { direction : input; capacitance : 0.02; }
+    pin (Y) {
+      direction : output;
+      function : "A";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise (scalar) { values ("0.1"); }
+        cell_fall (scalar) { values ("0.1"); }
+        rise_transition (scalar) { values ("0.04"); }
+        fall_transition (scalar) { values ("0.04"); }
+      }
+    }
+  }
+)";
+    }
+    output << "}\n";
+  }
+
+  auto& context = db->context();
+  PublicationObserver observer{context};
+  context.addObserver(observer);
+  GeometryEditService geometry_edits{context};
+  PlaceSession peer(db, {.timing_model_only = true, .liberty_paths = {liberty.string()}, .work_dir = pattern});
+  const auto check_commit = [&](const auto& mutate, const std::vector<float>& widths, std::size_t net_count, std::string_view sink_net) {
+    const auto before_timing = peer.refreshTiming("incremental_sizing");
+    const auto revision = context.revision();
+    const auto publications = observer.publications;
+    observer.publishing.store(false);
+    observer.reader_started.store(false);
+    std::jthread reader([&] {
+      observer.publishing.wait(false);
+      observer.reader_started.store(true);
+      observer.reader_started.notify_one();
+      std::shared_ptr<PlaceTable> committed_timing;
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        const auto read = context.freezeReads();
+        EXPECT_EQ(context.revision(), revision + 1);
+        const auto physical = peer.physicalTable();
+        EXPECT_EQ(column<float>(physical, "node_size_x"), widths);
+        const auto& pins = physical->strings.at("pin_names");
+        const auto pin = std::ranges::find(pins, "sink:A");
+        ASSERT_NE(pin, pins.end());
+        const auto& nets = physical->strings.at("net_names");
+        EXPECT_EQ(nets.size(), net_count);
+        EXPECT_EQ(nets.at(column<int32_t>(physical, "pin2net_map").at(pin - pins.begin())), sink_net);
+
+        std::shared_ptr<PlaceTable> timing;
+        ASSERT_NO_THROW(timing = peer.refreshTiming("incremental_sizing"));
+        EXPECT_NE(timing, before_timing);
+        EXPECT_EQ(column<int32_t>(timing, "pin_to_node_id"), column<int32_t>(physical, "pin2node_map"));
+        EXPECT_EQ(column<int32_t>(timing, "net2driver_pin_map").size(), net_count);
+        if (!committed_timing)
+          committed_timing = timing;
+        EXPECT_EQ(timing, committed_timing);
+      }
+    });
+    EXPECT_NO_THROW(EXPECT_EQ(mutate(), 1u));
+    observer.startReader();
+    reader.join();
+    EXPECT_EQ(observer.publications, publications + 1);
+  };
+
+  const std::array nodes{0};
+  const std::array<std::string, 1> masters{"BUF2"};
+  check_commit([&] { return session->applySizing(nodes, masters); }, {200, 100}, 1, "signal");
+
+  const std::array actions{PlaceBufferAction{.action_id = "buffer",
+                                             .source_net = "signal",
+                                             .instance_name = "inserted",
+                                             .net_name = "branch",
+                                             .master = "BUF1",
+                                             .input_pin = "A",
+                                             .output_pin = "Y",
+                                             .sink_pins = {"sink:A"},
+                                             .position = {200, 0}}};
+  check_commit([&] { return session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)); }, {200, 100, 100}, 2,
+               "branch");
+  context.removeObserver(observer);
+}
+
+TEST_F(PlaceSessionTest, SizingRollsBackAnAppliedSwapWithoutPublishing)
+{
+  const auto malformed = makeMaster("MALFORMED", 300);
+  auto& terms = db->library().libraryRegistry().registry().get<LibraryCellMaster>(malformed.entity()).terms;
+  // Names and directions pass batch validation; storage rejects the inconsistent ordinals.
+  std::ranges::reverse(terms);
+  const auto& netlist = db->design().netlistStorage();
+  const auto pin = netlist.findInstanceTerm(driver, "Y");
+  auto& context = db->context();
+  const auto revision = context.revision();
+  const auto epoch = db->design().designRegistry().geometryEpoch();
+  ChangeObserver observer;
+  context.addObserver(observer);
+  const std::array nodes{0, 1};
+  const std::array<std::string, 2> masters{"BUF2", "MALFORMED"};
+  EXPECT_THROW(session->applySizing(nodes, masters), std::invalid_argument);
+  EXPECT_GT(db->design().designRegistry().geometryEpoch(), epoch);
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(observer.before, 0u);
+  EXPECT_EQ(observer.after, 0u);
+  EXPECT_EQ(netlist.instance(driver).master, small);
+  EXPECT_EQ(netlist.instance(sink).master, small);
+  EXPECT_EQ(netlist.findInstanceTerm(driver, "Y"), pin);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
+  context.removeObserver(observer);
+}
+
 TEST_F(PlaceSessionTest, OverlappingBufferBranchesRollBackAfterFirstInsertion)
 {
-  auto revision = db->context().revision();
+  auto& context = db->context();
+  const auto revision = context.revision();
+  ChangeObserver observer;
+  context.addObserver(observer);
   const auto& netlist = db->design().netlistStorage();
   const auto pin = netlist.findInstanceTerm(sink, "A");
   const PlaceBufferAction first{.action_id = "first",
@@ -135,7 +306,9 @@ TEST_F(PlaceSessionTest, OverlappingBufferBranchesRollBackAfterFirstInsertion)
   const std::array actions{first, second};
   EXPECT_THROW(session->applyBufferActions(actions, "invalid"), std::invalid_argument);
   EXPECT_THROW(session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), std::invalid_argument);
-  EXPECT_EQ(db->context().revision(), revision);
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(observer.before, 0u);
+  EXPECT_EQ(observer.after, 0u);
   EXPECT_EQ(netlist.instanceCount(), 2);
   EXPECT_EQ(netlist.netCount(), 1);
   EXPECT_EQ(netlist.instanceTerm(pin).net, signal);
@@ -143,10 +316,58 @@ TEST_F(PlaceSessionTest, OverlappingBufferBranchesRollBackAfterFirstInsertion)
   second.parent_action_id = first.action_id;
   const std::array nested{second, first};
   EXPECT_EQ(session->applyBufferActions(nested, PlaceSession::bufferActionDigest(nested)), 2);
-  EXPECT_EQ(db->context().revision(), revision + 1);
+  EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_EQ(observer.before, 0u);
+  EXPECT_EQ(observer.after, 1u);
   EXPECT_EQ(netlist.instanceTerm(pin).net, netlist.findRegularNet("branch2"));
   const auto input = netlist.findInstanceTerm(netlist.findInstance("inserted2"), "A");
   EXPECT_EQ(netlist.instanceTerm(input).net, netlist.findRegularNet("branch"));
+  context.removeObserver(observer);
+}
+
+TEST_F(PlaceSessionTest, ChildBufferSinksMustBeASubsetOfTheParentBranch)
+{
+  auto& context = db->context();
+  ConnectivityService connectivity(context);
+  const auto output = [&](const char* name) {
+    const auto id = connectivity.createBlockTerm({.name = name, .direction = DesignIoPinDirection::kOutput});
+    connectivity.connect(id, signal);
+    return id;
+  };
+  const auto first = output("OUT1");
+  const auto second = output("OUT2");
+  const auto outside = output("OUTSIDE");
+  const auto revision = context.revision();
+  const auto epoch = db->design().designRegistry().geometryEpoch();
+  const PlaceBufferAction parent{.action_id = "parent",
+                                 .source_net = "signal",
+                                 .instance_name = "parent_buffer",
+                                 .net_name = "parent_net",
+                                 .master = "BUF1",
+                                 .input_pin = "A",
+                                 .output_pin = "Y",
+                                 .sink_pins = {"OUT2", "sink:A", "OUT1"},
+                                 .position = {200, 0}};
+  auto child = parent;
+  child.action_id = "child";
+  child.parent_action_id = parent.action_id;
+  child.instance_name = "child_buffer";
+  child.net_name = "child_net";
+  child.sink_pins = {"sink:A", "OUTSIDE"};
+  std::array actions{child, parent};
+  EXPECT_THROW(session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), std::invalid_argument);
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(db->design().designRegistry().geometryEpoch(), epoch);
+
+  actions[0].sink_pins = {"sink:A", "OUT1"};
+  EXPECT_EQ(session->applyBufferActions(actions, PlaceSession::bufferActionDigest(actions)), 2u);
+  EXPECT_EQ(context.revision(), revision + 1);
+  const auto& netlist = db->design().netlistStorage();
+  const auto child_net = netlist.findRegularNet("child_net");
+  EXPECT_EQ(netlist.blockTerm(first).net, child_net);
+  EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(sink, "A")).net, child_net);
+  EXPECT_EQ(netlist.blockTerm(second).net, netlist.findRegularNet("parent_net"));
+  EXPECT_EQ(netlist.blockTerm(outside).net, signal);
 }
 
 TEST(PlaceSessionRouterTest, NativeGridDoesNotWriteCsv)

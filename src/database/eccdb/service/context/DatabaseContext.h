@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #pragma once
 
@@ -15,8 +16,10 @@
 
 namespace eccdb {
 
+struct DatabaseContextBatchTestAccess;
 class DesignStore;
 class LibraryStore;
+class PlaceSession;
 class TechStore;
 
 enum class DatabaseChangeDomain : uint32_t
@@ -81,7 +84,25 @@ class DatabaseContext
   [[nodiscard]] TechStore* technology() const noexcept { return _technology; }
   [[nodiscard]] LibraryStore* library() const noexcept { return _library; }
   [[nodiscard]] uint64_t revision() const noexcept { return _revision.load(std::memory_order_relaxed); }
-  [[nodiscard]] DesignAccess::WriteGuard writeGuard() const;
+  class WriteGuard
+  {
+   public:
+    explicit WriteGuard(const DatabaseContext& context);
+    explicit WriteGuard(const DatabaseContext&&) = delete;
+    WriteGuard(const WriteGuard&) = delete;
+    WriteGuard& operator=(const WriteGuard&) = delete;
+    WriteGuard(WriteGuard&&) = delete;
+    WriteGuard& operator=(WriteGuard&&) = delete;
+
+   private:
+    // Release design access before the observer lock.
+    std::unique_lock<std::recursive_mutex> _observer_lock;
+    DesignAccess::WriteGuard _design_guard;
+  };
+
+  // The context must outlive the returned WriteGuard.
+  [[nodiscard]] WriteGuard writeGuard() const& { return WriteGuard{*this}; }
+  WriteGuard writeGuard() const&& = delete;
 
   class ReadFreezeGuard
   {
@@ -101,6 +122,34 @@ class DatabaseContext
   void notifyAfter(const DatabaseChange& change) noexcept;
 
  private:
+  friend class PlaceSession;
+  friend struct DatabaseContextBatchTestAccess;
+
+  class DeferredNotificationGuard
+  {
+   public:
+    ~DeferredNotificationGuard() noexcept;
+    DeferredNotificationGuard(const DeferredNotificationGuard&) = delete;
+    DeferredNotificationGuard& operator=(const DeferredNotificationGuard&) = delete;
+    DeferredNotificationGuard(DeferredNotificationGuard&&) = delete;
+    DeferredNotificationGuard& operator=(DeferredNotificationGuard&&) = delete;
+
+   private:
+    friend class DatabaseContext;
+    explicit DeferredNotificationGuard(DatabaseContext& context) noexcept;
+
+    DatabaseContext& _context;
+    DeferredNotificationGuard* _previous = nullptr;
+  };
+
+  // Defer only edits whose beforeChange events can be discarded. Permanent geometry
+  // deletion events still run immediately so observers can capture live ordinals.
+  // Hold writeGuard() throughout deferral, any rollback, and publication on the
+  // creating thread. End deferral before publishing the batch with notifyAfter().
+  [[nodiscard]] DeferredNotificationGuard deferNotifications() & noexcept { return DeferredNotificationGuard{*this}; }
+
+  static thread_local DeferredNotificationGuard* _active_deferred_head;
+  static bool isThreadDeferred(const DatabaseContext& context) noexcept;
   void notify(const DatabaseChange& change, bool before) noexcept;
 
   DesignStore* _design;
@@ -108,7 +157,6 @@ class DatabaseContext
   LibraryStore* _library;
   std::atomic<uint64_t> _revision{1};
   mutable std::recursive_mutex _observer_mutex;
-  unsigned _notification_depth = 0;
   std::vector<DatabaseObserver*> _observers;
 };
 

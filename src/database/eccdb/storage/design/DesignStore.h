@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #pragma once
 
@@ -22,7 +23,9 @@
 namespace eccdb {
 
 class BinaryDatabaseImporter;
-namespace binary_v3 { class BinaryV3Archive; }
+namespace binary_v3 {
+class BinaryV3Archive;
+}
 
 // Composition root for one physical design. Tech and Library registries are
 // non-owning dependencies and must outlive this database. While Design pins
@@ -44,6 +47,8 @@ class DesignStore
   // Borrowed mutable storage and raw registry references require caller
   // serialization. Service mutations hold writeGuard() for their duration.
   [[nodiscard]] auto writeGuard() { return _registry.writeGuard(); }
+  [[nodiscard]] auto tryWriteGuard() { return _registry.tryWriteGuard(); }
+  void waitForWriteTurn() const { _registry.waitForWriteTurn(); }
   [[nodiscard]] auto freezeReads() const { return _registry.freezeReads(); }
 
   [[nodiscard]] const TechRegistry& techRegistry() const noexcept { return _tech_registry; }

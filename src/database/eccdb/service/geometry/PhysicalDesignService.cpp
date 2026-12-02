@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include "geometry/PhysicalDesignService.h"
-#include "context/DatabaseContext.h"
 
 #include <algorithm>
 #include <array>
@@ -11,9 +11,11 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "design/geometry/DesignGeometryComponents.h"
 #include "geometry/DomainGeometryComponents.h"
@@ -30,6 +32,11 @@ struct ShapeAttributes
   uint32_t mask = 0;
   int32_t spacing = 0;
   int32_t design_rule_width = 0;
+};
+
+struct IdentityTransform
+{
+  Point operator()(Point point) const noexcept { return point; }
 };
 
 [[nodiscard]] int32_t checkedCoordinate(int64_t value)
@@ -156,34 +163,42 @@ template <typename Transform>
 
 template <typename Transform>
 void visitGeometry(const DomainGeometryStorage& storage, std::span<const GeometryShapeId> ids, TechLayerId layer,
-                   PhysicalGeometrySource source, ShapeAttributes attributes, Transform&& transform,
-                   const PhysicalGeometryVisitor& visitor)
+                   PhysicalGeometrySource source, ShapeAttributes attributes, Transform&& transform, const PhysicalGeometryVisitor& visitor)
 {
   for (const auto id : ids) {
     const auto kind = storage.geometryRegistry().shape(id).kind;
     if (kind == GeometryShapeKind::kRectangle && visitor.rectangle) {
       const auto& rectangle = storage.rectangle(id);
-      visitor.rectangle(PhysicalLayerRect{.layer = layer,
-                                          .rectangle = transformRectangle(rectangle.rectangle, transform),
-                                          .source = source,
-                                          .flags = attributes.flags,
-                                          .mask = attributes.mask,
-                                          .spacing = attributes.spacing,
-                                          .design_rule_width = attributes.design_rule_width});
+      PhysicalLayerRect shape{.layer = layer,
+                              .rectangle = rectangle.rectangle,
+                              .source = source,
+                              .flags = attributes.flags,
+                              .mask = attributes.mask,
+                              .spacing = attributes.spacing,
+                              .design_rule_width = attributes.design_rule_width};
+      if constexpr (!std::is_same_v<std::remove_cvref_t<Transform>, IdentityTransform>)
+        shape.rectangle = transformRectangle(rectangle.rectangle, transform);
+      visitor.rectangle(shape);
     } else if (kind == GeometryShapeKind::kPolygon && visitor.polygon) {
       const auto& polygon = storage.polygon(id);
-      std::vector<Point> points;
-      points.reserve(polygon.points.size());
-      for (const auto point : polygon.points) {
-        points.push_back(std::invoke(transform, point));
+      PhysicalLayerPolygon shape{.layer = layer,
+                                 .points = polygon.points,
+                                 .source = source,
+                                 .flags = attributes.flags,
+                                 .mask = attributes.mask,
+                                 .spacing = attributes.spacing,
+                                 .design_rule_width = attributes.design_rule_width};
+      if constexpr (std::is_same_v<std::remove_cvref_t<Transform>, IdentityTransform>) {
+        visitor.polygon(shape);
+      } else {
+        std::vector<Point> points;
+        points.reserve(polygon.points.size());
+        for (const auto point : polygon.points) {
+          points.push_back(std::invoke(transform, point));
+        }
+        shape.points = points;
+        visitor.polygon(shape);
       }
-      visitor.polygon(PhysicalLayerPolygon{.layer = layer,
-                                            .points = points,
-                                            .source = source,
-                                            .flags = attributes.flags,
-                                            .mask = attributes.mask,
-                                            .spacing = attributes.spacing,
-                                            .design_rule_width = attributes.design_rule_width});
     }
   }
 }
@@ -223,10 +238,10 @@ void visitGeneratedDesignViaGeometry(const DesignGeneratedVia& via, Transform&& 
   }
 
   // Match OpenDB's DEF via boxes: center the cut array, then offset each metal enclosure independently.
-  const uint64_t width = static_cast<uint64_t>(via.column_count) * via.cut_size_x
-                         + static_cast<uint64_t>(via.column_count - 1u) * via.cut_spacing_x;
-  const uint64_t height = static_cast<uint64_t>(via.row_count) * via.cut_size_y
-                          + static_cast<uint64_t>(via.row_count - 1u) * via.cut_spacing_y;
+  const uint64_t width
+      = static_cast<uint64_t>(via.column_count) * via.cut_size_x + static_cast<uint64_t>(via.column_count - 1u) * via.cut_spacing_x;
+  const uint64_t height
+      = static_cast<uint64_t>(via.row_count) * via.cut_size_y + static_cast<uint64_t>(via.row_count - 1u) * via.cut_spacing_y;
   if (width > std::numeric_limits<uint32_t>::max() || height > std::numeric_limits<uint32_t>::max()) {
     throw std::overflow_error("generated via geometry exceeds int32 coordinate range");
   }
@@ -240,17 +255,14 @@ void visitGeneratedDesignViaGeometry(const DesignGeneratedVia& via, Transform&& 
 
   const auto emit = [&](TechLayerId layer, int64_t ll_x, int64_t ll_y, int64_t ur_x, int64_t ur_y) {
     const Rect rectangle{checkedCoordinate(ll_x), checkedCoordinate(ll_y), checkedCoordinate(ur_x), checkedCoordinate(ur_y)};
-    visitor.rectangle(PhysicalLayerRect{.layer = layer,
-                                        .rectangle = transformRectangle(rectangle, transform),
-                                        .source = PhysicalGeometrySource::kDesignVia});
+    visitor.rectangle(PhysicalLayerRect{
+        .layer = layer, .rectangle = transformRectangle(rectangle, transform), .source = PhysicalGeometrySource::kDesignVia});
   };
 
   const int64_t bottom_offset_x = (via.flags & DesignGeneratedViaFlag::kHasOffset) != 0u ? via.bottom_offset.x : 0;
   const int64_t bottom_offset_y = (via.flags & DesignGeneratedViaFlag::kHasOffset) != 0u ? via.bottom_offset.y : 0;
-  emit(TechLayerId{via.bottom_layer.entity()},
-       min_x - via.bottom_enclosure_x + origin_x + bottom_offset_x,
-       min_y - via.bottom_enclosure_y + origin_y + bottom_offset_y,
-       max_x + via.bottom_enclosure_x + origin_x + bottom_offset_x,
+  emit(TechLayerId{via.bottom_layer.entity()}, min_x - via.bottom_enclosure_x + origin_x + bottom_offset_x,
+       min_y - via.bottom_enclosure_y + origin_y + bottom_offset_y, max_x + via.bottom_enclosure_x + origin_x + bottom_offset_x,
        max_y + via.bottom_enclosure_y + origin_y + bottom_offset_y);
 
   const int64_t step_x = static_cast<int64_t>(via.cut_size_x) + via.cut_spacing_x;
@@ -265,10 +277,8 @@ void visitGeneratedDesignViaGeometry(const DesignGeneratedVia& via, Transform&& 
 
   const int64_t top_offset_x = (via.flags & DesignGeneratedViaFlag::kHasOffset) != 0u ? via.top_offset.x : 0;
   const int64_t top_offset_y = (via.flags & DesignGeneratedViaFlag::kHasOffset) != 0u ? via.top_offset.y : 0;
-  emit(TechLayerId{via.top_layer.entity()},
-       min_x - via.top_enclosure_x + origin_x + top_offset_x,
-       min_y - via.top_enclosure_y + origin_y + top_offset_y,
-       max_x + via.top_enclosure_x + origin_x + top_offset_x,
+  emit(TechLayerId{via.top_layer.entity()}, min_x - via.top_enclosure_x + origin_x + top_offset_x,
+       min_y - via.top_enclosure_y + origin_y + top_offset_y, max_x + via.top_enclosure_x + origin_x + top_offset_x,
        max_y + via.top_enclosure_y + origin_y + top_offset_y);
 }
 
@@ -295,10 +305,10 @@ void visitMasterPinGeometry(const LibraryStore& library, LibraryMasterPinId pin_
 {
   const auto& pin = library.masterPortStorage().masterPin(pin_id);
   for (const auto& clause : pin.layer_clauses) {
-    visitGeometry(library.geometryStorage(), clause.geometry, clause.layer, PhysicalGeometrySource::kMasterPort, {}, transform,
-                  visitor);
+    visitGeometry(library.geometryStorage(), clause.geometry, clause.layer, PhysicalGeometrySource::kMasterPort, {}, transform, visitor);
   }
-  if (!visitor.via) return;
+  if (!visitor.via)
+    return;
   for (const auto shape : pin.vias) {
     const auto& via = library.geometryRegistry().get<LibraryViaPlacement>(shape);
     visitor.via(PhysicalViaPlacement{.tech_via = via.via,
@@ -309,12 +319,37 @@ void visitMasterPinGeometry(const LibraryStore& library, LibraryMasterPinId pin_
   }
 }
 
+template <typename Transform>
+void visitMasterObstructionGeometry(const LibraryStore& library, LibraryCellMasterId master, Transform&& transform,
+                                    DesignOrientation via_orientation, const PhysicalGeometryVisitor& visitor)
+{
+  if (!library.cellMasterStorage().hasObs(master))
+    return;
+
+  const auto& obstruction = library.cellMasterStorage().obs(master);
+  for (const auto& clause : obstruction.layer_clauses) {
+    visitGeometry(library.geometryStorage(), clause.geometry, clause.layer, PhysicalGeometrySource::kMasterObstruction,
+                  ShapeAttributes{.flags = clause.flags, .spacing = clause.spacing, .design_rule_width = clause.design_rule_width},
+                  transform, visitor);
+  }
+  if (visitor.via) {
+    for (const auto shape : obstruction.vias) {
+      const auto& via = library.geometryRegistry().get<LibraryViaPlacement>(shape);
+      visitor.via(PhysicalViaPlacement{.tech_via = via.via,
+                                       .design_via = {},
+                                       .origin = transform(via.origin),
+                                       .orientation = via_orientation,
+                                       .source = PhysicalGeometrySource::kMasterObstruction});
+    }
+  }
+}
+
 }  // namespace
 
 PhysicalDesignService::PhysicalDesignService(const DatabaseContext& context)
-    : PhysicalDesignService(context.technology() ? *context.technology() : throw std::invalid_argument("physical queries require technology storage"),
-                            context.library() ? *context.library() : throw std::invalid_argument("physical queries require library storage"),
-                            context.design())
+    : PhysicalDesignService(
+        context.technology() ? *context.technology() : throw std::invalid_argument("physical queries require technology storage"),
+        context.library() ? *context.library() : throw std::invalid_argument("physical queries require library storage"), context.design())
 {
 }
 
@@ -655,9 +690,7 @@ void PhysicalDesignService::forEachTrackGrid(const TrackGridVisitor& visitor) co
     return;
   }
   const auto view = _design.designRegistry().registry().view<const DesignTrackGrid>();
-  view.each([&visitor](const auto entity, const DesignTrackGrid& grid) {
-    visitor(DesignTrackGridId{entity}, grid);
-  });
+  view.each([&visitor](const auto entity, const DesignTrackGrid& grid) { visitor(DesignTrackGridId{entity}, grid); });
 }
 
 void PhysicalDesignService::forEachTrackGrid(TechRoutingLayerId layer, const TrackGridVisitor& visitor) const
@@ -679,9 +712,7 @@ void PhysicalDesignService::forEachGCellGrid(const GCellGridVisitor& visitor) co
     return;
   }
   const auto view = _design.designRegistry().registry().view<const DesignGCellGrid>();
-  view.each([&visitor](const auto entity, const DesignGCellGrid& grid) {
-    visitor(DesignGCellGridId{entity}, grid);
-  });
+  view.each([&visitor](const auto entity, const DesignGCellGrid& grid) { visitor(DesignGCellGridId{entity}, grid); });
 }
 
 std::vector<int32_t> PhysicalDesignService::trackCoordinates(DesignTrackGridId grid) const
@@ -730,8 +761,7 @@ DesignInstanceTermId PhysicalDesignService::findInstanceTerm(DesignInstanceId in
   return _design.netlistStorage().findInstanceTerm(instance, master_term_name);
 }
 
-const DesignInstanceTerm* PhysicalDesignService::findInstanceTermData(DesignInstanceId instance,
-                                                                       std::string_view master_term_name) const
+const DesignInstanceTerm* PhysicalDesignService::findInstanceTermData(DesignInstanceId instance, std::string_view master_term_name) const
 {
   return _design.netlistStorage().findInstanceTermData(instance, master_term_name);
 }
@@ -836,30 +866,32 @@ bool PhysicalDesignService::isNetConnectedByAbutment(DesignNetId net) const
     bool overlaps_first_term = false;
     if (isPlacedStatus(instance.placement_status)) {
       forEachPlacedInstancePinGeometry(
-          pin_id, PhysicalGeometryVisitor{.rectangle = [&](const PhysicalLayerRect& shape) {
-            if (overlaps_first_term) {
-              return;
-            }
-            if (layerKind(shape.layer) != GeometryLayerKind::kRouting) {
-              return;
-            }
-            if (first_term) {
-              first_pin_boxes.push_back(shape.rectangle);
-              return;
-            }
-            for (const auto first_pin_box : first_pin_boxes) {
-              if (shape.rectangle.intersects(first_pin_box)) {
-                overlaps_first_term = true;
-                return;
-              }
-            }
-          },
-                                         .polygon = [&](const PhysicalLayerPolygon& shape) {
-                                           if (!overlaps_first_term && layerKind(shape.layer) == GeometryLayerKind::kRouting) {
-                                             throw std::logic_error(
-                                                 "routing master-port polygons are unsupported by net abutment detection");
-                                           }
-                                         }});
+          pin_id,
+          PhysicalGeometryVisitor{.rectangle =
+                                      [&](const PhysicalLayerRect& shape) {
+                                        if (overlaps_first_term) {
+                                          return;
+                                        }
+                                        if (layerKind(shape.layer) != GeometryLayerKind::kRouting) {
+                                          return;
+                                        }
+                                        if (first_term) {
+                                          first_pin_boxes.push_back(shape.rectangle);
+                                          return;
+                                        }
+                                        for (const auto first_pin_box : first_pin_boxes) {
+                                          if (shape.rectangle.intersects(first_pin_box)) {
+                                            overlaps_first_term = true;
+                                            return;
+                                          }
+                                        }
+                                      },
+                                  .polygon =
+                                      [&](const PhysicalLayerPolygon& shape) {
+                                        if (!overlaps_first_term && layerKind(shape.layer) == GeometryLayerKind::kRouting) {
+                                          throw std::logic_error("routing master-port polygons are unsupported by net abutment detection");
+                                        }
+                                      }});
     }
     if (overlaps_first_term) {
       return true;
@@ -894,11 +926,11 @@ void PhysicalDesignService::forEachNetWire(DesignNetId net, const NetWireVisitor
 
 void PhysicalDesignService::forEachNetWireShape(DesignNetId net, const NetWireShapeVisitor& visitor) const
 {
-  if (!visitor) return;
+  if (!visitor)
+    return;
   const auto& storage = _design.routingStorage();
   storage.forEachWire(net, [&](DesignWireId wire_id, const DesignWire& wire) {
-    storage.forEachShape(wire_id, [&](DesignRouteShapeId id, const DesignRouteShape& shape,
-                                      const DesignRouteShapeAttributes* attributes) {
+    storage.forEachShape(wire_id, [&](DesignRouteShapeId id, const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) {
       visitor(wire_id, wire, id, shape, attributes);
     });
   });
@@ -968,8 +1000,7 @@ PhysicalRoutingViaLayers PhysicalDesignService::routingViaLayers(TechViaMasterId
 
   if (tech_via) {
     const auto& geometry = _tech.viaMasterStorage().geometry(tech_via);
-    if (geometry.bottom_layer.kind != TechConductorLayerKind::kRouting
-        || geometry.top_layer.kind != TechConductorLayerKind::kRouting) {
+    if (geometry.bottom_layer.kind != TechConductorLayerKind::kRouting || geometry.top_layer.kind != TechConductorLayerKind::kRouting) {
       throw std::invalid_argument("technology VIA does not have routing layers on both sides");
     }
     return order(TechRoutingLayerId{geometry.bottom_layer.entity}, TechRoutingLayerId{geometry.top_layer.entity});
@@ -1021,12 +1052,11 @@ Point PhysicalDesignService::placeInstanceMasterPoint(DesignInstanceId instance_
 
 void PhysicalDesignService::forEachMasterPinGeometry(LibraryMasterPinId pin, const PhysicalGeometryVisitor& visitor) const
 {
-  const auto identity = [](Point point) { return point; };
-  visitMasterPinGeometry(_library, pin, identity, DesignOrientation::kN, visitor);
+  visitMasterPinGeometry(_library, pin, IdentityTransform{}, DesignOrientation::kN, visitor);
 }
 
 void PhysicalDesignService::forEachPlacedInstanceMasterPinGeometry(DesignInstanceTermId iterm_id, LibraryMasterPinId pin_id,
-                                                                    const PhysicalGeometryVisitor& visitor) const
+                                                                   const PhysicalGeometryVisitor& visitor) const
 {
   const auto& netlist = _design.netlistStorage();
   const auto& iterm = netlist.instancePin(iterm_id);
@@ -1045,8 +1075,7 @@ void PhysicalDesignService::forEachPlacedInstanceMasterPinGeometry(DesignInstanc
   visitMasterPinGeometry(_library, pin_id, transform, instance.orientation, visitor);
 }
 
-void PhysicalDesignService::forEachPlacedInstancePinGeometry(DesignInstancePinId pin_id,
-                                                              const PhysicalGeometryVisitor& visitor) const
+void PhysicalDesignService::forEachPlacedInstancePinGeometry(DesignInstancePinId pin_id, const PhysicalGeometryVisitor& visitor) const
 {
   const auto& netlist = _design.netlistStorage();
   const auto& pin = netlist.instancePin(pin_id);
@@ -1095,12 +1124,12 @@ void PhysicalDesignService::forEachBlockPinGeometry(DesignBlockPinId pin_id, con
         points.push_back(transform(point));
       }
       visitor.polygon(PhysicalLayerPolygon{.layer = polygon.layer,
-                                            .points = points,
-                                            .source = PhysicalGeometrySource::kIoPin,
-                                            .flags = polygon.flags,
-                                            .mask = polygon.mask,
-                                            .spacing = polygon.spacing,
-                                            .design_rule_width = polygon.design_rule_width});
+                                           .points = points,
+                                           .source = PhysicalGeometrySource::kIoPin,
+                                           .flags = polygon.flags,
+                                           .mask = polygon.mask,
+                                           .spacing = polygon.spacing,
+                                           .design_rule_width = polygon.design_rule_width});
     }
   }
   if (visitor.via) {
@@ -1121,42 +1150,25 @@ void PhysicalDesignService::forEachBlockPinGeometry(DesignBlockPinId pin_id, con
 
 void PhysicalDesignService::forEachIoPinGeometry(DesignIoPinId pin_id, const PhysicalGeometryVisitor& visitor) const
 {
-  _design.netlistStorage().forEachBlockPin(pin_id, [this, &visitor](DesignBlockPinId block_pin, const DesignBlockPin&) {
-    forEachBlockPinGeometry(block_pin, visitor);
-  });
+  _design.netlistStorage().forEachBlockPin(
+      pin_id, [this, &visitor](DesignBlockPinId block_pin, const DesignBlockPin&) { forEachBlockPinGeometry(block_pin, visitor); });
+}
+
+void PhysicalDesignService::forEachMasterObstructionGeometry(LibraryCellMasterId master, const PhysicalGeometryVisitor& visitor) const
+{
+  visitMasterObstructionGeometry(_library, master, IdentityTransform{}, DesignOrientation::kN, visitor);
 }
 
 void PhysicalDesignService::forEachPlacedMasterObstructionGeometry(DesignInstanceId instance_id,
-                                                                    const PhysicalGeometryVisitor& visitor) const
+                                                                   const PhysicalGeometryVisitor& visitor) const
 {
   const auto& instance = _design.netlistStorage().instance(instance_id);
   requirePlaced(instance);
   const auto& master = _library.cellMasterStorage().cellMaster(instance.master);
-  if (!_library.cellMasterStorage().hasObs(instance.master)) {
-    return;
-  }
-
   const auto transform = [&instance, &master](Point point) {
     return placeMasterPoint(point, instance.origin, instance.orientation, master.width, master.height);
   };
-  const auto& obstruction = _library.cellMasterStorage().obs(instance.master);
-  for (const auto& clause : obstruction.layer_clauses) {
-    visitGeometry(_library.geometryStorage(), clause.geometry, clause.layer, PhysicalGeometrySource::kMasterObstruction,
-                  ShapeAttributes{.flags = clause.flags,
-                                  .spacing = clause.spacing,
-                                  .design_rule_width = clause.design_rule_width},
-                  transform, visitor);
-  }
-  if (visitor.via) {
-    for (const auto shape : obstruction.vias) {
-      const auto& via = _library.geometryRegistry().get<LibraryViaPlacement>(shape);
-      visitor.via(PhysicalViaPlacement{.tech_via = via.via,
-                                       .design_via = {},
-                                       .origin = transform(via.origin),
-                                       .orientation = instance.orientation,
-                                       .source = PhysicalGeometrySource::kMasterObstruction});
-    }
-  }
+  visitMasterObstructionGeometry(_library, instance.master, transform, instance.orientation, visitor);
 }
 
 void PhysicalDesignService::forEachRoutingBlockage(const RoutingBlockageVisitor& visitor) const
@@ -1172,8 +1184,7 @@ void PhysicalDesignService::forEachRoutingBlockage(const RoutingBlockageVisitor&
   });
 }
 
-void PhysicalDesignService::forEachRoutingBlockageGeometry(DesignBlockageId blockage_id,
-                                                            const PhysicalGeometryVisitor& visitor) const
+void PhysicalDesignService::forEachRoutingBlockageGeometry(DesignBlockageId blockage_id, const PhysicalGeometryVisitor& visitor) const
 {
   const auto& blockage = _design.constraintStorage().blockage(blockage_id);
   if (blockage.kind != DesignBlockageKind::kRouting) {
@@ -1198,12 +1209,12 @@ void PhysicalDesignService::forEachRoutingBlockageGeometry(DesignBlockageId bloc
     for (const auto id : blockage.polygons) {
       const auto& polygon = geometry.get<GeometryPolygon>(id);
       visitor.polygon(PhysicalLayerPolygon{.layer = layer,
-                                            .points = polygon.points,
-                                            .source = PhysicalGeometrySource::kRoutingBlockage,
-                                            .flags = blockage.flags,
-                                            .mask = blockage.mask,
-                                            .spacing = blockage.spacing,
-                                            .design_rule_width = blockage.design_rule_width});
+                                           .points = polygon.points,
+                                           .source = PhysicalGeometrySource::kRoutingBlockage,
+                                           .flags = blockage.flags,
+                                           .mask = blockage.mask,
+                                           .spacing = blockage.spacing,
+                                           .design_rule_width = blockage.design_rule_width});
     }
   }
 }
@@ -1224,12 +1235,13 @@ void PhysicalDesignService::forEachTechViaRuleGenerate(const TechViaRuleGenerate
   if (!visitor) {
     return;
   }
-  const auto view = _tech.techRegistry().registry().view<const TechViaRuleGenerate, const TechViaRuleGenerateBottomLayer,
-                                                         const TechViaRuleGenerateCutLayer, const TechViaRuleGenerateTopLayer>();
+  const auto view = _tech.techRegistry()
+                        .registry()
+                        .view<const TechViaRuleGenerate, const TechViaRuleGenerateBottomLayer, const TechViaRuleGenerateCutLayer,
+                              const TechViaRuleGenerateTopLayer>();
   view.each([&visitor](const auto entity, const TechViaRuleGenerate& rule, const TechViaRuleGenerateBottomLayer& bottom,
-                       const TechViaRuleGenerateCutLayer& cut, const TechViaRuleGenerateTopLayer& top) {
-    visitor(TechViaRuleGenerateId{entity}, rule, bottom, cut, top);
-  });
+                       const TechViaRuleGenerateCutLayer& cut,
+                       const TechViaRuleGenerateTopLayer& top) { visitor(TechViaRuleGenerateId{entity}, rule, bottom, cut, top); });
 }
 
 void PhysicalDesignService::forEachDesignVia(const DesignViaVisitor& visitor) const
@@ -1238,9 +1250,7 @@ void PhysicalDesignService::forEachDesignVia(const DesignViaVisitor& visitor) co
     return;
   }
   const auto view = _design.designRegistry().registry().view<const DesignVia>();
-  view.each([&visitor](const auto entity, const DesignVia& via) {
-    visitor(DesignViaId{entity}, via);
-  });
+  view.each([&visitor](const auto entity, const DesignVia& via) { visitor(DesignViaId{entity}, via); });
 }
 
 void PhysicalDesignService::forEachTechViaGeometry(TechViaMasterId via, const PhysicalGeometryVisitor& visitor) const
@@ -1249,7 +1259,7 @@ void PhysicalDesignService::forEachTechViaGeometry(TechViaMasterId via, const Ph
 }
 
 void PhysicalDesignService::forEachTechViaGeometry(TechViaMasterId via, Point origin, DesignOrientation orientation,
-                                                    const PhysicalGeometryVisitor& visitor) const
+                                                   const PhysicalGeometryVisitor& visitor) const
 {
   const auto& storage = _tech.viaMasterStorage();
   const auto& geometry = storage.geometry(via);
@@ -1270,7 +1280,7 @@ void PhysicalDesignService::forEachDesignViaGeometry(DesignViaId via, const Phys
 }
 
 void PhysicalDesignService::forEachDesignViaGeometry(DesignViaId via, Point origin, DesignOrientation orientation,
-                                                      const PhysicalGeometryVisitor& visitor) const
+                                                     const PhysicalGeometryVisitor& visitor) const
 {
   const auto& value = _design.routingStorage().via(via);
   const auto transform = [origin, orientation](Point point) { return transformAroundOrigin(point, origin, orientation); };
@@ -1278,8 +1288,7 @@ void PhysicalDesignService::forEachDesignViaGeometry(DesignViaId via, Point orig
     visitGeneratedDesignViaGeometry(value.generated, transform, visitor);
     return;
   }
-  visitDesignGeometry(_design.geometryRegistry(), value.rectangles, value.polygons, PhysicalGeometrySource::kDesignVia,
-                      transform, visitor);
+  visitDesignGeometry(_design.geometryRegistry(), value.rectangles, value.polygons, PhysicalGeometrySource::kDesignVia, transform, visitor);
 }
 
 }  // namespace eccdb

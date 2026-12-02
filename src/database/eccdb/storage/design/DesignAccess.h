@@ -3,7 +3,9 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace eccdb {
 
@@ -13,18 +15,52 @@ class DesignAccess
   class WriteGuard
   {
    public:
-    explicit WriteGuard(DesignAccess& access) : _access(access), _lock(access._mutex)
+    WriteGuard() = default;
+    explicit WriteGuard(DesignAccess& access) : WriteGuard(access, std::unique_lock{access._mutex}) {}
+    WriteGuard(const WriteGuard&) = delete;
+    WriteGuard& operator=(const WriteGuard&) = delete;
+
+    WriteGuard(WriteGuard&& other) noexcept : _access(std::exchange(other._access, nullptr)), _lock(std::move(other._lock)) {}
+
+    WriteGuard& operator=(WriteGuard&& other) noexcept
     {
-      _access.checkWritable();
-      ++_access._write_depth;
+      if (this != &other) {
+        if (_access != nullptr)
+          --_access->_write_depth;
+        _lock = std::move(other._lock);
+        _access = std::exchange(other._access, nullptr);
+      }
+      return *this;
     }
 
-    ~WriteGuard() { --_access._write_depth; }
+    ~WriteGuard()
+    {
+      if (_access != nullptr)
+        --_access->_write_depth;
+    }
 
    private:
-    DesignAccess& _access;
+    friend class DesignAccess;
+
+    WriteGuard(DesignAccess& access, std::unique_lock<std::recursive_mutex> lock) : _access(&access), _lock(std::move(lock))
+    {
+      _access->checkWritable();
+      ++_access->_write_depth;
+    }
+
+    DesignAccess* _access = nullptr;
     std::unique_lock<std::recursive_mutex> _lock;
   };
+
+  [[nodiscard]] std::optional<WriteGuard> tryWriteGuard()
+  {
+    std::unique_lock lock(_mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+      return std::nullopt;
+    return WriteGuard{*this, std::move(lock)};
+  }
+
+  void waitForWriteTurn() const { std::lock_guard wait(_mutex); }
 
   class ReadFreezeGuard
   {

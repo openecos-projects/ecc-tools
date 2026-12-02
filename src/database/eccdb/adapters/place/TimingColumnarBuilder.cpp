@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -12,7 +14,16 @@ namespace eccdb {
 namespace {
 using namespace ista;
 
-int32_t mapId(const std::unordered_map<std::string, int32_t>& ids, const std::string& name)
+constexpr std::array<const char*, 6> kLutNames{"f_check_flat_luts", "f_delay_flat_luts", "f_trans_flat_luts",
+                                               "r_check_flat_luts", "r_delay_flat_luts", "r_trans_flat_luts"};
+
+struct ResolvedLevelArc
+{
+  int32_t source, sink, cell_id, lut_id, arc_source, owner_id, sense, timing_type, library_arc_id;
+  bool is_clock_arc;
+};
+
+int32_t mapId(const std::unordered_map<std::string_view, int32_t>& ids, std::string_view name)
 {
   const auto it = ids.find(name);
   return it == ids.end() ? -1 : it->second;
@@ -29,11 +40,10 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   const auto& pin_names = geometry.strings.at("pin_names");
   const auto& node_names = geometry.strings.at("node_names");
   const auto& net_names = geometry.strings.at("net_names");
-  auto& clock_net_names = table.strings["clock_net_names"] = geometry.strings.at("clock_net_names");
   double r_unit, c_unit;
   int32_t buffer_main_type_index = -1;
   std::string buffer_main_type_status;
-  std::map<std::string, std::vector<const LibertyTableData*>> luts;
+  std::array<std::vector<const LibertyTableData*>, kLutNames.size()> luts;
   auto& FF_ids = table.column<int32_t>("FF_ids");
   auto& arc_dst_pin = table.column<int32_t>("arc_dst_pin");
   auto& arc_inst_id = table.column<int32_t>("arc_inst_id");
@@ -154,20 +164,24 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     }
   });
 
-  std::unordered_map<std::string, int32_t> pin_ids;
+  std::unordered_map<std::string_view, int32_t> pin_ids;
+  pin_ids.reserve(pin_names.size());
   for (std::size_t index = 0; index < pin_names.size(); ++index) {
     pin_ids.emplace(pin_names[index], static_cast<int32_t>(index));
   }
-  std::unordered_map<std::string, int32_t> node_ids;
+  std::unordered_map<std::string_view, int32_t> node_ids;
+  node_ids.reserve(node_names.size());
   for (std::size_t index = 0; index < node_names.size(); ++index) {
     node_ids.emplace(node_names[index], static_cast<int32_t>(index));
   }
-  std::unordered_map<std::string, int32_t> net_ids;
+  std::unordered_map<std::string_view, int32_t> net_ids;
+  net_ids.reserve(net_names.size());
   for (std::size_t index = 0; index < net_names.size(); ++index) {
     net_ids.emplace(net_names[index], static_cast<int32_t>(index));
   }
 
-  std::unordered_map<std::string, int32_t> clock_pin_indices;
+  std::unordered_map<std::string_view, int32_t> clock_pin_indices;
+  clock_pin_indices.reserve(snapshot.clock_pins.size());
 
   std::unordered_map<std::string_view, const TimingPinData*> timing_pins;
   timing_pins.reserve(snapshot.pins.size());
@@ -234,22 +248,21 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     backend_endpoint_min_rRAT.push_back(pin.min_rise_rat_ps);
     backend_endpoint_min_fRAT.push_back(pin.min_fall_rat_ps);
   }
-  for (std::size_t pin_id = 0; pin_id < pin_names.size(); ++pin_id) {
-    pin_2_libpin_offset.push_back(-1);
-  }
-  for (std::size_t node_id = 0; node_id < node_names.size(); ++node_id) {
-    inst_main_id.push_back(-1);
-    inst_libcell_offset.push_back(0);
-  }
+  pin_2_libpin_offset.insert(pin_2_libpin_offset.end(), pin_names.size(), -1);
+  inst_main_id.insert(inst_main_id.end(), node_names.size(), -1);
+  inst_libcell_offset.insert(inst_libcell_offset.end(), node_names.size(), 0);
 
-  std::unordered_map<std::string, int32_t> cell_ids;
+  std::unordered_map<std::string_view, int32_t> cell_ids;
+  cell_ids.reserve(snapshot.lib_cells.size());
 
-  for (const LibertyCellData& cell : snapshot.lib_cells) {
+  std::vector<LibraryCellMasterId> cell_masters(snapshot.lib_cells.size());
+  for (std::size_t index = 0; index < snapshot.lib_cells.size(); ++index) {
+    const auto& cell = snapshot.lib_cells[index];
     const int32_t id = static_cast<int32_t>(cell_ids.size());
     cell_ids.emplace(cell.name, id);
     flat_libcell_names.push_back(cell.name);
     appendTimingRow(flat_libcell_info_indices, cell.main_id, cell.size_index, cell.vt_index);
-    const auto master_id = physical.findMaster(cell.name);
+    const auto master_id = cell_masters[index] = physical.findMaster(cell.name);
     const auto* master = master_id ? &physical.master(master_id) : nullptr;
     flat_libcell_width.push_back(master == nullptr ? 0.0 : static_cast<double>(master->width));
     flat_libcell_height.push_back(master == nullptr ? 0.0 : static_cast<double>(master->height));
@@ -275,7 +288,7 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     for (std::size_t cell_id = begin; cell_id < end; ++cell_id) {
       const auto& cell = snapshot.lib_cells[cell_id];
       buffer_family = buffer_family && cell.is_buffer;
-      const auto master_id = physical.findMaster(cell.name);
+      const auto master_id = cell_masters[cell_id];
       const auto* master = master_id ? &physical.master(master_id) : nullptr;
       if (master == nullptr || master->width <= 0 || master->height <= 0 || (row_height != 0 && master->height != row_height)) {
         physical_family = false;
@@ -303,7 +316,8 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   timing_diagnostics.push_back("Liberty families: " + std::to_string(main_id_is_sizeable.size())
                                + ", physically sizeable: " + std::to_string(sizeable_families));
 
-  std::unordered_map<std::string, int32_t> instance_cells;
+  std::unordered_map<std::string_view, int32_t> instance_cells;
+  instance_cells.reserve(node_names.size());
   physical.forEachInstance([&](auto, const DesignInstance& instance, auto) {
     const int32_t node_id = mapId(node_ids, instance.name);
     const int32_t cell_id = mapId(cell_ids, physical.master(instance.master).name);
@@ -315,7 +329,7 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     instance_cells.emplace(instance.name, cell_id);
   });
   for (std::size_t pin_id = 0; pin_id < pin_names.size(); ++pin_id) {
-    const std::string name = pin_names[pin_id];
+    const std::string_view name = pin_names[pin_id];
     const auto timing_pin = timing_pins.find(name);
     if (timing_pin == timing_pins.end())
       continue;
@@ -323,7 +337,7 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     if (instance == instance_cells.end())
       continue;
     const auto& ports = snapshot.lib_cells[instance->second].ports;
-    const std::string port_name = name.substr(name.rfind(':') + 1);
+    const auto port_name = name.substr(name.rfind(':') + 1);
     for (std::size_t offset = 0; offset < ports.size(); ++offset) {
       if (ports[offset].name == port_name) {
         pin_2_libpin_offset[pin_id] = static_cast<int32_t>(offset);
@@ -337,12 +351,12 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   int32_t flat_arc_id = 0;
   int32_t flat_pin_id = 0;
   int32_t missing_physical_pin_shapes = 0;
-  for (const LibertyCellData& cell : snapshot.lib_cells) {
-    const auto master_id = physical.findMaster(cell.name);
-    const auto* master = master_id ? &physical.master(master_id) : nullptr;
+  for (std::size_t index = 0; index < snapshot.lib_cells.size(); ++index) {
+    const auto& cell = snapshot.lib_cells[index];
+    const auto master_id = cell_masters[index];
     for (const LibertyPortData& port : cell.ports) {
       flat_lib_pin_names.push_back(port.name);
-      const auto term = master ? physical.findMasterTerm(master_id, port.name) : LibraryMasterTermId{};
+      const auto term = master_id ? physical.findMasterTerm(master_id, port.name) : LibraryMasterTermId{};
       Rect bounds;
       bool found = false;
       if (term)
@@ -364,19 +378,17 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
       flat_lib_pin_slew_limit.push_back(port.max_slew_ps);
       ++flat_pin_id;
     }
+    const int32_t cell_id = mapId(cell_ids, cell.name);
     int32_t local_arc_id = 0;
     for (const LibertyArcData& arc : cell.arcs) {
       flat_libarc_source_ports.push_back(arc.source_port);
       flat_libarc_sink_ports.push_back(arc.sink_port);
-      appendTimingRow(flat_libarc_info_indices, cell_ids[cell.name], local_arc_id, arc.sense, arc.trigger);
+      appendTimingRow(flat_libarc_info_indices, cell_id, local_arc_id, arc.sense, arc.trigger);
       flat_libarc_check_types.push_back(arc.check_type);
       flat_libarc_is_latch_data.push_back(arc.is_latch_data_arc);
-      luts["f_delay_flat_luts"].push_back(&arc.fall_delay);
-      luts["r_delay_flat_luts"].push_back(&arc.rise_delay);
-      luts["f_trans_flat_luts"].push_back(&arc.fall_slew);
-      luts["r_trans_flat_luts"].push_back(&arc.rise_slew);
-      luts["f_check_flat_luts"].push_back(&arc.fall_check);
-      luts["r_check_flat_luts"].push_back(&arc.rise_check);
+      const std::array tables{&arc.fall_check, &arc.fall_delay, &arc.fall_slew, &arc.rise_check, &arc.rise_delay, &arc.rise_slew};
+      for (std::size_t i = 0; i < tables.size(); ++i)
+        luts[i].push_back(tables[i]);
       ++flat_arc_id;
       ++local_arc_id;
     }
@@ -392,16 +404,9 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   };
 
   auto appendEndpointArc = [&](const ista::TimingEndpointArcData& arc) {
-    std::vector<int32_t> row;
-    row.push_back(mapId(pin_ids, arc.source_pin));
-    row.push_back(mapId(pin_ids, arc.sink_pin));
-    row.push_back(mapId(cell_ids, arc.library_cell));
-    row.push_back(lutId(mapId(cell_ids, arc.library_cell), arc.library_arc_id));
-    row.push_back(arc.sense);
-    row.push_back(arc.timing_type);
-    row.push_back(arc.check_type);
-    row.push_back(arc.library_arc_id);
-    endpoints_timing_check_arcs.insert(endpoints_timing_check_arcs.end(), row.begin(), row.end());
+    const int32_t cell_id = mapId(cell_ids, arc.library_cell);
+    appendTimingRow(endpoints_timing_check_arcs, mapId(pin_ids, arc.source_pin), mapId(pin_ids, arc.sink_pin), cell_id,
+                    lutId(cell_id, arc.library_arc_id), arc.sense, arc.timing_type, arc.check_type, arc.library_arc_id);
     appendQualification(endpoints_timing_check_max_valid, endpoints_timing_check_max_reason, arc.max_qualification);
   };
   auto appendConstraintArc = [&](const ista::TimingEndpointArcData& arc) {
@@ -411,53 +416,53 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
       timing_diagnostics.push_back("constraint arc missing clock-local source or sink pin");
       return;
     }
-    std::vector<int32_t> row;
-    row.push_back(clock_index);
-    row.push_back(sink_pin);
-    row.push_back(mapId(cell_ids, arc.library_cell));
-    row.push_back(lutId(mapId(cell_ids, arc.library_cell), arc.library_arc_id));
-    row.push_back(arc.sense);
-    row.push_back(arc.timing_type);
-    row.push_back(arc.check_type);
-    row.push_back(arc.library_arc_id);
-    endpoints_constraint_arcs.insert(endpoints_constraint_arcs.end(), row.begin(), row.end());
+    const int32_t cell_id = mapId(cell_ids, arc.library_cell);
+    appendTimingRow(endpoints_constraint_arcs, clock_index, sink_pin, cell_id, lutId(cell_id, arc.library_arc_id), arc.sense,
+                    arc.timing_type, arc.check_type, arc.library_arc_id);
     appendQualification(endpoints_constraint_max_valid, endpoints_constraint_max_reason, arc.max_qualification);
   };
+  endpoints_constraint_arcs.reserve(snapshot.constraint_arcs.size() * 8);
+  endpoints_timing_check_arcs.reserve(snapshot.timing_check_arcs.size() * 8);
   for (const auto& arc : snapshot.constraint_arcs)
     appendConstraintArc(arc);
   for (const auto& arc : snapshot.timing_check_arcs)
     appendEndpointArc(arc);
 
-  std::unordered_set<std::string> clock_net_name_set;
-  for (std::size_t index = 0; index < clock_net_names.size(); ++index) {
-    clock_net_name_set.insert(clock_net_names[index]);
-  }
-  auto recordClockPinNet = [&](const std::string& pin_name) {
-    const auto pin_it = timing_pins.find(pin_name);
-    if (pin_it == timing_pins.end() || pin_it->second->net_name.empty())
-      return;
-    if (clock_net_name_set.insert(pin_it->second->net_name).second) {
-      clock_net_names.push_back(pin_it->second->net_name);
+  std::unordered_set<int32_t> clock_net_id_set;
+  const auto& initial_clock_net_names = geometry.strings.at("clock_net_names");
+  auto clock_net_names = initial_clock_net_names;
+  {
+    std::unordered_set<std::string_view> clock_net_name_set;
+    clock_net_name_set.reserve(initial_clock_net_names.size() + snapshot.clock_pins.size());
+    clock_net_name_set.insert(initial_clock_net_names.begin(), initial_clock_net_names.end());
+    auto recordClockPinNet = [&](std::string_view pin_name) {
+      const auto pin_it = timing_pins.find(pin_name);
+      if (pin_it == timing_pins.end() || pin_it->second->net_name.empty())
+        return;
+      if (clock_net_name_set.insert(pin_it->second->net_name).second) {
+        clock_net_names.push_back(pin_it->second->net_name);
+      }
+    };
+    for (const std::string& name : snapshot.clock_pins) {
+      recordClockPinNet(name);
     }
-  };
-  for (const std::string& name : snapshot.clock_pins) {
-    recordClockPinNet(name);
-  }
-  for (const TimingGraphArcData& arc : snapshot.graph_arcs) {
-    if (arc.is_clock_arc) {
+    for (const TimingGraphArcData& arc : snapshot.graph_arcs) {
+      if (arc.is_clock_arc) {
+        recordClockPinNet(arc.source_pin);
+      }
+    }
+    for (const auto& arc : snapshot.constraint_arcs) {
       recordClockPinNet(arc.source_pin);
     }
-  }
-  for (const auto& arc : snapshot.constraint_arcs) {
-    recordClockPinNet(arc.source_pin);
-  }
-  std::unordered_set<int32_t> clock_net_id_set;
-  for (const std::string& net_name : clock_net_name_set) {
-    const int32_t net_id = mapId(net_ids, net_name);
-    if (net_id >= 0) {
-      clock_net_id_set.insert(net_id);
+    clock_net_id_set.reserve(clock_net_name_set.size());
+    for (const auto net_name : clock_net_name_set) {
+      const int32_t net_id = mapId(net_ids, net_name);
+      if (net_id >= 0) {
+        clock_net_id_set.insert(net_id);
+      }
     }
   }
+  table.strings["clock_net_names"] = std::move(clock_net_names);
 
   std::vector<std::vector<std::pair<int32_t, int32_t>>> net_rows(net_names.size());
   for (const TimingNetArcData& arc : snapshot.net_arcs) {
@@ -473,8 +478,10 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
       net_rows[net_id].emplace_back(source, sink);
   }
   int32_t net_arc_count = 0;
+  net_flat_arcs_start.reserve(net_rows.size() + 1);
   net_flat_arcs_start.push_back(0);
   net2driver_pin_map.clear();
+  net2driver_pin_map.reserve(net_rows.size());
   for (std::size_t net_id = 0; net_id < net_rows.size(); ++net_id) {
     int32_t driver = -1;
     if (!net_rows[net_id].empty())
@@ -492,7 +499,11 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   std::vector<std::vector<int32_t>> incoming_arc(pin_names.size());
   std::vector<std::vector<int32_t>> outgoing_arc(pin_names.size());
   std::vector<std::vector<int32_t>> inst_arc_ids(node_names.size());
-  std::vector<std::vector<TimingGraphArcData>> levels;
+  std::vector<std::vector<ResolvedLevelArc>> levels;
+  const auto graph_arc_count = snapshot.graph_arcs.size();
+  for (auto* column : {&arc_src_pin, &arc_dst_pin, &arc_libcell_id, &arc_libarc_id, &arc_inst_id, &arc_sense, &arc_type, &arc_offset})
+    column->reserve(graph_arc_count);
+  std::size_t level_arc_count = 0;
   for (const TimingGraphArcData& arc : snapshot.graph_arcs) {
     const int32_t source = mapId(pin_ids, arc.source_pin);
     const int32_t sink = mapId(pin_ids, arc.sink_pin);
@@ -500,50 +511,52 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
       continue;
     arc_src_pin.push_back(source);
     arc_dst_pin.push_back(sink);
-    const int32_t cell_id = cell_ids.contains(arc.library_cell) ? cell_ids.at(arc.library_cell) : -1;
+    const int32_t cell_id = mapId(cell_ids, arc.library_cell);
+    const int32_t lut_id = lutId(cell_id, arc.library_arc_id);
+    const int32_t owner_id = mapId(node_ids, arc.owner_name);
     arc_libcell_id.push_back(cell_id);
-    arc_libarc_id.push_back(lutId(cell_id, arc.library_arc_id));
-    arc_inst_id.push_back(mapId(node_ids, arc.owner_name));
+    arc_libarc_id.push_back(lut_id);
+    arc_inst_id.push_back(owner_id);
     arc_sense.push_back(arc.sense);
     arc_type.push_back(arc.timing_type);
     arc_offset.push_back(arc.library_arc_id);
     if (arc.arc_type == 1) {
-      const int32_t owner_id = mapId(node_ids, arc.owner_name);
       if (owner_id < 0 || static_cast<std::size_t>(owner_id) >= inst_arc_ids.size()) {
         timing_diagnostics.push_back("cell arc omitted from instance CSR because its owner is not a PyPlaceDB node");
         continue;
       }
       if (static_cast<std::size_t>(arc.level) >= levels.size())
         levels.resize(arc.level + 1);
-      levels[arc.level].push_back(arc);
+      const int32_t arc_source = arc.is_clock_arc ? mapId(clock_pin_indices, arc.source_pin) : source;
+      levels[arc.level].push_back(
+          {source, sink, cell_id, lut_id, arc_source, owner_id, arc.sense, arc.timing_type, arc.library_arc_id, arc.is_clock_arc});
+      ++level_arc_count;
     }
   }
+  arc_level_start.reserve(levels.size() + 1);
+  flat_inst_arcs_by_level_start.reserve(levels.size() + 1);
+  inst_topo_start.reserve(levels.size() + 1);
+  flat_inst_arcs_by_level.reserve(level_arc_count * 8);
+  inst_flat_arcs.reserve(level_arc_count);
   arc_level_start.push_back(0);
   flat_inst_arcs_by_level_start.push_back(0);
   inst_topo_start.push_back(0);
   for (const auto& level : levels) {
     std::unordered_set<int32_t> level_nodes;
+    level_nodes.reserve(level.size());
     for (const auto& arc : level) {
-      const int32_t source = mapId(pin_ids, arc.source_pin);
-      const int32_t sink = mapId(pin_ids, arc.sink_pin);
-      const int32_t cell_id = cell_ids.contains(arc.library_cell) ? cell_ids.at(arc.library_cell) : -1;
-      const int32_t arc_source = arc.is_clock_arc ? mapId(clock_pin_indices, arc.source_pin) : source;
-      const int32_t owner_id = mapId(node_ids, arc.owner_name);
-      const int32_t level_arc_id = static_cast<int32_t>((flat_inst_arcs_by_level.size() / 8));
-      if (!arc.is_clock_arc && source >= 0 && sink >= 0) {
-        outgoing[source].push_back(sink);
-        outgoing_arc[source].push_back(level_arc_id);
-        incoming[sink].push_back(source);
-        incoming_arc[sink].push_back(level_arc_id);
+      const int32_t level_arc_id = static_cast<int32_t>(flat_inst_arcs_by_level.size() / 8);
+      if (!arc.is_clock_arc) {
+        outgoing[arc.source].push_back(arc.sink);
+        outgoing_arc[arc.source].push_back(level_arc_id);
+        incoming[arc.sink].push_back(arc.source);
+        incoming_arc[arc.sink].push_back(level_arc_id);
       }
-      if (owner_id >= 0) {
-        inst_arc_ids[owner_id].push_back(level_arc_id);
-        if (level_nodes.insert(owner_id).second)
-          inst_topo_ids.push_back(owner_id);
-      }
-      appendTimingRow(flat_inst_arcs_by_level, arc_source, sink, cell_id, lutId(cell_id, arc.library_arc_id), arc.sense, arc.timing_type,
-                      arc.library_arc_id, owner_id);
-      ++flat_arc_id;
+      inst_arc_ids[arc.owner_id].push_back(level_arc_id);
+      if (level_nodes.insert(arc.owner_id).second)
+        inst_topo_ids.push_back(arc.owner_id);
+      appendTimingRow(flat_inst_arcs_by_level, arc.arc_source, arc.sink, arc.cell_id, arc.lut_id, arc.sense, arc.timing_type,
+                      arc.library_arc_id, arc.owner_id);
     }
     flat_inst_arcs_by_level_start.push_back((flat_inst_arcs_by_level.size() / 8));
     arc_level_start.push_back((flat_inst_arcs_by_level.size() / 8));
@@ -576,6 +589,8 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   pin_succ_start.push_back(0);
   pin_to_inst_id.clear();
   pin_to_node_id.clear();
+  pin_to_inst_id.reserve(pin_names.size());
+  pin_to_node_id.reserve(pin_names.size());
   for (std::size_t pin_id = 0; pin_id < pin_names.size(); ++pin_id) {
     for (int32_t value : outgoing[pin_id])
       flat_pin_to_graph.push_back(value);
@@ -593,11 +608,11 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     flat_pin_to_graph_start_reverse.push_back(flat_pin_to_graph_reverse.size());
     pin_pred_start.push_back(pin_pred_pin.size());
     pin_succ_start.push_back(pin_succ_pin.size());
-    const std::string name = pin_names[pin_id];
+    const std::string_view name = pin_names[pin_id];
     const std::size_t separator = name.rfind(':');
-    const std::string owner = separator == std::string::npos ? name : name.substr(0, separator);
-    pin_to_inst_id.push_back(mapId(node_ids, owner));
-    pin_to_node_id.push_back(mapId(node_ids, owner));
+    const int32_t owner_id = mapId(node_ids, name.substr(0, separator));
+    pin_to_inst_id.push_back(owner_id);
+    pin_to_node_id.push_back(owner_id);
   }
   endpoint_pin_ids = end_points;
   start_pin_ids = start_points;
@@ -606,7 +621,11 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
   table.scalars["c_unit"] = c_unit;
   table.scalars["buffer_main_type_index"] = buffer_main_type_index;
   table.scalars["buffer_main_type_status"] = buffer_main_type_status;
-  for (const auto& [name, tables] : luts) {
+  for (std::size_t i = 0; i < luts.size(); ++i) {
+    const auto& tables = luts[i];
+    if (tables.empty())
+      continue;
+    const std::string name = kLutNames[i];
     auto& dims = table.column<int32_t>(name + "_dim", {2});
     std::size_t value_width = 1, trans_width = 1, cap_width = 1;
     for (const auto* lut : tables) {
