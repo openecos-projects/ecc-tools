@@ -453,6 +453,15 @@ class EccdbDesignFixture
   eccdb::DesignStore design;
 };
 
+struct RtSessionCleanup
+{
+  ~RtSessionCleanup()
+  {
+    RTI.abortRT();
+    eccdb::adapters::bindRtSource(RTI, nullptr);
+  }
+};
+
 int32_t rtNetIndex(std::string_view name)
 {
   auto& nets = RTDM.getDatabase().get_net_list();
@@ -1094,7 +1103,7 @@ TEST(EarlyRouteCongestion, ExportsNativeGridWithoutCsv)
   }
 }
 
-TEST(Writeback, NativeEccdbResolvesRepeatedOutputViasAsDesignVias)
+TEST(Writeback, NativeEccdbCanonicallySortsRepeatedSegmentsViasAndPatches)
 {
   TemporaryWorkspace workspace;
   const auto lef = workspace.path("design-via-writeback.lef");
@@ -1103,32 +1112,60 @@ TEST(Writeback, NativeEccdbResolvesRepeatedOutputViasAsDesignVias)
   writeText(input_def, writebackDefWithDesignVia());
 
   EccdbDesignFixture actual(lef, input_def);
+  EccdbDesignFixture reordered(lef, input_def);
   auto& routing = actual.design.routingStorage();
   const auto design_via = routing.findVia("DESIGN12");
   ASSERT_TRUE(design_via);
 
-  Logger::initInst();
-  eccdb::adapters::bindRtSource(RTI, &actual.design, &actual.technology, &actual.library);
-  RTI.initRT(buildOnlyConfig(workspace.path("eccdb-run")));
+  const auto run = [&](EccdbDesignFixture& fixture, bool reverse_order) {
+    eccdb::DatabaseContext context(fixture.technology, fixture.library, fixture.design);
+    Logger::initInst();
+    eccdb::adapters::bindRtSource(RTI, &context);
+    const RtSessionCleanup cleanup;
+    RTI.initRT(buildOnlyConfig(workspace.path("eccdb-run")));
+    injectWritebackResults();
 
-  const int32_t a_net = rtNetIndex("a_net");
-  const int32_t m1 = rtRoutingLayerIndex("M1");
-  const int32_t m2 = rtRoutingLayerIndex("M2");
-  auto& layer_vias = RTDM.getDatabase().get_layer_via_master_list();
-  ASSERT_GE(m1, 0);
-  ASSERT_LT(m1, static_cast<int32_t>(layer_vias.size()));
-  ASSERT_FALSE(layer_vias[static_cast<std::size_t>(m1)].empty());
-  layer_vias[static_cast<std::size_t>(m1)].front().set_via_name("DESIGN12");
+    const int32_t a_net = rtNetIndex("a_net");
+    const int32_t m1 = rtRoutingLayerIndex("M1");
+    const int32_t m2 = rtRoutingLayerIndex("M2");
+    auto& database = RTDM.getDatabase();
+    auto& via_masters = database.get_layer_via_master_list().at(m1);
+    ASSERT_FALSE(via_masters.empty());
+    auto alternate_via = via_masters.front();
+    via_masters.front().set_via_name("DESIGN12");
+    const auto via_idx = static_cast<int32_t>(via_masters.size());
+    alternate_via.set_via_name("VIA12");
+    via_masters.push_back(alternate_via);
+    alternate_via.set_via_name("unused_missing_via");
+    via_masters.push_back(alternate_via);
 
-  injectWritebackResults(false);
-  RTDM.getDatabase().get_net_detailed_result_map()[a_net].emplace_back(LayerCoord{600, 200, m1},
-                                                                         LayerCoord{600, 200, m2});
-  RTI.destroyRT();
-  eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
+    auto& segments = database.get_net_detailed_result_map().at(a_net);
+    segments.emplace_back(LayerCoord{600, 200, m1}, LayerCoord{600, 200, m2});
+    segments.emplace_back(LayerCoord{700, 200, m1}, LayerCoord{700, 200, m2})
+        .set_via_master_idx(ViaMasterIdx{m1, via_idx});
+    segments.emplace_back(LayerCoord{200, 400, m1}, LayerCoord{800, 400, m1});
+    auto& patches = database.get_net_detailed_patch_map().at(a_net);
+    auto& patch = patches.emplace_back();
+    patch.set_layer_idx(m2);
+    patch.set_real_rect(PlanarRect{550, 150, 650, 250});
+    if (reverse_order) {
+      std::reverse(segments.begin(), segments.end());
+      std::reverse(patches.begin(), patches.end());
+    }
+
+    const auto revision = context.revision();
+    EXPECT_NO_THROW(RTI.outputNetList());
+    EXPECT_EQ(context.revision(), revision + 1u);
+  };
+  ASSERT_NO_FATAL_FAILURE(run(actual, false));
+  ASSERT_NO_FATAL_FAILURE(run(reordered, true));
+  expectWritebackSemanticsEqual(actual.design, reordered.design);
+  EXPECT_EQ(eccdb::DefDesignExporter(actual.design).exportText(), eccdb::DefDesignExporter(reordered.design).exportText());
 
   const auto routed_net = actual.design.netlistStorage().findRegularNet("a_net");
   ASSERT_TRUE(routed_net);
-  std::size_t via_count = 0u;
+  std::size_t design_via_count = 0u;
+  std::size_t tech_via_count = 0u;
   for (const auto wire : routing.wires(routed_net)) {
     routing.forEachShape(wire, [&](eccdb::GeometryShapeId, const eccdb::DesignRouteShape& shape,
                                    const eccdb::DesignRouteShapeAttributes*) {
@@ -1136,12 +1173,79 @@ TEST(Writeback, NativeEccdbResolvesRepeatedOutputViasAsDesignVias)
       if (route_via == nullptr) {
         return;
       }
-      ++via_count;
-      EXPECT_EQ(route_via->via.design_via, design_via);
-      EXPECT_FALSE(route_via->via.tech_via);
+      if (route_via->origin.position.x == 700) {
+        ++tech_via_count;
+        EXPECT_EQ(route_via->via.tech_via, actual.technology.viaMasterStorage().findViaMaster("VIA12"));
+      } else {
+        ++design_via_count;
+        EXPECT_EQ(route_via->via.design_via, design_via);
+      }
     });
   }
-  EXPECT_EQ(via_count, 2u);
+  EXPECT_EQ(tech_via_count, 1u);
+  EXPECT_EQ(design_via_count, 2u);
+}
+
+TEST(Writeback, InvalidLaterNetLeavesAllPublishedRoutesIntact)
+{
+  TemporaryWorkspace workspace;
+  const auto lef = workspace.path("writeback.lef");
+  const auto input_def = workspace.path("writeback.def");
+  writeText(lef, kGeneratedViaLef);
+  writeText(input_def, kWritebackDef);
+  EccdbDesignFixture actual(lef, input_def);
+  eccdb::DatabaseContext context(actual.technology, actual.library, actual.design);
+  Logger::initInst();
+  eccdb::adapters::bindRtSource(RTI, &context);
+  const RtSessionCleanup cleanup;
+  RTI.initRT(buildOnlyConfig(workspace.path("eccdb-run")));
+  injectWritebackResults();
+
+  const auto revision = context.revision();
+  const auto initial_epoch = actual.design.geometryStorage().geometryEpoch();
+  const auto before = eccdb::DefDesignExporter(actual.design).exportText();
+  const auto expectRollback = [&](const std::string& message) {
+    try {
+      RTI.outputNetList();
+      ADD_FAILURE() << "writeback accepted invalid results";
+    } catch (const std::exception& error) {
+      EXPECT_EQ(error.what(), message);
+    }
+    EXPECT_EQ(context.revision(), revision);
+    EXPECT_EQ(actual.design.geometryStorage().geometryEpoch(), initial_epoch);
+    EXPECT_EQ(eccdb::DefDesignExporter(actual.design).exportText(), before);
+  };
+
+  auto& database = RTDM.getDatabase();
+  const auto z_net = rtNetIndex("z_net");
+  database.get_net_list().at(z_net).set_net_name("a_net");
+  expectRollback("duplicate Net in routed results");
+  database.get_net_list().at(z_net).set_net_name("z_net");
+
+  auto& segments = database.get_net_detailed_result_map().at(z_net);
+  const auto missing_layer = static_cast<int32_t>(database.get_routing_layer_list().size());
+  segments.emplace_back(LayerCoord{1200, 400, missing_layer}, LayerCoord{1200, 1400, missing_layer});
+  expectRollback("iRT output routing layer index is out of range: " + std::to_string(missing_layer));
+  RoutingLayer invalid_layer;
+  invalid_layer.set_layer_name("missing_layer");
+  database.get_routing_layer_list().push_back(std::move(invalid_layer));
+  expectRollback("iRT output cannot resolve routing layer: missing_layer");
+  segments.pop_back();
+
+  const auto m1 = rtRoutingLayerIndex("M1");
+  auto& via_masters = database.get_layer_via_master_list().at(m1);
+  ASSERT_FALSE(via_masters.empty());
+  const auto via_idx = static_cast<int32_t>(via_masters.size());
+  auto invalid_via = via_masters.front();
+  invalid_via.set_via_name("missing_via");
+  via_masters.push_back(std::move(invalid_via));
+  segments.emplace_back(LayerCoord{1200, 400, m1}, LayerCoord{1200, 400, rtRoutingLayerIndex("M2")})
+      .set_via_master_idx(ViaMasterIdx{m1, via_idx});
+  expectRollback("iRT output VIA must resolve exactly once in EccDB: missing_via");
+
+  segments.pop_back();
+  EXPECT_NO_THROW(RTI.outputNetList());
+  EXPECT_EQ(context.revision(), revision + 1u);
 }
 
 TEST(Writeback, NativeEccdbPreservesUnreportedRegularNetAndBorrowsContext)

@@ -139,6 +139,13 @@ void STAInterface::setTimingInputs(NativeTimingInputs inputs)
   _native_timing_inputs = std::move(inputs);
 }
 
+void STAInterface::releaseTransientInputs() noexcept
+{
+  _native_timing_inputs.liberty_libraries.clear();
+  _native_timing_inputs.spef_reader = nullptr;
+  _native_timing_inputs.vcd_reader = nullptr;
+}
+
 void STAInterface::destroyInst()
 {
   if (_sta_interface_instance != nullptr) {

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Peng Cheng Laboratory
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,8 @@
 #include <string>
 
 #include "DataManager.hpp"
+#include "Lib.hh"
+#include "LibParserCpp.hh"
 #include "Logger.hpp"
 #include "STAInterface.hpp"
 #include "adapters/ista/STAInterfaceEccdb.h"
@@ -29,8 +32,12 @@ class TemporarySpef
 {
  public:
   explicit TemporarySpef(const std::string& contents)
-      : _path(std::filesystem::temp_directory_path() / "eccdb-ista-native-adapter.spef")
   {
+    auto directory = (std::filesystem::temp_directory_path() / "eccdb-ista-native-adapter-XXXXXX").string();
+    if (mkdtemp(directory.data()) == nullptr) {
+      throw std::runtime_error("failed to create native iSTA fixture directory");
+    }
+    _path = std::filesystem::path(directory) / "input.spef";
     std::ofstream output(_path);
     if (!output) {
       throw std::runtime_error("failed to create native iSTA SPEF fixture");
@@ -41,7 +48,7 @@ class TemporarySpef
   ~TemporarySpef()
   {
     std::error_code error;
-    std::filesystem::remove(_path, error);
+    std::filesystem::remove_all(_path.parent_path(), error);
   }
 
   [[nodiscard]] const std::filesystem::path& path() const noexcept { return _path; }
@@ -235,6 +242,46 @@ TEST_F(StaNativeAdapterTest, EscapedDefNamesMatchActualSpefConnections)
   ASSERT_EQ(parasitic_net.get_resistor_list().size(), 2u);
   EXPECT_EQ(parasitic_net.get_resistor_list()[0].get_source_node(), "u_src[0]:Q");
   EXPECT_EQ(parasitic_net.get_resistor_list()[1].get_sink_node(), "u_sink[0]:A");
+}
+
+TEST_F(StaNativeAdapterTest, RunsTimingAfterLibertyAndSpefInputsAreDestroyed)
+{
+  TemporarySpef fixture{kEscapedSpef};
+  const auto run_dir = fixture.path().parent_path() / "sta";
+  const auto lib_path = fixture.path().parent_path() / "cells.lib";
+  std::ofstream(lib_path) << R"(
+library(test) {
+  time_unit : "1ns";
+  capacitive_load_unit(1, pf);
+  cell(BUF) {
+    area : 1;
+    pin(A) { direction : input; capacitance : 0.001; }
+    pin(Q) { direction : output; function : "A"; }
+  }
+}
+)";
+
+  auto& interface = ista::STAInterface::getInst();
+  {
+    idb::LibertyReader liberty(lib_path.c_str());
+    ASSERT_TRUE(liberty.readLib());
+    ASSERT_TRUE(liberty.linkLib());
+    const auto owned_lib = liberty.takeLib();
+    ASSERT_NE(owned_lib, nullptr);
+    spef::SpefReader spef;
+    ASSERT_TRUE(spef.read(fixture.path().string()));
+    spef.expandName();
+    interface.setTimingInputs({.liberty_libraries = {owned_lib.get()}, .spef_reader = &spef,
+                               .spef_path = fixture.path().string()});
+    ASSERT_TRUE(interface.initSTA({{"-temp_directory_path", run_dir.string()}, {"-thread_number", 1}}));
+    interface.releaseTransientInputs();
+  }
+
+  ASSERT_NO_THROW(interface.runSTA());
+  EXPECT_TRUE(interface.isTimingReady());
+  EXPECT_NO_THROW((void)interface.exportClockTreeGraph());
+  EXPECT_EQ(STADM.getDatabase().parasitics().nets().at("bus[0]").get_resistor_list().size(), 2u);
+  interface.destroySTA();
 }
 
 TEST_F(StaNativeAdapterTest, SpefResolvedNetAliasCollisionFailsBeforeObjectsAreDropped)

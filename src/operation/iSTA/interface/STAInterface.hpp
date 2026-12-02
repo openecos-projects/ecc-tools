@@ -47,6 +47,8 @@ class STAInterface
 
   // Loads the bound design source. runSTA() makes timing export ready.
   bool initSTA(std::map<std::string, std::any> config_map);
+  // After initialization, the caller may release the borrowed parsers and libraries.
+  void releaseTransientInputs() noexcept;
   // Load only the native Network, shared Liberty and SDC; do not import SPEF or
   // run timing. Exceptions become owned diagnostics. Caller owns session cleanup.
   bool tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic);

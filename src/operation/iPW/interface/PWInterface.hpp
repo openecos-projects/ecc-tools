@@ -82,7 +82,7 @@ namespace ipw {
 #define PWI (ipw::PWInterface::getInst())
 
 // An external design source borrows analysis inputs from the surrounding flow.
-// The caller owns every pointer and must keep it valid for the PW session.
+// The caller owns every pointer and keeps it valid until releaseTransientInputs() or session teardown.
 struct NativePowerInputs
 {
   std::vector<idb::LibLibrary*> liberty_libraries;
@@ -103,6 +103,8 @@ class PWInterface
 
 #if 1  // iPW
   void initPW(std::map<std::string, std::any> config_map);
+  // After initialization (including SDC), the caller may release the borrowed inputs.
+  void releaseTransientInputs() noexcept;
   void runPW(bool is_peak = false, bool is_avg = false);
   void destroyPW();
   // Releases an incomplete PW session without producing reports.

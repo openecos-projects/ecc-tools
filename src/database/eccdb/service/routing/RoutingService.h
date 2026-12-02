@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -154,6 +156,13 @@ class RoutingService
   // All new Wires are staged before retiring any selected old Routed Wire.
   // Returned IDs follow the result order (null for non-replacement outcomes).
   [[nodiscard]] std::vector<DesignWireId> commitRoutedResults(std::span<const RoutedNetResult> results);
+
+  using RoutedResultSink = std::function<void(const RoutedNetResult&)>;
+  // The producer calls the sink synchronously under the context write guard,
+  // lets errors propagate, and performs no other database mutations. Each
+  // result's spans need only live for its sink call.
+  [[nodiscard]] std::vector<DesignWireId> commitRoutedResults(
+      std::size_t result_count_hint, const std::function<void(const RoutedResultSink&)>& produce);
 
   // Global-route guides and track-assignment results are Net-owned geometry.
   [[nodiscard]] bool hasGuides(DesignNetId net) const;

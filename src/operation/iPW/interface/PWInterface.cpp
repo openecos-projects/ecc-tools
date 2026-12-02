@@ -66,6 +66,17 @@ void PWInterface::setPowerInputs(NativePowerInputs inputs)
   _native_power_inputs = std::move(inputs);
 }
 
+void PWInterface::releaseTransientInputs() noexcept
+{
+  if (DataManager::isInitialized()) {
+    PWDM.getDatabase().get_timing_library().set_cell_wrap_resolver({});
+  }
+  _lib_list.clear();
+  _native_power_inputs.liberty_libraries.clear();
+  _native_power_inputs.spef_reader = nullptr;
+  _native_power_inputs.vcd_reader = nullptr;
+}
+
 void PWInterface::destroyInst()
 {
   if (_pw_interface_instance != nullptr) {
@@ -182,6 +193,7 @@ void PWInterface::runPeakPower()
 
 void PWInterface::destroyPW()
 {
+  releaseTransientInputs();
   Monitor monitor;
   PWLOG.info(Loc::current(), "Starting...");
 
@@ -215,6 +227,7 @@ void PWInterface::destroyPW()
 
 void PWInterface::abortPW() noexcept
 {
+  releaseTransientInputs();
   try {
     PeakPowerEngine::destroyInst();
     PowerReporter::destroyInst();

@@ -405,6 +405,12 @@ class LibertyInputs
 
   [[nodiscard]] const std::vector<idb::LibLibrary*>& raw() const noexcept { return _raw; }
 
+  void clear() noexcept
+  {
+    _raw.clear();
+    _libraries.clear();
+  }
+
   [[nodiscard]] idb::LibCell* findCell(const std::string& master_name) const noexcept
   {
     for (auto* library : _raw) {
@@ -608,6 +614,9 @@ void runSta(eccdb::DatabaseContext& context, const Json& options, const ConfigMa
         if (!interface.initSTA(config)) {
           throw std::runtime_error("STA initialization failed while loading SDC");
         }
+        interface.releaseTransientInputs();
+        liberty.clear();
+        spef.reset();
         if (extract_lib) {
           interface.extractLib();
         } else {
@@ -643,6 +652,10 @@ void runPw(eccdb::DatabaseContext& context, const Json& options, const ConfigMap
                                   .spef_path = optionalString(options, "spef_file").value_or(""),
                                   .vcd_path = vcd_path});
         interface.initPW(config);
+        interface.releaseTransientInputs();
+        liberty.clear();
+        spef.reset();
+        vcd.reset();
         interface.runPW(peak, average);
         interface.destroyPW();
       });
