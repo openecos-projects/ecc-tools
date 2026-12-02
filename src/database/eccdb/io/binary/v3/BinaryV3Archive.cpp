@@ -45,6 +45,7 @@ using OtherComponents = BinaryTypeList<DesignRoot, DesignInfo, DesignDieArea, De
                                       DesignNonDefaultRule, DesignNetRouteGuides, DesignNetTrackAssignments>;
 using PinAccessComponents = BinaryTypeList<DesignPinAccessCatalog, DesignInstancePinAccessGroupIndex,
                                           DesignInstancePreferredPinAccess, DesignBlockPinAccessGroups>;
+using CloneComponents = DesignBinaryComponentsWith<DesignWire, DesignSpecialNetWildcard, DefFloorplanExtensions, DesignObjectProperties>;
 
 std::string components(const DesignRegistry::registry_type& registry, auto list)
 {
@@ -57,13 +58,18 @@ void restoreComponents(Loader& loader, BinaryInputArchive& archive, BinaryTypeLi
   (loader.template get<Components>(archive), ...);
 }
 
-const BinaryV3Chunk& required(std::span<const BinaryV3Chunk> chunks, BinaryV3ChunkType type)
+const BinaryV3Chunk* findChunk(std::span<const BinaryV3Chunk> chunks, BinaryV3ChunkType type)
 {
   const auto it = std::find_if(chunks.begin(), chunks.end(), [=](const auto& chunk) {
     return chunk.entry.chunk_type == static_cast<uint32_t>(type);
   });
-  if (it == chunks.end()) throw std::runtime_error("missing Binary v3 archive chunk " + std::to_string(static_cast<uint32_t>(type)));
-  return *it;
+  return it == chunks.end() ? nullptr : &*it;
+}
+
+const BinaryV3Chunk& required(std::span<const BinaryV3Chunk> chunks, BinaryV3ChunkType type)
+{
+  if (const auto* chunk = findChunk(chunks, type)) return *chunk;
+  throw std::runtime_error("missing Binary v3 archive chunk " + std::to_string(static_cast<uint32_t>(type)));
 }
 
 template <typename Header>
@@ -96,12 +102,12 @@ BinaryV3FileHeader BinaryV3Archive::save(const std::filesystem::path& path, cons
 {
   uint64_t tech_hash = 0;
   uint64_t library_hash = 0;
-  const auto chunks = encodeBundle(session, domain, tech_hash, library_hash);
+  const auto chunks = encodeBundle(session, domain, options, tech_hash, library_hash);
   return BinaryV3Writer::write(path, domain, chunks, options, tech_hash, library_hash);
 }
 
 std::vector<BinaryV3Chunk> BinaryV3Archive::encodeBundle(const ChipSession& session, BinaryDomainKind domain,
-                                                        uint64_t& tech_hash, uint64_t& library_hash)
+                                                       BinaryWriteOptions options, uint64_t& tech_hash, uint64_t& library_hash)
 {
   if (domain < BinaryDomainKind::kTech || domain > BinaryDomainKind::kBundle) {
     throw std::invalid_argument("invalid Binary v3 archive domain");
@@ -145,6 +151,7 @@ std::vector<BinaryV3Chunk> BinaryV3Archive::encodeBundle(const ChipSession& sess
     const auto geometry = encodeSection([&](BinaryOutputArchive& archive) {
       writeRegistrySnapshot<DesignEntity>(reg, archive, OtherComponents{});
       writeRegistrySnapshot<GeometryEntity>(design.geometryRegistry().registry(), archive, DesignGeometryBinaryComponents{});
+      if (!options.include_overview) archive(design.geometryOverview().baseTileSize());
     });
     chunks.push_back(encodeGeometry(design, raw(geometry)));
     chunks.push_back(opaque(kDesignPinAccessOpaque, raw(components(reg, PinAccessComponents{}))));
@@ -170,9 +177,10 @@ std::vector<BinaryV3Chunk> BinaryV3Archive::encodeBundle(const ChipSession& sess
     global.instance_count = indices.instances.size();
     global.net_count = indices.nets.size();
     global.wire_count = indices.wires.size();
-    chunks.push_back(encodeRender(design, indices, global));
-    if (global_storage.hasDieArea()) chunks.push_back(encodeOverview(design, global_storage.dieBounds()));
-    else chunks.push_back(encodeOverview(design, {}));
+    if (options.include_render) chunks.push_back(encodeRender(design, indices, global));
+    if (options.include_overview) {
+      chunks.push_back(encodeOverview(design, global_storage.hasDieArea() ? global_storage.dieBounds() : Rect{}));
+    }
 
     ChunkBuilder builder(sizeof(global));
     chunks.push_back(builder.finish(kDesignGlobalPod, sizeof(global), global));
@@ -186,16 +194,47 @@ std::vector<BinaryV3Chunk> BinaryV3Archive::encodeBundle(const ChipSession& sess
 
 std::unique_ptr<ChipSession> BinaryV3Archive::clone(const ChipSession& source)
 {
-  // Restore a detached snapshot in memory, preserving registry identities.
-  uint64_t tech_hash = 0;
-  uint64_t library_hash = 0;
-  const auto chunks = encodeBundle(source, BinaryDomainKind::kBundle, tech_hash, library_hash);
+  const auto& source_design = source.design();
+  const auto freeze = source_design.freezeReads();
   auto session = std::make_unique<ChipSession>();
-  restoreTech(*session, required(chunks, kTechRulesOpaque).bytes);
-  restoreLibrary(*session, archiveSection<LibMastersHeader>(required(chunks, kLibMastersPod)));
-  BinaryV3FileHeader header{};
-  if constexpr (sizeof(DesignEntity) == 8) header.flags |= kEntity64;
-  restoreDesign(*session, chunks, header);
+  restoreTech(*session, raw(encode([&](std::ostream& output) { writeTechPayload(output, source.technology()); })));
+  restoreLibrary(*session, raw(encode([&](std::ostream& output) { writeLibraryPayload(output, source.library()); })));
+  const auto symbols = source.symbols().exportBulk();
+  session->symbols().importBulk(symbols.bytes, symbols.ranges);
+
+  auto& design = session->design();
+  design.resetForBinaryLoad();
+  const auto& source_registry = source_design.designRegistry().registry();
+  auto& registry = design.designRegistry().registry();
+  {
+    // The internal schema includes compact wires and preserves EnTT pool order.
+    const auto snapshot = encodeSection([&](BinaryOutputArchive& archive) {
+      writeRegistrySnapshot<DesignEntity>(source_registry, archive, CloneComponents{});
+      writeRegistrySnapshot<GeometryEntity>(source_design.geometryRegistry().registry(), archive, DesignGeometryBinaryComponents{});
+    });
+    ArchiveInput input(raw(snapshot));
+    readRegistrySnapshot<DesignEntity>(registry, input.archive, CloneComponents{});
+    readRegistrySnapshot<GeometryEntity>(design.geometryRegistry().registry(), input.archive, DesignGeometryBinaryComponents{});
+    input.finish();
+  }
+  // The shared snapshot schema leaves flags to the v3 netlist projection.
+  for (const auto [entity, term] : source_registry.view<const DesignInstanceTerm>().each()) {
+    registry.get<DesignInstanceTerm>(entity).flags = term.flags;
+  }
+  design.bindBinaryLoadedRoot();
+
+  session->hierarchy() = source.hierarchy();
+  std::vector<BinaryV3Chunk> packs;
+  encodePacks(packs, source);
+  for (const auto& pack : packs) restorePack(pack, *session);
+
+  const auto& source_overview = source_design.geometryOverview();
+  auto& overview = design.geometryOverview();
+  overview.setBaseTileSize(source_overview.baseTileSize());
+  auto tiles = source_overview.exportTiles();
+  const auto epoch = design.geometryStorage().geometryEpoch();
+  for (auto& tile : tiles) tile.geometry_epoch = epoch;
+  if (!tiles.empty() && !overview.seed(tiles, epoch)) throw std::runtime_error("invalid source overview cache");
   return session;
 }
 
@@ -237,6 +276,12 @@ void BinaryV3Archive::restoreDesign(ChipSession& session, std::span<const Binary
   loader.template get<DesignEntity>(geometry.archive);
   restoreComponents(loader, geometry.archive, OtherComponents{});
   readRegistrySnapshot<GeometryEntity>(design.geometryRegistry().registry(), geometry.archive, DesignGeometryBinaryComponents{});
+  if (geometry.remaining() != 0) {
+    int64_t base_tile_size = 0;
+    geometry.archive(base_tile_size);
+    if (base_tile_size <= 0) throw std::runtime_error("invalid Binary v3 overview tile size");
+    design.geometryOverview().setBaseTileSize(base_tile_size);
+  }
   geometry.finish();
   const auto restore = [&](std::span<const char> data, auto list) {
     ArchiveInput input(data);
@@ -261,7 +306,7 @@ void BinaryV3Archive::restoreDesign(ChipSession& session, std::span<const Binary
     hierarchy._top = static_cast<DesignModuleId>(*top);
   }
   hier.finish();
-  restoreOverview(required(chunks, kOverviewTilesPod), design);
+  if (const auto* overview = findChunk(chunks, kOverviewTilesPod)) restoreOverview(*overview, design);
   for (const auto& chunk : chunks) restorePack(chunk, session);
 }
 
@@ -288,7 +333,7 @@ std::unique_ptr<ChipSession> BinaryV3Archive::load(BinaryV3Reader& reader, const
   if (domain == BinaryDomainKind::kLib || domain == BinaryDomainKind::kBundle) require({kLibSitesPod, kLibMastersPod});
   if (domain == BinaryDomainKind::kDesign || domain == BinaryDomainKind::kBundle) {
     require({kDesignGlobalPod, kDesignFloorplanPod, kDesignInstancesPod, kDesignNetlistCsrPod, kDesignCompactRouting,
-             kDesignGeometryPod, kRenderLayerShapesPod, kOverviewTilesPod, kDesignPinAccessOpaque, kDesignHierOpaque});
+             kDesignGeometryPod, kDesignPinAccessOpaque, kDesignHierOpaque});
   }
   const auto chunks = reader.load();
   auto session = std::make_unique<ChipSession>();

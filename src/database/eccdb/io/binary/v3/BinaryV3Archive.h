@@ -31,7 +31,7 @@ class BinaryV3Archive
 
  private:
   static std::vector<BinaryV3Chunk> encodeBundle(const ChipSession& session, BinaryDomainKind domain,
-                                                  uint64_t& tech_hash, uint64_t& library_hash);
+                                                 BinaryWriteOptions options, uint64_t& tech_hash, uint64_t& library_hash);
   static void restoreTech(ChipSession& session, std::span<const char> data);
   static void restoreLibrary(ChipSession& session, std::span<const char> data);
   static void restoreDesign(ChipSession& session, std::span<const BinaryV3Chunk> chunks,

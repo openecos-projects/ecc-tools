@@ -5,12 +5,17 @@
 #include <algorithm>
 #include <cstring>
 #include <fcntl.h>
+#include <numeric>
 #include <sys/mman.h>
 #include <sstream>
 #include <unistd.h>
 
 #include "BinaryV3BenchmarkSupport.h"
 #include "binary/v3/Projection.h"
+#include "eccdb_batch.h"
+#include "eccdb_db.h"
+#include "eccdb_packs.h"
+#include "eccdb_tech_lib.h"
 #include "lef/LefLibraryExporter.h"
 #include "lef/LefTechExporter.h"
 #include "session/ClockTreePack.h"
@@ -27,7 +32,7 @@ struct Fixture
   test::TemporaryDirectory files;
   ChipSession session;
 
-  Fixture()
+  explicit Fixture(bool cache_overview = true)
   {
     std::string lef = test::kRoutedLef;
     lef.insert(lef.find("LAYER M1"), "PROPERTYDEFINITIONS\n LAYER LEF58_CORNERSPACING STRING ;\nEND PROPERTYDEFINITIONS\n");
@@ -58,7 +63,7 @@ END PINPROPERTIES
     auto& design = session.design();
     design.floorplanStorage().setCoreArea({{{200, 200}, {5700, 3700}}});
     design.geometryOverview().setBaseTileSize(1024);
-    static_cast<void>(design.geometryOverview().tile({0, 0, 0}));
+    if (cache_overview) static_cast<void>(design.geometryOverview().tile({0, 0, 0}));
     const auto instance = design.netlistStorage().findInstance("x");
     const auto input = design.netlistStorage().findInstanceTerm(instance, "A");
     design.designRegistry().registry().get<DesignInstanceTerm>(input.entity()).flags = 3;
@@ -227,6 +232,159 @@ TEST(BinaryV3ArchiveTest, LosslessBundleWithEveryCodec)
     EXPECT_EQ(restored->design().geometryOverview().tile({0, 0, 0}).occupancy,
               source.design().geometryOverview().tile({0, 0, 0}).occupancy);
   }
+}
+
+TEST(BinaryV3ArchiveTest, ClonePreservesCanonicalStateAndOnlyCachedOverview)
+{
+  Fixture fixture(false);
+  const auto& source = fixture.session;
+  const auto& design = source.design();
+  auto& source_registry = fixture.session.design().designRegistry().registry();
+  source_registry.destroy(source_registry.create());
+  ASSERT_FALSE(design.geometryIndex().isBuilt());
+  ASSERT_EQ(design.geometryOverview().cachedTileCount(), 0);
+
+  const auto clone = BinaryV3Archive::clone(source);
+  const auto& cloned_design = clone->design();
+  EXPECT_FALSE(design.geometryIndex().isBuilt());
+  EXPECT_FALSE(cloned_design.geometryIndex().isBuilt());
+  EXPECT_EQ(cloned_design.geometryOverview().cachedTileCount(), 0);
+  EXPECT_EQ(cloned_design.geometryOverview().baseTileSize(), design.geometryOverview().baseTileSize());
+  EXPECT_EQ(cloned_design.rootId(), design.rootId());
+  EXPECT_EQ(clone->design().designRegistry().registry().create(), source_registry.create());
+  EXPECT_EQ(DefDesignExporter(cloned_design).exportText(), DefDesignExporter(design).exportText());
+
+  const auto& original_routing = design.routingStorage();
+  const auto& cloned_routing = cloned_design.routingStorage();
+  const auto wires = original_routing.wires();
+  ASSERT_FALSE(wires.empty());
+  EXPECT_EQ(cloned_routing.wires(), wires);
+  for (const auto wire : wires) {
+    EXPECT_EQ(cloned_routing.shapeIds(wire), original_routing.shapeIds(wire));
+  }
+  const auto instance = design.netlistStorage().findInstance("x");
+  const auto term = design.netlistStorage().findInstanceTerm(instance, "A");
+  EXPECT_EQ(cloned_design.netlistStorage().findInstance("x"), instance);
+  EXPECT_EQ(cloned_design.netlistStorage().findInstanceTerm(instance, "A"), term);
+  EXPECT_EQ(cloned_design.designRegistry().registry().get<DesignInstanceTerm>(term.entity()).flags, 3);
+  clone->hierarchy().flattenTo(clone->design().netlistStorage());
+  EXPECT_TRUE(cloned_design.netlistStorage().findNet("data[0]"));
+
+  std::vector<BinaryV3Chunk> expected_packs, cloned_packs;
+  detail::encodePacks(expected_packs, source);
+  detail::encodePacks(cloned_packs, *clone);
+  ASSERT_EQ(kinds(cloned_packs), kinds(expected_packs));
+  for (std::size_t i = 0; i < expected_packs.size(); ++i) {
+    EXPECT_EQ(cloned_packs[i].bytes, expected_packs[i].bytes);
+  }
+
+  const DesignGeometryOverview::TileKey key{0, 0, 0};
+  const auto tile = design.geometryOverview().tile(key);
+  const auto warm_clone = BinaryV3Archive::clone(source);
+  const auto& warm_design = warm_clone->design();
+  EXPECT_EQ(warm_design.geometryOverview().cachedTileCount(), 1);
+  EXPECT_EQ(warm_design.geometryOverview().tile(key).occupancy, tile.occupancy);
+  EXPECT_FALSE(warm_design.geometryIndex().isBuilt());
+}
+
+TEST(BinaryV3ArchiveTest, RenderAndOverviewCanBeOmittedIndependently)
+{
+  Fixture fixture(false);
+  const auto& design = fixture.session.design();
+  const auto expected_def = DefDesignExporter(design).exportText();
+  const auto path = fixture.files.path("checkpoint.edb");
+  for (const auto& [render, overview] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+    BinaryV3Archive::save(path, fixture.session, BinaryDomainKind::kBundle,
+                          {.codec = BinaryCodec::kNone, .include_render = render, .include_overview = overview});
+    if (!overview) EXPECT_FALSE(design.geometryIndex().isBuilt());
+    BinaryV3Reader reader(path);
+    EXPECT_EQ(reader.find(kRenderLayerShapesPod) != nullptr, render);
+    EXPECT_EQ(reader.find(kOverviewTilesPod) != nullptr, overview);
+    const auto restored = BinaryV3Archive::load(reader);
+    EXPECT_EQ(DefDesignExporter(restored->design()).exportText(), expected_def);
+    EXPECT_EQ(restored->design().geometryOverview().baseTileSize(), design.geometryOverview().baseTileSize());
+    EXPECT_EQ(restored->design().geometryOverview().cachedTileCount() != 0, overview);
+  }
+}
+
+TEST(BinaryV3ArchiveTest, CViewerFirstFrameWithoutArchivedOverview)
+{
+  Fixture fixture(false);
+  const auto path = fixture.files.path("viewer.edb");
+  BinaryV3Archive::save(path, fixture.session, BinaryDomainKind::kBundle,
+                        {.codec = BinaryCodec::kNone, .include_render = false, .include_overview = false});
+
+  eccdb_db_t* opened = nullptr;
+  ASSERT_EQ(eccdb_open_binary_v3(path.c_str(), ECCDB_LOAD_VIEWER_FIRST_FRAME, nullptr, nullptr, &opened), ECCDB_OK)
+      << eccdb_last_error_message();
+  const std::unique_ptr<eccdb_db_t, decltype(&eccdb_close)> db(opened, eccdb_close);
+  eccdb_tech_layer_info_t layer{};
+  ASSERT_EQ(eccdb_tech_layer_by_name(db.get(), {"M1", 2}, &layer), ECCDB_OK);
+  EXPECT_EQ(layer.kind, ECCDB_LAYER_ROUTING);
+  eccdb_drc_violation_t violation{};
+  ASSERT_EQ(eccdb_drc_pack_get(db.get(), 0, &violation), ECCDB_OK);
+  EXPECT_EQ(std::string_view(violation.type.data, violation.type.len), "spacing");
+  eccdb_clock_tree_summary_t clocks{};
+  ASSERT_EQ(eccdb_clock_tree_pack_summary(db.get(), &clocks), ECCDB_OK);
+  EXPECT_EQ(clocks.clock_count, 1u);
+
+  eccdb_overview_batch_t* overview = nullptr;
+  eccdb_overview_view_t tiles{};
+  ASSERT_EQ(eccdb_export_overview_batch(db.get(), 0, layer.id, {0, 0, 6000, 4000}, &overview, &tiles), ECCDB_OK)
+      << eccdb_last_error_message();
+  const std::unique_ptr<eccdb_overview_batch_t, decltype(&eccdb_overview_batch_release)> batch(overview, eccdb_overview_batch_release);
+  EXPECT_EQ(tiles.base_tile_size, fixture.session.design().geometryOverview().baseTileSize());
+  EXPECT_GT(tiles.count, 0u);
+}
+
+TEST(BinaryV3ArchiveTest, CompressionThreadCountsProduceIdenticalArchives)
+{
+  Fixture fixture(false);
+  const auto path = fixture.files.path("parallel.edb");
+  const auto serial = fixture.files.path("serial.edb");
+  const auto expected_def = DefDesignExporter(fixture.session.design()).exportText();
+  for (const auto payload_size : {std::size_t{10}, std::size_t{128 * 1024}}) {
+    auto& timing = *fixture.session.findPack<TimingPack>();
+    auto& power = *fixture.session.findPack<PowerPack>();
+    timing.payload.assign(payload_size, 'T');
+    power.payload.assign(payload_size, 'P');
+    for (const auto codec : {BinaryCodec::kNone, BinaryCodec::kZlib, BinaryCodec::kZstd}) {
+      SCOPED_TRACE(static_cast<int>(codec));
+      SCOPED_TRACE(payload_size);
+      BinaryWriteOptions options{.codec = codec, .include_render = false, .include_overview = false, .compression_threads = 1};
+      BinaryV3Archive::save(serial, fixture.session, BinaryDomainKind::kBundle, options);
+      BinaryV3Reader reader(serial);
+      const auto chunks = reader.load();
+      const auto raw_size = std::accumulate(chunks.begin(), chunks.end(), std::size_t{0},
+                                           [](auto size, const auto& chunk) { return size + chunk.bytes.size(); });
+      ASSERT_EQ(raw_size >= 64 * 1024, payload_size >= 64 * 1024);
+      const auto size = std::filesystem::file_size(serial);
+      const MappedFile expected(serial);
+      for (const uint32_t threads : {0, 3}) {
+        options.compression_threads = threads;
+        BinaryV3Writer::write(path, BinaryDomainKind::kBundle, chunks, options, reader.header().dep_tech_hash,
+                              reader.header().dep_lib_hash);
+        ASSERT_EQ(std::filesystem::file_size(path), size);
+        EXPECT_TRUE(std::ranges::equal(MappedFile(path).slice(0, size), expected.slice(0, size)));
+        const auto restored = BinaryV3Archive::load(path);
+        EXPECT_EQ(DefDesignExporter(restored->design()).exportText(), expected_def);
+        ASSERT_NE(restored->findPack<TimingPack>(), nullptr);
+        ASSERT_NE(restored->findPack<PowerPack>(), nullptr);
+        EXPECT_EQ(restored->findPack<TimingPack>()->payload, timing.payload);
+        EXPECT_EQ(restored->findPack<PowerPack>()->payload, power.payload);
+      }
+    }
+  }
+}
+
+TEST(BinaryV3ArchiveTest, DetachedDrcPackIsOmittedOnSave)
+{
+  Fixture fixture(false);
+  ASSERT_NE(BinaryV3Reader(fixture.save()).find(kPackDrcPod), nullptr);
+  ASSERT_NE(fixture.session.removePack(SignoffDrcPack::kKind), nullptr);
+  const auto path = fixture.save();
+  EXPECT_EQ(BinaryV3Reader(path).find(kPackDrcPod), nullptr);
+  EXPECT_EQ(BinaryV3Archive::load(path)->findPack<SignoffDrcPack>(), nullptr);
 }
 
 TEST(BinaryV3ArchiveTest, GoldenFixturesMmapAndLayerDirectory)

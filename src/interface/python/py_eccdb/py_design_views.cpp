@@ -412,8 +412,7 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
           "index"_a)
       .def("clear_drc_violations",
            [](const Packs& view) {
-             drcPack(view.db->session()).clear();
-             view.db->changed();
+             if (view.db->session().removePack(SignoffDrcPack::kKind)) view.db->changed();
            })
       .def("capture_clock_tree_topology",
            [](const Packs& view, std::string_view stage) {
