@@ -245,14 +245,19 @@ Layout exportGds(const std::vector<std::filesystem::path>& lefs, const std::file
 }
 
 void expectGdsExportFailureBeforeWriting(const std::vector<std::filesystem::path>& lefs, const std::filesystem::path& def,
-                                         const GdsDesignExportOptions& options)
+                                         const GdsDesignExportOptions& options, std::string_view expected_error = {})
 {
   SCOPED_TRACE(def.string());
   const auto database = Database::open({.input = LefDefInput{lefs, def}});
   const auto& context = database.context();
   const GdsDesignExporter exporter(*context.technology(), *context.library(), context.design());
   std::ostringstream stream;
-  EXPECT_THROW(exporter.write(stream, options), std::runtime_error);
+  try {
+    exporter.write(stream, options);
+    ADD_FAILURE() << "Expected std::runtime_error";
+  } catch (const std::runtime_error& error) {
+    EXPECT_TRUE(std::string_view(error.what()).starts_with(expected_error)) << error.what();
+  }
   EXPECT_TRUE(stream.str().empty());
 }
 
@@ -406,18 +411,34 @@ TEST(GdsDesignExporterTest, MergesLibraryCellsAndScalesTheirCoordinates)
     writer.endStructure();
     writer.beginStructure("internal");
     writer.boundary(17, 3, std::array{ecc::gds::Point{0, 0}, ecc::gds::Point{10, 0}, ecc::gds::Point{10, 10}, ecc::gds::Point{0, 10}});
+    writer.sref("A", {});
+    writer.sref("B", {});
+    writer.endStructure();
+    for (const auto* name : {"A", "B"}) {
+      writer.beginStructure(name);
+      writer.sref("C", {});
+      writer.endStructure();
+    }
+    writer.beginStructure("C");
     writer.endStructure();
     writer.beginStructure("UNUSED_CELL");
     writer.sref("UNUSED_CHILD", {});
     writer.endStructure();
     writer.beginStructure("UNUSED_CHILD");
+    writer.sref("UNUSED_CELL", {});
     writer.sref("UNLOADED_MACRO", {});
     writer.endStructure();
     writer.finish();
   }
   const auto gds = exportGds(lefs, def, {.layer_map = mapping, .lib_gds_paths = {library}});
-  ASSERT_EQ(gds.cells.size(), 3);
-  EXPECT_TRUE(gds.cells.contains("internal"));
+  ASSERT_EQ(gds.cells.size(), 6);
+  EXPECT_TRUE(gds.cells.contains("C"));
+  EXPECT_EQ(gds.cells.at("INVX1").references.size(), 2);
+  for (const auto* name : {"A", "B"}) {
+    const auto& references = gds.cells.at(name).references;
+    ASSERT_EQ(references.size(), 1);
+    EXPECT_EQ(references.front().cell, "C");
+  }
   const auto& top = gds.cells.at("top");
   ASSERT_EQ(top.references.size(), 1);
   EXPECT_EQ(top.references.front().cell, "INVX1");
@@ -427,36 +448,33 @@ TEST(GdsDesignExporterTest, MergesLibraryCellsAndScalesTheirCoordinates)
   EXPECT_THROW(exportGds(lefs, def, {.layer_map = mapping, .lib_gds_paths = {library, library}}), std::runtime_error);
 }
 
-TEST(GdsDesignExporterTest, ValidatesTransitiveLibraryReferencesAndHandlesCycles)
+TEST(GdsDesignExporterTest, RejectsUnresolvedAndCyclicReachableLibraryReferencesBeforeWriting)
 {
   test::TemporaryDirectory temporary;
   const std::vector lefs{temporary.write("tech.lef", test::kRoutedLef)};
   const auto def = temporary.write("source.def", test::kRoutedDef);
   const auto library = temporary.path("library.gds");
-  const auto write_library = [&](bool close_cycle) {
+  const auto write_library = [&](std::string_view reference) {
     std::ofstream stream(library, std::ios::binary);
     ecc::gds::GdsWriter writer(stream, "macros", 0.001, 1e-9, {});
     writer.beginStructure("INVX1");
-    writer.sref("internal", {});
+    writer.sref("A", {});
     writer.endStructure();
-    writer.beginStructure("internal");
-    writer.aref("nested", {}, {20, 0}, {0, 10}, 2, 1);
+    writer.beginStructure("A");
+    writer.aref(reference, {}, {20, 0}, {0, 10}, 2, 1);
     writer.endStructure();
-    if (close_cycle) {
-      writer.beginStructure("nested");
-      writer.sref("INVX1", {});
-      writer.endStructure();
-    }
+    writer.beginStructure("B");
+    writer.sref("A", {});
+    writer.endStructure();
     writer.finish();
   };
   const GdsDesignExportOptions options{.layer_map = {}, .lib_gds_paths = {library}};
-  write_library(false);
-  expectGdsExportFailureBeforeWriting(lefs, def, options);
-  write_library(true);
-  const auto gds = exportGds(lefs, def, options);
-  ASSERT_EQ(gds.cells.size(), 4);
-  ASSERT_EQ(gds.cells.at("nested").references.size(), 1);
-  EXPECT_EQ(gds.cells.at("nested").references.front().cell, "INVX1");
+  write_library("missing");
+  expectGdsExportFailureBeforeWriting(lefs, def, options, "unresolved GDSII library reference: missing");
+  write_library("B");
+  expectGdsExportFailureBeforeWriting(lefs, def, options, "cyclic GDSII library reference: A");
+  write_library("A");
+  expectGdsExportFailureBeforeWriting(lefs, def, options, "cyclic GDSII library reference: A");
 }
 
 TEST(GdsDesignExporterTest, ChecksAbstractMasterNamesAgainstEmittedStructures)

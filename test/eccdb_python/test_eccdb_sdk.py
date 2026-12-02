@@ -128,6 +128,7 @@ COMPONENTS 2
 
 
 def test_unified_types_and_legacy_entry_points(db, lefs):
+    assert eccdb.GDS_TRANSITIVE_LIBRARY_MERGE is True
     assert importlib.import_module("ecc_py.eccdb").Database is type(db)
     assert type(eccdb.open_lef_def(lefs, FIXTURE / "design.def")) is type(db)
     assert eccdb.GeometryQueryService(db).geometry_epoch == db.geometry_query().geometry_epoch
