@@ -572,6 +572,7 @@ py::dict evalMap(Database& database, const std::optional<Path>& json_path, const
 void bindDesignApi(py::module_& module, DatabaseClass& db)
 {
   using namespace py::literals;
+  module.attr("GDS_TRANSITIVE_LIBRARY_MERGE") = true;
   module.def("supports_lef_def", &eccdb::Database::supportsLefDef);
   module.def("open_lef_def", openLefDef, "lef_files"_a, "def_file"_a, py::call_guard<py::gil_scoped_release>());
   module.def("open_lef_verilog", openLefVerilog, "lef_files"_a, "verilog_file"_a, "top_module"_a = "",

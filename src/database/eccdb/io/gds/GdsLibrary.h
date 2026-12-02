@@ -124,24 +124,39 @@ struct Library
   }
 
   // Every loaded structure has a reference entry, including leaf structures.
-  [[nodiscard]] std::set<std::string> reachableStructures(std::set<std::string> reachable) const
+  [[nodiscard]] std::set<std::string> reachableStructures(std::set<std::string> roots) const
   {
-    std::vector<const std::string*> pending;
-    for (const auto& name : reachable)
-      pending.push_back(&name);
-    while (!pending.empty()) {
-      const auto& name = *pending.back();
-      pending.pop_back();
+    struct Frame
+    {
+      decltype(structure_references)::const_iterator structure;
+      std::set<std::string>::const_iterator next_reference;
+    };
+    std::vector<Frame> pending;
+    std::set<std::string> visiting;
+    std::set<std::string> visited;
+    const auto visit = [&](const std::string& name) {
+      if (visited.contains(name))
+        return;
       const auto outgoing = structure_references.find(name);
       if (outgoing == structure_references.end())
         throw std::runtime_error("unresolved GDSII library reference: " + name);
-      for (const auto& reference : outgoing->second) {
-        const auto [entry, inserted] = reachable.insert(reference);
-        if (inserted)
-          pending.push_back(&*entry);
+      if (!visiting.insert(name).second)
+        throw std::runtime_error("cyclic GDSII library reference: " + name);
+      pending.push_back({outgoing, outgoing->second.begin()});
+    };
+    for (const auto& root : roots) {
+      visit(root);
+      while (!pending.empty()) {
+        auto& [structure, next_reference] = pending.back();
+        if (next_reference != structure->second.end()) {
+          visit(*next_reference++);
+        } else {
+          visited.insert(visiting.extract(structure->first));
+          pending.pop_back();
+        }
       }
     }
-    return reachable;
+    return visited;
   }
 };
 
