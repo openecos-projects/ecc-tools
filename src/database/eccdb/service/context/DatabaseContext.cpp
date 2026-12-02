@@ -1,14 +1,49 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include "context/DatabaseContext.h"
 
 #include <algorithm>
 #include <boost/container/small_vector.hpp>
+#include <stdexcept>
+#include <utility>
 
 #include "design/DesignStore.h"
 
 namespace eccdb {
+namespace {
+
+struct NotificationScope;
+thread_local NotificationScope* active_notifying_head = nullptr;
+
+struct NotificationScope
+{
+  explicit NotificationScope(const DatabaseContext& context) noexcept : context(context), previous(active_notifying_head)
+  {
+    active_notifying_head = this;
+  }
+
+  ~NotificationScope() { active_notifying_head = previous; }
+  NotificationScope(const NotificationScope&) = delete;
+  NotificationScope& operator=(const NotificationScope&) = delete;
+
+  const DatabaseContext& context;
+  NotificationScope* const previous;
+};
+
+bool isThreadNotifying(const DatabaseContext& context) noexcept
+{
+  for (auto* scope = active_notifying_head; scope != nullptr; scope = scope->previous) {
+    if (&scope->context == &context)
+      return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+thread_local DatabaseContext::DeferredNotificationGuard* DatabaseContext::_active_deferred_head = nullptr;
 
 DatabaseContext::DatabaseContext(DesignStore& design, TechStore* technology, LibraryStore* library) noexcept
     : _design(&design), _technology(technology), _library(library)
@@ -28,14 +63,44 @@ DatabaseContext::ReadFreezeGuard::ReadFreezeGuard(const DesignStore& design) : _
 {
 }
 
-DesignAccess::WriteGuard DatabaseContext::writeGuard() const
+DatabaseContext::WriteGuard::WriteGuard(const DatabaseContext& context)
 {
-  {
-    std::lock_guard lock(_observer_mutex);
-    if (_notification_depth != 0)
+  for (;;) {
+    std::unique_lock observer_lock(context._observer_mutex);
+    if (isThreadNotifying(context))
       throw std::logic_error("database mutation during notification");
+    if (auto design_guard = context.design().tryWriteGuard()) {
+      _observer_lock = std::move(observer_lock);
+      _design_guard = std::move(*design_guard);
+      return;
+    }
+    // Release the observer mutex so the current design writer can enter a service write.
+    observer_lock.unlock();
+    context.design().waitForWriteTurn();
   }
-  return _design->writeGuard();
+}
+
+DatabaseContext::DeferredNotificationGuard::DeferredNotificationGuard(DatabaseContext& context) noexcept : _context(context)
+{
+  _previous = _active_deferred_head;
+  _active_deferred_head = this;
+}
+
+DatabaseContext::DeferredNotificationGuard::~DeferredNotificationGuard() noexcept
+{
+  auto** link = &_active_deferred_head;
+  while (*link != this)
+    link = &(*link)->_previous;
+  *link = _previous;
+}
+
+bool DatabaseContext::isThreadDeferred(const DatabaseContext& context) noexcept
+{
+  for (auto* guard = _active_deferred_head; guard != nullptr; guard = guard->_previous) {
+    if (&guard->_context == &context)
+      return true;
+  }
+  return false;
 }
 
 void DatabaseContext::addObserver(DatabaseObserver& observer)
@@ -64,11 +129,11 @@ void DatabaseContext::notifyAfter(const DatabaseChange& change) noexcept
 
 void DatabaseContext::notify(const DatabaseChange& change, bool before) noexcept
 {
-  std::lock_guard lock(_observer_mutex);
-  if (_notification_depth != 0)
+  if ((isThreadDeferred(*this) && change.geometry_deletions.empty()) || isThreadNotifying(*this))
     return;
+  std::lock_guard lock(_observer_mutex);
+  const NotificationScope notifying{*this};
   const boost::container::small_vector<DatabaseObserver*, 8> observers(_observers.begin(), _observers.end());
-  ++_notification_depth;
   if (!before)
     ++_revision;
   for (auto* observer : observers) {
@@ -80,7 +145,6 @@ void DatabaseContext::notify(const DatabaseChange& change, bool before) noexcept
     else
       observer->afterChange(change);
   }
-  --_notification_depth;
 }
 
 }  // namespace eccdb

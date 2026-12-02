@@ -1,27 +1,51 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
-#include "DesignTestFixture.h"
-
+#include <array>
+#include <chrono>
 #include <cstdint>
+#include <latch>
 #include <stdexcept>
+#include <thread>
+#include <type_traits>
 #include <utility>
 
+#include "DesignTestFixture.h"
 #include "connectivity/ConnectivityService.h"
 #include "context/DatabaseContext.h"
+#include "geometry/GeometryEditService.h"
 #include "instance/InstanceService.h"
 
 namespace eccdb {
+
+struct DatabaseContextBatchTestAccess
+{
+  [[nodiscard]] static auto deferNotifications(DatabaseContext& context) noexcept { return context.deferNotifications(); }
+};
+
 namespace {
+
+template <typename Context>
+concept CanCreateWriteGuard = requires
+{
+  std::declval<Context>().writeGuard();
+};
+
+static_assert(!std::is_constructible_v<DatabaseContext::WriteGuard, DatabaseContext&&>);
+static_assert(!CanCreateWriteGuard<DatabaseContext>);
 
 struct ChangeObserver final : DatabaseObserver
 {
+  void beforeChange(const DatabaseChange&) noexcept override { ++before_count; }
+
   void afterChange(const DatabaseChange& change) noexcept override
   {
     ++after_count;
     last_domains = change.domains;
   }
 
+  uint32_t before_count = 0;
   uint32_t after_count = 0;
   DatabaseChangeDomain last_domains = DatabaseChangeDomain::kNone;
 };
@@ -108,6 +132,350 @@ TEST_F(DesignStorageTest, FailedServiceMutationDoesNotNotifyOrAdvanceContextRevi
   EXPECT_EQ(context.revision(), revision_after_create + 1u);
   EXPECT_EQ(observer.after_count, notifications_after_create + 1u);
   EXPECT_EQ(design.netlistStorage().findNet("signal_eco"), signal);
+  context.removeObserver(observer);
+}
+
+TEST_F(DesignStorageTest, ObserverRejectsServiceMutationOnNotifyingContext)
+{
+  struct MutatingObserver final : DatabaseObserver
+  {
+    MutatingObserver(DatabaseContext& context, ConnectivityService& connectivity, ConnectivityService& other_connectivity)
+        : context(context), connectivity(connectivity), other_connectivity(other_connectivity)
+    {
+    }
+
+    void afterChange(const DatabaseChange& change) noexcept override
+    {
+      if (change.domains != DatabaseChangeDomain::kGeometry)
+        return;
+      EXPECT_NO_THROW(static_cast<void>(other_connectivity.createNet(DesignNet{.name = "cross_context"})));
+      const DatabaseChange nested{.domains = DatabaseChangeDomain::kConnectivity};
+      context.notifyBefore(nested);
+      context.notifyAfter(nested);
+      EXPECT_THROW(static_cast<void>(connectivity.createNet(DesignNet{.name = "reentrant"})), std::logic_error);
+
+      const auto deferred = DatabaseContextBatchTestAccess::deferNotifications(context);
+      try {
+        static_cast<void>(connectivity.createNet(DesignNet{.name = "reentrant"}));
+        ADD_FAILURE() << "Expected deferred mutation during notification to throw";
+      } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "database mutation during notification");
+      }
+    }
+
+    DatabaseContext& context;
+    ConnectivityService& connectivity;
+    ConnectivityService& other_connectivity;
+  };
+
+  DatabaseContext context{design};
+  ConnectivityService connectivity(context);
+  DesignStore other_design{tech, library.libraryRegistry()};
+  DatabaseContext other_context{other_design};
+  ConnectivityService other_connectivity(other_context);
+  MutatingObserver mutating{context, connectivity, other_connectivity};
+  ChangeObserver observer;
+  ChangeObserver other_observer;
+  context.addObserver(mutating);
+  context.addObserver(observer);
+  other_context.addObserver(other_observer);
+  const auto revision = context.revision();
+  const auto other_revision = other_context.revision();
+
+  context.notifyAfter({.domains = DatabaseChangeDomain::kGeometry});
+  EXPECT_FALSE(design.netlistStorage().findNet("reentrant"));
+  EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_EQ(observer.before_count, 0u);
+  EXPECT_EQ(observer.after_count, 1u);
+  EXPECT_TRUE(other_design.netlistStorage().findNet("cross_context"));
+  EXPECT_EQ(other_context.revision(), other_revision + 1);
+  EXPECT_EQ(other_observer.after_count, 1u);
+
+  const auto net = connectivity.createNet(DesignNet{.name = "published"});
+  EXPECT_TRUE(connectivity.deleteNet(net));
+  EXPECT_EQ(context.revision(), revision + 3);
+  EXPECT_EQ(observer.before_count, 1u);
+  EXPECT_EQ(observer.after_count, 3u);
+  other_context.removeObserver(other_observer);
+  context.removeObserver(observer);
+  context.removeObserver(mutating);
+}
+
+TEST_F(DesignStorageTest, NestedDeferredNotificationsSuppressMutationsAndRollback)
+{
+  DatabaseContext context{design};
+  ChangeObserver observer;
+  context.addObserver(observer);
+  ConnectivityService connectivity(context);
+  const auto revision = context.revision();
+  {
+    const auto write = context.writeGuard();
+    const auto deferred = DatabaseContextBatchTestAccess::deferNotifications(context);
+    DesignNetId temporary;
+    {
+      const auto nested = DatabaseContextBatchTestAccess::deferNotifications(context);
+      temporary = connectivity.createNet(DesignNet{.name = "temporary"});
+      EXPECT_EQ(context.revision(), revision);
+    }
+    EXPECT_TRUE(connectivity.deleteNet(temporary));
+    EXPECT_EQ(context.revision(), revision);
+    EXPECT_EQ(observer.before_count, 0u);
+    EXPECT_EQ(observer.after_count, 0u);
+  }
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(observer.after_count, 0u);
+
+  const auto net = connectivity.createNet(DesignNet{.name = "published"});
+  EXPECT_TRUE(connectivity.deleteNet(net));
+  EXPECT_EQ(context.revision(), revision + 2);
+  EXPECT_EQ(observer.before_count, 1u);
+  EXPECT_EQ(observer.after_count, 2u);
+  context.removeObserver(observer);
+}
+
+TEST_F(DesignStorageTest, DeferredNotificationsPreservePermanentGeometryDeletionEvents)
+{
+  DatabaseContext context{design};
+  ChangeObserver observer;
+  context.addObserver(observer);
+  const auto revision = context.revision();
+  const std::array deletions{GeometryShapeId{static_cast<GeometryEntity>(42)}};
+  const DatabaseChange change{.domains = DatabaseChangeDomain::kGeometry, .geometry_deletions = deletions};
+
+  {
+    const auto write = context.writeGuard();
+    const auto deferred = DatabaseContextBatchTestAccess::deferNotifications(context);
+    context.notifyBefore(change);
+    EXPECT_EQ(observer.before_count, 1u);
+    EXPECT_EQ(context.revision(), revision);
+    context.notifyAfter(change);
+    EXPECT_EQ(observer.after_count, 1u);
+    EXPECT_EQ(context.revision(), revision + 1);
+  }
+  context.removeObserver(observer);
+}
+
+TEST_F(DesignStorageTest, DeferredNotificationsOnlySuppressTheBatchingThread)
+{
+  DatabaseContext context{design};
+  ChangeObserver observer;
+  context.addObserver(observer);
+  const auto revision = context.revision();
+  std::latch notifier_started{1};
+  std::jthread notifier;
+  {
+    const auto write = context.writeGuard();
+    const auto deferred = DatabaseContextBatchTestAccess::deferNotifications(context);
+
+    notifier = std::jthread([&] {
+      notifier_started.count_down();
+      context.notifyAfter({.domains = DatabaseChangeDomain::kGeometry});
+    });
+    notifier_started.wait();
+    context.notifyAfter({.domains = DatabaseChangeDomain::kConnectivity});
+    EXPECT_EQ(context.revision(), revision);
+  }
+  notifier.join();
+  EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_EQ(observer.after_count, 1u);
+  EXPECT_EQ(observer.last_domains, DatabaseChangeDomain::kGeometry);
+  context.removeObserver(observer);
+}
+
+struct ReadFreezingBatchObserver final : DatabaseObserver
+{
+  static constexpr auto publication_domains = DatabaseChangeDomain::kConnectivity | DatabaseChangeDomain::kGeometry;
+  static constexpr auto concurrent_domain = DatabaseChangeDomain::kConstraints;
+
+  explicit ReadFreezingBatchObserver(DatabaseContext& context) : context(context) {}
+
+  void afterChange(const DatabaseChange& change) noexcept override
+  {
+    ++after_count;
+    if (change.domains == concurrent_domain) {
+      const auto read = context.freezeReads();
+      froze_reads = true;
+      return;
+    }
+    ASSERT_EQ(change.domains, publication_domains);
+    ASSERT_EQ(change.nets.size(), 1u);
+    published_net = change.nets.front();
+    publication_revision = context.revision();
+  }
+
+  DatabaseContext& context;
+  uint32_t after_count = 0;
+  bool froze_reads = false;
+  DesignNetId published_net;
+  uint64_t publication_revision = 0;
+};
+
+TEST_F(DesignStorageTest, DeferredRollbackCompletesWhileObserverFreezesReads)
+{
+  DatabaseContext context{design};
+  ReadFreezingBatchObserver observer{context};
+  context.addObserver(observer);
+  const auto revision = context.revision();
+  std::latch notifier_started{1};
+  std::jthread notifier;
+
+  {
+    const auto write = context.writeGuard();
+    const auto deferred = DatabaseContextBatchTestAccess::deferNotifications(context);
+    notifier = std::jthread([&] {
+      notifier_started.count_down();
+      context.notifyAfter({.domains = observer.concurrent_domain});
+    });
+    notifier_started.wait();
+    ConnectivityService connectivity(context);
+    const auto temporary = connectivity.createNet(DesignNet{.name = "temporary"});
+    EXPECT_TRUE(temporary);
+    EXPECT_TRUE(connectivity.deleteNet(temporary));
+    EXPECT_EQ(context.revision(), revision);
+  }
+  notifier.join();
+
+  EXPECT_TRUE(observer.froze_reads);
+  EXPECT_EQ(observer.after_count, 1u);
+  EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_FALSE(design.netlistStorage().findNet("temporary"));
+  context.removeObserver(observer);
+}
+
+TEST_F(DesignStorageTest, DeferredCommitCompletesWhileObserverFreezesReads)
+{
+  DatabaseContext context{design};
+  ReadFreezingBatchObserver observer{context};
+  context.addObserver(observer);
+  GeometryEditService geometry_edits{context};
+  const auto revision = context.revision();
+  std::latch contenders_started{2};
+  std::latch batch_published{1};
+  DesignNetId created_net;
+  std::jthread notifier, reader;
+
+  {
+    const auto write = context.writeGuard();
+    {
+      const auto deferred = DatabaseContextBatchTestAccess::deferNotifications(context);
+      notifier = std::jthread([&] {
+        contenders_started.count_down();
+        context.notifyAfter({.domains = observer.concurrent_domain});
+      });
+      reader = std::jthread([&] {
+        contenders_started.count_down();
+        const auto read = context.freezeReads();
+        EXPECT_TRUE(batch_published.try_wait());
+        EXPECT_TRUE(std::as_const(design).netlistStorage().findNet("committed"));
+      });
+      contenders_started.wait();
+      created_net = ConnectivityService(context).createNet(DesignNet{.name = "committed"});
+      EXPECT_EQ(context.revision(), revision);
+    }
+    const std::array nets{created_net};
+    context.notifyAfter({.domains = observer.publication_domains, .nets = nets});
+    batch_published.count_down();
+  }
+  notifier.join();
+  reader.join();
+
+  EXPECT_TRUE(observer.froze_reads);
+  EXPECT_EQ(observer.after_count, 2u);
+  EXPECT_TRUE(created_net);
+  EXPECT_EQ(observer.published_net, created_net);
+  EXPECT_EQ(observer.publication_revision, revision + 1);
+  EXPECT_EQ(design.netlistStorage().findNet("committed"), created_net);
+  EXPECT_EQ(context.revision(), revision + 2);
+  context.removeObserver(observer);
+}
+
+TEST_F(DesignStorageTest, WriterPublishesAfterConcurrentObserverFreezesReads)
+{
+  static constexpr char net_name[] = "published_after_observer";
+  struct ReadFreezingObserver final : DatabaseObserver
+  {
+    explicit ReadFreezingObserver(DatabaseContext& context) : context(context) {}
+
+    void afterChange(const DatabaseChange& change) noexcept override
+    {
+      if (change.domains == DatabaseChangeDomain::kConnectivity) {
+        ASSERT_EQ(change.nets.size(), 1u);
+        published_net = change.nets.front();
+        return;
+      }
+      ASSERT_EQ(change.domains, DatabaseChangeDomain::kGeometry);
+      entered_callback.count_down();
+      writer_started.wait();
+      // Let the writer reach writeGuard() while this callback holds the observer mutex.
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const auto read = context.freezeReads();
+      EXPECT_FALSE(std::as_const(context.design()).netlistStorage().findNet(net_name));
+      froze_reads = true;
+    }
+
+    DatabaseContext& context;
+    std::latch entered_callback{1};
+    std::latch writer_started{1};
+    DesignNetId published_net;
+    bool froze_reads = false;
+  };
+
+  DatabaseContext context{design};
+  ReadFreezingObserver observer{context};
+  context.addObserver(observer);
+
+  DesignNetId created_net;
+  std::thread notifier([&] { context.notifyAfter({.domains = DatabaseChangeDomain::kGeometry}); });
+  std::thread writer([&] {
+    observer.entered_callback.wait();
+    observer.writer_started.count_down();
+    created_net = ConnectivityService(context).createNet(DesignNet{.name = net_name});
+  });
+  notifier.join();
+  writer.join();
+
+  EXPECT_TRUE(observer.froze_reads);
+  EXPECT_TRUE(created_net);
+  EXPECT_EQ(design.netlistStorage().findNet(net_name), created_net);
+  EXPECT_EQ(observer.published_net, created_net);
+  context.removeObserver(observer);
+}
+
+TEST_F(DesignStorageTest, NativeWriteGuardThenServiceWriteCompletesUnderContextContention)
+{
+  DatabaseContext context{design};
+  ChangeObserver observer;
+  context.addObserver(observer);
+  const auto revision = context.revision();
+  std::latch native_locked{1};
+  std::latch contender_started{1};
+  DesignNetId native_net;
+  DesignNetId contender_net;
+
+  std::jthread native_owner([&] {
+    const auto write = design.writeGuard();
+    native_locked.count_down();
+    contender_started.wait();
+    // Give the contender time to reach writeGuard() while the native write is active.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    native_net = ConnectivityService(context).createNet(DesignNet{.name = "from_native_owner"});
+  });
+  std::jthread contender([&] {
+    native_locked.wait();
+    contender_started.count_down();
+    contender_net = ConnectivityService(context).createNet(DesignNet{.name = "from_contender"});
+  });
+  native_owner.join();
+  contender.join();
+
+  ASSERT_TRUE(native_net);
+  ASSERT_TRUE(contender_net);
+  const auto& netlist = std::as_const(design).netlistStorage();
+  EXPECT_EQ(netlist.findNet("from_native_owner"), native_net);
+  EXPECT_EQ(netlist.findNet("from_contender"), contender_net);
+  EXPECT_EQ(observer.after_count, 2u);
+  EXPECT_EQ(observer.last_domains, DatabaseChangeDomain::kConnectivity);
+  EXPECT_EQ(context.revision(), revision + 2);
   context.removeObserver(observer);
 }
 

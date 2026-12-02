@@ -20,7 +20,6 @@
 #include "design/DesignStore.h"
 #include "design/fill/model/FillComponents.h"
 #include "geometry/PhysicalDesignService.h"
-#include "library/LibraryStore.h"
 
 namespace eccdb {
 namespace {
@@ -233,25 +232,7 @@ class ExportGeometry
       for (const auto pin : _physical.masterPins(term))
         _physical.forEachMasterPinGeometry(pin, visitor(Purpose::kLefPin));
     }
-    const auto& library = _physical.library();
-    if (library.cellMasterStorage().hasObs(id)) {
-      const auto& obstruction = library.cellMasterStorage().obs(id);
-      const auto& storage = library.geometryStorage();
-      for (const auto& clause : obstruction.layer_clauses) {
-        for (const auto shape : clause.geometry) {
-          const auto mapping = layer(clause.layer, Purpose::kLefObs);
-          const auto kind = storage.geometryRegistry().shape(shape).kind;
-          if (kind == GeometryShapeKind::kRectangle)
-            rectangle(mapping, storage.rectangle(shape).rectangle);
-          else if (kind == GeometryShapeKind::kPolygon)
-            polygon(mapping, storage.polygon(shape).points);
-        }
-      }
-      for (const auto shape : obstruction.vias) {
-        const auto& placement = library.geometryRegistry().get<LibraryViaPlacement>(shape);
-        via(placement.via, {}, placement.origin, DesignOrientation::kN, Purpose::kLefObs);
-      }
-    }
+    _physical.forEachMasterObstructionGeometry(id, visitor(Purpose::kLefObs));
     _writer.endStructure();
   }
 

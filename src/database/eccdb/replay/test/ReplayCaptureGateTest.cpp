@@ -1,15 +1,17 @@
+#include <array>
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 
+#include "ReplayCapture.h"
+#include "ReplayRoutingDelta.h"
 #include "design/DesignStore.h"
 #include "geometry/PhysicalDesignService.h"
 #include "library/LibraryStore.h"
 #include "tech/TechStore.h"
-#include "ReplayCapture.h"
-#include "ReplayRoutingDelta.h"
 
 static void test_shape_keys_and_layers()
 {
@@ -46,9 +48,73 @@ static void test_shape_keys_and_layers()
   assert(counts.size() == 2 && counts["M1"] == 2 && counts["V1"] == 2);
 }
 
+static void test_instance_pin_positions_and_vias()
+{
+  using namespace eccdb;
+  using Json = nlohmann::json;
+  TechStore tech;
+  LibraryStore library{tech.techRegistry()};
+  DesignStore design(tech.techRegistry(), library.libraryRegistry(), &tech.geometryRegistry());
+  const auto m1 = tech.createRoutingLayer({.name = "M1"}, {.width = 10});
+  const auto v1 = tech.createCutLayer({.name = "V1"}, {.width = 2});
+  const auto m2 = tech.createRoutingLayer({.name = "M2"}, {.width = 10});
+  const auto via = tech.viaMasterStorage().createFixedViaMaster({.name = "VIA12"}, {.bottom_layer = m1,
+                                                                                    .bottom_geometry = {.rects = {{-2, -1, 2, 1}}},
+                                                                                    .cut_layer = v1,
+                                                                                    .cut_geometry = {.rects = {{-1, -1, 1, 1}}},
+                                                                                    .top_layer = m2,
+                                                                                    .top_geometry = {.rects = {{-3, -2, 3, 2}}}});
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "M", .width = 20, .height = 30});
+  auto& terms = library.masterTermStorage();
+  auto& ports = library.masterPortStorage();
+  const auto a = terms.createMasterTerm(master, {.name = "A"});
+  const auto y = terms.createMasterTerm(master, {.name = "Y"});
+  (void) terms.createMasterTerm(master, {.name = "EMPTY"});
+  (void) ports.createMasterPort(a, {.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{2, 4, 6, 8}}}}}});
+  (void) ports.createMasterPort(
+      y, {.layer_clauses = {{.layer = TechLayerId{m1.entity()},
+                             .geometry = {.rects = {{1, 2, 5, 6}}, .polygons = {{.points = {{2, 1}, {8, 1}, {2, 3}}}}}}}});
+  (void) ports.createMasterPort(y, {.vias = {{.via = via, .origin = {8, 11}}}});
+  auto& netlist = design.netlistStorage();
+  const auto north
+      = netlist.createInstance({.name = "north", .master = master, .origin = {40, 50}, .placement_status = DesignPlacementStatus::kPlaced});
+  const auto flipped = netlist.createInstance({.name = "flipped",
+                                               .master = master,
+                                               .origin = {100, 200},
+                                               .orientation = DesignOrientation::kFE,
+                                               .placement_status = DesignPlacementStatus::kPlaced});
+  const auto unplaced = netlist.createInstance({.name = "unplaced", .master = master});
+  const PhysicalDesignService service(tech, library, design);
+  const auto scene = ecc::replay::geometry(service);
+  const auto check = [&](const char* key, DesignInstanceId id, Json a, Json y, Json empty) {
+    const auto& captured = scene.at(key);
+    assert(captured == ecc::replay::instance(service, id));
+    assert(captured.at("pins").at("A").at("position") == a);
+    assert(captured.at("pins").at("Y").at("position") == y);
+    assert(captured.at("pins").at("EMPTY").at("position") == empty);
+  };
+  check("inst:north", north, {44, 56}, {43, 52}, {40, 50});
+  check("inst:flipped", flipped, {124, 216}, {128, 217}, {100, 200});
+  check("inst:unplaced", unplaced, {0, 0}, {0, 0}, {0, 0});
+
+  using Bbox = std::array<int32_t, 4>;
+  std::map<std::string, std::multiset<Bbox>> via_boxes;
+  for (const auto& object : scene) {
+    if (object.at("kind") != "via")
+      continue;
+    assert(object.at("name") == "Y" && object.at("net_kind") == "pin");
+    via_boxes[object.at("layer").get<std::string>()].insert(object.at("bbox").get<Bbox>());
+  }
+  const decltype(via_boxes) expected{{"M1", {{46, 60, 50, 62}, {118, 210, 120, 214}}},
+                                     {"V1", {{47, 60, 49, 62}, {118, 211, 120, 213}}},
+                                     {"M2", {{45, 59, 51, 63}, {117, 209, 121, 215}}}};
+  assert(via_boxes == expected);
+}
+
 int main()
 {
   test_shape_keys_and_layers();
+  test_instance_pin_positions_and_vias();
   // The payload represents expensive geometry traversal/allocation. Off must
   // never enter it, even if accidentally wired at a hot algorithm boundary.
   using Json = nlohmann::json;

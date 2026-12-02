@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #pragma once
 
@@ -26,6 +27,8 @@ class DesignRegistry
   [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _geometry; }
 
   [[nodiscard]] auto writeGuard() { return DesignAccess::WriteGuard{_access}; }
+  [[nodiscard]] auto tryWriteGuard() { return _access.tryWriteGuard(); }
+  void waitForWriteTurn() const { _access.waitForWriteTurn(); }
   [[nodiscard]] auto freezeReads() const { return DesignAccess::ReadFreezeGuard{_access}; }
   void checkWritable() const { _access.checkWritable(); }
   void bindInstanceIndex(DesignInstanceSpatialIndex& index) noexcept { _instance_index = &index; }

@@ -61,8 +61,7 @@ std::size_t PlaceSession::applyPlacement(std::span<const double> x, std::span<co
     if (inst.placement_status == DesignPlacementStatus::kCover)
       continue;
     const bool haloed = inst.flags & DesignInstanceFlag::kHasHalo;
-    const Point position{coordinate(x[i] + (haloed ? inst.halo.left : 0)),
-                         coordinate(y[i] + (haloed ? inst.halo.bottom : 0))};
+    const Point position{coordinate(x[i] + (haloed ? inst.halo.left : 0)), coordinate(y[i] + (haloed ? inst.halo.bottom : 0))};
     auto orient = inst.orientation;
     if (orient_mode == "row") {
       const auto row
@@ -85,6 +84,8 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
   const auto revision = context.revision();
   const auto table = physicalTableLocked();
   const auto write = context.writeGuard();
+  std::vector<DesignInstanceId> changed_instances;
+  std::vector<DesignNetId> changed_nets;
   if (revision != context.revision())
     throw std::runtime_error("database changed while preparing sizing");
   const auto movable = count(*table, "num_nodes") - count(*table, "num_terminals") - count(*table, "num_terminal_NIs");
@@ -96,8 +97,6 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
     LibraryCellMasterId target;
   };
   std::vector<Change> changes;
-  std::vector<DesignInstanceId> changed_instances;
-  std::vector<DesignNetId> changed_nets;
   std::unordered_set<int32_t> seen;
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     const auto node = nodes[i];
@@ -142,20 +141,22 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
   }
   _sizing_instances.reserve(_sizing_instances.size() + changed_instances.size());
 
-  DatabaseContext staging(_db->technology(), _db->library(), _db->design());
-  InstanceService instances(staging);
-  std::size_t applied = 0;
-  try {
-    for (const auto& change : changes) {
-      instances.swapMasterCompatible(change.instance, change.target);
-      ++applied;
+  {
+    const auto deferred = context.deferNotifications();
+    InstanceService instances(context);
+    std::size_t applied = 0;
+    try {
+      for (const auto& change : changes) {
+        instances.swapMasterCompatible(change.instance, change.target);
+        ++applied;
+      }
+    } catch (...) {
+      while (applied > 0) {
+        const auto& change = changes[--applied];
+        instances.swapMasterCompatible(change.instance, change.previous);
+      }
+      throw;
     }
-  } catch (...) {
-    while (applied > 0) {
-      const auto& change = changes[--applied];
-      instances.swapMasterCompatible(change.instance, change.previous);
-    }
-    throw;
   }
   using D = DatabaseChangeDomain;
   context.notifyAfter({.domains = D::kInstances | D::kGeometry | D::kPinAccess, .instances = changed_instances, .nets = changed_nets});
@@ -186,12 +187,14 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
   const PhysicalDesignService physical(context);
   auto& netlist = _db->design().netlistStorage();
   using Sink = std::variant<DesignInstanceTermId, DesignBlockTermId>;
+  const auto sink_key = [](const Sink& sink) { return std::pair{sink.index(), std::visit([](auto id) { return id.packed(); }, sink)}; };
   struct Plan
   {
     const PlaceBufferAction* action;
     DesignNetId source;
     LibraryCellMasterId master;
     std::vector<Sink> sinks;
+    std::vector<Sink> sorted_sinks;
     int parent = -1;
   };
   std::vector<Plan> plans;
@@ -211,7 +214,7 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
     if (!input || !output || physical.masterTerm(input).direction != LibraryMasterTermDirection::kInput
         || physical.masterTerm(output).direction != LibraryMasterTermDirection::kOutput)
       throw std::invalid_argument("invalid buffer input or output terminal");
-    Plan plan{&action, net, master, {}};
+    Plan plan{&action, net, master, {}, {}};
     std::set<std::string> sinks;
     for (const auto& sink : action.sink_pins) {
       if (!sinks.insert(sink).second)
@@ -247,9 +250,13 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
       if (parent == ids.end())
         throw std::invalid_argument("unknown parent buffer action");
       plan.parent = parent->second;
-      const auto& upstream = plans[parent->second];
+      auto& upstream = plans[parent->second];
+      if (upstream.sorted_sinks.empty()) {
+        upstream.sorted_sinks = upstream.sinks;
+        std::ranges::sort(upstream.sorted_sinks, {}, sink_key);
+      }
       if (upstream.source != plan.source || !std::ranges::all_of(plan.sinks, [&](const auto& sink) {
-            return std::ranges::find(upstream.sinks, sink) != upstream.sinks.end();
+            return std::ranges::binary_search(upstream.sorted_sinks, sink_key(sink), {}, sink_key);
           }))
         throw std::invalid_argument("child buffer has sinks outside its parent branch");
       self(self, parent->second);
@@ -259,10 +266,9 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
   };
   for (std::size_t i = 0; i < plans.size(); ++i)
     visit(visit, i);
+  for (auto& plan : plans)
+    std::vector<Sink>{}.swap(plan.sorted_sinks);
 
-  DatabaseContext staging(_db->technology(), _db->library(), _db->design());
-  InstanceService instances(staging);
-  ConnectivityService connectivity(staging);
   std::vector<DesignInstanceId> created_instances;
   std::vector<DesignNetId> created_nets, changed_nets;
   std::vector<DesignNetId> downstream(plans.size());
@@ -274,51 +280,56 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
   for (const auto& plan : plans)
     sink_count += plan.sinks.size();
   moved.reserve(sink_count);
-  auto reconnect = [&](const Sink& sink, DesignNetId net) { std::visit([&](auto id) { connectivity.reconnect(id, net); }, sink); };
-  try {
-    for (auto i : order) {
-      const auto& plan = plans[i];
-      const auto& action = *plan.action;
-      const auto source = plan.parent < 0 ? plan.source : downstream[plan.parent];
-      for (const auto& sink : plan.sinks) {
-        const auto net = std::visit(
-            [&](auto id) -> DesignNetId {
-              using T = decltype(id);
-              if constexpr (std::is_same_v<T, DesignInstanceTermId>)
-                return netlist.instanceTerm(id).net;
-              else
-                return netlist.blockTerm(id).net;
-            },
-            sink);
-        if (net != source)
-          throw std::invalid_argument("buffer sink partitions overlap");
+  {
+    const auto deferred = context.deferNotifications();
+    InstanceService instances(context);
+    ConnectivityService connectivity(context);
+    auto reconnect = [&](const Sink& sink, DesignNetId net) { std::visit([&](auto id) { connectivity.reconnect(id, net); }, sink); };
+    try {
+      for (auto i : order) {
+        const auto& plan = plans[i];
+        const auto& action = *plan.action;
+        const auto source = plan.parent < 0 ? plan.source : downstream[plan.parent];
+        for (const auto& sink : plan.sinks) {
+          const auto net = std::visit(
+              [&](auto id) -> DesignNetId {
+                using T = decltype(id);
+                if constexpr (std::is_same_v<T, DesignInstanceTermId>)
+                  return netlist.instanceTerm(id).net;
+                else
+                  return netlist.blockTerm(id).net;
+              },
+              sink);
+          if (net != source)
+            throw std::invalid_argument("buffer sink partitions overlap");
+        }
+        const auto instance = instances.create({.name = action.instance_name,
+                                                .master = plan.master,
+                                                .origin = action.position,
+                                                .placement_status = DesignPlacementStatus::kPlaced,
+                                                .source = DesignInstanceSource::kTiming});
+        created_instances.push_back(instance);
+        const auto net = connectivity.createNet({.name = action.net_name, .use = netlist.net(source).use});
+        created_nets.push_back(net);
+        downstream[i] = net;
+        connectivity.connect(physical.findInstanceTerm(instance, action.input_pin), source);
+        connectivity.connect(physical.findInstanceTerm(instance, action.output_pin), net);
+        for (const auto& sink : plan.sinks) {
+          reconnect(sink, net);
+          moved.emplace_back(sink, source);
+        }
+        changed_nets.push_back(source);
+        changed_nets.push_back(net);
       }
-      const auto instance = instances.create({.name = action.instance_name,
-                                              .master = plan.master,
-                                              .origin = action.position,
-                                              .placement_status = DesignPlacementStatus::kPlaced,
-                                              .source = DesignInstanceSource::kTiming});
-      created_instances.push_back(instance);
-      const auto net = connectivity.createNet({.name = action.net_name, .use = netlist.net(source).use});
-      created_nets.push_back(net);
-      downstream[i] = net;
-      connectivity.connect(physical.findInstanceTerm(instance, action.input_pin), source);
-      connectivity.connect(physical.findInstanceTerm(instance, action.output_pin), net);
-      for (const auto& sink : plan.sinks) {
-        reconnect(sink, net);
-        moved.emplace_back(sink, source);
-      }
-      changed_nets.push_back(source);
-      changed_nets.push_back(net);
+    } catch (...) {
+      for (auto it = moved.rbegin(); it != moved.rend(); ++it)
+        reconnect(it->first, it->second);
+      for (auto it = created_instances.rbegin(); it != created_instances.rend(); ++it)
+        static_cast<void>(instances.destroy(*it));
+      for (auto it = created_nets.rbegin(); it != created_nets.rend(); ++it)
+        static_cast<void>(connectivity.deleteNet(*it));
+      throw;
     }
-  } catch (...) {
-    for (auto it = moved.rbegin(); it != moved.rend(); ++it)
-      reconnect(it->first, it->second);
-    for (auto it = created_instances.rbegin(); it != created_instances.rend(); ++it)
-      static_cast<void>(instances.destroy(*it));
-    for (auto it = created_nets.rbegin(); it != created_nets.rend(); ++it)
-      static_cast<void>(connectivity.deleteNet(*it));
-    throw;
   }
   if (!actions.empty()) {
     using D = DatabaseChangeDomain;

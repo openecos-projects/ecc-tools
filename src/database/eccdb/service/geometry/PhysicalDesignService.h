@@ -299,6 +299,7 @@ class PhysicalDesignService
   void forEachBlockPinGeometry(DesignBlockPinId pin, const PhysicalGeometryVisitor& visitor) const;
   // Compatibility aggregate over every dbBPin owned by one dbBTerm.
   void forEachIoPinGeometry(DesignIoPinId pin, const PhysicalGeometryVisitor& visitor) const;
+  void forEachMasterObstructionGeometry(LibraryCellMasterId master, const PhysicalGeometryVisitor& visitor) const;
   void forEachPlacedMasterObstructionGeometry(DesignInstanceId instance, const PhysicalGeometryVisitor& visitor) const;
 
   void forEachRoutingBlockage(const RoutingBlockageVisitor& visitor) const;
