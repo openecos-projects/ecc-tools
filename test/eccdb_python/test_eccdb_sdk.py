@@ -550,12 +550,48 @@ def test_unrouted_summary_has_zero_ratios():
     assert summary["Nets"]["wire_len"] == summary["Nets"]["ratio_signal"] == summary["Nets"]["ratio_clock"] == 0.0
 
 
-def test_clear_drc_attaches_empty_archive_chunk(db, tmp_path):
-    db.packs.clear_drc_violations()
-    path = tmp_path / "clean.edb"
-    db.write_binary(path)
+def binary_chunk_types(path):
     bundle = path.read_bytes()
     toc_offset, chunk_count = struct.unpack_from("<QI", bundle, 48)
-    kinds = {struct.unpack_from("<I", bundle, toc_offset + i * 40)[0] for i in range(chunk_count)}
-    assert 0x000E in kinds  # PackDrcPod
+    return {struct.unpack_from("<I", bundle, toc_offset + i * 40)[0] for i in range(chunk_count)}
+
+
+def test_clear_drc_detaches_archive_chunk_and_rolls_back(db, tmp_path):
+    packs = db.packs
+    packs.add_drc_violation(eccdb.Rect(10, 20, 40, 50), "spacing", "M1", [-1, 0])
+    path = tmp_path / "drc.edb"
+    db.write_binary(path)
+    assert 0x000E in binary_chunk_types(path)  # PackDrcPod
+
+    revision = db.revision
+    with pytest.raises(ValueError, match="roll back DRC clear"):
+        with db.transaction():
+            packs.clear_drc_violations()
+            assert packs.drc_violations() == []
+            raise ValueError("roll back DRC clear")
+    assert db.revision > revision
+    assert [row["type"] for row in packs.drc_violations()] == ["spacing"]
+
+    packs.clear_drc_violations()
+    packs.clear_drc_violations()
+    assert packs.drc_violations() == []
+    db.write_binary(path)
+    assert 0x000E not in binary_chunk_types(path)
     assert eccdb.Database.open_binary(path).packs.drc_violations() == []
+
+
+def test_write_binary_can_omit_render_and_overview(db, tmp_path):
+    path = tmp_path / "checkpoint.edb"
+    render_chunks = {0x000C, 0x000D}  # RenderLayerShapesPod, OverviewTilesPod
+    db.write_binary(path)
+    assert render_chunks <= binary_chunk_types(path)
+
+    db.write_binary(path, include_render=False, include_overview=False)
+    assert binary_chunk_types(path).isdisjoint(render_chunks)
+    restored = eccdb.Database.open_binary(path)
+    expected_def, restored_def = tmp_path / "expected.def", tmp_path / "restored.def"
+    db.write_def(expected_def)
+    restored.write_def(restored_def)
+    assert restored_def.read_bytes() == expected_def.read_bytes()
+    viewer = eccdb.Database.open_binary(path, load_mask="viewer_first_frame")
+    assert viewer.netlist.instance_count() == db.netlist.instance_count()

@@ -24,7 +24,7 @@ Rect nativeRect(binary_v3::RectPod r)
 bool readFirstFrame(const Db& db, uint8_t lod, uint64_t layer, Rect box, std::vector<eccdb_overview_tile_t>& out)
 {
   const auto* frame = db.firstFrame();
-  if (!frame)
+  if (!frame || frame->tiles.empty() || frame->base_tile_size <= 0)
     return false;
   const auto die = nativeRect(db.partial->global.die_bbox);
   if (!die.contains(box))

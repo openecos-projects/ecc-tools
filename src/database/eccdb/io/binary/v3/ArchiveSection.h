@@ -27,9 +27,10 @@ class ArchiveInput
 
  public:
   explicit ArchiveInput(std::span<const char> data) : _buffer(data), _size(data.size()), archive(_input, data.size()) {}
+  [[nodiscard]] std::size_t remaining() const noexcept { return _size - archive.byteCount(); }
   void finish() const
   {
-    if (archive.byteCount() != _size) throw std::runtime_error("unexpected trailing bytes in Binary v3 archive section");
+    if (remaining() != 0) throw std::runtime_error("unexpected trailing bytes in Binary v3 archive section");
   }
   BinaryInputArchive archive;
 };

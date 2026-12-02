@@ -84,7 +84,7 @@ std::shared_ptr<Database> openV3(const Path& path, const py::object& mask, const
   using enum v3::BinaryV3ChunkType;
   if (!findChunk(*db, kDesignGlobalPod) || !findChunk(*db, kSymbolTable)
       || (load == Mask::kNetlistOnly && (!findChunk(*db, kDesignInstancesPod) || !findChunk(*db, kDesignNetlistCsrPod)))
-      || (load == Mask::kViewerFirstFrame && (!findChunk(*db, kTechLayersPod) || !findChunk(*db, kOverviewTilesPod)))) {
+      || (load == Mask::kViewerFirstFrame && !findChunk(*db, kTechLayersPod))) {
     throw std::runtime_error("Binary v3 is missing required read-view chunks");
   }
   return db;
@@ -96,19 +96,26 @@ std::shared_ptr<Database> openLegacy(const Path& technology, const Path& library
   return std::make_shared<Database>(adoptLegacy(legacy));
 }
 
-void writeBinary(Database& db, const Path& path, const py::object& domain, const py::object& codec)
+void writeLegacyBinary(Database& db, const Path& technology, const Path& library, const Path& design)
+{
+  const auto session = db.sessionHandle();
+  writeLegacy(*session, {technology, library, design});
+}
+
+void writeBinary(Database& db, const Path& path, const py::object& domain, const py::object& codec, bool include_render,
+                 bool include_overview)
 {
   // The previous three-path overload also accepted strings positionally.
   // Existing path arguments can be distinguished from the v3 option names.
   if (py::hasattr(domain, "__fspath__")) {
-    writeLegacy(db.session(), {path, domain.cast<Path>(), codec.cast<Path>()});
+    writeLegacyBinary(db, path, domain.cast<Path>(), codec.cast<Path>());
     return;
   }
   if (py::isinstance<py::str>(domain) && py::isinstance<py::str>(codec)) {
     const auto lib = domain.cast<Path>();
     const auto design = codec.cast<Path>();
     if (lib.has_extension() || lib.has_parent_path() || design.has_extension() || design.has_parent_path()) {
-      writeLegacy(db.session(), {path, lib, design});
+      writeLegacyBinary(db, path, lib, design);
       return;
     }
   }
@@ -118,7 +125,8 @@ void writeBinary(Database& db, const Path& path, const py::object& domain, const
                                             {"design", Domain::kDesign},
                                             {"bundle", Domain::kBundle}});
   const auto compression = option<Codec>(codec, {{"none", Codec::kNone}, {"zstd", Codec::kZstd}, {"zlib", Codec::kZlib}});
-  v3::BinaryV3Archive::save(path, db.session(), kind, {compression});
+  const auto session = db.sessionHandle();
+  v3::BinaryV3Archive::save(path, *session, kind, {compression, include_render, include_overview});
 }
 
 std::shared_ptr<Database> openLefs(const std::vector<Path>& files)
@@ -593,13 +601,9 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
       .def("eval_map", evalMap, "json_path"_a = py::none(), "work_dir"_a = py::none(), "threads"_a = 1)
-      .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd")
-      .def(
-          "write_binary",
-          [](Database& database, const Path& technology, const Path& library, const Path& design) {
-            writeLegacy(database.session(), {technology, library, design});
-          },
-          "technology"_a, "library"_a, "design"_a)
+      .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd", py::kw_only(),
+           "include_render"_a = true, "include_overview"_a = true)
+      .def("write_binary", writeLegacyBinary, "technology"_a, "library"_a, "design"_a)
       .def(
           "write_verilog",
           [](Database& database, const Path& path, const std::set<std::string, std::less<>>& excluded, bool pg) {

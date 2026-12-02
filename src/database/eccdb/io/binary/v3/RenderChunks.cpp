@@ -3,8 +3,10 @@
 #include "binary/v3/Projection.h"
 
 #include <algorithm>
-#include <map>
+#include <numeric>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 
 #include "design/DesignStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
@@ -70,9 +72,16 @@ Category category(const DesignStore& design, GeometryOwner owner)
 
 struct RenderProjection
 {
+  struct LayerBucket
+  {
+    uint32_t id;
+    std::vector<RenderShapePod> records;
+  };
+
   explicit RenderProjection(const DesignIndices& indices) : indices(indices) {}
   const DesignIndices& indices;
-  std::map<uint32_t, std::vector<RenderShapePod>> layers;
+  std::unordered_map<uint32_t, std::size_t> layer_indices;
+  std::vector<LayerBucket> layers;
   std::vector<PointPod> points;
   std::vector<RenderOwnerPod> owners;
   std::array<DenseIndices, 32> owner_indices;
@@ -101,7 +110,9 @@ struct RenderProjection
     if (!box.isValid()) return;
     const uint32_t packed = kind | (uint32_t{owner_type} << 3) | (uint32_t{static_cast<uint8_t>(category)} << 8)
                            | (uint32_t{context} << 13) | ((flags & 0x3ffff) << 14);
-    layers[layer].push_back({id, rect(box), ownerIndex(owner_type, owner), packed, aux});
+    const auto [bucket, fresh] = layer_indices.try_emplace(layer, layers.size());
+    if (fresh) layers.push_back({layer, {}});
+    layers[bucket->second].records.push_back({id, rect(box), ownerIndex(owner_type, owner), packed, aux});
   }
 };
 
@@ -203,11 +214,16 @@ BinaryV3Chunk encodeRender(const DesignStore& design, const DesignIndices& indic
   }
 
   std::vector<RenderLayerDirectoryEntry> directory;
+  directory.reserve(projection.layers.size());
   std::vector<RenderShapePod> shapes;
-  for (auto& [layer, records] : projection.layers) {
+  shapes.reserve(std::accumulate(projection.layers.begin(), projection.layers.end(), std::size_t{0},
+                                 [](std::size_t count, const auto& bucket) { return count + bucket.records.size(); }));
+  std::ranges::sort(projection.layers, {}, &RenderProjection::LayerBucket::id);
+  for (auto& bucket : projection.layers) {
+    auto records = std::move(bucket.records);
     std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) { return shapeKey(a) < shapeKey(b); });
     RenderLayerDirectoryEntry entry{};
-    entry.layer_id = layer;
+    entry.layer_id = bucket.id;
     entry.shape_count = count32(records.size());
     entry.record_offset = shapes.size() * sizeof(RenderShapePod);
     auto bounds = rect(records.front().bbox);

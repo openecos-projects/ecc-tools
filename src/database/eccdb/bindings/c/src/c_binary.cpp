@@ -11,12 +11,17 @@ using namespace eccdb::binary_v3::detail;
 
 namespace {
 
-const BinaryV3Chunk& chunkAt(const std::vector<BinaryV3Chunk>& chunks, BinaryV3ChunkType type)
+const BinaryV3Chunk* findChunk(const std::vector<BinaryV3Chunk>& chunks, BinaryV3ChunkType type)
 {
   const auto it = std::ranges::find_if(chunks, [&](const auto& chunk) { return chunk.entry.chunk_type == static_cast<uint32_t>(type); });
-  if (it == chunks.end())
-    throw SchemaError("missing required Binary v3 projection chunk");
-  return *it;
+  return it == chunks.end() ? nullptr : &*it;
+}
+
+const BinaryV3Chunk& chunkAt(const std::vector<BinaryV3Chunk>& chunks, BinaryV3ChunkType type)
+{
+  if (const auto* chunk = findChunk(chunks, type))
+    return *chunk;
+  throw SchemaError("missing required Binary v3 projection chunk");
 }
 
 class Strings
@@ -85,12 +90,14 @@ FirstFrame loadFirstFrame(const std::vector<BinaryV3Chunk>& chunks, const String
     frame.layers.push_back({row, std::string(strings.at(row.name_sym))});
   }
 
-  const ChunkView tiles(chunkAt(chunks, kOverviewTilesPod).bytes);
-  const auto header = tiles.at<OverviewHeader>();
-  if (header.base_tile_size <= 0)
-    throw SchemaError("invalid Binary v3 overview tile size");
-  frame.base_tile_size = header.base_tile_size;
-  frame.tiles = tiles.table<OverviewTilePod>(header.records);
+  if (const auto* overview = findChunk(chunks, kOverviewTilesPod)) {
+    const ChunkView tiles(overview->bytes);
+    const auto header = tiles.at<OverviewHeader>();
+    if (header.base_tile_size <= 0)
+      throw SchemaError("invalid Binary v3 overview tile size");
+    frame.base_tile_size = header.base_tile_size;
+    frame.tiles = tiles.table<OverviewTilePod>(header.records);
+  }
   frame.packs = std::make_unique<ChipSession>();
   decodeDesignSymbols(symbols, frame.packs->symbols());
   for (const auto& chunk : chunks)

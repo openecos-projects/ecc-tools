@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 
+find_package(Threads REQUIRED)
 find_library(ECCDB_XXHASH_LIBRARY NAMES xxhash libxxhash.so.0 REQUIRED)
 add_library(EccDBV3::xxhash UNKNOWN IMPORTED GLOBAL)
 set_target_properties(EccDBV3::xxhash PROPERTIES IMPORTED_LOCATION "${ECCDB_XXHASH_LIBRARY}")
@@ -29,7 +30,8 @@ add_library(EccDB::binary_v3 ALIAS eccdb_binary_v3)
 eccdb_storage_target(eccdb_binary_v3_objects)
 set_target_properties(eccdb_binary_v3_objects PROPERTIES EXPORT_NAME binary_v3)
 target_link_libraries(eccdb_binary_v3_objects PUBLIC eccdb_session_objects PRIVATE
-  eccdb_binary_persistence_objects ZLIB::ZLIB EccDBV3::xxhash)
+  eccdb_binary_persistence_objects ZLIB::ZLIB EccDBV3::xxhash Threads::Threads)
+target_link_libraries(eccdb_core_shared PRIVATE Threads::Threads)
 if(ECCDB_ZSTD_LIBRARY AND (ECCDB_ZSTD_INCLUDE_DIR OR ECCDB_ZSTD_SYSTEM_HEADER))
   if(ECCDB_ZSTD_INCLUDE_DIR)
     target_include_directories(eccdb_binary_v3_objects PRIVATE "${ECCDB_ZSTD_INCLUDE_DIR}")
