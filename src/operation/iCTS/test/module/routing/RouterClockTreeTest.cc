@@ -50,10 +50,10 @@
 #include "IdbVias.h"
 #include "SteinerTree.hh"
 #include "data_manager/io/Wrapper.hh"
-#include "data_manager/spatial/Point.hh"
+#include "geometry/Point.hh"
 #include "gtest/gtest.h"
-#include "module/routing/helper/ClockRouteObstacles.hh"
-#include "module/routing/router/Router.hh"
+#include "routing/Router.hh"
+#include "routing/route_geometry/ClockRouteObstacles.hh"
 
 namespace icts_test {
 namespace {

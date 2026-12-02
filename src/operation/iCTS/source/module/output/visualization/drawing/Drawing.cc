@@ -41,7 +41,7 @@
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "io/Wrapper.hh"
-#include "router/Router.hh"
+#include "routing/Router.hh"
 
 namespace icts {
 namespace {

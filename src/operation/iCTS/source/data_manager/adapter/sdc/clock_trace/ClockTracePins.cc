@@ -34,9 +34,9 @@
 #include "IdbNet.h"
 #include "IdbPins.h"
 #include "IdbTerm.h"
+#include "Lib.hh"
 #include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
-#include "liberty/Lib.hh"
 
 namespace icts::clock_trace {
 

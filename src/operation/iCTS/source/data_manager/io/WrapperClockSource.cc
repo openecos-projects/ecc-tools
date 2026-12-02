@@ -35,7 +35,7 @@
 #include "IdbSite.h"
 #include "IdbTerm.h"
 #include "Wrapper.hh"
-#include "adapter/fast_sta/liberty/FastSTACondition.hh"
+#include "adapter/fast_sta/liberty_model/FastSTACondition.hh"
 #include "design/Design.hh"
 #include "liberty/Lib.hh"
 

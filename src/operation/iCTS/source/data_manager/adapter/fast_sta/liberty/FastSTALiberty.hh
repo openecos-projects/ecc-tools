@@ -28,20 +28,13 @@
 #include <string>
 #include <unordered_map>
 
-#include "FastSTACondition.hh"
-#include "FastSTALibertyModel.hh"
-
-namespace icts {
-enum class FastStaTransition;
-}
-
-namespace icts {
-enum class FastStaTimingCheckKind;
-}
+#include "liberty_model/FastSTACondition.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts {
 
 class Wrapper;
+enum class FastStaTimingCheckKind;
 
 enum class FastStaCheckStatus
 {

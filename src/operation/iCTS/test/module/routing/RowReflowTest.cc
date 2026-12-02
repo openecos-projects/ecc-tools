@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-#include "LocalLegalization.hh"
+#include "routing/legalization/LocalLegalization.hh"
 
 namespace icts_test {
 namespace {

@@ -22,7 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include "ClockRouteObstacles.hh"
 #include "FastSTAClockWire.hh"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
@@ -41,9 +40,10 @@
 #include "IdbViaMaster.h"
 #include "IdbVias.h"
 #include "Point.hh"
-#include "clock_state/FastSTAClockState.hh"
 #include "gtest/gtest.h"
 #include "io/Wrapper.hh"
+#include "routing/route_geometry/ClockRouteObstacles.hh"
+#include "state/FastSTAClockState.hh"
 
 namespace icts {
 namespace {

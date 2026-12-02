@@ -31,7 +31,7 @@
 #include <utility>
 
 #include "FastSTAClockTiming.hh"
-#include "clock_net_parasitic/FastSTAClockNetParasitic.hh"
+#include "state/FastSTAClockNetParasitic.hh"
 
 namespace icts_test {
 

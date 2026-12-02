@@ -40,8 +40,7 @@
 #include "IdbUnits.h"
 #include "Point.hh"
 #include "TimingConstraints.hh"
-#include "clock_state/FastSTABuilder.hh"
-#include "clock_state/FastSTAClockState.hh"
+#include "builder/FastSTABuilder.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
@@ -52,8 +51,9 @@
 #include "idm.h"
 #include "io/Wrapper.hh"
 #include "liberty/FastSTALiberty.hh"
-#include "liberty/FastSTALibertyModel.hh"
 #include "liberty/Lib.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
+#include "state/FastSTAClockState.hh"
 
 namespace icts_test {
 namespace {

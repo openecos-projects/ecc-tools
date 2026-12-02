@@ -1,3 +1,4 @@
+add_subdirectory(geometry)
 add_subdirectory(logger)
 add_subdirectory(monitor)
 add_subdirectory(utility)

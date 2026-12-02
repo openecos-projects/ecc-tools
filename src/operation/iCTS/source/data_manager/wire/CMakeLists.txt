@@ -1,6 +1,6 @@
 add_library(icts_source_data_manager_wire ClockWireTechnology.cc)
 
-target_link_libraries(icts_source_data_manager_wire PUBLIC icts_source_data_manager_spatial)
+target_link_libraries(icts_source_data_manager_wire PUBLIC icts_source_toolkit_geometry)
 
 target_include_directories(icts_source_data_manager_wire PUBLIC ${ICTS_DATA_MANAGER_WIRE} ${ICTS_DATA_MANAGER})
 

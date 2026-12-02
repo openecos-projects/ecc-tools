@@ -40,8 +40,8 @@
 #include <vector>
 
 #include "constraints/ElectricalLimits.hh"
-#include "spatial/CellPlacement.hh"
-#include "spatial/Point.hh"
+#include "design/CellPlacement.hh"
+#include "geometry/Point.hh"
 #include "wire/ClockWireTechnology.hh"
 
 namespace idb {

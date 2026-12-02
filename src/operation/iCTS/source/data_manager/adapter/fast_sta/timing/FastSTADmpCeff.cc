@@ -29,10 +29,10 @@
 #include <string>
 #include <utility>
 
-#include "FastSTA.hh"
+#include "FastSTAClockTiming.hh"
 #include "FastSTADmpCeffSolver.hh"
-#include "FastSTALibertyModel.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "FastSTATypes.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts {
 namespace {

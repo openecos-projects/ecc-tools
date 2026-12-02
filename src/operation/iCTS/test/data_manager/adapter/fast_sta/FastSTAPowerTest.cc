@@ -26,10 +26,10 @@
 #include "FastSTA.hh"
 #include "FastSTAPower.hh"
 #include "FastSTATiming.hh"
-#include "clock_state/FastSTAClockState.hh"
 #include "fixture/FastSTATestModel.hh"
 #include "gtest/gtest.h"
-#include "liberty/FastSTALibertyModel.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
+#include "state/FastSTAClockState.hh"
 
 namespace icts_test {
 namespace {

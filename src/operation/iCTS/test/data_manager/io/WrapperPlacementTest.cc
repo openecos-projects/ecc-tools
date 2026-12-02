@@ -39,9 +39,9 @@
 #include "IdbRow.h"
 #include "IdbSite.h"
 #include "data_manager/io/Wrapper.hh"
-#include "data_manager/spatial/CellPlacement.hh"
 #include "def_read.h"
 #include "def_service.h"
+#include "design/CellPlacement.hh"
 
 namespace icts_test {
 namespace {

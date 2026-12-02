@@ -45,10 +45,10 @@
 #include "IdbSite.h"
 #include "IdbTerm.h"
 #include "IdbUnits.h"
-#include "data_manager/adapter/fast_sta/clock_state/FastSTABuilder.hh"
-#include "data_manager/adapter/fast_sta/clock_state/FastSTAClockState.hh"
+#include "data_manager/adapter/fast_sta/builder/FastSTABuilder.hh"
 #include "data_manager/adapter/fast_sta/clock_tree/FastSTAClockTree.hh"
 #include "data_manager/adapter/fast_sta/liberty/FastSTALiberty.hh"
+#include "data_manager/adapter/fast_sta/state/FastSTAClockState.hh"
 #include "data_manager/adapter/sdc/clock_trace/ClockTrace.hh"
 #include "data_manager/config/Config.hh"
 #include "data_manager/constraints/TimingConstraints.hh"
@@ -62,7 +62,7 @@
 #include "dm_config.h"
 #include "gtest/gtest.h"
 #include "idm.h"
-#include "module/synthesis/source_normalization/ClockSourceNormalization.hh"
+#include "module/synthesis/conditioning/ClockConditioner.hh"
 
 namespace idb {
 class IdbNet;
@@ -795,7 +795,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, EdgeMuxMovesToConvexOptimumAndU
   auto* clock = readTraceClock();
   ASSERT_NE(clock, nullptr);
   ASSERT_EQ(_design.findNet("mux_out")->get_loads().size(), 5U);
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   ASSERT_EQ(_design.preexisting_clock_edits().inst_edits.size(), 1U);
   const auto& edit = _design.preexisting_clock_edits().inst_edits.at("i_mux");
   // The radius envelopes meet at y=650 DBU when x=900 DBU. The test rows include that origin.
@@ -810,7 +810,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, ActiveInputWithoutDriverArcsAll
   ASSERT_NE(clock, nullptr);
   const auto driver = _wrapper.queryInstInputDriverNet("i_mux", "A1");
   ASSERT_TRUE(driver && driver->top_level && driver->driver_input_ports.empty());
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   ASSERT_TRUE(_design.preexisting_clock_edits().inst_edits.contains("i_mux"));
   EXPECT_EQ(_design.preexisting_clock_edits().inst_edits.at("i_mux").new_master, "MUX2_X2");
 }
@@ -827,13 +827,13 @@ TEST_F(ClockSourceNormalizationFixtureInterface, RoutedMuxInputsAndOutputPinTheM
     auto* net = _idb_design.get_net_list()->find_net(name);
     ASSERT_NE(net, nullptr);
     ASSERT_NE(net->get_wire_list()->add_wire(), nullptr);
-    EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+    EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
     EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
     EXPECT_EQ(mux->get_cell_master(), "MUX2_X1");
     EXPECT_EQ(mux->get_location(), (icts::Point<int>{500, 1800}));
     net->clear_wire_list();
   }
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.contains("i_mux"));
 }
 
@@ -843,7 +843,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, WorstConditionalPadArcVetoesAnO
   auto* clock = readTraceClock();
   ASSERT_NE(clock, nullptr);
   _config.set_sdc_max_transition_ns(0.1);
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
 }
 
@@ -852,7 +852,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, CenteredMultiStageMuxKeepsOrigi
   buildDistribution({900, 650});
   auto* clock = readTraceClock();
   ASSERT_NE(clock, nullptr);
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
 }
 
@@ -862,7 +862,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, SingleStageMuxKeepsOriginalMast
   auto* clock = readTraceClock();
   ASSERT_NE(clock, nullptr);
   _config.set_max_fanout(16);
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
 }
 
@@ -872,13 +872,13 @@ TEST_F(ClockSourceNormalizationFixtureInterface, FixedAndDontTouchMuxesKeepOrigi
   _mux->set_status(idb::IdbPlacementStatus::kFixed);
   auto* clock = readTraceClock();
   ASSERT_NE(clock, nullptr);
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
   auto* inst = _design.findInst("i_mux");
   ASSERT_NE(inst, nullptr);
   inst->set_placement_status(icts::PlacementStatus::kPlaced);
   inst->set_dont_touch(true);
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
 }
 
@@ -891,7 +891,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, AbsorbsSerialBuffersAndRetainsD
   addInputBuffer(*clock, "second", "next_internal", "mux_out", "CTS_REPEATER");
   auto* survivor = _design.findNet("mux_out");
   const auto loads = survivor->get_loads();
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_EQ(_design.findNet("mux_out"), survivor);
   EXPECT_EQ(survivor->get_loads(), loads);
   EXPECT_EQ(icts::Design::getPinFullName(survivor->get_driver()), "i_mux/Z");
@@ -916,7 +916,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, BufferNormalizerRejectsProtecte
   ASSERT_NE(survivor, nullptr);
   const auto stays = [&](std::string_view reason) -> void {
     SCOPED_TRACE(reason);
-    EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+    EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
     EXPECT_TRUE(_design.preexisting_clock_edits().absorbed_insts.empty());
     EXPECT_TRUE(_design.preexisting_clock_edits().absorbed_preexisting_net_names.empty());
     EXPECT_EQ(_design.findInst("stage"), stage);
@@ -996,7 +996,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, DissolvesInverterPairRewiresRoo
   ASSERT_NE(child, nullptr);
   const auto child_loads = child->get_loads();
 
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_EQ(_design.findInst("inv_first"), nullptr);
   EXPECT_EQ(_design.findInst("inv_second"), nullptr);
   EXPECT_EQ(_design.findNet("inv_tail"), nullptr);
@@ -1042,7 +1042,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, InverterPairWithFixedStageIsPre
   _design.findInst("inv_second")->set_placement_status(icts::PlacementStatus::kFixed);
   ASSERT_TRUE(_design.rebuildClockDAG());
 
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().absorbed_insts.empty());
   EXPECT_NE(_design.findInst("inv_first"), nullptr);
   EXPECT_NE(_design.findInst("inv_second"), nullptr);
@@ -1055,7 +1055,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, ClockProjectionExcludesMuxPinsO
   buildDistribution({500, 1800});
   auto* clock = readTraceClock();
   ASSERT_NE(clock, nullptr);
-  ASSERT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  ASSERT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   ASSERT_TRUE(_design.preexisting_clock_edits().inst_edits.contains("i_mux"));
   for (const auto* name : {"i_mux/A2", "i_mux/S"}) {
     const auto* pin = _design.findPin(name);
@@ -1220,7 +1220,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, PreservesPreexistingClockBuffer
     ASSERT_NE(idb_net->get_wire_list()->add_wire(), nullptr);
   }
 
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_NE(_design.findInst("routed_buf"), nullptr);
   EXPECT_TRUE(_design.preexisting_clock_edits().absorbed_insts.empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().absorbed_preexisting_net_names.empty());
@@ -1244,7 +1244,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, NormalizesFencedMuxWithinOwnFen
 
   auto* clock = readTraceClock();
   ASSERT_NE(clock, nullptr);
-  ASSERT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  ASSERT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   ASSERT_TRUE(_design.preexisting_clock_edits().inst_edits.contains("i_mux"));
 
   auto* mux = _design.findInst("i_mux");
@@ -1317,7 +1317,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, PreservesPreexistingClockBuffer
   ASSERT_TRUE(_wrapper.hasPreexistingNetRouting("mux_out"));
   EXPECT_FALSE(_wrapper.hasPreexistingNetRouting("unrouted_mid"));
 
-  EXPECT_TRUE(icts::NormalizeClockSources(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
   EXPECT_NE(_design.findInst("routed_buf"), nullptr);
   EXPECT_TRUE(_design.preexisting_clock_edits().absorbed_insts.empty());
   EXPECT_TRUE(_design.preexisting_clock_edits().rewired_preexisting_net_names.empty());

@@ -38,18 +38,18 @@
 #include <utility>
 #include <vector>
 
-#include "FastSTA.hh"
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockState.hh"
-#include "FastSTACondition.hh"
+#include "FastSTAClockTiming.hh"
 #include "FastSTAConstraints.hh"
 #include "FastSTADmpCeff.hh"
 #include "FastSTAEvents.hh"
-#include "FastSTALibertyModel.hh"
 #include "FastSTALogicAnalysis.hh"
 #include "FastSTATimingLookup.hh"
+#include "FastSTATypes.hh"
 #include "Logger.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "liberty_model/FastSTACondition.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts::fast_sta {
 

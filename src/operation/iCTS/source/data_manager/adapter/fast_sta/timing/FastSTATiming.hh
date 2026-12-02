@@ -30,7 +30,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "FastSTA.hh"
+#include "FastSTATypes.hh"
 
 namespace icts {
 

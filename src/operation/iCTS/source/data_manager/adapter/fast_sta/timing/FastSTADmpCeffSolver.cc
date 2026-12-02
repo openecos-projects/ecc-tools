@@ -31,9 +31,9 @@
 #include <utility>
 #include <vector>
 
-#include "FastSTALibertyModel.hh"
-#include "clock_net_parasitic/FastSTAClockNetParasitic.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "FastSTAClockNetParasitic.hh"
+#include "FastSTAClockTiming.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 
 namespace icts::fast_sta_dmp {

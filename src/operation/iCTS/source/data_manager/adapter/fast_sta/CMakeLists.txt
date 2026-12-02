@@ -1,238 +1,37 @@
-set(ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_STATE ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}/clock_state)
-set(ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_TREE ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}/clock_tree)
-set(ICTS_DATA_MANAGER_ADAPTER_FAST_STA_LIBERTY ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}/liberty)
-set(ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}/clock_net_parasitic)
-set(ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}/timing)
-set(ICTS_DATA_MANAGER_ADAPTER_FAST_STA_POWER ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}/power)
-
-set(
-  ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_STATE}
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_TREE}
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_LIBERTY}
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_POWER}
-)
-
-add_library(
-  icts_source_data_manager_adapter_fast_sta_liberty
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_LIBERTY}/FastSTALiberty.cc
-)
-
-add_library(
-  icts_source_data_manager_adapter_fast_sta_liberty_model
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_LIBERTY}/FastSTACondition.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_LIBERTY}/FastSTALibertyModel.cc
-)
-
-target_link_libraries(
-  icts_source_data_manager_adapter_fast_sta_liberty
-  PRIVATE
-  icts_source_data_manager_adapter_fast_sta_liberty_model
-  icts_source_data_manager_io
-  icts_source_toolkit_logger
-  liberty
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta_liberty
-  PUBLIC
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_LIBERTY}
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-  ${ICTS_DATA_MANAGER}
-  ${HOME_DATABASE}/manager/parser
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta_liberty_model
-  PUBLIC
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_LIBERTY}
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-)
-
-add_library(
-  icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}/FastSTAParasitics.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}/FastSTAClockWire.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}/FastSTAClockWireAccess.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}/FastSTAClockWireLayers.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}/FastSTAClockWireCap.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}/FastSTAClockWirePhysical.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_NET_PARASITIC}/FastSTAClockWireCanonical.cc
-)
-
-target_link_libraries(
-  icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-  PRIVATE
-  icts_source_data_manager_config
-  icts_source_data_manager_design
-  icts_source_data_manager_io
-  icts_source_data_manager_wire
-  icts_source_toolkit_logger
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-  ${ICTS_DATA_MANAGER}
-)
-
-add_library(
-  icts_source_data_manager_adapter_fast_sta_clock_tree
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_TREE}/FastSTAClockTree.cc
-)
-
-target_link_libraries(
-  icts_source_data_manager_adapter_fast_sta_clock_tree
-  PRIVATE
-  icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-  icts_source_data_manager_design
-  icts_source_data_manager_wire
-  icts_source_toolkit_logger
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta_clock_tree
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-  ${ICTS_DATA_MANAGER}
-)
-
-add_library(
-  icts_source_data_manager_adapter_fast_sta_timing
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTAConstraints.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTAEvents.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTAElectrical.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTADmpCeff.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTADriverResponseMemo.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTADmpCeffEquations.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTADmpCeffShared.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTADmpCeffSolver.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTATiming.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTAClockPropagation.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTALogicPropagation.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_TIMING}/FastSTALogicAnalysis.cc
-)
-
-target_link_libraries(
-  icts_source_data_manager_adapter_fast_sta_timing
-  PRIVATE
-  icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-  icts_source_data_manager_adapter_fast_sta_liberty_model
-  icts_source_data_manager_adapter_sdc
-  icts_source_data_manager_io
-  icts_source_data_manager_wire
-  icts_source_toolkit_logger
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta_timing
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-)
-
-add_library(
-  icts_source_data_manager_adapter_fast_sta_power
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_POWER}/FastSTAPower.cc
-)
-
-target_link_libraries(
-  icts_source_data_manager_adapter_fast_sta_power
-  PRIVATE
-  icts_source_data_manager_adapter_fast_sta_liberty_model
-  icts_source_data_manager_adapter_fast_sta_timing
-  icts_source_data_manager_io
-  icts_source_toolkit_logger
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta_power
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-  ${ICTS_DATA_MANAGER}
-)
-
-add_library(
-  icts_source_data_manager_adapter_fast_sta_clock_state
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_STATE}/FastSTABuilder.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_STATE}/FastSTAGraphImport.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_STATE}/FastSTAClockOverlay.cc
-)
-
-target_link_libraries(
-  icts_source_data_manager_adapter_fast_sta_clock_state
-  PRIVATE
-  icts_source_data_manager_adapter_fast_sta_clock_tree
-  icts_source_data_manager_adapter_fast_sta_liberty
-  icts_source_data_manager_config
-  icts_source_data_manager_design
-  icts_source_data_manager_io
-  icts_source_data_manager_wire
-  icts_source_toolkit_logger
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta_clock_state
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-  ${ICTS_DATA_MANAGER}
-)
-
-add_library(icts_source_data_manager_adapter_fast_sta
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}/FastSTA.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_STATE}/FastSTAContextStore.cc
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_CLOCK_STATE}/FastSTAContextQueries.cc)
-
-foreach(context_target
-    icts_source_data_manager_adapter_fast_sta_clock_state
-    icts_source_data_manager_adapter_fast_sta_clock_tree
-    icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-    icts_source_data_manager_adapter_fast_sta_timing
-    icts_source_data_manager_adapter_fast_sta_power)
-  target_link_libraries(${context_target} PRIVATE icts_source_data_manager_constraints)
-endforeach()
-
-target_link_libraries(
-  icts_source_data_manager_adapter_fast_sta
-  PRIVATE
-  icts_source_data_manager_adapter_fast_sta_clock_state
-  icts_source_data_manager_adapter_fast_sta_power
-  icts_source_data_manager_adapter_fast_sta_timing
-  icts_source_data_manager_design
-  icts_source_toolkit_logger
-)
-
-target_include_directories(
-  icts_source_data_manager_adapter_fast_sta
-  PUBLIC
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA}
-  PRIVATE
-  ${ICTS_DATA_MANAGER_ADAPTER_FAST_STA_INTERNAL_INCLUDE_DIRS}
-  ${ICTS_DATA_MANAGER}
-)
-
 if(DEBUG_ICTS_SOURCE_DATA_MANAGER_ADAPTER_FAST_STA)
-  foreach(
-    target_name
-    icts_source_data_manager_adapter_fast_sta
-    icts_source_data_manager_adapter_fast_sta_clock_net_parasitic
-    icts_source_data_manager_adapter_fast_sta_clock_state
-    icts_source_data_manager_adapter_fast_sta_clock_tree
-    icts_source_data_manager_adapter_fast_sta_liberty
-    icts_source_data_manager_adapter_fast_sta_liberty_model
-    icts_source_data_manager_adapter_fast_sta_power
-    icts_source_data_manager_adapter_fast_sta_timing
-  )
-    if(MSVC)
-      target_compile_options(${target_name} PRIVATE /Zi /Od /Ob0)
-      target_link_options(${target_name} PRIVATE /DEBUG)
-    else()
-      target_compile_options(${target_name} PRIVATE -g3 -O0 -fno-inline -fno-omit-frame-pointer)
-    endif()
-  endforeach()
+  if(MSVC)
+    add_compile_options(/Zi /Od /Ob0)
+    add_link_options(/DEBUG)
+  else()
+    add_compile_options(-g3 -O0 -fno-inline -fno-omit-frame-pointer)
+  endif()
 endif()
+
+add_subdirectory(liberty_model)
+add_subdirectory(state)
+add_subdirectory(liberty)
+add_subdirectory(parasitics)
+add_subdirectory(clock_tree)
+add_subdirectory(timing)
+add_subdirectory(power)
+add_subdirectory(builder)
+add_subdirectory(session)
+
+add_library(icts_source_data_manager_adapter_fast_sta STATIC FastSTA.cc)
+
+target_include_directories(icts_source_data_manager_adapter_fast_sta PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+target_link_libraries(
+  icts_source_data_manager_adapter_fast_sta
+  PUBLIC
+  icts_source_data_manager_adapter_fast_sta_state
+  PRIVATE
+  icts_source_data_manager_adapter_fast_sta_session
+  icts_source_data_manager_adapter_fast_sta_builder
+  icts_source_data_manager_adapter_fast_sta_power
+  icts_source_data_manager_adapter_fast_sta_timing
+  icts_source_data_manager_adapter_fast_sta_parasitics
+  icts_source_data_manager_design
+  icts_source_data_manager_io
+  icts_source_toolkit_logger
+)

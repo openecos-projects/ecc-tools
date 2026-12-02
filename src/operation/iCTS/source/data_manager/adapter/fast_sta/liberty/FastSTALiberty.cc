@@ -32,7 +32,7 @@
 #include <utility>
 #include <vector>
 
-#include "FastSTA.hh"
+#include "FastSTATypes.hh"
 #include "Type.hh"
 #include "io/Wrapper.hh"
 #include "liberty/Lib.hh"

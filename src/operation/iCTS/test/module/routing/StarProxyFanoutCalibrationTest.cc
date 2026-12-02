@@ -51,7 +51,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "routing/router/Router.hh"
+#include "routing/Router.hh"
 
 namespace icts {
 namespace {

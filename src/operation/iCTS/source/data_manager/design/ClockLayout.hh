@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-#include "spatial/Point.hh"
+#include "geometry/Point.hh"
 
 namespace icts {
 

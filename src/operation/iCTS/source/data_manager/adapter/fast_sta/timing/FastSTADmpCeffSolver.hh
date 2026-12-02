@@ -30,8 +30,8 @@
 #include <tuple>
 #include <utility>
 
-#include "FastSTA.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "FastSTAClockTiming.hh"
+#include "FastSTATypes.hh"
 
 namespace icts {
 struct FastStaLibertyTable;

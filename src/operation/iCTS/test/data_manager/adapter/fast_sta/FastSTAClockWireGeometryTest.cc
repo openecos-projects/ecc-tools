@@ -27,9 +27,9 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockWire.hh"
-#include "clock_state/FastSTAClockState.hh"
 #include "gtest/gtest.h"
 #include "io/Wrapper.hh"
+#include "state/FastSTAClockState.hh"
 
 namespace icts {
 namespace {

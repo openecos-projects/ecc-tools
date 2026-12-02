@@ -7,8 +7,9 @@ add_library(
 target_link_libraries(
   icts_test_data_manager_design_fixture_generated_pins
   PUBLIC
-  icts_source_data_manager_spatial
   icts_test_base
+  PRIVATE
+  icts_source_data_manager_design
 )
 
 add_subdirectory(pin_factory)

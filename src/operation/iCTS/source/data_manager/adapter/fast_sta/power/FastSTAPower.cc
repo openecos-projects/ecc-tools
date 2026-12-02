@@ -32,15 +32,15 @@
 #include <utility>
 #include <vector>
 
-#include "FastSTA.hh"
 #include "FastSTAClockState.hh"
-#include "FastSTACondition.hh"
-#include "FastSTALibertyModel.hh"
+#include "FastSTAClockTiming.hh"
+#include "FastSTADirtyRegion.hh"
+#include "FastSTATypes.hh"
 #include "Logger.hh"
 #include "io/Wrapper.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "liberty_model/FastSTACondition.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 #include "timing/FastSTAConstraints.hh"
-#include "timing/FastSTADirtyRegion.hh"
 
 namespace icts {
 namespace {

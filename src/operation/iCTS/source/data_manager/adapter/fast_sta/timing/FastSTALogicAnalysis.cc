@@ -44,6 +44,7 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockState.hh"
+#include "FastSTAClockTiming.hh"
 #include "FastSTAConstraints.hh"
 #include "FastSTADirtyRegion.hh"
 #include "FastSTAEvents.hh"
@@ -51,7 +52,6 @@
 #include "FastSTATiming.hh"
 #include "FastSTATimingLookup.hh"
 #include "TimingConstraints.hh"
-#include "timing/FastSTAClockTiming.hh"
 #include "timing/FastSTAElectrical.hh"
 
 namespace icts {

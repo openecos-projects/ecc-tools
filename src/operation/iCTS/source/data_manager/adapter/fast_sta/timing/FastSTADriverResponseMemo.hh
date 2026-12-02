@@ -24,10 +24,10 @@
 #include <string>
 #include <unordered_map>
 
-#include "FastSTA.hh"
-#include "clock_net_parasitic/FastSTAClockNetParasitic.hh"
-#include "liberty/FastSTALibertyModel.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "FastSTAClockNetParasitic.hh"
+#include "FastSTAClockTiming.hh"
+#include "FastSTATypes.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 namespace icts {
 class FastStaDriverResponseMemo
 {

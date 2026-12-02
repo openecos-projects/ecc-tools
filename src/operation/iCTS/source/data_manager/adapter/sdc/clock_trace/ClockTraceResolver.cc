@@ -38,8 +38,8 @@
 #include "IdbDesign.h"
 #include "IdbNet.h"
 #include "Logger.hh"
+#include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
-#include "clock_trace/SDCClockTraceAlgorithm.hh"
 
 namespace icts {
 namespace {

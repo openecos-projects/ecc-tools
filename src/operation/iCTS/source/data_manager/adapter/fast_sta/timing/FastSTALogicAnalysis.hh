@@ -34,10 +34,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "FastSTA.hh"
+#include "FastSTAClockState.hh"
 #include "FastSTAClockTiming.hh"
 #include "FastSTADriverResponseMemo.hh"
-#include "clock_state/FastSTAClockState.hh"
+#include "FastSTATypes.hh"
 
 namespace icts {
 struct FastStaDirtyRegion;

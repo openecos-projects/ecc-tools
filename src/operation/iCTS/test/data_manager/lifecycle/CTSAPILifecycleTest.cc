@@ -64,6 +64,7 @@
 #include "QOR.hh"
 #include "data_manager/DataManager.hh"
 #include "data_manager/io/Wrapper.hh"
+#include "design/CellPlacement.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
@@ -77,14 +78,13 @@
 #include "idm.h"
 #include "instantiation/Instantiation.hh"
 #include "module/synthesis/Synthesis.hh"
-#include "module/synthesis/realization/ClockTreeRealization.hh"
+#include "module/synthesis/realization/ClockNetlistOps.hh"
 #include "output/Output.hh"
-#include "routing/helper/ClockRouteObstacles.hh"
-#include "routing/router/ClockCellPlacement.hh"
-#include "routing/router/Router.hh"
-#include "spatial/CellPlacement.hh"
+#include "routing/Router.hh"
+#include "routing/legalization/ClockCellPlacement.hh"
+#include "routing/route_geometry/ClockRouteObstacles.hh"
 #include "summary/StageSummary.hh"
-#include "synthesis/topology/layout/ClockLayoutBuilder.hh"
+#include "synthesis/realization/ClockLayoutProjection.hh"
 
 namespace icts {
 struct DataManagerTestAccess
@@ -1483,7 +1483,7 @@ TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitF
   ASSERT_EQ(input_clock->get_loads().size(), 14U);
   const auto input_inst_count = input_design.get_insts().size();
   const auto input_net_count = input_design.get_nets().size();
-  const auto input_frontier = icts::ClockTreeRealization::deriveSynthesisFrontier(*input_clock, 0U);
+  const auto input_frontier = icts::ClockNetlistOps::deriveSynthesisFrontier(*input_clock, 0U);
   ASSERT_TRUE(input_frontier.hasTracedTopology());
   ASSERT_EQ(input_frontier.top_level_traced_inputs, std::vector<icts::Pin*>({input_pin}));
   ASSERT_EQ(input_frontier.uncovered_terminal_loads, std::vector<icts::Pin*>({boundary_pin}));
@@ -1660,7 +1660,7 @@ TEST(CTSAPILifecycleTest, PreservedTracedGeometrySupportsOptimizationAndCannotHi
   std::size_t missing_count = 0U;
   for (const auto& clock : incomplete.get_clocks())
     missing_count += clock.nets.size();
-  const auto rejected = icts::ClockLayoutBuilder::appendPreservedInputNets(incomplete, design, *input, CTSDM.getWrapper());
+  const auto rejected = icts::ClockLayoutProjection::appendPreservedInputNets(incomplete, design, *input, CTSDM.getWrapper());
   EXPECT_FALSE(rejected.ok());
   EXPECT_TRUE(rejected.failure_reason.starts_with("clock_layout_generated_net_missing:"));
   std::size_t after_count = 0U;

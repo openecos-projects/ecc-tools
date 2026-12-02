@@ -29,17 +29,17 @@
 #include <utility>
 #include <vector>
 
-#include "FastSTA.hh"
+#include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockState.hh"
 #include "FastSTAParasitics.hh"
+#include "FastSTATypes.hh"
 #include "Logger.hh"
-#include "clock_net_parasitic/FastSTAClockNetParasitic.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "spatial/Point.hh"
+#include "geometry/Point.hh"
 
 namespace icts {
 namespace {

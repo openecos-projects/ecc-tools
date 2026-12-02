@@ -41,10 +41,11 @@
 #include "data_manager/design/Net.hh"
 #include "data_manager/design/Pin.hh"
 #include "data_manager/io/Wrapper.hh"
-#include "data_manager/spatial/Point.hh"
+#include "geometry/Point.hh"
 #include "gtest/gtest.h"
 #include "module/evaluation/metrics/QOREvaluation.hh"
-#include "module/synthesis/realization/ClockTreeRealization.hh"
+#include "module/synthesis/conditioning/SinkClassifier.hh"
+#include "module/synthesis/realization/ClockNetlistOps.hh"
 #include "summary/StageSummary.hh"
 
 namespace icts_test {
@@ -233,7 +234,7 @@ TEST(ClockDAGTest, NestedBranchedTracedTopologyUsesOnlyDeterministicTopLevelAndU
   clock_pins.clock->add_load(uncovered_sink);
   clock_pins.clock->add_load(nested_sink_a);
 
-  const auto frontier = icts::ClockTreeRealization::deriveSynthesisFrontier(*clock_pins.clock, 0U);
+  const auto frontier = icts::ClockNetlistOps::deriveSynthesisFrontier(*clock_pins.clock, 0U);
   ASSERT_TRUE(frontier.hasTracedTopology());
   ASSERT_EQ(frontier.top_level_traced_inputs, std::vector<icts::Pin*>({top_buffer.input}));
   ASSERT_EQ(frontier.uncovered_terminal_loads, std::vector<icts::Pin*>({uncovered_sink}));
@@ -244,10 +245,10 @@ TEST(ClockDAGTest, NestedBranchedTracedTopologyUsesOnlyDeterministicTopLevelAndU
   EXPECT_EQ(std::ranges::find(frontier.pins, nested_buffer_a.input), frontier.pins.end());
   EXPECT_EQ(std::ranges::find(frontier.pins, nested_buffer_b.input), frontier.pins.end());
 
-  const auto frontier_partition = icts::ClockTreeRealization::partitionClockSinks(frontier.pins);
+  const auto frontier_partition = icts::SinkClassifier::partitionClockSinks(frontier.pins);
   EXPECT_TRUE(frontier_partition.macro_sinks.empty());
   EXPECT_EQ(frontier_partition.regular_sinks, frontier.pins);
-  icts::ClockTreeRealization::restoreSynthesizedSubtreesToParentNets(*clock_pins.clock);
+  icts::ClockNetlistOps::restoreLoadsToParentNets(*clock_pins.clock);
   EXPECT_EQ(clock_pins.source_net->get_loads(), (std::vector<icts::Pin*>{top_buffer.input, uncovered_sink}));
   EXPECT_EQ(branched_net->get_loads().size(), 3U);
   EXPECT_EQ(leaf_net_a->get_loads(), std::vector<icts::Pin*>({nested_sink_a}));

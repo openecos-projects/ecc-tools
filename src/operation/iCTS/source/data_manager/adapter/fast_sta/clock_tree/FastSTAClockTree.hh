@@ -23,7 +23,7 @@
 
 #pragma once
 
-#include "clock_state/FastSTAClockState.hh"
+#include "FastSTAClockState.hh"
 
 namespace icts {
 

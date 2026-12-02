@@ -25,7 +25,7 @@
 
 #include <queue>
 
-#include "FastSTA.hh"
+#include "FastSTATypes.hh"
 
 namespace icts {
 struct FastStaContext;

@@ -37,18 +37,18 @@
 #include <vector>
 
 #include "FastSTABuilder.hh"
+#include "FastSTAClockOverlay.hh"
 #include "FastSTAClockState.hh"
+#include "FastSTAContextQueries.hh"
+#include "FastSTAContextStore.hh"
 #include "FastSTADirtyRegion.hh"
 #include "FastSTADriverResponseMemo.hh"
 #include "FastSTAParasitics.hh"
 #include "FastSTAPower.hh"
 #include "FastSTATiming.hh"
 #include "Logger.hh"
-#include "Point.hh"
-#include "clock_state/FastSTAContextStore.hh"
 #include "constraints/TimingConstraints.hh"
 #include "design/Clock.hh"
-#include "design/ClockLayout.hh"
 #include "design/Design.hh"
 #include "io/Wrapper.hh"
 #include "timing/FastSTAConstraints.hh"
@@ -240,7 +240,7 @@ auto warnCombinationalLoopIfPresent(const FastStaContext& context) -> void
 
 }  // namespace
 
-FastSTA::FastSTA() : _contexts(std::make_unique<ContextStore>())
+FastSTA::FastSTA() : _contexts(std::make_unique<FastStaContextStore>())
 {
   _contexts->driver_response_memo = std::make_shared<FastStaDriverResponseMemo>();
 }
@@ -277,7 +277,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
     -> FastStaClockProposalBatch
 {
   const auto fail_batch = [](std::string reason) -> FastStaClockProposalBatch {
-    return FastStaClockProposalBatch{.shared_context_id = std::nullopt, .per_clock_context_ids = {}, .failure_reason = std::move(reason)};
+    return FastStaClockProposalBatch{.shared_context_id = std::nullopt, .clock_context_ids = {}, .failure_reason = std::move(reason)};
   };
   const auto* environment = requireEnvironment(_environment);
   if (environment == nullptr) {
@@ -338,7 +338,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
     const auto context_id = _contexts->contexts.size();
     _contexts->contexts.push_back(std::move(context));
     _contexts->context_valid.push_back(true);
-    return {.shared_context_id = context_id, .per_clock_context_ids = {}, .failure_reason = {}};
+    return {.shared_context_id = context_id, .clock_context_ids = {}, .failure_reason = {}};
   }
 
   FastStaContext base = std::move(*build.context);
@@ -371,7 +371,7 @@ auto FastSTA::buildClockProposalBatch(std::span<const FastStaContextId> source_c
     _contexts->context_valid.push_back(true);
     context_ids.push_back(context_id);
   }
-  return {.shared_context_id = std::nullopt, .per_clock_context_ids = std::move(context_ids), .failure_reason = {}};
+  return {.shared_context_id = std::nullopt, .clock_context_ids = std::move(context_ids), .failure_reason = {}};
 }
 
 auto FastSTA::selectClockScope(FastStaContextId context_id, std::size_t scope_index) -> bool
@@ -483,7 +483,7 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
     // Source normalization changes resident logic arc and signal RC ownership.
     // Journal the complete state once, then keep the usual incremental path for
     // subsequent edits on the normalized clock topology.
-    ContextStore::TimingEditSnapshot original(*context);
+    FastStaContextStore::TimingEditState original(*context);
     auto failure = FastStaBuilder::spliceClockContext(*context, std::move(*build.context), *input.constraints, source_edits);
     if (!failure && (!FastStaTiming::update(*context) || (input.require_power && !FastStaPower::update(*context)))) {
       failure = "clock_source_normalization_analysis_failed:" + context->timing_summary.fallback_reason;
@@ -520,8 +520,8 @@ auto FastSTA::synchronizeClockContext(FastStaContextId pending_id, const FastSta
   // actual changed launch waveforms and current dependency closure are known.
   // The empty roster still captures complete relation/summary rollback state.
   const std::vector<FastStaNodeId> deferred_logic;
-  ContextStore::TimingEditSnapshot original(*context, &before_region, &deferred_logic);
-  original.topology = std::make_unique<ContextStore::ClockTopologySnapshot>(*context, nodes);
+  FastStaContextStore::TimingEditState original(*context, &before_region, &deferred_logic);
+  original.topology = std::make_unique<FastStaContextStore::ClockTopologyState>(*context, nodes);
   // A topology update publishes complete clock power. Preserve all untouched
   // power scalars as well when the preceding context had not requested power.
   std::erase_if(original.additional_node_power, [&](const auto& entry) -> bool { return entry.first >= context->input_node_count; });
@@ -629,7 +629,7 @@ auto FastSTA::beginContextTransaction(FastStaContextId context_id) -> FastStaBui
   const auto pending_id = _contexts->contexts.size();
   _contexts->contexts.push_back(nullptr);
   _contexts->context_valid.push_back(true);
-  _contexts->transactions.emplace(pending_id, ContextStore::ContextTransaction{.committed_id = context_id, .pending_id = pending_id, .edits = {}});
+  _contexts->transactions.emplace(pending_id, FastStaContextStore::ContextTransaction{.committed_id = context_id, .pending_id = pending_id, .edits = {}});
   _contexts->pending_by_committed.emplace(context_id, pending_id);
   return {.context_id = pending_id, .failure_reason = {}};
 }
@@ -645,7 +645,7 @@ auto FastSTA::commitContextTransactions(std::span<const FastStaContextId> pendin
   seen.reserve(pending_ids.size());
   struct RollbackEntry
   {
-    ContextStore::ContextTransaction* transaction;
+    FastStaContextStore::ContextTransaction* transaction;
     FastStaContext* context;
     bool previously_active;
   };
@@ -709,26 +709,7 @@ auto FastSTA::discardContextTransaction(FastStaContextId pending_id) -> bool
 
 auto FastSTA::collectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_index) -> FastStaClockRouteGeometry
 {
-  FastStaClockRouteGeometry geometry{.design_dbu_per_um = layout.get_design_dbu_per_um(), .clock_nets = {}};
-  const auto* clock = layout.findClock(clock_index);
-  if (clock == nullptr) {
-    return geometry;
-  }
-  geometry.clock_nets.reserve(clock->nets.size());
-  for (const auto& net : clock->nets) {
-    FastStaClockNetRouteGeometry route{.net_name = net.net_name, .routed_segments = {}};
-    route.routed_segments.reserve(net.routed_segments.size());
-    for (const auto& segment : net.routed_segments) {
-      if (segment.routed && !segment.degraded) {
-        route.routed_segments.push_back(
-            FastStaRcSegment{.begin = {segment.begin.get_x(), segment.begin.get_y()}, .end = {segment.end.get_x(), segment.end.get_y()}});
-      }
-    }
-    if (!route.routed_segments.empty()) {
-      geometry.clock_nets.push_back(std::move(route));
-    }
-  }
-  return geometry;
+  return fast_sta::CollectClockRouteGeometry(layout, clock_index);
 }
 
 auto FastSTA::eraseContext(FastStaContextId context_id) -> bool
@@ -760,6 +741,49 @@ auto FastSTA::reset() -> void
   _contexts->driver_response_memo = std::make_shared<FastStaDriverResponseMemo>();
   _contexts->transactions.clear();
   _contexts->pending_by_committed.clear();
+}
+
+auto FastSTA::queryClockElectricalScope(FastStaContextId context_id) const -> std::optional<FastStaClockElectricalScope>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::QueryClockElectricalScope(*context) : std::nullopt;
+}
+
+auto FastSTA::collectClockGraph(FastStaContextId context_id) const -> std::optional<FastStaClockGraph>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::CollectClockGraph(*context) : std::nullopt;
+}
+
+auto FastSTA::resolveClockArcCell(FastStaContextId context_id, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
+                                  const std::string& output_port, FastStaLibertyCell& out) const -> bool
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr && fast_sta::ResolveClockArcCell(*context, inst_name, cell_master, input_port, output_port, out);
+}
+
+auto FastSTA::queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::QueryCapStatus(*context, net_id) : std::nullopt;
+}
+
+auto FastSTA::queryFanoutStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaFanoutStatus>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::QueryFanoutStatus(*context, net_id) : std::nullopt;
+}
+
+auto FastSTA::querySlewStatus(FastStaContextId context_id, FastStaNodeId node_id) const -> std::optional<FastStaSlewStatus>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::QuerySlewStatus(*context, node_id) : std::nullopt;
+}
+
+auto FastSTA::collectParasiticNetFacts(FastStaContextId context_id) const -> std::vector<FastStaParasiticNetFact>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::CollectParasiticNetFacts(*context) : std::vector<FastStaParasiticNetFact>{};
 }
 
 auto FastSTA::queryContext(FastStaContextId context_id) const -> const FastStaContext*

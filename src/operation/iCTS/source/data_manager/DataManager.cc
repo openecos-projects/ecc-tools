@@ -852,7 +852,7 @@ auto DataManager::buildClockProposalBatch(const Design& design, const ClockLayou
                                           bool require_power) -> FastStaClockProposalBatch
 {
   const auto fail_batch = [](std::string reason) -> FastStaClockProposalBatch {
-    return FastStaClockProposalBatch{.shared_context_id = std::nullopt, .per_clock_context_ids = {}, .failure_reason = std::move(reason)};
+    return FastStaClockProposalBatch{.shared_context_id = std::nullopt, .clock_context_ids = {}, .failure_reason = std::move(reason)};
   };
   const auto& clocks = design.get_clocks();
   if ((_state != CTSRunState::kInputReady && _state != CTSRunState::kSynthesisCommitted) || clocks.empty()) {

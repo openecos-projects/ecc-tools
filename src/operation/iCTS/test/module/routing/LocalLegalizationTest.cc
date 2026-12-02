@@ -25,11 +25,11 @@
 #include <string>
 #include <vector>
 
-#include "data_manager/spatial/Point.hh"
-#include "data_manager/spatial/Rect.hh"
-#include "data_manager/spatial/Region.hh"
+#include "geometry/Point.hh"
+#include "geometry/Rect.hh"
+#include "geometry/Region.hh"
 #include "gtest/gtest.h"
-#include "module/routing/local_legalization/LocalLegalization.hh"
+#include "routing/legalization/LocalLegalization.hh"
 
 namespace icts_test {
 namespace {

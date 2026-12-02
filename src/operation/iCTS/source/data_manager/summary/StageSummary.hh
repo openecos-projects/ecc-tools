@@ -39,7 +39,7 @@ enum class SynthesisOutcome
   kNoOp
 };
 
-struct SynthesisTraceStatusRecord
+struct ClockSynthStatus
 {
   std::string clock_name;
   std::string clock_net_name;
@@ -70,7 +70,7 @@ struct SynthesisTraceSummary
   std::size_t inserted_net_count = 0U;
   std::size_t topology_inserted_buffer_count = 0U;
   std::size_t topology_inserted_net_count = 0U;
-  std::vector<SynthesisTraceStatusRecord> domain_status;
+  std::vector<ClockSynthStatus> domain_status;
 };
 
 struct ClockTimingSummary

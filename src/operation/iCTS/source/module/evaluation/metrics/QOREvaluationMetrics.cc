@@ -40,7 +40,7 @@
 #include "design/Pin.hh"
 #include "evaluation/metrics/ClockQORMetricCollector.hh"
 #include "io/Wrapper.hh"
-#include "router/Router.hh"
+#include "routing/Router.hh"
 #include "summary/StageSummary.hh"
 
 namespace icts::qor_evaluation {

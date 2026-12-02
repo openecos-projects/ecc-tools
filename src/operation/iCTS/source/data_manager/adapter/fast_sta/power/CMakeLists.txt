@@ -1,0 +1,13 @@
+add_library(icts_source_data_manager_adapter_fast_sta_power STATIC FastSTAPower.cc)
+
+target_include_directories(icts_source_data_manager_adapter_fast_sta_power PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+target_link_libraries(
+  icts_source_data_manager_adapter_fast_sta_power
+  PRIVATE
+  icts_source_data_manager_adapter_fast_sta_liberty_model
+  icts_source_data_manager_adapter_fast_sta_state
+  icts_source_data_manager_adapter_fast_sta_timing
+  icts_source_data_manager_io
+  icts_source_toolkit_logger
+)

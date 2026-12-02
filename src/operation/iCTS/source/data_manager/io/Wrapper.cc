@@ -43,8 +43,8 @@
 #include "def_service.h"
 #include "design/Clock.hh"
 #include "design/Design.hh"
+#include "geometry/Point.hh"
 #include "lef_service.h"
-#include "spatial/Point.hh"
 
 namespace icts {
 namespace {

@@ -42,10 +42,10 @@
 #include "FastSTAClockTiming.hh"
 #include "FastSTAConstraints.hh"
 #include "FastSTADirtyRegion.hh"
-#include "FastSTALibertyModel.hh"
 #include "FastSTALogicAnalysis.hh"
 #include "FastSTAParasitics.hh"
 #include "TimingConstraints.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts {
 

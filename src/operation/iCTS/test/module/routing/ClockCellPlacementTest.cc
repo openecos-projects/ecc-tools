@@ -38,7 +38,7 @@
 #include "data_manager/design/Net.hh"
 #include "data_manager/design/Pin.hh"
 #include "data_manager/io/Wrapper.hh"
-#include "routing/router/ClockCellPlacement.hh"
+#include "routing/legalization/ClockCellPlacement.hh"
 
 namespace icts_test {
 namespace {
@@ -199,9 +199,11 @@ TEST_F(ClockCellPlacementFixtureInterface, MovablePinMetalIsNotAnImmutablePreLeg
     return;
   }
   ASSERT_FALSE(movable->empty());
-  for (const auto& piece : *movable)
-    if (piece.inst_name == "movable")
+  for (const auto& piece : *movable) {
+    if (piece.inst_name == "movable") {
       EXPECT_FALSE(piece.hard_obstacle);
+    }
+  }
   std::unordered_set<std::string> movable_names;
   const auto obstacles = _wrapper.queryPlacedPinRoutingMetal(&movable_names);
   if (!obstacles.has_value()) {

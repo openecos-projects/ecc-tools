@@ -37,12 +37,12 @@
 #include <utility>
 #include <vector>
 
-#include "FastSTACondition.hh"
+#include "FastSTAClockState.hh"
 #include "Logger.hh"
 #include "SDCGeneratedClockResolver.hh"
 #include "TimingConstraints.hh"
-#include "clock_state/FastSTAClockState.hh"
-#include "liberty/FastSTALibertyModel.hh"
+#include "liberty_model/FastSTACondition.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts {
 namespace {

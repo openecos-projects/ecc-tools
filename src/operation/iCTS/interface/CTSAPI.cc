@@ -45,7 +45,7 @@
 #include "feature_icts.h"
 #include "instantiation/Instantiation.hh"
 #include "output/Output.hh"
-#include "routing/router/Router.hh"
+#include "routing/Router.hh"
 #include "summary/StageSummary.hh"
 #include "synthesis/Synthesis.hh"
 

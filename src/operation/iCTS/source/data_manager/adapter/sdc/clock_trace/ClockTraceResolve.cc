@@ -36,7 +36,6 @@
 #include <vector>
 
 #include "ClockTrace.hh"
-#include "FastSTACondition.hh"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbEnum.h"
@@ -44,10 +43,11 @@
 #include "IdbNet.h"
 #include "IdbPins.h"
 #include "IdbTerm.h"
+#include "Lib.hh"
 #include "LibParserCpp.hh"
 #include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
-#include "liberty/Lib.hh"
+#include "liberty_model/FastSTACondition.hh"
 
 namespace icts::clock_trace {
 

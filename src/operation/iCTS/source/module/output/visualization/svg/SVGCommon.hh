@@ -34,8 +34,8 @@
 #include <vector>
 
 #include "Point.hh"
+#include "SVGTree.hh"
 #include "design/Pin.hh"
-#include "spatial/Tree.hh"
 
 namespace icts::visualization::detail {
 

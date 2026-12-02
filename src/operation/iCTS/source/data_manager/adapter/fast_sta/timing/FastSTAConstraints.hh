@@ -26,8 +26,8 @@
 #include <optional>
 #include <string>
 
-#include "FastSTA.hh"
-#include "liberty/FastSTACondition.hh"
+#include "FastSTATypes.hh"
+#include "liberty_model/FastSTACondition.hh"
 
 namespace icts {
 struct SdcObjectRef;

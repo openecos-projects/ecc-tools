@@ -43,14 +43,14 @@
 #include "IdbTerm.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "design/CellPlacement.hh"
 #include "design/Clock.hh"
 #include "design/ClockDAG.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "spatial/CellPlacement.hh"
-#include "spatial/Point.hh"
+#include "geometry/Point.hh"
 
 namespace icts {
 namespace {

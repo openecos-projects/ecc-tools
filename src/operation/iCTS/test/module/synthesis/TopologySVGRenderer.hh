@@ -23,16 +23,17 @@
 
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "Inst.hh"
-#include "Pin.hh"
-#include "Point.hh"
-#include "module/synthesis/topology/Topology.hh"
+#include "design/Inst.hh"
+#include "design/Pin.hh"
+#include "geometry/Point.hh"
+#include "synthesis/model/ClockBuildResult.hh"
 
 namespace icts_test::synthesis {
 
@@ -60,10 +61,10 @@ struct LineSegment
 
 auto HasValidLocation(const icts::Point<int>& location) -> bool;
 auto FindRenderableLocation(const icts::Pin* pin) -> icts::Point<int>;
-auto CollectExtraPoints(const icts::Topology::Build& result) -> std::vector<icts::Point<int>>;
+auto CollectExtraPoints(const icts::ClockBuildResult& result) -> std::vector<icts::Point<int>>;
 auto CollectBufferMasterSummaries(const std::vector<std::unique_ptr<icts::Inst>>& inserted_insts) -> std::vector<BufferMasterSummary>;
 auto BuildBufferRenderStyles(const std::vector<BufferMasterSummary>& summaries) -> std::unordered_map<std::string, BufferRenderStyle>;
-auto CollectSinkLevelSegments(const icts::Topology::Build& result) -> std::vector<LineSegment>;
-auto WriteSynthesisSvg(const std::filesystem::path& path, const std::vector<icts::Pin*>& original_sinks, const icts::Topology::Build& result) -> bool;
+auto CollectSinkLevelSegments(const icts::ClockBuildResult& result) -> std::vector<LineSegment>;
+auto WriteSynthesisSvg(const std::filesystem::path& path, const std::vector<icts::Pin*>& original_sinks, const icts::ClockBuildResult& result) -> bool;
 
 }  // namespace icts_test::synthesis

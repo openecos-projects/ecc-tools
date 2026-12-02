@@ -41,17 +41,17 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockState.hh"
-#include "FastSTACondition.hh"
+#include "FastSTAClockTiming.hh"
 #include "FastSTAConstraints.hh"
 #include "FastSTADirtyRegion.hh"
 #include "FastSTADmpCeff.hh"
 #include "FastSTADriverResponseMemo.hh"
 #include "FastSTAEvents.hh"
-#include "FastSTALibertyModel.hh"
 #include "FastSTATiming.hh"
 #include "FastSTATimingLookup.hh"
 #include "TimingConstraints.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "liberty_model/FastSTACondition.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts {
 namespace fast_sta {

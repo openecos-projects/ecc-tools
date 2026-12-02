@@ -29,8 +29,8 @@
 #include <tuple>
 #include <utility>
 
+#include "FastSTAClockTiming.hh"
 #include "FastSTADmpCeffSolver.hh"
-#include "timing/FastSTAClockTiming.hh"
 
 namespace icts::fast_sta_dmp {
 

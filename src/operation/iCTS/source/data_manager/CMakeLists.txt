@@ -3,7 +3,6 @@ set(ICTS_DATA_MANAGER_CONFIG ${ICTS_DATA_MANAGER}/config)
 set(ICTS_DATA_MANAGER_CONSTRAINTS ${ICTS_DATA_MANAGER}/constraints)
 set(ICTS_DATA_MANAGER_DESIGN ${ICTS_DATA_MANAGER}/design)
 set(ICTS_DATA_MANAGER_IO ${ICTS_DATA_MANAGER}/io)
-set(ICTS_DATA_MANAGER_SPATIAL ${ICTS_DATA_MANAGER}/spatial)
 set(ICTS_DATA_MANAGER_SUMMARY ${ICTS_DATA_MANAGER}/summary)
 set(ICTS_DATA_MANAGER_WIRE ${ICTS_DATA_MANAGER}/wire)
 
@@ -12,17 +11,13 @@ add_subdirectory(${ICTS_DATA_MANAGER_CONFIG})
 add_subdirectory(${ICTS_DATA_MANAGER_CONSTRAINTS})
 add_subdirectory(${ICTS_DATA_MANAGER_DESIGN})
 add_subdirectory(${ICTS_DATA_MANAGER_IO})
-add_subdirectory(${ICTS_DATA_MANAGER_SPATIAL})
 add_subdirectory(${ICTS_DATA_MANAGER_SUMMARY})
 add_subdirectory(${ICTS_DATA_MANAGER_WIRE})
 
-add_library(icts_source_data_manager ${ICTS_DATA_MANAGER}/DataManager.cc)
-
-target_sources(
+add_library(
   icts_source_data_manager
-  PUBLIC
-  ${ICTS_DATA_MANAGER}/DataManager.hh
-  ${ICTS_DATA_MANAGER_SUMMARY}/StageSummary.hh
+  DataManager.cc
+  DataManager.hh
 )
 
 target_include_directories(
@@ -35,7 +30,6 @@ target_include_directories(
   ${ICTS_DATA_MANAGER_CONSTRAINTS}
   ${ICTS_DATA_MANAGER_DESIGN}
   ${ICTS_DATA_MANAGER_IO}
-  ${ICTS_DATA_MANAGER_SPATIAL}
   ${ICTS_DATA_MANAGER_SUMMARY}
   ${ICTS_DATA_MANAGER_WIRE}
 )
@@ -46,9 +40,7 @@ target_link_libraries(
   icts_source_data_manager_adapter
   icts_source_data_manager_config
   icts_source_data_manager_constraints
-  icts_source_data_manager_design
   icts_source_data_manager_io
-  icts_source_data_manager_spatial
   icts_source_data_manager_summary
   PRIVATE
   icts_source_toolkit_logger

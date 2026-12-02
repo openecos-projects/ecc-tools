@@ -1,7 +1,5 @@
 add_library(icts_source_data_manager_constraints INTERFACE)
 
-target_link_libraries(icts_source_data_manager_constraints INTERFACE icts_source_data_manager_spatial)
-
 target_include_directories(icts_source_data_manager_constraints INTERFACE ${ICTS_DATA_MANAGER_CONSTRAINTS} ${ICTS_DATA_MANAGER})
 
 if(DEBUG_ICTS_SOURCE_DATA_MANAGER_CONSTRAINTS)

@@ -18,7 +18,7 @@
  * @file TopologyTest.cc
  * @author Dawn Li (dawnli619215645@gmail.com)
  * @date 2026-04-17
- * @brief Guard-behavior coverage for Topology invalid inputs.
+ * @brief Coverage for invalid clock topology inputs and synthesized object ownership.
  */
 
 #include <algorithm>
@@ -40,10 +40,10 @@
 #include "data_manager/design/Net.hh"
 #include "data_manager/design/Pin.hh"
 #include "data_manager/io/Wrapper.hh"
-#include "data_manager/spatial/Point.hh"
+#include "geometry/Point.hh"
 #include "gtest/gtest.h"
-#include "module/synthesis/realization/ClockTreeRealization.hh"
-#include "module/synthesis/topology/Topology.hh"
+#include "synthesis/model/ClockBuildResult.hh"
+#include "synthesis/realization/ClockNetlistOps.hh"
 
 namespace icts_test {
 namespace {
@@ -192,10 +192,7 @@ TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
 {
   const ScopedConfigReset scoped_config_reset;
   icts::Clock clock("clk", "clk_net");
-  std::vector<std::unique_ptr<icts::Inst>> inserted_insts;
-  std::vector<std::unique_ptr<icts::Pin>> inserted_pins;
-  std::vector<std::unique_ptr<icts::Net>> inserted_nets;
-  std::vector<icts::ClockPropagationArc> propagation_arcs;
+  icts::ClockBuildOutput output;
 
   auto inst = std::make_unique<icts::Inst>("cts_buf", "BUF_X1", icts::InstType::kBuffer, icts::Point<int>(10, 20));
   auto* inst_ptr = inst.get();
@@ -205,28 +202,28 @@ TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
   auto* output_pin_ptr = output_pin.get();
   inst_ptr->add_pin(input_pin_ptr);
   inst_ptr->add_pin(output_pin_ptr);
-  inserted_insts.push_back(std::move(inst));
-  inserted_pins.push_back(std::move(input_pin));
-  inserted_pins.push_back(std::move(output_pin));
+  output.inserted_insts.push_back(std::move(inst));
+  output.inserted_pins.push_back(std::move(input_pin));
+  output.inserted_pins.push_back(std::move(output_pin));
 
-  const auto commit = [&]() -> bool {
-    return icts::ClockTreeRealization::commitInsertedObjects(icts::InsertedObjectCommitInput{
-        .design = &CTSDM.getDesign(),
+  const auto attach = [&]() -> bool {
+    return icts::ClockNetlistOps::attachInsertedObjects(icts::InsertedObjectAttachInput{
+        .candidate_design = &CTSDM.getDesign(),
         .clock = &clock,
-        .inserted_insts = &inserted_insts,
-        .inserted_pins = &inserted_pins,
-        .inserted_nets = &inserted_nets,
-        .propagation_arcs = &propagation_arcs,
+        .inserted_insts = &output.inserted_insts,
+        .inserted_pins = &output.inserted_pins,
+        .inserted_nets = &output.inserted_nets,
+        .propagation_arcs = &output.propagation_arcs,
     });
   };
 
-  EXPECT_FALSE(commit());
-  EXPECT_EQ(inserted_insts.size(), 1U);
-  EXPECT_EQ(inserted_pins.size(), 2U);
+  EXPECT_FALSE(attach());
+  EXPECT_EQ(output.inserted_insts.size(), 1U);
+  EXPECT_EQ(output.inserted_pins.size(), 2U);
   EXPECT_EQ(CTSDM.getDesign().findInst("cts_buf"), nullptr);
   EXPECT_TRUE(clock.get_propagation_arcs().empty());
 
-  propagation_arcs.push_back(icts::ClockPropagationArc{
+  output.propagation_arcs.push_back(icts::ClockPropagationArc{
       .inst = inst_ptr,
       .input_pin = input_pin_ptr,
       .output_pin = output_pin_ptr,
@@ -236,10 +233,10 @@ TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
   });
 
   inst_ptr->set_type(icts::InstType::kFlipFlop);
-  EXPECT_FALSE(commit());
-  EXPECT_EQ(inserted_insts.size(), 1U);
-  EXPECT_EQ(inserted_pins.size(), 2U);
-  EXPECT_EQ(propagation_arcs.size(), 1U);
+  EXPECT_FALSE(attach());
+  EXPECT_EQ(output.inserted_insts.size(), 1U);
+  EXPECT_EQ(output.inserted_pins.size(), 2U);
+  EXPECT_EQ(output.propagation_arcs.size(), 1U);
   EXPECT_EQ(CTSDM.getDesign().findInst("cts_buf"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/A"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/Y"), nullptr);
@@ -247,20 +244,20 @@ TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
 
   inst_ptr->set_type(icts::InstType::kBuffer);
   input_pin_ptr->set_type(icts::PinType::kOut);
-  EXPECT_FALSE(commit());
-  EXPECT_EQ(inserted_insts.size(), 1U);
-  EXPECT_EQ(inserted_pins.size(), 2U);
-  EXPECT_EQ(propagation_arcs.size(), 1U);
+  EXPECT_FALSE(attach());
+  EXPECT_EQ(output.inserted_insts.size(), 1U);
+  EXPECT_EQ(output.inserted_pins.size(), 2U);
+  EXPECT_EQ(output.propagation_arcs.size(), 1U);
   EXPECT_EQ(CTSDM.getDesign().findInst("cts_buf"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/A"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/Y"), nullptr);
   EXPECT_TRUE(clock.get_propagation_arcs().empty());
 
   input_pin_ptr->set_type(icts::PinType::kIn);
-  ASSERT_TRUE(commit());
-  EXPECT_TRUE(inserted_insts.empty());
-  EXPECT_TRUE(inserted_pins.empty());
-  EXPECT_TRUE(propagation_arcs.empty());
+  ASSERT_TRUE(attach());
+  EXPECT_TRUE(output.inserted_insts.empty());
+  EXPECT_TRUE(output.inserted_pins.empty());
+  EXPECT_TRUE(output.propagation_arcs.empty());
   ASSERT_EQ(clock.get_propagation_arcs().size(), 1U);
   EXPECT_EQ(clock.get_propagation_arcs().front().inst, CTSDM.getDesign().findInst("cts_buf"));
   EXPECT_EQ(clock.get_propagation_arcs().front().input_pin, CTSDM.getDesign().findPin("cts_buf/A"));

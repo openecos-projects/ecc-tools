@@ -28,8 +28,8 @@
 #include <string>
 #include <vector>
 
-#include "spatial/CellPlacement.hh"
-#include "spatial/Point.hh"
+#include "CellPlacement.hh"
+#include "geometry/Point.hh"
 namespace icts {
 class Pin;
 

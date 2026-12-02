@@ -38,9 +38,9 @@
 #include "Logger.hh"
 #include "config/Config.hh"
 #include "design/ClockLayout.hh"
+#include "geometry/Point.hh"
 #include "output/visualization/drawing/Drawing.hh"
 #include "output/visualization/svg/SVGCommon.hh"
-#include "spatial/Point.hh"
 
 namespace icts::visualization {
 namespace {
