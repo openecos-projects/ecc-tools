@@ -526,6 +526,11 @@ auto Design::get_clocks() const -> std::vector<Clock*>
   return collectBorrowedPointers(_clocks);
 }
 
+auto Design::hasNullClock() const -> bool
+{
+  return std::ranges::any_of(_clocks, [](const auto& clock) { return clock == nullptr; });
+}
+
 auto Design::get_insts() const -> std::vector<Inst*>
 {
   return collectBorrowedPointers(_insts);

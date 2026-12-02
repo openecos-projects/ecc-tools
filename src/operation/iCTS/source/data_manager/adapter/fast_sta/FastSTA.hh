@@ -79,6 +79,8 @@ class FastSTA
   auto collectParasiticNetFacts(FastStaContextId context_id) const -> std::vector<FastStaParasiticNetFact>;
 
  private:
+  friend struct FastSTAClockGraphTestAccess;
+
   auto buildContextImpl(const FastStaBuildInput& input, std::optional<FastStaContextId> prepared_context,
                         std::optional<FastStaContextId> constraint_source = std::nullopt) -> FastStaBuildResult;
   auto queryContext(FastStaContextId context_id) const -> const FastStaContext*;
