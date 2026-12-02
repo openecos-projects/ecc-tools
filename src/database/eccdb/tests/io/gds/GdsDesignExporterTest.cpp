@@ -21,7 +21,7 @@
 #include "database/Database.h"
 #include "gds/GdsDesignExporter.h"
 #include "gds/GdsLibrary.h"
-
+#include "geometry/PhysicalDesignService.h"
 
 namespace eccdb {
 namespace {
@@ -29,6 +29,15 @@ namespace {
 using XY = std::pair<int32_t, int32_t>;
 using Polygon = std::tuple<uint32_t, uint32_t, std::vector<XY>>;
 using Polygons = std::multiset<Polygon>;
+
+void canonicalize(std::vector<XY>& points)
+{
+  std::rotate(points.begin(), std::min_element(points.begin(), points.end()), points.end());
+  auto reversed = points;
+  std::reverse(reversed.begin() + 1, reversed.end());
+  if (reversed < points)
+    points = std::move(reversed);
+}
 
 struct Reference
 {
@@ -177,10 +186,8 @@ struct Layout
         for (auto& point : points)
           point = transform(point);
         // Canonicalize start vertex and traversal direction.
-        std::rotate(points.begin(), std::min_element(points.begin(), points.end()), points.end());
-        auto reversed = points;
-        std::reverse(reversed.begin() + 1, reversed.end());
-        result.emplace(layer, datatype, std::min(points, reversed));
+        canonicalize(points);
+        result.emplace(layer, datatype, std::move(points));
       }
       for (const auto& ref : cell.references) {
         const auto [x, y] = ref.points.front();
@@ -237,6 +244,17 @@ Layout exportGds(const std::vector<std::filesystem::path>& lefs, const std::file
   return Layout(stream.str());
 }
 
+void expectGdsExportFailureBeforeWriting(const std::vector<std::filesystem::path>& lefs, const std::filesystem::path& def,
+                                         const GdsDesignExportOptions& options)
+{
+  SCOPED_TRACE(def.string());
+  const auto database = Database::open({.input = LefDefInput{lefs, def}});
+  const auto& context = database.context();
+  const GdsDesignExporter exporter(*context.technology(), *context.library(), context.design());
+  std::ostringstream stream;
+  EXPECT_THROW(exporter.write(stream, options), std::runtime_error);
+  EXPECT_TRUE(stream.str().empty());
+}
 
 void expectParity(const Polygons& actual, const Polygons& legacy)
 {
@@ -269,11 +287,86 @@ TEST(GdsDesignExporterTest, RoutedGeometryAndBinaryRecords)
   expectParity(actual, expected);
 }
 
+TEST(GdsDesignExporterTest, ReusesAbstractMasterAcrossOrientations)
+{
+  test::TemporaryDirectory temporary;
+  std::string lef = test::kRoutedLef;
+  lef.replace(lef.find("ORIGIN 0 0"), std::string_view("ORIGIN 0 0").size(), "ORIGIN 0.37 -0.21");
+  lef.insert(lef.find("  END\n END A"), "   VIA 0.4 0.6 V12 ;\n");
+  lef.insert(lef.find(" END\nEND INVX1"), "  POLYGON 0.1 0.6 0.3 0.6 0.2 0.9 ;\n  VIA 0.2 0.8 V12 ;\n");
+  const auto def = temporary.write("orientations.def", R"(VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 30000 4000 ) ;
+COMPONENTS 9 ;
+- i0 INVX1 + PLACED ( 1000 1000 ) N ;
+- i1 INVX1 + PLACED ( 4000 1000 ) S ;
+- i2 INVX1 + PLACED ( 7000 1000 ) E ;
+- i3 INVX1 + PLACED ( 10000 1000 ) W ;
+- i4 INVX1 + PLACED ( 13000 1000 ) FN ;
+- i5 INVX1 + PLACED ( 16000 1000 ) FS ;
+- i6 INVX1 + PLACED ( 19000 1000 ) FE ;
+- i7 INVX1 + PLACED ( 22000 1000 ) FW ;
+- i8 INVX1 + UNPLACED ;
+END COMPONENTS
+END DESIGN
+)");
+  const auto database = Database::open({.input = LefDefInput{{temporary.write("tech.lef", lef)}, def}});
+  const auto& context = database.context();
+  const PhysicalDesignService physical(context);
+  std::ostringstream stream;
+  GdsDesignExporter(*context.technology(), *context.library(), context.design()).write(stream);
+  const Layout gds(stream.str());
+  ASSERT_EQ(gds.cells.size(), 2);
+  const auto& top = gds.cells.at("top");
+  EXPECT_EQ(top.polygons.size(), 1);
+  ASSERT_EQ(top.references.size(), 8);
+  EXPECT_TRUE(std::ranges::all_of(top.references, [](const auto& ref) { return ref.cell == "Master_INVX1"; }));
+  EXPECT_EQ(gds.cells.at("Master_INVX1").polygons.size(), 11);
+
+  // Compare with the flat export's placement and via expansion queries.
+  Polygons expected;
+  const auto add_rectangle = [&](uint32_t layer, uint32_t datatype, Rect rect) {
+    expected.emplace(layer, datatype,
+                     std::vector<XY>{{rect.ll_x, rect.ll_y}, {rect.ll_x, rect.ur_y}, {rect.ur_x, rect.ur_y}, {rect.ur_x, rect.ll_y}});
+  };
+  const PhysicalGeometryVisitor shapes{
+      .rectangle = [&](const PhysicalLayerRect& shape) { add_rectangle(physical.layerPosition(shape.layer).value(), 0, shape.rectangle); },
+      .polygon =
+          [&](const PhysicalLayerPolygon& shape) {
+            std::vector<XY> points;
+            for (const auto point : shape.points)
+              points.emplace_back(point.x, point.y);
+            canonicalize(points);
+            expected.emplace(physical.layerPosition(shape.layer).value(), 0, std::move(points));
+          },
+      .via = {}};
+  auto geometry = shapes;
+  geometry.via
+      = [&](const PhysicalViaPlacement& via) { physical.forEachTechViaGeometry(via.tech_via, via.origin, via.orientation, shapes); };
+  add_rectangle(0, 2, physical.dieBounds());
+  physical.forEachInstance([&](DesignInstanceId id, const DesignInstance& instance, auto terms) {
+    if (!physical.isPlaced(id))
+      return;
+    const auto& master = physical.master(instance.master);
+    EXPECT_NE(master.origin_x, 0);
+    EXPECT_NE(master.origin_y, 0);
+    const auto origin = physical.placeInstanceMasterPoint(id, {});
+    const auto opposite
+        = physical.placeInstanceMasterPoint(id, {gds_detail::coordinate(master.width), gds_detail::coordinate(master.height)});
+    add_rectangle(0, 0, Rect{origin.x, origin.y, opposite.x, opposite.y}.normalized());
+    for (const auto term : terms)
+      physical.forEachPlacedInstancePinGeometry(term, geometry);
+    physical.forEachPlacedMasterObstructionGeometry(id, geometry);
+  });
+  expectParity(gds.flattened("top"), expected);
+}
+
 TEST(GdsDesignExporterTest, ExportsBlockagesSlotsLayerAndViaFills)
 {
   test::TemporaryDirectory temporary;
   const std::vector lefs{temporary.write("tech.lef", test::kRoutedLef)};
-  const auto map = temporary.write("layers.layermap", test::kLayerMap);
+  const auto map = temporary.write("layers.layermap", std::string(test::kLayerMap) + "V1 VIA 91 6\nV1 VIAFILL 91 9\n");
   auto source = std::string(test::kRoutedDef);
   source.insert(source.find("SPECIALNETS"), R"(BLOCKAGES 1 ;
 - LAYER M1 RECT ( 10 20 ) ( 30 40 ) ;
@@ -293,7 +386,8 @@ END FILLS
   EXPECT_EQ(actual.count({81, 8, {{10, 60}, {10, 80}, {30, 80}, {30, 60}}}), 1);
   EXPECT_EQ(actual.count({81, 1, {{30, 90}, {30, 120}, {60, 120}, {60, 90}}}), 1);
   EXPECT_EQ(actual.count({81, 1, {{10, 140}, {10, 160}, {30, 160}, {30, 140}}}), 1);
-  EXPECT_EQ(actual.count({91, 1, {{180, 280}, {180, 320}, {220, 320}, {220, 280}}}), 1);
+  EXPECT_EQ(actual.count({91, 6, {{1080, 1180}, {1080, 1220}, {1120, 1220}, {1120, 1180}}}), 1);
+  EXPECT_EQ(actual.count({91, 9, {{180, 280}, {180, 320}, {220, 320}, {220, 280}}}), 1);
 }
 
 TEST(GdsDesignExporterTest, MergesLibraryCellsAndScalesTheirCoordinates)
@@ -308,18 +402,95 @@ TEST(GdsDesignExporterTest, MergesLibraryCellsAndScalesTheirCoordinates)
     ecc::gds::GdsWriter writer(stream, "macros", 0.002, 2e-9, {});
     writer.beginStructure("INVX1");
     writer.sref("internal", {20, 30});
+    writer.aref("internal", {40, 60}, {80, 60}, {40, 80}, 2, 1);
     writer.endStructure();
     writer.beginStructure("internal");
     writer.boundary(17, 3, std::array{ecc::gds::Point{0, 0}, ecc::gds::Point{10, 0}, ecc::gds::Point{10, 10}, ecc::gds::Point{0, 10}});
     writer.endStructure();
+    writer.beginStructure("UNUSED_CELL");
+    writer.sref("UNUSED_CHILD", {});
+    writer.endStructure();
+    writer.beginStructure("UNUSED_CHILD");
+    writer.sref("UNLOADED_MACRO", {});
+    writer.endStructure();
     writer.finish();
   }
   const auto gds = exportGds(lefs, def, {.layer_map = mapping, .lib_gds_paths = {library}});
+  ASSERT_EQ(gds.cells.size(), 3);
+  EXPECT_TRUE(gds.cells.contains("internal"));
   const auto& top = gds.cells.at("top");
   ASSERT_EQ(top.references.size(), 1);
   EXPECT_EQ(top.references.front().cell, "INVX1");
-  EXPECT_EQ(gds.flattened("top").count({17, 3, {{1940, 1060}, {1940, 1080}, {1960, 1080}, {1960, 1060}}}), 1);
+  const auto flattened = gds.flattened("top");
+  EXPECT_EQ(flattened.count({17, 3, {{1940, 1060}, {1940, 1080}, {1960, 1080}, {1960, 1060}}}), 1);
+  EXPECT_EQ(flattened.count({17, 3, {{1860, 1120}, {1860, 1140}, {1880, 1140}, {1880, 1120}}}), 1);
   EXPECT_THROW(exportGds(lefs, def, {.layer_map = mapping, .lib_gds_paths = {library, library}}), std::runtime_error);
+}
+
+TEST(GdsDesignExporterTest, ValidatesTransitiveLibraryReferencesAndHandlesCycles)
+{
+  test::TemporaryDirectory temporary;
+  const std::vector lefs{temporary.write("tech.lef", test::kRoutedLef)};
+  const auto def = temporary.write("source.def", test::kRoutedDef);
+  const auto library = temporary.path("library.gds");
+  const auto write_library = [&](bool close_cycle) {
+    std::ofstream stream(library, std::ios::binary);
+    ecc::gds::GdsWriter writer(stream, "macros", 0.001, 1e-9, {});
+    writer.beginStructure("INVX1");
+    writer.sref("internal", {});
+    writer.endStructure();
+    writer.beginStructure("internal");
+    writer.aref("nested", {}, {20, 0}, {0, 10}, 2, 1);
+    writer.endStructure();
+    if (close_cycle) {
+      writer.beginStructure("nested");
+      writer.sref("INVX1", {});
+      writer.endStructure();
+    }
+    writer.finish();
+  };
+  const GdsDesignExportOptions options{.layer_map = {}, .lib_gds_paths = {library}};
+  write_library(false);
+  expectGdsExportFailureBeforeWriting(lefs, def, options);
+  write_library(true);
+  const auto gds = exportGds(lefs, def, options);
+  ASSERT_EQ(gds.cells.size(), 4);
+  ASSERT_EQ(gds.cells.at("nested").references.size(), 1);
+  EXPECT_EQ(gds.cells.at("nested").references.front().cell, "INVX1");
+}
+
+TEST(GdsDesignExporterTest, ChecksAbstractMasterNamesAgainstEmittedStructures)
+{
+  test::TemporaryDirectory temporary;
+  std::string lef = test::kRoutedLef;
+  lef.insert(lef.find("END LIBRARY"), "MACRO FILLER\n CLASS CORE ;\n SIZE 1 BY 2 ;\nEND FILLER\n");
+  const std::vector lefs{temporary.write("tech.lef", lef)};
+  std::string def = test::kRoutedDef;
+  def.replace(def.find("COMPONENTS 1"), std::string_view("COMPONENTS 1").size(), "COMPONENTS 2");
+  def.insert(def.find("END COMPONENTS"), "- filler FILLER + PLACED ( 3000 1000 ) N ;\n");
+  const auto input = temporary.write("source.def", def);
+  const auto library = temporary.path("library.gds");
+  const auto write_library = [&](bool reference_abstract_name) {
+    std::ofstream stream(library, std::ios::binary);
+    ecc::gds::GdsWriter writer(stream, "macros", 0.001, 1e-9, {});
+    writer.beginStructure("FILLER");
+    if (reference_abstract_name)
+      writer.sref("Master_INVX1", {});
+    writer.endStructure();
+    writer.beginStructure("Master_INVX1");
+    writer.endStructure();
+    writer.finish();
+  };
+  const GdsDesignExportOptions options{.layer_map = {}, .lib_gds_paths = {library}};
+  write_library(false);
+  const auto gds = exportGds(lefs, input, options);
+  EXPECT_EQ(gds.cells.at("Master_INVX1").polygons.size(), 4);
+  EXPECT_TRUE(gds.cells.contains("FILLER"));
+  write_library(true);
+  expectGdsExportFailureBeforeWriting(lefs, input, options);
+
+  def.replace(def.find("DESIGN top"), std::string_view("DESIGN top").size(), "DESIGN Master_INVX1");
+  expectGdsExportFailureBeforeWriting(lefs, temporary.write("collision.def", def), {});
 }
 
 TEST(GdsDesignExporterTest, Ics55V2Gcd)

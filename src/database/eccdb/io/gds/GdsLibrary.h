@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace eccdb::gds_detail {
 
@@ -46,7 +47,7 @@ inline double real8(std::string_view bytes)
 struct Library
 {
   std::map<std::string, std::string> structures;
-  std::set<std::string> references;
+  std::map<std::string, std::set<std::string>> structure_references;
 
   void load(const std::filesystem::path& path, double meters_per_dbu)
   {
@@ -55,6 +56,7 @@ struct Library
     double scale = 0;
     std::string structure;
     std::string name;
+    std::set<std::string> references;
     char header[4];
     while (input.read(header, sizeof(header))) {
       const auto size = bigEndian({header, 2});
@@ -114,9 +116,32 @@ struct Library
           throw std::runtime_error("missing or duplicate GDSII structure name: " + name);
         }
         structure.clear();
+        structure_references.emplace(std::move(name), std::move(references));
+        references.clear();
       }
     }
     fail();
+  }
+
+  // Every loaded structure has a reference entry, including leaf structures.
+  [[nodiscard]] std::set<std::string> reachableStructures(std::set<std::string> reachable) const
+  {
+    std::vector<const std::string*> pending;
+    for (const auto& name : reachable)
+      pending.push_back(&name);
+    while (!pending.empty()) {
+      const auto& name = *pending.back();
+      pending.pop_back();
+      const auto outgoing = structure_references.find(name);
+      if (outgoing == structure_references.end())
+        throw std::runtime_error("unresolved GDSII library reference: " + name);
+      for (const auto& reference : outgoing->second) {
+        const auto [entry, inserted] = reachable.insert(reference);
+        if (inserted)
+          pending.push_back(&*entry);
+      }
+    }
+    return reachable;
   }
 };
 
