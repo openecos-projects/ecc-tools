@@ -4,8 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <map>
+#include <optional>
+#include <set>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "GdsLayerMap.h"
 #include "GdsLibrary.h"
@@ -13,12 +20,28 @@
 #include "design/DesignStore.h"
 #include "design/fill/model/FillComponents.h"
 #include "geometry/PhysicalDesignService.h"
+#include "library/LibraryStore.h"
 
 namespace eccdb {
 namespace {
 
 using ecc::gds::GdsLayerMapValue;
 using gds_detail::coordinate;
+
+enum class Purpose : uint8_t
+{
+  kNet,
+  kSpnet,
+  kPin,
+  kVia,
+  kViaFill,
+  kFill,
+  kSlot,
+  kLefPin,
+  kLefObs,
+};
+
+constexpr std::array kPurposeNames{"NET", "SPNET", "PIN", "VIA", "VIAFILL", "FILL", "slot", "LEFPIN", "LEFOBS"};
 
 GdsLayerMapValue mappedLayer(const ecc::gds::GdsLayerMap& map, const std::string& layer, const std::string& purpose)
 {
@@ -51,51 +74,65 @@ ecc::gds::Transform instanceTransform(DesignOrientation orientation)
   throw std::invalid_argument("invalid GDS instance orientation");
 }
 
+struct MasterReference
+{
+  std::string name;
+};
+
+using MasterReferences = std::unordered_map<LibraryEntity, MasterReference>;
+
 class ExportGeometry
 {
  public:
-  ExportGeometry(const PhysicalDesignService& physical, ecc::gds::GdsWriter& writer, const GdsDesignExportOptions& options)
-      : _physical(physical), _writer(writer), _mapped(!options.layer_map.empty())
+  ExportGeometry(const PhysicalDesignService& physical, ecc::gds::GdsWriter& writer, const gds_detail::Library& library,
+                 const MasterReferences& master_references, const GdsDesignExportOptions& options)
+      : _physical(physical), _writer(writer), _library(library), _master_references(master_references), _mapped(!options.layer_map.empty())
   {
     if (_mapped && !_map.load(options.layer_map.string()))
       throw std::runtime_error(_map.error());
+    _die_layer = virtualLayer("DIEAREA", 2);
+    _component_layer = virtualLayer("COMP", 0);
+    for (std::size_t index = 0; index < _visitors.size(); ++index)
+      _visitors[index] = makeVisitor(static_cast<Purpose>(index));
   }
 
   void die()
   {
     if (!_physical.hasDieArea())
       return;
-    const auto layer = virtualLayer("DIEAREA", 2);
     const auto boundary = _physical.dieBoundary();
     if (boundary.size() == 2)
-      rectangle(layer, _physical.dieBounds());
+      rectangle(_die_layer, _physical.dieBounds());
     else
-      polygon(layer, boundary);
+      polygon(_die_layer, boundary);
   }
 
-  void instance(DesignInstanceId id, const DesignInstance& instance, std::span<const DesignInstanceTermId> terms,
-                const gds_detail::Library& library)
+  void instance(DesignInstanceId id, const DesignInstance& instance) const
   {
     if (!_physical.isPlaced(id))
       return;
-    const auto& master = _physical.master(instance.master);
+    const auto& reference = _master_references.at(instance.master.entity());
+    // The SREF translates the master-local geometry by the same offset as placement.
     const auto origin = _physical.placeInstanceMasterPoint(id, {});
-    if (library.structures.contains(master.name)) {
-      _writer.sref(master.name, {origin.x, origin.y}, instanceTransform(instance.orientation));
-      return;
-    }
-    const auto opposite = _physical.placeInstanceMasterPoint(id, {coordinate(master.width), coordinate(master.height)});
-    rectangle(virtualLayer("COMP", 0), Rect{origin.x, origin.y, opposite.x, opposite.y}.normalized());
-    for (const auto term : terms)
-      _physical.forEachPlacedInstancePinGeometry(term, visitor("LEFPIN", "LEFPIN"));
-    _physical.forEachPlacedMasterObstructionGeometry(id, visitor("LEFOBS", "LEFOBS"));
+    _writer.sref(reference.name, {origin.x, origin.y}, instanceTransform(instance.orientation));
   }
 
-  void ioPin(DesignIoPinId id) { _physical.forEachIoPinGeometry(id, visitor("PIN", "VIA")); }
+  void writeReferencedStructures(std::ostream& stream, const std::map<std::string, LibraryCellMasterId>& abstract_masters,
+                                 const std::set<std::string>& reachable)
+  {
+    for (const auto& [name, id] : abstract_masters)
+      abstractMaster(name, id);
+    for (const auto& name : reachable) {
+      const auto& structure = _library.structures.at(name);
+      stream.write(structure.data(), structure.size());
+    }
+  }
+
+  void ioPin(DesignIoPinId id) { _physical.forEachIoPinGeometry(id, visitor(Purpose::kPin)); }
 
   void net(DesignNetId id, bool special)
   {
-    const std::string purpose = special ? "SPNET" : "NET";
+    const auto purpose = special ? Purpose::kSpnet : Purpose::kNet;
     _physical.forEachNetGeometry(
         id,
         {.rectangle
@@ -104,7 +141,7 @@ class ExportGeometry
          .via =
              [&](const DesignGeometryNetVia& value) {
                for (const auto origin : value.origins)
-                 via(value.tech_via, value.design_via, origin, value.orientation, "VIA");
+                 via(value.tech_via, value.design_via, origin, value.orientation, Purpose::kVia);
              }});
     _physical.forEachNetWireShape(id, [&](DesignWireId, const DesignWire&, DesignRouteShapeId shape_id, const DesignRouteShape& shape,
                                           const DesignRouteShapeAttributes* attributes) {
@@ -135,7 +172,7 @@ class ExportGeometry
           for (uint32_t col = 0; col < (array ? definition.columns : 1); ++col) {
             const Point point{coordinate(origin.x + static_cast<double>(col) * definition.step_x),
                               coordinate(origin.y + static_cast<double>(row) * definition.step_y)};
-            via(definition.tech_via, definition.design_via, point, definition.orientation, "VIA");
+            via(definition.tech_via, definition.design_via, point, definition.orientation, Purpose::kVia);
           }
         }
       }
@@ -149,8 +186,8 @@ class ExportGeometry
     const auto& constraints = design.constraintStorage();
     for (const auto id : constraints.blockages()) {
       const auto& blockage = constraints.blockage(id);
-      const auto mapping
-          = blockage.kind == DesignBlockageKind::kRouting ? layer(TechLayerId{blockage.layer.entity()}, "LEFOBS") : virtualLayer("COMP", 0);
+      const auto mapping = blockage.kind == DesignBlockageKind::kRouting ? layer(TechLayerId{blockage.layer.entity()}, Purpose::kLefObs)
+                                                                         : _component_layer;
       for (const auto shape : blockage.rectangles)
         rectangle(mapping, geometry.get<GeometryRectangle>(shape).rectangle);
       for (const auto shape : blockage.polygons)
@@ -159,7 +196,7 @@ class ExportGeometry
     const auto& storage = design.fillStorage();
     for (const auto id : storage.fills()) {
       const auto& fill = storage.fill(id);
-      const auto mapping = layer(fill.layer, "FILL");
+      const auto mapping = layer(fill.layer, Purpose::kFill);
       for (const auto shape : fill.rectangles)
         rectangle(mapping, geometry.get<GeometryRectangle>(shape).rectangle);
       if (const auto* polygons = design.designRegistry().registry().try_get<DesignLayerFillPolygons>(id.entity())) {
@@ -169,7 +206,7 @@ class ExportGeometry
     }
     if (const auto* extensions = design.floorplanStorage().defExtensions()) {
       for (const auto& slot : extensions->slots) {
-        const auto mapping = layer(slot.layer, "slot");
+        const auto mapping = layer(slot.layer, Purpose::kSlot);
         for (const auto rect : slot.rectangles)
           rectangle(mapping, rect);
         for (const auto& points : slot.polygons)
@@ -177,17 +214,57 @@ class ExportGeometry
       }
       for (const auto& fill : extensions->polygon_fills) {
         for (const auto& points : fill.geometry.polygons)
-          polygon(layer(fill.layer, "FILL"), points);
+          polygon(layer(fill.layer, Purpose::kFill), points);
       }
       for (const auto& fill : extensions->via_fills) {
         for (const auto origin : fill.origins)
-          via(fill.tech_via, fill.design_via, origin, DesignOrientation::kN, "VIAFILL");
+          via(fill.tech_via, fill.design_via, origin, DesignOrientation::kN, Purpose::kViaFill);
       }
     }
   }
 
  private:
-  GdsLayerMapValue layer(TechLayerId id, const std::string& purpose) const
+  void abstractMaster(const std::string& name, LibraryCellMasterId id)
+  {
+    const auto& master = _physical.master(id);
+    _writer.beginStructure(name);
+    rectangle(_component_layer, {0, 0, coordinate(master.width), coordinate(master.height)});
+    for (const auto term : master.terms) {
+      for (const auto pin : _physical.masterPins(term))
+        _physical.forEachMasterPinGeometry(pin, visitor(Purpose::kLefPin));
+    }
+    const auto& library = _physical.library();
+    if (library.cellMasterStorage().hasObs(id)) {
+      const auto& obstruction = library.cellMasterStorage().obs(id);
+      const auto& storage = library.geometryStorage();
+      for (const auto& clause : obstruction.layer_clauses) {
+        for (const auto shape : clause.geometry) {
+          const auto mapping = layer(clause.layer, Purpose::kLefObs);
+          const auto kind = storage.geometryRegistry().shape(shape).kind;
+          if (kind == GeometryShapeKind::kRectangle)
+            rectangle(mapping, storage.rectangle(shape).rectangle);
+          else if (kind == GeometryShapeKind::kPolygon)
+            polygon(mapping, storage.polygon(shape).points);
+        }
+      }
+      for (const auto shape : obstruction.vias) {
+        const auto& placement = library.geometryRegistry().get<LibraryViaPlacement>(shape);
+        via(placement.via, {}, placement.origin, DesignOrientation::kN, Purpose::kLefObs);
+      }
+    }
+    _writer.endStructure();
+  }
+
+  GdsLayerMapValue layer(TechLayerId id, Purpose purpose)
+  {
+    const auto index = static_cast<std::size_t>(purpose);
+    auto& mapping = _layer_cache[id.entity()][index];
+    if (!mapping)
+      mapping = resolveLayer(id, kPurposeNames[index]);
+    return *mapping;
+  }
+
+  GdsLayerMapValue resolveLayer(TechLayerId id, const std::string& purpose) const
   {
     if (_mapped)
       return mappedLayer(_map, _physical.layerInfo(id).name, purpose);
@@ -217,32 +294,33 @@ class ExportGeometry
 
   void polygon(GdsLayerMapValue mapping, std::span<const Point> points)
   {
-    std::vector<ecc::gds::Point> xy;
-    xy.reserve(points.size());
+    _polygon_scratch.clear();
+    _polygon_scratch.reserve(points.size());
     for (const auto point : points)
-      xy.push_back({point.x, point.y});
-    _writer.boundary(mapping.layer, mapping.datatype, xy);
+      _polygon_scratch.push_back({point.x, point.y});
+    _writer.boundary(mapping.layer, mapping.datatype, _polygon_scratch);
   }
 
-  void via(TechViaMasterId tech, DesignViaId design, Point point, DesignOrientation orientation, const std::string& purpose)
+  void via(TechViaMasterId tech, DesignViaId design, Point point, DesignOrientation orientation, Purpose purpose)
   {
-    const auto shapes = visitor(purpose, purpose);
+    const auto& shapes = visitor(purpose);
     if (tech)
       _physical.forEachTechViaGeometry(tech, point, orientation, shapes);
     else
       _physical.forEachDesignViaGeometry(design, point, orientation, shapes);
   }
 
-  PhysicalGeometryVisitor visitor(std::string purpose, std::string via_purpose)
+  const PhysicalGeometryVisitor& visitor(Purpose purpose) const { return _visitors[static_cast<std::size_t>(purpose)]; }
+
+  PhysicalGeometryVisitor makeVisitor(Purpose purpose)
   {
-    return {
-        .rectangle = [this, purpose](
-                         const PhysicalLayerRect& value) { rectangle(layer(TechLayerId{value.layer.entity()}, purpose), value.rectangle); },
-        .polygon
-        = [this, purpose](const PhysicalLayerPolygon& value) { polygon(layer(TechLayerId{value.layer.entity()}, purpose), value.points); },
-        .via
-        = [this, via_purpose](
-              const PhysicalViaPlacement& value) { via(value.tech_via, value.design_via, value.origin, value.orientation, via_purpose); }};
+    const auto via_purpose = purpose == Purpose::kPin ? Purpose::kVia : purpose;
+    return {.rectangle = [this, purpose](const PhysicalLayerRect& value) { rectangle(layer(value.layer, purpose), value.rectangle); },
+            .polygon = [this, purpose](const PhysicalLayerPolygon& value) { polygon(layer(value.layer, purpose), value.points); },
+            .via =
+                [this, via_purpose](const PhysicalViaPlacement& value) {
+                  via(value.tech_via, value.design_via, value.origin, value.orientation, via_purpose);
+                }};
   }
 
   int32_t wireWidth(DesignNetId net, const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) const
@@ -289,8 +367,15 @@ class ExportGeometry
 
   const PhysicalDesignService& _physical;
   ecc::gds::GdsWriter& _writer;
+  const gds_detail::Library& _library;
+  const MasterReferences& _master_references;
   bool _mapped;
   ecc::gds::GdsLayerMap _map;
+  GdsLayerMapValue _die_layer;
+  GdsLayerMapValue _component_layer;
+  std::unordered_map<TechEntity, std::array<std::optional<GdsLayerMapValue>, kPurposeNames.size()>> _layer_cache;
+  std::array<PhysicalGeometryVisitor, kPurposeNames.size()> _visitors;
+  std::vector<ecc::gds::Point> _polygon_scratch;
 };
 
 }  // namespace
@@ -308,27 +393,44 @@ void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions
     library.load(file, meters);
   if (library.structures.contains(info.name))
     throw std::runtime_error("GDSII library contains the top structure name: " + info.name);
-  for (const auto& reference : library.references) {
-    if (!library.structures.contains(reference))
-      throw std::runtime_error("unresolved GDSII library reference: " + reference);
+
+  MasterReferences master_references;
+  std::set<std::string> referenced_lib_cells;
+  std::map<std::string, LibraryCellMasterId> abstract_masters;
+  physical.forEachInstance([&](DesignInstanceId id, const DesignInstance& instance, auto) {
+    if (!physical.isPlaced(id))
+      return;
+    const auto [reference, inserted] = master_references.try_emplace(instance.master.entity());
+    if (!inserted)
+      return;
+    const auto& master = physical.master(instance.master);
+    const bool in_library = library.structures.contains(master.name);
+    reference->second.name = in_library ? master.name : "Master_" + master.name;
+    if (in_library)
+      referenced_lib_cells.insert(reference->second.name);
+    else
+      abstract_masters.emplace(reference->second.name, instance.master);
+  });
+  const auto reachable = library.reachableStructures(std::move(referenced_lib_cells));
+  for (const auto& [name, id] : abstract_masters) {
+    if (name == info.name || reachable.contains(name))
+      throw std::runtime_error("GDSII abstract master name collides with another structure: " + name);
   }
 
   std::tm timestamp{};
   timestamp.tm_year = 100;
   timestamp.tm_mday = 1;
   ecc::gds::GdsWriter writer(stream, "ecc", user_units, meters, timestamp);
-  ExportGeometry geometry(physical, writer, options);
+  ExportGeometry geometry(physical, writer, library, master_references, options);
   writer.beginStructure(info.name);
   geometry.die();
-  physical.forEachInstance(
-      [&](DesignInstanceId id, const DesignInstance& instance, auto terms) { geometry.instance(id, instance, terms, library); });
+  physical.forEachInstance([&](DesignInstanceId id, const DesignInstance& instance, auto) { geometry.instance(id, instance); });
   physical.forEachBlockTerm([&](DesignBlockTermId id, const DesignBlockTerm&) { geometry.ioPin(id); });
   physical.forEachSpecialNet([&](DesignNetId id, const DesignNet&) { geometry.net(id, true); });
   physical.forEachRegularNet([&](DesignNetId id, const DesignNet&) { geometry.net(id, false); });
   geometry.floorplan();
   writer.endStructure();
-  for (const auto& [name, structure] : library.structures)
-    stream.write(structure.data(), structure.size());
+  geometry.writeReferencedStructures(stream, abstract_masters, reachable);
   writer.finish();
   if (!stream)
     throw std::runtime_error("failed to write GDSII output stream");
