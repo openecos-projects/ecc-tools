@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include "summary/StageSummary.hh"
@@ -42,6 +43,7 @@ class Synthesis
   Synthesis() = delete;
 
   static auto run() -> SynthesisTraceSummary;
+  static auto run(std::function<void()> on_synthesis_complete) -> SynthesisTraceSummary;
 };
 
 }  // namespace icts

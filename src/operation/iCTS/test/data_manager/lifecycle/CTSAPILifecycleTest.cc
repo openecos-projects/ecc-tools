@@ -40,6 +40,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -62,6 +63,7 @@
 #include "IdbRow.h"
 #include "Logger.hh"
 #include "QOR.hh"
+#include "ReplayCapture.h"
 #include "data_manager/DataManager.hh"
 #include "data_manager/adapter/fast_sta/state/FastSTAClockState.hh"
 #include "data_manager/io/Wrapper.hh"
@@ -221,6 +223,59 @@ auto WriteTextFile(const std::filesystem::path& path, const std::string& content
   std::ofstream stream(path);
   stream << content;
   return stream.good();
+}
+
+class ScopedReplayCapture
+{
+ public:
+  explicit ScopedReplayCapture(const char* directory)
+  {
+    if (const auto* previous = std::getenv(kCaptureDir)) {
+      _previous_dir = previous;
+    }
+    EXPECT_EQ(directory ? setenv(kCaptureDir, directory, 1) : unsetenv(kCaptureDir), 0);
+    ecc::replay::reset();
+  }
+
+  ~ScopedReplayCapture()
+  {
+    EXPECT_EQ(_previous_dir ? setenv(kCaptureDir, _previous_dir->c_str(), 1) : unsetenv(kCaptureDir), 0);
+    ecc::replay::reset();
+  }
+
+  ScopedReplayCapture(const ScopedReplayCapture&) = delete;
+  auto operator=(const ScopedReplayCapture&) -> ScopedReplayCapture& = delete;
+
+ private:
+  static constexpr auto kCaptureDir = "ECC_REPLAY_CAPTURE_DIR";
+  std::optional<std::string> _previous_dir;
+};
+
+void ExpectReplayPhases(const std::filesystem::path& directory, std::initializer_list<const char*> phases)
+{
+  ASSERT_TRUE(std::filesystem::is_directory(directory));
+  std::map<std::size_t, nlohmann::json> frames;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    SCOPED_TRACE(entry.path().string());
+    ASSERT_EQ(entry.path().extension(), ".json");
+    ASSERT_NE(entry.path().filename(), "error.json");
+    auto frame = nlohmann::json::parse(std::ifstream(entry.path()));
+    const auto sequence = frame.at("sequence").get<std::size_t>();
+    ASSERT_TRUE(frames.emplace(sequence, std::move(frame)).second);
+  }
+  ASSERT_EQ(frames.size(), phases.size());
+
+  std::size_t sequence = 0;
+  for (const auto* phase : phases) {
+    SCOPED_TRACE(phase);
+    ASSERT_TRUE(frames.contains(sequence));
+    const auto& frame = frames.at(sequence++);
+    const bool committed = std::string_view(phase) == "clock_instantiation_committed";
+    EXPECT_EQ(frame.at("phase"), phase);
+    EXPECT_EQ(frame.at("subflow"), "run CTS");
+    EXPECT_EQ(frame.at("scope"), committed ? "full" : "patch");
+    EXPECT_EQ(frame.at("state_domain"), committed ? "native_committed" : "analysis_state");
+  }
 }
 
 class ScopedMinimalExternalIdb
@@ -1172,7 +1227,13 @@ TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
   const auto first_init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
   ASSERT_EQ(first_init.code, icts::CTSStatusCode::kOk) << first_init.message;
   EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
-  EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNoOp);
+  {
+    const auto capture_dir = external_idb.workDir() / "replay";
+    const ScopedReplayCapture capture(capture_dir.c_str());
+    ASSERT_TRUE(CTSDM.getDesign().get_clocks().empty());
+    EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNoOp);
+    ExpectReplayPhases(capture_dir, {"cts_start"});
+  }
 
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNotInitialized);
@@ -1341,18 +1402,14 @@ TEST(CTSAPILifecycleTest, NativeNonNoOpFlowConvergesPlannedCommittedWrittenAndEv
   // manager's layout service for replay at the commit boundary.
   const auto capture_dir = external_idb.workDir() / "replay";
   std::filesystem::create_directories(capture_dir);
-  const auto* capture_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
-  const std::optional<std::string> previous_capture = capture_env ? std::make_optional(std::string(capture_env)) : std::nullopt;
-  ASSERT_EQ(setenv("ECC_REPLAY_CAPTURE_DIR", capture_dir.c_str(), 1), 0);
-  auto* lef_service = dmInst->get_idb_lef_service();
-  dmInst->set_idb_lef_service(nullptr);
-  const auto instantiation = icts::Instantiation::run();
-  dmInst->set_idb_lef_service(lef_service);
-  if (previous_capture) {
-    setenv("ECC_REPLAY_CAPTURE_DIR", previous_capture->c_str(), 1);
-  } else {
-    unsetenv("ECC_REPLAY_CAPTURE_DIR");
-  }
+  const auto instantiation = [&] {
+    const ScopedReplayCapture capture(capture_dir.c_str());
+    auto* lef_service = dmInst->get_idb_lef_service();
+    dmInst->set_idb_lef_service(nullptr);
+    const auto result = icts::Instantiation::run();
+    dmInst->set_idb_lef_service(lef_service);
+    return result;
+  }();
   EXPECT_TRUE(std::filesystem::exists(capture_dir / "error.json"));
   ASSERT_TRUE(instantiation.success) << instantiation.failure_reason;
   EXPECT_EQ(instantiation.inserted_inst_count, synthesis.inserted_inst_count);
@@ -1381,11 +1438,13 @@ TEST(CTSAPILifecycleTest, MissingPhysicalRowsRejectSynthesisDraftWithoutPublishi
   const auto original_objects = dmInst->get_idb_design()->get_instance_list()->get_instance_list();
   ASSERT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
   dmInst->get_idb_layout()->get_rows()->reset();
-  const auto synthesis = icts::Synthesis::run();
-  EXPECT_FALSE(synthesis.success);
-  EXPECT_EQ(synthesis.outcome, icts::SynthesisOutcome::kFailed);
+  const auto capture_dir = external_idb.workDir() / "replay";
+  const ScopedReplayCapture capture(capture_dir.c_str());
+  const auto status = icts::CTSAPI::runCTS();
+  EXPECT_EQ(status.code, icts::CTSStatusCode::kFlowError);
   // Merge construction now validates placement before a draft reaches commit.
-  EXPECT_EQ(synthesis.failure_reason, "no_clock_tree_built");
+  EXPECT_TRUE(status.message.starts_with("CTS synthesis failed: no_clock_tree_built (")) << status.message;
+  ExpectReplayPhases(capture_dir, {"cts_start"});
   EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
   EXPECT_EQ(&CTSDM.getDesign(), original_design);
   EXPECT_EQ(CTSDM.getClockTimingContext("native_clk", "clk_net"), original_context);
@@ -1827,6 +1886,8 @@ TEST(CTSAPILifecycleTest, FullyCoveredTracedTopologyRemainsZeroInsertionAcrossRe
   const auto input_inst_count = input_design.get_insts().size();
   const auto input_net_count = input_design.get_nets().size();
 
+  const auto capture_dir = external_idb.workDir() / "replay";
+  const ScopedReplayCapture capture(capture_dir.c_str());
   const auto first = icts::Synthesis::run();
   ASSERT_TRUE(first.success) << first.failure_reason;
   EXPECT_EQ(first.inserted_inst_count, 0U);
@@ -1845,6 +1906,96 @@ TEST(CTSAPILifecycleTest, FullyCoveredTracedTopologyRemainsZeroInsertionAcrossRe
   EXPECT_EQ(committed_clock->get_propagation_arcs().front().origin, icts::ClockPropagationOrigin::kTracedInput);
   EXPECT_NE(CTSDM.getDesign().findNet("fully_covered_leaf"), nullptr);
   ASSERT_TRUE(CTSDM.getDesign().rebuildClockDAG());
+  EXPECT_FALSE(std::filesystem::exists(capture_dir));
+}
+
+TEST(CTSAPILifecycleTest, SynthesisCallbackRunsAfterLegalizationBeforeOptimizationAndPublication)
+{
+  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  const auto log_path = external_idb.workDir() / "synthesis_boundary.log";
+  CTSLOG.openLogFileStream(log_path.string());
+  const auto optimizer_report = std::filesystem::path(CTSDM.getConfig().get_statistics_dir()) / "clock_initial_capacitance.tsv";
+  unsigned int callbacks = 0;
+  const auto synthesis = icts::Synthesis::run([&] {
+    ++callbacks;
+    std::ifstream stream(log_path);
+    const std::string log((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    EXPECT_NE(log.find("CTS synthesis legalization:"), std::string::npos);
+    EXPECT_EQ(log.find("Unified optimization library margins:"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(optimizer_report));
+    EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
+  });
+  ASSERT_TRUE(synthesis.success) << synthesis.failure_reason;
+  EXPECT_EQ(callbacks, 1U);
+  EXPECT_TRUE(std::filesystem::exists(optimizer_report));
+  EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kSynthesisCommitted);
+}
+
+TEST(CTSAPILifecycleTest, ReplayCapturesPublishedZeroEditOptimization)
+{
+  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  const auto capture_dir = external_idb.workDir() / "replay";
+  const ScopedReplayCapture capture(capture_dir.c_str());
+  const auto status = icts::CTSAPI::runCTS();
+  ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
+  ASSERT_TRUE(CTSDM.getOptimizationSummary().success);
+  EXPECT_EQ(CTSDM.getOptimizationSummary().accepted_edit_count, 0U);
+  ExpectReplayPhases(capture_dir, {"cts_start", "synthesis_complete", "optimization_complete", "clock_instantiation_committed"});
+}
+
+TEST(CTSAPILifecycleTest, ReplayStopsAtSynthesisWhenCommitIsRejected)
+{
+  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
+  ASSERT_TRUE(external_idb.ready());
+  ASSERT_TRUE(WriteTextFile(external_idb.configPath().parent_path() / "native.sdc",
+                            "create_clock -name native_clk -period 10 [get_nets clk_net]\n"
+                            "create_clock -name virtual_clk -period 20\n"));
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  ASSERT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
+  const auto* input_design = &CTSDM.getDesign();
+  ASSERT_EQ(input_design->get_clocks().size(), 1U);
+
+  // Optimization uses the materialized clock. Commit synchronizes the virtual clock's context too.
+  const auto virtual_context = CTSDM.getClockTimingContext("virtual_clk", "");
+  ASSERT_TRUE(virtual_context.has_value());
+  auto& fast_sta = CTSDM.getFastSTA();
+  const auto pending = fast_sta.beginContextTransaction(*virtual_context);
+  ASSERT_TRUE(pending.context_id.has_value()) << pending.failure_reason;
+
+  const auto capture_dir = external_idb.workDir() / "replay";
+  const ScopedReplayCapture capture(capture_dir.c_str());
+  const auto status = icts::CTSAPI::runCTS();
+  EXPECT_TRUE(fast_sta.discardContextTransaction(*pending.context_id));
+
+  EXPECT_EQ(status.code, icts::CTSStatusCode::kFlowError);
+  EXPECT_TRUE(status.message.starts_with("CTS synthesis failed: fast_sta_synthesis_sync_failed:virtual_clk:complete_context_transaction_unavailable ("))
+      << status.message;
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(CTSDM.getConfig().get_statistics_dir()) / "clock_final_capacitance.tsv"));
+  EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
+  EXPECT_EQ(&CTSDM.getDesign(), input_design);
+  ExpectReplayPhases(capture_dir, {"cts_start", "synthesis_complete"});
+}
+
+TEST(CTSAPILifecycleTest, DisabledReplayCreatesNoCaptureFiles)
+{
+  const ScopedNativeClockExternalIdb external_idb("fully_covered_traced");
+  ASSERT_TRUE(external_idb.ready());
+  const auto capture_dir = external_idb.workDir() / "replay";
+  const ScopedReplayCapture enabled(capture_dir.c_str());
+  ecc::replay::analysisPhase("capture_before_disable", "run CTS");
+  {
+    const ScopedReplayCapture disabled(nullptr);
+    const auto status = icts::CTSAPI::runCTS(external_idb.configPath().string(), external_idb.workDir().string());
+    ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
+  }
+  ExpectReplayPhases(capture_dir, {"capture_before_disable"});
 }
 
 TEST(CTSAPILifecycleTest, DestroyPreservesBorrowedExternalIdbObjectsAndConnectivity)
@@ -2381,9 +2532,12 @@ TEST(CTSAPILifecycleTest, DontTouchClockNetSkipsTopologyReconnectionAndRejectsVi
     const auto original_loads = CTSDM.getDesign().findNet("clk_net")->get_loads().size();
     ASSERT_GT(original_loads, 2U);
 
-    const auto synthesis = icts::Synthesis::run();
-    EXPECT_FALSE(synthesis.success);
-    EXPECT_FALSE(synthesis.failure_reason.empty());
+    const auto capture_dir = external_idb.workDir() / "replay";
+    const ScopedReplayCapture capture(capture_dir.c_str());
+    const auto status = icts::CTSAPI::runCTS();
+    EXPECT_EQ(status.code, icts::CTSStatusCode::kFlowError);
+    EXPECT_TRUE(status.message.starts_with("CTS synthesis failed: unified_opt_materialized_drv_unresolved (")) << status.message;
+    ExpectReplayPhases(capture_dir, {"cts_start", "synthesis_complete"});
     EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
     EXPECT_EQ(CTSDM.getDesign().findNet("clk_net")->get_loads().size(), original_loads);
   }

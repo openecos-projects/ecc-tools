@@ -31,6 +31,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -631,7 +632,10 @@ auto CommitSynthesisCandidate(DataManager& data_manager, std::unique_ptr<Design>
   return summary;
 }
 
-auto Synthesis::run() -> SynthesisTraceSummary
+namespace {
+
+template <typename Callback>
+auto RunSynthesis(const Callback& on_synthesis_complete) -> SynthesisTraceSummary
 {
   Monitor monitor;
   CTSLOG.info(Loc::current(), "Starting CTS synthesis...");
@@ -791,6 +795,11 @@ auto Synthesis::run() -> SynthesisTraceSummary
   }
   OptimizationSummary optimization_summary;
   if (summary.success) {
+    if constexpr (!std::is_same_v<Callback, std::nullptr_t>) {
+      if (on_synthesis_complete) {
+        on_synthesis_complete();
+      }
+    }
     optimization_summary = optimization::OptimizeClockTree(CTSDM, local_design, clock_layout);
     if (!optimization_summary.success) {
       summary.success = false;
@@ -857,6 +866,18 @@ auto Synthesis::run() -> SynthesisTraceSummary
   }
   CTSLOG.info(Loc::current(), "Completed CTS synthesis", monitor.getStatsInfo());
   return summary;
+}
+
+}  // namespace
+
+auto Synthesis::run() -> SynthesisTraceSummary
+{
+  return RunSynthesis(nullptr);
+}
+
+auto Synthesis::run(std::function<void()> on_synthesis_complete) -> SynthesisTraceSummary
+{
+  return RunSynthesis(on_synthesis_complete);
 }
 
 }  // namespace icts
