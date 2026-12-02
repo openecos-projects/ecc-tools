@@ -63,6 +63,7 @@
 #include "Logger.hh"
 #include "QOR.hh"
 #include "data_manager/DataManager.hh"
+#include "data_manager/adapter/fast_sta/state/FastSTAClockState.hh"
 #include "data_manager/io/Wrapper.hh"
 #include "design/CellPlacement.hh"
 #include "design/Clock.hh"
@@ -87,6 +88,24 @@
 #include "synthesis/realization/ClockLayoutProjection.hh"
 
 namespace icts {
+struct DesignClockGraphTestAccess
+{
+  static auto appendNullClock(Design& design) -> void { design._clocks.push_back(nullptr); }
+};
+
+struct FastSTAClockGraphTestAccess
+{
+  static auto markTimingUnavailable(FastSTA& sta, FastStaContextId id) -> bool
+  {
+    auto* context = sta.mutableContext(id);
+    if (context == nullptr) {
+      return false;
+    }
+    context->clock_timing_valid = false;
+    return true;
+  }
+};
+
 struct DataManagerTestAccess
 {
   static auto commitFailureCleansPending(DataManager& dm, const Design& design, const ClockLayout& layout) -> DataManagerStatus
@@ -2015,8 +2034,143 @@ TEST(CTSAPILifecycleTest, OutputClockTimingReflectsRunCTSAndRemainsEmptyOnFailur
       EXPECT_LE(entry.mean_insertion_latency_ns, entry.max_insertion_latency_ns);
       EXPECT_EQ(entry.target_met, entry.optimized_skew_ns <= entry.target_skew_ns + timing_epsilon_ns);
     }
+
+    const auto exported = icts::CTSAPI::outputClockGraph();
+    ASSERT_TRUE(exported.ok()) << exported.status.message;
+    ASSERT_EQ(exported.graph.clocks.size(), 1U);
+    const auto& network = exported.graph.clocks.front();
+    EXPECT_EQ(network.name, "native_clk");
+    EXPECT_EQ(network.net_name, "clk_net");
+    EXPECT_TRUE(network.timing_available);
+    EXPECT_FALSE(network.roots.empty());
+    EXPECT_FALSE(network.nodes.empty());
+    EXPECT_FALSE(network.edges.empty());
+    EXPECT_TRUE(std::ranges::any_of(network.nodes, [](const auto& node) {
+      return node.sink && std::ranges::any_of(node.timing_states, [](const auto& state) { return state.arrival_valid && state.slew_valid; });
+    }));
     EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
   }
+}
+
+TEST(CTSAPILifecycleTest, OutputClockGraphRequiresInitialization)
+{
+  ASSERT_TRUE(icts::CTSAPI::destroyCTS().ok());
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  EXPECT_FALSE(exported.ok());
+  EXPECT_EQ(exported.status.code, icts::CTSStatusCode::kNotInitialized);
+  EXPECT_FALSE(exported.status.message.empty());
+  EXPECT_TRUE(exported.graph.clocks.empty());
+}
+
+TEST(CTSAPILifecycleTest, OutputClockGraphSucceedsForAnInitializedDesignWithoutClocks)
+{
+  const ScopedMinimalExternalIdb external_idb("clock_graph_no_clocks");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  ASSERT_TRUE(CTSDM.getDesign().get_clocks().empty());
+
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  EXPECT_TRUE(exported.ok()) << exported.status.message;
+  EXPECT_EQ(exported.status.code, icts::CTSStatusCode::kOk);
+  EXPECT_TRUE(exported.graph.clocks.empty());
+}
+
+TEST(CTSAPILifecycleTest, OutputClockGraphRejectsNullClockAfterValidClock)
+{
+  const ScopedNativeClockExternalIdb external_idb("clock_graph_null_clock");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  const auto before = icts::CTSAPI::outputClockGraph();
+  ASSERT_TRUE(before.ok()) << before.status.message;
+  ASSERT_EQ(before.graph.clocks.size(), 1U);
+  icts::DesignClockGraphTestAccess::appendNullClock(CTSDM.getDesign());
+
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  EXPECT_FALSE(exported.ok());
+  EXPECT_EQ(exported.status.code, icts::CTSStatusCode::kFlowError);
+  EXPECT_TRUE(exported.graph.clocks.empty());
+  const auto last = icts::CTSAPI::lastStatus();
+  EXPECT_EQ(last.code, exported.status.code);
+  EXPECT_EQ(last.message, exported.status.message);
+}
+
+TEST(CTSAPILifecycleTest, OutputClockGraphDiscardsEarlierClocksWhenTimingContextIsMissing)
+{
+  const ScopedNativeClockExternalIdb external_idb("clock_graph_missing_context");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  const auto before = icts::CTSAPI::outputClockGraph();
+  ASSERT_TRUE(before.ok()) << before.status.message;
+  ASSERT_EQ(before.graph.clocks.size(), 1U);
+  ASSERT_NE(CTSDM.getDesign().makeClock("missing_clock", "missing_net"), nullptr);
+  ASSERT_FALSE(CTSDM.getClockTimingContext("missing_clock", "missing_net").has_value());
+
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  EXPECT_FALSE(exported.ok());
+  EXPECT_EQ(exported.status.code, icts::CTSStatusCode::kFlowError);
+  EXPECT_NE(exported.status.message.find("missing_clock"), std::string::npos);
+  EXPECT_NE(exported.status.message.find("missing_net"), std::string::npos);
+  EXPECT_TRUE(exported.graph.clocks.empty());
+}
+
+TEST(CTSAPILifecycleTest, OutputClockGraphDiscardsEarlierClocksWhenCollectionFails)
+{
+  const ScopedNativeClockExternalIdb external_idb("two_clock_structural");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  const auto before = icts::CTSAPI::outputClockGraph();
+  ASSERT_TRUE(before.ok()) << before.status.message;
+  ASSERT_EQ(before.graph.clocks.size(), 2U);
+  const auto& first_clock = before.graph.clocks.front();
+  const auto& last_clock = before.graph.clocks.back();
+  const auto first_context = CTSDM.getClockTimingContext(first_clock.name, first_clock.net_name);
+  const auto context = CTSDM.getClockTimingContext(last_clock.name, last_clock.net_name);
+  ASSERT_TRUE(first_context.has_value());
+  ASSERT_TRUE(context.has_value());
+  auto& fast_sta = CTSDM.getFastSTA();
+  ASSERT_TRUE(fast_sta.eraseContext(*context));
+  ASSERT_EQ(CTSDM.getClockTimingContext(last_clock.name, last_clock.net_name), context);
+  ASSERT_FALSE(fast_sta.collectClockGraph(*context).has_value());
+  ASSERT_TRUE(fast_sta.collectClockGraph(*first_context).has_value());
+
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  EXPECT_FALSE(exported.ok());
+  EXPECT_EQ(exported.status.code, icts::CTSStatusCode::kFlowError);
+  EXPECT_NE(exported.status.message.find(last_clock.name), std::string::npos);
+  EXPECT_NE(exported.status.message.find(last_clock.net_name), std::string::npos);
+  EXPECT_TRUE(exported.graph.clocks.empty());
+}
+
+TEST(CTSAPILifecycleTest, OutputClockGraphRetainsTopologyWhenTimingIsUnavailable)
+{
+  const ScopedNativeClockExternalIdb external_idb("clock_graph_without_timing");
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  const auto context = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  ASSERT_TRUE(context.has_value());
+  auto& fast_sta = CTSDM.getFastSTA();
+  ASSERT_TRUE(icts::FastSTAClockGraphTestAccess::markTimingUnavailable(fast_sta, *context));
+  const auto topology = fast_sta.collectClockGraph(*context);
+  ASSERT_TRUE(topology.has_value());
+  ASSERT_FALSE(topology->nodes.empty());
+  ASSERT_FALSE(topology->edges.empty());
+  ASSERT_FALSE(topology->diagnostic.empty());
+
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  ASSERT_TRUE(exported.ok()) << exported.status.message;
+  ASSERT_EQ(exported.graph.clocks.size(), 1U);
+  const auto& network = exported.graph.clocks.front();
+  EXPECT_FALSE(network.timing_available);
+  EXPECT_EQ(network.diagnostic, topology->diagnostic);
+  EXPECT_EQ(network.roots, topology->root_node_ids);
+  EXPECT_EQ(network.nodes.size(), topology->nodes.size());
+  EXPECT_EQ(network.edges.size(), topology->edges.size());
+  EXPECT_TRUE(std::ranges::all_of(network.nodes, [](const auto& node) { return node.timing_states.empty(); }));
 }
 
 TEST(CTSAPILifecycleTest, CtsErrorAtInitAndRunCTSReturnsStatusWithoutProcessExit)
@@ -2035,11 +2189,15 @@ TEST(CTSAPILifecycleTest, CtsErrorAtInitAndRunCTSReturnsStatusWithoutProcessExit
   // Trigger a CtsError from uninitialized DataManager singleton while CTSAPI stays initialized.
   icts::DataManager::destroyInst();
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kFlowError);
-  EXPECT_EQ(icts::CTSAPI::report(external_idb.reportDir().string()).code, icts::CTSStatusCode::kReportError);
   EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
   EXPECT_EQ(icts::CTSAPI::lastStatus().code, icts::CTSStatusCode::kFlowError);
-  EXPECT_TRUE(icts::CTSAPI::outputClockGraph().clocks.empty());
+  EXPECT_EQ(icts::CTSAPI::report(external_idb.reportDir().string()).code, icts::CTSStatusCode::kReportError);
+  const auto graph_result = icts::CTSAPI::outputClockGraph();
+  EXPECT_FALSE(graph_result.ok());
+  EXPECT_EQ(graph_result.status.code, icts::CTSStatusCode::kFlowError);
+  EXPECT_TRUE(graph_result.graph.clocks.empty());
   EXPECT_EQ(icts::CTSAPI::lastStatus().code, icts::CTSStatusCode::kFlowError);
+  EXPECT_EQ(icts::CTSAPI::lastStatus().message, graph_result.status.message);
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
 }
 

@@ -95,6 +95,7 @@ class Design
 
   // Getter
   auto get_clocks() const -> std::vector<Clock*>;
+  auto hasNullClock() const -> bool;
   auto get_insts() const -> std::vector<Inst*>;
   auto get_pins() const -> std::vector<Pin*>;
   auto get_nets() const -> std::vector<Net*>;
@@ -136,6 +137,8 @@ class Design
   static auto getPinFullName(const Pin* pin) -> std::string;
 
  private:
+  friend struct DesignClockGraphTestAccess;
+
   auto removeInst(Inst* inst) -> void;
   auto removePin(Pin* pin) -> void;
   auto removeNet(Net* net) -> void;

@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -111,6 +112,14 @@ struct CTSClockGraph
   std::vector<CTSClockNetwork> clocks;
 };
 
+struct CTSClockGraphResult
+{
+  CTSStatus status;
+  CTSClockGraph graph;
+
+  auto ok() const -> bool { return status.ok(); }
+};
+
 class CTSAPI
 {
  public:
@@ -133,7 +142,7 @@ class CTSAPI
   // Feature API
   static auto outputSummary() -> ecc_feature::CTSSummary;
   static auto outputClockTiming() -> std::vector<CTSTimingClock>;
-  static auto outputClockGraph() -> CTSClockGraph;
+  static auto outputClockGraph() -> CTSClockGraphResult;
   CTSAPI(const CTSAPI& other) = delete;
   CTSAPI(CTSAPI&& other) = delete;
   auto operator=(const CTSAPI& other) -> CTSAPI& = delete;
@@ -145,6 +154,7 @@ class CTSAPI
 
   auto setLastStatus(CTSStatus status) -> CTSStatus;
 
+  mutable std::mutex _status_mutex;
   CTSStatus _last_status;
   bool _initialized = false;
 };

@@ -112,8 +112,9 @@ CTSAPI::~CTSAPI() = default;
 
 auto CTSAPI::setLastStatus(CTSStatus status) -> CTSStatus
 {
-  _last_status = std::move(status);
-  return _last_status;
+  const std::lock_guard lock(_status_mutex);
+  _last_status = status;
+  return status;
 }
 
 auto CTSAPI::runCTS(const std::string& config_file, const std::string& work_dir) -> CTSStatus
@@ -276,7 +277,9 @@ auto CTSAPI::init(const std::string& config_file, const std::string& work_dir) -
 
 auto CTSAPI::lastStatus() -> CTSStatus
 {
-  return getInst()._last_status;
+  const auto& api = getInst();
+  const std::lock_guard lock(api._status_mutex);
+  return api._last_status;
 }
 
 auto CTSAPI::outputSummary() -> ecc_feature::CTSSummary
@@ -377,25 +380,37 @@ auto clockAnalysisName(FastStaClockGraphAnalysis analysis) -> std::string
 
 }  // namespace
 
-auto CTSAPI::outputClockGraph() -> CTSClockGraph
+auto CTSAPI::outputClockGraph() -> CTSClockGraphResult
 {
-  CTSClockGraph result;
   auto& api = getInst();
   if (!api._initialized) {
-    return result;
+    return {
+        .status = api.setLastStatus(
+            CTSStatus{.code = CTSStatusCode::kNotInitialized, .message = "CTS must be initialized before exporting the clock graph.", .diagnostics = {}}),
+        .graph = {},
+    };
   }
+  const auto fail = [&api](std::string message) -> CTSClockGraphResult {
+    CTSLOG.warn(Loc::current(), "CTS outputClockGraph failed: ", message);
+    return {
+        .status = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = std::move(message), .diagnostics = {}}),
+        .graph = {},
+    };
+  };
   try {
-    for (const auto* clock : CTSDM.getDesign().get_clocks()) {
-      if (clock == nullptr) {
-        continue;
-      }
+    const auto& design = CTSDM.getDesign();
+    if (design.hasNullClock()) {
+      return fail("CTS design contains a null clock.");
+    }
+    CTSClockGraph result;
+    for (const auto* clock : design.get_clocks()) {
       const auto context = CTSDM.getClockTimingContext(clock->get_clock_name(), clock->get_clock_net_name());
       if (!context.has_value()) {
-        continue;
+        return fail("Missing timing context for CTS clock '" + clock->get_clock_name() + "' on net '" + clock->get_clock_net_name() + "'.");
       }
       const auto graph = CTSDM.getFastSTA().collectClockGraph(*context);
       if (!graph.has_value()) {
-        continue;
+        return fail("Unable to collect the graph for CTS clock '" + clock->get_clock_name() + "' on net '" + clock->get_clock_net_name() + "'.");
       }
 
       std::unordered_map<std::string, std::string> role_by_instance;
@@ -466,15 +481,13 @@ auto CTSAPI::outputClockGraph() -> CTSClockGraph
       }
       result.clocks.push_back(std::move(network));
     }
-    return result;
+    return {.status = buildOkStatus("CTS clock graph exported."), .graph = std::move(result)};
   } catch (const CtsError& ex) {
-    CTSLOG.warn(Loc::current(), "CTS outputClockGraph failed: ", ex.what());
-    (void) api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
-    return {};
+    return fail(ex.what());
   } catch (const std::exception& ex) {
-    CTSLOG.warn(Loc::current(), "CTS outputClockGraph threw an exception: ", ex.what());
-    (void) api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
-    return {};
+    return fail(ex.what());
+  } catch (...) {
+    return fail("An unknown exception occurred while exporting the CTS clock graph.");
   }
 }
 

@@ -17,6 +17,7 @@
 #include "py_icts.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 #include "CTSAPI.hh"
 
@@ -80,7 +81,11 @@ pybind11::dict CtsClockGraph()
 {
   namespace py = pybind11;
 
-  const auto graph = icts::CTSAPI::outputClockGraph();
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  if (!exported.ok()) {
+    throw std::runtime_error(exported.status.message);
+  }
+  const auto& graph = exported.graph;
   py::dict result;
   result["timing_source"] = graph.timing_source;
   result["arrival_reference"] = graph.arrival_reference;
