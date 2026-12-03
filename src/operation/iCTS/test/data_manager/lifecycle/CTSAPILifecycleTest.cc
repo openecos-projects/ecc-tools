@@ -823,7 +823,8 @@ END DESIGN
       selected_def = split_net_design_def;
     } else if (label == "split_net_symmetric_buffers") {
       selected_def = split_net_symmetric_def;
-    } else if (label == "fully_covered_traced" || label == "unshaped_external_pad" || label == "located_external_pad") {
+    } else if (label == "fully_covered_traced" || label == "unshaped_external_pad" || label == "located_external_pad"
+               || label == "overlapping_fixed_external_pad") {
       selected_def = fully_traced_design_def;
     }
 
@@ -963,7 +964,7 @@ END BUF_X2
         at = physical_def.find("- ", placed + coordinates.size());
       }
     }
-    if (label == "unshaped_external_pad" || label == "located_external_pad") {
+    if (label == "unshaped_external_pad" || label == "located_external_pad" || label == "overlapping_fixed_external_pad") {
       const auto master = cells.find("MACRO BUF_X1\n");
       const auto master_end = cells.find("END BUF_X1", master);
       const auto library_end = cells.rfind("END LIBRARY");
@@ -999,6 +1000,13 @@ END BUF_X2
         if (port == std::string::npos || port_end == std::string::npos)
           return;
         physical_def.replace(port, port_end - port + 1U, "- clk_in + NET clk_net + DIRECTION INPUT + USE CLOCK ;");
+      } else if (label == "overlapping_fixed_external_pad") {
+        const auto port = physical_def.find("- clk_in + NET clk_net");
+        const auto port_end = physical_def.find(';', port);
+        if (port == std::string::npos || port_end == std::string::npos)
+          return;
+        physical_def.replace(port, port_end - port + 1U,
+                             "- clk_in + NET clk_net + DIRECTION INPUT + USE CLOCK + LAYER M1 ( -20 -20 ) ( 20 20 ) + FIXED ( 5100 499 ) N ;");
       }
     }
     if (label == "two_clock_declaration_only") {
@@ -1900,6 +1908,51 @@ TEST(CTSAPILifecycleTest, UnshapedExternalPadBoundaryPreservesPhysicalDownstream
   const auto* preserved_source = CTSDM.getDesign().findPin("clk_in");
   ASSERT_NE(preserved_source, nullptr);
   EXPECT_EQ(preserved_source->get_location(), source_location);
+}
+
+TEST(CTSAPILifecycleTest, OverlappingFixedExternalPadBoundaryPreservesPhysicalDownstreamGeometryThroughOptimization)
+{
+  const ScopedNativeClockExternalIdb external_idb("overlapping_fixed_external_pad");
+  ASSERT_TRUE(external_idb.ready());
+  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(initialized.ok()) << initialized.message;
+  const auto* source = CTSDM.getDesign().findPin("clk_in");
+  const auto* pad = CTSDM.getDesign().findInst("boundary_buf");
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(pad, nullptr);
+  EXPECT_GE(source->get_location().get_x(), 0);
+  EXPECT_GE(source->get_location().get_y(), 0);
+  EXPECT_TRUE(pad->is_io_pad());
+  EXPECT_EQ(pad->get_placement_status(), icts::PlacementStatus::kFixed);
+  const auto input_context = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  if (!input_context.has_value()) {
+    FAIL() << "Expected input_context to be available";
+  }
+  const auto input_id = input_context.value_or(icts::kInvalidFastStaContextId);
+  const auto scope = CTSDM.getFastSTA().queryClockElectricalScope(input_id);
+  if (!scope.has_value()) {
+    FAIL() << "Expected scope to be available";
+  }
+  const auto boundaries = scope.value_or(icts::FastStaClockElectricalScope{}).external_pad_boundary_net_ids;
+  ASSERT_EQ(boundaries.size(), 1U);
+  const auto external_cap = CTSDM.getFastSTA().queryCapStatus(input_id, boundaries.front());
+  if (!external_cap.has_value()) {
+    FAIL() << "Expected external_cap to be available";
+  }
+  const auto cap = external_cap.value_or(icts::FastStaCapStatus{});
+  EXPECT_DOUBLE_EQ(cap.load_cap_pf, 2.0);
+  EXPECT_DOUBLE_EQ(cap.max_cap_pf, 1.0);
+  EXPECT_TRUE(cap.violated);
+  const auto synthesis = icts::Synthesis::run();
+  ASSERT_TRUE(synthesis.success) << synthesis.failure_reason;
+  const auto synchronized = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  if (!synchronized.has_value()) {
+    FAIL() << "Expected synchronized to be available";
+  }
+  const auto absolute = CheckFixtureClockElectrical(CTSDM.getFastSTA(), synchronized.value_or(icts::kInvalidFastStaContextId));
+  EXPECT_TRUE(absolute.valid) << absolute.failure_reason;
+  EXPECT_TRUE(absolute.legal) << absolute.failure_reason;
+  EXPECT_EQ(absolute.external_pad_cap_violations, 1U);
 }
 
 TEST(CTSAPILifecycleTest, LocatedSourcePadConnectionRemainsSubjectToStrictElectricalLimits)
