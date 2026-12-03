@@ -3,6 +3,8 @@
 
 eccdb_core_module(eccdb_def_export
   DefDesignExporter.cpp
+  detail/DefFloorplanExport.cpp
+  detail/DefRoutingExport.cpp
   detail/GzipDefOutput.cpp
 )
 eccdb_storage_target(eccdb_def_export_objects)
@@ -19,6 +21,8 @@ if(TARGET def)
   eccdb_core_module(eccdb_def_import
     DefDesignImporter.cpp
     detail/DefParserMutex.cpp
+    detail/DefPlacementImport.cpp
+    detail/DefRoutingImport.cpp
     detail/GzipDefInput.cpp
   )
   eccdb_storage_target(eccdb_def_import_objects)

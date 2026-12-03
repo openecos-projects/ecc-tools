@@ -332,8 +332,14 @@ foreach(_eccdb_io_header_dir IN ITEMS binary lef def gds tcl verilog)
   install(DIRECTORY "${ECCDB_SOURCE_DIR}/io/${_eccdb_io_header_dir}/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/io/${_eccdb_io_header_dir}"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+      PATTERN "DefExportWriter.h" EXCLUDE
+      PATTERN "DefImportContext.h" EXCLUDE
       PATTERN "LefImport.h" EXCLUDE
+      PATTERN "LefLibraryImportState.h" EXCLUDE
+      PATTERN "LefTechImportState.h" EXCLUDE
+      PATTERN "LefTechPropertyParsing.h" EXCLUDE
       PATTERN "LegacyViewWriter.h" EXCLUDE
+      PATTERN "TechLefWriter.h" EXCLUDE
   )
 endforeach()
 unset(_eccdb_io_header_dir)
