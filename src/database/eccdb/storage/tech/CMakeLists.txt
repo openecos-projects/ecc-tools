@@ -2,6 +2,7 @@
 # Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 eccdb_core_module(eccdb_tech_layers
+  cut_layer/storage/CutLayerLef58AndDensityRules.cpp
   cut_layer/storage/CutLayerStorage.cpp
   implant_layer/storage/ImplantLayerStorage.cpp
   masterslice_layer/storage/MastersliceLayerStorage.cpp

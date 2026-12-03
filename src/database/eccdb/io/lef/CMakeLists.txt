@@ -6,6 +6,9 @@ eccdb_core_module(eccdb_lef_export
   LefExportFormat.cpp
   LefLibraryExporter.cpp
   LefTechExporter.cpp
+  detail/LefTechCutLayerExporter.cpp
+  detail/LefTechLayerExporter.cpp
+  detail/LefTechRoutingLayerExporter.cpp
 )
 eccdb_storage_target(eccdb_lef_export_objects)
 set_target_properties(eccdb_lef_export_objects PROPERTIES EXPORT_NAME lef_export)
@@ -22,8 +25,12 @@ if(TARGET lef)
     LefCombinedImporter.cpp
     detail/LefImport.cpp
     LefLibraryImporter.cpp
+    detail/LefLibraryPinGeometry.cpp
     LefTechImporter.cpp
     detail/LefParserMutex.cpp
+    detail/LefTechCutLayerProperties.cpp
+    detail/LefTechImportCommit.cpp
+    detail/LefTechLayerImport.cpp
     detail/LefTechLayerProperties.cpp
     detail/LefTechLayerRules.cpp
     detail/LefTechObjects.cpp
