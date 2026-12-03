@@ -10,6 +10,7 @@
 #include "MinTimingDataExporter.hpp"
 #include "PathChecker.hpp"
 #include "SparseTimingSnapshot.hpp"
+#include "TimingAnalyzer.hpp"
 #include "TimingDataExporter.hpp"
 #include "sdc/ExceptionMatcher.hpp"
 using namespace ista;
@@ -392,4 +393,266 @@ int main()
   generated.set_source_list({"gate:Y"});
   ClockGatingChecker(db).infer();
   require(db.graph().clockGatingChecks().contains("gate:E"), "exported generated clock lost upstream gate checks without register fanout");
+  {
+    auto analyze_latch_gating = [&](bool ff_rise, bool latch_open_rise, double comb_delay, bool gate_high = true) {
+      Database latch_db;
+      latch_db.network().setName("latch_clock_gating");
+      auto& clock = latch_db.sdc().get_clock_map()["clk"];
+      clock.set_clock_name("clk");
+      clock.set_period(10.0);
+      clock.set_rise_edge(0.0);
+      clock.set_fall_edge(5.0);
+      clock.set_source_list({"clk"});
+
+      auto add_pin = [&](const std::string& name, const std::string& instance, const std::string& port, PinDirection direction, bool is_port) {
+        auto& pin = latch_db.network().pins()[name];
+        pin.set_full_name(name);
+        pin.set_pin_name(port);
+        pin.set_instance_name(instance);
+        pin.set_is_port(is_port);
+        pin.set_direction(direction);
+        if (!instance.empty()) {
+          latch_db.network().instances()[instance].get_pin_name_list().push_back(name);
+        }
+      };
+      auto add_net = [&](const std::string& name, std::vector<std::string> pins) {
+        auto& net = latch_db.network().nets()[name];
+        net.set_net_name(name);
+        net.set_pin_name_list(std::move(pins));
+        for (const auto& pin : net.get_pin_name_list()) {
+          latch_db.network().pins().at(pin).set_net_name(name);
+        }
+      };
+      auto make_arc = [](const std::string& src, const std::string& dst, double delay, bool is_clock, TransType trigger, bool is_latch_data) {
+        TimingCellArc arc;
+        arc.set_source_port(src);
+        arc.set_sink_port(dst);
+        arc.set_delay(delay);
+        arc.set_delay_min(delay);
+        arc.set_delay_max(delay);
+        arc.set_is_clock_arc(is_clock);
+        arc.set_is_latch_data_arc(is_latch_data);
+        TimingArc variant;
+        variant.set_arc_idx(0);
+        variant.set_sense(TimingArcSense::kPositive);
+        if (trigger != TransType::kNone) {
+          variant.set_trigger_trans_type(trigger);
+        }
+        for (auto edge : {TransType::kRise, TransType::kFall}) {
+          variant.get_delay_table_map()[edge].set_value_list({delay});
+          variant.get_slew_table_map()[edge].set_value_list({0.05});
+        }
+        arc.get_timing_arc_list().push_back(variant);
+        return arc;
+      };
+
+      add_pin("clk", "", "clk", PinDirection::kInput, true);
+      add_pin("data", "", "data", PinDirection::kInput, true);
+      for (const char* port : {"CK", "D", "Q"}) {
+        const auto dir = std::string(port) == "Q" ? PinDirection::kOutput : PinDirection::kInput;
+        add_pin(std::string("ff_launch:") + port, "ff_launch", port, dir, false);
+        add_pin(std::string("ff_end:") + port, "ff_end", port, dir, false);
+      }
+      add_pin("comb:A", "comb", "A", PinDirection::kInput, false);
+      add_pin("comb:Y", "comb", "Y", PinDirection::kOutput, false);
+      for (const char* port : {"GN", "D", "Q"}) {
+        const auto dir = std::string(port) == "Q" ? PinDirection::kOutput : PinDirection::kInput;
+        add_pin(std::string("latch:") + port, "latch", port, dir, false);
+      }
+      add_pin("gate:C", "gate", "C", PinDirection::kInput, false);
+      add_pin("gate:E", "gate", "E", PinDirection::kInput, false);
+      add_pin("gate:Y", "gate", "Y", PinDirection::kOutput, false);
+
+      add_net("clk_net", {"clk", "ff_launch:CK", "latch:GN", "gate:C"});
+      add_net("in_net", {"data", "ff_launch:D", "ff_end:D"});
+      add_net("ff_q_net", {"ff_launch:Q", "comb:A"});
+      add_net("latch_d_net", {"comb:Y", "latch:D"});
+      add_net("enable_net", {"latch:Q", "gate:E"});
+      add_net("gated_clk_net", {"gate:Y", "ff_end:CK"});
+      add_net("end_q_net", {"ff_end:Q"});
+
+      const std::string ff_cell_name = ff_rise ? "DFFP" : "DFFN";
+      auto register_ff_cell = [&](const std::string& cell_name, TransType trigger) {
+        auto& cell = latch_db.liberty().get_cell_map()[cell_name];
+        cell.set_cell_name(cell_name);
+        cell.set_is_sequential(true);
+        cell.get_port_map()["CK"].set_port_name("CK");
+        cell.get_port_map()["CK"].set_is_input(true);
+        cell.get_port_map()["CK"].set_is_clock(true);
+        cell.get_port_map()["D"].set_port_name("D");
+        cell.get_port_map()["D"].set_is_input(true);
+        cell.get_port_map()["Q"].set_port_name("Q");
+        cell.get_port_map()["Q"].set_is_output(true);
+        cell.get_cell_arc_list().push_back(make_arc("CK", "Q", 0.2, true, trigger, false));
+        return cell.get_cell_arc_list().front();
+      };
+      const auto launch_ctq = register_ff_cell(ff_cell_name, ff_rise ? TransType::kRise : TransType::kFall);
+      const auto end_ctq = ff_rise ? launch_ctq : register_ff_cell("DFFP", TransType::kRise);
+
+      auto& comb_cell = latch_db.liberty().get_cell_map()["COMB"];
+      comb_cell.set_cell_name("COMB");
+      comb_cell.get_port_map()["A"].set_port_name("A");
+      comb_cell.get_port_map()["A"].set_is_input(true);
+      comb_cell.get_port_map()["Y"].set_port_name("Y");
+      comb_cell.get_port_map()["Y"].set_is_output(true);
+      comb_cell.get_cell_arc_list().push_back(make_arc("A", "Y", comb_delay, false, TransType::kNone, false));
+
+      const std::string latch_cell_name = latch_open_rise ? "LATP" : "LATN";
+      auto& latch_cell = latch_db.liberty().get_cell_map()[latch_cell_name];
+      latch_cell.set_cell_name(latch_cell_name);
+      latch_cell.set_is_sequential(true);
+      latch_cell.get_port_map()["GN"].set_port_name("GN");
+      latch_cell.get_port_map()["GN"].set_is_input(true);
+      latch_cell.get_port_map()["GN"].set_is_clock(true);
+      latch_cell.get_port_map()["D"].set_port_name("D");
+      latch_cell.get_port_map()["D"].set_is_input(true);
+      latch_cell.get_port_map()["Q"].set_port_name("Q");
+      latch_cell.get_port_map()["Q"].set_is_output(true);
+      latch_cell.get_cell_arc_list().push_back(make_arc("GN", "Q", 0.2, true, latch_open_rise ? TransType::kRise : TransType::kFall, false));
+      latch_cell.get_cell_arc_list().push_back(make_arc("D", "Q", 0.2, false, TransType::kNone, true));
+
+      const std::string gate_cell_name = gate_high ? "ANDCG" : "ORCG";
+      auto& gate_cell = latch_db.liberty().get_cell_map()[gate_cell_name];
+      gate_cell.set_cell_name(gate_cell_name);
+      gate_cell.get_port_map()["C"].set_port_name("C");
+      gate_cell.get_port_map()["C"].set_is_input(true);
+      gate_cell.get_port_map()["E"].set_port_name("E");
+      gate_cell.get_port_map()["E"].set_is_input(true);
+      gate_cell.get_port_map()["Y"].set_port_name("Y");
+      gate_cell.get_port_map()["Y"].set_is_output(true);
+      LogicExpressionTerm c_term;
+      c_term.set_operation_type(LogicOperationType::kPort);
+      c_term.set_port_name("C");
+      LogicExpressionTerm e_term;
+      e_term.set_operation_type(LogicOperationType::kPort);
+      e_term.set_port_name("E");
+      LogicExpressionTerm op_term;
+      op_term.set_operation_type(gate_high ? LogicOperationType::kAnd : LogicOperationType::kOr);
+      LogicExpression gate_expr;
+      gate_expr.set_term_list({c_term, e_term, op_term});
+      gate_cell.get_port_map()["Y"].set_function_expression(gate_expr);
+      gate_cell.get_cell_arc_list().push_back(make_arc("C", "Y", 0.1, false, TransType::kNone, false));
+      gate_cell.get_cell_arc_list().push_back(make_arc("E", "Y", 0.1, false, TransType::kNone, false));
+
+      auto& ff_launch = latch_db.network().instances()["ff_launch"];
+      ff_launch.set_instance_name("ff_launch");
+      ff_launch.set_cell_name(ff_cell_name);
+      ff_launch.set_is_sequential(true);
+      ff_launch.set_clock_pin_name("ff_launch:CK");
+      ff_launch.set_data_pin_name("ff_launch:D");
+      ff_launch.set_output_pin_name("ff_launch:Q");
+      ff_launch.set_clock_to_q_arc(launch_ctq);
+
+      auto& comb = latch_db.network().instances()["comb"];
+      comb.set_instance_name("comb");
+      comb.set_cell_name("COMB");
+
+      auto& latch = latch_db.network().instances()["latch"];
+      latch.set_instance_name("latch");
+      latch.set_cell_name(latch_cell_name);
+      latch.set_is_sequential(true);
+      latch.set_clock_pin_name("latch:GN");
+      latch.set_data_pin_name("latch:D");
+      latch.set_output_pin_name("latch:Q");
+      latch.set_clock_to_q_arc(latch_cell.get_cell_arc_list().front());
+
+      auto& gate = latch_db.network().instances()["gate"];
+      gate.set_instance_name("gate");
+      gate.set_cell_name(gate_cell_name);
+
+      auto& ff_end = latch_db.network().instances()["ff_end"];
+      ff_end.set_instance_name("ff_end");
+      ff_end.set_cell_name("DFFP");
+      ff_end.set_is_sequential(true);
+      ff_end.set_clock_pin_name("ff_end:CK");
+      ff_end.set_data_pin_name("ff_end:D");
+      ff_end.set_output_pin_name("ff_end:Q");
+      ff_end.set_clock_to_q_arc(end_ctq);
+
+      Config config;
+      DelayCalculator delay(latch_db, config);
+      TimingAnalyzer(latch_db, delay).analyze();
+      require(latch_db.graph().clockGatingChecks().contains("gate:E"), "latch clock-gating test did not infer gate check");
+      return latch_db;
+    };
+
+    auto worst_gate_slack = [&](const Database& latch_db, AnalysisType analysis, TimingCheckType check_type) {
+      std::optional<double> worst;
+      for (const auto& group : latch_db.pathGroups()) {
+        const auto ep = group.endpointPaths().find("gate:E");
+        if (ep == group.endpointPaths().end()) {
+          continue;
+        }
+        for (const auto& path : ep->second) {
+          if (path.get_analysis_type() == analysis && path.get_check_type() == check_type) {
+            if (!worst || path.get_slack() < *worst) {
+              worst = path.get_slack();
+            }
+          }
+        }
+      }
+      return worst;
+    };
+
+    auto max_gate_arrival = [&](const Database& latch_db) {
+      std::optional<double> max_arrival;
+      const auto& reg_map = latch_db.graph().points().at("gate:E").get_path_state_map().at(AnalysisType::kMax).at(PathSourceType::kRegister);
+      for (const auto& [edge, states] : reg_map) {
+        (void) edge;
+        for (const auto& [tag, state] : states) {
+          (void) tag;
+          if (!max_arrival || state.get_arrival() > *max_arrival) {
+            max_arrival = state.get_arrival();
+          }
+        }
+      }
+      return max_arrival;
+    };
+
+    // 1. Glitch-free rising-FF -> LATN (opens on fall @ 5.0) -> AND clock gate.
+    {
+      const auto latch_db = analyze_latch_gating(true, false, 0.1);
+      const auto hold_slack = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      const auto setup_slack = worst_gate_slack(latch_db, AnalysisType::kMax, TimingCheckType::kClockGatingSetup);
+      require(hold_slack && *hold_slack >= 0.0, "closed LATN leaked early rising-FF launch to clock_gating_hold");
+      require(setup_slack && *setup_slack >= 0.0, "LATN clock_gating_setup did not publish passing path");
+    }
+
+    // 2. Mis-phased rising-FF -> LATP (opens on rise @ 0.0) -> AND clock gate.
+    {
+      const auto latch_db = analyze_latch_gating(true, true, 0.1);
+      const auto hold_slack = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold_slack && *hold_slack < -4.0, "transparent LATP hid real clock_gating_hold violation");
+    }
+
+    // 3. Time borrowing through LATN (t_D = 5.7 > open @ 5.0).
+    {
+      const auto latch_db = analyze_latch_gating(true, false, 5.5);
+      const auto hold_slack = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      const auto arrival = max_gate_arrival(latch_db);
+      require(hold_slack && *hold_slack >= 0.0, "time-borrowing LATN path regressed clock_gating_hold");
+      require(arrival && *arrival > 5.8, "time-borrowing LATN path was clamped to opening edge");
+    }
+
+    // 4. Phase wrap-around: falling-FF (@ 5.0, t_D = 5.2) -> LATP (opens on rise @ 0.0 -> wraps to 10.0) -> OR clock gate.
+    {
+      const auto latch_db = analyze_latch_gating(false, true, 0.0, false);
+      const auto hold_slack = worst_gate_slack(latch_db, AnalysisType::kMin, TimingCheckType::kClockGatingHold);
+      require(hold_slack && *hold_slack >= 0.0, "closed LATP leaked falling-FF launch after phase wrap");
+      for (const auto& [analysis, sources] : latch_db.graph().points().at("latch:Q").get_path_state_map()) {
+        (void) analysis;
+        for (const auto& [source, edges] : sources) {
+          (void) source;
+          for (const auto& [edge, states] : edges) {
+            (void) edge;
+            for (const auto& [tag, state] : states) {
+              (void) tag;
+              require(state.get_start_point() != "ff_launch:CK" && state.get_start_point() != "ff_launch:Q",
+                      "closed LATP propagated ff_launch state past wrapped opening edge");
+            }
+          }
+        }
+      }
+    }
+  }
 }

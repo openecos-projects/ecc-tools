@@ -17,6 +17,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -69,6 +70,7 @@ class TimingStateQuery
   bool isSequentialClockPin(const std::string& pin_name);
   bool isDisableArc(Arc& arc);
   bool shouldStopDataPropagation(Arc& arc);
+  std::optional<double> resolveDataArcLaunchArrival(Arc& arc, const TimingPathState& source_path_state, AnalysisType analysis_type);
   double getClockArrival(const std::string& pin_name, AnalysisType analysis_type);
   double getClockArrival(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type);
   double getClockArrival(const std::string& pin_name, std::string_view clock_name, AnalysisType analysis_type, TransType trans_type,

@@ -115,7 +115,11 @@ void PathSearcher::buildPathDiversionState(AnalysisType analysis_type, PathSourc
   Arc& diversion_arc = database.graph().arcs()[diversion_arc_idx];
   TransType sink_trans_type = path_trans_type_list[sink_idx];
   double diversion_arc_delay = _query.getDataArcDelay(diversion_arc, analysis_type, input_trans_type, sink_trans_type);
-  double arrival = _query.roundTime(source_path_state.get_arrival() + diversion_arc_delay);
+  const auto launch_arrival = _query.resolveDataArcLaunchArrival(diversion_arc, source_path_state, analysis_type);
+  if (!launch_arrival) {
+    return;
+  }
+  double arrival = _query.roundTime(*launch_arrival + diversion_arc_delay);
   std::string predecessor = diversion_arc.get_source_pin();
   TimingPathState* current_path_state = updateDiversionPathState(path_pin_name_list[sink_idx], analysis_type, source_type, sink_trans_type, source_path_state,
                                                                  predecessor, diversion_arc_idx, diversion_arc_delay, input_trans_type, arrival);
