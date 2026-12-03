@@ -10,6 +10,9 @@ namespace python_interface {
 void register_eccdb(pybind11::module_& module)
 {
   auto sdk_module = module.def_submodule("eccdb", "Native EccDB database and design tools.");
+  sdk_module.attr("NATIVE_DEF_GZIP") = true;
+  sdk_module.attr("NATIVE_THREAD_OVERRIDES") = true;
+  sdk_module.attr("GDS_EXPORT_REPORT") = true;
   sdk::DatabaseClass database(sdk_module, "Database");
   sdk::bindCoreTypes(sdk_module, database);
   sdk::bindTechLib(sdk_module, database);

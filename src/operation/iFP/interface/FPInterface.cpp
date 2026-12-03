@@ -359,69 +359,25 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   }
 
   nlohmann::json config_json;
-  try {
-    config_file_stream >> config_json;
-    if (!config_json.is_object()) {
-      FPLOG.error(Loc::current(), "The iFP config must be a JSON object.");
-    }
-    checkKeys(config_json, {"ifp", "macro_placer", "die_builder", "io_placer", "phy_placer", "pdn_generator"}, "config");
+  config_file_stream >> config_json;
+  std::filesystem::path config_directory_path = config_file_path.parent_path();
 
-    std::filesystem::path config_directory_path = config_file_path.parent_path();
-    nlohmann::json& ifp_json = config_json["ifp"];
-    checkKeys(ifp_json, {"temp_directory_path", "thread_number"}, "ifp");
-    config.temp_directory_path = resolveTempDirectory(config_file_path, ifp_json.at("temp_directory_path").get<std::string>());
-    config.thread_number = positiveInteger(ifp_json.at("thread_number"), "ifp.thread_number");
+  nlohmann::json& ifp_json = config_json["ifp"];
+  checkKeys(ifp_json, {"temp_directory_path", "thread_number"}, "ifp");
+  config.temp_directory_path = FPUTIL.getAbsolutePath(config_directory_path, ifp_json["temp_directory_path"].get<std::string>());
+  if (config_map.contains("-thread_number")) {
+    config.thread_number = std::max(FPUTIL.getConfigValue<int32_t>(config_map, "-thread_number", config.thread_number), 1);
+  } else {
+    config.thread_number = std::max(ifp_json["thread_number"].get<int32_t>(), 1);
+  }
 
-    nlohmann::json& macro_placer_json = config_json["macro_placer"];
-    checkKeys(macro_placer_json,
-              {"mode", "file_path", "macro_placement_halo", "macro_routing_halo", "adaptive_halo_spacing", "dynamic_halo", "sole_layer_blockage",
-               "macro_placement_halo_explicit", "spacing_micron", "route_bottom_layer", "route_top_layer"},
-              "macro_placer");
-    config.macro_adaptive_halo_spacing = macro_placer_json.value("adaptive_halo_spacing", false);
-    config.macro_dynamic_halo = macro_placer_json.value("dynamic_halo", false);
-    config.macro_sole_layer_blockage = macro_placer_json.value("sole_layer_blockage", false);
-    config.macro_placement_halo_explicit = macro_placer_json.value("macro_placement_halo_explicit", false);
-    config.macro_spacing_micron
-        = macro_placer_json.contains("spacing_micron") ? number(macro_placer_json.at("spacing_micron"), "macro_placer.spacing_micron", -1.0) : -1.0;
-    config.macro_route_bottom_layer = macro_placer_json.value("route_bottom_layer", "");
-    config.macro_route_top_layer = macro_placer_json.value("route_top_layer", "");
-    // Older ECC configurations write mode; placement is now selected by file_path.
-    if (macro_placer_json.contains("mode")) {
-      std::string mode = macro_placer_json["mode"].get<std::string>();
-      if (mode != "auto" && mode != "file") {
-        FPLOG.error(Loc::current(), "Unknown macro_placer.mode '", mode, "'. Expected auto or file.");
-      }
-    }
-    std::string macro_file_path = macro_placer_json.value("file_path", "");
-    config.input_macro_path = macro_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, macro_file_path);
-    config.macro_placement_halo = number(macro_placer_json.at("macro_placement_halo"), "macro_placer.macro_placement_halo", 0.0);
-    config.macro_routing_halo = number(macro_placer_json.at("macro_routing_halo"), "macro_placer.macro_routing_halo", 0.0);
-
-    nlohmann::json& die_builder_json = config_json["die_builder"];
-    checkKeys(die_builder_json, {"mode", "site_name", "margin", "die_util", "die_size"}, "die_builder");
-    config.die_mode = GetDieModeByName()(die_builder_json["mode"].get<std::string>());
-    config.die_site_name = die_builder_json["site_name"].get<std::string>();
-    nlohmann::json& die_margin_json = die_builder_json["margin"];
-    checkKeys(die_margin_json, {"left_micron", "right_micron", "top_micron", "bottom_micron"}, "die_builder.margin");
-    config.die_margin_left_micron = number(die_margin_json.at("left_micron"), "die_builder.margin.left_micron", 0.0);
-    config.die_margin_right_micron = number(die_margin_json.at("right_micron"), "die_builder.margin.right_micron", 0.0);
-    config.die_margin_top_micron = number(die_margin_json.at("top_micron"), "die_builder.margin.top_micron", 0.0);
-    config.die_margin_bottom_micron = number(die_margin_json.at("bottom_micron"), "die_builder.margin.bottom_micron", 0.0);
-    if (config.die_mode == DieMode::kDieUtil || die_builder_json.contains("die_util")) {
-      nlohmann::json& die_util_json = die_builder_json["die_util"];
-      checkKeys(die_util_json, {"aspect_ratio", "utilization"}, "die_builder.die_util");
-      if (config.die_mode == DieMode::kDieUtil) {
-        config.die_aspect_ratio = number(die_util_json.at("aspect_ratio"), "die_builder.die_util.aspect_ratio", 0.0, false);
-        config.die_utilization = number(die_util_json.at("utilization"), "die_builder.die_util.utilization", 0.0, false, 1.0);
-      }
-    }
-    if (config.die_mode == DieMode::kDieSize || die_builder_json.contains("die_size")) {
-      nlohmann::json& die_size_json = die_builder_json["die_size"];
-      checkKeys(die_size_json, {"width_micron", "height_micron"}, "die_builder.die_size");
-      if (config.die_mode == DieMode::kDieSize) {
-        config.die_width_micron = number(die_size_json.at("width_micron"), "die_builder.die_size.width_micron", 0.0, false);
-        config.die_height_micron = number(die_size_json.at("height_micron"), "die_builder.die_size.height_micron", 0.0, false);
-      }
+  nlohmann::json& macro_placer_json = config_json["macro_placer"];
+  checkKeys(macro_placer_json, {"mode", "file_path", "macro_placement_halo", "macro_routing_halo"}, "macro_placer");
+  // Older ECC configurations write mode; placement is now selected by file_path.
+  if (macro_placer_json.contains("mode")) {
+    std::string mode = macro_placer_json["mode"].get<std::string>();
+    if (mode != "auto" && mode != "file") {
+      FPLOG.error(Loc::current(), "Unknown macro_placer.mode '", mode, "'. Expected auto or file.");
     }
 
     nlohmann::json& io_placer_json = config_json["io_placer"];

@@ -3,7 +3,6 @@
 
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
-#include <zlib.h>
 
 #include <array>
 #include <cstdlib>
@@ -24,7 +23,6 @@
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
 #include "design/geometry/DesignInstanceSpatialIndex.h"
-#include "file_utils.h"
 #include "gds/GdsDesignExporter.h"
 #include "geometry/GeometryQueryService.h"
 #include "geometry/PhysicalDesignService.h"
@@ -103,8 +101,11 @@ void writeLegacyBinary(Database& db, const Path& technology, const Path& library
 }
 
 void writeBinary(Database& db, const Path& path, const py::object& domain, const py::object& codec, bool include_render,
-                 bool include_overview)
+                 bool include_overview, int compression_threads)
 {
+  if (compression_threads < 0) {
+    throw py::value_error("compression_threads must be non-negative");
+  }
   // The previous three-path overload also accepted strings positionally.
   // Existing path arguments can be distinguished from the v3 option names.
   if (py::hasattr(domain, "__fspath__")) {
@@ -125,8 +126,10 @@ void writeBinary(Database& db, const Path& path, const py::object& domain, const
                                             {"design", Domain::kDesign},
                                             {"bundle", Domain::kBundle}});
   const auto compression = option<Codec>(codec, {{"none", Codec::kNone}, {"zstd", Codec::kZstd}, {"zlib", Codec::kZlib}});
+  v3::BinaryWriteOptions options{compression, include_render, include_overview};
+  options.compression_threads = static_cast<std::size_t>(compression_threads);
   const auto session = db.sessionHandle();
-  v3::BinaryV3Archive::save(path, *session, kind, {compression, include_render, include_overview});
+  v3::BinaryV3Archive::save(path, *session, kind, options);
 }
 
 std::shared_ptr<Database> openLefs(const std::vector<Path>& files)
@@ -143,36 +146,11 @@ std::shared_ptr<Database> openLefs(const std::vector<Path>& files)
   return db;
 }
 
-void importDef(DefDesignImporter& importer, const Path& path)
-{
-  if (path.extension() != ".gz") {
-    importer.import(path);
-    return;
-  }
-  std::unique_ptr<gzFile_s, decltype(&gzclose)> input(gzopen(path.c_str(), "rb"), gzclose);
-  if (!input)
-    throw std::runtime_error("cannot open compressed DEF: " + path.string());
-  const ScratchDirectory scratch;
-  const auto target = scratch.path / path.stem();
-  std::ofstream output(target, std::ios::binary);
-  output.exceptions(std::ios::failbit | std::ios::badbit);
-  std::array<char, 64 * 1024> buffer;
-  int count;
-  while ((count = gzread(input.get(), buffer.data(), buffer.size())) > 0)
-    output.write(buffer.data(), count);
-  const auto close_status = gzclose(input.release());
-  if (count < 0 || close_status != Z_OK) {
-    throw std::runtime_error("cannot decompress DEF: " + path.string());
-  }
-  output.close();
-  importer.import(target);
-}
-
 std::shared_ptr<Database> openLefDef(const std::vector<Path>& files, const Path& path)
 {
   auto db = openLefs(files);
   DefDesignImporter importer(db->session().design());
-  importDef(importer, path);
+  importer.import(path);
   for (const auto& diagnostic : importer.diagnostics()) {
     if (!diagnostic.stored_in_def_extensions) {
       db->diagnostics.push_back({"DEF", diagnostic.statement, diagnostic.occurrence_count});
@@ -596,14 +574,12 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "verilog_file"_a, "top_module"_a = "", "flatten_hierarchy"_a = true)
       .def(
           "write_def", [](Database& database, const Path& path) { DefDesignExporter(database.session().design()).write(path); }, "path"_a)
-      .def("replay_geometry", [](Database& database) {
-        return ecc::replay::geometry(PhysicalDesignService{database.context()}).dump();
-      })
+      .def("replay_geometry", [](Database& database) { return ecc::replay::geometry(PhysicalDesignService{database.context()}).dump(); })
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
       .def("eval_map", evalMap, "json_path"_a = py::none(), "work_dir"_a = py::none(), "threads"_a = 1)
-      .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd", py::kw_only(),
-           "include_render"_a = true, "include_overview"_a = true)
+      .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd", py::kw_only(), "include_render"_a = true,
+           "include_overview"_a = true, py::arg("compression_threads") = 0)
       .def("write_binary", writeLegacyBinary, "technology"_a, "library"_a, "design"_a)
       .def(
           "write_verilog",
@@ -614,11 +590,16 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "path"_a, "exclude_cell_names"_a = py::set(), "include_power_ground"_a = false)
       .def(
           "write_gds",
-          [](Database& database, const Path& path, const Path& map, const std::vector<Path>& libraries) {
+          [](Database& database, const Path& path, const Path& map, const std::vector<Path>& libraries, bool return_report) -> py::object {
             const auto& session = database.session();
-            GdsDesignExporter(session.technology(), session.library(), session.design()).write(path, {map, libraries});
+            GdsDesignExportReport report;
+            GdsDesignExporter(session.technology(), session.library(), session.design())
+                .write(path, {map, libraries}, return_report ? &report : nullptr);
+            if (return_report)
+              return py::dict("abstract_masters"_a = report.abstract_masters);
+            return py::none();
           },
-          "path"_a, "layer_map"_a = "", "lib_gds_paths"_a = py::tuple())
+          "path"_a, "layer_map"_a = "", "lib_gds_paths"_a = py::tuple(), py::kw_only(), "return_report"_a = false)
       .def(
           "write_abstract_lef",
           [](Database& database, const Path& path) {

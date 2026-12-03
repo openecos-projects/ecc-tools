@@ -36,8 +36,7 @@ target_include_directories(py_eccdb PRIVATE
     ${PROJECT_SOURCE_DIR}/src/database/eccdb/io
     ${PROJECT_SOURCE_DIR}/src/database/eccdb/storage
 )
-find_package(ZLIB REQUIRED)
-target_link_libraries(py_eccdb PRIVATE eccdb_replay EccDB::viewer eccdb_binary_v3 eccdb_place_adapter eccdb_irt_adapter ZLIB::ZLIB)
+target_link_libraries(py_eccdb PRIVATE eccdb_replay EccDB::viewer eccdb_binary_v3 eccdb_place_adapter eccdb_irt_adapter)
 
 if(ECCDB_BUILD_TESTS AND TARGET eccdb_lef_import AND TARGET eccdb_def_import)
     add_test(NAME eccdb_service_bindings_smoke

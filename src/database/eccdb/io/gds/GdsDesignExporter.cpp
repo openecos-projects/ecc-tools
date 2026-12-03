@@ -361,8 +361,10 @@ class ExportGeometry
 
 }  // namespace
 
-void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions& options) const
+void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions& options, GdsDesignExportReport* report) const
 {
+  if (report)
+    report->abstract_masters.clear();
   if (!stream)
     throw std::invalid_argument("GDSII output stream is not writable");
   const PhysicalDesignService physical(_technology, _library, _design);
@@ -415,15 +417,28 @@ void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions
   writer.finish();
   if (!stream)
     throw std::runtime_error("failed to write GDSII output stream");
+  if (report) {
+    std::vector<std::string> names;
+    names.reserve(abstract_masters.size());
+    // The unique structure names are ordered by the common Master_ prefix plus the LEF name.
+    for (const auto& [name, id] : abstract_masters)
+      names.push_back(physical.master(id).name);
+    report->abstract_masters = std::move(names);
+  }
 }
 
-void GdsDesignExporter::write(const std::filesystem::path& path, const GdsDesignExportOptions& options) const
+void GdsDesignExporter::write(const std::filesystem::path& path, const GdsDesignExportOptions& options, GdsDesignExportReport* report) const
 {
+  if (report)
+    report->abstract_masters.clear();
+  GdsDesignExportReport pending;
   std::ofstream stream(path, std::ios::binary);
-  write(stream, options);
+  write(stream, options, report ? &pending : nullptr);
   stream.close();
   if (!stream)
     throw std::runtime_error("failed to close GDSII output: " + path.string());
+  if (report)
+    *report = std::move(pending);
 }
 
 }  // namespace eccdb

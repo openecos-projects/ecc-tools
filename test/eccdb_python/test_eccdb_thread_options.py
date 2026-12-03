@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: MulanPSL-2.0
+# Copyright (c) 2026 Peng Cheng Laboratory
+
+import ctypes
+import json
+from pathlib import Path
+
+import ecc_py
+import pytest
+from ecc_py import eccdb
+
+TEST_ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = TEST_ROOT / "native" / "fixtures" / "ilvs-ecc-py"
+GCD_CONFIG = TEST_ROOT / "fixtures" / "gcd" / "v2" / "config"
+
+
+@pytest.fixture
+def lefs():
+    return [FIXTURE / "tech.lef", FIXTURE / "cells.lef"]
+
+
+@pytest.fixture
+def db(lefs):
+    return eccdb.Database.open_lef_def(lefs, FIXTURE / "design.def")
+
+
+@pytest.fixture
+def openmp():
+    runtime = ctypes.CDLL(ecc_py.__file__)
+    runtime.omp_set_num_threads.restype = None
+    previous = runtime.omp_get_max_threads()
+    runtime.omp_set_num_threads(3)
+    try:
+        yield runtime
+    finally:
+        runtime.omp_set_num_threads(previous)
+
+
+@pytest.mark.parametrize("tool", ["fp", "rcx"])
+@pytest.mark.parametrize("value", [0, -1, "bad", "2", True, 2.0, 2**31])
+def test_native_stage_rejects_invalid_threads(db, tmp_path, tool, value):
+    config = tmp_path / f"{tool}.json"
+    config.write_text("{}")
+    with pytest.raises(ValueError, match="thread_number"):
+        getattr(db, f"run_{tool}")(config, options={"thread_number": value})
+
+
+@pytest.mark.parametrize("tool", ["fp", "rcx"])
+def test_native_stage_rejects_unknown_options(db, tmp_path, tool):
+    config = tmp_path / f"{tool}.json"
+    config.write_text("{}")
+    with pytest.raises(ValueError, match=f"{tool} configuration overrides are unsupported"):
+        getattr(db, f"run_{tool}")(config, options={"unknown": 2})
+
+
+def test_run_fp_rejects_mixed_type_thread_aliases(db, tmp_path):
+    config = tmp_path / "fp.json"
+    config.write_text("{}")
+    with pytest.raises(ValueError, match="conflicting aliases"):
+        db.run_fp(config, options={"-thread_number": 2.0, "thread_number": 2})
+
+
+@pytest.mark.parametrize("include_thread_number", [False, True], ids=["omitted", "null"])
+def test_run_fp_with_thread_override(lefs, tmp_path, openmp, include_thread_number):
+    assert eccdb.NATIVE_THREAD_OVERRIDES is True
+    db = eccdb.Database.open_lef_verilog(lefs, FIXTURE / "reference.v", "top")
+    settings = json.loads((GCD_CONFIG / "floorplan_ecc.json").read_text())
+    settings["ifp"].pop("thread_number")
+    if include_thread_number:
+        settings["ifp"]["thread_number"] = None
+    settings["macro_placer"]["file_path"] = ""
+    settings["die_builder"].update(mode="die_size", site_name="CORE")
+    settings["io_placer"]["io_layer_list"] = ["M1"]
+    config = tmp_path / "fp.json"
+    config.write_text(json.dumps(settings))
+
+    db.run_fp(config, options={"simple": True, "thread_number": 2})
+    assert openmp.omp_get_max_threads() == 2
+    assert db.floorplan.core_bounds is not None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"thread_number": 2},
+        {"thread_num": 2},
+        {"-thread_number": 2},
+        {"-thread_num": 2},
+        {"thread_number": 2, "thread_num": 2},
+    ],
+)
+def test_run_rcx_with_thread_override(lefs, tmp_path, options, openmp):
+    rcx_lefs = [tmp_path / lef.name for lef in lefs]
+    for source, destination in zip(lefs, rcx_lefs, strict=True):
+        destination.write_text(source.read_text().replace("M1", "MET1"))
+    definition = tmp_path / "routed.def"
+    definition.write_text(
+        (FIXTURE / "design.def")
+        .read_text()
+        .replace(" M1", " MET1")
+        .replace(
+            "COMPONENTS 2",
+            "TRACKS X 50 DO 20 STEP 200 LAYER MET1 ;\n"
+            "TRACKS Y 100 DO 5 STEP 200 LAYER MET1 ;\nCOMPONENTS 2",
+        )
+    )
+    db = eccdb.Database.open_lef_def(rcx_lefs, definition)
+    settings = json.loads((GCD_CONFIG / "rcx_ecc.json").read_text())
+    settings["thread_num"] = None
+    settings["mapping_file"] = str(TEST_ROOT / settings["mapping_file"])
+    for corner in settings["corners"]:
+        for key in ("itf_file", "captab_file"):
+            corner[key] = str(TEST_ROOT / corner[key])
+    config = tmp_path / "rcx.json"
+    config.write_text(json.dumps(settings))
+
+    db.run_rcx(config, options=options)
+    assert openmp.omp_get_max_threads() == min(
+        2, openmp.omp_get_num_procs(), openmp.omp_get_thread_limit()
+    )
+    output = tmp_path / "output"
+    log = (output / "rcx.log").read_text()
+    assert "RCX config 'thread_num' must be a positive integer" not in log
+    assert (output / "spef_writer/top_TYPICAL_25C.spef").is_file()
+
+
+def test_run_rcx_rejects_conflicting_thread_aliases(db, tmp_path):
+    config = tmp_path / "rcx.json"
+    config.write_text("{}")
+    with pytest.raises(ValueError, match="conflicting aliases"):
+        db.run_rcx(config, options={"thread_number": 2, "thread_num": 3})
+    with pytest.raises(ValueError, match="conflicting aliases"):
+        db.run_rcx(config, options={"-thread_number": 2, "thread_num": 3})
+    with pytest.raises(ValueError, match="thread_num"):
+        db.run_rcx(config, options={"thread_number": 2, "thread_num": True})

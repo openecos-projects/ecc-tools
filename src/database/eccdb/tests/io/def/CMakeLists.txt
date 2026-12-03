@@ -17,6 +17,17 @@ target_link_libraries(eccdb_def_design_roundtrip_test
 
 gtest_discover_tests(eccdb_def_design_roundtrip_test)
 
+add_executable(eccdb_def_gzip_roundtrip_test DefGzipRoundTripTest.cpp)
+eccdb_storage_target(eccdb_def_gzip_roundtrip_test)
+target_link_libraries(eccdb_def_gzip_roundtrip_test
+  PRIVATE
+    eccdb_def_import
+    eccdb_def_export
+    GTest::gtest_main
+    ZLIB::ZLIB
+)
+gtest_discover_tests(eccdb_def_gzip_roundtrip_test)
+
 if(TARGET eccdb_lef_import)
   add_executable(eccdb_def58_extensions_test Def58ExtensionsTest.cpp)
   target_link_libraries(eccdb_def58_extensions_test PRIVATE eccdb_database_owner eccdb_def_export GTest::gtest_main)

@@ -230,6 +230,17 @@ using ConfigMap = std::map<std::string, std::any>;
   return result;
 }
 
+[[nodiscard]] int32_t positiveThreadNumber(const Json& value, std::string_view key)
+{
+  if (value.is_number_integer()) {
+    const auto count = jsonInt32(value, key);
+    if (count > 0) {
+      return count;
+    }
+  }
+  throw std::invalid_argument("EccDB option '" + std::string{key} + "' must be a positive int32");
+}
+
 [[nodiscard]] std::string configKey(std::string key)
 {
   if (key.empty()) {
@@ -241,12 +252,14 @@ using ConfigMap = std::map<std::string, std::any>;
   return key;
 }
 
-[[nodiscard]] Json canonicalizeToolOptions(const Json& options, const std::string_view source)
+[[nodiscard]] Json canonicalizeToolOptions(const Json& options, const std::string_view source, std::string_view tool = {})
 {
   Json result = Json::object();
   for (auto it = options.begin(); it != options.end(); ++it) {
     const std::string key = isFrontendKey(it.key()) ? undashed(it.key()) : configKey(it.key());
-    if (const auto existing = result.find(key); existing != result.end() && *existing != it.value()) {
+    if (const auto existing = result.find(key);
+        existing != result.end()
+        && (*existing != it.value() || (tool == "fp" && key == "-thread_number" && existing->type() != it->type()))) {
       throw std::invalid_argument("EccDB " + std::string{source} + " contains conflicting aliases for option '" + key + "'");
     }
     result[key] = it.value();
@@ -475,16 +488,18 @@ void runFp(eccdb::DatabaseContext& context, const std::filesystem::path& config,
   if (!std::filesystem::is_regular_file(config)) {
     throw std::invalid_argument("fp configuration does not exist: " + config.string());
   }
+  ConfigMap init_config{{"-config", config.string()}};
   for (auto it = options.begin(); it != options.end(); ++it) {
-    const auto key = undashed(it.key());
-    if (key != "simple") {
+    if (it.key() == "-thread_number") {
+      init_config.emplace("-thread_number", positiveThreadNumber(it.value(), "thread_number"));
+    } else if (it.key() != "simple") {
       throw std::invalid_argument("fp configuration overrides are unsupported; update its iFP JSON file instead");
     }
   }
   auto& interface = FPI;
   runNativeStage([&] { interface.abortFP(); }, [&] { eccdb::adapters::bindFpSource(interface, nullptr); }, [&] {
     eccdb::adapters::bindFpSource(interface, &context);
-    interface.initFP({{"-config", config.string()}});
+    interface.initFP(init_config);
     if (boolOption(options, "simple")) {
       interface.runSimpleFP();
     } else {
@@ -572,13 +587,26 @@ void runRcx(eccdb::DatabaseContext& context, const std::filesystem::path& config
   if (!std::filesystem::is_regular_file(config)) {
     throw std::invalid_argument("RCX is not supported without an existing native iRCX JSON configuration path");
   }
-  if (!options.empty()) {
-    throw std::invalid_argument("rcx configuration overrides are unsupported; update its iRCX JSON file instead");
+  std::optional<int32_t> thread_number;
+  for (auto it = options.begin(); it != options.end(); ++it) {
+    const auto key = undashed(it.key());
+    if (key != "thread_number" && key != "thread_num") {
+      throw std::invalid_argument("rcx configuration overrides are unsupported; update its iRCX JSON file instead");
+    }
+    const auto requested = positiveThreadNumber(it.value(), key);
+    if (thread_number && *thread_number != requested) {
+      throw std::invalid_argument("EccDB tool options contain conflicting aliases for option 'thread_number'");
+    }
+    thread_number = requested;
+  }
+  ConfigMap init_config{{"-config", config.string()}};
+  if (thread_number) {
+    init_config.emplace("-thread_number", *thread_number);
   }
   auto& interface = RCXI;
   runNativeStage([&] { interface.abortRCX(); }, [&] { eccdb::adapters::bindRcxSource(interface, nullptr); }, [&] {
     eccdb::adapters::bindRcxSource(interface, &context);
-    interface.initRCX({{"-config", config.string()}});
+    interface.initRCX(init_config);
     interface.runRCX();
     interface.destroyRCX();
   });
@@ -806,7 +834,7 @@ void runTool(eccdb::DatabaseContext& context, const std::string& requested_tool,
     return;
   }
   if (tool == "fp" || tool == "cts") {
-    const Json options = canonicalizeToolOptions(raw_options, "tool options");
+    const Json options = canonicalizeToolOptions(raw_options, "tool options", tool);
     if (tool == "cts") {
       for (auto it = options.begin(); it != options.end(); ++it) {
         if (!isFrontendKey(it.key())) {

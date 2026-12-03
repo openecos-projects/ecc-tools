@@ -9,14 +9,13 @@
 #include <algorithm>
 #include <charconv>
 #include <fstream>
-#include <limits>
 #include <map>
 #include <stdexcept>
-#include <streambuf>
 #include <string_view>
 #include <utility>
 
 #include "design/DesignStore.h"
+#include "detail/GzipStreamBuf.h"
 #include "library/LibraryStore.h"
 
 namespace eccdb {
@@ -282,60 +281,6 @@ class NetlistWriter
   std::map<std::string_view, std::string_view> _inout_names;
 };
 
-class GzipBuffer : public std::streambuf
-{
- public:
-  explicit GzipBuffer(const std::filesystem::path& path) : _file(gzopen(path.c_str(), "wb"))
-  {
-    if (!_file) {
-      throw std::runtime_error("cannot open gzip Verilog output: " + path.string());
-    }
-    setp(_buffer, _buffer + sizeof(_buffer));
-  }
-
-  ~GzipBuffer() override
-  {
-    if (_file) {
-      gzclose(_file);
-    }
-  }
-
-  void close()
-  {
-    const auto flush = sync();
-    const auto result = gzclose(std::exchange(_file, nullptr));
-    if (flush != 0 || result != Z_OK) {
-      throw std::runtime_error("failed to finish gzip Verilog output");
-    }
-  }
-
- private:
-  int sync() override
-  {
-    const auto size = static_cast<unsigned>(pptr() - pbase());
-    if (size != 0 && gzwrite(_file, _buffer, size) != static_cast<int>(size)) {
-      return -1;
-    }
-    setp(_buffer, _buffer + sizeof(_buffer));
-    return 0;
-  }
-
-  int_type overflow(int_type ch) override
-  {
-    if (sync() != 0) {
-      return traits_type::eof();
-    }
-    if (!traits_type::eq_int_type(ch, traits_type::eof())) {
-      *pptr() = traits_type::to_char_type(ch);
-      pbump(1);
-    }
-    return traits_type::not_eof(ch);
-  }
-
-  gzFile _file;
-  char _buffer[32768];
-};
-
 }  // namespace
 
 void VerilogNetlistExporter::write(std::ostream& output, const DesignStore& design, const LibraryStore& library,
@@ -351,10 +296,16 @@ void VerilogNetlistExporter::write(const std::filesystem::path& path, const Desi
                                    const VerilogExportOptions& options)
 {
   if (path.extension() == ".gz") {
-    GzipBuffer buffer(path);
+    const auto file = gzopen(path.c_str(), "wb");
+    if (!file) {
+      throw std::runtime_error("cannot open gzip Verilog output: " + path.string());
+    }
+    io_detail::GzipOutputBuffer buffer(file);
     std::ostream output(&buffer);
     write(output, design, library, options);
-    buffer.close();
+    if (!buffer.finish()) {
+      throw std::runtime_error("failed to finish gzip Verilog output");
+    }
     return;
   }
 

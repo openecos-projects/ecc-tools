@@ -12,7 +12,6 @@
 #include <deque>
 #include <exception>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -51,6 +50,7 @@
 #include "design/routing/component/WireRouting.h"
 #include "design/via/component/ViaComponents.h"
 #include "def/detail/DefParserMutex.h"
+#include "def/detail/GzipDef.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "library/site/model/SiteComponents.h"
@@ -693,16 +693,6 @@ DesignWireId createParsedWire(DirectContext& context, ParsedWire parsed)
   for (const auto& path : parsed.paths) appendParsedPathShapes(context, parsed.component, path);
   return routing.createWire(std::move(parsed.component));
 }
-
-struct FileCloser
-{
-  void operator()(FILE* file) const noexcept
-  {
-    if (file != nullptr) {
-      static_cast<void>(std::fclose(file));
-    }
-  }
-};
 
 template <typename Id, typename Component>
 entt::dense_map<std::string, Id> componentNameMap(const auto& registry)
@@ -1797,10 +1787,8 @@ void parseDirectFile(const std::filesystem::path& path, DirectContext& context)
   context.masters = componentNameMap<LibraryCellMasterId, LibraryCellMaster>(library);
 
   DirectParserSession session;
-  std::unique_ptr<FILE, FileCloser> file(std::fopen(path.c_str(), "r"));
-  if (!file) throw std::runtime_error("cannot open DEF file: " + path.string());
   context.callback_failure = nullptr;
-  const auto result = defrRead(file.get(), path.c_str(), &context, 1);
+  const auto result = def_detail::readDefFile(path, &context);
   if (context.callback_failure) std::rethrow_exception(context.callback_failure);
   if (result != 0) throw std::runtime_error("SI2 failed to parse DEF file: " + path.string());
   if (context.current_group) throw std::runtime_error("SI2 completed with an unterminated GROUP");
