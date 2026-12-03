@@ -94,34 +94,34 @@ bool FeatureParser::buildSummary(std::string json_path)
 /**
  * if step = "", only save idb summary
  */
-bool FeatureParser::buildTools(std::string json_path, std::string step)
+bool FeatureParser::buildTools(std::string json_path, std::string step, const std::optional<CTSSummary>& cts_summary)
 {
-  if (json_path.empty() || step.empty()) {
+  if (json_path.empty() || step.empty() || (step == "cts" && !cts_summary)) {
     return false;
   }
 
   using SummaryBuilder = std::function<json()>;
-  auto stepToBuilder = std::unordered_map<std::string, SummaryBuilder>{{"placement", [this, step]() { return buildSummaryPL(step); }},
-                                                                       {"legalization", [this, step]() { return buildSummaryPL(step); }},
-                                                                       {"filler", [this, step]() { return buildSummaryPL(step); }},
-                                                                       {"cts", [this]() { return buildSummaryCTS(); }},
-                                                                       {"optDrv", [this, step]() { return buildSummaryTO(step); }},
-                                                                       {"optHold", [this, step]() { return buildSummaryTO(step); }},
-                                                                       {"optSetup", [this, step]() { return buildSummaryTO(step); }},
-                                                                       {"sta", [this]() { return buildSummarySTA(); }},
-                                                                       {"drc", [this]() { return buildSummaryDRC(); }},
-                                                                       {"routing", [this]() { return buildSummaryRT(); }}};
+  auto stepToBuilder
+      = std::unordered_map<std::string, SummaryBuilder>{{"placement", [this, step]() { return buildSummaryPL(step); }},
+                                                        {"legalization", [this, step]() { return buildSummaryPL(step); }},
+                                                        {"filler", [this, step]() { return buildSummaryPL(step); }},
+                                                        {"cts", [this, &cts_summary]() { return buildSummaryCTS(*cts_summary); }},
+                                                        {"optDrv", [this, step]() { return buildSummaryTO(step); }},
+                                                        {"optHold", [this, step]() { return buildSummaryTO(step); }},
+                                                        {"optSetup", [this, step]() { return buildSummaryTO(step); }},
+                                                        {"sta", [this]() { return buildSummarySTA(); }},
+                                                        {"drc", [this]() { return buildSummaryDRC(); }},
+                                                        {"routing", [this]() { return buildSummaryRT(); }}};
 
   const auto builder_it = stepToBuilder.find(step);
   if (builder_it == stepToBuilder.end()) {
     return false;
   }
 
-  std::ofstream& file_stream = ecc::getOutputFileStream(json_path);
   json root;
-
   root[step] = builder_it->second();
 
+  std::ofstream& file_stream = ecc::getOutputFileStream(json_path);
   file_stream << std::setw(4) << root;
 
   ecc::closeFileStream(file_stream);

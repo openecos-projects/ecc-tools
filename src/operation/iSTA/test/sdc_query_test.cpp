@@ -34,6 +34,22 @@ int main(int, char** argv)
     throw std::runtime_error("Tcl regexp/filter semantics changed");
   if (parseObjectPatterns(interp, "{bus[0]} DATA", false) != std::vector<std::string>{"bus[0]", "DATA"})
     throw std::runtime_error("Tcl list parsing changed");
+  auto& network = db.network();
+  network.nets()["DATA"].set_net_name("DATA");
+  network.nets()["port_net"].set_pin_name_list({"DATA"});
+  network.pins().at("DATA").set_net_name("port_net");
+  network.nets()["output_net"].set_pin_name_list({"dout"});
+  network.pins().at("dout").set_net_name("output_net");
+  ObjectQueryOptions exact;
+  exact.exact = true;
+  const std::vector<std::string> expected_nets{"DATA", "output_net"};
+  if (findObjects(interp, db, {"output_net", "DATA", "output_net"}, QueryObjectType::kNet, exact) != expected_nets)
+    throw std::runtime_error("canonical exact net queries changed precedence, order or deduplication");
+  if (findObjects(interp, db, {"dout", "DATA", "missing", "dout"}, QueryObjectType::kNet, exact) != expected_nets)
+    throw std::runtime_error("exact net queries did not merge port aliases and canonical names");
+  exact.filter = "full_name == port_net";
+  if (!findObjects(interp, db, {"DATA"}, QueryObjectType::kNet, exact).empty())
+    throw std::runtime_error("filtered exact net queries fell back to a shadowed port alias");
   auto& cell = db.liberty().get_cell_map()["pad"];
   cell.set_library_name("io");
   auto& port = cell.get_port_map()["PAD"];
