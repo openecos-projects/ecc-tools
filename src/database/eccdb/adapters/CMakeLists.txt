@@ -7,6 +7,7 @@
 if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   add_library(eccdb_idrc_adapter
       ${CMAKE_CURRENT_LIST_DIR}/idrc/DRCInterfaceEccdb.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/idrc/DRCInterfaceEccdbTech.cpp
   )
   target_link_libraries(eccdb_idrc_adapter
       PUBLIC
@@ -85,6 +86,8 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   # EccDB implements the source interfaces declared by each operation.
   add_library(eccdb_ifp_adapter
       ${CMAKE_CURRENT_LIST_DIR}/ifp/FPInterfaceEccdb.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/ifp/FPInterfaceEccdbWriteback.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/ifp/FPInterfaceEccdbPdn.cpp
   )
   target_link_libraries(eccdb_ifp_adapter
       PUBLIC

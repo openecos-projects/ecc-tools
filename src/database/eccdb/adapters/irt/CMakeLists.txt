@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 
 # EccDB supplies the routing data source for iRT.
-add_library(eccdb_irt_adapter STATIC RTInterfaceEccdb.cpp NativeEarlyRoute.cpp NativeRudyEval.cpp)
+add_library(eccdb_irt_adapter STATIC
+  RTInterfaceEccdb.cpp
+  RTInterfaceEccdbTech.cpp
+  RTInterfaceEccdbObstacles.cpp
+  RTInterfaceEccdbNets.cpp
+  NativeEarlyRoute.cpp
+  NativeRudyEval.cpp
+)
 
 target_compile_features(eccdb_irt_adapter PUBLIC cxx_std_20)
 
