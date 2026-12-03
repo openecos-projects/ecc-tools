@@ -1,0 +1,76 @@
+/* Clock loads in a library with a different time unit and slew convention. */
+library(FastSTAReceiver) {
+  delay_model : table_lookup;
+  time_unit : "1ps";
+  capacitive_load_unit(1, pf);
+  voltage_unit : "1V";
+  nom_voltage : 1;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  slew_lower_threshold_pct_rise : 20;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_upper_threshold_pct_fall : 80;
+  slew_derate_from_library : 2;
+  lu_table_template(delay) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1("10, 1000");
+    index_2("0.01, 1");
+  }
+  cell(CLOCK_RECEIVER) {
+    area : 1;
+    pin(A) { direction : input; clock : true; capacitance : 0.01; }
+  }
+  cell(CLOCK_MUX) {
+    area : 1;
+    pin(A) { direction : input; capacitance : 0.011; }
+    pin(B) { direction : input; capacitance : 0.038; }
+    pin(S) { direction : input; capacitance : 0.015; }
+    pin(Y) {
+      direction : output;
+      function : "(A * !S) + (B * S)";
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!S";
+        cell_rise(delay) { values("10, 20", "20, 30"); }
+        cell_fall(delay) { values("10, 20", "20, 30"); }
+        rise_transition(delay) { values("20, 30", "30, 40"); }
+        fall_transition(delay) { values("20, 30", "30, 40"); }
+      }
+    }
+  }
+  cell(CLOCK_POLARITY) {
+    area : 1;
+    pin(A) { direction : input; capacitance : 0.01; }
+    pin(S) { direction : input; capacitance : 0.01; }
+    pin(Y) {
+      direction : output;
+      function : "(!S * A) + (S * !A)";
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!S";
+        cell_rise(delay) { values("10, 20", "20, 30"); }
+        cell_fall(delay) { values("10, 20", "20, 30"); }
+        rise_transition(delay) { values("20, 30", "30, 40"); }
+        fall_transition(delay) { values("20, 30", "30, 40"); }
+      }
+      timing() {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        when : "S";
+        cell_rise(delay) { values("10, 20", "20, 30"); }
+        cell_fall(delay) { values("10, 20", "20, 30"); }
+        rise_transition(delay) { values("20, 30", "30, 40"); }
+        fall_transition(delay) { values("20, 30", "30, 40"); }
+      }
+    }
+  }
+}

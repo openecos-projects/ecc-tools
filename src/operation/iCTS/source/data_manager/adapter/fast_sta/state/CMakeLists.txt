@@ -1,0 +1,16 @@
+add_library(icts_source_data_manager_adapter_fast_sta_state INTERFACE)
+
+target_include_directories(
+  icts_source_data_manager_adapter_fast_sta_state
+  INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(
+  icts_source_data_manager_adapter_fast_sta_state
+  INTERFACE
+  icts_source_data_manager_adapter_fast_sta_liberty_model
+  icts_source_data_manager_constraints
+  icts_source_data_manager_design
+  icts_source_data_manager_wire
+)

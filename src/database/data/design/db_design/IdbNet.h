@@ -147,6 +147,7 @@ class IdbNet : public IdbObject
   std::vector<IdbPin*> get_load_pins();  // tbd
   IdbInstanceList* get_instance_list() { return _instance_list; }
   IdbRegularWireList* get_wire_list() { return _wire_list; }
+  bool has_unmodeled_def_routing() const { return _has_unmodeled_def_routing; }
 
   IdbPin* get_driving_pin();
 
@@ -166,6 +167,7 @@ class IdbNet : public IdbObject
   void set_xtalk(int32_t xtalk) { _xtalk = xtalk; }
   void set_fix_bump(bool fix_bump) { _fix_bump = fix_bump; }
   void set_frequency(double frequency) { _frequency = frequency; }
+  void set_has_unmodeled_def_routing(bool routed = true) { _has_unmodeled_def_routing = routed; }
 
   void set_average_coordinate(IdbCoordinate<int32_t>* average_coordinate);
 
@@ -219,6 +221,7 @@ class IdbNet : public IdbObject
   IdbPins* _instance_pin_list;
   IdbInstanceList* _instance_list;
   IdbRegularWireList* _wire_list;
+  bool _has_unmodeled_def_routing = false;
 };
 
 class IdbNetList

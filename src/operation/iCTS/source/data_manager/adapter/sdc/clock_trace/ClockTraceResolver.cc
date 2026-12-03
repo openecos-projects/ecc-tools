@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -37,8 +38,8 @@
 #include "IdbDesign.h"
 #include "IdbNet.h"
 #include "Logger.hh"
+#include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
-#include "clock_trace/SDCClockTraceAlgorithm.hh"
 
 namespace icts {
 namespace {
@@ -102,7 +103,7 @@ auto ClockTraceResolver::resolve(const SdcClockData& clock_data, idb::IdbDesign*
     return build;
   }
 
-  const auto case_constraints = clock_trace::BuildCaseConstraintSet(clock_data);
+  const auto case_constraints = clock_trace::BuildCaseConstraintSet(idb_design, clock_data);
   const auto generated_boundary_owner_by_net = clock_trace::BuildGeneratedBoundaryOwners(idb_design, clock_data);
   const auto clock_view_by_name = clock_trace::BuildClockDeclViews(idb_design, clock_data);
   std::unordered_map<std::string, const SdcClockDecl*> clock_decl_by_name;

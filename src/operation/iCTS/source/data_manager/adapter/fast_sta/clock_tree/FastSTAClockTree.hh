@@ -23,12 +23,11 @@
 
 #pragma once
 
-#include "clock_state/FastSTAClockState.hh"
+#include "FastSTAClockState.hh"
 
 namespace icts {
 
 class Clock;
-struct FastStaClockRouteGeometry;
 
 class FastStaClockTree
 {
@@ -36,8 +35,6 @@ class FastStaClockTree
   FastStaClockTree() = delete;
 
   static auto buildFromClock(const Clock& clock) -> FastStaContext;
-  static auto buildFromClockRouteGeometry(const Clock& clock, const FastStaClockRouteGeometry& route_geometry) -> FastStaContext;
-  static auto applyRouteGeometry(FastStaContext& context, const FastStaClockRouteGeometry& route_geometry) -> void;
 };
 
 }  // namespace icts

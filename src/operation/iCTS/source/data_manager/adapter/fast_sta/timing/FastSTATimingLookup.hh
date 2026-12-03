@@ -28,8 +28,8 @@
 #include <cstddef>
 #include <vector>
 
-#include "clock_state/FastSTAClockState.hh"
-#include "liberty/FastSTALibertyModel.hh"
+#include "FastSTAClockState.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts::fast_sta {
 

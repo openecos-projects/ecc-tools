@@ -28,9 +28,9 @@
 #include "QOR.hh"
 #include "data_manager/DataManager.hh"
 #include "gtest/gtest.h"
-#include "module/evaluation/qor/QOREvaluation.hh"
+#include "module/evaluation/metrics/QOREvaluation.hh"
 #include "module/output/Output.hh"
-#include "stage/StageSummary.hh"
+#include "summary/StageSummary.hh"
 
 namespace icts_test {
 namespace {

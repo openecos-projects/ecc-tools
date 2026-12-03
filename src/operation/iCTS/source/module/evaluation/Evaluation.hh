@@ -25,7 +25,7 @@
 
 #include <string>
 
-#include "stage/StageSummary.hh"
+#include "summary/StageSummary.hh"
 
 namespace icts {
 
@@ -52,9 +52,7 @@ class Evaluation
   Evaluation() = delete;
 
   static auto run() -> EvaluationBuild;
-  static auto outputSummary(const EvaluationState& state) -> QorSummary;
   static auto isEvaluationReady(const EvaluationState& state) -> bool;
-  static auto reset(EvaluationState& state) -> void;
 };
 
 }  // namespace icts

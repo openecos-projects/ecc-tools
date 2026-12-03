@@ -6,8 +6,11 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "Logger.hpp"
 #include "STAInterface.hpp"
@@ -142,6 +145,125 @@ void testGeneratedSnapshotAfterMasterChange()
   const auto exported = snapshot();
   reload(exported);
   require(STADM.getDatabase().sdc().get_clock_map().at("gen").get_period() == 40, "generated clock did not follow redefined master through export");
+}
+
+void testFlatNetAliasProtection()
+{
+  auto& database = STADM.getDatabase();
+  database.sdc() = Sdc{};
+  require(database.network().netSegments().empty(), "flat alias test requires a network without segments");
+  addPin("", "net_collision", PinDirection::kInput);
+  addNet("net_collision", {});
+  addNet("port_net", {"net_collision"});
+
+  auto& constraints = database.sdc();
+  eval("set_dont_touch [get_nets net_collision]");
+  require(constraints.dontTouchNets() == std::set<std::string>{"net_collision", "port_net"}, "net query did not match the top-level port alias");
+  eval("set_dont_touch [get_nets port_net] false");
+  const std::set<std::string> expected{"net_collision"};
+  require(constraints.dontTouchNets() == expected, "failed to release the aliased net");
+
+  const auto first = snapshot();
+  reload(first);
+  require(constraints.dontTouchNets() == expected, "reimport protected the released alias net");
+  require(first == snapshot(), "flat net protection snapshot changed after reimport");
+}
+
+void testOptionLikeProtectionNames()
+{
+  auto& constraints = STADM.getDatabase().sdc();
+  for (const std::string name : {"-quiet", "-exact", "unprotected_neighbor"}) {
+    addInstance(name, "COMB", false);
+    addNet(name, {});
+  }
+  for (const std::string name : {"-quiet", "-exact"}) {
+    constraints = Sdc{};
+    const std::string filter = " -filter {full_name == " + name + "}]";
+    eval("set_dont_touch [get_cells" + filter + "; set_dont_touch [get_nets" + filter + "; set_size_only [get_cells" + filter);
+    const std::set<std::string> expected{name};
+    require(constraints.dontTouchInsts() == expected && constraints.dontTouchNets() == expected && constraints.sizeOnlyInsts() == expected,
+            "failed to protect only the option-like name " + name);
+
+    const auto first = snapshot();
+    reload(first);
+    require(constraints.dontTouchInsts() == expected && constraints.dontTouchNets() == expected && constraints.sizeOnlyInsts() == expected,
+            "reimport changed protection for the option-like name " + name);
+    require(first == snapshot(), "option-like object protection snapshot changed after reimport");
+  }
+}
+
+void testEditProtection()
+{
+  auto& database = STADM.getDatabase();
+  database.sdc() = Sdc{};
+  auto& network = database.network();
+  for (const std::string name : {"cell_collision", "net_collision", "released", "stale"}) {
+    addInstance(name, "COMB", false);
+    addNet(name, {});
+  }
+  addPin("", "cell_collision", PinDirection::kInput);
+  addPin("", "net_collision", PinDirection::kInput);
+  addNet("port_net", {"cell_collision", "net_collision"});
+
+  const std::string special_cell = "cdc/cell *?[0]} $d;\\tail";
+  const std::string logical_net = "cdc/escaped/net *?[0]} $d;\\tail";
+  const std::string physical_net = "physical_net";
+  addInstance(special_cell, "COMB", false);
+  addInstance("cdc/cell surprise X0} $d;\\tail", "COMB", false);
+  addNet(physical_net, {});
+  addNet("other_physical_net", {});
+  std::map<std::string, NetSegment> segments;
+  for (const auto& [name, net] : network.nets()) {
+    const auto scope = name.substr(0, name.rfind('/') + 1);
+    segments.emplace(name, NetSegment{.name = name, .scope = scope, .physical_net = name, .pins = net.get_pin_name_list(), .error = {}});
+  }
+  segments.erase(physical_net);
+  segments.erase("other_physical_net");
+  segments.emplace(logical_net, NetSegment{.name = logical_net, .scope = "cdc/", .physical_net = physical_net, .pins = {}, .error = {}});
+  const std::string other_logical_net = "cdc/escaped/net surprise X0} $d;\\tail";
+  segments.emplace(other_logical_net, NetSegment{.name = other_logical_net, .scope = "cdc/", .physical_net = "other_physical_net", .pins = {}, .error = {}});
+  network.setNetSegments(std::move(segments));
+
+  auto* interp = SdcCommand::getInst().getInterp();
+  Tcl_SetVar(interp, "special_cell", special_cell.c_str(), TCL_GLOBAL_ONLY);
+  Tcl_SetVar(interp, "logical_net", logical_net.c_str(), TCL_GLOBAL_ONLY);
+  eval(R"TCL(
+    set_dont_touch [get_cells cell_collision]
+    set_dont_touch [get_nets net_collision]
+    set_dont_touch [get_cells -exact [list $special_cell]]
+    set_dont_touch [get_nets -exact [list $logical_net]]
+    set_dont_touch_network [get_nets {cdc/async_data[0]}]
+    set_dont_touch [get_cells cdc/buf] false
+    set_dont_touch [get_nets buf_net] false
+    set_dont_touch [get_cells {released stale}]
+    set_dont_touch [get_nets {released stale}]
+    set_dont_touch [get_cells released] false
+    set_dont_touch [get_nets released] false
+    set_size_only [get_cells {net_collision released stale}]
+    set_size_only [get_cells -exact [list $special_cell]]
+    set_size_only [get_cells released] false
+  )TCL");
+
+  const std::set<std::string> dont_touch_insts{"cdc/reconv", "cell_collision", special_cell};
+  const std::set<std::string> dont_touch_nets{"cdc/async_data[0]", "net_collision", physical_net, "sink_net"};
+  const std::set<std::string> size_only_insts{"net_collision", special_cell};
+  auto& constraints = database.sdc();
+  auto expected_with_stale = [](std::set<std::string> names) {
+    names.insert("stale");
+    return names;
+  };
+  require(constraints.dontTouchInsts() == expected_with_stale(dont_touch_insts), "unexpected input dont-touch cells");
+  require(constraints.dontTouchNets() == expected_with_stale(dont_touch_nets), "unexpected input dont-touch nets");
+  require(constraints.sizeOnlyInsts() == expected_with_stale(size_only_insts), "unexpected input size-only cells");
+  network.instances().erase("stale");
+  network.nets().erase("stale");
+
+  const auto first = snapshot();
+  reload(first);
+  require(constraints.dontTouchInsts() == dont_touch_insts, "dont-touch cells changed after reimport");
+  require(constraints.dontTouchNets() == dont_touch_nets, "dont-touch nets changed after reimport");
+  require(constraints.sizeOnlyInsts() == size_only_insts, "size-only cells changed after reimport");
+  require(first == snapshot(), "edit protection snapshot changed after reimport");
 }
 
 void testMixedObjectCollections()
@@ -302,6 +424,9 @@ int main(int argc, char** argv)
     testLevelSensitiveDelay();
     testModelIoDelay();
     testFileAndCommandErrors();
+    testFlatNetAliasProtection();
+    testOptionLikeProtectionNames();
+    testEditProtection();
     testPublicCommand();
     STALOG.info(Loc::current(), "SDC output tests passed");
   } catch (const std::exception& error) {

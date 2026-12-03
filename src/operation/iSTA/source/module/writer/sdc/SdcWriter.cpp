@@ -51,6 +51,18 @@ std::string clocks(const std::set<std::string>& names)
   return sdcQuery("get_clocks", {names.begin(), names.end()});
 }
 
+std::string editProtectionQuery(const std::string& query, const std::string& name, bool exact = false)
+{
+  // A glob query splits on '/' before matching, so escaping glob characters
+  // cannot preserve names that also contain a literal hierarchy separator.
+  if (exact || name.starts_with('-') || name.find_first_of("*?[]\\") != std::string::npos) {
+    // Leading list whitespace prevents a dash-prefixed pattern from being parsed as an option.
+    const std::string pattern = (name.starts_with('-') ? " " : "") + sdcWord(name);
+    return "[" + query + " -exact " + sdcWord(pattern) + "]";
+  }
+  return sdcQuery(query, {name});
+}
+
 void writeClock(Database& database, const std::string& name, std::ostream& out)
 {
   auto& clock = database.sdc().get_clock_map().at(name);
@@ -299,6 +311,21 @@ void writeSdc(Database& database, std::ostream& output)
         << clocks(uncertainty.get_to_clocks()) << " " << timeNumber(database, uncertainty.get_value()) << '\n';
   }
   writePorts(database, out);
+  const auto& network = database.network();
+  // Network protection is already expanded into the effective sets. Skip
+  // objects that were removed from the design since the constraints were set.
+  for (const auto& inst : constraints.dontTouchInsts()) {
+    if (network.instances().contains(inst))
+      out << "set_dont_touch " << editProtectionQuery("get_cells", inst) << '\n';
+  }
+  for (const auto& net : constraints.dontTouchNets()) {
+    if (network.nets().contains(net))
+      out << "set_dont_touch " << editProtectionQuery("get_nets", network.netQueryName(net), true) << '\n';
+  }
+  for (const auto& inst : constraints.sizeOnlyInsts()) {
+    if (network.instances().contains(inst))
+      out << "set_size_only " << editProtectionQuery("get_cells", inst) << '\n';
+  }
   for (const auto& limit : constraints.electricalLimits().entries()) {
     out << (limit.rule == ElectricalRule::kTransition ? "set_max_transition " : "set_max_capacitance ")
         << (limit.rule == ElectricalRule::kTransition ? timeNumber(database, limit.value) : capNumber(database, limit.value));

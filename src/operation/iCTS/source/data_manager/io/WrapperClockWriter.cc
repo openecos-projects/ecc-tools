@@ -22,10 +22,13 @@
  */
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,20 +39,44 @@
 #include "IdbLayout.h"
 #include "IdbNet.h"
 #include "IdbPins.h"
+#include "IdbSpecialNet.h"
 #include "IdbTerm.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "design/CellPlacement.hh"
 #include "design/Clock.hh"
 #include "design/ClockDAG.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "spatial/Point.hh"
+#include "geometry/Point.hh"
 
 namespace icts {
 namespace {
 
+auto ToIdbClockCellOrientation(CellOrientation facing) -> std::optional<idb::IdbOrient>
+{
+  switch (facing) {
+    case CellOrientation::kN:
+      return idb::IdbOrient::kN_R0;
+    case CellOrientation::kS:
+      return idb::IdbOrient::kS_R180;
+    case CellOrientation::kE:
+      return idb::IdbOrient::kE_R270;
+    case CellOrientation::kW:
+      return idb::IdbOrient::kW_R90;
+    case CellOrientation::kFN:
+      return idb::IdbOrient::kFN_MY;
+    case CellOrientation::kFS:
+      return idb::IdbOrient::kFS_MX;
+    case CellOrientation::kFE:
+      return idb::IdbOrient::kFE_MY90;
+    case CellOrientation::kFW:
+      return idb::IdbOrient::kFW_MX90;
+  }
+  return std::nullopt;
+}
 // Pre-existing pin identity. Raw iDB pin pointers are not stable across the write:
 // updating an instance's cell master recreates its pins, so the snapshot records
 // (instance, pin) names and re-resolves them whenever it reads or restores them.
@@ -72,11 +99,24 @@ struct ClockTreeIdbMaterializationScope
   std::unordered_map<const Clock*, std::vector<Net*>> reachable_nets_by_clock;
 };
 
+struct ClockTreeIdbInstState
+{
+  std::string master;
+  Point<int> origin;
+  idb::IdbOrient orientation;
+  idb::IdbPlacementStatus status;
+  idb::IdbInstanceType type;
+  std::map<std::string, std::pair<std::string, idb::IdbSpecialNet*>> pin_nets;
+};
+
 struct ClockTreeIdbPreexistingObjects
 {
   std::set<std::string> net_names;
+  std::unordered_set<std::string> routed_net_names;
   std::unordered_map<std::string, ClockTreeIdbNetPins> pins_by_net_name;
   std::set<std::string> inst_names;
+  std::map<std::string, ClockTreeIdbInstState> inst_states;
+  std::map<std::string, idb::IdbConnectType> net_types;
 };
 
 auto AttachIdbPinToClockTreeNet(idb::IdbDesign* idb_design, idb::IdbNet* idb_net, idb::IdbPin* idb_pin) -> bool
@@ -128,6 +168,15 @@ auto ResolveIdbPin(idb::IdbDesign* idb_design, const ClockTreeIdbPinKey& key) ->
   auto* inst_list = idb_design->get_instance_list();
   auto* idb_inst = inst_list == nullptr ? nullptr : inst_list->find_instance(key.inst_name);
   return FindIdbInstPinByCtsPinName(idb_inst, key.pin_name);
+}
+
+auto ResolveIdbPin(idb::IdbDesign* idb_design, const Pin* pin) -> idb::IdbPin*
+{
+  if (pin == nullptr) {
+    return nullptr;
+  }
+  const auto* inst = pin->get_inst();
+  return ResolveIdbPin(idb_design, ClockTreeIdbPinKey{inst == nullptr ? std::string{} : inst->get_name(), pin->get_name()});
 }
 
 // A placement status only counts as resolved when it names where the instance really is.
@@ -184,6 +233,19 @@ class Wrapper::CtsClockIdbWriter
       return result;
     }
     const auto restore_data = captureClockTreeIdbPreexistingObjects(scope);
+    if (!validateSourceEdits(scope, restore_data)) {
+      result.reason = "clock_source_edit_manifest_conflict";
+      return result;
+    }
+    if (!validateRoutedBoundary(clocks, scope, restore_data, result)) {
+      CTSLOG.warn(Loc::current(), "CTS iDB writeback preflight rejected changes to routed net \"", result.failed_net, "\": ", result.reason, ".");
+      return result;
+    }
+    // Pin binding pointers can be invalidated by replacing a master or
+    // removing an original object. Always resolve clock objects by name.
+    if (!restore_data.inst_states.empty()) {
+      _wrapper->clearCtsBindings();
+    }
 
     for (auto* clock : clocks) {
       if (clock == nullptr) {
@@ -193,7 +255,7 @@ class Wrapper::CtsClockIdbWriter
         result.success = false;
         result.failed_clock = clock->get_clock_name();
         result.failed_net = _failed_net_name.empty() ? clock->get_clock_net_name() : _failed_net_name;
-        result.reason = "write_clock_failed";
+        result.reason = _failure_reason.empty() ? "write_clock_failed" : _failure_reason;
         result.idb_clock_tree_restored = restorePreexistingClockTreeIdbObjects(scope, restore_data);
         CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization failed for clock \"", result.failed_clock, "\", net \"", result.failed_net,
                     "\": ", _failure_reason.empty() ? result.reason : _failure_reason,
@@ -213,6 +275,12 @@ class Wrapper::CtsClockIdbWriter
       return result;
     }
 
+    if (!removeAbsorbedObjects()) {
+      result.success = false;
+      result.reason = "clock_source_absorption_write_failed";
+      result.idb_clock_tree_restored = restorePreexistingClockTreeIdbObjects(scope, restore_data);
+      return result;
+    }
     result.success = true;
     result.idb_clock_tree_restored = false;
     auto* idb_inst_list = _wrapper->_idb_design->get_instance_list();
@@ -281,22 +349,194 @@ class Wrapper::CtsClockIdbWriter
     auto* idb_net_list = _wrapper->_idb_design->get_net_list();
     auto* idb_inst_list = _wrapper->_idb_design->get_instance_list();
 
+    const auto& edits = _design->preexisting_clock_edits();
     std::set<std::string> net_names_to_capture = scope.touched_net_names;
+    net_names_to_capture.insert(edits.absorbed_preexisting_net_names.begin(), edits.absorbed_preexisting_net_names.end());
+    const auto capture_inst = [&](const std::string& name) -> void {
+      auto* inst = idb_inst_list->find_instance(name);
+      if (inst == nullptr || inst->get_cell_master() == nullptr || inst->get_coordinate() == nullptr) {
+        return;
+      }
+      ClockTreeIdbInstState state{
+          .master = inst->get_cell_master()->get_name(),
+          .origin = {inst->get_coordinate()->get_x(), inst->get_coordinate()->get_y()},
+          .orientation = inst->get_orient(),
+          .status = inst->get_status(),
+          .type = inst->get_type(),
+          .pin_nets = {},
+      };
+      for (auto* pin : inst->get_pin_list()->get_pin_list()) {
+        if (pin == nullptr) {
+          continue;
+        }
+        auto* net = pin->get_net();
+        const auto net_name = net == nullptr ? std::string{} : net->get_net_name();
+        if (net != nullptr) {
+          net_names_to_capture.insert(net_name);
+        }
+        state.pin_nets.emplace(pin->get_pin_name(), std::pair{net_name, pin->get_special_net()});
+      }
+      restore_data.inst_states.emplace(name, std::move(state));
+    };
+    for (const auto& [name, edit] : edits.inst_edits) {
+      capture_inst(name);
+    }
+    for (const auto& [name, edit] : edits.absorbed_insts) {
+      capture_inst(name);
+    }
+    for (const auto& name : scope.clock_tree_inst_names) {
+      auto* idb_inst = idb_inst_list->find_instance(name);
+      if (idb_inst == nullptr) {
+        continue;
+      }
+      restore_data.inst_names.insert(name);
+      const auto* inst = _design->findInst(name);
+      if (inst == nullptr || inst->is_clock_gate() || restore_data.inst_states.contains(name)) {
+        continue;
+      }
+      const bool changing_master = idb_inst->get_cell_master() != nullptr && idb_inst->get_cell_master()->get_name() != inst->get_cell_master();
+      if (!IsIdbPlacementResolved(idb_inst->get_status()) || (changing_master && idb_inst->get_type() == idb::IdbInstanceType::kTiming)) {
+        capture_inst(name);
+      }
+    }
     for (const auto& net_name : net_names_to_capture) {
       auto* idb_net = idb_net_list->find_net(net_name);
       if (idb_net == nullptr) {
         continue;
       }
       restore_data.net_names.insert(net_name);
+      if (_wrapper->isPreexistingRoutedNet(net_name)) {
+        restore_data.routed_net_names.insert(net_name);
+      }
+      restore_data.net_types.emplace(net_name, idb_net->get_connect_type());
       restore_data.pins_by_net_name[net_name] = CollectClockTreeIdbNetPins(idb_net);
     }
+    return restore_data;
+  }
 
-    for (const auto& inst_name : scope.clock_tree_inst_names) {
-      if (idb_inst_list->find_instance(inst_name) != nullptr) {
-        restore_data.inst_names.insert(inst_name);
+  auto validateRoutedBoundary(const std::vector<Clock*>& clocks, const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& original,
+                              WrapperWriteSummary& result) const -> bool
+  {
+    if (original.routed_net_names.empty()) {
+      return true;
+    }
+    auto* idb_design = _wrapper->_idb_design;
+    for (const auto* clock : clocks) {
+      if (clock == nullptr) {
+        continue;
+      }
+      for (const auto* net : scope.reachable_nets_by_clock.at(clock)) {
+        const auto name = getClockTreeNetName(*clock, net);
+        const bool routed = original.routed_net_names.contains(name);
+        std::unordered_set<idb::IdbPin*> expected;
+        if (routed) {
+          const auto& pins = original.pins_by_net_name.at(name);
+          for (const auto* group : {&pins.io_pins, &pins.inst_pins}) {
+            for (const auto& key : *group) {
+              expected.insert(ResolveIdbPin(idb_design, key));
+            }
+          }
+        }
+        const auto match_pin = [&](const Pin* pin) -> bool {
+          auto* resolved = ResolveIdbPin(idb_design, pin);
+          if (routed) {
+            return resolved != nullptr && expected.erase(resolved) == 1U;
+          }
+          auto* source_net = resolved == nullptr ? nullptr : resolved->get_net();
+          if (source_net != nullptr && original.routed_net_names.contains(source_net->get_net_name())) {
+            result.failed_net = source_net->get_net_name();
+            return false;
+          }
+          return true;
+        };
+        if (!match_pin(net->get_driver()) || !std::ranges::all_of(net->get_loads(), match_pin) || !std::ranges::all_of(net->get_ignore_loads(), match_pin)
+            || !expected.empty()) {
+          result.failed_clock = clock->get_clock_name();
+          if (result.failed_net.empty()) {
+            result.failed_net = name;
+          }
+          result.reason = "clock_tree_routed_preexisting_net_rewire_forbidden";
+          return false;
+        }
       }
     }
-    return restore_data;
+    for (const auto& [name, state] : original.inst_states) {
+      for (const auto& [pin, nets] : state.pin_nets) {
+        if (original.routed_net_names.contains(nets.first)) {
+          result.failed_net = nets.first;
+          result.failed_clock = findClockOwningNet(scope, nets.first);
+          result.reason = "clock_tree_routed_preexisting_inst_edit_forbidden";
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  auto validateSourceEdits(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& original) const -> bool
+  {
+    const auto& edits = _design->preexisting_clock_edits();
+    for (const auto& [name, edit] : edits.inst_edits) {
+      const auto state = original.inst_states.find(name);
+      const auto* inst = _design->findInst(name);
+      if (state == original.inst_states.end() || inst == nullptr || !scope.clock_tree_inst_names.contains(name) || state->second.master != edit.original_master
+          || state->second.origin != edit.original_location || state->second.status == idb::IdbPlacementStatus::kFixed
+          || state->second.status == idb::IdbPlacementStatus::kCover
+          || (edit.original_orientation && ToIdbClockCellOrientation(*edit.original_orientation) != state->second.orientation)
+          || inst->get_cell_master() != edit.new_master || inst->get_location() != edit.new_location || inst->get_orientation() != edit.new_orientation) {
+        return false;
+      }
+    }
+    for (const auto& [name, edit] : edits.absorbed_insts) {
+      const auto state = original.inst_states.find(name);
+      if (state == original.inst_states.end() || _design->findInst(name) != nullptr || scope.clock_tree_inst_names.contains(name)
+          || state->second.status == idb::IdbPlacementStatus::kFixed || state->second.status == idb::IdbPlacementStatus::kCover) {
+        return false;
+      }
+      for (const auto& [pin, nets] : state->second.pin_nets) {
+        const auto special = nets.second == nullptr ? idb::IdbConnectType::kNone : nets.second->get_connect_type();
+        auto full_pin_name = name;
+        full_pin_name.append("/").append(pin);
+        if (original.routed_net_names.contains(nets.first) || (!nets.first.empty() && !edit.pin_names.contains(full_pin_name))
+            || (nets.second != nullptr && special != idb::IdbConnectType::kPower && special != idb::IdbConnectType::kGround)) {
+          return false;
+        }
+      }
+    }
+    for (const auto& name : edits.absorbed_preexisting_net_names) {
+      auto* net = _wrapper->_idb_design->get_net_list()->find_net(name);
+      if (net == nullptr || scope.touched_net_names.contains(name) || _design->findNet(name) != nullptr || original.routed_net_names.contains(name)) {
+        return false;
+      }
+    }
+    for (const auto& name : edits.rewired_preexisting_net_names) {
+      if (edits.absorbed_preexisting_net_names.contains(name)) {
+        continue;
+      }
+      auto* net = _wrapper->_idb_design->get_net_list()->find_net(name);
+      if (net == nullptr || _design->findNet(name) == nullptr || _wrapper->isPreexistingRoutedNet(name)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  auto removeAbsorbedObjects() -> bool
+  {
+    auto* idb_design = _wrapper->_idb_design;
+    const auto& edits = _design->preexisting_clock_edits();
+    for (const auto& [name, edit] : edits.absorbed_insts) {
+      if (!idb_design->removeInstanceSafe(name)) {
+        return false;
+      }
+    }
+    for (const auto& name : edits.absorbed_preexisting_net_names) {
+      auto* net = idb_design->get_net_list()->find_net(name);
+      if (net == nullptr || net->get_pin_number() != 0 || !idb_design->removeNetSafe(name)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   auto writeClockToIdb(Clock& clock, const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data) -> bool
@@ -318,6 +558,9 @@ class Wrapper::CtsClockIdbWriter
 
     for (auto* net : reachable_iter->second) {
       if (net == nullptr) {
+        continue;
+      }
+      if (restore_data.routed_net_names.contains(getClockTreeNetName(clock, net))) {
         continue;
       }
       auto* idb_net = findOrCreateClockTreeIdbNet(net, clock.get_clock_net_name());
@@ -353,16 +596,78 @@ class Wrapper::CtsClockIdbWriter
   // attributes would silently discard constraints the input DEF carried. An unplaced
   // instance is the opposite case, the clock tree still has to route through it, so placing
   // it completes the input rather than editing it.
+  auto queryCanonicalClockTreeOrientation(const Inst& inst) const -> std::optional<idb::IdbOrient>
+  {
+    const auto facing = inst.get_orientation();
+    const auto& pins = inst.get_pins();
+    if (!facing.has_value() || pins.size() != 2U || pins[0] == nullptr || pins[1] == nullptr)
+      return std::nullopt;
+    const auto input = std::ranges::find(pins, PinType::kIn, &Pin::get_type);
+    const auto output = std::ranges::find(pins, PinType::kOut, &Pin::get_type);
+    if (input == pins.end() || output == pins.end())
+      return std::nullopt;
+    const auto master_geometry = _wrapper->queryClockBufferGeometry(inst.get_cell_master(), (*input)->get_name(), (*output)->get_name());
+    const auto geometry = master_geometry.has_value() ? OrientClockCellGeometry(*master_geometry, *facing) : std::nullopt;
+    if (!geometry.has_value())
+      return std::nullopt;
+    const auto matches = [&](const Point<int>& offset, const Point<int>& actual) -> bool {
+      return static_cast<std::int64_t>(inst.get_location().get_x()) + offset.get_x() == actual.get_x()
+             && static_cast<std::int64_t>(inst.get_location().get_y()) + offset.get_y() == actual.get_y();
+    };
+    if (!matches(geometry->input_offset_dbu, (*input)->get_location()) || !matches(geometry->output_offset_dbu, (*output)->get_location()))
+      return std::nullopt;
+    return ToIdbClockCellOrientation(*facing);
+  }
+
   auto applyClockTreeInstPlacement(idb::IdbInstance* idb_inst, Inst* inst, const ClockTreeIdbPreexistingObjects& restore_data) -> bool
   {
     if (idb_inst == nullptr || inst == nullptr) {
       return false;
     }
     const bool preexisting = restore_data.inst_names.contains(inst->get_name());
-    if (preexisting && IsIdbPlacementResolved(idb_inst->get_status())) {
-      return true;
+    const auto edit = _design->preexisting_clock_edits().inst_edits.find(inst->get_name());
+    const bool authorized = edit != _design->preexisting_clock_edits().inst_edits.end();
+    if (preexisting && !authorized && IsIdbPlacementResolved(idb_inst->get_status())) {
+      auto* origin = idb_inst->get_coordinate();
+      return origin != nullptr && origin->get_x() == inst->get_location().get_x() && origin->get_y() == inst->get_location().get_y()
+             && (!inst->get_orientation() || ToIdbClockCellOrientation(*inst->get_orientation()) == idb_inst->get_orient());
     }
-    const auto orient = idb_inst->get_orient() == idb::IdbOrient::kNone ? idb::IdbOrient::kN_R0 : idb_inst->get_orient();
+    auto orient = idb_inst->get_orient() == idb::IdbOrient::kNone ? idb::IdbOrient::kN_R0 : idb_inst->get_orient();
+    if (authorized) {
+      const auto geometry = _wrapper->queryCellMasterGeometry(inst->get_cell_master());
+      const auto facing = inst->get_orientation();
+      if (!geometry || !facing) {
+        return false;
+      }
+      const auto oriented = geometry->oriented(*facing);
+      if (!oriented || !std::ranges::all_of(inst->get_pins(), [&](const auto* pin) -> bool {
+            return pin != nullptr && oriented->signal_pin_offsets.contains(pin->get_name())
+                   && pin->get_location() == inst->get_location() + oriented->signal_pin_offsets.at(pin->get_name());
+          })) {
+        return false;
+      }
+      const auto fence_rects = _wrapper->queryInstFenceRects(inst->get_name());
+      if (!fence_rects.has_value()) {
+        return false;
+      }
+      if (!fence_rects->empty()) {
+        const Rect<int> placed_bounds(inst->get_location().get_x(), inst->get_location().get_y(), inst->get_location().get_x() + oriented->footprint.width_dbu,
+                                      inst->get_location().get_y() + oriented->footprint.height_dbu);
+        if (!RectContainedInRectUnion(placed_bounds, *fence_rects)) {
+          return false;
+        }
+      }
+      const auto normalized_orientation = ToIdbClockCellOrientation(*facing);
+      if (!normalized_orientation) {
+        return false;
+      }
+      orient = *normalized_orientation;
+    } else if (inst->get_pin_geometry() == InstPinGeometry::kMaster) {
+      const auto canonical = queryCanonicalClockTreeOrientation(*inst);
+      if (!canonical.has_value())
+        return false;
+      orient = *canonical;
+    }
     if (!_wrapper->_idb_design->placeInstance(inst->get_name(), inst->get_location().get_x(), inst->get_location().get_y(), orient,
                                               idb::IdbPlacementStatus::kPlaced)) {
       return false;
@@ -404,38 +709,28 @@ class Wrapper::CtsClockIdbWriter
       return idb_inst;
     }
 
-    if (_wrapper->_cts2idb_inst_map.contains(inst)) {
-      auto* idb_inst = _wrapper->_cts2idb_inst_map.at(inst);
-      if (idb_inst == nullptr) {
-        return nullptr;
-      }
-      if (idb_inst->get_cell_master() == nullptr || idb_inst->get_cell_master()->get_name() != inst->get_cell_master()) {
-        if (!_wrapper->_idb_design->replaceInstanceMaster(inst->get_name(), inst->get_cell_master())) {
-          CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization failed: cannot update mapped iDB inst \"", inst->get_name(), "\" to cell master \"",
-                      inst->get_cell_master(), "\".");
-          return nullptr;
-        }
-      }
-      if (!applyClockTreeInstPlacement(idb_inst, inst, restore_data)) {
-        CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization failed: cannot place mapped iDB inst \"", inst->get_name(), "\".");
-        return nullptr;
-      }
-      bindClockTreeInstPins(idb_inst, inst);
-      return idb_inst;
-    }
-
     auto* idb_inst = _wrapper->_idb_design->get_instance_list()->find_instance(inst->get_name());
     if (idb_inst == nullptr) {
       idb_inst = _wrapper->_idb_design->createInstance(inst->get_name(), inst->get_cell_master(), idb::IdbInstanceType::kTiming);
       if (idb_inst == nullptr) {
-        CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization failed: failed to allocate iDB inst \"", inst->get_name(), "\".");
         return nullptr;
       }
     } else if (idb_inst->get_cell_master() == nullptr || idb_inst->get_cell_master()->get_name() != inst->get_cell_master()) {
-      if (!_wrapper->_idb_design->replaceInstanceMaster(inst->get_name(), inst->get_cell_master())) {
-        CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization failed: cannot update iDB inst \"", inst->get_name(), "\" to cell master \"",
-                    inst->get_cell_master(), "\".");
+      const auto state = restore_data.inst_states.find(inst->get_name());
+      if (!_design->preexisting_clock_edits().inst_edits.contains(inst->get_name()) && idb_inst->get_type() != idb::IdbInstanceType::kTiming) {
         return nullptr;
+      }
+      if (!_wrapper->_idb_design->replaceInstanceMaster(inst->get_name(), inst->get_cell_master(), true)) {
+        return nullptr;
+      }
+      if (state != restore_data.inst_states.end()) {
+        for (const auto& [name, nets] : state->second.pin_nets) {
+          auto* pin = FindIdbInstPinByCtsPinName(idb_inst, name);
+          const auto net_name = pin == nullptr || pin->get_net() == nullptr ? std::string{} : pin->get_net()->get_net_name();
+          if (pin == nullptr || net_name != nets.first || pin->get_special_net() != nets.second) {
+            return nullptr;
+          }
+        }
       }
     }
 
@@ -540,7 +835,8 @@ class Wrapper::CtsClockIdbWriter
                                          const std::string& target_net_name, const std::string& cts_pin_role, Pin* cts_pin) -> bool
   {
     auto* current_net = idb_pin == nullptr ? nullptr : idb_pin->get_net();
-    if (current_net == nullptr || current_net == target_net || scope.touched_net_names.contains(current_net->get_net_name())) {
+    if (current_net == nullptr || current_net == target_net || scope.touched_net_names.contains(current_net->get_net_name())
+        || _design->preexisting_clock_edits().absorbed_preexisting_net_names.contains(current_net->get_net_name())) {
       return true;
     }
 
@@ -640,11 +936,10 @@ class Wrapper::CtsClockIdbWriter
     return true;
   }
 
-  auto restorePreexistingClockTreeIdbObjects(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data) -> bool
+  auto removeCreatedNets(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data) -> bool
   {
     auto* idb_net_list = _wrapper->_idb_design->get_net_list();
-    auto* idb_inst_list = _wrapper->_idb_design->get_instance_list();
-    bool idb_clock_tree_restored = true;
+    bool restored = true;
     for (const auto& net_name : scope.touched_net_names) {
       if (restore_data.net_names.contains(net_name)) {
         continue;
@@ -654,32 +949,96 @@ class Wrapper::CtsClockIdbWriter
         continue;
       }
       DetachIdbNetPins(_wrapper->_idb_design, created_net);
-      idb_clock_tree_restored = _wrapper->_idb_design->removeNetSafe(net_name) && idb_clock_tree_restored;
+      restored = _wrapper->_idb_design->removeNetSafe(net_name) && restored;
     }
+    return restored;
+  }
 
-    for (const auto& [net_name, net_pins] : restore_data.pins_by_net_name) {
-      auto* idb_net = idb_net_list->find_net(net_name);
-      if (idb_net == nullptr) {
-        idb_clock_tree_restored = false;
+  auto restoreInstStates(const ClockTreeIdbPreexistingObjects& restore_data) -> bool
+  {
+    auto* design = _wrapper->_idb_design;
+    auto* idb_inst_list = design->get_instance_list();
+    bool restored = true;
+    for (const auto& [name, state] : restore_data.inst_states) {
+      auto* current = idb_inst_list->find_instance(name);
+      if (current == nullptr) {
+        current = design->createInstance(name, state.master, state.type, state.status, state.orientation, state.origin.get_x(), state.origin.get_y());
+      } else if (current->get_cell_master() == nullptr || current->get_cell_master()->get_name() != state.master) {
+        restored = design->replaceInstanceMaster(name, state.master, true) && restored;
+      }
+      if (current == nullptr) {
+        restored = false;
         continue;
       }
-      DetachIdbNetPins(_wrapper->_idb_design, idb_net);
-      for (const auto& io_key : net_pins.io_pins) {
-        auto* io_pin = ResolveIdbPin(_wrapper->_idb_design, io_key);
-        idb_clock_tree_restored = io_pin != nullptr && AttachIdbPinToClockTreeNet(_wrapper->_idb_design, idb_net, io_pin) && idb_clock_tree_restored;
+      if (state.orientation == idb::IdbOrient::kNone) {
+        current->set_orient(state.orientation, false);
+        current->set_coodinate(state.origin.get_x(), state.origin.get_y(), false);
+        current->set_status(state.status);
+      } else {
+        restored = design->placeInstance(name, state.origin.get_x(), state.origin.get_y(), state.orientation, state.status) && restored;
       }
-      for (const auto& inst_key : net_pins.inst_pins) {
-        auto* inst_pin = ResolveIdbPin(_wrapper->_idb_design, inst_key);
-        idb_clock_tree_restored = inst_pin != nullptr && AttachIdbPinToClockTreeNet(_wrapper->_idb_design, idb_net, inst_pin) && idb_clock_tree_restored;
+      for (const auto& [pin_name, nets] : state.pin_nets) {
+        auto* pin = FindIdbInstPinByCtsPinName(current, pin_name);
+        if (pin == nullptr) {
+          restored = false;
+        } else if (nets.second != nullptr && pin->get_special_net() != nets.second) {
+          restored = design->connectPinToSpecialNet(pin, nets.second) && restored;
+        }
       }
     }
+    return restored;
+  }
 
+  auto restoreNetPins(const ClockTreeIdbPreexistingObjects& restore_data) -> bool
+  {
+    auto* design = _wrapper->_idb_design;
+    auto* idb_net_list = design->get_net_list();
+    bool restored = true;
+    for (const auto& [net_name, net_pins] : restore_data.pins_by_net_name) {
+      if (restore_data.routed_net_names.contains(net_name)) {
+        continue;
+      }
+      auto* idb_net = idb_net_list->find_net(net_name);
+      if (idb_net == nullptr) {
+        idb_net = design->createOrFindNet(net_name, restore_data.net_types.at(net_name));
+      }
+      if (idb_net == nullptr) {
+        restored = false;
+        continue;
+      }
+      idb_net->set_connect_type(restore_data.net_types.at(net_name));
+      DetachIdbNetPins(design, idb_net);
+      for (const auto& io_key : net_pins.io_pins) {
+        auto* io_pin = ResolveIdbPin(design, io_key);
+        restored = io_pin != nullptr && AttachIdbPinToClockTreeNet(design, idb_net, io_pin) && restored;
+      }
+      for (const auto& inst_key : net_pins.inst_pins) {
+        auto* inst_pin = ResolveIdbPin(design, inst_key);
+        restored = inst_pin != nullptr && AttachIdbPinToClockTreeNet(design, idb_net, inst_pin) && restored;
+      }
+    }
+    return restored;
+  }
+
+  auto removeInsertedClockInsts(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data) -> bool
+  {
+    auto* idb_inst_list = _wrapper->_idb_design->get_instance_list();
+    bool restored = true;
     for (const auto& inst_name : scope.clock_tree_inst_names) {
       if (restore_data.inst_names.contains(inst_name) || idb_inst_list->find_instance(inst_name) == nullptr) {
         continue;
       }
-      idb_clock_tree_restored = _wrapper->_idb_design->removeInstanceSafe(inst_name) && idb_clock_tree_restored;
+      restored = _wrapper->_idb_design->removeInstanceSafe(inst_name) && restored;
     }
+    return restored;
+  }
+
+  auto restorePreexistingClockTreeIdbObjects(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data) -> bool
+  {
+    bool idb_clock_tree_restored = removeCreatedNets(scope, restore_data);
+    idb_clock_tree_restored = restoreInstStates(restore_data) && idb_clock_tree_restored;
+    idb_clock_tree_restored = restoreNetPins(restore_data) && idb_clock_tree_restored;
+    idb_clock_tree_restored = removeInsertedClockInsts(scope, restore_data) && idb_clock_tree_restored;
 
     _wrapper->_cts2idb_inst_map.clear();
     _wrapper->_idb2cts_inst_map.clear();
@@ -694,22 +1053,30 @@ class Wrapper::CtsClockIdbWriter
   // connected afterwards; a dropped pin is a typed failure, never a silent edit.
   // Pins are re-resolved by name because updating an instance's cell master during
   // the write recreates its pins, which invalidates captured pointers.
-  static auto findDroppedPreexistingPin(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data,
-                                        idb::IdbDesign* idb_design) -> std::optional<std::pair<std::string, std::string>>
+  auto findDroppedPreexistingPin(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data, idb::IdbDesign* idb_design)
+      -> std::optional<std::pair<std::string, std::string>>
   {
     for (const auto& [net_name, net_pins] : restore_data.pins_by_net_name) {
-      if (!scope.touched_net_names.contains(net_name)) {
+      if (!scope.touched_net_names.contains(net_name) && !_design->preexisting_clock_edits().absorbed_preexisting_net_names.contains(net_name)) {
         continue;
       }
       for (const auto& io_key : net_pins.io_pins) {
         auto* io_pin = ResolveIdbPin(idb_design, io_key);
-        if (io_pin == nullptr || (io_pin->get_net() == nullptr && io_pin->get_special_net() == nullptr)) {
+        if (io_pin == nullptr
+            || ((io_pin->get_net() == nullptr || _design->preexisting_clock_edits().absorbed_preexisting_net_names.contains(io_pin->get_net()->get_net_name()))
+                && io_pin->get_special_net() == nullptr)) {
           return std::pair{net_name, io_key.pin_name};
         }
       }
       for (const auto& inst_key : net_pins.inst_pins) {
+        if (_design->preexisting_clock_edits().absorbsPin(inst_key.inst_name + "/" + inst_key.pin_name)) {
+          continue;
+        }
         auto* inst_pin = ResolveIdbPin(idb_design, inst_key);
-        if (inst_pin == nullptr || (inst_pin->get_net() == nullptr && inst_pin->get_special_net() == nullptr)) {
+        if (inst_pin == nullptr
+            || ((inst_pin->get_net() == nullptr
+                 || _design->preexisting_clock_edits().absorbed_preexisting_net_names.contains(inst_pin->get_net()->get_net_name()))
+                && inst_pin->get_special_net() == nullptr)) {
           return std::pair{net_name, inst_key.inst_name + "/" + inst_key.pin_name};
         }
       }
@@ -746,19 +1113,9 @@ class Wrapper::CtsClockIdbWriter
   std::string _failure_reason;
 };
 
-auto Wrapper::writeClock(Design& design, Clock& clock) -> bool
-{
-  return CtsClockIdbWriter(*this, design).writeClocksDetailed({&clock}).success;
-}
-
 auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary
 {
   return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks);
-}
-
-auto Wrapper::writeClocks(Design& design, const std::vector<Clock*>& clocks) -> bool
-{
-  return writeClocksDetailed(design, clocks).success;
 }
 
 }  // namespace icts

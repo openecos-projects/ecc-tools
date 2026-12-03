@@ -4,7 +4,7 @@ target_link_libraries(
   icts_source_module_output_visualization_drawing
   PUBLIC
   icts_source_data_manager_design
-  icts_source_data_manager_spatial
+  icts_source_toolkit_geometry
   PRIVATE
   icts_source_data_manager_io
   icts_source_module_routing

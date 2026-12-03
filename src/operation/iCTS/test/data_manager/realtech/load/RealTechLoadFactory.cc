@@ -41,7 +41,7 @@
 #include "data_manager/design/Inst.hh"
 #include "data_manager/design/Pin.hh"
 #include "data_manager/design/fixture/data/TestDataGenerator.hh"
-#include "data_manager/spatial/Point.hh"
+#include "geometry/Point.hh"
 #include "idm.h"
 
 namespace icts_test::data_manager::realtech::load {

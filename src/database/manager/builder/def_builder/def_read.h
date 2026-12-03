@@ -105,6 +105,8 @@ class DefRead
   static int32_t regionCallback(defrCallbackType_e type, defiRegion* def_region, defiUserData data);
   static int32_t slotsCallback(defrCallbackType_e type, defiSlot* def_slot, defiUserData data);
   static int32_t groupCallback(defrCallbackType_e type, defiGroup* def_group, defiUserData data);
+  static int32_t groupNameCallback(defrCallbackType_e type, const char* name, defiUserData data);
+  static int32_t groupMemberCallback(defrCallbackType_e type, const char* member, defiUserData data);
 
   static int32_t fillsCallback(defrCallbackType_e type, int32_t def_num, defiUserData data);
   static int32_t fillCallback(defrCallbackType_e type, defiFill* def_fill, defiUserData data);
@@ -135,6 +137,8 @@ class DefRead
   int32_t parse_region(defiRegion* def_region);
   int32_t parse_slot(defiSlot* def_slot);
   int32_t parse_group(defiGroup* def_group);
+  int32_t parse_group_name(const char* name);
+  int32_t parse_group_member(const char* member);
   int32_t parse_fill_number(int32_t def_fill_num);
   int32_t parse_fill(defiFill* def_fill);
   int32_t parse_bus_bit_chars(const char* bus_bit_chars_str);
@@ -184,5 +188,6 @@ class DefRead
   IdbCellMaster* _cur_cell_master;
   std::string _file_path;
   std::optional<DefReadError> _last_error;
+  std::vector<std::string> _pending_group_members;
 };
 }  // namespace idb

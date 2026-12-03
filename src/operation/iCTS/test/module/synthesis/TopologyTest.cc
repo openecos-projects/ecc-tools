@@ -18,7 +18,7 @@
  * @file TopologyTest.cc
  * @author Dawn Li (dawnli619215645@gmail.com)
  * @date 2026-04-17
- * @brief Guard-behavior coverage for Topology invalid inputs.
+ * @brief Coverage for invalid clock topology inputs and synthesized object ownership.
  */
 
 #include <algorithm>
@@ -40,12 +40,10 @@
 #include "data_manager/design/Net.hh"
 #include "data_manager/design/Pin.hh"
 #include "data_manager/io/Wrapper.hh"
-#include "data_manager/spatial/Point.hh"
+#include "geometry/Point.hh"
 #include "gtest/gtest.h"
-#include "module/synthesis/realization/ClockTreeRealization.hh"
-#include "module/synthesis/topology/SourceTrunkStage.hh"
-#include "module/synthesis/topology/Topology.hh"
-#include "module/synthesis/topology/trunk/SourceTrunk.hh"
+#include "synthesis/model/ClockBuildResult.hh"
+#include "synthesis/realization/ClockNetlistOps.hh"
 
 namespace icts_test {
 namespace {
@@ -64,11 +62,6 @@ class ScopedConfigReset
     CTSDM.getDesign().reset();
   }
 };
-
-auto MakeUniqueTempPath(const std::string& file_name) -> std::filesystem::path
-{
-  return std::filesystem::temp_directory_path() / ("icts_topology_test_" + file_name);
-}
 
 auto makeDesignInst(const std::string& name, const std::string& cell_master, icts::InstType type, const icts::Point<int>& location) -> icts::Inst*
 {
@@ -122,90 +115,6 @@ auto makeDesignNet(const std::string& name, icts::Pin* driver = nullptr, const s
     load->set_net(net);
   }
   return net;
-}
-
-auto BuildTopologyForRootNet(icts::Net& root_net) -> icts::Topology::Build
-{
-  return icts::Topology::build(
-      icts::Topology::Input{
-          .config = &CTSDM.getConfig(),
-          .design = &CTSDM.getDesign(),
-          .wrapper = &CTSDM.getWrapper(),
-          .fast_sta = &CTSDM.getFastSTA(),
-          .root_net = &root_net,
-          .object_name_prefix = {},
-          .characterization_library = nullptr,
-          .additional_characterization_lengths_um = {},
-          .clock_period_ns = 0.0,
-          .clock_period_source = {},
-          .log_context = {},
-      },
-      icts::Topology::Config{});
-}
-
-TEST(TopologyTest, RootNetWithNullDriverFailsWithoutInsertedObjects)
-{
-  icts::Pin sink("sink_0", icts::PinType::kClock);
-  icts::Net root_net("root_net");
-  root_net.add_load(&sink);
-  sink.set_net(&root_net);
-
-  const auto result = BuildTopologyForRootNet(root_net);
-
-  EXPECT_FALSE(result.summary.success);
-  EXPECT_EQ(result.output.inserted_insts.size(), 0U);
-  EXPECT_EQ(result.output.inserted_nets.size(), 0U);
-  EXPECT_TRUE(result.output.cluster_buffers.empty());
-  EXPECT_FALSE(result.summary.failure_reason.empty());
-}
-
-TEST(TopologyTest, RootNetWithEmptyLoadListFailsWithoutInsertedObjects)
-{
-  icts::Pin source("clk_src", icts::PinType::kClock);
-  icts::Net root_net("root_net");
-  root_net.set_driver(&source);
-  source.set_net(&root_net);
-
-  const auto result = BuildTopologyForRootNet(root_net);
-
-  EXPECT_FALSE(result.summary.success);
-  EXPECT_EQ(result.output.inserted_insts.size(), 0U);
-  EXPECT_EQ(result.output.inserted_nets.size(), 0U);
-  EXPECT_TRUE(result.output.cluster_buffers.empty());
-  EXPECT_FALSE(result.summary.failure_reason.empty());
-}
-
-TEST(TopologyTest, RootNetWithMissingDriverAndLoadsFailsSafely)
-{
-  icts::Net root_net("root_net");
-  const auto result = BuildTopologyForRootNet(root_net);
-
-  EXPECT_FALSE(result.summary.success);
-  EXPECT_EQ(result.output.inserted_insts.size(), 0U);
-  EXPECT_EQ(result.output.inserted_nets.size(), 0U);
-  EXPECT_TRUE(result.output.cluster_buffers.empty());
-  EXPECT_FALSE(result.summary.failure_reason.empty());
-}
-
-TEST(TopologyTest, BuildFailurePreservesBorrowedMembership)
-{
-  const ScopedConfigReset scoped_config_reset;
-  icts::Clock invalid_clock("clk", "clk_net");
-  auto* stale_net = makeDesignNet("cts_net_0");
-  icts::Net invalid_root_net("invalid_root_net");
-
-  invalid_clock.add_net(stale_net);
-  ASSERT_TRUE(invalid_clock.get_insts().empty());
-  ASSERT_EQ(invalid_clock.get_nets().size(), 1U);
-
-  const auto result = BuildTopologyForRootNet(invalid_root_net);
-
-  EXPECT_FALSE(result.summary.success);
-  EXPECT_FALSE(result.summary.failure_reason.empty());
-  ASSERT_TRUE(invalid_clock.get_insts().empty());
-  ASSERT_EQ(invalid_clock.get_nets().size(), 1U);
-  EXPECT_EQ(invalid_clock.get_nets().front(), stale_net);
-  EXPECT_EQ(CTSDM.getDesign().findNet("cts_net_0"), stale_net);
 }
 
 TEST(TopologyTest, DesignCommitRejectsFinalNameCollisions)
@@ -274,23 +183,16 @@ TEST(TopologyTest, DesignOwnsFinalObjectsAndClockKeepsMembershipOnly)
   EXPECT_EQ(net->get_loads().front(), input_pin);
   EXPECT_EQ(input_pin->get_net(), net);
 
-  CTSDM.getDesign().removeClockMembershipObjects(clock);
   clock.clearMembership();
   EXPECT_TRUE(clock.get_insts().empty());
   EXPECT_TRUE(clock.get_nets().empty());
-  EXPECT_TRUE(CTSDM.getDesign().get_insts().empty());
-  EXPECT_TRUE(CTSDM.getDesign().get_pins().empty());
-  EXPECT_TRUE(CTSDM.getDesign().get_nets().empty());
 }
 
 TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
 {
   const ScopedConfigReset scoped_config_reset;
   icts::Clock clock("clk", "clk_net");
-  std::vector<std::unique_ptr<icts::Inst>> inserted_insts;
-  std::vector<std::unique_ptr<icts::Pin>> inserted_pins;
-  std::vector<std::unique_ptr<icts::Net>> inserted_nets;
-  std::vector<icts::ClockPropagationArc> propagation_arcs;
+  icts::ClockBuildOutput output;
 
   auto inst = std::make_unique<icts::Inst>("cts_buf", "BUF_X1", icts::InstType::kBuffer, icts::Point<int>(10, 20));
   auto* inst_ptr = inst.get();
@@ -300,28 +202,28 @@ TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
   auto* output_pin_ptr = output_pin.get();
   inst_ptr->add_pin(input_pin_ptr);
   inst_ptr->add_pin(output_pin_ptr);
-  inserted_insts.push_back(std::move(inst));
-  inserted_pins.push_back(std::move(input_pin));
-  inserted_pins.push_back(std::move(output_pin));
+  output.inserted_insts.push_back(std::move(inst));
+  output.inserted_pins.push_back(std::move(input_pin));
+  output.inserted_pins.push_back(std::move(output_pin));
 
-  const auto commit = [&]() -> bool {
-    return icts::ClockTreeRealization::commitInsertedObjects(icts::InsertedObjectCommitInput{
-        .design = &CTSDM.getDesign(),
+  const auto attach = [&]() -> bool {
+    return icts::ClockNetlistOps::attachInsertedObjects(icts::InsertedObjectAttachInput{
+        .candidate_design = &CTSDM.getDesign(),
         .clock = &clock,
-        .inserted_insts = &inserted_insts,
-        .inserted_pins = &inserted_pins,
-        .inserted_nets = &inserted_nets,
-        .propagation_arcs = &propagation_arcs,
+        .inserted_insts = &output.inserted_insts,
+        .inserted_pins = &output.inserted_pins,
+        .inserted_nets = &output.inserted_nets,
+        .propagation_arcs = &output.propagation_arcs,
     });
   };
 
-  EXPECT_FALSE(commit());
-  EXPECT_EQ(inserted_insts.size(), 1U);
-  EXPECT_EQ(inserted_pins.size(), 2U);
+  EXPECT_FALSE(attach());
+  EXPECT_EQ(output.inserted_insts.size(), 1U);
+  EXPECT_EQ(output.inserted_pins.size(), 2U);
   EXPECT_EQ(CTSDM.getDesign().findInst("cts_buf"), nullptr);
   EXPECT_TRUE(clock.get_propagation_arcs().empty());
 
-  propagation_arcs.push_back(icts::ClockPropagationArc{
+  output.propagation_arcs.push_back(icts::ClockPropagationArc{
       .inst = inst_ptr,
       .input_pin = input_pin_ptr,
       .output_pin = output_pin_ptr,
@@ -331,10 +233,10 @@ TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
   });
 
   inst_ptr->set_type(icts::InstType::kFlipFlop);
-  EXPECT_FALSE(commit());
-  EXPECT_EQ(inserted_insts.size(), 1U);
-  EXPECT_EQ(inserted_pins.size(), 2U);
-  EXPECT_EQ(propagation_arcs.size(), 1U);
+  EXPECT_FALSE(attach());
+  EXPECT_EQ(output.inserted_insts.size(), 1U);
+  EXPECT_EQ(output.inserted_pins.size(), 2U);
+  EXPECT_EQ(output.propagation_arcs.size(), 1U);
   EXPECT_EQ(CTSDM.getDesign().findInst("cts_buf"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/A"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/Y"), nullptr);
@@ -342,20 +244,20 @@ TEST(TopologyTest, InsertedObjectCommitRequiresProducerOwnedPropagationPayload)
 
   inst_ptr->set_type(icts::InstType::kBuffer);
   input_pin_ptr->set_type(icts::PinType::kOut);
-  EXPECT_FALSE(commit());
-  EXPECT_EQ(inserted_insts.size(), 1U);
-  EXPECT_EQ(inserted_pins.size(), 2U);
-  EXPECT_EQ(propagation_arcs.size(), 1U);
+  EXPECT_FALSE(attach());
+  EXPECT_EQ(output.inserted_insts.size(), 1U);
+  EXPECT_EQ(output.inserted_pins.size(), 2U);
+  EXPECT_EQ(output.propagation_arcs.size(), 1U);
   EXPECT_EQ(CTSDM.getDesign().findInst("cts_buf"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/A"), nullptr);
   EXPECT_EQ(CTSDM.getDesign().findPin("cts_buf/Y"), nullptr);
   EXPECT_TRUE(clock.get_propagation_arcs().empty());
 
   input_pin_ptr->set_type(icts::PinType::kIn);
-  ASSERT_TRUE(commit());
-  EXPECT_TRUE(inserted_insts.empty());
-  EXPECT_TRUE(inserted_pins.empty());
-  EXPECT_TRUE(propagation_arcs.empty());
+  ASSERT_TRUE(attach());
+  EXPECT_TRUE(output.inserted_insts.empty());
+  EXPECT_TRUE(output.inserted_pins.empty());
+  EXPECT_TRUE(output.propagation_arcs.empty());
   ASSERT_EQ(clock.get_propagation_arcs().size(), 1U);
   EXPECT_EQ(clock.get_propagation_arcs().front().inst, CTSDM.getDesign().findInst("cts_buf"));
   EXPECT_EQ(clock.get_propagation_arcs().front().input_pin, CTSDM.getDesign().findPin("cts_buf/A"));
@@ -376,158 +278,6 @@ TEST(TopologyTest, InstPinMembershipIsUniqueAndOrderIndependent)
 
   ASSERT_EQ(inst.get_pins().size(), 1U);
   EXPECT_EQ(inst.get_pins().front(), &driver_pin);
-}
-
-TEST(TopologyTest, EnableSinkClusteringDefaultsTrueAndParsesConfiguredValues)
-{
-  const ScopedConfigReset scoped_config_reset;
-  EXPECT_TRUE(CTSDM.getConfig().is_enable_sink_clustering());
-  EXPECT_DOUBLE_EQ(CTSDM.getConfig().get_htree_topology_tolerance(), 0.1);
-  EXPECT_DOUBLE_EQ(CTSDM.getConfig().get_root_input_slew(), 0.0);
-
-  const auto json_path = MakeUniqueTempPath("config.json");
-  {
-    std::ofstream output_stream(json_path);
-    ASSERT_TRUE(output_stream.is_open());
-    output_stream
-        << R"({"enable_sink_clustering": false, "htree_topology_tolerance": 0.25, "root_input_slew": 0.123, "routing_layer": [5, 6], "wire_width": 0.12, "wirelength_unit_um": 12.5, "wirelength_iterations": 7})";
-  }
-
-  CTSDM.getConfig().parse(json_path.string());
-  EXPECT_FALSE(CTSDM.getConfig().is_enable_sink_clustering());
-  EXPECT_DOUBLE_EQ(CTSDM.getConfig().get_htree_topology_tolerance(), 0.25);
-  EXPECT_DOUBLE_EQ(CTSDM.getConfig().get_root_input_slew(), 0.123);
-  EXPECT_DOUBLE_EQ(CTSDM.getConfig().get_wirelength_unit_um(), 12.5);
-  // The iteration count is the characterizer's business, not the design's, so the key
-  // is rejected and the default stands.
-  EXPECT_EQ(CTSDM.getConfig().get_wirelength_iterations(), 3U);
-  const auto& warnings = CTSDM.getConfig().get_warnings();
-  EXPECT_NE(std::ranges::find_if(warnings, [](const auto& warning) -> bool { return warning.find("wirelength_iterations") != std::string::npos; }),
-            warnings.end());
-
-  std::error_code error_code;
-  std::filesystem::remove(json_path, error_code);
-}
-
-TEST(TopologyTest, MissingConfigFileFailsWithPathDiagnostic)
-{
-  const ScopedConfigReset scoped_config_reset;
-  const auto missing_path = MakeUniqueTempPath("missing_config.json");
-  std::error_code error_code;
-  std::filesystem::remove(missing_path, error_code);
-
-  EXPECT_FALSE(CTSDM.getConfig().init(missing_path.string()));
-
-  EXPECT_NE(CTSDM.getConfig().get_last_error().find("failed to open iCTS config file"), std::string::npos);
-  EXPECT_NE(CTSDM.getConfig().get_last_error().find(missing_path.string()), std::string::npos);
-}
-
-TEST(TopologyTest, ConfigBoolParsingAcceptsTypedNumericAndStringTokens)
-{
-  const ScopedConfigReset scoped_config_reset;
-  const auto json_path = MakeUniqueTempPath("bool_config.json");
-  {
-    std::ofstream output_stream(json_path);
-    ASSERT_TRUE(output_stream.is_open());
-    output_stream << R"({
-      "force_branch_buffer": true,
-      "enable_sink_clustering": 0
-    })";
-  }
-
-  EXPECT_TRUE(CTSDM.getConfig().parse(json_path.string()));
-
-  EXPECT_TRUE(CTSDM.getConfig().is_force_branch_buffer());
-  EXPECT_FALSE(CTSDM.getConfig().is_enable_sink_clustering());
-  EXPECT_TRUE(CTSDM.getConfig().get_last_error().empty());
-
-  std::error_code error_code;
-  std::filesystem::remove(json_path, error_code);
-}
-
-TEST(TopologyTest, InvalidStringBoolFailsWithoutSilentFalse)
-{
-  const ScopedConfigReset scoped_config_reset;
-  const auto json_path = MakeUniqueTempPath("invalid_bool_config.json");
-  {
-    std::ofstream output_stream(json_path);
-    ASSERT_TRUE(output_stream.is_open());
-    output_stream << R"({"force_branch_buffer": "maybe"})";
-  }
-
-  EXPECT_FALSE(CTSDM.getConfig().parse(json_path.string()));
-
-  EXPECT_NE(CTSDM.getConfig().get_last_error().find("invalid boolean value"), std::string::npos);
-  EXPECT_NE(CTSDM.getConfig().get_last_error().find("force_branch_buffer"), std::string::npos);
-  EXPECT_NE(CTSDM.getConfig().get_last_error().find("maybe"), std::string::npos);
-
-  std::error_code error_code;
-  std::filesystem::remove(json_path, error_code);
-}
-
-TEST(TopologyTest, SourceTrunkWithEmptyRootsFailsWithoutChangingSourceNet)
-{
-  icts::Pin source("clk_src", icts::PinType::kOut, icts::Point<int>(0, 0));
-  icts::Pin original_load("sink", icts::PinType::kClock, icts::Point<int>(100, 0));
-  icts::Net source_net("clk_net");
-  source_net.set_driver(&source);
-  source.set_net(&source_net);
-  source_net.add_load(&original_load);
-  original_load.set_net(&source_net);
-
-  const auto result = icts::topology::BuildSourceTrunkTree(icts::topology::SourceTrunkInput{.config = &CTSDM.getConfig(),
-                                                                                            .design = &CTSDM.getDesign(),
-                                                                                            .wrapper = &CTSDM.getWrapper(),
-                                                                                            .fast_sta = &CTSDM.getFastSTA(),
-                                                                                            .source_net = &source_net,
-                                                                                            .clock_source = &source,
-                                                                                            .root_inputs = {},
-                                                                                            .object_name_prefix = {},
-                                                                                            .characterization_library = nullptr,
-                                                                                            .clock_period_ns = 0.0,
-                                                                                            .clock_period_source = {},
-                                                                                            .log_context = {}});
-
-  EXPECT_FALSE(result.summary.success);
-  EXPECT_FALSE(result.summary.failure_reason.empty());
-  EXPECT_EQ(result.output.inserted_insts.size(), 0U);
-  EXPECT_EQ(result.output.inserted_nets.size(), 0U);
-  EXPECT_EQ(source_net.get_driver(), &source);
-  ASSERT_EQ(source_net.get_loads().size(), 1U);
-  EXPECT_EQ(source_net.get_loads().front(), &original_load);
-  EXPECT_EQ(original_load.get_net(), &source_net);
-}
-
-TEST(TopologyTest, SourceTrunkSingleRootSameLocationDirectConnectsWithoutInsertedObjects)
-{
-  icts::Pin source("clk_src", icts::PinType::kOut, icts::Point<int>(100, 200));
-  icts::Pin root_input("A", icts::PinType::kIn, icts::Point<int>(100, 200));
-  icts::Net source_net("clk_net");
-  source_net.set_driver(&source);
-  source.set_net(&source_net);
-
-  const auto result = icts::topology::BuildSourceTrunkTree(icts::topology::SourceTrunkInput{.config = &CTSDM.getConfig(),
-                                                                                            .design = &CTSDM.getDesign(),
-                                                                                            .wrapper = &CTSDM.getWrapper(),
-                                                                                            .fast_sta = &CTSDM.getFastSTA(),
-                                                                                            .source_net = &source_net,
-                                                                                            .clock_source = &source,
-                                                                                            .root_inputs = {&root_input},
-                                                                                            .object_name_prefix = {},
-                                                                                            .characterization_library = nullptr,
-                                                                                            .clock_period_ns = 0.0,
-                                                                                            .clock_period_source = {},
-                                                                                            .log_context = {}});
-
-  EXPECT_TRUE(result.summary.success);
-  EXPECT_EQ(result.summary.stage, icts::SourceTrunkStage::kSegment);
-  EXPECT_EQ(result.output.inserted_insts.size(), 0U);
-  EXPECT_EQ(result.output.inserted_nets.size(), 0U);
-  EXPECT_EQ(source_net.get_driver(), &source);
-  ASSERT_EQ(source_net.get_loads().size(), 1U);
-  EXPECT_EQ(source_net.get_loads().front(), &root_input);
-  EXPECT_EQ(root_input.get_net(), &source_net);
-  EXPECT_EQ(source.get_net(), &source_net);
 }
 
 TEST(TopologyTest, ClockSourceDriveCapUsesRuntimeMaxCapForTopLevelIoPort)

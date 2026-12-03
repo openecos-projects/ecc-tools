@@ -15,28 +15,19 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-#include <iostream>
-#include <string>
 
 #include "ScriptEngine.hh"
-#include "tcl_definition.h"
-#include "tcl_util.h"
-
-using ecc::TclCmd;
 
 namespace tcl {
 
-class CmdCTSConfig : public TclCmd {
-  public:
-   explicit CmdCTSConfig(const char* cmd_name);
-   ~CmdCTSConfig() override = default;
+class CmdCTSConfig : public ecc::TclCmd
+{
+ public:
+  explicit CmdCTSConfig(const char* cmd_name);
+  ~CmdCTSConfig() override = default;
 
-    unsigned check() override { return 1; };
-    unsigned exec() override;
-
-  private:
-   std::vector<std::pair<std::string, ValueType>> _config_list;
-  
+  unsigned check() override { return 1; }
+  unsigned exec() override;
 };
 
 }  // namespace tcl

@@ -14,18 +14,18 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include "CommandRegistration.hpp"
 #include "DataManager.hpp"
 #include "SdcCommand.hpp"
 #include "SdcTclCmd.hpp"
 #include "SetUnits.hpp"
-#include "shell/WriteSdc.hpp"
 #include "clock/ClockCommands.hpp"
+#include "compat/CompatibilityCommands.hpp"
 #include "environment/EnvironmentCommands.hpp"
 #include "exception/PathExceptionCommand.hpp"
-#include "compat/CompatibilityCommands.hpp"
-#include "CommandRegistration.hpp"
 #include "shell/EditingCommands.hpp"
 #include "shell/ObjectCommands.hpp"
+#include "shell/WriteSdc.hpp"
 
 namespace ista::sdc {
 
@@ -91,6 +91,9 @@ void registerEnvironmentConstraintCommands(SdcCommand& interpreter)
   registerConstraintCommand<TclSetElectricalLimit>(interpreter, "set_max_capacitance");
   registerConstraintCommand<TclSetTimingDerate>(interpreter, "set_timing_derate");
   registerConstraintCommand<TclSetCaseAnalysis>(interpreter, "set_case_analysis");
+  registerConstraintCommand<TclSetDontTouch>(interpreter, "set_dont_touch");
+  registerConstraintCommand<TclSetDontTouchNetwork>(interpreter, "set_dont_touch_network");
+  registerConstraintCommand<TclSetSizeOnly>(interpreter, "set_size_only");
 }
 
 void registerPathExceptionCommands(SdcCommand& interpreter)

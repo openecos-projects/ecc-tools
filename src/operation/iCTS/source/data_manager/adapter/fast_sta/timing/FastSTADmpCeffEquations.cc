@@ -29,8 +29,8 @@
 #include <tuple>
 #include <utility>
 
+#include "FastSTAClockTiming.hh"
 #include "FastSTADmpCeffSolver.hh"
-#include "timing/FastSTAClockTiming.hh"
 
 namespace icts::fast_sta_dmp {
 
@@ -324,6 +324,30 @@ auto DriverRampSolver::measureDriverThresholds() -> std::optional<std::pair<doub
     return std::nullopt;
   }
   return std::pair<double, double>{*delay, std::max(0.0, (*th - *tl) / _slew_derate)};
+}
+
+auto DriverRampSolver::measureCapacitiveSlew() const -> std::optional<double>
+{
+  const auto tau_ns = _rd_ns_per_pf * _effective_capacitance_pf;
+  const auto ramp_end_voltage = capacitiveRampIntegral(_ramp_duration_ns, _effective_capacitance_pf) / _ramp_duration_ns;
+  const auto crossing = [&](double threshold) -> std::optional<double> {
+    if (threshold >= ramp_end_voltage) {
+      // After the source ramp ends the remaining voltage decays exponentially.
+      return _ramp_duration_ns + tau_ns * (std::log1p(-ramp_end_voltage) - std::log1p(-threshold));
+    }
+    return FindRoot(
+        [&](double time_ns, double& voltage, double& slope) -> void {
+          voltage = capacitiveRampIntegral(time_ns, _effective_capacitance_pf) / _ramp_duration_ns - threshold;
+          slope = capacitiveRampSlope(time_ns, _effective_capacitance_pf) / _ramp_duration_ns;
+        },
+        0.0, _ramp_duration_ns, kThresholdTimeTolerance, kFindRootMaxIter);
+  };
+  const auto lower = crossing(_slew_lower_threshold);
+  const auto upper = crossing(_slew_upper_threshold);
+  if (!lower.has_value() || !upper.has_value()) {
+    return std::nullopt;
+  }
+  return (*upper - *lower) / _slew_derate;
 }
 
 auto DriverRampSolver::findDriverThresholdTime(double threshold, double lower, double upper) -> std::optional<double>

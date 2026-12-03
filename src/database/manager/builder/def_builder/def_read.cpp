@@ -39,6 +39,8 @@
 #include <regex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 
 #include "../../../data/design/IdbDesign.h"
 #include "../def/defzlib/defzlib.hpp"
@@ -46,6 +48,79 @@
 #include "defrReader.hpp"
 
 namespace idb {
+
+namespace {
+
+auto hasUnescapedDefWildcard(std::string_view pattern) -> bool
+{
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    if (pattern[i] == '\\') {
+      if (i + 1 < pattern.size()) {
+        ++i;
+      }
+      continue;
+    }
+    if (pattern[i] == '*' || pattern[i] == '?') {
+      return true;
+    }
+  }
+  return false;
+}
+
+auto unescapeDefName(std::string_view text) -> std::string
+{
+  std::string out(text);
+  std::erase(out, '\\');
+  return out;
+}
+
+auto matchDefGroupPattern(std::string_view pattern, std::string_view inst_name) -> bool
+{
+  std::size_t p = 0;
+  std::size_t s = 0;
+  std::size_t star_p = std::string_view::npos;
+  std::size_t star_s = 0;
+  while (s < inst_name.size()) {
+    if (p < pattern.size() && pattern[p] == '\\') {
+      if (p + 1 < pattern.size()) {
+        if (pattern[p + 1] == inst_name[s]) {
+          p += 2;
+          ++s;
+          continue;
+        }
+      } else {
+        ++p;
+        continue;
+      }
+    } else if (p < pattern.size() && pattern[p] == '*') {
+      star_p = p++;
+      star_s = s;
+      continue;
+    } else if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == inst_name[s])) {
+      ++p;
+      ++s;
+      continue;
+    }
+    if (star_p != std::string_view::npos) {
+      p = star_p + 1;
+      s = ++star_s;
+      continue;
+    }
+    return false;
+  }
+  while (p < pattern.size()) {
+    if (pattern[p] == '*') {
+      ++p;
+    } else if (pattern[p] == '\\' && p + 1 == pattern.size()) {
+      ++p;
+    } else {
+      break;
+    }
+  }
+  return p == pattern.size();
+}
+
+}  // namespace
 
 constexpr auto kParseProgressInterval = 100000;
 
@@ -145,9 +220,10 @@ bool DefRead::createDb(const char* file)
     defrSetFillStartCbk(fillsCallback);
     defrSetFillCbk(fillCallback);
     defrSetGcellGridCbk(gcellGridCallback);
+    _pending_group_members.clear();
     defrSetGroupCbk(groupCallback);
-    //   defrSetGroupMemberCbk(groupMemberCallback);
-    //   defrSetGroupNameCbk(groupNameCallback);
+    defrSetGroupMemberCbk(groupMemberCallback);
+    defrSetGroupNameCbk(groupNameCallback);
     //   defrSetHistoryCbk(historyCallback);
     defrSetNetStartCbk(netBeginCallback);
     defrSetNetCbk(netCallback);
@@ -338,9 +414,10 @@ bool DefRead::createDbGzip(const char* gzip_file)
   defrSetFillStartCbk(fillsCallback);
   defrSetFillCbk(fillCallback);
   defrSetGcellGridCbk(gcellGridCallback);
+  _pending_group_members.clear();
   defrSetGroupCbk(groupCallback);
-  //   defrSetGroupMemberCbk(groupMemberCallback);
-  //   defrSetGroupNameCbk(groupNameCallback);
+  defrSetGroupMemberCbk(groupMemberCallback);
+  defrSetGroupNameCbk(groupNameCallback);
   //   defrSetHistoryCbk(historyCallback);
   defrSetNetStartCbk(netBeginCallback);
   defrSetNetCbk(netCallback);
@@ -527,8 +604,7 @@ bool DefRead::createFloorplanDb(const char* file)
   defrSetFillCbk(fillCallback);
   defrSetGcellGridCbk(gcellGridCallback);
   defrSetGroupCbk(groupCallback);
-  //   defrSetGroupMemberCbk(groupMemberCallback);
-  //   defrSetGroupNameCbk(groupNameCallback);
+  defrSetGroupNameCbk(groupNameCallback);
   //   defrSetHistoryCbk(historyCallback);
   defrSetNetStartCbk(netBeginCallback);
   defrSetNetCbk(netCallback);
@@ -1115,6 +1191,19 @@ int32_t DefRead::parse_net(defiNet* def_net)
 
   if (def_net->hasOriginal()) {
     net->set_original_net_name(def_net->original());
+  }
+  bool has_unmodeled_routing = def_net->numPaths() > 0 || def_net->isRouted() != 0 || def_net->isFixed() != 0 || def_net->isCover() != 0
+                               || def_net->numShields() > 0 || def_net->numNoShields() > 0 || def_net->numPolygons() > 0 || def_net->numRectangles() > 0
+                               || def_net->numViaSpecs() > 0;
+  for (int i = 0; !has_unmodeled_routing && i < def_net->numSubnets(); ++i) {
+    const defiSubnet* subnet = def_net->subnet(i);
+    if (subnet != nullptr
+        && (subnet->numWires() > 0 || subnet->numPaths() > 0 || subnet->isRouted() != 0 || subnet->isFixed() != 0 || subnet->isCover() != 0)) {
+      has_unmodeled_routing = true;
+    }
+  }
+  if (has_unmodeled_routing) {
+    net->set_has_unmodeled_def_routing(true);
   }
 
   int num_connections = def_net->numConnections();
@@ -1898,7 +1987,9 @@ int32_t DefRead::parse_via(defiVia* def_via)
     IdbLayer* layer_bottom = layer_list->find_layer(layer_bottom_name);
     master_generate->set_layer_bottom(dynamic_cast<IdbLayerRouting*>(layer_bottom));
     IdbLayerCut* layer_cut = dynamic_cast<IdbLayerCut*>(layer_list->find_layer(layer_cut_name));
-    layer_cut->set_via_rule(via_rule);
+    if (layer_cut != nullptr) {
+      layer_cut->set_via_rule(via_rule);
+    }
     master_generate->set_layer_cut(layer_cut);
     IdbLayer* layer_top = layer_list->find_layer(layer_top_name);
     master_generate->set_layer_top(dynamic_cast<IdbLayerRouting*>(layer_top));
@@ -2239,6 +2330,43 @@ int32_t DefRead::groupCallback(defrCallbackType_e type, defiGroup* def_group, de
   return def_reader->recordCallbackResult("group", def_reader->parse_group(def_group));
 }
 
+int32_t DefRead::groupNameCallback(defrCallbackType_e type, const char* name, defiUserData data)
+{
+  auto* def_reader = static_cast<DefRead*>(data);
+  if (def_reader == nullptr || !def_reader->check_type(type)) {
+    ECCLOG.warn(ecc::Loc::current(), "Check Type Error [Def : GroupName] ...");
+    return kDbFail;
+  }
+
+  return def_reader->recordCallbackResult("group name", def_reader->parse_group_name(name));
+}
+
+int32_t DefRead::parse_group_name(const char* name)
+{
+  static_cast<void>(name);
+  _pending_group_members.clear();
+  return kDbSuccess;
+}
+
+int32_t DefRead::groupMemberCallback(defrCallbackType_e type, const char* member, defiUserData data)
+{
+  auto* def_reader = static_cast<DefRead*>(data);
+  if (def_reader == nullptr || !def_reader->check_type(type)) {
+    ECCLOG.warn(ecc::Loc::current(), "Check Type Error [Def : GroupMember] ...");
+    return kDbFail;
+  }
+
+  return def_reader->recordCallbackResult("group member", def_reader->parse_group_member(member));
+}
+
+int32_t DefRead::parse_group_member(const char* member)
+{
+  if (member != nullptr && member[0] != '\0') {
+    _pending_group_members.emplace_back(member);
+  }
+  return kDbSuccess;
+}
+
 int32_t DefRead::parse_group(defiGroup* def_group)
 {
   if (def_group == nullptr) {
@@ -2247,13 +2375,33 @@ int32_t DefRead::parse_group(defiGroup* def_group)
   }
   IdbDesign* design = _def_service->get_design();  // def
   IdbRegionList* region_list = design->get_region_list();
-  // IdbInstanceList* instance_list = design->get_instance_list();
+  IdbInstanceList* instance_list = design->get_instance_list();
   IdbGroupList* group_list = design->get_group_list();
 
+  auto member_patterns = std::exchange(_pending_group_members, {});
   IdbGroup* group = group_list->add_group(def_group->name());
-  group->set_region(region_list->find_region(def_group->regionName()));
+  group->set_region(def_group->hasRegionName() ? region_list->find_region(def_group->regionName()) : nullptr);
 
-  // compNamePattern
+  if (instance_list != nullptr && !member_patterns.empty()) {
+    std::unordered_set<IdbInstance*> seen;
+    const auto add_unique = [&](IdbInstance* instance) -> void {
+      if (instance != nullptr && seen.insert(instance).second) {
+        group->add_instance(instance);
+      }
+    };
+    for (const auto& pattern : member_patterns) {
+      if (!hasUnescapedDefWildcard(pattern)) {
+        add_unique(instance_list->find_instance(unescapeDefName(pattern)));
+        continue;
+      }
+      for (IdbInstance* instance : instance_list->get_instance_list()) {
+        if (instance != nullptr && matchDefGroupPattern(pattern, instance->get_name())) {
+          add_unique(instance);
+        }
+      }
+    }
+  }
+
   // Property
   //---------------tbd------------------
 

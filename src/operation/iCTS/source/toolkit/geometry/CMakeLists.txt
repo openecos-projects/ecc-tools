@@ -1,8 +1,6 @@
 add_library(icts_source_toolkit_geometry INTERFACE)
 target_sources(icts_source_toolkit_geometry INTERFACE ${ICTS_TOOLKIT_GEOMETRY}/Geometry.hh)
 
-target_link_libraries(icts_source_toolkit_geometry INTERFACE icts_source_data_manager_spatial)
-
 target_include_directories(
   icts_source_toolkit_geometry
   INTERFACE
