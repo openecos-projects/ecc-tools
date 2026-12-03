@@ -450,7 +450,11 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   nlohmann::json& ifp_json = config_json["ifp"];
   checkKeys(ifp_json, {"temp_directory_path", "thread_number"}, "ifp");
   config.temp_directory_path = FPUTIL.getAbsolutePath(config_directory_path, ifp_json["temp_directory_path"].get<std::string>());
-  config.thread_number = std::max(ifp_json["thread_number"].get<int32_t>(), 1);
+  if (config_map.contains("-thread_number")) {
+    config.thread_number = std::max(FPUTIL.getConfigValue<int32_t>(config_map, "-thread_number", config.thread_number), 1);
+  } else {
+    config.thread_number = std::max(ifp_json["thread_number"].get<int32_t>(), 1);
+  }
 
   nlohmann::json& macro_placer_json = config_json["macro_placer"];
   checkKeys(macro_placer_json, {"mode", "file_path", "macro_placement_halo", "macro_routing_halo"}, "macro_placer");

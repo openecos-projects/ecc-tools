@@ -203,6 +203,81 @@ def test_binary_load_masks_and_exports(db, lefs, tmp_path, codec):
     )
 
 
+@pytest.mark.parametrize("extension", [".def.gz", ".def.GZ"])
+def test_write_def_gzip_matches_plain_output(db, lefs, tmp_path, extension):
+    assert eccdb.NATIVE_DEF_GZIP is True
+    plain = tmp_path / "design.def"
+    compressed = plain.with_suffix(extension)
+    db.write_def(plain)
+    db.write_def(compressed)
+    assert gzip.decompress(compressed.read_bytes()) == plain.read_bytes()
+
+    reopened = eccdb.Database.open_lef_def(lefs, compressed)
+    assert reopened.info() == db.info()
+    # DEF records can be reordered on import. Compare two reopened designs.
+    plain_round_trip = tmp_path / "plain_round_trip.def"
+    eccdb.Database.open_lef_def(lefs, plain).write_def(plain_round_trip)
+    round_trip = tmp_path / "round_trip.def"
+    reopened.write_def(round_trip)
+    assert round_trip.read_bytes() == plain_round_trip.read_bytes()
+
+
+def test_write_gds_reports_partial_library_coverage(lefs, tmp_path):
+    assert eccdb.GDS_EXPORT_REPORT is True
+    cells = tmp_path / "cells.lef"
+    cell_text = lefs[1].read_text()
+    extra_masters = "".join(
+        f"MACRO {name}\n  CLASS CORE ;\n  SIZE 1 BY 1 ;\nEND {name}\n" for name in ("ZZ", "AA")
+    )
+    cells.write_text(cell_text.replace("END LIBRARY", extra_masters + "END LIBRARY"))
+    definition = tmp_path / "gds_input.def"
+    definition.write_text(
+        (FIXTURE / "design.def")
+        .read_text()
+        .replace("COMPONENTS 2", "COMPONENTS 5")
+        .replace(
+            "END COMPONENTS",
+            "- z ZZ + PLACED ( 0 0 ) N ;\n"
+            "- a1 AA + PLACED ( 0 0 ) N ;\n"
+            "- a2 AA + PLACED ( 0 0 ) N ;\nEND COMPONENTS",
+        )
+    )
+    db = eccdb.Database.open_lef_def([lefs[0], cells], definition)
+
+    libraries = []
+    for name in ("BUF", "ZZ", "AA"):
+        cell_def = tmp_path / f"{name}.def"
+        cell_def.write_text(
+            f"VERSION 5.8 ;\nDESIGN {name} ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+            "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nEND DESIGN\n"
+        )
+        library = cell_def.with_suffix(".gds")
+        assert eccdb.Database.open_lef_def(lefs, cell_def).write_gds(library) is None
+        libraries.append(library)
+
+    output = tmp_path / "design.gds"
+    assert db.write_gds(output, lib_gds_paths=libraries[:1], return_report=True) == {
+        "abstract_masters": ["AA", "ZZ"],
+    }
+    assert db.write_gds(output, lib_gds_paths=libraries, return_report=True) == {
+        "abstract_masters": [],
+    }
+
+
+def test_write_binary_compression_threads(db, tmp_path):
+    automatic = tmp_path / "automatic.edb"
+    single_threaded = tmp_path / "single_threaded.edb"
+    db.write_binary(automatic)
+    db.write_binary(single_threaded, compression_threads=1)
+    assert single_threaded.read_bytes() == automatic.read_bytes()
+    assert eccdb.Database.open_binary(single_threaded).info()["name"] == db.info()["name"]
+
+    invalid = tmp_path / "invalid.edb"
+    with pytest.raises(ValueError, match="compression_threads must be non-negative"):
+        db.write_binary(invalid, compression_threads=-1)
+    assert not invalid.exists()
+
+
 def test_legacy_binary_directory(db, tmp_path):
     files = [tmp_path / f"{name}.eccdb" for name in ("technology", "library", "design")]
     db.write_binary(*files)
@@ -579,6 +654,26 @@ def test_clear_drc_detaches_archive_chunk_and_rolls_back(db, tmp_path):
     db.write_binary(path)
     assert 0x000E not in binary_chunk_types(path)
     assert eccdb.Database.open_binary(path).packs.drc_violations() == []
+
+
+@pytest.mark.parametrize("initially_attached", [False, True])
+def test_clear_drc_keeps_empty_pack_in_archive(db, tmp_path, initially_attached):
+    packs = db.packs
+    if initially_attached:
+        packs.add_drc_violation(eccdb.Rect(10, 20, 40, 50), "spacing", "M1")
+    packs.clear_drc_violations(detach=False)
+    revision = db.revision
+    packs.clear_drc_violations(detach=False)
+    assert db.revision == revision
+
+    path = tmp_path / "empty_drc.edb"
+    db.write_binary(path)
+    assert 0x000E in binary_chunk_types(path)  # PackDrcPod
+    restored = eccdb.Database.open_binary(path)
+    assert len(restored.packs.drc_violations()) == 0
+    restored_path = tmp_path / "restored_empty_drc.edb"
+    restored.write_binary(restored_path)
+    assert 0x000E in binary_chunk_types(restored_path)
 
 
 def test_write_binary_can_omit_render_and_overview(db, tmp_path):

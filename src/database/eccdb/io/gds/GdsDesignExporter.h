@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <iosfwd>
+#include <string>
 #include <vector>
 
 namespace eccdb {
@@ -19,6 +20,12 @@ struct GdsDesignExportOptions
   std::vector<std::filesystem::path> lib_gds_paths;
 };
 
+struct GdsDesignExportReport
+{
+  // Sorted unique LEF master names emitted as abstract Master_<name> geometry.
+  std::vector<std::string> abstract_masters;
+};
+
 class GdsDesignExporter
 {
  public:
@@ -27,8 +34,8 @@ class GdsDesignExporter
   {
   }
 
-  void write(std::ostream& stream, const GdsDesignExportOptions& options = {}) const;
-  void write(const std::filesystem::path& path, const GdsDesignExportOptions& options = {}) const;
+  void write(std::ostream& stream, const GdsDesignExportOptions& options = {}, GdsDesignExportReport* report = nullptr) const;
+  void write(const std::filesystem::path& path, const GdsDesignExportOptions& options = {}, GdsDesignExportReport* report = nullptr) const;
 
  private:
   const TechStore& _technology;

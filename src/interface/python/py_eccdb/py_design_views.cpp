@@ -410,20 +410,37 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
             view.db->changed();
           },
           "index"_a)
-      .def("clear_drc_violations",
+      .def(
+          "clear_drc_violations",
+          [](const Packs& view, bool detach) {
+            auto& session = view.db->session();
+            if (detach) {
+              if (session.removePack(SignoffDrcPack::kKind))
+                view.db->changed();
+              return;
+            }
+            const auto* existing = session.findPack<SignoffDrcPack>();
+            if (existing && existing->violations.empty())
+              return;
+            auto& pack = drcPack(session);
+            pack.violations.clear();
+            pack.markChanged();
+            view.db->changed();
+          },
+          "detach"_a = true)
+      .def(
+          "capture_clock_tree_topology",
+          [](const Packs& view, std::string_view stage) {
+            auto pack = ecc::scripting::buildTopologyClockTreePack(view.db->context(), ecc::scripting::parseClockTreeStage(stage));
+            view.db->session().attachPack(std::move(pack));
+            view.db->changed();
+          },
+          "stage"_a = "post_floorplan")
+      .def("clear_clock_tree",
            [](const Packs& view) {
-             if (view.db->session().removePack(SignoffDrcPack::kKind)) view.db->changed();
+             if (view.db->session().removePack(DomainPackKind::kClockTree))
+               view.db->changed();
            })
-      .def("capture_clock_tree_topology",
-           [](const Packs& view, std::string_view stage) {
-             auto pack = ecc::scripting::buildTopologyClockTreePack(view.db->context(), ecc::scripting::parseClockTreeStage(stage));
-             view.db->session().attachPack(std::move(pack));
-             view.db->changed();
-           },
-           "stage"_a = "post_floorplan")
-      .def("clear_clock_tree", [](const Packs& view) {
-        if (view.db->session().removePack(DomainPackKind::kClockTree)) view.db->changed();
-      })
       .def("clock_tree_summary", [](const Packs& view) -> py::object {
         const auto* pack = view.db->session().findPack<ClockTreePack>();
         if (!pack)

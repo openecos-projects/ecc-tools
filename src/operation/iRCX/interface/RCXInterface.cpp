@@ -371,7 +371,12 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   std::filesystem::path config_directory_path = config_file_path.parent_path();
 
   // 通用配置
-  config.thread_number = normalizeThreadNumber(config_json);
+  if (config_map.contains("-thread_number")) {
+    const auto requested = RCXUTIL.getConfigValue<int32_t>(config_map, "-thread_number", config.thread_number);
+    config.thread_number = normalizeThreadNumber(nlohmann::json{{"thread_num", requested}});
+  } else {
+    config.thread_number = normalizeThreadNumber(config_json);
+  }
   if (config_json.contains("output")) {
     std::string output_directory_path = string_field(config_json, "output");
     if (!output_directory_path.empty()) {

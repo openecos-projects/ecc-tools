@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <tuple>
 #include <utility>
@@ -22,6 +23,7 @@
 
 #include <entt/container/dense_map.hpp>
 
+#include "def/detail/GzipDef.h"
 #include "design/constraint/model/ConstraintComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
 #include "design/global/model/DesignGlobalComponents.h"
@@ -1617,6 +1619,10 @@ void DefDesignExporter::write(const std::filesystem::path& file) const
 {
   if (file.empty()) {
     throw std::invalid_argument("DEF output path must not be empty");
+  }
+  if (def_detail::hasGzipExtension(file)) {
+    def_detail::writeGzipDef(*this, file);
+    return;
   }
   std::ofstream output(file, std::ios::binary | std::ios::trunc);
   if (!output) {

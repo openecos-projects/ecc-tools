@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <numbers>
@@ -509,6 +510,50 @@ TEST(GdsDesignExporterTest, ChecksAbstractMasterNamesAgainstEmittedStructures)
 
   def.replace(def.find("DESIGN top"), std::string_view("DESIGN top").size(), "DESIGN Master_INVX1");
   expectGdsExportFailureBeforeWriting(lefs, temporary.write("collision.def", def), {});
+}
+
+TEST(GdsDesignExporterTest, ReportsAbstractMastersForPartialLibraryCoverage)
+{
+  test::TemporaryDirectory temporary;
+  std::string lef = test::kRoutedLef;
+  for (const std::string name : {"ZZ", "AA", "UNPLACED"}) {
+    lef.insert(lef.find("END LIBRARY"), "MACRO " + name + "\n CLASS CORE ;\n SIZE 1 BY 2 ;\nEND " + name + "\n");
+  }
+  std::string def = test::kRoutedDef;
+  def.replace(def.find("COMPONENTS 1"), std::string_view("COMPONENTS 1").size(), "COMPONENTS 5");
+  def.insert(def.find("END COMPONENTS"),
+             "- z ZZ + PLACED ( 3000 1000 ) N ;\n"
+             "- a1 AA + PLACED ( 4000 1000 ) N ;\n"
+             "- a2 AA + PLACED ( 5000 1000 ) N ;\n"
+             "- unplaced UNPLACED + UNPLACED ;\n");
+  const auto database = Database::open({.input = LefDefInput{{temporary.write("tech.lef", lef)}, temporary.write("source.def", def)}});
+  const auto& context = database.context();
+  const GdsDesignExporter exporter(*context.technology(), *context.library(), context.design());
+  const auto library = temporary.path("library.gds");
+  const auto write_library = [&](std::initializer_list<const char*> cells) {
+    std::ofstream stream(library, std::ios::binary);
+    ecc::gds::GdsWriter writer(stream, "macros", 0.001, 1e-9, {});
+    for (const auto* name : cells) {
+      writer.beginStructure(name);
+      writer.endStructure();
+    }
+    writer.finish();
+  };
+  const GdsDesignExportOptions options{.lib_gds_paths = {library}};
+  GdsDesignExportReport report{{"stale"}};
+  write_library({"INVX1"});
+  std::ostringstream stream;
+  exporter.write(stream, options, &report);
+  EXPECT_EQ(report.abstract_masters, (std::vector<std::string>{"AA", "ZZ"}));
+
+  const auto output = temporary.path("output.gds");
+  write_library({"INVX1", "ZZ", "AA"});
+  exporter.write(output, options, &report);
+  EXPECT_TRUE(report.abstract_masters.empty());
+
+  report.abstract_masters = {"stale"};
+  EXPECT_THROW(exporter.write(temporary.path("missing") / "out.gds", options, &report), std::invalid_argument);
+  EXPECT_TRUE(report.abstract_masters.empty());
 }
 
 TEST(GdsDesignExporterTest, Ics55V2Gcd)
