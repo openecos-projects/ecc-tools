@@ -81,7 +81,11 @@ pybind11::dict CtsTimingFeature()
 {
   namespace py = pybind11;
 
-  const auto clocks = icts::CTSAPI::outputClockTiming();
+  const auto exported = icts::CTSAPI::outputClockTimingResult();
+  if (!exported.ok()) {
+    throw std::runtime_error(exported.status.message);
+  }
+  const auto& clocks = exported.clocks;
   py::dict result;
   result["schema_version"] = 1;
   result["analysis_stage"] = "cts_fast_sta_post_optimization";

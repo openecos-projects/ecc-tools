@@ -28,15 +28,20 @@
 #include <string>
 #include <vector>
 
+#include "../../../feature/database/feature_icts.h"
 #include "CTSStatus.hh"
-
-namespace ecc_feature {
-struct CTSSummary;
-}  // namespace ecc_feature
 
 namespace icts {
 
 #define CTS_API_INST (icts::CTSAPI::getInst())
+
+struct CTSSummaryResult
+{
+  CTSStatus status;
+  ecc_feature::CTSSummary summary;
+
+  auto ok() const -> bool { return status.ok(); }
+};
 
 struct CTSTimingClock
 {
@@ -49,6 +54,14 @@ struct CTSTimingClock
   double max_insertion_latency_ns = 0.0;
   double mean_insertion_latency_ns = 0.0;
   bool target_met = false;
+};
+
+struct CTSClockTimingResult
+{
+  CTSStatus status;
+  std::vector<CTSTimingClock> clocks;
+
+  auto ok() const -> bool { return status.ok(); }
 };
 
 struct CTSClockGraphTimingState
@@ -148,8 +161,8 @@ class CTSAPI
   static auto initDiagnostics() -> std::vector<std::string>;
 
   // Feature API
-  static auto outputSummary() -> ecc_feature::CTSSummary;
-  static auto outputClockTiming() -> std::vector<CTSTimingClock>;
+  static auto outputSummaryResult() -> CTSSummaryResult;
+  static auto outputClockTimingResult() -> CTSClockTimingResult;
   static auto outputClockGraph() -> CTSClockGraphResult;
   CTSAPI(const CTSAPI& other) = delete;
   CTSAPI(CTSAPI&& other) = delete;

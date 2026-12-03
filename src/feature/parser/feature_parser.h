@@ -33,9 +33,11 @@
 #include <time.h>
 
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "feature_icts.h"
 #include "json.hpp"
 using json = nlohmann::json;
 
@@ -63,7 +65,7 @@ class FeatureParser
   // report
   bool buildSummary(std::string json_path);
   bool buildSummaryMap(std::string csv_path, int bin_cnt_x, int bin_cnt_y);
-  bool buildTools(std::string json_path, std::string step);
+  bool buildTools(std::string json_path, std::string step, const std::optional<CTSSummary>& cts_summary);
 
   bool buildRouteData(std::string json_path, RouteAnalyseData* data);
   bool readRouteData(std::string json_path, RouteAnalyseData* data);
@@ -91,7 +93,7 @@ class FeatureParser
   json buildSummaryPins();
 
   json buildSummaryPL(std::string step);
-  json buildSummaryCTS();
+  json buildSummaryCTS(const CTSSummary& summary);
   json buildSummaryTO(std::string step = "");
   json buildSummaryRT();
   json buildSummarySTA();

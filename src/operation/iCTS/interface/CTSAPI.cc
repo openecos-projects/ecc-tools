@@ -42,7 +42,6 @@
 #include "design/Clock.hh"
 #include "design/Inst.hh"
 #include "evaluation/Evaluation.hh"
-#include "feature_icts.h"
 #include "instantiation/Instantiation.hh"
 #include "output/Output.hh"
 #include "routing/Router.hh"
@@ -315,35 +314,45 @@ auto CTSAPI::initDiagnostics() -> std::vector<std::string>
   return api._init_diagnostics;
 }
 
-auto CTSAPI::outputSummary() -> ecc_feature::CTSSummary
+auto CTSAPI::outputSummaryResult() -> CTSSummaryResult
 {
   auto& api = getInst();
   if (!api._initialized) {
-    return ecc_feature::CTSSummary{};
+    return {};
   }
+  const auto fail = [&api](std::string message) -> CTSSummaryResult {
+    CTSLOG.warn(Loc::current(), "CTS outputSummary failed: ", message);
+    return {
+        .status = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = std::move(message), .diagnostics = {}}),
+        .summary = {},
+    };
+  };
   try {
-    return buildFeatureSummary(CTSDM.getEvaluationState().summary);
-  } catch (const CtsError& ex) {
-    CTSLOG.warn(Loc::current(), "CTS outputSummary failed: ", ex.what());
-    (void) api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
-    return ecc_feature::CTSSummary{};
+    return {.status = {}, .summary = buildFeatureSummary(CTSDM.getEvaluationState().summary)};
   } catch (const std::exception& ex) {
-    CTSLOG.warn(Loc::current(), "CTS outputSummary threw an exception: ", ex.what());
-    (void) api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
-    return ecc_feature::CTSSummary{};
+    return fail(ex.what());
+  } catch (...) {
+    return fail("Unknown exception while exporting the CTS summary.");
   }
 }
 
-auto CTSAPI::outputClockTiming() -> std::vector<CTSTimingClock>
+auto CTSAPI::outputClockTimingResult() -> CTSClockTimingResult
 {
-  std::vector<CTSTimingClock> clock_timing;
   auto& api = getInst();
   if (!api._initialized) {
-    return clock_timing;
+    return {};
   }
+  const auto fail = [&api](std::string message) -> CTSClockTimingResult {
+    CTSLOG.warn(Loc::current(), "CTS outputClockTiming failed: ", message);
+    return {
+        .status = api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = std::move(message), .diagnostics = {}}),
+        .clocks = {},
+    };
+  };
   try {
+    CTSClockTimingResult result;
     for (const auto& timing : CTSDM.getOptimizationSummary().clock_timing) {
-      clock_timing.push_back(CTSTimingClock{
+      result.clocks.push_back(CTSTimingClock{
           .clock = timing.clock,
           .sink_count = timing.sink_count,
           .target_skew_ns = timing.target_skew_ns,
@@ -355,15 +364,11 @@ auto CTSAPI::outputClockTiming() -> std::vector<CTSTimingClock>
           .target_met = timing.target_met,
       });
     }
-    return clock_timing;
-  } catch (const CtsError& ex) {
-    CTSLOG.warn(Loc::current(), "CTS outputClockTiming failed: ", ex.what());
-    (void) api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
-    return {};
+    return result;
   } catch (const std::exception& ex) {
-    CTSLOG.warn(Loc::current(), "CTS outputClockTiming threw an exception: ", ex.what());
-    (void) api.setLastStatus(CTSStatus{.code = CTSStatusCode::kFlowError, .message = ex.what(), .diagnostics = {}});
-    return {};
+    return fail(ex.what());
+  } catch (...) {
+    return fail("Unknown exception while exporting CTS clock timing.");
   }
 }
 

@@ -1184,6 +1184,31 @@ void PopulateRepresentativeSession(std::size_t inst_count)
   }
 }
 
+void ExpectCTSSummary(const ecc_feature::CTSSummary& actual, const ecc_feature::CTSSummary& expected)
+{
+  EXPECT_EQ(actual.buffer_num, expected.buffer_num);
+  EXPECT_EQ(actual.buffer_area, expected.buffer_area);
+  EXPECT_EQ(actual.clock_path_min_buffer, expected.clock_path_min_buffer);
+  EXPECT_EQ(actual.clock_path_max_buffer, expected.clock_path_max_buffer);
+  EXPECT_EQ(actual.max_level_of_clock_tree, expected.max_level_of_clock_tree);
+  EXPECT_EQ(actual.max_clock_wirelength, expected.max_clock_wirelength);
+  EXPECT_EQ(actual.total_clock_wirelength, expected.total_clock_wirelength);
+}
+
+void ExpectEmptyCTSTimingExport()
+{
+  const auto exported = icts::CTSAPI::outputClockTimingResult();
+  EXPECT_TRUE(exported.ok()) << exported.status.message;
+  EXPECT_TRUE(exported.clocks.empty());
+}
+
+void ExpectEmptyCTSSummaryExport()
+{
+  const auto exported = icts::CTSAPI::outputSummaryResult();
+  EXPECT_TRUE(exported.ok()) << exported.status.message;
+  ExpectCTSSummary(exported.summary, {});
+}
+
 TEST(CTSAPILifecycleTest, DestroyIsSuccessfulBeforeInitializationAndWhenRepeated)
 {
   const auto first = icts::CTSAPI::destroyCTS();
@@ -1192,7 +1217,8 @@ TEST(CTSAPILifecycleTest, DestroyIsSuccessfulBeforeInitializationAndWhenRepeated
   EXPECT_EQ(first.code, icts::CTSStatusCode::kOk);
   EXPECT_EQ(second.code, icts::CTSStatusCode::kOk);
   EXPECT_TRUE(icts::CTSAPI::lastStatus().ok());
-  EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+  ExpectEmptyCTSTimingExport();
+  ExpectEmptyCTSSummaryExport();
 }
 
 TEST(CTSAPILifecycleTest, FailedInitializationUsesCanonicalCleanupAndLeavesAPIUninitialized)
@@ -1203,7 +1229,7 @@ TEST(CTSAPILifecycleTest, FailedInitializationUsesCanonicalCleanupAndLeavesAPIUn
   EXPECT_EQ(status.code, icts::CTSStatusCode::kConfigError);
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNotInitialized);
   EXPECT_EQ(icts::CTSAPI::report(output_dir.string()).code, icts::CTSStatusCode::kNotInitialized);
-  EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+  ExpectEmptyCTSTimingExport();
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
 
@@ -1260,7 +1286,7 @@ TEST(CTSAPILifecycleTest, DestroyReleasesRepresentativeSessionAndFreshOwnerStart
   ASSERT_NE(CTSDM.getDesign().findInst("session_inst_255"), nullptr);
 
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
-  EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+  ExpectEmptyCTSTimingExport();
 
   icts::DataManager::initInst();
   EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kEmpty);
@@ -1277,7 +1303,8 @@ TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
   ASSERT_EQ(first_init.code, icts::CTSStatusCode::kOk) << first_init.message;
   EXPECT_TRUE(first_init.diagnostics.empty());
   EXPECT_TRUE(icts::CTSAPI::initDiagnostics().empty());
-  EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+  ExpectEmptyCTSTimingExport();
+  ExpectEmptyCTSSummaryExport();
   {
     const auto capture_dir = external_idb.workDir() / "replay";
     const ScopedReplayCapture capture(capture_dir.c_str());
@@ -1285,6 +1312,8 @@ TEST(CTSAPILifecycleTest, PublicInitializedSessionCanDestroyAndReinitialize)
     EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNoOp);
     ExpectReplayPhases(capture_dir, {"cts_start"});
   }
+  ExpectEmptyCTSTimingExport();
+  ExpectEmptyCTSSummaryExport();
 
   EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kNotInitialized);
@@ -2258,11 +2287,13 @@ TEST(CTSAPILifecycleTest, OutputClockTimingReflectsRunCTSAndRemainsEmptyOnFailur
     ASSERT_TRUE(failing_idb.ready());
     const auto init_status = icts::CTSAPI::init(failing_idb.configPath().string(), failing_idb.workDir().string());
     ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
-    EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+    ExpectEmptyCTSTimingExport();
     dmInst->get_idb_layout()->get_rows()->reset();
     const auto run_status = icts::CTSAPI::runCTS();
     EXPECT_EQ(run_status.code, icts::CTSStatusCode::kFlowError);
-    EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+    ExpectEmptyCTSTimingExport();
+    ExpectEmptyCTSSummaryExport();
+    EXPECT_EQ(icts::CTSAPI::lastStatus().code, icts::CTSStatusCode::kFlowError);
     EXPECT_TRUE(icts::CTSAPI::destroyCTS().ok());
   }
 
@@ -2271,19 +2302,47 @@ TEST(CTSAPILifecycleTest, OutputClockTimingReflectsRunCTSAndRemainsEmptyOnFailur
     ASSERT_TRUE(passing_idb.ready());
     const auto init_status = icts::CTSAPI::init(passing_idb.configPath().string(), passing_idb.workDir().string());
     ASSERT_EQ(init_status.code, icts::CTSStatusCode::kOk) << init_status.message;
-    EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+    ExpectEmptyCTSTimingExport();
+    ExpectEmptyCTSSummaryExport();
 
     const auto run_status = icts::CTSAPI::runCTS();
     ASSERT_EQ(run_status.code, icts::CTSStatusCode::kOk) << run_status.message;
-    const auto timings = icts::CTSAPI::outputClockTiming();
+    const auto timing_result = icts::CTSAPI::outputClockTimingResult();
+    ASSERT_TRUE(timing_result.ok()) << timing_result.status.message;
+    const auto& source_timings = CTSDM.getOptimizationSummary().clock_timing;
+    const auto& timings = timing_result.clocks;
     ASSERT_FALSE(timings.empty());
+    ASSERT_EQ(timings.size(), source_timings.size());
     constexpr double timing_epsilon_ns = 1e-6;
-    for (const auto& entry : timings) {
+    for (std::size_t index = 0; index < timings.size(); ++index) {
+      const auto& entry = timings[index];
+      const auto& source = source_timings[index];
+      EXPECT_EQ(entry.clock, source.clock);
+      EXPECT_EQ(entry.sink_count, source.sink_count);
+      EXPECT_EQ(entry.target_skew_ns, source.target_skew_ns);
+      EXPECT_EQ(entry.initial_skew_ns, source.initial_skew_ns);
+      EXPECT_EQ(entry.optimized_skew_ns, source.optimized_skew_ns);
+      EXPECT_EQ(entry.min_insertion_latency_ns, source.min_insertion_latency_ns);
+      EXPECT_EQ(entry.max_insertion_latency_ns, source.max_insertion_latency_ns);
+      EXPECT_EQ(entry.mean_insertion_latency_ns, source.mean_insertion_latency_ns);
+      EXPECT_EQ(entry.target_met, source.target_met);
       EXPECT_GT(entry.sink_count, 0U);
       EXPECT_LE(entry.min_insertion_latency_ns, entry.mean_insertion_latency_ns);
       EXPECT_LE(entry.mean_insertion_latency_ns, entry.max_insertion_latency_ns);
       EXPECT_EQ(entry.target_met, entry.optimized_skew_ns <= entry.target_skew_ns + timing_epsilon_ns);
     }
+
+    const auto summary_result = icts::CTSAPI::outputSummaryResult();
+    ASSERT_TRUE(summary_result.ok()) << summary_result.status.message;
+    const auto& qor = CTSDM.getEvaluationState().summary;
+    ASSERT_TRUE(qor.has_evaluation_result);
+    ExpectCTSSummary(summary_result.summary, {.buffer_num = qor.final_clock_buffer_count,
+                                              .buffer_area = qor.final_buffer_area_um2,
+                                              .clock_path_min_buffer = qor.clock_path_min_buffer,
+                                              .clock_path_max_buffer = qor.clock_path_max_buffer,
+                                              .max_level_of_clock_tree = qor.max_clock_network_level,
+                                              .max_clock_wirelength = qor.max_clock_net_wirelength_dbu,
+                                              .total_clock_wirelength = qor.total_clock_network_wirelength_dbu});
 
     const auto exported = icts::CTSAPI::outputClockGraph();
     ASSERT_TRUE(exported.ok()) << exported.status.message;
@@ -2439,9 +2498,20 @@ TEST(CTSAPILifecycleTest, CtsErrorAtInitAndRunCTSReturnsStatusWithoutProcessExit
   // Trigger a CtsError from uninitialized DataManager singleton while CTSAPI stays initialized.
   icts::DataManager::destroyInst();
   EXPECT_EQ(icts::CTSAPI::runCTS().code, icts::CTSStatusCode::kFlowError);
-  EXPECT_TRUE(icts::CTSAPI::outputClockTiming().empty());
+  const auto timing_result = icts::CTSAPI::outputClockTimingResult();
+  EXPECT_FALSE(timing_result.ok());
+  EXPECT_EQ(timing_result.status.code, icts::CTSStatusCode::kFlowError);
+  EXPECT_FALSE(timing_result.status.message.empty());
+  EXPECT_TRUE(timing_result.clocks.empty());
   EXPECT_EQ(icts::CTSAPI::lastStatus().code, icts::CTSStatusCode::kFlowError);
+  EXPECT_EQ(icts::CTSAPI::lastStatus().message, timing_result.status.message);
   EXPECT_EQ(icts::CTSAPI::report(external_idb.reportDir().string()).code, icts::CTSStatusCode::kReportError);
+  const auto summary_result = icts::CTSAPI::outputSummaryResult();
+  EXPECT_FALSE(summary_result.ok());
+  EXPECT_EQ(summary_result.status.code, icts::CTSStatusCode::kFlowError);
+  EXPECT_FALSE(summary_result.status.message.empty());
+  EXPECT_EQ(icts::CTSAPI::lastStatus().code, icts::CTSStatusCode::kFlowError);
+  EXPECT_EQ(icts::CTSAPI::lastStatus().message, summary_result.status.message);
   const auto graph_result = icts::CTSAPI::outputClockGraph();
   EXPECT_FALSE(graph_result.ok());
   EXPECT_EQ(graph_result.status.code, icts::CTSStatusCode::kFlowError);
