@@ -24,6 +24,8 @@ eccdb_core_module(eccdb_service
   geometry/GeometryEditService.cpp
   geometry/GeometryMutation.cpp
   geometry/PhysicalDesignService.cpp
+  geometry/PhysicalDesignNetQueries.cpp
+  geometry/PhysicalDesignGeometry.cpp
   routing/RoutingService.cpp
 )
 eccdb_storage_target(eccdb_service_objects)
