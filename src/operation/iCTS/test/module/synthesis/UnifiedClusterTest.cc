@@ -4084,4 +4084,208 @@ TEST(UnifiedCluster, CandidatePlacementEvaluatesEarlyWindowForMultiArcMasters)
   EXPECT_NEAR(selected->load.arrival_max_ns, 0.065, 1e-4);
 }
 
+TEST(UnifiedCluster, RepeaterProgressionFollowsUnobstructedDiagonalFromOutOfCoreSource)
+{
+  ClusterFixture fixture({100, 10}, 4U, 1000, 10);
+  auto& input = fixture.input;
+  input.placement.core = {100, 100, 1000, 600};
+  input.placement.rows = {{.name = "core_rows",
+                           .site_name = "core",
+                           .origin = {100, 100},
+                           .count_x = 900,
+                           .count_y = 50,
+                           .pitch_x_dbu = 1,
+                           .pitch_y_dbu = 10,
+                           .site_width_dbu = 1,
+                           .site_height_dbu = 4}};
+  input.route_rc.resistance_per_um_ohm = 2.0;
+  input.route_rc.capacitance_per_um_pf = 0.002;
+  input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  fixture.addLoad({900, 500});
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+
+  const auto ortho = routing.path(input.source.point, input.loads.front());
+  const auto diag = routing.repeaterPath(input.source.point, input.loads.front());
+  ASSERT_EQ(ortho.size(), 3U);
+  ASSERT_EQ(diag.size(), 2U);
+  EXPECT_EQ(diag.front(), input.source.point);
+  EXPECT_EQ(diag.back(), input.loads.front().access_geom.point);
+
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  if (!timing) {
+    FAIL() << "Expected calibrated timing model";
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto advance = AdvanceIsolatedLoad(input, routing, placement, *timing, input.loads.front(), input.source.point);
+  if (!advance) {
+    FAIL() << "Expected legal repeater progress";
+  }
+  const auto upstream = routing.measure(input.source.point, std::span(&advance->load, 1U));
+  if (!upstream) {
+    FAIL() << "Expected measured upstream route";
+  }
+  // Repeater steps toward source in both X and Y rather than walking along an L-rim back to the pad x-column.
+  EXPECT_GT(advance->output.get_x(), input.source.point.get_x());
+  EXPECT_LT(advance->output.get_x(), input.loads.front().access_geom.point.get_x());
+  EXPECT_GT(advance->output.get_y(), input.placement.core.get_min_y());
+  EXPECT_LT(advance->output.get_y(), input.loads.front().access_geom.point.get_y());
+  EXPECT_LE(advance->route.wirelength_um + upstream->wirelength_um,
+            routing.distance(input.source.point, input.loads.front().access_geom.point) / input.route_rc.dbu_per_um + 1.0);
+}
+
+TEST(UnifiedCluster, AdvanceIsolatedLoadPreservesFullHopUnderRowSnapAndPinOffset)
+{
+  ClusterFixture fixture({100, 100}, 4U, 2000, 14);
+  auto& input = fixture.input;
+  input.minimum_route_pitch_dbu = 2.0;
+  input.placement.rows.front().site_width_dbu = 2;
+  input.placement.rows.front().site_height_dbu = 14;
+  auto& geom = input.masters.front().geometry;
+  geom.width_dbu = 44;
+  geom.height_dbu = 14;
+  geom.input_offset_dbu = {4, 7};
+  geom.output_offset_dbu = {40, 7};
+  input.route_rc.resistance_per_um_ohm = 5.0;
+  input.route_rc.capacitance_per_um_pf = 0.003;
+  input.route_rc.timing_capacitance_per_um_pf = 0.003;
+  fixture.addLoad({100, 1500});
+
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  if (!timing) {
+    FAIL() << "Expected calibrated timing model";
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto direct = routing.measure(input.source.point, std::span(input.loads.data(), 1U));
+  const auto advance = AdvanceIsolatedLoad(input, routing, placement, *timing, input.loads.front(), input.source.point);
+  if (!direct || !advance) {
+    FAIL() << "Expected measurable direct route and legal repeater progress";
+  }
+  const auto upstream = routing.measure(input.source.point, std::span(&advance->load, 1U));
+  if (!upstream) {
+    FAIL() << "Expected measured upstream route";
+  }
+  const double progress_um = direct->wirelength_um - upstream->wirelength_um;
+  // Realistic row pitch + input/output pin offset must not force full hops down into micro-hops.
+  EXPECT_GT(progress_um, 20.0);
+  EXPECT_GT(advance->output.get_y(), 500);
+  EXPECT_LT(advance->output.get_y(), 1300);
+}
+
+TEST(UnifiedCluster, AdvanceIsolatedLoadAvoidsPlacementBlockageSnakeWithoutMicroHops)
+{
+  ClusterFixture fixture({100, 3000}, 4U, 1200, 10);
+  auto& input = fixture.input;
+  input.minimum_route_pitch_dbu = 2.0;
+  input.placement.core = {0, 0, 1200, 6000};
+  input.placement.rows.front().count_y = 600;
+  input.placement.blockages.push_back({.bounds = {400, 2400, 750, 3600}, .soft = false, .max_density = std::nullopt});
+  input.route_rc.resistance_per_um_ohm = 5.0;
+  input.route_rc.capacitance_per_um_pf = 0.003;
+  input.route_rc.timing_capacitance_per_um_pf = 0.003;
+  fixture.addLoad({1000, 3000});
+
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  if (!timing) {
+    FAIL() << "Expected calibrated timing model";
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto direct = routing.measure(input.source.point, std::span(input.loads.data(), 1U));
+  const auto advance = AdvanceIsolatedLoad(input, routing, placement, *timing, input.loads.front(), input.source.point);
+  if (!direct || !advance) {
+    FAIL() << "Expected measurable direct route and legal repeater progress";
+  }
+  const auto upstream = routing.measure(input.source.point, std::span(&advance->load, 1U));
+  if (!upstream) {
+    FAIL() << "Expected measured upstream route";
+  }
+  const double progress_um = direct->wirelength_um - upstream->wirelength_um;
+  const double detour_um = std::max(0.0, upstream->wirelength_um + advance->route.wirelength_um - direct->wirelength_um);
+  EXPECT_GT(progress_um, detour_um);
+  EXPECT_GT(progress_um, 10.0);
+  EXPECT_LT(std::abs(advance->output.get_y() - 3000), 100);
+}
+
+TEST(UnifiedCluster, AdvanceIsolatedLoadKeepsDefaultPathWhenInCoreSnapIsLocal)
+{
+  ClusterFixture fixture({100, 100}, 4U, 1000, 10);
+  auto& input = fixture.input;
+  input.placement.core = {0, 0, 1000, 1000};
+  input.placement.rows = {{.name = "core_rows",
+                           .site_name = "core",
+                           .origin = {0, 0},
+                           .count_x = 1000,
+                           .count_y = 100,
+                           .pitch_x_dbu = 1,
+                           .pitch_y_dbu = 10,
+                           .site_width_dbu = 1,
+                           .site_height_dbu = 4}};
+  input.route_rc.resistance_per_um_ohm = 2.0;
+  input.route_rc.capacitance_per_um_pf = 0.002;
+  input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  fixture.addLoad({900, 500});
+
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  if (!timing) {
+    FAIL() << "Expected calibrated timing model";
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto advance = AdvanceIsolatedLoad(input, routing, placement, *timing, input.loads.front(), input.source.point);
+  if (!advance) {
+    FAIL() << "Expected legal repeater progress";
+  }
+  // When the default horizontal-first bend stays inside core with local snap, preserve the fast-path bend.
+  EXPECT_LE(advance->output.get_y(), 120);
+  EXPECT_GT(advance->output.get_x(), 100);
+  EXPECT_LT(advance->output.get_x(), 900);
+}
+
+TEST(UnifiedCluster, AdvanceIsolatedLoadPreservesDefaultInCoreLegAcrossMacroRowCutout)
+{
+  ClusterFixture fixture({100, 100}, 4U, 1000, 10);
+  auto& input = fixture.input;
+  input.placement.core = {0, 0, 1000, 600};
+  input.placement.rows = {
+      {.name = "bottom_row",
+       .site_name = "core",
+       .origin = {0, 0},
+       .count_x = 1000,
+       .count_y = 1,
+       .pitch_x_dbu = 1,
+       .pitch_y_dbu = 10,
+       .site_width_dbu = 1,
+       .site_height_dbu = 4},
+      {.name = "upper_rows",
+       .site_name = "core",
+       .origin = {0, 150},
+       .count_x = 1000,
+       .count_y = 40,
+       .pitch_x_dbu = 1,
+       .pitch_y_dbu = 10,
+       .site_width_dbu = 1,
+       .site_height_dbu = 4},
+  };
+  input.route_rc.resistance_per_um_ohm = 2.0;
+  input.route_rc.capacitance_per_um_pf = 0.002;
+  input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  fixture.addLoad({900, 500});
+
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  if (!timing) {
+    FAIL() << "Expected calibrated timing model";
+  }
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto advance = AdvanceIsolatedLoad(input, routing, placement, *timing, input.loads.front(), input.source.point);
+  if (!advance) {
+    FAIL() << "Expected legal repeater progress";
+  }
+  // An in-core sample that snaps across an internal row cutout (> cell footprint) with net-positive progress
+  // must keep the default path rather than switching to alternate diagonals/bends.
+  EXPECT_GE(advance->output.get_y(), 150);
+  EXPECT_LE(advance->output.get_y(), 170);
+}
+
 }  // namespace

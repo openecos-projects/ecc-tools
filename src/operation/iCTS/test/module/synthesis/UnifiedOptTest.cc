@@ -3530,5 +3530,330 @@ TEST(UnifiedOpt, InsertAndResizeRepairViolationsAboveSourceSlewWithinElectricalL
   EXPECT_FALSE(protected_delay.resize(clean_stage, critical.masters[1], Objective::kCriticalDelay));
 }
 
+TEST(UnifiedOpt, StraightensDetouredUnaryChainsBeforeSkewBalanceAndProtectsBalancingStages)
+{
+  TreeFixture fixture(30.0, 0.00015);
+  CellPlacementEnvironment multi_row{
+      .core = {0, 0, 22000, 1000},
+      .rows = {{.name = "row",
+                .site_name = "site",
+                .origin = {0, 100},
+                .count_x = 5500,
+                .count_y = 100,
+                .pitch_x_dbu = 4,
+                .pitch_y_dbu = 4,
+                .site_width_dbu = 4,
+                .site_height_dbu = 4}},
+      .placed_instances = {},
+      .reserved_rects = {},
+      .fence_regions = {},
+      .blockages = {},
+      .input_instance_names = {},
+  };
+  fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
+
+  const auto place_at = [&](NodeId id, const Point<int>& origin) -> void {
+    fixture.nodes[id].placement->origin = origin;
+    fixture.nodes[id].input = origin + fixture.masters[0].geometry.input_offset_dbu;
+    fixture.nodes[id].output = origin + fixture.masters[0].geometry.output_offset_dbu;
+  };
+
+  // Shallow fast leaf sets the global min arrival so multi-stage non-critical
+  // trunks can straighten before SkewBalance without widening clock skew.
+  const auto fast = fixture.stage(0U, 103);
+  fixture.endpoint(fast, 103);
+
+  // Critical reference branch ensures the detoured non-critical branches carry positive late slack.
+  const auto crit = fixture.stage(0U, 3003, 0U, 0.8);
+  fixture.endpoint(crit, 3003, 0.01, 0.0);
+
+  // 1-hop V-detoured non-balancing buffer.
+  const auto v_parent = fixture.stage(0U, 203);
+  const auto v_buf = fixture.stage(v_parent, 403);
+  place_at(v_buf, {400, 300});
+  fixture.endpoint(v_buf, 603);
+
+  // 2-hop U-detoured non-balancing unary chain.
+  const auto u_parent = fixture.stage(0U, 1003);
+  const auto u1 = fixture.stage(u_parent, 1103);
+  const auto u2 = fixture.stage(u1, 1303);
+  place_at(u1, {1100, 400});
+  place_at(u2, {1300, 400});
+  fixture.endpoint(u2, 1503);
+
+  // Detoured balancing stage must stay protected.
+  const auto bal_parent = fixture.stage(0U, 2003);
+  const auto bal_buf = fixture.stage(bal_parent, 2103);
+  place_at(bal_buf, {2100, 300});
+  fixture.nodes[bal_buf].balancing = true;
+  fixture.endpoint(bal_buf, 2203);
+
+  for (auto& node : fixture.nodes) {
+    node.resize = false;
+    node.remove = false;
+  }
+
+  ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+  const auto before = tree.window();
+  OptimizeClockDelay(tree);
+
+  EXPECT_EQ(tree.nodes()[v_buf].output.get_y(), 101);
+  EXPECT_GE(tree.nodes()[v_buf].output.get_x(), 203);
+  EXPECT_LE(tree.nodes()[v_buf].output.get_x(), 603);
+
+  EXPECT_EQ(tree.nodes()[u1].output.get_y(), 101);
+  EXPECT_EQ(tree.nodes()[u2].output.get_y(), 101);
+  EXPECT_GE(tree.nodes()[u1].output.get_x(), 1003);
+  EXPECT_LE(tree.nodes()[u2].output.get_x(), 1503);
+
+  EXPECT_EQ(tree.nodes()[bal_buf].output, (Point<int>{2103, 301}));
+  EXPECT_LE(tree.window().latest(), before.latest() + kTimingEpsilonNs);
+  EXPECT_TRUE(before.preservesDelaySkewBudget(tree.window()));
+}
+
+TEST(UnifiedOpt, StraightenClockChainsIgnoresLocalPinOffsetWithinCellQuantization)
+{
+  TreeFixture fixture(30.0, 0.00015);
+  CellPlacementEnvironment multi_row{
+      .core = {0, 0, 22000, 1000},
+      .rows = {{.name = "row",
+                .site_name = "site",
+                .origin = {0, 100},
+                .count_x = 5500,
+                .count_y = 100,
+                .pitch_x_dbu = 4,
+                .pitch_y_dbu = 4,
+                .site_width_dbu = 4,
+                .site_height_dbu = 4}},
+      .placed_instances = {},
+      .reserved_rects = {},
+      .fence_regions = {},
+      .blockages = {},
+      .input_instance_names = {},
+  };
+  fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
+
+  // Place buf collinearly between parent (output x=203,y=101) and child (input x=603,y=101)
+  // shifted vertically by only 4 DBU (well within 2*(width+height) cell quantization).
+  const auto parent = fixture.stage(0U, 203);
+  const auto buf = fixture.stage(parent, 400);
+  if (auto& placement = fixture.nodes[buf].placement; placement.has_value()) {
+    placement->origin = {400, 104};
+  } else {
+    FAIL() << "Expected buffer placement";
+  }
+  fixture.nodes[buf].input = Point<int>{400, 104} + fixture.masters[0].geometry.input_offset_dbu;
+  fixture.nodes[buf].output = Point<int>{400, 104} + fixture.masters[0].geometry.output_offset_dbu;
+  fixture.endpoint(buf, 603);
+
+  for (auto& node : fixture.nodes) {
+    node.resize = false;
+    node.remove = false;
+  }
+
+  ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+  OptimizeClockDelay(tree);
+  EXPECT_EQ(tree.edits(), 0U);
+  EXPECT_EQ(tree.nodes()[buf].output.get_y(), 104 + fixture.masters[0].geometry.output_offset_dbu.get_y());
+}
+
+TEST(UnifiedOpt, StraightenClockChainsScopedToTouchedNodes)
+{
+  TreeFixture fixture(30.0, 0.00015);
+  CellPlacementEnvironment multi_row{
+      .core = {0, 0, 22000, 1000},
+      .rows = {{.name = "row",
+                .site_name = "site",
+                .origin = {0, 100},
+                .count_x = 5500,
+                .count_y = 100,
+                .pitch_x_dbu = 4,
+                .pitch_y_dbu = 4,
+                .site_width_dbu = 4,
+                .site_height_dbu = 4}},
+      .placed_instances = {},
+      .reserved_rects = {},
+      .fence_regions = {},
+      .blockages = {},
+      .input_instance_names = {},
+  };
+  fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
+
+  const auto fast = fixture.stage(0U, 103);
+  fixture.endpoint(fast, 103);
+  const auto crit = fixture.stage(0U, 3003, 0U, 0.8);
+  fixture.endpoint(crit, 3003, 0.01, 0.0);
+
+  const auto parent = fixture.stage(0U, 203);
+  const auto buf = fixture.stage(parent, 400);
+  if (auto& placement = fixture.nodes[buf].placement; placement.has_value()) {
+    placement->origin = {400, 300};
+  } else {
+    FAIL() << "Expected buffer placement";
+  }
+  fixture.nodes[buf].input = Point<int>{400, 300} + fixture.masters[0].geometry.input_offset_dbu;
+  fixture.nodes[buf].output = Point<int>{400, 300} + fixture.masters[0].geometry.output_offset_dbu;
+  fixture.endpoint(buf, 603);
+
+  for (auto& node : fixture.nodes) {
+    node.resize = false;
+    node.remove = false;
+  }
+
+  ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+  std::vector<std::uint8_t> untouched_mask(tree.nodes().size(), 0U);
+  untouched_mask[crit] = 1U;
+  StraightenClockChains(tree, Objective::kStraighten, untouched_mask);
+  EXPECT_EQ(tree.edits(), 0U);
+  EXPECT_EQ(tree.nodes()[buf].output.get_y(), 300 + fixture.masters[0].geometry.output_offset_dbu.get_y());
+
+  untouched_mask[buf] = 1U;
+  StraightenClockChains(tree, Objective::kStraighten, untouched_mask);
+  EXPECT_GT(tree.edits(), 0U);
+  EXPECT_EQ(tree.nodes()[buf].output.get_y(), 101);
+}
+
+TEST(UnifiedOpt, RefineClockTreeStraightensPostBalanceDetourChain)
+{
+  TreeFixture fixture(30.0, 0.001);
+  CellPlacementEnvironment multi_row{
+      .core = {0, 0, 22000, 1000},
+      .rows = {{.name = "row",
+                .site_name = "site",
+                .origin = {0, 100},
+                .count_x = 5500,
+                .count_y = 100,
+                .pitch_x_dbu = 4,
+                .pitch_y_dbu = 4,
+                .site_width_dbu = 4,
+                .site_height_dbu = 4}},
+      .placed_instances = {},
+      .reserved_rects = {},
+      .fence_regions = {},
+      .blockages = {},
+      .input_instance_names = {},
+  };
+  fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
+
+  const auto place_at = [&](NodeId id, const Point<int>& origin) -> void {
+    fixture.nodes[id].placement->origin = origin;
+    fixture.nodes[id].input = origin + fixture.masters[0].geometry.input_offset_dbu;
+    fixture.nodes[id].output = origin + fixture.masters[0].geometry.output_offset_dbu;
+  };
+
+  // Fast and critical reference branches bracket the detoured chain's timing window.
+  const auto fast = fixture.stage(0U, 103);
+  fixture.endpoint(fast, 103);
+  const auto crit = fixture.stage(0U, 3003, 0U, 0.8);
+  fixture.endpoint(crit, 3003, 0.01, 0.0);
+
+  const auto start = fixture.stage(0U, 403, 0U, 0.05);
+  fixture.nodes[start].cap_limit_pf = 0.012;
+  const auto b1 = fixture.stage(start, 403);
+  place_at(b1, {400, 104});
+  const auto b2 = fixture.stage(b1, 103);
+  place_at(b2, {100, 300});
+  const auto b3 = fixture.stage(b2, 103);
+  place_at(b3, {100, 400});
+  const auto end = fixture.stage(b3, 1003);
+  place_at(end, {1000, 400});
+  fixture.endpoint(end, 1003);
+
+  for (auto& node : fixture.nodes) {
+    node.resize = false;
+    node.remove = false;
+  }
+  fixture.nodes[fast].move = false;
+  fixture.nodes[crit].move = false;
+  fixture.nodes[start].move = false;
+  fixture.nodes[end].move = false;
+
+  auto nodes_copy = fixture.nodes;
+  ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+  tree.captureEdits();
+  const auto before = tree.window();
+  RefineClockTree(tree);
+
+  EXPECT_GE(tree.nodes()[b2].output.get_x(), tree.nodes()[start].output.get_x());
+  EXPECT_LE(tree.nodes()[b2].output.get_x(), tree.nodes()[end].input.get_x());
+  EXPECT_GE(tree.nodes()[b3].output.get_x(), tree.nodes()[start].output.get_x());
+  EXPECT_LE(tree.nodes()[b3].output.get_x(), tree.nodes()[end].input.get_x());
+  EXPECT_LE(tree.window().latest(), before.latest() + kTimingEpsilonNs);
+  EXPECT_LE(tree.window().skew(), before.skew() + kTimingEpsilonNs);
+
+  const auto captured = tree.takeCapturedEdits();
+  const auto chain_edit = std::ranges::find(captured, EditKind::kMoveChain, &ClockTreeEdit::kind);
+  ASSERT_NE(chain_edit, captured.end());
+
+  ClockTreeModel replayed(fixture.environment, std::move(nodes_copy));
+  EXPECT_TRUE(replayed.replayEdit(*chain_edit, nullptr));
+  EXPECT_EQ(replayed.nodes()[b2].output, tree.nodes()[b2].output);
+  EXPECT_EQ(replayed.nodes()[b3].output, tree.nodes()[b3].output);
+}
+
+TEST(UnifiedOpt, StraightenClockChainsFallsBackToHalfClamp)
+{
+  TreeFixture fixture(200.0, 0.002);
+  CellPlacementEnvironment multi_row{
+      .core = {0, 0, 22000, 1000},
+      .rows = {{.name = "row",
+                .site_name = "site",
+                .origin = {0, 100},
+                .count_x = 5500,
+                .count_y = 100,
+                .pitch_x_dbu = 4,
+                .pitch_y_dbu = 4,
+                .site_width_dbu = 4,
+                .site_height_dbu = 4}},
+      .placed_instances = {},
+      .reserved_rects = {},
+      .fence_regions = {},
+      .blockages = {},
+      .input_instance_names = {},
+  };
+  fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
+
+  const auto place_at = [&](NodeId id, const Point<int>& origin) -> void {
+    fixture.nodes[id].placement->origin = origin;
+    fixture.nodes[id].input = origin + fixture.masters[0].geometry.input_offset_dbu;
+    fixture.nodes[id].output = origin + fixture.masters[0].geometry.output_offset_dbu;
+  };
+
+  // Detoured chain starts at 0.665 ns vs fast at 0.600 ns (65 ps early headroom).
+  // Full clamp (x -> 1103) speeds it up by ~88 ps and blows fast's skew floor;
+  // half clamp (x -> 603) speeds it up by ~54 ps and stays within skew budget.
+  const auto fast = fixture.stage(0U, 103);
+  fixture.endpoint(fast, 103, 0.01, 0.40);
+  const auto crit = fixture.stage(0U, 103, 0U, 0.80);
+  fixture.endpoint(crit, 103, 0.01, 0.0);
+
+  const auto start = fixture.stage(0U, 1103, 0U, 0.265);
+  place_at(start, {1100, 100});
+  const auto b1 = fixture.stage(start, 103);
+  place_at(b1, {100, 200});
+  const auto b2 = fixture.stage(b1, 103);
+  place_at(b2, {100, 300});
+  const auto end = fixture.stage(b2, 1103);
+  place_at(end, {1100, 400});
+  fixture.endpoint(end, 1103);
+
+  for (auto& node : fixture.nodes) {
+    node.resize = false;
+    node.remove = false;
+  }
+
+  ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+  const auto before = tree.window();
+  StraightenClockChains(tree, Objective::kPolish);
+
+  EXPECT_GT(tree.edits(), 0U);
+  EXPECT_GT(tree.nodes()[b1].output.get_x(), 103);
+  EXPECT_LT(tree.nodes()[b1].output.get_x(), 1101);
+  EXPECT_GT(tree.nodes()[b2].output.get_x(), 103);
+  EXPECT_LT(tree.nodes()[b2].output.get_x(), 1101);
+  EXPECT_LE(tree.window().latest(), before.latest() + kTimingEpsilonNs);
+  EXPECT_LE(tree.window().skew(), before.skew() + kTimingEpsilonNs);
+}
+
 }  // namespace
 }  // namespace icts::optimization

@@ -522,55 +522,160 @@ auto pathDistances(std::span<const Point<int>> path) -> std::vector<double>
   return distances;
 }
 
+auto localSnapBudgetUm(const ClockCellGeometry& geometry, double dbu, double min_progress_um) -> double
+{
+  return std::max(min_progress_um, 2.0 * static_cast<double>(geometry.width_dbu + geometry.height_dbu) / dbu);
+}
+
+auto placementRegionBounds(const CellPlacementEnvironment& env) -> std::optional<Rect<int>>
+{
+  std::optional<Rect<int>> bounds;
+  if (env.core.get_max_x() > env.core.get_min_x() && env.core.get_max_y() > env.core.get_min_y()) {
+    bounds = env.core;
+  }
+  if (!env.rows.empty()) {
+    int min_x = std::numeric_limits<int>::max();
+    int min_y = std::numeric_limits<int>::max();
+    int max_x = std::numeric_limits<int>::min();
+    int max_y = std::numeric_limits<int>::min();
+    for (const auto& row : env.rows) {
+      const int x0 = row.origin.get_x();
+      const int y0 = row.origin.get_y();
+      const int x1 = x0 + std::max(0, row.count_x - 1) * row.pitch_x_dbu + row.site_width_dbu;
+      const int y1 = y0 + std::max(0, row.count_y - 1) * row.pitch_y_dbu + row.site_height_dbu;
+      min_x = std::min(min_x, x0);
+      min_y = std::min(min_y, y0);
+      max_x = std::max(max_x, x1);
+      max_y = std::max(max_y, y1);
+    }
+    const Rect<int> row_bounds{min_x, min_y, max_x, max_y};
+    bounds = bounds ? bounds->intersect(row_bounds) : std::optional{row_bounds};
+  }
+  return bounds;
+}
+
+auto targetInPlacementRegion(const std::optional<Rect<int>>& region, const Point<int>& target) -> bool
+{
+  return !region.has_value() || region->contains(target);
+}
+
 auto bufferLeg(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
                std::vector<ClusterNode>& nodes, std::size_t root, double source_reach_dbu, double source_cap_share) -> std::optional<std::size_t>
 {
-  const auto path = routing.path(input.source.point, nodes[root].load);
-  if (path.empty()) {
-    return std::nullopt;
-  }
-  const auto distances = pathDistances(path);
-  const double length = distances.back();
   const auto dbu = routing.rc().dbu_per_um;
-  const double reach = repeaterReach(timing, routing.rc(), input.max_slew_ns, length / dbu) * dbu;
-  if (reach <= 0.0 || source_reach_dbu <= 0.0) {
-    return std::nullopt;
-  }
+  const double min_progress_um = input.minimum_route_pitch_dbu / dbu;
+  const auto direct = routing.measure(input.source.point, std::span(&nodes[root].load, 1U), input.source.pin_layers);
+  const auto placement_region = placementRegionBounds(input.placement);
+
+  struct LegAttempt
+  {
+    std::vector<ClusterNode> suffix;
+    std::size_t root_child = 0U;
+    bool all_clean = false;
+    double total_wire_um = std::numeric_limits<double>::infinity();
+    double max_snap_um = std::numeric_limits<double>::infinity();
+  };
+
+  const auto better_leg = [](const LegAttempt& a, const LegAttempt& b) -> bool {
+    return std::tuple{a.all_clean, -a.total_wire_um, -a.max_snap_um} > std::tuple{b.all_clean, -b.total_wire_um, -b.max_snap_um};
+  };
+
   const auto before = nodes.size();
-  // Subdivide only this leg if its calibrated spacing fails exact routing or placement.
-  const double minimum = std::max(1.0, std::ceil((length - std::min(source_reach_dbu, reach)) / reach));
-  const double maximum = std::ceil(length / input.minimum_route_pitch_dbu) - 1.0;
-  if (minimum > maximum) {
-    return std::nullopt;
-  }
-  const auto last = static_cast<std::size_t>(maximum);
-  std::size_t increment = 1U;
-  for (auto count = static_cast<std::size_t>(minimum);;) {
-    const auto sections = static_cast<double>(count);
-    const double first = std::min(source_reach_dbu, length / (sections + 1.0));
-    const double step = (length - first) / sections;
-    auto child = root;
-    for (auto section = count; section > 0U; --section) {
-      const auto point = pathPoint(path, distances, first + static_cast<double>(section - 1U) * step);
-      const double input_cap_limit = section == 1U ? source_cap_share : std::numeric_limits<double>::infinity();
-      auto driver = placement.selectRepeaterAt(nodes[child].load, point, input_cap_limit, SingleLoadFallback::kDisallow);
-      if (!driver) {
+  const auto evaluate_path = [&](std::span<const Point<int>> leg_path, bool fast_return_clean) -> std::optional<LegAttempt> {
+    if (leg_path.empty()) {
+      return std::nullopt;
+    }
+    const auto distances = pathDistances(leg_path);
+    const double length = distances.back();
+    const double reach = repeaterReach(timing, routing.rc(), input.max_slew_ns, length / dbu) * dbu;
+    if (reach <= 0.0 || source_reach_dbu <= 0.0) {
+      return std::nullopt;
+    }
+    // Subdivide only this leg if its calibrated spacing fails exact routing or placement.
+    const double minimum = std::max(1.0, std::ceil((length - std::min(source_reach_dbu, reach)) / reach));
+    const double maximum = std::ceil(length / input.minimum_route_pitch_dbu) - 1.0;
+    if (minimum > maximum) {
+      return std::nullopt;
+    }
+    const double baseline_um = direct ? direct->wirelength_um : (length / dbu);
+    const auto last = static_cast<std::size_t>(maximum);
+    std::size_t increment = 1U;
+    for (auto count = static_cast<std::size_t>(minimum);;) {
+      const auto sections = static_cast<double>(count);
+      const double first = std::min(source_reach_dbu, length / (sections + 1.0));
+      const double step = (length - first) / sections;
+      auto child = root;
+      bool all_in_region = true;
+      double max_snap_um = 0.0;
+      double max_local_snap_um = min_progress_um;
+      double downstream_wire_um = 0.0;
+      for (auto section = count; section > 0U; --section) {
+        const auto point = pathPoint(leg_path, distances, first + static_cast<double>(section - 1U) * step);
+        all_in_region = all_in_region && targetInPlacementRegion(placement_region, point);
+        const double input_cap_limit = section == 1U ? source_cap_share : std::numeric_limits<double>::infinity();
+        auto driver = placement.selectRepeaterAt(nodes[child].load, point, input_cap_limit, SingleLoadFallback::kDisallow);
+        if (!driver) {
+          break;
+        }
+        max_snap_um = std::max(max_snap_um, ManhattanDbu(point, driver->output) / dbu);
+        max_local_snap_um = std::max(max_local_snap_um, localSnapBudgetUm(driver->placement.geometry, dbu, min_progress_um));
+        downstream_wire_um += driver->route.wirelength_um;
+        PlacedCluster cluster{{0U}, std::move(driver)};
+        child = AppendCluster(nodes, cluster, std::span(&child, 1U));
+      }
+      if (nodes.size() - before == count) {
+        const auto upstream = routing.measure(input.source.point, std::span(&nodes[child].load, 1U), input.source.pin_layers);
+        const double up_wire_um = upstream ? upstream->wirelength_um : ManhattanDbu(input.source.point, nodes[child].load.access_geom.point) / dbu;
+        const double total_wire_um = up_wire_um + downstream_wire_um;
+        const bool all_clean = upstream.has_value() && all_in_region && total_wire_um <= baseline_um + static_cast<double>(count) * max_local_snap_um;
+        if (fast_return_clean && all_clean) {
+          return LegAttempt{{}, child, true, total_wire_um, max_snap_um};
+        }
+        std::vector<ClusterNode> suffix(std::make_move_iterator(nodes.begin() + static_cast<std::ptrdiff_t>(before)), std::make_move_iterator(nodes.end()));
+        nodes.resize(before);
+        return LegAttempt{std::move(suffix), child, all_clean, total_wire_um, max_snap_um};
+      }
+      nodes.resize(before);
+      if (count == last) {
         break;
       }
-      PlacedCluster cluster{{0U}, std::move(driver)};
-      child = AppendCluster(nodes, cluster, std::span(&child, 1U));
+      count += std::min(increment, last - count);
+      increment += std::min(increment, last - count);
     }
-    if (nodes.size() - before == count) {
-      return child;
+    return std::nullopt;
+  };
+
+  std::optional<LegAttempt> best;
+  const auto default_path = routing.path(input.source.point, nodes[root].load);
+  if (auto attempt = evaluate_path(default_path, true)) {
+    if (attempt->all_clean && attempt->suffix.empty()) {
+      return attempt->root_child;
     }
-    nodes.resize(before);
-    if (count == last) {
-      break;
-    }
-    count += std::min(increment, last - count);
-    increment += std::min(increment, last - count);
+    best = std::move(attempt);
   }
-  return std::nullopt;
+  if (!best || !best->all_clean) {
+    const auto diag_path = routing.repeaterPath(input.source.point, nodes[root].load);
+    if (!diag_path.empty() && diag_path != default_path) {
+      if (auto attempt = evaluate_path(diag_path, false); attempt && (!best || better_leg(*attempt, *best))) {
+        best = std::move(attempt);
+      }
+    }
+    if (!best || !best->all_clean) {
+      const auto alt_path = routing.alternatePath(input.source.point, nodes[root].load);
+      if (!alt_path.empty() && alt_path != default_path && alt_path != diag_path) {
+        if (auto attempt = evaluate_path(alt_path, false); attempt && (!best || better_leg(*attempt, *best))) {
+          best = std::move(attempt);
+        }
+      }
+    }
+  }
+  if (!best) {
+    return std::nullopt;
+  }
+  for (auto& node : best->suffix) {
+    nodes.push_back(std::move(node));
+  }
+  return best->root_child;
 }
 
 auto corridorFork(std::span<const Point<int>> a, std::span<const Point<int>> b) -> std::pair<Point<int>, double>
@@ -1216,6 +1321,54 @@ auto CanCloseFrontier(std::size_t count, std::size_t fanout) -> bool
   return count <= fanout || (fanout >= 2U && count <= fanout * (fanout - 1U) + 1U);
 }
 
+namespace {
+
+struct RepeaterCandidate
+{
+  DriverChoice driver;
+  bool clean = false;
+  bool in_region = false;
+  bool net_positive = false;
+  double net_progress_um = -std::numeric_limits<double>::infinity();
+  double excess_snap_um = std::numeric_limits<double>::infinity();
+  double progress_um = -std::numeric_limits<double>::infinity();
+  double delay_ns = std::numeric_limits<double>::infinity();
+};
+
+auto betterRepeater(const RepeaterCandidate& a, const RepeaterCandidate& b) -> bool
+{
+  return std::tuple{a.clean, a.in_region && a.net_positive, a.net_progress_um - a.excess_snap_um, a.progress_um, -a.delay_ns}
+         > std::tuple{b.clean, b.in_region && b.net_positive, b.net_progress_um - b.excess_snap_um, b.progress_um, -b.delay_ns};
+}
+
+auto evaluateRepeaterPoint(const RouteEstimator& routing, const DriverPlacement& placement, const ClockLoad& load, const Point<int>& toward,
+                           const Point<int>& target, const std::optional<Rect<int>>& placement_region, double baseline_um, double min_progress_um)
+    -> std::optional<RepeaterCandidate>
+{
+  const auto dbu = routing.rc().dbu_per_um;
+  auto driver = placement.selectRepeaterAt(load, target, std::numeric_limits<double>::infinity(), SingleLoadFallback::kDisallow);
+  if (!driver || ManhattanDbu(driver->output, load.access_geom.point) < min_progress_um * dbu) {
+    return std::nullopt;
+  }
+  const auto upstream = routing.measure(toward, std::span(&driver->load, 1U));
+  if (!upstream || baseline_um - upstream->wirelength_um < min_progress_um) {
+    return std::nullopt;
+  }
+  const bool in_region = targetInPlacementRegion(placement_region, target);
+  const double progress_um = baseline_um - upstream->wirelength_um;
+  const double detour_um = std::max(0.0, upstream->wirelength_um + driver->route.wirelength_um - baseline_um);
+  const double snap_um = ManhattanDbu(target, driver->output) / dbu;
+  const double local_snap_um = localSnapBudgetUm(driver->placement.geometry, dbu, min_progress_um);
+  const bool clean = in_region && detour_um <= local_snap_um && snap_um <= local_snap_um;
+  const double excess_snap_um = std::max(0.0, snap_um - local_snap_um);
+  const double net_progress_um = progress_um - detour_um;
+  const bool net_positive = net_progress_um > 0.0;
+  const double delay_ns = driver->load.arrival_max_ns;
+  return RepeaterCandidate{std::move(*driver), clean, in_region, net_positive, net_progress_um, excess_snap_um, progress_um, delay_ns};
+}
+
+}  // namespace
+
 auto AdvanceIsolatedLoad(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
                          const ClockLoad& load, const Point<int>& toward) -> std::optional<DriverChoice>
 {
@@ -1226,22 +1379,70 @@ auto AdvanceIsolatedLoad(const ClusterSynthInput& input, const RouteEstimator& r
   const auto distances = pathDistances(path);
   const auto dbu = routing.rc().dbu_per_um;
   const double length = distances.back() / dbu;
+  const auto direct = routing.measure(toward, std::span(&load, 1U));
+  const double baseline_um = direct ? direct->wirelength_um : length;
   const double hop = repeaterReach(timing, routing.rc(), input.max_slew_ns, length);
   const double min_progress_um = input.minimum_route_pitch_dbu / dbu;
-  // Bisect the trial in routing-grid steps.
+  const auto placement_region = placementRegionBounds(input.placement);
+  std::optional<std::vector<Point<int>>> diag_path;
+  std::vector<double> diag_distances;
+  std::optional<std::vector<Point<int>>> alt_path;
+  std::vector<double> alt_distances;
+  std::optional<RepeaterCandidate> best;
+  const auto consider = [&](std::optional<RepeaterCandidate>&& candidate) -> void {
+    if (candidate && (!best || betterRepeater(*candidate, *best))) {
+      best = std::move(candidate);
+    }
+  };
+  // Preserve default in-core legs with positive progress; only check equal-L1 fallback paths
+  // when a target falls outside placement coverage or fails net-positive progress.
   for (auto tracks = static_cast<std::int64_t>(std::floor(hop / min_progress_um)); tracks > 0; tracks /= 2) {
     const double step_dbu = static_cast<double>(tracks) * input.minimum_route_pitch_dbu;
-    const auto point = pathPoint(path, distances, distances.back() - step_dbu);
-    auto driver = placement.selectRepeaterAt(load, point, std::numeric_limits<double>::infinity(), SingleLoadFallback::kDisallow);
-    if (!driver || ManhattanDbu(driver->output, load.access_geom.point) < min_progress_um * dbu) {
-      continue;
+    const auto default_pt = pathPoint(path, distances, distances.back() - step_dbu);
+    auto default_cand = evaluateRepeaterPoint(routing, placement, load, toward, default_pt, placement_region, baseline_um, min_progress_um);
+    if (!best && default_cand && default_cand->in_region && default_cand->net_positive) {
+      return std::move(default_cand->driver);
     }
-    const auto upstream = routing.measure(toward, std::span(&driver->load, 1U));
-    if (upstream && length - upstream->wirelength_um >= min_progress_um) {
-      return driver;
+    consider(std::move(default_cand));
+
+    if (!diag_path) {
+      diag_path = routing.repeaterPath(toward, load);
+      if (!diag_path->empty()) {
+        diag_distances = pathDistances(*diag_path);
+      }
+    }
+    std::optional<Point<int>> diag_pt;
+    if (!diag_path->empty()) {
+      diag_pt = pathPoint(*diag_path, diag_distances, diag_distances.back() - step_dbu);
+      if (*diag_pt != default_pt) {
+        consider(evaluateRepeaterPoint(routing, placement, load, toward, *diag_pt, placement_region, baseline_um, min_progress_um));
+        if (best && best->clean) {
+          return std::move(best->driver);
+        }
+      }
+    }
+
+    if (!alt_path) {
+      alt_path = routing.alternatePath(toward, load);
+      if (!alt_path->empty()) {
+        alt_distances = pathDistances(*alt_path);
+      }
+    }
+    if (!alt_path->empty()) {
+      const auto alt_pt = pathPoint(*alt_path, alt_distances, alt_distances.back() - step_dbu);
+      if (alt_pt != default_pt && (!diag_pt || alt_pt != *diag_pt)) {
+        consider(evaluateRepeaterPoint(routing, placement, load, toward, alt_pt, placement_region, baseline_um, min_progress_um));
+        if (best && best->clean) {
+          return std::move(best->driver);
+        }
+      }
+    }
+
+    if (best && best->net_positive) {
+      return std::move(best->driver);
     }
   }
-  return std::nullopt;
+  return best ? std::optional<DriverChoice>{std::move(best->driver)} : std::nullopt;
 }
 
 auto AppendCluster(std::vector<ClusterNode>& nodes, PlacedCluster& cluster, std::span<const std::size_t> local_to_global) -> std::size_t

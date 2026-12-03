@@ -416,7 +416,7 @@ auto RouteEstimator::measureOn(const ClockRouteObstacles& router, const Point<in
   return net;
 }
 
-auto RouteEstimator::path(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>
+auto RouteEstimator::buildPath(const Point<int>& from, const ClockLoad& load, PathMode mode) const -> std::vector<Point<int>>
 {
   const auto route = _router.route(from, load.access_geom.point, true, true);
   std::vector<Point<int>> path;
@@ -427,14 +427,17 @@ auto RouteEstimator::path(const Point<int>& from, const ClockLoad& load) const -
       if (start == end) {
         continue;
       }
-      if (start.get_x() != end.get_x() && start.get_y() != end.get_y()) {
-        // Expand a compressed unobstructed diagonal into the actual routed bend.
+      const bool keep_clear_diagonal = mode == PathMode::kClearDiagonal && !intersectsObstructions(Rect<int>{start, end});
+      if (start.get_x() != end.get_x() && start.get_y() != end.get_y() && !keep_clear_diagonal) {
+        // Expand an obstructed or requested diagonal into a routed orthogonal bend.
         const Point<int> horizontal{end.get_x(), start.get_y()};
         const Point<int> vertical{start.get_x(), end.get_y()};
-        if (_router.direct(start, horizontal) && _router.direct(horizontal, end)) {
-          path.push_back(horizontal);
-        } else if (_router.direct(start, vertical) && _router.direct(vertical, end)) {
-          path.push_back(vertical);
+        const auto& first = mode == PathMode::kVerticalFirst ? vertical : horizontal;
+        const auto& second = mode == PathMode::kVerticalFirst ? horizontal : vertical;
+        if (_router.direct(start, first) && _router.direct(first, end)) {
+          path.push_back(first);
+        } else if (_router.direct(start, second) && _router.direct(second, end)) {
+          path.push_back(second);
         } else {
           return {};
         }
@@ -443,6 +446,21 @@ auto RouteEstimator::path(const Point<int>& from, const ClockLoad& load) const -
     path.push_back(end);
   }
   return path;
+}
+
+auto RouteEstimator::path(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>
+{
+  return buildPath(from, load, PathMode::kHorizontalFirst);
+}
+
+auto RouteEstimator::repeaterPath(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>
+{
+  return buildPath(from, load, PathMode::kClearDiagonal);
+}
+
+auto RouteEstimator::alternatePath(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>
+{
+  return buildPath(from, load, PathMode::kVerticalFirst);
 }
 
 auto RouteEstimator::detourLowerBound(const Point<int>& from, const Point<int>& to) const -> double

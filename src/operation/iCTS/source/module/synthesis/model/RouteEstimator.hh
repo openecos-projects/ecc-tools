@@ -47,6 +47,8 @@ class RouteEstimator
                              const std::optional<std::vector<int32_t>>& driver_layers = std::nullopt) const -> std::optional<NetParasitics>;
   [[nodiscard]] auto pinAccessDetours(const Point<int>& driver, std::span<const ClockLoad> loads) const -> std::size_t;
   [[nodiscard]] auto path(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>;
+  [[nodiscard]] auto repeaterPath(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>;
+  [[nodiscard]] auto alternatePath(const Point<int>& from, const ClockLoad& load) const -> std::vector<Point<int>>;
   [[nodiscard]] auto detourLowerBound(const Point<int>& from, const Point<int>& to) const -> double;
   [[nodiscard]] auto detourLowerBound(const Point<int>& from, const LoadAccessGeometry& access) const -> double { return detourLowerBound(from, access.point); }
   [[nodiscard]] auto distance(const Point<int>& from, const Point<int>& to) const -> double;
@@ -55,6 +57,14 @@ class RouteEstimator
   [[nodiscard]] auto escapeAnchor(const Point<int>& anchor, std::span<const ClockLoad> loads) const -> std::optional<Point<int>>;
 
  private:
+  enum class PathMode
+  {
+    kHorizontalFirst,
+    kClearDiagonal,
+    kVerticalFirst,
+  };
+
+  [[nodiscard]] auto buildPath(const Point<int>& from, const ClockLoad& load, PathMode mode) const -> std::vector<Point<int>>;
   [[nodiscard]] auto measureOn(const ClockRouteObstacles& router, const Point<int>& driver, std::span<const ClockLoad> loads,
                                const std::optional<std::vector<int32_t>>& driver_layers) const -> std::optional<NetParasitics>;
 

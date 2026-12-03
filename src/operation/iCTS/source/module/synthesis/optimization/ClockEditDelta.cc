@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <string>
 #include <utility>
 
 #include "ClockTreeModel.hh"
@@ -143,6 +144,7 @@ auto ClockTreeModel::resize(NodeId id, const icts::DriverMaster& master, Objecti
                                .target = id,
                                .master_index = static_cast<std::size_t>(selected - masters.begin()),
                                .desired_output = {},
+                               .chain_outputs = {},
                                .use_baseline = recovery_baseline != nullptr,
                                .direct_nodes = {id},
                                .upstream_parent = _nodes[id].parent});
@@ -287,9 +289,63 @@ auto ClockTreeModel::moveImpl(NodeId id, const Point<int>& desired_output, std::
                                .objective = objective,
                                .target = id,
                                .desired_output = desired_output,
+                               .chain_outputs = {},
                                .orientation = orientation,
                                .direct_nodes = {id},
                                .upstream_parent = _nodes[id].parent});
+  }
+  return true;
+}
+
+auto ClockTreeModel::moveChain(std::span<const NodeId> chain, std::span<const Point<int>> desired_outputs, Objective objective) -> bool
+{
+  if (chain.empty() || chain.size() != desired_outputs.size()) {
+    return false;
+  }
+  std::vector<LocalLegalization::CellRequest> requests;
+  requests.reserve(chain.size());
+  std::vector<std::pair<NodeId, Branch>> replacements;
+  replacements.reserve(chain.size());
+  for (std::size_t i = 0U; i < chain.size(); ++i) {
+    const auto id = chain[i];
+    auto next = _nodes[id];
+    if (!next.move || !next.active || next.parent == kNoNode || !next.edit_net || !_nodes[next.parent].edit_net) {
+      return false;
+    }
+    const auto master = std::ranges::find_if(_environment->masters, [&](const auto& item) -> bool { return &item.liberty == next.cell; });
+    if (master == _environment->masters.end()) {
+      return false;
+    }
+    requests.push_back({.name = "chain_" + std::to_string(id), .desired_output = desired_outputs[i], .geometry = master->geometry});
+    replacements.emplace_back(id, std::move(next));
+  }
+  const auto placed = LocalLegalization::planCellAnchors({
+      .environment = {},
+      .cells = std::move(requests),
+      .prepared_environment = _environment->placement,
+      .additional_reserved_rects = {},
+  });
+  if (!placed.success || placed.placements.size() != chain.size()) {
+    return false;
+  }
+  bool moved_any = false;
+  for (std::size_t i = 0U; i < chain.size(); ++i) {
+    const auto id = chain[i];
+    auto& next = replacements[i].second;
+    relocate(next, placed.placements[i]);
+    moved_any = moved_any || next.input != _nodes[id].input || next.output != _nodes[id].output;
+  }
+  if (!moved_any || !edit(replacements, chain.front(), objective)) {
+    return false;
+  }
+  if (_capture_edits) {
+    _captured_edits.push_back({.kind = EditKind::kMoveChain,
+                               .objective = objective,
+                               .target = chain.front(),
+                               .desired_output = {},
+                               .chain_outputs = {desired_outputs.begin(), desired_outputs.end()},
+                               .direct_nodes = {chain.begin(), chain.end()},
+                               .upstream_parent = _nodes[chain.front()].parent});
   }
   return true;
 }
@@ -396,6 +452,7 @@ auto ClockTreeModel::bypassImpl(NodeId id, Objective objective, bool recenter_pa
                                .objective = objective,
                                .target = id,
                                .desired_output = {},
+                               .chain_outputs = {},
                                .direct_nodes = _nodes[id].children,
                                .upstream_parent = parent_id});
   }
@@ -487,6 +544,7 @@ auto ClockTreeModel::mergeImpl(NodeId donor, NodeId keeper, Objective objective,
                                  .keeper = keeper,
                                  .master_index = master_index,
                                  .desired_output = {},
+                                 .chain_outputs = {},
                                  .use_baseline = recovery_baseline != nullptr,
                                  .direct_nodes = std::move(direct_nodes),
                                  .upstream_parent = old_parent});
@@ -529,6 +587,8 @@ auto ClockTreeModel::replayEdit(const ClockTreeEdit& saved_edit, const TimingWin
       return resize(saved_edit.target, _environment->masters[saved_edit.master_index], saved_edit.objective, recovery_baseline);
     case EditKind::kMove:
       return move(saved_edit.target, saved_edit.desired_output, saved_edit.orientation, saved_edit.objective);
+    case EditKind::kMoveChain:
+      return moveChain(saved_edit.direct_nodes, saved_edit.chain_outputs, saved_edit.objective);
     case EditKind::kBypass:
       return bypass(saved_edit.target, saved_edit.objective);
     case EditKind::kBypassWithParentRecenter:

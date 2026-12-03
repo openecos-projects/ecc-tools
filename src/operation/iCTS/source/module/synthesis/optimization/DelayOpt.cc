@@ -17,10 +17,12 @@
 /** @file DelayOpt.cc @brief Electrical margin and critical-path shortening. */
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "ClockTreeModel.hh"
 
@@ -314,6 +316,26 @@ auto OptimizeClockDelay(ClockTreeModel& tree, bool size_for_coupling, std::strin
       relieveElectrical(tree, id);
     }
   }
+  if (!size_for_coupling) {
+    StraightenClockChains(tree, Objective::kStraighten);
+  }
+  struct NodeSnapshot
+  {
+    bool active = false;
+    NodeId parent = kNoNode;
+    Point<int> input;
+    Point<int> output;
+    std::size_t child_count = 0U;
+  };
+  std::vector<NodeSnapshot> baseline_nodes;
+  const std::size_t edits_before = tree.edits();
+  if (!size_for_coupling) {
+    const auto& current = tree.nodes();
+    baseline_nodes.reserve(current.size());
+    for (const auto& node : current) {
+      baseline_nodes.push_back({node.active, node.parent, node.input, node.output, node.children.size()});
+    }
+  }
   tree.strengthenDelayCuts(clock, checkpoint);
   for (double previous = std::numeric_limits<double>::infinity(); lateEdgeSum(tree.window()) < previous - kTimingEpsilonNs;) {
     const auto clock_window = tree.window();
@@ -349,6 +371,31 @@ auto OptimizeClockDelay(ClockTreeModel& tree, bool size_for_coupling, std::strin
         }
       }
     }
+  }
+  if (!size_for_coupling && tree.edits() > edits_before) {
+    const auto& updated = tree.nodes();
+    std::vector<std::uint8_t> touched(updated.size(), 0U);
+    const auto mark = [&](NodeId id) -> void {
+      if (id < touched.size()) {
+        touched[id] = 1U;
+      }
+    };
+    for (NodeId id = 0U; id < updated.size(); ++id) {
+      if (id >= baseline_nodes.size()) {
+        mark(id);
+        mark(updated[id].parent);
+        continue;
+      }
+      const auto& prev = baseline_nodes[id];
+      const auto& cur = updated[id];
+      if (cur.active != prev.active || cur.parent != prev.parent || cur.input != prev.input || cur.output != prev.output
+          || cur.children.size() != prev.child_count) {
+        mark(id);
+        mark(prev.parent);
+        mark(cur.parent);
+      }
+    }
+    StraightenClockChains(tree, Objective::kStraighten, touched);
   }
   return size_for_coupling ? RecoverCouplingMargin(tree) : CouplingSizingResult{};
 }

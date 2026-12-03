@@ -213,6 +213,7 @@ enum class Objective
   kBalance,
   kPadding,
   kCoalesce,
+  kStraighten,
   kPolish,
   kSourceLoad,
 };
@@ -221,6 +222,7 @@ enum class EditKind
 {
   kResize,
   kMove,
+  kMoveChain,
   kBypass,
   kBypassWithParentRecenter,
   kMerge,
@@ -236,6 +238,7 @@ struct ClockTreeEdit
   NodeId keeper = kNoNode;
   std::size_t master_index = kNoNode;
   Point<int> desired_output;
+  std::vector<Point<int>> chain_outputs;
   std::optional<CellOrientation> orientation = std::nullopt;
   bool use_baseline = false;
   std::vector<NodeId> direct_nodes;
@@ -270,6 +273,7 @@ class ClockTreeModel
   auto resize(NodeId id, const icts::DriverMaster& master, Objective objective, const TimingWindow* recovery_baseline = nullptr) -> bool;
   auto strengthenDelayCuts(std::string_view clock = {}, unsigned checkpoint = 0U) -> void;
   auto move(NodeId id, const Point<int>& desired_output, std::optional<CellOrientation> orientation, Objective objective) -> bool;
+  auto moveChain(std::span<const NodeId> chain, std::span<const Point<int>> desired_outputs, Objective objective) -> bool;
   [[nodiscard]] auto scoreSourceLoadMove(NodeId id, const Point<int>& desired_output) -> std::optional<SourceLoadMoveScore>;
   [[nodiscard]] auto medianAnchor(NodeId parent, std::span<const NodeId> children) const -> Point<int>;
   auto bypass(NodeId id, Objective objective = Objective::kCriticalDelay) -> bool;
@@ -365,6 +369,7 @@ auto FundLoadedSlewRecovery(ClockTreeModel& tree) -> void;
 auto DownsizeEarlyBranch(ClockTreeModel& tree, NodeId id) -> void;
 auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery = false) -> void;
 auto BalanceClockSkew(ClockTreeModel& tree, double area_ceiling, std::string_view clock_name = {}, unsigned checkpoint = 0U) -> void;
+auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<const std::uint8_t> touched_nodes = {}) -> void;
 auto RefineClockTree(ClockTreeModel& tree) -> void;
 
 }  // namespace icts::optimization

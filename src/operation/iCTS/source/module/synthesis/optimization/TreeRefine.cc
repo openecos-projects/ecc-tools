@@ -17,9 +17,12 @@
 /** @file TreeRefine.cc @brief Coalesce sibling delay stages and improve adjacent net geometry. */
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <tuple>
 #include <vector>
 
@@ -120,6 +123,126 @@ auto polishUnbufferedSourceRoots(ClockTreeModel& tree) -> void
 
 }  // namespace
 
+auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<const std::uint8_t> touched_nodes) -> void
+{
+  const auto is_chain_member = [&](NodeId id) -> bool {
+    const auto& nodes = tree.nodes();
+    const auto& node = nodes[id];
+    return node.active && node.move && node.generated && !node.balancing && node.parent != kNoNode && node.children.size() == 1U && node.edit_net
+           && nodes[node.parent].edit_net;
+  };
+  const auto try_add_anchor = [](std::vector<Point<int>>& anchors, const Point<int>& candidate, const Point<int>& current) -> void {
+    if (candidate != current && std::ranges::find(anchors, candidate) == anchors.end()) {
+      anchors.push_back(candidate);
+    }
+  };
+
+  const auto node_quant_dbu = [&](NodeId id) -> double {
+    const auto& node = tree.nodes()[id];
+    if (node.placement.has_value()) {
+      const auto& geom = node.placement->geometry;
+      return 2.0 * static_cast<double>(geom.width_dbu + geom.height_dbu);
+    }
+    const auto master = std::ranges::find_if(tree.environment().masters, [&](const auto& item) -> bool { return &item.liberty == node.cell; });
+    if (master != tree.environment().masters.end()) {
+      return 2.0 * static_cast<double>(master->geometry.width_dbu + master->geometry.height_dbu);
+    }
+    return 0.0;
+  };
+  const auto* routing = tree.environment().routing;
+
+  for (const auto head : tree.stageIds()) {
+    if (!is_chain_member(head) || is_chain_member(tree.nodes()[head].parent)) {
+      continue;
+    }
+    std::vector<NodeId> chain;
+    for (auto id = head; is_chain_member(id); id = tree.nodes()[id].children.front()) {
+      chain.push_back(id);
+    }
+    const auto& nodes = tree.nodes();
+    const auto start_node = nodes[chain.front()].parent;
+    const auto end_node = nodes[chain.back()].children.front();
+    if (!touched_nodes.empty()) {
+      const auto was_touched = [&](NodeId id) -> bool { return id < touched_nodes.size() && touched_nodes[id] != 0U; };
+      if (!was_touched(start_node) && !was_touched(end_node) && std::ranges::none_of(chain, was_touched)) {
+        continue;
+      }
+    }
+    const auto start = nodes[start_node].output;
+    const auto end = nodes[end_node].input;
+    const Rect<int> span_box{start, end};
+    double via_dbu = icts::ManhattanDbu(start, nodes[chain.front()].input);
+    double chain_quant_dbu = 0.0;
+    for (std::size_t i = 0U; i < chain.size(); ++i) {
+      chain_quant_dbu += node_quant_dbu(chain[i]);
+      if (i + 1U < chain.size()) {
+        via_dbu += icts::ManhattanDbu(nodes[chain[i]].output, nodes[chain[i + 1U]].input);
+      }
+    }
+    via_dbu += icts::ManhattanDbu(nodes[chain.back()].output, end);
+    const double direct_dbu = routing != nullptr ? routing->distance(start, end) : icts::ManhattanDbu(start, end);
+    if (via_dbu - direct_dbu <= chain_quant_dbu) {
+      continue;
+    }
+
+    const bool clear_box = routing == nullptr || !routing->intersectsObstructions(span_box);
+    std::vector<Point<int>> chord_targets;
+    std::vector<Point<int>> clamped_targets;
+    std::vector<Point<int>> half_clamped_targets;
+    chord_targets.reserve(chain.size());
+    clamped_targets.reserve(chain.size());
+    half_clamped_targets.reserve(chain.size());
+    for (std::size_t i = 0U; i < chain.size(); ++i) {
+      const auto current = tree.nodes()[chain[i]].output;
+      const auto clamped = span_box.clamp(current);
+      clamped_targets.push_back(clamped);
+      half_clamped_targets.push_back(midpoint(current, clamped));
+      const double ratio = static_cast<double>(i + 1U) / static_cast<double>(chain.size() + 1U);
+      chord_targets.emplace_back(static_cast<int>(std::lround(std::lerp(start.get_x(), end.get_x(), ratio))),
+                                 static_cast<int>(std::lround(std::lerp(start.get_y(), end.get_y(), ratio))));
+    }
+    if (chain.size() >= 2U) {
+      if (!(clear_box && tree.moveChain(chain, chord_targets, objective)) && !tree.moveChain(chain, clamped_targets, objective)
+          && objective == Objective::kPolish) {
+        tree.moveChain(chain, half_clamped_targets, objective);
+      }
+    }
+
+    for (std::size_t i = 0U; i < chain.size(); ++i) {
+      const auto id = chain[i];
+      const auto& updated = tree.nodes();
+      if (!updated[id].active || updated[id].children.size() != 1U) {
+        continue;
+      }
+      const auto parent_out = updated[updated[id].parent].output;
+      const auto child_in = updated[updated[id].children.front()].input;
+      const auto current = updated[id].output;
+      const Rect<int> hop_box{parent_out, child_in};
+      const double hop_via_dbu = icts::ManhattanDbu(parent_out, updated[id].input) + icts::ManhattanDbu(current, child_in);
+      const double hop_direct_dbu = routing != nullptr ? routing->distance(parent_out, child_in) : icts::ManhattanDbu(parent_out, child_in);
+      const double span_excess_dbu = 2.0 * icts::ManhattanDbu(current, span_box.clamp(current));
+      const double quant_dbu = node_quant_dbu(id);
+      if (hop_via_dbu - hop_direct_dbu <= quant_dbu && span_excess_dbu <= quant_dbu) {
+        continue;
+      }
+      std::vector<Point<int>> anchors;
+      anchors.reserve(4U);
+      if (clear_box) {
+        try_add_anchor(anchors, chord_targets[i], current);
+      }
+      const auto clamped = hop_box.clamp(current);
+      try_add_anchor(anchors, clamped, current);
+      try_add_anchor(anchors, midpoint(parent_out, child_in), current);
+      try_add_anchor(anchors, midpoint(current, clamped), current);
+      for (const auto& anchor : anchors) {
+        if (tree.move(id, anchor, std::nullopt, objective)) {
+          break;
+        }
+      }
+    }
+  }
+}
+
 auto RefineClockTree(ClockTreeModel& tree) -> void
 {
   const auto stages = tree.stageIds();
@@ -174,6 +297,7 @@ auto RefineClockTree(ClockTreeModel& tree) -> void
       }
     }
   }
+  StraightenClockChains(tree, Objective::kPolish);
 }
 
 }  // namespace icts::optimization

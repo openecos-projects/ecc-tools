@@ -171,6 +171,9 @@ auto improves(Objective objective, const TimingWindow& before, const TimingWindo
       return after.skew() <= before.skew() + kTimingEpsilonNs;
     case Objective::kCoalesce:
       return after.skew() <= before.skew() + kTimingEpsilonNs && new_focus.skew() <= old_focus.skew() + kTimingEpsilonNs;
+    case Objective::kStraighten:
+      return new_wire < old_wire - kElectricalEpsilon && before.preservesDelaySkewBudget(after) && new_focus.skew() <= old_focus.skew() + kTimingEpsilonNs
+             && noLater(old_focus, new_focus);
     case Objective::kPolish:
       return new_wire < old_wire - kElectricalEpsilon && after.skew() <= before.skew() + kTimingEpsilonNs
              && new_focus.skew() <= old_focus.skew() + kTimingEpsilonNs && noLater(old_focus, new_focus);
