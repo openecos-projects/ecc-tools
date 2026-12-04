@@ -100,6 +100,15 @@ struct ChildTiming
   EdgeValues worst_slew_ns{};
 };
 
+// Robust clock trunk wire-RC slew budget: driver output slew is bounded by
+// robust_slew_limit_ns (calibrated with zero wire RC), while wire RC slew
+// degradation at a trunk receiver pin stays within half of robust_slew_limit_ns
+// (keeping trunk stages gate-dominated and quadrature slew growth <= ~12%).
+[[nodiscard]] constexpr auto RobustTrunkWireSlewLimit(double robust_slew_limit_ns) -> double
+{
+  return 0.5 * robust_slew_limit_ns;
+}
+
 class StageTimingModel
 {
  public:

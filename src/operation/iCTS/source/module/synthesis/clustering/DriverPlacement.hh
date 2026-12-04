@@ -46,6 +46,7 @@ enum class AnchorKind
 enum class SingleLoadFallback
 {
   kDisallow,
+  kAllowTrunkWireSlew,
   kAllow,
 };
 
@@ -77,8 +78,8 @@ struct DriverChoice
 auto MakeDriverAnchors(std::span<const ClockLoad> loads, const RouteEstimator& routing) -> std::vector<DriverAnchor>;
 
 auto EvaluateNet(const DriverTiming& driver, const NetParasitics& route, std::span<const ClockLoad> loads) -> std::optional<ArrivalWindow>;
-auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driver, const NetParasitics& route, std::span<const ClockLoad> loads)
-    -> std::optional<ArrivalWindow>;
+auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driver, const NetParasitics& route, std::span<const ClockLoad> loads,
+                 std::optional<double> built_buffer_wire_slew_limit_ns = std::nullopt) -> std::optional<ArrivalWindow>;
 
 class DriverPlacement
 {
@@ -101,13 +102,13 @@ class DriverPlacement
   };
 
   [[nodiscard]] auto certify(const MasterTiming& master, const DriverAnchor& anchor, std::span<const ClockLoad> loads, Polarity polarity, std::size_t weight,
-                             bool robust) const -> std::optional<DriverChoice>;
+                             bool robust, bool enforce_trunk_slew = true) const -> std::optional<DriverChoice>;
   [[nodiscard]] auto selectFrom(std::span<const ClockLoad> loads, Polarity upstream_polarity, std::span<const DriverAnchor> anchors, Selection selection) const
       -> std::optional<DriverChoice>;
   [[nodiscard]] auto selectWithLimits(std::span<const ClockLoad> loads, Polarity upstream_polarity, std::span<const DriverAnchor> anchors, Selection selection,
                                       bool robust) const -> std::optional<DriverChoice>;
-  [[nodiscard]] auto selectRepeater(const ClockLoad& child, const DriverAnchor& anchor, double input_cap_limit_pf, bool robust) const
-      -> std::optional<DriverChoice>;
+  [[nodiscard]] auto selectRepeater(const ClockLoad& child, const DriverAnchor& anchor, double input_cap_limit_pf, bool robust,
+                                    bool enforce_trunk_slew = true) const -> std::optional<DriverChoice>;
 
   const StageTimingModel* _timing;
   std::vector<const MasterTiming*> _masters_by_area;

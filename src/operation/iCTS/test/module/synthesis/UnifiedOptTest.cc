@@ -4354,5 +4354,33 @@ TEST(UnifiedOpt, StraightenClockChainsFallsBackToHalfClamp)
   EXPECT_LE(tree.window().skew(), before.skew() + kTimingEpsilonNs);
 }
 
+TEST(UnifiedOpt, BypassRejectsMergingTrunkWhenChildWireSlewExceedsRobustLimit)
+{
+  for (const bool strict_robust_slew : {true, false}) {
+    SCOPED_TRACE(strict_robust_slew);
+    TreeFixture fixture(200.0, 0.001);
+    fixture.environment.robust_slew_limit_ns = strict_robust_slew ? 0.08 : 0.25;
+    const auto parent = fixture.stage(0U, 3);
+    const auto repeater = fixture.stage(parent, 1003);
+    const auto child = fixture.stage(repeater, 2003);
+    fixture.endpoint(child, 2003);
+    for (auto& node : fixture.nodes) {
+      node.move = false;
+      node.resize = false;
+    }
+
+    ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+    const auto bypassed = tree.bypass(repeater, Objective::kCriticalDelay);
+    EXPECT_EQ(bypassed, !strict_robust_slew);
+    EXPECT_EQ(tree.nodes()[repeater].active, strict_robust_slew);
+    EXPECT_EQ(tree.nodes()[child].parent, strict_robust_slew ? repeater : parent);
+    if (!strict_robust_slew) {
+      const double child_wire_slew = tree.nodes()[child].signal.slew[2] - tree.nodes()[parent].output_slew.values[2];
+      EXPECT_GT(child_wire_slew, icts::RobustTrunkWireSlewLimit(0.08));
+      EXPECT_LE(child_wire_slew, icts::RobustTrunkWireSlewLimit(0.25));
+    }
+  }
+}
+
 }  // namespace
 }  // namespace icts::optimization

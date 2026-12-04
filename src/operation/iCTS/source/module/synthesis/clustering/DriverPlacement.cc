@@ -59,7 +59,7 @@ auto place(const std::shared_ptr<const LocalLegalization::PreparedCellEnvironmen
 }
 
 auto evaluateSite(const DriverMaster& master, const StageTimingModel& timing, const NetParasitics& route, std::span<const ClockLoad> loads,
-                  double slew_limit_ns) -> std::optional<ArrivalWindow>
+                  double slew_limit_ns, std::optional<double> built_buffer_wire_slew_limit_ns) -> std::optional<ArrivalWindow>
 {
   const auto& cell = master.liberty;
   const auto late_driver = StageTimingModel::evaluateDriver(cell, timing.referenceSlew(), route.timing_load_pf, FastStaAnalysisKind::kLate);
@@ -69,13 +69,13 @@ auto evaluateSite(const DriverMaster& master, const StageTimingModel& timing, co
   }
   const bool multi_arc = cell.timing_arcs.size() > 1U && std::ranges::none_of(cell.timing_arcs, [](const auto& arc) -> bool { return arc.conditional; });
   if (!multi_arc) {
-    return EvaluateNet(*late_driver, route, loads);
+    return EvaluateNet(*late_driver, *late_driver, route, loads, built_buffer_wire_slew_limit_ns);
   }
   const auto early_driver = StageTimingModel::evaluateDriver(cell, timing.referenceSlew(), route.timing_load_pf, FastStaAnalysisKind::kEarly);
   if (!early_driver || !early_driver->acceptsSlew(master.output_limits.slew_ns, fallback)) {
     return std::nullopt;
   }
-  return EvaluateNet(*early_driver, *late_driver, route, loads);
+  return EvaluateNet(*early_driver, *late_driver, route, loads, built_buffer_wire_slew_limit_ns);
 }
 
 }  // namespace
@@ -122,20 +122,32 @@ auto EvaluateNet(const DriverTiming& driver, const NetParasitics& route, std::sp
   return EvaluateNet(driver, driver, route, loads);
 }
 
-auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driver, const NetParasitics& route, std::span<const ClockLoad> loads)
-    -> std::optional<ArrivalWindow>
+auto EvaluateNet(const DriverTiming& early_driver, const DriverTiming& late_driver, const NetParasitics& route, std::span<const ClockLoad> loads,
+                 std::optional<double> built_buffer_wire_slew_limit_ns) -> std::optional<ArrivalWindow>
 {
   ArrivalWindow window{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
   const bool separate_early = &early_driver != &late_driver;
   for (std::size_t index = 0U; index < loads.size(); ++index) {
     const auto& load = loads[index];
+    const auto within_robust_trunk = [&](const DriverTiming& driver, const EdgeValues& slews) -> bool {
+      if (!built_buffer_wire_slew_limit_ns || load.kind != LoadKind::kBuiltBuffer) {
+        return true;
+      }
+      for (std::size_t edge = 0U; edge < slews.size(); ++edge) {
+        const double driver_slew = std::max(driver.slew_ns[edge], driver.worst_slew_ns[edge]);
+        if (slews[edge] - driver_slew > *built_buffer_wire_slew_limit_ns) {
+          return false;
+        }
+      }
+      return true;
+    };
     const auto late_timing = StageTimingModel::evaluateChild(late_driver, route.elmore_ns[index], load.receiver_cell);
-    if (!load.acceptsSlew(late_timing.worst_slew_ns)) {
+    if (!load.acceptsSlew(late_timing.worst_slew_ns) || !within_robust_trunk(late_driver, late_timing.worst_slew_ns)) {
       return std::nullopt;
     }
     if (separate_early) {
       const auto early_timing = StageTimingModel::evaluateChild(early_driver, route.elmore_ns[index], load.receiver_cell);
-      if (!load.acceptsSlew(early_timing.worst_slew_ns)) {
+      if (!load.acceptsSlew(early_timing.worst_slew_ns) || !within_robust_trunk(early_driver, early_timing.worst_slew_ns)) {
         return std::nullopt;
       }
       window.min_ns = std::min(window.min_ns, std::ranges::min(early_timing.delay_ns) + load.arrival_min_ns);
@@ -183,7 +195,7 @@ auto DriverPlacement::selectRobustAt(std::span<const ClockLoad> loads, Polarity 
 }
 
 auto DriverPlacement::certify(const MasterTiming& master, const DriverAnchor& anchor, std::span<const ClockLoad> loads, Polarity polarity, std::size_t weight,
-                              bool robust) const -> std::optional<DriverChoice>
+                              bool robust, bool enforce_trunk_slew) const -> std::optional<DriverChoice>
 {
   const auto pose = place(_environment, anchor, master.driver.geometry);
   if (!pose) {
@@ -203,7 +215,9 @@ auto DriverPlacement::certify(const MasterTiming& master, const DriverAnchor& an
   if (!route || (robust && route->wirelength_um > master.safe_wirelength_um) || std::max(route->physical_load_pf, route->timing_load_pf) > cap_limit) {
     return std::nullopt;
   }
-  const auto window = evaluateSite(master.driver, *_timing, *route, loads, slew_limit);
+  const std::optional<double> trunk_wire_slew_limit
+      = (robust && enforce_trunk_slew) ? std::optional{RobustTrunkWireSlewLimit(_timing->robustSlewLimit())} : std::nullopt;
+  const auto window = evaluateSite(master.driver, *_timing, *route, loads, slew_limit, trunk_wire_slew_limit);
   if (!window) {
     return std::nullopt;
   }
@@ -255,11 +269,19 @@ auto DriverPlacement::selectRepeaterAt(const ClockLoad& child, const Point<int>&
     -> std::optional<DriverChoice>
 {
   const DriverAnchor anchor{AnchorKind::kExplicit, point};
-  auto choice = selectRepeater(child, anchor, input_cap_limit_pf, true);
-  return !choice && fallback == SingleLoadFallback::kAllow ? selectRepeater(child, anchor, input_cap_limit_pf, false) : std::move(choice);
+  if (auto choice = selectRepeater(child, anchor, input_cap_limit_pf, true, true)) {
+    return choice;
+  }
+  if (fallback == SingleLoadFallback::kDisallow) {
+    return std::nullopt;
+  }
+  if (auto choice = selectRepeater(child, anchor, input_cap_limit_pf, true, false)) {
+    return choice;
+  }
+  return fallback == SingleLoadFallback::kAllow ? selectRepeater(child, anchor, input_cap_limit_pf, false, false) : std::nullopt;
 }
 
-auto DriverPlacement::selectRepeater(const ClockLoad& child, const DriverAnchor& anchor, double input_cap_limit_pf, bool robust) const
+auto DriverPlacement::selectRepeater(const ClockLoad& child, const DriverAnchor& anchor, double input_cap_limit_pf, bool robust, bool enforce_trunk_slew) const
     -> std::optional<DriverChoice>
 {
   std::optional<DriverChoice> best;
@@ -272,7 +294,7 @@ auto DriverPlacement::selectRepeater(const ClockLoad& child, const DriverAnchor&
     if (!cell.timing_arc.positive_unate || child.pin_cap_pf > cap_limit || cell.input_cap_pf > input_cap_limit_pf) {
       continue;
     }
-    auto choice = certify(*master, anchor, std::span(&child, 1U), child.polarity, child.sink_weight, robust);
+    auto choice = certify(*master, anchor, std::span(&child, 1U), child.polarity, child.sink_weight, robust, enforce_trunk_slew);
     if (!choice || choice->load.access_geom.point == child.access_geom.point) {
       continue;
     }

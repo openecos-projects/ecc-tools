@@ -4459,4 +4459,143 @@ TEST(UnifiedCluster, SingleMacroLeafUsesPhysicalPinAccessWhenPinEdgeIsPinchedInR
   EXPECT_NEAR(unpinched_leaf->wirelength_um, 162.65, 1.0);
 }
 
+TEST(UnifiedCluster, RobustTrunkPlacementRejectsBuiltBufferWhenWireSlewExceedsRobustLimit)
+{
+  ClusterFixture fixture({10, 40}, 4U, 500, 10);
+  auto& input = fixture.input;
+  input.route_rc.resistance_per_um_ohm = 200.0;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  ASSERT_DOUBLE_EQ(timing->robustSlewLimit(), 0.12);
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+
+  const ClockLoad far_trunk{
+      .kind = LoadKind::kBuiltBuffer,
+      .access_geom = {.point = {310, 40}},
+      .pin_cap_pf = 0.01,
+      .slew_limit_ns = 0.5,
+      .polarity = Polarity::kNonInverted,
+      .sink_weight = 1U,
+      .receiver_cell = &timing->masters().front().driver.liberty,
+  };
+  const auto far_route = routing.measure({10, 40}, std::span(&far_trunk, 1U));
+  ASSERT_TRUE(far_route.has_value());
+  EXPECT_LE(far_route->timing_load_pf, timing->masters().front().safe_cap_pf);
+  EXPECT_LE(far_route->wirelength_um, timing->masters().front().safe_wirelength_um);
+  const double wire_slew_limit = icts::RobustTrunkWireSlewLimit(timing->robustSlewLimit());
+  const auto wire_slew = [](const icts::DriverTiming& driver, const icts::ChildTiming& child) -> double {
+    double max_wire_slew = 0.0;
+    for (std::size_t edge = 0U; edge < child.worst_slew_ns.size(); ++edge) {
+      max_wire_slew = std::max(max_wire_slew, child.worst_slew_ns[edge] - std::max(driver.slew_ns[edge], driver.worst_slew_ns[edge]));
+    }
+    return max_wire_slew;
+  };
+  const auto far_driver = StageTimingModel::evaluateDriver(timing->masters().front().driver.liberty, timing->referenceSlew(), far_route->timing_load_pf,
+                                                           icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(far_driver.has_value());
+  EXPECT_LE(std::ranges::max(far_driver->worst_slew_ns), timing->robustSlewLimit());
+  const auto far_child = StageTimingModel::evaluateChild(*far_driver, far_route->elmore_ns.front(), far_trunk.receiver_cell);
+  EXPECT_GT(wire_slew(*far_driver, far_child), wire_slew_limit);
+  EXPECT_LE(std::ranges::max(far_child.worst_slew_ns), far_trunk.slew_limit_ns);
+
+  EXPECT_FALSE(placement.selectRobustAt(std::span(&far_trunk, 1U), Polarity::kNonInverted, {10, 40}));
+
+  auto mid_trunk = far_trunk;
+  mid_trunk.access_geom.point = {140, 40};
+  const auto mid_route = routing.measure({10, 40}, std::span(&mid_trunk, 1U));
+  ASSERT_TRUE(mid_route.has_value());
+  const auto mid_driver = StageTimingModel::evaluateDriver(timing->masters().front().driver.liberty, timing->referenceSlew(), mid_route->timing_load_pf,
+                                                           icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(mid_driver.has_value());
+  const auto mid_child = StageTimingModel::evaluateChild(*mid_driver, mid_route->elmore_ns.front(), mid_trunk.receiver_cell);
+  EXPECT_GT(std::ranges::max(mid_child.worst_slew_ns), timing->robustSlewLimit());
+  EXPECT_LE(wire_slew(*mid_driver, mid_child), wire_slew_limit);
+  EXPECT_TRUE(placement.selectRobustAt(std::span(&mid_trunk, 1U), Polarity::kNonInverted, {10, 40}).has_value());
+
+  auto far_leaf = far_trunk;
+  far_leaf.kind = LoadKind::kSinkFF;
+  far_leaf.receiver_cell = nullptr;
+  EXPECT_TRUE(placement.selectRobustAt(std::span(&far_leaf, 1U), Polarity::kNonInverted, {10, 40}).has_value());
+
+  auto near_trunk = far_trunk;
+  near_trunk.access_geom.point = {110, 40};
+  const auto near_choice = placement.selectRobustAt(std::span(&near_trunk, 1U), Polarity::kNonInverted, {10, 40});
+  ASSERT_TRUE(near_choice.has_value());
+  const auto near_driver = StageTimingModel::evaluateDriver(near_choice->master->driver.liberty, timing->referenceSlew(), near_choice->route.timing_load_pf,
+                                                            icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(near_driver.has_value());
+  const auto near_child = StageTimingModel::evaluateChild(*near_driver, near_choice->route.elmore_ns.front(), near_trunk.receiver_cell);
+  EXPECT_LE(wire_slew(*near_driver, near_child), wire_slew_limit);
+}
+
+TEST(UnifiedCluster, AdvanceIsolatedLoadBridgesUnplaceableSpanBeyondRobustTrunkReach)
+{
+  using icts::clustering::AdvanceIsolatedLoad;
+  using icts::clustering::SingleLoadFallback;
+
+  ClusterFixture fixture({10, 40}, 4U, 500, 10);
+  auto& input = fixture.input;
+  input.route_rc.resistance_per_um_ohm = 200.0;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  ASSERT_DOUBLE_EQ(timing->robustSlewLimit(), 0.12);
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+
+  const ClockLoad far_trunk{
+      .kind = LoadKind::kBuiltBuffer,
+      .access_geom = {.point = {310, 40}},
+      .pin_cap_pf = 0.01,
+      .slew_limit_ns = 0.5,
+      .polarity = Polarity::kNonInverted,
+      .sink_weight = 1U,
+      .receiver_cell = &timing->masters().front().driver.liberty,
+  };
+
+  {
+    const DriverPlacement open_placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+    const auto open_advance = AdvanceIsolatedLoad(input, routing, open_placement, *timing, far_trunk, input.source.point);
+    ASSERT_TRUE(open_advance.has_value());
+    const auto open_driver = StageTimingModel::evaluateDriver(open_advance->master->driver.liberty, timing->referenceSlew(), open_advance->route.timing_load_pf,
+                                                              icts::FastStaAnalysisKind::kLate);
+    ASSERT_TRUE(open_driver.has_value());
+    const auto open_child = StageTimingModel::evaluateChild(*open_driver, open_advance->route.elmore_ns.front(), far_trunk.receiver_cell);
+    EXPECT_LE(std::ranges::max(open_child.worst_slew_ns), timing->robustSlewLimit());
+  }
+
+  input.placement.blockages.push_back({.bounds = {20, 0, 310, 500}});
+  const DriverPlacement blocked_placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  EXPECT_FALSE(blocked_placement.selectRepeaterAt(far_trunk, input.source.point, std::numeric_limits<double>::infinity(), SingleLoadFallback::kDisallow));
+
+  const auto fallback_choice
+      = blocked_placement.selectRepeaterAt(far_trunk, input.source.point, std::numeric_limits<double>::infinity(), SingleLoadFallback::kAllowTrunkWireSlew);
+  ASSERT_TRUE(fallback_choice.has_value());
+  EXPECT_LE(fallback_choice->route.timing_load_pf, fallback_choice->master->safe_cap_pf);
+  const auto fallback_driver = StageTimingModel::evaluateDriver(fallback_choice->master->driver.liberty, timing->referenceSlew(),
+                                                                fallback_choice->route.timing_load_pf, icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(fallback_driver.has_value());
+  EXPECT_LE(std::ranges::max(fallback_driver->worst_slew_ns), timing->robustSlewLimit());
+
+  const auto bridged = AdvanceIsolatedLoad(input, routing, blocked_placement, *timing, far_trunk, input.source.point);
+  ASSERT_TRUE(bridged.has_value());
+  EXPECT_LE(bridged->output.get_x(), 20);
+  const auto bridged_driver = StageTimingModel::evaluateDriver(bridged->master->driver.liberty, timing->referenceSlew(), bridged->route.timing_load_pf,
+                                                               icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(bridged_driver.has_value());
+  EXPECT_LE(std::ranges::max(bridged_driver->worst_slew_ns), timing->robustSlewLimit());
+  const double wire_slew_limit = icts::RobustTrunkWireSlewLimit(timing->robustSlewLimit());
+  const auto bridged_child = StageTimingModel::evaluateChild(*bridged_driver, bridged->route.elmore_ns.front(), far_trunk.receiver_cell);
+  double bridged_wire_slew = 0.0;
+  for (std::size_t edge = 0U; edge < bridged_child.worst_slew_ns.size(); ++edge) {
+    bridged_wire_slew
+        = std::max(bridged_wire_slew, bridged_child.worst_slew_ns[edge] - std::max(bridged_driver->slew_ns[edge], bridged_driver->worst_slew_ns[edge]));
+  }
+  EXPECT_GT(bridged_wire_slew, wire_slew_limit);
+  EXPECT_LE(std::ranges::max(bridged_child.worst_slew_ns), far_trunk.slew_limit_ns);
+}
+
 }  // namespace

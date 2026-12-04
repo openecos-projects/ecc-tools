@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "ClockTreeModel.hh"
+#include "synthesis/model/StageTimingModel.hh"
 
 namespace icts::optimization {
 namespace {
@@ -466,17 +467,35 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> bool
         }
       }
       const auto electrical = signal.electricalSlew();
+      const bool trunk_child = _nodes[child].generated && _nodes[child].driver();
+      const double child_slew_epsilon = ctx.objective == Objective::kPadding && !changed_load ? kTimingEpsilonNs : kElectricalEpsilon;
       for (std::size_t edge = 0; edge < electrical.values.size(); ++edge) {
         const bool falling = (edge & 1U) != 0U;
         const double old_input_slew_limit = old_child.inputLimitNs(falling);
         const double input_slew_limit = _nodes[child].inputLimitNs(falling);
         const double slew = electrical.values[edge];
         const double old_slew = old_electrical.values[edge];
-        if (present(electrical.valid, edge)
-            && (!downsize_slew_ok(edge, old_slew, slew)
-                || !within(old_slew > old_input_slew_limit ? old_slew : std::min(input_slew_limit, old_slew), slew, input_slew_limit, ctx.objective)
-                || (!use_design_limits && protects_slew_target && child < trial.original_size
-                    && slew > std::max(_environment->slew_target_ns, old_slew) + kElectricalEpsilon))) {
+        if (!present(electrical.valid, edge)) {
+          continue;
+        }
+        if (edge >= 2U && trunk_child) {
+          const double wire_slew_limit = RobustTrunkWireSlewLimit(_environment->robust_slew_limit_ns);
+          const double driver_slew = present(node.output_slew.valid, edge) ? node.output_slew.values[edge] : 0.0;
+          const double wire_slew = std::max(0.0, slew - driver_slew);
+          const double old_driver_slew = reference != nullptr && present(old.output_slew.valid, edge) ? old.output_slew.values[edge] : 0.0;
+          const double old_wire_slew = reference != nullptr ? std::max(0.0, old_slew - old_driver_slew) : 0.0;
+          if (child >= trial.original_size && wire_slew > wire_slew_limit + kElectricalEpsilon) {
+            ctx.insertion_exceeds_robust_slew = true;
+          }
+          if (!use_design_limits && !ctx.repair && (changed_load || reference == nullptr) && child < trial.original_size
+              && wire_slew > std::max(wire_slew_limit, old_wire_slew) + child_slew_epsilon) {
+            return false;
+          }
+        }
+        if (!downsize_slew_ok(edge, old_slew, slew)
+            || !within(old_slew > old_input_slew_limit ? old_slew : std::min(input_slew_limit, old_slew), slew, input_slew_limit, ctx.objective)
+            || (!use_design_limits && protects_slew_target && child < trial.original_size
+                && slew > std::max(_environment->slew_target_ns, old_slew) + kElectricalEpsilon)) {
           return false;
         }
       }

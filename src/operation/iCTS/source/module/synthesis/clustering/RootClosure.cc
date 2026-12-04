@@ -581,7 +581,7 @@ auto bufferLeg(const ClusterSynthInput& input, const RouteEstimator& routing, co
   };
 
   const auto before = nodes.size();
-  const auto evaluate_path = [&](std::span<const Point<int>> leg_path, bool fast_return_clean) -> std::optional<LegAttempt> {
+  const auto evaluate_path = [&](std::span<const Point<int>> leg_path, bool fast_return_clean, SingleLoadFallback fallback) -> std::optional<LegAttempt> {
     if (leg_path.empty()) {
       return std::nullopt;
     }
@@ -613,7 +613,7 @@ auto bufferLeg(const ClusterSynthInput& input, const RouteEstimator& routing, co
         const auto point = pathPoint(leg_path, distances, first + static_cast<double>(section - 1U) * step);
         all_in_region = all_in_region && targetInPlacementRegion(placement_region, point);
         const double input_cap_limit = section == 1U ? source_cap_share : std::numeric_limits<double>::infinity();
-        auto driver = placement.selectRepeaterAt(nodes[child].load, point, input_cap_limit, SingleLoadFallback::kDisallow);
+        auto driver = placement.selectRepeaterAt(nodes[child].load, point, input_cap_limit, fallback);
         if (!driver) {
           break;
         }
@@ -645,32 +645,42 @@ auto bufferLeg(const ClusterSynthInput& input, const RouteEstimator& routing, co
     return std::nullopt;
   };
 
-  std::optional<LegAttempt> best;
-  const auto default_path = routing.path(input.source.point, nodes[root].load);
-  if (auto attempt = evaluate_path(default_path, true)) {
-    if (attempt->all_clean && attempt->suffix.empty()) {
-      return attempt->root_child;
-    }
-    best = std::move(attempt);
-  }
-  if (!best || !best->all_clean) {
-    const auto diag_path = routing.repeaterPath(input.source.point, nodes[root].load);
-    if (!diag_path.empty() && diag_path != default_path) {
-      if (auto attempt = evaluate_path(diag_path, false); attempt && (!best || better_leg(*attempt, *best))) {
-        best = std::move(attempt);
+  const auto search_paths = [&](SingleLoadFallback fallback) -> std::optional<LegAttempt> {
+    std::optional<LegAttempt> best;
+    const auto default_path = routing.path(input.source.point, nodes[root].load);
+    if (auto attempt = evaluate_path(default_path, true, fallback)) {
+      if (attempt->all_clean && attempt->suffix.empty()) {
+        return attempt;
       }
+      best = std::move(attempt);
     }
     if (!best || !best->all_clean) {
-      const auto alt_path = routing.alternatePath(input.source.point, nodes[root].load);
-      if (!alt_path.empty() && alt_path != default_path && alt_path != diag_path) {
-        if (auto attempt = evaluate_path(alt_path, false); attempt && (!best || better_leg(*attempt, *best))) {
+      const auto diag_path = routing.repeaterPath(input.source.point, nodes[root].load);
+      if (!diag_path.empty() && diag_path != default_path) {
+        if (auto attempt = evaluate_path(diag_path, false, fallback); attempt && (!best || better_leg(*attempt, *best))) {
           best = std::move(attempt);
         }
       }
+      if (!best || !best->all_clean) {
+        const auto alt_path = routing.alternatePath(input.source.point, nodes[root].load);
+        if (!alt_path.empty() && alt_path != default_path && alt_path != diag_path) {
+          if (auto attempt = evaluate_path(alt_path, false, fallback); attempt && (!best || better_leg(*attempt, *best))) {
+            best = std::move(attempt);
+          }
+        }
+      }
     }
+    return best;
+  };
+  auto best = search_paths(SingleLoadFallback::kDisallow);
+  if (!best && nodes[root].load.kind == LoadKind::kBuiltBuffer) {
+    best = search_paths(SingleLoadFallback::kAllowTrunkWireSlew);
   }
   if (!best) {
     return std::nullopt;
+  }
+  if (best->all_clean && best->suffix.empty()) {
+    return best->root_child;
   }
   for (auto& node : best->suffix) {
     nodes.push_back(std::move(node));
@@ -1330,6 +1340,7 @@ struct RepeaterCandidate
   bool in_region = false;
   bool net_positive = false;
   double net_progress_um = -std::numeric_limits<double>::infinity();
+  double detour_um = std::numeric_limits<double>::infinity();
   double excess_snap_um = std::numeric_limits<double>::infinity();
   double progress_um = -std::numeric_limits<double>::infinity();
   double delay_ns = std::numeric_limits<double>::infinity();
@@ -1342,11 +1353,11 @@ auto betterRepeater(const RepeaterCandidate& a, const RepeaterCandidate& b) -> b
 }
 
 auto evaluateRepeaterPoint(const RouteEstimator& routing, const DriverPlacement& placement, const ClockLoad& load, const Point<int>& toward,
-                           const Point<int>& target, const std::optional<Rect<int>>& placement_region, double baseline_um, double min_progress_um)
-    -> std::optional<RepeaterCandidate>
+                           const Point<int>& target, const std::optional<Rect<int>>& placement_region, double baseline_um, double min_progress_um,
+                           SingleLoadFallback fallback = SingleLoadFallback::kDisallow) -> std::optional<RepeaterCandidate>
 {
   const auto dbu = routing.rc().dbu_per_um;
-  auto driver = placement.selectRepeaterAt(load, target, std::numeric_limits<double>::infinity(), SingleLoadFallback::kDisallow);
+  auto driver = placement.selectRepeaterAt(load, target, std::numeric_limits<double>::infinity(), fallback);
   if (!driver || ManhattanDbu(driver->output, load.access_geom.point) < min_progress_um * dbu) {
     return std::nullopt;
   }
@@ -1364,7 +1375,7 @@ auto evaluateRepeaterPoint(const RouteEstimator& routing, const DriverPlacement&
   const double net_progress_um = progress_um - detour_um;
   const bool net_positive = net_progress_um > 0.0;
   const double delay_ns = driver->load.arrival_max_ns;
-  return RepeaterCandidate{std::move(*driver), clean, in_region, net_positive, net_progress_um, excess_snap_um, progress_um, delay_ns};
+  return RepeaterCandidate{std::move(*driver), clean, in_region, net_positive, net_progress_um, detour_um, excess_snap_um, progress_um, delay_ns};
 }
 
 }  // namespace
@@ -1442,7 +1453,82 @@ auto AdvanceIsolatedLoad(const ClusterSynthInput& input, const RouteEstimator& r
       return std::move(best->driver);
     }
   }
-  return best ? std::optional<DriverChoice>{std::move(best->driver)} : std::nullopt;
+  if (best) {
+    return std::move(best->driver);
+  }
+  if (load.kind != LoadKind::kBuiltBuffer) {
+    return std::nullopt;
+  }
+
+  double max_span_um = 0.0;
+  for (const auto& master : timing.masters()) {
+    if (master.driver.liberty.timing_arc.positive_unate) {
+      max_span_um = std::max(max_span_um, master.safe_wirelength_um);
+    }
+  }
+  max_span_um = std::min(length, max_span_um);
+  const double start_um = std::min(length, hop);
+  const auto better_bridge = [](const RepeaterCandidate& a, const RepeaterCandidate& b) -> bool {
+    return std::tuple{a.in_region && a.net_positive, a.net_positive, -a.detour_um, -a.driver.route.wirelength_um, a.progress_um, -a.delay_ns}
+           > std::tuple{b.in_region && b.net_positive, b.net_positive, -b.detour_um, -b.driver.route.wirelength_um, b.progress_um, -b.delay_ns};
+  };
+  std::optional<RepeaterCandidate> bridge;
+  const auto consider_bridge = [&](std::optional<RepeaterCandidate>&& candidate) -> void {
+    if (candidate && (!bridge || better_bridge(*candidate, *bridge))) {
+      bridge = std::move(candidate);
+    }
+  };
+  std::optional<double> previous_step_dbu;
+  const double max_step_dbu = distances.back();
+  for (std::size_t probe = 0U; probe <= 8U; ++probe) {
+    const double step_um = max_span_um > start_um ? std::lerp(start_um, max_span_um, static_cast<double>(probe) / 8.0) : start_um;
+    const double raw_step_dbu = std::floor(step_um / min_progress_um) * input.minimum_route_pitch_dbu;
+    const double step_dbu
+        = max_step_dbu <= input.minimum_route_pitch_dbu ? max_step_dbu : std::clamp(raw_step_dbu, input.minimum_route_pitch_dbu, max_step_dbu);
+    if (!previous_step_dbu || step_dbu != *previous_step_dbu) {
+      previous_step_dbu = step_dbu;
+      const auto default_pt = pathPoint(path, distances, std::max(0.0, distances.back() - step_dbu));
+      consider_bridge(evaluateRepeaterPoint(routing, placement, load, toward, default_pt, placement_region, baseline_um, min_progress_um,
+                                            SingleLoadFallback::kAllowTrunkWireSlew));
+
+      if (!diag_path) {
+        diag_path = routing.repeaterPath(toward, load);
+        if (!diag_path->empty()) {
+          diag_distances = pathDistances(*diag_path);
+        }
+      }
+      std::optional<Point<int>> diag_pt;
+      if (!diag_path->empty()) {
+        diag_pt = pathPoint(*diag_path, diag_distances, std::max(0.0, diag_distances.back() - step_dbu));
+        if (*diag_pt != default_pt) {
+          consider_bridge(evaluateRepeaterPoint(routing, placement, load, toward, *diag_pt, placement_region, baseline_um, min_progress_um,
+                                                SingleLoadFallback::kAllowTrunkWireSlew));
+        }
+      }
+
+      if (!alt_path) {
+        alt_path = routing.alternatePath(toward, load);
+        if (!alt_path->empty()) {
+          alt_distances = pathDistances(*alt_path);
+        }
+      }
+      if (!alt_path->empty()) {
+        const auto alt_pt = pathPoint(*alt_path, alt_distances, std::max(0.0, alt_distances.back() - step_dbu));
+        if (alt_pt != default_pt && (!diag_pt || alt_pt != *diag_pt)) {
+          consider_bridge(evaluateRepeaterPoint(routing, placement, load, toward, alt_pt, placement_region, baseline_um, min_progress_um,
+                                                SingleLoadFallback::kAllowTrunkWireSlew));
+        }
+      }
+
+      if (bridge && bridge->in_region && bridge->net_positive) {
+        return std::move(bridge->driver);
+      }
+    }
+    if (max_span_um <= start_um) {
+      break;
+    }
+  }
+  return bridge ? std::optional<DriverChoice>{std::move(bridge->driver)} : std::nullopt;
 }
 
 auto AppendCluster(std::vector<ClusterNode>& nodes, PlacedCluster& cluster, std::span<const std::size_t> local_to_global) -> std::size_t
