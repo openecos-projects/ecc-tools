@@ -176,6 +176,9 @@ void LVSInterface::wrapDatabase()
   if (netlist_idb_design == nullptr || def_idb_design == nullptr) {
     LVSLOG.error(Loc::current(), "Direct iLVS requires both netlist and DEF IDB design views.");
   }
+  if (netlist_idb_design == def_idb_design) {
+    LVSLOG.error(Loc::current(), "Direct iLVS requires independent netlist and DEF IDB views; one shared view makes the comparison vacuous.");
+  }
 
   Monitor netlist_monitor;
   NetlistData netlist_data = wrapNetlistData(netlist_idb_design);
@@ -195,9 +198,6 @@ void LVSInterface::wrapDatabase()
   database.set_netlist_data(std::move(netlist_data));
   database.set_def_data(std::move(def_data));
   LVSLOG.info(Loc::current(), "Installed iLVS IDB views", transfer_monitor.getStatsInfo());
-  if (netlist_idb_design == def_idb_design) {
-    LVSLOG.info(Loc::current(), "Using the temporary shared DEF IDB design for both netlist and DEF views.");
-  }
   LVSLOG.info(Loc::current(), "Wrapped direct iLVS IDB views: netlist_nets=", database.get_netlist_data().get_net_map().size(),
               " def_nets=", database.get_def_data().get_net_map().size(),
               " def_routing_nets=", database.get_def_data().get_physical_graph().get_net_routing_graph_list().size(), ".",

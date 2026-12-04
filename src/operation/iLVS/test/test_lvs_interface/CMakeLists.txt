@@ -6,6 +6,7 @@ target_link_libraries(test_lvs_interface
     PRIVATE
     ilvs_interface
     ilvs_data_manager
+    ilvs_entity_checker
     ilvs_toolkit
     idm
 )
