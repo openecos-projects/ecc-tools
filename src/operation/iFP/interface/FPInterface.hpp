@@ -121,6 +121,7 @@ class FPInterface
   idb::IdbOrient unwrapPlacementOrientation(PlacementOrientation orient);
   void outputTrackList();
   void outputPGNetList();
+  void outputPGIOPinList();
   void resetPGViaAdjustment();
   idb::IdbConnectDirection unwrapIOPinDirection(IOPinDirection io_pin_direction);
   void outputIOPinList();

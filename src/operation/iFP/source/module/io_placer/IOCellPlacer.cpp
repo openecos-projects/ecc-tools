@@ -247,6 +247,16 @@ bool IOCellPlacer::isPowerMaster(const IOCellDefinition& definition, const std::
   return false;
 }
 
+bool IOCellPlacer::isRingMaster(const IOCellDefinition& definition, const std::string& master)
+{
+  for (const IOCellRingMember& member : definition.ring_members) {
+    if (member.master_name == master) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IOCellPlacer::isSignalMaster(const IOCellDefinition& definition, const std::string& master)
 {
   if (std::find(definition.signal_master_names.begin(), definition.signal_master_names.end(), master) != definition.signal_master_names.end()) {
@@ -255,7 +265,7 @@ bool IOCellPlacer::isSignalMaster(const IOCellDefinition& definition, const std:
   // Any other netlist PAD (for example PLL supply pads whose masters are not
   // generated supply cells) must still be placed; otherwise it is left
   // unplaced in the output.  Generated ring cells are excluded by role.
-  if (isPowerMaster(definition, master) || master == definition.corner_master_name) {
+  if (isPowerMaster(definition, master) || isRingMaster(definition, master) || master == definition.corner_master_name) {
     return false;
   }
   for (const IOCellFillerMaster& filler : definition.filler_masters) {
@@ -435,6 +445,17 @@ bool IOCellPlacer::loadDefinition(IOCellDefinition& definition)
     }
   }
 
+  for (const nlohmann::json& ring_json : root.value("ring_cells", nlohmann::json::array())) {
+    IOCellRingMember ring;
+    ring.master_name = ring_json.value("master", "");
+    ring.count = ring_json.value("count", 1);
+    if (ring.master_name.empty() || ring.count <= 0) {
+      FPLOG.error(Loc::current(), "Invalid ring cell in IO Cell definition file.");
+      return false;
+    }
+    definition.ring_members.push_back(ring);
+  }
+
   for (const nlohmann::json& filler_json : root.value("filler_masters", nlohmann::json::array())) {
     IOCellFillerMaster filler;
     filler.master_name = filler_json.value("master", "");
@@ -527,6 +548,30 @@ bool IOCellPlacer::validateDefinition(const IOCellDefinition& definition)
     if (filler.width_micron > 0.0 && micronToDbu(filler.width_micron) != width) {
       FPLOG.error(Loc::current(), "IO Cell filler '", filler.master_name, "' width_micron=", filler.width_micron, " um (",
                   micronToDbu(filler.width_micron), " DBU) does not match LEF width ", width, " DBU.");
+      return false;
+    }
+  }
+  std::set<std::string> ring_masters;
+  for (const IOCellRingMember& ring : definition.ring_members) {
+    auto ring_iter = database.get_cell_master_map().find(ring.master_name);
+    if (ring_iter == database.get_cell_master_map().end()) {
+      FPLOG.error(Loc::current(), "IO Cell ring master '", ring.master_name, "' is not present in LEF/database.");
+      return false;
+    }
+    if (ring_iter->second.get_width() <= 0) {
+      FPLOG.error(Loc::current(), "IO Cell ring master '", ring.master_name, "' has invalid width ", ring_iter->second.get_width(), ".");
+      return false;
+    }
+    if (!ring_masters.insert(ring.master_name).second) {
+      FPLOG.error(Loc::current(), "Duplicate IO Cell ring master '", ring.master_name, "' in definition file.");
+      return false;
+    }
+    const bool filler_conflict = std::any_of(definition.filler_masters.begin(), definition.filler_masters.end(),
+                                             [&](const IOCellFillerMaster& filler) { return filler.master_name == ring.master_name; });
+    const bool signal_conflict = std::find(definition.signal_master_names.begin(), definition.signal_master_names.end(), ring.master_name)
+                                 != definition.signal_master_names.end();
+    if (ring.master_name == definition.corner_master_name || isPowerMaster(definition, ring.master_name) || filler_conflict || signal_conflict) {
+      FPLOG.error(Loc::current(), "IO Cell ring master '", ring.master_name, "' conflicts with another IO role.");
       return false;
     }
   }
@@ -830,6 +875,7 @@ void IOCellPlacer::resetExistingPlacement(const IOCellDefinition& definition)
 {
   Database& database = FPDM.getDatabase();
   _power_instance_indices.clear();
+  _ring_instance_indices.clear();
   _used_instance_names.clear();
   _next_power_temp_id = 0;
   database.get_instance_list().reserve(database.get_instance_list().size() + 1024);
@@ -842,17 +888,21 @@ void IOCellPlacer::resetExistingPlacement(const IOCellDefinition& definition)
     // untouched.
     const bool generated_ring_cell = instance.get_name().rfind("IO_CORNER_", 0) == 0
                                      || instance.get_name().rfind("IO_FILL_", 0) == 0
-                                     || instance.get_name().rfind("IO_POWER_", 0) == 0;
+                                     || instance.get_name().rfind("IO_POWER_", 0) == 0
+                                     || instance.get_name().rfind("IO_RING_", 0) == 0;
     if (generated_ring_cell) {
       instance.set_delete_instance(true);
     }
-    if (isSignalMaster(definition, instance.get_master_name()) || isPowerMaster(definition, instance.get_master_name())) {
+    if (isSignalMaster(definition, instance.get_master_name()) || isPowerMaster(definition, instance.get_master_name())
+        || isRingMaster(definition, instance.get_master_name())) {
       instance.set_coord(-1, -1);
       instance.set_placed(false);
       instance.set_fixed(false);
       instance.set_placement_updated(false);
       if (isPowerMaster(definition, instance.get_master_name())) {
         _power_instance_indices.push_back(index);
+      } else if (isRingMaster(definition, instance.get_master_name()) && !generated_ring_cell) {
+        _ring_instance_indices.push_back(index);
       }
     }
   }
@@ -861,12 +911,14 @@ void IOCellPlacer::resetExistingPlacement(const IOCellDefinition& definition)
 bool IOCellPlacer::placeAuto(const IOCellDefinition& definition)
 {
   auto signal_indices = buildSignalSideIndices(definition);
+  auto ring_masters = buildRingSideMasters(definition, signal_indices);
   if (!placeCorners(definition)) {
     return false;
   }
+  std::map<std::string, int32_t> ring_name_counters;
   const IOEdgeType edges[] = {IOEdgeType::kBottom, IOEdgeType::kRight, IOEdgeType::kTop, IOEdgeType::kLeft};
   for (int32_t side = 0; side < 4; ++side) {
-    if (!placeSide(edges[side], definition, signal_indices[side])) {
+    if (!placeSide(edges[side], definition, signal_indices[side], ring_masters[side], ring_name_counters)) {
       return false;
     }
   }
@@ -1147,17 +1199,110 @@ bool IOCellPlacer::bindIOPins(const IOCellDefinition& definition)
   return true;
 }
 
+std::optional<IOPort> IOCellPlacer::buildEmbeddedPadPort(const Instance& instance,
+                                                         const std::vector<InstancePinShape>& local_shapes,
+                                                         const std::string& pin_name,
+                                                         bool prefer_non_core_port)
+{
+  const Database& database = FPDM.getDatabase();
+  const InstancePinShape* access = nullptr;
+  const RoutingLayer* access_layer = nullptr;
+  int access_order = -1;
+  bool access_non_core = false;
+  int64_t access_area = -1;
+  for (const InstancePinShape& shape : local_shapes) {
+    if (shape.get_pin_name() != pin_name) {
+      continue;
+    }
+    const RoutingLayer* layer = nullptr;
+    auto layer_iter = database.get_routing_layer_name_to_idx_map().find(shape.get_layer_name());
+    if (layer_iter != database.get_routing_layer_name_to_idx_map().end()) {
+      layer = &database.get_routing_layer_list()[layer_iter->second];
+    }
+    if (layer == nullptr) {
+      continue;
+    }
+    const idb::IdbRect local_rect(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
+    if (!buildEmbeddedPort(local_rect, *layer, 1).has_value()) {
+      continue;
+    }
+    const bool non_core = prefer_non_core_port && !shape.is_core_port();
+    const int64_t area = (static_cast<int64_t>(shape.get_ur_x()) - shape.get_ll_x())
+                         * (static_cast<int64_t>(shape.get_ur_y()) - shape.get_ll_y());
+    if (access == nullptr
+        || std::make_tuple(layer->get_order(), non_core, area) > std::make_tuple(access_order, access_non_core, access_area)) {
+      access = &shape;
+      access_layer = layer;
+      access_order = layer->get_order();
+      access_non_core = non_core;
+      access_area = area;
+    }
+  }
+  if (access == nullptr || access_layer == nullptr) {
+    return std::nullopt;
+  }
+
+  idb::IdbOrient orient = idb::IdbOrient::kNone;
+  switch (instance.get_orient()) {
+    case PlacementOrientation::kN:
+      orient = idb::IdbOrient::kN_R0;
+      break;
+    case PlacementOrientation::kE:
+      orient = idb::IdbOrient::kE_R270;
+      break;
+    case PlacementOrientation::kS:
+      orient = idb::IdbOrient::kS_R180;
+      break;
+    case PlacementOrientation::kW:
+      orient = idb::IdbOrient::kW_R90;
+      break;
+    case PlacementOrientation::kFN:
+      orient = idb::IdbOrient::kFN_MY;
+      break;
+    case PlacementOrientation::kFS:
+      orient = idb::IdbOrient::kFS_MX;
+      break;
+    case PlacementOrientation::kFE:
+      orient = idb::IdbOrient::kFE_MY90;
+      break;
+    case PlacementOrientation::kFW:
+      orient = idb::IdbOrient::kFW_MX90;
+      break;
+    default:
+      return std::nullopt;
+  }
+
+  // IDB already normalizes LEF ORIGIN when loading the master. Its rectangles
+  // are bbox-local here, including for previously placed PAD instances.
+  idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
+  idb::IdbRect rect(access->get_ll_x() + instance.get_x(), access->get_ll_y() + instance.get_y(),
+                    access->get_ur_x() + instance.get_x(), access->get_ur_y() + instance.get_y());
+  idb::IdbOrientTransform transform(orient, &origin, instance.get_width(), instance.get_height());
+  transform.transformRect(&rect);
+  const std::optional<EmbeddedPort> embedded = buildEmbeddedPort(rect, *access_layer, database.get_manufacture_grid());
+  if (!embedded.has_value()) {
+    return std::nullopt;
+  }
+
+  IOPort port;
+  port.set_layer_name(access->get_layer_name());
+  port.set_coord(embedded->x, embedded->y);
+  port.set_placed(true);
+  port.set_rect(embedded->rect.get_low_x(), embedded->rect.get_low_y(),
+                embedded->rect.get_high_x(), embedded->rect.get_high_y());
+  return port;
+}
+
 bool IOCellPlacer::updateIOPinPorts()
 {
   Database& database = FPDM.getDatabase();
   const std::set<std::string> unbound_io_pins = powerGroundIOPinNames();
   for (IOPin& io_pin : database.get_io_pin_list()) {
-    // Power/ground is a special-net terminal; do not build top-level PINS.
+    // Power/ground physical pins are exported separately from placed IO power pads
+    // after SPECIALNETS exist in FPInterface::outputPGIOPinList().
     if (unbound_io_pins.contains(io_pin.get_name())) {
       continue;
     }
-    std::vector<IOPort> absolute_ports;
-    std::vector<IOPort> relative_ports;
     const auto& bindings = _port_bindings.at(io_pin.get_name());
     for (const PortBinding& binding : bindings) {
       const Instance& instance = database.get_instance_list().at(database.get_instance_name_to_idx_map().at(binding.instance_name));
@@ -1165,107 +1310,19 @@ bool IOCellPlacer::updateIOPinPorts()
         FPLOG.error(Loc::current(), "IO pin '", io_pin.get_name(), "' refers to unplaced PAD '", binding.instance_name, "'.");
         return false;
       }
-      // Embed one compact, DRC-legal access rectangle inside the highest-layer
-      // PAD shape instead of duplicating the full pad metal slab at top level.
-      const InstancePinShape* access = nullptr;
-      const RoutingLayer* access_layer = nullptr;
-      int access_order = -1;
-      int64_t access_area = -1;
-      for (const InstancePinShape& shape : instance.get_pin_shape_list()) {
-        if (shape.get_pin_name() != binding.pin_name) {
-          continue;
-        }
-        const RoutingLayer* layer = nullptr;
-        auto layer_iter = database.get_routing_layer_name_to_idx_map().find(shape.get_layer_name());
-        if (layer_iter != database.get_routing_layer_name_to_idx_map().end()) {
-          layer = &database.get_routing_layer_list()[layer_iter->second];
-        }
-        if (layer == nullptr) {
-          continue;
-        }
-        const idb::IdbRect local_rect(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
-        if (!buildEmbeddedPort(local_rect, *layer, 1).has_value()) {
-          continue;
-        }
-        const int64_t area = (static_cast<int64_t>(shape.get_ur_x()) - shape.get_ll_x())
-                             * (static_cast<int64_t>(shape.get_ur_y()) - shape.get_ll_y());
-        if (layer->get_order() > access_order || (layer->get_order() == access_order && area > access_area)) {
-          access = &shape;
-          access_layer = layer;
-          access_order = layer->get_order();
-          access_area = area;
-        }
-      }
-      if (access == nullptr || access_layer == nullptr) {
-        FPLOG.error(Loc::current(), "No legal routing access rectangle for IO pin '", io_pin.get_name(), "' on PAD '", binding.instance_name, "/",
-                    binding.pin_name, "'.");
-        return false;
-      }
-      idb::IdbOrient orient = idb::IdbOrient::kNone;
-      switch (instance.get_orient()) {
-        case PlacementOrientation::kN:
-          orient = idb::IdbOrient::kN_R0;
-          break;
-        case PlacementOrientation::kE:
-          orient = idb::IdbOrient::kE_R270;
-          break;
-        case PlacementOrientation::kS:
-          orient = idb::IdbOrient::kS_R180;
-          break;
-        case PlacementOrientation::kW:
-          orient = idb::IdbOrient::kW_R90;
-          break;
-        case PlacementOrientation::kFN:
-          orient = idb::IdbOrient::kFN_MY;
-          break;
-        case PlacementOrientation::kFS:
-          orient = idb::IdbOrient::kFS_MX;
-          break;
-        case PlacementOrientation::kFE:
-          orient = idb::IdbOrient::kFE_MY90;
-          break;
-        case PlacementOrientation::kFW:
-          orient = idb::IdbOrient::kFW_MX90;
-          break;
-        default:
-          FPLOG.error(Loc::current(), "Invalid orientation for IO Cell '", binding.instance_name, "'.");
-          return false;
-      }
-      // IDB already normalizes LEF ORIGIN when loading the master. Its rectangles
-      // are bbox-local here, including for previously placed PAD instances.
-      idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
-      idb::IdbRect rect(access->get_ll_x() + instance.get_x(), access->get_ll_y() + instance.get_y(), access->get_ur_x() + instance.get_x(),
-                        access->get_ur_y() + instance.get_y());
-      idb::IdbOrientTransform transform(orient, &origin, instance.get_width(), instance.get_height());
-      transform.transformRect(&rect);
-      const std::optional<EmbeddedPort> embedded = buildEmbeddedPort(rect, *access_layer, database.get_manufacture_grid());
-      if (!embedded.has_value()) {
-        FPLOG.error(Loc::current(), "Failed to build legal embedded port for IO pin '", io_pin.get_name(), "' on PAD '", binding.instance_name,
-                    "/", binding.pin_name, "'.");
-        return false;
-      }
-      const int32_t x = embedded->x;
-      const int32_t y = embedded->y;
-      const idb::IdbRect& port_rect = embedded->rect;
-      IOPort port;
-      port.set_layer_name(access->get_layer_name());
-      port.set_coord(x, y);
-      port.set_placed(true);
-      port.set_rect(port_rect.get_low_x(), port_rect.get_low_y(), port_rect.get_high_x(), port_rect.get_high_y());
-      absolute_ports.push_back(port);
-      port.set_rect(port_rect.get_low_x() - x, port_rect.get_low_y() - y, port_rect.get_high_x() - x, port_rect.get_high_y() - y);
-      relative_ports.push_back(port);
     }
+    // Signal IO pins stay logical-only in io_cell mode; clear any pre-existing
+    // physical ports or placement status on re-runs.
     io_pin.set_instance_name(bindings.size() == 1 ? bindings.front().instance_name : "");
-    io_pin.set_port_list(absolute_ports);
-    io_pin.set_new_port_list(relative_ports);
-    io_pin.set_coord(absolute_ports.front().get_x(), absolute_ports.front().get_y());
-    io_pin.set_orient(PlacementOrientation::kN);
+    io_pin.set_port_list({});
+    io_pin.set_new_port_list({});
+    io_pin.set_coord(-1, -1);
+    io_pin.set_orient(PlacementOrientation::kNone);
     io_pin.set_direct_location(true);
-    io_pin.set_port_exist(true);
+    io_pin.set_port_exist(false);
     io_pin.set_port_exist_updated(true);
-    io_pin.set_placed(true);
-    io_pin.set_fixed(true);
+    io_pin.set_placed(false);
+    io_pin.set_fixed(false);
     io_pin.set_updated(true);
   }
   return true;
@@ -1330,11 +1387,12 @@ bool IOCellPlacer::placeCorners(const IOCellDefinition& definition)
   return true;
 }
 
-bool IOCellPlacer::placeSide(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices)
+bool IOCellPlacer::placeSide(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices,
+                             const std::vector<std::string>& ring_masters, std::map<std::string, int32_t>& ring_name_counters)
 {
   Database& database = FPDM.getDatabase();
   SideLayout layout;
-  if (!buildSideLayout(edge, definition, signal_indices, layout)) {
+  if (!buildSideLayout(edge, definition, signal_indices, ring_masters, layout)) {
     FPLOG.error(Loc::current(), layout.error);
     return false;
   }
@@ -1353,6 +1411,13 @@ bool IOCellPlacer::placeSide(IOEdgeType edge, const IOCellDefinition& definition
   for (size_t index = 0; index < signal_indices.size(); ++index) {
     Instance& signal = database.get_instance_list()[signal_indices[index]];
     if (!placeCell(signal, edge, layout.signal_offsets[index], edgeOrientation(edge))) {
+      return false;
+    }
+  }
+
+  for (size_t index = 0; index < layout.ring_masters.size(); ++index) {
+    Instance* ring_inst = findOrCreateRingInstance(layout.ring_masters[index], ring_name_counters);
+    if (ring_inst == nullptr || !placeCell(*ring_inst, edge, layout.ring_offsets[index], edgeOrientation(edge))) {
       return false;
     }
   }
@@ -1383,6 +1448,53 @@ std::array<std::vector<int32_t>, 4> IOCellPlacer::buildSignalSideIndices(const I
   return signal_indices;
 }
 
+std::array<std::vector<std::string>, 4> IOCellPlacer::buildRingSideMasters(
+    const IOCellDefinition& definition, const std::array<std::vector<int32_t>, 4>& signal_indices) const
+{
+  std::array<std::vector<std::string>, 4> ring_sides;
+  if (definition.ring_members.empty()) {
+    return ring_sides;
+  }
+  const Database& database = FPDM.getDatabase();
+  const IOEdgeType edges[] = {IOEdgeType::kBottom, IOEdgeType::kRight, IOEdgeType::kTop, IOEdgeType::kLeft};
+  const CellMaster& corner_master = database.get_cell_master_map().at(definition.corner_master_name);
+  const int32_t spacing = micronToDbu(_config.io_cell_power_spacing_micron);
+  int32_t package_span = 0;
+  for (const IOCellPowerMember& member : definition.power_members) {
+    package_span += database.get_cell_master_map().at(member.master_name).get_width();
+  }
+
+  std::array<int64_t, 4> free_spans{};
+  for (int32_t side = 0; side < 4; ++side) {
+    const IOEdgeType edge = edges[side];
+    const int32_t corner_span = (edge == IOEdgeType::kBottom || edge == IOEdgeType::kTop) ? corner_master.get_width()
+                                                                                          : corner_master.get_height();
+    const int64_t line_length = static_cast<int64_t>(sideLength(edge)) - 2 * static_cast<int64_t>(corner_span);
+    const std::vector<int32_t> spans = signalSpans(signal_indices[side], edge);
+    int64_t signal_length = 0;
+    for (int32_t span : spans) {
+      signal_length += span;
+    }
+    const int64_t group_count = groupCountForSpans(spans, spacing);
+    free_spans[side] = line_length - (signal_length + group_count * static_cast<int64_t>(package_span));
+  }
+
+  for (const IOCellRingMember& member : definition.ring_members) {
+    const int32_t cell_span = database.get_cell_master_map().at(member.master_name).get_width();
+    for (int32_t i = 0; i < member.count; ++i) {
+      int32_t best_side = 0;
+      for (int32_t side = 1; side < 4; ++side) {
+        if (free_spans[side] > free_spans[best_side]) {
+          best_side = side;
+        }
+      }
+      ring_sides[best_side].push_back(member.master_name);
+      free_spans[best_side] -= cell_span;
+    }
+  }
+  return ring_sides;
+}
+
 std::vector<int32_t> IOCellPlacer::signalSpans(const std::vector<int32_t>& signal_indices, IOEdgeType edge) const
 {
   const Database& database = FPDM.getDatabase();
@@ -1396,7 +1508,7 @@ std::vector<int32_t> IOCellPlacer::signalSpans(const std::vector<int32_t>& signa
 }
 
 bool IOCellPlacer::buildSideLayout(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices,
-                                   SideLayout& layout) const
+                                   const std::vector<std::string>& ring_masters, SideLayout& layout) const
 {
   layout = SideLayout();
   const Database& database = FPDM.getDatabase();
@@ -1434,8 +1546,13 @@ bool IOCellPlacer::buildSideLayout(IOEdgeType edge, const IOCellDefinition& defi
   for (int32_t span : spans) {
     signal_length += span;
   }
+  int32_t ring_length = 0;
+  for (const std::string& master_name : ring_masters) {
+    ring_length += database.get_cell_master_map().at(master_name).get_width();
+  }
   layout.group_count = groupCountForSpans(spans, layout.dbu_spacing);
-  const int64_t required = static_cast<int64_t>(signal_length) + static_cast<int64_t>(layout.group_count) * layout.package_span;
+  const int64_t required = static_cast<int64_t>(signal_length) + static_cast<int64_t>(layout.group_count) * layout.package_span
+                           + static_cast<int64_t>(ring_length);
   if (required > layout.line_length) {
     layout.error = "IO Cell signals and power packages do not fit on " + edgeName(edge) + " (" + std::to_string(required) + " > "
                    + std::to_string(layout.line_length) + " DBU).";
@@ -1461,6 +1578,12 @@ bool IOCellPlacer::buildSideLayout(IOEdgeType edge, const IOCellDefinition& defi
   }
   layout.anchors.push_back(cursor_coord);
   cursor_coord += layout.package_span;
+  layout.ring_masters = ring_masters;
+  layout.ring_offsets.reserve(ring_masters.size());
+  for (const std::string& master_name : ring_masters) {
+    layout.ring_offsets.push_back(cursor_coord);
+    cursor_coord += database.get_cell_master_map().at(master_name).get_width();
+  }
   if (cursor_coord > layout.line_end) {
     layout.error = "IO Cell layout does not fit " + edgeName(edge) + ".";
     return false;
@@ -1482,6 +1605,7 @@ IOCapacityReport IOCellPlacer::checkCapacity()
   const IOCellDefinition& definition = _definition;
 
   const auto signal_indices = buildSignalSideIndices(definition);
+  const auto ring_masters = buildRingSideMasters(definition, signal_indices);
   const IOEdgeType edges[] = {IOEdgeType::kBottom, IOEdgeType::kRight, IOEdgeType::kTop, IOEdgeType::kLeft};
   const Database& database = FPDM.getDatabase();
   const CellMaster& corner_master = database.get_cell_master_map().at(definition.corner_master_name);
@@ -1504,6 +1628,10 @@ IOCapacityReport IOCellPlacer::checkCapacity()
     for (int32_t span : spans) {
       signal_length += span;
     }
+    int32_t ring_length = 0;
+    for (const std::string& master_name : ring_masters[side_idx]) {
+      ring_length += database.get_cell_master_map().at(master_name).get_width();
+    }
     const int32_t group_count = groupCountForSpans(spans, spacing);
     const int32_t corner_span = (edge == IOEdgeType::kBottom || edge == IOEdgeType::kTop) ? corner_master.get_width()
                                                                                           : corner_master.get_height();
@@ -1514,7 +1642,7 @@ IOCapacityReport IOCellPlacer::checkCapacity()
     side.group_count = group_count;
     side.signal_length = signal_length;
     side.power_length = group_count * package_span;
-    side.required_line = signal_length + side.power_length;
+    side.required_line = signal_length + side.power_length + ring_length;
     side.free_length = std::max<int32_t>(0, line_length - side.required_line);
     if (line_length < side.required_line) {
       report.fits = false;
@@ -1598,6 +1726,24 @@ Instance* IOCellPlacer::findOrCreatePowerInstance(const IOCellPowerMember& membe
   return instance;
 }
 
+Instance* IOCellPlacer::findOrCreateRingInstance(const std::string& master_name, std::map<std::string, int32_t>& counters)
+{
+  Database& database = FPDM.getDatabase();
+  for (int32_t index : _ring_instance_indices) {
+    Instance& instance = database.get_instance_list()[index];
+    if (instance.get_master_name() == master_name && !instance.get_placed() && !instance.is_delete_instance()) {
+      return &instance;
+    }
+  }
+  int32_t& next_id = counters[master_name];
+  std::string name;
+  do {
+    name = "IO_RING_" + master_name + "_" + std::to_string(next_id++);
+  } while (_used_instance_names.contains(name)
+           && !database.get_instance_list()[database.get_instance_name_to_idx_map().at(name)].is_delete_instance());
+  return createPhysicalInstance(name, master_name);
+}
+
 Instance* IOCellPlacer::createPhysicalInstance(const std::string& name, const std::string& master_name)
 {
   Database& database = FPDM.getDatabase();
@@ -1606,7 +1752,8 @@ Instance* IOCellPlacer::createPhysicalInstance(const std::string& name, const st
     Instance& instance = database.get_instance_list()[existing->second];
     // Filler/corner cells are identified by name; the filler solver may pick a
     // different master for the same index when the die or definition changes.
-    const bool generated = name.rfind("IO_FILL_", 0) == 0 || name.rfind("IO_CORNER_", 0) == 0 || name.rfind("IO_POWER_", 0) == 0;
+    const bool generated = name.rfind("IO_FILL_", 0) == 0 || name.rfind("IO_CORNER_", 0) == 0
+                           || name.rfind("IO_POWER_", 0) == 0 || name.rfind("IO_RING_", 0) == 0;
     if (!instance.is_delete_instance() || (!generated && instance.get_master_name() != master_name)) {
       FPLOG.error(Loc::current(), "Instance name '", name, "' is already used by master '", instance.get_master_name(),
                   "' (requested '", master_name, "').");
