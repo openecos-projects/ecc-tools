@@ -119,56 +119,75 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
         }
       }
   }
+  std::unordered_map<TimingPoint*, std::size_t> remaining_consumers;
+  for (const auto vertex_idx : _database.graph().vertexOrder()) {
+    auto& vertex_obj = _database.graph().vertices()[vertex_idx];
+    const auto& point = vertex_obj.get_timing_point();
+    if (point.get_path_state_map().find(AnalysisType::kMax) == point.get_path_state_map().end())
+      continue;
+    for (const auto index : vertex_obj.get_outgoing_arc_list()) {
+      auto& arc = _database.graph().arcs()[index];
+      if (_query.isDisableArc(arc) || _query.shouldStopDataPropagation(arc))
+        continue;
+      ++remaining_consumers[&_database.graph().sinkPoint(arc)];
+    }
+  }
   for (auto vertex = _database.graph().vertexOrder().rbegin(); vertex != _database.graph().vertexOrder().rend(); ++vertex) {
     auto& point = _database.graph().vertices()[*vertex].get_timing_point();
-    auto& target = frontiers[&point];
     const auto mode = point.get_path_state_map().find(AnalysisType::kMax);
     if (mode == point.get_path_state_map().end())
       continue;
+    auto& target = frontiers[&point];
     for (auto index : _database.graph().vertices()[*vertex].get_outgoing_arc_list()) {
       auto& arc = _database.graph().arcs()[index];
       if (_query.isDisableArc(arc) || _query.shouldStopDataPropagation(arc))
         continue;
-      auto found = frontiers.find(&_database.graph().sinkPoint(arc));
-      if (found == frontiers.end())
-        continue;
-      for (auto input : {TransType::kRise, TransType::kFall}) {
-        if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_source_pin(), input, arc.get_type() == ArcType::kNet))
-          continue;
-        for (auto output : _query.getOutputTransTypeList(arc, AnalysisType::kMax, input)) {
-          if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_sink_pin(), output, arc.get_type() == ArcType::kCell))
+      auto& sink = _database.graph().sinkPoint(arc);
+      auto found = frontiers.find(&sink);
+      if (found != frontiers.end()) {
+        for (auto input : {TransType::kRise, TransType::kFall}) {
+          if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_source_pin(), input, arc.get_type() == ArcType::kNet))
             continue;
-          const double delay = _query.getDataArcDelay(arc, AnalysisType::kMax, input, output);
-          for (const auto& [source, edges] : mode->second) {
-            const auto source_edge = edges.find(input);
-            const auto sink_source = found->second.find(source);
-            if (source_edge == edges.end() || sink_source == found->second.end())
+          for (auto output : _query.getOutputTransTypeList(arc, AnalysisType::kMax, input)) {
+            if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_sink_pin(), output, arc.get_type() == ArcType::kCell))
               continue;
-            const auto sink_edge = sink_source->second.find(output);
-            if (sink_edge == sink_source->second.end())
-              continue;
-            std::set<TimingStateQuery::PathStateGroup> visited;
-            for (const auto& [tag, state] : source_edge->second) {
-              const auto group = _query.pathStateGroup(state);
-              if (!visited.insert(group).second)
+            const double delay = _query.getDataArcDelay(arc, AnalysisType::kMax, input, output);
+            for (const auto& [source, edges] : mode->second) {
+              const auto source_edge = edges.find(input);
+              const auto sink_source = found->second.find(source);
+              if (source_edge == edges.end() || sink_source == found->second.end())
                 continue;
-              if (state.get_is_clock_source_path() && arc.get_type() == ArcType::kNet
-                  && !_database.sdc().clockAllowsNetArc(_database.network(), state.get_clock_name(), arc.get_source_pin(), arc.get_sink_pin()))
+              const auto sink_edge = sink_source->second.find(output);
+              if (sink_edge == sink_source->second.end())
                 continue;
-              const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(), output,
-                                                         arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
-              const auto candidates = sink_edge->second.find(_query.pathStateGroup(state, &progress));
-              if (candidates == sink_edge->second.end())
-                continue;
-              auto& values = target[source][input][group];
-              for (auto candidate : candidates->second) {
-                candidate.required -= delay;
-                candidate.downstream_delay += delay;
-                values.insert(std::move(candidate));
+              std::set<TimingStateQuery::PathStateGroup> visited;
+              for (const auto& [tag, state] : source_edge->second) {
+                const auto group = _query.pathStateGroup(state);
+                if (!visited.insert(group).second)
+                  continue;
+                if (state.get_is_clock_source_path() && arc.get_type() == ArcType::kNet
+                    && !_database.sdc().clockAllowsNetArc(_database.network(), state.get_clock_name(), arc.get_source_pin(), arc.get_sink_pin()))
+                  continue;
+                const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(), output,
+                                                           arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
+                const auto candidates = sink_edge->second.find(_query.pathStateGroup(state, &progress));
+                if (candidates == sink_edge->second.end())
+                  continue;
+                auto& values = target[source][input][group];
+                for (auto candidate : candidates->second) {
+                  candidate.required -= delay;
+                  candidate.downstream_delay += delay;
+                  values.insert(std::move(candidate));
+                }
               }
             }
           }
         }
+      }
+      if (const auto count = remaining_consumers.find(&sink); count != remaining_consumers.end() && --count->second == 0) {
+        remaining_consumers.erase(count);
+        if (&sink != &point)
+          frontiers.erase(&sink);
       }
     }
     for (auto& [source, edges] : target)
@@ -198,6 +217,8 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
             }
           }
         }
+    if (!remaining_consumers.contains(&point) || target.empty())
+      frontiers.erase(&point);
   }
 }
 
