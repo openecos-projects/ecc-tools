@@ -1640,6 +1640,40 @@ TEST(CTSAPILifecycleTest, TimingDrivenConstructionRetainsNecessaryRepeatersWithi
   }
 }
 
+TEST(CTSAPILifecycleTest, PrimaryClockPortKeepsSingleSynthesizedEntryAfterOptimization)
+{
+  const std::vector<icts::Point<int>> positions{{2000, 2000}, {2500, 2000}, {3000, 2000}, {8000, 2000}, {8500, 2000}, {9000, 2000}};
+  const ScopedNativeClockExternalIdb external_idb("primary_clock_entry", false, positions);
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  CTSDM.getConfig().set_max_fanout(3U);
+
+  const auto status = icts::CTSAPI::runCTS();
+  ASSERT_TRUE(status.ok()) << status.message;
+  ASSERT_TRUE(CTSDM.getOptimizationSummary().success);
+  const auto* clock = CTSDM.getDesign().findClock("native_clk", "clk_net");
+  ASSERT_NE(clock, nullptr);
+  EXPECT_EQ(clock->get_loads().size(), positions.size());
+  const auto* root = clock->get_clock_source_net();
+  ASSERT_NE(root, nullptr);
+  ASSERT_NE(root->get_driver(), nullptr);
+  EXPECT_TRUE(root->get_driver()->is_io());
+  EXPECT_EQ(root->get_driver()->get_inst(), nullptr);
+  ASSERT_EQ(root->get_loads().size(), 1U);
+  const auto* entry = clock->findPropagationArc(root->get_loads().front());
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->input_pin, root->get_loads().front());
+  EXPECT_EQ(entry->origin, icts::ClockPropagationOrigin::kSynthesized);
+  EXPECT_EQ(entry->kind, icts::ClockPropagationKind::kBuffer);
+  ASSERT_NE(entry->output_pin->get_net(), nullptr);
+  EXPECT_EQ(entry->output_pin->get_net()->get_loads().size(), 2U);
+
+  auto* committed_root = dmInst->get_idb_design()->get_net_list()->find_net("clk_net");
+  ASSERT_NE(committed_root, nullptr);
+  EXPECT_EQ(committed_root->get_instance_pin_list()->get_pin_list().size(), 1U);
+}
+
 TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitFrontierAndRepeatsSafely)
 {
   const ScopedNativeClockExternalIdb external_idb("partial_traced_frontier");
@@ -1712,6 +1746,10 @@ TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitF
   EXPECT_EQ(committed_arc->path_buffer_weight, 1);
   EXPECT_EQ(committed_arc->input_pin->get_name(), "A");
   EXPECT_EQ(committed_arc->output_pin->get_name(), "Y");
+  const auto* committed_root = committed_clock->get_clock_source_net();
+  ASSERT_NE(committed_root, nullptr);
+  EXPECT_EQ(committed_root->get_loads().size(), 2U);
+  EXPECT_EQ(committed_arc->input_pin->get_net(), committed_root);
   EXPECT_EQ(committed_leaf_net->get_driver(), committed_arc->output_pin);
   ASSERT_EQ(committed_leaf_net->get_loads().size(), 13U);
   EXPECT_NE(std::ranges::find(committed_leaf_net->get_loads(), committed_sink_pin), committed_leaf_net->get_loads().end());
