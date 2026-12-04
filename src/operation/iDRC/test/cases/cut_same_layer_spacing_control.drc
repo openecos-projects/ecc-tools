@@ -1,0 +1,9 @@
+# The same cuts with a 40 rule are 50 apart and legal.
+case cut_same_layer_spacing_control
+die 0 0 10000 10000
+routing M1 dir=H pitch=200 spacing=90
+cut V1 spacing=40
+result n1 V1 0 0 100 100
+result n2 V1 150 0 250 100
+check same_layer_cut_spacing
+expect none
