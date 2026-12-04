@@ -41,12 +41,14 @@ class Net
   auto get_driver() const -> Pin* { return _driver; }
   auto get_loads() const -> const std::vector<Pin*>& { return _loads; }
   auto get_ignore_loads() const -> const std::vector<Pin*>& { return _ignore_loads; }
+  auto has_external_pad_terminal_overlap() const -> bool { return _external_pad_terminal_overlap; }
 
   // Setter
   auto set_name(const std::string& net_name) -> void { _name = net_name; }
   auto set_driver(Pin* driver) -> void { _driver = driver; }
   auto set_loads(const std::vector<Pin*>& loads) -> void { _loads = loads; }
   auto set_ignore_loads(const std::vector<Pin*>& ignore_loads) -> void { _ignore_loads = ignore_loads; }
+  auto set_external_pad_terminal_overlap(bool overlap) -> void { _external_pad_terminal_overlap = overlap; }
 
   // Adder
   auto add_load(Pin* load) -> void
@@ -71,5 +73,9 @@ class Net
   // Top-level IO pins that stay connected to the net but are not CTS sinks:
   // they are never balanced, clustered, or counted as clock loads.
   std::vector<Pin*> _ignore_loads;
+  // True when a two-terminal net's top-level IO port geometry physically
+  // overlaps its single instance pin shape on the same layer (e.g. a FIXED
+  // chip port placed directly on a CLASS PAD bond-pad terminal).
+  bool _external_pad_terminal_overlap = false;
 };
 }  // namespace icts

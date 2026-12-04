@@ -80,7 +80,8 @@ auto Clock::isExternalPadBoundaryNet(const Net& net) const -> bool
     std::swap(external, pad_pin);
   const auto* pad = pad_pin->get_inst();
   const auto located = [](const Pin* pin) -> bool { return pin->get_location().get_x() >= 0 && pin->get_location().get_y() >= 0; };
-  if (!external->is_io() || external->get_inst() != nullptr || located(external) || pad == nullptr || !pad->is_io_pad() || !located(pad_pin)
+  const bool external_alias = !located(external) || net.has_external_pad_terminal_overlap();
+  if (!external->is_io() || external->get_inst() != nullptr || !external_alias || pad == nullptr || !pad->is_io_pad() || !located(pad_pin)
       || (pad->get_placement_status() != PlacementStatus::kFixed && pad->get_placement_status() != PlacementStatus::kCover) || external->get_net() != &net
       || pad_pin->get_net() != &net)
     return false;
