@@ -4027,6 +4027,34 @@ TEST(UnifiedCluster, RootIgnoreLoadsConsumeRootFanoutBudgetWithoutShrinkingInter
   EXPECT_FALSE(ClusterSynthesizer::build(exhausted.input).summary.success);
 }
 
+TEST(UnifiedCluster, SingleRootEntryClosesMultipleLeafClusters)
+{
+  ClusterFixture fixture({0, 40}, 4U);
+  auto& input = fixture.input;
+  input.root_max_fanout = 1U;
+  input.root_ignore_fanout = 2U;
+  input.masters.push_back(makeMaster(true));
+  for (const auto polarity : {Polarity::kNonInverted, Polarity::kInverted}) {
+    const int base = polarity == Polarity::kNonInverted ? 20 : 120;
+    for (const int offset : {0, 5, 10, 15}) {
+      fixture.addLoad({base + offset, 40}, {.polarity = polarity});
+    }
+  }
+
+  EXPECT_EQ(icts::clustering::EffectiveRootMaxFanout(input), 1U);
+  ClusterSynthMetrics metrics;
+  const auto tree = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+  ASSERT_EQ(tree.output.tree_output.root_input_pins.size(), 1U);
+  EXPECT_NE(tree.output.tree_output.root_inst, nullptr);
+  EXPECT_EQ(metrics.leaf_fanouts, (std::vector<std::size_t>{4U, 4U}));
+  EXPECT_EQ(metrics.internal_fanouts, (std::vector<std::size_t>{2U}));
+  EXPECT_EQ(metrics.terminal_count, input.loads.size());
+
+  input.root_ignore_fanout = input.max_fanout;
+  EXPECT_EQ(icts::clustering::EffectiveRootMaxFanout(input), 0U);
+}
+
 TEST(UnifiedCluster, EarlyAndLateSourceSlewsProduceDistinctMinAndMaxArrivals)
 {
   ClusterFixture late_only({0, 40}, 4U);
