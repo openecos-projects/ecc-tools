@@ -115,7 +115,7 @@ void PathSearcher::buildPathDiversionState(AnalysisType analysis_type, PathSourc
   Arc& diversion_arc = database.graph().arcs()[diversion_arc_idx];
   TransType sink_trans_type = path_trans_type_list[sink_idx];
   double diversion_arc_delay = _query.getDataArcDelay(diversion_arc, analysis_type, input_trans_type, sink_trans_type);
-  const auto launch_arrival = _query.resolveDataArcLaunchArrival(diversion_arc, source_path_state, analysis_type, sink_trans_type, diversion_arc_delay);
+  const auto launch_arrival = _query.resolveDataArcLaunchArrival(diversion_arc, source_path_state, analysis_type);
   if (!launch_arrival) {
     return;
   }
