@@ -440,6 +440,30 @@ TEST_F(ClockTreeWritebackInstAttributesFixtureInterface, FailedWritebackRestores
   EXPECT_EQ(_idb_design.get_instance_list()->find_instance("cts_oriented"), nullptr);
 }
 
+TEST_F(ClockTreeWritebackInstAttributesFixtureInterface, WritebackPromotesUnroutedSignalClockNetToClockAndRestoresOnFailure)
+{
+  buildPlacedClockPathDesign();
+  auto* root_net = _idb_design.get_net_list()->find_net("clk");
+  ASSERT_NE(root_net, nullptr);
+  root_net->set_connect_type(idb::IdbConnectType::kSignal);
+
+  auto* clock = readTraceClock();
+  ASSERT_NE(clock, nullptr);
+  auto* generated = addCanonicalBuffer(*clock);
+  ASSERT_NE(generated, nullptr);
+  generated->set_orientation(std::nullopt);
+
+  const auto failed = _wrapper.writeClocksDetailed(_design, {clock});
+  EXPECT_FALSE(failed.success);
+  EXPECT_TRUE(failed.idb_clock_tree_restored);
+  EXPECT_EQ(root_net->get_connect_type(), idb::IdbConnectType::kSignal);
+
+  generated->set_orientation(icts::CellOrientation::kFS);
+  const auto succeeded = _wrapper.writeClocksDetailed(_design, {clock});
+  ASSERT_TRUE(succeeded.success) << succeeded.reason;
+  EXPECT_EQ(root_net->get_connect_type(), idb::IdbConnectType::kClock);
+}
+
 TEST_F(ClockTreeWritebackInstAttributesFixtureInterface, WritebackPublishesCanonicalMirroredPinsAndPreservesOriginalPose)
 {
   buildPlacedClockPathDesign();
