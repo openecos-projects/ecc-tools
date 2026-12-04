@@ -95,19 +95,25 @@ bool idbCreateNet(const std::string& net_name, const std::string& conn_type)
 
 // Netlist ECO primitives: attach and detach one instance pin, and read the
 // pins a net carries. connectPinToNet moves a pin that is already on another
-// net, so a rewire is one call per pin.
+// net, so a rewire is one call per pin. Pin names follow net_pin_names:
+// "inst/pin" for instance pins, and an empty or "PIN" instance name selects
+// the IO pin "pin".
 bool idbConnectPinToNet(const std::string& inst_name, const std::string& pin_name, const std::string& net_name)
 {
   auto* design = dmInst->get_idb_design();
   if (design == nullptr) {
     return false;
   }
-  IdbInstance* inst = design->get_instance_list()->find_instance(inst_name);
   IdbNet* net = design->get_net_list()->find_net(net_name);
-  if (inst == nullptr || net == nullptr) {
+  if (net == nullptr) {
     return false;
   }
-  IdbPin* pin = inst->get_pin_list()->find_pin(pin_name);
+  IdbPin* pin = nullptr;
+  if (inst_name.empty() || inst_name == "PIN") {
+    pin = design->get_io_pin_list()->find_pin(pin_name);
+  } else if (IdbInstance* inst = design->get_instance_list()->find_instance(inst_name)) {
+    pin = inst->get_pin_list()->find_pin(pin_name);
+  }
   return pin != nullptr && design->connectPinToNet(pin, net);
 }
 
@@ -117,11 +123,12 @@ bool idbDisconnectPinFromNet(const std::string& inst_name, const std::string& pi
   if (design == nullptr) {
     return false;
   }
-  IdbInstance* inst = design->get_instance_list()->find_instance(inst_name);
-  if (inst == nullptr) {
-    return false;
+  IdbPin* pin = nullptr;
+  if (inst_name.empty() || inst_name == "PIN") {
+    pin = design->get_io_pin_list()->find_pin(pin_name);
+  } else if (IdbInstance* inst = design->get_instance_list()->find_instance(inst_name)) {
+    pin = inst->get_pin_list()->find_pin(pin_name);
   }
-  IdbPin* pin = inst->get_pin_list()->find_pin(pin_name);
   return pin != nullptr && pin->get_net() != nullptr && design->disconnectPinFromNet(pin);
 }
 

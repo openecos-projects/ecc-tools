@@ -226,5 +226,11 @@ def test_netlist_eco_primitives_move_and_query_pins(tmp_path, monkeypatch):
         assert ecc_py.net_pin_names("n1") == ["u0/Y"]
         assert not ecc_py.disconnect_pin_from_net("u1", "A")
         assert not ecc_py.connect_pin_to_net("missing", "A", "n1")
+
+        # IO pins move like instance pins; net_pin_names spells them PIN/<pin>.
+        assert ecc_py.connect_pin_to_net("PIN", "y", "n1")
+        assert sorted(ecc_py.net_pin_names("n1")) == ["PIN/y", "u0/Y"]
+        assert ecc_py.net_pin_names("y") == ["u1/Y"]
+        assert ecc_py.disconnect_pin_from_net("PIN", "y")
     finally:
         ecc_py.reset_data()
