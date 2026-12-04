@@ -976,6 +976,29 @@ def sta(manifest: dict[str, Any]) -> dict[str, Path]:
     return {"report": reports[0]}
 
 
+def power(manifest: dict[str, Any]) -> dict[str, Path]:
+    _setup(manifest)
+    _read_design(manifest)
+    _load_sta_inputs(manifest)
+    output_dir = Path(manifest["output_dir"]) / "power"
+    output_dir.mkdir()
+    _require(
+        ecc_py.init_pw(
+            config_dict={"-temp_directory_path": str(output_dir), "-thread_number": "2"}
+        ),
+        "init_pw",
+    )
+    try:
+        _require(ecc_py.run_pw(), "run_pw")
+    finally:
+        ecc_py.destroy_pw()
+    report = output_dir / "power_reporter" / "power.rpt"
+    instance_power = output_dir / "power_reporter" / "instance_power.tsv"
+    for path in (report, instance_power):
+        _require_file(path)
+    return {"report": report, "instance_power": instance_power}
+
+
 def lvs(manifest: dict[str, Any]) -> dict[str, Path]:
     _setup(manifest)
     _read_design(manifest, lvs_verilog=True)
@@ -1083,6 +1106,7 @@ SCENARIOS = {
     "harden": harden,
     "lvs": lvs,
     "placement_map": placement_map,
+    "power": power,
     "pyplacedb_rows": pyplacedb_rows,
     "pyplacedb_timing": pyplacedb_timing,
     "sizing_mutation": sizing_mutation,

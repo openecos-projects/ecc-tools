@@ -170,6 +170,13 @@ void IdbPin::set_grid_coordinate(int32_t x, int32_t y)
   }
 
   if (x == -1 || y == -1) {
+    if (_io_term != nullptr && (_io_term->is_power() || _io_term->is_ground()) && !_layer_shape_list.empty() && _via_list.empty()
+        && std::all_of(_layer_shape_list.begin(), _layer_shape_list.end(), [](IdbLayerShape* shape) {
+             const auto* layer = shape->get_layer();
+             return layer != nullptr && layer->get_type() == IdbLayerType::kLayerMasterslice;
+           })) {
+      return;
+    }
     calculateGridCoordinate();
 
   } else {

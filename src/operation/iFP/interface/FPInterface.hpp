@@ -140,6 +140,8 @@ class FPInterface
   std::vector<InstancePinShape> getPGViaShapes(PGSegment& pg_segment);
   idb::IdbVia* buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
   PGViaGeometry getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
+  int32_t getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer, int32_t via_width = 0);
+  PGSegment resolveEffectiveViaSegment(idb::IdbLayerCut* idb_cut_layer, const PGSegment& pg_segment);
   bool adjustIDBViaEnclosureArea(idb::IdbLayerRouting* idb_layer, int32_t cut_width, int32_t cut_height, PGSegment& pg_segment,
                                  int32_t& enclosure_x, int32_t& enclosure_y);
   bool adjustLineSegmentByViaEnclosure(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y, int32_t enclosure_ur_x,

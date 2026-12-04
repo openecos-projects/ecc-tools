@@ -70,6 +70,15 @@ def test_sta(test_roots):
     assert_nonempty_file(result.output_path("report"))
 
 
+def test_power(test_roots):
+    result = run_scenario(test_roots, "power", timeout=480)
+
+    for name in ("report", "instance_power"):
+        assert_nonempty_file(result.output_path(name))
+    instance_power_text = result.output_path("instance_power").read_text(encoding="utf-8")
+    assert "# iEMIR_INSTANCE_POWER_V2" in instance_power_text
+
+
 def test_lvs(test_roots):
     result = run_scenario(test_roots, "lvs", timeout=480)
 

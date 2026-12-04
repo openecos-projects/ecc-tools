@@ -500,17 +500,20 @@ auto FastStaParasitics::buildNetParasiticFromSegments(FastStaContext& context, F
   context.power_valid = false;
 
   if (net.external_pad_boundary) {
-    // The unlocated port names the fixed pad terminal. It is an electrical
-    // alias, not a route from the port's invalid coordinate to the die.
+    // An unlocated top port or a placed port directly overlapping the fixed
+    // pad terminal is an electrical alias, not an in-chip route.
     if (!segments.empty() || net.driver_node_id >= context.nodes.size() || net.load_node_ids.size() != 1U || net.load_node_ids.front() >= context.nodes.size())
       return rejectParasitic(context, net, "external_pad_boundary_identity_or_geometry_invalid");
     const auto load = net.load_node_ids.front();
-    const auto driver_location = context.nodes.at(net.driver_node_id).location;
-    const auto load_location = context.nodes.at(load).location;
+    const auto& driver_node = context.nodes.at(net.driver_node_id);
+    const auto& load_node = context.nodes.at(load);
+    if (driver_node.top_level == load_node.top_level)
+      return rejectParasitic(context, net, "external_pad_boundary_identity_or_geometry_invalid");
     const auto located = [](FastStaPoint point) -> bool { return point.x_dbu >= 0 && point.y_dbu >= 0; };
-    if (located(driver_location) == located(load_location))
+    const auto anchor = driver_node.top_level ? load_node.location : driver_node.location;
+    if (!located(anchor))
       return rejectParasitic(context, net, "external_pad_boundary_anchor_unavailable");
-    parasitic.root_rc_node_id = appendRcNode(context, net, located(driver_location) ? driver_location : load_location);
+    parasitic.root_rc_node_id = appendRcNode(context, net, anchor);
     auto& root = parasitic.rc_nodes.at(parasitic.root_rc_node_id);
     root.terminal_node_id = net.driver_node_id;
     root.terminal_node_ids = {net.driver_node_id, load};

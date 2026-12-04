@@ -2781,7 +2781,8 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
             }
           }
           const bool mesh_crossing = bottom_stripe && top_segment.get_type() == PGSegmentType::kStripe;
-          if (addViaSegment(pg_model, pg_net.get_name(), bottom_name, top_name, "", x, y, via_width, via_height) && mesh_crossing
+          const bool followpin_crossing = bottom_segment.get_type() == PGSegmentType::kFollowPin || top_segment.get_type() == PGSegmentType::kFollowPin;
+          if (addViaSegment(pg_model, pg_net.get_name(), bottom_name, top_name, "", x, y, via_width, via_height, followpin_crossing) && mesh_crossing
               && bottom_name == pg_model.get_power_layer_pair().get_first_layer_name() && top_name == pg_model.get_power_layer_pair().get_second_layer_name()) {
             pg_model.get_power_net_coord_map()[pg_net.get_name()].emplace(x, y);
           }
@@ -2794,7 +2795,7 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
 }
 
 bool PDNGenerator::addViaSegment(PGModel& pg_model, std::string net_name, std::string bottom_layer_name, std::string top_layer_name, std::string cut_layer_name,
-                                 int32_t x, int32_t y, int32_t width, int32_t height)
+                                 int32_t x, int32_t y, int32_t width, int32_t height, bool is_followpin_via)
 {
   // The overlap of a narrow rail and a stripe is often smaller than the
   // minimum via cut.  Grow only the deficient axis; the via metal itself is
@@ -2803,6 +2804,9 @@ bool PDNGenerator::addViaSegment(PGModel& pg_model, std::string net_name, std::s
   pg_segment.set_bottom_layer_name(bottom_layer_name);
   pg_segment.set_top_layer_name(top_layer_name);
   pg_segment.set_cut_layer_name(cut_layer_name);
+  if (is_followpin_via) {
+    pg_segment.mark_followpin_via();
+  }
   if (!fitVia(pg_segment, width, height)) {
     FPLOG.warn(Loc::current(), "Rejected PG via ", bottom_layer_name, " -> ", top_layer_name, " net=", net_name, " at (", x, ",", y, ") size ", width, "x",
                height, ".");

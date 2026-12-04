@@ -218,6 +218,7 @@ auto Design::clone() const -> std::unique_ptr<Design>
       }
     }
     cloned_net->set_ignore_loads(cloned_ignore_loads);
+    cloned_net->set_external_pad_terminal_overlap(net->has_external_pad_terminal_overlap());
     net_map.emplace(net, cloned_net);
   }
 

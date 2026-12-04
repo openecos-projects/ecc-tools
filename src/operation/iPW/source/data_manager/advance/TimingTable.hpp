@@ -27,6 +27,7 @@ class TimingTable
   TimingTable() = default;
   ~TimingTable() = default;
   // getter
+  const std::vector<double>& get_value_list() const { return _value_list; }
   // setter
   void set_variable_type1(const TimingTableVariableType& variable_type1) { _variable_type1 = variable_type1; }
   void set_axis_list(const std::vector<std::vector<double>>& axis_list) { _axis_list = axis_list; }

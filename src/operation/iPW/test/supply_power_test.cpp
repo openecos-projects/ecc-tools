@@ -5,6 +5,7 @@
 #include <fstream>
 
 #include "DataManager.hpp"
+#include "DelayCalculator.hpp"
 #include "Lib.hh"
 #include "LibParserCpp.hh"
 #include "LibertySupplies.hpp"
@@ -179,6 +180,341 @@ TEST_F(SupplyPowerTest, VoltageUnitsAndPortMetadataSurviveMovesAndBusInheritance
   ipw::wrapLibertySupplies(single, legacy_cell);
   EXPECT_TRUE(single.get_power_supplies().empty());
   EXPECT_DOUBLE_EQ(ipw::supplyVoltage(single, ipw::resolvePowerSupply(single, "")), 1.0);
+}
+
+class GroundPowerTest : public SupplyPowerTest
+{
+ protected:
+  void SetUp() override
+  {
+    SupplyPowerTest::SetUp();
+    ipw::DelayCalculator::initInst();
+    ipw::LogicExpression::invalidateThreadBddCache();
+  }
+
+  void TearDown() override
+  {
+    ipw::DelayCalculator::destroyInst();
+    SupplyPowerTest::TearDown();
+  }
+
+  void loadCell(bool include_ground = true, bool include_bus = false)
+  {
+    const auto path = directory / "ground.lib";
+    std::ofstream output(path);
+    output << R"(library(ground_test) {
+      time_unit : "1ns"; capacitive_load_unit(1, pf);
+      voltage_unit : "1V"; nom_voltage : 1.2;
+      voltage_map(CORE, 1.2); voltage_map(IO, 3.3); voltage_map(GND, 0);
+      type(bus2) { base_type : array; data_type : bit; bit_width : 2; bit_from : 1; bit_to : 0; downto : true; }
+      cell(REG) {
+        pg_pin(VDD) { pg_type : primary_power; voltage_name : CORE; }
+        pg_pin(VDDIO) { pg_type : primary_power; voltage_name : IO; }
+        pg_pin(VSS) { pg_type : primary_ground; voltage_name : GND; }
+        pg_pin(VSSIO) { pg_type : primary_ground; voltage_name : GND; }
+        ff(IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+        pin(D) { direction : input; related_power_pin : VDD; related_ground_pin : VSS; }
+        leakage_power() { related_pg_pin : VDD; value : 3; }
+        leakage_power() { related_pg_pin : VDDIO; value : 7; }
+    )";
+    if (include_ground) {
+      output << R"(
+        leakage_power() { related_pg_pin : VSS; value : 13; }
+        leakage_power() { related_pg_pin : VSSIO; value : 17; }
+      )";
+    }
+    auto write_pin
+        = [&](const std::string& name, const std::string& power, const std::string& ground, double rise, double fall) {
+            output << "pin(" << name << ") { direction : " << (name == "Q" ? "output" : "input") << ";\n"
+                   << "related_power_pin : " << power << "; related_ground_pin : " << ground << ";\n";
+            if (name == "CK")
+              output << "clock : true;\n";
+            if (name == "Q")
+              output << "function : IQ;\n";
+            for (const auto& rail : {power, ground}) {
+              if (rail == ground && !include_ground)
+                continue;
+              output << "internal_power() { related_pg_pin : " << rail << ";\n";
+              if (name == "Q")
+                output << "related_pin : CK;\n";
+              // Different ground values expose accidental addition or substitution.
+              const double scale = rail == ground ? 3.0 : 1.0;
+              output << "rise_power(scalar) { values(\"" << rise * scale << "\"); }\n"
+                     << "fall_power(scalar) { values(\"" << fall * scale << "\"); } }\n";
+            }
+            output << "}\n";
+          };
+    write_pin("CK", "VDD", "VSS", 2, 4);
+    write_pin("Q", "VDD", "VSS", 6, 8);
+    write_pin("PAD", "VDDIO", "VSSIO", 10, 12);
+    if (include_bus) {
+      output << "bus(B) { bus_type : bus2;\n";
+      write_pin("B[0]", "VDD", "VSS", 2, 4);
+      write_pin("B[1]", "VDD", "VSS", 2, 4);
+      output << "}\n";
+    }
+    output << "} }\n";
+    output.close();
+    idb::LibertyReader reader(path.c_str());
+    ASSERT_TRUE(reader.readLib());
+    ASSERT_TRUE(reader.linkLib());
+    library = reader.takeLib();
+    ASSERT_NE(rawCell(), nullptr);
+  }
+
+  idb::LibCell* rawCell() { return library->findCell("REG"); }
+  auto& clockTables() { return rawCell()->get_cell_port_or_port_bus("CK")->get_internal_powers(); }
+
+  void zeroClockTables(const std::string& rail)
+  {
+    for (auto& power : clockTables()) {
+      if (power->get_related_pg_port() != rail)
+        continue;
+      for (int edge = 0; edge < 2; ++edge) {
+        auto* table = power->get_power_table_model()->getTable(edge);
+        for (auto& value : table->get_table_values()) {
+          value = std::make_unique<idb::LibFloatValue>(0.0);
+        }
+      }
+    }
+  }
+
+  void analyzeCell()
+  {
+    PWI.wrapTimingCell(rawCell());
+    auto& database = PWDM.getDatabase();
+    auto& instance = database.get_instance_map()["u"];
+    instance.set_instance_name("u");
+    instance.set_cell_name("REG");
+    auto& cell = database.get_timing_library().get_cell_map().at("REG");
+    for (auto& [name, port] : cell.get_port_map()) {
+      auto& pin = database.get_pin_map()["u:" + name];
+      pin.set_instance_name("u");
+      pin.set_pin_name(name);
+      pin.set_direction(port.get_is_output() ? ipw::PinDirection::kOutput : ipw::PinDirection::kInput);
+      instance.get_pin_name_list().push_back("u:" + name);
+    }
+    PWI.wrapPowerIndex();
+    database.get_timing_point_map()["u:CK"].set_is_clock_point(true);
+    for (auto& [name, pin] : database.get_pin_map()) {
+      auto& activity = database.getOrCreatePowerActivity(pin.get_index());
+      activity.set_is_valid(true);
+      activity.set_transition_density(name == "u:Q" ? 0.1 : 0.2);
+      activity.set_static_probability(0.5);
+    }
+    PWPA.analyze();
+  }
+
+  void expectSupplyPower(double extra_bus_power = 0.0)
+  {
+    auto& database = PWDM.getDatabase();
+    auto& result = database.get_instance_power_list().at(0);
+    ASSERT_EQ(result.get_supply_power().size(), 2U);
+    EXPECT_NEAR(result.get_power_value().get_internal_power(), 0.0035 + extra_bus_power, 1E-12);
+    EXPECT_NEAR(result.get_power_value().get_leakage_power(), 0.010, 1E-12);
+    EXPECT_NEAR(result.get_power_value().get_total_power(), 0.0135 + extra_bus_power, 1E-12);
+    EXPECT_NEAR(result.get_supply_power().at("VDD").power.get_total_power(), 0.0043 + extra_bus_power, 1E-12);
+    EXPECT_NEAR(result.get_supply_power().at("VDDIO").power.get_total_power(), 0.0092, 1E-12);
+    EXPECT_EQ(result.get_supply_power().at("VDD").supply.ground_pin, "VSS");
+    EXPECT_EQ(result.get_supply_power().at("VDDIO").supply.ground_pin, "VSSIO");
+    EXPECT_DOUBLE_EQ(result.get_supply_power().at("VDDIO").supply.voltage, 3.3);
+    EXPECT_NEAR(
+        database.get_power_summary().get_group_power_map().at(ipw::PowerGroupType::kClockNetwork).get_internal_power(),
+        0.0006,
+        1E-12
+    );
+  }
+};
+
+TEST_F(GroundPowerTest, PowerSideTablesEstablishExpectedAccounting)
+{
+  loadCell(false);
+  ASSERT_NO_THROW(analyzeCell());
+  expectSupplyPower();
+}
+
+TEST_F(GroundPowerTest, MirroredGroundTablesDoNotChangePowerOrClockGroups)
+{
+  loadCell();
+  ASSERT_NO_THROW(analyzeCell());
+  expectSupplyPower();
+}
+
+TEST_F(GroundPowerTest, ZeroGroundLeakageDoesNotInheritSupplyLeakage)
+{
+  loadCell();
+  for (auto& leakage : rawCell()->get_leakage_power_list()) {
+    if (std::string(leakage->get_related_pg_port()).starts_with("VSS"))
+      leakage->set_value(0);
+  }
+  ASSERT_NO_THROW(analyzeCell());
+  expectSupplyPower();
+}
+
+TEST_F(GroundPowerTest, BusGroundTablesUseTheSameAccounting)
+{
+  loadCell(true, true);
+  ASSERT_NO_THROW(analyzeCell());
+  expectSupplyPower(0.0012);
+}
+
+TEST_F(GroundPowerTest, RejectGroundOnlyInternalPower)
+{
+  loadCell();
+  std::erase_if(clockTables(), [](const auto& table) { return table->get_related_pg_port() == "VDD"; });
+  EXPECT_THROW(PWI.wrapTimingCell(rawCell()), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, ZeroGroundOnlyInternalPowerIsIgnored)
+{
+  loadCell();
+  zeroClockTables("VSS");
+  std::erase_if(clockTables(), [](const auto& table) { return table->get_related_pg_port() == "VDD"; });
+  ASSERT_NO_THROW(analyzeCell());
+  const auto& power = PWDM.getDatabase().get_instance_power_list().at(0).get_power_value();
+  EXPECT_NEAR(power.get_internal_power(), 0.0029, 1E-12);
+  EXPECT_NEAR(power.get_total_power(), 0.0129, 1E-12);
+}
+
+TEST_F(GroundPowerTest, RejectGroundTablesWithDifferentConditions)
+{
+  loadCell();
+  clockTables().back()->set_when("D");
+  EXPECT_THROW(PWI.wrapTimingCell(rawCell()), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, AnotherReturnRailCannotCoverGroundPower)
+{
+  loadCell();
+  clockTables().front()->set_related_pg_port("VDDIO");
+  EXPECT_THROW(PWI.wrapTimingCell(rawCell()), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, RejectGroundOnlyLeakagePower)
+{
+  loadCell();
+  std::erase_if(rawCell()->get_leakage_power_list(), [](const auto& table) {
+    return std::string(table->get_related_pg_port()) == "VDD";
+  });
+  EXPECT_THROW(PWI.wrapTimingCell(rawCell()), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, RejectUnknownInternalPowerRail)
+{
+  loadCell(false);
+  clockTables().front()->set_related_pg_port("UNKNOWN");
+  EXPECT_THROW(analyzeCell(), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, RejectUnknownLeakageRail)
+{
+  loadCell(false);
+  rawCell()->get_leakage_power_list().front()->set_related_pg_port("UNKNOWN");
+  EXPECT_THROW(analyzeCell(), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, ZeroLeakageDoesNotHideUnknownRail)
+{
+  loadCell(false);
+  auto& table = rawCell()->get_leakage_power_list().front();
+  table->set_related_pg_port("UNKNOWN");
+  table->set_value(0.0);
+  EXPECT_THROW(analyzeCell(), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, ZeroInternalPowerDoesNotHideUnknownRail)
+{
+  loadCell(false);
+  zeroClockTables("VDD");
+  clockTables().front()->set_related_pg_port("UNKNOWN");
+  EXPECT_THROW(analyzeCell(), std::runtime_error);
+}
+
+TEST_F(GroundPowerTest, ZeroPwellBiasTablesAreIgnoredWithoutBreakingSingleGroundReturn)
+{
+  const auto path = directory / "well_bias.lib";
+  std::ofstream(path) << R"(library(well_bias_test) {
+    time_unit : "1ns"; capacitive_load_unit(1, pf);
+    voltage_unit : "1V"; leakage_power_unit : "1mW"; nom_voltage : 1.2;
+    voltage_map(VDD, 1.2); voltage_map(VNW, 1.2); voltage_map(VPW, 0); voltage_map(VSS, 0);
+    cell(INV) {
+      area : 1;
+      pg_pin(VDD) { pg_type : primary_power; voltage_name : VDD; }
+      pg_pin(VNW) { pg_type : nwell; voltage_name : VNW; }
+      pg_pin(VPW) { pg_type : pwell; voltage_name : VPW; }
+      pg_pin(VSS) { pg_type : primary_ground; voltage_name : VSS; }
+      leakage_power() { related_pg_pin : VDD; value : 3.0; }
+      leakage_power() { related_pg_pin : VNW; value : 1.0; }
+      leakage_power() { related_pg_pin : VPW; value : 0.0; }
+      pin(A) {
+        direction : input;
+        related_power_pin : VDD;
+        related_ground_pin : VSS;
+        internal_power() {
+          related_pg_pin : VDD;
+          rise_power(scalar) { values("2.0"); }
+          fall_power(scalar) { values("2.0"); }
+        }
+        internal_power() {
+          related_pg_pin : VPW;
+          rise_power(scalar) { values("0.0"); }
+          fall_power(scalar) { values("0.0"); }
+        }
+      }
+      pin(Y) { direction : output; function : "!A"; related_power_pin : VDD; related_ground_pin : VSS; }
+    }
+  })";
+  idb::LibertyReader reader(path.c_str());
+  ASSERT_TRUE(reader.readLib());
+  ASSERT_TRUE(reader.linkLib());
+  library = reader.takeLib();
+  auto* raw = library->findCell("INV");
+  ASSERT_NE(raw, nullptr);
+
+  ipw::TimingCell wrapped;
+  ASSERT_NO_THROW(ipw::wrapLibertySupplies(wrapped, *raw));
+  EXPECT_EQ(wrapped.get_power_supplies().at("VDD").ground_pin, "VSS");
+  EXPECT_EQ(wrapped.get_power_supplies().at("VNW").ground_pin, "VSS");
+  EXPECT_TRUE(wrapped.get_ground_pins().contains("VPW"));
+
+  ASSERT_NO_THROW(PWI.wrapTimingCell(raw));
+  auto& database = PWDM.getDatabase();
+  auto& instance = database.get_instance_map()["u0"];
+  instance.set_instance_name("u0");
+  instance.set_cell_name("INV");
+  database.resizePowerWorkspace(database.get_workspace());
+  PWPA.analyze();
+  auto& result = database.get_instance_power_list().at(0);
+  EXPECT_NEAR(result.get_supply_power().at("VDD").power.get_leakage_power(), 0.003, 1E-12);
+  EXPECT_NEAR(result.get_supply_power().at("VNW").power.get_leakage_power(), 0.001, 1E-12);
+  EXPECT_NEAR(result.get_power_value().get_leakage_power(), 0.004, 1E-12);
+}
+
+TEST_F(GroundPowerTest, RejectNonzeroUnmatchedPwellLeakage)
+{
+  const auto path = directory / "nonzero_pwell.lib";
+  std::ofstream(path) << R"(library(nonzero_pwell_test) {
+    time_unit : "1ns"; capacitive_load_unit(1, pf);
+    voltage_unit : "1V"; leakage_power_unit : "1mW"; nom_voltage : 1.2;
+    voltage_map(VDD, 1.2); voltage_map(VPW, 0); voltage_map(VSS, 0);
+    cell(INV) {
+      area : 1;
+      pg_pin(VDD) { pg_type : primary_power; voltage_name : VDD; }
+      pg_pin(VPW) { pg_type : pwell; voltage_name : VPW; }
+      pg_pin(VSS) { pg_type : primary_ground; voltage_name : VSS; }
+      leakage_power() { related_pg_pin : VDD; value : 3.0; }
+      leakage_power() { related_pg_pin : VPW; value : 0.5; }
+      pin(A) { direction : input; related_power_pin : VDD; related_ground_pin : VSS; }
+      pin(Y) { direction : output; function : "!A"; related_power_pin : VDD; related_ground_pin : VSS; }
+    }
+  })";
+  idb::LibertyReader reader(path.c_str());
+  ASSERT_TRUE(reader.readLib());
+  ASSERT_TRUE(reader.linkLib());
+  library = reader.takeLib();
+  auto* raw = library->findCell("INV");
+  ASSERT_NE(raw, nullptr);
+  EXPECT_THROW(PWI.wrapTimingCell(raw), std::runtime_error);
 }
 
 }  // namespace
