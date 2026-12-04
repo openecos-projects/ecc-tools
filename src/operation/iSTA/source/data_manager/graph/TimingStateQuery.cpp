@@ -57,6 +57,101 @@ bool TimingStateQuery::shouldStopDataPropagation(Arc& arc)
   return true;
 }
 
+std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, const TimingPathState& source_path_state, AnalysisType analysis_type)
+{
+  const double source_arrival = source_path_state.get_arrival();
+  if (arc.get_type() != ArcType::kCell || !arc.libertyArcId()) {
+    return source_arrival;
+  }
+  const auto* cell_arc = _database.liberty().findCellArc(*arc.libertyArcId());
+  if (cell_arc == nullptr || !cell_arc->get_is_latch_data_arc()) {
+    return source_arrival;
+  }
+  auto inst_it = _database.network().instances().find(arc.get_owner_name());
+  if (inst_it == _database.network().instances().end()) {
+    return source_arrival;
+  }
+  const auto& instance = inst_it->second;
+  const std::string& enable = instance.get_clock_pin_name();
+  if (enable.empty()) {
+    return source_arrival;
+  }
+  const auto case_val = _database.graph().simValues().value(enable);
+  if (case_val == TimingCaseValue::kZero || case_val == TimingCaseValue::kOne) {
+    return source_arrival;
+  }
+  const std::string& source_clock = source_path_state.get_clock_name();
+  if (source_clock.empty()) {
+    return source_arrival;
+  }
+  const auto clk_it = _database.sdc().get_clock_map().find(source_clock);
+  if (clk_it == _database.sdc().get_clock_map().end()) {
+    return source_arrival;
+  }
+  const auto point_it = _database.graph().points().find(enable);
+  if (point_it == _database.graph().points().end()) {
+    return source_arrival;
+  }
+  const auto state_it = point_it->second.get_clock_state_map().find(source_clock);
+  if (state_it == point_it->second.get_clock_state_map().end() || state_it->second.is_source_path_only) {
+    return source_arrival;
+  }
+
+  TransType open_local_trans = TransType::kRise;
+  const auto& clock_arcs = instance.get_clock_to_q_arc().get_timing_arc_list();
+  if (!clock_arcs.empty() && clock_arcs.front().get_trigger_trans_type() != TransType::kNone) {
+    open_local_trans = clock_arcs.front().get_trigger_trans_type();
+  }
+
+  const TimingClock& clk = clk_it->second;
+  const double period = clk.get_period();
+  double launch_edge = 0.0;
+  if (const auto edge_idx = source_path_state.get_launch_clock_edge_index(); edge_idx && *edge_idx < clk.edgeCount()) {
+    launch_edge = clk.edge(*edge_idx).time;
+  } else {
+    launch_edge = source_path_state.get_launch_clock_trans_type() == TransType::kFall ? clk.get_fall_edge() : clk.get_rise_edge();
+  }
+
+  constexpr double kLatchOpeningEpsilon = 1e-12;
+  const ClockState& clock_state = state_it->second;
+  std::optional<double> earliest_open;
+  auto consider_edge = [&](TransType src_trans, double arrival_offset) {
+    const std::size_t first = src_trans == TransType::kFall ? 1 : 0;
+    const std::size_t count = clk.edgeCount();
+    for (std::size_t index = first; index < count; index += 2) {
+      double edge = clk.edge(index).time;
+      if (std::isfinite(edge) && std::isfinite(launch_edge) && std::isfinite(period) && period > 0.0 && edge + kLatchOpeningEpsilon < launch_edge) {
+        edge += std::ceil((launch_edge - edge - kLatchOpeningEpsilon) / period) * period;
+      }
+      const double candidate = edge + arrival_offset;
+      if (std::isfinite(candidate) && (!earliest_open || candidate < *earliest_open)) {
+        earliest_open = candidate;
+      }
+    }
+  };
+
+  for (const auto& [src_trans, wave] : clock_state.waveforms) {
+    if (!wave.arrival(analysis_type, open_local_trans).has_value()) {
+      continue;
+    }
+    consider_edge(src_trans, getClockArrival(enable, source_clock, analysis_type, open_local_trans, src_trans));
+  }
+  if (!earliest_open) {
+    if (const auto direct_arrival = clock_state.arrival(analysis_type, open_local_trans)) {
+      consider_edge(open_local_trans, *direct_arrival);
+    }
+  }
+  if (!earliest_open || source_arrival + kLatchOpeningEpsilon >= *earliest_open) {
+    return source_arrival;
+  }
+  const bool has_seeded_clock_to_q = instance.get_is_sequential() && !instance.get_output_pin_name().empty() && point_it->second.get_is_clock_point()
+                                     && (instance.get_clock_to_q_arc().get_is_clock_arc() || !instance.get_clock_to_q_arc().get_timing_arc_list().empty());
+  if (has_seeded_clock_to_q) {
+    return std::nullopt;
+  }
+  return *earliest_open;
+}
+
 bool TimingStateQuery::isSequentialClockPin(const std::string& pin_name)
 {
   Database& database = _database;
