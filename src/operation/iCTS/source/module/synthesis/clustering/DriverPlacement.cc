@@ -222,6 +222,35 @@ auto DriverPlacement::certify(const MasterTiming& master, const DriverAnchor& an
   return DriverChoice{&master, *pose, anchor.kind, load, output, std::move(*route), 0.0};
 }
 
+auto DriverPlacement::minSingleEntryCapFromSource() const -> std::optional<double>
+{
+  std::optional<double> minimum;
+  const DriverAnchor source_anchor{AnchorKind::kExplicit, _source};
+  for (const auto* master : _masters_by_area) {
+    const auto& cell = master->driver.liberty;
+    if (!cell.timing_arc.positive_unate) {
+      continue;
+    }
+    const auto pose = place(_environment, source_anchor, master->driver.geometry);
+    if (!pose) {
+      continue;
+    }
+    const auto input = terminalAt(*pose, pose->geometry.input_offset_dbu);
+    const ClockLoad load{
+        .kind = LoadKind::kBuiltBuffer,
+        .access_geom = {.point = input, .pin_layers = master->driver.input_layers},
+        .pin_cap_pf = cell.input_cap_pf,
+    };
+    const auto route = _routing->measure(_source, std::span(&load, 1U), _source_layers);
+    if (!route) {
+      continue;
+    }
+    const double cap = std::max(route->physical_load_pf, route->timing_load_pf);
+    minimum = minimum ? std::min(*minimum, cap) : cap;
+  }
+  return minimum;
+}
+
 auto DriverPlacement::selectRepeaterAt(const ClockLoad& child, const Point<int>& point, double input_cap_limit_pf, SingleLoadFallback fallback) const
     -> std::optional<DriverChoice>
 {

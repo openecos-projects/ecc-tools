@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
+#include <vector>
 
 #include "FastSTALiberty.hh"
 #include "design/Clock.hh"
@@ -28,6 +30,9 @@
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "io/Wrapper.hh"
+#include "synthesis/model/ClockLoad.hh"
+#include "synthesis/model/RouteEstimator.hh"
+#include "synthesis/model/StageTimingModel.hh"
 
 namespace icts::optimization {
 
@@ -347,14 +352,6 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
   if (const auto fanout = limits.fanouts.find(branch.net); fanout != limits.fanouts.end() && fanout->second.constraint_available) {
     branch.fanout_limit = static_cast<std::size_t>(fanout->second.max_fanout);
   }
-  if (pin->is_io() && pin->get_inst() == nullptr && arc == nullptr && net.get_loads().size() == 1U) {
-    const auto* single_load = net.get_loads().front();
-    const auto* load_arc = clock.findPropagationArc(single_load);
-    if (load_arc != nullptr && load_arc->input_pin == single_load && load_arc->origin == ClockPropagationOrigin::kSynthesized) {
-      // Optimizer children represent active loads only. Preserve the single entry stage's fanout at the port.
-      branch.fanout_limit = std::min<std::size_t>(branch.fanout_limit, 1U);
-    }
-  }
   const auto cap = limits.caps.find(branch.net);
   if (cap != limits.caps.end()) {
     branch.cap_pf = cap->second.load_cap_pf - cap->second.coplanar_miller_cap_pf.value_or(0.0);
@@ -428,6 +425,7 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
   if (source != nullptr && source->get_driver() != nullptr && std::ranges::find(nets, source) == nets.end()) {
     nets.push_back(source);
   }
+  std::vector<NodeId> unbuffered_primary_ports;
   for (const auto* net : nets) {
     auto branch = configureDriver(*net, clock, binding, limits, wrapper, facts, eval_state.slew_limit_by_edge_ns);
     const auto arc = binding.arcs.find(net->get_driver());
@@ -448,6 +446,19 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
     }
     if (arc != binding.arcs.end() && !drivers.emplace(input, nodes.size()).second) {
       return false;
+    }
+    const auto* driver_pin = net->get_driver();
+    const bool explicit_port_cap
+        = driver_pin != nullptr
+          && (branch.driver_cap_forced || facts.electrical_limits.hasExplicitPortLimit(SdcElectricalRule::kCapacitance, Design::getPinFullName(driver_pin)));
+    const bool unbuffered_synthesized_primary_port
+        = driver_pin != nullptr && driver_pin->is_io() && driver_pin->get_inst() == nullptr && arc == binding.arcs.end() && !explicit_port_cap
+          && !net->get_loads().empty() && std::ranges::all_of(net->get_loads(), [&](const Pin* load) -> bool {
+               const auto* load_arc = clock.findPropagationArc(load);
+               return load_arc != nullptr && load_arc->input_pin == load && load_arc->origin == ClockPropagationOrigin::kSynthesized;
+             });
+    if (unbuffered_synthesized_primary_port) {
+      unbuffered_primary_ports.push_back(nodes.size());
     }
     nodes.push_back(std::move(branch));
   }
@@ -499,6 +510,36 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
       branch.parent = id;
       nodes[id].children.push_back(child);
     }
+  }
+  for (const auto id : unbuffered_primary_ports) {
+    if (!facts.timing.has_value() || nodes[id].cap_limit_pf <= 0.0) {
+      continue;
+    }
+    const double port_budget = facts.timing->unbufferedPortCapLimit(nodes[id].cap_limit_pf);
+    double modeled_cap = 0.0;
+    if (facts.routing != nullptr) {
+      std::vector<icts::ClockLoad> loads;
+      loads.reserve(nodes[id].children.size());
+      for (const auto child : nodes[id].children) {
+        const auto& load = nodes[child];
+        auto kind = load.endpoint && !load.driver() ? icts::LoadKind::kSinkFF : icts::LoadKind::kBuiltBuffer;
+        if (load.macro) {
+          kind = icts::LoadKind::kSinkMacro;
+        }
+        loads.push_back({.kind = kind, .access_geom = {.point = load.input, .pin_layers = load.input_layers}, .pin_cap_pf = load.pin_cap_pf});
+      }
+      if (const auto route = facts.routing->measure(nodes[id].output, loads, nodes[id].output_layers)) {
+        const double coupled_delta = std::max(0.0, route->timing_load_pf - route->physical_load_pf);
+        modeled_cap = std::max({route->physical_load_pf, route->timing_load_pf, nodes[id].cap_pf + coupled_delta});
+      }
+    }
+    const double current_cap = std::max({nodes[id].cap_pf, nodes[id].timing_cap_pf, modeled_cap});
+    const std::string key = clock.get_clock_name() + '\n' + nodes[id].net;
+    const auto [it, inserted]
+        = facts.unbuffered_port_cap_ceilings.try_emplace(key, current_cap > port_budget ? current_cap + kFigureOfMeritTolerance : port_budget);
+    const double effective_limit = std::min(nodes[id].cap_limit_pf, it->second);
+    nodes[id].cap_limit_pf = effective_limit;
+    nodes[id].driver_cap_limit_pf = std::min(nodes[id].driver_cap_limit_pf.value_or(effective_limit), effective_limit);
   }
   // The design DAG already validated acyclicity. Keep exact incoming timing
   // differences so untouched links retain their materialized Tier-2 arrivals.

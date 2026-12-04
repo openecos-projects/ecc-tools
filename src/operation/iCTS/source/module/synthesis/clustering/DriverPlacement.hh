@@ -91,6 +91,7 @@ class DriverPlacement
   [[nodiscard]] auto selectRobustAt(std::span<const ClockLoad> loads, Polarity upstream_polarity, const Point<int>& point) const -> std::optional<DriverChoice>;
   [[nodiscard]] auto selectRepeaterAt(const ClockLoad& child, const Point<int>& point, double input_cap_limit_pf,
                                       SingleLoadFallback fallback = SingleLoadFallback::kAllow) const -> std::optional<DriverChoice>;
+  [[nodiscard]] auto minSingleEntryCapFromSource() const -> std::optional<double>;
 
  private:
   enum class Selection

@@ -285,9 +285,19 @@ auto RouteEstimator::measure(const Point<int>& driver, std::span<const ClockLoad
     return route;
   }
   // Price the base-pair detour to terminal pins when it carries more load.
+  // For a dedicated single-macro leaf whose physical pin-access edge is
+  // swallowed by a halo-pinched channel in _router, use the physical
+  // macro-OBS route instead of wrapping to a distant opposite macro face.
   auto access = measureOn(*_pin_access, driver, loads, driver_layers);
-  if (access && std::max(access->physical_load_pf, access->timing_load_pf) > std::max(route->physical_load_pf, route->timing_load_pf)) {
-    return access;
+  if (access) {
+    bool pin_edge_buried = false;
+    if (loads.size() == 1U && has_macro) {
+      const auto pin_edge = _pin_access->projectOutside(loads.front().access_geom.point);
+      pin_edge_buried = !_pin_access->containsWire(pin_edge) && _router.containsWire(pin_edge);
+    }
+    if (pin_edge_buried || std::max(access->physical_load_pf, access->timing_load_pf) > std::max(route->physical_load_pf, route->timing_load_pf)) {
+      return access;
+    }
   }
   return route;
 }

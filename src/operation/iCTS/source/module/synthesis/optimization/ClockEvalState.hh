@@ -85,6 +85,7 @@ struct ClockOptContext
   std::unordered_set<std::string> balancing_cells;
   ClockOptEnv environment;
   std::optional<icts::StageTimingModel> timing;
+  std::unordered_map<std::string, double> unbuffered_port_cap_ceilings;
 };
 
 struct DesignNetOwnership

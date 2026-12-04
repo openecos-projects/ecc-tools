@@ -56,6 +56,7 @@ struct SourceTiming
   std::optional<FastStaLibertyCell> liberty = std::nullopt;
   std::optional<std::vector<int32_t>> pin_layers = std::nullopt;
   ClockPinElectricalLimits electrical{};
+  bool default_port_cap_budget = false;
 };
 
 struct ClusterSynthInput

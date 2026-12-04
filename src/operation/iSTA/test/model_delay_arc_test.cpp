@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -8,6 +9,7 @@
 #include "DelayArcExtractor.hpp"
 #include "DelayCalculator.hpp"
 #include "Logger.hpp"
+#include "ModelExtractor.hpp"
 #include "PathAnalyzer.hpp"
 #include "PathChecker.hpp"
 #include "sdc/ExceptionMatcher.hpp"
@@ -176,11 +178,94 @@ void testExtraction()
   require(extract(db, AnalysisType::kMin) == minimum, "minimum Liberty arcs lost a source, transition, delay or sense");
   require(extract(db, AnalysisType::kMax) == maximum && reports() == before, "extraction changed reports or retained stale results");
 }
+
+void addCellLoadPin(Database& db, const std::string& net_name, const std::string& inst_name, const std::string& cell_name,
+                    const std::string& pin_name, double pin_cap_pf)
+{
+  auto& cell = db.liberty().get_cell_map()[cell_name];
+  cell.get_cell_name() = cell_name;
+  auto& liberty_port = cell.get_port_map()[pin_name];
+  liberty_port.set_port_name(pin_name);
+  liberty_port.set_capacitance(pin_cap_pf);
+
+  auto& inst = db.network().instances()[inst_name];
+  inst.set_instance_name(inst_name);
+  inst.set_cell_name(cell_name);
+
+  const std::string full_name = inst_name + ":" + pin_name;
+  auto& pin = db.network().pins()[full_name];
+  pin.set_full_name(full_name);
+  pin.set_pin_name(pin_name);
+  pin.set_instance_name(inst_name);
+  pin.set_net_name(net_name);
+  pin.set_is_port(false);
+  pin.set_direction(PinDirection::kInput);
+
+  auto& net = db.network().nets()[net_name];
+  net.set_net_name(net_name);
+  net.get_load_pin_list().push_back(full_name);
+}
+
+void testPortCapacitance()
+{
+  Database db;
+  Config config;
+  db.network().setName("etm_block");
+
+  // 1. Input port with matched lumped + node_map SPEF (uses lumped without double counting).
+  addPort(db, "clk_lumped", PinDirection::kInput);
+  db.network().pins()["clk_lumped"].set_net_name("clk_lumped");
+  db.network().nets()["clk_lumped"].set_net_name("clk_lumped");
+  addCellLoadPin(db, "clk_lumped", "u_lump", "BUF_LUMP", "A", 0.010);
+  auto& lump_spef = db.parasitics().nets()["clk_lumped"];
+  lump_spef.set_net_name("clk_lumped");
+  lump_spef.set_lumped_capacitance(0.025);
+  lump_spef.get_node_map()["clk_lumped"].set_capacitance(0.015);
+  lump_spef.get_node_map()["u_lump:A"].set_capacitance(0.010);
+
+  // 2. Input port with distributed node_map SPEF only (lumped == 0).
+  addPort(db, "clk_dist", PinDirection::kInput);
+  db.network().pins()["clk_dist"].set_net_name("clk_dist");
+  db.network().nets()["clk_dist"].set_net_name("clk_dist");
+  addCellLoadPin(db, "clk_dist", "u_dist", "BUF_DIST", "A", 0.012);
+  auto& dist_spef = db.parasitics().nets()["clk_dist"];
+  dist_spef.set_net_name("clk_dist");
+  dist_spef.get_node_map()["clk_dist"].set_capacitance(0.018);
+  dist_spef.get_node_map()["u_dist:A"].set_capacitance(0.007);
+
+  // 3. Input port without SPEF entry (pin cap only).
+  addPort(db, "clk_no_spef", PinDirection::kInput);
+  db.network().pins()["clk_no_spef"].set_net_name("clk_no_spef");
+  db.network().nets()["clk_no_spef"].set_net_name("clk_no_spef");
+  addCellLoadPin(db, "clk_no_spef", "u_nospef", "BUF_NOSPEF", "A", 0.008);
+
+  // 4. Output port with matched SPEF and internal feedback load (must remain 0.0).
+  addPort(db, "out_port", PinDirection::kOutput);
+  db.network().pins()["out_port"].set_net_name("out_net");
+  db.network().nets()["out_net"].set_net_name("out_net");
+  addCellLoadPin(db, "out_net", "u_out_fb", "BUF_OUT", "A", 0.015);
+  auto& out_spef = db.parasitics().nets()["out_net"];
+  out_spef.set_net_name("out_net");
+  out_spef.set_lumped_capacitance(0.030);
+
+  DelayCalculator delay(db, config);
+  PathChecker check(db, delay);
+  TimingModel model = ModelExtractor(db, check).extract();
+  require(!model.get_lib_list().empty(), "expected extracted timing model libraries");
+  for (auto& lib : model.get_lib_list()) {
+    auto& ports = lib.get_port_map();
+    require(std::abs(ports.at("clk_lumped").get_capacitance() - 0.035) < 1e-12, "lumped SPEF wire cap mismatch");
+    require(std::abs(ports.at("clk_dist").get_capacitance() - 0.037) < 1e-12, "distributed SPEF wire cap mismatch");
+    require(std::abs(ports.at("clk_no_spef").get_capacitance() - 0.008) < 1e-12, "missing-SPEF port cap mismatch");
+    require(std::abs(ports.at("out_port").get_capacitance()) < 1e-12, "output port must report zero input capacitance");
+  }
+}
 }  // namespace
 
 int main()
 {
   Logger::initInst();
   testExtraction();
+  testPortCapacitance();
   Logger::destroyInst();
 }

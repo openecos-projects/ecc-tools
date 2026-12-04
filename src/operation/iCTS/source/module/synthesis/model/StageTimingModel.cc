@@ -437,6 +437,36 @@ auto StageTimingModel::characterize(const DriverMaster& driver, const ClockRoute
   return makeMaster(driver, _reference_slew_ns, rc, cap_limit_pf, slew_limit_ns, _robust_slew_limit_ns);
 }
 
+auto StageTimingModel::unbufferedPortCapLimit(double source_cap_pf) const -> double
+{
+  if (!std::isfinite(source_cap_pf) || source_cap_pf <= 0.0) {
+    return source_cap_pf;
+  }
+  double min_safe_cap = std::numeric_limits<double>::infinity();
+  double max_safe_cap = 0.0;
+  double max_input_cap = 0.0;
+  for (const auto& master : _masters) {
+    const auto& cell = master.driver.liberty;
+    if (!cell.timing_arc.positive_unate) {
+      continue;
+    }
+    min_safe_cap = std::min(min_safe_cap, master.safe_cap_pf);
+    max_safe_cap = std::max(max_safe_cap, master.safe_cap_pf);
+    max_input_cap = std::max(max_input_cap, cell.input_cap_pf);
+  }
+  if (!std::isfinite(min_safe_cap) || max_safe_cap <= 0.0) {
+    return source_cap_pf;
+  }
+  // A standalone block's unbuffered primary clock input port has no Liberty driver
+  // model or explicit SDC port max_capacitance. Budget at most 1/3 of a parent
+  // clock stage's safe load (and no wider than the smallest clock buffer's safe
+  // cap), floored at two clock buffer input pins so tiny 1x buffers do not choke
+  // port closure.
+  const double share_ceiling = std::min(source_cap_pf, max_safe_cap) / 3.0;
+  const double entry_floor = std::min(source_cap_pf, 2.0 * max_input_cap);
+  return std::min(source_cap_pf, std::max(entry_floor, std::min(min_safe_cap, share_ceiling)));
+}
+
 auto StageTimingModel::evaluateDriver(const FastStaLibertyCell& cell, const EdgeValues& input_slew_ns, double output_load_pf, FastStaAnalysisKind analysis)
     -> std::optional<DriverTiming>
 {

@@ -432,10 +432,24 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   }
   const RouteEstimator routing(input.route_rc, input.obstructions, input.pin_access_obstructions, input.occupancy, input.technology);
   const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns, input.source.pin_layers);
+  std::optional<ClusterSynthInput> adjusted;
+  if (input.source.default_port_cap_budget && !input.source.liberty.has_value()) {
+    double port_budget = timing->unbufferedPortCapLimit(input.source.cap_limit_pf);
+    if (const auto min_entry_cap = placement.minSingleEntryCapFromSource(); min_entry_cap && *min_entry_cap > port_budget) {
+      port_budget = std::min(input.source.cap_limit_pf, *min_entry_cap * 1.1);
+    }
+    if (port_budget < input.source.cap_limit_pf) {
+      adjusted.emplace(input);
+      adjusted->source.cap_limit_pf = port_budget;
+      CTSLOG.info(Loc::current(), "Unbuffered primary port cap budget: root=", input.root_net->get_name(), ", source_cap_pf=", input.source.cap_limit_pf,
+                  ", port_budget_pf=", port_budget);
+    }
+  }
+  const auto& effective_input = adjusted ? *adjusted : input;
   std::vector<ClusterNode> nodes;
-  nodes.reserve(input.loads.size());
+  nodes.reserve(effective_input.loads.size());
   ArrivalFrontier frontier;
-  for (const auto& load : input.loads) {
+  for (const auto& load : effective_input.loads) {
     frontier.emplace(load.arrival_max_ns, nodes.size());
     nodes.emplace_back();
     nodes.back().load = load;
@@ -444,7 +458,7 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   AssignmentWork work;
   DriverAnchorPullStats local_pulls;
   auto& pulls = clock_pulls != nullptr ? *clock_pulls : local_pulls;
-  if (auto direct_build = tryDirectSingleLoadClosure(input, routing, placement, *timing, nodes, work, metrics)) {
+  if (auto direct_build = tryDirectSingleLoadClosure(effective_input, routing, placement, *timing, nodes, work, metrics)) {
     return std::move(*direct_build);
   }
   // Establish the leaf stage before source closure or arrival-driven ascent.
@@ -457,8 +471,8 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
     }
   }
   if ((!leaves.cohorts[0].empty() || !leaves.cohorts[1].empty())
-      && (!BuildTreeLevel(input, *timing, routing, placement, nodes, leaves, work)
-          || !ascend(routing, placement, leaves, frontier, nodes, pulls, false, input.target_skew_ns))) {
+      && (!BuildTreeLevel(effective_input, *timing, routing, placement, nodes, leaves, work)
+          || !ascend(routing, placement, leaves, frontier, nodes, pulls, false, effective_input.target_skew_ns))) {
     return failure("raw clock loads have no DRV-legal leaf stage");
   }
 
@@ -467,7 +481,7 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   while (!frontier.empty()) {
     const bool fits_source = frontier.size() <= root_max_fanout;
     if (fits_source) {
-      considerFrontierClosure(input, routing, placement, *timing, frontier, nodes, work, nullptr, state);
+      considerFrontierClosure(effective_input, routing, placement, *timing, frontier, nodes, work, nullptr, state);
       if (frontier.size() == 1U) {
         break;
       }
@@ -475,33 +489,33 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
     // Price source closures alongside ascent while the greedy level is available.
     const auto try_ascend = [&](AscentCohorts cohorts) -> bool {
       TreeLevel level{.cohorts = std::move(cohorts.loads)};
-      if (BuildTreeLevel(input, *timing, routing, placement, nodes, level, work)) {
+      if (BuildTreeLevel(effective_input, *timing, routing, placement, nodes, level, work)) {
         if (!fits_source && level.clusters[0].size() + level.clusters[1].size() < std::size_t{2U} * root_max_fanout) {
-          considerFrontierClosure(input, routing, placement, *timing, frontier, nodes, work, &level, state);
+          considerFrontierClosure(effective_input, routing, placement, *timing, frontier, nodes, work, &level, state);
         }
         if (ascend(routing, placement, level, frontier, nodes, pulls,
-                   state.best.has_value() || state.best_legal_mixed.has_value() || state.best_two_stage.has_value(), input.target_skew_ns)) {
+                   state.best.has_value() || state.best_legal_mixed.has_value() || state.best_two_stage.has_value(), effective_input.target_skew_ns)) {
           return true;
         }
       }
-      return advanceStalledFrontier(input, *timing, routing, placement, level.cohorts, frontier, nodes, cohorts.deferred_built);
+      return advanceStalledFrontier(effective_input, *timing, routing, placement, level.cohorts, frontier, nodes, cohorts.deferred_built);
     };
-    auto cohorts = levelCohorts(frontier, nodes, input.source.polarity, timing->stageDelay(), true);
+    auto cohorts = levelCohorts(frontier, nodes, effective_input.source.polarity, timing->stageDelay(), true);
     const bool deferred_built = cohorts.deferred_built;
     if (!try_ascend(std::move(cohorts))
-        && (!deferred_built || !try_ascend(levelCohorts(frontier, nodes, input.source.polarity, timing->stageDelay(), false)))) {
+        && (!deferred_built || !try_ascend(levelCohorts(frontier, nodes, effective_input.source.polarity, timing->stageDelay(), false)))) {
       break;
     }
     frontiers += "->" + std::to_string(frontier.size());
   }
   selectBestClosure(state);
-  CTSLOG.info(Loc::current(), "UnifiedCluster frontiers: root=", input.root_net->get_name(), ", frontiers=", frontiers);
-  CTSLOG.info(Loc::current(), "UnifiedCluster direct closure rejections: root=", input.root_net->get_name(), ", fanout=", state.direct_rejections.fanout,
-              ", polarity=", state.direct_rejections.polarity, ", route=", state.direct_rejections.route, ", cap=", state.direct_rejections.cap,
-              ", driver_model=", state.direct_rejections.driver_model, ", driver_slew=", state.direct_rejections.driver_slew,
-              ", child_slew=", state.direct_rejections.child_slew);
+  CTSLOG.info(Loc::current(), "UnifiedCluster frontiers: root=", effective_input.root_net->get_name(), ", frontiers=", frontiers);
+  CTSLOG.info(Loc::current(), "UnifiedCluster direct closure rejections: root=", effective_input.root_net->get_name(),
+              ", fanout=", state.direct_rejections.fanout, ", polarity=", state.direct_rejections.polarity, ", route=", state.direct_rejections.route,
+              ", cap=", state.direct_rejections.cap, ", driver_model=", state.direct_rejections.driver_model,
+              ", driver_slew=", state.direct_rejections.driver_slew, ", child_slew=", state.direct_rejections.child_slew);
   if (state.best) {
-    return materializeBestClosure(input, nodes, state, work, metrics, pulls);
+    return materializeBestClosure(effective_input, nodes, state, work, metrics, pulls);
   }
   return failure("no polarity-compatible, DRV-legal FLUTE clock tree could be closed");
 }

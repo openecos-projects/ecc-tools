@@ -1640,7 +1640,30 @@ TEST(CTSAPILifecycleTest, TimingDrivenConstructionRetainsNecessaryRepeatersWithi
   }
 }
 
-TEST(CTSAPILifecycleTest, PrimaryClockPortKeepsSingleSynthesizedEntryAfterOptimization)
+namespace {
+
+auto queryClockNetCapStatus(std::string_view clock_name, std::string_view net_name) -> std::optional<icts::FastStaCapStatus>
+{
+  const auto context = CTSDM.getClockTimingContext(std::string(clock_name), std::string(net_name));
+  if (!context.has_value()) {
+    return std::nullopt;
+  }
+  const auto& sta = CTSDM.getFastSTA();
+  const auto scope = sta.queryClockElectricalScope(*context);
+  if (!scope.has_value()) {
+    return std::nullopt;
+  }
+  for (const auto net_id : scope->net_ids) {
+    if (const auto cap = sta.queryCapStatus(*context, net_id); cap.has_value() && cap->net_name == net_name) {
+      return cap;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+TEST(CTSAPILifecycleTest, PrimaryClockPortAllowsLightMultiEntryWithinCalibratedCapBudget)
 {
   const std::vector<icts::Point<int>> positions{{2000, 2000}, {2500, 2000}, {3000, 2000}, {8000, 2000}, {8500, 2000}, {9000, 2000}};
   const ScopedNativeClockExternalIdb external_idb("primary_clock_entry", false, positions);
@@ -1660,18 +1683,84 @@ TEST(CTSAPILifecycleTest, PrimaryClockPortKeepsSingleSynthesizedEntryAfterOptimi
   ASSERT_NE(root->get_driver(), nullptr);
   EXPECT_TRUE(root->get_driver()->is_io());
   EXPECT_EQ(root->get_driver()->get_inst(), nullptr);
-  ASSERT_EQ(root->get_loads().size(), 1U);
-  const auto* entry = clock->findPropagationArc(root->get_loads().front());
-  ASSERT_NE(entry, nullptr);
-  EXPECT_EQ(entry->input_pin, root->get_loads().front());
-  EXPECT_EQ(entry->origin, icts::ClockPropagationOrigin::kSynthesized);
-  EXPECT_EQ(entry->kind, icts::ClockPropagationKind::kBuffer);
-  ASSERT_NE(entry->output_pin->get_net(), nullptr);
-  EXPECT_EQ(entry->output_pin->get_net()->get_loads().size(), 2U);
+  ASSERT_FALSE(root->get_loads().empty());
+  EXPECT_LE(root->get_loads().size(), 3U);
+  for (const auto* load : root->get_loads()) {
+    const auto* entry = clock->findPropagationArc(load);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->input_pin, load);
+    EXPECT_EQ(entry->origin, icts::ClockPropagationOrigin::kSynthesized);
+    EXPECT_EQ(entry->kind, icts::ClockPropagationKind::kBuffer);
+  }
+  const auto root_cap = queryClockNetCapStatus("native_clk", "clk_net");
+  if (!root_cap.has_value()) {
+    FAIL() << "Expected root_cap to be available";
+  }
+  EXPECT_LE(root_cap->load_cap_pf, 1.0 / 3.0 + 1e-6);
 
   auto* committed_root = dmInst->get_idb_design()->get_net_list()->find_net("clk_net");
   ASSERT_NE(committed_root, nullptr);
-  EXPECT_EQ(committed_root->get_instance_pin_list()->get_pin_list().size(), 1U);
+  EXPECT_EQ(committed_root->get_instance_pin_list()->get_pin_list().size(), root->get_loads().size());
+}
+
+TEST(CTSAPILifecycleTest, PrimaryClockPortEnforcesCalibratedCapBudgetThroughOptimization)
+{
+  const std::vector<icts::Point<int>> positions{
+      {2000, 2000},  {2500, 2000},  {3000, 2000},  {6000, 2000},  {6500, 2000},  {7000, 2000},
+      {10000, 2000}, {10500, 2000}, {11000, 2000}, {14000, 2000}, {14500, 2000}, {15000, 2000},
+  };
+  {
+    const ScopedNativeClockExternalIdb external_idb("primary_clock_budget", false, positions);
+    ASSERT_TRUE(external_idb.ready());
+    const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+    ASSERT_TRUE(init.ok()) << init.message;
+    CTSDM.getConfig().set_max_fanout(4U);
+    CTSDM.getConfig().set_max_cap(0.06);
+
+    const auto status = icts::CTSAPI::runCTS();
+    ASSERT_TRUE(status.ok()) << status.message;
+    ASSERT_TRUE(CTSDM.getOptimizationSummary().success);
+    const auto* clock = CTSDM.getDesign().findClock("native_clk", "clk_net");
+    ASSERT_NE(clock, nullptr);
+    const auto* root = clock->get_clock_source_net();
+    ASSERT_NE(root, nullptr);
+    // 4 leaf clusters would be >= 0.04 pF (> 0.02 pF port budget, though < 0.06 max_cap);
+    // both synthesis and optimization must preserve a bounded entry capacitance <= 0.02 pF.
+    EXPECT_LE(root->get_loads().size(), 2U);
+    const auto root_cap = queryClockNetCapStatus("native_clk", "clk_net");
+    if (!root_cap.has_value()) {
+      FAIL() << "Expected root_cap to be available";
+    }
+    EXPECT_LE(root_cap->load_cap_pf, 0.02 + 1e-6);
+  }
+  {
+    const ScopedNativeClockExternalIdb external_idb("primary_clock_explicit_sdc_cap", false, positions);
+    ASSERT_TRUE(external_idb.ready());
+    {
+      std::ofstream sdc_append(external_idb.configPath().parent_path() / "native.sdc", std::ios::app);
+      ASSERT_TRUE(sdc_append.is_open());
+      sdc_append << "set_max_capacitance 0.05 [get_ports clk_in]\n";
+    }
+    const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+    ASSERT_TRUE(init.ok()) << init.message;
+    CTSDM.getConfig().set_max_fanout(4U);
+    CTSDM.getConfig().set_max_cap(0.06);
+
+    const auto status = icts::CTSAPI::runCTS();
+    ASSERT_TRUE(status.ok()) << status.message;
+    ASSERT_TRUE(CTSDM.getOptimizationSummary().success);
+    const auto* clock = CTSDM.getDesign().findClock("native_clk", "clk_net");
+    ASSERT_NE(clock, nullptr);
+    const auto* root = clock->get_clock_source_net();
+    ASSERT_NE(root, nullptr);
+    const auto root_cap = queryClockNetCapStatus("native_clk", "clk_net");
+    if (!root_cap.has_value()) {
+      FAIL() << "Expected root_cap to be available";
+    }
+    EXPECT_GT(root->get_loads().size(), 2U);
+    EXPECT_GT(root_cap->load_cap_pf, 0.02);
+    EXPECT_LE(root_cap->load_cap_pf, 0.05 + 1e-6);
+  }
 }
 
 TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitFrontierAndRepeatsSafely)

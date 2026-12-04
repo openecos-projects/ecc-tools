@@ -4316,4 +4316,147 @@ TEST(UnifiedCluster, AdvanceIsolatedLoadPreservesDefaultInCoreLegAcrossMacroRowC
   EXPECT_LE(advance->output.get_y(), 170);
 }
 
+TEST(UnifiedCluster, UnbufferedPrimaryPortBudgetBoundsPortCapAndAllowsLightMultiEntry)
+{
+  // 1. Verify library-calibrated unbufferedPortCapLimit across master mixes.
+  {
+    ClusterFixture fixture({0, 40}, 4U);
+    auto light = makeMaster(false, 0.05);
+    light.liberty.cell_master = "BUF_LIGHT";
+    auto heavy = makeMaster(false, 0.20);
+    heavy.liberty.cell_master = "BUF_HEAVY";
+    fixture.input.masters = {light, heavy};
+    const auto timing = StageTimingModel::calibrate(fixture.input.masters, fixture.input.route_rc, fixture.input.max_cap_pf, fixture.input.max_slew_ns);
+    if (!timing.has_value()) {
+      FAIL() << "Expected calibrated timing";
+    }
+    EXPECT_NEAR(timing->unbufferedPortCapLimit(0.20), 0.05, 1e-6);
+
+    auto tiny = makeMaster(false, 0.005);
+    tiny.liberty.cell_master = "BUF_TINY";
+    fixture.input.masters = {tiny, heavy};
+    const auto tiny_timing = StageTimingModel::calibrate(fixture.input.masters, fixture.input.route_rc, fixture.input.max_cap_pf, fixture.input.max_slew_ns);
+    if (!tiny_timing.has_value()) {
+      FAIL() << "Expected calibrated tiny_timing";
+    }
+    EXPECT_NEAR(tiny_timing->unbufferedPortCapLimit(0.20), 0.02, 1e-6);
+
+    fixture.input.masters = {heavy};
+    const auto single_timing = StageTimingModel::calibrate(fixture.input.masters, fixture.input.route_rc, fixture.input.max_cap_pf, fixture.input.max_slew_ns);
+    if (!single_timing.has_value()) {
+      FAIL() << "Expected calibrated single_timing";
+    }
+    EXPECT_NEAR(single_timing->unbufferedPortCapLimit(0.20), 0.20 / 3.0, 1e-6);
+  }
+
+  // 2. Two nearby light clusters directly close onto the unbuffered primary port within budget.
+  {
+    ClusterFixture light_fixture({0, 40}, 3U);
+    light_fixture.input.source.default_port_cap_budget = true;
+    light_fixture.input.route_rc.capacitance_per_um_pf = 0.002;
+    light_fixture.input.route_rc.timing_capacitance_per_um_pf = 0.002;
+    for (const int y : {40, 60}) {
+      for (const int x : {20, 22, 24}) {
+        light_fixture.addLoad({x, y});
+      }
+    }
+    const auto tree = ClusterSynthesizer::build(light_fixture.input);
+    ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+    EXPECT_EQ(tree.output.tree_output.root_input_pins.size(), 2U);
+  }
+
+  // 3. Distant or wide clusters cannot exceed the port cap budget; only bounded entry branches attach directly.
+  {
+    ClusterFixture wide_fixture({0, 40}, 3U);
+    wide_fixture.input.source.default_port_cap_budget = true;
+    wide_fixture.input.route_rc.capacitance_per_um_pf = 0.002;
+    wide_fixture.input.route_rc.timing_capacitance_per_um_pf = 0.002;
+    for (const int y : {40, 100, 160, 220}) {
+      for (const int x : {250, 255, 260}) {
+        wide_fixture.addLoad({x, y});
+      }
+    }
+    const auto timing
+        = StageTimingModel::calibrate(wide_fixture.input.masters, wide_fixture.input.route_rc, wide_fixture.input.max_cap_pf, wide_fixture.input.max_slew_ns);
+    if (!timing.has_value()) {
+      FAIL() << "Expected calibrated timing";
+    }
+    const double budget = timing->unbufferedPortCapLimit(wide_fixture.input.source.cap_limit_pf);
+    const auto tree = ClusterSynthesizer::build(wide_fixture.input);
+    ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+    const RouteEstimator routing(wide_fixture.input.route_rc, wide_fixture.input.obstructions);
+    std::vector<ClockLoad> root_loads;
+    for (const auto* root_pin : tree.output.tree_output.root_input_pins) {
+      ASSERT_NE(root_pin, nullptr);
+      root_loads.push_back(ClockLoad{.kind = LoadKind::kBuiltBuffer, .access_geom = {.point = root_pin->get_location()}, .pin_cap_pf = 0.01});
+    }
+    const auto root_route = routing.measure(wide_fixture.input.source.point, root_loads);
+    if (!root_route.has_value()) {
+      FAIL() << "Expected root_route";
+    }
+    EXPECT_LE(std::max(root_route->physical_load_pf, root_route->timing_load_pf), budget + 1e-6);
+  }
+
+  // 4. An IO-ring placement keepout pushing the closest single entry beyond port budget still closes via reachability floor.
+  {
+    ClusterFixture io_ring({0, 40}, 4U, 500, 10);
+    io_ring.input.source.default_port_cap_budget = true;
+    io_ring.input.route_rc.capacitance_per_um_pf = 0.002;
+    io_ring.input.route_rc.timing_capacitance_per_um_pf = 0.002;
+    io_ring.input.placement.blockages.push_back({.bounds = {0, 0, 350, 500}});
+    for (const int x : {380, 385, 390}) {
+      io_ring.addLoad({x, 40});
+    }
+    const auto tree = ClusterSynthesizer::build(io_ring.input);
+    ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+    EXPECT_EQ(tree.output.tree_output.root_input_pins.size(), 1U);
+  }
+}
+
+TEST(UnifiedCluster, SingleMacroLeafUsesPhysicalPinAccessWhenPinEdgeIsPinchedInRouter)
+{
+  const ClockRouteSegmentRc rc{
+      .dbu_per_um = 1000, .resistance_per_um_ohm = 0.914, .capacitance_per_um_pf = 0.00020067, .timing_capacitance_per_um_pf = 0.00020067};
+  constexpr icts::ClockWireRect macro1{179700, 179700, 422500, 423700};
+  constexpr icts::ClockWireRect macro2{471700, 179700, 648100, 357100};
+  constexpr icts::ClockWireRect pinched_vertical{179700, 179700, 648100, 357100};
+  const ClockRouteObstructions obstructions{.vertical_blocked = {macro1, pinched_vertical}, .horizontal_blocked = {macro1, macro2}};
+  const ClockRouteObstructions pin_access{.vertical_blocked = {macro1, macro2}, .horizontal_blocked = {macro1, macro2}};
+  const RouteEstimator routing(rc, obstructions, pin_access);
+
+  // 1. Dedicated single-macro leaf whose physical pin edge (x=471700) is buried by the
+  // halo-pinched slab in obstructions routes directly via physical macro OBS (~132 um).
+  const ClockLoad macro_pin{
+      .kind = LoadKind::kSinkMacro,
+      .access_geom = {.point = {472275, 259300}},
+      .pin_cap_pf = 0.0339,
+      .slew_limit_ns = 0.5,
+  };
+  const auto macro_leaf = routing.measure({472340, 390270}, std::span(&macro_pin, 1U));
+  ASSERT_TRUE(macro_leaf.has_value());
+  EXPECT_NEAR(macro_leaf->wirelength_um, 132.185, 1.0);
+
+  // 2. Non-macro trunk crossing the pinched channel still detours around the pinched slab.
+  const ClockLoad trunk_load{
+      .kind = LoadKind::kBuiltBuffer,
+      .access_geom = {.point = {450000, 100000}},
+      .pin_cap_pf = 0.01,
+      .slew_limit_ns = 0.5,
+  };
+  const auto trunk_route = routing.measure({450000, 390000}, std::span(&trunk_load, 1U));
+  ASSERT_TRUE(trunk_route.has_value());
+  EXPECT_GT(trunk_route->wirelength_um, 400.0);
+
+  // 3. Dedicated single-macro leaf on an unpinched face preserves existing max(route, access) behavior.
+  const ClockLoad unpinched_pin{
+      .kind = LoadKind::kSinkMacro,
+      .access_geom = {.point = {180275, 292700}},
+      .pin_cap_pf = 0.0218,
+      .slew_limit_ns = 0.5,
+  };
+  const auto unpinched_leaf = routing.measure({180275, 454200}, std::span(&unpinched_pin, 1U));
+  ASSERT_TRUE(unpinched_leaf.has_value());
+  EXPECT_NEAR(unpinched_leaf->wirelength_um, 162.65, 1.0);
+}
+
 }  // namespace

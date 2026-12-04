@@ -111,6 +111,7 @@ class StageTimingModel
   [[nodiscard]] auto stageDelay() const -> double { return _stage_delay_ns; }
   [[nodiscard]] auto bufferedDelayPerUm() const -> double { return _buffered_delay_ns_per_um; }
   [[nodiscard]] auto masters() const -> const std::vector<MasterTiming>& { return _masters; }
+  [[nodiscard]] auto unbufferedPortCapLimit(double source_cap_pf) const -> double;
 
   [[nodiscard]] auto characterize(const DriverMaster& driver, const ClockRouteSegmentRc& rc, double cap_limit_pf, double slew_limit_ns) const
       -> std::optional<MasterTiming>;
