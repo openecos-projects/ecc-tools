@@ -1391,5 +1391,168 @@ TEST_F(ClockSourceNormalizationFixtureInterface, RejectsRewiringPreexistingRoute
   EXPECT_EQ(mux_out_idb->get_load_pins().size(), original_load_count);
 }
 
+TEST_F(ClockSourceNormalizationFixtureInterface, UnbufferedUpstreamInverterVetoesMuxMoveExceedingCapOrSlewAtMovedCoordinates)
+{
+  buildDistribution({500, 1800}, false);
+  for (const auto* name : {"M1", "M2"}) {
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(_layout.get_layers()->find_layer(name));
+    ASSERT_NE(layer, nullptr);
+    layer->set_edge_capacitance(0.02);
+  }
+  using Direction = idb::IdbConnectDirection;
+  auto* weak_inv = addMaster("WEAK_INV", {{"A", Direction::kInput}, {"Y", Direction::kOutput}});
+  ASSERT_NE(weak_inv, nullptr);
+  setGeometry(*weak_inv, 100, 10);
+  auto* inv = addInstance("u_inv", weak_inv, 100, 1800);
+  ASSERT_NE(inv, nullptr);
+  inv->set_status(idb::IdbPlacementStatus::kPlaced);
+  inv->set_orient(idb::IdbOrient::kN_R0);
+  instPin(inv, "A")->set_average_coordinate(110, 1810);
+  instPin(inv, "Y")->set_average_coordinate(120, 1810);
+
+  auto* mux_in = instPin(_mux, "A1");
+  ASSERT_TRUE(_idb_design.disconnectPinFromNet(mux_in));
+  connect("clk", {instPin(inv, "A")});
+  connect("inv_out", {instPin(inv, "Y"), mux_in});
+
+  icts::ClockTraceClockTarget clock_target;
+  clock_target.clock_name = "clk";
+  clock_target.clock_net_name = "clk";
+  clock_target.terminal_net_names = {"mux_out"};
+  clock_target.propagation_steps = {{.clock_name = "clk",
+                                     .inst_name = "u_inv",
+                                     .input_pin_name = "A",
+                                     .output_pin_name = "Y",
+                                     .input_net_name = "clk",
+                                     .output_net_name = "inv_out",
+                                     .kind = icts::ClockTracePropagationKind::kInverter,
+                                     .ownership_reason = "sdc_reachable_owned_transition"},
+                                    {.clock_name = "clk",
+                                     .inst_name = "i_mux",
+                                     .input_pin_name = "A1",
+                                     .output_pin_name = "Z",
+                                     .input_net_name = "inv_out",
+                                     .output_net_name = "mux_out",
+                                     .kind = icts::ClockTracePropagationKind::kClockMux,
+                                     .ownership_reason = "sdc_reachable_owned_transition"}};
+  ASSERT_TRUE(_wrapper.readTraceClockTargets(_design, {clock_target}));
+  ASSERT_EQ(_design.get_clocks().size(), 1U);
+  auto* clock = _design.get_clocks().front();
+  ASSERT_NE(clock, nullptr);
+
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
+  EXPECT_EQ(_design.findInst("i_mux")->get_cell_master(), "MUX2_X1");
+  EXPECT_EQ(_design.findInst("i_mux")->get_location(), (icts::Point<int>{500, 1800}));
+}
+
+TEST_F(ClockSourceNormalizationFixtureInterface, BufferedBoundaryStageUpstreamAllowsMuxMoveBeyondUnbufferedDriverReach)
+{
+  buildDistribution({500, 1800}, true);
+  for (const auto* name : {"M1", "M2"}) {
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(_layout.get_layers()->find_layer(name));
+    ASSERT_NE(layer, nullptr);
+    layer->set_edge_capacitance(0.04);
+  }
+  _config.set_max_cap(0.25);
+
+  auto* pad = _idb_design.get_instance_list()->find_instance("clock_pad");
+  ASSERT_NE(pad, nullptr);
+  pad->get_cell_master()->set_type(idb::CellMasterType::kPad);
+  auto* pad_in = instPin(pad, "PAD");
+  ASSERT_NE(pad_in, nullptr);
+  pad_in->set_average_coordinate(0, 1800);
+  connect("clk_pad_in", {addClockPort("clk_in", 0, 1800), pad_in});
+
+  icts::ClockTraceClockTarget clock_target;
+  clock_target.clock_name = "clk";
+  clock_target.clock_net_name = "clk_pad_in";
+  clock_target.terminal_net_names = {"mux_out"};
+  clock_target.propagation_steps = {{.clock_name = "clk",
+                                     .inst_name = "clock_pad",
+                                     .input_pin_name = "PAD",
+                                     .output_pin_name = "C",
+                                     .input_net_name = "clk_pad_in",
+                                     .output_net_name = "clk",
+                                     .kind = icts::ClockTracePropagationKind::kIoPad,
+                                     .ownership_reason = "sdc_reachable_owned_transition"},
+                                    {.clock_name = "clk",
+                                     .inst_name = "i_mux",
+                                     .input_pin_name = "A1",
+                                     .output_pin_name = "Z",
+                                     .input_net_name = "clk",
+                                     .output_net_name = "mux_out",
+                                     .kind = icts::ClockTracePropagationKind::kClockMux,
+                                     .ownership_reason = "sdc_reachable_owned_transition"}};
+  ASSERT_TRUE(_wrapper.readTraceClockTargets(_design, {clock_target}));
+  ASSERT_EQ(_design.get_clocks().size(), 1U);
+  auto* clock = _design.get_clocks().front();
+  ASSERT_NE(clock, nullptr);
+
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
+  ASSERT_EQ(_design.preexisting_clock_edits().inst_edits.size(), 1U);
+  const auto& edit = _design.preexisting_clock_edits().inst_edits.at("i_mux");
+  EXPECT_EQ(edit.new_location, (icts::Point<int>{900, 650}));
+  EXPECT_EQ(edit.new_master, "MUX2_X2");
+}
+
+TEST_F(ClockSourceNormalizationFixtureInterface, ReceiverPinMaxTransitionVetoesMoveEvenWhenDriverDefaultTransitionIsLooser)
+{
+  buildDistribution({500, 1800}, false);
+  for (const auto* name : {"M1", "M2"}) {
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(_layout.get_layers()->find_layer(name));
+    ASSERT_NE(layer, nullptr);
+    layer->set_edge_capacitance(0.01);
+  }
+  _config.set_max_buf_tran(1.0);
+  _config.set_max_sink_tran(1.0);
+
+  using Direction = idb::IdbConnectDirection;
+  auto* weak_inv = addMaster("WEAK_INV", {{"A", Direction::kInput}, {"Y", Direction::kOutput}});
+  ASSERT_NE(weak_inv, nullptr);
+  setGeometry(*weak_inv, 100, 10);
+  auto* inv = addInstance("u_inv", weak_inv, 110, 1800);
+  ASSERT_NE(inv, nullptr);
+  inv->set_status(idb::IdbPlacementStatus::kPlaced);
+  inv->set_orient(idb::IdbOrient::kN_R0);
+  instPin(inv, "A")->set_average_coordinate(120, 1810);
+  instPin(inv, "Y")->set_average_coordinate(130, 1810);
+
+  auto* mux_in = instPin(_mux, "A1");
+  ASSERT_TRUE(_idb_design.disconnectPinFromNet(mux_in));
+  connect("clk", {instPin(inv, "A")});
+  connect("inv_out", {instPin(inv, "Y"), mux_in});
+
+  icts::ClockTraceClockTarget clock_target;
+  clock_target.clock_name = "clk";
+  clock_target.clock_net_name = "clk";
+  clock_target.terminal_net_names = {"mux_out"};
+  clock_target.propagation_steps = {{.clock_name = "clk",
+                                     .inst_name = "u_inv",
+                                     .input_pin_name = "A",
+                                     .output_pin_name = "Y",
+                                     .input_net_name = "clk",
+                                     .output_net_name = "inv_out",
+                                     .kind = icts::ClockTracePropagationKind::kInverter,
+                                     .ownership_reason = "sdc_reachable_owned_transition"},
+                                    {.clock_name = "clk",
+                                     .inst_name = "i_mux",
+                                     .input_pin_name = "A1",
+                                     .output_pin_name = "Z",
+                                     .input_net_name = "inv_out",
+                                     .output_net_name = "mux_out",
+                                     .kind = icts::ClockTracePropagationKind::kClockMux,
+                                     .ownership_reason = "sdc_reachable_owned_transition"}};
+  ASSERT_TRUE(_wrapper.readTraceClockTargets(_design, {clock_target}));
+  ASSERT_EQ(_design.get_clocks().size(), 1U);
+  auto* clock = _design.get_clocks().front();
+  ASSERT_NE(clock, nullptr);
+
+  EXPECT_TRUE(icts::ConditionClockNetwork(_design, *clock, _wrapper, _config).empty());
+  EXPECT_TRUE(_design.preexisting_clock_edits().inst_edits.empty());
+  EXPECT_EQ(_design.findInst("i_mux")->get_cell_master(), "MUX2_X1");
+  EXPECT_EQ(_design.findInst("i_mux")->get_location(), (icts::Point<int>{500, 1800}));
+}
+
 }  // namespace
 }  // namespace icts_test
