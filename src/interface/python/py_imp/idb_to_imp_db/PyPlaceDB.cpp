@@ -47,10 +47,18 @@ double intersectArea(Box const& b1, Box const& b2)
   return dist[0] * dist[1];
 }
 
-bool isInvailidNet(IdbNet* net, bool /*with_sta*/)
+bool isInvailidNet(IdbNet* net, bool with_sta)
 {
-  return net->is_ground() || net->is_power() || net->is_pdn()
-         || net->get_instance_pin_list()->get_pin_list().size() == 0;
+  if (net == nullptr || net->is_ground() || net->is_power() || net->is_pdn()) {
+    return true;
+  }
+  if (net->get_instance_pin_list() != nullptr && !net->get_instance_pin_list()->get_pin_list().empty()) {
+    return false;
+  }
+  // Keep IO-to-IO feedthrough nets (e.g. `assign aux_o = aux_i;`) when STA
+  // is active so constrained endpoints stay in placement pin maps.
+  const auto io_pin_count = net->get_io_pins() != nullptr ? net->get_io_pins()->get_pin_list().size() : 0;
+  return !(with_sta && io_pin_count >= 2);
 }
 
 bool getConnectedPadCoordinate(IdbPin* io_pin, int32_t& x, int32_t& y)
