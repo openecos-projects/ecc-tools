@@ -26,8 +26,8 @@
 #include <utility>
 #include <vector>
 
-#include "TransitionFilter.hpp"
 #include "../PathStatePruning.hpp"
+#include "TransitionFilter.hpp"
 #include "network/Network.hpp"
 #include "sdc/ExceptionMatcher.hpp"
 
@@ -224,7 +224,7 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
     if (!shared_arc_delay)
       shared_arc_delay = _path_query.getDataArcDelay(arc, analysis_type, input_trans_type, output_trans_type);
     const double arc_delay = *shared_arc_delay;
-    const auto launch_arrival = _path_query.resolveDataArcLaunchArrival(arc, source_path_state, analysis_type);
+    const auto launch_arrival = _path_query.resolveDataArcLaunchArrival(arc, source_path_state, analysis_type, output_trans_type, arc_delay);
     if (!launch_arrival) {
       continue;
     }
