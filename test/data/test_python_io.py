@@ -148,3 +148,83 @@ def test_native_buffer_topology_round_trip_and_digest_rejection(test_roots):
         timeout=120,
         input_overrides={"verilog": result.output_path("verilog")},
     )
+
+
+def _write_netlist_eco_design(root):
+    (root / "tech.lef").write_text(
+        "VERSION 5.8 ;\nBUSBITCHARS \"[]\" ;\nDIVIDERCHAR \"/\" ;\n"
+        "UNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n"
+        "MANUFACTURINGGRID 0.005 ;\nLAYER Metal1\n  TYPE ROUTING ;\n  DIRECTION HORIZONTAL ;\n"
+        "  PITCH 0.2 ;\n  WIDTH 0.1 ;\nEND Metal1\n",
+        encoding="utf-8",
+    )
+    cell = (
+        "MACRO {name}\n  CLASS CORE ;\n  SIZE 1.0 BY 1.0 ;\n"
+        "  PIN A\n    DIRECTION INPUT ;\n    PORT\n      LAYER Metal1 ;\n"
+        "        RECT 0.1 0.1 0.2 0.2 ;\n    END\n  END A\n"
+        "  PIN Y\n    DIRECTION OUTPUT ;\n    PORT\n      LAYER Metal1 ;\n"
+        "        RECT 0.8 0.1 0.9 0.2 ;\n    END\n  END Y\nEND {name}\n"
+    )
+    (root / "cells.lef").write_text(
+        "VERSION 5.8 ;\nBUSBITCHARS \"[]\" ;\nDIVIDERCHAR \"/\" ;\n"
+        "UNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n"
+        + cell.format(name="INV2")
+        + cell.format(name="BUF2")
+        + "END LIBRARY\n",
+        encoding="utf-8",
+    )
+    (root / "top.def").write_text(
+        "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN top ;\n"
+        "UNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 10000 10000 ) ;\n"
+        "PINS 2 ;\n- a + NET a + DIRECTION INPUT + USE SIGNAL ;\n"
+        "- y + NET y + DIRECTION OUTPUT + USE SIGNAL ;\nEND PINS\n"
+        "COMPONENTS 2 ;\n- u0 INV2 + PLACED ( 0 0 ) N ;\n"
+        "- u1 BUF2 + PLACED ( 2000 0 ) N ;\nEND COMPONENTS\n"
+        "NETS 3 ;\n- a ( PIN a ) ( u0 A ) ;\n- n1 ( u0 Y ) ( u1 A ) ;\n"
+        "- y ( u1 Y ) ( PIN y ) ;\nEND NETS\nEND DESIGN\n",
+        encoding="utf-8",
+    )
+    (root / "db_ecc.json").write_text(
+        json.dumps(
+            {
+                "INPUT": {
+                    "tech_lef_path": "tech.lef",
+                    "lef_paths": ["cells.lef"],
+                    "def_path": "top.def",
+                    "verilog_path": "",
+                    "lib_path": [],
+                    "sdc_path": "",
+                    "spef": "",
+                },
+                "OUTPUT": {"output_dir_path": "./output"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_netlist_eco_primitives_move_and_query_pins(tmp_path, monkeypatch):
+    """The ECO netlist primitives: read net pins, rewire one pin, detach one pin."""
+    _write_netlist_eco_design(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    ecc_py.reset_data()
+    try:
+        assert ecc_py.idb_init("db_ecc.json")
+        assert sorted(ecc_py.net_pin_names("n1")) == ["u0/Y", "u1/A"]
+        assert sorted(ecc_py.net_pin_names("a")) == ["PIN/a", "u0/A"]
+
+        # Cut u1/A off n1 onto a new net: one call moves the pin.
+        assert ecc_py.create_net("n1_eco")
+        assert ecc_py.connect_pin_to_net("u1", "A", "n1_eco")
+        assert ecc_py.net_pin_names("n1") == ["u0/Y"]
+        assert ecc_py.net_pin_names("n1_eco") == ["u1/A"]
+
+        # Reconnecting moves it back; a second detach fails closed.
+        assert ecc_py.connect_pin_to_net("u1", "A", "n1")
+        assert sorted(ecc_py.net_pin_names("n1")) == ["u0/Y", "u1/A"]
+        assert ecc_py.disconnect_pin_from_net("u1", "A")
+        assert ecc_py.net_pin_names("n1") == ["u0/Y"]
+        assert not ecc_py.disconnect_pin_from_net("u1", "A")
+        assert not ecc_py.connect_pin_to_net("missing", "A", "n1")
+    finally:
+        ecc_py.reset_data()

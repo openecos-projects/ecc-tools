@@ -92,6 +92,62 @@ bool idbCreateNet(const std::string& net_name, const std::string& conn_type)
   IdbNet* net = dmInst->createNet(net_name, type);
   return net;
 }
+
+// Netlist ECO primitives: attach and detach one instance pin, and read the
+// pins a net carries. connectPinToNet moves a pin that is already on another
+// net, so a rewire is one call per pin.
+bool idbConnectPinToNet(const std::string& inst_name, const std::string& pin_name, const std::string& net_name)
+{
+  auto* design = dmInst->get_idb_design();
+  if (design == nullptr) {
+    return false;
+  }
+  IdbInstance* inst = design->get_instance_list()->find_instance(inst_name);
+  IdbNet* net = design->get_net_list()->find_net(net_name);
+  if (inst == nullptr || net == nullptr) {
+    return false;
+  }
+  IdbPin* pin = inst->get_pin_list()->find_pin(pin_name);
+  return pin != nullptr && design->connectPinToNet(pin, net);
+}
+
+bool idbDisconnectPinFromNet(const std::string& inst_name, const std::string& pin_name)
+{
+  auto* design = dmInst->get_idb_design();
+  if (design == nullptr) {
+    return false;
+  }
+  IdbInstance* inst = design->get_instance_list()->find_instance(inst_name);
+  if (inst == nullptr) {
+    return false;
+  }
+  IdbPin* pin = inst->get_pin_list()->find_pin(pin_name);
+  return pin != nullptr && pin->get_net() != nullptr && design->disconnectPinFromNet(pin);
+}
+
+std::vector<std::string> idbNetPinNames(const std::string& net_name)
+{
+  std::vector<std::string> names;
+  auto* design = dmInst->get_idb_design();
+  if (design == nullptr) {
+    return names;
+  }
+  IdbNet* net = design->get_net_list()->find_net(net_name);
+  if (net == nullptr) {
+    return names;
+  }
+  for (IdbPin* pin : net->get_instance_pin_list()->get_pin_list()) {
+    if (pin != nullptr && pin->get_instance() != nullptr) {
+      names.push_back(pin->get_instance()->get_name() + "/" + pin->get_pin_name());
+    }
+  }
+  for (IdbPin* pin : net->get_io_pins()->get_pin_list()) {
+    if (pin != nullptr) {
+      names.push_back("PIN/" + pin->get_pin_name());
+    }
+  }
+  return names;
+}
 idm::DataManager* getDMInst()
 {
   return dmInst;
