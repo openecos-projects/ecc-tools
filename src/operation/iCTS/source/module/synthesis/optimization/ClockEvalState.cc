@@ -347,6 +347,14 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
   if (const auto fanout = limits.fanouts.find(branch.net); fanout != limits.fanouts.end() && fanout->second.constraint_available) {
     branch.fanout_limit = static_cast<std::size_t>(fanout->second.max_fanout);
   }
+  if (pin->is_io() && pin->get_inst() == nullptr && arc == nullptr && net.get_loads().size() == 1U) {
+    const auto* single_load = net.get_loads().front();
+    const auto* load_arc = clock.findPropagationArc(single_load);
+    if (load_arc != nullptr && load_arc->input_pin == single_load && load_arc->origin == ClockPropagationOrigin::kSynthesized) {
+      // Optimizer children represent active loads only. Preserve the single entry stage's fanout at the port.
+      branch.fanout_limit = std::min<std::size_t>(branch.fanout_limit, 1U);
+    }
+  }
   const auto cap = limits.caps.find(branch.net);
   if (cap != limits.caps.end()) {
     branch.cap_pf = cap->second.load_cap_pf - cap->second.coplanar_miller_cap_pf.value_or(0.0);
