@@ -63,6 +63,9 @@ struct NetParasitics
   double physical_load_pf = 0.0;
   double timing_load_pf = 0.0;
   std::vector<double> elmore_ns;
+  // Additional physical coupling if all neighboring tracks along this route are occupied.
+  ClockWireCoupling remaining_coupling{};
+  [[nodiscard]] auto fullTrackLoadPf() const -> double { return physical_load_pf + remaining_coupling.physicalPf(); }
 };
 
 struct MasterTiming

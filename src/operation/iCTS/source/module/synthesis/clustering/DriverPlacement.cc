@@ -215,6 +215,12 @@ auto DriverPlacement::certify(const MasterTiming& master, const DriverAnchor& an
   if (!route || (robust && route->wirelength_um > master.safe_wirelength_um) || std::max(route->physical_load_pf, route->timing_load_pf) > cap_limit) {
     return std::nullopt;
   }
+  // A trunk receiver drives another stage. Check the calibrated stage operating
+  // point under a fully occupied neighborhood before relying on a shorter hop.
+  if (robust && enforce_trunk_slew && route->fullTrackLoadPf() > cap_limit
+      && std::ranges::any_of(loads, [](const auto& load) -> bool { return load.kind == LoadKind::kBuiltBuffer; })) {
+    return std::nullopt;
+  }
   const std::optional<double> trunk_wire_slew_limit
       = (robust && enforce_trunk_slew) ? std::optional{RobustTrunkWireSlewLimit(_timing->robustSlewLimit())} : std::nullopt;
   const auto window = evaluateSite(master.driver, *_timing, *route, loads, slew_limit, trunk_wire_slew_limit);

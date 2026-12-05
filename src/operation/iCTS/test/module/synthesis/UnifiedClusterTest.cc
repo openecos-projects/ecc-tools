@@ -506,6 +506,9 @@ TEST(UnifiedCluster, PricesSpatialWireLoadsWithTheSameMetalFootprintAsFastSta)
     const double physical = 0.20 + 14 * 0.001 + 18 * 0.002 + vertical + coplanar;
     EXPECT_DOUBLE_EQ(route->physical_load_pf, physical);
     EXPECT_DOUBLE_EQ(route->timing_load_pf, physical + coplanar);
+    // The same geometry can acquire neighbors on both sides and on each adjacent layer.
+    const double full_track_load = 0.20 + 14 * 0.001 + 18 * 0.002 + 2 * 14 * 0.001 + 18 * 0.002;
+    EXPECT_DOUBLE_EQ(route->fullTrackLoadPf(), full_track_load);
     EXPECT_DOUBLE_EQ(route->elmore_ns.front(), 1e-3 * 5 * (0.20 + (physical + coplanar - 0.20) / 2));
   }
 }

@@ -115,6 +115,16 @@ auto registerWire(ViaSites& sites, const ClockWireTechnology* technology, const 
   }
 }
 
+auto spatialCoupling(const ClockWireCouplingLayer& layer, const ClockWireOccupancy& occupancy, long double area, long double perimeter, NetParasitics& net)
+    -> ClockWireCoupling
+{
+  const auto modeled = MeasureClockWireCoupling(layer, occupancy, area, perimeter);
+  const auto full = MeasureClockWireCoupling(layer, {1.0, 1.0}, area, perimeter);
+  net.remaining_coupling.vertical_pf += full.vertical_pf - modeled.vertical_pf;
+  net.remaining_coupling.coplanar_pf += full.coplanar_pf - modeled.coplanar_pf;
+  return modeled;
+}
+
 auto measureLeg(const Point<int>& start, const Point<int>& end, const ClockRouteSegmentRc& rc, const ClockWireOccupancyMap* occupancy, NetParasitics& net)
     -> WireLeg
 {
@@ -128,7 +138,7 @@ auto measureLeg(const Point<int>& start, const Point<int>& end, const ClockRoute
     const auto width = rc.metal_width_um;
     const auto area = width * (length + width);
     const auto perimeter = 2.0 * (length + 2.0 * width);
-    const auto coupling = MeasureClockWireCoupling(layer, rho, area, perimeter);
+    const auto coupling = spatialCoupling(layer, rho, area, perimeter, net);
     physical_cap = area * layer.area_capacitance_pf_per_um2 + perimeter * layer.edge_capacitance_pf_per_um + coupling.physicalPf();
     timing_cap = physical_cap + coupling.coplanar_pf;
   }
@@ -278,7 +288,7 @@ auto RouteEstimator::measureViaStack(const Point<int>& point, std::size_t low, s
     const auto& below_high = layer == low ? metal.upper : metal.joined;
     const auto& shape = layer == high ? metal.lower : below_high;
     const auto& coefficients = metal.coupling;
-    const auto coupled = MeasureClockWireCoupling(coefficients, rho, shape.area_um2, shape.perimeter_um);
+    const auto coupled = _occupancy ? spatialCoupling(coefficients, rho, shape.area_um2, shape.perimeter_um, net) : ClockWireCoupling{};
     const auto physical
         = static_cast<double>(shape.area_um2 * coefficients.area_capacitance_pf_per_um2 + shape.perimeter_um * coefficients.edge_capacitance_pf_per_um)
           + coupled.physicalPf();
