@@ -28,9 +28,11 @@ namespace irt {
 class GRSupplyTrial
 {
  public:
+  void clear();
   void capture(const GRGridGraph& grid);
   void smooth(const GRParams& params);
   void applyReserve(GRGridGraph& grid, const GRParams& params) const;
+  double getSmoothedUsage(int32_t layer_idx, int32_t x, int32_t y) const;
 
  private:
   double getReserveTrack(const GRWireEdge& edge, double smoothed_usage, const GRParams& params) const;

@@ -62,8 +62,13 @@ void RuleValidator::verifyCutEOLSpacing(RVCluster& rv_cluster)
   // Build EOL edges only for polygons reached by active cuts.
   std::map<int32_t, std::map<int32_t, std::map<PlanarRect, int32_t, CmpPlanarRectByXASC>>> layer_net_eol_edge_map;
   std::map<int32_t, std::vector<int32_t>> layer_polygon_checked_eol_width_map;
+  std::vector<CutData> cut_hit_list;
+  std::vector<CutData> overlap_cut_list;
 
   for (const auto& [cut_layer_idx, cut_layer_data] : layer_data) {
+    if (!rv_cluster.checksCutLayer(cut_layer_idx, true)) {
+      continue;
+    }
     if (cut_layer_data.cut_pool.empty()) {
       continue;
     }
@@ -85,6 +90,12 @@ void RuleValidator::verifyCutEOLSpacing(RVCluster& rv_cluster)
     int32_t eol_spacing = cut_eol_spacing_rule.eol_spacing;
     int32_t eol_prl = cut_eol_spacing_rule.eol_prl;
     int32_t eol_prl_spacing = cut_eol_spacing_rule.eol_prl_spacing;
+    if (eol_spacing <= 0 && eol_prl_spacing <= 0 && std::ranges::none_of(cut_to_adjacent_routing_map, [&](const auto& entry) {
+          return entry.first > cut_layer_idx && !entry.second.empty()
+                 && *std::max_element(entry.second.begin(), entry.second.end()) == routing_layer_idx;
+        })) {
+      continue;
+    }
     int32_t eol_width = cut_eol_spacing_rule.eol_width;
     int32_t smaller_overhang = cut_eol_spacing_rule.smaller_overhang;
     int32_t equal_overhang = cut_eol_spacing_rule.equal_overhang;
@@ -105,10 +116,10 @@ void RuleValidator::verifyCutEOLSpacing(RVCluster& rv_cluster)
       int32_t cut_net_idx = cut_data.net_idx;
       PlanarRect cut_rect = DRCUTIL.convertToPlanarRect(cut_data.rect);
 
-      std::vector<CutData> cut_hit_list;
+      cut_hit_list.clear();
       cut_layer_data.queryCuts(DRCUTIL.convertToGTLRectInt(DRCUTIL.getEnlargedRect(cut_rect, eol_prl_spacing)),
                                std::back_inserter(cut_hit_list));
-      std::vector<CutData> overlap_cut_list;
+      overlap_cut_list.clear();
       overlap_cut_list.reserve(cut_hit_list.size());
       for (const CutData& overlap_cut_data : cut_hit_list) {
         if (!isTrackableCut(overlap_cut_data) || cut_rect == DRCUTIL.convertToPlanarRect(overlap_cut_data.rect)) {
@@ -428,7 +439,7 @@ void RuleValidator::verifyCutEOLSpacing(RVCluster& rv_cluster)
               violation.set_layer_idx(violation_routing_layer_idx);
               violation.set_rect(violation_rect);
               violation.set_required_size(required_size);
-              rv_cluster.get_violation_list().push_back(violation);
+              rv_cluster.cutViolations(cut_layer_idx, true).push_back(violation);
             }
           }
         }

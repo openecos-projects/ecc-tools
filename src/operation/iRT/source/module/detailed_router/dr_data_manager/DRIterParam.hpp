@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <cstdint>
+
 namespace irt {
 
 class DRIterParam
@@ -55,11 +57,25 @@ class DRIterParam
   int32_t get_schedule_interval() const { return _schedule_interval; }
   double get_fixed_rect_unit() const { return _fixed_rect_unit; }
   double get_routed_rect_unit() const { return _routed_rect_unit; }
+  double get_effective_self_wire_unit() const { return _self_wire_unit > 0.0 ? _self_wire_unit : _routed_rect_unit; }
   double get_violation_unit() const { return _violation_unit; }
   int32_t get_max_routed_times() const { return _max_routed_times; }
   int32_t get_max_candidate_patch_num() const { return _max_candidate_patch_num; }
   bool get_all_violation_update() const { return _all_violation_update; }
   bool get_reroute_clean_box() const { return _reroute_clean_box; }
+  bool is_final_clean() const { return _final_clean; }
+  bool get_filter_minimal_clean_nets() const { return _final_clean; }
+  void set_self_wire_unit(double unit) { _self_wire_unit = unit; }
+  void set_final_clean(bool enabled = true) { _final_clean = enabled; }
+  bool get_allow_pin_short_jog() const { return _allow_pin_short_jog; }
+  void set_allow_pin_short_jog(bool enabled = true) { _allow_pin_short_jog = enabled; }
+  // Change one cleanup window's phase without mutating the shared schedule.
+  DRIterParam with_offset(int32_t offset) const
+  {
+    DRIterParam result = *this;
+    result._offset = offset;
+    return result;
+  }
 
  private:
   double _prefer_wire_unit = 0;
@@ -72,11 +88,14 @@ class DRIterParam
   int32_t _schedule_interval = -1;
   double _fixed_rect_unit = 0;
   double _routed_rect_unit = 0;
+  double _self_wire_unit = 0.0;
   double _violation_unit = 0;
   int32_t _max_routed_times = 0;
   int32_t _max_candidate_patch_num = 0;
   bool _all_violation_update = false;
   bool _reroute_clean_box = false;
+  bool _final_clean = false;
+  bool _allow_pin_short_jog = false;
 };
 
 }  // namespace irt

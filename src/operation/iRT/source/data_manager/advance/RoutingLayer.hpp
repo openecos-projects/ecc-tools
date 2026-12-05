@@ -35,11 +35,13 @@ class RoutingLayer
   int32_t get_layer_order() const { return _layer_order; }
   std::string& get_layer_name() { return _layer_name; }
   Direction& get_prefer_direction() { return _prefer_direction; }
+  Direction get_prefer_direction() const { return _prefer_direction; }
   ScaleAxis& get_track_axis() { return _track_axis; }
   int32_t get_min_width() const { return _min_width; }
   int32_t get_min_area() const { return _min_area; }
   int32_t get_notch_spacing() const { return _notch_spacing; }
   SpacingTable& get_prl_spacing_table() { return _prl_spacing_table; }
+  const SpacingTable& get_prl_spacing_table() const { return _prl_spacing_table; }
   int32_t get_eol_spacing() const { return _eol_spacing; }
   int32_t get_eol_ete() const { return _eol_ete; }
   int32_t get_eol_within() const { return _eol_within; }
@@ -60,13 +62,15 @@ class RoutingLayer
   bool isPreferH() const { return _prefer_direction == Direction::kHorizontal; }
   std::vector<ScaleGrid>& getXTrackGridList() { return _track_axis.get_x_grid_list(); }
   std::vector<ScaleGrid>& getYTrackGridList() { return _track_axis.get_y_grid_list(); }
+  const std::vector<ScaleGrid>& getXTrackGridList() const { return _track_axis.get_x_grid_list(); }
+  const std::vector<ScaleGrid>& getYTrackGridList() const { return _track_axis.get_y_grid_list(); }
   std::vector<ScaleGrid>& getPreferTrackGridList() { return isPreferH() ? getYTrackGridList() : getXTrackGridList(); }
   std::vector<ScaleGrid>& getNonPreferTrackGridList() { return isPreferH() ? getXTrackGridList() : getYTrackGridList(); }
-  int32_t getPRLSpacing(const PlanarRect& rect) { return getPRLSpacing(rect.getWidth()); }
-  int32_t getPRLSpacing(const int32_t width)
+  int32_t getPRLSpacing(const PlanarRect& rect) const { return getPRLSpacing(rect.getWidth()); }
+  int32_t getPRLSpacing(const int32_t width) const
   {
-    std::vector<int32_t>& width_list = _prl_spacing_table.get_width_list();
-    GridMap<int32_t>& width_parallel_length_map = _prl_spacing_table.get_width_parallel_length_map();
+    const auto& width_list = _prl_spacing_table.get_width_list();
+    const auto& width_parallel_length_map = _prl_spacing_table.get_width_parallel_length_map();
 
     int32_t width_idx = static_cast<int32_t>(width_list.size()) - 1;
     for (int32_t i = 1; i <= width_idx; i++) {

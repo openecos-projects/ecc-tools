@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -104,8 +105,11 @@ struct PolygonData
 
 struct RVRoutingNet
 {
-  // Source rectangles retain env/result provenance until isEnv is prepared.
-  GTLPolySetInt polyset;
+  bool has_env = false;
+  bool has_result = false;
+  bool has_obs = false;
+  bool has_non_obs = false;
+  bool result_is_special = false;
   std::vector<GTLRectInt> env_rect_list;
   std::vector<GTLRectInt> result_rect_list;
   int32_t polygon_begin = 0;
@@ -114,10 +118,49 @@ struct RVRoutingNet
   int32_t max_rect_count = 0;
   int32_t boundary_begin = 0;
   int32_t boundary_count = 0;
+
+  void deferPolyset(const GTLRectInt& rect) { _polyset_rect = rect; }
+  void deferPolyset(std::vector<GTLRectInt> rects) { _deferred_rects = std::move(rects); }
+
+  void setPolyset(const GTLPolySetInt& polyset)
+  {
+    _polyset = polyset;
+    _polyset_rect.reset();
+    _deferred_rects.clear();
+  }
+
+  const GTLPolySetInt& buildPolyset(const std::vector<GTLRectInt>& env_rects, const std::vector<GTLRectInt>& result_rects)
+  {
+    _polyset.insert(env_rects.begin(), env_rects.end());
+    _polyset.insert(result_rects.begin(), result_rects.end());
+    return _polyset;
+  }
+
+  const GTLPolySetInt& getPolyset() const
+  {
+    // Layer data belongs to one cluster, which evaluates its rules sequentially.
+    if (_polyset_rect) {
+      _polyset.insert(*_polyset_rect);
+      _polyset_rect.reset();
+    }
+    if (!_deferred_rects.empty()) {
+      _polyset.insert(_deferred_rects.begin(), _deferred_rects.end());
+      _deferred_rects.clear();
+    }
+    return _polyset;
+  }
+
+ private:
+  mutable GTLPolySetInt _polyset;
+  mutable std::optional<GTLRectInt> _polyset_rect;
+  mutable std::vector<GTLRectInt> _deferred_rects;
 };
 
 struct RVLayerData
 {
+  using MetalShortMetalRTree = bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>>;
+
+  bool has_obs_shapes = false;
   std::map<int32_t, RVRoutingNet> nets;
   std::vector<CutData> cut_pool;
   std::vector<PolygonData> polygon_pool;
@@ -127,10 +170,8 @@ struct RVLayerData
   bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>> env_rect_rtree;
   bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>> boundary_rtrees;
   bgi::rtree<CutData, bgi::quadratic<16>, CutDataIndexable> cut_rtrees;
-  bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>> metal_short_metal_rtree;
+  MetalShortMetalRTree metal_short_metal_rtree;
   bgi::rtree<GTLRectInt, bgi::quadratic<16>> metal_short_obs_rtree;
-  // Fixed shapes (pin shapes with net_idx != -1) only absorb routing violations around pins.
-  std::map<int32_t, std::vector<GTLRectInt>> metal_short_fixed_rects;
 
   const CutData& getCut(int32_t cut_id) const { return cut_pool[cut_id]; }
   int32_t getCutId(const CutData& cut_data) const { return static_cast<int32_t>(&cut_data - cut_pool.data()); }
@@ -200,7 +241,13 @@ struct RVLayerData
   template <typename OutputIt>
   void queryMetalShortMetalRects(const GTLRectInt& query_rect, OutputIt out) const
   {
-    metal_short_metal_rtree.query(bgi::intersects(query_rect), out);
+    if (has_obs_shapes) {
+      metal_short_metal_rtree.query(bgi::intersects(query_rect), out);
+      return;
+    }
+    for (auto it = rect_rtrees.qbegin(bgi::intersects(query_rect)); it != rect_rtrees.qend(); ++it) {
+      *out++ = std::pair{it->first, getNetIdxByMaxRectId(it->second)};
+    }
   }
 
   template <typename OutputIt>
