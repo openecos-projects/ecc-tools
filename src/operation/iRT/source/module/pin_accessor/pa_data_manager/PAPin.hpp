@@ -16,36 +16,57 @@
 // ***************************************************************************************
 #pragma once
 
+#include <memory>
+
 #include "PABoxId.hpp"
 #include "Pin.hpp"
 
 namespace irt {
 
-class PAPin : public Pin
+class PAPin
 {
  public:
-  PAPin() = default;
-  explicit PAPin(const Pin& pin) : Pin(pin) {}
-  ~PAPin() = default;
+  explicit PAPin(Pin* pin) : _origin_pin(std::shared_ptr<Pin>{}, pin), _access_point(pin->get_access_point()) {}
+  explicit PAPin(const Pin& pin) : _origin_pin(std::make_shared<Pin>(pin)), _access_point(_origin_pin->get_access_point()) {}
+
+  int32_t get_pin_idx() const { return _origin_pin->get_pin_idx(); }
+  bool get_is_core() const { return _origin_pin->get_is_core(); }
+  bool get_is_macro() const { return _origin_pin->get_is_macro(); }
+  bool get_is_pad() const { return _origin_pin->get_is_pad(); }
+  MacroPinEdge get_macro_pin_edge() const { return _origin_pin->get_macro_pin_edge(); }
+  Direction get_preferred_escape_direction() const { return _origin_pin->get_preferred_escape_direction(); }
+  int32_t get_preferred_conn_layer_idx() const { return _origin_pin->get_preferred_conn_layer_idx(); }
+  const std::vector<EXTLayerRect>& get_routing_shape_list() const { return _origin_pin->get_routing_shape_list(); }
+  AccessPoint& get_access_point() { return _access_point; }
+  void set_access_point(const AccessPoint& access_point) { _access_point = access_point; }
+
+  // An explicitly empty owner result must survive splitting and best-result selection.
+  bool has_empty_access_result() const { return _has_empty_access_result; }
+  void set_has_empty_access_result(bool value) { _has_empty_access_result = value; }
+  bool has_best_empty_access_result() const { return _has_best_empty_access_result; }
+  void set_has_best_empty_access_result(bool value) { _has_best_empty_access_result = value; }
+
   // getter
   std::vector<AccessPoint>& get_access_point_list() { return _access_point_list; }
+  const std::vector<AccessPoint>& get_access_point_list() const { return _access_point_list; }
   PlanarCoord& get_key_grid_coord() { return _key_grid_coord; }
   PABoxId& get_owner_pa_box_id() { return _owner_pa_box_id; }
-  std::vector<LayerCoord>& get_target_coord_list() { return _target_coord_list; }
   AccessPoint& get_best_access_point() { return _best_access_point; }
   // setter
   void set_access_point_list(const std::vector<AccessPoint>& access_point_list) { _access_point_list = access_point_list; }
   void set_key_grid_coord(const PlanarCoord& key_grid_coord) { _key_grid_coord = key_grid_coord; }
   void set_owner_pa_box_id(const PABoxId& owner_pa_box_id) { _owner_pa_box_id = owner_pa_box_id; }
-  void set_target_coord_list(const std::vector<LayerCoord>& target_coord_list) { _target_coord_list = target_coord_list; }
   void set_best_access_point(const AccessPoint& best_access_point) { _best_access_point = best_access_point; }
   // function
  private:
+  std::shared_ptr<Pin> _origin_pin;
+  AccessPoint _access_point;
   std::vector<AccessPoint> _access_point_list;
   PlanarCoord _key_grid_coord;
   PABoxId _owner_pa_box_id;
-  std::vector<LayerCoord> _target_coord_list;
   AccessPoint _best_access_point;
+  bool _has_empty_access_result = false;
+  bool _has_best_empty_access_result = false;
 };
 
 }  // namespace irt

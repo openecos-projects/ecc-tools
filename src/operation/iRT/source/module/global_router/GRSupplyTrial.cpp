@@ -24,6 +24,24 @@
 
 namespace irt {
 
+void GRSupplyTrial::clear()
+{
+  usage_list_.clear();
+  smoothed_list_.clear();
+}
+
+double GRSupplyTrial::getSmoothedUsage(int32_t layer_idx, int32_t x, int32_t y) const
+{
+  if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= smoothed_list_.size()) {
+    return 0.0;
+  }
+  const GridMap<double>& smoothed_map = smoothed_list_[layer_idx];
+  if (smoothed_map.empty() || !smoothed_map.isInside(x, y)) {
+    return 0.0;
+  }
+  return smoothed_map[x][y];
+}
+
 void GRSupplyTrial::capture(const GRGridGraph& grid)
 {
   usage_list_.clear();
@@ -32,6 +50,7 @@ void GRSupplyTrial::capture(const GRGridGraph& grid)
     const GridMap<GRWireEdge>& edge_map = grid.getEdgeMap(layer_idx);
     GridMap<double>& usage_map = usage_list_[layer_idx];
     usage_map.init(edge_map.get_x_size(), edge_map.get_y_size(), 0.0);
+#pragma omp parallel for schedule(static)
     for (int32_t x = 0; x < edge_map.get_x_size(); x++) {
       for (int32_t y = 0; y < edge_map.get_y_size(); y++) {
         const GRWireEdge& edge = edge_map[x][y];
@@ -64,8 +83,9 @@ void GRSupplyTrial::smooth(const GRParams& params)
       continue;
     }
     GridMap<double> x_smoothed_map(usage_map.get_x_size(), usage_map.get_y_size(), 0.0);
-    for (int32_t y = 0; y < usage_map.get_y_size(); y++) {
-      for (int32_t x = 0; x < usage_map.get_x_size(); x++) {
+#pragma omp parallel for schedule(static)
+    for (int32_t x = 0; x < usage_map.get_x_size(); x++) {
+      for (int32_t y = 0; y < usage_map.get_y_size(); y++) {
         double usage_sum = 0.0;
         int32_t usage_num = 0;
         for (int32_t offset = -radius; offset <= radius; offset++) {
@@ -79,6 +99,7 @@ void GRSupplyTrial::smooth(const GRParams& params)
         x_smoothed_map[x][y] = usage_sum / usage_num;
       }
     }
+#pragma omp parallel for schedule(static)
     for (int32_t x = 0; x < usage_map.get_x_size(); x++) {
       for (int32_t y = 0; y < usage_map.get_y_size(); y++) {
         double usage_sum = 0.0;
@@ -109,6 +130,7 @@ void GRSupplyTrial::applyReserve(GRGridGraph& grid, const GRParams& params) cons
   for (int32_t layer_idx = grid.getBottomLayerIdx(); layer_idx <= grid.getTopLayerIdx(); layer_idx++) {
     const GridMap<GRWireEdge>& edge_map = grid.getEdgeMap(layer_idx);
     const GridMap<double>& smoothed_map = smoothed_list_[layer_idx];
+#pragma omp parallel for schedule(static) reduction(+ : reserved_edge_base, reserved_edge_num)
     for (int32_t x = 0; x < edge_map.get_x_size(); x++) {
       for (int32_t y = 0; y < edge_map.get_y_size(); y++) {
         const GRWireEdge& edge = edge_map[x][y];
@@ -116,10 +138,11 @@ void GRSupplyTrial::applyReserve(GRGridGraph& grid, const GRParams& params) cons
           continue;
         }
         reserved_edge_base++;
-        if (getReserveTrack(edge, smoothed_map[x][y], params) <= 0.0) {
+        const double reserve_track = getReserveTrack(edge, smoothed_map[x][y], params);
+        if (reserve_track <= 0.0) {
           continue;
         }
-        grid.addReserved(GRWireEdgeId{x, y, layer_idx}, 1.0);
+        grid.addReserved(GRWireEdgeId{x, y, layer_idx}, reserve_track);
         reserved_edge_num++;
       }
     }
@@ -138,6 +161,12 @@ double GRSupplyTrial::getReserveTrack(const GRWireEdge& edge, double smoothed_us
   }
   if (params.trial_keep_last_track && base_supply <= 1.0 + GRParams::kEpsilon) {
     return 0.0;
+  }
+  const double blocked_ratio = edge.supply > GRParams::kEpsilon ? (edge.blocked_demand / edge.supply) : 1.0;
+  const bool is_low_blockage_wide_channel = blocked_ratio < params.trial_low_blockage_max_ratio - GRParams::kEpsilon
+                                            && base_supply >= params.trial_wide_channel_min_base_supply - GRParams::kEpsilon;
+  if (is_low_blockage_wide_channel && smoothed_usage <= params.trial_full_reserve_ratio + GRParams::kEpsilon) {
+    return params.trial_moderate_reserve_tracks;
   }
   return 1.0;
 }

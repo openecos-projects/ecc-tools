@@ -22,6 +22,11 @@
 #include "RVCluster.hpp"
 #include "RVModel.hpp"
 
+namespace ids {
+template <typename Rect>
+class RuleRegionFilter;
+}
+
 namespace idrc {
 
 #define DRCRV (idrc::RuleValidator::getInst())
@@ -34,9 +39,11 @@ class RuleValidator
   static void destroyInst();
   // function
   std::vector<Violation> verify(std::vector<DRCShape> drc_env_shape_list, std::vector<DRCShape> drc_result_shape_list,
-                                std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list);
+                                std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list,
+                                const ids::VerificationOptions* options = nullptr, std::shared_ptr<std::vector<DRCShape>> shared_env_shapes = {});
 
  private:
+  friend struct RuleValidatorTestAccess;
   // self
   static RuleValidator* _rv_instance;
 
@@ -48,13 +55,15 @@ class RuleValidator
   RuleValidator& operator=(RuleValidator&& other) = delete;
   // function
   void setRVComParam(RVModel& rv_model);
-  void buildRVClusterList(RVModel& rv_model);
-  void verifyRVModel(RVModel& rv_model);
-  void buildRVCluster(RVCluster& rv_cluster);
+  void buildRVClusterList(RVModel& rv_model, RVModel* previous, const ids::VerificationOptions* options);
+  void verifyRVModel(RVModel& rv_model, RVModel* previous, const ids::VerificationOptions* options);
+  void buildRVCluster(RVCluster& rv_cluster, const ids::RuleRegionFilter<PlanarRect>* filter, bool env_already_filtered);
   bool needVerifying(RVCluster& rv_cluster);
-  void buildViolationList(RVCluster& rv_cluster);
-  void prepareRVCluster(RVCluster& rv_cluster);
-  void verifyRVCluster(RVCluster& rv_cluster);
+  std::optional<RVLayerSelection> selectDirtyLayers(RVCluster& cluster, RVCluster& old);
+  void buildViolationList(RVCluster& rv_cluster, const ids::VerificationOptions* options, const RVCluster* old = nullptr,
+                          const RVLayerSelection* selection = nullptr);
+  void prepareRVCluster(RVCluster& rv_cluster, const ids::VerificationOptions* options, const RVLayerSelection* selection);
+  void verifyRVCluster(RVCluster& rv_cluster, CachedViolations* cached, const RVLayerSelection* selection);
   void verifyAdjacentCutSpacing(RVCluster& rv_cluster);
   void verifyCornerFillSpacing(RVCluster& rv_cluster);
   void verifyCornerSpacing(RVCluster& rv_cluster);

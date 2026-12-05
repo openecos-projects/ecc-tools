@@ -24,6 +24,9 @@ void RuleValidator::verifyCornerFillSpacing(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
 
   for (auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     RoutingLayer& routing_layer = routing_layer_list[routing_layer_idx];
     CornerFillSpacingRule& corner_fill_spacing_rule = routing_layer.get_corner_fill_spacing_rule();
     if (!corner_fill_spacing_rule.has_corner_fill) {
@@ -36,7 +39,7 @@ void RuleValidator::verifyCornerFillSpacing(RVCluster& rv_cluster)
     std::map<std::set<int32_t>, GTLPolySetInt> net_violation_poly_set_map;
     for (auto& [net_idx, routing_net] : rv_layer_data.nets) {
       for (const PolygonData& polygon_data : rv_layer_data.getPolygons(routing_net)) {
-        if (rv_layer_data.getOuterBoundaryCount(polygon_data) < 4) {
+        if (polygon_data.boundary_count < 6 || rv_layer_data.getOuterBoundaryCount(polygon_data) < 4) {
           continue;
         }
         int32_t polygon_id = rv_layer_data.getPolygonId(polygon_data);
