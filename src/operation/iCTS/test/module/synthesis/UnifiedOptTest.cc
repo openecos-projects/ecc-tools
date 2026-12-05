@@ -1918,6 +1918,56 @@ TEST(UnifiedOpt, MovesDriverTowardLateLoadAndPromotesSubtree)
   EXPECT_LT(tree.window().latest(), before);
 }
 
+TEST(UnifiedOpt, BranchPromotionKeepsReceiversBehindAnEditableFixedClockGate)
+{
+  for (const bool crosses_gate : {false, true}) {
+    TreeFixture fixture(30.0, 0.00015);
+    fixture.endpoint(0U, 3);
+    fixture.endpoint(0U, 7, 0.01, 0.95);
+    const auto upstream = fixture.stage(0U, 23);
+    const auto destination = fixture.stage(upstream, 43);
+    const auto fork = fixture.stage(destination, 403);
+    const auto promoted = fixture.stage(fork, 8003);
+    const auto sibling = fixture.stage(fork, 603, 0U, 0.20);
+    fixture.endpoint(promoted, 8003);
+    fixture.endpoint(sibling, 603);
+
+    // This gate represents a traced cell with a resolved positive-unate clock
+    // arc. Its output can be rewired for electrical repair, but the cell
+    // itself has no synthesized edit authority.
+    auto master = fixture.masters.front().liberty;
+    master.clock_gate = FastStaClockGateModel{.clock_port = "A",
+                                              .output_port = "Y",
+                                              .enable_ports = {"E"},
+                                              .test_ports = {},
+                                              .state = "M",
+                                              .data_expression = "E",
+                                              .latch_enable_expression = "!A",
+                                              .output_expression = "A & M",
+                                              .latch_based = true};
+    auto arc = master.timing_arc;
+    arc.when = "E";
+    master.timing_arcs = {arc};
+    auto& boundary = fixture.nodes[crosses_gate ? fork : upstream];
+    boundary.cell = &master;
+    boundary.clock_gate = true;
+    boundary.generated = boundary.resize = boundary.move = boundary.remove = boundary.reconnect = false;
+    boundary.placement.reset();
+    boundary.edit_net = crosses_gate;
+    if (crosses_gate) {
+      boundary.cap_limit_pf = 0.018;
+    }
+
+    ClockTreeModel tree(fixture.environment, fixture.nodes);
+    if (crosses_gate) {
+      EXPECT_GT(tree.nodes()[fork].cap_pf, tree.nodes()[fork].cap_limit_pf);
+    }
+    ASSERT_LT(tree.window(promoted).latest(), tree.window().latest() - fixture.environment.target_ns);
+    EXPECT_EQ(tree.reparent(promoted, destination, Objective::kCriticalMargin), !crosses_gate);
+    EXPECT_EQ(tree.nodes()[promoted].parent, crosses_gate ? fork : destination);
+  }
+}
+
 TEST(UnifiedOpt, BranchPromotionPreservesTheMuxOutputBoundary)
 {
   TreeFixture fixture(30.0, 0.00015);

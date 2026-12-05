@@ -374,6 +374,7 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
   branch.input_layers = wrapper.queryClockPinLayers(*input);
   branch.output_layers = wrapper.queryClockPinLayers(*pin);
   branch.mux_output = arc != nullptr && arc->kind == ClockPropagationKind::kClockMux;
+  branch.clock_gate = arc != nullptr && arc->kind == ClockPropagationKind::kClockGate;
   const auto* output_pin = output == binding.pins.end() ? nullptr : output->second;
   const auto output_signal = signal(output_pin);
   // A single input arc cannot reprice the reconvergent MUX's two waveforms per source edge.

@@ -144,6 +144,7 @@ struct Branch
   bool endpoint = false;
   bool macro = false;
   bool mux_output = false;
+  bool clock_gate = false;
   bool active = true;
   bool generated = false;
   bool balancing = false;

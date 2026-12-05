@@ -586,16 +586,16 @@ auto ClockTreeModel::canReconnect(NodeId child, NodeId parent) const -> bool
     return false;
   }
   // Equal edge polarity does not make the upstream clock interchangeable
-  // with a mux output. Keep each load on its original side of that boundary.
-  const auto mux_region = [&](NodeId driver) -> NodeId {
+  // with a gated or muxed clock. Keep loads on their original side.
+  const auto clock_boundary = [&](NodeId driver) -> NodeId {
     for (auto id = driver; id != kNoNode; id = _nodes[id].parent) {
-      if (_nodes[id].mux_output) {
+      if (_nodes[id].mux_output || _nodes[id].clock_gate) {
         return id;
       }
     }
     return kNoNode;
   };
-  return load.parent == parent || mux_region(load.parent) == mux_region(parent);
+  return load.parent == parent || clock_boundary(load.parent) == clock_boundary(parent);
 }
 
 auto ClockTreeModel::balancingAncestors(NodeId id) const -> std::size_t
