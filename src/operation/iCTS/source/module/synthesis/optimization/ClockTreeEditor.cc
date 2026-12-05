@@ -254,6 +254,119 @@ struct ClockTreeModel::EditContext
   bool insertion_exceeds_robust_slew = false;
 };
 
+auto ClockTreeModel::protectClockPaths(std::span<const ClockPathBudget> paths, double target_ns) -> void
+{
+  _clock_paths.reset();
+  if (paths.empty()) {
+    return;
+  }
+  auto index = std::make_shared<ClockPathIndex>();
+  index->target_ns = target_ns;
+  index->by_endpoint.resize(_nodes.size());
+  for (const auto& path : paths) {
+    if (path.late == kNoNode || path.early == kNoNode || (path.late == path.early && path.late_edge == path.early_edge)) {
+      continue;
+    }
+    index->edge_pairs[2U * path.late_edge + path.early_edge] = true;
+    index->by_endpoint[path.late].push_back(index->paths.size());
+    if (path.early != path.late) {
+      index->by_endpoint[path.early].push_back(index->paths.size());
+    }
+    index->paths.push_back(path);
+  }
+  _clock_paths = std::move(index);
+}
+
+auto ClockTreeModel::preservesClockPaths(const Trial& trial, const TimingWindow& clock) const -> bool
+{
+  if (!_clock_paths) {
+    return true;
+  }
+  const auto& limits = *_clock_paths;
+  // Compare the edited subtree against the clock in both directions. Common
+  // insertion cancels in each analysis. An overlapping envelope needs the
+  // actual incident setup/hold paths, including any that changed branches.
+  const auto exposed = [&](const TimingWindow& subtree, const TimingValues& offset) -> bool {
+    for (std::size_t pair = 0; pair < limits.edge_pairs.size(); ++pair) {
+      if (!limits.edge_pairs[pair]) {
+        continue;
+      }
+      for (const auto corner : {0U, 2U}) {
+        const auto high = corner + pair / 2U;
+        const auto low = corner + pair % 2U;
+        if ((present(subtree.valid, high) && present(clock.valid, low) && subtree.max[high] + offset[high] - clock.min[low] > limits.target_ns)
+            || (present(clock.valid, high) && present(subtree.valid, low) && clock.max[high] - subtree.min[low] - offset[low] > limits.target_ns)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (!exposed(clock, {})) {
+    return true;
+  }
+  const auto arrival = [&](NodeId id, bool original) -> TimingValues {
+    TimingValues sum{};
+    while (id != kNoNode) {
+      const auto& node = original ? trial.original(id) : _nodes[id];
+      for (std::size_t i = 0; i < sum.size(); ++i) {
+        sum[i] += node.signal.arrival[i];
+      }
+      id = node.parent;
+    }
+    return sum;
+  };
+  // A changed parent or incoming delay moves every descendant. Subtree
+  // windows alone can change on an ancestor while its own arrival is fixed.
+  std::vector<NodeId> changed;
+  for (const auto& [id, previous] : trial.saved) {
+    const auto& next = _nodes[id];
+    if (next.active && (previous.parent != next.parent || previous.signal.arrival != next.signal.arrival || previous.signal.valid != next.signal.valid)) {
+      changed.push_back(id);
+    }
+  }
+  std::vector<NodeId> pending;
+  for (const auto id : changed) {
+    auto parent = _nodes[id].parent;
+    while (parent != kNoNode && !std::ranges::binary_search(changed, parent)) {
+      parent = _nodes[parent].parent;
+    }
+    if (parent == kNoNode) {
+      pending.push_back(id);
+    }
+  }
+  std::unordered_map<NodeId, std::pair<TimingValues, TimingValues>> samples;
+  const auto sample = [&](NodeId id) -> const std::pair<TimingValues, TimingValues>& {
+    const auto [it, inserted] = samples.try_emplace(id);
+    if (inserted) {
+      it->second = {arrival(id, true), arrival(id, false)};
+    }
+    return it->second;
+  };
+  while (!pending.empty()) {
+    const auto id = pending.back();
+    pending.pop_back();
+    const auto& node = _nodes[id];
+    if (!node.endpoint && !exposed(node.window, arrival(id, false))) {
+      continue;
+    }
+    pending.insert(pending.end(), node.children.begin(), node.children.end());
+    if (!node.endpoint || id >= limits.by_endpoint.size()) {
+      continue;
+    }
+    for (const auto check : limits.by_endpoint[id]) {
+      const auto& path = limits.paths[check];
+      const auto& [late_before, late_after] = sample(path.late);
+      const auto& [early_before, early_after] = sample(path.early);
+      const auto next = path.measure(late_after, early_after);
+      if (!path.measure(late_before, early_before).preserves(next, limits.target_ns)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 auto ClockTreeModel::objectiveValue(NodeId id, NodeId source, Objective objective, bool repair) const -> std::optional<double>
 {
   const auto& node = _nodes[id];
@@ -769,7 +882,7 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
   }
   recomputeDirtyWindows(ctx, trial);
   const auto after = window();
-  const bool accepted = evaluateEditAcceptance(ctx, after);
+  const bool accepted = evaluateEditAcceptance(ctx, after) && preservesClockPaths(trial, after);
   if (accepted && source_load_trial != nullptr) {
     *source_load_trial = {std::max(_nodes[source].cap_pf, _nodes[source].timing_cap_pf), ctx.new_wire, after.skew(), after.latest()};
   }

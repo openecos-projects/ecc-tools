@@ -177,6 +177,52 @@ struct CoupledTimingWindows
   std::vector<TimingWindow> padding_limits;
 };
 
+struct ClockPathTiming
+{
+  double skew_ns = 0.0;
+  double slack_ns = 0.0;
+
+  [[nodiscard]] auto preserves(const ClockPathTiming& next, double target_ns) const -> bool
+  {
+    return next.skew_ns <= target_ns + kTimingEpsilonNs
+           || (next.skew_ns <= skew_ns + kTimingEpsilonNs && next.slack_ns >= std::min(0.0, slack_ns) - kTimingEpsilonNs);
+  }
+};
+
+struct ClockPathBudget
+{
+  NodeId late = kNoNode;
+  NodeId early = kNoNode;
+  std::size_t late_edge = 0;
+  std::size_t early_edge = 0;
+  double slack_at_zero_skew_ns = 0.0;
+  ClockPathTiming timing;
+  double fork_bound_ns = 0.0;
+
+  [[nodiscard]] auto measure(const TimingValues& from, const TimingValues& to) const -> ClockPathTiming
+  {
+    // The clock skew target compares insertions in the same analysis. Setup
+    // and hold use opposite analyses, with the vulnerable end oriented first.
+    return {.skew_ns = std::max(from[late_edge] - to[early_edge], from[2U + late_edge] - to[2U + early_edge]),
+            .slack_ns = slack_at_zero_skew_ns - (from[2U + late_edge] - to[early_edge])};
+  }
+
+  [[nodiscard]] auto preservesAtCheckpoint(const ClockPathBudget& next, double target_ns) const -> bool
+  {
+    if (!timing.preserves(next.timing, target_ns)) {
+      return false;
+    }
+    if (next.fork_bound_ns <= target_ns + kTimingEpsilonNs) {
+      return true;
+    }
+    // A wide fork has no routing headroom in this direction. Its nominal
+    // clock pair can still sit below target while a physical edit worsens
+    // both the directed skew and the data path's projected setup/hold slack.
+    return next.timing.slack_ns >= std::min(0.0, timing.slack_ns) - kTimingEpsilonNs
+           && (next.timing.skew_ns <= timing.skew_ns + kTimingEpsilonNs || next.timing.slack_ns >= timing.slack_ns - kTimingEpsilonNs);
+  }
+};
+
 struct ClockOptEnv
 {
   const icts::RouteEstimator* routing = nullptr;
@@ -283,6 +329,7 @@ class ClockTreeModel
   auto resize(NodeId id, const icts::DriverMaster& master, Objective objective, const TimingWindow* recovery_baseline = nullptr) -> bool;
   auto strengthenDelayCuts(std::string_view clock = {}, unsigned checkpoint = 0U) -> void;
   auto recoverCouplingSensitivity() -> double;
+  auto protectClockPaths(std::span<const ClockPathBudget> paths, double target_ns) -> void;
   auto move(NodeId id, const Point<int>& desired_output, std::optional<CellOrientation> orientation, Objective objective) -> bool;
   auto moveChain(std::span<const NodeId> chain, std::span<const Point<int>> desired_outputs, Objective objective) -> bool;
   [[nodiscard]] auto scoreSourceLoadMove(NodeId id, const Point<int>& desired_output) -> std::optional<SourceLoadMoveScore>;
@@ -331,6 +378,14 @@ class ClockTreeModel
 
   struct Trial;
   struct EditContext;
+  struct ClockPathIndex
+  {
+    std::vector<ClockPathBudget> paths;
+    std::vector<std::vector<std::size_t>> by_endpoint;
+    std::array<bool, 4> edge_pairs{};
+    double target_ns = 0.0;
+  };
+  [[nodiscard]] auto preservesClockPaths(const Trial& trial, const TimingWindow& clock) const -> bool;
   struct CutTrial
   {
     std::optional<TimingWindow> after;
@@ -388,6 +443,7 @@ class ClockTreeModel
   std::size_t _sizing_edits = 0U;
   bool _capture_edits = false;
   std::vector<ClockTreeEdit> _captured_edits;
+  std::shared_ptr<const ClockPathIndex> _clock_paths;
 };
 
 auto RepairClockDrv(ClockTreeModel& tree) -> void;

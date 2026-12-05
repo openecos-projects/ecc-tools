@@ -1169,6 +1169,78 @@ TEST(UnifiedOpt, ScopedLibPinLimitsRejectResizeAndInsertion)
   }
 }
 
+TEST(UnifiedOpt, RecoveryPreservesTheDirectedSkewOfTimedForks)
+{
+  TreeFixture fixture;
+  const auto resized = fixture.stage(0U, 23, 1U);
+  const auto launch = fixture.endpoint(resized, 23, 0.01, 0.085);
+  const auto capture = fixture.endpoint(fixture.stage(0U, 43), 43);
+  fixture.endpoint(fixture.stage(0U, 83), 83, 0.01, 0.30);
+  const ClockPathBudget setup{.late = launch, .early = capture, .slack_at_zero_skew_ns = 0.10, .timing = {}};
+  const ClockPathBudget hold{.late = capture, .early = launch, .slack_at_zero_skew_ns = 0.0, .timing = {}};
+
+  ClockTreeModel tree(fixture.environment, fixture.nodes);
+  const auto initial = tree.window();
+  tree.protectClockPaths(std::span(&setup, 1U), fixture.environment.target_ns);
+  EXPECT_FALSE(tree.resize(resized, fixture.masters.front(), Objective::kDownsize));
+  EXPECT_EQ(tree.window().max, initial.max);
+  EXPECT_EQ(tree.nodes()[resized].cell, &fixture.masters[1].liberty);
+  tree.protectClockPaths(std::span(&hold, 1U), fixture.environment.target_ns);
+  EXPECT_TRUE(tree.resize(resized, fixture.masters.front(), Objective::kDownsize));
+  EXPECT_EQ(tree.window().max, initial.max);
+}
+
+TEST(UnifiedOpt, RechecksEachAffectedPathWhenTheWorstPairAtAForkChanges)
+{
+  TreeFixture fixture;
+  const auto left = fixture.stage(0U, 23, 1U);
+  const auto resized = fixture.stage(left, 43, 1U);
+  const auto rising = fixture.endpoint(resized, 43, 0.01, 0.085);
+  const auto peer = fixture.endpoint(fixture.stage(left, 63, 1U), 63, 0.01, 0.095);
+  const auto right = fixture.stage(0U, 83, 1U);
+  const auto capture = fixture.endpoint(fixture.stage(right, 103), 103);
+  fixture.endpoint(fixture.stage(0U, 123), 123, 0.01, 0.30);
+  const ClockPathBudget worst{.late = peer, .early = capture, .slack_at_zero_skew_ns = 0.05, .timing = {.skew_ns = 0.055, .slack_ns = -0.005}};
+  const ClockPathBudget other{.late = rising, .early = capture, .slack_at_zero_skew_ns = 0.15, .timing = {.skew_ns = 0.045, .slack_ns = 0.105}};
+
+  ClockTreeModel one_path(fixture.environment, fixture.nodes);
+  one_path.protectClockPaths(std::span(&worst, 1U), fixture.environment.target_ns);
+  ASSERT_TRUE(one_path.resize(resized, fixture.masters.front(), Objective::kDownsize));
+  const std::array paths{worst, other};
+  ClockTreeModel both(fixture.environment, fixture.nodes);
+  both.protectClockPaths(paths, fixture.environment.target_ns);
+  EXPECT_FALSE(both.resize(resized, fixture.masters.front(), Objective::kDownsize));
+  EXPECT_EQ(both.nodes()[resized].cell, &fixture.masters[1].liberty);
+}
+
+TEST(UnifiedOpt, ClockPathSlackUsesOppositeAnalysesAndClockSkewUsesMatchingAnalyses)
+{
+  const ClockPathBudget path{.late_edge = 0U, .early_edge = 1U, .slack_at_zero_skew_ns = 0.30, .timing = {}};
+  const TimingValues launch{0.25, 0.0, 0.40, 0.0};
+  const TimingValues capture{0.0, 0.16, 0.0, 0.32};
+  const auto timing = path.measure(launch, capture);
+  EXPECT_NEAR(timing.skew_ns, 0.09, kTolerance);
+  EXPECT_NEAR(timing.slack_ns, 0.06, kTolerance);
+  EXPECT_TRUE(timing.preserves({.skew_ns = 0.085, .slack_ns = 0.01}, 0.08));
+  EXPECT_FALSE(timing.preserves({.skew_ns = 0.085, .slack_ns = -0.01}, 0.08));
+  EXPECT_FALSE(timing.preserves({.skew_ns = 0.095, .slack_ns = 0.10}, 0.08));
+}
+
+TEST(UnifiedOpt, WideForkProtectsAPairThatLosesClockAndDataMargin)
+{
+  const ClockPathBudget path{.timing = {.skew_ns = 0.04, .slack_ns = 0.12}};
+  ClockPathBudget next{.timing = {.skew_ns = 0.05, .slack_ns = 0.11}, .fork_bound_ns = 0.07};
+  EXPECT_TRUE(path.preservesAtCheckpoint(next, 0.08));
+  next.fork_bound_ns = 0.12;
+  EXPECT_FALSE(path.preservesAtCheckpoint(next, 0.08));
+  next.timing.slack_ns = 0.13;
+  EXPECT_TRUE(path.preservesAtCheckpoint(next, 0.08));
+  next.timing = {.skew_ns = 0.03, .slack_ns = -0.001};
+  EXPECT_FALSE(path.preservesAtCheckpoint(next, 0.08));
+  next.timing.slack_ns = 0.06;
+  EXPECT_TRUE(path.preservesAtCheckpoint(next, 0.08));
+}
+
 TEST(UnifiedOpt, StrengthensEqualSubtreesAsOneCut)
 {
   TreeFixture fixture;
@@ -1772,8 +1844,8 @@ TEST(UnifiedOpt, SecondDelayCheckpointCanSizeForCouplingAfterMeetingSkew)
   EXPECT_LE(tree.area(), area_ceiling);
   EXPECT_LE(tree.window().latest(), baseline.window().latest() + kTimingEpsilonNs);
   EXPECT_FALSE(ExceedsSkewTarget(tree.window(), fixture.environment.target_ns));
-  const ClockEvalState cp4{.branches = {}, .endpoints = baseline.window(), .violations = {}, .area_um2 = baseline.area()};
-  const ClockEvalState cp5{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area()};
+  const ClockEvalState cp4{.branches = {}, .endpoints = baseline.window(), .violations = {}, .area_um2 = baseline.area(), .clock_paths = {}};
+  const ClockEvalState cp5{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area(), .clock_paths = {}};
   EXPECT_TRUE(AcceptAreaBudgetedDelayReduction(cp4, cp5, area_ceiling));
   EXPECT_FALSE(AcceptAreaBudgetedDelayReduction(cp4, cp5, cp4.area_um2));
 }
@@ -2249,10 +2321,10 @@ TEST(UnifiedOpt, FirstBalanceClosesCleanTreeWithoutRecoverySavings)
   fixture.nodes[floor].reconnect = false;
   const double unlimited = std::numeric_limits<double>::infinity();
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
-  const ClockEvalState before{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area()};
+  const ClockEvalState before{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area(), .clock_paths = {}};
   ASSERT_GT(before.endpoints.skew(), fixture.environment.target_ns);
   BalanceClockSkew(tree, unlimited);
-  const ClockEvalState after{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area()};
+  const ClockEvalState after{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area(), .clock_paths = {}};
   EXPECT_TRUE(AcceptSkewBalance(before, after));
   EXPECT_LE(after.endpoints.skew(), fixture.environment.target_ns);
   EXPECT_GT(after.area_um2, before.area_um2);
@@ -2390,8 +2462,8 @@ TEST(UnifiedOpt, AreaRecoveryFallsBackWhenEarlyDownsizeIsRejected)
     ASSERT_TRUE(replay.replayEdit(edits.front(), &before));
     EXPECT_EQ(replay.window().max, tree.window().max);
     EXPECT_DOUBLE_EQ(replay.area(), tree.area());
-    const ClockEvalState original{.branches = {}, .endpoints = before, .violations = {}, .area_um2 = area};
-    const ClockEvalState reduced{.branches = {}, .endpoints = replay.window(), .violations = {}, .area_um2 = replay.area()};
+    const ClockEvalState original{.branches = {}, .endpoints = before, .violations = {}, .area_um2 = area, .clock_paths = {}};
+    const ClockEvalState reduced{.branches = {}, .endpoints = replay.window(), .violations = {}, .area_um2 = replay.area(), .clock_paths = {}};
     EXPECT_TRUE(final_recovery ? AcceptFinalAreaRecovery(original, reduced, fixture.environment.target_ns)
                                : AcceptAreaRecovery(original, reduced, before.latest()));
   }
@@ -3370,8 +3442,8 @@ TEST(UnifiedOpt, RefinementReplayKeptInnocentSiblingsOfTheViolatingPath)
     EXPECT_EQ(trial.sizingEdits(), objective == Objective::kCoalesce ? 2U : 0U);
     // Emulate a materialized skew drift after either checkpoint. Snapshot IDs
     // differ after retirement, but the names on the failing path are stable.
-    const ClockEvalState before{.branches = fixture.nodes, .endpoints = baseline, .violations = {}};
-    ClockEvalState after{.branches = trial.nodes(), .endpoints = baseline, .violations = {}};
+    const ClockEvalState before{.branches = fixture.nodes, .endpoints = baseline, .violations = {}, .clock_paths = {}};
+    ClockEvalState after{.branches = trial.nodes(), .endpoints = baseline, .violations = {}, .clock_paths = {}};
     after.branches[bad_sink].signal.arrival[3] -= 0.12;
     const auto reverse_id = [&](NodeId id) -> NodeId { return id == kNoNode ? kNoNode : after.branches.size() - 1U - id; };
     std::ranges::reverse(after.branches);
@@ -3581,11 +3653,11 @@ TEST(UnifiedOpt, SecondDelayCheckpointKeepsCleanBoundedEditsWithoutRecovery)
   fixture.nodes[early].remove = false;
 
   ClockTreeModel tree(fixture.environment, fixture.nodes, 6.0);
-  ClockEvalState cp4{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area()};
+  ClockEvalState cp4{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area(), .clock_paths = {}};
   OptimizeClockDelay(tree);
   EXPECT_EQ(tree.nodes()[critical].cell, &fixture.masters[1].liberty);
   EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters[1].liberty);
-  ClockEvalState cp5{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area()};
+  ClockEvalState cp5{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area(), .clock_paths = {}};
   EXPECT_FALSE(AcceptAreaBudgetedDelayReduction(cp4, cp5, cp4.area_um2));
   EXPECT_TRUE(AcceptAreaBudgetedDelayReduction(cp4, cp5, cp5.area_um2));
   cp5.area_um2 = cp4.area_um2;
@@ -3611,7 +3683,8 @@ TEST(UnifiedOpt, SecondDelayCheckpointAcceptsFallGainWithinItsSkewBudget)
   const ClockEvalState before{.branches = {},
                               .endpoints = {.min = {0.0, 0.0, 0.8, 0.2}, .max = {0.0, 0.0, 0.9, 0.3}, .valid = 12U, .endpoints = 2U},
                               .violations = {},
-                              .area_um2 = 6.0};
+                              .area_um2 = 6.0,
+                              .clock_paths = {}};
   auto after = before;
   after.endpoints.max[3] = 0.28;
   after.endpoints.min[3] = 0.17;
@@ -3629,7 +3702,8 @@ TEST(UnifiedOpt, BalanceCheckpointRetainsSkewOrAreaGainsWithoutLateGrowth)
   const ClockEvalState before{.branches = {},
                               .endpoints = {.min = {0.0, 0.0, 0.1, 0.1}, .max = {0.0, 0.0, 0.3, 0.3}, .valid = 12U, .endpoints = 2U},
                               .violations = {},
-                              .area_um2 = 10.0};
+                              .area_um2 = 10.0,
+                              .clock_paths = {}};
   auto after = before;
   after.area_um2 = 9.0;
   EXPECT_TRUE(AcceptSkewBalance(before, after));

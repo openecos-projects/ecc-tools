@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -649,6 +650,100 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
   return true;
 }
 
+// Absolute endpoint windows let a directed fork bound cancel a shared
+// clock prefix in the same analysis. Roots in separate trees have no prefix.
+struct ClockForkWindows
+{
+  std::vector<std::size_t> levels;
+  std::vector<TimingWindow> windows;
+
+  ClockForkWindows(const std::vector<Branch>& branches, const Bindings& bindings) : levels(branches.size()), windows(branches.size())
+  {
+    std::vector<NodeId> order;
+    for (NodeId id = 0; id < branches.size(); ++id) {
+      const auto& branch = branches[id];
+      if (branch.parent == kNoNode) {
+        order.push_back(id);
+      }
+      if (branch.endpoint) {
+        const auto pin = bindings.pins.find(branch.input_pin);
+        const auto point = signal(pin == bindings.pins.end() ? nullptr : pin->second);
+        windows[id] = {.min = point.arrival, .max = point.arrival, .valid = point.valid, .endpoints = 1U};
+      }
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      const auto id = order[i];
+      for (const auto child : branches[id].children) {
+        levels[child] = levels[id] + 1U;
+        order.push_back(child);
+      }
+    }
+    for (const auto id : order | std::views::reverse) {
+      const auto parent = branches[id].parent;
+      if (parent != kNoNode) {
+        windows[parent].include(windows[id], {});
+      }
+    }
+  }
+
+  [[nodiscard]] auto bound(const ClockPathBudget& path, const std::vector<Branch>& branches, const TimingValues& high_pin, const TimingValues& low_pin) const
+      -> double
+  {
+    auto high = path.late;
+    auto low = path.early;
+    NodeId high_leg = kNoNode;
+    NodeId low_leg = kNoNode;
+    while (high != low) {
+      const bool up_high = levels[high] >= levels[low];
+      const bool up_low = levels[low] >= levels[high];
+      if (up_high) {
+        high_leg = high;
+        high = branches[high].parent;
+      }
+      if (up_low) {
+        low_leg = low;
+        low = branches[low].parent;
+      }
+    }
+    const auto& latest = high_leg == kNoNode ? high_pin : windows[high_leg].max;
+    const auto& earliest = low_leg == kNoNode ? low_pin : windows[low_leg].min;
+    return std::max(latest[path.late_edge] - earliest[path.early_edge], latest[2U + path.late_edge] - earliest[2U + path.early_edge]);
+  }
+};
+
+auto bindClockPaths(ClockEvalState& eval_state, const FastStaClockPathLimits& paths, const Bindings& bindings) -> void
+{
+  std::unordered_map<std::string_view, NodeId> endpoints;
+  for (NodeId id = 0; id < eval_state.branches.size(); ++id) {
+    const auto& branch = eval_state.branches[id];
+    if (branch.endpoint) {
+      endpoints.emplace(branch.input_pin, id);
+    }
+  }
+  std::vector<std::pair<NodeId, Signal>> pins;
+  pins.reserve(paths.pins.size());
+  for (const auto& name : paths.pins) {
+    const auto endpoint = endpoints.find(name);
+    const auto measured = bindings.pins.find(name);
+    pins.emplace_back(endpoint == endpoints.end() ? kNoNode : endpoint->second, signal(measured == bindings.pins.end() ? nullptr : measured->second));
+  }
+  const ClockForkWindows forks(eval_state.branches, bindings);
+  eval_state.clock_paths.reserve(paths.checks.size());
+  for (const auto& check : paths.checks) {
+    const auto& [late, late_signal] = pins[check.late_pin];
+    const auto& [early, early_signal] = pins[check.early_pin];
+    const auto high = static_cast<std::size_t>(check.late_edge == FastStaTransition::kFall);
+    const auto low = static_cast<std::size_t>(check.early_edge == FastStaTransition::kFall);
+    const auto has_edge = [](const Signal& point, std::size_t edge) -> bool { return (point.valid & (5U << edge)) == (5U << edge); };
+    auto& path = eval_state.clock_paths.emplace_back();
+    if (late != kNoNode && early != kNoNode && has_edge(late_signal, high) && has_edge(early_signal, low)) {
+      path = {.late = late, .early = early, .late_edge = high, .early_edge = low, .slack_at_zero_skew_ns = check.slack_at_zero_skew_ns, .timing = {}};
+      path.timing = path.measure(late_signal.arrival, early_signal.arrival);
+      path.fork_bound_ns = forks.bound(path, eval_state.branches, late_signal.arrival, early_signal.arrival);
+    }
+  }
+}
+
 }  // namespace
 
 auto BuildDesignNetOwnership(const Design& design) -> DesignNetOwnership
@@ -697,6 +792,10 @@ auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapp
   const auto bindings = bind(design, clock, *graph, *resolved_ownership, sta, timing);
   if (!readBranches(clock, wrapper, facts, bindings, *limits, eval_state)) {
     return std::nullopt;
+  }
+  const auto constraints = facts.path_limits.find({clock.get_clock_name(), clock.get_clock_net_name()});
+  if (constraints != facts.path_limits.end()) {
+    bindClockPaths(eval_state, constraints->second, bindings);
   }
   return eval_state;
 }

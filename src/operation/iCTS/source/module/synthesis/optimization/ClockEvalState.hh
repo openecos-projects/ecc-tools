@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -65,6 +66,7 @@ struct ClockEvalState
   double slew_target_ns = 0.0;
   std::array<double, 2> slew_limit_by_edge_ns{0.0, 0.0};
   std::string clock_name = {};
+  std::vector<ClockPathBudget> clock_paths;
 };
 
 auto AcceptAreaBudgetedDelayReduction(const ClockEvalState& before, const ClockEvalState& after, double area_ceiling) -> bool;
@@ -86,6 +88,7 @@ struct ClockOptContext
   ClockOptEnv environment;
   std::optional<icts::StageTimingModel> timing;
   std::unordered_map<std::string, double> unbuffered_port_cap_ceilings;
+  std::map<std::pair<std::string, std::string>, FastStaClockPathLimits> path_limits;
 };
 
 struct DesignNetOwnership
