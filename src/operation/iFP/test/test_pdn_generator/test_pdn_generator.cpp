@@ -2077,6 +2077,8 @@ int main(int argc, char* argv[])
   passed = ifp::testStripeEndKeepsCollinearIoWire(directory) && passed;
   passed = ifp::testIoWireSkipsLayerVia(directory) && passed;
   passed = ifp::testIOCoreStraightOnly(directory) && passed;
+  passed = ifp::testIOCoreCrossLayerBridge(directory) && passed;
+  passed = ifp::testIOCoreMacroPerimeterChannel(directory) && passed;
   passed = ifp::testConfiguredRailWidth(directory) && passed;
   passed = ifp::testViaMinimumArea(directory) && passed;
   passed = ifp::testFollowpinViaObsClearance(directory) && passed;
