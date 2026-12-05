@@ -1044,6 +1044,41 @@ TEST(UnifiedOpt, MaterializedMixedPolarityMuxSlewTriggersElectricalRepair)
     EXPECT_NEAR(tree.nodes()[stage].signal.slew[state], driver->signal.slew[state], kTolerance);
     EXPECT_NEAR(tree.nodes()[stage].signal.arrival[state], driver->signal.arrival[state], kTolerance);
   }
+
+  const auto mixed = std::ranges::find(measured.branches, std::string{"selected"}, &Branch::net);
+  ASSERT_NE(mixed, measured.branches.end());
+  EXPECT_FALSE(mixed->edit_net);
+
+  // With S fixed low, only A drives the preserved cell. Its two active A-to-Y arcs
+  // must be available for repairing the output load after placement.
+  constraints.case_analyses = {{.value = icts::SdcCaseValue::kZero, .objects = {{icts::SdcObjectKind::kPin, "mux/S"}}}};
+  const auto selected = sta.buildContext(
+      {.clock = clock, .route_geometry = &route, .timing_graph = &graph, .constraints = &constraints, .require_power = false, .propagate_all_clocks = true});
+  if (!selected.context_id) {
+    FAIL() << selected.failure_reason;
+  }
+  const auto single = EvaluateClockState(design, *clock, wrapper, facts, sta, *selected.context_id, 0.0, {loose_limit, loose_limit});
+  ASSERT_TRUE(single);
+  const auto preserved = std::ranges::find(single->branches, std::string{"selected"}, &Branch::net);
+  ASSERT_NE(preserved, single->branches.end());
+  ASSERT_NE(preserved->cell, nullptr);
+  EXPECT_EQ(preserved->cell->timing_arcs.size(), 2U);
+  EXPECT_FALSE(preserved->edit_net);
+  EXPECT_FALSE(preserved->resize);
+
+  constraints.electrical_limits.push_back(
+      {.rule = SdcElectricalRule::kTransition, .scope = SdcElectricalScope::kPin, .object_name = "mux/Y", .value = 0.035, .transition = SdcTransition::kRise});
+  const auto repair = sta.buildContext(
+      {.clock = clock, .route_geometry = &route, .timing_graph = &graph, .constraints = &constraints, .require_power = false, .propagate_all_clocks = true});
+  if (!repair.context_id) {
+    FAIL() << repair.failure_reason;
+  }
+  const auto over = EvaluateClockState(design, *clock, wrapper, facts, sta, *repair.context_id, 0.0, {loose_limit, loose_limit});
+  ASSERT_TRUE(over);
+  const auto gate = std::ranges::find(over->branches, std::string{"selected"}, &Branch::net);
+  ASSERT_NE(gate, over->branches.end());
+  EXPECT_TRUE(gate->edit_net);
+  EXPECT_FALSE(gate->resize);
 }
 
 TEST(UnifiedOpt, RepricesEarlyAndLateArcWaveformsWithTheLeafReceiverConvention)

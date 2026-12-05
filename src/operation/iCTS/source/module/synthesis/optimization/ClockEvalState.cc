@@ -245,7 +245,8 @@ auto signal(const FastStaClockGraphNode* pin) -> Signal
   return result;
 }
 
-auto findMaster(const ClockPropagationArc* arc, Wrapper& wrapper, ClockOptContext& facts) -> const FastStaLibertyCell*
+auto findMaster(const ClockPropagationArc* arc, Wrapper& wrapper, ClockOptContext& facts, const FastSTA& sta, FastStaContextId timing)
+    -> const FastStaLibertyCell*
 {
   if (arc == nullptr) {
     return nullptr;
@@ -255,16 +256,29 @@ auto findMaster(const ClockPropagationArc* arc, Wrapper& wrapper, ClockOptContex
   if (known != facts.masters.end()) {
     return &known->liberty;
   }
-  const auto key = name + "/" + arc->input_pin->get_name() + "/" + arc->output_pin->get_name();
+  const auto& input = arc->input_pin->get_name();
+  const auto& output = arc->output_pin->get_name();
+  auto key = name + "/" + input + "/" + output;
   const auto found = facts.fixed_cells.find(key);
   if (found != facts.fixed_cells.end()) {
     return &found->second;
   }
-  auto liberty = FastStaLiberty::extractCellArc(wrapper, name, arc->input_pin->get_name(), arc->output_pin->get_name());
-  if (!liberty || liberty->timing_arc.conditional || liberty->timing_arc.positive_unate == liberty->timing_arc.negative_unate) {
+  auto liberty = FastStaLiberty::extractCellArc(wrapper, name, input, output);
+  if (!liberty) {
     return nullptr;
   }
-  return &facts.fixed_cells.emplace(key, std::move(*liberty)).first->second;
+  if (liberty->clock_gate || liberty->timing_arc.conditional || std::ranges::any_of(liberty->timing_arcs, &FastStaLibertyArc::conditional)) {
+    // Preserve the active Liberty variants of this instance at the measured checkpoint.
+    if (!sta.resolveClockArcCell(timing, arc->inst->get_name(), name, input, output, *liberty)) {
+      return nullptr;
+    }
+    for (const auto& variant : liberty->timing_arcs) {
+      key += "/" + std::to_string(variant.variant_index);
+    }
+  } else if (liberty->timing_arc.positive_unate == liberty->timing_arc.negative_unate) {
+    return nullptr;
+  }
+  return &facts.fixed_cells.try_emplace(std::move(key), std::move(*liberty)).first->second;
 }
 
 auto pointLimits(const Limits& limits, const std::string& pin, const std::array<double, 2>& fallback) -> std::array<double, 2>
@@ -290,15 +304,18 @@ auto minEdgeLimit(const std::array<double, 2>& edge_limits) -> double
 
 struct Bindings
 {
+  const FastSTA* sta;
+  FastStaContextId timing;
   std::unordered_map<std::string, const FastStaClockGraphNode*> pins;
   std::unordered_map<const Pin*, const ClockPropagationArc*> arcs;
   const DesignNetOwnership* ownership = nullptr;
   const std::set<std::string>* dont_touch_nets = nullptr;
 };
 
-auto bind(const Design& design, const Clock& clock, const FastStaClockGraph& graph, const DesignNetOwnership& ownership) -> Bindings
+auto bind(const Design& design, const Clock& clock, const FastStaClockGraph& graph, const DesignNetOwnership& ownership, const FastSTA& sta,
+          FastStaContextId timing) -> Bindings
 {
-  Bindings result;
+  Bindings result{.sta = &sta, .timing = timing, .pins = {}, .arcs = {}};
   for (const auto& pin : graph.nodes) {
     result.pins.emplace(pin.name, &pin);
   }
@@ -308,6 +325,36 @@ auto bind(const Design& design, const Clock& clock, const FastStaClockGraph& gra
   result.ownership = &ownership;
   result.dont_touch_nets = &design.dont_touch_nets();
   return result;
+}
+
+auto hasOtherActiveMuxInput(const ClockPropagationArc& arc, const Bindings& binding) -> bool
+{
+  for (const auto* input : arc.inst->get_pins()) {
+    if (input == arc.input_pin || input == arc.output_pin) {
+      continue;
+    }
+    const auto point = binding.pins.find(Design::getPinFullName(input));
+    if (point != binding.pins.end() && !point->second->inactive && !point->second->timing_states.empty()) {
+      FastStaLibertyCell model;
+      if (binding.sta->resolveClockArcCell(binding.timing, arc.inst->get_name(), arc.inst->get_cell_master(), input->get_name(), arc.output_pin->get_name(),
+                                           model)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+auto violated(const auto& statuses, const std::string& name) -> bool
+{
+  const auto status = statuses.find(name);
+  return status != statuses.end() && status->second.violated;
+}
+
+auto needsOutputRepair(const Net& net, const Limits& limits, const std::string& driver) -> bool
+{
+  return violated(limits.caps, net.get_name()) || violated(limits.fanouts, net.get_name()) || violated(limits.slews, driver)
+         || std::ranges::any_of(net.get_loads(), [&](const Pin* load) -> bool { return violated(limits.slews, Design::getPinFullName(load)); });
 }
 
 auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding, const Limits& limits, Wrapper& wrapper, ClockOptContext& facts,
@@ -335,8 +382,8 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
           const auto index = sourceStateIndex(state);
           return (output_signal.valid & (1U << index)) != 0U && output_signal.falling[index] != (state.local_transition == FastStaClockGraphTransition::kFall);
         });
-  if (!mixed_mux) {
-    branch.cell = findMaster(arc, wrapper, facts);
+  if (!mixed_mux && (!branch.mux_output || !hasOtherActiveMuxInput(*arc, binding))) {
+    branch.cell = findMaster(arc, wrapper, facts, *binding.sta, binding.timing);
   }
   if (const auto* inst = input->get_inst(); inst != nullptr) {
     branch.receiver_cell = facts.receiver_cells.get(wrapper, inst->get_cell_master());
@@ -373,6 +420,12 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
     // An unresolved preserved arc can still carry fixed checkpoint timing. Its
     // output waveform is unsuitable for predicting a changed load.
     branch.edit_net = branch.edit_net && (arc == nullptr || branch.cell != nullptr);
+    if (branch.edit_net && branch.cell != nullptr
+        && std::ranges::any_of(branch.cell->timing_arcs, [](const auto& variant) -> bool { return !variant.when.empty(); })) {
+      // Reprice a preserved conditional cell when its input waveform changes.
+      // Rebuild its output wiring only to repair an observed electrical violation.
+      branch.edit_net = needsOutputRepair(net, limits, output_name);
+    }
     return branch;
   }
   const auto& instance = *arc->inst;
@@ -401,12 +454,6 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
   // clock-input ownership. Reconnection also consumes move/remove authority.
   branch.reconnect = branch.remove;
   return branch;
-}
-
-auto violated(const auto& statuses, const std::string& name) -> bool
-{
-  const auto status = statuses.find(name);
-  return status != statuses.end() && status->second.violated;
 }
 
 auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, const Bindings& binding, const Limits& limits, ClockEvalState& eval_state)
@@ -603,7 +650,8 @@ auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapp
     local_ownership = BuildDesignNetOwnership(design);
     resolved_ownership = &*local_ownership;
   }
-  if (!readBranches(clock, wrapper, facts, bind(design, clock, *graph, *resolved_ownership), *limits, eval_state)) {
+  const auto bindings = bind(design, clock, *graph, *resolved_ownership, sta, timing);
+  if (!readBranches(clock, wrapper, facts, bindings, *limits, eval_state)) {
     return std::nullopt;
   }
   return eval_state;
