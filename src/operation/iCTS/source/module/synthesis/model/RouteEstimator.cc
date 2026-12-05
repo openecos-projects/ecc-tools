@@ -138,8 +138,8 @@ auto measureLeg(const Point<int>& start, const Point<int>& end, const ClockRoute
   return {length * rc.resistance_per_um_ohm, timing_cap, end};
 }
 
-auto wireLegs(const Point<int>& from, const Point<int>& to, const ClockRouteSegmentRc& rc, const ClockRouteObstacles& router, bool from_pin, bool to_pin,
-              NetParasitics& net, const ClockWireOccupancyMap* occupancy, const ClockWireTechnology* technology, ViaSites& sites)
+auto wireLegs(const Point<int>& from, const Point<int>& to, const std::array<ClockRouteSegmentRc, 2U>& leg_rc, const ClockRouteObstacles& router, bool from_pin,
+              bool to_pin, NetParasitics& net, const ClockWireOccupancyMap* occupancy, const ClockWireTechnology* technology, ViaSites& sites)
     -> std::optional<std::vector<WireLeg>>
 {
   const bool direct = router.plainConnection(from, to, from_pin, to_pin);
@@ -161,11 +161,11 @@ auto wireLegs(const Point<int>& from, const Point<int>& to, const ClockRouteSegm
     }
     const Point<int> bend(b.get_x(), a.get_y());
     if (a != bend) {
-      legs.push_back(measureLeg(a, bend, rc, occupancy, net));
+      legs.push_back(measureLeg(a, bend, leg_rc[0], occupancy, net));
       registerWire(sites, technology, a, bend);
     }
     if (bend != b) {
-      legs.push_back(measureLeg(bend, b, rc, occupancy, net));
+      legs.push_back(measureLeg(bend, b, leg_rc[1], occupancy, net));
       registerWire(sites, technology, bend, b);
     }
   }
@@ -190,6 +190,7 @@ auto RectilinearJunction(const Point<int>& source, const Point<int>& first, cons
 RouteEstimator::RouteEstimator(const ClockRouteSegmentRc& rc, const ClockRouteObstructions& obstructions, const ClockRouteObstructions& pin_access,
                                std::shared_ptr<const ClockWireOccupancyMap> occupancy, std::shared_ptr<const ClockWireTechnology> technology)
     : _rc(rc),
+      _leg_rc{rc, rc},
       _occupancy(std::move(occupancy)),
       _technology(std::move(technology)),
       _router(obstructions.vertical_blocked, obstructions.horizontal_blocked, obstructions.via_blocked),
@@ -198,6 +199,22 @@ RouteEstimator::RouteEstimator(const ClockRouteSegmentRc& rc, const ClockRouteOb
 {
   if (!pin_access.vertical_blocked.empty() || !pin_access.horizontal_blocked.empty()) {
     _pin_access = std::make_unique<ClockRouteObstacles>(pin_access.vertical_blocked, pin_access.horizontal_blocked);
+  }
+  if (_occupancy && rc.coupling_layer && _technology && _technology->dbu_per_um > 0) {
+    const std::array axes{_technology->horizontal_layer, _technology->vertical_layer};
+    for (std::size_t axis = 0; axis < axes.size(); ++axis) {
+      const auto layer = axes[axis];
+      if (layer >= _technology->layers.size()) {
+        continue;
+      }
+      const auto width = std::round(ClockWireWidthDbu(*_technology, layer, rc.configured_width_um));
+      if (width > 0.0 && std::isfinite(width)) {
+        auto& leg = _leg_rc[axis];
+        leg.metal_width_um = width / _technology->dbu_per_um;
+        leg.coupling_layer = DescribeClockWireCoupling(*_technology, layer);
+        leg.resistance_per_um_ohm = _technology->layers[layer].sheet_resistance_ohm / leg.metal_width_um;
+      }
+    }
   }
   if (_technology == nullptr || _technology->dbu_per_um <= 0
       || std::ranges::none_of(_technology->vias, [](const auto& via) -> bool { return via.has_value(); })) {
@@ -370,8 +387,8 @@ auto RouteEstimator::measureOn(const ClockRouteObstacles& router, const Point<in
     const auto parent = order[index];
     for (const auto edge_id : nodes[parent].child_edge_ids) {
       const auto child = edges[edge_id].target_node_id;
-      auto segments = wireLegs(coordinates[parent], coordinates[child], _rc, router, nodes[parent].is_terminal, nodes[child].is_terminal, net, _occupancy.get(),
-                               _technology.get(), sites);
+      auto segments = wireLegs(coordinates[parent], coordinates[child], _leg_rc, router, nodes[parent].is_terminal, nodes[child].is_terminal, net,
+                               _occupancy.get(), _technology.get(), sites);
       if (!segments) {
         return std::nullopt;
       }

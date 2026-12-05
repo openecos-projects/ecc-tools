@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -85,6 +86,7 @@ class RouteEstimator
   [[nodiscard]] auto measureViaStack(const Point<int>& point, std::size_t low, std::size_t high, NetParasitics& net) const -> double;
 
   ClockRouteSegmentRc _rc;
+  std::array<ClockRouteSegmentRc, 2U> _leg_rc;
   std::shared_ptr<const ClockWireOccupancyMap> _occupancy;
   std::shared_ptr<const ClockWireTechnology> _technology;
   std::vector<ViaLayerMetal> _via_metal;

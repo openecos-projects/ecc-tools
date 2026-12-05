@@ -510,6 +510,53 @@ TEST(UnifiedCluster, PricesSpatialWireLoadsWithTheSameMetalFootprintAsFastSta)
   }
 }
 
+TEST(UnifiedCluster, PricesHorizontalAndVerticalWireOnTheirOwnLayers)
+{
+  auto tech = std::make_shared<icts::ClockWireTechnology>();
+  tech->dbu_per_um = 10;
+  tech->horizontal_layer = 0;
+  tech->vertical_layer = 1;
+  tech->layers.resize(2);
+  for (std::size_t i = 0; i < tech->layers.size(); ++i) {
+    auto& layer = tech->layers[i];
+    layer.horizontal = i == 0;
+    layer.preferred_pitch_dbu = 5;
+    layer.width_dbu = i == 0 ? 2 : 4;
+    layer.sheet_resistance_ohm = i == 0 ? 1.0 : 4.0;
+    layer.area_capacitance_pf_per_um2 = i == 0 ? 0.01 : 0.02;
+    layer.edge_capacitance_pf_per_um = i == 0 ? 0.002 : 0.005;
+  }
+  const std::array signals{icts::ClockWireRect{0, 0, 120, 30}};
+  const auto map = icts::ClockWireOccupancyMap::build({0, 0, 160, 160}, signals, *tech);
+  if (!map) {
+    FAIL() << "Missing directional occupancy fixture";
+  }
+  const auto occupancy = std::make_shared<const icts::ClockWireOccupancyMap>(*map);
+  ClockRouteSegmentRc rc{.dbu_per_um = 10, .resistance_per_um_ohm = 5.0, .coupling_layer = icts::DescribeClockWireCoupling(*tech, 0), .metal_width_um = 0.2};
+  for (const auto width_override : {std::optional<double>{}, std::optional{0.6}}) {
+    rc.configured_width_um = width_override;
+    const RouteEstimator routing(rc, {}, {}, occupancy, tech);
+    for (std::size_t i = 0; i < tech->layers.size(); ++i) {
+      const auto& layer = tech->layers[i];
+      const Point<int> sink = layer.horizontal ? Point<int>{50, 10} : Point<int>{10, 50};
+      const std::array loads{ClockLoad{.access_geom = {.point = sink}, .pin_cap_pf = 0.01}};
+      const auto route = routing.measure({10, 10}, loads);
+      if (!route) {
+        FAIL() << "Missing axis-aligned route";
+      }
+      const auto width = width_override.value_or(static_cast<double>(layer.width_dbu) / tech->dbu_per_um);
+      const double area = width * (4.0 + width);
+      const double perimeter = 2.0 * (4.0 + 2.0 * width);
+      const auto rho = occupancy->querySegmentOccupancy({10, 10, sink.get_x(), sink.get_y()});
+      const auto ground = area * layer.area_capacitance_pf_per_um2 + perimeter * layer.edge_capacitance_pf_per_um;
+      const auto coupled = icts::MeasureClockWireCoupling(icts::DescribeClockWireCoupling(*tech, i), rho, area, perimeter);
+      const auto wire = ground + coupled.physicalPf() + coupled.coplanar_pf;
+      EXPECT_NEAR(route->timing_load_pf, 0.01 + wire, 1e-12);
+      EXPECT_NEAR(route->elmore_ns.front(), 1e-3 * 4.0 * layer.sheet_resistance_ohm / width * (0.01 + wire / 2.0), 1e-12);
+    }
+  }
+}
+
 TEST(UnifiedCluster, PricesTerminalAndTurnViaMetalOnPhysicalLayers)
 {
   auto tech = std::make_shared<icts::ClockWireTechnology>();
