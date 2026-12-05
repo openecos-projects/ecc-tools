@@ -909,7 +909,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     std::vector<bool> clock_edited(retained->size(), false);
     bool materialized = true;
     for (std::size_t clock = 0; clock < retained->size(); ++clock) {
-      if (stage.require_excess_skew && !skew_exceeds_target[clock]) {
+      if (stage.require_excess_skew && !skew_exceeds_target[clock] && !facts->routing->hasSpatialCoupling()) {
         continue;
       }
       const auto& eval_state = (*retained)[clock];
@@ -917,6 +917,16 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       std::optional<icts::StageTimingModel> clock_timing;
       auto environment = makeClockEnvironment(*facts, eval_state, clock_timing);
       ClockTreeModel tree(environment, eval_state.branches, edit_ceiling);
+      if (isSkewBalance(checkpoint) && facts->routing->hasSpatialCoupling()) {
+        const double measured = tree.window().skew();
+        const double exposed = tree.independentRouteSkew();
+        if (stage.require_excess_skew && !skew_exceeds_target[clock] && exposed <= environment.target_ns) {
+          continue;
+        }
+        environment.target_ns = std::max(0.0, environment.target_ns - (exposed - measured));
+        CTSLOG.info(Loc::current(), "Pre-route skew margin: clock=", eval_state.clock_name, ", measured_ns=", measured, ", exposed_ns=", exposed,
+                    ", balancing_target_ns=", environment.target_ns);
+      }
       if (track_sizing_edits) {
         tree.trackSizingEdits();
       }

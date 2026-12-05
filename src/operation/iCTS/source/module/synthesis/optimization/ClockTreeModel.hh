@@ -48,6 +48,7 @@ struct ElectricalSlew
 {
   std::array<double, 4> values{};  // early rise/fall, late rise/fall, by local edge
   unsigned valid = 0U;
+  auto operator==(const ElectricalSlew&) const -> bool = default;
 
   auto include(std::size_t edge, double slew) -> void
   {
@@ -63,6 +64,7 @@ struct Signal
   std::array<bool, 4> falling{};
   unsigned valid = 0U;
   ElectricalSlew worst_slew{};
+  auto operator==(const Signal&) const -> bool = default;
 
   [[nodiscard]] auto electricalSlew() const -> ElectricalSlew
   {
@@ -114,6 +116,8 @@ struct Branch
   bool driver_cap_forced = false;
   double cap_pf = 0.0;
   double timing_cap_pf = 0.0;
+  double full_track_trunk_load_pf = 0.0;
+  double route_load_reserve_pf = 0.0;
   double input_limit_ns = 0.0;
   double output_limit_ns = 0.0;
   std::array<double, 2> input_limit_by_edge_ns{0.0, 0.0};
@@ -260,6 +264,8 @@ class ClockTreeModel
   [[nodiscard]] auto lateOutputSlew(NodeId id) const -> double;
   [[nodiscard]] auto couplingResponse(NodeId id, const FastStaLibertyCell& cell) const -> std::optional<CouplingResponse>;
   [[nodiscard]] auto coupledTimingWindows() const -> CoupledTimingWindows;
+  [[nodiscard]] auto independentRouteSkew() const -> double;
+  [[nodiscard]] auto routeLoadResponse(NodeId id, const FastStaLibertyCell& cell) const -> std::optional<CouplingResponse>;
   [[nodiscard]] auto wireDominates(NodeId id, double cap_pf) const -> bool;
   [[nodiscard]] auto loadedSlewLimit(double late_slack_ns) const -> double;
   [[nodiscard]] auto leaf(NodeId id) const -> bool;
@@ -275,6 +281,7 @@ class ClockTreeModel
   [[nodiscard]] auto canResize(NodeId id, const icts::DriverMaster& master) const -> bool;
   auto resize(NodeId id, const icts::DriverMaster& master, Objective objective, const TimingWindow* recovery_baseline = nullptr) -> bool;
   auto strengthenDelayCuts(std::string_view clock = {}, unsigned checkpoint = 0U) -> void;
+  auto recoverCouplingSensitivity() -> double;
   auto move(NodeId id, const Point<int>& desired_output, std::optional<CellOrientation> orientation, Objective objective) -> bool;
   auto moveChain(std::span<const NodeId> chain, std::span<const Point<int>> desired_outputs, Objective objective) -> bool;
   [[nodiscard]] auto scoreSourceLoadMove(NodeId id, const Point<int>& desired_output) -> std::optional<SourceLoadMoveScore>;
@@ -288,15 +295,36 @@ class ClockTreeModel
   auto splitLeaf(NodeId donor, std::span<const NodeId> children, const Point<int>& anchor, Objective objective = Objective::kMargin) -> bool;
 
  private:
+  auto addRouteDelay(NodeId id, TimingWindow& timing) const -> void;
+  [[nodiscard]] auto loadResponse(NodeId id, const FastStaLibertyCell& cell, double from_pf, double to_pf) const -> std::optional<CouplingResponse>;
+
   struct NetTiming
   {
     double cap_pf = 0.0;
     double timing_cap_pf = 0.0;
+    double full_track_load_pf = 0.0;
+    double route_load_reserve_pf = 0.0;
     double wire_cap_pf = 0.0;
     double wirelength_um = 0.0;
     std::size_t pin_access_detours = 0U;
     ElectricalSlew output_slew{};
     std::vector<Signal> children;
+  };
+
+  struct CachedNet
+  {
+    const FastStaLibertyCell* cell;
+    Signal signal;
+    Point<int> output;
+    std::optional<std::vector<int32_t>> output_layers;
+    std::vector<icts::ClockLoad> loads;
+    NetTiming timing;
+  };
+  struct SizingCache
+  {
+    // Keep both the incumbent and a speculative price across trial rollback.
+    std::unordered_map<NodeId, std::array<std::optional<CachedNet>, 2>> nets;
+    NodeId rejected_trunk = kNoNode;
   };
 
   struct Trial;
@@ -317,12 +345,13 @@ class ClockTreeModel
     bool above_robust_slew = false;
   };
   [[nodiscard]] auto stageCouplingDelay(NodeId id) const -> TimingValues;
-  [[nodiscard]] auto price(NodeId id) const -> std::optional<NetTiming>;
+  [[nodiscard]] auto price(NodeId id, SizingCache* cache = nullptr) const -> std::optional<NetTiming>;
   [[nodiscard]] auto recalculate(NodeId id) const -> TimingWindow;
   [[nodiscard]] auto root(NodeId id) const -> NodeId;
   [[nodiscard]] auto pose(const icts::DriverMaster& master, const Point<int>& output, std::optional<CellOrientation> orientation) const
       -> std::optional<LocalLegalization::CellPlacement>;
   [[nodiscard]] auto resizeReplacement(NodeId id, const icts::DriverMaster& master, Objective objective) const -> std::optional<Branch>;
+  auto applyResize(NodeId id, const icts::DriverMaster& master, Objective objective, const TimingWindow* recovery_baseline, SizingCache* cache) -> bool;
   [[nodiscard]] auto canReconnect(NodeId child, NodeId parent) const -> bool;
   [[nodiscard]] auto hasBalancingHeadroom(NodeId child, std::size_t before, std::size_t after) const -> bool;
   [[nodiscard]] auto balancingAncestors(NodeId id) const -> std::size_t;
@@ -339,7 +368,8 @@ class ClockTreeModel
   auto recomputeDirtyWindows(const EditContext& ctx, Trial& trial) -> void;
   [[nodiscard]] auto evaluateEditAcceptance(const EditContext& ctx, const TimingWindow& after) -> bool;
   auto edit(const std::vector<std::pair<NodeId, Branch>>& replacements, NodeId focus, Objective objective, InsertionTrial* insertion = nullptr,
-            const TimingWindow* recovery_baseline = nullptr, CutTrial* cut = nullptr, SourceLoadMoveScore* source_load_trial = nullptr) -> bool;
+            const TimingWindow* recovery_baseline = nullptr, CutTrial* cut = nullptr, SourceLoadMoveScore* source_load_trial = nullptr,
+            SizingCache* sizing_cache = nullptr) -> bool;
   auto insertStage(std::vector<std::pair<NodeId, Branch>>& changes, NodeId focus, const Point<int>& anchor, Objective objective, double area_ceiling,
                    std::span<const NodeId> padded = {}, std::span<const TimingWindow> padding_limits = {}, std::vector<NodeId>* late_overflow = nullptr)
       -> bool;

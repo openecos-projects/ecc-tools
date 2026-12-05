@@ -226,6 +226,7 @@ struct ClockTreeModel::Trial
 
 struct ClockTreeModel::EditContext
 {
+  SizingCache* sizing_cache;
   std::span<const std::pair<NodeId, Branch>> replacements;
   NodeId focus = kNoNode;
   NodeId source = kNoNode;
@@ -262,14 +263,16 @@ auto ClockTreeModel::objectiveValue(NodeId id, NodeId source, Objective objectiv
     return lateOutputSlew(id) / _environment->robust_slew_limit_ns;
   }
   if (objective == Objective::kLoadedSlewMargin) {
-    const auto response = couplingResponse(id, *node.cell);
+    const auto response = routeLoadResponse(id, *node.cell);
     return response ? std::optional{response->delay_penalty_ns} : std::nullopt;
   }
   if (objective == Objective::kCriticalMargin) {
     return node.timing_cap_pf / node.cap_limit_pf;
   }
   const double electrical_ratio = utilization(id, !repair);
-  return objective == Objective::kMargin && !repair ? std::max(electrical_ratio, node.timing_cap_pf / node.cap_limit_pf) : electrical_ratio;
+  return objective == Objective::kMargin && !repair
+             ? std::max(electrical_ratio, std::max(node.timing_cap_pf, node.full_track_trunk_load_pf) / node.cap_limit_pf)
+             : electrical_ratio;
 }
 
 auto ClockTreeModel::collectAffectedNets(const std::vector<std::pair<NodeId, Branch>>& replacements, Objective objective, Trial& trial,
@@ -347,7 +350,7 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> bool
     trial.save(id);
     const auto& old = trial.original(id);
     const auto base = ctx.previous.find(id);
-    const auto timing = price(id);
+    const auto timing = price(id, ctx.sizing_cache);
     if (!timing || node.children.size() > node.fanout_limit || (changed_load && (!node.edit_net || node.children.empty()))) {
       return false;
     }
@@ -372,6 +375,17 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> bool
         for (const auto child : node.children) {
           node.cap_limit_pf = std::min(node.cap_limit_pf, _nodes[child].receiver_cap_limit_pf.value_or(node.cap_limit_pf));
         }
+      }
+    }
+    if (changed_load && _environment->routing->hasSpatialCoupling()) {
+      const bool trunk = node.generated && std::ranges::any_of(node.children, [&](auto child) -> bool { return _nodes[child].generated; });
+      node.full_track_trunk_load_pf = trunk ? timing->full_track_load_pf : 0.0;
+      node.route_load_reserve_pf = node.generated ? timing->route_load_reserve_pf : 0.0;
+      if (node.full_track_trunk_load_pf > std::max(node.cap_limit_pf, old.full_track_trunk_load_pf) + kElectricalEpsilon) {
+        if (ctx.sizing_cache != nullptr) {
+          ctx.sizing_cache->rejected_trunk = id;
+        }
+        return false;
       }
     }
     const bool cap_repair = ctx.objective == Objective::kMargin && existed && previous_cap > old.cap_limit_pf;
@@ -636,7 +650,7 @@ auto ClockTreeModel::evaluateEditAcceptance(const EditContext& ctx, const Timing
 }
 
 auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacements, NodeId focus, Objective objective, InsertionTrial* insertion,
-                          const TimingWindow* recovery_baseline, CutTrial* cut, SourceLoadMoveScore* source_load_trial) -> bool
+                          const TimingWindow* recovery_baseline, CutTrial* cut, SourceLoadMoveScore* source_load_trial, SizingCache* sizing_cache) -> bool
 {
   const auto source = objective == Objective::kSourceLoad ? _nodes[focus].parent : kNoNode;
   if (objective == Objective::kSourceLoad
@@ -679,6 +693,7 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
     return false;
   }
   EditContext ctx{
+      .sizing_cache = sizing_cache,
       .replacements = replacements,
       .focus = focus,
       .source = source,
@@ -710,7 +725,7 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
     if (id == _nodes.size()) {
       continue;
     }
-    if (const auto timing = price(id)) {
+    if (const auto timing = price(id, sizing_cache)) {
       ctx.previous.emplace(id, *timing);
     } else {
       return false;

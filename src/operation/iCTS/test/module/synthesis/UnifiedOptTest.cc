@@ -2659,12 +2659,30 @@ TEST(UnifiedOpt, PaddingDoesNotReapplyTheModeledMillerResponseOnSparseOrDensePat
   }
   EXPECT_GT(dense_response->delay_penalty_ns, sparse_response->delay_penalty_ns);
   EXPECT_GT(sparse_response->delay_penalty_ns, 0.0);
+  const auto sparse_reserve = tree.routeLoadResponse(sparse, fixture.masters.front().liberty);
+  const auto dense_reserve = tree.routeLoadResponse(dense, fixture.masters.front().liberty);
+  if (!sparse_reserve || !dense_reserve) {
+    FAIL() << "Expected a route load response in both regions";
+  }
+  EXPECT_GT(sparse_reserve->delay_penalty_ns, dense_reserve->delay_penalty_ns);
+  EXPECT_NEAR(sparse_reserve->delay_penalty_ns + 2.0 * sparse_response->delay_penalty_ns,
+              dense_reserve->delay_penalty_ns + 2.0 * dense_response->delay_penalty_ns, kTolerance);
   const auto projected = tree.coupledTimingWindows();
   EXPECT_DOUBLE_EQ(projected.branch_windows[sparse].latest(), tree.window(sparse).latest());
   EXPECT_DOUBLE_EQ(projected.branch_windows[dense].latest(), tree.window(dense).latest());
   EXPECT_DOUBLE_EQ(projected.clock.latest(), tree.window().latest());
   EXPECT_NEAR(projected.padding_limits[sparse].latest(), tree.window(dense).latest() - dense_response->delay_penalty_ns, kTolerance);
   EXPECT_NEAR(projected.padding_limits[dense].latest(), tree.window(sparse).latest() - sparse_response->delay_penalty_ns, kTolerance);
+  EXPECT_GT(tree.independentRouteSkew(), tree.window().skew());
+
+  TreeFixture shared;
+  shared.environment.routing = &routing;
+  shared.masters.front().liberty.timing_arc.delay_tables = fixture.masters.front().liberty.timing_arc.delay_tables;
+  const auto fork = shared.stage(0U, 20);
+  shared.endpoint(fork, 70);
+  shared.endpoint(fork, 90);
+  ClockTreeModel common(shared.environment, std::move(shared.nodes));
+  EXPECT_NEAR(common.independentRouteSkew(), common.window().skew(), kTolerance);
 }
 
 TEST(UnifiedOpt, SharedCouplingExposurePreservesPaddingHeadroom)
