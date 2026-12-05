@@ -248,6 +248,7 @@ struct ClockTreeModel::EditContext
   std::set<NodeId> affected;
   std::map<NodeId, NetTiming> previous;
   std::map<NodeId, double> critical_drivers;
+  std::map<NodeId, TimingWindow> route_limits;
   double old_wire = 0.0;
   double new_wire = 0.0;
   bool insertion_exceeds_robust_slew = false;
@@ -565,6 +566,11 @@ auto ClockTreeModel::recomputeDirtyWindows(const EditContext& ctx, Trial& trial)
 
 auto ClockTreeModel::evaluateEditAcceptance(const EditContext& ctx, const TimingWindow& after) -> bool
 {
+  for (const auto& [id, limit] : ctx.route_limits) {
+    if (_nodes[id].active && !noLater(limit, exposedLateWindow(id))) {
+      return false;
+    }
+  }
   const double useful_delay_ns = kTimingEpsilonNs;
   // An independently routed subgroup can improve its own early edge while
   // another subgroup still holds the same minimum at their common ancestor.
@@ -715,6 +721,7 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
       .affected = {},
       .previous = {},
       .critical_drivers = {},
+      .route_limits = {},
       .old_wire = 0.0,
       .new_wire = 0.0,
       .insertion_exceeds_robust_slew = false,
@@ -731,6 +738,14 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
       return false;
     }
     if (isRecovery(objective) && ctx.primary.contains(id)) {
+      if (coupled_locally && _nodes[id].generated && _nodes[id].cell != nullptr) {
+        // Area recovery may consume independent routing margin up to the late frontier.
+        auto limit = exposedLateWindow(id);
+        for (std::size_t edge = 2; edge < limit.max.size(); ++edge) {
+          limit.max[edge] = std::max(limit.max[edge], before.max[edge]);
+        }
+        ctx.route_limits.emplace(id, limit);
+      }
       const double late_slack = before.latest() - window(id).latest();
       if (late_slack <= _environment->target_ns) {
         ctx.critical_drivers.emplace(id, late_slack);

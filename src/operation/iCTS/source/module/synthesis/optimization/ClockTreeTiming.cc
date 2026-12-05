@@ -349,6 +349,13 @@ auto ClockTreeModel::addRouteDelay(NodeId id, TimingWindow& timing) const -> voi
   }
 }
 
+auto ClockTreeModel::exposedLateWindow(NodeId id) const -> TimingWindow
+{
+  auto result = window(id);
+  addRouteDelay(id, result);
+  return result;
+}
+
 auto ClockTreeModel::independentRouteSkew() const -> double
 {
   double skew = window().skew();

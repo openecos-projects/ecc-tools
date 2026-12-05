@@ -2685,6 +2685,46 @@ TEST(UnifiedOpt, PaddingDoesNotReapplyTheModeledMillerResponseOnSparseOrDensePat
   EXPECT_NEAR(common.independentRouteSkew(), common.window().skew(), kTolerance);
 }
 
+TEST(UnifiedOpt, AreaRecoveryPreservesIndependentRouteMarginNearTheLateFrontier)
+{
+  icts::ClockWireTechnology technology;
+  technology.dbu_per_um = 100;
+  technology.layers.resize(1);
+  auto& layer = technology.layers.front();
+  layer.horizontal = true;
+  layer.preferred_pitch_dbu = 20;
+  layer.edge_capacitance_pf_per_um = 0.005;
+  const std::array signals{icts::ClockWireRect{0, 100, 100, 200}};
+  const auto map = icts::ClockWireOccupancyMap::build({0, 0, 3200, 1600}, signals, technology);
+  if (!map) {
+    FAIL() << "Missing spatial wire fixture";
+  }
+  const ClockRouteSegmentRc rc{.dbu_per_um = 100, .coupling_layer = icts::DescribeClockWireCoupling(technology, 0), .metal_width_um = 0.1};
+  const icts::RouteEstimator routing(rc, {}, {}, std::make_shared<const icts::ClockWireOccupancyMap>(*map));
+  for (const double slope : {0.0, 1.0}) {
+    TreeFixture fixture;
+    fixture.environment.routing = &routing;
+    const auto driver = fixture.stage(0U, 23, 1U);
+    const auto sink = fixture.endpoint(driver, 223);
+    const auto peer = fixture.stage(0U, 45, 2U);
+    fixture.endpoint(peer, 45, 0.01, 0.005);
+    const std::array loads{icts::ClockLoad{.access_geom = {.point = fixture.nodes[sink].input}, .pin_cap_pf = fixture.nodes[sink].pin_cap_pf}};
+    const auto route = routing.measure(fixture.nodes[driver].output, loads);
+    if (!route) {
+      FAIL() << "Missing stage route";
+    }
+    fixture.nodes[driver].cap_pf = route->physical_load_pf;
+    fixture.nodes[driver].timing_cap_pf = route->timing_load_pf;
+    // The two smaller-master models have identical delay at the measured load.
+    const double unloaded = 0.06 - slope * route->timing_load_pf;
+    for (auto& table : fixture.masters.front().liberty.timing_arc.delay_tables) {
+      table.values = {unloaded, unloaded + 0.2 * slope, unloaded, unloaded + 0.2 * slope};
+    }
+    ClockTreeModel tree(fixture.environment, fixture.nodes);
+    EXPECT_EQ(tree.resize(driver, fixture.masters.front(), Objective::kFinalDownsize), slope == 0.0);
+  }
+}
+
 TEST(UnifiedOpt, SharedCouplingExposurePreservesPaddingHeadroom)
 {
   TreeFixture fixture;

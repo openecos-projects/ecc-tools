@@ -296,6 +296,7 @@ class ClockTreeModel
 
  private:
   auto addRouteDelay(NodeId id, TimingWindow& timing) const -> void;
+  [[nodiscard]] auto exposedLateWindow(NodeId id) const -> TimingWindow;
   [[nodiscard]] auto loadResponse(NodeId id, const FastStaLibertyCell& cell, double from_pf, double to_pf) const -> std::optional<CouplingResponse>;
 
   struct NetTiming
