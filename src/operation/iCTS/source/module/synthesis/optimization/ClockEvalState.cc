@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "FastSTALiberty.hh"
+#include "Logger.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/InstEditAuthority.hh"
@@ -36,19 +37,61 @@
 
 namespace icts::optimization {
 
+namespace {
+
+auto logDelayRejection(const ClockEvalState& before, const ClockEvalState& after, double area_ceiling, std::string_view reason,
+                       std::optional<std::size_t> failed_edge = std::nullopt) -> bool
+{
+  const auto& from = before.endpoints;
+  const auto& to = after.endpoints;
+  std::string_view failed_edge_name = "n/a";
+  if (failed_edge) {
+    failed_edge_name = *failed_edge == 2U ? "late_rise" : "late_fall";
+  }
+  CTSLOG.info(Loc::current(), "CP5 materialized batch rejected: clock=", before.clock_name, ", predicate=", reason, ", failed_edge=", failed_edge_name,
+              ", valid_before=", from.valid, ", valid_after=", to.valid, ", endpoints_before=", from.endpoints, ", endpoints_after=", to.endpoints,
+              ", cap_violations=", after.violations.cap, ", slew_violations=", after.violations.slew, ", fanout_violations=", after.violations.fanout,
+              ", area_before_um2=", before.area_um2, ", area_after_um2=", after.area_um2, ", area_budget_um2=", area_ceiling);
+  for (const auto state : {2U, 3U}) {
+    if ((from.valid & to.valid & (1U << state)) == 0U) {
+      continue;
+    }
+    const double skew_before = from.max[state] - from.min[state];
+    CTSLOG.info(Loc::current(), "CP5 materialized timing: clock=", before.clock_name, ", edge=", state == 2U ? "late_rise" : "late_fall",
+                ", min_before_ns=", from.min[state], ", min_after_ns=", to.min[state], ", max_before_ns=", from.max[state], ", max_after_ns=", to.max[state],
+                ", max_budget_ns=", from.max[state] + kTimingEpsilonNs, ", skew_before_ns=", skew_before, ", skew_after_ns=", to.max[state] - to.min[state],
+                ", skew_budget_ns=", skew_before + std::max(0.0, from.max[state] - to.max[state]) + kTimingEpsilonNs);
+  }
+  return false;
+}
+
+}  // namespace
+
 auto AcceptAreaBudgetedDelayReduction(const ClockEvalState& before, const ClockEvalState& after, double area_ceiling) -> bool
 {
   const auto& from = before.endpoints;
   const auto& to = after.endpoints;
-  if (after.violations.total() != 0U || from.endpoints != to.endpoints || !from.preservesDelaySkewBudget(to)) {
-    return false;
+  if (after.violations.total() != 0U) {
+    return logDelayRejection(before, after, area_ceiling, "electrical_limits");
+  }
+  if (from.valid != to.valid) {
+    return logDelayRejection(before, after, area_ceiling, "timing_states");
+  }
+  if (from.endpoints != to.endpoints) {
+    return logDelayRejection(before, after, area_ceiling, "endpoint_count");
+  }
+  if (const auto edge = from.firstDelaySkewBudgetViolation(to)) {
+    return logDelayRejection(before, after, area_ceiling, "delay_skew_budget", edge);
   }
   for (const auto state : {2U, 3U}) {
     if ((from.valid & (1U << state)) != 0U && to.max[state] > from.max[state] + kTimingEpsilonNs) {
-      return false;
+      return logDelayRejection(before, after, area_ceiling, "late_arrival_budget", state);
     }
   }
-  return after.area_um2 <= area_ceiling + 1e-9;
+  if (after.area_um2 <= area_ceiling + 1e-9) {
+    return true;
+  }
+  return logDelayRejection(before, after, area_ceiling, "area_budget");
 }
 
 auto AcceptSkewBalance(const ClockEvalState& before, const ClockEvalState& after) -> bool

@@ -402,6 +402,9 @@ auto isSkewBalance(Checkpoint checkpoint) -> bool
 auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const ClockEvalState& after, double delay_area_budget, double delay_baseline,
                  double target_ns) -> bool
 {
+  if (checkpoint == Checkpoint::kAreaBudgetedDelayReduction) {
+    return AcceptAreaBudgetedDelayReduction(before, after, delay_area_budget);
+  }
   const auto& from = before.endpoints;
   const auto& to = after.endpoints;
   if (after.violations.total() != 0U || from.valid != to.valid || from.endpoints != to.endpoints) {
@@ -414,9 +417,6 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
     if (!from.preservesDelaySkewBudget(to)) {
       return false;
     }
-  }
-  if (checkpoint == Checkpoint::kAreaBudgetedDelayReduction) {
-    return AcceptAreaBudgetedDelayReduction(before, after, delay_area_budget);
   }
   if (checkpoint == Checkpoint::kPowerAreaRecovery) {
     const double area_delta = after.area_um2 - before.area_um2;

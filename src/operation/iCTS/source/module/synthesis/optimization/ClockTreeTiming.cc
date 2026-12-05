@@ -117,11 +117,8 @@ auto TimingWindow::skew() const -> double
   return spread;
 }
 
-auto TimingWindow::preservesDelaySkewBudget(const TimingWindow& next, bool allow_delay_gain) const -> bool
+auto TimingWindow::firstDelaySkewBudgetViolation(const TimingWindow& next, bool allow_delay_gain) const -> std::optional<std::size_t>
 {
-  if (valid != next.valid) {
-    return false;
-  }
   // A late edge can spend only its own arrival improvement on added skew.
   for (std::size_t state = 2U; state < max.size(); ++state) {
     if (hasState(valid, state)) {
@@ -129,11 +126,16 @@ auto TimingWindow::preservesDelaySkewBudget(const TimingWindow& next, bool allow
       const double delay_gain = std::max(0.0, max[state] - next.max[state]);
       const double allowed_growth = (allow_delay_gain ? delay_gain : 0.0) + kTimingEpsilonNs;
       if (skew_growth > allowed_growth) {
-        return false;
+        return state;
       }
     }
   }
-  return true;
+  return std::nullopt;
+}
+
+auto TimingWindow::preservesDelaySkewBudget(const TimingWindow& next, bool allow_delay_gain) const -> bool
+{
+  return valid == next.valid && !firstDelaySkewBudgetViolation(next, allow_delay_gain);
 }
 
 auto TimingWindow::acceptsFinalAreaRecovery(const TimingWindow& next, double target_ns, bool require_per_edge) const -> bool

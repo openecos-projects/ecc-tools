@@ -89,6 +89,7 @@ struct TimingWindow
   auto include(const TimingWindow& other, const TimingValues& offset) -> void;
   [[nodiscard]] auto latest() const -> double;
   [[nodiscard]] auto skew() const -> double;
+  [[nodiscard]] auto firstDelaySkewBudgetViolation(const TimingWindow& next, bool allow_delay_gain = true) const -> std::optional<std::size_t>;
   [[nodiscard]] auto preservesDelaySkewBudget(const TimingWindow& next, bool allow_delay_gain = true) const -> bool;
   [[nodiscard]] auto acceptsFinalAreaRecovery(const TimingWindow& next, double target_ns, bool require_per_edge = false) const -> bool;
 };
