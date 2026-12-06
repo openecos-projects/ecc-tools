@@ -17,12 +17,14 @@
 #include "GRNet.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
-#include <set>
+#include <numeric>
 #include <vector>
 
 #include "ConnectType.hpp"
 #include "DataManager.hpp"
+#include "GRCost.hpp"
 #include "Net.hpp"
 #include "Pin.hpp"
 #include "Utility.hpp"
@@ -35,7 +37,7 @@ void GRNet::init(Net& net, const GRGridGraph& grid)
   bbox_ = net.get_bounding_box();
   is_clock_ = net.get_connect_type() == ConnectType::kClock;
   pin_list_.clear();
-  exempt_edge_set_.clear();
+  exempt_edges_.clear();
   tree_ = GRTree();
 
   int32_t bottom_layer_idx = grid.getBottomLayerIdx();
@@ -104,12 +106,14 @@ void GRNet::buildExemptEdgeSet(const GRGridGraph& grid)
     if (!grid.hasWireEdge(edge_id)) {
       continue;
     }
-    exempt_edge_set_.insert(edge_id);
+    exempt_edges_.push_back(edge_id);
 
     if (pin->get_is_macro() || pin->get_is_pad()) {
       addPinEscapeCorridor(grid, gr_pin, is_horizontal, direction);
     }
   }
+  std::sort(exempt_edges_.begin(), exempt_edges_.end());
+  exempt_edges_.erase(std::unique(exempt_edges_.begin(), exempt_edges_.end(), grSameEdge), exempt_edges_.end());
 }
 
 // macro body may still block the neighboring gcell, open at most one more gcell outward.
@@ -128,7 +132,7 @@ void GRNet::addPinEscapeCorridor(const GRGridGraph& grid, const GRPin& gr_pin, b
     return;
   }
   if (!grid.hasUsableSupply(next_edge_id)) {
-    exempt_edge_set_.insert(next_edge_id);
+    exempt_edges_.push_back(next_edge_id);
   }
 }
 
@@ -142,13 +146,20 @@ GRWireEdgeId GRNet::getEscapeEdgeId(int32_t x, int32_t y, bool is_horizontal, in
 
 void GRNet::refreshExemptEdgeSet(const GRGridGraph& grid)
 {
-  exempt_edge_set_.clear();
+  exempt_edges_.clear();
   buildExemptEdgeSet(grid);
 }
 
-void GRNet::commitUsage(GRGridGraph& grid, const GRParams& params, const GRTree& tree) const
+void GRNet::commitUsage(GRGridGraph& grid, const GRParams& params, const GRTree& tree, std::span<uint16_t> edge_epochs,
+                        uint16_t epoch) const
 {
-  updateUsage(grid, params, tree, 1.0);
+  updateUsage(grid, params, tree, 1.0, edge_epochs, epoch);
+}
+
+void GRNet::markUsageEpochs(const GRGridGraph& grid, const GRTree& tree, std::span<uint16_t> edge_epochs, uint16_t epoch) const
+{
+  auto mark = [&](const GRWireEdgeId& id) { edge_epochs[grDemandEdgeIndex(grid, id)] = epoch; };
+  visitUsage(grid, tree, mark, mark);
 }
 
 void GRNet::ripupUsage(GRGridGraph& grid, const GRParams& params, const GRTree& tree) const
@@ -156,64 +167,112 @@ void GRNet::ripupUsage(GRGridGraph& grid, const GRParams& params, const GRTree& 
   updateUsage(grid, params, tree, -1.0);
 }
 
-void GRNet::updateUsage(GRGridGraph& grid, const GRParams& params, const GRTree& tree, double sign) const
+void GRNet::updateUsage(GRGridGraph& grid, const GRParams& params, const GRTree& tree, double sign, std::span<uint16_t> edge_epochs,
+                        uint16_t epoch) const
 {
-  std::set<GRWireEdgeId> planar_edge_set;
-  buildPlanarEdgeSet(grid, tree, planar_edge_set);
-  std::set<LayerCoord, CmpLayerCoordByXASC> occupied_coord_set;
-  buildOccupiedCoordSet(grid, planar_edge_set, occupied_coord_set);
-  std::vector<GRWireEdgeId> via_edge_list;
-  buildViaEdgeList(grid, tree, occupied_coord_set, via_edge_list);
-  for (const GRWireEdgeId& edge_id : planar_edge_set) {
-    if (isExempt(edge_id)) {
-      continue;
+  auto update = [&](const GRWireEdgeId& id, double delta, const char* type) {
+    auto& demand = grid.getWireEdge(id).routing_demand;
+    const double next = GRGridGraph::updatedDemand(demand, delta, type);
+    if (!edge_epochs.empty() && std::bit_cast<uint64_t>(demand) != std::bit_cast<uint64_t>(next)) {
+      edge_epochs[grDemandEdgeIndex(grid, id)] = epoch;
     }
-    grid.addDemand(edge_id, sign, "wire edge");
-  }
-  for (const GRWireEdgeId& edge_id : via_edge_list) {
-    grid.addDemand(edge_id, sign * params.via_demand, "via projection");
-  }
+    demand = next;
+  };
+  visitUsage(
+      grid, tree, [&](const auto& edge) { update(edge, sign, "wire edge"); },
+      [&](const auto& edge) { update(edge, sign * params.via_demand, "via projection"); });
 }
 
-void GRNet::buildPlanarEdgeSet(const GRGridGraph& grid, const GRTree& tree, std::set<GRWireEdgeId>& planar_edge_set) const
+void GRDemandOverride::initRipup(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& old_tree,
+                                 GRReadRecorder* recorder)
 {
-  for (const GRWireSegment& wire_segment : tree.wire_list) {
-    for (GRWireEdgeIter iter(grid, wire_segment.first, wire_segment.second); iter.isValid(); iter.next()) {
-      planar_edge_set.insert(iter.getEdgeId());
-    }
-  }
+  reset();
+  applyRipup(grid, net, params, old_tree, recorder);
 }
 
-// coords occupied by planar edges and Ap
-void GRNet::buildOccupiedCoordSet(const GRGridGraph& grid, const std::set<GRWireEdgeId>& planar_edge_set,
-                                  std::set<LayerCoord, CmpLayerCoordByXASC>& occupied_coord_set) const
+void GRDemandOverride::applyRipup(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree,
+                                    GRReadRecorder* recorder)
 {
-  for (const GRWireEdgeId& edge_id : planar_edge_set) {
-    occupied_coord_set.insert(LayerCoord(edge_id.x, edge_id.y, edge_id.layer_idx));
-    if (grid.isHorizontalLayer(edge_id.layer_idx)) {
-      occupied_coord_set.insert(LayerCoord(edge_id.x + 1, edge_id.y, edge_id.layer_idx));
-    } else {
-      occupied_coord_set.insert(LayerCoord(edge_id.x, edge_id.y + 1, edge_id.layer_idx));
-    }
-  }
-  for (const GRPin& gr_pin : pin_list_) {
-    occupied_coord_set.insert(LayerCoord(gr_pin.grid_coord, gr_pin.layer_idx));
-  }
+  apply(grid, net, params, tree, -1.0, recorder);
 }
 
-// get edges add demand by via
-void GRNet::buildViaEdgeList(const GRGridGraph& grid, const GRTree& tree,
-                             const std::set<LayerCoord, CmpLayerCoordByXASC>& occupied_coord_set,
-                             std::vector<GRWireEdgeId>& via_edge_list) const
+void GRDemandOverride::applyCommit(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree,
+                                    GRReadRecorder* recorder)
 {
-  std::set<GRWireEdgeId> via_edge_set;
+  apply(grid, net, params, tree, 1.0, recorder);
+}
+
+void GRDemandOverride::apply(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree, double sign,
+                             GRReadRecorder* recorder)
+{
+  net.visitUsage(
+      grid, tree, [&](const auto& edge) { add(grid, edge, sign, "wire edge", recorder); },
+      [&](const auto& edge) { add(grid, edge, sign * params.via_demand, "via projection", recorder); });
+}
+
+GRNet::UsageScratch& GRNet::usageScratch()
+{
+  thread_local UsageScratch scratch;
+  return scratch;
+}
+
+void GRNet::buildWireEdges(const GRGridGraph& grid, const GRTree& tree, std::vector<GRWireEdgeId>& wires)
+{
+  wires.clear();
+  for (const auto& segment : tree.wire_list)
+    for (GRWireEdgeIter iter(grid, segment.first, segment.second); iter.isValid(); iter.next())
+      wires.push_back(iter.getEdgeId());
+  std::sort(wires.begin(), wires.end());
+  wires.erase(std::unique(wires.begin(), wires.end(), grSameEdge), wires.end());
+}
+
+void GRNet::buildViaEdges(const GRGridGraph& grid, const GRTree& tree, std::span<const GRPin> pins, UsageScratch& work) const
+{
+  const bool packed = grCanPackCoord(grid.getXSize() - 1, grid.getYSize() - 1, grid.getTopLayerIdx())
+                      && std::all_of(work.wires.begin(), work.wires.end(), [&](const auto& edge) {
+                           const bool horizontal = grid.isHorizontalLayer(edge.layer_idx);
+                           return grCanPackCoord(edge.x, edge.y, edge.layer_idx)
+                                  && grCanPackCoord(edge.x + int(horizontal), edge.y + int(!horizontal), edge.layer_idx);
+                         })
+                      && std::all_of(pins.begin(), pins.end(), [](const auto& pin) {
+                           return grCanPackCoord(pin.grid_coord.get_x(), pin.grid_coord.get_y(), pin.layer_idx);
+                         });
+  work.occupied.clear();
+  work.wide_occupied.clear();
+  work.vias.clear();
+  auto occupy = [&](int32_t x, int32_t y, int32_t layer) {
+    if (packed)
+      work.occupied.push_back(grPackCoord(x, y, layer));
+    else
+      work.wide_occupied.push_back({x, y, layer});
+  };
+  for (const auto& edge : work.wires) {
+    occupy(edge.x, edge.y, edge.layer_idx);
+    const bool horizontal = grid.isHorizontalLayer(edge.layer_idx);
+    occupy(edge.x + int(horizontal), edge.y + int(!horizontal), edge.layer_idx);
+  }
+  for (const auto& pin : pins)
+    occupy(pin.grid_coord.get_x(), pin.grid_coord.get_y(), pin.layer_idx);
+  if (packed) {
+    std::sort(work.occupied.begin(), work.occupied.end());
+    work.occupied.erase(std::unique(work.occupied.begin(), work.occupied.end()), work.occupied.end());
+  } else {
+    std::sort(work.wide_occupied.begin(), work.wide_occupied.end());
+    work.wide_occupied.erase(std::unique(work.wide_occupied.begin(), work.wide_occupied.end(), grSameEdge), work.wide_occupied.end());
+  }
+  auto occupied = [&](int32_t x, int32_t y, int32_t layer) {
+    if (!packed)
+      return std::binary_search(work.wide_occupied.begin(), work.wide_occupied.end(), GRWireEdgeId{x, y, layer});
+    return grCanPackCoord(x, y, layer)
+           && std::binary_search(work.occupied.begin(), work.occupied.end(), grPackCoord(x, y, layer));
+  };
   for (const GRViaStack& via_stack : tree.via_list) {
     if (via_stack.bottom_layer_idx < grid.getBottomLayerIdx() || via_stack.top_layer_idx > grid.getTopLayerIdx()
         || via_stack.bottom_layer_idx >= via_stack.top_layer_idx) {
       continue;
     }
     for (int32_t layer_idx = via_stack.bottom_layer_idx; layer_idx <= via_stack.top_layer_idx; layer_idx++) {
-      if (occupied_coord_set.contains(LayerCoord(via_stack.coord, layer_idx))) {
+      if (occupied(via_stack.coord.get_x(), via_stack.coord.get_y(), layer_idx)) {
         continue;
       }
       for (GRViaEdgeIter iter(grid, via_stack.coord, layer_idx); iter.isValid(); iter.next()) {
@@ -221,12 +280,24 @@ void GRNet::buildViaEdgeList(const GRGridGraph& grid, const GRTree& tree,
         if (isExempt(edge_id) || !grid.hasUsableSupply(edge_id)) {
           continue;
         }
-        if (via_edge_set.insert(edge_id).second) {
-          via_edge_list.push_back(edge_id);
-        }
+        work.vias.push_back(edge_id);
       }
     }
   }
+
+  // Keep the first occurrence of each edge in via-list order.
+  auto& order = work.via_order;
+  order.resize(work.vias.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    if (grSameEdge(work.vias[a], work.vias[b]))
+      return a < b;
+    return work.vias[a] < work.vias[b];
+  });
+  for (size_t i = order.size(); i > 1; --i)
+    if (grSameEdge(work.vias[order[i - 1]], work.vias[order[i - 2]]))
+      work.vias[order[i - 1]].layer_idx = -1;
+  work.vias.erase(std::remove_if(work.vias.begin(), work.vias.end(), [](const auto& edge) { return edge.layer_idx < 0; }), work.vias.end());
 }
 
 bool GRNet::isAPViaSide(const PlanarCoord& coord, int32_t layer_idx) const
@@ -244,24 +315,20 @@ bool GRNet::hasOverflow(const GRGridGraph& grid) const
   return getOverflow(grid, tree_) > GRParams::kEpsilon;
 }
 
-double GRNet::getOverflow(const GRGridGraph& grid, const GRTree& tree) const
+double GRNet::getOverflow(const GRGridGraph& grid, const GRTree& tree, const GRDemandOverride* demand_override,
+                          GRReadRecorder* read_recorder) const
 {
-  std::set<GRWireEdgeId> planar_edge_set;
-  buildPlanarEdgeSet(grid, tree, planar_edge_set);
-  std::set<LayerCoord, CmpLayerCoordByXASC> occupied_coord_set;
-  buildOccupiedCoordSet(grid, planar_edge_set, occupied_coord_set);
-  std::vector<GRWireEdgeId> via_edge_list;
-  buildViaEdgeList(grid, tree, occupied_coord_set, via_edge_list);
   double total_overflow = 0.0;
-  for (const GRWireEdgeId& edge_id : planar_edge_set) {
-    if (!grid.hasWireEdge(edge_id) || isExempt(edge_id)) {
-      continue;
-    }
-    total_overflow += grid.getWireEdge(edge_id).getOverflow();
-  }
-  for (const GRWireEdgeId& edge_id : via_edge_list) {
-    total_overflow += grid.getWireEdge(edge_id).getOverflow();
-  }
+  auto accumulate = [&](const GRWireEdgeId& id) {
+    const auto& edge = grid.getWireEdge(id);
+    total_overflow += std::max(0.0, getEffectiveDemand(grid, id, edge.getDemand(), demand_override, read_recorder) - edge.getUsableSupply());
+  };
+  visitUsage(
+      grid, tree, [&](const auto& edge) {
+        if (grid.hasWireEdge(edge))
+          accumulate(edge);
+      },
+      accumulate);
   return total_overflow;
 }
 

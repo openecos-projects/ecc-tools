@@ -28,6 +28,8 @@ class ScaleAxis
   // getter
   std::vector<ScaleGrid>& get_x_grid_list() { return _x_grid_list; }
   std::vector<ScaleGrid>& get_y_grid_list() { return _y_grid_list; }
+  const std::vector<ScaleGrid>& get_x_grid_list() const { return _x_grid_list; }
+  const std::vector<ScaleGrid>& get_y_grid_list() const { return _y_grid_list; }
   const std::vector<int32_t>& get_x_scale_list() const { return _x_scale_list; }
   const std::vector<int32_t>& get_y_scale_list() const { return _y_scale_list; }
   // setter

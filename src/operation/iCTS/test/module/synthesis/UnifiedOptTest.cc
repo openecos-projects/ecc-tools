@@ -417,6 +417,7 @@ END DESIGN
     kSizing,
     kBatchRejected,
     kRepairRetained,
+    kRepairEqualDrv,
     kRepairRejected,
     kRefinement
   };
@@ -425,7 +426,7 @@ END DESIGN
   {
     using icts_test::toolkit::io::WriteTextArtifact;
     const bool reject_batch = scenario == Scenario::kBatchRejected;
-    const bool repair = scenario == Scenario::kRepairRetained || scenario == Scenario::kRepairRejected;
+    const bool repair = scenario == Scenario::kRepairRetained || scenario == Scenario::kRepairEqualDrv || scenario == Scenario::kRepairRejected;
     const bool refine = scenario == Scenario::kRefinement;
     const bool tighten_materialized_slew = scenario != Scenario::kSizing;
     const std::vector<const char*> masters
@@ -468,7 +469,7 @@ END DESIGN
       // leaves one slew violation for the materialized repair pass.
       replace_after(contracts_lib, "cell(GOODBUF)", "max_capacitance : 1;", "max_capacitance : 0.005;");
     }
-    if (reject_batch) {
+    if (reject_batch || scenario == Scenario::kRepairEqualDrv) {
       replace_after(contracts_lib, "cell(GOODBUF)", R"(values("0.08, 0.08", "0.08, 0.08"))", R"(values("0.04, 0.04", "0.04, 0.04"))");
     }
     if (scenario == Scenario::kRepairRejected) {
@@ -638,6 +639,18 @@ TEST_F(OptimizationCheckpointTest, RetainedMaterializedRepairAddsItsSizingEdits)
   EXPECT_EQ(design->findInst("buffer")->get_cell_master(), "CAPLOOSEBUF");
   EXPECT_EQ(summary.accepted_edit_count, 3U);  // Two resizes and one move.
   EXPECT_EQ(summary.accepted_sizing_edit_count, 2U);
+  EXPECT_TRUE(logContains("refresh used for electrical repair"));
+}
+
+TEST_F(OptimizationCheckpointTest, EqualViolationCountStillTriggersMaterializedRepair)
+{
+  ASSERT_NO_FATAL_FAILURE(initialize(Scenario::kRepairEqualDrv));
+  std::unique_ptr<Design> design;
+  ClockLayout layout;
+  ASSERT_NO_FATAL_FAILURE(prepare(design, layout));
+  const auto summary = OptimizeClockTree(CTSDM, design, layout, true);
+  ASSERT_TRUE(summary.success) << summary.reason;
+  EXPECT_EQ(design->findInst("buffer")->get_cell_master(), "CAPLOOSEBUF");
   EXPECT_TRUE(logContains("refresh used for electrical repair"));
 }
 

@@ -1,4 +1,3 @@
-#include "ReplayRouting.hpp"
 // ***************************************************************************************
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
@@ -16,15 +15,24 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "DetailedRouter.hpp"
-#include "ReplayCapture.h"
+
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#include <type_traits>
+#include <span>
+#include <tuple>
 
 #include "DRBox.hpp"
+#include "DRBoxGraph.hpp"
 #include "DRBoxId.hpp"
 #include "DRCEngine.hpp"
 #include "DRConnectivity.hpp"
 #include "DRIterParam.hpp"
 #include "DRNet.hpp"
-#include "DRNode.hpp"
 #include "DetourStat.hpp"
 #include "GDSPlotter.hpp"
 #include "Monitor.hpp"
@@ -32,8 +40,26 @@
 #include "PlanarCoord.hpp"
 #include "RTInterface.hpp"
 #include "Utility.hpp"
+#include "refinement/DRRefinement.hpp"
 
 namespace irt {
+namespace {
+
+uint64_t nextDRCEnvironmentKey()
+{
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+using ViolationHistoryKey = std::pair<int32_t, std::vector<int32_t>>;
+
+ViolationHistoryKey getViolationHistoryKey(const Violation& violation)
+{
+  const auto& net_set = violation.get_violation_net_set();
+  return {violation.get_violation_shape().get_layer_idx(), std::vector<int32_t>(net_set.begin(), net_set.end())};
+}
+
+}
 
 // public
 
@@ -88,15 +114,17 @@ DRModel DetailedRouter::initDRModel()
     DRNet& dr_net = dr_net_list.back();
     dr_net.set_net_idx(net.get_net_idx());
     dr_net.set_connect_type(net.get_connect_type());
+    dr_net.get_dr_pin_list().reserve(net.get_pin_list().size());
     for (Pin& pin : net.get_pin_list()) {
-      dr_net.get_dr_pin_list().emplace_back(pin);
+      dr_net.get_dr_pin_list().emplace_back(&pin);
     }
   }
-  dr_model.set_dr_net_list(dr_net_list);
+  dr_model.set_dr_net_list(std::move(dr_net_list));
 
   Die& die = RTDM.getDatabase().get_die();
-  dr_model.get_curr_result().get_net_detailed_result_map() = RTDM.getDatabase().get_net_detailed_result_map();
-  dr_model.get_curr_result().get_net_detailed_patch_map() = RTDM.getDatabase().get_net_detailed_patch_map();
+  dr_model.get_curr_result().bumpGeometryVersion();
+  dr_model.get_curr_result().get_net_detailed_result_map() = std::move(RTDM.getDatabase().get_net_detailed_result_map());
+  dr_model.get_curr_result().get_net_detailed_patch_map() = std::move(RTDM.getDatabase().get_net_detailed_patch_map());
   dr_model.get_curr_result().get_route_violation_list() = RTDM.getViolationList(die);
   return dr_model;
 }
@@ -104,11 +132,11 @@ DRModel DetailedRouter::initDRModel()
 bool DetailedRouter::routeDRModel(DRModel& dr_model)
 {
   int32_t cost_unit = RTDM.getOnlyPitch();
-  double prefer_wire_unit = 1;
-  double non_prefer_wire_unit = 2.5 * prefer_wire_unit;
+  const double prefer_wire_unit = DRWireViaCost::prefer_wire_unit;
+  const double non_prefer_wire_unit = DRWireViaCost::non_prefer_wire_unit;
   double off_track_wire_unit = 1 * prefer_wire_unit;
   double bend_unit = 2 * prefer_wire_unit * cost_unit;
-  double via_unit = 2 * non_prefer_wire_unit * cost_unit;
+  const double via_unit = drSearchViaUnit(cost_unit);
   double fixed_rect_unit = 8 * non_prefer_wire_unit * cost_unit;
   double routed_rect_unit = 2 * non_prefer_wire_unit * cost_unit;
   double violation_unit = 2 * non_prefer_wire_unit * cost_unit;
@@ -149,122 +177,7 @@ bool DetailedRouter::routeDRModel(DRModel& dr_model)
   final_repair_param_list.push_back(repair_param_10);
   final_repair_param_list.push_back(repair_param_20);
 
-  constexpr int32_t kRepairAbortViolationLimit = 5000;
-  constexpr int32_t kFinalRepairViolationLimit = 100;
-  std::vector<DRStep> step_list;
-  int32_t normal_iter = 0;
-  for (DRIterParam& normal_param : normal_param_list) {
-    ++normal_iter;
-    step_list.push_back({false, normal_param, 0});
-    if (normal_iter == 7 || normal_iter == 10 || normal_iter == 13) {
-      step_list.push_back({true, repair_param_10, 100});
-    }
-  }
-  int32_t normal_iter_num = static_cast<int32_t>(normal_param_list.size());
-
-  int32_t step_iter = 0;
-  normal_iter = 0;
-  int32_t prev_violation_num = 0;
-  const bool replay_on = ecc::replay::enabled();
-  int32_t last_sampled_step = 0;
-  bool abort_routing = false;
-  for (DRStep& step : step_list) {
-    ++step_iter;
-    if (!step.is_repair) {
-      ++normal_iter;
-      runNormalIteration(dr_model, step.iter_param, normal_iter, normal_iter_num, step_iter);
-      if (replay_on && (normal_iter == 1 || normal_iter == 2 || normal_iter == 4 || normal_iter == 8)) {
-        captureReplay(dr_model, "detailed_route_iteration");
-        last_sampled_step = step_iter;
-      }
-
-      int32_t curr_violation_num = getRouteViolationNum(dr_model);
-      if (9 <= normal_iter && prev_violation_num + 1000 < curr_violation_num) {
-        RTLOG.warn(Loc::current(), "***** Violations increased by more than 1000 in normal iteration ", normal_iter, ", stop iterating *****");
-        abort_routing = true;
-        break;
-      }
-      prev_violation_num = curr_violation_num;
-
-      dr_model.set_initial_routing(false);
-      if (stopIteration(dr_model)) {
-        break;
-      }
-      continue;
-    }
-
-    int32_t violation_num = getRouteViolationNum(dr_model);
-    if (violation_num > kRepairAbortViolationLimit) {
-      RTLOG.warn(Loc::current(), "Stopping DR before repair after normal iteration ", normal_iter, ", violation_num=", violation_num,
-                 " exceeds ", kRepairAbortViolationLimit);
-      abort_routing = true;
-      break;
-    }
-    if (violation_num == 0 || violation_num >= step.max_violation_num) {
-      RTLOG.info(Loc::current(), "Skip repair after normal_iter=", normal_iter, " violation_num=", violation_num, " limit=", step.max_violation_num);
-      continue;
-    }
-    runRepairIteration(dr_model, step.iter_param, step_iter);
-    updateBestResult(dr_model);
-
-    if (stopIteration(dr_model)) {
-      break;
-    }
-  }
-
-  if (replay_on && last_sampled_step != dr_model.get_iter())
-    captureReplay(dr_model, "detailed_route_iteration");
-  selectBestResult(dr_model);
-  if (!abort_routing) {
-    for (DRIterParam& repair_param : final_repair_param_list) {
-      if (stopIteration(dr_model)) {
-        break;
-      }
-      int32_t violation_num = getRouteViolationNum(dr_model);
-      if (violation_num > kFinalRepairViolationLimit) {
-        RTLOG.info(Loc::current(), "Skipping remaining final repair iterations, violation_num=", violation_num, " exceeds ",
-                   kFinalRepairViolationLimit);
-        break;
-      }
-      ++step_iter;
-      runRepairIteration(dr_model, repair_param, step_iter);
-    }
-  }
-  reportDetourStat(dr_model, "DR final");
-  captureReplay(dr_model, "detailed_route_final");
-  uploadDRModel(dr_model);
-  return !abort_routing;
-}
-
-void DetailedRouter::runNormalIteration(DRModel& dr_model, DRIterParam& iter_param, int32_t normal_iter, int32_t normal_iter_num, int32_t step_iter)
-{
-  Monitor monitor;
-  RTLOG.info(Loc::current(), "***** Begin normal iteration ", normal_iter, "/", normal_iter_num, "(", RTUTIL.getPercentage(normal_iter, normal_iter_num), ") *****");
-
-  // debugPlotDRModel(dr_model, "before");
-  setDRIterParam(dr_model, step_iter, iter_param);
-
-  initDRBoxMap(dr_model);
-  buildBoxSchedule(dr_model);
-  pruneAbnormalPatch(dr_model);
-  splitNetResult(dr_model);
-  // debugPlotDRModel(dr_model, "middle");
-  routeDRBoxMap(dr_model);
-  updateDRModel(dr_model);
-  updateNetResult(dr_model);
-  updateNetPatch(dr_model);
-  updateViolation(dr_model);
-  freeDRBoxMap(dr_model);
-  patchFinalMinArea(dr_model);
-  updateBestResult(dr_model);
-  // debugPlotDRModel(dr_model, "after");
-  updateSummary(dr_model);
-  printSummary(dr_model);
-  outputNetCSV(dr_model);
-  outputViolationCSV(dr_model);
-
-  RTLOG.info(Loc::current(), "***** End normal iteration ", normal_iter, "/", normal_iter_num, "(", RTUTIL.getPercentage(normal_iter, normal_iter_num), ")",
-             monitor.getStatsInfo(), " *****");
+  return routeOptimizedDRModel(dr_model, normal_param_list, final_repair_param_list);
 }
 
 void DetailedRouter::setDRIterParam(DRModel& dr_model, int32_t iter, DRIterParam& dr_iter_param)
@@ -397,11 +310,13 @@ void DetailedRouter::buildBoxSchedule(DRModel& dr_model)
   }
 }
 
-void DetailedRouter::pruneAbnormalPatch(DRModel& dr_model)
+void DetailedRouter::pruneAbnormalPatch(DRModel& dr_model, const DRMiddleRepairScope* scope)
 {
   RegionRoute& region_route = RTDM.getDatabase().get_region_route();
   int32_t detection_distance = RTDM.getDatabase().get_detection_distance();
   size_t removed_patch_num = 0;
+  size_t deferred_patch_num = 0;
+  dr_model.get_curr_result().bumpGeometryVersion();
   for (auto& [net_idx, patch_list] : dr_model.get_curr_result().get_net_detailed_patch_map()) {
     if (!region_route.isActiveNet(net_idx)) {
       continue;
@@ -413,17 +328,27 @@ void DetailedRouter::pruneAbnormalPatch(DRModel& dr_model)
         kept_patch_list.push_back(patch);
         continue;
       }
+      if (!touchesMiddleRepairScope(dr_model, patch.get_real_rect(), scope)) {
+        kept_patch_list.push_back(patch);
+        ++deferred_patch_num;
+        continue;
+      }
       PlanarRect dirty_rect = RTUTIL.getEnlargedRect(patch.get_real_rect(), detection_distance);
       for (const DRBoxId& dr_box_id : getDRBoxIdSet(dr_model, dirty_rect)) {
         dr_model.get_dr_box_map()[dr_box_id.get_x()][dr_box_id.get_y()].set_dirty(true);
       }
       removed_patch_num++;
     }
+    if (kept_patch_list.size() != patch_list.size()) {
+      dr_model.get_curr_result().invalidateFullRouteViolations();
+    }
     patch_list = std::move(kept_patch_list);
   }
   if (removed_patch_num > 0) {
     RTLOG.info(Loc::current(), "Removed ", removed_patch_num, " abnormal patches");
   }
+  if (deferred_patch_num > 0)
+    RTLOG.info(Loc::current(), "MiddleRepair preserved ", deferred_patch_num, " outside abnormal patches");
 }
 
 bool DetailedRouter::isAbnormalPatch(const EXTLayerRect& patch)
@@ -436,57 +361,128 @@ bool DetailedRouter::isAbnormalPatch(const EXTLayerRect& patch)
   return real_rect.getRectDirection(routing_layer.get_prefer_direction()) != routing_layer.get_prefer_direction();
 }
 
-void DetailedRouter::splitNetResultByGCell(DRModel& dr_model)
+namespace {
+
+template <typename Map, typename Visit>
+void visitNetEntries(Map& map, const std::vector<int32_t>* edited_nets, Visit visit)
 {
-  ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
-  std::map<int32_t, std::vector<Segment<LayerCoord>>>& net_detailed_result_map = dr_model.get_curr_result().get_net_detailed_result_map();
-  std::vector<std::vector<Segment<LayerCoord>>*> segment_list_list;
-  segment_list_list.reserve(net_detailed_result_map.size());
-  for (auto& [net_idx, segment_list] : net_detailed_result_map) {
-    segment_list_list.push_back(&segment_list);
-  }
-#pragma omp parallel for schedule(dynamic, 1)
-  for (size_t i = 0; i < segment_list_list.size(); i++) {
-    std::vector<Segment<LayerCoord>>& segment_list = *segment_list_list[i];
-    std::vector<Segment<LayerCoord>> new_segment_list;
-    new_segment_list.reserve(segment_list.size());
-    for (Segment<LayerCoord>& segment : segment_list) {
-      LayerCoord& first_coord = segment.get_first();
-      LayerCoord& second_coord = segment.get_second();
-      bool is_horizontal = RTUTIL.isHorizontal(first_coord, second_coord);
-      bool is_vertical = RTUTIL.isVertical(first_coord, second_coord);
-      if (first_coord.get_layer_idx() != second_coord.get_layer_idx() || (!is_horizontal && !is_vertical)) {
-        new_segment_list.push_back(segment);
-        continue;
-      }
-
-      int32_t first_scale = is_horizontal ? first_coord.get_x() : first_coord.get_y();
-      int32_t second_scale = is_horizontal ? second_coord.get_x() : second_coord.get_y();
-      RTUTIL.swapByASC(first_scale, second_scale);
-      std::set<int32_t> pre_scale_set;
-      std::set<int32_t> split_scale_set;
-      std::set<int32_t> post_scale_set;
-      std::vector<ScaleGrid>& grid_list = is_horizontal ? gcell_axis.get_x_grid_list() : gcell_axis.get_y_grid_list();
-      RTUTIL.getTrackScaleSet(grid_list, first_scale, second_scale, pre_scale_set, split_scale_set, post_scale_set);
-      split_scale_set.erase(first_scale);
-      split_scale_set.insert(second_scale);
-
-      int32_t previous_scale = first_scale;
-      for (int32_t current_scale : split_scale_set) {
-        LayerCoord split_first = first_coord;
-        LayerCoord split_second = first_coord;
-        if (is_horizontal) {
-          split_first.set_x(previous_scale);
-          split_second.set_x(current_scale);
-        } else {
-          split_first.set_y(previous_scale);
-          split_second.set_y(current_scale);
-        }
-        new_segment_list.emplace_back(split_first, split_second);
-        previous_scale = current_scale;
+  if (edited_nets) {
+    for (int32_t net_idx : *edited_nets) {
+      if (auto entry = map.find(net_idx); entry != map.end()) {
+        visit(entry->first, entry->second);
       }
     }
-    segment_list = std::move(new_segment_list);
+  } else {
+    for (auto& [net_idx, entries] : map) {
+      visit(net_idx, entries);
+    }
+  }
+}
+
+}
+
+void DetailedRouter::collectGCellCuts(const std::vector<ScaleGrid>& grids, int32_t first, int32_t last, std::vector<int32_t>& cuts)
+{
+  cuts.clear();
+  bool needs_sort = false;
+  const auto append = [&](int32_t value) {
+    if (cuts.empty() || cuts.back() != value) {
+      needs_sort |= !cuts.empty() && cuts.back() > value;
+      cuts.push_back(value);
+    }
+  };
+  // Skip the first track when it matches the initial sentinel of -1.
+  bool initial_line = true;
+  for (const auto& grid : grids) {
+    const int64_t start = grid.get_start_line();
+    const int64_t step = grid.get_step_length();
+    const bool skip_first = initial_line && start == -1;
+    if (start > last && !skip_first) {
+      break;
+    }
+    if (step == 0) {
+      if (start > first && start < last && !skip_first) {
+        append(static_cast<int32_t>(start));
+      }
+      initial_line = skip_first;
+      continue;
+    }
+    const int64_t begin = std::max<int64_t>(skip_first, start > first ? 0 : (int64_t(first) - start) / step + 1);
+    const int64_t end = std::min<int64_t>(grid.get_step_num(), (int64_t(last) - 1 - start) / step);
+    for (int64_t i = begin; i <= end; ++i) {
+      const int64_t cut = start + i * step;
+      if (cut < last) {
+        append(static_cast<int32_t>(cut));
+      }
+    }
+    if (start + int64_t(grid.get_step_num()) * step > last) {
+      break;
+    }
+    initial_line = skip_first && grid.get_step_num() == 0;
+  }
+  if (needs_sort) {
+    std::ranges::sort(cuts);
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+  }
+  cuts.push_back(last);
+}
+
+namespace {
+
+template <typename CollectCuts, typename Emit>
+void forEachGCellSplitSegment(const Segment<LayerCoord>& segment, const ScaleAxis& axis, std::vector<int32_t>& cuts, CollectCuts collect_cuts, Emit emit)
+{
+  const auto& first = segment.get_first();
+  const auto& second = segment.get_second();
+  const bool horizontal = Utility::isHorizontal(first, second);
+  if (first.get_layer_idx() != second.get_layer_idx() || (!horizontal && !Utility::isVertical(first, second))) {
+    emit(segment);
+    return;
+  }
+
+  int32_t lo = horizontal ? first.get_x() : first.get_y();
+  int32_t hi = horizontal ? second.get_x() : second.get_y();
+  Utility::swapByASC(lo, hi);
+  collect_cuts(horizontal ? axis.get_x_grid_list() : axis.get_y_grid_list(), lo, hi, cuts);
+  LayerCoord from = first;
+  LayerCoord to = first;
+  for (int32_t cut : cuts) {
+    if (horizontal) {
+      from.set_x(lo);
+      to.set_x(cut);
+    } else {
+      from.set_y(lo);
+      to.set_y(cut);
+    }
+    emit(Segment<LayerCoord>(from, to));
+    lo = cut;
+  }
+}
+
+}
+
+void DetailedRouter::splitNetResultByGCell(DRModel& dr_model, const std::vector<int32_t>* edited_nets)
+{
+  dr_model.get_curr_result().bumpGeometryVersion();
+  dr_model.get_curr_result().invalidateFullRouteViolations();
+  const auto& axis = RTDM.getDatabase().get_gcell_axis();
+  auto& result_map = dr_model.get_curr_result().get_net_detailed_result_map();
+  std::vector<std::vector<Segment<LayerCoord>>*> lists;
+  lists.reserve(edited_nets ? edited_nets->size() : result_map.size());
+  visitNetEntries(result_map, edited_nets, [&](int32_t, auto& segments) { lists.push_back(&segments); });
+#pragma omp parallel
+  {
+    std::vector<int32_t> cuts;
+#pragma omp for schedule(dynamic, 16)
+    for (size_t i = 0; i < lists.size(); ++i) {
+      auto& segments = *lists[i];
+      std::vector<Segment<LayerCoord>> split;
+      split.reserve(segments.size());
+      for (const auto& segment : segments) {
+        forEachGCellSplitSegment(segment, axis, cuts, collectGCellCuts, [&](const auto& piece) { split.push_back(piece); });
+      }
+      segments = std::move(split);
+    }
   }
 }
 
@@ -495,64 +491,114 @@ void DetailedRouter::splitNetResult(DRModel& dr_model)
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 
-  ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
-  GridMap<DRBox>& dr_box_map = dr_model.get_dr_box_map();
+  const auto& axis = RTDM.getDatabase().get_gcell_axis();
+  auto& boxes = dr_model.get_dr_box_map();
+  auto& result = dr_model.get_curr_result();
+  result.bumpGeometryVersion();
+  result.invalidateFullRouteViolations();
+  auto& routes = result.get_net_detailed_result_map();
+  auto& patches = result.get_net_detailed_patch_map();
+  const auto& x_indices = dr_model.get_gcell_x_box_idx_list();
+  const auto& y_indices = dr_model.get_gcell_y_box_idx_list();
 
-  // Split detailed segments by GCell, then distribute unique ownership according to midpoint.
-  splitNetResultByGCell(dr_model);
-  std::map<int32_t, std::vector<Segment<LayerCoord>>>& net_detailed_result_map = dr_model.get_curr_result().get_net_detailed_result_map();
+  const auto entries = [](auto& map) {
+    using Entry = typename std::remove_reference_t<decltype(map)>::value_type;
+    std::vector<Entry*> ordered;
+    ordered.reserve(map.size());
+    for (auto& entry : map) {
+      ordered.push_back(&entry);
+    }
+    return ordered;
+  };
+  const auto route_entries = entries(routes);
+  const auto patch_entries = entries(patches);
+  const size_t range_count = std::min<size_t>(omp_get_max_threads(), std::max({size_t{1}, routes.size(), patches.size()}));
+  const size_t y_size = boxes.get_y_size();
+  const size_t stripe_count = std::min(range_count, std::max<size_t>(1, y_size));
+  struct Stripe
+  {
+    std::vector<std::tuple<size_t, int32_t, Segment<LayerCoord>>> segments;
+    std::vector<std::tuple<size_t, int32_t, EXTLayerRect>> patches;
+  };
+  std::vector<Stripe> buffers(range_count * stripe_count);
 
-  std::vector<int32_t>& x_box_idx_list = dr_model.get_gcell_x_box_idx_list();
-  std::vector<int32_t>& y_box_idx_list = dr_model.get_gcell_y_box_idx_list();
-  for (auto& [net_idx, segment_list] : net_detailed_result_map) {
-    for (Segment<LayerCoord>& segment : segment_list) {
-      LayerCoord& first_coord = segment.get_first();
-      LayerCoord& second_coord = segment.get_second();
-      PlanarCoord midpoint((first_coord.get_x() + second_coord.get_x()) / 2, (first_coord.get_y() + second_coord.get_y()) / 2);
-      int32_t grid_x = RTUTIL.getGCellGridLB(midpoint.get_x(), gcell_axis.get_x_grid_list());
-      int32_t grid_y = RTUTIL.getGCellGridLB(midpoint.get_y(), gcell_axis.get_y_grid_list());
-      DRBox& owner_box = dr_box_map[x_box_idx_list[grid_x]][y_box_idx_list[grid_y]];
-      owner_box.get_curr_result().get_net_own_result_map()[net_idx].push_back(segment);
+#pragma omp parallel for schedule(static) num_threads(range_count) if (range_count > 1)
+  for (size_t range = 0; range < range_count; ++range) {
+    std::vector<int32_t> cuts;
+    const auto distribute = [&](const auto& ordered, auto emit) {
+      for (size_t i = ordered.size() * range / range_count; i < ordered.size() * (range + 1) / range_count; ++i) {
+        auto& [net, list] = *ordered[i];
+        const auto append = [&](const PlanarCoord& center, const auto& piece, auto member) {
+          const size_t x = x_indices[Utility::getGCellGridLB(center.get_x(), axis.get_x_grid_list())];
+          const size_t y = y_indices[Utility::getGCellGridLB(center.get_y(), axis.get_y_grid_list())];
+          auto& buffer = buffers[range * stripe_count + y * stripe_count / y_size].*member;
+          buffer.emplace_back(x * y_size + y, net, piece);
+        };
+        for (const auto& geometry : list) {
+          emit(geometry, append);
+        }
+        // Release each geometry vector while its map entry is still owned by one worker.
+        std::remove_reference_t<decltype(list)>().swap(list);
+      }
+    };
+    distribute(route_entries, [&](const auto& segment, auto append) {
+      forEachGCellSplitSegment(segment, axis, cuts, collectGCellCuts, [&](const auto& piece) {
+        const auto& a = piece.get_first();
+        const auto& b = piece.get_second();
+        append(PlanarCoord((a.get_x() + b.get_x()) / 2, (a.get_y() + b.get_y()) / 2), piece, &Stripe::segments);
+      });
+    });
+    distribute(patch_entries, [](const auto& patch, auto append) { append(patch.get_real_rect().getMidPoint(), patch, &Stripe::patches); });
+  }
+  routes.clear();
+  patches.clear();
+
+#pragma omp parallel for schedule(static) num_threads(stripe_count) if (stripe_count > 1)
+  for (size_t stripe = 0; stripe < stripe_count; ++stripe) {
+    const auto insert = [&](auto& items, auto own_map) {
+      for (auto& [id, net, geometry] : items) {
+        auto& box = boxes[id / y_size][id % y_size];
+        auto& own = own_map(box.get_curr_result());
+        const auto last = own.empty() ? own.end() : std::prev(own.end());
+        const auto entry = last != own.end() && last->first == net ? last : own.try_emplace(own.end(), net);
+        box.markDRCCacheNetDirty(net);
+        entry->second.push_back(std::move(geometry));
+      }
+      std::remove_reference_t<decltype(items)>().swap(items);
+    };
+    for (size_t range = 0; range < range_count; ++range) {
+      auto& buffer = buffers[range * stripe_count + stripe];
+      insert(buffer.segments, [](auto& result) -> auto& { return result.get_net_own_result_map(); });
+      insert(buffer.patches, [](auto& result) -> auto& { return result.get_net_own_patch_map(); });
     }
   }
-  net_detailed_result_map.clear();
-
-  // patch not split
-  for (auto& [net_idx, patch_list] : dr_model.get_curr_result().get_net_detailed_patch_map()) {
-    for (EXTLayerRect& patch : patch_list) {
-      PlanarCoord midpoint = patch.get_real_rect().getMidPoint();
-      int32_t grid_x = RTUTIL.getGCellGridLB(midpoint.get_x(), gcell_axis.get_x_grid_list());
-      int32_t grid_y = RTUTIL.getGCellGridLB(midpoint.get_y(), gcell_axis.get_y_grid_list());
-      DRBox& owner_box = dr_box_map[x_box_idx_list[grid_x]][y_box_idx_list[grid_y]];
-      owner_box.get_curr_result().get_net_own_patch_map()[net_idx].push_back(patch);
-    }
-  }
-  dr_model.get_curr_result().get_net_detailed_patch_map().clear();
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+}
+
+std::optional<PlanarRect> DetailedRouter::getDRBoxIndexRect(DRModel& model, const PlanarRect& rect)
+{
+  auto& database = RTDM.getDatabase();
+  const auto& die = database.get_die().get_real_rect();
+  if (!RTUTIL.hasRegularRect(rect, die)) {
+    return std::nullopt;
+  }
+  const auto grid = RTUTIL.getClosedGCellGridRect(RTUTIL.getRegularRect(rect, die), database.get_gcell_axis());
+  const auto& x = model.get_gcell_x_box_idx_list();
+  const auto& y = model.get_gcell_y_box_idx_list();
+  return PlanarRect(x[grid.get_ll_x()], y[grid.get_ll_y()], x[grid.get_ur_x()], y[grid.get_ur_y()]);
 }
 
 std::set<DRBoxId, CmpDRBoxId> DetailedRouter::getDRBoxIdSet(DRModel& dr_model, PlanarRect real_rect)
 {
-  Die& die = RTDM.getDatabase().get_die();
-  if (!RTUTIL.hasRegularRect(real_rect, die.get_real_rect())) {
-    return {};
-  }
-  real_rect = RTUTIL.getRegularRect(real_rect, die.get_real_rect());
-  PlanarRect grid_rect = RTUTIL.getClosedGCellGridRect(real_rect, RTDM.getDatabase().get_gcell_axis());
-  std::vector<int32_t>& x_box_idx_list = dr_model.get_gcell_x_box_idx_list();
-  std::vector<int32_t>& y_box_idx_list = dr_model.get_gcell_y_box_idx_list();
-  int32_t ll_x = x_box_idx_list[grid_rect.get_ll_x()];
-  int32_t ll_y = y_box_idx_list[grid_rect.get_ll_y()];
-  int32_t ur_x = x_box_idx_list[grid_rect.get_ur_x()];
-  int32_t ur_y = y_box_idx_list[grid_rect.get_ur_y()];
-
-  std::set<DRBoxId, CmpDRBoxId> dr_box_id_set;
-  for (int32_t x = ll_x; x <= ur_x; x++) {
-    for (int32_t y = ll_y; y <= ur_y; y++) {
-      dr_box_id_set.emplace(x, y);
+  std::set<DRBoxId, CmpDRBoxId> ids;
+  if (auto indices = getDRBoxIndexRect(dr_model, real_rect)) {
+    for (int32_t x = indices->get_ll_x(); x <= indices->get_ur_x(); ++x) {
+      for (int32_t y = indices->get_ll_y(); y <= indices->get_ur_y(); ++y) {
+        ids.emplace(x, y);
+      }
     }
   }
-  return dr_box_id_set;
+  return ids;
 }
 
 namespace {
@@ -604,8 +650,15 @@ ViaMasterIdx getRequiredAPViaMasterIdx(int32_t net_idx, AccessPoint& access_poin
   return via_master_idx;
 }
 
-void resolveResultViaMasterIdx(int32_t net_idx, std::vector<DRPin>& dr_pin_list, std::vector<Segment<LayerCoord>>& indexed_via_segment_list,
-                               Segment<LayerCoord>& via_segment)
+using ViaSiteKey = std::tuple<int32_t, int32_t, int32_t>;
+
+ViaSiteKey viaSiteKey(const LayerCoord& coord, int32_t layer)
+{
+  return {coord.get_x(), coord.get_y(), layer};
+}
+
+void resolveResultViaMasterIdx(int32_t net_idx, const std::vector<std::pair<ViaSiteKey, ViaMasterIdx>>& indexed_vias,
+                               const std::vector<std::pair<ViaSiteKey, AccessPoint*>>& indexed_pins, Segment<LayerCoord>& via_segment)
 {
   const LayerCoord& first_coord = via_segment.get_first();
   const LayerCoord& second_coord = via_segment.get_second();
@@ -613,24 +666,23 @@ void resolveResultViaMasterIdx(int32_t net_idx, std::vector<DRPin>& dr_pin_list,
     RTLOG.error(Loc::current(), "The result via is not between adjacent routing layers! net_idx: ", net_idx);
   }
   int32_t below_layer_idx = std::min(first_coord.get_layer_idx(), second_coord.get_layer_idx());
-  for (Segment<LayerCoord>& indexed_via_segment : indexed_via_segment_list) {
-    if (!hasSameUndirectedEndpoints(via_segment, indexed_via_segment.get_first(), indexed_via_segment.get_second())) {
-      continue;
-    }
-    if (via_segment.hasValidViaMaster() && via_segment.get_via_master_idx() != indexed_via_segment.get_via_master_idx()) {
+  const auto key = viaSiteKey(first_coord, below_layer_idx);
+  for (const auto& [site, master] : std::ranges::equal_range(indexed_vias, key, {}, &std::pair<ViaSiteKey, ViaMasterIdx>::first)) {
+    if (via_segment.hasValidViaMaster() && via_segment.get_via_master_idx() != master) {
       RTLOG.error(Loc::current(), "The detailed result has conflicting via master indexes! net_idx: ", net_idx);
     }
-    via_segment.set_via_master_idx(indexed_via_segment.get_via_master_idx());
+    via_segment.set_via_master_idx(master);
   }
 
-  for (DRPin& dr_pin : dr_pin_list) {
-    AccessPoint& access_point = dr_pin.get_access_point();
-    LayerCoord access_point_coord = access_point.getRealLayerCoord();
-    if (access_point_coord != first_coord && access_point_coord != second_coord) {
-      continue;
-    }
+  const Config& config = RTDM.getConfig();
+  for (const auto& [site, pin] : std::ranges::equal_range(indexed_pins, key, {}, &std::pair<ViaSiteKey, AccessPoint*>::first)) {
+    AccessPoint& access_point = *pin;
     ViaMasterIdx access_via_master_idx = getRequiredAPViaMasterIdx(net_idx, access_point);
     if (!access_via_master_idx.isValid() || access_via_master_idx.get_below_layer_idx() != below_layer_idx) {
+      continue;
+    }
+    if (via_segment.hasValidViaMaster() && access_point.get_layer_idx() >= config.bottom_routing_layer_idx
+        && access_via_master_idx.get_via_idx() == 0) {
       continue;
     }
     if (via_segment.hasValidViaMaster() && via_segment.get_via_master_idx() != access_via_master_idx) {
@@ -658,18 +710,29 @@ void DetailedRouter::routeDRBoxMap(DRModel& dr_model)
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 
-  size_t total_box_num = 0;
-  for (std::vector<DRBoxId>& dr_box_id_list : dr_model.get_dr_box_id_list_list()) {
-    total_box_num += dr_box_id_list.size();
+  bool routed = false;
+  if (dr_model.get_dr_box_id_list_list().size() > 1
+      && !dr_model.get_dr_iter_param().get_reroute_clean_box()) {
+    routed = routeNormalBoxes(dr_model);
+    if (!routed) {
+      RTLOG.warn(Loc::current(), "Normal routing boundary or violation exceeded its dependencies; replaying the original color schedule");
+    }
   }
 
-  size_t routed_box_num = 0;
-  for (std::vector<DRBoxId>& dr_box_id_list : dr_model.get_dr_box_id_list_list()) {
-    Monitor stage_monitor;
-    routeDRBoxList(dr_model, dr_box_id_list);
-    routed_box_num += dr_box_id_list.size();
-    RTLOG.info(Loc::current(), "Routed ", routed_box_num, "/", total_box_num, "(", RTUTIL.getPercentage(routed_box_num, total_box_num), ") boxes with ",
-               getRouteViolationNum(dr_model), " violations", stage_monitor.getStatsInfo());
+  if (!routed) {
+    size_t total_box_num = 0;
+    for (std::vector<DRBoxId>& dr_box_id_list : dr_model.get_dr_box_id_list_list()) {
+      total_box_num += dr_box_id_list.size();
+    }
+
+    size_t routed_box_num = 0;
+    for (std::vector<DRBoxId>& dr_box_id_list : dr_model.get_dr_box_id_list_list()) {
+      Monitor stage_monitor;
+      routeDRBoxList(dr_model, dr_box_id_list);
+      routed_box_num += dr_box_id_list.size();
+      RTLOG.info(Loc::current(), "Routed ", routed_box_num, "/", total_box_num, "(", RTUTIL.getPercentage(routed_box_num, total_box_num),
+                 ") boxes with ", getRouteViolationNum(dr_model), " violations", stage_monitor.getStatsInfo());
+    }
   }
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -692,27 +755,48 @@ void DetailedRouter::routeDRBoxList(DRModel& dr_model, const std::vector<DRBoxId
     }
   }
 
+  std::vector<DRBoxId> routing_order = dr_box_id_list;
+  std::ranges::sort(routing_order, [&](const DRBoxId& lhs, const DRBoxId& rhs) {
+    DRBox& lhs_box = dr_box_map[lhs.get_x()][lhs.get_y()];
+    DRBox& rhs_box = dr_box_map[rhs.get_x()][rhs.get_y()];
+    const size_t lhs_violations = lhs_box.get_curr_result().get_route_violation_list().size();
+    const size_t rhs_violations = rhs_box.get_curr_result().get_route_violation_list().size();
+    if (lhs_violations != rhs_violations) {
+      return lhs_violations > rhs_violations;
+    }
+    const size_t lhs_tasks = lhs_box.get_dr_task_list().size();
+    const size_t rhs_tasks = rhs_box.get_dr_task_list().size();
+    if (lhs_tasks != rhs_tasks) {
+      return lhs_tasks > rhs_tasks;
+    }
+    return CmpDRBoxId()(lhs, rhs);
+  });
+
 #pragma omp parallel for schedule(dynamic, 1)
-  for (size_t box_idx = 0; box_idx < dr_box_id_list.size(); box_idx++) {
-    const DRBoxId& dr_box_id = dr_box_id_list[box_idx];
+  for (size_t box_idx = 0; box_idx < routing_order.size(); box_idx++) {
+    const DRBoxId& dr_box_id = routing_order[box_idx];
     DRBox& dr_box = dr_box_map[dr_box_id.get_x()][dr_box_id.get_y()];
     routeDRBox(dr_model, dr_box);
   }
   updateRouteViolation(dr_model, dr_box_id_list);
 }
 
-void DetailedRouter::routeDRBox(DRModel& dr_model, DRBox& dr_box)
+void DetailedRouter::routeDRBox(DRModel& dr_model, DRBox& dr_box, DRProgressGuard* repair_progress, bool need_route_violations)
 {
   if (dr_box.get_dr_iter_param()->get_reroute_clean_box()) {
-    rerouteCleanDRBox(dr_model, dr_box);
+    rerouteCleanDRBox(dr_model, dr_box, need_route_violations);
   } else {
     if (needRouting(dr_box)) {
       dr_box.set_dirty(true);
       buildFixedRect(dr_box);
+      if (!dr_model.get_initial_routing()) {
+        dr_box.get_curr_result().get_route_violation_list() = getIncrementalBoxRouteViolationList(dr_box);
+        updateBestResult(dr_box);
+      }
       buildDRBoxGraph(dr_box);
       exemptPinShape(dr_model, dr_box);
       // debugPlotDRBox(dr_box, "before");
-      routeDRBox(dr_box);
+      routeDRBox(dr_box, repair_progress);
       // debugPlotDRBox(dr_box, "after");
     }
     updateBestResult(dr_box);
@@ -721,26 +805,72 @@ void DetailedRouter::routeDRBox(DRModel& dr_model, DRBox& dr_box)
   freeDRBox(dr_box);
 }
 
-void DetailedRouter::rerouteCleanDRBox(DRModel& dr_model, DRBox& dr_box)
+void DetailedRouter::rerouteCleanDRBox(DRModel& dr_model, DRBox& dr_box, bool need_route_violations)
 {
   DRBoxResult& curr_result = dr_box.get_curr_result();
   if (curr_result.get_net_own_result_map().empty() && curr_result.get_net_own_patch_map().empty()) {
     return;
   }
+  const bool select_candidates = dr_box.get_dr_iter_param()->get_filter_minimal_clean_nets();
+  const bool select_first = dr_box.get_dr_iter_param()->is_final_clean() && !need_route_violations;
+  std::vector<int32_t> clean_candidates;
+  if (select_first) {
+    initDRTaskList(dr_model, dr_box);
+    clean_candidates = selectCleanCandidates(dr_box);
+    if (clean_candidates.empty()) {
+      dr_box.get_dr_task_list().clear();
+      dr_box.get_task_order_list().clear();
+      return;
+    }
+  }
   buildFixedRect(dr_box);
-  curr_result.get_route_violation_list() = getBoxRouteViolationList(dr_box);
+  curr_result.get_route_violation_list() = getIncrementalBoxRouteViolationList(dr_box);
   if (!curr_result.get_route_violation_list().empty()) {
-    return;
-  }
-  initDRTaskList(dr_model, dr_box);
-  if (dr_box.get_dr_task_list().empty()) {
-    return;
-  }
+    const auto frozen_nets = collectViolationNets(curr_result.get_route_violation_list());
+    if (!select_first) {
+      initDRTaskList(dr_model, dr_box);
+      if (dr_box.get_dr_task_list().empty()) {
+        return;
+      }
+      clean_candidates = selectCleanCandidates(dr_box);
+    }
+    std::erase_if(clean_candidates, [&](int32_t net_idx) { return frozen_nets.contains(net_idx); });
+    if (clean_candidates.empty()) {
+      return;
+    }
 
+    updateBestResult(dr_box);
+    buildDRBoxGraph(dr_box);
+    exemptPinShape(dr_model, dr_box);
+    for (int32_t net_idx : clean_candidates) {
+      routeDRNet(dr_box, net_idx);
+    }
+    const bool clean_result = retainCleanSubset(dr_box);
+    selectBestResult(dr_box);
+    if (clean_result) {
+      dr_box.set_dirty(true);
+    }
+    return;
+  }
+  if (!select_first) {
+    initDRTaskList(dr_model, dr_box);
+    if (dr_box.get_dr_task_list().empty()) {
+      return;
+    }
+    if (select_candidates) {
+      clean_candidates = selectCleanCandidates(dr_box);
+      if (clean_candidates.empty()) {
+        return;
+      }
+    }
+  }
   updateBestResult(dr_box);
   buildDRBoxGraph(dr_box);
   exemptPinShape(dr_model, dr_box);
-  bool clean_result = routeDRBox(dr_box);
+  bool clean_result = routeDRBox(dr_box, nullptr, select_candidates ? &clean_candidates : nullptr);
+  if (!clean_result) {
+    clean_result = retainCleanSubset(dr_box);
+  }
   selectBestResult(dr_box);
   if (!clean_result) {
     return;
@@ -750,6 +880,7 @@ void DetailedRouter::rerouteCleanDRBox(DRModel& dr_model, DRBox& dr_box)
 
 void DetailedRouter::updateRouteViolation(DRModel& dr_model, const std::vector<DRBoxId>& dr_box_id_list)
 {
+  dr_model.get_curr_result().invalidateFullRouteViolations();
   GridMap<DRBox>& dr_box_map = dr_model.get_dr_box_map();
   std::set<Violation, CmpViolation> route_violation_set(dr_model.get_curr_result().get_route_violation_list().begin(),
                                                         dr_model.get_curr_result().get_route_violation_list().end());
@@ -769,7 +900,15 @@ void DetailedRouter::freeDRBoxMap(DRModel& dr_model)
 
 void DetailedRouter::buildFixedRect(DRBox& dr_box)
 {
-  dr_box.get_fixed_geometry().build(RTDM.getTypeLayerNetFixedRectMap(dr_box.get_box_rect()));
+  dr_box.invalidateDRCCache();
+  std::vector<DRFixedShape> shapes;
+  RTDM.forEachFixedRect(dr_box.get_box_rect(), [&](bool is_routing, int32_t layer_idx, int32_t net_idx, EXTLayerRect* rect) {
+    if (rect == nullptr || rect->get_layer_idx() != layer_idx || rect->get_real_rect().isIncorrect()) {
+      RTLOG.error(Loc::current(), "Invalid fixed DR geometry on layer ", layer_idx);
+    }
+    shapes.push_back({net_idx, rect, is_routing});
+  });
+  dr_box.get_fixed_geometry().build(std::move(shapes));
 }
 
 void DetailedRouter::buildAccessPoint(DRBox& dr_box)
@@ -800,6 +939,7 @@ void DetailedRouter::buildNetEnvironment(DRModel& dr_model, const std::vector<DR
     active_box_map[dr_box_id.get_x()][dr_box_id.get_y()] = true;
     omp_init_lock(&environment_lock_map[dr_box_id.get_x()][dr_box_id.get_y()]);
     DRBox& dr_box = dr_box_map[dr_box_id.get_x()][dr_box_id.get_y()];
+    dr_box.invalidateDRCCache();
     dr_box.get_net_env_result_map().clear();
     dr_box.get_net_env_patch_map().clear();
   }
@@ -841,6 +981,7 @@ void DetailedRouter::buildDirtyNetEnvironment(DRModel& dr_model, const std::vect
     active_box_map[dr_box_id.get_x()][dr_box_id.get_y()] = true;
     omp_init_lock(&environment_lock_map[dr_box_id.get_x()][dr_box_id.get_y()]);
     DRBox& dr_box = dr_box_map[dr_box_id.get_x()][dr_box_id.get_y()];
+    dr_box.invalidateDRCCache();
     dr_box.get_net_env_result_map().clear();
     dr_box.get_net_env_patch_map().clear();
   }
@@ -849,7 +990,7 @@ void DetailedRouter::buildDirtyNetEnvironment(DRModel& dr_model, const std::vect
   for (auto& [net_idx, segment_list] : dr_model.get_curr_result().get_net_detailed_result_map()) {
     net_result_list.emplace_back(net_idx, &segment_list);
   }
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 256)
   for (size_t i = 0; i < net_result_list.size(); i++) {
     for (Segment<LayerCoord>& segment : *net_result_list[i].second) {
       addNetResultToEnvironment(dr_model, active_box_map, environment_lock_map, net_result_list[i].first, segment);
@@ -859,7 +1000,7 @@ void DetailedRouter::buildDirtyNetEnvironment(DRModel& dr_model, const std::vect
   for (auto& [net_idx, patch_list] : dr_model.get_curr_result().get_net_detailed_patch_map()) {
     net_patch_list.emplace_back(net_idx, &patch_list);
   }
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 256)
   for (size_t i = 0; i < net_patch_list.size(); i++) {
     for (EXTLayerRect& patch : *net_patch_list[i].second) {
       addNetPatchToEnvironment(dr_model, active_box_map, environment_lock_map, net_patch_list[i].first, patch);
@@ -874,20 +1015,36 @@ void DetailedRouter::addNetResultToEnvironment(DRModel& dr_model, GridMap<bool>&
                                                Segment<LayerCoord>& segment)
 {
   int32_t detection_distance = RTDM.getDatabase().get_detection_distance();
-  std::set<DRBoxId, CmpDRBoxId> dr_box_id_set;
-  for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
-    PlanarRect real_rect = RTUTIL.getEnlargedRect(net_shape, detection_distance);
-    std::set<DRBoxId, CmpDRBoxId> shape_box_id_set = getDRBoxIdSet(dr_model, real_rect);
-    dr_box_id_set.insert(shape_box_id_set.begin(), shape_box_id_set.end());
-  }
-  GridMap<DRBox>& dr_box_map = dr_model.get_dr_box_map();
-  for (const DRBoxId& dr_box_id : dr_box_id_set) {
-    if (!active_box_map[dr_box_id.get_x()][dr_box_id.get_y()]) {
-      continue;
+  // Count each box once per segment, even when several via shapes overlap it.
+  thread_local std::vector<PlanarRect> shape_boxes;
+  shape_boxes.clear();
+  auto& dr_box_map = dr_model.get_dr_box_map();
+  const auto add_shape = [&](const PlanarRect& shape) {
+    auto indices = getDRBoxIndexRect(dr_model, RTUTIL.getEnlargedRect(shape, detection_distance));
+    if (!indices) {
+      return;
     }
-    omp_set_lock(&environment_lock_map[dr_box_id.get_x()][dr_box_id.get_y()]);
-    dr_box_map[dr_box_id.get_x()][dr_box_id.get_y()].get_net_env_result_map()[net_idx].push_back(&segment);
-    omp_unset_lock(&environment_lock_map[dr_box_id.get_x()][dr_box_id.get_y()]);
+    for (int32_t x = indices->get_ll_x(); x <= indices->get_ur_x(); ++x) {
+      for (int32_t y = indices->get_ll_y(); y <= indices->get_ur_y(); ++y) {
+        if (!active_box_map[x][y] || std::ranges::any_of(shape_boxes, [&](const auto& prior) { return RTUTIL.isInside(prior, PlanarCoord(x, y)); })) {
+          continue;
+        }
+        omp_set_lock(&environment_lock_map[x][y]);
+        dr_box_map[x][y].get_net_env_result_map()[net_idx].push_back(&segment);
+        omp_unset_lock(&environment_lock_map[x][y]);
+      }
+    }
+    shape_boxes.push_back(*indices);
+  };
+  const auto& a = segment.get_first();
+  const auto& b = segment.get_second();
+  if (a.get_layer_idx() == b.get_layer_idx()) {
+    const auto& layer = RTDM.getDatabase().get_routing_layer_list()[a.get_layer_idx()];
+    add_shape(RTUTIL.getEnlargedRect(a, b, layer.get_min_width() / 2));
+  } else {
+    for (const auto& shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
+      add_shape(shape.get_rect());
+    }
   }
 }
 
@@ -907,11 +1064,106 @@ void DetailedRouter::addNetPatchToEnvironment(DRModel& dr_model, GridMap<bool>& 
   }
 }
 
+namespace {
+
+int32_t getLocalGCellIdx(int32_t real_coord, const std::vector<ScaleGrid>& grid_list, int32_t grid_ll, int32_t grid_ur)
+{
+  return std::clamp(RTUTIL.getGCellGridLB(real_coord, grid_list), grid_ll, grid_ur) - grid_ll;
+}
+
+std::vector<uint64_t> buildHigherSameDirLayerMask(const std::vector<RoutingLayer>& routing_layer_list, int32_t top_routing_layer_idx)
+{
+  std::vector<uint64_t> higher_same_dir_layer_mask(routing_layer_list.size(), 0);
+  const int32_t top_guide_layer_idx
+      = std::min({top_routing_layer_idx, static_cast<int32_t>(routing_layer_list.size()) - 1, std::numeric_limits<uint64_t>::digits - 1});
+  for (int32_t layer_idx = 0; layer_idx < top_guide_layer_idx; ++layer_idx) {
+    const Direction prefer_direction = routing_layer_list[layer_idx].get_prefer_direction();
+    for (int32_t higher_layer_idx = layer_idx + 1; higher_layer_idx <= top_guide_layer_idx; ++higher_layer_idx) {
+      if (routing_layer_list[higher_layer_idx].get_prefer_direction() == prefer_direction) {
+        higher_same_dir_layer_mask[layer_idx] |= uint64_t{1} << higher_layer_idx;
+      }
+    }
+  }
+  return higher_same_dir_layer_mask;
+}
+
+}
+
 void DetailedRouter::initDRTaskList(DRModel& dr_model, DRBox& dr_box)
 {
-  if (!dr_box.get_initial_routing() && !dr_box.get_dr_iter_param()->get_reroute_clean_box()
-      && dr_box.get_curr_result().get_route_violation_list().empty()) {
+  dr_box.clear_congested_layer_guidance();
+  const DRIterParam* iter_param = dr_box.get_dr_iter_param();
+  const auto& violations = dr_box.get_curr_result().get_route_violation_list();
+  if (iter_param == nullptr || (!dr_box.get_initial_routing() && !iter_param->get_reroute_clean_box() && violations.empty())) {
     return;
+  }
+  if (!iter_param->get_reroute_clean_box()) {
+    dr_box.invalidateDRCCache();
+  }
+  const auto& config = RTDM.getConfig();
+  if (!dr_box.get_initial_routing() && !iter_param->is_final_clean() && !violations.empty()) {
+    const auto& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
+    std::vector<size_t> layer_counts(routing_layer_list.size(), 0);
+    for (const Violation& violation : violations) {
+      const int64_t layer = violation.get_violation_shape().get_layer_idx();
+      for (int64_t z = layer; z <= layer + !violation.get_is_routing(); ++z) {
+        if (z >= 0 && static_cast<size_t>(z) < layer_counts.size()) {
+          ++layer_counts[z];
+        }
+      }
+    }
+    const auto higher_same_dir_mask = buildHigherSameDirLayerMask(routing_layer_list, config.top_routing_layer_idx);
+    const uint64_t lift_mask
+        = selectCongestedSameDirLayerMask(layer_counts, higher_same_dir_mask, config.bottom_routing_layer_idx, config.top_routing_layer_idx);
+    if (lift_mask != 0) {
+      const PlanarRect& box_grid_rect = dr_box.get_box_rect().get_grid_rect();
+      const PlanarRect& box_real_rect = dr_box.get_box_rect().get_real_rect();
+      const int32_t gcell_x_size = box_grid_rect.getXSpan() + 1;
+      const int32_t gcell_y_size = box_grid_rect.getYSpan() + 1;
+      const double gcell_span_dbu
+          = std::max(1.0, 0.5 * (static_cast<double>(box_real_rect.getXSpan()) / gcell_x_size
+                                 + static_cast<double>(box_real_rect.getYSpan()) / gcell_y_size));
+      const auto weights = drCongestedLayerGuidanceWeights(iter_param->get_routed_rect_unit(), iter_param->get_via_unit(),
+                                                         iter_param->get_prefer_wire_unit(), gcell_span_dbu);
+      // Middle cleanup retains layer demotion guidance and disables new lift incentives.
+      const bool allow_lift = !iter_param->get_reroute_clean_box();
+      const bool use_guidance = weights.demotion_weight > 0.0 || (allow_lift && weights.lift_weight > 0.0);
+      if (use_guidance) {
+        dr_box.set_guide_demotion_layer_mask(lift_mask);
+        dr_box.set_guide_demotion_weight(weights.demotion_weight);
+        dr_box.set_gcell_size(gcell_x_size, gcell_y_size);
+      }
+      if (use_guidance && allow_lift) {
+        dr_box.set_congested_lift_weight(weights.lift_weight);
+        auto& gcell_mask = dr_box.get_congested_lift_gcell_mask();
+        gcell_mask.assign(static_cast<size_t>(gcell_x_size) * gcell_y_size, 0);
+        const ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
+        for (const Violation& violation : violations) {
+          const auto& shape = violation.get_violation_shape();
+          const int64_t layer = shape.get_layer_idx();
+          uint64_t affected_layers = 0;
+          for (int64_t z = layer; z <= layer + !violation.get_is_routing(); ++z) {
+            if (0 <= z && z < 64) {
+              affected_layers |= uint64_t{1} << z;
+            }
+          }
+          affected_layers &= lift_mask;
+          if (affected_layers == 0 || !RTUTIL.isClosedOverlap(box_real_rect, shape.get_real_rect())) {
+            continue;
+          }
+          const PlanarRect rect = RTUTIL.getOverlap(box_real_rect, shape.get_real_rect());
+          const int32_t gx1 = getLocalGCellIdx(rect.get_ll_x(), gcell_axis.get_x_grid_list(), box_grid_rect.get_ll_x(), box_grid_rect.get_ur_x());
+          const int32_t gx2 = getLocalGCellIdx(rect.get_ur_x(), gcell_axis.get_x_grid_list(), box_grid_rect.get_ll_x(), box_grid_rect.get_ur_x());
+          const int32_t gy1 = getLocalGCellIdx(rect.get_ll_y(), gcell_axis.get_y_grid_list(), box_grid_rect.get_ll_y(), box_grid_rect.get_ur_y());
+          const int32_t gy2 = getLocalGCellIdx(rect.get_ur_y(), gcell_axis.get_y_grid_list(), box_grid_rect.get_ll_y(), box_grid_rect.get_ur_y());
+          for (int32_t gx = gx1; gx <= gx2; ++gx) {
+            for (int32_t gy = gy1; gy <= gy2; ++gy) {
+              gcell_mask[static_cast<size_t>(gx) * gcell_y_size + gy] |= affected_layers;
+            }
+          }
+        }
+      }
+    }
   }
   // New conflicts during repair must be able to schedule their other local nets.
   std::set<int32_t> net_idx_set;
@@ -951,16 +1203,31 @@ struct DRTaskComponent
   std::vector<int32_t> stable_key;
 };
 
+std::span<const AccessPoint> getActivePinCandidates(const DRModel& dr_model, const DRPin& dr_pin)
+{
+  const auto& all = dr_pin.get_candidate_access_point_list();
+  const size_t count
+      = dr_model.get_clean_multi_ap_active() ? all.size() : std::min(all.size(), dr_pin.get_early_candidate_access_point_count());
+  return count >= 2 ? std::span<const AccessPoint>(all.data(), count) : std::span<const AccessPoint>{};
+}
+
 }  // namespace
 
 void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t net_idx)
 {
-  bool initial_routing = dr_box.get_initial_routing();
+  const bool initial_routing = dr_box.get_initial_routing();
   PlanarRect& box_rect = dr_box.get_box_rect().get_real_rect();
   PlanarRect& box_grid_rect = dr_box.get_box_rect().get_grid_rect();
+  ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
   std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-  std::vector<Segment<LayerCoord>>& result_list = dr_box.get_curr_result().get_net_own_result_map()[net_idx];
-  std::vector<EXTLayerRect>& patch_list = dr_box.get_curr_result().get_net_own_patch_map()[net_idx];
+  dr_box.markDRCCacheNetDirty(net_idx);
+  const auto& result_map = dr_box.get_curr_result().get_net_own_result_map();
+  const auto& patch_map = dr_box.get_curr_result().get_net_own_patch_map();
+  const auto result = result_map.find(net_idx);
+  const auto patch = patch_map.find(net_idx);
+  const std::span<const Segment<LayerCoord>> result_list
+      = result == result_map.end() ? std::span<const Segment<LayerCoord>>{} : std::span<const Segment<LayerCoord>>(result->second);
+  const std::span<const EXTLayerRect> patch_list = patch == patch_map.end() ? std::span<const EXTLayerRect>{} : std::span<const EXTLayerRect>(patch->second);
 
   DRConnectivity connectivity;
   // 每个segment/patch作为一个实体，获取连通性。
@@ -968,16 +1235,18 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
   std::vector<int32_t> patch_entity_idx_list;
   segment_entity_idx_list.reserve(result_list.size());
   patch_entity_idx_list.reserve(patch_list.size());
-  for (Segment<LayerCoord>& segment : result_list) {
+  std::vector<NetShape> net_shapes;
+  for (const auto& segment : result_list) {
     std::vector<LayerRect> shape_list;
-    for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
+    RTDM.getNetDetailedShapeList(net_idx, segment, net_shapes);
+    for (const auto& net_shape : net_shapes) {
       if (net_shape.get_is_routing()) {
         shape_list.push_back(net_shape);
       }
     }
     segment_entity_idx_list.push_back(connectivity.addEntity(std::move(shape_list)));
   }
-  for (EXTLayerRect& patch : patch_list) {
+  for (const EXTLayerRect& patch : patch_list) {
     patch_entity_idx_list.push_back(connectivity.addEntity({LayerRect(patch.get_real_rect(), patch.get_layer_idx())}));
   }
 
@@ -985,9 +1254,8 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
   auto access_iter = dr_box.get_net_access_point_map().find(net_idx);
   if (initial_routing) {
     // 初始布线结果按 gcell 切分，同一 gcell 内的实体需要恢复连通关系。
-    ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
     for (size_t segment_idx = 0; segment_idx < result_list.size(); segment_idx++) {
-      Segment<LayerCoord>& segment = result_list[segment_idx];
+      const auto& segment = result_list[segment_idx];
       PlanarCoord midpoint((segment.get_first().get_x() + segment.get_second().get_x()) / 2, (segment.get_first().get_y() + segment.get_second().get_y()) / 2);
       PlanarCoord gcell_coord(RTUTIL.getGCellGridLB(midpoint.get_x(), gcell_axis.get_x_grid_list()),
                               RTUTIL.getGCellGridLB(midpoint.get_y(), gcell_axis.get_y_grid_list()));
@@ -1025,11 +1293,46 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
   if (access_iter != dr_box.get_net_access_point_map().end()) {
     // 初始布线通过 gcell 关联 pin；后续迭代直接按形状包含关系关联。
     std::map<std::pair<int32_t, int32_t>, DRGroup> root_pin_group_map;
+    const auto& env_result_map = dr_box.get_net_env_result_map();
+    const auto env_iter = !initial_routing ? env_result_map.find(net_idx) : env_result_map.end();
+    const auto touchesEnv = [&](const LayerCoord& coord) {
+      return env_iter != env_result_map.end()
+             && std::ranges::any_of(env_iter->second, [&](const auto* segment) { return RTUTIL.isInside(*segment, coord); });
+    };
     for (AccessPoint* access_point : access_iter->second) {
       if (!RTUTIL.isInside(box_grid_rect, access_point->get_grid_coord())) {
         continue;
       }
       LayerCoord coord = access_point->getRealLayerCoord();
+      const int32_t pin_idx = access_point->get_pin_idx();
+      const auto addPinCoord = [&](int32_t root, const LayerCoord& pin_coord) {
+        DRGroup& group = root_pin_group_map[{root, pin_idx}];
+        group.get_coord_direction_map()[pin_coord].insert(routing_layer_list[pin_coord.get_layer_idx()].get_prefer_direction());
+      };
+      const DRPin& dr_pin = dr_model.get_dr_net_list()[net_idx].get_dr_pin_list()[pin_idx];
+      const auto active_candidates = getActivePinCandidates(dr_model, dr_pin);
+      if (!initial_routing && !active_candidates.empty()) {
+        std::map<int32_t, std::vector<LayerCoord>> root_to_active_coords;
+        for (const AccessPoint& candidate : active_candidates) {
+          const LayerCoord candidate_coord = candidate.getRealLayerCoord();
+          for (int32_t root : connectivity.getRootSet(candidate_coord)) {
+            root_to_active_coords[root].push_back(candidate_coord);
+            addPinCoord(root, candidate_coord);
+          }
+        }
+        if (root_to_active_coords.size() == 1) {
+          const auto& [root, active_coords] = *root_to_active_coords.begin();
+          if (std::ranges::none_of(active_coords, touchesEnv)) {
+            for (const AccessPoint& candidate : active_candidates) {
+              const LayerCoord candidate_coord = candidate.getRealLayerCoord();
+              if (RTUTIL.isInside(box_rect, candidate_coord.get_planar_coord(), /*boundary=*/false) && !touchesEnv(candidate_coord)) {
+                addPinCoord(root, candidate_coord);
+              }
+            }
+          }
+        }
+        continue;
+      }
       std::set<int32_t> root_set;
       if (initial_routing) {
         for (int32_t entity_idx : gcell_entity_idx_map[access_point->get_grid_coord()]) {
@@ -1039,8 +1342,19 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
         root_set = connectivity.getRootSet(coord);
       }
       for (int32_t root : root_set) {
-        DRGroup& group = root_pin_group_map[{root, access_point->get_pin_idx()}];
-        group.get_coord_direction_map()[coord].insert(routing_layer_list[coord.get_layer_idx()].get_prefer_direction());
+        bool added = false;
+        if (!active_candidates.empty()) {
+          for (const AccessPoint& candidate : active_candidates) {
+            if (candidate.get_real_coord() == coord.get_planar_coord()
+                || RTUTIL.isInside(box_rect, candidate.get_real_coord(), /*boundary=*/false)) {
+              addPinCoord(root, candidate.getRealLayerCoord());
+              added = true;
+            }
+          }
+        }
+        if (!added) {
+          addPinCoord(root, coord);
+        }
       }
     }
     for (auto& [root_pin, group] : root_pin_group_map) {
@@ -1052,9 +1366,9 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
   if (initial_routing) {
     // 初始布线没有已完成的物理拓扑，只能按切分边界生成终端。
     std::map<LayerCoord, std::set<Direction>, CmpLayerCoordByXASC> boundary_coord_direction_map;
-    for (Segment<LayerCoord>& segment : result_list) {
-      LayerCoord& first = segment.get_first();
-      LayerCoord& second = segment.get_second();
+    for (const auto& segment : result_list) {
+      const auto& first = segment.get_first();
+      const auto& second = segment.get_second();
       if (first.get_layer_idx() != second.get_layer_idx()) {
         continue;
       }
@@ -1164,11 +1478,13 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
 
   std::map<int32_t, std::vector<Segment<LayerCoord>>>& component_result_map = dr_box.get_net_component_result_map()[net_idx];
   std::vector<DRTask>& dr_task_list = dr_box.get_dr_task_list();
+  const size_t first_task_idx = dr_task_list.size();
   component_result_map.clear();
   for (size_t component_idx = 0; component_idx < component_list.size(); component_idx++) {
     DRTaskComponent& component = component_list[component_idx];
-    component_result_map[static_cast<int32_t>(component_idx)] = std::move(component.result_list);
+    std::vector<Segment<LayerCoord>>& component_result_list = component_result_map[static_cast<int32_t>(component_idx)];
     if (component.group_list.size() < 2) {
+      component_result_list = std::move(component.result_list);
       continue;
     }
     int32_t task_idx = static_cast<int32_t>(dr_task_list.size());
@@ -1177,6 +1493,43 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
     dr_task->set_net_idx(net_idx);
     dr_task->set_component_idx(static_cast<int32_t>(component_idx));
     dr_task->set_connect_type(dr_model.get_dr_net_list()[net_idx].get_connect_type());
+    if (initial_routing) {
+      // Capture the component's guide before routing removes its segments.
+      const int32_t gcell_x_size = box_grid_rect.getXSpan() + 1;
+      const int32_t gcell_y_size = box_grid_rect.getYSpan() + 1;
+      uint64_t task_ta_layer_mask = 0;
+      std::vector<uint64_t> gcell_layer_mask(static_cast<size_t>(gcell_x_size) * gcell_y_size, 0);
+      for (const Segment<LayerCoord>& segment : component.result_list) {
+        const LayerCoord& first = segment.get_first();
+        const LayerCoord& second = segment.get_second();
+        const int32_t layer_idx = first.get_layer_idx();
+        if (layer_idx < 0 || layer_idx >= 64 || layer_idx != second.get_layer_idx() || first.get_planar_coord() == second.get_planar_coord()) {
+          continue;
+        }
+        const auto [ll_x, ur_x] = std::minmax({first.get_x(), second.get_x()});
+        const auto [ll_y, ur_y] = std::minmax({first.get_y(), second.get_y()});
+        const int32_t gx1 = getLocalGCellIdx(ll_x, gcell_axis.get_x_grid_list(), box_grid_rect.get_ll_x(), box_grid_rect.get_ur_x());
+        const int32_t gx2 = getLocalGCellIdx(ur_x, gcell_axis.get_x_grid_list(), box_grid_rect.get_ll_x(), box_grid_rect.get_ur_x());
+        const int32_t gy1 = getLocalGCellIdx(ll_y, gcell_axis.get_y_grid_list(), box_grid_rect.get_ll_y(), box_grid_rect.get_ur_y());
+        const int32_t gy2 = getLocalGCellIdx(ur_y, gcell_axis.get_y_grid_list(), box_grid_rect.get_ll_y(), box_grid_rect.get_ur_y());
+        const uint64_t layer_bit = uint64_t{1} << layer_idx;
+        task_ta_layer_mask |= layer_bit;
+        for (int32_t gx = gx1; gx <= gx2; ++gx) {
+          for (int32_t gy = gy1; gy <= gy2; ++gy) {
+            gcell_layer_mask[static_cast<size_t>(gx) * gcell_y_size + gy] |= layer_bit;
+          }
+        }
+      }
+      std::vector<std::pair<uint32_t, uint64_t>> task_gcell_layer_mask_list;
+      task_gcell_layer_mask_list.reserve(std::ranges::count_if(gcell_layer_mask, [](uint64_t mask) { return mask != 0; }));
+      for (size_t flat_idx = 0; flat_idx < gcell_layer_mask.size(); ++flat_idx) {
+        if (gcell_layer_mask[flat_idx] != 0) {
+          task_gcell_layer_mask_list.emplace_back(static_cast<uint32_t>(flat_idx), gcell_layer_mask[flat_idx]);
+        }
+      }
+      dr_task->set_ta_layer_masks(task_ta_layer_mask, std::move(task_gcell_layer_mask_list));
+    }
+    component_result_list = std::move(component.result_list);
     std::vector<PlanarCoord> coord_list;
     for (DRGroup& group : component.group_list) {
       for (auto& [coord, direction_set] : group.get_coord_direction_map()) {
@@ -1186,6 +1539,57 @@ void DetailedRouter::buildNetTaskList(DRModel& dr_model, DRBox& dr_box, int32_t 
     dr_task->set_bounding_box(RTUTIL.getBoundingBox(coord_list));
     dr_task->set_dr_group_list(std::move(component.group_list));
   }
+  if (initial_routing || dr_box.get_guide_demotion_layer_mask() == 0 || first_task_idx == dr_task_list.size()) {
+    return;
+  }
+
+  // GR guides use grid coordinates and stay immutable while DR boxes route in parallel.
+  const auto& net_global_result_map = RTDM.getDatabase().get_net_global_result_map();
+  const auto guide_iter = net_global_result_map.find(net_idx);
+  if (guide_iter == net_global_result_map.end()) {
+    return;
+  }
+  const int32_t gcell_y_size = dr_box.get_gcell_y_size();
+  std::vector<uint64_t> gcell_layer_mask(static_cast<size_t>(dr_box.get_gcell_x_size()) * gcell_y_size, 0);
+  uint64_t task_ta_layer_mask = 0;
+  for (const auto& segment : guide_iter->second) {
+    const LayerCoord& first = segment.get_first();
+    const LayerCoord& second = segment.get_second();
+    const int32_t layer = first.get_layer_idx();
+    if (layer < 0 || layer >= 64 || layer != second.get_layer_idx() || first.get_planar_coord() == second.get_planar_coord()) {
+      continue;
+    }
+    const auto [ll_x, ur_x] = std::minmax({first.get_x(), second.get_x()});
+    const auto [ll_y, ur_y] = std::minmax({first.get_y(), second.get_y()});
+    const int32_t gx1 = std::max(ll_x, box_grid_rect.get_ll_x());
+    const int32_t gx2 = std::min(ur_x, box_grid_rect.get_ur_x());
+    const int32_t gy1 = std::max(ll_y, box_grid_rect.get_ll_y());
+    const int32_t gy2 = std::min(ur_y, box_grid_rect.get_ur_y());
+    if (gx1 > gx2 || gy1 > gy2) {
+      continue;
+    }
+    const uint64_t layer_bit = uint64_t{1} << layer;
+    task_ta_layer_mask |= layer_bit;
+    for (int32_t gx = gx1; gx <= gx2; ++gx) {
+      for (int32_t gy = gy1; gy <= gy2; ++gy) {
+        const size_t flat_idx = static_cast<size_t>(gx - box_grid_rect.get_ll_x()) * gcell_y_size + (gy - box_grid_rect.get_ll_y());
+        gcell_layer_mask[flat_idx] |= layer_bit;
+      }
+    }
+  }
+  if (task_ta_layer_mask != 0) {
+    std::vector<std::pair<uint32_t, uint64_t>> task_gcell_layer_mask_list;
+    task_gcell_layer_mask_list.reserve(std::ranges::count_if(gcell_layer_mask, [](uint64_t mask) { return mask != 0; }));
+    for (size_t flat_idx = 0; flat_idx < gcell_layer_mask.size(); ++flat_idx) {
+      if (gcell_layer_mask[flat_idx] != 0) {
+        task_gcell_layer_mask_list.emplace_back(static_cast<uint32_t>(flat_idx), gcell_layer_mask[flat_idx]);
+      }
+    }
+    for (size_t task_idx = first_task_idx; task_idx + 1 < dr_task_list.size(); ++task_idx) {
+      dr_task_list[task_idx].set_ta_layer_masks(task_ta_layer_mask, task_gcell_layer_mask_list);
+    }
+    dr_task_list.back().set_ta_layer_masks(task_ta_layer_mask, std::move(task_gcell_layer_mask_list));
+  }
 }
 
 void DetailedRouter::buildRouteViolation(DRModel& dr_model, const std::vector<DRBoxId>& dr_box_id_list)
@@ -1193,6 +1597,7 @@ void DetailedRouter::buildRouteViolation(DRModel& dr_model, const std::vector<DR
   if (dr_model.get_curr_result().get_route_violation_list().empty()) {
     return;
   }
+  dr_model.get_curr_result().invalidateFullRouteViolations();
   GridMap<DRBox>& dr_box_map = dr_model.get_dr_box_map();
   std::set<DRBoxId, CmpDRBoxId> active_box_id_set(dr_box_id_list.begin(), dr_box_id_list.end());
 
@@ -1225,9 +1630,9 @@ void DetailedRouter::buildDRBoxGraph(DRBox& dr_box)
 {
   buildBoxTrackAxis(dr_box);
   buildLayerNodeMap(dr_box);
-  buildDRNodeNeighbor(dr_box);
+  dr_box.get_env_shape_index().clear();
+  dr_box.get_routed_shape_index().clear();
   buildOrientNetMap(dr_box);
-  buildDRShapeIndex(dr_box);
 }
 
 void DetailedRouter::buildBoxTrackAxis(DRBox& dr_box)
@@ -1255,29 +1660,6 @@ void DetailedRouter::buildBoxTrackAxis(DRBox& dr_box)
   }
   while (ur_y % manufacture_grid != 0) {
     ur_y--;
-  }
-  std::map<int32_t, std::pair<std::set<int32_t>, std::set<int32_t>>>& layer_axis_map = dr_box.get_layer_axis_map();
-  for (RoutingLayer& routing_layer : routing_layer_list) {
-    for (int32_t x_scale : RTUTIL.getScaleList(ll_x, ur_x, routing_layer.getXTrackGridList())) {
-      if (routing_layer.isPreferH()) {
-        layer_axis_map[routing_layer.get_layer_idx()].first.insert(x_scale);
-      }
-    }
-    for (int32_t y_scale : RTUTIL.getScaleList(ll_y, ur_y, routing_layer.getYTrackGridList())) {
-      if (!routing_layer.isPreferH()) {
-        layer_axis_map[routing_layer.get_layer_idx()].second.insert(y_scale);
-      }
-    }
-  }
-  for (int32_t task_idx : dr_box.get_task_order_list()) {
-    DRTask* dr_task = &dr_box.get_dr_task_list()[task_idx];
-    for (const DRGroup& dr_group : dr_task->get_dr_group_list()) {
-      for (auto& [coord, _] : dr_group.get_coord_direction_map()) {
-        int32_t layer_idx = coord.get_layer_idx();
-        layer_axis_map[layer_idx].first.insert(coord.get_x());
-        layer_axis_map[layer_idx].second.insert(coord.get_y());
-      }
-    }
   }
   for (RoutingLayer& routing_layer : routing_layer_list) {
     for (int32_t x_scale : RTUTIL.getScaleList(ll_x, ur_x, routing_layer.getXTrackGridList())) {
@@ -1316,74 +1698,115 @@ void DetailedRouter::buildLayerNodeMap(DRBox& dr_box)
   std::vector<int32_t> x_list = RTUTIL.getScaleList(real_ll.get_x(), real_ur.get_x(), box_track_axis.get_x_grid_list());
   std::vector<int32_t> y_list = RTUTIL.getScaleList(real_ll.get_y(), real_ur.get_y(), box_track_axis.get_y_grid_list());
 
-  std::vector<GridMap<DRNode>>& layer_node_map = dr_box.get_layer_node_map();
-  layer_node_map.resize(routing_layer_list.size());
-  for (int32_t layer_idx = 0; layer_idx < static_cast<int32_t>(layer_node_map.size()); layer_idx++) {
-    GridMap<DRNode>& dr_node_map = layer_node_map[layer_idx];
-    dr_node_map.init(x_list.size(), y_list.size());
-    for (size_t x = 0; x < x_list.size(); x++) {
-      for (size_t y = 0; y < y_list.size(); y++) {
-        DRNode& dr_node = dr_node_map[x][y];
-        dr_node.set_x(x_list[x]);
-        dr_node.set_y(y_list[y]);
-        dr_node.set_layer_idx(layer_idx);
-      }
-    }
+  const PlanarRect& box_grid_rect = dr_box.get_box_rect().get_grid_rect();
+  dr_box.set_gcell_size(box_grid_rect.getXSpan() + 1, box_grid_rect.getYSpan() + 1);
+  dr_box.get_higher_same_dir_layer_mask() = buildHigherSameDirLayerMask(routing_layer_list, RTDM.getConfig().top_routing_layer_idx);
+
+  ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
+  std::vector<int16_t> x_local_gcell(x_list.size());
+  std::vector<int16_t> y_local_gcell(y_list.size());
+  for (size_t x = 0; x < x_list.size(); ++x) {
+    x_local_gcell[x]
+        = static_cast<int16_t>(getLocalGCellIdx(x_list[x], gcell_axis.get_x_grid_list(), box_grid_rect.get_ll_x(), box_grid_rect.get_ur_x()));
   }
-}
+  for (size_t y = 0; y < y_list.size(); ++y) {
+    y_local_gcell[y]
+        = static_cast<int16_t>(getLocalGCellIdx(y_list[y], gcell_axis.get_y_grid_list(), box_grid_rect.get_ll_y(), box_grid_rect.get_ur_y()));
+  }
 
-void DetailedRouter::buildDRNodeNeighbor(DRBox& dr_box)
-{
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-  int32_t bottom_routing_layer_idx = RTDM.getConfig().bottom_routing_layer_idx;
-  int32_t top_routing_layer_idx = RTDM.getConfig().top_routing_layer_idx;
+  const int32_t bottom_routing_layer_idx = RTDM.getConfig().bottom_routing_layer_idx;
+  const int32_t top_routing_layer_idx = RTDM.getConfig().top_routing_layer_idx;
+  std::vector<DRLayerSearchParam> layer_params(routing_layer_list.size());
+  std::vector<uint8_t> layer_x_on_track(routing_layer_list.size() * x_list.size());
+  std::vector<uint8_t> layer_y_on_track(routing_layer_list.size() * y_list.size());
+  const auto mark_on_track = [](const std::vector<int32_t>& coords, const std::vector<int32_t>& tracks, std::span<uint8_t> on_track) {
+    if (coords.empty() || tracks.empty()) {
+      return;
+    }
+    auto track = std::lower_bound(tracks.begin(), tracks.end(), coords.front());
+    for (size_t i = 0; i < coords.size(); ++i) {
+      while (track != tracks.end() && *track < coords[i]) {
+        ++track;
+      }
+      if (track == tracks.end()) {
+        break;
+      }
+      on_track[i] = *track == coords[i];
+    }
+  };
+  for (int32_t z = 0; z < static_cast<int32_t>(routing_layer_list.size()); ++z) {
+    RoutingLayer& routing_layer = routing_layer_list[z];
+    DRLayerSearchParam& param = layer_params[z];
+    param.prefer_horizontal = routing_layer.isPreferH();
+    param.prefer_vertical = routing_layer.get_prefer_direction() == Direction::kVertical;
+    param.routing_hv = bottom_routing_layer_idx <= z && z <= top_routing_layer_idx;
+    param.is_pin_access_layer = z <= bottom_routing_layer_idx;
+    const auto& prefer_tracks = routing_layer.getPreferTrackGridList();
+    param.track_pitch = !prefer_tracks.empty() ? prefer_tracks.front().get_step_length() : 0;
+    constexpr int64_t max_length = std::numeric_limits<int32_t>::max();
+    const auto* iter_param = dr_box.get_dr_iter_param();
+    const bool allow_pin_short_jog = iter_param != nullptr && iter_param->get_allow_pin_short_jog() && param.is_pin_access_layer;
+    const int64_t tracked_pitches = allow_pin_short_jog ? 5 : 2;
+    param.max_tracked_non_prefer_len
+        = static_cast<int32_t>(std::min(max_length, tracked_pitches * static_cast<int64_t>(param.track_pitch)));
+    const int32_t min_width = routing_layer.get_min_width();
+    param.target_self_wire_len = std::max(routing_layer.getPRLSpacing(min_width), routing_layer.get_notch_spacing()) + min_width;
+    param.non_prefer_clamp
+        = static_cast<int32_t>(std::min(max_length, static_cast<int64_t>(std::max(param.max_tracked_non_prefer_len, param.target_self_wire_len)) + 1));
+    param.higher_same_dir_mask = dr_box.getHigherSameDirLayerMask(z);
 
-  std::vector<GridMap<DRNode>>& layer_node_map = dr_box.get_layer_node_map();
-  for (int32_t layer_idx = 0; layer_idx < static_cast<int32_t>(layer_node_map.size()); layer_idx++) {
-    bool routing_hv = bottom_routing_layer_idx <= layer_idx && layer_idx <= top_routing_layer_idx;
-    GridMap<DRNode>& dr_node_map = layer_node_map[layer_idx];
-    ScaleAxis& layer_track_axis = routing_layer_list[layer_idx].get_track_axis();
-    const std::vector<int32_t>& x_track_list = layer_track_axis.get_x_scale_list();
-    const std::vector<int32_t>& y_track_list = layer_track_axis.get_y_scale_list();
-    std::vector<uint8_t> x_on_track_list(dr_node_map.get_x_size(), false);
-    std::vector<uint8_t> y_on_track_list(dr_node_map.get_y_size(), false);
-    for (int32_t x = 0; x < dr_node_map.get_x_size(); x++) {
-      x_on_track_list[x] = std::binary_search(x_track_list.begin(), x_track_list.end(), dr_node_map[x][0].get_x());
-    }
-    for (int32_t y = 0; y < dr_node_map.get_y_size(); y++) {
-      y_on_track_list[y] = std::binary_search(y_track_list.begin(), y_track_list.end(), dr_node_map[0][y].get_y());
-    }
-    for (int32_t x = 0; x < dr_node_map.get_x_size(); x++) {
-      for (int32_t y = 0; y < dr_node_map.get_y_size(); y++) {
-        DRNode& dr_node = dr_node_map[x][y];
-        if (y_on_track_list[y]) {
-          dr_node.setOnTrack(Direction::kHorizontal);
+    const ScaleAxis& layer_track_axis = routing_layer.get_track_axis();
+    mark_on_track(x_list, layer_track_axis.get_x_scale_list(), std::span(layer_x_on_track).subspan(z * x_list.size(), x_list.size()));
+    mark_on_track(y_list, layer_track_axis.get_y_scale_list(), std::span(layer_y_on_track).subspan(z * y_list.size(), y_list.size()));
+  }
+  const auto& cut_layers = RTDM.getDatabase().get_cut_layer_list();
+  const auto& adjacent_layers = RTDM.getDatabase().get_cut_to_adjacent_routing_map();
+  auto& via_masters = RTDM.getDatabase().get_layer_via_master_list();
+  const int32_t cut_layer_count = static_cast<int32_t>(cut_layers.size());
+  std::vector<std::vector<DRCutSpacingTarget>> cut_spacing_table(cut_layer_count);
+  for (int32_t cut_idx = 0; cut_idx < cut_layer_count; ++cut_idx) {
+    const CutLayer& layer = cut_layers[cut_idx];
+    auto& targets = cut_spacing_table[cut_idx];
+    for (int32_t target_idx = std::max(0, cut_idx - 1); target_idx <= std::min(cut_layer_count - 1, cut_idx + 1); ++target_idx) {
+      auto iter = adjacent_layers.find(target_idx);
+      if (iter == adjacent_layers.end() || iter->second.size() != 2) {
+        continue;
+      }
+      const auto [below, above] = std::minmax(iter->second.front(), iter->second.back());
+      if (below < 0 || static_cast<size_t>(below) >= via_masters.size() || via_masters[below].empty()
+          || via_masters[below].front().get_cut_shape_list().empty()) {
+        continue;
+      }
+      const PlanarRect& cut_shape = via_masters[below].front().get_cut_shape_list().front();
+      const int32_t half_x = cut_shape.getXSpan() / 2;
+      const int32_t half_y = cut_shape.getYSpan() / 2;
+      const auto add_spacing = [&](int32_t spacing, int32_t prl, int32_t prl_spacing) {
+        const int32_t diagonal = static_cast<int32_t>(spacing / RT_SQRT_2);
+        for (const auto& [x, y] : {std::pair{0, spacing}, std::pair{spacing, 0}, std::pair{diagonal, diagonal},
+                                   std::pair{prl, prl_spacing}, std::pair{prl_spacing, prl}}) {
+          targets.push_back({below, above, half_x + x - 1, half_y + y - 1});
         }
-        if (x_on_track_list[x]) {
-          dr_node.setOnTrack(Direction::kVertical);
-        }
-        if (routing_hv) {
-          if (x != 0) {
-            dr_node.setNeighborNode(Orientation::kWest, &dr_node_map[x - 1][y]);
-          }
-          if (x != dr_node_map.get_x_size() - 1) {
-            dr_node.setNeighborNode(Orientation::kEast, &dr_node_map[x + 1][y]);
-          }
-          if (y != 0) {
-            dr_node.setNeighborNode(Orientation::kSouth, &dr_node_map[x][y - 1]);
-          }
-          if (y != dr_node_map.get_y_size() - 1) {
-            dr_node.setNeighborNode(Orientation::kNorth, &dr_node_map[x][y + 1]);
-          }
-        }
-        if (layer_idx != 0) {
-          dr_node.setNeighborNode(Orientation::kBelow, &layer_node_map[layer_idx - 1][x][y]);
-        }
-        if (layer_idx != static_cast<int32_t>(layer_node_map.size()) - 1) {
-          dr_node.setNeighborNode(Orientation::kAbove, &layer_node_map[layer_idx + 1][x][y]);
-        }
+      };
+      if (target_idx < cut_idx) {
+        add_spacing(layer.get_below_spacing(), layer.get_below_prl(), layer.get_below_prl_spacing());
+      } else if (target_idx > cut_idx) {
+        add_spacing(layer.get_above_spacing(), layer.get_above_prl(), layer.get_above_prl_spacing());
+      } else {
+        add_spacing(layer.get_curr_spacing(), layer.get_curr_prl(), layer.get_curr_prl_spacing());
+        add_spacing(layer.get_curr_eol_spacing(), layer.get_curr_eol_prl(), layer.get_curr_eol_prl_spacing());
       }
     }
+    pruneCutSpacingTargets(targets);
+  }
+
+  auto& graph = dr_box.get_box_graph();
+  graph.init(std::move(x_list), std::move(y_list), std::move(x_local_gcell), std::move(y_local_gcell), std::move(layer_x_on_track),
+             std::move(layer_y_on_track), std::move(layer_params), dr_box.getInnerThreadBudget());
+  graph.setCutSpacingTable(std::move(cut_spacing_table));
+  auto& half_spans = graph.layerEnclosureHalfSpans();
+  half_spans.resize(routing_layer_list.size());
+  for (const auto& [layer_idx, enclosure] : RTDM.getDatabase().get_layer_enclosure_map()) {
+    half_spans.at(layer_idx) = {enclosure.getXSpan() / 2, enclosure.getYSpan() / 2};
   }
 }
 
@@ -1413,8 +1836,9 @@ void DetailedRouter::buildOrientNetMap(DRBox& dr_box)
       updateRoutedRectToGraph(dr_box, ChangeType::kAdd, net_idx, patch, true);
     }
   }
+  const bool allow_multi_net = dr_box.get_dr_iter_param()->get_reroute_clean_box();
   for (Violation& violation : dr_box.get_curr_result().get_route_violation_list()) {
-    addRouteViolationToGraph(dr_box, violation);
+    addRouteViolationToGraph(dr_box, violation, allow_multi_net);
   }
 }
 
@@ -1426,8 +1850,7 @@ void DetailedRouter::updateMacroRectToGraph(DRBox& dr_box)
       continue;
     }
     PlanarRect enlarged_box_rect = RTUTIL.getEnlargedRect(box_rect, macro_obs_layer->min_spacing);
-    std::vector<std::pair<int32_t, int32_t>> spacing_pair_list
-        = {{macro_obs_layer->min_spacing, macro_obs_layer->min_spacing}};
+    const std::array spacing_pair_list{std::pair{macro_obs_layer->min_spacing, macro_obs_layer->min_spacing}};
     for (const PlanarRect& obs_rect : macro_obs_layer->obs_rect_list) {
       if (!RTUTIL.isClosedOverlap(obs_rect, enlarged_box_rect)) {
         continue;
@@ -1438,9 +1861,12 @@ void DetailedRouter::updateMacroRectToGraph(DRBox& dr_box)
   }
 }
 
-void DetailedRouter::buildDRShapeIndex(DRBox& dr_box)
+void DetailedRouter::ensureEnvShapeIndex(DRBox& dr_box)
 {
   DRShapeIndex& env_shape_index = dr_box.get_env_shape_index();
+  if (env_shape_index.isBuilt()) {
+    return;
+  }
   for (const DRFixedShape& shape : dr_box.get_fixed_geometry().get_shape_list()) {
     env_shape_index.addFixedRect(shape.net_idx, shape.rect, shape.is_routing);
   }
@@ -1454,9 +1880,15 @@ void DetailedRouter::buildDRShapeIndex(DRBox& dr_box)
       env_shape_index.addPatch(net_idx, patch);
     }
   }
-  env_shape_index.build();
+  env_shape_index.build(/*immutable=*/true);
+}
 
+void DetailedRouter::ensureRoutedShapeIndex(DRBox& dr_box)
+{
   DRShapeIndex& routed_shape_index = dr_box.get_routed_shape_index();
+  if (routed_shape_index.isBuilt()) {
+    return;
+  }
   for (auto& [net_idx, segment_list] : dr_box.get_curr_result().get_net_own_result_map()) {
     for (Segment<LayerCoord>& segment : segment_list) {
       routed_shape_index.addSegment(net_idx, &segment, RTDM.getNetDetailedShapeList(net_idx, segment));
@@ -1472,13 +1904,22 @@ void DetailedRouter::buildDRShapeIndex(DRBox& dr_box)
 
 void DetailedRouter::updateNetShapeIndex(DRBox& dr_box, int32_t net_idx)
 {
+  dr_box.markDRCCacheNetDirty(net_idx);
   DRShapeIndex& routed_shape_index = dr_box.get_routed_shape_index();
-  routed_shape_index.removeNet(net_idx);
-  for (Segment<LayerCoord>& segment : dr_box.get_curr_result().get_net_own_result_map()[net_idx]) {
-    routed_shape_index.addSegment(net_idx, &segment, RTDM.getNetDetailedShapeList(net_idx, segment));
+  if (!routed_shape_index.isBuilt()) {
+    return;
   }
-  for (EXTLayerRect& patch : dr_box.get_curr_result().get_net_own_patch_map()[net_idx]) {
-    routed_shape_index.addPatch(net_idx, &patch);
+  routed_shape_index.removeNet(net_idx);
+  auto& result = dr_box.get_curr_result();
+  if (auto segments = result.get_net_own_result_map().find(net_idx); segments != result.get_net_own_result_map().end()) {
+    for (auto& segment : segments->second) {
+      routed_shape_index.addSegment(net_idx, &segment, RTDM.getNetDetailedShapeList(net_idx, segment));
+    }
+  }
+  if (auto patches = result.get_net_own_patch_map().find(net_idx); patches != result.get_net_own_patch_map().end()) {
+    for (auto& patch : patches->second) {
+      routed_shape_index.addPatch(net_idx, &patch);
+    }
   }
 }
 
@@ -1488,28 +1929,39 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
   std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
   std::vector<DRNet>& dr_net_list = dr_model.get_dr_net_list();
   ScaleAxis& box_track_axis = dr_box.get_box_track_axis();
-  std::vector<GridMap<DRNode>>& layer_node_map = dr_box.get_layer_node_map();
+  DRBoxGraph& graph = dr_box.get_box_graph();
   auto& routing_fixed_rect_rtree_map = RTDM.getDatabase().get_type_layer_fixed_rect_rtree_map()[true];
+  const auto exemptCoreAP = [&](const AccessPoint& access_point) {
+    if (!RTUTIL.existTrackGrid(access_point.get_real_coord(), box_track_axis)) {
+      return;
+    }
+    PlanarCoord grid_coord = RTUTIL.getTrackGrid(access_point.get_real_coord(), box_track_axis);
+    const uint32_t id = graph.nodeId(access_point.get_layer_idx(), grid_coord.get_x(), grid_coord.get_y());
+    for (Orientation orient : {Orientation::kAbove, Orientation::kBelow}) {
+      const uint8_t o = DRBoxGraph::orientationIndex(orient);
+      if (!graph.hasFixedRectOrient(id, o)) {
+        continue;
+      }
+      graph.delFixedRectNet(id, o, -1);
+      const uint32_t neighbor_id = graph.neighborId(id, o);
+      if (neighbor_id != kInvalidDRNodeId) {
+        graph.delFixedRectNet(neighbor_id, o ^ 1U, -1);
+      }
+    }
+  };
 
   for (auto& [dr_net_idx, access_point_set] : dr_box.get_net_access_point_map()) {
     std::vector<DRPin>& dr_pin_list = dr_net_list[dr_net_idx].get_dr_pin_list();
     for (AccessPoint* access_point : access_point_set) {
       DRPin& dr_pin = dr_pin_list[access_point->get_pin_idx()];
       if (dr_pin.get_is_core()) {
-        if (!RTUTIL.existTrackGrid(access_point->get_real_coord(), box_track_axis)) {
-          continue;
-        }
-        PlanarCoord grid_coord = RTUTIL.getTrackGrid(access_point->get_real_coord(), box_track_axis);
-        DRNode& dr_node = layer_node_map[access_point->get_layer_idx()][grid_coord.get_x()][grid_coord.get_y()];
-        for (Orientation orient : {Orientation::kAbove, Orientation::kBelow}) {
-          if (!dr_node.hasFixedRectOrient(orient)) {
-            continue;
+        const auto active_candidates = getActivePinCandidates(dr_model, dr_pin);
+        if (!active_candidates.empty()) {
+          for (const AccessPoint& candidate : active_candidates) {
+            exemptCoreAP(candidate);
           }
-          dr_node.delFixedRectNet(orient, -1);
-          DRNode* neighbor_node = dr_node.getNeighborNode(orient);
-          if (neighbor_node != nullptr) {
-            neighbor_node->delFixedRectNet(RTUTIL.getOppositeOrientation(orient), -1);
-          }
+        } else {
+          exemptCoreAP(*access_point);
         }
       } else {
         std::vector<Orientation> exempt_orientation_list = getExemptOrientationList(dr_pin, routing_layer_list[access_point->get_layer_idx()].isPreferH());
@@ -1521,11 +1973,12 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
         PlanarRect grid_rect = RTUTIL.getTrackGrid(real_rect, box_track_axis);
         for (int32_t x = grid_rect.get_ll_x(); x <= grid_rect.get_ur_x(); x++) {
           for (int32_t y = grid_rect.get_ll_y(); y <= grid_rect.get_ur_y(); y++) {
-            DRNode& dr_node = layer_node_map[access_point->get_layer_idx()][x][y];
+            const uint32_t id = graph.nodeId(access_point->get_layer_idx(), x, y);
 
             bool within_shape = false;
             if (rtree_iter != routing_fixed_rect_rtree_map.end()) {
-              PlanarRect query_rect(dr_node.get_planar_coord(), dr_node.get_planar_coord());
+              const PlanarCoord coord = graph.getPlanarCoord(id);
+              PlanarRect query_rect(coord, coord);
               for (auto query_iter = rtree_iter->second.qbegin(bgi::intersects(RTUTIL.convertToBGRectInt(query_rect))); query_iter != rtree_iter->second.qend();
                    query_iter++) {
                 if (query_iter->second.first == dr_net_idx) {
@@ -1539,7 +1992,12 @@ void DetailedRouter::exemptPinShape(DRModel& dr_model, DRBox& dr_box)
               continue;
             }
             for (Orientation orientation : exempt_orientation_list) {
-              dr_node.delFixedRectNet(orientation, -1);
+              const uint8_t o = DRBoxGraph::orientationIndex(orientation);
+              graph.delFixedRectNet(id, o, -1);
+              const uint32_t neighbor_id = graph.neighborId(id, o);
+              if (neighbor_id != kInvalidDRNodeId) {
+                graph.delFixedRectNet(neighbor_id, o ^ 1U, -1);
+              }
             }
           }
         }
@@ -1570,15 +2028,27 @@ std::vector<Orientation> DetailedRouter::getExemptOrientationList(DRPin& dr_pin,
   return {Orientation::kSouth, Orientation::kNorth};
 }
 
-bool DetailedRouter::routeDRBox(DRBox& dr_box)
+bool DetailedRouter::routeDRBox(DRBox& dr_box, DRProgressGuard* repair_progress, const std::vector<int32_t>* clean_candidates)
 {
+  DRCleanProgress clean_progress;
+  const bool rank_by_physical_drc = repair_progress && repair_progress->rank_by_physical_drc;
+  const bool prune_clean = dr_box.get_dr_iter_param()->get_reroute_clean_box();
   std::vector<int32_t> net_route_order_list;
   std::vector<int32_t> routing_net_list = initTaskSchedule(dr_box, net_route_order_list);
+  if (dr_box.get_repair_joint_initial())
+    prepareJointRepair(dr_box, net_route_order_list, routing_net_list);
   bool clean_result = false;
   if (dr_box.get_dr_iter_param()->get_reroute_clean_box()) {
-    routing_net_list = net_route_order_list;
+    routing_net_list = clean_candidates ? *clean_candidates : net_route_order_list;
   }
+  if (repair_progress) {
+    repair_progress->first_schedule = routing_net_list;
+    observeRepairProgress(*repair_progress, dr_box, 0, !routing_net_list.empty());
+  }
+  std::set<ViolationHistoryKey> prev_batch_violation_keys;
+  auto& curr_violations = dr_box.get_curr_result().get_route_violation_list();
   while (!routing_net_list.empty()) {
+    const int completed_work = static_cast<int>(routing_net_list.size());
     for (int32_t net_idx : routing_net_list) {
       routeDRNet(dr_box, net_idx);
     }
@@ -1593,10 +2063,25 @@ bool DetailedRouter::routeDRBox(DRBox& dr_box)
     }
     next_net_route_order_list.insert(next_net_route_order_list.end(), routing_net_list.begin(), routing_net_list.end());
     net_route_order_list.swap(next_net_route_order_list);
-    updateRouteViolationList(dr_box);
-    clean_result = clean_result || dr_box.get_curr_result().get_route_violation_list().empty();
-    updateBestResult(dr_box);
+    updateRouteViolationList(dr_box, getIncrementalBoxRouteViolationList(dr_box), prev_batch_violation_keys);
+    prev_batch_violation_keys.clear();
+    for (const Violation& violation : curr_violations) {
+      if (violation.get_is_routing()) {
+        prev_batch_violation_keys.insert(getViolationHistoryKey(violation));
+      }
+    }
+    const bool saved = updateBestResult(dr_box, rank_by_physical_drc);
+    // Retain zero-DRC final-window candidates for profitable subset recovery even when the full edit fails acceptance.
+    if (curr_violations.empty() && (!dr_box.get_dr_iter_param()->is_final_clean() || saved)) {
+      clean_result = true;
+    }
     updateTaskSchedule(dr_box, net_route_order_list, routing_net_list);
+    if (prune_clean && observeCleanProgress(clean_progress, dr_box, completed_work, !routing_net_list.empty()))
+      break;
+    if (repair_progress && observeRepairProgress(*repair_progress, dr_box, completed_work, !routing_net_list.empty()))
+      break;
+    if (dr_box.get_refinement() && observeMiddleBatch(dr_box, completed_work, !routing_net_list.empty()))
+      break;
   }
   return clean_result;
 }
@@ -1616,7 +2101,7 @@ std::vector<int32_t> DetailedRouter::initTaskSchedule(DRBox& dr_box, std::vector
     std::ranges::sort(net_route_order_list);
     routing_net_list = net_route_order_list;
   } else {
-    // A newly built repair box has no local routing history yet; seed it from task order.
+    // A newly built repair box has no local routing history yet.
     updateTaskSchedule(dr_box, net_route_order_list, routing_net_list);
   }
   return routing_net_list;
@@ -1635,7 +2120,10 @@ void DetailedRouter::updateGraph(DRBox& dr_box, ChangeType change_type, int32_t 
 
 void DetailedRouter::resetDRNetResult(DRBox& dr_box, int32_t net_idx, const std::vector<DRTask*>& net_task_list)
 {
-  dr_box.get_routed_shape_index().removeNet(net_idx);
+  dr_box.markDRCCacheNetDirty(net_idx);
+  if (dr_box.get_routed_shape_index().isBuilt()) {
+    dr_box.get_routed_shape_index().removeNet(net_idx);
+  }
   std::set<int32_t> routing_component_set;
   for (DRTask* dr_task : net_task_list) {
     routing_component_set.insert(dr_task->get_component_idx());
@@ -1683,6 +2171,7 @@ void DetailedRouter::routeDRNet(DRBox& dr_box, int32_t net_idx)
   }
   updateNetShapeIndex(dr_box, net_idx);
   patchDRTask(dr_box, net_task_list.front());
+  dr_box.markDRCCacheNetDirty(net_idx);
   dr_box.get_net_routed_times_map()[net_idx]++;
 }
 
@@ -1691,6 +2180,8 @@ void DetailedRouter::routeDRTask(DRBox& dr_box, DRTask* dr_task)
   initSingleRouteTask(dr_box, dr_task);
   while (!isConnectedAllEnd(dr_box)) {
     if (!routeSinglePath(dr_box)) {
+      if (dr_box.get_repair_strict_obstacles())
+        throw DRRepairNoPath(dr_task->get_net_idx());
       RTLOG.error(Loc::current(), "No DR path in box (", dr_box.get_dr_box_id().get_x(), ",", dr_box.get_dr_box_id().get_y(), "), net ", dr_task->get_net_idx(),
                   ", component ", dr_task->get_component_idx(), ", task ", dr_task->get_task_idx(), "!");
     }
@@ -1700,14 +2191,14 @@ void DetailedRouter::routeDRTask(DRBox& dr_box, DRTask* dr_task)
     dr_box.get_route_state().resetPath();
   }
   updateTaskResult(dr_box);
-  dr_box.get_route_state().resetTask();
+  dr_box.get_route_state().resetTask(dr_box.get_box_graph());
 }
 
 void DetailedRouter::initSingleRouteTask(DRBox& dr_box, DRTask* dr_task)
 {
   DRRouteState& route_state = dr_box.get_route_state();
   ScaleAxis& box_track_axis = dr_box.get_box_track_axis();
-  std::vector<GridMap<DRNode>>& layer_node_map = dr_box.get_layer_node_map();
+  DRBoxGraph& graph = dr_box.get_box_graph();
   std::map<LayerCoord, AccessPoint*, CmpLayerCoordByXASC> source_access_point_map;
   auto access_iter = dr_box.get_net_access_point_map().find(dr_task->get_net_idx());
   if (access_iter != dr_box.get_net_access_point_map().end()) {
@@ -1719,21 +2210,27 @@ void DetailedRouter::initSingleRouteTask(DRBox& dr_box, DRTask* dr_task)
   }
 
   route_state.set_curr_route_task(dr_task);
-  route_state.get_source_node_access_point_map().clear();
+  if ((dr_box.get_initial_routing() || dr_box.get_guide_demotion_layer_mask() != 0) && dr_task->get_ta_layer_mask() != 0) {
+    route_state.initTAGuide(dr_box.get_gcell_x_size(), dr_box.get_gcell_y_size());
+  }
+  route_state.get_open_queue().prepareNodeIds(graph.size());
   const std::vector<DRGroup>& dr_group_list = dr_task->get_dr_group_list();
   for (size_t group_idx = 0; group_idx < dr_group_list.size(); group_idx++) {
-    std::vector<DRNode*> node_list;
+    std::vector<uint32_t> node_list;
     for (auto& [coord, direction_set] : dr_group_list[group_idx].get_coord_direction_map()) {
       if (!RTUTIL.existTrackGrid(coord, box_track_axis)) {
         RTLOG.error(Loc::current(), "The coord can not find grid!");
       }
       PlanarCoord grid_coord = RTUTIL.getTrackGrid(coord, box_track_axis);
-      DRNode& dr_node = layer_node_map[coord.get_layer_idx()][grid_coord.get_x()][grid_coord.get_y()];
-      dr_node.setDirectionSet(direction_set);
-      node_list.push_back(&dr_node);
+      const uint32_t id = graph.nodeId(coord.get_layer_idx(), grid_coord.get_x(), grid_coord.get_y());
+      route_state.setDirtyDirection(graph, id, direction_set);
+      node_list.push_back(id);
       auto source_iter = source_access_point_map.find(coord);
-      if (source_iter != source_access_point_map.end()) {
-        route_state.get_source_node_access_point_map()[&dr_node] = source_iter->second;
+      if (source_iter != source_access_point_map.end() && (graph.edges()[id].flags & kDRFlagHasAPVia) == 0) {
+        const ViaMasterIdx required_via = getRequiredAPViaMasterIdx(dr_task->get_net_idx(), *source_iter->second);
+        if (required_via.isValid()) {
+          route_state.addAPViaConstraint(graph, id, required_via);
+        }
       }
     }
     if (group_idx == 0) {
@@ -1743,7 +2240,6 @@ void DetailedRouter::initSingleRouteTask(DRBox& dr_box, DRTask* dr_task)
     }
   }
   route_state.get_path_node_list().clear();
-  route_state.get_single_task_visited_node_list().clear();
   route_state.get_routing_segment_list().clear();
 }
 
@@ -1753,228 +2249,475 @@ bool DetailedRouter::isConnectedAllEnd(DRBox& dr_box)
   return route_state.get_end_node_list_list().empty();
 }
 
-bool DetailedRouter::routeSinglePath(DRBox& dr_box)
+namespace {
+
+constexpr int16_t kWideParentViaIdx = -2;
+
+struct DRSearchContext
 {
-  initPathHead(dr_box);
-  while (dr_box.get_route_state().get_path_head_node() != nullptr) {
-    if (reachEnd(dr_box)) {
+  DRSearchContext(DRBox& box, const DRBoxGraph& graph, const DRRouteState& state, int32_t route_net_idx)
+      : prefer_wire_unit(box.get_dr_iter_param()->get_prefer_wire_unit()),
+        non_prefer_wire_unit(box.get_dr_iter_param()->get_non_prefer_wire_unit()),
+        off_track_wire_unit(box.get_dr_iter_param()->get_off_track_wire_unit()),
+        min_wire_unit(std::min(prefer_wire_unit, non_prefer_wire_unit)),
+        via_unit(box.get_dr_iter_param()->get_via_unit()),
+        bend_unit(box.get_dr_iter_param()->get_bend_unit()),
+        fixed_rect_unit(box.get_dr_iter_param()->get_fixed_rect_unit()),
+        routed_rect_unit(box.get_dr_iter_param()->get_routed_rect_unit()),
+        self_wire_unit(box.get_dr_iter_param()->get_effective_self_wire_unit()),
+        violation_unit(0.25 * box.get_dr_iter_param()->get_violation_unit()),
+        net_idx(route_net_idx),
+        allow_pin_short_jog(box.get_dr_iter_param()->get_allow_pin_short_jog()),
+        strict_obstacles(box.get_repair_strict_obstacles()),
+        check_ta_guide((box.get_initial_routing() || box.get_guide_demotion_layer_mask() != 0) && state.hasTAGuide()),
+        ta_guide_fallback_to_task_mask(box.get_initial_routing()),
+        guide_demotion_layer_mask(box.get_initial_routing() ? ~uint64_t{0} : box.get_guide_demotion_layer_mask()),
+        guide_demotion_weight(box.get_initial_routing() ? 1.5 : box.get_guide_demotion_weight()),
+        ta_guide_ptr(state.getTAGuideData()),
+        ta_guide_size(state.getTAGuideSize()),
+        ta_guide_gcell_y_size(state.getTAGuideGCellYSize()),
+        ta_guide_task_mask(state.getTAGuideTaskMask()),
+        evacuation_penalty(box.get_evacuation_core_penalty()),
+        evacuation_layer_mask(box.get_evacuation_layer_mask()),
+        has_evac_core(evacuation_penalty > 0.0),
+        congested_lift_ptr(box.get_congested_lift_gcell_mask().data()),
+        congested_lift_size(box.get_congested_lift_gcell_mask().size()),
+        congested_lift_gcell_y_size(box.get_gcell_y_size()),
+        congested_lift_weight(box.get_congested_lift_weight()),
+        has_congested_lift(!box.get_initial_routing() && !has_evac_core && congested_lift_size > 0 && congested_lift_weight > 0.0),
+        via_layer_count(RTDM.getDatabase().get_layer_via_master_list().size())
+  {
+    if (has_evac_core) {
+      const PlanarRect& core = box.get_evacuation_core_rect();
+      x_in_evac.resize(graph.nx());
+      y_in_evac.resize(graph.ny());
+      for (int32_t x = 0; x < graph.nx(); ++x) {
+        x_in_evac[x] = core.get_ll_x() <= graph.xCoord(x) && graph.xCoord(x) <= core.get_ur_x();
+      }
+      for (int32_t y = 0; y < graph.ny(); ++y) {
+        y_in_evac[y] = core.get_ll_y() <= graph.yCoord(y) && graph.yCoord(y) <= core.get_ur_y();
+      }
+    }
+  }
+
+  bool inEvacuationCore(int32_t z, int32_t x, int32_t y) const
+  {
+    return z < 64 && (evacuation_layer_mask & (uint64_t{1} << z)) != 0 && x_in_evac[x] && y_in_evac[y];
+  }
+
+  uint64_t getTAGuideMask(int16_t local_gx, int16_t local_gy) const
+  {
+    if (local_gx < 0 || local_gy < 0 || local_gy >= ta_guide_gcell_y_size) {
+      return 0;
+    }
+    const size_t flat_idx = static_cast<size_t>(local_gx) * ta_guide_gcell_y_size + local_gy;
+    return flat_idx < ta_guide_size ? ta_guide_ptr[flat_idx] : 0;
+  }
+
+  uint64_t getCongestedLiftMask(int16_t local_gx, int16_t local_gy) const
+  {
+    if (local_gx < 0 || local_gy < 0 || local_gy >= congested_lift_gcell_y_size) {
+      return 0;
+    }
+    const size_t flat_idx = static_cast<size_t>(local_gx) * congested_lift_gcell_y_size + local_gy;
+    return flat_idx < congested_lift_size ? congested_lift_ptr[flat_idx] : 0;
+  }
+
+  template <bool strict_obstacles>
+  double nodeCost(const DRNodeEdgeState& edge, uint8_t o, bool in_evacuation_core) const
+  {
+    const int32_t fixed_net = edge.fixed_net[o];
+    const int32_t routed_net = edge.routed_net[o];
+    const double fixed_cost = (fixed_net == kDRNoNetIdx || fixed_net == net_idx) ? 0.0 : fixed_rect_unit;
+    const double routed_cost = (routed_net == kDRNoNetIdx || routed_net == net_idx) ? 0.0 : routed_rect_unit;
+    if (strict_obstacles && (fixed_cost > 0.0 || routed_cost > 0.0)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    double cost = 0.0;
+    cost += fixed_cost;
+    cost += routed_cost;
+    const int32_t count = edge.violation_cnt[o];
+    cost += count > 0 ? std::min(count, kDRMaxViolationAccum) * violation_unit : 0.0;
+    if (in_evacuation_core) {
+      cost += evacuation_penalty;
+    }
+    return cost;
+  }
+
+  double estimateCost(int32_t x, int32_t y, int32_t z, const DREndTarget* targets, size_t target_count) const
+  {
+    const auto target_cost = [&](const DREndTarget& target) {
+      const double wire = (std::abs(x - target.x) + std::abs(y - target.y)) * min_wire_unit;
+      const double via = via_unit * std::abs(z - target.z);
+      return (0.0 + wire) + via;
+    };
+    if (target_count == 1) {
+      return target_cost(targets[0]);
+    }
+    double estimate = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < target_count; ++i) {
+      estimate = std::min(estimate, target_cost(targets[i]));
+    }
+    return estimate;
+  }
+
+  const double prefer_wire_unit;
+  const double non_prefer_wire_unit;
+  const double off_track_wire_unit;
+  const double min_wire_unit;
+  const double via_unit;
+  const double bend_unit;
+  const double fixed_rect_unit;
+  const double routed_rect_unit;
+  const double self_wire_unit;
+  const double violation_unit;
+  const int32_t net_idx;
+  const bool allow_pin_short_jog;
+  const bool strict_obstacles;
+  const bool check_ta_guide;
+  const bool ta_guide_fallback_to_task_mask;
+  const uint64_t guide_demotion_layer_mask;
+  const double guide_demotion_weight;
+  const uint64_t* const ta_guide_ptr;
+  const size_t ta_guide_size;
+  const int32_t ta_guide_gcell_y_size;
+  const uint64_t ta_guide_task_mask;
+  const double evacuation_penalty;
+  const uint64_t evacuation_layer_mask;
+  const bool has_evac_core;
+  const uint64_t* const congested_lift_ptr;
+  const size_t congested_lift_size;
+  const int32_t congested_lift_gcell_y_size;
+  const double congested_lift_weight;
+  const bool has_congested_lift;
+  const size_t via_layer_count;
+  std::vector<uint8_t> x_in_evac;
+  std::vector<uint8_t> y_in_evac;
+};
+
+template <bool strict_obstacles>
+bool searchDRPath(DRRouteState& route_state, DRBoxGraph& graph, const DRSearchContext& ctx)
+{
+  const uint32_t cur_epoch = graph.nextEpoch();
+  const auto& targets = route_state.get_active_targets();
+  const DREndTarget* const target_data = targets.data();
+  const size_t target_count = targets.size();
+  const int32_t* const x_coords = graph.xCoords().data();
+  const int32_t* const y_coords = graph.yCoords().data();
+  const int32_t* const dx_step = graph.dxSteps().data();
+  const int32_t* const dy_step = graph.dySteps().data();
+  const auto estimate = [&](int32_t z, int32_t x, int32_t y) {
+    return ctx.estimateCost(x_coords[x], y_coords[y], z, target_data, target_count);
+  };
+
+  const DRNodeEdgeState* edges = graph.edges().data();
+  DRNodeSearchState* search = graph.search().data();
+  const auto& strides = graph.strides();
+  auto& open_queue = route_state.get_open_queue();
+  constexpr uint8_t open = static_cast<uint8_t>(DRNodeState::kOpen);
+  constexpr uint8_t close = static_cast<uint8_t>(DRNodeState::kClose);
+  const auto seed = [&](uint32_t id) {
+    DRNodeSearchState& state = search[id];
+    if (state.epoch == cur_epoch) {
+      // Update duplicate seeds in place to preserve heap ordering for equal costs.
+      const double h = state.estimated_cost;
+      open_queue.update({0.0 + h, h, id, edges[id].neighbor_num});
+      return;
+    }
+    int32_t z, x, y;
+    graph.decodeEdge(edges[id], id, z, x, y);
+    const double h = estimate(z, x, y);
+    state = {0.0, h, kInvalidDRNodeId, cur_epoch, 0, -1, open, 0};
+    open_queue.push({0.0 + h, h, id, edges[id].neighbor_num});
+    route_state.markVisitedDirection(graph, id);
+  };
+  for (const auto& start_group : route_state.get_start_node_list_list()) {
+    for (uint32_t id : start_group) {
+      seed(id);
+    }
+  }
+  for (uint32_t id : route_state.get_path_node_list()) {
+    seed(id);
+  }
+
+  while (!open_queue.empty()) {
+    const uint32_t u = open_queue.popNonEmpty().node_id;
+    DRNodeSearchState& su = search[u];
+    su.state_pdir = static_cast<uint8_t>((su.state_pdir & ~0x3U) | close);
+    const DRNodeEdgeState& eu = edges[u];
+    if (eu.end_group_idx >= 0) {
+      route_state.set_path_head_node_id(u);
+      route_state.set_end_node_list_idx(route_state.getActiveEndGroup(u, eu.end_group_idx));
       return true;
     }
-    expandSearching(dr_box);
-    resetPathHead(dr_box);
-  }
-  return false;
-}
 
-void DetailedRouter::initPathHead(DRBox& dr_box)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  std::vector<std::vector<DRNode*>>& start_node_list_list = route_state.get_start_node_list_list();
-  std::vector<DRNode*>& path_node_list = route_state.get_path_node_list();
+    int32_t zu, xu, yu;
+    graph.decodeEdge(eu, u, zu, xu, yu);
+    const DRLayerSearchParam& layer = graph.layerParam(zu);
+    const double u_g = su.known_cost;
+    const bool u_has_parent = su.parent_id != kInvalidDRNodeId;
+    const uint8_t u_pdir = (su.state_pdir >> 2) & 0x3U;
+    const int32_t u_np_len = su.non_prefer_len;
+    const uint8_t u_dmask = eu.direction_mask;
+    const bool u_evac = ctx.has_evac_core && ctx.inEvacuationCore(zu, xu, yu);
 
-  for (std::vector<DRNode*>& start_node_list : start_node_list_list) {
-    for (DRNode* start_node : start_node_list) {
-      start_node->set_estimated_cost(getEstimateCostToEnd(dr_box, start_node));
-      pushToOpenList(dr_box, start_node);
-    }
-  }
-  for (DRNode* path_node : path_node_list) {
-    path_node->set_estimated_cost(getEstimateCostToEnd(dr_box, path_node));
-    pushToOpenList(dr_box, path_node);
-  }
-  resetPathHead(dr_box);
-}
-
-bool DetailedRouter::reachEnd(DRBox& dr_box)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  std::vector<std::vector<DRNode*>>& end_node_list_list = route_state.get_end_node_list_list();
-  DRNode* path_head_node = route_state.get_path_head_node();
-
-  for (size_t end_node_list_idx = 0; end_node_list_idx < end_node_list_list.size(); end_node_list_idx++) {
-    for (DRNode* end_node : end_node_list_list[end_node_list_idx]) {
-      if (path_head_node == end_node) {
-        route_state.set_end_node_list_idx(static_cast<int32_t>(end_node_list_idx));
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-void DetailedRouter::expandSearching(DRBox& dr_box)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  OpenQueue<DRNode>& open_queue = route_state.get_open_queue();
-  DRNode* path_head_node = route_state.get_path_head_node();
-
-  for (Orientation orientation : DRNode::kOrientationList) {
-    DRNode* neighbor_node = path_head_node->getNeighborNode(orientation);
-    if (neighbor_node == nullptr) {
-      continue;
-    }
-    if (neighbor_node->isClose()) {
-      continue;
-    }
-    ViaMasterIdx parent_via_master_idx;
-    if (orientation == Orientation::kAbove || orientation == Orientation::kBelow) {
-      if (!isViaEdgeAllowedByAP(dr_box, path_head_node, neighbor_node, parent_via_master_idx)) {
+    uint8_t mask = eu.neighbor_mask;
+    while (mask != 0) {
+      const uint8_t o = static_cast<uint8_t>(std::countr_zero(mask));
+      mask &= static_cast<uint8_t>(mask - 1);
+      const uint32_t v = u + static_cast<uint32_t>(strides[o]);
+      DRNodeSearchState& sv = search[v];
+      const bool v_visited = sv.epoch == cur_epoch;
+      if (v_visited && (sv.state_pdir & 0x3U) == close) {
         continue;
       }
-    }
-    double known_cost = getKnownCost(dr_box, path_head_node, neighbor_node, orientation);
-    if (neighbor_node->isOpen() && known_cost < neighbor_node->get_known_cost()) {
-      neighbor_node->set_known_cost(known_cost);
-      neighbor_node->set_parent_node(path_head_node);
-      neighbor_node->set_parent_via_master_idx(parent_via_master_idx);
-      open_queue.push(neighbor_node);
-    } else if (neighbor_node->isNone()) {
-      neighbor_node->set_known_cost(known_cost);
-      neighbor_node->set_parent_node(path_head_node);
-      neighbor_node->set_parent_via_master_idx(parent_via_master_idx);
-      neighbor_node->set_estimated_cost(getEstimateCostToEnd(dr_box, neighbor_node));
-      pushToOpenList(dr_box, neighbor_node);
+      const DRNodeEdgeState& ev = edges[v];
+      const uint8_t opposite = o ^ 1U;
+
+      int32_t xv = xu;
+      int32_t yv = yu;
+      int32_t zv = zu;
+      double via_cost = 0.0;
+      int16_t parent_via_idx = -1;
+      if (o < 4) {
+        xv += DRBoxGraph::kDx[o];
+        yv += DRBoxGraph::kDy[o];
+      } else {
+        zv += DRBoxGraph::kDz[o];
+        via_cost = ctx.via_unit;
+        const int32_t below_layer_idx = std::min(zu, zv);
+        if (below_layer_idx < 0 || static_cast<size_t>(below_layer_idx) >= ctx.via_layer_count) {
+          RTLOG.error(Loc::current(), "The via edge has an invalid below layer! layer_idx: ", below_layer_idx);
+        }
+        if (((eu.flags | ev.flags) & kDRFlagHasAPVia) != 0) {
+          int32_t via_idx = -1;
+          bool allowed = true;
+          for (uint32_t id : {u, v}) {
+            if ((edges[id].flags & kDRFlagHasAPVia) == 0) {
+              continue;
+            }
+            const ViaMasterIdx& required = *route_state.findAPViaConstraint(id);
+            if (required.get_below_layer_idx() != below_layer_idx) {
+              allowed = false;
+              break;
+            }
+            if (via_idx >= 0 && via_idx != required.get_via_idx()) {
+              RTLOG.error(Loc::current(), "The via edge has conflicting access point via master constraints! net_idx: ", ctx.net_idx,
+                          ", below_layer_idx: ", below_layer_idx);
+            }
+            via_idx = required.get_via_idx();
+          }
+          if (!allowed) {
+            continue;
+          }
+          parent_via_idx = via_idx <= std::numeric_limits<int16_t>::max() ? static_cast<int16_t>(via_idx) : kWideParentViaIdx;
+        }
+      }
+
+      // Preserve floating-point addition order to keep route costs reproducible.
+      const bool v_evac = ctx.has_evac_core && ctx.inEvacuationCore(zv, xv, yv);
+      double known_cost = 0.0;
+      known_cost += u_g;
+      known_cost += ctx.nodeCost<strict_obstacles>(eu, o, u_evac);
+      known_cost += ctx.nodeCost<strict_obstacles>(ev, opposite, v_evac);
+      if (strict_obstacles && !std::isfinite(known_cost)) {
+        continue;
+      }
+
+      double wire_cost = 0.0;
+      double bend_cost = 0.0;
+      int32_t next_np_len = 0;
+      uint8_t next_pdir = 0;
+      int32_t self_wire_len = u_np_len;
+      if (o < 4) {
+        const bool is_h = o < 2;
+        const int32_t step_len = is_h ? dx_step[xu - (o == 1)] : dy_step[yu - (o == 2)];
+        const double wire_length = step_len;
+        const bool is_prefer = is_h ? layer.prefer_horizontal : layer.prefer_vertical;
+        if (is_prefer) {
+          wire_cost = wire_length * ctx.prefer_wire_unit;
+        } else {
+          const int32_t prev_for_wire = layer.track_pitch > 0 ? std::min(u_np_len, layer.max_tracked_non_prefer_len) : 0;
+          wire_cost = drNonPreferWireCost(prev_for_wire, step_len, layer.track_pitch, ctx.non_prefer_wire_unit, layer.is_pin_access_layer,
+                                         ctx.allow_pin_short_jog);
+          next_np_len = static_cast<int32_t>(std::min<int64_t>(layer.non_prefer_clamp, static_cast<int64_t>(u_np_len) + step_len));
+          self_wire_len = ev.end_group_idx >= 0 ? next_np_len : 0;
+        }
+        if (!(is_h ? graph.yOnTrack(zu, yu) : graph.xOnTrack(zu, xu))) {
+          wire_cost += wire_length * ctx.off_track_wire_unit;
+        }
+        bool demoted = false;
+        if (is_prefer && ctx.check_ta_guide && layer.higher_same_dir_mask != 0 && zu < 64
+            && (ctx.guide_demotion_layer_mask & (uint64_t{1} << zu)) != 0) {
+          const uint64_t gcell_mask
+              = ctx.getTAGuideMask(graph.xLocalGCell(xu), graph.yLocalGCell(yu)) | ctx.getTAGuideMask(graph.xLocalGCell(xv), graph.yLocalGCell(yv));
+          const uint64_t higher_mask = layer.higher_same_dir_mask;
+          demoted = gcell_mask != 0
+                        ? ((gcell_mask & (uint64_t{1} << zu)) == 0 && (gcell_mask & higher_mask) != 0)
+                        : (ctx.ta_guide_fallback_to_task_mask && (ctx.ta_guide_task_mask & higher_mask) != 0);
+          if (demoted) {
+            wire_cost += wire_length * (ctx.guide_demotion_weight * ctx.prefer_wire_unit);
+          }
+        }
+        if (is_prefer && ctx.has_congested_lift && !demoted && zu < 64) {
+          const uint64_t gcell_mask = ctx.getCongestedLiftMask(graph.xLocalGCell(xu), graph.yLocalGCell(yu))
+                                      | ctx.getCongestedLiftMask(graph.xLocalGCell(xv), graph.yLocalGCell(yv));
+          if ((gcell_mask & (uint64_t{1} << zu)) != 0) {
+            wire_cost += wire_length * (ctx.congested_lift_weight * ctx.prefer_wire_unit);
+          }
+        }
+
+        next_pdir = static_cast<uint8_t>(is_h ? Direction::kHorizontal : Direction::kVertical);
+        const uint8_t direction_bit = static_cast<uint8_t>(1U << next_pdir);
+        if (u_has_parent ? (u_pdir != 0 && u_pdir != next_pdir) : (u_dmask != 0 && (u_dmask & direction_bit) == 0)) {
+          bend_cost += ctx.bend_unit;
+        }
+        if (ev.direction_mask != 0 && (ev.direction_mask & direction_bit) == 0) {
+          bend_cost += ctx.bend_unit;
+        }
+      }
+      double self_cost = 0.0;
+      if (0 < self_wire_len && self_wire_len < layer.target_self_wire_len) {
+        self_cost += ctx.self_wire_unit;
+      }
+
+      known_cost += wire_cost;
+      known_cost += via_cost;
+      known_cost += bend_cost;
+      known_cost += self_cost;
+      if (strict_obstacles && !std::isfinite(known_cost)) {
+        continue;
+      }
+
+      if (!v_visited || known_cost < sv.known_cost) {
+        const double h = v_visited ? sv.estimated_cost : estimate(zv, xv, yv);
+        sv = {known_cost, h, u, cur_epoch, next_np_len, parent_via_idx, static_cast<uint8_t>((next_pdir << 2) | open), 0};
+        const DRHeapItem item{known_cost + h, h, v, ev.neighbor_num};
+        if (v_visited) {
+          open_queue.update(item);
+          continue;
+        }
+        open_queue.push(item);
+        if (ev.direction_mask != 0) [[unlikely]] {
+          route_state.markVisitedDirection(graph, v);
+        }
+      }
     }
   }
+  return false;
 }
 
-bool DetailedRouter::isViaEdgeAllowedByAP(DRBox& dr_box, DRNode* first_node, DRNode* second_node, ViaMasterIdx& via_master_idx)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  via_master_idx = ViaMasterIdx();
-  int32_t net_idx = route_state.get_curr_route_task()->get_net_idx();
-  int32_t below_layer_idx = std::min(first_node->get_layer_idx(), second_node->get_layer_idx());
-  if (first_node->get_layer_idx() == second_node->get_layer_idx()) {
-    RTLOG.error(Loc::current(), "The edge is not a via edge!");
-  }
-  if (below_layer_idx < 0 || below_layer_idx >= static_cast<int32_t>(RTDM.getDatabase().get_layer_via_master_list().size())) {
-    RTLOG.error(Loc::current(), "The via edge has an invalid below layer! layer_idx: ", below_layer_idx);
-  }
-
-  for (DRNode* dr_node : {first_node, second_node}) {
-    auto source_iter = route_state.get_source_node_access_point_map().find(dr_node);
-    if (source_iter == route_state.get_source_node_access_point_map().end()) {
-      continue;
-    }
-    ViaMasterIdx required_via_master_idx = getRequiredAPViaMasterIdx(net_idx, *source_iter->second);
-    if (!required_via_master_idx.isValid()) {
-      continue;
-    }
-    if (required_via_master_idx.get_below_layer_idx() != below_layer_idx) {
-      return false;
-    }
-    if (via_master_idx.isValid() && via_master_idx != required_via_master_idx) {
-      RTLOG.error(Loc::current(), "The via edge has conflicting access point via master constraints! net_idx: ", net_idx,
-                  ", below_layer_idx: ", below_layer_idx);
-    }
-    via_master_idx = required_via_master_idx;
-  }
-  return true;
 }
 
-void DetailedRouter::resetPathHead(DRBox& dr_box)
+bool DetailedRouter::routeSinglePath(DRBox& dr_box)
 {
   DRRouteState& route_state = dr_box.get_route_state();
-  route_state.set_path_head_node(popFromOpenList(dr_box));
+  DRBoxGraph& graph = dr_box.get_box_graph();
+  const DRSearchContext ctx(dr_box, graph, route_state, route_state.get_curr_route_task()->get_net_idx());
+  route_state.syncActiveEnds(graph);
+  if (ctx.strict_obstacles) {
+    return searchDRPath<true>(route_state, graph, ctx);
+  }
+  return searchDRPath<false>(route_state, graph, ctx);
 }
 
 void DetailedRouter::updatePathResult(DRBox& dr_box)
 {
   DRRouteState& route_state = dr_box.get_route_state();
-  for (Segment<LayerCoord>& routing_segment : getRoutingSegmentListByNode(route_state.get_path_head_node())) {
+  for (Segment<LayerCoord>& routing_segment : getRoutingSegmentListByNode(dr_box, route_state.get_path_head_node_id())) {
     route_state.get_routing_segment_list().push_back(routing_segment);
   }
 }
 
-std::vector<Segment<LayerCoord>> DetailedRouter::getRoutingSegmentListByNode(DRNode* node)
+std::vector<Segment<LayerCoord>> DetailedRouter::getRoutingSegmentListByNode(DRBox& dr_box, uint32_t node_id)
 {
+  const DRBoxGraph& graph = dr_box.get_box_graph();
+  const DRRouteState& route_state = dr_box.get_route_state();
+  const auto& search = graph.search();
   std::vector<Segment<LayerCoord>> routing_segment_list;
-
-  DRNode* curr_node = node;
-  DRNode* pre_node = curr_node->get_parent_node();
-
-  if (pre_node == nullptr) {
-    // 起点和终点重合
-    return routing_segment_list;
-  }
-  DRNode* planar_first_node = nullptr;
-  DRNode* planar_second_node = nullptr;
+  uint32_t curr_id = node_id;
+  LayerCoord curr_coord = graph.getCoord(curr_id);
+  LayerCoord planar_first_coord;
+  LayerCoord planar_second_coord;
   Orientation planar_orientation = Orientation::kNone;
-  while (pre_node != nullptr) {
-    Orientation curr_orientation = RTUTIL.getOrientation(*curr_node, *pre_node);
-    if (curr_node->get_layer_idx() != pre_node->get_layer_idx()) {
-      if (planar_first_node != nullptr) {
-        routing_segment_list.emplace_back(*planar_first_node, *planar_second_node);
-        planar_first_node = nullptr;
-        planar_second_node = nullptr;
+
+  for (uint32_t parent_id = search[curr_id].parent_id; parent_id != kInvalidDRNodeId; parent_id = search[curr_id].parent_id) {
+    const LayerCoord parent_coord = graph.getCoord(parent_id);
+    const Orientation curr_orientation = RTUTIL.getOrientation(curr_coord, parent_coord);
+    if (curr_coord.get_layer_idx() != parent_coord.get_layer_idx()) {
+      if (planar_orientation != Orientation::kNone) {
+        routing_segment_list.emplace_back(planar_first_coord, planar_second_coord);
         planar_orientation = Orientation::kNone;
       }
-      routing_segment_list.emplace_back(*curr_node, *pre_node, curr_node->get_parent_via_master_idx());
-    } else if (planar_first_node != nullptr && curr_orientation == planar_orientation) {
-      planar_second_node = pre_node;
-    } else {
-      if (planar_first_node != nullptr) {
-        routing_segment_list.emplace_back(*planar_first_node, *planar_second_node);
+      const int16_t via_idx = search[curr_id].parent_via_idx;
+      ViaMasterIdx via_master_idx;
+      if (via_idx >= 0) {
+        via_master_idx = ViaMasterIdx(std::min(curr_coord.get_layer_idx(), parent_coord.get_layer_idx()), via_idx);
+      } else if (via_idx == kWideParentViaIdx) {
+        const ViaMasterIdx* required = route_state.findAPViaConstraint(curr_id);
+        via_master_idx = required != nullptr ? *required : *route_state.findAPViaConstraint(parent_id);
       }
-      planar_first_node = curr_node;
-      planar_second_node = pre_node;
+      routing_segment_list.emplace_back(curr_coord, parent_coord, via_master_idx);
+    } else if (curr_orientation == planar_orientation) {
+      planar_second_coord = parent_coord;
+    } else {
+      if (planar_orientation != Orientation::kNone) {
+        routing_segment_list.emplace_back(planar_first_coord, planar_second_coord);
+      }
+      planar_first_coord = curr_coord;
+      planar_second_coord = parent_coord;
       planar_orientation = curr_orientation;
     }
-    curr_node = pre_node;
-    pre_node = pre_node->get_parent_node();
+    curr_id = parent_id;
+    curr_coord = parent_coord;
   }
-  if (planar_first_node != nullptr) {
-    routing_segment_list.emplace_back(*planar_first_node, *planar_second_node);
+  if (planar_orientation != Orientation::kNone) {
+    routing_segment_list.emplace_back(planar_first_coord, planar_second_coord);
   }
-
   return routing_segment_list;
 }
 
 void DetailedRouter::updateDirectionSet(DRBox& dr_box)
 {
   DRRouteState& route_state = dr_box.get_route_state();
-  DRNode* path_head_node = route_state.get_path_head_node();
-
-  DRNode* curr_node = path_head_node;
-  DRNode* pre_node = curr_node->get_parent_node();
-  while (pre_node != nullptr) {
-    curr_node->addDirection(RTUTIL.getDirection(*curr_node, *pre_node));
-    pre_node->addDirection(RTUTIL.getDirection(*pre_node, *curr_node));
-    curr_node = pre_node;
-    pre_node = curr_node->get_parent_node();
+  DRBoxGraph& graph = dr_box.get_box_graph();
+  const auto& search = graph.search();
+  uint32_t curr_id = route_state.get_path_head_node_id();
+  PlanarCoord curr_coord = graph.getPlanarCoord(curr_id);
+  for (uint32_t parent_id = search[curr_id].parent_id; parent_id != kInvalidDRNodeId; parent_id = search[curr_id].parent_id) {
+    const PlanarCoord parent_coord = graph.getPlanarCoord(parent_id);
+    route_state.markDirtyDirection(graph, curr_id, DRNode::getDirectionMask(RTUTIL.getDirection(curr_coord, parent_coord)));
+    route_state.markDirtyDirection(graph, parent_id, DRNode::getDirectionMask(RTUTIL.getDirection(parent_coord, curr_coord)));
+    curr_id = parent_id;
+    curr_coord = parent_coord;
   }
 }
 
 void DetailedRouter::resetStartAndEnd(DRBox& dr_box)
 {
   DRRouteState& route_state = dr_box.get_route_state();
-  std::vector<std::vector<DRNode*>>& start_node_list_list = route_state.get_start_node_list_list();
-  std::vector<std::vector<DRNode*>>& end_node_list_list = route_state.get_end_node_list_list();
-  std::vector<DRNode*>& path_node_list = route_state.get_path_node_list();
-  DRNode* path_head_node = route_state.get_path_head_node();
-  int32_t end_node_list_idx = route_state.get_end_node_list_idx();
+  const auto& search = dr_box.get_box_graph().search();
+  auto& start_node_list_list = route_state.get_start_node_list_list();
+  auto& end_node_list_list = route_state.get_end_node_list_list();
+  auto& path_node_list = route_state.get_path_node_list();
+  const uint32_t path_head_id = route_state.get_path_head_node_id();
+  const int32_t end_group_idx = route_state.get_end_node_list_idx();
 
-  // 对于抵达的终点pin,只保留到达的node
-  end_node_list_list[end_node_list_idx].clear();
-  end_node_list_list[end_node_list_idx].push_back(path_head_node);
-
-  DRNode* path_node = path_head_node->get_parent_node();
-  if (path_node == nullptr) {
-    // 起点和终点重合
-    path_node = path_head_node;
+  end_node_list_list[end_group_idx].assign(1, path_head_id);
+  uint32_t path_node_id = search[path_head_id].parent_id;
+  if (path_node_id == kInvalidDRNodeId) {
+    path_node_id = path_head_id;
   } else {
-    // 起点和终点不重合
-    while (path_node->get_parent_node() != nullptr) {
-      path_node_list.push_back(path_node);
-      path_node = path_node->get_parent_node();
+    while (search[path_node_id].parent_id != kInvalidDRNodeId) {
+      path_node_list.push_back(path_node_id);
+      path_node_id = search[path_node_id].parent_id;
     }
   }
   if (start_node_list_list.size() == 1) {
-    start_node_list_list.front().clear();
-    start_node_list_list.front().push_back(path_node);
+    start_node_list_list.front().assign(1, path_node_id);
   }
-  start_node_list_list.push_back(end_node_list_list[end_node_list_idx]);
-  end_node_list_list.erase(end_node_list_list.begin() + end_node_list_idx);
+  start_node_list_list.push_back(end_node_list_list[end_group_idx]);
+  end_node_list_list.erase(end_node_list_list.begin() + end_group_idx);
 }
 
 void DetailedRouter::updateTaskResult(DRBox& dr_box)
@@ -2017,12 +2760,13 @@ std::vector<Segment<LayerCoord>> DetailedRouter::getRoutingSegmentList(DRBox& dr
       key_coord_pin_map[coord].insert(static_cast<int32_t>(i));
     }
   }
-  MTree<LayerCoord> coord_tree = RTUTIL.getTreeByFullFlow(candidate_root_coord_list, route_state.get_routing_segment_list(), key_coord_pin_map);
+  const auto merged = RTUTIL.getMergedSegmentListByFullFlow(candidate_root_coord_list, route_state.get_routing_segment_list(), key_coord_pin_map);
 
   std::vector<Segment<LayerCoord>> routing_segment_list;
-  for (Segment<TNode<LayerCoord>*>& coord_segment : RTUTIL.getSegListByTree(coord_tree)) {
-    LayerCoord first = coord_segment.get_first()->value();
-    LayerCoord second = coord_segment.get_second()->value();
+  routing_segment_list.reserve(merged.size());
+  for (const auto& segment : merged) {
+    const auto& first = segment.get_first();
+    const auto& second = segment.get_second();
     if (first.get_planar_coord() != second.get_planar_coord() || first.get_layer_idx() == second.get_layer_idx()) {
       routing_segment_list.emplace_back(first, second);
       continue;
@@ -2048,199 +2792,6 @@ std::vector<Segment<LayerCoord>> DetailedRouter::getRoutingSegmentList(DRBox& dr
 
 // manager open list
 
-void DetailedRouter::pushToOpenList(DRBox& dr_box, DRNode* curr_node)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  OpenQueue<DRNode>& open_queue = route_state.get_open_queue();
-  std::vector<DRNode*>& single_task_visited_node_list = route_state.get_single_task_visited_node_list();
-  std::vector<DRNode*>& single_path_visited_node_list = route_state.get_single_path_visited_node_list();
-
-  open_queue.push(curr_node);
-  curr_node->set_state(DRNodeState::kOpen);
-  single_task_visited_node_list.push_back(curr_node);
-  single_path_visited_node_list.push_back(curr_node);
-}
-
-DRNode* DetailedRouter::popFromOpenList(DRBox& dr_box)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  DRNode* node = route_state.get_open_queue().pop();
-  if (node != nullptr) {
-    node->set_state(DRNodeState::kClose);
-  }
-  return node;
-}
-
-// calculate known
-
-double DetailedRouter::getKnownCost(DRBox& dr_box, DRNode* start_node, DRNode* end_node, Orientation orientation)
-{
-  double cost = 0;
-  cost += start_node->get_known_cost();
-  cost += getNodeCost(dr_box, start_node, orientation);
-  cost += getNodeCost(dr_box, end_node, RTUTIL.getOppositeOrientation(orientation));
-  cost += getKnownWireCost(dr_box, start_node, end_node);
-  cost += getKnownViaCost(dr_box, start_node, end_node);
-  cost += getKnownBendCost(dr_box, start_node, end_node);
-  cost += getKnownSelfCost(dr_box, start_node, end_node);
-  return cost;
-}
-
-double DetailedRouter::getNodeCost(DRBox& dr_box, DRNode* curr_node, Orientation orientation)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  double fixed_rect_unit = dr_box.get_dr_iter_param()->get_fixed_rect_unit();
-  double routed_rect_unit = dr_box.get_dr_iter_param()->get_routed_rect_unit();
-  double violation_unit = dr_box.get_dr_iter_param()->get_violation_unit();
-
-  int32_t net_idx = route_state.get_curr_route_task()->get_net_idx();
-
-  double cost = 0;
-  cost += curr_node->getFixedRectCost(net_idx, orientation, fixed_rect_unit);
-  cost += curr_node->getRoutedRectCost(net_idx, orientation, routed_rect_unit);
-  cost += curr_node->getViolationCost(orientation, violation_unit);
-  return cost;
-}
-
-double DetailedRouter::getKnownWireCost(DRBox& dr_box, DRNode* start_node, DRNode* end_node)
-{
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-  double prefer_wire_unit = dr_box.get_dr_iter_param()->get_prefer_wire_unit();
-  double non_prefer_wire_unit = dr_box.get_dr_iter_param()->get_non_prefer_wire_unit();
-  double off_track_wire_unit = dr_box.get_dr_iter_param()->get_off_track_wire_unit();
-
-  double wire_cost = 0;
-  if (start_node->get_layer_idx() == end_node->get_layer_idx()) {
-    double wire_length = RTUTIL.getManhattanDistance(start_node->get_planar_coord(), end_node->get_planar_coord());
-
-    RoutingLayer& routing_layer = routing_layer_list[start_node->get_layer_idx()];
-    Direction direction = RTUTIL.getDirection(*start_node, *end_node);
-    if (routing_layer.get_prefer_direction() == direction) {
-      wire_cost = wire_length * prefer_wire_unit;
-    } else {
-      wire_cost = wire_length * non_prefer_wire_unit;
-    }
-    if (!start_node->isOnTrack(direction)) {
-      wire_cost += wire_length * off_track_wire_unit;
-    }
-  }
-  return wire_cost;
-}
-
-double DetailedRouter::getKnownViaCost(DRBox& dr_box, DRNode* start_node, DRNode* end_node)
-{
-  double via_unit = dr_box.get_dr_iter_param()->get_via_unit();
-  double via_cost = (via_unit * std::abs(start_node->get_layer_idx() - end_node->get_layer_idx()));
-  return via_cost;
-}
-
-double DetailedRouter::getKnownBendCost(DRBox& dr_box, DRNode* start_node, DRNode* end_node)
-{
-  double bend_unit = dr_box.get_dr_iter_param()->get_bend_unit();
-
-  double bend_cost = 0;
-  if (start_node->get_layer_idx() != end_node->get_layer_idx()) {
-    return bend_cost;
-  }
-  Direction curr_direction = RTUTIL.getDirection(*start_node, *end_node);
-  DRNode* pre_node = start_node->get_parent_node();
-  if (pre_node != nullptr) {
-    if (pre_node->get_layer_idx() == start_node->get_layer_idx() && RTUTIL.getDirection(*pre_node, *start_node) != curr_direction) {
-      bend_cost += bend_unit;
-    }
-  } else if (start_node->hasDirection() && !start_node->hasDirection(curr_direction)) {
-    bend_cost += bend_unit;
-  }
-  if (end_node->hasDirection() && !end_node->hasDirection(curr_direction)) {
-    bend_cost += bend_unit;
-  }
-  return bend_cost;
-}
-
-double DetailedRouter::getKnownSelfCost(DRBox& dr_box, DRNode* start_node, DRNode* end_node)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-  double routed_rect_unit = dr_box.get_dr_iter_param()->get_routed_rect_unit();
-
-  bool nonprefer_and_segment_end = false;
-  if (start_node->get_layer_idx() == end_node->get_layer_idx()) {
-    RoutingLayer& routing_layer = routing_layer_list[start_node->get_layer_idx()];
-    if (routing_layer.get_prefer_direction() != RTUTIL.getDirection(*start_node, *end_node)) {
-      for (std::vector<DRNode*>& end_node_list : route_state.get_end_node_list_list()) {
-        if (RTUTIL.exist(end_node_list, end_node)) {
-          nonprefer_and_segment_end = true;
-          break;
-        }
-      }
-      if (!nonprefer_and_segment_end) {
-        return 0;
-      }
-    }
-  }
-  RoutingLayer& routing_layer = routing_layer_list[start_node->get_layer_idx()];
-  int32_t wire_width = routing_layer.get_min_width();
-  int32_t target_wire_length = std::max(routing_layer.getPRLSpacing(wire_width), routing_layer.get_notch_spacing()) + wire_width;
-
-  int32_t non_prefer_wire_length = 0;
-  {
-    DRNode* curr_node = start_node;
-    DRNode* pre_node = curr_node->get_parent_node();
-    while (pre_node != nullptr) {
-      if (pre_node->get_layer_idx() != curr_node->get_layer_idx()) {
-        break;
-      }
-      if (routing_layer.get_prefer_direction() == RTUTIL.getDirection(*pre_node, *curr_node)) {
-        break;
-      }
-      non_prefer_wire_length += RTUTIL.getManhattanDistance(pre_node->get_planar_coord(), curr_node->get_planar_coord());
-      curr_node = pre_node;
-      pre_node = curr_node->get_parent_node();
-    }
-    if (nonprefer_and_segment_end) {
-      non_prefer_wire_length += RTUTIL.getManhattanDistance(start_node->get_planar_coord(), end_node->get_planar_coord());
-    }
-  }
-  double self_cost = 0;
-  if (0 < non_prefer_wire_length && non_prefer_wire_length < target_wire_length) {
-    self_cost += routed_rect_unit;
-  }
-  return self_cost;
-}
-
-// calculate estimate
-
-double DetailedRouter::getEstimateCostToEnd(DRBox& dr_box, DRNode* curr_node)
-{
-  DRRouteState& route_state = dr_box.get_route_state();
-  std::vector<std::vector<DRNode*>>& end_node_list_list = route_state.get_end_node_list_list();
-
-  double estimate_cost = DBL_MAX;
-  for (std::vector<DRNode*>& end_node_list : end_node_list_list) {
-    for (DRNode* end_node : end_node_list) {
-      if (end_node->isClose()) {
-        continue;
-      }
-      estimate_cost = std::min(estimate_cost, getEstimateCost(dr_box, curr_node, end_node));
-    }
-  }
-  return estimate_cost;
-}
-
-double DetailedRouter::getEstimateCost(DRBox& dr_box, DRNode* start_node, DRNode* end_node)
-{
-  DRIterParam& dr_iter_param = *dr_box.get_dr_iter_param();
-  double wire_cost = 0;
-  wire_cost += RTUTIL.getManhattanDistance(start_node->get_planar_coord(), end_node->get_planar_coord());
-  wire_cost *= std::min(dr_iter_param.get_prefer_wire_unit(), dr_iter_param.get_non_prefer_wire_unit());
-  double via_cost = dr_iter_param.get_via_unit() * std::abs(start_node->get_layer_idx() - end_node->get_layer_idx());
-
-  double estimate_cost = 0;
-  estimate_cost += wire_cost;
-  estimate_cost += via_cost;
-  return estimate_cost;
-}
-
 void DetailedRouter::patchDRTask(DRBox& dr_box, DRTask* dr_task)
 {
   initSinglePatchTask(dr_box, dr_task);
@@ -2260,36 +2811,157 @@ void DetailedRouter::patchDRTask(DRBox& dr_box)
 
 void DetailedRouter::initSinglePatchTask(DRBox& dr_box, DRTask* dr_task)
 {
-  // single task only checks relevant shapes
+  const int32_t detection_distance = RTDM.getDatabase().get_detection_distance();
+  const int32_t curr_net_idx = dr_task->get_net_idx();
+  dr_box.markDRCCacheNetDirty(curr_net_idx);
+  const auto& routing_layers = RTDM.getDatabase().get_routing_layer_list();
   std::vector<LayerRect> check_region_list;
-  int32_t detection_distance = RTDM.getDatabase().get_detection_distance();
-  int32_t curr_net_idx = dr_task->get_net_idx();
-  for (Segment<LayerCoord>& segment : dr_box.get_curr_result().get_net_own_result_map()[curr_net_idx]) {
-    for (NetShape& net_shape : RTDM.getNetDetailedShapeList(curr_net_idx, segment)) {
-      if (net_shape.get_is_routing()) {
-        check_region_list.emplace_back(RTUTIL.getEnlargedRect(net_shape.get_rect(), detection_distance), net_shape.get_layer_idx());
+  std::vector<std::vector<PlanarRect>> layer_result_rects(routing_layers.size());
+  const auto add_check_region = [&](const PlanarRect& rect, int32_t layer_idx) {
+    check_region_list.emplace_back(RTUTIL.getEnlargedRect(rect, detection_distance), layer_idx);
+  };
+  for (auto& segment : dr_box.get_curr_result().get_net_own_result_map()[curr_net_idx]) {
+    for (const NetShape& shape : RTDM.getNetDetailedShapeList(curr_net_idx, segment)) {
+      if (shape.get_is_routing()) {
+        add_check_region(shape.get_rect(), shape.get_layer_idx());
+        layer_result_rects[shape.get_layer_idx()].push_back(shape.get_rect());
       }
     }
   }
   auto env_patch_iter = dr_box.get_net_env_patch_map().find(curr_net_idx);
   if (env_patch_iter != dr_box.get_net_env_patch_map().end()) {
-    for (EXTLayerRect* patch : env_patch_iter->second) {
-      check_region_list.emplace_back(RTUTIL.getEnlargedRect(patch->get_real_rect(), detection_distance), patch->get_layer_idx());
+    for (const EXTLayerRect* patch : env_patch_iter->second) {
+      add_check_region(patch->get_real_rect(), patch->get_layer_idx());
+      layer_result_rects[patch->get_layer_idx()].push_back(patch->get_real_rect());
     }
   }
-  for (EXTLayerRect& patch : dr_box.get_curr_result().get_net_own_patch_map()[curr_net_idx]) {
-    check_region_list.emplace_back(RTUTIL.getEnlargedRect(patch.get_real_rect(), detection_distance), patch.get_layer_idx());
+  for (const EXTLayerRect& patch : dr_box.get_curr_result().get_net_own_patch_map()[curr_net_idx]) {
+    // Use local patches to locate check regions and omit them from the initial DRC input.
+    add_check_region(patch.get_real_rect(), patch.get_layer_idx());
   }
-  initSinglePatchTask(dr_box, dr_task, check_region_list);
+
+  auto env_result_iter = dr_box.get_net_env_result_map().find(curr_net_idx);
+  const bool has_env_segments = env_result_iter != dr_box.get_net_env_result_map().end() && !env_result_iter->second.empty();
+  if (check_region_list.empty() && has_env_segments) {
+    // An empty check region list means an unscoped RTDE check.
+    initSinglePatchTask(dr_box, dr_task, check_region_list);
+    return;
+  }
+  std::set<int32_t> layers_needing_check;
+  if (!check_region_list.empty()) {
+    const int32_t cluster_pitch = RTI.getDRCClusterPitch();
+    const int32_t cluster_size = ids::kRuleClusterPitchCount * cluster_pitch;
+    const int32_t expand_size = ids::kRuleClusterHaloPitchCount * cluster_pitch;
+    PlanarRect bounds(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN);
+    std::vector<std::vector<PlanarRect>> layer_search_rects(routing_layers.size());
+    for (const LayerRect& region : check_region_list) {
+      const PlanarRect expanded = RTUTIL.getEnlargedRect(region, expand_size);
+      bounds.set_ll(std::min(bounds.get_ll_x(), expanded.get_ll_x()), std::min(bounds.get_ll_y(), expanded.get_ll_y()));
+      bounds.set_ur(std::max(bounds.get_ur_x(), expanded.get_ur_x()), std::max(bounds.get_ur_y(), expanded.get_ur_y()));
+      const int32_t layer = region.get_layer_idx();
+      for (int32_t idx = std::max(0, layer - 1); idx <= std::min(static_cast<int32_t>(routing_layers.size()) - 1, layer + 1); ++idx) {
+        layer_search_rects[idx].push_back(expanded);
+      }
+    }
+    if (has_env_segments) {
+      for (Segment<LayerCoord>* segment : env_result_iter->second) {
+        const auto shapes = RTDM.getNetDetailedShapeList(curr_net_idx, *segment);
+        if (!std::ranges::any_of(shapes, [&](const NetShape& shape) {
+              return overlapCheckRegion(shape.get_layer_idx(), shape.get_rect(), check_region_list);
+            })) {
+          continue;
+        }
+        for (const NetShape& shape : shapes) {
+          const int32_t layer = shape.get_layer_idx();
+          if (shape.get_is_routing() && std::ranges::any_of(layer_search_rects[layer], [&](const PlanarRect& region) {
+                return RTUTIL.isClosedOverlap(region, shape.get_rect());
+              })) {
+            layer_result_rects[layer].push_back(shape.get_rect());
+          }
+        }
+      }
+    }
+
+    std::vector<std::vector<PlanarRect>> layer_pin_rects(routing_layers.size());
+    const DRFixedGeometry& fixed = dr_box.get_fixed_geometry();
+    if (const auto* indices = fixed.getNetShapeIdxList(curr_net_idx)) {
+      const auto& shapes = fixed.get_shape_list();
+      for (size_t idx : *indices) {
+        const auto& shape = shapes[idx];
+        if (!shape.is_routing) {
+          continue;
+        }
+        const int32_t layer = shape.rect->get_layer_idx();
+        if (layer_result_rects[layer].empty() || routing_layers[layer].get_min_area() <= 0) {
+          continue;
+        }
+        const PlanarRect& rect = shape.rect->get_real_rect();
+        if (overlapCheckRegion(layer, rect, check_region_list)
+            && std::ranges::any_of(layer_search_rects[layer], [&](const PlanarRect& region) { return RTUTIL.isClosedOverlap(region, rect); })) {
+          layer_pin_rects[layer].push_back(rect);
+        }
+      }
+    }
+
+    // A witness must be present in every cluster that sees the small rectangle.
+    const auto to_area_rect = [&](const PlanarRect& rect, bool is_env) {
+      const PlanarRect clipped = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(rect, expand_size), bounds);
+      return PatchGeometry::AreaRect{rect,
+                                     PlanarRect((clipped.get_ll_x() - bounds.get_ll_x()) / cluster_size,
+                                                (clipped.get_ll_y() - bounds.get_ll_y()) / cluster_size,
+                                                (clipped.get_ur_x() - bounds.get_ll_x()) / cluster_size,
+                                                (clipped.get_ur_y() - bounds.get_ll_y()) / cluster_size),
+                                     is_env};
+    };
+    for (size_t layer = 0; layer < routing_layers.size(); ++layer) {
+      const int64_t min_area = routing_layers[layer].get_min_area();
+      if (min_area <= 0 || layer_result_rects[layer].empty()) {
+        continue;
+      }
+      std::vector<PatchGeometry::AreaRect> rects;
+      rects.reserve(layer_result_rects[layer].size() + layer_pin_rects[layer].size());
+      for (const PlanarRect& rect : layer_result_rects[layer]) {
+        rects.push_back(to_area_rect(rect, false));
+      }
+      for (const PlanarRect& rect : layer_pin_rects[layer]) {
+        rects.push_back(to_area_rect(rect, true));
+      }
+      if (!PatchGeometry::hasMinimumAreaWitnesses(rects, min_area)
+          && !PatchGeometry::hasMinimumAreaInClusters(rects, min_area)) {
+        layers_needing_check.insert(static_cast<int32_t>(layer));
+      }
+    }
+  }
+
+  if (layers_needing_check.empty()) {
+    DRPatchState& patch_state = dr_box.get_patch_state();
+    patch_state.resetTask();
+    patch_state.set_curr_patch_task(dr_task);
+    return;
+  }
+  const auto* state = dr_box.get_refinement();
+  const bool scoped_repair = state && state->watch.kind == DRMiddlePassKind::kRepair;
+  // Keep check regions intact so cluster boundaries and neighboring shapes stay fixed.
+  initSinglePatchTask(dr_box, dr_task, check_region_list, scoped_repair, &layers_needing_check);
 }
 
-void DetailedRouter::initSinglePatchTask(DRBox& dr_box, DRTask* dr_task, const std::vector<LayerRect>& check_region_list)
+void DetailedRouter::initSinglePatchTask(DRBox& dr_box, DRTask* dr_task, const std::vector<LayerRect>& check_region_list, bool scoped_repair,
+                                        const std::set<int32_t>* layers_needing_check)
 {
   DRPatchState& patch_state = dr_box.get_patch_state();
+  patch_state.resetTask();
   patch_state.set_curr_patch_task(dr_task);
-  patch_state.get_routing_patch_list().clear();
-  patch_state.set_patch_violation_list(getPatchViolationList(dr_box, {ViolationType::kMinimumArea}, check_region_list));
-  patch_state.get_tried_fix_violation_set().clear();
+  if (scoped_repair) {
+    patch_state.set_patch_violation_list(getMiddleRepairAreaViolations(dr_box, dr_task->get_net_idx(), check_region_list, layers_needing_check));
+  } else {
+    DETask de_task = buildPatchDETask(dr_box, {ViolationType::kMinimumArea}, check_region_list, /*current_net_only=*/true, /*keep_cluster_context=*/true);
+    ids::VerificationOptions options;
+    options.minimum_area_net = dr_task->get_net_idx();
+    options.minimum_area_layers = layers_needing_check;
+    options.max_threads = 1;
+    de_task.set_verification_options(&options);
+    patch_state.set_patch_violation_list(RTDE.getViolationList(de_task));
+  }
 }
 
 std::vector<Violation> DetailedRouter::getPatchViolationList(DRBox& dr_box, const std::set<ViolationType>& check_type_set,
@@ -2299,7 +2971,8 @@ std::vector<Violation> DetailedRouter::getPatchViolationList(DRBox& dr_box, cons
   return RTDE.getViolationList(de_task);
 }
 
-DETask DetailedRouter::buildPatchDETask(DRBox& dr_box, const std::set<ViolationType>& check_type_set, const std::vector<LayerRect>& check_region_list)
+DETask DetailedRouter::buildPatchDETask(DRBox& dr_box, const std::set<ViolationType>& check_type_set, const std::vector<LayerRect>& check_region_list,
+                                        bool current_net_only, bool keep_cluster_context)
 {
   DRPatchState& patch_state = dr_box.get_patch_state();
   std::string top_name = RTUTIL.getString("dr_box_", dr_box.get_dr_box_id().get_x(), "_", dr_box.get_dr_box_id().get_y());
@@ -2309,8 +2982,13 @@ DETask DetailedRouter::buildPatchDETask(DRBox& dr_box, const std::set<ViolationT
   auto& net_result_map = de_task.get_net_result_map();
   auto& net_patch_map = de_task.get_net_patch_map();
   int32_t curr_net_idx = patch_state.get_curr_patch_task()->get_net_idx();
+  ensureEnvShapeIndex(dr_box);
+  ensureRoutedShapeIndex(dr_box);
   for (DRShapeIndex* shape_index : {&dr_box.get_env_shape_index(), &dr_box.get_routed_shape_index()}) {
     for (const DRShapeIndex::Shape* shape : shape_index->query(check_region_list)) {
+      if (current_net_only && !keep_cluster_context && shape->net_idx != curr_net_idx) {
+        continue;
+      }
       if (shape->segment != nullptr) {
         net_result_map[shape->net_idx].push_back(shape->segment);
       } else if (shape_index == &dr_box.get_env_shape_index() || shape->net_idx != curr_net_idx) {
@@ -2325,9 +3003,13 @@ DETask DetailedRouter::buildPatchDETask(DRBox& dr_box, const std::set<ViolationT
     }
   }
   std::set<int32_t>& need_checked_net_set = de_task.get_need_checked_net_set();
-  for (int32_t task_idx : dr_box.get_task_order_list()) {
-    DRTask* dr_task = &dr_box.get_dr_task_list()[task_idx];
-    need_checked_net_set.insert(dr_task->get_net_idx());
+  if (current_net_only) {
+    need_checked_net_set.insert(curr_net_idx);
+  } else {
+    for (int32_t task_idx : dr_box.get_task_order_list()) {
+      DRTask* dr_task = &dr_box.get_dr_task_list()[task_idx];
+      need_checked_net_set.insert(dr_task->get_net_idx());
+    }
   }
   de_task.set_proc_type(DEProcType::kGet);
   de_task.set_net_type(DENetType::kPatchHybrid);
@@ -2377,10 +3059,14 @@ GTLPolyInt DetailedRouter::getViolationOverlapPoly(DRBox& dr_box, Violation& vio
   GTLPolySetInt gtl_poly_set;
   {
     const DRFixedGeometry& fixed_geometry = dr_box.get_fixed_geometry();
-    for (size_t shape_idx : fixed_geometry.query({violation_shape.getRealLayerRect()})) {
-      const DRFixedShape& shape = fixed_geometry.get_shape_list()[shape_idx];
-      if (shape.is_routing && shape.net_idx == curr_net_idx && RTUTIL.isClosedOverlap(violation_real_rect, shape.rect->get_real_rect())) {
-        gtl_poly_set += RTUTIL.convertToGTLRectInt(shape.rect->get_real_rect());
+    if (const auto* shape_indices = fixed_geometry.getNetShapeIdxList(curr_net_idx)) {
+      const auto& shapes = fixed_geometry.get_shape_list();
+      for (size_t shape_idx : *shape_indices) {
+        const DRFixedShape& shape = shapes[shape_idx];
+        if (shape.is_routing && shape.rect->get_layer_idx() == violation_layer_idx
+            && RTUTIL.isClosedOverlap(violation_real_rect, shape.rect->get_real_rect())) {
+          gtl_poly_set += RTUTIL.convertToGTLRectInt(shape.rect->get_real_rect());
+        }
       }
     }
     auto env_result_iter = dr_box.get_net_env_result_map().find(curr_net_idx);
@@ -2451,12 +3137,29 @@ std::optional<int32_t> DetailedRouter::selectPatch(DRBox& dr_box, const GTLPolyI
   if (routing_layer.get_min_area() <= static_cast<int64_t>(gtl::area(patch_poly))) {
     return {};
   }
+  const int32_t curr_net_idx = dr_box.get_patch_state().get_curr_patch_task()->get_net_idx();
+  ids::RVClusterCache patch_cluster_cache;
+  ids::VerificationOptions options;
+  options.max_threads = 1;
+  options.env_cache_key = nextDRCEnvironmentKey();
+  options.cluster_cache = &patch_cluster_cache;
   std::optional<DETask> de_task;
+  std::vector<ids::Shape> env_ids_shapes;
+  std::vector<ids::Shape> result_ids_shapes;
+  size_t candidate_slot = 0;
+  const auto check = [&] {
+    return RTDE.getViolationList(env_ids_shapes, result_ids_shapes, de_task->get_need_checked_net_set(), de_task->get_check_type_set(),
+                                de_task->get_check_region_list(), de_task->get_proc_type(), de_task->get_net_type(), &options,
+                                de_task->get_skip_single_net_violation());
+  };
   std::vector<Violation> origin_patch_violation_list;
-  std::optional<int32_t> best_candidate_idx;
+  std::optional<int32_t> best_improving_idx;
   size_t best_violation_num = std::numeric_limits<size_t>::max();
   Direction layer_direction = routing_layer.get_prefer_direction();
   for (bool is_compact : {false, true}) {
+    if (is_compact && best_improving_idx.has_value()) {
+      break;
+    }
     size_t patch_begin_idx = 0;
     if (is_compact) {
       patch_begin_idx = candidate_patch_list.size();
@@ -2471,30 +3174,54 @@ std::optional<int32_t> DetailedRouter::selectPatch(DRBox& dr_box, const GTLPolyI
       int32_t detection_distance = RTDM.getDatabase().get_detection_distance();
       LayerRect check_region(RTUTIL.getEnlargedRect(violation_rect.get_rect(), detection_distance), layer_idx);
       de_task = buildPatchDETask(dr_box, {}, {check_region});
-      origin_patch_violation_list = RTDE.getViolationList(*de_task);
+      de_task->get_need_checked_net_set() = {curr_net_idx};
+      env_ids_shapes.reserve(de_task->get_env_shape_list().size());
+      for (const auto& [rect, is_routing] : de_task->get_env_shape_list()) {
+        env_ids_shapes.push_back(RTI.getIDSShape(-1, rect->getRealLayerRect(), is_routing));
+      }
+      for (const auto& [net_idx, pins] : de_task->get_net_pin_shape_map()) {
+        for (const auto& [rect, is_routing] : pins) {
+          env_ids_shapes.push_back(RTI.getIDSShape(net_idx, rect->getRealLayerRect(), is_routing));
+        }
+      }
+      for (const auto& [net_idx, segments] : de_task->get_net_result_map()) {
+        for (auto* segment : segments) {
+          RTI.appendIDSShapes(net_idx, *segment, result_ids_shapes);
+        }
+      }
+      candidate_slot = result_ids_shapes.size();
+      for (const auto& [net_idx, patches] : de_task->get_net_patch_map()) {
+        for (auto* patch : patches) {
+          result_ids_shapes.push_back(RTI.getIDSShape(net_idx, patch->getRealLayerRect(), true));
+        }
+        if (net_idx <= curr_net_idx) {
+          candidate_slot = result_ids_shapes.size();
+        }
+      }
+      origin_patch_violation_list = check();
+      result_ids_shapes.insert(result_ids_shapes.begin() + candidate_slot, ids::Shape{});
     }
-    int32_t curr_net_idx = dr_box.get_patch_state().get_curr_patch_task()->get_net_idx();
-    std::vector<EXTLayerRect*>& check_patch_list = de_task->get_net_patch_map()[curr_net_idx];
     for (size_t patch_idx = patch_begin_idx; patch_idx < candidate_patch_list.size(); patch_idx++) {
       EXTLayerRect& patch = candidate_patch_list[patch_idx].get_patch();
       bool check_patch = overlapCheckRegion(patch.get_layer_idx(), patch.get_real_rect(), de_task->get_check_region_list());
+      std::vector<Violation> checked_candidate;
       if (check_patch) {
-        check_patch_list.push_back(&patch);
+        result_ids_shapes[candidate_slot] = RTI.getIDSShape(curr_net_idx, patch.getRealLayerRect(), true);
+        checked_candidate = check();
       }
-      std::vector<Violation> curr_patch_violation_list = RTDE.getViolationList(*de_task);
-      if (check_patch) {
-        check_patch_list.pop_back();
+      const auto& curr_patch_violation_list = check_patch ? checked_candidate : origin_patch_violation_list;
+      if (!isPatchImprovement(dr_box, origin_patch_violation_list, curr_patch_violation_list)) {
+        continue;
       }
-      // Always retain the best legal candidate.  A patch is still useful when
-      // it cannot reduce the local violation count; in that case choose the
-      // candidate with the fewest violations and then the lowest geometric
-      // cost using the normal patch ordering.
       size_t curr_violation_num = curr_patch_violation_list.size();
-      if (!best_candidate_idx || curr_violation_num < best_violation_num
+      if (!best_improving_idx || curr_violation_num < best_violation_num
           || (curr_violation_num == best_violation_num
-              && CmpDRPatch()(candidate_patch_list[patch_idx], candidate_patch_list[*best_candidate_idx], layer_direction))) {
-        best_candidate_idx = static_cast<int32_t>(patch_idx);
+              && CmpDRPatch()(candidate_patch_list[patch_idx], candidate_patch_list[*best_improving_idx], layer_direction))) {
+        best_improving_idx = static_cast<int32_t>(patch_idx);
         best_violation_num = curr_violation_num;
+      }
+      if (curr_violation_num == 0) {
+        return best_improving_idx;
       }
     }
   }
@@ -2502,7 +3229,7 @@ std::optional<int32_t> DetailedRouter::selectPatch(DRBox& dr_box, const GTLPolyI
     RTLOG.error(Loc::current(), "No ordinary or compact patch candidate for net ", dr_box.get_patch_state().get_curr_patch_task()->get_net_idx(), " on layer ",
                 layer_idx, "!");
   }
-  return best_candidate_idx;
+  return best_improving_idx;
 }
 
 std::vector<DRPatch> DetailedRouter::getCandidatePatchList(DRBox& dr_box, const GTLPolyInt& patch_poly)
@@ -2681,8 +3408,9 @@ void DetailedRouter::updatePatchCost(DRBox& dr_box, DRPatch& dr_patch, const std
   int32_t curr_net_idx = dr_box.get_patch_state().get_curr_patch_task()->get_net_idx();
   EXTLayerRect& patch = dr_patch.get_patch();
   PlanarRect& patch_rect = patch.get_real_rect();
-  Direction layer_direction = RTDM.getDatabase().get_routing_layer_list()[patch.get_layer_idx()].get_prefer_direction();
-  patch.set_grid_rect(RTUTIL.getClosedGCellGridRect(patch_rect, RTDM.getDatabase().get_gcell_axis()));
+  auto& database = RTDM.getDatabase();
+  Direction layer_direction = database.get_routing_layer_list()[patch.get_layer_idx()].get_prefer_direction();
+  patch.set_grid_rect(RTUTIL.getClosedGCellGridRect(patch_rect, database.get_gcell_axis()));
   dr_patch.set_fixed_rect_cost(getFixedRectCost(dr_box, curr_net_idx, patch));
   dr_patch.set_routed_rect_cost(getRoutedRectCost(dr_box, curr_net_idx, patch));
   dr_patch.set_direction(patch_rect.getRectDirection(layer_direction));
@@ -2700,12 +3428,14 @@ void DetailedRouter::updatePatchCost(DRBox& dr_box, DRPatch& dr_patch, const std
 double DetailedRouter::getFixedRectCost(DRBox& dr_box, int32_t net_idx, EXTLayerRect& patch)
 {
   double fixed_rect_unit = dr_box.get_dr_iter_param()->get_fixed_rect_unit();
+  ensureEnvShapeIndex(dr_box);
   return dr_box.get_env_shape_index().getOverlapCost(net_idx, patch.get_layer_idx(), patch.get_real_rect(), fixed_rect_unit);
 }
 
 double DetailedRouter::getRoutedRectCost(DRBox& dr_box, int32_t net_idx, EXTLayerRect& patch)
 {
   double routed_rect_unit = dr_box.get_dr_iter_param()->get_routed_rect_unit();
+  ensureRoutedShapeIndex(dr_box);
   return dr_box.get_routed_shape_index().getOverlapCost(net_idx, patch.get_layer_idx(), patch.get_real_rect(), routed_rect_unit);
 }
 
@@ -2754,30 +3484,33 @@ bool DetailedRouter::isPatchImprovement(DRBox& dr_box, const std::vector<Violati
     int32_t origin_num = 0;
     int32_t curr_num = 0;
   };
+  constexpr size_t type_count = static_cast<size_t>(ViolationType::kSameLayerCutSpacing) + 1;
   ViolationCount min_area_count;
-  std::map<ViolationType, ViolationCount> env_type_count_map;
-  std::map<ViolationType, ViolationCount> inter_net_type_count_map;
+  std::array<ViolationCount, type_count> env_type_counts{};
+  std::array<ViolationCount, type_count> inter_net_type_counts{};
   for (const Violation& origin_violation : origin_patch_violation_list) {
+    const size_t type = static_cast<size_t>(origin_violation.get_violation_type());
     if (isBoxMinAreaViolation(dr_box, origin_violation)) {
       min_area_count.origin_num++;
     } else {
-      env_type_count_map[origin_violation.get_violation_type()].origin_num++;
+      env_type_counts[type].origin_num++;
     }
     if (origin_violation.get_violation_net_set().size() > 1) {
-      inter_net_type_count_map[origin_violation.get_violation_type()].origin_num++;
+      inter_net_type_counts[type].origin_num++;
     }
   }
   for (const Violation& curr_violation : curr_patch_violation_list) {
+    const size_t type = static_cast<size_t>(curr_violation.get_violation_type());
     if (isBoxMinAreaViolation(dr_box, curr_violation)) {
       min_area_count.curr_num++;
     } else {
-      env_type_count_map[curr_violation.get_violation_type()].curr_num++;
+      env_type_counts[type].curr_num++;
     }
     if (curr_violation.get_violation_net_set().size() > 1) {
-      inter_net_type_count_map[curr_violation.get_violation_type()].curr_num++;
+      inter_net_type_counts[type].curr_num++;
     }
   }
-  for (const auto& [violation_type, count] : env_type_count_map) {
+  for (const ViolationCount& count : env_type_counts) {
     if (count.curr_num > count.origin_num) {
       return false;
     }
@@ -2785,7 +3518,7 @@ bool DetailedRouter::isPatchImprovement(DRBox& dr_box, const std::vector<Violati
   if ((min_area_count.origin_num > 0 || min_area_count.curr_num > 0) && min_area_count.curr_num >= min_area_count.origin_num) {
     return false;
   }
-  for (const auto& [violation_type, count] : inter_net_type_count_map) {
+  for (const ViolationCount& count : inter_net_type_counts) {
     if (count.curr_num > count.origin_num) {
       return false;
     }
@@ -2803,7 +3536,17 @@ void DetailedRouter::updateTaskPatch(DRBox& dr_box)
 {
   DRPatchState& patch_state = dr_box.get_patch_state();
   int32_t curr_net_idx = patch_state.get_curr_patch_task()->get_net_idx();
-  dr_box.get_routed_shape_index().removeNet(curr_net_idx);
+  dr_box.markDRCCacheNetDirty(curr_net_idx);
+  if (patch_state.get_routing_patch_list().empty()) {
+    // Ensure both result entries exist because final patch boxes can bypass resetDRNetResult.
+    dr_box.get_curr_result().get_net_own_result_map().try_emplace(curr_net_idx);
+    dr_box.get_curr_result().get_net_own_patch_map().try_emplace(curr_net_idx);
+    return;
+  }
+  if (dr_box.get_routed_shape_index().isBuilt()) {
+    dr_box.get_routed_shape_index().removeNet(curr_net_idx);
+  }
+  dr_box.get_curr_result().get_net_own_result_map().try_emplace(curr_net_idx);
   std::vector<EXTLayerRect>& routing_patch_list = dr_box.get_curr_result().get_net_own_patch_map()[curr_net_idx];
   routing_patch_list.insert(routing_patch_list.end(), patch_state.get_routing_patch_list().begin(), patch_state.get_routing_patch_list().end());
   // 新结果添加到graph
@@ -2813,25 +3556,46 @@ void DetailedRouter::updateTaskPatch(DRBox& dr_box)
   updateNetShapeIndex(dr_box, curr_net_idx);
 }
 
-void DetailedRouter::updateRouteViolationList(DRBox& dr_box)
+void DetailedRouter::updateRouteViolationList(DRBox& dr_box, std::vector<Violation> violation_list,
+                                              const std::set<ViolationHistoryKey>& persistent_keys)
 {
-  dr_box.get_curr_result().get_route_violation_list() = getBoxRouteViolationList(dr_box);
+  dr_box.get_curr_result().get_route_violation_list() = std::move(violation_list);
+  const bool multi_net_eligible = !dr_box.get_initial_routing() && !dr_box.get_dr_iter_param()->get_reroute_clean_box();
   // 新结果添加到graph
   for (Violation& violation : dr_box.get_curr_result().get_route_violation_list()) {
-    addRouteViolationToGraph(dr_box, violation);
+    bool allow_multi_net = false;
+    if (multi_net_eligible && violation.get_is_routing()) {
+      allow_multi_net = persistent_keys.contains(getViolationHistoryKey(violation));
+    }
+    addRouteViolationToGraph(dr_box, violation, allow_multi_net);
   }
+}
+
+namespace {
+
+std::vector<Violation> filterBoxRouteViolations(const PlanarRect& box_rect, std::vector<Violation> violation_list)
+{
+  if (violation_list.empty()) {
+    return violation_list;
+  }
+  const int32_t pitch = RTDM.getOnlyPitch();
+  std::erase_if(violation_list, [&](const Violation& violation) {
+    const PlanarRect violation_rect = RTUTIL.getEnlargedRect(violation.get_violation_shape().get_real_rect(), pitch);
+    return !RTUTIL.isOpenOverlap(box_rect, violation_rect);
+  });
+  return violation_list;
+}
+
 }
 
 std::vector<Violation> DetailedRouter::getBoxRouteViolationList(DRBox& dr_box)
 {
-  std::vector<Violation> violation_list;
-  for (Violation& violation : getRouteViolationList(dr_box)) {
-    PlanarRect violation_rect = RTUTIL.getEnlargedRect(violation.get_violation_shape().get_real_rect(), RTDM.getOnlyPitch());
-    if (RTUTIL.isOpenOverlap(dr_box.get_box_rect().get_real_rect(), violation_rect)) {
-      violation_list.push_back(std::move(violation));
-    }
-  }
-  return violation_list;
+  return getIncrementalBoxRouteViolationList(dr_box);
+}
+
+std::vector<Violation> DetailedRouter::getIncrementalBoxRouteViolationList(DRBox& dr_box)
+{
+  return filterBoxRouteViolations(dr_box.get_box_rect().get_real_rect(), getRouteViolationList(dr_box));
 }
 
 void DetailedRouter::buildFixedDETask(DETask& de_task,
@@ -2856,10 +3620,15 @@ void DetailedRouter::buildFixedDETask(DETask& de_task,
 
 void DetailedRouter::buildFixedDETask(DETask& de_task, const DRFixedGeometry& fixed_geometry)
 {
+  buildFixedDETask(de_task, fixed_geometry, fixed_geometry.query(de_task.get_check_region_list()));
+}
+
+void DetailedRouter::buildFixedDETask(DETask& de_task, const DRFixedGeometry& fixed_geometry, const std::vector<size_t>& shape_idx_list)
+{
   auto& env_shape_list = de_task.get_env_shape_list();
   auto& net_pin_shape_map = de_task.get_net_pin_shape_map();
   const auto& shape_list = fixed_geometry.get_shape_list();
-  for (size_t shape_idx : fixed_geometry.query(de_task.get_check_region_list())) {
+  for (size_t shape_idx : shape_idx_list) {
     const DRFixedShape& shape = shape_list[shape_idx];
     if (shape.net_idx == -1) {
       env_shape_list.emplace_back(shape.rect, shape.is_routing);
@@ -2869,97 +3638,271 @@ void DetailedRouter::buildFixedDETask(DETask& de_task, const DRFixedGeometry& fi
   }
 }
 
-std::vector<Violation> DetailedRouter::getRouteViolationList(DRBox& dr_box)
+void DetailedRouter::initDRCCache(DRBox& dr_box)
 {
-  std::string top_name = RTUTIL.getString("dr_box_", dr_box.get_dr_box_id().get_x(), "_", dr_box.get_dr_box_id().get_y());
-  DETask de_task;
-  buildFixedDETask(de_task, dr_box.get_fixed_geometry());
-  auto& net_result_map = de_task.get_net_result_map();
-  for (auto& [net_idx, segment_list] : dr_box.get_net_env_result_map()) {
-    for (Segment<LayerCoord>* segment : segment_list) {
-      net_result_map[net_idx].push_back(segment);
+  auto& cache = dr_box.get_drc_cache();
+  const auto& fixed_shapes = dr_box.get_fixed_geometry().get_shape_list();
+  cache.env_cache_key = nextDRCEnvironmentKey();
+  cache.env_ids_shapes.clear();
+  cache.env_ids_shapes.reserve(fixed_shapes.size());
+  DRBoxDRCCache::ShapesByNet pin_shapes;
+  for (const DRFixedShape& fixed_shape : fixed_shapes) {
+    auto& shapes = fixed_shape.net_idx == -1 ? cache.env_ids_shapes : pin_shapes[fixed_shape.net_idx];
+    shapes.push_back(RTI.getIDSShape(fixed_shape.net_idx, fixed_shape.rect->getRealLayerRect(), fixed_shape.is_routing));
+  }
+  for (const auto& [_, shapes] : pin_shapes) {
+    cache.env_ids_shapes.insert(cache.env_ids_shapes.end(), shapes.begin(), shapes.end());
+  }
+  for (const auto& [net_idx, segments] : dr_box.get_net_env_result_map()) {
+    auto& shapes = cache.env_result_ids_by_net[net_idx];
+    for (Segment<LayerCoord>* segment : segments) {
+      RTI.appendIDSShapes(net_idx, *segment, shapes);
     }
   }
-  for (auto& [net_idx, segment_list] : dr_box.get_curr_result().get_net_own_result_map()) {
-    for (Segment<LayerCoord>& segment : segment_list) {
-      net_result_map[net_idx].emplace_back(&segment);
+  for (const auto& [net_idx, patches] : dr_box.get_net_env_patch_map()) {
+    auto& shapes = cache.env_patch_ids_by_net[net_idx];
+    shapes.reserve(patches.size());
+    for (EXTLayerRect* patch : patches) {
+      shapes.push_back(RTI.getIDSShape(net_idx, patch->getRealLayerRect(), true));
     }
   }
-  auto& net_patch_map = de_task.get_net_patch_map();
-  for (auto& [net_idx, patch_list] : dr_box.get_net_env_patch_map()) {
-    for (EXTLayerRect* patch : patch_list) {
-      net_patch_map[net_idx].push_back(patch);
-    }
-  }
-  for (auto& [net_idx, patch_list] : dr_box.get_curr_result().get_net_own_patch_map()) {
-    for (EXTLayerRect& patch : patch_list) {
-      net_patch_map[net_idx].emplace_back(&patch);
-    }
-  }
-  std::set<int32_t>& need_checked_net_set = de_task.get_need_checked_net_set();
+  cache.flattenEnvironmentResults();
+
   if (dr_box.get_dr_iter_param()->get_reroute_clean_box()) {
-    for (const auto& [net_idx, _] : dr_box.get_net_env_result_map()) {
-      need_checked_net_set.insert(net_idx);
+    for (const auto& [net_idx, _] : cache.env_result_ids_by_net) {
+      cache.checked_net_set.insert(net_idx);
     }
-    for (const auto& [net_idx, _] : dr_box.get_net_env_patch_map()) {
-      need_checked_net_set.insert(net_idx);
+    for (const auto& [net_idx, _] : cache.env_patch_ids_by_net) {
+      cache.checked_net_set.insert(net_idx);
     }
-    for (const auto& [net_idx, _] : dr_box.get_curr_result().get_net_own_result_map()) {
-      need_checked_net_set.insert(net_idx);
-    }
-    for (const auto& [net_idx, _] : dr_box.get_curr_result().get_net_own_patch_map()) {
-      need_checked_net_set.insert(net_idx);
-    }
-    for (const DRFixedShape& fixed_shape : dr_box.get_fixed_geometry().get_shape_list()) {
-      if (fixed_shape.net_idx >= 0) {
-        need_checked_net_set.insert(fixed_shape.net_idx);
+    for (const auto& [net_idx, _] : pin_shapes) {
+      if (net_idx >= 0) {
+        cache.checked_net_set.insert(net_idx);
       }
     }
   } else {
     for (int32_t task_idx : dr_box.get_task_order_list()) {
-      DRTask* dr_task = &dr_box.get_dr_task_list()[task_idx];
-      need_checked_net_set.insert(dr_task->get_net_idx());
+      cache.checked_net_set.insert(dr_box.get_dr_task_list()[task_idx].get_net_idx());
+    }
+  }
+  cache.initialized = true;
+}
+
+void DetailedRouter::refreshDRCCacheOwn(DRBox& dr_box)
+{
+  auto& cache = dr_box.get_drc_cache();
+  auto& result = dr_box.get_curr_result();
+  auto& own_results = result.get_net_own_result_map();
+  auto& own_patches = result.get_net_own_patch_map();
+  const auto update_shapes = [](auto& source, auto& table, const auto& dirty_nets, bool all_dirty, DRBoxDRCCache::BoundsByNet* bounds,
+                                const auto& append_shape) {
+    const auto refresh_net = [&](int32_t net_idx, auto& geometry) {
+      auto& shapes = table[net_idx];
+      shapes.clear();
+      for (auto& item : geometry) {
+        append_shape(net_idx, item, shapes);
+      }
+      if (bounds) {
+        (*bounds)[net_idx] = DRBoxDRCCache::getBounds(shapes);
+      }
+    };
+    if (all_dirty) {
+      table.clear();
+      if (bounds) {
+        bounds->clear();
+      }
+      for (auto& [net_idx, geometry] : source) {
+        refresh_net(net_idx, geometry);
+      }
+    } else {
+      for (int32_t net_idx : dirty_nets) {
+        if (auto it = source.find(net_idx); it != source.end()) {
+          refresh_net(net_idx, it->second);
+        } else {
+          table.erase(net_idx);
+          if (bounds) {
+            bounds->erase(net_idx);
+          }
+        }
+      }
+    }
+  };
+  update_shapes(own_results, cache.own_result_ids_by_net, cache.dirty_own_nets, cache.own_all_dirty,
+                cache.result_bounds ? &cache.result_bounds->own_segments : nullptr,
+                [](int32_t net_idx, Segment<LayerCoord>& segment, std::vector<ids::Shape>& shapes) {
+                  RTI.appendIDSShapes(net_idx, segment, shapes);
+                });
+  update_shapes(own_patches, cache.own_patch_ids_by_net, cache.dirty_own_nets, cache.own_all_dirty,
+                cache.result_bounds ? &cache.result_bounds->own_patches : nullptr,
+                [](int32_t net_idx, EXTLayerRect& patch, std::vector<ids::Shape>& shapes) {
+                  shapes.push_back(RTI.getIDSShape(net_idx, patch.getRealLayerRect(), true));
+                });
+  cache.dirty_own_nets.clear();
+  cache.own_all_dirty = false;
+}
+
+std::vector<Violation> DetailedRouter::getRouteViolationList(DRBox& dr_box)
+{
+  ids::VerificationOptions options;
+  options.cluster_cache = &dr_box.get_drc_cluster_cache();
+  options.max_threads = dr_box.getInnerThreadBudget();
+  auto& cache = dr_box.get_drc_cache();
+  if (!cache.initialized) {
+    initDRCCache(dr_box);
+  }
+  options.env_cache_key = cache.env_cache_key;
+  refreshDRCCacheOwn(dr_box);
+  const auto& shapes = cache.buildResultShapeList();
+  if (!dr_box.get_dr_iter_param()->get_reroute_clean_box()) {
+    return RTDE.getViolationList(cache.env_ids_shapes, shapes, cache.checked_net_set, {}, {}, DEProcType::kGet, DENetType::kRouteHybrid, &options);
+  }
+  // Clean rerouting can add or remove own map keys, including empty entries.
+  auto checked_nets = cache.checked_net_set;
+  for (const auto& [net_idx, _] : cache.own_result_ids_by_net) {
+    checked_nets.insert(net_idx);
+  }
+  for (const auto& [net_idx, _] : cache.own_patch_ids_by_net) {
+    checked_nets.insert(net_idx);
+  }
+  return RTDE.getViolationList(cache.env_ids_shapes, shapes, checked_nets, {}, {}, DEProcType::kGet, DENetType::kRouteHybrid, &options);
+}
+
+std::vector<Violation> DetailedRouter::getCachedSubsetRouteViolationList(DRBox& dr_box, const std::set<int32_t>& subset_nets,
+                                                                        const std::vector<LayerRect>& check_region_list,
+                                                                        const ids::VerificationOptions* options)
+{
+  auto& cache = dr_box.get_drc_cache();
+  if (!cache.initialized) {
+    initDRCCache(dr_box);
+  }
+  refreshDRCCacheOwn(dr_box);
+  ids::VerificationOptions scoped_options = options ? *options : ids::VerificationOptions{};
+  scoped_options.cluster_cache = nullptr;
+  if (check_region_list.empty()) {
+    return RTDE.getViolationList(cache.env_ids_shapes, cache.buildResultShapeList(), subset_nets, {}, {}, DEProcType::kGet, DENetType::kRouteHybrid,
+                                &scoped_options);
+  }
+  if (!cache.result_bounds) {
+    cache.initResultBounds();
+  }
+
+  const int32_t expand_size = ids::kRuleClusterHaloPitchCount * RTI.getDRCClusterPitch();
+  const auto& adjacent_layers = RTDM.getDatabase().get_routing_to_adjacent_cut_map();
+  const auto overlaps = [](const PlanarRect& a, const PlanarRect& b) { return RTUTIL.isClosedOverlap(a, b); };
+  ids::RuleRegionFilter<PlanarRect> filter(check_region_list.size());
+  for (const LayerRect& region : check_region_list) {
+    const int32_t layer = region.get_layer_idx();
+    filter.add(RTUTIL.getEnlargedRect(region, expand_size), layer, adjacent_layers.at(layer));
+  }
+  filter.buildIndex();
+  const auto rule_match = [&](const ids::Shape& shape, const PlanarRect& rect) {
+    return filter.matches(rect, shape.is_routing, shape.layer_idx, overlaps);
+  };
+
+  std::vector<ids::Shape> filtered_env;
+  for (const ids::Shape& shape : cache.env_ids_shapes) {
+    if (rule_match(shape, PlanarRect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y))) {
+      filtered_env.push_back(shape);
     }
   }
 
-  de_task.set_proc_type(DEProcType::kGet);
-  de_task.set_net_type(DENetType::kRouteHybrid);
-  de_task.set_top_name(top_name);
-  return RTDE.getViolationList(de_task);
+  // Macro spacing uses its own regions and runs separately from the rule clusters.
+  struct MacroRegion
+  {
+    PlanarRect rect;
+    int32_t layer;
+    bool is_routing;
+  };
+  std::vector<MacroRegion> macro_regions;
+  PlanarRect result_bounds = filter.bounds();
+  for (const auto& macro : RTDM.getDatabase().get_macro_obs_list()) {
+    for (const auto& layer : macro.obs_layer_list) {
+      const PlanarRect rect = RTUTIL.getEnlargedRect(layer.bounding_box, layer.min_spacing);
+      if (std::ranges::any_of(check_region_list, [&](const LayerRect& region) { return overlaps(rect, region); })) {
+        macro_regions.push_back({rect, layer.layer_idx, layer.is_routing});
+        ids::extendRegionBounds(result_bounds, rect);
+      }
+    }
+  }
+  std::vector<ids::Shape> filtered_result;
+  cache.visitResultShapeLists([&](const auto& shapes, const PlanarRect* bounds) {
+    if (shapes.empty() || !overlaps(result_bounds, *bounds)) {
+      return;
+    }
+    for (const ids::Shape& shape : shapes) {
+      const PlanarRect rect(shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y);
+      if (rule_match(shape, rect)
+          || std::ranges::any_of(macro_regions, [&](const MacroRegion& region) {
+               return shape.layer_idx == region.layer && shape.is_routing == region.is_routing && overlaps(rect, region.rect);
+             })) {
+        filtered_result.push_back(shape);
+      }
+    }
+  }, &*cache.result_bounds);
+  return RTDE.getViolationList(filtered_env, filtered_result, subset_nets, {}, check_region_list, DEProcType::kGet, DENetType::kRouteHybrid,
+                              &scoped_options);
 }
 
-void DetailedRouter::updateBestResult(DRBox& dr_box)
+bool DetailedRouter::isBetterBoxResult(DRBox& dr_box, const DRBoxResult& candidate, const DRBoxResult& best, bool rank_by_physical_drc)
+{
+  if (!best.get_valid()) {
+    return true;
+  }
+  const auto score = [&](const std::vector<Violation>& violations) {
+    return std::pair{rank_by_physical_drc ? countPhysicalViolations(violations) : violations.size(), violations.size()};
+  };
+  const auto candidate_score = score(candidate.get_route_violation_list());
+  const auto best_score = score(best.get_route_violation_list());
+  if (candidate_score != best_score) {
+    return candidate_score < best_score;
+  }
+  const auto& previous_routes = best.get_net_own_result_map();
+  const auto& candidate_routes = candidate.get_net_own_result_map();
+  const auto& param = *dr_box.get_dr_iter_param();
+  if (param.is_final_clean()) {
+    if (!cleanGeometrySaving(routeGeometry(previous_routes), routeGeometry(candidate_routes), param))
+      return false;
+  } else if (routeGeometry(previous_routes).dominates(routeGeometry(candidate_routes))) {
+    return false;
+  }
+  return true;
+}
+
+bool DetailedRouter::updateBestResult(DRBox& dr_box, bool rank_by_physical_drc)
 {
   DRBoxResult& curr_result = dr_box.get_curr_result();
   DRBoxResult& best_result = dr_box.get_best_result();
-  if (best_result.get_valid() && best_result.get_route_violation_list().size() < curr_result.get_route_violation_list().size()) {
-    return;
+  if (!isBetterBoxResult(dr_box, curr_result, best_result, rank_by_physical_drc)) {
+    return false;
   }
   best_result = curr_result;
   best_result.set_valid(true);
+  return true;
 }
 
 void DetailedRouter::updateTaskSchedule(DRBox& dr_box, const std::vector<int32_t>& net_route_order_list,
                                         std::vector<int32_t>& routing_net_list)
 {
-  int32_t max_routed_times = dr_box.get_dr_iter_param()->get_max_routed_times();
+  const int32_t max_routed_times = dr_box.get_dr_iter_param()->get_max_routed_times();
+  const auto& dr_task_list = dr_box.get_dr_task_list();
   std::set<int32_t> routing_net_set;
   routing_net_list.clear();
-  for (Violation& violation : dr_box.get_curr_result().get_route_violation_list()) {
-    EXTLayerRect& violation_shape = violation.get_violation_shape();
-    if (!RTUTIL.isOpenOverlap(dr_box.get_box_rect().get_real_rect(), RTUTIL.getEnlargedRect(violation_shape.get_real_rect(), RTDM.getOnlyPitch()))) {
+  const auto overlaps_box = [&dr_box](const Violation& violation) {
+    return RTUTIL.isOpenOverlap(dr_box.get_box_rect().get_real_rect(),
+                                RTUTIL.getEnlargedRect(violation.get_violation_shape().get_real_rect(), RTDM.getOnlyPitch()));
+  };
+  for (const Violation& violation : dr_box.get_curr_result().get_route_violation_list()) {
+    if (!overlaps_box(violation)) {
       continue;
     }
-    // Only nets with local tasks appear in this order. Select one earliest aggressor per violation.
     for (int32_t net_idx : net_route_order_list) {
       if (!RTUTIL.exist(violation.get_violation_net_set(), net_idx)) {
         continue;
       }
       if (dr_box.get_net_routed_times_map()[net_idx] < max_routed_times) {
         routing_net_set.insert(net_idx);
+        break;
       }
-      // An already selected or exhausted aggressor must not cause its victim to be selected instead.
-      break;
     }
   }
   for (int32_t net_idx : net_route_order_list) {
@@ -2968,7 +3911,6 @@ void DetailedRouter::updateTaskSchedule(DRBox& dr_box, const std::vector<int32_t
     }
   }
 
-  std::vector<DRTask>& dr_task_list = dr_box.get_dr_task_list();
   std::vector<int32_t>& task_order_list = dr_box.get_task_order_list();
   std::stable_partition(task_order_list.begin(), task_order_list.end(),
                         [&dr_task_list, &routing_net_set](int32_t task_idx) { return RTUTIL.exist(routing_net_set, dr_task_list[task_idx].get_net_idx()); });
@@ -2980,21 +3922,29 @@ void DetailedRouter::selectBestResult(DRBox& dr_box)
   if (!best_result.get_valid()) {
     RTLOG.error(Loc::current(), "No saved DR box result to restore!");
   }
+  dr_box.get_routed_shape_index().clear();
   dr_box.get_curr_result() = std::move(best_result);
+  dr_box.invalidateDRCCacheOwn();
   best_result = DRBoxResult();
 }
 
 void DetailedRouter::freeDRBox(DRBox& dr_box)
 {
+  dr_box.set_active_box_counter(nullptr);
+  dr_box.clear_evacuation_core();
+  dr_box.clear_repair_extra_joint_nets();
   // Release references before their tasks and graph nodes. Local results survive until model assembly.
   dr_box.get_route_state().release();
   dr_box.get_patch_state().release();
+  if (auto* state = dr_box.get_refinement())
+    state->area.clear();
   dr_box.get_env_shape_index().clear();
   dr_box.get_routed_shape_index().clear();
   std::vector<int32_t>().swap(dr_box.get_task_order_list());
   std::vector<DRTask>().swap(dr_box.get_dr_task_list());
 
   dr_box.get_fixed_geometry() = DRFixedGeometry();
+  dr_box.clearDRCCache();
   dr_box.get_net_access_point_map().clear();
   dr_box.get_net_env_result_map().clear();
   dr_box.get_net_env_patch_map().clear();
@@ -3002,27 +3952,129 @@ void DetailedRouter::freeDRBox(DRBox& dr_box)
   dr_box.get_net_routed_times_map().clear();
   std::vector<ScaleGrid>().swap(dr_box.get_box_track_axis().get_x_grid_list());
   std::vector<ScaleGrid>().swap(dr_box.get_box_track_axis().get_y_grid_list());
-  dr_box.get_layer_node_map().clear();
-  dr_box.get_layer_axis_map().clear();
+  dr_box.get_box_graph().release();
+  std::vector<uint64_t>().swap(dr_box.get_higher_same_dir_layer_mask());
+  std::vector<uint64_t>().swap(dr_box.get_congested_lift_gcell_mask());
+  dr_box.clear_congested_layer_guidance();
+  dr_box.set_gcell_size(0, 0);
   dr_box.get_best_result() = DRBoxResult();
 }
 
 void DetailedRouter::updateDRModel(DRModel& dr_model)
 {
-  GridMap<DRBox>& dr_box_map = dr_model.get_dr_box_map();
-  for (int32_t x = 0; x < dr_box_map.get_x_size(); x++) {
-    for (int32_t y = 0; y < dr_box_map.get_y_size(); y++) {
-      DRBox& dr_box = dr_box_map[x][y];
-      for (auto& [net_idx, segment_list] : dr_box.get_curr_result().get_net_own_result_map()) {
-        std::vector<Segment<LayerCoord>>& model_segment_list = dr_model.get_curr_result().get_net_detailed_result_map()[net_idx];
-        model_segment_list.insert(model_segment_list.end(), std::make_move_iterator(segment_list.begin()), std::make_move_iterator(segment_list.end()));
+  dr_model.get_curr_result().bumpGeometryVersion();
+  dr_model.get_curr_result().invalidateFullRouteViolations();
+  auto& boxes = dr_model.get_dr_box_map();
+  const size_t x_size = boxes.get_x_size();
+  const size_t y_size = boxes.get_y_size();
+  const size_t row_ranges = std::min<size_t>(std::max<size_t>(1, x_size), omp_get_max_threads());
+  const size_t net_count = std::max<size_t>(1, dr_model.get_dr_net_list().size());
+  const size_t shard_count = std::min<size_t>(net_count, omp_get_max_threads());
+  using Wires = std::vector<Segment<LayerCoord>>;
+  using Patches = std::vector<EXTLayerRect>;
+  struct Contributions
+  {
+    std::vector<std::tuple<int32_t, size_t, Wires*>> wires;
+    std::vector<std::tuple<int32_t, size_t, Patches*>> patches;
+  };
+  std::vector<Contributions> buckets(row_ranges * shard_count);
+  const auto shard_for = [&](int32_t net) { return std::min<size_t>(std::max(0, net), net_count - 1) * shard_count / net_count; };
+#pragma omp parallel for schedule(static) num_threads(row_ranges) if (row_ranges > 1)
+  for (size_t range = 0; range < row_ranges; ++range) {
+    for (size_t x = x_size * range / row_ranges; x < x_size * (range + 1) / row_ranges; ++x) {
+      for (size_t y = 0; y < y_size; ++y) {
+        auto& result = boxes[x][y].get_curr_result();
+        for (auto& [net, wires] : result.get_net_own_result_map()) {
+          buckets[range * shard_count + shard_for(net)].wires.emplace_back(net, x * y_size + y, &wires);
+        }
+        for (auto& [net, patches] : result.get_net_own_patch_map()) {
+          buckets[range * shard_count + shard_for(net)].patches.emplace_back(net, x * y_size + y, &patches);
+        }
       }
-      for (auto& [net_idx, patch_list] : dr_box.get_curr_result().get_net_own_patch_map()) {
-        std::vector<EXTLayerRect>& model_patch_list = dr_model.get_curr_result().get_net_detailed_patch_map()[net_idx];
-        model_patch_list.insert(model_patch_list.end(), std::make_move_iterator(patch_list.begin()), std::make_move_iterator(patch_list.end()));
+    }
+  }
+
+  auto& result = dr_model.get_curr_result();
+  auto& wires = result.get_net_detailed_result_map();
+  auto& patches = result.get_net_detailed_patch_map();
+  struct Shard
+  {
+    std::map<int32_t, Wires> wires;
+    std::map<int32_t, Patches> patches;
+  };
+  std::vector<Shard> shards(shard_count);
+  // Existing model entries precede contributions from all boxes.
+  const auto shard_existing = [&](auto& map, auto member) {
+    while (!map.empty()) {
+      auto node = map.extract(map.begin());
+      auto& shard = shards[shard_for(node.key())].*member;
+      shard.insert(shard.end(), std::move(node));
+    }
+  };
+  shard_existing(wires, &Shard::wires);
+  shard_existing(patches, &Shard::patches);
+
+#pragma omp parallel for schedule(static) num_threads(shard_count) if (shard_count > 1)
+  for (size_t shard = 0; shard < shard_count; ++shard) {
+    const auto assemble = [&](auto member, auto& destination) {
+      using List = std::remove_reference_t<decltype(buckets[0].*member)>;
+      List input;
+      size_t count = 0;
+      for (size_t range = 0; range < row_ranges; ++range) {
+        count += (buckets[range * shard_count + shard].*member).size();
       }
-      dr_box.get_curr_result().get_net_own_result_map().clear();
-      dr_box.get_curr_result().get_net_own_patch_map().clear();
+      input.reserve(count);
+      for (size_t range = 0; range < row_ranges; ++range) {
+        auto& list = buckets[range * shard_count + shard].*member;
+        input.insert(input.end(), list.begin(), list.end());
+        List().swap(list);
+      }
+      // Each (net, box) pair is unique. Box order is x-major, then y.
+      std::ranges::sort(input);
+      auto entry = destination.begin();
+      for (size_t first = 0; first < input.size();) {
+        const int32_t net = std::get<0>(input[first]);
+        while (entry != destination.end() && entry->first < net) {
+          ++entry;
+        }
+        entry = destination.try_emplace(entry, net);
+        auto& output = entry->second;
+        size_t size = output.size();
+        size_t end = first;
+        while (end < input.size() && std::get<0>(input[end]) == net) {
+          size += std::get<2>(input[end++])->size();
+        }
+        output.reserve(size);
+        for (; first < end; ++first) {
+          auto& source = *std::get<2>(input[first]);
+          output.insert(output.end(), std::make_move_iterator(source.begin()), std::make_move_iterator(source.end()));
+        }
+      }
+    };
+    assemble(&Contributions::wires, shards[shard].wires);
+    assemble(&Contributions::patches, shards[shard].patches);
+  }
+  const auto append_shard = [](auto& destination, auto& shard) {
+    if (destination.empty()) {
+      destination.swap(shard);
+      return;
+    }
+    while (!shard.empty()) {
+      destination.insert(destination.end(), shard.extract(shard.begin()));
+    }
+  };
+  for (auto& shard : shards) {
+    append_shard(wires, shard.wires);
+    append_shard(patches, shard.patches);
+  }
+
+#pragma omp parallel for schedule(static) num_threads(row_ranges) if (row_ranges > 1)
+  for (size_t x = 0; x < x_size; ++x) {
+    for (size_t y = 0; y < y_size; ++y) {
+      auto& box = boxes[x][y];
+      box.invalidateDRCCacheOwn();
+      box.get_curr_result().get_net_own_result_map().clear();
+      box.get_curr_result().get_net_own_patch_map().clear();
     }
   }
 }
@@ -3032,41 +4084,78 @@ int32_t DetailedRouter::getRouteViolationNum(DRModel& dr_model)
   return static_cast<int32_t>(dr_model.get_curr_result().get_route_violation_list().size());
 }
 
-void DetailedRouter::updateNetResult(DRModel& dr_model)
+void DetailedRouter::resolveResultViaMasters(int32_t net_idx, std::vector<DRPin>& pins, const std::vector<Segment<LayerCoord>>& via_segments,
+                                            std::vector<Segment<LayerCoord>>& output)
 {
-  // 按 pin 的 AP 重建整网连接树，并恢复、校验 via master 后替换线段结果。
+  std::vector<std::pair<ViaSiteKey, ViaMasterIdx>> indexed_vias;
+  indexed_vias.reserve(via_segments.size());
+  for (const auto& segment : via_segments) {
+    const auto& first = segment.get_first();
+    const auto& second = segment.get_second();
+    const int32_t below = std::min(first.get_layer_idx(), second.get_layer_idx());
+    indexed_vias.emplace_back(viaSiteKey(first, below), segment.get_via_master_idx());
+  }
+  std::vector<std::pair<ViaSiteKey, AccessPoint*>> indexed_pins;
+  if (std::ranges::any_of(output, [](const auto& segment) {
+        return segment.get_first().get_layer_idx() != segment.get_second().get_layer_idx()
+               && segment.get_first().get_planar_coord() == segment.get_second().get_planar_coord();
+      })) {
+    indexed_pins.reserve(2 * pins.size());
+    for (auto& pin : pins) {
+      auto& ap = pin.get_access_point();
+      const auto coord = ap.getRealLayerCoord();
+      indexed_pins.emplace_back(viaSiteKey(coord, coord.get_layer_idx() - 1), &ap);
+      indexed_pins.emplace_back(viaSiteKey(coord, coord.get_layer_idx()), &ap);
+    }
+    std::ranges::stable_sort(indexed_pins, {}, &std::pair<ViaSiteKey, AccessPoint*>::first);
+    std::ranges::stable_sort(indexed_vias, {}, &std::pair<ViaSiteKey, ViaMasterIdx>::first);
+    for (auto& segment : output) {
+      if (segment.get_first().get_layer_idx() != segment.get_second().get_layer_idx()
+          && segment.get_first().get_planar_coord() == segment.get_second().get_planar_coord()) {
+        resolveResultViaMasterIdx(net_idx, indexed_vias, indexed_pins, segment);
+      }
+    }
+  }
+}
+
+void DetailedRouter::updateNetResult(DRModel& dr_model, const std::vector<int32_t>* edited_nets)
+{
+  dr_model.get_curr_result().bumpGeometryVersion();
+  dr_model.get_curr_result().invalidateFullRouteViolations();
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 
-  std::vector<DRNet>& dr_net_list = dr_model.get_dr_net_list();
-  RegionRoute& region_route = RTDM.getDatabase().get_region_route();
-  std::map<int32_t, std::vector<Segment<LayerCoord>>>& net_detailed_result_map = dr_model.get_curr_result().get_net_detailed_result_map();
+  auto& dr_net_list = dr_model.get_dr_net_list();
+  const auto& region_route = RTDM.getDatabase().get_region_route();
+  auto& net_detailed_result_map = dr_model.get_curr_result().get_net_detailed_result_map();
   std::vector<std::pair<int32_t, std::vector<Segment<LayerCoord>>*>> net_result_list;
-  net_result_list.reserve(net_detailed_result_map.size());
-  for (auto& [net_idx, segment_list] : net_detailed_result_map) {
-    if (segment_list.empty() || !region_route.isActiveNet(net_idx)) {
-      continue;
+  net_result_list.reserve(edited_nets ? edited_nets->size() : net_detailed_result_map.size());
+  visitNetEntries(net_detailed_result_map, edited_nets, [&](int32_t net_idx, auto& segments) {
+    if (!segments.empty() && region_route.isActiveNet(net_idx)) {
+      net_result_list.emplace_back(net_idx, &segments);
     }
-    net_result_list.emplace_back(net_idx, &segment_list);
-  }
-#pragma omp parallel for schedule(dynamic, 1)
-  for (int32_t result_idx = 0; result_idx < static_cast<int32_t>(net_result_list.size()); result_idx++) {
+  });
+#pragma omp parallel for schedule(dynamic, 16)
+  for (size_t result_idx = 0; result_idx < net_result_list.size(); ++result_idx) {
     auto& [net_idx, detailed_result_list_ptr] = net_result_list[result_idx];
-    std::vector<Segment<LayerCoord>>& detailed_result_list = *detailed_result_list_ptr;
-    std::vector<DRPin>& dr_pin_list = dr_net_list[net_idx].get_dr_pin_list();
+    auto& detailed_result_list = *detailed_result_list_ptr;
+    auto& dr_pin_list = dr_net_list[net_idx].get_dr_pin_list();
 
-    std::vector<Segment<LayerCoord>> indexed_via_segment_list;
-    for (Segment<LayerCoord>& segment : detailed_result_list) {
-      if (segment.get_first().get_planar_coord() != segment.get_second().get_planar_coord()
-          || std::abs(segment.get_first().get_layer_idx() - segment.get_second().get_layer_idx()) != 1 || !segment.hasValidViaMaster()) {
+    // Save via master assignments before merging segments because the merge drops them.
+    std::vector<Segment<LayerCoord>> via_segments;
+    for (const auto& segment : detailed_result_list) {
+      const auto& first = segment.get_first();
+      const auto& second = segment.get_second();
+      if (first.get_planar_coord() != second.get_planar_coord()
+          || std::abs(first.get_layer_idx() - second.get_layer_idx()) != 1 || !segment.hasValidViaMaster()) {
         continue;
       }
-      int32_t below_layer_idx = std::min(segment.get_first().get_layer_idx(), segment.get_second().get_layer_idx());
-      if (!isViaMasterIdxValid(segment.get_via_master_idx(), below_layer_idx)) {
-        RTLOG.error(Loc::current(), "The detailed result has an invalid via master index! net_idx: ", net_idx, ", below_layer_idx: ", below_layer_idx,
+      const int32_t below = std::min(first.get_layer_idx(), second.get_layer_idx());
+      if (!isViaMasterIdxValid(segment.get_via_master_idx(), below)) {
+        RTLOG.error(Loc::current(), "The detailed result has an invalid via master index! net_idx: ", net_idx, ", below_layer_idx: ", below,
                     ", via_idx: ", segment.get_via_master_idx().get_via_idx());
       }
-      indexed_via_segment_list.push_back(segment);
+      via_segments.push_back(segment);
     }
 
     std::vector<LayerCoord> candidate_root_coord_list;
@@ -3076,13 +4165,21 @@ void DetailedRouter::updateNetResult(DRModel& dr_model)
       LayerCoord coord = dr_pin_list[pin_idx].get_access_point().getRealLayerCoord();
       candidate_root_coord_list.push_back(coord);
       key_coord_pin_map[coord].insert(static_cast<int32_t>(pin_idx));
+      for (const AccessPoint& candidate : getActivePinCandidates(dr_model, dr_pin_list[pin_idx])) {
+        const LayerCoord candidate_coord = candidate.getRealLayerCoord();
+        if (candidate_coord != coord) {
+          candidate_root_coord_list.push_back(candidate_coord);
+          key_coord_pin_map[candidate_coord].insert(static_cast<int32_t>(pin_idx));
+        }
+      }
     }
-    MTree<LayerCoord> coord_tree = RTUTIL.getTreeByFullFlow(candidate_root_coord_list, detailed_result_list, key_coord_pin_map);
+    const auto merged = RTUTIL.getMergedSegmentListByFullFlow(candidate_root_coord_list, detailed_result_list, key_coord_pin_map);
 
     std::vector<Segment<LayerCoord>> new_detailed_result_list;
-    for (Segment<TNode<LayerCoord>*>& coord_segment : RTUTIL.getSegListByTree(coord_tree)) {
-      LayerCoord first = coord_segment.get_first()->value();
-      LayerCoord second = coord_segment.get_second()->value();
+    new_detailed_result_list.reserve(merged.size());
+    for (const auto& segment : merged) {
+      const auto& first = segment.get_first();
+      const auto& second = segment.get_second();
       if (first.get_planar_coord() != second.get_planar_coord() || first.get_layer_idx() == second.get_layer_idx()) {
         new_detailed_result_list.emplace_back(first, second);
         continue;
@@ -3091,30 +4188,40 @@ void DetailedRouter::updateNetResult(DRModel& dr_model)
       int32_t above_layer_idx = std::max(first.get_layer_idx(), second.get_layer_idx());
       for (int32_t layer_idx = below_layer_idx; layer_idx < above_layer_idx; layer_idx++) {
         Segment<LayerCoord> unit_via_segment(LayerCoord(first.get_planar_coord(), layer_idx), LayerCoord(first.get_planar_coord(), layer_idx + 1));
-        resolveResultViaMasterIdx(net_idx, dr_pin_list, indexed_via_segment_list, unit_via_segment);
         new_detailed_result_list.push_back(unit_via_segment);
       }
     }
+    resolveResultViaMasters(net_idx, dr_pin_list, via_segments, new_detailed_result_list);
     detailed_result_list = std::move(new_detailed_result_list);
   }
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void DetailedRouter::updateNetPatch(DRModel& dr_model)
+void DetailedRouter::updateNetPatch(DRModel& dr_model, const std::vector<int32_t>* edited_nets)
 {
+  dr_model.get_curr_result().bumpGeometryVersion();
+  dr_model.get_curr_result().invalidateFullRouteViolations();
   // 仅保留与同 net、同层的线段展开金属形状直接相交或接触的 patch
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 
   std::map<int32_t, std::vector<Segment<LayerCoord>>>& net_detailed_result_map = dr_model.get_curr_result().get_net_detailed_result_map();
   RegionRoute& region_route = RTDM.getDatabase().get_region_route();
-  for (auto& [net_idx, patch_list] : dr_model.get_curr_result().get_net_detailed_patch_map()) {
-    if (!region_route.isActiveNet(net_idx)) {
-      continue;
+  using PatchJob = std::tuple<int32_t, std::vector<EXTLayerRect>*, std::vector<Segment<LayerCoord>>*>;
+  std::vector<PatchJob> jobs;
+  visitNetEntries(dr_model.get_curr_result().get_net_detailed_patch_map(), edited_nets, [&](int32_t net_idx, auto& patches) {
+    if (patches.empty() || !region_route.isActiveNet(net_idx)) {
+      return;
     }
+    jobs.emplace_back(net_idx, &patches, &net_detailed_result_map[net_idx]);
+  });
+#pragma omp parallel for schedule(dynamic, 16)
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    auto [net_idx, patches, segments] = jobs[i];
+    auto& patch_list = *patches;
     std::map<int32_t, std::vector<PlanarRect>> layer_routing_rect_map;
-    for (Segment<LayerCoord>& segment : net_detailed_result_map[net_idx]) {
+    for (auto& segment : *segments) {
       for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
         if (!net_shape.get_is_routing()) {
           continue;
@@ -3146,7 +4253,7 @@ void DetailedRouter::updateViolation(DRModel& dr_model)
 
   GridMap<DRBox>& dr_box_map = dr_model.get_dr_box_map();
   if (dr_box_map.empty()) {
-    dr_model.get_curr_result().get_route_violation_list() = getFullRouteViolationList(dr_model);
+    dr_model.get_curr_result().set_full_route_violation_list(getFullRouteViolationList(dr_model));
     RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
     return;
   }
@@ -3166,6 +4273,128 @@ void DetailedRouter::updateViolation(DRModel& dr_model)
       }
     }
   }
+  updateViolationForDirtyBoxes(dr_model, dirty_box_map, routed_box_num);
+  RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+}
+
+void DetailedRouter::updateViolationForRegions(DRModel& dr_model, const std::vector<PlanarRect>& modified_rects, const RouteViolationCheck& check)
+{
+  auto& database = RTDM.getDatabase();
+  const auto& die = database.get_die().get_real_rect();
+  const int32_t distance = database.get_detection_distance();
+  std::vector<PlanarRect> regions;
+  regions.reserve(modified_rects.size());
+  boost::polygon::polygon_90_set_data<int32_t> coverage;
+  for (const auto& rect : modified_rects) {
+    const auto expanded = RTUTIL.getEnlargedRect(rect, distance);
+    if (RTUTIL.hasRegularRect(expanded, die)) {
+      const auto clipped = RTUTIL.getRegularRect(expanded, die);
+      regions.push_back(clipped);
+      coverage.insert(RTUTIL.convertToGTLRectInt(clipped));
+    }
+  }
+  if (regions.empty()) {
+    return;
+  }
+
+  auto& result = dr_model.get_curr_result();
+  const auto die_area = static_cast<long double>(die.getXSpan()) * die.getYSpan();
+  if (4.0L * boost::polygon::area(coverage) >= die_area) {
+    result.set_full_route_violation_list(check ? check(dr_model, {}) : getFullRouteViolationList(dr_model));
+    return;
+  }
+
+  using Entry = std::pair<BGRectInt, size_t>;
+  bgi::rtree<Entry, bgi::quadratic<16>> region_index;
+  for (size_t i = 0; i < regions.size(); ++i) {
+    region_index.insert({RTUTIL.convertToBGRectInt(regions[i]), i});
+  }
+  // Check nearby edits together while retaining ownership in the exact dirty union.
+  mergeAdjacentRepairBoxes(regions);
+  auto checked = check ? check(dr_model, regions) : getRegionRouteViolationList(dr_model, regions);
+
+  const auto in_regions = [&](const Violation& violation) {
+    const auto point = violation.get_violation_shape().get_real_rect().getMidPoint();
+    const auto bounds = RTUTIL.convertToBGRectInt(PlanarRect(point, point));
+    return region_index.qbegin(bgi::intersects(bounds)) != region_index.qend();
+  };
+  std::set<Violation, CmpViolation> merged;
+  for (const auto& violation : result.get_route_violation_list()) {
+    if (!in_regions(violation)) {
+      merged.insert(violation);
+    }
+  }
+  for (const auto& violation : checked) {
+    if (in_regions(violation)) {
+      merged.insert(violation);
+    }
+  }
+  result.invalidateFullRouteViolations();
+  result.get_route_violation_list().assign(merged.begin(), merged.end());
+}
+
+std::vector<Violation> DetailedRouter::getRegionRouteViolationList(DRModel& dr_model, const std::vector<PlanarRect>& regions)
+{
+  auto& database = RTDM.getDatabase();
+  const int32_t distance = database.get_detection_distance();
+  std::vector<DRBox> boxes(regions.size());
+  for (size_t i = 0; i < regions.size(); ++i) {
+    boxes[i].get_box_rect().set_real_rect(regions[i]);
+  }
+  const int32_t halo = ids::kRuleClusterHaloPitchCount * RTI.getDRCClusterPitch();
+  buildRepairNetEnvironmentBatch(dr_model, boxes, halo);
+
+  const auto& active = database.get_region_route();
+  std::vector<std::vector<Violation>> checked(regions.size());
+#pragma omp parallel for schedule(dynamic, 1)
+  for (size_t i = 0; i < boxes.size(); ++i) {
+    DETask task;
+    auto query = boxes[i].get_box_rect();
+    query.set_real_rect(RTUTIL.getEnlargedRect(regions[i], std::max(0, halo - distance)));
+    const auto fixed = RTDM.getTypeLayerNetFixedRectMap(query);
+    buildFixedDETask(task, fixed);
+    const auto mark_checked = [&](int32_t net) {
+      if (net >= 0 && static_cast<size_t>(net) < dr_model.get_dr_net_list().size() && active.isActiveNet(net)) {
+        task.get_need_checked_net_set().insert(net);
+      }
+    };
+    for (const auto& [type, layers] : fixed) {
+      for (const auto& [layer, nets] : layers) {
+        for (const auto& [net, rects] : nets) {
+          mark_checked(net);
+        }
+      }
+    }
+    task.get_net_result_map() = std::move(boxes[i].get_net_env_result_map());
+    task.set_net_patch_map(std::move(boxes[i].get_net_env_patch_map()));
+    for (const auto& [net, segments] : task.get_net_result_map()) {
+      mark_checked(net);
+    }
+    for (const auto& [net, patches] : task.get_net_patch_map()) {
+      mark_checked(net);
+    }
+    for (const auto& layer : database.get_routing_layer_list()) {
+      task.get_check_region_list().emplace_back(regions[i], layer.get_layer_idx());
+    }
+    ids::VerificationOptions options;
+    options.max_threads = 1;
+    task.set_verification_options(&options);
+    task.set_proc_type(DEProcType::kGet);
+    task.set_net_type(DENetType::kRouteHybrid);
+    task.set_top_name("dr_dirty_region");
+    checked[i] = RTDE.getViolationList(task);
+  }
+
+  std::vector<Violation> violations;
+  for (auto& list : checked) {
+    violations.insert(violations.end(), std::make_move_iterator(list.begin()), std::make_move_iterator(list.end()));
+  }
+  return violations;
+}
+
+void DetailedRouter::updateViolationForDirtyBoxes(DRModel& dr_model, GridMap<bool>& dirty_box_map, size_t routed_box_num)
+{
+  auto& dr_box_map = dr_model.get_dr_box_map();
   std::vector<DRBoxId> dirty_box_id_list;
   for (int32_t x = 0; x < dr_box_map.get_x_size(); x++) {
     for (int32_t y = 0; y < dr_box_map.get_y_size(); y++) {
@@ -3176,18 +4405,17 @@ void DetailedRouter::updateViolation(DRModel& dr_model)
   }
   RTLOG.info(Loc::current(), "Checking ", dirty_box_id_list.size(), " dirty boxes from ", routed_box_num, " routed boxes");
   if (dirty_box_id_list.empty()) {
-    RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
     return;
   }
 
   size_t total_box_num = static_cast<size_t>(dr_box_map.get_x_size()) * dr_box_map.get_y_size();
   if (dirty_box_id_list.size() * 4 >= total_box_num) {
     RTLOG.info(Loc::current(), "Dirty box ratio reached 25%, using full DRC");
-    dr_model.get_curr_result().get_route_violation_list() = getFullRouteViolationList(dr_model);
-    RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+    dr_model.get_curr_result().set_full_route_violation_list(getFullRouteViolationList(dr_model));
     return;
   }
 
+  dr_model.get_curr_result().invalidateFullRouteViolations();
   buildDirtyNetEnvironment(dr_model, dirty_box_id_list);
   std::vector<std::vector<Violation>> violation_list_list(dirty_box_id_list.size());
 #pragma omp parallel for schedule(dynamic, 1)
@@ -3209,7 +4437,6 @@ void DetailedRouter::updateViolation(DRModel& dr_model)
     violation_set.insert(violation_list.begin(), violation_list.end());
   }
   dr_model.get_curr_result().get_route_violation_list().assign(violation_set.begin(), violation_set.end());
-  RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
 DRBoxId DetailedRouter::getViolationOwnerBoxId(DRModel& dr_model, const Violation& violation)
@@ -3223,47 +4450,104 @@ DRBoxId DetailedRouter::getViolationOwnerBoxId(DRModel& dr_model, const Violatio
 
 std::vector<Violation> DetailedRouter::getFullRouteViolationList(DRModel& dr_model)
 {
-  std::string top_name = RTUTIL.getString("dr_model");
-  DETask de_task;
-  auto& env_shape_list = de_task.get_env_shape_list();
-  auto& net_pin_shape_map = de_task.get_net_pin_shape_map();
-  auto& type_layer_fixed_rect_rtree_map = RTDM.getDatabase().get_type_layer_fixed_rect_rtree_map();
-  for (bool is_routing : {false, true}) {
-    for (auto& [layer_idx, fixed_rect_rtree] : type_layer_fixed_rect_rtree_map[is_routing]) {
-      for (const auto& [rect, net_fixed_rect] : fixed_rect_rtree) {
-        auto [net_idx, fixed_rect] = net_fixed_rect;
-        if (net_idx == -1) {
-          env_shape_list.emplace_back(fixed_rect, is_routing);
-        } else {
-          net_pin_shape_map[net_idx].emplace_back(fixed_rect, is_routing);
+  auto& cache = dr_model.get_drc_cache();
+  if (!cache.initialized) {
+    std::vector<ids::Shape> env_shapes;
+    std::map<int32_t, std::vector<ids::Shape>> pin_shapes;
+    auto& fixed_rect_map = RTDM.getDatabase().get_type_layer_fixed_rect_rtree_map();
+    for (bool is_routing : {false, true}) {
+      for (const auto& [layer_idx, fixed_rect_rtree] : fixed_rect_map[is_routing]) {
+        for (const auto& [rect, net_fixed_rect] : fixed_rect_rtree) {
+          const auto [net_idx, fixed_rect] = net_fixed_rect;
+          auto& shapes = net_idx == -1 ? env_shapes : pin_shapes[net_idx];
+          shapes.push_back(RTI.getIDSShape(net_idx, fixed_rect->getRealLayerRect(), is_routing));
         }
       }
     }
-  }
-  auto& net_result_map = de_task.get_net_result_map();
-  for (auto& [net_idx, segment_list] : dr_model.get_curr_result().get_net_detailed_result_map()) {
-    for (Segment<LayerCoord>& segment : segment_list) {
-      net_result_map[net_idx].push_back(&segment);
+    for (const auto& [net_idx, shapes] : pin_shapes) {
+      env_shapes.insert(env_shapes.end(), shapes.begin(), shapes.end());
     }
-  }
-  auto& net_patch_map = de_task.get_net_patch_map();
-  for (auto& [net_idx, patch_list] : dr_model.get_curr_result().get_net_detailed_patch_map()) {
-    for (EXTLayerRect& patch : patch_list) {
-      net_patch_map[net_idx].emplace_back(&patch);
+    std::set<int32_t> checked_nets;
+    const auto& region_route = RTDM.getDatabase().get_region_route();
+    for (const DRNet& net : dr_model.get_dr_net_list()) {
+      if (region_route.isActiveNet(net.get_net_idx())) {
+        checked_nets.insert(net.get_net_idx());
+      }
     }
-  }
-  std::set<int32_t>& need_checked_net_set = de_task.get_need_checked_net_set();
-  RegionRoute& region_route = RTDM.getDatabase().get_region_route();
-  for (DRNet& dr_net : dr_model.get_dr_net_list()) {
-    if (region_route.isActiveNet(dr_net.get_net_idx())) {
-      need_checked_net_set.insert(dr_net.get_net_idx());
-    }
+    cache.env_cache_key = nextDRCEnvironmentKey();
+    cache.env_ids_shapes = std::move(env_shapes);
+    cache.checked_net_set = std::move(checked_nets);
+    cache.initialized = true;
   }
 
-  de_task.set_proc_type(DEProcType::kGet);
-  de_task.set_net_type(DENetType::kRouteHybrid);
-  de_task.set_top_name(top_name);
-  return RTDE.getViolationList(de_task);
+  using Shapes = std::vector<ids::Shape>;
+  std::vector<const Shapes*> shape_lists;
+  const auto sync_shapes = [&](auto& source, auto& table, auto fingerprint, auto append) {
+    using Geometry = typename std::remove_reference_t<decltype(source)>::mapped_type;
+    using Cached = typename std::remove_reference_t<decltype(table)>::mapped_type;
+    struct Job
+    {
+      int32_t net;
+      bool inserted;
+      Geometry* geometry;
+      Cached* cached;
+    };
+    std::vector<Job> jobs;
+    jobs.reserve(source.size());
+    auto entry = table.begin();
+    for (auto& [net, geometry] : source) {
+      if (geometry.empty()) {
+        continue;
+      }
+      while (entry != table.end() && entry->first < net) {
+        entry = table.erase(entry);
+      }
+      const bool inserted = entry == table.end() || entry->first != net;
+      if (inserted) {
+        entry = table.try_emplace(entry, net);
+      }
+      jobs.push_back({net, inserted, &geometry, &entry->second});
+      shape_lists.push_back(&entry->second.second);
+      ++entry;
+    }
+    table.erase(entry, table.end());
+#pragma omp parallel for schedule(dynamic, 64)
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      const auto& job = jobs[i];
+      auto& [previous, shapes] = *job.cached;
+      const auto current = fingerprint(*job.geometry);
+      if (job.inserted || current != previous) {
+        Shapes updated;
+        updated.reserve(shapes.size());
+        for (auto& item : *job.geometry) {
+          append(job.net, item, updated);
+        }
+        shapes = std::move(updated);
+        previous = current;
+      }
+    }
+  };
+
+  auto& result = dr_model.get_curr_result();
+  sync_shapes(result.get_net_detailed_result_map(), cache.net_result_cache, DRModelDRCCache::fingerprintSegments,
+              [](int32_t net_idx, auto& segment, auto& shapes) { RTI.appendIDSShapes(net_idx, segment, shapes); });
+  sync_shapes(result.get_net_detailed_patch_map(), cache.net_patch_cache, DRModelDRCCache::fingerprintPatches,
+              [](int32_t net_idx, auto& patch, auto& shapes) { shapes.push_back(RTI.getIDSShape(net_idx, patch.getRealLayerRect(), true)); });
+  std::vector<size_t> offsets(shape_lists.size() + 1);
+  for (size_t i = 0; i < shape_lists.size(); ++i) {
+    offsets[i + 1] = offsets[i] + shape_lists[i]->size();
+  }
+  Shapes result_shapes(offsets.back());
+#pragma omp parallel for schedule(dynamic, 64)
+  for (size_t i = 0; i < shape_lists.size(); ++i) {
+    std::ranges::copy(*shape_lists[i], result_shapes.begin() + offsets[i]);
+  }
+  ids::VerificationOptions options;
+  options.cluster_cache = &cache.cluster_cache;
+  options.env_cache_key = cache.env_cache_key;
+  options.max_threads = omp_in_parallel() ? 1 : 0;
+  return RTDE.getViolationList(cache.env_ids_shapes, result_shapes, cache.checked_net_set, {}, {}, DEProcType::kGet,
+                              DENetType::kRouteHybrid, &options);
 }
 
 std::vector<Violation> DetailedRouter::getDirtyRouteViolationList(DRModel& dr_model, DRBox& dr_box)
@@ -3313,7 +4597,13 @@ void DetailedRouter::updateBestResult(DRModel& dr_model)
   if (best_result.get_valid() && best_result.get_route_violation_list().size() < curr_result.get_route_violation_list().size()) {
     return;
   }
-  best_result = curr_result;
+  const bool same_geometry = curr_result.get_geometry_version() != 0 && curr_result.get_geometry_version() == best_result.get_geometry_version();
+  if (!same_geometry && best_result.get_valid()
+      && best_result.get_route_violation_list().size() == curr_result.get_route_violation_list().size()
+      && routeGeometry(best_result).dominates(routeGeometry(curr_result))) {
+    return;
+  }
+  assignResultParallel(best_result, curr_result);
   best_result.set_valid(true);
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -3327,90 +4617,18 @@ bool DetailedRouter::stopIteration(DRModel& dr_model)
   return false;
 }
 
-void DetailedRouter::selectBestResult(DRModel& dr_model)
+void DetailedRouter::selectBestResult(DRModel& dr_model, bool retain_best)
 {
   DRModelResult& best_result = dr_model.get_best_result();
   if (!best_result.get_valid()) {
     RTLOG.error(Loc::current(), "No saved DR model result to restore!");
   }
+  if (retain_best) {
+    dr_model.get_curr_result() = best_result;
+    return;
+  }
   dr_model.get_curr_result() = std::move(best_result);
   best_result = DRModelResult();
-}
-
-bool DetailedRouter::runRepairIteration(DRModel& dr_model, DRIterParam& repair_iter_param, int32_t step_iter)
-{
-  constexpr int32_t max_repair_box_size = 50;
-  updateViolation(dr_model);
-  int32_t origin_violation_num = getRouteViolationNum(dr_model);
-  if (origin_violation_num == 0) {
-    return false;
-  }
-
-  Monitor monitor;
-  RTLOG.info(Loc::current(), "***** Begin repair step ", step_iter, " *****");
-  dr_model.get_previous_result() = dr_model.get_curr_result();
-  setDRIterParam(dr_model, step_iter, repair_iter_param);
-
-  int32_t expand_size = std::max(1, repair_iter_param.get_size() / 2);
-  std::vector<PlanarRect> repair_box_rect_list = getRepairBoxRectList(dr_model.get_curr_result().get_route_violation_list(), expand_size);
-  std::vector<PlanarRect> routable_box_rect_list;
-  routable_box_rect_list.reserve(repair_box_rect_list.size());
-  for (const PlanarRect& repair_box_rect : repair_box_rect_list) {
-    int32_t x_size = repair_box_rect.getXSpan() + 1;
-    int32_t y_size = repair_box_rect.getYSpan() + 1;
-    if (x_size > max_repair_box_size || y_size > max_repair_box_size) {
-      RTLOG.warn(Loc::current(), "Skipping repair box in step ", step_iter, ": grid_rect=", repair_box_rect.get_ll_x(), ",", repair_box_rect.get_ll_y(), "-",
-                 repair_box_rect.get_ur_x(), ",", repair_box_rect.get_ur_y(), ", size=", x_size, "x", y_size, " GCells exceeds the limit ",
-                 max_repair_box_size);
-      continue;
-    }
-    routable_box_rect_list.push_back(repair_box_rect);
-  }
-  repair_box_rect_list = std::move(routable_box_rect_list);
-  if (repair_box_rect_list.empty()) {
-    RTLOG.warn(Loc::current(), "Skipping repair step ", step_iter, " because no box is within the size limit");
-    return false;
-  }
-  RTLOG.info(Loc::current(), "Routing ", repair_box_rect_list.size(), " violation-centered boxes with ", expand_size, " GCells expansion");
-
-  splitNetResultByGCell(dr_model);
-  size_t repaired_box_num = 0;
-  for (size_t box_idx = 0; box_idx < repair_box_rect_list.size(); box_idx++) {
-    Monitor box_monitor;
-    DRBox dr_box;
-    initRepairDRBox(dr_model, dr_box, repair_box_rect_list[box_idx], step_iter, static_cast<int32_t>(box_idx));
-    splitRepairBoxResult(dr_model, dr_box);
-    buildRepairNetEnvironment(dr_model, dr_box);
-    buildAccessPoint(dr_box);
-    buildRepairRouteViolation(dr_model, dr_box);
-    initDRTaskList(dr_model, dr_box);
-    updateBestResult(dr_box);
-    routeDRBox(dr_model, dr_box);
-    updateRepairDRModel(dr_model, dr_box.get_curr_result());
-    repaired_box_num++;
-    RTLOG.info(Loc::current(), "Repaired ", repaired_box_num, "/", repair_box_rect_list.size(), "(",
-               RTUTIL.getPercentage(repaired_box_num, repair_box_rect_list.size()), ") boxes", box_monitor.getStatsInfo());
-  }
-
-  updateNetResult(dr_model);
-  updateNetPatch(dr_model);
-  updateViolation(dr_model);
-  int32_t curr_violation_num = getRouteViolationNum(dr_model);
-  bool accepted = curr_violation_num < origin_violation_num;
-  if (!accepted) {
-    dr_model.get_curr_result() = dr_model.get_previous_result();
-    RTLOG.info(Loc::current(), "Restored the input result because repair step changed the violation count from ", origin_violation_num, " to ",
-               curr_violation_num);
-  } else {
-    RTLOG.info(Loc::current(), "Accepted repair step with violation count reduced from ", origin_violation_num, " to ", curr_violation_num);
-  }
-
-  updateSummary(dr_model);
-  printSummary(dr_model);
-  outputNetCSV(dr_model);
-  outputViolationCSV(dr_model);
-  RTLOG.info(Loc::current(), "***** End repair step ", step_iter, " *****", monitor.getStatsInfo());
-  return accepted;
 }
 
 std::vector<PlanarRect> DetailedRouter::getRepairBoxRectList(const std::vector<Violation>& violation_list, int32_t expand_size)
@@ -3435,28 +4653,7 @@ std::vector<PlanarRect> DetailedRouter::getRepairBoxRectList(const std::vector<V
 
 void DetailedRouter::mergeRepairBoxRectList(std::vector<PlanarRect>& repair_box_rect_list)
 {
-  bool has_merged = true;
-  while (has_merged) {
-    has_merged = false;
-    for (size_t first_idx = 0; first_idx < repair_box_rect_list.size() && !has_merged; first_idx++) {
-      for (size_t second_idx = first_idx + 1; second_idx < repair_box_rect_list.size(); second_idx++) {
-        PlanarRect& first_rect = repair_box_rect_list[first_idx];
-        PlanarRect& second_rect = repair_box_rect_list[second_idx];
-        int32_t x_spacing = std::max(second_rect.get_ll_x() - first_rect.get_ur_x(), first_rect.get_ll_x() - second_rect.get_ur_x());
-        int32_t y_spacing = std::max(second_rect.get_ll_y() - first_rect.get_ur_y(), first_rect.get_ll_y() - second_rect.get_ur_y());
-        // Adjacent GCell ranges share a real boundary, so merge them to keep midpoint ownership unique.
-        if (x_spacing > 1 || y_spacing > 1) {
-          continue;
-        }
-        first_rect.set_ll(std::min(first_rect.get_ll_x(), second_rect.get_ll_x()), std::min(first_rect.get_ll_y(), second_rect.get_ll_y()));
-        first_rect.set_ur(std::max(first_rect.get_ur_x(), second_rect.get_ur_x()), std::max(first_rect.get_ur_y(), second_rect.get_ur_y()));
-        repair_box_rect_list.erase(repair_box_rect_list.begin() + second_idx);
-        has_merged = true;
-        break;
-      }
-    }
-  }
-  std::ranges::sort(repair_box_rect_list, CmpPlanarRectByXASC());
+  mergeAdjacentRepairBoxes(repair_box_rect_list);
 }
 
 void DetailedRouter::initRepairDRBox(DRModel& dr_model, DRBox& dr_box, const PlanarRect& grid_rect, int32_t repair_iter, int32_t box_idx)
@@ -3474,80 +4671,282 @@ void DetailedRouter::initRepairDRBox(DRModel& dr_model, DRBox& dr_box, const Pla
 
 void DetailedRouter::splitRepairBoxResult(DRModel& dr_model, DRBox& dr_box)
 {
-  PlanarRect& box_rect = dr_box.get_box_rect().get_real_rect();
-  DRModelResult& model_result = dr_model.get_curr_result();
-  DRBoxResult& box_result = dr_box.get_curr_result();
-
-  for (auto net_iter = model_result.get_net_detailed_result_map().begin(); net_iter != model_result.get_net_detailed_result_map().end();) {
-    auto& [net_idx, segment_list] = *net_iter;
-    std::vector<Segment<LayerCoord>> remaining_segment_list;
-    remaining_segment_list.reserve(segment_list.size());
-    for (Segment<LayerCoord>& segment : segment_list) {
-      LayerCoord& first = segment.get_first();
-      LayerCoord& second = segment.get_second();
-      PlanarCoord midpoint((first.get_x() + second.get_x()) / 2, (first.get_y() + second.get_y()) / 2);
-      bool is_inside = RTUTIL.isInside(box_rect, midpoint);
-      if (is_inside) {
-        box_result.get_net_own_result_map()[net_idx].push_back(std::move(segment));
-      } else {
-        remaining_segment_list.push_back(std::move(segment));
-      }
-    }
-    if (remaining_segment_list.empty()) {
-      net_iter = model_result.get_net_detailed_result_map().erase(net_iter);
-    } else {
-      segment_list = std::move(remaining_segment_list);
-      net_iter++;
-    }
-  }
-
-  for (auto net_iter = model_result.get_net_detailed_patch_map().begin(); net_iter != model_result.get_net_detailed_patch_map().end();) {
-    auto& [net_idx, patch_list] = *net_iter;
-    std::vector<EXTLayerRect> remaining_patch_list;
-    remaining_patch_list.reserve(patch_list.size());
-    for (EXTLayerRect& patch : patch_list) {
-      if (RTUTIL.isInside(box_rect, patch.get_real_rect().getMidPoint())) {
-        box_result.get_net_own_patch_map()[net_idx].push_back(std::move(patch));
-      } else {
-        remaining_patch_list.push_back(std::move(patch));
-      }
-    }
-    if (remaining_patch_list.empty()) {
-      net_iter = model_result.get_net_detailed_patch_map().erase(net_iter);
-    } else {
-      patch_list = std::move(remaining_patch_list);
-      net_iter++;
-    }
-  }
+  splitRepairBoxResultBatch(dr_model, std::span(&dr_box, 1));
 }
 
 void DetailedRouter::buildRepairNetEnvironment(DRModel& dr_model, DRBox& dr_box)
 {
-  Die& die = RTDM.getDatabase().get_die();
-  int32_t detection_distance = RTDM.getDatabase().get_detection_distance();
-  PlanarRect query_rect = RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(dr_box.get_box_rect().get_real_rect(), detection_distance), die.get_real_rect());
+  buildRepairNetEnvironmentBatch(dr_model, std::span(&dr_box, 1));
+}
 
-  for (auto& [net_idx, segment_list] : dr_model.get_curr_result().get_net_detailed_result_map()) {
-    for (Segment<LayerCoord>& segment : segment_list) {
-      bool is_overlapped = false;
-      for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
-        if (RTUTIL.isOpenOverlap(query_rect, net_shape.get_rect())) {
-          is_overlapped = true;
-          break;
+namespace {
+
+class RepairBoxGrid
+{
+ public:
+  explicit RepairBoxGrid(const std::vector<PlanarRect>& rects)
+      : _bounds(rects.front()), _side(static_cast<size_t>(std::ceil(std::sqrt(rects.size())))), _buckets(_side * _side)
+  {
+    for (const auto& rect : rects) {
+      _bounds.set_ll(std::min(_bounds.get_ll_x(), rect.get_ll_x()), std::min(_bounds.get_ll_y(), rect.get_ll_y()));
+      _bounds.set_ur(std::max(_bounds.get_ur_x(), rect.get_ur_x()), std::max(_bounds.get_ur_y(), rect.get_ur_y()));
+    }
+    _step_x = (int64_t(_bounds.get_ur_x()) - _bounds.get_ll_x()) / _side + 1;
+    _step_y = (int64_t(_bounds.get_ur_y()) - _bounds.get_ll_y()) / _side + 1;
+    for (size_t i = 0; i < rects.size(); ++i) {
+      for (size_t x = bucketX(rects[i].get_ll_x()); x <= bucketX(rects[i].get_ur_x()); ++x) {
+        for (size_t y = bucketY(rects[i].get_ll_y()); y <= bucketY(rects[i].get_ur_y()); ++y) {
+          _buckets[x * _side + y].push_back(i);
         }
       }
-      if (is_overlapped) {
-        dr_box.get_net_env_result_map()[net_idx].push_back(&segment);
+    }
+  }
+
+  const std::vector<size_t>& at(const PlanarCoord& coord) const
+  {
+    return _buckets[bucketX(coord.get_x()) * _side + bucketY(coord.get_y())];
+  }
+
+  bool contains(const PlanarCoord& coord) const { return RTUTIL.isInside(_bounds, coord); }
+  bool overlaps(const PlanarRect& rect) const { return RTUTIL.isClosedOverlap(_bounds, rect); }
+
+  template <typename Visit>
+  void forCandidates(const PlanarRect& rect, Visit visit) const
+  {
+    if (!RTUTIL.hasRegularRect(rect, _bounds)) {
+      return;
+    }
+    const auto clipped = RTUTIL.getRegularRect(rect, _bounds);
+    const size_t x_hi = bucketX(clipped.get_ur_x());
+    const size_t y_hi = bucketY(clipped.get_ur_y());
+    for (size_t x = bucketX(clipped.get_ll_x()); x <= x_hi; ++x) {
+      for (size_t y = bucketY(clipped.get_ll_y()); y <= y_hi; ++y) {
+        for (size_t i : _buckets[x * _side + y]) {
+          visit(i);
+        }
       }
     }
   }
-  for (auto& [net_idx, patch_list] : dr_model.get_curr_result().get_net_detailed_patch_map()) {
-    for (EXTLayerRect& patch : patch_list) {
-      if (RTUTIL.isOpenOverlap(query_rect, patch.get_real_rect())) {
-        dr_box.get_net_env_patch_map()[net_idx].push_back(&patch);
+
+ private:
+  size_t bucketX(int32_t x) const { return (int64_t(x) - _bounds.get_ll_x()) / _step_x; }
+  size_t bucketY(int32_t y) const { return (int64_t(y) - _bounds.get_ll_y()) / _step_y; }
+
+  PlanarRect _bounds;
+  size_t _side;
+  int64_t _step_x;
+  int64_t _step_y;
+  std::vector<std::vector<size_t>> _buckets;
+};
+
+}
+
+int32_t DetailedRouter::getMaxViaShapeReach()
+{
+  int32_t reach = 0;
+  const auto include = [&](const PlanarRect& rect) {
+    reach = std::max({reach, std::abs(rect.get_ll_x()), std::abs(rect.get_ll_y()), std::abs(rect.get_ur_x()), std::abs(rect.get_ur_y())});
+  };
+  for (auto& layer : RTDM.getDatabase().get_layer_via_master_list()) {
+    for (auto& master : layer) {
+      include(master.get_above_enclosure());
+      include(master.get_below_enclosure());
+      for (const auto& cut : master.get_cut_shape_list()) {
+        include(cut);
       }
     }
   }
+  return reach;
+}
+
+std::vector<int32_t> DetailedRouter::collectRepairWaveNets(DRModel& dr_model, std::span<DRBox> boxes)
+{
+  if (boxes.empty()) {
+    return {};
+  }
+  std::vector<PlanarRect> rects;
+  rects.reserve(boxes.size());
+  for (auto& box : boxes) {
+    rects.push_back(box.get_box_rect().get_real_rect());
+  }
+  const RepairBoxGrid grid(rects);
+  auto& result = dr_model.get_curr_result();
+  std::vector<int32_t> candidates;
+  const auto collect = [&](const auto& nets, auto overlaps) {
+    using Entry = typename std::remove_reference_t<decltype(nets)>::value_type;
+    std::vector<const Entry*> jobs;
+    jobs.reserve(nets.size());
+    for (const auto& entry : nets) {
+      if (!entry.second.empty()) {
+        jobs.push_back(&entry);
+      }
+    }
+    std::vector<uint8_t> selected(jobs.size());
+#pragma omp parallel for schedule(dynamic, 64)
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      selected[i] = std::ranges::any_of(jobs[i]->second, overlaps);
+    }
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      if (selected[i]) {
+        candidates.push_back(jobs[i]->first);
+      }
+    }
+  };
+  collect(result.get_net_detailed_result_map(), [&](const auto& segment) {
+    const auto& a = segment.get_first();
+    const auto& b = segment.get_second();
+    const PlanarRect bounds(std::min(a.get_x(), b.get_x()), std::min(a.get_y(), b.get_y()), std::max(a.get_x(), b.get_x()),
+                            std::max(a.get_y(), b.get_y()));
+    bool overlaps = false;
+    grid.forCandidates(bounds, [&](size_t i) { overlaps |= RTUTIL.isClosedOverlap(rects[i], bounds); });
+    return overlaps;
+  });
+  collect(result.get_net_detailed_patch_map(), [&](const auto& patch) {
+    const auto center = patch.get_real_rect().getMidPoint();
+    return grid.contains(center) && std::ranges::any_of(grid.at(center), [&](size_t i) { return RTUTIL.isInside(rects[i], center); });
+  });
+  std::ranges::sort(candidates);
+  candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+  return candidates;
+}
+
+void DetailedRouter::splitRepairBoxResultBatch(DRModel& dr_model, std::span<DRBox> dr_box_list, const std::vector<int32_t>* candidates)
+{
+  if (dr_box_list.empty()) {
+    return;
+  }
+  auto& model_result = dr_model.get_curr_result();
+  model_result.bumpGeometryVersion();
+  model_result.invalidateFullRouteViolations();
+  std::vector<PlanarRect> rects;
+  rects.reserve(dr_box_list.size());
+  for (auto& box : dr_box_list) {
+    box.invalidateDRCCacheOwn();
+    rects.push_back(box.get_box_rect().get_real_rect());
+  }
+  const RepairBoxGrid grid(rects);
+  std::vector<std::mutex> locks(dr_box_list.size());
+  const auto split = [&](auto& nets, auto midpoint, auto get_owned) {
+    using List = typename std::remove_reference_t<decltype(nets)>::mapped_type;
+    std::vector<std::pair<int32_t, List*>> jobs;
+    jobs.reserve(candidates ? candidates->size() : nets.size());
+    visitNetEntries(nets, candidates, [&](int32_t net, auto& list) { jobs.emplace_back(net, &list); });
+#pragma omp parallel for schedule(dynamic, 64)
+    for (size_t k = 0; k < jobs.size(); ++k) {
+      auto [net, list] = jobs[k];
+      auto retained = list->begin();
+      for (auto item = list->begin(); item != list->end(); ++item) {
+        const auto center = midpoint(*item);
+        bool moved = false;
+        if (grid.contains(center)) {
+          // Visit boxes in index order so a midpoint on a shared boundary has one deterministic owner.
+          for (size_t i : grid.at(center)) {
+            if (RTUTIL.isInside(rects[i], center)) {
+              std::lock_guard lock(locks[i]);
+              get_owned(dr_box_list[i].get_curr_result())[net].push_back(std::move(*item));
+              moved = true;
+              break;
+            }
+          }
+        }
+        if (!moved) {
+          if (retained != item) {
+            *retained = std::move(*item);
+          }
+          ++retained;
+        }
+      }
+      list->erase(retained, list->end());
+    }
+    for (auto [net, list] : jobs) {
+      if (list->empty()) {
+        nets.erase(net);
+      }
+    }
+  };
+  split(
+      model_result.get_net_detailed_result_map(),
+      [](const auto& segment) {
+        const auto& a = segment.get_first();
+        const auto& b = segment.get_second();
+        return PlanarCoord((a.get_x() + b.get_x()) / 2, (a.get_y() + b.get_y()) / 2);
+      },
+      [](DRBoxResult& result) -> auto& { return result.get_net_own_result_map(); });
+  split(
+      model_result.get_net_detailed_patch_map(), [](const auto& patch) { return patch.get_real_rect().getMidPoint(); },
+      [](DRBoxResult& result) -> auto& { return result.get_net_own_patch_map(); });
+}
+
+void DetailedRouter::buildRepairNetEnvironmentBatch(DRModel& dr_model, std::span<DRBox> dr_box_list, int32_t minimum_halo, bool exact_query)
+{
+  if (dr_box_list.empty()) {
+    return;
+  }
+  auto& database = RTDM.getDatabase();
+  const auto& die = database.get_die().get_real_rect();
+  const int32_t distance = std::max(minimum_halo, database.get_detection_distance());
+  const int32_t via_reach = getMaxViaShapeReach();
+  const auto& routing_layers = database.get_routing_layer_list();
+  std::vector<PlanarRect> queries;
+  queries.reserve(dr_box_list.size());
+  for (auto& box : dr_box_list) {
+    box.invalidateDRCCache();
+    const auto& rect = box.get_box_rect().get_real_rect();
+    queries.push_back(exact_query ? rect : RTUTIL.getRegularRect(RTUTIL.getEnlargedRect(rect, distance), die));
+  }
+  const RepairBoxGrid grid(queries);
+  std::vector<std::mutex> locks(dr_box_list.size());
+  auto& result = dr_model.get_curr_result();
+  const auto collect = [&](auto& nets, auto gather, auto env_map) {
+    using Entry = typename std::remove_reference_t<decltype(nets)>::value_type;
+    std::vector<Entry*> jobs;
+    jobs.reserve(nets.size());
+    for (auto& entry : nets) {
+      if (!entry.second.empty()) {
+        jobs.push_back(&entry);
+      }
+    }
+#pragma omp parallel
+    {
+      std::vector<size_t> matches;
+#pragma omp for schedule(dynamic, 64)
+      for (size_t k = 0; k < jobs.size(); ++k) {
+        auto& [net, geometry] = *jobs[k];
+        for (auto& item : geometry) {
+          matches.clear();
+          gather(net, item, [&](const PlanarRect& shape) {
+            grid.forCandidates(shape, [&](size_t i) {
+              const bool overlaps = exact_query || minimum_halo > 0 ? RTUTIL.isClosedOverlap(queries[i], shape)
+                                                                    : RTUTIL.isOpenOverlap(queries[i], shape);
+              if (overlaps) {
+                matches.push_back(i);
+              }
+            });
+          });
+          std::ranges::sort(matches);
+          for (size_t i : std::ranges::subrange(matches.begin(), std::unique(matches.begin(), matches.end()))) {
+            std::lock_guard lock(locks[i]);
+            env_map(dr_box_list[i])[net].push_back(&item);
+          }
+        }
+      }
+    }
+  };
+  collect(result.get_net_detailed_result_map(), [&](int32_t net, auto& segment, auto add_shape) {
+    const auto& a = segment.get_first();
+    const auto& b = segment.get_second();
+    if (a.get_layer_idx() == b.get_layer_idx()) {
+      add_shape(RTUTIL.getEnlargedRect(a, b, routing_layers[a.get_layer_idx()].get_min_width() / 2));
+    } else if (grid.overlaps(RTUTIL.getEnlargedRect(a, a, via_reach))) {
+      // Center layer-changing segment shapes on the first endpoint.
+      for (const auto& shape : RTDM.getNetDetailedShapeList(net, segment)) {
+        add_shape(shape.get_rect());
+      }
+    }
+  }, [](DRBox& box) -> auto& { return box.get_net_env_result_map(); });
+  collect(result.get_net_detailed_patch_map(), [](int32_t, const auto& patch, auto add_shape) {
+    add_shape(patch.get_real_rect());
+  }, [](DRBox& box) -> auto& { return box.get_net_env_patch_map(); });
 }
 
 void DetailedRouter::buildRepairRouteViolation(DRModel& dr_model, DRBox& dr_box)
@@ -3565,6 +4964,10 @@ void DetailedRouter::buildRepairRouteViolation(DRModel& dr_model, DRBox& dr_box)
 void DetailedRouter::updateRepairDRModel(DRModel& dr_model, DRBoxResult& box_result)
 {
   DRModelResult& model_result = dr_model.get_curr_result();
+  if (!box_result.get_net_own_result_map().empty() || !box_result.get_net_own_patch_map().empty()) {
+    model_result.bumpGeometryVersion();
+    model_result.invalidateFullRouteViolations();
+  }
   for (auto& [net_idx, segment_list] : box_result.get_net_own_result_map()) {
     std::vector<Segment<LayerCoord>>& model_segment_list = model_result.get_net_detailed_result_map()[net_idx];
     model_segment_list.insert(model_segment_list.end(), std::make_move_iterator(segment_list.begin()), std::make_move_iterator(segment_list.end()));
@@ -3577,14 +4980,15 @@ void DetailedRouter::updateRepairDRModel(DRModel& dr_model, DRBoxResult& box_res
   box_result.get_net_own_patch_map().clear();
 }
 
-void DetailedRouter::patchFinalMinArea(DRModel& dr_model)
+void DetailedRouter::patchFinalMinArea(DRModel& dr_model, const DRMiddleRepairScope* scope, const std::function<void(int32_t)>& before_patch)
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 
   std::vector<Violation> min_area_violation_list;
   for (const Violation& violation : dr_model.get_curr_result().get_route_violation_list()) {
-    if (violation.get_violation_type() == ViolationType::kMinimumArea) {
+    if (violation.get_violation_type() == ViolationType::kMinimumArea
+        && touchesMiddleRepairScope(dr_model, violation.get_violation_shape().get_real_rect(), scope)) {
       min_area_violation_list.push_back(violation);
     }
   }
@@ -3599,35 +5003,70 @@ void DetailedRouter::patchFinalMinArea(DRModel& dr_model)
   RTLOG.info(Loc::current(), "Patching ", patch_box_rect_list.size(), " minimum-area boxes in ", patch_box_wave_list.size(), " waves with ",
              expand_size, " GCell expansion");
 
+  const bool regional = dr_model.get_dr_net_list().size() > kDRMegaNetThreshold;
+  using Entry = std::pair<BGRectInt, size_t>;
+  bgi::rtree<Entry, bgi::quadratic<16>> patch_boxes;
+  auto& axis = RTDM.getDatabase().get_gcell_axis();
+  for (size_t i = 0; i < patch_box_rect_list.size(); ++i) {
+    patch_boxes.insert({RTUTIL.convertToBGRectInt(RTUTIL.getRealRectByGCell(patch_box_rect_list[i], axis)), i});
+  }
+  std::vector<std::vector<Violation>> box_violations(patch_box_rect_list.size());
+  for (const auto& violation : min_area_violation_list) {
+    const auto bounds = RTUTIL.convertToBGRectInt(violation.get_violation_shape().get_real_rect());
+    for (auto box = patch_boxes.qbegin(bgi::intersects(bounds)); box != patch_boxes.qend(); ++box) {
+      box_violations[box->second].push_back(violation);
+    }
+  }
+  std::vector<PlanarRect> modified_rects;
   size_t new_patch_num = 0;
   for (std::vector<size_t>& patch_box_idx_list : patch_box_wave_list) {
     std::vector<DRBoxResult> box_result_list(patch_box_idx_list.size());
+    std::vector<DRBox> boxes(patch_box_idx_list.size());
+    for (size_t box_pos = 0; box_pos < boxes.size(); ++box_pos) {
+      const size_t box_idx = patch_box_idx_list[box_pos];
+      initRepairDRBox(dr_model, boxes[box_pos], patch_box_rect_list[box_idx], dr_model.get_iter(), static_cast<int32_t>(box_idx));
+    }
+    // Original segments and patches remain in the model and are borrowed for the wave.
+    buildRepairNetEnvironmentBatch(dr_model, boxes);
 #pragma omp parallel for schedule(dynamic, 1)
-    for (size_t box_pos = 0; box_pos < patch_box_idx_list.size(); box_pos++) {
-      size_t box_idx = patch_box_idx_list[box_pos];
-      DRBox dr_box;
-      initRepairDRBox(dr_model, dr_box, patch_box_rect_list[box_idx], dr_model.get_iter(), static_cast<int32_t>(box_idx));
-      // Original segments and patches remain in the model and are borrowed for this box.
-      buildRepairNetEnvironment(dr_model, dr_box);
-      buildFinalPatchBox(dr_model, dr_box, min_area_violation_list);
+    for (size_t box_pos = 0; box_pos < boxes.size(); ++box_pos) {
+      DRBox& dr_box = boxes[box_pos];
+      const auto& violations = box_violations[patch_box_idx_list[box_pos]];
+      buildFinalPatchBox(dr_model, dr_box, violations);
       if (!dr_box.get_dr_task_list().empty()) {
         buildFixedRect(dr_box);
         buildDRBoxGraph(dr_box);
-        patchFinalMinArea(dr_box, min_area_violation_list);
+        patchFinalMinArea(dr_box, violations);
       }
       box_result_list[box_pos] = std::move(dr_box.get_curr_result());
       freeDRBox(dr_box);
     }
-    for (DRBoxResult& box_result : box_result_list) {
+    for (size_t box_pos = 0; box_pos < box_result_list.size(); ++box_pos) {
+      DRBoxResult& box_result = box_result_list[box_pos];
+      const size_t previous_patch_num = new_patch_num;
       for (const auto& [net_idx, patch_list] : box_result.get_net_own_patch_map()) {
         new_patch_num += patch_list.size();
+        if (before_patch && !patch_list.empty()) {
+          before_patch(net_idx);
+        }
+      }
+      if (regional && new_patch_num > previous_patch_num) {
+        for (const auto& [net_idx, patches] : box_result.get_net_own_patch_map()) {
+          for (const auto& patch : patches) {
+            modified_rects.push_back(patch.get_real_rect());
+          }
+        }
       }
       updateRepairDRModel(dr_model, box_result);
     }
   }
 
   if (new_patch_num > 0) {
-    updateViolation(dr_model);
+    if (regional) {
+      updateViolationForRegions(dr_model, modified_rects);
+    } else {
+      updateViolation(dr_model);
+    }
   }
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -3636,32 +5075,28 @@ void DetailedRouter::patchFinalMinArea(DRModel& dr_model)
 std::vector<std::vector<size_t>> DetailedRouter::buildPatchBoxWaveList(const std::vector<PlanarRect>& patch_box_rect_list)
 {
   std::vector<std::vector<size_t>> patch_box_wave_list;
-  std::vector<std::vector<PlanarRect>> wave_box_rect_list;
-  for (size_t box_idx = 0; box_idx < patch_box_rect_list.size(); box_idx++) {
-    const PlanarRect& box_rect = patch_box_rect_list[box_idx];
-    bool is_inserted = false;
-    for (size_t wave_idx = 0; wave_idx < patch_box_wave_list.size(); wave_idx++) {
-      bool is_overlapped = false;
-      for (const PlanarRect& other_box_rect : wave_box_rect_list[wave_idx]) {
-        if (RTUTIL.isClosedOverlap(box_rect, other_box_rect)) {
-          is_overlapped = true;
-          break;
-        }
-      }
-      if (is_overlapped) {
-        continue;
-      }
-      patch_box_wave_list[wave_idx].push_back(box_idx);
-      wave_box_rect_list[wave_idx].push_back(box_rect);
-      is_inserted = true;
-      break;
+  using Entry = std::pair<BGRectInt, size_t>;
+  bgi::rtree<Entry, bgi::quadratic<16>> assigned;
+  std::vector<size_t> blocked;
+  for (size_t box_idx = 0; box_idx < patch_box_rect_list.size(); ++box_idx) {
+    const auto bounds = RTUTIL.convertToBGRectInt(patch_box_rect_list[box_idx]);
+    blocked.clear();
+    for (auto hit = assigned.qbegin(bgi::intersects(bounds)); hit != assigned.qend(); ++hit) {
+      blocked.push_back(hit->second);
     }
-    if (!is_inserted) {
+    std::ranges::sort(blocked);
+    size_t wave = 0;
+    for (size_t used : blocked) {
+      if (used > wave) {
+        break;
+      }
+      wave += used == wave;
+    }
+    if (wave == patch_box_wave_list.size()) {
       patch_box_wave_list.emplace_back();
-      wave_box_rect_list.emplace_back();
-      patch_box_wave_list.back().push_back(box_idx);
-      wave_box_rect_list.back().push_back(box_rect);
     }
+    patch_box_wave_list[wave].push_back(box_idx);
+    assigned.insert({bounds, wave});
   }
   return patch_box_wave_list;
 }
@@ -3669,26 +5104,23 @@ std::vector<std::vector<size_t>> DetailedRouter::buildPatchBoxWaveList(const std
 void DetailedRouter::patchFinalMinArea(DRBox& dr_box, const std::vector<Violation>& min_area_violation_list)
 {
   int32_t detection_distance = RTDM.getDatabase().get_detection_distance();
+  std::unordered_map<int32_t, std::map<int32_t, PlanarRect>> regions_by_net;
+  for (const auto& violation : min_area_violation_list) {
+    if (!isBoxMinAreaViolation(dr_box, violation)) {
+      continue;
+    }
+    const auto& shape = violation.get_violation_shape();
+    const auto region = RTUTIL.getEnlargedRect(shape.get_real_rect(), detection_distance);
+    for (int32_t net : violation.get_violation_net_set()) {
+      auto [entry, inserted] = regions_by_net[net].emplace(shape.get_layer_idx(), region);
+      if (!inserted) {
+        ids::extendRegionBounds(entry->second, region);
+      }
+    }
+  }
   for (int32_t task_idx : dr_box.get_task_order_list()) {
     DRTask* dr_task = &dr_box.get_dr_task_list()[task_idx];
-    std::map<int32_t, PlanarRect> layer_region_map;
-    for (const Violation& violation : min_area_violation_list) {
-      if (!isBoxMinAreaViolation(dr_box, violation)) {
-        continue;
-      }
-      if (!RTUTIL.exist(violation.get_violation_net_set(), dr_task->get_net_idx())) {
-        continue;
-      }
-      const EXTLayerRect& violation_shape = violation.get_violation_shape();
-      PlanarRect region = RTUTIL.getEnlargedRect(violation_shape.get_real_rect(), detection_distance);
-      auto [iter, inserted] = layer_region_map.emplace(violation_shape.get_layer_idx(), region);
-      if (inserted) {
-        continue;
-      }
-      PlanarRect& bbox = iter->second;
-      bbox.set_ll(std::min(bbox.get_ll_x(), region.get_ll_x()), std::min(bbox.get_ll_y(), region.get_ll_y()));
-      bbox.set_ur(std::max(bbox.get_ur_x(), region.get_ur_x()), std::max(bbox.get_ur_y(), region.get_ur_y()));
-    }
+    const auto& layer_region_map = regions_by_net[dr_task->get_net_idx()];
     if (layer_region_map.empty()) {
       RTLOG.error(Loc::current(), "The final minimum-area patch task has no matching violation, net_idx: ", dr_task->get_net_idx());
     }
@@ -3740,9 +5172,12 @@ void DetailedRouter::buildFinalPatchBox(DRModel& dr_model, DRBox& dr_box, const 
 
 void DetailedRouter::uploadDRModel(DRModel& dr_model)
 {
-  RTDM.getDatabase().get_net_detailed_result_map() = std::move(dr_model.get_curr_result().get_net_detailed_result_map());
-  RTDM.getDatabase().get_net_detailed_patch_map() = std::move(dr_model.get_curr_result().get_net_detailed_patch_map());
-  RTDM.replaceViolationRTree(dr_model.get_curr_result().get_route_violation_list());
+  auto& result = dr_model.get_curr_result();
+  result.invalidateFullRouteViolations();
+  result.bumpGeometryVersion();
+  RTDM.getDatabase().get_net_detailed_result_map() = std::move(result.get_net_detailed_result_map());
+  RTDM.getDatabase().get_net_detailed_patch_map() = std::move(result.get_net_detailed_patch_map());
+  RTDM.replaceViolationRTree(result.get_route_violation_list());
 }
 
 #if 1  // update graph
@@ -3773,32 +5208,36 @@ void DetailedRouter::updateRoutedRectToGraph(DRBox& dr_box, ChangeType change_ty
   updateNetShapeToGraph(dr_box, change_type, net_shape, false);
 }
 
-void DetailedRouter::addRouteViolationToGraph(DRBox& dr_box, Violation& violation)
+void DetailedRouter::addRouteViolationToGraph(DRBox& dr_box, Violation& violation, bool allow_multi_net)
 {
+  if (!violation.get_is_routing()) {
+    return;
+  }
+  const bool include_multi_net = allow_multi_net;
   const std::set<int32_t>& violation_net_set = violation.get_violation_net_set();
+  const auto& own_result_map = dr_box.get_curr_result().get_net_own_result_map();
   std::set<int32_t> target_net_set;
-  if (dr_box.get_dr_iter_param()->get_all_violation_update()) {
+  if (include_multi_net) {
     for (int32_t net_idx : violation_net_set) {
-      if (net_idx != -1) {
+      if (net_idx != -1 && own_result_map.contains(net_idx)) {
         target_net_set.insert(net_idx);
       }
     }
-  } else if (violation_net_set.size() == 1 && *violation_net_set.begin() != -1) {
-    target_net_set.insert(*violation_net_set.begin());
+  } else if (violation_net_set.size() == 1) {
+    const int32_t net_idx = *violation_net_set.begin();
+    if (net_idx != -1 && own_result_map.contains(net_idx)) {
+      target_net_set.insert(net_idx);
+    }
   }
   if (target_net_set.empty()) {
     return;
   }
   LayerRect searched_rect = violation.get_violation_shape().get_real_rect();
-  if (violation.get_is_routing()) {
-    searched_rect.set_layer_idx(violation.get_violation_shape().get_layer_idx());
-  } else {
-    RTLOG.error(Loc::current(), "The violation layer is cut!");
-  }
+  searched_rect.set_layer_idx(violation.get_violation_shape().get_layer_idx());
   std::vector<Segment<LayerCoord>> overlap_segment_list;
   std::set<int32_t> found_net_set;
   int32_t searched_times = 0;
-  constexpr int32_t max_searched_times = 3;
+  const int32_t max_searched_times = dr_box.get_dr_iter_param()->get_all_violation_update() ? 2 : 1;
   while (true) {
     searched_rect.set_rect(RTUTIL.getEnlargedRect(searched_rect, RTDM.getOnlyPitch()));
     searched_times++;
@@ -3836,7 +5275,7 @@ void DetailedRouter::addRouteViolationToGraph(DRBox& dr_box, Violation& violatio
 void DetailedRouter::addRouteViolationToGraph(DRBox& dr_box, LayerRect& searched_rect, std::vector<Segment<LayerCoord>>& overlap_segment_list)
 {
   ScaleAxis& box_track_axis = dr_box.get_box_track_axis();
-  std::vector<GridMap<DRNode>>& layer_node_map = dr_box.get_layer_node_map();
+  DRBoxGraph& graph = dr_box.get_box_graph();
 
   for (Segment<LayerCoord>& overlap_segment : overlap_segment_list) {
     LayerCoord& first_coord = overlap_segment.get_first();
@@ -3849,7 +5288,7 @@ void DetailedRouter::addRouteViolationToGraph(DRBox& dr_box, LayerRect& searched
       continue;
     }
     PlanarRect grid_rect = RTUTIL.getTrackGrid(real_rect, box_track_axis);
-    std::map<int32_t, std::set<DRNode*>> distance_node_map;
+    std::map<int32_t, std::set<uint32_t>> distance_node_map;
     {
       int32_t first_layer_idx = first_coord.get_layer_idx();
       int32_t second_layer_idx = second_coord.get_layer_idx();
@@ -3857,20 +5296,21 @@ void DetailedRouter::addRouteViolationToGraph(DRBox& dr_box, LayerRect& searched
       for (int32_t layer_idx = first_layer_idx; layer_idx <= second_layer_idx; layer_idx++) {
         for (int32_t x = grid_rect.get_ll_x(); x <= grid_rect.get_ur_x(); x++) {
           for (int32_t y = grid_rect.get_ll_y(); y <= grid_rect.get_ur_y(); y++) {
-            DRNode* dr_node = &layer_node_map[layer_idx][x][y];
-            if (searched_rect.get_layer_idx() != dr_node->get_layer_idx()) {
+            if (searched_rect.get_layer_idx() != layer_idx) {
               continue;
             }
+            const uint32_t id = graph.nodeId(layer_idx, x, y);
+            const PlanarCoord coord = graph.getPlanarCoord(id);
             int32_t distance = 0;
-            if (!RTUTIL.isInside(searched_rect.get_rect(), dr_node->get_planar_coord())) {
-              distance = RTUTIL.getManhattanDistance(searched_rect.getMidPoint(), dr_node->get_planar_coord());
+            if (!RTUTIL.isInside(searched_rect.get_rect(), coord)) {
+              distance = RTUTIL.getManhattanDistance(searched_rect.getMidPoint(), coord);
             }
-            distance_node_map[distance].insert(dr_node);
+            distance_node_map[distance].insert(id);
           }
         }
       }
     }
-    std::set<DRNode*> valid_node_set;
+    std::set<uint32_t> valid_node_set;
     if (!distance_node_map[0].empty()) {
       valid_node_set = distance_node_map[0];
     } else {
@@ -3881,19 +5321,23 @@ void DetailedRouter::addRouteViolationToGraph(DRBox& dr_box, LayerRect& searched
         }
       }
     }
-    Orientation orientation = RTUTIL.getOrientation(first_coord, second_coord);
-    Orientation oppo_orientation = RTUTIL.getOppositeOrientation(orientation);
-    for (DRNode* valid_node : valid_node_set) {
-      if (LayerCoord(*valid_node) != first_coord) {
-        valid_node->addViolationNumber(oppo_orientation);
-        if (DRNode* neighbor_node = valid_node->getNeighborNode(oppo_orientation)) {
-          neighbor_node->addViolationNumber(orientation);
+    const Orientation orientation = RTUTIL.getOrientation(first_coord, second_coord);
+    const uint8_t o = DRBoxGraph::orientationIndex(orientation);
+    const uint8_t opposite = DRBoxGraph::orientationIndex(RTUTIL.getOppositeOrientation(orientation));
+    for (uint32_t id : valid_node_set) {
+      const LayerCoord coord = graph.getCoord(id);
+      if (coord != first_coord) {
+        graph.addViolationNumber(id, opposite);
+        const uint32_t neighbor = graph.neighborId(id, opposite);
+        if (neighbor != kInvalidDRNodeId) {
+          graph.addViolationNumber(neighbor, o);
         }
       }
-      if (LayerCoord(*valid_node) != second_coord) {
-        valid_node->addViolationNumber(orientation);
-        if (DRNode* neighbor_node = valid_node->getNeighborNode(orientation)) {
-          neighbor_node->addViolationNumber(oppo_orientation);
+      if (coord != second_coord) {
+        graph.addViolationNumber(id, o);
+        const uint32_t neighbor = graph.neighborId(id, o);
+        if (neighbor != kInvalidDRNodeId) {
+          graph.addViolationNumber(neighbor, opposite);
         }
       }
     }
@@ -3911,200 +5355,162 @@ void DetailedRouter::updateNetShapeToGraph(DRBox& dr_box, ChangeType change_type
 
 void DetailedRouter::updateRoutingNetShapeToGraph(DRBox& dr_box, ChangeType change_type, NetShape& net_shape, bool is_fixed)
 {
-  std::array<std::pair<int32_t, int32_t>, 2> spacing_pair_list = getRoutingSpacingPairList(net_shape);
-  updateRoutingNetShapeToGraph(dr_box, change_type, net_shape, is_fixed,
-                               std::vector<std::pair<int32_t, int32_t>>(spacing_pair_list.begin(), spacing_pair_list.end()));
+  const auto spacing_pair_list = getRoutingSpacingPairList(net_shape);
+  updateRoutingNetShapeToGraph(dr_box, change_type, net_shape, is_fixed, spacing_pair_list);
 }
 
 void DetailedRouter::updateRoutingNetShapeToGraph(DRBox& dr_box, ChangeType change_type, NetShape& net_shape, bool is_fixed,
-                                                  const std::vector<std::pair<int32_t, int32_t>>& spacing_pair_list)
+                                                  std::span<const std::pair<int32_t, int32_t>> spacing_pair_list)
 {
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-  std::map<int32_t, PlanarRect>& layer_enclosure_map = RTDM.getDatabase().get_layer_enclosure_map();
   if (!net_shape.get_is_routing()) {
     RTLOG.error(Loc::current(), "The type of net_shape is cut!");
   }
-  int32_t layer_idx = net_shape.get_layer_idx();
-  RoutingLayer& routing_layer = routing_layer_list[layer_idx];
-  int32_t half_wire_width = routing_layer.get_min_width() / 2;
-  PlanarRect& enclosure = layer_enclosure_map[layer_idx];
-  int32_t enclosure_half_x_span = enclosure.getXSpan() / 2;
-  int32_t enclosure_half_y_span = enclosure.getYSpan() / 2;
+  const int32_t layer_idx = net_shape.get_layer_idx();
+  const int32_t net_idx = net_shape.get_net_idx();
+  const PlanarRect& shape_rect = net_shape.get_rect();
+  DRBoxGraph& graph = dr_box.get_box_graph();
+  const auto& half_spans = graph.layerEnclosureHalfSpans();
+  const auto [enclosure_half_x_span, enclosure_half_y_span] = [&] {
+    if (!half_spans.empty()) {
+      return half_spans[layer_idx];
+    }
+    const auto& enclosure = RTDM.getDatabase().get_layer_enclosure_map()[layer_idx];
+    return std::pair{enclosure.getXSpan() / 2, enclosure.getYSpan() / 2};
+  }();
 
-  for (auto& [x_spacing, y_spacing] : spacing_pair_list) {
-    int32_t enlarged_x_size = half_wire_width + x_spacing - 1;
-    int32_t enlarged_y_size = half_wire_width + y_spacing - 1;
-    PlanarRect planar_enlarged_rect = RTUTIL.getEnlargedRect(net_shape.get_rect(), enlarged_x_size, enlarged_y_size, enlarged_x_size, enlarged_y_size);
-    updatePlanarRectToGraph(dr_box, change_type, net_shape.get_net_idx(), layer_idx, planar_enlarged_rect, is_fixed);
+  const auto pruned_pairs = pruneRoutingSpacingPairs(spacing_pair_list);
+  if (graph.layerParam(layer_idx).routing_hv) {
+    const int32_t half_wire_width = RTDM.getDatabase().get_routing_layer_list()[layer_idx].get_min_width() / 2;
+    auto planar_pairs = pruned_pairs;
+    if (pruned_pairs.size() < spacing_pair_list.size()) {
+      const auto& [x, y] = pruned_pairs.data() == spacing_pair_list.data() ? spacing_pair_list.back() : spacing_pair_list.front();
+      const int32_t ex = half_wire_width + x - 1;
+      const int32_t ey = half_wire_width + y - 1;
+      // The planar track lookup can emit a predecessor edge even for an inverted rectangle.
+      if (RTUTIL.getEnlargedRect(shape_rect, ex, ey, ex, ey).isIncorrect()) {
+        planar_pairs = spacing_pair_list;
+      }
+    }
+    for (const auto& [x_spacing, y_spacing] : planar_pairs) {
+      int32_t enlarged_x_size = half_wire_width + x_spacing - 1;
+      int32_t enlarged_y_size = half_wire_width + y_spacing - 1;
+      const PlanarRect planar_enlarged_rect = RTUTIL.getEnlargedRect(shape_rect, enlarged_x_size, enlarged_y_size, enlarged_x_size, enlarged_y_size);
+      updatePlanarRectToGraph(dr_box, change_type, net_idx, layer_idx, planar_enlarged_rect, is_fixed);
+    }
   }
-  for (auto& [x_spacing, y_spacing] : spacing_pair_list) {
+  for (const auto& [x_spacing, y_spacing] : pruned_pairs) {
     int32_t enlarged_x_size = enclosure_half_x_span + x_spacing - 1;
     int32_t enlarged_y_size = enclosure_half_y_span + y_spacing - 1;
-    PlanarRect space_enlarged_rect = RTUTIL.getEnlargedRect(net_shape.get_rect(), enlarged_x_size, enlarged_y_size, enlarged_x_size, enlarged_y_size);
-    updateViaRectToGraph(dr_box, change_type, net_shape.get_net_idx(), layer_idx, space_enlarged_rect, is_fixed);
+    const PlanarRect space_enlarged_rect = RTUTIL.getEnlargedRect(shape_rect, enlarged_x_size, enlarged_y_size, enlarged_x_size, enlarged_y_size);
+    updateViaRectToGraph(dr_box, change_type, net_idx, layer_idx, space_enlarged_rect, is_fixed);
   }
+}
+
+namespace {
+
+template <typename UpdateRect>
+void dispatchGraphNetUpdate(DRBoxGraph& graph, ChangeType change_type, int32_t net_idx, bool is_fixed, const UpdateRect& update_rect)
+{
+  if (change_type == ChangeType::kAdd) {
+    if (is_fixed) {
+      update_rect([&](uint32_t id, uint8_t o) { graph.addFixedRectNet(id, o, net_idx); });
+    } else {
+      update_rect([&](uint32_t id, uint8_t o) { graph.addRoutedRectNet(id, o, net_idx); });
+    }
+  } else if (change_type == ChangeType::kDel) {
+    if (is_fixed) {
+      update_rect([&](uint32_t id, uint8_t o) { graph.delFixedRectNet(id, o, net_idx); });
+    } else {
+      update_rect([&](uint32_t id, uint8_t o) { graph.delRoutedRectNet(id, o, net_idx); });
+    }
+  }
+}
+
+template <typename UpdateNet>
+void updateGraphRectEdges(const DRBoxGraph& graph, int32_t layer_idx, const PlanarRect& grid_rect, uint8_t o, const UpdateNet& update_net)
+{
+  if (grid_rect.get_ll_x() < 0 || grid_rect.get_ll_y() < 0 || grid_rect.isIncorrect()) {
+    return;
+  }
+  // Callers bound the rectangle so every node has a neighbor in direction o.
+  const uint32_t stride = static_cast<uint32_t>(graph.strides()[o]);
+  const uint32_t row_stride = static_cast<uint32_t>(graph.ny());
+  const uint32_t row_width = static_cast<uint32_t>(grid_rect.getYSpan()) + 1;
+  uint32_t row_id = graph.nodeId(layer_idx, grid_rect.get_ll_x(), grid_rect.get_ll_y());
+  const uint32_t last_row_id = graph.nodeId(layer_idx, grid_rect.get_ur_x(), grid_rect.get_ll_y());
+  for (;;) {
+    const uint32_t end_id = row_id + row_width;
+    for (uint32_t id = row_id; id != end_id; ++id) {
+      update_net(id, o);
+      update_net(id + stride, o ^ 1U);
+    }
+    if (row_id == last_row_id) {
+      break;
+    }
+    row_id += row_stride;
+  }
+}
+
 }
 
 void DetailedRouter::updatePlanarRectToGraph(DRBox& dr_box, ChangeType change_type, int32_t net_idx, int32_t layer_idx, const PlanarRect& rect, bool is_fixed)
 {
-  GridMap<DRNode>& dr_node_map = dr_box.get_layer_node_map()[layer_idx];
-  for (const TrackGridOrientation& grid_orientation : RTUTIL.getTrackGridOrientationList(rect, dr_box.get_box_track_axis())) {
-    if (!grid_orientation.isValid()) {
-      continue;
-    }
-    const PlanarRect& grid_rect = grid_orientation.grid_rect;
-    for (Orientation orientation : {Orientation::kEast, Orientation::kNorth}) {
-      if (!grid_orientation.hasOrientation(orientation)) {
-        continue;
-      }
-      Orientation opposite_orientation = RTUTIL.getOppositeOrientation(orientation);
-      for (int32_t grid_x = grid_rect.get_ll_x(); grid_x <= grid_rect.get_ur_x(); grid_x++) {
-        for (int32_t grid_y = grid_rect.get_ll_y(); grid_y <= grid_rect.get_ur_y(); grid_y++) {
-          DRNode& node = dr_node_map[grid_x][grid_y];
-          if (DRNode* neighbor_node = node.getNeighborNode(orientation)) {
-            updateNodeNetToGraph(node, change_type, net_idx, orientation, is_fixed);
-            updateNodeNetToGraph(*neighbor_node, change_type, net_idx, opposite_orientation, is_fixed);
-          }
-        }
-      }
-    }
+  DRBoxGraph& graph = dr_box.get_box_graph();
+  if (!graph.layerParam(layer_idx).routing_hv) {
+    return;
   }
+  dispatchGraphNetUpdate(graph, change_type, net_idx, is_fixed, [&](const auto& update_net) {
+    const auto x = Utility::getTrackIndexRange(graph.xCoords(), rect.get_ll_x(), rect.get_ur_x());
+    const auto y = Utility::getTrackIndexRange(graph.yCoords(), rect.get_ll_y(), rect.get_ur_y());
+    const int32_t last_east = graph.nx() - 2;
+    const int32_t last_north = graph.ny() - 2;
+    constexpr uint8_t east = DRBoxGraph::orientationIndex(Orientation::kEast);
+    constexpr uint8_t north = DRBoxGraph::orientationIndex(Orientation::kNorth);
+    updateGraphRectEdges(graph, layer_idx, PlanarRect(x[0], y[1], std::min(x[0], last_east), y[2]), east, update_net);
+    updateGraphRectEdges(graph, layer_idx, PlanarRect(x[1], y[0], x[2], std::min(y[0], last_north)), north, update_net);
+    updateGraphRectEdges(graph, layer_idx, PlanarRect(x[1], y[1], std::min(x[2], last_east), y[2]), east, update_net);
+    updateGraphRectEdges(graph, layer_idx, PlanarRect(x[1], y[1], x[2], std::min(y[2], last_north)), north, update_net);
+  });
 }
 
 void DetailedRouter::updateViaRectToGraph(DRBox& dr_box, ChangeType change_type, int32_t net_idx, int32_t layer_idx, const PlanarRect& rect, bool is_fixed)
 {
-  PlanarRect grid_rect = RTUTIL.getTrackGrid(rect, dr_box.get_box_track_axis());
-  if (grid_rect.get_ll_x() < 0 || grid_rect.get_ll_y() < 0) {
+  DRBoxGraph& graph = dr_box.get_box_graph();
+  const bool has_above = layer_idx + 1 < graph.nz();
+  const bool has_below = layer_idx > 0;
+  if (!has_above && !has_below) {
     return;
   }
-  GridMap<DRNode>& dr_node_map = dr_box.get_layer_node_map()[layer_idx];
-  for (int32_t grid_x = grid_rect.get_ll_x(); grid_x <= grid_rect.get_ur_x(); grid_x++) {
-    for (int32_t grid_y = grid_rect.get_ll_y(); grid_y <= grid_rect.get_ur_y(); grid_y++) {
-      DRNode& node = dr_node_map[grid_x][grid_y];
-      if (DRNode* above_node = node.getNeighborNode(Orientation::kAbove)) {
-        updateNodeNetToGraph(node, change_type, net_idx, Orientation::kAbove, is_fixed);
-        updateNodeNetToGraph(*above_node, change_type, net_idx, Orientation::kBelow, is_fixed);
-      }
-      if (DRNode* below_node = node.getNeighborNode(Orientation::kBelow)) {
-        updateNodeNetToGraph(node, change_type, net_idx, Orientation::kBelow, is_fixed);
-        updateNodeNetToGraph(*below_node, change_type, net_idx, Orientation::kAbove, is_fixed);
-      }
+  dispatchGraphNetUpdate(graph, change_type, net_idx, is_fixed, [&](const auto& update_net) {
+    const PlanarRect grid_rect = graph.getTrackGrid(rect);
+    if (has_above) {
+      updateGraphRectEdges(graph, layer_idx, grid_rect, DRBoxGraph::orientationIndex(Orientation::kAbove), update_net);
     }
-  }
+    if (has_below) {
+      updateGraphRectEdges(graph, layer_idx, grid_rect, DRBoxGraph::orientationIndex(Orientation::kBelow), update_net);
+    }
+  });
 }
 
 void DetailedRouter::updateCutNetShapeToGraph(DRBox& dr_box, ChangeType change_type, NetShape& net_shape, bool is_fixed)
 {
-  std::vector<CutLayer>& cut_layer_list = RTDM.getDatabase().get_cut_layer_list();
-  std::map<int32_t, std::vector<int32_t>>& cut_to_adjacent_routing_map = RTDM.getDatabase().get_cut_to_adjacent_routing_map();
-  std::vector<std::vector<ViaMaster>>& layer_via_master_list = RTDM.getDatabase().get_layer_via_master_list();
   if (net_shape.get_is_routing()) {
     RTLOG.error(Loc::current(), "The type of net_shape is routing!");
   }
-  CutLayer& cut_layer = cut_layer_list[net_shape.get_layer_idx()];
-  std::map<int32_t, std::vector<std::pair<int32_t, int32_t>>> cut_spacing_map;
-  {
-    int32_t curr_cut_layer_idx = net_shape.get_layer_idx();
-    if (0 <= curr_cut_layer_idx && curr_cut_layer_idx < static_cast<int32_t>(cut_layer_list.size())) {
-      std::vector<int32_t> adjacent_routing_layer_idx_list = cut_to_adjacent_routing_map[curr_cut_layer_idx];
-      if (adjacent_routing_layer_idx_list.size() == 2) {
-        std::vector<std::pair<int32_t, int32_t>> spacing_pair_list;
-        // prl
-        spacing_pair_list.emplace_back(0, cut_layer.get_curr_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_curr_spacing(), 0);
-        spacing_pair_list.emplace_back(cut_layer.get_curr_spacing() / RT_SQRT_2, cut_layer.get_curr_spacing() / RT_SQRT_2);
-        spacing_pair_list.emplace_back(cut_layer.get_curr_prl(), cut_layer.get_curr_prl_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_curr_prl_spacing(), cut_layer.get_curr_prl());
-        // eol
-        spacing_pair_list.emplace_back(0, cut_layer.get_curr_eol_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_curr_eol_spacing(), 0);
-        spacing_pair_list.emplace_back(cut_layer.get_curr_eol_spacing() / RT_SQRT_2, cut_layer.get_curr_eol_spacing() / RT_SQRT_2);
-        spacing_pair_list.emplace_back(cut_layer.get_curr_eol_prl(), cut_layer.get_curr_eol_prl_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_curr_eol_prl_spacing(), cut_layer.get_curr_eol_prl());
-        cut_spacing_map[curr_cut_layer_idx] = spacing_pair_list;
-      }
-    }
-    int32_t below_cut_layer_idx = net_shape.get_layer_idx() - 1;
-    if (0 <= below_cut_layer_idx && below_cut_layer_idx < static_cast<int32_t>(cut_layer_list.size())) {
-      std::vector<int32_t> adjacent_routing_layer_idx_list = cut_to_adjacent_routing_map[below_cut_layer_idx];
-      if (adjacent_routing_layer_idx_list.size() == 2) {
-        std::vector<std::pair<int32_t, int32_t>> spacing_pair_list;
-        // prl
-        spacing_pair_list.emplace_back(0, cut_layer.get_below_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_below_spacing(), 0);
-        spacing_pair_list.emplace_back(cut_layer.get_below_spacing() / RT_SQRT_2, cut_layer.get_below_spacing() / RT_SQRT_2);
-        spacing_pair_list.emplace_back(cut_layer.get_below_prl(), cut_layer.get_below_prl_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_below_prl_spacing(), cut_layer.get_below_prl());
-        cut_spacing_map[below_cut_layer_idx] = spacing_pair_list;
-      }
-    }
-    int32_t above_cut_layer_idx = net_shape.get_layer_idx() + 1;
-    if (0 <= above_cut_layer_idx && above_cut_layer_idx < static_cast<int32_t>(cut_layer_list.size())) {
-      std::vector<int32_t> adjacent_routing_layer_idx_list = cut_to_adjacent_routing_map[above_cut_layer_idx];
-      if (adjacent_routing_layer_idx_list.size() == 2) {
-        std::vector<std::pair<int32_t, int32_t>> spacing_pair_list;
-        // prl
-        spacing_pair_list.emplace_back(0, cut_layer.get_above_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_above_spacing(), 0);
-        spacing_pair_list.emplace_back(cut_layer.get_above_spacing() / RT_SQRT_2, cut_layer.get_above_spacing() / RT_SQRT_2);
-        spacing_pair_list.emplace_back(cut_layer.get_above_prl(), cut_layer.get_above_prl_spacing());
-        spacing_pair_list.emplace_back(cut_layer.get_above_prl_spacing(), cut_layer.get_above_prl());
-        cut_spacing_map[above_cut_layer_idx] = spacing_pair_list;
-      }
-    }
-  }
-  for (auto& [cut_layer_idx, spacing_pair_list] : cut_spacing_map) {
-    std::vector<int32_t> adjacent_routing_layer_idx_list = cut_to_adjacent_routing_map[cut_layer_idx];
-    int32_t below_routing_layer_idx = adjacent_routing_layer_idx_list.front();
-    int32_t above_routing_layer_idx = adjacent_routing_layer_idx_list.back();
-    RTUTIL.swapByASC(below_routing_layer_idx, above_routing_layer_idx);
-    PlanarRect& cut_shape = layer_via_master_list[below_routing_layer_idx].front().get_cut_shape_list().front();
-    int32_t cut_shape_half_x_span = cut_shape.getXSpan() / 2;
-    int32_t cut_shape_half_y_span = cut_shape.getYSpan() / 2;
-    std::vector<GridMap<DRNode>>& layer_node_map = dr_box.get_layer_node_map();
-    for (auto& [x_spacing, y_spacing] : spacing_pair_list) {
-      // 膨胀size为 cut_shape_half_span + spacing
-      int32_t enlarged_x_size = cut_shape_half_x_span + x_spacing;
-      int32_t enlarged_y_size = cut_shape_half_y_span + y_spacing;
-      // 贴合的也不算违例
-      enlarged_x_size -= 1;
-      enlarged_y_size -= 1;
-      PlanarRect space_enlarged_rect = RTUTIL.getEnlargedRect(net_shape.get_rect(), enlarged_x_size, enlarged_y_size, enlarged_x_size, enlarged_y_size);
-      PlanarRect grid_rect = RTUTIL.getTrackGrid(space_enlarged_rect, dr_box.get_box_track_axis());
-      if (grid_rect.get_ll_x() < 0 || grid_rect.get_ll_y() < 0) {
+  DRBoxGraph& graph = dr_box.get_box_graph();
+  dispatchGraphNetUpdate(graph, change_type, net_shape.get_net_idx(), is_fixed, [&](const auto& update_net) {
+    for (const DRCutSpacingTarget& target : graph.cutSpacingTargets(net_shape.get_layer_idx())) {
+      const int32_t below_layer = target.below_routing_layer_idx;
+      if (below_layer < 0 || below_layer >= graph.nz() - 1 || target.above_routing_layer_idx != below_layer + 1) {
         continue;
       }
-      for (int32_t grid_x = grid_rect.get_ll_x(); grid_x <= grid_rect.get_ur_x(); grid_x++) {
-        for (int32_t grid_y = grid_rect.get_ll_y(); grid_y <= grid_rect.get_ur_y(); grid_y++) {
-          DRNode& below_node = layer_node_map[below_routing_layer_idx][grid_x][grid_y];
-          if (below_node.hasNeighborNode(Orientation::kAbove)) {
-            updateNodeNetToGraph(below_node, change_type, net_shape.get_net_idx(), Orientation::kAbove, is_fixed);
-          }
-          DRNode& above_node = layer_node_map[above_routing_layer_idx][grid_x][grid_y];
-          if (above_node.hasNeighborNode(Orientation::kBelow)) {
-            updateNodeNetToGraph(above_node, change_type, net_shape.get_net_idx(), Orientation::kBelow, is_fixed);
-          }
-        }
-      }
+      const int32_t ex = target.enlarged_x_size;
+      const int32_t ey = target.enlarged_y_size;
+      const PlanarRect space_enlarged_rect = RTUTIL.getEnlargedRect(net_shape.get_rect(), ex, ey, ex, ey);
+      const PlanarRect grid_rect = graph.getTrackGrid(space_enlarged_rect);
+      updateGraphRectEdges(graph, below_layer, grid_rect, DRBoxGraph::orientationIndex(Orientation::kAbove), update_net);
     }
-  }
-}
-
-void DetailedRouter::updateNodeNetToGraph(DRNode& dr_node, ChangeType change_type, int32_t net_idx, Orientation orientation, bool is_fixed)
-{
-  if (change_type == ChangeType::kAdd) {
-    if (is_fixed) {
-      dr_node.addFixedRectNet(orientation, net_idx);
-    } else {
-      dr_node.addRoutedRectNet(orientation, net_idx);
-    }
-  } else if (change_type == ChangeType::kDel) {
-    if (is_fixed) {
-      dr_node.delFixedRectNet(orientation, net_idx);
-    } else {
-      dr_node.delRoutedRectNet(orientation, net_idx);
-    }
-  }
+  });
 }
 
 std::array<std::pair<int32_t, int32_t>, 2> DetailedRouter::getRoutingSpacingPairList(const NetShape& net_shape)
@@ -4251,21 +5657,29 @@ void DetailedRouter::printSummary(DRModel& dr_model)
 void DetailedRouter::reportDetourStat(DRModel& dr_model, const std::string& stage)
 {
   int32_t micron_dbu = RTDM.getDatabase().get_micron_dbu();
-  std::map<int32_t, double> routed_length_map;
-  for (auto& [net_idx, segment_list] : dr_model.get_curr_result().get_net_detailed_result_map()) {
+  auto& result_map = dr_model.get_curr_result().get_net_detailed_result_map();
+  std::vector<const std::vector<Segment<LayerCoord>>*> segments;
+  std::vector<std::pair<int32_t, double>> routed_lengths;
+  segments.reserve(result_map.size());
+  routed_lengths.reserve(result_map.size());
+  for (const auto& [net_idx, segment_list] : result_map) {
+    segments.push_back(&segment_list);
+    routed_lengths.emplace_back(net_idx, 0);
+  }
+#pragma omp parallel for schedule(dynamic, 64)
+  for (size_t i = 0; i < segments.size(); ++i) {
     double routed_length = 0;
-    for (Segment<LayerCoord>& segment : segment_list) {
+    for (const auto& segment : *segments[i]) {
       if (segment.get_first().get_layer_idx() != segment.get_second().get_layer_idx()) {
         continue;
       }
-      routed_length += RTUTIL.getManhattanDistance(segment.get_first(), segment.get_second()) / micron_dbu;
+      const auto distance = RTUTIL.getManhattanDistance(segment.get_first(), segment.get_second());
+      routed_length += static_cast<double>(distance) / static_cast<double>(micron_dbu);
     }
-    if (routed_length <= 0) {
-      continue;
-    }
-    routed_length_map[net_idx] = routed_length;
+    routed_lengths[i].second = routed_length;
   }
-  DetourStat::report(routed_length_map, RTDM.getDatabase().get_net_steiner_length_map(), RTDM.getDatabase().get_net_list(), stage);
+  std::erase_if(routed_lengths, [](const auto& length) { return length.second <= 0; });
+  DetourStat::reportLengths(routed_lengths, RTDM.getDatabase().get_net_steiner_length_map(), RTDM.getDatabase().get_net_list(), stage);
 }
 
 void DetailedRouter::outputNetCSV(DRModel& dr_model)
@@ -4695,22 +6109,21 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
     gp_gds.addStruct(detailed_patch_struct);
   }
 
-  // layer_node_map
   {
-    std::vector<GridMap<DRNode>>& layer_node_map = dr_box.get_layer_node_map();
+    const DRBoxGraph& graph = dr_box.get_box_graph();
     // dr_node_map
     {
       GPStruct dr_node_map_struct("dr_node_map");
-      for (GridMap<DRNode>& dr_node_map : layer_node_map) {
-        for (int32_t grid_x = 0; grid_x < dr_node_map.get_x_size(); grid_x++) {
-          for (int32_t grid_y = 0; grid_y < dr_node_map.get_y_size(); grid_y++) {
-            DRNode& dr_node = dr_node_map[grid_x][grid_y];
-            PlanarRect real_rect = RTUTIL.getEnlargedRect(dr_node.get_planar_coord(), point_size);
+      for (int32_t layer_idx = 0; layer_idx < graph.nz(); ++layer_idx) {
+        for (int32_t grid_x = 0; grid_x < graph.nx(); ++grid_x) {
+          for (int32_t grid_y = 0; grid_y < graph.ny(); ++grid_y) {
+            const uint32_t id = graph.nodeId(layer_idx, grid_x, grid_y);
+            PlanarRect real_rect = RTUTIL.getEnlargedRect(graph.getPlanarCoord(id), point_size);
             int32_t y_reduced_span = std::max(1, real_rect.getYSpan() / 12);
             int32_t y = real_rect.get_ur_y();
 
             GPBoundary gp_boundary;
-            switch (dr_node.get_state()) {
+            switch (graph.getNodeState(id)) {
               case DRNodeState::kNone:
                 gp_boundary.set_data_type(static_cast<int32_t>(GPDataType::kNone));
                 break;
@@ -4725,15 +6138,15 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
                 break;
             }
             gp_boundary.set_rect(real_rect);
-            gp_boundary.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+            gp_boundary.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
             dr_node_map_struct.push(gp_boundary);
 
             y -= y_reduced_span;
             GPText gp_text_node_real_coord;
             gp_text_node_real_coord.set_coord(real_rect.get_ll_x(), y);
             gp_text_node_real_coord.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
-            gp_text_node_real_coord.set_message(RTUTIL.getString("(", dr_node.get_x(), " , ", dr_node.get_y(), " , ", dr_node.get_layer_idx(), ")"));
-            gp_text_node_real_coord.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+            gp_text_node_real_coord.set_message(RTUTIL.getString("(", graph.xCoord(grid_x), " , ", graph.yCoord(grid_y), " , ", layer_idx, ")"));
+            gp_text_node_real_coord.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
             gp_text_node_real_coord.set_presentation(GPTextPresentation::kLeftMiddle);
             dr_node_map_struct.push(gp_text_node_real_coord);
 
@@ -4741,8 +6154,8 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
             GPText gp_text_node_grid_coord;
             gp_text_node_grid_coord.set_coord(real_rect.get_ll_x(), y);
             gp_text_node_grid_coord.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
-            gp_text_node_grid_coord.set_message(RTUTIL.getString("(", grid_x, " , ", grid_y, " , ", dr_node.get_layer_idx(), ")"));
-            gp_text_node_grid_coord.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+            gp_text_node_grid_coord.set_message(RTUTIL.getString("(", grid_x, " , ", grid_y, " , ", layer_idx, ")"));
+            gp_text_node_grid_coord.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
             gp_text_node_grid_coord.set_presentation(GPTextPresentation::kLeftMiddle);
             dr_node_map_struct.push(gp_text_node_grid_coord);
 
@@ -4751,11 +6164,11 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
             gp_text_orient_fixed_rect_map.set_coord(real_rect.get_ll_x(), y);
             gp_text_orient_fixed_rect_map.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
             gp_text_orient_fixed_rect_map.set_message("orient_fixed_rect_map: ");
-            gp_text_orient_fixed_rect_map.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+            gp_text_orient_fixed_rect_map.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
             gp_text_orient_fixed_rect_map.set_presentation(GPTextPresentation::kLeftMiddle);
             dr_node_map_struct.push(gp_text_orient_fixed_rect_map);
 
-            DRNode::OrientNetList orient_fixed_rect_list = dr_node.get_orient_fixed_rect_list();
+            DRNode::OrientNetList orient_fixed_rect_list = graph.getOrientFixedRectList(id);
             if (!orient_fixed_rect_list.empty()) {
               y -= y_reduced_span;
               GPText gp_text_orient_fixed_rect_map_info;
@@ -4766,7 +6179,7 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
                 orient_fixed_rect_map_info_message += RTUTIL.getString("(", GetOrientationName()(orient), ",", net_idx, ")");
               }
               gp_text_orient_fixed_rect_map_info.set_message(orient_fixed_rect_map_info_message);
-              gp_text_orient_fixed_rect_map_info.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+              gp_text_orient_fixed_rect_map_info.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
               gp_text_orient_fixed_rect_map_info.set_presentation(GPTextPresentation::kLeftMiddle);
               dr_node_map_struct.push(gp_text_orient_fixed_rect_map_info);
             }
@@ -4776,11 +6189,11 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
             gp_text_orient_routed_rect_map.set_coord(real_rect.get_ll_x(), y);
             gp_text_orient_routed_rect_map.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
             gp_text_orient_routed_rect_map.set_message("orient_routed_rect_map: ");
-            gp_text_orient_routed_rect_map.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+            gp_text_orient_routed_rect_map.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
             gp_text_orient_routed_rect_map.set_presentation(GPTextPresentation::kLeftMiddle);
             dr_node_map_struct.push(gp_text_orient_routed_rect_map);
 
-            DRNode::OrientNetList orient_routed_rect_list = dr_node.get_orient_routed_rect_list();
+            DRNode::OrientNetList orient_routed_rect_list = graph.getOrientRoutedRectList(id);
             if (!orient_routed_rect_list.empty()) {
               y -= y_reduced_span;
               GPText gp_text_orient_routed_rect_map_info;
@@ -4791,7 +6204,7 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
                 orient_routed_rect_map_info_message += RTUTIL.getString("(", GetOrientationName()(orient), ",", net_idx, ")");
               }
               gp_text_orient_routed_rect_map_info.set_message(orient_routed_rect_map_info_message);
-              gp_text_orient_routed_rect_map_info.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+              gp_text_orient_routed_rect_map_info.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
               gp_text_orient_routed_rect_map_info.set_presentation(GPTextPresentation::kLeftMiddle);
               dr_node_map_struct.push(gp_text_orient_routed_rect_map_info);
             }
@@ -4801,24 +6214,24 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
             gp_text_orient_violation_number_map.set_coord(real_rect.get_ll_x(), y);
             gp_text_orient_violation_number_map.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
             gp_text_orient_violation_number_map.set_message("orient_violation_number_map: ");
-            gp_text_orient_violation_number_map.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+            gp_text_orient_violation_number_map.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
             gp_text_orient_violation_number_map.set_presentation(GPTextPresentation::kLeftMiddle);
             dr_node_map_struct.push(gp_text_orient_violation_number_map);
 
-            if (dr_node.hasViolation()) {
+            if (graph.hasViolation(id)) {
               y -= y_reduced_span;
               GPText gp_text_orient_violation_number_map_info;
               gp_text_orient_violation_number_map_info.set_coord(real_rect.get_ll_x(), y);
               gp_text_orient_violation_number_map_info.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
               std::string orient_violation_number_map_info_message = "--";
               for (Orientation orient : DRNode::kOrientationList) {
-                int32_t violation_number = dr_node.getViolationNumber(orient);
+                int32_t violation_number = graph.getViolationNumber(id, DRBoxGraph::orientationIndex(orient));
                 if (violation_number > 0) {
                   orient_violation_number_map_info_message += RTUTIL.getString("(", GetOrientationName()(orient), ",", violation_number != 0, ")");
                 }
               }
               gp_text_orient_violation_number_map_info.set_message(orient_violation_number_map_info_message);
-              gp_text_orient_violation_number_map_info.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+              gp_text_orient_violation_number_map_info.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
               gp_text_orient_violation_number_map_info.set_presentation(GPTextPresentation::kLeftMiddle);
               dr_node_map_struct.push(gp_text_orient_violation_number_map_info);
             }
@@ -4828,23 +6241,24 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
             gp_text_direction_set.set_coord(real_rect.get_ll_x(), y);
             gp_text_direction_set.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
             gp_text_direction_set.set_message("direction_set: ");
-            gp_text_direction_set.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+            gp_text_direction_set.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
             gp_text_direction_set.set_presentation(GPTextPresentation::kLeftMiddle);
             dr_node_map_struct.push(gp_text_direction_set);
 
-            if (dr_node.hasDirection()) {
+            const uint8_t direction_mask = graph.edges()[id].direction_mask;
+            if (direction_mask != 0) {
               y -= y_reduced_span;
               GPText gp_text_direction_set_info;
               gp_text_direction_set_info.set_coord(real_rect.get_ll_x(), y);
               gp_text_direction_set_info.set_text_type(static_cast<int32_t>(GPDataType::kInfo));
               std::string direction_set_info_message = "--";
               for (Direction direction : {Direction::kNone, Direction::kHorizontal, Direction::kVertical, Direction::kOblique, Direction::kProximal}) {
-                if (dr_node.hasDirection(direction)) {
+                if ((direction_mask & DRNode::getDirectionMask(direction)) != 0) {
                   direction_set_info_message += RTUTIL.getString("(", GetDirectionName()(direction), ")");
                 }
               }
               gp_text_direction_set_info.set_message(direction_set_info_message);
-              gp_text_direction_set_info.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+              gp_text_direction_set_info.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
               gp_text_direction_set_info.set_presentation(GPTextPresentation::kLeftMiddle);
               dr_node_map_struct.push(gp_text_direction_set_info);
             }
@@ -4857,11 +6271,11 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
     // neighbor_map
     {
       GPStruct neighbor_map_struct("neighbor_map");
-      for (GridMap<DRNode>& dr_node_map : layer_node_map) {
-        for (int32_t grid_x = 0; grid_x < dr_node_map.get_x_size(); grid_x++) {
-          for (int32_t grid_y = 0; grid_y < dr_node_map.get_y_size(); grid_y++) {
-            DRNode& dr_node = dr_node_map[grid_x][grid_y];
-            PlanarRect real_rect = RTUTIL.getEnlargedRect(dr_node.get_planar_coord(), point_size);
+      for (int32_t layer_idx = 0; layer_idx < graph.nz(); ++layer_idx) {
+        for (int32_t grid_x = 0; grid_x < graph.nx(); ++grid_x) {
+          for (int32_t grid_y = 0; grid_y < graph.ny(); ++grid_y) {
+            const uint32_t id = graph.nodeId(layer_idx, grid_x, grid_y);
+            PlanarRect real_rect = RTUTIL.getEnlargedRect(graph.getPlanarCoord(id), point_size);
 
             int32_t ll_x = real_rect.get_ll_x();
             int32_t ll_y = real_rect.get_ll_y();
@@ -4873,8 +6287,7 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
             int32_t y_reduced_span = (ur_y - ll_y) / 4;
 
             for (Orientation orientation : DRNode::kOrientationList) {
-              DRNode* neighbor_node = dr_node.getNeighborNode(orientation);
-              if (neighbor_node == nullptr) {
+              if (!graph.hasNeighbor(id, DRBoxGraph::orientationIndex(orientation))) {
                 continue;
               }
               GPPath gp_path;
@@ -4901,7 +6314,7 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
                   RTLOG.error(Loc::current(), "The orientation is oblique!");
                   break;
               }
-              gp_path.set_layer_idx(RTGP.getGDSIdxByRouting(dr_node.get_layer_idx()));
+              gp_path.set_layer_idx(RTGP.getGDSIdxByRouting(layer_idx));
               gp_path.set_width(std::min(x_reduced_span, y_reduced_span) / 2);
               gp_path.set_data_type(static_cast<int32_t>(GPDataType::kNeighbor));
               neighbor_map_struct.push(gp_path);
@@ -4914,9 +6327,13 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
   }
 
   // shape index halo
+  ensureEnvShapeIndex(dr_box);
+  ensureRoutedShapeIndex(dr_box);
   for (auto& [shape_index, shadow_name] : {std::pair<DRShapeIndex*, std::string>{&dr_box.get_env_shape_index(), "shadow_fixed_rect"},
                                              std::pair<DRShapeIndex*, std::string>{&dr_box.get_routed_shape_index(), "shadow_routed_rect"}}) {
-    for (const auto& [layer_idx, halo_rtree] : shape_index->get_layer_halo_rtree_map()) {
+    const auto& halo_rtrees = shape_index->get_layer_halo_rtrees();
+    for (int32_t layer_idx = 0; layer_idx < static_cast<int32_t>(halo_rtrees.size()); ++layer_idx) {
+      const auto& halo_rtree = halo_rtrees[layer_idx];
       std::map<int32_t, std::set<PlanarRect, CmpPlanarRectByXASC>> net_rect_map;
       for (const auto& [bg_rect, net_idx] : halo_rtree) {
         BGRectInt rect = bg_rect;
@@ -4958,6 +6375,7 @@ void DetailedRouter::debugPlotDRBox(DRBox& dr_box, std::string flag)
       gp_boundary.set_rect(dr_task->get_bounding_box());
       task_struct.push(gp_boundary);
     }
+    dr_box.markDRCCacheNetDirty(dr_task->get_net_idx());
     for (Segment<LayerCoord>& segment : dr_box.get_curr_result().get_net_own_result_map()[dr_task->get_net_idx()]) {
       for (NetShape& net_shape : RTDM.getNetDetailedShapeList(dr_task->get_net_idx(), segment)) {
         GPBoundary gp_boundary;

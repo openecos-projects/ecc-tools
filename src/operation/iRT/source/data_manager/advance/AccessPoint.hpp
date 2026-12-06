@@ -16,6 +16,17 @@
 // ***************************************************************************************
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <limits>
+#include <map>
+#include <set>
+#include <utility>
+#include <vector>
+
 #include "EXTLayerCoord.hpp"
 #include "LayerCoord.hpp"
 #include "Orientation.hpp"
@@ -47,13 +58,283 @@ class AccessPoint : public EXTLayerCoord
   void set_candidate_via_list(const std::vector<ViaMasterIdx>& candidate_via_list) { _candidate_via_list = candidate_via_list; }
   // function
   LayerCoord getGridLayerCoord() { return LayerCoord(get_grid_coord(), get_layer_idx()); }
-  LayerCoord getRealLayerCoord() { return LayerCoord(get_real_coord(), get_layer_idx()); }
+  LayerCoord getRealLayerCoord() const { return LayerCoord(get_real_coord(), get_layer_idx()); }
 
  private:
   int32_t _pin_idx = -1;
   double _init_cost = 0.0;
   std::vector<ViaMasterIdx> _candidate_via_list;
 };
+
+inline bool accessPointRequiresNonDefaultVia(const AccessPoint& ap, int32_t min_routing_layer_idx = 0,
+                                             int32_t max_routing_layer_idx = std::numeric_limits<int32_t>::max())
+{
+  const auto& vias = ap.get_candidate_via_list();
+  if (vias.empty()) {
+    return false;
+  }
+
+  const int32_t ap_layer_idx = ap.get_layer_idx();
+  bool has_above_escape = false;
+  bool has_below_escape = false;
+  bool has_other_layer = false;
+  bool above_escape_has_default = false;
+  bool below_escape_has_default = false;
+  bool other_layer_has_default = false;
+  for (const ViaMasterIdx& via : vias) {
+    const int32_t below_layer_idx = via.get_below_layer_idx();
+    const bool is_default = via.get_via_idx() == 0;
+    if (below_layer_idx == ap_layer_idx) {
+      const int64_t target_layer_idx = static_cast<int64_t>(ap_layer_idx) + 1;
+      if (target_layer_idx < min_routing_layer_idx || target_layer_idx > max_routing_layer_idx) {
+        continue;
+      }
+      has_above_escape = true;
+      above_escape_has_default |= is_default;
+    } else if (static_cast<int64_t>(below_layer_idx) + 1 == ap_layer_idx) {
+      if (below_layer_idx < min_routing_layer_idx || below_layer_idx > max_routing_layer_idx) {
+        continue;
+      }
+      has_below_escape = true;
+      below_escape_has_default |= is_default;
+    } else {
+      has_other_layer = true;
+      other_layer_has_default |= is_default;
+    }
+  }
+  if (!has_above_escape && !has_below_escape && !has_other_layer) {
+    return true;
+  }
+  return (has_above_escape && !above_escape_has_default) || (has_below_escape && !below_escape_has_default)
+         || (has_other_layer && !other_layer_has_default);
+}
+
+inline int32_t selectDefaultEscapeTargetLayer(int32_t curr_layer_idx, int32_t top_routing_layer_idx, int32_t layer_num)
+{
+  if (layer_num <= 1) {
+    return curr_layer_idx;
+  }
+  const int32_t effective_top = std::clamp(top_routing_layer_idx, 0, layer_num - 1);
+  if (curr_layer_idx < effective_top && curr_layer_idx < layer_num - 1) {
+    return curr_layer_idx + 1;
+  }
+  return curr_layer_idx > 0 ? curr_layer_idx - 1 : curr_layer_idx + 1;
+}
+
+struct StratifiedPlanarCoord
+{
+  LayerCoord coord;
+  int32_t track_num = 0;
+};
+
+inline std::vector<LayerCoord> sampleStratifiedPlanarCoords(const std::vector<StratifiedPlanarCoord>& ranked_coords, int32_t max_candidate_point_num)
+{
+  if (ranked_coords.empty() || max_candidate_point_num <= 0) {
+    return {};
+  }
+
+  std::map<LayerCoord, int32_t, CmpLayerCoordByXASC> unique_coords;
+  for (const auto& [coord, track_num] : ranked_coords) {
+    auto [it, inserted] = unique_coords.try_emplace(coord, track_num);
+    if (!inserted) {
+      it->second = std::max(it->second, track_num);
+    }
+  }
+  std::map<int32_t, std::vector<LayerCoord>, std::greater<int32_t>> tiers;
+  for (const auto& [coord, track_num] : unique_coords) {
+    tiers[track_num].push_back(coord);
+  }
+
+  const size_t budget = static_cast<size_t>(max_candidate_point_num);
+  std::vector<LayerCoord> selected;
+  selected.reserve(std::min(budget, unique_coords.size()));
+  for (auto& tier_entry : tiers) {
+    auto& tier = tier_entry.second;
+    const size_t remaining = budget - selected.size();
+    if (remaining == 0) {
+      break;
+    }
+    if (tier.size() <= remaining) {
+      selected.insert(selected.end(), tier.begin(), tier.end());
+      continue;
+    }
+
+    const int32_t min_x = tier.front().get_x();
+    const int32_t max_x = tier.back().get_x();
+    int32_t min_y = tier.front().get_y();
+    int32_t max_y = min_y;
+    for (const LayerCoord& pt : tier) {
+      min_y = std::min(min_y, pt.get_y());
+      max_y = std::max(max_y, pt.get_y());
+    }
+    const int64_t dx = static_cast<int64_t>(max_x) - min_x;
+    const int64_t dy = static_cast<int64_t>(max_y) - min_y;
+    const auto sortByDominantAxis = [dx, dy](std::vector<LayerCoord>& points) {
+      if (dy > dx) {
+        std::sort(points.begin(), points.end(), CmpLayerCoordByYASC());
+      } else {
+        std::sort(points.begin(), points.end(), CmpLayerCoordByXASC());
+      }
+    };
+    std::vector<LayerCoord> picked;
+    picked.reserve(remaining);
+    const auto stridePick = [&picked](const std::vector<LayerCoord>& sorted_pts, size_t count) {
+      const size_t n = sorted_pts.size();
+      if (count == 1) {
+        picked.push_back(sorted_pts[(n - 1) / 2]);
+        return;
+      }
+      for (size_t j = 0; j < count; ++j) {
+        const size_t idx = static_cast<size_t>((static_cast<int64_t>(j) * static_cast<int64_t>(n - 1)) / static_cast<int64_t>(count - 1));
+        picked.push_back(sorted_pts[idx]);
+      }
+    };
+
+    if (remaining == 1 || dx == 0 || dy == 0) {
+      sortByDominantAxis(tier);
+      stridePick(tier, remaining);
+    } else {
+      const int32_t k = static_cast<int32_t>(remaining);
+      const double ratio = static_cast<double>(dx) / static_cast<double>(dy);
+      const double ideal_nx = std::sqrt(static_cast<double>(k) * ratio);
+      int32_t nx = static_cast<int32_t>(std::lround(std::clamp(ideal_nx, 1.0, static_cast<double>(k))));
+      int32_t ny = std::max(1, k / nx);
+      if (ny == 1) {
+        nx = k;
+      } else if (nx == 1) {
+        ny = k;
+      }
+
+      std::vector<uint8_t> visited(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0);
+      std::vector<LayerCoord> unpicked;
+      // Take the first coordinate in sorted order from each occupied bucket.
+      for (const LayerCoord& pt : tier) {
+        const int32_t gx = std::clamp(static_cast<int32_t>(((static_cast<int64_t>(pt.get_x()) - min_x) * nx) / (dx + 1)), 0, nx - 1);
+        const int32_t gy = std::clamp(static_cast<int32_t>(((static_cast<int64_t>(pt.get_y()) - min_y) * ny) / (dy + 1)), 0, ny - 1);
+        const size_t bucket = static_cast<size_t>(gy) * static_cast<size_t>(nx) + static_cast<size_t>(gx);
+        if (!visited[bucket]) {
+          visited[bucket] = 1;
+          picked.push_back(pt);
+        } else {
+          unpicked.push_back(pt);
+        }
+      }
+      if (picked.size() < remaining) {
+        sortByDominantAxis(unpicked);
+        stridePick(unpicked, remaining - picked.size());
+      }
+    }
+    std::sort(picked.begin(), picked.end(), CmpLayerCoordByXASC());
+    selected.insert(selected.end(), picked.begin(), picked.end());
+    break;
+  }
+  return selected;
+}
+
+inline std::vector<AccessPoint> selectOnTrackCandidateAccessPoints(const AccessPoint& primary, const std::vector<AccessPoint>& all_candidates,
+                                                                  size_t max_candidates = 4, int32_t min_routing_layer_idx = 0,
+                                                                  int32_t max_routing_layer_idx = std::numeric_limits<int32_t>::max())
+{
+  if (max_candidates < 2 || accessPointRequiresNonDefaultVia(primary, min_routing_layer_idx, max_routing_layer_idx)) {
+    return {};
+  }
+  std::set<PlanarCoord, CmpPlanarCoordByXASC> alternates;
+  for (const AccessPoint& candidate : all_candidates) {
+    if (candidate.get_layer_idx() == primary.get_layer_idx()
+        && !accessPointRequiresNonDefaultVia(candidate, min_routing_layer_idx, max_routing_layer_idx) && candidate.get_init_cost() == 0.0
+        && candidate.get_grid_coord() == primary.get_grid_coord() && candidate.get_real_coord() != primary.get_real_coord()) {
+      alternates.insert(candidate.get_real_coord());
+    }
+  }
+  if (alternates.empty()) {
+    return {};
+  }
+
+  std::vector<AccessPoint> selected{primary};
+  selected.reserve(std::min(max_candidates, alternates.size() + 1));
+  while (selected.size() < max_candidates && !alternates.empty()) {
+    auto farthest = alternates.begin();
+    int64_t farthest_distance = -1;
+    for (auto it = alternates.begin(); it != alternates.end(); ++it) {
+      const PlanarCoord& coord = *it;
+      int64_t nearest_distance = std::numeric_limits<int64_t>::max();
+      for (const AccessPoint& point : selected) {
+        const int64_t dx = static_cast<int64_t>(coord.get_x()) - point.get_real_x();
+        const int64_t dy = static_cast<int64_t>(coord.get_y()) - point.get_real_y();
+        const int64_t distance = std::abs(dx) + std::abs(dy);
+        nearest_distance = std::min(nearest_distance, distance);
+      }
+      // Iteration in coordinate order resolves equal distances.
+      if (nearest_distance > farthest_distance) {
+        farthest = it;
+        farthest_distance = nearest_distance;
+      }
+    }
+    AccessPoint& alternate = selected.emplace_back(primary.get_pin_idx(), LayerCoord(*farthest, primary.get_layer_idx()));
+    alternate.set_grid_coord(primary.get_grid_coord());
+    alternates.erase(farthest);
+  }
+  return selected;
+}
+
+struct TieredCandidateAccessPoints
+{
+  std::vector<AccessPoint> candidates;
+  size_t early_count = 0;
+};
+
+inline TieredCandidateAccessPoints selectTieredOnTrackCandidateAccessPoints(
+    const AccessPoint& primary, const std::vector<AccessPoint>& early_candidates, const std::vector<AccessPoint>& clean_candidates,
+    size_t max_candidates = 4, int32_t min_routing_layer_idx = 0, int32_t max_routing_layer_idx = std::numeric_limits<int32_t>::max())
+{
+  if (max_candidates < 2 || accessPointRequiresNonDefaultVia(primary, min_routing_layer_idx, max_routing_layer_idx)) {
+    return {{}, 0};
+  }
+  auto tier1 = selectOnTrackCandidateAccessPoints(primary, early_candidates, max_candidates, min_routing_layer_idx, max_routing_layer_idx);
+  std::vector<AccessPoint> selected;
+  if (!tier1.empty()) {
+    selected = std::move(tier1);
+  } else {
+    selected = {primary};
+  }
+  const size_t early_count = selected.size();
+
+  std::set<PlanarCoord, CmpPlanarCoordByXASC> clean_alternates;
+  for (const AccessPoint& candidate : clean_candidates) {
+    if (candidate.get_layer_idx() == primary.get_layer_idx()
+        && !accessPointRequiresNonDefaultVia(candidate, min_routing_layer_idx, max_routing_layer_idx) && candidate.get_init_cost() == 0.0
+        && candidate.get_grid_coord() == primary.get_grid_coord()
+        && std::none_of(selected.begin(), selected.end(),
+                        [&](const AccessPoint& point) { return point.get_real_coord() == candidate.get_real_coord(); })) {
+      clean_alternates.insert(candidate.get_real_coord());
+    }
+  }
+  while (selected.size() < max_candidates && !clean_alternates.empty()) {
+    auto farthest = clean_alternates.begin();
+    int64_t farthest_distance = -1;
+    for (auto it = clean_alternates.begin(); it != clean_alternates.end(); ++it) {
+      const PlanarCoord& coord = *it;
+      int64_t nearest_distance = std::numeric_limits<int64_t>::max();
+      for (const AccessPoint& point : selected) {
+        const int64_t dx = static_cast<int64_t>(coord.get_x()) - point.get_real_x();
+        const int64_t dy = static_cast<int64_t>(coord.get_y()) - point.get_real_y();
+        const int64_t distance = std::abs(dx) + std::abs(dy);
+        nearest_distance = std::min(nearest_distance, distance);
+      }
+      if (nearest_distance > farthest_distance) {
+        farthest = it;
+        farthest_distance = nearest_distance;
+      }
+    }
+    AccessPoint& alternate = selected.emplace_back(primary.get_pin_idx(), LayerCoord(*farthest, primary.get_layer_idx()));
+    alternate.set_grid_coord(primary.get_grid_coord());
+    clean_alternates.erase(farthest);
+  }
+  if (selected.size() < 2) {
+    return {{}, 0};
+  }
+  return {std::move(selected), early_count};
+}
 
 struct CmpAccessPoint
 {

@@ -150,12 +150,100 @@ static std::size_t requiredAllocations(std::size_t name_size)
   return bytes;
 }
 
+// Verify frontier retirement preserves shared sink frontiers until every
+// upstream branch in a diamond DAG has consumed them.
+static void diamondFrontierRetirement()
+{
+  Database db;
+  Config config;
+  auto& graph = db.graph();
+  const std::string capture = "ck:CK";
+  auto& clock = db.sdc().get_clock_map()["clk"];
+  clock.set_clock_name("clk");
+  clock.set_period(10.);
+  clock.set_is_propagated(true);
+  auto& clock_point = graph.points()[capture];
+  clock_point.set_is_clock_point(true);
+  auto& waveform = clock_point.get_clock_state("clk");
+  waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 1.;
+  waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMax][TransType::kRise] = 1.5;
+  waveform.summarize();
+  db.network().pins()[capture].set_full_name(capture);
+  db.network().pins()[capture].set_load_vertex_idx(4);
+
+  const std::string names[4] = {"p0", "p1", "p2", "p3"};
+  const double arrivals[4] = {2.0, 2.2, 2.5, 3.0};
+  for (std::size_t i = 0; i < 4; ++i) {
+    auto& pin = db.network().pins()[names[i]];
+    pin.set_full_name(names[i]);
+    pin.set_load_vertex_idx(i);
+    auto& point = graph.points()[names[i]];
+    auto& vertex = graph.vertices().emplace_back();
+    vertex.set_pin_name(names[i]);
+    vertex.set_timing_point(&point);
+    graph.vertexOrder().push_back(i);
+    auto& path = point.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][TransType::kRise]["clk"];
+    path.set_clock_name("clk");
+    path.set_start_point("p0");
+    path.set_trans_type(TransType::kRise);
+    path.set_crpr_clock_pin(capture);
+    path.set_crpr_clock_trans_type(TransType::kRise);
+    path.set_launch_clock_trans_type(TransType::kRise);
+    path.set_arrival(arrivals[i]);
+  }
+  const auto add_arc = [&](std::size_t src, std::size_t dst, double d) {
+    Arc arc;
+    arc.set_type(ArcType::kNet);
+    arc.set_source_pin(names[src]);
+    arc.set_sink_pin(names[dst]);
+    arc.set_source_vertex_idx(src);
+    arc.set_sink_vertex_idx(dst);
+    arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = d;
+    graph.vertices()[src].get_outgoing_arc_list().push_back(graph.arcs().size());
+    graph.arcs().push_back(arc);
+  };
+  // Two branches p0->p1->p3 (total 0.2 + 0.3 = 0.5) and p0->p2->p3 (total 0.5 + 0.5 = 1.0).
+  add_arc(0, 1, 0.2);
+  add_arc(0, 2, 0.5);
+  add_arc(1, 3, 0.3);
+  add_arc(2, 3, 0.5);
+
+  db.network().pins()["p3"].set_is_port(true);
+  db.network().pins()["p3"].set_direction(PinDirection::kOutput);
+  graph.endpoints().push_back("p3");
+  TimingIoDelay output;
+  output.set_analysis_type(AnalysisType::kMax);
+  output.set_clock_name("clk");
+  output.set_trans_type(TransType::kRise);
+  output.set_reference_pin(capture);
+  output.set_delay(.25);
+  db.sdc().get_port_constraint_map()["p3"].set_output_delays({output}, false);
+
+  auto& clock_vertex = graph.vertices().emplace_back();
+  clock_vertex.set_pin_name(capture);
+  clock_vertex.set_timing_point(&clock_point);
+  graph.vertexOrder().push_back(4);
+  graph.setPathStatesPruned(true);
+
+  DelayCalculator delay(db, config);
+  PathChecker checker(db, delay);
+  RequiredPropagator required(db, checker);
+  required.propagate();
+
+  // p3 required = 11.25; p2 = 10.75; p1 = 10.95; p0 = min(10.95 - 0.2, 10.75 - 0.5) = 10.25.
+  require(std::abs(graph.points().at("p3").get_required() - 11.25) < 1e-9, "diamond p3 required mismatch");
+  require(std::abs(graph.points().at("p2").get_required() - 10.75) < 1e-9, "diamond p2 required mismatch");
+  require(std::abs(graph.points().at("p1").get_required() - 10.95) < 1e-9, "diamond p1 required mismatch");
+  require(std::abs(graph.points().at("p0").get_required() - 10.25) < 1e-9, "diamond p0 required mismatch");
+}
+
 int main(int argc, char** argv)
 {
   try {
     if (argc == 2 && std::string_view(argv[1]) == "exceptions") {
       inactiveExceptions();
     } else {
+      diamondFrontierRetirement();
       const auto short_names = requiredAllocations(4);
       const auto long_names = requiredAllocations(1024);
       std::cout << "required short=" << short_names << " long=" << long_names << '\n';
