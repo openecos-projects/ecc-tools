@@ -101,7 +101,8 @@ class Clock
   auto get_propagation_arcs() const -> const std::vector<ClockPropagationArc>& { return _propagation_arcs; }
   auto findPropagationArc(const Inst* inst) const -> const ClockPropagationArc*;
   auto findPropagationArc(const Pin* pin) const -> const ClockPropagationArc*;
-  // A two-terminal unlocated top port/fixed PAD binding is external to
+  // A two-terminal top port/fixed PAD binding where the top port is either
+  // unlocated or physically overlaps the fixed PAD terminal is external to
   // in-chip routing. The fixed pad terminal provides its electrical alias.
   auto isExternalPadBoundaryNet(const Net& net) const -> bool;
 

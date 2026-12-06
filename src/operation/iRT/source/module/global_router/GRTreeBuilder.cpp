@@ -21,8 +21,11 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <queue>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -30,10 +33,21 @@
 #include "Logger.hpp"
 #include "Net.hpp"
 #include "flute3/flute.h"
+#include "refinement/GRRefinementCore.hpp"
 
 namespace irt {
 
 namespace {
+
+// Serialize tree-builder warnings because the logger shares its output stream.
+std::mutex tree_builder_log_mutex;
+
+template <class... Args>
+void warnTreeBuilder(Loc location, const Args&... args)
+{
+  const std::lock_guard lock(tree_builder_log_mutex);
+  RTLOG.warn(location, args...);
+}
 
 struct SteinerNode
 {
@@ -60,7 +74,7 @@ bool attachPinLayerRange(const GRNet& net, const std::map<PlanarCoord, int32_t, 
   for (const GRPin& gr_pin : net.get_pin_list()) {
     auto iter = coord_node_map.find(gr_pin.grid_coord);
     if (iter == coord_node_map.end()) {
-      RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " pin coordinate is not in the FLUTE tree!");
+      warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " pin coordinate is not in the FLUTE tree!");
       return false;
     }
     SteinerNode& node = steiner_tree.node_list[iter->second];
@@ -82,7 +96,7 @@ bool buildFluteSteinerTree(const GRNet& net, const std::vector<PlanarCoord>& coo
   flute_tree_guard.tree = Flute::flute(static_cast<int32_t>(coord_list.size()), x_list.data(), y_list.data(), FLUTE_ACCURACY);
   const Flute::Tree& flute_tree = flute_tree_guard.tree;
   if (flute_tree.deg <= 0) {
-    RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " FLUTE tree is empty!");
+    warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " FLUTE tree is empty!");
     return false;
   }
 
@@ -116,7 +130,7 @@ bool buildFluteSteinerTree(const GRNet& net, const std::vector<PlanarCoord>& coo
     }
   }
   if (static_cast<int32_t>(branch_order_list.size()) != branch_num) {
-    RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " FLUTE tree is not connected!");
+    warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " FLUTE tree is not connected!");
     return false;
   }
 
@@ -173,7 +187,8 @@ bool buildFluteSteinerTree(const GRNet& net, const std::vector<PlanarCoord>& coo
 
 bool buildSteinerTree(const GRNet& net, SteinerTree& steiner_tree)
 {
-  steiner_tree = SteinerTree();
+  steiner_tree.node_list.clear();
+  steiner_tree.root_idx = -1;
   std::vector<PlanarCoord> coord_list;
   coord_list.reserve(net.get_pin_list().size());
   for (const GRPin& gr_pin : net.get_pin_list()) {
@@ -182,7 +197,7 @@ bool buildSteinerTree(const GRNet& net, SteinerTree& steiner_tree)
   std::sort(coord_list.begin(), coord_list.end(), CmpPlanarCoordByXASC());
   coord_list.erase(std::unique(coord_list.begin(), coord_list.end()), coord_list.end());
   if (coord_list.empty()) {
-    RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " has no unique pin coordinate!");
+    warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " has no unique pin coordinate!");
     return false;
   }
 
@@ -201,36 +216,71 @@ bool buildSteinerTree(const GRNet& net, SteinerTree& steiner_tree)
   return buildFluteSteinerTree(net, coord_list, steiner_tree);
 }
 
+class PathNodeList
+{
+ public:
+  size_t size() const { return overflow_.empty() ? deg_ : overflow_.size(); }
+  const int32_t* begin() const { return overflow_.empty() ? nbr_ : overflow_.data(); }
+  const int32_t* end() const { return begin() + size(); }
+  int32_t operator[](size_t i) const { return begin()[i]; }
+
+  void clear()
+  {
+    deg_ = 0;
+    overflow_.clear();
+  }
+  void push_back(int32_t node) { insertAt(size(), node); }
+  void insertSorted(int32_t node)
+  {
+    const auto* pos = std::lower_bound(begin(), end(), node);
+    if (pos == end() || *pos != node)
+      insertAt(pos - begin(), node);
+  }
+
+ private:
+  void insertAt(size_t pos, int32_t node)
+  {
+    if (deg_ < 4) {
+      std::move_backward(nbr_ + pos, nbr_ + deg_, nbr_ + deg_ + 1);
+      nbr_[pos] = node;
+      ++deg_;
+    } else {
+      if (overflow_.empty())
+        overflow_.assign(nbr_, nbr_ + deg_);
+      overflow_.insert(overflow_.begin() + pos, node);
+    }
+  }
+
+  int32_t nbr_[4]{};
+  uint8_t deg_ = 0;
+  std::vector<int32_t> overflow_;
+};
+
 struct PathNode
 {
   PlanarCoord coord;
   int32_t fixed_low = INT_MAX;
   int32_t fixed_high = INT_MIN;
+  uint64_t pin_layer_mask = 0;
   bool attached = false;
   bool is_bend = false;
-  std::vector<int32_t> child_list;
-  std::vector<std::vector<int32_t>> child_bend_list;  // parallel to child_list, stores the first node of each candidate pattern chain
+  PathNodeList child_list;
+  std::vector<std::vector<int32_t>> child_bend_list;  // parallel to child_list for pattern trees
+
+  std::span<const int32_t> bends(size_t child_pos) const
+  {
+    if (child_bend_list.empty())
+      return {};
+    return child_bend_list[child_pos];
+  }
 };
 
 struct PathTree
 {
   std::vector<PathNode> node_list;
   int32_t root_idx = -1;
+  bool use_pin_layer_mask = false;
 };
-
-int32_t getOrCreatePathNode(PathTree& path_tree, std::map<PlanarCoord, int32_t, CmpPlanarCoordByXASC>& coord_node_map, const PlanarCoord& coord)
-{
-  auto iter = coord_node_map.find(coord);
-  if (iter != coord_node_map.end()) {
-    return iter->second;
-  }
-  PathNode node;
-  node.coord = coord;
-  int32_t node_idx = static_cast<int32_t>(path_tree.node_list.size());
-  path_tree.node_list.push_back(node);
-  coord_node_map[coord] = node_idx;
-  return node_idx;
-}
 
 int32_t addBendNode(PathTree& path_tree, int32_t child_idx, const PlanarCoord& coord)
 {
@@ -238,7 +288,6 @@ int32_t addBendNode(PathTree& path_tree, int32_t child_idx, const PlanarCoord& c
   bend_node.coord = coord;
   bend_node.is_bend = true;
   bend_node.child_list.push_back(child_idx);
-  bend_node.child_bend_list.emplace_back();
   int32_t bend_idx = static_cast<int32_t>(path_tree.node_list.size());
   path_tree.node_list.push_back(std::move(bend_node));
   return bend_idx;
@@ -255,7 +304,7 @@ int32_t addPatternPath(PathTree& path_tree, int32_t child_idx, const std::vector
 }
 
 // connect path node
-void addPathEdge(PathTree& path_tree, int32_t parent_idx, int32_t child_idx, std::vector<int32_t> bend_idx_list = {})
+void addPathEdge(PathTree& path_tree, int32_t parent_idx, int32_t child_idx, std::vector<int32_t> bend_idx_list)
 {
   if (parent_idx == child_idx) {
     return;
@@ -387,87 +436,12 @@ void buildAllPatternPathList(const GRGridGraph& grid, const GRParams& params, co
   }
 }
 
-bool attachPinLayerRange(const GRNet& net, const std::map<PlanarCoord, int32_t, CmpPlanarCoordByXASC>& coord_node_map, PathTree& path_tree)
-{
-  for (const GRPin& gr_pin : net.get_pin_list()) {
-    auto iter = coord_node_map.find(gr_pin.grid_coord);
-    if (iter == coord_node_map.end()) {
-      RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " pin coordinate is not in the path tree!");
-      return false;
-    }
-    PathNode& node = path_tree.node_list[iter->second];
-    node.fixed_low = std::min(node.fixed_low, gr_pin.layer_idx);
-    node.fixed_high = std::max(node.fixed_high, gr_pin.layer_idx);
-  }
-  return true;
-}
-
-bool buildPathTreeFromPaths(const GRNet& net, const std::vector<std::vector<PlanarCoord>>& path_list, PathTree& path_tree)
-{
-  path_tree = PathTree();
-  if (net.get_pin_list().empty()) {
-    RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " has no pin!");
-    return false;
-  }
-  std::map<PlanarCoord, int32_t, CmpPlanarCoordByXASC> coord_node_map;
-  std::vector<std::set<int32_t>> adjacency;
-  // build undirected graph
-  for (const std::vector<PlanarCoord>& path : path_list) {
-    int32_t prev_idx = -1;
-    for (const PlanarCoord& coord : path) {
-      int32_t node_idx = getOrCreatePathNode(path_tree, coord_node_map, coord);
-      if (adjacency.size() < path_tree.node_list.size()) {
-        adjacency.resize(path_tree.node_list.size());
-      }
-      if (prev_idx >= 0 && prev_idx != node_idx) {
-        adjacency[prev_idx].insert(node_idx);
-        adjacency[node_idx].insert(prev_idx);
-      }
-      prev_idx = node_idx;
-    }
-  }
-  if (path_tree.node_list.empty()) {
-    getOrCreatePathNode(path_tree, coord_node_map, net.get_pin_list().front().grid_coord);
-    adjacency.resize(path_tree.node_list.size());
-  }
-
-  // get root and build tree
-  auto root_iter = coord_node_map.find(net.get_pin_list().front().grid_coord);
-  if (root_iter == coord_node_map.end()) {
-    RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " root coordinate is not in the maze path!");
-    return false;
-  }
-  int32_t root_idx = root_iter->second;
-  path_tree.root_idx = root_idx;
-  int32_t node_num = static_cast<int32_t>(path_tree.node_list.size());
-  std::vector<int32_t> parent(node_num, -1);
-  std::queue<int32_t> queue;
-  parent[root_idx] = root_idx;
-  queue.push(root_idx);
-  int32_t visited_num = 0;
-  while (!queue.empty()) {
-    int32_t node_idx = queue.front();
-    queue.pop();
-    visited_num++;
-    for (int32_t neighbor_idx : adjacency[node_idx]) {
-      if (parent[neighbor_idx] != -1) {
-        continue;
-      }
-      parent[neighbor_idx] = node_idx;
-      addPathEdge(path_tree, node_idx, neighbor_idx);
-      queue.push(neighbor_idx);
-    }
-  }
-  if (visited_num != node_num) {
-    return false;
-  }
-  return attachPinLayerRange(net, coord_node_map, path_tree);
-}
-
 bool buildPathTree(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const SteinerTree& steiner_tree, const GRDetourGrid* detour_grid,
                    PathTree& path_tree)
 {
-  path_tree = PathTree();
+  path_tree.node_list.clear();
+  path_tree.root_idx = -1;
+  path_tree.use_pin_layer_mask = false;
   if (steiner_tree.node_list.empty() || steiner_tree.root_idx < 0) {
     return false;
   }
@@ -503,7 +477,7 @@ bool buildPathTree(const GRNet& net, const GRGridGraph& grid, const GRParams& pa
         candidate_list.insert(candidate_list.begin(), -1);
       }
       if (candidate_list.empty()) {
-        RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " has no pattern candidate!");
+        warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " has no pattern candidate!");
         return false;
       }
       addPathEdge(path_tree, parent_idx, child_idx, std::move(candidate_list));
@@ -511,43 +485,192 @@ bool buildPathTree(const GRNet& net, const GRGridGraph& grid, const GRParams& pa
   }
   for (int32_t node_idx = 0; node_idx < node_num; node_idx++) {
     if (node_idx != path_tree.root_idx && !path_tree.node_list[node_idx].attached) {
-      RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " steiner tree is disconnected!");
+      warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " steiner tree is disconnected!");
       return false;
     }
   }
   return true;
 }
 
+struct ViaProjection
+{
+  double edge_costs[2]{};
+  uint8_t count = 0;
+  bool is_inf = false;
+  bool computed = false;
+};
+
 struct DpState
 {
-  const PathTree& path_tree;
-  int32_t layer_num;
-  int32_t bottom_layer_idx;
-  int32_t top_layer_idx;
+  const PathTree* path_tree = nullptr;
+  int32_t layer_num = 0;
+  int32_t bottom_layer_idx = 0;
+  int32_t top_layer_idx = 0;
   // d[node][layer]: 父边以 layer 到达 node 时, node 及其子树的最小代价
-  std::vector<std::vector<double>> d;
+  GRLayerTable<double> d;
   // best_b/best_t[node][layer]: 取到 d 时 node 上 via 栈的起止层 [begin, end]
-  std::vector<std::vector<int32_t>> best_b;
-  std::vector<std::vector<int32_t>> best_t;
+  GRLayerTable<int32_t> best_b;
+  GRLayerTable<int32_t> best_t;
   // best_child_layer/best_child_bend[node][layer][child_pos]: 取到 d 时孩子接入的层与候选折线链头
-  std::vector<std::vector<std::vector<int32_t>>> best_child_layer;
-  std::vector<std::vector<std::vector<int32_t>>> best_child_bend;
+  GRChildLayerTable best_child_layer;
+  GRChildLayerTable best_child_bend;
   std::vector<bool> computed;
+  // Finish child recursion before borrowing scratch for the parent.
+  std::vector<double> child_g, child_min;
+  std::vector<int32_t> child_bend, child_arg, postorder;
+  std::vector<ViaProjection> via_projections;
 
-  DpState(const PathTree& tree, int32_t node_num, int32_t layer_num_, int32_t bottom_, int32_t top_)
-      : path_tree(tree),
-        layer_num(layer_num_),
-        bottom_layer_idx(bottom_),
-        top_layer_idx(top_),
-        d(node_num, std::vector<double>(layer_num_, GRParams::kInf)),
-        best_b(node_num, std::vector<int32_t>(layer_num_, -1)),
-        best_t(node_num, std::vector<int32_t>(layer_num_, -1)),
-        best_child_layer(node_num, std::vector<std::vector<int32_t>>(layer_num_)),
-        best_child_bend(node_num, std::vector<std::vector<int32_t>>(layer_num_)),
-        computed(node_num, false)
+  void reset(const PathTree& tree, const GRGridGraph& grid)
   {
+    path_tree = &tree;
+    layer_num = grid.getLayerNum();
+    bottom_layer_idx = grid.getBottomLayerIdx();
+    top_layer_idx = grid.getTopLayerIdx();
+    const size_t nodes = tree.node_list.size();
+    d.reset(nodes, layer_num, GRParams::kInf);
+    best_b.reset(nodes, layer_num, -1);
+    best_t.reset(nodes, layer_num, -1);
+    auto child_count = [&](size_t n) { return tree.node_list[n].child_list.size(); };
+    best_child_layer.reset(nodes, layer_num, child_count);
+    best_child_bend.reset(nodes, layer_num, child_count);
+    computed.assign(nodes, false);
+    via_projections.resize(layer_num);
   }
 };
+
+struct GRTreeBuilderWorkspace
+{
+  PathTree path_tree;
+  DpState dp;
+  GRNetScratchMap<int32_t, uint64_t> wide_coords;
+  std::vector<uint32_t> coord_epoch;
+  std::vector<int32_t> coord_node, bfs_queue;
+  std::vector<PathNodeList> adjacency;
+  uint32_t epoch = 0;
+  bool in_use = false;
+};
+
+template <class FindNode>
+bool attachPinLayerRange(const GRNet& net, const FindNode& findNode, PathTree& path_tree)
+{
+  for (const GRPin& pin : net.get_pin_list()) {
+    const int32_t node_idx = findNode(pin.grid_coord);
+    if (node_idx < 0) {
+      warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " pin coordinate is not in the path tree!");
+      return false;
+    }
+    PathNode& node = path_tree.node_list[node_idx];
+    node.fixed_low = std::min(node.fixed_low, pin.layer_idx);
+    node.fixed_high = std::max(node.fixed_high, pin.layer_idx);
+    if (path_tree.use_pin_layer_mask && pin.layer_idx >= 0 && pin.layer_idx < 64)
+      node.pin_layer_mask |= uint64_t{1} << pin.layer_idx;
+  }
+  return true;
+}
+
+bool buildPathTreeFromPaths(const GRNet& net, const std::vector<std::vector<PlanarCoord>>& path_list, int32_t x_size, int32_t y_size,
+                            int32_t layer_num, GRTreeBuilderWorkspace& work)
+{
+  auto& tree = work.path_tree;
+  tree.node_list.clear();
+  tree.root_idx = -1;
+  tree.use_pin_layer_mask = layer_num <= 64;
+  if (net.get_pin_list().empty()) {
+    warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " has no pin!");
+    return false;
+  }
+  const size_t area = size_t(x_size) * y_size;
+  bool dense = area <= 65536;
+  if (dense) {
+    if (work.coord_node.size() < area)
+      work.coord_node.resize(area);
+    if (work.coord_epoch.size() < area)
+      work.coord_epoch.resize(area);
+    if (++work.epoch == 0) {
+      std::fill(work.coord_epoch.begin(), work.coord_epoch.end(), 0);
+      ++work.epoch;
+    }
+  }
+  auto inGrid = [&](const PlanarCoord& coord) {
+    return coord.get_x() >= 0 && coord.get_x() < x_size && coord.get_y() >= 0 && coord.get_y() < y_size;
+  };
+  auto coordIndex = [&](const PlanarCoord& coord) { return size_t(coord.get_y()) * x_size + coord.get_x(); };
+  if (!dense)
+    work.wide_coords.begin(0, true);
+  auto wideKey = [](const PlanarCoord& coord) { return (uint64_t(uint32_t(coord.get_x())) << 32) | uint32_t(coord.get_y()); };
+  auto findNode = [&](const PlanarCoord& coord) -> int32_t {
+    if (!dense) {
+      const auto* node_idx = work.wide_coords.find(wideKey(coord));
+      return node_idx ? *node_idx : -1;
+    }
+    if (!inGrid(coord))
+      return -1;
+    const size_t index = coordIndex(coord);
+    return work.coord_epoch[index] == work.epoch ? work.coord_node[index] : -1;
+  };
+  auto getOrCreate = [&](const PlanarCoord& coord) {
+    if (dense && !inGrid(coord)) {
+      dense = false;
+      work.wide_coords.begin(tree.node_list.size(), true);
+      for (size_t i = 0; i < tree.node_list.size(); ++i)
+        work.wide_coords.getOrInsert(wideKey(tree.node_list[i].coord)) = static_cast<int32_t>(i);
+    }
+    int32_t node_idx = findNode(coord);
+    if (node_idx >= 0)
+      return node_idx;
+    node_idx = static_cast<int32_t>(tree.node_list.size());
+    tree.node_list.emplace_back().coord = coord;
+    if (work.adjacency.size() < tree.node_list.size())
+      work.adjacency.emplace_back();
+    else
+      work.adjacency[node_idx].clear();
+    if (dense) {
+      const size_t index = coordIndex(coord);
+      work.coord_epoch[index] = work.epoch;
+      work.coord_node[index] = node_idx;
+    } else {
+      work.wide_coords.getOrInsert(wideKey(coord)) = node_idx;
+    }
+    return node_idx;
+  };
+
+  for (const auto& path : path_list) {
+    int32_t prev_idx = -1;
+    for (const auto& coord : path) {
+      const int32_t node_idx = getOrCreate(coord);
+      if (prev_idx >= 0 && prev_idx != node_idx) {
+        work.adjacency[prev_idx].insertSorted(node_idx);
+        work.adjacency[node_idx].insertSorted(prev_idx);
+      }
+      prev_idx = node_idx;
+    }
+  }
+  const auto& root = net.get_pin_list().front().grid_coord;
+  if (tree.node_list.empty())
+    getOrCreate(root);
+  tree.root_idx = findNode(root);
+  if (tree.root_idx < 0) {
+    warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " root coordinate is not in the maze path!");
+    return false;
+  }
+  auto& queue = work.bfs_queue;
+  queue.clear();
+  queue.push_back(tree.root_idx);
+  tree.node_list[tree.root_idx].attached = true;
+  for (size_t head = 0; head < queue.size(); ++head) {
+    const int32_t node_idx = queue[head];
+    auto& children = tree.node_list[node_idx].child_list;
+    for (int32_t neighbor : work.adjacency[node_idx]) {
+      auto& node = tree.node_list[neighbor];
+      if (node.attached)
+        continue;
+      node.attached = true;
+      children.push_back(neighbor);
+      queue.push_back(neighbor);
+    }
+  }
+  return queue.size() == tree.node_list.size() && attachPinLayerRange(net, findNode, tree);
+}
 
 void getPostorder(int32_t node_idx, const PathTree& path_tree, std::vector<int32_t>& postorder)
 {
@@ -561,26 +684,27 @@ void getPostorder(int32_t node_idx, const PathTree& path_tree, std::vector<int32
 void fillChildCost(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const DpState& state, const PathNode& node, std::vector<double>& child_g,
                    std::vector<int32_t>& child_bend)
 {
-  static const std::vector<int32_t> kDirectBendList = {-1};
+  static constexpr int32_t kDirectBend[] = {-1};
   for (int32_t child_pos = 0; child_pos < static_cast<int32_t>(node.child_list.size()); child_pos++) {
     int32_t child_idx = node.child_list[child_pos];
-    const PathNode& child_node = state.path_tree.node_list[child_idx];
-    const std::vector<int32_t>& bend_idx_list = node.child_bend_list[child_pos];
-    const std::vector<int32_t>& candidate_list = bend_idx_list.empty() ? kDirectBendList : bend_idx_list;
+    const PathNode& child_node = state.path_tree->node_list[child_idx];
+    const auto bends = node.bends(child_pos);
+    const auto candidate_list = bends.empty() ? std::span<const int32_t>(kDirectBend) : bends;
     int32_t child_offset = child_pos * state.layer_num;
     for (int32_t layer_idx = state.bottom_layer_idx; layer_idx <= state.top_layer_idx; layer_idx++) {
       double best_cost = GRParams::kInf;
       int32_t best_bend_idx = -1;
       for (int32_t bend_idx : candidate_list) {
-        double cost = GRParams::kInf;
-        if (bend_idx < 0) {
-          double wire_cost = segmentCost(grid, net, params, layer_idx, node.coord, child_node.coord);
-          cost = addCost(state.d[child_idx][layer_idx], wire_cost);
-        } else {
-          const PlanarCoord& bend_coord = state.path_tree.node_list[bend_idx].coord;
-          double wire_cost = segmentCost(grid, net, params, layer_idx, node.coord, bend_coord);
-          cost = addCost(state.d[bend_idx][layer_idx], wire_cost);
+        const int32_t next_idx = bend_idx < 0 ? child_idx : bend_idx;
+        const PlanarCoord& target = bend_idx < 0 ? child_node.coord : state.path_tree->node_list[bend_idx].coord;
+        if (node.coord != target) {
+          const bool horizontal = node.coord.get_y() == target.get_y();
+          const bool vertical = node.coord.get_x() == target.get_x();
+          if ((horizontal || vertical) && horizontal != grid.isHorizontalLayer(layer_idx))
+            continue;
         }
+        const double wire_cost = segmentCost(grid, net, params, layer_idx, node.coord, target);
+        const double cost = addCost(state.d[next_idx][layer_idx], wire_cost);
         if (cost < best_cost) {
           best_cost = cost;
           best_bend_idx = bend_idx;
@@ -597,39 +721,73 @@ void computeNodeDP(const GRNet& net, const GRGridGraph& grid, const GRParams& pa
   if (state.computed[node_idx]) {
     return;
   }
-  const PathNode& node = state.path_tree.node_list[node_idx];
-  int32_t child_num = static_cast<int32_t>(node.child_list.size());
+  const PathNode& node = state.path_tree->node_list[node_idx];
+  // Every non-root path node, including a bend, differs in position from its parent.
+  const bool is_root = node_idx == state.path_tree->root_idx;
+  const bool use_child_occ_mask = state.top_layer_idx < 64;
+  const int32_t child_num = static_cast<int32_t>(node.child_list.size());
   for (int32_t child_pos = 0; child_pos < child_num; child_pos++) {
     int32_t child_idx = node.child_list[child_pos];
     if (!state.computed[child_idx]) {
       computeNodeDP(net, grid, params, state, child_idx);
     }
-    for (int32_t bend_idx : node.child_bend_list[child_pos]) {
+    for (int32_t bend_idx : node.bends(child_pos)) {
       if (bend_idx >= 0 && !state.computed[bend_idx]) {
         computeNodeDP(net, grid, params, state, bend_idx);
       }
     }
   }
 
-  std::vector<double> phi(state.layer_num + 1, 0.0);
-  for (int32_t layer_idx = 0; layer_idx < state.layer_num; layer_idx++) {
-    double via_cost = 0.0;
-    if (layer_idx >= state.bottom_layer_idx && layer_idx < state.top_layer_idx) {
-      // 在DP中直接使用viaCost计算并不合理，edge未被确定和豁免，导致via demand和cost过大
-      via_cost = viaCost(grid, net, params, node.coord, layer_idx);
+  auto& projections = state.via_projections;
+  for (auto& projection : projections)
+    projection.computed = false;
+  auto project = [&](int32_t layer) -> const ViaProjection& {
+    auto& projection = projections[layer];
+    if (projection.computed)
+      return projection;
+    projection.computed = true;
+    projection.is_inf = false;
+    projection.count = 0;
+    const bool pin_side = state.path_tree->use_pin_layer_mask && layer >= 0 && layer < 64
+                              ? (node.pin_layer_mask & (uint64_t{1} << layer)) != 0
+                              : net.isAPViaSide(node.coord, layer);
+    if (pin_side)
+      return projection;
+    for (GRViaEdgeIter iter(grid, node.coord, layer); iter.isValid(); iter.next()) {
+      const auto& edge = iter.getEdgeId();
+      if (!grid.hasUsableSupply(edge))
+        continue;
+      const double cost = params.refinement ? refinedEdgeCost(grid, net, params, edge, params.via_demand, GRAPSearchUse::Via)
+                                           : edgeCost(grid, net, params, edge, params.via_demand);
+      if (cost >= GRParams::kInf) {
+        projection.is_inf = true;
+        break;
+      }
+      projection.edge_costs[projection.count++] = cost;
     }
-    phi[layer_idx + 1] = phi[layer_idx] + via_cost;
-  }
-
+    return projection;
+  };
   // child_g[child_pos * L + layer]: 该孩子在该层接入的最小代价
   // child_bend[child_pos * L + layer]: 取到该代价的候选折线链头
-  std::vector<double> child_g(child_num * state.layer_num, GRParams::kInf);
-  std::vector<int32_t> child_bend(child_num * state.layer_num, -1);
-  fillChildCost(net, grid, params, state, node, child_g, child_bend);
+  auto& child_g = state.child_g;
+  auto& child_bend = state.child_bend;
+  if (child_num != 0) {
+    child_g.resize(size_t(child_num) * state.layer_num);
+    child_bend.resize(size_t(child_num) * state.layer_num);
+    fillChildCost(net, grid, params, state, node, child_g, child_bend);
+  }
 
   // child_min/child_arg: 当前窗口内每个孩子的最优接入代价与层
-  std::vector<double> child_min(child_num, GRParams::kInf);
-  std::vector<int32_t> child_arg(child_num, -1);
+  auto& child_min = state.child_min;
+  child_min.resize(child_num);
+  auto& child_arg = state.child_arg;
+  child_arg.resize(child_num);
+  auto childWireLayer = [&](int32_t child_pos) {
+    const int32_t layer = child_arg[child_pos];
+    const int32_t bend_idx = child_bend[child_pos * state.layer_num + layer];
+    const int32_t next_idx = bend_idx < 0 ? node.child_list[child_pos] : bend_idx;
+    return state.path_tree->node_list[next_idx].coord == node.coord ? -1 : layer;
+  };
   for (int32_t begin_layer = state.bottom_layer_idx; begin_layer <= state.top_layer_idx; begin_layer++) {
     if (node.fixed_low != INT_MAX && begin_layer > node.fixed_low) {
       continue;
@@ -652,17 +810,64 @@ void computeNodeDP(const GRNet& net, const GRGridGraph& grid, const GRParams& pa
       if (child_sum >= GRParams::kInf) {
         continue;
       }
-      double total_cost = addCost(phi[end_layer] - phi[begin_layer], child_sum);
+      uint64_t child_occ_mask = 0;
+      if (begin_layer < end_layer && use_child_occ_mask) {
+        for (int32_t child_pos = 0; child_pos < child_num; ++child_pos) {
+          const int32_t layer = childWireLayer(child_pos);
+          if (layer >= 0)
+            child_occ_mask |= uint64_t{1} << layer;
+        }
+      }
+      auto isChildOccupied = [&](int32_t layer) {
+        if (use_child_occ_mask)
+          return (child_occ_mask & (uint64_t{1} << layer)) != 0;
+        for (int32_t child_pos = 0; child_pos < child_num; ++child_pos) {
+          if (child_arg[child_pos] == layer && childWireLayer(child_pos) == layer)
+            return true;
+        }
+        return false;
+      };
+      double via_base_cost = 0.0;
+      for (int32_t layer = begin_layer; layer < end_layer; ++layer)
+        via_base_cost = addCost(via_base_cost, params.via_base_cost);
+      auto stackCost = [&](int32_t parent_wire_layer) {
+        if (begin_layer == end_layer)
+          return 0.0;
+        double via_cost = via_base_cost;
+        for (int32_t layer = begin_layer; layer <= end_layer; ++layer) {
+          if (layer == parent_wire_layer || isChildOccupied(layer))
+            continue;
+          const auto& projection = project(layer);
+          if (projection.is_inf)
+            return GRParams::kInf;
+          for (uint8_t i = 0; i < projection.count; ++i)
+            via_cost = addCost(via_cost, projection.edge_costs[i]);
+        }
+        return via_cost;
+      };
+      std::optional<double> full_stack_cost;
       for (int32_t layer_idx = begin_layer; layer_idx <= end_layer; layer_idx++) {
+        double via_cost = 0.0;
+        if (begin_layer < end_layer) {
+          const auto& projection = projections[layer_idx];
+          // Defer projection reads until the stack traversal reaches their layer.
+          if (is_root || isChildOccupied(layer_idx) || (projection.computed && !projection.is_inf && projection.count == 0)) {
+            if (!full_stack_cost)
+              full_stack_cost = stackCost(-1);
+            via_cost = *full_stack_cost;
+          } else {
+            via_cost = stackCost(layer_idx);
+          }
+        }
+        const double total_cost = addCost(via_cost, child_sum);
         if (total_cost >= state.d[node_idx][layer_idx]) {
           continue;
         }
         state.d[node_idx][layer_idx] = total_cost;
         state.best_b[node_idx][layer_idx] = begin_layer;
         state.best_t[node_idx][layer_idx] = end_layer;
-        state.best_child_layer[node_idx][layer_idx] = child_arg;
-        state.best_child_bend[node_idx][layer_idx].resize(child_num);
         for (int32_t child_pos = 0; child_pos < child_num; child_pos++) {
+          state.best_child_layer[node_idx][layer_idx][child_pos] = child_arg[child_pos];
           state.best_child_bend[node_idx][layer_idx][child_pos] = child_bend[child_pos * state.layer_num + child_arg[child_pos]];
         }
       }
@@ -673,7 +878,7 @@ void computeNodeDP(const GRNet& net, const GRGridGraph& grid, const GRParams& pa
 
 void reconstructTree(const DpState& state, int32_t node_idx, int32_t layer_idx, GRTree& routing_tree)
 {
-  const PathTree& path_tree = state.path_tree;
+  const PathTree& path_tree = *state.path_tree;
   const PathNode& node = path_tree.node_list[node_idx];
   int32_t begin_layer = state.best_b[node_idx][layer_idx];
   int32_t end_layer = state.best_t[node_idx][layer_idx];
@@ -701,10 +906,10 @@ void reconstructTree(const DpState& state, int32_t node_idx, int32_t layer_idx, 
   }
 }
 
-bool assignLayers(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const PathTree& path_tree, GRTree& routing_tree)
+bool assignLayers(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const PathTree& path_tree, GRTree& routing_tree,
+                  DpState& state, const GRSpeculativeTarget* cancel = nullptr)
 {
   int32_t node_num = static_cast<int32_t>(path_tree.node_list.size());
-  int32_t layer_num = grid.getLayerNum();
   int32_t bottom_layer_idx = grid.getBottomLayerIdx();
   int32_t top_layer_idx = grid.getTopLayerIdx();
   if (node_num == 0 || path_tree.root_idx < 0) {
@@ -718,16 +923,19 @@ bool assignLayers(const GRNet& net, const GRGridGraph& grid, const GRParams& par
     }
   }
 
-  std::vector<int32_t> postorder;
+  auto& postorder = state.postorder;
+  postorder.clear();
   getPostorder(path_tree.root_idx, path_tree, postorder);
   if (postorder.size() != static_cast<size_t>(logical_node_num)) {
-    RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " path tree is disconnected!");
+    warnTreeBuilder(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " path tree is disconnected!");
     return false;
   }
 
-  DpState state(path_tree, node_num, layer_num, bottom_layer_idx, top_layer_idx);
-  for (int32_t node_idx : postorder) {
-    computeNodeDP(net, grid, params, state, node_idx);
+  state.reset(path_tree, grid);
+  for (size_t step = 0; step < postorder.size(); ++step) {
+    if (cancel && (step & 63) == 0 && cancel->superseded())
+      return false;
+    computeNodeDP(net, grid, params, state, postorder[step]);
   }
 
   int32_t root_layer_idx = -1;
@@ -966,16 +1174,29 @@ void addDirectConnectVia(GRTree& routing_tree, const PlanarCoord& coord, int32_t
 
 bool buildPatternTree(const GRNet& net, const GRGridGraph& grid, const GRParams& params, GRTree& routing_tree)
 {
-  routing_tree = GRTree();
-  SteinerTree steiner_tree;
-  if (!buildSteinerTree(net, steiner_tree)) {
+  routing_tree.wire_list.clear();
+  routing_tree.via_list.clear();
+  struct Workspace
+  {
+    SteinerTree steiner_tree;
+    PathTree path_tree;
+    DpState dp;
+    bool in_use = false;
+  };
+  thread_local Workspace scratch;
+  Workspace nested;
+  auto& work = scratch.in_use ? nested : scratch;
+  work.in_use = true;
+  struct Release
+  {
+    Workspace& work;
+    ~Release() { work.in_use = false; }
+  } release{work};
+  if (!buildSteinerTree(net, work.steiner_tree))
     return false;
-  }
-  PathTree path_tree;
-  if (!buildPathTree(net, grid, params, steiner_tree, nullptr, path_tree)) {
+  if (!buildPathTree(net, grid, params, work.steiner_tree, nullptr, work.path_tree))
     return false;
-  }
-  return assignLayers(net, grid, params, path_tree, routing_tree);
+  return assignLayers(net, grid, params, work.path_tree, routing_tree, work.dp);
 }
 
 bool buildDetourTree(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const GRDetourGrid& detour_grid, GRTree& routing_tree,
@@ -993,18 +1214,27 @@ bool buildDetourTree(const GRNet& net, const GRGridGraph& grid, const GRParams& 
   if (!buildPathTree(net, grid, params, detour_steiner_tree, &detour_grid, path_tree)) {
     return false;
   }
-  return assignLayers(net, grid, params, path_tree, routing_tree);
+  DpState dp;
+  return assignLayers(net, grid, params, path_tree, routing_tree, dp);
 }
 
 bool buildTreeFromPaths(const GRNet& net, const GRGridGraph& grid, const GRParams& params, const std::vector<std::vector<PlanarCoord>>& path_list,
-                        GRTree& routing_tree)
+                        GRTree& routing_tree, const GRSpeculativeTarget* cancel)
 {
-  routing_tree = GRTree();
-  PathTree path_tree;
-  if (!buildPathTreeFromPaths(net, path_list, path_tree)) {
+  routing_tree.wire_list.clear();
+  routing_tree.via_list.clear();
+  thread_local GRTreeBuilderWorkspace scratch;
+  GRTreeBuilderWorkspace nested;
+  auto& work = scratch.in_use ? nested : scratch;
+  work.in_use = true;
+  struct Release
+  {
+    GRTreeBuilderWorkspace& work;
+    ~Release() { work.in_use = false; }
+  } release{work};
+  if (!buildPathTreeFromPaths(net, path_list, grid.getXSize(), grid.getYSize(), grid.getLayerNum(), work))
     return false;
-  }
-  return assignLayers(net, grid, params, path_tree, routing_tree);
+  return assignLayers(net, grid, params, work.path_tree, routing_tree, work.dp, cancel);
 }
 
 void buildDirectTree(const GRNet& net, const GRGridGraph& grid, GRTree& routing_tree)

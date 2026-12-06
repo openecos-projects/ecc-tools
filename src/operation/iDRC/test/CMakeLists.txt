@@ -14,6 +14,7 @@ target_include_directories(idrc_case
 
 add_executable(idrc_case_runner ${IDRC_TEST}/drc_case_runner.cpp)
 target_link_libraries(idrc_case_runner PRIVATE idrc_case idrc_rule_validator)
+add_test(NAME idrc_incremental COMMAND idrc_case_runner --incremental)
 
 # Four cases currently fail on known RuleValidator cluster-partition defects; see
 # "Known failing cases" in README.md.

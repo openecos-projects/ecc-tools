@@ -823,7 +823,8 @@ END DESIGN
       selected_def = split_net_design_def;
     } else if (label == "split_net_symmetric_buffers") {
       selected_def = split_net_symmetric_def;
-    } else if (label == "fully_covered_traced" || label == "unshaped_external_pad" || label == "located_external_pad") {
+    } else if (label == "fully_covered_traced" || label == "unshaped_external_pad" || label == "located_external_pad"
+               || label == "overlapping_fixed_external_pad") {
       selected_def = fully_traced_design_def;
     }
 
@@ -963,7 +964,7 @@ END BUF_X2
         at = physical_def.find("- ", placed + coordinates.size());
       }
     }
-    if (label == "unshaped_external_pad" || label == "located_external_pad") {
+    if (label == "unshaped_external_pad" || label == "located_external_pad" || label == "overlapping_fixed_external_pad") {
       const auto master = cells.find("MACRO BUF_X1\n");
       const auto master_end = cells.find("END BUF_X1", master);
       const auto library_end = cells.rfind("END LIBRARY");
@@ -999,6 +1000,13 @@ END BUF_X2
         if (port == std::string::npos || port_end == std::string::npos)
           return;
         physical_def.replace(port, port_end - port + 1U, "- clk_in + NET clk_net + DIRECTION INPUT + USE CLOCK ;");
+      } else if (label == "overlapping_fixed_external_pad") {
+        const auto port = physical_def.find("- clk_in + NET clk_net");
+        const auto port_end = physical_def.find(';', port);
+        if (port == std::string::npos || port_end == std::string::npos)
+          return;
+        physical_def.replace(port, port_end - port + 1U,
+                             "- clk_in + NET clk_net + DIRECTION INPUT + USE CLOCK + LAYER M1 ( -20 -20 ) ( 20 20 ) + FIXED ( 5100 499 ) N ;");
       }
     }
     if (label == "two_clock_declaration_only") {
@@ -1632,6 +1640,40 @@ TEST(CTSAPILifecycleTest, TimingDrivenConstructionRetainsNecessaryRepeatersWithi
   }
 }
 
+TEST(CTSAPILifecycleTest, PrimaryClockPortKeepsSingleSynthesizedEntryAfterOptimization)
+{
+  const std::vector<icts::Point<int>> positions{{2000, 2000}, {2500, 2000}, {3000, 2000}, {8000, 2000}, {8500, 2000}, {9000, 2000}};
+  const ScopedNativeClockExternalIdb external_idb("primary_clock_entry", false, positions);
+  ASSERT_TRUE(external_idb.ready());
+  const auto init = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(init.ok()) << init.message;
+  CTSDM.getConfig().set_max_fanout(3U);
+
+  const auto status = icts::CTSAPI::runCTS();
+  ASSERT_TRUE(status.ok()) << status.message;
+  ASSERT_TRUE(CTSDM.getOptimizationSummary().success);
+  const auto* clock = CTSDM.getDesign().findClock("native_clk", "clk_net");
+  ASSERT_NE(clock, nullptr);
+  EXPECT_EQ(clock->get_loads().size(), positions.size());
+  const auto* root = clock->get_clock_source_net();
+  ASSERT_NE(root, nullptr);
+  ASSERT_NE(root->get_driver(), nullptr);
+  EXPECT_TRUE(root->get_driver()->is_io());
+  EXPECT_EQ(root->get_driver()->get_inst(), nullptr);
+  ASSERT_EQ(root->get_loads().size(), 1U);
+  const auto* entry = clock->findPropagationArc(root->get_loads().front());
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->input_pin, root->get_loads().front());
+  EXPECT_EQ(entry->origin, icts::ClockPropagationOrigin::kSynthesized);
+  EXPECT_EQ(entry->kind, icts::ClockPropagationKind::kBuffer);
+  ASSERT_NE(entry->output_pin->get_net(), nullptr);
+  EXPECT_EQ(entry->output_pin->get_net()->get_loads().size(), 2U);
+
+  auto* committed_root = dmInst->get_idb_design()->get_net_list()->find_net("clk_net");
+  ASSERT_NE(committed_root, nullptr);
+  EXPECT_EQ(committed_root->get_instance_pin_list()->get_pin_list().size(), 1U);
+}
+
 TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitFrontierAndRepeatsSafely)
 {
   const ScopedNativeClockExternalIdb external_idb("partial_traced_frontier");
@@ -1704,6 +1746,10 @@ TEST(CTSAPILifecycleTest, SameClockPartialTracedTopologySynthesizesOnlyExplicitF
   EXPECT_EQ(committed_arc->path_buffer_weight, 1);
   EXPECT_EQ(committed_arc->input_pin->get_name(), "A");
   EXPECT_EQ(committed_arc->output_pin->get_name(), "Y");
+  const auto* committed_root = committed_clock->get_clock_source_net();
+  ASSERT_NE(committed_root, nullptr);
+  EXPECT_EQ(committed_root->get_loads().size(), 2U);
+  EXPECT_EQ(committed_arc->input_pin->get_net(), committed_root);
   EXPECT_EQ(committed_leaf_net->get_driver(), committed_arc->output_pin);
   ASSERT_EQ(committed_leaf_net->get_loads().size(), 13U);
   EXPECT_NE(std::ranges::find(committed_leaf_net->get_loads(), committed_sink_pin), committed_leaf_net->get_loads().end());
@@ -1900,6 +1946,51 @@ TEST(CTSAPILifecycleTest, UnshapedExternalPadBoundaryPreservesPhysicalDownstream
   const auto* preserved_source = CTSDM.getDesign().findPin("clk_in");
   ASSERT_NE(preserved_source, nullptr);
   EXPECT_EQ(preserved_source->get_location(), source_location);
+}
+
+TEST(CTSAPILifecycleTest, OverlappingFixedExternalPadBoundaryPreservesPhysicalDownstreamGeometryThroughOptimization)
+{
+  const ScopedNativeClockExternalIdb external_idb("overlapping_fixed_external_pad");
+  ASSERT_TRUE(external_idb.ready());
+  const auto initialized = icts::CTSAPI::init(external_idb.configPath().string(), external_idb.workDir().string());
+  ASSERT_TRUE(initialized.ok()) << initialized.message;
+  const auto* source = CTSDM.getDesign().findPin("clk_in");
+  const auto* pad = CTSDM.getDesign().findInst("boundary_buf");
+  ASSERT_NE(source, nullptr);
+  ASSERT_NE(pad, nullptr);
+  EXPECT_GE(source->get_location().get_x(), 0);
+  EXPECT_GE(source->get_location().get_y(), 0);
+  EXPECT_TRUE(pad->is_io_pad());
+  EXPECT_EQ(pad->get_placement_status(), icts::PlacementStatus::kFixed);
+  const auto input_context = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  if (!input_context.has_value()) {
+    FAIL() << "Expected input_context to be available";
+  }
+  const auto input_id = input_context.value_or(icts::kInvalidFastStaContextId);
+  const auto scope = CTSDM.getFastSTA().queryClockElectricalScope(input_id);
+  if (!scope.has_value()) {
+    FAIL() << "Expected scope to be available";
+  }
+  const auto boundaries = scope.value_or(icts::FastStaClockElectricalScope{}).external_pad_boundary_net_ids;
+  ASSERT_EQ(boundaries.size(), 1U);
+  const auto external_cap = CTSDM.getFastSTA().queryCapStatus(input_id, boundaries.front());
+  if (!external_cap.has_value()) {
+    FAIL() << "Expected external_cap to be available";
+  }
+  const auto cap = external_cap.value_or(icts::FastStaCapStatus{});
+  EXPECT_DOUBLE_EQ(cap.load_cap_pf, 2.0);
+  EXPECT_DOUBLE_EQ(cap.max_cap_pf, 1.0);
+  EXPECT_TRUE(cap.violated);
+  const auto synthesis = icts::Synthesis::run();
+  ASSERT_TRUE(synthesis.success) << synthesis.failure_reason;
+  const auto synchronized = CTSDM.getClockTimingContext("native_clk", "clk_net");
+  if (!synchronized.has_value()) {
+    FAIL() << "Expected synchronized to be available";
+  }
+  const auto absolute = CheckFixtureClockElectrical(CTSDM.getFastSTA(), synchronized.value_or(icts::kInvalidFastStaContextId));
+  EXPECT_TRUE(absolute.valid) << absolute.failure_reason;
+  EXPECT_TRUE(absolute.legal) << absolute.failure_reason;
+  EXPECT_EQ(absolute.external_pad_cap_violations, 1U);
 }
 
 TEST(CTSAPILifecycleTest, LocatedSourcePadConnectionRemainsSubjectToStrictElectricalLimits)

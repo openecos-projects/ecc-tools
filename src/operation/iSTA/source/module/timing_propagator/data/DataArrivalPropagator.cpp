@@ -26,8 +26,8 @@
 #include <utility>
 #include <vector>
 
-#include "TransitionFilter.hpp"
 #include "../PathStatePruning.hpp"
+#include "TransitionFilter.hpp"
 #include "network/Network.hpp"
 #include "sdc/ExceptionMatcher.hpp"
 
@@ -224,7 +224,11 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
     if (!shared_arc_delay)
       shared_arc_delay = _path_query.getDataArcDelay(arc, analysis_type, input_trans_type, output_trans_type);
     const double arc_delay = *shared_arc_delay;
-    double candidate_arrival = _path_query.roundTime(source_path_state.get_arrival() + arc_delay);
+    const auto launch_arrival = _path_query.resolveDataArcLaunchArrival(arc, source_path_state, analysis_type, output_trans_type, arc_delay);
+    if (!launch_arrival) {
+      continue;
+    }
+    double candidate_arrival = _path_query.roundTime(*launch_arrival + arc_delay);
     const std::vector<int32_t> exception_state_list = ExceptionMatcher(database.sdc(), database.network())
                                                           .advanceState(_through_index, source_path_state.get_exception_state_list(), arc.get_sink_pin(),
                                                                         output_trans_type, arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");

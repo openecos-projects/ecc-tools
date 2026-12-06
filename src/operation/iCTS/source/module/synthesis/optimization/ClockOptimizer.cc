@@ -985,7 +985,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       report(*retained_design, *retained, checkpoint, cpu, 0U, true);
       continue;
     }
-    if (stage.allow_electrical_repair && !allLegal(*next) && countViolations(*next) < countViolations(*retained)) {
+    if (stage.allow_electrical_repair && !allLegal(*next) && countViolations(*next) <= countViolations(*retained)) {
       report(*candidate, *next, checkpoint, monitor.getCPUSeconds(), edits.physical, false);
       const auto repaired = repairMaterializedViolations(*candidate, candidate_layout, *facts, *next, track_sizing_edits, &clock_edited);
       if (!repaired || repaired->physical == 0U) {

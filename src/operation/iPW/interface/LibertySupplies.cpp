@@ -29,10 +29,14 @@ void wrapLibertySupplies(TimingCell& cell, idb::LibCell& raw_cell)
   auto& pins = raw_cell.get_supply_pins();
   std::set<std::string> power_pins;
   std::set<std::string> ground_pins;
+  std::set<std::string> return_ground_pins;
   for (const auto& [name, pin] : pins) {
     if (pin.pg_type.ends_with("_power") || pin.pg_type == "nwell") {
       power_pins.insert(name);
     } else if (pin.pg_type.ends_with("_ground")) {
+      ground_pins.insert(name);
+      return_ground_pins.insert(name);
+    } else if (pin.pg_type == "pwell") {
       ground_pins.insert(name);
     }
   }
@@ -74,8 +78,8 @@ void wrapLibertySupplies(TimingCell& cell, idb::LibCell& raw_cell)
       throw std::runtime_error(context + "invalid supply voltage for " + name);
     }
     auto& candidates = returns[name];
-    if (candidates.empty() && ground_pins.size() == 1) {
-      candidates = ground_pins;
+    if (candidates.empty() && return_ground_pins.size() == 1) {
+      candidates = return_ground_pins;
     }
     // Power-only pads may have no signal pins declaring a return rail. Preserve
     // that absence; the EMIR consumer requires an explicit return before use.

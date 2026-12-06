@@ -30,6 +30,11 @@ ctest --test-dir build -R '^idrc_case_' --output-on-failure
 `expect` syntax. Use it for diagnosis only: expectations must come from the rule
 (see "Writing cases"), otherwise a case turns back into a golden file.
 
+`idrc_case_runner --incremental` (CTest `idrc_incremental`) compares scoped and
+incremental verification with uncached verification for every RuleValidator
+rule. It also checks polygon preparation and MetalShort indexes against Boost
+and verifies deterministic tie-breaking for coincident shorts.
+
 ## Case format (`*.drc`)
 
 The format has one statement per line. `#` starts a comment, and tokens are

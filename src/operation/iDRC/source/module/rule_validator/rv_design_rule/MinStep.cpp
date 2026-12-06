@@ -24,6 +24,9 @@ void RuleValidator::verifyMinStep(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
 
   for (auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     RoutingLayer& routing_layer = routing_layer_list[routing_layer_idx];
     MinStepRule& min_step_rule = routing_layer.get_min_step_rule();
     int32_t min_step = min_step_rule.min_step;
@@ -39,6 +42,21 @@ void RuleValidator::verifyMinStep(RVCluster& rv_cluster)
       for (const PolygonData& polygon_data : rv_layer_data.getPolygons(routing_net)) {
         std::span<const BoundaryData> polygon_boundaries = rv_layer_data.getBoundaries(polygon_data);
         if (polygon_boundaries.size() < 4) {
+          continue;
+        }
+        bool has_short_edge = false;
+        bool has_concave = false;
+        bool has_short_lef58_edge = false;
+        const auto lef58_limit = std::max(lef58_min_step, lef58_min_adjacent_length);
+        for (const auto& boundary : polygon_boundaries) {
+          has_short_edge |= boundary.edge_length < min_step;
+          has_short_lef58_edge |= boundary.edge_length < lef58_limit;
+          has_concave |= !boundary.isConvex;
+          if (has_short_edge || (has_concave && has_short_lef58_edge)) {
+            break;
+          }
+        }
+        if (!has_short_edge && !(has_concave && has_short_lef58_edge)) {
           continue;
         }
 

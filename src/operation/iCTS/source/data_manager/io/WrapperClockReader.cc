@@ -35,6 +35,8 @@
 #include "IdbDesign.h"
 #include "IdbEnum.h"
 #include "IdbInstance.h"
+#include "IdbLayer.h"
+#include "IdbLayerShape.h"
 #include "IdbNet.h"
 #include "IdbPins.h"
 #include "IdbTerm.h"
@@ -592,6 +594,49 @@ auto directionName(idb::IdbConnectDirection direction) -> const char*
       return "unknown";
   }
   return "unknown";
+}
+
+auto hasOverlappingExternalPadTerminal(idb::IdbNet* idb_net) -> bool
+{
+  if (idb_net == nullptr) {
+    return false;
+  }
+  auto* io_pins = idb_net->get_io_pins();
+  auto* inst_pins = idb_net->get_instance_pin_list();
+  if (io_pins == nullptr || inst_pins == nullptr || io_pins->get_pin_list().size() != 1U || inst_pins->get_pin_list().size() != 1U) {
+    return false;
+  }
+  auto* external_pin = io_pins->get_pin_list().front();
+  auto* pad_pin = inst_pins->get_pin_list().front();
+  if (external_pin == nullptr || pad_pin == nullptr) {
+    return false;
+  }
+  for (auto* ext_shape : external_pin->get_port_box_list()) {
+    if (ext_shape == nullptr || ext_shape->get_layer() == nullptr) {
+      continue;
+    }
+    const auto& ext_layer = ext_shape->get_layer()->get_name();
+    for (const auto* ext_rect : ext_shape->get_rect_list()) {
+      if (ext_rect == nullptr || ext_rect->get_width() <= 0 || ext_rect->get_height() <= 0) {
+        continue;
+      }
+      for (auto* pad_shape : pad_pin->get_port_box_list()) {
+        if (pad_shape == nullptr || pad_shape->get_layer() == nullptr || pad_shape->get_layer()->get_name() != ext_layer) {
+          continue;
+        }
+        for (const auto* pad_rect : pad_shape->get_rect_list()) {
+          if (pad_rect == nullptr || pad_rect->get_width() <= 0 || pad_rect->get_height() <= 0) {
+            continue;
+          }
+          if (ext_rect->get_low_x() <= pad_rect->get_high_x() && pad_rect->get_low_x() <= ext_rect->get_high_x()
+              && ext_rect->get_low_y() <= pad_rect->get_high_y() && pad_rect->get_low_y() <= ext_rect->get_high_y()) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 auto logIgnoreLoad(const std::string& clock_name, const Net* cts_net, idb::IdbPin* idb_pin) -> void
@@ -1206,6 +1251,7 @@ class Wrapper::CtsClockReader
       return nullptr;
     }
     cts_net->set_name(idb_net->get_net_name());
+    cts_net->set_external_pad_terminal_overlap(hasOverlappingExternalPadTerminal(idb_net));
     bindIdbNet(idb_net, cts_net);
     return cts_net;
   }

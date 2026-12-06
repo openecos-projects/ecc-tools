@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "ViolationReporter.hpp"
 
+#include <numeric>
+
 #include "DRCEngine.hpp"
 #include "GDSPlotter.hpp"
 #include "RTInterface.hpp"
@@ -55,18 +57,17 @@ void ViolationReporter::report()
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
-  VRModel vr_model = initVRModel();
-  uploadViolation(vr_model);
-  // debugPlotVRModel(vr_model, "best");
-  updateSummary(vr_model);
+  uploadViolation();
+  // debugPlotVRModel("best");
+  updateSummary();
   ecc::replay::guarded([&] {
     const auto& summary = RTDM.getDatabase().get_summary().vr_summary;
     ecc::replay::sample("routing_check_complete", "run routing", nlohmann::json::object(), "patch", "analysis_state",
                         {{"check_scope", "router_drc"}, {"violations", summary.within_net_total_violation_num + summary.among_net_total_violation_num}});
   });
-  printSummary(vr_model);
-  outputNetCSV(vr_model);
-  outputViolationCSV(vr_model);
+  printSummary();
+  outputNetCSV();
+  outputViolationCSV();
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
@@ -74,108 +75,115 @@ void ViolationReporter::report()
 
 ViolationReporter* ViolationReporter::_vr_instance = nullptr;
 
-VRModel ViolationReporter::initVRModel()
-{
-  std::vector<Net>& net_list = RTDM.getDatabase().get_net_list();
+namespace {
 
-  VRModel vr_model;
-  vr_model.set_vr_net_list(convertToVRNetList(net_list));
-  return vr_model;
-}
-
-std::vector<VRNet> ViolationReporter::convertToVRNetList(std::vector<Net>& net_list)
+template <typename Map>
+auto netBlocks(Map& map)
 {
-  std::vector<VRNet> vr_net_list;
-  vr_net_list.reserve(net_list.size());
-  for (Net& net : net_list) {
-    vr_net_list.emplace_back(convertToVRNet(net));
+  constexpr size_t block_size = 2048;
+  std::vector<typename Map::iterator> blocks;
+  blocks.reserve(map.size() / block_size + 2);
+  size_t count = 0;
+  for (auto it = map.begin(); it != map.end(); ++it) {
+    if (count++ % block_size == 0) {
+      blocks.push_back(it);
+    }
   }
-  return vr_net_list;
+  blocks.push_back(map.end());
+  return blocks;
 }
 
-VRNet ViolationReporter::convertToVRNet(Net& net)
-{
-  VRNet vr_net;
-  vr_net.set_origin_net(&net);
-  vr_net.set_net_idx(net.get_net_idx());
-  vr_net.set_connect_type(net.get_connect_type());
-  for (Pin& pin : net.get_pin_list()) {
-    vr_net.get_vr_pin_list().push_back(VRPin(pin));
-  }
-  return vr_net;
 }
 
-void ViolationReporter::uploadViolation(VRModel& vr_model)
+void ViolationReporter::uploadViolation()
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
-
-  Die& die = RTDM.getDatabase().get_die();
-
-  for (const Violation& violation : RTDM.getViolationList(die)) {
-    RTDM.updateViolationToRTree(ChangeType::kDel, violation);
-  }
-  for (Violation violation : getViolationList(vr_model)) {
-    RTDM.updateViolationToRTree(ChangeType::kAdd, violation);
-  }
-
+  RTDM.replaceViolationRTree(getViolationList());
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-std::vector<Violation> ViolationReporter::getViolationList(VRModel& vr_model)
+std::vector<Violation> ViolationReporter::getViolationList()
 {
-  Die& die = RTDM.getDatabase().get_die();
+  auto& db = RTDM.getDatabase();
+  std::vector<std::tuple<const Database::FixedRectRTree*, bool, size_t>> fixed_buckets;
+  size_t fixed_count = 0;
+  for (bool routing : {false, true}) {
+    for (const auto& [layer, tree] : db.get_type_layer_fixed_rect_rtree_map()[routing]) {
+      fixed_buckets.emplace_back(&tree, routing, fixed_count);
+      fixed_count += tree.size();
+    }
+  }
+  std::vector<ids::Shape> env_shapes(fixed_count);
+#pragma omp parallel for schedule(dynamic, 1)
+  for (size_t i = 0; i < fixed_buckets.size(); ++i) {
+    auto [tree, routing, offset] = fixed_buckets[i];
+    for (const auto& [box, entry] : *tree) {
+      env_shapes[offset++] = RTI.getIDSShape(entry.first, entry.second->getRealLayerRect(), routing);
+    }
+  }
+  if (db.get_net_list().size() <= Database::kMegaScaleNetThreshold) {
+    // Emit obstacle shapes first, then net shapes in ascending net-index order.
+    std::ranges::stable_sort(env_shapes, {}, &ids::Shape::net_idx);
+  }
 
-  DETask de_task;
-  {
-    std::string top_name = RTUTIL.getString("vr_model");
-    std::vector<std::pair<EXTLayerRect*, bool>> env_shape_list;
-    std::map<int32_t, std::vector<std::pair<EXTLayerRect*, bool>>> net_pin_shape_map;
-    auto& type_layer_fixed_rect_rtree_map = RTDM.getDatabase().get_type_layer_fixed_rect_rtree_map();
-    for (bool is_routing : {false, true}) {
-      for (auto& [layer_idx, fixed_rect_rtree] : type_layer_fixed_rect_rtree_map[is_routing]) {
-        for (const auto& [rect, net_fixed_rect] : fixed_rect_rtree) {
-          auto [net_idx, fixed_rect] = net_fixed_rect;
-          if (net_idx == -1) {
-            env_shape_list.emplace_back(fixed_rect, is_routing);
-          } else {
-            net_pin_shape_map[net_idx].emplace_back(fixed_rect, is_routing);
+  const auto routes = netBlocks(db.get_net_detailed_result_map());
+  const auto patches = netBlocks(db.get_net_detailed_patch_map());
+  const size_t route_blocks = routes.size() - 1;
+  const size_t patch_blocks = patches.size() - 1;
+  std::vector<size_t> offsets(route_blocks + patch_blocks + 1, 0);
+#pragma omp parallel for schedule(dynamic, 1)
+  for (size_t i = 0; i < route_blocks + patch_blocks; ++i) {
+    size_t count = 0;
+    if (i < route_blocks) {
+      for (auto it = routes[i]; it != routes[i + 1]; ++it) {
+        for (const auto& wire : it->second) {
+          count += RTDM.getNetDetailedShapeCount(wire);
+        }
+      }
+    } else {
+      const size_t block = i - route_blocks;
+      for (auto it = patches[block]; it != patches[block + 1]; ++it) {
+        count += it->second.size();
+      }
+    }
+    offsets[i + 1] = count;
+  }
+  std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+  std::vector<ids::Shape> result_shapes(offsets.back());
+#pragma omp parallel for schedule(dynamic, 1)
+  for (size_t i = 0; i < route_blocks + patch_blocks; ++i) {
+    size_t out = offsets[i];
+    if (i < route_blocks) {
+      std::vector<NetShape> shapes;
+      for (auto it = routes[i]; it != routes[i + 1]; ++it) {
+        for (const auto& wire : it->second) {
+          RTDM.getNetDetailedShapeList(it->first, wire, shapes);
+          for (const auto& shape : shapes) {
+            result_shapes[out++] = RTI.getIDSShape(it->first, LayerRect(shape), shape.get_is_routing());
           }
         }
       }
-    }
-    std::map<int32_t, std::vector<Segment<LayerCoord>*>> net_result_map;
-    for (auto& [net_idx, segment_set] : RTDM.getNetDetailedResultMap(die)) {
-      for (Segment<LayerCoord>* segment : segment_set) {
-        net_result_map[net_idx].push_back(segment);
+    } else {
+      const size_t block = i - route_blocks;
+      for (auto it = patches[block]; it != patches[block + 1]; ++it) {
+        for (auto& patch : it->second) {
+          result_shapes[out++] = RTI.getIDSShape(it->first, patch.getRealLayerRect(), true);
+        }
       }
     }
-    std::map<int32_t, std::vector<EXTLayerRect*>> net_patch_map;
-    for (auto& [net_idx, patch_set] : RTDM.getNetDetailedPatchMap(die)) {
-      for (EXTLayerRect* patch : patch_set) {
-        net_patch_map[net_idx].emplace_back(patch);
-      }
-    }
-    std::set<int32_t> need_checked_net_set;
-    for (VRNet& vr_net : vr_model.get_vr_net_list()) {
-      need_checked_net_set.insert(vr_net.get_net_idx());
-    }
-
-    de_task.set_proc_type(DEProcType::kGet);
-    de_task.set_net_type(DENetType::kPatchHybrid);
-    de_task.set_top_name(top_name);
-    de_task.set_env_shape_list(env_shape_list);
-    de_task.set_net_pin_shape_map(net_pin_shape_map);
-    de_task.set_net_result_map(net_result_map);
-    de_task.set_net_patch_map(net_patch_map);
-    de_task.set_need_checked_net_set(need_checked_net_set);
   }
-  return RTDE.getViolationList(de_task);
+
+  std::set<int32_t> checked;
+  for (const auto& net : db.get_net_list()) {
+    checked.emplace_hint(checked.end(), net.get_net_idx());
+  }
+  return RTDE.getViolationList(env_shapes, result_shapes, checked, {}, {}, DEProcType::kGet, DENetType::kPatchHybrid);
 }
 
 #if 1  // exhibit
 
-void ViolationReporter::updateSummary(VRModel& vr_model)
+void ViolationReporter::updateSummary()
 {
   int32_t micron_dbu = RTDM.getDatabase().get_micron_dbu();
   Die& die = RTDM.getDatabase().get_die();
@@ -212,30 +220,66 @@ void ViolationReporter::updateSummary(VRModel& vr_model)
   among_net_routing_violation_num_map.clear();
   among_net_total_violation_num = 0;
 
-  for (auto& [net_idx, segment_set] : RTDM.getNetDetailedResultMap(die)) {
-    for (Segment<LayerCoord>* segment : segment_set) {
-      LayerCoord& first_coord = segment->get_first();
-      int32_t first_layer_idx = first_coord.get_layer_idx();
-      LayerCoord& second_coord = segment->get_second();
-      int32_t second_layer_idx = second_coord.get_layer_idx();
-
-      if (first_layer_idx == second_layer_idx) {
-        double wire_length = RTUTIL.getManhattanDistance(first_coord, second_coord) / 1.0 / micron_dbu;
-        routing_wire_length_map[first_layer_idx] += wire_length;
-        total_wire_length += wire_length;
-      } else {
-        RTUTIL.swapByASC(first_layer_idx, second_layer_idx);
-        for (int32_t layer_idx = first_layer_idx; layer_idx < second_layer_idx; layer_idx++) {
-          cut_via_num_map[layer_via_master_list[layer_idx].front().get_cut_layer_idx()]++;
-          total_via_num++;
+  auto& db = RTDM.getDatabase();
+  auto& routes = db.get_net_detailed_result_map();
+  if (db.get_net_list().size() <= Database::kMegaScaleNetThreshold) {
+    // Accumulate per-segment micron lengths in traversal order to preserve floating-point rounding.
+    for (const auto& [net_idx, segments] : routes) {
+      for (const auto& segment : segments) {
+        const auto& a = segment.get_first();
+        const auto& b = segment.get_second();
+        const auto [below, above] = std::minmax({a.get_layer_idx(), b.get_layer_idx()});
+        if (below == above) {
+          const double length = RTUTIL.getManhattanDistance(a, b) / 1.0 / micron_dbu;
+          routing_wire_length_map[below] += length;
+          total_wire_length += length;
+        } else {
+          for (int32_t layer = below; layer < above; ++layer) {
+            ++cut_via_num_map[layer_via_master_list[layer].front().get_cut_layer_idx()];
+            ++total_via_num;
+          }
         }
       }
     }
+  } else {
+    // Sum in DBU so results are independent of the number of workers.
+    const auto blocks = netBlocks(routes);
+    const size_t routing_count = db.get_routing_layer_list().size();
+    const size_t cut_count = db.get_cut_layer_list().size();
+    std::vector<int64_t> counts(routing_count + cut_count, 0);
+    auto* sums = counts.data();
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : sums[:counts.size()])
+    for (size_t i = 0; i < blocks.size() - 1; ++i) {
+      for (auto it = blocks[i]; it != blocks[i + 1]; ++it) {
+        for (const auto& segment : it->second) {
+          const auto& a = segment.get_first();
+          const auto& b = segment.get_second();
+          const auto [below, above] = std::minmax({a.get_layer_idx(), b.get_layer_idx()});
+          if (below == above) {
+            sums[below] += RTUTIL.getManhattanDistance(a, b);
+          } else {
+            for (int32_t layer = below; layer < above; ++layer) {
+              ++sums[routing_count + layer_via_master_list[layer].front().get_cut_layer_idx()];
+            }
+          }
+        }
+      }
+    }
+    int64_t length = 0;
+    for (size_t i = 0; i < routing_count; ++i) {
+      routing_wire_length_map[i] = double(counts[i]) / micron_dbu;
+      length += counts[i];
+    }
+    total_wire_length = double(length) / micron_dbu;
+    for (size_t i = 0; i < cut_count; ++i) {
+      cut_via_num_map[i] = counts[routing_count + i];
+      total_via_num += cut_via_num_map[i];
+    }
   }
-  for (auto& [net_idx, patch_set] : RTDM.getNetDetailedPatchMap(die)) {
-    for (EXTLayerRect* patch : patch_set) {
-      routing_patch_num_map[patch->get_layer_idx()]++;
-      total_patch_num++;
+  for (const auto& [net_idx, patches] : db.get_net_detailed_patch_map()) {
+    for (const auto& patch : patches) {
+      ++routing_patch_num_map[patch.get_layer_idx()];
+      ++total_patch_num;
     }
   }
   for (const Violation& violation : RTDM.getViolationList(die)) {
@@ -258,7 +302,7 @@ void ViolationReporter::updateSummary(VRModel& vr_model)
   }
 }
 
-void ViolationReporter::printSummary(VRModel& vr_model)
+void ViolationReporter::printSummary()
 {
   std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
   std::vector<CutLayer>& cut_layer_list = RTDM.getDatabase().get_cut_layer_list();
@@ -372,7 +416,7 @@ void ViolationReporter::printSummary(VRModel& vr_model)
   RTUTIL.printTableList({among_net_routing_violation_map_table});
 }
 
-void ViolationReporter::outputNetCSV(VRModel& vr_model)
+void ViolationReporter::outputNetCSV()
 {
   std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
   GridMap<PlanarRect>& gcell_map = RTDM.getDatabase().get_gcell_map();
@@ -436,7 +480,7 @@ void ViolationReporter::outputNetCSV(VRModel& vr_model)
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void ViolationReporter::outputViolationCSV(VRModel& vr_model)
+void ViolationReporter::outputViolationCSV()
 {
   std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
   GridMap<PlanarRect>& gcell_map = RTDM.getDatabase().get_gcell_map();
@@ -480,7 +524,7 @@ void ViolationReporter::outputViolationCSV(VRModel& vr_model)
 
 #if 1  // debug
 
-void ViolationReporter::debugPlotVRModel(VRModel& vr_model, std::string flag)
+void ViolationReporter::debugPlotVRModel(std::string flag)
 {
   ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
   Die& die = RTDM.getDatabase().get_die();
@@ -585,30 +629,13 @@ void ViolationReporter::debugPlotVRModel(VRModel& vr_model, std::string flag)
   }
 
   // routing result
-  for (auto& [net_idx, segment_set] : RTDM.getNetGlobalResultMap(die)) {
-    GPStruct global_result_struct(RTUTIL.getString("global_result(net_", net_idx, ")"));
-    for (Segment<LayerCoord>& segment_value : segment_set) {
-      Segment<LayerCoord>* segment = &segment_value;
-      for (NetShape& net_shape : RTDM.getNetGlobalShapeList(net_idx, *segment)) {
-        GPBoundary gp_boundary;
-        gp_boundary.set_data_type(static_cast<int32_t>(GPDataType::kGlobalPath));
-        gp_boundary.set_rect(net_shape.get_rect());
-        if (net_shape.get_is_routing()) {
-          gp_boundary.set_layer_idx(RTGP.getGDSIdxByRouting(net_shape.get_layer_idx()));
-        } else {
-          gp_boundary.set_layer_idx(RTGP.getGDSIdxByCut(net_shape.get_layer_idx()));
-        }
-        global_result_struct.push(gp_boundary);
-      }
+  for (auto& [net_idx, segments] : RTDM.getDatabase().get_net_detailed_result_map()) {
+    if (segments.empty()) {
+      continue;
     }
-    gp_gds.addStruct(global_result_struct);
-  }
-
-  // routing result
-  for (auto& [net_idx, segment_set] : RTDM.getNetDetailedResultMap(die)) {
     GPStruct detailed_result_struct(RTUTIL.getString("detailed_result(net_", net_idx, ")"));
-    for (Segment<LayerCoord>* segment : segment_set) {
-      for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, *segment)) {
+    for (auto& segment : segments) {
+      for (NetShape& net_shape : RTDM.getNetDetailedShapeList(net_idx, segment)) {
         GPBoundary gp_boundary;
         gp_boundary.set_data_type(static_cast<int32_t>(GPDataType::kDetailedPath));
         gp_boundary.set_rect(net_shape.get_rect());
@@ -624,13 +651,16 @@ void ViolationReporter::debugPlotVRModel(VRModel& vr_model, std::string flag)
   }
 
   // routing patch
-  for (auto& [net_idx, patch_set] : RTDM.getNetDetailedPatchMap(die)) {
+  for (const auto& [net_idx, patches] : RTDM.getDatabase().get_net_detailed_patch_map()) {
+    if (patches.empty()) {
+      continue;
+    }
     GPStruct detailed_patch_struct(RTUTIL.getString("detailed_patch(net_", net_idx, ")"));
-    for (EXTLayerRect* patch : patch_set) {
+    for (const auto& patch : patches) {
       GPBoundary gp_boundary;
       gp_boundary.set_data_type(static_cast<int32_t>(GPDataType::kPatch));
-      gp_boundary.set_rect(patch->get_real_rect());
-      gp_boundary.set_layer_idx(RTGP.getGDSIdxByRouting(patch->get_layer_idx()));
+      gp_boundary.set_rect(patch.get_real_rect());
+      gp_boundary.set_layer_idx(RTGP.getGDSIdxByRouting(patch.get_layer_idx()));
       detailed_patch_struct.push(gp_boundary);
     }
     gp_gds.addStruct(detailed_patch_struct);

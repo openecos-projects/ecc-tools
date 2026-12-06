@@ -98,6 +98,11 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
   const auto width = config.get_wire_width() > 0.0 ? std::optional{config.get_wire_width()} : std::nullopt;
   const auto& layers = config.get_routing_layers();
   const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
+  const bool has_existing_branch = std::ranges::any_of(loads, [](const ClockLoad& load) -> bool { return load.kind == LoadKind::kExistingClockBranch; });
+  // An unbuffered top-level clock input port has no Liberty driver model; close
+  // fresh trees through a single root entry stage so block/macro clock ports
+  // present a bounded single-buffer input load to parent-level integration.
+  const std::optional<unsigned> root_max_fanout = source->is_io() && source->get_inst() == nullptr && !has_existing_branch ? std::optional{1U} : std::nullopt;
   ClusterSynthInput input{
       .root_net = &root_net,
       .loads = {loads.begin(), loads.end()},
@@ -109,6 +114,7 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
       .pin_access_obstructions = technology ? wrapper.queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
       .placement = std::move(*placement),
       .max_fanout = config.get_max_fanout(),
+      .root_max_fanout = root_max_fanout,
       .root_ignore_fanout = root_net.get_ignore_loads().size(),
       .max_cap_pf = cap,
       .max_slew_ns = slew,

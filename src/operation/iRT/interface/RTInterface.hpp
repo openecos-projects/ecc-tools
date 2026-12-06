@@ -18,6 +18,7 @@
 
 #include <any>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <string>
@@ -28,6 +29,8 @@
 #if 1  // 前向声明
 
 namespace idb {
+class IdbLayer;
+class IdbVia;
 class IdbLayerRouting;
 class IdbLayerCut;
 class IdbNet;
@@ -39,6 +42,9 @@ class IdbRegularWireSegment;
 }  // namespace idb
 
 namespace irt {
+class Database;
+class Config;
+class GlobalRouter;
 class RoutingLayer;
 class CutLayer;
 class Violation;
@@ -80,6 +86,9 @@ class RTInterface
   void initRT(std::map<std::string, std::any> config_map);
   void runERT(std::map<std::string, std::any> config_map);
   bool runRT();
+  enum class CheckpointStage : uint32_t { kPA = 1, kGR, kTA, kDR };
+  static void saveStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
+  static void loadStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
   void destroyRT();
 #endif
 
@@ -119,18 +128,17 @@ class RTInterface
 #endif
 
 #if 1  // output
-  void output();
+  void output(bool release_routes = false);
   void outputTrackGrid();
   void outputGCellGrid();
-  void outputNetList();
+  void outputNetList(bool release_routes = false);
   void outputSummary();
 #endif
 
 #if 1  // convert idb
-  idb::IdbRegularWireSegment* getIDBSegmentByNetResult(int32_t net_idx, Segment<LayerCoord>& segment);
-  idb::IdbRegularWireSegment* getIDBSegmentByNetPatch(int32_t net_idx, EXTLayerRect& ext_layer_rect);
-  idb::IdbRegularWireSegment* getIDBWire(int32_t net_idx, Segment<LayerCoord>& segment);
-  idb::IdbRegularWireSegment* getIDBVia(int32_t net_idx, Segment<LayerCoord>& segment);
+  idb::IdbRegularWireSegment* getIDBSegmentByNetPatch(const EXTLayerRect& patch, idb::IdbLayer* layer);
+  idb::IdbRegularWireSegment* getIDBWire(const Segment<LayerCoord>& segment, idb::IdbLayer* layer);
+  idb::IdbRegularWireSegment* getIDBVia(const Segment<LayerCoord>& segment, idb::IdbVia* via, idb::IdbLayer* top_layer);
 #endif
 
 #endif
@@ -138,17 +146,27 @@ class RTInterface
 #if 1  // iDRC
   void initIDRC();
   void destroyIDRC();
+  int32_t getDRCClusterPitch();
   std::vector<Violation> getViolationList(std::vector<std::pair<EXTLayerRect*, bool>>& env_shape_list,
                                           std::map<int32_t, std::vector<std::pair<EXTLayerRect*, bool>>>& net_pin_shape_map,
                                           std::map<int32_t, std::vector<Segment<LayerCoord>*>>& net_result_map,
-                                          std::map<int32_t, std::vector<EXTLayerRect*>>& net_patch_map, std::set<ViolationType>& check_type_set,
-                                          std::vector<LayerRect>& check_region_list);
+                                          std::map<int32_t, std::vector<EXTLayerRect*>>& net_patch_map, const std::set<ViolationType>& check_type_set,
+                                          std::vector<LayerRect>& check_region_list, const ids::VerificationOptions* options = nullptr,
+                                          bool check_default_macro = false);
+  std::vector<Violation> getViolationList(const std::vector<ids::Shape>& ids_env_shape_list, const std::vector<ids::Shape>& ids_result_shape_list,
+                                          const std::set<ViolationType>& check_type_set, const std::vector<LayerRect>& check_region_list,
+                                          const ids::VerificationOptions* options = nullptr, bool check_default_macro = false);
+  void appendIDSShapes(int32_t net_idx, Segment<LayerCoord>& segment, std::vector<ids::Shape>& shape_list);
   ids::Shape getIDSShape(int32_t net_idx, LayerRect layer_rect, bool is_routing);
 #endif
 
 #endif
 
  private:
+  friend class GlobalRouter;
+  static void saveBaseGRCheckpoint(const std::filesystem::path& directory, const GlobalRouter& router);
+  static void loadBaseGRCheckpoint(const std::filesystem::path& directory, GlobalRouter& router);
+
   static RTInterface* _rt_interface_instance;
 
   RTInterface() = default;

@@ -73,6 +73,7 @@ struct ClusterSynthInput
   ClockRouteObstructions pin_access_obstructions{};
   CellPlacementEnvironment placement;
   unsigned max_fanout = 0U;
+  std::optional<unsigned> root_max_fanout = std::nullopt;
   std::size_t root_ignore_fanout = 0U;
   double max_cap_pf = 0.0;
   double max_slew_ns = 0.0;
@@ -83,7 +84,8 @@ struct ClusterSynthInput
 
 inline auto EffectiveRootMaxFanout(const ClusterSynthInput& input) -> unsigned
 {
-  return input.root_ignore_fanout < input.max_fanout ? input.max_fanout - static_cast<unsigned>(input.root_ignore_fanout) : 0U;
+  const unsigned design_budget = input.root_ignore_fanout < input.max_fanout ? input.max_fanout - static_cast<unsigned>(input.root_ignore_fanout) : 0U;
+  return input.root_max_fanout.has_value() ? std::min(design_budget, *input.root_max_fanout) : design_budget;
 }
 
 struct ClusterSynthMetrics

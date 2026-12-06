@@ -14,6 +14,10 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+
 #include "DataManager.hpp"
 #include "DefData.hpp"
 #include "EntityChecker.hpp"
@@ -23,10 +27,12 @@
 #include "LVSHeader.hpp"
 #include "LVSInterface.hpp"
 #include "NetlistData.hpp"
+#include "RoutingChecker.hpp"
 #include "Utility.hpp"
+#include "def_service.h"
+#include "def_write.h"
 #include "idm.h"
-
-#include <cstdlib>
+#include "lef_service.h"
 
 int main()
 {
@@ -264,6 +270,144 @@ int main()
     dmInst->set_idb_verilog_service(nullptr);
     dmInst->get_config().set_def_path("");
     delete shared_service;
+  }
+
+  // Unplaced signal IO pins share routing shapes with a placed CLASS PAD pin on
+  // the same net, while unplaced IO pins on CORE-only nets remain open.
+  {
+    idb::IdbLayout pad_layout;
+    pad_layout.initDie(0, 0, 1000, 1000);
+    auto* m4 = pad_layout.get_layers()->set_layer("MET4", "ROUTING");
+    assert(m4 != nullptr);
+
+    auto* pad_master = pad_layout.get_cell_master_list()->set_cell_master("PAD_SIG");
+    pad_master->set_type(idb::CellMasterType::kPad);
+    auto* core_master = pad_layout.get_cell_master_list()->set_cell_master("BUF");
+    core_master->set_type(idb::CellMasterType::kCore);
+
+    auto add_shaped_inst_pin = [&](idb::IdbInstance* inst, const std::string& pin_name, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+      auto* pin = inst->addPin(pin_name);
+      pin->set_term()->set_name(pin_name);
+      auto* shape = new idb::IdbLayerShape();
+      shape->set_layer(m4);
+      shape->add_rect(x0, y0, x1, y1);
+      pin->get_port_box_list().push_back(shape);
+      return pin;
+    };
+
+    // Case 1: unplaced signal IO pin + placed CLASS PAD pin -> clean (0 opens).
+    {
+      idb::IdbDesign pad_design(&pad_layout);
+      pad_design.set_design_name("pad_clean");
+      auto* io_in = pad_design.createOrFindIoPin("PAD_IN");
+      io_in->set_term()->set_name("PAD_IN");
+      io_in->set_term()->set_direction(idb::IdbConnectDirection::kInput);
+
+      auto* u_pad = pad_design.get_instance_list()->add_instance("u_pad");
+      u_pad->set_cell_master(pad_master);
+      u_pad->set_status_fixed();
+      u_pad->set_coodinate(100, 100);
+      auto* pad_pin = add_shaped_inst_pin(u_pad, "PAD", 110, 110, 150, 150);
+
+      auto* net = pad_design.createOrFindNet("PAD_IN");
+      assert(pad_design.connectPinToNet(io_in, net));
+      assert(pad_design.connectPinToNet(pad_pin, net));
+
+      ilvs::DataManager::initInst();
+      ilvs::RoutingChecker::initInst();
+      LVSDM.getDatabase().reset();
+      LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(&pad_design);
+      LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(&pad_design);
+      const auto* graph = LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("PAD_IN");
+      assert(graph != nullptr);
+      assert(graph->get_terminal_shape_idx_map().at("PIN/PAD_IN") == graph->get_terminal_shape_idx_map().at("u_pad/PAD"));
+      LVSRC.check();
+      assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 0);
+      ilvs::RoutingChecker::destroyInst();
+      ilvs::DataManager::destroyInst();
+    }
+
+    // Case 2: unplaced signal IO pin + placed CLASS CORE pin (no PAD) -> still open (1 open).
+    // Case 3: unplaced signal IO pin + placed CLASS PAD pin + unwired CORE pin -> still open (1 open).
+    {
+      idb::IdbDesign open_design(&pad_layout);
+      open_design.set_design_name("pad_and_core_opens");
+
+      auto* io_core = open_design.createOrFindIoPin("CORE_IN");
+      io_core->set_term()->set_name("CORE_IN");
+      io_core->set_term()->set_direction(idb::IdbConnectDirection::kInput);
+      auto* u_buf0 = open_design.get_instance_list()->add_instance("u_buf0");
+      u_buf0->set_cell_master(core_master);
+      u_buf0->set_status_placed();
+      u_buf0->set_coodinate(200, 200);
+      auto* buf0_a = add_shaped_inst_pin(u_buf0, "A", 210, 210, 220, 220);
+      auto* net_core = open_design.createOrFindNet("CORE_IN");
+      assert(open_design.connectPinToNet(io_core, net_core));
+      assert(open_design.connectPinToNet(buf0_a, net_core));
+
+      auto* io_multi = open_design.createOrFindIoPin("MULTI_IO");
+      io_multi->set_term()->set_name("MULTI_IO");
+      io_multi->set_term()->set_direction(idb::IdbConnectDirection::kInOut);
+      auto* u_pad = open_design.get_instance_list()->add_instance("u_pad");
+      u_pad->set_cell_master(pad_master);
+      u_pad->set_status_fixed();
+      u_pad->set_coodinate(100, 100);
+      auto* pad_pin = add_shaped_inst_pin(u_pad, "PAD", 110, 110, 150, 150);
+      auto* u_buf1 = open_design.get_instance_list()->add_instance("u_buf1");
+      u_buf1->set_cell_master(core_master);
+      u_buf1->set_status_placed();
+      u_buf1->set_coodinate(400, 400);
+      auto* buf1_a = add_shaped_inst_pin(u_buf1, "A", 410, 410, 420, 420);
+      auto* net_multi = open_design.createOrFindNet("MULTI_IO");
+      assert(open_design.connectPinToNet(io_multi, net_multi));
+      assert(open_design.connectPinToNet(pad_pin, net_multi));
+      assert(open_design.connectPinToNet(buf1_a, net_multi));
+
+      ilvs::DataManager::initInst();
+      ilvs::RoutingChecker::initInst();
+      LVSDM.getDatabase().reset();
+      LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(&open_design);
+      LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(&open_design);
+      const auto* core_graph = LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("CORE_IN");
+      assert(core_graph != nullptr);
+      assert(core_graph->get_terminal_shape_idx_map().count("PIN/CORE_IN") == 0);
+      LVSRC.check();
+      assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 2);
+      ilvs::RoutingChecker::destroyInst();
+      ilvs::DataManager::destroyInst();
+    }
+
+    // Abstract LEF export omits empty PORT blocks on unplaced signal IO pins.
+    {
+      idb::IdbLefService lef_service;
+      lef_service.get_layout()->get_units()->set_microns_dbu(1000);
+      lef_service.get_layout()->initDie(0, 0, 10000, 10000);
+      auto* m1 = dynamic_cast<idb::IdbLayerRouting*>(lef_service.get_layout()->get_layers()->set_layer("MET1", "ROUTING"));
+      assert(m1 != nullptr);
+      lef_service.get_layout()->get_layers()->add_routing_layer(m1);
+      m1->set_order(0);
+      m1->set_direction(idb::IdbLayerDirection::kHorizontal);
+      idb::IdbDefService def_service(lef_service.get_layout());
+      idb::IdbDesign* lef_design = def_service.get_design();
+      lef_design->set_design_name("PAD_MACRO");
+      lef_design->get_units()->set_microns_dbu(1000);
+      auto* sig_pin = lef_design->createOrFindIoPin("sig_unplaced");
+      sig_pin->set_as_io();
+      auto* term = sig_pin->set_term(nullptr);
+      term->set_name("sig_unplaced");
+      term->set_direction(idb::IdbConnectDirection::kInput);
+      term->set_type(idb::IdbConnectType::kSignal);
+
+      const auto lef_path = std::filesystem::temp_directory_path() / "test_lvs_interface_unplaced_pin.lef";
+      assert(idb::DefWrite(&def_service, idb::DefWriteType::kLef).writeDb(lef_path.c_str()));
+      std::ifstream lef_stream(lef_path);
+      const std::string lef_text((std::istreambuf_iterator<char>(lef_stream)), std::istreambuf_iterator<char>());
+      std::filesystem::remove(lef_path);
+      const auto pin_pos = lef_text.find("PIN sig_unplaced");
+      const auto end_pos = lef_text.find("END sig_unplaced", pin_pos == std::string::npos ? 0 : pin_pos);
+      assert(pin_pos != std::string::npos && end_pos != std::string::npos);
+      assert(lef_text.substr(pin_pos, end_pos - pin_pos).find("PORT") == std::string::npos);
+    }
   }
 
   ilvs::LVSInterface::destroyInst();

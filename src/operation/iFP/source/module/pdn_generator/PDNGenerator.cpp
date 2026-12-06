@@ -2757,12 +2757,15 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
         continue;
       }
       for (size_t bottom_index : bottom_iter->second) {
-        const PGSegment& bottom_segment = pg_segments[bottom_index];
-        const bool bottom_stripe = bottom_segment.get_type() == PGSegmentType::kStripe;
-        PlanarRect bottom_rect(bottom_segment.get_ll_x(), bottom_segment.get_ll_y(), bottom_segment.get_ur_x(), bottom_segment.get_ur_y());
+        const PGSegmentType bottom_type = pg_segments[bottom_index].get_type();
+        const bool bottom_stripe = bottom_type == PGSegmentType::kStripe;
+        const bool bottom_followpin = bottom_type == PGSegmentType::kFollowPin;
+        PlanarRect bottom_rect(pg_segments[bottom_index].get_ll_x(), pg_segments[bottom_index].get_ll_y(), pg_segments[bottom_index].get_ur_x(),
+                               pg_segments[bottom_index].get_ur_y());
         for (size_t top_index : top_iter->second) {
-          const PGSegment& top_segment = pg_segments[top_index];
-          PlanarRect top_rect(top_segment.get_ll_x(), top_segment.get_ll_y(), top_segment.get_ur_x(), top_segment.get_ur_y());
+          const PGSegmentType top_type = pg_segments[top_index].get_type();
+          PlanarRect top_rect(pg_segments[top_index].get_ll_x(), pg_segments[top_index].get_ll_y(), pg_segments[top_index].get_ur_x(),
+                              pg_segments[top_index].get_ur_y());
           PlanarRect overlap_rect = getOverlapRect(bottom_rect, top_rect);
           if (overlap_rect.get_width() <= 0 || overlap_rect.get_height() <= 0) {
             continue;
@@ -2780,8 +2783,9 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
               via_height = landing->height;
             }
           }
-          const bool mesh_crossing = bottom_stripe && top_segment.get_type() == PGSegmentType::kStripe;
-          if (addViaSegment(pg_model, pg_net.get_name(), bottom_name, top_name, "", x, y, via_width, via_height) && mesh_crossing
+          const bool mesh_crossing = bottom_stripe && top_type == PGSegmentType::kStripe;
+          const bool followpin_crossing = bottom_followpin || top_type == PGSegmentType::kFollowPin;
+          if (addViaSegment(pg_model, pg_net.get_name(), bottom_name, top_name, "", x, y, via_width, via_height, followpin_crossing) && mesh_crossing
               && bottom_name == pg_model.get_power_layer_pair().get_first_layer_name() && top_name == pg_model.get_power_layer_pair().get_second_layer_name()) {
             pg_model.get_power_net_coord_map()[pg_net.get_name()].emplace(x, y);
           }
@@ -2794,7 +2798,7 @@ void PDNGenerator::buildLayerConnect(PGModel& pg_model)
 }
 
 bool PDNGenerator::addViaSegment(PGModel& pg_model, std::string net_name, std::string bottom_layer_name, std::string top_layer_name, std::string cut_layer_name,
-                                 int32_t x, int32_t y, int32_t width, int32_t height)
+                                 int32_t x, int32_t y, int32_t width, int32_t height, bool is_followpin_via)
 {
   // The overlap of a narrow rail and a stripe is often smaller than the
   // minimum via cut.  Grow only the deficient axis; the via metal itself is
@@ -2803,6 +2807,9 @@ bool PDNGenerator::addViaSegment(PGModel& pg_model, std::string net_name, std::s
   pg_segment.set_bottom_layer_name(bottom_layer_name);
   pg_segment.set_top_layer_name(top_layer_name);
   pg_segment.set_cut_layer_name(cut_layer_name);
+  if (is_followpin_via) {
+    pg_segment.mark_followpin_via();
+  }
   if (!fitVia(pg_segment, width, height)) {
     FPLOG.warn(Loc::current(), "Rejected PG via ", bottom_layer_name, " -> ", top_layer_name, " net=", net_name, " at (", x, ",", y, ") size ", width, "x",
                height, ".");

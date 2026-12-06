@@ -24,24 +24,42 @@ void RuleValidator::verifyNonsufficientMetalOverlap(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
 
   for (auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     RoutingLayer& routing_layer = routing_layer_list[routing_layer_idx];
     int32_t min_width = routing_layer.get_minimum_width_rule().min_width;
     int32_t half_width = min_width / 2;
     for (auto& [net_idx, routing_net] : rv_layer_data.nets) {
-      if (net_idx == -1) {
+      if (net_idx == -1 || routing_net.max_rect_count <= 1) {
         continue;
       }
-      for (const MaxRectData& max_rect_data : rv_layer_data.getMaxRects(routing_net)) {
+      const auto net_rects = rv_layer_data.getMaxRects(routing_net);
+      const auto query_net_rects = [&](const GTLRectInt& query_rect, std::vector<std::pair<GTLRectInt, int32_t>>& matches) {
+        matches.clear();
+        if (routing_net.max_rect_count <= 16) {
+          int32_t max_rect_id = routing_net.max_rect_begin;
+          for (const MaxRectData& max_rect : net_rects) {
+            // Count edge and point intersections as overlaps.
+            if (bg::intersects(max_rect.rect, query_rect)) {
+              matches.emplace_back(max_rect.rect, max_rect_id);
+            }
+            ++max_rect_id;
+          }
+        } else {
+          rv_layer_data.queryMaxRects(query_rect, std::back_inserter(matches));
+        }
+      };
+
+      std::vector<std::pair<GTLRectInt, int32_t>> env_rect_id_list;
+      std::vector<std::pair<GTLRectInt, int32_t>> overlap_rect_env_pairs;
+      for (const MaxRectData& max_rect_data : net_rects) {
         if (max_rect_data.isEnv) {
           continue;
         }
         const GTLRectInt& gtl_rect = max_rect_data.rect;
         PlanarRect rect = DRCUTIL.convertToPlanarRect(gtl_rect);
-        std::vector<std::pair<GTLRectInt, int32_t>> env_rect_id_list;
-        {
-          PlanarRect check_rect = rect;
-          rv_layer_data.queryMaxRects(DRCUTIL.convertToGTLRectInt(check_rect), std::back_inserter(env_rect_id_list));
-        }
+        query_net_rects(gtl_rect, env_rect_id_list);
         for (const auto& [env_gtl_rect, env_max_rect_id] : env_rect_id_list) {
           if (rv_layer_data.getNetIdxByMaxRectId(env_max_rect_id) != net_idx) {
             continue;
@@ -58,23 +76,14 @@ void RuleValidator::verifyNonsufficientMetalOverlap(RVCluster& rv_cluster)
           if (diag_length >= min_width) {
             continue;
           }
-          std::vector<BGRectInt> overlap_rect_env_list;
-          {
-            PlanarRect check_rect = DRCUTIL.getEnlargedRect(overlap_rect, 1);
-            std::vector<std::pair<GTLRectInt, int32_t>> overlap_rect_env_pairs;
-            rv_layer_data.queryMaxRects(DRCUTIL.convertToGTLRectInt(check_rect), std::back_inserter(overlap_rect_env_pairs));
-            overlap_rect_env_list.reserve(overlap_rect_env_pairs.size());
-            for (const auto& [overlap_gtl_rect, overlap_max_rect_id] : overlap_rect_env_pairs) {
-              if (rv_layer_data.getNetIdxByMaxRectId(overlap_max_rect_id) != net_idx) {
-                continue;
-              }
-              GTLRectInt overlap_gtl_rect_copy = overlap_gtl_rect;
-              overlap_rect_env_list.push_back(DRCUTIL.convertToBGRectInt(overlap_gtl_rect_copy));
-            }
-          }
+          PlanarRect check_rect = DRCUTIL.getEnlargedRect(overlap_rect, 1);
+          query_net_rects(DRCUTIL.convertToGTLRectInt(check_rect), overlap_rect_env_pairs);
           bool is_inside = false;
-          for (auto& overlap_rect_env : overlap_rect_env_list) {
-            PlanarRect thirdrect = DRCUTIL.convertToPlanarRect(overlap_rect_env);
+          for (const auto& [overlap_gtl_rect, overlap_max_rect_id] : overlap_rect_env_pairs) {
+            if (rv_layer_data.getNetIdxByMaxRectId(overlap_max_rect_id) != net_idx) {
+              continue;
+            }
+            PlanarRect thirdrect = DRCUTIL.convertToPlanarRect(overlap_gtl_rect);
             // 如果有第三个矩形包含overlap， 且和rect env_rect还有其他重叠，称该违例在金属中，跳过
             if ((DRCUTIL.isInside(thirdrect, overlap_rect) && DRCUTIL.isClosedOverlap(thirdrect, overlap_rect)) && thirdrect != rect && thirdrect != env_rect
                 && thirdrect.getWidth() >= min_width && DRCUTIL.getOverlap(thirdrect, rect) != overlap_rect

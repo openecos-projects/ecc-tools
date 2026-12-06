@@ -32,7 +32,7 @@ namespace {
 
 int32_t queryNetIdxByRect(const RVLayerData& rv_layer_data, const PlanarRect& query_rect);
 void collectNetIdxByBoundary(const RVLayerData& rv_layer_data, const BoundaryData& merged_boundary, std::set<int32_t>& net_idx_set);
-void buildLayerComponentData(RVLayerData& merged_layer_data, const RVLayerData& source_layer_data);
+const RVLayerData& buildLayerComponentData(RVLayerData& merged_layer_data, const RVLayerData& source_layer_data);
 void collectEolBoundaries(const RVLayerData& merged_layer_data, int32_t max_eol_width, std::vector<int32_t>& eol_boundary_id_list);
 bool hasRectInsideCached(const RVLayerData& rv_layer_data, const PlanarRect& target_rect, std::map<PlanarRect, bool, CmpPlanarRectByXASC>& contains_cache);
 
@@ -45,6 +45,9 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
   std::vector<RoutingLayer>& routing_layer_list = DRCDM.getDatabase().get_routing_layer_list();
   // Check each routing layer.
   for (const auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     if (rv_layer_data.polygon_pool.empty()) {
       continue;
     }
@@ -92,14 +95,14 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
     }
 
     RVLayerData merged_layer_data;
-    buildLayerComponentData(merged_layer_data, rv_layer_data);
+    const RVLayerData& active = buildLayerComponentData(merged_layer_data, rv_layer_data);
     std::vector<int32_t> eol_boundary_id_list;
-    collectEolBoundaries(merged_layer_data, max_eol_width, eol_boundary_id_list);
+    collectEolBoundaries(active, max_eol_width, eol_boundary_id_list);
     if (eol_boundary_id_list.empty()) {
       continue;
     }
 
-    std::vector<uint8_t> is_eol_boundary(merged_layer_data.boundary_pool.size(), 0);
+    std::vector<uint8_t> is_eol_boundary(active.boundary_pool.size(), 0);
     for (int32_t boundary_id : eol_boundary_id_list) {
       is_eol_boundary[boundary_id] = 1;
     }
@@ -114,9 +117,9 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
     std::set<Violation, CmpViolation> violation_set;
     // Check each EOL edge with the aggregated layer rule limits.
     for (int32_t eol_boundary_id : eol_boundary_id_list) {
-      const auto& eol_boundary = merged_layer_data.getBoundary(eol_boundary_id);
-      const auto& pre_boundary = merged_layer_data.getPrevBoundary(eol_boundary_id);
-      const auto& post_boundary = merged_layer_data.getNextBoundary(eol_boundary_id);
+      const auto& eol_boundary = active.getBoundary(eol_boundary_id);
+      const auto& pre_boundary = active.getPrevBoundary(eol_boundary_id);
+      const auto& post_boundary = active.getNextBoundary(eol_boundary_id);
       PlanarRect eol_edge_rect = DRCUTIL.convertToPlanarRect(eol_boundary.edge);
 
       Direction direction = DRCUTIL.getDirection(eol_boundary.begin_coord, eol_boundary.end_coord);
@@ -139,12 +142,12 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
           max_check_rect = DRCUTIL.getEnlargedRect(max_check_rect, 0, max_eol_within);
         }
         Orientation oppo_orient = DRCUTIL.getOppositeOrientation(eol_boundary.orient);
-        merged_layer_data.queryBoundaries(DRCUTIL.convertToGTLRectInt(max_check_rect), std::back_inserter(query_rect_list));
+        active.queryBoundaries(DRCUTIL.convertToGTLRectInt(max_check_rect), std::back_inserter(query_rect_list));
 
         for (const auto& [gtl_rect, idx] : query_rect_list) {
           PlanarRect rect = DRCUTIL.convertToPlanarRect(gtl_rect);
           if (DRCUTIL.isOpenOverlap(rect, max_check_rect)) {
-            if (eol_boundary.orient == DRCUTIL.getOppositeOrientation(merged_layer_data.getBoundary(idx).orient)) {
+            if (eol_boundary.orient == DRCUTIL.getOppositeOrientation(active.getBoundary(idx).orient)) {
               candidate_list.push_back({rect, idx});
             }
           }
@@ -152,7 +155,7 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
 
         // Reuse the query buffer after all boundary candidates have been consumed.
         query_rect_list.clear();
-        merged_layer_data.queryMaxRects(DRCUTIL.convertToGTLRectInt(max_check_rect), std::back_inserter(query_rect_list));
+        active.queryMaxRects(DRCUTIL.convertToGTLRectInt(max_check_rect), std::back_inserter(query_rect_list));
         for (const auto& [gtl_rect, idx] : query_rect_list) {
           PlanarRect rect = DRCUTIL.convertToPlanarRect(gtl_rect);
           if (!DRCUTIL.isOpenOverlap(rect, max_check_rect)) {
@@ -240,7 +243,7 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
         for (const auto& candidate : candidate_list) {
           const PlanarRect& env_rect = candidate.first;
           bool is_ete = candidate.second >= 0 && is_eol_boundary[candidate.second] && eol_rule.has_ete
-                        && merged_layer_data.getBoundary(candidate.second).edge_length < eol_rule.eol_width;
+                        && active.getBoundary(candidate.second).edge_length < eol_rule.eol_width;
           const PlanarRect& check_rect = is_ete ? ete_check_rect : eol_check_rect;
           if (!DRCUTIL.isOpenOverlap(check_rect, env_rect) && !eol_rule.has_same_metal) {
             continue;
@@ -302,15 +305,15 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
 
             // Check parallel neighbors on both sides of the EOL edge.
             routing_poly_list.clear();
-            merged_layer_data.queryBoundaries(DRCUTIL.convertToGTLRectInt(pre_rect), std::back_inserter(routing_poly_list));
-            merged_layer_data.queryBoundaries(DRCUTIL.convertToGTLRectInt(post_rect), std::back_inserter(routing_poly_list));
+            active.queryBoundaries(DRCUTIL.convertToGTLRectInt(pre_rect), std::back_inserter(routing_poly_list));
+            active.queryBoundaries(DRCUTIL.convertToGTLRectInt(post_rect), std::back_inserter(routing_poly_list));
 
             for (auto& [par_gtl_rect, par_id] : routing_poly_list) {
               PlanarRect par_rect = DRCUTIL.convertToPlanarRect(par_gtl_rect);
               if (DRCUTIL.isClosedOverlap(par_rect, eol_rect)) {
                 continue;
               }
-              const BoundaryData& par_boundary = merged_layer_data.getBoundary(par_id);
+              const BoundaryData& par_boundary = active.getBoundary(par_id);
               if (DRCUTIL.isOpenOverlap(pre_rect, par_rect)) {
                 if (pre_boundary.orient == DRCUTIL.getOppositeOrientation(par_boundary.orient)) {
                   pre_par_idx = par_id;
@@ -343,14 +346,12 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
               if (pre_par_idx == -1 || post_par_idx == -1) {
                 continue;
               }
-              auto& pre_polygon = merged_layer_data.getPolygon(merged_layer_data.getBoundary(pre_par_idx).polygon_id);
-              auto& post_polygon = merged_layer_data.getPolygon(merged_layer_data.getBoundary(post_par_idx).polygon_id);
-
-              if (pre_polygon.net_id != post_polygon.net_id) {
+              // Source net IDs can span multiple polygons, each with its own component ID.
+              if (active.getBoundary(pre_par_idx).polygon_id != active.getBoundary(post_par_idx).polygon_id) {
                 continue;
               }
-              GTLRectInt pre_edge_rect = merged_layer_data.getBoundary(pre_par_idx).edge;
-              GTLRectInt post_edge_rect = merged_layer_data.getBoundary(post_par_idx).edge;
+              GTLRectInt pre_edge_rect = active.getBoundary(pre_par_idx).edge;
+              GTLRectInt post_edge_rect = active.getBoundary(post_par_idx).edge;
               int32_t pre_prl_length = DRCUTIL.getParallelLength(pre_rect, DRCUTIL.convertToPlanarRect(pre_edge_rect));
               int32_t post_prl_length = DRCUTIL.getParallelLength(post_rect, DRCUTIL.convertToPlanarRect(post_edge_rect));
               if (pre_prl_length >= eol_rule.par_within || post_prl_length >= eol_rule.par_within || pre_prl_length <= 0 || post_prl_length <= 0) {
@@ -363,17 +364,17 @@ void RuleValidator::verifyEndOfLineSpacing(RVCluster& rv_cluster)
           std::set<int32_t> net_list{eol_net_idx, queryNetIdxByRect(rv_layer_data, env_rect)};
           if (eol_rule.has_par) {
             if (eol_rule.has_same_metal) {
-              collectNetIdxByBoundary(rv_layer_data, merged_layer_data.getBoundary(pre_par_idx), net_list);
-              collectNetIdxByBoundary(rv_layer_data, merged_layer_data.getBoundary(post_par_idx), net_list);
+              collectNetIdxByBoundary(rv_layer_data, active.getBoundary(pre_par_idx), net_list);
+              collectNetIdxByBoundary(rv_layer_data, active.getBoundary(post_par_idx), net_list);
             } else {
               if (pre_par) {
                 for (int32_t par_idx : pre_par_idx_set) {
-                  collectNetIdxByBoundary(rv_layer_data, merged_layer_data.getBoundary(par_idx), net_list);
+                  collectNetIdxByBoundary(rv_layer_data, active.getBoundary(par_idx), net_list);
                 }
               }
               if (post_par) {
                 for (int32_t par_idx : post_par_idx_set) {
-                  collectNetIdxByBoundary(rv_layer_data, merged_layer_data.getBoundary(par_idx), net_list);
+                  collectNetIdxByBoundary(rv_layer_data, active.getBoundary(par_idx), net_list);
                 }
               }
             }
@@ -627,8 +628,27 @@ void appendMergedComponent(RVLayerData& merged_layer_data, const GTLPolySetInt& 
   }
 }
 
-void buildLayerComponentData(RVLayerData& merged_layer_data, const RVLayerData& source_layer_data)
+const RVLayerData& buildLayerComponentData(RVLayerData& merged_layer_data, const RVLayerData& source_layer_data)
 {
+  bool has_touching_polygons = false;
+  if (source_layer_data.polygon_pool.size() > 1) {
+    for (const MaxRectData& max_rect : source_layer_data.max_rect_pool) {
+      for (auto it = source_layer_data.rect_rtrees.qbegin(bgi::intersects(max_rect.rect)); it != source_layer_data.rect_rtrees.qend(); ++it) {
+        if (source_layer_data.getMaxRect(it->second).polygon_id > max_rect.polygon_id
+            && DRCUTIL.isClosedOverlap(DRCUTIL.convertToPlanarRect(max_rect.rect), DRCUTIL.convertToPlanarRect(it->first))) {
+          has_touching_polygons = true;
+          break;
+        }
+      }
+      if (has_touching_polygons) {
+        break;
+      }
+    }
+  }
+  if (!has_touching_polygons) {
+    return source_layer_data;
+  }
+
   // Rebuild pools and indexes after grouping touching polygons into components.
   merged_layer_data.nets.clear();
   merged_layer_data.polygon_pool.clear();
@@ -713,6 +733,7 @@ void buildLayerComponentData(RVLayerData& merged_layer_data, const RVLayerData& 
   // Pool IDs are stable now, so both spatial indexes can be bulk-built.
   merged_layer_data.rect_rtrees = decltype(merged_layer_data.rect_rtrees)(rect_rtree_inputs);
   merged_layer_data.boundary_rtrees = decltype(merged_layer_data.boundary_rtrees)(boundary_rtree_inputs);
+  return merged_layer_data;
 }
 
 // EOL boundary collection.

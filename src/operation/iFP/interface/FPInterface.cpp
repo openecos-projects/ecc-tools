@@ -17,16 +17,19 @@
 #include "FPInterface.hpp"
 
 #include <algorithm>
-#include <fstream>
+#include <climits>
 #include <cmath>
+#include <fstream>
 #include <set>
 #include <sstream>
 
 #include "DataManager.hpp"
 #include "ReplayCapture.hpp"
 #include "DieBuilder.hpp"
+#include "IOCellPlacer.hpp"
 #include "IOPlacer.hpp"
 #include "IdbHalo.h"
+#include "IdbObs.h"
 #include "IdbOrientTransform.h"
 #include "IdbTerm.h"
 #include "IdbViaMaster.h"
@@ -1163,6 +1166,7 @@ void FPInterface::output()
   outputMacroRouteHalo();
   outputNewInstanceList();
   outputPGNetList();
+  outputPGIOPinList();
   outputPGSegmentList();
 }
 
@@ -1397,14 +1401,138 @@ void FPInterface::outputPGNetList()
       }
       FPLOG.info(Loc::current(), "Removed shadow NETS entry '", pg_net.get_name(), "'.");
     }
-    // Power/ground is exported through SPECIALNETS and IO-cell terminals only;
-    // do not recreate top-level PINS for it.
+    // Top-level physical PG PINS (when in io_cell mode) are exported separately
+    // by outputPGIOPinList() after all SPECIALNETS are established.
   }
   for (idb::IdbSpecialNet* idb_special_net : idb_design->get_special_net_list()->get_net_list()) {
     if (idb_special_net != nullptr && idb_design->get_net_list()->find_net(idb_special_net->get_net_name()) != nullptr) {
       FPLOG.error(Loc::current(), "SPECIALNETS/NETS name conflict: '", idb_special_net->get_net_name(), "'.");
       _run_failed = true;
     }
+  }
+}
+
+void FPInterface::outputPGIOPinList()
+{
+  const Config& config = FPDM.getConfig();
+  const Database& database = FPDM.getDatabase();
+  if (config.io_placer_mode != IOPlacerMode::kIOCell || database.get_pg_net_list().empty()) {
+    return;
+  }
+
+  idb::IdbDesign* idb_design = dmInst->get_idb_design();
+  idb::IdbLayout* idb_layout = dmInst->get_idb_layout();
+  std::map<std::string, PGNetType> pg_net_types;
+  for (const PGNet& pg_net : database.get_pg_net_list()) {
+    pg_net_types[pg_net.get_name()] = pg_net.get_type();
+  }
+
+  std::map<std::string, std::vector<const Instance*>> pads_by_net;
+  for (const Instance& instance : database.get_instance_list()) {
+    if (!instance.get_placed() || instance.is_delete_instance()) {
+      continue;
+    }
+    const std::string& net_name = instance.get_io_cell_net_name();
+    const std::string& pin_name = instance.get_io_cell_pin_name();
+    if (net_name.empty() || pin_name.empty() || !pg_net_types.contains(net_name)) {
+      continue;
+    }
+    pads_by_net[net_name].push_back(&instance);
+  }
+
+  for (auto& [net_name, pads] : pads_by_net) {
+    idb::IdbSpecialNet* idb_special_net = idb_design->get_special_net_list()->find_net(net_name);
+    if (idb_special_net == nullptr) {
+      continue;
+    }
+    std::sort(pads.begin(), pads.end(),
+              [](const Instance* lhs, const Instance* rhs) { return lhs->get_name() < rhs->get_name(); });
+
+    std::vector<IOPort> ports;
+    ports.reserve(pads.size());
+    for (const Instance* pad : pads) {
+      auto master_iter = database.get_cell_master_map().find(pad->get_master_name());
+      if (master_iter == database.get_cell_master_map().end()) {
+        FPLOG.warn(Loc::current(), "Cannot find master '", pad->get_master_name(), "' for PG IO pad '", pad->get_name(), "'.");
+        continue;
+      }
+      const std::optional<IOPort> port = IOCellPlacer::buildEmbeddedPadPort(*pad, master_iter->second.get_pg_pin_shapes(),
+                                                                            pad->get_io_cell_pin_name(), /*prefer_non_core_port=*/true);
+      if (!port.has_value()) {
+        FPLOG.warn(Loc::current(), "No legal routing access rectangle for PG IO pin '", net_name, "' on PAD '", pad->get_name(), "/",
+                   pad->get_io_cell_pin_name(), "'.");
+        continue;
+      }
+      ports.push_back(*port);
+    }
+    if (ports.empty()) {
+      continue;
+    }
+
+    if (idb::IdbPin* existing = idb_design->get_io_pin_list()->find_pin(net_name)) {
+      if (!existing->is_special_net_pin() && existing->get_net() != nullptr) {
+        FPLOG.error(Loc::current(), "Cannot create PG physical IO pin '", net_name, "' because a regular IO pin with the same name exists.");
+        _run_failed = true;
+        continue;
+      }
+      idb_design->removeIoPinSafe(existing);
+    }
+
+    idb::IdbPin* idb_pin = idb_design->createOrFindIoPin(net_name, idb::IdbCreatePolicy::kErrorIfExists);
+    if (idb_pin == nullptr) {
+      FPLOG.error(Loc::current(), "Cannot create PG physical IO pin '", net_name, "'.");
+      _run_failed = true;
+      continue;
+    }
+    idb_pin->set_as_io();
+    idb_pin->set_net_name(net_name);
+    idb_pin->set_orient(idb::IdbOrient::kN_R0);
+
+    idb::IdbConnectType connect_type = idb::IdbConnectType::kNone;
+    if (pg_net_types[net_name] == PGNetType::kPower) {
+      connect_type = idb::IdbConnectType::kPower;
+    } else if (pg_net_types[net_name] == PGNetType::kGround) {
+      connect_type = idb::IdbConnectType::kGround;
+    }
+
+    idb::IdbTerm* idb_term = idb_pin->get_term();
+    if (idb_term == nullptr) {
+      idb_term = idb_pin->set_term(nullptr);
+    }
+    idb_term->set_name(net_name);
+    idb_term->set_direction(idb::IdbConnectDirection::kInOut);
+    idb_term->set_type(connect_type);
+    idb_term->set_special(true);
+    idb_term->set_has_port(true);
+    idb_term->set_placement_status_fix();
+
+    for (const IOPort& io_port : ports) {
+      idb::IdbLayer* idb_layer = idb_layout->get_layers()->find_layer(io_port.get_layer_name());
+      if (idb_layer == nullptr) {
+        FPLOG.error(Loc::current(), "Cannot find routing layer '", io_port.get_layer_name(), "' for PG physical IO pin '", net_name, "'.");
+        _run_failed = true;
+        continue;
+      }
+      idb::IdbPort* idb_port = idb_term->add_port();
+      idb_port->set_orient(idb::IdbOrient::kN_R0);
+      idb_port->set_placement_status_fix();
+      idb::IdbLayerShape* idb_layer_shape = idb_port->add_layer_shape();
+      idb_layer_shape->set_type_rect();
+      idb_layer_shape->set_layer(idb_layer);
+      idb_layer_shape->add_rect(io_port.get_ll_x() - io_port.get_x(), io_port.get_ll_y() - io_port.get_y(),
+                                io_port.get_ur_x() - io_port.get_x(), io_port.get_ur_y() - io_port.get_y());
+      idb_port->set_coordinate(io_port.get_x(), io_port.get_y());
+    }
+
+    idb_pin->set_location(ports.front().get_x(), ports.front().get_y());
+    idb_pin->set_average_coordinate(ports.front().get_x(), ports.front().get_y());
+    idb_pin->set_bounding_box();
+    if (!idb_design->connectPinsToSpecialNet({idb_pin}, idb_special_net)) {
+      FPLOG.error(Loc::current(), "Cannot bind PG physical IO pin '", net_name, "' to special net '", net_name, "'.");
+      _run_failed = true;
+      continue;
+    }
+    FPLOG.info(Loc::current(), "Created PG physical IO pin '", net_name, "' with ", ports.size(), " port(s).");
   }
 }
 
@@ -1445,8 +1573,8 @@ void FPInterface::outputIOPinList()
   };
   for (IOPin& io_pin : FPDM.getDatabase().get_io_pin_list()) {
     idb::IdbPin* idb_pin = idb_design->get_io_pin_list()->find_pin(io_pin.get_name());
-    // Power/ground is represented by SPECIALNETS and the IO-cell terminals;
-    // it must not appear as a top-level PINS entry.
+    // Strip any stale or netlist-level PG PINS entries here; outputPGIOPinList()
+    // emits fresh + SPECIAL physical PG pins from placed IO power pads when PDN runs.
     if (io_pin.get_special_net() || is_pg_pin_name(io_pin.get_name())
         || (idb_pin != nullptr && idb_pin->is_special_net_pin())) {
       idb_design->removeIoPinSafe(idb_pin);
@@ -1459,6 +1587,19 @@ void FPInterface::outputIOPinList()
     idb::IdbTerm* idb_term = idb_pin->get_term();
     idb_pin->clear_port_layer_shape();
     idb_term->clear_port_list();
+    if (!io_pin.get_fixed() && !io_pin.get_placed()) {
+      idb_term->set_placement_status(idb::IdbPlacementStatus::kNone);
+      idb_term->set_has_port(false);
+      idb_term->set_average_position(-1, -1);
+      idb_term->set_bounding_box(0, 0, 0, 0);
+      idb_pin->set_location(-1, -1);
+      idb_pin->get_average_coordinate()->set_xy(-1, -1);
+      idb_pin->get_bounding_box()->set_rect(0, 0, 0, 0);
+      idb_pin->set_orient(idb::IdbOrient::kNone);
+      io_pin.get_new_port_list().clear();
+      io_pin.set_updated(false);
+      continue;
+    }
     if (io_pin.get_fixed()) {
       idb_term->set_placement_status_fix();
     } else if (io_pin.get_placed()) {
@@ -1669,8 +1810,9 @@ void FPInterface::outputNewInstanceList()
     if (orient == idb::IdbOrient::kNone) {
       orient = idb::IdbOrient::kN_R0;
     }
-    idb::IdbInstance* idb_instance = dmInst->createInstance(instance.get_name(), instance.get_master_name(), instance.get_x(), instance.get_y(), orient,
-                                                            idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed);
+    idb::IdbInstance* idb_instance = dmInst->get_idb_design()->createInstance(
+        instance.get_name(), instance.get_master_name(), idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, orient, instance.get_x(),
+        instance.get_y());
     if (idb_instance == nullptr) {
       FPLOG.error(Loc::current(), "Cannot create floorplan instance '", instance.get_name(), "'.");
     }
@@ -1745,9 +1887,9 @@ std::vector<InstancePinShape> FPInterface::getPGViaShapes(PGSegment& pg_segment)
     return {};
   }
   const int32_t grid = std::max(idb_layout->get_munufacture_grid(), 1);
-  const std::string cache_key = FPUTIL.getString(pg_segment.get_bottom_layer_name(), "|", pg_segment.get_top_layer_name(), "|",
-                                                 pg_segment.get_cut_layer_name(), "|", pg_segment.get_via_width(), "|", pg_segment.get_via_height(), "|",
-                                                 grid);
+  const std::string cache_key
+      = FPUTIL.getString(pg_segment.get_bottom_layer_name(), "|", pg_segment.get_top_layer_name(), "|", pg_segment.get_cut_layer_name(), "|",
+                         pg_segment.get_via_width(), "|", pg_segment.get_via_height(), "|", grid, "|", pg_segment.is_followpin_via() ? 1 : 0);
   auto cache_iter = _pg_via_shapes_cache.find(cache_key);
   if (cache_iter == _pg_via_shapes_cache.end()) {
     const auto cuts = resolvePGViaCutLayers(pg_segment);
@@ -1759,8 +1901,9 @@ std::vector<InstancePinShape> FPInterface::getPGViaShapes(PGSegment& pg_segment)
     std::vector<PGViaLayerRect> relative_shapes;
     relative_shapes.reserve(cuts.size() * 2);
     for (auto* cut : cuts) {
+      PGSegment effective_segment = resolveEffectiveViaSegment(cut, pg_segment);
       const std::string via_name
-          = cut->get_name() + "_" + std::to_string(pg_segment.get_via_width()) + "x" + std::to_string(pg_segment.get_via_height());
+          = cut->get_name() + "_" + std::to_string(effective_segment.get_via_width()) + "x" + std::to_string(effective_segment.get_via_height());
       idb::IdbVia* existing = idb_via_list != nullptr ? idb_via_list->find_via(via_name) : nullptr;
       if (existing != nullptr) {
         for (auto layer_shape : {existing->get_bottom_layer_shape(), existing->get_top_layer_shape()}) {
@@ -1774,7 +1917,7 @@ std::vector<InstancePinShape> FPInterface::getPGViaShapes(PGSegment& pg_segment)
       // Compute enclosure shapes directly from the via rule without registering
       // speculative candidate masters into the design's VIAS list.
       auto* rule = cut->get_via_rule();
-      const PGViaGeometry geometry = getIDBViaGeometry(cut, pg_segment);
+      const PGViaGeometry geometry = getIDBViaGeometry(cut, effective_segment);
       if (geometry.cut_row_num == 0 || geometry.cut_col_num == 0) {
         return {};
       }
@@ -1889,20 +2032,163 @@ void FPInterface::adjustPGLineSegmentListByViaEnclosure()
   _adjusted_via_count = via_count;
 }
 
+int32_t FPInterface::getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer, int32_t via_width)
+{
+  auto* idb_layout = dmInst->get_idb_layout();
+  if (routing_layer == nullptr || idb_layout == nullptr || idb_layout->get_cell_master_list() == nullptr) {
+    return 0;
+  }
+
+  const int32_t grid = std::max(idb_layout->get_munufacture_grid(), 1);
+  auto required_spacing = [&](int32_t eff_width, int32_t prl) -> int32_t {
+    int32_t spacing = 0;
+    if (routing_layer->get_spacing_list() != nullptr) {
+      spacing = std::max(spacing, routing_layer->get_spacing_list()->get_spacing(0));
+      if (eff_width > 0) {
+        spacing = std::max(spacing, routing_layer->get_spacing_list()->get_spacing(eff_width));
+      }
+    }
+    if (const auto table = routing_layer->get_spacing_table(); table != nullptr && table->is_parallel()) {
+      spacing = std::max(spacing, table->get_parallel_spacing(0, 0));
+      if (eff_width > 0 || prl > 0) {
+        spacing = std::max(spacing, table->get_parallel_spacing(eff_width, prl));
+      }
+    }
+    return spacing;
+  };
+  const int32_t base_spacing = required_spacing(0, 0);
+
+  int32_t max_height = INT32_MAX;
+  auto inspect_shape = [&](idb::IdbLayerShape* shape, int32_t cell_height) {
+    if (shape == nullptr || shape->get_layer() != routing_layer) {
+      return;
+    }
+    for (idb::IdbRect* rect : shape->get_rect_list()) {
+      if (rect == nullptr) {
+        continue;
+      }
+      int32_t dist_y = INT32_MAX;
+      if (rect->get_low_y() > 0 && rect->get_low_y() < cell_height) {
+        dist_y = std::min(dist_y, rect->get_low_y());
+      }
+      if (rect->get_high_y() > 0 && rect->get_high_y() < cell_height) {
+        dist_y = std::min(dist_y, cell_height - rect->get_high_y());
+      }
+      if (dist_y == INT32_MAX || dist_y <= base_spacing) {
+        continue;
+      }
+
+      const int32_t shape_dx = std::max(0, rect->get_high_x() - rect->get_low_x());
+      const int32_t shape_dy = std::max(0, rect->get_high_y() - rect->get_low_y());
+      const int32_t shape_width = std::min(shape_dx, shape_dy);
+      const int32_t prl = via_width > 0 ? std::min(via_width, shape_dx) : shape_dx;
+
+      int32_t h = FPUTIL.alignDown(2 * (dist_y - base_spacing), 2 * grid);
+      while (h > 0) {
+        const int32_t via_min_dim = via_width > 0 ? std::min(via_width, h) : h;
+        const int32_t eff_width = std::max(via_min_dim, shape_width);
+        const int32_t req_spacing = required_spacing(eff_width, prl);
+        if (dist_y - h / 2 >= req_spacing) {
+          break;
+        }
+        const int32_t next_h = FPUTIL.alignDown(2 * (dist_y - req_spacing), 2 * grid);
+        h = next_h < h ? next_h : (h - 2 * grid);
+      }
+      if (h > 0) {
+        max_height = std::min(max_height, h);
+      }
+    }
+  };
+
+  for (idb::IdbCellMaster* master : idb_layout->get_cell_master_list()->get_cell_master()) {
+    if (master == nullptr || !master->is_core() || master->get_height() == 0) {
+      continue;
+    }
+    const int32_t cell_height = static_cast<int32_t>(master->get_height());
+    for (idb::IdbObs* obs : master->get_obs_list()) {
+      if (obs == nullptr) {
+        continue;
+      }
+      for (idb::IdbObsLayer* obs_layer : obs->get_obs_layer_list()) {
+        if (obs_layer != nullptr) {
+          inspect_shape(obs_layer->get_shape(), cell_height);
+        }
+      }
+    }
+    for (idb::IdbTerm* term : master->get_term_list()) {
+      if (term == nullptr || term->is_pdn() || term->is_power() || term->is_ground()) {
+        continue;
+      }
+      for (idb::IdbPort* port : term->get_port_list()) {
+        if (port == nullptr) {
+          continue;
+        }
+        for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
+          inspect_shape(shape, cell_height);
+        }
+      }
+    }
+  }
+  return max_height == INT32_MAX ? 0 : max_height;
+}
+
+PGSegment FPInterface::resolveEffectiveViaSegment(idb::IdbLayerCut* idb_cut_layer, const PGSegment& pg_segment)
+{
+  if (!pg_segment.is_followpin_via() || idb_cut_layer == nullptr || idb_cut_layer->get_via_rule() == nullptr) {
+    return pg_segment;
+  }
+  auto* idb_layout = dmInst->get_idb_layout();
+  if (idb_layout == nullptr || idb_layout->get_layers() == nullptr) {
+    return pg_segment;
+  }
+  auto* layers = idb_layout->get_layers();
+  auto* bottom_layer = layers->find_layer(pg_segment.get_bottom_layer_name());
+  auto* top_layer = layers->find_layer(pg_segment.get_top_layer_name());
+  if (bottom_layer == nullptr || top_layer == nullptr) {
+    return pg_segment;
+  }
+  idb::IdbLayer* base_layer = bottom_layer->get_order() <= top_layer->get_order() ? bottom_layer : top_layer;
+
+  int32_t cap = 0;
+  auto* rule = idb_cut_layer->get_via_rule();
+  for (idb::IdbLayerRouting* layer : {rule->get_layer_bottom(), rule->get_layer_top()}) {
+    if (layer == nullptr || layer == base_layer) {
+      continue;
+    }
+    const int32_t layer_cap = getCoreObsMaxViaHeight(layer, pg_segment.get_via_width());
+    if (layer_cap > 0) {
+      cap = cap == 0 ? layer_cap : std::min(cap, layer_cap);
+    }
+  }
+  if (cap <= 0 || cap >= pg_segment.get_via_height()) {
+    return pg_segment;
+  }
+
+  PGSegment capped = pg_segment;
+  capped.set_via_height(cap);
+  const PGViaGeometry candidate_geometry = getIDBViaGeometry(idb_cut_layer, capped);
+  if (candidate_geometry.cut_row_num > 0 && candidate_geometry.cut_col_num > 0) {
+    return capped;
+  }
+  return pg_segment;
+}
+
 idb::IdbVia* FPInterface::getIDBVia(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment)
 {
-  std::string via_name = idb_cut_layer->get_name() + "_" + std::to_string(pg_segment.get_via_width()) + "x" + std::to_string(pg_segment.get_via_height());
+  PGSegment effective_segment = resolveEffectiveViaSegment(idb_cut_layer, pg_segment);
+  std::string via_name
+      = idb_cut_layer->get_name() + "_" + std::to_string(effective_segment.get_via_width()) + "x" + std::to_string(effective_segment.get_via_height());
   idb::IdbVia* idb_via = dmInst->get_idb_design()->get_via_list()->find_via(via_name);
   if (idb_via == nullptr) {
-    idb_via = buildIDBVia(via_name, idb_cut_layer, pg_segment);
+    idb_via = buildIDBVia(via_name, idb_cut_layer, effective_segment);
   }
   return idb_via;
 }
 
 std::vector<idb::IdbVia*> FPInterface::getPGViaStack(PGSegment& pg_segment)
 {
-  const std::string cache_key = FPUTIL.getString(pg_segment.get_bottom_layer_name(), "|", pg_segment.get_top_layer_name(), "|",
-                                                 pg_segment.get_cut_layer_name(), "|", pg_segment.get_via_width(), "|", pg_segment.get_via_height());
+  const std::string cache_key = FPUTIL.getString(pg_segment.get_bottom_layer_name(), "|", pg_segment.get_top_layer_name(), "|", pg_segment.get_cut_layer_name(),
+                                                 "|", pg_segment.get_via_width(), "|", pg_segment.get_via_height(), "|", pg_segment.is_followpin_via() ? 1 : 0);
   auto cache_iter = _pg_via_stack_cache.find(cache_key);
   if (cache_iter != _pg_via_stack_cache.end()) {
     return cache_iter->second;
