@@ -4081,8 +4081,7 @@ TEST(UnifiedCluster, SingleRootEntryClosesMultipleLeafClusters)
 {
   ClusterFixture fixture({0, 40}, 4U);
   auto& input = fixture.input;
-  input.root_max_fanout = 1U;
-  input.root_ignore_fanout = 2U;
+  input.root_ignore_fanout = 3U;
   input.masters.push_back(makeMaster(true));
   for (const auto polarity : {Polarity::kNonInverted, Polarity::kInverted}) {
     const int base = polarity == Polarity::kNonInverted ? 20 : 120;

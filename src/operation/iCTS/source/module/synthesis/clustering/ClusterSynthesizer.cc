@@ -416,8 +416,8 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   if (!validInput(input)) {
     return failure("invalid unified clock clustering input");
   }
-  const auto root_max_fanout = EffectiveRootMaxFanout(input);
-  if (root_max_fanout == 0U) {
+  const auto root_fanout_budget = EffectiveRootMaxFanout(input);
+  if (root_fanout_budget == 0U) {
     return failure("root net ignore loads leave no fanout budget for clock synthesis");
   }
   const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
@@ -479,7 +479,7 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
   ClosureSelectionState state;
   auto frontiers = std::to_string(frontier.size());
   while (!frontier.empty()) {
-    const bool fits_source = frontier.size() <= root_max_fanout;
+    const bool fits_source = frontier.size() <= root_fanout_budget;
     if (fits_source) {
       considerFrontierClosure(effective_input, routing, placement, *timing, frontier, nodes, work, nullptr, state);
       if (frontier.size() == 1U) {
@@ -490,7 +490,7 @@ auto ClusterSynthesizer::build(const ClusterSynthInput& input, ClusterSynthMetri
     const auto try_ascend = [&](AscentCohorts cohorts) -> bool {
       TreeLevel level{.cohorts = std::move(cohorts.loads)};
       if (BuildTreeLevel(effective_input, *timing, routing, placement, nodes, level, work)) {
-        if (!fits_source && level.clusters[0].size() + level.clusters[1].size() < std::size_t{2U} * root_max_fanout) {
+        if (!fits_source && level.clusters[0].size() + level.clusters[1].size() < std::size_t{2U} * root_fanout_budget) {
           considerFrontierClosure(effective_input, routing, placement, *timing, frontier, nodes, work, &level, state);
         }
         if (ascend(routing, placement, level, frontier, nodes, pulls,
