@@ -16,67 +16,193 @@
 // ***************************************************************************************
 #pragma once
 
-#include "AccessPoint.hpp"
-#include "DRNode.hpp"
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <set>
+#include <vector>
+
+#include "DRBoxGraph.hpp"
 #include "DRTask.hpp"
-#include "OpenQueue.hpp"
+#include "Segment.hpp"
+#include "ViaMasterIdx.hpp"
 
 namespace irt {
+
+struct DREndTarget
+{
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t z = 0;
+};
+
+struct DRAPViaConstraint
+{
+  uint32_t node_id = kInvalidDRNodeId;
+  ViaMasterIdx via_master_idx;
+};
 
 class DRRouteState
 {
  public:
-  DRRouteState() = default;
-  DRRouteState(const DRRouteState&) = default;
-  DRRouteState(DRRouteState&&) = default;
-  DRRouteState& operator=(const DRRouteState&) = default;
-  DRRouteState& operator=(DRRouteState&&) = default;
-  ~DRRouteState() = default;
-  // single task
   DRTask* get_curr_route_task() { return _curr_route_task; }
-  std::vector<std::vector<DRNode*>>& get_start_node_list_list() { return _start_node_list_list; }
-  std::vector<std::vector<DRNode*>>& get_end_node_list_list() { return _end_node_list_list; }
-  std::vector<DRNode*>& get_path_node_list() { return _path_node_list; }
-  std::vector<DRNode*>& get_single_task_visited_node_list() { return _single_task_visited_node_list; }
+  std::vector<std::vector<uint32_t>>& get_start_node_list_list() { return _start_node_list_list; }
+  std::vector<std::vector<uint32_t>>& get_end_node_list_list() { return _end_node_list_list; }
+  std::vector<uint32_t>& get_path_node_list() { return _path_node_list; }
   std::vector<Segment<LayerCoord>>& get_routing_segment_list() { return _routing_segment_list; }
-  std::map<DRNode*, AccessPoint*>& get_source_node_access_point_map() { return _source_node_access_point_map; }
+  const std::vector<DREndTarget>& get_active_targets() const { return _active_targets; }
   void set_curr_route_task(DRTask* curr_route_task) { _curr_route_task = curr_route_task; }
-  // single path
-  OpenQueue<DRNode>& get_open_queue() { return _open_queue; }
-  std::vector<DRNode*>& get_single_path_visited_node_list() { return _single_path_visited_node_list; }
-  DRNode* get_path_head_node() { return _path_head_node; }
+
+  bool hasTAGuide() const { return _has_ta_guide; }
+  uint64_t getTAGuideTaskMask() const { return _ta_guide_task_mask; }
+  const uint64_t* getTAGuideData() const { return _ta_guide_layer_mask.data(); }
+  int32_t getTAGuideGCellYSize() const { return _ta_guide_gcell_y_size; }
+  size_t getTAGuideSize() const { return _ta_guide_layer_mask.size(); }
+  void initTAGuide(int32_t gcell_x_size, int32_t gcell_y_size)
+  {
+    _ta_guide_layer_mask.resize(static_cast<size_t>(gcell_x_size) * gcell_y_size, 0);
+    for (const auto& [flat_idx, mask] : _curr_route_task->get_ta_gcell_layer_mask_list()) {
+      _ta_guide_layer_mask[flat_idx] = mask;
+    }
+    _ta_guide_gcell_y_size = gcell_y_size;
+    _ta_guide_task_mask = _curr_route_task->get_ta_layer_mask();
+    _has_ta_guide = true;
+  }
+
+  DRPathOpenQueue& get_open_queue() { return _open_queue; }
+  uint32_t get_path_head_node_id() const { return _path_head_node_id; }
   int32_t get_end_node_list_idx() const { return _end_node_list_idx; }
-  void set_path_head_node(DRNode* path_head_node) { _path_head_node = path_head_node; }
-  void set_end_node_list_idx(const int32_t end_node_list_idx) { _end_node_list_idx = end_node_list_idx; }
+  void set_path_head_node_id(uint32_t id) { _path_head_node_id = id; }
+  void set_end_node_list_idx(int32_t idx) { _end_node_list_idx = idx; }
 
   void resetPath()
   {
-    get_open_queue().clear();
-    std::vector<DRNode*>& single_path_visited_node_list = get_single_path_visited_node_list();
-    for (DRNode* visited_node : single_path_visited_node_list) {
-      visited_node->set_state(DRNodeState::kNone);
-      visited_node->set_parent_node(nullptr);
-      visited_node->set_parent_via_master_idx(ViaMasterIdx());
-      visited_node->set_known_cost(0);
-      visited_node->set_estimated_cost(0);
-    }
-    single_path_visited_node_list.clear();
-
-    set_path_head_node(nullptr);
-    set_end_node_list_idx(-1);
+    _open_queue.clear();
+    _path_head_node_id = kInvalidDRNodeId;
+    _end_node_list_idx = -1;
   }
-  void resetTask()
+
+  void clearActiveEndMarks(DRBoxGraph& graph)
   {
-    set_curr_route_task(nullptr);
-    get_start_node_list_list().clear();
-    get_end_node_list_list().clear();
-    get_path_node_list().clear();
-    for (DRNode* single_task_visited_node : get_single_task_visited_node_list()) {
-      single_task_visited_node->clearDirection();
+    for (uint32_t id : _active_end_node_ids) {
+      graph.edges()[id].end_group_idx = -1;
     }
-    get_single_task_visited_node_list().clear();
-    get_routing_segment_list().clear();
-    get_source_node_access_point_map().clear();
+    _active_end_node_ids.clear();
+    _active_targets.clear();
+  }
+
+  void syncActiveEnds(DRBoxGraph& graph)
+  {
+    clearActiveEndMarks(graph);
+    for (size_t group_idx = 0; group_idx < _end_node_list_list.size(); ++group_idx) {
+      for (uint32_t id : _end_node_list_list[group_idx]) {
+        int16_t& mark = graph.edges()[id].end_group_idx;
+        if (mark < 0) {
+          _active_end_node_ids.push_back(id);
+          mark = static_cast<int16_t>(std::min(group_idx, static_cast<size_t>(kWideEndGroupIdx)));
+        }
+        int32_t z, x, y;
+        graph.decodeId(id, z, x, y);
+        _active_targets.push_back({graph.xCoord(x), graph.yCoord(y), z});
+      }
+    }
+  }
+
+  int32_t getActiveEndGroup(uint32_t id, int16_t group_idx) const
+  {
+    int32_t idx = group_idx;
+    if (group_idx == kWideEndGroupIdx) {
+      while (std::ranges::find(_end_node_list_list[idx], id) == _end_node_list_list[idx].end()) {
+        ++idx;
+      }
+    }
+    return idx;
+  }
+
+  void markVisitedDirection(DRBoxGraph& graph, uint32_t id)
+  {
+    DRNodeEdgeState& edge = graph.edges()[id];
+    if (edge.direction_mask != 0) {
+      trackDirection(id, edge);
+      edge.flags |= kVisitedDirection;
+    }
+  }
+
+  void markDirtyDirection(DRBoxGraph& graph, uint32_t id, uint8_t mask)
+  {
+    graph.edges()[id].direction_mask |= mask;
+    markVisitedDirection(graph, id);
+  }
+
+  void setDirtyDirection(DRBoxGraph& graph, uint32_t id, const std::set<Direction>& direction_set)
+  {
+    DRNodeEdgeState& edge = graph.edges()[id];
+    uint8_t mask = 0;
+    for (Direction direction : direction_set) {
+      mask |= DRNode::getDirectionMask(direction);
+    }
+    if (mask != 0) {
+      trackDirection(id, edge);
+    }
+    edge.direction_mask = mask;
+  }
+
+  const ViaMasterIdx* findAPViaConstraint(uint32_t id) const
+  {
+    const auto iter = std::ranges::find(_ap_via_constraints, id, &DRAPViaConstraint::node_id);
+    return iter == _ap_via_constraints.end() ? nullptr : &iter->via_master_idx;
+  }
+
+  void addAPViaConstraint(DRBoxGraph& graph, uint32_t id, const ViaMasterIdx& via_master_idx)
+  {
+    _ap_via_constraints.push_back({id, via_master_idx});
+    graph.edges()[id].flags |= kDRFlagHasAPVia;
+  }
+
+  void resetTask(DRBoxGraph& graph)
+  {
+    if (_has_ta_guide && _curr_route_task != nullptr) {
+      for (const auto& entry : _curr_route_task->get_ta_gcell_layer_mask_list()) {
+        _ta_guide_layer_mask[entry.first] = 0;
+      }
+    }
+    _has_ta_guide = false;
+    _ta_guide_task_mask = 0;
+    _ta_guide_gcell_y_size = 0;
+    for (uint32_t id : _dirty_direction_node_ids) {
+      DRNodeEdgeState& edge = graph.edges()[id];
+      // Clear directions only on nodes the task opened.
+      if ((edge.flags & kVisitedDirection) != 0) {
+        edge.direction_mask = 0;
+      }
+      edge.flags &= static_cast<uint8_t>(~(kTrackedDirection | kVisitedDirection));
+    }
+    _dirty_direction_node_ids.clear();
+    clearActiveEndMarks(graph);
+    for (const DRAPViaConstraint& constraint : _ap_via_constraints) {
+      graph.edges()[constraint.node_id].flags &= static_cast<uint8_t>(~kDRFlagHasAPVia);
+    }
+    _ap_via_constraints.clear();
+    _start_node_list_list.clear();
+    _end_node_list_list.clear();
+    _path_node_list.clear();
+    _routing_segment_list.clear();
+    _curr_route_task = nullptr;
+    graph.nextEpoch();
+  }
+
+  void resetFailedTask(DRBoxGraph& graph)
+  {
+    for (const auto* groups : {&_start_node_list_list, &_end_node_list_list}) {
+      for (const auto& group : *groups) {
+        for (uint32_t id : group) {
+          graph.edges()[id].direction_mask = 0;
+        }
+      }
+    }
+    resetPath();
+    resetTask(graph);
   }
   void release()
   {
@@ -85,18 +211,33 @@ class DRRouteState
   }
 
  private:
-  // single task
+  static constexpr int16_t kWideEndGroupIdx = std::numeric_limits<int16_t>::max();
+  static constexpr uint8_t kTrackedDirection = 1U << 1;
+  static constexpr uint8_t kVisitedDirection = 1U << 2;
+
+  void trackDirection(uint32_t id, DRNodeEdgeState& edge)
+  {
+    if ((edge.flags & kTrackedDirection) == 0) {
+      _dirty_direction_node_ids.push_back(id);
+      edge.flags |= kTrackedDirection;
+    }
+  }
+
   DRTask* _curr_route_task = nullptr;
-  std::vector<std::vector<DRNode*>> _start_node_list_list;
-  std::vector<std::vector<DRNode*>> _end_node_list_list;
-  std::vector<DRNode*> _path_node_list;
-  std::vector<DRNode*> _single_task_visited_node_list;
+  std::vector<std::vector<uint32_t>> _start_node_list_list;
+  std::vector<std::vector<uint32_t>> _end_node_list_list;
+  std::vector<uint32_t> _path_node_list;
+  std::vector<uint32_t> _dirty_direction_node_ids;
+  std::vector<uint32_t> _active_end_node_ids;
+  std::vector<DREndTarget> _active_targets;
+  std::vector<DRAPViaConstraint> _ap_via_constraints;
   std::vector<Segment<LayerCoord>> _routing_segment_list;
-  std::map<DRNode*, AccessPoint*> _source_node_access_point_map;
-  // single path
-  OpenQueue<DRNode> _open_queue;
-  std::vector<DRNode*> _single_path_visited_node_list;
-  DRNode* _path_head_node = nullptr;
+  uint64_t _ta_guide_task_mask = 0;
+  int32_t _ta_guide_gcell_y_size = 0;
+  bool _has_ta_guide = false;
+  std::vector<uint64_t> _ta_guide_layer_mask;
+  DRPathOpenQueue _open_queue;
+  uint32_t _path_head_node_id = kInvalidDRNodeId;
   int32_t _end_node_list_idx = -1;
 };
 

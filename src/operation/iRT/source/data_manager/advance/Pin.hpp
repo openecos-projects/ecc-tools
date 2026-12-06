@@ -55,9 +55,13 @@ class Pin
   Direction get_preferred_escape_direction() const { return _preferred_escape_direction; }
   int32_t get_preferred_conn_layer_idx() const { return _preferred_conn_layer_idx; }
   std::vector<EXTLayerRect>& get_routing_shape_list() { return _routing_shape_list; }
+  const std::vector<EXTLayerRect>& get_routing_shape_list() const { return _routing_shape_list; }
   std::vector<EXTLayerRect>& get_cut_shape_list() { return _cut_shape_list; }
   bool get_is_driven() const { return _is_driven; }
   AccessPoint& get_access_point() { return _access_point; }
+  std::vector<AccessPoint>& get_candidate_access_point_list() { return _candidate_access_point_list; }
+  const std::vector<AccessPoint>& get_candidate_access_point_list() const { return _candidate_access_point_list; }
+  size_t get_early_candidate_access_point_count() const { return _early_candidate_access_point_count; }
   // setter
   void set_pin_idx(const int32_t pin_idx) { _pin_idx = pin_idx; }
   void set_pin_name(const std::string& pin_name) { _pin_name = pin_name; }
@@ -77,6 +81,11 @@ class Pin
   void set_cut_shape_list(const std::vector<EXTLayerRect>& cut_shape_list) { _cut_shape_list = cut_shape_list; }
   void set_is_driven(const bool is_driven) { _is_driven = is_driven; }
   void set_access_point(const AccessPoint& access_point) { _access_point = access_point; }
+  void set_candidate_access_point_list(const std::vector<AccessPoint>& candidate_access_point_list)
+  {
+    _candidate_access_point_list = candidate_access_point_list;
+  }
+  void set_early_candidate_access_point_count(const size_t count) { _early_candidate_access_point_count = count; }
   // function
 
  private:
@@ -98,6 +107,8 @@ class Pin
   std::vector<EXTLayerRect> _cut_shape_list;
   bool _is_driven = false;
   AccessPoint _access_point;
+  std::vector<AccessPoint> _candidate_access_point_list;
+  size_t _early_candidate_access_point_count = 0;
 };
 
 }  // namespace irt
