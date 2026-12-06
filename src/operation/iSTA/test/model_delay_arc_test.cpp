@@ -179,8 +179,8 @@ void testExtraction()
   require(extract(db, AnalysisType::kMax) == maximum && reports() == before, "extraction changed reports or retained stale results");
 }
 
-void addCellLoadPin(Database& db, const std::string& net_name, const std::string& inst_name, const std::string& cell_name,
-                    const std::string& pin_name, double pin_cap_pf)
+void addCellLoadPin(Database& db, const std::string& net_name, const std::string& inst_name, const std::string& cell_name, const std::string& pin_name,
+                    double pin_cap_pf)
 {
   auto& cell = db.liberty().get_cell_map()[cell_name];
   cell.get_cell_name() = cell_name;

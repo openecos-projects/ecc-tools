@@ -118,8 +118,7 @@ double ModelExtractor::getPortCapacitance(Pin& pin)
     }
     port_capacitance += timing_cell.get_port_map()[load_pin.get_pin_name()].get_capacitance();
   }
-  if (const auto parasitic_it = database.parasitics().nets().find(net.get_net_name());
-      parasitic_it != database.parasitics().nets().end()) {
+  if (const auto parasitic_it = database.parasitics().nets().find(net.get_net_name()); parasitic_it != database.parasitics().nets().end()) {
     ParasiticNet& parasitic_net = parasitic_it->second;
     if (parasitic_net.get_lumped_capacitance() > 0.0) {
       port_capacitance += parasitic_net.get_lumped_capacitance();
