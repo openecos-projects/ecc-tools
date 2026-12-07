@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "ClockTreeModel.hh"
+#include "synthesis/model/StageTimingModel.hh"
 
 namespace icts::optimization {
 namespace {
@@ -225,6 +226,7 @@ struct ClockTreeModel::Trial
 
 struct ClockTreeModel::EditContext
 {
+  SizingCache* sizing_cache;
   std::span<const std::pair<NodeId, Branch>> replacements;
   NodeId focus = kNoNode;
   NodeId source = kNoNode;
@@ -246,10 +248,124 @@ struct ClockTreeModel::EditContext
   std::set<NodeId> affected;
   std::map<NodeId, NetTiming> previous;
   std::map<NodeId, double> critical_drivers;
+  std::map<NodeId, TimingWindow> route_limits;
   double old_wire = 0.0;
   double new_wire = 0.0;
   bool insertion_exceeds_robust_slew = false;
 };
+
+auto ClockTreeModel::protectClockPaths(std::span<const ClockPathBudget> paths, double target_ns) -> void
+{
+  _clock_paths.reset();
+  if (paths.empty()) {
+    return;
+  }
+  auto index = std::make_shared<ClockPathIndex>();
+  index->target_ns = target_ns;
+  index->by_endpoint.resize(_nodes.size());
+  for (const auto& path : paths) {
+    if (path.late == kNoNode || path.early == kNoNode || (path.late == path.early && path.late_edge == path.early_edge)) {
+      continue;
+    }
+    index->edge_pairs[2U * path.late_edge + path.early_edge] = true;
+    index->by_endpoint[path.late].push_back(index->paths.size());
+    if (path.early != path.late) {
+      index->by_endpoint[path.early].push_back(index->paths.size());
+    }
+    index->paths.push_back(path);
+  }
+  _clock_paths = std::move(index);
+}
+
+auto ClockTreeModel::preservesClockPaths(const Trial& trial, const TimingWindow& clock) const -> bool
+{
+  if (!_clock_paths) {
+    return true;
+  }
+  const auto& limits = *_clock_paths;
+  // Compare the edited subtree against the clock in both directions. Common
+  // insertion cancels in each analysis. An overlapping envelope needs the
+  // actual incident setup/hold paths, including any that changed branches.
+  const auto exposed = [&](const TimingWindow& subtree, const TimingValues& offset) -> bool {
+    for (std::size_t pair = 0; pair < limits.edge_pairs.size(); ++pair) {
+      if (!limits.edge_pairs[pair]) {
+        continue;
+      }
+      for (const auto corner : {0U, 2U}) {
+        const auto high = corner + pair / 2U;
+        const auto low = corner + pair % 2U;
+        if ((present(subtree.valid, high) && present(clock.valid, low) && subtree.max[high] + offset[high] - clock.min[low] > limits.target_ns)
+            || (present(clock.valid, high) && present(subtree.valid, low) && clock.max[high] - subtree.min[low] - offset[low] > limits.target_ns)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (!exposed(clock, {})) {
+    return true;
+  }
+  const auto arrival = [&](NodeId id, bool original) -> TimingValues {
+    TimingValues sum{};
+    while (id != kNoNode) {
+      const auto& node = original ? trial.original(id) : _nodes[id];
+      for (std::size_t i = 0; i < sum.size(); ++i) {
+        sum[i] += node.signal.arrival[i];
+      }
+      id = node.parent;
+    }
+    return sum;
+  };
+  // A changed parent or incoming delay moves every descendant. Subtree
+  // windows alone can change on an ancestor while its own arrival is fixed.
+  std::vector<NodeId> changed;
+  for (const auto& [id, previous] : trial.saved) {
+    const auto& next = _nodes[id];
+    if (next.active && (previous.parent != next.parent || previous.signal.arrival != next.signal.arrival || previous.signal.valid != next.signal.valid)) {
+      changed.push_back(id);
+    }
+  }
+  std::vector<NodeId> pending;
+  for (const auto id : changed) {
+    auto parent = _nodes[id].parent;
+    while (parent != kNoNode && !std::ranges::binary_search(changed, parent)) {
+      parent = _nodes[parent].parent;
+    }
+    if (parent == kNoNode) {
+      pending.push_back(id);
+    }
+  }
+  std::unordered_map<NodeId, std::pair<TimingValues, TimingValues>> samples;
+  const auto sample = [&](NodeId id) -> const std::pair<TimingValues, TimingValues>& {
+    const auto [it, inserted] = samples.try_emplace(id);
+    if (inserted) {
+      it->second = {arrival(id, true), arrival(id, false)};
+    }
+    return it->second;
+  };
+  while (!pending.empty()) {
+    const auto id = pending.back();
+    pending.pop_back();
+    const auto& node = _nodes[id];
+    if (!node.endpoint && !exposed(node.window, arrival(id, false))) {
+      continue;
+    }
+    pending.insert(pending.end(), node.children.begin(), node.children.end());
+    if (!node.endpoint || id >= limits.by_endpoint.size()) {
+      continue;
+    }
+    for (const auto check : limits.by_endpoint[id]) {
+      const auto& path = limits.paths[check];
+      const auto& [late_before, late_after] = sample(path.late);
+      const auto& [early_before, early_after] = sample(path.early);
+      const auto next = path.measure(late_after, early_after);
+      if (!path.measure(late_before, early_before).preserves(next, limits.target_ns)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 auto ClockTreeModel::objectiveValue(NodeId id, NodeId source, Objective objective, bool repair) const -> std::optional<double>
 {
@@ -261,14 +377,16 @@ auto ClockTreeModel::objectiveValue(NodeId id, NodeId source, Objective objectiv
     return lateOutputSlew(id) / _environment->robust_slew_limit_ns;
   }
   if (objective == Objective::kLoadedSlewMargin) {
-    const auto response = couplingResponse(id, *node.cell);
+    const auto response = routeLoadResponse(id, *node.cell);
     return response ? std::optional{response->delay_penalty_ns} : std::nullopt;
   }
   if (objective == Objective::kCriticalMargin) {
     return node.timing_cap_pf / node.cap_limit_pf;
   }
   const double electrical_ratio = utilization(id, !repair);
-  return objective == Objective::kMargin && !repair ? std::max(electrical_ratio, node.timing_cap_pf / node.cap_limit_pf) : electrical_ratio;
+  return objective == Objective::kMargin && !repair
+             ? std::max(electrical_ratio, std::max(node.timing_cap_pf, node.full_track_trunk_load_pf) / node.cap_limit_pf)
+             : electrical_ratio;
 }
 
 auto ClockTreeModel::collectAffectedNets(const std::vector<std::pair<NodeId, Branch>>& replacements, Objective objective, Trial& trial,
@@ -346,7 +464,7 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> bool
     trial.save(id);
     const auto& old = trial.original(id);
     const auto base = ctx.previous.find(id);
-    const auto timing = price(id);
+    const auto timing = price(id, ctx.sizing_cache);
     if (!timing || node.children.size() > node.fanout_limit || (changed_load && (!node.edit_net || node.children.empty()))) {
       return false;
     }
@@ -371,6 +489,17 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> bool
         for (const auto child : node.children) {
           node.cap_limit_pf = std::min(node.cap_limit_pf, _nodes[child].receiver_cap_limit_pf.value_or(node.cap_limit_pf));
         }
+      }
+    }
+    if (changed_load && _environment->routing->hasSpatialCoupling()) {
+      const bool trunk = node.generated && std::ranges::any_of(node.children, [&](auto child) -> bool { return _nodes[child].generated; });
+      node.full_track_trunk_load_pf = trunk ? timing->full_track_load_pf : 0.0;
+      node.route_load_reserve_pf = node.generated ? timing->route_load_reserve_pf : 0.0;
+      if (node.full_track_trunk_load_pf > std::max(node.cap_limit_pf, old.full_track_trunk_load_pf) + kElectricalEpsilon) {
+        if (ctx.sizing_cache != nullptr) {
+          ctx.sizing_cache->rejected_trunk = id;
+        }
+        return false;
       }
     }
     const bool cap_repair = ctx.objective == Objective::kMargin && existed && previous_cap > old.cap_limit_pf;
@@ -466,17 +595,35 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> bool
         }
       }
       const auto electrical = signal.electricalSlew();
+      const bool trunk_child = _nodes[child].generated && _nodes[child].driver();
+      const double child_slew_epsilon = ctx.objective == Objective::kPadding && !changed_load ? kTimingEpsilonNs : kElectricalEpsilon;
       for (std::size_t edge = 0; edge < electrical.values.size(); ++edge) {
         const bool falling = (edge & 1U) != 0U;
         const double old_input_slew_limit = old_child.inputLimitNs(falling);
         const double input_slew_limit = _nodes[child].inputLimitNs(falling);
         const double slew = electrical.values[edge];
         const double old_slew = old_electrical.values[edge];
-        if (present(electrical.valid, edge)
-            && (!downsize_slew_ok(edge, old_slew, slew)
-                || !within(old_slew > old_input_slew_limit ? old_slew : std::min(input_slew_limit, old_slew), slew, input_slew_limit, ctx.objective)
-                || (!use_design_limits && protects_slew_target && child < trial.original_size
-                    && slew > std::max(_environment->slew_target_ns, old_slew) + kElectricalEpsilon))) {
+        if (!present(electrical.valid, edge)) {
+          continue;
+        }
+        if (edge >= 2U && trunk_child) {
+          const double wire_slew_limit = RobustTrunkWireSlewLimit(_environment->robust_slew_limit_ns);
+          const double driver_slew = present(node.output_slew.valid, edge) ? node.output_slew.values[edge] : 0.0;
+          const double wire_slew = std::max(0.0, slew - driver_slew);
+          const double old_driver_slew = reference != nullptr && present(old.output_slew.valid, edge) ? old.output_slew.values[edge] : 0.0;
+          const double old_wire_slew = reference != nullptr ? std::max(0.0, old_slew - old_driver_slew) : 0.0;
+          if (child >= trial.original_size && wire_slew > wire_slew_limit + kElectricalEpsilon) {
+            ctx.insertion_exceeds_robust_slew = true;
+          }
+          if (!use_design_limits && !ctx.repair && (changed_load || reference == nullptr) && child < trial.original_size
+              && wire_slew > std::max(wire_slew_limit, old_wire_slew) + child_slew_epsilon) {
+            return false;
+          }
+        }
+        if (!downsize_slew_ok(edge, old_slew, slew)
+            || !within(old_slew > old_input_slew_limit ? old_slew : std::min(input_slew_limit, old_slew), slew, input_slew_limit, ctx.objective)
+            || (!use_design_limits && protects_slew_target && child < trial.original_size
+                && slew > std::max(_environment->slew_target_ns, old_slew) + kElectricalEpsilon)) {
           return false;
         }
       }
@@ -532,6 +679,11 @@ auto ClockTreeModel::recomputeDirtyWindows(const EditContext& ctx, Trial& trial)
 
 auto ClockTreeModel::evaluateEditAcceptance(const EditContext& ctx, const TimingWindow& after) -> bool
 {
+  for (const auto& [id, limit] : ctx.route_limits) {
+    if (_nodes[id].active && !noLater(limit, exposedLateWindow(id))) {
+      return false;
+    }
+  }
   const double useful_delay_ns = kTimingEpsilonNs;
   // An independently routed subgroup can improve its own early edge while
   // another subgroup still holds the same minimum at their common ancestor.
@@ -617,7 +769,7 @@ auto ClockTreeModel::evaluateEditAcceptance(const EditContext& ctx, const Timing
 }
 
 auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacements, NodeId focus, Objective objective, InsertionTrial* insertion,
-                          const TimingWindow* recovery_baseline, CutTrial* cut, SourceLoadMoveScore* source_load_trial) -> bool
+                          const TimingWindow* recovery_baseline, CutTrial* cut, SourceLoadMoveScore* source_load_trial, SizingCache* sizing_cache) -> bool
 {
   const auto source = objective == Objective::kSourceLoad ? _nodes[focus].parent : kNoNode;
   if (objective == Objective::kSourceLoad
@@ -660,6 +812,7 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
     return false;
   }
   EditContext ctx{
+      .sizing_cache = sizing_cache,
       .replacements = replacements,
       .focus = focus,
       .source = source,
@@ -681,6 +834,7 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
       .affected = {},
       .previous = {},
       .critical_drivers = {},
+      .route_limits = {},
       .old_wire = 0.0,
       .new_wire = 0.0,
       .insertion_exceeds_robust_slew = false,
@@ -691,12 +845,20 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
     if (id == _nodes.size()) {
       continue;
     }
-    if (const auto timing = price(id)) {
+    if (const auto timing = price(id, sizing_cache)) {
       ctx.previous.emplace(id, *timing);
     } else {
       return false;
     }
     if (isRecovery(objective) && ctx.primary.contains(id)) {
+      if (coupled_locally && _nodes[id].generated && _nodes[id].cell != nullptr) {
+        // Area recovery may consume independent routing margin up to the late frontier.
+        auto limit = exposedLateWindow(id);
+        for (std::size_t edge = 2; edge < limit.max.size(); ++edge) {
+          limit.max[edge] = std::max(limit.max[edge], before.max[edge]);
+        }
+        ctx.route_limits.emplace(id, limit);
+      }
       const double late_slack = before.latest() - window(id).latest();
       if (late_slack <= _environment->target_ns) {
         ctx.critical_drivers.emplace(id, late_slack);
@@ -720,7 +882,7 @@ auto ClockTreeModel::edit(const std::vector<std::pair<NodeId, Branch>>& replacem
   }
   recomputeDirtyWindows(ctx, trial);
   const auto after = window();
-  const bool accepted = evaluateEditAcceptance(ctx, after);
+  const bool accepted = evaluateEditAcceptance(ctx, after) && preservesClockPaths(trial, after);
   if (accepted && source_load_trial != nullptr) {
     *source_load_trial = {std::max(_nodes[source].cap_pf, _nodes[source].timing_cap_pf), ctx.new_wire, after.skew(), after.latest()};
   }

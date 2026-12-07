@@ -46,6 +46,7 @@ struct ClockRouteSegmentRc
   double timing_capacitance_end_pf = 0.0;
   std::optional<ClockWireCouplingLayer> coupling_layer = std::nullopt;
   double metal_width_um = 0.0;
+  std::optional<double> configured_width_um = std::nullopt;
 
   auto operator==(const ClockRouteSegmentRc& rhs) const -> bool = default;
 };

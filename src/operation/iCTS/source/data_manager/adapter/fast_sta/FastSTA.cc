@@ -755,6 +755,12 @@ auto FastSTA::collectClockGraph(FastStaContextId context_id) const -> std::optio
   return context != nullptr ? fast_sta::CollectClockGraph(*context) : std::nullopt;
 }
 
+auto FastSTA::collectClockPathLimits(FastStaContextId context_id) const -> std::optional<FastStaClockPathLimits>
+{
+  const auto* context = queryContext(context_id);
+  return context != nullptr ? fast_sta::CollectClockPathLimits(*context) : std::nullopt;
+}
+
 auto FastSTA::resolveClockArcCell(FastStaContextId context_id, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
                                   const std::string& output_port, FastStaLibertyCell& out) const -> bool
 {

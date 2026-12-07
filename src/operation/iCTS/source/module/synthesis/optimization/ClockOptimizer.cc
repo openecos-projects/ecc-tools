@@ -260,6 +260,41 @@ auto writeCapacitance(const std::filesystem::path& path, const Design& design, c
   return static_cast<bool>(output);
 }
 
+auto captureClockPaths(DataManager& manager, const Design& design, const ClockLayout& layout, ClockOptContext& facts) -> void
+{
+  auto& sta = manager.getFastSTA();
+  for (const auto* clock : design.get_clocks()) {
+    const auto key = std::pair{clock->get_clock_name(), clock->get_clock_net_name()};
+    const auto source = manager.getClockTimingContext(key.first, key.second);
+    if (!source) {
+      continue;
+    }
+    const auto pending = sta.beginContextTransaction(*source);
+    if (!pending.context_id) {
+      continue;
+    }
+    // Data delays and Liberty checks depend on launch and capture slew. Anchor
+    // them on the constructed tree before projecting subsequent clock edits.
+    const auto id = *pending.context_id;
+    const auto updated = sta.synchronizeClockContext(id, {.clock = clock,
+                                                          .constraints = &manager.getTimingConstraints(),
+                                                          .require_power = false,
+                                                          .committed_design = &design,
+                                                          .committed_layout = &layout,
+                                                          .propagate_all_clocks = true});
+    if (updated.ok()) {
+      if (auto limits = sta.collectClockPathLimits(id)) {
+        CTSLOG.info(Loc::current(), "Clock path constraints: clock=", key.first, ", timed_pins=", limits->pins.size(),
+                    ", directed_checks=", limits->checks.size());
+        facts.path_limits.emplace(key, std::move(*limits));
+      }
+    } else {
+      CTSLOG.warn(Loc::current(), "Clock path timing unavailable: clock=", key.first, ", reason=", updated.failure_reason);
+    }
+    (void) sta.discardContextTransaction(id);
+  }
+}
+
 auto captureFacts(DataManager& manager) -> std::optional<ClockOptContext>
 {
   auto& wrapper = manager.getWrapper();
@@ -291,6 +326,8 @@ auto captureFacts(DataManager& manager) -> std::optional<ClockOptContext>
                       .design_slew_limit_ns = config.has_sdc_max_transition() ? UsableElectricalLimit(config.get_sdc_max_transition_ns()) : std::nullopt,
                       .design_cap_limit_pf = config.has_sdc_max_cap() ? UsableElectricalLimit(config.get_sdc_max_cap_pf()) : std::nullopt},
       .timing = std::nullopt,
+      .unbuffered_port_cap_ceilings = {},
+      .path_limits = {},
   };
   for (const auto& name : config.get_buffer_types()) {
     auto liberty = FastStaLiberty::extractBufferCell(wrapper, name);
@@ -399,13 +436,41 @@ auto isSkewBalance(Checkpoint checkpoint) -> bool
   return checkpoint == Checkpoint::kSkewBalance || checkpoint == Checkpoint::kPostDelaySkewBalance;
 }
 
+auto protectsClockPaths(Checkpoint checkpoint) -> bool
+{
+  return isSkewBalance(checkpoint) || checkpoint == Checkpoint::kPowerAreaRecovery || checkpoint == Checkpoint::kFinalAreaRecovery;
+}
+
 auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const ClockEvalState& after, double delay_area_budget, double delay_baseline,
                  double target_ns) -> bool
 {
+  if (checkpoint == Checkpoint::kAreaBudgetedDelayReduction) {
+    return AcceptAreaBudgetedDelayReduction(before, after, delay_area_budget);
+  }
   const auto& from = before.endpoints;
   const auto& to = after.endpoints;
   if (after.violations.total() != 0U || from.valid != to.valid || from.endpoints != to.endpoints) {
     return false;
+  }
+  if (protectsClockPaths(checkpoint)) {
+    if (before.clock_paths.size() != after.clock_paths.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < before.clock_paths.size(); ++i) {
+      const auto& prev = before.clock_paths[i];
+      const auto& next = after.clock_paths[i];
+      if (prev.late == kNoNode) {
+        continue;
+      }
+      if (next.late == kNoNode || !prev.preservesAtCheckpoint(next, target_ns)) {
+        CTSLOG.info(Loc::current(), "Clock path budget rejected checkpoint=", static_cast<unsigned>(checkpoint) + 1U, ", clock=", before.clock_name,
+                    ", late_pin=", before.branches[prev.late].input_pin, ", early_pin=", before.branches[prev.early].input_pin,
+                    ", timing_available=", next.late != kNoNode, ", skew_before_ns=", prev.timing.skew_ns, ", skew_after_ns=", next.timing.skew_ns,
+                    ", fork_bound_ns=", next.fork_bound_ns, ", slack_before_ns=", prev.timing.slack_ns, ", slack_after_ns=", next.timing.slack_ns,
+                    ", target_ns=", target_ns);
+        return false;
+      }
+    }
   }
   if (checkpoint == Checkpoint::kDelayReduction) {
     if (before.violations.total() > 0U) {
@@ -414,9 +479,6 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
     if (!from.preservesDelaySkewBudget(to)) {
       return false;
     }
-  }
-  if (checkpoint == Checkpoint::kAreaBudgetedDelayReduction) {
-    return AcceptAreaBudgetedDelayReduction(before, after, delay_area_budget);
   }
   if (checkpoint == Checkpoint::kPowerAreaRecovery) {
     const double area_delta = after.area_um2 - before.area_um2;
@@ -586,6 +648,9 @@ auto confirmRefinements(DataManager& manager, std::unique_ptr<Design>& retained_
       std::optional<icts::StageTimingModel> clock_timing;
       auto environment = makeClockEnvironment(facts, eval_state, clock_timing);
       ClockTreeModel tree(environment, eval_state.branches, polish ? eval_state.area_um2 : std::numeric_limits<double>::infinity());
+      if (protectsClockPaths(checkpoint)) {
+        tree.protectClockPaths(eval_state.clock_paths, target_ns);
+      }
       if (track_sizing_edits) {
         tree.trackSizingEdits();
       }
@@ -859,6 +924,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
   facts->environment.routing = facts->routing.get();
   facts->environment.masters = facts->masters;
   facts->environment.timing = facts->timing ? &*facts->timing : nullptr;
+  captureClockPaths(manager, *retained_design, layout, *facts);
   ScopedFastStaContext retained_context;
   auto retained = collect(manager, *retained_design, layout, *facts, retained_context);
   if (!retained) {
@@ -909,7 +975,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     std::vector<bool> clock_edited(retained->size(), false);
     bool materialized = true;
     for (std::size_t clock = 0; clock < retained->size(); ++clock) {
-      if (stage.require_excess_skew && !skew_exceeds_target[clock]) {
+      if (stage.require_excess_skew && !skew_exceeds_target[clock] && !facts->routing->hasSpatialCoupling()) {
         continue;
       }
       const auto& eval_state = (*retained)[clock];
@@ -917,6 +983,19 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       std::optional<icts::StageTimingModel> clock_timing;
       auto environment = makeClockEnvironment(*facts, eval_state, clock_timing);
       ClockTreeModel tree(environment, eval_state.branches, edit_ceiling);
+      if (protectsClockPaths(checkpoint)) {
+        tree.protectClockPaths(eval_state.clock_paths, facts->environment.target_ns);
+      }
+      if (isSkewBalance(checkpoint) && facts->routing->hasSpatialCoupling()) {
+        const double measured = tree.window().skew();
+        const double exposed = tree.independentRouteSkew();
+        if (stage.require_excess_skew && !skew_exceeds_target[clock] && exposed <= environment.target_ns) {
+          continue;
+        }
+        environment.target_ns = std::max(0.0, environment.target_ns - (exposed - measured));
+        CTSLOG.info(Loc::current(), "Pre-route skew margin: clock=", eval_state.clock_name, ", measured_ns=", measured, ", exposed_ns=", exposed,
+                    ", balancing_target_ns=", environment.target_ns);
+      }
       if (track_sizing_edits) {
         tree.trackSizingEdits();
       }
