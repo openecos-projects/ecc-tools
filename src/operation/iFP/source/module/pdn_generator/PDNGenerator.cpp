@@ -1412,9 +1412,9 @@ void PDNGenerator::mergeRailSegmentList()
     };
     for (size_t index = 1; index < intervals.size(); ++index) {
       const auto [next_low, next_high] = intervals[index];
-      // segmentRect() expands a rail by half its width on both sides; two
-      // rails merge when those expanded extents still overlap.
-      if (static_cast<int64_t>(next_low) < static_cast<int64_t>(high) + group.prototype.get_width()) {
+      // PGSegment::get_ll_x()/get_ur_x() and DEF FOLLOWPIN endpoints are flat;
+      // only overlapping or touching intervals may merge.
+      if (next_low <= high) {
         high = std::max(high, next_high);
       } else {
         emit(low, high);
@@ -2201,9 +2201,47 @@ void PDNGenerator::alignStripeSegment(PGSegment& stripe_segment)
 
   bool vertical = stripe_segment.is_vertical();
   const int32_t min_length = std::max(routing_layer->get_min_width(), 1);
+  const std::string repair_top_layer = vertical ? std::string() : getRepairTopLayerName(getRepairStripeLayerName());
   const int32_t stripe_length
       = std::abs(stripe_segment.get_end_x() - stripe_segment.get_start_x()) + std::abs(stripe_segment.get_end_y() - stripe_segment.get_start_y());
   const int32_t stripe_spacing = FPI.getRoutingLayerSpacing(stripe_segment.get_layer_name(), stripe_segment.get_width(), stripe_length);
+  auto has_deferred_horizontal_contact = [&](int32_t span_low, int32_t span_high) {
+    if (span_low >= span_high) {
+      return false;
+    }
+    Database& database = FPDM.getDatabase();
+    if (stripe_segment.get_generated() && stripe_segment.get_layer_name() == repair_top_layer) {
+      for (const PGSegment& seg : database.get_pg_segment_list()) {
+        if (seg.get_type() == PGSegmentType::kFollowPin && seg.get_net_name() == stripe_segment.get_net_name()
+            && seg.get_ll_x() < span_high && span_low < seg.get_ur_x()) {
+          return true;
+        }
+      }
+    }
+    for (const IOPin& io_pin : database.get_io_pin_list()) {
+      if (!io_pin.get_placed()) {
+        continue;
+      }
+      for (const IOPort& port : io_pin.get_port_list()) {
+        if (port.get_layer_name() == stripe_segment.get_layer_name() && port.get_ll_x() < span_high && span_low < port.get_ur_x()
+            && port.get_ll_y() < stripe_segment.get_ur_y() && stripe_segment.get_ll_y() < port.get_ur_y()) {
+          return true;
+        }
+      }
+    }
+    for (const Instance& inst : database.get_instance_list()) {
+      if (!inst.get_placed() || inst.is_delete_instance()) {
+        continue;
+      }
+      const PlanarRect& box = inst.get_bounding_rect();
+      if (box.get_ur_x() <= span_low || span_high <= box.get_ll_x()
+          || box.get_ur_y() <= stripe_segment.get_ll_y() || stripe_segment.get_ur_y() <= box.get_ll_y()) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  };
   for (Instance* instance_ptr : _placed_macro_list) {
     Instance& instance = *instance_ptr;
     if (routing_layer->get_order() > getMacroTopLayerOrder(instance)) {
@@ -2217,27 +2255,37 @@ void PDNGenerator::alignStripeSegment(PGSegment& stripe_segment)
       }
       if (stripe_segment.get_start_y() == pg_blockage_rect.get_ur_y()) {
         int32_t rail_coord = getClosestRailEdgeCoord(stripe_segment, instance, true);
+        int32_t target_coord = rail_coord;
         if (rail_coord != INT32_MAX && rail_coord <= stripe_segment.get_end_y()) {
           int32_t cross_stripe_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, rail_coord, true);
           if (cross_stripe_coord != INT32_MAX) {
-            rail_coord = cross_stripe_coord;
+            target_coord = cross_stripe_coord;
           }
+        } else if (rail_coord == INT32_MAX && !stripe_segment.get_generated()) {
+          target_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, INT32_MAX, true);
+        }
+        if (target_coord != INT32_MAX && target_coord <= stripe_segment.get_end_y()) {
           const int32_t max_start = stripe_segment.get_end_y() - min_length;
           if (max_start >= stripe_segment.get_start_y()) {
-            stripe_segment.set_start_y(std::min(rail_coord, max_start));
+            stripe_segment.set_start_y(std::min(target_coord, max_start));
           }
         }
       }
       if (stripe_segment.get_end_y() == pg_blockage_rect.get_ll_y()) {
         int32_t rail_coord = getClosestRailEdgeCoord(stripe_segment, instance, false);
+        int32_t target_coord = rail_coord;
         if (rail_coord != INT32_MAX && stripe_segment.get_start_y() <= rail_coord) {
           int32_t cross_stripe_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, rail_coord, false);
           if (cross_stripe_coord != INT32_MAX) {
-            rail_coord = cross_stripe_coord;
+            target_coord = cross_stripe_coord;
           }
+        } else if (rail_coord == INT32_MAX && !stripe_segment.get_generated()) {
+          target_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, INT32_MAX, false);
+        }
+        if (target_coord != INT32_MAX && stripe_segment.get_start_y() <= target_coord) {
           const int32_t min_end = stripe_segment.get_start_y() + min_length;
           if (min_end <= stripe_segment.get_end_y()) {
-            stripe_segment.set_end_y(std::max(rail_coord, min_end));
+            stripe_segment.set_end_y(std::max(target_coord, min_end));
           }
         }
       }
@@ -2247,27 +2295,43 @@ void PDNGenerator::alignStripeSegment(PGSegment& stripe_segment)
       }
       if (stripe_segment.get_start_x() == pg_blockage_rect.get_ur_x()) {
         int32_t rail_coord = getClosestRailEdgeCoord(stripe_segment, instance, true);
+        int32_t target_coord = rail_coord;
         if (rail_coord != INT32_MAX && rail_coord <= stripe_segment.get_end_x()) {
           int32_t cross_stripe_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, rail_coord, true);
           if (cross_stripe_coord != INT32_MAX) {
-            rail_coord = cross_stripe_coord;
+            target_coord = cross_stripe_coord;
           }
+        } else if (rail_coord == INT32_MAX) {
+          int32_t cross_stripe_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, INT32_MAX, true);
+          if (cross_stripe_coord != INT32_MAX && !has_deferred_horizontal_contact(pg_blockage_rect.get_ur_x(), cross_stripe_coord)) {
+            target_coord = cross_stripe_coord;
+          }
+        }
+        if (target_coord != INT32_MAX && target_coord <= stripe_segment.get_end_x()) {
           const int32_t max_start = stripe_segment.get_end_x() - min_length;
           if (max_start >= stripe_segment.get_start_x()) {
-            stripe_segment.set_start_x(std::min(rail_coord, max_start));
+            stripe_segment.set_start_x(std::min(target_coord, max_start));
           }
         }
       }
       if (stripe_segment.get_end_x() == pg_blockage_rect.get_ll_x()) {
         int32_t rail_coord = getClosestRailEdgeCoord(stripe_segment, instance, false);
+        int32_t target_coord = rail_coord;
         if (rail_coord != INT32_MAX && stripe_segment.get_start_x() <= rail_coord) {
           int32_t cross_stripe_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, rail_coord, false);
           if (cross_stripe_coord != INT32_MAX) {
-            rail_coord = cross_stripe_coord;
+            target_coord = cross_stripe_coord;
           }
+        } else if (rail_coord == INT32_MAX) {
+          int32_t cross_stripe_coord = getClosestCrossStripeEdgeCoord(stripe_segment, instance, INT32_MAX, false);
+          if (cross_stripe_coord != INT32_MAX && !has_deferred_horizontal_contact(cross_stripe_coord, pg_blockage_rect.get_ll_x())) {
+            target_coord = cross_stripe_coord;
+          }
+        }
+        if (target_coord != INT32_MAX && stripe_segment.get_start_x() <= target_coord) {
           const int32_t min_end = stripe_segment.get_start_x() + min_length;
           if (min_end <= stripe_segment.get_end_x()) {
-            stripe_segment.set_end_x(std::max(rail_coord, min_end));
+            stripe_segment.set_end_x(std::max(target_coord, min_end));
           }
         }
       }
@@ -2312,26 +2376,63 @@ int32_t PDNGenerator::getClosestRailEdgeCoord(PGSegment& stripe_segment, Instanc
         }
       }
     } else {
-      if (!rail_segment.is_vertical() || stripe_segment.get_ur_y() <= rail_segment.get_ll_y() || rail_segment.get_ur_y() <= stripe_segment.get_ll_y()) {
+      if (stripe_segment.get_ur_y() <= rail_segment.get_ll_y() || rail_segment.get_ur_y() <= stripe_segment.get_ll_y()) {
         continue;
       }
-      if (high_side) {
-        if (rail_segment.get_ll_x() < pg_blockage_rect.get_ur_x()) {
+      if (rail_segment.is_vertical()) {
+        if (high_side) {
+          if (rail_segment.get_ll_x() < pg_blockage_rect.get_ur_x()) {
+            continue;
+          }
+          int32_t distance = rail_segment.get_ll_x() - pg_blockage_rect.get_ur_x();
+          if (distance < closest_distance) {
+            closest_distance = distance;
+            closest_rail_edge_coord = rail_segment.get_ll_x();
+          }
+        } else {
+          if (pg_blockage_rect.get_ll_x() < rail_segment.get_ur_x()) {
+            continue;
+          }
+          int32_t distance = pg_blockage_rect.get_ll_x() - rail_segment.get_ur_x();
+          if (distance < closest_distance) {
+            closest_distance = distance;
+            closest_rail_edge_coord = rail_segment.get_ur_x();
+          }
+        }
+      } else if (rail_segment.is_horizontal()) {
+        bool connect_layers = stripe_segment.get_layer_name() == rail_segment.get_layer_name();
+        for (PGLayerPair& pg_layer_pair : FPDM.getConfig().pg_layer_pair_list) {
+          if ((pg_layer_pair.get_first_layer_name() == stripe_segment.get_layer_name()
+               && pg_layer_pair.get_second_layer_name() == rail_segment.get_layer_name())
+              || (pg_layer_pair.get_second_layer_name() == stripe_segment.get_layer_name()
+                  && pg_layer_pair.get_first_layer_name() == rail_segment.get_layer_name())) {
+            connect_layers = true;
+            break;
+          }
+        }
+        if (!connect_layers) {
           continue;
         }
-        int32_t distance = rail_segment.get_ll_x() - pg_blockage_rect.get_ur_x();
-        if (distance < closest_distance) {
-          closest_distance = distance;
-          closest_rail_edge_coord = rail_segment.get_ll_x();
-        }
-      } else {
-        if (pg_blockage_rect.get_ll_x() < rail_segment.get_ur_x()) {
-          continue;
-        }
-        int32_t distance = pg_blockage_rect.get_ll_x() - rail_segment.get_ur_x();
-        if (distance < closest_distance) {
-          closest_distance = distance;
-          closest_rail_edge_coord = rail_segment.get_ur_x();
+        if (high_side) {
+          if (rail_segment.get_ur_x() <= pg_blockage_rect.get_ur_x()) {
+            continue;
+          }
+          const int32_t edge_x = std::max(rail_segment.get_ll_x(), pg_blockage_rect.get_ur_x());
+          const int32_t distance = edge_x - pg_blockage_rect.get_ur_x();
+          if (distance < closest_distance) {
+            closest_distance = distance;
+            closest_rail_edge_coord = edge_x;
+          }
+        } else {
+          if (pg_blockage_rect.get_ll_x() <= rail_segment.get_ll_x()) {
+            continue;
+          }
+          const int32_t edge_x = std::min(rail_segment.get_ur_x(), pg_blockage_rect.get_ll_x());
+          const int32_t distance = pg_blockage_rect.get_ll_x() - edge_x;
+          if (distance < closest_distance) {
+            closest_distance = distance;
+            closest_rail_edge_coord = edge_x;
+          }
         }
       }
     }
