@@ -84,7 +84,13 @@ void LVSInterface::initLVS(std::map<std::string, std::any> config_map)
   LVSLOG.info(Loc::current(), "Starting...");
 
   DataManager::initInst();
-  LVSDM.input(config_map);
+  try {
+    LVSDM.input(config_map);
+  } catch (...) {
+    DataManager::destroyInst();
+    Logger::destroyInst();
+    throw;
+  }
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -94,28 +100,36 @@ void LVSInterface::runLVS()
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
-  ecc::replay::analysisPhase("entity_check_started", "run LVS");
-  EntityChecker::initInst();
-  LVSEC.check();
-  EntityChecker::destroyInst();
-  ecc::replay::analysisPhase("entity_check_completed", "run LVS");
+  try {
+    ecc::replay::analysisPhase("entity_check_started", "run LVS");
+    EntityChecker::initInst();
+    LVSEC.check();
+    EntityChecker::destroyInst();
+    ecc::replay::analysisPhase("entity_check_completed", "run LVS");
 
-  ecc::replay::analysisPhase("routing_check_started", "run LVS");
-  RoutingChecker::initInst();
-  LVSRC.check();
-  RoutingChecker::destroyInst();
-  ecc::replay::analysisPhase("routing_check_completed", "run LVS");
+    ecc::replay::analysisPhase("routing_check_started", "run LVS");
+    RoutingChecker::initInst();
+    LVSRC.check();
+    RoutingChecker::destroyInst();
+    ecc::replay::analysisPhase("routing_check_completed", "run LVS");
 
-  ecc::replay::analysisPhase("pdn_check_started", "run LVS");
-  PDNChecker::initInst();
-  LVSPC.check();
-  PDNChecker::destroyInst();
-  ecc::replay::analysisPhase("pdn_check_completed", "run LVS");
+    ecc::replay::analysisPhase("pdn_check_started", "run LVS");
+    PDNChecker::initInst();
+    LVSPC.check();
+    PDNChecker::destroyInst();
+    ecc::replay::analysisPhase("pdn_check_completed", "run LVS");
 
-  LVSReporter::initInst();
-  LVSLR.report();
-  LVSReporter::destroyInst();
-  ecc::replay::analysisPhase("lvs_report_completed", "run LVS");
+    LVSReporter::initInst();
+    LVSLR.report();
+    LVSReporter::destroyInst();
+    ecc::replay::analysisPhase("lvs_report_completed", "run LVS");
+  } catch (...) {
+    EntityChecker::destroyInst();
+    RoutingChecker::destroyInst();
+    PDNChecker::destroyInst();
+    LVSReporter::destroyInst();
+    throw;
+  }
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -125,7 +139,13 @@ void LVSInterface::destroyLVS()
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
-  LVSDM.output();
+  try {
+    LVSDM.output();
+  } catch (...) {
+    DataManager::destroyInst();
+    Logger::destroyInst();
+    throw;
+  }
   DataManager::destroyInst();
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -162,7 +182,6 @@ void LVSInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 {
   LVSDM.getConfig().temp_directory_path = LVSUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./lvs_temp_directory");
   LVSDM.getConfig().thread_number = LVSUTIL.getConfigValue<int32_t>(config_map, "-thread_number", 128);
-  omp_set_num_threads(std::max(LVSDM.getConfig().thread_number, 1));
 }
 
 void LVSInterface::wrapDatabase()

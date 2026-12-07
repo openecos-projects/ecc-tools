@@ -681,6 +681,90 @@ int main()
     ilvs::DataManager::destroyInst();
   }
 
+  // Robustness & toolkit safety checks: Logger reopen/close/thread-safety, Utility::createDirByFile,
+  // ECC_LOGGER_THROW_ON_ERROR exception cleanup, termless get_driving_pin, and OpenMP max-thread preservation.
+  {
+    const auto temp_root = std::filesystem::temp_directory_path() / "test_lvs_robustness";
+    LVSUTIL.removeDir(temp_root.string());
+    const auto nested_log_a = temp_root / "nested" / "a.log";
+    const auto nested_log_b = temp_root / "nested" / "b.log";
+    LVSUTIL.createDirByFile(nested_log_a.string());
+    LVSUTIL.createDirByFile("bare_filename_without_parent.log");
+    assert(std::filesystem::is_directory(temp_root / "nested"));
+
+    ilvs::Logger::initInst();
+    LVSLOG.openLogFileStream(nested_log_a.string());
+    LVSLOG.info(ilvs::Loc::current(), "first stream line");
+    LVSLOG.openLogFileStream(nested_log_b.string());
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i) {
+      workers.emplace_back([i]() { LVSLOG.info(ilvs::Loc::current(), "thread log ", i); });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+    LVSLOG.closeLogFileStream();
+    // Logging after closeLogFileStream() must buffer safely instead of dereferencing a dangling pointer.
+    LVSLOG.info(ilvs::Loc::current(), "after close stream");
+    ilvs::Logger::destroyInst();
+    assert(std::filesystem::exists(nested_log_a));
+    assert(std::filesystem::exists(nested_log_b));
+
+    // Termless pins in IdbNet::get_driving_pin() must not segfault.
+    idb::IdbLayout termless_layout;
+    termless_layout.initDie(0, 0, 100, 100);
+    idb::IdbDesign termless_design(&termless_layout);
+    termless_design.set_design_name("termless");
+    auto* termless_io = termless_design.createOrFindIoPin("NO_TERM_IO");
+    auto* u_termless = termless_design.get_instance_list()->add_instance("u_no_term");
+    auto* termless_inst_pin = u_termless->addPin("A");
+    auto* termless_net = termless_design.createOrFindNet("n_termless");
+    assert(termless_design.connectPinToNet(termless_io, termless_net));
+    assert(termless_design.connectPinToNet(termless_inst_pin, termless_net));
+    assert(termless_net->get_driving_pin() == termless_io);
+
+    // wrapConfig must not mutate global omp_get_max_threads().
+    omp_set_num_threads(2);
+    const int before_omp = omp_get_max_threads();
+    ilvs::DataManager::initInst();
+    std::map<std::string, std::any> cfg = {{"-thread_number", int32_t(16)}};
+    LVSI.wrapConfig(cfg);
+    assert(LVSDM.getConfig().thread_number == 16);
+    assert(omp_get_max_threads() == before_omp);
+    ilvs::DataManager::destroyInst();
+
+    // Under ECC_LOGGER_THROW_ON_ERROR, failed getInputFileStream and initLVS must throw and clean up singletons.
+    setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+    bool caught_stream_err = false;
+    try {
+      (void) LVSUTIL.getInputFileStream((temp_root / "missing_file.txt").string());
+    } catch (const std::runtime_error&) {
+      caught_stream_err = true;
+    }
+    assert(caught_stream_err);
+    ilvs::Logger::destroyInst();
+
+    bool caught_init_err = false;
+    try {
+      LVSI.initLVS({{"-temp_directory_path", (temp_root / "init_fail").string()}, {"-thread_number", int32_t(4)}});
+    } catch (const std::runtime_error&) {
+      caught_init_err = true;
+    }
+    assert(caught_init_err);
+    // DataManager::destroyInst() was called on exception, so getInst() now throws "not initialized".
+    bool dm_was_cleaned = false;
+    try {
+      (void) ilvs::DataManager::getInst();
+    } catch (const std::runtime_error&) {
+      dm_was_cleaned = true;
+    }
+    assert(dm_was_cleaned);
+    ilvs::Logger::destroyInst();
+    unsetenv("ECC_LOGGER_THROW_ON_ERROR");
+
+    LVSUTIL.removeDir(temp_root.string());
+  }
+
   ilvs::LVSInterface::destroyInst();
   return 0;
 }
