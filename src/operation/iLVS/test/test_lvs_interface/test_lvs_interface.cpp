@@ -321,6 +321,84 @@ int main()
     }
   }
 
+  // Regular NETS with power/ground roles and Verilog constant supply nets must not
+  // pollute signal net maps, while preserving physical PG supply metadata.
+  {
+    idb::IdbLayout pg_layout;
+    pg_layout.initDie(0, 0, 1000, 1000);
+    auto* m1 = pg_layout.get_layers()->set_layer("MET1", "ROUTING");
+    assert(m1 != nullptr);
+
+    // 1) Verilog constant supply nets (__ecc_verilog_constant_0/_1) + explicit PG netlist.
+    idb::IdbDesign v_design(&pg_layout);
+    v_design.set_design_name("pg_filter_top");
+    auto* io_out_const = v_design.createOrFindIoPin("OUT_CONST");
+    io_out_const->set_term()->set_name("OUT_CONST");
+    io_out_const->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+    io_out_const->get_term()->set_type(idb::IdbConnectType::kSignal);
+    auto* io_vdd_untyped = v_design.createOrFindIoPin("VDD_EXT");
+    io_vdd_untyped->set_term()->set_name("VDD_EXT");
+    io_vdd_untyped->get_term()->set_direction(idb::IdbConnectDirection::kInOut);
+    io_vdd_untyped->get_term()->set_type(idb::IdbConnectType::kSignal);
+
+    auto* u0 = v_design.get_instance_list()->add_instance("u0");
+    auto* u0_a = u0->addPin("A");
+    u0_a->set_term()->set_name("A");
+    u0_a->get_term()->set_type(idb::IdbConnectType::kSignal);
+    auto* u0_vdd = u0->addPin("VDD");
+    u0_vdd->set_term()->set_name("VDD");
+    u0_vdd->get_term()->set_type(idb::IdbConnectType::kPower);
+    auto* u0_vdd_bad = u0->addPin("VDD_BAD");
+    u0_vdd_bad->set_term()->set_name("VDD_BAD");
+    u0_vdd_bad->get_term()->set_type(idb::IdbConnectType::kPower);
+
+    auto* const0 = v_design.createOrFindNet("__ecc_verilog_constant_0", idb::IdbConnectType::kGround);
+    auto* const1 = v_design.createOrFindNet("__ecc_verilog_constant_1", idb::IdbConnectType::kPower);
+    assert(v_design.connectPinToNet(io_out_const, const0));
+    auto* vdd_wire_net = v_design.createOrFindNet("VDD_EXT", idb::IdbConnectType::kSignal);
+    assert(v_design.connectPinToNet(io_vdd_untyped, vdd_wire_net));
+    assert(v_design.connectPinToNet(u0_vdd, vdd_wire_net));
+    auto* mixed_bad_net = v_design.createOrFindNet("n_mixed_bad", idb::IdbConnectType::kSignal);
+    assert(v_design.connectPinToNet(u0_a, mixed_bad_net));
+    assert(v_design.connectPinToNet(u0_vdd_bad, mixed_bad_net));
+    (void) const1;
+
+    ilvs::NetlistData wrapped_v = LVSI.wrapNetlistData(&v_design);
+    assert(!LVSUTIL.exist(wrapped_v.get_net_map(), std::string("__ecc_verilog_constant_0")));
+    assert(!LVSUTIL.exist(wrapped_v.get_net_map(), std::string("__ecc_verilog_constant_1")));
+    assert(!LVSUTIL.exist(wrapped_v.get_net_map(), std::string("VDD_EXT")));
+    assert(LVSUTIL.exist(wrapped_v.get_net_map(), std::string("n_mixed_bad")));
+    assert(!LVSUTIL.exist(wrapped_v.get_terminal_connect_type_map(), std::string("PIN/OUT_CONST")));
+    assert(wrapped_v.get_terminal_connect_type_map().at("PIN/VDD_EXT") == ilvs::ConnectType::kPower);
+    assert(wrapped_v.get_terminal_connect_type_map().at("u0/VDD") == ilvs::ConnectType::kPower);
+
+    // 2) DEF regular NETS with + USE POWER / + USE GROUND.
+    idb::IdbDesign d_design(&pg_layout);
+    d_design.set_design_name("pg_filter_top");
+    auto* def_io_vdd = d_design.createOrFindIoPin("VDD_REG");
+    def_io_vdd->set_term()->set_name("VDD_REG");
+    auto* d_u0 = d_design.get_instance_list()->add_instance("u0");
+    auto* d_u0_vdd = d_u0->addPin("VDD");
+    d_u0_vdd->set_term()->set_name("VDD");
+    auto* shape = new idb::IdbLayerShape();
+    shape->set_layer(m1);
+    shape->add_rect(0, 0, 20, 20);
+    d_u0_vdd->get_port_box_list().push_back(shape);
+    auto* d_vdd_reg = d_design.createOrFindNet("VDD_REG", idb::IdbConnectType::kPower);
+    assert(d_design.connectPinToNet(def_io_vdd, d_vdd_reg));
+    assert(d_design.connectPinToNet(d_u0_vdd, d_vdd_reg));
+
+    ilvs::DefData wrapped_d = LVSI.wrapDefData(&d_design);
+    assert(!LVSUTIL.exist(wrapped_d.get_net_map(), std::string("VDD_REG")));
+    assert(wrapped_d.get_terminal_connect_type_map().at("PIN/VDD_REG") == ilvs::ConnectType::kPower);
+    assert(wrapped_d.get_terminal_connect_type_map().at("u0/VDD") == ilvs::ConnectType::kPower);
+    assert(wrapped_d.get_physical_graph().get_power_net_name_set().count("VDD_REG") == 1);
+    assert(wrapped_d.get_physical_graph().get_power_instance_pin_net_map().at("u0/VDD") == "VDD_REG");
+    const auto* vdd_reg_graph = wrapped_d.get_physical_graph().getNetRoutingGraph("VDD_REG");
+    assert(vdd_reg_graph != nullptr);
+    assert(vdd_reg_graph->get_driver_terminal_name().empty());
+  }
+
   ilvs::LVSInterface::destroyInst();
   return 0;
 }

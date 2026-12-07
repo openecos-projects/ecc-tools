@@ -37,6 +37,7 @@
 #include "RoutingChecker.hpp"
 #include "RoutingShape.hpp"
 #include "Utility.hpp"
+#include "VerilogConstantNet.hh"
 #include "idm.h"
 
 namespace ilvs {
@@ -216,6 +217,7 @@ DefData LVSInterface::wrapDefData(idb::IdbDesign* design)
 {
   DefData def_data;
   wrapDesignData(design, def_data);
+  wrapPowerGroundTerminal(design, def_data);
   wrapDie(design, def_data);
   wrapDefRoutingData(design, def_data);
   return def_data;
@@ -316,6 +318,9 @@ void LVSInterface::wrapNetList(idb::IdbDesign* design, DesignData& design_data)
       if (idb_net == nullptr) {
         continue;
       }
+      if (getRegularNetConnectType(design, idb_net) != ConnectType::kNone) {
+        continue;
+      }
       std::string net_name = idb_net->get_net_name();
       Net net;
       wrapNetPinList(idb_net->get_io_pins(), net);
@@ -340,22 +345,139 @@ void LVSInterface::wrapNetPinList(idb::IdbPins* pin_list, Net& net)
   }
 }
 
+ConnectType LVSInterface::getRegularNetConnectType(idb::IdbDesign* design, idb::IdbNet* idb_net)
+{
+  if (idb_net == nullptr) {
+    return ConnectType::kNone;
+  }
+  if (idb_net->is_power()) {
+    return ConnectType::kPower;
+  }
+  if (idb_net->is_ground()) {
+    return ConnectType::kGround;
+  }
+  if (design != nullptr && design->get_special_net_list() != nullptr) {
+    if (idb::IdbSpecialNet* special_net = design->get_special_net_list()->find_net(idb_net->get_net_name()); special_net != nullptr) {
+      if (special_net->is_vdd()) {
+        return ConnectType::kPower;
+      }
+      if (special_net->is_vss()) {
+        return ConnectType::kGround;
+      }
+    }
+  }
+  if (idb_net->get_connect_type() != idb::IdbConnectType::kSignal && idb_net->get_connect_type() != idb::IdbConnectType::kNone) {
+    return ConnectType::kNone;
+  }
+
+  bool has_power_term = false;
+  bool has_ground_term = false;
+  bool has_instance_pg_term = false;
+  bool has_non_pg_term = false;
+  if (idb::IdbPins* instance_pins = idb_net->get_instance_pin_list(); instance_pins != nullptr) {
+    for (idb::IdbPin* pin : instance_pins->get_pin_list()) {
+      idb::IdbTerm* term = pin == nullptr ? nullptr : pin->get_term();
+      if (term == nullptr) {
+        has_non_pg_term = true;
+      } else if (term->is_power()) {
+        has_power_term = true;
+        has_instance_pg_term = true;
+      } else if (term->is_ground()) {
+        has_ground_term = true;
+        has_instance_pg_term = true;
+      } else {
+        has_non_pg_term = true;
+      }
+    }
+  }
+  const bool has_special_nets
+      = design != nullptr && design->get_special_net_list() != nullptr && !design->get_special_net_list()->get_net_list().empty();
+  bool has_untyped_io_term = false;
+  if (idb::IdbPins* io_pins = idb_net->get_io_pins(); io_pins != nullptr) {
+    for (idb::IdbPin* pin : io_pins->get_pin_list()) {
+      idb::IdbTerm* term = pin == nullptr ? nullptr : pin->get_term();
+      if (term == nullptr) {
+        has_non_pg_term = true;
+      } else if (term->is_power()) {
+        has_power_term = true;
+      } else if (term->is_ground()) {
+        has_ground_term = true;
+      } else if (!has_special_nets
+                 && (term->get_type() == idb::IdbConnectType::kSignal || term->get_type() == idb::IdbConnectType::kNone)) {
+        has_untyped_io_term = true;
+      } else {
+        has_non_pg_term = true;
+      }
+    }
+  }
+  if (has_untyped_io_term && !has_instance_pg_term) {
+    has_non_pg_term = true;
+  }
+  if (!has_non_pg_term && has_power_term != has_ground_term) {
+    return has_power_term ? ConnectType::kPower : ConnectType::kGround;
+  }
+  return ConnectType::kNone;
+}
+
+bool LVSInterface::isVerilogConstantSupplyNet(idb::IdbNet* idb_net)
+{
+  if (idb_net == nullptr) {
+    return false;
+  }
+  const std::string net_name = idb_net->get_net_name();
+  return (net_name == idb::verilogZeroNet && idb_net->is_ground()) || (net_name == idb::verilogOneNet && idb_net->is_power());
+}
+
 void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& design_data)
 {
-  if (design == nullptr || design->get_special_net_list() == nullptr) {
+  if (design == nullptr) {
     return;
   }
 
   size_t power_ground_net_num = 0;
-  for (idb::IdbSpecialNet* special_net : design->get_special_net_list()->get_net_list()) {
-    if (special_net != nullptr && (special_net->is_vdd() || special_net->is_vss())) {
-      power_ground_net_num++;
+  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
+    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
+      if (idb_net != nullptr && !isVerilogConstantSupplyNet(idb_net) && getRegularNetConnectType(design, idb_net) != ConnectType::kNone) {
+        power_ground_net_num++;
+      }
+    }
+  }
+  if (idb::IdbSpecialNetList* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
+    for (idb::IdbSpecialNet* special_net : special_net_list->get_net_list()) {
+      if (special_net != nullptr && (special_net->is_vdd() || special_net->is_vss())) {
+        power_ground_net_num++;
+      }
     }
   }
   if (power_ground_net_num > 0 && design->get_instance_list() != nullptr) {
     constexpr size_t kTypicalPowerGroundNetNum = 2;
     size_t reserve_net_num = std::min(power_ground_net_num, kTypicalPowerGroundNetNum);
     design_data.get_terminal_connect_type_map().reserve(design->get_instance_list()->get_instance_list().size() * reserve_net_num);
+  }
+  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
+    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
+      if (idb_net == nullptr || isVerilogConstantSupplyNet(idb_net)) {
+        continue;
+      }
+      ConnectType connect_type = getRegularNetConnectType(design, idb_net);
+      if (connect_type != ConnectType::kPower && connect_type != ConnectType::kGround) {
+        continue;
+      }
+      std::unordered_set<idb::IdbPin*> regular_pin_set;
+      if (idb::IdbPins* io_pin_list = idb_net->get_io_pins(); io_pin_list != nullptr) {
+        for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
+          wrapPowerGroundPin(pin, design_data, connect_type, regular_pin_set);
+        }
+      }
+      if (idb::IdbPins* instance_pin_list = idb_net->get_instance_pin_list(); instance_pin_list != nullptr) {
+        for (idb::IdbPin* pin : instance_pin_list->get_pin_list()) {
+          wrapPowerGroundPin(pin, design_data, connect_type, regular_pin_set);
+        }
+      }
+    }
+  }
+  if (design->get_special_net_list() == nullptr) {
+    return;
   }
   for (idb::IdbSpecialNet* special_net : design->get_special_net_list()->get_net_list()) {
     if (special_net == nullptr || (!special_net->is_vdd() && !special_net->is_vss())) {
@@ -411,7 +533,7 @@ void LVSInterface::wrapDefRoutingData(idb::IdbDesign* design, DefData& def_data)
   if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
     net_name_list.reserve(net_list->get_net_list().size());
     for (idb::IdbNet* net : net_list->get_net_list()) {
-      if (net != nullptr) {
+      if (net != nullptr && !(isVerilogConstantSupplyNet(net) && net->get_pin_number() == 0 && net->get_segment_num() == 0)) {
         net_name_list.push_back(net->get_net_name());
       }
     }
@@ -458,7 +580,17 @@ void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data
       if (routing_graph == nullptr) {
         continue;
       }
-      if (idb_net->get_pin_number() > 0) {
+      ConnectType net_connect_type = getRegularNetConnectType(design, idb_net);
+      const bool is_constant_supply = isVerilogConstantSupplyNet(idb_net);
+      const bool is_power_net = !is_constant_supply && net_connect_type == ConnectType::kPower;
+      const bool is_ground_net = !is_constant_supply && net_connect_type == ConnectType::kGround;
+      const bool is_pg_net = net_connect_type != ConnectType::kNone;
+      if (is_power_net) {
+        physical_graph.get_power_net_name_set().insert(net_name);
+      } else if (is_ground_net) {
+        physical_graph.get_ground_net_name_set().insert(net_name);
+      }
+      if (!is_pg_net && idb_net->get_pin_number() > 0) {
         if (idb::IdbPin* driving_pin = idb_net->get_driving_pin(); driving_pin != nullptr) {
           routing_graph->set_driver_terminal_name(getTerminalName(driving_pin));
         }
@@ -476,7 +608,10 @@ void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data
       }
       std::sort(pin_list.begin(), pin_list.end(), [](const auto& first, const auto& second) { return first.first < second.first; });
       for (auto& [terminal_name, pin] : pin_list) {
-        wrapRoutingDataPin(net_name, net_id, terminal_name, pin, false, false, def_data);
+        wrapRoutingDataPin(net_name, net_id, terminal_name, pin, is_power_net, is_ground_net, def_data);
+      }
+      if (is_pg_net) {
+        continue;
       }
       auto& terminal_shape_idx_map = routing_graph->get_terminal_shape_idx_map();
       std::vector<int32_t> pad_shape_idx_list;
