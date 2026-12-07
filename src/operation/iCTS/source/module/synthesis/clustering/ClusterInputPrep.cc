@@ -99,14 +99,16 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
   const auto& layers = config.get_routing_layers();
   const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
   const bool has_existing_branch = std::ranges::any_of(loads, [](const ClockLoad& load) -> bool { return load.kind == LoadKind::kExistingClockBranch; });
-  // An unbuffered top-level clock input port has no Liberty driver model; close
-  // fresh trees through a single root entry stage so block/macro clock ports
-  // present a bounded single-buffer input load to parent-level integration.
-  const std::optional<unsigned> root_max_fanout = source->is_io() && source->get_inst() == nullptr && !has_existing_branch ? std::optional{1U} : std::nullopt;
+  const bool explicit_port_cap = source_limits.cap_forced || limits.hasExplicitPortLimit(SdcElectricalRule::kCapacitance, Design::getPinFullName(source));
+  const bool default_port_cap_budget = source->is_io() && source->get_inst() == nullptr && !has_existing_branch && !explicit_port_cap;
   ClusterSynthInput input{
       .root_net = &root_net,
       .loads = {loads.begin(), loads.end()},
-      .source = {.point = source->get_location(), .cap_limit_pf = source_cap, .slew_ns = source_slew_ns, .electrical = std::move(source_limits)},
+      .source = {.point = source->get_location(),
+                 .cap_limit_pf = source_cap,
+                 .slew_ns = source_slew_ns,
+                 .electrical = std::move(source_limits),
+                 .default_port_cap_budget = default_port_cap_budget},
       .masters = {},
       .route_rc = wrapper.queryConfiguredClockRouteSegmentRcAffine(config, technology ? &*technology : nullptr),
       .occupancy = technology ? wrapper.queryClockWireOccupancy(*technology) : nullptr,
@@ -114,7 +116,6 @@ auto ClusterSynthesizer::prepare(Wrapper& wrapper, const Config& config, Net& ro
       .pin_access_obstructions = technology ? wrapper.queryClockPinAccessObstructions(*technology, width) : ClockRouteObstructions{},
       .placement = std::move(*placement),
       .max_fanout = config.get_max_fanout(),
-      .root_max_fanout = root_max_fanout,
       .root_ignore_fanout = root_net.get_ignore_loads().size(),
       .max_cap_pf = cap,
       .max_slew_ns = slew,

@@ -59,7 +59,7 @@ auto midpoint(const Point<int>& a, const Point<int>& b) -> Point<int>
 auto marginObjective(const ClockTreeModel& tree, NodeId id) -> std::optional<Objective>
 {
   const auto& stage = tree.nodes()[id];
-  if (std::max(stage.cap_pf, stage.timing_cap_pf) > stage.cap_limit_pf || tree.utilization(id, false) > 1.0) {
+  if (std::max({stage.cap_pf, stage.timing_cap_pf, stage.full_track_trunk_load_pf}) > stage.cap_limit_pf || tree.utilization(id, false) > 1.0) {
     return Objective::kMargin;
   }
   return tree.lateOutputSlew(id) > tree.environment().robust_slew_limit_ns ? std::optional{Objective::kSlewMargin} : std::nullopt;
@@ -241,64 +241,115 @@ auto mergeSiblingRepeaters(ClockTreeModel& tree, NodeId parent) -> void
   }
 }
 
-auto recoverCouplingSensitivity(ClockTreeModel& tree) -> double
+struct TrunkRejection
 {
-  const auto masters = tree.environment().masters;
-  const auto* routing = tree.environment().routing;
+  NodeId net = kNoNode;
+  std::size_t revision = 0;
+};
+
+struct StagePrices
+{
+  NodeId id;
+  Signal signal;
+  double cap_pf = 0.0;
+  double timing_pf = 0.0;
+  double reserve_pf = 0.0;
+  std::vector<std::pair<const FastStaLibertyCell*, std::optional<CouplingResponse>>> masters;
+  std::vector<TrunkRejection> rejected;
+};
+
+}  // namespace
+
+auto ClockTreeModel::recoverCouplingSensitivity() -> double
+{
+  const auto masters = environment().masters;
+  const auto* routing = environment().routing;
   const bool spatial = routing != nullptr && routing->hasSpatialCoupling();
+  SizingCache cache;
+  std::vector<StagePrices> stages;
+  for (const auto id : stageIds()) {
+    const auto& stage = _nodes[id];
+    if (stage.generated && stage.resize && !stage.balancing && stage.cell != nullptr && stage.placement) {
+      stages.push_back({.id = id, .signal = {}, .masters = {}, .rejected = std::vector<TrunkRejection>(masters.size())});
+    }
+  }
+  std::vector<std::size_t> revisions(_nodes.size());
   double reduced_ns = 0.0;
   for (;;) {
-    const double latest = tree.window().latest();
-    std::vector<std::tuple<bool, double, double, NodeId, std::size_t, double>> candidates;
-    for (const auto id : tree.stageIds()) {
-      const auto& stage = tree.nodes()[id];
-      if (!stage.generated || !stage.resize || stage.balancing || stage.cell == nullptr || !stage.placement || stage.timing_cap_pf <= stage.cap_pf
-          || !tree.wireDominates(id, stage.cap_pf)) {
+    const double latest = window().latest();
+    std::vector<std::tuple<bool, double, double, std::size_t, std::size_t, double>> candidates;
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+      auto& prices = stages[i];
+      const auto id = prices.id;
+      const auto& stage = _nodes[id];
+      if ((spatial ? stage.route_load_reserve_pf <= 0.0 : stage.timing_cap_pf <= stage.cap_pf)
+          || !wireDominates(id, stage.cap_pf + stage.route_load_reserve_pf)) {
         continue;
       }
-      const auto before = tree.couplingResponse(id, *stage.cell);
+      if (prices.signal != stage.signal || prices.cap_pf != stage.cap_pf || prices.timing_pf != stage.timing_cap_pf
+          || prices.reserve_pf != stage.route_load_reserve_pf) {
+        prices.signal = stage.signal;
+        prices.cap_pf = stage.cap_pf;
+        prices.timing_pf = stage.timing_cap_pf;
+        prices.reserve_pf = stage.route_load_reserve_pf;
+        prices.masters.clear();
+      }
+      const auto response = [&](const FastStaLibertyCell& cell) -> std::optional<CouplingResponse> {
+        for (const auto& [master, value] : prices.masters) {
+          if (master == &cell) {
+            return value;
+          }
+        }
+        return prices.masters.emplace_back(&cell, routeLoadResponse(id, cell)).second;
+      };
+      const auto before = response(*stage.cell);
       if (!before) {
         continue;
       }
-      const double slack = latest - tree.window(id).latest();
-      const double excess_risk = spatial ? 0.0 : std::max(0.0, before->delay_penalty_ns - slack);
-      if (excess_risk == 0.0 && slack >= tree.environment().target_ns) {
+      const double slack = latest - window(id).latest();
+      const double excess_risk = std::max(0.0, before->delay_penalty_ns - slack);
+      if (excess_risk == 0.0 && slack >= environment().target_ns) {
         continue;
       }
       for (std::size_t index = 0U; index < masters.size(); ++index) {
         const auto& master = masters[index];
         const double added_area = master.liberty.area_um2 - stage.cell->area_um2;
-        if (added_area <= 0.0 || !tree.canResize(id, master)) {
+        const auto& blocked = prices.rejected[index];
+        if ((blocked.net != kNoNode && revisions[blocked.net] == blocked.revision) || added_area <= 0.0 || !canResize(id, master)) {
           continue;
         }
-        const auto after = tree.couplingResponse(id, master.liberty);
+        const auto after = response(master.liberty);
         if (after && before->output_slew_ns - after->output_slew_ns > kTimingEpsilonNs) {
           const double reduction = before->delay_penalty_ns - after->delay_penalty_ns;
           if (reduction > kTimingEpsilonNs) {
-            // Fund near-frontier threats first, then maximize the penalty removed per unit area.
-            candidates.emplace_back(excess_risk == 0.0, -reduction / added_area, -excess_risk, id, index, before->delay_penalty_ns);
+            candidates.emplace_back(excess_risk == 0.0, -reduction / added_area, -excess_risk, i, index, before->delay_penalty_ns);
           }
         }
       }
     }
     std::ranges::sort(candidates);
     const auto accepted = std::ranges::find_if(candidates, [&](const auto& candidate) -> bool {
-      const auto& [has_headroom, efficiency, risk, id, index, before_ns] = candidate;
-      if (!tree.resize(id, masters[index], Objective::kLoadedSlewMargin)) {
+      const auto& [has_headroom, efficiency, risk, i, index, before_ns] = candidate;
+      auto& stage = stages[i];
+      cache.rejected_trunk = kNoNode;
+      if (!applyResize(stage.id, masters[index], Objective::kLoadedSlewMargin, nullptr, &cache)) {
+        if (cache.rejected_trunk != kNoNode) {
+          stage.rejected[index] = {cache.rejected_trunk, revisions[cache.rejected_trunk]};
+        }
         return false;
       }
-      reduced_ns += before_ns - tree.couplingResponse(id, masters[index].liberty).value().delay_penalty_ns;
+      // This pass only resizes in place. A changed driver or receiver can
+      // invalidate a physical capacitance rejection on exactly these nets.
+      ++revisions[stage.id];
+      ++revisions[_nodes[stage.id].parent];
+      reduced_ns += before_ns - routeLoadResponse(stage.id, masters[index].liberty).value().delay_penalty_ns;
       return true;
     });
     if (accepted == candidates.end()) {
       return reduced_ns;
     }
-    // Resizing can change neighboring loads, slack, and input slew.
-    // Rank the current masters again after every accepted edit.
   }
 }
-
-}  // namespace
 
 auto RepairClockDrv(ClockTreeModel& tree) -> void
 {
@@ -407,7 +458,7 @@ auto RecoverCouplingMargin(ClockTreeModel& tree) -> CouplingSizingResult
   FundLoadedSlewRecovery(tree);
   const double after_funding = tree.area();
   const auto funding_count = tree.edits() - edits_before;
-  const double reduction_ns = recoverCouplingSensitivity(tree);
+  const double reduction_ns = tree.recoverCouplingSensitivity();
   return {.funding_downsizes = funding_count,
           .freed_area_um2 = before_funding - after_funding,
           .sensitivity_upsizes = tree.edits() - edits_before - funding_count,

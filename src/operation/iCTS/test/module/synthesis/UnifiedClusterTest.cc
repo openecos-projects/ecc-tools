@@ -506,7 +506,57 @@ TEST(UnifiedCluster, PricesSpatialWireLoadsWithTheSameMetalFootprintAsFastSta)
     const double physical = 0.20 + 14 * 0.001 + 18 * 0.002 + vertical + coplanar;
     EXPECT_DOUBLE_EQ(route->physical_load_pf, physical);
     EXPECT_DOUBLE_EQ(route->timing_load_pf, physical + coplanar);
+    // The same geometry can acquire neighbors on both sides and on each adjacent layer.
+    const double full_track_load = 0.20 + 14 * 0.001 + 18 * 0.002 + 2 * 14 * 0.001 + 18 * 0.002;
+    EXPECT_DOUBLE_EQ(route->fullTrackLoadPf(), full_track_load);
     EXPECT_DOUBLE_EQ(route->elmore_ns.front(), 1e-3 * 5 * (0.20 + (physical + coplanar - 0.20) / 2));
+  }
+}
+
+TEST(UnifiedCluster, PricesHorizontalAndVerticalWireOnTheirOwnLayers)
+{
+  auto tech = std::make_shared<icts::ClockWireTechnology>();
+  tech->dbu_per_um = 10;
+  tech->horizontal_layer = 0;
+  tech->vertical_layer = 1;
+  tech->layers.resize(2);
+  for (std::size_t i = 0; i < tech->layers.size(); ++i) {
+    auto& layer = tech->layers[i];
+    layer.horizontal = i == 0;
+    layer.preferred_pitch_dbu = 5;
+    layer.width_dbu = i == 0 ? 2 : 4;
+    layer.sheet_resistance_ohm = i == 0 ? 1.0 : 4.0;
+    layer.area_capacitance_pf_per_um2 = i == 0 ? 0.01 : 0.02;
+    layer.edge_capacitance_pf_per_um = i == 0 ? 0.002 : 0.005;
+  }
+  const std::array signals{icts::ClockWireRect{0, 0, 120, 30}};
+  const auto map = icts::ClockWireOccupancyMap::build({0, 0, 160, 160}, signals, *tech);
+  if (!map) {
+    FAIL() << "Missing directional occupancy fixture";
+  }
+  const auto occupancy = std::make_shared<const icts::ClockWireOccupancyMap>(*map);
+  ClockRouteSegmentRc rc{.dbu_per_um = 10, .resistance_per_um_ohm = 5.0, .coupling_layer = icts::DescribeClockWireCoupling(*tech, 0), .metal_width_um = 0.2};
+  for (const auto width_override : {std::optional<double>{}, std::optional{0.6}}) {
+    rc.configured_width_um = width_override;
+    const RouteEstimator routing(rc, {}, {}, occupancy, tech);
+    for (std::size_t i = 0; i < tech->layers.size(); ++i) {
+      const auto& layer = tech->layers[i];
+      const Point<int> sink = layer.horizontal ? Point<int>{50, 10} : Point<int>{10, 50};
+      const std::array loads{ClockLoad{.access_geom = {.point = sink}, .pin_cap_pf = 0.01}};
+      const auto route = routing.measure({10, 10}, loads);
+      if (!route) {
+        FAIL() << "Missing axis-aligned route";
+      }
+      const auto width = width_override.value_or(static_cast<double>(layer.width_dbu) / tech->dbu_per_um);
+      const double area = width * (4.0 + width);
+      const double perimeter = 2.0 * (4.0 + 2.0 * width);
+      const auto rho = occupancy->querySegmentOccupancy({10, 10, sink.get_x(), sink.get_y()});
+      const auto ground = area * layer.area_capacitance_pf_per_um2 + perimeter * layer.edge_capacitance_pf_per_um;
+      const auto coupled = icts::MeasureClockWireCoupling(icts::DescribeClockWireCoupling(*tech, i), rho, area, perimeter);
+      const auto wire = ground + coupled.physicalPf() + coupled.coplanar_pf;
+      EXPECT_NEAR(route->timing_load_pf, 0.01 + wire, 1e-12);
+      EXPECT_NEAR(route->elmore_ns.front(), 1e-3 * 4.0 * layer.sheet_resistance_ohm / width * (0.01 + wire / 2.0), 1e-12);
+    }
   }
 }
 
@@ -4031,8 +4081,7 @@ TEST(UnifiedCluster, SingleRootEntryClosesMultipleLeafClusters)
 {
   ClusterFixture fixture({0, 40}, 4U);
   auto& input = fixture.input;
-  input.root_max_fanout = 1U;
-  input.root_ignore_fanout = 2U;
+  input.root_ignore_fanout = 3U;
   input.masters.push_back(makeMaster(true));
   for (const auto polarity : {Polarity::kNonInverted, Polarity::kInverted}) {
     const int base = polarity == Polarity::kNonInverted ? 20 : 120;
@@ -4314,6 +4363,288 @@ TEST(UnifiedCluster, AdvanceIsolatedLoadPreservesDefaultInCoreLegAcrossMacroRowC
   // must keep the default path rather than switching to alternate diagonals/bends.
   EXPECT_GE(advance->output.get_y(), 150);
   EXPECT_LE(advance->output.get_y(), 170);
+}
+
+TEST(UnifiedCluster, UnbufferedPrimaryPortBudgetBoundsPortCapAndAllowsLightMultiEntry)
+{
+  // 1. Verify library-calibrated unbufferedPortCapLimit across master mixes.
+  {
+    ClusterFixture fixture({0, 40}, 4U);
+    auto light = makeMaster(false, 0.05);
+    light.liberty.cell_master = "BUF_LIGHT";
+    auto heavy = makeMaster(false, 0.20);
+    heavy.liberty.cell_master = "BUF_HEAVY";
+    fixture.input.masters = {light, heavy};
+    const auto timing = StageTimingModel::calibrate(fixture.input.masters, fixture.input.route_rc, fixture.input.max_cap_pf, fixture.input.max_slew_ns);
+    if (!timing.has_value()) {
+      FAIL() << "Expected calibrated timing";
+    }
+    EXPECT_NEAR(timing->unbufferedPortCapLimit(0.20), 0.05, 1e-6);
+
+    auto tiny = makeMaster(false, 0.005);
+    tiny.liberty.cell_master = "BUF_TINY";
+    fixture.input.masters = {tiny, heavy};
+    const auto tiny_timing = StageTimingModel::calibrate(fixture.input.masters, fixture.input.route_rc, fixture.input.max_cap_pf, fixture.input.max_slew_ns);
+    if (!tiny_timing.has_value()) {
+      FAIL() << "Expected calibrated tiny_timing";
+    }
+    EXPECT_NEAR(tiny_timing->unbufferedPortCapLimit(0.20), 0.02, 1e-6);
+
+    fixture.input.masters = {heavy};
+    const auto single_timing = StageTimingModel::calibrate(fixture.input.masters, fixture.input.route_rc, fixture.input.max_cap_pf, fixture.input.max_slew_ns);
+    if (!single_timing.has_value()) {
+      FAIL() << "Expected calibrated single_timing";
+    }
+    EXPECT_NEAR(single_timing->unbufferedPortCapLimit(0.20), 0.20 / 3.0, 1e-6);
+  }
+
+  // 2. Two nearby light clusters directly close onto the unbuffered primary port within budget.
+  {
+    ClusterFixture light_fixture({0, 40}, 3U);
+    light_fixture.input.source.default_port_cap_budget = true;
+    light_fixture.input.route_rc.capacitance_per_um_pf = 0.002;
+    light_fixture.input.route_rc.timing_capacitance_per_um_pf = 0.002;
+    for (const int y : {40, 60}) {
+      for (const int x : {20, 22, 24}) {
+        light_fixture.addLoad({x, y});
+      }
+    }
+    const auto tree = ClusterSynthesizer::build(light_fixture.input);
+    ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+    EXPECT_EQ(tree.output.tree_output.root_input_pins.size(), 2U);
+  }
+
+  // 3. Distant or wide clusters cannot exceed the port cap budget; only bounded entry branches attach directly.
+  {
+    ClusterFixture wide_fixture({0, 40}, 3U);
+    wide_fixture.input.source.default_port_cap_budget = true;
+    wide_fixture.input.route_rc.capacitance_per_um_pf = 0.002;
+    wide_fixture.input.route_rc.timing_capacitance_per_um_pf = 0.002;
+    for (const int y : {40, 100, 160, 220}) {
+      for (const int x : {250, 255, 260}) {
+        wide_fixture.addLoad({x, y});
+      }
+    }
+    const auto timing
+        = StageTimingModel::calibrate(wide_fixture.input.masters, wide_fixture.input.route_rc, wide_fixture.input.max_cap_pf, wide_fixture.input.max_slew_ns);
+    if (!timing.has_value()) {
+      FAIL() << "Expected calibrated timing";
+    }
+    const double budget = timing->unbufferedPortCapLimit(wide_fixture.input.source.cap_limit_pf);
+    const auto tree = ClusterSynthesizer::build(wide_fixture.input);
+    ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+    const RouteEstimator routing(wide_fixture.input.route_rc, wide_fixture.input.obstructions);
+    std::vector<ClockLoad> root_loads;
+    for (const auto* root_pin : tree.output.tree_output.root_input_pins) {
+      ASSERT_NE(root_pin, nullptr);
+      root_loads.push_back(ClockLoad{.kind = LoadKind::kBuiltBuffer, .access_geom = {.point = root_pin->get_location()}, .pin_cap_pf = 0.01});
+    }
+    const auto root_route = routing.measure(wide_fixture.input.source.point, root_loads);
+    if (!root_route.has_value()) {
+      FAIL() << "Expected root_route";
+    }
+    EXPECT_LE(std::max(root_route->physical_load_pf, root_route->timing_load_pf), budget + 1e-6);
+  }
+
+  // 4. An IO-ring placement keepout pushing the closest single entry beyond port budget still closes via reachability floor.
+  {
+    ClusterFixture io_ring({0, 40}, 4U, 500, 10);
+    io_ring.input.source.default_port_cap_budget = true;
+    io_ring.input.route_rc.capacitance_per_um_pf = 0.002;
+    io_ring.input.route_rc.timing_capacitance_per_um_pf = 0.002;
+    io_ring.input.placement.blockages.push_back({.bounds = {0, 0, 350, 500}});
+    for (const int x : {380, 385, 390}) {
+      io_ring.addLoad({x, 40});
+    }
+    const auto tree = ClusterSynthesizer::build(io_ring.input);
+    ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+    EXPECT_EQ(tree.output.tree_output.root_input_pins.size(), 1U);
+  }
+}
+
+TEST(UnifiedCluster, SingleMacroLeafUsesPhysicalPinAccessWhenPinEdgeIsPinchedInRouter)
+{
+  const ClockRouteSegmentRc rc{
+      .dbu_per_um = 1000, .resistance_per_um_ohm = 0.914, .capacitance_per_um_pf = 0.00020067, .timing_capacitance_per_um_pf = 0.00020067};
+  constexpr icts::ClockWireRect macro1{179700, 179700, 422500, 423700};
+  constexpr icts::ClockWireRect macro2{471700, 179700, 648100, 357100};
+  constexpr icts::ClockWireRect pinched_vertical{179700, 179700, 648100, 357100};
+  const ClockRouteObstructions obstructions{.vertical_blocked = {macro1, pinched_vertical}, .horizontal_blocked = {macro1, macro2}};
+  const ClockRouteObstructions pin_access{.vertical_blocked = {macro1, macro2}, .horizontal_blocked = {macro1, macro2}};
+  const RouteEstimator routing(rc, obstructions, pin_access);
+
+  // 1. Dedicated single-macro leaf whose physical pin edge (x=471700) is buried by the
+  // halo-pinched slab in obstructions routes directly via physical macro OBS (~132 um).
+  const ClockLoad macro_pin{
+      .kind = LoadKind::kSinkMacro,
+      .access_geom = {.point = {472275, 259300}},
+      .pin_cap_pf = 0.0339,
+      .slew_limit_ns = 0.5,
+  };
+  const auto macro_leaf = routing.measure({472340, 390270}, std::span(&macro_pin, 1U));
+  ASSERT_TRUE(macro_leaf.has_value());
+  EXPECT_NEAR(macro_leaf->wirelength_um, 132.185, 1.0);
+
+  // 2. Non-macro trunk crossing the pinched channel still detours around the pinched slab.
+  const ClockLoad trunk_load{
+      .kind = LoadKind::kBuiltBuffer,
+      .access_geom = {.point = {450000, 100000}},
+      .pin_cap_pf = 0.01,
+      .slew_limit_ns = 0.5,
+  };
+  const auto trunk_route = routing.measure({450000, 390000}, std::span(&trunk_load, 1U));
+  ASSERT_TRUE(trunk_route.has_value());
+  EXPECT_GT(trunk_route->wirelength_um, 400.0);
+
+  // 3. Dedicated single-macro leaf on an unpinched face preserves existing max(route, access) behavior.
+  const ClockLoad unpinched_pin{
+      .kind = LoadKind::kSinkMacro,
+      .access_geom = {.point = {180275, 292700}},
+      .pin_cap_pf = 0.0218,
+      .slew_limit_ns = 0.5,
+  };
+  const auto unpinched_leaf = routing.measure({180275, 454200}, std::span(&unpinched_pin, 1U));
+  ASSERT_TRUE(unpinched_leaf.has_value());
+  EXPECT_NEAR(unpinched_leaf->wirelength_um, 162.65, 1.0);
+}
+
+TEST(UnifiedCluster, RobustTrunkPlacementRejectsBuiltBufferWhenWireSlewExceedsRobustLimit)
+{
+  ClusterFixture fixture({10, 40}, 4U, 500, 10);
+  auto& input = fixture.input;
+  input.route_rc.resistance_per_um_ohm = 200.0;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  ASSERT_DOUBLE_EQ(timing->robustSlewLimit(), 0.12);
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+
+  const ClockLoad far_trunk{
+      .kind = LoadKind::kBuiltBuffer,
+      .access_geom = {.point = {310, 40}},
+      .pin_cap_pf = 0.01,
+      .slew_limit_ns = 0.5,
+      .polarity = Polarity::kNonInverted,
+      .sink_weight = 1U,
+      .receiver_cell = &timing->masters().front().driver.liberty,
+  };
+  const auto far_route = routing.measure({10, 40}, std::span(&far_trunk, 1U));
+  ASSERT_TRUE(far_route.has_value());
+  EXPECT_LE(far_route->timing_load_pf, timing->masters().front().safe_cap_pf);
+  EXPECT_LE(far_route->wirelength_um, timing->masters().front().safe_wirelength_um);
+  const double wire_slew_limit = icts::RobustTrunkWireSlewLimit(timing->robustSlewLimit());
+  const auto wire_slew = [](const icts::DriverTiming& driver, const icts::ChildTiming& child) -> double {
+    double max_wire_slew = 0.0;
+    for (std::size_t edge = 0U; edge < child.worst_slew_ns.size(); ++edge) {
+      max_wire_slew = std::max(max_wire_slew, child.worst_slew_ns[edge] - std::max(driver.slew_ns[edge], driver.worst_slew_ns[edge]));
+    }
+    return max_wire_slew;
+  };
+  const auto far_driver = StageTimingModel::evaluateDriver(timing->masters().front().driver.liberty, timing->referenceSlew(), far_route->timing_load_pf,
+                                                           icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(far_driver.has_value());
+  EXPECT_LE(std::ranges::max(far_driver->worst_slew_ns), timing->robustSlewLimit());
+  const auto far_child = StageTimingModel::evaluateChild(*far_driver, far_route->elmore_ns.front(), far_trunk.receiver_cell);
+  EXPECT_GT(wire_slew(*far_driver, far_child), wire_slew_limit);
+  EXPECT_LE(std::ranges::max(far_child.worst_slew_ns), far_trunk.slew_limit_ns);
+
+  EXPECT_FALSE(placement.selectRobustAt(std::span(&far_trunk, 1U), Polarity::kNonInverted, {10, 40}));
+
+  auto mid_trunk = far_trunk;
+  mid_trunk.access_geom.point = {140, 40};
+  const auto mid_route = routing.measure({10, 40}, std::span(&mid_trunk, 1U));
+  ASSERT_TRUE(mid_route.has_value());
+  const auto mid_driver = StageTimingModel::evaluateDriver(timing->masters().front().driver.liberty, timing->referenceSlew(), mid_route->timing_load_pf,
+                                                           icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(mid_driver.has_value());
+  const auto mid_child = StageTimingModel::evaluateChild(*mid_driver, mid_route->elmore_ns.front(), mid_trunk.receiver_cell);
+  EXPECT_GT(std::ranges::max(mid_child.worst_slew_ns), timing->robustSlewLimit());
+  EXPECT_LE(wire_slew(*mid_driver, mid_child), wire_slew_limit);
+  EXPECT_TRUE(placement.selectRobustAt(std::span(&mid_trunk, 1U), Polarity::kNonInverted, {10, 40}).has_value());
+
+  auto far_leaf = far_trunk;
+  far_leaf.kind = LoadKind::kSinkFF;
+  far_leaf.receiver_cell = nullptr;
+  EXPECT_TRUE(placement.selectRobustAt(std::span(&far_leaf, 1U), Polarity::kNonInverted, {10, 40}).has_value());
+
+  auto near_trunk = far_trunk;
+  near_trunk.access_geom.point = {110, 40};
+  const auto near_choice = placement.selectRobustAt(std::span(&near_trunk, 1U), Polarity::kNonInverted, {10, 40});
+  ASSERT_TRUE(near_choice.has_value());
+  const auto near_driver = StageTimingModel::evaluateDriver(near_choice->master->driver.liberty, timing->referenceSlew(), near_choice->route.timing_load_pf,
+                                                            icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(near_driver.has_value());
+  const auto near_child = StageTimingModel::evaluateChild(*near_driver, near_choice->route.elmore_ns.front(), near_trunk.receiver_cell);
+  EXPECT_LE(wire_slew(*near_driver, near_child), wire_slew_limit);
+}
+
+TEST(UnifiedCluster, AdvanceIsolatedLoadBridgesUnplaceableSpanBeyondRobustTrunkReach)
+{
+  using icts::clustering::AdvanceIsolatedLoad;
+  using icts::clustering::SingleLoadFallback;
+
+  ClusterFixture fixture({10, 40}, 4U, 500, 10);
+  auto& input = fixture.input;
+  input.route_rc.resistance_per_um_ohm = 200.0;
+  input.route_rc.capacitance_per_um_pf = 0.001;
+  input.route_rc.timing_capacitance_per_um_pf = 0.001;
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  ASSERT_DOUBLE_EQ(timing->robustSlewLimit(), 0.12);
+  const RouteEstimator routing(input.route_rc, input.obstructions);
+
+  const ClockLoad far_trunk{
+      .kind = LoadKind::kBuiltBuffer,
+      .access_geom = {.point = {310, 40}},
+      .pin_cap_pf = 0.01,
+      .slew_limit_ns = 0.5,
+      .polarity = Polarity::kNonInverted,
+      .sink_weight = 1U,
+      .receiver_cell = &timing->masters().front().driver.liberty,
+  };
+
+  {
+    const DriverPlacement open_placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+    const auto open_advance = AdvanceIsolatedLoad(input, routing, open_placement, *timing, far_trunk, input.source.point);
+    ASSERT_TRUE(open_advance.has_value());
+    const auto open_driver = StageTimingModel::evaluateDriver(open_advance->master->driver.liberty, timing->referenceSlew(), open_advance->route.timing_load_pf,
+                                                              icts::FastStaAnalysisKind::kLate);
+    ASSERT_TRUE(open_driver.has_value());
+    const auto open_child = StageTimingModel::evaluateChild(*open_driver, open_advance->route.elmore_ns.front(), far_trunk.receiver_cell);
+    EXPECT_LE(std::ranges::max(open_child.worst_slew_ns), timing->robustSlewLimit());
+  }
+
+  input.placement.blockages.push_back({.bounds = {20, 0, 310, 500}});
+  const DriverPlacement blocked_placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  EXPECT_FALSE(blocked_placement.selectRepeaterAt(far_trunk, input.source.point, std::numeric_limits<double>::infinity(), SingleLoadFallback::kDisallow));
+
+  const auto fallback_choice
+      = blocked_placement.selectRepeaterAt(far_trunk, input.source.point, std::numeric_limits<double>::infinity(), SingleLoadFallback::kAllowTrunkWireSlew);
+  ASSERT_TRUE(fallback_choice.has_value());
+  EXPECT_LE(fallback_choice->route.timing_load_pf, fallback_choice->master->safe_cap_pf);
+  const auto fallback_driver = StageTimingModel::evaluateDriver(fallback_choice->master->driver.liberty, timing->referenceSlew(),
+                                                                fallback_choice->route.timing_load_pf, icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(fallback_driver.has_value());
+  EXPECT_LE(std::ranges::max(fallback_driver->worst_slew_ns), timing->robustSlewLimit());
+
+  const auto bridged = AdvanceIsolatedLoad(input, routing, blocked_placement, *timing, far_trunk, input.source.point);
+  ASSERT_TRUE(bridged.has_value());
+  EXPECT_LE(bridged->output.get_x(), 20);
+  const auto bridged_driver = StageTimingModel::evaluateDriver(bridged->master->driver.liberty, timing->referenceSlew(), bridged->route.timing_load_pf,
+                                                               icts::FastStaAnalysisKind::kLate);
+  ASSERT_TRUE(bridged_driver.has_value());
+  EXPECT_LE(std::ranges::max(bridged_driver->worst_slew_ns), timing->robustSlewLimit());
+  const double wire_slew_limit = icts::RobustTrunkWireSlewLimit(timing->robustSlewLimit());
+  const auto bridged_child = StageTimingModel::evaluateChild(*bridged_driver, bridged->route.elmore_ns.front(), far_trunk.receiver_cell);
+  double bridged_wire_slew = 0.0;
+  for (std::size_t edge = 0U; edge < bridged_child.worst_slew_ns.size(); ++edge) {
+    bridged_wire_slew
+        = std::max(bridged_wire_slew, bridged_child.worst_slew_ns[edge] - std::max(bridged_driver->slew_ns[edge], bridged_driver->worst_slew_ns[edge]));
+  }
+  EXPECT_GT(bridged_wire_slew, wire_slew_limit);
+  EXPECT_LE(std::ranges::max(bridged_child.worst_slew_ns), far_trunk.slew_limit_ns);
 }
 
 }  // namespace

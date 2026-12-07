@@ -1,4 +1,3 @@
-#include "ReplayRouting.hpp"
 // ***************************************************************************************
 // Copyright (c) 2023-2025 Peng Cheng Laboratory
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
@@ -20,19 +19,24 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <queue>
 #include <set>
+#include <span>
 #include <utility>
 
+#include "DataManager.hpp"
+#include "Database.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
+#include "ReplayCapture.h"
+#include "ReplayRouting.hpp"
 #include "RoutingLayer.hpp"
 #include "Utility.hpp"
 #include "ViaMaster.hpp"
-#include "Database.hpp"
-#include "DataManager.hpp"
+#include "refinement/TARefinement.hpp"
 
 namespace irt {
 
@@ -65,23 +69,29 @@ void TARouter::route()
 {
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
-
-  track_table_.clear();
+  const auto& axis = RTDM.getDatabase().get_gcell_axis();
+  int32_t bucket_width = 0;
+  for (const auto* grids : {&axis.get_x_grid_list(), &axis.get_y_grid_list()})
+    for (const auto& grid : *grids)
+      bucket_width = std::max(bucket_width, grid.get_step_length());
+  track_table_.clear(bucket_width, &RTDM.getDatabase());
+  only_pitch_ = RTDM.getOnlyPitch();
 
   initTANetList();
 
-  for (TANet& ta_net : ta_net_list_) {
-    assignTracks(ta_net);
-  }
+  assignTracksForNets();
 
   rerouteOverflowNets();
+  track_table_.releaseUsageForRefinement();
+  runTARefinement(*this);
 
-  for (TANet& ta_net : ta_net_list_) {
-    outputNet(ta_net);
+  RoutingSearchWorkers workers(std::max(1, RTDM.getConfig().thread_number));
+  outputNets(workers);
+  if (ecc::replay::enabled()) {
+    auto& database = RTDM.getDatabase();
+    captureReplayRouting("track_assignment_complete", database.get_net_detailed_result_map(), database.get_net_detailed_patch_map());
   }
-
-  captureReplayRouting("track_assignment_complete", RTDM.getDatabase().get_net_detailed_result_map(), RTDM.getDatabase().get_net_detailed_patch_map());
-  updateSummary();
+  updateSummary(workers);
   printSummary();
 
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -91,7 +101,7 @@ void TARouter::initTANetList()
 {
   Database& database = RTDM.getDatabase();
   std::vector<Net>& net_list = database.get_net_list();
-  std::map<int32_t, std::vector<Segment<LayerCoord>>>& global_result_map = database.get_net_global_result_map();
+  const std::map<int32_t, std::vector<Segment<LayerCoord>>>& global_result_map = database.get_net_global_result_map();
 
   constexpr char kSkipNet = 0;
   constexpr char kLocalNet = 1;
@@ -99,7 +109,7 @@ void TARouter::initTANetList()
   std::vector<char> net_status_list(net_list.size(), kSkipNet);
   std::vector<TANet> ta_net_list(net_list.size());
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 256)
   for (int32_t net_idx = 0; net_idx < static_cast<int32_t>(net_list.size()); net_idx++) {
     Net& net = net_list[net_idx];
     if (net.get_pin_list().size() < 2) {
@@ -109,7 +119,7 @@ void TARouter::initTANetList()
     if (global_iter == global_result_map.end() || global_iter->second.empty()) {
       continue;
     }
-    TANet ta_net = buildTANet(net);
+    TANet ta_net = buildTANet(net, global_iter->second);
     if (ta_net.edge_list.empty()) {
       continue;
     }
@@ -139,16 +149,17 @@ void TARouter::initTANetList()
       ta_net_list_.push_back(std::move(ta_net_list[net_idx]));
     }
   }
+  auto clock_end = std::stable_partition(ta_net_list_.begin(), ta_net_list_.end(),
+                                         [](const TANet& net) { return net.origin_net->get_connect_type() == ConnectType::kClock; });
+  RTLOG.info(Loc::current(), "TA clock-first net num: ", clock_end - ta_net_list_.begin());
   RTLOG.info(Loc::current(), "TA net num: ", ta_net_list_.size(), ", local net num: ", local_net_num, " (routed by DR)");
 }
 
-TARouter::TANet TARouter::buildTANet(Net& net)
+TARouter::TANet TARouter::buildTANet(Net& net, const std::vector<Segment<LayerCoord>>& global_result_list)
 {
   TANet ta_net;
   ta_net.origin_net = &net;
   ta_net.net_idx = net.get_net_idx();
-
-  std::vector<Segment<LayerCoord>>& global_result_list = RTDM.getDatabase().get_net_global_result_map().at(net.get_net_idx());
   if (global_result_list.empty()) {
     return ta_net;
   }
@@ -266,154 +277,399 @@ void TARouter::attachPins(TANet& ta_net, NodeMap& node_map)
     // Pin is a gcell terminal. TA stops just inside the gcell boundary; DR connects the AP.
     ta_net.node_list[node_idx].pin_ap_list.push_back(access_point.get_real_coord());
   }
+
+  ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
+  std::vector<bool> via_edge_visited(ta_net.edge_list.size(), false);
+  for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(ta_net.edge_list.size()); ++edge_idx) {
+    if (via_edge_visited[edge_idx] || !ta_net.edge_list[edge_idx].is_via) {
+      continue;
+    }
+    const auto stack_node_idx_list = collectViaStackNodes(ta_net, edge_idx, via_edge_visited);
+    if (std::ranges::none_of(stack_node_idx_list, [&](int32_t node_idx) { return !ta_net.node_list[node_idx].pin_ap_list.empty(); })) {
+      continue;
+    }
+    const PlanarRect gcell_rect = RTUTIL.getRealRectByGCell(ta_net.node_list[stack_node_idx_list.front()].grid_coord, gcell_axis);
+    const int32_t init_x = resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, true);
+    const int32_t init_y = resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, false);
+    for (int32_t node_idx : stack_node_idx_list) {
+      TANode& ta_node = ta_net.node_list[node_idx];
+      ta_node.real_coord = LayerCoord(init_x, init_y, ta_node.real_coord.get_layer_idx());
+    }
+  }
 }
 
-void TARouter::assignTracks(TANet& ta_net)
+std::vector<int32_t> TARouter::collectViaStackNodes(const TANet& ta_net, int32_t start_edge_idx, std::vector<bool>& via_edge_visited) const
 {
-  for (const std::vector<int32_t>& run_edge_idx_list : buildStraightRunList(ta_net)) {
-    assignWireTrack(ta_net, run_edge_idx_list);
+  std::vector<int32_t> stack_node_idx_list;
+  std::vector<bool> node_in_stack(ta_net.node_list.size(), false);
+  std::vector<int32_t> edge_stack;
+  edge_stack.push_back(start_edge_idx);
+  via_edge_visited[start_edge_idx] = true;
+  while (!edge_stack.empty()) {
+    int32_t edge_idx = edge_stack.back();
+    edge_stack.pop_back();
+    const TAEdge& via_edge = ta_net.edge_list[edge_idx];
+    for (int32_t node_idx : {via_edge.first_node_idx, via_edge.second_node_idx}) {
+      if (!node_in_stack[node_idx]) {
+        node_in_stack[node_idx] = true;
+        stack_node_idx_list.push_back(node_idx);
+      }
+      for (int32_t next_edge_idx : ta_net.node_list[node_idx].edge_idx_list) {
+        if (!ta_net.edge_list[next_edge_idx].is_via || via_edge_visited[next_edge_idx]) {
+          continue;
+        }
+        via_edge_visited[next_edge_idx] = true;
+        edge_stack.push_back(next_edge_idx);
+      }
+    }
   }
-  updateNodeAndViaCoords(ta_net);
-  commitNetUsage(ta_net);
+  return stack_node_idx_list;
 }
 
-void TARouter::assignWireTrack(TANet& ta_net, const std::vector<int32_t>& run_edge_idx_list)
+const RoutingLayer* TARouter::getViaStackTrackLayer(const TANet& ta_net, const std::vector<int32_t>& stack_node_idx_list, bool is_x) const
 {
-  if (run_edge_idx_list.empty()) {
-    return;
+  const auto& layers = RTDM.getDatabase().get_routing_layer_list();
+  const bool prefer_h = !is_x;
+  const auto rank = [&](int32_t idx) { return std::pair{layers[idx].isPreferH() != prefer_h, idx}; };
+  int32_t layer_idx = -1;
+  for (int32_t node_idx : stack_node_idx_list) {
+    const int32_t candidate = ta_net.node_list[node_idx].real_coord.get_layer_idx();
+    if (candidate < 0 || static_cast<size_t>(candidate) >= layers.size()) {
+      continue;
+    }
+    if (layer_idx < 0 || rank(candidate) < rank(layer_idx)) {
+      layer_idx = candidate;
+    }
+  }
+  return layer_idx < 0 ? nullptr : &layers[layer_idx];
+}
+
+int32_t TARouter::resolveViaStackFreeCoord(const TANet& ta_net, const std::vector<int32_t>& stack_node_idx_list,
+                                         const PlanarRect& gcell_rect, bool is_x) const
+{
+  int64_t sum = 0;
+  int32_t count = 0;
+  for (int32_t node_idx : stack_node_idx_list) {
+    for (const PlanarCoord& ap : ta_net.node_list[node_idx].pin_ap_list) {
+      sum += is_x ? ap.get_x() : ap.get_y();
+      ++count;
+    }
+  }
+  if (count == 0) {
+    return is_x ? gcell_rect.getMidPoint().get_x() : gcell_rect.getMidPoint().get_y();
   }
 
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-  TAEdge& first_edge = ta_net.edge_list[run_edge_idx_list.front()];
-  RoutingLayer& routing_layer = routing_layer_list[first_edge.layer_idx];
-
-  Direction first_direction = getEdgeDirection(ta_net, first_edge);
-  if (first_direction != Direction::kHorizontal && first_direction != Direction::kVertical) {
-    return;
+  const int32_t target = static_cast<int32_t>(sum / count);
+  const int32_t lo = is_x ? gcell_rect.get_ll_x() : gcell_rect.get_ll_y();
+  const int32_t hi = is_x ? gcell_rect.get_ur_x() : gcell_rect.get_ur_y();
+  if (const RoutingLayer* layer = getViaStackTrackLayer(ta_net, stack_node_idx_list, is_x)) {
+    const auto tracks = RTUTIL.getScaleList(lo, hi, is_x ? layer->getXTrackGridList() : layer->getYTrackGridList());
+    // Keep adjacent GCell endpoints off their shared boundary when possible.
+    const auto best = std::ranges::min_element(tracks, {}, [&](int32_t track) {
+      return std::tuple{track <= lo || track >= hi, std::abs(int64_t{track} - target), track};
+    });
+    if (best != tracks.end()) {
+      return *best;
+    }
   }
+  return (int64_t{hi} - lo >= 2) ? std::clamp(target, lo + 1, hi - 1) : static_cast<int32_t>((int64_t{lo} + hi) / 2);
+}
 
-  struct EdgeTrackContext
-  {
-    int32_t edge_idx = -1;
-    bool is_horizontal = false;
-    int32_t desired_coord = 0;
-    int32_t begin_scale = 0;
-    int32_t end_scale = 0;
-    std::vector<int32_t> candidate_track_list;
-    std::vector<std::tuple<int32_t, PlanarRect, PlanarRect>> fixed_rect_list;
+void TARouter::assignTracksForNets(const std::set<int32_t>* overflow_nets)
+{
+  if (ta_net_list_.empty() || (overflow_nets && overflow_nets->empty()))
+    return;
+  auto& database = RTDM.getDatabase();
+  std::vector<uint8_t> overflow_flags;
+  if (overflow_nets) {
+    overflow_flags.resize(database.get_net_list().size());
+    for (int32_t net_idx : *overflow_nets)
+      if (net_idx >= 0 && static_cast<size_t>(net_idx) < overflow_flags.size())
+        overflow_flags[net_idx] = 1;
+  }
+  const auto needs_assignment = [&](const TANet& net) {
+    if (!overflow_nets)
+      return true;
+    if (net.net_idx >= 0 && static_cast<size_t>(net.net_idx) < overflow_flags.size())
+      return overflow_flags[net.net_idx] != 0;
+    return overflow_nets->contains(net.net_idx);
   };
 
-  std::vector<EdgeTrackContext> context_list;
-  context_list.reserve(run_edge_idx_list.size());
+  std::vector<uint32_t> work;
+  work.reserve(overflow_nets ? overflow_nets->size() : ta_net_list_.size());
+  for (uint32_t pos = 0; pos < ta_net_list_.size(); ++pos)
+    if (needs_assignment(ta_net_list_[pos]))
+      work.push_back(pos);
+
+  const uint64_t sequence_base = track_table_.reserveUsageOrder(ta_net_list_.size());
+  const auto commit = [&](uint32_t pos, bool record_wave) {
+    auto& net = ta_net_list_[pos];
+    TATrackTable::UsageOrder order{sequence_base + pos};
+    if (overflow_nets)
+      track_table_.ripupNet(net.net_idx, record_wave);
+    commitNetUsage(net, &order, record_wave);
+    if (!overflow_nets)
+      net.straight_runs.reset();
+  };
+
+  const int threads = std::max(1, RTDM.getConfig().thread_number);
+  if (threads <= 1 || work.size() <= 1) {
+    for (uint32_t pos : work) {
+      assignTracks(ta_net_list_[pos]);
+      commit(pos, false);
+    }
+    return;
+  }
+
+  constexpr size_t kMaxBatch = 4096;
+  const size_t min_batch = std::clamp<size_t>(size_t(threads) * 4, 64, kMaxBatch);
+  size_t batch_size = std::clamp<size_t>(size_t(threads) * 16, 256, 2048);
+  std::vector<std::vector<LayerCoord>> saved_nodes(kMaxBatch);
+  std::vector<std::vector<int32_t>> saved_tracks(kMaxBatch);
+  std::vector<std::vector<TrackReadSpan>> read_spans(kMaxBatch);
+
+  for (size_t first = 0; first < work.size();) {
+    const size_t count = std::min(batch_size, work.size() - first);
+    const int chunk = static_cast<int>(std::clamp<size_t>(count / (size_t(threads) * 2), 1, 16));
+    const int wave_threads = std::min(threads, static_cast<int>((count + chunk - 1) / chunk));
+    // Workers share one usage snapshot and score each net with its own usage excluded.
+#pragma omp parallel for num_threads(wave_threads) schedule(dynamic, chunk)
+    for (size_t slot = 0; slot < count; ++slot) {
+      auto& net = ta_net_list_[work[first + slot]];
+      if (slot == 0) {
+        assignTracks(net);
+        continue;
+      }
+      auto& nodes = saved_nodes[slot];
+      nodes.resize(net.node_list.size());
+      for (size_t i = 0; i < nodes.size(); ++i)
+        nodes[i] = net.node_list[i].real_coord;
+      auto& tracks = saved_tracks[slot];
+      tracks.resize(net.edge_list.size());
+      for (size_t i = 0; i < tracks.size(); ++i)
+        tracks[i] = net.edge_list[i].track_coord;
+      auto& spans = read_spans[slot];
+      spans.clear();
+      assignTracks(net, &spans);
+    }
+
+    // Revalidate scoring queries against earlier commits and retire in net order.
+    track_table_.beginWave();
+    size_t conflicts = 0;
+    for (size_t slot = 0; slot < count; ++slot) {
+      const uint32_t pos = work[first + slot];
+      auto& net = ta_net_list_[pos];
+      const bool conflict = slot > 0 && std::ranges::any_of(read_spans[slot], [&](const TrackReadSpan& span) {
+        const auto& candidates = (*net.straight_runs)[span.run_idx].candidate_track_list;
+        return std::ranges::any_of(candidates, [&](int32_t track) {
+          return track_table_.hasWaveConflict({span.layer_idx, track}, span.begin_scale, span.end_scale);
+        });
+      });
+      if (conflict) {
+        ++conflicts;
+        for (size_t i = 0; i < net.node_list.size(); ++i)
+          net.node_list[i].real_coord = saved_nodes[slot][i];
+        for (size_t i = 0; i < net.edge_list.size(); ++i)
+          net.edge_list[i].track_coord = saved_tracks[slot][i];
+        assignTracks(net);
+      }
+      commit(pos, true);
+    }
+
+    first += count;
+    if (count == batch_size) {
+      if (conflicts * 16 > count)
+        batch_size = std::max(min_batch, batch_size / 2);
+      else if (conflicts * 64 < count)
+        batch_size = std::min(kMaxBatch, batch_size * 2);
+    }
+  }
+}
+
+void TARouter::prepareStraightRuns(TANet& ta_net) const
+{
+  // Straight runs remain valid across reroutes because topology, pins, guides, and fixed geometry stay fixed.
+  const auto run_edge_idx_lists = buildStraightRunList(ta_net);
+  auto& runs = ta_net.straight_runs.emplace();
+  runs.reserve(run_edge_idx_lists.size());
+  for (const auto& edge_idx_list : run_edge_idx_lists) {
+    runs.push_back(buildStraightRun(ta_net, edge_idx_list));
+  }
+}
+
+void TARouter::assignTracks(TANet& ta_net, std::vector<TrackReadSpan>* read_spans) const
+{
+  if (!ta_net.straight_runs) {
+    prepareStraightRuns(ta_net);
+  }
+  const auto& runs = *ta_net.straight_runs;
+  for (uint32_t run_idx = 0; run_idx < runs.size(); ++run_idx) {
+    assignWireTrack(ta_net, runs[run_idx], run_idx, read_spans);
+  }
+  updateNodeAndViaCoords(ta_net);
+}
+
+TARouter::StraightRun TARouter::buildStraightRun(const TANet& ta_net, const std::vector<int32_t>& run_edge_idx_list) const
+{
+  const auto& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
+  const TAEdge& first_edge = ta_net.edge_list[run_edge_idx_list.front()];
+  const RoutingLayer& routing_layer = routing_layer_list[first_edge.layer_idx];
+
+  StraightRun run;
+  run.edges.reserve(run_edge_idx_list.size());
+  std::vector<std::vector<int32_t>> edge_tracks;
+  edge_tracks.reserve(run_edge_idx_list.size());
   for (int32_t edge_idx : run_edge_idx_list) {
-    TAEdge& edge = ta_net.edge_list[edge_idx];
+    const TAEdge& edge = ta_net.edge_list[edge_idx];
     EdgeTrackContext context;
     context.edge_idx = edge_idx;
     context.is_horizontal = (getEdgeDirection(ta_net, edge) == Direction::kHorizontal);
     // A pin edge should aim at the AP track; a normal edge stays near the guide center.
-    context.desired_coord = context.is_horizontal ? edge.guide_rect.getMidPoint().get_y() : edge.guide_rect.getMidPoint().get_x();
-    int32_t pin_track_target = getPinTrackTarget(ta_net, edge, context.is_horizontal);
-    if (pin_track_target != -1) {
-      context.desired_coord = pin_track_target;
+    context.desired_coord = getDesiredTrack(ta_net, edge, context.is_horizontal);
+    auto tracks = context.is_horizontal
+                      ? RTUTIL.getScaleList(edge.guide_rect.get_ll_y(), edge.guide_rect.get_ur_y(), routing_layer.getYTrackGridList())
+                      : RTUTIL.getScaleList(edge.guide_rect.get_ll_x(), edge.guide_rect.get_ur_x(), routing_layer.getXTrackGridList());
+    if (tracks.empty()) {
+      tracks.push_back(context.desired_coord);
     }
-    if (context.is_horizontal) {
-      context.candidate_track_list
-          = RTUTIL.getScaleList(edge.guide_rect.get_ll_y(), edge.guide_rect.get_ur_y(), routing_layer.getYTrackGridList());
-    } else {
-      context.candidate_track_list
-          = RTUTIL.getScaleList(edge.guide_rect.get_ll_x(), edge.guide_rect.get_ur_x(), routing_layer.getXTrackGridList());
-    }
-    if (context.candidate_track_list.empty()) {
-      context.candidate_track_list.push_back(context.desired_coord);
-    }
-    auto [begin_scale, end_scale] = getEdgeScaleRange(ta_net, edge, context.is_horizontal, true);
-    context.begin_scale = begin_scale;
-    context.end_scale = end_scale;
+    edge_tracks.push_back(std::move(tracks));
 
-    EXTLayerRect query_rect;
-    query_rect.set_real_rect(edge.guide_rect);
-    query_rect.set_layer_idx(edge.layer_idx);
-    std::map<int32_t, std::set<EXTLayerRect*>> fixed_rect_map = RTDM.getNetFixedRectMap(true, query_rect);
-    for (auto& [net_idx, rect_set] : fixed_rect_map) {
-      for (EXTLayerRect* fixed_rect : rect_set) {
-        PlanarRect fixed_shape = fixed_rect->get_real_rect();
-        int32_t prl_spacing = routing_layer.getPRLSpacing(fixed_shape);
-        PlanarRect enlarged_fixed_shape = RTUTIL.getEnlargedRect(fixed_shape, prl_spacing);
-        context.fixed_rect_list.emplace_back(net_idx, fixed_shape, enlarged_fixed_shape);
-      }
-    }
-    context_list.push_back(std::move(context));
+    run.edges.push_back(std::move(context));
   }
 
-  std::vector<int32_t> candidate_track_list = context_list.front().candidate_track_list;
-  for (size_t i = 1; i < context_list.size(); i++) {
+  auto& candidate_track_list = run.candidate_track_list;
+  candidate_track_list = edge_tracks.front();
+  for (size_t i = 1; i < edge_tracks.size(); i++) {
     std::vector<int32_t> intersection;
-    std::set_intersection(candidate_track_list.begin(), candidate_track_list.end(), context_list[i].candidate_track_list.begin(),
-                          context_list[i].candidate_track_list.end(), std::back_inserter(intersection));
+    std::set_intersection(candidate_track_list.begin(), candidate_track_list.end(), edge_tracks[i].begin(), edge_tracks[i].end(),
+                          std::back_inserter(intersection));
     candidate_track_list.swap(intersection);
   }
   if (candidate_track_list.empty()) {
     std::set<int32_t> candidate_track_set;
-    for (const EdgeTrackContext& context : context_list) {
-      candidate_track_set.insert(context.candidate_track_list.begin(), context.candidate_track_list.end());
+    for (const auto& tracks : edge_tracks) {
+      candidate_track_set.insert(tracks.begin(), tracks.end());
     }
     candidate_track_list.assign(candidate_track_set.begin(), candidate_track_set.end());
   }
+  auto& database = RTDM.getDatabase();
+  const auto& trees = database.get_type_layer_fixed_rect_rtree_map()[true];
+  const auto tree = trees.find(first_edge.layer_idx);
+  if (tree == trees.end())
+    return run;
 
-  int32_t half_width = routing_layer.get_min_width() / 2;
+  const int32_t half_width = routing_layer.get_min_width() / 2;
+  const int64_t min_cross = int64_t{candidate_track_list.front()} - half_width;
+  const int64_t max_cross = int64_t{candidate_track_list.back()} + half_width;
+  using FixedHit = std::pair<int32_t, const EXTLayerRect*>;
+  thread_local std::vector<FixedHit> hits;
+  for (auto& context : run.edges) {
+    const auto& guide = ta_net.edge_list[context.edge_idx].guide_rect;
+    const auto region = RTUTIL.convertToBGRectInt(RTUTIL.getEnlargedRect(guide, database.get_detection_distance()));
+    hits.clear();
+    for (auto it = tree->second.qbegin(bgi::intersects(region)); it != tree->second.qend(); ++it)
+      hits.push_back(it->second);
+    // Deduplicate fixed shapes by owner and pointer, and accumulate their costs in that order.
+    std::sort(hits.begin(), hits.end(), [](const FixedHit& a, const FixedHit& b) {
+      return a.first == b.first ? std::less<const EXTLayerRect*>{}(a.second, b.second) : a.first < b.first;
+    });
+    const auto end = std::unique(hits.begin(), hits.end());
+    for (auto it = hits.begin(); it != end; ++it) {
+      const auto& [net_idx, rect] = *it;
+      const auto& shape = rect->get_real_rect();
+      const auto enlarged = RTUTIL.getEnlargedRect(shape, routing_layer.getPRLSpacing(shape));
+      const int32_t cross_lo = context.is_horizontal ? enlarged.get_ll_y() : enlarged.get_ll_x();
+      const int32_t cross_hi = context.is_horizontal ? enlarged.get_ur_y() : enlarged.get_ur_x();
+      if (cross_lo < max_cross && cross_hi > min_cross)
+        context.fixed_rect_list.emplace_back(net_idx, shape, enlarged);
+    }
+  }
+  return run;
+}
 
-  // Each overlapping interval pays a fixed cost plus a length-proportional cost.
+void TARouter::assignWireTrack(TANet& ta_net, const StraightRun& run, uint32_t run_idx, std::vector<TrackReadSpan>* read_spans) const
+{
+  const TAEdge& first_edge = ta_net.edge_list[run.edges.front().edge_idx];
+  const auto& routing_layer = RTDM.getDatabase().get_routing_layer_list()[first_edge.layer_idx];
+  const auto& candidates = run.candidate_track_list;
+  const int32_t half_width = routing_layer.get_min_width() / 2;
   constexpr double kOverlapFixedCost = 1000.0;
   constexpr double kOverlapLengthCost = 20.0;
+  const double overlap_fixed_cost = only_pitch_ > 0 ? 5.0 * static_cast<double>(only_pitch_) : kOverlapFixedCost;
 
-  int32_t best_track_coord = candidate_track_list.front();
+  struct CandidateCost
+  {
+    double group_cost = 0.0;
+    double group_obstacle_length = 0.0;
+    double fixed_cost = 0.0;
+    double obstacle_length = 0.0;
+  };
+  thread_local std::vector<CandidateCost> costs;
+  costs.assign(candidates.size(), {});
+  int32_t history_begin = std::numeric_limits<int32_t>::max();
+  int32_t history_end = std::numeric_limits<int32_t>::min();
+  for (const auto& context : run.edges) {
+    const TAEdge& edge = ta_net.edge_list[context.edge_idx];
+    const auto [begin_scale, end_scale] = getEdgeScaleRange(ta_net, edge, context.is_horizontal, true);
+    history_begin = std::min(history_begin, begin_scale);
+    history_end = std::max(history_end, end_scale);
+    const int32_t guide_lo = context.is_horizontal ? edge.guide_rect.get_ll_x() : edge.guide_rect.get_ll_y();
+    const int32_t guide_hi = context.is_horizontal ? edge.guide_rect.get_ur_x() : edge.guide_rect.get_ur_y();
+    const bool clip_to_span = begin_scale < end_scale;
+    const int32_t check_lo = clip_to_span ? std::clamp(begin_scale, guide_lo, guide_hi) : guide_lo;
+    const int32_t check_hi = clip_to_span ? std::clamp(end_scale, guide_lo, guide_hi) : guide_hi;
+
+    // Accumulate each candidate's fixed costs in per-edge shape order to preserve rounding.
+    for (const auto& [fixed_net_idx, fixed_rect, enlarged] : context.fixed_rect_list) {
+      const int32_t rect_lo = context.is_horizontal ? enlarged.get_ll_x() : enlarged.get_ll_y();
+      const int32_t rect_hi = context.is_horizontal ? enlarged.get_ur_x() : enlarged.get_ur_y();
+      if (rect_lo >= check_hi || rect_hi <= check_lo)
+        continue;
+      const int32_t cross_lo = context.is_horizontal ? enlarged.get_ll_y() : enlarged.get_ll_x();
+      const int32_t cross_hi = context.is_horizontal ? enlarged.get_ur_y() : enlarged.get_ur_x();
+      const int32_t blocked_length = std::min(check_hi, rect_hi) - std::max(check_lo, rect_lo);
+      const auto first = std::upper_bound(candidates.begin(), candidates.end(), int64_t{cross_lo} - half_width);
+      const auto end = std::lower_bound(first, candidates.end(), int64_t{cross_hi} + half_width);
+      for (auto it = first; it != end; ++it) {
+        if (fixed_net_idx == ta_net.net_idx) {
+          const int32_t track = *it;
+          const PlanarRect check_rect = context.is_horizontal ? PlanarRect(check_lo, track - half_width, check_hi, track + half_width)
+                                                              : PlanarRect(track - half_width, check_lo, track + half_width, check_hi);
+          if (RTUTIL.isOpenOverlap(check_rect, fixed_rect))
+            continue;
+        }
+        auto& cost = costs[it - candidates.begin()];
+        if (fixed_net_idx < 0)
+          cost.obstacle_length += blocked_length;
+        else
+          cost.fixed_cost += overlap_fixed_cost + kOverlapLengthCost * blocked_length;
+      }
+    }
+    if (read_spans && begin_scale < end_scale)
+      read_spans->push_back({edge.layer_idx, run_idx, begin_scale, end_scale});
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const int32_t track = candidates[i];
+      const auto overlap = track_table_.getOverlap({edge.layer_idx, track}, begin_scale, end_scale, ta_net.net_idx);
+      const double overlap_cost = overlap.interval_num * overlap_fixed_cost + overlap.length * kOverlapLengthCost;
+      auto& cost = costs[i];
+      cost.group_cost += std::abs(track - context.desired_coord) + overlap_cost + cost.fixed_cost * 2;
+      cost.group_obstacle_length += cost.obstacle_length;
+      cost.fixed_cost = 0.0;
+      cost.obstacle_length = 0.0;
+    }
+  }
+
+  const int32_t spacing = routing_layer.getPRLSpacing(routing_layer.get_min_width());
+  int32_t best_track_coord = candidates.front();
   int32_t best_valid_track_coord = -1;
   double best_cost = std::numeric_limits<double>::max();
   double best_valid_cost = std::numeric_limits<double>::max();
-  for (int32_t track_coord : candidate_track_list) {
-    double group_cost = 0.0;
-    double group_obstacle_length = 0.0;
-    for (const EdgeTrackContext& context : context_list) {
-      const TAEdge& edge = ta_net.edge_list[context.edge_idx];
-      PlanarRect check_rect;
-      if (context.is_horizontal) {
-        check_rect.set_ll(edge.guide_rect.get_ll_x(), track_coord - half_width);
-        check_rect.set_ur(edge.guide_rect.get_ur_x(), track_coord + half_width);
-      } else {
-        check_rect.set_ll(track_coord - half_width, edge.guide_rect.get_ll_y());
-        check_rect.set_ur(track_coord + half_width, edge.guide_rect.get_ur_y());
-      }
-      double fixed_cost = 0.0;
-      double obstacle_length = 0.0;
-      for (const auto& [fixed_net_idx, fixed_rect, enlarged_fixed_rect] : context.fixed_rect_list) {
-        if (fixed_net_idx == ta_net.net_idx) {
-          if (!RTUTIL.isOpenOverlap(check_rect, enlarged_fixed_rect)) {
-            continue;
-          }
-          if (RTUTIL.isOpenOverlap(check_rect, fixed_rect)) {
-            continue;
-          }
-        } else if (!RTUTIL.isOpenOverlap(check_rect, enlarged_fixed_rect)) {
-          continue;
-        }
-        // Use blocked track length, not overlap area, so fixed shapes and wires share one cost model.
-        PlanarRect overlap_rect = RTUTIL.getOverlap(check_rect, enlarged_fixed_rect);
-        int32_t blocked_length = context.is_horizontal ? overlap_rect.getXSpan() : overlap_rect.getYSpan();
-        if (fixed_net_idx < 0) {
-          // net = -1 is a hard obstacle, not a soft foreign-net shape.
-          obstacle_length += blocked_length;
-        } else {
-          fixed_cost += kOverlapFixedCost + kOverlapLengthCost * blocked_length;
-        }
-      }
-      TATrackTable::Key track_key{edge.layer_idx, track_coord};
-      TATrackTable::Overlap overlap = track_table_.getOverlap(track_key, context.begin_scale, context.end_scale, ta_net.net_idx);
-      double overlap_cost = overlap.interval_num * kOverlapFixedCost + overlap.length * kOverlapLengthCost;
-      group_cost += std::abs(track_coord - context.desired_coord) + overlap_cost + fixed_cost * 2;
-      group_obstacle_length += obstacle_length;
-    }
-    TATrackTable::Key track_key{first_edge.layer_idx, track_coord};
-    group_cost += track_table_.getHistoryCost(track_key);
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const int32_t track_coord = candidates[i];
+    double group_cost = costs[i].group_cost;
+    const double group_obstacle_length = costs[i].group_obstacle_length;
+    const TATrackTable::Key track_key{first_edge.layer_idx, track_coord};
+    group_cost += track_table_.getLocalHistoryCost(track_key, history_begin - spacing, history_end + spacing);
     if (group_obstacle_length <= 0.0) {
       if (group_cost < best_valid_cost) {
         best_valid_cost = group_cost;
@@ -430,8 +686,8 @@ void TARouter::assignWireTrack(TANet& ta_net, const std::vector<int32_t>& run_ed
   if (best_valid_track_coord != -1) {
     best_track_coord = best_valid_track_coord;
   }
-  for (int32_t edge_idx : run_edge_idx_list) {
-    ta_net.edge_list[edge_idx].track_coord = best_track_coord;
+  for (const auto& context : run.edges) {
+    ta_net.edge_list[context.edge_idx].track_coord = best_track_coord;
   }
 }
 
@@ -479,6 +735,56 @@ std::vector<std::vector<int32_t>> TARouter::buildStraightRunList(const TANet& ta
     run_list.push_back(std::move(run_edge_idx_list));
   }
   return run_list;
+}
+
+int32_t TARouter::getDesiredTrack(const TANet& ta_net, const TAEdge& edge, bool is_horizontal) const
+{
+  return getDesiredTrackInfo(ta_net, edge, is_horizontal).coord;
+}
+
+TARouter::DesiredTrack TARouter::getDesiredTrackInfo(const TANet& ta_net, const TAEdge& edge, bool is_horizontal) const
+{
+  int64_t scale_sum = 0;
+  int32_t ap_num = 0;
+  const auto collect_pin_tracks = [&](const TANode& ta_node) {
+    for (const PlanarCoord& ap_coord : ta_node.pin_ap_list) {
+      scale_sum += is_horizontal ? ap_coord.get_y() : ap_coord.get_x();
+      ap_num++;
+    }
+  };
+
+  // Search both endpoint columns with one queue and visited set.
+  std::vector<int32_t> visited;
+  visited.reserve(12);
+  visited.push_back(edge.first_node_idx);
+  if (edge.second_node_idx != edge.first_node_idx) {
+    visited.push_back(edge.second_node_idx);
+  }
+  for (size_t i = 0; i < visited.size(); ++i) {
+    const int32_t node_idx = visited[i];
+    const TANode& node = ta_net.node_list[node_idx];
+    collect_pin_tracks(node);
+    for (int32_t edge_idx : node.edge_idx_list) {
+      const TAEdge& incident = ta_net.edge_list[edge_idx];
+      if (!incident.is_via) {
+        continue;
+      }
+      const int32_t other_idx = incident.first_node_idx == node_idx ? incident.second_node_idx : incident.first_node_idx;
+      if (ta_net.node_list[other_idx].grid_coord == node.grid_coord
+          && std::find(visited.begin(), visited.end(), other_idx) == visited.end()) {
+        visited.push_back(other_idx);
+      }
+    }
+  }
+  if (ap_num > 0) {
+    const int32_t pin_track = static_cast<int32_t>(scale_sum / ap_num);
+    const int32_t guide_lo = is_horizontal ? edge.guide_rect.get_ll_y() : edge.guide_rect.get_ll_x();
+    const int32_t guide_hi = is_horizontal ? edge.guide_rect.get_ur_y() : edge.guide_rect.get_ur_x();
+    return {std::clamp(pin_track, guide_lo, guide_hi), true};
+  }
+
+  const PlanarCoord midpoint = edge.guide_rect.getMidPoint();
+  return {is_horizontal ? midpoint.get_y() : midpoint.get_x(), false};
 }
 
 int32_t TARouter::getPinTrackTarget(const TANet& ta_net, const TAEdge& edge, bool is_horizontal) const
@@ -531,7 +837,7 @@ int32_t TARouter::getPinTerminalTarget(const TANet& ta_net, int32_t node_idx, in
   return toward_high ? high - margin : low + margin;
 }
 
-void TARouter::updateNodeAndViaCoords(TANet& ta_net)
+void TARouter::updateNodeAndViaCoords(TANet& ta_net) const
 {
   ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
 
@@ -599,29 +905,7 @@ void TARouter::updateNodeAndViaCoords(TANet& ta_net)
     if (via_edge_visited[start_edge_idx] || !ta_net.edge_list[start_edge_idx].is_via) {
       continue;
     }
-    std::vector<int32_t> stack_node_idx_list;
-    std::vector<bool> node_in_stack(ta_net.node_list.size(), false);
-    std::vector<int32_t> edge_stack;
-    edge_stack.push_back(start_edge_idx);
-    via_edge_visited[start_edge_idx] = true;
-    while (!edge_stack.empty()) {
-      int32_t edge_idx = edge_stack.back();
-      edge_stack.pop_back();
-      const TAEdge& via_edge = ta_net.edge_list[edge_idx];
-      for (int32_t node_idx : {via_edge.first_node_idx, via_edge.second_node_idx}) {
-        if (!node_in_stack[node_idx]) {
-          node_in_stack[node_idx] = true;
-          stack_node_idx_list.push_back(node_idx);
-        }
-        for (int32_t next_edge_idx : ta_net.node_list[node_idx].edge_idx_list) {
-          if (!ta_net.edge_list[next_edge_idx].is_via || via_edge_visited[next_edge_idx]) {
-            continue;
-          }
-          via_edge_visited[next_edge_idx] = true;
-          edge_stack.push_back(next_edge_idx);
-        }
-      }
-    }
+    const auto stack_node_idx_list = collectViaStackNodes(ta_net, start_edge_idx, via_edge_visited);
 
     int32_t h_track = -1;
     int32_t v_track = -1;
@@ -645,8 +929,8 @@ void TARouter::updateNodeAndViaCoords(TANet& ta_net)
     }
 
     PlanarRect gcell_rect = RTUTIL.getRealRectByGCell(ta_net.node_list[stack_node_idx_list.front()].grid_coord, gcell_axis);
-    int32_t x = (v_track != -1) ? v_track : gcell_rect.getMidPoint().get_x();
-    int32_t y = (h_track != -1) ? h_track : gcell_rect.getMidPoint().get_y();
+    const int32_t x = (v_track != -1) ? v_track : resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, true);
+    const int32_t y = (h_track != -1) ? h_track : resolveViaStackFreeCoord(ta_net, stack_node_idx_list, gcell_rect, false);
     for (int32_t node_idx : stack_node_idx_list) {
       TANode& ta_node = ta_net.node_list[node_idx];
       ta_node.real_coord = LayerCoord(x, y, ta_node.real_coord.get_layer_idx());
@@ -654,7 +938,7 @@ void TARouter::updateNodeAndViaCoords(TANet& ta_net)
   }
 }
 
-void TARouter::commitNetUsage(TANet& ta_net)
+void TARouter::commitNetUsage(const TANet& ta_net, TATrackTable::UsageOrder* order, bool record_wave)
 {
   for (const TAEdge& edge : ta_net.edge_list) {
     if (edge.is_via) {
@@ -665,42 +949,69 @@ void TARouter::commitNetUsage(TANet& ta_net)
       continue;
     }
     bool is_horizontal = (direction == Direction::kHorizontal);
+
     auto [begin_scale, end_scale] = getEdgeScaleRange(ta_net, edge, is_horizontal, false);
-    track_table_.addUsage(TATrackTable::Key{edge.layer_idx, edge.track_coord}, begin_scale, end_scale, ta_net.net_idx);
+    track_table_.addUsage(TATrackTable::Key{edge.layer_idx, edge.track_coord}, begin_scale, end_scale, ta_net.net_idx, order, record_wave);
   }
   for (const TAEdge& edge : ta_net.edge_list) {
     if (!edge.is_via) {
       continue;
     }
-    addViaUsage(ta_net, edge);
+    addViaUsage(ta_net, edge, order, record_wave);
   }
 }
 
-void TARouter::addViaUsage(TANet& ta_net, const TAEdge& edge)
+void TARouter::addViaUsage(const TANet& ta_net, const TAEdge& edge, TATrackTable::UsageOrder* order, bool record_wave)
 {
-  std::vector<std::vector<ViaMaster>>& layer_via_master_list = RTDM.getDatabase().get_layer_via_master_list();
+  auto& database = RTDM.getDatabase();
+  const auto& via = database.get_layer_via_master_list()[edge.layer_idx].front();
+  const auto& point = ta_net.node_list[edge.first_node_idx].real_coord;
+  for (const auto* enclosure : {&via.get_below_enclosure(), &via.get_above_enclosure()}) {
+    const int32_t layer_idx = enclosure->get_layer_idx();
+    const auto& layer = database.get_routing_layer_list()[layer_idx];
+    const PlanarRect rect = RTUTIL.getOffsetRect(*enclosure, point.get_planar_coord());
+    const bool horizontal = layer.isPreferH();
+    const auto& grids = horizontal ? layer.getYTrackGridList() : layer.getXTrackGridList();
+    const int32_t begin = horizontal ? rect.get_ll_x() : rect.get_ll_y();
+    const int32_t end = horizontal ? rect.get_ur_x() : rect.get_ur_y();
+    int32_t lo = horizontal ? rect.get_ll_y() : rect.get_ll_x();
+    int32_t hi = horizontal ? rect.get_ur_y() : rect.get_ur_x();
+    if (lo > hi)
+      std::swap(lo, hi);
 
-  ViaMaster& via_master = layer_via_master_list[edge.layer_idx].front();
-  LayerCoord point = ta_net.node_list[edge.first_node_idx].real_coord;
-
-  std::vector<std::pair<int32_t, PlanarRect>> layer_enclosure_list;
-  PlanarRect below_rect = RTUTIL.getOffsetRect(via_master.get_below_enclosure(), point.get_planar_coord());
-  PlanarRect above_rect = RTUTIL.getOffsetRect(via_master.get_above_enclosure(), point.get_planar_coord());
-  layer_enclosure_list.emplace_back(via_master.get_below_enclosure().get_layer_idx(), below_rect);
-  layer_enclosure_list.emplace_back(via_master.get_above_enclosure().get_layer_idx(), above_rect);
-
-  std::vector<RoutingLayer>& routing_layer_list = RTDM.getDatabase().get_routing_layer_list();
-  for (auto& [layer_idx, enclosure_rect] : layer_enclosure_list) {
-    RoutingLayer& routing_layer = routing_layer_list[layer_idx];
-    if (routing_layer.isPreferH()) {
-      std::vector<int32_t> track_list = RTUTIL.getScaleList(enclosure_rect.get_ll_y(), enclosure_rect.get_ur_y(), routing_layer.getYTrackGridList());
-      for (int32_t track_coord : track_list) {
-        track_table_.addUsage(TATrackTable::Key{layer_idx, track_coord}, enclosure_rect.get_ll_x(), enclosure_rect.get_ur_x(), ta_net.net_idx);
+    // Include boundary tracks and emit shared grid coordinates only once.
+    const auto emit = [&](int32_t track) { track_table_.addUsage({layer_idx, track}, begin, end, ta_net.net_idx, order, record_wave); };
+    const auto first_line = [&](const ScaleGrid& grid, int64_t from) {
+      const int64_t start = grid.get_start_line(), step = grid.get_step_length();
+      const int64_t lower = std::max(start, from);
+      return step == 0 ? start : start + ((lower - start + step - 1) / step) * step;
+    };
+    const auto last_line = [&](const ScaleGrid& grid) -> int64_t {
+      return std::min(hi, grid.get_step_length() == 0 ? grid.get_start_line() : grid.get_end_line());
+    };
+    if (grids.size() == 1) {
+      const auto& grid = grids.front();
+      const int64_t first = first_line(grid, lo), last = last_line(grid);
+      const int64_t step = grid.get_step_length();
+      if (step == 0) {
+        if (lo <= first && first <= last)
+          emit(static_cast<int32_t>(first));
+      } else {
+        for (int64_t track = first; track <= last; track += step)
+          emit(static_cast<int32_t>(track));
       }
     } else {
-      std::vector<int32_t> track_list = RTUTIL.getScaleList(enclosure_rect.get_ll_x(), enclosure_rect.get_ur_x(), routing_layer.getXTrackGridList());
-      for (int32_t track_coord : track_list) {
-        track_table_.addUsage(TATrackTable::Key{layer_idx, track_coord}, enclosure_rect.get_ll_y(), enclosure_rect.get_ur_y(), ta_net.net_idx);
+      for (int64_t from = lo; from <= hi;) {
+        int64_t next = int64_t{hi} + 1;
+        for (const auto& grid : grids) {
+          const int64_t first = first_line(grid, from);
+          if (from <= first && first <= last_line(grid))
+            next = std::min(next, first);
+        }
+        if (next > hi)
+          break;
+        emit(static_cast<int32_t>(next));
+        from = next + 1;
       }
     }
   }
@@ -709,22 +1020,22 @@ void TARouter::addViaUsage(TANet& ta_net, const TAEdge& edge)
 void TARouter::rerouteOverflowNets()
 {
   constexpr int32_t kMaxIteration = 5;
-  constexpr double kHistoryPenalty = 50.0;
+  const double history_penalty = only_pitch_ > 0 ? std::max(50.0, 1.5 * static_cast<double>(only_pitch_)) : 50.0;
   for (int32_t iteration = 0; iteration < kMaxIteration; iteration++) {
-    std::set<int32_t> overflow_net_set = track_table_.scanOverflow(kHistoryPenalty);
+    std::set<int32_t> overflow_net_set = track_table_.scanLocalOverflow(history_penalty);
     if (overflow_net_set.empty()) {
       RTLOG.info(Loc::current(), "No track overflow after TA iteration ", iteration);
-      return;
+      break;
     }
+    if (iteration > 0)
+      for (auto& net : ta_net_list_)
+        if (net.straight_runs && !overflow_net_set.contains(net.net_idx))
+          net.straight_runs.reset();
     RTLOG.info(Loc::current(), "TA reroute iteration ", iteration, ": ", overflow_net_set.size(), " overflow nets");
-    for (TANet& ta_net : ta_net_list_) {
-      if (!overflow_net_set.contains(ta_net.net_idx)) {
-        continue;
-      }
-      track_table_.ripupNet(ta_net.net_idx);
-      assignTracks(ta_net);
-    }
+    assignTracksForNets(&overflow_net_set);
   }
+  for (auto& net : ta_net_list_)
+    net.straight_runs.reset();
 }
 
 Direction TARouter::getEdgeDirection(const TANet& ta_net, const TAEdge& edge) const
@@ -740,18 +1051,53 @@ std::pair<int32_t, int32_t> TARouter::getEdgeScaleRange(const TANet& ta_net, con
   const TANode& second_node = ta_net.node_list[edge.second_node_idx];
   int32_t first_scale = is_horizontal ? first_node.real_coord.get_x() : first_node.real_coord.get_y();
   int32_t second_scale = is_horizontal ? second_node.real_coord.get_x() : second_node.real_coord.get_y();
-  // before updateNodeAndViaCoords a pin node still sits at the gcell center, so its terminal target has to be recomputed
-  if (use_pin_terminal && !first_node.pin_ap_list.empty()) {
-    first_scale = getPinTerminalTarget(ta_net, edge.first_node_idx, edge.second_node_idx, is_horizontal);
-  }
-  if (use_pin_terminal && !second_node.pin_ap_list.empty()) {
-    second_scale = getPinTerminalTarget(ta_net, edge.second_node_idx, edge.first_node_idx, is_horizontal);
+  if (use_pin_terminal) {
+    const auto needs_terminal_target = [&](const TANode& node) {
+      // A pin on a via stack already has an anchor, even when it also hosts the wire.
+      return !node.pin_ap_list.empty()
+             && std::ranges::none_of(node.edge_idx_list, [&](int32_t ei) { return ta_net.edge_list[ei].is_via; });
+    };
+    if (needs_terminal_target(first_node)) {
+      first_scale = getPinTerminalTarget(ta_net, edge.first_node_idx, edge.second_node_idx, is_horizontal);
+    }
+    if (needs_terminal_target(second_node)) {
+      second_scale = getPinTerminalTarget(ta_net, edge.second_node_idx, edge.first_node_idx, is_horizontal);
+    }
   }
   auto [begin_scale, end_scale] = std::minmax(first_scale, second_scale);
   return {begin_scale, end_scale};
 }
 
-void TARouter::outputNet(TANet& ta_net)
+void TARouter::outputNets(RoutingSearchWorkers& workers) const
+{
+  auto& database = RTDM.getDatabase();
+  std::vector<std::vector<Segment<LayerCoord>>> segments(database.get_net_list().size());
+  constexpr size_t kBlockSize = 256;
+  runDynamicWorkers(workers, (ta_net_list_.size() + kBlockSize - 1) / kBlockSize, [&](size_t block) {
+    const size_t end = std::min(ta_net_list_.size(), (block + 1) * kBlockSize);
+    for (size_t pos = block * kBlockSize; pos < end; ++pos) {
+      const auto& net = ta_net_list_[pos];
+      segments[net.net_idx] = outputNet(net);
+    }
+  });
+
+  auto& detailed = database.get_net_detailed_result_map();
+  auto hint = detailed.begin();
+  for (size_t net = 0; net < segments.size(); ++net) {
+    if (segments[net].empty())
+      continue;
+    const auto net_idx = static_cast<int32_t>(net);
+    while (hint != detailed.end() && hint->first < net_idx)
+      ++hint;
+    if (hint != detailed.end() && hint->first == net_idx) {
+      hint->second = std::move(segments[net]);
+    } else {
+      detailed.emplace_hint(hint, net_idx, std::move(segments[net]));
+    }
+  }
+}
+
+std::vector<Segment<LayerCoord>> TARouter::outputNet(const TANet& ta_net) const
 {
   std::vector<Segment<LayerCoord>> segment_list;
   int32_t wire_edge_num = 0;
@@ -766,8 +1112,8 @@ void TARouter::outputNet(TANet& ta_net)
     }
 
     wire_edge_num++;
-    TANode& first_node = ta_net.node_list[edge.first_node_idx];
-    TANode& second_node = ta_net.node_list[edge.second_node_idx];
+    const TANode& first_node = ta_net.node_list[edge.first_node_idx];
+    const TANode& second_node = ta_net.node_list[edge.second_node_idx];
     LayerCoord first_coord = first_node.real_coord;
     LayerCoord second_coord = second_node.real_coord;
     Direction direction = getEdgeDirection(ta_net, edge);
@@ -798,12 +1144,11 @@ void TARouter::outputNet(TANet& ta_net)
     RTLOG.error(Loc::current(), "TA net ", ta_net.origin_net->get_net_name(), " produced no wire segment: edges=",
                 ta_net.edge_list.size(), ", wire_edges=", wire_edge_num, ", via_edges=", via_edge_num,
                 ", skipped_wire=", skipped_wire_num, ", invalid_direction=", invalid_direction_num, ".");
-    return;
   }
-  RTDM.getDatabase().get_net_detailed_result_map()[ta_net.net_idx] = std::move(segment_list);
+  return segment_list;
 }
 
-void TARouter::updateSummary()
+void TARouter::updateSummary(RoutingSearchWorkers& workers) const
 {
   int32_t micron_dbu = RTDM.getDatabase().get_micron_dbu();
   Summary& summary = RTDM.getDatabase().get_summary();
@@ -818,34 +1163,95 @@ void TARouter::updateSummary()
   cut_via_num_map.clear();
   total_via_num = 0;
 
-  std::map<int32_t, std::vector<Segment<LayerCoord>>>& detailed_result_map = RTDM.getDatabase().get_net_detailed_result_map();
-  for (auto& [net_idx, segment_list] : detailed_result_map) {
-    for (const Segment<LayerCoord>& segment : segment_list) {
-      const LayerCoord& first_coord = segment.get_first();
-      double wire_length = RTUTIL.getManhattanDistance(first_coord, segment.get_second()) / 1.0 / micron_dbu;
-      routing_wire_length_map[first_coord.get_layer_idx()] += wire_length;
-      total_wire_length += wire_length;
+  const auto& detailed = RTDM.getDatabase().get_net_detailed_result_map();
+  constexpr size_t kChunkSize = 4096;
+  struct WireLengths
+  {
+    std::vector<double> all;
+    std::map<int32_t, std::vector<double>> by_layer;
+  };
+  using Iterator = decltype(detailed.begin());
+  std::vector<std::pair<Iterator, Iterator>> ranges;
+  std::vector<WireLengths> wire_chunks(2 * workers.size());
+  ranges.reserve(wire_chunks.size());
+  for (auto iter = detailed.begin(); iter != detailed.end();) {
+    ranges.clear();
+    while (iter != detailed.end() && ranges.size() < wire_chunks.size()) {
+      const auto first = iter;
+      for (size_t i = 0; i < kChunkSize && iter != detailed.end(); ++i)
+        ++iter;
+      ranges.emplace_back(first, iter);
     }
+    runDynamicWorkers(workers, ranges.size(), [&](size_t chunk) {
+      auto& lengths = wire_chunks[chunk];
+      lengths.all.clear();
+      for (auto& [layer, values] : lengths.by_layer)
+        values.clear();
+      const auto [first, last] = ranges[chunk];
+      for (auto net = first; net != last; ++net)
+        for (const auto& segment : net->second) {
+          const auto& coord = segment.get_first();
+          const double length = RTUTIL.getManhattanDistance(coord, segment.get_second()) / 1.0 / micron_dbu;
+          lengths.all.push_back(length);
+          lengths.by_layer[coord.get_layer_idx()].push_back(length);
+        }
+    });
+    // Replay segment additions in traversal order for the total and each layer.
+    struct Reduction
+    {
+      double* sum;
+      std::vector<std::span<const double>> chunks;
+    };
+    std::vector<Reduction> reductions{{&total_wire_length, {}}};
+    std::map<int32_t, size_t> reduction_by_layer;
+    for (size_t chunk = 0; chunk < ranges.size(); ++chunk) {
+      const auto& lengths = wire_chunks[chunk];
+      reductions.front().chunks.emplace_back(lengths.all);
+      for (const auto& [layer, values] : lengths.by_layer) {
+        if (values.empty())
+          continue;
+        const auto [pos, added] = reduction_by_layer.try_emplace(layer, reductions.size());
+        if (added)
+          reductions.push_back({&routing_wire_length_map[layer], {}});
+        reductions[pos->second].chunks.emplace_back(values);
+      }
+    }
+    runDynamicWorkers(workers, reductions.size(), [&](size_t job) {
+      const auto& [sum, chunks] = reductions[job];
+      double length_sum = *sum;
+      for (const auto& chunk : chunks)
+        for (double length : chunk)
+          length_sum += length;
+      *sum = length_sum;
+    });
   }
 
   // TA output is wire-only. Count the planned unit vias from TA edges for reference.
-  std::vector<std::vector<ViaMaster>>& layer_via_master_list = RTDM.getDatabase().get_layer_via_master_list();
-  for (const TANet& ta_net : ta_net_list_) {
-    for (const TAEdge& edge : ta_net.edge_list) {
-      if (!edge.is_via) {
-        continue;
+  const auto& layer_via_master_list = RTDM.getDatabase().get_layer_via_master_list();
+  std::vector<std::map<int32_t, int32_t>> via_chunks((ta_net_list_.size() + kChunkSize - 1) / kChunkSize);
+  runDynamicWorkers(workers, via_chunks.size(), [&](size_t chunk) {
+    auto& counts = via_chunks[chunk];
+    const size_t end = std::min(ta_net_list_.size(), (chunk + 1) * kChunkSize);
+    for (size_t pos = chunk * kChunkSize; pos < end; ++pos) {
+      const auto& ta_net = ta_net_list_[pos];
+      for (const TAEdge& edge : ta_net.edge_list) {
+        if (!edge.is_via)
+          continue;
+        const int32_t below_layer_idx = edge.layer_idx;
+        if (below_layer_idx < 0 || below_layer_idx >= static_cast<int32_t>(layer_via_master_list.size())
+            || layer_via_master_list[below_layer_idx].empty()) {
+          RTLOG.error(Loc::current(), "TA via edge has an invalid below layer! net_idx: ", ta_net.net_idx,
+                      ", below_layer_idx: ", below_layer_idx, ".");
+        }
+        ++counts[layer_via_master_list[below_layer_idx].front().get_cut_layer_idx()];
       }
-      int32_t below_layer_idx = edge.layer_idx;
-      if (below_layer_idx < 0 || below_layer_idx >= static_cast<int32_t>(layer_via_master_list.size())
-          || layer_via_master_list[below_layer_idx].empty()) {
-        RTLOG.error(Loc::current(), "TA via edge has an invalid below layer! net_idx: ", ta_net.net_idx,
-                    ", below_layer_idx: ", below_layer_idx, ".");
-      }
-      int32_t cut_layer_idx = layer_via_master_list[below_layer_idx].front().get_cut_layer_idx();
-      cut_via_num_map[cut_layer_idx]++;
-      total_via_num++;
     }
-  }
+  });
+  for (const auto& counts : via_chunks)
+    for (const auto& [layer, count] : counts) {
+      cut_via_num_map[layer] += count;
+      total_via_num += count;
+    }
 }
 
 void TARouter::printSummary()
@@ -884,7 +1290,7 @@ void TARouter::printSummary()
   RTUTIL.printTableList({wire_length_table, via_num_table});
 }
 
-void TARouter::addWireSegment(std::vector<Segment<LayerCoord>>& segment_list, const LayerCoord& first_coord, const LayerCoord& second_coord)
+void TARouter::addWireSegment(std::vector<Segment<LayerCoord>>& segment_list, const LayerCoord& first_coord, const LayerCoord& second_coord) const
 {
   if (first_coord == second_coord) {
     return;

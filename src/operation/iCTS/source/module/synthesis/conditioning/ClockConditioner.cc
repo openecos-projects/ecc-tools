@@ -40,6 +40,7 @@
 #include "Logger.hh"
 #include "adapter/fast_sta/liberty/FastSTALiberty.hh"
 #include "config/Config.hh"
+#include "constraints/ElectricalLimits.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/InstEditAuthority.hh"
@@ -489,9 +490,39 @@ auto characterizedAt(const FastStaLibertyArc& arc, double slew_ns, double cap_pf
   return true;
 }
 
-auto checkInputs(Wrapper& wrapper, const Config& config, const std::vector<InputSafety>& inputs, const std::string& master, const std::string& active,
-                 const std::map<std::string, Point<int>>& positions, const WrapperSignalRoutingAuthority& signal, int dbu_per_um, double buffer_safe_cap)
-    -> InstEditContext
+auto isBoundaryStageKind(ClockPropagationKind kind) -> bool
+{
+  return kind == ClockPropagationKind::kClockGate || kind == ClockPropagationKind::kIoPad || kind == ClockPropagationKind::kClockMux;
+}
+
+auto activeInputBufferedByCts(const Design& design, const Clock& clock, const Wrapper& wrapper, const Config& config, const Net& upstream) -> bool
+{
+  if (design.dont_touch_nets().contains(upstream.get_name()) || wrapper.isPreexistingRoutedNet(upstream.get_name()) || upstream.get_driver() == nullptr) {
+    return false;
+  }
+  const auto* driver = upstream.get_driver();
+  const ClockPropagationArc* driver_arc = nullptr;
+  for (const auto& arc : clock.get_propagation_arcs()) {
+    if (arc.origin == ClockPropagationOrigin::kTracedInput && arc.output_pin == driver) {
+      driver_arc = &arc;
+      break;
+    }
+  }
+  if (driver_arc != nullptr && isBoundaryStageKind(driver_arc->kind)) {
+    return true;
+  }
+  const bool over_fanout_tree_stage
+      = driver_arc != nullptr && (driver_arc->kind == ClockPropagationKind::kBuffer || driver_arc->kind == ClockPropagationKind::kInverter)
+        && config.get_max_fanout() != 0U && upstream.get_loads().size() + upstream.get_ignore_loads().size() > config.get_max_fanout();
+  if (driver_arc != nullptr && !over_fanout_tree_stage) {
+    return false;
+  }
+  return std::ranges::any_of(clock.get_loads(), [&](const Pin* load) -> bool { return load != nullptr && load->get_net() == &upstream; });
+}
+
+auto checkInputs(Wrapper& wrapper, const Config& config, const Clock& clock, const ClockRouteSegmentRc& clock_rc, const std::vector<InputSafety>& inputs,
+                 const std::string& master, const std::string& active, bool active_input_buffered, const std::map<std::string, Point<int>>& positions,
+                 const WrapperSignalRoutingAuthority& signal, double buffer_safe_cap) -> InstEditContext
 {
   InstEditContext result{.constraints_unresolved = false};
   for (const auto& input : inputs) {
@@ -502,33 +533,62 @@ auto checkInputs(Wrapper& wrapper, const Config& config, const std::vector<Input
     }
     const auto& upstream = input.net;
     const auto original = upstream.original_input_location;
+    const bool boundary_input = input.port == active;
+    const bool buffered_input = boundary_input && active_input_buffered;
     const auto wire = [&](const Point<int>& location) -> std::pair<double, double> {
-      const double x = std::abs(static_cast<double>(location.get_x()) - upstream.driver_location.get_x()) / dbu_per_um;
-      const double y = std::abs(static_cast<double>(location.get_y()) - upstream.driver_location.get_y()) / dbu_per_um;
+      const double x = std::abs(static_cast<double>(location.get_x()) - upstream.driver_location.get_x()) / clock_rc.dbu_per_um;
+      const double y = std::abs(static_cast<double>(location.get_y()) - upstream.driver_location.get_y()) / clock_rc.dbu_per_um;
+      if (boundary_input) {
+        const double length_um = x + y;
+        const double grounded_cap = length_um > 0.0 ? clock_rc.capacitance_end_pf + length_um * clock_rc.capacitance_per_um_pf : 0.0;
+        const double timing_cap
+            = length_um > 0.0 ? std::max(grounded_cap, clock_rc.timing_capacitance_end_pf + length_um * clock_rc.timing_capacitance_per_um_pf) : 0.0;
+        return std::pair{timing_cap, length_um * clock_rc.resistance_per_um_ohm};
+      }
       return std::pair{x * signal.horizontal->capacitance_pf_per_um + y * signal.vertical->capacitance_pf_per_um,
                        x * signal.horizontal->resistance_ohm_per_um + y * signal.vertical->resistance_ohm_per_um};
     };
     const auto [old_wire_cap, old_resistance] = wire(original);
-    // The active clock input is routed and repaired by boundary-region CTS.
-    // Size it against the actual input driver and existing wire load here.
-    const bool boundary_input = input.port == active;
-    const auto [wire_cap, resistance] = wire(boundary_input ? original : positions.at(input.port));
+    // An active clock input driven by a CTS-synthesized boundary region is re-routed and
+    // buffered by CTS; all other clock and signal inputs keep their existing driver net and
+    // must remain electrically legal at the candidate's moved coordinates.
+    const auto [wire_cap, resistance] = wire(buffered_input ? original : positions.at(input.port));
     const double total = *cap + wire_cap + upstream.other_load_cap_pf + upstream.other_wire_cap_pf;
-    const double cap_limit = tighter(upstream.driver_cap_limit_pf.value_or(0.0), config.get_sdc_max_cap_pf());
+    double cap_limit = tighter(upstream.driver_cap_limit_pf.value_or(0.0), config.get_sdc_max_cap_pf());
     const double old_cap = input.original_cap + old_wire_cap + upstream.other_load_cap_pf + upstream.other_wire_cap_pf;
     if (boundary_input) {
       result.breaks_cap_bound |= *cap > std::min(config.get_max_cap(), buffer_safe_cap);
+      if (!buffered_input) {
+        cap_limit = tighter(cap_limit, config.get_max_cap());
+      }
     }
     if (cap_limit > 0.0) {
-      result.breaks_cap_bound |= (boundary_input && input.driver_arcs.empty() ? *cap : total) > cap_limit;
+      result.breaks_cap_bound |= (buffered_input && input.driver_arcs.empty() ? *cap : total) > cap_limit;
     }
-    const auto slew_limit = tighter(upstream.driver_slew_limit_ns.value_or(0.0), config.get_sdc_max_transition_ns());
+    double slew_limit = tighter(upstream.driver_slew_limit_ns.value_or(0.0), config.get_sdc_max_transition_ns());
+    if (const auto& receiver_pin = wrapper.queryLibertyElectricalPin(master, input.port); receiver_pin.max_slew_ns && *receiver_pin.max_slew_ns > 0.0) {
+      slew_limit = tighter(slew_limit, *receiver_pin.max_slew_ns);
+    }
+    if (boundary_input && !buffered_input) {
+      const double clock_slew_limit
+          = tighter(tighter(config.get_max_buf_tran(), config.get_clock_buf_tran(clock.get_clock_name())), config.get_max_sink_tran());
+      slew_limit = tighter(slew_limit, clock_slew_limit);
+    }
     const double wire_delay = resistance * (*cap + wire_cap / 2.0) / 1000.0;
     const double old_wire_delay = old_resistance * (input.original_cap + old_wire_cap / 2.0) / 1000.0;
     if (input.driver_arcs.empty()) {
-      // A pin-only macro Liberty model has no waveform to extrapolate.
-      // Preserve or improve both its modeled total load and receiver RC.
-      result.breaks_slew_bound |= !boundary_input && (total > old_cap || wire_delay > old_wire_delay);
+      if (upstream.top_level && boundary_input) {
+        if (!buffered_input && slew_limit > 0.0) {
+          const double root_slew = std::max(0.0, config.get_root_input_slew());
+          const auto child = StageTimingModel::evaluateChild(
+              DriverTiming{.delay_ns = {0.0, 0.0}, .slew_ns = {root_slew, root_slew}, .worst_slew_ns = {root_slew, root_slew}}, wire_delay, nullptr);
+          result.breaks_slew_bound |= std::ranges::max(child.worst_slew_ns) > slew_limit;
+        }
+      } else {
+        // A pin-only macro Liberty model has no waveform to extrapolate.
+        // Preserve or improve both its modeled total load and receiver RC.
+        result.breaks_slew_bound |= !buffered_input && (total > old_cap || wire_delay > old_wire_delay);
+      }
       continue;
     }
     for (const auto& model : input.driver_arcs) {
@@ -722,6 +782,7 @@ auto normalizeMux(Design& design, Clock& clock, const ClockPropagationArc& arc, 
   const auto count = std::ssize(loads);
   const auto original_rank = original_cost.rank(count);
   const auto target_cap = median(std::move(caps));
+  const bool active_input_buffered = activeInputBufferedByCts(design, clock, wrapper, config, *upstream);
   bool master_eligible = false;
   bool legal_pose = false;
   bool improving_pose = false;
@@ -773,7 +834,7 @@ auto normalizeMux(Design& design, Clock& clock, const ClockPropagationArc& arc, 
         continue;
       }
       improving_pose = true;
-      candidate->bounds = checkInputs(wrapper, config, *inputs, master, input, candidate->pins, signal, rc.dbu_per_um, buffer_safe_cap);
+      candidate->bounds = checkInputs(wrapper, config, clock, rc, *inputs, master, input, active_input_buffered, candidate->pins, signal, buffer_safe_cap);
       const auto action = master == old_master ? InstEditAction::kMove : InstEditAction::kResize;
       if (JudgeInstEdit(inst, action, candidate->bounds).allowed && (!best || rank < best->cost.rank(count))) {
         best = std::move(candidate);

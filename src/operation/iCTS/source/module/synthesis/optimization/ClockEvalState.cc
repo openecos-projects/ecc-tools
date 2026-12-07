@@ -19,31 +19,80 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <ranges>
 #include <utility>
+#include <vector>
 
 #include "FastSTALiberty.hh"
+#include "Logger.hh"
 #include "design/Clock.hh"
 #include "design/Design.hh"
 #include "design/InstEditAuthority.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "io/Wrapper.hh"
+#include "synthesis/model/ClockLoad.hh"
+#include "synthesis/model/RouteEstimator.hh"
+#include "synthesis/model/StageTimingModel.hh"
 
 namespace icts::optimization {
+
+namespace {
+
+auto logDelayRejection(const ClockEvalState& before, const ClockEvalState& after, double area_ceiling, std::string_view reason,
+                       std::optional<std::size_t> failed_edge = std::nullopt) -> bool
+{
+  const auto& from = before.endpoints;
+  const auto& to = after.endpoints;
+  std::string_view failed_edge_name = "n/a";
+  if (failed_edge) {
+    failed_edge_name = *failed_edge == 2U ? "late_rise" : "late_fall";
+  }
+  CTSLOG.info(Loc::current(), "CP5 materialized batch rejected: clock=", before.clock_name, ", predicate=", reason, ", failed_edge=", failed_edge_name,
+              ", valid_before=", from.valid, ", valid_after=", to.valid, ", endpoints_before=", from.endpoints, ", endpoints_after=", to.endpoints,
+              ", cap_violations=", after.violations.cap, ", slew_violations=", after.violations.slew, ", fanout_violations=", after.violations.fanout,
+              ", area_before_um2=", before.area_um2, ", area_after_um2=", after.area_um2, ", area_budget_um2=", area_ceiling);
+  for (const auto state : {2U, 3U}) {
+    if ((from.valid & to.valid & (1U << state)) == 0U) {
+      continue;
+    }
+    const double skew_before = from.max[state] - from.min[state];
+    CTSLOG.info(Loc::current(), "CP5 materialized timing: clock=", before.clock_name, ", edge=", state == 2U ? "late_rise" : "late_fall",
+                ", min_before_ns=", from.min[state], ", min_after_ns=", to.min[state], ", max_before_ns=", from.max[state], ", max_after_ns=", to.max[state],
+                ", max_budget_ns=", from.max[state] + kTimingEpsilonNs, ", skew_before_ns=", skew_before, ", skew_after_ns=", to.max[state] - to.min[state],
+                ", skew_budget_ns=", skew_before + std::max(0.0, from.max[state] - to.max[state]) + kTimingEpsilonNs);
+  }
+  return false;
+}
+
+}  // namespace
 
 auto AcceptAreaBudgetedDelayReduction(const ClockEvalState& before, const ClockEvalState& after, double area_ceiling) -> bool
 {
   const auto& from = before.endpoints;
   const auto& to = after.endpoints;
-  if (after.violations.total() != 0U || from.endpoints != to.endpoints || !from.preservesDelaySkewBudget(to)) {
-    return false;
+  if (after.violations.total() != 0U) {
+    return logDelayRejection(before, after, area_ceiling, "electrical_limits");
+  }
+  if (from.valid != to.valid) {
+    return logDelayRejection(before, after, area_ceiling, "timing_states");
+  }
+  if (from.endpoints != to.endpoints) {
+    return logDelayRejection(before, after, area_ceiling, "endpoint_count");
+  }
+  if (const auto edge = from.firstDelaySkewBudgetViolation(to)) {
+    return logDelayRejection(before, after, area_ceiling, "delay_skew_budget", edge);
   }
   for (const auto state : {2U, 3U}) {
     if ((from.valid & (1U << state)) != 0U && to.max[state] > from.max[state] + kTimingEpsilonNs) {
-      return false;
+      return logDelayRejection(before, after, area_ceiling, "late_arrival_budget", state);
     }
   }
-  return after.area_um2 <= area_ceiling + 1e-9;
+  if (after.area_um2 <= area_ceiling + 1e-9) {
+    return true;
+  }
+  return logDelayRejection(before, after, area_ceiling, "area_budget");
 }
 
 auto AcceptSkewBalance(const ClockEvalState& before, const ClockEvalState& after) -> bool
@@ -240,7 +289,8 @@ auto signal(const FastStaClockGraphNode* pin) -> Signal
   return result;
 }
 
-auto findMaster(const ClockPropagationArc* arc, Wrapper& wrapper, ClockOptContext& facts) -> const FastStaLibertyCell*
+auto findMaster(const ClockPropagationArc* arc, Wrapper& wrapper, ClockOptContext& facts, const FastSTA& sta, FastStaContextId timing)
+    -> const FastStaLibertyCell*
 {
   if (arc == nullptr) {
     return nullptr;
@@ -250,16 +300,29 @@ auto findMaster(const ClockPropagationArc* arc, Wrapper& wrapper, ClockOptContex
   if (known != facts.masters.end()) {
     return &known->liberty;
   }
-  const auto key = name + "/" + arc->input_pin->get_name() + "/" + arc->output_pin->get_name();
+  const auto& input = arc->input_pin->get_name();
+  const auto& output = arc->output_pin->get_name();
+  auto key = name + "/" + input + "/" + output;
   const auto found = facts.fixed_cells.find(key);
   if (found != facts.fixed_cells.end()) {
     return &found->second;
   }
-  auto liberty = FastStaLiberty::extractCellArc(wrapper, name, arc->input_pin->get_name(), arc->output_pin->get_name());
-  if (!liberty || liberty->timing_arc.conditional || liberty->timing_arc.positive_unate == liberty->timing_arc.negative_unate) {
+  auto liberty = FastStaLiberty::extractCellArc(wrapper, name, input, output);
+  if (!liberty) {
     return nullptr;
   }
-  return &facts.fixed_cells.emplace(key, std::move(*liberty)).first->second;
+  if (liberty->clock_gate || liberty->timing_arc.conditional || std::ranges::any_of(liberty->timing_arcs, &FastStaLibertyArc::conditional)) {
+    // Preserve the active Liberty variants of this instance at the measured checkpoint.
+    if (!sta.resolveClockArcCell(timing, arc->inst->get_name(), name, input, output, *liberty)) {
+      return nullptr;
+    }
+    for (const auto& variant : liberty->timing_arcs) {
+      key += "/" + std::to_string(variant.variant_index);
+    }
+  } else if (liberty->timing_arc.positive_unate == liberty->timing_arc.negative_unate) {
+    return nullptr;
+  }
+  return &facts.fixed_cells.try_emplace(std::move(key), std::move(*liberty)).first->second;
 }
 
 auto pointLimits(const Limits& limits, const std::string& pin, const std::array<double, 2>& fallback) -> std::array<double, 2>
@@ -285,15 +348,18 @@ auto minEdgeLimit(const std::array<double, 2>& edge_limits) -> double
 
 struct Bindings
 {
+  const FastSTA* sta;
+  FastStaContextId timing;
   std::unordered_map<std::string, const FastStaClockGraphNode*> pins;
   std::unordered_map<const Pin*, const ClockPropagationArc*> arcs;
   const DesignNetOwnership* ownership = nullptr;
   const std::set<std::string>* dont_touch_nets = nullptr;
 };
 
-auto bind(const Design& design, const Clock& clock, const FastStaClockGraph& graph, const DesignNetOwnership& ownership) -> Bindings
+auto bind(const Design& design, const Clock& clock, const FastStaClockGraph& graph, const DesignNetOwnership& ownership, const FastSTA& sta,
+          FastStaContextId timing) -> Bindings
 {
-  Bindings result;
+  Bindings result{.sta = &sta, .timing = timing, .pins = {}, .arcs = {}};
   for (const auto& pin : graph.nodes) {
     result.pins.emplace(pin.name, &pin);
   }
@@ -303,6 +369,36 @@ auto bind(const Design& design, const Clock& clock, const FastStaClockGraph& gra
   result.ownership = &ownership;
   result.dont_touch_nets = &design.dont_touch_nets();
   return result;
+}
+
+auto hasOtherActiveMuxInput(const ClockPropagationArc& arc, const Bindings& binding) -> bool
+{
+  for (const auto* input : arc.inst->get_pins()) {
+    if (input == arc.input_pin || input == arc.output_pin) {
+      continue;
+    }
+    const auto point = binding.pins.find(Design::getPinFullName(input));
+    if (point != binding.pins.end() && !point->second->inactive && !point->second->timing_states.empty()) {
+      FastStaLibertyCell model;
+      if (binding.sta->resolveClockArcCell(binding.timing, arc.inst->get_name(), arc.inst->get_cell_master(), input->get_name(), arc.output_pin->get_name(),
+                                           model)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+auto violated(const auto& statuses, const std::string& name) -> bool
+{
+  const auto status = statuses.find(name);
+  return status != statuses.end() && status->second.violated;
+}
+
+auto needsOutputRepair(const Net& net, const Limits& limits, const std::string& driver) -> bool
+{
+  return violated(limits.caps, net.get_name()) || violated(limits.fanouts, net.get_name()) || violated(limits.slews, driver)
+         || std::ranges::any_of(net.get_loads(), [&](const Pin* load) -> bool { return violated(limits.slews, Design::getPinFullName(load)); });
 }
 
 auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding, const Limits& limits, Wrapper& wrapper, ClockOptContext& facts,
@@ -322,6 +418,7 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
   branch.input_layers = wrapper.queryClockPinLayers(*input);
   branch.output_layers = wrapper.queryClockPinLayers(*pin);
   branch.mux_output = arc != nullptr && arc->kind == ClockPropagationKind::kClockMux;
+  branch.clock_gate = arc != nullptr && arc->kind == ClockPropagationKind::kClockGate;
   const auto* output_pin = output == binding.pins.end() ? nullptr : output->second;
   const auto output_signal = signal(output_pin);
   // A single input arc cannot reprice the reconvergent MUX's two waveforms per source edge.
@@ -330,8 +427,8 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
           const auto index = sourceStateIndex(state);
           return (output_signal.valid & (1U << index)) != 0U && output_signal.falling[index] != (state.local_transition == FastStaClockGraphTransition::kFall);
         });
-  if (!mixed_mux) {
-    branch.cell = findMaster(arc, wrapper, facts);
+  if (!mixed_mux && (!branch.mux_output || !hasOtherActiveMuxInput(*arc, binding))) {
+    branch.cell = findMaster(arc, wrapper, facts, *binding.sta, binding.timing);
   }
   if (const auto* inst = input->get_inst(); inst != nullptr) {
     branch.receiver_cell = facts.receiver_cells.get(wrapper, inst->get_cell_master());
@@ -346,14 +443,6 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
   branch.fanout_limit = facts.environment.fanout_limit;
   if (const auto fanout = limits.fanouts.find(branch.net); fanout != limits.fanouts.end() && fanout->second.constraint_available) {
     branch.fanout_limit = static_cast<std::size_t>(fanout->second.max_fanout);
-  }
-  if (pin->is_io() && pin->get_inst() == nullptr && arc == nullptr && net.get_loads().size() == 1U) {
-    const auto* single_load = net.get_loads().front();
-    const auto* load_arc = clock.findPropagationArc(single_load);
-    if (load_arc != nullptr && load_arc->input_pin == single_load && load_arc->origin == ClockPropagationOrigin::kSynthesized) {
-      // Optimizer children represent active loads only. Preserve the single entry stage's fanout at the port.
-      branch.fanout_limit = std::min<std::size_t>(branch.fanout_limit, 1U);
-    }
   }
   const auto cap = limits.caps.find(branch.net);
   if (cap != limits.caps.end()) {
@@ -376,6 +465,12 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
     // An unresolved preserved arc can still carry fixed checkpoint timing. Its
     // output waveform is unsuitable for predicting a changed load.
     branch.edit_net = branch.edit_net && (arc == nullptr || branch.cell != nullptr);
+    if (branch.edit_net && branch.cell != nullptr
+        && std::ranges::any_of(branch.cell->timing_arcs, [](const auto& variant) -> bool { return !variant.when.empty(); })) {
+      // Reprice a preserved conditional cell when its input waveform changes.
+      // Rebuild its output wiring only to repair an observed electrical violation.
+      branch.edit_net = needsOutputRepair(net, limits, output_name);
+    }
     return branch;
   }
   const auto& instance = *arc->inst;
@@ -406,12 +501,6 @@ auto configureDriver(const Net& net, const Clock& clock, const Bindings& binding
   return branch;
 }
 
-auto violated(const auto& statuses, const std::string& name) -> bool
-{
-  const auto status = statuses.find(name);
-  return status != statuses.end() && status->second.violated;
-}
-
 auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, const Bindings& binding, const Limits& limits, ClockEvalState& eval_state)
     -> bool
 {
@@ -428,6 +517,7 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
   if (source != nullptr && source->get_driver() != nullptr && std::ranges::find(nets, source) == nets.end()) {
     nets.push_back(source);
   }
+  std::vector<NodeId> unbuffered_primary_ports;
   for (const auto* net : nets) {
     auto branch = configureDriver(*net, clock, binding, limits, wrapper, facts, eval_state.slew_limit_by_edge_ns);
     const auto arc = binding.arcs.find(net->get_driver());
@@ -448,6 +538,19 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
     }
     if (arc != binding.arcs.end() && !drivers.emplace(input, nodes.size()).second) {
       return false;
+    }
+    const auto* driver_pin = net->get_driver();
+    const bool explicit_port_cap
+        = driver_pin != nullptr
+          && (branch.driver_cap_forced || facts.electrical_limits.hasExplicitPortLimit(SdcElectricalRule::kCapacitance, Design::getPinFullName(driver_pin)));
+    const bool unbuffered_synthesized_primary_port
+        = driver_pin != nullptr && driver_pin->is_io() && driver_pin->get_inst() == nullptr && arc == binding.arcs.end() && !explicit_port_cap
+          && !net->get_loads().empty() && std::ranges::all_of(net->get_loads(), [&](const Pin* load) -> bool {
+               const auto* load_arc = clock.findPropagationArc(load);
+               return load_arc != nullptr && load_arc->input_pin == load && load_arc->origin == ClockPropagationOrigin::kSynthesized;
+             });
+    if (unbuffered_synthesized_primary_port) {
+      unbuffered_primary_ports.push_back(nodes.size());
     }
     nodes.push_back(std::move(branch));
   }
@@ -500,6 +603,36 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
       nodes[id].children.push_back(child);
     }
   }
+  for (const auto id : unbuffered_primary_ports) {
+    if (!facts.timing.has_value() || nodes[id].cap_limit_pf <= 0.0) {
+      continue;
+    }
+    const double port_budget = facts.timing->unbufferedPortCapLimit(nodes[id].cap_limit_pf);
+    double modeled_cap = 0.0;
+    if (facts.routing != nullptr) {
+      std::vector<icts::ClockLoad> loads;
+      loads.reserve(nodes[id].children.size());
+      for (const auto child : nodes[id].children) {
+        const auto& load = nodes[child];
+        auto kind = load.endpoint && !load.driver() ? icts::LoadKind::kSinkFF : icts::LoadKind::kBuiltBuffer;
+        if (load.macro) {
+          kind = icts::LoadKind::kSinkMacro;
+        }
+        loads.push_back({.kind = kind, .access_geom = {.point = load.input, .pin_layers = load.input_layers}, .pin_cap_pf = load.pin_cap_pf});
+      }
+      if (const auto route = facts.routing->measure(nodes[id].output, loads, nodes[id].output_layers)) {
+        const double coupled_delta = std::max(0.0, route->timing_load_pf - route->physical_load_pf);
+        modeled_cap = std::max({route->physical_load_pf, route->timing_load_pf, nodes[id].cap_pf + coupled_delta});
+      }
+    }
+    const double current_cap = std::max({nodes[id].cap_pf, nodes[id].timing_cap_pf, modeled_cap});
+    const std::string key = clock.get_clock_name() + '\n' + nodes[id].net;
+    const auto [it, inserted]
+        = facts.unbuffered_port_cap_ceilings.try_emplace(key, current_cap > port_budget ? current_cap + kFigureOfMeritTolerance : port_budget);
+    const double effective_limit = std::min(nodes[id].cap_limit_pf, it->second);
+    nodes[id].cap_limit_pf = effective_limit;
+    nodes[id].driver_cap_limit_pf = std::min(nodes[id].driver_cap_limit_pf.value_or(effective_limit), effective_limit);
+  }
   // The design DAG already validated acyclicity. Keep exact incoming timing
   // differences so untouched links retain their materialized Tier-2 arrivals.
   for (auto& branch : nodes) {
@@ -515,6 +648,100 @@ auto readBranches(const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, 
     }
   }
   return true;
+}
+
+// Absolute endpoint windows let a directed fork bound cancel a shared
+// clock prefix in the same analysis. Roots in separate trees have no prefix.
+struct ClockForkWindows
+{
+  std::vector<std::size_t> levels;
+  std::vector<TimingWindow> windows;
+
+  ClockForkWindows(const std::vector<Branch>& branches, const Bindings& bindings) : levels(branches.size()), windows(branches.size())
+  {
+    std::vector<NodeId> order;
+    for (NodeId id = 0; id < branches.size(); ++id) {
+      const auto& branch = branches[id];
+      if (branch.parent == kNoNode) {
+        order.push_back(id);
+      }
+      if (branch.endpoint) {
+        const auto pin = bindings.pins.find(branch.input_pin);
+        const auto point = signal(pin == bindings.pins.end() ? nullptr : pin->second);
+        windows[id] = {.min = point.arrival, .max = point.arrival, .valid = point.valid, .endpoints = 1U};
+      }
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      const auto id = order[i];
+      for (const auto child : branches[id].children) {
+        levels[child] = levels[id] + 1U;
+        order.push_back(child);
+      }
+    }
+    for (const auto id : order | std::views::reverse) {
+      const auto parent = branches[id].parent;
+      if (parent != kNoNode) {
+        windows[parent].include(windows[id], {});
+      }
+    }
+  }
+
+  [[nodiscard]] auto bound(const ClockPathBudget& path, const std::vector<Branch>& branches, const TimingValues& high_pin, const TimingValues& low_pin) const
+      -> double
+  {
+    auto high = path.late;
+    auto low = path.early;
+    NodeId high_leg = kNoNode;
+    NodeId low_leg = kNoNode;
+    while (high != low) {
+      const bool up_high = levels[high] >= levels[low];
+      const bool up_low = levels[low] >= levels[high];
+      if (up_high) {
+        high_leg = high;
+        high = branches[high].parent;
+      }
+      if (up_low) {
+        low_leg = low;
+        low = branches[low].parent;
+      }
+    }
+    const auto& latest = high_leg == kNoNode ? high_pin : windows[high_leg].max;
+    const auto& earliest = low_leg == kNoNode ? low_pin : windows[low_leg].min;
+    return std::max(latest[path.late_edge] - earliest[path.early_edge], latest[2U + path.late_edge] - earliest[2U + path.early_edge]);
+  }
+};
+
+auto bindClockPaths(ClockEvalState& eval_state, const FastStaClockPathLimits& paths, const Bindings& bindings) -> void
+{
+  std::unordered_map<std::string_view, NodeId> endpoints;
+  for (NodeId id = 0; id < eval_state.branches.size(); ++id) {
+    const auto& branch = eval_state.branches[id];
+    if (branch.endpoint) {
+      endpoints.emplace(branch.input_pin, id);
+    }
+  }
+  std::vector<std::pair<NodeId, Signal>> pins;
+  pins.reserve(paths.pins.size());
+  for (const auto& name : paths.pins) {
+    const auto endpoint = endpoints.find(name);
+    const auto measured = bindings.pins.find(name);
+    pins.emplace_back(endpoint == endpoints.end() ? kNoNode : endpoint->second, signal(measured == bindings.pins.end() ? nullptr : measured->second));
+  }
+  const ClockForkWindows forks(eval_state.branches, bindings);
+  eval_state.clock_paths.reserve(paths.checks.size());
+  for (const auto& check : paths.checks) {
+    const auto& [late, late_signal] = pins[check.late_pin];
+    const auto& [early, early_signal] = pins[check.early_pin];
+    const auto high = static_cast<std::size_t>(check.late_edge == FastStaTransition::kFall);
+    const auto low = static_cast<std::size_t>(check.early_edge == FastStaTransition::kFall);
+    const auto has_edge = [](const Signal& point, std::size_t edge) -> bool { return (point.valid & (5U << edge)) == (5U << edge); };
+    auto& path = eval_state.clock_paths.emplace_back();
+    if (late != kNoNode && early != kNoNode && has_edge(late_signal, high) && has_edge(early_signal, low)) {
+      path = {.late = late, .early = early, .late_edge = high, .early_edge = low, .slack_at_zero_skew_ns = check.slack_at_zero_skew_ns, .timing = {}};
+      path.timing = path.measure(late_signal.arrival, early_signal.arrival);
+      path.fork_bound_ns = forks.bound(path, eval_state.branches, late_signal.arrival, early_signal.arrival);
+    }
+  }
 }
 
 }  // namespace
@@ -562,8 +789,13 @@ auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapp
     local_ownership = BuildDesignNetOwnership(design);
     resolved_ownership = &*local_ownership;
   }
-  if (!readBranches(clock, wrapper, facts, bind(design, clock, *graph, *resolved_ownership), *limits, eval_state)) {
+  const auto bindings = bind(design, clock, *graph, *resolved_ownership, sta, timing);
+  if (!readBranches(clock, wrapper, facts, bindings, *limits, eval_state)) {
     return std::nullopt;
+  }
+  const auto constraints = facts.path_limits.find({clock.get_clock_name(), clock.get_clock_net_name()});
+  if (constraints != facts.path_limits.end()) {
+    bindClockPaths(eval_state, constraints->second, bindings);
   }
   return eval_state;
 }

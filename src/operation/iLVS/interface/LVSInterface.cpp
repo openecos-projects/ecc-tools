@@ -478,6 +478,30 @@ void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data
       for (auto& [terminal_name, pin] : pin_list) {
         wrapRoutingDataPin(net_name, net_id, terminal_name, pin, false, false, def_data);
       }
+      auto& terminal_shape_idx_map = routing_graph->get_terminal_shape_idx_map();
+      std::vector<int32_t> pad_shape_idx_list;
+      for (const auto& [terminal_name, pin] : pin_list) {
+        if (pin == nullptr || pin->is_io_pin()) {
+          continue;
+        }
+        idb::IdbInstance* inst = pin->get_instance();
+        idb::IdbCellMaster* master = inst == nullptr ? nullptr : inst->get_cell_master();
+        if (inst == nullptr || !inst->has_placed() || master == nullptr || !master->is_pad()) {
+          continue;
+        }
+        auto shape_iter = terminal_shape_idx_map.find(terminal_name);
+        if (shape_iter != terminal_shape_idx_map.end() && !shape_iter->second.empty()) {
+          pad_shape_idx_list = shape_iter->second;
+          break;
+        }
+      }
+      if (!pad_shape_idx_list.empty()) {
+        for (const auto& [terminal_name, pin] : pin_list) {
+          if (pin != nullptr && pin->is_io_pin() && pin->get_port_box_list().empty() && !terminal_name.empty()) {
+            terminal_shape_idx_map.try_emplace(terminal_name, pad_shape_idx_list);
+          }
+        }
+      }
     }
   }
 }

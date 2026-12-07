@@ -71,6 +71,7 @@ class FastSTA
   // Owned clock topology and committed early/late timing states. The graph is
   // a value snapshot: callers may retain it after the context is erased.
   auto collectClockGraph(FastStaContextId context_id) const -> std::optional<FastStaClockGraph>;
+  auto collectClockPathLimits(FastStaContextId context_id) const -> std::optional<FastStaClockPathLimits>;
   auto resolveClockArcCell(FastStaContextId context_id, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
                            const std::string& output_port, FastStaLibertyCell& out) const -> bool;
   auto queryCapStatus(FastStaContextId context_id, FastStaNetId net_id) const -> std::optional<FastStaCapStatus>;

@@ -16,15 +16,21 @@
 // ***************************************************************************************
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <set>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "refinement/TARefinement.hpp"
+
 namespace irt {
+
+class Database;
 
 class TATrackTable
 {
@@ -49,10 +55,7 @@ class TATrackTable
     };
 
    private:
-    int64_t pack() const
-    {
-      return (static_cast<int64_t>(layer_idx) << 32) | static_cast<int64_t>(static_cast<uint32_t>(track_coord));
-    }
+    uint64_t pack() const { return (uint64_t{static_cast<uint32_t>(layer_idx)} << 32) | static_cast<uint32_t>(track_coord); }
   };
 
   struct Overlap
@@ -64,49 +67,110 @@ class TATrackTable
   TATrackTable() = default;
   ~TATrackTable() = default;
 
-  void clear();
-  void ripupNet(int32_t net_idx);
+  void clear(int32_t bucket_width = 0, Database* database = nullptr);
+  void releaseUsageForRefinement();
+  void beginWave();
+  bool hasWaveConflict(const Key& key, int32_t begin, int32_t end) const;
+  void ripupNet(int32_t net_idx, bool record_wave = false);
   Overlap getOverlap(const Key& key, int32_t begin, int32_t end, int32_t net_idx) const;
   std::set<int32_t> scanOverflow(double history_penalty);
+  std::set<int32_t> scanLocalOverflow(double history_penalty);
+  bool hasSpatialHistory() const { return has_spatial_history_; }
+  bool hasSpatialHistory(const Key& key) const;
+  double getLocalHistoryCost(const Key& key, const std::vector<std::pair<int32_t, int32_t>>& spans) const;
+  double getLocalHistoryCost(const Key& key, int32_t begin, int32_t end) const;
+  double getHistoryCost(const Key& key) const;
 
-  void addUsage(const Key& key, int32_t begin, int32_t end, int32_t net_idx)
+  struct UsageOrder
   {
-    if (begin > end) {
-      std::swap(begin, end);
-    }
-    if (begin == end) {
-      return;  // zero extent occupies nothing, and would be seen as live by the overflow sweep
-    }
-    Interval interval;
-    interval.begin = begin;
-    interval.end = end;
-    interval.net_idx = net_idx;
-    usage_[key].push_back(interval);
-    net_index_[net_idx].push_back(key);
-    dirty_key_set_.insert(key);
-  }
-
-  double getHistoryCost(const Key& key) const
-  {
-    auto history_iter = history_cost_.find(key);
-    if (history_iter == history_cost_.end()) {
-      return 0.0;
-    }
-    return history_iter->second;
-  }
+    uint64_t sequence;
+    uint64_t ordinal = 0;
+  };
+  uint64_t reserveUsageOrder(size_t count) { return std::exchange(next_sequence_, next_sequence_ + count); }
+  void addUsage(const Key& key, int32_t begin, int32_t end, int32_t net_idx, UsageOrder* order = nullptr, bool record_wave = false);
 
  private:
-  struct Interval
+  using Interval = TATrackInterval;
+  static constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
+  static constexpr uint32_t kFree = kNone - 1;
+  static constexpr int kBucketLevels = 3;
+  static constexpr int kMaxBucketSpan = 4;
+  int bucket_shift_ = 12;
+  uint64_t next_sequence_ = 0;
+
+  struct Entry
   {
-    int32_t begin = 0;
-    int32_t end = 0;
-    int32_t net_idx = -1;
+    Interval interval;
+    uint32_t bucket;
+    uint32_t prev;
+    uint32_t next;  // Wide bucket position or next free slot when unlinked.
+    UsageOrder order;
   };
 
-  std::unordered_map<Key, std::vector<Interval>, Key::Hash> usage_;
-  std::unordered_map<Key, double, Key::Hash> history_cost_;
-  std::unordered_map<int32_t, std::vector<Key>> net_index_;  // net -> its tracks, for rip up
-  std::unordered_set<Key, Key::Hash> dirty_key_set_;        // tracks changed since the last scan
+  struct Bucket
+  {
+    int32_t coordinate;
+    uint32_t head_idx;
+  };
+
+  struct TrackUsage
+  {
+    std::vector<Entry> intervals;
+    // Stable bucket heads and intrusive links keep net handles valid during rip-up.
+    std::array<std::vector<Bucket>, kBucketLevels> buckets;
+    std::vector<uint32_t> heads;
+    std::vector<uint32_t> wide_intervals;
+    uint32_t free_slot = kNone;
+    size_t active_count = 0;
+  };
+
+  struct TrackState
+  {
+    Key key;
+    uint8_t dirty = 0;
+    uint32_t wave_dirty_head = kNone;
+    uint64_t wave_epoch = 0;
+    double history_cost = 0.0;
+    std::unique_ptr<TASpatialHistory> spatial_history;
+    std::unique_ptr<TrackUsage> usage;
+  };
+  struct LayerTracks
+  {
+    std::vector<int32_t> coords;
+    std::vector<TrackState> tracks;
+    int64_t step = 0;
+  };
+  struct Handle
+  {
+    TrackState* track;
+    uint32_t slot;
+  };
+  struct WaveDirtyInterval
+  {
+    int32_t begin;
+    int32_t end;
+    uint32_t next;
+  };
+
+  int bucketShift(int level) const { return bucket_shift_ + 4 * level; }
+  uint32_t getBucket(TrackUsage& track, const Interval& interval);
+  const TrackState* findGridTrack(const Key& key) const;
+  const TrackState* findTrack(const Key& key) const;
+  TrackState& getOrCreateTrack(const Key& key);
+  bool isDenseNet(int32_t net_idx) const { return net_idx >= 0 && static_cast<size_t>(net_idx) < net_index_.size(); }
+  void recordWaveInterval(TrackState& state, int32_t begin, int32_t end);
+  void markDirty(TrackState& track);
+  void clearDirtyTracks();
+
+  std::vector<LayerTracks> layers_;
+  std::unordered_map<Key, TrackState, Key::Hash> off_grid_;
+  size_t dense_net_count_ = 0;
+  std::vector<std::vector<Handle>> net_index_;
+  std::unordered_map<int32_t, std::vector<Handle>> other_nets_;
+  std::vector<TrackState*> dirty_tracks_;
+  uint64_t wave_epoch_ = 0;
+  std::vector<WaveDirtyInterval> wave_dirty_intervals_;
+  bool has_spatial_history_ = false;
 };
 
 }  // namespace irt

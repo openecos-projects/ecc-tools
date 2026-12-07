@@ -102,6 +102,16 @@ class ScopedElectricalLimits
     return _clock_scoped.at(static_cast<std::size_t>(rule)).at(clock_path);
   }
 
+  [[nodiscard]] auto hasExplicitPortLimit(SdcElectricalRule rule, std::string_view port_name) const -> bool
+  {
+    const auto& entries = _by_scope.at(index(SdcElectricalScope::kPort));
+    const auto match = entries.find(port_name);
+    if (match == entries.end()) {
+      return false;
+    }
+    return std::ranges::any_of(match->second, [rule](const SdcElectricalLimit& limit) -> bool { return limit.rule == rule; });
+  }
+
   [[nodiscard]] auto resolve(SdcElectricalRule rule, const ElectricalPinId& pin, const LibertyElectricalPin& liberty, std::string_view clock, bool clock_path,
                              std::size_t edge, std::optional<double> configured = std::nullopt, std::optional<double> design = std::nullopt) const
       -> ResolvedElectricalLimit

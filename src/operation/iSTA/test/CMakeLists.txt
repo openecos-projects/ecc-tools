@@ -416,6 +416,6 @@ add_test(NAME ista_sdc_rebuild COMMAND test_ista_sdc_rebuild)
 set_tests_properties(ista_sdc_rebuild PROPERTIES TIMEOUT 60)
 
 add_executable(test_ista_clock_gating EXCLUDE_FROM_ALL clock_gating_test.cpp)
-target_link_libraries(test_ista_clock_gating PRIVATE ista_clock_checker ista_path_checker ista_delay_calculator ista_sdc ista_interface ista_data_exporter)
+target_link_libraries(test_ista_clock_gating PRIVATE ista_clock_checker ista_path_checker ista_delay_calculator ista_sdc ista_interface ista_data_exporter ista_timing_analyzer)
 add_test(NAME ista_clock_gating COMMAND test_ista_clock_gating)
 set_tests_properties(ista_clock_gating PROPERTIES TIMEOUT 30)
