@@ -227,6 +227,7 @@ void FPInterface::runSimpleFP()
   ReplayCaptureGuard replay_capture;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
+  _run_failed = true;
 
   DieBuilder::initInst();
   FPDB.build();
@@ -235,7 +236,6 @@ void FPInterface::runSimpleFP()
   IOPlacer::initInst();
   if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell && !FPIP.planDieForIO()) {
     FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping simple floorplan.");
-    _run_failed = true;
     IOPlacer::destroyInst();
     return;
   }
@@ -246,6 +246,7 @@ void FPInterface::runSimpleFP()
   outputFloorplan();
   outputIOPinList();
 
+  _run_failed = false;
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
   replay_capture.release();
 }
@@ -318,7 +319,8 @@ void FPInterface::debugInputMacro(std::map<std::string, std::any> config_map)
     std::istringstream stream(line);
     std::string name, orient;
     double x = 0.0, y = 0.0;
-    if (line.empty() || line.find_first_not_of(" \t\r") == std::string::npos || line[0] == '#') continue;
+    const size_t first_char = line.find_first_not_of(" \t\r");
+    if (first_char == std::string::npos || line[first_char] == '#') continue;
     if (!(stream >> name >> x >> y >> orient)) {
       FPLOG.error(Loc::current(), "Malformed macro placement at line ", line_num, " in '", path, "'.");
     }
@@ -921,6 +923,8 @@ void FPInterface::wrapRoutingLayerList()
     routing_layer.set_max_width(idb_routing_layer->get_max_width());
     routing_layer.set_min_area(std::max(idb_routing_layer->get_area(), 0));
     routing_layer.set_prefer_track_offset(idb_routing_layer->get_offset_prefer());
+    routing_layer.set_offset_x(idb_routing_layer->get_offset_x());
+    routing_layer.set_offset_y(idb_routing_layer->get_offset_y());
     routing_layer.set_spacing(idb_routing_layer->get_spacing(0));
     int32_t io_spacing = std::max(0, routing_layer.get_spacing());
     for (const auto* rule : idb_routing_layer->get_spacing_list()->get_spacing_list()) {
@@ -1178,6 +1182,42 @@ void FPInterface::outputInstanceNameChanges()
     return;
   }
   idb::IdbInstanceList* instance_list = dmInst->get_idb_design()->get_instance_list();
+  auto rename_everywhere = [&](const std::string& old_name, const std::string& new_name) {
+    idb::IdbInstance* instance = instance_list->find_instance(old_name);
+    if (instance == nullptr) {
+      return false;
+    }
+    std::vector<idb::IdbInstanceList*> sub_lists;
+    if (instance->get_pin_list() != nullptr) {
+      for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
+        if (pin == nullptr) {
+          continue;
+        }
+        if (pin->get_net() != nullptr && pin->get_net()->get_instance_list() != nullptr) {
+          idb::IdbInstanceList* sub = pin->get_net()->get_instance_list();
+          if (std::find(sub_lists.begin(), sub_lists.end(), sub) == sub_lists.end()) {
+            sub_lists.push_back(sub);
+          }
+        }
+        if (pin->get_special_net() != nullptr && pin->get_special_net()->get_instance_list() != nullptr) {
+          idb::IdbInstanceList* sub = pin->get_special_net()->get_instance_list();
+          if (std::find(sub_lists.begin(), sub_lists.end(), sub) == sub_lists.end()) {
+            sub_lists.push_back(sub);
+          }
+        }
+      }
+    }
+    if (!instance_list->rename_instance(old_name, new_name)) {
+      return false;
+    }
+    for (idb::IdbInstanceList* sub : sub_lists) {
+      if (sub->contains(old_name)) {
+        sub->rename_instance(old_name, new_name);
+      }
+    }
+    return true;
+  };
+
   std::vector<std::pair<std::string, std::string>> renames(rename_map.begin(), rename_map.end());
   std::vector<std::string> temporary_names;
   temporary_names.reserve(renames.size());
@@ -1186,14 +1226,23 @@ void FPInterface::outputInstanceNameChanges()
     while (instance_list->contains(temporary)) {
       temporary += "_";
     }
-    temporary_names.push_back(temporary);
-    if (!instance_list->rename_instance(renames[index].first, temporary)) {
+    if (!rename_everywhere(renames[index].first, temporary)) {
+      for (size_t rev = index; rev > 0; --rev) {
+        rename_everywhere(temporary_names[rev - 1], renames[rev - 1].first);
+      }
       FPLOG.error(Loc::current(), "Failed to rename IDB instance '", renames[index].first, "'.");
       return;
     }
+    temporary_names.push_back(temporary);
   }
   for (size_t index = 0; index < renames.size(); ++index) {
-    if (!instance_list->rename_instance(temporary_names[index], renames[index].second)) {
+    if (!rename_everywhere(temporary_names[index], renames[index].second)) {
+      for (size_t rev = index; rev > 0; --rev) {
+        rename_everywhere(renames[rev - 1].second, temporary_names[rev - 1]);
+      }
+      for (size_t rev = temporary_names.size(); rev > 0; --rev) {
+        rename_everywhere(temporary_names[rev - 1], renames[rev - 1].first);
+      }
       FPLOG.error(Loc::current(), "Failed to rename IDB instance '", renames[index].first, "' to '", renames[index].second, "'.");
       return;
     }
@@ -1301,24 +1350,37 @@ void FPInterface::outputTrackList()
   }
   idb_layout->get_track_grid_list()->reset();
 
+  const int32_t die_ll_x = idb_layout->get_die()->get_llx();
+  const int32_t die_ll_y = idb_layout->get_die()->get_lly();
+  const int32_t die_width = idb_layout->get_die()->get_width();
+  const int32_t die_height = idb_layout->get_die()->get_height();
   for (Track& track : FPDM.getDatabase().get_new_track_list()) {
     idb::IdbLayerRouting* routing_layer = dynamic_cast<idb::IdbLayerRouting*>(idb_layout->get_layers()->find_layer(track.get_layer_name()));
+    if (routing_layer == nullptr) {
+      continue;
+    }
 
-    idb::IdbTrackGrid* x_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
-    x_track_grid->add_layer_list(routing_layer);
-    routing_layer->add_track_grid(x_track_grid);
-    x_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionX);
-    x_track_grid->get_track()->set_pitch(track.get_x_pitch());
-    x_track_grid->get_track()->set_start(track.get_x_offset());
-    x_track_grid->set_track_number((idb_layout->get_die()->get_width() - track.get_x_offset()) / track.get_x_pitch());
+    if (track.get_x_pitch() > 0) {
+      idb::IdbTrackGrid* x_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
+      x_track_grid->add_layer_list(routing_layer);
+      routing_layer->add_track_grid(x_track_grid);
+      x_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionX);
+      x_track_grid->get_track()->set_pitch(track.get_x_pitch());
+      x_track_grid->get_track()->set_start(die_ll_x + track.get_x_offset());
+      const int32_t x_num = die_width > track.get_x_offset() ? ((die_width - 1 - track.get_x_offset()) / track.get_x_pitch() + 1) : 0;
+      x_track_grid->set_track_number(x_num);
+    }
 
-    idb::IdbTrackGrid* y_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
-    y_track_grid->add_layer_list(routing_layer);
-    routing_layer->add_track_grid(y_track_grid);
-    y_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionY);
-    y_track_grid->get_track()->set_pitch(track.get_y_pitch());
-    y_track_grid->get_track()->set_start(track.get_y_offset());
-    y_track_grid->set_track_number((idb_layout->get_die()->get_height() - track.get_y_offset()) / track.get_y_pitch());
+    if (track.get_y_pitch() > 0) {
+      idb::IdbTrackGrid* y_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
+      y_track_grid->add_layer_list(routing_layer);
+      routing_layer->add_track_grid(y_track_grid);
+      y_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionY);
+      y_track_grid->get_track()->set_pitch(track.get_y_pitch());
+      y_track_grid->get_track()->set_start(die_ll_y + track.get_y_offset());
+      const int32_t y_num = die_height > track.get_y_offset() ? ((die_height - 1 - track.get_y_offset()) / track.get_y_pitch() + 1) : 0;
+      y_track_grid->set_track_number(y_num);
+    }
   }
 }
 
@@ -1428,7 +1490,7 @@ void FPInterface::outputPGIOPinList()
     pg_net_types[pg_net.get_name()] = pg_net.get_type();
   }
 
-  std::map<std::string, std::vector<const Instance*>> pads_by_net;
+  std::map<std::string, std::vector<std::pair<const Instance*, std::string>>> pads_by_net;
   for (const Instance& instance : database.get_instance_list()) {
     if (!instance.get_placed() || instance.is_delete_instance()) {
       continue;
@@ -1438,30 +1500,74 @@ void FPInterface::outputPGIOPinList()
     if (net_name.empty() || pin_name.empty() || !pg_net_types.contains(net_name)) {
       continue;
     }
-    pads_by_net[net_name].push_back(&instance);
+    pads_by_net[net_name].emplace_back(&instance, pin_name);
+  }
+
+  std::map<std::string, std::set<std::pair<std::string, std::string>>> explicit_netlist_pins;
+  for (const Net& net : database.get_net_list()) {
+    if (!pg_net_types.contains(net.get_name())) {
+      continue;
+    }
+    for (const NetPin& pin : net.get_net_pin_list()) {
+      if (!pin.get_io()) {
+        explicit_netlist_pins[net.get_name()].emplace(pin.get_instance_name(), pin.get_pin_name());
+      }
+    }
+  }
+  for (const PGNet& pg_net : database.get_pg_net_list()) {
+    auto& net_pads = pads_by_net[pg_net.get_name()];
+    if (!net_pads.empty()) {
+      continue;
+    }
+    const auto& wildcard_pins = pg_net.get_instance_pin_name_list();
+    const auto explicit_iter = explicit_netlist_pins.find(pg_net.get_name());
+    for (const auto& [inst_name, pin_name] : pg_net.get_instance_pins()) {
+      auto idx_iter = database.get_instance_name_to_idx_map().find(inst_name);
+      if (idx_iter == database.get_instance_name_to_idx_map().end()) {
+        continue;
+      }
+      const Instance& instance = database.get_instance_list()[idx_iter->second];
+      if (!instance.get_placed() || instance.is_delete_instance() || instance.get_macro() || !instance.is_from_netlist()) {
+        continue;
+      }
+      auto master_iter = database.get_cell_master_map().find(instance.get_master_name());
+      if (master_iter == database.get_cell_master_map().end() || !master_iter->second.get_pad()) {
+        continue;
+      }
+      const bool is_wildcard_pin = std::find(wildcard_pins.begin(), wildcard_pins.end(), pin_name) != wildcard_pins.end();
+      const bool is_explicit_wire
+          = explicit_iter != explicit_netlist_pins.end() && explicit_iter->second.contains({inst_name, pin_name});
+      if (!is_wildcard_pin || is_explicit_wire) {
+        net_pads.emplace_back(&instance, pin_name);
+      }
+    }
   }
 
   for (auto& [net_name, pads] : pads_by_net) {
+    if (pads.empty()) {
+      continue;
+    }
     idb::IdbSpecialNet* idb_special_net = idb_design->get_special_net_list()->find_net(net_name);
     if (idb_special_net == nullptr) {
       continue;
     }
-    std::sort(pads.begin(), pads.end(),
-              [](const Instance* lhs, const Instance* rhs) { return lhs->get_name() < rhs->get_name(); });
+    std::sort(pads.begin(), pads.end(), [](const auto& lhs, const auto& rhs) {
+      return std::tie(lhs.first->get_name(), lhs.second) < std::tie(rhs.first->get_name(), rhs.second);
+    });
 
     std::vector<IOPort> ports;
     ports.reserve(pads.size());
-    for (const Instance* pad : pads) {
+    for (const auto& [pad, pin_name] : pads) {
       auto master_iter = database.get_cell_master_map().find(pad->get_master_name());
       if (master_iter == database.get_cell_master_map().end()) {
         FPLOG.warn(Loc::current(), "Cannot find master '", pad->get_master_name(), "' for PG IO pad '", pad->get_name(), "'.");
         continue;
       }
       const std::optional<IOPort> port = IOCellPlacer::buildEmbeddedPadPort(*pad, master_iter->second.get_pg_pin_shapes(),
-                                                                            pad->get_io_cell_pin_name(), /*prefer_non_core_port=*/true);
+                                                                            pin_name, /*prefer_non_core_port=*/true);
       if (!port.has_value()) {
         FPLOG.warn(Loc::current(), "No legal routing access rectangle for PG IO pin '", net_name, "' on PAD '", pad->get_name(), "/",
-                   pad->get_io_cell_pin_name(), "'.");
+                   pin_name, "'.");
         continue;
       }
       ports.push_back(*port);
@@ -1643,7 +1749,6 @@ void FPInterface::outputIOPinList()
 void FPInterface::outputIOInstancePlacement()
 {
   idb::IdbDesign* idb_design = dmInst->get_idb_design();
-  idb::IdbLayout* idb_layout = dmInst->get_idb_layout();
   for (Instance& instance : FPDM.getDatabase().get_instance_list()) {
     if (instance.is_delete_instance()) {
       idb_design->removeInstanceSafe(instance.get_name());
@@ -1652,26 +1757,19 @@ void FPInterface::outputIOInstancePlacement()
     if (!instance.is_placement_updated() || instance.get_macro()) {
       continue;
     }
-    // Reused ring cells may have been re-mastered in the local model (for
-    // example a filler index that now resolves to a narrower master).  The
-    // IDB instance still holds the previous master, which would make the DEF
-    // footprint disagree with the computed coordinates.
-    // Fillers are generated by iFP and never connected to nets, so it is safe
-    // to rebuild their pin list when the master changes.  Other instances are
-    // synced only when they have no pins at all.
-    const bool filler = instance.get_name().rfind("IO_FILL_", 0) == 0;
+    // Reused IO instances (fillers, corners, ring cells, or power pads) may be
+    // re-mastered on a subsequent floorplan pass. Use replaceInstanceMaster so
+    // any connected IdbNet / IdbSpecialNet pin pointers are cleanly unbound and
+    // rebound rather than left dangling.
     idb::IdbInstance* idb_instance = idb_design->get_instance_list()->find_instance(instance.get_name());
-    if (idb_instance != nullptr && (filler || idb_instance->get_pin_list()->get_pin_list().empty())
+    if (idb_instance != nullptr
         && (idb_instance->get_cell_master() == nullptr
             || idb_instance->get_cell_master()->get_name() != instance.get_master_name())) {
-      idb::IdbCellMaster* master = idb_layout->get_cell_master_list()->find_cell_master(instance.get_master_name());
-      if (master == nullptr) {
-        FPLOG.error(Loc::current(), "Cannot find cell master '", instance.get_master_name(), "' for IO instance '",
+      if (!idb_design->replaceInstanceMaster(instance.get_name(), instance.get_master_name(), /*preserve_connection=*/true)) {
+        FPLOG.error(Loc::current(), "Cannot replace cell master with '", instance.get_master_name(), "' for IO instance '",
                     instance.get_name(), "'.");
         continue;
       }
-      idb_instance->get_pin_list()->reset();
-      idb_instance->set_cell_master(master);
     }
     idb::IdbOrient orient = unwrapPlacementOrientation(instance.get_orient());
     if (orient == idb::IdbOrient::kNone) {
@@ -1746,6 +1844,12 @@ void FPInterface::outputMacroRouteHalo()
 
   idb::IdbLayers* idb_layer_list = dmInst->get_idb_layout()->get_layers();
   idb::IdbLayer* bottom_layer = idb_layer_list->get_bottom_routing_layer();
+  for (idb::IdbLayer* candidate : idb_layer_list->get_layers()) {
+    if (candidate != nullptr && candidate->is_routing()
+        && (bottom_layer == nullptr || candidate->get_order() < bottom_layer->get_order())) {
+      bottom_layer = candidate;
+    }
+  }
   if (bottom_layer == nullptr) {
     FPLOG.error(Loc::current(), "Failed to determine the bottom routing layer for macro route halos!");
     return;
@@ -1779,11 +1883,41 @@ void FPInterface::outputMacroRouteHalo()
       FPLOG.error(Loc::current(), "The macro '", instance.get_name(), "' has no cell master when outputting its route halo!");
       continue;
     }
-    idb::IdbLayer* top_layer = cell_master->get_top_layer();
+    idb::IdbLayer* top_layer = nullptr;
+    auto update_top_routing_layer = [&](idb::IdbLayer* candidate) {
+      if (candidate != nullptr && candidate->is_routing()
+          && (top_layer == nullptr || top_layer->get_order() < candidate->get_order())) {
+        top_layer = candidate;
+      }
+    };
+    for (idb::IdbTerm* term : cell_master->get_term_list()) {
+      if (term == nullptr) {
+        continue;
+      }
+      for (idb::IdbPort* port : term->get_port_list()) {
+        if (port == nullptr) {
+          continue;
+        }
+        for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
+          if (shape != nullptr) {
+            update_top_routing_layer(shape->get_layer());
+          }
+        }
+      }
+    }
+    for (idb::IdbObs* obs : cell_master->get_obs_list()) {
+      if (obs == nullptr) {
+        continue;
+      }
+      for (idb::IdbObsLayer* obs_layer : obs->get_obs_layer_list()) {
+        if (obs_layer != nullptr && obs_layer->get_shape() != nullptr) {
+          update_top_routing_layer(obs_layer->get_shape()->get_layer());
+        }
+      }
+    }
     for (idb::IdbLayerShape* obs_shape : idb_instance->get_obs_box_list()) {
-      idb::IdbLayer* obs_layer = obs_shape == nullptr ? nullptr : obs_shape->get_layer();
-      if (obs_layer != nullptr && obs_layer->is_routing() && (top_layer == nullptr || top_layer->get_order() < obs_layer->get_order())) {
-        top_layer = obs_layer;
+      if (obs_shape != nullptr) {
+        update_top_routing_layer(obs_shape->get_layer());
       }
     }
     if (top_layer == nullptr || !top_layer->is_routing() || top_layer->get_order() < bottom_layer->get_order()) {
