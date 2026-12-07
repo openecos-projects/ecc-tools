@@ -8,7 +8,7 @@ PA 从 Database 读取 pin 几何、障碍、层轨道和 via 规则，为 pin �
 
 | 维护主题 | 主要入口 | 主要数据 |
 | --- | --- | --- |
-| 候选 AP、目标坐标 | initAccessPointList、getLegalShapeList、getAccessPointList、buildPinTargetCoordList | PAPin、PALegalShape、AccessPoint |
+| 候选 AP、目标坐标 | prepareAccessPoints、initAccessPointList、getLegalShapeList、getAccessPointList、buildPinTargetCoordList | PAPin、PALegalShape、AccessPoint |
 | 迭代、分块与归属 | routePAModel、buildPinOwner、buildBoxSchedule、splitPAResult | PAModel、PABoxId |
 | 环境与任务导入 | buildPAEnvironment、initPATaskList、initPATaskResult | PABox、PATask、PATaskResult |
 | 图搜索、via 与 AP 选择 | routePATask、expandSearching、selectAccessPoint、getRoutingSegmentList | PARouteState、PANode |
@@ -20,8 +20,8 @@ PA 从 Database 读取 pin 几何、障碍、层轨道和 via 规则，为 pin �
 
 ```text
 access
-  initPAModel -> setPAComParam
-  initAccessPointList(false) -> buildAccessPointRTree
+  initPAModel
+  prepareAccessPoints(kFrontViaMaster)
   routePAModel
     对每组 PAIterParam：
       setPAIterParam
@@ -30,7 +30,7 @@ access
       updateViolation -> updatePAModel -> freePABoxMap
       updateBestResult -> summary / CSV
     违例清零可提前结束
-    首轮结束但还需下一轮时：刷新带 via 候选的 AP，再重建 AP RTree
+    首轮结束但还需下一轮时调用 prepareAccessPoints(kWithOtherViaMasters)
     selectBestResult(model)
   uploadAccessPoint -> uploadAccessResult -> uploadAccessPatch -> uploadViolation
 ```
@@ -119,12 +119,12 @@ patch state 仍在末尾调用 `release`。`release` 不调用需要访问 visit
 
 候选准备分为层选择、收缩与障碍裁剪、AP 枚举与选择、target 生成四步。
 
-- Core pin 按层号降序尝试；非 core pin 优先奇数层，同类再按层号降序。
+- Core pin 从高层往低层尝试。非 core pin 优先尝试与开口方向匹配的首选连接层，其余先奇数层、再偶数层，同类按层号降序。
 - 收缩尺寸取 wire 半宽与 via enclosure 半尺寸的较大值。
 - 障碍查询按指定层顺序执行；两次查询都使用原始收缩窗口，不用中途裁剪后的窗口。
 - 裁剪若得到空集合，保留上一份非空候选并停止继续裁剪。
-- 默认 AP 模式允许退回原始 pin shape；指定 via 模式本身不做这个退回。
-- Via 模式生成不到 AP 时，initAccessPointList 再尝试默认模式；最终仍为空则报错。
+- `kFrontViaMaster` 生成的 AP 将候选 via 列表留空，布线换层时取对应层对 via master 列表的首项。生成候选时允许退回原始 pin shape。
+- `kWithOtherViaMasters` 为 core pin 尝试首选及额外的 via master。若未生成 AP，`initAccessPointList` 会再按 `kFrontViaMaster` 的方式生成，最终仍为空则报错。
 
 `buildPinTargetCoordList` 按 source layer 收集 AP 窗口，
 `buildLayerTargetCoordList` 先按 x 合并 y 区间，再枚举 source layer 的 track 坐标，

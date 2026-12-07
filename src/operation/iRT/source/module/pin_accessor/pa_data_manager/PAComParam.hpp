@@ -41,9 +41,10 @@ class PAComParam
   void set_ap_per_via_master(const int32_t ap_per_via_master) { _ap_per_via_master = ap_per_via_master; }
 
  private:
-  int32_t _max_candidate_point_num = 0;
-  int32_t _extra_via_master_num = 0;
-  int32_t _ap_per_via_master = 0;
+  int32_t _max_candidate_point_num = 20;
+  // Keep the front via master plus two deterministic alternatives.
+  int32_t _extra_via_master_num = 2;
+  int32_t _ap_per_via_master = 8;
 };
 
 }  // namespace irt

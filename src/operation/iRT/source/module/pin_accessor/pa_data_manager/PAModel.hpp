@@ -36,7 +36,7 @@ class PAModel
 
   PAModel() = default;
   // getter
-  PAComParam& get_pa_com_param() { return _pa_com_param; }
+  const PAComParam& get_pa_com_param() const { return _pa_com_param; }
   std::vector<PANet>& get_pa_net_list() { return _pa_net_list; }
   bool get_initial_routing() const { return _initial_routing; }
   int32_t get_iter() const { return _iter; }
@@ -55,20 +55,6 @@ class PAModel
   std::vector<Violation>& get_best_route_violation_list() { return _best_route_violation_list; }
   bool get_best_result_valid() const { return _best_result_valid; }
   // setter
-  void set_pa_com_param(const PAComParam& pa_com_param) { _pa_com_param = pa_com_param; }
-  void set_pa_net_list(const std::vector<PANet>& pa_net_list) { set_pa_net_list(std::vector<PANet>(pa_net_list)); }
-  void set_pa_net_list(std::vector<PANet>&& pa_net_list)
-  {
-    _pa_net_list = std::move(pa_net_list);
-    _net_pin_access_results.resize(_pa_net_list.size());
-    _best_net_pin_access_results.resize(_pa_net_list.size());
-#pragma omp parallel for schedule(dynamic, 256)
-    for (size_t net_idx = 0; net_idx < _pa_net_list.size(); net_idx++) {
-      size_t pin_count = _pa_net_list[net_idx].get_pa_pin_list().size();
-      _net_pin_access_results[net_idx].resize(pin_count);
-      _best_net_pin_access_results[net_idx].resize(pin_count);
-    }
-  }
   void set_initial_routing(const bool initial_routing) { _initial_routing = initial_routing; }
   void set_iter(const int32_t iter) { _iter = iter; }
   void set_pa_iter_param(const PAIterParam& pa_iter_param) { _pa_iter_param = pa_iter_param; }

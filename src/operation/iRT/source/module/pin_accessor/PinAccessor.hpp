@@ -24,7 +24,6 @@
 #include "Database.hpp"
 #include "Net.hpp"
 #include "PABoxId.hpp"
-#include "PAComParam.hpp"
 #include "PAIterParam.hpp"
 #include "PAModel.hpp"
 #include "PANet.hpp"
@@ -99,18 +98,26 @@ class PinAccessor
   void patchPATask(PABox& pa_box, PATask* pa_task);
 
   // Model and candidate preparation.
+  using ViaMastersByLayer = std::map<int32_t, std::vector<ViaMaster*>>;
+
+  enum class CandidateMode
+  {
+    kFrontViaMaster,
+    kWithOtherViaMasters
+  };
+
   PAModel initPAModel();
-  std::vector<PANet> convertToPANetList(std::vector<Net>& net_list);
   void convertToPANet(Net& net, PANet& pa_net);
-  void setPAComParam(PAModel& pa_model);
-  void initAccessPointList(PAModel& pa_model, bool enable_via_candidates);
-  std::vector<PALegalShape> getLegalShapeList(int32_t net_idx, PAPin& pa_pin, const std::map<int32_t, std::vector<ViaMaster*>>& selected_via_master_list_map);
-  std::vector<PALegalShape> getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* via_master);
-  PlanarRect getDefaultAccessEnclosure(int32_t curr_layer_idx, int32_t target_layer_idx);
-  std::array<int32_t, 2> getAccessObstacleLayerList(int32_t curr_layer_idx, ViaMaster* via_master);
-  std::vector<PlanarRect> getAccessObstacleList(int32_t curr_net_idx, int32_t curr_layer_idx, int32_t obs_layer_idx,
-                                                const std::vector<PlanarRect>& shrinked_rect_list, ViaMaster* via_master);
-  std::vector<AccessPoint> getAccessPointList(PAModel& pa_model, int32_t pin_idx, std::vector<PALegalShape>& legal_shape_list);
+  void prepareAccessPoints(PAModel& pa_model, CandidateMode mode);
+  void initAccessPointList(PAModel& pa_model, CandidateMode mode);
+  std::vector<PALegalShape> getLegalShapeList(int32_t net_idx, const PAPin& pa_pin, const ViaMastersByLayer& via_masters);
+  std::vector<PALegalShape> getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* candidate_via);
+  std::array<int32_t, 2> getAccessLayerPair(int32_t pin_layer_idx, const ViaMaster* candidate_via);
+  const ViaMaster* getFrontViaMaster(const std::array<int32_t, 2>& access_layers);
+  LayerRect getAccessEnclosure(const ViaMaster* access_via, int32_t layer_idx);
+  std::vector<PlanarRect> getAccessObstacleList(int32_t curr_net_idx, int32_t pin_layer_idx, const LayerRect& obstacle_enclosure,
+                                                const std::vector<PlanarRect>& shrinked_rect_list);
+  std::vector<AccessPoint> getAccessPointList(const PAComParam& pa_com_param, int32_t pin_idx, const std::vector<PALegalShape>& legal_shape_list);
   std::vector<int32_t> getCandidateAxisCoordList(int32_t ll, int32_t ur, int32_t manufacture_grid, const std::vector<int32_t>& track_list);
   std::vector<PACandidateAccessPoint> getRankedAccessPointList(const std::map<LayerCoord, int32_t, CmpLayerCoordByXASC>& coord_track_num_map);
   std::vector<AccessPoint> selectViaAccessPointList(
@@ -124,7 +131,6 @@ class PinAccessor
   void buildLayerTargetCoordList(RoutingLayer& source_layer, int32_t target_layer_idx, const std::vector<PlanarRect>& region_list,
                                  std::vector<LayerCoord>& target_coord_list);
   std::vector<ViaMaster*> getSelectedViaMasterList(PAModel& pa_model, int32_t routing_layer_idx);
-  PlanarRect getViaEnclosure(ViaMaster& via_master, int32_t routing_layer_idx);
   void uniformSampleCoordList(std::vector<LayerCoord>& layer_coord_list, int32_t max_candidate_point_num);
   void buildAccessPointRTree(PAModel& pa_model);
 
