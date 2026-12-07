@@ -10,6 +10,19 @@ add_subdirectory(flute3)
 if(NOT DEFINED PYBIND11_FINDPYTHON)
     set(PYBIND11_FINDPYTHON ON CACHE BOOL "Use CMake FindPython for bundled pybind11")
 endif()
+if(PYBIND11_FINDPYTHON AND NOT Python_FOUND AND NOT Python3_FOUND)
+    # Find Python here so the bundled pybind11 reuses this result instead of
+    # requesting the full Development component, which also requires
+    # Development.Embed (an embeddable libpython) that the manylinux build
+    # images do not ship. The py_* extension modules only need the
+    # Development.Module headers. Promote the imported targets to global so the
+    # pybind11_add_module calls outside this directory can link them.
+    find_package(Python 3.6 REQUIRED COMPONENTS Interpreter Development.Module)
+    set_property(TARGET Python::Interpreter PROPERTY IMPORTED_GLOBAL TRUE)
+    if(TARGET Python::Module)
+        set_property(TARGET Python::Module PROPERTY IMPORTED_GLOBAL TRUE)
+    endif()
+endif()
 add_subdirectory(pybind11)
 add_subdirectory(lefdef EXCLUDE_FROM_ALL)
 add_subdirectory(salt)
