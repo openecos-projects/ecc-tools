@@ -1561,7 +1561,9 @@ int32_t DefRead::parse_pdn_wire(defiNet* def_net, IdbSpecialWireList* wire_list)
             //---------------tbd----------------
             IdbVia* via_new = segment->copy_via(via);
             if (via_new != nullptr) {
-              via_new->set_coordinate(segment->get_point_start());
+              IdbCoordinate<int32_t>* point_end
+                  = segment->get_point_num() > 0 ? segment->get_point(segment->get_point_num() - 1) : segment->get_point_start();
+              via_new->set_coordinate(point_end);
             }
             break;
           }
