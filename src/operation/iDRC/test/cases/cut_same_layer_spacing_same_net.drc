@@ -1,0 +1,10 @@
+# Same-net cuts use their own spacing: 50 apart passes a 20 same-net rule
+# even though the general 60 rule would flag them.
+case cut_same_layer_spacing_same_net
+die 0 0 10000 10000
+routing M1 dir=H pitch=200 spacing=90
+cut V1 spacing=60 same_net_spacing=20
+result n1 V1 0 0 100 100
+result n1 V1 150 0 250 100
+check same_layer_cut_spacing
+expect none

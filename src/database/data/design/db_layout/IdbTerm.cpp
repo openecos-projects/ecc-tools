@@ -230,6 +230,11 @@ bool IdbTerm::is_multi_layer()
   std::set<std::string> layer_sum;
   for (IdbPort* port : _port_list) {
     for (IdbLayerShape* layer_shape : port->get_layer_shape()) {
+      // A shape without a layer comes from a layer that failed to parse; it
+      // names no layer and must not be dereferenced.
+      if (layer_shape == nullptr || layer_shape->get_layer() == nullptr) {
+        continue;
+      }
       layer_sum.insert(layer_shape->get_layer()->get_name());
     }
   }
