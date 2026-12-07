@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <numeric>
+
 #include "Direction.hpp"
 #include "EXTPlanarRect.hpp"
 #include "GridMap.hpp"
@@ -1341,7 +1343,7 @@ class Utility
 #if 1  // 与Axis有关的计算
 
   // 如果与边缘相交,则取内的,不取边缘上
-  static PlanarRect getOpenGCellGridRect(const PlanarRect& real_rect, ScaleAxis& gcell_axis)
+  static PlanarRect getOpenGCellGridRect(const PlanarRect& real_rect, const ScaleAxis& gcell_axis)
   {
     int32_t real_ll_x = real_rect.get_ll_x();
     int32_t real_ur_x = real_rect.get_ur_x();
@@ -1400,7 +1402,7 @@ class Utility
     return getClosedGCellGridRect(real_rect, gcell_axis);
   }
 
-  static PlanarCoord getGCellGridCoordByBBox(const PlanarCoord& real_coord, ScaleAxis& gcell_axis, EXTPlanarRect& bounding_box)
+  static PlanarCoord getGCellGridCoordByBBox(const PlanarCoord& real_coord, const ScaleAxis& gcell_axis, const EXTPlanarRect& bounding_box)
   {
     return PlanarCoord(
         (real_coord.get_x() == bounding_box.get_real_ur_x() ? bounding_box.get_grid_ur_x() : getGCellGridLB(real_coord.get_x(), gcell_axis.get_x_grid_list())),
@@ -1408,7 +1410,7 @@ class Utility
   }
 
   // [ll , ur)
-  static int32_t getGCellGridLB(const int32_t real_coord, std::vector<ScaleGrid>& gcell_grid_list)
+  static int32_t getGCellGridLB(const int32_t real_coord, const std::vector<ScaleGrid>& gcell_grid_list)
   {
     if (gcell_grid_list.empty()) {
       RTLOG.error(Loc::current(), "The gcell grid list is empty!");
@@ -1419,9 +1421,16 @@ class Utility
     if (gcell_grid_list.back().get_end_line() < real_coord) {
       RTLOG.error(Loc::current(), "The gcell grid '", gcell_grid_list.back().get_end_line(), "' < real coord '", real_coord, "'!");
     }
+    if (gcell_grid_list.size() == 1 && gcell_grid_list.front().get_step_length() > 0) {
+      const auto& grid = gcell_grid_list.front();
+      if (real_coord == grid.get_end_line()) {
+        return grid.get_step_num() - 1;
+      }
+      return (int64_t(real_coord) - grid.get_start_line()) / grid.get_step_length();
+    }
     // gcell_grid_list 要求有序
     int32_t gcell_grid_idx = 0;
-    for (ScaleGrid& gcell_grid : gcell_grid_list) {
+    for (const ScaleGrid& gcell_grid : gcell_grid_list) {
       int32_t start_line = gcell_grid.get_start_line();
       int32_t step_length = gcell_grid.get_step_length();
       int32_t end_line = gcell_grid.get_end_line();
@@ -1438,7 +1447,7 @@ class Utility
   }
 
   // (ll , ur]
-  static int32_t getGCellGridRT(const int32_t real_coord, std::vector<ScaleGrid>& gcell_grid_list)
+  static int32_t getGCellGridRT(const int32_t real_coord, const std::vector<ScaleGrid>& gcell_grid_list)
   {
     if (gcell_grid_list.empty()) {
       RTLOG.error(Loc::current(), "The gcell grid list is empty!");
@@ -1449,9 +1458,26 @@ class Utility
     if (gcell_grid_list.back().get_end_line() < real_coord) {
       RTLOG.error(Loc::current(), "The gcell grid '", gcell_grid_list.back().get_end_line(), "' < real coord '", real_coord, "'!");
     }
+    if (gcell_grid_list.size() == 1 && gcell_grid_list.front().get_step_length() > 0) {
+      const auto& grid = gcell_grid_list.front();
+      if (real_coord == grid.get_start_line()) {
+        return 0;
+      }
+      const int64_t offset = int64_t(real_coord) - grid.get_start_line();
+      const int32_t step = grid.get_step_length();
+      const int32_t quotient = offset / step;
+      // At the strict 1e-5 tolerance boundary, use the floating-point isInteger test to resolve rounding.
+      constexpr int64_t tolerance_scale = 100000;
+      static_assert(RT_ERROR == 1.0 / tolerance_scale);
+      const int64_t scaled_remainder = (offset % step) * tolerance_scale;
+      if (scaled_remainder == step) {
+        return quotient - isInteger(static_cast<double>(offset) / step);
+      }
+      return quotient - (scaled_remainder < step);
+    }
     // gcell_grid_list 要求有序
     int32_t gcell_grid_idx = 0;
-    for (ScaleGrid& gcell_grid : gcell_grid_list) {
+    for (const ScaleGrid& gcell_grid : gcell_grid_list) {
       int32_t start_line = gcell_grid.get_start_line();
       int32_t step_length = gcell_grid.get_step_length();
       int32_t end_line = gcell_grid.get_end_line();
@@ -1550,12 +1576,12 @@ class Utility
   /**
    * 计算边界包含的刻度列表,如果边界与刻度重合,那么也会包含在内
    */
-  static std::vector<int32_t> getScaleList(int32_t begin_line, int32_t end_line, std::vector<ScaleGrid>& scale_grid_list)
+  static std::vector<int32_t> getScaleList(int32_t begin_line, int32_t end_line, const std::vector<ScaleGrid>& scale_grid_list)
   {
     swapByASC(begin_line, end_line);
 
     std::vector<int32_t> scale_line_list;
-    for (ScaleGrid& scale_grid : scale_grid_list) {
+    for (const ScaleGrid& scale_grid : scale_grid_list) {
       if (scale_grid.get_step_length() == 0) {
         if (begin_line <= scale_grid.get_start_line() && scale_grid.get_start_line() <= end_line) {
           scale_line_list.push_back(scale_grid.get_start_line());
@@ -1643,8 +1669,13 @@ class Utility
 
   static PlanarRect getTrackGrid(const PlanarRect& real_rect, ScaleAxis& track_axis)
   {
-    std::array<int32_t, 4> x_range = getTrackIndexRange(track_axis.get_x_scale_list(), real_rect.get_ll_x(), real_rect.get_ur_x());
-    std::array<int32_t, 4> y_range = getTrackIndexRange(track_axis.get_y_scale_list(), real_rect.get_ll_y(), real_rect.get_ur_y());
+    return getTrackGrid(real_rect, track_axis.get_x_scale_list(), track_axis.get_y_scale_list());
+  }
+
+  static PlanarRect getTrackGrid(const PlanarRect& real_rect, const std::vector<int32_t>& x_coords, const std::vector<int32_t>& y_coords)
+  {
+    std::array<int32_t, 4> x_range = getTrackIndexRange(x_coords, real_rect.get_ll_x(), real_rect.get_ur_x());
+    std::array<int32_t, 4> y_range = getTrackIndexRange(y_coords, real_rect.get_ll_y(), real_rect.get_ur_y());
 
     PlanarRect grid_rect;
     if (x_range[1] == -1 || y_range[1] == -1) {
@@ -1659,8 +1690,14 @@ class Utility
 
   static std::array<TrackGridOrientation, 5> getTrackGridOrientationList(const PlanarRect& real_rect, ScaleAxis& track_axis)
   {
-    std::array<int32_t, 4> x = getTrackIndexRange(track_axis.get_x_scale_list(), real_rect.get_ll_x(), real_rect.get_ur_x());
-    std::array<int32_t, 4> y = getTrackIndexRange(track_axis.get_y_scale_list(), real_rect.get_ll_y(), real_rect.get_ur_y());
+    return getTrackGridOrientationList(real_rect, track_axis.get_x_scale_list(), track_axis.get_y_scale_list());
+  }
+
+  static std::array<TrackGridOrientation, 5> getTrackGridOrientationList(const PlanarRect& real_rect, const std::vector<int32_t>& x_coords,
+                                                                       const std::vector<int32_t>& y_coords)
+  {
+    std::array<int32_t, 4> x = getTrackIndexRange(x_coords, real_rect.get_ll_x(), real_rect.get_ur_x());
+    std::array<int32_t, 4> y = getTrackIndexRange(y_coords, real_rect.get_ll_y(), real_rect.get_ur_y());
     return {TrackGridOrientation(PlanarRect(x[0], y[1], x[0], y[2]), {Orientation::kEast}),
             TrackGridOrientation(PlanarRect(x[3], y[1], x[3], y[2]), {Orientation::kWest}),
             TrackGridOrientation(PlanarRect(x[1], y[0], x[2], y[0]), {Orientation::kNorth}),
@@ -1801,31 +1838,26 @@ class Utility
   static MTree<LayerCoord> getTreeByFullFlow(std::vector<LayerCoord>& candidate_root_coord_list, std::vector<Segment<LayerCoord>>& segment_list,
                                              std::map<LayerCoord, std::set<int32_t>, CmpLayerCoordByXASC>& key_coord_pin_map)
   {
-    // 判断是否有斜线段
-    if (!passCheckingOblique(segment_list)) {
-      RTLOG.error(Loc::current(), "There are oblique segments in segment_list!");
+    const auto& tree = buildFullFlow(candidate_root_coord_list, segment_list, key_coord_pin_map);
+    return materializeTree(tree);
+  }
+
+  static std::vector<Segment<LayerCoord>> getMergedSegmentListByFullFlow(std::vector<LayerCoord>& candidate_root_coord_list,
+                                                                         std::vector<Segment<LayerCoord>>& segment_list,
+                                                                         std::map<LayerCoord, std::set<int32_t>, CmpLayerCoordByXASC>& key_coord_pin_map)
+  {
+    auto& tree = buildFullFlow(candidate_root_coord_list, segment_list, key_coord_pin_map);
+    std::vector<Segment<LayerCoord>> segments;
+    segments.reserve(tree.order.size() - 1);
+    tree.order.assign(1, tree.root);
+    for (size_t i = 0; i < tree.order.size(); ++i) {
+      const int32_t node = tree.order[i];
+      for (int32_t child = tree.first_child[node]; child != -1; child = tree.next[child]) {
+        segments.emplace_back(tree.coords[node], tree.coords[child]);
+        tree.order.push_back(child);
+      }
     }
-    // 删除点线段
-    erasePointSegment(segment_list);
-    // 融合重叠的线段
-    mergeOverlapSegment(segment_list, key_coord_pin_map);
-    // 从候选的root坐标列表中得到树root结点
-    LayerCoord root_value = getRootCoord(candidate_root_coord_list, segment_list, key_coord_pin_map);
-    // 构建坐标树
-    MTree<LayerCoord> coord_tree = getTreeBySegList(root_value, segment_list);
-    // 删除无效(没有关键坐标的子树)的结点
-    eraseInvalidNode(coord_tree, key_coord_pin_map);
-    // 融合中间(平面进行切点融合,通孔进行层切割)结点
-    mergeMiddleNode(coord_tree, key_coord_pin_map);
-    // 检查树中是否有斜线
-    if (!passCheckingOblique(coord_tree)) {
-      RTLOG.error(Loc::current(), "There are oblique segments in tree!");
-    }
-    // 检查树是否到达所有的关键坐标
-    if (!passCheckingConnectivity(coord_tree, key_coord_pin_map)) {
-      RTLOG.error(Loc::current(), "The key points unreachable!");
-    }
-    return coord_tree;
+    return segments;
   }
 
   // 判断是否有斜线
@@ -1843,124 +1875,78 @@ class Utility
   // 删除点线段
   static void erasePointSegment(std::vector<Segment<LayerCoord>>& segment_list)
   {
-    std::vector<Segment<LayerCoord>> new_segment_list;
-    for (Segment<LayerCoord>& segment : segment_list) {
-      if (segment.get_first() == segment.get_second()) {
-        continue;
-      }
-      new_segment_list.push_back(segment);
-    }
-    segment_list = new_segment_list;
+    std::erase_if(segment_list, [](const auto& segment) { return segment.get_first() == segment.get_second(); });
   }
 
-  // 融合重叠的线段
+  // Split at all coordinates on the same layer, including coordinates on other tracks.
   static void mergeOverlapSegment(std::vector<Segment<LayerCoord>>& segment_list,
                                   std::map<LayerCoord, std::set<int32_t>, CmpLayerCoordByXASC>& key_coord_pin_map)
   {
-    auto getListByBound = [](const std::set<int32_t>& set, int32_t lower_bound, int32_t upper_bound) {
-      return std::vector<int32_t>(set.lower_bound(lower_bound), set.upper_bound(upper_bound));
+    using Cut = std::pair<int32_t, int32_t>;
+    using Segments = std::vector<Segment<LayerCoord>>;
+    struct Scratch
+    {
+      std::vector<Cut> x_cuts, y_cuts;
+      Segments horizontal, vertical, vias;
     };
-
-    std::vector<Segment<LayerCoord>> h_segment_list;
-    std::vector<Segment<LayerCoord>> v_segment_list;
-    std::vector<Segment<LayerCoord>> p_segment_list;
-
-    for (Segment<LayerCoord>& segment : segment_list) {
-      if (isHorizontal(segment.get_first(), segment.get_second())) {
-        h_segment_list.push_back(segment);
-      } else if (isVertical(segment.get_first(), segment.get_second())) {
-        v_segment_list.push_back(segment);
-      } else if (isProximal(segment.get_first(), segment.get_second())) {
-        p_segment_list.push_back(segment);
+    static thread_local Scratch work;
+    auto& [x_cuts, y_cuts, horizontal, vertical, vias] = work;
+    x_cuts.clear();
+    y_cuts.clear();
+    horizontal.clear();
+    vertical.clear();
+    vias.clear();
+    const auto add_cuts = [&](const LayerCoord& coord) {
+      x_cuts.emplace_back(coord.get_layer_idx(), coord.get_x());
+      y_cuts.emplace_back(coord.get_layer_idx(), coord.get_y());
+    };
+    for (const auto& segment : segment_list) {
+      const auto& first = segment.get_first();
+      const auto& second = segment.get_second();
+      if (isHorizontal(first, second) || isVertical(first, second)) {
+        add_cuts(first);
+        add_cuts(second);
+      } else if (isProximal(first, second)) {
+        const int32_t below = std::min(first.get_layer_idx(), second.get_layer_idx());
+        const int32_t above = std::max(first.get_layer_idx(), second.get_layer_idx());
+        for (int32_t layer = below; layer < above; ++layer) {
+          const LayerCoord a(first.get_planar_coord(), layer);
+          const LayerCoord b(first.get_planar_coord(), layer + 1);
+          vias.emplace_back(a, b);
+          add_cuts(a);
+          add_cuts(b);
+        }
       }
     }
-    // 先切柱子
-    std::vector<Segment<LayerCoord>> p_segment_list_temp;
-    for (Segment<LayerCoord>& p_segment : p_segment_list) {
-      PlanarCoord& planar_coord = p_segment.get_first().get_planar_coord();
-      int32_t first_layer_idx = p_segment.get_first().get_layer_idx();
-      int32_t second_layer_idx = p_segment.get_second().get_layer_idx();
-      swapByASC(first_layer_idx, second_layer_idx);
-      for (int32_t layer_idx = first_layer_idx; layer_idx < second_layer_idx; layer_idx++) {
-        p_segment_list_temp.emplace_back(LayerCoord(planar_coord, layer_idx), LayerCoord(planar_coord, layer_idx + 1));
+    for (const auto& [coord, pins] : key_coord_pin_map) {
+      add_cuts(coord);
+    }
+    for (auto* cuts : {&x_cuts, &y_cuts}) {
+      std::ranges::sort(*cuts);
+      cuts->erase(std::unique(cuts->begin(), cuts->end()), cuts->end());
+    }
+    for (const auto& segment : segment_list) {
+      const auto& first = segment.get_first();
+      const auto& second = segment.get_second();
+      const bool is_horizontal = isHorizontal(first, second);
+      if (!is_horizontal && !isVertical(first, second)) {
+        continue;
+      }
+      const int32_t layer = first.get_layer_idx();
+      const auto& cuts = is_horizontal ? x_cuts : y_cuts;
+      int32_t lo = is_horizontal ? first.get_x() : first.get_y();
+      int32_t hi = is_horizontal ? second.get_x() : second.get_y();
+      swapByASC(lo, hi);
+      auto cut = std::lower_bound(cuts.begin(), cuts.end(), Cut(layer, lo));
+      const auto end = std::upper_bound(cut, cuts.end(), Cut(layer, hi));
+      for (; end - cut > 1; ++cut) {
+        if (is_horizontal) {
+          horizontal.emplace_back(LayerCoord(cut->second, first.get_y(), layer), LayerCoord((cut + 1)->second, first.get_y(), layer));
+        } else {
+          vertical.emplace_back(LayerCoord(first.get_x(), cut->second, layer), LayerCoord(first.get_x(), (cut + 1)->second, layer));
+        }
       }
     }
-    p_segment_list = p_segment_list_temp;
-
-    // 初始化平面切点
-    std::map<int32_t, std::set<int32_t>> x_cut_set_map;
-    std::map<int32_t, std::set<int32_t>> y_cut_set_map;
-    for (Segment<LayerCoord>& h_segment : h_segment_list) {
-      LayerCoord& first_coord = h_segment.get_first();
-      LayerCoord& second_coord = h_segment.get_second();
-      int32_t layer_idx = first_coord.get_layer_idx();
-
-      x_cut_set_map[layer_idx].insert(first_coord.get_x());
-      x_cut_set_map[layer_idx].insert(second_coord.get_x());
-      y_cut_set_map[layer_idx].insert(first_coord.get_y());
-    }
-    for (Segment<LayerCoord>& v_segment : v_segment_list) {
-      LayerCoord& first_coord = v_segment.get_first();
-      LayerCoord& second_coord = v_segment.get_second();
-      int32_t layer_idx = first_coord.get_layer_idx();
-
-      y_cut_set_map[layer_idx].insert(first_coord.get_y());
-      y_cut_set_map[layer_idx].insert(second_coord.get_y());
-      x_cut_set_map[layer_idx].insert(first_coord.get_x());
-    }
-    for (Segment<LayerCoord>& p_segment : p_segment_list) {
-      LayerCoord& first_coord = p_segment.get_first();
-      int32_t first_layer_idx = first_coord.get_layer_idx();
-
-      LayerCoord& second_coord = p_segment.get_second();
-      int32_t second_layer_idx = second_coord.get_layer_idx();
-
-      x_cut_set_map[first_layer_idx].insert(first_coord.get_x());
-      y_cut_set_map[first_layer_idx].insert(first_coord.get_y());
-      x_cut_set_map[second_layer_idx].insert(second_coord.get_x());
-      y_cut_set_map[second_layer_idx].insert(second_coord.get_y());
-    }
-    for (auto& [key_coord, pin_idx_set] : key_coord_pin_map) {
-      int32_t layer_idx = key_coord.get_layer_idx();
-      x_cut_set_map[layer_idx].insert(key_coord.get_x());
-      y_cut_set_map[layer_idx].insert(key_coord.get_y());
-    }
-
-    // 切割平面的h线
-    std::vector<Segment<LayerCoord>> h_segment_list_temp;
-    for (Segment<LayerCoord>& h_segment : h_segment_list) {
-      int32_t first_x = h_segment.get_first().get_x();
-      int32_t second_x = h_segment.get_second().get_x();
-      int32_t y = h_segment.get_first().get_y();
-      int32_t layer_idx = h_segment.get_first().get_layer_idx();
-
-      swapByASC(first_x, second_x);
-      std::vector<int32_t> x_list = getListByBound(x_cut_set_map[layer_idx], first_x, second_x);
-      for (size_t i = 1; i < x_list.size(); i++) {
-        LayerCoord first_coord(x_list[i - 1], y, layer_idx);
-        LayerCoord second_coord(x_list[i], y, layer_idx);
-        h_segment_list_temp.emplace_back(first_coord, second_coord);
-      }
-    }
-    h_segment_list = h_segment_list_temp;
-
-    // 切割平面的v线
-    std::vector<Segment<LayerCoord>> v_segment_list_temp;
-    for (Segment<LayerCoord>& v_segment : v_segment_list) {
-      int32_t first_y = v_segment.get_first().get_y();
-      int32_t second_y = v_segment.get_second().get_y();
-      int32_t x = v_segment.get_first().get_x();
-      int32_t layer_idx = v_segment.get_first().get_layer_idx();
-
-      swapByASC(first_y, second_y);
-      std::vector<int32_t> y_list = getListByBound(y_cut_set_map[layer_idx], first_y, second_y);
-      for (size_t i = 1; i < y_list.size(); i++) {
-        LayerCoord first_coord(x, y_list[i - 1], layer_idx);
-        LayerCoord second_coord(x, y_list[i], layer_idx);
-        v_segment_list_temp.emplace_back(first_coord, second_coord);
-      }
-    }
-    v_segment_list = v_segment_list_temp;
 
     auto mergeSegmentList = [](std::vector<Segment<LayerCoord>>& segment_list) {
       for (Segment<LayerCoord>& segment : segment_list) {
@@ -1971,14 +1957,11 @@ class Utility
         return (sentry.get_first() == soldier.get_first()) && (sentry.get_second() == soldier.get_second());
       });
     };
-    mergeSegmentList(h_segment_list);
-    mergeSegmentList(v_segment_list);
-    mergeSegmentList(p_segment_list);
-
     segment_list.clear();
-    segment_list.insert(segment_list.end(), h_segment_list.begin(), h_segment_list.end());
-    segment_list.insert(segment_list.end(), v_segment_list.begin(), v_segment_list.end());
-    segment_list.insert(segment_list.end(), p_segment_list.begin(), p_segment_list.end());
+    for (auto* segments : {&horizontal, &vertical, &vias}) {
+      mergeSegmentList(*segments);
+      segment_list.insert(segment_list.end(), segments->begin(), segments->end());
+    }
   }
 
   // 从候选的root坐标列表中得到树root结点
@@ -2015,157 +1998,220 @@ class Utility
   // 构建树并通过最小生成树算法去环
   static MTree<LayerCoord> getTreeBySegList(const LayerCoord& root_value, const std::vector<Segment<LayerCoord>>& segment_list)
   {
-    if (segment_list.empty()) {
-      return MTree<LayerCoord>(new TNode<LayerCoord>(root_value));
-    }
-    std::map<LayerCoord, int32_t, CmpLayerCoordByXASC> coord_to_idx;
-    {
-      std::vector<LayerCoord> coord_list;
-      coord_list.push_back(root_value);
-      for (const Segment<LayerCoord>& segment : segment_list) {
-        coord_list.push_back(segment.get_first());
-        coord_list.push_back(segment.get_second());
-      }
-      std::sort(coord_list.begin(), coord_list.end(), CmpLayerCoordByXASC());
-      coord_list.erase(std::unique(coord_list.begin(), coord_list.end()), coord_list.end());
-      for (size_t i = 0; i < coord_list.size(); i++) {
-        coord_to_idx[coord_list[i]] = static_cast<int32_t>(i);
-      }
-    }
-    // Kruskal算法：使用并查集构建最小生成树
-    std::map<LayerCoord, std::vector<LayerCoord>, CmpLayerCoordByXASC> adjacency_map;
-    {
-      std::map<int32_t, std::vector<int32_t>> distance_idx_map;
-      for (size_t i = 0; i < segment_list.size(); i++) {
-        distance_idx_map[getManhattanDistance(segment_list[i].get_first(), segment_list[i].get_second())].push_back(static_cast<int32_t>(i));
-      }
-      std::vector<int32_t> union_parent(coord_to_idx.size());
-      for (size_t i = 0; i < union_parent.size(); i++) {
-        union_parent[i] = static_cast<int32_t>(i);
-      }
-      for (auto& [distance, idx_list] : distance_idx_map) {
-        for (int32_t idx : idx_list) {
-          const Segment<LayerCoord>& segment = segment_list[idx];
-          int32_t idx1 = coord_to_idx[segment.get_first()];
-          int32_t idx2 = coord_to_idx[segment.get_second()];
-          // 查找根节点（带路径压缩）
-          int32_t root1 = idx1;
-          while (union_parent[root1] != root1) {
-            int32_t next = union_parent[root1];
-            union_parent[root1] = union_parent[next];
-            root1 = next;
-          }
-          int32_t root2 = idx2;
-          while (union_parent[root2] != root2) {
-            int32_t next = union_parent[root2];
-            union_parent[root2] = union_parent[next];
-            root2 = next;
-          }
-          // 如果不在同一集合，则合并
-          if (root1 != root2) {
-            union_parent[root1] = root2;
-            adjacency_map[segment.get_first()].push_back(segment.get_second());
-            adjacency_map[segment.get_second()].push_back(segment.get_first());
-          }
-        }
-      }
-    }
-    // BFS构建树结构
-    TNode<LayerCoord>* root = new TNode<LayerCoord>(root_value);
-    {
-      std::map<LayerCoord, TNode<LayerCoord>*, CmpLayerCoordByXASC> coord_to_node_map;
-      coord_to_node_map[root_value] = root;
-      std::queue<TNode<LayerCoord>*> queue = initQueue(root);
-      while (!queue.empty()) {
-        TNode<LayerCoord>* current_node = getFrontAndPop(queue);
-        LayerCoord current_coord = current_node->value();
-        if (!exist(adjacency_map, current_coord)) {
-          continue;
-        }
-        for (LayerCoord neighbor_coord : adjacency_map[current_coord]) {
-          if (exist(coord_to_node_map, neighbor_coord)) {
-            continue;
-          }
-          TNode<LayerCoord>* child_node = new TNode<LayerCoord>(neighbor_coord);
-          current_node->addChild(child_node);
-          coord_to_node_map[neighbor_coord] = child_node;
-          queue.push(child_node);
-        }
-      }
-    }
-    return MTree<LayerCoord>(root);
+    return materializeTree(buildIndexedTree(root_value, segment_list));
   }
 
-  // 删除无效(没有关键坐标的子树)的结点
-  static void eraseInvalidNode(MTree<LayerCoord>& coord_tree, std::map<LayerCoord, std::set<int32_t>, CmpLayerCoordByXASC>& key_coord_pin_map)
+  static bool hasConnectedPins(const LayerCoord& root_value, const std::vector<Segment<LayerCoord>>& segment_list,
+                               const std::map<LayerCoord, std::set<int32_t>, CmpLayerCoordByXASC>& key_coord_pin_map)
   {
-    std::vector<TNode<LayerCoord>*> erase_node_list;
-    std::map<TNode<LayerCoord>*, TNode<LayerCoord>*> curr_to_parent_node_map;
-    std::queue<TNode<LayerCoord>*> node_queue = initQueue(coord_tree.get_root());
-    while (!node_queue.empty()) {
-      TNode<LayerCoord>* node = getFrontAndPop(node_queue);
-      std::vector<TNode<LayerCoord>*> child_list = node->get_child_list();
-      addListToQueue(node_queue, child_list);
-
-      for (TNode<LayerCoord>* child_node : child_list) {
-        curr_to_parent_node_map[child_node] = node;
-
-        if (child_node->isLeafNode() && !exist(key_coord_pin_map, child_node->value())) {
-          erase_node_list.push_back(child_node);
-          TNode<LayerCoord>* parent_node = curr_to_parent_node_map[child_node];
-          parent_node->delChild(child_node);
-
-          while (parent_node->isLeafNode() && !exist(key_coord_pin_map, parent_node->value())) {
-            erase_node_list.push_back(parent_node);
-            TNode<LayerCoord>* child_node = parent_node;
-            parent_node = curr_to_parent_node_map[parent_node];
-            parent_node->delChild(child_node);
-          }
-        }
-      }
-    }
-    for (TNode<LayerCoord>* erase_node : erase_node_list) {
-      delete erase_node;
-    }
+    return checkIndexedConnectivity(buildIndexedTree(root_value, segment_list), key_coord_pin_map);
   }
 
-  // 融合中间(平面进行切点融合,通孔进行层切割)结点
-  static void mergeMiddleNode(MTree<LayerCoord>& coord_tree, std::map<LayerCoord, std::set<int32_t>, CmpLayerCoordByXASC>& key_coord_pin_map)
+ private:
+  using KeyPins = std::map<LayerCoord, std::set<int32_t>, CmpLayerCoordByXASC>;
+
+  struct IndexedTree
   {
-    std::vector<TNode<LayerCoord>*> merge_node_list;
-    std::map<TNode<LayerCoord>*, TNode<LayerCoord>*> middle_to_start_node_map;
-    std::queue<TNode<LayerCoord>*> node_queue = initQueue(coord_tree.get_root());
-    while (!node_queue.empty()) {
-      TNode<LayerCoord>* node = getFrontAndPop(node_queue);
-      addListToQueue(node_queue, node->get_child_list());
-      int32_t node_layer_idx = node->value().get_layer_idx();
-      PlanarCoord& node_coord = node->value().get_planar_coord();
+    struct Arc
+    {
+      int32_t neighbor;
+      int32_t next = -1;
+    };
+    std::vector<LayerCoord> coords;
+    std::vector<std::pair<int32_t, int32_t>> edges;
+    std::vector<Arc> arcs;
+    std::vector<int32_t> union_parent, adj_first, adj_last;
+    std::vector<int32_t> order, parent, first_child, last_child, prev, next;
+    std::vector<uint8_t> is_key;
+    std::vector<std::pair<int32_t, bool>> pins;
+    int32_t root = -1;
 
-      for (TNode<LayerCoord>* child_node : node->get_child_list()) {
-        int32_t child_node_layer_idx = child_node->value().get_layer_idx();
-        PlanarCoord& child_node_coord = child_node->value().get_planar_coord();
+    void appendChild(int32_t node, int32_t child)
+    {
+      parent[child] = node;
+      prev[child] = last_child[node];
+      next[child] = -1;
+      (last_child[node] == -1 ? first_child[node] : next[last_child[node]]) = child;
+      last_child[node] = child;
+    }
 
-        if (node_layer_idx == child_node_layer_idx && node_coord != child_node_coord) {
-          middle_to_start_node_map[child_node] = node;
-          if (!exist(middle_to_start_node_map, node)) {
-            continue;
-          }
-          TNode<LayerCoord>* parent_node = middle_to_start_node_map[node];
-          if (getDirection(parent_node->value().get_planar_coord(), node_coord) == getDirection(node_coord, child_node_coord) && node->getChildrenNum() == 1
-              && !exist(key_coord_pin_map, node->value())) {
-            parent_node->delChild(node);
-            parent_node->addChild(child_node);
-            merge_node_list.push_back(node);
-            middle_to_start_node_map[child_node] = parent_node;
-          }
+    void removeChild(int32_t node, int32_t child)
+    {
+      (prev[child] == -1 ? first_child[node] : next[prev[child]]) = next[child];
+      (next[child] == -1 ? last_child[node] : prev[next[child]]) = prev[child];
+    }
+  };
+
+  static IndexedTree& buildIndexedTree(const LayerCoord& root, const std::vector<Segment<LayerCoord>>& segments)
+  {
+    static thread_local IndexedTree tree;
+    tree.coords.assign(1, root);
+    for (const auto& segment : segments) {
+      tree.coords.push_back(segment.get_first());
+      tree.coords.push_back(segment.get_second());
+    }
+    const CmpLayerCoordByXASC less;
+    std::ranges::sort(tree.coords, less);
+    tree.coords.erase(std::unique(tree.coords.begin(), tree.coords.end()), tree.coords.end());
+    const auto index = [&](const LayerCoord& coord) {
+      return static_cast<int32_t>(std::lower_bound(tree.coords.begin(), tree.coords.end(), coord, less) - tree.coords.begin());
+    };
+    const size_t count = tree.coords.size();
+    tree.root = index(root);
+    tree.edges.clear();
+    for (size_t i = 0; i < segments.size(); ++i) {
+      tree.edges.emplace_back(getManhattanDistance(segments[i].get_first(), segments[i].get_second()), static_cast<int32_t>(i));
+    }
+    // Break equal-distance Kruskal edge ties by segment input index.
+    std::ranges::sort(tree.edges);
+    tree.union_parent.resize(count);
+    std::iota(tree.union_parent.begin(), tree.union_parent.end(), 0);
+    const auto representative = [&](int32_t node) {
+      while (tree.union_parent[node] != node) {
+        const int32_t next = tree.union_parent[node];
+        tree.union_parent[node] = tree.union_parent[next];
+        node = next;
+      }
+      return node;
+    };
+    tree.arcs.clear();
+    tree.adj_first.assign(count, -1);
+    tree.adj_last.assign(count, -1);
+    const auto add_arc = [&](int32_t from, int32_t to) {
+      const int32_t arc = static_cast<int32_t>(tree.arcs.size());
+      tree.arcs.push_back({to});
+      (tree.adj_last[from] == -1 ? tree.adj_first[from] : tree.arcs[tree.adj_last[from]].next) = arc;
+      tree.adj_last[from] = arc;
+    };
+    for (const auto& edge : tree.edges) {
+      const auto& segment = segments[edge.second];
+      const int32_t a = index(segment.get_first());
+      const int32_t b = index(segment.get_second());
+      const int32_t ra = representative(a);
+      const int32_t rb = representative(b);
+      if (ra != rb) {
+        tree.union_parent[ra] = rb;
+        add_arc(a, b);
+        add_arc(b, a);
+      }
+    }
+
+    tree.parent.assign(count, -1);
+    tree.first_child.assign(count, -1);
+    tree.last_child.assign(count, -1);
+    tree.prev.resize(count);
+    tree.next.resize(count);
+    tree.order.assign(1, tree.root);
+    for (size_t i = 0; i < tree.order.size(); ++i) {
+      const int32_t node = tree.order[i];
+      for (int32_t arc = tree.adj_first[node]; arc != -1; arc = tree.arcs[arc].next) {
+        const int32_t child = tree.arcs[arc].neighbor;
+        if (child != tree.parent[node]) {
+          tree.appendChild(node, child);
+          tree.order.push_back(child);
         }
       }
     }
-    for (TNode<LayerCoord>* merge_node : merge_node_list) {
-      delete merge_node;
+    return tree;
+  }
+
+  static void eraseInvalidNode(IndexedTree& tree)
+  {
+    // Remove every non-key leaf, including ancestors made leaves by removal.
+    for (size_t i = tree.order.size(); i-- > 1;) {
+      const int32_t node = tree.order[i];
+      if (tree.first_child[node] == -1 && !tree.is_key[node]) {
+        tree.removeChild(tree.parent[node], node);
+        tree.parent[node] = -1;
+      }
     }
   }
 
+  static void mergeMiddleNode(IndexedTree& tree)
+  {
+    for (size_t i = 1; i < tree.order.size(); ++i) {
+      const int32_t node = tree.order[i];
+      const int32_t parent = tree.parent[node];
+      const int32_t child = tree.first_child[node];
+      if (parent == -1 || child == -1 || child != tree.last_child[node] || tree.is_key[node]) {
+        continue;
+      }
+      const auto& a = tree.coords[parent];
+      const auto& b = tree.coords[node];
+      const auto& c = tree.coords[child];
+      const auto direction = getDirection(a, b);
+      if (a.get_layer_idx() == b.get_layer_idx() && b.get_layer_idx() == c.get_layer_idx() && direction != Direction::kProximal
+          && direction == getDirection(b, c)) {
+        tree.removeChild(parent, node);
+        // Append the compressed branch after its siblings to fix traversal order.
+        tree.appendChild(parent, child);
+      }
+    }
+  }
+
+  static bool checkIndexedConnectivity(IndexedTree& tree, const KeyPins& key_pins)
+  {
+    tree.pins.clear();
+    for (const auto& entry : key_pins) {
+      for (int32_t pin : entry.second) {
+        tree.pins.emplace_back(pin, false);
+      }
+    }
+    tree.is_key.resize(tree.coords.size());
+    for (int32_t node : tree.order) {
+      const auto it = key_pins.find(tree.coords[node]);
+      tree.is_key[node] = it != key_pins.end();
+      if (tree.is_key[node]) {
+        for (int32_t pin : it->second) {
+          tree.pins.emplace_back(pin, true);
+        }
+      }
+    }
+    std::ranges::sort(tree.pins);
+    bool connected = true;
+    for (size_t i = 0; i < tree.pins.size(); ++i) {
+      const auto [pin, reached] = tree.pins[i];
+      if (!reached && (i + 1 == tree.pins.size() || tree.pins[i + 1].first != pin)) {
+        RTLOG.warn(Loc::current(), "The pin idx ", pin, " unreachable!");
+        connected = false;
+      }
+    }
+    return connected;
+  }
+
+  static IndexedTree& buildFullFlow(std::vector<LayerCoord>& roots, std::vector<Segment<LayerCoord>>& segments, KeyPins& key_pins)
+  {
+    if (!passCheckingOblique(segments)) {
+      RTLOG.error(Loc::current(), "There are oblique segments in segment_list!");
+    }
+    erasePointSegment(segments);
+    mergeOverlapSegment(segments, key_pins);
+    auto& tree = buildIndexedTree(getRootCoord(roots, segments, key_pins), segments);
+    if (!checkIndexedConnectivity(tree, key_pins)) {
+      RTLOG.error(Loc::current(), "The key points unreachable!");
+    }
+    eraseInvalidNode(tree);
+    mergeMiddleNode(tree);
+    return tree;
+  }
+
+  static MTree<LayerCoord> materializeTree(const IndexedTree& tree)
+  {
+    MTree<LayerCoord> result(new TNode<LayerCoord>(tree.coords[tree.root]));
+    static thread_local std::vector<std::pair<int32_t, TNode<LayerCoord>*>> queue;
+    queue.assign(1, {tree.root, result.get_root()});
+    for (size_t i = 0; i < queue.size(); ++i) {
+      const auto [index, node] = queue[i];
+      for (int32_t child = tree.first_child[index]; child != -1; child = tree.next[child]) {
+        auto* child_node = new TNode<LayerCoord>(tree.coords[child]);
+        node->addChild(child_node);
+        queue.emplace_back(child, child_node);
+      }
+    }
+    return result;
+  }
+
+ public:
   // 检查树中是否有斜线
   static bool passCheckingOblique(MTree<LayerCoord>& coord_tree)
   {

@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <queue>
+
 #include "ConnectType.hpp"
 #include "Logger.hpp"
 #include "Net.hpp"
@@ -48,69 +50,141 @@ class DetourStat
   static void report(const std::map<int32_t, double>& routed_length_map, const std::map<int32_t, double>& steiner_length_map,
                      std::vector<Net>& net_list, const std::string& stage)
   {
-    std::vector<NetDetourStat> clock_stat_list;
-    std::vector<NetDetourStat> signal_stat_list;
-    for (auto& [net_idx, routed_length] : routed_length_map) {
-      auto iter = steiner_length_map.find(net_idx);
-      if (iter == steiner_length_map.end() || iter->second <= 0) {
-        continue;
-      }
-      NetDetourStat stat;
-      bool is_clock = false;
-      if (0 <= net_idx && net_idx < static_cast<int32_t>(net_list.size())) {
-        Net& net = net_list[net_idx];
-        stat.net_name = net.get_net_name();
-        is_clock = net.get_connect_type() == ConnectType::kClock;
-      }
-      stat.routed_length = routed_length;
-      stat.steiner_length = iter->second;
-      stat.detour_ratio = routed_length / iter->second;
-      if (is_clock) {
-        clock_stat_list.push_back(std::move(stat));
-      } else {
-        signal_stat_list.push_back(std::move(stat));
-      }
-    }
+    reportLengths(routed_length_map, steiner_length_map, net_list, stage);
+  }
 
-    std::vector<NetDetourStat> filtered_signal_stat_list;
-    filtered_signal_stat_list.reserve(signal_stat_list.size());
-    for (NetDetourStat& stat : signal_stat_list) {
-      if (stat.steiner_length >= kDetourMinSteinerLengthUm) {
-        filtered_signal_stat_list.push_back(std::move(stat));
-      }
-    }
-    signal_stat_list = std::move(filtered_signal_stat_list);
+  template <typename RoutedLengths>
+  static void reportLengths(const RoutedLengths& routed, const std::map<int32_t, double>& steiner, std::vector<Net>& nets, const std::string& stage)
+  {
+    auto [clock, signal] = summarize(routed, steiner, nets);
+    printSummary(clock, RTUTIL.getString(stage, " clock"));
+    printSummary(signal, RTUTIL.getString(stage, " signal"));
+  }
 
-    NetDetourSummary clock_summary = buildSummary(clock_stat_list);
-    NetDetourSummary signal_summary = buildSummary(signal_stat_list);
-    printSummary(clock_summary, RTUTIL.getString(stage, " clock"));
-    printSummary(signal_summary, RTUTIL.getString(stage, " signal"));
+  // Supply routed lengths in ascending net-index order for the merge with Steiner lengths.
+  template <typename RoutedLengths>
+  static std::pair<NetDetourSummary, NetDetourSummary> summarize(const RoutedLengths& routed, const std::map<int32_t, double>& steiner,
+                                                               std::vector<Net>& nets)
+  {
+    const auto visit = [&](auto accept) {
+      auto length = steiner.begin();
+      for (const auto& [net, wire] : routed) {
+        while (length != steiner.end() && length->first < net) {
+          ++length;
+        }
+        if (length == steiner.end()) {
+          break;
+        }
+        if (length->first != net || length->second <= 0) {
+          continue;
+        }
+        const bool clock = hasNet(nets, net) && nets[net].get_connect_type() == ConnectType::kClock;
+        if (clock || length->second >= kDetourMinSteinerLengthUm) {
+          accept(clock, Entry{net, wire, length->second, wire / length->second});
+        }
+      }
+    };
+    Ranking ranking[2];
+    visit([&](bool clock, const Entry& entry) { ranking[clock].push(entry); });
+    std::vector<Entry> ordered[2];
+    const bool signal_ties = ranking[0].hasVisibleTies();
+    const bool clock_ties = ranking[1].hasVisibleTies();
+    if (signal_ties || clock_ties) {
+      // Sort the full input when visible ties occur because their order depends on entries below the cutoff.
+      visit([&](bool clock, const Entry& entry) {
+        if (clock ? clock_ties : signal_ties) {
+          ordered[clock].push_back(entry);
+        }
+      });
+    }
+    return {ranking[1].finish(nets, ordered[1]), ranking[0].finish(nets, ordered[0])};
   }
 
  private:
-  static NetDetourSummary buildSummary(std::vector<NetDetourStat>& stat_list)
+  struct Entry
   {
-    NetDetourSummary summary;
-    summary.valid_net_num = static_cast<int32_t>(stat_list.size());
-    double total_ratio = 0;
-    for (const NetDetourStat& stat : stat_list) {
-      total_ratio += stat.detour_ratio;
-    }
-    if (summary.valid_net_num > 0) {
-      summary.avg_detour_ratio = total_ratio / summary.valid_net_num;
-    }
-    std::ranges::sort(stat_list, [](const NetDetourStat& first, const NetDetourStat& second) {
-      if (first.detour_ratio != second.detour_ratio) {
-        return first.detour_ratio > second.detour_ratio;
+    int32_t net;
+    double routed;
+    double steiner;
+    double ratio;
+  };
+
+  struct Better
+  {
+    bool operator()(const Entry& lhs, const Entry& rhs) const
+    {
+      if (lhs.ratio != rhs.ratio) {
+        return lhs.ratio > rhs.ratio;
       }
-      return first.routed_length > second.routed_length;
-    });
-    if (static_cast<int32_t>(stat_list.size()) > kDetourTopNum) {
-      stat_list.resize(kDetourTopNum);
+      return lhs.routed > rhs.routed;
     }
-    summary.top_detour_net_list = std::move(stat_list);
-    return summary;
-  }
+  };
+
+  static bool hasNet(const std::vector<Net>& nets, int32_t net) { return net >= 0 && static_cast<size_t>(net) < nets.size(); }
+
+  struct Ranking
+  {
+    void push(const Entry& entry)
+    {
+      ++count;
+      total_ratio += entry.ratio;
+      // The extra entry detects ties that straddle tenth place.
+      if (best.size() < kDetourTopNum + 1) {
+        best.push(entry);
+      } else if (Better{}(entry, best.top())) {
+        best.pop();
+        best.push(entry);
+      }
+    }
+
+    bool hasVisibleTies() const
+    {
+      auto sorted = best;
+      if (sorted.size() <= 1) {
+        return false;
+      }
+      auto previous = sorted.top();
+      sorted.pop();
+      while (!sorted.empty()) {
+        const auto current = sorted.top();
+        if (!Better{}(current, previous)) {
+          return true;
+        }
+        previous = current;
+        sorted.pop();
+      }
+      return false;
+    }
+
+    NetDetourSummary finish(std::vector<Net>& nets, std::vector<Entry>& ordered)
+    {
+      if (ordered.empty()) {
+        while (!best.empty()) {
+          ordered.push_back(best.top());
+          best.pop();
+        }
+        std::ranges::reverse(ordered);
+      } else {
+        std::ranges::sort(ordered, Better{});
+      }
+      NetDetourSummary summary;
+      summary.valid_net_num = count;
+      if (count > 0) {
+        summary.avg_detour_ratio = total_ratio / count;
+      }
+      const size_t top_count = std::min<size_t>(kDetourTopNum, ordered.size());
+      for (size_t i = 0; i < top_count; ++i) {
+        const auto& entry = ordered[i];
+        summary.top_detour_net_list.push_back(
+            {hasNet(nets, entry.net) ? nets[entry.net].get_net_name() : std::string{}, entry.routed, entry.steiner, entry.ratio});
+      }
+      return summary;
+    }
+
+    std::priority_queue<Entry, std::vector<Entry>, Better> best;
+    int32_t count = 0;
+    double total_ratio = 0;
+  };
 
   static void printSummary(const NetDetourSummary& summary, const std::string& stage)
   {

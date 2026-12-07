@@ -18,10 +18,12 @@
 
 #include "FPHeader.hpp"
 #include "IOEdgeType.hpp"
+#include "IOPort.hpp"
 #include "Instance.hpp"
 #include "PlacementOrientation.hpp"
 
 #include <array>
+#include <optional>
 
 namespace ifp {
 
@@ -57,6 +59,10 @@ class IOCellPlacer
   explicit IOCellPlacer(const Config& config) : _config(config) {}
   bool place();
   IOCapacityReport checkCapacity();
+  static std::optional<IOPort> buildEmbeddedPadPort(const Instance& instance,
+                                                    const std::vector<InstancePinShape>& local_shapes,
+                                                    const std::string& pin_name,
+                                                    bool prefer_non_core_port = false);
 
  private:
   const Config& _config;
@@ -65,6 +71,12 @@ class IOCellPlacer
     std::string master_name;
     std::string pin_name;
     std::vector<std::string> net_patterns;
+  };
+
+  struct IOCellRingMember
+  {
+    std::string master_name;
+    int32_t count = 1;
   };
 
   struct IOCellFillerMaster
@@ -78,6 +90,7 @@ class IOCellPlacer
     std::string corner_master_name;
     std::vector<std::string> signal_master_names;
     std::vector<IOCellPowerMember> power_members;
+    std::vector<IOCellRingMember> ring_members;
     std::vector<IOCellFillerMaster> filler_masters;
   };
 
@@ -102,11 +115,14 @@ class IOCellPlacer
     // packages separate chunks whose accumulated length would exceed the
     // target spacing, and the free tail is filled afterwards.
     std::vector<int32_t> signal_offsets;
+    std::vector<std::string> ring_masters;
+    std::vector<int32_t> ring_offsets;
     std::vector<Segment> filler_segments;
     std::string error;
   };
 
   static bool isPowerMaster(const IOCellDefinition& definition, const std::string& master);
+  static bool isRingMaster(const IOCellDefinition& definition, const std::string& master);
   static bool isSignalMaster(const IOCellDefinition& definition, const std::string& master);
   bool loadDefinition(IOCellDefinition& definition);
   bool validateDefinition(const IOCellDefinition& definition);
@@ -117,10 +133,13 @@ class IOCellPlacer
   bool placeAuto(const IOCellDefinition& definition);
   bool placeFromFile(const IOCellDefinition& definition);
   bool placeCorners(const IOCellDefinition& definition);
-  bool placeSide(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices);
+  bool placeSide(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices,
+                 const std::vector<std::string>& ring_masters, std::map<std::string, int32_t>& ring_name_counters);
   std::array<std::vector<int32_t>, 4> buildSignalSideIndices(const IOCellDefinition& definition) const;
+  std::array<std::vector<std::string>, 4> buildRingSideMasters(const IOCellDefinition& definition,
+                                                               const std::array<std::vector<int32_t>, 4>& signal_indices) const;
   bool buildSideLayout(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices,
-                       SideLayout& layout) const;
+                       const std::vector<std::string>& ring_masters, SideLayout& layout) const;
   std::vector<int32_t> signalSpans(const std::vector<int32_t>& signal_indices, IOEdgeType edge) const;
   int32_t fillerWidth(const IOCellFillerMaster& filler) const;
   bool normalizePowerInstanceNames(const IOCellDefinition& definition);
@@ -128,6 +147,7 @@ class IOCellPlacer
   bool updateIOPinPorts();
   bool placeCell(Instance& instance, IOEdgeType edge, int32_t along, PlacementOrientation orient, bool fixed = true);
   Instance* findOrCreatePowerInstance(const IOCellPowerMember& member);
+  Instance* findOrCreateRingInstance(const std::string& master_name, std::map<std::string, int32_t>& counters);
   Instance* createPhysicalInstance(const std::string& name, const std::string& master_name);
   bool fillSegment(IOEdgeType edge, const Segment& segment, const IOCellDefinition& definition, int32_t& filler_index);
   std::vector<int32_t> solveFiller(int32_t gap, const std::vector<int32_t>& widths) const;
@@ -144,6 +164,7 @@ class IOCellPlacer
   // Indices stay valid when createPhysicalInstance grows the instance vector;
   // raw pointers would dangle after the next reallocation.
   std::vector<int32_t> _power_instance_indices;
+  std::vector<int32_t> _ring_instance_indices;
   std::set<std::string> _used_instance_names;
   int32_t _next_power_temp_id = 0;
   // The definition file is parsed once per placer; checkCapacity() may run
