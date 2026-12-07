@@ -562,6 +562,133 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
   }
   passed = check(interior_gap_blocked, "Interior macro-to-macro placement halo corridor must remain blocked") && passed;
 
+  // Sub-case: Large stripe offset (16um) + negative/shrunk routing_halo_rect +
+  // wide-metal PRL spacing table on M10.
+  {
+    auto* idb_m10 = dynamic_cast<idb::IdbLayerRouting*>(lef.get_layout()->get_layers()->find_layer("M10"));
+    if (idb_m10 != nullptr) {
+      auto table = std::make_shared<idb::IdbLayerSpacingTable>();
+      auto parallel = std::make_shared<idb::IdbParallelSpacingTable>(2, 1);
+      parallel->set_parallel_length(0, 0);
+      parallel->set_width(0, 0);
+      parallel->set_spacing(0, 0, 100);
+      parallel->set_width(1, 800);
+      parallel->set_spacing(1, 0, 1500);
+      table->set_parallel(parallel);
+      idb_m10->set_spacing_table(table);
+    }
+
+    initFixture(directory);
+    addLayer("T4", 25, Direction::kVertical);
+    auto& db2 = FPDM.getDatabase();
+    db2.set_micron_dbu(1000);
+    db2.set_manufacture_grid(5);
+    db2.get_die().set_rect(0, 0, 120000, 120000);
+    db2.get_core().set_rect(20000, 20000, 100000, 100000);
+
+    auto& cfg2 = FPDM.getConfig();
+    cfg2.pg_io_core_connect.enabled = true;
+    cfg2.pg_io_core_connect.nets = {"VDD_A", "VSS_B"};
+    cfg2.pg_io_core_connect.fail_on_unresolved = true;
+    auto add_stripe2 = [&](const std::string& layer, double width, double pitch, double offset) {
+      PGStripe s;
+      s.set_layer_name(layer);
+      s.set_width_micron(width);
+      s.set_pitch_micron(pitch);
+      s.set_offset_micron(offset);
+      cfg2.pg_stripe_list.push_back(s);
+    };
+    // VDD_A at 20000 + 16000 = 36000, VSS_B at 20000 + 16000 + 6000 = 42000.
+    // Macro body starts at x=45000 with 4um placement halo -> rect.ll_x=41000:
+    // 41000 - 20000 = 21000 > max(20000, pitch+width=13000), yet VSS_B at 42000
+    // is blocked unless offset is included in perimeter_band (29000).
+    // Also place a stripe at x=44000 (500nm from body 45000 < 1500nm PRL spacing)
+    // to verify wide-metal PRL keepout cuts it at the macro body.
+    add_stripe2("M10", 1.0, 12.0, 16.0);
+    add_stripe2("M2", 1.0, 12.0, 16.0);
+    add_stripe2("T4", 1.0, 12.0, 16.0);
+    addConnect("M99", "M10");
+    addConnect("M10", "M2");
+    addConnect("M2", "T4");
+
+    Instance macro;
+    macro.set_name("macro_offset_prl");
+    macro.set_macro(true);
+    macro.set_placed(true);
+    macro.set_bounding_rect(45000, 30000, 75000, 55000);
+    macro.get_placement_halo_rect().set_rect(41000, 20000, 85000, 65000);
+    // Simulate negative macro_routing_halo (-1um) shrunk rect -> must clamp to body + PRL spacing (1.5um).
+    macro.get_routing_halo_rect().set_rect(46000, 31000, 74000, 54000);
+    InstancePinShape obs_pin;
+    obs_pin.set_pin_name("MACRO_TOP");
+    obs_pin.set_layer_name("M2");
+    obs_pin.set_rect(45000, 30000, 75000, 55000);
+    macro.get_pin_shape_list().push_back(obs_pin);
+    db2.get_instance_name_to_idx_map()[macro.get_name()] = 0;
+    db2.get_instance_list().push_back(macro);
+
+    addLine("VDD_A", "M99", PGSegmentType::kFollowPin, 20000, 72000, 100000, 72000, 400);
+    addLine("VSS_B", "M99", PGSegmentType::kFollowPin, 20000, 78000, 100000, 78000, 400);
+
+    for (const auto& [mname, pname, ntype] :
+         {std::tuple{"offset_vdd_pad", "PWR", PGNetType::kPower}, std::tuple{"offset_vss_pad", "GND", PGNetType::kGround}}) {
+      CellMaster pad;
+      pad.set_name(mname);
+      pad.set_width(10000);
+      pad.set_height(10000);
+      pad.set_pad(true);
+      pad.get_pg_pin_types()[pname] = ntype;
+      InstancePinShape bar;
+      bar.set_pin_name(pname);
+      bar.set_layer_name("M99");
+      bar.set_core_port(true);
+      bar.set_rect(9000, 1000, 10000, 9000);
+      pad.get_pg_pin_shapes().push_back(bar);
+      db2.get_cell_master_map()[pad.get_name()] = pad;
+    }
+    auto add_left_pad = [&](const std::string& name, const std::string& mname, const std::string& net, const std::string& pin, int32_t y) {
+      Instance inst;
+      inst.set_name(name);
+      inst.set_master_name(mname);
+      inst.set_coord(0, y);
+      inst.set_width(10000);
+      inst.set_height(10000);
+      inst.set_bounding_rect(0, y, 10000, y + 10000);
+      inst.set_orient(PlacementOrientation::kN);
+      inst.set_placed(true);
+      inst.set_io_cell_net_name(net);
+      inst.set_io_cell_pin_name(pin);
+      db2.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(db2.get_instance_list().size());
+      db2.get_instance_list().push_back(inst);
+    };
+    add_left_pad("pad_offset_vdd", "offset_vdd_pad", "VDD_A", "PWR", 32000);
+    add_left_pad("pad_offset_vss", "offset_vss_pad", "VSS_B", "GND", 44000);
+
+    FPI.resetPGViaAdjustment();
+    FPPG.generate();
+
+    std::ifstream rpt2(directory + "/io_core_connect.rpt");
+    const std::string text2{std::istreambuf_iterator<char>(rpt2), std::istreambuf_iterator<char>()};
+    passed = check(text2.find("Connected ports: 2\nUnresolved ports: 0\n") != std::string::npos,
+                   "Large stripe offset must still open perimeter macro channel for both VDD and VSS")
+             && passed;
+
+    // Verify wide-metal PRL spacing (1500nm) keeps M10 stripes out of [43500, 76500] x [28500, 56500].
+    bool prl_spacing_respected = true;
+    for (const auto& segment : db2.get_pg_segment_list()) {
+      if (segment.get_type() == PGSegmentType::kStripe && segment.get_layer_name() == "M10" && segment.is_vertical()) {
+        const int32_t x_ur = segment.get_ur_x();
+        const int32_t x_ll = segment.get_ll_x();
+        const int32_t y1 = std::min(segment.get_start_y(), segment.get_end_y());
+        const int32_t y2 = std::max(segment.get_start_y(), segment.get_end_y());
+        if (x_ur > 45000 - 1500 && x_ll < 75000 + 1500 && y1 < 55000 + 1500 && y2 > 30000 - 1500) {
+          prl_spacing_respected = false;
+        }
+      }
+    }
+    passed = check(prl_spacing_respected, "Zero/negative routing halo fallback must enforce wide-metal PRL spacing from macro body") && passed;
+  }
+
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);

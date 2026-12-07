@@ -394,7 +394,8 @@ void PDNGenerator::trimStripeEnds(bool preserve_io_core_ends, const std::string&
       candidate.end = core_end;
     }
     auto* stripe_layer = findRoutingLayer(stripe.get_layer_name());
-    const int32_t stripe_spacing = stripe_layer != nullptr ? stripe_layer->get_spacing() : 0;
+    const int32_t stripe_length = std::abs(stripe.get_end_x() - stripe.get_start_x()) + std::abs(stripe.get_end_y() - stripe.get_start_y());
+    const int32_t stripe_spacing = FPI.getRoutingLayerSpacing(stripe.get_layer_name(), stripe.get_width(), stripe_length);
     for (auto* instance : _placed_macro_list) {
       if (stripe_layer != nullptr && stripe_layer->get_order() > getMacroTopLayerOrder(*instance)) {
         continue;
@@ -1716,11 +1717,11 @@ std::vector<std::pair<int32_t, int32_t>> PDNGenerator::getMacroBlockageIntervalL
                                                                                     int32_t end_x, int32_t end_y, bool allow_perimeter_channel)
 {
   RoutingLayer* routing_layer = findRoutingLayer(layer_name);
-  const int32_t layer_spacing = routing_layer != nullptr ? routing_layer->get_spacing() : 0;
   std::vector<std::pair<int32_t, int32_t>> blockage_interval_list;
   bool horizontal = start_y == end_y;
   int32_t line_begin = horizontal ? std::min(start_x, end_x) : std::min(start_y, end_y);
   int32_t line_end = horizontal ? std::max(start_x, end_x) : std::max(start_y, end_y);
+  const int32_t layer_spacing = FPI.getRoutingLayerSpacing(layer_name, width, line_end - line_begin);
   int32_t line_coord = horizontal ? start_y : start_x;
   int32_t half_width = width / 2;
   for (Instance* instance_ptr : _placed_macro_list) {
@@ -1765,10 +1766,16 @@ PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t laye
   Database& database = FPDM.getDatabase();
   const Core& core = database.get_core();
   const PlanarRect& body = instance.get_bounding_rect();
-  PlanarRect routing_rect = instance.get_routing_halo_rect();
-  if (routing_rect.get_width() <= 0 && routing_rect.get_height() <= 0) {
-    routing_rect = body;
-  }
+  auto valid_routing_halo = [](const Instance& inst) {
+    const PlanarRect& b = inst.get_bounding_rect();
+    const PlanarRect& r = inst.get_routing_halo_rect();
+    if ((r.get_width() <= 0 && r.get_height() <= 0) || r.get_ll_x() > b.get_ll_x() || r.get_ur_x() < b.get_ur_x()
+        || r.get_ll_y() > b.get_ll_y() || r.get_ur_y() < b.get_ur_y()) {
+      return b;
+    }
+    return r;
+  };
+  PlanarRect routing_rect = valid_routing_halo(instance);
   const int32_t spacing = std::max(0, layer_spacing);
   routing_rect.set_rect(std::clamp(std::min(routing_rect.get_ll_x(), body.get_ll_x() - spacing), rect.get_ll_x(), rect.get_ur_x()),
                         std::clamp(std::min(routing_rect.get_ll_y(), body.get_ll_y() - spacing), rect.get_ll_y(), rect.get_ur_y()),
@@ -1783,21 +1790,18 @@ PlanarRect PDNGenerator::getMacroPGBlockageRect(Instance& instance, int32_t laye
     if (stripe_layer == nullptr || stripe_layer->get_order() > top_macro_order) {
       continue;
     }
+    const int32_t offset = std::max(0, FPUTIL.transMicronToDBU(pg_stripe.get_offset_micron(), dbu));
     const int32_t pitch = FPUTIL.transMicronToDBU(pg_stripe.get_pitch_micron(), dbu);
     const int32_t width = FPUTIL.transMicronToDBU(pg_stripe.get_width_micron(), dbu);
-    perimeter_band = std::max(perimeter_band, pitch + width);
+    perimeter_band = std::max(perimeter_band, offset + pitch + width);
   }
 
-  auto other_routing_rect = [](const Instance& other) {
-    const PlanarRect& r = other.get_routing_halo_rect();
-    return (r.get_width() <= 0 && r.get_height() <= 0) ? other.get_bounding_rect() : r;
-  };
   bool blocked_left = false, blocked_right = false, blocked_bottom = false, blocked_top = false;
   for (const Instance* other_ptr : _placed_macro_list) {
     if (other_ptr == &instance) {
       continue;
     }
-    const PlanarRect other = other_routing_rect(*other_ptr);
+    const PlanarRect other = valid_routing_halo(*other_ptr);
     if (other.get_ur_y() > routing_rect.get_ll_y() && routing_rect.get_ur_y() > other.get_ll_y()) {
       blocked_left |= other.get_ll_x() < routing_rect.get_ll_x();
       blocked_right |= other.get_ur_x() > routing_rect.get_ur_x();
@@ -2186,13 +2190,16 @@ void PDNGenerator::alignStripeSegment(PGSegment& stripe_segment)
 
   bool vertical = stripe_segment.is_vertical();
   const int32_t min_length = std::max(routing_layer->get_min_width(), 1);
+  const int32_t stripe_length
+      = std::abs(stripe_segment.get_end_x() - stripe_segment.get_start_x()) + std::abs(stripe_segment.get_end_y() - stripe_segment.get_start_y());
+  const int32_t stripe_spacing = FPI.getRoutingLayerSpacing(stripe_segment.get_layer_name(), stripe_segment.get_width(), stripe_length);
   for (Instance* instance_ptr : _placed_macro_list) {
     Instance& instance = *instance_ptr;
     if (routing_layer->get_order() > getMacroTopLayerOrder(instance)) {
       continue;
     }
 
-    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, routing_layer->get_spacing());
+    const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, stripe_spacing);
     if (vertical) {
       if (stripe_segment.get_ur_x() <= pg_blockage_rect.get_ll_x() || pg_blockage_rect.get_ur_x() <= stripe_segment.get_ll_x()) {
         continue;
@@ -2259,8 +2266,10 @@ void PDNGenerator::alignStripeSegment(PGSegment& stripe_segment)
 
 int32_t PDNGenerator::getClosestRailEdgeCoord(PGSegment& stripe_segment, Instance& instance, bool high_side)
 {
-  auto* routing_layer = findRoutingLayer(stripe_segment.get_layer_name());
-  const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, routing_layer != nullptr ? routing_layer->get_spacing() : 0);
+  const int32_t stripe_length
+      = std::abs(stripe_segment.get_end_x() - stripe_segment.get_start_x()) + std::abs(stripe_segment.get_end_y() - stripe_segment.get_start_y());
+  const PlanarRect pg_blockage_rect
+      = getMacroPGBlockageRect(instance, FPI.getRoutingLayerSpacing(stripe_segment.get_layer_name(), stripe_segment.get_width(), stripe_length));
   bool vertical = stripe_segment.is_vertical();
   int32_t closest_rail_edge_coord = INT32_MAX;
   int32_t closest_distance = INT32_MAX;
@@ -2321,8 +2330,10 @@ int32_t PDNGenerator::getClosestRailEdgeCoord(PGSegment& stripe_segment, Instanc
 
 int32_t PDNGenerator::getClosestCrossStripeEdgeCoord(PGSegment& stripe_segment, Instance& instance, int32_t rail_coord, bool high_side)
 {
-  auto* routing_layer = findRoutingLayer(stripe_segment.get_layer_name());
-  const PlanarRect pg_blockage_rect = getMacroPGBlockageRect(instance, routing_layer != nullptr ? routing_layer->get_spacing() : 0);
+  const int32_t stripe_length
+      = std::abs(stripe_segment.get_end_x() - stripe_segment.get_start_x()) + std::abs(stripe_segment.get_end_y() - stripe_segment.get_start_y());
+  const PlanarRect pg_blockage_rect
+      = getMacroPGBlockageRect(instance, FPI.getRoutingLayerSpacing(stripe_segment.get_layer_name(), stripe_segment.get_width(), stripe_length));
   bool vertical = stripe_segment.is_vertical();
   int32_t half_width = stripe_segment.get_width() / 2;
   int32_t stripe_coord_begin = vertical ? stripe_segment.get_start_y() : stripe_segment.get_start_x();
@@ -3371,7 +3382,8 @@ void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::str
   }
   for (auto* macro : _placed_macro_list) {
     if (getMacroTopLayerOrder(*macro) >= layer.get_order()) {
-      const PlanarRect rect = getMacroPGBlockageRect(*macro, layer.get_spacing());
+      const PlanarRect rect
+          = getMacroPGBlockageRect(*macro, FPI.getRoutingLayerSpacing(layer.get_name(), repair_width, FPDM.getDatabase().get_core().get_height()));
       add_x(FPUTIL.alignDown(rect.get_ll_x() - repair_width / 2, grid));
       add_x(FPUTIL.alignUp(rect.get_ur_x() + repair_width / 2, grid));
     }

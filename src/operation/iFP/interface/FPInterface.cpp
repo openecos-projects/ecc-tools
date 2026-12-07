@@ -2281,6 +2281,33 @@ int32_t FPInterface::getPGViaMinSpan(const std::string& bottom_layer_name, const
   return std::max(width, height);
 }
 
+int32_t FPInterface::getRoutingLayerSpacing(const std::string& layer_name, int32_t width, int32_t parallel_length)
+{
+  int32_t spacing = 0;
+  const auto& layer_map = FPDM.getDatabase().get_routing_layer_name_to_idx_map();
+  auto layer_iter = layer_map.find(layer_name);
+  if (layer_iter != layer_map.end()) {
+    spacing = std::max(0, FPDM.getDatabase().get_routing_layer_list()[layer_iter->second].get_spacing());
+  }
+  auto* idb_layout = dmInst->get_idb_layout();
+  if (idb_layout == nullptr || idb_layout->get_layers() == nullptr) {
+    return spacing;
+  }
+  auto* idb_routing_layer = dynamic_cast<idb::IdbLayerRouting*>(idb_layout->get_layers()->find_layer(layer_name));
+  if (idb_routing_layer == nullptr) {
+    return spacing;
+  }
+  const int32_t eff_width = std::max(0, width);
+  const int32_t eff_prl = std::max(0, parallel_length);
+  if (idb_routing_layer->get_spacing_list() != nullptr) {
+    spacing = std::max(spacing, idb_routing_layer->get_spacing_list()->get_spacing(eff_width));
+  }
+  if (const auto table = idb_routing_layer->get_spacing_table(); table != nullptr && table->is_parallel()) {
+    spacing = std::max(spacing, table->get_parallel_spacing(eff_width, eff_prl));
+  }
+  return spacing;
+}
+
 idb::IdbVia* FPInterface::buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment)
 {
   idb::IdbViaRuleGenerate* idb_via_rule = idb_cut_layer->get_via_rule();
