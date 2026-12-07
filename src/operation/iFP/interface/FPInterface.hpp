@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,7 @@
 
 namespace idb {
 class IdbInstance;
+class IdbLayout;
 class IdbLayerCut;
 class IdbLayerRouting;
 class IdbSpecialWire;
@@ -159,9 +161,11 @@ class FPInterface
   static FPInterface* _fp_interface_instance;
   bool _run_failed = false;
   // Cleared when a new design is loaded; keyed by layer names / via geometry.
+  using CoreObsViaCapKey = std::tuple<const idb::IdbLayout*, const idb::IdbLayerRouting*, int32_t, size_t, size_t>;
   std::map<std::pair<std::string, std::string>, std::pair<int32_t, int32_t>> _pg_via_min_size_cache;
   std::map<std::string, std::vector<idb::IdbVia*>> _pg_via_stack_cache;
   std::map<std::string, std::vector<PGViaLayerRect>> _pg_via_shapes_cache;
+  std::map<CoreObsViaCapKey, int32_t> _core_obs_max_via_height_cache;
   size_t _adjusted_via_count = 0;
 
   FPInterface() = default;

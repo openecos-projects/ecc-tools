@@ -1518,7 +1518,9 @@ void PDNGenerator::mergeIoWireSegmentList()
 
 void PDNGenerator::mergeOverlappingViaStacks()
 {
-  std::vector<PGSegment>& segments = FPDM.getDatabase().get_pg_segment_list();
+  Database& database = FPDM.getDatabase();
+  std::vector<PGSegment>& segments = database.get_pg_segment_list();
+  const int32_t mfg_grid = std::max(1, database.get_manufacture_grid());
 
   using ViaKey = std::tuple<std::string, std::string, std::string, std::string>;
   std::map<ViaKey, std::vector<size_t>> groups;
@@ -1598,12 +1600,23 @@ void PDNGenerator::mergeOverlappingViaStacks()
                                          std::min(first_rect.get_ll_y(), second_rect.get_ll_y()),
                                          std::max(first_rect.get_ur_x(), second_rect.get_ur_x()),
                                          std::max(first_rect.get_ur_y(), second_rect.get_ur_y()));
-            const int32_t x = (merged_rect.get_ll_x() + merged_rect.get_ur_x()) / 2;
-            const int32_t y = (merged_rect.get_ll_y() + merged_rect.get_ur_y()) / 2;
+            const int32_t raw_x = (merged_rect.get_ll_x() + merged_rect.get_ur_x()) / 2;
+            const int32_t raw_y = (merged_rect.get_ll_y() + merged_rect.get_ur_y()) / 2;
+            const int32_t x = FPUTIL.alignDown(raw_x, mfg_grid);
+            const int32_t y = FPUTIL.alignDown(raw_y, mfg_grid);
+            const int32_t merged_width = (x == raw_x && mfg_grid <= 1)
+                                             ? merged_rect.get_width()
+                                             : 2 * FPUTIL.alignUp(std::max(x - merged_rect.get_ll_x(), merged_rect.get_ur_x() - x), mfg_grid);
+            const int32_t merged_height = (y == raw_y && mfg_grid <= 1)
+                                              ? merged_rect.get_height()
+                                              : 2 * FPUTIL.alignUp(std::max(y - merged_rect.get_ll_y(), merged_rect.get_ur_y() - y), mfg_grid);
             segments[first].set_start_coord(x, y);
             segments[first].set_end_coord(x, y);
-            segments[first].set_via_width(merged_rect.get_width());
-            segments[first].set_via_height(merged_rect.get_height());
+            segments[first].set_via_width(merged_width);
+            segments[first].set_via_height(merged_height);
+            if (segments[second].is_followpin_via()) {
+              segments[first].mark_followpin_via();
+            }
             removed[second] = true;
             ++merged_count;
             changed = true;

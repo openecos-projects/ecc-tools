@@ -1174,6 +1174,7 @@ bool testOverlappingViaStacks(const std::string& directory)
   initPlacementHaloFixture(directory);
   addVia("VDD", "MET1", "MET2", 10000, 10000, 1000, 160);
   addVia("VDD", "MET1", "MET2", 10000, 9960, 1000, 100);
+  FPDM.getDatabase().get_pg_segment_list().back().mark_followpin_via();
   addVia("VDD", "MET4", "MET5", 20000, 20000, 1000, 1000);
   addVia("VDD", "MET4", "MET5", 20250, 20000, 500, 1000);
   FPPG.generate();
@@ -1187,8 +1188,8 @@ bool testOverlappingViaStacks(const std::string& directory)
     if (segment.get_bottom_layer_name() == "MET1" && segment.get_top_layer_name() == "MET2") {
       ++via1_count;
       if (!check(segment.get_via_width() == 1000 && segment.get_via_height() == 170 && segment.get_start_x() == 10000
-                     && segment.get_start_y() == 9995,
-                 "Overlapping VIA1 stacks must merge to their union")) {
+                     && segment.get_start_y() == 9995 && segment.is_followpin_via(),
+                 "Overlapping VIA1 stacks must merge to their union and preserve followpin-via flag")) {
         return false;
       }
     } else if (segment.get_bottom_layer_name() == "MET4" && segment.get_top_layer_name() == "MET5") {
@@ -1991,8 +1992,34 @@ bool testFollowpinViaObsClearance(const std::string& directory)
   idb::IdbLayerShape* wide_shape = cell_wide->add_obs(nullptr)->add_obs_layer(nullptr)->get_shape();
   wide_shape->set_layer(met3);
   wide_shape->set_type_rect();
-  wide_shape->add_rect(100, 440, 900, 1040);
-  passed = check(FPI.getCoreObsMaxViaHeight(met3, 1000) == 80, "Wide core OBS (>500 DBU) must enforce the wider PRL spacing table tier") && passed;
+  // Decompose the 800x600 wide shape into two abutting 400x600 slices (< 500 DBU individually).
+  wide_shape->add_rect(100, 440, 500, 1040);
+  wide_shape->add_rect(500, 440, 900, 1040);
+  passed = check(FPI.getCoreObsMaxViaHeight(met3, 1000) == 80, "Abutting wide core OBS slices (>500 DBU merged) must enforce the wider PRL spacing tier")
+           && passed;
+
+  // Interior shape at dist_y == 80 <= base_spacing (100) must clamp to 2*grid (10) instead of 0 (uncapped),
+  // and resolveEffectiveViaSegment must shrink multi-row 1000x300 followpin vias down to 1-row 1000x100.
+  idb::IdbCellMaster* cell_close = lef.get_layout()->get_cell_master_list()->set_cell_master("GCLOSE_OBS_TEST");
+  cell_close->set_type(idb::CellMasterType::kCore);
+  cell_close->set_width(1000);
+  cell_close->set_height(1800);
+  idb::IdbLayerShape* close_shape = cell_close->add_obs(nullptr)->add_obs_layer(nullptr)->get_shape();
+  close_shape->set_layer(met2);
+  close_shape->set_type_rect();
+  close_shape->add_rect(100, 80, 900, 300);
+  passed = check(FPI.getCoreObsMaxViaHeight(met2, 1000) == 10, "Near-edge MET2 OBS within base spacing must return positive minimum cap") && passed;
+  PGSegment tall_fp_via;
+  tall_fp_via.set_bottom_layer_name("MET1");
+  tall_fp_via.set_top_layer_name("MET4");
+  tall_fp_via.set_via_width(1000);
+  tall_fp_via.set_via_height(320);
+  tall_fp_via.mark_followpin_via();
+  const std::vector<idb::IdbVia*> close_stack = FPI.getPGViaStack(tall_fp_via);
+  passed = check(close_stack.size() == 3 && close_stack[0]->get_name() == "VIA1_1000x100" && close_stack[1]->get_name() == "VIA2_1000x100"
+                     && close_stack[2]->get_name() == "VIA3_1000x100",
+                 "Multi-row followpin via near <=base_spacing or <1-cut-cap OBS must shrink to single-row 100 DBU instead of staying uncapped")
+           && passed;
 
   FPInterface::destroyInst();
   dmInst->set_idb_lef_service(previous_lef);
