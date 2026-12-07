@@ -81,6 +81,15 @@ bool is_input(idb::IdbPin* pin)
   return direction == idb::IdbConnectDirection::kInput || direction == idb::IdbConnectDirection::kInOut;
 }
 
+bool is_strict_output(idb::IdbPin* pin)
+{
+  if (pin == nullptr || pin->get_term() == nullptr) {
+    return false;
+  }
+  const idb::IdbConnectDirection direction = pin->get_term()->get_direction();
+  return direction == idb::IdbConnectDirection::kOutput || direction == idb::IdbConnectDirection::kOutputTriState;
+}
+
 bool is_output(idb::IdbPin* pin)
 {
   if (pin == nullptr || pin->get_term() == nullptr) {
@@ -264,14 +273,30 @@ std::optional<ClockTreeSnapshot> collect_clock_tree_snapshot(idb::IdbDesign& des
 
     idb::IdbPin* driver = nullptr;
     for (idb::IdbPin* pin : net_pins) {
-      if (is_output(pin) && pin->get_instance() != nullptr) {
+      if (is_strict_output(pin) && pin->get_instance() != nullptr) {
         driver = pin;
         break;
       }
     }
     if (driver == nullptr) {
       for (idb::IdbPin* pin : net_pins) {
-        if (is_output(pin) || pin->is_primary_input() || pin->is_io_pin()) {
+        if (pin->is_primary_input()) {
+          driver = pin;
+          break;
+        }
+      }
+    }
+    if (driver == nullptr) {
+      for (idb::IdbPin* pin : net_pins) {
+        if (is_output(pin) && pin->get_instance() != nullptr) {
+          driver = pin;
+          break;
+        }
+      }
+    }
+    if (driver == nullptr) {
+      for (idb::IdbPin* pin : net_pins) {
+        if (is_output(pin) || pin->is_io_pin()) {
           driver = pin;
           break;
         }
@@ -336,6 +361,9 @@ std::optional<ClockTreeSnapshot> collect_clock_tree_snapshot(idb::IdbDesign& des
     const std::string master = instance->get_cell_master() == nullptr ? "" : instance->get_cell_master()->get_name();
     for (uint32_t input : inputs) {
       for (uint32_t output : outputs) {
+        if (input == output) {
+          continue;
+        }
         components.unite(input, output);
         ClockEdgeRecord edge;
         edge.from_node = input;
@@ -382,8 +410,7 @@ std::optional<ClockTreeSnapshot> collect_clock_tree_snapshot(idb::IdbDesign& des
     ClockRecord clock;
     clock.clock_id = clock_index;
     const std::string clock_name = pin_display_name(pins[component.front()].pin);
-    clock.name_offset = add_clock_tree_string(snapshot, clock_name);
-    clock.name_size = static_cast<uint32_t>(clock_name.size());
+    set_string_reference(snapshot, clock.name_offset, clock.name_size, clock_name);
     clock.flags = kClockNameValid | kClockTopologyValid;
     clock.source_edge = static_cast<uint8_t>(ClockEdgeTransition::kRise);
     clock.node_first = static_cast<uint32_t>(nodes.size());
