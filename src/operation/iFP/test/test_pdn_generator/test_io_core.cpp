@@ -687,6 +687,25 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
       }
     }
     passed = check(prl_spacing_respected, "Zero/negative routing halo fallback must enforce wide-metal PRL spacing from macro body") && passed;
+
+    FPI.adjustPGLineSegmentListByViaEnclosure();
+    bool all_vias_covered = true;
+    for (auto& seg : db2.get_pg_segment_list()) {
+      if (seg.get_type() != PGSegmentType::kVia) continue;
+      for (const auto& vshape : FPI.getPGViaShapes(seg)) {
+        bool covered = false;
+        for (const auto& line : db2.get_pg_segment_list()) {
+          if (!line.is_line() || line.get_net_name() != seg.get_net_name() || line.get_layer_name() != vshape.get_layer_name()) continue;
+          if (line.get_ll_x() <= vshape.get_ll_x() && vshape.get_ur_x() <= line.get_ur_x()
+              && line.get_ll_y() <= vshape.get_ll_y() && vshape.get_ur_y() <= line.get_ur_y()) {
+            covered = true;
+            break;
+          }
+        }
+        if (!covered) all_vias_covered = false;
+      }
+    }
+    passed = check(all_vias_covered, "Post-pruning via enclosure adjustment must cover all remaining and newly added vias") && passed;
   }
 
   FPInterface::destroyInst();

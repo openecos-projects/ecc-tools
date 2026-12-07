@@ -675,8 +675,17 @@ void PDNGenerator::trimDanglingFollowPins()
   }
 
   std::map<std::string, LayerRectMap> via_rects;
-  for (const PGSegment& via : segments) {
+  for (PGSegment& via : segments) {
     if (via.get_type() != PGSegmentType::kVia || !via.get_generated() || via.get_via_width() <= 0 || via.get_via_height() <= 0) {
+      continue;
+    }
+    const auto shapes = FPI.getPGViaShapes(via);
+    if (!shapes.empty()) {
+      for (const auto& shape : shapes) {
+        if (!shape.get_layer_name().empty()) {
+          via_rects[via.get_net_name()][shape.get_layer_name()].emplace_back(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
+        }
+      }
       continue;
     }
     const int32_t half_width = via.get_via_width() / 2;
@@ -759,6 +768,7 @@ void PDNGenerator::trimDanglingFollowPins()
     ++trimmed;
   }
   if (trimmed > 0) {
+    FPI.resetPGViaAdjustment();
     FPLOG.info(Loc::current(), "Trimmed ", trimmed, " dangling follow-pin rail end(s).");
   }
 }
@@ -1077,6 +1087,7 @@ void PDNGenerator::pruneUnneededMacroGapStripes(PGModel& pg_model)
     }
   }
   segments = std::move(kept_segments);
+  FPI.resetPGViaAdjustment();
   FPLOG.info(Loc::current(), "Removed ", removed_stripe_count, " unneeded macro-gap stripe(s) and ", removed_via_count, " exclusive via(s).");
 }
 
