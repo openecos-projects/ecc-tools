@@ -61,7 +61,7 @@ class LVSReporter
   std::string getCountPercentageText(int64_t count, int64_t total_count);
   double getPercentage(int64_t count, int64_t total_count);
   std::set<std::string> getRoutingOpenNetNameSet();
-  std::set<std::string> getRoutingShortNetNameSet();
+  int64_t getRoutingShortComponentCount();
   std::set<std::string> getPowerOpenTerminalNameSet(ConnectType connect_type);
   std::unordered_set<int32_t> getSupplyShortComponentIdSet(ConnectType connect_type);
   std::set<std::string> getPowerShortTerminalNameSet(ConnectType connect_type,

@@ -532,6 +532,8 @@ int test_pg_connectivity()
       {"report_counts_pg_signal_and_interdomain_shorts", [] {
          auto& def_nets = LVSDM.getDatabase().get_def_data().get_net_map();
          def_nets["sig_short"] = makeNet({"U1/A", "U2/A"});
+         def_nets["sig_pair_a"] = makeNet({"U4/A"});
+         def_nets["sig_pair_b"] = makeNet({"U5/A"});
          def_nets["sig_clean"] = makeNet({"U3/A"});
          graph().get_power_net_name_set().insert("VDD_AUX");
          terminal("VDD", "CORE/VDD", makeRoutingShape(9, 490, 490, 510, 510));
@@ -543,9 +545,28 @@ int test_pg_connectivity()
          sig_routing.get_terminal_shape_idx_map()["U1/A"] = {0};
          sig_routing.get_terminal_shape_idx_map()["U2/A"] = {0};
          sig_routing.set_terminal_routing_shape_num(1);
+
+         auto& pair_a_routing = graph().getOrCreateNetRoutingGraph("sig_pair_a");
+         pair_a_routing.set_driver_terminal_name("U4/A");
+         pair_a_routing.get_routing_shape_list() = {makeRoutingShape(9, 700, 700, 720, 720)};
+         pair_a_routing.get_terminal_shape_idx_map()["U4/A"] = {0};
+         pair_a_routing.set_terminal_routing_shape_num(1);
+
+         auto& pair_b_routing = graph().getOrCreateNetRoutingGraph("sig_pair_b");
+         pair_b_routing.set_driver_terminal_name("U5/A");
+         pair_b_routing.get_routing_shape_list() = {makeRoutingShape(9, 710, 700, 730, 720)};
+         pair_b_routing.get_terminal_shape_idx_map()["U5/A"] = {0};
+         pair_b_routing.set_terminal_routing_shape_num(1);
+
+         auto& clean_routing = graph().getOrCreateNetRoutingGraph("sig_clean");
+         clean_routing.set_driver_terminal_name("U3/A");
+         clean_routing.get_routing_shape_list() = {makeRoutingShape(9, 800, 800, 820, 820)};
+         clean_routing.get_terminal_shape_idx_map()["U3/A"] = {0};
+         clean_routing.set_terminal_routing_shape_num(1);
+
          supplies();
-         check(1, 0, 2);
-         expectReport("Routing", 0, 1, 1, 2);
+         check(1, 0, 3);
+         expectReport("Routing", 0, 2, 2, 4);
          expectReport("Power VDD", 1, 2, 0, 2);
          expectReport("Power VSS", 0, 1, 0, 1);
        }},
@@ -706,13 +727,14 @@ int main()
   assert(rpt_content.find("Power VDD") != std::string::npos);
   assert(rpt_content.find("Power VSS") != std::string::npos);
   assert(rpt_content.find("2 (40.00%)") != std::string::npos);
+  assert(rpt_content.find("1 (20.00%)") != std::string::npos);
   assert(rpt_content.find("1 (33.33%)") != std::string::npos);
   auto main_report_json = nlohmann::json::parse(json_content);
   bool checked_main_routing_row = false;
   for (const auto& row : main_report_json.at("connectivity")) {
     if (row.at("connectivity") == "Routing") {
       assert(row.at("open").at("count") == 2);
-      assert(row.at("short").at("count") == 2);
+      assert(row.at("short").at("count") == 1);
       assert(row.at("connected").at("count") == 2);
       assert(row.at("total") == 5);
       checked_main_routing_row = true;

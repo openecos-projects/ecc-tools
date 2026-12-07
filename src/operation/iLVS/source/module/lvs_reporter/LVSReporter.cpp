@@ -148,12 +148,9 @@ std::vector<LVSConnectivitySummaryRow> LVSReporter::getConnectivitySummaryRowLis
   PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
   int64_t routing_total_num = static_cast<int64_t>(LVSDM.getDatabase().get_def_data().get_net_map().size());
   std::set<std::string> routing_open_net_name_set = getRoutingOpenNetNameSet();
-  std::set<std::string> routing_short_net_name_set = getRoutingShortNetNameSet();
-  std::set<std::string> routing_fault_net_name_set = routing_open_net_name_set;
-  routing_fault_net_name_set.insert(routing_short_net_name_set.begin(), routing_short_net_name_set.end());
   int64_t routing_open_num = static_cast<int64_t>(routing_open_net_name_set.size());
-  int64_t routing_short_num = static_cast<int64_t>(routing_short_net_name_set.size());
-  int64_t routing_connected_num = routing_total_num - static_cast<int64_t>(routing_fault_net_name_set.size());
+  int64_t routing_short_num = getRoutingShortComponentCount();
+  int64_t routing_connected_num = routing_total_num - routing_open_num - routing_short_num;
   if (routing_connected_num < 0) {
     routing_connected_num = 0;
   }
@@ -234,19 +231,32 @@ std::set<std::string> LVSReporter::getRoutingOpenNetNameSet()
   return open_net_name_set;
 }
 
-std::set<std::string> LVSReporter::getRoutingShortNetNameSet()
+int64_t LVSReporter::getRoutingShortComponentCount()
 {
   const auto& def_net_map = LVSDM.getDatabase().get_def_data().get_net_map();
   const RCSummary& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
   const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  std::set<std::string> short_net_name_set;
+  std::unordered_set<int32_t> short_component_id_set;
+  int64_t unindexed_short_num = 0;
   for (const Violation& violation : rc_summary.violation_list) {
     if (violation.get_violation_type() != ViolationType::kRoutingShort) {
       continue;
     }
+    bool has_signal_net = false;
     for (const std::string& net_name : violation.get_related_net_name_list()) {
       if (LVSUTIL.exist(def_net_map, net_name)) {
-        short_net_name_set.insert(net_name);
+        has_signal_net = true;
+        break;
+      }
+    }
+    if (!has_signal_net) {
+      continue;
+    }
+    if (violation.get_component_id_list().empty()) {
+      ++unindexed_short_num;
+    } else {
+      for (int32_t component_id : violation.get_component_id_list()) {
+        short_component_id_set.insert(component_id);
       }
     }
   }
@@ -258,27 +268,27 @@ std::set<std::string> LVSReporter::getRoutingShortNetNameSet()
         continue;
       }
       for (int32_t net_id : iter->second) {
-        const std::string& net_name = physical_graph.get_net_name(net_id);
-        if (LVSUTIL.exist(def_net_map, net_name)) {
-          short_net_name_set.insert(net_name);
+        if (LVSUTIL.exist(def_net_map, physical_graph.get_net_name(net_id))) {
+          short_component_id_set.insert(component_id);
+          break;
         }
       }
     }
   } else {
     for (const auto& [component_id, net_name_list] : physical_graph.get_component_net_name_map()) {
-      (void) component_id;
       std::vector<std::string> unique_net_names = LVSUTIL.getSortedUniqueList(net_name_list);
       if (unique_net_names.size() <= 1) {
         continue;
       }
       for (const std::string& net_name : unique_net_names) {
         if (LVSUTIL.exist(def_net_map, net_name)) {
-          short_net_name_set.insert(net_name);
+          short_component_id_set.insert(component_id);
+          break;
         }
       }
     }
   }
-  return short_net_name_set;
+  return static_cast<int64_t>(short_component_id_set.size()) + unindexed_short_num;
 }
 
 std::set<std::string> LVSReporter::getPowerOpenTerminalNameSet(ConnectType connect_type)
