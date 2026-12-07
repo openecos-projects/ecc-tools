@@ -136,32 +136,15 @@ RoutingChecker::RCModel RoutingChecker::initRCModel()
 
 void RoutingChecker::checkRouting(RCModel& rc_model)
 {
-  const std::vector<RoutingCheckTask>& task_list = rc_model.routing_check_task_list;
-  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  std::vector<std::pair<int32_t, RoutingCheck>> opens;
+  const std::vector<RoutingCheckTask>& task_list = rc_model.get_routing_check_task_list();
+  std::vector<RoutingCheck>& routing_check_list = rc_model.get_routing_check_list();
+  routing_check_list.resize(task_list.size());
 
   int32_t thread_num = std::max(LVSDM.getConfig().thread_number, 1);
-#pragma omp parallel num_threads(thread_num)
-  {
-    std::vector<std::pair<int32_t, RoutingCheck>> local_opens;
-#pragma omp for schedule(guided, 64) nowait
-    for (int32_t task_idx = 0; task_idx < static_cast<int32_t>(task_list.size()); task_idx++) {
-      const RoutingCheckTask& task = task_list[task_idx];
-      RoutingCheck check = checkNetRoutingConnectivity(*task.net_name, *task.net, task.routing_graph,
-                                                       physical_graph.getNetRoutingShapeComponentIdList(task.net_id), rc_model.is_short_component);
-      if (!check.disconnected_terminal_name_list.empty()) {
-        local_opens.emplace_back(task_idx, std::move(check));
-      }
-    }
-    if (!local_opens.empty()) {
-#pragma omp critical(ilvs_routing_open_merge)
-      opens.insert(opens.end(), std::make_move_iterator(local_opens.begin()), std::make_move_iterator(local_opens.end()));
-    }
-  }
-  std::sort(opens.begin(), opens.end(), [](const auto& first, const auto& second) { return first.first < second.first; });
-  rc_model.routing_check_list.reserve(opens.size());
-  for (auto& entry : opens) {
-    rc_model.routing_check_list.push_back(std::move(entry.second));
+#pragma omp parallel for schedule(guided, 64) num_threads(thread_num)
+  for (int32_t task_idx = 0; task_idx < static_cast<int32_t>(task_list.size()); task_idx++) {
+    const RoutingCheckTask& task = task_list[task_idx];
+    routing_check_list[task_idx] = checkNetRoutingConnectivity(*task.net_name, *task.net, task.routing_graph);
   }
 }
 

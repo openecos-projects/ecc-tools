@@ -62,26 +62,14 @@ class LVSReporter
   std::string getCountPercentageText(int64_t count, int64_t total_count);
   double getPercentage(int64_t count, int64_t total_count);
   std::set<std::string> getRoutingOpenNetNameSet();
+  int64_t getRoutingShortComponentCount();
   std::set<std::string> getPowerOpenTerminalNameSet(ConnectType connect_type);
-  std::vector<Violation> buildShortMarkerViolations();
-  struct BoundedShapeSelection
-  {
-    std::vector<std::pair<int32_t, Shape>> shapes;
-    size_t total_shape_count = 0;
-    bool truncated = false;
-    bool has_bbox = false;
-    int32_t min_ll_x = 0;
-    int32_t min_ll_y = 0;
-    int32_t max_ur_x = 0;
-    int32_t max_ur_y = 0;
-  };
-
-  static constexpr size_t kMaxViolationShapes = 256;
-
-  BoundedShapeSelection selectViolationShapes(const LRModel& lr_model, const Violation& violation,
-                                              std::unordered_set<int32_t>& emitted_short_component_set) const;
-  void indexPowerOpenIslands(LRModel& lr_model, const std::vector<const Violation*>& violation_list);
-  std::vector<const Violation*> getViolationList(const std::vector<Violation>& marker_short_violation_list);
+  std::unordered_set<int32_t> getSupplyShortComponentIdSet(ConnectType connect_type);
+  std::set<std::string> getPowerShortTerminalNameSet(ConnectType connect_type,
+                                                     const std::unordered_set<int32_t>& supply_short_component_id_set);
+  std::vector<Shape> getViolationComponentShapeList(const Violation& violation, int32_t component_id,
+                                                    std::unordered_set<int32_t>& emitted_power_open_component_set);
+  std::vector<const Violation*> getViolationList();
   void outputRPT(const LRModel& lr_model, const std::vector<fort::char_table>& summary_table_list, const std::vector<const Violation*>& violation_list);
   std::string getJoinedString(const std::vector<int32_t>& value_list);
   std::string getJoinedString(const std::vector<std::string>& value_list);
