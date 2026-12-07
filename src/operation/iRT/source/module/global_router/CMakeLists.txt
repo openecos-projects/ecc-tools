@@ -1,4 +1,5 @@
 add_library(irt_global_router
+    ${IRT_MODULE}/global_router/GRReplay.cpp
     ${IRT_MODULE}/global_router/GlobalRouter.cpp
     ${IRT_MODULE}/global_router/GRGridGraph.cpp
     ${IRT_MODULE}/global_router/GRNet.cpp
@@ -7,6 +8,9 @@ add_library(irt_global_router
     ${IRT_MODULE}/global_router/GRMaze.cpp
     ${IRT_MODULE}/global_router/GRSnapshotWriter.cpp
     ${IRT_MODULE}/global_router/GRSupplyTrial.cpp
+
+    ${IRT_MODULE}/global_router/refinement/GRRefinementCore.cpp
+    ${IRT_MODULE}/global_router/refinement/GRRefinement.cpp
 )
 
 find_package(ZLIB REQUIRED)

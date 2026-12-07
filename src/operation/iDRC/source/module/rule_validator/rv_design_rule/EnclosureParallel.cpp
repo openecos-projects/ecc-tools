@@ -40,6 +40,9 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
   std::map<int32_t, std::map<int32_t, OuterRingInfo>> outer_ring_info_cache;
   for (const auto& [cut_layer_idx, cut_layer_data] : layer_data) {
+    if (!rv_cluster.checksCutLayer(cut_layer_idx, true)) {
+      continue;
+    }
     if (cut_layer_data.cut_pool.empty()) {
       continue;
     }
@@ -57,7 +60,7 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
         continue;
       }
       PlanarRect cut_rect = DRCUTIL.convertToPlanarRect(cut_gtl_rect);
-      std::set<Segment<PlanarCoord>, CmpSegmentXASC> processed_segment_set;
+      std::optional<std::set<Segment<PlanarCoord>, CmpSegmentXASC>> processed_segment_set;
       for (int32_t routing_layer_idx : routing_layer_idx_list) {
         if (curr_rule.has_above && (routing_layer_idx != above_routing_layer_idx)) {
           continue;
@@ -72,9 +75,17 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
         const RVLayerData& rv_layer_data = layer_it->second;
         std::vector<std::pair<GTLRectInt, int32_t>> rect_polygon_pair_list;
         rv_layer_data.queryMaxRects(cut_gtl_rect, std::back_inserter(rect_polygon_pair_list));
-        std::vector<Orientation> orientation_list;
+        constexpr std::array orientations = {Orientation::kEast, Orientation::kWest, Orientation::kSouth, Orientation::kNorth};
+        std::array<Orientation, 4> orientation_list;
+        size_t orientation_count = 0;
         {
-          std::map<Orientation, int32_t> orient_overhang_map;
+          std::array<int32_t, 4> overhangs{};
+          unsigned present = 0;
+          const auto add_overhang = [&](Orientation orient, int32_t overhang) {
+            const auto idx = static_cast<unsigned>(orient) - static_cast<unsigned>(Orientation::kEast);
+            overhangs[idx] = std::max(overhangs[idx], overhang);
+            present |= 1U << idx;
+          };
           for (const auto& [gtl_rect, max_rect_id] : rect_polygon_pair_list) {
             (void) max_rect_id;
             PlanarRect routing_rect = DRCUTIL.convertToPlanarRect(gtl_rect);
@@ -82,29 +93,29 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
               continue;
             }
             if (routing_rect.get_ll_x() <= cut_rect.get_ll_x()) {
-              orient_overhang_map[Orientation::kWest]
-                  = std::max(orient_overhang_map[Orientation::kWest], std::abs(cut_rect.get_ll_x() - routing_rect.get_ll_x()));
+              add_overhang(Orientation::kWest, std::abs(cut_rect.get_ll_x() - routing_rect.get_ll_x()));
             }
             if (routing_rect.get_ur_x() >= cut_rect.get_ur_x()) {
-              orient_overhang_map[Orientation::kEast]
-                  = std::max(orient_overhang_map[Orientation::kEast], std::abs(cut_rect.get_ur_x() - routing_rect.get_ur_x()));
+              add_overhang(Orientation::kEast, std::abs(cut_rect.get_ur_x() - routing_rect.get_ur_x()));
             }
             if (routing_rect.get_ur_y() >= cut_rect.get_ur_y()) {
-              orient_overhang_map[Orientation::kNorth]
-                  = std::max(orient_overhang_map[Orientation::kNorth], std::abs(cut_rect.get_ur_y() - routing_rect.get_ur_y()));
+              add_overhang(Orientation::kNorth, std::abs(cut_rect.get_ur_y() - routing_rect.get_ur_y()));
             }
             if (routing_rect.get_ll_y() <= cut_rect.get_ll_y()) {
-              orient_overhang_map[Orientation::kSouth]
-                  = std::max(orient_overhang_map[Orientation::kSouth], std::abs(cut_rect.get_ll_y() - routing_rect.get_ll_y()));
+              add_overhang(Orientation::kSouth, std::abs(cut_rect.get_ll_y() - routing_rect.get_ll_y()));
             }
           }
-          orientation_list.reserve(orient_overhang_map.size());
-          for (auto& [orient, overhang] : orient_overhang_map) {
-            if (overhang >= curr_rule.overhang) {
-              continue;
+          for (size_t idx = 0; idx < orientations.size(); ++idx) {
+            if ((present & (1U << idx)) && overhangs[idx] < curr_rule.overhang) {
+              orientation_list[orientation_count++] = orientations[idx];
             }
-            orientation_list.push_back(orient);
           }
+        }
+        if (orientation_count == 0) {
+          continue;
+        }
+        if (!processed_segment_set) {
+          processed_segment_set.emplace();
         }
         for (const auto& [gtl_rect, max_rect_id] : rect_polygon_pair_list) {
           int32_t polygon_id = rv_layer_data.getMaxRect(max_rect_id).polygon_id;
@@ -135,7 +146,7 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
           if (coord_size < 4) {
             continue;
           }
-          for (Orientation& orient : orientation_list) {
+          for (Orientation orient : std::span(orientation_list.data(), orientation_count)) {
             int32_t edge_idx = -1;
             for (int32_t eol_idx : outer_ring_info.eol_edge_idx_set) {
               if (DRCUTIL.isInside(outer_ring_info.edge_list[eol_idx], routing_rect.getOrientEdge(orient))) {
@@ -147,7 +158,7 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
               continue;
             }
             Segment<PlanarCoord> curr_segment = outer_ring_info.edge_list[DRCUTIL.getRingIdx(edge_idx, coord_size)];
-            if (DRCUTIL.exist(processed_segment_set, curr_segment)) {
+            if (DRCUTIL.exist(*processed_segment_set, curr_segment)) {
               continue;
             }
             if (DRCUTIL.getManhattanDistance(curr_segment.get_first(), curr_segment.get_second()) >= curr_rule.eol_width) {
@@ -169,7 +180,7 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
             if (curr_rule.has_min_length && pre_segment_length < curr_rule.min_length && post_segment_length < curr_rule.min_length) {
               continue;
             }
-            processed_segment_set.insert(curr_segment);
+            processed_segment_set->insert(curr_segment);
             bool has_parallel_neighbor = false;
             {
               PlanarRect left_par_rect;
@@ -240,7 +251,7 @@ void RuleValidator::verifyEnclosureParallel(RVCluster& rv_cluster)
             violation.set_layer_idx(below_routing_layer_idx);
             violation.set_rect(cut_rect);
             violation.set_required_size(curr_rule.overhang);
-            rv_cluster.get_violation_list().push_back(violation);
+            rv_cluster.cutViolations(cut_layer_idx, true).push_back(violation);
           }
         }
       }

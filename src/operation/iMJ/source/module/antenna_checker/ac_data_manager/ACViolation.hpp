@@ -5,6 +5,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <cstdint>
+
 #include "ACViolationType.hpp"
 #include "MJHeader.hpp"
 
@@ -29,6 +31,10 @@ class ACViolation
   double ly = 0.0;
   double hx = 0.0;
   double hy = 0.0;
+  int32_t bbox_lx = 0;
+  int32_t bbox_ly = 0;
+  int32_t bbox_hx = 0;
+  int32_t bbox_hy = 0;
 };
 
 }  // namespace imj

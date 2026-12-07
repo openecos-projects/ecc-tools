@@ -231,6 +231,176 @@ void testLoadObjectIdentity()
           "mixed port/net collection was not preserved");
 }
 
+void testEditProtectionCommands()
+{
+  Database& database = STADM.getDatabase();
+  Sdc& constraint = database.sdc();
+  eval("set c [get_cells cdc/source_reg]; set_dont_touch $c; set_size_only $c");
+  require(constraint.dontTouchInsts().contains("cdc/source_reg"), "set_dont_touch failed via Tcl variable");
+  require(constraint.sizeOnlyInsts().contains("cdc/source_reg"), "set_size_only failed via Tcl variable");
+
+  eval("set_dont_touch [get_cells cdc/source_reg] false; set_size_only [get_cells cdc/source_reg] 0");
+  require(!constraint.dontTouchInsts().contains("cdc/source_reg"), "set_dont_touch false did not release cell");
+  require(!constraint.sizeOnlyInsts().contains("cdc/source_reg"), "set_size_only 0 did not release cell");
+
+  eval("set_dont_touch [get_pins cdc/sink_reg/D]");
+  require(constraint.dontTouchInsts().contains("cdc/sink_reg"), "pin dont_touch missed instance");
+  require(constraint.dontTouchNets().contains("sink_net"), "pin dont_touch missed connected net");
+
+  eval("create_clock -name EDIT_CLK -period 5 [get_ports in]; set_dont_touch_network [get_clocks EDIT_CLK]");
+  require(constraint.dontTouchNets().contains("input_net"), "dont_touch_network missed clock net");
+  eval("set_dont_touch [get_nets input_net] false; set_dont_touch_network -no_clocks [get_clocks EDIT_CLK]");
+  require(!constraint.dontTouchNets().contains("input_net"), "dont_touch_network -no_clocks should skip clock network");
+
+  addPin("", "chain_clk", PinDirection::kInput);
+  addInstance("chain_b1", "COMB", false);
+  addInstance("chain_b2", "COMB", false);
+  addInstance("chain_ff", "FF", true);
+  addNet("chain_src", {"chain_clk", "chain_b1:A"});
+  addNet("chain_n1", {"chain_b1:Y", "chain_b2:A"});
+  addNet("chain_n2", {"chain_b2:Y", "chain_ff:CK"});
+  addNet("chain_q", {"chain_ff:Q"});
+  eval("create_clock -name CHAIN_CLK -period 4 [get_ports chain_clk]; set_dont_touch_network [get_clocks CHAIN_CLK]");
+  require(constraint.dontTouchNets().contains("chain_src"), "dont_touch_network missed chain source net");
+  require(constraint.dontTouchNets().contains("chain_n1"), "dont_touch_network missed downstream buffer input net");
+  require(constraint.dontTouchNets().contains("chain_n2"), "dont_touch_network missed second-stage buffer output net");
+  require(constraint.dontTouchInsts().contains("chain_b1"), "dont_touch_network missed first clock buffer");
+  require(constraint.dontTouchInsts().contains("chain_b2"), "dont_touch_network missed second clock buffer");
+  require(!constraint.dontTouchInsts().contains("chain_ff"), "dont_touch_network should stop at sequential boundary");
+  require(!constraint.dontTouchNets().contains("chain_q"), "dont_touch_network leaked past sequential boundary");
+
+  // Multi-output combinational cell must propagate only along Liberty arcs from the reached input pin.
+  LibertyCell& dual = database.liberty().get_cell_map()["DUAL_BUF"];
+  dual.set_is_sequential(false);
+  for (const std::string& input : {"A", "B"}) {
+    LibertyPort& port = dual.get_port_map()[input];
+    port.set_port_name(input);
+    port.set_is_input(true);
+  }
+  for (const std::string& output : {"Y", "Z"}) {
+    LibertyPort& port = dual.get_port_map()[output];
+    port.set_port_name(output);
+    port.set_is_output(true);
+  }
+  addCellArc(dual, "A", "Y");
+  addCellArc(dual, "B", "Z");
+  addPin("", "dual_a_clk", PinDirection::kInput);
+  addPin("", "dual_b_clk", PinDirection::kInput);
+  addInstance("u_dual", "DUAL_BUF", false);
+  addNet("dual_in_a", {"dual_a_clk", "u_dual:A"});
+  addNet("dual_in_b", {"dual_b_clk", "u_dual:B"});
+  addNet("dual_out_y", {"u_dual:Y"});
+  addNet("dual_out_z", {"u_dual:Z"});
+  eval("create_clock -name DUAL_A -period 4 [get_ports dual_a_clk]; create_clock -name DUAL_B -period 4 [get_ports dual_b_clk]");
+  eval("set_dont_touch_network [get_clocks DUAL_A]");
+  require(constraint.dontTouchNets().contains("dual_in_a"), "multi-output propagation missed input net A");
+  require(constraint.dontTouchNets().contains("dual_out_y"), "multi-output propagation missed A->Y output net");
+  require(!constraint.dontTouchNets().contains("dual_in_b"), "multi-output propagation touched unrelated input net B");
+  require(!constraint.dontTouchNets().contains("dual_out_z"), "multi-output propagation leaked across B->Z output net");
+  // Entering the same instance later through input pin B must still propagate B->Z.
+  eval("set_dont_touch_network [get_clocks DUAL_B]");
+  require(constraint.dontTouchNets().contains("dual_out_z"), "per-input-pin traversal blocked legitimate second input propagation");
+
+  // Port/net name collision: clock on port COL_CLK must protect its port net without protecting unrelated net named COL_CLK.
+  addPin("", "COL_CLK", PinDirection::kInput);
+  addInstance("col_ff", "FF", true);
+  addInstance("other_col_ff", "FF", true);
+  addNet("col_port_net", {"COL_CLK", "col_ff:CK"});
+  addNet("COL_CLK", {"other_col_ff:CK"});
+  eval("create_clock -name COL_C -period 4 [get_ports COL_CLK]; set_dont_touch_network [get_clocks COL_C]");
+  require(constraint.dontTouchNets().contains("col_port_net"), "clock source port net was not protected");
+  require(!constraint.dontTouchNets().contains("COL_CLK"), "unrelated net colliding with clock port name must not be protected");
+
+  bool rejected = false;
+  try {
+    eval("set_dont_touch [get_cells missing_cell]");
+  } catch (const std::exception&) {
+    rejected = true;
+  }
+  require(rejected, "set_dont_touch should reject missing targets");
+}
+
+void testDontTouchNetworkWithMissingOutputArcs()
+{
+  Database& database = STADM.getDatabase();
+  for (const bool partial : {false, true}) {
+    const std::string name = partial ? "partial_arcs" : "no_arcs";
+    LibertyCell& cell = database.liberty().get_cell_map()[name];
+    for (const std::string input : {"A", "B"}) {
+      auto& port = cell.get_port_map()[input];
+      port.set_port_name(input);
+      port.set_is_input(true);
+    }
+    for (const auto& [output, input] : {std::pair{"Y", "A"}, std::pair{"Z", "B"}}) {
+      auto& port = cell.get_port_map()[output];
+      port.set_port_name(output);
+      port.set_is_output(true);
+      LogicExpressionTerm function;
+      function.set_operation_type(LogicOperationType::kPort);
+      function.set_port_name(input);
+      port.get_function_expression().set_term_list({function});
+    }
+    if (partial) {
+      addCellArc(cell, "B", "Z");
+    }
+    addPin("", name + "_in", PinDirection::kInput);
+    addInstance(name, name, false);
+    addNet(name + "_a", {name + "_in", name + ":A"});
+    addNet(name + "_b", {name + ":B"});
+    addNet(name + "_y", {name + ":Y"});
+    addNet(name + "_z", {name + ":Z"});
+    eval("set_dont_touch_network [get_ports " + name + "_in]");
+    const auto& protected_nets = database.sdc().dontTouchNets();
+    require(protected_nets.contains(name + "_y"), name + ": missed Y=A when entering A");
+    require(!protected_nets.contains(name + "_z"), name + ": followed unrelated Z=B when entering A");
+  }
+}
+
+void testDontTouchNetworkUsesTristateEnableExpression()
+{
+  auto& database = STADM.getDatabase();
+  for (const bool explicit_data_arc : {false, true}) {
+    const std::string master = explicit_data_arc ? "tri_arc" : "tri_function";
+    auto& cell = database.liberty().get_cell_map()[master];
+    for (const std::string input : {"A", "OE", "B"}) {
+      auto& port = cell.get_port_map()[input];
+      port.set_port_name(input);
+      port.set_is_input(true);
+    }
+    auto& output = cell.get_port_map()["Y"];
+    output.set_port_name("Y");
+    output.set_is_output(true);
+    LogicExpressionTerm enable;
+    enable.set_operation_type(LogicOperationType::kPort);
+    enable.set_port_name("OE");
+    output.get_three_state_expression().set_term_list({enable});
+    if (explicit_data_arc) {
+      addCellArc(cell, "A", "Y");
+    } else {
+      LogicExpressionTerm data;
+      data.set_operation_type(LogicOperationType::kPort);
+      data.set_port_name("A");
+      output.get_function_expression().set_term_list({data});
+    }
+    addInstance(master, master, false);
+    for (const std::string input : {"A", "OE", "B"}) {
+      const auto name = master + "_" + input;
+      addPin("", name, PinDirection::kInput);
+      addNet(name, {name, master + ":" + input});
+    }
+    const auto net = master + "_out";
+    addNet(net, {master + ":Y"});
+    const auto& protected_nets = database.sdc().dontTouchNets();
+    eval("set_dont_touch_network [get_ports " + master + "_B]");
+    require(!protected_nets.contains(net), master + ": unrelated B reached Y");
+    eval("set_dont_touch_network [get_ports " + master + "_OE]");
+    require(protected_nets.contains(net), master + ": missing OE -> Y dependency");
+    eval("set_dont_touch [get_nets " + net + "] false");
+    eval("set_dont_touch_network [get_ports " + master + "_A]");
+    require(protected_nets.contains(net), master + ": missing A -> Y dependency");
+  }
+}
+
 int main()
 {
   Logger::initInst();
@@ -244,6 +414,9 @@ int main()
     testQueries();
     testCdcException();
     testLoadObjectIdentity();
+    testEditProtectionCommands();
+    testDontTouchNetworkWithMissingOutputArcs();
+    testDontTouchNetworkUsesTristateEnableExpression();
     STALOG.info(Loc::current(), "SDC compatibility tests passed");
   } catch (const std::exception& error) {
     STALOG.warn(Loc::current(), error.what());

@@ -1,9 +1,9 @@
 set(ICTS_MODULE_OUTPUT_EXPORT ${ICTS_MODULE_OUTPUT}/export)
-set(ICTS_MODULE_OUTPUT_QOR ${ICTS_MODULE_OUTPUT}/qor)
+set(ICTS_MODULE_OUTPUT_REPORT ${ICTS_MODULE_OUTPUT}/report)
 set(ICTS_MODULE_OUTPUT_VISUALIZATION ${ICTS_MODULE_OUTPUT}/visualization)
 
 add_subdirectory(${ICTS_MODULE_OUTPUT_EXPORT})
-add_subdirectory(${ICTS_MODULE_OUTPUT_QOR})
+add_subdirectory(${ICTS_MODULE_OUTPUT_REPORT})
 add_subdirectory(${ICTS_MODULE_OUTPUT_VISUALIZATION})
 
 add_library(
@@ -20,7 +20,7 @@ target_link_libraries(
   icts_source_data_manager
   icts_source_module_evaluation
   icts_source_module_output_export
-  icts_source_module_output_qor
+  icts_source_module_output_report
   icts_source_module_output_visualization
   icts_source_module_output_visualization_drawing
   icts_source_toolkit_logger

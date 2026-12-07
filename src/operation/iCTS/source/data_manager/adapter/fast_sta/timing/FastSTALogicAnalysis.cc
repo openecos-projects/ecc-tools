@@ -44,14 +44,15 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockState.hh"
+#include "FastSTAClockTiming.hh"
 #include "FastSTAConstraints.hh"
+#include "FastSTADirtyRegion.hh"
 #include "FastSTAEvents.hh"
 #include "FastSTALiberty.hh"
 #include "FastSTATiming.hh"
 #include "FastSTATimingLookup.hh"
 #include "TimingConstraints.hh"
-#include "clock_sizing/FastSTAClockSizingEdit.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "timing/FastSTAElectrical.hh"
 
 namespace icts {
 namespace fast_sta {
@@ -117,6 +118,48 @@ auto CollectLoopClosingEdges(const FastStaContext& context, const std::vector<st
   }
 }
 
+template <typename Visitor>
+auto VisitLogicEdges(const FastStaContext& context, const Visitor& visit, std::string& diagnostic) -> bool
+{
+  for (std::size_t index = 0U; index < context.timing_arcs.size(); ++index) {
+    const auto& arc = context.timing_arcs.at(index);
+    if (arc.from_node_id >= context.nodes.size() || arc.to_node_id >= context.nodes.size()) {
+      diagnostic = "timing_arc_node_id_out_of_range";
+      return false;
+    }
+    if (context.nodes.at(arc.to_node_id).domain != FastStaNodeDomain::kLogic) {
+      continue;
+    }
+    if (!visit(arc.from_node_id, LogicEdge{.to_node_id = arc.to_node_id, .model_index = index, .net = false})) {
+      return false;
+    }
+  }
+  for (std::size_t index = 0U; index < context.nets.size(); ++index) {
+    const auto& net = context.nets.at(index);
+    if (net.domain != FastStaNetDomain::kLogic) {
+      continue;
+    }
+    if (net.driver_node_id >= context.nodes.size() || !net.parasitic.valid) {
+      diagnostic = "logic_net_parasitic_unavailable:" + net.name;
+      return false;
+    }
+    for (std::size_t load_index = 0U; load_index < net.load_node_ids.size(); ++load_index) {
+      const auto load_id = net.load_node_ids.at(load_index);
+      if (load_id >= context.nodes.size()) {
+        diagnostic = "logic_net_node_id_out_of_range:" + net.name;
+        return false;
+      }
+      if (context.nodes.at(load_id).domain != FastStaNodeDomain::kLogic) {
+        continue;
+      }
+      if (!visit(net.driver_node_id, LogicEdge{.to_node_id = load_id, .model_index = index, .load_index = load_index, .net = true})) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 auto makeLogicOrder(const FastStaContext& context, std::vector<std::vector<LogicEdge>>& outgoing, std::vector<std::size_t>& indegree, std::string& diagnostic,
                     std::size_t& disabled_loop_edge_count) -> std::vector<FastStaNodeId>
 {
@@ -126,39 +169,15 @@ auto makeLogicOrder(const FastStaContext& context, std::vector<std::vector<Logic
   for (const auto& node : context.nodes) {
     logic_node_count += node.domain == FastStaNodeDomain::kLogic ? 1U : 0U;
   }
-  for (std::size_t index = 0U; index < context.timing_arcs.size(); ++index) {
-    const auto& arc = context.timing_arcs.at(index);
-    if (arc.from_node_id >= context.nodes.size() || arc.to_node_id >= context.nodes.size()) {
-      diagnostic = "timing_arc_node_id_out_of_range";
-      return {};
-    }
-    if (context.nodes.at(arc.to_node_id).domain != FastStaNodeDomain::kLogic) {
-      continue;
-    }
-    outgoing.at(arc.from_node_id).push_back(LogicEdge{.to_node_id = arc.to_node_id, .model_index = index, .net = false});
-    ++indegree.at(arc.to_node_id);
-  }
-  for (std::size_t index = 0U; index < context.nets.size(); ++index) {
-    const auto& net = context.nets.at(index);
-    if (net.domain != FastStaNetDomain::kLogic) {
-      continue;
-    }
-    if (net.driver_node_id >= context.nodes.size() || !net.parasitic.valid) {
-      diagnostic = "logic_net_parasitic_unavailable:" + net.name;
-      return {};
-    }
-    for (std::size_t load_index = 0U; load_index < net.load_node_ids.size(); ++load_index) {
-      const auto load_id = net.load_node_ids.at(load_index);
-      if (load_id >= context.nodes.size()) {
-        diagnostic = "logic_net_node_id_out_of_range:" + net.name;
-        return {};
-      }
-      if (context.nodes.at(load_id).domain != FastStaNodeDomain::kLogic) {
-        continue;
-      }
-      outgoing.at(net.driver_node_id).push_back(LogicEdge{.to_node_id = load_id, .model_index = index, .load_index = load_index, .net = true});
-      ++indegree.at(load_id);
-    }
+  if (!VisitLogicEdges(
+          context,
+          [&](FastStaNodeId from, const LogicEdge& edge) -> bool {
+            outgoing.at(from).push_back(edge);
+            ++indegree.at(edge.to_node_id);
+            return true;
+          },
+          diagnostic)) {
+    return {};
   }
   std::priority_queue<FastStaNodeId, std::vector<FastStaNodeId>, std::greater<>> ready;
   for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
@@ -288,16 +307,65 @@ auto makeLogicTraversal(const FastStaContext& context, const std::vector<FastSta
   return traversal;
 }
 
+auto MatchesLogicTopology(const FastStaContext& context, const FastStaLogicPreparation& prepared) -> bool
+{
+  const auto size = context.nodes.size();
+  if (!prepared.diagnostic.empty() || prepared.node_domains.size() != size || prepared.outgoing.size() != size || prepared.indegree.size() != size
+      || prepared.traversal.incoming.size() != size) {
+    return false;
+  }
+  for (FastStaNodeId id = 0U; id < size; ++id) {
+    if (prepared.node_domains.at(id) != context.nodes.at(id).domain) {
+      return false;
+    }
+  }
+  std::vector<std::size_t> used(size, 0U);
+  std::string diagnostic;
+  if (!VisitLogicEdges(
+          context,
+          [&](FastStaNodeId from, const LogicEdge& edge) -> bool {
+            auto& index = used.at(from);
+            const auto& edges = prepared.outgoing.at(from);
+            if (index >= edges.size()) {
+              return false;
+            }
+            const auto& previous = edges.at(index++);
+            return previous.to_node_id == edge.to_node_id && previous.model_index == edge.model_index && previous.load_index == edge.load_index
+                   && previous.net == edge.net;
+          },
+          diagnostic)) {
+    return false;
+  }
+  for (FastStaNodeId id = 0U; id < size; ++id) {
+    if (used.at(id) != prepared.outgoing.at(id).size()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 auto MakeLogicPreparation(const FastStaContext& context) -> std::shared_ptr<const FastStaLogicPreparation>
 {
   auto prepared = std::make_shared<FastStaLogicPreparation>();
+  prepared->node_domains.reserve(context.nodes.size());
+  for (const auto& node : context.nodes) {
+    prepared->node_domains.push_back(node.domain);
+  }
   const auto order = makeLogicOrder(context, prepared->outgoing, prepared->indegree, prepared->diagnostic, prepared->disabled_loop_edge_count);
   if (prepared->diagnostic.empty()) {
     prepared->traversal = makeLogicTraversal(context, order, prepared->outgoing);
   }
   return prepared;
+}
+
+auto PrepareLogicTopology(FastStaContext& context) -> bool
+{
+  if (context.logic_preparation == nullptr || !MatchesLogicTopology(context, *context.logic_preparation)) {
+    context.logic_preparation = MakeLogicPreparation(context);
+  }
+  return context.logic_preparation->diagnostic.empty();
 }
 
 namespace {
@@ -369,13 +437,15 @@ auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastSt
   const auto& traversal = prepared->traversal;
   SeedLogicRootSlew(context, prepared->indegree, slew_analysis);
   LogicResponseCache response_cache;
-  if (!SeedLogicTiming(context, clock_deltas, slew_analysis) || !PropagateLogicTiming(context, traversal, slew_analysis, &response_cache)) {
+  if (context.driver_response_memo)
+    response_cache.driver_memo = context.driver_response_memo->prepare(context.liberty_cell_by_master);
+  if (!SeedLogicTiming(context, clock_deltas, slew_analysis, &response_cache) || !PropagateLogicTiming(context, traversal, slew_analysis, &response_cache)) {
     return slew_analysis;
   }
 
   LogicAnalysis result;
   result.initialize(context, !context.constraints.clocks.empty());
-  if (!SeedLogicTiming(context, clock_deltas, result) || !PropagateLogicTiming(context, traversal, result, &response_cache, &slew_analysis)) {
+  if (!SeedLogicTiming(context, clock_deltas, result, &response_cache) || !PropagateLogicTiming(context, traversal, result, &response_cache, &slew_analysis)) {
     return result;
   }
   result.visited_logic_node_count += slew_analysis.visited_logic_node_count;
@@ -388,11 +458,11 @@ auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastSt
   return result;
 }
 
-auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const std::vector<std::vector<LogicEdge>>& outgoing)
-    -> std::vector<bool>
+auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const std::vector<std::vector<LogicEdge>>& outgoing,
+                        const std::vector<FastStaNodeId>* changed_launch_clocks) -> std::vector<bool>
 {
   std::vector<bool> dirty_clock_nodes(context.nodes.size(), false);
-  for (const auto node_id : dirty_region.node_ids) {
+  for (const auto node_id : changed_launch_clocks == nullptr ? dirty_region.node_ids : *changed_launch_clocks) {
     if (node_id < context.nodes.size()) {
       dirty_clock_nodes.at(node_id) = true;
     }
@@ -425,7 +495,8 @@ auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion&
   return affected_nodes;
 }
 
-auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> LogicAnalysis
+auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const std::vector<FastStaNodeId>* changed_launch_clocks,
+                        const std::function<void(const std::vector<bool>&)>& before_logic) -> LogicAnalysis
 {
   const auto propagation_start = std::chrono::steady_clock::now();
   LogicAnalysis result;
@@ -435,17 +506,21 @@ auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion&
     return result;
   }
   const auto& traversal = prepared->traversal;
-  const auto affected_nodes = AffectedLogicNodes(context, dirty_region, prepared->outgoing);
+  const auto affected_nodes = AffectedLogicNodes(context, dirty_region, prepared->outgoing, changed_launch_clocks);
+  if (before_logic)
+    before_logic(affected_nodes);
   result.initialize(context, !context.constraints.clocks.empty(), &affected_nodes);
 
   LogicAnalysis slew_analysis;
   slew_analysis.initialize(context, false, &affected_nodes);
   SeedLogicRootSlew(context, prepared->indegree, slew_analysis);
   LogicResponseCache response_cache;
-  if (!SeedLogicTiming(context, {}, slew_analysis) || !PropagateLogicTiming(context, traversal, slew_analysis, &response_cache)) {
+  if (context.driver_response_memo)
+    response_cache.driver_memo = context.driver_response_memo->prepare(context.liberty_cell_by_master);
+  if (!SeedLogicTiming(context, {}, slew_analysis, &response_cache) || !PropagateLogicTiming(context, traversal, slew_analysis, &response_cache)) {
     return slew_analysis;
   }
-  if (!SeedLogicTiming(context, {}, result) || !PropagateLogicTiming(context, traversal, result, &response_cache, &slew_analysis)) {
+  if (!SeedLogicTiming(context, {}, result, &response_cache) || !PropagateLogicTiming(context, traversal, result, &response_cache, &slew_analysis)) {
     return result;
   }
   result.visited_logic_node_count += slew_analysis.visited_logic_node_count;
@@ -538,6 +613,8 @@ auto FillLogicSummary(const FastStaContext& context, const LogicAnalysis& analys
   summary.hold_min_slack_ns = std::isfinite(hold_wns) ? std::optional{hold_wns} : std::nullopt;
   summary.setup_wns_ns = std::isfinite(setup_wns) ? setup_wns : 0.0;
   summary.hold_wns_ns = std::isfinite(hold_wns) ? hold_wns : 0.0;
+  const bool clock_scoped_slew = context.electrical_limits && context.electrical_limits->clockScoped(SdcElectricalRule::kTransition, false);
+  const bool clock_scoped_cap = context.electrical_limits && context.electrical_limits->clockScoped(SdcElectricalRule::kCapacitance, false);
   for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
     const auto& node = context.nodes.at(node_id);
     if (node.domain != FastStaNodeDomain::kLogic) {
@@ -548,11 +625,19 @@ auto FillLogicSummary(const FastStaContext& context, const LogicAnalysis& analys
       const auto index = TransitionIndex(transition);
       summary.max_slew_ns
           = std::max({summary.max_slew_ns, analysis.states(node_id, true).at(index).slew_ns, analysis.states(node_id, false).at(index).slew_ns});
-      if (node.max_slew_ns > 0.0
-          && ((analysis.states(node_id, true).at(index).valid && analysis.states(node_id, true).at(index).slew_ns > node.max_slew_ns)
-              || (analysis.states(node_id, false).at(index).valid && analysis.states(node_id, false).at(index).slew_ns > node.max_slew_ns))) {
-        ++summary.slew_violation_count;
+      bool violated = false;
+      std::optional<ResolvedElectricalLimit> common_limit;
+      for (const bool early : {true, false}) {
+        for (const auto& point : TimingSources(analysis, node_id, index, early)) {
+          if (point.valid) {
+            if (clock_scoped_slew || !common_limit) {
+              common_limit = ResolvePinSlewLimit(context, node, point.clock_name, false, index);
+            }
+            violated |= common_limit->value && point.slew_ns > *common_limit->value;
+          }
+        }
       }
+      summary.slew_violation_count += static_cast<std::size_t>(violated);
     }
   }
   for (const auto& net : context.nets) {
@@ -568,7 +653,33 @@ auto FillLogicSummary(const FastStaContext& context, const LogicAnalysis& analys
     const auto cap_pf = LogicNetLoad(context, net);
     summary.max_cap_pf = std::max(summary.max_cap_pf, cap_pf);
     summary.max_fanout = std::max(summary.max_fanout, static_cast<double>(net.load_node_ids.size()));
-    summary.cap_violation_count += net.max_cap_pf > 0.0 && cap_pf > net.max_cap_pf ? 1U : 0U;
+    bool violated = false;
+    for (std::size_t edge = 0U; edge < 2U; ++edge) {
+      if (!clock_scoped_cap) {
+        const auto& early = net.parasitic.driver_pi_by_timing[0U][edge];
+        const auto& late = net.parasitic.driver_pi_by_timing[1U][edge];
+        const auto limit = ResolveNetCapLimit(context, net, {}, false, edge).net.value;
+        violated |= limit && std::max(early.near_cap_pf + early.far_cap_pf, late.near_cap_pf + late.far_cap_pf) > *limit;
+        continue;
+      }
+      for (const bool early : {true, false}) {
+        const auto& pi = net.parasitic.driver_pi_by_timing[early ? 0U : 1U][edge];
+        const double edge_cap = pi.near_cap_pf + pi.far_cap_pf;
+        const auto compare = [&](std::string_view clock_name) -> void {
+          const auto limit = ResolveNetCapLimit(context, net, clock_name, false, edge).net.value;
+          violated |= limit && edge_cap > *limit;
+        };
+        const auto points = TimingSources(analysis, net.driver_node_id, edge, early);
+        if (points.empty()) {
+          compare({});
+        } else {
+          for (const auto& point : points) {
+            compare(point.clock_name);
+          }
+        }
+      }
+    }
+    summary.cap_violation_count += static_cast<std::size_t>(violated);
     summary.fanout_violation_count += net.max_fanout > 0.0 && static_cast<double>(net.load_node_ids.size()) > net.max_fanout ? 1U : 0U;
   }
   struct Projection
@@ -626,99 +737,5 @@ auto PublishLogicAnalysis(FastStaContext& context, LogicAnalysis analysis) -> vo
 }
 
 }  // namespace fast_sta
-
-using fast_sta::AnalyzeLogic;
-
-auto FastStaTiming::separate(const FastStaContext& context, const FastStaSeparationQuery& query) -> FastStaSeparationResult
-{
-  const auto start = std::chrono::steady_clock::now();
-  FastStaSeparationResult result;
-  std::unordered_map<FastStaNodeId, double> deltas;
-  deltas.reserve(query.clock_deltas.size());
-  for (const auto& delta : query.clock_deltas) {
-    if (delta.clock_node_id >= context.nodes.size() || !std::isfinite(delta.delta_ns)
-        || context.nodes.at(delta.clock_node_id).domain != FastStaNodeDomain::kClock) {
-      result.diagnostic = "invalid_clock_arrival_delta";
-      return result;
-    }
-    if (deltas.contains(delta.clock_node_id)) {
-      result.diagnostic = "duplicate_clock_arrival_delta";
-      return result;
-    }
-    deltas.emplace(delta.clock_node_id, delta.delta_ns);
-  }
-  const auto has_nonzero = std::ranges::any_of(deltas, [](const auto& delta) -> bool { return delta.second != 0.0; });
-  if (has_nonzero) {
-    // Clock propagation has already validated a DAG with one active input per
-    // clock buffer. Follow the real net/buffer edges, including generated roots.
-    const auto insertions = std::move(deltas);
-    deltas.clear();
-    for (const auto& [start_node, amount] : insertions) {
-      if (amount == 0.0) {
-        continue;
-      }
-      std::vector<bool> seen(context.nodes.size(), false);
-      std::vector<FastStaNodeId> pending{start_node};
-      while (!pending.empty()) {
-        const auto node_id = pending.back();
-        pending.pop_back();
-        if (seen.at(node_id)) {
-          continue;
-        }
-        seen.at(node_id) = true;
-        deltas[node_id] += amount;
-        const auto& node = context.nodes.at(node_id);
-        if (node.clock_inactive) {
-          continue;
-        }
-        if (node.kind == FastStaNodeKind::kBufferInput) {
-          const auto output = context.buffer_output_node_id_by_inst.find(node.inst_name);
-          if (output != context.buffer_output_node_id_by_inst.end()) {
-            pending.push_back(output->second);
-          }
-        }
-        for (const auto net_id : node.output_net_ids) {
-          for (const auto load_id : context.nets.at(net_id).load_node_ids) {
-            if (context.nodes.at(load_id).domain == FastStaNodeDomain::kClock) {
-              pending.push_back(load_id);
-            }
-          }
-        }
-      }
-    }
-  } else {
-    deltas.clear();
-  }
-  std::vector<FastStaTimingRelationFact> separated_relations;
-  if (deltas.empty()) {
-    separated_relations = context.timing_relations;
-  } else {
-    auto analysis = AnalyzeLogic(context, deltas);
-    if (!analysis.complete()) {
-      result.diagnostic = analysis.diagnostic;
-      return result;
-    }
-    separated_relations = std::move(analysis.relations);
-  }
-  result.evaluated_check_count = separated_relations.size();
-  for (const auto& relation : separated_relations) {
-    const auto floor = relation.check == FastStaTimingCheckKind::kSetup ? query.setup_floor_ns : query.hold_floor_ns;
-    if (relation.slack_ns < floor) {
-      result.violated.push_back(relation);
-    } else if (relation.slack_ns - floor <= std::max(0.0, query.near_active_ns)) {
-      result.near_active.push_back(relation);
-    }
-  }
-  const auto order
-      = [](const auto& lhs, const auto& rhs) -> bool { return std::pair(lhs.slack_ns, lhs.relation_id) < std::pair(rhs.slack_ns, rhs.relation_id); };
-  std::ranges::sort(result.violated, order);
-  std::ranges::sort(result.near_active, order);
-  if (query.maximum_near_active > 0U && result.near_active.size() > query.maximum_near_active) {
-    result.near_active.resize(query.maximum_near_active);
-  }
-  result.complete = true;
-  result.runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-  return result;
-}
 
 }  // namespace icts

@@ -62,8 +62,10 @@ class DRCInterface
   void initDRC(std::map<std::string, std::any> config_map, bool enable_quiet = true);
   void runDRC();
   void destroyDRC();
+  int32_t getClusterPitch();
   std::vector<ids::Violation> getViolationList(const std::vector<ids::Shape>& ids_env_shape_list, const std::vector<ids::Shape>& ids_result_shape_list,
-                                               const std::set<std::string>& ids_check_type_set, const std::vector<ids::Shape>& ids_check_region_list);
+                                               const std::set<std::string>& ids_check_type_set, const std::vector<ids::Shape>& ids_check_region_list,
+                                               const ids::VerificationOptions* options = nullptr, bool check_default_macro = false);
 #endif
 
 #endif
@@ -120,8 +122,11 @@ class DRCInterface
   DRCInterface& operator=(DRCInterface&& other) = delete;
   // function
   std::vector<ids::Violation> getViolationList(std::vector<DRCShape> drc_env_shape_list, std::vector<DRCShape> drc_result_shape_list,
-                                               std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list);
-  std::vector<Violation> getMacroViolationList(std::vector<DRCShape> drc_result_shape_list, std::vector<DRCShape> drc_check_region_list);
+                                               std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list,
+                                               const ids::VerificationOptions* options = nullptr, bool check_default_macro = false,
+                                               std::shared_ptr<std::vector<DRCShape>> shared_env_shapes = {});
+  std::vector<Violation> getMacroViolationList(const std::vector<DRCShape>& drc_result_shape_list, const std::vector<DRCShape>& drc_check_region_list,
+                                               bool allow_parallel, int max_threads);
   bool isMacroPinOverlapped(const std::vector<PlanarRect>& pin_rect_list, const PlanarRect& rect);
 };
 

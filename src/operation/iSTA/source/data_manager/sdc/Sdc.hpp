@@ -135,6 +135,12 @@ class Sdc
   const std::map<std::string, double>& get_port_max_fanout_map() const { return _port_max_fanout_map; }
   std::map<std::string, TimingLoadConstraint>& get_net_load_map() { return _net_load_map; }
   const std::map<std::string, TimingLoadConstraint>& get_net_load_map() const { return _net_load_map; }
+  std::set<std::string>& dontTouchInsts() { return _dont_touch_insts; }
+  const std::set<std::string>& dontTouchInsts() const { return _dont_touch_insts; }
+  std::set<std::string>& dontTouchNets() { return _dont_touch_nets; }
+  const std::set<std::string>& dontTouchNets() const { return _dont_touch_nets; }
+  std::set<std::string>& sizeOnlyInsts() { return _size_only_insts; }
+  const std::set<std::string>& sizeOnlyInsts() const { return _size_only_insts; }
   void setClockUncertainty(const TimingClockUncertainty& uncertainty);
   void removeClockUncertainty(const TimingClockUncertainty& filter);
   void setClockGroups(TimingClockGroup relation);
@@ -203,6 +209,9 @@ class Sdc
   std::optional<double> _max_fanout;
   std::map<std::string, double> _port_max_fanout_map;
   std::map<std::string, TimingLoadConstraint> _net_load_map;
+  std::set<std::string> _dont_touch_insts;
+  std::set<std::string> _dont_touch_nets;
+  std::set<std::string> _size_only_insts;
   std::vector<TimingClockUncertainty> _clock_uncertainty_list;
   std::set<std::string> _path_break_start_points;
   std::set<std::string> _path_break_end_points;

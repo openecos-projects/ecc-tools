@@ -17,6 +17,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -46,7 +47,11 @@ ClockPinValues clockPinValues(const Database& database, const std::string& pin, 
 class ClockPinValuesQuery
 {
  public:
-  enum class CacheMode { kNone, kSnapshot };
+  enum class CacheMode
+  {
+    kNone,
+    kSnapshot
+  };
   explicit ClockPinValuesQuery(const Database& database, CacheMode mode = CacheMode::kNone) : _database(database), _mode(mode) {}
   const ClockPinValues& values(const std::string& pin, std::string_view clock, AnalysisType analysis, TransType transition,
                                AnalysisType check = AnalysisType::kNone, std::optional<TransType> source = std::nullopt);
@@ -69,6 +74,8 @@ class TimingStateQuery
   bool isSequentialClockPin(const std::string& pin_name);
   bool isDisableArc(Arc& arc);
   bool shouldStopDataPropagation(Arc& arc);
+  std::optional<double> resolveDataArcLaunchArrival(Arc& arc, const TimingPathState& source_path_state, AnalysisType analysis_type, TransType output_trans_type,
+                                                    double data_arc_delay);
   double getClockArrival(const std::string& pin_name, AnalysisType analysis_type);
   double getClockArrival(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type);
   double getClockArrival(const std::string& pin_name, std::string_view clock_name, AnalysisType analysis_type, TransType trans_type,

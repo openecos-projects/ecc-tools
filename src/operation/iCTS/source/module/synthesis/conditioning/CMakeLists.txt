@@ -1,0 +1,28 @@
+add_library(
+  icts_source_module_synthesis_conditioning
+  STATIC
+  ClockConditioner.cc
+  SinkClassifier.cc
+)
+
+target_link_libraries(
+  icts_source_module_synthesis_conditioning
+  PRIVATE
+  icts_source_data_manager_adapter_fast_sta_liberty
+  icts_source_data_manager_config
+  icts_source_data_manager_io
+  icts_source_module_routing_legalization
+  icts_source_module_synthesis_model
+  icts_source_toolkit_logger
+)
+
+target_include_directories(icts_source_module_synthesis_conditioning PUBLIC ${ICTS_MODULE})
+
+if(DEBUG_ICTS_SOURCE_MODULE_SYNTHESIS_CONDITIONING)
+  if(MSVC)
+    target_compile_options(icts_source_module_synthesis_conditioning PRIVATE /Zi /Od /Ob0)
+    target_link_options(icts_source_module_synthesis_conditioning PRIVATE /DEBUG)
+  else()
+    target_compile_options(icts_source_module_synthesis_conditioning PRIVATE -g3 -O0 -fno-inline -fno-omit-frame-pointer)
+  endif()
+endif()

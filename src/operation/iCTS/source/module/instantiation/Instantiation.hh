@@ -23,7 +23,7 @@
 
 #pragma once
 
-#include "stage/StageSummary.hh"
+#include "summary/StageSummary.hh"
 
 namespace icts {
 

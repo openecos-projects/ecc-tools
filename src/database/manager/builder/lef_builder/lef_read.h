@@ -75,6 +75,7 @@ class LefRead
   IdbCellMaster* _this_cell_master;
 
   // callback
+  static int clearanceCB(lefrCallbackType_e c, const char* measure, lefiUserData data);
   static int manufacturingCB(lefrCallbackType_e c, double lef_num, lefiUserData data);
   static int propDefCB(lefrCallbackType_e c, lefiProp* prop, lefiUserData data);
   static int maxStackViaCB(lefrCallbackType_e c, lefiMaxStackVia* maxStack, lefiUserData);

@@ -54,6 +54,7 @@
 #include "IdbUnits.h"
 #include "Type.hh"
 #include "Wrapper.hh"
+#include "WrapperLayerCap.hh"
 #include "dm_config.h"
 #include "idm.h"
 #include "liberty/Lib.hh"
@@ -163,6 +164,7 @@ auto appendTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, WrapperTimingGra
     node.input = direction == idb::IdbConnectDirection::kInput || direction == idb::IdbConnectDirection::kInOut;
     node.output = direction == idb::IdbConnectDirection::kOutput || direction == idb::IdbConnectDirection::kOutputTriState
                   || direction == idb::IdbConnectDirection::kInOut;
+    node.inout = direction == idb::IdbConnectDirection::kInOut;
     if (!node.input && !node.output) {
       return false;
     }
@@ -181,9 +183,11 @@ auto appendTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, WrapperTimingGra
       return false;
     }
     node.logic_function = lib_port->get_func_expr_str();
+    node.three_state_function = lib_port->get_three_state_expr_str();
     node.clock_pin = lib_port->isClock() || lib_port->get_clock_gate_clock_pin();
     node.input = lib_port->isInput() != 0U;
     node.output = lib_port->isOutput() != 0U;
+    node.inout = lib_port->isInout() != 0U;
     if (node.input) {
       auto* owner_lib = lib_cell->get_owner_lib();
       for (const auto& [analysis_index, analysis] : {std::pair{0U, idb::AnalysisMode::kMin}, std::pair{1U, idb::AnalysisMode::kMax}}) {
@@ -217,35 +221,15 @@ auto appendTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, WrapperTimingGra
   return true;
 }
 
-auto buildNetWireModel(const std::unordered_map<std::string, std::size_t>& node_index, const WrapperTimingGraph& graph,
-                       const WrapperSignalRoutingAuthority& routing_authority, int32_t dbu_per_um, idb::IdbPin* driver, const std::vector<idb::IdbPin*>& loads,
+auto buildNetWireModel(const WrapperSignalRoutingAuthority& routing_authority, int32_t dbu_per_um, std::vector<std::pair<int32_t, int32_t>> locations,
                        WrapperTimingNet& result) -> bool
 {
-  if (!routing_authority.complete() || !routing_authority.horizontal.has_value() || !routing_authority.vertical.has_value() || dbu_per_um <= 0
-      || driver == nullptr || loads.empty()) {
+  if (!routing_authority.complete() || !routing_authority.horizontal || !routing_authority.vertical || dbu_per_um <= 0 || locations.size() < 2U) {
     return false;
   }
-  const auto& horizontal_layer = routing_authority.horizontal.value();
-  const auto& vertical_layer = routing_authority.vertical.value();
-  const auto driver_name = canonicalPinName(driver);
-  const auto driver_index = node_index.find(driver_name);
-  if (driver_index == node_index.end() || driver_index->second >= graph.nodes.size()) {
-    return false;
-  }
-  const auto& driver_node = graph.nodes.at(driver_index->second);
-  const auto driver_location = std::pair(driver_node.x_dbu, driver_node.y_dbu);
-  std::vector<std::pair<int32_t, int32_t>> locations;
-  locations.reserve(loads.size() + 1U);
-  locations.push_back(driver_location);
-  for (auto* load : loads) {
-    const auto load_name = canonicalPinName(load);
-    const auto load_index = node_index.find(load_name);
-    if (load_index == node_index.end() || load_index->second >= graph.nodes.size()) {
-      return false;
-    }
-    const auto& node = graph.nodes.at(load_index->second);
-    locations.emplace_back(node.x_dbu, node.y_dbu);
-  }
+  const auto& horizontal_layer = *routing_authority.horizontal;
+  const auto& vertical_layer = *routing_authority.vertical;
+  const auto driver_location = locations.front();
   std::ranges::sort(locations);
   locations.erase(std::ranges::unique(locations).begin(), locations.end());
   const auto driver_location_iter = std::ranges::find(locations, driver_location);
@@ -335,30 +319,10 @@ auto buildNetWireModel(const std::unordered_map<std::string, std::size_t>& node_
             });
 }
 
-auto isFiniteNonnegative(double value) -> bool
-{
-  return std::isfinite(value) && value >= 0.0;
-}
-
-// iDB keeps the LEF "attribute not specified" sentinel (-1) when a routing layer
-// LEF omits CAPACITANCE/EDGECAPACITANCE. Such a layer still has a usable wire
-// model (area capacitance only, zero coupling); only a negative value other than
-// the sentinel is a real error.
-auto lefCapacitanceOrZero(double value) -> std::optional<double>
-{
-  if (isFiniteNonnegative(value)) {
-    return value;
-  }
-  if (value == -1.0) {
-    return 0.0;
-  }
-  return std::nullopt;
-}
-
 auto makeSignalLayer(idb::IdbLayerRouting& layer, int32_t dbu_per_um) -> std::optional<WrapperSignalRoutingLayer>
 {
-  const auto area_capacitance = lefCapacitanceOrZero(layer.get_capacitance());
-  const auto edge_capacitance = lefCapacitanceOrZero(layer.get_edge_capacitance());
+  const auto area_capacitance = wrapper_io::LefLayerCapacitanceOrZero(layer.get_capacitance());
+  const auto edge_capacitance = wrapper_io::LefLayerCapacitanceOrZero(layer.get_edge_capacitance());
   if ((!layer.is_horizontal() && !layer.is_vertical()) || dbu_per_um <= 0 || layer.get_width() <= 0 || !std::isfinite(layer.get_resistance())
       || layer.get_resistance() <= 0.0 || !area_capacitance.has_value() || !edge_capacitance.has_value()) {
     return std::nullopt;
@@ -462,6 +426,17 @@ auto Wrapper::querySignalRoutingAuthority(std::string_view anchor_name) const ->
   return result;
 }
 
+auto Wrapper::rebuildSignalNetRc(const std::vector<Point<int>>& terminal_locations, WrapperTimingNet& net) const -> bool
+{
+  std::vector<std::pair<int32_t, int32_t>> locations;
+  locations.reserve(terminal_locations.size());
+  for (const auto& location : terminal_locations) {
+    locations.emplace_back(location.get_x(), location.get_y());
+  }
+  net.rc_segments.clear();
+  return buildNetWireModel(queryConfiguredSignalRoutingAuthority(), queryDbUnit().value_or(0), std::move(locations), net);
+}
+
 auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
 {
   const auto graph_start = std::chrono::steady_clock::now();
@@ -535,7 +510,17 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
       return result;
     }
     const auto logic_rc_start = std::chrono::steady_clock::now();
-    const bool logic_rc_valid = buildNetWireModel(node_index, result, routing_authority, dbu_per_um.value_or(0), driver, load_pins, timing_net);
+    std::vector<std::pair<int32_t, int32_t>> locations;
+    locations.reserve(load_pins.size() + 1U);
+    const auto append_location = [&](const std::string& pin) -> void {
+      const auto& node = result.nodes.at(node_index.at(pin));
+      locations.emplace_back(node.x_dbu, node.y_dbu);
+    };
+    append_location(driver_name);
+    for (auto* load : load_pins) {
+      append_location(canonicalPinName(load));
+    }
+    const bool logic_rc_valid = buildNetWireModel(routing_authority, dbu_per_um.value_or(0), std::move(locations), timing_net);
     logic_rc_runtime_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - logic_rc_start).count();
     if (!logic_rc_valid) {
       result.status = WrapperTimingGraphStatus::kUnsupported;

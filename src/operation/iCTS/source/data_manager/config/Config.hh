@@ -24,11 +24,31 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace icts {
+
+inline constexpr std::array<std::string_view, 13> kRetiredConfigKeys = {
+    "wirelength_unit_um",
+    "char_buf_redundancy_pct",
+    "force_branch_buffer",
+    "htree_topology_tolerance",
+    "enable_analytical_htree",
+    "enable_sink_clustering",
+    "wirelength_iterations",
+    "slew_steps",
+    "cap_steps",
+    "htree_depth_explore_window",
+    "max_length",
+    "use_netlist",
+    "net_list",
+};
 
 class Config
 {
@@ -63,19 +83,11 @@ class Config
     _has_max_fanout = false;
     _sdc_max_transition_ns = std::nullopt;
     _sdc_max_cap_pf = std::nullopt;
+    _sdc_clock_transition_ns.clear();
     _max_fanout = 32;
-    _wirelength_unit_um = 0.0;
-    _wirelength_iterations = 3;
     _routing_layers.clear();
     _buffer_types.clear();
-    _slew_steps = 15;
-    _cap_steps = 15;
     _wire_width = 0.0;
-    _char_buf_redundancy_pct = 0.0;
-    _force_branch_buffer = false;
-    _htree_topology_tolerance = 0.1;
-    _enable_analytical_htree = false;
-    _enable_sink_clustering = true;
     _work_dir = "./result/cts";
     _log_file = "./result/cts/cts.log";
     _visualization_dir = "./result/cts/visualization";
@@ -101,19 +113,21 @@ class Config
   auto get_sdc_max_transition_ns() const -> double { return _sdc_max_transition_ns.value_or(0.0); }
   auto has_sdc_max_cap() const -> bool { return _sdc_max_cap_pf.has_value(); }
   auto get_sdc_max_cap_pf() const -> double { return _sdc_max_cap_pf.value_or(0.0); }
-  auto get_wirelength_unit_um() const -> double { return _wirelength_unit_um; }
-  auto get_wirelength_iterations() const -> unsigned { return _wirelength_iterations; }
-  auto get_slew_steps() const -> unsigned { return _slew_steps; }
-  auto get_cap_steps() const -> unsigned { return _cap_steps; }
+  auto has_sdc_clock_transition(std::string_view clock_name) const -> bool { return _sdc_clock_transition_ns.contains(std::string(clock_name)); }
+  auto get_sdc_clock_transition_ns(std::string_view clock_name) const -> std::optional<double>
+  {
+    const auto iter = _sdc_clock_transition_ns.find(std::string(clock_name));
+    return iter == _sdc_clock_transition_ns.end() ? std::nullopt : std::optional<double>{iter->second};
+  }
+  auto get_sdc_clock_transitions() const -> const std::map<std::string, double>& { return _sdc_clock_transition_ns; }
+  auto get_clock_buf_tran(std::string_view clock_name) const -> double
+  {
+    return std::min(_max_buf_tran, get_sdc_clock_transition_ns(clock_name).value_or(_max_buf_tran));
+  }
   auto get_wire_width() const -> double { return _wire_width; }
   auto get_max_fanout() const -> unsigned { return _max_fanout; }
   auto get_routing_layers() const -> const std::vector<unsigned>& { return _routing_layers; }
   auto get_buffer_types() const -> const std::vector<std::string>& { return _buffer_types; }
-  auto get_char_buf_redundancy_pct() const -> double { return _char_buf_redundancy_pct; }
-  auto is_force_branch_buffer() const -> bool { return _force_branch_buffer; }
-  auto get_htree_topology_tolerance() const -> double { return _htree_topology_tolerance; }
-  auto is_enable_analytical_htree() const -> bool { return _enable_analytical_htree; }
-  auto is_enable_sink_clustering() const -> bool { return _enable_sink_clustering; }
 
   // file
   auto get_work_dir() const -> const std::string& { return _work_dir; }
@@ -140,10 +154,7 @@ class Config
   }
   auto set_sdc_max_transition_ns(double max_transition_ns) -> void { _sdc_max_transition_ns = max_transition_ns; }
   auto set_sdc_max_cap_pf(double max_cap_pf) -> void { _sdc_max_cap_pf = max_cap_pf; }
-  auto set_wirelength_unit_um(double wirelength_unit_um) -> void { _wirelength_unit_um = wirelength_unit_um; }
-  auto set_wirelength_iterations(unsigned wirelength_iterations) -> void { _wirelength_iterations = wirelength_iterations; }
-  auto set_slew_steps(unsigned steps) -> void { _slew_steps = steps; }
-  auto set_cap_steps(unsigned steps) -> void { _cap_steps = steps; }
+  auto set_sdc_clock_transition_ns(std::string clock_name, double transition_ns) -> void { _sdc_clock_transition_ns[std::move(clock_name)] = transition_ns; }
   auto set_wire_width(double wire_width) -> void { _wire_width = wire_width; }
   auto set_max_fanout(unsigned max_fanout) -> void
   {
@@ -152,11 +163,6 @@ class Config
   }
   auto set_routing_layers(const std::vector<unsigned>& routing_layers) -> void { _routing_layers = routing_layers; }
   auto set_buffer_types(const std::vector<std::string>& types) -> void { _buffer_types = types; }
-  auto set_char_buf_redundancy_pct(double pct) -> void { _char_buf_redundancy_pct = pct; }
-  auto set_force_branch_buffer(bool force_branch_buffer) -> void { _force_branch_buffer = force_branch_buffer; }
-  auto set_htree_topology_tolerance(double tolerance) -> void { _htree_topology_tolerance = std::max(0.0, tolerance); }
-  auto set_enable_analytical_htree(bool enable_analytical_htree) -> void { _enable_analytical_htree = enable_analytical_htree; }
-  auto set_enable_sink_clustering(bool enable_sink_clustering) -> void { _enable_sink_clustering = enable_sink_clustering; }
 
   // file
   auto set_work_dir(const std::string& work_dir) -> void { _work_dir = work_dir; }
@@ -180,25 +186,17 @@ class Config
   double _max_sink_tran = 0.0;
   std::optional<double> _sdc_max_transition_ns = std::nullopt;
   std::optional<double> _sdc_max_cap_pf = std::nullopt;
+  std::map<std::string, double> _sdc_clock_transition_ns;
   double _max_cap = 0.0;
   bool _has_max_buf_tran = false;
   bool _has_max_cap = false;
   // Set whenever a fanout budget was supplied, by the configuration or by SDC, so
   // the built-in default stays distinguishable from a deliberate 32.
   bool _has_max_fanout = false;
-  double _wirelength_unit_um = 0.0;
-  unsigned _wirelength_iterations = 3;
-  unsigned _slew_steps = 15;
-  unsigned _cap_steps = 15;
   double _wire_width = 0.0;
   unsigned _max_fanout = 32;
   std::vector<unsigned> _routing_layers;
   std::vector<std::string> _buffer_types;
-  double _char_buf_redundancy_pct = 0.0;
-  bool _force_branch_buffer = false;
-  double _htree_topology_tolerance = 0.1;
-  bool _enable_analytical_htree = false;
-  bool _enable_sink_clustering = true;
 
   // file
   std::string _work_dir = "./result/cts";

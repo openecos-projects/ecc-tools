@@ -33,6 +33,7 @@
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PDNChecker.hpp"
+#include "ReplayCapture.h"
 #include "RoutingChecker.hpp"
 #include "RoutingShape.hpp"
 #include "Utility.hpp"
@@ -92,21 +93,28 @@ void LVSInterface::runLVS()
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
+  ecc::replay::analysisPhase("entity_check_started", "run LVS");
   EntityChecker::initInst();
   LVSEC.check();
   EntityChecker::destroyInst();
+  ecc::replay::analysisPhase("entity_check_completed", "run LVS");
 
+  ecc::replay::analysisPhase("routing_check_started", "run LVS");
   RoutingChecker::initInst();
   LVSRC.check();
   RoutingChecker::destroyInst();
+  ecc::replay::analysisPhase("routing_check_completed", "run LVS");
 
+  ecc::replay::analysisPhase("pdn_check_started", "run LVS");
   PDNChecker::initInst();
   LVSPC.check();
   PDNChecker::destroyInst();
+  ecc::replay::analysisPhase("pdn_check_completed", "run LVS");
 
   LVSReporter::initInst();
   LVSLR.report();
   LVSReporter::destroyInst();
+  ecc::replay::analysisPhase("lvs_report_completed", "run LVS");
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -469,6 +477,30 @@ void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data
       std::sort(pin_list.begin(), pin_list.end(), [](const auto& first, const auto& second) { return first.first < second.first; });
       for (auto& [terminal_name, pin] : pin_list) {
         wrapRoutingDataPin(net_name, net_id, terminal_name, pin, false, false, def_data);
+      }
+      auto& terminal_shape_idx_map = routing_graph->get_terminal_shape_idx_map();
+      std::vector<int32_t> pad_shape_idx_list;
+      for (const auto& [terminal_name, pin] : pin_list) {
+        if (pin == nullptr || pin->is_io_pin()) {
+          continue;
+        }
+        idb::IdbInstance* inst = pin->get_instance();
+        idb::IdbCellMaster* master = inst == nullptr ? nullptr : inst->get_cell_master();
+        if (inst == nullptr || !inst->has_placed() || master == nullptr || !master->is_pad()) {
+          continue;
+        }
+        auto shape_iter = terminal_shape_idx_map.find(terminal_name);
+        if (shape_iter != terminal_shape_idx_map.end() && !shape_iter->second.empty()) {
+          pad_shape_idx_list = shape_iter->second;
+          break;
+        }
+      }
+      if (!pad_shape_idx_list.empty()) {
+        for (const auto& [terminal_name, pin] : pin_list) {
+          if (pin != nullptr && pin->is_io_pin() && pin->get_port_box_list().empty() && !terminal_name.empty()) {
+            terminal_shape_idx_map.try_emplace(terminal_name, pad_shape_idx_list);
+          }
+        }
       }
     }
   }

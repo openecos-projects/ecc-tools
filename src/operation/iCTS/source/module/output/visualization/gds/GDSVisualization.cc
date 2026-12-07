@@ -35,8 +35,8 @@
 #include "config/Config.hh"
 #include "design/ClockLayout.hh"
 #include "output/visualization/drawing/Drawing.hh"
-#include "output/visualization/gds/layer/LayerPolicy.hh"
-#include "output/visualization/gds/writer/GDSStream.hh"
+#include "output/visualization/gds/GDSStream.hh"
+#include "output/visualization/gds/LayerPolicy.hh"
 
 namespace icts::visualization {
 namespace {

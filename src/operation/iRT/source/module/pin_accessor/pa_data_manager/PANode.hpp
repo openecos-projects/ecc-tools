@@ -133,12 +133,14 @@ class PANode : public LayerCoord
   ViaMasterIdx& get_parent_via_master_idx() { return _parent_via_master_idx; }
   double get_known_cost() const { return _known_cost; }
   double get_estimated_cost() const { return _estimated_cost; }
+  bool get_is_target() const { return _is_target; }
   int32_t get_open_queue_idx() const { return _open_queue_idx; }
   void set_state(PANodeState state) { _state = state; }
   void set_parent_node(PANode* parent_node) { _parent_node = parent_node; }
   void set_parent_via_master_idx(const ViaMasterIdx& parent_via_master_idx) { _parent_via_master_idx = parent_via_master_idx; }
   void set_known_cost(const double known_cost) { _known_cost = known_cost; }
   void set_estimated_cost(const double estimated_cost) { _estimated_cost = estimated_cost; }
+  void set_is_target(bool is_target) { _is_target = is_target; }
   void set_open_queue_idx(int32_t open_queue_idx) { _open_queue_idx = open_queue_idx; }
   // function
   bool isNone() { return _state == PANodeState::kNone; }
@@ -205,6 +207,7 @@ class PANode : public LayerCoord
 #if 1  // astar
   // single path
   PANodeState _state = PANodeState::kNone;
+  bool _is_target = false;
   PANode* _parent_node = nullptr;
   ViaMasterIdx _parent_via_master_idx;
   double _known_cost = 0.0;  // include curr

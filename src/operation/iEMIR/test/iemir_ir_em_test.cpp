@@ -14,6 +14,7 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -21,11 +22,12 @@
 #include "DataManager.hpp"
 #include "EMAnalyzer.hpp"
 #include "EMIRReporter.hpp"
+#include "GeometryDisplayWriter.h"
 #include "GraphBuilder.hpp"
 #include "IRAnalyzer.hpp"
 #include "InstancePower.hpp"
-#include "Logger.hpp"
 #include "InstancePowerReader.hpp"
+#include "Logger.hpp"
 #include "PowerEdge.hpp"
 #include "PowerEdgeType.hpp"
 #include "PowerGraph.hpp"
@@ -115,6 +117,78 @@ bool checkReport(const std::string& report_file_path, const std::string& content
   std::ifstream report_file(report_file_path);
   std::string report_content((std::istreambuf_iterator<char>(report_file)), std::istreambuf_iterator<char>());
   return report_content.find(content) != std::string::npos;
+}
+
+struct DisplayRecords
+{
+  nlohmann::json metadata;
+  std::vector<nlohmann::json> items;
+};
+
+DisplayRecords readDisplayRecords(const std::filesystem::path& path)
+{
+  std::ifstream stream(path, std::ios::binary);
+  stream.exceptions(std::ios::failbit | std::ios::badbit);
+  auto integer = [&](unsigned size) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < size; ++i)
+      value |= uint64_t(uint8_t(stream.get())) << (8 * i);
+    return value;
+  };
+  char magic[8];
+  stream.read(magic, 8);
+  if (std::string(magic, 8) != "ECOSDSP1" || integer(4) != 1 || integer(4) != 2)
+    throw std::runtime_error("Invalid display records: " + path.string());
+  const auto size = integer(4);
+  if (integer(4) != 0)
+    throw std::runtime_error("Invalid display record size: " + path.string());
+  const auto count = integer(8), index = integer(8);
+  std::string text(size, '\0');
+  stream.read(text.data(), size);
+  DisplayRecords records{nlohmann::json::parse(text), {}};
+  for (std::size_t i = 0; i < count; ++i) {
+    stream.seekg(index + i * 8);
+    const auto begin = integer(8), end = integer(8);
+    std::vector<uint8_t> bytes(end - begin);
+    stream.seekg(40 + size + begin);
+    stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+    records.items.push_back(nlohmann::json::from_msgpack(bytes));
+  }
+  return records;
+}
+
+bool hasFiniteNumbers(const nlohmann::json& value)
+{
+  if (value.is_number_float())
+    return std::isfinite(value.get<double>());
+  return !value.is_structured() || std::all_of(value.begin(), value.end(), hasFiniteNumbers);
+}
+
+bool checkIRSpatial(const std::filesystem::path& directory)
+{
+  auto& graphs = EMIRDM.getDatabase().get_power_graph_map();
+  std::size_t checked = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    if (!entry.path().filename().string().ends_with("-nodes.gdisplay"))
+      continue;
+    const auto [meta, items] = readDisplayRecords(entry.path());
+    if (meta.at("coordinate_unit") != "dbu" || meta.at("dbu_per_micron") != EMIRDM.getDatabase().get_micron_dbu())
+      return false;
+    auto& graph = graphs.at(meta.at("network").get<std::string>());
+    if (items.size() != graph.get_node_list().size())
+      return false;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const auto& item = items[i];
+      auto& node = graph.get_node_list()[i];
+      if (item.at("x") != node.get_x() || item.at("y") != node.get_y() || item.at("voltage_v") != node.get_voltage())
+        return false;
+      const double drop = std::abs(node.get_voltage() - item.at("ideal_voltage_v").get<double>());
+      if (std::abs(item.at("value").get<double>() - drop) > 1e-12)
+        return false;
+    }
+    ++checked;
+  }
+  return checked == graphs.size();
 }
 
 bool checkRepeatedIRLoads(const std::filesystem::path& directory)
@@ -799,6 +873,16 @@ bool checkEMStatesAndReports(const std::filesystem::path& directory)
   while (std::getline(normal_lines, line)) {
     if (line.rfind("via ", 0) == 0) ok = ok && worst_report.find(line + "\n") != std::string::npos;
   }
+  // Publish a second solved network, then remove it and republish.
+  auto smaller_graph = buildPowerGraph("VDD", iemir::PowerNetType::kPower);
+  db.get_power_graph_map()["VDD"] = std::move(smaller_graph);
+  iemir::EMIRReporter::initInst();
+  EMIRER.report();
+  iemir::EMIRReporter::destroyInst();
+  ok = ok && std::filesystem::exists(directory / "em-1.gdisplay") && std::filesystem::exists(directory / "ir-1-0.gdisplay")
+       && std::filesystem::exists(directory / "ir-1-nodes.gdisplay");
+  db.get_power_graph_map().erase("VDD");
+
   // Rule replacement must be reflected even when the analyzer singleton is reused.
   db.get_em_tech().get_metal_rule_map()["MET1"].set_em_limit_ma_per_um(2.0);
   EMIREA.analyze();
@@ -806,6 +890,31 @@ bool checkEMStatesAndReports(const std::filesystem::path& directory)
   db.get_power_graph_map()["VSS"].get_node_list()[0].set_voltage(std::numeric_limits<double>::infinity());
   EMIREA.analyze();
   ok = ok && edges[0].get_em_evaluation().status == Status::kNonFiniteInput;
+  auto& diverged = db.get_power_graph_map().at("VSS");
+  diverged.set_source_voltage(std::numeric_limits<double>::infinity());
+  diverged.get_node_list()[1].set_voltage(std::numeric_limits<double>::quiet_NaN());
+  db.get_power_graph_map().try_emplace("EMPTY");
+  iemir::EMIRReporter::initInst();
+  EMIRER.report();
+  iemir::EMIRReporter::destroyInst();
+
+  const auto [em_meta, em_items] = readDisplayRecords(directory / "em-0.gdisplay");
+  const auto [ir_meta, ir_items] = readDisplayRecords(directory / "ir-0-nodes.gdisplay");
+  const auto all_layer = directory / "ir-0-0.gdisplay";
+  ok = ok && em_meta.at("network") == "VSS" && !em_items.empty() && std::ranges::all_of(em_items, hasFiniteNumbers) && ir_meta.at("network") == "VSS"
+       && ir_items.size() == 2 && std::ranges::all_of(ir_items, hasFiniteNumbers)
+       && std::ranges::all_of(
+           ir_items, [](const auto& item) { return item.at("value").is_null() && item.at("voltage_v").is_null() && item.at("ideal_voltage_v").is_null(); })
+       && checkReport(all_layer.string(), "\"layer\":\"\"") && !std::filesystem::exists(directory / "em-1.gdisplay")
+       && checkReport((directory / "ir_drop.json").string(), "\"value\":null") && !std::filesystem::exists(directory / "ir-0-1.gdisplay")
+       && !std::filesystem::exists(directory / "ir-1-0.gdisplay") && !std::filesystem::exists(directory / "ir-1-nodes.gdisplay");
+
+  using Writer = ecc::geometry::GeometryDisplayWriter;
+  const auto nested_path = directory / "nested.gdisplay";
+  Writer nested(nested_path, {{"kind", "test"}, {"key", "nested"}, {"label", "Nested values"}}, Writer::Encoding::kRecords);
+  nested.record({{"nested", {1, 1.5, std::numeric_limits<double>::quiet_NaN(), {{"infinity", -std::numeric_limits<double>::infinity()}}}}});
+  nested.finish();
+  ok = ok && readDisplayRecords(nested_path).items == std::vector<nlohmann::json>{{{"nested", {1, 1.5, nullptr, {{"infinity", nullptr}}}}}};
   iemir::EMAnalyzer::destroyInst();
   db.get_power_graph_map().clear();
   db.get_em_tech().clear();
@@ -872,7 +981,7 @@ int main(int argc, char* argv[])
   iemir::EMIRReporter::initInst();
   EMIRER.report();
   iemir::EMIRReporter::destroyInst();
-  is_pass = is_pass && checkReport((report_directory_path / "ir.rpt").string(), "#voltage #ideal_volt")
+  is_pass = is_pass && checkIRSpatial(report_directory_path) && checkReport((report_directory_path / "ir.rpt").string(), "#voltage #ideal_volt")
             && checkReport((report_directory_path / "em.rpt").string(), "# For wires: #layer #end-to-end_coordinates #EM_Ratio #Current_value")
             && checkReport((report_directory_path / "test_design.ir.worst").string(), "#x_y_location")
             && checkReport((report_directory_path / "test_design.em.worst").string(), "#current")

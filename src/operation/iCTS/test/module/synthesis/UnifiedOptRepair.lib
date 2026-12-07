@@ -1,0 +1,152 @@
+library(UnifiedOptRepair) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit(1, pf);
+  nom_voltage : 1;
+  input_threshold_pct_rise : 50;
+  input_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  output_threshold_pct_fall : 50;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_rise : 80;
+  slew_lower_threshold_pct_fall : 20;
+  slew_upper_threshold_pct_fall : 80;
+
+  lu_table_template(delay) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1("0.01, 1");
+    index_2("0, 1");
+  }
+
+  cell(REPAIR_MULTI_ARC_BUF) {
+    area : 1;
+    pin(A) { direction : input; capacitance : 0.01; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 1;
+      max_transition : 0.06;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+        cell_fall(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+        rise_transition(delay) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_transition(delay) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+        cell_fall(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+        rise_transition(delay) { values("0.09, 0.09", "0.09, 0.09"); }
+        fall_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+      }
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        cell_fall(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        rise_transition(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+        fall_transition(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+      }
+    }
+  }
+
+  cell(REPAIR_STRONG_BUF) {
+    area : 2;
+    pin(A) { direction : input; capacitance : 0.01; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 1;
+      max_transition : 0.06;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        cell_fall(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        rise_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        fall_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+      }
+    }
+  }
+
+  cell(REPAIR_MIXED_INV) {
+    area : 1;
+    pin(A) { direction : input; capacitance : 0.01; }
+    pin(Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.02, 0.02", "0.02, 0.02"); }
+        cell_fall(delay) { values("0.02, 0.02", "0.02, 0.02"); }
+        rise_transition(delay) { values("0.01, 0.01", "1, 1"); }
+        fall_transition(delay) { values("0.01, 0.01", "1, 1"); }
+      }
+    }
+  }
+
+  /* A and B have different fall slews. The short and long fall arcs
+   * make local fall win early and late arrival for both source edges. */
+  cell(REPAIR_MIXED_MUX) {
+    area : 1;
+    pin(A) { direction : input; capacitance : 0.01; }
+    pin(B) { direction : input; capacitance : 0.01; }
+    pin(S) { direction : input; capacitance : 0.01; }
+    pin(Y) {
+      direction : output;
+      function : "(A & !S) | (B & S)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!S";
+        cell_rise(delay) { values("0.16, 0.16", "0.16, 0.16"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        fall_transition(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+      }
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!S";
+        cell_rise(delay) { values("0.16, 0.16", "0.16, 0.16"); }
+        cell_fall(delay) { values("0.40, 0.40", "0.40, 0.40"); }
+        rise_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        fall_transition(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+      }
+      timing() {
+        related_pin : "B";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "S";
+        cell_rise(delay) { values("0.16, 0.16", "0.16, 0.16"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        fall_transition(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+      timing() {
+        related_pin : "B";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "S";
+        cell_rise(delay) { values("0.16, 0.16", "0.16, 0.16"); }
+        cell_fall(delay) { values("0.40, 0.40", "0.40, 0.40"); }
+        rise_transition(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        fall_transition(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+      }
+    }
+  }
+}

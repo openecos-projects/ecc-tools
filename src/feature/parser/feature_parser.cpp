@@ -31,14 +31,46 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
 #include "feature_parser.h"
+
+#include <fstream>
+#include <iomanip>
 
 #include "feature_summary.h"
 #include "idm.h"
-#include "json_parser.h"
+#include "utility/logger/Logger.hpp"
 
 namespace ecc_feature {
+namespace {
+
+bool writeFeatureJson(const std::string& json_path, const json& root, const char* kind_label)
+{
+  if (json_path.empty()) {
+    ECCLOG.warn(ecc::Loc::current(), "[json error] : Empty file path");
+    return false;
+  }
+
+  std::ofstream file_stream(json_path);
+  if (!file_stream.is_open()) {
+    ECCLOG.warn(ecc::Loc::current(), "[json error] : Failed to open file = ", json_path);
+    return false;
+  }
+
+  file_stream << std::setw(4) << root;
+  file_stream.flush();
+  const bool write_ok = static_cast<bool>(file_stream);
+  file_stream.close();
+  if (!write_ok || file_stream.fail()) {
+    ECCLOG.warn(ecc::Loc::current(), "[json error] : Failed to write file = ", json_path);
+    return false;
+  }
+
+  ECCLOG.info(ecc::Loc::current(), "Save ", kind_label, " json success, path = ", json_path);
+  return true;
+}
+
+}  // namespace
+
 FeatureParser::FeatureParser()
 {
   _layout = dmInst->getInstance()->get_idb_layout();
@@ -60,7 +92,6 @@ FeatureParser::~FeatureParser()
 
 bool FeatureParser::buildSummary(std::string json_path)
 {
-  std::ofstream& file_stream = ecc::getOutputFileStream(json_path);
   json root;
 
   root["Design Information"] = buildSummaryInfo();
@@ -83,57 +114,48 @@ bool FeatureParser::buildSummary(std::string json_path)
 
   root["Pins"] = buildSummaryPins();
 
-  file_stream << std::setw(4) << root;
-
-  ecc::closeFileStream(file_stream);
-
-  ECCLOG.info(ecc::Loc::current(), "Save feature json success, path = ", json_path);
-  return true;
+  return writeFeatureJson(json_path, root, "feature");
 }
 
 /**
  * if step = "", only save idb summary
  */
-bool FeatureParser::buildTools(std::string json_path, std::string step)
+bool FeatureParser::buildTools(std::string json_path, std::string step, const std::optional<CTSSummary>& cts_summary)
 {
-  if (json_path.empty() || step.empty()) {
+  if (json_path.empty() || step.empty() || (step == "cts" && !cts_summary)) {
     return false;
   }
 
   using SummaryBuilder = std::function<json()>;
-  auto stepToBuilder = std::unordered_map<std::string, SummaryBuilder>{{"placement", [this, step]() { return buildSummaryPL(step); }},
-                                                                       {"legalization", [this, step]() { return buildSummaryPL(step); }},
-                                                                       {"filler", [this, step]() { return buildSummaryPL(step); }},
-                                                                       {"cts", [this]() { return buildSummaryCTS(); }},
-                                                                       {"optDrv", [this, step]() { return buildSummaryTO(step); }},
-                                                                       {"optHold", [this, step]() { return buildSummaryTO(step); }},
-                                                                       {"optSetup", [this, step]() { return buildSummaryTO(step); }},
-                                                                       {"sta", [this]() { return buildSummarySTA(); }},
-                                                                       {"drc", [this]() { return buildSummaryDRC(); }},
-                                                                       {"routing", [this]() { return buildSummaryRT(); }}};
+  auto stepToBuilder
+      = std::unordered_map<std::string, SummaryBuilder>{{"placement", [this, step]() { return buildSummaryPL(step); }},
+                                                        {"legalization", [this, step]() { return buildSummaryPL(step); }},
+                                                        {"filler", [this, step]() { return buildSummaryPL(step); }},
+                                                        {"cts", [this, &cts_summary]() { return buildSummaryCTS(*cts_summary); }},
+                                                        {"optDrv", [this, step]() { return buildSummaryTO(step); }},
+                                                        {"optHold", [this, step]() { return buildSummaryTO(step); }},
+                                                        {"optSetup", [this, step]() { return buildSummaryTO(step); }},
+                                                        {"sta", [this]() { return buildSummarySTA(); }},
+                                                        {"drc", [this]() { return buildSummaryDRC(); }},
+                                                        {"routing", [this]() { return buildSummaryRT(); }}};
 
   const auto builder_it = stepToBuilder.find(step);
   if (builder_it == stepToBuilder.end()) {
     return false;
   }
 
-  std::ofstream& file_stream = ecc::getOutputFileStream(json_path);
   json root;
-
   root[step] = builder_it->second();
 
-  file_stream << std::setw(4) << root;
-
-  ecc::closeFileStream(file_stream);
-
-  ECCLOG.info(ecc::Loc::current(), "Save feature json success, path = ", json_path);
-
-  return true;
+  return writeFeatureJson(json_path, root, "feature");
 }
 
 bool FeatureParser::buildRouteData(std::string json_path, RouteAnalyseData* data)
 {
-  std::ofstream& file_stream = ecc::getOutputFileStream(json_path);
+  if (json_path.empty() || data == nullptr) {
+    return false;
+  }
+
   json root;
 
   for (auto [cellmaster_name, cell_master] : data->cell_master_list) {
@@ -157,12 +179,7 @@ bool FeatureParser::buildRouteData(std::string json_path, RouteAnalyseData* data
     root[cellmaster_name] = json_cellmaster;
   }
 
-  /// build route data json
-  file_stream << std::setw(4) << root;
-  ecc::closeFileStream(file_stream);
-
-  ECCLOG.info(ecc::Loc::current(), "Save feature json success, path = ", json_path);
-  return true;
+  return writeFeatureJson(json_path, root, "feature");
 }
 
 bool FeatureParser::readRouteData(std::string json_path, RouteAnalyseData* data)
@@ -211,7 +228,10 @@ bool FeatureParser::readRouteData(std::string json_path, RouteAnalyseData* data)
 
 bool FeatureParser::buildSummaryEval(std::string json_path)
 {
-  std::ofstream& file_stream = ecc::getOutputFileStream(json_path);
+  if (json_path.empty()) {
+    return false;
+  }
+
   json root;
 
   root["Wirelength"] = buildSummaryWirelength();
@@ -224,29 +244,22 @@ bool FeatureParser::buildSummaryEval(std::string json_path)
 
   // root["Power"] = buildSummaryPower();
 
-  file_stream << std::setw(4) << root;
-
-  ecc::closeFileStream(file_stream);
-
-  ECCLOG.info(ecc::Loc::current(), "Save eval json success, path = ", json_path);
-  return true;
+  return writeFeatureJson(json_path, root, "eval");
 }
 
 bool FeatureParser::buildSummaryTimingEval(std::string json_path)
 {
-  std::ofstream& file_stream = ecc::getOutputFileStream(json_path);
+  if (json_path.empty()) {
+    return false;
+  }
+
   json root;
 
   root["clocks_timing"] = buildSummaryTiming();
 
   root["power_info"] = buildSummaryPower();
 
-  file_stream << std::setw(4) << root;
-
-  ecc::closeFileStream(file_stream);
-
-  ECCLOG.info(ecc::Loc::current(), "Save eval json success, path = ", json_path);
-  return true;
+  return writeFeatureJson(json_path, root, "eval");
 }
 
 }  // namespace ecc_feature

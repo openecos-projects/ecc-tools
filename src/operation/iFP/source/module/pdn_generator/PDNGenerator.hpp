@@ -91,7 +91,7 @@ class PDNGenerator
   void initPowerLayerPair(PGModel& pg_model);
   void buildLayerConnect(PGModel& pg_model);
   bool addViaSegment(PGModel& pg_model, std::string net_name, std::string bottom_layer_name, std::string top_layer_name, std::string cut_layer_name, int32_t x,
-                     int32_t y, int32_t width, int32_t height);
+                     int32_t y, int32_t width, int32_t height, bool is_followpin_via = false);
 
   void buildIOCoreConnect(PGModel& pg_model);
   void buildMacroConnect(PGModel& pg_model);

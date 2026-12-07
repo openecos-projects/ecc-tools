@@ -41,11 +41,18 @@ bool initPwConfigMapByJSON(const std::string& config, std::map<std::string, std:
   if (!value.empty()) {
     config_map.insert(std::make_pair("-thread_number", std::stoi(value)));
   }
+  value = ecc::getJsonData(json, {"PW", "-replay_geometry_directory"});
+  if (!value.empty()) {
+    config_map["-replay_geometry_directory"] = value;
+  }
   return true;
 }
 
 void initPwConfigMapByDict(std::map<std::string, std::string>& config_dict, std::map<std::string, std::any>& config_map)
 {
+  if (config_dict.count("-replay_geometry_directory") > 0) {
+    config_map["-replay_geometry_directory"] = config_dict["-replay_geometry_directory"];
+  }
   if (config_dict.count("-temp_directory_path") > 0 && !config_dict["-temp_directory_path"].empty()) {
     config_map["-temp_directory_path"] = config_dict["-temp_directory_path"];
   }

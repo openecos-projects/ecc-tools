@@ -5,6 +5,7 @@ add_executable(test_lvs_interface
 target_link_libraries(test_lvs_interface
     PRIVATE
     ilvs_interface
+    ilvs_routing_checker
     ilvs_data_manager
     ilvs_toolkit
     idm

@@ -1846,6 +1846,160 @@ bool testViaMinimumArea(const std::string& directory)
   return passed;
 }
 
+bool testFollowpinViaObsClearance(const std::string& directory)
+{
+  idb::IdbLefService* previous_lef = dmInst->get_idb_lef_service();
+  idb::IdbDefService* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  FPInterface::destroyInst();
+  initFixture(directory);
+  lef.get_layout()->get_units()->set_microns_dbu(1000);
+  def.get_design()->get_units()->set_microns_dbu(1000);
+  lef.get_layout()->set_manufacture_grid(5);
+  lef.get_layout()->get_die()->add_point(0, 0);
+  lef.get_layout()->get_die()->add_point(20000, 20000);
+  def.get_design()->set_design_name("via_obs_clearance");
+  for (int32_t layer_idx = 1; layer_idx < 5; layer_idx++) {
+    addIDBViaRule(lef, "MET" + std::to_string(layer_idx), "VIA" + std::to_string(layer_idx), "MET" + std::to_string(layer_idx + 1));
+    idb::IdbLayerCut* cut = dynamic_cast<idb::IdbLayerCut*>(lef.get_layout()->get_layers()->find_layer("VIA" + std::to_string(layer_idx)));
+    cut->get_via_rule()->get_enclosure_bottom()->set_overhang_2(5);
+    cut->get_via_rule()->get_enclosure_top()->set_overhang_2(5);
+    cut->get_via_rule()->get_layer_bottom()->set_area(52000);
+    cut->get_via_rule()->get_layer_top()->set_area(52000);
+  }
+  auto* met2 = dynamic_cast<idb::IdbLayerRouting*>(lef.get_layout()->get_layers()->find_layer("MET2"));
+  auto* met2_spacing = new idb::IdbLayerSpacing();
+  met2_spacing->set_spacing_type(idb::IdbLayerSpacingType::kSpacingDefault);
+  met2_spacing->set_min_spacing(100);
+  met2->get_spacing_list()->add_spacing(met2_spacing);
+
+  idb::IdbCellMaster* cell_a = lef.get_layout()->get_cell_master_list()->set_cell_master("GOAI22X1_TEST");
+  cell_a->set_type(idb::CellMasterType::kCore);
+  cell_a->set_width(1000);
+  cell_a->set_height(1800);
+  idb::IdbObs* obs_a = cell_a->add_obs(nullptr);
+  idb::IdbObsLayer* obs_a_layer = obs_a->add_obs_layer(nullptr);
+  obs_a_layer->get_shape()->set_layer(met2);
+  obs_a_layer->get_shape()->set_type_rect();
+  obs_a_layer->get_shape()->add_rect(100, 235, 900, 500);
+
+  idb::IdbCellMaster* cell_b = lef.get_layout()->get_cell_master_list()->set_cell_master("GXOR2X1_TEST");
+  cell_b->set_type(idb::CellMasterType::kCore);
+  cell_b->set_width(1000);
+  cell_b->set_height(1800);
+  idb::IdbObs* obs_b = cell_b->add_obs(nullptr);
+  idb::IdbObsLayer* obs_b_layer = obs_b->add_obs_layer(nullptr);
+  obs_b_layer->get_shape()->set_layer(met2);
+  obs_b_layer->get_shape()->set_type_rect();
+  obs_b_layer->get_shape()->add_rect(100, 150, 900, 400);
+
+  bool passed = check(FPI.getCoreObsMaxViaHeight(met2, 1000) == 100, "MET2 core OBS at y=150 with spacing=100 must cap followpin via height to 100 DBU");
+
+  PGSegment followpin_via;
+  followpin_via.set_bottom_layer_name("MET1");
+  followpin_via.set_top_layer_name("MET4");
+  followpin_via.set_via_width(1000);
+  followpin_via.set_via_height(300);
+  followpin_via.mark_followpin_via();
+
+  const std::vector<idb::IdbVia*> fp_stack = FPI.getPGViaStack(followpin_via);
+  passed = check(fp_stack.size() == 3, "Capped followpin via stack must still emit all three vias") && passed;
+  if (fp_stack.size() == 3) {
+    passed = check(fp_stack[0]->get_name() == "VIA1_1000x100" && fp_stack[1]->get_name() == "VIA2_1000x100" && fp_stack[2]->get_name() == "VIA3_1000x300",
+                   "Only cuts touching constrained MET2 should be capped; VIA3 must stay 300 DBU")
+             && passed;
+    idb::IdbRect met2_rect = fp_stack[1]->get_bottom_layer_shape().get_bounding_box();
+    passed
+        = check(met2_rect.get_high_y() == 50 && 150 - met2_rect.get_high_y() >= 100, "Capped VIA2 MET2 pad must clear y=150 core OBS by >= 100 DBU") && passed;
+  }
+
+  PGSegment stripe_via;
+  stripe_via.set_bottom_layer_name("MET1");
+  stripe_via.set_top_layer_name("MET4");
+  stripe_via.set_via_width(1000);
+  stripe_via.set_via_height(300);
+  const std::vector<idb::IdbVia*> stripe_stack = FPI.getPGViaStack(stripe_via);
+  passed = check(stripe_stack.size() == 3 && stripe_stack[1]->get_name() == "VIA2_1000x300", "Non-followpin vias must remain uncapped at 300 DBU") && passed;
+
+  PGSegment narrow_fp_via;
+  narrow_fp_via.set_bottom_layer_name("MET1");
+  narrow_fp_via.set_top_layer_name("MET4");
+  narrow_fp_via.set_via_width(400);
+  narrow_fp_via.set_via_height(160);
+  narrow_fp_via.mark_followpin_via();
+  const std::vector<idb::IdbVia*> narrow_stack = FPI.getPGViaStack(narrow_fp_via);
+  passed = check(narrow_stack.size() == 3 && narrow_stack[1]->get_name() == "VIA2_400x160",
+                 "Narrow stripe where OBS cap violates AREA must fall back to the legal 160 DBU pad")
+           && passed;
+
+  idb::IdbCellMaster* cell_c = lef.get_layout()->get_cell_master_list()->set_cell_master("GEDGE_TEST");
+  cell_c->set_type(idb::CellMasterType::kCore);
+  cell_c->set_width(1000);
+  cell_c->set_height(1800);
+  idb::IdbObs* obs_c = cell_c->add_obs(nullptr);
+  idb::IdbObsLayer* obs_c_layer = obs_c->add_obs_layer(nullptr);
+  obs_c_layer->get_shape()->set_layer(met2);
+  obs_c_layer->get_shape()->set_type_rect();
+  obs_c_layer->get_shape()->add_rect(100, 140, 900, 1800);
+  passed = check(FPI.getCoreObsMaxViaHeight(met2, 1000) == 80, "Interior OBS edge on a boundary-touching rect must still cap followpin via height") && passed;
+
+  auto* met3 = dynamic_cast<idb::IdbLayerRouting*>(lef.get_layout()->get_layers()->find_layer("MET3"));
+  auto prl_table = std::make_shared<idb::IdbParallelSpacingTable>(2, 2);
+  prl_table->set_width(0, 0);
+  prl_table->set_width(1, 500);
+  prl_table->set_parallel_length(0, 0);
+  prl_table->set_parallel_length(1, 500);
+  prl_table->set_spacing(0, 0, 100);
+  prl_table->set_spacing(0, 1, 100);
+  prl_table->set_spacing(1, 0, 100);
+  prl_table->set_spacing(1, 1, 400);
+  auto spacing_table = std::make_shared<idb::IdbLayerSpacingTable>();
+  spacing_table->set_parallel(prl_table);
+  met3->set_spacing_table(spacing_table);
+
+  idb::IdbCellMaster* cell_pin = lef.get_layout()->get_cell_master_list()->set_cell_master("GPIN_PRL_TEST");
+  cell_pin->set_type(idb::CellMasterType::kCore);
+  cell_pin->set_width(1000);
+  cell_pin->set_height(1800);
+  idb::IdbTerm* sig_term = cell_pin->add_term(nullptr);
+  sig_term->set_name("RN");
+  sig_term->set_type("SIGNAL");
+  idb::IdbLayerShape* sig_shape = sig_term->add_port(nullptr)->add_layer_shape(nullptr);
+  sig_shape->set_layer(met3);
+  sig_shape->set_type_rect();
+  sig_shape->add_rect(100, 150, 900, 250);
+  for (const char* pg_name : {"VDD", "VNW"}) {
+    idb::IdbTerm* pg_term = cell_pin->add_term(nullptr);
+    pg_term->set_name(pg_name);
+    pg_term->set_type("POWER");
+    idb::IdbLayerShape* pg_shape = pg_term->add_port(nullptr)->add_layer_shape(nullptr);
+    pg_shape->set_layer(met3);
+    pg_shape->set_type_rect();
+    pg_shape->add_rect(0, 20, 1000, 80);
+  }
+  passed = check(FPI.getCoreObsMaxViaHeight(met3, 1000) == 100,
+                 "Signal PIN must cap followpin via height while ignoring PDN pins and using min(via_width, via_height) for PRL")
+           && passed;
+
+  idb::IdbCellMaster* cell_wide = lef.get_layout()->get_cell_master_list()->set_cell_master("GWIDE_PRL_TEST");
+  cell_wide->set_type(idb::CellMasterType::kCore);
+  cell_wide->set_width(1000);
+  cell_wide->set_height(1800);
+  idb::IdbLayerShape* wide_shape = cell_wide->add_obs(nullptr)->add_obs_layer(nullptr)->get_shape();
+  wide_shape->set_layer(met3);
+  wide_shape->set_type_rect();
+  wide_shape->add_rect(100, 440, 900, 1040);
+  passed = check(FPI.getCoreObsMaxViaHeight(met3, 1000) == 80, "Wide core OBS (>500 DBU) must enforce the wider PRL spacing table tier") && passed;
+
+  FPInterface::destroyInst();
+  dmInst->set_idb_lef_service(previous_lef);
+  dmInst->set_idb_def_service(previous_def);
+  return passed;
+}
+
 bool testTechnologyEdgeStripe(const std::string& directory)
 {
   idb::IdbLefService* previous_lef = dmInst->get_idb_lef_service();
@@ -1925,6 +2079,7 @@ int main(int argc, char* argv[])
   passed = ifp::testIOCoreStraightOnly(directory) && passed;
   passed = ifp::testConfiguredRailWidth(directory) && passed;
   passed = ifp::testViaMinimumArea(directory) && passed;
+  passed = ifp::testFollowpinViaObsClearance(directory) && passed;
   passed = ifp::testTechnologyEdgeStripe(directory) && passed;
   ifp::PDNGenerator::destroyInst();
   ifp::DataManager::destroyInst();

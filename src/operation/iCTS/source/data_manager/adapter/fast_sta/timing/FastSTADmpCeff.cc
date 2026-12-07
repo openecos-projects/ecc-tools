@@ -29,10 +29,10 @@
 #include <string>
 #include <utility>
 
-#include "FastSTA.hh"
+#include "FastSTAClockTiming.hh"
 #include "FastSTADmpCeffSolver.hh"
-#include "FastSTALibertyModel.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "FastSTATypes.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
 
 namespace icts {
 namespace {
@@ -177,7 +177,8 @@ auto FastStaDmpCeff::calcLoadDelaySlew(const FastStaDmpDriverResult& driver_timi
       const auto th = findLoadThresholdTime(driver_timing, p3_per_ns, driver_timing.slew_upper_threshold, *load_delay, upper);
       if (tl.has_value() && th.has_value()) {
         wire_delay_ns = *load_delay - driver_timing.driver_waveform_delay_ns;
-        load_slew_ns = (*th - *tl) / driver_timing.slew_derate;
+        const auto waveform_slew_ns = (*th - *tl) / driver_timing.slew_derate;
+        load_slew_ns += waveform_slew_ns - driver_timing.driver_waveform_slew_ns;
         if (wire_delay_ns < 0.0) {
           wire_delay_ns = elmore_ns;
         }

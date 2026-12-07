@@ -22,6 +22,7 @@
 #include "IdbBlockages.h"
 #include "IdbViaMaster.h"
 #include "Monitor.hpp"
+#include "ReplayCapture.h"
 #include "RuleValidator.hpp"
 #include "Utility.hpp"
 #include "feature_manager.h"
@@ -85,11 +86,14 @@ void DRCInterface::runDRC()
   bool origin_quiet = DRCLOG.isQuiet();
   DRCLOG.disableQuiet();
 
+  ecc::replay::analysisPhase("drc_shapes_started", "run DRC");
   std::vector<DRCShape> env_shape_list = buildEnvShapeList();
   std::vector<DRCShape> result_shape_list = buildResultShapeList();
+  ecc::replay::analysisPhase("drc_shapes_completed", "run DRC");
   std::vector<ids::Violation> violation_list = getViolationList(std::move(env_shape_list), std::move(result_shape_list), {}, {});
 
   std::map<std::string, std::vector<ids::Violation>> type_violation_map;
+  ecc::replay::analysisPhase("drc_checks_completed", "run DRC");
   for (ids::Violation& violation : violation_list) {
     type_violation_map[violation.violation_type].push_back(std::move(violation));
   }
@@ -97,6 +101,7 @@ void DRCInterface::runDRC()
   outputViolationJson(type_violation_map);
   outputViolationFile(type_violation_map);
   outputTofeature(type_violation_map);
+  ecc::replay::analysisPhase("drc_report_completed", "run DRC");
 
   DRCLOG.setQuiet(origin_quiet);
 }
@@ -126,23 +131,46 @@ void DRCInterface::destroyDRC()
   Logger::destroyInst();
 }
 
+int32_t DRCInterface::getClusterPitch()
+{
+  return DRCDM.getOnlyPitch();
+}
+
 std::vector<ids::Violation> DRCInterface::getViolationList(const std::vector<ids::Shape>& ids_env_shape_list,
                                                            const std::vector<ids::Shape>& ids_result_shape_list,
                                                            const std::set<std::string>& ids_check_type_set,
-                                                           const std::vector<ids::Shape>& ids_check_region_list)
+                                                           const std::vector<ids::Shape>& ids_check_region_list, const ids::VerificationOptions* options,
+                                                           bool check_default_macro)
 {
-  std::vector<DRCShape> drc_env_shape_list;
-  drc_env_shape_list.reserve(ids_env_shape_list.size());
-  for (const ids::Shape& ids_env_shape : ids_env_shape_list) {
-    drc_env_shape_list.push_back(convertToDRCShape(ids_env_shape));
+  std::shared_ptr<std::vector<DRCShape>> shared_env_shapes;
+  if (options && options->env_cache_key != 0 && options->cluster_cache) {
+    const auto& previous = *options->cluster_cache;
+    if (previous && previous->get_env_cache_key() == options->env_cache_key && previous->get_database_revision() == DRCDM.getDatabaseRevision()) {
+      shared_env_shapes = previous->get_shared_env_shapes();
+    }
   }
-  std::vector<DRCShape> drc_result_shape_list;
-  drc_result_shape_list.reserve(ids_result_shape_list.size());
+  const bool allow_parallel = !omp_in_parallel() && (!options || options->max_threads != 1);
+  const int threads = options && options->max_threads > 0 ? options->max_threads : omp_get_max_threads();
+  const auto convert = [&](const auto& ids_shapes, auto transform) {
+    std::vector<DRCShape> shapes(ids_shapes.size());
+    if (allow_parallel && shapes.size() >= 8192) {
+#pragma omp parallel for schedule(static) num_threads(threads)
+      for (size_t i = 0; i < shapes.size(); ++i) {
+        shapes[i] = transform(ids_shapes[i]);
+      }
+    } else {
+      std::ranges::transform(ids_shapes, shapes.begin(), transform);
+    }
+    return shapes;
+  };
+  auto drc_env_shape_list
+      = shared_env_shapes ? std::vector<DRCShape>{} : convert(ids_env_shape_list, [&](const auto& shape) { return convertToDRCShape(shape); });
   const int32_t regular_net_num = static_cast<int32_t>(dmInst->get_idb_def_service()->get_design()->get_net_list()->get_net_list().size());
-  for (const ids::Shape& ids_result_shape : ids_result_shape_list) {
-    drc_result_shape_list.push_back(convertToDRCShape(ids_result_shape));
-    drc_result_shape_list.back().set_is_special_net(ids_result_shape.net_idx >= regular_net_num);
-  }
+  auto drc_result_shape_list = convert(ids_result_shape_list, [&](const auto& shape) {
+    auto converted = convertToDRCShape(shape);
+    converted.set_is_special_net(shape.net_idx >= regular_net_num);
+    return converted;
+  });
   std::set<ViolationType> drc_check_type_set;
   for (const std::string& ids_check_type : ids_check_type_set) {
     drc_check_type_set.insert(GetViolationTypeByName()(ids_check_type));
@@ -152,118 +180,144 @@ std::vector<ids::Violation> DRCInterface::getViolationList(const std::vector<ids
   for (const ids::Shape& ids_check_region : ids_check_region_list) {
     drc_check_region_list.push_back(convertToDRCShape(ids_check_region));
   }
-  return getViolationList(std::move(drc_env_shape_list), std::move(drc_result_shape_list), std::move(drc_check_type_set),
-                          std::move(drc_check_region_list));
+  return getViolationList(std::move(drc_env_shape_list), std::move(drc_result_shape_list), std::move(drc_check_type_set), std::move(drc_check_region_list),
+                          options, check_default_macro, std::move(shared_env_shapes));
 }
 
 // 1. assume no instance is placed within "spacing" distance, only check routing shapes
 // 2. assume macros are seperated at least "spacing" distance, parallel check each macro
-std::vector<Violation> DRCInterface::getMacroViolationList(std::vector<DRCShape> drc_result_shape_list,
-                                                           std::vector<DRCShape> drc_check_region_list)
+std::vector<Violation> DRCInterface::getMacroViolationList(const std::vector<DRCShape>& drc_result_shape_list,
+                                                           const std::vector<DRCShape>& drc_check_region_list, bool allow_parallel, int max_threads)
 {
-  const std::vector<MacroObs>& macro_obs_list = DRCDM.getDatabase().get_macro_obs_list();
+  const auto& macro_obs_list = DRCDM.getDatabase().get_macro_obs_list();
+  const auto& indexes = DRCDM.getMacroObsLayerIndexes();
+  std::map<DataManager::MacroObsLayerId, std::vector<const DRCShape*>> shapes_by_macro_layer;
 
-  int32_t thread_num = std::min(static_cast<int32_t>(macro_obs_list.size()), omp_get_max_threads());
-  std::vector<std::vector<Violation>> violation_list_list(macro_obs_list.size());
-#pragma omp parallel for num_threads(std::max(thread_num, 1))
-  for (int32_t i = 0; i < static_cast<int32_t>(macro_obs_list.size()); i++) {
-    const MacroObs& macro_obs = macro_obs_list[i];
+  // Feed each macro layer its candidates in result-shape order.
+  for (const DRCShape& shape : drc_result_shape_list) {
+    auto index_it = indexes.find({shape.get_is_routing(), shape.get_layer_idx()});
+    if (index_it == indexes.end()) {
+      continue;
+    }
+    const auto& index = index_it->second;
+    const auto query_rect = DataManager::getMacroObsIndexBox(shape.get_rect());
+    for (auto it = index.qbegin(bgi::intersects(query_rect)); it != index.qend(); ++it) {
+      const auto& [macro_idx, obs_layer_idx] = it->second;
+      const MacroObsLayer& obs_layer = macro_obs_list[macro_idx].obs_layer_list[obs_layer_idx];
+      const PlanarRect check_rect = DRCUTIL.getEnlargedRect(obs_layer.bounding_box, obs_layer.min_spacing);
+      if (DRCUTIL.isClosedOverlap(check_rect, shape.get_rect())) {
+        shapes_by_macro_layer[it->second].push_back(&shape);
+      }
+    }
+  }
+
+  struct MacroLayerCheck
+  {
+    const MacroObsLayer* obs_layer;
+    const std::vector<const DRCShape*>* shapes;
+  };
+  std::vector<MacroLayerCheck> checks;
+  checks.reserve(shapes_by_macro_layer.size());
+  for (const auto& [id, shapes] : shapes_by_macro_layer) {
+    const auto& [macro_idx, obs_layer_idx] = id;
+    const MacroObsLayer& obs_layer = macro_obs_list[macro_idx].obs_layer_list[obs_layer_idx];
+    if (!drc_check_region_list.empty()) {
+      const PlanarRect check_rect = DRCUTIL.getEnlargedRect(obs_layer.bounding_box, obs_layer.min_spacing);
+      bool is_in_check_region = false;
+      for (const DRCShape& drc_check_region : drc_check_region_list) {
+        if (DRCUTIL.isClosedOverlap(check_rect, drc_check_region.get_rect())) {
+          is_in_check_region = true;
+          break;
+        }
+      }
+      if (!is_in_check_region) {
+        continue;
+      }
+    }
+    checks.push_back({&obs_layer, &shapes});
+  }
+  if (checks.empty()) {
+    return {};
+  }
+
+  const int32_t thread_num = static_cast<int32_t>(std::min(checks.size(), static_cast<size_t>(max_threads)));
+  std::vector<std::vector<Violation>> violation_list_list(checks.size());
+#pragma omp parallel for if (allow_parallel) num_threads(thread_num)
+  for (size_t i = 0; i < checks.size(); ++i) {
+    const MacroObsLayer& macro_obs_layer = *checks[i].obs_layer;
     std::vector<Violation>& violation_list = violation_list_list[i];
-    for (const MacroObsLayer& macro_obs_layer : macro_obs.obs_layer_list) {
-      PlanarRect check_rect = DRCUTIL.getEnlargedRect(macro_obs_layer.bounding_box, macro_obs_layer.min_spacing);
-      if (!drc_check_region_list.empty()) {
-        bool is_in_check_region = false;
-        for (const DRCShape& drc_check_region : drc_check_region_list) {
-          if (DRCUTIL.isClosedOverlap(check_rect, drc_check_region.get_rect())) {
-            is_in_check_region = true;
+    std::map<int32_t, GTLPolySetInt> net_polyset_map;
+    for (const DRCShape* shape : *checks[i].shapes) {
+      net_polyset_map[shape->get_net_idx()] += DRCUTIL.convertToGTLRectInt(shape->get_rect());
+    }
+
+    for (auto& [net_idx, net_polyset] : net_polyset_map) {
+      std::vector<GTLRectInt> max_rect_list;
+      gtl::get_max_rectangles(max_rect_list, net_polyset);
+      std::vector<PlanarRect> violation_rect_list;
+      for (const GTLRectInt& max_rect : max_rect_list) {
+        PlanarRect result_rect = DRCUTIL.convertToPlanarRect(max_rect);
+        // exempt wires which are overlapped with macro pin
+        if (isMacroPinOverlapped(macro_obs_layer.pin_rect_list, result_rect)) {
+          continue;
+        }
+        for (const PlanarRect& obs_rect : macro_obs_layer.obs_rect_list) {
+          if (macro_obs_layer.min_spacing <= DRCUTIL.getEuclideanDistance(obs_rect, result_rect)) {
+            continue;
+          }
+          violation_rect_list.push_back(DRCUTIL.getSpacingRect(obs_rect, result_rect));
+        }
+      }
+
+      // polygon_90_set only keeps areas, zero-area violations (line/point) are dropped by clean()
+      GTLPolySetInt violation_polyset;
+      std::vector<PlanarRect> zero_area_violation_rect_list;
+      for (PlanarRect& violation_rect : violation_rect_list) {
+        if (violation_rect.getArea() == 0) {
+          zero_area_violation_rect_list.push_back(violation_rect);
+        } else {
+          violation_polyset += DRCUTIL.convertToGTLRectInt(violation_rect);
+        }
+      }
+      std::vector<GTLRectInt> merged_rect_list;
+      gtl::get_max_rectangles(merged_rect_list, violation_polyset);
+
+      std::vector<PlanarRect> final_violation_rect_list;
+      final_violation_rect_list.reserve(merged_rect_list.size() + zero_area_violation_rect_list.size());
+      for (const GTLRectInt& merged_rect : merged_rect_list) {
+        final_violation_rect_list.push_back(DRCUTIL.convertToPlanarRect(merged_rect));
+      }
+      final_violation_rect_list.insert(final_violation_rect_list.end(), zero_area_violation_rect_list.begin(), zero_area_violation_rect_list.end());
+
+      // zero-area violations can not be merged by polygon set, remove duplicated ones at last
+      std::vector<PlanarRect> unique_violation_rect_list;
+      unique_violation_rect_list.reserve(final_violation_rect_list.size());
+      for (const PlanarRect& violation_rect : final_violation_rect_list) {
+        if (violation_rect.getArea() != 0) {
+          unique_violation_rect_list.push_back(violation_rect);
+          continue;
+        }
+        bool is_duplicated = false;
+        for (const PlanarRect& kept_rect : unique_violation_rect_list) {
+          if (DRCUTIL.isInside(kept_rect, violation_rect)) {
+            is_duplicated = true;
             break;
           }
         }
-        if (!is_in_check_region) {
-          continue;
+        if (!is_duplicated) {
+          unique_violation_rect_list.push_back(violation_rect);
         }
       }
-      std::map<int32_t, GTLPolySetInt> net_polyset_map;
-      for (const DRCShape& drc_result_shape : drc_result_shape_list) {
-        if (drc_result_shape.get_layer_idx() != macro_obs_layer.layer_idx
-            || drc_result_shape.get_is_routing() != macro_obs_layer.is_routing) {
-          continue;
-        }
-        if (!DRCUTIL.isClosedOverlap(check_rect, drc_result_shape.get_rect())) {
-          continue;
-        }
-        net_polyset_map[drc_result_shape.get_net_idx()] += DRCUTIL.convertToGTLRectInt(drc_result_shape.get_rect());
-      }
 
-      for (auto& [net_idx, net_polyset] : net_polyset_map) {
-        std::vector<GTLRectInt> max_rect_list;
-        gtl::get_max_rectangles(max_rect_list, net_polyset);
-        std::vector<PlanarRect> violation_rect_list;
-        for (const GTLRectInt& max_rect : max_rect_list) {
-          PlanarRect result_rect = DRCUTIL.convertToPlanarRect(max_rect);
-          // exempt wires which are overlapped with macro pin
-          if (isMacroPinOverlapped(macro_obs_layer.pin_rect_list, result_rect)) {
-            continue;
-          }
-          for (const PlanarRect& obs_rect : macro_obs_layer.obs_rect_list) {
-            if (macro_obs_layer.min_spacing <= DRCUTIL.getEuclideanDistance(obs_rect, result_rect)) {
-              continue;
-            }
-            violation_rect_list.push_back(DRCUTIL.getSpacingRect(obs_rect, result_rect));
-          }
-        }
-
-        // polygon_90_set only keeps areas, zero-area violations (line/point) are dropped by clean()
-        GTLPolySetInt violation_polyset;
-        std::vector<PlanarRect> zero_area_violation_rect_list;
-        for (PlanarRect& violation_rect : violation_rect_list) {
-          if (violation_rect.getArea() == 0) {
-            zero_area_violation_rect_list.push_back(violation_rect);
-          } else {
-            violation_polyset += DRCUTIL.convertToGTLRectInt(violation_rect);
-          }
-        }
-        std::vector<GTLRectInt> merged_rect_list;
-        gtl::get_max_rectangles(merged_rect_list, violation_polyset);
-
-        std::vector<PlanarRect> final_violation_rect_list;
-        final_violation_rect_list.reserve(merged_rect_list.size() + zero_area_violation_rect_list.size());
-        for (const GTLRectInt& merged_rect : merged_rect_list) {
-          final_violation_rect_list.push_back(DRCUTIL.convertToPlanarRect(merged_rect));
-        }
-        final_violation_rect_list.insert(final_violation_rect_list.end(), zero_area_violation_rect_list.begin(),
-                                         zero_area_violation_rect_list.end());
-
-        // zero-area violations can not be merged by polygon set, remove duplicated ones at last
-        std::vector<PlanarRect> unique_violation_rect_list;
-        unique_violation_rect_list.reserve(final_violation_rect_list.size());
-        for (const PlanarRect& violation_rect : final_violation_rect_list) {
-          if (violation_rect.getArea() != 0) {
-            unique_violation_rect_list.push_back(violation_rect);
-            continue;
-          }
-          bool is_duplicated = false;
-          for (const PlanarRect& kept_rect : unique_violation_rect_list) {
-            if (DRCUTIL.isInside(kept_rect, violation_rect)) {
-              is_duplicated = true;
-              break;
-            }
-          }
-          if (!is_duplicated) {
-            unique_violation_rect_list.push_back(violation_rect);
-          }
-        }
-
-        for (const PlanarRect& violation_rect : unique_violation_rect_list) {
-          Violation violation;
-          violation.set_violation_type(ViolationType::kMacroObsSpacing);
-          violation.set_is_routing(true);
-          violation.set_violation_net_set({net_idx});
-          violation.set_required_size(macro_obs_layer.min_spacing);
-          violation.set_layer_idx(macro_obs_layer.layer_idx);
-          violation.set_rect(violation_rect);
-          violation_list.push_back(std::move(violation));
-        }
+      for (const PlanarRect& violation_rect : unique_violation_rect_list) {
+        Violation violation;
+        violation.set_violation_type(ViolationType::kMacroObsSpacing);
+        violation.set_is_routing(true);
+        violation.set_violation_net_set({net_idx});
+        violation.set_required_size(macro_obs_layer.min_spacing);
+        violation.set_layer_idx(macro_obs_layer.layer_idx);
+        violation.set_rect(violation_rect);
+        violation_list.push_back(std::move(violation));
       }
     }
   }
@@ -307,18 +361,24 @@ std::vector<ids::Violation> DRCInterface::convertToIDSViolationList(const std::v
   return ids_violation_list;
 }
 
-std::vector<ids::Violation> DRCInterface::getViolationList(std::vector<DRCShape> drc_env_shape_list,
-                                                           std::vector<DRCShape> drc_result_shape_list,
-                                                           std::set<ViolationType> drc_check_type_set,
-                                                           std::vector<DRCShape> drc_check_region_list)
+std::vector<ids::Violation> DRCInterface::getViolationList(std::vector<DRCShape> drc_env_shape_list, std::vector<DRCShape> drc_result_shape_list,
+                                                           std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list,
+                                                           const ids::VerificationOptions* options, bool check_default_macro,
+                                                           std::shared_ptr<std::vector<DRCShape>> shared_env_shapes)
 {
-  std::vector<Violation> violation_list = DRCRV.verify(std::move(drc_env_shape_list), drc_result_shape_list, std::move(drc_check_type_set),
-                                                       drc_check_region_list);
-  bool need_check_macro = drc_check_type_set.empty() || DRCUTIL.exist(drc_check_type_set, ViolationType::kMacroObsSpacing);
+  // Check macro-obstruction spacing directly because rule-name conversion omits it.
+  const bool need_check_macro = (check_default_macro || drc_check_type_set.empty() || drc_check_type_set.contains(ViolationType::kMacroObsSpacing))
+                                && !DRCDM.getDatabase().get_macro_obs_list().empty();
+  std::vector<Violation> macro_violation_list;
   if (need_check_macro) {
-    std::vector<Violation> macro_violation_list = getMacroViolationList(std::move(drc_result_shape_list), std::move(drc_check_region_list));
-    violation_list.insert(violation_list.end(), macro_violation_list.begin(), macro_violation_list.end());
+    // Finish reading the borrowed shapes before moving their vectors into rule validation.
+    const bool allow_macro_parallel = !omp_in_parallel() && (!options || options->max_threads != 1);
+    const int max_threads = options && options->max_threads > 0 ? options->max_threads : omp_get_max_threads();
+    macro_violation_list = getMacroViolationList(drc_result_shape_list, drc_check_region_list, allow_macro_parallel, max_threads);
   }
+  std::vector<Violation> violation_list = DRCRV.verify(std::move(drc_env_shape_list), std::move(drc_result_shape_list), std::move(drc_check_type_set),
+                                                       std::move(drc_check_region_list), options, std::move(shared_env_shapes));
+  violation_list.insert(violation_list.end(), macro_violation_list.begin(), macro_violation_list.end());
   return convertToIDSViolationList(violation_list);
 }
 
@@ -811,6 +871,9 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
     for (ids::Violation& violation : violation_list) {
       nlohmann::json violation_json;
       violation_json["type"] = violation.violation_type;
+      violation_json["is_routing"] = violation.is_routing;
+      violation_json["original_layer"] = violation.is_routing ? routing_layer_list.at(violation.layer_idx).get_layer_name()
+                                                              : DRCDM.getDatabase().get_cut_layer_list().at(violation.layer_idx).get_layer_name();
 
       int32_t layer_idx = violation.layer_idx;
       if (!violation.is_routing) {

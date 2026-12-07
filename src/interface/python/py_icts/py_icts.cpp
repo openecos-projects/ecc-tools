@@ -16,11 +16,38 @@
 // ***************************************************************************************
 #include "py_icts.h"
 
+#include <pybind11/stl.h>
+
 #include <algorithm>
+#include <stdexcept>
 
 #include "CTSAPI.hh"
 
 namespace python_interface {
+namespace {
+
+auto statusCodeName(icts::CTSStatusCode code) -> const char*
+{
+  using enum icts::CTSStatusCode;
+  switch (code) {
+    case kOk:
+      return "ok";
+    case kNoOp:
+      return "no_op";
+    case kNotInitialized:
+      return "not_initialized";
+    case kConfigError:
+      return "config_error";
+    case kFlowError:
+      return "flow_error";
+    case kReportError:
+      return "report_error";
+  }
+  throw std::logic_error("Unrecognized CTS status code");
+}
+
+}  // namespace
+
 bool CtsAutoRun(const std::filesystem::path& cts_config, const std::filesystem::path& cts_work_dir)
 {
   return CTS_API_INST.runCTS(cts_config.string(), cts_work_dir.string()).ok();
@@ -36,11 +63,29 @@ bool CtsDestroy()
   return CTS_API_INST.destroyCTS().ok();
 }
 
+pybind11::dict CtsLastStatus()
+{
+  namespace py = pybind11;
+
+  const auto [status, init_diagnostics] = icts::CTSAPI::lastStatusSnapshot();
+  py::dict result;
+  result["code"] = statusCodeName(status.code);
+  result["ok"] = status.ok();
+  result["message"] = status.message;
+  result["diagnostics"] = py::cast(status.diagnostics);
+  result["init_diagnostics"] = py::cast(init_diagnostics);
+  return result;
+}
+
 pybind11::dict CtsTimingFeature()
 {
   namespace py = pybind11;
 
-  const auto clocks = icts::CTSAPI::outputClockTiming();
+  const auto exported = icts::CTSAPI::outputClockTimingResult();
+  if (!exported.ok()) {
+    throw std::runtime_error(exported.status.message);
+  }
+  const auto& clocks = exported.clocks;
   py::dict result;
   result["schema_version"] = 1;
   result["analysis_stage"] = "cts_fast_sta_post_optimization";
@@ -80,7 +125,11 @@ pybind11::dict CtsClockGraph()
 {
   namespace py = pybind11;
 
-  const auto graph = icts::CTSAPI::outputClockGraph();
+  const auto exported = icts::CTSAPI::outputClockGraph();
+  if (!exported.ok()) {
+    throw std::runtime_error(exported.status.message);
+  }
+  const auto& graph = exported.graph;
   py::dict result;
   result["timing_source"] = graph.timing_source;
   result["arrival_reference"] = graph.arrival_reference;
