@@ -44,22 +44,25 @@ IdbRect::IdbRect(const int32_t lx, const int32_t ly, const int32_t hx, const int
     _ly = ly;
     _hx = hx;
     _hy = hy;
-  } else {
+  } else if (lx == hx) {
+    /// vertical (including zero-length point, preserving main's axis-aligned behavior)
+    _lx = lx - (width / 2);
+    _ly = std::min(ly, hy);
+    _hx = hx + (width / 2);
+    _hy = std::max(ly, hy);
+  } else if (ly == hy) {
     /// horizontal
-    if (ly == hy) {
-      _lx = std::min(lx, hx);
-      _ly = ly - (width / 2);
-      _hx = std::max(lx, hx);
-      _hy = hy + (width / 2);
-    }
-
-    /// vertical
-    if (lx == hx) {
-      _lx = lx - (width / 2);
-      _ly = std::min(ly, hy);
-      _hx = hx + (width / 2);
-      _hy = std::max(ly, hy);
-    }
+    _lx = std::min(lx, hx);
+    _ly = ly - (width / 2);
+    _hx = std::max(lx, hx);
+    _hy = hy + (width / 2);
+  } else {
+    /// non-orthogonal segment: initialize deterministically instead of leaving fields uninitialized
+    int32_t half_width = width / 2;
+    _lx = std::min(lx, hx) - half_width;
+    _ly = std::min(ly, hy) - half_width;
+    _hx = std::max(lx, hx) + half_width;
+    _hy = std::max(ly, hy) + half_width;
   }
 }
 

@@ -662,11 +662,47 @@ void LVSInterface::wrapNetWireData(idb::IdbDesign* design, DefData& def_data)
             continue;
           }
           for (idb::IdbRegularWireSegment* segment : wire->get_segment_list()) {
-            if (segment == nullptr) {
+            if (segment == nullptr || segment->get_layer() == nullptr || !segment->get_layer()->is_routing()) {
               continue;
             }
-            if (segment->get_layer() != nullptr && segment->get_layer()->is_routing() && (segment->is_wire() || segment->is_rect())) {
-              appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), getPhysicalSegmentRect(segment)));
+            const auto& point_list = segment->get_point_list();
+            if (point_list.size() >= 2) {
+              auto* routing_layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
+              int32_t routing_width = routing_layer == nullptr ? 0 : std::max(routing_layer->get_width(), 0);
+              for (size_t idx = 0; idx + 1 < point_list.size(); ++idx) {
+                idb::IdbCoordinate<int32_t>* point_1 = point_list[idx];
+                idb::IdbCoordinate<int32_t>* point_2 = point_list[idx + 1];
+                if (point_1 == nullptr || point_2 == nullptr || segment->is_virtual(point_2)) {
+                  continue;
+                }
+                idb::IdbRect wire_rect;
+                if (point_1->get_y() == point_2->get_y()) {
+                  idb::IdbCoordinate<int32_t>* point_low = point_1->get_x() <= point_2->get_x() ? point_1 : point_2;
+                  idb::IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
+                  int32_t ll_x = point_low->get_x() - segment->get_point_ext(point_low).value_or(routing_width / 2);
+                  int32_t ll_y = point_1->get_y() - routing_width / 2;
+                  int32_t ur_x = point_high->get_x() + segment->get_point_ext(point_high).value_or(routing_width / 2);
+                  wire_rect.set_rect(ll_x, ll_y, ur_x, ll_y + routing_width);
+                } else if (point_1->get_x() == point_2->get_x()) {
+                  idb::IdbCoordinate<int32_t>* point_low = point_1->get_y() <= point_2->get_y() ? point_1 : point_2;
+                  idb::IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
+                  int32_t ll_x = point_1->get_x() - routing_width / 2;
+                  int32_t ll_y = point_low->get_y() - segment->get_point_ext(point_low).value_or(routing_width / 2);
+                  int32_t ur_y = point_high->get_y() + segment->get_point_ext(point_high).value_or(routing_width / 2);
+                  wire_rect.set_rect(ll_x, ll_y, ll_x + routing_width, ur_y);
+                } else {
+                  wire_rect = idb::IdbRect(point_1->get_x(), point_1->get_y(), point_2->get_x(), point_2->get_y(),
+                                           std::max(routing_width, 1));
+                }
+                appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), wire_rect));
+              }
+            }
+            if (segment->is_rect() && segment->get_delta_rect() != nullptr) {
+              idb::IdbRect patch_rect(segment->get_delta_rect());
+              if (idb::IdbCoordinate<int32_t>* anchor = segment->get_point_end(); anchor != nullptr) {
+                patch_rect.moveByStep(anchor->get_x(), anchor->get_y());
+              }
+              appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), patch_rect));
             }
           }
         }
@@ -733,7 +769,7 @@ void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t
   // Keep their logical supply assignment, and report the missing extraction
   // coverage separately. Empty, unknown, cut-only, and mixed metal pins still
   // participate in PDN checks so malformed or disconnected power pins fail.
-  bool substrate_only = !pin->get_port_box_list().empty();
+  bool substrate_only = !pin->get_port_box_list().empty() && pin->get_via_list().empty();
   for (idb::IdbLayerShape* shape : pin->get_port_box_list()) {
     auto* layer = shape == nullptr ? nullptr : shape->get_layer();
     if (layer == nullptr || shape->get_rect_list().empty()
@@ -776,6 +812,9 @@ void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t
       terminal_shape_idx_list.push_back(appendRoutingShape(*routing_graph, wrapRoutingDataShape(layer_shape->get_layer(), *rect)));
     }
   }
+  for (idb::IdbVia* via : pin->get_via_list()) {
+    wrapRoutingDataVia(via, *routing_graph, &terminal_shape_idx_list);
+  }
   if (!terminal_shape_idx_list.empty()) {
     routing_graph->get_terminal_shape_idx_map()[terminal_name] = std::move(terminal_shape_idx_list);
   }
@@ -795,7 +834,7 @@ int32_t LVSInterface::appendRoutingShape(NetRoutingGraph& net_routing_graph, Rou
   return static_cast<int32_t>(net_routing_graph.get_routing_shape_list().size()) - 1;
 }
 
-void LVSInterface::wrapRoutingDataVia(idb::IdbVia* via, NetRoutingGraph& net_routing_graph)
+void LVSInterface::wrapRoutingDataVia(idb::IdbVia* via, NetRoutingGraph& net_routing_graph, std::vector<int32_t>* shape_idx_sink)
 {
   if (via == nullptr) {
     return;
@@ -808,9 +847,46 @@ void LVSInterface::wrapRoutingDataVia(idb::IdbVia* via, NetRoutingGraph& net_rou
     return;
   }
 
-  int32_t bottom_shape_idx = appendRoutingShape(net_routing_graph, wrapRoutingDataShape(bottom_shape.get_layer(), bottom_shape.get_bounding_box()));
-  int32_t top_shape_idx = appendRoutingShape(net_routing_graph, wrapRoutingDataShape(top_shape.get_layer(), top_shape.get_bounding_box()));
-  net_routing_graph.get_via_shape_idx_pair_list().emplace_back(bottom_shape_idx, top_shape_idx);
+  std::vector<idb::IdbRect*> bottom_rects;
+  for (idb::IdbRect* rect : bottom_shape.get_rect_list()) {
+    if (rect != nullptr) {
+      bottom_rects.push_back(rect);
+    }
+  }
+  std::vector<idb::IdbRect*> top_rects;
+  for (idb::IdbRect* rect : top_shape.get_rect_list()) {
+    if (rect != nullptr) {
+      top_rects.push_back(rect);
+    }
+  }
+  if (bottom_rects.empty() || top_rects.empty()) {
+    return;
+  }
+
+  std::vector<int32_t> bottom_shape_idx_list;
+  bottom_shape_idx_list.reserve(bottom_rects.size());
+  for (idb::IdbRect* rect : bottom_rects) {
+    bottom_shape_idx_list.push_back(appendRoutingShape(net_routing_graph, wrapRoutingDataShape(bottom_shape.get_layer(), *rect)));
+  }
+  std::vector<int32_t> top_shape_idx_list;
+  top_shape_idx_list.reserve(top_rects.size());
+  for (idb::IdbRect* rect : top_rects) {
+    top_shape_idx_list.push_back(appendRoutingShape(net_routing_graph, wrapRoutingDataShape(top_shape.get_layer(), *rect)));
+  }
+  if (shape_idx_sink != nullptr) {
+    shape_idx_sink->insert(shape_idx_sink->end(), bottom_shape_idx_list.begin(), bottom_shape_idx_list.end());
+    shape_idx_sink->insert(shape_idx_sink->end(), top_shape_idx_list.begin(), top_shape_idx_list.end());
+  }
+
+  int32_t primary_bottom_idx = bottom_shape_idx_list.front();
+  int32_t primary_top_idx = top_shape_idx_list.front();
+  net_routing_graph.get_via_shape_idx_pair_list().emplace_back(primary_bottom_idx, primary_top_idx);
+  for (size_t idx = 1; idx < bottom_shape_idx_list.size(); ++idx) {
+    net_routing_graph.get_via_shape_idx_pair_list().emplace_back(bottom_shape_idx_list[idx], primary_top_idx);
+  }
+  for (size_t idx = 1; idx < top_shape_idx_list.size(); ++idx) {
+    net_routing_graph.get_via_shape_idx_pair_list().emplace_back(primary_bottom_idx, top_shape_idx_list[idx]);
+  }
 }
 
 void LVSInterface::wrapSpecialNetTerminalData(idb::IdbDesign* design, DefData& def_data)
@@ -898,16 +974,52 @@ void LVSInterface::wrapSpecialNetWireData(idb::IdbDesign* design, DefData& def_d
             continue;
           }
           for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
-            if (segment == nullptr) {
+            if (segment == nullptr || segment->get_layer() == nullptr || !segment->get_layer()->is_routing()) {
               continue;
             }
-            const bool is_routing_layer = segment->get_layer() != nullptr && segment->get_layer()->is_routing();
-            if (is_routing_layer && !segment->is_via() && !segment->is_rect() && segment->get_point_start() != nullptr
-                && segment->get_point_second() != nullptr) {
-              appendRoutingShape(*routing_graph, wrapRoutingDataShape(
-                                                     segment->get_layer(), idb::IdbRect(segment->get_point_start(), segment->get_point_second(),
-                                                                                      segment->get_route_width())));
-            } else if (is_routing_layer && segment->is_rect() && segment->get_delta_rect() != nullptr) {
+            const auto& point_list = segment->get_point_list();
+            if (point_list.size() >= 2) {
+              auto* routing_layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
+              int32_t routing_width = segment->get_route_width() > 0
+                                          ? segment->get_route_width()
+                                          : (routing_layer == nullptr ? 0 : std::max(routing_layer->get_width(), 0));
+              for (size_t idx = 0; idx + 1 < point_list.size(); ++idx) {
+                idb::IdbCoordinate<int32_t>* point_1 = point_list[idx];
+                idb::IdbCoordinate<int32_t>* point_2 = point_list[idx + 1];
+                if (point_1 == nullptr || point_2 == nullptr) {
+                  continue;
+                }
+                int32_t default_ext_1 = idx > 0 ? routing_width / 2 : 0;
+                int32_t default_ext_2 = (idx + 2 < point_list.size()) ? routing_width / 2 : 0;
+                idb::IdbRect wire_rect;
+                if (point_1->get_y() == point_2->get_y()) {
+                  bool first_is_low = point_1->get_x() <= point_2->get_x();
+                  idb::IdbCoordinate<int32_t>* point_low = first_is_low ? point_1 : point_2;
+                  idb::IdbCoordinate<int32_t>* point_high = first_is_low ? point_2 : point_1;
+                  int32_t ext_low = segment->get_point_ext(point_low).value_or(first_is_low ? default_ext_1 : default_ext_2);
+                  int32_t ext_high = segment->get_point_ext(point_high).value_or(first_is_low ? default_ext_2 : default_ext_1);
+                  int32_t ll_x = point_low->get_x() - ext_low;
+                  int32_t ll_y = point_1->get_y() - routing_width / 2;
+                  int32_t ur_x = point_high->get_x() + ext_high;
+                  wire_rect.set_rect(ll_x, ll_y, ur_x, ll_y + routing_width);
+                } else if (point_1->get_x() == point_2->get_x()) {
+                  bool first_is_low = point_1->get_y() <= point_2->get_y();
+                  idb::IdbCoordinate<int32_t>* point_low = first_is_low ? point_1 : point_2;
+                  idb::IdbCoordinate<int32_t>* point_high = first_is_low ? point_2 : point_1;
+                  int32_t ext_low = segment->get_point_ext(point_low).value_or(first_is_low ? default_ext_1 : default_ext_2);
+                  int32_t ext_high = segment->get_point_ext(point_high).value_or(first_is_low ? default_ext_2 : default_ext_1);
+                  int32_t ll_x = point_1->get_x() - routing_width / 2;
+                  int32_t ll_y = point_low->get_y() - ext_low;
+                  int32_t ur_y = point_high->get_y() + ext_high;
+                  wire_rect.set_rect(ll_x, ll_y, ll_x + routing_width, ur_y);
+                } else {
+                  wire_rect = idb::IdbRect(point_1->get_x(), point_1->get_y(), point_2->get_x(), point_2->get_y(),
+                                           std::max(routing_width, 1));
+                }
+                appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), wire_rect));
+              }
+            }
+            if (segment->is_rect() && segment->get_delta_rect() != nullptr) {
               appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), *segment->get_delta_rect()));
             }
           }
@@ -952,10 +1064,10 @@ Shape LVSInterface::wrapShape(const int32_t layer_idx, idb::IdbRect idb_rect)
 {
   Shape shape;
   shape.set_layer_idx(layer_idx);
-  shape.set_ll_x(idb_rect.get_low_x());
-  shape.set_ll_y(idb_rect.get_low_y());
-  shape.set_ur_x(idb_rect.get_high_x());
-  shape.set_ur_y(idb_rect.get_high_y());
+  shape.set_ll_x(std::min(idb_rect.get_low_x(), idb_rect.get_high_x()));
+  shape.set_ll_y(std::min(idb_rect.get_low_y(), idb_rect.get_high_y()));
+  shape.set_ur_x(std::max(idb_rect.get_low_x(), idb_rect.get_high_x()));
+  shape.set_ur_y(std::max(idb_rect.get_low_y(), idb_rect.get_high_y()));
   return shape;
 }
 

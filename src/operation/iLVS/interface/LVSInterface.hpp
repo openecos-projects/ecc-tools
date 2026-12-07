@@ -20,6 +20,7 @@
 #include <map>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #if 1  // 前置声明
 
@@ -98,7 +99,7 @@ class LVSInterface
                           bool is_power_net, bool is_ground_net, DefData& def_data);
   RoutingShape wrapRoutingDataShape(idb::IdbLayer* idb_layer, const idb::IdbRect& idb_rect);
   int32_t appendRoutingShape(NetRoutingGraph& net_routing_graph, RoutingShape routing_shape);
-  void wrapRoutingDataVia(idb::IdbVia* idb_via, NetRoutingGraph& net_routing_graph);
+  void wrapRoutingDataVia(idb::IdbVia* idb_via, NetRoutingGraph& net_routing_graph, std::vector<int32_t>* shape_idx_sink = nullptr);
   void wrapSpecialNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapSpecialNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapSpecialNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
