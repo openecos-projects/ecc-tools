@@ -922,6 +922,13 @@ bool IOCellPlacer::placeAuto(const IOCellDefinition& definition)
       return false;
     }
   }
+  Database& database = FPDM.getDatabase();
+  for (int32_t index : _ring_instance_indices) {
+    Instance& instance = database.get_instance_list()[index];
+    if (!instance.get_placed()) {
+      instance.set_delete_instance(true);
+    }
+  }
   return true;
 }
 
@@ -1109,6 +1116,12 @@ bool IOCellPlacer::placeFromFile(const IOCellDefinition& definition)
     FPLOG.error(Loc::current(), "IO Cell placement file is missing signal PADs: ", missing, ".");
     return false;
   }
+  for (int32_t index : _ring_instance_indices) {
+    Instance& instance = FPDM.getDatabase().get_instance_list()[index];
+    if (!instance.get_placed()) {
+      instance.set_delete_instance(true);
+    }
+  }
   return true;
 }
 
@@ -1204,44 +1217,6 @@ std::optional<IOPort> IOCellPlacer::buildEmbeddedPadPort(const Instance& instanc
                                                          const std::string& pin_name,
                                                          bool prefer_non_core_port)
 {
-  const Database& database = FPDM.getDatabase();
-  const InstancePinShape* access = nullptr;
-  const RoutingLayer* access_layer = nullptr;
-  int access_order = -1;
-  bool access_non_core = false;
-  int64_t access_area = -1;
-  for (const InstancePinShape& shape : local_shapes) {
-    if (shape.get_pin_name() != pin_name) {
-      continue;
-    }
-    const RoutingLayer* layer = nullptr;
-    auto layer_iter = database.get_routing_layer_name_to_idx_map().find(shape.get_layer_name());
-    if (layer_iter != database.get_routing_layer_name_to_idx_map().end()) {
-      layer = &database.get_routing_layer_list()[layer_iter->second];
-    }
-    if (layer == nullptr) {
-      continue;
-    }
-    const idb::IdbRect local_rect(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y());
-    if (!buildEmbeddedPort(local_rect, *layer, 1).has_value()) {
-      continue;
-    }
-    const bool non_core = prefer_non_core_port && !shape.is_core_port();
-    const int64_t area = (static_cast<int64_t>(shape.get_ur_x()) - shape.get_ll_x())
-                         * (static_cast<int64_t>(shape.get_ur_y()) - shape.get_ll_y());
-    if (access == nullptr
-        || std::make_tuple(layer->get_order(), non_core, area) > std::make_tuple(access_order, access_non_core, access_area)) {
-      access = &shape;
-      access_layer = layer;
-      access_order = layer->get_order();
-      access_non_core = non_core;
-      access_area = area;
-    }
-  }
-  if (access == nullptr || access_layer == nullptr) {
-    return std::nullopt;
-  }
-
   idb::IdbOrient orient = idb::IdbOrient::kNone;
   switch (instance.get_orient()) {
     case PlacementOrientation::kN:
@@ -1272,24 +1247,60 @@ std::optional<IOPort> IOCellPlacer::buildEmbeddedPadPort(const Instance& instanc
       return std::nullopt;
   }
 
-  // IDB already normalizes LEF ORIGIN when loading the master. Its rectangles
-  // are bbox-local here, including for previously placed PAD instances.
+  const Database& database = FPDM.getDatabase();
+  const int32_t mfg_grid = database.get_manufacture_grid();
   idb::IdbCoordinate<int32_t> origin(instance.get_x(), instance.get_y());
-  idb::IdbRect rect(access->get_ll_x() + instance.get_x(), access->get_ll_y() + instance.get_y(),
-                    access->get_ur_x() + instance.get_x(), access->get_ur_y() + instance.get_y());
   idb::IdbOrientTransform transform(orient, &origin, instance.get_width(), instance.get_height());
-  transform.transformRect(&rect);
-  const std::optional<EmbeddedPort> embedded = buildEmbeddedPort(rect, *access_layer, database.get_manufacture_grid());
-  if (!embedded.has_value()) {
+
+  const InstancePinShape* access = nullptr;
+  std::optional<EmbeddedPort> best_embedded;
+  int access_order = -1;
+  bool access_non_core = false;
+  int64_t access_area = -1;
+  for (const InstancePinShape& shape : local_shapes) {
+    if (shape.get_pin_name() != pin_name) {
+      continue;
+    }
+    const RoutingLayer* layer = nullptr;
+    auto layer_iter = database.get_routing_layer_name_to_idx_map().find(shape.get_layer_name());
+    if (layer_iter != database.get_routing_layer_name_to_idx_map().end()) {
+      layer = &database.get_routing_layer_list()[layer_iter->second];
+    }
+    if (layer == nullptr) {
+      continue;
+    }
+    // IDB already normalizes LEF ORIGIN when loading the master. Its rectangles
+    // are bbox-local here; transform and validate on the real manufacture grid
+    // inside the candidate loop so a grid-rejected shape falls back cleanly.
+    idb::IdbRect rect(shape.get_ll_x() + instance.get_x(), shape.get_ll_y() + instance.get_y(),
+                      shape.get_ur_x() + instance.get_x(), shape.get_ur_y() + instance.get_y());
+    transform.transformRect(&rect);
+    const std::optional<EmbeddedPort> candidate = buildEmbeddedPort(rect, *layer, mfg_grid);
+    if (!candidate.has_value()) {
+      continue;
+    }
+    const bool non_core = prefer_non_core_port && !shape.is_core_port();
+    const int64_t area = (static_cast<int64_t>(shape.get_ur_x()) - shape.get_ll_x())
+                         * (static_cast<int64_t>(shape.get_ur_y()) - shape.get_ll_y());
+    if (access == nullptr
+        || std::make_tuple(layer->get_order(), non_core, area) > std::make_tuple(access_order, access_non_core, access_area)) {
+      access = &shape;
+      best_embedded = candidate;
+      access_order = layer->get_order();
+      access_non_core = non_core;
+      access_area = area;
+    }
+  }
+  if (access == nullptr || !best_embedded.has_value()) {
     return std::nullopt;
   }
 
   IOPort port;
   port.set_layer_name(access->get_layer_name());
-  port.set_coord(embedded->x, embedded->y);
+  port.set_coord(best_embedded->x, best_embedded->y);
   port.set_placed(true);
-  port.set_rect(embedded->rect.get_low_x(), embedded->rect.get_low_y(),
-                embedded->rect.get_high_x(), embedded->rect.get_high_y());
+  port.set_rect(best_embedded->rect.get_low_x(), best_embedded->rect.get_low_y(),
+                best_embedded->rect.get_high_x(), best_embedded->rect.get_high_y());
   return port;
 }
 

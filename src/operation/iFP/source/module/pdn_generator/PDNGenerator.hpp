@@ -76,7 +76,8 @@ class PDNGenerator
   void addUnblockedLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y,
                                int32_t end_x, int32_t end_y, bool macro_gap_candidate = false);
   std::vector<std::pair<int32_t, int32_t>> getMacroBlockageIntervalList(std::string layer_name, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
-                                                                        int32_t end_y);
+                                                                        int32_t end_y, bool allow_perimeter_channel = true);
+  PlanarRect getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing = 0, bool allow_perimeter_channel = true);
   int32_t getMacroTopLayerOrder(Instance& instance);
 
   void buildStripe(PGModel& pg_model);
