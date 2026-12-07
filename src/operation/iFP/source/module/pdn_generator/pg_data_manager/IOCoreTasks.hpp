@@ -110,41 +110,25 @@ inline int32_t coreFacingCoordinate(const InstancePinShape& shape, DieSide side)
   return 0;
 }
 
-inline bool pinReachesCoreEdge(const Database& database, const Instance& instance,
-                               const std::vector<InstancePinShape>& placed_pins,
-                               const std::string& layer_name, DieSide side)
+inline std::vector<PlanarRect> subtractRectFromList(const std::vector<PlanarRect>& pieces, const PlanarRect& cutout)
 {
-  const auto& box = instance.get_bounding_rect();
-  const int32_t tolerance = std::max(1, static_cast<int32_t>(3 * database.get_micron_dbu()));
-  for (const auto& shape : placed_pins) {
-    if (shape.get_layer_name() != layer_name) {
+  std::vector<PlanarRect> result;
+  result.reserve(pieces.size());
+  for (const PlanarRect& r : pieces) {
+    const int32_t lx = std::max(r.get_ll_x(), cutout.get_ll_x());
+    const int32_t ly = std::max(r.get_ll_y(), cutout.get_ll_y());
+    const int32_t ux = std::min(r.get_ur_x(), cutout.get_ur_x());
+    const int32_t uy = std::min(r.get_ur_y(), cutout.get_ur_y());
+    if (lx >= ux || ly >= uy) {
+      result.push_back(r);
       continue;
     }
-    int32_t core_edge = 0;
-    int32_t pin_edge = 0;
-    switch (side) {
-      case DieSide::kLeft:
-        core_edge = box.get_ur_x();
-        pin_edge = shape.get_ur_x();
-        break;
-      case DieSide::kRight:
-        core_edge = box.get_ll_x();
-        pin_edge = shape.get_ll_x();
-        break;
-      case DieSide::kBottom:
-        core_edge = box.get_ur_y();
-        pin_edge = shape.get_ur_y();
-        break;
-      case DieSide::kTop:
-        core_edge = box.get_ll_y();
-        pin_edge = shape.get_ll_y();
-        break;
-    }
-    if (std::abs(core_edge - pin_edge) <= tolerance) {
-      return true;
-    }
+    if (r.get_ll_x() < lx) result.emplace_back(r.get_ll_x(), r.get_ll_y(), lx, r.get_ur_y());
+    if (ux < r.get_ur_x()) result.emplace_back(ux, r.get_ll_y(), r.get_ur_x(), r.get_ur_y());
+    if (r.get_ll_y() < ly) result.emplace_back(lx, r.get_ll_y(), ux, ly);
+    if (uy < r.get_ur_y()) result.emplace_back(lx, uy, ux, r.get_ur_y());
   }
-  return false;
+  return result;
 }
 
 inline void collectIOCorePortTasks(
@@ -153,7 +137,7 @@ inline void collectIOCorePortTasks(
     const std::map<std::pair<std::string, std::string>, int32_t>& bindings,
     std::map<int32_t, IOStripeMap>& stripe_targets,
     PGGeometryIndex& geometry,
-    PGGeometryIndex& io_paths,
+    PGGeometryIndex& /*io_paths*/,
     std::vector<IOPortTask>& tasks,
     std::vector<IOCoreFailure>& failures)
 {
@@ -163,6 +147,19 @@ inline void collectIOCorePortTasks(
   };
   auto has_routing_layer = [&](const std::string& layer_name) {
     return database.get_routing_layer_name_to_idx_map().contains(layer_name);
+  };
+  const int32_t configured_bridge_spacing = config.pg_io_core_connect.bridge_min_spacing_micron > 0.0
+                                                ? static_cast<int32_t>(std::ceil(
+                                                      config.pg_io_core_connect.bridge_min_spacing_micron
+                                                      * static_cast<double>(database.get_micron_dbu())))
+                                                : 0;
+  auto layer_lateral_clear = [&](const std::string& layer_name) {
+    auto it = database.get_routing_layer_name_to_idx_map().find(layer_name);
+    if (it == database.get_routing_layer_name_to_idx_map().end()) {
+      return configured_bridge_spacing;
+    }
+    const RoutingLayer& layer = database.get_routing_layer_list()[it->second];
+    return std::max({0, layer.get_spacing(), layer.get_io_spacing(), configured_bridge_spacing});
   };
 
   std::map<std::string, std::vector<InstancePinShape>> placed_shapes;
@@ -181,22 +178,56 @@ inline void collectIOCorePortTasks(
     }
     auto& shapes = placed_shapes[instance.get_name()];
     shapes = FPI.getPlacedShapes(instance, master.get_pg_pin_shapes());
+    std::map<std::string, std::vector<const InstancePinShape*>> pins_by_layer;
     for (const auto& shape : shapes) {
       const auto binding = bindings.find({instance.get_name(), shape.get_pin_name()});
       geometry.add(shape.get_layer_name(), shape, binding == bindings.end() ? -1 : binding->second);
+      pins_by_layer[shape.get_layer_name()].push_back(&shape);
     }
     const DieSide side = getInstanceDieSide(database, instance);
+    const PlanarRect& cell_box = instance.get_bounding_rect();
     for (const auto& shape : FPI.getPlacedShapes(instance, master.get_obstruction_shapes())) {
-      if (io_master && shape.get_layer_name() == "T4M2") {
-        io_paths.add(shape.get_layer_name(), shape, -1);
-      }
       if (io_master && !shape.get_pin_name().empty()) {
         continue;
       }
-      if (io_master && pinReachesCoreEdge(database, instance, shapes, shape.get_layer_name(), side)) {
+      if (!io_master) {
+        geometry.add(shape.get_layer_name(), shape, -1);
         continue;
       }
-      geometry.add(shape.get_layer_name(), shape, -1);
+      std::vector<PlanarRect> obs_pieces{PlanarRect(shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y())};
+      auto pin_it = pins_by_layer.find(shape.get_layer_name());
+      if (pin_it != pins_by_layer.end()) {
+        const int32_t lateral = layer_lateral_clear(shape.get_layer_name());
+        for (const InstancePinShape* pin : pin_it->second) {
+          const bool overlaps_pin = shape.get_ll_x() < pin->get_ur_x() && pin->get_ll_x() < shape.get_ur_x()
+                                    && shape.get_ll_y() < pin->get_ur_y() && pin->get_ll_y() < shape.get_ur_y();
+          const int32_t pad_lateral = overlaps_pin ? lateral : 0;
+          // Carve the pin itself and any cell-internal OBS strictly shielded
+          // behind it, while preserving all OBS in front of recessed pins and
+          // unpinned lateral flanks on every PDK routing layer.
+          PlanarRect cutout = *pin;
+          if (side == DieSide::kLeft) {
+            cutout.set_rect(std::min(cell_box.get_ll_x(), shape.get_ll_x()), pin->get_ll_y() - pad_lateral,
+                            pin->get_ur_x(), pin->get_ur_y() + pad_lateral);
+          } else if (side == DieSide::kRight) {
+            cutout.set_rect(pin->get_ll_x(), pin->get_ll_y() - pad_lateral,
+                            std::max(cell_box.get_ur_x(), shape.get_ur_x()), pin->get_ur_y() + pad_lateral);
+          } else if (side == DieSide::kBottom) {
+            cutout.set_rect(pin->get_ll_x() - pad_lateral, std::min(cell_box.get_ll_y(), shape.get_ll_y()),
+                            pin->get_ur_x() + pad_lateral, pin->get_ur_y());
+          } else {
+            cutout.set_rect(pin->get_ll_x() - pad_lateral, pin->get_ll_y(),
+                            pin->get_ur_x() + pad_lateral, std::max(cell_box.get_ur_y(), shape.get_ur_y()));
+          }
+          obs_pieces = subtractRectFromList(obs_pieces, cutout);
+          if (obs_pieces.empty()) {
+            break;
+          }
+        }
+      }
+      for (const PlanarRect& piece : obs_pieces) {
+        geometry.add(shape.get_layer_name(), piece, -1);
+      }
     }
   }
 
@@ -337,9 +368,25 @@ inline void collectIOCorePortTasks(
             merged.push_back(*shape);
           }
         }
+        auto min_span = [](const InstancePinShape& shape) { return std::min(shape.get_width(), shape.get_height()); };
         std::stable_sort(rails[layer].begin(), rails[layer].end(), [&](const InstancePinShape& a, const InstancePinShape& b) {
-          return (tangent_high(a) - tangent_low(a)) > (tangent_high(b) - tangent_low(b));
+          const int32_t span_a = tangent_high(a) - tangent_low(a);
+          const int32_t span_b = tangent_high(b) - tangent_low(b);
+          return span_a != span_b ? span_a > span_b : min_span(a) > min_span(b);
         });
+        std::vector<InstancePinShape> deduped;
+        deduped.reserve(rails[layer].size());
+        for (const auto& candidate_rail : rails[layer]) {
+          const bool subsumed = std::any_of(deduped.begin(), deduped.end(), [&](const InstancePinShape& kept) {
+            return coreFacingCoordinate(kept, side) == coreFacingCoordinate(candidate_rail, side)
+                   && tangent_low(kept) <= tangent_low(candidate_rail) && tangent_high(candidate_rail) <= tangent_high(kept)
+                   && min_span(kept) >= min_span(candidate_rail);
+          });
+          if (!subsumed) {
+            deduped.push_back(candidate_rail);
+          }
+        }
+        rails[layer] = std::move(deduped);
       }
 
       std::set<std::string> required_layers;

@@ -314,6 +314,110 @@ bool testIOCoreCrossLayerBridge(const std::string& directory)
              && passed;
   }
 
+  // Case 3: Blanket IO OBS carving + subsumed finger rail deduplication +
+  // PDK-agnostic front-of-pin OBS blocking on non-T4M2 layers.
+  {
+    initFixture(directory);
+    auto& database = FPDM.getDatabase();
+    database.set_micron_dbu(1000);
+    database.set_manufacture_grid(5);
+    database.get_die().set_rect(0, 0, 100000, 100000);
+    database.get_core().set_rect(20000, 20000, 80000, 80000);
+    auto& options = FPDM.getConfig().pg_io_core_connect;
+    options.enabled = true;
+    options.nets = {"VDD_A", "VSS_B"};
+    options.fail_on_unresolved = true;
+
+    CellMaster blanket_pad;
+    blanket_pad.set_name("blanket_obs_pad");
+    blanket_pad.set_width(10000);
+    blanket_pad.set_height(10000);
+    blanket_pad.set_pad(true);
+    blanket_pad.get_pg_pin_types()["PWR"] = PGNetType::kPower;
+    InstancePinShape wide_bar;
+    wide_bar.set_pin_name("PWR");
+    wide_bar.set_layer_name("M99");
+    wide_bar.set_core_port(true);
+    wide_bar.set_rect(8500, 3000, 10000, 7000);
+    blanket_pad.get_pg_pin_shapes().push_back(wide_bar);
+    InstancePinShape subsumed_finger;
+    subsumed_finger.set_pin_name("PWR");
+    subsumed_finger.set_layer_name("M99");
+    subsumed_finger.set_core_port(true);
+    subsumed_finger.set_rect(1000, 3500, 10000, 4500);
+    blanket_pad.get_pg_pin_shapes().push_back(subsumed_finger);
+    InstancePinShape blanket_obs;
+    blanket_obs.set_layer_name("M99");
+    blanket_obs.set_rect(0, 0, 10000, 10000);
+    blanket_pad.get_obstruction_shapes().push_back(blanket_obs);
+    database.get_cell_master_map()[blanket_pad.get_name()] = blanket_pad;
+
+    CellMaster recessed_pad;
+    recessed_pad.set_name("recessed_obs_pad");
+    recessed_pad.set_width(10000);
+    recessed_pad.set_height(10000);
+    recessed_pad.set_pad(true);
+    recessed_pad.get_pg_pin_types()["GND"] = PGNetType::kGround;
+    InstancePinShape recessed_bar;
+    recessed_bar.set_pin_name("GND");
+    recessed_bar.set_layer_name("M99");
+    recessed_bar.set_core_port(true);
+    recessed_bar.set_rect(6500, 3000, 8000, 7000);
+    recessed_pad.get_pg_pin_shapes().push_back(recessed_bar);
+    InstancePinShape front_obs;
+    front_obs.set_layer_name("M99");
+    front_obs.set_rect(8500, 4600, 10000, 7000);
+    recessed_pad.get_obstruction_shapes().push_back(front_obs);
+    database.get_cell_master_map()[recessed_pad.get_name()] = recessed_pad;
+
+    for (const auto& [name, master, net, pin, y] :
+         {std::tuple{"pad_blanket", "blanket_obs_pad", "VDD_A", "PWR", 30000},
+          std::tuple{"pad_recessed", "recessed_obs_pad", "VSS_B", "GND", 50000}}) {
+      Instance inst;
+      inst.set_name(name);
+      inst.set_master_name(master);
+      inst.set_coord(0, y);
+      inst.set_width(10000);
+      inst.set_height(10000);
+      inst.set_bounding_rect(0, y, 10000, y + 10000);
+      inst.set_orient(PlacementOrientation::kN);
+      inst.set_placed(true);
+      inst.set_io_cell_net_name(net);
+      inst.set_io_cell_pin_name(pin);
+      database.get_instance_name_to_idx_map()[name] = static_cast<int32_t>(database.get_instance_list().size());
+      database.get_instance_list().push_back(inst);
+    }
+
+    addConnect("M99", "M10");
+    addConnect("M10", "M2");
+    addLine("VDD_A", "M10", PGSegmentType::kStripe, 30000, 20000, 30000, 80000, 1000);
+    addLine("VSS_B", "M10", PGSegmentType::kStripe, 25000, 20000, 25000, 80000, 1000);
+    addLine("VDD_A", "M2", PGSegmentType::kStripe, 20000, 60000, 80000, 60000, 1000);
+    addLine("VSS_B", "M2", PGSegmentType::kStripe, 20000, 30000, 80000, 30000, 1000);
+
+    FPI.resetPGViaAdjustment();
+    FPPG.generate();
+
+    std::ifstream report(directory + "/io_core_connect.rpt");
+    const std::string text{std::istreambuf_iterator<char>(report), std::istreambuf_iterator<char>()};
+    passed = check(text.find("pad_blanket/PWR PORT 0 policy=straight outside_core_range=0 layer=M99 rails=1 ") != std::string::npos,
+                   "Subsumed IO pin finger must deduplicate into the wide core-facing bar")
+             && passed;
+    bool has_recessed_wire = false;
+    bool front_obs_respected = true;
+    for (const auto& segment : database.get_pg_segment_list()) {
+      if (segment.get_net_name() == "VSS_B" && segment.get_type() == PGSegmentType::kIoWire) {
+        has_recessed_wire = true;
+        if (segment.get_start_y() + segment.get_width() / 2 > 54600) {
+          front_obs_respected = false;
+        }
+      }
+    }
+    passed = check(has_recessed_wire && front_obs_respected,
+                   "Front-of-pin IO OBS within 3um of core edge must block M99 bridges on any PDK layer")
+             && passed;
+  }
+
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);
