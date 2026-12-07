@@ -290,6 +290,129 @@ int main()
       ilvs::DataManager::destroyInst();
     }
 
+    // Case 4: tightened CLASS PAD borrowing:
+    // - core-facing PAD pin (lower routing layer or PORT CLASS CORE) must NOT lend shapes;
+    // - wired PAD+CORE net with an unplaced top-level IO pin must still report open;
+    // - multiple portless IO pins on 1 PAD net must NOT share 1 pad to hide an open;
+    // - crystal PAD with 2 top-metal external bondpads (XIN/XOUT) and 1-to-1 nets remains clean.
+    {
+      idb::IdbLayout strict_pad_layout;
+      strict_pad_layout.initDie(0, 0, 2000, 2000);
+      auto* m2 = dynamic_cast<idb::IdbLayerRouting*>(strict_pad_layout.get_layers()->set_layer("MET2", "ROUTING"));
+      auto* tm = dynamic_cast<idb::IdbLayerRouting*>(strict_pad_layout.get_layers()->set_layer("T4M2", "ROUTING"));
+      assert(m2 != nullptr && tm != nullptr);
+      m2->set_order(1);
+      m2->set_width(100);
+      tm->set_order(6);
+      tm->set_width(1000);
+
+      auto* pbmux_master = strict_pad_layout.get_cell_master_list()->set_cell_master("PBMUX");
+      pbmux_master->set_type(idb::CellMasterType::kPad);
+      auto* xtal_master = strict_pad_layout.get_cell_master_list()->set_cell_master("PWE_XTAL");
+      xtal_master->set_type(idb::CellMasterType::kPad);
+      auto* buf_master = strict_pad_layout.get_cell_master_list()->set_cell_master("BUF_CORE");
+      buf_master->set_type(idb::CellMasterType::kCore);
+
+      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer,
+                                idb::IdbConnectDirection dir, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        auto* pin = inst->addPin(pin_name);
+        pin->set_term()->set_name(pin_name);
+        pin->get_term()->set_direction(dir);
+        auto* shape = new idb::IdbLayerShape();
+        shape->set_layer(layer);
+        shape->add_rect(x0, y0, x1, y1);
+        pin->get_port_box_list().push_back(shape);
+        return pin;
+      };
+
+      idb::IdbDesign strict_design(&strict_pad_layout);
+      strict_design.set_design_name("strict_pad_borrowing");
+
+      // Net A: portless IO connected ONLY to core-side u_pad0/OE (MET2 < T4M2 of u_pad0/PAD) -> open!
+      auto* u_pad0 = strict_design.get_instance_list()->add_instance("u_pad0");
+      u_pad0->set_cell_master(pbmux_master);
+      u_pad0->set_status_fixed();
+      add_layered_pin(u_pad0, "PAD", tm, idb::IdbConnectDirection::kInput, 100, 100, 200, 200);
+      auto* pad0_oe = add_layered_pin(u_pad0, "OE", m2, idb::IdbConnectDirection::kInput, 110, 110, 130, 130);
+      auto* io_bad_oe = strict_design.createOrFindIoPin("BAD_OE");
+      io_bad_oe->set_term()->set_name("BAD_OE");
+      io_bad_oe->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+      auto* net_bad_oe = strict_design.createOrFindNet("BAD_OE");
+      assert(strict_design.connectPinToNet(io_bad_oe, net_bad_oe));
+      assert(strict_design.connectPinToNet(pad0_oe, net_bad_oe));
+
+      // Net B: portless IO on a wired internal net (u_pad0/C wired to u_buf/A on MET2) -> open!
+      auto* pad0_c = add_layered_pin(u_pad0, "C", m2, idb::IdbConnectDirection::kOutput, 300, 300, 320, 320);
+      auto* u_buf = strict_design.get_instance_list()->add_instance("u_buf");
+      u_buf->set_cell_master(buf_master);
+      u_buf->set_status_placed();
+      auto* buf_a = add_layered_pin(u_buf, "A", m2, idb::IdbConnectDirection::kInput, 500, 300, 520, 320);
+      auto* io_unplaced_dbg = strict_design.createOrFindIoPin("UNPLACED_DBG");
+      io_unplaced_dbg->set_term()->set_name("UNPLACED_DBG");
+      io_unplaced_dbg->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+      auto* net_wired_core = strict_design.createOrFindNet("WIRED_CORE");
+      assert(strict_design.connectPinToNet(io_unplaced_dbg, net_wired_core));
+      assert(strict_design.connectPinToNet(pad0_c, net_wired_core));
+      assert(strict_design.connectPinToNet(buf_a, net_wired_core));
+      auto* core_wire = net_wired_core->get_wire_list()->add_wire()->add_segment();
+      core_wire->set_layer(m2);
+      core_wire->add_point(310, 310);
+      core_wire->add_point(510, 310);
+
+      // Net C: 2 portless IO pins on 1 PAD external pin -> open!
+      auto* u_pad1 = strict_design.get_instance_list()->add_instance("u_pad1");
+      u_pad1->set_cell_master(pbmux_master);
+      u_pad1->set_status_fixed();
+      auto* pad1_pad = add_layered_pin(u_pad1, "PAD", tm, idb::IdbConnectDirection::kInput, 600, 100, 700, 200);
+      auto* io_dup1 = strict_design.createOrFindIoPin("DUP1");
+      io_dup1->set_term()->set_name("DUP1");
+      io_dup1->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+      auto* io_dup2 = strict_design.createOrFindIoPin("DUP2");
+      io_dup2->set_term()->set_name("DUP2");
+      io_dup2->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+      auto* net_dup = strict_design.createOrFindNet("DUP_IO");
+      assert(strict_design.connectPinToNet(io_dup1, net_dup));
+      assert(strict_design.connectPinToNet(io_dup2, net_dup));
+      assert(strict_design.connectPinToNet(pad1_pad, net_dup));
+
+      // Nets D & E: crystal oscillator CLASS PAD with XIN & XOUT on T4M2 and XC on MET2 -> both clean!
+      auto* u_xtal = strict_design.get_instance_list()->add_instance("u_xtal");
+      u_xtal->set_cell_master(xtal_master);
+      u_xtal->set_status_fixed();
+      auto* xtal_xin = add_layered_pin(u_xtal, "XIN", tm, idb::IdbConnectDirection::kInput, 800, 100, 900, 200);
+      auto* xtal_xout = add_layered_pin(u_xtal, "XOUT", tm, idb::IdbConnectDirection::kInput, 1000, 100, 1100, 200);
+      add_layered_pin(u_xtal, "XC", m2, idb::IdbConnectDirection::kOutput, 810, 300, 830, 320);
+      auto* io_xin = strict_design.createOrFindIoPin("XTAL_IN");
+      io_xin->set_term()->set_name("XTAL_IN");
+      io_xin->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+      auto* io_xout = strict_design.createOrFindIoPin("XTAL_OUT");
+      io_xout->set_term()->set_name("XTAL_OUT");
+      io_xout->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+      auto* net_xin = strict_design.createOrFindNet("XTAL_IN");
+      auto* net_xout = strict_design.createOrFindNet("XTAL_OUT");
+      assert(strict_design.connectPinToNet(io_xin, net_xin));
+      assert(strict_design.connectPinToNet(xtal_xin, net_xin));
+      assert(strict_design.connectPinToNet(io_xout, net_xout));
+      assert(strict_design.connectPinToNet(xtal_xout, net_xout));
+
+      ilvs::DataManager::initInst();
+      ilvs::RoutingChecker::initInst();
+      LVSDM.getDatabase().reset();
+      LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(&strict_design);
+      LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(&strict_design);
+      const auto& pg = LVSDM.getDatabase().get_def_data().get_physical_graph();
+      assert(pg.getNetRoutingGraph("BAD_OE")->get_terminal_shape_idx_map().count("PIN/BAD_OE") == 0);
+      assert(pg.getNetRoutingGraph("WIRED_CORE")->get_terminal_shape_idx_map().count("PIN/UNPLACED_DBG") == 0);
+      assert(pg.getNetRoutingGraph("DUP_IO")->get_terminal_shape_idx_map().count("PIN/DUP1") == 0);
+      assert(pg.getNetRoutingGraph("DUP_IO")->get_terminal_shape_idx_map().count("PIN/DUP2") == 0);
+      assert(pg.getNetRoutingGraph("XTAL_IN")->get_terminal_shape_idx_map().count("PIN/XTAL_IN") == 1);
+      assert(pg.getNetRoutingGraph("XTAL_OUT")->get_terminal_shape_idx_map().count("PIN/XTAL_OUT") == 1);
+      LVSRC.check();
+      assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 3);
+      ilvs::RoutingChecker::destroyInst();
+      ilvs::DataManager::destroyInst();
+    }
+
     // Abstract LEF export omits empty PORT blocks on unplaced signal IO pins.
     {
       idb::IdbLefService lef_service;

@@ -93,6 +93,7 @@ class LVSInterface
   void wrapPowerGroundPin(idb::IdbPin* idb_pin, DesignData& design_data, ConnectType connect_type, std::unordered_set<idb::IdbPin*>& idb_pin_set);
   void wrapDefRoutingData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data);
+  bool isExternalPadSignalPin(idb::IdbPin* idb_pin);
   void wrapNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapRoutingDataPin(const std::string& net_name, int32_t net_id, const std::string& terminal_name, idb::IdbPin* idb_pin,

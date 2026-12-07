@@ -613,32 +613,122 @@ void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data
       if (is_pg_net) {
         continue;
       }
-      auto& terminal_shape_idx_map = routing_graph->get_terminal_shape_idx_map();
-      std::vector<int32_t> pad_shape_idx_list;
+      // Only a dedicated 1-to-1 chip-boundary pad net (exactly 1 portless top-level IO pin and
+      // 1 placed CLASS PAD external bondpad pin, with no core/other terminals) may share the
+      // pad's physical access shapes.
+      std::string portless_io_terminal_name;
+      idb::IdbPin* single_io_pin = nullptr;
+      std::string single_inst_terminal_name;
+      idb::IdbPin* single_inst_pin = nullptr;
+      size_t io_pin_count = 0;
+      size_t inst_pin_count = 0;
       for (const auto& [terminal_name, pin] : pin_list) {
-        if (pin == nullptr || pin->is_io_pin()) {
+        if (pin == nullptr || terminal_name.empty()) {
           continue;
         }
-        idb::IdbInstance* inst = pin->get_instance();
-        idb::IdbCellMaster* master = inst == nullptr ? nullptr : inst->get_cell_master();
-        if (inst == nullptr || !inst->has_placed() || master == nullptr || !master->is_pad()) {
-          continue;
-        }
-        auto shape_iter = terminal_shape_idx_map.find(terminal_name);
-        if (shape_iter != terminal_shape_idx_map.end() && !shape_iter->second.empty()) {
-          pad_shape_idx_list = shape_iter->second;
-          break;
+        if (pin->is_io_pin()) {
+          ++io_pin_count;
+          single_io_pin = pin;
+          portless_io_terminal_name = terminal_name;
+        } else {
+          ++inst_pin_count;
+          single_inst_pin = pin;
+          single_inst_terminal_name = terminal_name;
         }
       }
-      if (!pad_shape_idx_list.empty()) {
-        for (const auto& [terminal_name, pin] : pin_list) {
-          if (pin != nullptr && pin->is_io_pin() && pin->get_port_box_list().empty() && !terminal_name.empty()) {
-            terminal_shape_idx_map.try_emplace(terminal_name, pad_shape_idx_list);
-          }
+      if (io_pin_count == 1 && inst_pin_count == 1 && single_io_pin != nullptr && single_io_pin->get_port_box_list().empty()
+          && single_io_pin->get_via_list().empty() && isExternalPadSignalPin(single_inst_pin)) {
+        auto& terminal_shape_idx_map = routing_graph->get_terminal_shape_idx_map();
+        auto shape_iter = terminal_shape_idx_map.find(single_inst_terminal_name);
+        if (shape_iter != terminal_shape_idx_map.end() && !shape_iter->second.empty()) {
+          terminal_shape_idx_map.try_emplace(portless_io_terminal_name, shape_iter->second);
         }
       }
     }
   }
+}
+
+bool LVSInterface::isExternalPadSignalPin(idb::IdbPin* pin)
+{
+  if (pin == nullptr || pin->is_io_pin()) {
+    return false;
+  }
+  idb::IdbInstance* inst = pin->get_instance();
+  idb::IdbCellMaster* master = inst == nullptr ? nullptr : inst->get_cell_master();
+  if (inst == nullptr || !inst->has_placed() || master == nullptr || !master->is_pad()) {
+    return false;
+  }
+  idb::IdbTerm* term = pin->get_term();
+  if (term != nullptr && term->is_pdn()) {
+    return false;
+  }
+
+  bool has_bump_port = false;
+  bool has_core_port = false;
+  bool has_unclassified_port = false;
+  if (term != nullptr) {
+    for (idb::IdbPort* port : term->get_port_list()) {
+      if (port == nullptr) {
+        continue;
+      }
+      if (port->get_port_class() == idb::IdbPortClass::kBump) {
+        has_bump_port = true;
+      } else if (port->get_port_class() == idb::IdbPortClass::kCore) {
+        has_core_port = true;
+      } else {
+        has_unclassified_port = true;
+      }
+    }
+  }
+  if (has_bump_port) {
+    return true;
+  }
+  if (has_core_port && !has_unclassified_port) {
+    return false;
+  }
+
+  int32_t pin_max_order = -1;
+  for (idb::IdbLayerShape* layer_shape : pin->get_port_box_list()) {
+    if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing()
+        && !layer_shape->get_rect_list().empty()) {
+      pin_max_order = std::max<int32_t>(pin_max_order, layer_shape->get_layer()->get_order());
+    }
+  }
+  if (pin_max_order < 0) {
+    return false;
+  }
+
+  int32_t cell_max_signal_order = pin_max_order;
+  for (idb::IdbTerm* candidate_term : master->get_term_list()) {
+    if (candidate_term == nullptr || candidate_term->is_pdn()) {
+      continue;
+    }
+    for (idb::IdbPort* port : candidate_term->get_port_list()) {
+      if (port == nullptr) {
+        continue;
+      }
+      for (idb::IdbLayerShape* layer_shape : port->get_layer_shape()) {
+        if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing()
+            && !layer_shape->get_rect_list().empty()) {
+          cell_max_signal_order = std::max<int32_t>(cell_max_signal_order, layer_shape->get_layer()->get_order());
+        }
+      }
+    }
+  }
+  if (idb::IdbPins* inst_pins = inst->get_pin_list(); inst_pins != nullptr) {
+    for (idb::IdbPin* candidate_pin : inst_pins->get_pin_list()) {
+      if (candidate_pin == nullptr || (candidate_pin->get_term() != nullptr && candidate_pin->get_term()->is_pdn())) {
+        continue;
+      }
+      for (idb::IdbLayerShape* layer_shape : candidate_pin->get_port_box_list()) {
+        if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing()
+            && !layer_shape->get_rect_list().empty()) {
+          cell_max_signal_order = std::max<int32_t>(cell_max_signal_order, layer_shape->get_layer()->get_order());
+        }
+      }
+    }
+  }
+  return pin_max_order >= cell_max_signal_order;
 }
 
 void LVSInterface::wrapNetWireData(idb::IdbDesign* design, DefData& def_data)
