@@ -82,12 +82,6 @@ ClockNodeKind node_kind_for(const std::string& kind, const std::string& role)
   if (kind == "sink") {
     return ClockNodeKind::kSink;
   }
-  if (kind == "buffer_input") {
-    return ClockNodeKind::kBufferInput;
-  }
-  if (kind == "buffer_output") {
-    return ClockNodeKind::kBufferOutput;
-  }
   if (kind == "inverter_input") {
     return ClockNodeKind::kInverterInput;
   }
@@ -111,6 +105,18 @@ ClockNodeKind node_kind_for(const std::string& kind, const std::string& role)
   }
   if (role == "inverter") {
     return kind == "buffer_output" ? ClockNodeKind::kInverterOutput : ClockNodeKind::kInverterInput;
+  }
+  if (role == "io_pad" || role == "clock_mux" || role == "other") {
+    return ClockNodeKind::kOtherBoundary;
+  }
+  if (role == "macro") {
+    return ClockNodeKind::kMacroBoundary;
+  }
+  if (kind == "buffer_input") {
+    return ClockNodeKind::kBufferInput;
+  }
+  if (kind == "buffer_output") {
+    return ClockNodeKind::kBufferOutput;
   }
   return kind == "buffer_output" ? ClockNodeKind::kBufferOutput : ClockNodeKind::kBufferInput;
 }
@@ -445,6 +451,7 @@ std::optional<ClockTreeSnapshot> clockTreeSnapshotFromPython(const pybind11::obj
                 timing.arrival_ns = *arrival;
                 timing.flags |= ecc::geometry::kClockTimingArrivalValid;
                 nodes_with_timing.insert(node->second);
+                snapshot.nodes.at(node->second).flags |= ecc::geometry::kClockNodeTimingValid;
               }
             }
             if (state.contains("slew_ns") && !state["slew_ns"].is_none()) {
