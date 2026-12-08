@@ -195,6 +195,48 @@ void arcConditionsAndSequentialSensitivity()
   require(other_graph.arcs()[0].get_is_case_analysis_disable(), "static logic failed to disable arc");
   require(!db.graph().simValues().value("u:Y") && !db.graph().arcs()[0].get_is_case_analysis_disable(), "independent simulation changed first graph");
 }
+
+void longChainAndDelayedThreeState()
+{
+  Database db;
+  auto& network = db.network();
+  pin(network, "source", PinDirection::kInput, true);
+  pin(network, "external", PinDirection::kInput, true);
+  pin(network, "load", PinDirection::kOutput, true);
+  auto& buffer = db.liberty().get_cell_map()["cell"].get_port_map()["Y"];
+  buffer.set_is_output(true);
+  buffer.set_function_expression(expression({"A"}));
+  std::string previous = "source";
+  // Reverse lexical order requires another sweep for each stage. A separate
+  // direct driver becomes known before the delayed three-state control.
+  for (int stage = 96; stage > 0; --stage) {
+    const auto name = "u" + std::to_string(1000 + stage);
+    pin(network, name + ":A", PinDirection::kInput);
+    pin(network, name + ":Y", PinDirection::kOutput);
+    net(network, name, {previous}, {name + ":A"});
+    previous = name + ":Y";
+  }
+  pin(network, "pad:D", PinDirection::kInput);
+  pin(network, "pad:EN", PinDirection::kInput);
+  pin(network, "pad:PAD", PinDirection::kInout);
+  network.instances().at("pad").set_cell_name("pad_cell");
+  auto& pad = db.liberty().get_cell_map()["pad_cell"].get_port_map()["PAD"];
+  pad.set_is_output(true);
+  pad.set_function_expression(expression({"D"}));
+  pad.set_three_state_expression(expression({"EN"}));
+  net(network, "control", {previous}, {"pad:EN"});
+  net(network, "bus", {"external", "pad:PAD"}, {"pad:PAD", "load"});
+  db.sdc().get_case_analysis_map() = {{"source", TimingCaseValue::kOne}, {"external", TimingCaseValue::kOne}, {"pad:D", TimingCaseValue::kZero}};
+  propagate(db);
+  require(db.graph().simValues().value(previous) == TimingCaseValue::kOne, "long constant chain did not converge");
+  require(db.graph().simValues().isDriverDisabled("pad:PAD"), "delayed control did not disable driver");
+  require(db.graph().simValues().value("load") == TimingCaseValue::kOne, "disabled driver did not reschedule multidriver net");
+  db.sdc().get_case_analysis_map()["source"] = TimingCaseValue::kZero;
+  propagate(db);
+  require(db.graph().simValues().value(previous) == TimingCaseValue::kZero, "long chain retained previous simulation");
+  require(!db.graph().simValues().isDriverDisabled("pad:PAD"), "delayed control did not enable driver");
+  require(!db.graph().simValues().value("load"), "conflicting delayed driver produced a constant");
+}
 }  // namespace
 
 int main()
@@ -202,4 +244,5 @@ int main()
   caseValuesAndRecomputation();
   inoutAndMultipleDrivers();
   arcConditionsAndSequentialSensitivity();
+  longChainAndDelayedThreeState();
 }

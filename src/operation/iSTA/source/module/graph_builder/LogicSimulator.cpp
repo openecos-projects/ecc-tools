@@ -5,7 +5,12 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
+#include "Logger.hpp"
 #include "graph/Graph.hpp"
 #include "liberty/LibertyLibrary.hpp"
 #include "network/Network.hpp"
@@ -93,33 +98,87 @@ bool LogicSimulator::expressionInputsAreStatic(const Instance& instance, const L
 
 void LogicSimulator::propagateCaseValues()
 {
-  bool changed = true;
-  for (std::size_t iteration = 0; changed && iteration <= _network.pins().size(); ++iteration) {
-    changed = false;
-    for (const auto& [net_name, net] : _network.nets()) {
-      for (const std::string& load : net.get_load_pin_list()) {
-        const auto value = driverValue(net, load);
-        if (value)
-          changed = updateValue(load, *value) || changed;
+  std::unordered_map<std::string_view, std::vector<std::pair<std::string_view, const Net*>>> driven_nets;
+  for (const auto& [name, net] : _network.nets()) {
+    for (const auto& driver : net.get_driver_pin_list())
+      driven_nets[driver].emplace_back(name, &net);
+  }
+  // Ordered frontiers retain the original net-then-instance sweep semantics.
+  // Connectivity and Liberty remain immutable throughout this simulation.
+  std::map<std::string_view, const Net*> nets, next_nets;
+  std::map<std::string_view, const Instance*> instances, next_instances;
+  bool first = true;
+  bool net_phase = true;
+  std::string_view current_net;
+  auto schedule_nets = [&](const std::string& pin) {
+    const auto found = driven_nets.find(pin);
+    if (found == driven_nets.end())
+      return;
+    for (const auto& [name, net] : found->second) {
+      if (net_phase && name > current_net) {
+        if (!first)
+          nets.emplace(name, net);
+      } else {
+        next_nets.emplace(name, net);
       }
     }
-
-    for (const auto& [instance_name, instance] : _network.instances()) {
+  };
+  auto changed_value = [&](const std::string& name, bool driver_role) {
+    const auto& pin = _network.pins().at(name);
+    const bool inout = pin.get_direction() == PinDirection::kInout;
+    if (!driver_role || !inout) {
+      const auto instance = _network.instances().find(pin.get_instance_name());
+      if (instance != _network.instances().end()) {
+        if (!net_phase)
+          next_instances.emplace(instance->first, &instance->second);
+        else if (!first)
+          instances.emplace(instance->first, &instance->second);
+      }
+    }
+    if (driver_role || !inout)
+      schedule_nets(name);
+  };
+  std::size_t iteration = 0;
+  for (; iteration <= _network.pins().size() && (first || !nets.empty() || !instances.empty()); ++iteration) {
+    if (iteration % 16 == 0)
+      STALOG.info(Loc::current(), "Constant propagation sweep ", iteration + 1, ": ", first ? _network.nets().size() : nets.size(),
+                  " nets, ", first ? _network.instances().size() : instances.size(), " instances");
+    net_phase = true;
+    auto process_net = [&](std::string_view name, const Net& net) {
+      current_net = name;
+      for (const std::string& load : net.get_load_pin_list()) {
+        const auto value = driverValue(net, load);
+        if (value && updateValue(load, *value))
+          changed_value(load, false);
+      }
+    };
+    if (first) {
+      for (const auto& [name, net] : _network.nets())
+        process_net(name, net);
+    } else {
+      for (const auto& [name, net] : nets)
+        process_net(name, *net);
+    }
+    nets.clear();
+    net_phase = false;
+    auto process_instance = [&](std::string_view instance_name, const Instance& instance) {
       const auto cell = _liberty.get_cell_map().find(instance.get_cell_name());
       if (cell == _liberty.get_cell_map().end())
-        continue;
+        return;
       const auto values = constantInputs(instance);
       for (const auto& [port_name, port] : cell->second.get_port_map()) {
         if (!port.get_is_output())
           continue;
-        const std::string output_pin = instance_name + ":" + port_name;
+        const std::string output_pin = std::string(instance_name) + ":" + port_name;
         if (!_network.pins().contains(output_pin))
           continue;
         const auto& three_state = port.get_three_state_expression();
         const auto disabled = three_state.get_is_empty() ? std::optional<bool>(false) : three_state.evaluate_constant(values);
         if (_values.driverDisabled(output_pin) != disabled) {
+          const bool was_disabled = _values.isDriverDisabled(output_pin);
           _values.setDriverDisabled(output_pin, disabled);
-          changed = true;
+          if (was_disabled != _values.isDriverDisabled(output_pin))
+            schedule_nets(output_pin);
         }
         if (!disabled || *disabled)
           continue;
@@ -128,13 +187,27 @@ void LogicSimulator::propagateCaseValues()
           continue;
         const auto value = function.evaluate_constant(values);
         if (value) {
-          changed = updateDriverValue(output_pin, *value ? TimingCaseValue::kOne : TimingCaseValue::kZero) || changed;
+          if (updateDriverValue(output_pin, *value ? TimingCaseValue::kOne : TimingCaseValue::kZero))
+            changed_value(output_pin, true);
         } else if (expressionInputsAreStatic(instance, function)) {
-          changed = updateDriverValue(output_pin, TimingCaseValue::kStatic) || changed;
+          if (updateDriverValue(output_pin, TimingCaseValue::kStatic))
+            changed_value(output_pin, true);
         }
       }
+    };
+    if (first) {
+      for (const auto& [name, instance] : _network.instances())
+        process_instance(name, instance);
+    } else {
+      for (const auto& [name, instance] : instances)
+        process_instance(name, *instance);
     }
+    instances.clear();
+    nets.swap(next_nets);
+    instances.swap(next_instances);
+    first = false;
   }
+  STALOG.info(Loc::current(), "Constant propagation completed after ", iteration, " sweep(s)");
 }
 
 void LogicSimulator::disableInsensitiveArcs()
