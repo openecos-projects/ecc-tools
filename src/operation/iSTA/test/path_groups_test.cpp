@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "Database.hpp"
@@ -21,8 +24,38 @@ ista::TimingPath path(const std::string& end, double slack, const std::string& c
   result.set_capture_clock_name(clock);
   return result;
 }
-int main()
+void memoryBenchmark()
 {
+  ista::Database database;
+  ista::PathGroupBuilder groups(database);
+  for (int endpoint = 0; endpoint < 12000; ++endpoint) {
+    auto result = path("endpoint_" + std::to_string(endpoint), -0.25, "clock");
+    for (int index = 0; index < 96; ++index) {
+      ista::TimingPathPoint point;
+      const auto name = std::string(96, 'a') + std::to_string(index);
+      point.set_pin_name(name);
+      point.set_source_pin(name + ":A");
+      point.set_sink_pin(name + ":Y");
+      point.set_instance_name(name);
+      point.set_net_name(name + "_net");
+      point.set_arc_name(name + "_arc");
+      point.set_arrival(index * .01);
+      result.get_point_list().push_back(point);
+    }
+    std::vector<ista::TimingPath> paths{result};
+    groups.addPathEnd(paths);
+  }
+  groups.publish();
+  require(database.pathStats().path_count == 12000 && database.pathStats().total_negative_slack == -3000., "benchmark summary changed");
+  std::cout << "paths=" << database.pathStats().path_count << " TNS=" << database.pathStats().total_negative_slack << '\n';
+}
+
+int main(int argc, char** argv)
+{
+  if (argc == 2 && std::string(argv[1]) == "--memory-benchmark") {
+    memoryBenchmark();
+    return 0;
+  }
   ista::Database database;
   ista::PathGroupBuilder groups(database);
   std::vector<ista::TimingPath> empty;
@@ -66,4 +99,27 @@ int main()
   explicit_clock.addPathEnd(constrained);
   explicit_clock.publish();
   require(clock_database.pathGroups().back().name() == "fallback", "explicit capture clock group lost");
+
+  static_assert(std::is_nothrow_move_constructible_v<ista::TimingPath>);
+  static_assert(std::is_nothrow_move_assignable_v<ista::TimingPath>);
+  static_assert(std::is_nothrow_move_constructible_v<ista::TimingPathPoint>);
+  require(second.front().get_end_point() == "a", "lvalue insertion consumed caller path");
+  ista::Database moved_database;
+  std::vector<ista::TimingPath> owned{path("owned", -3., "clk"), path("owned", -1., "clk")};
+  ista::TimingPathPoint point;
+  point.set_pin_name(std::string(256, 'p'));
+  point.set_arrival(7.);
+  owned.front().get_point_list().push_back(point);
+  const auto* storage = owned.front().get_point_list().data();
+  {
+    ista::PathGroupBuilder builder(moved_database);
+    builder.addPathEnd(std::move(owned));
+    builder.publish();
+    auto& published = moved_database.pathGroups().front().endpointPaths().at("owned");
+    require(published.front().get_point_list().data() == storage, "consumption/publication copied path points");
+    require(published.size() == 2 && published[0].get_slack() == -3. && published[1].get_slack() == -1., "moved paths lost ranking");
+  }
+  auto& published = moved_database.pathGroups().front().endpointPaths().at("owned");
+  require(published.front().get_point_list().front().get_arrival() == 7., "published path did not survive builder destruction");
+  require(moved_database.pathStats().path_count == 2 && moved_database.pathStats().total_negative_slack == -4., "moved paths lost summary");
 }

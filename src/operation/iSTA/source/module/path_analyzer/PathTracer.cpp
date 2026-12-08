@@ -38,6 +38,7 @@ TimingPath PathTracer::buildTimingPath(const std::string& end_point, AnalysisTyp
   const double required_time = path_end.required();
   const double slack = path_end.slack();
   TimingPath timing_path;
+  timing_path.get_point_list().reserve(path_pin_name_list.size());
   timing_path.set_start_point(start_point);
   timing_path.set_end_point(end_point);
   timing_path.set_path_delay(end_path_state.get_arrival());

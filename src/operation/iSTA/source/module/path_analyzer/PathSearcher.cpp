@@ -35,6 +35,7 @@ std::vector<TimingPath> PathSearcher::findPathEnds(const std::string& end_point)
   if (!_query.isConstrainedEndPoint(end_point)) {
     return timing_path_list;
   }
+  timing_path_list.reserve(4);
   // Complete DAG propagation already retained every non-dominated launch.
   // Diversion repair must not reinsert candidates removed by proven bounds.
   if (!_database.graph().pathStatesPruned())

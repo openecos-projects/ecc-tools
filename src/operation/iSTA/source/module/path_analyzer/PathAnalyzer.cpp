@@ -17,6 +17,7 @@
 #include "PathAnalyzer.hpp"
 
 #include <string>
+#include <utility>
 
 #include "PathChecker.hpp"
 #include "PathGroupBuilder.hpp"
@@ -30,7 +31,7 @@ void PathAnalyzer::analyze()
   PathGroupBuilder groups(_database);
   for (std::string& end_point : _database.graph().endpoints()) {
     auto paths = search.findPathEnds(end_point);
-    groups.addPathEnd(paths);
+    groups.addPathEnd(std::move(paths));
   }
   groups.publish();
 }

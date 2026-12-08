@@ -35,6 +35,10 @@ class TimingPathPoint
  public:
   TimingPathPoint() = default;
   ~TimingPathPoint() = default;
+  TimingPathPoint(const TimingPathPoint&) = default;
+  TimingPathPoint& operator=(const TimingPathPoint&) = default;
+  TimingPathPoint(TimingPathPoint&&) noexcept = default;
+  TimingPathPoint& operator=(TimingPathPoint&&) noexcept = default;
   // getter
   std::string& get_pin_name() { return _pin_name; }
   std::string& get_instance_name() { return _instance_name; }
@@ -92,6 +96,10 @@ class TimingPath
  public:
   TimingPath() = default;
   ~TimingPath() = default;
+  TimingPath(const TimingPath&) = default;
+  TimingPath& operator=(const TimingPath&) = default;
+  TimingPath(TimingPath&&) noexcept = default;
+  TimingPath& operator=(TimingPath&&) noexcept = default;
   // getter
   double get_clock_uncertainty() const { return _clock_uncertainty; }
   std::optional<double> get_input_delay() const { return _input_delay; }
