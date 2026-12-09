@@ -88,16 +88,27 @@ bool initERTConfigMapByJSON(const std::string& config, std::map<std::string, std
     config_map["-resolve_congestion"] = value;
   }
 
+  if (json.contains("RT") && json["RT"].is_object()) {
+    for (auto& [key, entry] : json["RT"].items()) {
+      if (key == "-stage" || key == "-resolve_congestion") {
+        continue;
+      }
+      if (entry.is_string()) {
+        config_map[key] = entry.get<std::string>();
+      } else if (entry.is_number() || entry.is_boolean()) {
+        config_map[key] = entry.dump();
+      }
+    }
+  }
   return true;
 }
 
 void initERTConfigMapByDict(std::map<std::string, std::string>& config_dict, std::map<std::string, std::any>& config_map)
 {
-  if (config_dict.count("-stage") > 0 && !config_dict["-stage"].empty()) {
-    config_map["-stage"] = config_dict["-stage"];
-  }
-  if (config_dict.count("-resolve_congestion") > 0 && !config_dict["-resolve_congestion"].empty()) {
-    config_map["-resolve_congestion"] = config_dict["-resolve_congestion"];
+  for (const auto& [key, value] : config_dict) {
+    if (!value.empty()) {
+      config_map[key] = value;
+    }
   }
 }
 
