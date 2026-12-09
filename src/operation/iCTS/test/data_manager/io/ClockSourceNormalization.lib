@@ -20,6 +20,29 @@ library(ClockSourceNormalization) {
     index_1("0.01, 1");
     index_2("0, 1");
   }
+  lu_table_template(weak_inv_delay) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1("0.01, 1");
+    index_2("0, 0.05");
+  }
+  cell(WEAK_INV) {
+    pin(A) { direction : input; capacitance : 0.01; max_transition : 1.0; }
+    pin(Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 0.05;
+      timing() {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(weak_inv_delay) { values("0.04, 0.4", "0.04, 0.4"); }
+        cell_fall(weak_inv_delay) { values("0.04, 0.4", "0.04, 0.4"); }
+        rise_transition(weak_inv_delay) { values("0.05, 0.8", "0.05, 0.8"); }
+        fall_transition(weak_inv_delay) { values("0.05, 0.8", "0.05, 0.8"); }
+      }
+    }
+  }
   cell(CLOCK_PAD) {
     pin(PAD) { direction : inout; capacitance : 0.01; }
     pin(MODE) { direction : input; capacitance : 0.01; }

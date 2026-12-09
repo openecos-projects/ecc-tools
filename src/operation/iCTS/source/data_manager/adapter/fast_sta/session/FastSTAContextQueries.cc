@@ -31,9 +31,11 @@
 #include <functional>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -366,6 +368,47 @@ auto QueryClockElectricalScope(const FastStaContext& context) -> std::optional<F
     }
   }
   return scope;
+}
+
+auto CollectClockPathLimits(const FastStaContext& context) -> std::optional<FastStaClockPathLimits>
+{
+  if (!context.timing_valid) {
+    return std::nullopt;
+  }
+  FastStaClockPathLimits result;
+  std::unordered_map<FastStaNodeId, std::size_t> pins;
+  const auto pin = [&](FastStaNodeId id) -> std::size_t {
+    const auto [it, inserted] = pins.try_emplace(id, result.pins.size());
+    if (inserted) {
+      result.pins.push_back(context.nodes[id].name);
+    }
+    return it->second;
+  };
+  // Several data transitions/checks can impose the same signed clock bound.
+  // Preserve the tightest slack after removing the measured clock insertion.
+  using Ends = std::tuple<std::size_t, std::size_t, FastStaTransition, FastStaTransition>;
+  std::map<Ends, double> bounds;
+  for (const auto& relation : context.timing_relations) {
+    if (relation.launch_clock_node_id >= context.nodes.size() || relation.capture_clock_node_id >= context.nodes.size()
+        || relation.launch_clock_name != context.clock_name || relation.capture_clock_name != context.clock_name) {
+      continue;
+    }
+    const bool setup = relation.check == FastStaTimingCheckKind::kSetup;
+    const auto launch = pin(relation.launch_clock_node_id);
+    const auto capture = pin(relation.capture_clock_node_id);
+    const Ends ends = setup ? Ends{launch, capture, relation.launch_clock_transition, relation.capture_clock_transition}
+                            : Ends{capture, launch, relation.capture_clock_transition, relation.launch_clock_transition};
+    const double slack = relation.slack_ns + relation.adverse_clock_skew_ns;
+    auto [it, inserted] = bounds.try_emplace(ends, slack);
+    if (!inserted) {
+      it->second = std::min(it->second, slack);
+    }
+  }
+  for (const auto& [ends, slack] : bounds) {
+    const auto& [late, early, late_edge, early_edge] = ends;
+    result.checks.push_back({late, early, late_edge, early_edge, slack});
+  }
+  return result;
 }
 
 auto CollectClockGraph(const FastStaContext& context) -> std::optional<FastStaClockGraph>

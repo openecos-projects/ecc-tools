@@ -15,7 +15,9 @@ destroy_lvs
 ```
 
 `run_lvs` executes EntityChecker, RoutingChecker, PDNChecker, and
-LVSReporter in that order. Current IDB accessors temporarily provide the same
-DEF-backed view as both inputs until IDB supports independent logical and DEF
-views; this exercises the active flow but is not a replacement for a reference
-netlist comparison.
+LVSReporter in that order. The compared views are independent: the netlist
+view is the reference netlist loaded with `lvs_verilog_init` (`addVerilog`)
+and the DEF view is the layout loaded with `def_init`. EntityChecker reports
+IO, instance, and net-terminal differences between the two; a run with only
+one shared view is refused, because comparing a view against itself would
+report clean without checking anything.

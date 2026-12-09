@@ -47,7 +47,7 @@ reported as `<file>:<line>: <message>`.
 | `dbu <int>` | Micron DBU (default 1000). |
 | `die <llx> <lly> <urx> <ury>` | Required. |
 | `routing <name> dir=<H\|V> pitch=<int> [spacing=<int>] [min_width=<int>] [min_area=<int>]` | Routing layer. `dir` and `pitch` are required by `DataManager::checkLayerList()`. |
-| `cut <name>` | Cut layer (no cut rules yet). At least one is required. |
+| `cut <name> [spacing=<int>] [prl=<int>] [prl_spacing=<int>] [same_net_spacing=<int>] [adjacent_spacing=<int> adjacent_cuts=<int> within=<int>] [eol_spacing=<int>]` | Cut layer with optional cut rules. At least one is required. |
 | `rule <metal_short\|out_of_die>...` | Enables parameterless rules. |
 | `result <net> <layer> <llx> <lly> <urx> <ury>` | Shape under check (`drc_result_shape_list`, `kRegularWire`). |
 | `env <net\|obs> <layer> <llx> <lly> <urx> <ury>` | Fixed shape (`drc_env_shape_list`): a named net is a pin (`kInstancePin`); `obs` is an obstruction (net -1, `kInstanceObs`). |
@@ -62,8 +62,14 @@ Other details:
   position among the layers of the same kind. Production assumes the same mapping
   when it passes idb layer ids as indices.
 - A rule runs only if the case declares it:
-  - `spacing=` enables `parallel_run_length_spacing`, as a default `SPACING`
-    entry;
+  - `spacing=` enables `same_layer_cut_spacing` as one `SameLayerCutSpacing`
+    entry (`prl=`/`prl_spacing=` fill its PRL pair); `same_net_spacing=` adds the
+    entry that same-net cut pairs use instead;
+  - `adjacent_spacing=` + `adjacent_cuts=` + `within=` enable
+    `adjacent_cut_spacing` (all three are required together);
+  - `eol_spacing=` enables `cut_eol_spacing`;
+  - `spacing=` on a routing layer enables `parallel_run_length_spacing`, as a
+    default `SPACING` entry;
   - `min_width=` enables `minimum_width`;
   - `min_area=` enables `minimum_area`;
   - `rule` enables `metal_short` and `out_of_die`.

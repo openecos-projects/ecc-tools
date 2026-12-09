@@ -278,6 +278,24 @@ struct FastStaTimingRelationFact
   double requirement_ns = 0.0;
   bool clock_gating = false;
   bool output_delay = false;
+  double adverse_clock_skew_ns = 0.0;
+};
+
+// For setup the late end is the launching clock, for hold it is the capturing
+// clock. The source transitions include the resolved clock path polarity.
+struct FastStaClockPathLimit
+{
+  std::size_t late_pin;
+  std::size_t early_pin;
+  FastStaTransition late_edge;
+  FastStaTransition early_edge;
+  double slack_at_zero_skew_ns;
+};
+
+struct FastStaClockPathLimits
+{
+  std::vector<std::string> pins;
+  std::vector<FastStaClockPathLimit> checks;
 };
 
 enum class FastStaAnalysisKind

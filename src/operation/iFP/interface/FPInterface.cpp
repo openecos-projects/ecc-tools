@@ -156,6 +156,7 @@ void FPInterface::initFP(std::map<std::string, std::any> config_map)
   _pg_via_min_size_cache.clear();
   _pg_via_stack_cache.clear();
   _pg_via_shapes_cache.clear();
+  _core_obs_max_via_height_cache.clear();
   _adjusted_via_count = 0;
   Logger::initInst();
   // clang-format off
@@ -226,6 +227,7 @@ void FPInterface::runSimpleFP()
   ReplayCaptureGuard replay_capture;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
+  _run_failed = true;
 
   DieBuilder::initInst();
   FPDB.build();
@@ -234,7 +236,6 @@ void FPInterface::runSimpleFP()
   IOPlacer::initInst();
   if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell && !FPIP.planDieForIO()) {
     FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping simple floorplan.");
-    _run_failed = true;
     IOPlacer::destroyInst();
     return;
   }
@@ -245,6 +246,7 @@ void FPInterface::runSimpleFP()
   outputFloorplan();
   outputIOPinList();
 
+  _run_failed = false;
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
   replay_capture.release();
 }
@@ -317,7 +319,8 @@ void FPInterface::debugInputMacro(std::map<std::string, std::any> config_map)
     std::istringstream stream(line);
     std::string name, orient;
     double x = 0.0, y = 0.0;
-    if (line.empty() || line.find_first_not_of(" \t\r") == std::string::npos || line[0] == '#') continue;
+    const size_t first_char = line.find_first_not_of(" \t\r");
+    if (first_char == std::string::npos || line[first_char] == '#') continue;
     if (!(stream >> name >> x >> y >> orient)) {
       FPLOG.error(Loc::current(), "Malformed macro placement at line ", line_num, " in '", path, "'.");
     }
@@ -920,6 +923,8 @@ void FPInterface::wrapRoutingLayerList()
     routing_layer.set_max_width(idb_routing_layer->get_max_width());
     routing_layer.set_min_area(std::max(idb_routing_layer->get_area(), 0));
     routing_layer.set_prefer_track_offset(idb_routing_layer->get_offset_prefer());
+    routing_layer.set_offset_x(idb_routing_layer->get_offset_x());
+    routing_layer.set_offset_y(idb_routing_layer->get_offset_y());
     routing_layer.set_spacing(idb_routing_layer->get_spacing(0));
     int32_t io_spacing = std::max(0, routing_layer.get_spacing());
     for (const auto* rule : idb_routing_layer->get_spacing_list()->get_spacing_list()) {
@@ -1177,6 +1182,42 @@ void FPInterface::outputInstanceNameChanges()
     return;
   }
   idb::IdbInstanceList* instance_list = dmInst->get_idb_design()->get_instance_list();
+  auto rename_everywhere = [&](const std::string& old_name, const std::string& new_name) {
+    idb::IdbInstance* instance = instance_list->find_instance(old_name);
+    if (instance == nullptr) {
+      return false;
+    }
+    std::vector<idb::IdbInstanceList*> sub_lists;
+    if (instance->get_pin_list() != nullptr) {
+      for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
+        if (pin == nullptr) {
+          continue;
+        }
+        if (pin->get_net() != nullptr && pin->get_net()->get_instance_list() != nullptr) {
+          idb::IdbInstanceList* sub = pin->get_net()->get_instance_list();
+          if (std::find(sub_lists.begin(), sub_lists.end(), sub) == sub_lists.end()) {
+            sub_lists.push_back(sub);
+          }
+        }
+        if (pin->get_special_net() != nullptr && pin->get_special_net()->get_instance_list() != nullptr) {
+          idb::IdbInstanceList* sub = pin->get_special_net()->get_instance_list();
+          if (std::find(sub_lists.begin(), sub_lists.end(), sub) == sub_lists.end()) {
+            sub_lists.push_back(sub);
+          }
+        }
+      }
+    }
+    if (!instance_list->rename_instance(old_name, new_name)) {
+      return false;
+    }
+    for (idb::IdbInstanceList* sub : sub_lists) {
+      if (sub->contains(old_name)) {
+        sub->rename_instance(old_name, new_name);
+      }
+    }
+    return true;
+  };
+
   std::vector<std::pair<std::string, std::string>> renames(rename_map.begin(), rename_map.end());
   std::vector<std::string> temporary_names;
   temporary_names.reserve(renames.size());
@@ -1185,14 +1226,23 @@ void FPInterface::outputInstanceNameChanges()
     while (instance_list->contains(temporary)) {
       temporary += "_";
     }
-    temporary_names.push_back(temporary);
-    if (!instance_list->rename_instance(renames[index].first, temporary)) {
+    if (!rename_everywhere(renames[index].first, temporary)) {
+      for (size_t rev = index; rev > 0; --rev) {
+        rename_everywhere(temporary_names[rev - 1], renames[rev - 1].first);
+      }
       FPLOG.error(Loc::current(), "Failed to rename IDB instance '", renames[index].first, "'.");
       return;
     }
+    temporary_names.push_back(temporary);
   }
   for (size_t index = 0; index < renames.size(); ++index) {
-    if (!instance_list->rename_instance(temporary_names[index], renames[index].second)) {
+    if (!rename_everywhere(temporary_names[index], renames[index].second)) {
+      for (size_t rev = index; rev > 0; --rev) {
+        rename_everywhere(renames[rev - 1].second, temporary_names[rev - 1]);
+      }
+      for (size_t rev = temporary_names.size(); rev > 0; --rev) {
+        rename_everywhere(temporary_names[rev - 1], renames[rev - 1].first);
+      }
       FPLOG.error(Loc::current(), "Failed to rename IDB instance '", renames[index].first, "' to '", renames[index].second, "'.");
       return;
     }
@@ -1300,24 +1350,37 @@ void FPInterface::outputTrackList()
   }
   idb_layout->get_track_grid_list()->reset();
 
+  const int32_t die_ll_x = idb_layout->get_die()->get_llx();
+  const int32_t die_ll_y = idb_layout->get_die()->get_lly();
+  const int32_t die_width = idb_layout->get_die()->get_width();
+  const int32_t die_height = idb_layout->get_die()->get_height();
   for (Track& track : FPDM.getDatabase().get_new_track_list()) {
     idb::IdbLayerRouting* routing_layer = dynamic_cast<idb::IdbLayerRouting*>(idb_layout->get_layers()->find_layer(track.get_layer_name()));
+    if (routing_layer == nullptr) {
+      continue;
+    }
 
-    idb::IdbTrackGrid* x_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
-    x_track_grid->add_layer_list(routing_layer);
-    routing_layer->add_track_grid(x_track_grid);
-    x_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionX);
-    x_track_grid->get_track()->set_pitch(track.get_x_pitch());
-    x_track_grid->get_track()->set_start(track.get_x_offset());
-    x_track_grid->set_track_number((idb_layout->get_die()->get_width() - track.get_x_offset()) / track.get_x_pitch());
+    if (track.get_x_pitch() > 0) {
+      idb::IdbTrackGrid* x_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
+      x_track_grid->add_layer_list(routing_layer);
+      routing_layer->add_track_grid(x_track_grid);
+      x_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionX);
+      x_track_grid->get_track()->set_pitch(track.get_x_pitch());
+      x_track_grid->get_track()->set_start(die_ll_x + track.get_x_offset());
+      const int32_t x_num = die_width > track.get_x_offset() ? ((die_width - 1 - track.get_x_offset()) / track.get_x_pitch() + 1) : 0;
+      x_track_grid->set_track_number(x_num);
+    }
 
-    idb::IdbTrackGrid* y_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
-    y_track_grid->add_layer_list(routing_layer);
-    routing_layer->add_track_grid(y_track_grid);
-    y_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionY);
-    y_track_grid->get_track()->set_pitch(track.get_y_pitch());
-    y_track_grid->get_track()->set_start(track.get_y_offset());
-    y_track_grid->set_track_number((idb_layout->get_die()->get_height() - track.get_y_offset()) / track.get_y_pitch());
+    if (track.get_y_pitch() > 0) {
+      idb::IdbTrackGrid* y_track_grid = idb_layout->get_track_grid_list()->add_track_grid();
+      y_track_grid->add_layer_list(routing_layer);
+      routing_layer->add_track_grid(y_track_grid);
+      y_track_grid->get_track()->set_direction(idb::IdbTrackDirection::kDirectionY);
+      y_track_grid->get_track()->set_pitch(track.get_y_pitch());
+      y_track_grid->get_track()->set_start(die_ll_y + track.get_y_offset());
+      const int32_t y_num = die_height > track.get_y_offset() ? ((die_height - 1 - track.get_y_offset()) / track.get_y_pitch() + 1) : 0;
+      y_track_grid->set_track_number(y_num);
+    }
   }
 }
 
@@ -1427,7 +1490,7 @@ void FPInterface::outputPGIOPinList()
     pg_net_types[pg_net.get_name()] = pg_net.get_type();
   }
 
-  std::map<std::string, std::vector<const Instance*>> pads_by_net;
+  std::map<std::string, std::vector<std::pair<const Instance*, std::string>>> pads_by_net;
   for (const Instance& instance : database.get_instance_list()) {
     if (!instance.get_placed() || instance.is_delete_instance()) {
       continue;
@@ -1437,30 +1500,74 @@ void FPInterface::outputPGIOPinList()
     if (net_name.empty() || pin_name.empty() || !pg_net_types.contains(net_name)) {
       continue;
     }
-    pads_by_net[net_name].push_back(&instance);
+    pads_by_net[net_name].emplace_back(&instance, pin_name);
+  }
+
+  std::map<std::string, std::set<std::pair<std::string, std::string>>> explicit_netlist_pins;
+  for (const Net& net : database.get_net_list()) {
+    if (!pg_net_types.contains(net.get_name())) {
+      continue;
+    }
+    for (const NetPin& pin : net.get_net_pin_list()) {
+      if (!pin.get_io()) {
+        explicit_netlist_pins[net.get_name()].emplace(pin.get_instance_name(), pin.get_pin_name());
+      }
+    }
+  }
+  for (const PGNet& pg_net : database.get_pg_net_list()) {
+    auto& net_pads = pads_by_net[pg_net.get_name()];
+    if (!net_pads.empty()) {
+      continue;
+    }
+    const auto& wildcard_pins = pg_net.get_instance_pin_name_list();
+    const auto explicit_iter = explicit_netlist_pins.find(pg_net.get_name());
+    for (const auto& [inst_name, pin_name] : pg_net.get_instance_pins()) {
+      auto idx_iter = database.get_instance_name_to_idx_map().find(inst_name);
+      if (idx_iter == database.get_instance_name_to_idx_map().end()) {
+        continue;
+      }
+      const Instance& instance = database.get_instance_list()[idx_iter->second];
+      if (!instance.get_placed() || instance.is_delete_instance() || instance.get_macro() || !instance.is_from_netlist()) {
+        continue;
+      }
+      auto master_iter = database.get_cell_master_map().find(instance.get_master_name());
+      if (master_iter == database.get_cell_master_map().end() || !master_iter->second.get_pad()) {
+        continue;
+      }
+      const bool is_wildcard_pin = std::find(wildcard_pins.begin(), wildcard_pins.end(), pin_name) != wildcard_pins.end();
+      const bool is_explicit_wire
+          = explicit_iter != explicit_netlist_pins.end() && explicit_iter->second.contains({inst_name, pin_name});
+      if (!is_wildcard_pin || is_explicit_wire) {
+        net_pads.emplace_back(&instance, pin_name);
+      }
+    }
   }
 
   for (auto& [net_name, pads] : pads_by_net) {
+    if (pads.empty()) {
+      continue;
+    }
     idb::IdbSpecialNet* idb_special_net = idb_design->get_special_net_list()->find_net(net_name);
     if (idb_special_net == nullptr) {
       continue;
     }
-    std::sort(pads.begin(), pads.end(),
-              [](const Instance* lhs, const Instance* rhs) { return lhs->get_name() < rhs->get_name(); });
+    std::sort(pads.begin(), pads.end(), [](const auto& lhs, const auto& rhs) {
+      return std::tie(lhs.first->get_name(), lhs.second) < std::tie(rhs.first->get_name(), rhs.second);
+    });
 
     std::vector<IOPort> ports;
     ports.reserve(pads.size());
-    for (const Instance* pad : pads) {
+    for (const auto& [pad, pin_name] : pads) {
       auto master_iter = database.get_cell_master_map().find(pad->get_master_name());
       if (master_iter == database.get_cell_master_map().end()) {
         FPLOG.warn(Loc::current(), "Cannot find master '", pad->get_master_name(), "' for PG IO pad '", pad->get_name(), "'.");
         continue;
       }
       const std::optional<IOPort> port = IOCellPlacer::buildEmbeddedPadPort(*pad, master_iter->second.get_pg_pin_shapes(),
-                                                                            pad->get_io_cell_pin_name(), /*prefer_non_core_port=*/true);
+                                                                            pin_name, /*prefer_non_core_port=*/true);
       if (!port.has_value()) {
         FPLOG.warn(Loc::current(), "No legal routing access rectangle for PG IO pin '", net_name, "' on PAD '", pad->get_name(), "/",
-                   pad->get_io_cell_pin_name(), "'.");
+                   pin_name, "'.");
         continue;
       }
       ports.push_back(*port);
@@ -1642,7 +1749,6 @@ void FPInterface::outputIOPinList()
 void FPInterface::outputIOInstancePlacement()
 {
   idb::IdbDesign* idb_design = dmInst->get_idb_design();
-  idb::IdbLayout* idb_layout = dmInst->get_idb_layout();
   for (Instance& instance : FPDM.getDatabase().get_instance_list()) {
     if (instance.is_delete_instance()) {
       idb_design->removeInstanceSafe(instance.get_name());
@@ -1651,26 +1757,19 @@ void FPInterface::outputIOInstancePlacement()
     if (!instance.is_placement_updated() || instance.get_macro()) {
       continue;
     }
-    // Reused ring cells may have been re-mastered in the local model (for
-    // example a filler index that now resolves to a narrower master).  The
-    // IDB instance still holds the previous master, which would make the DEF
-    // footprint disagree with the computed coordinates.
-    // Fillers are generated by iFP and never connected to nets, so it is safe
-    // to rebuild their pin list when the master changes.  Other instances are
-    // synced only when they have no pins at all.
-    const bool filler = instance.get_name().rfind("IO_FILL_", 0) == 0;
+    // Reused IO instances (fillers, corners, ring cells, or power pads) may be
+    // re-mastered on a subsequent floorplan pass. Use replaceInstanceMaster so
+    // any connected IdbNet / IdbSpecialNet pin pointers are cleanly unbound and
+    // rebound rather than left dangling.
     idb::IdbInstance* idb_instance = idb_design->get_instance_list()->find_instance(instance.get_name());
-    if (idb_instance != nullptr && (filler || idb_instance->get_pin_list()->get_pin_list().empty())
+    if (idb_instance != nullptr
         && (idb_instance->get_cell_master() == nullptr
             || idb_instance->get_cell_master()->get_name() != instance.get_master_name())) {
-      idb::IdbCellMaster* master = idb_layout->get_cell_master_list()->find_cell_master(instance.get_master_name());
-      if (master == nullptr) {
-        FPLOG.error(Loc::current(), "Cannot find cell master '", instance.get_master_name(), "' for IO instance '",
+      if (!idb_design->replaceInstanceMaster(instance.get_name(), instance.get_master_name(), /*preserve_connection=*/true)) {
+        FPLOG.error(Loc::current(), "Cannot replace cell master with '", instance.get_master_name(), "' for IO instance '",
                     instance.get_name(), "'.");
         continue;
       }
-      idb_instance->get_pin_list()->reset();
-      idb_instance->set_cell_master(master);
     }
     idb::IdbOrient orient = unwrapPlacementOrientation(instance.get_orient());
     if (orient == idb::IdbOrient::kNone) {
@@ -1745,6 +1844,12 @@ void FPInterface::outputMacroRouteHalo()
 
   idb::IdbLayers* idb_layer_list = dmInst->get_idb_layout()->get_layers();
   idb::IdbLayer* bottom_layer = idb_layer_list->get_bottom_routing_layer();
+  for (idb::IdbLayer* candidate : idb_layer_list->get_layers()) {
+    if (candidate != nullptr && candidate->is_routing()
+        && (bottom_layer == nullptr || candidate->get_order() < bottom_layer->get_order())) {
+      bottom_layer = candidate;
+    }
+  }
   if (bottom_layer == nullptr) {
     FPLOG.error(Loc::current(), "Failed to determine the bottom routing layer for macro route halos!");
     return;
@@ -1778,11 +1883,41 @@ void FPInterface::outputMacroRouteHalo()
       FPLOG.error(Loc::current(), "The macro '", instance.get_name(), "' has no cell master when outputting its route halo!");
       continue;
     }
-    idb::IdbLayer* top_layer = cell_master->get_top_layer();
+    idb::IdbLayer* top_layer = nullptr;
+    auto update_top_routing_layer = [&](idb::IdbLayer* candidate) {
+      if (candidate != nullptr && candidate->is_routing()
+          && (top_layer == nullptr || top_layer->get_order() < candidate->get_order())) {
+        top_layer = candidate;
+      }
+    };
+    for (idb::IdbTerm* term : cell_master->get_term_list()) {
+      if (term == nullptr) {
+        continue;
+      }
+      for (idb::IdbPort* port : term->get_port_list()) {
+        if (port == nullptr) {
+          continue;
+        }
+        for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
+          if (shape != nullptr) {
+            update_top_routing_layer(shape->get_layer());
+          }
+        }
+      }
+    }
+    for (idb::IdbObs* obs : cell_master->get_obs_list()) {
+      if (obs == nullptr) {
+        continue;
+      }
+      for (idb::IdbObsLayer* obs_layer : obs->get_obs_layer_list()) {
+        if (obs_layer != nullptr && obs_layer->get_shape() != nullptr) {
+          update_top_routing_layer(obs_layer->get_shape()->get_layer());
+        }
+      }
+    }
     for (idb::IdbLayerShape* obs_shape : idb_instance->get_obs_box_list()) {
-      idb::IdbLayer* obs_layer = obs_shape == nullptr ? nullptr : obs_shape->get_layer();
-      if (obs_layer != nullptr && obs_layer->is_routing() && (top_layer == nullptr || top_layer->get_order() < obs_layer->get_order())) {
-        top_layer = obs_layer;
+      if (obs_shape != nullptr) {
+        update_top_routing_layer(obs_shape->get_layer());
       }
     }
     if (top_layer == nullptr || !top_layer->is_routing() || top_layer->get_order() < bottom_layer->get_order()) {
@@ -2039,13 +2174,36 @@ int32_t FPInterface::getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer,
     return 0;
   }
 
+  const auto& masters = idb_layout->get_cell_master_list()->get_cell_master();
+  const size_t spacing_count = routing_layer->get_spacing_list() != nullptr ? routing_layer->get_spacing_list()->get_spacing_list().size() : 0;
+  const size_t eol_count = routing_layer->get_lef58_spacing_eol_list().size();
+  const size_t has_table = (routing_layer->get_spacing_table() != nullptr && routing_layer->get_spacing_table()->is_parallel()) ? 1 : 0;
+  const size_t rule_sig = (spacing_count << 16) ^ (eol_count << 1) ^ has_table;
+  const CoreObsViaCapKey cache_key{idb_layout, routing_layer, via_width, masters.size(), rule_sig};
+  auto cache_iter = _core_obs_max_via_height_cache.find(cache_key);
+  if (cache_iter != _core_obs_max_via_height_cache.end()) {
+    return cache_iter->second;
+  }
+
   const int32_t grid = std::max(idb_layout->get_munufacture_grid(), 1);
-  auto required_spacing = [&](int32_t eff_width, int32_t prl) -> int32_t {
+  auto required_spacing = [&](int32_t eff_width, int32_t prl, int32_t shape_dx) -> int32_t {
     int32_t spacing = 0;
     if (routing_layer->get_spacing_list() != nullptr) {
-      spacing = std::max(spacing, routing_layer->get_spacing_list()->get_spacing(0));
-      if (eff_width > 0) {
-        spacing = std::max(spacing, routing_layer->get_spacing_list()->get_spacing(eff_width));
+      for (idb::IdbLayerSpacing* rule : routing_layer->get_spacing_list()->get_spacing_list()) {
+        if (rule == nullptr) {
+          continue;
+        }
+        if (rule->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingDefault) {
+          spacing = std::max(spacing, rule->get_min_spacing());
+        } else if (rule->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingRange) {
+          if (eff_width >= rule->get_min_width() && (rule->get_max_width() < 0 || eff_width <= rule->get_max_width())) {
+            spacing = std::max(spacing, rule->get_min_spacing());
+          }
+        } else if (rule->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingEndOfLine && !rule->get_has_parallel_edge()) {
+          if ((via_width > 0 && via_width < rule->get_eol_width()) || (shape_dx > 0 && shape_dx < rule->get_eol_width())) {
+            spacing = std::max(spacing, rule->get_min_spacing());
+          }
+        }
       }
     }
     if (const auto table = routing_layer->get_spacing_table(); table != nullptr && table->is_parallel()) {
@@ -2054,82 +2212,226 @@ int32_t FPInterface::getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer,
         spacing = std::max(spacing, table->get_parallel_spacing(eff_width, prl));
       }
     }
+    for (const auto& eol_rule : routing_layer->get_lef58_spacing_eol_list()) {
+      if (eol_rule == nullptr || eol_rule->get_parallel_edge() || eol_rule->get_end_to_end() || eol_rule->get_adj_edge_length()) {
+        continue;
+      }
+      if (eol_rule->get_enclose_cut()) {
+        if (via_width > 0 && via_width < eol_rule->get_eol_width()) {
+          spacing = std::max(spacing, eol_rule->get_eol_space());
+        }
+      } else if ((via_width > 0 && via_width < eol_rule->get_eol_width()) || (shape_dx > 0 && shape_dx < eol_rule->get_eol_width())) {
+        spacing = std::max(spacing, eol_rule->get_eol_space());
+      }
+    }
     return spacing;
   };
-  const int32_t base_spacing = required_spacing(0, 0);
+  const int32_t base_spacing = required_spacing(0, 0, 0);
+
+  auto extract_maximal_rects = [](const std::vector<PlanarRect>& raw_rects) {
+    std::vector<PlanarRect> valid;
+    valid.reserve(raw_rects.size());
+    for (const PlanarRect& r : raw_rects) {
+      if (r.get_ll_x() < r.get_ur_x() && r.get_ll_y() < r.get_ur_y()) {
+        valid.push_back(r);
+      }
+    }
+    if (valid.size() <= 1) {
+      return valid;
+    }
+    const size_t n = valid.size();
+    std::vector<bool> visited(n, false);
+    std::vector<PlanarRect> result;
+    result.reserve(n);
+    auto shares_positive_edge_or_area = [](const PlanarRect& a, const PlanarRect& b) {
+      const int32_t dx = std::min(a.get_ur_x(), b.get_ur_x()) - std::max(a.get_ll_x(), b.get_ll_x());
+      const int32_t dy = std::min(a.get_ur_y(), b.get_ur_y()) - std::max(a.get_ll_y(), b.get_ll_y());
+      return dx >= 0 && dy >= 0 && (dx > 0 || dy > 0);
+    };
+    for (size_t i = 0; i < n; ++i) {
+      if (visited[i]) {
+        continue;
+      }
+      std::vector<size_t> comp{i};
+      visited[i] = true;
+      for (size_t head = 0; head < comp.size(); ++head) {
+        const PlanarRect& cur = valid[comp[head]];
+        for (size_t j = 0; j < n; ++j) {
+          if (!visited[j] && shares_positive_edge_or_area(cur, valid[j])) {
+            visited[j] = true;
+            comp.push_back(j);
+          }
+        }
+      }
+      if (comp.size() == 1) {
+        result.push_back(valid[comp[0]]);
+        continue;
+      }
+      if (comp.size() > 64) {
+        for (size_t idx : comp) {
+          result.push_back(valid[idx]);
+        }
+        continue;
+      }
+      std::vector<int32_t> xs;
+      std::vector<int32_t> ys;
+      xs.reserve(comp.size() * 2);
+      ys.reserve(comp.size() * 2);
+      for (size_t idx : comp) {
+        xs.push_back(valid[idx].get_ll_x());
+        xs.push_back(valid[idx].get_ur_x());
+        ys.push_back(valid[idx].get_ll_y());
+        ys.push_back(valid[idx].get_ur_y());
+      }
+      std::sort(xs.begin(), xs.end());
+      xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+      std::sort(ys.begin(), ys.end());
+      ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+      const size_t nx = xs.size() - 1;
+      const size_t ny = ys.size() - 1;
+      std::vector<uint8_t> filled(nx * ny, 0);
+      for (size_t idx : comp) {
+        const PlanarRect& r = valid[idx];
+        const size_t x0 = static_cast<size_t>(std::lower_bound(xs.begin(), xs.end(), r.get_ll_x()) - xs.begin());
+        const size_t x1 = static_cast<size_t>(std::lower_bound(xs.begin(), xs.end(), r.get_ur_x()) - xs.begin());
+        const size_t y0 = static_cast<size_t>(std::lower_bound(ys.begin(), ys.end(), r.get_ll_y()) - ys.begin());
+        const size_t y1 = static_cast<size_t>(std::lower_bound(ys.begin(), ys.end(), r.get_ur_y()) - ys.begin());
+        for (size_t y = y0; y < y1; ++y) {
+          for (size_t x = x0; x < x1; ++x) {
+            filled[y * nx + x] = 1;
+          }
+        }
+      }
+      std::vector<size_t> run_right(nx * ny, 0);
+      for (size_t y = 0; y < ny; ++y) {
+        size_t run = 0;
+        for (size_t rx = nx; rx > 0; --rx) {
+          const size_t x = rx - 1;
+          run = filled[y * nx + x] ? (run + 1) : 0;
+          run_right[y * nx + x] = run;
+        }
+      }
+      for (size_t x0 = 0; x0 < nx; ++x0) {
+        for (size_t x1 = x0 + 1; x1 <= nx; ++x1) {
+          const size_t width_cells = x1 - x0;
+          size_t y = 0;
+          while (y < ny) {
+            if (run_right[y * nx + x0] < width_cells) {
+              ++y;
+              continue;
+            }
+            const size_t y0 = y;
+            while (y < ny && run_right[y * nx + x0] >= width_cells) {
+              ++y;
+            }
+            const size_t y1 = y;
+            bool left_max = (x0 == 0);
+            bool right_max = (x1 == nx);
+            for (size_t check_y = y0; check_y < y1 && (!left_max || !right_max); ++check_y) {
+              if (!left_max && !filled[check_y * nx + (x0 - 1)]) {
+                left_max = true;
+              }
+              if (!right_max && !filled[check_y * nx + x1]) {
+                right_max = true;
+              }
+            }
+            if (left_max && right_max) {
+              result.emplace_back(xs[x0], ys[y0], xs[x1], ys[y1]);
+            }
+          }
+        }
+      }
+    }
+    return result;
+  };
 
   int32_t max_height = INT32_MAX;
-  auto inspect_shape = [&](idb::IdbLayerShape* shape, int32_t cell_height) {
-    if (shape == nullptr || shape->get_layer() != routing_layer) {
+  auto inspect_rect_group = [&](const std::vector<PlanarRect>& raw_rects, int32_t cell_height) {
+    if (raw_rects.empty()) {
       return;
     }
-    for (idb::IdbRect* rect : shape->get_rect_list()) {
-      if (rect == nullptr) {
-        continue;
-      }
+    for (const PlanarRect& rect : extract_maximal_rects(raw_rects)) {
       int32_t dist_y = INT32_MAX;
-      if (rect->get_low_y() > 0 && rect->get_low_y() < cell_height) {
-        dist_y = std::min(dist_y, rect->get_low_y());
+      if (rect.get_ll_y() > 0 && rect.get_ll_y() < cell_height) {
+        dist_y = std::min(dist_y, rect.get_ll_y());
       }
-      if (rect->get_high_y() > 0 && rect->get_high_y() < cell_height) {
-        dist_y = std::min(dist_y, cell_height - rect->get_high_y());
+      if (rect.get_ur_y() > 0 && rect.get_ur_y() < cell_height) {
+        dist_y = std::min(dist_y, cell_height - rect.get_ur_y());
       }
-      if (dist_y == INT32_MAX || dist_y <= base_spacing) {
+      if (dist_y == INT32_MAX) {
         continue;
       }
 
-      const int32_t shape_dx = std::max(0, rect->get_high_x() - rect->get_low_x());
-      const int32_t shape_dy = std::max(0, rect->get_high_y() - rect->get_low_y());
+      const int32_t shape_dx = std::max(0, rect.get_ur_x() - rect.get_ll_x());
+      const int32_t shape_dy = std::max(0, rect.get_ur_y() - rect.get_ll_y());
       const int32_t shape_width = std::min(shape_dx, shape_dy);
       const int32_t prl = via_width > 0 ? std::min(via_width, shape_dx) : shape_dx;
 
-      int32_t h = FPUTIL.alignDown(2 * (dist_y - base_spacing), 2 * grid);
+      int32_t h = dist_y > base_spacing ? FPUTIL.alignDown(2 * (dist_y - base_spacing), 2 * grid) : 0;
       while (h > 0) {
         const int32_t via_min_dim = via_width > 0 ? std::min(via_width, h) : h;
         const int32_t eff_width = std::max(via_min_dim, shape_width);
-        const int32_t req_spacing = required_spacing(eff_width, prl);
+        const int32_t req_spacing = required_spacing(eff_width, prl, shape_dx);
         if (dist_y - h / 2 >= req_spacing) {
           break;
         }
         const int32_t next_h = FPUTIL.alignDown(2 * (dist_y - req_spacing), 2 * grid);
         h = next_h < h ? next_h : (h - 2 * grid);
       }
-      if (h > 0) {
-        max_height = std::min(max_height, h);
+      // Shapes at or within spacing of the rail edge still require capping
+      // multi-row followpin vias down to a single-row cut rather than 0 (uncapped).
+      max_height = std::min(max_height, std::max(h, 2 * grid));
+    }
+  };
+
+  auto append_layer_shape_rects = [&](idb::IdbLayerShape* shape, std::vector<PlanarRect>& out) {
+    if (shape == nullptr || shape->get_layer() != routing_layer) {
+      return;
+    }
+    for (idb::IdbRect* rect : shape->get_rect_list()) {
+      if (rect != nullptr) {
+        out.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
       }
     }
   };
 
-  for (idb::IdbCellMaster* master : idb_layout->get_cell_master_list()->get_cell_master()) {
+  for (idb::IdbCellMaster* master : masters) {
     if (master == nullptr || !master->is_core() || master->get_height() == 0) {
       continue;
     }
     const int32_t cell_height = static_cast<int32_t>(master->get_height());
+    std::vector<PlanarRect> obs_rects;
     for (idb::IdbObs* obs : master->get_obs_list()) {
       if (obs == nullptr) {
         continue;
       }
       for (idb::IdbObsLayer* obs_layer : obs->get_obs_layer_list()) {
         if (obs_layer != nullptr) {
-          inspect_shape(obs_layer->get_shape(), cell_height);
+          append_layer_shape_rects(obs_layer->get_shape(), obs_rects);
         }
       }
     }
+    inspect_rect_group(obs_rects, cell_height);
+
     for (idb::IdbTerm* term : master->get_term_list()) {
       if (term == nullptr || term->is_pdn() || term->is_power() || term->is_ground()) {
         continue;
       }
+      std::vector<PlanarRect> term_rects;
       for (idb::IdbPort* port : term->get_port_list()) {
         if (port == nullptr) {
           continue;
         }
         for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
-          inspect_shape(shape, cell_height);
+          append_layer_shape_rects(shape, term_rects);
         }
       }
+      inspect_rect_group(term_rects, cell_height);
     }
   }
-  return max_height == INT32_MAX ? 0 : max_height;
+  const int32_t resolved = max_height == INT32_MAX ? 0 : max_height;
+  _core_obs_max_via_height_cache[cache_key] = resolved;
+  return resolved;
 }
 
 PGSegment FPInterface::resolveEffectiveViaSegment(idb::IdbLayerCut* idb_cut_layer, const PGSegment& pg_segment)
@@ -2164,8 +2466,24 @@ PGSegment FPInterface::resolveEffectiveViaSegment(idb::IdbLayerCut* idb_cut_laye
     return pg_segment;
   }
 
+  const int32_t grid = std::max(idb_layout->get_munufacture_grid(), 1);
+  const int32_t cut_size_y = rule->get_cut_rect() != nullptr ? rule->get_cut_rect()->get_height() : 0;
+  const int32_t min_bottom_y = rule->get_enclosure_bottom() != nullptr
+                                   ? std::min(std::max(rule->get_enclosure_bottom()->get_overhang_1(), 0),
+                                              std::max(rule->get_enclosure_bottom()->get_overhang_2(), 0))
+                                   : 0;
+  const int32_t min_top_y = rule->get_enclosure_top() != nullptr
+                                ? std::min(std::max(rule->get_enclosure_top()->get_overhang_1(), 0),
+                                           std::max(rule->get_enclosure_top()->get_overhang_2(), 0))
+                                : 0;
+  const int32_t min_one_row_height = FPUTIL.alignUp(cut_size_y + 2 * std::max(min_bottom_y, min_top_y), 2 * grid);
+  const int32_t effective_cap = std::max(cap, min_one_row_height);
+  if (effective_cap >= pg_segment.get_via_height()) {
+    return pg_segment;
+  }
+
   PGSegment capped = pg_segment;
-  capped.set_via_height(cap);
+  capped.set_via_height(effective_cap);
   const PGViaGeometry candidate_geometry = getIDBViaGeometry(idb_cut_layer, capped);
   if (candidate_geometry.cut_row_num > 0 && candidate_geometry.cut_col_num > 0) {
     return capped;
@@ -2279,6 +2597,44 @@ int32_t FPInterface::getPGViaMinSpan(const std::string& bottom_layer_name, const
 {
   const auto [width, height] = getPGViaMinSize(bottom_layer_name, top_layer_name);
   return std::max(width, height);
+}
+
+int32_t FPInterface::getRoutingLayerSpacing(const std::string& layer_name, int32_t width, int32_t parallel_length)
+{
+  int32_t spacing = 0;
+  const auto& layer_map = FPDM.getDatabase().get_routing_layer_name_to_idx_map();
+  auto layer_iter = layer_map.find(layer_name);
+  if (layer_iter != layer_map.end()) {
+    spacing = std::max(0, FPDM.getDatabase().get_routing_layer_list()[layer_iter->second].get_spacing());
+  }
+  auto* idb_layout = dmInst->get_idb_layout();
+  if (idb_layout == nullptr || idb_layout->get_layers() == nullptr) {
+    return spacing;
+  }
+  auto* idb_routing_layer = dynamic_cast<idb::IdbLayerRouting*>(idb_layout->get_layers()->find_layer(layer_name));
+  if (idb_routing_layer == nullptr) {
+    return spacing;
+  }
+  const int32_t eff_width = std::max(0, width);
+  const int32_t eff_prl = std::max(0, parallel_length);
+  if (idb_routing_layer->get_spacing_list() != nullptr) {
+    for (idb::IdbLayerSpacing* rule : idb_routing_layer->get_spacing_list()->get_spacing_list()) {
+      if (rule == nullptr) {
+        continue;
+      }
+      if (rule->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingDefault) {
+        spacing = std::max(spacing, rule->get_min_spacing());
+      } else if (rule->get_spacing_type() == idb::IdbLayerSpacingType::kSpacingRange
+                 && eff_width >= rule->get_min_width()
+                 && (rule->get_max_width() < 0 || eff_width <= rule->get_max_width())) {
+        spacing = std::max(spacing, rule->get_min_spacing());
+      }
+    }
+  }
+  if (const auto table = idb_routing_layer->get_spacing_table(); table != nullptr && table->is_parallel()) {
+    spacing = std::max(spacing, table->get_parallel_spacing(eff_width, eff_prl));
+  }
+  return spacing;
 }
 
 idb::IdbVia* FPInterface::buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment)

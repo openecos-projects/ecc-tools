@@ -916,6 +916,9 @@ class Wrapper::CtsClockIdbWriter
       idb_ignore_loads.push_back(idb_ignore_load);
     }
 
+    if (!idb_net->is_pdn()) {
+      idb_net->set_connect_type(idb::IdbConnectType::kClock);
+    }
     DetachIdbNetPins(_wrapper->_idb_design, idb_net);
     if (!AttachIdbPinToClockTreeNet(_wrapper->_idb_design, idb_net, idb_driver)) {
       _failure_reason = "clock_tree_driver_pin_connect_failed";

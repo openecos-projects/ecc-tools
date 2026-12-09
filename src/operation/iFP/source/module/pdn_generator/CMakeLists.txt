@@ -8,6 +8,7 @@ endif()
 
 add_library(ifp_pdn_generator
     ${IFP_MODULE}/pdn_generator/PDNGenerator.cpp
+    ${IFP_MODULE}/pdn_generator/IOCoreConnect.cpp
 )
 
 target_link_libraries(ifp_pdn_generator

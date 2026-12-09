@@ -425,6 +425,73 @@ bool testReplayObjectNames()
   return true;
 }
 
+bool testEdgeMacroBoundaryAndTapCoverage()
+{
+  // 1. Left-edge macro [2000, 5800] x [177000, 179000] leaves exposed top boundary
+  // [2000, 5800] (width 3800 in (rule=2000, 2*rule=4000)) on row y=176000, AND
+  // a second right-side macro [7600, 16000] x [176000, 179000] creates a narrow
+  // 1800-DBU channel [5800, 7600] (< tap_distance/2 = 2000) on odd row y=177000.
+  initFixture(0);
+  Database& database = FPDM.getDatabase();
+  Config& config = FPDM.getConfig();
+  config.tap_distance_micron = 4.0;
+  config.boundary_tap_rule_micron = 2.0;
+
+  database.get_instance_list().clear();
+  Instance left_macro;
+  left_macro.set_name("LEFT_EDGE_MACRO");
+  left_macro.set_macro(true);
+  left_macro.set_placed(true);
+  left_macro.set_coord(2000, 177000);
+  left_macro.set_width(3800);
+  left_macro.set_height(2000);
+  left_macro.set_bounding_rect(2000, 177000, 5800, 179000);
+  left_macro.get_placement_halo_rect().set_rect(2000, 177000, 5800, 179000);
+  database.get_instance_list().push_back(left_macro);
+
+  Instance right_macro;
+  right_macro.set_name("RIGHT_CHANNEL_MACRO");
+  right_macro.set_macro(true);
+  right_macro.set_placed(true);
+  right_macro.set_coord(7600, 176000);
+  right_macro.set_width(8400);
+  right_macro.set_height(3000);
+  right_macro.set_bounding_rect(7600, 176000, 16000, 179000);
+  right_macro.get_placement_halo_rect().set_rect(7600, 176000, 16000, 179000);
+  database.get_instance_list().push_back(right_macro);
+
+  FPPP.place();
+
+  // Check 1: Every site in [2000, 5800] at y=176000 must be covered (both bottom
+  // core edge and top exposed edge under LEFT_EDGE_MACRO).
+  int32_t covered_width_row0 = 0;
+  int32_t min_tap_dist_left = INT32_MAX;
+  int32_t min_tap_dist_right = INT32_MAX;
+  int32_t odd_channel_welltaps = 0;
+  for (const Instance& inst : database.get_instance_list()) {
+    if (inst.get_macro()) continue;
+    if (inst.get_y() == 176000 && inst.get_x() >= 2000 && inst.get_x() + inst.get_width() <= 5800) {
+      covered_width_row0 += inst.get_width();
+      if (inst.get_name().rfind("BNDRY_CAP_TAP_", 0) == 0) {
+        min_tap_dist_left = std::min(min_tap_dist_left, inst.get_x() - 2000);
+        min_tap_dist_right = std::min(min_tap_dist_right, 5800 - (inst.get_x() + inst.get_width()));
+      }
+    }
+    if (inst.get_y() == 177000 && inst.get_x() >= 5800 && inst.get_x() + inst.get_width() <= 7600
+        && inst.get_name().rfind("WELLTAP_", 0) == 0) {
+      ++odd_channel_welltaps;
+    }
+  }
+  bool passed = check(covered_width_row0 == 3800, "Exposed row interval under a core-edge macro must be 100% covered");
+  passed = check(min_tap_dist_left <= 2000 && min_tap_dist_right <= 2000,
+                 "Boundary tap placement on (rule, 2*rule) span must keep both ends within boundary_tap_rule")
+           && passed;
+  passed = check(odd_channel_welltaps >= 1,
+                 "Narrow isolated macro channel (< tap_distance/2) with non-tap side endcaps must get an internal WellTap")
+           && passed;
+  return passed;
+}
+
 }  // namespace ifp
 
 int main()
@@ -446,6 +513,7 @@ int main()
   passed = ifp::testSparseRowPlacedCell(2000) && passed;
   passed = ifp::testSparseRowPlacedCell(14800) && passed;
   passed = ifp::testReplayObjectNames() && passed;
+  passed = ifp::testEdgeMacroBoundaryAndTapCoverage() && passed;
   ifp::MacroPlacer::destroyInst();
   ifp::PhyPlacer::destroyInst();
   ifp::DataManager::destroyInst();

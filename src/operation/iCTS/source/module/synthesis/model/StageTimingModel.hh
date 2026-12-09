@@ -63,6 +63,9 @@ struct NetParasitics
   double physical_load_pf = 0.0;
   double timing_load_pf = 0.0;
   std::vector<double> elmore_ns;
+  // Additional physical coupling if all neighboring tracks along this route are occupied.
+  ClockWireCoupling remaining_coupling{};
+  [[nodiscard]] auto fullTrackLoadPf() const -> double { return physical_load_pf + remaining_coupling.physicalPf(); }
 };
 
 struct MasterTiming
@@ -100,6 +103,15 @@ struct ChildTiming
   EdgeValues worst_slew_ns{};
 };
 
+// Robust clock trunk wire-RC slew budget: driver output slew is bounded by
+// robust_slew_limit_ns (calibrated with zero wire RC), while wire RC slew
+// degradation at a trunk receiver pin stays within half of robust_slew_limit_ns
+// (keeping trunk stages gate-dominated and quadrature slew growth <= ~12%).
+[[nodiscard]] constexpr auto RobustTrunkWireSlewLimit(double robust_slew_limit_ns) -> double
+{
+  return 0.5 * robust_slew_limit_ns;
+}
+
 class StageTimingModel
 {
  public:
@@ -111,6 +123,7 @@ class StageTimingModel
   [[nodiscard]] auto stageDelay() const -> double { return _stage_delay_ns; }
   [[nodiscard]] auto bufferedDelayPerUm() const -> double { return _buffered_delay_ns_per_um; }
   [[nodiscard]] auto masters() const -> const std::vector<MasterTiming>& { return _masters; }
+  [[nodiscard]] auto unbufferedPortCapLimit(double source_cap_pf) const -> double;
 
   [[nodiscard]] auto characterize(const DriverMaster& driver, const ClockRouteSegmentRc& rc, double cap_limit_pf, double slew_limit_ns) const
       -> std::optional<MasterTiming>;

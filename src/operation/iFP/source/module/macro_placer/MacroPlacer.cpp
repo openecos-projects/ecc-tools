@@ -131,7 +131,7 @@ void MacroPlacer::buildMacroPlacementHalo(MPComParam& mp_com_param)
 void MacroPlacer::buildMacroRoutingHalo(MPComParam& mp_com_param)
 {
   Database& database = FPDM.getDatabase();
-  int32_t halo = FPUTIL.transMicronToDBU(mp_com_param.get_routing_halo_micron(), database.get_micron_dbu());
+  int32_t halo = std::max(0, FPUTIL.transMicronToDBU(mp_com_param.get_routing_halo_micron(), database.get_micron_dbu()));
   for (Instance* instance_ptr : _placed_macro_list) {
     Instance& instance = *instance_ptr;
     PlanarRect& macro_rect = instance.get_bounding_rect();

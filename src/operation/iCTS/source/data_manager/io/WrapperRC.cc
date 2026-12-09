@@ -271,8 +271,9 @@ auto Wrapper::queryConfiguredClockRouteSegmentRcAffine(const Config& config, con
   rc.timing_capacitance_per_um_pf = rc.capacitance_per_um_pf + 2.0 * edge_capacitance;
   const auto index = static_cast<std::size_t>(routing_layer - 1);
   if (technology != nullptr && index < technology->layers.size()) {
+    rc.configured_width_um = resolveWireWidth(config);
     rc.coupling_layer = DescribeClockWireCoupling(*technology, index);
-    rc.metal_width_um = static_cast<double>(std::llround(ClockWireWidthDbu(*technology, index, resolveWireWidth(config)))) / technology->dbu_per_um;
+    rc.metal_width_um = static_cast<double>(std::llround(ClockWireWidthDbu(*technology, index, rc.configured_width_um))) / technology->dbu_per_um;
   }
   return rc;
 }

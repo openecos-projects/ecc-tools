@@ -14,6 +14,7 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 
@@ -32,6 +33,7 @@
 #include "def_read.h"
 #include "def_service.h"
 #include "def_write.h"
+#include "idm.h"
 #include "lef_service.h"
 
 int main()
@@ -185,6 +187,93 @@ int main()
   assert(classified.get_physical_graph().get_io_supply_terminal_set() == expected_io);
   classified.get_physical_graph().reset();
   assert(classified.get_physical_graph().get_io_supply_terminal_set().empty());
+
+  // Two independent IDB views: the reference netlist and the layout are
+  // compared as separate designs, and the differences are reported. Matching
+  // views report none, so a clean result comes from a real comparison.
+  {
+    ilvs::DataManager::initInst();
+    ilvs::Database& database = LVSDM.getDatabase();
+    database.reset();
+
+    idb::IdbDesign netlist_design(&layout);
+    netlist_design.set_design_name("top");
+    idb::IdbPin* netlist_in = netlist_design.createOrFindIoPin("IN");
+    netlist_in->set_term()->set_name("IN");
+    idb::IdbInstance* netlist_u0 = netlist_design.get_instance_list()->add_instance("u0");
+    idb::IdbPin* netlist_u0_a = netlist_u0->addPin("A");
+    netlist_u0_a->set_term()->set_name("A");
+    idb::IdbNet* netlist_n1 = netlist_design.createOrFindNet("n1");
+    assert(netlist_design.connectPinToNet(netlist_in, netlist_n1));
+    assert(netlist_design.connectPinToNet(netlist_u0_a, netlist_n1));
+
+    idb::IdbDesign def_design(&layout);
+    def_design.set_design_name("top");
+    idb::IdbPin* def_in = def_design.createOrFindIoPin("IN");
+    def_in->set_term()->set_name("IN");
+    idb::IdbInstance* def_u0 = def_design.get_instance_list()->add_instance("u0");
+    idb::IdbPin* def_u0_b = def_u0->addPin("B");
+    def_u0_b->set_term()->set_name("B");
+    idb::IdbNet* def_n1 = def_design.createOrFindNet("n1");
+    assert(def_design.connectPinToNet(def_in, def_n1));
+    assert(def_design.connectPinToNet(def_u0_b, def_n1));
+    idb::IdbInstance* def_u1 = def_design.get_instance_list()->add_instance("u1");
+    idb::IdbPin* def_u1_a = def_u1->addPin("A");
+    def_u1_a->set_term()->set_name("A");
+
+    database.set_netlist_data(LVSI.wrapNetlistData(&netlist_design));
+    database.set_def_data(LVSI.wrapDefData(&def_design));
+    ilvs::EntityChecker::initInst();
+    LVSEC.check();
+    ilvs::EntityChecker::destroyInst();
+
+    ilvs::Summary& summary = database.get_summary();
+    assert(summary.ec_summary.io_difference_num == 0);
+    assert(summary.ec_summary.instance_difference_num == 1);
+    assert(summary.ec_summary.net_difference_num == 1);
+    bool found_terminal_mismatch = false;
+    for (ilvs::Violation& violation : summary.ec_summary.violation_list) {
+      if (violation.get_net_name() != "n1") {
+        continue;
+      }
+      const std::vector<std::string>& terminal_name_list = violation.get_terminal_name_list();
+      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A"))
+          && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
+    }
+    assert(found_terminal_mismatch);
+
+    database.set_def_data(LVSI.wrapDefData(&netlist_design));
+    database.get_summary().reset();
+    ilvs::EntityChecker::initInst();
+    LVSEC.check();
+    ilvs::EntityChecker::destroyInst();
+    assert(database.get_summary().ec_summary.io_difference_num == 0);
+    assert(database.get_summary().ec_summary.instance_difference_num == 0);
+    assert(database.get_summary().ec_summary.net_difference_num == 0);
+    ilvs::DataManager::destroyInst();
+  }
+
+  // One shared view would make the comparison vacuous: iLVS refuses it.
+  {
+    setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+    idb::IdbDefService* shared_service = new idb::IdbDefService(&layout);
+    shared_service->get_design()->set_design_name("top");
+    dmInst->set_idb_def_service(shared_service);
+    dmInst->set_idb_verilog_service(shared_service);
+    dmInst->get_config().set_def_path("shared.def");
+    bool refused = false;
+    try {
+      LVSI.wrapDatabase();
+    } catch (const std::runtime_error& error) {
+      refused = std::string(error.what()).find("independent") != std::string::npos;
+    }
+    assert(refused);
+    dmInst->set_idb_def_service(nullptr);
+    dmInst->set_idb_verilog_service(nullptr);
+    dmInst->get_config().set_def_path("");
+    delete shared_service;
+    unsetenv("ECC_LOGGER_THROW_ON_ERROR");
+  }
 
   // Unplaced signal IO pins share routing shapes with a placed CLASS PAD pin on
   // the same net, while unplaced IO pins on CORE-only nets remain open.

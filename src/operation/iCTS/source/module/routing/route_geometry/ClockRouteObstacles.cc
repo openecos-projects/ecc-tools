@@ -241,11 +241,16 @@ auto ClockRouteObstacles::plainConnection(const Point<int>& from, const Point<in
   return !needsDoor(from, from_is_pin) && !needsDoor(to, to_is_pin) && direct(from, to);
 }
 
-auto ClockRouteObstacles::contains(const Point<int>& point) const -> bool
+auto ClockRouteObstacles::containsWire(const Point<int>& point) const -> bool
 {
   const std::int64_t x = point.get_x();
   const std::int64_t y = point.get_y();
-  return (!verticalClear(x, y - 1, y) && !verticalClear(x, y, y + 1)) || (!horizontalClear(y, x - 1, x) && !horizontalClear(y, x, x + 1)) || !viaClear(point);
+  return (!verticalClear(x, y - 1, y) && !verticalClear(x, y, y + 1)) || (!horizontalClear(y, x - 1, x) && !horizontalClear(y, x, x + 1));
+}
+
+auto ClockRouteObstacles::contains(const Point<int>& point) const -> bool
+{
+  return containsWire(point) || !viaClear(point);
 }
 
 auto ClockRouteObstacles::projectOutside(const Point<int>& point) const -> Point<int>

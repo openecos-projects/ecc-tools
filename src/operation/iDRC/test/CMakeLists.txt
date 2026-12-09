@@ -19,6 +19,9 @@ add_test(NAME idrc_incremental COMMAND idrc_case_runner --incremental)
 # Four cases currently fail on known RuleValidator cluster-partition defects; see
 # "Known failing cases" in README.md.
 set(IDRC_CASE_LIST
+    cut_same_layer_spacing
+    cut_same_layer_spacing_control
+    cut_same_layer_spacing_same_net
     metal_short_abutting
     metal_short_on_cluster_boundary
     metal_short_on_cluster_boundary_control

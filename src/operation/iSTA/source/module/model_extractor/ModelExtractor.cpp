@@ -91,6 +91,9 @@ void ModelExtractor::buildCharacterizedPort(CharacterizedLibrary& tc_lib, Pin& p
 
 double ModelExtractor::getPortCapacitance(Pin& pin)
 {
+  if (pin.get_direction() == PinDirection::kOutput) {
+    return 0.0;
+  }
   Database& database = _database;
   if (pin.get_net_name().empty() || database.network().nets().count(pin.get_net_name()) == 0) {
     return 0.0;
@@ -114,6 +117,16 @@ double ModelExtractor::getPortCapacitance(Pin& pin)
       continue;
     }
     port_capacitance += timing_cell.get_port_map()[load_pin.get_pin_name()].get_capacitance();
+  }
+  if (const auto parasitic_it = database.parasitics().nets().find(net.get_net_name()); parasitic_it != database.parasitics().nets().end()) {
+    ParasiticNet& parasitic_net = parasitic_it->second;
+    if (parasitic_net.get_lumped_capacitance() > 0.0) {
+      port_capacitance += parasitic_net.get_lumped_capacitance();
+    } else {
+      for (const auto& [node_name, node] : parasitic_net.get_node_map()) {
+        port_capacitance += node.get_capacitance();
+      }
+    }
   }
   return port_capacitance;
 }

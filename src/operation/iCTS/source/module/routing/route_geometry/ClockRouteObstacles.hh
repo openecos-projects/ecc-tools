@@ -50,6 +50,7 @@ class ClockRouteObstacles
   auto direct(const Point<int>& from, const Point<int>& to) const -> bool;
   // A complete connection can use the plain path only if neither pin needs an access leg.
   auto plainConnection(const Point<int>& from, const Point<int>& to, bool from_is_pin, bool to_is_pin) const -> bool;
+  auto containsWire(const Point<int>& point) const -> bool;
   auto contains(const Point<int>& point) const -> bool;
   auto projectOutside(const Point<int>& point) const -> Point<int>;
   // The corner points of the shortest route from one point to the other, both included; two points
