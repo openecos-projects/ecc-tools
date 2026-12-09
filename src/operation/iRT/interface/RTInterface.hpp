@@ -17,6 +17,7 @@
 #pragma once
 
 #include <any>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -90,7 +91,14 @@ class RTInterface
   void initRT(std::map<std::string, std::any> config_map);
   void runERT(std::map<std::string, std::any> config_map);
   bool runRT();
-  enum class CheckpointStage : uint32_t { kPA = 1, kGR, kTA, kDR };
+  std::string checkGlobalRouteRegion(const std::array<int32_t, 4>& bbox);
+  enum class CheckpointStage : uint32_t
+  {
+    kPA = 1,
+    kGR,
+    kTA,
+    kDR
+  };
   static void saveStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
   static void loadStageCheckpoint(const std::filesystem::path& directory, CheckpointStage stage, Database& database, const Config& config);
   void destroyRT();
@@ -162,8 +170,8 @@ class RTInterface
                                           const std::set<ViolationType>& check_type_set, const std::vector<LayerRect>& check_region_list,
                                           const ids::VerificationOptions* options = nullptr, bool check_default_macro = false);
   void flattenDRCEnvironment(const std::vector<std::pair<EXTLayerRect*, bool>>& env_shape_list,
-                                        const std::map<int32_t, std::vector<std::pair<EXTLayerRect*, bool>>>& net_pin_shape_map,
-                                        std::vector<ids::Shape>& ids_env_shape_list);
+                             const std::map<int32_t, std::vector<std::pair<EXTLayerRect*, bool>>>& net_pin_shape_map,
+                             std::vector<ids::Shape>& ids_env_shape_list);
   void appendIDSShapes(int32_t net_idx, Segment<LayerCoord>& segment, std::vector<ids::Shape>& shape_list);
   ids::Shape getIDSShape(int32_t net_idx, LayerRect layer_rect, bool is_routing);
 #endif
@@ -174,14 +182,15 @@ class RTInterface
   friend class GlobalRouter;
   friend class DetailedRouter;
   friend struct DRRefinementImpl;
-  static void saveDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result,
-                               DRCheckpointMetadata metadata, DRMiddleCheckpoint* middle = nullptr);
+  static void saveDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result, DRCheckpointMetadata metadata,
+                               DRMiddleCheckpoint* middle = nullptr);
   static DRCheckpointMetadata loadDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result,
                                                DRMiddleCheckpoint* middle = nullptr);
   static void saveBaseGRCheckpoint(const std::filesystem::path& directory, const GlobalRouter& router);
   static void loadBaseGRCheckpoint(const std::filesystem::path& directory, GlobalRouter& router);
 
   static RTInterface* _rt_interface_instance;
+  bool _rt_initialized = false;
 
   RTInterface() = default;
   RTInterface(const RTInterface& other) = delete;
@@ -191,6 +200,7 @@ class RTInterface
   RTInterface& operator=(RTInterface&& other) = delete;
   // function
   void initRegionRoute();
+  bool runRouting(const std::array<int32_t, 4>* bbox, std::string& evidence);
   void initNetSteinerLengthMap();
   void destroyRT(bool write_result);
   void outputDef(const std::string& def_name);

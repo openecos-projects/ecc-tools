@@ -5,6 +5,47 @@
 #include "Utility.hpp"
 
 namespace irt {
+nlohmann::json GlobalRouter::regionOverflow(const std::array<int32_t, 4>& bbox) const
+{
+  auto& db = RTDM.getDatabase();
+  auto& axis = db.get_gcell_axis();
+  int64_t chip_edges = 0, region_edges = 0;
+  double chip_overflow = 0, peak = 0;
+  std::vector<std::string> layers;
+  for (int layer = grid_graph_.getBottomLayerIdx(); layer <= grid_graph_.getTopLayerIdx(); ++layer) {
+    const auto& edges = grid_graph_.getEdgeMap(layer);
+    bool affected = false;
+    for (int x = 0; x < edges.get_x_size(); ++x) {
+      for (int y = 0; y < edges.get_y_size(); ++y) {
+        if (!grid_graph_.hasWireEdge({x, y, layer}))
+          continue;
+        const double overflow = edges[x][y].getOverflow();
+        if (overflow <= GRParams::kEpsilon)
+          continue;
+        ++chip_edges;
+        chip_overflow += overflow;
+        const auto rect = RTUTIL.getRealRectByGCell(PlanarCoord(x, y), axis);
+        if (rect.get_ll_x() >= bbox[2] || rect.get_ur_x() <= bbox[0] || rect.get_ll_y() >= bbox[3] || rect.get_ur_y() <= bbox[1])
+          continue;
+        ++region_edges;
+        peak = std::max(peak, overflow);
+        affected = true;
+      }
+    }
+    if (affected)
+      layers.push_back(db.get_routing_layer_list().at(layer).get_layer_name());
+  }
+  return {{"stage", "global_routing"},
+          {"bbox_dbu", bbox},
+          {"dbu_per_um", db.get_micron_dbu()},
+          {"units", "tracks"},
+          {"region_overflow_edges", region_edges},
+          {"region_max_overflow", peak},
+          {"affected_layers", layers},
+          {"chip_overflow_edges", chip_edges},
+          {"chip_total_overflow", chip_overflow}};
+}
+
 void GlobalRouter::captureReplay(std::string_view phase, nlohmann::json metrics) const
 {
   ecc::replay::guarded([&] {
