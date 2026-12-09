@@ -860,6 +860,47 @@ int main()
     assert(custom_nl_wrapped.get_instance_name_set().count(R"(u_lit\[0\])") == 1);
   }
 
+  // Placed cell master LEF OBS shapes are wrapped with same-cell PIN ports carved out.
+  {
+    idb::IdbLayout obs_layout;
+    obs_layout.initDie(0, 0, 1000, 1000);
+    auto* m1 = obs_layout.get_layers()->set_layer("MET1", "ROUTING");
+    m1->set_id(1);
+    auto* master = obs_layout.get_cell_master_list()->set_cell_master("MACRO_OBS");
+    master->set_width(100);
+    master->set_height(100);
+    auto* term = master->add_term(nullptr);
+    term->set_name("A");
+    auto* port = term->add_port(nullptr);
+    auto* pin_shape = port->add_layer_shape();
+    pin_shape->set_layer(m1);
+    pin_shape->add_rect(20, 20, 40, 40);
+    auto* obs = master->add_obs(nullptr);
+    auto* obs_layer = obs->add_obs_layer(nullptr);
+    obs_layer->get_shape()->set_layer(m1);
+    obs_layer->get_shape()->add_rect(0, 0, 100, 100);
+
+    idb::IdbDesign obs_design(&obs_layout);
+    obs_design.set_design_name("obs_top");
+    auto* placed = obs_design.createInstance("u_placed", "MACRO_OBS");
+    placed->set_status_placed();
+    placed->set_orient(idb::IdbOrient::kN_R0, false);
+    placed->set_coodinate(100, 200);
+    auto* unplaced = obs_design.createInstance("u_unplaced", "MACRO_OBS");
+    unplaced->set_status_unplaced();
+
+    ilvs::DefData obs_def = LVSI.wrapDefData(&obs_design);
+    const auto& obs_shapes = obs_def.get_physical_graph().get_obstacle_shape_list();
+    assert(obs_shapes.size() == 4);
+    for (const auto& item : obs_shapes) {
+      assert(obs_def.get_physical_graph().get_obs_instance_name(item.obs_instance_id) == "u_placed");
+      const auto& s = item.shape;
+      bool overlaps_carved_pin = std::max(s.get_ll_x(), 120) < std::min(s.get_ur_x(), 140)
+                                 && std::max(s.get_ll_y(), 220) < std::min(s.get_ur_y(), 240);
+      assert(!overlaps_carved_pin);
+    }
+  }
+
   ilvs::LVSInterface::destroyInst();
   return 0;
 }

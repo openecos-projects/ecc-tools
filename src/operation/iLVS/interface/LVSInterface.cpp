@@ -766,6 +766,7 @@ void LVSInterface::wrapDefRoutingData(idb::IdbDesign* design, DefData& def_data)
   wrapSpecialNetWireData(design, def_data);
   wrapNetViaData(design, def_data);
   wrapSpecialNetViaData(design, def_data);
+  wrapObstacleData(design, def_data);
 }
 
 void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data)
@@ -1352,6 +1353,132 @@ void LVSInterface::wrapSpecialNetViaData(idb::IdbDesign* design, DefData& def_da
           }
         }
       }
+    }
+  }
+}
+
+void LVSInterface::wrapObstacleData(idb::IdbDesign* design, DefData& def_data)
+{
+  if (design == nullptr || design->get_instance_list() == nullptr) {
+    return;
+  }
+
+  struct Box2D
+  {
+    int32_t ll_x, ll_y, ur_x, ur_y;
+  };
+  struct MasterObsRect
+  {
+    int32_t layer_idx;
+    Box2D box;
+  };
+  auto to_box = [](const idb::IdbRect& r) -> Box2D {
+    return {std::min(r.get_low_x(), r.get_high_x()), std::min(r.get_low_y(), r.get_high_y()), std::max(r.get_low_x(), r.get_high_x()),
+            std::max(r.get_low_y(), r.get_high_y())};
+  };
+  auto subtract_boxes = [](const Box2D& initial, const std::vector<Box2D>& cutouts) {
+    std::vector<Box2D> pieces;
+    if (initial.ll_x < initial.ur_x && initial.ll_y < initial.ur_y) {
+      pieces.push_back(initial);
+    }
+    std::vector<Box2D> next_pieces;
+    for (const Box2D& cut : cutouts) {
+      if (pieces.empty() || cut.ll_x >= cut.ur_x || cut.ll_y >= cut.ur_y) {
+        continue;
+      }
+      next_pieces.clear();
+      for (const Box2D& p : pieces) {
+        int32_t ix0 = std::max(p.ll_x, cut.ll_x), iy0 = std::max(p.ll_y, cut.ll_y);
+        int32_t ix1 = std::min(p.ur_x, cut.ur_x), iy1 = std::min(p.ur_y, cut.ur_y);
+        if (ix0 >= ix1 || iy0 >= iy1) {
+          next_pieces.push_back(p);
+          continue;
+        }
+        if (p.ll_x < ix0) {
+          next_pieces.push_back({p.ll_x, p.ll_y, ix0, p.ur_y});
+        }
+        if (ix1 < p.ur_x) {
+          next_pieces.push_back({ix1, p.ll_y, p.ur_x, p.ur_y});
+        }
+        if (p.ll_y < iy0) {
+          next_pieces.push_back({ix0, p.ll_y, ix1, iy0});
+        }
+        if (iy1 < p.ur_y) {
+          next_pieces.push_back({ix0, iy1, ix1, p.ur_y});
+        }
+      }
+      pieces.swap(next_pieces);
+    }
+    return pieces;
+  };
+  auto build_master_obs = [&](idb::IdbCellMaster* master) {
+    std::unordered_map<int32_t, std::vector<Box2D>> pin_boxes_by_layer;
+    for (idb::IdbTerm* term : master->get_term_list()) {
+      for (idb::IdbPort* port : (term == nullptr ? std::vector<idb::IdbPort*>{} : term->get_port_list())) {
+        for (idb::IdbLayerShape* shape : (port == nullptr ? std::vector<idb::IdbLayerShape*>{} : port->get_layer_shape())) {
+          if (shape == nullptr || shape->get_layer() == nullptr || !shape->get_layer()->is_routing()) {
+            continue;
+          }
+          auto& boxes = pin_boxes_by_layer[shape->get_layer()->get_id()];
+          for (idb::IdbRect* rect : shape->get_rect_list()) {
+            if (rect != nullptr) {
+              boxes.push_back(to_box(*rect));
+            }
+          }
+        }
+      }
+    }
+    std::vector<MasterObsRect> result;
+    const std::vector<Box2D> empty_cuts;
+    for (idb::IdbObs* obs : master->get_obs_list()) {
+      if (obs == nullptr) {
+        continue;
+      }
+      for (idb::IdbObsLayer* obs_layer : obs->get_obs_layer_list()) {
+        idb::IdbLayerShape* shape = obs_layer == nullptr ? nullptr : obs_layer->get_shape();
+        if (shape == nullptr || shape->get_layer() == nullptr || !shape->get_layer()->is_routing()) {
+          continue;
+        }
+        int32_t layer_idx = shape->get_layer()->get_id();
+        auto pin_iter = pin_boxes_by_layer.find(layer_idx);
+        const auto& cutouts = pin_iter == pin_boxes_by_layer.end() ? empty_cuts : pin_iter->second;
+        for (idb::IdbRect* rect : shape->get_rect_list()) {
+          if (rect != nullptr) {
+            for (const Box2D& piece : subtract_boxes(to_box(*rect), cutouts)) {
+              result.push_back({layer_idx, piece});
+            }
+          }
+        }
+      }
+    }
+    return result;
+  };
+
+  PhysicalGraph& physical_graph = def_data.get_physical_graph();
+  std::unordered_map<idb::IdbCellMaster*, std::vector<MasterObsRect>> master_obs_cache;
+  for (idb::IdbInstance* instance : design->get_instance_list()->get_instance_list()) {
+    if (instance == nullptr || !instance->has_placed() || instance->is_unplaced()) {
+      continue;
+    }
+    idb::IdbCellMaster* master = instance->get_cell_master();
+    idb::IdbCoordinate<int32_t>* coord = instance->get_coordinate();
+    if (master == nullptr || coord == nullptr || master->get_obs_list().empty()) {
+      continue;
+    }
+    auto [cache_iter, inserted] = master_obs_cache.try_emplace(master);
+    if (inserted) {
+      cache_iter->second = build_master_obs(master);
+    }
+    if (cache_iter->second.empty()) {
+      continue;
+    }
+    int32_t obs_instance_id = physical_graph.getOrCreateObsInstanceId(getNormalizedInstanceName(instance->get_name()));
+    idb::IdbOrientTransform db_transform(instance->get_orient(), coord, master->get_width(), master->get_height());
+    for (const MasterObsRect& master_obs : cache_iter->second) {
+      idb::IdbRect transformed(master_obs.box.ll_x, master_obs.box.ll_y, master_obs.box.ur_x, master_obs.box.ur_y);
+      transformed.moveByStep(coord->get_x(), coord->get_y());
+      db_transform.transformRect(&transformed);
+      physical_graph.addObstacleShape(wrapShape(master_obs.layer_idx, transformed), obs_instance_id);
     }
   }
 }

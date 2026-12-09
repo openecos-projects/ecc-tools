@@ -178,6 +178,8 @@ void buildDefData(ilvs::Database& database)
   physical_graph.get_component_shape_ref_map()[42] = {{connected_net_id, 0}};
   physical_graph.get_component_shape_ref_map()[300] = {{power_net_id, 0}, {ground_net_id, 0}};
   physical_graph.get_short_component_id_list() = {42, 300};
+  physical_graph.get_short_marker_list() = {{std::min(connected_net_id, open_net_id), std::max(connected_net_id, open_net_id), -1, makeShape(2, 0, 20, 30, 22)},
+                                            {std::min(power_net_id, ground_net_id), std::max(power_net_id, ground_net_id), -1, makeShape(9, 500, 490, 510, 510)}};
   physical_graph.set_optimized_component_data_valid(true);
   buildPGComponentFixture(physical_graph);
   database.set_def_data(std::move(def_data));
@@ -498,8 +500,8 @@ int test_pg_connectivity()
          supplies();
          wire("VSS", makeRoutingShape(9, 105, 499, 530, 501));
          check(1, 0, 1);
-         expectReport("Power VDD", 1, 2, 1, 3);
-         expectReport("Power VSS", 0, 1, 0, 1);
+         expectReport("Power VDD", 1, 2, 0, 3);
+         expectReport("Power VSS", 0, 2, 0, 1);
          auto report = nlohmann::json::parse(
              getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
          auto open = std::find_if(report.at("violations").begin(), report.at("violations").end(), [](const auto& violation) {
@@ -566,9 +568,63 @@ int test_pg_connectivity()
 
          supplies();
          check(1, 0, 3);
-         expectReport("Routing", 0, 2, 2, 4);
-         expectReport("Power VDD", 1, 2, 0, 2);
+         expectReport("Routing", 0, 1, 3, 4);
+         expectReport("Power VDD", 1, 1, 0, 2);
          expectReport("Power VSS", 0, 1, 0, 1);
+       }},
+      {"marker_mode_splits_multi_stripe_pg_crossings_and_obstacle_shorts", [] {
+         auto& def_nets = LVSDM.getDatabase().get_def_data().get_net_map();
+         def_nets["sig_trunk"] = makeNet({"U1/A"});
+         def_nets["sig_victim_a"] = makeNet({"U2/A"});
+         def_nets["sig_victim_b"] = makeNet({"U3/A"});
+         def_nets["sig_obs"] = makeNet({"U4/A"});
+         def_nets["sig_clean"] = makeNet({"U5/A"});
+
+         for (int idx = 0; idx < 4; ++idx) {
+           int x0 = 100 + idx * 50;
+           terminal("VDD", "U_PG" + std::to_string(idx) + "/VDD", makeRoutingShape(9, x0, 490, x0 + 10, 510));
+         }
+         terminal("VSS", "U_PG0/VSS", makeRoutingShape(9, 520, 490, 540, 510));
+         for (int idx = 0; idx < 4; ++idx) {
+           int x0 = 100 + idx * 50;
+           via("VDD", 9, 10, x0, 490, x0 + 10, 510);
+         }
+         wire("VDD", makeRoutingShape(10, 90, 495, 500, 505));
+         supplies();
+         // Single rogue wire crossing 4 disjoint VDD stripes -> 4 Power VDD markers.
+         wire("rogue_tie", makeRoutingShape(9, 90, 498, 280, 502));
+
+         // Single signal trunk touching two different signal victims + one cell OBS blockage -> 3 Routing markers.
+         terminal("sig_victim_a", "U2/A", makeRoutingShape(1, 100, 100, 120, 120));
+         terminal("sig_victim_b", "U3/A", makeRoutingShape(1, 200, 100, 220, 120));
+         wire("sig_trunk", makeRoutingShape(1, 90, 108, 230, 112));
+         // Two touching OBS boxes on U_obs overlapped by sig_obs wire -> merged into 1 ShortMarker island.
+         int32_t obs_id = graph().getOrCreateObsInstanceId("U_obs");
+         graph().addObstacleShape(makeShape(1, 300, 100, 310, 120), obs_id);
+         graph().addObstacleShape(makeShape(1, 310, 100, 320, 120), obs_id);
+         // Boundary-only touch on another OBS must NOT report a positive-area blockage short.
+         int32_t flush_obs_id = graph().getOrCreateObsInstanceId("U_flush");
+         graph().addObstacleShape(makeShape(1, 300, 112, 320, 130), flush_obs_id);
+         wire("sig_obs", makeRoutingShape(1, 305, 108, 315, 112));
+
+         check(0, 0, 2);
+         expectReport("Routing", 0, 3, 2, 5);
+         expectReport("Power VDD", 0, 4, 0, 4);
+         expectReport("Power VSS", 0, 0, 1, 1);
+
+         auto report = nlohmann::json::parse(
+             getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
+         int obs_violation_num = 0;
+         for (const auto& violation : report.at("violations")) {
+           if (violation.at("type") == "RoutingShort" && violation.contains("instance")) {
+             ++obs_violation_num;
+             expect(violation.at("instance") == "U_obs", "unexpected obstacle short instance");
+             expect(violation.at("shapes").size() == 1, "merged obstacle island should emit one marker shape");
+             expect(violation.at("shapes")[0].at("rect") == nlohmann::json::array({305, 108, 315, 112}),
+                    "unexpected merged obstacle short bounds");
+           }
+         }
+         expect(obs_violation_num == 1, "expected exactly one merged obstacle short violation");
        }},
       {"report_deduplicates_shared_global_component_shapes_across_pg_opens", [] {
          terminal("VDD", "ISL1/VDD", makeRoutingShape(9, 100, 100, 110, 110));
