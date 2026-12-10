@@ -284,11 +284,12 @@ SummaryLayers FeatureBuilder::buildSummaryLayers()
 
   for (auto special_net : idb_design->get_special_net_list()->get_net_list()) {
     for (auto special_wire : special_net->get_wire_list()->get_wire_list()) {
-      for (auto special_segment : special_wire->get_segment_list()) {
+      for (auto special_segment : special_wire->segments()) {
         if (special_segment->is_via()) {
           auto via = special_segment->get_via();
           if (via == nullptr) {
-            ECCLOG.warn(ecc::Loc::current(), "Skip malformed special via segment on net ", special_net->get_net_name(), ": missing via object.");
+            ECCLOG.warn(ecc::Loc::current(), "Skip malformed special via segment on net ", special_net->get_net_name(),
+                        ": missing via object.");
             continue;
           }
 

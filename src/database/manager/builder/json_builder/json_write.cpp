@@ -31,13 +31,15 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
 #include "json_write.h"
+
 #include <fstream>
-#include <string>
 #include <sstream>
+#include <string>
+
 #include "../../../data/design/IdbDesign.h"
 #include "omp.h"
+#include "utility/logger/Logger.hpp"
 
 vector<string> discard;
 namespace idb {
@@ -52,21 +54,21 @@ Gds2JsonWrite::~Gds2JsonWrite()
 {
 }
 
-void set_discard(string option){
-  
+void set_discard(string option)
+{
   std::istringstream iss(option);
   std::string element;
-  
+
   while (std::getline(iss, element, '/')) {
-      discard.push_back(element);
+    discard.push_back(element);
   }
-  
+
   // for (const auto& ele : discard) {
   //     ECCLOG.info(ecc::Loc::current(), ele);
   // }
 }
 
-bool Gds2JsonWrite::writeDb(const char* file,string option)
+bool Gds2JsonWrite::writeDb(const char* file, string option)
 {
   _writer.init(file, &_json);
 
@@ -78,7 +80,7 @@ bool Gds2JsonWrite::writeDb(const char* file,string option)
 
   writeChip();
 
-  return _writer.finish(0,discard);
+  return _writer.finish(0, discard);
 }
 
 bool Gds2JsonWrite::writeChip()
@@ -108,46 +110,40 @@ bool Gds2JsonWrite::writeChip()
 
 std::map<string, int> activated_layers;
 
-void Gds2JsonWrite::activate_layer(IdbLayers* layer_list){
-
+void Gds2JsonWrite::activate_layer(IdbLayers* layer_list)
+{
   for (auto element : discard) {
-    if(element == "met"){
+    if (element == "met") {
       for (unsigned int i = 0; i < layer_list->get_layers().size(); i++) {
         if (layer_list->get_layers()[i]->get_name().find("met") == 0)
           activated_layers[layer_list->get_layers()[i]->get_name()] = i;
       }
-    }
-    else if(element == "via"){
+    } else if (element == "via") {
       for (unsigned int i = 0; i < layer_list->get_layers().size(); i++) {
         if (layer_list->get_layers()[i]->get_name().find("via") == 0)
           activated_layers[layer_list->get_layers()[i]->get_name()] = i;
       }
-    }
-    else if(element == "li"){
+    } else if (element == "li") {
       for (unsigned int i = 0; i < layer_list->get_layers().size(); i++) {
         if (layer_list->get_layers()[i]->get_name().find("li") == 0)
           activated_layers[layer_list->get_layers()[i]->get_name()] = i;
       }
-    }
-    else if(element == "mcon"){
+    } else if (element == "mcon") {
       for (unsigned int i = 0; i < layer_list->get_layers().size(); i++) {
         if (layer_list->get_layers()[i]->get_name().find("mcon") == 0)
           activated_layers[layer_list->get_layers()[i]->get_name()] = i;
       }
-    }
-    else if(element == "nwell"){
+    } else if (element == "nwell") {
       for (unsigned int i = 0; i < layer_list->get_layers().size(); i++) {
         if (layer_list->get_layers()[i]->get_name().find("nwell") == 0)
           activated_layers[layer_list->get_layers()[i]->get_name()] = i;
       }
-    }
-    else if(element == "pwell"){
+    } else if (element == "pwell") {
       for (unsigned int i = 0; i < layer_list->get_layers().size(); i++) {
         if (layer_list->get_layers()[i]->get_name().find("pwell") == 0)
           activated_layers[layer_list->get_layers()[i]->get_name()] = i;
       }
-    }
-    else if(element == "null"){
+    } else if (element == "null") {
       activated_layers["null"] = 0;
     }
   }
@@ -155,21 +151,21 @@ void Gds2JsonWrite::activate_layer(IdbLayers* layer_list){
 
 bool Gds2JsonWrite::write_layer()
 {
-  unsigned int i=0;
+  unsigned int i = 0;
   IdbLayout* layout = _def_service->get_layout();
   auto layer_list = layout->get_layers();
   vector<string> layer_name;
-  
+
   activate_layer(layer_list);
-  
+
   for (; i < layer_list->get_layers().size(); i++) {
     IdbLayer* lay = (layer_list->get_layers())[i];
     // if(activated_layers.find(lay->get_name())!=activated_layers.end()){
-      layer_name.push_back(lay->get_name());
-      // num++;
+    layer_name.push_back(lay->get_name());
+    // num++;
     // }
   }
-  _writer.write_layerinfo(layer_name, 1,i); 
+  _writer.write_layerinfo(layer_name, 1, i);
   return true;
 }
 
@@ -415,7 +411,6 @@ void Gds2JsonWrite::packRect(JsonStruct* json_struct, IdbRect* rect, IdbLayer* l
   auto layer_list = layout->get_layers();
   int32_t order = layer == nullptr ? layer_list->get_bottom_routing_layer()->get_order() : layer->get_order();
   packRect(json_struct, rect, order);
-
 }
 
 void Gds2JsonWrite::packRect(JsonStruct* json_struct, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer)
@@ -469,7 +464,7 @@ void Gds2JsonWrite::packPin(JsonStruct* json_struct, IdbPin* pin)
 /// @param point_1
 /// @param point_2
 void Gds2JsonWrite::packSegment(JsonStruct* json_struct, IdbLayerRouting* routing_layer, IdbCoordinate<int32_t>* point_1,
-                               IdbCoordinate<int32_t>* point_2, int32_t width)
+                                IdbCoordinate<int32_t>* point_2, int32_t width)
 {
   int32_t routing_width = width > 0 ? width : routing_layer->get_width();
 
@@ -491,8 +486,9 @@ void Gds2JsonWrite::packSegment(JsonStruct* json_struct, IdbLayerRouting* routin
     ur_y = std::max(point_1->get_y(), point_2->get_y()) + routing_width / 2;
   } else {
     // only support horizontal & vertical direction
-    ECCLOG.warn(ecc::Loc::current(), "Error...Regular segment only support horizontal & "
-                 "vertical direction... ");
+    ECCLOG.warn(ecc::Loc::current(),
+                "Error...Regular segment only support horizontal & "
+                "vertical direction... ");
   }
 
   packRect(json_struct, ll_x, ll_y, ur_x, ur_y, routing_layer);
@@ -526,7 +522,7 @@ int32_t Gds2JsonWrite::write_row()
 
 int32_t Gds2JsonWrite::write_component()
 {
-  static int num=0;
+  static int num = 0;
   IdbDesign* design = _def_service->get_design();  // Def
   IdbInstanceList* instance_list = design->get_instance_list();
   if (instance_list == nullptr || instance_list->get_num() == 0) {
@@ -539,13 +535,13 @@ int32_t Gds2JsonWrite::write_component()
 
   omp_lock_t lck;
   omp_init_lock(&lck);
-// #pragma omp parallel for schedule(dynamic)
+  // #pragma omp parallel for schedule(dynamic)
 
   for (IdbInstance* instance : instance_list->get_instance_list()) {
     string name = "Instance_" + instance->get_name();
 
-    //support sref expension
-    srefHash.emplace(name,num++);
+    // support sref expension
+    srefHash.emplace(name, num++);
 
     omp_set_lock(&lck);
 
@@ -564,14 +560,13 @@ int32_t Gds2JsonWrite::write_component()
     }
 
     /// obs
- for (auto obs_shape : instance->get_obs_box_list()) {
-      packLayerShape(json_struct, obs_shape);  
-  }
+    for (auto obs_shape : instance->get_obs_box_list()) {
+      packLayerShape(json_struct, obs_shape);
+    }
     omp_set_lock(&lck);
 
     /// @brief add to json
     addStruct(json_struct);
-    
 
     omp_unset_lock(&lck);
 
@@ -696,7 +691,7 @@ int32_t Gds2JsonWrite::write_specialnet_wire_segment(JsonStruct* json_struct, Id
 
 int32_t Gds2JsonWrite::write_specialnet_wire(JsonStruct* json_struct, IdbSpecialWire* wire)
 {
-  for (IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+  for (IdbSpecialWireSegment* segment : wire->segments()) {
     write_specialnet_wire_segment(json_struct, segment);
   }
 
@@ -714,7 +709,7 @@ int32_t Gds2JsonWrite::write_special_net()
   omp_lock_t lck;
   omp_init_lock(&lck);
 
-// #pragma omp parallel for schedule(dynamic)
+  // #pragma omp parallel for schedule(dynamic)
 
   for (IdbSpecialNet* special_net : special_net_list->get_net_list()) {
     omp_set_lock(&lck);
@@ -762,7 +757,7 @@ int32_t Gds2JsonWrite::write_net()
   omp_lock_t lck;
   omp_init_lock(&lck);
 
-// #pragma omp parallel for schedule(dynamic)
+  // #pragma omp parallel for schedule(dynamic)
 
   for (IdbNet* net : net_list->get_net_list()) {
     omp_set_lock(&lck);

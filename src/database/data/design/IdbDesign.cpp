@@ -117,7 +117,7 @@ IdbDesign::IdbDesign(IdbLayout* layout)
 
   //  _row = new IdbRow();
 
-  _instance_list = new IdbInstanceList();
+  _instance_list = new IdbInstanceList(true);
   _io_pin_list = new IdbPins();
   _net_list = new IdbNetList();
   _via_list = new IdbVias();
@@ -276,7 +276,14 @@ IdbInstance* IdbDesign::createInstance(const std::string& inst_name, const std::
   }
 
   IdbCellMaster* cell_master = _layout->get_cell_master_list()->find_cell_master(master_name);
-  if (cell_master == nullptr) {
+  return createInstance(inst_name, cell_master, type, status, orient, coord_x, coord_y, policy);
+}
+
+IdbInstance* IdbDesign::createInstance(const std::string& inst_name, IdbCellMaster* cell_master, IdbInstanceType type,
+                                       IdbPlacementStatus status, IdbOrient orient, int32_t coord_x, int32_t coord_y,
+                                       IdbCreatePolicy policy)
+{
+  if (cell_master == nullptr || _instance_list == nullptr || inst_name.empty()) {
     return nullptr;
   }
 
@@ -355,8 +362,8 @@ bool IdbDesign::replaceInstanceMaster(const std::string& inst_name, const std::s
   };
 
   std::vector<PinConnection> pin_connections;
-  if (preserve_connection && instance->get_pin_list() != nullptr) {
-    for (auto* pin : instance->get_pin_list()->get_pin_list()) {
+  if (preserve_connection && instance->get_existing_pin_list() != nullptr) {
+    for (auto* pin : instance->get_existing_pin_list()->get_pin_list()) {
       if (pin == nullptr) {
         continue;
       }
@@ -371,17 +378,17 @@ bool IdbDesign::replaceInstanceMaster(const std::string& inst_name, const std::s
     }
   }
 
-  if (instance->get_pin_list() != nullptr) {
-    std::vector<IdbPin*> old_pins = instance->get_pin_list()->get_pin_list();
+  if (instance->get_existing_pin_list() != nullptr) {
+    std::vector<IdbPin*> old_pins = instance->get_existing_pin_list()->get_pin_list();
     for (auto* pin : old_pins) {
       disconnectPinFromNet(pin);
       disconnectPinFromSpecialNet(pin);
     }
-    instance->get_pin_list()->reset();
+    instance->get_existing_pin_list()->reset();
   }
 
   instance->set_cell_master(cell_master);
-  if (preserve_connection && instance->get_pin_list() != nullptr) {
+  if (preserve_connection && instance->get_existing_pin_list() != nullptr) {
     for (const auto& connection : pin_connections) {
       IdbPin* new_pin = nullptr;
       if (!connection.term_name.empty()) {
@@ -442,7 +449,7 @@ bool IdbDesign::removeInstanceSafe(const std::string& inst_name)
     return false;
   }
 
-  std::vector<IdbPin*> pin_list = instance->get_pin_list()->get_pin_list();
+  std::vector<IdbPin*> pin_list = instance->get_existing_pin_list()->get_pin_list();
   for (auto* pin : pin_list) {
     disconnectPinFromNet(pin);
     disconnectPinFromSpecialNet(pin);
@@ -599,6 +606,9 @@ bool IdbDesign::connectPinToNet(IdbPin* pin, IdbNet* net)
     return false;
   }
 
+  if (pin->get_net() == net && (pin->is_io_pin() ? net->has_io_pin(pin) : net->has_instance_pin(pin))) {
+    return true;
+  }
   if (pin->get_net() != nullptr && pin->get_net() != net) {
     disconnectPinFromNet(pin);
   }

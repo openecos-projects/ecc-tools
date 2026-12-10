@@ -18,9 +18,9 @@
 
 #include <bit>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <cstdlib>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -66,10 +66,14 @@ constexpr auto kBaseGRCheckpointName = "basegr.ckpt";
 const char* checkpointName(CheckpointStage stage)
 {
   switch (stage) {
-    case CheckpointStage::kPA: return "pa.ckpt";
-    case CheckpointStage::kGR: return "gr.ckpt";
-    case CheckpointStage::kTA: return "ta.ckpt";
-    case CheckpointStage::kDR: return "dr.ckpt";
+    case CheckpointStage::kPA:
+      return "pa.ckpt";
+    case CheckpointStage::kGR:
+      return "gr.ckpt";
+    case CheckpointStage::kTA:
+      return "ta.ckpt";
+    case CheckpointStage::kDR:
+      return "dr.ckpt";
   }
   throw std::invalid_argument("Invalid routing checkpoint stage");
 }
@@ -81,8 +85,7 @@ class CheckpointIO
   using Stream = std::conditional_t<Reading, std::ifstream, std::ofstream>;
   static constexpr bool reading = Reading;
 
-  explicit CheckpointIO(const std::filesystem::path& path)
-      : _path(path), _stream(path, std::ios::binary), _buffer(1 << 20)
+  explicit CheckpointIO(const std::filesystem::path& path) : _path(path), _stream(path, std::ios::binary), _buffer(1 << 20)
   {
     if (!_stream) {
       fail("cannot open file");
@@ -142,10 +145,7 @@ class CheckpointIO
     }
   }
 
-  [[noreturn]] void fail(const char* reason) const
-  {
-    throw std::runtime_error("Routing checkpoint " + _path.string() + ": " + reason);
-  }
+  [[noreturn]] void fail(const char* reason) const { throw std::runtime_error("Routing checkpoint " + _path.string() + ": " + reason); }
 
  private:
   std::filesystem::path _path;
@@ -187,11 +187,9 @@ void checkpointHeader(IO& io, uint32_t stage, Database& db, const Config& config
   const auto& die = db.get_die().get_real_rect();
   if (io.value(magic) != magic || io.value(version) != version || io.value(stage) != stage
       || io.value(static_cast<uint64_t>(db.get_net_list().size())) != db.get_net_list().size() || io.value(pin_count) != pin_count
-      || io.value(die.get_ll_x()) != die.get_ll_x() || io.value(die.get_ll_y()) != die.get_ll_y()
-      || io.value(die.get_ur_x()) != die.get_ur_x() || io.value(die.get_ur_y()) != die.get_ur_y()
-      || io.value(config.bottom_routing_layer_idx) != config.bottom_routing_layer_idx
-      || io.value(config.top_routing_layer_idx) != config.top_routing_layer_idx
-      || io.value(kCheckpointMultiAPMode) != kCheckpointMultiAPMode) {
+      || io.value(die.get_ll_x()) != die.get_ll_x() || io.value(die.get_ll_y()) != die.get_ll_y() || io.value(die.get_ur_x()) != die.get_ur_x()
+      || io.value(die.get_ur_y()) != die.get_ur_y() || io.value(config.bottom_routing_layer_idx) != config.bottom_routing_layer_idx
+      || io.value(config.top_routing_layer_idx) != config.top_routing_layer_idx || io.value(kCheckpointMultiAPMode) != kCheckpointMultiAPMode) {
     io.fail("stage, version, or design fingerprint mismatch");
   }
 }
@@ -369,9 +367,7 @@ template <typename IO>
 void checkpointDetailedState(IO& io, Database& db)
 {
   checkpointRoutes(io, db.get_net_detailed_result_map());
-  checkpointMap(io, db.get_net_detailed_patch_map(), [](IO& stream, auto& patches) {
-    checkpointVector(stream, patches, 36, checkpointPatch<IO>);
-  });
+  checkpointMap(io, db.get_net_detailed_patch_map(), [](IO& stream, auto& patches) { checkpointVector(stream, patches, 36, checkpointPatch<IO>); });
   auto& tree = db.get_violation_rtree();
   const auto count = io.count(tree.size(), 42);
   if constexpr (IO::reading) {
@@ -459,8 +455,8 @@ void checkpointBaseGRPayload(IO& io, auto& grid, auto& nets, const GRParams& par
   const auto net_count = static_cast<uint64_t>(nets.size());
   constexpr uint8_t tiered_reserve = 1;
   const auto layer_balance = static_cast<uint8_t>(params.enable_layer_balance);
-  if (io.value(x_size) != x_size || io.value(y_size) != y_size || io.value(net_count) != net_count
-      || io.value(tiered_reserve) != tiered_reserve || io.value(layer_balance) != layer_balance) {
+  if (io.value(x_size) != x_size || io.value(y_size) != y_size || io.value(net_count) != net_count || io.value(tiered_reserve) != tiered_reserve
+      || io.value(layer_balance) != layer_balance) {
     io.fail("base GR grid, net count, or routing flags mismatch");
   }
 
@@ -494,9 +490,8 @@ void checkpointBaseGRPayload(IO& io, auto& grid, auto& nets, const GRParams& par
       previous = id;
     }
   } else {
-    const auto has_state = [](const GRWireEdge& edge) {
-      return std::bit_cast<uint64_t>(edge.reserved_supply) != 0 || std::bit_cast<uint64_t>(edge.routing_demand) != 0;
-    };
+    const auto has_state
+        = [](const GRWireEdge& edge) { return std::bit_cast<uint64_t>(edge.reserved_supply) != 0 || std::bit_cast<uint64_t>(edge.routing_demand) != 0; };
     size_t edge_count = 0;
     visit_edges([&](const auto&, const auto& edge) { edge_count += has_state(edge); });
     io.count(edge_count, edge_bytes);
@@ -511,9 +506,7 @@ void checkpointBaseGRPayload(IO& io, auto& grid, auto& nets, const GRParams& par
     });
   }
 
-  const auto has_coord = [&](const PlanarCoord& coord) {
-    return coord.get_x() >= 0 && coord.get_x() < x_size && coord.get_y() >= 0 && coord.get_y() < y_size;
-  };
+  const auto has_coord = [&](const PlanarCoord& coord) { return coord.get_x() >= 0 && coord.get_x() < x_size && coord.get_y() >= 0 && coord.get_y() < y_size; };
   const auto has_layer = [&](int32_t layer) { return bottom <= layer && layer <= top; };
   const auto checkpoint_tree = [&](auto& tree) {
     checkpointVector(io, tree.wire_list, 6 * sizeof(int32_t), [&](IO& stream, auto& wire) {
@@ -570,7 +563,7 @@ void saveCheckpoint(const std::filesystem::path& path, auto payload)
   }
 }
 
-}
+}  // namespace
 
 // public
 
@@ -684,7 +677,16 @@ bool RTInterface::runRT()
   const char* resume_env = std::getenv("ECC_RT_RESUME_FROM");
   std::string resume = resume_env ? resume_env : "";
   std::ranges::transform(resume, resume.begin(), [](unsigned char c) { return std::tolower(c); });
-  enum { kPinAccess, kBaseGR, kGlobalRoute, kTrackAssign, kDetailedRoute, kSpacingOpt, kEnd };
+  enum
+  {
+    kPinAccess,
+    kBaseGR,
+    kGlobalRoute,
+    kTrackAssign,
+    kDetailedRoute,
+    kSpacingOpt,
+    kEnd
+  };
   constexpr std::array<std::string_view, kEnd> stages{"pa", "basegr", "gr", "ta", "dr", "so"};
   constexpr std::array<std::string_view, kEnd> resume_stages{"", "gr", "gr_refine", "ta", "dr", "so"};
   const auto start = std::ranges::find(resume_stages, resume) - resume_stages.begin();
@@ -1385,7 +1387,7 @@ void RTInterface::wrapObstacleList()
     // special net
     for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
       for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
-        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
+        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->segments()) {
           if (idb_segment->is_via()) {
             idb::IdbViaMaster* via_master = idb_segment->get_via()->get_instance();
             total_routing_obstacle_num += via_master->get_top_layer_shape()->get_rect_list().size();
@@ -1557,7 +1559,7 @@ void RTInterface::wrapObstacleList()
     // special net
     for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
       for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
-        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
+        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->segments()) {
           if (idb_segment->is_via()) {
             idb::IdbVia* idb_via = idb_segment->get_via();
             idb::IdbViaMaster* via_master = idb_via->get_instance();
@@ -1685,8 +1687,8 @@ void RTInterface::wrapMacroList()
     idb::IdbCellMaster* idb_cell_master = idb_instance->get_cell_master();
     if (idb_cell_master->has_macro_property()) {
       for (idb::macro::ObsSpacing& obs_spacing : idb_cell_master->get_macro_property()->get_obs_spacing_list()) {
-        RTLOG.info(Loc::current(), "macro ", idb_cell_master->get_name(), " obs spacing ", obs_spacing.get_layer()->get_name(),
-                   " = ", obs_spacing.get_min_spacing());
+        RTLOG.info(Loc::current(), "macro ", idb_cell_master->get_name(), " obs spacing ", obs_spacing.get_layer()->get_name(), " = ",
+                   obs_spacing.get_min_spacing());
       }
     } else {
       RTLOG.info(Loc::current(), "macro ", idb_cell_master->get_name(), " obs spacing is empty!");
@@ -1745,8 +1747,7 @@ void RTInterface::wrapMacroObsList()
       macro_obs_layer.is_routing = obs_box->get_layer()->is_routing();
       macro_obs_layer.min_spacing = obs_spacing->get_min_spacing();
       idb::IdbRect bounding_box = obs_box->get_bounding_box();
-      macro_obs_layer.bounding_box
-          = PlanarRect(bounding_box.get_low_x(), bounding_box.get_low_y(), bounding_box.get_high_x(), bounding_box.get_high_y());
+      macro_obs_layer.bounding_box = PlanarRect(bounding_box.get_low_x(), bounding_box.get_low_y(), bounding_box.get_high_x(), bounding_box.get_high_y());
       for (idb::IdbRect* rect : obs_box->get_rect_list()) {
         macro_obs_layer.obs_rect_list.emplace_back(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
       }

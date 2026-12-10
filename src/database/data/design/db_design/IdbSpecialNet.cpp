@@ -29,10 +29,11 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-#include "utility/logger/Logger.hpp"
 #include "IdbSpecialNet.h"
 
 #include <algorithm>
+
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
@@ -164,7 +165,7 @@ int32_t IdbSpecialNet::get_layer_width(string layer_name)
   }
 
   for (IdbSpecialWire* wire : _wire_list->get_wire_list()) {
-    for (IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+    for (IdbSpecialWireSegment* segment : wire->segments()) {
       /// find the first segment that is type of stripe and on the layer name
       if ((segment->is_line()) && segment->get_layer()->get_name() == layer_name) {
         return segment->get_route_width();
@@ -229,7 +230,7 @@ void IdbSpecialNetList::initEdge(IdbLayers* layers)
     }
 
     for (IdbSpecialWire* wire : net->get_wire_list()->get_wire_list()) {
-      for (IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+      for (IdbSpecialWireSegment* segment : wire->segments()) {
         /// only use the stripe wire to calculate the coordinate
         if (segment->get_point_list().size() < _POINT_MAX_ || !(segment->is_tripe() || segment->is_follow_pin())) {
           continue;

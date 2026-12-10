@@ -200,11 +200,12 @@ class IdbDesign
   IdbPin* createOrFindIoPin(const std::string& pin_name, IdbCreatePolicy policy = IdbCreatePolicy::kReturnExisting);
   bool removeIoPinSafe(const std::string& pin_name);
   bool removeIoPinSafe(IdbPin* pin);
-  IdbInstance* createInstance(const std::string& inst_name, const std::string& master_name,
-                              IdbInstanceType type = IdbInstanceType::kNone,
-                              IdbPlacementStatus status = IdbPlacementStatus::kNone,
-                              IdbOrient orient = IdbOrient::kNone, int32_t coord_x = 0, int32_t coord_y = 0,
-                              IdbCreatePolicy policy = IdbCreatePolicy::kReturnExisting);
+  IdbInstance* createInstance(const std::string& inst_name, const std::string& master_name, IdbInstanceType type = IdbInstanceType::kNone,
+                              IdbPlacementStatus status = IdbPlacementStatus::kNone, IdbOrient orient = IdbOrient::kNone,
+                              int32_t coord_x = 0, int32_t coord_y = 0, IdbCreatePolicy policy = IdbCreatePolicy::kReturnExisting);
+  IdbInstance* createInstance(const std::string& inst_name, IdbCellMaster* cell_master, IdbInstanceType type = IdbInstanceType::kNone,
+                              IdbPlacementStatus status = IdbPlacementStatus::kNone, IdbOrient orient = IdbOrient::kNone,
+                              int32_t coord_x = 0, int32_t coord_y = 0, IdbCreatePolicy policy = IdbCreatePolicy::kReturnExisting);
   bool placeInstance(const std::string& inst_name, int32_t coord_x, int32_t coord_y, IdbOrient orient,
                      IdbPlacementStatus status = IdbPlacementStatus::kPlaced);
   bool replaceInstanceMaster(const std::string& inst_name, const std::string& master_name, bool preserve_connection = true);
@@ -250,6 +251,7 @@ class IdbDesign
   bool connectIOPinToPowerStripe(std::vector<IdbCoordinate<int32_t>*>& point_list, IdbLayer* layer);
   bool connectPowerStripe(std::vector<IdbCoordinate<int32_t>*>& point_list, std::string net_name, std::string layer_name);
   std::vector<std::string> m_instID2Name;
+
  private:
   std::string _version = "5.8";
   std::string _design_name;

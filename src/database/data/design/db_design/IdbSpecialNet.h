@@ -121,6 +121,7 @@ class IdbSpecialNet
   const vector<string>& get_pin_string_list() const { return _pin_string_list; }
 
   // setter
+  const string& get_net_name_ref() const { return _net_name; }
   void set_net_name(string name) { _net_name = name; }
   void set_connect_type(IdbConnectType type) { _connect_type = type; }
   void set_connect_type(string type);

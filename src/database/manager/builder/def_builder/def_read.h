@@ -27,14 +27,13 @@
         There is a def builder to build data structure from def.
  *
  */
-#include "utility/logger/Logger.hpp"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-#include <iostream>
 #include <cstdint>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +42,7 @@
 #include "def_service.h"
 #include "defiAlias.hpp"
 #include "defrReader.hpp"
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
@@ -90,6 +90,7 @@ class DefRead
   static int32_t netCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data);
   static int32_t netEndCallback(defrCallbackType_e type, void*, defiUserData data);
   static int32_t specialNetBeginCallback(defrCallbackType_e type, int def_num, defiUserData data);
+  static int32_t specialNetPathCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data);
   static int32_t specialNetCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data);
   static int32_t specialNetEndCallback(defrCallbackType_e type, void*, defiUserData data);
 
@@ -123,10 +124,13 @@ class DefRead
   int32_t parse_component_number(int32_t def_component_num);
   int32_t parse_component(defiComponent* def_component);
   int32_t parse_net_number(int32_t def_net_num);
-  int32_t parse_net(defiNet* def_net);
+  int32_t parse_net(defiNet* def_net, bool special_section = false);
   int32_t parse_special_net(defiNet* def_net);
   int32_t parse_pdn(defiNet* def_net);
-  int32_t parse_pdn_wire(defiNet* def_net, IdbSpecialWireList* wire_list);
+  void parse_regular_path(defiPath* path, IdbRegularWireSegment* segment, bool warn = true);
+  void parse_special_paths(defiNet* def_net);
+  bool append_simple_via(defiPath* path, IdbSpecialWire& wire);
+  void reset_special_paths();
   int32_t parse_pdn_rects(defiNet* def_net, IdbSpecialWireList* wire_list);
   int32_t parse_pin_number(int32_t def_pin_num);
   int32_t parse_pin(defiPin* def_pin);
@@ -189,5 +193,17 @@ class DefRead
   std::string _file_path;
   std::optional<DefReadError> _last_error;
   std::vector<std::string> _pending_group_members;
+
+  struct SpecialPathWire
+  {
+    std::unique_ptr<IdbSpecialWire> wire;
+    // The SPECIALNETS USE clause may follow the wire. Keep the regular-net
+    // interpretation only for paths whose tokens cannot be recovered from a simple via.
+    std::vector<std::pair<size_t, std::unique_ptr<IdbRegularWireSegment>>> regular_paths;
+  };
+  std::vector<SpecialPathWire> _special_path_wires;
+  IdbSpecialWireList _special_rects;
+  bool _continue_special_wire = false;
+  bool _special_has_unmodeled_routing = false;
 };
 }  // namespace idb

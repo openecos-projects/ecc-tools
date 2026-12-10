@@ -29,7 +29,6 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-#include "utility/logger/Logger.hpp"
 #include "IdbVias.h"
 
 #include <limits.h>
@@ -39,13 +38,13 @@
 
 #include "../db_layout/IdbLayer.h"
 #include "IdbViaMaster.h"
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
 IdbVia::IdbVia()
 {
   _name = "";
-  _coordinate = new IdbCoordinate<int32_t>();
   _master_instance = nullptr;
 }
 
@@ -60,11 +59,17 @@ void IdbVia::clear()
     delete _master_instance;
     _master_instance = nullptr;
   }
+}
 
-  if (_coordinate != nullptr) {
-    delete _coordinate;
-    _coordinate = nullptr;
+void IdbVia::set_name(string name)
+{
+  if (name == _name) {
+    return;
   }
+  if (_owner != nullptr) {
+    _owner->invalidate_index();
+  }
+  _name = std::move(name);
 }
 
 IdbViaMaster* IdbVia::get_instance()
@@ -82,7 +87,7 @@ IdbVia* IdbVia::clone()
   via_new->_name = _name;
   via_new->_master_instance = _master_instance;  //_via_instance->clone();
   via_new->_b_master_clone = true;
-  via_new->_coordinate->set_xy(_coordinate->get_x(), _coordinate->get_y());
+  via_new->_coordinate = _coordinate;
 
   return via_new;
 }
@@ -96,7 +101,7 @@ void IdbVia::set_instance(IdbViaMaster* instance)
   _master_instance = instance;
   _b_master_clone = false;
   if (_master_instance != nullptr && !_master_instance->get_name().empty()) {
-    _name = _master_instance->get_name();
+    set_name(_master_instance->get_name());
   }
 }
 
@@ -108,7 +113,7 @@ void IdbVia::set_instance_reference(IdbViaMaster* instance)
   _master_instance = instance;
   _b_master_clone = true;
   if (_master_instance != nullptr && !_master_instance->get_name().empty()) {
-    _name = _master_instance->get_name();
+    set_name(_master_instance->get_name());
   }
 }
 
@@ -120,7 +125,7 @@ void IdbVia::reset_instance(IdbViaMaster* instance)
 void IdbVia::set_coordinate(IdbCoordinate<int32_t>* point)
 {
   if (point != nullptr) {
-    _coordinate->set_xy(point->get_x(), point->get_y());
+    _coordinate.set_xy(point->get_x(), point->get_y());
   }
   //   set_bounding_box();
 }
@@ -147,7 +152,7 @@ void IdbVia::set_coordinate(IdbCoordinate<int32_t>* point)
 
 IdbLayerShape IdbVia::get_bottom_layer_shape()
 {
-  if (_master_instance == nullptr || _coordinate == nullptr) {
+  if (_master_instance == nullptr) {
     return IdbLayerShape();
   }
   IdbLayerShape* layer_shape = _master_instance->get_bottom_layer_shape();
@@ -157,7 +162,7 @@ IdbLayerShape IdbVia::get_bottom_layer_shape()
 
   IdbLayerShape via_shape;
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  via_shape.moveToLocation(&_coordinate);
 
   return via_shape;
 }
@@ -170,7 +175,7 @@ IdbRect IdbVia::get_bottom_bounding_box()
 
 IdbLayerShape IdbVia::get_top_layer_shape()
 {
-  if (_master_instance == nullptr || _coordinate == nullptr) {
+  if (_master_instance == nullptr) {
     return IdbLayerShape();
   }
   IdbLayerShape* layer_shape = _master_instance->get_top_layer_shape();
@@ -180,7 +185,7 @@ IdbLayerShape IdbVia::get_top_layer_shape()
 
   IdbLayerShape via_shape;
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  via_shape.moveToLocation(&_coordinate);
 
   return via_shape;
 }
@@ -194,7 +199,7 @@ IdbRect IdbVia::get_top_bounding_box()
 IdbLayerShape IdbVia::get_cut_layer_shape()
 {
   IdbLayerShape via_shape(IdbLayerShapeType::kVia);
-  if (_master_instance == nullptr || _coordinate == nullptr) {
+  if (_master_instance == nullptr) {
     return via_shape;
   }
 
@@ -204,15 +209,20 @@ IdbLayerShape IdbVia::get_cut_layer_shape()
   }
 
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  via_shape.moveToLocation(&_coordinate);
 
   return via_shape;
 }
 
 IdbRect IdbVia::get_cut_bounding_box()
 {
-  IdbLayerShape layer_shape = get_cut_layer_shape();
-  return layer_shape.get_bounding_box();
+  auto* cut_shape = _master_instance == nullptr ? nullptr : _master_instance->get_cut_layer_shape();
+  if (cut_shape == nullptr || cut_shape->get_rect_list().empty()) {
+    return IdbLayerShape(IdbLayerShapeType::kVia).get_bounding_box();
+  }
+  auto bounds = cut_shape->get_bounding_box();
+  bounds.moveByStep(_coordinate.get_x(), _coordinate.get_y());
+  return bounds;
 }
 
 bool IdbVia::isIntersection(IdbRect rect, IdbLayer* layer)
@@ -221,7 +231,8 @@ bool IdbVia::isIntersection(IdbRect rect, IdbLayer* layer)
     return false;
   }
   IdbLayerShape layer_bootom = get_bottom_layer_shape();
-  if (layer_bootom.get_layer() != nullptr && layer->compareLayer(layer_bootom.get_layer()) && rect.isIntersection(layer_bootom.get_bounding_box())) {
+  if (layer_bootom.get_layer() != nullptr && layer->compareLayer(layer_bootom.get_layer())
+      && rect.isIntersection(layer_bootom.get_bounding_box())) {
     return true;
   }
   IdbLayerShape layer_top = get_top_layer_shape();
@@ -242,23 +253,44 @@ IdbVias::IdbVias()
 
 IdbVias::~IdbVias()
 {
-  for (IdbVia* via : _via_list) {
-    if (via != nullptr) {
-      delete via;
-      via = nullptr;
-    }
+  reset();
+}
+
+void IdbVias::reset()
+{
+  _via_index.clear();
+  for (auto* via : _via_list) {
+    delete via;
+  }
+  _via_list.clear();
+  _num_vias = 0;
+  _index_dirty = false;
+}
+
+void IdbVias::swap(IdbVias& other)
+{
+  _via_list.swap(other._via_list);
+  _via_index.swap(other._via_index);
+  std::swap(_num_vias, other._num_vias);
+  std::swap(_index_dirty, other._index_dirty);
+  for (auto* via : _via_list) {
+    via->_owner = this;
+  }
+  for (auto* via : other._via_list) {
+    via->_owner = &other;
   }
 }
 
-IdbVia* IdbVias::find_via(const string& name)
+IdbVia* IdbVias::find_via(std::string_view name)
 {
-  for (IdbVia* via : _via_list) {
-    if (via->get_name() == name) {
-      return via;
+  if (_index_dirty) {
+    for (auto* via : _via_list) {
+      _via_index.try_emplace(via->get_name(), via);
     }
+    _index_dirty = false;
   }
-
-  return nullptr;
+  const auto it = _via_index.find(name);
+  return it == _via_index.end() ? nullptr : it->second;
 }
 
 IdbVia* IdbVias::find_via(size_t index)
@@ -317,6 +349,10 @@ IdbVia* IdbVias::add_via(IdbVia* via)
     pVia = new IdbVia();
   }
   _via_list.emplace_back(pVia);
+  pVia->_owner = this;
+  if (!_index_dirty) {
+    _via_index.try_emplace(pVia->get_name(), pVia);
+  }
   _num_vias++;
 
   return pVia;
@@ -328,8 +364,7 @@ IdbVia* IdbVias::add_via(string name)
   if (pVia == nullptr) {
     pVia = new IdbVia();
     pVia->set_name(name);
-    _via_list.emplace_back(pVia);
-    _num_vias++;
+    add_via(pVia);
   }
 
   return pVia;

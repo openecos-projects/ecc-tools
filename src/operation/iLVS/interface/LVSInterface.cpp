@@ -69,8 +69,7 @@ std::string unescapeBusDelimiters(std::string_view name, char left_delim, char r
   return out;
 }
 
-std::unordered_map<std::string, std::string> buildCollisionSafeRenameMap(const std::vector<std::string>& raw_names, char left_delim,
-                                                                         char right_delim)
+std::unordered_map<std::string, std::string> buildCollisionSafeRenameMap(const std::vector<std::string>& raw_names, char left_delim, char right_delim)
 {
   std::unordered_set<std::string> unique_raw_names(raw_names.begin(), raw_names.end());
   std::unordered_map<std::string, size_t> target_counts;
@@ -118,8 +117,7 @@ struct LVSInterface::DesignNameNormalizer
 
   DesignNameNormalizer(idb::IdbDesign* design, const idb::IdbBusBitChars* bus_bit_chars)
   {
-    const idb::IdbBusBitChars* effective_bus_chars
-        = bus_bit_chars != nullptr ? bus_bit_chars : (design != nullptr ? design->get_bus_bit_chars() : nullptr);
+    const idb::IdbBusBitChars* effective_bus_chars = bus_bit_chars != nullptr ? bus_bit_chars : (design != nullptr ? design->get_bus_bit_chars() : nullptr);
     if (effective_bus_chars != nullptr) {
       left_delimiter = effective_bus_chars->getLeftDelimiter();
       right_delimiter = effective_bus_chars->getRightDelimiter();
@@ -387,8 +385,7 @@ void LVSInterface::wrapDatabase()
   LVSLOG.info(Loc::current(), "Installed iLVS IDB views", transfer_monitor.getStatsInfo());
   LVSLOG.info(Loc::current(), "Wrapped direct iLVS IDB views: netlist_nets=", database.get_netlist_data().get_net_map().size(),
               " def_nets=", database.get_def_data().get_net_map().size(),
-              " def_routing_nets=", database.get_def_data().get_physical_graph().get_net_routing_graph_list().size(), ".",
-              wrap_monitor.getStatsInfo());
+              " def_routing_nets=", database.get_def_data().get_physical_graph().get_net_routing_graph_list().size(), ".", wrap_monitor.getStatsInfo());
 }
 
 NetlistData LVSInterface::wrapNetlistData(idb::IdbDesign* design, const idb::IdbBusBitChars* bus_bit_chars)
@@ -596,8 +593,7 @@ ConnectType LVSInterface::getRegularNetConnectType(idb::IdbDesign* design, idb::
       }
     }
   }
-  const bool has_special_nets
-      = design != nullptr && design->get_special_net_list() != nullptr && !design->get_special_net_list()->get_net_list().empty();
+  const bool has_special_nets = design != nullptr && design->get_special_net_list() != nullptr && !design->get_special_net_list()->get_net_list().empty();
   bool has_untyped_io_term = false;
   if (idb::IdbPins* io_pins = idb_net->get_io_pins(); io_pins != nullptr) {
     for (idb::IdbPin* pin : io_pins->get_pin_list()) {
@@ -608,8 +604,7 @@ ConnectType LVSInterface::getRegularNetConnectType(idb::IdbDesign* design, idb::
         has_power_term = true;
       } else if (term->is_ground()) {
         has_ground_term = true;
-      } else if (!has_special_nets
-                 && (term->get_type() == idb::IdbConnectType::kSignal || term->get_type() == idb::IdbConnectType::kNone)) {
+      } else if (!has_special_nets && (term->get_type() == idb::IdbConnectType::kSignal || term->get_type() == idb::IdbConnectType::kNone)) {
         has_untyped_io_term = true;
       } else {
         has_non_pg_term = true;
@@ -895,8 +890,7 @@ bool LVSInterface::isExternalPadSignalPin(idb::IdbPin* pin)
 
   int32_t pin_max_order = -1;
   for (idb::IdbLayerShape* layer_shape : pin->get_port_box_list()) {
-    if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing()
-        && !layer_shape->get_rect_list().empty()) {
+    if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing() && !layer_shape->get_rect_list().empty()) {
       pin_max_order = std::max<int32_t>(pin_max_order, layer_shape->get_layer()->get_order());
     }
   }
@@ -914,8 +908,7 @@ bool LVSInterface::isExternalPadSignalPin(idb::IdbPin* pin)
         continue;
       }
       for (idb::IdbLayerShape* layer_shape : port->get_layer_shape()) {
-        if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing()
-            && !layer_shape->get_rect_list().empty()) {
+        if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing() && !layer_shape->get_rect_list().empty()) {
           cell_max_signal_order = std::max<int32_t>(cell_max_signal_order, layer_shape->get_layer()->get_order());
         }
       }
@@ -927,8 +920,7 @@ bool LVSInterface::isExternalPadSignalPin(idb::IdbPin* pin)
         continue;
       }
       for (idb::IdbLayerShape* layer_shape : candidate_pin->get_port_box_list()) {
-        if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing()
-            && !layer_shape->get_rect_list().empty()) {
+        if (layer_shape != nullptr && layer_shape->get_layer() != nullptr && layer_shape->get_layer()->is_routing() && !layer_shape->get_rect_list().empty()) {
           cell_max_signal_order = std::max<int32_t>(cell_max_signal_order, layer_shape->get_layer()->get_order());
         }
       }
@@ -987,8 +979,7 @@ void LVSInterface::wrapNetWireData(idb::IdbDesign* design, DefData& def_data)
                   int32_t ur_y = point_high->get_y() + segment->get_point_ext(point_high).value_or(routing_width / 2);
                   wire_rect.set_rect(ll_x, ll_y, ll_x + routing_width, ur_y);
                 } else {
-                  wire_rect = idb::IdbRect(point_1->get_x(), point_1->get_y(), point_2->get_x(), point_2->get_y(),
-                                           std::max(routing_width, 1));
+                  wire_rect = idb::IdbRect(point_1->get_x(), point_1->get_y(), point_2->get_x(), point_2->get_y(), std::max(routing_width, 1));
                 }
                 appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), wire_rect));
               }
@@ -1086,8 +1077,7 @@ void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t
     }
     if ((is_power_net || is_ground_net) && pin->get_instance() != nullptr) {
       auto* master = pin->get_instance()->get_cell_master();
-      if (master != nullptr
-          && (master->is_io_cell() || (master->is_endcap() && master->get_site() != nullptr && master->get_site()->is_pad_site()))) {
+      if (master != nullptr && (master->is_io_cell() || (master->is_endcap() && master->get_site() != nullptr && master->get_site()->is_pad_site()))) {
         physical_graph.get_io_supply_terminal_set().insert(terminal_name);
       }
     }
@@ -1269,16 +1259,15 @@ void LVSInterface::wrapSpecialNetWireData(idb::IdbDesign* design, DefData& def_d
           if (wire == nullptr) {
             continue;
           }
-          for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+          for (idb::IdbSpecialWireSegment* segment : wire->segments()) {
             if (segment == nullptr || segment->get_layer() == nullptr || !segment->get_layer()->is_routing()) {
               continue;
             }
             const auto& point_list = segment->get_point_list();
             if (point_list.size() >= 2) {
               auto* routing_layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
-              int32_t routing_width = segment->get_route_width() > 0
-                                          ? segment->get_route_width()
-                                          : (routing_layer == nullptr ? 0 : std::max(routing_layer->get_width(), 0));
+              int32_t routing_width
+                  = segment->get_route_width() > 0 ? segment->get_route_width() : (routing_layer == nullptr ? 0 : std::max(routing_layer->get_width(), 0));
               for (size_t idx = 0; idx + 1 < point_list.size(); ++idx) {
                 idb::IdbCoordinate<int32_t>* point_1 = point_list[idx];
                 idb::IdbCoordinate<int32_t>* point_2 = point_list[idx + 1];
@@ -1309,8 +1298,7 @@ void LVSInterface::wrapSpecialNetWireData(idb::IdbDesign* design, DefData& def_d
                   int32_t ur_y = point_high->get_y() + ext_high;
                   wire_rect.set_rect(ll_x, ll_y, ll_x + routing_width, ur_y);
                 } else {
-                  wire_rect = idb::IdbRect(point_1->get_x(), point_1->get_y(), point_2->get_x(), point_2->get_y(),
-                                           std::max(routing_width, 1));
+                  wire_rect = idb::IdbRect(point_1->get_x(), point_1->get_y(), point_2->get_x(), point_2->get_y(), std::max(routing_width, 1));
                 }
                 appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), wire_rect));
               }
@@ -1345,7 +1333,7 @@ void LVSInterface::wrapSpecialNetViaData(idb::IdbDesign* design, DefData& def_da
           if (wire == nullptr) {
             continue;
           }
-          for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+          for (idb::IdbSpecialWireSegment* segment : wire->segments()) {
             if (segment != nullptr && segment->is_via()) {
               wrapRoutingDataVia(segment->get_via(), *routing_graph);
             }

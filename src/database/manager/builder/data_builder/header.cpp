@@ -263,13 +263,13 @@ std::string via_master_generate_signature(IdbViaMasterGenerate* generate)
   std::ostringstream oss;
   oss << generate->get_rule_name() << '|'
       << (generate->get_rule_generate() == nullptr ? std::string() : generate->get_rule_generate()->get_name()) << '|'
-      << generate->get_cut_size_x() << ',' << generate->get_cut_size_y() << '|'
-      << layer_name(generate->get_layer_bottom()) << ',' << layer_name(generate->get_layer_cut()) << ',' << layer_name(generate->get_layer_top())
-      << '|' << generate->get_cut_spcing_x() << ',' << generate->get_cut_spcing_y() << '|'
-      << generate->get_enclosure_bottom_x() << ',' << generate->get_enclosure_bottom_y() << ',' << generate->get_enclosure_top_x() << ','
-      << generate->get_enclosure_top_y() << '|' << generate->get_cut_rows() << ',' << generate->get_cut_cols() << '|'
-      << generate->get_original_offset_x() << ',' << generate->get_original_offset_y() << '|' << generate->get_offset_bottom_x() << ','
-      << generate->get_offset_bottom_y() << ',' << generate->get_offset_top_x() << ',' << generate->get_offset_top_y() << '|';
+      << generate->get_cut_size_x() << ',' << generate->get_cut_size_y() << '|' << layer_name(generate->get_layer_bottom()) << ','
+      << layer_name(generate->get_layer_cut()) << ',' << layer_name(generate->get_layer_top()) << '|' << generate->get_cut_spcing_x() << ','
+      << generate->get_cut_spcing_y() << '|' << generate->get_enclosure_bottom_x() << ',' << generate->get_enclosure_bottom_y() << ','
+      << generate->get_enclosure_top_x() << ',' << generate->get_enclosure_top_y() << '|' << generate->get_cut_rows() << ','
+      << generate->get_cut_cols() << '|' << generate->get_original_offset_x() << ',' << generate->get_original_offset_y() << '|'
+      << generate->get_offset_bottom_x() << ',' << generate->get_offset_bottom_y() << ',' << generate->get_offset_top_x() << ','
+      << generate->get_offset_top_y() << '|';
   for (auto* rect : generate->get_cut_rect_list()) {
     oss << rect_signature(rect) << ';';
   }
@@ -284,8 +284,8 @@ std::string via_master_signature(IdbViaMaster* master)
     return "null";
   }
   std::ostringstream oss;
-  oss << master->get_name() << '|' << master->is_default() << '|' << static_cast<int>(master->get_type()) << '|'
-      << master->get_cut_rows() << ',' << master->get_cut_cols() << '|' << rect_signature(master->get_cut_rect()) << '|'
+  oss << master->get_name() << '|' << master->is_default() << '|' << static_cast<int>(master->get_type()) << '|' << master->get_cut_rows()
+      << ',' << master->get_cut_cols() << '|' << rect_signature(master->get_cut_rect()) << '|'
       << via_master_generate_signature(master->get_master_generate()) << '|';
   for (auto* fixed : master->get_master_fixed_list()) {
     oss << layer_name(fixed == nullptr ? nullptr : fixed->get_layer()) << ':';
@@ -875,8 +875,8 @@ IdbVia* read_via(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules,
   }
   auto* via = new IdbVia();
   via->set_name(reader.read_string());
-  if (auto* coord = read_coord(reader)) {
-    via->set_coordinate(coord);
+  if (std::unique_ptr<IdbCoordinate<int32_t>> coord(read_coord(reader)); coord) {
+    via->set_coordinate(coord.get());
   }
   via->set_instance(read_via_master(reader, layers, rules));
   if (auto* matched_master = find_matching_via_master(known_vias, via)) {
@@ -908,7 +908,8 @@ void write_regular_wire_segment(BinaryWriter& writer, IdbRegularWireSegment* seg
   }
 }
 
-IdbRegularWireSegment* read_regular_wire_segment(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules, IdbVias* known_vias = nullptr)
+IdbRegularWireSegment* read_regular_wire_segment(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules,
+                                                 IdbVias* known_vias = nullptr)
 {
   if (!reader.read_bool()) {
     return nullptr;
@@ -996,7 +997,8 @@ void write_special_wire_segment(BinaryWriter& writer, IdbSpecialWireSegment* seg
   }
 }
 
-IdbSpecialWireSegment* read_special_wire_segment(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules, IdbVias* known_vias = nullptr)
+IdbSpecialWireSegment* read_special_wire_segment(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules,
+                                                 IdbVias* known_vias = nullptr)
 {
   if (!reader.read_bool()) {
     return nullptr;
@@ -1036,14 +1038,14 @@ void write_special_wire(BinaryWriter& writer, IdbSpecialWire* wire)
   }
   writer.write_enum(wire->get_wire_state());
   writer.write_string(wire->get_shiled_name());
-  auto& segments = wire->get_segment_list();
-  writer.write(static_cast<uint64_t>(segments.size()));
-  for (auto* segment : segments) {
+  writer.write(static_cast<uint64_t>(wire->get_num()));
+  for (auto* segment : wire->segments()) {
     write_special_wire_segment(writer, segment);
   }
 }
 
-IdbSpecialWire* read_special_wire(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules, IdbVias* known_vias = nullptr)
+IdbSpecialWire* read_special_wire(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules, IdbVias* design_vias,
+                                  IdbVias* layout_vias)
 {
   if (!reader.read_bool()) {
     return nullptr;
@@ -1053,10 +1055,33 @@ IdbSpecialWire* read_special_wire(BinaryReader& reader, IdbLayers* layers, IdbVi
   wire->set_shield_name(reader.read_string());
   uint64_t segment_count = 0;
   reader.read(segment_count);
+  wire->init(segment_count);
   for (uint64_t i = 0; i < segment_count; ++i) {
-    if (auto* segment = read_special_wire_segment(reader, layers, rules, known_vias)) {
-      wire->add_segment(segment);
+    std::unique_ptr<IdbSpecialWireSegment> segment(read_special_wire_segment(reader, layers, rules, design_vias));
+    if (!segment) {
+      continue;
     }
+    if (segment->is_via() && !segment->is_rect() && segment->get_delta_rect() == nullptr && segment->get_point_num() == 1
+        && segment->get_via() != nullptr) {
+      auto* via = segment->get_via();
+      auto* point = segment->get_point_start();
+      auto* coordinate = via->get_coordinate();
+      if (*point == *coordinate) {
+        auto* definition = design_vias->find_via(via->get_name());
+        if (definition == nullptr || definition->get_instance() != via->get_instance()) {
+          definition = layout_vias->find_via(via->get_name());
+          if (definition != nullptr && via_master_signature(definition->get_instance()) != via_master_signature(via->get_instance())) {
+            definition = nullptr;
+          }
+        }
+        if (definition != nullptr) {
+          wire->add_simple_via(definition, segment->get_layer(), segment->get_route_width(), segment->get_shape_type(),
+                               segment->get_style(), point->get_x(), point->get_y(), wire->get_num() != 0 || segment->is_new_layer());
+          continue;
+        }
+      }
+    }
+    wire->add_segment(segment.release());
   }
   return wire;
 }
@@ -1125,7 +1150,8 @@ void read_layout_die(const std::string& folder, IdbLayout* layout)
     if (rect != nullptr
         && (rect->get_low_x() != points_rect->get_low_x() || rect->get_low_y() != points_rect->get_low_y()
             || rect->get_high_x() != points_rect->get_high_x() || rect->get_high_y() != points_rect->get_high_y())) {
-      ECCLOG.warn(ecc::Loc::current(), "[IdbData] Warning: serialized die bounding box does not match DIEAREA points; using points-derived bounding box");
+      ECCLOG.warn(ecc::Loc::current(),
+                  "[IdbData] Warning: serialized die bounding box does not match DIEAREA points; using points-derived bounding box");
     }
   } else if (rect != nullptr) {
     die->IdbObject::set_bounding_box(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
@@ -1725,8 +1751,8 @@ void read_layout_cell_masters(const std::string& folder, IdbLayout* layout)
             master->add_term(term);
           }
         } catch (const std::exception& e) {
-          throw std::runtime_error("master=" + master_name + " term_index=" + std::to_string(j) + "/" + std::to_string(term_count)
-                                   + ": " + e.what());
+          throw std::runtime_error("master=" + master_name + " term_index=" + std::to_string(j) + "/" + std::to_string(term_count) + ": "
+                                   + e.what());
         }
       }
 
@@ -1738,8 +1764,8 @@ void read_layout_cell_masters(const std::string& folder, IdbLayout* layout)
             master->add_obs(obs);
           }
         } catch (const std::exception& e) {
-          throw std::runtime_error("master=" + master_name + " obs_index=" + std::to_string(j) + "/" + std::to_string(obs_count)
-                                   + ": " + e.what());
+          throw std::runtime_error("master=" + master_name + " obs_index=" + std::to_string(j) + "/" + std::to_string(obs_count) + ": "
+                                   + e.what());
         }
       }
     } catch (const std::exception& e) {
@@ -1901,11 +1927,24 @@ void write_design_instances(const std::string& folder, IdbDesign* design)
       writer.write_string(layer_name(halo->get_layer_top()));
     }
 
-    auto& obs_shapes = instance->get_obs_box_list();
-    writer.write(static_cast<uint64_t>(obs_shapes.size()));
-    for (auto* shape : obs_shapes) {
-      write_layer_shape(writer, shape);
-    }
+    uint64_t count = 0;
+    instance->visit_obs_shapes([&](const IdbPin::PortShape&) { ++count; });
+    writer.write(count);
+    instance->visit_obs_shapes([&](const IdbPin::PortShape& obs) {
+      if (obs.origin == nullptr) {
+        write_layer_shape(writer, obs.shape);
+        return;
+      }
+      writer.write_bool(true);
+      writer.write_enum(IdbLayerShapeType::kRect);
+      writer.write_string(layer_name(obs.shape->get_layer()));
+      const auto& rects = obs.shape->get_rect_list();
+      writer.write(static_cast<uint64_t>(rects.size()));
+      for (auto* source : rects) {
+        auto rect = obs.transform(source);
+        write_rect(writer, &rect);
+      }
+    });
   }
 }
 
@@ -1921,7 +1960,7 @@ void read_design_instances(const std::string& folder, IdbDesign* design, IdbLayo
     const std::string instance_name = reader.read_string();
     const std::string master_name = reader.read_string();
     auto* master = layout->get_cell_master_list()->find_cell_master(master_name);
-    auto* instance = master != nullptr ? design->createInstance(instance_name, master_name) : nullptr;
+    auto* instance = design->createInstance(instance_name, master);
     if (instance == nullptr) {
       throw std::runtime_error("read design instance failed: instance=" + instance_name + ", master=" + master_name);
     }
@@ -1964,10 +2003,47 @@ void read_design_instances(const std::string& folder, IdbDesign* design, IdbLayo
 
     uint64_t obs_count = 0;
     reader.read(obs_count);
-    auto& obs_shapes = instance->get_obs_box_list();
-    for (uint64_t j = 0; j < obs_count; ++j) {
-      if (auto* shape = read_layer_shape(reader, layout->get_layers())) {
-        obs_shapes.emplace_back(shape);
+    if (obs_count != 0) {
+      std::vector<std::unique_ptr<IdbLayerShape>> saved;
+      saved.reserve(obs_count);
+      for (uint64_t j = 0; j < obs_count; ++j) {
+        if (auto* shape = read_layer_shape(reader, layout->get_layers())) {
+          saved.emplace_back(shape);
+        }
+      }
+
+      instance->set_obs_box_list();
+      size_t compared = 0;
+      bool matches = true;
+      instance->visit_obs_shapes([&](const IdbPin::PortShape& obs) {
+        if (compared >= saved.size()) {
+          matches = false;
+          return;
+        }
+        auto* shape = saved[compared++].get();
+        const auto& rects = obs.shape->get_rect_list();
+        const auto& original = shape->get_rect_list();
+        if (shape->get_layer() != obs.shape->get_layer() || shape->get_type() != IdbLayerShapeType::kRect
+            || rects.size() != original.size()) {
+          matches = false;
+          return;
+        }
+        for (size_t j = 0; j < rects.size(); ++j) {
+          auto projected = obs.transform(rects[j]);
+          const auto* rect = original[j];
+          matches &= rect->get_low_x() == projected.get_low_x() && rect->get_low_y() == projected.get_low_y()
+                     && rect->get_high_x() == projected.get_high_x() && rect->get_high_y() == projected.get_high_y();
+        }
+      });
+      if (!matches || compared != saved.size()) {
+        auto& cached = instance->get_obs_box_list();
+        for (auto* shape : cached) {
+          delete shape;
+        }
+        cached.clear();
+        for (auto& shape : saved) {
+          cached.push_back(shape.release());
+        }
       }
     }
 
@@ -2044,7 +2120,8 @@ void read_design_io_pins(const std::string& folder, IdbDesign* design, IdbLayout
       }
     }
     if (bounding_box != nullptr) {
-      pin->IdbObject::set_bounding_box(bounding_box->get_low_x(), bounding_box->get_low_y(), bounding_box->get_high_x(), bounding_box->get_high_y());
+      pin->IdbObject::set_bounding_box(bounding_box->get_low_x(), bounding_box->get_low_y(), bounding_box->get_high_x(),
+                                       bounding_box->get_high_y());
     } else {
       pin->set_bounding_box();
     }
@@ -2094,7 +2171,7 @@ void write_design_nets(const std::string& folder, IdbDesign* design)
     writer.write(net->get_frequency());
     write_coord(writer, net->get_average_coordinate());
 
-    auto& io_pins = net->get_io_pins()->get_pin_list();
+    const auto& io_pins = net->io_pins();
     writer.write(static_cast<uint64_t>(io_pins.size()));
     for (auto* pin : io_pins) {
       write_pin_ref(writer, pin);
@@ -2105,7 +2182,7 @@ void write_design_nets(const std::string& folder, IdbDesign* design)
       write_pin_ref(writer, pin);
     }
 
-    auto& wires = net->get_wire_list()->get_wire_list();
+    const auto& wires = net->wires();
     writer.write(static_cast<uint64_t>(wires.size()));
     for (auto* wire : wires) {
       write_regular_wire(writer, wire);
@@ -2161,8 +2238,8 @@ void read_design_nets(const std::string& folder, IdbDesign* design, IdbLayout* l
             net->get_wire_list()->add_wire(wire);
           }
         } catch (const std::exception& e) {
-          throw std::runtime_error("net=" + net_name_value + " wire_index=" + std::to_string(j) + "/" + std::to_string(wire_count)
-                                   + ": " + e.what());
+          throw std::runtime_error("net=" + net_name_value + " wire_index=" + std::to_string(j) + "/" + std::to_string(wire_count) + ": "
+                                   + e.what());
         }
       }
     } catch (const std::exception& e) {
@@ -2246,7 +2323,8 @@ void read_design_special_nets(const std::string& folder, IdbDesign* design, IdbL
 
     reader.read(count);
     for (uint64_t j = 0; j < count; ++j) {
-      if (auto* wire = read_special_wire(reader, layout->get_layers(), layout->get_via_rule_list(), design->get_via_list())) {
+      if (auto* wire
+          = read_special_wire(reader, layout->get_layers(), layout->get_via_rule_list(), design->get_via_list(), layout->get_via_list())) {
         net->get_wire_list()->add_wire(wire);
       }
     }
@@ -2533,20 +2611,21 @@ bool write_layout(const std::string& folder, IdbLayout* layout, bool parallel)
     return false;
   }
   std::filesystem::create_directories(std::filesystem::path(folder) / kLayoutDir);
-  return run_parallel({
-                          {"layout metadata", [=]() { write_layout_metadata(folder, layout); }},
-                          {"layout units", [=]() { write_layout_units(folder, layout); }},
-                          {"layout die", [=]() { write_layout_die(folder, layout); }},
-                          {"layout layers", [=]() { write_layout_layers(folder, layout); }},
-                          {"layout sites", [=]() { write_layout_sites(folder, layout); }},
-                          {"layout rows", [=]() { write_layout_rows(folder, layout); }},
-                          {"layout gcell grid", [=]() { write_layout_gcell_grid(folder, layout); }},
-                          {"layout track grid", [=]() { write_layout_track_grid(folder, layout); }},
-                          {"layout cell masters", [=]() { write_layout_cell_masters(folder, layout); }},
-                          {"layout via rules", [=]() { write_layout_via_rules(folder, layout); }},
-                          {"layout vias", [=]() { write_layout_vias(folder, layout); }},
-                      },
-                      parallel);
+  return run_parallel(
+      {
+          {"layout metadata", [=]() { write_layout_metadata(folder, layout); }},
+          {"layout units", [=]() { write_layout_units(folder, layout); }},
+          {"layout die", [=]() { write_layout_die(folder, layout); }},
+          {"layout layers", [=]() { write_layout_layers(folder, layout); }},
+          {"layout sites", [=]() { write_layout_sites(folder, layout); }},
+          {"layout rows", [=]() { write_layout_rows(folder, layout); }},
+          {"layout gcell grid", [=]() { write_layout_gcell_grid(folder, layout); }},
+          {"layout track grid", [=]() { write_layout_track_grid(folder, layout); }},
+          {"layout cell masters", [=]() { write_layout_cell_masters(folder, layout); }},
+          {"layout via rules", [=]() { write_layout_via_rules(folder, layout); }},
+          {"layout vias", [=]() { write_layout_vias(folder, layout); }},
+      },
+      parallel);
 }
 
 bool read_layout_into(const std::string& folder, IdbLayout* layout, bool parallel)
@@ -2556,25 +2635,27 @@ bool read_layout_into(const std::string& folder, IdbLayout* layout, bool paralle
     return false;
   }
 
-  bool ok = run_parallel({
-                             {"layout metadata", [&]() { read_layout_metadata(folder, layout); }},
-                             {"layout units", [&]() { read_layout_units(folder, layout); }},
-                             {"layout die", [&]() { read_layout_die(folder, layout); }},
-                             {"layout layers", [&]() { read_layout_layers(folder, layout); }},
-                             {"layout sites", [&]() { read_layout_sites(folder, layout); }},
-                             {"layout gcell grid", [&]() { read_layout_gcell_grid(folder, layout); }},
-                         },
-                         parallel);
+  bool ok = run_parallel(
+      {
+          {"layout metadata", [&]() { read_layout_metadata(folder, layout); }},
+          {"layout units", [&]() { read_layout_units(folder, layout); }},
+          {"layout die", [&]() { read_layout_die(folder, layout); }},
+          {"layout layers", [&]() { read_layout_layers(folder, layout); }},
+          {"layout sites", [&]() { read_layout_sites(folder, layout); }},
+          {"layout gcell grid", [&]() { read_layout_gcell_grid(folder, layout); }},
+      },
+      parallel);
   if (!ok) {
     return false;
   }
 
-  ok = run_parallel({
-                        {"layout rows", [&]() { read_layout_rows(folder, layout); }},
-                        {"layout track grid", [&]() { read_layout_track_grid(folder, layout); }},
-                        {"layout via rules", [&]() { read_layout_via_rules(folder, layout); }},
-                    },
-                    parallel);
+  ok = run_parallel(
+      {
+          {"layout rows", [&]() { read_layout_rows(folder, layout); }},
+          {"layout track grid", [&]() { read_layout_track_grid(folder, layout); }},
+          {"layout via rules", [&]() { read_layout_via_rules(folder, layout); }},
+      },
+      parallel);
   if (!ok) {
     return false;
   }
@@ -2603,20 +2684,21 @@ bool write_design(const std::string& folder, IdbDesign* design, bool parallel)
     return false;
   }
   std::filesystem::create_directories(std::filesystem::path(folder) / kDesignDir);
-  return run_parallel({
-                          {"design metadata", [=]() { write_design_metadata(folder, design); }},
-                          {"design instances", [=]() { write_design_instances(folder, design); }},
-                          {"design io pins", [=]() { write_design_io_pins(folder, design); }},
-                          {"design vias", [=]() { write_design_vias(folder, design); }},
-                          {"design nets", [=]() { write_design_nets(folder, design); }},
-                          {"design special nets", [=]() { write_design_special_nets(folder, design); }},
-                          {"design blockages", [=]() { write_design_blockages(folder, design); }},
-                          {"design regions", [=]() { write_design_regions(folder, design); }},
-                          {"design slots", [=]() { write_design_slots(folder, design); }},
-                          {"design groups", [=]() { write_design_groups(folder, design); }},
-                          {"design fills", [=]() { write_design_fills(folder, design); }},
-                      },
-                      parallel);
+  return run_parallel(
+      {
+          {"design metadata", [=]() { write_design_metadata(folder, design); }},
+          {"design instances", [=]() { write_design_instances(folder, design); }},
+          {"design io pins", [=]() { write_design_io_pins(folder, design); }},
+          {"design vias", [=]() { write_design_vias(folder, design); }},
+          {"design nets", [=]() { write_design_nets(folder, design); }},
+          {"design special nets", [=]() { write_design_special_nets(folder, design); }},
+          {"design blockages", [=]() { write_design_blockages(folder, design); }},
+          {"design regions", [=]() { write_design_regions(folder, design); }},
+          {"design slots", [=]() { write_design_slots(folder, design); }},
+          {"design groups", [=]() { write_design_groups(folder, design); }},
+          {"design fills", [=]() { write_design_fills(folder, design); }},
+      },
+      parallel);
 }
 
 bool read_design_into(const std::string& folder, IdbDesign* design, IdbLayout* layout, bool parallel)
@@ -2631,23 +2713,25 @@ bool read_design_into(const std::string& folder, IdbDesign* design, IdbLayout* l
     return false;
   }
 
-  ok = run_parallel({
-                        {"design instances", [&]() { read_design_instances(folder, design, layout); }},
-                        {"design io pins", [&]() { read_design_io_pins(folder, design, layout); }},
-                        {"design vias", [&]() { read_design_vias(folder, design, layout); }},
-                    },
-                    parallel);
+  ok = run_parallel(
+      {
+          {"design instances", [&]() { read_design_instances(folder, design, layout); }},
+          {"design io pins", [&]() { read_design_io_pins(folder, design, layout); }},
+          {"design vias", [&]() { read_design_vias(folder, design, layout); }},
+      },
+      parallel);
   if (!ok) {
     return false;
   }
 
-  ok = run_parallel({
-                        {"design regions", [&]() { read_design_regions(folder, design); }},
-                        {"design slots", [&]() { read_design_slots(folder, design, layout); }},
-                        {"design blockages", [&]() { read_design_blockages(folder, design, layout); }},
-                        {"design fills", [&]() { read_design_fills(folder, design, layout); }},
-                    },
-                    parallel);
+  ok = run_parallel(
+      {
+          {"design regions", [&]() { read_design_regions(folder, design); }},
+          {"design slots", [&]() { read_design_slots(folder, design, layout); }},
+          {"design blockages", [&]() { read_design_blockages(folder, design, layout); }},
+          {"design fills", [&]() { read_design_fills(folder, design, layout); }},
+      },
+      parallel);
   if (!ok) {
     return false;
   }

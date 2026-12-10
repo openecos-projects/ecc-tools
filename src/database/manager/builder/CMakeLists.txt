@@ -42,6 +42,14 @@ target_include_directories(IdbBuilder
         ${HOME_UTILITY}
 )
 
+if(BUILD_TESTING)
+    add_executable(idb_overhaul_test validation/idb_overhaul_test.cpp)
+    target_link_libraries(idb_overhaul_test PRIVATE IdbBuilder def_builder verilog_builder data_process idb ecc_logger)
+    foreach(case IN ITEMS fanout geometry_pg net_instances stream_archive_export)
+        add_test(NAME idb_overhaul_${case} COMMAND idb_overhaul_test ${case})
+    endforeach()
+endif()
+
 install(TARGETS IdbBuilder
     LIBRARY DESTINATION ${ECC_INSTALL_LIB_DIR}
     RUNTIME DESTINATION ${ECC_INSTALL_LIB_DIR})

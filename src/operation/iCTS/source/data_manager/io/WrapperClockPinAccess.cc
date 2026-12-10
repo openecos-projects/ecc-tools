@@ -515,7 +515,7 @@ auto Wrapper::collectSpecialNetRoutingMetal() const -> const std::vector<ClockWi
       if (wire == nullptr) {
         continue;
       }
-      for (auto* segment : wire->get_segment_list()) {
+      for (auto* segment : wire->segments()) {
         if (segment == nullptr) {
           continue;
         }

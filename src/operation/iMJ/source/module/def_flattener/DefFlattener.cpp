@@ -35,12 +35,12 @@
 #include "IdbViaMaster.h"
 #include "IdbViaRule.h"
 #include "IdbVias.h"
-#include "idm.h"
-#include "lef_service.h"
 #include "defiPinCap.hpp"
 #include "defiSite.hpp"
 #include "defrReader.hpp"
 #include "defzlib.hpp"
+#include "idm.h"
+#include "lef_service.h"
 
 namespace imj {
 
@@ -331,8 +331,7 @@ bool DefFlattener::buildDFSourceMap(DFModel& df_model)
   idb::IdbDesign* root_design = dmInst->get_idb_design();
   if (root_design != nullptr && root_design->get_instance_list() != nullptr) {
     for (idb::IdbInstance* root_instance : root_design->get_instance_list()->get_instance_list()) {
-      if (root_instance != nullptr && root_instance->get_cell_master() != nullptr
-          && df_model.has_df_source(root_instance->get_cell_master()->get_name())) {
+      if (root_instance != nullptr && root_instance->get_cell_master() != nullptr && df_model.has_df_source(root_instance->get_cell_master()->get_name())) {
         is_root_design_loaded = true;
         break;
       }
@@ -371,8 +370,7 @@ bool DefFlattener::buildDFSourceMap(DFModel& df_model)
     }
     child_design->materializeAllSpecialNetWildcardPins();
     child_layout->get_die()->set_bounding_box();
-    if (child_layout->get_die()->get_llx() != df_source.get_die_area().get_ll_x()
-        || child_layout->get_die()->get_lly() != df_source.get_die_area().get_ll_y()
+    if (child_layout->get_die()->get_llx() != df_source.get_die_area().get_ll_x() || child_layout->get_die()->get_lly() != df_source.get_die_area().get_ll_y()
         || child_layout->get_die()->get_urx() != df_source.get_die_area().get_ur_x()
         || child_layout->get_die()->get_ury() != df_source.get_die_area().get_ur_y()) {
       MJLOG.error(Loc::current(), "The child DEF DIEAREA changed while reading: ", df_source.get_def_path());
@@ -480,12 +478,10 @@ bool DefFlattener::buildDFViaMaster(idb::IdbViaMaster* source_via_master, idb::I
     }
     idb::IdbLayerRouting* output_layer_bottom
         = dynamic_cast<idb::IdbLayerRouting*>(output_layout->get_layers()->find_layer(source_generate->get_layer_bottom()->get_name()));
-    idb::IdbLayerCut* output_layer_cut
-        = dynamic_cast<idb::IdbLayerCut*>(output_layout->get_layers()->find_layer(source_generate->get_layer_cut()->get_name()));
+    idb::IdbLayerCut* output_layer_cut = dynamic_cast<idb::IdbLayerCut*>(output_layout->get_layers()->find_layer(source_generate->get_layer_cut()->get_name()));
     idb::IdbLayerRouting* output_layer_top
         = dynamic_cast<idb::IdbLayerRouting*>(output_layout->get_layers()->find_layer(source_generate->get_layer_top()->get_name()));
-    idb::IdbViaRuleGenerate* output_via_rule
-        = output_layout->get_via_rule_list()->find_via_rule_generate(source_generate->get_rule_name());
+    idb::IdbViaRuleGenerate* output_via_rule = output_layout->get_via_rule_list()->find_via_rule_generate(source_generate->get_rule_name());
     if (output_layer_bottom == nullptr || output_layer_cut == nullptr || output_layer_top == nullptr || output_via_rule == nullptr) {
       MJLOG.error(Loc::current(), "The child generated via uses data missing from the active LEF: ", source_via_master->get_name());
       return false;
@@ -636,8 +632,7 @@ bool DefFlattener::buildDFHierarchy(DFModel& df_model)
   df_hierarchy.set_root_master_name(root_design->get_design_name());
   std::vector<std::string> master_name_stack;
   std::set<std::string> visited_master_name_set;
-  if (!buildDFHierarchyNode(df_model, root_design, df_hierarchy.get_root_master_name(), master_name_stack,
-                            visited_master_name_set)) {
+  if (!buildDFHierarchyNode(df_model, root_design, df_hierarchy.get_root_master_name(), master_name_stack, visited_master_name_set)) {
     return false;
   }
   for (std::pair<const std::string, DFSource>& source_pair : df_model.get_child_master_to_df_source_map()) {
@@ -650,8 +645,7 @@ bool DefFlattener::buildDFHierarchy(DFModel& df_model)
 }
 
 bool DefFlattener::buildDFHierarchyNode(DFModel& df_model, idb::IdbDesign* parent_design, std::string parent_master_name,
-                                        std::vector<std::string>& master_name_stack,
-                                        std::set<std::string>& visited_master_name_set)
+                                        std::vector<std::string>& master_name_stack, std::set<std::string>& visited_master_name_set)
 {
   if (parent_design == nullptr || parent_design->get_instance_list() == nullptr) {
     MJLOG.error(Loc::current(), "The hierarchy parent design is incomplete: ", parent_master_name);
@@ -690,8 +684,7 @@ bool DefFlattener::buildDFHierarchyNode(DFModel& df_model, idb::IdbDesign* paren
       return false;
     }
     master_name_stack.push_back(child_master_name);
-    if (!buildDFHierarchyNode(df_model, child_source->get_design(), child_master_name, master_name_stack,
-                              visited_master_name_set)) {
+    if (!buildDFHierarchyNode(df_model, child_source->get_design(), child_master_name, master_name_stack, visited_master_name_set)) {
       return false;
     }
     master_name_stack.pop_back();
@@ -934,18 +927,16 @@ bool DefFlattener::validateDFInstance(DFModel& df_model, idb::IdbDesign* source_
       MJLOG.error(Loc::current(), "A special parent net has no matching child special net: ", boundary_pin_name);
       return false;
     }
-    if (parent_regular_net != nullptr && child_special_net != nullptr && related_parent_special_net == nullptr
-        && parent_top_pg_net_name.empty()) {
+    if (parent_regular_net != nullptr && child_special_net != nullptr && related_parent_special_net == nullptr && parent_top_pg_net_name.empty()) {
       MJLOG.error(Loc::current(), "A regular hierarchy net has no matching parent special net: ", boundary_pin_name);
       return false;
     }
-    if (parent_special_net != nullptr && child_regular_net != nullptr
-        && child_top_pg_net_name != parent_special_output_net_name) {
+    if (parent_special_net != nullptr && child_regular_net != nullptr && child_top_pg_net_name != parent_special_output_net_name) {
       MJLOG.error(Loc::current(), "Special and regular hierarchy nets cannot be merged at pin: ", boundary_pin_name);
       return false;
     }
-    if (parent_regular_net != nullptr && child_regular_net != nullptr && !parent_top_pg_net_name.empty()
-        && !child_top_pg_net_name.empty() && parent_top_pg_net_name != child_top_pg_net_name) {
+    if (parent_regular_net != nullptr && child_regular_net != nullptr && !parent_top_pg_net_name.empty() && !child_top_pg_net_name.empty()
+        && parent_top_pg_net_name != child_top_pg_net_name) {
       MJLOG.error(Loc::current(), "PG hierarchy nets map to different top nets: ", boundary_pin_name);
       return false;
     }
@@ -982,7 +973,7 @@ bool DefFlattener::validateDFSpecialWire(idb::IdbSpecialWire* source_wire)
     MJLOG.error(Loc::current(), "Cannot validate an incomplete child special wire.");
     return false;
   }
-  for (idb::IdbSpecialWireSegment* source_segment : source_wire->get_segment_list()) {
+  for (idb::IdbSpecialWireSegment* source_segment : source_wire->segments()) {
     if (source_segment == nullptr || source_segment->get_layer() == nullptr
         || output_layout->get_layers()->find_layer(source_segment->get_layer()->get_name()) == nullptr) {
       MJLOG.error(Loc::current(), "A child special wire uses a layer missing from the active LEF data.");
@@ -1029,41 +1020,38 @@ void DefFlattener::buildRootNetBinding(idb::IdbDesign* output_design, DFNetBindi
   }
 }
 
-void DefFlattener::flattenInstance(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* parent_design,
-                                   idb::IdbInstance* parent_instance, std::string parent_hierarchy_name,
-                                   DFTransform parent_transform, DFNetBinding& parent_net_binding, bool remove_parent_instance)
+void DefFlattener::flattenInstance(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* parent_design, idb::IdbInstance* parent_instance,
+                                   std::string parent_hierarchy_name, DFTransform parent_transform, DFNetBinding& parent_net_binding,
+                                   bool remove_parent_instance)
 {
   std::string child_master_name = parent_instance->get_cell_master()->get_name();
   DFSource* child_source = df_model.get_df_source(child_master_name);
   std::string child_hierarchy_name = getHierarchyName(parent_hierarchy_name, parent_instance->get_name());
 
   DFNetBinding child_net_binding;
-  if (!buildChildNetBinding(df_model, output_design, parent_design, parent_instance, child_source->get_design(), parent_hierarchy_name,
-                            parent_net_binding, child_net_binding)) {
+  if (!buildChildNetBinding(df_model, output_design, parent_design, parent_instance, child_source->get_design(), parent_hierarchy_name, parent_net_binding,
+                            child_net_binding)) {
     return;
   }
 
   idb::IdbCoordinate<int32_t>* parent_coordinate = parent_instance->get_coordinate();
   idb::IdbOrient parent_orient = parent_instance->get_orient() == idb::IdbOrient::kNone ? idb::IdbOrient::kN_R0 : parent_instance->get_orient();
   DFTransform instance_transform;
-  instance_transform.set_instance_transform(parent_orient, parent_coordinate->get_x(), parent_coordinate->get_y(),
-                                            static_cast<int32_t>(parent_instance->get_cell_master()->get_width()),
-                                            static_cast<int32_t>(parent_instance->get_cell_master()->get_height()),
-                                            child_source->get_die_area().get_ll_x(), child_source->get_die_area().get_ll_y());
+  instance_transform.set_instance_transform(
+      parent_orient, parent_coordinate->get_x(), parent_coordinate->get_y(), static_cast<int32_t>(parent_instance->get_cell_master()->get_width()),
+      static_cast<int32_t>(parent_instance->get_cell_master()->get_height()), child_source->get_die_area().get_ll_x(), child_source->get_die_area().get_ll_y());
   DFTransform child_transform = parent_transform.get_composed(instance_transform);
 
   DFRegionNameMap child_region_name_map;
-  flattenDesign(df_model, output_design, child_source->get_design(), child_hierarchy_name, child_transform, child_net_binding,
-                child_region_name_map);
+  flattenDesign(df_model, output_design, child_source->get_design(), child_hierarchy_name, child_transform, child_net_binding, child_region_name_map);
 
   if (remove_parent_instance) {
     output_design->removeInstanceSafe(parent_instance->get_name());
   }
 }
 
-bool DefFlattener::buildChildNetBinding(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* parent_design,
-                                        idb::IdbInstance* parent_instance, idb::IdbDesign* child_design,
-                                        std::string parent_hierarchy_name, DFNetBinding& parent_net_binding,
+bool DefFlattener::buildChildNetBinding(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* parent_design, idb::IdbInstance* parent_instance,
+                                        idb::IdbDesign* child_design, std::string parent_hierarchy_name, DFNetBinding& parent_net_binding,
                                         DFNetBinding& child_net_binding)
 {
   for (idb::IdbPin* parent_pin : parent_instance->get_pin_list()->get_pin_list()) {
@@ -1110,8 +1098,7 @@ bool DefFlattener::buildChildNetBinding(DFModel& df_model, idb::IdbDesign* outpu
           return false;
         }
       } else {
-        idb::IdbNet* output_regular_net = getOutputRegularNet(df_model, output_design, parent_regular_net, parent_hierarchy_name,
-                                                              parent_net_binding);
+        idb::IdbNet* output_regular_net = getOutputRegularNet(df_model, output_design, parent_regular_net, parent_hierarchy_name, parent_net_binding);
         if (!bindChildRegularNet(df_model, output_design, child_net_binding, child_regular_net, output_regular_net->get_net_name())) {
           MJLOG.error(Loc::current(), "A child regular net connects to incompatible parent nets: ", child_regular_net->get_net_name());
           return false;
@@ -1119,8 +1106,7 @@ bool DefFlattener::buildChildNetBinding(DFModel& df_model, idb::IdbDesign* outpu
       }
     }
     if (parent_special_net != nullptr) {
-      idb::IdbSpecialNet* output_special_net = getOutputSpecialNet(df_model, output_design, parent_special_net,
-                                                                    parent_hierarchy_name, parent_net_binding);
+      idb::IdbSpecialNet* output_special_net = getOutputSpecialNet(df_model, output_design, parent_special_net, parent_hierarchy_name, parent_net_binding);
       if (child_special_net != nullptr
           && !bindChildSpecialNet(df_model, output_design, child_net_binding, child_special_net, output_special_net->get_net_name())) {
         MJLOG.error(Loc::current(), "A child special net connects to incompatible parent nets: ", child_special_net->get_net_name());
@@ -1135,8 +1121,8 @@ bool DefFlattener::buildChildNetBinding(DFModel& df_model, idb::IdbDesign* outpu
   return true;
 }
 
-bool DefFlattener::bindChildRegularNet(DFModel& df_model, idb::IdbDesign* output_design, DFNetBinding& child_net_binding,
-                                       idb::IdbNet* child_net, std::string output_net_name)
+bool DefFlattener::bindChildRegularNet(DFModel& df_model, idb::IdbDesign* output_design, DFNetBinding& child_net_binding, idb::IdbNet* child_net,
+                                       std::string output_net_name)
 {
   if (child_net == nullptr) {
     return false;
@@ -1148,8 +1134,8 @@ bool DefFlattener::bindChildRegularNet(DFModel& df_model, idb::IdbDesign* output
   return mergeOutputRegularNet(df_model, output_design, child_output_net_name, output_net_name);
 }
 
-bool DefFlattener::bindChildSpecialNet(DFModel& df_model, idb::IdbDesign* output_design, DFNetBinding& child_net_binding,
-                                       idb::IdbSpecialNet* child_net, std::string output_net_name)
+bool DefFlattener::bindChildSpecialNet(DFModel& df_model, idb::IdbDesign* output_design, DFNetBinding& child_net_binding, idb::IdbSpecialNet* child_net,
+                                       std::string output_net_name)
 {
   if (child_net == nullptr) {
     return false;
@@ -1178,9 +1164,8 @@ idb::IdbSpecialNet* DefFlattener::getOutputPGNet(DFModel& df_model, idb::IdbDesi
   return output_design->get_special_net_list()->find_net(top_pg_net_name);
 }
 
-void DefFlattener::flattenDesign(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design,
-                                 std::string hierarchy_name, DFTransform transform, DFNetBinding& net_binding,
-                                 DFRegionNameMap& region_name_map)
+void DefFlattener::flattenDesign(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name,
+                                 DFTransform transform, DFNetBinding& net_binding, DFRegionNameMap& region_name_map)
 {
   copyRegionList(output_design, source_design, hierarchy_name, transform, region_name_map);
   copyBlockageList(output_design, source_design, hierarchy_name, transform);
@@ -1204,8 +1189,7 @@ void DefFlattener::flattenDesign(DFModel& df_model, idb::IdbDesign* output_desig
 
 #if 1  // merge
 
-bool DefFlattener::mergeOutputRegularNet(DFModel& df_model, idb::IdbDesign* output_design, std::string target_net_name,
-                                         std::string source_net_name)
+bool DefFlattener::mergeOutputRegularNet(DFModel& df_model, idb::IdbDesign* output_design, std::string target_net_name, std::string source_net_name)
 {
   std::string target_root_name = df_model.get_regular_net_union().get_root_name(target_net_name);
   std::string source_root_name = df_model.get_regular_net_union().get_root_name(source_net_name);
@@ -1220,8 +1204,7 @@ bool DefFlattener::mergeOutputRegularNet(DFModel& df_model, idb::IdbDesign* outp
   return true;
 }
 
-bool DefFlattener::mergeOutputSpecialNet(DFModel& df_model, idb::IdbDesign* output_design, std::string target_net_name,
-                                         std::string source_net_name)
+bool DefFlattener::mergeOutputSpecialNet(DFModel& df_model, idb::IdbDesign* output_design, std::string target_net_name, std::string source_net_name)
 {
   std::string target_root_name = df_model.get_special_net_union().get_root_name(target_net_name);
   std::string source_root_name = df_model.get_special_net_union().get_root_name(source_net_name);
@@ -1265,8 +1248,8 @@ bool DefFlattener::mergeOutputSpecialNet(DFModel& df_model, idb::IdbDesign* outp
 
 #if 1  // copy
 
-void DefFlattener::copyRegionList(idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name,
-                                  DFTransform transform, DFRegionNameMap& region_name_map)
+void DefFlattener::copyRegionList(idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name, DFTransform transform,
+                                  DFRegionNameMap& region_name_map)
 {
   for (idb::IdbRegion* source_region : source_design->get_region_list()->get_region_list()) {
     if (source_region == nullptr) {
@@ -1290,8 +1273,7 @@ void DefFlattener::copyRegionList(idb::IdbDesign* output_design, idb::IdbDesign*
   }
 }
 
-void DefFlattener::copyBlockageList(idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name,
-                                    DFTransform transform)
+void DefFlattener::copyBlockageList(idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name, DFTransform transform)
 {
   idb::IdbLayout* output_layout = output_design->get_layout();
   for (idb::IdbBlockage* source_blockage : source_design->get_blockage_list()->get_blockage_list()) {
@@ -1301,8 +1283,7 @@ void DefFlattener::copyBlockageList(idb::IdbDesign* output_design, idb::IdbDesig
     idb::IdbBlockage* output_blockage = nullptr;
     if (source_blockage->is_routing_blockage()) {
       idb::IdbRoutingBlockage* source_routing_blockage = static_cast<idb::IdbRoutingBlockage*>(source_blockage);
-      idb::IdbRoutingBlockage* output_routing_blockage
-          = output_design->get_blockage_list()->add_blockage_routing(source_routing_blockage->get_layer_name());
+      idb::IdbRoutingBlockage* output_routing_blockage = output_design->get_blockage_list()->add_blockage_routing(source_routing_blockage->get_layer_name());
       output_routing_blockage->set_layer(output_layout->get_layers()->find_layer(source_routing_blockage->get_layer_name()));
       output_routing_blockage->set_slots(source_routing_blockage->is_slots());
       output_routing_blockage->set_fills(source_routing_blockage->is_fills());
@@ -1335,8 +1316,8 @@ void DefFlattener::copyBlockageList(idb::IdbDesign* output_design, idb::IdbDesig
   }
 }
 
-void DefFlattener::copyRegularNetWireList(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design,
-                                          std::string hierarchy_name, DFTransform transform, DFNetBinding& net_binding)
+void DefFlattener::copyRegularNetWireList(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name,
+                                          DFTransform transform, DFNetBinding& net_binding)
 {
   for (idb::IdbNet* source_net : source_design->get_net_list()->get_net_list()) {
     if (source_net == nullptr) {
@@ -1356,8 +1337,7 @@ void DefFlattener::copyRegularNetWireList(DFModel& df_model, idb::IdbDesign* out
   }
 }
 
-void DefFlattener::copyRegularWire(idb::IdbDesign* output_design, idb::IdbNet* output_net, idb::IdbRegularWire* source_wire,
-                                   DFTransform transform)
+void DefFlattener::copyRegularWire(idb::IdbDesign* output_design, idb::IdbNet* output_net, idb::IdbRegularWire* source_wire, DFTransform transform)
 {
   idb::IdbRegularWire* output_wire = output_net->get_wire_list()->add_wire();
   output_wire->set_wire_state(source_wire->get_wire_statement());
@@ -1368,8 +1348,7 @@ void DefFlattener::copyRegularWire(idb::IdbDesign* output_design, idb::IdbNet* o
   }
 }
 
-void DefFlattener::copyRegularWire(idb::IdbDesign* output_design, idb::IdbSpecialNet* output_net,
-                                   idb::IdbRegularWire* source_wire, DFTransform transform)
+void DefFlattener::copyRegularWire(idb::IdbDesign* output_design, idb::IdbSpecialNet* output_net, idb::IdbRegularWire* source_wire, DFTransform transform)
 {
   idb::IdbSpecialWire* output_wire = output_net->get_wire_list()->add_wire();
   output_wire->set_wire_state(source_wire->get_wire_statement());
@@ -1380,8 +1359,8 @@ void DefFlattener::copyRegularWire(idb::IdbDesign* output_design, idb::IdbSpecia
   }
 }
 
-void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::IdbRegularWireSegment* output_segment,
-                                          idb::IdbRegularWireSegment* source_segment, DFTransform transform)
+void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::IdbRegularWireSegment* output_segment, idb::IdbRegularWireSegment* source_segment,
+                                          DFTransform transform)
 {
   idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_segment->get_layer()->get_name());
   output_segment->set_layer_name(output_layer->get_name());
@@ -1417,15 +1396,14 @@ void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::Id
       idb::IdbVia* output_via = getOutputVia(output_design, source_via);
       idb::IdbVia* output_via_copy = output_segment->copy_via(output_via);
       idb::IdbCoordinate<int32_t>* source_coordinate = source_via->get_coordinate();
-      idb::IdbCoordinate<int32_t> output_coordinate
-          = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
+      idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
       output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
     }
   }
 }
 
-void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWireSegment* output_segment,
-                                          idb::IdbRegularWireSegment* source_segment, DFTransform transform)
+void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWireSegment* output_segment, idb::IdbRegularWireSegment* source_segment,
+                                          DFTransform transform)
 {
   idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_segment->get_layer()->get_name());
   output_segment->set_layer(output_layer);
@@ -1450,15 +1428,14 @@ void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::Id
     idb::IdbVia* output_via = getOutputVia(output_design, source_segment->get_via_list().front());
     idb::IdbVia* output_via_copy = output_segment->copy_via(output_via);
     idb::IdbCoordinate<int32_t>* source_coordinate = source_segment->get_via_list().front()->get_coordinate();
-    idb::IdbCoordinate<int32_t> output_coordinate
-        = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
+    idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
     output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
   }
   output_segment->set_bounding_box();
 }
 
-void DefFlattener::copySpecialNetWireList(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design,
-                                          std::string hierarchy_name, DFTransform transform, DFNetBinding& net_binding)
+void DefFlattener::copySpecialNetWireList(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name,
+                                          DFTransform transform, DFNetBinding& net_binding)
 {
   for (idb::IdbSpecialNet* source_net : source_design->get_special_net_list()->get_net_list()) {
     if (source_net == nullptr) {
@@ -1471,20 +1448,19 @@ void DefFlattener::copySpecialNetWireList(DFModel& df_model, idb::IdbDesign* out
   }
 }
 
-void DefFlattener::copySpecialWire(idb::IdbDesign* output_design, idb::IdbSpecialNet* output_net, idb::IdbSpecialWire* source_wire,
-                                   DFTransform transform)
+void DefFlattener::copySpecialWire(idb::IdbDesign* output_design, idb::IdbSpecialNet* output_net, idb::IdbSpecialWire* source_wire, DFTransform transform)
 {
   idb::IdbSpecialWire* output_wire = output_net->get_wire_list()->add_wire();
   output_wire->set_wire_state(source_wire->get_wire_state());
   output_wire->set_shield_name(source_wire->get_shiled_name());
-  for (idb::IdbSpecialWireSegment* source_segment : source_wire->get_segment_list()) {
+  for (idb::IdbSpecialWireSegment* source_segment : source_wire->segments()) {
     idb::IdbSpecialWireSegment* output_segment = output_wire->add_segment();
     copySpecialWireSegment(output_design, output_segment, source_segment, transform);
   }
 }
 
-void DefFlattener::copySpecialWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWireSegment* output_segment,
-                                          idb::IdbSpecialWireSegment* source_segment, DFTransform transform)
+void DefFlattener::copySpecialWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWireSegment* output_segment, idb::IdbSpecialWireSegment* source_segment,
+                                          DFTransform transform)
 {
   idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_segment->get_layer()->get_name());
   output_segment->set_layer(output_layer);
@@ -1511,15 +1487,14 @@ void DefFlattener::copySpecialWireSegment(idb::IdbDesign* output_design, idb::Id
     idb::IdbVia* output_via = getOutputVia(output_design, source_segment->get_via());
     idb::IdbVia* output_via_copy = output_segment->copy_via(output_via);
     idb::IdbCoordinate<int32_t>* source_coordinate = source_segment->get_via()->get_coordinate();
-    idb::IdbCoordinate<int32_t> output_coordinate
-        = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
+    idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
     output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
   }
   output_segment->set_bounding_box();
 }
 
-void DefFlattener::copyBoundaryPinGeometry(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design,
-                                           std::string hierarchy_name, DFTransform transform, DFNetBinding& net_binding)
+void DefFlattener::copyBoundaryPinGeometry(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design, std::string hierarchy_name,
+                                           DFTransform transform, DFNetBinding& net_binding)
 {
   for (idb::IdbPin* source_pin : source_design->get_io_pin_list()->get_pin_list()) {
     if (source_pin == nullptr) {
@@ -1528,8 +1503,7 @@ void DefFlattener::copyBoundaryPinGeometry(DFModel& df_model, idb::IdbDesign* ou
     idb::IdbSpecialNet* source_special_net = getSpecialNet(source_design, source_pin);
     idb::IdbSpecialNet* output_pg_net = getOutputPGNet(df_model, output_design, source_pin->get_net());
     if (source_special_net != nullptr) {
-      idb::IdbSpecialNet* output_net
-          = getOutputSpecialNet(df_model, output_design, source_special_net, hierarchy_name, net_binding);
+      idb::IdbSpecialNet* output_net = getOutputSpecialNet(df_model, output_design, source_special_net, hierarchy_name, net_binding);
       copyBoundaryPinShape(output_design, source_pin, output_net, transform);
       copyBoundaryPinVia(output_design, source_pin, output_net, transform);
     } else if (output_pg_net != nullptr) {
@@ -1543,8 +1517,7 @@ void DefFlattener::copyBoundaryPinGeometry(DFModel& df_model, idb::IdbDesign* ou
   }
 }
 
-void DefFlattener::copyBoundaryPinShape(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbNet* output_net,
-                                        DFTransform transform)
+void DefFlattener::copyBoundaryPinShape(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbNet* output_net, DFTransform transform)
 {
   for (idb::IdbLayerShape* source_layer_shape : source_pin->get_port_box_list()) {
     if (source_layer_shape == nullptr || source_layer_shape->get_layer() == nullptr) {
@@ -1568,8 +1541,7 @@ void DefFlattener::copyBoundaryPinShape(idb::IdbDesign* output_design, idb::IdbP
   }
 }
 
-void DefFlattener::copyBoundaryPinShape(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbSpecialNet* output_net,
-                                        DFTransform transform)
+void DefFlattener::copyBoundaryPinShape(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbSpecialNet* output_net, DFTransform transform)
 {
   for (idb::IdbLayerShape* source_layer_shape : source_pin->get_port_box_list()) {
     if (source_layer_shape == nullptr || source_layer_shape->get_layer() == nullptr) {
@@ -1592,8 +1564,7 @@ void DefFlattener::copyBoundaryPinShape(idb::IdbDesign* output_design, idb::IdbP
   }
 }
 
-void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbNet* output_net,
-                                      DFTransform transform)
+void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbNet* output_net, DFTransform transform)
 {
   for (idb::IdbVia* source_via : source_pin->get_via_list()) {
     idb::IdbLayerShape source_layer_shape = source_via->get_bottom_layer_shape();
@@ -1602,8 +1573,7 @@ void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin
     }
     idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_layer_shape.get_layer()->get_name());
     idb::IdbCoordinate<int32_t>* source_coordinate = source_via->get_coordinate();
-    idb::IdbCoordinate<int32_t> output_coordinate
-        = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
+    idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
     idb::IdbRegularWire* output_wire = output_net->get_wire_list()->add_wire();
     output_wire->set_wire_state(idb::IdbWiringStatement::kRouted);
     idb::IdbRegularWireSegment* output_segment = output_wire->add_segment();
@@ -1616,8 +1586,7 @@ void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin
   }
 }
 
-void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbSpecialNet* output_net,
-                                      DFTransform transform)
+void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbSpecialNet* output_net, DFTransform transform)
 {
   for (idb::IdbVia* source_via : source_pin->get_via_list()) {
     idb::IdbLayerShape source_layer_shape = source_via->get_bottom_layer_shape();
@@ -1626,8 +1595,7 @@ void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin
     }
     idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_layer_shape.get_layer()->get_name());
     idb::IdbCoordinate<int32_t>* source_coordinate = source_via->get_coordinate();
-    idb::IdbCoordinate<int32_t> output_coordinate
-        = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
+    idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
     idb::IdbSpecialWire* output_wire = output_net->get_wire_list()->add_wire();
     output_wire->set_wire_state(idb::IdbWiringStatement::kRouted);
     idb::IdbSpecialWireSegment* output_segment = output_wire->add_segment();
@@ -1640,20 +1608,17 @@ void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin
   }
 }
 
-void DefFlattener::copyLeafInstance(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbInstance* source_instance,
-                                    std::string hierarchy_name, DFTransform transform, DFNetBinding& net_binding,
-                                    DFRegionNameMap& region_name_map)
+void DefFlattener::copyLeafInstance(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbInstance* source_instance, std::string hierarchy_name,
+                                    DFTransform transform, DFNetBinding& net_binding, DFRegionNameMap& region_name_map)
 {
   idb::IdbCoordinate<int32_t>* source_coordinate = source_instance->get_coordinate();
-  idb::IdbCoordinate<int32_t> output_coordinate
-      = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
+  idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
   idb::IdbOrient source_orient = source_instance->get_orient() == idb::IdbOrient::kNone ? idb::IdbOrient::kN_R0 : source_instance->get_orient();
   idb::IdbOrient output_orient = transform.get_composed_orient(source_orient);
   std::string output_instance_name = output_design->makeUniqueInstanceName(getHierarchyName(hierarchy_name, source_instance->get_name()));
-  idb::IdbInstance* output_instance
-      = output_design->createInstance(output_instance_name, source_instance->get_cell_master()->get_name(), source_instance->get_type(),
-                                      source_instance->get_status(), output_orient, output_coordinate.get_x(), output_coordinate.get_y(),
-                                      idb::IdbCreatePolicy::kErrorIfExists);
+  idb::IdbInstance* output_instance = output_design->createInstance(output_instance_name, source_instance->get_cell_master()->get_name(),
+                                                                    source_instance->get_type(), source_instance->get_status(), output_orient,
+                                                                    output_coordinate.get_x(), output_coordinate.get_y(), idb::IdbCreatePolicy::kErrorIfExists);
 
   for (idb::IdbPin* source_pin : source_instance->get_pin_list()->get_pin_list()) {
     if (source_pin == nullptr) {
@@ -1667,8 +1632,7 @@ void DefFlattener::copyLeafInstance(DFModel& df_model, idb::IdbDesign* output_de
     idb::IdbSpecialNet* source_special_net = getSpecialNet(nullptr, source_pin);
     idb::IdbSpecialNet* output_pg_net = getOutputPGNet(df_model, output_design, source_pin->get_net());
     if (source_special_net != nullptr) {
-      idb::IdbSpecialNet* output_net
-          = getOutputSpecialNet(df_model, output_design, source_special_net, hierarchy_name, net_binding);
+      idb::IdbSpecialNet* output_net = getOutputSpecialNet(df_model, output_design, source_special_net, hierarchy_name, net_binding);
       df_model.add_special_net_pin(output_net->get_net_name(), output_pin);
     } else if (output_pg_net != nullptr) {
       df_model.add_special_net_pin(output_pg_net->get_net_name(), output_pin);
@@ -1693,8 +1657,8 @@ void DefFlattener::copyLeafInstance(DFModel& df_model, idb::IdbDesign* output_de
 
 #if 1  // get
 
-idb::IdbNet* DefFlattener::getOutputRegularNet(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbNet* source_net,
-                                                std::string hierarchy_name, DFNetBinding& net_binding)
+idb::IdbNet* DefFlattener::getOutputRegularNet(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbNet* source_net, std::string hierarchy_name,
+                                               DFNetBinding& net_binding)
 {
   std::string output_net_name = net_binding.get_regular_net_name(source_net);
   if (output_net_name.empty()) {
@@ -1705,9 +1669,8 @@ idb::IdbNet* DefFlattener::getOutputRegularNet(DFModel& df_model, idb::IdbDesign
   return output_design->createOrFindNet(output_net_name, source_net->get_connect_type());
 }
 
-idb::IdbSpecialNet* DefFlattener::getOutputSpecialNet(DFModel& df_model, idb::IdbDesign* output_design,
-                                                       idb::IdbSpecialNet* source_net, std::string hierarchy_name,
-                                                       DFNetBinding& net_binding)
+idb::IdbSpecialNet* DefFlattener::getOutputSpecialNet(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbSpecialNet* source_net,
+                                                      std::string hierarchy_name, DFNetBinding& net_binding)
 {
   std::string output_net_name = net_binding.get_special_net_name(source_net);
   if (output_net_name.empty()) {

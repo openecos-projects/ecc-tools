@@ -43,11 +43,18 @@ END DESIGN
 """
     (root / "io.def").write_text(design.format(pins=pins, power_io="( PIN PVDD )", ground_io="( PIN PVSS )"))
     (root / "no_io.def").write_text(design.format(pins="", power_io="", ground_io=""))
+    wildcard = design.replace("( u0 VP )", "( * VP )").replace("( u0 VG )", "( * VG )")
+    (root / "wildcard.def").write_text(wildcard.format(pins=pins, power_io="( PIN PVDD )", ground_io="( PIN PVSS )"))
     (root / "supply.ploc").write_text("supply 108 203 M1 VDD\nreturn 108 211 M1 VSS\n")
     (root / "power.tsv").write_text(
         "# iEMIR_INSTANCE_POWER_V1\n"
         "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a\n"
         "u0\t1\t0.001\t0\t0\t0.001\t0.001\n"
+    )
+    (root / "pin_power.tsv").write_text(
+        "# iEMIR_INSTANCE_POWER_V1\n"
+        "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a\tpower_pin\tground_pin\n"
+        "u0\t1\t0.001\t0\t0\t0.001\t0.001\tVP\tVG\n"
     )
     (root / "tech.txt").write_text("METAL M1 { RESISTANCE 0.1 EM 1 }\nMETAL M2 { RESISTANCE 0.1 EM 1 }\n")
     (root / "protected").mkdir()
@@ -107,6 +114,10 @@ destroy_emir
 init_emir {*}$common -temp_directory_path tcl_zero -ploc_file_path supply.ploc -add_ploc_from_top_def 0
 run_emir
 destroy_emir
+def_init -path wildcard.def
+init_emir -instance_power_file_path pin_power.tsv -technology_file_path tech.txt -thread_number 1 -temp_directory_path tcl_wildcard -pad_files {supply.ploc}
+run_emir
+destroy_emir
 set fh [open passed w]
 puts $fh PASS
 close $fh
@@ -115,8 +126,16 @@ flow_exit
     result = subprocess.run([binary, "-script", str(script)], cwd=root, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0 and (root / "passed").exists(), result.stdout + result.stderr
     assert (root / "protected" / "keep").read_text() == "prior result"
-    for name in ("tcl_io", "tcl_file", "tcl_zero"):
+    for name in ("tcl_io", "tcl_file", "tcl_zero", "tcl_wildcard"):
         assert source_counts(root / name) == {"VDD": 1, "VSS": 1}, name
+
+    coverage = root / "tcl_wildcard" / "ir_analyzer" / "supply_coverage.tsv"
+    with coverage.open() as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    assert len(rows) == 1, rows
+    row = rows[0]
+    assert (row["power_pin"], row["ground_pin"], row["power_net"], row["ground_net"]) == ("VP", "VG", "VDD", "VSS"), row
+    assert (float(row["current_a"]), row["power_analyzed"], row["ground_analyzed"]) == (0.001, "1", "1"), row
 
     # Opt-in does not invent a source when DEF has only routed PG geometry.
     script.write_text("""tech_lef_init -path pads.lef

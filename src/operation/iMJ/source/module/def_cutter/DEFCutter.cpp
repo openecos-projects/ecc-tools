@@ -362,8 +362,8 @@ std::string DEFCutter::getIOPinLayerName(DCModel& dc_model, std::vector<int32_t>
 
 bool DEFCutter::isBoundaryRect(const DCRect& rect, const DCRect& die)
 {
-  return die.contains(rect) && (rect.get_ll_x() == die.get_ll_x() || rect.get_ll_y() == die.get_ll_y()
-                               || rect.get_ur_x() == die.get_ur_x() || rect.get_ur_y() == die.get_ur_y());
+  return die.contains(rect)
+         && (rect.get_ll_x() == die.get_ll_x() || rect.get_ll_y() == die.get_ll_y() || rect.get_ur_x() == die.get_ur_x() || rect.get_ur_y() == die.get_ur_y());
 }
 
 DCPinType DEFCutter::getIOPinType(DCModel& dc_model, std::vector<int32_t>& net_idx_list)
@@ -513,7 +513,7 @@ std::vector<DCIOSlot> DEFCutter::buildIOSlotList(DCModel& dc_model)
 }
 
 void DEFCutter::buildIOEdgeSlotList(DCModel& dc_model, idb::IdbLayerRouting* layer, int32_t origin, int32_t pitch, int32_t count,
-                                   std::vector<DCIOSlot>& slot_list)
+                                    std::vector<DCIOSlot>& slot_list)
 {
   int32_t width = layer->get_min_width() > 0 ? layer->get_min_width() : layer->get_width();
   if (width <= 0 || pitch <= 0 || count <= 0) {
@@ -596,8 +596,8 @@ void DEFCutter::buildIOSlotRTree(DCIOModel& io_model)
   for (int32_t idx = 0; idx < static_cast<int32_t>(slot_list.size()); idx++) {
     DCLayerRect& shape = slot_list[idx].get_shape();
     DCRect& rect = shape.get_rect();
-    layer_value_map[shape.get_layer_name()].emplace_back(
-        BGRectInt(BGPointInt(rect.get_ll_x(), rect.get_ll_y()), BGPointInt(rect.get_ur_x(), rect.get_ur_y())), idx);
+    layer_value_map[shape.get_layer_name()].emplace_back(BGRectInt(BGPointInt(rect.get_ll_x(), rect.get_ll_y()), BGPointInt(rect.get_ur_x(), rect.get_ur_y())),
+                                                         idx);
   }
   for (auto& [layer_name, value_list] : layer_value_map) {
     io_model.get_layer_slot_rtree_map().emplace(layer_name, DCIOModel::SlotRTree(value_list.begin(), value_list.end()));
@@ -713,11 +713,10 @@ void DEFCutter::blockIOSlotList(DCIOModel& io_model, DCLayerRect& obstacle)
   DCRect& rect = obstacle.get_rect();
   int32_t spacing = io_model.get_layer_max_spacing_map()[obstacle.get_layer_name()];
   // Use the full table maximum only for the broad phase; keep exact width/PRL checks below.
-  BGRectInt query_rect(
-      BGPointInt(static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_x()) - spacing)),
-                 static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_y()) - spacing))),
-      BGPointInt(static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_x()) + spacing)),
-                 static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_y()) + spacing))));
+  BGRectInt query_rect(BGPointInt(static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_x()) - spacing)),
+                                  static_cast<int32_t>(std::max(static_cast<double>(INT32_MIN), static_cast<double>(rect.get_ll_y()) - spacing))),
+                       BGPointInt(static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_x()) + spacing)),
+                                  static_cast<int32_t>(std::min(static_cast<double>(INT32_MAX), static_cast<double>(rect.get_ur_y()) + spacing))));
   DCIOModel::SlotRTree& slot_rtree = layer_iter->second;
   for (auto iter = slot_rtree.qbegin(bgi::intersects(query_rect)); iter != slot_rtree.qend(); ++iter) {
     DCIOSlot& slot = io_model.get_slot_list()[iter->second];
@@ -737,11 +736,14 @@ bool DEFCutter::hasIOPinSpacing(DCLayerRect& first, DCLayerRect& second)
   idb::IdbLayerRouting* layer = dynamic_cast<idb::IdbLayerRouting*>(dmInst->get_idb_layout()->get_layers()->find_layer(first.get_layer_name()));
   int32_t first_width = std::min(first_rect.get_ur_x() - first_rect.get_ll_x(), first_rect.get_ur_y() - first_rect.get_ll_y());
   int32_t second_width = std::min(second_rect.get_ur_x() - second_rect.get_ll_x(), second_rect.get_ur_y() - second_rect.get_ll_y());
-  int32_t parallel_length = layer->is_horizontal() ? std::min(first_rect.get_ur_x(), second_rect.get_ur_x()) - std::max(first_rect.get_ll_x(), second_rect.get_ll_x())
-                                                 : std::min(first_rect.get_ur_y(), second_rect.get_ur_y()) - std::max(first_rect.get_ll_y(), second_rect.get_ll_y());
+  int32_t parallel_length = layer->is_horizontal()
+                                ? std::min(first_rect.get_ur_x(), second_rect.get_ur_x()) - std::max(first_rect.get_ll_x(), second_rect.get_ll_x())
+                                : std::min(first_rect.get_ur_y(), second_rect.get_ur_y()) - std::max(first_rect.get_ll_y(), second_rect.get_ll_y());
   int32_t spacing = layer->get_spacing(std::max(first_width, second_width), std::max(parallel_length, 0));
-  double x_gap = std::max(static_cast<double>(first_rect.get_ll_x()) - second_rect.get_ur_x(), static_cast<double>(second_rect.get_ll_x()) - first_rect.get_ur_x());
-  double y_gap = std::max(static_cast<double>(first_rect.get_ll_y()) - second_rect.get_ur_y(), static_cast<double>(second_rect.get_ll_y()) - first_rect.get_ur_y());
+  double x_gap
+      = std::max(static_cast<double>(first_rect.get_ll_x()) - second_rect.get_ur_x(), static_cast<double>(second_rect.get_ll_x()) - first_rect.get_ur_x());
+  double y_gap
+      = std::max(static_cast<double>(first_rect.get_ll_y()) - second_rect.get_ur_y(), static_cast<double>(second_rect.get_ll_y()) - first_rect.get_ur_y());
   return !first_rect.intersect(second_rect).isValid() && (x_gap >= spacing || y_gap >= spacing);
 }
 
@@ -767,7 +769,7 @@ void DEFCutter::updateDesign(DCModel& dc_model)
   buildShapeList(dc_model, &design);
 
   // Cloned via placements reference these DEF masters; transfer their ownership with the result.
-  design.get_via_list()->get_via_list().swap(source->get_via_list()->get_via_list());
+  design.get_via_list()->swap(*source->get_via_list());
   design.get_via_list()->set_num_via(design.get_via_list()->get_via_list().size());
   source->get_via_list()->set_num_via(0);
   source->swap(design);
@@ -1000,7 +1002,8 @@ void DEFCutter::buildNetList(DCModel& dc_model, idb::IdbDesign* design)
       DCRect& rect = route.get_rect();
       if (net.get_is_special()) {
         idb::IdbSpecialWire* source_wire = source_pg_net->get_wire_list()->get_wire_list()[route.get_wire_idx()];
-        idb::IdbSpecialWireSegment* source_segment = source_wire->get_segment_list()[route.get_segment_idx()];
+        auto source_segments = source_wire->segments();
+        idb::IdbSpecialWireSegment* source_segment = source_segments.at(route.get_segment_idx());
         if (!pg_wire_map.contains(route.get_wire_idx())) {
           idb::IdbSpecialWire* wire = output_pg_net->get_wire_list()->add_wire();
           wire->set_wire_state(source_wire->get_wire_state());

@@ -774,7 +774,7 @@ void RCXInterface::wrapSpecialNet()
   Net& special_net = RCXDM.getDatabase().get_layout_data().get_special_net();
   for (idb::IdbSpecialNet* idb_special_net : idb_special_net_list->get_net_list()) {
     for (idb::IdbSpecialWire* idb_special_wire : idb_special_net->get_wire_list()->get_wire_list()) {
-      for (idb::IdbSpecialWireSegment* idb_special_segment : idb_special_wire->get_segment_list()) {
+      for (idb::IdbSpecialWireSegment* idb_special_segment : idb_special_wire->segments()) {
         if (idb_special_segment->is_via()) {
           continue;
         }

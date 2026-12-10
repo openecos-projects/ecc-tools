@@ -27,8 +27,8 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
 #include "idm.h"
+#include "utility/logger/Logger.hpp"
 
 namespace idm {
 /**
@@ -133,11 +133,11 @@ bool DataManager::alignPin(IdbPin* idb_pin)
   }
 
   alignCoord(idb_pin->get_average_coordinate());
-  alignCoord(idb_pin->get_location());
+  alignCoord(idb_pin->get_cached_location());
   alignCoord(idb_pin->get_grid_coordinate());
   alignRect(idb_pin->get_bounding_box());
 
-  for (auto layer_shape : idb_pin->get_port_box_list()) {
+  for (auto layer_shape : idb_pin->cached_port_boxes()) {
     alignLayerShape(layer_shape);
   }
   return true;
@@ -270,12 +270,12 @@ bool DataManager::transformByDie()
     alignCoord(idb_inst->get_coordinate());
 
     /// instance pin
-    auto idb_inst_pin_list = idb_inst->get_pin_list();
+    auto idb_inst_pin_list = idb_inst->get_existing_pin_list();
     for (auto idb_inst_pin : idb_inst_pin_list->get_pin_list()) {
       alignPin(idb_inst_pin);
     }
     /// instance obs
-    for (auto idb_inst_obs : idb_inst->get_obs_box_list()) {
+    for (auto idb_inst_obs : idb_inst->cached_obs_boxes()) {
       alignLayerShape(idb_inst_obs);
     }
     /// instance halo
@@ -291,8 +291,7 @@ bool DataManager::transformByDie()
     alignRect(net->get_bounding_box());
     alignCoord(net->get_average_coordinate());
 
-    auto wire_list = net->get_wire_list();
-    for (auto wire : wire_list->get_wire_list()) {
+    for (auto wire : net->wires()) {
       for (auto segment : wire->get_segment_list()) {
         alignSignalSegment(segment);
       }
@@ -304,9 +303,7 @@ bool DataManager::transformByDie()
   for (auto special_net : idb_pdn_list->get_net_list()) {
     auto wire_list = special_net->get_wire_list();
     for (auto wire : wire_list->get_wire_list()) {
-      for (auto segment : wire->get_segment_list()) {
-        alignSpecialSegment(segment);
-      }
+      wire->translate_compact_vias(-idb_die->get_llx(), -idb_die->get_lly(), [this](auto* segment) { alignSpecialSegment(segment); });
     }
   }
 

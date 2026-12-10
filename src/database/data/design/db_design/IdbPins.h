@@ -31,6 +31,7 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -49,6 +50,7 @@ namespace idb {
 class IdbNet;
 class IdbInstance;
 class IdbSpecialNet;
+class IdbOrientTransform;
 
 class IdbPin : public IdbObject
 {
@@ -57,58 +59,69 @@ class IdbPin : public IdbObject
   ~IdbPin();
 
   // getter
-  const std::string get_pin_name() const { return _pin_name; }
+  const std::string& get_pin_name() const;
+  const std::string& get_pin_name_ref() const { return get_pin_name(); }
   IdbTerm* get_term() { return _io_term; }
   const std::string get_term_name() const { return _io_term->get_name(); }
-  const std::string get_net_name() const { return _net_name; }
+  const std::string& get_net_name() const;
   bool is_io_pin() { return _is_io_pin; }
   bool is_primary_input();
   bool is_primary_output();
   bool is_flip_flop_clk();
-  bool is_Q_output() { return _pin_name.compare("Q") == 0 ? true : false; }
+  bool is_Q_output() { return get_pin_name() == "Q"; }
   IdbNet* get_net() { return _net; }
   bool is_net_pin() { return _net == nullptr ? false : true; }
   IdbSpecialNet* get_special_net() { return _special_net; }
   bool is_special_net_pin() { return _special_net == nullptr ? false : true; }
   IdbInstance* get_instance() { return _instance; }
+  const IdbInstance* get_instance() const { return _instance; }
   const IdbOrient get_orient() { return _orient; }
   IdbLayerShape* get_bottom_routing_layer_shape();
-  std::vector<IdbVia*>& get_via_list() { return _via_list; }
+  std::vector<IdbVia*>& get_via_list();
 
-  IdbCoordinate<int32_t>* get_average_coordinate() { return _average_coordinate; }
-  IdbCoordinate<int32_t>* get_location() { return _location; };
-  IdbCoordinate<int32_t>* get_grid_coordinate() { return _grid_coordinate; }
+  IdbCoordinate<int32_t>* get_average_coordinate() { return &_average_coordinate; }
+  IdbCoordinate<int32_t>* get_location();
+  IdbCoordinate<int32_t>* get_cached_location();
+  IdbCoordinate<int32_t>* get_grid_coordinate() { return &_grid_coordinate; }
 
-  std::vector<IdbLayerShape*>& get_port_box_list() { return _layer_shape_list; }
+  std::vector<IdbLayerShape*>& get_port_box_list();
+  const std::vector<IdbLayerShape*>& cached_port_boxes() const;
+  struct PortShape
+  {
+    IdbLayerShape* shape = nullptr;
+    IdbCoordinate<int32_t>* origin = nullptr;
+    IdbOrient orient = IdbOrient::kNone;
+    int32_t width = 0;
+    int32_t height = 0;
+
+    IdbRect transform(IdbRect* source) const;
+  };
+  void visit_port_shapes(const std::function<void(const PortShape&)>& visit);
+  PortShape routing_port_shape(bool bottom);
   bool is_multi_layer();
 
   // setter
-  void set_pin_name(std::string pin_name) { _pin_name = pin_name; }
+  void set_pin_name(std::string pin_name);
   IdbTerm* set_term(IdbTerm* term = nullptr);
   void set_as_io() { _is_io_pin = true; }
-  void set_net_name(std::string net_name) { _net_name = net_name; }
-  void set_net(IdbNet* net) { _net = net; }
-  void set_special_net(IdbSpecialNet* net) { _special_net = net; }
+  void set_net_name(std::string net_name);
+  void set_net(IdbNet* net);
+  void set_special_net(IdbSpecialNet* net);
   void set_instance(IdbInstance* instance) { _instance = instance; }
   void set_average_coordinate(int32_t x, int32_t y);
-  void set_location(int32_t x, int32_t y) { _location->set_xy(x, y); }
+  void set_location(int32_t x, int32_t y) { get_location()->set_xy(x, y); }
   void set_grid_coordinate(int32_t x = -1, int32_t y = -1);
   void set_orient_by_enum(int32_t lef_orient);
   void set_orient(IdbOrient orient = IdbOrient::kN_R0) { _orient = orient; }
   bool set_bounding_box();
   void set_pin_bounding_box();
   void set_port_layer_shape();
+  void invalidate_port_geometry();
   void clear_port_layer_shape();
   void set_port_vias();
 
   // remove
-  void remove_net()
-  {
-    if (_net != nullptr) {
-      _net = nullptr;
-      _net_name = "";
-    }
-  }
+  void remove_net() { set_net(nullptr); }
   void remove_special_net() { _special_net = nullptr; }
 
   // operator
@@ -117,20 +130,20 @@ class IdbPin : public IdbObject
   bool isIntersected(int x, int y, IdbLayer* layer);
 
  private:
-  std::string _pin_name;
-  std::string _net_name;
-  IdbTerm* _io_term;
-  IdbNet* _net;
-  IdbSpecialNet* _special_net;
-  IdbInstance* _instance;
-  IdbCoordinate<int32_t>* _average_coordinate;
-  IdbCoordinate<int32_t>* _location;  /// the coordinate placed in def
-  IdbCoordinate<int32_t>* _grid_coordinate;
-  IdbOrient _orient;
-  bool _is_io_pin;
-  bool _b_new_term;
-  std::vector<IdbLayerShape*> _layer_shape_list;
-  std::vector<IdbVia*> _via_list;
+  struct PinExtra;
+  PinExtra& extra();
+
+  std::unique_ptr<PinExtra> _extra;
+  IdbTerm* _io_term = nullptr;
+  IdbNet* _net = nullptr;
+  IdbSpecialNet* _special_net = nullptr;
+  IdbInstance* _instance = nullptr;
+  IdbCoordinate<int32_t> _average_coordinate{-1, -1};
+  IdbCoordinate<int32_t> _grid_coordinate{-1, -1};
+  IdbOrient _orient = IdbOrient::kN_R0;
+  bool _is_io_pin = false;
+  bool _b_new_term = false;
+  bool _has_port_geometry = false;
 
   bool calculateGridCoordinate();
 };
@@ -143,6 +156,7 @@ class IdbPins
 
   // getter
   std::vector<IdbPin*>& get_pin_list() { return _pin_list; }
+  void invalidate_pin_ref_index() { _pin_ref_index.reset(); }
   const uint32_t get_pin_num() { return _pin_list.size(); }
   uint32_t get_net_pin_num();
   uint get_connected_pin_num();

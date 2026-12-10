@@ -75,6 +75,7 @@ namespace idb {
 
 class IdbInstanceList;
 class IdnInstance;
+class IdbNetList;
 
 class IdbNet : public IdbObject
 {
@@ -83,7 +84,7 @@ class IdbNet : public IdbObject
   ~IdbNet();
 
   // getter
-  const string get_net_name() { return _net_name; }
+  const string& get_net_name() const { return _net_name; }
   const IdbConnectType get_connect_type() { return _connect_type; }
   bool is_signal() { return _connect_type == IdbConnectType::kSignal ? true : false; }
   bool is_clock() { return _connect_type == IdbConnectType::kClock ? true : false; }
@@ -92,22 +93,24 @@ class IdbNet : public IdbObject
   bool is_ground() { return _connect_type == IdbConnectType::kGround ? true : false; }
   const IdbInstanceType get_source_type() { return _source_type; }
   const int32_t get_weight() { return _weight; }
-  const string get_original_net_name() const { return _original_net_name; }
+  const string get_original_net_name() const { return _original_net_name ? *_original_net_name : string{}; }
   const int32_t get_xtalk() { return _xtalk; }
   const bool is_fix_bump() { return _fix_bump; }
   const double get_frequency() { return _frequency; }
 
-  IdbCoordinate<int32_t>* get_average_coordinate() { return _average_coordinate; }
+  IdbCoordinate<int32_t>* get_average_coordinate() { return _has_average_coordinate ? &_average_coordinate : nullptr; }
+  const string& get_net_name_ref() const { return _net_name; }
 
-  IdbPins* get_io_pins() { return _io_pin_list; }
-  bool has_io_pins() { return _io_pin_list->get_pin_num() > 0; }
+  IdbPins* get_io_pins();
+  const std::vector<IdbPin*>& io_pins() const;
+  bool has_io_pins() const { return !io_pins().empty(); }
   IdbPins* get_instance_pin_list() { return _instance_pin_list; }
-  int32_t get_pin_number() { return _io_pin_list->get_pin_num() + _instance_pin_list->get_pin_num(); }
+  int32_t get_pin_number() { return io_pins().size() + _instance_pin_list->get_pin_num(); }
 
   uint64_t get_segment_num()
   {
     uint64_t number = 0;
-    for (auto wire : _wire_list->get_wire_list()) {
+    for (auto wire : wires()) {
       number += wire->get_num();
     }
 
@@ -117,7 +120,7 @@ class IdbNet : public IdbObject
   uint64_t get_segment_wire_num()
   {
     uint64_t number = 0;
-    for (auto wire : _wire_list->get_wire_list()) {
+    for (auto wire : wires()) {
       number += wire->get_wire_num();
     }
 
@@ -127,7 +130,7 @@ class IdbNet : public IdbObject
   uint64_t get_patch_num()
   {
     uint64_t number = 0;
-    for (auto wire : _wire_list->get_wire_list()) {
+    for (auto wire : wires()) {
       number += wire->get_patch_num();
     }
 
@@ -137,7 +140,7 @@ class IdbNet : public IdbObject
   uint get_via_num()
   {
     uint number = 0;
-    for (auto wire : _wire_list->get_wire_list()) {
+    for (auto wire : wires()) {
       number += wire->get_via_num();
     }
 
@@ -146,30 +149,32 @@ class IdbNet : public IdbObject
 
   std::vector<IdbPin*> get_load_pins();  // tbd
   IdbInstanceList* get_instance_list() { return _instance_list; }
-  IdbRegularWireList* get_wire_list() { return _wire_list; }
+  IdbRegularWireList* get_wire_list();
+  const std::vector<IdbRegularWire*>& wires() const;
   bool has_unmodeled_def_routing() const { return _has_unmodeled_def_routing; }
 
   IdbPin* get_driving_pin();
 
   IdbRect* get_bounding_box();
   // setter
-  void set_net_name(string name)
-  {
-    assert(!name.empty());
-    _net_name = name;
-  }
+  void set_net_name(string name);
   void set_connect_type(IdbConnectType type) { _connect_type = type; }
   void set_connect_type(string type);
 
   void set_source_type(string type);
   void set_weight(int32_t weight) { _weight = weight; }
-  void set_original_net_name(string name) { _original_net_name = name; }
+  void set_original_net_name(string name);
   void set_xtalk(int32_t xtalk) { _xtalk = xtalk; }
   void set_fix_bump(bool fix_bump) { _fix_bump = fix_bump; }
   void set_frequency(double frequency) { _frequency = frequency; }
   void set_has_unmodeled_def_routing(bool routed = true) { _has_unmodeled_def_routing = routed; }
 
   void set_average_coordinate(IdbCoordinate<int32_t>* average_coordinate);
+  void set_average_coordinate(IdbCoordinate<int32_t> average_coordinate)
+  {
+    _average_coordinate = average_coordinate;
+    _has_average_coordinate = true;
+  }
 
   bool has_io_pin(IdbPin* io_pin);
   bool has_instance_pin(IdbPin* inst_pin);
@@ -195,8 +200,10 @@ class IdbNet : public IdbObject
   uint64_t get_via_number();
 
  private:
+  friend class IdbNetList;
+  IdbNetList* _name_owner = nullptr;
   std::string _net_name;
-  std::string _original_net_name;
+  std::unique_ptr<std::string> _original_net_name;
 
   int32_t _weight;
   int32_t _xtalk;
@@ -205,7 +212,8 @@ class IdbNet : public IdbObject
   IdbConnectType _connect_type = IdbConnectType::kSignal;
   bool _fix_bump;
   double _frequency;
-  IdbCoordinate<int32_t>* _average_coordinate;
+  IdbCoordinate<int32_t> _average_coordinate;
+  bool _has_average_coordinate = false;
 
   //------------------------tbd----------------
   // shiled Net
@@ -216,11 +224,11 @@ class IdbNet : public IdbObject
 
   // PROPERTY
 
-  IdbPins* _io_pin_list;
+  std::unique_ptr<IdbPins> _io_pin_list;
   //   IdbPin* _io_pin;
   IdbPins* _instance_pin_list;
   IdbInstanceList* _instance_list;
-  IdbRegularWireList* _wire_list;
+  std::unique_ptr<IdbRegularWireList> _wire_list;
   bool _has_unmodeled_def_routing = false;
 };
 
@@ -317,9 +325,9 @@ class IdbNetList
     }
 
     return number;
-  }  
+  }
 
-  IdbNet* find_net(string name);
+  IdbNet* find_net(std::string_view name);
   IdbNet* find_net(size_t index);
   bool contains(string name) { return find_net(name) != nullptr; }
   bool rename_net(IdbNet* net, string new_name);
@@ -333,14 +341,18 @@ class IdbNetList
   void clear_wire_list();
 
   // operator
-  void init(int32_t size) { _net_list.reserve(size); }
+  void init(int32_t size)
+  {
+    _net_list.reserve(size);
+    _net_map.reserve(size);
+  }
   bool checkConnection();
   uint64_t maxFanout();
 
  private:
   uint64_t _mutex_index = 0;
   std::vector<IdbNet*> _net_list;
-  std::unordered_map<string, IdbNet*> _net_map;
+  std::unordered_map<std::string_view, IdbNet*> _net_map;
 };
 
 class IdbCheckNode

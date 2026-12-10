@@ -35,6 +35,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "../../../basic/geometry/IdbGeometry.h"
@@ -154,7 +155,8 @@ class IdbSpecialWireSegment : public IdbObject
   int32_t length();
 
  private:
-  // string _layer_name;
+  friend class IdbSpecialWire;
+  bool _borrowed_geometry = false;
   IdbLayer* _layer;
   IdbVia* _via;
   int32_t _route_width;
@@ -165,7 +167,7 @@ class IdbSpecialWireSegment : public IdbObject
   bool _is_rect;
   vector<IdbCoordinate<int32_t>*> _point_list;
   /// per-point DEF flush extension `( x y ext )`; a point absent from the map carries no ext
-  std::unordered_map<IdbCoordinate<int32_t>*, int32_t> _point_ext_map;
+  std::unique_ptr<std::unordered_map<IdbCoordinate<int32_t>*, int32_t>> _point_ext_map;
   IdbRect* _delta_rect;
 };
 
@@ -184,26 +186,54 @@ class IdbSpecialWire
   ~IdbSpecialWire();
 
   // getter
-  vector<IdbSpecialWireSegment*>& get_segment_list() { return _segment_list; }
-  size_t get_num() { return _segment_list.size(); }
+  // The legacy vector exposes stable mutable objects. Calling it materializes the wire.
+  vector<IdbSpecialWireSegment*>& get_segment_list();
+  size_t get_num() const { return _expanded ? _segment_list.size() : _segments.size(); }
   uint get_via_num();
   IdbWiringStatement get_wire_state() { return _wire_state; }
   string& get_shiled_name() { return _shiled_name; }
-  IdbSpecialWireSegment* get_segment(size_t index) { return get_num() > 0 && get_num() > index ? _segment_list[index] : nullptr; }
+  IdbSpecialWireSegment* get_segment(size_t index);
+  IdbSpecialWireSegment* get_layer_segment(string layer_name);
 
-  IdbSpecialWireSegment* get_layer_segment(string layer_name)
+  // The pointer returned for a compact entry is valid until the next dereference
+  // on this range. Consumers that retain or modify objects use get_segment_list().
+  class SegmentRange
   {
-    if (layer_name.empty() || get_num() <= 0) {
-      return nullptr;
-    }
-    for (IdbSpecialWireSegment* segment : _segment_list) {
-      if (segment->get_layer()->compareLayer(layer_name)) {
-        return segment;
+   public:
+    explicit SegmentRange(IdbSpecialWire& wire);
+    class Iterator
+    {
+     public:
+      Iterator(SegmentRange& range, size_t index) : _range(range), _index(index) {}
+      IdbSpecialWireSegment* operator*() { return _range.at(_index); }
+      Iterator& operator++()
+      {
+        ++_index;
+        return *this;
       }
-    }
+      bool operator!=(const Iterator& other) const { return _index != other._index; }
 
-    return nullptr;
-  }
+     private:
+      SegmentRange& _range;
+      size_t _index;
+    };
+
+    Iterator begin() { return Iterator(*this, 0); }
+    Iterator end() { return Iterator(*this, _wire.get_num()); }
+    IdbSpecialWireSegment* at(size_t index);
+
+   private:
+    IdbSpecialWire& _wire;
+    IdbVia _via;
+    IdbCoordinate<int32_t> _point;
+    IdbSpecialWireSegment _segment;
+    const IdbVia* _template = nullptr;
+  };
+  SegmentRange segments() { return SegmentRange(*this); }
+
+  void add_simple_via(IdbVia* via, IdbLayer* layer, int32_t width, IdbWireShapeType shape, int32_t style, int32_t x, int32_t y,
+                      bool new_layer);
+  void translate_compact_vias(int32_t x, int32_t y, const std::function<void(IdbSpecialWireSegment*)>& translate_expanded);
 
   // setter
   void set_wire_state(IdbWiringStatement state) { _wire_state = state; }
@@ -217,16 +247,44 @@ class IdbSpecialWire
   int32_t add_segment_list(vector<IdbCoordinate<int32_t>*>& point_list, IdbSpecialWireSegment* segment_connected, int32_t width = -1);
 
   // operator
-  void init(int32_t size) { _segment_list.reserve(size); }
+  void init(int32_t size)
+  {
+    if (_expanded) {
+      _segment_list.reserve(size);
+    } else {
+      _segments.reserve(size);
+    }
+  }
   void reset();
 
   void removeViaInBoundingBox(IdbRect rect, IdbLayer* layer);
 
  private:
-  int32_t _num;
+  struct ViaFormat
+  {
+    IdbVia* via;
+    IdbLayer* layer;
+    int32_t width;
+    int32_t style;
+    IdbWireShapeType shape;
+    bool new_layer;
+    bool operator==(const ViaFormat&) const = default;
+  };
+  struct SimpleVia
+  {
+    int32_t x;
+    int32_t y;
+    uint32_t format;
+  };
+  using Segment = std::variant<IdbSpecialWireSegment*, SimpleVia>;
+  static_assert(sizeof(Segment) <= 24);
+
   IdbWiringStatement _wire_state;
   string _shiled_name;
+  vector<Segment> _segments;
+  vector<ViaFormat> _via_formats;
   vector<IdbSpecialWireSegment*> _segment_list;
+  bool _expanded = false;
 };
 
 class IdbSpecialWireList
