@@ -33,6 +33,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -143,19 +144,26 @@ auto RemoveInterval(std::map<int, int>& intervals, int lo, int hi) -> void
 
 // Row y bounds are indexed once. A footprint only visits potentially intersecting
 // row bands, including overlapping/multi-pattern rows, rather than the whole die.
-auto Reserve(std::vector<RowBand>& bands, const std::vector<int>& prefix_max_y, const Rect<int>& rect, bool occupancy_only = false,
-             std::vector<std::vector<WhitespaceIndex::Interval>>* occupied = nullptr) -> void
+auto VisitIntersectingRows(const std::vector<RowBand>& bands, const std::vector<int>& prefix_max_y, const Rect<int>& rect, const auto& visit) -> void
 {
   const auto first = std::ranges::upper_bound(prefix_max_y, rect.get_min_y());
   for (auto index = static_cast<std::size_t>(first - prefix_max_y.begin()); index < bands.size() && bands[index].y < rect.get_max_y(); ++index) {
-    auto& band = bands[index];
+    const auto& band = bands[index];
     if (static_cast<Coord>(band.y) + band.height > rect.get_min_y()) {
-      if (!occupancy_only)
-        RemoveInterval(band.free_intervals, rect.get_min_x(), rect.get_max_x());
-      if (occupied != nullptr)
-        (*occupied)[index].emplace_back(rect.get_min_x(), rect.get_max_x());
+      visit(index);
     }
   }
+}
+
+auto Reserve(std::vector<RowBand>& bands, const std::vector<int>& prefix_max_y, const Rect<int>& rect, bool occupancy_only,
+             std::vector<std::vector<WhitespaceIndex::Interval>>* occupied) -> void
+{
+  VisitIntersectingRows(bands, prefix_max_y, rect, [&](auto index) {
+    if (!occupancy_only) {
+      RemoveInterval(bands[index].free_intervals, rect.get_min_x(), rect.get_max_x());
+    }
+    (*occupied)[index].emplace_back(rect.get_min_x(), rect.get_max_x());
+  });
 }
 
 // Partial density reduces the allowed origin intervals analytically. It must not
@@ -420,19 +428,23 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
   if (!prepared || !prepared->failure_reason.empty())
     return {.failure_reason = prepared ? prepared->failure_reason : "cell_placement_environment_unavailable", .placements = {}};
   const auto& core = prepared->core;
-  // A single-cell query has no subsequent cell to reserve space for.
-  // Borrow the prepared index unless this invocation needs to mutate it.
   const bool reserve_between_cells = reserve_cells && problem.cells.size() > 1U;
-  const bool needs_reservations = reserve_between_cells || !problem.additional_reserved_rects.empty();
-  auto local_bands = needs_reservations ? prepared->bands : std::vector<RowBand>{};
-  const auto& bands = needs_reservations ? local_bands : prepared->bands;
+  const auto& bands = prepared->bands;
   const auto& prefix_max_y = prepared->prefix_max_y;
+  // Each trial owns only the row intervals modified by its reservations.
+  std::unordered_map<std::size_t, std::map<int, int>> reserved_rows;
+  const auto reserve = [&](const Rect<int>& rect) {
+    VisitIntersectingRows(bands, prefix_max_y, rect, [&](auto index) {
+      const auto row = reserved_rows.try_emplace(index, bands[index].free_intervals).first;
+      RemoveInterval(row->second, rect.get_min_x(), rect.get_max_x());
+    });
+  };
   auto local_densities = reserve_between_cells ? prepared->densities : std::vector<DensityLimit>{};
   const auto& densities = reserve_between_cells ? local_densities : prepared->densities;
   for (const auto& rect : problem.additional_reserved_rects) {
     if (rect.get_min_x() >= rect.get_max_x() || rect.get_min_y() >= rect.get_max_y())
       return {.failure_reason = "cell_placement_obstacle_invalid", .placements = {}};
-    Reserve(local_bands, prefix_max_y, rect);
+    reserve(rect);
   }
   std::set<std::string> identities;
   for (const auto& cell : problem.cells) {
@@ -615,7 +627,8 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
                                     static_cast<Coord>(core.get_min_x()) - shape.output_offset_dbu.get_x());
       const Coord pin_hi = std::min(static_cast<Coord>(core.get_max_x()) - shape.input_offset_dbu.get_x(),
                                     static_cast<Coord>(core.get_max_x()) - shape.output_offset_dbu.get_x());
-      const auto& free = band.free_intervals;
+      const auto reserved = reserved_rows.find(candidate.band);
+      const auto& free = reserved == reserved_rows.end() ? band.free_intervals : reserved->second;
       const auto interval_at = [&](Coord x) {
         auto interval = free.upper_bound(static_cast<int>(std::clamp<Coord>(x, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())));
         return interval == free.begin() ? interval : std::prev(interval);
@@ -784,7 +797,7 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
     }
     output.placements[index] = *best;
     if (reserve_between_cells) {
-      Reserve(local_bands, prefix_max_y, occupied);
+      reserve(occupied);
       for (auto& density : local_densities)
         density.used_area += AreaOverlap(occupied, density.bounds);
     }
