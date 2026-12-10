@@ -7,8 +7,8 @@
  */
 
 #include "idm.h"
-#include "utility/logger/Logger.hpp"
 #include "timing_api.hh"
+#include "utility/logger/Logger.hpp"
 void TestTiming(const string& db_config_path);
 
 void PrintUsage(const char* program_name)
@@ -45,7 +45,7 @@ void TestTiming(const string& db_config_path)
   timing_api->evalTiming("FLUTE");
   auto summary = timing_api->evalDesign();
   ECCLOG.info(ecc::Loc::current(), ">> Design Timing Evaluation: ");
-  for (auto routing_type : {"HPWL", "FLUTE", "SALT", "EGR", "DR"}) {
+  for (auto routing_type : {"HPWL", "FLUTE", "EGR", "DR"}) {
     if (summary.contains(routing_type) == false) {
       continue;
     }
@@ -53,8 +53,8 @@ void TestTiming(const string& db_config_path)
     ECCLOG.info(ecc::Loc::current(), "Routing type: ", routing_type);
     for (auto& clock_timing : timing_summary.clock_timings) {
       ECCLOG.info(ecc::Loc::current(), "Clock: ", clock_timing.clock_name, " Setup WNS: ", clock_timing.setup_wns,
-                   " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ",
-                   clock_timing.hold_tns, " Suggest freq: ", clock_timing.suggest_freq);
+                  " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ", clock_timing.hold_tns,
+                  " Suggest freq: ", clock_timing.suggest_freq);
     }
     ECCLOG.info(ecc::Loc::current(), "Static power: ", timing_summary.static_power);
     ECCLOG.info(ecc::Loc::current(), "Dynamic power: ", timing_summary.dynamic_power);

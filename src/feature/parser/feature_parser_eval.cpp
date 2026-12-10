@@ -42,9 +42,8 @@
 
 #include "congestion_api.h"
 #include "timing_api.hh"
-#include "wirelength_api.h"
-
 #include "utility/logger/Logger.hpp"
+#include "wirelength_api.h"
 namespace ecc_feature {
 
 bool FeatureParser::buildSummaryMap(std::string csv_path, int bin_cnt_x, int bin_cnt_y)
@@ -245,9 +244,6 @@ json FeatureParser::buildSummaryTiming()
   if (routing_timing_summary.flute_timing_eval_summary.clock_timings.size() > 0) {
     add_routing_timing("FLUTE", routing_timing_summary.flute_timing_eval_summary.clock_timings);
   }
-  if (routing_timing_summary.salt_timing_eval_summary.clock_timings.size() > 0) {
-    add_routing_timing("SALT", routing_timing_summary.salt_timing_eval_summary.clock_timings);
-  }
   if (routing_timing_summary.egr_timing_eval_summary.clock_timings.size() > 0) {
     add_routing_timing("EGR", routing_timing_summary.egr_timing_eval_summary.clock_timings);
   }
@@ -276,9 +272,6 @@ json FeatureParser::buildSummaryPower()
   }
   if (timing_summary.flute_timing_eval_summary.power_info.static_power > 0) {
     add_routing_power("FLUTE", timing_summary.flute_timing_eval_summary.power_info);
-  }
-  if (timing_summary.salt_timing_eval_summary.power_info.static_power > 0) {
-    add_routing_power("SALT", timing_summary.salt_timing_eval_summary.power_info);
   }
   if (timing_summary.egr_timing_eval_summary.power_info.static_power > 0) {
     add_routing_power("EGR", timing_summary.egr_timing_eval_summary.power_info);
