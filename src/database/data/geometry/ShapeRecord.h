@@ -6,6 +6,14 @@
 
 namespace ecc::geometry {
 
+enum class RouteStatus : uint16_t { kUnknown, kRouted, kFixed, kCover, kNoShield };
+enum class SpecialShapeKind : uint16_t { kNone, kRing, kPadRing, kBlockRing, kStripe, kFollowPin, kIoWire, kCoreWire, kBlockWire, kBlockageWire, kFillWire };
+
+constexpr uint16_t route_shape_flags(RouteStatus status, SpecialShapeKind kind, bool manual)
+{
+  return static_cast<uint16_t>(status) | (static_cast<uint16_t>(kind) << 3) | (manual ? 0x80 : 0);
+}
+
 struct ShapeRecord
 {
   ShapeId id = 0;

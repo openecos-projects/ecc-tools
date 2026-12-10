@@ -112,6 +112,37 @@ class InterfaceFixture
     dmInst->set_idb_def_service(has_def ? &_def_service : nullptr);
   }
 
+  void addMultiCutVia()
+  {
+    auto* layers = _lef_service.get_layout()->get_layers();
+    auto* cut = layers->set_layer("V1", "CUT");
+    auto* top = dynamic_cast<idb::IdbLayerRouting*>(layers->set_layer("M2", "ROUTING"));
+    layers->add_cut_layer(cut);
+    layers->add_routing_layer(top);
+    top->set_direction("VERTICAL");
+    top->set_width(200);
+    for (auto* track : _layer->get_track_grid_list()) top->add_track_grid(track);
+
+    auto* master = new idb::IdbViaMaster;
+    master->get_bottom_layer_shape()->set_layer(_layer);
+    master->get_top_layer_shape()->set_layer(top);
+    master->get_cut_layer_shape()->set_layer(cut);
+    for (auto* metal : {master->get_bottom_layer_shape(), master->get_top_layer_shape()})
+      metal->add_rect(-160, -60, 160, 60);
+    master->get_cut_layer_shape()->add_rect(-150, -50, -50, 50);
+    master->get_cut_layer_shape()->add_rect(50, -50, 150, 50);
+    auto* via = new idb::IdbVia;
+    via->set_name("V12_TWO_CUT");
+    via->set_instance(master);
+    via->set_coordinate(2000, 1000);
+    auto* wire = _def_service.get_design()->get_net_list()->get_net_list().front()->get_wire_list()->add_wire()->add_segment();
+    wire->set_via(via);
+    wire->set_is_via(true);
+    write("mapping.map", "conducting_layers\nM1 metal1\nM2 metal2\nvia_layers\nV1 via1\nmarker_layers\nremove_layers\nPO\nCT\n");
+    write("typical.itf", "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }\nCONDUCTOR metal2 { THICKNESS=.1 RPSQ=.12 }\n"
+                         "VIA via1 { FROM=metal1 TO=metal2 AREA=.01 RPV=4 }\n");
+  }
+
   void addDensityMetal()
   {
     auto* design = _def_service.get_design();

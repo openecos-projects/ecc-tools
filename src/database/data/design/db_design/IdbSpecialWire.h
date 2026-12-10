@@ -123,6 +123,8 @@ class IdbSpecialWireSegment : public IdbObject
   IdbCoordinate<int32_t>* get_point_bottom();
   IdbRect* get_delta_rect() { return _delta_rect; }
   std::optional<int32_t> get_point_ext(IdbCoordinate<int32_t>* point);
+  bool is_manual_edit() const { return _manual_edit; }
+  void set_manual_edit(bool value = true) { _manual_edit = value; }
   const bool is_rect() { return _is_rect; }
   bool is_horizontal();
   bool is_vertical();
@@ -163,6 +165,7 @@ class IdbSpecialWireSegment : public IdbObject
   bool _is_new_layer;
   bool _is_via;
   bool _is_rect;
+  bool _manual_edit = false;
   vector<IdbCoordinate<int32_t>*> _point_list;
   /// per-point DEF flush extension `( x y ext )`; a point absent from the map carries no ext
   std::unordered_map<IdbCoordinate<int32_t>*, int32_t> _point_ext_map;

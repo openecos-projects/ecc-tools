@@ -25,6 +25,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "FixedRouting.h"
 #include "DRCEngine.hpp"
 #include "DRCInterface.hpp"
 #include "DetailedRouter.hpp"
@@ -1574,6 +1575,17 @@ void RTInterface::wrapObstacleList()
         }
       }
     }
+    for (auto* net : idb_design->get_net_list()->get_net_list()) {
+      if (!net) continue;
+      visitFixedGeometry(*net, [&](idb::IdbLayer* layer, const idb::IdbRect& rect, size_t) {
+        Obstacle obstacle;
+        obstacle.set_real_ll(rect.get_low_x(), rect.get_low_y());
+        obstacle.set_real_ur(rect.get_high_x(), rect.get_high_y());
+        obstacle.set_layer_idx(layer->get_id());
+        if (layer->is_routing()) routing_obstacle_list.push_back(obstacle);
+        if (layer->is_cut()) cut_obstacle_list.push_back(obstacle);
+      });
+    }
     // special net
     for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
       for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
@@ -1855,7 +1867,7 @@ bool RTInterface::isSkipping(idb::IdbNet* idb_net, bool with_log)
       RTLOG.warn(Loc::current(), "The ultra large net: ", idb_net->get_net_name(), " has ", pin_num, " pins!");
     }
   }
-  return false;
+  return fixedGeometryConnectsPins(*idb_net);
 }
 
 void RTInterface::wrapPinList(Net& net, idb::IdbNet* idb_net)
@@ -2185,12 +2197,6 @@ void RTInterface::outputNetList(bool release_routes)
     }
   }
 
-  const auto& idb_nets = idb_net_list->get_net_list();
-#pragma omp parallel for schedule(dynamic, 256)
-  for (auto* idb_net : idb_nets) {
-    idb_net->clear_wire_list();
-  }
-
   auto& routes = database.get_net_detailed_result_map();
   auto& patches = database.get_net_detailed_patch_map();
   auto& nets = database.get_net_list();
@@ -2228,6 +2234,7 @@ void RTInterface::outputNetList(bool release_routes)
     if (!idb_wire_list) {
       RTLOG.error(Loc::current(), "The idb wire list is empty!");
     }
+    clearRoutedWires(*idb_wire_list);
     auto* idb_wire = idb_wire_list->add_wire();
     idb_wire->set_wire_state(idb::IdbWiringStatement::kRouted);
     bool first = true;

@@ -51,6 +51,25 @@ void checkExtraction()
   require(found_design && found_resistance, "SPEF is missing the design or resistance section");
 }
 
+void checkMultiCutVia()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.addMultiCutVia();
+  fixture.init();
+  auto& database = RCXDM.getDatabase();
+  auto& vias = database.get_layout_data().get_net_list().front().get_via_list();
+  require(vias.size() == 1 && vias.front().get_cut_rects().size() == 2, "multi-cut via was lost during layout import");
+  RCXI.runRCX();
+  auto edges = database.get_topo_pool().get_net_edge_list(0);
+  const auto& resistance = database.get_rc_data().get_corner_net_resistance_list(ircx::CornerNetIdx(0, 0));
+  require(edges.size() == 3 && resistance.size() == 3, "expected a wire and two parallel cut resistors");
+  require(edges[1].get_start_node_idx() == edges[2].get_start_node_idx() && edges[1].get_end_node_idx() == edges[2].get_end_node_idx(),
+          "cut resistors must connect the same top and bottom metal");
+  require(std::abs(resistance[1] - 4.0) < 1e-10 && std::abs(resistance[2] - 4.0) < 1e-10, "cut resistance must exclude inter-cut space");
+  RCXI.destroyRCX();
+}
+
 Segment addTouchingRoute(Net& net)
 {
   Segment second = net.get_segment_list().at(0);
@@ -433,6 +452,8 @@ int main(int argc, char** argv)
       checkGridGeometry(scenario);
     } else if (scenario.starts_with("captab_")) {
       checkPatternGridInput(scenario.substr(7));
+    } else if (scenario == "multicut") {
+      checkMultiCutVia();
     } else if (scenario == "density_metal") {
       checkDensityMetal();
     } else if (scenario == "missing_database") {
