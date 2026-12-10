@@ -147,17 +147,10 @@ void LVSReporter::report()
   std::vector<fort::char_table> summary_table_list = getSummaryTableList(entity_summary_row_list, connectivity_summary_row_list);
   std::vector<Violation> marker_short_violation_list = buildShortMarkerViolations();
   std::vector<const Violation*> violation_list = getViolationList(marker_short_violation_list);
-  // With repeated runs, invalidate the previous completion marker before updating its siblings.
-  LVSUTIL.removeOutputFile(lr_model.json_file_path);
-  try {
-    indexPowerOpenIslands(lr_model, violation_list);
-    LVSLOG.info(Loc::current(), "Writing RPT...");
-    outputRPT(lr_model, summary_table_list, violation_list);
-    LVSLOG.info(Loc::current(), "Writing JSON...");
-    outputJson(lr_model, violation_list, entity_summary_row_list, connectivity_summary_row_list);
-  } catch (const std::exception& error) {
-    LVSLOG.error(Loc::current(), "Failed to write LVS reports: ", error.what());
-  }
+  LVSLOG.info(Loc::current(), "Writing RPT...");
+  outputRPT(lr_model, summary_table_list, violation_list);
+  LVSLOG.info(Loc::current(), "Writing JSON...");
+  outputJson(lr_model, violation_list, entity_summary_row_list, connectivity_summary_row_list);
   printSummary(summary_table_list);
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -234,48 +227,47 @@ std::vector<LVSReporter::LVSEntitySummaryRow> LVSReporter::getEntitySummaryRowLi
 
 std::vector<LVSReporter::LVSConnectivitySummaryRow> LVSReporter::getConnectivitySummaryRowList()
 {
-  PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  int64_t routing_total_num = static_cast<int64_t>(LVSDM.getDatabase().get_def_data().get_net_map().size());
-  std::set<std::string> routing_open_net_name_set = getRoutingOpenNetNameSet();
-  int64_t routing_open_num = static_cast<int64_t>(routing_open_net_name_set.size());
-  int64_t routing_short_num = getRoutingShortComponentCount();
-  int64_t routing_connected_num = routing_total_num - routing_open_num - routing_short_num;
-  if (routing_connected_num < 0) {
-    routing_connected_num = 0;
+  const DefData& def_data = LVSDM.getDatabase().get_def_data();
+  const auto& def_net_map = def_data.get_net_map();
+  const PhysicalGraph& physical_graph = def_data.get_physical_graph();
+  const auto& power_net_set = physical_graph.get_power_net_name_set();
+  const auto& ground_net_set = physical_graph.get_ground_net_name_set();
+
+  int64_t routing_short_num = 0;
+  int64_t power_short_num = 0;
+  int64_t ground_short_num = 0;
+  for (const ShortMarker& marker : physical_graph.get_short_marker_list()) {
+    const std::string& first_net = physical_graph.get_net_name(marker.first_net_id);
+    const std::string* second_net = marker.second_net_id >= 0 ? &physical_graph.get_net_name(marker.second_net_id) : nullptr;
+    bool touches_power = power_net_set.contains(first_net) || (second_net != nullptr && power_net_set.contains(*second_net));
+    bool touches_ground = ground_net_set.contains(first_net) || (second_net != nullptr && ground_net_set.contains(*second_net));
+    bool has_signal_net = def_net_map.contains(first_net) || (second_net != nullptr && def_net_map.contains(*second_net));
+    if (touches_power) {
+      ++power_short_num;
+    }
+    if (touches_ground) {
+      ++ground_short_num;
+    }
+    if (!touches_power && !touches_ground && has_signal_net) {
+      ++routing_short_num;
+    }
   }
 
   std::vector<LVSConnectivitySummaryRow> row_list;
-  addConnectivitySummaryRow(row_list, "Routing", routing_open_num, routing_short_num, routing_connected_num, routing_total_num);
+  int64_t routing_total_num = static_cast<int64_t>(def_net_map.size());
+  int64_t routing_open_num = static_cast<int64_t>(getRoutingOpenNetNameSet().size());
+  addConnectivitySummaryRow(row_list, "Routing", routing_open_num, routing_short_num,
+                            std::max<int64_t>(routing_total_num - routing_open_num - routing_short_num, 0), routing_total_num);
 
-  std::unordered_set<int32_t> power_short_component_id_set = getSupplyShortComponentIdSet(ConnectType::kPower);
-  std::unordered_map<std::string, std::string>& power_instance_pin_net_map = physical_graph.get_power_instance_pin_net_map();
-  std::set<std::string> power_open_terminal_name_set = getPowerOpenTerminalNameSet(ConnectType::kPower);
-  std::set<std::string> power_short_terminal_name_set = getPowerShortTerminalNameSet(ConnectType::kPower, power_short_component_id_set);
-  int64_t power_open_num = static_cast<int64_t>(power_open_terminal_name_set.size());
-  std::set<std::string> power_fault_terminal_name_set = power_open_terminal_name_set;
-  power_fault_terminal_name_set.insert(power_short_terminal_name_set.begin(), power_short_terminal_name_set.end());
-  int64_t power_total_num = static_cast<int64_t>(power_instance_pin_net_map.size());
-  int64_t power_short_num = static_cast<int64_t>(power_short_terminal_name_set.size());
-  int64_t power_connected_num = power_total_num - static_cast<int64_t>(power_fault_terminal_name_set.size());
-  if (power_connected_num < 0) {
-    power_connected_num = 0;
-  }
-  addConnectivitySummaryRow(row_list, "Power VDD", power_open_num, power_short_num, power_connected_num, power_total_num);
+  int64_t power_total_num = static_cast<int64_t>(physical_graph.get_power_instance_pin_net_map().size());
+  int64_t power_open_num = static_cast<int64_t>(getPowerOpenTerminalNameSet(ConnectType::kPower).size());
+  addConnectivitySummaryRow(row_list, "Power VDD", power_open_num, power_short_num,
+                            std::max<int64_t>(power_total_num - power_open_num - power_short_num, 0), power_total_num);
 
-  std::unordered_set<int32_t> ground_short_component_id_set = getSupplyShortComponentIdSet(ConnectType::kGround);
-  std::unordered_map<std::string, std::string>& ground_instance_pin_net_map = physical_graph.get_ground_instance_pin_net_map();
-  std::set<std::string> ground_open_terminal_name_set = getPowerOpenTerminalNameSet(ConnectType::kGround);
-  std::set<std::string> ground_short_terminal_name_set = getPowerShortTerminalNameSet(ConnectType::kGround, ground_short_component_id_set);
-  int64_t ground_open_num = static_cast<int64_t>(ground_open_terminal_name_set.size());
-  std::set<std::string> ground_fault_terminal_name_set = ground_open_terminal_name_set;
-  ground_fault_terminal_name_set.insert(ground_short_terminal_name_set.begin(), ground_short_terminal_name_set.end());
-  int64_t ground_total_num = static_cast<int64_t>(ground_instance_pin_net_map.size());
-  int64_t ground_short_num = static_cast<int64_t>(ground_short_terminal_name_set.size());
-  int64_t ground_connected_num = ground_total_num - static_cast<int64_t>(ground_fault_terminal_name_set.size());
-  if (ground_connected_num < 0) {
-    ground_connected_num = 0;
-  }
-  addConnectivitySummaryRow(row_list, "Power VSS", ground_open_num, ground_short_num, ground_connected_num, ground_total_num);
+  int64_t ground_total_num = static_cast<int64_t>(physical_graph.get_ground_instance_pin_net_map().size());
+  int64_t ground_open_num = static_cast<int64_t>(getPowerOpenTerminalNameSet(ConnectType::kGround).size());
+  addConnectivitySummaryRow(row_list, "Power VSS", ground_open_num, ground_short_num,
+                            std::max<int64_t>(ground_total_num - ground_open_num - ground_short_num, 0), ground_total_num);
   return row_list;
 }
 
@@ -320,66 +312,6 @@ std::set<std::string> LVSReporter::getRoutingOpenNetNameSet()
   return open_net_name_set;
 }
 
-int64_t LVSReporter::getRoutingShortComponentCount()
-{
-  const auto& def_net_map = LVSDM.getDatabase().get_def_data().get_net_map();
-  const RCSummary& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
-  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  std::unordered_set<int32_t> short_component_id_set;
-  int64_t unindexed_short_num = 0;
-  for (const Violation& violation : rc_summary.violation_list) {
-    if (violation.get_violation_type() != ViolationType::kRoutingShort) {
-      continue;
-    }
-    bool has_signal_net = false;
-    for (const std::string& net_name : violation.get_related_net_name_list()) {
-      if (LVSUTIL.exist(def_net_map, net_name)) {
-        has_signal_net = true;
-        break;
-      }
-    }
-    if (!has_signal_net) {
-      continue;
-    }
-    if (violation.get_component_id_list().empty()) {
-      ++unindexed_short_num;
-    } else {
-      for (int32_t component_id : violation.get_component_id_list()) {
-        short_component_id_set.insert(component_id);
-      }
-    }
-  }
-  if (physical_graph.has_optimized_component_data()) {
-    const auto& component_net_id_map = physical_graph.get_component_net_id_map();
-    for (int32_t component_id : physical_graph.get_short_component_id_list()) {
-      auto iter = component_net_id_map.find(component_id);
-      if (iter == component_net_id_map.end() || LVSUTIL.getSortedUniqueList(iter->second).size() <= 1) {
-        continue;
-      }
-      for (int32_t net_id : iter->second) {
-        if (LVSUTIL.exist(def_net_map, physical_graph.get_net_name(net_id))) {
-          short_component_id_set.insert(component_id);
-          break;
-        }
-      }
-    }
-  } else {
-    for (const auto& [component_id, net_name_list] : physical_graph.get_component_net_name_map()) {
-      std::vector<std::string> unique_net_names = LVSUTIL.getSortedUniqueList(net_name_list);
-      if (unique_net_names.size() <= 1) {
-        continue;
-      }
-      for (const std::string& net_name : unique_net_names) {
-        if (LVSUTIL.exist(def_net_map, net_name)) {
-          short_component_id_set.insert(component_id);
-          break;
-        }
-      }
-    }
-  }
-  return static_cast<int64_t>(short_component_id_set.size()) + unindexed_short_num;
-}
-
 std::set<std::string> LVSReporter::getPowerOpenTerminalNameSet(ConnectType connect_type)
 {
   Summary& summary = LVSDM.getDatabase().get_summary();
@@ -401,323 +333,32 @@ std::set<std::string> LVSReporter::getPowerOpenTerminalNameSet(ConnectType conne
   return terminal_name_set;
 }
 
-std::unordered_set<int32_t> LVSReporter::getSupplyShortComponentIdSet(ConnectType connect_type)
+std::vector<Violation> LVSReporter::buildShortMarkerViolations()
 {
-  PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  const std::set<std::string>& supply_net_name_set
-      = connect_type == ConnectType::kPower ? physical_graph.get_power_net_name_set() : physical_graph.get_ground_net_name_set();
-  std::unordered_set<int32_t> supply_short_component_id_set;
-  if (supply_net_name_set.empty()) {
-    return supply_short_component_id_set;
-  }
-  auto record_supply_short = [&](int32_t component_id, const auto& net_list, const auto& get_net_name) {
-    std::unordered_set<std::string> unique_nets;
-    bool has_supply_net = false;
-    for (const auto& net : net_list) {
-      const std::string& net_name = get_net_name(net);
-      if (net_name.empty()) {
-        continue;
-      }
-      unique_nets.insert(net_name);
-      if (LVSUTIL.exist(supply_net_name_set, net_name)) {
-        has_supply_net = true;
-      }
-      if (has_supply_net && unique_nets.size() > 1) {
-        supply_short_component_id_set.insert(component_id);
-        return;
-      }
-    }
-  };
-  if (physical_graph.has_optimized_component_data()) {
-    const std::unordered_map<int32_t, std::vector<int32_t>>& component_net_id_map = physical_graph.get_component_net_id_map();
-    for (int32_t component_id : physical_graph.get_short_component_id_list()) {
-      auto component_iter = component_net_id_map.find(component_id);
-      if (component_iter == component_net_id_map.end()) {
-        continue;
-      }
-      record_supply_short(component_id, component_iter->second,
-                          [&physical_graph](int32_t net_id) -> const std::string& { return physical_graph.get_net_name(net_id); });
-    }
-  } else {
-    for (const auto& [component_id, net_name_list] : physical_graph.get_component_net_name_map()) {
-      record_supply_short(component_id, net_name_list, [](const std::string& net_name) -> const std::string& { return net_name; });
-    }
-  }
-  return supply_short_component_id_set;
-}
-
-std::set<std::string> LVSReporter::getPowerShortTerminalNameSet(
-    ConnectType connect_type, const std::unordered_set<int32_t>& supply_short_component_id_set)
-{
-  PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  std::unordered_map<std::string, std::string>& instance_pin_net_map
-      = connect_type == ConnectType::kPower ? physical_graph.get_power_instance_pin_net_map() : physical_graph.get_ground_instance_pin_net_map();
-  std::map<std::string, int32_t>& terminal_component_map = physical_graph.get_terminal_component_map();
-  std::set<std::string> terminal_name_set;
-  for (auto& [terminal_name, net_name] : instance_pin_net_map) {
-    (void) net_name;
-    std::map<std::string, int32_t>::iterator component_iter = terminal_component_map.find(terminal_name);
-    if (component_iter != terminal_component_map.end() && LVSUTIL.exist(supply_short_component_id_set, component_iter->second)) {
-      terminal_name_set.insert(terminal_name);
-    }
-  }
-
-  std::unordered_map<int32_t, bool> supply_net_cache;
-  const auto& shape_ref_map = physical_graph.get_component_shape_ref_map();
-
-  for (int32_t component_id : violation.get_component_id_list()) {
-    const bool is_power_open = type == ViolationType::kPowerOpenVDD || type == ViolationType::kPowerOpenVSS;
-    if (!is_power_open && !emitted_short_component_set.insert(component_id).second) {
-      continue;
-    }
-
-    auto ref_iter = shape_ref_map.find(component_id);
-    if (ref_iter == shape_ref_map.end()) {
-      continue;
-    }
-    const auto& refs = ref_iter->second;
-    const bool island_only = is_power_open && lr_model.first_power_open_by_component.at(component_id) != &violation;
-    if (!island_only) {
-      selection.total_shape_count += refs.size();
-      if (selection.shapes.size() + refs.size() <= kMaxViolationShapes) {
-        Shape shape;
-        for (const PhysicalShapeRef& ref : refs) {
-          if (resolveShapeRef(physical_graph, ref, shape)) {
-            push_shape(component_id, shape);
-          }
-        }
-        continue;
-      }
-      selection.truncated = true;
-    }
-
-    if (is_power_open) {
-      // Keep the local island first. Count later opens without copying the global component again.
-      auto island = lr_model.island_shape_indices.find(&violation);
-      if (island != lr_model.island_shape_indices.end()) {
-        const int32_t net_id = physical_graph.getNetId(violation.get_net_name());
-        const auto& routing_shapes = physical_graph.getNetRoutingGraph(net_id)->get_routing_shape_list();
-        const auto* global_ids = physical_graph.getNetRoutingShapeComponentIdList(net_id);
-        for (size_t idx : island->second) {
-          if (global_ids != nullptr && idx < global_ids->size() && (*global_ids)[idx] != component_id) {
-            continue;
-          }
-          if (island_only) {
-            ++selection.total_shape_count;
-          }
-          if (!push_shape(component_id, routing_shapes[idx].get_shape()) && !island_only) {
-            break;
-          }
-        }
-      }
-      if (!island_only) {
-        Shape shape;
-        for (const PhysicalShapeRef& ref : refs) {
-          if (selection.shapes.size() >= kMaxViolationShapes) {
-            break;
-          }
-          if (!isSupplyNetId(physical_graph, ref.net_id, supply_net_cache) && resolveShapeRef(physical_graph, ref, shape)) {
-            push_shape(component_id, shape);
-          }
-        }
-      }
-      continue;
-    }
-
-    const size_t remaining_budget = kMaxViolationShapes - selection.shapes.size();
-    if (remaining_budget == 0) {
-      continue;
-    }
-
-    size_t signal_count = 0;
-    size_t supply_count = 0;
-    for (const PhysicalShapeRef& ref : refs) {
-      if (isSupplyNetId(physical_graph, ref.net_id, supply_net_cache)) {
-        ++supply_count;
-      } else {
-        ++signal_count;
-      }
-    }
-
-    if (signal_count > 0 && supply_count > 0) {
-      // Signal net(s) shorted to PG mesh: keep signal shapes plus directly intersecting local PG shapes.
-      const size_t reserved_pg = std::min<size_t>(64, remaining_budget / 4 + 1);
-      const size_t signal_budget = remaining_budget > reserved_pg ? remaining_budget - reserved_pg : remaining_budget;
-
-      std::unordered_map<int32_t, std::vector<Shape>> signal_by_layer;
-      bool has_sig_bbox = false;
-      int32_t sig_min_x = 0;
-      int32_t sig_min_y = 0;
-      int32_t sig_max_x = 0;
-      int32_t sig_max_y = 0;
-      size_t added_signal = 0;
-      Shape shape;
-
-      for (const PhysicalShapeRef& ref : refs) {
-        if (added_signal >= signal_budget) {
-          break;
-        }
-        if (isSupplyNetId(physical_graph, ref.net_id, supply_net_cache)) {
-          continue;
-        }
-        if (!resolveShapeRef(physical_graph, ref, shape)) {
-          continue;
-        }
-        push_shape(component_id, shape);
-        ++added_signal;
-        signal_by_layer[shape.get_layer_idx()].push_back(shape);
-        if (!has_sig_bbox) {
-          has_sig_bbox = true;
-          sig_min_x = shape.get_ll_x();
-          sig_min_y = shape.get_ll_y();
-          sig_max_x = shape.get_ur_x();
-          sig_max_y = shape.get_ur_y();
-        } else {
-          sig_min_x = std::min(sig_min_x, shape.get_ll_x());
-          sig_min_y = std::min(sig_min_y, shape.get_ll_y());
-          sig_max_x = std::max(sig_max_x, shape.get_ur_x());
-          sig_max_y = std::max(sig_max_y, shape.get_ur_y());
-        }
-      }
-
-      if (has_sig_bbox) {
-        size_t added_pg = 0;
-        auto try_add_intersecting_pg = [&](bool allow_adjacent_layer) {
-          for (const PhysicalShapeRef& ref : refs) {
-            if (selection.shapes.size() >= kMaxViolationShapes) {
-              break;
-            }
-            if (!isSupplyNetId(physical_graph, ref.net_id, supply_net_cache)) {
-              continue;
-            }
-            if (!resolveShapeRef(physical_graph, ref, shape)) {
-              continue;
-            }
-            if (shape.get_ur_x() < sig_min_x || shape.get_ll_x() > sig_max_x || shape.get_ur_y() < sig_min_y || shape.get_ll_y() > sig_max_y) {
-              continue;
-            }
-            bool overlaps = false;
-            const int32_t layer_idx = shape.get_layer_idx();
-            for (int32_t delta = allow_adjacent_layer ? -1 : 0; delta <= (allow_adjacent_layer ? 1 : 0) && !overlaps; ++delta) {
-              auto layer_iter = signal_by_layer.find(layer_idx + delta);
-              if (layer_iter == signal_by_layer.end()) {
-                continue;
-              }
-              for (const Shape& sig_shape : layer_iter->second) {
-                if (shapesOverlap2D(shape, sig_shape)) {
-                  overlaps = true;
-                  break;
-                }
-              }
-            }
-            if (overlaps) {
-              push_shape(component_id, shape);
-              ++added_pg;
-            }
-          }
-        };
-        try_add_intersecting_pg(false);
-        if (added_pg == 0) {
-          try_add_intersecting_pg(true);
-        }
-      }
+  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
+  const auto& marker_list = physical_graph.get_short_marker_list();
+  std::vector<Violation> violations;
+  violations.reserve(marker_list.size());
+  for (const ShortMarker& marker : marker_list) {
+    const std::string& first_net = physical_graph.get_net_name(marker.first_net_id);
+    Violation violation;
+    violation.set_violation_type(ViolationType::kRoutingShort);
+    if (marker.second_net_id >= 0) {
+      std::vector<std::string> related_nets = {first_net, physical_graph.get_net_name(marker.second_net_id)};
+      std::sort(related_nets.begin(), related_nets.end());
+      violation.set_net_name(related_nets.front());
+      violation.set_related_net_name_list(std::move(related_nets));
     } else {
-      // Either PG-to-PG short or large signal-to-signal short: find cross-net intersections, else round-robin across nets.
-      std::unordered_map<int32_t, std::vector<size_t>> net_ref_indices;
-      std::vector<int32_t> ordered_net_ids;
-      for (size_t idx = 0; idx < refs.size(); ++idx) {
-        auto [iter, inserted] = net_ref_indices.try_emplace(refs[idx].net_id);
-        if (inserted) {
-          ordered_net_ids.push_back(refs[idx].net_id);
-        }
-        iter->second.push_back(idx);
-      }
-
-      if (ordered_net_ids.size() >= 2) {
-        int32_t smallest_net_id = ordered_net_ids.front();
-        for (int32_t net_id : ordered_net_ids) {
-          if (net_ref_indices[net_id].size() < net_ref_indices[smallest_net_id].size()) {
-            smallest_net_id = net_id;
-          }
-        }
-        std::unordered_map<int32_t, std::vector<Shape>> anchor_by_layer;
-        bool has_anchor_bbox = false;
-        int32_t anchor_min_x = 0;
-        int32_t anchor_min_y = 0;
-        int32_t anchor_max_x = 0;
-        int32_t anchor_max_y = 0;
-        Shape shape;
-        const auto& anchor_indices = net_ref_indices[smallest_net_id];
-        const size_t anchor_limit = std::min<size_t>(anchor_indices.size(), 512);
-        for (size_t i = 0; i < anchor_limit; ++i) {
-          if (!resolveShapeRef(physical_graph, refs[anchor_indices[i]], shape)) {
-            continue;
-          }
-          anchor_by_layer[shape.get_layer_idx()].push_back(shape);
-          if (!has_anchor_bbox) {
-            has_anchor_bbox = true;
-            anchor_min_x = shape.get_ll_x();
-            anchor_min_y = shape.get_ll_y();
-            anchor_max_x = shape.get_ur_x();
-            anchor_max_y = shape.get_ur_y();
-          } else {
-            anchor_min_x = std::min(anchor_min_x, shape.get_ll_x());
-            anchor_min_y = std::min(anchor_min_y, shape.get_ll_y());
-            anchor_max_x = std::max(anchor_max_x, shape.get_ur_x());
-            anchor_max_y = std::max(anchor_max_y, shape.get_ur_y());
-          }
-        }
-        if (has_anchor_bbox) {
-          for (const PhysicalShapeRef& ref : refs) {
-            if (selection.shapes.size() >= kMaxViolationShapes) {
-              break;
-            }
-            if (ref.net_id == smallest_net_id || !resolveShapeRef(physical_graph, ref, shape)) {
-              continue;
-            }
-            if (shape.get_ur_x() < anchor_min_x || shape.get_ll_x() > anchor_max_x || shape.get_ur_y() < anchor_min_y || shape.get_ll_y() > anchor_max_y) {
-              continue;
-            }
-            auto layer_iter = anchor_by_layer.find(shape.get_layer_idx());
-            if (layer_iter == anchor_by_layer.end()) {
-              continue;
-            }
-            for (const Shape& anchor_shape : layer_iter->second) {
-              if (shapesOverlap2D(shape, anchor_shape)) {
-                push_shape(component_id, anchor_shape);
-                push_shape(component_id, shape);
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      // Fallback if no direct same-layer intersection was captured: round-robin across nets.
-      if (selection.shapes.empty()) {
-        Shape shape;
-        size_t round = 0;
-        bool progressed = true;
-        while (selection.shapes.size() < kMaxViolationShapes && progressed) {
-          progressed = false;
-          for (int32_t net_id : ordered_net_ids) {
-            const auto& indices = net_ref_indices[net_id];
-            if (round < indices.size()) {
-              progressed = true;
-              if (resolveShapeRef(physical_graph, refs[indices[round]], shape)) {
-                if (!push_shape(component_id, shape)) {
-                  break;
-                }
-              }
-            }
-          }
-          ++round;
-        }
+      violation.set_net_name(first_net);
+      violation.set_related_net_name_list({first_net});
+      if (marker.is_obstacle_short()) {
+        violation.set_instance_name(physical_graph.get_obs_instance_name(marker.obs_instance_id));
       }
     }
+    violation.set_shape_list({marker.bounds});
+    violations.push_back(std::move(violation));
   }
-
-  return selection;
+  return violations;
 }
 
 std::vector<Shape> LVSReporter::getViolationComponentShapeList(const Violation& violation, int32_t component_id,
@@ -766,12 +407,12 @@ std::vector<Shape> LVSReporter::getViolationComponentShapeList(const Violation& 
   return island_shape_list;
 }
 
-std::vector<const Violation*> LVSReporter::getViolationList()
+std::vector<const Violation*> LVSReporter::getViolationList(const std::vector<Violation>& marker_short_violation_list)
 {
   Summary& summary = LVSDM.getDatabase().get_summary();
   std::vector<const Violation*> violation_list;
-  violation_list.reserve(summary.ec_summary.violation_list.size() + summary.rc_summary.violation_list.size() + marker_short_violation_list.size()
-                         + summary.pc_summary.violation_list.size());
+  violation_list.reserve(summary.ec_summary.violation_list.size() + summary.rc_summary.violation_list.size()
+                         + marker_short_violation_list.size() + summary.pc_summary.violation_list.size());
   for (const Violation& violation : summary.ec_summary.violation_list) {
     violation_list.push_back(&violation);
   }

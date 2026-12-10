@@ -86,6 +86,7 @@ class PhysicalGraph
   const std::vector<int32_t>& get_short_component_id_list() const { return _short_component_id_list; }
   const std::vector<ObstacleShape>& get_obstacle_shape_list() const { return _obstacle_shape_list; }
   const std::vector<ShortMarker>& get_short_marker_list() const { return _short_marker_list; }
+  bool has_optimized_component_data() const { return _optimized_component_data_valid; }
   int32_t getNetId(const std::string& net_name) const
   {
     auto iter = _net_id_map.find(net_name);
@@ -228,6 +229,7 @@ class PhysicalGraph
   }
   const std::string& get_obs_instance_name(int32_t obs_instance_id) const { return _obs_instance_name_list.at(obs_instance_id); }
   void addObstacleShape(const Shape& shape, int32_t obs_instance_id) { _obstacle_shape_list.push_back({shape, obs_instance_id}); }
+  void set_optimized_component_data_valid(bool valid) { _optimized_component_data_valid = valid; }
   // function
   void resetDerivedData()
   {
@@ -240,6 +242,7 @@ class PhysicalGraph
     _component_shape_ref_map.clear();
     _short_component_id_list.clear();
     _short_marker_list.clear();
+    _optimized_component_data_valid = false;
   }
   void reset()
   {
@@ -298,6 +301,7 @@ class PhysicalGraph
   std::unordered_map<int32_t, std::vector<PhysicalShapeRef>> _component_shape_ref_map;
   std::vector<int32_t> _short_component_id_list;
   std::vector<ShortMarker> _short_marker_list;
+  bool _optimized_component_data_valid = false;
 };
 
 }  // namespace ilvs
