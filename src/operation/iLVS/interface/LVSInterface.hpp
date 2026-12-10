@@ -105,6 +105,7 @@ class LVSInterface
   void wrapSpecialNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapSpecialNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapSpecialNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
+  void wrapObstacleData(idb::IdbDesign* idb_design, DefData& def_data);
   Shape wrapShape(int32_t layer_idx, idb::IdbRect idb_rect);
   idb::IdbRect getPhysicalSegmentRect(idb::IdbRegularWireSegment* idb_segment);
   std::string getTerminalName(idb::IdbPin* idb_pin);
