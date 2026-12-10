@@ -9,5 +9,6 @@ icts_add_test_executable(
     ${ICTS_TEST}/module/routing/RouterClockTreeTest.cc
     ${ICTS_TEST}/module/routing/StarProxyFanoutCalibrationTest.cc
   LIBS
+    icts_source_module_routing_flute
     icts_source_module_routing_route_geometry
 )

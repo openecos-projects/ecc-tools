@@ -56,6 +56,8 @@ struct LoadAccessGeometry
   Point<int> point;
   std::optional<Rect<int>> macro_box = std::nullopt;
   std::optional<std::vector<int32_t>> pin_layers = std::nullopt;
+  double movable_cell_span_dbu = 0.0;
+  std::optional<Rect<int>> cell_footprint = std::nullopt;
 };
 
 struct ClockLoad

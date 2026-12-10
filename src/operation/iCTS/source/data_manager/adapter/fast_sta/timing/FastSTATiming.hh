@@ -26,8 +26,10 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "FastSTATypes.hh"
@@ -36,6 +38,10 @@ namespace icts {
 
 struct FastStaContext;
 struct FastStaDirtyRegion;
+namespace fast_sta {
+struct LogicAnalysis;
+struct PendingLogicPublication;
+}  // namespace fast_sta
 
 // Only the clock facts consumed by sequential launch seeding. Driver-stage
 // provenance is refreshed on the clock graph; it is not a data-path seed.
@@ -68,17 +74,20 @@ class FastStaTiming
  public:
   FastStaTiming() = delete;
 
-  static auto update(FastStaContext& context) -> bool;
-  static auto updateClockProjection(FastStaContext& context, const FastStaContext& complete_source) -> bool;
+  static auto update(FastStaContext& context, bool defer_logic_timing = false, const FastStaContext* shared_live_graph = nullptr) -> bool;
+  static auto updateClockProjection(FastStaContext& context, const FastStaContext& complete_source, const FastStaContext* previous = nullptr,
+                                    const std::unordered_set<std::string>* dirty_nets = nullptr) -> bool;
   static auto captureLaunchClocks(const FastStaContext& context) -> FastStaLaunchClockSnapshot;
   static auto updateClockTopology(FastStaContext& context, const FastStaDirtyRegion& dirty_region,
                                   const FastStaLaunchClockSnapshot* previous_launch_clocks = nullptr,
-                                  const std::function<void(const std::vector<bool>&)>& before_logic = {}) -> bool;
+                                  const std::function<void(const fast_sta::LogicAnalysis&)>& before_publish = {},
+                                  std::span<FastStaClockPathCapture> inspect = {}, fast_sta::PendingLogicPublication* deferred = nullptr,
+                                  bool defer_logic_timing = false, const std::function<const FastStaTimingSummary*()>& reuse_logic = {}) -> bool;
   static auto calcSkew(const FastStaContext& context) -> FastStaSkewSummary;
 
  private:
-  static auto prepare(FastStaContext& context, const FastStaContext* complete_source = nullptr) -> bool;
-  static auto updatePrepared(FastStaContext& context) -> bool;
+  static auto prepare(FastStaContext& context, const FastStaContext* complete_source = nullptr, const FastStaContext* shared_live_graph = nullptr) -> bool;
+  static auto updatePrepared(FastStaContext& context, bool defer_logic_timing = false) -> bool;
 };
 
 }  // namespace icts

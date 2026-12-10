@@ -48,6 +48,7 @@
 #include "design/ClockDAG.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
+#include "design/InstEditAuthority.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "geometry/Point.hh"
@@ -99,6 +100,8 @@ struct ClockTreeIdbMaterializationScope
   std::unordered_map<const Clock*, std::vector<Net*>> reachable_nets_by_clock;
 };
 
+using PendingClockNetWrites = std::unordered_set<idb::IdbNet*>;
+
 struct ClockTreeIdbInstState
 {
   std::string master;
@@ -109,6 +112,12 @@ struct ClockTreeIdbInstState
   std::map<std::string, std::pair<std::string, idb::IdbSpecialNet*>> pin_nets;
 };
 
+struct ClockTreeIdbSpecialPins
+{
+  std::vector<ClockTreeIdbPinKey> pins;
+  std::vector<std::string> instances;
+};
+
 struct ClockTreeIdbPreexistingObjects
 {
   std::set<std::string> net_names;
@@ -117,6 +126,7 @@ struct ClockTreeIdbPreexistingObjects
   std::set<std::string> inst_names;
   std::map<std::string, ClockTreeIdbInstState> inst_states;
   std::map<std::string, idb::IdbConnectType> net_types;
+  std::map<idb::IdbSpecialNet*, ClockTreeIdbSpecialPins> special_pins;
 };
 
 auto AttachIdbPinToClockTreeNet(idb::IdbDesign* idb_design, idb::IdbNet* idb_net, idb::IdbPin* idb_pin) -> bool
@@ -264,6 +274,11 @@ class Wrapper::CtsClockIdbWriter
       }
     }
 
+    if (!validateResizedGateBindings() || !restoreSpecialPinOrder(restore_data, true)) {
+      result.reason = "clock_gate_resize_pin_membership_changed";
+      result.idb_clock_tree_restored = restorePreexistingClockTreeIdbObjects(scope, restore_data);
+      return result;
+    }
     if (const auto dropped = findDroppedPreexistingPin(scope, restore_data, _wrapper->_idb_design); dropped.has_value()) {
       result.success = false;
       result.failed_clock = findClockOwningNet(scope, dropped->first);
@@ -380,6 +395,27 @@ class Wrapper::CtsClockIdbWriter
     };
     for (const auto& [name, edit] : edits.inst_edits) {
       capture_inst(name);
+      if (edit.resize_input.empty() || !restore_data.inst_states.contains(name)) {
+        continue;
+      }
+      for (const auto& [pin, nets] : restore_data.inst_states.at(name).pin_nets) {
+        auto* special = nets.second;
+        if (special == nullptr || restore_data.special_pins.contains(special)) {
+          continue;
+        }
+        ClockTreeIdbSpecialPins order;
+        for (auto* member : special->get_instance_pin_list()->get_pin_list()) {
+          if (member != nullptr && member->get_instance() != nullptr) {
+            order.pins.push_back({.inst_name = member->get_instance()->get_name(), .pin_name = member->get_pin_name()});
+          }
+        }
+        for (auto* instance : special->get_instance_list()->get_instance_list()) {
+          if (instance != nullptr) {
+            order.instances.push_back(instance->get_name());
+          }
+        }
+        restore_data.special_pins.emplace(special, std::move(order));
+      }
     }
     for (const auto& [name, edit] : edits.absorbed_insts) {
       capture_inst(name);
@@ -473,10 +509,159 @@ class Wrapper::CtsClockIdbWriter
     return true;
   }
 
+  auto clockGateResizeAuthorized(const std::string& name) const -> bool
+  {
+    const auto& receipts = _design->preexisting_clock_edits().gate_resizes;
+    return std::ranges::any_of(
+        receipts, [&](const auto& receipt) -> bool { return std::ranges::find(receipt.resized_instances, name) != receipt.resized_instances.end(); });
+  }
+
+  auto isProtectedGateArc(const ClockPropagationArc& arc, const std::string& original_master) const -> bool
+  {
+    return arc.input_pin != nullptr && arc.output_pin != nullptr
+           && (arc.kind == ClockPropagationKind::kClockGate
+               || (arc.kind == ClockPropagationKind::kClockMux && !arc.mode_selected_mux
+                   && _wrapper->queryCombinationalClockGate(original_master, arc.input_pin->get_name(), arc.output_pin->get_name())));
+  }
+
+  auto isProtectedGate(const Inst& inst, const std::string& original_master) const -> bool
+  {
+    if (inst.is_clock_gate()) {
+      return true;
+    }
+    for (const auto* clock : _design->get_clocks()) {
+      const auto* arc = clock == nullptr ? nullptr : clock->findPropagationArc(&inst);
+      if (arc != nullptr && isProtectedGateArc(*arc, original_master)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  auto validatesGateResizeChain(const ClockGateResizeReceipt& receipt) const -> bool
+  {
+    const auto* inst = _design->findInst(receipt.gate);
+    auto* original = _wrapper->_idb_design->get_instance_list()->find_instance(receipt.gate);
+    if (receipt.resized_instances.empty() || inst == nullptr || original == nullptr || original->get_cell_master() == nullptr) {
+      return false;
+    }
+    const auto& edits = _design->preexisting_clock_edits().inst_edits;
+    for (const auto* clock : _design->get_clocks()) {
+      const auto* gate = clock == nullptr ? nullptr : clock->findPropagationArc(inst);
+      if (gate == nullptr || gate->origin != ClockPropagationOrigin::kTracedInput || !isProtectedGateArc(*gate, original->get_cell_master()->get_name())) {
+        continue;
+      }
+      std::map<std::string, const ClockPropagationArc*> chain{{receipt.gate, gate}};
+      const auto* stage = gate;
+      while (const auto* net = stage->input_pin->get_net()) {
+        const auto* driver = net->get_driver();
+        stage = clock->findPropagationArc(driver);
+        if (stage == nullptr || driver != stage->output_pin || stage->inst == nullptr || stage->input_pin == nullptr
+            || stage->origin != ClockPropagationOrigin::kTracedInput
+            || (stage->kind != ClockPropagationKind::kBuffer && stage->kind != ClockPropagationKind::kInverter)
+            || !chain.try_emplace(stage->inst->get_name(), stage).second) {
+          break;
+        }
+      }
+      if (std::ranges::all_of(receipt.resized_instances, [&](const auto& name) {
+            const auto arc = chain.find(name);
+            const auto edit = edits.find(name);
+            return arc != chain.end() && edit != edits.end() && edit->second.resize_input == arc->second->input_pin->get_name()
+                   && edit->second.resize_output == arc->second->output_pin->get_name();
+          })) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  auto validateResizedGateBindings() const -> bool
+  {
+    const auto& edits = _design->preexisting_clock_edits();
+    for (const auto& receipt : edits.gate_resizes) {
+      for (const auto& name : receipt.resized_instances) {
+        const auto& edit = edits.inst_edits.at(name);
+        auto* idb_inst = _wrapper->_idb_design->get_instance_list()->find_instance(name);
+        if (idb_inst == nullptr || idb_inst->get_cell_master() == nullptr || idb_inst->get_cell_master()->get_name() != edit.new_master
+            || idb_inst->get_pin_list()->get_pin_list().size() != edit.resize_pin_bindings.size()) {
+          return false;
+        }
+        for (const auto& [port, binding] : edit.resize_pin_bindings) {
+          auto* idb_pin = idb_inst->get_pin_list()->find_pin(port);
+          const auto* pin = _design->findPin(name + "/" + port);
+          const auto expected = pin != nullptr && pin->get_net() != nullptr ? pin->get_net()->get_name() : binding.net;
+          auto* net = idb_pin == nullptr ? nullptr : idb_pin->get_net();
+          auto* special = idb_pin == nullptr ? nullptr : idb_pin->get_special_net();
+          if (idb_pin == nullptr || (net == nullptr ? "" : net->get_net_name()) != expected
+              || (special == nullptr ? "" : special->get_net_name()) != binding.special_net
+              || (net != nullptr
+                  && std::ranges::find(net->get_instance_pin_list()->get_pin_list(), idb_pin) == net->get_instance_pin_list()->get_pin_list().end())
+              || (special != nullptr
+                  && std::ranges::find(special->get_instance_pin_list()->get_pin_list(), idb_pin) == special->get_instance_pin_list()->get_pin_list().end())) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
   auto validateSourceEdits(const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& original) const -> bool
   {
     const auto& edits = _design->preexisting_clock_edits();
+    std::set<std::string> certified;
+    for (const auto& receipt : edits.gate_resizes) {
+      if (!validatesGateResizeChain(receipt)) {
+        return false;
+      }
+      for (const auto& move : receipt.buffer_moves) {
+        const auto* inst = _design->findInst(move.inst_name);
+        const bool synthesized_buffer = std::ranges::any_of(_design->get_clocks(), [&](const auto* clock) {
+          const auto* stage = clock == nullptr ? nullptr : clock->findPropagationArc(inst);
+          return stage != nullptr && stage->origin == ClockPropagationOrigin::kSynthesized && stage->kind == ClockPropagationKind::kBuffer;
+        });
+        if (inst == nullptr || original.inst_names.contains(move.inst_name) || !scope.clock_tree_inst_names.contains(move.inst_name)
+            || inst->get_cell_master() != move.master || inst->get_location() != move.new_origin || inst->get_orientation() != move.orientation
+            || move.new_origin == move.original_origin || inst->is_size_only() || !synthesized_buffer
+            || !JudgeInstEdit(*inst, InstEditAction::kMove, {.constraints_unresolved = !_design->edit_constraints_resolved()}).allowed
+            || move.pin_nets.size() != inst->get_pins().size()) {
+          return false;
+        }
+        for (const auto& [port, net] : move.pin_nets) {
+          const auto* pin = _design->findPin(move.inst_name + "/" + port);
+          if (pin == nullptr || pin->get_net() == nullptr || pin->get_net()->get_name() != net || _design->dont_touch_nets().contains(net)
+              || _wrapper->isPreexistingRoutedNet(net)) {
+            return false;
+          }
+        }
+      }
+      for (const auto& name : receipt.resized_instances) {
+        const auto found = edits.inst_edits.find(name);
+        const auto* inst = _design->findInst(name);
+        if (!certified.insert(name).second || found == edits.inst_edits.end() || inst == nullptr) {
+          return false;
+        }
+        const auto& edit = found->second;
+        const auto action = name == receipt.gate ? InstEditAction::kResizeClockGate : InstEditAction::kResize;
+        auto live = edit;
+        if (edit.resize_input.empty() || edit.resize_output.empty() || edit.original_master == edit.new_master || edit.original_location != edit.new_location
+            || edit.original_orientation != edit.new_orientation || (name == receipt.gate && !isProtectedGate(*inst, edit.original_master))
+            || !JudgeInstEdit(*inst, action, {.constraints_unresolved = !_design->edit_constraints_resolved()}).allowed
+            || !_wrapper->captureClockResizePinBindings(live) || live.resize_pin_bindings != edit.resize_pin_bindings
+            || std::ranges::any_of(edit.resize_pin_bindings,
+                                   [&](const auto& entry) -> bool { return _design->dont_touch_nets().contains(entry.second.net); })) {
+          return false;
+        }
+        const auto compatible = _wrapper->queryClockResizeMasters(edit.original_master, edit.resize_input, edit.resize_output);
+        if (std::ranges::find(compatible, edit.new_master) == compatible.end()) {
+          return false;
+        }
+      }
+    }
     for (const auto& [name, edit] : edits.inst_edits) {
+      if ((!edit.resize_input.empty() || !edit.resize_pin_bindings.empty()) && !certified.contains(name)) {
+        return false;
+      }
       const auto state = original.inst_states.find(name);
       const auto* inst = _design->findInst(name);
       if (state == original.inst_states.end() || inst == nullptr || !scope.clock_tree_inst_names.contains(name) || state->second.master != edit.original_master
@@ -556,6 +741,7 @@ class Wrapper::CtsClockIdbWriter
       return false;
     }
 
+    auto pending = collectPendingClockNetWrites(clock, scope, restore_data, reachable_iter->second);
     for (auto* net : reachable_iter->second) {
       if (net == nullptr) {
         continue;
@@ -564,7 +750,8 @@ class Wrapper::CtsClockIdbWriter
         continue;
       }
       auto* idb_net = findOrCreateClockTreeIdbNet(net, clock.get_clock_net_name());
-      if (idb_net == nullptr || !rewriteClockTreeIdbNetPins(idb_net, net, scope)) {
+      pending.erase(idb_net);
+      if (idb_net == nullptr || !rewriteClockTreeIdbNetPins(idb_net, net, scope, pending)) {
         if (_failed_net_name.empty()) {
           _failed_net_name = getClockTreeNetName(clock, net);
         }
@@ -572,6 +759,41 @@ class Wrapper::CtsClockIdbWriter
       }
     }
     return true;
+  }
+
+  auto collectPendingClockNetWrites(const Clock& clock, const ClockTreeIdbMaterializationScope& scope, const ClockTreeIdbPreexistingObjects& restore_data,
+                                    const std::vector<Net*>& nets) const -> PendingClockNetWrites
+  {
+    PendingClockNetWrites pending;
+    // Shared clock nets can be written by more than one clock. In that
+    // transaction keep each clock's original order of pin disconnections.
+    if (scope.reachable_nets_by_clock.size() != 1U) {
+      return pending;
+    }
+    auto* design = _wrapper->_idb_design;
+    for (auto* net : nets) {
+      const auto name = getClockTreeNetName(clock, net);
+      const auto captured = restore_data.pins_by_net_name.find(name);
+      if (captured == restore_data.pins_by_net_name.end() || restore_data.routed_net_names.contains(name)) {
+        continue;
+      }
+      auto* idb_net = design->get_net_list()->find_net(name);
+      const auto bound = _wrapper->_cts2idb_net_map.find(net);
+      if (idb_net == nullptr || (bound != _wrapper->_cts2idb_net_map.end() && bound->second != idb_net)) {
+        continue;
+      }
+      // Verify the pin lists still match the rollback snapshot after
+      // instance writes, which can replace a master's physical pins.
+      const auto fully_captured = [&](idb::IdbPins* pins, const std::vector<ClockTreeIdbPinKey>& keys) -> bool {
+        return pins != nullptr && std::ranges::equal(pins->get_pin_list(), keys, [&](idb::IdbPin* pin, const ClockTreeIdbPinKey& key) -> bool {
+                 return pin != nullptr && pin->get_net() == idb_net && ResolveIdbPin(design, key) == pin;
+               });
+      };
+      if (fully_captured(idb_net->get_io_pins(), captured->second.io_pins) && fully_captured(idb_net->get_instance_pin_list(), captured->second.inst_pins)) {
+        pending.insert(idb_net);
+      }
+    }
+    return pending;
   }
 
   auto writeClockTreeInstsToIdb(Clock& clock, const ClockTreeIdbPreexistingObjects& restore_data) -> bool
@@ -695,8 +917,12 @@ class Wrapper::CtsClockIdbWriter
       return nullptr;
     }
 
-    if (inst->is_clock_gate()) {
-      auto* idb_inst = _wrapper->_idb_design->get_instance_list()->find_instance(inst->get_name());
+    auto* idb_inst = _wrapper->_idb_design->get_instance_list()->find_instance(inst->get_name());
+    const auto original_state = restore_data.inst_states.find(inst->get_name());
+    const auto original_master = original_state != restore_data.inst_states.end()
+                                     ? original_state->second.master
+                                     : (idb_inst == nullptr || idb_inst->get_cell_master() == nullptr ? "" : idb_inst->get_cell_master()->get_name());
+    if (isProtectedGate(*inst, original_master) && !clockGateResizeAuthorized(inst->get_name())) {
       if (idb_inst == nullptr || idb_inst->get_cell_master() == nullptr || idb_inst->get_cell_master()->get_name() != inst->get_cell_master()) {
         CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization failed: existing clock gate \"", inst->get_name(),
                     "\" is unavailable or changed master.");
@@ -709,7 +935,6 @@ class Wrapper::CtsClockIdbWriter
       return idb_inst;
     }
 
-    auto* idb_inst = _wrapper->_idb_design->get_instance_list()->find_instance(inst->get_name());
     if (idb_inst == nullptr) {
       idb_inst = _wrapper->_idb_design->createInstance(inst->get_name(), inst->get_cell_master(), idb::IdbInstanceType::kTiming);
       if (idb_inst == nullptr) {
@@ -847,7 +1072,7 @@ class Wrapper::CtsClockIdbWriter
     return false;
   }
 
-  auto rewriteClockTreeIdbNetPins(idb::IdbNet* idb_net, Net* cts_net, const ClockTreeIdbMaterializationScope& scope) -> bool
+  auto rewriteClockTreeIdbNetPins(idb::IdbNet* idb_net, Net* cts_net, const ClockTreeIdbMaterializationScope& scope, PendingClockNetWrites& pending) -> bool
   {
     if (idb_net == nullptr || cts_net == nullptr) {
       _failure_reason = "null_clock_tree_net";
@@ -919,19 +1144,30 @@ class Wrapper::CtsClockIdbWriter
     if (!idb_net->is_pdn()) {
       idb_net->set_connect_type(idb::IdbConnectType::kClock);
     }
-    DetachIdbNetPins(_wrapper->_idb_design, idb_net);
-    if (!AttachIdbPinToClockTreeNet(_wrapper->_idb_design, idb_net, idb_driver)) {
+    auto* design = _wrapper->_idb_design;
+    DetachIdbNetPins(design, idb_net);
+    const auto attach = [&](idb::IdbPin* pin) -> bool {
+      auto* source = pin->get_net();
+      // This captured, unrouted source will have its entire membership
+      // rewritten later in this clock. Detach once before moving the first
+      // pin instead of repeatedly scanning its shrinking membership.
+      if (pending.erase(source) != 0U) {
+        DetachIdbNetPins(design, source);
+      }
+      return AttachIdbPinToClockTreeNet(design, idb_net, pin);
+    };
+    if (!attach(idb_driver)) {
       _failure_reason = "clock_tree_driver_pin_connect_failed";
       return false;
     }
     for (auto* idb_load : idb_loads) {
-      if (!AttachIdbPinToClockTreeNet(_wrapper->_idb_design, idb_net, idb_load)) {
+      if (!attach(idb_load)) {
         _failure_reason = "clock_tree_load_pin_connect_failed";
         return false;
       }
     }
     for (auto* idb_ignore_load : idb_ignore_loads) {
-      if (!AttachIdbPinToClockTreeNet(_wrapper->_idb_design, idb_net, idb_ignore_load)) {
+      if (!attach(idb_ignore_load)) {
         _failure_reason = "clock_tree_ignore_load_pin_connect_failed";
         return false;
       }
@@ -992,6 +1228,46 @@ class Wrapper::CtsClockIdbWriter
     return restored;
   }
 
+  auto restoreSpecialPinOrder(const ClockTreeIdbPreexistingObjects& restore_data, bool honor_absorption) const -> bool
+  {
+    for (const auto& [net, order] : restore_data.special_pins) {
+      auto& members = net->get_instance_pin_list()->get_pin_list();
+      auto& instances = net->get_instance_list()->get_instance_list();
+      const auto absorbed = [&](const auto& name) -> bool { return honor_absorption && _design->preexisting_clock_edits().absorbed_insts.contains(name); };
+      std::vector<idb::IdbPin*> resolved;
+      resolved.reserve(order.pins.size());
+      for (const auto& key : order.pins) {
+        if (absorbed(key.inst_name)) {
+          continue;
+        }
+        auto* pin = ResolveIdbPin(_wrapper->_idb_design, key);
+        if (pin == nullptr || pin->get_special_net() != net || !net->has_instance_pin(pin)) {
+          return false;
+        }
+        resolved.push_back(pin);
+      }
+      std::vector<idb::IdbInstance*> resolved_instances;
+      resolved_instances.reserve(order.instances.size());
+      for (const auto& name : order.instances) {
+        if (absorbed(name)) {
+          continue;
+        }
+        auto* inst = _wrapper->_idb_design->get_instance_list()->find_instance(name);
+        if (inst == nullptr || !net->has_instance(inst)) {
+          return false;
+        }
+        resolved_instances.push_back(inst);
+      }
+      if (members.size() != resolved.size() || instances.size() != resolved_instances.size()) {
+        return false;
+      }
+      // iDB's reference indexes store membership, independent of vector order.
+      members = std::move(resolved);
+      instances = std::move(resolved_instances);
+    }
+    return true;
+  }
+
   auto restoreNetPins(const ClockTreeIdbPreexistingObjects& restore_data) -> bool
   {
     auto* design = _wrapper->_idb_design;
@@ -1041,6 +1317,7 @@ class Wrapper::CtsClockIdbWriter
     bool idb_clock_tree_restored = removeCreatedNets(scope, restore_data);
     idb_clock_tree_restored = restoreInstStates(restore_data) && idb_clock_tree_restored;
     idb_clock_tree_restored = restoreNetPins(restore_data) && idb_clock_tree_restored;
+    idb_clock_tree_restored = restoreSpecialPinOrder(restore_data, false) && idb_clock_tree_restored;
     idb_clock_tree_restored = removeInsertedClockInsts(scope, restore_data) && idb_clock_tree_restored;
 
     _wrapper->_cts2idb_inst_map.clear();

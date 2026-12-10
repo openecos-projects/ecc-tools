@@ -515,7 +515,7 @@ auto Wrapper::collectSpecialNetRoutingMetal() const -> const std::vector<ClockWi
       if (wire == nullptr) {
         continue;
       }
-      for (auto* segment : wire->segments()) {
+      for (auto* segment : wire->get_segment_list()) {
         if (segment == nullptr) {
           continue;
         }
@@ -644,7 +644,9 @@ auto Wrapper::queryClockBypassFixedMetal(const ClockWireTechnology& technology, 
   return result;
 }
 
-auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances) const -> std::optional<std::vector<ClockWireFixedMetal>>
+auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances,
+                                         const std::unordered_set<std::string_view>* relevant_instances) const
+    -> std::optional<std::vector<ClockWireFixedMetal>>
 {
   if (_idb_design == nullptr || _idb_design->get_instance_list() == nullptr || _idb_design->get_io_pin_list() == nullptr)
     return std::nullopt;
@@ -677,13 +679,27 @@ auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movabl
     if (status != idb::IdbPlacementStatus::kPlaced && status != idb::IdbPlacementStatus::kFixed && status != idb::IdbPlacementStatus::kCover)
       continue;
     const bool hard = status != idb::IdbPlacementStatus::kPlaced || inst->get_cell_master() == nullptr || !inst->get_cell_master()->is_core();
-    for (auto* pin : inst->get_pin_list()->get_pin_list()) {
-      if (pin != nullptr)
-        append(pin, inst->get_name() + '/' + pin->get_pin_name(), inst->get_name(), hard);
-      if (!hard && movable_core_instances != nullptr && movable_core_instances->contains(inst->get_name()))
-        break;
+    const auto& inst_name = inst->get_name();
+    if (!hard && movable_core_instances != nullptr) {
+      if (relevant_instances != nullptr && !relevant_instances->contains(inst_name)) {
+        continue;
+      }
+      for (auto* pin : inst->get_pin_list()->get_pin_list()) {
+        if (pin != nullptr) {
+          append(pin, {}, inst_name, false);
+          if (movable_core_instances->contains(inst_name)) {
+            break;
+          }
+        }
+      }
+      continue;
     }
-    appendMacroObstructions(*inst, [&](const ClockWirePinMetal& metal) -> void { result.push_back({{}, {}, metal, inst->get_name(), true}); });
+    for (auto* pin : inst->get_pin_list()->get_pin_list()) {
+      if (pin != nullptr) {
+        append(pin, inst_name + '/' + pin->get_pin_name(), inst_name, hard);
+      }
+    }
+    appendMacroObstructions(*inst, [&](const ClockWirePinMetal& metal) -> void { result.push_back({{}, {}, metal, inst_name, true}); });
   }
   for (auto* pin : _idb_design->get_io_pin_list()->get_pin_list()) {
     if (pin != nullptr)
@@ -697,6 +713,9 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
 {
   ClockRouteObstructions result;
   if (_idb_layout == nullptr || _idb_layout->get_layers() == nullptr || _idb_design == nullptr || _idb_design->get_instance_list() == nullptr)
+    return result;
+  const auto& instances = _idb_design->get_instance_list()->get_instance_list();
+  if (std::ranges::none_of(instances, isPlacedMacro))
     return result;
   std::vector<idb::IdbLayerRouting*> layers;
   for (auto* raw : _idb_layout->get_layers()->get_routing_layers()) {
@@ -752,7 +771,7 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
   std::vector<MacroRouteObstructions> vertical_macros;
   std::vector<MacroRouteObstructions> horizontal_macros;
   const auto* saturated = technology && capacity_aware ? &collectSaturatedMacroBypassKeepouts(*technology, wire_width_um) : nullptr;
-  for (auto* inst : _idb_design->get_instance_list()->get_instance_list()) {
+  for (auto* inst : instances) {
     if (!isPlacedMacro(inst))
       continue;
     auto boxes_by_layer = macroRoutingMetal(*inst);

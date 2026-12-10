@@ -46,6 +46,7 @@ class Pin;
 enum class InstEditAction
 {
   kResize,
+  kResizeClockGate,
   kRemove,
   kMove
 };
@@ -66,6 +67,7 @@ enum class InstEditReason
   kForbiddenTypeUnknown,
   kForbiddenDontTouch,
   kForbiddenSizeOnly,
+  kForbiddenLockedConnection,
   kForbiddenNotSingleInputOutput,
   kForbiddenMultipleDrivers,
   kForbiddenNamedNet,
@@ -110,6 +112,7 @@ struct InstEditContext
   // True while the constraint source (SDC dont_touch / size_only) could not be read. Nothing may be
   // edited in that state, because "no constraint seen" and "no constraint exists" are different.
   bool constraints_unresolved = false;
+  bool locked_connection = false;
 };
 
 // Decide whether `inst` may be edited. Pure: reads the instance and the context, touches nothing.

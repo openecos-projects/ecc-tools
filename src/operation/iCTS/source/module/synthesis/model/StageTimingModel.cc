@@ -48,14 +48,24 @@ auto bound(double value, double limit) -> double
   return limit > 0.0 ? std::min(value, limit) : value;
 }
 
-auto tableUpperBound(const FastStaLibertyArc& arc, FastStaLibertyAxisKind kind) -> double
+auto modeledArcs(const FastStaLibertyCell& cell) -> std::span<const FastStaLibertyArc>
+{
+  if (cell.timing_arcs.size() > 1U && std::ranges::none_of(cell.timing_arcs, [](const auto& arc) { return arc.conditional; })) {
+    return cell.timing_arcs;
+  }
+  return std::span(&cell.timing_arc, 1U);
+}
+
+auto tableUpperBound(const FastStaLibertyCell& cell, FastStaLibertyAxisKind kind) -> double
 {
   double upper = std::numeric_limits<double>::infinity();
-  for (const auto* tables : {&arc.delay_tables, &arc.slew_tables}) {
-    for (const auto& table : *tables) {
-      for (const auto& axis : table.axes) {
-        if (axis.kind == kind && !axis.values.empty()) {
-          upper = std::min(upper, axis.values.back());
+  for (const auto& arc : modeledArcs(cell)) {
+    for (const auto* tables : {&arc.delay_tables, &arc.slew_tables}) {
+      for (const auto& table : *tables) {
+        for (const auto& axis : table.axes) {
+          if (axis.kind == kind && !axis.values.empty()) {
+            upper = std::min(upper, axis.values.back());
+          }
         }
       }
     }
@@ -84,11 +94,27 @@ auto median(std::vector<double>& values) -> double
   return std::midpoint(values[(values.size() - 1U) / 2U], values[values.size() / 2U]);
 }
 
-auto slewKnots(const FastStaLibertyCell& cell, FastStaLibertyAxisKind kind, double limit) -> std::vector<double>
+auto slewTables(const FastStaLibertyCell& cell) -> std::vector<const FastStaLibertyTable*>
+{
+  std::vector<const FastStaLibertyTable*> tables;
+  for (const auto& arc : modeledArcs(cell)) {
+    for (const auto transition : kTransitions) {
+      if ((transition == FastStaTransition::kRise && arc.fall_only) || (transition == FastStaTransition::kFall && arc.rise_only)) {
+        continue;
+      }
+      if (const auto* table = findTable(arc.slew_tables, transition)) {
+        tables.push_back(table);
+      }
+    }
+  }
+  return tables;
+}
+
+auto slewKnots(std::span<const FastStaLibertyTable* const> tables, FastStaLibertyAxisKind kind, double limit) -> std::vector<double>
 {
   std::vector<double> knots{0.0, limit};
-  for (const auto& table : cell.timing_arc.slew_tables) {
-    for (const auto& axis : table.axes) {
+  for (const auto* table : tables) {
+    for (const auto& axis : table->axes) {
       if (axis.kind == kind) {
         for (const double knot : axis.values) {
           if (knot > 0.0 && knot < limit) {
@@ -99,6 +125,7 @@ auto slewKnots(const FastStaLibertyCell& cell, FastStaLibertyAxisKind kind, doub
     }
   }
   std::ranges::sort(knots);
+  knots.erase(std::unique(knots.begin(), knots.end()), knots.end());
   return knots;
 }
 
@@ -107,26 +134,26 @@ auto slewKnots(const FastStaLibertyCell& cell, FastStaLibertyAxisKind kind, doub
 // intersection with the half planes where output slew is no greater.
 auto fixedPoint(const FastStaLibertyCell& cell, double typical_cap, double slew_ceiling) -> std::optional<double>
 {
-  const auto knots = slewKnots(cell, FastStaLibertyAxisKind::kInputSlew, slew_ceiling);
-  const auto initial = StageTimingModel::evaluateDriver(cell, {}, typical_cap, FastStaAnalysisKind::kLate);
-  if (!initial) {
-    return std::nullopt;
-  }
-  if (worst(initial->worst_slew_ns) == 0.0) {
-    return 0.0;
-  }
-  EdgeValues previous = initial->worst_slew_ns;
+  const auto tables = slewTables(cell);
+  const auto knots = slewKnots(tables, FastStaLibertyAxisKind::kInputSlew, slew_ceiling);
+  const auto feasible = [&](double slew) -> bool {
+    return std::ranges::all_of(tables, [&](const auto* table) {
+      const auto output = table->lookup(slew, typical_cap);
+      return output && *output >= 0.0 && *output <= slew;
+    });
+  };
   double lo = 0.0;
   for (const double hi : std::span<const double>(knots).subspan(1U)) {
-    const auto timing = StageTimingModel::evaluateDriver(cell, {hi, hi}, typical_cap, FastStaAnalysisKind::kLate);
-    if (!timing) {
-      return std::nullopt;
-    }
     double lower_fraction = 0.0;
     double upper_fraction = 1.0;
-    for (std::size_t edge = 0U; edge < previous.size(); ++edge) {
-      const double f0 = previous[edge] - lo;
-      const double f1 = timing->worst_slew_ns[edge] - hi;
+    for (const auto* table : tables) {
+      const auto low_slew = table->lookup(lo, typical_cap);
+      const auto high_slew = table->lookup(hi, typical_cap);
+      if (!low_slew || !high_slew || !std::isfinite(*low_slew) || !std::isfinite(*high_slew) || *low_slew < 0.0 || *high_slew < 0.0) {
+        return std::nullopt;
+      }
+      const double f0 = *low_slew - lo;
+      const double f1 = *high_slew - hi;
       if (f0 > 0.0) {
         lower_fraction = f1 > 0.0 ? std::numeric_limits<double>::infinity() : std::max(lower_fraction, f0 / (f0 - f1));
       } else if (f1 > 0.0) {
@@ -134,9 +161,24 @@ auto fixedPoint(const FastStaLibertyCell& cell, double typical_cap, double slew_
       }
     }
     if (lower_fraction <= upper_fraction) {
-      return std::lerp(lo, hi, lower_fraction);
+      double lower = std::lerp(lo, hi, lower_fraction);
+      if (feasible(lower)) {
+        return lower;
+      }
+      // Table lookup can round the interpolated crossing to the infeasible
+      // side. Find a representable solution inside the same feasible interval.
+      double upper = std::lerp(lo, hi, upper_fraction);
+      if (feasible(upper)) {
+        for (double mid = std::midpoint(lower, upper); mid != lower && mid != upper; mid = std::midpoint(lower, upper)) {
+          if (feasible(mid)) {
+            upper = mid;
+          } else {
+            lower = mid;
+          }
+        }
+        return upper;
+      }
     }
-    previous = timing->worst_slew_ns;
     lo = hi;
   }
   return std::nullopt;
@@ -144,62 +186,93 @@ auto fixedPoint(const FastStaLibertyCell& cell, double typical_cap, double slew_
 
 auto driverCapLimit(const DriverMaster& driver, double design_cap) -> double
 {
-  return driver.output_limits.cap_pf.value_or(bound(design_cap, driver.liberty.output_cap_limit_pf));
+  const double hard_cap = bound(UsableElectricalLimit(design_cap).value_or(std::numeric_limits<double>::infinity()), driver.liberty.output_cap_limit_pf);
+  return std::min(hard_cap, driver.output_limits.cap_pf.value_or(hard_cap));
 }
 
 auto capLimit(const DriverMaster& driver, double design_cap) -> double
 {
-  const auto table_limit = tableUpperBound(driver.liberty.timing_arc, FastStaLibertyAxisKind::kOutputLoad);
-  if (driver.output_limits.cap_pf) {
-    return std::min(table_limit, *driver.output_limits.cap_pf);
-  }
-  return bound(bound(table_limit, design_cap), driver.liberty.output_cap_limit_pf);
+  const auto table_limit = tableUpperBound(driver.liberty, FastStaLibertyAxisKind::kOutputLoad);
+  return std::min(table_limit, driverCapLimit(driver, design_cap));
 }
 
 auto outputSlewLimit(const DriverMaster& driver, double design_slew) -> EdgeValues
 {
   const auto fallback = bound(design_slew, driver.liberty.output_slew_limit_ns);
-  return {driver.output_limits.slew_ns[0].value_or(fallback), driver.output_limits.slew_ns[1].value_or(fallback)};
+  return {std::min(fallback, driver.output_limits.slew_ns[0].value_or(fallback)), std::min(fallback, driver.output_limits.slew_ns[1].value_or(fallback))};
 }
 
-auto inputSlewLimit(const DriverMaster& driver, double design_slew) -> double
+auto inputSlewLimits(const DriverMaster& driver, double design_slew) -> EdgeValues
 {
   const auto& cell = driver.liberty;
-  const auto fallback = bound(design_slew, cell.input_slew_limit_ns);
+  const auto fallback = std::min(tableUpperBound(cell, FastStaLibertyAxisKind::kInputSlew), bound(design_slew, cell.input_slew_limit_ns));
   const auto& limits = driver.input_limits.slew_ns;
-  return std::min({tableUpperBound(cell.timing_arc, FastStaLibertyAxisKind::kInputSlew), limits[0].value_or(fallback), limits[1].value_or(fallback)});
+  return {std::min(fallback, limits[0].value_or(fallback)), std::min(fallback, limits[1].value_or(fallback))};
+}
+
+// At fixed output load, a Liberty slew table is piecewise affine in its
+// input slew. Between consecutive output-load knots the maximum of those
+// affine curves is convex and the minimum is concave. Interpolating their
+// endpoint extrema therefore bounds all admissible input waveforms.
+auto makeSlewEnvelope(const FastStaLibertyCell& cell, const EdgeValues& input_limits, double cap_limit) -> std::vector<SlewEnvelopePoint>
+{
+  const auto tables = slewTables(cell);
+  const auto load_knots = slewKnots(tables, FastStaLibertyAxisKind::kOutputLoad, cap_limit);
+  std::vector<SlewEnvelopePoint> envelope;
+  for (const double cap : load_knots) {
+    envelope.push_back({cap, {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()}, {0.0, 0.0}});
+  }
+  for (const auto& arc : modeledArcs(cell)) {
+    for (std::size_t edge = 0U; edge < kTransitions.size(); ++edge) {
+      if ((edge == 0U && arc.fall_only) || (edge == 1U && arc.rise_only)) {
+        continue;
+      }
+      const auto* table = findTable(arc.slew_tables, kTransitions[edge]);
+      if (table == nullptr || !table->valid()) {
+        return {};
+      }
+      const auto input_knots = slewKnots(std::span(&table, 1U), FastStaLibertyAxisKind::kInputSlew, input_limits[arc.negative_unate ? 1U - edge : edge]);
+      for (auto& point : envelope) {
+        for (const double slew : input_knots) {
+          const auto value = table->lookup(slew, point.load_pf);
+          if (!value || !std::isfinite(*value)) {
+            return {};
+          }
+          point.min_ns[edge] = std::min(point.min_ns[edge], *value);
+          point.max_ns[edge] = std::max(point.max_ns[edge], *value);
+        }
+      }
+    }
+  }
+  return envelope;
 }
 
 auto stageSlewCeiling(const DriverMaster& driver, double design_slew) -> double
 {
-  return std::min({design_slew, inputSlewLimit(driver, design_slew), std::ranges::min(outputSlewLimit(driver, design_slew))});
+  return std::min(std::ranges::min(inputSlewLimits(driver, design_slew)), std::ranges::min(outputSlewLimit(driver, design_slew)));
 }
 
-auto capAtSlew(const FastStaLibertyCell& cell, double reference, double limit, const EdgeValues& slew_limits, const EdgeValues& unloaded_slew) -> double
+auto capAtSlew(const FastStaLibertyCell& cell, double reference, double limit, double slew_limit) -> double
 {
-  if (unloaded_slew[0] > slew_limits[0] || unloaded_slew[1] > slew_limits[1]) {
-    return 0.0;
-  }
-  auto last_slew = unloaded_slew;
+  const auto tables = slewTables(cell);
   double legal_cap = 0.0;
-  const auto knots = slewKnots(cell, FastStaLibertyAxisKind::kOutputLoad, limit);
+  const auto knots = slewKnots(tables, FastStaLibertyAxisKind::kOutputLoad, limit);
   for (const double next_cap : std::span<const double>(knots).subspan(1U)) {
-    const auto next = StageTimingModel::evaluateDriver(cell, {reference, reference}, next_cap, FastStaAnalysisKind::kLate);
-    if (!next) {
-      return 0.0;
-    }
-    if (next->worst_slew_ns[0] > slew_limits[0] || next->worst_slew_ns[1] > slew_limits[1]) {
-      double limit_fraction = 1.0;
-      for (std::size_t edge = 0U; edge < last_slew.size(); ++edge) {
-        if (next->worst_slew_ns[edge] > slew_limits[edge]) {
-          limit_fraction = std::min(limit_fraction, (slew_limits[edge] - last_slew[edge]) / (next->worst_slew_ns[edge] - last_slew[edge]));
-        }
+    double limit_fraction = 1.0;
+    for (const auto* table : tables) {
+      const auto last = table->lookup(reference, legal_cap);
+      const auto next = table->lookup(reference, next_cap);
+      if (!last || !next || !std::isfinite(*last) || !std::isfinite(*next) || *last > slew_limit || *last < 0.0 || *next < 0.0) {
+        return 0.0;
       }
-      legal_cap = std::lerp(legal_cap, next_cap, limit_fraction);
-      break;
+      if (*next > slew_limit) {
+        limit_fraction = std::min(limit_fraction, (slew_limit - *last) / (*next - *last));
+      }
+    }
+    if (limit_fraction < 1.0) {
+      return std::lerp(legal_cap, next_cap, limit_fraction);
     }
     legal_cap = next_cap;
-    last_slew = next->worst_slew_ns;
   }
   return legal_cap;
 }
@@ -219,7 +292,7 @@ auto legalStage(const FastStaLibertyCell& cell, double characterized_cap, double
   if (!unloaded) {
     return std::nullopt;
   }
-  double hi = capAtSlew(cell, slew_ceiling, characterized_cap, {slew_ceiling, slew_ceiling}, unloaded->worst_slew_ns);
+  double hi = capAtSlew(cell, slew_ceiling, characterized_cap, slew_ceiling);
   if (hi <= 0.0) {
     return std::nullopt;
   }
@@ -252,43 +325,120 @@ auto isStageBuffer(const FastStaLibertyCell& cell) -> bool
   return cell.timing_arc.positive_unate && std::isfinite(cell.input_cap_pf) && cell.input_cap_pf > 0.0 && !cell.cell_master.empty();
 }
 
-auto makeMaster(const DriverMaster& driver, double reference, const ClockRouteSegmentRc& rc, double design_cap, double design_slew, double robust_slew)
-    -> std::optional<MasterTiming>
+auto makeMaster(const DriverMaster& driver, const ClockRouteSegmentRc& rc, double design_cap, double design_slew) -> std::optional<MasterTiming>
 {
   const auto& cell = driver.liberty;
-  const double input_limit = inputSlewLimit(driver, design_slew);
-  if (!std::isfinite(cell.input_cap_pf) || cell.input_cap_pf <= 0.0 || reference > input_limit || cell.cell_master.empty()) {
+  const auto input_limits = inputSlewLimits(driver, design_slew);
+  if (!std::isfinite(cell.input_cap_pf) || cell.input_cap_pf <= 0.0 || cell.cell_master.empty()) {
     return std::nullopt;
   }
   const double hard_cap = driverCapLimit(driver, design_cap);
-  const double characterized_cap = capLimit(driver, design_cap);
-  const auto unloaded = StageTimingModel::evaluateDriver(cell, {reference, reference}, 0.0, FastStaAnalysisKind::kLate);
-  const auto slew_limits = outputSlewLimit(driver, design_slew);
-  if (characterized_cap <= 0.0 || !unloaded || (unloaded->worst_slew_ns[0] > slew_limits[0] || unloaded->worst_slew_ns[1] > slew_limits[1])) {
+  const auto point = legalStage(cell, capLimit(driver, design_cap), stageSlewCeiling(driver, design_slew));
+  if (!point) {
     return std::nullopt;
   }
-  const double repeater_cap = capAtSlew(cell, reference, characterized_cap, slew_limits, unloaded->worst_slew_ns);
-  const double safe_cap = capAtSlew(cell, reference, repeater_cap, EdgeValues{std::min(slew_limits[0], robust_slew), std::min(slew_limits[1], robust_slew)},
-                                    unloaded->worst_slew_ns);
-  const auto loaded = StageTimingModel::evaluateDriver(cell, {reference, reference}, repeater_cap, FastStaAnalysisKind::kLate);
-  if (!loaded || repeater_cap <= 0.0) {
+  const EdgeValues input{point->slew_ns, point->slew_ns};
+  const auto unloaded = StageTimingModel::evaluateDriver(cell, input, 0.0, FastStaAnalysisKind::kLate);
+  if (!unloaded) {
+    return std::nullopt;
+  }
+  const double safe_cap = capAtSlew(cell, point->slew_ns, point->load_pf, point->slew_ns);
+  const auto loaded = StageTimingModel::evaluateDriver(cell, input, safe_cap, FastStaAnalysisKind::kLate);
+  if (!loaded || safe_cap <= 0.0) {
     return std::nullopt;
   }
   const double cap_per_um = std::max(rc.capacitance_per_um_pf, rc.timing_capacitance_per_um_pf);
   const double end_cap = std::max(rc.capacitance_end_pf, rc.timing_capacitance_end_pf);
-  const double remaining_cap = std::max(0.0, repeater_cap - cell.input_cap_pf - end_cap);
-  return MasterTiming{
+  const double remaining_cap = std::max(0.0, safe_cap - cell.input_cap_pf - end_cap);
+  MasterTiming master{
       .driver = driver,
       .intercept_ns = worst(unloaded->delay_ns),
-      .slope_ns_per_pf = std::max(0.0, (worst(loaded->delay_ns) - worst(unloaded->delay_ns)) / repeater_cap),
+      .slope_ns_per_pf = std::max(0.0, (worst(loaded->delay_ns) - worst(unloaded->delay_ns)) / safe_cap),
       .safe_cap_pf = safe_cap,
       .hard_cap_pf = hard_cap,
-      .safe_input_slew_ns = input_limit,
+      .safe_slew_ns = point->slew_ns,
+      .safe_input_slew_ns = std::ranges::min(input_limits),
       .safe_wirelength_um = cap_per_um > 0.0 ? remaining_cap / cap_per_um : std::numeric_limits<double>::infinity(),
   };
+  master.driver.input_limits.slew_ns = {input_limits[0], input_limits[1]};
+  master.slew_envelope = makeSlewEnvelope(cell, input_limits, hard_cap);
+  if (master.slew_envelope.empty()) {
+    return std::nullopt;
+  }
+  return master;
 }
 
 }  // namespace
+
+auto MasterTiming::worstOutputSlew(double load_pf) const -> std::optional<EdgeValues>
+{
+  if (slew_envelope.empty() || !std::isfinite(load_pf) || load_pf < 0.0 || load_pf > slew_envelope.back().load_pf) {
+    return std::nullopt;
+  }
+  const auto upper = std::ranges::lower_bound(slew_envelope, load_pf, {}, &SlewEnvelopePoint::load_pf);
+  const auto lower = upper == slew_envelope.begin() ? upper : std::prev(upper);
+  const double fraction = upper == lower ? 0.0 : (load_pf - lower->load_pf) / (upper->load_pf - lower->load_pf);
+  EdgeValues worst{};
+  for (std::size_t edge = 0U; edge < worst.size(); ++edge) {
+    const double minimum = std::lerp(lower->min_ns[edge], upper->min_ns[edge], fraction);
+    worst[edge] = std::lerp(lower->max_ns[edge], upper->max_ns[edge], fraction);
+    if (!std::isfinite(minimum) || minimum < 0.0 || !std::isfinite(worst[edge])) {
+      return std::nullopt;
+    }
+  }
+  return worst;
+}
+
+auto MasterTiming::constrainInputSlew(double load_pf, const EdgeValues& output_limits) const -> std::optional<EdgeValues>
+{
+  EdgeValues limits{driver.input_limits.slew_ns[0].value_or(safe_input_slew_ns), driver.input_limits.slew_ns[1].value_or(safe_input_slew_ns)};
+  for (const auto& arc : modeledArcs(driver.liberty)) {
+    for (std::size_t edge = 0U; edge < kTransitions.size(); ++edge) {
+      if ((edge == 0U && arc.fall_only) || (edge == 1U && arc.rise_only)) {
+        continue;
+      }
+      const auto* table = findTable(arc.slew_tables, kTransitions[edge]);
+      if (table == nullptr) {
+        return std::nullopt;
+      }
+      auto& limit = limits[arc.negative_unate ? 1U - edge : edge];
+      const auto knots = slewKnots(std::span(&table, 1U), FastStaLibertyAxisKind::kInputSlew, limit);
+      const auto at = [&](double input) { return table->lookup(input, load_pf); };
+      double lo = 0.0;
+      const auto low_slew = at(lo);
+      const auto legal = [&](const std::optional<double>& slew) { return slew && std::isfinite(*slew) && *slew >= 0.0 && *slew <= output_limits[edge]; };
+      if (!legal(low_slew)) {
+        return std::nullopt;
+      }
+      for (const double hi : std::span<const double>(knots).subspan(1U)) {
+        const auto high_slew = at(hi);
+        if (!legal(high_slew)) {
+          // Each interval is affine. Find the last legal representable input
+          // before the first crossing, including non-monotone tables.
+          double upper = hi;
+          while (true) {
+            const double mid = std::midpoint(lo, upper);
+            if (mid == lo || mid == upper) {
+              break;
+            }
+            if (legal(at(mid))) {
+              lo = mid;
+            } else {
+              upper = mid;
+            }
+          }
+          limit = lo;
+          break;
+        }
+        lo = hi;
+      }
+      if (limit < safe_slew_ns) {
+        return std::nullopt;
+      }
+    }
+  }
+  return limits;
+}
 
 auto MeasureLibraryStageTiming(std::span<const DriverMaster> masters, double cap_limit_pf, double slew_limit_ns, [[maybe_unused]] const ClockRouteSegmentRc* rc)
     -> std::optional<LibraryStageTiming>
@@ -354,48 +504,18 @@ auto StageTimingModel::calibrate(std::span<const DriverMaster> drivers, const Cl
   if (!std::isfinite(cap_limit_pf) || cap_limit_pf <= 0.0 || !std::isfinite(slew_limit_ns) || slew_limit_ns <= 0.0) {
     return std::nullopt;
   }
-  std::vector<const DriverMaster*> positive_drivers;
-  double max_slew_ceiling = 0.0;
-  for (const auto& driver : drivers) {
-    const auto& cell = driver.liberty;
-    if (isStageBuffer(cell) && capLimit(driver, cap_limit_pf) > 0.0 && evaluateDriver(cell, {}, 0.0, FastStaAnalysisKind::kLate)) {
-      positive_drivers.push_back(&driver);
-      max_slew_ceiling = std::max(max_slew_ceiling, stageSlewCeiling(driver, slew_limit_ns));
-    }
-  }
   const auto stage = MeasureLibraryStageTiming(drivers, cap_limit_pf, slew_limit_ns, &rc);
-  if (!stage || !std::isfinite(stage->median_slew_ns) || stage->median_slew_ns <= 0.0 || !std::isfinite(stage->median_delay_ns) || stage->median_delay_ns <= 0.0
-      || max_slew_ceiling <= 0.0) {
+  if (!stage || !std::isfinite(stage->median_slew_ns) || stage->median_slew_ns <= 0.0 || !std::isfinite(stage->median_delay_ns)
+      || stage->median_delay_ns <= 0.0) {
     return std::nullopt;
   }
   StageTimingModel model;
   model._robust_slew_limit_ns = stage->robust_slew_limit_ns;
-  model._reference_slew_ns = std::min(stage->median_slew_ns, max_slew_ceiling);
+  model._reference_slew_ns = stage->median_slew_ns;
   model._stage_delay_ns = stage->median_delay_ns;
-  const auto supports_reference = [&](const DriverMaster* driver) -> bool {
-    return model._reference_slew_ns <= stageSlewCeiling(*driver, slew_limit_ns)
-           && makeMaster(*driver, model._reference_slew_ns, rc, cap_limit_pf, slew_limit_ns, model.robustSlewLimit()).has_value();
-  };
-  if (std::ranges::none_of(positive_drivers, supports_reference)) {
-    // A characterized input can still leave no legal output load. In that
-    // case use the highest supported fixed point for a single receiver.
-    std::optional<double> fallback;
-    for (const auto* driver : positive_drivers) {
-      const auto& cell = driver->liberty;
-      const double load = std::min(cell.input_cap_pf, capLimit(*driver, cap_limit_pf));
-      const auto reference = fixedPoint(cell, load, std::min(model._reference_slew_ns, stageSlewCeiling(*driver, slew_limit_ns)));
-      if (reference && (!fallback || *reference > *fallback) && makeMaster(*driver, *reference, rc, cap_limit_pf, slew_limit_ns, model.robustSlewLimit())) {
-        fallback = reference;
-      }
-    }
-    if (!fallback) {
-      return std::nullopt;
-    }
-    model._reference_slew_ns = *fallback;
-  }
   double propagation = std::numeric_limits<double>::infinity();
   for (const auto& driver : drivers) {
-    if (auto master = makeMaster(driver, model._reference_slew_ns, rc, cap_limit_pf, slew_limit_ns, model.robustSlewLimit())) {
+    if (auto master = makeMaster(driver, rc, cap_limit_pf, slew_limit_ns)) {
       if (driver.liberty.timing_arc.positive_unate && master->safe_wirelength_um > 0.0) {
         // Minimize (intrinsic + linear wire cost + quadratic wire cost) / length
         // over the master's electrically usable repeater hop.
@@ -434,7 +554,7 @@ auto StageTimingModel::calibrate(std::span<const DriverMaster> drivers, const Cl
 auto StageTimingModel::characterize(const DriverMaster& driver, const ClockRouteSegmentRc& rc, double cap_limit_pf, double slew_limit_ns) const
     -> std::optional<MasterTiming>
 {
-  return makeMaster(driver, _reference_slew_ns, rc, cap_limit_pf, slew_limit_ns, _robust_slew_limit_ns);
+  return makeMaster(driver, rc, cap_limit_pf, slew_limit_ns);
 }
 
 auto StageTimingModel::unbufferedPortCapLimit(double source_cap_pf) const -> double
@@ -494,7 +614,8 @@ auto StageTimingModel::evaluateDriver(const FastStaLibertyCell& cell, const Edge
     }
     return result;
   };
-  if (cell.timing_arcs.size() <= 1U || std::ranges::any_of(cell.timing_arcs, [](const auto& arc) -> bool { return arc.conditional; })) {
+  const auto arcs = modeledArcs(cell);
+  if (arcs.size() == 1U) {
     return evaluate_arc(cell.timing_arc);
   }
   if (!std::isfinite(output_load_pf) || output_load_pf < 0.0) {
@@ -502,7 +623,7 @@ auto StageTimingModel::evaluateDriver(const FastStaLibertyCell& cell, const Edge
   }
   DriverTiming selected;
   std::array<bool, 2U> edge_seen{false, false};
-  for (const auto& arc : cell.timing_arcs) {
+  for (const auto& arc : arcs) {
     if (arc.conditional || arc.edge_triggered || (arc.rise_only && arc.fall_only) || arc.positive_unate == arc.negative_unate
         || arc.positive_unate != cell.timing_arc.positive_unate || arc.negative_unate != cell.timing_arc.negative_unate) {
       return std::nullopt;

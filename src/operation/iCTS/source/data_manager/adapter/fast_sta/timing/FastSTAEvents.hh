@@ -46,6 +46,17 @@ class FastStaEvents
  public:
   static auto startPath(const FastStaContext& context, FastStaTimingPoint& point, FastStaTransition transition) -> void;
   static auto sameTag(const FastStaTimingPoint& lhs, const FastStaTimingPoint& rhs) -> bool;
+  struct RelationTiming
+  {
+    double arrival_ns;
+    double required_ns;
+    double slack_ns;
+    double adverse_clock_skew_ns;
+  };
+  static auto measure(const FastStaContext& context, const FastStaTimingCheck& check, const FastStaTimingPoint& data, const FastStaTimingPoint& capture,
+                      double requirement_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas) -> RelationTiming;
+  static auto relationIdentity(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition, const FastStaTimingPoint& data,
+                               const FastStaTimingPoint& capture) -> std::string;
   static auto relation(const FastStaContext& context, const FastStaTimingCheck& check, FastStaTransition transition, const FastStaTimingPoint& data,
                        const FastStaTimingPoint& capture, double requirement_ns, const std::unordered_map<FastStaNodeId, double>& clock_deltas)
       -> std::optional<FastStaTimingRelationFact>;

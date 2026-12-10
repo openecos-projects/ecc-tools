@@ -36,8 +36,11 @@ namespace icts {
 class Clock;
 class Design;
 class ClockLayout;
+class ClockLayoutJournal;
 class Config;
+class Inst;
 class Net;
+class Pin;
 class Wrapper;
 }  // namespace icts
 
@@ -45,19 +48,39 @@ namespace icts::optimization {
 
 struct Electrical
 {
+  struct Violation
+  {
+    std::string_view kind;
+    std::string net;
+    std::string pin;
+    std::string driver_master;
+    double measured;
+    double limit;
+    bool editable;
+  };
+
   std::size_t cap = 0;
   std::size_t slew = 0;
   std::size_t fanout = 0;
   std::vector<NodeId> violating_nodes;
+  std::vector<Violation> diagnostics;
 
   [[nodiscard]] auto total() const -> std::size_t { return cap + slew + fanout; }
 };
 
 struct ClockEvalState
 {
+  struct EditableSubtreeTiming
+  {
+    std::string root_instance;
+    double skew_ns = 0.0;
+    double latest_ns = 0.0;
+  };
+
   std::vector<Branch> branches;
   TimingWindow endpoints;
   Electrical violations;
+  std::size_t full_track_violations = 0U;
   std::optional<std::vector<std::string>> external_pad_cap_violations = std::nullopt;
   double late_rise_sum_ns = 0.0;
   std::size_t late_rise_sinks = 0;
@@ -67,20 +90,27 @@ struct ClockEvalState
   std::array<double, 2> slew_limit_by_edge_ns{0.0, 0.0};
   std::string clock_name = {};
   std::vector<ClockPathBudget> clock_paths;
+  bool has_fixed_subtree_boundary = false;
+  std::vector<EditableSubtreeTiming> editable_subtrees;
 };
 
+auto PreservesMaterializedElectrical(const ClockEvalState& before, const ClockEvalState& after) -> bool;
+auto AcceptElectricalRepair(const ClockEvalState& before, const ClockEvalState& after) -> bool;
 auto AcceptAreaBudgetedDelayReduction(const ClockEvalState& before, const ClockEvalState& after, double area_ceiling) -> bool;
 auto ExceedsSkewTarget(const TimingWindow& endpoints, double target_ns) -> bool;
 auto AcceptSkewBalance(const ClockEvalState& before, const ClockEvalState& after) -> bool;
-auto AcceptAreaRecovery(const ClockEvalState& before, const ClockEvalState& after, double delay_baseline_ns) -> bool;
+auto AcceptEditableSubtreeSkewBalance(const ClockEvalState& before, const ClockEvalState& after, double target_ns) -> bool;
+auto PreservesEditableSubtreeSkew(const ClockEvalState& before, const ClockEvalState& after, double target_ns) -> bool;
+auto AcceptAreaRecovery(const ClockEvalState& before, const ClockEvalState& after, double delay_baseline_ns, double target_ns) -> bool;
 auto AcceptFinalAreaRecovery(const ClockEvalState& before, const ClockEvalState& after, double target_ns) -> bool;
 auto ExcludeRefinementCulprits(std::vector<ClockTreeEdit>& edits, const ClockEvalState& before, const ClockEvalState& after, double allowed_latest_ns,
-                               double allowed_skew_ns) -> void;
+                               double allowed_skew_ns, bool protects_clock_paths = false, double target_ns = 0.0) -> void;
 
 struct ClockOptContext
 {
   std::unique_ptr<icts::RouteEstimator> routing;
   std::vector<icts::DriverMaster> masters;
+  std::shared_ptr<BranchName::Table> branch_names;
   std::unordered_map<std::string, FastStaLibertyCell> fixed_cells;
   FastStaReceiverCellCache receiver_cells;
   ScopedElectricalLimits electrical_limits;
@@ -100,13 +130,34 @@ struct DesignNetOwnership
 auto BuildDesignNetOwnership(const Design& design) -> DesignNetOwnership;
 auto ClockSlewLimitByEdge(const Config& config, const SdcClockData& constraints, const std::string& clock_name) -> std::array<double, 2>;
 
-auto RejectUnavailableCheckpoint(const std::vector<ClockEvalState>& retained, ClockOptContext& facts, std::unordered_set<std::string> old_balancing,
-                                 std::string_view checkpoint_name) -> std::optional<std::string>;
-
 auto EvaluateClockState(const Design& design, const Clock& clock, Wrapper& wrapper, ClockOptContext& facts, const FastSTA& sta, FastStaContextId timing,
                         double slew_target_ns, const std::array<double, 2>& hard_slew_limit_by_edge_ns, const DesignNetOwnership* ownership = nullptr)
     -> std::optional<ClockEvalState>;
+class ClockPlacementJournal
+{
+ public:
+  ClockPlacementJournal();
+  ~ClockPlacementJournal();
+  ClockPlacementJournal(const ClockPlacementJournal&) = delete;
+  auto operator=(const ClockPlacementJournal&) -> ClockPlacementJournal& = delete;
+  auto record(Inst& inst, Pin& input, Pin& output) -> void;
+  auto record(Net& net) -> void;
+  auto rebuild(Design& design) -> bool;
+  auto rollback() noexcept -> void;
+  auto commit() noexcept -> void;
+
+ private:
+  struct Edit;
+  struct Reconnection;
+  struct Graph;
+  std::vector<Edit> _edits;
+  std::vector<Reconnection> _connections;
+  std::unordered_set<Net*> _recorded_nets;
+  std::unique_ptr<Graph> _graph;
+};
+
 auto ApplyClockTreeEdits(Design& design, ClockLayout& layout, std::size_t clock_index, unsigned checkpoint, const ClockTreeModel& tree,
-                         std::unordered_set<std::string>& inserted_balancing) -> bool;
+                         std::unordered_set<std::string>& inserted_balancing, ClockPlacementJournal* placement_undo = nullptr,
+                         std::unordered_set<std::string>* edited_nets = nullptr, ClockLayoutJournal* layout_undo = nullptr) -> bool;
 
 }  // namespace icts::optimization

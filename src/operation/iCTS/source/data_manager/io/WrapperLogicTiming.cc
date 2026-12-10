@@ -21,19 +21,27 @@
  * @brief iDB-backed signal-layer RC authority queries.
  */
 
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
+#include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <chrono>
 #include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -52,18 +60,56 @@
 #include "IdbPins.h"
 #include "IdbTerm.h"
 #include "IdbUnits.h"
+#include "Logger.hh"
+#include "Monitor.hh"
+#include "RootedFlute.hh"
 #include "Type.hh"
 #include "Wrapper.hh"
 #include "WrapperLayerCap.hh"
 #include "dm_config.h"
 #include "idm.h"
 #include "liberty/Lib.hh"
-#include "salt/base/flute.h"
-#include "salt/base/net.h"
-#include "salt/base/tree.h"
 
 namespace icts {
 namespace {
+
+template <typename Item, typename Less>
+void sortTimingInput(std::vector<Item>& items, int workers, Less less)
+{
+  if (workers <= 1 || items.size() < 65536U) {
+    std::stable_sort(items.begin(), items.end(), less);
+    return;
+  }
+  const auto begin = [&](int shard) { return items.begin() + items.size() * shard / workers; };
+  std::vector<std::exception_ptr> errors(workers);
+  const auto rethrow_error = [&] {
+    for (const auto& error : errors) {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+  };
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel())
+  for (int shard = 0; shard < workers; ++shard) {
+    try {
+      std::stable_sort(begin(shard), begin(shard + 1), less);
+    } catch (...) {
+      errors[shard] = std::current_exception();
+    }
+  }
+  rethrow_error();
+  for (int width = 1; width < workers; width *= 2) {
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel())
+    for (int shard = 0; shard < workers - width; shard += 2 * width) {
+      try {
+        std::inplace_merge(begin(shard), begin(shard + width), begin(std::min(shard + 2 * width, workers)), less);
+      } catch (...) {
+        errors[shard] = std::current_exception();
+      }
+    }
+    rethrow_error();
+  }
+}
 
 auto canonicalPinName(idb::IdbPin* pin) -> std::string
 {
@@ -74,10 +120,10 @@ auto canonicalPinName(idb::IdbPin* pin) -> std::string
     return pin->get_pin_name();
   }
   auto* instance = pin->get_instance();
-  if (instance == nullptr || instance->get_name().empty() || pin->get_pin_name().empty()) {
+  if (instance == nullptr || instance->get_name().empty() || pin->get_pin_name_ref().empty()) {
     return {};
   }
-  return instance->get_name() + "/" + pin->get_pin_name();
+  return instance->get_name() + "/" + pin->get_pin_name_ref();
 }
 
 auto isCombinationalArc(idb::LibArc* arc) -> bool
@@ -117,41 +163,36 @@ auto toWrapperTransition(idb::LibArc* arc) -> WrapperTimingTransition
                                                                                                  : WrapperTimingTransition::kRise;
 }
 
+constexpr std::size_t kUnsupportedArcSamples = 8U;
+
 auto noteUnsupportedArc(WrapperTimingGraph& graph, const std::string& inst_name, const std::string& master_name, const std::string& source_port,
-                        const std::string& sink_port, const std::string& source_name, const std::string& sink_name,
-                        const std::unordered_map<std::string, std::size_t>& node_index) -> void
+                        const std::string& sink_port, const std::string& source_name, const std::string& sink_name, bool source_live, bool sink_live) -> void
 {
   ++graph.unsupported_arc_count;
-  if (graph.unsupported_arc_samples.size() >= 8U) {
+  if (graph.unsupported_arc_samples.size() >= kUnsupportedArcSamples) {
     return;
   }
   graph.unsupported_arc_samples.push_back(inst_name + "(" + master_name + ") " + source_port + "->" + sink_port + " [src=" + source_name
-                                          + (node_index.contains(source_name) ? " live" : " dead") + ", snk=" + sink_name
-                                          + (node_index.contains(sink_name) ? " live" : " dead") + "]");
+                                          + (source_live ? " live" : " dead") + ", snk=" + sink_name + (sink_live ? " live" : " dead") + "]");
 }
 
-auto appendTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, WrapperTimingGraph& graph, std::unordered_map<std::string, std::size_t>& node_index) -> bool
+auto readTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, std::string_view pin_name, WrapperTimingNode& node, WrapperTimingGraphStatus& status,
+                    std::string& diagnostic, bool borrow_pin) -> bool
 {
-  const auto pin_name = canonicalPinName(pin);
-  if (pin_name.empty()) {
-    return false;
-  }
-  if (node_index.contains(pin_name)) {
-    return true;
-  }
   auto* instance = pin->get_instance();
   auto* coordinate = pin->get_average_coordinate();
   if (coordinate == nullptr) {
     return false;
   }
-  WrapperTimingNode node;
   node.pin_name = pin_name;
-  node.inst_name = instance == nullptr ? std::string{} : instance->get_name();
+  if (!borrow_pin && instance != nullptr) {
+    node.inst_name = instance->get_name();
+  }
   node.cell_master = instance == nullptr || instance->get_cell_master() == nullptr ? std::string{} : instance->get_cell_master()->get_name();
   node.top_level = pin->is_io_pin();
   node.x_dbu = coordinate->get_x();
   node.y_dbu = coordinate->get_y();
-  const auto local_pin = pin->get_pin_name();
+  const auto& local_pin = pin->get_pin_name_ref();
   node.port_name = local_pin;
   if (node.top_level) {
     // Top-level ports have no Liberty cell. Their direction belongs to the
@@ -171,15 +212,15 @@ auto appendTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, WrapperTimingGra
   }
   auto* lib_port = lib_cell == nullptr ? nullptr : lib_cell->get_cell_port_or_port_bus(local_pin.c_str());
   if (!node.top_level && lib_port == nullptr) {
-    graph.status = WrapperTimingGraphStatus::kUnsupported;
-    graph.diagnostic = "signal_pin_liberty_model_unavailable:" + pin_name + ":" + node.cell_master;
+    status = WrapperTimingGraphStatus::kUnsupported;
+    diagnostic = "signal_pin_liberty_model_unavailable:" + node.pin_name + ":" + node.cell_master;
     return false;
   }
   if (lib_port != nullptr) {
     const auto* library = lib_cell->get_owner_lib();
     if (library == nullptr || !library->has_time_unit() || !library->has_cap_unit()) {
-      graph.status = WrapperTimingGraphStatus::kUnsupported;
-      graph.diagnostic = "signal_pin_liberty_units_unavailable:" + pin_name + ":" + node.cell_master;
+      status = WrapperTimingGraphStatus::kUnsupported;
+      diagnostic = "signal_pin_liberty_units_unavailable:" + node.pin_name + ":" + node.cell_master;
       return false;
     }
     node.logic_function = lib_port->get_func_expr_str();
@@ -197,8 +238,8 @@ auto appendTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, WrapperTimingGra
             cap = lib_port->get_port_cap();
           }
           if (!cap.has_value() || !std::isfinite(*cap) || *cap < 0.0 || owner_lib == nullptr) {
-            graph.status = WrapperTimingGraphStatus::kUnsupported;
-            graph.diagnostic = "signal_pin_capacitance_unavailable:" + pin_name + ":" + std::to_string(analysis_index) + ":" + std::to_string(transition_index);
+            status = WrapperTimingGraphStatus::kUnsupported;
+            diagnostic = "signal_pin_capacitance_unavailable:" + node.pin_name + ":" + std::to_string(analysis_index) + ":" + std::to_string(transition_index);
             return false;
           }
           node.input_cap_pf_by_timing.at(analysis_index).at(transition_index) = *cap;
@@ -216,12 +257,10 @@ auto appendTimingNode(idb::IdbPin* pin, idb::LibCell* lib_cell, WrapperTimingGra
     }
     node.slew_limit_from_master = true;
   }
-  node_index.emplace(pin_name, graph.nodes.size());
-  graph.nodes.push_back(std::move(node));
   return true;
 }
 
-auto buildNetWireModel(const WrapperSignalRoutingAuthority& routing_authority, int32_t dbu_per_um, std::vector<std::pair<int32_t, int32_t>> locations,
+auto buildNetWireModel(const WrapperSignalRoutingAuthority& routing_authority, int32_t dbu_per_um, std::span<std::pair<int32_t, int32_t>> locations,
                        WrapperTimingNet& result) -> bool
 {
   if (!routing_authority.complete() || !routing_authority.horizontal || !routing_authority.vertical || dbu_per_um <= 0 || locations.size() < 2U) {
@@ -231,7 +270,7 @@ auto buildNetWireModel(const WrapperSignalRoutingAuthority& routing_authority, i
   const auto& vertical_layer = *routing_authority.vertical;
   const auto driver_location = locations.front();
   std::ranges::sort(locations);
-  locations.erase(std::ranges::unique(locations).begin(), locations.end());
+  locations = locations.first(static_cast<std::size_t>(std::ranges::unique(locations).begin() - locations.begin()));
   const auto driver_location_iter = std::ranges::find(locations, driver_location);
   if (driver_location_iter == locations.end()) {
     return false;
@@ -274,32 +313,7 @@ auto buildNetWireModel(const WrapperSignalRoutingAuthority& routing_authority, i
   if (locations.size() == 2U) {
     append_segment(locations.front().first, locations.front().second, locations.back().first, locations.back().second);
   } else if (locations.size() > 2U) {
-    std::vector<std::shared_ptr<salt::Pin>> pins;
-    pins.reserve(locations.size());
-    for (std::size_t index = 0; index < locations.size(); ++index) {
-      pins.push_back(std::make_shared<salt::Pin>(locations.at(index).first, locations.at(index).second, static_cast<int>(index), 0.0));
-    }
-    salt::Net net;
-    net.init(0, result.net_name, pins);
-    salt::Tree tree;
-    salt::FluteBuilder builder;
-    builder.Run(net, tree);
-    tree.UpdateId();
-    if (tree.source == nullptr) {
-      return false;
-    }
-    bool valid = true;
-    salt::TreeNode::preOrder(tree.source, [&](const std::shared_ptr<salt::TreeNode>& node) -> void {
-      if (node == nullptr || node == tree.source) {
-        return;
-      }
-      if (node->parent == nullptr) {
-        valid = false;
-        return;
-      }
-      append_segment(node->loc.x, node->loc.y, node->parent->loc.x, node->parent->loc.y);
-    });
-    if (!valid || !valid_wirelength) {
+    if (!VisitRootedFluteEdges(locations, append_segment) || !valid_wirelength) {
       return false;
     }
   }
@@ -434,25 +448,101 @@ auto Wrapper::rebuildSignalNetRc(const std::vector<Point<int>>& terminal_locatio
     locations.emplace_back(location.get_x(), location.get_y());
   }
   net.rc_segments.clear();
-  return buildNetWireModel(queryConfiguredSignalRoutingAuthority(), queryDbUnit().value_or(0), std::move(locations), net);
+  return buildNetWireModel(queryConfiguredSignalRoutingAuthority(), queryDbUnit().value_or(0), locations, net);
 }
 
-auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
+auto Wrapper::timingPinName(const idb::IdbPin* pin) -> std::string
+{
+  return canonicalPinName(const_cast<idb::IdbPin*>(pin));
+}
+
+auto Wrapper::timingPinInstance(const idb::IdbPin* pin) -> const std::string&
+{
+  static const std::string empty;
+  const auto* instance = const_cast<idb::IdbPin*>(pin)->get_instance();
+  return instance == nullptr ? empty : const_cast<idb::IdbInstance*>(instance)->get_name();
+}
+
+auto Wrapper::timingNetName(const idb::IdbNet* net) -> const std::string&
+{
+  return net->get_net_name();
+}
+
+auto Wrapper::findTimingNet(const std::string& name) const -> const idb::IdbNet*
+{
+  return _idb_design == nullptr || _idb_design->get_net_list() == nullptr ? nullptr : _idb_design->get_net_list()->find_net(name);
+}
+
+auto Wrapper::findTimingPin(const std::string& name) const -> const idb::IdbPin*
+{
+  if (_idb_design == nullptr) {
+    return nullptr;
+  }
+  // Top-level pins can themselves contain a slash.
+  if (auto* top = _idb_design->get_io_pin_list()->find_pin(name)) {
+    return top;
+  }
+  const auto separator = name.rfind('/');
+  if (separator == std::string::npos) {
+    return nullptr;
+  }
+  auto* instance = _idb_design->get_instance_list()->find_instance(name.substr(0U, separator));
+  return instance == nullptr ? nullptr : instance->get_pin(name.substr(separator + 1U));
+}
+
+auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGraph&)>& consume, std::vector<ClockWireRect>* ordered_signal_bounds) const
+    -> WrapperTimingGraph
 {
   const auto graph_start = std::chrono::steady_clock::now();
   WrapperTimingGraph result;
-  double logic_rc_runtime_s = 0.0;
   if (_idb_design == nullptr || _idb_design->get_net_list() == nullptr || _idb_design->get_instance_list() == nullptr) {
     result.status = WrapperTimingGraphStatus::kDesignUnavailable;
     result.diagnostic = "live iDB design, net list, or instance list is unavailable";
     return result;
   }
 
-  std::unordered_map<std::string, std::size_t> node_index;
+  loadLibertyIfNeeded();
+  const auto& library = _lib_cell_by_master;
+  const auto liberty_cell = [&](const std::string& name) -> idb::LibCell* {
+    const auto found = library.find(name);
+    return found == library.end() ? nullptr : found->second;
+  };
+  boost::unordered_flat_set<idb::IdbPin*> node_index;
+  if (consume) {
+    // Most signal nets have several terminals. Reserve the expected number of
+    // pins so the canonical roster can be built without repeated rehashing.
+    node_index.reserve(4U * _idb_design->get_net_list()->get_net_list().size());
+  }
+  std::unordered_map<std::string, idb::IdbPin*> snapshot_index;
+  const auto add_pin = [&](const std::string& name, idb::IdbPin* pin) -> idb::IdbPin* {
+    if (consume) {
+      node_index.insert(pin);
+      return pin;
+    }
+    return snapshot_index.try_emplace(name, pin).first->second;
+  };
   const auto dbu_per_um = queryDbUnit();
   const auto routing_authority = dbu_per_um.has_value() ? queryConfiguredSignalRoutingAuthority() : WrapperSignalRoutingAuthority{};
   result.signal_routing_authority = routing_authority;
-  for (auto* net : _idb_design->get_net_list()->get_net_list()) {
+  const auto publish = [&] {
+    result.status = WrapperTimingGraphStatus::kComplete;
+    if (!consume || consume(result)) {
+      return true;
+    }
+    result.status = WrapperTimingGraphStatus::kUnsupported;
+    result.diagnostic = "timing_graph_consumer_rejected";
+    return false;
+  };
+  std::vector<std::pair<int32_t, int32_t>> net_locations;
+  const auto& input_nets = _idb_design->get_net_list()->get_net_list();
+  net_locations.reserve(input_nets.size() * 4U);
+  std::vector<std::size_t> location_offsets{0U};
+  location_offsets.reserve(input_nets.size() + 1U);
+  std::vector<std::size_t> net_ordinals;
+  net_ordinals.reserve(input_nets.size());
+  result.nets.reserve(input_nets.size());
+  for (std::size_t ordinal = 0; ordinal < input_nets.size(); ++ordinal) {
+    auto* net = input_nets[ordinal];
     if (net == nullptr || (!net->is_clock() && !net->is_signal() && net->get_connect_type() != idb::IdbConnectType::kNone)) {
       continue;
     }
@@ -469,39 +559,58 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
     WrapperTimingNet timing_net;
     timing_net.net_name = net->get_net_name();
     timing_net.driver_pin = driver_name;
-    std::vector<idb::IdbPin*> load_pins;
-    auto* driver_instance = driver->get_instance();
-    auto* driver_lib_cell = driver_instance == nullptr || driver_instance->get_cell_master() == nullptr
-                                ? nullptr
-                                : findLibertyCell(driver_instance->get_cell_master()->get_name());
-    if (!appendTimingNode(driver, driver_lib_cell, result, node_index)) {
-      if (result.diagnostic.empty()) {
+    timing_net.source_net = consume ? net : nullptr;
+    timing_net.source_driver = consume ? driver : nullptr;
+    const auto append_location = [&](const std::string& name, idb::IdbPin* pin) -> bool {
+      auto* position = add_pin(name, pin)->get_average_coordinate();
+      if (position == nullptr) {
         result.status = WrapperTimingGraphStatus::kConnectivityInvalid;
-        result.diagnostic = "signal net driver pin cannot be represented: " + driver_name + ":" + net->get_net_name();
+        result.diagnostic = "signal pin location unavailable:" + name + ":" + net->get_net_name();
+        return false;
       }
+      net_locations.emplace_back(position->get_x(), position->get_y());
+      return true;
+    };
+    if (!append_location(driver_name, driver)) {
       return result;
     }
-    for (auto* load : net->get_load_pins()) {
-      const auto load_name = canonicalPinName(load);
-      if (load == nullptr || load_name.empty() || load == driver) {
-        continue;
-      }
-      timing_net.load_pins.push_back(load_name);
-      load_pins.push_back(load);
-      auto* load_instance = load->get_instance();
-      auto* load_lib_cell
-          = load_instance == nullptr || load_instance->get_cell_master() == nullptr ? nullptr : findLibertyCell(load_instance->get_cell_master()->get_name());
-      if (!appendTimingNode(load, load_lib_cell, result, node_index)) {
-        if (result.diagnostic.empty()) {
-          result.status = WrapperTimingGraphStatus::kConnectivityInvalid;
-          result.diagnostic = "signal net load pin cannot be represented: " + load_name + ":" + net->get_net_name();
+    struct OrderedLoad
+    {
+      std::string name;
+      idb::IdbPin* pin;
+      std::size_t ordinal;
+    };
+    boost::container::small_vector<OrderedLoad, 8U> ordered_loads;
+    // The iDB load list concatenates IO pins and instance pins in this order.
+    // Reuse the driver already resolved above and keep the first equal name.
+    for (auto* list : {net->get_io_pins(), net->get_instance_pin_list()}) {
+      for (auto* load : list->get_pin_list()) {
+        auto load_name = canonicalPinName(load);
+        if (load == nullptr || load_name.empty() || load == driver) {
+          continue;
         }
-        return result;
+        if (!append_location(load_name, load)) {
+          return result;
+        }
+        ordered_loads.push_back({std::move(load_name), load, ordered_loads.size()});
       }
     }
-    std::ranges::sort(timing_net.load_pins);
-    timing_net.load_pins.erase(std::ranges::unique(timing_net.load_pins).begin(), timing_net.load_pins.end());
+    std::ranges::sort(ordered_loads, [](const auto& a, const auto& b) { return std::tie(a.name, a.ordinal) < std::tie(b.name, b.ordinal); });
+    timing_net.load_pins.reserve(ordered_loads.size());
+    if (consume) {
+      timing_net.source_loads.reserve(ordered_loads.size());
+    }
+    for (auto& [name, pin, order] : ordered_loads) {
+      (void) order;
+      if (timing_net.load_pins.empty() || timing_net.load_pins.back() != name) {
+        timing_net.load_pins.push_back(std::move(name));
+        if (consume) {
+          timing_net.source_loads.push_back(pin);
+        }
+      }
+    }
     if (timing_net.load_pins.empty()) {
+      net_locations.resize(location_offsets.back());
       continue;
     }
     if (!routing_authority.complete()) {
@@ -509,35 +618,258 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
       result.diagnostic = "signal routing authority unavailable:" + routing_authority.diagnostic + ":" + timing_net.net_name;
       return result;
     }
-    const auto logic_rc_start = std::chrono::steady_clock::now();
-    std::vector<std::pair<int32_t, int32_t>> locations;
-    locations.reserve(load_pins.size() + 1U);
-    const auto append_location = [&](const std::string& pin) -> void {
-      const auto& node = result.nodes.at(node_index.at(pin));
-      locations.emplace_back(node.x_dbu, node.y_dbu);
-    };
-    append_location(driver_name);
-    for (auto* load : load_pins) {
-      append_location(canonicalPinName(load));
-    }
-    const bool logic_rc_valid = buildNetWireModel(routing_authority, dbu_per_um.value_or(0), std::move(locations), timing_net);
-    logic_rc_runtime_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - logic_rc_start).count();
-    if (!logic_rc_valid) {
-      result.status = WrapperTimingGraphStatus::kUnsupported;
-      result.diagnostic = "signal net FLUTE RC construction failed: " + timing_net.net_name;
-      return result;
-    }
+    location_offsets.push_back(net_locations.size());
+    net_ordinals.push_back(ordinal);
     result.nets.push_back(std::move(timing_net));
   }
 
-  for (auto* instance : _idb_design->get_instance_list()->get_instance_list()) {
+  const auto workers = static_cast<int>(queryParallelWorkerCount());
+  const auto net_input_done = std::chrono::steady_clock::now();
+  struct InputPin
+  {
+    std::string_view name;
+    idb::IdbPin* pin;
+  };
+  std::vector<InputPin> pins;
+  std::vector<char> live_names;
+  constexpr std::size_t live_batch_size = 16384U;
+  pins.reserve(consume ? node_index.size() : snapshot_index.size());
+  if (consume) {
+    for (auto* pin : node_index) {
+      pins.push_back({{}, pin});
+    }
+    const auto shard_count = static_cast<std::size_t>(workers);
+    const auto count = pins.size();
+    std::vector<std::size_t> offsets(shard_count + 1U);
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && count > live_batch_size)
+    for (std::ptrdiff_t shard = 0; shard < workers; ++shard) {
+      for (auto i = count * shard / shard_count; i < count * (shard + 1U) / shard_count; ++i) {
+        auto* pin = pins[i].pin;
+        if (!pin->is_io_pin()) {
+          offsets[shard + 1U] += pin->get_instance()->get_name().size() + 1U + pin->get_pin_name_ref().size();
+        }
+      }
+    }
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    live_names.resize(offsets.back());
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && count > live_batch_size)
+    for (std::ptrdiff_t shard = 0; shard < workers; ++shard) {
+      auto destination = live_names.begin() + offsets[shard];
+      for (auto i = count * shard / shard_count; i < count * (shard + 1U) / shard_count; ++i) {
+        auto* pin = pins[i].pin;
+        if (pin->is_io_pin()) {
+          pins[i] = {pin->get_pin_name_ref(), pin};
+        } else {
+          const auto begin = destination;
+          destination = std::ranges::copy(pin->get_instance()->get_name(), destination).out;
+          *destination++ = '/';
+          destination = std::ranges::copy(pin->get_pin_name_ref(), destination).out;
+          pins[i] = {std::string_view(&*begin, destination - begin), pin};
+        }
+      }
+    }
+  } else {
+    for (const auto& [name, pin] : snapshot_index) {
+      pins.push_back({name, pin});
+    }
+  }
+  sortTimingInput(pins, workers, [](const InputPin& first, const InputPin& second) { return first.name < second.name; });
+  if (consume && std::ranges::adjacent_find(pins, {}, &InputPin::name) != pins.end()) {
+    result.status = WrapperTimingGraphStatus::kConnectivityInvalid;
+    result.diagnostic = "signal pins have duplicate canonical names";
+    return result;
+  }
+  auto nets = std::move(result.nets);
+  result.node_capacity_hint = pins.size();
+  const auto batch_size = consume ? live_batch_size : std::max(pins.size(), std::size_t{1});
+  struct NodeFailure
+  {
+    WrapperTimingGraphStatus status = WrapperTimingGraphStatus::kComplete;
+    std::string diagnostic;
+    std::exception_ptr exception;
+  };
+  std::vector<NodeFailure> failures(std::min(batch_size, pins.size()));
+  for (std::size_t first = 0U; first < pins.size(); first += batch_size) {
+    const auto count = static_cast<std::ptrdiff_t>(std::min(batch_size, pins.size() - first));
+    result.nodes.resize(count);
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && count > 1024)
+    for (std::ptrdiff_t index = 0; index < count; ++index) {
+      auto& failure = failures[index];
+      try {
+        const auto& source = pins[first + index];
+        auto* owner = source.pin->get_instance();
+        auto* master = owner == nullptr ? nullptr : owner->get_cell_master();
+        auto* cell = master == nullptr ? nullptr : liberty_cell(master->get_name());
+        if (!readTimingNode(source.pin, cell, source.name, result.nodes[index], failure.status, failure.diagnostic, static_cast<bool>(consume))
+            && failure.diagnostic.empty()) {
+          failure.status = WrapperTimingGraphStatus::kConnectivityInvalid;
+          failure.diagnostic = "signal pin cannot be represented:";
+          failure.diagnostic.append(source.name);
+        }
+        result.nodes[index].source_pin = consume ? source.pin : nullptr;
+      } catch (...) {
+        failure.exception = std::current_exception();
+      }
+    }
+    for (std::ptrdiff_t index = 0; index < count; ++index) {
+      auto& failure = failures[index];
+      if (failure.exception) {
+        std::rethrow_exception(failure.exception);
+      }
+      if (failure.status != WrapperTimingGraphStatus::kComplete) {
+        result.status = failure.status;
+        result.diagnostic = std::move(failure.diagnostic);
+        return result;
+      }
+    }
+    if (consume) {
+      if (!publish()) {
+        return result;
+      }
+      result.nodes.clear();
+    }
+  }
+  result.node_capacity_hint = 0U;
+  decltype(pins){}.swap(pins);
+  decltype(live_names){}.swap(live_names);
+  decltype(failures){}.swap(failures);
+  if (consume) {
+    decltype(result.nodes){}.swap(result.nodes);
+  }
+  const auto pin_input_done = std::chrono::steady_clock::now();
+  std::vector<std::size_t> net_order(nets.size());
+  std::iota(net_order.begin(), net_order.end(), 0U);
+  sortTimingInput(net_order, workers, [&](auto first, auto second) { return nets[first].net_name < nets[second].net_name; });
+  std::vector<std::exception_ptr> errors(nets.size());
+  std::vector<unsigned char> valid_rc(nets.size());
+  std::vector<std::size_t> route_order;
+  route_order.reserve(nets.size());
+  const auto degree = [&](std::size_t index) { return location_offsets[index + 1U] - location_offsets[index]; };
+  // Long routes must enter the work queue first so small nets can fill the
+  // remaining lanes. Publication keeps the original canonical net order.
+  for (const auto index : net_order) {
+    if (degree(index) >= 32U) {
+      route_order.push_back(index);
+    }
+  }
+  std::ranges::stable_sort(route_order, std::ranges::greater{}, degree);
+  const auto large_routes = route_order.size();
+  for (const auto index : net_order) {
+    if (degree(index) < 32U) {
+      route_order.push_back(index);
+    }
+  }
+  Monitor routing_monitor;
+#pragma omp parallel for schedule(dynamic, 16) num_threads(workers) if (!omp_in_parallel() && workers > 1 && route_order.size() > 1024U)
+  for (std::ptrdiff_t i = 0; i < std::ssize(route_order); ++i) {
+    const auto index = route_order[i];
+    try {
+      const auto start = location_offsets[index];
+      auto positions = std::span(net_locations).subspan(start, degree(index));
+      valid_rc[index] = buildNetWireModel(routing_authority, dbu_per_um.value_or(0), positions, nets[index]);
+    } catch (...) {
+      errors[index] = std::current_exception();
+    }
+  }
+  const double logic_rc_runtime_s = routing_monitor.getElapsedSeconds();
+  CTSLOG.info(Loc::current(), "CTS signal net routing: wall_s=", logic_rc_runtime_s, ", cpu_s=", routing_monitor.getCPUSeconds(), ", net_count=", nets.size(),
+              ", nets_of_degree_32_or_more=", large_routes);
+  Monitor net_import_monitor;
+  std::vector<std::vector<ClockWireRect>> signal_bounds(workers);
+  struct BoundRange
+  {
+    std::size_t first = 0U;
+    std::size_t count = 0U;
+    std::size_t shard = 0U;
+    bool imported = false;
+  };
+  std::vector<BoundRange> ranges(ordered_signal_bounds == nullptr ? 0U : input_nets.size());
+  const auto net_batch_size = consume ? live_batch_size : std::max(nets.size(), std::size_t{1});
+  result.net_capacity_hint = nets.size();
+  for (std::size_t first = 0U; first < net_order.size(); first += net_batch_size) {
+    const auto count = std::min(net_batch_size, net_order.size() - first);
+    result.nets.clear();
+    result.nets.resize(count);
+    for (std::size_t index = 0U; index < count; ++index) {
+      const auto original = net_order[first + index];
+      if (errors[original]) {
+        std::rethrow_exception(errors[original]);
+      }
+      if (!valid_rc[original]) {
+        result.status = WrapperTimingGraphStatus::kUnsupported;
+        result.diagnostic = "signal net FLUTE RC construction failed: " + nets[original].net_name;
+        return result;
+      }
+    }
+    std::vector<std::exception_ptr> import_errors(workers);
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && count > static_cast<std::size_t>(workers))
+    for (std::ptrdiff_t shard = 0; shard < workers; ++shard) {
+      try {
+        auto& bounds = signal_bounds[shard];
+        for (auto index = count * shard / workers; index < count * (shard + 1U) / workers; ++index) {
+          const auto original = net_order[first + index];
+          result.nets[index] = std::move(nets[original]);
+          if (ordered_signal_bounds != nullptr) {
+            const auto ordinal = net_ordinals[original];
+            const auto start = bounds.size();
+            appendSignalNetBounds(input_nets[ordinal], &result.nets[index], bounds);
+            ranges[ordinal] = {.first = start, .count = bounds.size() - start, .shard = static_cast<std::size_t>(shard), .imported = true};
+          }
+        }
+      } catch (...) {
+        import_errors[shard] = std::current_exception();
+      }
+    }
+    for (const auto& error : import_errors) {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+    if (consume && !publish()) {
+      return result;
+    }
+  }
+  if (consume) {
+    decltype(result.nets){}.swap(result.nets);
+  }
+  CTSLOG.info(Loc::current(), "CTS signal net import: wall_s=", net_import_monitor.getElapsedSeconds(), ", cpu_s=", net_import_monitor.getCPUSeconds());
+  decltype(route_order){}.swap(route_order);
+  decltype(valid_rc){}.swap(valid_rc);
+  decltype(errors){}.swap(errors);
+  result.net_capacity_hint = 0U;
+  decltype(nets){}.swap(nets);
+  decltype(net_locations){}.swap(net_locations);
+  decltype(net_ordinals){}.swap(net_ordinals);
+  decltype(net_order){}.swap(net_order);
+  const auto net_publication_done = std::chrono::steady_clock::now();
+  if (ordered_signal_bounds != nullptr) {
+    // Occupancy accumulation is floating-point and uses physical iDB net
+    // order. FastSTA assigns IDs using canonical name order.
+    const auto bound_count
+        = std::accumulate(signal_bounds.begin(), signal_bounds.end(), std::size_t{0}, [](auto sum, const auto& bounds) { return sum + bounds.size(); });
+    ordered_signal_bounds->reserve(bound_count);
+    for (std::size_t ordinal = 0; ordinal < ranges.size(); ++ordinal) {
+      const auto& range = ranges[ordinal];
+      if (range.imported) {
+        const auto begin = signal_bounds[range.shard].begin() + range.first;
+        ordered_signal_bounds->insert(ordered_signal_bounds->end(), begin, begin + range.count);
+      } else {
+        appendSignalNetBounds(input_nets[ordinal], nullptr, *ordered_signal_bounds);
+      }
+    }
+  }
+  decltype(signal_bounds){}.swap(signal_bounds);
+  decltype(ranges){}.swap(ranges);
+
+  const auto& instances = _idb_design->get_instance_list()->get_instance_list();
+  const auto append_instance = [&](idb::IdbInstance* instance, WrapperTimingGraph& local) -> void {
     if (instance == nullptr || instance->get_cell_master() == nullptr) {
-      continue;
+      return;
     }
     const auto master_name = instance->get_cell_master()->get_name();
-    auto* lib_cell = findLibertyCell(master_name);
+    auto* lib_cell = liberty_cell(master_name);
     if (lib_cell == nullptr) {
-      continue;
+      return;
     }
     for (const auto& arc_set_holder : lib_cell->get_cell_arcs()) {
       auto* arc_set = arc_set_holder.get();
@@ -555,8 +887,17 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
       if (sink_pin == nullptr) {
         sink_pin = instance->get_pin_by_term(sink_port);
       }
-      const auto source_name = canonicalPinName(source_pin);
-      const auto sink_name = canonicalPinName(sink_pin);
+      const auto source_name = consume ? std::string{} : canonicalPinName(source_pin);
+      const auto sink_name = consume ? std::string{} : canonicalPinName(sink_pin);
+      const bool source_live = consume ? node_index.contains(source_pin) : snapshot_index.contains(source_name);
+      const bool sink_live = consume ? node_index.contains(sink_pin) : snapshot_index.contains(sink_name);
+      const auto valid_name = [&](const idb::IdbPin* pin, const std::string& name) {
+        return consume ? pin != nullptr && !instance->get_name().empty() && !pin->get_pin_name_ref().empty() : !name.empty();
+      };
+      const auto note_unsupported = [&] {
+        noteUnsupportedArc(local, instance->get_name(), master_name, source_port, sink_port, consume ? canonicalPinName(source_pin) : source_name,
+                           consume ? canonicalPinName(sink_pin) : sink_name, source_live, sink_live);
+      };
       const auto timing_type = arc->get_timing_type();
       bool has_positive_unate = false;
       bool has_negative_unate = false;
@@ -570,7 +911,7 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
       }
 
       if (isCombinationalArc(arc)) {
-        if (!node_index.contains(source_name) && !node_index.contains(sink_name)) {
+        if (!source_live && !sink_live) {
           continue;
         }
         if (sink_pin != nullptr && sink_pin->get_net() == nullptr) {
@@ -583,13 +924,13 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
         if (source_pin != nullptr && source_pin->get_net() == nullptr) {
           continue;
         }
-        if (source_pin == nullptr || sink_pin == nullptr || source_name.empty() || sink_name.empty() || !node_index.contains(source_name)
-            || !node_index.contains(sink_name)) {
-          noteUnsupportedArc(result, instance->get_name(), master_name, source_port, sink_port, source_name, sink_name, node_index);
+        if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name) || !source_live
+            || !sink_live) {
+          note_unsupported();
           continue;
         }
-        result.arcs.push_back(WrapperTimingArc{
-            .inst_name = instance->get_name(),
+        local.arcs.push_back(WrapperTimingArc{
+            .inst_name = consume ? std::string{} : instance->get_name(),
             .cell_master = master_name,
             .input_port = source_port,
             .output_port = sink_port,
@@ -599,67 +940,184 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
             .negative_unate = has_negative_unate,
             .clock_gate_boundary = lib_cell->isICG() && source_pin->get_term() != nullptr && lib_cell->get_cell_port_or_port_bus(source_port.c_str()) != nullptr
                                    && (lib_cell->get_cell_port_or_port_bus(source_port.c_str())->isClock()
-                                       || lib_cell->get_cell_port_or_port_bus(source_port.c_str())->get_clock_gate_clock_pin())});
+                                       || lib_cell->get_cell_port_or_port_bus(source_port.c_str())->get_clock_gate_clock_pin()),
+            .source_input = consume ? source_pin : nullptr,
+            .source_output = consume ? sink_pin : nullptr});
         continue;
       }
 
-      if ((timing_type == idb::LibArc::TimingType::kRisingEdge || timing_type == idb::LibArc::TimingType::kFallingEdge) && node_index.contains(sink_name)) {
-        if (source_pin == nullptr || sink_pin == nullptr || source_name.empty() || sink_name.empty()) {
-          noteUnsupportedArc(result, instance->get_name(), master_name, source_port, sink_port, source_name, sink_name, node_index);
+      if ((timing_type == idb::LibArc::TimingType::kRisingEdge || timing_type == idb::LibArc::TimingType::kFallingEdge) && sink_live) {
+        if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {
+          note_unsupported();
           continue;
         }
-        result.launches.push_back(WrapperTimingLaunch{.inst_name = instance->get_name(),
-                                                      .cell_master = master_name,
-                                                      .clock_port = source_port,
-                                                      .output_port = sink_port,
-                                                      .clock_pin = source_name,
-                                                      .output_pin = sink_name,
-                                                      .clock_transition = toWrapperTransition(arc)});
+        local.launches.push_back(WrapperTimingLaunch{.inst_name = instance->get_name(),
+                                                     .cell_master = master_name,
+                                                     .clock_port = source_port,
+                                                     .output_port = sink_port,
+                                                     .clock_pin = consume ? canonicalPinName(source_pin) : source_name,
+                                                     .output_pin = consume ? canonicalPinName(sink_pin) : sink_name,
+                                                     .clock_transition = toWrapperTransition(arc),
+                                                     .source_clock = consume ? source_pin : nullptr,
+                                                     .source_output = consume ? sink_pin : nullptr});
         continue;
       }
 
-      if ((arc->isSetupArc() != 0U || arc->isHoldArc() != 0U) && node_index.contains(sink_name)) {
-        if (source_pin == nullptr || sink_pin == nullptr || source_name.empty() || sink_name.empty()) {
-          noteUnsupportedArc(result, instance->get_name(), master_name, source_port, sink_port, source_name, sink_name, node_index);
+      for (const auto& check : arc_set->get_arcs()) {
+        if (!check || check->isDisableArc() || (!check->isSetupArc() && !check->isHoldArc() && !check->isRecoveryArc() && !check->isRemovalArc())
+            || !sink_live) {
           continue;
         }
-        result.checks.push_back(WrapperTimingCheck{.inst_name = instance->get_name(),
-                                                   .cell_master = master_name,
-                                                   .clock_port = source_port,
-                                                   .data_port = sink_port,
-                                                   .clock_pin = source_name,
-                                                   .data_pin = sink_name,
-                                                   .kind = arc->isSetupArc() != 0U ? WrapperTimingCheckKind::kSetup : WrapperTimingCheckKind::kHold,
-                                                   .clock_transition = toWrapperTransition(arc),
-                                                   .clock_gating = lib_cell->isICG()});
+        if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {
+          note_unsupported();
+          continue;
+        }
+        const bool setup = check->isSetupArc() || check->isRecoveryArc();
+        local.checks.push_back(WrapperTimingCheck{.inst_name = instance->get_name(),
+                                                  .cell_master = master_name,
+                                                  .clock_port = source_port,
+                                                  .data_port = sink_port,
+                                                  .clock_pin = consume ? canonicalPinName(source_pin) : source_name,
+                                                  .data_pin = consume ? canonicalPinName(sink_pin) : sink_name,
+                                                  .kind = setup ? WrapperTimingCheckKind::kSetup : WrapperTimingCheckKind::kHold,
+                                                  .clock_transition = toWrapperTransition(check.get()),
+                                                  .clock_gating = lib_cell->isICG(),
+                                                  .asynchronous = check->isRecoveryArc() || check->isRemovalArc(),
+                                                  .source_clock = consume ? source_pin : nullptr,
+                                                  .source_data = consume ? sink_pin : nullptr});
       }
     }
-  }
+  };
 
-  std::ranges::sort(result.nodes, {}, &WrapperTimingNode::pin_name);
-  std::ranges::sort(result.nets, {}, &WrapperTimingNet::net_name);
-  std::ranges::sort(result.arcs, [](const auto& lhs, const auto& rhs) -> bool {
-    return std::tie(lhs.inst_name, lhs.input_port, lhs.output_port, lhs.input_pin, lhs.output_pin, lhs.cell_master, lhs.positive_unate, lhs.negative_unate,
-                    lhs.clock_gate_boundary)
-           < std::tie(rhs.inst_name, rhs.input_port, rhs.output_port, rhs.input_pin, rhs.output_pin, rhs.cell_master, rhs.positive_unate, rhs.negative_unate,
-                      rhs.clock_gate_boundary);
-  });
-  std::vector<WrapperTimingArc> merged_arcs;
-  merged_arcs.reserve(result.arcs.size());
-  for (auto& arc : result.arcs) {
-    const bool same_edge = !merged_arcs.empty()
-                           && std::tie(merged_arcs.back().inst_name, merged_arcs.back().input_port, merged_arcs.back().output_port,
-                                       merged_arcs.back().input_pin, merged_arcs.back().output_pin, merged_arcs.back().cell_master)
-                                  == std::tie(arc.inst_name, arc.input_port, arc.output_port, arc.input_pin, arc.output_pin, arc.cell_master);
-    if (!same_edge) {
-      merged_arcs.push_back(std::move(arc));
-      continue;
+  const auto collect_instances = [&](std::span<idb::IdbInstance* const> inputs, WrapperTimingGraph& output) {
+    const auto shard_count = std::min(inputs.size(), static_cast<std::size_t>(workers));
+    std::vector<WrapperTimingGraph> shards(shard_count);
+    errors.assign(shard_count, {});
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && shard_count > 1)
+    for (std::ptrdiff_t shard = 0; shard < std::ssize(shards); ++shard) {
+      try {
+        const auto start = inputs.size() * shard / shard_count;
+        const auto end = inputs.size() * (shard + 1U) / shard_count;
+        for (auto index = start; index < end; ++index) {
+          append_instance(inputs[index], shards[shard]);
+        }
+      } catch (...) {
+        errors[shard] = std::current_exception();
+      }
     }
-    merged_arcs.back().positive_unate = merged_arcs.back().positive_unate || arc.positive_unate;
-    merged_arcs.back().negative_unate = merged_arcs.back().negative_unate || arc.negative_unate;
-    merged_arcs.back().clock_gate_boundary = merged_arcs.back().clock_gate_boundary || arc.clock_gate_boundary;
+    for (const auto& error : errors) {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+    for (auto& shard : shards) {
+      output.unsupported_arc_count += shard.unsupported_arc_count;
+      for (auto& sample : shard.unsupported_arc_samples) {
+        if (output.unsupported_arc_samples.size() < kUnsupportedArcSamples) {
+          output.unsupported_arc_samples.push_back(std::move(sample));
+        }
+      }
+    }
+    const auto merge = [&](auto member) {
+      auto& target = output.*member;
+      std::size_t count = 0U;
+      for (const auto& shard : shards) {
+        count += (shard.*member).size();
+      }
+      target.reserve(count);
+      for (auto& shard : shards) {
+        std::ranges::move(shard.*member, std::back_inserter(target));
+      }
+    };
+    merge(&WrapperTimingGraph::arcs);
+    merge(&WrapperTimingGraph::launches);
+    merge(&WrapperTimingGraph::checks);
+  };
+
+  const auto sort_arcs = [](std::vector<WrapperTimingArc>& arcs) {
+    const auto identity = [](const WrapperTimingArc& arc) {
+      // Instance names are compared before pin names, so the common instance
+      // prefix need not be materialized on the live path.
+      const auto& instance = arc.source_input ? arc.source_input->get_instance()->get_name() : arc.inst_name;
+      const auto& input = arc.source_input ? arc.source_input->get_pin_name_ref() : arc.input_pin;
+      const auto& output = arc.source_output ? arc.source_output->get_pin_name_ref() : arc.output_pin;
+      return std::tuple<std::string_view, std::string_view, std::string_view, std::string_view, std::string_view, std::string_view>{
+          instance, arc.input_port, arc.output_port, input, output, arc.cell_master};
+    };
+    std::ranges::sort(arcs, [&](const auto& lhs, const auto& rhs) {
+      return std::tuple{identity(lhs), lhs.positive_unate, lhs.negative_unate, lhs.clock_gate_boundary}
+             < std::tuple{identity(rhs), rhs.positive_unate, rhs.negative_unate, rhs.clock_gate_boundary};
+    });
+    auto merged = arcs.begin();
+    for (auto arc = arcs.begin(); arc != arcs.end(); ++arc) {
+      const bool same_edge = merged != arcs.begin() && identity(*std::prev(merged)) == identity(*arc);
+      if (!same_edge) {
+        if (merged != arc) {
+          *merged = std::move(*arc);
+        }
+        ++merged;
+        continue;
+      }
+      auto& retained = *std::prev(merged);
+      retained.positive_unate |= arc->positive_unate;
+      retained.negative_unate |= arc->negative_unate;
+      retained.clock_gate_boundary |= arc->clock_gate_boundary;
+    }
+    arcs.erase(merged, arcs.end());
+  };
+
+  if (consume) {
+    // Combinational arcs are ordered by instance name first. Equal-name
+    // instances stay together so a duplicate edge cannot cross a batch.
+    std::vector<idb::IdbInstance*> ordered_instances;
+    ordered_instances.reserve(instances.size());
+    std::unordered_map<const idb::IdbCellMaster*, std::size_t> arc_counts;
+    for (auto* instance : instances) {
+      if (instance == nullptr || instance->get_cell_master() == nullptr) {
+        continue;
+      }
+      ordered_instances.push_back(instance);
+      auto* master = instance->get_cell_master();
+      auto [count, first_master] = arc_counts.try_emplace(master, 0U);
+      if (first_master) {
+        if (auto* cell = liberty_cell(master->get_name()); cell != nullptr) {
+          count->second = std::ranges::count_if(cell->get_cell_arcs(), [](const auto& arcs) {
+            auto* arc = firstEnabledArc(arcs.get());
+            return arc != nullptr && isCombinationalArc(arc);
+          });
+        }
+      }
+      result.arc_capacity_hint += count->second;
+    }
+    sortTimingInput(ordered_instances, workers, [](auto* first, auto* second) { return first->get_name() < second->get_name(); });
+    std::vector<WrapperTimingLaunch> launches;
+    std::vector<WrapperTimingCheck> checks;
+    for (std::size_t first = 0U; first < ordered_instances.size();) {
+      auto end = std::min(first + live_batch_size, ordered_instances.size());
+      while (end < ordered_instances.size() && ordered_instances[end - 1U]->get_name() == ordered_instances[end]->get_name()) {
+        ++end;
+      }
+      collect_instances(std::span(ordered_instances).subspan(first, end - first), result);
+      std::ranges::move(result.launches, std::back_inserter(launches));
+      std::ranges::move(result.checks, std::back_inserter(checks));
+      result.launches.clear();
+      result.checks.clear();
+      sort_arcs(result.arcs);
+      if (result.unsupported_arc_count == 0U && !publish()) {
+        return result;
+      }
+      result.arcs.clear();
+      first = end;
+    }
+    result.arc_capacity_hint = 0U;
+    result.launches = std::move(launches);
+    result.checks = std::move(checks);
+  } else {
+    collect_instances(instances, result);
+    sort_arcs(result.arcs);
   }
-  result.arcs = std::move(merged_arcs);
+  decltype(node_index){}.swap(node_index);
+  decltype(snapshot_index){}.swap(snapshot_index);
   std::ranges::sort(result.launches, [](const auto& lhs, const auto& rhs) -> bool {
     return std::tie(lhs.clock_pin, lhs.output_pin, lhs.cell_master, lhs.clock_port, lhs.output_port, lhs.clock_transition)
            < std::tie(rhs.clock_pin, rhs.output_pin, rhs.cell_master, rhs.clock_port, rhs.output_port, rhs.clock_transition);
@@ -669,14 +1127,15 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
                             .begin(),
                         result.launches.end());
   std::ranges::sort(result.checks, [](const auto& lhs, const auto& rhs) -> bool {
-    return std::tie(lhs.clock_pin, lhs.data_pin, lhs.kind, lhs.clock_transition, lhs.cell_master, lhs.clock_port, lhs.data_port)
-           < std::tie(rhs.clock_pin, rhs.data_pin, rhs.kind, rhs.clock_transition, rhs.cell_master, rhs.clock_port, rhs.data_port);
+    return std::tie(lhs.clock_pin, lhs.data_pin, lhs.kind, lhs.clock_transition, lhs.asynchronous, lhs.cell_master, lhs.clock_port, lhs.data_port)
+           < std::tie(rhs.clock_pin, rhs.data_pin, rhs.kind, rhs.clock_transition, rhs.asynchronous, rhs.cell_master, rhs.clock_port, rhs.data_port);
   });
-  result.checks.erase(
-      std::ranges::unique(result.checks, {},
-                          [](const auto& check) -> auto { return std::tie(check.clock_pin, check.data_pin, check.kind, check.clock_transition); })
-          .begin(),
-      result.checks.end());
+  result.checks.erase(std::ranges::unique(result.checks, {},
+                                          [](const auto& check) -> auto {
+                                            return std::tie(check.clock_pin, check.data_pin, check.kind, check.clock_transition, check.asynchronous);
+                                          })
+                          .begin(),
+                      result.checks.end());
   if (result.unsupported_arc_count > 0U) {
     result.status = WrapperTimingGraphStatus::kUnsupported;
     result.diagnostic = "one or more combinational Liberty arcs cannot be joined to live instance pins";
@@ -685,10 +1144,23 @@ auto Wrapper::collectTimingGraph() const -> WrapperTimingGraph
     }
     return result;
   }
-  result.status = WrapperTimingGraphStatus::kComplete;
+  if (!publish()) {
+    return result;
+  }
+  if (consume) {
+    decltype(result.arcs){}.swap(result.arcs);
+    decltype(result.launches){}.swap(result.launches);
+    decltype(result.checks){}.swap(result.checks);
+  }
   const auto total_runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - graph_start).count();
   result.logic_rc_construction_runtime_s = logic_rc_runtime_s;
   result.graph_construction_runtime_s = std::max(0.0, total_runtime_s - logic_rc_runtime_s);
+  if (consume) {
+    CTSLOG.info(Loc::current(), "CTS timing input stages: net_roster_s=", std::chrono::duration<double>(net_input_done - graph_start).count(),
+                ", pin_roster_and_import_s=", std::chrono::duration<double>(pin_input_done - net_input_done).count(),
+                ", net_routing_and_import_s=", std::chrono::duration<double>(net_publication_done - pin_input_done).count(),
+                ", arc_check_and_occupancy_s=", total_runtime_s - std::chrono::duration<double>(net_publication_done - graph_start).count());
+  }
   return result;
 }
 

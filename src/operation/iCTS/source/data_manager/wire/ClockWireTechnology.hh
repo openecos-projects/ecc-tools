@@ -147,7 +147,6 @@ struct ClockWireCouplingLayer
   double sidewall_capacitance_pf_per_um = 0.0;
   bool horizontal = false;
   std::optional<bool> above_horizontal;
-  std::optional<bool> below_horizontal;
 
   auto operator==(const ClockWireCouplingLayer&) const -> bool = default;
 };

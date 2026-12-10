@@ -285,7 +285,7 @@ TEST(ClockRouteClearance, UpperBypassSharesMacroCapacityAndClearsSpecialNetMetal
   FastStaContext context;
   context.wrapper = &wrapper;
   FastStaNet clock;
-  clock.name = "clock";
+  clock.setName("clock");
   for (const auto x : {150, 310}) {
     const int macro_x = x == 150 ? 100 : 300;
     std::vector<ClockWireSite> sites{{"start", {x, 50}, {}, {}, {}}, {"end", {x, 250}, {}, {}, {}}};
@@ -404,19 +404,19 @@ TEST(ClockRouteClearance, FixedClockBufferPinMetalRemainsObstacleForOtherClockNe
                             std::optional<CellOrientation> orientation) -> FastStaNode {
     FastStaNode node;
     node.kind = kind;
-    node.name = std::move(name);
-    node.inst_name = std::move(inst_name);
-    node.pin_name = std::move(pin_name);
-    node.cell_master = std::move(cell_master);
+    node.setName(std::move(name));
+    node.setInstName(std::move(inst_name));
+    node.setPinName(pin_name);
+    node.setCellMaster(std::move(cell_master));
     node.location = location;
     node.physical_orientation = orientation;
     return node;
   };
   const auto make_net = [](std::string name, FastStaNodeId driver_id, std::vector<FastStaNodeId> load_ids) -> FastStaNet {
     FastStaNet net;
-    net.name = std::move(name);
-    net.driver_node_id = driver_id;
-    net.load_node_ids = std::move(load_ids);
+    net.setName(std::move(name));
+    net.setDriver(driver_id);
+    net.mutableLoads() = std::move(load_ids);
     net.domain = FastStaNetDomain::kClock;
     return net;
   };
@@ -435,7 +435,7 @@ TEST(ClockRouteClearance, FixedClockBufferPinMetalRemainsObstacleForOtherClockNe
   };
 
   FastStaNet other_clock;
-  other_clock.name = "other_clock";
+  other_clock.setName("other_clock");
   std::vector<ClockWireSite> sites{{"start", {150, 50}, {}, {}, {}}, {"end", {150, 250}, {}, {}, {}}};
   std::vector<ClockWireLeg> wires{{0, 1, technology->vertical_layer, false, {}, {}}};
   const auto failure = FastStaClockWire::assignPhysicalLayers(context, other_clock, *technology, sites, wires);

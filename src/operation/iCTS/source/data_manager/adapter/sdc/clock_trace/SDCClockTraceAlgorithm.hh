@@ -127,7 +127,7 @@ auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign*
 auto BuildClockDeclViews(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::map<std::string, ClockDeclView>;
 auto AnnotateRecordOwnership(ClockTraceRecord& record, const std::map<std::string, ClockDeclView>& clock_view_by_name) -> void;
 auto CollectTracedNetNames(const std::vector<ClockTraceRecord>& records) -> std::set<std::string>;
-auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const std::vector<ClockTraceRecord>& records)
-    -> std::vector<ClockTraceRecord>;
+auto CollectUnownedClockLikeRecords(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const std::vector<ClockTraceRecord>& records,
+                                    std::size_t workers) -> std::vector<ClockTraceRecord>;
 
 }  // namespace icts::clock_trace

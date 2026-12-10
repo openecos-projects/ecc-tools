@@ -47,6 +47,7 @@
 #include "liberty_model/FastSTALibertyModel.hh"
 #include "state/FastSTAClockState.hh"
 #include "timing/FastSTAElectrical.hh"
+#include "timing/FastSTALogicAnalysis.hh"
 
 namespace icts_test {
 namespace {
@@ -123,19 +124,19 @@ TEST(FastSTATest, ExactDriverMemoEvictionAndCompleteLogicRemainColdEquivalent)
     auto context = MakeClockAndLogicContext();
     // The base fixture connects its launch directly to a cell arc. Add an
     // actual RC net so this control exercises receiver waveform propagation.
-    const auto driver = context.timing_arcs.back().from_node_id;
+    const auto driver = context.logicGraph().arcs.back().from_node_id;
     const auto receiver = context.nodes.size();
     const auto net_id = context.nets.size();
     context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kBufferInput, "logic_input/A", "logic_input", "A", "BUF_X1", {}, 0.1, net_id, {}));
     context.nodes.back().domain = icts::FastStaNodeDomain::kLogic;
     context.node_id_by_name.emplace("logic_input/A", receiver);
     context.nodes.at(driver).output_net_ids.push_back(net_id);
-    context.timing_arcs.back().from_node_id = receiver;
+    context.editLogicGraph().arcs.back().from_node_id = receiver;
     auto net = MakeNet("logic_wire", driver, {receiver}, 3.0,
                        MakeParasitic({MakeRcNode("logic_wire@0", 0.01, 0.0, 0.01, 0.0, driver), MakeRcNode("logic_wire@1", 0.01, 0.1, 0.11, 0.0, receiver)},
                                      {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 100.0}}, 0U));
     net.domain = icts::FastStaNetDomain::kLogic;
-    context.net_id_by_name.emplace(net.name, net_id);
+    context.net_id_by_name.emplace(net.name(), net_id);
     context.nets.push_back(std::move(net));
     return context;
   };
@@ -234,11 +235,11 @@ TEST(FastSTATest, CasePropagationSettlesReverseControlChainAndRebuildsChangedAss
   const auto append = [&](const std::string& inst, const std::string& port, const std::string& function) -> void {
     auto node = MakeNode(icts::FastStaNodeKind::kSink, inst + "/" + port, inst, port, "", {}, 0.0, icts::kInvalidFastStaNetId, {});
     node.domain = icts::FastStaNodeDomain::kLogic;
-    node.port_name = port;
-    node.logic_function = function;
+    node.setPortName(port);
+    node.setLogicFunction(function);
     const auto id = context.nodes.size();
-    pins.emplace(node.name, id);
-    context.node_id_by_name.emplace(node.name, id);
+    pins.emplace(node.name(), id);
+    context.node_id_by_name.emplace(node.name(), id);
     context.nodes.push_back(std::move(node));
   };
   // Place later stages first: correctness must not depend on storage order or
@@ -255,10 +256,10 @@ TEST(FastSTATest, CasePropagationSettlesReverseControlChainAndRebuildsChangedAss
   append("unknown", "Y", "U");
   const auto connect = [&](const std::string& name, const std::string& from, const std::string& to) -> void {
     icts::FastStaNet net;
-    net.name = name;
+    net.setName(name);
     net.domain = icts::FastStaNetDomain::kLogic;
-    net.driver_node_id = pins.at(from);
-    net.load_node_ids = {pins.at(to)};
+    net.setDriver(pins.at(from));
+    net.mutableLoads() = {pins.at(to)};
     context.nets.push_back(std::move(net));
   };
   for (auto stage = stages - 1U; stage > 0U; --stage)
@@ -304,13 +305,13 @@ TEST(FastSTATest, TopologyLaunchWaveformFilteringMatchesColdForUnchangedSlewAndC
     const auto prior_logic = context;
     bool snapshot_called = false;
     std::size_t journal_nodes = 0U;
-    const auto snapshot = [&](const std::vector<bool>& affected) -> void {
+    const auto snapshot = [&](const icts::fast_sta::LogicAnalysis& analysis) -> void {
       snapshot_called = true;
       for (icts::FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-        if (affected.at(id) && context.nodes.at(id).domain == icts::FastStaNodeDomain::kLogic) {
+        if (analysis.includes(id) && context.nodes.at(id).domain == icts::FastStaNodeDomain::kLogic) {
           ++journal_nodes;
-          EXPECT_DOUBLE_EQ(context.nodes.at(id).timing.arrival_ns, prior_logic.nodes.at(id).timing.arrival_ns);
-          EXPECT_DOUBLE_EQ(context.nodes.at(id).timing.slew_ns, prior_logic.nodes.at(id).timing.slew_ns);
+          EXPECT_DOUBLE_EQ(context.nodes.at(id).clockTiming().arrival_ns, prior_logic.nodes.at(id).clockTiming().arrival_ns);
+          EXPECT_DOUBLE_EQ(context.nodes.at(id).clockTiming().slew_ns, prior_logic.nodes.at(id).clockTiming().slew_ns);
         }
       }
     };
@@ -347,7 +348,7 @@ TEST(FastSTATest, NativeDesignLimitsAlsoBoundImportedLogicPinsAndNets)
   graph.status = icts::WrapperTimingGraphStatus::kComplete;
   for (const auto& node : context.nodes) {
     graph.nodes.push_back(
-        {.pin_name = node.name, .inst_name = node.inst_name, .cell_master = node.cell_master, .max_slew_ns = node.name == "buf2/A" ? 0.05 : 0.3});
+        {.pin_name = node.name(), .inst_name = node.instName(), .cell_master = node.cellMaster(), .max_slew_ns = node.name() == "buf2/A" ? 0.05 : 0.3});
   }
   for (auto& net : context.nets) {
     net.domain = icts::FastStaNetDomain::kLogic;
@@ -358,7 +359,7 @@ TEST(FastSTATest, NativeDesignLimitsAlsoBoundImportedLogicPinsAndNets)
   EXPECT_EQ(icts::fast_sta::ResolvePinSlewLimit(context, context.nodes.at(3U), {}, false, 0U).value, 0.05);
   EXPECT_EQ(icts::fast_sta::ResolveNetCapLimit(context, context.nets.at(0U), {}, false, 0U).net.value, 0.4);
   EXPECT_EQ(icts::fast_sta::ResolveNetCapLimit(context, context.nets.at(1U), {}, false, 0U).net.value, 0.1);
-  EXPECT_DOUBLE_EQ(context.nets.at(1U).max_fanout, 8.0);
+  EXPECT_DOUBLE_EQ(context.nets.at(1U).maxFanout(), 8.0);
 }
 
 }  // namespace

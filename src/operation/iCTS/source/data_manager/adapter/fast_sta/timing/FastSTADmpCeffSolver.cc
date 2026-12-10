@@ -33,6 +33,7 @@
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockTiming.hh"
+#include "FastSTADmpCeff.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 
@@ -54,10 +55,16 @@ auto selectTable(const std::vector<FastStaLibertyTable>& tables, FastStaTransiti
 
 DriverRampSolver::DriverRampSolver(const FastStaLibertyCell& cell, const FastStaLibertyArc& arc, const FastStaPiModel& pi, FastStaTransition transition,
                                    double input_slew_ns)
+    : DriverRampSolver(cell, arc, pi, transition, input_slew_ns, selectTable(arc.delay_tables, transition), selectTable(arc.slew_tables, transition))
+{
+}
+
+DriverRampSolver::DriverRampSolver(const FastStaLibertyCell& cell, const FastStaLibertyArc& arc, const FastStaPiModel& pi, FastStaTransition transition,
+                                   double input_slew_ns, const FastStaLibertyTable* delay, const FastStaLibertyTable* slew)
     : _cell(&cell),
       _arc(&arc),
-      _delay_table(selectTable(arc.delay_tables, transition)),
-      _slew_table(selectTable(arc.slew_tables, transition)),
+      _delay_table(delay),
+      _slew_table(slew),
       _transition(transition),
       _input_slew_ns(std::max(0.0, input_slew_ns)),
       _near_cap_pf(std::max(0.0, pi.near_cap_pf)),
@@ -129,7 +136,6 @@ auto DriverRampSolver::makeResult(FastStaDmpAlgorithm algorithm, double ceff_pf,
       .algorithm = algorithm,
       .transition = _transition,
       .driver_library_name = _arc->library_name.empty() ? _cell->library_name : _arc->library_name,
-      .driver_cell_master = _cell->cell_master,
       .ceff_pf = std::max(0.0, ceff_pf),
       .gate_delay_ns = std::max(0.0, delay_ns),
       .driver_slew_ns = std::max(0.0, slew_ns),
@@ -333,3 +339,15 @@ auto DriverRampSolver::evaluateGateThresholds(double ceff_pf) const -> GateThres
 }
 
 }  // namespace icts::fast_sta_dmp
+
+namespace icts {
+
+auto FastStaDriverTables::bind(const FastStaLibertyArc& arc) -> FastStaDriverTables
+{
+  return {.by_transition = {TransitionTables{fast_sta_dmp::selectTable(arc.delay_tables, FastStaTransition::kRise),
+                                             fast_sta_dmp::selectTable(arc.slew_tables, FastStaTransition::kRise)},
+                            TransitionTables{fast_sta_dmp::selectTable(arc.delay_tables, FastStaTransition::kFall),
+                                             fast_sta_dmp::selectTable(arc.slew_tables, FastStaTransition::kFall)}}};
+}
+
+}  // namespace icts

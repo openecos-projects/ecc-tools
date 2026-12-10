@@ -125,15 +125,17 @@ auto CreateBufferInstance(ClockBuildOutput& output, const std::string& inst_name
   };
 }
 
-auto CreateNet(ClockBuildOutput& output, const std::string& net_name, Pin* driver, const std::vector<Pin*>& sinks) -> Net*
+auto CreateNet(ClockBuildOutput& output, const std::string& net_name, Pin* driver, const std::vector<Pin*>& sinks, bool link_loads) -> Net*
 {
   auto net = std::make_unique<Net>(net_name);
   auto* net_ptr = net.get();
-  ConnectNet(TopologyNetConnectionInput{
-      .net = net_ptr,
-      .driver = driver,
-      .sinks = sinks,
-  });
+  if (link_loads) {
+    ConnectNet({.net = net_ptr, .driver = driver, .sinks = sinks});
+  } else {
+    net_ptr->set_driver(driver);
+    driver->set_net(net_ptr);
+    net_ptr->set_loads(sinks);
+  }
   output.inserted_nets.push_back(std::move(net));
   return net_ptr;
 }

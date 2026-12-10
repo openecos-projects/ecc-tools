@@ -40,7 +40,9 @@ struct AssignmentWork
 };
 
 auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& routing, const MasterTiming& capacity, unsigned max_fanout,
-                      std::size_t minimum_clusters, AssignmentWork& work) -> std::vector<LoadGroup>;
+                      std::size_t minimum_clusters, AssignmentWork& work, std::span<const double> pull_budgets_dbu = {}) -> std::vector<LoadGroup>;
+
+auto PullToward(const Point<int>& origin, const Point<int>& target, double budget_dbu) -> Point<int>;
 
 auto NearestGroups(std::span<const Point<int>> centers) -> std::vector<LoadGroup>;
 auto NearestGroups(std::span<const Point<int>> centers, std::span<const Point<int>> query_points) -> std::vector<LoadGroup>;

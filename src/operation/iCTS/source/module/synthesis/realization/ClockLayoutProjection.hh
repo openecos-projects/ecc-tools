@@ -26,6 +26,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "design/ClockLayout.hh"
@@ -47,6 +49,33 @@ struct ClockLayoutGeometryStatus
   auto ok() const -> bool { return success; }
 };
 
+// Journals projection updates to existing clock records in edit order.
+class ClockLayoutJournal
+{
+ public:
+  ClockLayoutJournal() = default;
+  ~ClockLayoutJournal() { rollback(); }
+  ClockLayoutJournal(const ClockLayoutJournal&) = delete;
+  auto operator=(const ClockLayoutJournal&) -> ClockLayoutJournal& = delete;
+
+  auto reserveNets(std::size_t count) -> void { _nets.reserve(_nets.size() + count); }
+  auto record(ClockLayoutInst& inst) -> void;
+  auto record(std::vector<ClockLayoutNet>& nets, std::size_t original, std::size_t retained, bool removed) -> void;
+  auto rollback() noexcept -> void;
+  auto commit() noexcept -> void;
+
+ private:
+  struct NetEdit
+  {
+    std::vector<ClockLayoutNet>* nets;
+    std::size_t slot;
+    bool removed;
+    ClockLayoutNet before;
+  };
+  std::vector<std::pair<ClockLayoutInst*, ClockLayoutInst>> _insts;
+  std::vector<NetEdit> _nets;
+};
+
 class ClockLayoutProjection
 {
  public:
@@ -54,7 +83,10 @@ class ClockLayoutProjection
 
   // Rebuild projections from the current authoritative Pin coordinates. Failure
   // preserves the old projection; zero-length coincident nets remain valid.
-  static auto refreshNetGeometry(ClockLayout& clock_layout, const Design& design) -> ClockLayoutGeometryStatus;
+  // When given, previous_design is the authority for existing projection segments.
+  static auto refreshNetGeometry(ClockLayout& clock_layout, const Design& design, const Design* previous_design = nullptr,
+                                 std::unordered_set<std::string>* dirty_rc_nets = nullptr, const std::unordered_set<std::string>* edited_nets = nullptr,
+                                 ClockLayoutJournal* journal = nullptr) -> ClockLayoutGeometryStatus;
   // Project preserved input nets as well as the newly built trees. Missing
   // generated nets remain an error. The previous design can also contain synthesized nets.
   static auto appendPreservedInputNets(ClockLayout& layout, const Design& design, const Design& previous, const Wrapper& wrapper) -> ClockLayoutGeometryStatus;
@@ -64,6 +96,18 @@ class ClockLayoutProjection
   static auto makeMergeDomainLayout(const Clock& clock, std::size_t clock_index, SinkDomainKind sink_domain, const ClockBuildResult& synthesis_build)
       -> ClockLayout;
   static auto merge(ClockLayout& target, const ClockLayout& source) -> void;
+
+  // Keep replacement slots across a sequence of layout fragments.
+  class Merger
+  {
+   public:
+    explicit Merger(ClockLayout& target) : _target(target) {}
+    auto merge(const ClockLayout& source) -> void;
+
+   private:
+    ClockLayout& _target;
+    std::unordered_map<std::size_t, std::unordered_map<std::string, std::size_t>> _net_slots;
+  };
 };
 
 }  // namespace icts

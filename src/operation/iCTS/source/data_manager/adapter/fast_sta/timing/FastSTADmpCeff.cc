@@ -161,6 +161,14 @@ auto FastStaDmpCeff::calcDriverTiming(const FastStaLibertyCell& driver_cell, con
   return solver.solve();
 }
 
+auto FastStaDmpCeff::calcDriverTiming(const FastStaLibertyCell& driver_cell, const FastStaLibertyArc& timing_arc, const FastStaPiModel& pi,
+                                      FastStaTransition transition, double input_slew_ns, FastStaDriverTables::TransitionTables tables)
+    -> FastStaDmpDriverResult
+{
+  fast_sta_dmp::DriverRampSolver solver(driver_cell, timing_arc, pi, transition, input_slew_ns, tables.delay, tables.slew);
+  return solver.solve();
+}
+
 auto FastStaDmpCeff::calcLoadDelaySlew(const FastStaDmpDriverResult& driver_timing, double elmore_delay_ns, const FastStaLibertyCell* load_cell)
     -> FastStaDmpLoadResult
 {
@@ -202,8 +210,21 @@ auto FastStaDmpCeff::calcInputPortDelaySlew(double input_slew_ns, double elmore_
   auto wire_delay_ns = 0.0;
   auto load_slew_ns = std::max(0.0, input_slew_ns);
   if (elmore_ns > 0.0 && vth > 0.0 && vth < 1.0 && vl_threshold > 0.0 && vh_threshold > vl_threshold && vh_threshold < 1.0) {
-    wire_delay_ns = -elmore_ns * std::log(1.0 - vth);
-    load_slew_ns += elmore_ns * std::log((1.0 - vl_threshold) / (1.0 - vh_threshold)) / derate;
+    struct PortThresholds
+    {
+      double input = 0.0;
+      double lower = 0.0;
+      double upper = 0.0;
+      double delay_log = 0.0;
+      double slew_log = 0.0;
+    };
+    static thread_local PortThresholds by_edge[2];
+    auto& thresholds = by_edge[transition == FastStaTransition::kRise ? 0U : 1U];
+    if (thresholds.input != vth || thresholds.lower != vl_threshold || thresholds.upper != vh_threshold) {
+      thresholds = {vth, vl_threshold, vh_threshold, std::log(1.0 - vth), std::log((1.0 - vl_threshold) / (1.0 - vh_threshold))};
+    }
+    wire_delay_ns = -elmore_ns * thresholds.delay_log;
+    load_slew_ns += elmore_ns * thresholds.slew_log / derate;
   }
   return FastStaDmpLoadResult{.valid = true, .wire_delay_ns = std::max(0.0, wire_delay_ns), .load_slew_ns = std::max(0.0, load_slew_ns)};
 }

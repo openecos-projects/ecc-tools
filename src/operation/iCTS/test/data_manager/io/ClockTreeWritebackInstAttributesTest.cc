@@ -43,8 +43,11 @@
 #include "IdbPins.h"
 #include "IdbRow.h"
 #include "IdbSite.h"
+#include "IdbSpecialNet.h"
 #include "IdbTerm.h"
 #include "IdbUnits.h"
+#include "IdbVias.h"
+#include "data_manager/adapter/fast_sta/FastSTA.hh"
 #include "data_manager/adapter/fast_sta/builder/FastSTABuilder.hh"
 #include "data_manager/adapter/fast_sta/clock_tree/FastSTAClockTree.hh"
 #include "data_manager/adapter/fast_sta/liberty/FastSTALiberty.hh"
@@ -53,6 +56,7 @@
 #include "data_manager/config/Config.hh"
 #include "data_manager/constraints/TimingConstraints.hh"
 #include "data_manager/design/Clock.hh"
+#include "data_manager/design/ClockLayout.hh"
 #include "data_manager/design/Design.hh"
 #include "data_manager/design/Inst.hh"
 #include "data_manager/design/InstEditAuthority.hh"
@@ -63,6 +67,8 @@
 #include "gtest/gtest.h"
 #include "idm.h"
 #include "module/synthesis/conditioning/ClockConditioner.hh"
+#include "module/synthesis/conditioning/ClockGateResize.hh"
+#include "module/synthesis/realization/ClockLayoutProjection.hh"
 
 namespace idb {
 class IdbNet;
@@ -185,7 +191,7 @@ class ClockTreeWritebackInstAttributesFixtureInterface : public testing::Test
   // The clock model only owns a pre-existing cell when the trace proved the transition through
   // it, so the test supplies the same propagation evidence the SDC trace hands over in a real
   // run instead of hand-building the model.
-  auto readTraceClock(const std::string& root = "clk", const std::string& branch = "mux_out") -> icts::Clock*
+  auto readTraceClock(const std::string& root = "clk", const std::string& branch = "mux_out", bool include_alternate = false) -> icts::Clock*
   {
     icts::ClockTraceClockTarget clock_target;
     clock_target.clock_name = "clk";
@@ -202,7 +208,16 @@ class ClockTreeWritebackInstAttributesFixtureInterface : public testing::Test
 
     _wrapper.set_idb_layout(&_layout);
     _wrapper.set_idb_design(&_idb_design);
-    if (!_wrapper.readTraceClockTargets(_design, {clock_target})) {
+    auto targets = std::vector{clock_target};
+    if (include_alternate) {
+      auto alternate = clock_target;
+      alternate.clock_name = "clk_alternate";
+      alternate.clock_net_name = "clk_alt";
+      alternate.terminal_net_names = {alternate.clock_net_name};
+      alternate.propagation_steps.clear();
+      targets.push_back(std::move(alternate));
+    }
+    if (!_wrapper.readTraceClockTargets(_design, targets)) {
       return nullptr;
     }
     const auto clocks = _design.get_clocks();
@@ -632,6 +647,102 @@ TEST_F(ClockTreeWritebackInstAttributesFixtureInterface, RejectsMovingRoutedEndp
   EXPECT_EQ(idb_z->get_wire_list()->get_wire_list().front(), wire);
 }
 
+TEST_F(ClockTreeWritebackInstAttributesFixtureInterface, EarlierClockNetSplitRestoresSourcePinsOnFailureAndPreservesMembershipOrderOnRetry)
+{
+  buildPlacedClockPathDesign();
+  auto* clock = readTraceClock();
+  ASSERT_NE(clock, nullptr);
+  ASSERT_NE(addCanonicalBuffer(*clock), nullptr);
+  auto* input_net = _idb_design.get_net_list()->find_net("mux_out");
+  auto* modeled_source = _design.findNet("mux_out");
+  auto* first_sink = _idb_design.get_instance_list()->find_instance("ff_a");
+  auto* first_clock_pin = instPin(first_sink, "CLK");
+  auto* second_clock_pin = instPin(_idb_design.get_instance_list()->find_instance("ff_b"), "CLK");
+  auto* kept_pin = first_sink->addPin("KEEP");
+  auto* kept_term = first_sink->get_cell_master()->add_term("KEEP");
+  kept_term->set_direction(idb::IdbConnectDirection::kInput);
+  kept_pin->set_term(kept_term);
+  ASSERT_TRUE(_idb_design.connectPinToNet(kept_pin, input_net));
+  auto* modeled_sink = _design.findPin("ff_a/CLK")->get_inst();
+  auto* modeled_kept = _design.commitPin(std::make_unique<icts::Pin>("KEEP", icts::PinType::kIn, icts::Point<int>{1200, 0}, modeled_sink));
+  ASSERT_NE(modeled_kept, nullptr);
+  modeled_sink->add_pin(modeled_kept);
+  modeled_kept->set_net(modeled_source);
+  modeled_source->add_ignore_load(modeled_kept);
+
+  auto* data_net = _idb_design.createOrFindNet("unchanged_data", idb::IdbConnectType::kSignal);
+  ASSERT_TRUE(_idb_design.connectPinToNet(second_clock_pin, data_net));
+  const auto before_pins = input_net->get_instance_pin_list()->get_pin_list();
+  const auto before_insts = input_net->get_instance_list()->get_instance_list();
+  const auto data_pins = data_net->get_instance_pin_list()->get_pin_list();
+  const auto data_insts = data_net->get_instance_list()->get_instance_list();
+  const auto failed = _wrapper.writeClocksDetailed(_design, {clock});
+  EXPECT_FALSE(failed.success);
+  EXPECT_TRUE(failed.idb_clock_tree_restored);
+  EXPECT_EQ(failed.failed_net, "mux_out");
+  EXPECT_EQ(failed.reason, "clock_tree_pin_current_net_out_of_scope");
+  EXPECT_EQ(input_net->get_instance_pin_list()->get_pin_list(), before_pins);
+  EXPECT_EQ(input_net->get_instance_list()->get_instance_list(), before_insts);
+  EXPECT_EQ(first_clock_pin->get_net(), input_net);
+  EXPECT_EQ(kept_pin->get_net(), input_net);
+  EXPECT_EQ(second_clock_pin->get_net(), data_net);
+  EXPECT_EQ(data_net->get_instance_pin_list()->get_pin_list(), data_pins);
+  EXPECT_EQ(data_net->get_instance_list()->get_instance_list(), data_insts);
+  EXPECT_EQ(_idb_design.get_net_list()->find_net("cts_oriented_net"), nullptr);
+
+  ASSERT_TRUE(_idb_design.connectPinToNet(second_clock_pin, input_net));
+  const auto write = _wrapper.writeClocksDetailed(_design, {clock});
+  ASSERT_TRUE(write.success) << write.reason;
+  auto* buffer = _idb_design.get_instance_list()->find_instance("cts_oriented");
+  auto* split = _idb_design.get_net_list()->find_net("cts_oriented_net");
+  ASSERT_NE(buffer, nullptr);
+  ASSERT_NE(split, nullptr);
+  const auto split_pins = std::vector{instPin(buffer, "Y"), first_clock_pin};
+  const auto retained_pins = std::vector{instPin(_mux, "Z"), second_clock_pin, instPin(buffer, "A"), kept_pin};
+  const auto retained_insts = std::vector{_mux, second_clock_pin->get_instance(), buffer, first_sink};
+  EXPECT_EQ(split->get_instance_pin_list()->get_pin_list(), split_pins);
+  EXPECT_EQ(input_net->get_instance_pin_list()->get_pin_list(), retained_pins);
+  EXPECT_EQ(input_net->get_instance_list()->get_instance_list(), retained_insts);
+  EXPECT_EQ(kept_pin->get_net(), input_net);
+  EXPECT_EQ(instPin(_mux, "S")->get_net()->get_net_name(), "select");
+  EXPECT_TRUE(data_net->get_instance_pin_list()->get_pin_list().empty());
+
+  const auto repeated = _wrapper.writeClocksDetailed(_design, {clock});
+  ASSERT_TRUE(repeated.success) << repeated.reason;
+  EXPECT_EQ(repeated.inserted_inst_count, 0U);
+  EXPECT_EQ(repeated.inserted_net_count, 0U);
+  EXPECT_EQ(split->get_instance_pin_list()->get_pin_list(), split_pins);
+  EXPECT_EQ(input_net->get_instance_pin_list()->get_pin_list(), retained_pins);
+  EXPECT_EQ(input_net->get_instance_list()->get_instance_list(), retained_insts);
+}
+
+TEST_F(ClockTreeWritebackInstAttributesFixtureInterface, MultipleClocksKeepMuxBranchAlternateInputAndControlOrder)
+{
+  buildPlacedClockPathDesign();
+  ASSERT_NE(readTraceClock("clk", "mux_out", true), nullptr);
+  const auto clocks = _design.get_clocks();
+  ASSERT_EQ(clocks.size(), 2U);
+  auto* branch = _idb_design.get_net_list()->find_net("mux_out");
+  auto* alternate = _idb_design.get_net_list()->find_net("clk_alt");
+  auto* select = _idb_design.get_net_list()->find_net("select");
+  const auto branch_pins = branch->get_instance_pin_list()->get_pin_list();
+  const auto branch_insts = branch->get_instance_list()->get_instance_list();
+  const auto alternate_pins = alternate->get_instance_pin_list()->get_pin_list();
+  const auto alternate_insts = alternate->get_instance_list()->get_instance_list();
+  const auto control_pins = select->get_instance_pin_list()->get_pin_list();
+  const auto control_insts = select->get_instance_list()->get_instance_list();
+  const auto write = _wrapper.writeClocksDetailed(_design, clocks);
+  ASSERT_TRUE(write.success) << write.reason;
+  EXPECT_EQ(branch->get_instance_pin_list()->get_pin_list(), branch_pins);
+  EXPECT_EQ(branch->get_instance_list()->get_instance_list(), branch_insts);
+  EXPECT_EQ(alternate->get_instance_pin_list()->get_pin_list(), alternate_pins);
+  EXPECT_EQ(alternate->get_instance_list()->get_instance_list(), alternate_insts);
+  EXPECT_EQ(select->get_instance_pin_list()->get_pin_list(), control_pins);
+  EXPECT_EQ(select->get_instance_list()->get_instance_list(), control_insts);
+  EXPECT_EQ(instPin(_mux, "A2")->get_net(), alternate);
+  EXPECT_EQ(instPin(_mux, "S")->get_net(), select);
+}
+
 TEST_F(ClockTreeWritebackInstAttributesFixtureInterface, RejectsAuthorizedMuxMasterAndPoseEditOnRoutedSelectNet)
 {
   buildPlacedClockPathDesign();
@@ -790,6 +901,504 @@ class ClockSourceNormalizationFixtureInterface : public ClockTreeWritebackInstAt
   std::vector<std::string> _old_lib_paths;
   std::string _old_signal_layer;
 };
+
+class ClockGateResizeFixture : public ClockSourceNormalizationFixtureInterface
+{
+ protected:
+  auto buildGate(bool integrated, bool missing_control = false, bool regression_only = false, bool expand_gate = false,
+                 const std::vector<icts::Point<int>>& deeper_stages = {}) -> void
+  {
+    using Direction = idb::IdbConnectDirection;
+    const auto path = (std::filesystem::path(__FILE__).parent_path() / "ClockGateResize.lib").string();
+    dmInst->get_config().set_lib_paths({path});
+    ASSERT_TRUE(dmInst->readLib({path}));
+
+    auto* horizontal = dynamic_cast<idb::IdbLayerRouting*>(_layout.get_layers()->find_layer("M1"));
+    auto* vertical = dynamic_cast<idb::IdbLayerRouting*>(_layout.get_layers()->find_layer("M2"));
+    for (auto* layer : {horizontal, vertical}) {
+      ASSERT_NE(layer, nullptr);
+      layer->set_width(4);
+      layer->set_pitch({idb::IdbLayerOrientType::kBothXY, 10, 10});
+      layer->set_offset({idb::IdbLayerOrientType::kBothXY, 0, 0});
+      auto spacing = std::make_unique<idb::IdbLayerSpacing>();
+      spacing->set_spacing_type(idb::IdbLayerSpacingType::kSpacingDefault);
+      spacing->set_min_spacing(4);
+      layer->get_spacing_list()->add_spacing(spacing.release());
+    }
+    auto* via = _layout.get_via_list()->add_via("test_via")->get_instance();
+    via->set_resistance(1.0);
+    via->get_bottom_layer_shape()->set_layer(horizontal);
+    via->get_top_layer_shape()->set_layer(vertical);
+    via->get_bottom_layer_shape()->add_rect(-2, -2, 2, 2);
+    via->get_top_layer_shape()->add_rect(-2, -2, 2, 2);
+
+    const auto master = [&](const std::string& name, const std::vector<PortSpec>& signal, bool pg) -> idb::IdbCellMaster* {
+      auto ports = signal;
+      if (pg) {
+        ports.emplace_back("VP", Direction::kInOut);
+        ports.emplace_back("VG", Direction::kInOut);
+      }
+      auto* cell = addMaster(name, ports);
+      if (pg) {
+        cell->findTerm("VP")->set_type(idb::IdbConnectType::kPower);
+        cell->findTerm("VG")->set_type(idb::IdbConnectType::kGround);
+      }
+      setGeometry(*cell, 100, 10);
+      return cell;
+    };
+    const auto place = [&](const std::string& name, idb::IdbCellMaster* cell, int x, int y) -> idb::IdbInstance* {
+      auto* inst = addInstance(name, cell, x, y);
+      EXPECT_TRUE(_idb_design.placeInstance(name, x, y, idb::IdbOrient::kN_R0, idb::IdbPlacementStatus::kPlaced));
+      return inst;
+    };
+    const std::vector<PortSpec> inv_ports{{"A", Direction::kInput}, {"Y", Direction::kOutput}};
+    const std::vector<PortSpec> ff_ports{{"C", Direction::kInput}, {"D", Direction::kInput}, {"Q", Direction::kOutput}};
+    std::vector<PortSpec> gate_ports{{"C", Direction::kInput}, {"E", Direction::kInput}, {"Y", Direction::kOutput}};
+    if (integrated) {
+      gate_ports.emplace_back("T", Direction::kInput);
+    }
+    auto* inverter = master("INV_ORIGINAL", inv_ports, true);
+    master(regression_only && !integrated ? "INV_FAST_REPLACEMENT" : "INV_REPLACEMENT", inv_ports, true);
+    master("REPEATER", inv_ports, false);
+    auto* ff = master("CONTROL_FF", ff_ports, false);
+    auto* receiver = master("CLOCK_RECEIVER", {{"C", Direction::kInput}}, false);
+    _old_master = integrated ? "ICG_ORIGINAL" : "COMB_ORIGINAL";
+    _new_master = integrated ? "ICG_REPLACEMENT" : "COMB_REPLACEMENT";
+    auto* original = master(_old_master, gate_ports, true);
+    if (!regression_only) {
+      auto* replacement = master(_new_master, gate_ports, true);
+      if (expand_gate) {
+        replacement->set_width(500);
+      }
+    }
+    if (integrated) {
+      master("ICG_REGRESSION", gate_ports, true);
+      master("ICG_BAD_STATE", gate_ports, true);
+    } else {
+      for (const auto* wrong : {"COMB_BAD_VT", "COMB_BAD_FOOTPRINT", "COMB_BAD_FUNCTION", "COMB_DONT_USE"}) {
+        master(wrong, gate_ports, true);
+      }
+      auto wrong_pins = gate_ports;
+      wrong_pins.front().first = "different_clock_pin";
+      master("COMB_PIN_MISMATCH", wrong_pins, true);
+    }
+    _gate = place("gate", original, 500, 500);
+    _upstream = integrated ? nullptr : place("upstream", inverter, 300, 500);
+    auto* control = place("storage", ff, 300, 300);
+    auto* test = integrated ? place("scan_storage", ff, 500, 300) : nullptr;
+    auto* sink = place("receiver", receiver, 1500, 500);
+    auto* clock_port = addClockPort("clk_in", 20, 510);
+    auto* source_metal = new idb::IdbLayerShape();
+    source_metal->set_layer(horizontal);
+    source_metal->add_rect(10, 500, 30, 520);
+    clock_port->get_port_box_list().push_back(source_metal);
+    ASSERT_TRUE(_wrapper.queryClockPinAccess({}, {}, "clk_in", {20, 510}, std::nullopt).has_value());
+    auto* control_clk = missing_control ? addClockPort("unconstrained_input", 0, 310) : clock_port;
+    if (!missing_control) {
+      connect("root", {clock_port, instPin(control, "C")});
+    } else {
+      connect("unconstrained", {control_clk, instPin(control, "C")})->set_connect_type(idb::IdbConnectType::kSignal);
+    }
+    if (integrated) {
+      connect("root", {clock_port, instPin(_gate, "C"), instPin(test, "C")});
+      connect("scan", {instPin(test, "Q"), instPin(_gate, "T")})->set_connect_type(idb::IdbConnectType::kSignal);
+      connect("scan_input", {addClockPort("scan_in", 500, 200), instPin(test, "D")})->set_connect_type(idb::IdbConnectType::kSignal);
+    } else {
+      connect("root", {clock_port, instPin(_upstream, "A")});
+      connect("pre_gate", {instPin(_upstream, "Y"), instPin(_gate, "C")});
+    }
+    connect("enable", {instPin(control, "Q"), instPin(_gate, "E")})->set_connect_type(idb::IdbConnectType::kSignal);
+    connect("control_input", {addClockPort("enable_in", 300, 200), instPin(control, "D")})->set_connect_type(idb::IdbConnectType::kSignal);
+    connect("gated", {instPin(_gate, "Y"), instPin(sink, "C")});
+    for (auto* inst : {_gate, _upstream}) {
+      if (inst == nullptr) {
+        continue;
+      }
+      auto* supply = _idb_design.createOrFindSpecialNet("supply", idb::IdbConnectType::kPower);
+      auto* ground = _idb_design.createOrFindSpecialNet("ground", idb::IdbConnectType::kGround);
+      ASSERT_TRUE(_idb_design.connectPinToSpecialNet(instPin(inst, "VP"), supply));
+      ASSERT_TRUE(_idb_design.connectPinToSpecialNet(instPin(inst, "VG"), ground));
+    }
+
+    icts::ClockTraceClockTarget trace;
+    trace.clock_name = "test_clock";
+    trace.clock_net_name = "root";
+    trace.terminal_net_names = {"root", "gated"};
+    if (!integrated) {
+      trace.propagation_steps.push_back({.clock_name = "test_clock",
+                                         .inst_name = "upstream",
+                                         .input_pin_name = "A",
+                                         .output_pin_name = "Y",
+                                         .input_net_name = "root",
+                                         .output_net_name = "pre_gate",
+                                         .kind = icts::ClockTracePropagationKind::kInverter,
+                                         .ownership_reason = "fixture"});
+    }
+    trace.propagation_steps.push_back({.clock_name = "test_clock",
+                                       .inst_name = "gate",
+                                       .input_pin_name = "C",
+                                       .output_pin_name = "Y",
+                                       .input_net_name = integrated ? "root" : "pre_gate",
+                                       .output_net_name = "gated",
+                                       .kind = integrated ? icts::ClockTracePropagationKind::kClockGate : icts::ClockTracePropagationKind::kClockMux,
+                                       .ownership_reason = "fixture"});
+    ASSERT_TRUE(_wrapper.readTraceClockTargets(_design, {trace}));
+    ASSERT_NE(_design.findInst("gate"), nullptr);
+    _constraints.edit_constraints_resolved = true;
+    _constraints.clocks.push_back({.clock_name = "test_clock",
+                                   .targets = {{.kind = icts::SdcObjectKind::kPort, .name = "clk_in"}},
+                                   .generated_sources = {},
+                                   .period_ns = 4,
+                                   .period_resolved = true,
+                                   .waveform_ns = {0, 2},
+                                   .generated_edges = {},
+                                   .generated_edge_shifts_ns = {},
+                                   .waveform_resolved = true});
+    _design.applyEditConstraints(_constraints);
+    auto* clock = _design.findClock("test_clock", "root");
+    ASSERT_NE(clock, nullptr);
+    clock->set_clock_period_ns(4);
+    _sta.bindEnvironment({.wrapper = &_wrapper,
+                          .dbu_per_um = 1000,
+                          .routing_layer = 1,
+                          .root_input_slew_ns = .08,
+                          .max_cap_pf = 1,
+                          .max_fanout_count = 16U,
+                          .max_buf_tran_ns = 2,
+                          .max_sink_tran_ns = 2,
+                          .sdc_max_transition_ns = 2,
+                          .max_fanout = 16,
+                          .worker_count = 1U});
+    _graph = _wrapper.collectTimingGraph();
+    ASSERT_TRUE(_graph.complete()) << _graph.diagnostic;
+    const auto initial = _sta.buildContext({.clock = clock,
+                                            .timing_graph = &_graph,
+                                            .constraints = &_constraints,
+                                            .require_power = true,
+                                            .committed_design = &_design,
+                                            .propagate_all_clocks = true});
+    ASSERT_TRUE(initial.ok()) << initial.failure_reason;
+    _source = *initial.context_id;
+
+    _built = _design.clone();
+    auto* built_clock = _built->findClock("test_clock", "root");
+    auto* upstream_net = _built->findNet("gated");
+    auto* leaf = _built->findPin("receiver/C");
+    ASSERT_NE(leaf, nullptr);
+    _clock_layout.set_design_dbu_per_um(1000);
+    _clock_layout.ensureClock("test_clock", "root", 0U);
+    std::vector<icts::Point<int>> origins{{900, 500}};
+    origins.insert(origins.end(), deeper_stages.begin(), deeper_stages.end());
+    const auto geometry = _wrapper.queryClockBufferGeometry("REPEATER", "A", "Y");
+    ASSERT_TRUE(geometry.has_value());
+    for (std::size_t index = 0U; index < origins.size(); ++index) {
+      const auto suffix = index == 0U ? std::string{} : "_" + std::to_string(index);
+      auto* stage = _built->makeInst("cts_stage" + suffix);
+      stage->set_type(icts::InstType::kBuffer);
+      stage->set_cell_master("REPEATER");
+      stage->set_location(origins[index]);
+      stage->set_placement_status(icts::PlacementStatus::kPlaced);
+      stage->set_master_pin_geometry(icts::CellOrientation::kN);
+      auto* input = _built->commitPin(std::make_unique<icts::Pin>("A", icts::PinType::kIn, origins[index] + geometry->input_offset_dbu, stage));
+      auto* output = _built->commitPin(std::make_unique<icts::Pin>("Y", icts::PinType::kOut, origins[index] + geometry->output_offset_dbu, stage));
+      stage->add_pin(input);
+      stage->add_pin(output);
+      upstream_net->set_loads({input});
+      input->set_net(upstream_net);
+      const auto net_name = "cts_leaf" + suffix;
+      upstream_net = _built->makeNet(net_name);
+      upstream_net->set_driver(output);
+      output->set_net(upstream_net);
+      built_clock->add_net(upstream_net);
+      ASSERT_TRUE(built_clock->addPropagationArc({.inst = stage, .input_pin = input, .output_pin = output}).ok());
+      _clock_layout.addNet({.clock_name = "test_clock", .net_name = net_name, .routed_segments = {}, .flyline_segments = {}});
+    }
+    upstream_net->add_load(leaf);
+    leaf->set_net(upstream_net);
+    ASSERT_TRUE(_built->rebuildClockDAG());
+    ASSERT_TRUE(icts::ClockLayoutProjection::appendPreservedInputNets(_clock_layout, *_built, _design, _wrapper).ok());
+    ASSERT_TRUE(icts::ClockLayoutProjection::refreshNetGeometry(_clock_layout, *_built).ok());
+  }
+
+  auto resize() -> std::size_t
+  {
+    return icts::ClockGateResize::run(_wrapper, _sta, _source, _constraints, 1.0, "test_clock", "root", _built, _clock_layout, _routes);
+  }
+
+  auto writeAndCheck(bool integrated) -> void
+  {
+    const auto write = _wrapper.writeClocksDetailed(*_built, _built->get_clocks());
+    ASSERT_TRUE(write.success) << write.reason;
+    EXPECT_EQ(_gate->get_cell_master()->get_name(), _new_master);
+    EXPECT_EQ(instPin(_gate, "E")->get_net()->get_net_name(), "enable");
+    EXPECT_EQ(instPin(_gate, "VP")->get_special_net()->get_net_name(), "supply");
+    EXPECT_EQ(instPin(_gate, "VG")->get_special_net()->get_net_name(), "ground");
+    EXPECT_EQ(instPin(_gate, "Y")->get_net()->get_net_name(), "gated");
+    if (integrated) {
+      EXPECT_EQ(instPin(_gate, "T")->get_net()->get_net_name(), "scan");
+    } else {
+      EXPECT_EQ(_upstream->get_cell_master()->get_name(), "INV_REPLACEMENT");
+      EXPECT_EQ(instPin(_upstream, "Y")->get_net()->get_net_name(), "pre_gate");
+    }
+  }
+
+  auto compareCold(bool integrated) -> void
+  {
+    const auto* clock = _built->findClock("test_clock", "root");
+    const auto pending = _sta.beginContextTransaction(_source);
+    ASSERT_TRUE(pending.ok()) << pending.failure_reason;
+    const icts::ScopedFastStaContext transaction(&_sta, *pending.context_id);
+    const icts::FastStaBuildInput input{.clock = clock,
+                                        .timing_graph = &_graph,
+                                        .constraints = &_constraints,
+                                        .require_power = true,
+                                        .committed_design = _built.get(),
+                                        .committed_layout = &_clock_layout,
+                                        .propagate_all_clocks = true};
+    const auto incremental = _sta.synchronizeClockContext(*pending.context_id, input);
+    ASSERT_TRUE(incremental.ok()) << incremental.failure_reason;
+    const auto cold = _sta.buildContext(input);
+    ASSERT_TRUE(cold.ok()) << cold.failure_reason;
+    icts::FastStaGateResizeTarget target{.clock_pin = "gate/C", .output_pin = "gate/Y", .control_pins = {"gate/E"}, .changed_instances = {"gate"}};
+    for (const auto& receipt : _built->preexisting_clock_edits().gate_resizes) {
+      for (const auto& move : receipt.buffer_moves) {
+        target.changed_instances.push_back(move.inst_name);
+      }
+    }
+    if (integrated) {
+      target.control_pins.push_back("gate/T");
+    } else {
+      target.changed_instances.push_back("upstream");
+      target.combinational_active_clock_level = false;
+      target.combinational_active_control_level = false;
+    }
+    const auto updated = _sta.measureClockGateResize(*incremental.context_id, target);
+    const auto rebuilt = _sta.measureClockGateResize(*cold.context_id, target);
+    ASSERT_TRUE(updated.has_value());
+    ASSERT_TRUE(rebuilt.has_value());
+    EXPECT_EQ(*updated, *rebuilt);
+    EXPECT_TRUE(std::ranges::any_of(updated->slack_ns, [](const auto& item) -> bool { return item.first.find("gating_setup") != std::string::npos; }));
+    EXPECT_TRUE(std::ranges::any_of(updated->slack_ns, [](const auto& item) -> bool { return item.first.find("gating_hold") != std::string::npos; }));
+  }
+
+  idb::IdbInstance* _gate = nullptr;
+  idb::IdbInstance* _upstream = nullptr;
+  std::string _old_master;
+  std::string _new_master;
+  icts::SdcClockData _constraints;
+  icts::WrapperTimingGraph _graph;
+  icts::FastSTA _sta;
+  icts::FastStaContextId _source = icts::kInvalidFastStaContextId;
+  icts::ClockLayout _clock_layout;
+  icts::ScopedFastStaContext _routes;
+  std::unique_ptr<icts::Design> _built;
+};
+
+TEST_F(ClockGateResizeFixture, FixedGateRejectsResizeAndUnauthorizedWriteback)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(true));
+  _gate->set_status(idb::IdbPlacementStatus::kFixed);
+  _built->findInst("gate")->set_placement_status(icts::PlacementStatus::kFixed);
+  EXPECT_EQ(resize(), 0U);
+  EXPECT_TRUE(_built->preexisting_clock_edits().gate_resizes.empty());
+  EXPECT_EQ(_built->findInst("gate")->get_cell_master(), _old_master);
+  _built->findInst("gate")->set_cell_master(_new_master);
+  EXPECT_FALSE(_wrapper.writeClocksDetailed(*_built, _built->get_clocks()).success);
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _old_master);
+  EXPECT_EQ(_gate->get_status(), idb::IdbPlacementStatus::kFixed);
+}
+
+TEST_F(ClockGateResizeFixture, CoverAndDontTouchGateRejectResize)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  _gate->set_status(idb::IdbPlacementStatus::kCover);
+  _built->findInst("gate")->set_placement_status(icts::PlacementStatus::kCover);
+  EXPECT_EQ(resize(), 0U);
+  _gate->set_status(idb::IdbPlacementStatus::kPlaced);
+  _built->findInst("gate")->set_placement_status(icts::PlacementStatus::kPlaced);
+  _built->findInst("gate")->set_dont_touch(true);
+  EXPECT_EQ(resize(), 0U);
+  EXPECT_TRUE(_built->preexisting_clock_edits().gate_resizes.empty());
+  EXPECT_EQ(_built->findInst("gate")->get_cell_master(), _old_master);
+}
+
+TEST_F(ClockGateResizeFixture, CompatibilityRejectsWrongFootprintVtPinsFunctionAndDontUse)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  EXPECT_EQ(_wrapper.queryClockResizeMasters(_old_master, "C", "Y"), std::vector<std::string>{_new_master});
+}
+
+TEST_F(ClockGateResizeFixture, JointCombinationalGateResizeMeasuresComposedChecksAndWritesBack)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  ASSERT_EQ(resize(), 1U);
+  const auto& edits = _built->preexisting_clock_edits();
+  ASSERT_EQ(edits.gate_resizes.size(), 1U);
+  EXPECT_EQ(edits.gate_resizes.front().resized_instances, (std::vector<std::string>{"gate", "upstream"}));
+  ASSERT_NO_FATAL_FAILURE(compareCold(false));
+  ASSERT_NO_FATAL_FAILURE(writeAndCheck(false));
+}
+
+TEST_F(ClockGateResizeFixture, GateOnlyResizeCanChangeInputLoadWithFixedUpstreamInverter)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  _upstream->set_status(idb::IdbPlacementStatus::kFixed);
+  _built->findInst("upstream")->set_placement_status(icts::PlacementStatus::kFixed);
+  const auto original_master = _built->findInst("upstream")->get_cell_master();
+  const auto origin = _built->findInst("upstream")->get_location();
+
+  ASSERT_EQ(resize(), 1U);
+  const auto& receipts = _built->preexisting_clock_edits().gate_resizes;
+  ASSERT_EQ(receipts.size(), 1U);
+  EXPECT_EQ(receipts.front().resized_instances, std::vector<std::string>{"gate"});
+  const auto write = _wrapper.writeClocksDetailed(*_built, _built->get_clocks());
+  ASSERT_TRUE(write.success) << write.reason;
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _new_master);
+  EXPECT_EQ(_upstream->get_cell_master()->get_name(), original_master);
+  EXPECT_EQ(_upstream->get_status(), idb::IdbPlacementStatus::kFixed);
+  EXPECT_EQ(_upstream->get_coordinate()->get_x(), origin.get_x());
+  EXPECT_EQ(_upstream->get_coordinate()->get_y(), origin.get_y());
+}
+
+TEST_F(ClockGateResizeFixture, UpstreamOnlyResizeWritesBackWithGateUnchanged)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, true));
+  ASSERT_TRUE(_wrapper.queryClockResizeMasters(_old_master, "C", "Y").empty());
+  ASSERT_EQ(resize(), 1U);
+  const auto& receipts = _built->preexisting_clock_edits().gate_resizes;
+  ASSERT_EQ(receipts.size(), 1U);
+  EXPECT_EQ(receipts.front().gate, "gate");
+  EXPECT_EQ(receipts.front().resized_instances, std::vector<std::string>{"upstream"});
+
+  const auto write = _wrapper.writeClocksDetailed(*_built, _built->get_clocks());
+  ASSERT_TRUE(write.success) << write.reason;
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _old_master);
+  EXPECT_EQ(_upstream->get_cell_master()->get_name(), "INV_FAST_REPLACEMENT");
+  EXPECT_EQ(instPin(_upstream, "Y")->get_net()->get_net_name(), "pre_gate");
+}
+
+TEST_F(ClockGateResizeFixture, WritebackRejectsResizeOutsideTheGateChain)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false));
+  ASSERT_EQ(resize(), 1U);
+  ASSERT_TRUE(_built->preexisting_clock_edits().inst_edits.contains("upstream"));
+  auto* gate_input = _built->findPin("gate/C");
+  auto* old_net = gate_input->get_net();
+  auto* root = _built->findNet("root");
+  old_net->set_loads({});
+  root->add_load(gate_input);
+  gate_input->set_net(root);
+  ASSERT_TRUE(_built->rebuildClockDAG());
+
+  const auto write = _wrapper.writeClocksDetailed(*_built, _built->get_clocks());
+  EXPECT_FALSE(write.success);
+  EXPECT_EQ(write.reason, "clock_source_edit_manifest_conflict");
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _old_master);
+  EXPECT_EQ(_upstream->get_cell_master()->get_name(), "INV_ORIGINAL");
+}
+
+TEST_F(ClockGateResizeFixture, IntegratedGateUsesNativeChecksAndPreservesTestPin)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(true));
+  const auto compatible = _wrapper.queryClockResizeMasters(_old_master, "C", "Y");
+  EXPECT_EQ(std::ranges::find(compatible, "ICG_BAD_STATE"), compatible.end());
+  ASSERT_EQ(resize(), 1U);
+  ASSERT_NO_FATAL_FAILURE(compareCold(true));
+  ASSERT_NO_FATAL_FAILURE(writeAndCheck(true));
+}
+
+TEST_F(ClockGateResizeFixture, ExpandingGateLegalizesTheGeneratedFirstClockStage)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, true));
+  ASSERT_EQ(resize(), 1U);
+  ASSERT_EQ(_built->preexisting_clock_edits().gate_resizes.size(), 1U);
+  const auto& moves = _built->preexisting_clock_edits().gate_resizes.front().buffer_moves;
+  ASSERT_EQ(moves.size(), 1U);
+  EXPECT_EQ(moves.front().inst_name, "cts_stage");
+  EXPECT_NE(moves.front().original_origin, moves.front().new_origin);
+  ASSERT_NO_FATAL_FAILURE(compareCold(false));
+  ASSERT_NO_FATAL_FAILURE(writeAndCheck(false));
+}
+
+TEST_F(ClockGateResizeFixture, SameFootprintResizeRelocatesTwoDeeperClockStages)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, false, {{500, 500}, {300, 500}}));
+  ASSERT_EQ(_wrapper.queryClockResizeMasters(_old_master, "C", "Y"), std::vector<std::string>{_new_master});
+  const auto stage_origin = _built->findInst("cts_stage")->get_location();
+  ASSERT_EQ(resize(), 1U);
+  const auto& edits = _built->preexisting_clock_edits();
+  ASSERT_EQ(edits.gate_resizes.size(), 1U);
+  EXPECT_EQ(edits.gate_resizes.front().resized_instances, (std::vector<std::string>{"gate", "upstream"}));
+  const auto& moves = edits.gate_resizes.front().buffer_moves;
+  ASSERT_EQ(moves.size(), 2U);
+  EXPECT_EQ(moves.front().inst_name, "cts_stage_1");
+  EXPECT_EQ(moves.back().inst_name, "cts_stage_2");
+  for (const auto& move : moves) {
+    EXPECT_NE(move.original_origin, move.new_origin);
+    EXPECT_EQ(_built->findInst(move.inst_name)->get_location(), move.new_origin);
+  }
+  EXPECT_EQ(_built->findInst("cts_stage")->get_location(), stage_origin);
+  ASSERT_NO_FATAL_FAILURE(compareCold(false));
+  ASSERT_NO_FATAL_FAILURE(writeAndCheck(false));
+  for (const auto& move : moves) {
+    auto* written = _idb_design.get_instance_list()->find_instance(move.inst_name);
+    ASSERT_NE(written, nullptr);
+    EXPECT_EQ(written->get_coordinate()->get_x(), move.new_origin.get_x());
+    EXPECT_EQ(written->get_coordinate()->get_y(), move.new_origin.get_y());
+  }
+}
+
+TEST_F(ClockGateResizeFixture, WritebackRejectsMoveOfFixedSynthesizedBuffer)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, false, {{500, 500}}));
+  ASSERT_EQ(resize(), 1U);
+  const auto& moves = _built->preexisting_clock_edits().gate_resizes.front().buffer_moves;
+  ASSERT_EQ(moves.size(), 1U);
+  _built->findInst(moves.front().inst_name)->set_placement_status(icts::PlacementStatus::kFixed);
+
+  const auto write = _wrapper.writeClocksDetailed(*_built, _built->get_clocks());
+  EXPECT_FALSE(write.success);
+  EXPECT_EQ(write.reason, "clock_source_edit_manifest_conflict");
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _old_master);
+  EXPECT_EQ(_idb_design.get_instance_list()->find_instance(moves.front().inst_name), nullptr);
+}
+
+TEST_F(ClockGateResizeFixture, FixedDeeperClockStageBlocksAnOverlappingResize)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, false, false, false, {{500, 500}}));
+  auto* stage = _built->findInst("cts_stage_1");
+  const auto origin = stage->get_location();
+  stage->set_placement_status(icts::PlacementStatus::kFixed);
+
+  EXPECT_EQ(resize(), 0U);
+  EXPECT_EQ(_built->findInst("cts_stage_1")->get_location(), origin);
+  EXPECT_EQ(_built->findInst("gate")->get_cell_master(), _old_master);
+}
+
+TEST_F(ClockGateResizeFixture, MissingComposedControlTimingDiscardsAllEdits)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(false, true));
+  const auto* baseline = _built.get();
+  const auto* pin = baseline->findPin("gate/C");
+  const auto source = _sta.collectClockGraph(_source);
+  EXPECT_EQ(resize(), 0U);
+  EXPECT_EQ(_built.get(), baseline);
+  EXPECT_EQ(_built->findPin("gate/C"), pin);
+  EXPECT_TRUE(_built->preexisting_clock_edits().inst_edits.empty());
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _old_master);
+  EXPECT_EQ(_sta.collectClockGraph(_source)->nodes.size(), source->nodes.size());
+}
+
+TEST_F(ClockGateResizeFixture, NativeGatingRegressionDiscardsAllEdits)
+{
+  ASSERT_NO_FATAL_FAILURE(buildGate(true, false, true));
+  const auto* baseline = _built.get();
+  EXPECT_EQ(resize(), 0U);
+  EXPECT_EQ(_built.get(), baseline);
+  EXPECT_TRUE(_built->preexisting_clock_edits().inst_edits.empty());
+  EXPECT_EQ(_gate->get_cell_master()->get_name(), _old_master);
+  EXPECT_EQ(instPin(_gate, "T")->get_net()->get_net_name(), "scan");
+}
 
 TEST_F(ClockSourceNormalizationFixtureInterface, BidirectionalPadDriverIncludesBothConditionalTimingVariants)
 {
@@ -1108,28 +1717,26 @@ TEST_F(ClockSourceNormalizationFixtureInterface, SpliceRefreshesEveryMuxPinAndLo
   const icts::Point<int> old_origin{500, 1800};
   const icts::Point<int> new_origin{900, 700};
   const auto add_node = [](icts::FastStaContext& context, icts::FastStaNode node) -> void {
-    context.node_id_by_name.emplace(node.name, context.nodes.size());
-    context.node_id_by_location.emplace(std::pair{node.location.x_dbu, node.location.y_dbu}, context.nodes.size());
+    context.node_id_by_name.emplace(node.name(), context.nodes.size());
     context.nodes.push_back(std::move(node));
   };
   for (const auto* port : {"A1", "A2", "S", "Z"}) {
     const bool in = std::string_view(port) != "Z";
     const auto original = old_origin + old_geometry->signal_pin_offsets.at(port);
-    add_node(resident, {.name = std::string("i_mux/") + port,
-                        .inst_name = "i_mux",
-                        .cell_master = "MUX2_X1",
-                        .location = {.x_dbu = original.get_x(), .y_dbu = original.get_y()},
-                        .physical_orientation = icts::CellOrientation::kN,
-                        .output_net_ids = {},
-                        .clock_worst_slew_timing = {},
-                        .port_name = port,
-                        .input = in,
-                        .output = !in});
+    add_node(resident, icts::MakeFastStaNode({.name = std::string("i_mux/") + port,
+                                              .inst_name = "i_mux",
+                                              .cell_master = "MUX2_X1",
+                                              .location = {.x_dbu = original.get_x(), .y_dbu = original.get_y()},
+                                              .physical_orientation = icts::CellOrientation::kN,
+                                              .output_net_ids = {},
+                                              .port_name = port,
+                                              .input = in,
+                                              .output = !in}));
     if (std::string_view(port) == "A1" || !in) {
       auto node = resident.nodes.back();
       const auto location = new_origin + new_geometry->signal_pin_offsets.at(port);
       node.location = {.x_dbu = location.get_x(), .y_dbu = location.get_y()};
-      node.cell_master = "MUX2_X2";
+      node.setCellMaster("MUX2_X2");
       add_node(overlay, std::move(node));
     }
   }
@@ -1137,32 +1744,28 @@ TEST_F(ClockSourceNormalizationFixtureInterface, SpliceRefreshesEveryMuxPinAndLo
     const auto id = resident.nets.size();
     const auto load_id = id + 1;
     const auto driver_id = resident.nodes.size();
-    add_node(resident, {.name = name, .location = {.x_dbu = 1200, .y_dbu = 650}, .output_net_ids = {id}, .clock_worst_slew_timing = {}, .output = true});
+    add_node(resident, icts::MakeFastStaNode({.name = name, .location = {.x_dbu = 1200, .y_dbu = 650}, .output_net_ids = {id}, .output = true}));
     resident.nodes.at(load_id).incoming_net_id = id;
     resident.nodes.at(load_id).domain = icts::FastStaNodeDomain::kLogic;
     resident.net_id_by_name.emplace(name, id);
     icts::FastStaNet net;
-    net.name = name;
-    net.driver_node_id = driver_id;
-    net.load_node_ids = {load_id};
+    net.setName(name);
+    net.setDriver(driver_id);
+    net.mutableLoads() = {load_id};
     net.domain = icts::FastStaNetDomain::kLogic;
     resident.nets.push_back(std::move(net));
   }
   for (const auto* port : {"A1", "A2", "S"}) {
-    resident.timing_arcs.push_back({.from_node_id = resident.node_id_by_name.at(std::string("i_mux/") + port),
-                                    .to_node_id = 3,
-                                    .cell_master = "MUX2_X1",
-                                    .from_port = port,
-                                    .to_port = "Z"});
+    resident.editLogicGraph().arcs.push_back({.from_node_id = icts::FastStaPointIndexOf(resident.node_id_by_name.at(std::string("i_mux/") + port)),
+                                              .to_node_id = 3,
+                                              .cell_master = resident.intern("MUX2_X1"),
+                                              .from_port = resident.intern(port),
+                                              .to_port = resident.intern("Z")});
   }
   resident.input_node_count = resident.nodes.size();
   resident.input_net_count = resident.nets.size();
   resident.clock_overlay_node_ids = {0, 3};
-  for (const auto& node : resident.nodes) {
-    resident.initial_node_kinds.push_back(node.kind);
-    resident.initial_node_domains.push_back(node.domain);
-  }
-  resident.initial_net_domains = {icts::FastStaNetDomain::kLogic, icts::FastStaNetDomain::kLogic};
+  resident.clock_domain_initialized = true;
   const auto old_model = icts::FastStaLiberty::extractCellArc(_wrapper, "MUX2_X1", "A1", "Z");
   const auto new_model = icts::FastStaLiberty::extractCellArc(_wrapper, "MUX2_X2", "A1", "Z");
   if (!old_model || !new_model) {
@@ -1174,7 +1777,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, SpliceRefreshesEveryMuxPinAndLo
 
   auto move_only = overlay;
   for (auto& node : move_only.nodes) {
-    node.cell_master = "MUX2_X1";
+    node.setCellMaster("MUX2_X1");
   }
   EXPECT_EQ(icts::FastStaBuilder::spliceClockContext(resident, move_only, constraints), "clock_topology_changed_input_pin:i_mux/A1");
   auto master_only = overlay;
@@ -1185,7 +1788,7 @@ TEST_F(ClockSourceNormalizationFixtureInterface, SpliceRefreshesEveryMuxPinAndLo
   dropped.nodes.pop_back();
   dropped.node_id_by_name.erase("i_mux/Z");
   EXPECT_EQ(icts::FastStaBuilder::spliceClockContext(resident, dropped, constraints), "clock_topology_removed_input_pin:i_mux/Z");
-  EXPECT_EQ(resident.nodes.at(0).cell_master, "MUX2_X1");
+  EXPECT_EQ(resident.nodes.at(0).cellMaster(), "MUX2_X1");
   EXPECT_EQ(resident.nodes.at(0).location.x_dbu, 510);
 
   icts::PreexistingClockEdits receipt;
@@ -1201,32 +1804,33 @@ TEST_F(ClockSourceNormalizationFixtureInterface, SpliceRefreshesEveryMuxPinAndLo
   for (const auto& [port, offset] : new_geometry->signal_pin_offsets) {
     const auto id = resident.node_id_by_name.at("i_mux/" + port);
     const auto& node = resident.nodes.at(id);
-    EXPECT_EQ(node.cell_master, "MUX2_X2");
+    EXPECT_EQ(node.cellMaster(), "MUX2_X2");
     EXPECT_EQ(node.location.x_dbu, new_origin.get_x() + offset.get_x());
     EXPECT_EQ(node.location.y_dbu, new_origin.get_y() + offset.get_y());
     EXPECT_EQ(node.physical_orientation, icts::CellOrientation::kN);
   }
-  ASSERT_EQ(resident.timing_arcs.size(), 3U);
+  ASSERT_EQ(resident.logicGraph().arcs.size(), 3U);
   const auto& variants = resident.liberty_cell_by_master.at("MUX2_X2").timing_arcs;
-  for (const auto& arc : resident.timing_arcs) {
-    EXPECT_EQ(arc.cell_master, "MUX2_X2");
-    EXPECT_TRUE(std::ranges::any_of(variants, [&](const auto& variant) -> bool { return variant.from_port == arc.from_port && variant.to_port == "Z"; }));
+  for (const auto& arc : resident.logicGraph().arcs) {
+    EXPECT_EQ(resident.symbol(arc.cell_master), "MUX2_X2");
+    EXPECT_TRUE(std::ranges::any_of(
+        variants, [&](const auto& variant) -> bool { return variant.from_port == resident.symbol(arc.from_port) && variant.to_port == "Z"; }));
   }
   for (const auto id : {0U, 1U}) {
     const auto& net = resident.nets.at(id);
-    ASSERT_EQ(net.load_node_ids.size(), 1U);
-    const auto load_id = net.load_node_ids.front();
+    ASSERT_EQ(net.loads({}).size(), 1U);
+    const auto load_id = net.loads({}).front();
     const auto& load = resident.nodes.at(load_id);
-    const auto terminal = std::ranges::find_if(net.parasitic.rc_nodes, [load_id](const auto& rc_node) -> bool {
-      return std::ranges::find(rc_node.terminal_node_ids, load_id) != rc_node.terminal_node_ids.end();
+    const auto terminal = std::ranges::find_if(net.parasitic().rc_nodes, [load_id](const auto& rc_node) -> bool {
+      return std::ranges::find(rc_node.details().terminals, load_id) != rc_node.details().terminals.end();
     });
-    ASSERT_NE(terminal, net.parasitic.rc_nodes.end());
+    ASSERT_NE(terminal, net.parasitic().rc_nodes.end());
     EXPECT_EQ(terminal->location.x_dbu, load.location.x_dbu);
     EXPECT_EQ(terminal->location.y_dbu, load.location.y_dbu);
-    EXPECT_EQ(net.total_wirelength_dbu, 1200 - load.location.x_dbu + load.location.y_dbu - 650);
+    EXPECT_EQ(net.totalWirelengthDbu(), 1200 - load.location.x_dbu + load.location.y_dbu - 650);
     EXPECT_GT(net.wire_cap_pf, 0.0);
-    EXPECT_GT(net.wire_resistance_ohm, 0.0);
-    EXPECT_DOUBLE_EQ(load.input_cap_pf, 0.01);
+    EXPECT_GT(net.wireResistanceOhm(), 0.0);
+    EXPECT_DOUBLE_EQ(load.inputCapPf(), 0.01);
   }
 }
 

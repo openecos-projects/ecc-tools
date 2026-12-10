@@ -21,28 +21,131 @@
 
 #include "ClusterLevel.hh"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
+#include <boost/container/small_vector.hpp>
+#include <boost/geometry.hpp>
+#include <boost/geometry/index/rtree.hpp>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <exception>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <tuple>
 #include <utility>
+
+#include "ClusterTree.hh"
+#include "Logger.hh"
+#include "io/Wrapper.hh"
 
 namespace icts::clustering {
 namespace {
 
 constexpr std::size_t kMinBranchFanout = 2U;
+namespace bg = boost::geometry;
+namespace bgi = boost::geometry::index;
+using ClusterSite = bg::model::point<double, 2U, bg::cs::cartesian>;
+using ClusterSiteEntry = std::pair<ClusterSite, std::size_t>;
+using ClusterSites = bgi::rtree<ClusterSiteEntry, bgi::rstar<16U>>;
+
+auto indexedPoint(const Point<int>& point) -> ClusterSite
+{
+  return {static_cast<double>(point.get_x()), static_cast<double>(point.get_y())};
+}
+
+struct LoadBoundsAndCap
+{
+  int min_x = std::numeric_limits<int>::max();
+  int max_x = std::numeric_limits<int>::min();
+  int min_y = std::numeric_limits<int>::max();
+  int max_y = std::numeric_limits<int>::min();
+  double cap = 0.0;
+  bool built = false;
+  bool nonnegative = true;
+
+  auto include(const LoadBoundsAndCap& other) -> void
+  {
+    min_x = std::min(min_x, other.min_x);
+    max_x = std::max(max_x, other.max_x);
+    min_y = std::min(min_y, other.min_y);
+    max_y = std::max(max_y, other.max_y);
+    cap += other.cap;
+    built |= other.built;
+    nonnegative &= other.nonnegative;
+  }
+
+  auto include(const ClockLoad& load) -> void
+  {
+    const auto& point = load.access_geom.point;
+    include({point.get_x(), point.get_x(), point.get_y(), point.get_y(), load.pin_cap_pf, load.kind == LoadKind::kBuiltBuffer, load.pin_cap_pf >= 0.0});
+  }
+
+  [[nodiscard]] auto hpwl() const -> double { return (static_cast<double>(max_x) - min_x) + (static_cast<double>(max_y) - min_y); }
+};
+
+auto summarizeBounds(std::span<const ClockLoad> loads, std::span<const std::size_t> members) -> LoadBoundsAndCap
+{
+  LoadBoundsAndCap bounds;
+  for (const auto member : members) {
+    bounds.include(loads[member]);
+  }
+  return bounds;
+}
+
+struct PlacementBounds
+{
+  double safe_wire = 0.0;
+  double safe_cap = 0.0;
+  double hard_cap = 0.0;
+  double dbu;
+  double min_track_cap;
+
+  PlacementBounds(const StageTimingModel& timing, const RouteEstimator& routing) : dbu(routing.rc().dbu_per_um), min_track_cap(routing.minFullTrackCapPerUm())
+  {
+    for (const auto& master : timing.masters()) {
+      safe_wire = std::max(safe_wire, master.safe_wirelength_um);
+      safe_cap = std::max(safe_cap, master.safe_cap_pf);
+      hard_cap = std::max(hard_cap, master.hard_cap_pf);
+    }
+  }
+
+  [[nodiscard]] auto excludes(const LoadBoundsAndCap& bounds, std::size_t count) const -> bool
+  {
+    // Both level and merge selection require robust certification for
+    // multiple loads. The certificate also includes the driver's output in
+    // its HPWL and subtracts a nonnegative trunk reserve from the hard cap.
+    if (count < 2U) {
+      return false;
+    }
+    const double wire = dbu > 0.0 ? bounds.hpwl() / dbu : 0.0;
+    // A cached group sum can have a different association from certification.
+    // Bound both roundoff errors using one epsilon per addition, per sum.
+    const double error = 2.0 * static_cast<double>(count) * std::numeric_limits<double>::epsilon();
+    const double cap = bounds.nonnegative && std::isfinite(bounds.cap) && error < 1.0 ? std::max(0.0, std::nextafter(bounds.cap * (1.0 - error), 0.0))
+                                                                                      : -std::numeric_limits<double>::infinity();
+    return wire > safe_wire || cap > safe_cap || (bounds.built && min_track_cap > 0.0 && cap + wire * min_track_cap > hard_cap);
+  }
+};
 
 auto select(std::span<const ClockLoad> loads, const LoadGroup& members, const DriverPlacement& placement, Polarity polarity) -> std::optional<DriverChoice>
 {
-  std::vector<ClockLoad> cluster;
+  boost::container::small_vector<ClockLoad, 16U> cluster;
   cluster.reserve(members.size());
   for (const auto index : members) {
     cluster.push_back(loads[index]);
   }
-  return placement.select(cluster, polarity);
+  if (auto driver = placement.select(cluster, polarity)) {
+    return driver;
+  }
+  if (std::ranges::any_of(cluster, [](const auto& load) { return load.kind == LoadKind::kBuiltBuffer; })) {
+    return placement.selectMerge(cluster, polarity);
+  }
+  return std::nullopt;
 }
 
 auto clusterCenter(std::span<const ClockLoad> loads, const PlacedCluster& cluster) -> Point<int>
@@ -53,6 +156,37 @@ auto clusterCenter(std::span<const ClockLoad> loads, const PlacedCluster& cluste
 auto terminal(const ClockLoad& load) -> bool
 {
   return load.kind == LoadKind::kSinkFF || load.kind == LoadKind::kSinkMacro;
+}
+
+auto pullBudgetDbu(const DriverChoice& driver, const MasterTiming& master, const RouteEstimator& routing, std::span<const ClockLoad> loads) -> double
+{
+  const auto& rc = routing.rc();
+  const auto& route = driver.route;
+  const auto length = [](double cap_margin, double cap_per_um) -> double {
+    if (cap_margin < 0.0) {
+      return 0.0;
+    }
+    return cap_per_um > 0.0 ? cap_margin / cap_per_um : std::numeric_limits<double>::infinity();
+  };
+  const bool forced = master.driver.output_limits.cap_forced;
+  const double safe_cap = LoadConstrainedCap(master.safe_cap_pf, forced, loads);
+  const double hard_cap = LoadConstrainedCap(master.hard_cap_pf, forced, loads) - TrunkCapReservePf(routing, master.driver.geometry, loads);
+  const double wire_margin = master.safe_wirelength_um - route.wirelength_um;
+  const auto budget = rc.dbu_per_um
+                      * std::min({wire_margin, length(safe_cap - route.physical_load_pf, rc.capacitance_per_um_pf),
+                                  length(safe_cap - route.timing_load_pf, rc.timing_capacitance_per_um_pf),
+                                  length(hard_cap - route.fullTrackLoadPf(), routing.fullTrackExtensionCapPf(rc.dbu_per_um))});
+  return std::isfinite(budget) ? std::max(0.0, budget) : 0.0;
+}
+
+auto drivesTerminal(std::span<const ClusterNode> nodes, const ClusterNode& node) -> bool
+{
+  return std::ranges::any_of(node.children, [&](auto id) -> bool { return terminal(nodes[id].load); });
+}
+
+auto outsideSpanDbu(const Rect<int>& bounds, const Point<int>& point) -> double
+{
+  return ManhattanDbu(point, bounds.clamp(point));
 }
 
 auto splitCap(std::span<const ClockLoad> loads, std::span<const std::size_t> members, const RouteEstimator& routing) -> double
@@ -266,22 +400,36 @@ auto inputReach(const RouteEstimator& routing, const ClockLoad& from, const Cloc
   return route ? std::optional{route->wirelength_um} : std::nullopt;
 }
 
-auto nearestRemainingReach(std::span<const ClockLoad> loads, std::span<const PlacedCluster> clusters, const PlacedCluster& removed,
+auto nearestRemainingReach(std::span<const ClockLoad> loads, std::span<const PlacedCluster> clusters, std::size_t removed, const ClusterSites& sites,
                            const RouteEstimator& routing) -> std::optional<double>
 {
-  const auto& from = clusterInput(loads, removed);
+  const auto& from = clusterInput(loads, clusters[removed]);
+  const auto point = indexedPoint(from.access_geom.point);
   std::optional<double> nearest;
-  for (const auto& peer : clusters) {
-    if (&peer == &removed || peer.members.empty()) {
-      continue;
+  for (auto limit = std::min<std::size_t>(kMinBranchFanout, sites.size()); limit != 0U;) {
+    // Replay the prefix when expanding because ties can change query order.
+    double last_distance = 0.0;
+    for (auto peer = sites.qbegin(bgi::nearest(point, limit)); peer != sites.qend(); ++peer) {
+      const auto distance = bg::distance(point, peer->first);
+      if (nearest && distance / routing.rc().dbu_per_um > *nearest) {
+        return nearest;
+      }
+      last_distance = distance;
+      if (peer->second == removed) {
+        continue;
+      }
+      const auto& to = clusterInput(loads, clusters[peer->second]);
+      if (nearest && ManhattanDbu(from.access_geom.point, to.access_geom.point) / routing.rc().dbu_per_um >= *nearest) {
+        continue;
+      }
+      if (const auto reach = inputReach(routing, from, to); reach && (!nearest || *reach < *nearest)) {
+        nearest = reach;
+      }
     }
-    const auto& to = clusterInput(loads, peer);
-    if (nearest && ManhattanDbu(from.access_geom.point, to.access_geom.point) / routing.rc().dbu_per_um >= *nearest) {
-      continue;
+    if (limit == sites.size() || (nearest && last_distance / routing.rc().dbu_per_um >= *nearest)) {
+      break;
     }
-    if (const auto reach = inputReach(routing, from, to); reach && (!nearest || *reach < *nearest)) {
-      nearest = reach;
-    }
+    limit += std::min(limit, sites.size() - limit);
   }
   return nearest;
 }
@@ -313,7 +461,8 @@ auto mayMerge(std::span<const ClockLoad> loads, const PlacedCluster& first, cons
 
 auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clusters, std::size_t index, const LoadGroup& neighbors,
                 const DriverPlacement& placement, const RouteEstimator& routing, const ClusterLevelOptions& options, const LeafSizing& sizing,
-                bool all_terminal, const TrunkArrivalBudget& arrival) -> bool
+                bool all_terminal, const TrunkArrivalBudget& arrival, ClusterSites& sites, const PlacementBounds& limits, std::vector<LoadBoundsAndCap>& bounds)
+    -> bool
 {
   auto& small = clusters[index];
   const auto slots = std::accumulate(neighbors.begin(), neighbors.end(), std::size_t{0U}, [&](auto available, auto peer) -> std::size_t {
@@ -324,6 +473,7 @@ auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cl
     return false;
   }
   std::vector<std::optional<PlacedCluster>> replacements(neighbors.size());
+  std::vector<LoadBoundsAndCap> replacement_bounds(neighbors.size());
   const auto current = [&](std::size_t i) -> const PlacedCluster& {
     const auto& replacement = replacements[i];
     return replacement ? *replacement : clusters[neighbors[i]];
@@ -347,11 +497,17 @@ auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cl
     for (const auto i : order) {
       auto& replacement = replacements[i];
       const auto& original = clusters[neighbors[i]];
+      auto merged_bounds = replacement ? replacement_bounds[i] : bounds[neighbors[i]];
+      merged_bounds.include(loads[member]);
+      if (limits.excludes(merged_bounds, current(i).members.size() + 1U)) {
+        continue;
+      }
       auto members = current(i).members;
       members.push_back(member);
       if (auto driver = select(loads, members, placement, options.upstream_polarity);
           driver && (!all_terminal || fitsWireBudget(original, small, members.size() - original.members.size(), *driver))) {
         replacement = PlacedCluster{std::move(members), std::move(driver)};
+        replacement_bounds[i] = merged_bounds;
         added = true;
         break;
       }
@@ -367,7 +523,7 @@ auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cl
     separate.include(small.driver);
     if (!all_terminal) {
       // Dissolving this cluster eliminates its input from the parent net.
-      const auto reach = nearestRemainingReach(loads, clusters, small, routing);
+      const auto reach = nearestRemainingReach(loads, clusters, index, sites, routing);
       if (!reach) {
         return false;
       }
@@ -392,15 +548,23 @@ auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cl
   for (std::size_t i = 0U; i < neighbors.size(); ++i) {
     auto& replacement = replacements[i];
     if (replacement) {
+      if (!all_terminal) {
+        sites.remove({indexedPoint(clusterInput(loads, clusters[neighbors[i]]).access_geom.point), neighbors[i]});
+        sites.insert({indexedPoint(clusterInput(loads, *replacement).access_geom.point), neighbors[i]});
+      }
       clusters[neighbors[i]] = std::move(*replacement);
+      bounds[neighbors[i]] = replacement_bounds[i];
     }
+  }
+  if (!all_terminal) {
+    sites.remove({indexedPoint(clusterInput(loads, small).access_geom.point), index});
   }
   small.members.clear();
   return true;
 }
 
 auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clusters, const DriverPlacement& placement, const RouteEstimator& routing,
-            const ClusterLevelOptions& options, bool all_terminal, const LeafSizing& sizing, double stage_delay) -> void
+            const ClusterLevelOptions& options, bool all_terminal, const LeafSizing& sizing, double stage_delay, const PlacementBounds& limits) -> void
 {
   TrunkArrivalBudget arrival{-std::numeric_limits<double>::infinity(), stage_delay};
   for (const auto& cluster : clusters) {
@@ -408,9 +572,26 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
     arrival.level_latest = std::max(arrival.level_latest, load.arrival_max_ns);
   }
   const auto center = [&](const PlacedCluster& cluster) -> Point<int> { return clusterCenter(loads, cluster); };
+  LoadGroup identities(clusters.size());
+  std::iota(identities.begin(), identities.end(), 0U);
+  std::vector<std::size_t> versions(clusters.size());
+  // Each directed pair is priced at most once per invocation. Keep its
+  // failed merge certificate across rounds using IDs stable under erasure.
+  struct FailedMerge
+  {
+    std::size_t peer;
+    std::size_t own_version;
+    std::size_t peer_version;
+  };
+  std::vector<std::vector<FailedMerge>> failed_merges(clusters.size());
   for (unsigned round = 0U; round < 2U; ++round) {
     if (clusters.size() <= 1U) {
       return;
+    }
+    std::vector<LoadBoundsAndCap> bounds;
+    bounds.reserve(clusters.size());
+    for (const auto& cluster : clusters) {
+      bounds.push_back(summarizeBounds(loads, cluster.members));
     }
     std::vector<Point<int>> centers;
     centers.reserve(clusters.size());
@@ -418,34 +599,62 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
       centers.push_back(center(cluster));
     }
     const auto neighbors = NearestGroups(centers);
+    const auto site = [&](std::size_t index) -> ClusterSiteEntry { return {indexedPoint(clusterInput(loads, clusters[index]).access_geom.point), index}; };
+    ClusterSites sites;
+    if (!all_terminal) {
+      std::vector<ClusterSiteEntry> entries;
+      entries.reserve(clusters.size());
+      for (std::size_t index = 0U; index < clusters.size(); ++index) {
+        entries.push_back(site(index));
+      }
+      sites = ClusterSites(entries.begin(), entries.end());
+    }
     std::size_t active = clusters.size();
     bool changed = false;
     const auto merge_threshold = options.max_fanout - 1U;
     LoadGroup order(clusters.size());
     std::iota(order.begin(), order.end(), 0U);
     std::ranges::sort(order, [&](auto a, auto b) -> bool { return std::pair{clusters[a].members.size(), a} < std::pair{clusters[b].members.size(), b}; });
-    for (const auto index : order) {
-      auto& small = clusters[index];
-      if (small.members.empty() || (small.members.size() >= kMinBranchFanout && small.members.size() > merge_threshold)) {
-        continue;
-      }
-      auto nearby = neighbors[index];
-      const auto key = [&](std::size_t peer) -> std::pair<double, std::size_t> { return {routing.distance(center(small), center(clusters[peer])), peer}; };
+    const auto nearby_groups = [&](std::size_t index) {
+      LoadGroup nearby = neighbors[index];
+      const auto origin = center(clusters[index]);
+      const auto key = [&](std::size_t peer) -> std::pair<double, std::size_t> { return {routing.distance(origin, center(clusters[peer])), peer}; };
       std::erase_if(nearby, [&](std::size_t peer) -> bool { return clusters[peer].members.empty(); });
       std::ranges::sort(nearby, {}, key);
+      return nearby;
+    };
+    struct RepairTrial
+    {
+      std::size_t peer;
+      PlacedCluster other;
+      std::optional<PlacedCluster> receiver;
+    };
+    const auto eligible = [&](std::size_t size) { return size != 0U && (size < kMinBranchFanout || size <= merge_threshold); };
+    const auto price = [&](std::size_t index, const LoadGroup& nearby, bool can_merge) -> std::optional<RepairTrial> {
+      const auto& small = clusters[index];
       for (const auto peer : nearby) {
-        auto& other = clusters[peer];
+        const auto& other = clusters[peer];
         const auto combined = other.members.size() + small.members.size();
-        if (active > options.minimum_clusters && combined <= options.max_fanout) {
-          auto merged = other.members;
-          merged.insert(merged.end(), small.members.begin(), small.members.end());
-          if (auto driver = select(loads, merged, placement, options.upstream_polarity);
-              driver && mayMerge(loads, other, small, *driver, routing, all_terminal, sizing, arrival)) {
-            other = {std::move(merged), std::move(driver)};
-            small.members.clear();
-            --active;
-            changed = true;
-            break;
+        if (can_merge && combined <= options.max_fanout) {
+          auto merged_bounds = bounds[peer];
+          merged_bounds.include(bounds[index]);
+          auto& failures = failed_merges[identities[index]];
+          const auto peer_id = identities[peer];
+          const auto own_version = versions[identities[index]];
+          const auto peer_version = versions[peer_id];
+          const bool failed = round != 0U && std::ranges::any_of(failures, [&](const FailedMerge& entry) {
+                                return entry.peer == peer_id && entry.own_version == own_version && entry.peer_version == peer_version;
+                              });
+          if (!failed && !limits.excludes(merged_bounds, combined)) {
+            auto merged = other.members;
+            merged.insert(merged.end(), small.members.begin(), small.members.end());
+            if (auto driver = select(loads, merged, placement, options.upstream_polarity);
+                driver && mayMerge(loads, other, small, *driver, routing, all_terminal, sizing, arrival)) {
+              return RepairTrial{peer, {std::move(merged), std::move(driver)}, std::nullopt};
+            }
+            if (round == 0U) {
+              failures.push_back({peer_id, own_version, peer_version});
+            }
           }
         }
         if (all_terminal || small.members.size() >= kMinBranchFanout || combined < 2U * kMinBranchFanout || options.max_fanout < kMinBranchFanout) {
@@ -453,30 +662,117 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
         }
         const auto transfer_count = kMinBranchFanout - small.members.size();
         auto donor = other.members;
-        const auto distance = [&](std::size_t member) -> double { return routing.distance(center(small), loads[member].access_geom.point); };
+        const auto distance = [&](std::size_t member) { return routing.distance(center(small), loads[member].access_geom.point); };
         const auto boundary = donor.begin() + static_cast<std::ptrdiff_t>(transfer_count);
-        std::partial_sort(donor.begin(), boundary, donor.end(), [&](auto a, auto b) -> bool { return std::pair{distance(a), a} < std::pair{distance(b), b}; });
+        std::partial_sort(donor.begin(), boundary, donor.end(), [&](auto a, auto b) { return std::pair{distance(a), a} < std::pair{distance(b), b}; });
         auto receiver = small.members;
         receiver.insert(receiver.end(), donor.begin(), boundary);
         donor.erase(donor.begin(), boundary);
-        auto receiver_driver = select(loads, receiver, placement, options.upstream_polarity);
-        if (receiver_driver && fitsWireBudget(small, other, transfer_count, *receiver_driver)) {
+        if (auto receiver_driver = select(loads, receiver, placement, options.upstream_polarity);
+            receiver_driver && fitsWireBudget(small, other, transfer_count, *receiver_driver)) {
           if (auto donor_driver = select(loads, donor, placement, options.upstream_polarity);
               donor_driver && receiver_driver->route.wirelength_um + donor_driver->route.wirelength_um <= wirelength(small) + wirelength(other)) {
-            small = {std::move(receiver), std::move(receiver_driver)};
-            other = {std::move(donor), std::move(donor_driver)};
-            changed = true;
-            break;
+            return RepairTrial{peer, {std::move(donor), std::move(donor_driver)}, PlacedCluster{std::move(receiver), std::move(receiver_driver)}};
           }
         }
       }
-      if ((all_terminal || small.driver) && active > options.minimum_clusters && !small.members.empty() && small.members.size() <= merge_threshold
-          && distribute(loads, clusters, index, nearby, placement, routing, options, sizing, all_terminal, arrival)) {
-        --active;
-        changed = true;
+      return std::nullopt;
+    };
+    const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+    const auto block_size = static_cast<std::size_t>(workers) * 32U;
+    const bool parallel_pricing = !omp_in_parallel() && workers > 1 && (all_terminal || clusters.size() >= 64U);
+    std::vector<std::size_t> written_at(clusters.size(), 0U);
+    std::vector<std::optional<RepairTrial>> trials(parallel_pricing ? std::min(block_size, order.size()) : 0U);
+    std::vector<std::exception_ptr> errors(trials.size());
+    const auto update_range = [&](std::size_t begin, std::size_t end) {
+      const bool initial_can_merge = active > options.minimum_clusters;
+      const bool speculate = parallel_pricing && end - begin > 1U && (!all_terminal || initial_can_merge);
+      if (speculate) {
+#pragma omp parallel for schedule(dynamic, 4) num_threads(workers) if (!omp_in_parallel())
+        for (std::ptrdiff_t pos = static_cast<std::ptrdiff_t>(begin); pos < static_cast<std::ptrdiff_t>(end); ++pos) {
+          const auto index = order[pos];
+          auto& trial = trials[pos - begin];
+          trial.reset();
+          errors[pos - begin] = {};
+          if (!eligible(clusters[index].members.size())) {
+            continue;
+          }
+          try {
+            trial = price(index, nearby_groups(index), initial_can_merge);
+          } catch (...) {
+            errors[pos - begin] = std::current_exception();
+          }
+        }
+      }
+      for (std::size_t pos = begin; pos < end; ++pos) {
+        const auto index = order[pos];
+        auto& small = clusters[index];
+        if (!eligible(small.members.size())) {
+          continue;
+        }
+        const auto nearby = nearby_groups(index);
+        const bool can_merge = active > options.minimum_clusters;
+        if (!all_terminal || can_merge) {
+          const bool stale = !speculate || can_merge != initial_can_merge || written_at[index] > begin
+                             || std::ranges::any_of(neighbors[index], [&](auto peer) { return written_at[peer] > begin; });
+          if (!stale && errors[pos - begin]) {
+            std::rethrow_exception(errors[pos - begin]);
+          }
+          auto trial = stale ? price(index, nearby, can_merge) : std::move(trials[pos - begin]);
+          if (trial) {
+            if (!all_terminal) {
+              sites.remove(site(index));
+              sites.remove(site(trial->peer));
+            }
+            clusters[trial->peer] = std::move(trial->other);
+            bounds[trial->peer] = summarizeBounds(loads, clusters[trial->peer].members);
+            ++versions[identities[index]];
+            ++versions[identities[trial->peer]];
+            written_at[trial->peer] = written_at[index] = pos + 1U;
+            changed = true;
+            if (trial->receiver) {
+              small = std::move(*trial->receiver);
+              bounds[index] = summarizeBounds(loads, small.members);
+              sites.insert(site(index));
+              sites.insert(site(trial->peer));
+            } else {
+              small.members.clear();
+              if (!all_terminal) {
+                sites.insert(site(trial->peer));
+              }
+              --active;
+              continue;
+            }
+          }
+        }
+        if ((all_terminal || small.driver) && active > options.minimum_clusters && !small.members.empty() && small.members.size() <= merge_threshold
+            && distribute(loads, clusters, index, nearby, placement, routing, options, sizing, all_terminal, arrival, sites, limits, bounds)) {
+          ++versions[identities[index]];
+          written_at[index] = pos + 1U;
+          for (const auto peer : nearby) {
+            ++versions[identities[peer]];
+            written_at[peer] = pos + 1U;
+          }
+          --active;
+          changed = true;
+        }
+      }
+    };
+    for (std::size_t begin = 0U; begin < order.size(); begin += block_size) {
+      update_range(begin, std::min(order.size(), begin + block_size));
+    }
+    std::size_t write = 0U;
+    for (std::size_t read = 0U; read < clusters.size(); ++read) {
+      if (!clusters[read].members.empty()) {
+        if (write != read) {
+          clusters[write] = std::move(clusters[read]);
+          identities[write] = identities[read];
+        }
+        ++write;
       }
     }
-    std::erase_if(clusters, [](const auto& cluster) -> bool { return cluster.members.empty(); });
+    clusters.resize(write);
+    identities.resize(write);
     if (!changed) {
       return;
     }
@@ -492,7 +788,7 @@ struct ClusterPairTrial
 };
 
 auto considerPair(std::optional<ClusterPairTrial>& best, std::size_t peer, const PlacedCluster& source, const PlacedCluster& destination,
-                  const LoadGroup& remaining, const DriverChoice& donor, LoadGroup members, DriverChoice receiver, bool all_terminal) -> void
+                  const LoadGroup& remaining, const DriverChoice& donor, LoadGroup members, const DriverChoice& receiver, bool all_terminal) -> void
 {
   LeafCost before;
   before.include(source.driver);
@@ -503,12 +799,12 @@ auto considerPair(std::optional<ClusterPairTrial>& best, std::size_t peer, const
   const auto change = std::pair{after.area - before.area, after.wire - before.wire};
   const bool improves = all_terminal ? improvesAreaWire(before, after) : change.first < 0.0 && change.second <= 0.0 && after.arrival <= before.arrival;
   if (improves && (!best || std::pair{change, peer} < std::pair{best->cost_change, best->receiver})) {
-    best = ClusterPairTrial{peer, {remaining, donor}, {std::move(members), std::move(receiver)}, change};
+    best = ClusterPairTrial{peer, {remaining, donor}, {std::move(members), receiver}, change};
   }
 }
 
 auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clusters, const DriverPlacement& placement, const RouteEstimator& routing,
-               const ClusterLevelOptions& options, const LeafSizing& sizing, bool all_terminal) -> void
+               const ClusterLevelOptions& options, const LeafSizing& sizing, bool all_terminal, const PlacementBounds& limits) -> void
 {
   if (clusters.size() < 2U || std::ranges::none_of(clusters, [&](const auto& cluster) -> bool {
         return cluster.members.size() > 1U && cluster.driver && (all_terminal || sizing.upsized(*cluster.driver));
@@ -527,13 +823,31 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
   }
   const auto neighbors = NearestGroups(centers, points);
   const auto nearby_groups = NearestGroups(centers);
-
-  // Certify at most one edit per donor. Joint cuts can move multiple boundary
-  // loads or exchange loads between full neighbors in a single feasible edit.
-  for (std::size_t index = 0U; index < clusters.size(); ++index) {
-    auto& source = clusters[index];
+  // Ordered members preserve the route builder's tie breaks. A bounded
+  // private cache shares exact prices across overlapping donor trials.
+  struct Price
+  {
+    LoadGroup members;
+    std::shared_ptr<const DriverChoice> driver;
+  };
+  using Prices = std::array<Price, 256U>;
+  const auto evaluate = [&](std::size_t index, const auto& read, Prices& prices) -> std::optional<ClusterPairTrial> {
+    const auto price = [&](const LoadGroup& members) -> std::shared_ptr<const DriverChoice> {
+      auto key = members.size();
+      for (const auto id : members) {
+        key ^= id + 0x9e3779b9U + (key << 6U) + (key >> 2U);
+      }
+      auto& entry = prices[key % prices.size()];
+      if (entry.members != members) {
+        auto driver
+            = limits.excludes(summarizeBounds(loads, members), members.size()) ? std::nullopt : select(loads, members, placement, options.upstream_polarity);
+        entry = {members, driver ? std::make_shared<const DriverChoice>(std::move(*driver)) : nullptr};
+      }
+      return entry.driver;
+    };
+    const auto& source = read(index);
     if (source.members.size() < 2U || !source.driver || (!all_terminal && !sizing.upsized(*source.driver))) {
-      continue;
+      return std::nullopt;
     }
     std::optional<ClusterPairTrial> best;
     for (const auto member : source.members) {
@@ -541,7 +855,7 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
       const auto point = points[member];
       const auto distance = routing.distance(point, source.driver->output);
       for (const auto peer : neighbors[member]) {
-        const auto& destination = clusters[peer];
+        const auto& destination = read(peer);
         if (peer != index && destination.driver && destination.members.size() < options.max_fanout
             && routing.distance(point, destination.driver->output) < distance) {
           receivers.push_back(peer);
@@ -552,15 +866,15 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
       }
       auto remaining = source.members;
       std::erase(remaining, member);
-      const auto donor = select(loads, remaining, placement, options.upstream_polarity);
+      const auto donor = price(remaining);
       if (!donor) {
         continue;
       }
       for (const auto peer : receivers) {
-        const auto& destination = clusters[peer];
+        const auto& destination = read(peer);
         const double old_area = source.driver->master->driver.liberty.area_um2 + destination.driver->master->driver.liberty.area_um2;
         const double min_area = donor->master->driver.liberty.area_um2 + sizing.minimum_area;
-        if (all_terminal ? min_area > old_area : min_area >= old_area) {
+        if ((all_terminal ? min_area > old_area : min_area >= old_area) || (best && min_area - old_area > best->cost_change.first)) {
           continue;
         }
         auto members = destination.members;
@@ -569,18 +883,19 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
             && donor->route.wirelength_um + groupHpwl(loads, members) / routing.rc().dbu_per_um >= wirelength(source) + wirelength(destination)) {
           continue;
         }
-        if (auto receiver = select(loads, members, placement, options.upstream_polarity)) {
-          considerPair(best, peer, source, destination, remaining, *donor, std::move(members), std::move(*receiver), all_terminal);
+        if (const auto& receiver = price(members)) {
+          considerPair(best, peer, source, destination, remaining, *donor, std::move(members), *receiver, all_terminal);
         }
       }
     }
     for (const auto peer : nearby_groups[index]) {
-      const auto& destination = clusters[peer];
+      const auto& destination = read(peer);
       if (!destination.driver) {
         continue;
       }
       auto members = source.members;
       members.insert(members.end(), destination.members.begin(), destination.members.end());
+      const double original_area = source.driver->master->driver.liberty.area_um2 + destination.driver->master->driver.liberty.area_um2;
       const bool at_minimum_area = all_terminal && !sizing.upsized(*source.driver) && !sizing.upsized(*destination.driver);
       visitCuts(loads, members, [&](auto left, auto right) -> void {
         if (left.size() > options.max_fanout || right.size() > options.max_fanout) {
@@ -588,25 +903,102 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
         }
         if (at_minimum_area
             && ((groupHpwl(loads, left) + groupHpwl(loads, right)) / routing.rc().dbu_per_um >= wirelength(source) + wirelength(destination)
-                || std::ranges::is_permutation(left, source.members) || std::ranges::is_permutation(right, source.members))) {
+                || (left.size() == source.members.size()
+                    && std::ranges::all_of(left, [&](auto id) { return std::ranges::find(source.members, id) != source.members.end(); }))
+                || (right.size() == source.members.size()
+                    && std::ranges::all_of(right, [&](auto id) { return std::ranges::find(source.members, id) != source.members.end(); })))) {
+          return;
+        }
+        if (best && sizing.minimum_area + sizing.minimum_area - original_area > best->cost_change.first) {
           return;
         }
         const LoadGroup lhs(left.begin(), left.end());
-        const auto donor = select(loads, lhs, placement, options.upstream_polarity);
-        if (!donor) {
+        const auto donor = price(lhs);
+        if (!donor || (best && donor->master->driver.liberty.area_um2 + sizing.minimum_area - original_area > best->cost_change.first)) {
           return;
         }
         LoadGroup rhs(right.begin(), right.end());
-        if (auto receiver = select(loads, rhs, placement, options.upstream_polarity)) {
-          considerPair(best, peer, source, destination, lhs, *donor, std::move(rhs), std::move(*receiver), all_terminal);
+        if (const auto& receiver = price(rhs)) {
+          considerPair(best, peer, source, destination, lhs, *donor, std::move(rhs), *receiver, all_terminal);
         }
       });
     }
-    if (best) {
-      source = std::move(best->donor);
-      clusters[best->receiver] = std::move(best->destination);
+    return best;
+  };
+
+  struct Trial
+  {
+    std::optional<ClusterPairTrial> edit;
+    boost::container::small_vector<std::pair<std::size_t, std::size_t>, 16U> reads;
+    std::exception_ptr error;
+    bool priced = false;
+  };
+  const auto count = clusters.size();
+  const auto workers = std::min(count, Wrapper::queryParallelWorkerCount());
+  std::vector<Trial> trials(count);
+  std::vector<std::size_t> written_after(count);
+  const auto price_start = std::chrono::steady_clock::now();
+
+  // A worker follows the greedy order within its spatial range. Its edits
+  // stay private and are visible to the later trials in that range.
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(workers)) if (!omp_in_parallel() && workers > 1)
+  for (std::size_t worker = 0U; worker < workers; ++worker) {
+    const auto begin = count * worker / workers;
+    const auto end = count * (worker + 1U) / workers;
+    std::unordered_map<std::size_t, std::pair<const PlacedCluster*, std::size_t>> local_edits;
+    Prices prices;
+    for (std::size_t index = begin; index < end; ++index) {
+      auto& trial = trials[index];
+      try {
+        trial.priced = true;
+        trial.edit = evaluate(
+            index,
+            [&](std::size_t id) -> const PlacedCluster& {
+              const auto found = local_edits.find(id);
+              const auto version = found == local_edits.end() ? 0U : found->second.second;
+              trial.reads.emplace_back(id, version);
+              return version == 0U ? clusters[id] : *found->second.first;
+            },
+            prices);
+        if (trial.edit) {
+          local_edits.insert_or_assign(index, std::pair{&trial.edit->donor, index + 1U});
+          local_edits.insert_or_assign(trial.edit->receiver, std::pair{&trial.edit->destination, index + 1U});
+        }
+      } catch (...) {
+        trial.error = std::current_exception();
+        break;
+      }
     }
   }
+  const auto pricing_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - price_start).count();
+  const auto commit_start = std::chrono::steady_clock::now();
+  Prices serial_prices;
+  std::size_t reruns = 0U;
+  for (std::size_t index = 0U; index < count; ++index) {
+    auto& trial = trials[index];
+    auto version = index + 1U;
+    if (!trial.priced || std::ranges::any_of(trial.reads, [&](const auto& read) { return written_after[read.first] != read.second; })) {
+      auto edit = evaluate(index, [&](std::size_t id) -> const PlacedCluster& { return clusters[id]; }, serial_prices);
+      if (edit
+          && (!trial.edit || trial.edit->receiver != edit->receiver || trial.edit->donor.members != edit->donor.members
+              || trial.edit->destination.members != edit->destination.members)) {
+        version += count;
+      }
+      trial.edit = std::move(edit);
+      ++reruns;
+    } else if (trial.error) {
+      std::rethrow_exception(trial.error);
+    }
+    if (trial.edit) {
+      const auto peer = trial.edit->receiver;
+      clusters[index] = std::move(trial.edit->donor);
+      clusters[peer] = std::move(trial.edit->destination);
+      written_after[index] = version;
+      written_after[peer] = version;
+    }
+  }
+  CTSLOG.info(Loc::current(), "Clock rebalance pricing: clusters=", count, ", reruns=", reruns, ", pricing_s=", pricing_s,
+              ", ordered_commit_s=", std::chrono::duration<double>(std::chrono::steady_clock::now() - commit_start).count());
 }
 
 auto splitStretchedLeaves(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clusters, const DriverPlacement& placement,
@@ -617,23 +1009,36 @@ auto splitStretchedLeaves(std::span<const ClockLoad> loads, std::vector<PlacedCl
   if (clusters.size() < 2U || cap_per_um <= 0.0) {
     return;
   }
-  const auto initial_size = clusters.size();
-  for (std::size_t index = 0U; index < initial_size; ++index) {
+  const auto site = [&](std::size_t index) -> ClusterSiteEntry { return {indexedPoint(clusterInput(loads, clusters[index]).access_geom.point), index}; };
+  std::vector<ClusterSiteEntry> entries;
+  entries.reserve(clusters.size());
+  for (std::size_t index = 0U; index < clusters.size(); ++index) {
+    entries.push_back(site(index));
+  }
+  ClusterSites sites(entries.begin(), entries.end());
+  struct SplitTrial
+  {
+    std::array<PlacedCluster, 2U> parts;
+    Point<int> added_site;
+    double pair_distance_dbu;
+    double saved_um;
+    double input_cap_change_pf;
+  };
+  const auto price_splits = [&](std::size_t index) -> std::vector<SplitTrial> {
     const auto& cluster = clusters[index];
+    std::vector<SplitTrial> trials;
     if (!cluster.driver || cluster.members.size() < 2U * kMinBranchFanout || wirelength(cluster) <= 0.0) {
-      continue;
+      return trials;
     }
     const auto& original = cluster.driver->load;
     const double pin_cap_floor = 2.0 * minimum_input_cap - original.pin_cap_pf;
-    std::optional<std::array<PlacedCluster, 2U>> best;
-    double best_saving = 0.0;
     visitCuts(loads, cluster.members, [&](auto left, auto right) -> void {
       if (left.size() < kMinBranchFanout || right.size() < kMinBranchFanout) {
         return;
       }
       const double wire_floor = (groupHpwl(loads, left) + groupHpwl(loads, right)) / rc.dbu_per_um;
       const double optimistic_saving = wirelength(cluster) - wire_floor;
-      if (optimistic_saving <= 0.0 || optimistic_saving * cap_per_um - pin_cap_floor <= best_saving) {
+      if (optimistic_saving <= 0.0 || optimistic_saving * cap_per_um - pin_cap_floor <= 0.0) {
         return;
       }
       LoadGroup lhs(left.begin(), left.end());
@@ -645,37 +1050,337 @@ auto splitStretchedLeaves(std::span<const ClockLoad> loads, std::vector<PlacedCl
       }
       const double saved_um = wirelength(cluster) - first->route.wirelength_um - second->route.wirelength_um;
       const double pin_cap = first->load.pin_cap_pf + second->load.pin_cap_pf - original.pin_cap_pf;
-      if (saved_um <= 0.0 || saved_um * cap_per_um - pin_cap <= best_saving) {
+      if (saved_um <= 0.0 || saved_um * cap_per_um - pin_cap <= 0.0) {
         return;
       }
-      const auto& a = first->load.access_geom.point;
-      const auto& b = second->load.access_geom.point;
-      const auto& origin = original.access_geom.point;
-      const auto& added = ManhattanDbu(a, origin) <= ManhattanDbu(b, origin) ? b : a;
-      double extra_dbu = ManhattanDbu(a, b);
-      for (std::size_t peer = 0U; peer < clusters.size() && extra_dbu > 0.0; ++peer) {
-        if (peer != index) {
-          extra_dbu = std::min(extra_dbu, ManhattanDbu(added, clusterInput(loads, clusters[peer]).access_geom.point));
+      const auto a = first->load.access_geom.point;
+      const auto b = second->load.access_geom.point;
+      const auto origin = original.access_geom.point;
+      trials.push_back({{PlacedCluster{std::move(lhs), std::move(first)}, PlacedCluster{std::move(rhs), std::move(second)}},
+                        ManhattanDbu(a, origin) <= ManhattanDbu(b, origin) ? b : a,
+                        ManhattanDbu(a, b),
+                        saved_um,
+                        pin_cap});
+    });
+    return trials;
+  };
+  const auto initial_size = clusters.size();
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+  const auto block_size = static_cast<std::size_t>(workers) * 32U;
+  std::vector<std::vector<SplitTrial>> priced(std::min(initial_size, block_size));
+  std::vector<std::exception_ptr> errors(priced.size());
+  for (std::size_t begin = 0U; begin < initial_size; begin += block_size) {
+    const auto count = static_cast<std::ptrdiff_t>(std::min(block_size, initial_size - begin));
+#pragma omp parallel for schedule(dynamic, 4) num_threads(workers) if (!omp_in_parallel() && workers > 1 && count > 1)
+    for (std::ptrdiff_t slot = 0; slot < count; ++slot) {
+      errors[slot] = {};
+      try {
+        priced[slot] = price_splits(begin + slot);
+      } catch (...) {
+        errors[slot] = std::current_exception();
+      }
+    }
+    // The wire cost to the existing tree observes all previously accepted
+    // splits. Only independent driver placement and routing are speculative.
+    for (std::ptrdiff_t slot = 0; slot < count; ++slot) {
+      if (errors[slot]) {
+        std::rethrow_exception(errors[slot]);
+      }
+      const auto index = begin + slot;
+      SplitTrial* best = nullptr;
+      double best_saving = 0.0;
+      for (auto& trial : priced[slot]) {
+        if (trial.saved_um * cap_per_um - trial.input_cap_change_pf <= best_saving) {
+          continue;
+        }
+        const auto point = indexedPoint(trial.added_site);
+        double extra_dbu = trial.pair_distance_dbu;
+        for (auto peer = sites.qbegin(bgi::nearest(point, sites.size())); peer != sites.qend(); ++peer) {
+          if (bg::distance(point, peer->first) >= extra_dbu) {
+            break;
+          }
+          if (peer->second != index) {
+            const auto& location = clusterInput(loads, clusters[peer->second]).access_geom.point;
+            extra_dbu = std::min(extra_dbu, ManhattanDbu(trial.added_site, location));
+          }
+        }
+        const double net_saving_um = trial.saved_um - extra_dbu / rc.dbu_per_um;
+        const double saving_pf = net_saving_um * cap_per_um - trial.input_cap_change_pf;
+        if (net_saving_um > 0.0 && saving_pf > best_saving) {
+          best = &trial;
+          best_saving = saving_pf;
         }
       }
-      const double net_saving_um = saved_um - extra_dbu / rc.dbu_per_um;
-      const double saving_pf = net_saving_um * cap_per_um - pin_cap;
-      if (net_saving_um > 0.0 && saving_pf > best_saving) {
-        best_saving = saving_pf;
-        best = std::array{PlacedCluster{std::move(lhs), std::move(first)}, PlacedCluster{std::move(rhs), std::move(second)}};
+      if (best != nullptr) {
+        sites.remove(site(index));
+        clusters[index] = std::move(best->parts.front());
+        clusters.push_back(std::move(best->parts.back()));
+        sites.insert(site(index));
+        sites.insert(site(clusters.size() - 1U));
       }
-    });
-    if (best) {
-      clusters[index] = std::move(best->front());
-      clusters.push_back(std::move(best->back()));
     }
   }
 }
 
 }  // namespace
 
+ClusterHuddler::ClusterHuddler(std::span<const ClusterNode> nodes, std::span<const std::size_t> ids, const StageTimingModel& timing,
+                               const RouteEstimator& routing, double minimum_route_pitch_dbu)
+    : _nodes(nodes),
+      _ids(ids),
+      _min_step_dbu(std::max(1.0, minimum_route_pitch_dbu)),
+      _min_full_track_cap_per_um(routing.minFullTrackCapPerUm()),
+      _max_hard_cap_pf(timing.masters().empty() ? 0.0 : std::ranges::max_element(timing.masters(), {}, &MasterTiming::hard_cap_pf)->hard_cap_pf),
+      _dbu_per_um(routing.rc().dbu_per_um)
+{
+  std::vector<ClockLoad> loads;
+  for (std::size_t member = 0U; member < ids.size(); ++member) {
+    const auto& child = nodes[ids[member]];
+    if (child.load.kind != LoadKind::kBuiltBuffer || !child.driver || child.children.empty()) {
+      continue;
+    }
+    if (_pull_budgets_dbu.empty()) {
+      _own_budgets_dbu.resize(ids.size());
+      _electrical_budgets_dbu.resize(ids.size());
+      _pull_budgets_dbu.resize(ids.size());
+    }
+    const auto& current = *child.driver->master;
+    loads.clear();
+    for (const auto grandchild : child.children) {
+      loads.push_back(nodes[grandchild].load);
+    }
+    _own_budgets_dbu[member] = pullBudgetDbu(*child.driver, current, routing, loads);
+    _electrical_budgets_dbu[member] = _own_budgets_dbu[member];
+    const bool trunk = !drivesTerminal(nodes, child);
+    if (!trunk) {
+      const auto first = loads.front().access_geom.point;
+      Rect<int> bounds{first, first};
+      for (const auto& load : loads) {
+        const auto& point = load.access_geom.point;
+        bounds = {std::min(bounds.get_min_x(), point.get_x()), std::min(bounds.get_min_y(), point.get_y()), std::max(bounds.get_max_x(), point.get_x()),
+                  std::max(bounds.get_max_y(), point.get_y())};
+      }
+      const double span = ManhattanDbu(bounds.get_lower_left(), bounds.get_upper_right());
+      const double outside = outsideSpanDbu(bounds, child.driver->output);
+      // The longest allowed move crosses the whole sink box and reaches the farthest allowed edge.
+      _own_budgets_dbu[member] = std::min(_own_budgets_dbu[member], outside + span + std::max(outside, span));
+    }
+    _pull_budgets_dbu[member] = _own_budgets_dbu[member];
+    if (trunk) {
+      const auto strongest = std::find_if(timing.masters().rbegin(), timing.masters().rend(), [&](const auto& master) -> bool {
+        return master.driver.liberty.timing_arc.negative_unate == current.driver.liberty.timing_arc.negative_unate;
+      });
+      if (strongest != timing.masters().rend()) {
+        _pull_budgets_dbu[member] = std::max(_pull_budgets_dbu[member], pullBudgetDbu(*child.driver, *strongest, routing, loads));
+      }
+    }
+  }
+}
+
+auto ClusterHuddler::huddleCluster(const LoadGroup& members, const DriverPlacement& placement, Polarity upstream_polarity, bool extend_leaves) const
+    -> std::optional<PlacedCluster>
+{
+  if (_pull_budgets_dbu.empty()) {
+    return std::nullopt;
+  }
+  const auto point = [&](auto member) { return _nodes[_ids[member]].load.access_geom.point; };
+  auto low = point(members.front());
+  auto high = low;
+  std::vector<ClockLoad> original_loads;
+  original_loads.reserve(members.size());
+  for (const auto member : members) {
+    const auto p = point(member);
+    low = {std::min(low.get_x(), p.get_x()), std::min(low.get_y(), p.get_y())};
+    high = {std::max(high.get_x(), p.get_x()), std::max(high.get_y(), p.get_y())};
+    original_loads.push_back(_nodes[_ids[member]].load);
+  }
+  const Point<int> target{std::midpoint(low.get_x(), high.get_x()), std::midpoint(low.get_y(), high.get_y())};
+  struct MovableChild
+  {
+    std::size_t index;
+    const DriverChoice* original;
+    std::vector<ClockLoad> loads;
+    bool trunk;
+    Rect<int> child_bounds;
+  };
+  std::vector<MovableChild> movable;
+  for (std::size_t index = 0U; index < members.size(); ++index) {
+    const auto member = members[index];
+    if (std::max(_pull_budgets_dbu[member], extend_leaves ? _electrical_budgets_dbu[member] : 0.0) < 1.0 || point(member) == target) {
+      continue;
+    }
+    const auto& child = _nodes[_ids[member]];
+    auto& entry = movable.emplace_back(MovableChild{index, &*child.driver, {}, !drivesTerminal(_nodes, child), {}});
+    auto lower = _nodes[child.children.front()].load.access_geom.point;
+    auto upper = lower;
+    entry.loads.reserve(child.children.size());
+    for (const auto grandchild : child.children) {
+      const auto& load = _nodes[grandchild].load;
+      entry.loads.push_back(load);
+      const auto& p = load.access_geom.point;
+      lower = {std::min(lower.get_x(), p.get_x()), std::min(lower.get_y(), p.get_y())};
+      upper = {std::max(upper.get_x(), p.get_x()), std::max(upper.get_y(), p.get_y())};
+    }
+    entry.child_bounds = {lower, upper};
+  }
+  if (movable.empty()) {
+    return std::nullopt;
+  }
+
+  for (const bool allow_trunk_upsize : {false, true}) {
+    const auto budget_for = [&](std::size_t member) {
+      const auto budget = allow_trunk_upsize ? _pull_budgets_dbu[member] : _own_budgets_dbu[member];
+      return extend_leaves ? std::max(budget, _electrical_budgets_dbu[member]) : budget;
+    };
+    if (allow_trunk_upsize && std::ranges::none_of(movable, [&](const auto& child) {
+          const auto member = members[child.index];
+          return child.trunk && _pull_budgets_dbu[member] > _own_budgets_dbu[member];
+        })) {
+      break;
+    }
+    if (_dbu_per_um > 0.0 && _max_hard_cap_pf > 0.0) {
+      double pin_cap = 0.0;
+      bool has_built = false;
+      double opt_min_x = std::numeric_limits<double>::infinity();
+      double opt_max_x = -opt_min_x;
+      double opt_min_y = opt_min_x;
+      double opt_max_y = opt_max_x;
+      for (const auto member : members) {
+        const auto& load = _nodes[_ids[member]].load;
+        pin_cap += load.pin_cap_pf;
+        has_built = has_built || load.kind == LoadKind::kBuiltBuffer;
+        const auto p = load.access_geom.point;
+        const double budget = budget_for(member);
+        const double move = std::min(budget, ManhattanDbu(p, target));
+        const double ox = p.get_x() < target.get_x() ? std::min<double>(target.get_x(), p.get_x() + move) : std::max<double>(target.get_x(), p.get_x() - move);
+        const double oy = p.get_y() < target.get_y() ? std::min<double>(target.get_y(), p.get_y() + move) : std::max<double>(target.get_y(), p.get_y() - move);
+        opt_min_x = std::min(opt_min_x, ox);
+        opt_max_x = std::max(opt_max_x, ox);
+        opt_min_y = std::min(opt_min_y, oy);
+        opt_max_y = std::max(opt_max_y, oy);
+      }
+      const double opt_hpwl_um = ((opt_max_x - opt_min_x) + (opt_max_y - opt_min_y)) / _dbu_per_um;
+      if (pin_cap > _max_hard_cap_pf
+          || (has_built && _min_full_track_cap_per_um > 0.0 && pin_cap + opt_hpwl_um * _min_full_track_cap_per_um > _max_hard_cap_pf)) {
+        continue;
+      }
+    }
+    const auto move = [&](const MovableChild& child, double step) -> std::optional<DriverChoice> {
+      const auto& original = *child.original;
+      const auto origin = original.load.access_geom.point;
+      const auto desired = PullToward(origin, target, step);
+      if (desired == origin) {
+        return std::nullopt;
+      }
+      // Legalization anchors the output, while the parent reaches the input.
+      const auto translate = [](int output, int input, int desired_input) -> int {
+        const auto shifted = static_cast<int64_t>(output) + desired_input - input;
+        return static_cast<int>(std::clamp<int64_t>(shifted, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+      };
+      const Point<int> anchor{translate(original.output.get_x(), origin.get_x(), desired.get_x()),
+                              translate(original.output.get_y(), origin.get_y(), desired.get_y())};
+      const auto& box = child.child_bounds;
+      // Keep leaf pull on the scale of the cluster it serves.
+      const double leaf_extension_dbu = std::max(outsideSpanDbu(box, original.output), ManhattanDbu(box.get_lower_left(), box.get_upper_right()));
+      if (!extend_leaves && !child.trunk && outsideSpanDbu(box, anchor) > leaf_extension_dbu) {
+        return std::nullopt;
+      }
+      auto driver = allow_trunk_upsize && child.trunk ? placement.selectRobustAt(child.loads, original.load.polarity, anchor)
+                                                      : placement.repositionRobustAt(original, child.loads, anchor);
+      if (driver && driver->pin_access_detours <= original.pin_access_detours) {
+        const auto moved = driver->load.access_geom.point;
+        const auto& master = *driver->master;
+        const auto hard_cap = LoadConstrainedCap(master.hard_cap_pf, master.driver.output_limits.cap_forced, child.loads);
+        if (driver->route.fullTrackLoadPf() <= hard_cap && ManhattanDbu(origin, moved) <= step && ManhattanDbu(moved, target) < ManhattanDbu(origin, target)
+            && (extend_leaves || child.trunk || outsideSpanDbu(box, driver->output) <= leaf_extension_dbu)) {
+          return driver;
+        }
+      }
+      return std::nullopt;
+    };
+
+    std::vector<double> max_steps;
+    max_steps.reserve(movable.size());
+    auto max_loads = original_loads;
+    std::vector<PulledChild> max_pulls;
+    double max_child_area = 0.0;
+    double max_cell_step_dbu = _min_step_dbu;
+    for (const auto& child : movable) {
+      const auto member = members[child.index];
+      const double budget = budget_for(member);
+      const auto& geom = child.original->placement.geometry;
+      const double child_step_floor = std::max(_min_step_dbu, static_cast<double>(std::min(geom.width_dbu, geom.height_dbu)));
+      max_cell_step_dbu = std::max(max_cell_step_dbu, static_cast<double>(geom.width_dbu + geom.height_dbu));
+      double hi = std::min(budget, ManhattanDbu(point(member), target));
+      double lo = 0.0;
+      auto furthest = move(child, hi);
+      if (furthest) {
+        lo = hi;
+      } else {
+        while (hi - lo > child_step_floor) {
+          const auto mid = std::midpoint(lo, hi);
+          if (auto trial = move(child, mid)) {
+            lo = mid;
+            furthest = std::move(trial);
+          } else {
+            hi = mid;
+          }
+        }
+      }
+      max_steps.push_back(lo);
+      if (furthest) {
+        max_child_area += furthest->master->driver.liberty.area_um2;
+        max_loads[child.index] = furthest->load;
+        max_pulls.push_back({member, std::move(*furthest)});
+      } else {
+        max_child_area += child.original->master->driver.liberty.area_um2;
+      }
+    }
+    if (max_pulls.empty()) {
+      continue;
+    }
+    auto parent = placement.select(max_loads, upstream_polarity);
+    if (!parent) {
+      continue;
+    }
+    const auto best_area = max_child_area + parent->master->driver.liberty.area_um2;
+    const auto best_arrival = parent->load.arrival_max_ns;
+    PlacedCluster best{members, std::move(parent), std::move(max_pulls)};
+    const auto max_budget_dbu = std::ranges::max(max_steps);
+    double lo = 0.0;
+    double hi = 1.0;
+    while ((hi - lo) * max_budget_dbu > max_cell_step_dbu) {
+      const auto mid = std::midpoint(lo, hi);
+      auto trial_loads = original_loads;
+      std::vector<PulledChild> pulls;
+      double area = 0.0;
+      for (std::size_t i = 0U; i < movable.size(); ++i) {
+        const auto& child = movable[i];
+        // A failed smaller move leaves this child at its original pose.
+        if (auto moved = move(child, mid * max_steps[i])) {
+          area += moved->master->driver.liberty.area_um2;
+          trial_loads[child.index] = moved->load;
+          pulls.push_back({members[child.index], std::move(*moved)});
+        } else {
+          area += child.original->master->driver.liberty.area_um2;
+        }
+      }
+      auto trial = placement.select(trial_loads, upstream_polarity);
+      if (trial && area + trial->master->driver.liberty.area_um2 <= best_area && trial->load.arrival_max_ns <= best_arrival) {
+        hi = mid;
+        best.driver = std::move(trial);
+        best.pulled_children = std::move(pulls);
+      } else {
+        lo = mid;
+      }
+    }
+    return best;
+  }
+  return std::nullopt;
+}
+
 auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel& timing, const RouteEstimator& routing, const DriverPlacement& placement,
-                       const ClusterLevelOptions& options, AssignmentWork& work) -> std::optional<std::vector<PlacedCluster>>
+                       const ClusterLevelOptions& options, AssignmentWork& work, const ClusterHuddler* huddler) -> std::optional<std::vector<PlacedCluster>>
 {
   if (loads.empty()) {
     return std::vector<PlacedCluster>{};
@@ -699,39 +1404,123 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
     }
   }
   const LeafSizing sizing{minimum_area};
-  auto pending = AssignClockLoads(loads, routing, *capacity, options.max_fanout, options.minimum_clusters, work);
-  std::vector<PlacedCluster> result;
-  while (!pending.empty()) {
-    auto members = std::move(pending.back());
-    pending.pop_back();
-    if (members.size() == 1U && !invert && !terminal(loads[members.front()])) {
-      result.push_back({std::move(members), std::nullopt});
-      continue;
-    }
-    if (auto driver = select(loads, members, placement, options.upstream_polarity)) {
-      if (members.size() >= 2U && sizing.upsized(*driver)
-          && (all_terminal || std::ranges::all_of(members, [&](auto id) -> bool { return terminal(loads[id]); }))) {
-        if (auto leaves = splitLeaf(loads, members, *driver, placement, options.upstream_polarity)) {
-          pending.push_back(std::move(leaves->back()));
-          pending.push_back(std::move(leaves->front()));
+  const auto pull_budgets_dbu = huddler ? huddler->pullBudgetsDbu() : std::span<const double>{};
+  const auto started = std::chrono::steady_clock::now();
+  auto pending = AssignClockLoads(loads, routing, *capacity, options.max_fanout, options.minimum_clusters, work, pull_budgets_dbu);
+  const auto assigned = std::chrono::steady_clock::now();
+  const auto needs_driver = [&](const auto& members) -> bool { return members.size() != 1U || invert || terminal(loads[members.front()]); };
+  struct CertifiedGroup
+  {
+    std::vector<PlacedCluster> clusters;
+    std::vector<PulledChild> pulled_children;
+    bool success = true;
+  };
+  const auto certify = [&](LoadGroup root) -> CertifiedGroup {
+    CertifiedGroup certified;
+    std::vector<LoadGroup> groups;
+    groups.push_back(std::move(root));
+    while (!groups.empty()) {
+      auto members = std::move(groups.back());
+      groups.pop_back();
+      if (!needs_driver(members)) {
+        certified.clusters.push_back({std::move(members), std::nullopt});
+        continue;
+      }
+      auto driver = select(loads, members, placement, options.upstream_polarity);
+      if (driver) {
+        if (members.size() >= 2U && sizing.upsized(*driver)
+            && (all_terminal || std::ranges::all_of(members, [&](auto id) -> bool { return terminal(loads[id]); }))) {
+          if (auto leaves = splitLeaf(loads, members, *driver, placement, options.upstream_polarity)) {
+            groups.push_back(std::move(leaves->back()));
+            groups.push_back(std::move(leaves->front()));
+            continue;
+          }
+        }
+        certified.clusters.push_back({std::move(members), std::move(driver)});
+        continue;
+      }
+      if (members.size() <= 1U) {
+        certified.success = false;
+        break;
+      }
+      if (huddler) {
+        auto huddled = huddler->huddleCluster(members, placement, options.upstream_polarity);
+        if (!huddled) {
+          huddled = huddler->huddleCluster(members, placement, options.upstream_polarity, true);
+        }
+        if (huddled) {
+          std::ranges::move(huddled->pulled_children, std::back_inserter(certified.pulled_children));
+          certified.clusters.push_back({std::move(huddled->members), std::move(huddled->driver)});
           continue;
         }
       }
-      result.push_back({std::move(members), std::move(driver)});
-      continue;
+      auto halves = split(loads, members, routing);
+      groups.push_back(std::move(halves.back()));
+      groups.push_back(std::move(halves.front()));
     }
-    if (members.size() <= 1U) {
+    return certified;
+  };
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+  std::vector<CertifiedGroup> certified(pending.size());
+  std::vector<std::exception_ptr> errors(pending.size());
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && pending.size() > 1U)
+  for (std::ptrdiff_t index = 0; index < std::ssize(pending); ++index) {
+    try {
+      certified[index] = certify(std::move(pending[index]));
+    } catch (...) {
+      errors[index] = std::current_exception();
+    }
+  }
+  std::vector<PlacedCluster> result;
+  std::vector<PulledChild> pulled_children;
+  // Match the original depth-first stack order before mutating shared groups.
+  for (auto index = certified.size(); index > 0U; --index) {
+    auto& group = certified[index - 1U];
+    if (errors[index - 1U]) {
+      std::rethrow_exception(errors[index - 1U]);
+    }
+    if (!group.success) {
       return std::nullopt;
     }
-    auto halves = split(loads, members, routing);
-    pending.push_back(std::move(halves.back()));
-    pending.push_back(std::move(halves.front()));
+    std::ranges::move(group.clusters, std::back_inserter(result));
+    std::ranges::move(group.pulled_children, std::back_inserter(pulled_children));
   }
-  repair(loads, result, placement, routing, options, all_terminal, sizing, timing.stageDelay());
-  rebalance(loads, result, placement, routing, options, sizing, all_terminal);
+  // Any post-split repair must price the same child poses that AppendCluster
+  // will use, including when a pulled child changes groups.
+  std::vector<ClockLoad> effective_loads;
+  if (!pulled_children.empty()) {
+    effective_loads.assign(loads.begin(), loads.end());
+    for (const auto& child : pulled_children) {
+      effective_loads[child.member] = child.driver.load;
+    }
+    loads = effective_loads;
+  }
+  const auto certified_at = std::chrono::steady_clock::now();
+  const PlacementBounds limits(timing, routing);
+  repair(loads, result, placement, routing, options, all_terminal, sizing, timing.stageDelay(), limits);
+  const auto repaired = std::chrono::steady_clock::now();
+  rebalance(loads, result, placement, routing, options, sizing, all_terminal, limits);
+  const auto rebalanced = std::chrono::steady_clock::now();
+  if (!pulled_children.empty()) {
+    std::vector<PlacedCluster*> owners(loads.size());
+    for (auto& cluster : result) {
+      for (const auto member : cluster.members) {
+        owners[member] = &cluster;
+      }
+    }
+    for (auto& child : pulled_children) {
+      owners[child.member]->pulled_children.push_back(std::move(child));
+    }
+  }
   if (all_terminal) {
     splitStretchedLeaves(loads, result, placement, routing, options.upstream_polarity, minimum_input_cap);
   }
+  CTSLOG.info(Loc::current(), "Clock cluster level: loads=", loads.size(), ", clusters=", result.size(),
+              ", assignment_s=", std::chrono::duration<double>(assigned - started).count(),
+              ", certification_s=", std::chrono::duration<double>(certified_at - assigned).count(),
+              ", repair_s=", std::chrono::duration<double>(repaired - certified_at).count(),
+              ", rebalance_s=", std::chrono::duration<double>(rebalanced - repaired).count(),
+              ", leaf_split_s=", std::chrono::duration<double>(std::chrono::steady_clock::now() - rebalanced).count());
   return result;
 }
 

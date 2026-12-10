@@ -26,6 +26,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -73,7 +74,7 @@ struct FastStaRcSegment
   auto operator==(const FastStaRcSegment&) const -> bool = default;
 };
 
-enum class FastStaTimingCheckKind
+enum class FastStaTimingCheckKind : std::uint8_t
 {
   kSetup,
   kHold
@@ -247,6 +248,28 @@ struct FastStaPowerSummary
   std::size_t unknown_gate_activity_count = 0U;
 };
 
+struct FastStaGateResizeTarget
+{
+  std::string clock_pin;
+  std::string output_pin;
+  std::vector<std::string> control_pins;
+  std::optional<bool> combinational_active_clock_level;
+  std::optional<bool> combinational_active_control_level;
+  std::vector<std::string> changed_instances;
+};
+
+struct FastStaGateResizeMeasurements
+{
+  std::map<std::string, double> arrival_ns;
+  std::map<std::string, double> electrical_excess;
+  std::map<std::string, double> pulse_margin_ns;
+  std::map<std::string, double> slack_ns;
+  std::map<std::string, double> hold_slack_ns;
+  std::map<std::string, double> directed_skew_ns;
+  double gate_load_cap_excess_pf = 0.0;
+  auto operator==(const FastStaGateResizeMeasurements&) const -> bool = default;
+};
+
 struct FastStaTimingUncertainty
 {
   double model_ns = 0.0;
@@ -277,6 +300,8 @@ struct FastStaTimingRelationFact
   double required_ns = 0.0;
   double requirement_ns = 0.0;
   bool clock_gating = false;
+  FastStaTransition reference_transition = FastStaTransition::kRise;
+  bool asynchronous = false;
   bool output_delay = false;
   double adverse_clock_skew_ns = 0.0;
 };
@@ -296,6 +321,12 @@ struct FastStaClockPathLimits
 {
   std::vector<std::string> pins;
   std::vector<FastStaClockPathLimit> checks;
+};
+
+struct FastStaClockPathCapture
+{
+  std::string_view clock_name;
+  FastStaClockPathLimits limits;
 };
 
 enum class FastStaAnalysisKind
@@ -344,6 +375,9 @@ struct FastStaEnvironment
   Wrapper* wrapper = nullptr;
   int32_t dbu_per_um = 0;
   int routing_layer = 0;
+  // The configured clock stack is passed to the physical query so the
+  // layered and affine paths use the same layer authority.
+  std::vector<unsigned> clock_layers;
   std::optional<double> wire_width_um = std::nullopt;
   double root_input_slew_ns = 0.0;
   std::optional<double> max_cap_pf = std::nullopt;
@@ -382,6 +416,14 @@ struct FastStaBuildInput
   // Explicit CTS physical-clock view; graph-only callers default to SDC's
   // ideal/propagated declarations. This does not mutate the owned SDC snapshot.
   bool propagate_all_clocks = false;
+  bool read_live_timing_graph = false;
+  // The synthesis input needs clock timing and power. Its logic timing is
+  // evaluated on the first legalized clock tree.
+  bool defer_logic_timing = false;
+  bool use_design_clock_order = false;
+  bool collect_clock_scopes = false;
+  // A caller that owns the input snapshot can release it after the final import.
+  std::function<void()> release_timing_graph = {};
 };
 
 struct FastStaBuildResult

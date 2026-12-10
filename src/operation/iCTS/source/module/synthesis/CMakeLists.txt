@@ -4,7 +4,7 @@ add_subdirectory(realization)
 add_subdirectory(clustering)
 add_subdirectory(optimization)
 
-add_library(icts_source_module_synthesis STATIC Synthesis.cc)
+add_library(icts_source_module_synthesis STATIC Synthesis.cc conditioning/ClockGateResize.cc)
 
 target_link_libraries(
   icts_source_module_synthesis

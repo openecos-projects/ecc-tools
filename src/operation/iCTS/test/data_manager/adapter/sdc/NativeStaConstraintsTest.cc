@@ -20,6 +20,7 @@
  */
 #include <algorithm>
 #include <any>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -57,6 +58,7 @@
 #include "liberty/LibertyCell.hpp"
 #include "liberty/LibertyLibrary.hpp"
 #include "network/Network.hpp"
+#include "sdc/Sdc.hpp"
 
 namespace icts_test {
 namespace {
@@ -449,6 +451,97 @@ TEST_F(NativeStaConstraintsTestInterface, ConstraintInitializationLinksButDoesNo
   ASSERT_EQ(snapshot.clocks.size(), 1U);
   EXPECT_EQ(snapshot.clocks.front().clock_name, "C");
   EXPECT_EQ(snapshot.clocks.front().targets.front().name, "clk");
+}
+
+TEST_F(NativeStaConstraintsTestInterface, PortConstraintsMatchLinkedNetworkAndRetainTimingFacts)
+{
+  const auto path = (_directory / "port_timing.sdc").string();
+  std::ofstream(path) << R"sdc(
+create_clock -name C -period 10 [get_ports clk]
+create_clock -name V -period 12
+set inputs [remove_from_collection [all_inputs] [get_ports clk]]
+set_input_delay 0.5 -max -rise -clock V -add_delay $inputs
+set_output_delay 0.8 -min -fall -clock C [all_outputs]
+set_multicycle_path 4 -setup -end -from [all_inputs] -to [all_outputs]
+set_multicycle_path 3 -hold -end -from [all_inputs] -to [all_outputs]
+set_false_path -rise_from [get_ports extra] -through [get_ports mode] -fall_through [get_ports clk] -to [all_outputs]
+set_clock_groups -asynchronous -group [get_clocks C] -group [get_clocks V]
+set_clock_uncertainty -setup 0.2 [get_clocks C]
+set_clock_uncertainty -hold -rise_from [get_clocks V] -fall_to [get_clocks C] 0.1
+set_load -max 0.02 [all_outputs]
+set_load -min 0.01 [all_outputs]
+foreach name {C V} {
+  set timing_clock [get_clocks $name]
+  set_max_transition 0.5 -clock_path $timing_clock
+  set_max_transition 0.7 -data_path $timing_clock
+}
+set_max_capacitance -force 0.4 [get_ports out]
+set_timing_derate -late 1.0
+set_timing_derate -early 0.95
+set_max_fanout 8 [current_design]
+)sdc";
+  dmInst->get_config().get_sdc_path() = path;
+  const std::map<std::string, std::any> config{{"-temp_directory_path", _directory.string()}, {"-thread_number", int32_t{1}}};
+  auto& sta = ista::STAInterface::getInst();
+  std::string diagnostic;
+  ASSERT_TRUE(sta.tryInitConstraints(config, diagnostic)) << diagnostic;
+  const auto linked = icts::IstaConstraintReader::snapshot(STADM.getDatabase());
+  const auto linked_derates = STADM.getDatabase().sdc().timingDerates().entries();
+  const auto loads = [](const auto& sdc) {
+    const auto& port = sdc.get_port_constraint_map().at("out");
+    return std::array{port.get_load(ista::AnalysisType::kMin, ista::TransType::kRise), port.get_load(ista::AnalysisType::kMax, ista::TransType::kRise)};
+  };
+  const auto linked_loads = loads(STADM.getDatabase().sdc());
+  sta.destroySTA();
+
+  ASSERT_TRUE(sta.tryInitConstraints(config, diagnostic, true)) << diagnostic;
+  EXPECT_TRUE(STADM.hasDeferredSdcNetwork());
+  EXPECT_EQ(STADM.sdcNetworkRequests(), 0U);
+  EXPECT_TRUE(STADM.firstSdcNetworkPromotionCommand().empty());
+  EXPECT_EQ(STADM.getDatabase().sdc().timingDerates().entries(), linked_derates);
+  EXPECT_FALSE(linked_derates.empty());
+  EXPECT_EQ(loads(STADM.getDatabase().sdc()), linked_loads);
+  EXPECT_EQ(linked_loads, (std::array{0.01, 0.02}));
+  EXPECT_TRUE(STADM.getDatabase().network().instances().empty());
+  const auto ports = icts::IstaConstraintReader::snapshot(STADM.getDatabase());
+  sta.destroySTA();
+  EXPECT_EQ(ports, linked);
+  ASSERT_EQ(ports.io_delays.size(), 3U);
+  EXPECT_EQ(ports.io_delays.front().clock_name, "V");
+  EXPECT_DOUBLE_EQ(ports.io_delays.front().delay_ns, 0.5);
+  const auto setup = std::ranges::find_if(ports.path_exceptions, [](const auto& path) { return path.setup_multiplier == 4; });
+  ASSERT_NE(setup, ports.path_exceptions.end());
+  EXPECT_TRUE(setup->setup_use_end_clock);
+  const auto hold = std::ranges::find_if(ports.path_exceptions, [](const auto& path) { return path.hold_multiplier == 3; });
+  ASSERT_NE(hold, ports.path_exceptions.end());
+  EXPECT_TRUE(hold->hold_use_end_clock);
+  const auto& through = ports.path_exceptions.back().through;
+  ASSERT_EQ(through.size(), 2U);
+  ASSERT_EQ(through[0].objects.size(), 1U);
+  ASSERT_EQ(through[1].objects.size(), 1U);
+  EXPECT_EQ(through[0].objects[0], (icts::SdcObjectRef{icts::SdcObjectKind::kPort, "mode"}));
+  EXPECT_EQ(through[1].objects[0], (icts::SdcObjectRef{icts::SdcObjectKind::kPort, "clk"}));
+  EXPECT_EQ(through[1].transition, icts::SdcTransition::kFall);
+  ASSERT_EQ(ports.clocks.size(), 2U);
+  EXPECT_DOUBLE_EQ(ports.clocks.front().setup_uncertainty_ns, 0.2);
+  ASSERT_EQ(ports.clock_groups.size(), 1U);
+  EXPECT_EQ(ports.clock_groups.front().groups, (std::vector<std::set<std::string>>{{"C"}, {"V"}}));
+  ASSERT_EQ(ports.clock_uncertainties.size(), 1U);
+  EXPECT_EQ(ports.clock_uncertainties.front().to_transition, icts::SdcTransition::kFall);
+}
+
+TEST_F(NativeStaConstraintsTestInterface, RecordsFirstFullNetworkPromotion)
+{
+  const auto path = (_directory / "promotion.sdc").string();
+  std::ofstream(path) << "get_ports clk\nget_nets *\nget_cells *\n";
+  dmInst->get_config().get_sdc_path() = path;
+  auto& sta = ista::STAInterface::getInst();
+  std::string diagnostic;
+  ASSERT_TRUE(sta.tryInitConstraints({{"-temp_directory_path", _directory.string()}, {"-thread_number", int32_t{1}}}, diagnostic, true)) << diagnostic;
+  EXPECT_FALSE(STADM.hasDeferredSdcNetwork());
+  EXPECT_EQ(STADM.sdcNetworkRequests(), 1U);
+  EXPECT_EQ(STADM.firstSdcNetworkPromotionCommand(), "get_nets");
+  sta.destroySTA();
 }
 
 TEST_F(NativeStaConstraintsTestInterface, RejectsAStaleSharedLibertyGenerationWithoutCreatingSession)

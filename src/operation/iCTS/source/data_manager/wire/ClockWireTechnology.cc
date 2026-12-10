@@ -307,11 +307,27 @@ auto ClockWireOccupancyMap::querySegmentOccupancy(const ClockWireRect& segment) 
   const TileAxis y_axis{_die.ymin, _die.ymax, _rows};
   const auto [min_column, max_column] = x_axis.range(segment.xmin, segment.xmax);
   const auto [min_row, max_row] = y_axis.range(segment.ymin, segment.ymax);
+  const auto make_fraction = [](const TileAxis& axis, int64_t low, int64_t high) {
+    const auto first = axis.scaled(low);
+    const auto last = axis.scaled(high);
+    const bool point = low == high;
+    const bool point_in_die = point && low >= axis.low && low <= axis.high;
+    return [first, last, point, point_in_die](int tile) -> long double {
+      if (point) {
+        return point_in_die ? 1.0L : 0.0L;
+      }
+      return std::max(0.0L, std::min(last, static_cast<long double>(tile + 1)) - std::max(first, static_cast<long double>(tile))) / (last - first);
+    };
+  };
+  const auto x_fraction = make_fraction(x_axis, segment.xmin, segment.xmax);
+  const auto y_fraction = make_fraction(y_axis, segment.ymin, segment.ymax);
+  // Clock capacitance reports depend on the original row-major, weighted
+  // additions. Factor out coordinate scaling while preserving that order.
   ClockWireOccupancy result;
   for (int row = min_row; row <= max_row; ++row) {
-    const auto y_fraction = y_axis.fraction(segment.ymin, segment.ymax, row);
+    const auto y_weight = y_fraction(row);
     for (int column = min_column; column <= max_column; ++column) {
-      const auto weight = static_cast<double>(y_fraction * x_axis.fraction(segment.xmin, segment.xmax, column));
+      const auto weight = static_cast<double>(y_weight * x_fraction(column));
       const auto& tile = _tiles[tileIndex(column, row, _columns)];
       result.horizontal += tile.horizontal * weight;
       result.vertical += tile.vertical * weight;
@@ -333,16 +349,15 @@ auto DescribeClockWireCoupling(const ClockWireTechnology& technology, std::size_
           .edge_capacitance_pf_per_um = layer.edge_capacitance_pf_per_um,
           .sidewall_capacitance_pf_per_um = sidewall,
           .horizontal = layer.horizontal,
-          .above_horizontal = index + 1 < technology.layers.size() ? std::optional{technology.layers[index + 1].horizontal} : std::nullopt,
-          .below_horizontal = index > 0 ? std::optional{technology.layers[index - 1].horizontal} : std::nullopt};
+          .above_horizontal = index + 1 < technology.layers.size() ? std::optional{technology.layers[index + 1].horizontal} : std::nullopt};
 }
 
 auto MeasureClockWireCoupling(const ClockWireCouplingLayer& layer, const ClockWireOccupancy& occupancy, long double area_um2, long double perimeter_um)
     -> ClockWireCoupling
 {
-  const auto adjacent = [&](std::optional<bool> horizontal) -> double { return horizontal ? occupancy.forDirection(*horizontal) : 0.0; };
   const auto area_cap = static_cast<double>(area_um2 * layer.area_capacitance_pf_per_um2);
-  return {.vertical_pf = (adjacent(layer.above_horizontal) + adjacent(layer.below_horizontal)) * area_cap,
+  // The base area capacitance already accounts for the bottom face.
+  return {.vertical_pf = layer.above_horizontal ? occupancy.forDirection(*layer.above_horizontal) * area_cap : 0.0,
           .coplanar_pf = occupancy.forDirection(layer.horizontal) * static_cast<double>(perimeter_um * layer.sidewall_capacitance_pf_per_um)};
 }
 

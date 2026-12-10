@@ -76,7 +76,9 @@ class ClockTopologySynthesis
         _valid_sinks(input.valid_sinks),
         _net_sink_groups(input.net_sink_groups),
         _timing_owner(input.timing_owner),
-        _build_shared_net(input.build_shared_net)
+        _build_shared_net(input.build_shared_net),
+        _deferred_requests(input.deferred_requests),
+        _deferred_builds(input.deferred_builds)
   {
   }
 
@@ -99,10 +101,15 @@ class ClockTopologySynthesis
     auto* root_net = group_sinks.empty() || group_sinks.front() == nullptr ? nullptr : group_sinks.front()->get_net();
     if (root_net == nullptr || root_net->get_driver() == nullptr || _build_shared_net == nullptr || _timing_owner == nullptr) {
       _synthesis_status->append(*_clock, SynthesisStatus::kFailed, sink_domain, _valid_sinks, group_sinks.size(), "shared-net domain unavailable");
-      ClockTopology::resetClockTopology(*_design, *_clock);
+      if (_deferred_requests == nullptr) {
+        ClockTopology::resetClockTopology(*_design, *_clock);
+      }
       return false;
     }
     if (_design->dont_touch_nets().contains(root_net->get_name())) {
+      if (_deferred_requests != nullptr) {
+        return true;
+      }
       CTSLOG.info(Loc::current(), "Topology: preserve dont_touch clock net \"", root_net->get_name(), "\" on clock \"", _clock->get_clock_name(), "\".");
       _synthesis_status->append(*_clock, SynthesisStatus::kFinished, sink_domain, _valid_sinks, group_sinks.size(), "dont_touch_net_preserved");
       return true;
@@ -110,25 +117,40 @@ class ClockTopologySynthesis
     if (_wrapper != nullptr && _wrapper->isPreexistingRoutedNet(root_net->get_name())) {
       const auto reason = "preexisting_routed_clock_net_unsupported:" + root_net->get_name();
       _synthesis_status->append(*_clock, SynthesisStatus::kFailed, sink_domain, _valid_sinks, group_sinks.size(), reason);
-      ClockTopology::resetClockTopology(*_design, *_clock);
+      if (_deferred_requests == nullptr) {
+        ClockTopology::resetClockTopology(*_design, *_clock);
+      }
       return false;
     }
 
-    topology::SourceNetSideEffectGuard root_net_side_effects(*root_net, root_net->get_driver(), {});
-    auto build = _build_shared_net({
+    ClockBuildRequest request{
         .wrapper = _wrapper,
         .config = _config,
         .fast_sta = _fast_sta,
         .timing_context = _clock_timing_context,
         .timing_owner = _timing_owner,
+        .design = _design,
         .root_net = root_net,
         .sinks = group_sinks,
         .name_prefix = net_prefix,
-    });
+    };
+    if (_deferred_requests != nullptr) {
+      _deferred_requests->push_back(std::move(request));
+      return true;
+    }
+    topology::SourceNetSideEffectGuard root_net_side_effects(*root_net, root_net->get_driver(), {});
+    auto build = _deferred_builds == nullptr ? _build_shared_net(request) : std::move(_deferred_builds->at(_next_build++));
     std::string failure_reason;
     if (!build.summary.success || build.output.tree_output.root_input_pins.empty()) {
       failure_reason = build.summary.failure_reason.empty() ? "shared-net topology build has no root inputs" : build.summary.failure_reason;
     } else {
+      if (_deferred_builds != nullptr) {
+        for (const auto& net : build.output.inserted_nets) {
+          for (auto* load : net->get_loads()) {
+            load->set_net(net.get());
+          }
+        }
+      }
       topology::ReconnectExistingNet({
           .net = root_net,
           .driver = root_net->get_driver(),
@@ -168,9 +190,12 @@ class ClockTopologySynthesis
   SynthesisTraceSummary* _summary = nullptr;
   SynthesisStatus* _synthesis_status = nullptr;
   std::size_t _valid_sinks = 0U;
-  std::vector<std::vector<Pin*>> _net_sink_groups;
+  std::span<const std::vector<Pin*>> _net_sink_groups;
   const Clock* _timing_owner;
   decltype(ClockTopologyInput::build_shared_net) _build_shared_net;
+  std::vector<ClockBuildRequest>* _deferred_requests;
+  std::vector<ClockBuildResult>* _deferred_builds;
+  std::size_t _next_build = 0U;
 };
 
 }  // namespace

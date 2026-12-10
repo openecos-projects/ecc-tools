@@ -25,8 +25,8 @@
 
 #include <algorithm>
 #include <array>
+#include <boost/container/small_vector.hpp>
 #include <cstddef>
-#include <vector>
 
 #include "FastSTAClockState.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
@@ -35,7 +35,7 @@ namespace icts::fast_sta {
 
 struct ArcIndexSelection
 {
-  std::vector<std::size_t> indexes;
+  boost::container::small_vector<std::size_t, 4U> indexes;
   std::size_t fallback_count = 0U;
   std::size_t extrema_bundle_count = 0U;
 };
@@ -44,22 +44,16 @@ template <typename Predicate>
 auto SelectArcIndexes(const FastStaLibertyCell& cell, Predicate predicate) -> ArcIndexSelection
 {
   ArcIndexSelection selection;
-  std::array<std::vector<std::size_t>, 4U> indexes_by_sense;
+  std::array<bool, 4U> conditional_by_sense{};
   for (std::size_t index = 0U; index < cell.timing_arcs.size(); ++index) {
     const auto& arc = cell.timing_arcs.at(index);
     if (predicate(arc)) {
       const auto sense_index = (arc.positive_unate ? 1U : 0U) | (arc.negative_unate ? 2U : 0U);
-      indexes_by_sense.at(sense_index).push_back(index);
+      selection.indexes.push_back(index);
+      conditional_by_sense[sense_index] |= arc.conditional;
     }
   }
-  for (const auto& indexes : indexes_by_sense) {
-    if (indexes.empty()) {
-      continue;
-    }
-    selection.indexes.insert(selection.indexes.end(), indexes.begin(), indexes.end());
-    selection.extrema_bundle_count += std::ranges::any_of(indexes, [&](std::size_t index) -> bool { return cell.timing_arcs.at(index).conditional; }) ? 1U : 0U;
-  }
-  std::ranges::sort(selection.indexes);
+  selection.extrema_bundle_count = std::ranges::count(conditional_by_sense, true);
   return selection;
 }
 
@@ -80,8 +74,8 @@ inline auto FindRcTerminalElmore(const FastStaNetParasitic& parasitic, FastStaRc
     return 0.0;
   }
   const auto& rc_node = parasitic.rc_nodes.at(rc_node_id);
-  const auto profiled_delay = rc_node.elmore_delay_ns_by_timing.at(analysis_index).at(transition_index);
-  return parasitic.valid ? profiled_delay : rc_node.elmore_delay_ns;
+  const auto profiled_delay = rc_node.details().elmore_delay_ns_by_timing.at(analysis_index).at(transition_index);
+  return parasitic.valid ? profiled_delay : rc_node.details().elmore_delay_ns;
 }
 
 inline auto FindLoadLibertyCell(const FastStaContext& context, FastStaNodeId node_id) -> const FastStaLibertyCell*
@@ -90,10 +84,10 @@ inline auto FindLoadLibertyCell(const FastStaContext& context, FastStaNodeId nod
     return nullptr;
   }
   const auto& node = context.nodes.at(node_id);
-  if (node.cell_master.empty()) {
+  if (node.cellMaster().empty()) {
     return nullptr;
   }
-  const auto iter = context.liberty_cell_by_master.find(node.cell_master);
+  const auto iter = context.liberty_cell_by_master.find(node.cellMaster());
   return iter == context.liberty_cell_by_master.end() ? nullptr : &iter->second;
 }
 

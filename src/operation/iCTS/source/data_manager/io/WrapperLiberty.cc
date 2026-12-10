@@ -273,19 +273,36 @@ auto queryConfiguredMaxCapBoundaryPf(std::optional<double> configured_max_cap_pf
 
 auto Wrapper::queryParallelWorkerCount() -> std::size_t
 {
-  return static_cast<std::size_t>(std::max(1, dmInst->get_config().get_thread_number()));
+  constexpr int max_workers = 16;
+  return static_cast<std::size_t>(std::clamp(dmInst->get_config().get_thread_number(), 1, max_workers));
+}
+
+auto Wrapper::prepareClockLiberty(const Config& config) -> std::shared_ptr<const idm::RawLibertyGeneration>
+{
+  auto generation = dmInst->get_liberty_generation();
+  const auto& paths = dmInst->get_config().get_lib_paths();
+  _clock_liberty_generation.reset();
+  if (!paths.empty() && (generation == nullptr || generation->get_paths() != paths)) {
+    _clock_liberty_generation = dmInst->loadLiberty(paths, clockLibertyMasters(config));
+  }
+  loadLibertyIfNeeded();
+  return _liberty_generation;
 }
 
 auto Wrapper::loadLibertyIfNeeded() const -> void
 {
-  const auto current_generation = dmInst->get_liberty_generation();
   const auto& configured_paths = dmInst->get_config().get_lib_paths();
+  const auto current_generation
+      = _clock_liberty_generation && _clock_liberty_generation->get_paths() == configured_paths ? _clock_liberty_generation : dmInst->get_liberty_generation();
   if (_liberty_loaded && current_generation == _liberty_generation
       && (_liberty_generation == nullptr ? configured_paths.empty() : _liberty_generation->get_paths() == configured_paths)) {
     return;
   }
   ++_liberty_revision;
   _lib_cell_by_master.clear();
+  _clock_replacement_liberty.clear();
+  _loaded_replacement_signatures.clear();
+  _requested_clock_replacement_masters.clear();
   _liberty_electrical_pins.clear();
   _liberty_generation.reset();
 
@@ -296,7 +313,7 @@ auto Wrapper::loadLibertyIfNeeded() const -> void
     return;
   }
 
-  auto generation = dmInst->get_liberty_generation();
+  auto generation = current_generation;
   if (generation == nullptr || generation->get_paths() != lib_paths) {
     if (!dmInst->readLib(lib_paths)) {
       CTSLOG.warn(Loc::current(), "Wrapper: central Liberty generation load failed; Liberty-backed CTS queries will return empty values.");
@@ -496,9 +513,14 @@ auto Wrapper::queryLibertyElectricalPin(std::string_view master, std::string_vie
       return port_iter->second;
     }
   }
-  const std::string master_key(master);
-  const auto lib_iter = _lib_cell_by_master.find(master_key);
-  auto* cell = lib_iter == _lib_cell_by_master.end() ? nullptr : lib_iter->second;
+  return _liberty_electrical_pins[std::string(master)].emplace(std::string(port), readLibertyElectricalPin(master, port)).first->second;
+}
+
+auto Wrapper::readLibertyElectricalPin(std::string_view master, std::string_view port) const -> LibertyElectricalPin
+{
+  const auto& cells = std::as_const(_lib_cell_by_master);
+  const auto lib_iter = cells.find(std::string(master));
+  auto* cell = lib_iter == cells.end() ? nullptr : lib_iter->second;
   auto* library = cell == nullptr ? nullptr : cell->get_owner_lib();
   LibertyElectricalPin facts;
   if (library != nullptr) {
@@ -514,7 +536,7 @@ auto Wrapper::queryLibertyElectricalPin(std::string_view master, std::string_vie
       facts.max_cap_pf = lib_port->get_port_cap_limit(idb::AnalysisMode::kMax);
     }
   }
-  return _liberty_electrical_pins[master_key].emplace(std::string(port), std::move(facts)).first->second;
+  return facts;
 }
 
 auto Wrapper::queryPinSlewLimit(const Config& config, const Pin* pin) const -> std::optional<double>
@@ -546,6 +568,86 @@ auto Wrapper::queryCellAreaUm2(const std::string& cell_master) const -> std::opt
   const double area_um2
       = (static_cast<double>(idb_master->get_width()) * static_cast<double>(idb_master->get_height())) / (dbu_per_micron_double * dbu_per_micron_double);
   return std::isfinite(area_um2) && area_um2 > 0.0 ? std::optional<double>{area_um2} : std::nullopt;
+}
+
+auto Wrapper::queryLibertyFanoutLoad(const std::string& master, const std::string& port) const -> std::optional<double>
+{
+  constexpr double default_fanout_load = 1.0;  // Same implicit Liberty load as the iSTA reader.
+  if (master.empty()) {
+    return default_fanout_load;
+  }
+  auto* cell = findLibertyCell(master);
+  auto* pin = cell == nullptr ? nullptr : cell->get_cell_port_or_port_bus(port.c_str());
+  if (pin == nullptr || cell->get_owner_lib() == nullptr) {
+    return std::nullopt;
+  }
+  const double value = pin->get_fanout_load().value_or(cell->get_owner_lib()->get_default_fanout_load().value_or(default_fanout_load));
+  return std::isfinite(value) && value >= 0.0 ? std::optional{value} : std::nullopt;
+}
+
+auto Wrapper::queryLibertyFanoutLimit(const std::string& master, const std::string& port) const -> std::optional<double>
+{
+  auto* cell = findLibertyCell(master);
+  auto* pin = cell == nullptr ? nullptr : cell->get_cell_port_or_port_bus(port.c_str());
+  if (pin == nullptr) {
+    return std::nullopt;
+  }
+  auto limit = UsableElectricalLimit(pin->get_max_fanout().value_or(0.0));
+  if (!limit && cell->get_owner_lib() != nullptr) {
+    limit = UsableElectricalLimit(cell->get_owner_lib()->get_default_max_fanout().value_or(0.0));
+  }
+  return limit;
+}
+
+auto Wrapper::queryClockResizePulseMargin(const std::string& master, const std::string& port, bool high, double slew_ns, double other_slew_ns, double width_ns,
+                                          double period_ns) const -> std::optional<double>
+{
+  if (!(width_ns > 0.0) || !(width_ns < period_ns) || !std::isfinite(period_ns)) {
+    return std::nullopt;
+  }
+  if (master.empty()) {
+    return width_ns;
+  }
+  auto* cell = findLibertyCell(master);
+  auto* pin = cell == nullptr ? nullptr : cell->get_cell_port_or_port_bus(port.c_str());
+  if (pin == nullptr || cell->get_owner_lib() == nullptr) {
+    return std::nullopt;
+  }
+  const auto transition = high ? idb::TransType::kRise : idb::TransType::kFall;
+  auto width_limit = pin->get_min_pulse_width(transition).value_or(0.0);
+  auto period_limit = pin->get_min_period().value_or(0.0);
+  for (const auto& set : cell->get_cell_arcs()) {
+    for (const auto& arc : set->get_arcs()) {
+      if (arc == nullptr || arc->isDisableArc() || port != arc->get_snk_port()
+          || (!arc->isMpwArc() && arc->get_timing_type() != idb::LibArc::TimingType::kMinimunPeriod)) {
+        continue;
+      }
+      const auto type = high ? idb::LibTable::TableType::kRiseConstrain : idb::LibTable::TableType::kFallConstrain;
+      auto* model = arc->get_table_model();
+      if (model == nullptr || !model->isCheckModel()) {
+        return std::nullopt;
+      }
+      if (model->getTable(CAST_TYPE_TO_INDEX(type)) == nullptr) {
+        const auto opposite = high ? idb::LibTable::TableType::kFallConstrain : idb::LibTable::TableType::kRiseConstrain;
+        if (model->getTable(CAST_TYPE_TO_INDEX(opposite)) == nullptr) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      auto* library = cell->get_owner_lib();
+      const double scale = library->convert_time_unit_to_ns(1.0);
+      const auto raw = model->gateCheckConstrain(transition, slew_ns / scale, other_slew_ns / scale);
+      if (!raw || !std::isfinite(*raw)) {
+        return std::nullopt;
+      }
+      auto& limit = arc->isMpwArc() ? width_limit : period_limit;
+      limit = std::max(limit, *raw * scale);
+    }
+  }
+  if (!std::isfinite(width_limit) || !std::isfinite(period_limit) || width_limit < 0.0 || period_limit < 0.0) {
+    return std::nullopt;
+  }
+  return std::min(width_ns - width_limit, period_ns - period_limit);
 }
 
 auto Wrapper::queryMasterPinCapacitance(const std::string& master, const std::string& port) const -> std::optional<double>

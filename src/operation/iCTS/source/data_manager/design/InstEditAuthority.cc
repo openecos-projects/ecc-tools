@@ -54,6 +54,9 @@ auto placement_editable(const Inst& inst) -> std::optional<InstEditReason>
 // Only pass-through cells and function-preserving mux edits are eligible.
 auto type_editable(const Inst& inst, InstEditAction action) -> std::optional<InstEditReason>
 {
+  if (action == InstEditAction::kResizeClockGate) {
+    return (inst.is_clock_gate() || inst.is_mux()) ? std::nullopt : std::optional{InstEditReason::kForbiddenTypeClockGate};
+  }
   if (inst.is_clock_gate()) {
     return InstEditReason::kForbiddenTypeClockGate;
   }
@@ -85,6 +88,9 @@ auto attribute_editable(const Inst& inst, InstEditAction action, const InstEditC
   }
   if (inst.is_dont_touch()) {
     return InstEditReason::kForbiddenDontTouch;
+  }
+  if (context.locked_connection) {
+    return InstEditReason::kForbiddenLockedConnection;
   }
   if (action == InstEditAction::kRemove && inst.is_size_only()) {
     return InstEditReason::kForbiddenSizeOnly;
@@ -198,6 +204,8 @@ auto ToString(InstEditReason reason) -> const char*
       return "forbidden_dont_touch";
     case InstEditReason::kForbiddenSizeOnly:
       return "forbidden_size_only";
+    case InstEditReason::kForbiddenLockedConnection:
+      return "forbidden_locked_connection";
     case InstEditReason::kForbiddenNotSingleInputOutput:
       return "forbidden_not_single_input_output";
     case InstEditReason::kForbiddenMultipleDrivers:

@@ -72,7 +72,7 @@ auto nodeActivityDensity(const FastStaContext& context, const FastStaNode& node)
   if (node.domain != FastStaNodeDomain::kClock || node.clock_inactive) {
     return 0.0;
   }
-  return clockActivityDensity(FastStaConstraints::period(context, node.clock_name));
+  return clockActivityDensity(FastStaConstraints::period(context, node.side().clock_name));
 }
 
 auto resolveCellVoltage(const FastStaContext& context, const std::string& cell_master) -> std::optional<double>
@@ -88,20 +88,20 @@ auto resolveCellVoltage(const FastStaContext& context, const std::string& cell_m
 auto resolveNetVoltage(const FastStaContext& context, const FastStaNet& net) -> std::optional<double>
 {
   const auto& driver = context.nodes.at(net.driver_node_id);
-  if (!driver.cell_master.empty()) {
-    return resolveCellVoltage(context, driver.cell_master);
+  if (!driver.cellMaster().empty()) {
+    return resolveCellVoltage(context, driver.cellMaster());
   }
 
   // A primary input has no Liberty driver. Infer its swing only from the
   // connected cells, never from unrelated libraries or unused buffer candidates.
   // Conflicting load supplies cannot establish an unambiguous external swing.
   std::optional<double> voltage;
-  for (const auto load_id : net.load_node_ids) {
+  for (const auto load_id : context.netLoads(net)) {
     const auto& load = context.nodes.at(load_id);
-    if (load.cell_master.empty()) {
+    if (load.cellMaster().empty()) {
       continue;
     }
-    const auto load_voltage = resolveCellVoltage(context, load.cell_master);
+    const auto load_voltage = resolveCellVoltage(context, load.cellMaster());
     if (!load_voltage.has_value() || (voltage.has_value() && *voltage != *load_voltage)) {
       return std::nullopt;
     }
@@ -112,10 +112,10 @@ auto resolveNetVoltage(const FastStaContext& context, const FastStaNet& net) -> 
 
 auto findBufferInputNode(const FastStaContext& context, const FastStaNode& output_node) -> FastStaNodeId
 {
-  if (const auto indexed = context.buffer_input_node_id_by_inst.find(output_node.inst_name); indexed != context.buffer_input_node_id_by_inst.end()) {
+  if (const auto indexed = context.buffer_input_node_id_by_inst.find(output_node.instName()); indexed != context.buffer_input_node_id_by_inst.end()) {
     if (indexed->second < context.nodes.size()) {
       const auto& input_node = context.nodes.at(indexed->second);
-      if (input_node.kind == FastStaNodeKind::kBufferInput && input_node.inst_name == output_node.inst_name) {
+      if (input_node.kind == FastStaNodeKind::kBufferInput && input_node.instName() == output_node.instName()) {
         return indexed->second;
       }
     }
@@ -151,13 +151,13 @@ auto calcBufferPower(FastStaContext& context, FastStaNodeId output_node_id, doub
     return "node_out_of_range";
   }
   auto& node = context.nodes.at(output_node_id);
-  node.area_um2 = 0.0;
-  node.leakage_power_w = 0.0;
-  node.internal_power_w = 0.0;
   if (node.kind != FastStaNodeKind::kBufferOutput || node.domain != FastStaNodeDomain::kClock) {
     return nullptr;
   }
-  const auto cell_iter = context.liberty_cell_by_master.find(node.cell_master);
+  node.editSide().area_um2 = 0.0;
+  node.editSide().leakage_power_w = 0.0;
+  node.editSide().internal_power_w = 0.0;
+  const auto cell_iter = context.liberty_cell_by_master.find(node.cellMaster());
   if (cell_iter == context.liberty_cell_by_master.end()) {
     return "cell_model_unavailable";
   }
@@ -165,8 +165,8 @@ auto calcBufferPower(FastStaContext& context, FastStaNodeId output_node_id, doub
   if (!std::isfinite(cell.area_um2) || !cell.leakage_power_w.has_value() || !std::isfinite(*cell.leakage_power_w) || *cell.leakage_power_w < 0.0) {
     return "cell_area_or_leakage_unavailable";
   }
-  node.area_um2 = std::max(0.0, cell.area_um2);
-  node.leakage_power_w = *cell.leakage_power_w;
+  node.editSide().area_um2 = std::max(0.0, cell.area_um2);
+  node.editSide().leakage_power_w = *cell.leakage_power_w;
   if (node.clock_inactive) {
     // A statically closed gate retains its cell leakage/area but no toggling
     // output or characterized clock-arc internal energy.
@@ -183,43 +183,41 @@ auto calcBufferPower(FastStaContext& context, FastStaNodeId output_node_id, doub
   if (input_node_id >= context.nodes.size()) {
     return "buffer_input_node_unavailable";
   }
-  if (!context.nodes.at(input_node_id).timing.valid) {
+  if (!context.nodes.at(input_node_id).clockTiming().valid) {
     return "buffer_input_timing_invalid";
   }
   const auto& net = context.nets.at(node.output_net_ids.front());
-  const auto input_slew_ns = context.nodes.at(input_node_id).timing.slew_ns;
+  const auto input_slew_ns = context.nodes.at(input_node_id).clockTiming().slew_ns;
   const auto internal_energy_mw_ns = lookupPowerTable(cell.timing_arc.internal_power_tables, input_slew_ns, net.load_cap_pf);
   if (!internal_energy_mw_ns.has_value()) {
-    CTSLOG.warn(Loc::current(), "FastSTA power: internal power lookup failed for \"", node.cell_master,
+    CTSLOG.warn(Loc::current(), "FastSTA power: internal power lookup failed for \"", node.cellMaster(),
                 "\": tables=", cell.timing_arc.internal_power_tables.size(), " slew=", input_slew_ns, " ns load=", net.load_cap_pf, " pF.");
     return "internal_power_table_unavailable";
   }
-  node.internal_power_w = *internal_energy_mw_ns * 1e-12 * activity_density * 1e9;
-  return std::isfinite(node.internal_power_w) ? nullptr : "internal_power_not_finite";
+  node.editSide().internal_power_w = *internal_energy_mw_ns * 1e-12 * activity_density * 1e9;
+  return std::isfinite(node.side().internal_power_w) ? nullptr : "internal_power_not_finite";
 }
 
-auto sumPower(const FastStaContext& context) -> FastStaPowerSummary
+auto sumPower(const FastStaContext& context, double switching_power_w) -> FastStaPowerSummary
 {
   FastStaPowerSummary power;
-  for (const auto& net : context.nets) {
-    if (net.domain == FastStaNetDomain::kClock) {
-      power.switching_power_w += net.switching_power_w;
-    }
-  }
+  power.switching_power_w = switching_power_w;
   std::unordered_set<std::string> seen_buffer_insts;
-  seen_buffer_insts.reserve(context.owner_clock_scope_available ? context.owned_clock_node_ids.size() : context.nodes.size());
+  if (context.owner_clock_scope_available) {
+    seen_buffer_insts.reserve(context.owned_clock_node_ids.size());
+  }
   const auto add_buffer_power = [&](const FastStaNode& node) -> void {
-    if (node.kind != FastStaNodeKind::kBufferOutput || node.domain != FastStaNodeDomain::kClock || node.inst_name.empty()
-        || seen_buffer_insts.contains(node.inst_name)) {
+    if (node.kind != FastStaNodeKind::kBufferOutput || node.domain != FastStaNodeDomain::kClock || node.instName().empty()
+        || seen_buffer_insts.contains(node.instName())) {
       return;
     }
-    seen_buffer_insts.insert(node.inst_name);
-    power.area_um2 += node.area_um2;
-    power.leakage_power_w += node.leakage_power_w;
-    power.internal_power_w += node.internal_power_w;
-    const auto model = context.liberty_cell_by_master.find(node.cell_master);
+    seen_buffer_insts.insert(node.instName());
+    power.area_um2 += node.side().area_um2;
+    power.leakage_power_w += node.side().leakage_power_w;
+    power.internal_power_w += node.side().internal_power_w;
+    const auto model = context.liberty_cell_by_master.find(node.cellMaster());
     if (model != context.liberty_cell_by_master.end() && model->second.clock_gate.has_value()
-        && FastStaConstraints::gateActive(context, node.inst_name, *model->second.clock_gate) == FastStaLogicValue::kUnknown) {
+        && FastStaConstraints::gateActive(context, node.instName(), *model->second.clock_gate) == FastStaLogicValue::kUnknown) {
       ++power.unknown_gate_activity_count;
     }
   };
@@ -248,32 +246,43 @@ auto FastStaPower::update(FastStaContext& context) -> bool
     CTSLOG.warn(Loc::current(), "FastSTA power: clock \"", context.clock_name, "\" has neither timing nor clock timing.");
     return false;
   }
+  double switching_power_w = 0.0;
   for (auto& net : context.nets) {
-    net.switching_power_w = 0.0;
+    if (net.domain != FastStaNetDomain::kClock) {
+      continue;
+    }
+    net.editClockState().switching_power_w = 0.0;
     const auto switching_power = calcNetSwitchingPowerW(context, net);
     if (!switching_power.has_value()) {
       return false;
     }
-    net.switching_power_w = *switching_power;
+    net.editClockState().switching_power_w = *switching_power;
+    switching_power_w += *switching_power;
   }
   for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
     const auto activity_density = nodeActivityDensity(context, context.nodes.at(node_id));
     if (!activity_density.has_value()) {
-      CTSLOG.warn(Loc::current(), "FastSTA power: activity density unavailable for node \"", context.nodes.at(node_id).name, "\" of clock \"",
-                  context.nodes.at(node_id).clock_name, "\" (period ", FastStaConstraints::period(context, context.nodes.at(node_id).clock_name), " ns).");
+      CTSLOG.warn(Loc::current(), "FastSTA power: activity density unavailable for node \"", context.nodes.at(node_id).name(), "\" of clock \"",
+                  context.nodes.at(node_id).side().clock_name, "\" (period ", FastStaConstraints::period(context, context.nodes.at(node_id).side().clock_name),
+                  " ns).");
       context.power = {};
       return false;
     }
     if (const auto* reason = calcBufferPower(context, node_id, *activity_density); reason != nullptr) {
-      CTSLOG.warn(Loc::current(), "FastSTA power: node \"", context.nodes.at(node_id).name, "\" master \"", context.nodes.at(node_id).cell_master,
+      CTSLOG.warn(Loc::current(), "FastSTA power: node \"", context.nodes.at(node_id).name(), "\" master \"", context.nodes.at(node_id).cellMaster(),
                   "\" cannot be modeled: ", reason, ".");
       context.power = {};
       return false;
     }
   }
-  context.power = sumPower(context);
+  context.power = sumPower(context, switching_power_w);
   context.power_valid = true;
   return true;
+}
+
+auto FastStaPower::summarizeScope(const FastStaContext& context, double switching_power_w) -> FastStaPowerSummary
+{
+  return sumPower(context, switching_power_w);
 }
 
 }  // namespace icts

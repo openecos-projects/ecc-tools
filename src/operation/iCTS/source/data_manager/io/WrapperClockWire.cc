@@ -129,6 +129,64 @@ auto appendLayer(std::vector<int32_t>& result, idb::IdbLayerShape* shape) -> voi
 
 }  // namespace
 
+auto Wrapper::appendSignalNetBounds(idb::IdbNet* net, const WrapperTimingNet* route, std::vector<ClockWireRect>& signal_bounds) const -> void
+{
+  if (net == nullptr || _idb2cts_net_map.contains(net) || (!net->is_signal() && net->get_connect_type() != idb::IdbConnectType::kNone)) {
+    return;
+  }
+  ClockWireRect bounds;
+  std::size_t placed_pins = 0;
+  for (auto* pins : {net->get_instance_pin_list(), net->get_io_pins()}) {
+    for (auto* pin : pins->get_pin_list()) {
+      if (pin == nullptr) {
+        continue;
+      }
+      auto* coordinate = pin->get_average_coordinate();
+      if (auto* instance = pin->get_instance(); instance != nullptr) {
+        if (!instance->is_placed() && !instance->is_fixed() && !instance->is_cover()) {
+          continue;
+        }
+        if (pin->get_port_box_list().empty() || coordinate == nullptr) {
+          coordinate = instance->get_coordinate();
+        }
+      } else {
+        const auto* term = pin->get_term();
+        if (term == nullptr
+            || (term->get_placement_status() != idb::IdbPlacementStatus::kPlaced && term->get_placement_status() != idb::IdbPlacementStatus::kFixed
+                && term->get_placement_status() != idb::IdbPlacementStatus::kCover)) {
+          continue;
+        }
+        if (pin->get_port_box_list().empty() || coordinate == nullptr) {
+          coordinate = pin->get_location();
+        }
+      }
+      if (coordinate == nullptr) {
+        continue;
+      }
+      const int64_t pin_x = coordinate->get_x();
+      const int64_t pin_y = coordinate->get_y();
+      if (placed_pins++ == 0U) {
+        bounds = {pin_x, pin_y, pin_x, pin_y};
+      } else {
+        bounds = {std::min(bounds.xmin, pin_x), std::min(bounds.ymin, pin_y), std::max(bounds.xmax, pin_x), std::max(bounds.ymax, pin_y)};
+      }
+    }
+  }
+  if (placed_pins < 2U || (bounds.xmin == bounds.xmax && bounds.ymin == bounds.ymax)) {
+    return;
+  }
+  if (route == nullptr || !std::cmp_equal(placed_pins, net->get_pin_number()) || !completeSignalRoute(*route, bounds, placed_pins)) {
+    signal_bounds.push_back(bounds);
+    return;
+  }
+  // Use the same directional wire demand as signal timing. A multi-pin
+  // route can cross a tile more than once along either preferred axis.
+  std::ranges::transform(route->rc_segments, std::back_inserter(signal_bounds), [](const auto& segment) -> ClockWireRect {
+    return {std::min(segment.begin_x_dbu, segment.end_x_dbu), std::min(segment.begin_y_dbu, segment.end_y_dbu),
+            std::max(segment.begin_x_dbu, segment.end_x_dbu), std::max(segment.begin_y_dbu, segment.end_y_dbu)};
+  });
+}
+
 auto Wrapper::collectSignalNetBounds(const WrapperTimingGraph* signal_graph) const -> std::vector<ClockWireRect>
 {
   if (_idb_design == nullptr || _idb_design->get_net_list() == nullptr) {
@@ -143,61 +201,8 @@ auto Wrapper::collectSignalNetBounds(const WrapperTimingGraph* signal_graph) con
   }
   std::vector<ClockWireRect> signal_bounds;
   for (auto* net : _idb_design->get_net_list()->get_net_list()) {
-    if (net == nullptr || _idb2cts_net_map.contains(net) || (!net->is_signal() && net->get_connect_type() != idb::IdbConnectType::kNone)) {
-      continue;
-    }
-    ClockWireRect bounds;
-    std::size_t placed_pins = 0;
-    for (auto* pins : {net->get_instance_pin_list(), net->get_io_pins()}) {
-      for (auto* pin : pins->get_pin_list()) {
-        if (pin == nullptr) {
-          continue;
-        }
-        auto* coordinate = pin->get_average_coordinate();
-        if (auto* instance = pin->get_instance(); instance != nullptr) {
-          if (!instance->is_placed() && !instance->is_fixed() && !instance->is_cover()) {
-            continue;
-          }
-          if (pin->get_port_box_list().empty() || coordinate == nullptr) {
-            coordinate = instance->get_coordinate();
-          }
-        } else {
-          const auto* term = pin->get_term();
-          if (term == nullptr
-              || (term->get_placement_status() != idb::IdbPlacementStatus::kPlaced && term->get_placement_status() != idb::IdbPlacementStatus::kFixed
-                  && term->get_placement_status() != idb::IdbPlacementStatus::kCover)) {
-            continue;
-          }
-          if (pin->get_port_box_list().empty() || coordinate == nullptr) {
-            coordinate = pin->get_location();
-          }
-        }
-        if (coordinate == nullptr) {
-          continue;
-        }
-        const int64_t pin_x = coordinate->get_x();
-        const int64_t pin_y = coordinate->get_y();
-        if (placed_pins++ == 0U) {
-          bounds = {pin_x, pin_y, pin_x, pin_y};
-        } else {
-          bounds = {std::min(bounds.xmin, pin_x), std::min(bounds.ymin, pin_y), std::max(bounds.xmax, pin_x), std::max(bounds.ymax, pin_y)};
-        }
-      }
-    }
-    if (placed_pins < 2U || (bounds.xmin == bounds.xmax && bounds.ymin == bounds.ymax)) {
-      continue;
-    }
-    const auto route = signal_routes.find(net->get_net_name());
-    if (route == signal_routes.end() || !std::cmp_equal(placed_pins, net->get_pin_number()) || !completeSignalRoute(*route->second, bounds, placed_pins)) {
-      signal_bounds.push_back(bounds);
-      continue;
-    }
-    // Use the same directional wire demand as signal timing. A multi-pin
-    // route can cross a tile more than once along either preferred axis.
-    std::ranges::transform(route->second->rc_segments, std::back_inserter(signal_bounds), [](const auto& segment) -> ClockWireRect {
-      return {std::min(segment.begin_x_dbu, segment.end_x_dbu), std::min(segment.begin_y_dbu, segment.end_y_dbu),
-              std::max(segment.begin_x_dbu, segment.end_x_dbu), std::max(segment.begin_y_dbu, segment.end_y_dbu)};
-    });
+    const auto route = net == nullptr ? signal_routes.end() : signal_routes.find(net->get_net_name());
+    appendSignalNetBounds(net, route == signal_routes.end() ? nullptr : route->second, signal_bounds);
   }
   return signal_bounds;
 }
@@ -219,6 +224,18 @@ auto Wrapper::queryClockWireOccupancy(const ClockWireTechnology& technology, con
   if (_idb_design == nullptr || _idb_layout == nullptr || _idb_design->get_net_list() == nullptr || _idb_layout->get_die() == nullptr) {
     return nullptr;
   }
+  if (signal_graph == nullptr) {
+    return buildClockWireOccupancy(technology, placedSignalNetBounds());
+  }
+  return buildClockWireOccupancy(technology, collectSignalNetBounds(signal_graph));
+}
+
+auto Wrapper::buildClockWireOccupancy(const ClockWireTechnology& technology, std::span<const ClockWireRect> signal_bounds) const
+    -> std::shared_ptr<const ClockWireOccupancyMap>
+{
+  if (_idb_design == nullptr || _idb_layout == nullptr || _idb_design->get_net_list() == nullptr || _idb_layout->get_die() == nullptr) {
+    return nullptr;
+  }
   auto* die = _idb_layout->get_die();
   const ClockWireRect die_bounds{die->get_llx(), die->get_lly(), die->get_urx(), die->get_ury()};
   const auto authority = queryConfiguredSignalRoutingAuthority();
@@ -226,8 +243,6 @@ auto Wrapper::queryClockWireOccupancy(const ClockWireTechnology& technology, con
   auto obstructions = collectFixedMacroObstructions();
   const auto& special = collectSpecialNetRoutingMetal();
   obstructions.insert(obstructions.end(), special.begin(), special.end());
-  const auto routed_bounds = signal_graph == nullptr ? std::vector<ClockWireRect>{} : collectSignalNetBounds(signal_graph);
-  const auto& signal_bounds = signal_graph == nullptr ? placedSignalNetBounds() : routed_bounds;
   auto map = ClockWireOccupancyMap::build(die_bounds, signal_bounds, technology, signal_anchor_order, obstructions);
   _clock_wire_occupancy = map ? std::make_shared<const ClockWireOccupancyMap>(std::move(*map)) : nullptr;
   return *_clock_wire_occupancy;

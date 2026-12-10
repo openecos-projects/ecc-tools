@@ -25,11 +25,13 @@ namespace icts {
 class ClockLayout;
 class DataManager;
 class Design;
+class ScopedFastStaContext;
+class ClockPlacementCache;
 }  // namespace icts
 
 namespace icts::optimization {
 
-auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, bool track_sizing_edits = false)
-    -> OptimizationSummary;
+auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_design, ClockLayout& layout, bool track_sizing_edits = false,
+                       ScopedFastStaContext* final_routes = nullptr, ClockPlacementCache* placement_cache = nullptr) -> OptimizationSummary;
 
 }  // namespace icts::optimization

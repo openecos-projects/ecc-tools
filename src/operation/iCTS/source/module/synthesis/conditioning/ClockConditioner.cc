@@ -45,6 +45,7 @@
 #include "design/Design.hh"
 #include "design/InstEditAuthority.hh"
 #include "io/Wrapper.hh"
+#include "routing/legalization/ClockCellPlacement.hh"
 #include "routing/legalization/LocalLegalization.hh"
 #include "synthesis/model/StageTimingModel.hh"
 
@@ -661,9 +662,13 @@ struct MuxPose
   InstEditContext bounds;
 };
 
-auto normalizeMux(Design& design, Clock& clock, const ClockPropagationArc& arc, Wrapper& wrapper, const Config& config) -> std::string_view
+auto normalizeMux(Design& design, Clock& clock, const ClockPropagationArc& arc, Wrapper& wrapper, const Config& config, ClockPlacementCache* placement_cache)
+    -> std::string_view
 {
   auto& inst = *arc.inst;
+  if (wrapper.queryCombinationalClockGate(inst.get_cell_master(), arc.input_pin->get_name(), arc.output_pin->get_name())) {
+    return "clock_gate_requires_built_tree";
+  }
   const InstEditContext authority{.constraints_unresolved = !design.edit_constraints_resolved()};
   const auto move = JudgeInstEdit(inst, InstEditAction::kMove, authority);
   if (!move.allowed) {
@@ -723,7 +728,8 @@ auto normalizeMux(Design& design, Clock& clock, const ClockPropagationArc& arc, 
   const auto output = arc.output_pin->get_name();
   const auto original_geometry = wrapper.queryCellMasterGeometry(old_master);
   const auto original_cap = safeMuxCap(wrapper, *family, rc, old_master, input, output, cap_limit, slew);
-  auto environment = wrapper.queryClockPlacementEnvironment();
+  const auto cached = placement_cache == nullptr ? nullptr : placement_cache->environment(wrapper);
+  auto environment = cached ? std::optional{*cached} : wrapper.queryClockPlacementEnvironment();
   const auto signal = wrapper.queryConfiguredSignalRoutingAuthority();
   if (!original_geometry || !original_cap) {
     return "original_master_model";
@@ -895,7 +901,7 @@ auto normalizeMux(Design& design, Clock& clock, const ClockPropagationArc& arc, 
 
 }  // namespace
 
-auto ConditionClockNetwork(Design& design, Clock& clock, Wrapper& wrapper, const Config& config) -> std::string
+auto ConditionClockNetwork(Design& design, Clock& clock, Wrapper& wrapper, const Config& config, ClockPlacementCache* placement_cache) -> std::string
 {
   if (!design.edit_constraints_resolved() || design.findClock(clock.get_clock_name(), clock.get_clock_net_name()) != &clock) {
     return {};
@@ -924,7 +930,7 @@ auto ConditionClockNetwork(Design& design, Clock& clock, Wrapper& wrapper, const
   }
   for (const auto& arc : clock.get_propagation_arcs()) {
     if (arc.origin == ClockPropagationOrigin::kTracedInput && arc.kind == ClockPropagationKind::kClockMux && arc.inst->is_mux()) {
-      if (const auto reason = normalizeMux(design, clock, arc, wrapper, config); !reason.empty()) {
+      if (const auto reason = normalizeMux(design, clock, arc, wrapper, config, placement_cache); !reason.empty()) {
         CTSLOG.info(Loc::current(), "Clock source normalization: skipped inst=", arc.inst->get_name(), ", reason=", reason);
       }
     }

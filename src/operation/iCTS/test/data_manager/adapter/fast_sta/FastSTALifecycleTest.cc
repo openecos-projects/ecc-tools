@@ -313,7 +313,7 @@ TEST(FastSTATest, ClockTopologySpliceRetainsLogicIdentityAndRollsBackWithoutRebu
   if (!pending.context_id.has_value()) {
     FAIL() << pending.failure_reason;
   }
-  const auto synchronized = authority.synchronizeClockContext(*pending.context_id, next_input);
+  const auto synchronized = authority.synchronizeClockContext(*pending.context_id, next_input, cold.context_id);
   ASSERT_TRUE(synchronized.ok()) << synchronized.failure_reason;
   compare_graphs(cold_graph, authority.collectClockGraph(*pending.context_id));
   compare_graphs(original_graph, authority.collectClockGraph(*original.context_id));
@@ -341,7 +341,9 @@ TEST(FastSTATest, ClockTopologySpliceRetainsLogicIdentityAndRollsBackWithoutRebu
     return;
   }
   compare_graphs(moved_graph, authority.collectClockGraph(*moved_reused.context_id));
-  const auto moved_sync = authority.synchronizeClockContext(*pending.context_id, moved_input);
+  // The proposal still holds the old route. Changed segments must rebuild
+  // even though the old proposal itself remains a valid context.
+  const auto moved_sync = authority.synchronizeClockContext(*pending.context_id, moved_input, cold.context_id);
   ASSERT_TRUE(moved_sync.ok()) << moved_sync.failure_reason;
   compare_graphs(moved_graph, authority.collectClockGraph(*pending.context_id));
   compare_graphs(original_graph, authority.collectClockGraph(*original.context_id));
@@ -438,7 +440,8 @@ TEST(FastSTATest, ClockTopologySpliceRetainsLogicIdentityAndRollsBackWithoutRebu
   ASSERT_TRUE(icts::FastStaTiming::update(*resident.context));
   const auto logic_id = resident.context->node_id_by_name.at("logic/Y");
   const auto data_net_id = resident.context->net_id_by_name.at("data_out");
-  const auto* rc_storage = resident.context->nets.at(data_net_id).parasitic.rc_nodes.data();
+  const auto* rc_storage = resident.context->nets.at(data_net_id).reducedSignal();
+  ASSERT_NE(rc_storage, nullptr);
   auto overlay_input = next_input;
   overlay_input.timing_graph = nullptr;
   auto overlay = icts::FastStaBuilder::buildContext(environment, overlay_input);
@@ -448,22 +451,22 @@ TEST(FastSTATest, ClockTopologySpliceRetainsLogicIdentityAndRollsBackWithoutRebu
   ASSERT_FALSE(icts::FastStaBuilder::spliceClockContext(*resident.context, std::move(*overlay.context), constraints).has_value());
   EXPECT_EQ(resident.context->node_id_by_name.at("logic/Y"), logic_id);
   EXPECT_EQ(resident.context->net_id_by_name.at("data_out"), data_net_id);
-  EXPECT_EQ(resident.context->nets.at(data_net_id).parasitic.rc_nodes.data(), rc_storage);
+  EXPECT_EQ(resident.context->nets.at(data_net_id).reducedSignal(), rc_storage);
 }
 
 TEST(FastSTATest, SpliceRetiresOnlyManifestPinsAndNetsWithoutShiftingResidentIndices)
 {
   const auto make_pin = [](const std::string& name, const std::string& inst_name = "") -> icts::FastStaNode {
     icts::FastStaNode pin;
-    pin.name = name;
-    pin.inst_name = inst_name;
+    pin.setName(name);
+    pin.setInstName(inst_name);
     return pin;
   };
   const auto make_net = [](const std::string& name, icts::FastStaNodeId source, icts::FastStaNodeId sink) -> icts::FastStaNet {
     icts::FastStaNet net;
-    net.name = name;
-    net.driver_node_id = source;
-    net.load_node_ids.push_back(sink);
+    net.setName(name);
+    net.setDriver(source);
+    net.mutableLoads().push_back(sink);
     return net;
   };
   icts::FastStaContext resident;
@@ -475,14 +478,13 @@ TEST(FastSTATest, SpliceRetiresOnlyManifestPinsAndNetsWithoutShiftingResidentInd
   resident.node_id_by_name = {{"clk", 0}, {"buffer/A", 1}, {"buffer/Y", 2}, {"sink", 3}};
   resident.nets = {make_net("retired", 0, 1), make_net("survivor", 2, 3)};
   resident.net_id_by_name = {{"retired", 0}, {"survivor", 1}};
-  resident.timing_arcs.push_back({.from_node_id = 1, .to_node_id = 2, .cell_master = "BUF", .from_port = "A", .to_port = "Y"});
+  resident.editLogicGraph().arcs.push_back(
+      {.from_node_id = 1, .to_node_id = 2, .cell_master = resident.intern("BUF"), .from_port = resident.intern("A"), .to_port = resident.intern("Y")});
   resident.input_node_count = 4;
   resident.input_net_count = 2;
   resident.clock_overlay_node_ids = {0, 1, 2, 3};
   resident.clock_overlay_net_ids = {0, 1};
-  resident.initial_node_kinds.resize(4);
-  resident.initial_node_domains.resize(4);
-  resident.initial_net_domains.resize(2);
+  resident.clock_domain_initialized = true;
   icts::FastStaContext overlay;
   overlay.nodes = {make_pin("clk"), make_pin("sink")};
   overlay.node_id_by_name = {{"clk", 0}, {"sink", 1}};
@@ -504,7 +506,7 @@ TEST(FastSTATest, SpliceRetiresOnlyManifestPinsAndNetsWithoutShiftingResidentInd
   EXPECT_EQ(resident.net_id_by_name.at("survivor"), 1);
   EXPECT_EQ(resident.nets.at(0).domain, icts::FastStaNetDomain::kAbsorbed);
   EXPECT_EQ(resident.nets.at(1).driver_node_id, 0);
-  EXPECT_TRUE(resident.timing_arcs.empty());
+  EXPECT_TRUE(resident.logicGraph().arcs.empty());
   EXPECT_FALSE(resident.node_id_by_name.contains("buffer/A"));
   EXPECT_FALSE(resident.net_id_by_name.contains("retired"));
 }

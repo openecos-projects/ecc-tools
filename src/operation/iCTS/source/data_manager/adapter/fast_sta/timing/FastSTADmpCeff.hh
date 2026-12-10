@@ -23,14 +23,30 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
+
 #include "FastSTAClockTiming.hh"
 
 namespace icts {
 
-enum class FastStaTransition;
+enum class FastStaTransition : std::uint8_t;
 struct FastStaLibertyCell;
 struct FastStaLibertyArc;
 struct FastStaPiModel;
+struct FastStaLibertyTable;
+
+struct FastStaDriverTables
+{
+  struct TransitionTables
+  {
+    const FastStaLibertyTable* delay;
+    const FastStaLibertyTable* slew;
+  };
+
+  [[nodiscard]] static auto bind(const FastStaLibertyArc& arc) -> FastStaDriverTables;
+  std::array<TransitionTables, 2U> by_transition;
+};
 
 class FastStaDmpCeff
 {
@@ -41,6 +57,8 @@ class FastStaDmpCeff
       -> FastStaDmpDriverResult;
   static auto calcDriverTiming(const FastStaLibertyCell& driver_cell, const FastStaLibertyArc& timing_arc, const FastStaPiModel& pi,
                                FastStaTransition transition, double input_slew_ns) -> FastStaDmpDriverResult;
+  static auto calcDriverTiming(const FastStaLibertyCell& driver_cell, const FastStaLibertyArc& timing_arc, const FastStaPiModel& pi,
+                               FastStaTransition transition, double input_slew_ns, FastStaDriverTables::TransitionTables tables) -> FastStaDmpDriverResult;
   static auto calcLoadDelaySlew(const FastStaDmpDriverResult& driver_timing, double elmore_delay_ns, const FastStaLibertyCell* load_cell)
       -> FastStaDmpLoadResult;
   static auto calcInputPortDelaySlew(double input_slew_ns, double elmore_delay_ns, FastStaTransition transition, const FastStaLibertyCell* load_cell)

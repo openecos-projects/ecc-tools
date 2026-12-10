@@ -24,6 +24,9 @@
 #include "data_manager/design/Design.hh"
 
 #include <algorithm>
+#include <array>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cstddef>
 #include <ranges>
 #include <string>
@@ -93,26 +96,37 @@ auto eraseRecordedNameIndexEntry(std::unordered_map<std::string, ObjectT*>& obje
 // indexes exclude these objects; only the existing checkpoint can restore them.
 struct Design::RetiredClockBuffer
 {
-  struct PinOwner
-  {
-    std::size_t index;
-    std::string full_name;
-    std::unique_ptr<Pin> object;
-  };
-  Clock* clock = nullptr;
-  std::string clock_name;
-  std::string clock_net_name;
-  ClockPropagationArc arc;
-  std::size_t arc_index = 0U;
-  std::size_t net_membership_index = 0U;
-  std::size_t inst_index = 0U;
-  std::size_t net_index = 0U;
-  std::string inst_name;
-  std::string net_name;
   std::unique_ptr<Inst> inst;
   std::unique_ptr<Net> net;
-  std::vector<PinOwner> pins;
+  std::array<std::unique_ptr<Pin>, 2U> pins;
 };
+
+auto Pin::set_net(Net* net) -> void
+{
+  if (_design_slot != kUnowned && _net != net) {
+    if (_net != nullptr) {
+      --_net->_pin_back_references;
+    }
+    if (net != nullptr) {
+      ++net->_pin_back_references;
+    }
+  }
+  _net = net;
+}
+
+auto Pin::set_inst(Inst* inst) -> void
+{
+  if (_design_slot != kUnowned && _inst != inst) {
+    if (_inst != nullptr) {
+      --_inst->_pin_back_references;
+    }
+    if (inst != nullptr) {
+      ++inst->_pin_back_references;
+    }
+  }
+  _inst = inst;
+}
+
 Design::Design() = default;
 
 Design::~Design() = default;
@@ -129,7 +143,7 @@ auto Design::reset() -> void
   _preexisting_clock_edits = {};
 }
 
-auto Design::clone() const -> std::unique_ptr<Design>
+auto Design::clone(ClockGraphClone clock_graph) const -> std::unique_ptr<Design>
 {
   auto cloned = std::make_unique<Design>();
   cloned->_edit_constraints_resolved = _edit_constraints_resolved;
@@ -138,11 +152,23 @@ auto Design::clone() const -> std::unique_ptr<Design>
   cloned->_dont_touch_nets = _dont_touch_nets;
   cloned->_constrained_nets = _constrained_nets;
   cloned->_preexisting_clock_edits = _preexisting_clock_edits;
-  std::unordered_map<const Inst*, Inst*> inst_map;
-  std::unordered_map<const Pin*, Pin*> pin_map;
-  std::unordered_map<const Net*, Net*> net_map;
+  boost::unordered_flat_map<const Inst*, Inst*> inst_map;
+  boost::unordered_flat_map<const Pin*, Pin*> pin_map;
+  boost::unordered_flat_map<const Net*, Net*> net_map;
+  inst_map.reserve(_insts.size());
+  pin_map.reserve(_pins.size());
+  net_map.reserve(_nets.size());
+  cloned->_insts.reserve(_insts.size());
+  cloned->_pins.reserve(_pins.size());
+  cloned->_nets.reserve(_nets.size());
+  cloned->_inst_by_name.reserve(_insts.size());
+  cloned->_inst_name_by_inst.reserve(_insts.size());
+  cloned->_pin_by_full_name.reserve(_pins.size());
+  cloned->_pin_full_name_by_pin.reserve(_pins.size());
+  cloned->_net_by_name.reserve(_nets.size());
+  cloned->_net_name_by_net.reserve(_nets.size());
 
-  for (const auto* inst : get_insts()) {
+  for (const auto& inst : _insts) {
     if (inst == nullptr) {
       continue;
     }
@@ -157,10 +183,10 @@ auto Design::clone() const -> std::unique_ptr<Design>
     cloned_inst->set_size_only(inst->is_size_only());
     cloned_inst->set_pin_geometry(inst->get_pin_geometry());
     cloned_inst->set_orientation(inst->get_orientation());
-    inst_map.emplace(inst, cloned_inst);
+    inst_map.emplace(inst.get(), cloned_inst);
   }
 
-  for (const auto* pin : get_pins()) {
+  for (const auto& pin : _pins) {
     if (pin == nullptr) {
       continue;
     }
@@ -172,12 +198,12 @@ auto Design::clone() const -> std::unique_ptr<Design>
       cloned_pin->set_inst(inst_iter->second);
     }
     if (!cloned->indexPin(cloned_pin)) {
-      CTSLOG.error(Loc::current(), "Design: failed to clone pin \"", getPinFullName(pin), "\".");
+      CTSLOG.error(Loc::current(), "Design: failed to clone pin \"", getPinFullName(pin.get()), "\".");
     }
-    pin_map.emplace(pin, cloned_pin);
+    pin_map.emplace(pin.get(), cloned_pin);
   }
 
-  for (const auto* inst : get_insts()) {
+  for (const auto& inst : _insts) {
     if (inst == nullptr) {
       continue;
     }
@@ -188,10 +214,10 @@ auto Design::clone() const -> std::unique_ptr<Design>
         cloned_pins.push_back(pin_iter->second);
       }
     }
-    inst_map.at(inst)->set_pins(cloned_pins);
+    inst_map.at(inst.get())->set_pins(cloned_pins);
   }
 
-  for (const auto* net : get_nets()) {
+  for (const auto& net : _nets) {
     if (net == nullptr) {
       continue;
     }
@@ -208,7 +234,7 @@ auto Design::clone() const -> std::unique_ptr<Design>
         load_iter->second->set_net(cloned_net);
       }
     }
-    cloned_net->set_loads(cloned_loads);
+    cloned_net->set_loads(std::move(cloned_loads));
     std::vector<Pin*> cloned_ignore_loads;
     cloned_ignore_loads.reserve(net->get_ignore_loads().size());
     for (const auto* ignore_load : net->get_ignore_loads()) {
@@ -219,10 +245,10 @@ auto Design::clone() const -> std::unique_ptr<Design>
     }
     cloned_net->set_ignore_loads(cloned_ignore_loads);
     cloned_net->set_external_pad_terminal_overlap(net->has_external_pad_terminal_overlap());
-    net_map.emplace(net, cloned_net);
+    net_map.emplace(net.get(), cloned_net);
   }
 
-  for (const auto* clock : get_clocks()) {
+  for (const auto& clock : _clocks) {
     if (clock == nullptr) {
       continue;
     }
@@ -235,11 +261,16 @@ auto Design::clone() const -> std::unique_ptr<Design>
     if (const auto source_net_iter = net_map.find(clock->get_clock_source_net()); source_net_iter != net_map.end()) {
       cloned_clock->set_clock_source_net(source_net_iter->second);
     }
+    std::vector<Pin*> cloned_loads;
+    cloned_loads.reserve(clock->get_loads().size());
+    boost::unordered_flat_set<Pin*> seen_loads;
+    seen_loads.reserve(clock->get_loads().size());
     for (const auto* load : clock->get_loads()) {
-      if (const auto load_iter = pin_map.find(load); load_iter != pin_map.end()) {
-        cloned_clock->add_load(load_iter->second);
+      if (const auto load_iter = pin_map.find(load); load_iter != pin_map.end() && seen_loads.insert(load_iter->second).second) {
+        cloned_loads.push_back(load_iter->second);
       }
     }
+    cloned_clock->set_loads(std::move(cloned_loads));
     for (const auto* net : clock->get_nets()) {
       if (const auto net_iter = net_map.find(net); net_iter != net_map.end()) {
         cloned_clock->add_net(net_iter->second);
@@ -267,7 +298,7 @@ auto Design::clone() const -> std::unique_ptr<Design>
     }
   }
 
-  if (_clock_dag.is_built()) {
+  if (clock_graph == ClockGraphClone::kRebuild && _clock_dag.is_built()) {
     (void) cloned->rebuildClockDAG();
   }
   return cloned;
@@ -522,6 +553,34 @@ auto Design::editPreexistingClockMux(Clock& clock, Inst& inst, PreexistingInstEd
   return true;
 }
 
+auto Design::stageClockGateResize(const Clock& clock, const PreexistingInstEdit& edit, bool gate, const std::map<std::string, Point<int>>& locations) -> bool
+{
+  auto* inst = findInst(edit.inst_name);
+  const auto* arc = inst == nullptr ? nullptr : clock.findPropagationArc(inst);
+  const auto action = gate ? InstEditAction::kResizeClockGate : InstEditAction::kResize;
+  if (findClock(clock.get_clock_name(), clock.get_clock_net_name()) != &clock || arc == nullptr || arc->origin != ClockPropagationOrigin::kTracedInput
+      || arc->input_pin == nullptr || arc->output_pin == nullptr || edit.resize_input != arc->input_pin->get_name()
+      || edit.resize_output != arc->output_pin->get_name() || edit.resize_pin_bindings.empty() || _preexisting_clock_edits.inst_edits.contains(edit.inst_name)
+      || !edit.new_orientation || edit.new_orientation != edit.original_orientation || edit.original_master != inst->get_cell_master()
+      || edit.original_location != inst->get_location() || edit.new_location != edit.original_location
+      || (inst->get_orientation() && inst->get_orientation() != edit.original_orientation) || edit.original_master == edit.new_master
+      || !JudgeInstEdit(*inst, action, {.constraints_unresolved = !_edit_constraints_resolved}).allowed) {
+    return false;
+  }
+  for (const auto* pin : inst->get_pins()) {
+    if (pin == nullptr || !locations.contains(pin->get_name()) || !edit.resize_pin_bindings.contains(pin->get_name())) {
+      return false;
+    }
+  }
+  inst->set_cell_master(edit.new_master);
+  inst->set_master_pin_geometry(*edit.new_orientation);
+  for (auto* pin : inst->get_pins()) {
+    pin->set_location(locations.at(pin->get_name()));
+  }
+  _preexisting_clock_edits.inst_edits.emplace(edit.inst_name, edit);
+  return true;
+}
+
 auto Design::get_clocks() const -> std::vector<Clock*>
 {
   return collectBorrowedPointers(_clocks);
@@ -595,6 +654,7 @@ auto Design::makeInst(const std::string& name) -> Inst*
   if (inst == nullptr) {
     auto inst_owner = std::make_unique<Inst>(name, "", InstType::kUnknown, Point<int>(-1, -1));
     inst = inst_owner.get();
+    inst->_design_slot = _insts.size();
     _insts.push_back(std::move(inst_owner));
   }
 
@@ -617,6 +677,7 @@ auto Design::commitInst(std::unique_ptr<Inst> inst) -> Inst*
   auto* inst_ptr = inst.get();
   _inst_by_name[inst_ptr->get_name()] = inst_ptr;
   _inst_name_by_inst[inst_ptr] = inst_ptr->get_name();
+  inst_ptr->_design_slot = _insts.size();
   _insts.push_back(std::move(inst));
   _clock_dag.invalidate("clock_topology_changed");
   return inst_ptr;
@@ -643,15 +704,17 @@ auto Design::makePin(const std::string& name) -> Pin*
 {
   auto pin_owner = std::make_unique<Pin>(name);
   auto* pin = pin_owner.get();
+  pin->_design_slot = _pins.size();
   _pins.push_back(std::move(pin_owner));
+  _pin_full_name_by_pin.try_emplace(pin);
   _clock_dag.invalidate("clock_topology_changed");
   return pin;
 }
 
 auto Design::indexPin(Pin* pin) -> bool
 {
-  if (pin == nullptr) {
-    CTSLOG.warn(Loc::current(), "Design: failed to index null pin.");
+  if (!containsPin(pin)) {
+    CTSLOG.warn(Loc::current(), "Design: failed to index a pin outside the design.");
     return false;
   }
 
@@ -697,12 +760,21 @@ auto Design::commitPin(std::unique_ptr<Pin> pin) -> Pin*
   if (inst != nullptr) {
     inst->add_pin(pin_ptr);
   }
+  _pin_full_name_by_pin.try_emplace(pin_ptr);
   if (!indexPin(pin_ptr)) {
+    _pin_full_name_by_pin.erase(pin_ptr);
     if (inst != nullptr) {
       auto& pins = inst->get_pins();
       std::erase(pins, pin_ptr);
     }
     return nullptr;
+  }
+  pin_ptr->_design_slot = _pins.size();
+  if (inst != nullptr) {
+    ++inst->_pin_back_references;
+  }
+  if (pin_ptr->get_net() != nullptr) {
+    ++pin_ptr->get_net()->_pin_back_references;
   }
   _pins.push_back(std::move(pin));
   _clock_dag.invalidate("clock_topology_changed");
@@ -721,6 +793,7 @@ auto Design::makeNet(const std::string& name) -> Net*
   if (net == nullptr) {
     auto net_owner = std::make_unique<Net>(name);
     net = net_owner.get();
+    net->_design_slot = _nets.size();
     _nets.push_back(std::move(net_owner));
   }
 
@@ -751,6 +824,14 @@ auto Design::commitNet(std::unique_ptr<Net> net) -> Net*
   }
   _net_by_name[net_ptr->get_name()] = net_ptr;
   _net_name_by_net[net_ptr] = net_ptr->get_name();
+  net_ptr->_design_slot = _nets.size();
+  net_ptr->indexPin(net_ptr->get_driver());
+  for (auto* load : net_ptr->get_loads()) {
+    net_ptr->indexPin(load);
+  }
+  for (auto* load : net_ptr->get_ignore_loads()) {
+    net_ptr->indexPin(load);
+  }
   _nets.push_back(std::move(net));
   _clock_dag.invalidate("clock_topology_changed");
   return net_ptr;
@@ -806,10 +887,10 @@ auto Design::retireDisconnectedClockBuffer(Clock& clock, Inst& inst, Net& output
   for (const auto* owner : get_clocks()) {
     if (owner->get_clock_source_net() == &output_net || owner->get_clock_net_name() == output_net.get_name())
       policy.output_net_is_constrained = true;
-    if (owner != &clock && (owner->findPropagationArc(&inst) != nullptr || std::ranges::find(owner->get_nets(), &output_net) != owner->get_nets().end()))
+    if (owner != &clock && (owner->findPropagationArc(&inst) != nullptr || owner->containsNet(&output_net)))
       return {.failure_reason = "topology_retirement_shared_clock_owner"};
     for (const auto* pin : inst.get_pins())
-      if (owner->get_clock_source() == pin || std::ranges::find(owner->get_loads(), pin) != owner->get_loads().end())
+      if (owner->get_clock_source() == pin || owner->containsLoad(pin))
         return {.failure_reason = "topology_retirement_declared_clock_terminal"};
   }
   const auto decision = JudgeInstEdit(inst, InstEditAction::kRemove, policy);
@@ -818,52 +899,39 @@ auto Design::retireDisconnectedClockBuffer(Clock& clock, Inst& inst, Net& output
   for (auto* pin : inst.get_pins()) {
     if (pin == nullptr || findPin(getPinFullName(pin)) != pin || pin->get_inst() != &inst || (pin != input && pin != output))
       return {.failure_reason = "topology_retirement_pin_owner_invalid"};
-    for (const auto* net : get_nets())
-      if ((net != &output_net && net->get_driver() == pin) || std::ranges::find(net->get_loads(), pin) != net->get_loads().end()
-          || std::ranges::find(net->get_ignore_loads(), pin) != net->get_ignore_loads().end())
-        return {.failure_reason = "topology_retirement_pin_still_referenced"};
+    const auto allowed_memberships = static_cast<std::size_t>(pin == output);
+    if (pin->_net_memberships != allowed_memberships)
+      return {.failure_reason = "topology_retirement_pin_still_referenced"};
   }
-  for (const auto* pin : get_pins())
-    if (pin != output && pin->get_net() == &output_net)
-      return {.failure_reason = "topology_retirement_output_still_referenced"};
-  const auto inst_at = std::ranges::find_if(_insts, [&](const auto& p) -> bool { return p.get() == &inst; });
-  const auto net_at = std::ranges::find_if(_nets, [&](const auto& p) -> bool { return p.get() == &output_net; });
-  const auto member_at = std::ranges::find(clock.get_nets(), &output_net);
-  if (inst_at == _insts.end() || net_at == _nets.end() || member_at == clock.get_nets().end())
+  if (output_net._pin_back_references != 1U)
+    return {.failure_reason = "topology_retirement_output_still_referenced"};
+  const auto owns
+      = [](const auto& objects, const auto& object) { return object._design_slot < objects.size() && objects[object._design_slot].get() == &object; };
+  if (!owns(_insts, inst) || !owns(_nets, output_net) || !clock.containsNet(&output_net))
     return {.failure_reason = "topology_retirement_ownership_unavailable"};
-  auto retired = std::make_unique<RetiredClockBuffer>();
-  retired->clock = &clock;
-  retired->clock_name = clock.get_clock_name();
-  retired->clock_net_name = clock.get_clock_net_name();
-  retired->arc = *arc;
-  retired->arc_index = static_cast<std::size_t>(arc - clock.get_propagation_arcs().data());
-  retired->net_membership_index = static_cast<std::size_t>(member_at - clock.get_nets().begin());
-  retired->inst_index = static_cast<std::size_t>(inst_at - _insts.begin());
-  retired->net_index = static_cast<std::size_t>(net_at - _nets.begin());
-  retired->inst_name = inst.get_name();
-  retired->net_name = output_net.get_name();
-  for (std::size_t i = 0U; i < _pins.size(); ++i)
-    if (_pins[i] != nullptr && _pins[i]->get_inst() == &inst)
-      retired->pins.push_back({i, getPinFullName(_pins[i].get()), nullptr});
-  if (retired->pins.size() != 2U)
+  if (input == output || !owns(_pins, *input) || !owns(_pins, *output) || inst._pin_back_references != inst.get_pins().size()
+      || inst.get_pins().front() == inst.get_pins().back())
     return {.failure_reason = "topology_retirement_pin_ownership_unavailable"};
   // All checks precede mutation. Moving unique_ptrs retains the actual objects,
   // but excludes them from every active get_*/find*/clone/export traversal.
+  _retired_clock_buffers.push_back(std::make_unique<RetiredClockBuffer>());
+  auto& retired = *_retired_clock_buffers.back();
   clock.removePropagationArcsFor(&inst);
   clock.remove_net(&output_net);
   eraseRecordedNameIndexEntry(_inst_by_name, _inst_name_by_inst, &inst, inst.get_name());
   eraseRecordedNameIndexEntry(_net_by_name, _net_name_by_net, &output_net, output_net.get_name());
-  retired->inst = std::move(*inst_at);
-  _insts.erase(inst_at);
-  retired->net = std::move(*net_at);
-  _nets.erase(net_at);
-  for (auto& entry : std::views::reverse(retired->pins)) {
-    auto* pin = _pins[entry.index].get();
-    eraseRecordedNameIndexEntry(_pin_by_full_name, _pin_full_name_by_pin, pin, entry.full_name);
-    entry.object = std::move(_pins[entry.index]);
-    _pins.erase(_pins.begin() + static_cast<std::ptrdiff_t>(entry.index));
+  output_net.unindexPin(output);
+  retired.inst = std::move(_insts[inst._design_slot]);
+  retired.net = std::move(_nets[output_net._design_slot]);
+  output_net._design_slot = Net::kUnowned;
+  for (std::size_t index = 0; index < retired.pins.size(); ++index) {
+    auto* pin = inst.get_pins()[index];
+    eraseRecordedNameIndexEntry(_pin_by_full_name, _pin_full_name_by_pin, pin, getPinFullName(pin));
+    --pin->get_net()->_pin_back_references;
+    --inst._pin_back_references;
+    retired.pins[index] = std::move(_pins[pin->_design_slot]);
+    pin->_design_slot = Pin::kUnowned;
   }
-  _retired_clock_buffers.push_back(std::move(retired));
   _clock_dag.invalidate("clock_topology_changed");
   return {.valid = true, .retirement_id = _retired_clock_buffers.size(), .failure_reason = {}};
 }
@@ -880,12 +948,17 @@ auto Design::removePin(Pin* pin) -> void
     }
     auto loads = net->get_loads();
     std::erase(loads, pin);
-    net->set_loads(loads);
+    net->set_loads(std::move(loads));
+    auto ignored = net->get_ignore_loads();
+    std::erase(ignored, pin);
+    net->set_ignore_loads(std::move(ignored));
+    pin->set_net(nullptr);
   }
 
   if (auto* inst = pin->get_inst(); inst != nullptr) {
     auto& pins = inst->get_pins();
     std::erase(pins, pin);
+    pin->set_inst(nullptr);
   }
 
   for (auto* clock : get_clocks()) {
@@ -906,7 +979,9 @@ auto Design::removePin(Pin* pin) -> void
     }
     _pin_full_name_by_pin.erase(full_name_iter);
   }
-  std::erase_if(_pins, [pin](const auto& object) -> bool { return object.get() == pin; });
+  if (pin->_design_slot < _pins.size() && _pins[pin->_design_slot].get() == pin) {
+    _pins[pin->_design_slot].reset();
+  }
   _clock_dag.invalidate("clock_topology_changed");
 }
 
@@ -926,7 +1001,9 @@ auto Design::removeInst(Inst* inst) -> void
     removePin(pin);
   }
   eraseRecordedNameIndexEntry(_inst_by_name, _inst_name_by_inst, inst, inst->get_name());
-  std::erase_if(_insts, [inst](const auto& object) -> bool { return object.get() == inst; });
+  if (inst->_design_slot < _insts.size() && _insts[inst->_design_slot].get() == inst) {
+    _insts[inst->_design_slot].reset();
+  }
   _clock_dag.invalidate("clock_topology_changed");
 }
 
@@ -966,8 +1043,18 @@ auto Design::removeNet(Net* net) -> void
       load->set_net(nullptr);
     }
   }
+  for (auto* load : net->get_ignore_loads()) {
+    if (load != nullptr && load->get_net() == net) {
+      load->set_net(nullptr);
+    }
+  }
   eraseRecordedNameIndexEntry(_net_by_name, _net_name_by_net, net, net->get_name());
-  std::erase_if(_nets, [net](const auto& object) -> bool { return object.get() == net; });
+  if (net->_design_slot < _nets.size() && _nets[net->_design_slot].get() == net) {
+    net->set_driver(nullptr);
+    net->set_loads({});
+    net->set_ignore_loads({});
+    _nets[net->_design_slot].reset();
+  }
   _clock_dag.invalidate("clock_topology_changed");
 }
 

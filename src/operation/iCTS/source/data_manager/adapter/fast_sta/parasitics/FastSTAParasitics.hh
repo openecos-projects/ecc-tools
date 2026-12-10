@@ -24,6 +24,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,13 @@
 namespace icts {
 
 struct FastStaContext;
+struct FastStaNet;
+
+struct FastStaNetSegmentJob
+{
+  FastStaNetId id;
+  const std::vector<FastStaRcSegment>* segments;
+};
 
 class FastStaParasitics
 {
@@ -40,6 +48,10 @@ class FastStaParasitics
   static auto updateNetLoads(FastStaContext& context) -> void;
   static auto updateNetLoads(FastStaContext& context, const std::vector<FastStaNetId>& net_ids) -> void;
   static auto buildNetParasiticFromSegments(FastStaContext& context, FastStaNetId net_id, const std::vector<FastStaRcSegment>& segments) -> bool;
+  static auto buildClockNetParasitics(FastStaContext& context, std::span<const FastStaNetSegmentJob> jobs) -> std::optional<FastStaNetId>;
+  static auto reduceClockNets(FastStaContext& context, std::span<const FastStaNetId> ids) -> bool;
+  static auto reduceAllNets(FastStaContext& context, const FastStaContext* shared_live_graph = nullptr) -> bool;
+  static auto materializeSignalNet(const FastStaContext& context, FastStaNet& net) -> bool;
   static auto reduceToPiElmore(FastStaContext& context, FastStaNetId net_id) -> bool;
   static auto rejectPreexistingRoutedClocks(const FastStaContext& context) -> std::optional<std::string>;
 };

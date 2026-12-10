@@ -30,10 +30,12 @@ auto neighbors(const ClockTreeModel& tree, NodeId id) -> std::vector<NodeId>
   const auto& nodes = tree.nodes();
   const auto parent = nodes[id].parent;
   const auto ancestor = nodes[parent].parent;
+  const bool terminal = tree.leaf(id);
   std::vector<NodeId> result;
   const auto append = [&](NodeId root) -> void {
-    for (const auto peer : nodes[root].children) {
-      if (peer != id && nodes[peer].generated && !tree.leaf(peer)) {
+    for (const auto peer : nodes[root].driverData().children) {
+      if (peer != id && nodes[peer].generated && tree.leaf(peer) == terminal
+          && nodes[id].driverData().children.size() + nodes[peer].driverData().children.size() <= nodes[peer].driverData().fanout_limit) {
         result.push_back(peer);
       }
     }
@@ -43,9 +45,9 @@ auto neighbors(const ClockTreeModel& tree, NodeId id) -> std::vector<NodeId>
     // Only the closest adjacent parent contributes candidates.
     const auto point = nodes[id].input;
     std::optional<std::pair<double, NodeId>> nearest;
-    for (const auto other : nodes[ancestor].children) {
-      if (other != parent && nodes[other].generated && !nodes[other].children.empty() && !tree.leaf(other)) {
-        const auto key = std::pair{icts::ManhattanDbu(point, nodes[other].output), other};
+    for (const auto other : nodes[ancestor].driverData().children) {
+      if (other != parent && nodes[other].generated && !nodes[other].driverData().children.empty() && !tree.leaf(other)) {
+        const auto key = std::pair{icts::ManhattanDbu(point, nodes[other].driverData().output), other};
         if (!nearest || key < *nearest) {
           nearest = key;
         }
@@ -55,13 +57,15 @@ auto neighbors(const ClockTreeModel& tree, NodeId id) -> std::vector<NodeId>
       append(nearest->second);
     }
   }
-  std::ranges::sort(result, {}, [&](NodeId peer) -> std::pair<double, NodeId> { return {icts::ManhattanDbu(nodes[id].output, nodes[peer].output), peer}; });
+  std::ranges::sort(result, {}, [&](NodeId peer) -> std::pair<double, NodeId> {
+    return {icts::ManhattanDbu(nodes[id].driverData().output, nodes[peer].driverData().output), peer};
+  });
   return result;
 }
 
 auto downsize(ClockTreeModel& tree, NodeId id, Objective objective, const TimingWindow* baseline = nullptr) -> void
 {
-  const double area = tree.nodes()[id].cell->area_um2;
+  const double area = tree.nodes()[id].driverData().cell->area_um2;
   for (const auto& master : tree.environment().masters) {
     if (master.liberty.area_um2 >= area || tree.resize(id, master, objective, baseline)) {
       break;
@@ -79,10 +83,9 @@ auto hasRecoverySlack(const ClockTreeModel& tree, NodeId id) -> bool
   return lateSlack(tree, id) > kTimingEpsilonNs;
 }
 
-auto mergeTrunk(ClockTreeModel& tree, NodeId id, const TimingWindow* baseline) -> void
+auto mergeBranches(ClockTreeModel& tree, NodeId id, const TimingWindow* baseline) -> void
 {
-  const auto& stage = tree.nodes()[id];
-  if (lateSlack(tree, id) <= kTimingEpsilonNs || tree.leaf(id) || stage.children.size() > stage.fanout_limit / 2U) {
+  if (lateSlack(tree, id) <= kTimingEpsilonNs) {
     return;
   }
   for (const auto peer : neighbors(tree, id)) {
@@ -95,7 +98,7 @@ auto mergeTrunk(ClockTreeModel& tree, NodeId id, const TimingWindow* baseline) -
 auto recoverySweep(ClockTreeModel& tree, Objective strength_objective, const TimingWindow* baseline = nullptr) -> void
 {
   std::vector<std::tuple<double, double, NodeId>> strength_order;
-  std::vector<std::tuple<double, double, NodeId>> merge_order;
+  std::vector<std::tuple<bool, double, double, NodeId>> merge_order;
   const auto& masters = tree.environment().masters;
   for (const auto id : tree.stageIds()) {
     const auto& stage = tree.nodes()[id];
@@ -103,12 +106,13 @@ auto recoverySweep(ClockTreeModel& tree, Objective strength_objective, const Tim
       continue;
     }
     const auto smallest = std::ranges::find_if(
-        masters, [&](const auto& master) -> bool { return master.liberty.area_um2 < stage.cell->area_um2 && tree.canResize(id, master); });
+        masters, [&](const auto& master) -> bool { return master.liberty.area_um2 < stage.driverData().cell->area_um2 && tree.canResize(id, master); });
     if (smallest != masters.end()) {
-      strength_order.emplace_back(smallest->liberty.area_um2 - stage.cell->area_um2, stage.timing_cap_pf, id);
+      strength_order.emplace_back(smallest->liberty.area_um2 - stage.driverData().cell->area_um2, stage.driverData().timing_cap_pf, id);
     }
-    if (strength_objective == Objective::kFinalDownsize && !tree.leaf(id)) {
-      merge_order.emplace_back(-stage.cell->area_um2, stage.timing_cap_pf, id);
+    const bool terminal = tree.leaf(id);
+    if (strength_objective == Objective::kFinalDownsize && (!terminal || tree.environment().routing->hasSpatialCoupling())) {
+      merge_order.emplace_back(terminal, -stage.driverData().cell->area_um2, stage.driverData().timing_cap_pf, id);
     }
   }
   const auto eligible = [&](NodeId id) -> bool { return baseline == nullptr || hasRecoverySlack(tree, id); };
@@ -125,9 +129,9 @@ auto recoverySweep(ClockTreeModel& tree, Objective strength_objective, const Tim
     }
   }
   std::ranges::sort(merge_order);
-  for (const auto& [area, cap, id] : merge_order) {
+  for (const auto& [terminal, area, cap, id] : merge_order) {
     if (tree.nodes()[id].active && eligible(id)) {
-      mergeTrunk(tree, id, baseline);
+      mergeBranches(tree, id, baseline);
     }
   }
 }
@@ -156,8 +160,14 @@ auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery) -> void
       const auto& stage = tree.nodes()[id];
       if (stage.active && stage.balancing && hasRecoverySlack(tree, id)) {
         tree.bypass(id, Objective::kFinalMerge);
-      } else {
-        tree.bypass(id, Objective::kRepeaterCollapse);
+        continue;
+      }
+      if (tree.bypass(id, Objective::kRepeaterCollapse) || tree.bypassWithParentRecenter(id, Objective::kRepeaterCollapse)) {
+        continue;
+      }
+      if (stage.generated && !stage.balancing && stage.driverData().children.size() == 2U && tree.environment().routing->hasSpatialCoupling()
+          && !tree.bypass(id, Objective::kFinalMerge)) {
+        tree.bypassWithParentRecenter(id, Objective::kFinalMerge);
       }
     }
     return;
@@ -168,7 +178,7 @@ auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery) -> void
     for (const auto id : tree.stageIds()) {
       const auto& node = tree.nodes()[id];
       if (node.generated) {
-        slack_order.emplace_back(tree.window(id).latest(), -node.cell->area_um2, id);
+        slack_order.emplace_back(tree.window(id).latest(), -node.driverData().cell->area_um2, id);
       }
     }
     std::ranges::sort(slack_order);
@@ -183,10 +193,10 @@ auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery) -> void
       if (tree.edits() == before_downsize && slack > kTimingEpsilonNs) {
         downsize(tree, id, Objective::kDownsize);
       }
-      if (tree.bypass(id, Objective::kRepeaterCollapse)) {
+      if (tree.bypass(id, Objective::kRepeaterCollapse) || tree.bypassWithParentRecenter(id, Objective::kRepeaterCollapse)) {
         continue;
       }
-      if (slack <= kTimingEpsilonNs || tree.leaf(id) || stage.children.size() > stage.fanout_limit / 2U) {
+      if (slack <= kTimingEpsilonNs || tree.leaf(id)) {
         continue;
       }
       for (const auto peer : neighbors(tree, id)) {

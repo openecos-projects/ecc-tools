@@ -78,14 +78,14 @@ class Expansion
       for (const auto& terminal : _sites[i].terminals) {
         const auto id = _nodes[i].at(terminal.layer);
         auto& node = result.rc_nodes[id];
-        node.terminal_node_ids.push_back(terminal.node);
+        node.editDetails().terminals.push_back(terminal.node);
         if (node.terminal_node_id == kInvalidFastStaNodeId)
           node.terminal_node_id = terminal.node;
         if (terminal.node == driver)
-          result.root_rc_node_id = id;
+          result.setRootRcNodeId(id);
       }
     }
-    if (result.root_rc_node_id == kInvalidFastStaRcNodeId)
+    if (result.rootRcNodeId() == kInvalidFastStaRcNodeId)
       return "layered_driver_missing";
     if (!FastStaClockWire::canonicalizePhysicalTree(result))
       return "layered_physical_tree_union_invalid";
@@ -105,10 +105,9 @@ class Expansion
       return found->second;
     const auto id = result.rc_nodes.size();
     FastStaRcNode value;
-    value.name = _sites[site].name + '#' + _technology->layers[layer].name;
+    value.editDetails().name = _sites[site].name + '#' + _technology->layers[layer].name;
     value.location = _sites[site].point;
-    value.routing_layer = static_cast<int>(layer);
-    result.rc_node_id_by_name.emplace(value.name, id);
+    value.editDetails().routing_layer = static_cast<int>(layer);
     result.rc_nodes.push_back(std::move(value));
     ids.emplace(layer, id);
     return id;
@@ -162,8 +161,8 @@ class Expansion
       const auto& a = result.rc_nodes[wire.from];
       const auto& b = result.rc_nodes[wire.to];
       if (a.location.x_dbu == b.location.x_dbu && a.location.y_dbu == b.location.y_dbu) {
-        const auto low = static_cast<std::size_t>(std::min(a.routing_layer, b.routing_layer));
-        if (std::abs(a.routing_layer - b.routing_layer) != 1 || low >= _technology->vias.size())
+        const auto low = static_cast<std::size_t>(std::min(a.details().routing_layer, b.details().routing_layer));
+        if (std::abs(a.details().routing_layer - b.details().routing_layer) != 1 || low >= _technology->vias.size())
           return "layered_canonical_via_invalid";
         const auto& connection = _technology->vias[low];
         if (!connection.has_value())
@@ -177,9 +176,10 @@ class Expansion
                                2LL * a.location.y_dbu + 2 * r.ymax}});
         }
       } else {
-        if (a.routing_layer != b.routing_layer || a.routing_layer < 0 || static_cast<std::size_t>(a.routing_layer) >= _technology->layers.size())
+        if (a.details().routing_layer != b.details().routing_layer || a.details().routing_layer < 0
+            || static_cast<std::size_t>(a.details().routing_layer) >= _technology->layers.size())
           return "layered_canonical_wire_layer_invalid";
-        const auto layer = static_cast<std::size_t>(a.routing_layer);
+        const auto layer = static_cast<std::size_t>(a.details().routing_layer);
         const auto width = FastStaClockWire::wireWidthDbu(*_technology, layer, _wire_width);
         const auto w = static_cast<int64_t>(std::llround(width));
         if (w <= 0)
@@ -205,33 +205,56 @@ auto FastStaClockWire::wireWidthDbu(const ClockWireTechnology& technology, std::
   return ClockWireWidthDbu(technology, layer, width_um);
 }
 
-auto FastStaClockWire::expand(FastStaContext& context, FastStaNet& net) -> std::optional<std::string>
+auto FastStaClockWire::prepareTechnology(FastStaContext& context) -> std::optional<std::string>
 {
   if (context.wrapper == nullptr || context.dbu_per_um <= 0)
     return "layered_environment_unavailable";
   if (!context.clock_wire_technology) {
-    auto technology = context.wrapper->queryClockWireTechnology(context.routing_layer);
-    if (!technology || technology->dbu_per_um != context.dbu_per_um)
-      return "layered_technology_unavailable";
-    context.clock_wire_technology = std::make_shared<const ClockWireTechnology>(std::move(*technology));
+    auto technology = context.wrapper->queryClockWireTechnology(context.routing_layer, context.clock_layers);
+    // A complete layered stack is optional.  ClusterInputPrep and the route
+    // estimator already use the configured-layer affine RC model when a Tech
+    // LEF omits RC on unrelated layers.  Keep that same authority here and
+    // let the caller retain the segment RC graph instead of turning a valid
+    // clock route into a CP1 input error.
+    if (technology && technology->dbu_per_um == context.dbu_per_um) {
+      context.clock_wire_technology = std::make_shared<const ClockWireTechnology>(std::move(*technology));
+    } else {
+      return std::nullopt;
+    }
   }
   const auto& technology = *context.clock_wire_technology;
   if (!context.clock_wire_occupancy) {
     context.clock_wire_occupancy = context.wrapper->queryClockWireOccupancy(technology);
   }
+  return std::nullopt;
+}
+
+auto FastStaClockWire::expand(FastStaContext& context, FastStaNet& net) -> std::optional<std::string>
+{
+  if (context.clock_pin_access_batch.empty()) {
+    if (const auto failure = prepareTechnology(context); failure) {
+      return failure;
+    }
+  }
+  // No complete physical stack means that the net was already built from the
+  // configured affine segment model.  There is no layered expansion to do.
+  if (!context.clock_wire_technology) {
+    return std::nullopt;
+  }
+  const auto& technology = *context.clock_wire_technology;
   std::vector<Site> sites;
-  sites.reserve(net.parasitic.rc_nodes.size() + net.parasitic.rc_edges.size());
-  for (const auto& raw : net.parasitic.rc_nodes) {
+  sites.reserve(net.parasitic().rc_nodes.size() + net.parasitic().rc_edges.size());
+  for (const auto& raw : net.parasitic().rc_nodes) {
     const auto x = nearestTrack(technology.layers[technology.vertical_layer], true, raw.location.x_dbu, std::numeric_limits<int>::min(),
                                 std::numeric_limits<int>::max());
     const auto y = nearestTrack(technology.layers[technology.horizontal_layer], false, raw.location.y_dbu, std::numeric_limits<int>::min(),
                                 std::numeric_limits<int>::max());
     if (!x || !y)
       return "layered_preferred_tracks_unavailable";
-    sites.push_back({net.name + "@site" + std::to_string(sites.size()), {static_cast<int>(*x), static_cast<int>(*y)}, {}, {}, {}});
+    sites.push_back({net.name() + "@site" + std::to_string(sites.size()), {static_cast<int>(*x), static_cast<int>(*y)}, {}, {}, {}});
   }
   std::vector<Wire> wires;
-  for (const auto& edge : net.parasitic.rc_edges) {
+  for (const auto& edge : net.parasitic().rc_edges) {
     const auto a = sites.at(edge.from).point;
     const auto b = sites.at(edge.to).point;
     if (a.x_dbu != b.x_dbu && a.y_dbu != b.y_dbu)
@@ -241,20 +264,20 @@ auto FastStaClockWire::expand(FastStaContext& context, FastStaNet& net) -> std::
     sites[edge.to].layers.insert(layer);
     wires.push_back({edge.from, edge.to, layer, false, {}, {}});
   }
-  for (std::size_t i = 0; i < net.parasitic.rc_nodes.size(); ++i) {
-    const auto& raw = net.parasitic.rc_nodes[i];
-    auto terminals = raw.terminal_node_ids;
+  for (std::size_t i = 0; i < net.parasitic().rc_nodes.size(); ++i) {
+    const auto& raw = net.parasitic().rc_nodes[i];
+    auto terminals = raw.details().terminals;
     if (raw.terminal_node_id != kInvalidFastStaNodeId && std::ranges::find(terminals, raw.terminal_node_id) == terminals.end())
       terminals.push_back(raw.terminal_node_id);
     for (const auto terminal : terminals) {
       const auto access = pinAccess(context, technology, terminal, sites[i].layers);
       if (!access)
-        return "layered_pin_access_unavailable:" + context.nodes[terminal].name;
+        return "layered_pin_access_unavailable:" + context.nodes[terminal].name();
       sites[i].layers.insert(access->layer);
       sites[i].terminals.push_back(*access);
     }
   }
-  for (const auto& edge : net.parasitic.rc_edges) {
+  for (const auto& edge : net.parasitic().rc_edges) {
     const auto a = sites[edge.from].point;
     const auto b = sites[edge.to].point;
     if (a.x_dbu == b.x_dbu || a.y_dbu == b.y_dbu)
@@ -267,7 +290,7 @@ auto FastStaClockWire::expand(FastStaContext& context, FastStaNet& net) -> std::
     const auto second = hv <= vh ? v : h;
     const auto bend = sites.size();
     sites.push_back(
-        {net.name + "@bend" + std::to_string(bend), first == h ? FastStaPoint{b.x_dbu, a.y_dbu} : FastStaPoint{a.x_dbu, b.y_dbu}, {first, second}, {}, {}});
+        {net.name() + "@bend" + std::to_string(bend), first == h ? FastStaPoint{b.x_dbu, a.y_dbu} : FastStaPoint{a.x_dbu, b.y_dbu}, {first, second}, {}, {}});
     sites[edge.from].layers.insert(first);
     sites[edge.to].layers.insert(second);
     wires.push_back({edge.from, bend, first, false, {}, {}});
@@ -282,7 +305,7 @@ auto FastStaClockWire::expand(FastStaContext& context, FastStaNet& net) -> std::
   Expansion expansion(technology, sites, context.wire_width_um);
   if (const auto failure = expansion.build(wires, net.driver_node_id, context.clock_wire_occupancy.get()); failure)
     return failure;
-  net.parasitic = std::move(expansion.result);
+  net.editParasitic() = std::move(expansion.result);
   return std::nullopt;
 }
 }  // namespace icts

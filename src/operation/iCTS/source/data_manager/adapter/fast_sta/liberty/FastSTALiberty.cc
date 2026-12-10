@@ -525,11 +525,25 @@ auto FastStaReceiverCellCache::get(Wrapper& wrapper, const std::string& cell_mas
   return entry->second ? &*entry->second : nullptr;
 }
 
-auto FastStaLiberty::extractBufferCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>
+auto FastStaLiberty::extractBufferCell(Wrapper& wrapper, const std::string& cell_master, std::string_view* diagnostic) -> std::optional<FastStaLibertyCell>
 {
   auto* lib_cell = wrapper.findLibertyCell(cell_master);
   if (lib_cell != nullptr) {
-    return extractCellArcFromLibCell(wrapper, lib_cell);
+    if (auto cell = extractCellArcFromLibCell(wrapper, lib_cell)) {
+      if (diagnostic != nullptr) {
+        *diagnostic = {};
+      }
+      return cell;
+    }
+  }
+  if (diagnostic != nullptr) {
+    if (lib_cell == nullptr) {
+      *diagnostic = "Liberty cell not found";
+    } else if (const auto* library = lib_cell->get_owner_lib(); library == nullptr || !library->has_time_unit() || !library->has_cap_unit()) {
+      *diagnostic = "Liberty time or capacitance units missing";
+    } else {
+      *diagnostic = "Liberty buffer ports, timing arc/tables, input capacitance or physical cell area unavailable";
+    }
   }
   return std::nullopt;
 }
@@ -568,7 +582,7 @@ auto FastStaLiberty::extractLaunchArc(Wrapper& wrapper, const std::string& cell_
 auto FastStaLiberty::queryTimingCheck(Wrapper& wrapper, const std::string& cell_master, const std::string& clock_port, const std::string& data_port,
                                       FastStaTimingCheckKind kind, FastStaTransition clock_transition, FastStaTransition data_transition, double clock_slew_ns,
                                       double data_slew_ns, std::size_t& conditional_fallback_count, std::size_t& conditional_extrema_count,
-                                      const FastStaCondition::PinValueLookup& case_lookup) -> FastStaCheckValue
+                                      const FastStaCondition::PinValueLookup& case_lookup, bool asynchronous, bool require_characterized) -> FastStaCheckValue
 {
   auto* lib_cell = wrapper.findLibertyCell(cell_master);
   if (lib_cell == nullptr || !std::isfinite(clock_slew_ns) || clock_slew_ns < 0.0 || !std::isfinite(data_slew_ns) || data_slew_ns < 0.0) {
@@ -579,6 +593,13 @@ auto FastStaLiberty::queryTimingCheck(Wrapper& wrapper, const std::string& cell_
     timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kSetupRising : idb::LibArc::TimingType::kSetupFalling;
   } else {
     timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kHoldRising : idb::LibArc::TimingType::kHoldFalling;
+  }
+  if (asynchronous) {
+    if (kind == FastStaTimingCheckKind::kSetup) {
+      timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kRecoveryRising : idb::LibArc::TimingType::kRecoveryFalling;
+    } else {
+      timing_type = clock_transition == FastStaTransition::kRise ? idb::LibArc::TimingType::kRemovalRising : idb::LibArc::TimingType::kRemovalFalling;
+    }
   }
   const auto arc_set = lib_cell->findLibertyArcSet(clock_port.c_str(), data_port.c_str(), timing_type);
   if (!arc_set.has_value() || *arc_set == nullptr || lib_cell->get_owner_lib() == nullptr || !lib_cell->get_owner_lib()->has_time_unit()) {
@@ -621,6 +642,53 @@ auto FastStaLiberty::queryTimingCheck(Wrapper& wrapper, const std::string& cell_
   (void) conditional_fallback_count;
   std::vector<double> values;
   for (auto* arc : candidate_arcs) {
+    if (require_characterized) {
+      auto* model = arc->get_table_model();
+      const auto type = trans_type == idb::TransType::kRise ? idb::LibTable::TableType::kRiseConstrain : idb::LibTable::TableType::kFallConstrain;
+      auto* table = model->isCheckModel() ? model->getTable(CAST_TYPE_TO_INDEX(type)) : nullptr;
+      if (table == nullptr || table->get_table_values().empty()) {
+        return {.status = FastStaCheckStatus::kUnavailable};
+      }
+      const auto& axes = table->get_axes();
+      if (!axes.empty()) {
+        auto* lut = table->get_table_template();
+        auto* owner = lib_cell->get_owner_lib();
+        const double scale = owner->convert_time_unit_to_ns(1.0);
+        if (lut == nullptr || axes.size() > 2U || scale <= 0.0) {
+          return {.status = FastStaCheckStatus::kUnavailable};
+        }
+        using Variable = idb::LibLutTableTemplate::Variable;
+        const auto variables = std::array{lut->get_template_variable1(), lut->get_template_variable2()};
+        std::size_t samples = 1U;
+        for (std::size_t index = 0U; index < axes.size(); ++index) {
+          const auto variable = variables.at(index);
+          if (!variable || (*variable != Variable::RELATED_PIN_TRANSITION && *variable != Variable::CONSTRAINED_PIN_TRANSITION)) {
+            return {.status = FastStaCheckStatus::kUnavailable};
+          }
+          auto& axis = *axes.at(index);
+          const auto count = axis.get_axis_size();
+          if (count < 2U || samples > table->get_table_values().size() / count) {
+            return {.status = FastStaCheckStatus::kUnavailable};
+          }
+          samples *= count;
+          const double value = *variable == Variable::RELATED_PIN_TRANSITION ? clock_slew_ns / scale : data_slew_in_lib_units;
+          if (value < axis[0U] || value > axis[count - 1U]) {
+            return {.status = FastStaCheckStatus::kUnavailable};
+          }
+          for (std::size_t sample = 1U; sample < count; ++sample) {
+            if (!std::isfinite(axis[sample - 1U]) || !(axis[sample] > axis[sample - 1U]) || !std::isfinite(axis[sample])) {
+              return {.status = FastStaCheckStatus::kUnavailable};
+            }
+          }
+        }
+        if (samples != table->get_table_values().size()) {
+          return {.status = FastStaCheckStatus::kUnavailable};
+        }
+      }
+      if (std::ranges::any_of(table->get_table_values(), [](double value) { return !std::isfinite(value); })) {
+        return {.status = FastStaCheckStatus::kUnavailable};
+      }
+    }
     const double value = arc->getDelayOrConstrainCheckNs(trans_type, clock_slew_ns, data_slew_in_lib_units);
     if (!std::isfinite(value)) {
       return {.status = FastStaCheckStatus::kUnavailable};

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "ClockWireTechnology.hh"
+#include "FLUTERouter.hh"
 #include "IdbCellMaster.h"
 #include "IdbDesign.h"
 #include "IdbDie.h"
@@ -101,6 +102,81 @@ auto ExpectSteinerNodeDefaults(const Router::ClockSteinerTreeType& clock_tree) -
     }
     EXPECT_DOUBLE_EQ(node.pin_cap, 0.0);
     EXPECT_DOUBLE_EQ(node.insertion_delay, 0.0);
+  }
+}
+
+TEST(RouterClockTreeTest, FluteRootsADeepLinearChainIteratively)
+{
+  constexpr int terminal_count = 100000;
+  const Router::ClockTerminal driver{{"root", Point(0, 0)}};
+  std::vector<Router::ClockTerminal> loads;
+  loads.reserve(terminal_count - 1);
+  for (int x = 1; x < terminal_count; ++x) {
+    loads.push_back({{"load_" + std::to_string(x), Point(x, 0)}});
+  }
+
+  const auto tree = icts::FLUTERouter::buildTree(driver, loads);
+  ASSERT_TRUE(tree.validate());
+  ASSERT_EQ(tree.node_count(), terminal_count);
+  ASSERT_EQ(tree.edge_count(), terminal_count - 1);
+  ASSERT_EQ(tree.get_root(), 0U);
+  for (const auto& edge : tree.get_edges()) {
+    ASSERT_EQ(edge.source_node_id + 1U, edge.target_node_id);
+    ASSERT_EQ(edge.distance, 1);
+  }
+}
+
+TEST(RouterClockTreeTest, FlutePreservesAllCoincidentTerminals)
+{
+  const Router::ClockTerminal driver{{"root", Point(0, 0)}};
+  const std::vector<Router::ClockTerminal> loads{
+      {{"root_alias", Point(0, 0)}},
+      {{"load", Point(10, 0)}},
+      {{"load_alias", Point(10, 0)}},
+  };
+  const auto tree = icts::FLUTERouter::buildTree(driver, loads);
+  ASSERT_TRUE(tree.validate());
+  ASSERT_EQ(tree.node_count(), 4U);
+  ASSERT_EQ(tree.get_root(), 0U);
+  const auto& edges = tree.get_edges();
+  ASSERT_EQ(edges.size(), 3U);
+  EXPECT_EQ(edges[0].source_node_id, 0U);
+  EXPECT_EQ(edges[0].target_node_id, 3U);
+  EXPECT_EQ(edges[0].distance, 10);
+  EXPECT_EQ(edges[1].source_node_id, 0U);
+  EXPECT_EQ(edges[1].target_node_id, 1U);
+  EXPECT_EQ(edges[1].distance, 0);
+  EXPECT_EQ(edges[2].source_node_id, 3U);
+  EXPECT_EQ(edges[2].target_node_id, 2U);
+  EXPECT_EQ(edges[2].distance, 0);
+}
+
+TEST(RouterClockTreeTest, FluteRootsAMediumNetAtAnInteriorTerminal)
+{
+  constexpr int span = 32;
+  const Router::ClockTerminal driver{{"root", Point(span / 2, 0)}};
+  std::vector<Router::ClockTerminal> loads;
+  for (int x = 0; x <= span; ++x) {
+    if (x != span / 2) {
+      loads.push_back({{"load_" + std::to_string(x), Point(x, 0)}});
+    }
+  }
+  loads.push_back({{"root_alias", driver.location}});
+  const auto tree = icts::FLUTERouter::buildTree(driver, loads);
+  ASSERT_TRUE(tree.validate());
+  ASSERT_EQ(tree.node_count(), loads.size() + 1U);
+
+  for (const auto& edge : tree.get_edges()) {
+    const auto& parent = *tree.get_node(edge.source_node_id);
+    const auto& child = *tree.get_node(edge.target_node_id);
+    const auto x = child.location.get_x();
+    if (x == span / 2) {
+      EXPECT_EQ(parent.id, tree.get_root());
+      EXPECT_EQ(edge.distance, 0);
+    } else {
+      EXPECT_EQ(parent.location.get_x(), x + (x < span / 2 ? 1 : -1));
+      EXPECT_EQ(edge.distance, 1);
+    }
   }
 }
 

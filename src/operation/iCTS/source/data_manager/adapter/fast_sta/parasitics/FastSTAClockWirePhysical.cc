@@ -567,6 +567,17 @@ struct FastStaClockWirePhysicalEnvironment
 {
   std::shared_ptr<const ClockWirePhysicalIndex> fixed;
   std::shared_ptr<const ClockWirePhysicalIndex> active_clock;
+  std::unordered_set<std::string> movable_instances;
+  std::unordered_set<std::string> hard_instances;
+  struct Terminal
+  {
+    std::string name;
+    std::string master;
+    FastStaPoint location;
+    std::optional<CellOrientation> orientation;
+    auto operator==(const Terminal&) const -> bool = default;
+  };
+  std::unordered_map<std::string, std::vector<Terminal>> terminals_by_net;
 };
 
 namespace {
@@ -889,42 +900,59 @@ auto addViaEscapes(const ClockWireTechnology& technology, const ClockWirePhysica
   return changed;
 }
 
-auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnology& technology) -> std::optional<std::string>
+auto buildPhysicalEnvironment(FastStaContext& context, const ClockWireTechnology& technology) -> std::optional<std::string>
 {
   if (context.clock_wire_physical_environment)
     return std::nullopt;
   if (context.wrapper == nullptr)
     return "layered_fixed_pin_environment_unavailable";
-  std::map<FastStaNodeId, std::string> net_by_terminal;
-  for (const auto& net : context.nets) {
-    if (net.domain != FastStaNetDomain::kClock)
+  std::vector<FastStaNetId> net_by_terminal(context.nodes.size(), kInvalidFastStaNetId);
+  for (FastStaNetId net_id = 0U; net_id < context.nets.size(); ++net_id) {
+    const auto& net = context.nets[net_id];
+    if (net.domain != FastStaNetDomain::kClock) {
       continue;
+    }
     const auto add = [&](FastStaNodeId id) -> bool {
-      if (id >= context.nodes.size())
+      if (id >= context.nodes.size()) {
         return false;
-      const auto [found, inserted] = net_by_terminal.emplace(id, net.name);
-      return inserted || found->second == net.name;
+      }
+      auto& prior = net_by_terminal[id];
+      if (prior == kInvalidFastStaNetId) {
+        prior = net_id;
+      }
+      return prior == net_id || context.nets[prior].name() == net.name();
     };
     if (!add(net.driver_node_id))
       return "layered_fixed_pin_driver_identity_invalid";
-    for (const auto load : net.load_node_ids) {
+    for (const auto load : context.netLoads(net)) {
       if (!add(load))
         return "layered_fixed_pin_load_identity_invalid";
     }
   }
   std::vector<PhysicalPinKey> keys;
-  keys.reserve(net_by_terminal.size());
-  for (const auto& [id, net] : net_by_terminal) {
+  keys.reserve(context.clock_overlay_node_ids.size());
+  for (FastStaNodeId id = 0U; id < net_by_terminal.size(); ++id) {
+    const auto net = net_by_terminal[id];
+    if (net == kInvalidFastStaNetId) {
+      continue;
+    }
     const auto& node = context.nodes[id];
     const bool editable = node.kind == FastStaNodeKind::kBufferInput || node.kind == FastStaNodeKind::kBufferOutput;
-    keys.push_back({id, node.name, net, node.inst_name, editable});
+    keys.push_back({id, node.name(), context.nets[net].name(), node.instName(), editable});
   }
   auto prepared = std::make_shared<FastStaClockWirePhysicalEnvironment>();
-  std::unordered_set<std::string> movable_core_instances;
-  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances);
+  auto& movable_core_instances = prepared->movable_instances;
+  std::unordered_set<std::string_view> clock_instances;
+  clock_instances.reserve(keys.size());
+  for (const auto& key : keys) {
+    if (!key.inst_name.empty()) {
+      clock_instances.insert(key.inst_name);
+    }
+  }
+  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances, &clock_instances);
   if (!fixed)
     return "layered_placed_pin_metal_unavailable";
-  std::unordered_set<std::string> hard_obstacle_instances;
+  auto& hard_obstacle_instances = prepared->hard_instances;
   for (const auto& piece : *fixed) {
     if (piece.hard_obstacle && !piece.inst_name.empty()) {
       hard_obstacle_instances.insert(piece.inst_name);
@@ -960,6 +988,8 @@ auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnolo
     const bool hard_obstacle_inst = !key.inst_name.empty() && hard_obstacle_instances.contains(key.inst_name);
     if ((!hard_obstacle_inst && key.editable_clock_cell) || movable_core_instances.contains(key.inst_name))
       continue;
+    const auto& node = context.nodes[key.node];
+    prepared->terminals_by_net[key.net_name].push_back({key.name, node.cellMaster(), node.location, node.physical_orientation});
     const auto* metal = FastStaClockWire::pinMetal(context, key.node);
     if (metal == nullptr && key.inst_name.empty() && context.nodes[key.node].kind == FastStaNodeKind::kSource)
       continue;  // A logical port without DEF pin shapes contributes no obstacle.
@@ -1665,13 +1695,51 @@ auto assignedResistance(const ClockWireTechnology& technology, const std::vector
 
 }  // namespace
 
+auto FastStaClockWire::reusePhysicalEnvironment(FastStaContext& context, const FastStaContext& previous, const std::unordered_set<std::string>& dirty_nets)
+    -> void
+{
+  const auto& cached = previous.clock_wire_physical_environment;
+  if (!cached || context.wrapper != previous.wrapper || context.clock_wire_technology != previous.clock_wire_technology
+      || context.clock_wire_occupancy != previous.clock_wire_occupancy || context.wire_width_um != previous.wire_width_um) {
+    return;
+  }
+  for (const auto& name : dirty_nets) {
+    std::vector<FastStaClockWirePhysicalEnvironment::Terminal> terminals;
+    if (const auto found = context.net_id_by_name.find(name); found != context.net_id_by_name.end()) {
+      const auto& net = context.nets[found->second];
+      const auto record = [&](FastStaNodeId id) {
+        const auto& node = context.nodes[id];
+        const bool buffer = node.kind == FastStaNodeKind::kBufferInput || node.kind == FastStaNodeKind::kBufferOutput;
+        if (cached->movable_instances.contains(node.instName()) || (buffer && !cached->hard_instances.contains(node.instName()))) {
+          return;
+        }
+        terminals.push_back({node.name(), node.cellMaster(), node.location, node.physical_orientation});
+      };
+      record(net.driver_node_id);
+      for (const auto load : context.netLoads(net)) {
+        record(load);
+      }
+    }
+    const auto prior = cached->terminals_by_net.find(name);
+    if (prior == cached->terminals_by_net.end() ? !terminals.empty() : !std::ranges::is_permutation(terminals, prior->second)) {
+      return;
+    }
+  }
+  context.clock_wire_physical_environment = cached;
+}
+
+auto FastStaClockWire::preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnology& technology) -> std::optional<std::string>
+{
+  return buildPhysicalEnvironment(context, technology);
+}
+
 auto FastStaClockWire::assignPhysicalLayers(FastStaContext& context, const FastStaNet& net, const ClockWireTechnology& technology,
                                             std::vector<ClockWireSite>& sites, std::vector<ClockWireLeg>& wires) -> std::optional<std::string>
 {
   if (const auto failure = preparePhysicalEnvironment(context, technology); failure)
     return failure;
   const auto& environment = *context.clock_wire_physical_environment;
-  return assignPhysicalLayers(technology, *environment.fixed, net.name, sites, wires, context.wire_width_um, environment.active_clock.get());
+  return assignPhysicalLayers(technology, *environment.fixed, net.name(), sites, wires, context.wire_width_um, environment.active_clock.get());
 }
 
 auto FastStaClockWire::assignPhysicalLayers(const ClockWireTechnology& technology, const ClockWirePhysicalIndex& fixed, const std::string& net_name,
@@ -1730,7 +1798,7 @@ auto FastStaClockWire::constrainPhysicalMetal(FastStaContext& context, const Fas
   if (const auto failure = preparePhysicalEnvironment(context, technology); failure)
     return failure;
   const auto& environment = *context.clock_wire_physical_environment;
-  return constrainPhysicalMetal(technology, *environment.fixed, net.name, sites, wires, context.wire_width_um, environment.active_clock.get());
+  return constrainPhysicalMetal(technology, *environment.fixed, net.name(), sites, wires, context.wire_width_um, environment.active_clock.get());
 }
 
 auto FastStaClockWire::constrainPhysicalMetal(const ClockWireTechnology& technology, const ClockWirePhysicalIndex& fixed, const std::string& net_name,

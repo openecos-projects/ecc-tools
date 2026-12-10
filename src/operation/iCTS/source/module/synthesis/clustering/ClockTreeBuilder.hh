@@ -17,6 +17,9 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -36,15 +39,32 @@ struct BoundaryArrivalWindow
 class ClockTreeBuilder
 {
  public:
-  explicit ClockTreeBuilder(const SdcClockData& constraints) : _limits(constraints) {}
+  explicit ClockTreeBuilder(const SdcClockData& constraints, ClusterPreparation* preparation = nullptr, std::mutex* shared_preparation = nullptr)
+      : _limits(constraints), _preparation(preparation), _preparation_lock(shared_preparation ? shared_preparation : &_preparation_mutex)
+  {
+  }
   auto buildForNet(const ClockBuildRequest& request) -> ClockBuildResult;
+  void publishBoundaryWindows();
   auto logDriverPulls(const std::string& clock_name) const -> void;
 
  private:
-  std::unordered_map<std::string, BoundaryArrivalWindow> _built_windows;
+  struct LoadLibraryFacts
+  {
+    std::optional<double> capacitance;
+    std::array<std::optional<double>, 2U> slew_limits;
+    const LibertyElectricalPin* electrical = nullptr;
+    const FastStaLibertyCell* receiver = nullptr;
+  };
+  std::map<std::pair<std::string, std::string>, LoadLibraryFacts> _library_facts;
+  struct TimingSnapshot;
+  std::shared_ptr<TimingSnapshot> _timing_snapshot;
   FastStaReceiverCellCache _receiver_cells;
   ScopedElectricalLimits _limits;
+  ClusterPreparation* _preparation;
   DriverAnchorPullStats _driver_pulls;
+  std::mutex _preparation_mutex;
+  std::mutex* _preparation_lock;
+  std::map<std::string, std::vector<std::pair<const Pin*, BoundaryArrivalWindow>>> _pending_windows;
 };
 
 }  // namespace icts::clustering
