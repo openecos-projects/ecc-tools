@@ -611,12 +611,53 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
       const auto& shape = *candidate.geometry;
       const Coord desired_x = static_cast<Coord>(cell.desired_output.get_x()) - shape.output_offset_dbu.get_x();
       const Coord search_x = cell.required_pose.has_value() ? cell.required_pose->origin.get_x() : desired_x;
-      for (const auto& [begin, end] : band.free_intervals) {
-        const Coord lo = std::max({static_cast<Coord>(begin), static_cast<Coord>(core.get_min_x()) - shape.input_offset_dbu.get_x(),
-                                   static_cast<Coord>(core.get_min_x()) - shape.output_offset_dbu.get_x()});
-        const Coord hi = std::min({static_cast<Coord>(end) - shape.width_dbu, static_cast<Coord>(core.get_max_x()) - shape.input_offset_dbu.get_x(),
-                                   static_cast<Coord>(core.get_max_x()) - shape.output_offset_dbu.get_x()});
-        if (lo > hi || (!net_objective && candidate.distance_y + std::abs(std::clamp(desired_x, lo, hi) - desired_x) > best_distance)) {
+      const Coord pin_lo = std::max(static_cast<Coord>(core.get_min_x()) - shape.input_offset_dbu.get_x(),
+                                    static_cast<Coord>(core.get_min_x()) - shape.output_offset_dbu.get_x());
+      const Coord pin_hi = std::min(static_cast<Coord>(core.get_max_x()) - shape.input_offset_dbu.get_x(),
+                                    static_cast<Coord>(core.get_max_x()) - shape.output_offset_dbu.get_x());
+      const auto& free = band.free_intervals;
+      const auto interval_at = [&](Coord x) {
+        auto interval = free.upper_bound(static_cast<int>(std::clamp<Coord>(x, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())));
+        return interval == free.begin() ? interval : std::prev(interval);
+      };
+      const auto origin_span = [&](const auto& interval) {
+        return std::pair{std::max<Coord>(interval.first, pin_lo), std::min<Coord>(static_cast<Coord>(interval.second) - shape.width_dbu, pin_hi)};
+      };
+      auto score_bound = best_distance;
+      // A feasible grid seed gives a cost upper bound even before the
+      // original ordered interval scan has selected its first placement.
+      if (!net_objective && !cell.required_pose && cell.allowed_region_rects.empty() && densities.empty() && !free.empty()) {
+        auto interval = interval_at(desired_x);
+        for (std::size_t side = 0; interval != free.end() && side < 2U; ++side, ++interval) {
+          const auto [lo, hi] = origin_span(*interval);
+          if (lo > hi) {
+            continue;
+          }
+          const Coord pitch = band.row->count_x > 1 ? band.row->pitch_x_dbu : 1;
+          const Coord base = band.row->origin.get_x();
+          const Coord first = std::max<Coord>(0, -FloorDiv(base - lo, pitch));
+          const Coord last = std::min<Coord>(band.row->count_x - 1, FloorDiv(hi - base, pitch));
+          if (first <= last) {
+            const Coord near = FloorDiv(desired_x - base, pitch);
+            const Coord a = base + std::clamp(near, first, last) * pitch;
+            const Coord b = base + std::clamp(near + 1, first, last) * pitch;
+            score_bound = std::min(score_bound, candidate.distance_y + std::min(std::abs(desired_x - a), std::abs(desired_x - b)) + shape.width_dbu);
+          }
+        }
+      }
+      auto interval = free.begin();
+      if (cell.required_pose) {
+        interval = interval_at(search_x);
+      } else if (!net_objective && score_bound != std::numeric_limits<Coord>::max()) {
+        interval = interval_at(desired_x - (score_bound - candidate.distance_y));
+      }
+      for (; interval != free.end(); ++interval) {
+        score_bound = std::min(score_bound, best_distance);
+        if ((cell.required_pose && interval->first > search_x) || (!net_objective && interval->first - desired_x > score_bound - candidate.distance_y)) {
+          break;
+        }
+        const auto [lo, hi] = origin_span(*interval);
+        if (lo > hi || (!net_objective && candidate.distance_y + std::abs(std::clamp(desired_x, lo, hi) - desired_x) > score_bound)) {
           continue;
         }
         for (const auto& [reg_lo, reg_hi] : AllowedRegionOriginSpans(lo, hi, shape, band.y, cell.allowed_region_rects)) {

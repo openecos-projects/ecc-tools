@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -436,6 +437,11 @@ class Wrapper
   auto queryConfiguredSignalRoutingAuthority() const -> WrapperSignalRoutingAuthority;
   auto queryClockWireTechnology(int configured_layer, const std::vector<unsigned>& clock_layers = {}) const -> std::optional<ClockWireTechnology>;
   void releaseClockSignalBounds() const { _clock_signal_bounds.reset(); }
+  void releaseClockSynthesisGeometry() const
+  {
+    _clock_bypass_cache.reset();
+    _special_net_routing_metal.reset();
+  }
   auto queryClockWireOccupancy(const ClockWireTechnology& technology, const WrapperTimingGraph* signal_graph = nullptr) const
       -> std::shared_ptr<const ClockWireOccupancyMap>;
   auto buildClockWireOccupancy(const ClockWireTechnology& technology, std::span<const ClockWireRect> signal_bounds) const
@@ -551,6 +557,9 @@ class Wrapper
 
   auto clearClockWireGeometry() -> void
   {
+    const std::scoped_lock guard(_clock_route_obstruction_mutex);
+    _clock_route_obstructions.clear();
+    _clock_route_macro_geometry.clear();
     _clock_wire_occupancy.reset();
     _clock_signal_bounds.reset();
     _special_net_routing_metal.reset();
@@ -594,6 +603,10 @@ class Wrapper
   mutable std::optional<std::vector<ClockWireRect>> _clock_signal_bounds;
   mutable std::optional<std::vector<ClockWirePinMetal>> _special_net_routing_metal;
   mutable std::optional<ClockBypassCache> _clock_bypass_cache;
+  using RouteObstructionKey = std::tuple<std::vector<unsigned>, std::optional<std::uint64_t>, ClockMacroBypassPolicy>;
+  mutable std::mutex _clock_route_obstruction_mutex;
+  mutable std::map<RouteObstructionKey, ClockRouteObstructions> _clock_route_obstructions;
+  mutable std::vector<std::int64_t> _clock_route_macro_geometry;
   mutable bool _liberty_loaded = false;
   mutable std::uint64_t _liberty_revision = 0U;
   mutable std::shared_ptr<const idm::RawLibertyGeneration> _liberty_generation;

@@ -541,38 +541,51 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
   std::vector<std::size_t> net_ordinals;
   net_ordinals.reserve(input_nets.size());
   result.nets.reserve(input_nets.size());
-  for (std::size_t ordinal = 0; ordinal < input_nets.size(); ++ordinal) {
+  const auto workers = static_cast<int>(queryParallelWorkerCount());
+  struct NetRoster
+  {
+    WrapperTimingNet net;
+    boost::container::small_vector<idb::IdbPin*, 8U> pins;
+    boost::container::small_vector<std::pair<int32_t, int32_t>, 8U> locations;
+    std::string diagnostic;
+    WrapperTimingGraphStatus status = WrapperTimingGraphStatus::kComplete;
+    std::exception_ptr error;
+  };
+  const auto read_net = [&](std::size_t ordinal, NetRoster& roster) {
     auto* net = input_nets[ordinal];
     if (net == nullptr || (!net->is_clock() && !net->is_signal() && net->get_connect_type() != idb::IdbConnectType::kNone)) {
-      continue;
+      return;
     }
     if (net->get_pin_number() == 0) {
-      continue;
+      return;
     }
     auto* driver = net->get_driving_pin();
     const auto driver_name = canonicalPinName(driver);
     if (driver == nullptr || driver_name.empty()) {
-      result.status = WrapperTimingGraphStatus::kConnectivityInvalid;
-      result.diagnostic = "signal net has no canonical driver pin: " + net->get_net_name();
-      return result;
+      roster.status = WrapperTimingGraphStatus::kConnectivityInvalid;
+      roster.diagnostic = "signal net has no canonical driver pin: " + net->get_net_name();
+      return;
     }
-    WrapperTimingNet timing_net;
+    auto& timing_net = roster.net;
     timing_net.net_name = net->get_net_name();
     timing_net.driver_pin = driver_name;
     timing_net.source_net = consume ? net : nullptr;
     timing_net.source_driver = consume ? driver : nullptr;
     const auto append_location = [&](const std::string& name, idb::IdbPin* pin) -> bool {
-      auto* position = add_pin(name, pin)->get_average_coordinate();
+      if (consume) {
+        roster.pins.push_back(pin);
+      }
+      auto* position = (consume ? pin : add_pin(name, pin))->get_average_coordinate();
       if (position == nullptr) {
-        result.status = WrapperTimingGraphStatus::kConnectivityInvalid;
-        result.diagnostic = "signal pin location unavailable:" + name + ":" + net->get_net_name();
+        roster.status = WrapperTimingGraphStatus::kConnectivityInvalid;
+        roster.diagnostic = "signal pin location unavailable:" + name + ":" + net->get_net_name();
         return false;
       }
-      net_locations.emplace_back(position->get_x(), position->get_y());
+      roster.locations.emplace_back(position->get_x(), position->get_y());
       return true;
     };
     if (!append_location(driver_name, driver)) {
-      return result;
+      return;
     }
     struct OrderedLoad
     {
@@ -583,14 +596,15 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     boost::container::small_vector<OrderedLoad, 8U> ordered_loads;
     // The iDB load list concatenates IO pins and instance pins in this order.
     // Reuse the driver already resolved above and keep the first equal name.
-    for (auto* list : {net->get_io_pins(), net->get_instance_pin_list()}) {
-      for (auto* load : list->get_pin_list()) {
+    using Pins = std::span<idb::IdbPin* const>;
+    for (const auto pins : {Pins(net->io_pins()), Pins(net->get_instance_pin_list()->get_pin_list())}) {
+      for (auto* load : pins) {
         auto load_name = canonicalPinName(load);
         if (load == nullptr || load_name.empty() || load == driver) {
           continue;
         }
         if (!append_location(load_name, load)) {
-          return result;
+          return;
         }
         ordered_loads.push_back({std::move(load_name), load, ordered_loads.size()});
       }
@@ -609,21 +623,47 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
         }
       }
     }
-    if (timing_net.load_pins.empty()) {
-      net_locations.resize(location_offsets.back());
-      continue;
+    if (!timing_net.load_pins.empty() && !routing_authority.complete()) {
+      roster.status = WrapperTimingGraphStatus::kUnsupported;
+      roster.diagnostic = "signal routing authority unavailable:" + routing_authority.diagnostic + ":" + timing_net.net_name;
     }
-    if (!routing_authority.complete()) {
-      result.status = WrapperTimingGraphStatus::kUnsupported;
-      result.diagnostic = "signal routing authority unavailable:" + routing_authority.diagnostic + ":" + timing_net.net_name;
-      return result;
+  };
+  // Bound the temporary roster and publish in physical net order. The
+  // canonical ID sort and the occupancy addition order are both unchanged.
+  const std::size_t roster_batch_size = consume ? 16384U : 1U;
+  for (std::size_t first = 0U; first < input_nets.size(); first += roster_batch_size) {
+    std::vector<NetRoster> rosters(std::min(roster_batch_size, input_nets.size() - first));
+#pragma omp parallel for schedule(guided, 64) num_threads(workers) if (consume && !omp_in_parallel() && workers > 1 && rosters.size() >= 1024U)
+    for (std::ptrdiff_t slot = 0; slot < std::ssize(rosters); ++slot) {
+      auto& roster = rosters[slot];
+      try {
+        read_net(first + slot, roster);
+      } catch (...) {
+        roster.error = std::current_exception();
+      }
     }
-    location_offsets.push_back(net_locations.size());
-    net_ordinals.push_back(ordinal);
-    result.nets.push_back(std::move(timing_net));
+    for (std::size_t slot = 0U; slot < rosters.size(); ++slot) {
+      auto& roster = rosters[slot];
+      if (roster.error) {
+        std::rethrow_exception(roster.error);
+      }
+      if (roster.status != WrapperTimingGraphStatus::kComplete) {
+        result.status = roster.status;
+        result.diagnostic = std::move(roster.diagnostic);
+        return result;
+      }
+      for (auto* pin : roster.pins) {
+        node_index.insert(pin);
+      }
+      if (!roster.net.load_pins.empty()) {
+        net_locations.insert(net_locations.end(), roster.locations.begin(), roster.locations.end());
+        location_offsets.push_back(net_locations.size());
+        net_ordinals.push_back(first + slot);
+        result.nets.push_back(std::move(roster.net));
+      }
+    }
   }
 
-  const auto workers = static_cast<int>(queryParallelWorkerCount());
   const auto net_input_done = std::chrono::steady_clock::now();
   struct InputPin
   {
@@ -861,6 +901,52 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
   decltype(signal_bounds){}.swap(signal_bounds);
   decltype(ranges){}.swap(ranges);
 
+  struct TimingArcSet
+  {
+    idb::LibArc* first;
+    std::string source_port;
+    std::string sink_port;
+    bool combinational;
+    bool positive;
+    bool negative;
+    bool gate_clock_port;
+    std::vector<idb::LibArc*> checks;
+  };
+  std::unordered_map<const idb::LibCell*, std::vector<TimingArcSet>> indexed_arcs;
+  for (const auto& [master, cell] : library) {
+    if (cell == nullptr || indexed_arcs.contains(cell)) {
+      continue;
+    }
+    auto& entries = indexed_arcs[cell];
+    for (const auto& holder : cell->get_cell_arcs()) {
+      auto* arc = firstEnabledArc(holder.get());
+      if (arc == nullptr) {
+        continue;
+      }
+      TimingArcSet item{.first = arc,
+                        .source_port = std::string(arc->get_src_port()),
+                        .sink_port = std::string(arc->get_snk_port()),
+                        .combinational = isCombinationalArc(arc),
+                        .positive = false,
+                        .negative = false,
+                        .gate_clock_port = false,
+                        .checks = {}};
+      auto* port = cell->isICG() ? cell->get_cell_port_or_port_bus(item.source_port.c_str()) : nullptr;
+      item.gate_clock_port = port != nullptr && (port->isClock() || port->get_clock_gate_clock_pin());
+      for (const auto& candidate : holder->get_arcs()) {
+        if (candidate == nullptr || candidate->isDisableArc() != 0U) {
+          continue;
+        }
+        item.positive |= candidate->isPositiveArc() != 0U;
+        item.negative |= candidate->isNegativeArc() != 0U;
+        if (candidate->isSetupArc() || candidate->isHoldArc() || candidate->isRecoveryArc() || candidate->isRemovalArc()) {
+          item.checks.push_back(candidate.get());
+        }
+      }
+      entries.push_back(std::move(item));
+    }
+  }
+  const auto& arc_index = std::as_const(indexed_arcs);
   const auto& instances = _idb_design->get_instance_list()->get_instance_list();
   const auto append_instance = [&](idb::IdbInstance* instance, WrapperTimingGraph& local) -> void {
     if (instance == nullptr || instance->get_cell_master() == nullptr) {
@@ -871,14 +957,10 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     if (lib_cell == nullptr) {
       return;
     }
-    for (const auto& arc_set_holder : lib_cell->get_cell_arcs()) {
-      auto* arc_set = arc_set_holder.get();
-      auto* arc = firstEnabledArc(arc_set);
-      if (arc == nullptr) {
-        continue;
-      }
-      const auto source_port = std::string(arc->get_src_port());
-      const auto sink_port = std::string(arc->get_snk_port());
+    for (const auto& entry : arc_index.at(lib_cell)) {
+      const auto& source_port = entry.source_port;
+      const auto& sink_port = entry.sink_port;
+      auto* arc = entry.first;
       auto* source_pin = instance->get_pin(source_port);
       if (source_pin == nullptr) {
         source_pin = instance->get_pin_by_term(source_port);
@@ -899,18 +981,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
                            consume ? canonicalPinName(sink_pin) : sink_name, source_live, sink_live);
       };
       const auto timing_type = arc->get_timing_type();
-      bool has_positive_unate = false;
-      bool has_negative_unate = false;
-      for (const auto& arc_holder : arc_set->get_arcs()) {
-        auto* candidate = arc_holder.get();
-        if (candidate == nullptr || candidate->isDisableArc() != 0U) {
-          continue;
-        }
-        has_positive_unate = has_positive_unate || candidate->isPositiveArc() != 0U;
-        has_negative_unate = has_negative_unate || candidate->isNegativeArc() != 0U;
-      }
-
-      if (isCombinationalArc(arc)) {
+      if (entry.combinational) {
         if (!source_live && !sink_live) {
           continue;
         }
@@ -929,20 +1000,17 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
           note_unsupported();
           continue;
         }
-        local.arcs.push_back(WrapperTimingArc{
-            .inst_name = consume ? std::string{} : instance->get_name(),
-            .cell_master = master_name,
-            .input_port = source_port,
-            .output_port = sink_port,
-            .input_pin = source_name,
-            .output_pin = sink_name,
-            .positive_unate = has_positive_unate,
-            .negative_unate = has_negative_unate,
-            .clock_gate_boundary = lib_cell->isICG() && source_pin->get_term() != nullptr && lib_cell->get_cell_port_or_port_bus(source_port.c_str()) != nullptr
-                                   && (lib_cell->get_cell_port_or_port_bus(source_port.c_str())->isClock()
-                                       || lib_cell->get_cell_port_or_port_bus(source_port.c_str())->get_clock_gate_clock_pin()),
-            .source_input = consume ? source_pin : nullptr,
-            .source_output = consume ? sink_pin : nullptr});
+        local.arcs.push_back(WrapperTimingArc{.inst_name = consume ? std::string{} : instance->get_name(),
+                                              .cell_master = master_name,
+                                              .input_port = source_port,
+                                              .output_port = sink_port,
+                                              .input_pin = source_name,
+                                              .output_pin = sink_name,
+                                              .positive_unate = entry.positive,
+                                              .negative_unate = entry.negative,
+                                              .clock_gate_boundary = entry.gate_clock_port && source_pin->get_term() != nullptr,
+                                              .source_input = consume ? source_pin : nullptr,
+                                              .source_output = consume ? sink_pin : nullptr});
         continue;
       }
 
@@ -963,9 +1031,8 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
         continue;
       }
 
-      for (const auto& check : arc_set->get_arcs()) {
-        if (!check || check->isDisableArc() || (!check->isSetupArc() && !check->isHoldArc() && !check->isRecoveryArc() && !check->isRemovalArc())
-            || !sink_live) {
+      for (auto* check : entry.checks) {
+        if (!sink_live) {
           continue;
         }
         if (source_pin == nullptr || sink_pin == nullptr || !valid_name(source_pin, source_name) || !valid_name(sink_pin, sink_name)) {
@@ -980,7 +1047,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
                                                   .clock_pin = consume ? canonicalPinName(source_pin) : source_name,
                                                   .data_pin = consume ? canonicalPinName(sink_pin) : sink_name,
                                                   .kind = setup ? WrapperTimingCheckKind::kSetup : WrapperTimingCheckKind::kHold,
-                                                  .clock_transition = toWrapperTransition(check.get()),
+                                                  .clock_transition = toWrapperTransition(check),
                                                   .clock_gating = lib_cell->isICG(),
                                                   .asynchronous = check->isRecoveryArc() || check->isRemovalArc(),
                                                   .source_clock = consume ? source_pin : nullptr,

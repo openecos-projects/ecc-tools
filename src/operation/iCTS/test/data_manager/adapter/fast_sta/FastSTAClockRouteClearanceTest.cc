@@ -48,6 +48,78 @@
 namespace icts {
 namespace {
 
+TEST(ClockRouteClearance, FixedRoutingMetalPreservesLazyPgPinsAndPortBoxes)
+{
+  idb::IdbLayout layout;
+  idb::IdbCellMaster master;
+  idb::IdbDesign design(&layout);
+  auto* layer = layout.get_layers()->set_layer("metal", "ROUTING");
+  ASSERT_NE(layer, nullptr);
+  master.set_type(idb::CellMasterType::kBlock);
+  master.set_width(40);
+  master.set_height(20);
+  auto* supply = master.add_term("supply");
+  supply->set_type(idb::IdbConnectType::kPower);
+  auto* signal = master.add_term("signal");
+  auto* ground = master.add_term("ground");
+  ground->set_type(idb::IdbConnectType::kGround);
+  for (auto* term : {supply, signal, ground}) {
+    auto* shape = term->add_port()->add_layer_shape();
+    shape->set_layer(layer);
+    shape->add_rect(1, 2, 9, 12);
+  }
+  auto* obstruction = master.add_obs()->add_obs_layer()->get_shape();
+  obstruction->set_layer(layer);
+  obstruction->add_rect(10, 4, 20, 8);
+
+  auto* fixed = design.get_instance_list()->add_instance("fixed");
+  fixed->set_cell_master(&master);
+  fixed->set_status_fixed();
+  fixed->set_orient(idb::IdbOrient::kS_R180, false);
+  fixed->set_coodinate(300, 400);
+  auto* signal_pin = fixed->find_existing_pin("signal");
+  auto* ground_pin = fixed->get_pin_by_term("ground");
+  ASSERT_NE(signal_pin, nullptr);
+  ASSERT_NE(ground_pin, nullptr);
+  signal_pin->set_net_name("signal_net");
+  idb::IdbSpecialNet ground_net;
+  ground_net.set_net_name("ground_net");
+  ground_pin->set_special_net(&ground_net);
+  ASSERT_EQ(fixed->get_existing_pin_list()->get_pin_num(), 2);
+
+  Wrapper wrapper;
+  wrapper.set_idb_layout(&layout);
+  wrapper.set_idb_design(&design);
+  const auto metal = wrapper.queryPlacedPinRoutingMetal();
+  ASSERT_TRUE(metal.has_value());
+  ASSERT_EQ(metal->size(), 4U);
+  EXPECT_EQ(fixed->get_existing_pin_list()->get_pin_num(), 2);
+  EXPECT_TRUE(signal_pin->cached_port_boxes().empty());
+  EXPECT_TRUE(ground_pin->cached_port_boxes().empty());
+  EXPECT_TRUE(fixed->cached_obs_boxes().empty());
+  EXPECT_EQ((*metal)[0].pin_name, "fixed/supply");
+  EXPECT_TRUE((*metal)[0].net_name.empty());
+  EXPECT_EQ((*metal)[1].pin_name, "fixed/signal");
+  EXPECT_EQ((*metal)[1].net_name, "signal_net");
+  EXPECT_EQ((*metal)[2].pin_name, "fixed/ground");
+  EXPECT_EQ((*metal)[2].net_name, "ground_net");
+  EXPECT_TRUE((*metal)[3].pin_name.empty());
+  EXPECT_EQ((*metal)[3].metal.rect, (ClockWireRect{320, 412, 330, 416}));
+
+  const auto& pins = fixed->get_pin_list()->get_pin_list();
+  ASSERT_EQ(pins.size(), 3U);
+  for (std::size_t i = 0; i < pins.size(); ++i) {
+    const auto& boxes = pins[i]->get_port_box_list();
+    ASSERT_EQ(boxes.size(), 1U);
+    auto* rect = boxes.front()->get_rect(0);
+    const auto& piece = (*metal)[i];
+    EXPECT_EQ(piece.metal.rect, (ClockWireRect{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()}));
+    EXPECT_EQ(piece.metal.layer_id, static_cast<unsigned char>(layer->get_id()));
+    EXPECT_EQ(piece.inst_name, "fixed");
+    EXPECT_TRUE(piece.hard_obstacle);
+  }
+}
+
 TEST(ClockRouteClearance, SharedLayeredTrunkIsLegalizedOnceAfterBranchMerge)
 {
   ClockWireTechnology technology;

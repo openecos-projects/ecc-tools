@@ -77,8 +77,6 @@ enum class ClockLayoutMode
 
 struct ClockLayoutSegment
 {
-  std::string clock_name;
-  std::string net_name;
   Point<int> begin = Point<int>(-1, -1);
   Point<int> end = Point<int>(-1, -1);
   LayoutNetRole net_role = LayoutNetRole::kUnknown;

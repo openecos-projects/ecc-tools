@@ -23,12 +23,15 @@
 
 #include "FastSTAConstraints.hh"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <map>
 #include <numeric>
 #include <queue>
@@ -1315,23 +1318,63 @@ auto FastStaConstraints::prepare(FastStaContext& context, const FastStaContext* 
   // Invalid syntax or an incomplete gate model is a cell-model property.
   // Keep actual case/sensitization evaluation in propagation, but do not repeat
   // the identical validity check for every instance and every pin of a master.
-  std::unordered_set<std::string_view> validated_models;
-  for (const auto& node : context.nodes) {
-    const auto& master = node.cellMaster();
-    if (!validated_models.insert(master).second) {
-      continue;
-    }
-    const auto model = context.liberty_cell_by_master.find(master);
+  const auto validate_model = [&](const FastStaNode& node) -> std::optional<std::string> {
+    const auto model = context.liberty_cell_by_master.find(node.cellMaster());
     if (model == context.liberty_cell_by_master.end()) {
-      continue;
+      return std::nullopt;
     }
+    const auto lookup = caseLookup(context, node.instName());
     for (const auto& arc : model->second.timing_arcs) {
-      if (FastStaCondition::evaluate(arc.when, caseLookup(context, node.instName())) == FastStaLogicValue::kInvalid) {
+      if (FastStaCondition::evaluate(arc.when, lookup) == FastStaLogicValue::kInvalid) {
         return "invalid_liberty_when:" + node.name();
       }
     }
-    if (model->second.clock_gate.has_value() && gateActive(context, node.instName(), *model->second.clock_gate) == FastStaLogicValue::kInvalid) {
+    if (model->second.clock_gate && gateActive(context, node.instName(), *model->second.clock_gate) == FastStaLogicValue::kInvalid) {
       return "invalid_liberty_clock_gate:" + node.name();
+    }
+    return std::nullopt;
+  };
+  const auto workers = !omp_in_parallel() && context.nodes.size() >= 65536U ? static_cast<int>(context.worker_count) : 1;
+  if (workers > 1) {
+    std::vector<std::unordered_map<std::string_view, FastStaNodeId>> first_models(workers);
+    std::vector<std::exception_ptr> errors(workers);
+#pragma omp parallel for schedule(static) num_threads(workers)
+    for (int shard = 0; shard < workers; ++shard) {
+      try {
+        const auto end = context.nodes.size() * (shard + 1U) / workers;
+        for (FastStaNodeId id = context.nodes.size() * shard / workers; id < end; ++id) {
+          first_models[shard].try_emplace(context.nodes[id].cellMaster(), id);
+        }
+      } catch (...) {
+        errors[shard] = std::current_exception();
+      }
+    }
+    std::unordered_set<std::string_view> seen;
+    std::vector<FastStaNodeId> first_nodes;
+    for (int shard = 0; shard < workers; ++shard) {
+      if (errors[shard]) {
+        std::rethrow_exception(errors[shard]);
+      }
+      for (const auto& [master, id] : first_models[shard]) {
+        if (seen.insert(master).second) {
+          first_nodes.push_back(id);
+        }
+      }
+    }
+    std::ranges::sort(first_nodes);
+    for (const auto id : first_nodes) {
+      if (auto error = validate_model(context.nodes[id])) {
+        return error;
+      }
+    }
+  } else {
+    std::unordered_set<std::string_view> seen;
+    for (const auto& node : context.nodes) {
+      if (seen.insert(node.cellMaster()).second) {
+        if (auto error = validate_model(node)) {
+          return error;
+        }
+      }
     }
   }
   for (const auto& [node_id, caps] : context.unconstrained_io_caps) {

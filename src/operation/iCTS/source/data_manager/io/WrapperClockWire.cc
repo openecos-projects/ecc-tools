@@ -24,6 +24,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -136,17 +137,23 @@ auto Wrapper::appendSignalNetBounds(idb::IdbNet* net, const WrapperTimingNet* ro
   }
   ClockWireRect bounds;
   std::size_t placed_pins = 0;
-  for (auto* pins : {net->get_instance_pin_list(), net->get_io_pins()}) {
-    for (auto* pin : pins->get_pin_list()) {
+  using Pins = std::span<idb::IdbPin* const>;
+  for (const auto pins : {Pins(net->get_instance_pin_list()->get_pin_list()), Pins(net->io_pins())}) {
+    for (auto* pin : pins) {
       if (pin == nullptr) {
         continue;
       }
       auto* coordinate = pin->get_average_coordinate();
+      const auto has_port_shape = [&] {
+        bool has_shape = false;
+        pin->visit_port_shapes([&](const idb::IdbPin::PortShape&) { has_shape = true; });
+        return has_shape;
+      };
       if (auto* instance = pin->get_instance(); instance != nullptr) {
         if (!instance->is_placed() && !instance->is_fixed() && !instance->is_cover()) {
           continue;
         }
-        if (pin->get_port_box_list().empty() || coordinate == nullptr) {
+        if (coordinate == nullptr || !has_port_shape()) {
           coordinate = instance->get_coordinate();
         }
       } else {
@@ -156,7 +163,7 @@ auto Wrapper::appendSignalNetBounds(idb::IdbNet* net, const WrapperTimingNet* ro
                 && term->get_placement_status() != idb::IdbPlacementStatus::kCover)) {
           continue;
         }
-        if (pin->get_port_box_list().empty() || coordinate == nullptr) {
+        if (coordinate == nullptr || !has_port_shape()) {
           coordinate = pin->get_location();
         }
       }
@@ -243,7 +250,8 @@ auto Wrapper::buildClockWireOccupancy(const ClockWireTechnology& technology, std
   auto obstructions = collectFixedMacroObstructions();
   const auto& special = collectSpecialNetRoutingMetal();
   obstructions.insert(obstructions.end(), special.begin(), special.end());
-  auto map = ClockWireOccupancyMap::build(die_bounds, signal_bounds, technology, signal_anchor_order, obstructions);
+  auto map
+      = ClockWireOccupancyMap::build(die_bounds, signal_bounds, technology, signal_anchor_order, obstructions, static_cast<int>(queryParallelWorkerCount()));
   _clock_wire_occupancy = map ? std::make_shared<const ClockWireOccupancyMap>(std::move(*map)) : nullptr;
   return *_clock_wire_occupancy;
 }
@@ -418,8 +426,7 @@ auto Wrapper::queryPinRoutingLayers(const std::string& master_name, const std::s
   if (master_name.empty()) {
     auto* pin = _idb_design == nullptr ? nullptr : _idb_design->get_io_pin_list()->find_pin(pin_name);
     if (pin != nullptr) {
-      for (auto* shape : pin->get_port_box_list())
-        appendLayer(result, shape);
+      pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) { appendLayer(result, port.shape); });
     }
   } else {
     auto* master = _idb_layout == nullptr ? nullptr : _idb_layout->get_cell_master_list()->find_cell_master(master_name);

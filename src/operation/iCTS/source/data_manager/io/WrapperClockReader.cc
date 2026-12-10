@@ -548,42 +548,54 @@ auto hasOverlappingExternalPadTerminal(idb::IdbNet* idb_net) -> bool
   if (idb_net == nullptr) {
     return false;
   }
-  auto* io_pins = idb_net->get_io_pins();
+  const auto& io_pins = idb_net->io_pins();
   auto* inst_pins = idb_net->get_instance_pin_list();
-  if (io_pins == nullptr || inst_pins == nullptr || io_pins->get_pin_list().size() != 1U || inst_pins->get_pin_list().size() != 1U) {
+  if (io_pins.size() != 1U || inst_pins == nullptr || inst_pins->get_pin_list().size() != 1U) {
     return false;
   }
-  auto* external_pin = io_pins->get_pin_list().front();
+  auto* external_pin = io_pins.front();
   auto* pad_pin = inst_pins->get_pin_list().front();
   if (external_pin == nullptr || pad_pin == nullptr) {
     return false;
   }
-  for (auto* ext_shape : external_pin->get_port_box_list()) {
-    if (ext_shape == nullptr || ext_shape->get_layer() == nullptr) {
-      continue;
+  bool overlaps = false;
+  external_pin->visit_port_shapes([&](const idb::IdbPin::PortShape& external) {
+    const auto* layer = external.shape->get_layer();
+    if (overlaps || layer == nullptr) {
+      return;
     }
-    const auto& ext_layer = ext_shape->get_layer()->get_name();
-    for (const auto* ext_rect : ext_shape->get_rect_list()) {
-      if (ext_rect == nullptr || ext_rect->get_width() <= 0 || ext_rect->get_height() <= 0) {
+    for (auto* rect : external.shape->get_rect_list()) {
+      if (rect == nullptr) {
         continue;
       }
-      for (auto* pad_shape : pad_pin->get_port_box_list()) {
-        if (pad_shape == nullptr || pad_shape->get_layer() == nullptr || pad_shape->get_layer()->get_name() != ext_layer) {
-          continue;
+      const auto ext_rect = external.transform(rect);
+      if (ext_rect.get_width() <= 0 || ext_rect.get_height() <= 0) {
+        continue;
+      }
+      pad_pin->visit_port_shapes([&](const idb::IdbPin::PortShape& pad) {
+        auto* pad_layer = pad.shape->get_layer();
+        if (overlaps || pad_layer == nullptr || pad_layer->get_name() != layer->get_name()) {
+          return;
         }
-        for (const auto* pad_rect : pad_shape->get_rect_list()) {
-          if (pad_rect == nullptr || pad_rect->get_width() <= 0 || pad_rect->get_height() <= 0) {
+        for (auto* shape_rect : pad.shape->get_rect_list()) {
+          if (shape_rect == nullptr) {
             continue;
           }
-          if (ext_rect->get_low_x() <= pad_rect->get_high_x() && pad_rect->get_low_x() <= ext_rect->get_high_x()
-              && ext_rect->get_low_y() <= pad_rect->get_high_y() && pad_rect->get_low_y() <= ext_rect->get_high_y()) {
-            return true;
+          const auto pad_rect = pad.transform(shape_rect);
+          if (pad_rect.get_width() > 0 && pad_rect.get_height() > 0 && ext_rect.get_low_x() <= pad_rect.get_high_x()
+              && pad_rect.get_low_x() <= ext_rect.get_high_x() && ext_rect.get_low_y() <= pad_rect.get_high_y()
+              && pad_rect.get_low_y() <= ext_rect.get_high_y()) {
+            overlaps = true;
+            return;
           }
         }
+      });
+      if (overlaps) {
+        return;
       }
     }
-  }
-  return false;
+  });
+  return overlaps;
 }
 
 auto logIgnoreLoad(const std::string& clock_name, const Net* cts_net, idb::IdbPin* idb_pin) -> void

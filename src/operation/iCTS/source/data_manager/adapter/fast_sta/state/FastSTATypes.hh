@@ -440,6 +440,8 @@ struct FastStaClockProposalBatch
   std::vector<FastStaContextId> clock_context_ids;
   std::string failure_reason = "";
 
+  std::vector<bool> updated_scopes = {};
+
   auto ok() const -> bool { return shared_context_id.has_value() || !clock_context_ids.empty(); }
 };
 

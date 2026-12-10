@@ -95,14 +95,14 @@ class ClockLayoutProjection
                               SinkDomainKind sink_domain) -> void;
   static auto makeMergeDomainLayout(const Clock& clock, std::size_t clock_index, SinkDomainKind sink_domain, const ClockBuildResult& synthesis_build)
       -> ClockLayout;
-  static auto merge(ClockLayout& target, const ClockLayout& source) -> void;
+  static auto merge(ClockLayout& target, ClockLayout source) -> void;
 
   // Keep replacement slots across a sequence of layout fragments.
   class Merger
   {
    public:
     explicit Merger(ClockLayout& target) : _target(target) {}
-    auto merge(const ClockLayout& source) -> void;
+    auto merge(ClockLayout source) -> void;
 
    private:
     ClockLayout& _target;

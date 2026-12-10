@@ -3036,50 +3036,54 @@ TEST(UnifiedCluster, CompactsRegionalTrunksInSharedAscentRounds)
   EXPECT_LT(metrics.routed_wirelength_um, separate_wire);
 }
 
-TEST(UnifiedCluster, NonterminalRepairIsDeterministicAcrossWorkerCounts)
+TEST(UnifiedCluster, RepairAndRebalanceAreDeterministicAcrossWorkerCounts)
 {
   constexpr unsigned fanout = 8U;
   ClusterFixture fixture({0, 40}, fanout, 1000);
-  const ClockLoad trunk{.kind = LoadKind::kExistingClockBranch};
-  for (int index = 0; index < 513; ++index) {
-    fixture.addLoad({200 + (index % 32) * 20, 40 + (index / 32) * 20}, trunk);
-  }
-  const auto& input = fixture.input;
-  const auto original_worker_count = dmInst->get_config().get_thread_number();
-  struct WorkerCountRestore
-  {
-    int value;
-    ~WorkerCountRestore() { dmInst->get_config().set_thread_number(value); }
-  } restore{original_worker_count};
-
-  const RouteEstimator routing(input.route_rc, input.obstructions);
-  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
-  ASSERT_TRUE(timing);
-  const auto build_level = [&](int workers) {
-    dmInst->get_config().set_thread_number(workers);
-    const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
-    AssignmentWork work;
-    return BuildClusterLevel(input.loads, *timing, routing, placement, {.max_fanout = fanout, .upstream_polarity = input.source.polarity}, work);
-  };
-
-  const auto serial = build_level(1);
-  const auto parallel = build_level(4);
-  ASSERT_TRUE(serial.has_value());
-  ASSERT_TRUE(parallel.has_value());
-  ASSERT_GT(serial->size(), 64U);
-  ASSERT_EQ(serial->size(), parallel->size());
-  for (std::size_t index = 0; index < serial->size(); ++index) {
-    const auto& lhs = serial->at(index);
-    const auto& rhs = parallel->at(index);
-    EXPECT_EQ(lhs.members, rhs.members);
-    ASSERT_EQ(lhs.driver.has_value(), rhs.driver.has_value());
-    if (!lhs.driver) {
-      continue;
+  for (const bool terminal : {false, true}) {
+    SCOPED_TRACE(terminal);
+    const ClockLoad trunk{.kind = terminal ? LoadKind::kSinkFF : LoadKind::kExistingClockBranch};
+    for (int index = 0; index < 513; ++index) {
+      fixture.addLoad({200 + (index % 32) * 20, 40 + (index / 32) * 20}, trunk);
     }
-    EXPECT_EQ(lhs.driver->master->driver.liberty.cell_master, rhs.driver->master->driver.liberty.cell_master);
-    EXPECT_EQ(lhs.driver->output, rhs.driver->output);
-    EXPECT_DOUBLE_EQ(lhs.driver->route.wirelength_um, rhs.driver->route.wirelength_um);
-    EXPECT_DOUBLE_EQ(lhs.driver->load.arrival_max_ns, rhs.driver->load.arrival_max_ns);
+    const auto& input = fixture.input;
+    const auto original_worker_count = dmInst->get_config().get_thread_number();
+    struct WorkerCountRestore
+    {
+      int value;
+      ~WorkerCountRestore() { dmInst->get_config().set_thread_number(value); }
+    } restore{original_worker_count};
+
+    const RouteEstimator routing(input.route_rc, input.obstructions);
+    const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+    ASSERT_TRUE(timing);
+    const auto build_level = [&](int workers) {
+      dmInst->get_config().set_thread_number(workers);
+      const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+      AssignmentWork work;
+      return BuildClusterLevel(input.loads, *timing, routing, placement, {.max_fanout = fanout, .upstream_polarity = input.source.polarity}, work);
+    };
+
+    const auto serial = build_level(1);
+    const auto parallel = build_level(4);
+    ASSERT_TRUE(serial.has_value());
+    ASSERT_TRUE(parallel.has_value());
+    ASSERT_GT(serial->size(), 64U);
+    ASSERT_EQ(serial->size(), parallel->size());
+    for (std::size_t index = 0; index < serial->size(); ++index) {
+      const auto& lhs = serial->at(index);
+      const auto& rhs = parallel->at(index);
+      EXPECT_EQ(lhs.members, rhs.members);
+      ASSERT_EQ(lhs.driver.has_value(), rhs.driver.has_value());
+      if (!lhs.driver) {
+        continue;
+      }
+      EXPECT_EQ(lhs.driver->master->driver.liberty.cell_master, rhs.driver->master->driver.liberty.cell_master);
+      EXPECT_EQ(lhs.driver->output, rhs.driver->output);
+      EXPECT_EQ(std::bit_cast<std::uint64_t>(lhs.driver->route.wirelength_um), std::bit_cast<std::uint64_t>(rhs.driver->route.wirelength_um));
+      EXPECT_EQ(std::bit_cast<std::uint64_t>(lhs.driver->load.arrival_max_ns), std::bit_cast<std::uint64_t>(rhs.driver->load.arrival_max_ns));
+      EXPECT_EQ(lhs.driver->route.elmore_ns, rhs.driver->route.elmore_ns);
+    }
   }
 }
 

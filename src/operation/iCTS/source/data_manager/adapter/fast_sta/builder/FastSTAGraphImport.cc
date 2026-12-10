@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <boost/container_hash/hash.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <cstddef>
 #include <optional>
@@ -483,6 +484,15 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
     context.nets.push_back(std::move(net));
   }
 
+  using ArcKey = std::tuple<std::string_view, std::string_view, std::string_view>;
+  using ArcSymbols = std::array<FastStaSymbolId, 3>;
+  boost::unordered_flat_map<ArcKey, ArcSymbols, boost::hash<ArcKey>> imported_arcs;
+  using LaunchKey = std::tuple<std::string_view, std::string_view, std::string_view, WrapperTimingTransition>;
+  boost::unordered_flat_map<LaunchKey, ArcSymbols, boost::hash<LaunchKey>> imported_launches;
+  boost::unordered_flat_map<ArcKey, ArcSymbols, boost::hash<ArcKey>> imported_checks;
+  const auto symbols = [&](const std::string& cell, const std::string& first, const std::string& second) {
+    return ArcSymbols{context.intern(cell), context.intern(first), context.intern(second)};
+  };
   for (const auto& source_arc : graph.arcs) {
     const auto from_iter = snapshot_nodes.find(source_arc.input_pin, source_arc.source_input);
     const auto to_iter = snapshot_nodes.find(source_arc.output_pin, source_arc.source_output);
@@ -498,38 +508,32 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
           = "timing_graph_arc_master_join_invalid:" + (source_arc.source_input ? wrapper.timingPinName(source_arc.source_input) : source_arc.inst_name);
       return false;
     }
-    auto liberty_iter = context.liberty_cell_by_master.find(cell_master);
-    if (liberty_iter == context.liberty_cell_by_master.end()) {
-      const auto model = FastStaLiberty::extractCellArc(wrapper, cell_master, source_arc.input_port, source_arc.output_port);
-      if (!model.has_value()) {
-        failure_reason = "timing_graph_liberty_arc_unavailable:" + cell_master + ":" + source_arc.input_port + ":" + source_arc.output_port;
-        return false;
-      }
-      MergeLibertyCell(*model, context);
-      liberty_iter = context.liberty_cell_by_master.find(cell_master);
-    } else {
-      const auto exists = std::ranges::find_if(liberty_iter->second.timing_arcs, [&](const auto& timing_arc) -> bool {
-        return timing_arc.from_port == source_arc.input_port && timing_arc.to_port == source_arc.output_port;
-      });
-      if (exists == liberty_iter->second.timing_arcs.end()) {
+    const auto [entry, inserted] = imported_arcs.try_emplace({cell_master, source_arc.input_port, source_arc.output_port});
+    if (inserted) {
+      const auto liberty = context.liberty_cell_by_master.find(cell_master);
+      const bool known = liberty != context.liberty_cell_by_master.end() && std::ranges::any_of(liberty->second.timing_arcs, [&](const auto& arc) {
+                           return arc.from_port == source_arc.input_port && arc.to_port == source_arc.output_port;
+                         });
+      if (!known) {
         const auto model = FastStaLiberty::extractCellArc(wrapper, cell_master, source_arc.input_port, source_arc.output_port);
-        if (!model.has_value()) {
+        if (!model) {
           failure_reason = "timing_graph_liberty_arc_unavailable:" + cell_master + ":" + source_arc.input_port + ":" + source_arc.output_port;
           return false;
         }
         MergeLibertyCell(*model, context);
       }
+      entry->second = symbols(cell_master, source_arc.input_port, source_arc.output_port);
     }
+    const auto& [master, from, to] = entry->second;
     context.editLogicGraph().arcs.push_back(FastStaTimingArc{.from_node_id = FastStaPointIndexOf(from_iter->id),
                                                              .to_node_id = FastStaPointIndexOf(to_iter->id),
-                                                             .cell_master = context.intern(cell_master),
-                                                             .from_port = context.intern(source_arc.input_port),
-                                                             .to_port = context.intern(source_arc.output_port),
+                                                             .cell_master = master,
+                                                             .from_port = from,
+                                                             .to_port = to,
                                                              .positive_unate = source_arc.positive_unate,
                                                              .negative_unate = source_arc.negative_unate,
                                                              .clock_gate_boundary = source_arc.clock_gate_boundary});
   }
-  std::set<std::tuple<std::string_view, std::string_view, std::string_view, WrapperTimingTransition>> imported_launch_models;
   for (const auto& source_launch : graph.launches) {
     const auto output_iter = snapshot_nodes.find(source_launch.output_pin, source_launch.source_output);
     const auto clock_iter = snapshot_nodes.idOf(source_launch.clock_pin, source_launch.source_clock);
@@ -537,7 +541,9 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
       failure_reason = "timing_graph_launch_node_join_invalid:" + source_launch.output_pin + ":" + source_launch.clock_pin;
       return false;
     }
-    if (imported_launch_models.emplace(source_launch.cell_master, source_launch.clock_port, source_launch.output_port, source_launch.clock_transition).second) {
+    const auto [entry, inserted]
+        = imported_launches.try_emplace({source_launch.cell_master, source_launch.clock_port, source_launch.output_port, source_launch.clock_transition});
+    if (inserted) {
       const auto model = FastStaLiberty::extractLaunchArc(wrapper, source_launch.cell_master, source_launch.clock_port, source_launch.output_port,
                                                           toFastStaTransition(source_launch.clock_transition));
       if (!model.has_value()) {
@@ -545,13 +551,15 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
         return false;
       }
       MergeLibertyCell(*model, context);
+      entry->second = symbols(source_launch.cell_master, source_launch.clock_port, source_launch.output_port);
     }
+    const auto& [master, clock, output] = entry->second;
     context.editLogicGraph().launches.push_back(FastStaTimingLaunch{
         .output_node_id = FastStaPointIndexOf(output_iter->id),
         .clock_node_id = FastStaPointIndexOf(clock_iter),
-        .cell_master = context.intern(source_launch.cell_master),
-        .clock_port = context.intern(source_launch.clock_port),
-        .output_port = context.intern(source_launch.output_port),
+        .cell_master = master,
+        .clock_port = clock,
+        .output_port = output,
         .clock_transition = toFastStaTransition(source_launch.clock_transition),
     });
   }
@@ -562,12 +570,17 @@ auto appendTimingBatch(const FastStaEnvironment& environment, const WrapperTimin
       failure_reason = "timing_graph_check_node_join_invalid:" + source_check.data_pin + ":" + source_check.clock_pin;
       return false;
     }
+    const auto [entry, inserted] = imported_checks.try_emplace({source_check.cell_master, source_check.clock_port, source_check.data_port});
+    if (inserted) {
+      entry->second = symbols(source_check.cell_master, source_check.clock_port, source_check.data_port);
+    }
+    const auto& [master, clock, data] = entry->second;
     context.editLogicGraph().checks.push_back(FastStaTimingCheck{
         .data_node_id = FastStaPointIndexOf(data_iter->id),
         .clock_node_id = FastStaPointIndexOf(clock_iter),
-        .cell_master = context.intern(source_check.cell_master),
-        .clock_port = context.intern(source_check.clock_port),
-        .data_port = context.intern(source_check.data_port),
+        .cell_master = master,
+        .clock_port = clock,
+        .data_port = data,
         .kind = source_check.kind == WrapperTimingCheckKind::kSetup ? FastStaTimingCheckKind::kSetup : FastStaTimingCheckKind::kHold,
         .clock_transition = toFastStaTransition(source_check.clock_transition),
         .clock_gating = source_check.clock_gating,

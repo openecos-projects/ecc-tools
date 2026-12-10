@@ -69,6 +69,8 @@ class ClosureNodes
 
   auto operator[](std::size_t id) const -> const ClusterNode& { return id < _prefix.size() ? _prefix[id] : _suffix[id - _prefix.size()]; }
 
+  auto fork(ClosureTimingCache* timing_cache) const -> ClosureNodes { return ClosureNodes(_prefix, _suffix, timing_cache); }
+
   auto containsPrefix(std::size_t id) const -> bool { return id < _prefix.size(); }
   auto timingCache() const -> ClosureTimingCache* { return _timing_cache; }
   auto edit(std::size_t id) -> ClusterNode& { return _suffix.at(id - _prefix.size()); }
@@ -282,10 +284,16 @@ struct StageEvaluation
 class ClosureTimingCache
 {
  public:
-  explicit ClosureTimingCache(std::size_t immutable_count) : _immutable_count(immutable_count) {}
+  explicit ClosureTimingCache(std::size_t immutable_count, const LoadGroup* geometry = nullptr) : _immutable_count(immutable_count), _geometry(geometry) {}
 
   auto slot(std::size_t id, FastStaAnalysisKind analysis) -> StageEvaluation*
   {
+    if (_geometry != nullptr) {
+      if (id >= _geometry->size()) {
+        return nullptr;
+      }
+      id = (*_geometry)[id];
+    }
     if (id >= _immutable_count) {
       return nullptr;
     }
@@ -308,6 +316,7 @@ class ClosureTimingCache
   static constexpr std::size_t kStagesPerPage = 64U;
   using StagePage = std::array<StageEvaluation, kStagesPerPage>;
   std::size_t _immutable_count;
+  const LoadGroup* _geometry;
   std::array<std::vector<std::unique_ptr<StagePage>>, 2U> _stages;
 };
 
@@ -327,7 +336,9 @@ auto enqueueStage(const ClusterSynthInput& input, const auto& nodes, const Clust
     }
     return enqueueLoads(nodes, node.children, node.driver->route, visit, *driver, &cell, order) ? StageRejection::kNone : StageRejection::kChildSlew;
   }
-  if (!entry->valid || entry->slew != slew) {
+  const auto& prior = entry->slew;
+  const auto waveform_change = (prior[0] ^ slew[0]) | (prior[1] ^ slew[1]) | (prior[2] ^ slew[2]) | (prior[3] ^ slew[3]);
+  if (!entry->valid || waveform_change != 0U) {
     entry->valid = true;
     entry->slew = slew;
     entry->children.clear();
@@ -352,10 +363,11 @@ auto enqueueStage(const ClusterSynthInput& input, const auto& nodes, const Clust
     return entry->rejection;
   }
   const auto invert = static_cast<std::size_t>(cell.timing_arc.negative_unate);
-  for (std::size_t index = 0U; index < node.children.size(); ++index) {
+  const auto children = std::span(node.children);
+  for (std::size_t index = 0U; index < children.size(); ++index) {
     const auto& point = entry->children[index];
     const EdgeValues arrival{visit.arrival[invert] + point.delay_ns[0], visit.arrival[1U - invert] + point.delay_ns[1]};
-    order.push_back({node.children[index], visit.depth, arrival, point.slew_ns, point.worst_slew_ns});
+    order.push_back({children[index], visit.depth, arrival, point.slew_ns, point.worst_slew_ns});
   }
   return StageRejection::kNone;
 }
@@ -2772,16 +2784,49 @@ auto closeBuffered(const ClusterSynthInput& input, const RouteEstimator& routing
   std::vector<ClusterNode> suffix;
   BufferedClosureTrial trial;
   const bool shares_port_corridor = input.source.default_port_cap_budget && !input.source.liberty;
-  for (const auto sharing : {CorridorSharing::kPairs, CorridorSharing::kSeparate, CorridorSharing::kMultiway}) {
-    if (sharing == CorridorSharing::kMultiway && (!shares_port_corridor || frontier.size() <= kMinBranchFanout)) {
-      continue;
-    }
-    auto candidate = closeBufferedCandidate(input, routing, placement, timing, nodes, frontier, sharing, repeater_reach, trial);
+  const auto retain = [&](std::optional<ClosedTree> candidate, ClosureNodes& candidate_nodes) {
     if (candidate && (!best || BetterClosure(*candidate, *best, input.target_skew_ns, true))) {
       best = std::move(candidate);
-      suffix = nodes.takeSuffix(before);
+      suffix = candidate_nodes.takeSuffix(before);
     }
-    nodes.resize(before);
+    candidate_nodes.resize(before);
+  };
+  if (!omp_in_parallel() && Wrapper::queryParallelWorkerCount() > 1U && frontier.size() > 1U) {
+    ClosureTimingCache timing_cache(before);
+    auto separate_nodes = nodes.fork(nodes.timingCache() ? &timing_cache : nullptr);
+    BufferedClosureTrial separate_trial;
+    std::array<std::optional<ClosedTree>, 2U> results;
+    std::array<std::exception_ptr, 2U> errors;
+#pragma omp parallel for schedule(static) num_threads(2)
+    for (int variant = 0; variant < 2; ++variant) {
+      try {
+        const bool separate = variant == 1;
+        results[variant]
+            = closeBufferedCandidate(input, routing, placement, timing, separate ? separate_nodes : nodes, frontier,
+                                     separate ? CorridorSharing::kSeparate : CorridorSharing::kPairs, repeater_reach, separate ? separate_trial : trial);
+      } catch (...) {
+        errors[variant] = std::current_exception();
+      }
+    }
+    for (const auto& error : errors) {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+    retain(std::move(results[0]), nodes);
+    retain(std::move(results[1]), separate_nodes);
+    trial.direct.merge(separate_trial.direct);
+    if (trial.rejected_source_loads.empty()
+        || (!separate_trial.rejected_source_loads.empty() && separate_trial.rejected_source_loads.size() < trial.rejected_source_loads.size())) {
+      trial.rejected_source_loads = std::move(separate_trial.rejected_source_loads);
+    }
+  } else {
+    for (const auto sharing : {CorridorSharing::kPairs, CorridorSharing::kSeparate}) {
+      retain(closeBufferedCandidate(input, routing, placement, timing, nodes, frontier, sharing, repeater_reach, trial), nodes);
+    }
+  }
+  if (shares_port_corridor && frontier.size() > kMinBranchFanout) {
+    retain(closeBufferedCandidate(input, routing, placement, timing, nodes, frontier, CorridorSharing::kMultiway, repeater_reach, trial), nodes);
   }
   if (!best) {
     best = closeElectricalBuffered(input, routing, placement, timing, nodes, frontier, repeater_reach);
@@ -3552,7 +3597,6 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
   const auto no_parent = std::numeric_limits<std::size_t>::max();
   const bool memoize = reuse == ClosureMemoization::kEnabled;
   const auto placement = memoize ? initial_placement.withCertificationReuse() : initial_placement;
-  ClosureTimingCache timing_cache(before);
   ClosureVisits baseline, trial_visits;
   const auto initial_area = tree.metrics.buffer_area_um2;
   const auto initial_wire = tree.metrics.routed_wirelength_um;
@@ -3561,6 +3605,7 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
   const auto dbu = routing.rc().dbu_per_um;
   const auto max_cap = std::ranges::max(timing.masters(), {}, &MasterTiming::hard_cap_pf).hard_cap_pf;
   LoadGroup parents, order, geometry, stable_path, late_index, early_index;
+  ClosureTimingCache timing_cache(before, memoize ? &geometry : nullptr);
   std::vector<Visit> local_order;
   std::unordered_map<std::size_t, StableRecertification> recertifications;
   using DeadCompactions = std::unordered_map<std::size_t, DeadCompaction>;
@@ -3591,37 +3636,96 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
     }
     return proof;
   };
+  enum CandidateKind : unsigned char
+  {
+    kJoinCandidate = 1U,
+    kBypassCandidate = 2U,
+  };
+  std::vector<unsigned char> candidate_kinds;
+  candidate_kinds.reserve(before);
+  LoadGroup join_candidates;
+  LoadGroup bypass_candidates;
+  const auto classify = [&](const ClusterNode& node) -> unsigned char {
+    if (!node.driver) {
+      return 0U;
+    }
+    unsigned char kinds = 0U;
+    const auto has_polarity
+        = [](const ClusterNode& candidate) { return candidate.driver && candidate.driver->master->driver.liberty.timing_arc.positive_unate; };
+    if (node.children.size() >= kMinBranchFanout) {
+      std::size_t eligible = 0U;
+      bool unary = false;
+      for (const auto child : node.children) {
+        if (has_polarity(nodes[child]) && !isLeafDriver(nodes, nodes[child])) {
+          ++eligible;
+          unary |= nodes[child].children.size() == 1U;
+        }
+      }
+      if (eligible >= 2U && unary) {
+        kinds |= kJoinCandidate;
+      }
+    }
+    if (!node.children.empty() && has_polarity(node) && (node.children.size() == 1U || !isLeafDriver(nodes, node))) {
+      kinds |= kBypassCandidate;
+    }
+    return kinds;
+  };
   bool changed = true;
   while (changed) {
     changed = false;
+    // Published node IDs are immutable. Only the new replacement stages
+    // and ancestors need their structural eligibility recomputed.
+    for (std::size_t id = candidate_kinds.size(); id < nodes.size(); ++id) {
+      candidate_kinds.push_back(classify(nodes[id]));
+    }
+    join_candidates.clear();
+    bypass_candidates.clear();
     parents.resize(nodes.size(), no_parent);
     order = tree.roots;
-    for (const auto root : tree.roots) {
-      parents[root] = no_parent;
-    }
-    for (std::size_t i = 0; i < order.size(); ++i) {
-      const auto id = order[i];
-      for (const auto child : nodes[id].children) {
-        if (nodes[child].driver) {
-          parents[child] = id;
-          order.push_back(child);
-        }
-      }
-    }
     std::ptrdiff_t early_drivers = 0;
     if (memoize) {
       stable_path.resize(nodes.size());
-      for (const auto id : order) {
-        const auto parent = parents[id];
-        stable_path[id] = parent == no_parent || (stable_path[parent] && recertify_geometry(parent).stable);
-        early_drivers += nodes[id].driver && nodes[id].driver->master->driver.liberty.timing_arcs.size() > 1U;
+    }
+    for (const auto root : tree.roots) {
+      parents[root] = no_parent;
+      if (memoize) {
+        stable_path[root] = true;
       }
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      const auto id = order[i];
+      const auto& node = nodes[id];
+      if ((candidate_kinds[id] & kJoinCandidate) != 0U) {
+        join_candidates.push_back(id);
+      }
+      if (const auto parent = parents[id]; parent != no_parent && (candidate_kinds[id] & kBypassCandidate) != 0U
+                                           && (node.children.size() <= kMinBranchFanout || nodes[parent].children.size() <= 1U)) {
+        bypass_candidates.push_back(id);
+      }
+      if (memoize) {
+        early_drivers += node.driver && node.driver->master->driver.liberty.timing_arcs.size() > 1U;
+      }
+      bool certified = false;
+      bool stable = false;
+      for (const auto child : node.children) {
+        if (nodes[child].driver) {
+          parents[child] = id;
+          order.push_back(child);
+          if (memoize) {
+            if (!certified) {
+              stable = stable_path[id] && recertify_geometry(id).stable;
+              certified = true;
+            }
+            stable_path[child] = stable;
+          }
+        }
+      }
+    }
+    if (memoize) {
       const auto index_visits = [&](const std::vector<Visit>& visits, LoadGroup& indices) {
         indices.resize(nodes.size());
         for (std::size_t index = 0; index < visits.size(); ++index) {
-          if (nodes[visits[index].node].driver) {
-            indices[visits[index].node] = index;
-          }
+          indices[visits[index].node] = index;
         }
       };
       index_visits(baseline.late, late_index);
@@ -3664,7 +3768,6 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         return false;
       }
       auto old_id = original_id;
-      LoadGroup trial_geometry;
       auto depth = std::size_t{0};
       bool replay_ancestors = false;
       bool reused_driver = false;
@@ -3676,7 +3779,8 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         if (memoize) {
           // Only the copied ancestors retain the geometry identity. Their
           // ordered child loads are congruent, even if a child now has a new ID.
-          trial_geometry.push_back(reused_driver ? geometry[old_id] : no_parent);
+          geometry.resize(replacement + 1U, no_parent);
+          geometry[replacement] = reused_driver ? geometry[old_id] : no_parent;
           if (!replay_ancestors) {
             if (depth == failure.path.size()) {
               failure.path.push_back(geometry[old_id]);
@@ -3729,17 +3833,14 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
             tree.metrics = std::move(*metrics);
             tree.roots = std::move(roots);
             if (memoize) {
-              // Slots from the current trial were never writable. The IDs
-              // become cacheable only after publishing the accepted roots.
-              geometry.resize(trial_start);
-              const auto extra = nodes.size() - trial_start - trial_geometry.size();
-              for (std::size_t i = 0; i < extra; ++i) {
-                geometry.push_back(next_geometry++);
+              // Congruent ancestors already share cached electrical timing.
+              // Give freshly priced stages identities only when committed.
+              for (std::size_t id = trial_start; id < geometry.size(); ++id) {
+                if (geometry[id] == no_parent) {
+                  geometry[id] = next_geometry++;
+                }
               }
-              for (const auto id : trial_geometry) {
-                geometry.push_back(id == no_parent ? next_geometry++ : id);
-              }
-              timing_cache.commit(nodes.size());
+              timing_cache.commit(next_geometry);
               std::swap(baseline, trial_visits);
             }
             return true;
@@ -3788,6 +3889,9 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
         old_id = ancestor;
       }
       nodes.resize(trial_start);
+      if (memoize) {
+        geometry.resize(trial_start);
+      }
       return false;
     };
     // Adjacent branches can share a driver even when a unary leg cannot
@@ -3890,20 +3994,22 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
       }
       return false;
     };
-    if (std::ranges::any_of(order | std::views::reverse, join_repeaters)) {
+    if (std::ranges::any_of(join_candidates | std::views::reverse, join_repeaters)) {
       changed = true;
       continue;
     }
-    for (const auto id : order | std::views::reverse) {
+    for (const auto id : bypass_candidates | std::views::reverse) {
       const auto parent = parents[id];
       const auto& removed = nodes[id];
-      if (parent == no_parent || removed.children.empty() || (removed.children.size() > kMinBranchFanout && nodes[parent].children.size() > 1U)
-          || !removed.driver->master->driver.liberty.timing_arc.positive_unate || (removed.children.size() > 1U && isLeafDriver(nodes, removed))) {
-        continue;
-      }
       const auto upstream = parents[parent] == no_parent ? input.source.point : nodes[parents[parent]].driver->output;
-      if (memoize && std::ranges::all_of(dead_bypasses, [&](const auto& cached) { return known_dead(cached, geometry[id], parent, upstream); })) {
-        continue;
+      std::array<bool, static_cast<std::size_t>(BypassPlacement::kCount)> dead{};
+      if (memoize) {
+        for (std::size_t variant = 0U; variant < dead.size(); ++variant) {
+          dead[variant] = known_dead(dead_bypasses[variant], geometry[id], parent, upstream);
+        }
+        if (std::ranges::all_of(dead, std::identity{})) {
+          continue;
+        }
       }
       auto children = nodes[parent].children;
       if (children.size() - 1U + removed.children.size() > input.max_fanout) {
@@ -3921,8 +4027,8 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
       }
       const auto trial_start = nodes.size();
       const auto try_bypass = [&](BypassPlacement variant, const auto& select) {
-        auto& failures = dead_bypasses[static_cast<std::size_t>(variant)];
-        if (memoize && known_dead(failures, geometry[id], parent, upstream)) {
+        const auto slot = static_cast<std::size_t>(variant);
+        if (dead[slot]) {
           return false;
         }
         DeadCompaction failure{.upstream = upstream};
@@ -3934,15 +4040,26 @@ auto CompactClosedTree(const ClusterSynthInput& input, const RouteEstimator& rou
           return true;
         }
         if (memoize && failure.memoizable) {
-          failures.insert_or_assign(geometry[id], std::move(failure));
+          dead_bypasses[slot].insert_or_assign(geometry[id], std::move(failure));
         }
         return false;
       };
       const auto middle = midpoint(parent_driver.output, facing);
+      const auto try_middle = [&] {
+        if (!memoize || middle != facing) {
+          return try_bypass(BypassPlacement::kMiddle, [&] { return placement.selectAt(loads, parent_driver.load.polarity, middle); });
+        }
+        // The same child roster and upstream point reproduce the identical
+        // midpoint. Reuse the facing failure certificate for both variants.
+        const auto key = geometry[id];
+        auto& facing_failures = dead_bypasses[static_cast<std::size_t>(BypassPlacement::kFacing)];
+        if (const auto found = facing_failures.find(key); found != facing_failures.end() && known_dead(facing_failures, key, parent, upstream)) {
+          dead_bypasses[static_cast<std::size_t>(BypassPlacement::kMiddle)].insert_or_assign(key, found->second);
+        }
+        return false;
+      };
       changed = try_bypass(BypassPlacement::kOriginal, [&] { return placement.repositionRobustAt(parent_driver, loads, parent_driver.output); })
-                || try_bypass(BypassPlacement::kFacing, [&] { return placement.selectAt(loads, parent_driver.load.polarity, facing); })
-                || ((!memoize || middle != facing)
-                    && try_bypass(BypassPlacement::kMiddle, [&] { return placement.selectAt(loads, parent_driver.load.polarity, middle); }))
+                || try_bypass(BypassPlacement::kFacing, [&] { return placement.selectAt(loads, parent_driver.load.polarity, facing); }) || try_middle()
                 || try_bypass(BypassPlacement::kMerge, [&] { return placement.selectMerge(loads, parent_driver.load.polarity); });
       if (changed) {
         break;

@@ -274,7 +274,7 @@ auto collectSinkPinCaps(const FastStaEnvironment& environment, const Clock& cloc
 }
 
 auto copyMatchingParasitic(FastStaContext& context, FastStaNet& net, const FastStaContext& prepared, const FastStaNet& previous, bool require_master_match,
-                           bool certified_geometry = false) -> bool
+                           bool certified_geometry = false, bool matching_constraints = false) -> bool
 {
   const auto original_loads = prepared.netLoads(previous);
   const auto loads = context.netLoads(net);
@@ -321,8 +321,8 @@ auto copyMatchingParasitic(FastStaContext& context, FastStaNet& net, const FastS
     // Routed clock RC is built against exactly the driver and loads above.
     // Their unchanged IDs make the immutable reduction directly shareable.
     net.shareParasitic(previous);
-    const bool identical_routed_load = require_master_match && previous.has_routed_clock_geometry && previous.parasitic().terminals_are_slots
-                                       && prepared.input_constraints == context.input_constraints;
+    const bool identical_routed_load
+        = require_master_match && previous.has_routed_clock_geometry && previous.parasitic().terminals_are_slots && matching_constraints;
     if ((certified_geometry || identical_routed_load) && previous.parasitic().valid && previous.loadRcNodes().size() == loads.size()) {
       net.load_cap_pf = previous.load_cap_pf;
       net.shareLoadRcNodes(previous);
@@ -380,7 +380,8 @@ auto copyMatchingParasitic(FastStaContext& context, FastStaNet& net, const FastS
 using ClockRouteIndex = std::unordered_map<std::string_view, const FastStaClockNetRouteGeometry*>;
 
 auto applyClockRoutes(const FastStaClockRouteGeometry& geometry, FastStaContext& context, std::string& failure_reason, const FastStaContext* prepared,
-                      const ClockRouteIndex& previous_routes, std::size_t& reused, std::size_t& rebuilt, std::vector<FastStaNetSegmentJob>* pending) -> bool
+                      const ClockRouteIndex& previous_routes, bool matching_constraints, std::size_t& reused, std::size_t& rebuilt,
+                      std::vector<FastStaNetSegmentJob>* pending) -> bool
 {
   if (geometry.clock_nets.empty()) {
     return true;
@@ -407,7 +408,8 @@ auto applyClockRoutes(const FastStaClockRouteGeometry& geometry, FastStaContext&
     bool match = false;
     if (prepared != nullptr && previous != previous_routes.end() && *previous->second == route) {
       const auto id = prepared->findNetId(route.net_name);
-      match = id < prepared->nets.size() && copyMatchingParasitic(context, context.nets[net->second], *prepared, prepared->nets[id], true);
+      match = id < prepared->nets.size()
+              && copyMatchingParasitic(context, context.nets[net->second], *prepared, prepared->nets[id], true, false, matching_constraints);
     }
     return {.net = net->second, .reused = match, .error = {}};
   };
@@ -598,15 +600,27 @@ auto populateClockOverlayRoutesAndRc(const FastStaEnvironment& environment, cons
   }
   const auto dirty_routes_started = std::chrono::steady_clock::now();
   std::vector<FastStaNetSegmentJob> pending_routes;
+  const bool matching_constraints = !previous_routes.empty() && (route_source == &context || route_source->input_constraints == context.input_constraints);
   for (const auto& geometry : context.clock_routes) {
-    if (!applyClockRoutes(geometry, context, failure_reason, route_source, previous_routes, reused_routes, rebuilt_routes,
+    if (!applyClockRoutes(geometry, context, failure_reason, route_source, previous_routes, matching_constraints, reused_routes, rebuilt_routes,
                           distinct_routes ? &pending_routes : nullptr)) {
       return false;
     }
   }
-  if (pending_routes.empty() && rebuilt_routes == 0U && prepared_context != nullptr && dirty_nets == nullptr
-      && reused_routes == context.clock_overlay_net_ids.size()) {
-    FastStaClockWire::reusePhysicalEnvironment(context, *prepared_context, {});
+  if (prepared_context != nullptr && dirty_nets == nullptr && pending_routes.size() == rebuilt_routes
+      && reused_routes + rebuilt_routes == context.clock_overlay_net_ids.size()) {
+    std::unordered_set<std::string> changed;
+    changed.reserve(pending_routes.size());
+    for (const auto& job : pending_routes) {
+      changed.insert(context.nets[job.id].name());
+    }
+    for (const auto prior : previously_routed_nets) {
+      const auto id = context.findNetId(std::string(prior));
+      if (id == kInvalidFastStaNetId || !context.nets[id].has_routed_clock_geometry) {
+        changed.emplace(prior);
+      }
+    }
+    FastStaClockWire::reusePhysicalEnvironment(context, *prepared_context, changed);
   }
   if (auto failed = FastStaParasitics::buildClockNetParasitics(context, pending_routes)) {
     failure_reason = "clock_route_rc_tree_invalid:" + context.nets.at(*failed).name() + ":" + context.timing_summary.fallback_reason;

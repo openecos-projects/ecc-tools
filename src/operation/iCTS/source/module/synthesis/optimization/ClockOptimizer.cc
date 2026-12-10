@@ -102,7 +102,9 @@ auto captureClockPaths(DataManager& manager, const Design& design, const ClockLa
                              .require_power = false,
                              .committed_design = &design,
                              .committed_layout = &layout,
-                             .propagate_all_clocks = true};
+                             .propagate_all_clocks = true,
+                             .use_design_clock_order = true,
+                             .collect_clock_scopes = true};
   };
   if (!captures.empty()) {
     const auto measured
@@ -127,8 +129,8 @@ auto captureClockPaths(DataManager& manager, const Design& design, const ClockLa
 }
 
 auto collect(DataManager& manager, const Design& design, const ClockLayout& layout, ClockOptContext& facts, ScopedFastStaContext& out_context,
-             std::optional<FastStaContextId> prepared_context = std::nullopt, const std::unordered_set<std::string>* dirty_nets = nullptr)
-    -> std::optional<std::vector<ClockEvalState>>
+             std::optional<FastStaContextId> prepared_context = std::nullopt, const std::unordered_set<std::string>* dirty_nets = nullptr,
+             const std::vector<ClockEvalState>* previous = nullptr) -> std::optional<std::vector<ClockEvalState>>
 {
   auto& sta = manager.getFastSTA();
   const auto clocks = design.get_clocks();
@@ -157,7 +159,16 @@ auto collect(DataManager& manager, const Design& design, const ClockLayout& layo
   result.reserve(clocks.size());
   if (batch.shared_context_id.has_value()) {
     ScopedFastStaContext local(&sta, *batch.shared_context_id);
+    const bool reuse_evaluation = previous != nullptr && previous->size() == clocks.size() && batch.updated_scopes.size() == clocks.size()
+                                  && dirty_nets != nullptr && std::ranges::none_of(*dirty_nets, [&](const auto& name) {
+                                       const auto found = ownership.net_owners.find(design.findNet(name));
+                                       return found != ownership.net_owners.end() && found->second > 1U;
+                                     });
     for (std::size_t i = 0; i < clocks.size(); ++i) {
+      if (reuse_evaluation && !batch.updated_scopes[i]) {
+        result.push_back((*previous)[i]);
+        continue;
+      }
       if (!sta.selectClockScope(*batch.shared_context_id, i)) {
         CTSLOG.warn(Loc::current(), "Unified optimization checkpoint timing unavailable: clock=", clocks[i]->get_clock_name(),
                     ", reason=clock_scope_selection_failed");
@@ -172,11 +183,7 @@ auto collect(DataManager& manager, const Design& design, const ClockLayout& layo
       }
       result.push_back(std::move(*eval_state));
     }
-    if (clocks.size() == 1U) {
-      sta.compactClockProposalTiming(*batch.shared_context_id);
-    } else {
-      sta.retainClockProposalRoutes(*batch.shared_context_id);
-    }
+    sta.compactClockProposalTiming(*batch.shared_context_id);
     out_context = std::move(local);
     report_collection();
     return result;
@@ -259,56 +266,91 @@ auto report(const Design& design, const std::vector<ClockEvalState>& clocks, Che
 auto reportPreservedClockBoundaryTiming(const Design& design, const ClockEvalState& clock) -> void
 {
   const auto& branches = clock.branches;
-  struct EndpointPath
+  if (std::ranges::none_of(branches, [](const Branch& branch) { return branch.driver() && !branch.generated; })) {
+    return;
+  }
+  struct EndpointTiming
   {
-    NodeId id;
-    std::size_t depth;
-    double late_rise_ns;
-    bool valid;
-  };
-  std::vector<EndpointPath> pending;
-  for (const auto& gate : branches) {
-    if (!gate.driver() || gate.generated) {
-      continue;
-    }
-    const auto* net = design.findNet(gate.driverData().net.value());
-    const auto* driver = net == nullptr ? nullptr : net->get_driver();
-    const auto* inst = driver == nullptr ? nullptr : driver->get_inst();
-    if (inst == nullptr) {
-      continue;
-    }
     std::size_t count = 0U;
     std::size_t depth_min = std::numeric_limits<std::size_t>::max();
     std::size_t depth_max = 0U;
     double earliest = std::numeric_limits<double>::infinity();
     double latest = -std::numeric_limits<double>::infinity();
-    const auto add_children = [&](const Branch& parent, std::size_t depth, double late_rise_ns, bool valid) {
-      for (const auto child : parent.driverData().children) {
-        const auto& signal = branches[child].signal;
-        pending.push_back({child, depth, late_rise_ns + signal.arrival[2], valid && (signal.valid & (1U << 2U)) != 0U});
-      }
-    };
-    add_children(gate, 0U, 0.0, true);
-    while (!pending.empty()) {
-      const auto path = pending.back();
-      pending.pop_back();
-      const auto& branch = branches[path.id];
-      const auto* pin = branch.endpoint && !branch.macro && path.valid ? design.findPin(branch.input_pin.value()) : nullptr;
-      if (pin != nullptr && pin->get_inst() != nullptr && pin->get_inst()->is_flipflop()) {
-        ++count;
-        depth_min = std::min(depth_min, path.depth);
-        depth_max = std::max(depth_max, path.depth);
-        earliest = std::min(earliest, path.late_rise_ns);
-        latest = std::max(latest, path.late_rise_ns);
-      }
-      add_children(branch, path.depth + static_cast<std::size_t>(branch.generated), path.late_rise_ns, path.valid);
+
+    auto skewPs() const -> double { return (latest - earliest) * 1000.0; }
+  };
+  struct GateTiming
+  {
+    NodeId id;
+    const Inst* instance;
+    EndpointTiming endpoints;
+  };
+  std::vector<NodeId> order;
+  order.reserve(branches.size());
+  for (NodeId id = 0; id < branches.size(); ++id) {
+    if (branches[id].parent == kNoNode) {
+      order.push_back(id);
     }
-    if (count != 0U) {
-      CTSLOG.info(Loc::current(), "Unified optimization fixed gate timing: clock=", clock.clock_name, ", gate_instance=", inst->get_name(),
-                  ", gate_input=", gate.input_pin.value(), ", gate_output_net=", gate.driverData().net.value(), ", ff_sinks=", count, ", depth_min=", depth_min,
-                  ", depth_max=", depth_max, ", late_rise_skew_ps=", std::setprecision(std::numeric_limits<double>::max_digits10),
-                  (latest - earliest) * 1000.0);
+  }
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    const auto& children = branches[order[i]].driverData().children;
+    order.insert(order.end(), children.begin(), children.end());
+  }
+
+  // Accumulate each subtree once. A child contributes only when the
+  // incoming late-rise edge has timing, matching the path validity test.
+  std::vector<EndpointTiming> timing(branches.size());
+  std::vector<GateTiming> gates;
+  for (const auto id : order | std::views::reverse) {
+    const auto& branch = branches[id];
+    auto& result = timing[id];
+    for (const auto child : branch.driverData().children) {
+      const auto& signal = branches[child].signal;
+      const auto& subtree = timing[child];
+      if (subtree.count == 0U || (signal.valid & (1U << 2U)) == 0U) {
+        continue;
+      }
+      const auto added_depth = static_cast<std::size_t>(branch.generated);
+      result.count += subtree.count;
+      result.depth_min = std::min(result.depth_min, subtree.depth_min + added_depth);
+      result.depth_max = std::max(result.depth_max, subtree.depth_max + added_depth);
+      result.earliest = std::min(result.earliest, subtree.earliest + signal.arrival[2]);
+      result.latest = std::max(result.latest, subtree.latest + signal.arrival[2]);
     }
+    if (result.count != 0U && branch.driver() && !branch.generated) {
+      const auto* net = design.findNet(branch.driverData().net.value());
+      const auto* driver = net == nullptr ? nullptr : net->get_driver();
+      if (driver != nullptr && driver->get_inst() != nullptr) {
+        gates.push_back({id, driver->get_inst(), result});
+      }
+    }
+    const auto* pin = branch.endpoint && !branch.macro ? design.findPin(branch.input_pin.value()) : nullptr;
+    if (pin != nullptr && pin->get_inst() != nullptr && pin->get_inst()->is_flipflop()) {
+      ++result.count;
+      result.depth_min = 0U;
+      result.earliest = std::min(result.earliest, 0.0);
+      result.latest = std::max(result.latest, 0.0);
+    }
+  }
+  constexpr std::size_t max_detail_rows = 64U;
+  const auto displayed = std::min(max_detail_rows, gates.size());
+  const auto by_skew = [](const GateTiming& gate) { return std::pair{-gate.endpoints.skewPs(), gate.id}; };
+  if (gates.size() > displayed) {
+    std::ranges::partial_sort(gates, gates.begin() + displayed, {}, by_skew);
+  } else {
+    std::ranges::sort(gates, {}, &GateTiming::id);
+  }
+  for (const auto& gate : std::span(gates).first(displayed)) {
+    const auto& branch = branches[gate.id];
+    CTSLOG.info(Loc::current(), "Unified optimization fixed gate timing: clock=", clock.clock_name, ", gate_instance=", gate.instance->get_name(),
+                ", gate_input=", branch.input_pin.value(), ", gate_output_net=", branch.driverData().net.value(), ", ff_sinks=", gate.endpoints.count,
+                ", depth_min=", gate.endpoints.depth_min, ", depth_max=", gate.endpoints.depth_max,
+                ", late_rise_skew_ps=", std::setprecision(std::numeric_limits<double>::max_digits10), gate.endpoints.skewPs());
+  }
+  if (!gates.empty()) {
+    const auto worst = std::ranges::min_element(gates, {}, by_skew);
+    CTSLOG.info(Loc::current(), "Unified optimization fixed gate timing summary: clock=", clock.clock_name, ", gates=", gates.size(), ", logged=", displayed,
+                ", worst_late_rise_skew_ps=", worst->endpoints.skewPs());
   }
 }
 
@@ -846,7 +888,7 @@ auto confirmRefinements(DataManager& manager, std::unique_ptr<Design>& retained_
               && (!polish || verifyPlacement(candidate, manager.getWrapper()).valid)) {
             auto old_balancing = std::exchange(facts.balancing_cells, std::move(balancing));
             measured = collect(manager, candidate, candidate_layout, facts, measured_context, retained_context.id(),
-                               retained_projection_fresh ? &dirty_rc_nets : nullptr);
+                               retained_projection_fresh ? &dirty_rc_nets : nullptr, confirmed ? &*confirmed : &before);
             balancing = std::exchange(facts.balancing_cells, std::move(old_balancing));
           }
         }
@@ -1149,7 +1191,9 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
   facts->environment.timing = facts->timing ? &*facts->timing : nullptr;
   (void) Utility::releaseMemory();
   ScopedFastStaContext retained_context;
-  auto retained = collect(manager, *retained_design, layout, *facts, retained_context, captured_routes.id());
+  const std::unordered_set<std::string> unchanged_initial_routes;
+  auto retained
+      = collect(manager, *retained_design, layout, *facts, retained_context, captured_routes.id(), captured_routes.id() ? &unchanged_initial_routes : nullptr);
   captured_routes.reset();
   CTSLOG.info(Loc::current(), "CTS after CP1 proposal build: rss_mib=", Utility::currentRssMb().value_or(0.0));
   if (!retained) {
@@ -1204,7 +1248,7 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
   std::vector<bool> skew_exceeds_target(retained->size(), false);
   bool repair_consumed_delay_refresh = false;
   std::vector<bool> clock_optimized(retained->size(), false);
-  bool retained_projection_fresh = false;
+  bool retained_projection_fresh = true;
   std::size_t retained_revision = 0U;
   std::optional<RejectedSkewBalance> rejected_skew_balance;
   for (const auto& stage : kCheckpointPlan) {
@@ -1337,21 +1381,31 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
         proposal.tree.reset();
       }
     };
-    const auto workers = static_cast<int>(std::min(Wrapper::queryParallelWorkerCount(), proposals.size()));
+    constexpr std::size_t parallel_branch_threshold = 1024U;
+    std::vector<std::size_t> small_clocks;
+    const auto build_proposal = [&](std::size_t clock) {
+      try {
+        prepare_proposal(clock);
+      } catch (...) {
+        proposals[clock].error = std::current_exception();
+      }
+    };
+    for (std::size_t clock = 0; clock < proposals.size(); ++clock) {
+      if ((*retained)[clock].branches.size() >= parallel_branch_threshold) {
+        build_proposal(clock);
+      } else {
+        small_clocks.push_back(clock);
+      }
+    }
+    const auto workers = static_cast<int>(std::min(Wrapper::queryParallelWorkerCount(), small_clocks.size()));
     if (workers > 1 && !omp_in_parallel()) {
 #pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel())
-      for (std::ptrdiff_t clock = 0; clock < std::ssize(proposals); ++clock) {
-        try {
-          prepare_proposal(clock);
-        } catch (...) {
-          proposals[clock].error = std::current_exception();
-        }
+      for (std::ptrdiff_t i = 0; i < std::ssize(small_clocks); ++i) {
+        build_proposal(small_clocks[i]);
       }
     } else {
-      // Let single-clock proposals reuse the caller's OpenMP workers for
-      // per-net pricing and path checks throughout the checkpoint.
-      for (std::size_t clock = 0; clock < proposals.size(); ++clock) {
-        prepare_proposal(clock);
+      for (const auto clock : small_clocks) {
+        build_proposal(clock);
       }
     }
     for (std::size_t clock = 0; clock < proposals.size(); ++clock) {
@@ -1443,8 +1497,8 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     }
     auto old_balancing = std::exchange(facts->balancing_cells, std::move(balancing));
     ScopedFastStaContext next_context;
-    auto next
-        = collect(manager, *candidate, *candidate_layout, *facts, next_context, retained_context.id(), retained_projection_fresh ? &dirty_rc_nets : nullptr);
+    auto next = collect(manager, *candidate, *candidate_layout, *facts, next_context, retained_context.id(),
+                        retained_projection_fresh ? &dirty_rc_nets : nullptr, &*retained);
     if (!next) {
       discard_candidate();
       const auto checkpoint_name = kCheckpoints[checkpoint_index];

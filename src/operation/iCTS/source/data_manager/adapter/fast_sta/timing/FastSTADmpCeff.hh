@@ -59,6 +59,7 @@ class FastStaDmpCeff
                                FastStaTransition transition, double input_slew_ns) -> FastStaDmpDriverResult;
   static auto calcDriverTiming(const FastStaLibertyCell& driver_cell, const FastStaLibertyArc& timing_arc, const FastStaPiModel& pi,
                                FastStaTransition transition, double input_slew_ns, FastStaDriverTables::TransitionTables tables) -> FastStaDmpDriverResult;
+  static auto sameLoadWaveform(const FastStaDmpDriverResult& lhs, const FastStaDmpDriverResult& rhs) -> bool;
   static auto calcLoadDelaySlew(const FastStaDmpDriverResult& driver_timing, double elmore_delay_ns, const FastStaLibertyCell* load_cell)
       -> FastStaDmpLoadResult;
   static auto calcInputPortDelaySlew(double input_slew_ns, double elmore_delay_ns, FastStaTransition transition, const FastStaLibertyCell* load_cell)

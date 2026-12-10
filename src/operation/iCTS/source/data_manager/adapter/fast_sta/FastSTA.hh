@@ -64,6 +64,7 @@ class FastStaClockTimingView
   explicit FastStaClockTimingView(const FastStaContext& context);
   [[nodiscard]] auto find(const std::string& name) const -> FastStaClockPinTiming;
   [[nodiscard]] auto nodeId(const std::string& name) const -> FastStaNodeId;
+  [[nodiscard]] auto netId(const std::string& name) const -> FastStaNetId;
   auto visitSinks(const std::function<void(FastStaClockPinTiming)>& visit) const -> void;
 
  private:

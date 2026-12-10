@@ -2995,9 +2995,7 @@ TEST(CTSAPILifecycleTest, FailedElectricalCommitVerificationPreservesPreviousFas
       .clock_index = 0U,
       .routed_segments =
           {
-              icts::ClockLayoutSegment{.clock_name = "native_clk",
-                                         .net_name = "clk_net",
-                                         .begin = p0,
+              icts::ClockLayoutSegment{.begin = p0,
                                          .end = detour,
                                          .net_role = icts::LayoutNetRole::kClockSource,
                                          .sink_domain = icts::SinkDomainKind::kRegular,
@@ -3005,9 +3003,7 @@ TEST(CTSAPILifecycleTest, FailedElectricalCommitVerificationPreservesPreviousFas
                                          .clock_index = 0U,
                                          .routed = true,
                                          .degraded = false},
-              icts::ClockLayoutSegment{.clock_name = "native_clk",
-                                         .net_name = "clk_net",
-                                         .begin = detour,
+              icts::ClockLayoutSegment{.begin = detour,
                                          .end = p1,
                                          .net_role = icts::LayoutNetRole::kClockSource,
                                          .sink_domain = icts::SinkDomainKind::kRegular,

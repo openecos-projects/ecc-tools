@@ -219,7 +219,7 @@ auto CollectClockRouteGeometry(const ClockLayout& layout, std::size_t clock_inde
 {
   FastStaClockRouteGeometry geometry{.design_dbu_per_um = layout.get_design_dbu_per_um(), .clock_nets = {}};
   const auto* clock = layout.findClock(clock_index);
-  if (clock == nullptr) {
+  if (clock == nullptr || (dirty_nets != nullptr && dirty_nets->empty())) {
     return geometry;
   }
   geometry.clock_nets.reserve(dirty_nets == nullptr ? clock->nets.size() : std::min(clock->nets.size(), dirty_nets->size()));

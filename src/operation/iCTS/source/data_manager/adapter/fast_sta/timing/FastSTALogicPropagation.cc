@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <boost/container/small_vector.hpp>
 #include <boost/container_hash/hash.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -39,7 +40,9 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -754,6 +757,23 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
     return false;
   };
   using DriverStates = std::array<std::array<FastStaDmpDriverResult, 2U>, 2U>;
+  boost::unordered_flat_map<const FastStaPinModel*, const FastStaLibertyCell*> receiver_models;
+  if (context.pin_models) {
+    receiver_models.reserve(context.pin_models->size());
+    for (const auto& [key, model] : *context.pin_models) {
+      const auto cell = context.liberty_cell_by_master.find(*model.master);
+      receiver_models.emplace(&model, cell == context.liberty_cell_by_master.end() ? nullptr : &cell->second);
+    }
+  }
+  std::unordered_set<std::string_view> constrained_instances;
+  for (const auto& [pin, value] : context.case_values) {
+    // A hierarchical instance or escaped port may itself contain a slash.
+    const std::string_view name = pin;
+    for (auto slash = name.find('/'); slash != name.npos; slash = name.find('/', slash + 1U)) {
+      constrained_instances.insert(name.substr(0U, slash));
+    }
+  }
+  const auto same_bits = [](double a, double b) { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); };
   // A waveform is private to its driver. Publish the compact receiver
   // responses before advancing to the next level, then discard the waveform.
   const auto publishLoads = [&](FastStaNetId net_id, const DriverStates& drivers) {
@@ -772,44 +792,62 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
       return;
     }
     const auto loads = context.netLoads(net);
-    boost::container::small_vector<const FastStaLibertyCell*, 8U> receivers;
-    receivers.reserve(loads.size());
-    for (const auto receiver : loads) {
-      receivers.push_back(FindLoadLibertyCell(context, receiver));
-    }
     const auto* signal_rc = net.reducedSignal();
     for (const auto transition : {FastStaTransition::kRise, FastStaTransition::kFall}) {
       const auto edge = TransitionIndex(transition);
-      for (const bool early : {true, false}) {
-        const auto analysis = early ? 0U : 1U;
-        FastStaTimingPoint scratch;
-        const auto sources = TimingSources(result, node_id, edge, early, scratch);
-        const auto source = std::ranges::find_if(sources, &FastStaTimingPoint::valid);
-        if (source == sources.end()) {
+      std::array<FastStaTimingPoint, 2> scratch;
+      std::array<const FastStaTimingPoint*, 2> source{};
+      std::array<std::optional<FastStaDmpDriverResult>, 2> waveform;
+      std::optional<bool> same_waveform;
+      for (std::size_t analysis = 0U; analysis < source.size(); ++analysis) {
+        const auto sources = TimingSources(result, node_id, edge, analysis == 0U, scratch[analysis]);
+        const auto valid = std::ranges::find_if(sources, &FastStaTimingPoint::valid);
+        if (valid != sources.end()) {
+          source[analysis] = &*valid;
+        }
+      }
+      for (std::size_t load = 0U; load < loads.size(); ++load) {
+        const auto receiver_id = loads[load];
+        const auto& receiver_node = context.nodes[receiver_id];
+        if (!result.includes(receiver_id) || receiver_node.domain != FastStaNodeDomain::kLogic || receiver_node.case_value.has_value()) {
           continue;
         }
-        std::optional<FastStaDmpDriverResult> waveform;
-        const bool is_input_port = source->slew_driver_model_index == kInvalidFastStaPointIndex && source->driver_model_index == kInvalidFastStaPointIndex;
-        for (std::size_t load = 0; load < loads.size(); ++load) {
-          const auto receiver_id = loads[load];
+        const auto model = receiver_models.find(receiver_node.source_model);
+        const auto* receiver
+            = model != receiver_models.end() && !receiver_node.side().master.has_value() ? model->second : FindLoadLibertyCell(context, receiver_id);
+        const auto rc_node_id = load < net.loadRcNodes().size() ? net.loadRcNodes().at(load) : kInvalidFastStaRcNodeId;
+        FastStaDmpLoadResult early_response;
+        double early_elmore = 0.0;
+        for (std::size_t analysis = 0U; analysis < source.size(); ++analysis) {
           auto& delay_sample = response_cache->load_delays[begin + load][analysis][edge];
-          if (delay_sample >= 0.0 || !result.includes(receiver_id) || context.nodes[receiver_id].domain != FastStaNodeDomain::kLogic
-              || context.nodes[receiver_id].case_value.has_value()) {
+          if (delay_sample >= 0.0 || source[analysis] == nullptr) {
             continue;
           }
-          if (!waveform) {
-            waveform = drivers[analysis][edge].valid ? drivers[analysis][edge]
-                                                     : logicDriverTiming(context, *source, transition, net.driverPi(analysis, edge), response_cache);
+          const auto& driver = drivers[analysis][edge];
+          if (!waveform[analysis]) {
+            waveform[analysis]
+                = driver.valid ? driver : logicDriverTiming(context, *source[analysis], transition, net.driverPi(analysis, edge), response_cache);
           }
-          const auto rc_node_id = load < net.loadRcNodes().size() ? net.loadRcNodes().at(load) : kInvalidFastStaRcNodeId;
+          const auto& wave = *waveform[analysis];
           const auto delay = signal_rc != nullptr ? signal_rc->loads[load][analysis][edge] : FindRcTerminalElmore(net.parasitic(), rc_node_id, analysis, edge);
-          const auto* receiver = receivers[load];
           FastStaDmpLoadResult response;
-          if (waveform->valid) {
-            response = response_cache->driver_memo ? response_cache->driver_memo->calculateLoad(node_id, receiver_id, *waveform, delay, receiver)
-                                                   : FastStaDmpCeff::calcLoadDelaySlew(*waveform, delay, receiver);
-          } else if (is_input_port) {
-            response = FastStaDmpCeff::calcInputPortDelaySlew(source->slew_ns, delay, transition, receiver);
+          if (wave.valid) {
+            if (analysis == 1U && waveform[0] && !same_waveform) {
+              same_waveform = FastStaDmpCeff::sameLoadWaveform(*waveform[0], wave);
+            }
+            if (analysis == 1U && early_response.valid && same_waveform.value_or(false) && same_bits(early_elmore, delay)) {
+              response = early_response;
+            } else {
+              response = response_cache->driver_memo ? response_cache->driver_memo->calculateLoad(node_id, receiver_id, wave, delay, receiver)
+                                                     : FastStaDmpCeff::calcLoadDelaySlew(wave, delay, receiver);
+            }
+            if (analysis == 0U) {
+              early_response = response;
+              early_elmore = delay;
+            }
+          } else if (source[analysis]->slew_driver_model_index == kInvalidFastStaPointIndex
+                     && source[analysis]->driver_model_index == kInvalidFastStaPointIndex) {
+            response = FastStaDmpCeff::calcInputPortDelaySlew(source[analysis]->slew_ns, delay, transition, receiver);
           }
           if (response.valid) {
             delay_sample = response.wire_delay_ns;
@@ -873,9 +911,9 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
       const auto& timing_arc = context.logicGraph().arcs.at(edge.model_index);
       ResolvedLogicArc uncached;
       const ResolvedLogicArc* resolved;
-      if (context.case_values.empty()) {
-        // With no case assignments the arc depends only on its Liberty
-        // identity and the target's exact three-state function.
+      const auto& instance = context.nodes[target_node_id].instName();
+      if (context.case_values.empty() || (!instance.empty() && !constrained_instances.contains(instance))) {
+        // Unconstrained instances share the Liberty arc and three-state function.
         const LogicArcKey key{timing_arc.cell_master, timing_arc.from_port, timing_arc.to_port, context.nodes[target_node_id].threeStateFunction()};
         const auto [entry, inserted] = arc_memo.try_emplace(key);
         if (inserted) {
@@ -1255,7 +1293,7 @@ auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& t
       }
       // The worksharing loop already synchronizes the waves between levels.
       // A failed worker records the error while the team drains the level barriers.
-#pragma omp for schedule(static)
+#pragma omp for schedule(guided, 64)
       for (std::ptrdiff_t index = 0; index < std::ssize(level_nodes); ++index) {
         if (!complete.load(std::memory_order_relaxed)) {
           continue;

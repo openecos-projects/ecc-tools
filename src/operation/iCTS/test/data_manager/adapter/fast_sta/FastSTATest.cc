@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <boost/polygon/polygon.hpp>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -710,6 +711,27 @@ TEST(FastSTATest, DmpDriverTimingProducesCeffAndLoadSlew)
   EXPECT_GE(load_timing.load_slew_ns, driver_timing.driver_slew_ns);
 }
 
+TEST(FastSTATest, IdenticalDriverWaveformsGiveBitIdenticalReceiverTiming)
+{
+  const icts::FastStaPiModel pi{.near_cap_pf = 0.2, .resistance_ohm = 1000.0, .far_cap_pf = 0.8};
+  const auto cell = MakeCell("receiver", 0.20, 1.5, 0.01);
+  for (const auto transition : {icts::FastStaTransition::kRise, icts::FastStaTransition::kFall}) {
+    const auto early = icts::FastStaDmpCeff::calcDriverTiming(cell, pi, transition, 0.2);
+    auto late = early;
+    ASSERT_TRUE(early.valid);
+    ASSERT_TRUE(icts::FastStaDmpCeff::sameLoadWaveform(early, late));
+    for (const auto elmore : {0.0, 0.015, 0.15}) {
+      const auto first = icts::FastStaDmpCeff::calcLoadDelaySlew(early, elmore, &cell);
+      const auto second = icts::FastStaDmpCeff::calcLoadDelaySlew(late, elmore, &cell);
+      ASSERT_TRUE(first.valid && second.valid);
+      EXPECT_EQ(std::bit_cast<uint64_t>(first.wire_delay_ns), std::bit_cast<uint64_t>(second.wire_delay_ns));
+      EXPECT_EQ(std::bit_cast<uint64_t>(first.load_slew_ns), std::bit_cast<uint64_t>(second.load_slew_ns));
+    }
+    late.output_threshold = std::nextafter(late.output_threshold, 1.0);
+    EXPECT_FALSE(icts::FastStaDmpCeff::sameLoadWaveform(early, late));
+  }
+}
+
 TEST(FastSTATest, DmpResistanceRecoversAnalyticStepDriver)
 {
   for (const auto transition : {icts::FastStaTransition::kRise, icts::FastStaTransition::kFall}) {
@@ -1203,6 +1225,89 @@ TEST(FastSTATest, DirectionalRudySubtractsTheUnionOfMacroObstructionsPerLayer)
   EXPECT_DOUBLE_EQ(full.horizontal, 1.0);
   EXPECT_DOUBLE_EQ(full.vertical, 0.0);
   EXPECT_DOUBLE_EQ(map->querySegmentOccupancy({35, 5, 35, 5}).horizontal, 0.0);
+}
+
+TEST(FastSTATest, DirectionalRudyScanlineMatchesBoostPolygonTileBits)
+{
+  namespace bp = boost::polygon;
+  constexpr int extent = 641;
+  constexpr int bins = 32;
+  icts::ClockWireTechnology technology;
+  technology.dbu_per_um = 1;
+  technology.layers.resize(3U);
+  std::vector<icts::ClockWirePinMetal> obstructions;
+  std::array<std::vector<bp::rectangle_data<int64_t>>, 3> reference_rects;
+  for (std::size_t i = 0U; i < technology.layers.size(); ++i) {
+    auto& layer = technology.layers[i];
+    layer.id = static_cast<int32_t>(i);
+    layer.horizontal = i != 1U;
+    layer.preferred_pitch_dbu = 2 + static_cast<int>(i);
+    bp::polygon_90_set_data<int64_t> reference;
+    for (int n = 0; n < 384; ++n) {
+      const int x = (113 * n + 7 * layer.id) % 653 - 8;
+      const int y = (47 * n + 11 * layer.id) % 661 - 10;
+      const icts::ClockWireRect box{x, y, x + 3 + n % 29, y + 7 + n % 31};
+      obstructions.push_back({layer.id, box});
+      reference.insert(bp::rectangle_data<int64_t>(box.xmin, box.ymin, box.xmax, box.ymax));
+    }
+    // Coincident corners with an opening and a closing edge at the same ordinate.
+    for (const auto& box : {icts::ClockWireRect{60, 60, 80, 80}, icts::ClockWireRect{80, 80, 100, 100}}) {
+      obstructions.push_back({layer.id, box});
+      reference.insert(bp::rectangle_data<int64_t>(box.xmin, box.ymin, box.xmax, box.ymax));
+    }
+    reference.get_rectangles(reference_rects[i]);
+  }
+  const icts::ClockWireRect die{0, 0, extent, extent};
+  const std::array signals{die};
+  const auto serial = icts::ClockWireOccupancyMap::build(die, signals, technology, {}, obstructions, 1);
+  const auto parallel = icts::ClockWireOccupancyMap::build(die, signals, technology, {}, obstructions, 4);
+  ASSERT_TRUE(serial && parallel);
+  const auto overlap = [](int64_t low, int64_t high, int tile) {
+    return std::max(0.0L, std::min(static_cast<long double>(high) * bins / extent, static_cast<long double>(tile + 1))
+                              - std::max(static_cast<long double>(low) * bins / extent, static_cast<long double>(tile)));
+  };
+  const double tile_span = static_cast<double>(extent) / bins;
+  const double demand = extent * static_cast<double>(1.0L / bins / bins);
+  const auto bits = [](double value) { return std::bit_cast<uint64_t>(value); };
+  for (int row = 0; row < bins; ++row) {
+    for (int column = 0; column < bins; ++column) {
+      icts::ClockWireOccupancy capacity;
+      for (std::size_t i = 0U; i < technology.layers.size(); ++i) {
+        const auto& layer = technology.layers[i];
+        long double blocked = 0.0L;
+        for (const auto& rect : reference_rects[i]) {
+          blocked += overlap(bp::yl(rect), bp::yh(rect), row) * overlap(bp::xl(rect), bp::xh(rect), column);
+        }
+        auto& tracks = layer.horizontal ? capacity.horizontal : capacity.vertical;
+        tracks += (tile_span * tile_span / layer.preferred_pitch_dbu) * static_cast<double>(std::max(0.0L, 1.0L - blocked));
+      }
+      const auto x = static_cast<int>((column + 0.5) * tile_span);
+      const auto y = static_cast<int>((row + 0.5) * tile_span);
+      const auto ref = [&](double tracks) { return bits(demand >= tracks ? 1.0 : demand / tracks); };
+      for (const auto* map : {&*serial, &*parallel}) {
+        const auto tile = map->querySegmentOccupancy({x, y, x, y});
+        EXPECT_EQ(bits(tile.horizontal), ref(capacity.horizontal)) << row << "," << column;
+        EXPECT_EQ(bits(tile.vertical), ref(capacity.vertical)) << row << "," << column;
+      }
+    }
+  }
+  std::vector<icts::ClockWireRect> many_signals;
+  for (int i = 0; i < 5000; ++i) {
+    const int x = (31 * i) % extent;
+    const int y = (17 * i) % extent;
+    many_signals.push_back({x, y, x + i % 7, y + i % 3});
+  }
+  const auto serial_demand = icts::ClockWireOccupancyMap::build(die, many_signals, technology, {}, obstructions, 1);
+  const auto parallel_demand = icts::ClockWireOccupancyMap::build(die, many_signals, technology, {}, obstructions, 4);
+  ASSERT_TRUE(serial_demand && parallel_demand);
+  for (int y = 10; y < extent; y += 20) {
+    for (int x = 10; x < extent; x += 20) {
+      const auto lhs = serial_demand->querySegmentOccupancy({x, y, x, y});
+      const auto rhs = parallel_demand->querySegmentOccupancy({x, y, x, y});
+      EXPECT_EQ(bits(lhs.horizontal), bits(rhs.horizontal));
+      EXPECT_EQ(bits(lhs.vertical), bits(rhs.vertical));
+    }
+  }
 }
 
 TEST(FastSTATest, SpatialMetalCapAddsTheUpperFaceAndOnlyRepeatsCoplanarCap)
@@ -2717,8 +2822,6 @@ TEST(FastSTATest, ClockProposalBatchMatchesIndividualProposalContextsAcrossMulti
     net.net_name = net_name;
     net.clock_index = clock_idx;
     icts::ClockLayoutSegment seg;
-    seg.clock_name = clock_name;
-    seg.net_name = net_name;
     seg.begin = begin;
     seg.end = end;
     seg.clock_index = clock_idx;
@@ -2981,8 +3084,6 @@ TEST(FastSTATest, ClockProposalBatchMatchesIndividualProposalContextsAcrossMulti
   auto& clk1_sub_segments = clk1_entry->nets.back().routed_segments;
   auto make_detour_seg = [](icts::Point<int> begin, icts::Point<int> end) -> icts::ClockLayoutSegment {
     icts::ClockLayoutSegment seg;
-    seg.clock_name = "clk1";
-    seg.net_name = "clk1_sub";
     seg.begin = begin;
     seg.end = end;
     seg.clock_index = 1U;
@@ -3009,6 +3110,7 @@ TEST(FastSTATest, ClockProposalBatchMatchesIndividualProposalContextsAcrossMulti
   ASSERT_TRUE(rebuilt.ok()) << rebuilt.failure_reason;
   ASSERT_TRUE(incremental.shared_context_id);
   ASSERT_TRUE(rebuilt.shared_context_id);
+  EXPECT_EQ(incremental.updated_scopes, (std::vector<bool>{false, true}));
   verify_parity(*incremental.shared_context_id, clock_layout);
   for (std::size_t scope = 0; scope < 2U; ++scope) {
     ASSERT_TRUE(fast_sta.selectClockScope(*incremental.shared_context_id, scope));

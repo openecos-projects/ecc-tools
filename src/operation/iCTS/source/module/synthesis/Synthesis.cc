@@ -310,7 +310,7 @@ auto ClockSynthesisRun::formClockTopology(std::size_t valid_sinks) -> bool
     return false;
   }
   if (_deferred_requests == nullptr) {
-    ClockLayoutProjection::merge(*_clock_layout, _clock_layout_fragment);
+    ClockLayoutProjection::merge(*_clock_layout, std::move(_clock_layout_fragment));
   }
   return true;
 }
@@ -406,7 +406,7 @@ auto ClockSynthesisRun::runClockTree() -> ClockSynthesisSummary
       _synthesis_status.append(*_clock, SynthesisStatus::kFinished, SinkDomainKind::kRegular, valid_sinks, terminal_partition.regular_sinks.size(),
                                "traced_input_fully_covered");
     }
-    ClockLayoutProjection::merge(*_clock_layout, _clock_layout_fragment);
+    ClockLayoutProjection::merge(*_clock_layout, std::move(_clock_layout_fragment));
     return ClockSynthesisSummary{.success = true, .skipped = false};
   }
 
@@ -668,7 +668,7 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
     for (auto& layout_clock : pending.layout.get_clocks()) {
       std::erase_if(layout_clock.insts, [](const auto& inst) { return inst.role == LayoutInstRole::kClockLoad; });
     }
-    layout_merger.merge(pending.layout);
+    layout_merger.merge(std::move(pending.layout));
     _counters->total_sink_domains += pending.counters.total_sink_domains;
     return true;
   };
@@ -719,6 +719,7 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
       }
     }
 
+    const bool first_wave = processed == 0U;
     ready.clear();
     for (auto& region : wave) {
       if (region->error) {
@@ -735,6 +736,10 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
     _clock_tree_builder->publishBoundaryWindows();
     processed += wave.size();
     std::ranges::sort(ready);
+    if (first_wave && !ready.empty()) {
+      wave.clear();
+      (void) Utility::releaseMemory();
+    }
   }
   if (processed != region_arcs.size()) {
     CTSLOG.warn(Loc::current(), "Synthesis: boundary region dependencies contain a cycle.");
@@ -965,20 +970,31 @@ auto RunSynthesis(const Callback& on_synthesis_complete, bool track_sizing_edits
     return clock != nullptr && std::ranges::any_of(clock->get_propagation_arcs(), [](const auto& arc) { return !IsTreeStage(arc.kind); });
   });
   std::vector<std::function<void()>> concurrent_roots;
-  if (region_owner != clocks.end()) {
-    const auto owner_index = static_cast<std::size_t>(region_owner - clocks.begin());
-    for (const auto index : build_order) {
-      if (index > owner_index) {
-        concurrent_roots.emplace_back([&, index] { build_root(index); });
+  constexpr std::size_t parallel_root_load_threshold = 1024U;
+  const auto is_large_root = [&](std::size_t index) { return independent_roots[index].sinks.size() >= parallel_root_load_threshold; };
+  const auto first_wave_root = std::ranges::upper_bound(build_order, static_cast<std::size_t>(region_owner - clocks.begin()));
+  if (first_wave_root != build_order.end()) {
+    for (auto root = first_wave_root; root != build_order.end(); ++root) {
+      if (is_large_root(*root)) {
+        build_root(*root);
+      } else {
+        concurrent_roots.emplace_back([&, index = *root] { build_root(index); });
       }
     }
-  }
-  if (concurrent_roots.empty() && build_order.size() > 1U) {
-    const auto root_workers = std::min(workers, static_cast<int>(build_order.size()));
-    CTSLOG.info(Loc::current(), "CTS independent clock roots: jobs=", build_order.size(), ", workers=", root_workers);
+  } else if (build_order.size() > 1U) {
+    std::vector<std::size_t> small_roots;
+    for (const auto index : build_order) {
+      if (is_large_root(index)) {
+        build_root(index);
+      } else {
+        small_roots.push_back(index);
+      }
+    }
+    const auto root_workers = std::max(1, std::min(workers, static_cast<int>(small_roots.size())));
+    CTSLOG.info(Loc::current(), "CTS independent clock roots: jobs=", small_roots.size(), ", workers=", root_workers);
 #pragma omp parallel for schedule(dynamic) num_threads(root_workers) if (!omp_in_parallel())
-    for (std::ptrdiff_t job = 0; job < std::ssize(build_order); ++job) {
-      build_root(build_order[job]);
+    for (std::ptrdiff_t job = 0; job < std::ssize(small_roots); ++job) {
+      build_root(small_roots[job]);
     }
   }
 
@@ -1107,6 +1123,8 @@ auto RunSynthesis(const Callback& on_synthesis_complete, bool track_sizing_edits
   placement_cache.releaseInputInstances();
   physical_facts.reset();
   wrapper.releaseClockSignalBounds();
+  // Keep the fixed macro bypass keepouts and special-net metal for CP1.
+  // The synthesis candidate has not been written to iDB at this point.
   OptimizationSummary optimization_summary;
   ScopedFastStaContext final_routes;
   if (summary.success) {
@@ -1138,6 +1156,7 @@ auto RunSynthesis(const Callback& on_synthesis_complete, bool track_sizing_edits
     }
   }
   placement_cache.release();
+  wrapper.releaseClockSynthesisGeometry();
   const auto synthesized_object_counts = CountSynthesizedObjects(*local_design);
   summary.inserted_inst_count = synthesized_object_counts.insts;
   summary.inserted_net_count = synthesized_object_counts.nets;

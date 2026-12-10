@@ -165,7 +165,7 @@ class ClockTopologySynthesis
               .inserted_nets = &build.output.inserted_nets,
               .propagation_arcs = &build.output.propagation_arcs,
           })) {
-        ClockLayoutProjection::merge(*_clock_layout, pending_clock_layout);
+        ClockLayoutProjection::merge(*_clock_layout, std::move(pending_clock_layout));
         recordSynthesisBuild(*_summary, build);
         _synthesis_status->append(*_clock, SynthesisStatus::kFinished, sink_domain, _valid_sinks, group_sinks.size(), "unified_cluster");
         return true;

@@ -4944,6 +4944,52 @@ TEST(UnifiedOpt, InsertAndResizeRepairViolationsAboveSourceSlewWithinElectricalL
   EXPECT_FALSE(protected_delay.resize(clean_stage, critical.masters[1], Objective::kCriticalDelay));
 }
 
+TEST(UnifiedOpt, DownsizeSubtreeStageRosterMatchesAncestryScan)
+{
+  using namespace icts::optimization;
+  std::vector<Branch> branches(10U);
+  const auto link = [&](NodeId parent, std::initializer_list<NodeId> children) {
+    branches[parent].editDriver().children = children;
+    for (const auto child : children) {
+      branches[child].parent = parent;
+    }
+  };
+  link(0U, {5U, 1U});
+  link(1U, {6U, 3U});
+  link(5U, {2U, 4U});
+  link(7U, {9U, 8U});
+  for (NodeId id = 0; id < branches.size(); ++id) {
+    branches[id].generated = true;
+    branches[id].resize = true;
+    branches[id].editDriver().net = BranchName("branch");
+  }
+  branches[2U].active = false;
+  branches[6U].resize = false;
+  // The retired child reference must follow its current parent.
+  branches[7U].editDriver().children.push_back(4U);
+
+  std::vector<NodeId> traversal;
+  for (const auto root : {0U, 1U, 5U, 7U}) {
+    std::vector<NodeId> reference;
+    for (NodeId id = 0U; id < branches.size(); ++id) {
+      const auto& stage = branches[id];
+      if (!stage.active || !stage.driver() || !stage.generated || !stage.resize) {
+        continue;
+      }
+      auto parent = id;
+      while (parent != kNoNode && parent != root) {
+        parent = branches[parent].parent;
+      }
+      if (parent == root) {
+        reference.push_back(id);
+      }
+    }
+    CollectDownsizeSubtreeStages(branches, root, traversal);
+    std::ranges::sort(traversal);
+    EXPECT_EQ(traversal, reference);
+  }
+}
+
 TEST(UnifiedOpt, StraightensDetouredUnaryChainsBeforeSkewBalanceAndProtectsBalancingStages)
 {
   TreeFixture fixture(30.0, 0.00015);

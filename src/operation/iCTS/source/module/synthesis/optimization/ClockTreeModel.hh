@@ -758,6 +758,7 @@ auto FundLoadedSlewRecovery(ClockTreeModel& tree) -> void;
 auto DownsizeEarlyBranch(ClockTreeModel& tree, NodeId id) -> void;
 auto RecoverClockArea(ClockTreeModel& tree, bool final_recovery = false) -> void;
 auto BalanceClockSkew(ClockTreeModel& tree, double area_ceiling, std::string_view clock_name = {}, unsigned checkpoint = 0U) -> void;
+auto CollectDownsizeSubtreeStages(std::span<const Branch> branches, NodeId root, std::vector<NodeId>& stages) -> void;
 auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<const std::uint8_t> touched_nodes = {}) -> void;
 auto RefineClockTree(ClockTreeModel& tree) -> void;
 

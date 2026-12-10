@@ -29,6 +29,7 @@
 #include <array>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -87,13 +88,10 @@ auto sameRouteTerminals(const Net& current, const Net& previous, bool& same_rc) 
   return same_terminal(current.get_driver(), previous.get_driver()) && std::ranges::equal(current.get_loads(), previous.get_loads(), same_terminal);
 }
 
-auto makeSegment(const Clock& clock, std::size_t clock_index, const Net& net, const Point<int>& begin, const Point<int>& end, LayoutNetRole role,
-                 SinkDomainKind sink_domain, ClockLayoutPhase synthesis_phase, int selected_depth, int topology_level, bool routed, bool degraded)
-    -> ClockLayoutSegment
+auto makeSegment(std::size_t clock_index, const Point<int>& begin, const Point<int>& end, LayoutNetRole role, SinkDomainKind sink_domain,
+                 ClockLayoutPhase synthesis_phase, int selected_depth, int topology_level, bool routed, bool degraded) -> ClockLayoutSegment
 {
   return ClockLayoutSegment{
-      .clock_name = clock.get_clock_name(),
-      .net_name = net.get_name(),
       .begin = begin,
       .end = end,
       .net_role = role,
@@ -107,8 +105,8 @@ auto makeSegment(const Clock& clock, std::size_t clock_index, const Net& net, co
   };
 }
 
-auto appendPinToPinSegments(const Clock& clock, std::size_t clock_index, const Net& net, LayoutNetRole role, SinkDomainKind sink_domain,
-                            ClockLayoutPhase synthesis_phase, ClockLayoutNet& layout_net, ClockLayoutSegmentSource segment_source) -> void
+auto appendPinToPinSegments(std::size_t clock_index, const Net& net, LayoutNetRole role, SinkDomainKind sink_domain, ClockLayoutPhase synthesis_phase,
+                            ClockLayoutNet& layout_net, ClockLayoutSegmentSource segment_source) -> void
 {
   auto* driver = net.get_driver();
   if (driver == nullptr || !isValidLocation(driver->get_location())) {
@@ -121,7 +119,7 @@ auto appendPinToPinSegments(const Clock& clock, std::size_t clock_index, const N
     if (load == nullptr || !isValidLocation(load->get_location())) {
       continue;
     }
-    auto segment = makeSegment(clock, clock_index, net, driver_location, load->get_location(), role, sink_domain, synthesis_phase, layout_net.selected_depth,
+    auto segment = makeSegment(clock_index, driver_location, load->get_location(), role, sink_domain, synthesis_phase, layout_net.selected_depth,
                                layout_net.topology_level, false, degraded);
     if (segment_source == ClockLayoutSegmentSource::kFlylinePins) {
       layout_net.flyline_segments.push_back(std::move(segment));
@@ -131,17 +129,17 @@ auto appendPinToPinSegments(const Clock& clock, std::size_t clock_index, const N
   }
 }
 
-auto appendClockTreeNetSegments(const Clock& clock, std::size_t clock_index, const Net& net, LayoutNetRole role, SinkDomainKind sink_domain,
-                                ClockLayoutPhase synthesis_phase, ClockLayoutNet& layout_net, ClockLayoutSegmentSource segment_source) -> void
+auto appendClockTreeNetSegments(std::size_t clock_index, const Net& net, LayoutNetRole role, SinkDomainKind sink_domain, ClockLayoutPhase synthesis_phase,
+                                ClockLayoutNet& layout_net, ClockLayoutSegmentSource segment_source) -> void
 {
   if (segment_source != ClockLayoutSegmentSource::kRoutedTree) {
-    appendPinToPinSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, segment_source);
+    appendPinToPinSegments(clock_index, net, role, sink_domain, synthesis_phase, layout_net, segment_source);
     return;
   }
 
   const auto route_tree = Router::buildRoutedClockNetTree(net);
   if (route_tree.node_count() == 0U || route_tree.edge_count() == 0U) {
-    appendPinToPinSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kDegradedPins);
+    appendPinToPinSegments(clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kDegradedPins);
     return;
   }
 
@@ -152,13 +150,13 @@ auto appendClockTreeNetSegments(const Clock& clock, std::size_t clock_index, con
     if (source == nullptr || target == nullptr || !isValidLocation(source->location) || !isValidLocation(target->location)) {
       continue;
     }
-    layout_net.routed_segments.push_back(makeSegment(clock, clock_index, net, source->location, target->location, role, sink_domain, synthesis_phase,
+    layout_net.routed_segments.push_back(makeSegment(clock_index, source->location, target->location, role, sink_domain, synthesis_phase,
                                                      layout_net.selected_depth, layout_net.topology_level, true, false));
     appended_routed_segment = true;
   }
 
   if (!appended_routed_segment) {
-    appendPinToPinSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kDegradedPins);
+    appendPinToPinSegments(clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kDegradedPins);
   }
 }
 
@@ -194,8 +192,8 @@ auto makeLayoutNet(const Clock& clock, std::size_t clock_index, const Net& net, 
       .flyline_segments = {},
   };
   if (!clock.isExternalPadBoundaryNet(net)) {
-    appendClockTreeNetSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kRoutedTree);
-    appendClockTreeNetSegments(clock, clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kFlylinePins);
+    appendClockTreeNetSegments(clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kRoutedTree);
+    appendClockTreeNetSegments(clock_index, net, role, sink_domain, synthesis_phase, layout_net, ClockLayoutSegmentSource::kFlylinePins);
   }
   return layout_net;
 }
@@ -344,9 +342,9 @@ auto ClockLayoutProjection::refreshNetGeometry(ClockLayout& clock_layout, const 
       bool same_rc = true;
       if (previous == nullptr || previous_clock->isExternalPadBoundaryNet(*previous) || !sameRouteTerminals(*net, *previous, same_rc)) {
         auto& next = result.updated.emplace(netMetadata(layout_net));
-        appendClockTreeNetSegments(*clock, layout_clock.clock_index, *net, next.role, next.sink_domain, next.synthesis_phase, next,
+        appendClockTreeNetSegments(layout_clock.clock_index, *net, next.role, next.sink_domain, next.synthesis_phase, next,
                                    ClockLayoutSegmentSource::kRoutedTree);
-        appendClockTreeNetSegments(*clock, layout_clock.clock_index, *net, next.role, next.sink_domain, next.synthesis_phase, next,
+        appendClockTreeNetSegments(layout_clock.clock_index, *net, next.role, next.sink_domain, next.synthesis_phase, next,
                                    ClockLayoutSegmentSource::kFlylinePins);
       }
       result.dirty_rc = result.updated.has_value() || !same_rc;
@@ -527,43 +525,50 @@ auto ClockLayoutProjection::makeMergeDomainLayout(const Clock& clock, std::size_
     net_levels.try_emplace(entry.net, entry.topology_level);
   }
   const auto* root = output.tree_output.root_net;
-  projection.nets.reserve(output.inserted_nets.size() + (root != nullptr));
+  std::vector<const Net*> nets;
+  nets.reserve(output.inserted_nets.size() + (root != nullptr));
   if (root != nullptr) {
-    projection.nets.push_back(makeLayoutNet(clock, clock_index, *root, LayoutNetRole::kSourceToRoot, sink_domain, ClockLayoutPhase::kSourceToRootSegment,
-                                            selected_depth, topology_level_count, 0));
+    nets.push_back(root);
   }
+  bool inserted_root = false;
   for (const auto& net : output.inserted_nets) {
     if (net == nullptr) {
       continue;
     }
-    const auto level = net_levels.find(net.get());
-    auto item
-        = makeLayoutNet(clock, clock_index, *net, LayoutNetRole::kSinkTree, sink_domain, ClockLayoutPhase::kDownstreamTopology, selected_depth,
-                        topology_level_count, level == net_levels.end() ? inferNetTopologyLevel(LayoutNetRole::kSinkTree, selected_depth) : level->second);
     if (net.get() == root) {
-      projection.nets.front() = std::move(item);
+      inserted_root = true;
     } else {
-      projection.nets.push_back(std::move(item));
+      nets.push_back(net.get());
     }
+  }
+  projection.nets.resize(nets.size());
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+  const auto& levels = std::as_const(net_levels);
+#pragma omp parallel for schedule(guided) num_threads(workers) if (!omp_in_parallel() && workers > 1 && nets.size() >= 32U)
+  for (std::ptrdiff_t slot = 0; slot < std::ssize(nets); ++slot) {
+    const auto* net = nets[slot];
+    const bool source = net == root && !inserted_root;
+    const auto level = levels.find(net);
+    projection.nets[slot]
+        = makeLayoutNet(clock, clock_index, *net, source ? LayoutNetRole::kSourceToRoot : LayoutNetRole::kSinkTree, sink_domain,
+                        source ? ClockLayoutPhase::kSourceToRootSegment : ClockLayoutPhase::kDownstreamTopology, selected_depth, topology_level_count,
+                        source                  ? 0
+                        : level == levels.end() ? inferNetTopologyLevel(LayoutNetRole::kSinkTree, selected_depth)
+                                                : level->second);
   }
   return clock_layout;
 }
 
-auto ClockLayoutProjection::merge(ClockLayout& target, const ClockLayout& source) -> void
+auto ClockLayoutProjection::merge(ClockLayout& target, ClockLayout source) -> void
 {
-  Merger(target).merge(source);
+  Merger(target).merge(std::move(source));
 }
 
-auto ClockLayoutProjection::Merger::merge(const ClockLayout& source) -> void
+auto ClockLayoutProjection::Merger::merge(ClockLayout source) -> void
 {
   // Replace a previously projected net in its original slot.
   auto& target_clocks = _target.get_clocks();
-  if (&_target == &source) {
-    const auto copy = source;
-    merge(copy);
-    return;
-  }
-  for (const auto& source_clock : source.get_clocks()) {
+  for (auto& source_clock : source.get_clocks()) {
     // Net/instance projections alone cannot carry the declaration-level net
     // identity. Preserve it when folding a completed per-clock projection.
     auto& destination = _target.ensureClock(source_clock.clock_name, source_clock.clock_net_name, source_clock.clock_index);
@@ -577,16 +582,16 @@ auto ClockLayoutProjection::Merger::merge(const ClockLayout& source) -> void
           by_name.try_emplace(destination.nets[index].net_name, index);
         }
       }
-      for (const auto& net : source_clock.nets) {
+      for (auto& net : source_clock.nets) {
         const auto [entry, inserted] = by_name.try_emplace(net.net_name, destination.nets.size());
         if (inserted) {
-          destination.nets.push_back(net);
+          destination.nets.push_back(std::move(net));
         } else {
-          destination.nets[entry->second] = net;
+          destination.nets[entry->second] = std::move(net);
         }
       }
     }
-    destination.insts.insert(destination.insts.end(), source_clock.insts.begin(), source_clock.insts.end());
+    destination.insts.insert(destination.insts.end(), std::make_move_iterator(source_clock.insts.begin()), std::make_move_iterator(source_clock.insts.end()));
   }
 }
 

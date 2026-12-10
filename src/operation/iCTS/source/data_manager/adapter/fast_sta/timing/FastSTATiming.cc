@@ -119,6 +119,9 @@ auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_n
     context.timing_summary = std::move(summary);
     return true;
   }
+  if (context.nodes.size() >= 65536U) {
+    (void) Utility::releaseMemory();
+  }
   auto analysis = AnalyzeLogic(context, {});
   FillLogicSummary(context, analysis, summary);
   if (!analysis.complete()) {
@@ -144,13 +147,13 @@ auto FastStaTiming::update(FastStaContext& context, bool defer_logic_timing, con
 }
 
 auto FastStaTiming::updateClockProjection(FastStaContext& context, const FastStaContext& complete_source, const FastStaContext* previous,
-                                          const std::unordered_set<std::string>* dirty_nets) -> bool
+                                          const std::unordered_set<std::string>* dirty_nets, std::vector<bool>* updated_scopes) -> bool
 {
   if (!prepare(context, &complete_source)) {
     return false;
   }
   if (previous != nullptr && dirty_nets != nullptr && !HasTimingPropagationState(context)
-      && fast_sta::PropagateDirtyClockProjection(context, *previous, *dirty_nets)) {
+      && fast_sta::PropagateDirtyClockProjection(context, *previous, *dirty_nets, updated_scopes)) {
     context.skew = calcSkew(context);
     context.timing_valid = HasCompleteSinkTiming(context);
     context.clock_timing_valid = context.timing_valid;

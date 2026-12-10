@@ -26,6 +26,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <chrono>
 #include <cmath>
@@ -128,9 +129,11 @@ auto CollectLoopClosingEdges(const FastStaContext& context, const FastStaLogicAd
 }
 
 template <typename Visitor>
-auto VisitLogicEdges(const FastStaContext& context, const Visitor& visit, std::string& diagnostic) -> bool
+auto VisitLogicEdges(const FastStaContext& context, const Visitor& visit, std::string& diagnostic, std::size_t begin = 0U,
+                     std::size_t end = std::numeric_limits<std::size_t>::max()) -> bool
 {
-  for (std::size_t index = 0U; index < context.logicGraph().arcs.size(); ++index) {
+  const auto arc_count = context.logicGraph().arcs.size();
+  for (std::size_t index = begin; index < std::min(end, arc_count); ++index) {
     const auto& arc = context.logicGraph().arcs.at(index);
     if (arc.from_node_id >= context.nodes.size() || arc.to_node_id >= context.nodes.size()) {
       diagnostic = "timing_arc_node_id_out_of_range";
@@ -143,7 +146,9 @@ auto VisitLogicEdges(const FastStaContext& context, const Visitor& visit, std::s
       return false;
     }
   }
-  for (std::size_t index = 0U; index < context.nets.size(); ++index) {
+  const auto first_net = std::max(begin, arc_count) - arc_count;
+  const auto last_net = std::max(end, arc_count) - arc_count;
+  for (std::size_t index = first_net; index < std::min(last_net, context.nets.size()); ++index) {
     const auto& net = context.nets.at(index);
     if (net.domain != FastStaNetDomain::kLogic) {
       continue;
@@ -171,21 +176,68 @@ auto VisitLogicEdges(const FastStaContext& context, const Visitor& visit, std::s
   return true;
 }
 
+auto logicEdgeOrder(const LogicEdge& edge)
+{
+  return std::tuple(edge.isNet(), edge.model_index, edge.load_index);
+}
+
+auto VisitLogicEdgeShards(const FastStaContext& context, int workers, const auto& visit, std::string& diagnostic) -> bool
+{
+  if (workers <= 1) {
+    return VisitLogicEdges(context, visit, diagnostic);
+  }
+  struct Shard
+  {
+    std::string diagnostic;
+    std::exception_ptr error;
+    bool valid = false;
+  };
+  std::vector<Shard> shards(workers);
+  const auto count = context.logicGraph().arcs.size() + context.nets.size();
+#pragma omp parallel for schedule(static) num_threads(workers)
+  for (int i = 0; i < workers; ++i) {
+    auto& shard = shards[i];
+    try {
+      shard.valid = VisitLogicEdges(context, visit, shard.diagnostic, count * i / workers, count * (i + 1U) / workers);
+    } catch (...) {
+      shard.error = std::current_exception();
+    }
+  }
+  for (auto& shard : shards) {
+    if (shard.error) {
+      std::rethrow_exception(shard.error);
+    }
+    if (!shard.valid) {
+      diagnostic = std::move(shard.diagnostic);
+      return false;
+    }
+  }
+  return true;
+}
+
+auto logicTopologyWorkers(const FastStaContext& context) -> int
+{
+  return !omp_in_parallel() && context.nodes.size() >= 65536U ? static_cast<int>(context.worker_count) : 1;
+}
+
 auto makeLogicOrder(const FastStaContext& context, FastStaLogicAdjacency<LogicEdge>& outgoing, std::string& diagnostic, std::size_t& disabled_loop_edge_count)
     -> std::vector<FastStaNodeId>
 {
   outgoing.offsets.assign(context.nodes.size() + 1U, 0U);
+  const auto workers = logicTopologyWorkers(context);
   std::size_t logic_node_count = 0U;
-  for (const auto& node : context.nodes) {
-    logic_node_count += node.domain == FastStaNodeDomain::kLogic ? 1U : 0U;
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1) reduction(+ : logic_node_count)
+  for (std::size_t id = 0U; id < context.nodes.size(); ++id) {
+    logic_node_count += context.nodes[id].domain == FastStaNodeDomain::kLogic ? 1U : 0U;
   }
+  const auto advance = [workers](auto& value) { return workers == 1 ? value++ : std::atomic_ref(value).fetch_add(1U, std::memory_order_relaxed); };
   std::vector<std::size_t> remaining(context.nodes.size(), 0U);
-  if (!VisitLogicEdges(
-          context,
+  if (!VisitLogicEdgeShards(
+          context, workers,
           [&](FastStaNodeId from, const LogicEdge& edge) -> bool {
-            ++outgoing.offsets.at(from + 1U);
+            advance(outgoing.offsets.at(from + 1U));
             if (context.nodes.at(from).domain == FastStaNodeDomain::kLogic) {
-              ++remaining.at(edge.to_node_id);
+              advance(remaining.at(edge.to_node_id));
             }
             return true;
           },
@@ -197,14 +249,22 @@ auto makeLogicOrder(const FastStaContext& context, FastStaLogicAdjacency<LogicEd
   outgoing.edges.resize(outgoing.offsets.back());
   {
     auto next = outgoing.offsets;
-    if (!VisitLogicEdges(
-            context,
+    if (!VisitLogicEdgeShards(
+            context, workers,
             [&](FastStaNodeId from, const LogicEdge& edge) -> bool {
-              outgoing.edges.at(next.at(from)++) = edge;
+              outgoing.edges.at(advance(next.at(from))) = edge;
               return true;
             },
             diagnostic)) {
       return {};
+    }
+  }
+  if (workers > 1) {
+#pragma omp parallel for schedule(static) num_threads(workers)
+    for (std::size_t id = 0U; id < context.nodes.size(); ++id) {
+      const auto begin = outgoing.offsets[id];
+      auto row = std::span(outgoing.edges).subspan(begin, outgoing.offsets[id + 1U] - begin);
+      std::ranges::sort(row, {}, logicEdgeOrder);
     }
   }
   std::vector<FastStaNodeId> order;
@@ -357,10 +417,14 @@ auto MatchesLogicTopology(const FastStaContext& context, const FastStaLogicPrepa
     return false;
   }
   const auto common_size = std::min(old_size, size);
+  const auto workers = logicTopologyWorkers(context);
+  bool differs = false;
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1) reduction(|| : differs)
   for (FastStaNodeId id = 0U; id < common_size; ++id) {
-    if (prepared.node_domains[id] != context.nodes[id].domain) {
-      return false;
-    }
+    differs |= prepared.node_domains[id] != context.nodes[id].domain;
+  }
+  if (differs) {
+    return false;
   }
   // Clock-only suffix changes do not add a logic vertex. Edges from those
   // vertices into logic still participate in the exact comparison below.
@@ -376,29 +440,36 @@ auto MatchesLogicTopology(const FastStaContext& context, const FastStaLogicPrepa
   }
   std::vector<FastStaPointIndex> used(common_size, 0U);
   std::string diagnostic;
-  if (!VisitLogicEdges(
-          context,
+  if (!VisitLogicEdgeShards(
+          context, workers,
           [&](FastStaNodeId from, const LogicEdge& edge) -> bool {
             if (from >= common_size || edge.to_node_id >= common_size) {
               return false;
             }
             auto& index = used[from];
-            const auto& edges = prepared.outgoing.at(from);
+            const auto edges = prepared.outgoing.at(from);
+            if (workers > 1) {
+              const auto found = std::ranges::lower_bound(edges, logicEdgeOrder(edge), {}, logicEdgeOrder);
+              if (found == edges.end() || logicEdgeOrder(*found) != logicEdgeOrder(edge) || found->to_node_id != edge.to_node_id) {
+                return false;
+              }
+              std::atomic_ref(index).fetch_add(1U, std::memory_order_relaxed);
+              return true;
+            }
             if (index >= edges.size()) {
               return false;
             }
             const auto& previous = edges[index++];
-            return previous.to_node_id == edge.to_node_id && previous.model_index == edge.model_index && previous.load_index == edge.load_index;
+            return previous.to_node_id == edge.to_node_id && logicEdgeOrder(previous) == logicEdgeOrder(edge);
           },
           diagnostic)) {
     return false;
   }
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1) reduction(|| : differs)
   for (FastStaNodeId id = 0U; id < common_size; ++id) {
-    if (used.at(id) != prepared.outgoing.at(id).size()) {
-      return false;
-    }
+    differs |= used[id] != prepared.outgoing.at(id).size();
   }
-  return true;
+  return !differs;
 }
 
 }  // namespace
@@ -406,9 +477,11 @@ auto MatchesLogicTopology(const FastStaContext& context, const FastStaLogicPrepa
 auto MakeLogicPreparation(const FastStaContext& context) -> std::shared_ptr<const FastStaLogicPreparation>
 {
   auto prepared = std::make_shared<FastStaLogicPreparation>();
-  prepared->node_domains.reserve(context.nodes.size());
-  for (const auto& node : context.nodes) {
-    prepared->node_domains.push_back(node.domain);
+  prepared->node_domains.resize(context.nodes.size());
+  const auto workers = logicTopologyWorkers(context);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+  for (FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
+    prepared->node_domains[id] = context.nodes[id].domain;
   }
   const auto order = makeLogicOrder(context, prepared->outgoing, prepared->diagnostic, prepared->disabled_loop_edge_count);
   if (prepared->diagnostic.empty()) {

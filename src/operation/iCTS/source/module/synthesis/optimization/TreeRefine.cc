@@ -15,11 +15,14 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 /** @file TreeRefine.cc @brief Coalesce sibling delay stages and improve adjacent net geometry. */
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -29,6 +32,7 @@
 #include "ClockTreeModel.hh"
 #include "Logger.hh"
 #include "geometry/Rect.hh"
+#include "io/Wrapper.hh"
 
 namespace icts::optimization {
 
@@ -151,9 +155,18 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
   };
   const auto* routing = tree.environment().routing;
 
-  for (const auto head : tree.stageIds()) {
+  struct ChainCandidate
+  {
+    std::vector<NodeId> chain;
+    Rect<int> span_box;
+    bool clear_box;
+    std::vector<Point<int>> chord_targets;
+    std::vector<Point<int>> clamped_targets;
+    std::vector<Point<int>> half_clamped_targets;
+  };
+  const auto price = [&](NodeId head) -> std::optional<ChainCandidate> {
     if (!is_chain_member(head) || is_chain_member(tree.nodes()[head].parent)) {
-      continue;
+      return std::nullopt;
     }
     std::vector<NodeId> chain;
     for (auto id = head; is_chain_member(id); id = tree.nodes()[id].driverData().children.front()) {
@@ -165,7 +178,7 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
     if (!touched_nodes.empty()) {
       const auto was_touched = [&](NodeId id) -> bool { return id < touched_nodes.size() && touched_nodes[id] != 0U; };
       if (!was_touched(start_node) && !was_touched(end_node) && std::ranges::none_of(chain, was_touched)) {
-        continue;
+        return std::nullopt;
       }
     }
     const auto start = nodes[start_node].driverData().output;
@@ -182,7 +195,7 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
     via_dbu += icts::ManhattanDbu(nodes[chain.back()].driverData().output, end);
     const double direct_dbu = routing != nullptr ? routing->distance(start, end) : icts::ManhattanDbu(start, end);
     if (via_dbu - direct_dbu <= chain_quant_dbu) {
-      continue;
+      return std::nullopt;
     }
 
     const bool clear_box = routing == nullptr || !routing->intersectsObstructions(span_box);
@@ -201,6 +214,10 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
       chord_targets.emplace_back(static_cast<int>(std::lround(std::lerp(start.get_x(), end.get_x(), ratio))),
                                  static_cast<int>(std::lround(std::lerp(start.get_y(), end.get_y(), ratio))));
     }
+    return ChainCandidate{std::move(chain), span_box, clear_box, std::move(chord_targets), std::move(clamped_targets), std::move(half_clamped_targets)};
+  };
+  const auto apply = [&](ChainCandidate& candidate) {
+    const auto& [chain, span_box, clear_box, chord_targets, clamped_targets, half_clamped_targets] = candidate;
     if (chain.size() >= 2U) {
       if (!(clear_box && tree.moveChain(chain, chord_targets, objective)) && !tree.moveChain(chain, clamped_targets, objective)
           && objective == Objective::kPolish) {
@@ -239,6 +256,36 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
           break;
         }
       }
+    }
+  };
+  const auto stages = tree.stageIds();
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+  if (omp_in_parallel() || workers == 1 || stages.size() < 128U) {
+    for (const auto id : stages) {
+      if (auto candidate = price(id)) {
+        apply(*candidate);
+      }
+    }
+    return;
+  }
+  // Maximal unary chains share no movable nodes. Price their geometry
+  // against fixed boundary pins and retain the original timing-edit order.
+  std::vector<std::optional<ChainCandidate>> candidates(stages.size());
+  std::vector<std::exception_ptr> errors(stages.size());
+#pragma omp parallel for schedule(guided, 16) num_threads(workers)
+  for (std::ptrdiff_t slot = 0; slot < std::ssize(stages); ++slot) {
+    try {
+      candidates[slot] = price(stages[slot]);
+    } catch (...) {
+      errors[slot] = std::current_exception();
+    }
+  }
+  for (std::size_t slot = 0U; slot < candidates.size(); ++slot) {
+    if (errors[slot]) {
+      std::rethrow_exception(errors[slot]);
+    }
+    if (candidates[slot]) {
+      apply(*candidates[slot]);
     }
   }
 }

@@ -806,7 +806,7 @@ auto PropagateReadyQueue(FastStaContext& context, std::queue<FastStaNodeId>& rea
 
 auto CompactClockProjectionTiming(FastStaContext& context) -> void
 {
-  if (context.clock_source_node_ids.size() != 1U || context.has_reconvergent_clock_cells) {
+  if (context.clock_source_node_ids.empty() || context.has_reconvergent_clock_cells) {
     return;
   }
   context.retained_clock_terminal_slots.assign(context.nodes.size(), kInvalidFastStaPointIndex);
@@ -868,13 +868,38 @@ auto CompactClockProjectionTiming(FastStaContext& context) -> void
   }
 }
 
-auto PropagateDirtyClockProjection(FastStaContext& context, const FastStaContext& previous, const std::unordered_set<std::string>& dirty_nets) -> bool
+auto PropagateDirtyClockProjection(FastStaContext& context, const FastStaContext& previous, const std::unordered_set<std::string>& dirty_nets,
+                                   std::vector<bool>* updated_scopes) -> bool
 {
-  if (!previous.clock_timing_valid || context.has_reconvergent_clock_cells || previous.has_reconvergent_clock_cells
-      || context.clock_source_node_ids.size() != 1U || previous.clock_source_node_ids.size() != 1U || context.constraints != previous.constraints
-      || context.case_values != previous.case_values
-      || context.nodes[context.clock_source_node_ids.front()].name() != previous.nodes[previous.clock_source_node_ids.front()].name()) {
+  if (!previous.clock_timing_valid || context.has_reconvergent_clock_cells || previous.has_reconvergent_clock_cells || context.clock_source_node_ids.empty()
+      || context.constraints != previous.constraints || context.case_values != previous.case_values
+      || !std::ranges::equal(context.clock_source_node_ids, previous.clock_source_node_ids,
+                             [&](auto current, auto old) { return context.nodes[current].name() == previous.nodes[old].name(); })) {
     return false;
+  }
+  if (context.clock_source_node_ids.size() > 1U) {
+    std::vector<std::size_t> owner(context.nodes.size(), context.clock_scopes.size());
+    for (std::size_t index = 0U; index < context.clock_scopes.size(); ++index) {
+      const auto& scope = context.clock_scopes[index];
+      for (const auto id : scope.owned_clock_node_ids) {
+        if (owner[id] != context.clock_scopes.size() && owner[id] != index) {
+          return false;
+        }
+        owner[id] = index;
+      }
+    }
+    for (const auto& name : dirty_nets) {
+      const auto id = context.findNetId(name);
+      if (id >= context.nets.size()) {
+        // The old terminals of a retired net cannot prove isolation here.
+        return false;
+      }
+      const auto& net = context.nets[id];
+      const auto scope = owner[net.driver_node_id];
+      if (scope == context.clock_scopes.size() || std::ranges::any_of(context.netLoads(net), [&](auto load) { return owner[load] != scope; })) {
+        return false;
+      }
+    }
   }
   // A changed wire changes the driver's effective load and can affect every
   // descendant of that driver. The input of a dirty driver stays reusable
@@ -893,8 +918,38 @@ auto PropagateDirtyClockProjection(FastStaContext& context, const FastStaContext
       continue;
     }
     const auto old = previous.net_id_by_name.find(net.name());
-    const bool reused = old != previous.net_id_by_name.end()
-                        && (net.reuse_clock_reduction || net.clockState().parasitic == previous.nets[old->second].clockState().parasitic);
+    const auto same_reduction = [&](const FastStaNet& prior) {
+      if (net.reuse_clock_reduction || net.clockState().parasitic == prior.clockState().parasitic) {
+        return true;
+      }
+      // Small/synthetic projections can retain terminal IDs in published
+      // RC. Preparation may re-reduce those records after the roster join.
+      const auto& a = net.parasitic();
+      const auto& b = prior.parasitic();
+      if (!a.valid || !b.valid || a.driverPiByTiming() != b.driverPiByTiming() || net.load_cap_pf != prior.load_cap_pf
+          || net.loadRcNodes().size() != prior.loadRcNodes().size()) {
+        return false;
+      }
+      const auto loads = context.netLoads(net);
+      const auto prior_loads = previous.netLoads(prior);
+      if (loads.size() != prior_loads.size() || loads.size() != net.loadRcNodes().size()
+          || context.nodes[net.driver_node_id].name() != previous.nodes[prior.driver_node_id].name()) {
+        return false;
+      }
+      for (std::size_t index = 0U; index < loads.size(); ++index) {
+        if (context.nodes[loads[index]].name() != previous.nodes[prior_loads[index]].name()) {
+          return false;
+        }
+        const auto current_rc = net.loadRcNodes()[index];
+        const auto prior_rc = prior.loadRcNodes()[index];
+        if (current_rc >= a.rc_nodes.size() || prior_rc >= b.rc_nodes.size()
+            || a.rc_nodes[current_rc].details().elmore_delay_ns_by_timing != b.rc_nodes[prior_rc].details().elmore_delay_ns_by_timing) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const bool reused = old != previous.net_id_by_name.end() && same_reduction(previous.nets[old->second]);
     if (dirty_nets.contains(net.name()) || !reused) {
       mark(net.driver_node_id);
       starts.push_back(net.driver_node_id);
@@ -1017,10 +1072,37 @@ auto PropagateDirtyClockProjection(FastStaContext& context, const FastStaContext
       }
     }
   }
-  if (changed[context.clock_source_node_ids.front()]) {
+  if (std::ranges::any_of(context.clock_source_node_ids, [&](auto id) { return changed[id] != 0U; })) {
     SeedClockSources(context);
   }
   PropagateReadyQueue(context, ready, true);
+  if (updated_scopes != nullptr && context.clock_scopes.size() > 1U && context.clock_scopes.size() == previous.clock_scopes.size()) {
+    updated_scopes->assign(context.clock_scopes.size(), true);
+    for (std::size_t index = 0U; index < context.clock_scopes.size(); ++index) {
+      const auto& scope = context.clock_scopes[index];
+      const auto& prior = previous.clock_scopes[index];
+      if (scope.clock_name != prior.clock_name || scope.clock_net_name != prior.clock_net_name || scope.clock_period_ns != prior.clock_period_ns
+          || scope.owned_clock_node_ids.size() != prior.owned_clock_node_ids.size()) {
+        continue;
+      }
+      const auto unaffected = [&](const auto& current_ids, const auto& prior_ids) {
+        std::vector<FastStaNodeId> remapped;
+        remapped.reserve(current_ids.size());
+        for (const auto id : current_ids) {
+          if (changed[id]) {
+            return false;
+          }
+          remapped.push_back(new_to_old[id]);
+        }
+        std::ranges::sort(remapped);
+        const auto duplicates = std::ranges::unique(remapped);
+        remapped.erase(duplicates.begin(), duplicates.end());
+        return std::ranges::equal(remapped, prior_ids);
+      };
+      (*updated_scopes)[index] = !unaffected(scope.owned_clock_node_ids, prior.owned_clock_node_ids)
+                                 || !unaffected(scope.owned_clock_sink_node_ids, prior.owned_clock_sink_node_ids);
+    }
+  }
   context.timing_summary = {.status = FastStaTimingStatus::kComplete};
   context.timing_summary.updated_clock_node_count = descendants.size();
   context.timing_summary.updated_clock_net_count = static_cast<std::size_t>(

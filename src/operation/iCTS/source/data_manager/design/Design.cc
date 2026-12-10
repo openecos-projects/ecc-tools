@@ -61,7 +61,7 @@ auto collectBorrowedPointers(const std::vector<std::unique_ptr<T>>& objects) -> 
 }
 
 template <typename ObjectT>
-auto eraseNameIndexEntry(std::unordered_map<std::string, ObjectT*>& object_by_name, const std::string& name, const ObjectT* object) -> void
+auto eraseNameIndexEntry(std::unordered_map<std::string_view, ObjectT*>& object_by_name, const std::string& name, const ObjectT* object) -> void
 {
   if (name.empty()) {
     return;
@@ -74,8 +74,9 @@ auto eraseNameIndexEntry(std::unordered_map<std::string, ObjectT*>& object_by_na
 }
 
 template <typename ObjectT>
-auto eraseRecordedNameIndexEntry(std::unordered_map<std::string, ObjectT*>& object_by_name, std::unordered_map<const ObjectT*, std::string>& name_by_object,
-                                 const ObjectT* object, const std::string& current_name) -> void
+auto eraseRecordedNameIndexEntry(std::unordered_map<std::string_view, ObjectT*>& object_by_name,
+                                 std::unordered_map<const ObjectT*, std::string>& name_by_object, const ObjectT* object, const std::string& current_name)
+    -> void
 {
   const auto name_iter = name_by_object.find(object);
   if (name_iter != name_by_object.end()) {
@@ -658,8 +659,8 @@ auto Design::makeInst(const std::string& name) -> Inst*
     _insts.push_back(std::move(inst_owner));
   }
 
-  _inst_by_name[name] = inst;
-  _inst_name_by_inst[inst] = name;
+  const auto record = _inst_name_by_inst.try_emplace(inst, name).first;
+  _inst_by_name[record->second] = inst;
   _clock_dag.invalidate("clock_topology_changed");
   return inst;
 }
@@ -675,8 +676,8 @@ auto Design::commitInst(std::unique_ptr<Inst> inst) -> Inst*
     return nullptr;
   }
   auto* inst_ptr = inst.get();
-  _inst_by_name[inst_ptr->get_name()] = inst_ptr;
-  _inst_name_by_inst[inst_ptr] = inst_ptr->get_name();
+  const auto record = _inst_name_by_inst.try_emplace(inst_ptr, inst_ptr->get_name()).first;
+  _inst_by_name[record->second] = inst_ptr;
   inst_ptr->_design_slot = _insts.size();
   _insts.push_back(std::move(inst));
   _clock_dag.invalidate("clock_topology_changed");
@@ -730,15 +731,12 @@ auto Design::indexPin(Pin* pin) -> bool
     return false;
   }
 
-  const auto old_name_iter = _pin_full_name_by_pin.find(pin);
-  if (old_name_iter != _pin_full_name_by_pin.end() && old_name_iter->second != full_name) {
-    const auto old_pin_iter = _pin_by_full_name.find(old_name_iter->second);
-    if (old_pin_iter != _pin_by_full_name.end() && old_pin_iter->second == pin) {
-      _pin_by_full_name.erase(old_pin_iter);
-    }
+  auto& recorded_name = _pin_full_name_by_pin[pin];
+  if (recorded_name != full_name) {
+    eraseNameIndexEntry(_pin_by_full_name, recorded_name, pin);
+    recorded_name = full_name;
   }
-  _pin_by_full_name[full_name] = pin;
-  _pin_full_name_by_pin[pin] = full_name;
+  _pin_by_full_name[recorded_name] = pin;
   _clock_dag.invalidate("clock_topology_changed");
   return true;
 }
@@ -797,8 +795,8 @@ auto Design::makeNet(const std::string& name) -> Net*
     _nets.push_back(std::move(net_owner));
   }
 
-  _net_by_name[name] = net;
-  _net_name_by_net[net] = name;
+  const auto record = _net_name_by_net.try_emplace(net, name).first;
+  _net_by_name[record->second] = net;
   _clock_dag.invalidate("clock_topology_changed");
   return net;
 }
@@ -822,8 +820,8 @@ auto Design::commitNet(std::unique_ptr<Net> net) -> Net*
       load->set_net(net_ptr);
     }
   }
-  _net_by_name[net_ptr->get_name()] = net_ptr;
-  _net_name_by_net[net_ptr] = net_ptr->get_name();
+  const auto record = _net_name_by_net.try_emplace(net_ptr, net_ptr->get_name()).first;
+  _net_by_name[record->second] = net_ptr;
   net_ptr->_design_slot = _nets.size();
   net_ptr->indexPin(net_ptr->get_driver());
   for (auto* load : net_ptr->get_loads()) {

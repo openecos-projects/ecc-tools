@@ -24,6 +24,7 @@
 #include "FastSTADmpCeff.hh"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -47,64 +48,83 @@ using fast_sta_dmp::SlewDerate;
 using fast_sta_dmp::SlewLowerThreshold;
 using fast_sta_dmp::SlewUpperThreshold;
 
-auto loadRampIntegral(const FastStaDmpDriverResult& state, double t_ns, double p3_per_ns) -> std::pair<double, double>
+struct LoadRampCoefficients
 {
+  double d1 = 0.0;
+  double d3 = 0.0;
+  double d4 = 0.0;
+  double d5 = 0.0;
+  bool valid = false;
+};
+
+auto loadRampCoefficients(const FastStaDmpDriverResult& state, double p3_per_ns) -> LoadRampCoefficients
+{
+  const auto denom1 = state.pole1_per_ns - p3_per_ns;
+  if (std::abs(denom1) <= kEpsilon || std::abs(p3_per_ns) <= kEpsilon) {
+    return {};
+  }
   if (state.algorithm == FastStaDmpAlgorithm::kPi) {
-    const auto denom1 = state.pole1_per_ns - p3_per_ns;
     const auto denom2 = state.pole2_per_ns - p3_per_ns;
-    if (std::abs(denom1) <= kEpsilon || std::abs(denom2) <= kEpsilon || std::abs(p3_per_ns) <= kEpsilon) {
-      return {0.0, 0.0};
+    if (std::abs(denom2) <= kEpsilon) {
+      return {};
     }
-    const auto d1 = state.waveform_scale * (state.waveform_offset - state.waveform_slope / p3_per_ns);
-    const auto d3 = -p3_per_ns * state.waveform_scale * state.first_pole_weight / denom1;
-    const auto d4 = -p3_per_ns * state.waveform_scale * state.second_pole_weight / denom2;
-    const auto d5 = state.waveform_scale
-                    * (state.waveform_slope / p3_per_ns - state.waveform_offset + p3_per_ns * state.first_pole_weight / denom1
-                       + p3_per_ns * state.second_pole_weight / denom2);
-    const auto exp_p1 = DmpExp(-state.pole1_per_ns * t_ns);
+    return {.d1 = state.waveform_scale * (state.waveform_offset - state.waveform_slope / p3_per_ns),
+            .d3 = -p3_per_ns * state.waveform_scale * state.first_pole_weight / denom1,
+            .d4 = -p3_per_ns * state.waveform_scale * state.second_pole_weight / denom2,
+            .d5 = state.waveform_scale
+                  * (state.waveform_slope / p3_per_ns - state.waveform_offset + p3_per_ns * state.first_pole_weight / denom1
+                     + p3_per_ns * state.second_pole_weight / denom2),
+            .valid = true};
+  }
+  if (state.algorithm == FastStaDmpAlgorithm::kZeroNearCap) {
+    return {.d1 = state.waveform_scale * (state.waveform_offset - state.waveform_slope / p3_per_ns),
+            .d3 = -p3_per_ns * state.waveform_scale * state.first_pole_weight / denom1,
+            .d5 = state.waveform_scale * (state.waveform_slope / p3_per_ns - state.waveform_offset + p3_per_ns * state.first_pole_weight / denom1),
+            .valid = true};
+  }
+  return {};
+}
+
+auto loadRampIntegral(const FastStaDmpDriverResult& state, const LoadRampCoefficients& coefficients, double t_ns, double p3_per_ns) -> std::pair<double, double>
+{
+  if (!coefficients.valid) {
+    return {0.0, 0.0};
+  }
+  const auto [d1, d3, d4, d5, valid] = coefficients;
+  const auto exp_p1 = DmpExp(-state.pole1_per_ns * t_ns);
+  if (state.algorithm == FastStaDmpAlgorithm::kPi) {
     const auto exp_p2 = DmpExp(-state.pole2_per_ns * t_ns);
     const auto exp_p3 = DmpExp(-p3_per_ns * t_ns);
     return {d1 + t_ns + d3 * exp_p1 + d4 * exp_p2 + d5 * exp_p3,
             1.0 - d3 * state.pole1_per_ns * exp_p1 - d4 * state.pole2_per_ns * exp_p2 - d5 * p3_per_ns * exp_p3};
   }
-  if (state.algorithm == FastStaDmpAlgorithm::kZeroNearCap) {
-    const auto denom1 = state.pole1_per_ns - p3_per_ns;
-    if (std::abs(denom1) <= kEpsilon || std::abs(p3_per_ns) <= kEpsilon) {
-      return {0.0, 0.0};
-    }
-    const auto d1 = state.waveform_scale * (state.waveform_offset - state.waveform_slope / p3_per_ns);
-    const auto d3 = -p3_per_ns * state.waveform_scale * state.first_pole_weight / denom1;
-    const auto d5 = state.waveform_scale * (state.waveform_slope / p3_per_ns - state.waveform_offset + p3_per_ns * state.first_pole_weight / denom1);
-    const auto exp_p1 = DmpExp(-state.pole1_per_ns * t_ns);
-    const auto exp_p3 = DmpExp(-p3_per_ns * t_ns);
-    return {d1 + t_ns + d3 * exp_p1 + d5 * exp_p3, 1.0 - d3 * state.pole1_per_ns * exp_p1 - d5 * p3_per_ns * exp_p3};
-  }
-  return {0.0, 0.0};
+  const auto exp_p3 = DmpExp(-p3_per_ns * t_ns);
+  return {d1 + t_ns + d3 * exp_p1 + d5 * exp_p3, 1.0 - d3 * state.pole1_per_ns * exp_p1 - d5 * p3_per_ns * exp_p3};
 }
 
-auto loadRampResponse(const FastStaDmpDriverResult& state, double t_ns, double p3_per_ns) -> std::pair<double, double>
+auto loadRampResponse(const FastStaDmpDriverResult& state, const LoadRampCoefficients& coefficients, double t_ns, double p3_per_ns) -> std::pair<double, double>
 {
   const auto t1_ns = t_ns - state.ramp_start_ns;
   if (t1_ns <= 0.0 || state.ramp_duration_ns <= kEpsilon) {
     return {0.0, 0.0};
   }
+  const auto [value, deriv] = loadRampIntegral(state, coefficients, t1_ns, p3_per_ns);
   if (t1_ns <= state.ramp_duration_ns) {
-    const auto [value, deriv] = loadRampIntegral(state, t1_ns, p3_per_ns);
     return {value / state.ramp_duration_ns, deriv / state.ramp_duration_ns};
   }
-  const auto [value, deriv] = loadRampIntegral(state, t1_ns, p3_per_ns);
-  const auto [dt_value, dt_deriv] = loadRampIntegral(state, t1_ns - state.ramp_duration_ns, p3_per_ns);
+  const auto [dt_value, dt_deriv] = loadRampIntegral(state, coefficients, t1_ns - state.ramp_duration_ns, p3_per_ns);
   return {(value - dt_value) / state.ramp_duration_ns, (deriv - dt_deriv) / state.ramp_duration_ns};
 }
 
-auto findLoadThresholdTime(const FastStaDmpDriverResult& state, double p3_per_ns, double threshold, double lower, double upper) -> std::optional<double>
+auto findLoadThresholdTime(const FastStaDmpDriverResult& state, const LoadRampCoefficients& coefficients, double p3_per_ns, double threshold, double lower,
+                           double upper) -> std::optional<double>
 {
   if (upper <= lower) {
     upper = lower + std::max(state.ramp_duration_ns, 1e-6);
   }
   return FindRoot(
       [&](double t, double& y_value, double& dy_value) -> void {
-        const auto [vl_value, dvl_dt] = loadRampResponse(state, t, p3_per_ns);
+        const auto [vl_value, dvl_dt] = loadRampResponse(state, coefficients, t, p3_per_ns);
         y_value = vl_value - threshold;
         dy_value = dvl_dt;
       },
@@ -169,6 +189,35 @@ auto FastStaDmpCeff::calcDriverTiming(const FastStaLibertyCell& driver_cell, con
   return solver.solve();
 }
 
+auto FastStaDmpCeff::sameLoadWaveform(const FastStaDmpDriverResult& lhs, const FastStaDmpDriverResult& rhs) -> bool
+{
+  const auto bits = [](const FastStaDmpDriverResult& state) {
+    const std::array values{state.driver_slew_ns,
+                            state.driver_waveform_delay_ns,
+                            state.driver_waveform_slew_ns,
+                            state.ramp_start_ns,
+                            state.ramp_duration_ns,
+                            state.near_cap_pf,
+                            state.far_cap_pf,
+                            state.rpi_ns_per_pf,
+                            state.rd_ns_per_pf,
+                            state.output_threshold,
+                            state.slew_lower_threshold,
+                            state.slew_upper_threshold,
+                            state.slew_derate,
+                            state.pole1_per_ns,
+                            state.pole2_per_ns,
+                            state.waveform_scale,
+                            state.waveform_offset,
+                            state.waveform_slope,
+                            state.first_pole_weight,
+                            state.second_pole_weight};
+    return std::bit_cast<std::array<std::uint64_t, values.size()>>(values);
+  };
+  return lhs.valid == rhs.valid && lhs.driver_waveform_valid == rhs.driver_waveform_valid && lhs.algorithm == rhs.algorithm && lhs.transition == rhs.transition
+         && lhs.driver_library_name == rhs.driver_library_name && bits(lhs) == bits(rhs);
+}
+
 auto FastStaDmpCeff::calcLoadDelaySlew(const FastStaDmpDriverResult& driver_timing, double elmore_delay_ns, const FastStaLibertyCell* load_cell)
     -> FastStaDmpLoadResult
 {
@@ -178,11 +227,13 @@ auto FastStaDmpCeff::calcLoadDelaySlew(const FastStaDmpDriverResult& driver_timi
 
   if (driver_timing.valid && driver_timing.driver_waveform_valid && elmore_ns > 0.0 && elmore_ns >= std::max(0.0, driver_timing.driver_slew_ns) * 1e-3) {
     const auto p3_per_ns = 1.0 / elmore_ns;
+    const auto coefficients = loadRampCoefficients(driver_timing, p3_per_ns);
     const auto upper = loadThresholdUpperBound(driver_timing, elmore_ns);
-    const auto load_delay = findLoadThresholdTime(driver_timing, p3_per_ns, driver_timing.output_threshold, driver_timing.ramp_start_ns, upper);
+    const auto load_delay = findLoadThresholdTime(driver_timing, coefficients, p3_per_ns, driver_timing.output_threshold, driver_timing.ramp_start_ns, upper);
     if (load_delay.has_value()) {
-      const auto tl = findLoadThresholdTime(driver_timing, p3_per_ns, driver_timing.slew_lower_threshold, driver_timing.ramp_start_ns, *load_delay);
-      const auto th = findLoadThresholdTime(driver_timing, p3_per_ns, driver_timing.slew_upper_threshold, *load_delay, upper);
+      const auto tl
+          = findLoadThresholdTime(driver_timing, coefficients, p3_per_ns, driver_timing.slew_lower_threshold, driver_timing.ramp_start_ns, *load_delay);
+      const auto th = findLoadThresholdTime(driver_timing, coefficients, p3_per_ns, driver_timing.slew_upper_threshold, *load_delay, upper);
       if (tl.has_value() && th.has_value()) {
         wire_delay_ns = *load_delay - driver_timing.driver_waveform_delay_ns;
         const auto waveform_slew_ns = (*th - *tl) / driver_timing.slew_derate;

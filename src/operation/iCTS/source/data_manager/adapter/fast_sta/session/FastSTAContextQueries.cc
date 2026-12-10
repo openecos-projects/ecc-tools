@@ -1035,6 +1035,11 @@ auto FastStaClockTimingView::nodeId(const std::string& name) const -> FastStaNod
   return _context->findNodeId(name);
 }
 
+auto FastStaClockTimingView::netId(const std::string& name) const -> FastStaNetId
+{
+  return _context->findNetId(name);
+}
+
 auto FastStaClockTimingView::visitSinks(const std::function<void(FastStaClockPinTiming)>& visit) const -> void
 {
   if (_scope != nullptr) {

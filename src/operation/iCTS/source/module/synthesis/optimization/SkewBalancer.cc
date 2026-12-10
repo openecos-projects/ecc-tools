@@ -27,6 +27,25 @@
 #include "Logger.hh"
 
 namespace icts::optimization {
+auto CollectDownsizeSubtreeStages(std::span<const Branch> branches, NodeId root, std::vector<NodeId>& stages) -> void
+{
+  stages.clear();
+  std::vector<NodeId> pending{root};
+  while (!pending.empty()) {
+    const auto id = pending.back();
+    pending.pop_back();
+    const auto& stage = branches[id];
+    for (const auto child : stage.driverData().children) {
+      if (branches[child].parent == id) {
+        pending.push_back(child);
+      }
+    }
+    if (stage.active && stage.driver() && stage.generated && stage.resize) {
+      stages.push_back(id);
+    }
+  }
+}
+
 namespace {
 
 auto towards(const Point<int>& from, const Point<int>& to, double fraction) -> Point<int>
@@ -57,16 +76,6 @@ auto hasFixedSubtreeBoundary(const ClockTreeModel& tree) -> bool
   for (const auto root : editableSubtreeRoots(tree)) {
     const auto parent = tree.nodes()[root].parent;
     if (parent != kNoNode && (tree.nodes()[parent].clock_gate || tree.nodes()[parent].parent != kNoNode)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-auto belongsToSubtree(const ClockTreeModel& tree, NodeId id, NodeId root) -> bool
-{
-  for (auto node = id; node != kNoNode; node = tree.nodes()[node].parent) {
-    if (node == root) {
       return true;
     }
   }
@@ -224,17 +233,15 @@ auto downsizeEarlyFrontier(ClockTreeModel& tree) -> void
     }
     return;
   }
+  std::vector<NodeId> subtree_stages;
   for (const auto root : editableSubtreeRoots(tree)) {
     const auto clock = tree.window(root);
     if (clock.skew() <= tree.environment().target_ns) {
       continue;
     }
     std::vector<std::pair<double, NodeId>> order;
-    for (const auto id : tree.stageIds()) {
-      const auto& stage = tree.nodes()[id];
-      if (!belongsToSubtree(tree, id, root) || !stage.generated || !stage.resize) {
-        continue;
-      }
+    CollectDownsizeSubtreeStages(tree.nodes(), root, subtree_stages);
+    for (const auto id : subtree_stages) {
       const auto branch = tree.window(id);
       bool early = false;
       for (std::size_t state = 2U; state < branch.min.size(); ++state) {

@@ -39,7 +39,8 @@ auto HasCompleteSinkTiming(const FastStaContext& context) -> bool;
 auto HasTimingPropagationState(const FastStaContext& context) -> bool;
 auto PropagateReadyQueue(FastStaContext& context, std::queue<FastStaNodeId>& ready_nodes, bool clock_only = false) -> void;
 auto CompactClockProjectionTiming(FastStaContext& context) -> void;
-auto PropagateDirtyClockProjection(FastStaContext& context, const FastStaContext& previous, const std::unordered_set<std::string>& dirty_nets) -> bool;
+auto PropagateDirtyClockProjection(FastStaContext& context, const FastStaContext& previous, const std::unordered_set<std::string>& dirty_nets,
+                                   std::vector<bool>* updated_scopes = nullptr) -> bool;
 auto SeedClockSources(FastStaContext& context) -> void;
 }  // namespace fast_sta
 }  // namespace icts

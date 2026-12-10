@@ -459,18 +459,24 @@ auto mayMerge(std::span<const ClockLoad> loads, const PlacedCluster& first, cons
   return merged.wire < separate.wire && arrival.permits(separate, merged);
 }
 
-auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clusters, std::size_t index, const LoadGroup& neighbors,
-                const DriverPlacement& placement, const RouteEstimator& routing, const ClusterLevelOptions& options, const LeafSizing& sizing,
-                bool all_terminal, const TrunkArrivalBudget& arrival, ClusterSites& sites, const PlacementBounds& limits, std::vector<LoadBoundsAndCap>& bounds)
-    -> bool
+struct Distribution
 {
-  auto& small = clusters[index];
+  std::vector<std::optional<PlacedCluster>> replacements;
+  std::vector<LoadBoundsAndCap> bounds;
+};
+
+auto priceDistribution(std::span<const ClockLoad> loads, const std::vector<PlacedCluster>& clusters, std::size_t index, const LoadGroup& neighbors,
+                       const DriverPlacement& placement, const RouteEstimator& routing, const ClusterLevelOptions& options, const LeafSizing& sizing,
+                       bool all_terminal, const TrunkArrivalBudget& arrival, const ClusterSites& sites, const PlacementBounds& limits,
+                       const std::vector<LoadBoundsAndCap>& bounds) -> std::optional<Distribution>
+{
+  const auto& small = clusters[index];
   const auto slots = std::accumulate(neighbors.begin(), neighbors.end(), std::size_t{0U}, [&](auto available, auto peer) -> std::size_t {
     const auto count = clusters[peer].members.size();
     return count == 0U ? available : available + options.max_fanout - count;
   });
   if (slots < small.members.size()) {
-    return false;
+    return std::nullopt;
   }
   std::vector<std::optional<PlacedCluster>> replacements(neighbors.size());
   std::vector<LoadBoundsAndCap> replacement_bounds(neighbors.size());
@@ -513,7 +519,7 @@ auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cl
       }
     }
     if (!added) {
-      return false;
+      return std::nullopt;
     }
   }
   if (!all_terminal || std::ranges::any_of(replacements, [&](const auto& replacement) -> bool {
@@ -525,7 +531,7 @@ auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cl
       // Dissolving this cluster eliminates its input from the parent net.
       const auto reach = nearestRemainingReach(loads, clusters, index, sites, routing);
       if (!reach) {
-        return false;
+        return std::nullopt;
       }
       separate.wire += *reach;
     }
@@ -542,25 +548,30 @@ auto distribute(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cl
       }
     }
     if (all_terminal ? LeafSizing::rejectMerge(separate, merged) : !consolidatesTrunk(separate, merged, arrival)) {
-      return false;
+      return std::nullopt;
     }
   }
+  return Distribution{std::move(replacements), std::move(replacement_bounds)};
+}
+
+auto commitDistribution(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clusters, std::size_t index, const LoadGroup& neighbors,
+                        bool all_terminal, ClusterSites& sites, std::vector<LoadBoundsAndCap>& bounds, Distribution trial) -> void
+{
   for (std::size_t i = 0U; i < neighbors.size(); ++i) {
-    auto& replacement = replacements[i];
+    auto& replacement = trial.replacements[i];
     if (replacement) {
       if (!all_terminal) {
         sites.remove({indexedPoint(clusterInput(loads, clusters[neighbors[i]]).access_geom.point), neighbors[i]});
         sites.insert({indexedPoint(clusterInput(loads, *replacement).access_geom.point), neighbors[i]});
       }
       clusters[neighbors[i]] = std::move(*replacement);
-      bounds[neighbors[i]] = replacement_bounds[i];
+      bounds[neighbors[i]] = trial.bounds[i];
     }
   }
   if (!all_terminal) {
-    sites.remove({indexedPoint(clusterInput(loads, small).access_geom.point), index});
+    sites.remove({indexedPoint(clusterInput(loads, clusters[index]).access_geom.point), index});
   }
-  small.members.clear();
-  return true;
+  clusters[index].members.clear();
 }
 
 auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clusters, const DriverPlacement& placement, const RouteEstimator& routing,
@@ -684,6 +695,12 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
     std::vector<std::size_t> written_at(clusters.size(), 0U);
     std::vector<std::optional<RepairTrial>> trials(parallel_pricing ? std::min(block_size, order.size()) : 0U);
     std::vector<std::exception_ptr> errors(trials.size());
+    std::vector<std::optional<Distribution>> distributions(trials.size());
+    std::vector<std::exception_ptr> distribution_errors(trials.size());
+    std::size_t last_site_write = 0U;
+    const auto can_distribute = [&](const PlacedCluster& cluster) {
+      return (all_terminal || cluster.driver) && !cluster.members.empty() && cluster.members.size() <= merge_threshold;
+    };
     const auto update_range = [&](std::size_t begin, std::size_t end) {
       const bool initial_can_merge = active > options.minimum_clusters;
       const bool speculate = parallel_pricing && end - begin > 1U && (!all_terminal || initial_can_merge);
@@ -694,11 +711,22 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
           auto& trial = trials[pos - begin];
           trial.reset();
           errors[pos - begin] = {};
+          distributions[pos - begin].reset();
+          distribution_errors[pos - begin] = {};
           if (!eligible(clusters[index].members.size())) {
             continue;
           }
           try {
-            trial = price(index, nearby_groups(index), initial_can_merge);
+            const auto nearby = nearby_groups(index);
+            trial = price(index, nearby, initial_can_merge);
+            if (!trial && initial_can_merge && can_distribute(clusters[index])) {
+              try {
+                distributions[pos - begin]
+                    = priceDistribution(loads, clusters, index, nearby, placement, routing, options, sizing, all_terminal, arrival, sites, limits, bounds);
+              } catch (...) {
+                distribution_errors[pos - begin] = std::current_exception();
+              }
+            }
           } catch (...) {
             errors[pos - begin] = std::current_exception();
           }
@@ -712,9 +740,10 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
         }
         const auto nearby = nearby_groups(index);
         const bool can_merge = active > options.minimum_clusters;
+        const bool stale = !speculate || can_merge != initial_can_merge || written_at[index] > begin
+                           || std::ranges::any_of(neighbors[index], [&](auto peer) { return written_at[peer] > begin; });
+        bool pair_committed = false;
         if (!all_terminal || can_merge) {
-          const bool stale = !speculate || can_merge != initial_can_merge || written_at[index] > begin
-                             || std::ranges::any_of(neighbors[index], [&](auto peer) { return written_at[peer] > begin; });
           if (!stale && errors[pos - begin]) {
             std::rethrow_exception(errors[pos - begin]);
           }
@@ -730,6 +759,8 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
             ++versions[identities[trial->peer]];
             written_at[trial->peer] = written_at[index] = pos + 1U;
             changed = true;
+            pair_committed = true;
+            last_site_write = pos + 1U;
             if (trial->receiver) {
               small = std::move(*trial->receiver);
               bounds[index] = summarizeBounds(loads, small.members);
@@ -745,8 +776,19 @@ auto repair(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& cluste
             }
           }
         }
-        if ((all_terminal || small.driver) && active > options.minimum_clusters && !small.members.empty() && small.members.size() <= merge_threshold
-            && distribute(loads, clusters, index, nearby, placement, routing, options, sizing, all_terminal, arrival, sites, limits, bounds)) {
+        if (active > options.minimum_clusters && can_distribute(small)) {
+          const bool refresh = stale || pair_committed || (!all_terminal && last_site_write > begin);
+          if (!refresh && distribution_errors[pos - begin]) {
+            std::rethrow_exception(distribution_errors[pos - begin]);
+          }
+          auto distribution
+              = refresh ? priceDistribution(loads, clusters, index, nearby, placement, routing, options, sizing, all_terminal, arrival, sites, limits, bounds)
+                        : std::move(distributions[pos - begin]);
+          if (!distribution) {
+            continue;
+          }
+          commitDistribution(loads, clusters, index, nearby, all_terminal, sites, bounds, std::move(*distribution));
+          last_site_write = pos + 1U;
           ++versions[identities[index]];
           written_at[index] = pos + 1U;
           for (const auto peer : nearby) {
@@ -830,14 +872,14 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
     LoadGroup members;
     std::shared_ptr<const DriverChoice> driver;
   };
-  using Prices = std::array<Price, 256U>;
+  using Prices = std::array<Price, 1024U>;
   const auto evaluate = [&](std::size_t index, const auto& read, Prices& prices) -> std::optional<ClusterPairTrial> {
     const auto price = [&](const LoadGroup& members) -> std::shared_ptr<const DriverChoice> {
       auto key = members.size();
       for (const auto id : members) {
         key ^= id + 0x9e3779b9U + (key << 6U) + (key >> 2U);
       }
-      auto& entry = prices[key % prices.size()];
+      auto& entry = prices[(key ^ (key >> 17U)) % prices.size()];
       if (entry.members != members) {
         auto driver
             = limits.excludes(summarizeBounds(loads, members), members.size()) ? std::nullopt : select(loads, members, placement, options.upstream_polarity);
@@ -931,16 +973,14 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
     std::optional<ClusterPairTrial> edit;
     boost::container::small_vector<std::pair<std::size_t, std::size_t>, 16U> reads;
     std::exception_ptr error;
-    bool priced = false;
+    std::size_t write_version = 0U;
   };
   const auto count = clusters.size();
-  const auto workers = std::min(count, Wrapper::queryParallelWorkerCount());
+  const auto workers = std::max<std::size_t>(1U, std::min(count, Wrapper::queryParallelWorkerCount()));
   std::vector<Trial> trials(count);
   std::vector<std::size_t> written_after(count);
   const auto price_start = std::chrono::steady_clock::now();
-
-  // A worker follows the greedy order within its spatial range. Its edits
-  // stay private and are visible to the later trials in that range.
+  // Each worker replays the greedy order within its own partition.
 #pragma omp parallel for schedule(static) num_threads(static_cast<int>(workers)) if (!omp_in_parallel() && workers > 1)
   for (std::size_t worker = 0U; worker < workers; ++worker) {
     const auto begin = count * worker / workers;
@@ -949,8 +989,8 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
     Prices prices;
     for (std::size_t index = begin; index < end; ++index) {
       auto& trial = trials[index];
+      trial.write_version = index + 1U;
       try {
-        trial.priced = true;
         trial.edit = evaluate(
             index,
             [&](std::size_t id) -> const PlacedCluster& {
@@ -961,31 +1001,33 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
             },
             prices);
         if (trial.edit) {
-          local_edits.insert_or_assign(index, std::pair{&trial.edit->donor, index + 1U});
-          local_edits.insert_or_assign(trial.edit->receiver, std::pair{&trial.edit->destination, index + 1U});
+          local_edits.insert_or_assign(index, std::pair{&trial.edit->donor, trial.write_version});
+          local_edits.insert_or_assign(trial.edit->receiver, std::pair{&trial.edit->destination, trial.write_version});
         }
       } catch (...) {
         trial.error = std::current_exception();
-        break;
       }
     }
   }
   const auto pricing_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - price_start).count();
   const auto commit_start = std::chrono::steady_clock::now();
+  std::size_t repriced = 0U;
+  std::size_t next_revision = count + 1U;
   Prices serial_prices;
-  std::size_t reruns = 0U;
   for (std::size_t index = 0U; index < count; ++index) {
     auto& trial = trials[index];
-    auto version = index + 1U;
-    if (!trial.priced || std::ranges::any_of(trial.reads, [&](const auto& read) { return written_after[read.first] != read.second; })) {
+    const bool valid = std::ranges::all_of(trial.reads, [&](const auto& read) { return written_after[read.first] == read.second; });
+    if (!valid) {
+      ++repriced;
       auto edit = evaluate(index, [&](std::size_t id) -> const PlacedCluster& { return clusters[id]; }, serial_prices);
+      // An identical edit keeps its promised version so other trials can
+      // still consume that result in the original sequential commit order.
       if (edit
           && (!trial.edit || trial.edit->receiver != edit->receiver || trial.edit->donor.members != edit->donor.members
               || trial.edit->destination.members != edit->destination.members)) {
-        version += count;
+        trial.write_version = next_revision++;
       }
       trial.edit = std::move(edit);
-      ++reruns;
     } else if (trial.error) {
       std::rethrow_exception(trial.error);
     }
@@ -993,11 +1035,11 @@ auto rebalance(std::span<const ClockLoad> loads, std::vector<PlacedCluster>& clu
       const auto peer = trial.edit->receiver;
       clusters[index] = std::move(trial.edit->donor);
       clusters[peer] = std::move(trial.edit->destination);
-      written_after[index] = version;
-      written_after[peer] = version;
+      written_after[index] = trial.write_version;
+      written_after[peer] = trial.write_version;
     }
   }
-  CTSLOG.info(Loc::current(), "Clock rebalance pricing: clusters=", count, ", reruns=", reruns, ", pricing_s=", pricing_s,
+  CTSLOG.info(Loc::current(), "Clock rebalance pricing: clusters=", count, ", reruns=", repriced, ", pricing_s=", pricing_s,
               ", ordered_commit_s=", std::chrono::duration<double>(std::chrono::steady_clock::now() - commit_start).count());
 }
 

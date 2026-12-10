@@ -76,7 +76,7 @@ class FastStaTiming
 
   static auto update(FastStaContext& context, bool defer_logic_timing = false, const FastStaContext* shared_live_graph = nullptr) -> bool;
   static auto updateClockProjection(FastStaContext& context, const FastStaContext& complete_source, const FastStaContext* previous = nullptr,
-                                    const std::unordered_set<std::string>* dirty_nets = nullptr) -> bool;
+                                    const std::unordered_set<std::string>* dirty_nets = nullptr, std::vector<bool>* updated_scopes = nullptr) -> bool;
   static auto captureLaunchClocks(const FastStaContext& context) -> FastStaLaunchClockSnapshot;
   static auto updateClockTopology(FastStaContext& context, const FastStaDirtyRegion& dirty_region,
                                   const FastStaLaunchClockSnapshot* previous_launch_clocks = nullptr,
