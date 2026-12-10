@@ -52,6 +52,19 @@ int main()
   if (std::filesystem::exists(out_dir / "missing.gdisplay"))
     return 1;
 
+  // Verify default mode emits binary layout.glayout and omits legacy layout.csv.
+  unsetenv("ECC_MAP_EXPORT_LAYOUT_CSV");
+  if (!ieval::writeMapLayoutCsv(out_dir.string(), 3, 2, 10, 100, 200, 125, 218)) {
+    ECCLOG.warn(ecc::Loc::current(), "default writeMapLayoutCsv returned false\n");
+    return 1;
+  }
+  if (!std::filesystem::exists(out_dir / "layout.glayout") || std::filesystem::exists(out_dir / "layout.csv")) {
+    ECCLOG.warn(ecc::Loc::current(), "default mode should write layout.glayout without layout.csv\n");
+    return 1;
+  }
+
+  // Exercise opt-in CSV export and atomic rollback invariants.
+  setenv("ECC_MAP_EXPORT_LAYOUT_CSV", "1", 1);
   const bool ok = ieval::writeMapLayoutCsv(out_dir.string(), 3, 2, 10, 100, 200, 125, 218);
   if (!ok) {
     ECCLOG.warn(ecc::Loc::current(), "writeMapLayoutCsv returned false\n");

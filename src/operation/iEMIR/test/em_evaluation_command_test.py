@@ -1,5 +1,6 @@
 """Exercise missing/invalid EM rule semantics through file import and real solves."""
 import csv
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,7 +25,8 @@ run_emir
 destroy_emir
 flow_exit
 ''')
-            result = subprocess.run([binary, "-script", str(script)], cwd=root,
+            full_env = {**os.environ, "ECC_EMIR_FULL_REPORTS": "1"}
+            result = subprocess.run([binary, "-script", str(script)], cwd=root, env=full_env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     universal_newlines=True)
             assert result.returncode == 0, result.stdout + result.stderr
@@ -48,7 +50,8 @@ run_emir
 destroy_emir
 flow_exit
 ''')
-            result = subprocess.run([binary, "-script", str(script)], cwd=root,
+            full_env = {**os.environ, "ECC_EMIR_FULL_REPORTS": "1"}
+            result = subprocess.run([binary, "-script", str(script)], cwd=root, env=full_env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     universal_newlines=True)
             assert result.returncode == 0, result.stdout + result.stderr

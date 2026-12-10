@@ -75,6 +75,7 @@ class PhysicalGraph
   const std::set<std::string>& get_ground_net_name_set() const { return _ground_net_name_set; }
   const std::unordered_map<std::string, std::string>& get_power_instance_pin_net_map() const { return _power_instance_pin_net_map; }
   const std::unordered_map<std::string, std::string>& get_ground_instance_pin_net_map() const { return _ground_instance_pin_net_map; }
+  const std::map<std::string, std::string>& get_non_routing_supply_pin_net_map() const { return _non_routing_supply_pin_net_map; }
   const std::set<std::string>& get_io_supply_terminal_set() const { return _io_supply_terminal_set; }
   const std::unordered_map<int32_t, std::vector<int32_t>>& get_component_net_id_map() const { return _component_net_id_map; }
   const std::unordered_map<int32_t, std::vector<PhysicalShapeRef>>& get_component_shape_ref_map() const { return _component_shape_ref_map; }

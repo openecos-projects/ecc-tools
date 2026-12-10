@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -182,12 +184,23 @@ auto Output::run(const std::string& save_dir) -> OutputSummary
 
   const auto paths = OutputPathResolver::resolvePaths(config, save_dir);
   const bool statistics_success = QorReport::write(*evaluation_state, paths.statistics_dir.string()) && writeClockTiming(CTSDM, paths.statistics_dir);
-  const auto drawing = DrawingBuilder::build(DrawingInput{
-      .design = &CTSDM.getDesign(),
-      .wrapper = &CTSDM.getWrapper(),
-      .clock_layout = &CTSDM.getClockLayout(),
-  });
-  const auto visualization_summary = Visualization::emit(paths.visualization_dir, config, drawing);
+  const char* vis_env = std::getenv("ECC_CTS_EXPORT_VIS");
+  const bool emit_vis
+      = vis_env != nullptr && (std::strcmp(vis_env, "1") == 0 || std::strcmp(vis_env, "true") == 0 || std::strcmp(vis_env, "TRUE") == 0);
+  VisualizationSummary visualization_summary{
+      .svg_success = true,
+      .gds_success = true,
+      .success = true,
+  };
+  if (emit_vis) {
+    const auto drawing = DrawingBuilder::build(DrawingInput{
+        .design = &CTSDM.getDesign(),
+        .wrapper = &CTSDM.getWrapper(),
+        .clock_layout = &CTSDM.getClockLayout(),
+    });
+    visualization_summary = Visualization::emit(paths.visualization_dir, config, drawing,
+                                                VisualizationConfig{.emit_svg = true, .emit_gds = true});
+  }
   const bool output_success = statistics_success && visualization_summary.success;
 
   auto summary = OutputSummary{
@@ -200,12 +213,13 @@ auto Output::run(const std::string& save_dir) -> OutputSummary
   EmitLogTable(Loc::current(), "CTS Report Artifacts", {"Artifact", "Path", "Status"},
                {{"Output Root", paths.output_root_dir.string(), summary.success ? "ready" : "incomplete"},
                 {"Statistics Directory", paths.statistics_dir.string(), summary.statistics_success ? "ready" : "failed"},
-                {"Visualization Directory", paths.visualization_dir.string(), visualization_summary.success ? "ready" : "failed"},
+                {"Visualization Directory", paths.visualization_dir.string(),
+                 emit_vis ? (visualization_summary.success ? "ready" : "failed") : "skipped (opt-in via ECC_CTS_EXPORT_VIS=1)"},
                 {"Wirelength Report", (paths.statistics_dir / "wirelength.rpt").string(), summary.statistics_success ? "written" : "failed"},
                 {"Cell Statistics Report", (paths.statistics_dir / "cell_stats.rpt").string(), summary.statistics_success ? "written" : "failed"},
                 {"Library Cell Distribution Report", (paths.statistics_dir / "lib_cell_dist.rpt").string(), summary.statistics_success ? "written" : "failed"},
-                {"SVG", paths.visualization_dir.string(), summary.svg_success ? "written" : "failed"},
-                {"GDS", paths.visualization_dir.string(), summary.gds_success ? "written" : "failed"}});
+                {"SVG", paths.visualization_dir.string(), emit_vis ? (summary.svg_success ? "written" : "failed") : "skipped"},
+                {"GDS", paths.visualization_dir.string(), emit_vis ? (summary.gds_success ? "written" : "failed") : "skipped"}});
   CTSLOG.info(Loc::current(), output_success ? "Completed CTS output" : "Completed CTS output with failure", monitor.getStatsInfo());
   return summary;
 }

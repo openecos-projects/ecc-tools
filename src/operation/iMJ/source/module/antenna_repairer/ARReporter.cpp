@@ -85,10 +85,46 @@ bool writeRepairOutputs(const ARSummary& summary, const std::string& report_path
   }
 
   if (!step_json_path.empty()) {
+    constexpr size_t kMaxStepPreviewDiodes = 100;
     const std::filesystem::path jpath(step_json_path);
     if (!ensureParentDir(jpath, "antenna repair step JSON")) {
       all_ok = false;
     } else {
+      auto build_diode_row = [](const ARPlacedDiode& d) -> nlohmann::json {
+        return nlohmann::json{
+            {"instance", d.instance_name},
+            {"master", d.master_name},
+            {"net", d.net_name},
+            {"target_pin", d.target_pin},
+            {"x_dbu", d.x_dbu},
+            {"y_dbu", d.y_dbu},
+            {"wire_segments_added", d.wire_segments_added},
+            {"vias_added", d.vias_added},
+        };
+      };
+
+      std::string detail_artifact;
+      if (summary.placed_diodes.size() > kMaxStepPreviewDiodes && !report_path.empty()) {
+        const std::filesystem::path detail_path = std::filesystem::path(report_path).parent_path() / "antenna_repair_diodes.json";
+        if (ensureParentDir(detail_path, "antenna repair diode detail JSON")) {
+          std::ofstream detail_stream(detail_path);
+          if (detail_stream.is_open()) {
+            detail_stream << "{\"schema_version\":1,\"placed_diodes_total\":" << summary.placed_diodes.size() << ",\"placed_diodes\":[";
+            for (size_t i = 0; i < summary.placed_diodes.size(); ++i) {
+              if (i > 0) {
+                detail_stream << ',';
+              }
+              detail_stream << '\n' << build_diode_row(summary.placed_diodes[i]).dump();
+            }
+            detail_stream << "\n]}\n";
+            detail_stream.close();
+            std::error_code ec;
+            const auto rel = std::filesystem::relative(detail_path, jpath.parent_path(), ec);
+            detail_artifact = (!ec && !rel.empty()) ? rel.generic_string() : detail_path.filename().string();
+          }
+        }
+      }
+
       nlohmann::json payload = {
           {"schema_version", 1},
           {"step", "antenna_repair"},
@@ -100,18 +136,15 @@ bool writeRepairOutputs(const ARSummary& summary, const std::string& report_path
             {"nets_unrepaired", summary.nets_unrepaired},
             {"iterations", summary.iterations},
             {"diode_masters_used", summary.diode_masters_used}}},
+          {"placed_diodes_total", summary.placed_diodes.size()},
+          {"placed_diodes_truncated", summary.placed_diodes.size() > kMaxStepPreviewDiodes},
           {"placed_diodes", nlohmann::json::array()}};
-      for (const ARPlacedDiode& d : summary.placed_diodes) {
-        payload["placed_diodes"].push_back({
-            {"instance", d.instance_name},
-            {"master", d.master_name},
-            {"net", d.net_name},
-            {"target_pin", d.target_pin},
-            {"x_dbu", d.x_dbu},
-            {"y_dbu", d.y_dbu},
-            {"wire_segments_added", d.wire_segments_added},
-            {"vias_added", d.vias_added},
-        });
+      if (!detail_artifact.empty()) {
+        payload["detail_artifact"] = detail_artifact;
+      }
+      const size_t preview_count = std::min(summary.placed_diodes.size(), kMaxStepPreviewDiodes);
+      for (size_t i = 0; i < preview_count; ++i) {
+        payload["placed_diodes"].push_back(build_diode_row(summary.placed_diodes[i]));
       }
       std::ofstream jstream(jpath);
       if (!jstream.is_open()) {

@@ -944,6 +944,7 @@ int main(int argc, char* argv[])
   EMIRDM.getConfig().ia_temp_directory_path = report_directory_path.string() + "/";
   EMIRDM.getConfig().gb_temp_directory_path = report_directory_path.string() + "/";
 
+  setenv("ECC_EMIR_FULL_REPORTS", "1", 1);
   bool is_pass = checkViaElectricalAndEMRules() && checkTinyEMValues() && checkEMStatesAndReports(report_directory_path) && checkInstancePowerReader(report_directory_path)
                  && checkTechnologyResistanceFormula()
                  && checkResistanceNetworkReader(report_directory_path)
@@ -987,6 +988,22 @@ int main(int argc, char* argv[])
             && checkReport((report_directory_path / "test_design.em.worst").string(), "#current")
             && checkReport((report_directory_path / "test_design.res_network").string(), "em_limit(A)")
             && checkReport((report_directory_path / "test_design.res_network").string(), "100000");
+
+  // Also verify default compact mode omits legacy full dumps while preserving core reports and .gdisplay assets.
+  unsetenv("ECC_EMIR_FULL_REPORTS");
+  std::filesystem::path compact_dir = std::filesystem::temp_directory_path() / "iemir_ir_em_compact_test";
+  std::filesystem::remove_all(compact_dir);
+  std::filesystem::create_directories(compact_dir);
+  EMIRDM.getConfig().er_temp_directory_path = compact_dir.string() + "/";
+  iemir::EMIRReporter::initInst();
+  EMIRER.report();
+  iemir::EMIRReporter::destroyInst();
+  is_pass = is_pass && std::filesystem::exists(compact_dir / "ir.rpt") && std::filesystem::exists(compact_dir / "em.rpt")
+            && std::filesystem::exists(compact_dir / "em_summary.csv") && std::filesystem::exists(compact_dir / "ir-0-nodes.gdisplay")
+            && !std::filesystem::exists(compact_dir / "ir_drop.json") && !std::filesystem::exists(compact_dir / "test_design.ir.worst")
+            && !std::filesystem::exists(compact_dir / "test_design.em.worst") && !std::filesystem::exists(compact_dir / "em_evaluation.csv")
+            && !std::filesystem::exists(compact_dir / "test_design.res_network");
+  std::filesystem::remove_all(compact_dir);
   std::filesystem::remove_all(report_directory_path);
 
   iemir::DataManager::destroyInst();

@@ -280,18 +280,9 @@ std::vector<Violation> LVSReporter::buildShortMarkerViolations()
   return violations;
 }
 
-std::vector<Shape> LVSReporter::getViolationComponentShapeList(const Violation& violation, int32_t component_id,
-                                                               std::unordered_set<int32_t>& emitted_power_open_component_set)
+std::vector<Shape> LVSReporter::getPowerOpenIslandShapeList(const Violation& violation, int32_t component_id) const
 {
   const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  const ViolationType type = violation.get_violation_type();
-  if (type != ViolationType::kPowerOpenVDD && type != ViolationType::kPowerOpenVSS) {
-    return physical_graph.get_component_shape_list(component_id);
-  }
-  if (emitted_power_open_component_set.insert(component_id).second) {
-    return physical_graph.get_component_shape_list(component_id);
-  }
-
   std::vector<Shape> island_shape_list;
   int32_t net_id = physical_graph.getNetId(violation.get_net_name());
   const NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_id);
@@ -326,6 +317,402 @@ std::vector<Shape> LVSReporter::getViolationComponentShapeList(const Violation& 
   return island_shape_list;
 }
 
+namespace {
+
+bool shapesOverlap2D(const Shape& first, const Shape& second)
+{
+  return first.get_ll_x() <= second.get_ur_x() && second.get_ll_x() <= first.get_ur_x()
+         && first.get_ll_y() <= second.get_ur_y() && second.get_ll_y() <= first.get_ur_y();
+}
+
+bool resolveShapeRef(const PhysicalGraph& physical_graph, const PhysicalShapeRef& shape_ref, Shape& out_shape)
+{
+  const NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(shape_ref.net_id);
+  if (routing_graph == nullptr) {
+    return false;
+  }
+  const auto& routing_shape_list = routing_graph->get_routing_shape_list();
+  if (shape_ref.routing_shape_idx < 0 || shape_ref.routing_shape_idx >= static_cast<int32_t>(routing_shape_list.size())) {
+    return false;
+  }
+  out_shape = routing_shape_list[shape_ref.routing_shape_idx].get_shape();
+  return true;
+}
+
+bool isSupplyNetId(const PhysicalGraph& physical_graph, int32_t net_id, std::unordered_map<int32_t, bool>& cache)
+{
+  auto cached = cache.find(net_id);
+  if (cached != cache.end()) {
+    return cached->second;
+  }
+  const auto& net_name = physical_graph.get_net_name(net_id);
+  const bool is_supply = physical_graph.get_power_net_name_set().contains(net_name)
+                         || physical_graph.get_ground_net_name_set().contains(net_name);
+  cache.emplace(net_id, is_supply);
+  return is_supply;
+}
+
+nlohmann::json buildNonRoutingSupplySummary(const PhysicalGraph& physical_graph)
+{
+  nlohmann::json by_net = nlohmann::json::object();
+  nlohmann::json by_pin = nlohmann::json::object();
+  const auto& non_routing_map = physical_graph.get_non_routing_supply_pin_net_map();
+  for (const auto& [terminal_name, net_name] : non_routing_map) {
+    by_net[net_name] = by_net.value(net_name, int64_t{0}) + 1;
+    const auto slash_pos = terminal_name.rfind('/');
+    const std::string pin_name = slash_pos == std::string::npos ? terminal_name : terminal_name.substr(slash_pos + 1);
+    by_pin[pin_name] = by_pin.value(pin_name, int64_t{0}) + 1;
+  }
+  return nlohmann::json{
+      {"total", static_cast<int64_t>(non_routing_map.size())},
+      {"by_net", std::move(by_net)},
+      {"by_pin", std::move(by_pin)},
+  };
+}
+
+}  // namespace
+
+LVSReporter::BoundedShapeSelection LVSReporter::selectViolationShapes(const Violation& violation,
+                                                                      std::unordered_set<int32_t>& emitted_power_open_component_set,
+                                                                      std::unordered_set<int32_t>& emitted_short_component_set) const
+{
+  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
+  const ViolationType type = violation.get_violation_type();
+  BoundedShapeSelection selection;
+  selection.shapes.reserve(std::min<size_t>(kMaxViolationShapes, 64));
+
+  auto record_bbox = [&](const Shape& shape) {
+    if (!selection.has_bbox) {
+      selection.has_bbox = true;
+      selection.min_ll_x = shape.get_ll_x();
+      selection.min_ll_y = shape.get_ll_y();
+      selection.max_ur_x = shape.get_ur_x();
+      selection.max_ur_y = shape.get_ur_y();
+      return;
+    }
+    selection.min_ll_x = std::min(selection.min_ll_x, shape.get_ll_x());
+    selection.min_ll_y = std::min(selection.min_ll_y, shape.get_ll_y());
+    selection.max_ur_x = std::max(selection.max_ur_x, shape.get_ur_x());
+    selection.max_ur_y = std::max(selection.max_ur_y, shape.get_ur_y());
+  };
+
+  auto push_shape = [&](int32_t comp_id, const Shape& shape) -> bool {
+    if (selection.shapes.size() >= kMaxViolationShapes) {
+      selection.truncated = true;
+      return false;
+    }
+    selection.shapes.emplace_back(comp_id, shape);
+    record_bbox(shape);
+    return true;
+  };
+
+  const auto& direct_shapes = violation.get_shape_list();
+  selection.total_shape_count += direct_shapes.size();
+  for (const Shape& shape : direct_shapes) {
+    if (!push_shape(-1, shape)) {
+      break;
+    }
+  }
+
+  std::unordered_map<int32_t, bool> supply_net_cache;
+  const auto& shape_ref_map = physical_graph.get_component_shape_ref_map();
+  const auto& fallback_shape_map = physical_graph.get_component_shape_map();
+
+  for (int32_t component_id : violation.get_component_id_list()) {
+    const bool is_power_open = (type == ViolationType::kPowerOpenVDD || type == ViolationType::kPowerOpenVSS);
+    if (is_power_open) {
+      const bool first_emission = emitted_power_open_component_set.insert(component_id).second;
+      if (!first_emission) {
+        std::vector<Shape> island_shapes = getPowerOpenIslandShapeList(violation, component_id);
+        selection.total_shape_count += island_shapes.size();
+        for (const Shape& shape : island_shapes) {
+          if (!push_shape(component_id, shape)) {
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (physical_graph.has_optimized_component_data()) {
+        auto ref_iter = shape_ref_map.find(component_id);
+        if (ref_iter == shape_ref_map.end()) {
+          continue;
+        }
+        const auto& refs = ref_iter->second;
+        selection.total_shape_count += refs.size();
+        if (refs.size() <= kMaxViolationShapes && selection.shapes.size() + refs.size() <= kMaxViolationShapes) {
+          Shape shape;
+          for (const PhysicalShapeRef& ref : refs) {
+            if (resolveShapeRef(physical_graph, ref, shape)) {
+              push_shape(component_id, shape);
+            }
+          }
+        } else {
+          selection.truncated = true;
+          // Prioritize the violation's own PG island shapes before filling remaining budget.
+          for (const Shape& shape : getPowerOpenIslandShapeList(violation, component_id)) {
+            if (!push_shape(component_id, shape)) {
+              break;
+            }
+          }
+          Shape shape;
+          for (const PhysicalShapeRef& ref : refs) {
+            if (selection.shapes.size() >= kMaxViolationShapes) {
+              break;
+            }
+            if (!isSupplyNetId(physical_graph, ref.net_id, supply_net_cache) && resolveShapeRef(physical_graph, ref, shape)) {
+              push_shape(component_id, shape);
+            }
+          }
+        }
+      } else {
+        auto iter = fallback_shape_map.find(component_id);
+        if (iter == fallback_shape_map.end()) {
+          continue;
+        }
+        selection.total_shape_count += iter->second.size();
+        for (const Shape& shape : iter->second) {
+          if (!push_shape(component_id, shape)) {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // RoutingShort (and any other component-backed violation): deduplicate shared components.
+    if (!emitted_short_component_set.insert(component_id).second) {
+      continue;
+    }
+
+    if (physical_graph.has_optimized_component_data()) {
+      auto ref_iter = shape_ref_map.find(component_id);
+      if (ref_iter == shape_ref_map.end()) {
+        continue;
+      }
+      const auto& refs = ref_iter->second;
+      selection.total_shape_count += refs.size();
+      if (refs.size() <= kMaxViolationShapes && selection.shapes.size() + refs.size() <= kMaxViolationShapes) {
+        Shape shape;
+        for (const PhysicalShapeRef& ref : refs) {
+          if (resolveShapeRef(physical_graph, ref, shape)) {
+            push_shape(component_id, shape);
+          }
+        }
+        continue;
+      }
+
+      selection.truncated = true;
+      const size_t remaining_budget = kMaxViolationShapes > selection.shapes.size() ? kMaxViolationShapes - selection.shapes.size() : 0;
+      if (remaining_budget == 0) {
+        continue;
+      }
+
+      size_t signal_count = 0;
+      size_t supply_count = 0;
+      for (const PhysicalShapeRef& ref : refs) {
+        if (isSupplyNetId(physical_graph, ref.net_id, supply_net_cache)) {
+          ++supply_count;
+        } else {
+          ++signal_count;
+        }
+      }
+
+      if (signal_count > 0 && supply_count > 0) {
+        // Signal net(s) shorted to PG mesh: keep signal shapes plus directly intersecting local PG shapes.
+        const size_t reserved_pg = std::min<size_t>(64, remaining_budget / 4 + 1);
+        const size_t signal_budget = remaining_budget > reserved_pg ? remaining_budget - reserved_pg : remaining_budget;
+
+        std::unordered_map<int32_t, std::vector<Shape>> signal_by_layer;
+        bool has_sig_bbox = false;
+        int32_t sig_min_x = 0;
+        int32_t sig_min_y = 0;
+        int32_t sig_max_x = 0;
+        int32_t sig_max_y = 0;
+        size_t added_signal = 0;
+        Shape shape;
+
+        for (const PhysicalShapeRef& ref : refs) {
+          if (added_signal >= signal_budget) {
+            break;
+          }
+          if (isSupplyNetId(physical_graph, ref.net_id, supply_net_cache)) {
+            continue;
+          }
+          if (!resolveShapeRef(physical_graph, ref, shape)) {
+            continue;
+          }
+          push_shape(component_id, shape);
+          ++added_signal;
+          signal_by_layer[shape.get_layer_idx()].push_back(shape);
+          if (!has_sig_bbox) {
+            has_sig_bbox = true;
+            sig_min_x = shape.get_ll_x();
+            sig_min_y = shape.get_ll_y();
+            sig_max_x = shape.get_ur_x();
+            sig_max_y = shape.get_ur_y();
+          } else {
+            sig_min_x = std::min(sig_min_x, shape.get_ll_x());
+            sig_min_y = std::min(sig_min_y, shape.get_ll_y());
+            sig_max_x = std::max(sig_max_x, shape.get_ur_x());
+            sig_max_y = std::max(sig_max_y, shape.get_ur_y());
+          }
+        }
+
+        if (has_sig_bbox) {
+          size_t added_pg = 0;
+          auto try_add_intersecting_pg = [&](bool allow_adjacent_layer) {
+            for (const PhysicalShapeRef& ref : refs) {
+              if (selection.shapes.size() >= kMaxViolationShapes) {
+                break;
+              }
+              if (!isSupplyNetId(physical_graph, ref.net_id, supply_net_cache)) {
+                continue;
+              }
+              if (!resolveShapeRef(physical_graph, ref, shape)) {
+                continue;
+              }
+              if (shape.get_ur_x() < sig_min_x || shape.get_ll_x() > sig_max_x || shape.get_ur_y() < sig_min_y
+                  || shape.get_ll_y() > sig_max_y) {
+                continue;
+              }
+              bool overlaps = false;
+              const int32_t layer_idx = shape.get_layer_idx();
+              for (int32_t delta = allow_adjacent_layer ? -1 : 0; delta <= (allow_adjacent_layer ? 1 : 0) && !overlaps; ++delta) {
+                auto layer_iter = signal_by_layer.find(layer_idx + delta);
+                if (layer_iter == signal_by_layer.end()) {
+                  continue;
+                }
+                for (const Shape& sig_shape : layer_iter->second) {
+                  if (shapesOverlap2D(shape, sig_shape)) {
+                    overlaps = true;
+                    break;
+                  }
+                }
+              }
+              if (overlaps) {
+                push_shape(component_id, shape);
+                ++added_pg;
+              }
+            }
+          };
+          try_add_intersecting_pg(false);
+          if (added_pg == 0) {
+            try_add_intersecting_pg(true);
+          }
+        }
+      } else {
+        // Either PG-to-PG short or large signal-to-signal short: find cross-net intersections, else round-robin across nets.
+        std::unordered_map<int32_t, std::vector<size_t>> net_ref_indices;
+        std::vector<int32_t> ordered_net_ids;
+        for (size_t idx = 0; idx < refs.size(); ++idx) {
+          auto [iter, inserted] = net_ref_indices.try_emplace(refs[idx].net_id);
+          if (inserted) {
+            ordered_net_ids.push_back(refs[idx].net_id);
+          }
+          iter->second.push_back(idx);
+        }
+
+        if (ordered_net_ids.size() >= 2) {
+          int32_t smallest_net_id = ordered_net_ids.front();
+          for (int32_t net_id : ordered_net_ids) {
+            if (net_ref_indices[net_id].size() < net_ref_indices[smallest_net_id].size()) {
+              smallest_net_id = net_id;
+            }
+          }
+          std::unordered_map<int32_t, std::vector<Shape>> anchor_by_layer;
+          bool has_anchor_bbox = false;
+          int32_t anchor_min_x = 0;
+          int32_t anchor_min_y = 0;
+          int32_t anchor_max_x = 0;
+          int32_t anchor_max_y = 0;
+          Shape shape;
+          const auto& anchor_indices = net_ref_indices[smallest_net_id];
+          const size_t anchor_limit = std::min<size_t>(anchor_indices.size(), 512);
+          for (size_t i = 0; i < anchor_limit; ++i) {
+            if (!resolveShapeRef(physical_graph, refs[anchor_indices[i]], shape)) {
+              continue;
+            }
+            anchor_by_layer[shape.get_layer_idx()].push_back(shape);
+            if (!has_anchor_bbox) {
+              has_anchor_bbox = true;
+              anchor_min_x = shape.get_ll_x();
+              anchor_min_y = shape.get_ll_y();
+              anchor_max_x = shape.get_ur_x();
+              anchor_max_y = shape.get_ur_y();
+            } else {
+              anchor_min_x = std::min(anchor_min_x, shape.get_ll_x());
+              anchor_min_y = std::min(anchor_min_y, shape.get_ll_y());
+              anchor_max_x = std::max(anchor_max_x, shape.get_ur_x());
+              anchor_max_y = std::max(anchor_max_y, shape.get_ur_y());
+            }
+          }
+          if (has_anchor_bbox) {
+            for (const PhysicalShapeRef& ref : refs) {
+              if (selection.shapes.size() >= kMaxViolationShapes) {
+                break;
+              }
+              if (ref.net_id == smallest_net_id || !resolveShapeRef(physical_graph, ref, shape)) {
+                continue;
+              }
+              if (shape.get_ur_x() < anchor_min_x || shape.get_ll_x() > anchor_max_x || shape.get_ur_y() < anchor_min_y
+                  || shape.get_ll_y() > anchor_max_y) {
+                continue;
+              }
+              auto layer_iter = anchor_by_layer.find(shape.get_layer_idx());
+              if (layer_iter == anchor_by_layer.end()) {
+                continue;
+              }
+              for (const Shape& anchor_shape : layer_iter->second) {
+                if (shapesOverlap2D(shape, anchor_shape)) {
+                  push_shape(component_id, anchor_shape);
+                  push_shape(component_id, shape);
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        // Fallback if no direct same-layer intersection was captured: round-robin across nets.
+        if (selection.shapes.empty()) {
+          Shape shape;
+          size_t round = 0;
+          bool progressed = true;
+          while (selection.shapes.size() < kMaxViolationShapes && progressed) {
+            progressed = false;
+            for (int32_t net_id : ordered_net_ids) {
+              const auto& indices = net_ref_indices[net_id];
+              if (round < indices.size()) {
+                progressed = true;
+                if (resolveShapeRef(physical_graph, refs[indices[round]], shape)) {
+                  if (!push_shape(component_id, shape)) {
+                    break;
+                  }
+                }
+              }
+            }
+            ++round;
+          }
+        }
+      }
+    } else {
+      auto iter = fallback_shape_map.find(component_id);
+      if (iter == fallback_shape_map.end()) {
+        continue;
+      }
+      selection.total_shape_count += iter->second.size();
+      for (const Shape& shape : iter->second) {
+        if (!push_shape(component_id, shape)) {
+          break;
+        }
+      }
+    }
+  }
+
+  return selection;
+}
+
 std::vector<const Violation*> LVSReporter::getViolationList(const std::vector<Violation>& marker_short_violation_list)
 {
   Summary& summary = LVSDM.getDatabase().get_summary();
@@ -354,6 +741,7 @@ void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::cha
 {
   std::ofstream* rpt_file = LVSUTIL.getOutputFileStream(lr_model.get_rpt_file_path());
   std::unordered_set<int32_t> emitted_power_open_component_set;
+  std::unordered_set<int32_t> emitted_short_component_set;
 
   *rpt_file << "iLVS Report\n\n";
   for (const fort::char_table& summary_table : summary_table_list) {
@@ -385,23 +773,28 @@ void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::cha
       *rpt_file << "Nets: " << getJoinedString(violation.get_related_net_name_list()) << "\n";
     }
     *rpt_file << "Terminals: " << getJoinedString(violation.get_terminal_name_list()) << "\n";
+    BoundedShapeSelection selection = selectViolationShapes(violation, emitted_power_open_component_set, emitted_short_component_set);
+    if (selection.total_shape_count > 0) {
+      *rpt_file << "Total Shapes: " << selection.total_shape_count << "\n";
+      *rpt_file << "Shapes Truncated: " << (selection.truncated ? "true" : "false") << "\n";
+    }
+    if (selection.has_bbox) {
+      *rpt_file << "BBox (DBU): " << selection.min_ll_x << " " << selection.min_ll_y << " " << selection.max_ur_x << " " << selection.max_ur_y << "\n";
+    }
     *rpt_file << "Coordinates (DBU)\n";
     *rpt_file << "Component Layer LLX LLY URX URY\n";
-    bool has_coordinate = false;
-    for (const Shape& shape : violation.get_shape_list()) {
-      *rpt_file << "- " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " " << shape.get_ur_y()
-                << "\n";
-      has_coordinate = true;
-    }
-    for (int32_t component_id : violation.get_component_id_list()) {
-      for (const Shape& shape : getViolationComponentShapeList(violation, component_id, emitted_power_open_component_set)) {
-        *rpt_file << component_id << " " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " "
-                  << shape.get_ur_y() << "\n";
-        has_coordinate = true;
-      }
-    }
-    if (!has_coordinate) {
+    if (selection.shapes.empty()) {
       *rpt_file << "None\n";
+    } else {
+      for (const auto& [comp_id, shape] : selection.shapes) {
+        if (comp_id < 0) {
+          *rpt_file << "- ";
+        } else {
+          *rpt_file << comp_id << " ";
+        }
+        *rpt_file << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " " << shape.get_ur_y()
+                  << "\n";
+      }
     }
   }
   LVSUTIL.closeFileStream(rpt_file);
@@ -460,6 +853,8 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
          {"total", row.get_total_num()}});
   }
 
+  const nlohmann::json non_routing_supply_summary = buildNonRoutingSupplySummary(physical_graph);
+
   std::optional<ecc::geometry::GeometryDisplayWriter> binary;
   auto write_display = [&](auto&& operation) {
     try {
@@ -476,18 +871,21 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
     auto binary_path = std::filesystem::path(lr_model.get_json_file_path());
     binary_path.replace_extension(".gdisplay");
     binary.emplace(binary_path,
-                   nlohmann::json{{"kind", "lvs"}, {"key", "lvs"}, {"label", "LVS violations"}, {"entity", entity_json}, {"connectivity", connectivity_json}},
+                   nlohmann::json{{"kind", "lvs"},
+                                  {"key", "lvs"},
+                                  {"label", "LVS violations"},
+                                  {"entity", entity_json},
+                                  {"connectivity", connectivity_json},
+                                  {"non_routing_supply_summary", non_routing_supply_summary}},
                    ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
   });
   auto close_file = [](std::ofstream* stream) { LVSUTIL.closeFileStream(stream); };
   std::unique_ptr<std::ofstream, decltype(close_file)> json_file(LVSUTIL.getOutputFileStream(lr_model.get_json_file_path()), close_file);
-  *json_file << "{\n";
-  *json_file << "  \"entity\": " << entity_json.dump(2) << ",\n";
-  *json_file << "  \"connectivity\": " << connectivity_json.dump(2) << ",\n";
-  nlohmann::json non_routing_supply = physical_graph.get_non_routing_supply_pin_net_map();
-  *json_file << "  \"non_routing_supply_terminals\": " << non_routing_supply.dump(2) << ",\n";
-  *json_file << "  \"violations\": [";
+  *json_file << "{\"entity\":" << entity_json.dump() << ",\"connectivity\":" << connectivity_json.dump()
+             << ",\"non_routing_supply_summary\":" << non_routing_supply_summary.dump()
+             << ",\"violation_count\":" << violation_list.size() << ",\"violations\":[";
   std::unordered_set<int32_t> emitted_power_open_component_set;
+  std::unordered_set<int32_t> emitted_short_component_set;
   for (int32_t violation_idx = 0; violation_idx < static_cast<int32_t>(violation_list.size()); violation_idx++) {
     const Violation& violation = *violation_list[violation_idx];
     nlohmann::json violation_json = {{"type", GetViolationTypeName()(violation.get_violation_type())},
@@ -503,13 +901,18 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
     if (!violation.get_related_net_name_list().empty()) {
       violation_json["nets"] = violation.get_related_net_name_list();
     }
-    for (const Shape& shape : violation.get_shape_list()) {
-      violation_json["shapes"].push_back(
-          {{"layer", shape.get_layer_idx()}, {"rect", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}});
+    BoundedShapeSelection selection = selectViolationShapes(violation, emitted_power_open_component_set, emitted_short_component_set);
+    violation_json["total_shape_count"] = selection.total_shape_count;
+    violation_json["shapes_truncated"] = selection.truncated;
+    if (selection.has_bbox) {
+      violation_json["bbox"] = {selection.min_ll_x, selection.min_ll_y, selection.max_ur_x, selection.max_ur_y};
     }
-    for (int32_t component_id : violation.get_component_id_list()) {
-      for (const Shape& shape : getViolationComponentShapeList(violation, component_id, emitted_power_open_component_set)) {
-        violation_json["shapes"].push_back({{"component", component_id},
+    for (const auto& [comp_id, shape] : selection.shapes) {
+      if (comp_id < 0) {
+        violation_json["shapes"].push_back(
+            {{"layer", shape.get_layer_idx()}, {"rect", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}});
+      } else {
+        violation_json["shapes"].push_back({{"component", comp_id},
                                             {"layer", shape.get_layer_idx()},
                                             {"rect", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}});
       }
@@ -519,13 +922,12 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
     }
     if (binary)
       write_display([&] { binary->record(violation_json); });
-    *json_file << "\n" << violation_json.dump(2);
+    *json_file << "\n" << violation_json.dump();
   }
   if (!violation_list.empty()) {
     *json_file << "\n";
   }
-  *json_file << "  ]\n";
-  *json_file << "}\n";
+  *json_file << "]}\n";
   json_file.reset();
   if (binary)
     write_display([&] { binary->finish(); });

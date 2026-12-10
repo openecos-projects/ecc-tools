@@ -126,7 +126,13 @@ TEST_F(SupplyFileTest, UnselectedRailsAreReportedButMissingDefContactsFail)
     }
   }
   const auto report = directory / "coverage.tsv";
+  unsetenv("ECC_EMIR_FULL_REPORTS");
   EXPECT_NO_THROW(reportSupplyCoverage(database, report.string()));
+  EXPECT_FALSE(std::filesystem::exists(report));
+  EXPECT_TRUE(std::filesystem::exists(directory / "coverage.rpt"));
+  setenv("ECC_EMIR_FULL_REPORTS", "1", 1);
+  EXPECT_NO_THROW(reportSupplyCoverage(database, report.string()));
+  unsetenv("ECC_EMIR_FULL_REPORTS");
   std::ifstream input(report);
   std::string contents((std::istreambuf_iterator<char>(input)), {});
   EXPECT_NE(contents.find("\tVI\tGI\t0\t0\n"), std::string::npos);
@@ -152,8 +158,13 @@ TEST_F(SupplyFileTest, ExploratoryModeReportsUnmappedPinsWithoutInventingCurrent
     auto& unmapped_graph = database.get_power_graph_map().at(missing);
     unmapped_graph.get_instance_pin_node_id_list_map().clear();
     const auto report = directory / "supply_coverage.tsv";
+    unsetenv("ECC_EMIR_FULL_REPORTS");
     EXPECT_THROW(reportSupplyCoverage(database, report.string()), std::runtime_error);
     EXPECT_NO_THROW(reportSupplyCoverage(database, report.string(), true));
+    EXPECT_FALSE(std::filesystem::exists(report));
+    setenv("ECC_EMIR_FULL_REPORTS", "1", 1);
+    EXPECT_NO_THROW(reportSupplyCoverage(database, report.string(), true));
+    unsetenv("ECC_EMIR_FULL_REPORTS");
 
     std::ifstream input(directory / "supply_coverage.rpt");
     std::map<std::string, double> summary;

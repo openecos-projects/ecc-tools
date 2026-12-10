@@ -141,9 +141,14 @@ void EMIRInterface::runEMIR()
   IRAnalyzer::initInst();
   EMIRIA.analyze();
   for (const auto* name : {"supply_coverage.tsv", "supply_coverage.rpt"}) {
-    std::filesystem::copy_file(std::filesystem::path(EMIRDM.getConfig().ia_temp_directory_path) / name,
-                              std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path) / name,
-                              std::filesystem::copy_options::overwrite_existing);
+    const auto source_path = std::filesystem::path(EMIRDM.getConfig().ia_temp_directory_path) / name;
+    const auto target_path = std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path) / name;
+    if (std::filesystem::exists(source_path)) {
+      std::filesystem::copy_file(source_path, target_path, std::filesystem::copy_options::overwrite_existing);
+    } else {
+      std::error_code ec;
+      std::filesystem::remove(target_path, ec);
+    }
   }
 
   EMAnalyzer::initInst();

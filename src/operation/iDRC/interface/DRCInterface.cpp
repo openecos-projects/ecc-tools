@@ -17,6 +17,9 @@
 
 #include "DRCInterface.hpp"
 
+#include <cstdlib>
+#include <cstring>
+
 #include "DataManager.hpp"
 #include "GDSPlotter.hpp"
 #include "IdbBlockages.h"
@@ -867,6 +870,8 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
   std::ofstream* violation_json_file = DRCUTIL.getOutputFileStream(violation_json_file_path);
   *violation_json_file << '[';
   bool is_first_violation = true;
+  size_t total_violations = 0;
+  std::map<std::string, std::map<std::string, int64_t>> distribution_counts;
   for (auto& [type, violation_list] : type_violation_map) {
     for (ids::Violation& violation : violation_list) {
       nlohmann::json violation_json;
@@ -880,7 +885,8 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
         const std::vector<int32_t>& routing_layer_idx_list = DRCDM.getAdjacentRoutingLayerIdxList(layer_idx);
         layer_idx = *std::min_element(routing_layer_idx_list.begin(), routing_layer_idx_list.end());
       }
-      violation_json["shape"] = {violation.ll_x, violation.ll_y, violation.ur_x, violation.ur_y, routing_layer_list[layer_idx].get_layer_name()};
+      const std::string& mapped_layer = routing_layer_list[layer_idx].get_layer_name();
+      violation_json["shape"] = {violation.ll_x, violation.ll_y, violation.ur_x, violation.ur_y, mapped_layer};
       for (int32_t net_idx : violation.violation_net_set) {
         violation_json["net"].push_back(getNetName(net_idx, idb_net_list, idb_special_net_list, "obs"));
       }
@@ -889,14 +895,35 @@ void DRCInterface::outputViolationJson(std::map<std::string, std::vector<ids::Vi
       }
       *violation_json_file << violation_json;
       is_first_violation = false;
+      ++total_violations;
+      ++distribution_counts[violation.violation_type][mapped_layer];
     }
   }
   *violation_json_file << ']';
   DRCUTIL.closeFileStream(violation_json_file);
+
+  // Also emit an O(rules * layers) summary so ECC can publish drc.step.json without parsing violation_map.json.
+  nlohmann::json distribution = nlohmann::json::object();
+  for (const auto& [type_name, layers] : distribution_counts) {
+    nlohmann::json layer_obj = nlohmann::json::object();
+    for (const auto& [layer_name, count] : layers) {
+      layer_obj[layer_name] = {{"number", count}};
+    }
+    distribution[type_name] = {{"layers", std::move(layer_obj)}};
+  }
+  std::string summary_file_path = DRCUTIL.getString(temp_directory_path, "drc_summary.json");
+  std::ofstream* summary_file = DRCUTIL.getOutputFileStream(summary_file_path);
+  nlohmann::json summary = {{"drc", {{"number", total_violations}, {"distribution", std::move(distribution)}}}};
+  *summary_file << summary.dump() << '\n';
+  DRCUTIL.closeFileStream(summary_file);
 }
 
 void DRCInterface::outputViolationFile(std::map<std::string, std::vector<ids::Violation>>& type_violation_map)
 {
+  const char* export_text = std::getenv("ECC_DRC_EXPORT_TEXT");
+  if (export_text == nullptr || (std::strcmp(export_text, "1") != 0 && std::strcmp(export_text, "true") != 0 && std::strcmp(export_text, "TRUE") != 0)) {
+    return;
+  }
   Monitor monitor;
   DRCLOG.info(Loc::current(), "Starting...");
 
