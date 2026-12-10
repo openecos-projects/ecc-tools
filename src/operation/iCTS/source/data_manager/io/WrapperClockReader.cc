@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <ranges>
 #include <string>
@@ -79,15 +80,6 @@ struct IdbClockNetPins
   std::vector<idb::IdbPin*> loads;
   // Non-driver top-level IO pins: connected to the net, never clock sinks.
   std::vector<idb::IdbPin*> ignore_loads;
-};
-
-struct CtsInstClassification
-{
-  InstType type = InstType::kUnknown;
-  std::string role = "unknown_boundary";
-  std::string reason = "unclassified";
-  std::string input_pin_name;
-  std::string output_pin_name;
 };
 
 auto appendUniqueIdbPin(std::vector<idb::IdbPin*>& pins, std::unordered_set<idb::IdbPin*>& seen_pins, idb::IdbPin* idb_pin) -> void
@@ -325,28 +317,10 @@ auto collectOutputPins(idb::IdbInstance* idb_inst) -> std::vector<idb::IdbPin*>
   return output_pins;
 }
 
-auto collectClockInputPins(idb::IdbInstance* idb_inst) -> std::vector<idb::IdbPin*>
-{
-  std::vector<idb::IdbPin*> clock_input_pins;
-  for (auto* idb_pin : collectInputPins(idb_inst)) {
-    auto* idb_net = idb_pin == nullptr ? nullptr : idb_pin->get_net();
-    if (idb_net != nullptr && idb_net->is_clock()) {
-      clock_input_pins.push_back(idb_pin);
-    }
-  }
-  return clock_input_pins;
-}
-
 auto isLibertyClockPin(idb::LibCell* lib_cell, idb::IdbPin* idb_pin) -> bool
 {
   auto* lib_port = findLibPort(lib_cell, idb_pin);
   return lib_port != nullptr && (lib_port->isClock() || lib_port->get_is_clock_pin());
-}
-
-auto isClockGateClockPin(idb::LibCell* lib_cell, idb::IdbPin* idb_pin) -> bool
-{
-  auto* lib_port = findLibPort(lib_cell, idb_pin);
-  return lib_port != nullptr && (lib_port->get_clock_gate_clock_pin() || lib_port->isClock());
 }
 
 auto isSequentialCheckClockPin(idb::LibCell* lib_cell, idb::IdbPin* idb_pin) -> bool
@@ -446,17 +420,6 @@ auto hasSequentialClockPinEvidence(idb::LibCell* lib_cell, idb::IdbPin* idb_pin)
          || (idb_pin != nullptr && idb_pin->is_flip_flop_clk());
 }
 
-auto classifySequentialInst(idb::LibCell* lib_cell, idb::IdbPin* primary_clock_pin) -> CtsInstClassification
-{
-  if (primary_clock_pin != nullptr && hasTransparentDataArcForClockPin(lib_cell, primary_clock_pin)) {
-    return {.type = InstType::kLatch, .role = "latch_sink", .reason = "liberty_latch_transparent_data_arc", .input_pin_name = {}, .output_pin_name = {}};
-  }
-  if (primary_clock_pin != nullptr && hasSequentialClockPinEvidence(lib_cell, primary_clock_pin)) {
-    return {.type = InstType::kFlipFlop, .role = "sequential_sink", .reason = "liberty_sequential_clock_pin", .input_pin_name = {}, .output_pin_name = {}};
-  }
-  return {.type = InstType::kFlipFlop, .role = "sequential_sink", .reason = "liberty_sequential_cell", .input_pin_name = {}, .output_pin_name = {}};
-}
-
 auto countDirectClockSinks(const Wrapper& wrapper, idb::IdbNet* idb_net) -> std::size_t
 {
   std::size_t sink_count = 0U;
@@ -492,78 +455,62 @@ auto hasClockSinkOutput(const Wrapper& wrapper, idb::LibCell* lib_cell, idb::Idb
   return false;
 }
 
-auto makeBoundaryClassification(const std::string& role, const std::string& reason) -> CtsInstClassification
+auto classifyCtsInstFromIdbInst(const Wrapper& wrapper, idb::IdbInstance* idb_inst,
+                                std::map<std::pair<idb::LibCell*, idb::IdbTerm*>, InstType>& sequential_types) -> InstType
 {
-  return CtsInstClassification{
-      .type = role == "clock_logic_boundary" ? InstType::kClockLogic : InstType::kBoundaryLoad,
-      .role = role,
-      .reason = reason,
-      .input_pin_name = {},
-      .output_pin_name = {},
-  };
-}
-
-auto classifyCtsInstFromIdbInst(const Wrapper& wrapper, idb::IdbInstance* idb_inst) -> CtsInstClassification
-{
-  if (idb_inst == nullptr) {
-    return {.type = InstType::kUnknown, .role = "unknown_boundary", .reason = "null_idb_inst", .input_pin_name = {}, .output_pin_name = {}};
-  }
   auto* cell_master = idb_inst->get_cell_master();
   if (cell_master != nullptr && cell_master->is_block()) {
-    return {.type = InstType::kMacroBlock, .role = "macro_clock_sink", .reason = "idb_macro_block", .input_pin_name = {}, .output_pin_name = {}};
+    return InstType::kMacroBlock;
   }
-
   if (cell_master != nullptr && cell_master->is_pad()) {
-    return {.type = InstType::kIoPad, .role = "io_pad", .reason = "idb_io_pad", .input_pin_name = {}, .output_pin_name = {}};
+    return InstType::kIoPad;
   }
 
   auto* lib_cell = findLibCell(wrapper, idb_inst);
-  const auto clock_input_pins = collectClockInputPins(idb_inst);
-  auto* primary_clock_pin = clock_input_pins.empty() ? nullptr : clock_input_pins.front();
-
   if (lib_cell != nullptr && lib_cell->isICG()) {
-    return {.type = InstType::kClockGate,
-            .role = "integrated_clock_gate",
-            .reason = primary_clock_pin == nullptr || isClockGateClockPin(lib_cell, primary_clock_pin) ? "liberty_clock_gate" : "liberty_clock_gate_cell",
-            .input_pin_name = {},
-            .output_pin_name = {}};
+    return InstType::kClockGate;
   }
-
+  idb::IdbPin* primary_clock_pin = nullptr;
+  std::size_t clock_inputs = 0U;
+  if (idb_inst->get_pin_list() != nullptr) {
+    for (auto* pin : idb_inst->get_pin_list()->get_pin_list()) {
+      if (isInputLike(pin) && pin->get_net() != nullptr && pin->get_net()->is_clock()) {
+        if (++clock_inputs == 1U) {
+          primary_clock_pin = pin;
+        } else {
+          break;
+        }
+      }
+    }
+  }
   if (lib_cell != nullptr && lib_cell->isSequentialCell()) {
-    return classifySequentialInst(lib_cell, primary_clock_pin);
+    if (primary_clock_pin == nullptr) {
+      return InstType::kFlipFlop;
+    }
+    const auto [type, inserted] = sequential_types.try_emplace(std::pair{lib_cell, primary_clock_pin->get_term()}, InstType::kFlipFlop);
+    if (inserted && hasTransparentDataArcForClockPin(lib_cell, primary_clock_pin)) {
+      type->second = InstType::kLatch;
+    }
+    return type->second;
   }
-
   if (lib_cell != nullptr && (lib_cell->isBuffer() || lib_cell->isInverter())) {
     idb::LibPort* input_port = nullptr;
     idb::LibPort* output_port = nullptr;
     lib_cell->bufferPorts(input_port, output_port);
-    auto* input_pin = resolveInstPinByLibPort(idb_inst, input_port);
-    auto* output_pin = resolveInstPinByLibPort(idb_inst, output_port);
-    if (input_pin != nullptr && output_pin != nullptr) {
-      return {.type = lib_cell->isBuffer() ? InstType::kBuffer : InstType::kInverter,
-              .role = lib_cell->isBuffer() ? "clock_buffer" : "clock_inverter",
-              .reason = lib_cell->isBuffer() ? "liberty_buffer" : "liberty_inverter",
-              .input_pin_name = termName(input_pin),
-              .output_pin_name = termName(output_pin)};
+    if (resolveInstPinByLibPort(idb_inst, input_port) != nullptr && resolveInstPinByLibPort(idb_inst, output_port) != nullptr) {
+      return lib_cell->isBuffer() ? InstType::kBuffer : InstType::kInverter;
     }
   }
-
-  if (clock_input_pins.size() > 1U) {
-    return {.type = InstType::kMux, .role = "clock_mux", .reason = "multi_clock_input_boundary", .input_pin_name = {}, .output_pin_name = {}};
+  if (clock_inputs > 1U) {
+    return InstType::kMux;
   }
-
   if (primary_clock_pin != nullptr && hasClockSinkOutput(wrapper, lib_cell, idb_inst, primary_clock_pin)) {
-    return makeBoundaryClassification("clock_logic_boundary", "clock_dependent_output_feeds_clock_sinks");
+    return InstType::kClockLogic;
   }
-
   if (idb_inst->is_flip_flop()) {
-    return {.type = InstType::kFlipFlop, .role = "sequential_sink", .reason = "idb_flip_flop", .input_pin_name = {}, .output_pin_name = {}};
+    return InstType::kFlipFlop;
   }
-
-  if (idb_inst->is_clock_instance()) {
-    return makeBoundaryClassification("clock_load_boundary", "clock_net_boundary_load");
-  }
-  return {.type = InstType::kUnknown, .role = "non_clock_unknown", .reason = "non_clock_unknown", .input_pin_name = {}, .output_pin_name = {}};
+  return idb_inst->is_clock_instance() ? InstType::kBoundaryLoad : InstType::kUnknown;
 }
 
 auto ctsPinFullName(idb::IdbPin* idb_pin, Inst* cts_inst) -> std::string
@@ -601,42 +548,54 @@ auto hasOverlappingExternalPadTerminal(idb::IdbNet* idb_net) -> bool
   if (idb_net == nullptr) {
     return false;
   }
-  auto* io_pins = idb_net->get_io_pins();
+  const auto& io_pins = idb_net->io_pins();
   auto* inst_pins = idb_net->get_instance_pin_list();
-  if (io_pins == nullptr || inst_pins == nullptr || io_pins->get_pin_list().size() != 1U || inst_pins->get_pin_list().size() != 1U) {
+  if (io_pins.size() != 1U || inst_pins == nullptr || inst_pins->get_pin_list().size() != 1U) {
     return false;
   }
-  auto* external_pin = io_pins->get_pin_list().front();
+  auto* external_pin = io_pins.front();
   auto* pad_pin = inst_pins->get_pin_list().front();
   if (external_pin == nullptr || pad_pin == nullptr) {
     return false;
   }
-  for (auto* ext_shape : external_pin->get_port_box_list()) {
-    if (ext_shape == nullptr || ext_shape->get_layer() == nullptr) {
-      continue;
+  bool overlaps = false;
+  external_pin->visit_port_shapes([&](const idb::IdbPin::PortShape& external) {
+    const auto* layer = external.shape->get_layer();
+    if (overlaps || layer == nullptr) {
+      return;
     }
-    const auto& ext_layer = ext_shape->get_layer()->get_name();
-    for (const auto* ext_rect : ext_shape->get_rect_list()) {
-      if (ext_rect == nullptr || ext_rect->get_width() <= 0 || ext_rect->get_height() <= 0) {
+    for (auto* rect : external.shape->get_rect_list()) {
+      if (rect == nullptr) {
         continue;
       }
-      for (auto* pad_shape : pad_pin->get_port_box_list()) {
-        if (pad_shape == nullptr || pad_shape->get_layer() == nullptr || pad_shape->get_layer()->get_name() != ext_layer) {
-          continue;
+      const auto ext_rect = external.transform(rect);
+      if (ext_rect.get_width() <= 0 || ext_rect.get_height() <= 0) {
+        continue;
+      }
+      pad_pin->visit_port_shapes([&](const idb::IdbPin::PortShape& pad) {
+        auto* pad_layer = pad.shape->get_layer();
+        if (overlaps || pad_layer == nullptr || pad_layer->get_name() != layer->get_name()) {
+          return;
         }
-        for (const auto* pad_rect : pad_shape->get_rect_list()) {
-          if (pad_rect == nullptr || pad_rect->get_width() <= 0 || pad_rect->get_height() <= 0) {
+        for (auto* shape_rect : pad.shape->get_rect_list()) {
+          if (shape_rect == nullptr) {
             continue;
           }
-          if (ext_rect->get_low_x() <= pad_rect->get_high_x() && pad_rect->get_low_x() <= ext_rect->get_high_x()
-              && ext_rect->get_low_y() <= pad_rect->get_high_y() && pad_rect->get_low_y() <= ext_rect->get_high_y()) {
-            return true;
+          const auto pad_rect = pad.transform(shape_rect);
+          if (pad_rect.get_width() > 0 && pad_rect.get_height() > 0 && ext_rect.get_low_x() <= pad_rect.get_high_x()
+              && pad_rect.get_low_x() <= ext_rect.get_high_x() && ext_rect.get_low_y() <= pad_rect.get_high_y()
+              && pad_rect.get_low_y() <= ext_rect.get_high_y()) {
+            overlaps = true;
+            return;
           }
         }
+      });
+      if (overlaps) {
+        return;
       }
     }
-  }
-  return false;
+  });
+  return overlaps;
 }
 
 auto logIgnoreLoad(const std::string& clock_name, const Net* cts_net, idb::IdbPin* idb_pin) -> void
@@ -1016,19 +975,26 @@ class Wrapper::CtsClockReader
       }
       driver->set_net(cts_net);
       cts_net->set_driver(driver);
+      auto connected = cts_net->get_loads();
+      connected.reserve(connected.size() + pins.loads.size());
+      std::unordered_set<Pin*> seen(connected.begin(), connected.end());
+      seen.reserve(connected.capacity());
       for (auto* idb_load : pins.loads) {
         auto* load = materializeTracedPin(idb_load);
         if (load == nullptr) {
           return false;
         }
         load->set_net(cts_net);
-        cts_net->add_load(load);
+        if (seen.insert(load).second) {
+          connected.push_back(load);
+        }
         // An unselected mux input still loads its physical net.
         if ((!explicit_inputs.contains(load) && !mode_selected_muxes.contains(load->get_inst()))
             || (load->get_inst() != nullptr && load->get_inst()->is_clock_gate())) {
           terminal_loads.push_back(load);
         }
       }
+      cts_net->set_loads(std::move(connected));
       for (auto* idb_ignore_pin : pins.ignore_loads) {
         if (!attachIgnoreLoad(clock_target.clock_name, cts_net, idb_ignore_pin)) {
           return false;
@@ -1038,7 +1004,7 @@ class Wrapper::CtsClockReader
         clock->add_net(cts_net);
       }
     }
-    clock->set_loads(terminal_loads);
+    clock->set_loads(std::move(terminal_loads));
     return true;
   }
 
@@ -1100,8 +1066,7 @@ class Wrapper::CtsClockReader
     }
     cts_inst->set_name(inst_name);
     cts_inst->set_cell_master(cell_master->get_name());
-    const auto classification = classifyCtsInstFromIdbInst(*_wrapper, idb_inst);
-    cts_inst->set_type(classification.type);
+    cts_inst->set_type(classifyCtsInstFromIdbInst(*_wrapper, idb_inst, _sequential_types));
     cts_inst->set_location(Wrapper::idbToCts(*coord));
     // Mirror the DEF's placement status so later passes can tell a cell they may move from one they
     // may not. A status with no CTS counterpart maps to kUnknown, and every caller treats that as
@@ -1260,6 +1225,7 @@ class Wrapper::CtsClockReader
   auto bindIdbInst(idb::IdbInstance* idb_inst, Inst* cts_inst) -> void { _wrapper->crossRef(idb_inst, cts_inst); }
   auto bindIdbNet(idb::IdbNet* idb_net, Net* cts_net) -> void { _wrapper->crossRef(idb_net, cts_net); }
 
+  std::map<std::pair<idb::LibCell*, idb::IdbTerm*>, InstType> _sequential_types;
   Wrapper* _wrapper = nullptr;
   Design* _design = nullptr;
 };

@@ -29,6 +29,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -40,7 +41,12 @@
 namespace icts {
 
 class Clock;
+class ClockGateResize;
 struct InstEditContext;
+
+namespace optimization {
+class ClockPlacementJournal;
+}
 
 struct DesignTopologyRetirementStatus
 {
@@ -49,6 +55,13 @@ struct DesignTopologyRetirementStatus
   std::string failure_reason;
 };
 struct SdcClockData;
+
+struct PreexistingPinBinding
+{
+  std::string net;
+  std::string special_net;
+  auto operator==(const PreexistingPinBinding&) const -> bool = default;
+};
 
 struct PreexistingInstEdit
 {
@@ -59,6 +72,11 @@ struct PreexistingInstEdit
   Point<int> new_location;
   std::optional<CellOrientation> original_orientation;
   std::optional<CellOrientation> new_orientation;
+  // Empty for ordinary mux normalization. Resize candidates carry the exact
+  // active arc and original iDB pin membership even for pins outside CTS.
+  std::string resize_input{};
+  std::string resize_output{};
+  std::map<std::string, PreexistingPinBinding> resize_pin_bindings{};
 };
 
 struct AbsorbedPreexistingInst
@@ -67,9 +85,27 @@ struct AbsorbedPreexistingInst
   std::set<std::string> pin_names;
 };
 
+struct ClockGateBufferMove
+{
+  std::string inst_name;
+  std::string master;
+  Point<int> original_origin;
+  Point<int> new_origin;
+  CellOrientation orientation;
+  std::map<std::string, std::string> pin_nets;
+};
+
+struct ClockGateResizeReceipt
+{
+  std::string gate;
+  std::vector<std::string> resized_instances;
+  std::vector<ClockGateBufferMove> buffer_moves;
+};
+
 struct PreexistingClockEdits
 {
   std::map<std::string, PreexistingInstEdit> inst_edits;
+  std::vector<ClockGateResizeReceipt> gate_resizes;
   std::map<std::string, AbsorbedPreexistingInst> absorbed_insts;
   std::set<std::string> absorbed_preexisting_net_names;
   std::set<std::string> rewired_preexisting_net_names;
@@ -91,13 +127,20 @@ class Design
 
   // Reset design data
   auto reset() -> void;
-  auto clone() const -> std::unique_ptr<Design>;
+  enum class ClockGraphClone
+  {
+    kRebuild,
+    // Use for unpublished edits that rebuild and validate the resulting graph.
+    kDeferRebuild,
+  };
+  auto clone(ClockGraphClone clock_graph = ClockGraphClone::kRebuild) const -> std::unique_ptr<Design>;
 
   // Getter
   auto get_clocks() const -> std::vector<Clock*>;
   auto hasNullClock() const -> bool;
   auto get_insts() const -> std::vector<Inst*>;
   auto get_pins() const -> std::vector<Pin*>;
+  auto containsPin(const Pin* pin) const -> bool { return _pin_full_name_by_pin.contains(pin); }
   auto get_nets() const -> std::vector<Net*>;
 
   // Adder
@@ -137,6 +180,10 @@ class Design
   static auto getPinFullName(const Pin* pin) -> std::string;
 
  private:
+  friend class ClockGateResize;
+  friend class optimization::ClockPlacementJournal;
+  auto stageClockGateResize(const Clock& clock, const PreexistingInstEdit& edit, bool gate, const std::map<std::string, Point<int>>& pin_locations) -> bool;
+
   friend struct DesignClockGraphTestAccess;
 
   auto removeInst(Inst* inst) -> void;
@@ -150,12 +197,12 @@ class Design
   std::vector<std::unique_ptr<Pin>> _pins;
   std::vector<std::unique_ptr<Net>> _nets;
   std::unordered_map<std::string, std::unordered_map<std::string, Clock*>> _clock_by_name_and_net;
-  std::unordered_map<std::string, Inst*> _inst_by_name;
   std::unordered_map<const Inst*, std::string> _inst_name_by_inst;
-  std::unordered_map<std::string, Pin*> _pin_by_full_name;
+  std::unordered_map<std::string_view, Inst*> _inst_by_name;
   std::unordered_map<const Pin*, std::string> _pin_full_name_by_pin;
-  std::unordered_map<std::string, Net*> _net_by_name;
+  std::unordered_map<std::string_view, Pin*> _pin_by_full_name;
   std::unordered_map<const Net*, std::string> _net_name_by_net;
+  std::unordered_map<std::string_view, Net*> _net_by_name;
   ClockDAG _clock_dag;
   bool _edit_constraints_resolved = false;
   std::set<std::string> _dont_touch_insts;

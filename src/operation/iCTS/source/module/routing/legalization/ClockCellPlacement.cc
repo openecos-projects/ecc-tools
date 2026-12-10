@@ -16,11 +16,20 @@
 // ***************************************************************************************
 #include "ClockCellPlacement.hh"
 
+#include <omp.h>
+
 #include <algorithm>
+#include <boost/geometry.hpp>
+#include <boost/geometry/index/rtree.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cstdint>
+#include <exception>
+#include <limits>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -42,6 +51,7 @@ struct CellBinding
   Pin* output;
 };
 using CellBindings = std::map<std::string, CellBinding>;
+using InputInstanceNames = boost::unordered_flat_set<std::string_view>;
 
 auto Failure(const std::string& reason) -> ClockCellPlacementPlan
 {
@@ -94,7 +104,158 @@ auto BindingUnchanged(const Design& design, const ClockCellPlacementUpdate& upda
 }
 }  // namespace
 
-auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const std::vector<ClockCellPlacementTarget>& targets) -> ClockCellPlacementPlan
+struct ClockPlacementCache::PlacementIndex
+{
+  using IndexPoint = boost::geometry::model::point<int, 2U, boost::geometry::cs::cartesian>;
+  using Box = boost::geometry::model::box<IndexPoint>;
+  using Entry = std::pair<Box, const PlacementInstance*>;
+  boost::geometry::index::rtree<Entry, boost::geometry::index::quadratic<16U>> boxes;
+
+  static auto box(const Rect<int>& rect) -> Box { return {{rect.get_min_x(), rect.get_min_y()}, {rect.get_max_x(), rect.get_max_y()}}; }
+
+  explicit PlacementIndex(std::span<const PlacementInstance> instances)
+  {
+    auto entries = instances | std::views::transform([](const auto& inst) { return Entry{box(inst.bounds), &inst}; });
+    boxes = decltype(boxes)(entries.begin(), entries.end());
+  }
+};
+
+auto ClockPlacementCache::environment(const Wrapper& wrapper) -> std::shared_ptr<const CellPlacementEnvironment>
+{
+  if (!_environment) {
+    if (auto environment = wrapper.queryClockPlacementEnvironment()) {
+      _environment = std::make_shared<const CellPlacementEnvironment>(std::move(*environment));
+    }
+  }
+  return _environment;
+}
+
+auto ClockPlacementCache::spatialEnvironment(const Wrapper& wrapper) -> std::shared_ptr<const CellPlacementEnvironment>
+{
+  if (_environment) {
+    return _environment;
+  }
+  if (!_spatial_environment) {
+    if (auto environment = wrapper.queryClockPlacementEnvironment(true)) {
+      _spatial_environment = std::make_shared<const CellPlacementEnvironment>(std::move(*environment));
+    }
+  }
+  return _spatial_environment;
+}
+
+auto ClockPlacementCache::prepared(const Wrapper& wrapper) -> std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>
+{
+  if (!_prepared) {
+    if (const auto input = spatialEnvironment(wrapper)) {
+      _prepared = LocalLegalization::prepareCellEnvironment(*input);
+    }
+  }
+  return _prepared;
+}
+
+auto ClockPlacementCache::unoccupied(const Wrapper& wrapper) -> std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>
+{
+  if (!_unoccupied) {
+    if (const auto input = environment(wrapper)) {
+      _unoccupied = LocalLegalization::prepareCellEnvironment({.core = input->core, .rows = input->rows, .blockages = input->blockages});
+    }
+  }
+  return _unoccupied;
+}
+
+auto ClockPlacementCache::nearby(const Wrapper& wrapper, const Rect<int>& bounds) -> std::vector<const PlacementInstance*>
+{
+  if (!_index) {
+    if (const auto input = environment(wrapper)) {
+      _index = std::make_shared<PlacementIndex>(input->placed_instances);
+    }
+  }
+  std::vector<const PlacementInstance*> result;
+  if (_index) {
+    auto item = _index->boxes.qbegin(boost::geometry::index::intersects(PlacementIndex::box(bounds)));
+    const auto end = _index->boxes.qend();
+    for (; item != end; ++item) {
+      result.push_back(item->second);
+    }
+  }
+  return result;
+}
+
+struct ClockPlacementCache::GeneratedPlacement
+{
+  const Design* design = nullptr;
+  std::vector<PlacementInstance> instances;
+  std::optional<PlacementIndex> index;
+  ClockCellPlacementStatus status;
+};
+
+auto ClockPlacementCache::nearbyGenerated(const Design& design, const Wrapper& wrapper, std::span<const Rect<int>> bounds,
+                                          std::vector<const PlacementInstance*>& overlaps) -> ClockCellPlacementStatus
+{
+  if (!_generated || _generated->design != &design) {
+    auto generated = std::make_shared<GeneratedPlacement>();
+    generated->design = &design;
+    CellBindings bindings;
+    generated->status = CollectGeneratedBindings(design, bindings);
+    if (generated->status.valid) {
+      generated->instances.reserve(bindings.size());
+      for (const auto& [name, binding] : bindings) {
+        const auto geometry = wrapper.queryClockBufferGeometry(binding.inst->get_cell_master(), binding.input->get_name(), binding.output->get_name());
+        const auto orientation = binding.inst->get_orientation();
+        const auto shape = geometry && orientation ? OrientClockCellGeometry(*geometry, *orientation) : std::nullopt;
+        const auto origin = binding.inst->get_location();
+        if (!shape || !PinsMatch(binding, *shape, origin)) {
+          generated->status = {.failure_reason = "clock_gate_neighbor_geometry_unavailable:" + name};
+          break;
+        }
+        generated->instances.push_back({.name = name,
+                                        .cell_master = binding.inst->get_cell_master(),
+                                        .origin = origin,
+                                        .orientation = *orientation,
+                                        .bounds = {origin.get_x(), origin.get_y(), origin.get_x() + shape->width_dbu, origin.get_y() + shape->height_dbu}});
+      }
+    }
+    if (generated->status.valid) {
+      generated->index.emplace(generated->instances);
+    }
+    _generated = std::move(generated);
+  }
+  if (!_generated->status.valid) {
+    return _generated->status;
+  }
+  for (const auto& target : bounds) {
+    auto item = _generated->index->boxes.qbegin(boost::geometry::index::intersects(PlacementIndex::box(target)));
+    const auto end = _generated->index->boxes.qend();
+    for (; item != end; ++item) {
+      const auto overlap = target.intersect(item->second->bounds);
+      if (overlap && overlap->get_min_x() < overlap->get_max_x() && overlap->get_min_y() < overlap->get_max_y()) {
+        overlaps.push_back(item->second);
+      }
+    }
+  }
+  std::ranges::sort(overlaps, {}, [](const auto* inst) -> const std::string& { return inst->name; });
+  const auto duplicate = std::ranges::unique(overlaps);
+  overlaps.erase(duplicate.begin(), duplicate.end());
+  return {.valid = true, .failure_reason = {}};
+}
+
+auto ClockPlacementCache::release() -> void
+{
+  _prepared.reset();
+  releaseInputInstances();
+}
+
+auto ClockPlacementCache::releaseInputInstances() -> void
+{
+  _index.reset();
+  _generated.reset();
+  _unoccupied.reset();
+  _spatial_environment.reset();
+  _environment.reset();
+}
+
+auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const std::vector<ClockCellPlacementTarget>& targets, bool reserve_placed_occupancy,
+                             ClockPlacementCache* cache) -> ClockCellPlacementPlan
 {
   if (targets.empty())
     return {.success = true, .failure_reason = {}, .updates = {}};
@@ -109,10 +270,16 @@ auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const
   for (const auto& target : targets)
     if (!bindings.contains(target.inst_name))
       return Failure("clock_cell_target_not_generated:" + target.inst_name);
-  auto environment = wrapper.queryClockPlacementEnvironment();
+  const auto& source_edits = design.preexisting_clock_edits();
+  const bool can_use_prepared = cache != nullptr && !reserve_placed_occupancy && targets.size() == bindings.size() && source_edits.absorbed_insts.empty()
+                                && source_edits.inst_edits.empty();
+  const auto spatial = can_use_prepared ? cache->spatialEnvironment(wrapper) : nullptr;
+  const auto cached = !spatial && cache != nullptr ? cache->environment(wrapper) : nullptr;
+  const bool use_prepared = spatial != nullptr;
+  auto environment
+      = use_prepared ? std::optional<CellPlacementEnvironment>{std::in_place} : (cached ? std::optional{*cached} : wrapper.queryClockPlacementEnvironment());
   if (!environment.has_value())
     return Failure("clock_cell_placement_environment_unavailable");
-  const auto& source_edits = design.preexisting_clock_edits();
   std::erase_if(environment->placed_instances, [&](const auto& instance) -> bool {
     return source_edits.absorbed_insts.contains(instance.name) || source_edits.inst_edits.contains(instance.name);
   });
@@ -132,11 +299,17 @@ auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const
          .orientation = *edit.new_orientation,
          .bounds = {origin.get_x(), origin.get_y(), origin.get_x() + oriented->footprint.width_dbu, origin.get_y() + oriented->footprint.height_dbu}});
   }
-  std::unordered_set<std::string> originals;
-  originals.reserve(environment->input_instance_names.size());
-  for (const auto& name : environment->input_instance_names)
+  InputInstanceNames originals;
+  const auto& input_names = use_prepared ? spatial->input_instance_names : environment->input_instance_names;
+  originals.reserve(input_names.size());
+  for (const auto& name : input_names)
     if (!originals.insert(name).second)
       return Failure("clock_cell_input_identity_ambiguous:" + name);
+  if (reserve_placed_occupancy) {
+    for (auto& occupant : environment->placed_instances) {
+      occupant.hard_obstacle = true;
+    }
+  }
   using GeometryKey = std::tuple<std::string, std::string, std::string>;
   std::map<GeometryKey, ClockCellGeometry> geometry_cache;
   const auto geometry_for = [&](const CellBinding& binding) -> const ClockCellGeometry* {
@@ -167,9 +340,13 @@ auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const
          .cell_master = binding.inst->get_cell_master(),
          .origin = origin,
          .orientation = *facing,
-         .bounds = Rect<int>(origin.get_x(), origin.get_y(), origin.get_x() + oriented->width_dbu, origin.get_y() + oriented->height_dbu)});
+         .bounds = Rect<int>(origin.get_x(), origin.get_y(), origin.get_x() + oriented->width_dbu, origin.get_y() + oriented->height_dbu),
+         .hard_obstacle = reserve_placed_occupancy});
   }
-  LocalLegalization::CellProblem problem{.environment = std::move(*environment), .cells = {}, .prepared_environment = {}, .additional_reserved_rects = {}};
+  LocalLegalization::CellProblem problem{.environment = std::move(*environment),
+                                         .cells = {},
+                                         .prepared_environment = use_prepared ? cache->prepared(wrapper) : nullptr,
+                                         .additional_reserved_rects = {}};
   ClockCellPlacementPlan plan;
   for (const auto& target : targets) {
     const auto& binding = bindings.at(target.inst_name);
@@ -211,6 +388,152 @@ auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const
   return plan;
 }
 
+auto ValidateClockGateResizePlacements(const Design& design, const Wrapper& wrapper, const std::vector<PreexistingInstEdit>& edits,
+                                       std::vector<std::string>* overlapping_buffers, ClockPlacementCache* cache) -> ClockCellPlacementStatus
+{
+  if (overlapping_buffers != nullptr) {
+    overlapping_buffers->clear();
+  }
+  const auto cached = cache == nullptr ? nullptr : cache->environment(wrapper);
+  if (edits.empty()) {
+    return {.failure_reason = "clock_gate_placement_environment_unavailable"};
+  }
+  const bool local_occupancy = cached && std::ranges::none_of(cached->blockages, [](const auto& blockage) { return blockage.max_density.has_value(); });
+  auto environment
+      = local_occupancy ? std::optional<CellPlacementEnvironment>{std::in_place} : (cached ? std::optional{*cached} : wrapper.queryClockPlacementEnvironment());
+  if (!environment) {
+    return {.failure_reason = "clock_gate_placement_environment_unavailable"};
+  }
+  const auto& fences = local_occupancy ? cached->fence_regions : environment->fence_regions;
+  const auto& existing = design.preexisting_clock_edits();
+  const auto is_target = [&](const auto& name) -> bool { return std::ranges::find(edits, name, &PreexistingInstEdit::inst_name) != edits.end(); };
+  const auto unchanged_occupant
+      = [&](const auto& name) { return !is_target(name) && !existing.absorbed_insts.contains(name) && !existing.inst_edits.contains(name); };
+  std::erase_if(environment->placed_instances, [&](const auto& inst) { return !unchanged_occupant(inst.name); });
+  for (auto& occupant : environment->placed_instances) {
+    occupant.hard_obstacle = true;
+  }
+  const auto reserve
+      = [&](const std::string& name, const std::string& master, const Point<int>& origin, const ClockCellGeometry& shape, CellOrientation orientation) -> void {
+    environment->placed_instances.push_back({.name = name,
+                                             .cell_master = master,
+                                             .origin = origin,
+                                             .orientation = orientation,
+                                             .bounds = {origin.get_x(), origin.get_y(), origin.get_x() + shape.width_dbu, origin.get_y() + shape.height_dbu},
+                                             .hard_obstacle = true});
+  };
+  for (const auto& [name, edit] : existing.inst_edits) {
+    if (is_target(name)) {
+      continue;
+    }
+    const auto geometry = wrapper.queryCellMasterGeometry(edit.new_master);
+    const auto oriented = geometry && edit.new_orientation ? geometry->oriented(*edit.new_orientation) : std::nullopt;
+    if (!oriented) {
+      return {.failure_reason = "clock_gate_neighbor_geometry_unavailable:" + name};
+    }
+    reserve(name, edit.new_master, edit.new_location, oriented->footprint, *edit.new_orientation);
+  }
+  std::vector<Rect<int>> target_bounds;
+  for (const auto& edit : edits) {
+    const auto geometry = wrapper.queryCellMasterGeometry(edit.new_master);
+    const auto shape = geometry && edit.new_orientation ? geometry->oriented(*edit.new_orientation) : std::nullopt;
+    if (!shape) {
+      return {.failure_reason = "clock_gate_target_geometry_unavailable:" + edit.inst_name};
+    }
+    target_bounds.emplace_back(edit.new_location, edit.new_location + Point<int>{shape->footprint.width_dbu, shape->footprint.height_dbu});
+  }
+  if (local_occupancy) {
+    std::vector<const PlacementInstance*> overlaps;
+    if (auto status = cache->nearbyGenerated(design, wrapper, target_bounds, overlaps); !status.valid) {
+      return status;
+    }
+    for (const auto* occupant : overlaps) {
+      environment->placed_instances.push_back(*occupant);
+      if (overlapping_buffers != nullptr) {
+        overlapping_buffers->push_back(occupant->name);
+      }
+    }
+  } else {
+    CellBindings bindings;
+    if (auto status = CollectGeneratedBindings(design, bindings); !status.valid) {
+      return status;
+    }
+    for (const auto& [name, binding] : bindings) {
+      const auto geometry = wrapper.queryClockBufferGeometry(binding.inst->get_cell_master(), binding.input->get_name(), binding.output->get_name());
+      const auto orientation = binding.inst->get_orientation();
+      const auto shape = geometry && orientation ? OrientClockCellGeometry(*geometry, *orientation) : std::nullopt;
+      if (!shape || !PinsMatch(binding, *shape, binding.inst->get_location())) {
+        return {.failure_reason = "clock_gate_neighbor_geometry_unavailable:" + name};
+      }
+      reserve(name, binding.inst->get_cell_master(), binding.inst->get_location(), *shape, *orientation);
+      if (overlapping_buffers != nullptr) {
+        const auto& bounds = environment->placed_instances.back().bounds;
+        if (std::ranges::any_of(target_bounds, [&](const auto& target) -> bool {
+              const auto overlap = target.intersect(bounds);
+              return overlap && overlap->get_min_x() < overlap->get_max_x() && overlap->get_min_y() < overlap->get_max_y();
+            })) {
+          overlapping_buffers->push_back(name);
+        }
+      }
+    }
+  }
+  if (overlapping_buffers != nullptr && !overlapping_buffers->empty()) {
+    return {.failure_reason = "clock_gate_generated_overlap"};
+  }
+
+  // Each target's own fence is available to it. All other fences and all
+  // already placed cells reserve physical space.
+  for (std::size_t target = 0U; target < edits.size(); ++target) {
+    const auto& edit = edits[target];
+    const auto geometry = wrapper.queryCellMasterGeometry(edit.new_master);
+    const auto shape = geometry && edit.new_orientation ? geometry->oriented(*edit.new_orientation) : std::nullopt;
+    const auto fence = wrapper.queryInstFenceRects(edit.inst_name);
+    if (!shape || !fence) {
+      return {.failure_reason = "clock_gate_target_geometry_unavailable:" + edit.inst_name};
+    }
+    std::vector<Rect<int>> reserved;
+    for (const auto& region : fences) {
+      if (std::ranges::find(region.inst_names, edit.inst_name) == region.inst_names.end()) {
+        reserved.insert(reserved.end(), region.rects.begin(), region.rects.end());
+      }
+    }
+    LocalLegalization::CellProblem problem{
+        .environment = {},
+        .cells = {{.name = edit.inst_name,
+                   .desired_output = edit.new_location,
+                   .geometry = geometry->footprint,
+                   .required_pose = LocalLegalization::CellPose(edit.new_location, edit.new_orientation),
+                   .allowed_region_rects = *fence}},
+        .prepared_environment = {},
+        .additional_reserved_rects = {},
+    };
+    if (local_occupancy) {
+      const auto& bounds = target_bounds[target];
+      for (const auto* occupant : cache->nearby(wrapper, bounds)) {
+        if (unchanged_occupant(occupant->name)) {
+          reserved.push_back(occupant->bounds);
+        }
+      }
+      for (const auto& occupant : environment->placed_instances) {
+        if (occupant.bounds.intersect(bounds)) {
+          reserved.push_back(occupant.bounds);
+        }
+      }
+      problem.prepared_environment = cache->unoccupied(wrapper);
+      problem.additional_reserved_rects = std::move(reserved);
+    } else {
+      problem.environment = *environment;
+      problem.environment.reserved_rects = std::move(reserved);
+    }
+    const auto plan = LocalLegalization::planCellAnchors(problem);
+    if (!plan.success) {
+      return {.failure_reason = plan.failure_reason};
+    }
+    reserve(edit.inst_name, edit.new_master, edit.new_location, shape->footprint, *edit.new_orientation);
+  }
+  return {.valid = true, .failure_reason = {}};
+}
+
 auto ApplyClockCellPlacementPlan(Design& design, const ClockCellPlacementPlan& plan) -> ClockCellPlacementStatus
 {
   if (!plan.success)
@@ -243,7 +566,7 @@ auto ValidateClockCellPlacements(const Design& design, const Wrapper& wrapper, c
 {
   if (inst_names.empty())
     return {.valid = true, .failure_reason = {}};
-  auto environment = wrapper.queryClockPlacementEnvironment();
+  auto environment = wrapper.queryClockPlacementEnvironment(true);
   if (!environment.has_value())
     return {.failure_reason = "clock_cell_placement_environment_unavailable"};
   CellBindings bindings;
@@ -251,9 +574,13 @@ auto ValidateClockCellPlacements(const Design& design, const Wrapper& wrapper, c
   if (!collected.valid)
     return collected;
   LocalLegalization::CellProblem problem{.environment = std::move(*environment), .cells = {}, .prepared_environment = {}, .additional_reserved_rects = {}};
+  InputInstanceNames originals;
+  const auto& input_names = problem.environment.input_instance_names;
+  originals.reserve(input_names.size());
+  originals.insert(input_names.begin(), input_names.end());
   problem.cells.reserve(inst_names.size());
   for (const auto& name : inst_names) {
-    if (std::ranges::find(problem.environment.input_instance_names, name) != problem.environment.input_instance_names.end())
+    if (originals.contains(name))
       return {.failure_reason = "clock_cell_input_object_collision:" + name};
     const auto* inst = design.findInst(name);
     const auto found = bindings.find(name);
@@ -270,6 +597,50 @@ auto ValidateClockCellPlacements(const Design& design, const Wrapper& wrapper, c
                              .desired_output = binding.output->get_location(),
                              .geometry = *geometry,
                              .required_pose = LocalLegalization::CellPose(inst->get_location(), inst->get_orientation())});
+  }
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+  if (workers > 1 && inst_names.size() >= 128U && std::ranges::is_sorted(inst_names) && std::ranges::adjacent_find(inst_names) == inst_names.end()) {
+    problem.prepared_environment = LocalLegalization::prepareCellEnvironment(problem.environment);
+    std::vector<LocalLegalization::CellOutput> outputs(workers);
+    std::vector<std::exception_ptr> errors(workers);
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel())
+    for (int worker = 0; worker < workers; ++worker) {
+      const auto begin = problem.cells.size() * worker / workers;
+      const auto end = problem.cells.size() * (worker + 1) / workers;
+      try {
+        LocalLegalization::CellProblem batch{.environment = {},
+                                             .cells = {problem.cells.begin() + begin, problem.cells.begin() + end},
+                                             .prepared_environment = problem.prepared_environment,
+                                             .additional_reserved_rects = {}};
+        outputs[worker] = LocalLegalization::checkCellAnchors(batch);
+      } catch (...) {
+        errors[worker] = std::current_exception();
+      }
+    }
+    for (const auto& error : errors) {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+    std::size_t checked = 0U;
+    auto displacement = decltype(outputs.front().total_displacement){};
+    bool valid = true;
+    for (const auto& output : outputs) {
+      if (!output.success || displacement > std::numeric_limits<decltype(displacement)>::max() - output.total_displacement) {
+        valid = false;
+        break;
+      }
+      displacement += output.total_displacement;
+      for (const auto& pose : output.placements) {
+        if (!PinsMatch(bindings.at(inst_names[checked++]), pose.geometry, pose.origin)) {
+          valid = false;
+        }
+      }
+    }
+    if (valid && checked == inst_names.size()) {
+      return {.valid = true, .failure_reason = {}};
+    }
+    // Retry through the whole-batch path to keep its diagnostic precedence.
   }
   const auto placement = LocalLegalization::checkCellAnchors(problem);
   if (!placement.success)

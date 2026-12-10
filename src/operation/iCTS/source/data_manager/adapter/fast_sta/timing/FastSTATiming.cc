@@ -44,8 +44,10 @@
 #include "FastSTADirtyRegion.hh"
 #include "FastSTALogicAnalysis.hh"
 #include "FastSTAParasitics.hh"
+#include "Logger.hh"
 #include "TimingConstraints.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
+#include "utility/Utility.hh"
 
 namespace icts {
 
@@ -69,34 +71,38 @@ auto launchClockWaveform(const FastStaContext& context, FastStaNodeId id) -> Fas
     return result;
   const auto& node = context.nodes[id];
   result.active = node.domain == FastStaNodeDomain::kClock && !node.clock_inactive;
-  result.scalar_valid = node.timing.valid;
+  result.scalar_valid = node.clockTiming().valid;
   for (std::size_t analysis = 0U; analysis < 2U; ++analysis)
     for (std::size_t edge = 0U; edge < 2U; ++edge) {
-      const auto& state = analysis == 0U ? node.early_timing[edge] : node.late_timing[edge];
+      const auto& state = analysis == 0U ? node.side().early_timing[edge] : node.side().late_timing[edge];
       result.states[analysis][edge] = {.valid = state.valid,
                                        .arrival_ns = state.arrival_ns,
                                        .slew_ns = state.slew_ns,
                                        .source_transition = state.launch_clock_transition,
-                                       .clock_name = state.clock_name};
+                                       .clock_name = state.clockName()};
     }
   return result;
 }
 
-auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_nodes) -> bool
+auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_nodes, bool defer_logic_timing) -> bool
 {
   const auto start = std::chrono::steady_clock::now();
   const auto clock_start = start;
-  const auto unsupported_gate = std::ranges::find_if(context.timing_arcs, [&](const FastStaTimingArc& arc) -> bool {
-    const auto model = context.liberty_cell_by_master.find(arc.cell_master);
-    return arc.clock_gate_boundary && (model == context.liberty_cell_by_master.end() || !model->second.clock_gate.has_value());
+  const auto unsupported_gate = std::ranges::find_if(context.logicGraph().arcs, [&](const FastStaTimingArc& arc) -> bool {
+    if (!arc.clock_gate_boundary) {
+      return false;
+    }
+    const auto model = context.liberty_cell_by_master.find(context.symbol(arc.cell_master));
+    return model == context.liberty_cell_by_master.end() || !model->second.clock_gate.has_value();
   });
-  if (unsupported_gate != context.timing_arcs.end()) {
+  if (unsupported_gate != context.logicGraph().arcs.end()) {
     FastStaTimingSummary summary;
     summary.status = FastStaTimingStatus::kUnsupported;
     summary.unsupported_count = 1U;
     summary.fallback_reason = "clock_gate_control_timing_unavailable";
     summary.runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     context.timing_relations.clear();
+    context.stored_checks.clear();
     context.timing_relation_seeds = {};
     context.timing_summary = std::move(summary);
     return false;
@@ -104,13 +110,17 @@ auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_n
   PropagateReadyQueue(context, ready_nodes, !HasTimingPropagationState(context));
   FastStaTimingSummary summary;
   summary.clock_propagation_runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - clock_start).count();
-  if (!HasTimingPropagationState(context)) {
+  if (defer_logic_timing || !HasTimingPropagationState(context)) {
     summary.status = FastStaTimingStatus::kComplete;
     summary.runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     context.timing_relations.clear();
+    context.stored_checks.clear();
     context.timing_relation_seeds = {};
     context.timing_summary = std::move(summary);
     return true;
+  }
+  if (context.nodes.size() >= 65536U) {
+    (void) Utility::releaseMemory();
   }
   auto analysis = AnalyzeLogic(context, {});
   FillLogicSummary(context, analysis, summary);
@@ -131,17 +141,33 @@ auto propagateTiming(FastStaContext& context, std::queue<FastStaNodeId>& ready_n
 
 }  // namespace
 
-auto FastStaTiming::update(FastStaContext& context) -> bool
+auto FastStaTiming::update(FastStaContext& context, bool defer_logic_timing, const FastStaContext* shared_live_graph) -> bool
 {
-  return prepare(context) && updatePrepared(context);
+  return prepare(context, nullptr, shared_live_graph) && updatePrepared(context, defer_logic_timing);
 }
 
-auto FastStaTiming::updateClockProjection(FastStaContext& context, const FastStaContext& complete_source) -> bool
+auto FastStaTiming::updateClockProjection(FastStaContext& context, const FastStaContext& complete_source, const FastStaContext* previous,
+                                          const std::unordered_set<std::string>* dirty_nets, std::vector<bool>* updated_scopes) -> bool
 {
-  return prepare(context, &complete_source) && updatePrepared(context);
+  if (!prepare(context, &complete_source)) {
+    return false;
+  }
+  if (previous != nullptr && dirty_nets != nullptr && !HasTimingPropagationState(context)
+      && fast_sta::PropagateDirtyClockProjection(context, *previous, *dirty_nets, updated_scopes)) {
+    context.skew = calcSkew(context);
+    context.timing_valid = HasCompleteSinkTiming(context);
+    context.clock_timing_valid = context.timing_valid;
+    context.logic_tags_valid = context.timing_valid;
+    context.timing_summary.max_skew_ns = context.skew.valid ? context.skew.skew_ns : 0.0;
+    CTSLOG.info(Loc::current(), "FastSTA dirty clock projection: updated_nodes=", context.timing_summary.updated_clock_node_count,
+                ", total_nodes=", context.nodes.size(), ", updated_nets=", context.timing_summary.updated_clock_net_count,
+                ", total_nets=", context.nets.size());
+    return context.timing_valid;
+  }
+  return updatePrepared(context);
 }
 
-auto FastStaTiming::prepare(FastStaContext& context, const FastStaContext* complete_source) -> bool
+auto FastStaTiming::prepare(FastStaContext& context, const FastStaContext* complete_source, const FastStaContext* shared_live_graph) -> bool
 {
   auto failure = FastStaConstraints::prepare(context, complete_source);
   if (!failure) {
@@ -151,22 +177,19 @@ auto FastStaTiming::prepare(FastStaContext& context, const FastStaContext* compl
     context.timing_valid = false;
     context.clock_timing_valid = false;
     context.timing_relations.clear();
+    context.stored_checks.clear();
     const bool unsupported = failure->starts_with("unsupported_") || failure->starts_with("preexisting_routed_clock_net_unsupported:");
     context.timing_summary = {.status = unsupported ? FastStaTimingStatus::kUnsupported : FastStaTimingStatus::kInvalidInput, .fallback_reason = *failure};
     return false;
   }
-  FastStaParasitics::updateNetLoads(context);
-  for (FastStaNetId net_id = 0U; net_id < context.nets.size(); ++net_id) {
-    if (!FastStaParasitics::reduceToPiElmore(context, net_id)) {
-      ResetTiming(context);
-      context.timing_valid = false;
-      context.clock_timing_valid = false;
-      context.timing_summary.status = FastStaTimingStatus::kInvalidInput;
-      return false;
-    }
+  if (!FastStaParasitics::reduceAllNets(context, shared_live_graph)) {
+    ResetTiming(context);
+    context.timing_valid = false;
+    context.clock_timing_valid = false;
+    context.timing_summary.status = FastStaTimingStatus::kInvalidInput;
+    return false;
   }
-  context.logic_preparation = MakeLogicPreparation(context);
-  if (!context.logic_preparation->diagnostic.empty()) {
+  if (!fast_sta::PrepareLogicTopology(context)) {
     context.timing_valid = false;
     context.clock_timing_valid = false;
     context.timing_summary = {.status = FastStaTimingStatus::kInvalidInput, .fallback_reason = context.logic_preparation->diagnostic};
@@ -175,8 +198,9 @@ auto FastStaTiming::prepare(FastStaContext& context, const FastStaContext* compl
   return true;
 }
 
-auto FastStaTiming::updatePrepared(FastStaContext& context) -> bool
+auto FastStaTiming::updatePrepared(FastStaContext& context, bool defer_logic_timing) -> bool
 {
+  context.expandLogicTiming();
   ResetTiming(context);
   SeedClockSources(context);
 
@@ -185,11 +209,11 @@ auto FastStaTiming::updatePrepared(FastStaContext& context) -> bool
     ready_nodes.push(source_id);
   }
 
-  const auto unified_timing_valid = propagateTiming(context, ready_nodes);
+  const auto unified_timing_valid = propagateTiming(context, ready_nodes, defer_logic_timing);
   context.skew = calcSkew(context);
   context.timing_valid = HasCompleteSinkTiming(context) && unified_timing_valid;
   context.clock_timing_valid = context.timing_valid;
-  context.logic_tags_valid = context.timing_valid;
+  context.logic_tags_valid = context.timing_valid && !defer_logic_timing;
   context.timing_summary.updated_clock_node_count
       = static_cast<std::size_t>(std::ranges::count_if(context.nodes, [](const auto& node) -> bool { return node.domain == FastStaNodeDomain::kClock; }));
   context.timing_summary.updated_clock_net_count
@@ -201,14 +225,20 @@ auto FastStaTiming::updatePrepared(FastStaContext& context) -> bool
 auto FastStaTiming::captureLaunchClocks(const FastStaContext& context) -> FastStaLaunchClockSnapshot
 {
   FastStaLaunchClockSnapshot snapshot{.reusable = context.timing_valid && context.logic_tags_valid, .case_values = context.case_values, .clocks = {}};
-  for (const auto& launch : context.timing_launches)
+  if (!snapshot.reusable) {
+    return snapshot;
+  }
+  snapshot.clocks.reserve(context.logicGraph().launches.size());
+  for (const auto& launch : context.logicGraph().launches)
     snapshot.clocks.try_emplace(launch.clock_node_id, launchClockWaveform(context, launch.clock_node_id));
   return snapshot;
 }
 
 auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDirtyRegion& dirty_region,
                                         const FastStaLaunchClockSnapshot* previous_launch_clocks,
-                                        const std::function<void(const std::vector<bool>&)>& before_logic) -> bool
+                                        const std::function<void(const fast_sta::LogicAnalysis&)>& before_publish, std::span<FastStaClockPathCapture> inspect,
+                                        fast_sta::PendingLogicPublication* deferred, bool defer_logic_timing,
+                                        const std::function<const FastStaTimingSummary*()>& reuse_logic) -> bool
 {
   if (!dirty_region.valid) {
     return false;
@@ -221,12 +251,9 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
     context.timing_summary = {.status = FastStaTimingStatus::kInvalidInput, .fallback_reason = context.logic_preparation->diagnostic};
     return false;
   }
-  FastStaParasitics::updateNetLoads(context, dirty_region.net_ids);
-  for (const auto id : dirty_region.net_ids) {
-    if (!FastStaParasitics::reduceToPiElmore(context, id)) {
-      context.timing_summary.status = FastStaTimingStatus::kInvalidInput;
-      return false;
-    }
+  if (!FastStaParasitics::reduceClockNets(context, dirty_region.net_ids)) {
+    context.timing_summary.status = FastStaTimingStatus::kInvalidInput;
+    return false;
   }
   ResetTiming(context, dirty_region);
   SeedClockSources(context);
@@ -239,11 +266,24 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
   summary.clock_propagation_runtime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   summary.updated_clock_node_count = dirty_region.node_ids.size();
   summary.updated_clock_net_count = dirty_region.net_ids.size();
-  if (HasTimingPropagationState(context)) {
+  const auto* reused = reuse_logic ? reuse_logic() : nullptr;
+  if (reused != nullptr) {
+    const auto clock_s = summary.clock_propagation_runtime_s;
+    const auto clock_nodes = summary.updated_clock_node_count;
+    const auto clock_nets = summary.updated_clock_net_count;
+    summary = *reused;
+    summary.clock_propagation_runtime_s = clock_s;
+    summary.updated_clock_node_count = clock_nodes;
+    summary.updated_clock_net_count = clock_nets;
+    summary.logic_propagation_runtime_s = 0.0;
+    summary.relation_extraction_runtime_s = 0.0;
+    summary.updated_logic_node_count = 0U;
+    summary.visited_logic_node_count = 0U;
+  } else if (!defer_logic_timing && HasTimingPropagationState(context)) {
     std::optional<std::vector<FastStaNodeId>> changed;
     if (previous_launch_clocks != nullptr && previous_launch_clocks->reusable && previous_launch_clocks->case_values == context.case_values) {
       changed.emplace();
-      for (const auto& launch : context.timing_launches) {
+      for (const auto& launch : context.logicGraph().launches) {
         const auto before = previous_launch_clocks->clocks.find(launch.clock_node_id);
         if (before == previous_launch_clocks->clocks.end() || before->second != launchClockWaveform(context, launch.clock_node_id))
           changed->push_back(launch.clock_node_id);
@@ -251,17 +291,47 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
       std::ranges::sort(*changed);
       changed->erase(std::ranges::unique(*changed).begin(), changed->end());
     }
-    auto analysis = AnalyzeLogicRegion(context, dirty_region, changed ? &*changed : nullptr, before_logic);
+    if (context.nodes.size() >= 65536U) {
+      const auto memory = Utility::releaseMemory();
+      CTSLOG.info(Loc::current(), "FastSTA before dependency propagation: rss_before_trim_mib=", memory.rss_before_mb,
+                  ", rss_after_trim_mib=", memory.rss_after_mb);
+    }
+    const auto logic_started = std::chrono::steady_clock::now();
+    auto analysis = AnalyzeLogicRegion(context, dirty_region, changed ? &*changed : nullptr, inspect, deferred != nullptr);
     if (!analysis.complete()) {
       context.timing_summary = {.status = FastStaTimingStatus::kUnsupported, .fallback_reason = analysis.diagnostic};
       return false;
     }
-    FillLogicSummary(context, analysis, summary);
-    PublishLogicAnalysis(context, std::move(analysis));
-  } else {
+    const auto logic_done = std::chrono::steady_clock::now();
+    const auto propagation_s = analysis.propagation_runtime_s;
+    const auto extraction_s = analysis.relation_extraction_runtime_s;
+    if (!inspect.empty()) {
+      summary.updated_logic_node_count = analysis.updated_logic_node_count;
+      summary.visited_logic_node_count = analysis.visited_logic_node_count;
+    } else {
+      FillLogicSummary(context, analysis, summary);
+      if (deferred != nullptr) {
+        *deferred = fast_sta::PrepareLogicPublication(std::move(analysis));
+      } else {
+        PublishLogicAnalysis(context, std::move(analysis), before_publish);
+      }
+    }
+    CTSLOG.info(Loc::current(), "FastSTA topology analysis: clock_s=", summary.clock_propagation_runtime_s,
+                ", logic_s=", std::chrono::duration<double>(logic_done - logic_started).count(), ", logic_propagation_s=", propagation_s,
+                ", relation_extraction_s=", extraction_s,
+                ", summary_and_publication_s=", std::chrono::duration<double>(std::chrono::steady_clock::now() - logic_done).count());
+  } else if (!inspect.empty()) {
+    for (auto& capture : inspect) {
+      capture.limits = {};
+    }
+  } else if (deferred == nullptr) {
+    if (before_publish) {
+      before_publish(fast_sta::LogicAnalysis{});
+    }
     context.timing_relations.clear();
+    context.stored_checks.clear();
     context.timing_relation_seeds = {};
-    context.logic_tags_valid = true;
+    context.logic_tags_valid = !defer_logic_timing;
   }
   context.skew = calcSkew(context);
   context.timing_valid = HasCompleteSinkTiming(context);
@@ -284,7 +354,7 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
         }
         return true;
       };
-      const bool valid = valid_point(node.timing) && has_sparse_local(node.clock_early_timing) && has_sparse_local(node.clock_late_timing);
+      const bool valid = valid_point(node.clockTiming()) && has_sparse_local(node.side().clock_early_timing) && has_sparse_local(node.side().clock_late_timing);
       if (valid) {
         continue;
       }
@@ -295,10 +365,10 @@ auto FastStaTiming::updateClockTopology(FastStaContext& context, const FastStaDi
       if (!invalid_sample.empty()) {
         invalid_sample += " -> ";
       }
-      invalid_sample += node.name + "[kind=" + std::to_string(static_cast<int>(node.kind)) + ",clock=" + node.clock_name
-                        + ",timing_valid=" + std::to_string(static_cast<int>(node.timing.valid)) + ",arrival_ns=" + std::to_string(node.timing.arrival_ns)
-                        + ",slew_ns=" + std::to_string(node.timing.slew_ns) + ",early=" + std::to_string(node.early_timing.size())
-                        + ",late=" + std::to_string(node.late_timing.size()) + "]";
+      invalid_sample += node.name() + "[kind=" + std::to_string(static_cast<int>(node.kind)) + ",clock=" + node.side().clock_name
+                        + ",timing_valid=" + std::to_string(static_cast<int>(node.clockTiming().valid))
+                        + ",arrival_ns=" + std::to_string(node.clockTiming().arrival_ns) + ",slew_ns=" + std::to_string(node.clockTiming().slew_ns)
+                        + ",early=" + std::to_string(node.side().early_timing.size()) + ",late=" + std::to_string(node.side().late_timing.size()) + "]";
     }
     summary.fallback_reason = "clock_topology_incomplete_timing:" + std::to_string(invalid_count) + ":" + invalid_sample;
   }

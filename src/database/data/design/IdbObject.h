@@ -42,12 +42,12 @@ class IdbObject
 {
  public:
   IdbObject();
-  virtual ~IdbObject();
+  ~IdbObject() = default;
   IdbObject(const IdbObject&) = delete;
   IdbObject& operator=(const IdbObject&) = delete;
 
   // getter
-  IdbRect* get_bounding_box() { return _bounding_box; }
+  IdbRect* get_bounding_box() { return &_bounding_box; }
   uint64_t get_id() const { return _id; }
 
   // setter
@@ -64,7 +64,7 @@ class IdbObject
   // operator
 
  private:
-  IdbRect* _bounding_box;
+  IdbRect _bounding_box;
 
   uint64_t _id;
 };

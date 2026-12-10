@@ -19,4 +19,6 @@ target_link_libraries(
   icts_source_data_manager_design
   icts_source_data_manager_io
   icts_source_toolkit_logger
+  icts_source_toolkit_monitor
+  icts_source_toolkit_utility
 )

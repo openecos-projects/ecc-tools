@@ -33,6 +33,7 @@ int writeSdcCommand(ClientData, Tcl_Interp* interp, int objc, Tcl_Obj* const obj
     }
     if (!filename)
       throw std::invalid_argument("usage: write_sdc file_name [-nosplit]");
+    STADM.ensureSdcNetwork("write_sdc");
     writeSdcFile(STADM.getDatabase(), *filename);
     Tcl_SetObjResult(interp, Tcl_NewIntObj(1));
     return TCL_OK;

@@ -36,6 +36,7 @@
 namespace icts {
 
 class Config;
+class Design;
 class FastSTA;
 class Wrapper;
 
@@ -106,9 +107,12 @@ struct ClockBuildRequest
   const FastSTA* fast_sta = nullptr;
   std::optional<std::size_t> timing_context;
   const Clock* timing_owner = nullptr;
+  const Design* design = nullptr;
   Net* root_net = nullptr;
   std::span<Pin* const> sinks;
   std::string name_prefix;
+  bool concise = false;
+  bool defer_connections = false;
 };
 
 }  // namespace icts

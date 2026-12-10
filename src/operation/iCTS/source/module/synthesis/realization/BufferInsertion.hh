@@ -52,7 +52,7 @@ auto ConnectNet(const TopologyNetConnectionInput& input) -> void;
 auto ReconnectExistingNet(const TopologyNetConnectionInput& input) -> void;
 auto CreateBufferInstance(ClockBuildOutput& output, const std::string& inst_name, const std::string& cell_master, const std::string& input_pin_name,
                           const std::string& output_pin_name, const Point<int>& location) -> BufferCreation;
-auto CreateNet(ClockBuildOutput& output, const std::string& net_name, Pin* driver, const std::vector<Pin*>& sinks) -> Net*;
+auto CreateNet(ClockBuildOutput& output, const std::string& net_name, Pin* driver, const std::vector<Pin*>& sinks, bool link_loads = true) -> Net*;
 
 class SourceNetSideEffectGuard
 {

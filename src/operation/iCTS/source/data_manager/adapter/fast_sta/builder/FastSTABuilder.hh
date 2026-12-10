@@ -25,6 +25,7 @@
 
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "FastSTAClockState.hh"
@@ -54,10 +55,11 @@ class FastStaBuilder
     auto ok() const -> bool { return context.has_value(); }
   };
 
-  static auto buildContext(const FastStaEnvironment& environment, const FastStaBuildInput& input, const FastStaContext* prepared_context = nullptr)
-      -> BuildResult;
+  static auto buildContext(const FastStaEnvironment& environment, const FastStaBuildInput& input, const FastStaContext* prepared_context = nullptr,
+                           const FastStaContext* route_source_context = nullptr) -> BuildResult;
   static auto buildSharedClockOverlay(const FastStaEnvironment& environment, const Design& draft, const ClockLayout& layout, const SdcClockData& constraints,
-                                      const FastStaContext* prepared_context = nullptr) -> BuildResult;
+                                      const FastStaContext* prepared_context = nullptr, const std::unordered_set<std::string>* dirty_nets = nullptr)
+      -> BuildResult;
   static auto spliceClockContext(FastStaContext& context, FastStaContext overlay, const SdcClockData& constraints,
                                  const PreexistingClockEdits* source_edits = nullptr) -> std::optional<std::string>;
   static auto projectSourceEdits(Wrapper& wrapper, const PreexistingClockEdits& edits, WrapperTimingGraph& graph) -> std::optional<std::string>;

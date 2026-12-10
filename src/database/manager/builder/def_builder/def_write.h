@@ -34,6 +34,7 @@
 
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../def_service/def_service.h"
@@ -138,7 +139,14 @@ class DefWrite
   const char* _spacer = "  ";
 
   SaveFormat _font;
-  void writestr(const char* strdata, ...);
+  std::vector<char> _output;
+  size_t _output_size = 0;
+  bool _output_ok = true;
+
+  void flush_output();
+  void append(std::string_view text);
+  void append(int32_t value);
+  void writestr(const char* strdata, ...) __attribute__((format(printf, 2, 3)));
 
   std::string format_instance_name(const std::string& name) const;
   std::string format_io_pin_name(const std::string& name) const;

@@ -176,7 +176,7 @@ LibAxis& LibAxis::operator=(LibAxis&& rhs) noexcept
 
 double LibAxis::operator[](std::size_t index)
 {
-  return _axis_values[index]->getFloatValue();
+  return _axis_values[index];
 }
 
 const std::map<std::string, LibTable::TableType> LibTable::_str2TableType = {
@@ -265,7 +265,7 @@ double LibTable::findValue(double slew, double constrain_slew_or_load)
   auto* table_template = get_table_template();
   if (!table_template) {
     // fix scalar template is null.
-    return get_table_values()[0]->getFloatValue();
+    return get_table_values()[0];
   }
 
   double val1;
@@ -351,7 +351,7 @@ double LibTable::findValue(double slew, double constrain_slew_or_load)
     if (index >= table_values.size()) {
       ECCLOG.error(ecc::Loc::current(), "index ", index, " beyond table value size ", table_values.size());
     }
-    return table_values[index]->getFloatValue();
+    return table_values[index];
   };
 
   if (1 == get_axes().size()) {
@@ -478,7 +478,7 @@ std::vector<double> LibVectorTable::getOutputCurrent(std::optional<LibCurrentSim
   auto get_time_index = [&time_axis_value](double current_time, int start_index) -> int {
     int axis_size = time_axis_value.size();
     while (start_index < axis_size) {
-      double time_value = time_axis_value[start_index]->getFloatValue();
+      double time_value = time_axis_value[start_index];
       if ((time_value > current_time) || IsDoubleEqual(time_value, current_time, 0.000000001)) {
         break;
       }
@@ -490,9 +490,8 @@ std::vector<double> LibVectorTable::getOutputCurrent(std::optional<LibCurrentSim
     return start_index;
   };
 
-  auto get_time_and_current = [&time_axis_value, &table_values](int index) {
-    return std::make_tuple(time_axis_value[index]->getFloatValue(), std::abs(table_values[index]->getFloatValue()));
-  };
+  auto get_time_and_current
+      = [&time_axis_value, &table_values](int index) { return std::make_tuple(time_axis_value[index], std::abs(table_values[index])); };
 
   std::vector<double> output_currents;
   double start_time = ref_time + simu_info->_start_time;
@@ -736,8 +735,8 @@ std::unique_ptr<LibCurrentData> LibDelayTableModel::gateOutputCurrent(TransType 
   for (int i = 0; auto& vector_table : vector_tables) {
     auto& axes = vector_table->get_axes();
 
-    double axis_slew = axes[0]->get_axis_values().front()->getFloatValue();
-    double axis_load = axes[1]->get_axis_values().front()->getFloatValue();
+    double axis_slew = axes[0]->get_axis_values().front();
+    double axis_load = axes[1]->get_axis_values().front();
 
     axis_info_to_index.emplace(std::piecewise_construct, std::forward_as_tuple(axis_slew, axis_load), std::forward_as_tuple(i));
     slew_axis.insert(axis_slew);
@@ -1820,6 +1819,9 @@ LibCell::~LibCell()
 
 LibCell::LibCell(LibCell&& other) noexcept
     : _cell_name(std::move(other._cell_name)),
+      _cell_footprint(std::move(other._cell_footprint)),
+      _threshold_voltage_group(std::move(other._threshold_voltage_group)),
+      _unmodeled_resize_semantics(other._unmodeled_resize_semantics),
       _supply_pins(std::move(other._supply_pins)),
       _cell_leakage_power(other._cell_leakage_power),
       _has_cell_leakage_power(other._has_cell_leakage_power),
@@ -1829,7 +1831,8 @@ LibCell::LibCell(LibCell&& other) noexcept
       _cell_ports(std::move(other._cell_ports)),
       _cell_arcs(std::move(other._cell_arcs)),
       _cell_power_arcs(std::move(other._cell_power_arcs)),
-      _sequentials(std::move(other._sequentials))
+      _sequentials(std::move(other._sequentials)),
+      _is_dont_use(other._is_dont_use)
 {
 }
 
@@ -1837,6 +1840,9 @@ LibCell& LibCell::operator=(LibCell&& rhs) noexcept
 {
   if (this != &rhs) {
     _cell_name = std::move(rhs._cell_name);
+    _cell_footprint = std::move(rhs._cell_footprint);
+    _threshold_voltage_group = std::move(rhs._threshold_voltage_group);
+    _unmodeled_resize_semantics = rhs._unmodeled_resize_semantics;
     _supply_pins = std::move(rhs._supply_pins);
     _cell_leakage_power = rhs._cell_leakage_power;
     _has_cell_leakage_power = rhs._has_cell_leakage_power;
@@ -1847,6 +1853,7 @@ LibCell& LibCell::operator=(LibCell&& rhs) noexcept
     _cell_arcs = std::move(rhs._cell_arcs);
     _cell_power_arcs = std::move(rhs._cell_power_arcs);
     _sequentials = std::move(rhs._sequentials);
+    _is_dont_use = rhs._is_dont_use;
   }
 
   return *this;

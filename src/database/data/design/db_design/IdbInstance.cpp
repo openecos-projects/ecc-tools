@@ -36,6 +36,14 @@
 
 using namespace std;
 namespace idb {
+namespace {
+
+bool is_pg_term(IdbTerm* term)
+{
+  return term->is_power() || term->is_ground() || term->is_pdn();
+}
+
+}  // namespace
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -47,12 +55,10 @@ IdbInstance::IdbInstance()
   _name = "";
   //   _master_name = "";
   _cell_master = nullptr;
-  _pin_list = new IdbPins();
 
   //   _type = IdbInstanceType::kNetlist;
   _type = IdbInstanceType::kNone;
   _status = IdbPlacementStatus::kNone;
-  _coordinate = new IdbCoordinate<int32_t>();
   _orient = IdbOrient::kNone;
 
   _weight = -1;
@@ -64,16 +70,7 @@ IdbInstance::IdbInstance()
 
 IdbInstance::~IdbInstance()
 {
-  if (_pin_list != nullptr) {
-    _pin_list->reset();
-    delete _pin_list;
-    _pin_list = nullptr;
-  }
-
-  if (_coordinate) {
-    delete _coordinate;
-    _coordinate = nullptr;
-  }
+  _pin_list.reset();
 
   if (_halo) {
     delete _halo;
@@ -85,14 +82,7 @@ IdbInstance::~IdbInstance()
     _route_halo = nullptr;
   }
 
-  for (auto* obs_box : _obs_box_list) {
-    if (obs_box != nullptr) {
-      delete obs_box;
-      obs_box = nullptr;
-    }
-  }
-  _obs_box_list.clear();
-  std::vector<IdbLayerShape*>().swap(_obs_box_list);
+  set_obs_box_list();
 }
 
 void IdbInstance::set_type(string type)
@@ -105,7 +95,7 @@ bool IdbInstance::is_flip_flop()
   if (_flip_flop_flag != -1) {
     return _flip_flop_flag == 1 ? true : false;
   } else {
-    for (IdbPin* pin : _pin_list->get_pin_list()) {
+    for (IdbPin* pin : _pin_list.get_pin_list()) {
       IdbTerm* term = pin->get_term();
       if (term->get_type() == IdbConnectType::kClock) {
         return true;
@@ -118,16 +108,17 @@ bool IdbInstance::is_flip_flop()
 
 int IdbInstance::get_logic_pin_num()
 {
-  return _pin_list->get_net_pin_num();
+  return _pin_list.get_net_pin_num();
 }
 
 uint IdbInstance::get_connected_pin_num()
 {
-  return _pin_list->get_connected_pin_num();
+  return _pin_list.get_connected_pin_num();
 }
 
 void IdbInstance::set_orient(IdbOrient orient, bool b_update)
 {
+  invalidate_geometry();
   _orient = orient;
   if (b_update) {
     //   set_pin_list();
@@ -140,7 +131,7 @@ void IdbInstance::set_orient(IdbOrient orient, bool b_update)
 
 void IdbInstance::set_orient_by_enum(int32_t lef_orient)
 {
-  _orient = IdbEnum::GetInstance()->get_site_property()->get_orient_idb_value(lef_orient);
+  set_orient(IdbEnum::GetInstance()->get_site_property()->get_orient_idb_value(lef_orient), false);
 }
 
 void IdbInstance::set_status_by_def_enum(int32_t status)
@@ -150,8 +141,8 @@ void IdbInstance::set_status_by_def_enum(int32_t status)
 // initialize pin list while setting cell master
 void IdbInstance::set_cell_master(IdbCellMaster* cell_master)
 {
+  invalidate_geometry();
   _cell_master = cell_master;
-
   set_pin_list();
 
   //   set_bounding_box();
@@ -159,16 +150,70 @@ void IdbInstance::set_cell_master(IdbCellMaster* cell_master)
 
 void IdbInstance::set_pin_list()
 {
-  for (IdbTerm* term : _cell_master->get_term_list()) {
-    IdbPin* pin = new IdbPin();
-    pin->set_pin_name(term->get_name());
-    pin->set_term(term);
-    pin->set_instance(this);
-    // pin->set_coordinate((_coordinate->get_x()+term->get_average_position().get_x()),
-    //                     (_coordinate->get_y()+term->get_average_position().get_y())) ;
-    // pin->set_bounding_box();
-    _pin_list->add_pin_list(pin);
+  _pg_pins_pending = false;
+  if (_cell_master == nullptr) {
+    return;
   }
+  const auto terms = _cell_master->get_term_list();
+  _pin_list.init(terms.size());
+  for (auto* term : terms) {
+    if (is_pg_term(term)) {
+      _pg_pins_pending = true;
+    } else {
+      add_term_pin(term);
+    }
+  }
+}
+
+IdbPin* IdbInstance::add_term_pin(IdbTerm* term)
+{
+  auto* pin = _pin_list.add_pin_list();
+  pin->set_term(term);
+  pin->set_instance(this);
+  if (_pin_geometry_initialized) {
+    update_pin_geometry(pin);
+  }
+  return pin;
+}
+
+IdbPin* IdbInstance::find_existing_pin(std::string_view pin_name)
+{
+  for (auto* pin : _pin_list.get_pin_list()) {
+    if (pin != nullptr && pin->get_pin_name() == pin_name) {
+      return pin;
+    }
+  }
+  return nullptr;
+}
+
+IdbPins* IdbInstance::get_pin_list()
+{
+  ensure_pg_pins();
+  return &_pin_list;
+}
+
+void IdbInstance::ensure_pg_pins()
+{
+  if (!_pg_pins_pending) {
+    return;
+  }
+
+  // Restore the master term order expected by callers enumerating all pins.
+  const auto terms = _cell_master->get_term_list();
+  auto& pins = _pin_list.get_pin_list();
+  size_t position = 0;
+  for (auto* term : terms) {
+    auto found = std::find_if(pins.begin() + position, pins.end(), [term](IdbPin* pin) { return pin->get_term() == term; });
+    if (found != pins.end()) {
+      std::rotate(pins.begin() + position, found, found + 1);
+      ++position;
+    } else if (is_pg_term(term)) {
+      add_term_pin(term);
+      std::rotate(pins.begin() + position, pins.end() - 1, pins.end());
+      ++position;
+    }
+  }
+  _pg_pins_pending = false;
 }
 
 IdbPin* IdbInstance::addPin(string name)
@@ -176,25 +221,37 @@ IdbPin* IdbInstance::addPin(string name)
   IdbPin* pin = new IdbPin();
   pin->set_pin_name(name);
   pin->set_instance(this);
-  _pin_list->add_pin_list(pin);
+  _pin_list.add_pin_list(pin);
 
   return pin;
 }
 
 IdbPin* IdbInstance::get_pin(string pin_name)
 {
-  return _pin_list->find_pin(pin_name);
+  if (auto* pin = find_existing_pin(pin_name); pin != nullptr) {
+    return pin;
+  }
+  return get_pin_by_term(std::move(pin_name));
 }
 
 IdbPin* IdbInstance::get_pin_by_term(string term_name)
 {
-  return _pin_list->find_pin_by_term(term_name);
+  if (auto* pin = _pin_list.find_pin_by_term(term_name); pin != nullptr) {
+    return pin;
+  }
+  if (_pg_pins_pending) {
+    auto* term = _cell_master->findTerm(term_name);
+    if (term != nullptr && is_pg_term(term)) {
+      return add_term_pin(term);
+    }
+  }
+  return nullptr;
 }
 
 int IdbInstance::get_connected_pin_number()
 {
   int number = 0;
-  for (auto pin : _pin_list->get_pin_list()) {
+  for (auto pin : _pin_list.get_pin_list()) {
     if (pin->get_net() != nullptr) {
       ++number;
     }
@@ -229,7 +286,8 @@ IdbRouteHalo* IdbInstance::set_route_halo(IdbRouteHalo* route_halo)
 
 void IdbInstance::set_coodinate(int32_t x, int32_t y, bool b_update)
 {
-  _coordinate->set_xy(x, y);
+  invalidate_geometry();
+  _coordinate.set_xy(x, y);
   if (b_update) {
     set_bounding_box();
     set_pin_list_coodinate();
@@ -247,29 +305,25 @@ void IdbInstance::set_coodinate(IdbCoordinate<int32_t> coord, bool b_update)
 
 void IdbInstance::set_pin_list_coodinate()
 {
-  //   IdbOrientTransform db_transform(_orient, _coordinate, _cell_master->get_width(), _cell_master->get_height());
-
-  if (_cell_master != nullptr) {
-    for (IdbPin* pin : _pin_list->get_pin_list()) {
-      IdbTerm* term = pin->get_term();
-      if (term->get_port_number() <= 0)
-        continue;
-      pin->set_average_coordinate((_coordinate->get_x() + term->get_average_position().get_x()),
-                                  (_coordinate->get_y() + term->get_average_position().get_y()));
-      pin->set_bounding_box();
-      pin->set_grid_coordinate();
-      //   IdbRect* pin_rect = pin->get_bounding_box();
-      //   db_transform.transformRect(pin_rect);
-      //   db_transform.transformCoordinate(pin->get_average_coordinate());
-
-      if (pin->get_average_coordinate()->get_x() < get_bounding_box()->get_low_x()
-          || pin->get_average_coordinate()->get_x() > get_bounding_box()->get_high_x()
-          || pin->get_average_coordinate()->get_y() < get_bounding_box()->get_low_y()
-          || pin->get_average_coordinate()->get_y() > get_bounding_box()->get_high_y()) {
-        // ECCLOG.warn(ecc::Loc::current(), "Pin coordinate is outside the instance bounding box.");
-      }
-    }
+  if (_cell_master == nullptr) {
+    return;
   }
+  _pin_geometry_initialized = true;
+  for (auto* pin : _pin_list.get_pin_list()) {
+    update_pin_geometry(pin);
+  }
+}
+
+void IdbInstance::update_pin_geometry(IdbPin* pin)
+{
+  auto* term = pin->get_term();
+  if (term == nullptr || term->get_port_number() == 0) {
+    return;
+  }
+  pin->set_average_coordinate(_coordinate.get_x() + term->get_average_position().get_x(),
+                              _coordinate.get_y() + term->get_average_position().get_y());
+  pin->set_bounding_box();
+  pin->set_grid_coordinate();
 }
 
 void IdbInstance::set_halo_coodinate()
@@ -284,24 +338,24 @@ void IdbInstance::set_halo_coodinate()
 
 bool IdbInstance::set_bounding_box()
 {
-  IdbOrientTransform db_transform(_orient, _coordinate, _cell_master->get_width(), _cell_master->get_height());
+  IdbOrientTransform db_transform(_orient, &_coordinate, _cell_master->get_width(), _cell_master->get_height());
 
   IdbRect* rect_instance = get_bounding_box();
 
-  int32_t ll_x = _coordinate->get_x();
-  int32_t ll_y = _coordinate->get_y();
-  int32_t ur_x = _coordinate->get_x() + _cell_master->get_width();
-  int32_t ur_y = _coordinate->get_y() + _cell_master->get_height();
+  int32_t ll_x = _coordinate.get_x();
+  int32_t ll_y = _coordinate.get_y();
+  int32_t ur_x = _coordinate.get_x() + _cell_master->get_width();
+  int32_t ur_y = _coordinate.get_y() + _cell_master->get_height();
   rect_instance->set_rect(ll_x, ll_y, ur_x, ur_y);
   return db_transform.transformRect(rect_instance);
 }
 
 IdbCoordinate<int32_t> IdbInstance::get_origin_coordinate()
 {
-  IdbOrientTransform db_transform(_orient, _coordinate, _cell_master->get_width(), _cell_master->get_height());
+  IdbOrientTransform db_transform(_orient, &_coordinate, _cell_master->get_width(), _cell_master->get_height());
 
-  int32_t x = _cell_master->get_origin_x() + _coordinate->get_x();
-  int32_t y = _cell_master->get_origin_y() + _coordinate->get_y();
+  int32_t x = _cell_master->get_origin_x() + _coordinate.get_x();
+  int32_t y = _cell_master->get_origin_y() + _coordinate.get_y();
   IdbCoordinate<int32_t> orgin(x, y);
   db_transform.transformCoordinate(&orgin);
 
@@ -316,10 +370,10 @@ IdbCoordinate<int32_t> IdbInstance::get_origin_coordinate()
  */
 void IdbInstance::transformCoordinate(int32_t& coord_x, int32_t& coord_y)
 {
-  IdbOrientTransform db_transform(_orient, _coordinate, _cell_master->get_width(), _cell_master->get_height());
+  IdbOrientTransform db_transform(_orient, &_coordinate, _cell_master->get_width(), _cell_master->get_height());
 
-  int32_t x = coord_x + _coordinate->get_x();
-  int32_t y = coord_y + _coordinate->get_y();
+  int32_t x = coord_x + _coordinate.get_x();
+  int32_t y = coord_y + _coordinate.get_y();
   IdbCoordinate<int32_t> trans_coord(x, y);
   db_transform.transformCoordinate(&trans_coord);
 
@@ -330,7 +384,7 @@ void IdbInstance::transformCoordinate(int32_t& coord_x, int32_t& coord_y)
 set<IdbInstance*> IdbInstance::findNetAdjacentInstanceList()
 {
   set<IdbInstance*> adjacent_instance_list;
-  for (IdbPin* pin : _pin_list->get_pin_list()) {
+  for (IdbPin* pin : _pin_list.get_pin_list()) {
     if (pin == nullptr || !pin->is_net_pin()) {
       continue;
     }
@@ -347,7 +401,7 @@ set<IdbInstance*> IdbInstance::findNetAdjacentInstanceList()
 
 bool IdbInstance::is_io_instance()
 {
-  for (IdbPin* pin : _pin_list->get_pin_list()) {
+  for (IdbPin* pin : _pin_list.get_pin_list()) {
     IdbNet* net = pin->get_net();
     if (net == nullptr) {
       continue;
@@ -361,7 +415,7 @@ bool IdbInstance::is_io_instance()
 
 bool IdbInstance::is_clock_instance()
 {
-  for (IdbPin* pin : _pin_list->get_pin_list()) {
+  for (IdbPin* pin : _pin_list.get_pin_list()) {
     IdbNet* net = pin->get_net();
     if (net == nullptr) {
       continue;
@@ -373,40 +427,85 @@ bool IdbInstance::is_clock_instance()
   return false;
 }
 
+void IdbInstance::invalidate_geometry()
+{
+  for (auto* pin : _pin_list.get_pin_list()) {
+    pin->invalidate_port_geometry();
+  }
+  if (_obs_box_list) {
+    for (auto* shape : *_obs_box_list) {
+      delete shape;
+    }
+    _obs_box_list.reset();
+  }
+}
+
 void IdbInstance::set_obs_box_list()
 {
-  /// clear
-  for (auto& layer_shape : _obs_box_list) {
-    if (layer_shape != nullptr) {
-      delete layer_shape;
-      layer_shape = nullptr;
+  if (_obs_box_list) {
+    for (auto* shape : *_obs_box_list) {
+      delete shape;
     }
+    _obs_box_list.reset();
   }
-  _obs_box_list.clear();
+  _has_obs_geometry = _cell_master != nullptr;
+}
 
-  /// set obs list shape
-  IdbOrientTransform db_transform(_orient, _coordinate, _cell_master->get_width(), _cell_master->get_height());
-  for (IdbObs* obs : _cell_master->get_obs_list()) {
-    for (IdbObsLayer* shape_layer : obs->get_obs_layer_list()) {
-      IdbLayerShape* new_shape = new IdbLayerShape();
-      new_shape->set_layer(shape_layer->get_shape()->get_layer());
-      for (IdbRect* rect : shape_layer->get_shape()->get_rect_list()) {
-        IdbRect rect_transform;
-        rect_transform.set_rect(rect);
-        rect_transform.moveByStep(_coordinate->get_x(), _coordinate->get_y());
-        db_transform.transformRect(&rect_transform);
-        new_shape->add_rect(rect_transform);
+void IdbInstance::visit_obs_shapes(const std::function<void(const IdbPin::PortShape&)>& visit)
+{
+  if (_obs_box_list) {
+    for (auto* shape : *_obs_box_list) {
+      if (shape != nullptr) {
+        visit({shape});
       }
-
-      _obs_box_list.emplace_back(new_shape);
+    }
+  } else if (_has_obs_geometry && _cell_master != nullptr) {
+    for (auto* obs : _cell_master->get_obs_list()) {
+      for (auto* layer : obs->get_obs_layer_list()) {
+        visit({layer->get_shape(), &_coordinate, _orient, _cell_master->get_width(), _cell_master->get_height()});
+      }
     }
   }
+}
+
+const vector<IdbLayerShape*>& IdbInstance::cached_obs_boxes() const
+{
+  static const vector<IdbLayerShape*> empty;
+  return _obs_box_list ? *_obs_box_list : empty;
+}
+
+vector<IdbLayerShape*>& IdbInstance::get_obs_box_list()
+{
+  if (!_obs_box_list) {
+    auto shapes = std::make_unique<vector<IdbLayerShape*>>();
+    visit_obs_shapes([&](const IdbPin::PortShape& obs) {
+      auto* shape = new IdbLayerShape();
+      shape->set_layer(obs.shape->get_layer());
+      for (auto* rect : obs.shape->get_rect_list()) {
+        shape->add_rect(obs.transform(rect));
+      }
+      shapes->emplace_back(shape);
+    });
+    _obs_box_list = std::move(shapes);
+  }
+  return *_obs_box_list;
 }
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-IdbInstanceList::IdbInstanceList()
+IdbInstanceList::IdbInstanceList(bool indexed)
 {
+  if (indexed) {
+    _instance_map = std::make_unique<NameIndex>();
+  }
+}
+
+void IdbInstanceList::init(int32_t size)
+{
+  _instance_list.reserve(size);
+  if (_instance_map) {
+    _instance_map->reserve(size);
+  }
 }
 
 IdbInstanceList::~IdbInstanceList()
@@ -428,26 +527,36 @@ vector<IdbInstance*> IdbInstanceList::get_macro_list()
 
 void IdbInstanceList::reset(bool delete_memory)
 {
-  _instance_map.clear();
+  if (_instance_map) {
+    _instance_map->clear();
+  }
+  _ref_index.reset();
 
   for (auto* inst : _instance_list) {
-    if (inst != nullptr && delete_memory) {
+    if (inst == nullptr) {
+      continue;
+    }
+    if (_instance_map && inst->_name_owner == this) {
+      inst->_name_owner = nullptr;
+    }
+    if (delete_memory) {
       delete inst;
-      inst = nullptr;
     }
   }
   _instance_list.clear();
   std::vector<IdbInstance*>().swap(_instance_list);
 }
 
-IdbInstance* IdbInstanceList::find_instance(string name)
+IdbInstance* IdbInstanceList::find_instance(std::string_view name)
 {
-  auto instance = _instance_map.find(name);
-  if (instance != _instance_map.end()) {
-    return instance->second;
+  if (_instance_map) {
+    const auto it = _instance_map->find(name);
+    return it == _instance_map->end() ? nullptr : it->second;
   }
 
-  return nullptr;
+  const auto it = std::find_if(_instance_list.begin(), _instance_list.end(),
+                               [name](auto* instance) { return instance != nullptr && instance->get_name() == name; });
+  return it == _instance_list.end() ? nullptr : *it;
 }
 
 IdbInstance* IdbInstanceList::find_instance(size_t index)
@@ -459,19 +568,34 @@ IdbInstance* IdbInstanceList::find_instance(size_t index)
   return nullptr;
 }
 
+void IdbInstance::set_name(string name)
+{
+  if (_name_owner == nullptr) {
+    _name = std::move(name);
+  } else {
+    _name_owner->rename_instance(_name, std::move(name));
+  }
+}
+
 bool IdbInstanceList::rename_instance(string old_name, string new_name)
 {
   if (old_name == new_name) {
     return true;
   }
-  auto old_iter = _instance_map.find(old_name);
-  if (old_iter == _instance_map.end() || _instance_map.find(new_name) != _instance_map.end()) {
+  auto* instance = find_instance(old_name);
+  if (instance == nullptr || new_name.empty() || find_instance(new_name) != nullptr) {
     return false;
   }
-  IdbInstance* instance = old_iter->second;
-  _instance_map.erase(old_iter);
-  instance->set_name(new_name);
-  _instance_map.emplace(new_name, instance);
+  if (instance->_name_owner != nullptr && instance->_name_owner != this) {
+    return instance->_name_owner->rename_instance(std::move(old_name), std::move(new_name));
+  }
+  if (_instance_map) {
+    _instance_map->erase(old_name);
+  }
+  instance->_name = std::move(new_name);
+  if (_instance_map) {
+    _instance_map->emplace(instance->get_name(), instance);
+  }
   return true;
 }
 
@@ -480,17 +604,22 @@ bool IdbInstanceList::contains(IdbInstance* instance)
   if (instance == nullptr) {
     return false;
   }
-
-  const auto& name = instance->get_name();
-  if (!name.empty()) {
-    const auto iter = _instance_map.find(name);
-    if (iter != _instance_map.end() && iter->second == instance) {
-      return true;
-    }
+  if (_instance_map && instance->_name_owner == this && !instance->get_name().empty()) {
+    return find_instance(instance->get_name()) == instance;
   }
+  if (_ref_index) {
+    return _ref_index->contains(instance);
+  }
+  return std::find(_instance_list.begin(), _instance_list.end(), instance) != _instance_list.end();
+}
 
-  auto iter = std::find(_instance_list.begin(), _instance_list.end(), instance);
-  return iter != _instance_list.end();
+void IdbInstanceList::index_reference(IdbInstance* instance)
+{
+  if (_ref_index) {
+    _ref_index->insert(instance);
+  } else if (_instance_list.size() > 32) {
+    _ref_index = std::make_unique<std::unordered_set<IdbInstance*>>(_instance_list.begin(), _instance_list.end());
+  }
 }
 
 vector<IdbInstance*> IdbInstanceList::find_instance_by_master(string master_name)
@@ -524,8 +653,13 @@ IdbInstance* IdbInstanceList::add_instance(IdbInstance* instance)
 
   pInstance->set_id(_mutex_index++);
   _instance_list.emplace_back(pInstance);
-  if (!pInstance->get_name().empty()) {
-    _instance_map[pInstance->get_name()] = pInstance;
+  if (_instance_map) {
+    pInstance->_name_owner = this;
+    if (!pInstance->get_name().empty()) {
+      (*_instance_map)[pInstance->get_name()] = pInstance;
+    }
+  } else {
+    index_reference(pInstance);
   }
 
   return pInstance;
@@ -542,7 +676,12 @@ IdbInstance* IdbInstanceList::add_instance(string name)
   pInstance->set_id(_mutex_index++);
   pInstance->set_name(name);
   _instance_list.emplace_back(pInstance);
-  _instance_map[name] = pInstance;
+  if (_instance_map) {
+    pInstance->_name_owner = this;
+    (*_instance_map)[pInstance->get_name()] = pInstance;
+  } else {
+    index_reference(pInstance);
+  }
 
   return pInstance;
 }
@@ -559,65 +698,64 @@ bool IdbInstanceList::add_instance_ref(IdbInstance* instance)
 
   const auto& name = instance->get_name();
   if (!name.empty()) {
-    IdbInstance* existed_inst = find_instance(name);
-    if (existed_inst != nullptr) {
-      return existed_inst == instance;
+    // References from the same owning design already have unique names.
+    auto* first_owner = _instance_list.empty() ? nullptr : _instance_list.front()->_name_owner;
+    if (_instance_map || first_owner == nullptr || first_owner != instance->_name_owner) {
+      if (auto* existing = find_instance(name); existing != nullptr) {
+        return existing == instance;
+      }
     }
-    _instance_map[name] = instance;
   }
-
   _instance_list.emplace_back(instance);
+  if (_instance_map && !name.empty()) {
+    _instance_map->emplace(name, instance);
+  } else {
+    index_reference(instance);
+  }
   return true;
 }
 
 bool IdbInstanceList::add_instance_refs(const std::vector<IdbInstance*>& instances)
 {
-  std::unordered_set<IdbInstance*> instance_index;
-  instance_index.reserve(_instance_list.size() + instances.size());
-  instance_index.insert(_instance_list.begin(), _instance_list.end());
-  auto instance_map = _instance_map;
-  instance_map.reserve(_instance_map.size() + instances.size());
-  std::vector<IdbInstance*> new_instances;
-  new_instances.reserve(instances.size());
+  const auto before = _instance_list.size();
+  _instance_list.reserve(before + instances.size());
   for (auto* instance : instances) {
-    if (instance == nullptr) {
+    if (!add_instance_ref(instance)) {
+      while (_instance_list.size() > before) {
+        auto* added = _instance_list.back();
+        if (_instance_map) {
+          _instance_map->erase(added->get_name());
+        }
+        if (_ref_index) {
+          _ref_index->erase(added);
+        }
+        _instance_list.pop_back();
+      }
       return false;
     }
-    if (instance_index.contains(instance)) {
-      continue;
-    }
-    const auto& name = instance->get_name();
-    if (!name.empty()) {
-      const auto [iter, inserted] = instance_map.emplace(name, instance);
-      if (!inserted) {
-        if (iter->second != instance) {
-          return false;
-        }
-        continue;
-      }
-    }
-    new_instances.emplace_back(instance);
-    instance_index.insert(instance);
   }
-  _instance_list.insert(_instance_list.end(), new_instances.begin(), new_instances.end());
-  _instance_map.swap(instance_map);
+
   return true;
 }
 
 bool IdbInstanceList::erase_instance_ref(string name)
 {
-  auto map_iter = _instance_map.find(name);
-  if (map_iter != _instance_map.end()) {
-    _instance_map.erase(map_iter);
+  if (_instance_map) {
+    _instance_map->erase(name);
   }
 
-  auto iter = std::find_if(_instance_list.begin(), _instance_list.end(), [&name](auto instance) {
-    return instance != nullptr && instance->get_name() == name;
-  });
+  auto iter = std::find_if(_instance_list.begin(), _instance_list.end(),
+                           [&name](auto instance) { return instance != nullptr && instance->get_name() == name; });
   if (iter == _instance_list.end()) {
     return false;
   }
 
+  if (_ref_index) {
+    _ref_index->erase(*iter);
+  }
+  if ((*iter)->_name_owner == this) {
+    (*iter)->_name_owner = nullptr;
+  }
   _instance_list.erase(iter);
   return true;
 }
@@ -640,9 +778,8 @@ bool IdbInstanceList::erase_instance_ref(IdbInstance* instance)
 bool IdbInstanceList::remove_instance(string name)
 {
   /// remove instance from instance list map
-  auto it_map = _instance_map.find(name);
-  if (it_map != _instance_map.end()) {
-    it_map = _instance_map.erase(it_map);
+  if (_instance_map) {
+    _instance_map->erase(name);
   }
 
   /// remove instance from instance list
@@ -652,7 +789,7 @@ bool IdbInstanceList::remove_instance(string name)
   }
 
   /// remove all the pin connection in net
-  auto pins = (*it)->get_pin_list();
+  auto pins = (*it)->get_existing_pin_list();
   for (auto pin : pins->get_pin_list()) {
     auto net = pin->get_net();
     if (net != nullptr) {
@@ -662,6 +799,9 @@ bool IdbInstanceList::remove_instance(string name)
   }
 
   /// delete instance & release resource
+  if (_ref_index) {
+    _ref_index->erase(*it);
+  }
   delete *it;
   *it = nullptr;
   _instance_list.erase(it);

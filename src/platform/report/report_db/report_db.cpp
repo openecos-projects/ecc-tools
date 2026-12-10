@@ -73,7 +73,8 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryTable()
   auto idb_core_box = idb_layout->get_core()->get_bounding_box();
   auto core_width = ((double) idb_core_box->get_width()) / dbu;
   auto core_height = ((double) idb_core_box->get_height()) / dbu;
-  *tbl << "CORE Area ( um^2 )" << ReportBase::format("%f = %03f * %03f", core_width * core_height, core_width, core_height) << TABLE_ENDLINE;
+  *tbl << "CORE Area ( um^2 )" << ReportBase::format("%f = %03f * %03f", core_width * core_height, core_width, core_height)
+       << TABLE_ENDLINE;
   *tbl << "CORE Usage" << ReportBase::format("%f", dmInst->coreUtilization()) << TABLE_ENDLINE;
 
   *tbl << TABLE_SKIP << TABLE_SKIP << TABLE_ENDLINE;
@@ -283,7 +284,7 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryLayers()
 
   for (auto special_net : idb_design->get_special_net_list()->get_net_list()) {
     for (auto special_wire : special_net->get_wire_list()->get_wire_list()) {
-      for (auto special_segment : special_wire->get_segment_list()) {
+      for (auto special_segment : special_wire->segments()) {
         size_t order = special_segment->get_layer()->get_order();
         if (order < 0 || order >= layer_specialnet_value_list.size()) {
           continue;

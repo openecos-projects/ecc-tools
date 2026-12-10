@@ -26,6 +26,7 @@
 namespace icts {
 
 struct FastStaContext;
+struct FastStaPowerSummary;
 
 class FastStaPower
 {
@@ -33,6 +34,7 @@ class FastStaPower
   FastStaPower() = delete;
 
   static auto update(FastStaContext& context) -> bool;
+  static auto summarizeScope(const FastStaContext& context, double switching_power_w) -> FastStaPowerSummary;
 };
 
 }  // namespace icts

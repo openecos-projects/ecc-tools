@@ -31,18 +31,21 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "utility/logger/Logger.hpp"
 #include "def_write.h"
+
+#include <stdarg.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <optional>
-#include <stdarg.h>
 #include <string_view>
-#include <zlib.h>
+
 #include "../../../data/design/IdbDesign.h"
 #include "boost_definition.h"
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
@@ -54,8 +57,8 @@ bool has_regular_pg_connection(IdbPin* pin)
 {
   auto* regular = pin->get_net();
   auto* special = pin->get_special_net();
-  return regular != nullptr && regular->is_pdn() && special != nullptr
-         && regular->get_net_name() == special->get_net_name() && regular->get_connect_type() == special->get_connect_type();
+  return regular != nullptr && regular->is_pdn() && special != nullptr && regular->get_net_name() == special->get_net_name()
+         && regular->get_connect_type() == special->get_connect_type();
 }
 
 struct DefBusBitName
@@ -98,9 +101,8 @@ std::string escapeDefBusBitChars(const std::string& name, const IdbBusBitChars* 
   escaped_name.reserve(name.size());
   for (size_t index = 0; index < name.size(); ++index) {
     const char character = name[index];
-    const bool is_bus_bit_delimiter = unescaped_bus_bit
-                                      && (index == unescaped_bus_bit->left_delimiter_pos
-                                          || index == unescaped_bus_bit->right_delimiter_pos);
+    const bool is_bus_bit_delimiter
+        = unescaped_bus_bit && (index == unescaped_bus_bit->left_delimiter_pos || index == unescaped_bus_bit->right_delimiter_pos);
     if ((character == bus_bit_chars->getLeftDelimiter() || character == bus_bit_chars->getRightDelimiter()) && !is_bus_bit_delimiter) {
       escaped_name.push_back('\\');
     }
@@ -146,6 +148,10 @@ DefWrite::~DefWrite()
  */
 bool DefWrite::initFile(const char* file)
 {
+  _output.resize(4 * 1024 * 1024);
+  _output_size = 0;
+  _output_ok = true;
+
   // Creating a compressed format handle
   if (std::string_view(file).find(".gz") != std::string_view::npos) {
     _font = SaveFormat::kGzip;
@@ -174,6 +180,7 @@ bool DefWrite::initFile(const char* file)
  */
 bool DefWrite::closeFile()
 {
+  flush_output();
   bool result = false;
   switch (_font) {
     case SaveFormat::kGzip:
@@ -187,7 +194,7 @@ bool DefWrite::closeFile()
       _file_write = nullptr;
       break;
   }
-  return result;
+  return result && _output_ok;
 }
 
 /**
@@ -195,19 +202,72 @@ bool DefWrite::closeFile()
  *
  * @param strdata Formatted string data.
  */
+void DefWrite::flush_output()
+{
+  if (_output_ok && _output_size != 0) {
+    if (_font == SaveFormat::kGzip) {
+      _output_ok = gzwrite(_file_write_gz, _output.data(), _output_size) == static_cast<int>(_output_size);
+    } else {
+      _output_ok = fwrite(_output.data(), 1, _output_size, _file_write) == _output_size;
+    }
+  }
+  _output_size = 0;
+}
+
+void DefWrite::append(std::string_view text)
+{
+  while (!text.empty() && _output_ok) {
+    const auto count = std::min(text.size(), _output.size() - _output_size);
+    std::memcpy(_output.data() + _output_size, text.data(), count);
+    _output_size += count;
+    text.remove_prefix(count);
+    if (_output_size == _output.size()) {
+      flush_output();
+    }
+  }
+}
+
+void DefWrite::append(int32_t value)
+{
+  char digits[16];
+  const auto [end, error] = std::to_chars(std::begin(digits), std::end(digits), value);
+  append(std::string_view(digits, end - digits));
+}
+
 void DefWrite::writestr(const char* strdata, ...)
 {
+  if (!_output_ok) {
+    return;
+  }
+  const auto available = _output.size() - _output_size;
   va_list args;
   va_start(args, strdata);
-  switch (_font) {
-    case SaveFormat::kUnzip:
-      vfprintf(_file_write, strdata, args);
-      break;
-    case SaveFormat::kGzip:
-      gzvprintf(_file_write_gz, strdata, args);
-      break;
-  }
+  const int length = vsnprintf(_output.data() + _output_size, available, strdata, args);
   va_end(args);
+  if (length < 0) {
+    _output_ok = false;
+  } else if (static_cast<size_t>(length) < available) {
+    _output_size += length;
+  } else {
+    flush_output();
+    const size_t size = static_cast<size_t>(length) + 1;
+    std::vector<char> oversized;
+    char* buffer = _output.data();
+    if (size > _output.size()) {
+      oversized.resize(size);
+      buffer = oversized.data();
+    }
+    va_start(args, strdata);
+    const int written = vsnprintf(buffer, size, strdata, args);
+    va_end(args);
+    if (written != length) {
+      _output_ok = false;
+    } else if (oversized.empty()) {
+      _output_size = length;
+    } else {
+      append(std::string_view(oversized.data(), length));
+    }
+  }
 }
 
 std::string DefWrite::format_instance_name(const std::string& name) const
@@ -556,8 +616,8 @@ int32_t DefWrite::write_via()
             continue;
           }
 
-          writestr("  + RECT %s ( %d %d ) ( %d %d )\n", master_fixed->get_layer()->get_name().c_str(), rect->get_low_x(),
-                   rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+          writestr("  + RECT %s ( %d %d ) ( %d %d )\n", master_fixed->get_layer()->get_name().c_str(), rect->get_low_x(), rect->get_low_y(),
+                   rect->get_high_x(), rect->get_high_y());
         }
       }
 
@@ -684,7 +744,8 @@ int32_t DefWrite::write_pin()
           writestr("\n");
         }
         if (port->is_placed()) {
-          writestr("   + %s ( %d %d ) %s\n", status.c_str(), port->get_coordinate()->get_x(), port->get_coordinate()->get_y(), orient.c_str());
+          writestr("   + %s ( %d %d ) %s\n", status.c_str(), port->get_coordinate()->get_x(), port->get_coordinate()->get_y(),
+                   orient.c_str());
         }
       }
     } else {
@@ -802,8 +863,8 @@ int32_t DefWrite::write_specialnet_wire_segment_points(IdbSpecialWireSegment* se
   } else if (point_start->get_y() == point_second->get_y()) {
     second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
   } else {
-    second_point
-        = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
+    second_point = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()),
+                                        segment->get_point_ext(point_second));
   }
   writestr(" %s%s %d %s %s %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_route_width(), shape.c_str(),
            start_point.c_str(), second_point.c_str());
@@ -834,14 +895,25 @@ int32_t DefWrite::write_specialnet_wire_segment_via(IdbSpecialWireSegment* segme
       second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
     } else {
       second_point = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()),
-                                           segment->get_point_ext(point_second));
+                                          segment->get_point_ext(point_second));
     }
     writestr(" %s%s %d %s %s %s %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_route_width(),
              shape.c_str(), start_point.c_str(), second_point.c_str(), segment->get_via()->get_name().c_str());
   } else {
-    writestr(" %s%s %d %s ( %d %d ) %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_route_width(),
-             shape.c_str(), segment->get_point_start()->get_x(), segment->get_point_start()->get_y(),
-             segment->get_via()->get_name().c_str());
+    append(" ");
+    append(wire_new_str);
+    append(segment->get_layer()->get_name());
+    append(" ");
+    append(segment->get_route_width());
+    append(" ");
+    append(shape);
+    append(" ( ");
+    append(segment->get_point_start()->get_x());
+    append(" ");
+    append(segment->get_point_start()->get_y());
+    append(" ) ");
+    append(segment->get_via()->get_name());
+    append("\n");
   }
 
   return kDbSuccess;
@@ -893,7 +965,7 @@ int32_t DefWrite::write_specialnet_wire(IdbSpecialWire* wire)
   }
 
   int32_t index = 0;
-  for (IdbSpecialWireSegment* segment : wire->get_segment_list()) {
+  for (IdbSpecialWireSegment* segment : wire->segments()) {
     string str_head = index == 0 ? wire_state : "    NEW ";
     write_specialnet_wire_segment(segment, str_head);
     index++;
@@ -972,8 +1044,7 @@ int32_t DefWrite::write_net()
     std::string net_name = format_net_name(net->get_net_name());
     writestr("- %s", net_name.c_str());
 
-    auto* io_pins = net->get_io_pins();
-    for (auto* io_pin : io_pins->get_pin_list()) {
+    for (auto* io_pin : net->io_pins()) {
       const std::string pin_name = format_io_pin_name(io_pin->get_pin_name());
       writestr(" ( PIN %s )", pin_name.c_str());
     }
@@ -995,7 +1066,7 @@ int32_t DefWrite::write_net()
     }
 
     if (net->get_wire_list()->get_num() > 0) {
-      for (IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
+      for (IdbRegularWire* wire : net->wires()) {
         write_net_wire(wire);
       }
     }
@@ -1065,8 +1136,8 @@ int32_t DefWrite::write_net_wire_segment_points(IdbRegularWireSegment* segment, 
   } else if (point_start->get_y() == point_second->get_y()) {
     second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
   } else {
-    second_point
-        = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
+    second_point = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()),
+                                        segment->get_point_ext(point_second));
   }
   writestr("%s %s %s %s%s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), start_point.c_str(), virtual_str,
            second_point.c_str());
@@ -1092,10 +1163,10 @@ int32_t DefWrite::write_net_wire_segment_via(IdbRegularWireSegment* segment, str
       second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
     } else {
       second_point = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()),
-                                           segment->get_point_ext(point_second));
+                                          segment->get_point_ext(point_second));
     }
-    writestr("%s %s %s %s %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), start_point.c_str(),
-             second_point.c_str(), segment->get_via_list().at(_POINT_START_)->get_name().c_str());
+    writestr("%s %s %s %s %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), start_point.c_str(), second_point.c_str(),
+             segment->get_via_list().at(_POINT_START_)->get_name().c_str());
   } else {
     writestr("%s %s ( %d %d ) %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_point_start()->get_x(),
              segment->get_point_start()->get_y(), segment->get_via_list().at(_POINT_START_)->get_name().c_str());
@@ -1382,7 +1453,7 @@ int32_t DefWrite::write_lef_macro_pins()
       }
 
       for (auto* wire : net->get_wire_list()->get_wire_list()) {
-        for (auto* segment : wire->get_segment_list()) {
+        for (auto* segment : wire->segments()) {
           if ((segment->is_via() && segment->get_point_num() < 2) || segment->get_layer() != layer) {
             continue;
           }
@@ -1475,7 +1546,7 @@ std::pair<int, int> DefWrite::get_pdn_layer_order_range()
 
   for (auto* net : pdn_list->get_net_list()) {
     for (auto* wire : net->get_wire_list()->get_wire_list()) {
-      for (auto* segment : wire->get_segment_list()) {
+      for (auto* segment : wire->segments()) {
         if (segment->is_via() && segment->get_point_num() < 2) {
           continue;
         }
@@ -1511,7 +1582,7 @@ int32_t DefWrite::write_lef_macro_obs()
       /// exclude pdn data for top layer of pdn
       for (auto* net : pdn_list->get_net_list()) {
         for (auto* wire : net->get_wire_list()->get_wire_list()) {
-          for (auto* segment : wire->get_segment_list()) {
+          for (auto* segment : wire->segments()) {
             if ((segment->is_via() && segment->get_point_num() < 2) || segment->get_layer() != layer) {
               continue;
             }

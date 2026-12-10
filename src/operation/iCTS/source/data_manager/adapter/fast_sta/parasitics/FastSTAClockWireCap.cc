@@ -240,8 +240,8 @@ auto FastStaClockWire::assignMetalCapacitance(const ClockWireTechnology& technol
     edge.driver_capacitance_pf = edge.capacitance_pf;
     for (const auto id : {edge.from, edge.to}) {
       auto& node = parasitic.rc_nodes.at(id);
-      node.ground_cap_pf += edge.ground_capacitance_pf / 2;
-      node.coupling_cap_pf += edge.coupling_capacitance_pf / 2;
+      node.editDetails().ground_cap_pf += edge.ground_capacitance_pf / 2;
+      node.editDetails().coupling_cap_pf += edge.coupling_capacitance_pf / 2;
       node.wire_cap_pf += edge.capacitance_pf / 2;
       node.driver_wire_cap_pf += edge.capacitance_pf / 2;
       node.lateral_cap_pf += lateral_by_edge[index] / 2;

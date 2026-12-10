@@ -107,12 +107,23 @@ DataManager* DataManager::_dm_instance = nullptr;
 
 #if 1  // build
 
-void DataManager::buildDesign()
+void DataManager::buildDesign(bool copy_instance_timing_tables)
 {
   buildConfig();
-  LinkNetwork(_database.network(), _database.liberty()).link();
+  LinkNetwork(_database.network(), _database.liberty(), copy_instance_timing_tables).link();
   printConfig();
   printDatabase();
+}
+
+void DataManager::ensureSdcNetwork(std::string_view command)
+{
+  ++_sdc_network_requests;
+  if (_load_sdc_network) {
+    if (_first_sdc_network_promotion_command.empty())
+      _first_sdc_network_promotion_command = command;
+    _load_sdc_network();
+    _load_sdc_network = {};
+  }
 }
 
 void DataManager::buildConfig()

@@ -646,6 +646,8 @@ auto ObjectKindName(SdcObjectKind kind) -> std::string
       return "net";
     case SdcObjectKind::kClock:
       return "clock";
+    case SdcObjectKind::kCell:
+      return "cell";
     case SdcObjectKind::kUnknown:
       return "unknown";
   }
@@ -726,6 +728,8 @@ auto ResolveRefNets(idb::IdbDesign* idb_design, const SdcObjectRef& ref) -> std:
       append_net(net_list == nullptr ? nullptr : net_list->find_net(ref.name));
       break;
     case SdcObjectKind::kClock:
+      break;
+    case SdcObjectKind::kCell:
       break;
     case SdcObjectKind::kUnknown:
       append_net(net_list == nullptr ? nullptr : net_list->find_net(ref.name));

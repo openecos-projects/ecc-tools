@@ -23,9 +23,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <boost/polygon/polygon.hpp>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -37,6 +40,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,6 +48,7 @@
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockWire.hh"
 #include "FastSTADmpCeff.hh"
+#include "FastSTALogicAnalysis.hh"
 #include "FastSTAParasitics.hh"
 #include "FastSTAPower.hh"
 #include "FastSTATiming.hh"
@@ -199,13 +204,13 @@ TEST(FastSTATest, ExpandedMacroCrossingUsesUpperTracksViaStacksAndLayerRc)
   context.wire_width_um = 0.04;
   context.clock_wire_technology = std::make_shared<icts::ClockWireTechnology>(UpperLayerTechnology());
   icts::FastStaNet net;
-  net.name = "clock";
+  net.setName("clock");
   net.driver_node_id = 0;
   for (int y : {0, 1000}) {
     const auto* name = y == 0 ? "source" : "sink";
     auto* pin = design.get_io_pin_list()->add_pin_list(name);
     pin->set_as_io();
-    pin->set_net_name(net.name);
+    pin->set_net_name(net.name());
     pin->set_location(0, y);
     pin->set_orient();
     pin->set_average_coordinate(0, y);
@@ -215,13 +220,15 @@ TEST(FastSTATest, ExpandedMacroCrossingUsesUpperTracksViaStacksAndLayerRc)
     pin->get_port_box_list().push_back(shape.release());
     const auto id = context.nodes.size();
     icts::FastStaNode node;
-    node.name = name;
-    node.pin_name = name;
+    node.setName(name);
+    node.setPinName(name);
     node.location = {0, y};
     context.nodes.push_back(std::move(node));
-    net.parasitic.rc_nodes.push_back({.name = name, .terminal_node_id = id, .terminal_node_ids = {}, .location = {0, y}});
+    auto& rc_node = net.editParasitic().rc_nodes.emplace_back(0.0, id);
+    rc_node.editDetails().name = name;
+    rc_node.location = {0, y};
   }
-  net.parasitic.rc_edges.push_back({.from = 0, .to = 1});
+  net.editParasitic().rc_edges.push_back({.from = 0, .to = 1});
   const auto failure = icts::FastStaClockWire::expand(context, net);
   ASSERT_FALSE(failure) << failure.value_or("");
   std::vector<double> vias;
@@ -229,30 +236,30 @@ TEST(FastSTATest, ExpandedMacroCrossingUsesUpperTracksViaStacksAndLayerRc)
   std::size_t upper_wires = 0;
   std::size_t side_jogs = 0;
   std::size_t base_runs = 0;
-  for (const auto& edge : net.parasitic.rc_edges) {
-    const auto& a = net.parasitic.rc_nodes[edge.from];
-    const auto& b = net.parasitic.rc_nodes[edge.to];
+  for (const auto& edge : net.parasitic().rc_edges) {
+    const auto& a = net.parasitic().rc_nodes[edge.from];
+    const auto& b = net.parasitic().rc_nodes[edge.to];
     capacitance += edge.capacitance_pf;
-    if (a.routing_layer != b.routing_layer) {
-      EXPECT_EQ(std::abs(a.routing_layer - b.routing_layer), 1);
+    if (a.details().routing_layer != b.details().routing_layer) {
+      EXPECT_EQ(std::abs(a.details().routing_layer - b.details().routing_layer), 1);
       EXPECT_EQ(a.location.x_dbu, b.location.x_dbu);
       EXPECT_EQ(a.location.y_dbu, b.location.y_dbu);
       vias.push_back(edge.resistance_ohm);
-    } else if (a.routing_layer == 2) {
+    } else if (a.details().routing_layer == 2) {
       ++upper_wires;
       EXPECT_EQ(a.location.x_dbu, 3);
       EXPECT_EQ(b.location.x_dbu, 3);
       EXPECT_EQ(std::min(a.location.y_dbu, b.location.y_dbu), 190);
       EXPECT_EQ(std::max(a.location.y_dbu, b.location.y_dbu), 810);
       EXPECT_DOUBLE_EQ(edge.resistance_ohm, 0.3 * 620 / 12);
-    } else if (a.routing_layer == 0) {
+    } else if (a.details().routing_layer == 0) {
       ++base_runs;
       EXPECT_EQ(a.location.x_dbu, 0);
       EXPECT_EQ(b.location.x_dbu, 0);
       EXPECT_EQ(std::abs(a.location.y_dbu - b.location.y_dbu), 190);
     } else {
       ++side_jogs;
-      EXPECT_EQ(a.routing_layer, 1);
+      EXPECT_EQ(a.details().routing_layer, 1);
       EXPECT_EQ(a.location.y_dbu, b.location.y_dbu);
       EXPECT_EQ(std::abs(a.location.x_dbu - b.location.x_dbu), 3);
     }
@@ -432,45 +439,51 @@ TEST(FastSTATest, MacroPinEscapesOnLowerMetalBeforeCrossingObstructions)
   context.dbu_per_um = technology.dbu_per_um;
   context.clock_wire_technology = std::make_shared<icts::ClockWireTechnology>(technology);
   context.nodes.resize(2);
-  context.nodes[0].name = context.nodes[0].pin_name = "source";
+  context.nodes[0].setName("source");
+  context.nodes[0].setPinName("source");
   context.nodes[0].location = {250, 100};
-  context.nodes[1].name = "receiver/CK";
-  context.nodes[1].inst_name = "receiver";
-  context.nodes[1].cell_master = "memory";
-  context.nodes[1].pin_name = "CK";
+  context.nodes[1].setName("receiver/CK");
+  context.nodes[1].setInstName("receiver");
+  context.nodes[1].setCellMaster("memory");
+  context.nodes[1].setPinName("CK");
   context.nodes[1].location = {0, 0};
   context.nodes[1].physical_orientation = icts::CellOrientation::kN;
   icts::FastStaNet net;
-  net.name = "clock";
+  net.setName("clock");
   net.driver_node_id = 0;
-  net.parasitic.rc_nodes = {{.name = "source", .terminal_node_id = 0, .terminal_node_ids = {}, .location = {250, 100}},
-                            {.name = "junction", .terminal_node_ids = {}, .location = {250, 0}},
-                            {.name = "receiver/CK", .terminal_node_id = 1, .terminal_node_ids = {}, .location = {0, 0}}};
-  net.parasitic.rc_edges = {{.from = 0, .to = 1}, {.from = 1, .to = 2}};
-  net.load_node_ids = {1U};
+  const auto add_node = [&](const char* name, icts::FastStaNodeId terminal, icts::FastStaPoint location) {
+    auto& node = net.editParasitic().rc_nodes.emplace_back(0.0, terminal);
+    node.editDetails().name = name;
+    node.location = location;
+  };
+  add_node("source", 0U, {250, 100});
+  add_node("junction", icts::kInvalidFastStaNodeId, {250, 0});
+  add_node("receiver/CK", 1U, {0, 0});
+  net.editParasitic().rc_edges = {{.from = 0, .to = 1}, {.from = 1, .to = 2}};
+  net.mutableLoads() = {1U};
   context.nets.push_back(net);
   const auto expanded = icts::FastStaClockWire::expand(context, net);
   ASSERT_FALSE(expanded) << expanded.value_or("");
   std::size_t lower_escapes = 0U;
   std::size_t vias = 0U;
-  for (const auto& edge : net.parasitic.rc_edges) {
-    const auto& a = net.parasitic.rc_nodes[edge.from];
-    const auto& b = net.parasitic.rc_nodes[edge.to];
-    if (a.routing_layer != b.routing_layer) {
+  for (const auto& edge : net.parasitic().rc_edges) {
+    const auto& a = net.parasitic().rc_nodes[edge.from];
+    const auto& b = net.parasitic().rc_nodes[edge.to];
+    if (a.details().routing_layer != b.details().routing_layer) {
       ++vias;
-      EXPECT_EQ(std::abs(a.routing_layer - b.routing_layer), 1);
+      EXPECT_EQ(std::abs(a.details().routing_layer - b.details().routing_layer), 1);
       EXPECT_EQ(a.location.x_dbu, b.location.x_dbu);
       EXPECT_EQ(a.location.y_dbu, b.location.y_dbu);
       EXPECT_GT(std::max(std::abs(a.location.x_dbu), std::abs(a.location.y_dbu)), 102);
-    } else if (a.routing_layer == 0 && a.location.y_dbu != b.location.y_dbu) {
+    } else if (a.details().routing_layer == 0 && a.location.y_dbu != b.location.y_dbu) {
       ++lower_escapes;
       EXPECT_EQ(a.location.x_dbu, 0);
       EXPECT_EQ(b.location.x_dbu, 0);
-    } else if (a.routing_layer > 0) {
-      const auto width = technology.layers.at(static_cast<std::size_t>(a.routing_layer)).width_dbu;
+    } else if (a.details().routing_layer > 0) {
+      const auto width = technology.layers.at(static_cast<std::size_t>(a.details().routing_layer)).width_dbu;
       const icts::ClockWireRect shape{2LL * std::min(a.location.x_dbu, b.location.x_dbu) - width, 2LL * std::min(a.location.y_dbu, b.location.y_dbu) - width,
                                       2LL * std::max(a.location.x_dbu, b.location.x_dbu) + width, 2LL * std::max(a.location.y_dbu, b.location.y_dbu) + width};
-      EXPECT_FALSE(fixed->overlaps(a.routing_layer, shape, net.name));
+      EXPECT_FALSE(fixed->overlaps(a.details().routing_layer, shape, net.name()));
     }
   }
   EXPECT_EQ(lower_escapes, 1U);
@@ -565,7 +578,7 @@ TEST(FastSTATest, ConditionalOneEdgeClockGateStopsOnlyTheDisabledBranch)
     icts::fast_sta::PropagateReadyQueue(context, ready);
     const auto& sink = context.nodes.at(3U);
     EXPECT_EQ(sink.clock_inactive, enable == false);
-    EXPECT_EQ(sink.timing.valid, enable != false);
+    EXPECT_EQ(sink.clockTiming().valid, enable != false);
   }
 }
 
@@ -621,8 +634,8 @@ auto MakeTwoBufferReferenceContext() -> icts::FastStaContext
   // This reference fixture has an ideal source wire; supply that RC fact
   // explicitly rather than asking production to turn absent geometry into zero.
   auto source_rc = MakeRcNode("clk@ideal", 0.0, 0.0, 0.0, 0.0, 0U);
-  source_rc.terminal_node_ids = {1U};
-  context.nets.front().parasitic = MakeParasitic({source_rc}, {}, 0U);
+  source_rc.editDetails().terminals = {1U};
+  context.nets.front().editParasitic() = MakeParasitic({source_rc}, {}, 0U);
   return context;
 }
 
@@ -659,7 +672,7 @@ TEST(FastSTATest, ClockContextBuildDoesNotRequireBufferModelForNonPropagationSin
   const auto context = icts::FastStaClockTree::buildFromClock(clock);
   ASSERT_EQ(context.nodes.size(), 1U);
   EXPECT_EQ(context.nodes.front().kind, icts::FastStaNodeKind::kSink);
-  EXPECT_EQ(context.nodes.front().cell_master, "DFFQX1H7L");
+  EXPECT_EQ(context.nodes.front().cellMaster(), "DFFQX1H7L");
   EXPECT_TRUE(context.liberty_cell_by_master.empty());
 }
 
@@ -696,6 +709,27 @@ TEST(FastSTATest, DmpDriverTimingProducesCeffAndLoadSlew)
   EXPECT_TRUE(load_timing.valid);
   EXPECT_GT(load_timing.wire_delay_ns, 0.0);
   EXPECT_GE(load_timing.load_slew_ns, driver_timing.driver_slew_ns);
+}
+
+TEST(FastSTATest, IdenticalDriverWaveformsGiveBitIdenticalReceiverTiming)
+{
+  const icts::FastStaPiModel pi{.near_cap_pf = 0.2, .resistance_ohm = 1000.0, .far_cap_pf = 0.8};
+  const auto cell = MakeCell("receiver", 0.20, 1.5, 0.01);
+  for (const auto transition : {icts::FastStaTransition::kRise, icts::FastStaTransition::kFall}) {
+    const auto early = icts::FastStaDmpCeff::calcDriverTiming(cell, pi, transition, 0.2);
+    auto late = early;
+    ASSERT_TRUE(early.valid);
+    ASSERT_TRUE(icts::FastStaDmpCeff::sameLoadWaveform(early, late));
+    for (const auto elmore : {0.0, 0.015, 0.15}) {
+      const auto first = icts::FastStaDmpCeff::calcLoadDelaySlew(early, elmore, &cell);
+      const auto second = icts::FastStaDmpCeff::calcLoadDelaySlew(late, elmore, &cell);
+      ASSERT_TRUE(first.valid && second.valid);
+      EXPECT_EQ(std::bit_cast<uint64_t>(first.wire_delay_ns), std::bit_cast<uint64_t>(second.wire_delay_ns));
+      EXPECT_EQ(std::bit_cast<uint64_t>(first.load_slew_ns), std::bit_cast<uint64_t>(second.load_slew_ns));
+    }
+    late.output_threshold = std::nextafter(late.output_threshold, 1.0);
+    EXPECT_FALSE(icts::FastStaDmpCeff::sameLoadWaveform(early, late));
+  }
 }
 
 TEST(FastSTATest, DmpResistanceRecoversAnalyticStepDriver)
@@ -794,22 +828,22 @@ TEST(FastSTATest, TwoBufferPropagationMatchesReferenceValues)
   context.root_input_slew_ns = 0.2;
   ASSERT_TRUE(icts::FastStaTiming::update(context));
 
-  ASSERT_TRUE(context.nodes.at(1U).timing.valid);
-  ASSERT_TRUE(context.nodes.at(2U).timing.valid);
-  ASSERT_TRUE(context.nodes.at(3U).timing.valid);
-  ASSERT_TRUE(context.nodes.at(4U).timing.valid);
-  ASSERT_TRUE(context.nodes.at(5U).timing.valid);
+  ASSERT_TRUE(context.nodes.at(1U).clockTiming().valid);
+  ASSERT_TRUE(context.nodes.at(2U).clockTiming().valid);
+  ASSERT_TRUE(context.nodes.at(3U).clockTiming().valid);
+  ASSERT_TRUE(context.nodes.at(4U).clockTiming().valid);
+  ASSERT_TRUE(context.nodes.at(5U).clockTiming().valid);
 
-  EXPECT_NEAR(context.nodes.at(1U).timing.arrival_ns, 0.0, 1e-9);
-  EXPECT_NEAR(context.nodes.at(1U).timing.slew_ns, 0.199999988, 1e-6);
-  EXPECT_NEAR(context.nodes.at(2U).timing.arrival_ns, 0.151928046, 1e-6);
-  EXPECT_NEAR(context.nodes.at(2U).timing.slew_ns, 0.275377176, 1e-6);
-  EXPECT_NEAR(context.nodes.at(3U).timing.arrival_ns, 0.295330301, 1e-6);
-  EXPECT_NEAR(context.nodes.at(3U).timing.slew_ns, 0.289267144, 1e-6);
-  EXPECT_NEAR(context.nodes.at(4U).timing.arrival_ns, 0.442697766, 1e-6);
-  EXPECT_NEAR(context.nodes.at(4U).timing.slew_ns, 0.263790900, 1e-6);
-  EXPECT_NEAR(context.nodes.at(5U).timing.arrival_ns, 0.521786209, 1e-6);
-  EXPECT_NEAR(context.nodes.at(5U).timing.slew_ns, 0.266189638, 1e-6);
+  EXPECT_NEAR(context.nodes.at(1U).clockTiming().arrival_ns, 0.0, 1e-9);
+  EXPECT_NEAR(context.nodes.at(1U).clockTiming().slew_ns, 0.199999988, 1e-6);
+  EXPECT_NEAR(context.nodes.at(2U).clockTiming().arrival_ns, 0.151928046, 1e-6);
+  EXPECT_NEAR(context.nodes.at(2U).clockTiming().slew_ns, 0.275377176, 1e-6);
+  EXPECT_NEAR(context.nodes.at(3U).clockTiming().arrival_ns, 0.295330301, 1e-6);
+  EXPECT_NEAR(context.nodes.at(3U).clockTiming().slew_ns, 0.289267144, 1e-6);
+  EXPECT_NEAR(context.nodes.at(4U).clockTiming().arrival_ns, 0.442697766, 1e-6);
+  EXPECT_NEAR(context.nodes.at(4U).clockTiming().slew_ns, 0.263790900, 1e-6);
+  EXPECT_NEAR(context.nodes.at(5U).clockTiming().arrival_ns, 0.521786209, 1e-6);
+  EXPECT_NEAR(context.nodes.at(5U).clockTiming().slew_ns, 0.266189638, 1e-6);
 }
 
 TEST(FastSTATest, SignedSlackReducesTransitionsOncePerEndpoint)
@@ -825,7 +859,7 @@ TEST(FastSTATest, SignedSlackReducesTransitionsOncePerEndpoint)
       std::ranges::fill(table.values, 0.05);
     }
   }
-  context.timing_checks.back().requirement_override_ns = 0.40;
+  context.editLogicGraph().checks.back().requirement_override_ns = 0.40;
 
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   ASSERT_EQ(context.timing_relations.size(), 4U);
@@ -847,7 +881,7 @@ TEST(FastSTATest, SignedSlackReducesTransitionsOncePerEndpoint)
 TEST(FastSTATest, ClockPathLimitsProjectSetupAndHoldInOppositeDirections)
 {
   auto context = MakeClockAndLogicContext();
-  context.timing_launches.front().clock_node_id = 1U;
+  context.editLogicGraph().launches.front().clock_node_id = 1U;
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   ASSERT_EQ(context.timing_relations.size(), 4U);
   auto other_clock = context.timing_relations.front();
@@ -874,10 +908,115 @@ TEST(FastSTATest, ClockPathLimitsProjectSetupAndHoldInOppositeDirections)
   }
 }
 
+TEST(FastSTATest, DeferredLogicPublicationPreservesTimingAndRelationFacts)
+{
+  auto reference = MakeClockAndLogicContext();
+  const auto driver = reference.nodes.size() - 1U;
+  const auto receiver = reference.nodes.size();
+  const auto net = reference.nets.size();
+  reference.nodes[driver].output_net_ids.push_back(net);
+  reference.nodes.push_back(MakeNode(icts::FastStaNodeKind::kSink, "data_load", "", "D", "", {}, 0.01, net, {}));
+  reference.nodes.back().domain = icts::FastStaNodeDomain::kLogic;
+  auto rc = MakeParasitic({MakeRcNode("data@0", 0.0, 0.0, 0.0, 0.0, driver), MakeRcNode("data@1", 0.0, 0.1, 0.01, 0.0, receiver)},
+                          {{.from = 0U, .to = 1U, .resistance_ohm = 100.0}}, 0U);
+  reference.nets.push_back(MakeNet("data_wire", driver, {receiver}, 1.0, std::move(rc)));
+  reference.nets.back().domain = icts::FastStaNetDomain::kLogic;
+  for (auto& check : reference.editLogicGraph().checks) {
+    check.data_node_id = icts::FastStaPointIndexOf(receiver);
+  }
+  auto candidate = reference;
+  ASSERT_TRUE(icts::FastStaTiming::update(reference));
+  ASSERT_TRUE(icts::FastStaTiming::update(candidate, true));
+  auto analysis = icts::fast_sta::AnalyzeLogic(candidate, {}, {}, true);
+  ASSERT_TRUE(analysis.complete()) << analysis.diagnostic;
+  ASSERT_TRUE(analysis.compact_publication);
+  ASSERT_FALSE(analysis.path_timing->input_drivers.empty());
+  auto publication = icts::fast_sta::PrepareLogicPublication(std::move(analysis));
+  std::move(publication).apply(candidate);
+  ASSERT_TRUE(candidate.compact_logic_timing);
+  ASSERT_FALSE(candidate.stored_checks.empty());
+
+  const auto timing = [](const auto& point) {
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    return std::tuple{bits(point.arrival_ns),
+                      bits(point.slew_ns),
+                      point.launch_node_id,
+                      point.launch_clock_node_id,
+                      bits(point.launch_clock_arrival_ns),
+                      point.driver_model_index,
+                      point.driver_arc_variant_index,
+                      bits(point.driver_input_slew_ns),
+                      point.slew_driver_model_index,
+                      point.slew_driver_arc_variant_index,
+                      bits(point.slew_driver_input_slew_ns),
+                      point.stage_input_node_id,
+                      point.launch_clock_transition,
+                      point.driver_is_launch,
+                      point.slew_driver_is_launch,
+                      point.valid,
+                      point.clockName()};
+  };
+  const auto compare_points = [&] {
+    for (icts::FastStaNodeId id = 0U; id < reference.nodes.size(); ++id) {
+      for (const bool early : {true, false}) {
+        const auto before = reference.nodeTiming(id, early);
+        const auto after = candidate.nodeTiming(id, early);
+        for (std::size_t edge = 0U; edge < before.size(); ++edge) {
+          EXPECT_EQ(timing(before[edge]), timing(after[edge])) << "node=" << id << ", edge=" << edge << ", early=" << early;
+        }
+      }
+    }
+  };
+  compare_points();
+  candidate.expandLogicTiming();
+  compare_points();
+
+  const auto relations = candidate.materializeTimingRelations();
+  ASSERT_EQ(relations.size(), reference.timing_relations.size());
+  for (std::size_t index = 0U; index < relations.size(); ++index) {
+    const auto& actual = relations[index];
+    const auto& expected = reference.timing_relations[index];
+    EXPECT_EQ(actual.relation_id, expected.relation_id);
+    EXPECT_EQ(actual.launch_pin_name, expected.launch_pin_name);
+    EXPECT_EQ(actual.capture_pin_name, expected.capture_pin_name);
+    EXPECT_EQ(actual.launch_clock_name, expected.launch_clock_name);
+    EXPECT_EQ(actual.capture_clock_name, expected.capture_clock_name);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.slack_ns), std::bit_cast<std::uint64_t>(expected.slack_ns));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.adverse_clock_skew_ns), std::bit_cast<std::uint64_t>(expected.adverse_clock_skew_ns));
+  }
+}
+
+TEST(FastSTATest, DirectClockPathCaptureMatchesPublishedRelationProjection)
+{
+  auto context = MakeClockAndLogicContext();
+  context.editLogicGraph().launches.front().clock_node_id = 1U;
+  ASSERT_TRUE(icts::FastStaTiming::update(context));
+
+  const auto published = icts::fast_sta::CollectClockPathLimits(context);
+  ASSERT_TRUE(published.has_value());
+  icts::FastStaClockPathLimits direct;
+  icts::FastStaClockPathCapture capture{.clock_name = context.clock_name, .limits = {}};
+  const auto analysis = icts::fast_sta::AnalyzeLogic(context, {}, std::span{&capture, 1U});
+  direct = std::move(capture.limits);
+  ASSERT_TRUE(analysis.complete()) << analysis.diagnostic;
+  EXPECT_TRUE(analysis.relations.empty());
+  EXPECT_EQ(published->pins, direct.pins);
+  ASSERT_EQ(published->checks.size(), direct.checks.size());
+  for (std::size_t index = 0; index < direct.checks.size(); ++index) {
+    const auto& expected = published->checks[index];
+    const auto& actual = direct.checks[index];
+    EXPECT_EQ(expected.early_pin, actual.early_pin);
+    EXPECT_EQ(expected.late_pin, actual.late_pin);
+    EXPECT_EQ(expected.early_edge, actual.early_edge);
+    EXPECT_EQ(expected.late_edge, actual.late_edge);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(expected.slack_at_zero_skew_ns), std::bit_cast<std::uint64_t>(actual.slack_at_zero_skew_ns));
+  }
+}
+
 TEST(FastSTATest, PositiveWnsRemainsSigned)
 {
   auto context = MakeClockAndLogicContext();
-  context.timing_checks.back().requirement_override_ns = 10.0;
+  context.editLogicGraph().checks.back().requirement_override_ns = 10.0;
 
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   EXPECT_GT(context.timing_summary.setup_wns_ns, 0.0);
@@ -900,8 +1039,8 @@ TEST(FastSTATest, TimingUsesContextRootSlewWithoutConfigMutation)
   slow_context.root_input_slew_ns = 0.48;
   ASSERT_TRUE(icts::FastStaTiming::update(slow_context));
 
-  EXPECT_NEAR(fast_context.nodes.at(1U).timing.slew_ns, 0.12, 1e-12);
-  EXPECT_NEAR(slow_context.nodes.at(1U).timing.slew_ns, 0.48, 1e-12);
+  EXPECT_NEAR(fast_context.nodes.at(1U).clockTiming().slew_ns, 0.12, 1e-12);
+  EXPECT_NEAR(slow_context.nodes.at(1U).clockTiming().slew_ns, 0.48, 1e-12);
   EXPECT_NEAR(CTSDM.getConfig().get_root_input_slew(), 0.777, 1e-12);
 }
 
@@ -912,8 +1051,8 @@ TEST(FastSTATest, TimingUpdateRejectsMissingDriverTimingTable)
 
   EXPECT_FALSE(icts::FastStaTiming::update(context));
   EXPECT_FALSE(context.timing_valid);
-  EXPECT_FALSE(context.nodes.at(2U).timing.valid);
-  EXPECT_FALSE(context.nodes.at(3U).timing.valid);
+  EXPECT_FALSE(context.nodes.at(2U).clockTiming().valid);
+  EXPECT_FALSE(context.nodes.at(3U).clockTiming().valid);
 }
 
 TEST(FastSTATest, DmpTablePreparationRevalidatesEverySolve)
@@ -948,15 +1087,15 @@ TEST(FastSTATest, DmpTablePreparationRevalidatesEverySolve)
 TEST(FastSTATest, SourceBoundaryNetUsesNormalNetLoadAndCapFields)
 {
   auto context = MakeTinyContext();
-  context.nets.at(0U).max_cap_pf = 0.15;
+  context.nets.at(0U).editClockState().max_cap_pf = 0.15;
 
   icts::FastStaParasitics::updateNetLoads(context);
 
   const auto& source_boundary_net = context.nets.at(0U);
   EXPECT_EQ(source_boundary_net.driver_node_id, context.source_node_id);
   EXPECT_NEAR(source_boundary_net.load_cap_pf, 0.20, 1e-12);
-  EXPECT_NEAR(source_boundary_net.max_cap_pf, 0.15, 1e-12);
-  EXPECT_GT(source_boundary_net.load_cap_pf, source_boundary_net.max_cap_pf);
+  EXPECT_NEAR(source_boundary_net.clockState().max_cap_pf, 0.15, 1e-12);
+  EXPECT_GT(source_boundary_net.load_cap_pf, source_boundary_net.clockState().max_cap_pf);
 }
 
 TEST(FastSTATest, PiElmoreReductionPropagatesDownstreamCapAndElmore)
@@ -966,33 +1105,33 @@ TEST(FastSTATest, PiElmoreReductionPropagatesDownstreamCapAndElmore)
 
   ASSERT_TRUE(icts::FastStaParasitics::reduceToPiElmore(context, 0U));
 
-  const auto& parasitic = context.nets.at(0U).parasitic;
+  const auto& parasitic = context.nets.at(0U).parasitic();
   EXPECT_TRUE(parasitic.valid);
   EXPECT_NEAR(parasitic.total_cap_pf, 0.20, 1e-12);
-  EXPECT_NEAR(parasitic.rc_nodes.at(1U).downstream_cap_pf, 0.20, 1e-12);
-  EXPECT_NEAR(parasitic.rc_nodes.at(1U).elmore_delay_ns, 0.02, 1e-12);
+  EXPECT_NEAR(parasitic.rc_nodes.at(1U).details().downstream_cap_pf, 0.20, 1e-12);
+  EXPECT_NEAR(parasitic.rc_nodes.at(1U).details().elmore_delay_ns, 0.02, 1e-12);
 }
 
 TEST(FastSTATest, CoupledLateralShareLoadsOnlyTheLateAnalysisAndLeavesTheNominalLoadFact)
 {
   auto context = MakeTinyContext();
   // 0.06 pF of nominal wire on the far RC node, half of it lateral.
-  auto& far = context.nets.at(0U).parasitic.rc_nodes.at(1U);
+  auto& far = context.nets.at(0U).editParasitic().rc_nodes.at(1U);
   far.wire_cap_pf = 0.06;
   far.driver_wire_cap_pf = 0.06;
   far.lateral_cap_pf = 0.03;
   icts::FastStaParasitics::updateNetLoads(context);
   ASSERT_TRUE(icts::FastStaParasitics::reduceToPiElmore(context, 0U));
 
-  const auto& parasitic = context.nets.at(0U).parasitic;
+  const auto& parasitic = context.nets.at(0U).parasitic();
   const auto total = [](const icts::FastStaPiModel& pi) -> double { return pi.near_cap_pf + pi.far_cap_pf; };
   EXPECT_NEAR(parasitic.lateral_cap_pf, 0.03, 1e-12);
   EXPECT_NEAR(parasitic.total_cap_pf, 0.26, 1e-12);
   EXPECT_NEAR(context.nets.at(0U).load_cap_pf, 0.26, 1e-12);
-  EXPECT_NEAR(total(parasitic.driver_pi_by_timing.at(0U).at(0U)), 0.26, 1e-12);
-  EXPECT_NEAR(total(parasitic.driver_pi_by_timing.at(1U).at(0U)), 0.29, 1e-12);
-  EXPECT_NEAR(parasitic.rc_nodes.at(1U).elmore_delay_ns_by_timing.at(0U).at(0U), 0.026, 1e-12);
-  EXPECT_NEAR(parasitic.rc_nodes.at(1U).elmore_delay_ns_by_timing.at(1U).at(0U), 0.029, 1e-12);
+  EXPECT_NEAR(total(parasitic.driverPiByTiming().at(0U).at(0U)), 0.26, 1e-12);
+  EXPECT_NEAR(total(parasitic.driverPiByTiming().at(1U).at(0U)), 0.29, 1e-12);
+  EXPECT_NEAR(parasitic.rc_nodes.at(1U).details().elmore_delay_ns_by_timing.at(0U).at(0U), 0.026, 1e-12);
+  EXPECT_NEAR(parasitic.rc_nodes.at(1U).details().elmore_delay_ns_by_timing.at(1U).at(0U), 0.029, 1e-12);
 }
 
 TEST(FastSTATest, DirectionalRudyConservesOverlapAndNormalizesByAllPreferredPitches)
@@ -1088,7 +1227,90 @@ TEST(FastSTATest, DirectionalRudySubtractsTheUnionOfMacroObstructionsPerLayer)
   EXPECT_DOUBLE_EQ(map->querySegmentOccupancy({35, 5, 35, 5}).horizontal, 0.0);
 }
 
-TEST(FastSTATest, SpatialMetalCapAccumulatesBothAdjacentFacesAndOnlyRepeatsCoplanarCap)
+TEST(FastSTATest, DirectionalRudyScanlineMatchesBoostPolygonTileBits)
+{
+  namespace bp = boost::polygon;
+  constexpr int extent = 641;
+  constexpr int bins = 32;
+  icts::ClockWireTechnology technology;
+  technology.dbu_per_um = 1;
+  technology.layers.resize(3U);
+  std::vector<icts::ClockWirePinMetal> obstructions;
+  std::array<std::vector<bp::rectangle_data<int64_t>>, 3> reference_rects;
+  for (std::size_t i = 0U; i < technology.layers.size(); ++i) {
+    auto& layer = technology.layers[i];
+    layer.id = static_cast<int32_t>(i);
+    layer.horizontal = i != 1U;
+    layer.preferred_pitch_dbu = 2 + static_cast<int>(i);
+    bp::polygon_90_set_data<int64_t> reference;
+    for (int n = 0; n < 384; ++n) {
+      const int x = (113 * n + 7 * layer.id) % 653 - 8;
+      const int y = (47 * n + 11 * layer.id) % 661 - 10;
+      const icts::ClockWireRect box{x, y, x + 3 + n % 29, y + 7 + n % 31};
+      obstructions.push_back({layer.id, box});
+      reference.insert(bp::rectangle_data<int64_t>(box.xmin, box.ymin, box.xmax, box.ymax));
+    }
+    // Coincident corners with an opening and a closing edge at the same ordinate.
+    for (const auto& box : {icts::ClockWireRect{60, 60, 80, 80}, icts::ClockWireRect{80, 80, 100, 100}}) {
+      obstructions.push_back({layer.id, box});
+      reference.insert(bp::rectangle_data<int64_t>(box.xmin, box.ymin, box.xmax, box.ymax));
+    }
+    reference.get_rectangles(reference_rects[i]);
+  }
+  const icts::ClockWireRect die{0, 0, extent, extent};
+  const std::array signals{die};
+  const auto serial = icts::ClockWireOccupancyMap::build(die, signals, technology, {}, obstructions, 1);
+  const auto parallel = icts::ClockWireOccupancyMap::build(die, signals, technology, {}, obstructions, 4);
+  ASSERT_TRUE(serial && parallel);
+  const auto overlap = [](int64_t low, int64_t high, int tile) {
+    return std::max(0.0L, std::min(static_cast<long double>(high) * bins / extent, static_cast<long double>(tile + 1))
+                              - std::max(static_cast<long double>(low) * bins / extent, static_cast<long double>(tile)));
+  };
+  const double tile_span = static_cast<double>(extent) / bins;
+  const double demand = extent * static_cast<double>(1.0L / bins / bins);
+  const auto bits = [](double value) { return std::bit_cast<uint64_t>(value); };
+  for (int row = 0; row < bins; ++row) {
+    for (int column = 0; column < bins; ++column) {
+      icts::ClockWireOccupancy capacity;
+      for (std::size_t i = 0U; i < technology.layers.size(); ++i) {
+        const auto& layer = technology.layers[i];
+        long double blocked = 0.0L;
+        for (const auto& rect : reference_rects[i]) {
+          blocked += overlap(bp::yl(rect), bp::yh(rect), row) * overlap(bp::xl(rect), bp::xh(rect), column);
+        }
+        auto& tracks = layer.horizontal ? capacity.horizontal : capacity.vertical;
+        tracks += (tile_span * tile_span / layer.preferred_pitch_dbu) * static_cast<double>(std::max(0.0L, 1.0L - blocked));
+      }
+      const auto x = static_cast<int>((column + 0.5) * tile_span);
+      const auto y = static_cast<int>((row + 0.5) * tile_span);
+      const auto ref = [&](double tracks) { return bits(demand >= tracks ? 1.0 : demand / tracks); };
+      for (const auto* map : {&*serial, &*parallel}) {
+        const auto tile = map->querySegmentOccupancy({x, y, x, y});
+        EXPECT_EQ(bits(tile.horizontal), ref(capacity.horizontal)) << row << "," << column;
+        EXPECT_EQ(bits(tile.vertical), ref(capacity.vertical)) << row << "," << column;
+      }
+    }
+  }
+  std::vector<icts::ClockWireRect> many_signals;
+  for (int i = 0; i < 5000; ++i) {
+    const int x = (31 * i) % extent;
+    const int y = (17 * i) % extent;
+    many_signals.push_back({x, y, x + i % 7, y + i % 3});
+  }
+  const auto serial_demand = icts::ClockWireOccupancyMap::build(die, many_signals, technology, {}, obstructions, 1);
+  const auto parallel_demand = icts::ClockWireOccupancyMap::build(die, many_signals, technology, {}, obstructions, 4);
+  ASSERT_TRUE(serial_demand && parallel_demand);
+  for (int y = 10; y < extent; y += 20) {
+    for (int x = 10; x < extent; x += 20) {
+      const auto lhs = serial_demand->querySegmentOccupancy({x, y, x, y});
+      const auto rhs = parallel_demand->querySegmentOccupancy({x, y, x, y});
+      EXPECT_EQ(bits(lhs.horizontal), bits(rhs.horizontal));
+      EXPECT_EQ(bits(lhs.vertical), bits(rhs.vertical));
+    }
+  }
+}
+
+TEST(FastSTATest, SpatialMetalCapAddsTheUpperFaceAndOnlyRepeatsCoplanarCap)
 {
   icts::ClockWireTechnology technology;
   technology.dbu_per_um = 1;
@@ -1106,7 +1328,7 @@ TEST(FastSTATest, SpatialMetalCapAccumulatesBothAdjacentFacesAndOnlyRepeatsCopla
   }
   const auto check = [&](int offset, const icts::ClockWireOccupancyMap* occupancy, double vertical, double coplanar, double late_increment) -> void {
     auto context = MakeTinyContext();
-    auto& parasitic = context.nets.front().parasitic;
+    auto& parasitic = context.nets.front().editParasitic();
     parasitic.rc_nodes[0].location = {offset + 2, 5};
     parasitic.rc_nodes[1].location = {offset + 7, 5};
     const std::vector<icts::ClockWireMetal> metal{{0U, 1U, {2LL * (offset + 1), 8, 2LL * (offset + 8), 12}}};
@@ -1127,17 +1349,17 @@ TEST(FastSTATest, SpatialMetalCapAccumulatesBothAdjacentFacesAndOnlyRepeatsCopla
     ASSERT_TRUE(icts::FastStaParasitics::reduceToPiElmore(context, 0U));
     const auto total = [](const icts::FastStaPiModel& pi) -> double { return pi.near_cap_pf + pi.far_cap_pf; };
     EXPECT_NEAR(context.nets.front().load_cap_pf, 0.20 + physical, 1e-12);
-    EXPECT_NEAR(total(parasitic.driver_pi_by_timing[0][0]), 0.20 + physical, 1e-12);
-    EXPECT_NEAR(total(parasitic.driver_pi_by_timing[1][0]), 0.20 + physical + late_increment, 1e-12);
+    EXPECT_NEAR(total(parasitic.driverPiByTiming()[0][0]), 0.20 + physical, 1e-12);
+    EXPECT_NEAR(total(parasitic.driverPiByTiming()[1][0]), 0.20 + physical + late_increment, 1e-12);
   };
   check(0, nullptr, 0.0, 0.0, 18 * 0.002);
-  check(0, &*map, 2 * (10.0 / 40.0) * 14 * 0.001, (10.0 / 50.0) * 18 * 0.002, (10.0 / 50.0) * 18 * 0.002);
-  check(10, &*map, 2 * (20.0 / 40.0) * 14 * 0.001, (20.0 / 50.0) * 18 * 0.002, (20.0 / 50.0) * 18 * 0.002);
+  check(0, &*map, (10.0 / 40.0) * 14 * 0.001, (10.0 / 50.0) * 18 * 0.002, (10.0 / 50.0) * 18 * 0.002);
+  check(10, &*map, (20.0 / 40.0) * 14 * 0.001, (20.0 / 50.0) * 18 * 0.002, (20.0 / 50.0) * 18 * 0.002);
   technology.layers[1].height_dbu = 3;
   technology.layers[1].thickness_dbu = 2;
   technology.layers[1].spacing_dbu = 4;
   const double sidewall = (20.0 / 50.0) * 18 * 0.001 * 3 * 2 / 4;
-  check(10, &*map, 2 * (20.0 / 40.0) * 14 * 0.001, sidewall, sidewall);
+  check(10, &*map, (20.0 / 40.0) * 14 * 0.001, sidewall, sidewall);
 }
 
 TEST(FastSTATest, SkewAddsTheOppositeCornerSpreadBelowTheDivergencePin)
@@ -1146,12 +1368,12 @@ TEST(FastSTATest, SkewAddsTheOppositeCornerSpreadBelowTheDivergencePin)
   context.clock_source_node_ids = {0U};
   context.nodes.push_back(
       MakeNode(icts::FastStaNodeKind::kSink, "other/CLK", "other", "CLK", "", icts::FastStaPoint{.x_dbu = 2000, .y_dbu = 1000}, 0.10, 1U, {}));
-  context.nets.at(1U).load_node_ids.push_back(4U);
+  context.nets.at(1U).mutableLoads().push_back(4U);
   const auto set = [&](icts::FastStaNodeId id, double early_ns, double late_ns) -> void {
     auto& node = context.nodes.at(id);
-    node.early_timing.at(0U) = icts::FastStaTimingPoint{.arrival_ns = early_ns, .slew_ns = 0.01, .valid = true};
-    node.late_timing.at(0U) = icts::FastStaTimingPoint{.arrival_ns = late_ns, .slew_ns = 0.01, .valid = true};
-    node.timing = node.late_timing.at(0U);
+    node.editSide().early_timing.at(0U) = icts::FastStaTimingPoint{.arrival_ns = early_ns, .slew_ns = 0.01, .valid = true};
+    node.editSide().late_timing.at(0U) = icts::FastStaTimingPoint{.arrival_ns = late_ns, .slew_ns = 0.01, .valid = true};
+    node.setClockTiming(node.side().late_timing.at(0U));
   };
   set(0U, 0.0, 0.0);
   set(1U, 0.0, 0.0);
@@ -1180,7 +1402,7 @@ TEST(FastSTATest, TimingAndPowerUpdateContext)
   ASSERT_TRUE(icts::FastStaTiming::update(context));
   EXPECT_TRUE(context.skew.valid);
   EXPECT_EQ(context.skew.max_sink_name, "sink/CLK");
-  EXPECT_GT(context.nodes.at(3U).timing.arrival_ns, 0.0);
+  EXPECT_GT(context.nodes.at(3U).clockTiming().arrival_ns, 0.0);
   EXPECT_TRUE(icts::FastStaPower::update(context));
   EXPECT_NEAR(context.power.area_um2, 1.5, 1e-12);
   EXPECT_GT(context.power.switching_power_w, 0.0);
@@ -1296,11 +1518,11 @@ TEST(FastSTATest, ReconvergentSameClockMuxPropagatesBothUnpinnedInputsAndBlocksC
         MakeNode(icts::FastStaNodeKind::kSink, "sink/CK", "sink", "CK", "", {}, 0.1, 2U, {}),
         MakeNode(icts::FastStaNodeKind::kSink, "u_mux/S0", "u_mux", "S0", "MUX_X1", {}, 0.0, icts::kInvalidFastStaNetId, {}),
     };
-    context.nodes.at(5U).logic_function = "(A * !S0) + (B * S0)";
+    context.nodes.at(5U).setLogicFunction("(A * !S0) + (B * S0)");
     context.nodes.at(7U).domain = icts::FastStaNodeDomain::kLogic;
     for (icts::FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-      context.nodes.at(id).port_name = context.nodes.at(id).pin_name;
-      context.node_id_by_name.emplace(context.nodes.at(id).name, id);
+      context.nodes.at(id).setPortName(context.nodes.at(id).pinName());
+      context.node_id_by_name.emplace(context.nodes.at(id).name(), id);
     }
     context.buffer_input_node_id_by_inst = {{"u_inv", 1U}};
     context.buffer_output_node_id_by_inst = {{"u_inv", 2U}};
@@ -1312,32 +1534,43 @@ TEST(FastSTATest, ReconvergentSameClockMuxPropagatesBothUnpinnedInputsAndBlocksC
     }
     context.initial_buffer_inputs = context.buffer_input_node_id_by_inst;
     context.initial_buffer_outputs = context.buffer_output_node_id_by_inst;
-    for (const auto& node : context.nodes) {
-      context.initial_node_kinds.push_back(node.kind);
-      context.initial_node_domains.push_back(node.domain);
-    }
     context.owner_clock_scope_available = true;
     context.owned_clock_node_ids = {0U, 1U, 4U, 5U, 6U};
     context.owned_clock_sink_node_ids = {6U};
-    context.timing_arcs = {
-        {.from_node_id = 1U, .to_node_id = 2U, .cell_master = "INV_X1", .from_port = "A", .to_port = "Y", .negative_unate = true},
-        {.from_node_id = 3U, .to_node_id = 5U, .cell_master = "MUX_X1", .from_port = "A", .to_port = "Y", .positive_unate = true},
-        {.from_node_id = 4U, .to_node_id = 5U, .cell_master = "MUX_X1", .from_port = "B", .to_port = "Y", .positive_unate = true},
+    context.editLogicGraph().arcs = {
+        {.from_node_id = 1U,
+         .to_node_id = 2U,
+         .cell_master = context.intern("INV_X1"),
+         .from_port = context.intern("A"),
+         .to_port = context.intern("Y"),
+         .negative_unate = true},
+        {.from_node_id = 3U,
+         .to_node_id = 5U,
+         .cell_master = context.intern("MUX_X1"),
+         .from_port = context.intern("A"),
+         .to_port = context.intern("Y"),
+         .positive_unate = true},
+        {.from_node_id = 4U,
+         .to_node_id = 5U,
+         .cell_master = context.intern("MUX_X1"),
+         .from_port = context.intern("B"),
+         .to_port = context.intern("Y"),
+         .positive_unate = true},
     };
     auto make_net = [](std::string name, icts::FastStaNodeId driver, std::vector<icts::FastStaNodeId> loads, double wire_delay_ns) -> icts::FastStaNet {
       icts::FastStaNet net;
-      net.name = std::move(name);
-      net.driver_node_id = driver;
-      net.load_node_ids = loads;
-      net.load_rc_node_ids.resize(loads.size());
+      net.setName(std::move(name));
+      net.setDriver(driver);
+      net.mutableLoads() = loads;
+      net.editLoadRcNodes().resize(loads.size());
       for (std::size_t idx = 0U; idx < loads.size(); ++idx) {
-        net.load_rc_node_ids.at(idx) = idx;
-        net.parasitic.rc_nodes.push_back(MakeRcNode("rc_" + std::to_string(idx), 0.05, 0.2, 0.25, wire_delay_ns, loads.at(idx)));
+        net.editLoadRcNodes().at(idx) = idx;
+        net.editParasitic().rc_nodes.push_back(MakeRcNode("rc_" + std::to_string(idx), 0.05, 0.2, 0.25, wire_delay_ns, loads.at(idx)));
       }
-      net.parasitic.pi = icts::FastStaPiModel{.near_cap_pf = 0.05, .resistance_ohm = 100.0, .far_cap_pf = 0.20};
-      net.parasitic.driver_pi_by_timing = {{{{net.parasitic.pi, net.parasitic.pi}}, {{net.parasitic.pi, net.parasitic.pi}}}};
-      net.parasitic.pre_reduced_pi_elmore = true;
-      net.parasitic.valid = true;
+      net.editParasitic().pi = icts::FastStaPiModel{.near_cap_pf = 0.05, .resistance_ohm = 100.0, .far_cap_pf = 0.20};
+      net.editParasitic().editDriverPiByTiming() = {{{{net.parasitic().pi, net.parasitic().pi}}, {{net.parasitic().pi, net.parasitic().pi}}}};
+      net.editParasitic().pre_reduced_pi_elmore = true;
+      net.editParasitic().valid = true;
       return net;
     };
     context.nets = {
@@ -1346,8 +1579,7 @@ TEST(FastSTATest, ReconvergentSameClockMuxPropagatesBothUnpinnedInputsAndBlocksC
         make_net("n_mux", 5U, {6U}, 0.01),
     };
     for (icts::FastStaNetId id = 0U; id < context.nets.size(); ++id) {
-      context.net_id_by_name.emplace(context.nets.at(id).name, id);
-      context.initial_net_domains.push_back(context.nets.at(id).domain);
+      context.net_id_by_name.emplace(context.nets.at(id).name(), id);
     }
     icts::SdcClockDecl clk_decl;
     clk_decl.kind = icts::SdcClockDecl::Kind::kPrimary;
@@ -1384,12 +1616,12 @@ TEST(FastSTATest, ReconvergentSameClockMuxPropagatesBothUnpinnedInputsAndBlocksC
     ready.push(0U);
     icts::fast_sta::PropagateReadyQueue(unpinned, ready, clock_only);
     const auto& sink = unpinned.nodes.at(6U);
-    ASSERT_TRUE(sink.late_timing.at(0U).valid);
-    ASSERT_TRUE(sink.late_timing.at(1U).valid);
+    ASSERT_TRUE(sink.side().late_timing.at(0U).valid);
+    ASSERT_TRUE(sink.side().late_timing.at(1U).valid);
     // Inverted 2-hop branch A flips source edges and is strictly later than 1-hop branch B.
-    EXPECT_EQ(sink.late_timing.at(0U).launch_clock_transition, icts::FastStaTransition::kFall);
-    EXPECT_EQ(sink.late_timing.at(1U).launch_clock_transition, icts::FastStaTransition::kRise);
-    unpinned_arrival_ns = sink.late_timing.at(1U).arrival_ns;
+    EXPECT_EQ(sink.side().late_timing.at(0U).launch_clock_transition, icts::FastStaTransition::kFall);
+    EXPECT_EQ(sink.side().late_timing.at(1U).launch_clock_transition, icts::FastStaTransition::kRise);
+    unpinned_arrival_ns = sink.side().late_timing.at(1U).arrival_ns;
     EXPECT_GT(unpinned_arrival_ns, 0.2);
   }
 
@@ -1414,9 +1646,9 @@ TEST(FastSTATest, ReconvergentSameClockMuxPropagatesBothUnpinnedInputsAndBlocksC
   ready_b.push(0U);
   icts::fast_sta::PropagateReadyQueue(pinned_b, ready_b, false);
   const auto& sink_b = pinned_b.nodes.at(6U);
-  ASSERT_TRUE(sink_b.late_timing.at(1U).valid);
-  EXPECT_EQ(sink_b.late_timing.at(0U).launch_clock_transition, icts::FastStaTransition::kRise);
-  EXPECT_GT(unpinned_arrival_ns, sink_b.late_timing.at(1U).arrival_ns);
+  ASSERT_TRUE(sink_b.side().late_timing.at(1U).valid);
+  EXPECT_EQ(sink_b.side().late_timing.at(0U).launch_clock_transition, icts::FastStaTransition::kRise);
+  EXPECT_GT(unpinned_arrival_ns, sink_b.side().late_timing.at(1U).arrival_ns);
 }
 
 TEST(FastSTATest, OwnedReconvergentCombinationalInputIsNotReportedAsClockSink)
@@ -2119,13 +2351,13 @@ TEST(FastSTATest, ThreeStateInoutPadSkipsCasePropagationWhenDisabledOrUnknown)
                                icts::FastStaNetId incoming, std::vector<icts::FastStaNetId> outgoing) -> icts::FastStaNode {
       auto node = MakeNode(kind, name, inst, port, master, {}, 0.01, incoming, std::move(outgoing));
       node.domain = icts::FastStaNodeDomain::kLogic;
-      node.port_name = port;
+      node.setPortName(port);
       return node;
     };
 
     auto clk_src = MakeNode(icts::FastStaNodeKind::kSource, "clk", "", "clk", "", {}, 0.0, icts::kInvalidFastStaNetId, {0U});
     auto clk_ff = MakeNode(icts::FastStaNodeKind::kSink, "u_ff/CK", "u_ff", "CK", "DFF_X1", {}, 0.01, 0U, {});
-    clk_ff.port_name = "CK";
+    clk_ff.setPortName("CK");
     clk_ff.clock_pin = true;
 
     auto pad_port = make_logic_node(icts::FastStaNodeKind::kSink, "pad_io", "", "pad_io", "", icts::kInvalidFastStaNetId, {1U});
@@ -2142,21 +2374,19 @@ TEST(FastSTATest, ThreeStateInoutPadSkipsCasePropagationWhenDisabledOrUnknown)
     pad_pin.input = true;
     pad_pin.output = true;
     pad_pin.inout = true;
-    pad_pin.logic_function = "I";
-    pad_pin.three_state_function = "(!OE)";
+    pad_pin.setLogicFunction("I");
+    pad_pin.setThreeStateFunction("(!OE)");
 
     auto pad_c = make_logic_node(icts::FastStaNodeKind::kSink, "u_pad/C", "u_pad", "C", "PAD_CELL", icts::kInvalidFastStaNetId, {2U});
     pad_c.output = true;
-    pad_c.logic_function = "(PAD&IE)";
+    pad_c.setLogicFunction("(PAD&IE)");
 
     auto ff_d = make_logic_node(icts::FastStaNodeKind::kSink, "u_ff/D", "u_ff", "D", "DFF_X1", 2U, {});
     ff_d.input = true;
 
     context.nodes = {clk_src, clk_ff, pad_port, pad_i, pad_oe, pad_ie, pad_pin, pad_c, ff_d};
     for (icts::FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-      context.node_id_by_name.emplace(context.nodes.at(id).name, id);
-      context.initial_node_kinds.push_back(context.nodes.at(id).kind);
-      context.initial_node_domains.push_back(context.nodes.at(id).domain);
+      context.node_id_by_name.emplace(context.nodes.at(id).name(), id);
     }
     context.source_node_id = 0U;
     context.clock_source_node_ids = {0U};
@@ -2173,7 +2403,7 @@ TEST(FastSTATest, ThreeStateInoutPadSkipsCasePropagationWhenDisabledOrUnknown)
         load_rc_ids.push_back(rc_id);
       }
       auto net = MakeNet(std::move(name), driver, std::move(loads), 3.0, MakeParasitic(std::move(rc_nodes), std::move(rc_edges), 0U));
-      net.load_rc_node_ids = std::move(load_rc_ids);
+      net.editLoadRcNodes() = std::move(load_rc_ids);
       net.domain = domain;
       return net;
     };
@@ -2183,12 +2413,21 @@ TEST(FastSTATest, ThreeStateInoutPadSkipsCasePropagationWhenDisabledOrUnknown)
         make_net_simple("n_pad_c", 7U, {8U}, icts::FastStaNetDomain::kLogic),
     };
     for (icts::FastStaNetId id = 0U; id < context.nets.size(); ++id) {
-      context.net_id_by_name.emplace(context.nets.at(id).name, id);
-      context.initial_net_domains.push_back(context.nets.at(id).domain);
+      context.net_id_by_name.emplace(context.nets.at(id).name(), id);
     }
-    context.timing_arcs = {
-        {.from_node_id = 3U, .to_node_id = 6U, .cell_master = "PAD_CELL", .from_port = "I", .to_port = "PAD", .positive_unate = true},
-        {.from_node_id = 6U, .to_node_id = 7U, .cell_master = "PAD_CELL", .from_port = "PAD", .to_port = "C", .positive_unate = true},
+    context.editLogicGraph().arcs = {
+        {.from_node_id = 3U,
+         .to_node_id = 6U,
+         .cell_master = context.intern("PAD_CELL"),
+         .from_port = context.intern("I"),
+         .to_port = context.intern("PAD"),
+         .positive_unate = true},
+        {.from_node_id = 6U,
+         .to_node_id = 7U,
+         .cell_master = context.intern("PAD_CELL"),
+         .from_port = context.intern("PAD"),
+         .to_port = context.intern("C"),
+         .positive_unate = true},
     };
     icts::SdcClockDecl clk_decl;
     clk_decl.kind = icts::SdcClockDecl::Kind::kPrimary;
@@ -2216,8 +2455,8 @@ TEST(FastSTATest, ThreeStateInoutPadSkipsCasePropagationWhenDisabledOrUnknown)
   EXPECT_FALSE(disabled_oe.nodes.at(6U).case_value.has_value());
   EXPECT_FALSE(disabled_oe.nodes.at(7U).case_value.has_value());
   ASSERT_TRUE(icts::FastStaTiming::update(disabled_oe)) << disabled_oe.timing_summary.fallback_reason;
-  EXPECT_TRUE(disabled_oe.nodes.at(8U).late_timing.at(0U).valid);
-  EXPECT_EQ(disabled_oe.nodes.at(6U).late_timing.at(0U).launch_node_id, 2U);
+  EXPECT_TRUE(disabled_oe.nodeTiming(8U, false).at(0U).valid);
+  EXPECT_EQ(disabled_oe.nodeTiming(6U, false).at(0U).launch_node_id, 2U);
 
   auto unknown_oe = build_pad_context(std::nullopt);
   ASSERT_FALSE(icts::FastStaConstraints::prepare(unknown_oe).has_value());
@@ -2268,25 +2507,36 @@ TEST(FastSTATest, ReconvergentOppositePolarityPreservesAllFourSourceLocalStates)
       MakeNode(icts::FastStaNodeKind::kSink, "sink/CK", "sink", "CK", "", {}, 0.1, 2U, {}),
       MakeNode(icts::FastStaNodeKind::kSink, "u_mux/S0", "u_mux", "S0", "MUX_X1", {}, 0.0, icts::kInvalidFastStaNetId, {}),
   };
-  context.nodes.at(2U).logic_function = "!A";
-  context.nodes.at(5U).logic_function = "(A * !S0) + (B * S0)";
+  context.nodes.at(2U).setLogicFunction("!A");
+  context.nodes.at(5U).setLogicFunction("(A * !S0) + (B * S0)");
   context.nodes.at(7U).domain = icts::FastStaNodeDomain::kLogic;
   for (icts::FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-    context.nodes.at(id).port_name = context.nodes.at(id).pin_name;
-    context.node_id_by_name.emplace(context.nodes.at(id).name, id);
+    context.nodes.at(id).setPortName(context.nodes.at(id).pinName());
+    context.node_id_by_name.emplace(context.nodes.at(id).name(), id);
   }
   context.buffer_input_node_id_by_inst = {{"u_inv", 1U}, {"u_mux", 4U}};
   context.buffer_output_node_id_by_inst = {{"u_inv", 2U}, {"u_mux", 5U}};
   context.initial_buffer_inputs = context.buffer_input_node_id_by_inst;
   context.initial_buffer_outputs = context.buffer_output_node_id_by_inst;
-  for (const auto& node : context.nodes) {
-    context.initial_node_kinds.push_back(node.kind);
-    context.initial_node_domains.push_back(node.domain);
-  }
-  context.timing_arcs = {
-      {.from_node_id = 1U, .to_node_id = 2U, .cell_master = "INV_X1", .from_port = "A", .to_port = "Y", .negative_unate = true},
-      {.from_node_id = 3U, .to_node_id = 5U, .cell_master = "MUX_X1", .from_port = "A", .to_port = "Y", .positive_unate = true},
-      {.from_node_id = 4U, .to_node_id = 5U, .cell_master = "MUX_X1", .from_port = "B", .to_port = "Y", .positive_unate = true},
+  context.editLogicGraph().arcs = {
+      {.from_node_id = 1U,
+       .to_node_id = 2U,
+       .cell_master = context.intern("INV_X1"),
+       .from_port = context.intern("A"),
+       .to_port = context.intern("Y"),
+       .negative_unate = true},
+      {.from_node_id = 3U,
+       .to_node_id = 5U,
+       .cell_master = context.intern("MUX_X1"),
+       .from_port = context.intern("A"),
+       .to_port = context.intern("Y"),
+       .positive_unate = true},
+      {.from_node_id = 4U,
+       .to_node_id = 5U,
+       .cell_master = context.intern("MUX_X1"),
+       .from_port = context.intern("B"),
+       .to_port = context.intern("Y"),
+       .positive_unate = true},
   };
   auto make_net_4s = [](std::string name, icts::FastStaNodeId driver, std::vector<icts::FastStaNodeId> loads, double resistance_ohm) -> icts::FastStaNet {
     std::vector<icts::FastStaRcNode> rc_nodes{MakeRcNode(name + "@0", 0.0, 0.0, 0.0, 0.0, driver)};
@@ -2299,7 +2549,7 @@ TEST(FastSTATest, ReconvergentOppositePolarityPreservesAllFourSourceLocalStates)
       load_rc_ids.push_back(rc_id);
     }
     auto net = MakeNet(std::move(name), driver, std::move(loads), 3.0, MakeParasitic(std::move(rc_nodes), std::move(rc_edges), 0U));
-    net.load_rc_node_ids = std::move(load_rc_ids);
+    net.editLoadRcNodes() = std::move(load_rc_ids);
     return net;
   };
   context.nets = {
@@ -2308,8 +2558,7 @@ TEST(FastSTATest, ReconvergentOppositePolarityPreservesAllFourSourceLocalStates)
       make_net_4s("n_mux", 5U, {6U}, 100.0),
   };
   for (icts::FastStaNetId id = 0U; id < context.nets.size(); ++id) {
-    context.net_id_by_name.emplace(context.nets.at(id).name, id);
-    context.initial_net_domains.push_back(context.nets.at(id).domain);
+    context.net_id_by_name.emplace(context.nets.at(id).name(), id);
   }
   icts::SdcClockDecl clk_decl;
   clk_decl.kind = icts::SdcClockDecl::Kind::kPrimary;
@@ -2328,23 +2577,23 @@ TEST(FastSTATest, ReconvergentOppositePolarityPreservesAllFourSourceLocalStates)
 
   // Normal monotone / single-polarity stage populates only 2 of 4 slots and still passes sparse completeness.
   const auto& inv_out = context.nodes.at(2U);
-  EXPECT_FALSE(inv_out.clock_late_timing.at(0U).at(0U).valid);
-  EXPECT_TRUE(inv_out.clock_late_timing.at(0U).at(1U).valid);
-  EXPECT_TRUE(inv_out.clock_late_timing.at(1U).at(0U).valid);
-  EXPECT_FALSE(inv_out.clock_late_timing.at(1U).at(1U).valid);
+  EXPECT_FALSE(inv_out.side().clock_late_timing.at(0U).at(0U).valid);
+  EXPECT_TRUE(inv_out.side().clock_late_timing.at(0U).at(1U).valid);
+  EXPECT_TRUE(inv_out.side().clock_late_timing.at(1U).at(0U).valid);
+  EXPECT_FALSE(inv_out.side().clock_late_timing.at(1U).at(1U).valid);
 
   // Reconvergent opposite-polarity MUX and its downstream sink preserve all 4 (source, local) states.
   const auto& mux_out = context.nodes.at(5U);
   const auto& sink = context.nodes.at(6U);
   for (std::size_t source_index = 0U; source_index < 2U; ++source_index) {
     for (std::size_t local_index = 0U; local_index < 2U; ++local_index) {
-      EXPECT_TRUE(mux_out.clock_early_timing.at(source_index).at(local_index).valid);
-      EXPECT_TRUE(mux_out.clock_late_timing.at(source_index).at(local_index).valid);
-      EXPECT_TRUE(sink.clock_early_timing.at(source_index).at(local_index).valid);
-      EXPECT_TRUE(sink.clock_late_timing.at(source_index).at(local_index).valid);
+      EXPECT_TRUE(mux_out.side().clock_early_timing.at(source_index).at(local_index).valid);
+      EXPECT_TRUE(mux_out.side().clock_late_timing.at(source_index).at(local_index).valid);
+      EXPECT_TRUE(sink.side().clock_early_timing.at(source_index).at(local_index).valid);
+      EXPECT_TRUE(sink.side().clock_late_timing.at(source_index).at(local_index).valid);
     }
   }
-  EXPECT_GT(sink.clock_late_timing.at(0U).at(1U).arrival_ns, sink.clock_late_timing.at(0U).at(0U).arrival_ns);
+  EXPECT_GT(sink.side().clock_late_timing.at(0U).at(1U).arrival_ns, sink.side().clock_late_timing.at(0U).at(0U).arrival_ns);
 }
 
 TEST(FastSTATest, ClockDomainCycleReturnsATimingFailure)
@@ -2573,8 +2822,6 @@ TEST(FastSTATest, ClockProposalBatchMatchesIndividualProposalContextsAcrossMulti
     net.net_name = net_name;
     net.clock_index = clock_idx;
     icts::ClockLayoutSegment seg;
-    seg.clock_name = clock_name;
-    seg.net_name = net_name;
     seg.begin = begin;
     seg.end = end;
     seg.clock_index = clock_idx;
@@ -2837,8 +3084,6 @@ TEST(FastSTATest, ClockProposalBatchMatchesIndividualProposalContextsAcrossMulti
   auto& clk1_sub_segments = clk1_entry->nets.back().routed_segments;
   auto make_detour_seg = [](icts::Point<int> begin, icts::Point<int> end) -> icts::ClockLayoutSegment {
     icts::ClockLayoutSegment seg;
-    seg.clock_name = "clk1";
-    seg.net_name = "clk1_sub";
     seg.begin = begin;
     seg.end = end;
     seg.clock_index = 1U;
@@ -2858,6 +3103,37 @@ TEST(FastSTATest, ClockProposalBatchMatchesIndividualProposalContextsAcrossMulti
   EXPECT_DOUBLE_EQ(read_sink_arrival(*batch2.shared_context_id, 0U, "u_reg0/CLK"), clk0_arrival_before);
   EXPECT_GT(read_sink_arrival(*batch2.shared_context_id, 1U, "u_reg1/CLK"), clk1_arrival_before);
 
+  const std::unordered_set<std::string> dirty{"clk1_sub"};
+  const auto incremental = fast_sta.buildClockProposalBatch(sources, design, clock_layout, constraints, batch1.shared_context_id, false, &dirty);
+  const auto rebuilt = fast_sta.buildClockProposalBatch(sources, design, clock_layout, constraints, std::nullopt, false);
+  ASSERT_TRUE(incremental.ok()) << incremental.failure_reason;
+  ASSERT_TRUE(rebuilt.ok()) << rebuilt.failure_reason;
+  ASSERT_TRUE(incremental.shared_context_id);
+  ASSERT_TRUE(rebuilt.shared_context_id);
+  EXPECT_EQ(incremental.updated_scopes, (std::vector<bool>{false, true}));
+  verify_parity(*incremental.shared_context_id, clock_layout);
+  for (std::size_t scope = 0; scope < 2U; ++scope) {
+    ASSERT_TRUE(fast_sta.selectClockScope(*incremental.shared_context_id, scope));
+    ASSERT_TRUE(fast_sta.selectClockScope(*rebuilt.shared_context_id, scope));
+    const auto a = fast_sta.collectClockGraph(*incremental.shared_context_id);
+    const auto b = fast_sta.collectClockGraph(*rebuilt.shared_context_id);
+    ASSERT_TRUE(a && b);
+    ASSERT_EQ(a->nodes.size(), b->nodes.size());
+    const auto exact = [](std::optional<double> lhs, std::optional<double> rhs) {
+      EXPECT_EQ(lhs.has_value(), rhs.has_value());
+      if (lhs && rhs) {
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(*lhs), std::bit_cast<std::uint64_t>(*rhs));
+      }
+    };
+    for (const auto& node : a->nodes) {
+      const auto peer = std::ranges::find(b->nodes, node.name, &icts::FastStaClockGraphNode::name);
+      ASSERT_NE(peer, b->nodes.end());
+      exact(node.arrival_ns, peer->arrival_ns);
+      exact(node.slew_ns, peer->slew_ns);
+    }
+  }
+  EXPECT_TRUE(fast_sta.eraseContext(*incremental.shared_context_id));
+  EXPECT_TRUE(fast_sta.eraseContext(*rebuilt.shared_context_id));
   EXPECT_TRUE(fast_sta.eraseContext(*batch1.shared_context_id));
   EXPECT_TRUE(fast_sta.eraseContext(*batch2.shared_context_id));
   EXPECT_TRUE(fast_sta.eraseContext(*complete0.context_id));
@@ -2961,19 +3237,19 @@ TEST(FastSTATest, ClockSlewStorageIsLazyForLogicNodesAndNets)
   context.nets.back().domain = icts::FastStaNetDomain::kLogic;
 
   ASSERT_TRUE(icts::FastStaTiming::update(context)) << context.timing_summary.fallback_reason;
-  for (const auto& point : context.nodes.at(data_sink).early_timing) {
+  for (const auto& point : context.nodeTiming(data_sink, true)) {
     EXPECT_TRUE(point.valid);
   }
-  for (const auto& point : context.nodes.at(data_sink).late_timing) {
+  for (const auto& point : context.nodeTiming(data_sink, false)) {
     EXPECT_TRUE(point.valid);
   }
-  EXPECT_FALSE(context.nodes.at(2U).clock_worst_slew_timing.empty());
-  EXPECT_FALSE(context.nets.at(1U).clock_worst_slew_driver_timing.empty());
+  EXPECT_FALSE(context.nodes.at(2U).side().clock_worst_slew_timing.empty());
+  EXPECT_FALSE(context.nets.at(1U).clockState().clock_worst_slew_driver_timing.empty());
   for (const auto id : {data_src, data_sink}) {
-    const auto& states = context.nodes.at(id).clock_worst_slew_timing;
+    const auto& states = context.nodes.at(id).side().clock_worst_slew_timing;
     EXPECT_EQ(states.capacity(), 0U);
   }
-  const auto& responses = context.nets.at(data_net).clock_worst_slew_driver_timing;
+  const auto& responses = context.nets.at(data_net).clockState().clock_worst_slew_driver_timing;
   EXPECT_EQ(responses.capacity(), 0U);
 }
 
@@ -3050,7 +3326,7 @@ TEST(FastSTATest, IntermediateArrivalArcWorstSlewIsDetectedAcrossStages)
     node.top_level = top_level;
     node.input = input;
     node.output = output;
-    node.port_name = node.pin_name;
+    node.setPortName(node.pinName());
     node.setUniformSlewLimit(kind == icts::FastStaNodeKind::kBufferOutput ? 0.060 : 0.060, false);
     return node;
   };
@@ -3067,7 +3343,7 @@ TEST(FastSTATest, IntermediateArrivalArcWorstSlewIsDetectedAcrossStages)
       make_clock_node(icts::FastStaNodeKind::kSink, "u_ff/CLK", "u_ff", "CLK", "DFF_X1", {.x_dbu = 3000, .y_dbu = 0}, 0.02, 2U, {}, false, true, false),
   };
   context.nodes.at(2U).setUniformSlewLimit(0.060, true);
-  context.nodes.at(3U).input_cap_pf_by_timing = {{{0.02, 0.02}, {0.04, 0.04}}};
+  context.nodes.at(3U).setInputCaps({{{0.02, 0.02}, {0.04, 0.04}}});
   context.nodes.at(3U).input_cap_profile_available = true;
   context.nodes.at(4U).setUniformSlewLimit(0.200, true);
   context.liberty_cell_by_master.emplace("MULTI_ARC_BUF", multi_cell);
@@ -3077,17 +3353,25 @@ TEST(FastSTATest, IntermediateArrivalArcWorstSlewIsDetectedAcrossStages)
   context.clock_receiver_liberty_by_master.emplace("STAGE2_BUF", stage2_cell);
   context.clock_receiver_liberty_by_master.emplace("DFF_X1", ff_cell);
   for (icts::FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
-    context.node_id_by_name.emplace(context.nodes.at(id).name, id);
-    context.initial_node_kinds.push_back(context.nodes.at(id).kind);
-    context.initial_node_domains.push_back(icts::FastStaNodeDomain::kClock);
+    context.node_id_by_name.emplace(context.nodes.at(id).name(), id);
   }
   context.buffer_input_node_id_by_inst = {{"u_multi", 1U}, {"u_stage2", 3U}};
   context.buffer_output_node_id_by_inst = {{"u_multi", 2U}, {"u_stage2", 4U}};
   context.initial_buffer_inputs = context.buffer_input_node_id_by_inst;
   context.initial_buffer_outputs = context.buffer_output_node_id_by_inst;
-  context.timing_arcs = {
-      {.from_node_id = 1U, .to_node_id = 2U, .cell_master = "MULTI_ARC_BUF", .from_port = "A", .to_port = "Y", .positive_unate = true},
-      {.from_node_id = 3U, .to_node_id = 4U, .cell_master = "STAGE2_BUF", .from_port = "A", .to_port = "Y", .positive_unate = true},
+  context.editLogicGraph().arcs = {
+      {.from_node_id = 1U,
+       .to_node_id = 2U,
+       .cell_master = context.intern("MULTI_ARC_BUF"),
+       .from_port = context.intern("A"),
+       .to_port = context.intern("Y"),
+       .positive_unate = true},
+      {.from_node_id = 3U,
+       .to_node_id = 4U,
+       .cell_master = context.intern("STAGE2_BUF"),
+       .from_port = context.intern("A"),
+       .to_port = context.intern("Y"),
+       .positive_unate = true},
   };
   auto make_simple_net = [](std::string name, icts::FastStaNodeId driver, std::vector<icts::FastStaNodeId> loads) -> icts::FastStaNet {
     std::vector<icts::FastStaRcNode> rc_nodes{MakeRcNode(name + "@0", 0.0, 0.0, 0.0, 0.0, driver)};
@@ -3100,7 +3384,7 @@ TEST(FastSTATest, IntermediateArrivalArcWorstSlewIsDetectedAcrossStages)
       load_rc_ids.push_back(rc_id);
     }
     auto net = MakeNet(std::move(name), driver, std::move(loads), 1.0, MakeParasitic(std::move(rc_nodes), std::move(rc_edges), 0U));
-    net.load_rc_node_ids = std::move(load_rc_ids);
+    net.editLoadRcNodes() = std::move(load_rc_ids);
     return net;
   };
   context.nets = {
@@ -3109,8 +3393,7 @@ TEST(FastSTATest, IntermediateArrivalArcWorstSlewIsDetectedAcrossStages)
       make_simple_net("n2", 4U, {5U}),
   };
   for (icts::FastStaNetId id = 0U; id < context.nets.size(); ++id) {
-    context.net_id_by_name.emplace(context.nets.at(id).name, id);
-    context.initial_net_domains.push_back(icts::FastStaNetDomain::kClock);
+    context.net_id_by_name.emplace(context.nets.at(id).name(), id);
   }
   icts::SdcClockDecl decl;
   decl.kind = icts::SdcClockDecl::Kind::kPrimary;
@@ -3130,35 +3413,35 @@ TEST(FastSTATest, IntermediateArrivalArcWorstSlewIsDetectedAcrossStages)
   // Earliest/latest arrivals stay owned by the 30ps/80ps arcs, while the 50ps/90ps arc drives worst slew
   // across both the multi-arc cell output and downstream wire/buffer stages.
   const auto& multi_out = context.nodes.at(2U);
-  const auto& multi_early = multi_out.clock_early_timing.at(0U).at(0U);
-  const auto& multi_late = multi_out.clock_late_timing.at(0U).at(0U);
+  const auto& multi_early = multi_out.side().clock_early_timing.at(0U).at(0U);
+  const auto& multi_late = multi_out.side().clock_late_timing.at(0U).at(0U);
   EXPECT_NEAR(multi_early.arrival_ns, 0.030, 0.005);
   EXPECT_NEAR(multi_late.arrival_ns, 0.080, 0.005);
   EXPECT_NEAR(multi_late.arrival_ns - multi_early.arrival_ns, 0.050, 1e-6);
   EXPECT_NEAR(multi_late.slew_ns, 0.030, 1e-6);
   const auto& stage2_in = context.nodes.at(3U);
-  EXPECT_LT(stage2_in.clock_late_timing.at(0U).at(0U).slew_ns, 0.040);
+  EXPECT_LT(stage2_in.side().clock_late_timing.at(0U).at(0U).slew_ns, 0.040);
 
   const auto& stage2_out = context.nodes.at(4U);
-  EXPECT_LT(stage2_out.clock_late_timing.at(0U).at(0U).slew_ns, 0.040);
+  EXPECT_LT(stage2_out.side().clock_late_timing.at(0U).at(0U).slew_ns, 0.040);
   const auto& output_net = context.nets.at(1U);
   for (std::size_t analysis = 0U; analysis < 2U; ++analysis) {
-    const auto& worst = multi_out.clock_worst_slew_timing.at(analysis).at(0U).at(0U);
+    const auto& worst = multi_out.side().clock_worst_slew_timing.at(analysis).at(0U).at(0U);
     EXPECT_NEAR(worst.slew_ns, 0.090, 1e-6);
-    const auto& response = output_net.clock_worst_slew_driver_timing.at(analysis).at(0U).at(0U);
+    const auto& response = output_net.clockState().clock_worst_slew_driver_timing.at(analysis).at(0U).at(0U);
     EXPECT_TRUE(response.valid);
     EXPECT_DOUBLE_EQ(response.driver_slew_ns, worst.slew_ns);
     EXPECT_NEAR(response.gate_delay_ns, 0.050, 1e-6);
     const auto expected_driver
-        = icts::FastStaDmpCeff::calcDriverTiming(multi_cell, multi_cell.timing_arcs.at(1U), output_net.parasitic.driver_pi_by_timing.at(analysis).at(0U),
+        = icts::FastStaDmpCeff::calcDriverTiming(multi_cell, multi_cell.timing_arcs.at(1U), output_net.driverPiByTiming().at(analysis).at(0U),
                                                  icts::FastStaTransition::kRise, worst.driver_input_slew_ns);
     EXPECT_EQ(response, expected_driver);
-    const auto elmore_ns = output_net.parasitic.rc_nodes.at(output_net.load_rc_node_ids.front()).elmore_delay_ns_by_timing.at(analysis).at(0U);
+    const auto elmore_ns = output_net.parasitic().rc_nodes.at(output_net.loadRcNodes().front()).details().elmore_delay_ns_by_timing.at(analysis).at(0U);
     const auto expected_load = icts::FastStaDmpCeff::calcLoadDelaySlew(expected_driver, elmore_ns, &stage2_cell);
-    const auto load_slew_ns = stage2_in.clock_worst_slew_timing.at(analysis).at(0U).at(0U).slew_ns;
+    const auto load_slew_ns = stage2_in.side().clock_worst_slew_timing.at(analysis).at(0U).at(0U).slew_ns;
     EXPECT_DOUBLE_EQ(load_slew_ns, expected_load.load_slew_ns);
     EXPECT_GE(load_slew_ns, 0.090 - 1e-9);
-    EXPECT_GT(stage2_out.clock_worst_slew_timing.at(analysis).at(0U).at(0U).slew_ns, 0.060);
+    EXPECT_GT(stage2_out.side().clock_worst_slew_timing.at(analysis).at(0U).at(0U).slew_ns, 0.060);
   }
 }
 

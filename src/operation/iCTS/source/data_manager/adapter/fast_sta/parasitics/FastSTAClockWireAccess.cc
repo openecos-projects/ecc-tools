@@ -194,12 +194,15 @@ auto FastStaClockWire::pinMetal(FastStaContext& context, FastStaNodeId id) -> co
 {
   if (context.wrapper == nullptr || id >= context.nodes.size())
     return nullptr;
+  if (!context.clock_pin_access_batch.empty()) {
+    return context.clock_pin_access_batch[id];
+  }
   const auto& node = context.nodes.at(id);
-  const auto key = node.name + '\n' + node.cell_master + '\n' + std::to_string(node.location.x_dbu) + ',' + std::to_string(node.location.y_dbu) + ':'
+  const auto key = node.name() + '\n' + node.cellMaster() + '\n' + std::to_string(node.location.x_dbu) + ',' + std::to_string(node.location.y_dbu) + ':'
                    + (node.physical_orientation ? std::to_string(static_cast<int>(*node.physical_orientation)) : "placed");
   auto found = context.clock_pin_access_by_key.find(key);
   if (found == context.clock_pin_access_by_key.end()) {
-    auto metal = context.wrapper->queryClockPinAccess(node.inst_name, node.cell_master, node.pin_name, Point<int>(node.location.x_dbu, node.location.y_dbu),
+    auto metal = context.wrapper->queryClockPinAccess(node.instName(), node.cellMaster(), node.pinName(), Point<int>(node.location.x_dbu, node.location.y_dbu),
                                                       node.physical_orientation);
     if (!metal)
       return nullptr;
@@ -272,7 +275,7 @@ auto FastStaClockWire::attachPinAccess(FastStaContext& context, const ClockWireT
         continue;
       }
       const auto access = sites.size();
-      sites.push_back({context.nodes[terminal.node].name + "@access", point, {terminal.layer}, {terminal}, {}});
+      sites.push_back({context.nodes[terminal.node].name() + "@access", point, {terminal.layer}, {terminal}, {}});
       site_by_point.emplace(key, access);
       std::vector<Entry> touching;
       index.query(bgi::intersects(GeometryPoint{point.x_dbu, point.y_dbu}), std::back_inserter(touching));
@@ -295,7 +298,7 @@ auto FastStaClockWire::attachPinAccess(FastStaContext& context, const ClockWireT
           = distance(technology.horizontal_layer) < distance(technology.vertical_layer) ? technology.horizontal_layer : technology.vertical_layer;
       const auto horizontal = technology.layers[first_layer].horizontal;
       const auto bend = sites.size();
-      sites.push_back({context.nodes[terminal.node].name + "@escape",
+      sites.push_back({context.nodes[terminal.node].name() + "@escape",
                        horizontal ? FastStaPoint{route.x_dbu, point.y_dbu} : FastStaPoint{point.x_dbu, route.y_dbu},
                        {},
                        {},

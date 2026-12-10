@@ -48,10 +48,12 @@
 namespace icts {
 namespace {
 
-auto writeSpatialWireFacts(std::ostream& output, const std::string& clock, const FastStaParasiticNetFact& fact, const ClockWireOccupancyMap& occupancy) -> void
+auto writeSpatialWireFacts(std::ostream& output, const std::string& clock, const FastStaParasiticNetFact& fact, const ClockWireOccupancyMap& occupancy,
+                           const ClockWireTechnology& technology) -> void
 {
   double length = 0.0;
   double weighted_density = 0.0;
+  std::vector<double> layer_lengths(technology.layers.size());
   for (const auto& edge : fact.edges) {
     const auto from = fact.nodes[edge.source_node_index].location;
     const auto to = fact.nodes[edge.target_node_index].location;
@@ -62,6 +64,11 @@ auto writeSpatialWireFacts(std::ostream& output, const std::string& clock, const
           {std::min(from.x_dbu, to.x_dbu), std::min(from.y_dbu, to.y_dbu), std::max(from.x_dbu, to.x_dbu), std::max(from.y_dbu, to.y_dbu)});
       weighted_density += dx * rho.horizontal + dy * rho.vertical;
       length += dx + dy;
+      const auto from_layer = fact.nodes[edge.source_node_index].routing_layer;
+      const auto to_layer = fact.nodes[edge.target_node_index].routing_layer;
+      if (from_layer >= 0 && from_layer == to_layer && static_cast<std::size_t>(from_layer) < layer_lengths.size()) {
+        layer_lengths[static_cast<std::size_t>(from_layer)] += (dx + dy) / technology.dbu_per_um;
+      }
     }
   }
   const auto wire_cap
@@ -69,6 +76,14 @@ auto writeSpatialWireFacts(std::ostream& output, const std::string& clock, const
   output << clock << '\t' << fact.net_name << '\t' << wire_cap << '\t';
   if (length > 0.0) {
     output << weighted_density / length;
+  }
+  output << '\t';
+  const char* delimiter = "";
+  for (std::size_t layer = 0U; layer < layer_lengths.size(); ++layer) {
+    if (layer_lengths[layer] > 0.0) {
+      output << delimiter << technology.layers[layer].name << '=' << layer_lengths[layer];
+      delimiter = ",";
+    }
   }
   output << '\n';
 }
@@ -84,12 +99,12 @@ auto writeClockTiming(DataManager& manager, const std::filesystem::path& directo
   electrical << "clock\tkind\tobject\tvalue\tlimit\tviolated\n" << std::setprecision(std::numeric_limits<double>::max_digits10);
   const auto& layers = manager.getConfig().get_routing_layers();
   const auto& wrapper = manager.getWrapper();
-  const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
+  const auto technology = layers.empty() ? std::nullopt : wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
   const auto occupancy = technology ? wrapper.queryClockWireOccupancy(*technology) : nullptr;
   std::ofstream spatial;
   if (occupancy) {
     spatial.open(directory / "clock_spatial_wire.tsv");
-    spatial << "clock\tnet\twire_cap_pf\trudy_avg\n" << std::setprecision(std::numeric_limits<double>::max_digits10);
+    spatial << "clock\tnet\twire_cap_pf\trudy_avg\tphysical_wire_by_layer_um\n" << std::setprecision(std::numeric_limits<double>::max_digits10);
   }
   const auto& sta = manager.getFastSTA();
   for (const auto* clock : manager.getDesign().get_clocks()) {
@@ -108,7 +123,7 @@ auto writeClockTiming(DataManager& manager, const std::filesystem::path& directo
     }
     if (occupancy) {
       for (const auto& fact : sta.collectParasiticNetFacts(*context)) {
-        writeSpatialWireFacts(spatial, name, fact, *occupancy);
+        writeSpatialWireFacts(spatial, name, fact, *occupancy, *technology);
       }
     }
     for (const auto& node : graph->nodes) {

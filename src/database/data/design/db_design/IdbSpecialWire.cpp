@@ -29,10 +29,11 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-#include "utility/logger/Logger.hpp"
 #include "IdbSpecialWire.h"
 
 #include <algorithm>
+
+#include "utility/logger/Logger.hpp"
 
 namespace idb {
 
@@ -56,13 +57,15 @@ IdbSpecialWireSegment::IdbSpecialWireSegment()
 
 IdbSpecialWireSegment::~IdbSpecialWireSegment()
 {
+  if (_borrowed_geometry) {
+    return;
+  }
   for (IdbCoordinate<int32_t>* point : _point_list) {
     if (point) {
       delete point;
       point = nullptr;
     }
   }
-  _point_ext_map.clear();
 
   if (_via) {
     delete _via;
@@ -112,15 +115,21 @@ IdbCoordinate<int32_t>* IdbSpecialWireSegment::add_point(int32_t x, int32_t y)
 IdbCoordinate<int32_t>* IdbSpecialWireSegment::add_flush_point(int32_t x, int32_t y, int32_t ext)
 {
   IdbCoordinate<int32_t>* point = add_point(x, y);
-  _point_ext_map[point] = ext;
+  if (!_point_ext_map) {
+    _point_ext_map = std::make_unique<std::unordered_map<IdbCoordinate<int32_t>*, int32_t>>();
+  }
+  (*_point_ext_map)[point] = ext;
 
   return point;
 }
 
 std::optional<int32_t> IdbSpecialWireSegment::get_point_ext(IdbCoordinate<int32_t>* point)
 {
-  auto iter = _point_ext_map.find(point);
-  return iter == _point_ext_map.end() ? std::nullopt : std::optional<int32_t>(iter->second);
+  if (!_point_ext_map) {
+    return std::nullopt;
+  }
+  auto iter = _point_ext_map->find(point);
+  return iter == _point_ext_map->end() ? std::nullopt : std::optional<int32_t>(iter->second);
 }
 
 void IdbSpecialWireSegment::set_delta_rect(int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y)
@@ -413,34 +422,180 @@ int32_t IdbSpecialWireSegment::length()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-IdbSpecialWire::IdbSpecialWire()
+IdbSpecialWire::IdbSpecialWire() : _wire_state(IdbWiringStatement::kNone)
 {
-  _wire_state = IdbWiringStatement::kNone;
-  _num = 0;
 }
 
 IdbSpecialWire::~IdbSpecialWire()
 {
-  for (auto& segment : _segment_list) {
-    if (nullptr != segment) {
-      delete segment;
-      segment = nullptr;
+  reset();
+}
+
+void IdbSpecialWire::reset()
+{
+  for (auto* segment : _segment_list) {
+    delete segment;
+  }
+  for (const auto& entry : _segments) {
+    if (auto* segment = std::get_if<IdbSpecialWireSegment*>(&entry)) {
+      delete *segment;
     }
   }
-
   _segment_list.clear();
+  _segments.clear();
+  _via_formats.clear();
+}
+
+IdbSpecialWire::SegmentRange::SegmentRange(IdbSpecialWire& wire) : _wire(wire)
+{
+  _segment._borrowed_geometry = true;
+}
+
+IdbSpecialWireSegment* IdbSpecialWire::SegmentRange::at(size_t index)
+{
+  if (_wire._expanded) {
+    return _wire._segment_list[index];
+  }
+  const auto& entry = _wire._segments[index];
+  if (auto* segment = std::get_if<IdbSpecialWireSegment*>(&entry)) {
+    return *segment;
+  }
+  const auto& point = std::get<SimpleVia>(entry);
+  const auto& format = _wire._via_formats[point.format];
+  if (_template != format.via) {
+    _template = format.via;
+    _via.set_instance_reference(format.via->get_instance());
+    _via.set_name(format.via->get_name());
+  }
+  _via.set_coordinate(point.x, point.y);
+  _point.set_xy(point.x, point.y);
+  if (_segment._point_list.empty()) {
+    _segment._point_list.push_back(&_point);
+  }
+  _segment.set_via(&_via);
+  _segment.set_is_via(true);
+  _segment.set_layer(format.layer);
+  _segment.set_layer_status(format.new_layer);
+  _segment.set_shape_type(format.shape);
+  _segment.set_route_width(format.width);
+  _segment.set_style(format.style);
+  _segment.set_bounding_box();
+  return &_segment;
+}
+
+void IdbSpecialWire::add_simple_via(IdbVia* via, IdbLayer* layer, int32_t width, IdbWireShapeType shape, int32_t style, int32_t x,
+                                    int32_t y, bool new_layer)
+{
+  if (_expanded) {
+    auto* segment = add_segment();
+    segment->set_layer_status(new_layer);
+    segment->set_is_via(true);
+    segment->set_layer(layer);
+    segment->set_route_width(width);
+    segment->set_shape_type(shape);
+    segment->set_style(style);
+    segment->add_point(x, y);
+    segment->copy_via(via)->set_coordinate(x, y);
+    segment->set_bounding_box();
+    return;
+  }
+
+  const ViaFormat format{via, layer, width, style, shape, new_layer};
+  auto found = std::find(_via_formats.rbegin(), _via_formats.rend(), format);
+  if (found == _via_formats.rend()) {
+    _segments.emplace_back(SimpleVia{x, y, static_cast<uint32_t>(_via_formats.size())});
+    _via_formats.push_back(format);
+  } else {
+    _segments.emplace_back(SimpleVia{x, y, static_cast<uint32_t>(found.base() - _via_formats.begin() - 1)});
+  }
+}
+
+vector<IdbSpecialWireSegment*>& IdbSpecialWire::get_segment_list()
+{
+  if (!_expanded) {
+    _segment_list.reserve(_segments.size());
+    auto range = segments();
+    for (size_t i = 0; i < _segments.size(); ++i) {
+      if (auto* existing = std::get_if<IdbSpecialWireSegment*>(&_segments[i])) {
+        _segment_list.push_back(*existing);
+        *existing = nullptr;
+        continue;
+      }
+      auto* view = range.at(i);
+      auto* segment = new IdbSpecialWireSegment();
+      segment->set_layer_status(view->is_new_layer());
+      segment->set_layer(view->get_layer());
+      segment->set_route_width(view->get_route_width());
+      segment->set_shape_type(view->get_shape_type());
+      segment->set_style(view->get_style());
+      segment->set_is_via(true);
+      segment->set_via(view->get_via()->clone());
+      auto* point = view->get_point_start();
+      segment->add_point(point->get_x(), point->get_y());
+      segment->set_bounding_box();
+      _segment_list.push_back(segment);
+    }
+    vector<Segment>().swap(_segments);
+    vector<ViaFormat>().swap(_via_formats);
+    _expanded = true;
+  }
+  return _segment_list;
+}
+
+IdbSpecialWireSegment* IdbSpecialWire::get_segment(size_t index)
+{
+  return index < get_num() ? get_segment_list()[index] : nullptr;
+}
+
+IdbSpecialWireSegment* IdbSpecialWire::get_layer_segment(string layer_name)
+{
+  if (layer_name.empty()) {
+    return nullptr;
+  }
+  size_t index = 0;
+  for (auto* segment : segments()) {
+    if (segment != nullptr && segment->get_layer() != nullptr && segment->get_layer()->compareLayer(layer_name)) {
+      return get_segment(index);
+    }
+    ++index;
+  }
+  return nullptr;
 }
 
 uint IdbSpecialWire::get_via_num()
 {
   uint number = 0;
-  for (auto segment : _segment_list) {
-    if (segment->is_via()) {
-      number++;
+  if (_expanded) {
+    for (auto* segment : _segment_list) {
+      number += segment != nullptr && segment->is_via();
+    }
+  } else {
+    for (const auto& entry : _segments) {
+      auto* segment = std::get_if<IdbSpecialWireSegment*>(&entry);
+      number += segment == nullptr || (*segment != nullptr && (*segment)->is_via());
     }
   }
-
   return number;
+}
+
+void IdbSpecialWire::translate_compact_vias(int32_t x, int32_t y, const std::function<void(IdbSpecialWireSegment*)>& translate_expanded)
+{
+  if (_expanded) {
+    for (auto* segment : _segment_list) {
+      translate_expanded(segment);
+    }
+    return;
+  }
+  for (auto& entry : _segments) {
+    if (auto* via = std::get_if<SimpleVia>(&entry)) {
+      if (via->x != 0 || via->y != 0) {
+        via->x += x;
+        via->y += y;
+      }
+    } else {
+      translate_expanded(std::get<IdbSpecialWireSegment*>(entry));
+    }
+  }
 }
 
 void IdbSpecialWire::set_wire_state(string state)
@@ -458,12 +613,15 @@ IdbSpecialWireSegment* IdbSpecialWire::add_segment(IdbSpecialWireSegment* segmen
     pSegment = new IdbSpecialWireSegment();
   }
 
-  if (_segment_list.size() > 0) {
+  if (get_num() > 0) {
     pSegment->set_layer_as_new();
   }
 
-  _segment_list.emplace_back(pSegment);
-  ++_num;
+  if (_expanded) {
+    _segment_list.emplace_back(pSegment);
+  } else {
+    _segments.emplace_back(pSegment);
+  }
 
   return pSegment;
 }
@@ -555,12 +713,13 @@ int32_t IdbSpecialWire::add_segment_list(vector<IdbCoordinate<int32_t>*>& point_
 
 void IdbSpecialWire::removeViaInBoundingBox(IdbRect rect, IdbLayer* layer)
 {
-  for (auto segment = _segment_list.begin(); segment != _segment_list.end();) {
+  auto& segments = get_segment_list();
+  for (auto segment = segments.begin(); segment != segments.end();) {
     auto* wire_segment = *segment;
     if (wire_segment != nullptr && wire_segment->is_via() && wire_segment->get_via() != nullptr
         && wire_segment->get_via()->isIntersection(rect, layer)) {
       const std::string via_name = wire_segment->get_via()->get_name();
-      segment = _segment_list.erase(segment);
+      segment = segments.erase(segment);
       delete wire_segment;
       ECCLOG.info(ecc::Loc::current(), "Success : remove via = ", via_name);
     } else {
@@ -723,10 +882,12 @@ IdbSpecialWireSegment* IdbSpecialNetEdgeSegment::cutStripe(IdbSpecialNetEdgeSegm
   ///
   ECCLOG.info(ecc::Loc::current(), "Segment == ");
   for (IdbSpecialWireSegment* st : _segment_list) {
-    ECCLOG.info(ecc::Loc::current(), " ( ", st->get_point(0)->get_x(), " , ", st->get_point(0)->get_y(), " ) , ( ", st->get_point(1)->get_x(), " , ", st->get_point(1)->get_y(), " ) ");
+    ECCLOG.info(ecc::Loc::current(), " ( ", st->get_point(0)->get_x(), " , ", st->get_point(0)->get_y(), " ) , ( ",
+                st->get_point(1)->get_x(), " , ", st->get_point(1)->get_y(), " ) ");
   }
 
-  ECCLOG.info(ecc::Loc::current(), "_coordinate_x_y = ", _coordinate_x_y, " edge_segment_connected = ", edge_segment_connected->get_coordinate());
+  ECCLOG.info(ecc::Loc::current(), "_coordinate_x_y = ", _coordinate_x_y,
+              " edge_segment_connected = ", edge_segment_connected->get_coordinate());
 
   /// exclude the connected stripe
   if (edge_segment_connected->get_coordinate() != _coordinate_x_y) {
@@ -772,7 +933,8 @@ IdbSpecialWireSegment* IdbSpecialNetEdgeSegment::cutStripe(IdbSpecialNetEdgeSegm
         ///
         ECCLOG.info(ecc::Loc::current(), "Segment == ");
         for (IdbSpecialWireSegment* st : _segment_list) {
-          ECCLOG.info(ecc::Loc::current(), " ( ", st->get_point(0)->get_x(), " , ", st->get_point(0)->get_y(), " ) , ( ", st->get_point(1)->get_x(), " , ", st->get_point(1)->get_y(), " ) ");
+          ECCLOG.info(ecc::Loc::current(), " ( ", st->get_point(0)->get_x(), " , ", st->get_point(0)->get_y(), " ) , ( ",
+                      st->get_point(1)->get_x(), " , ", st->get_point(1)->get_y(), " ) ");
         }
 
         return new_segment;
@@ -813,7 +975,8 @@ IdbSpecialWireSegment* IdbSpecialNetEdgeSegment::cutStripe(IdbSpecialNetEdgeSegm
         ///
         ECCLOG.info(ecc::Loc::current(), "Segment == ");
         for (IdbSpecialWireSegment* st : _segment_list) {
-          ECCLOG.info(ecc::Loc::current(), " ( ", st->get_point(0)->get_x(), " , ", st->get_point(0)->get_y(), " ) , ( ", st->get_point(1)->get_x(), " , ", st->get_point(1)->get_y(), " ) ");
+          ECCLOG.info(ecc::Loc::current(), " ( ", st->get_point(0)->get_x(), " , ", st->get_point(0)->get_y(), " ) , ( ",
+                      st->get_point(1)->get_x(), " , ", st->get_point(1)->get_y(), " ) ");
         }
 
         return new_segment;

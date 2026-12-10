@@ -565,9 +565,13 @@ void MJInterface::wrapCutRouteList(DCNet& net)
     idb::IdbRegularWire* regular_wire = net.get_is_special() ? nullptr : regular_net->get_wire_list()->get_wire_list()[wire_idx];
     idb::IdbSpecialWire* special_wire = net.get_is_special() ? special_net->get_wire_list()->get_wire_list()[wire_idx] : nullptr;
     int32_t segment_num = net.get_is_special() ? special_wire->get_num() : regular_wire->get_num();
+    std::optional<idb::IdbSpecialWire::SegmentRange> special_segments;
+    if (special_wire != nullptr) {
+      special_segments.emplace(*special_wire);
+    }
     for (int32_t segment_idx = 0; segment_idx < segment_num; segment_idx++) {
       idb::IdbRegularWireSegment* regular = net.get_is_special() ? nullptr : regular_wire->get_segment_list()[segment_idx];
-      idb::IdbSpecialWireSegment* special = net.get_is_special() ? special_wire->get_segment_list()[segment_idx] : nullptr;
+      idb::IdbSpecialWireSegment* special = net.get_is_special() ? special_segments->at(segment_idx) : nullptr;
       idb::IdbLayer* layer = net.get_is_special() ? special->get_layer() : regular->get_layer();
       if (layer == nullptr || !layer->is_routing()) {
         MJLOG.error(Loc::current(), "Missing routing layer on net ", net.get_name());

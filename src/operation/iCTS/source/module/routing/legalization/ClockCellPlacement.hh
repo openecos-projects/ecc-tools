@@ -18,6 +18,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,32 @@ class Design;
 class Inst;
 class Pin;
 class Wrapper;
+struct PreexistingInstEdit;
+struct ClockCellPlacementStatus;
+
+class ClockPlacementCache
+{
+ public:
+  auto environment(const Wrapper& wrapper) -> std::shared_ptr<const CellPlacementEnvironment>;
+  auto spatialEnvironment(const Wrapper& wrapper) -> std::shared_ptr<const CellPlacementEnvironment>;
+  auto prepared(const Wrapper& wrapper) -> std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>;
+  auto unoccupied(const Wrapper& wrapper) -> std::shared_ptr<const LocalLegalization::PreparedCellEnvironment>;
+  auto nearby(const Wrapper& wrapper, const Rect<int>& bounds) -> std::vector<const PlacementInstance*>;
+  auto nearbyGenerated(const Design& design, const Wrapper& wrapper, std::span<const Rect<int>> bounds, std::vector<const PlacementInstance*>& overlaps)
+      -> ClockCellPlacementStatus;
+  auto release() -> void;
+  auto releaseInputInstances() -> void;
+
+ private:
+  struct PlacementIndex;
+  std::shared_ptr<const PlacementIndex> _index;
+  struct GeneratedPlacement;
+  std::shared_ptr<const GeneratedPlacement> _generated;
+  std::shared_ptr<const CellPlacementEnvironment> _environment;
+  std::shared_ptr<const CellPlacementEnvironment> _spatial_environment;
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> _unoccupied;
+  std::shared_ptr<const LocalLegalization::PreparedCellEnvironment> _prepared;
+};
 
 struct ClockCellPlacementTarget
 {
@@ -69,7 +96,11 @@ struct ClockCellPlacementStatus
   std::string failure_reason;
 };
 
-auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const std::vector<ClockCellPlacementTarget>& targets) -> ClockCellPlacementPlan;
+auto PlanClockCellPlacements(const Design& design, const Wrapper& wrapper, const std::vector<ClockCellPlacementTarget>& targets,
+                             bool reserve_placed_occupancy = false, ClockPlacementCache* cache = nullptr) -> ClockCellPlacementPlan;
+auto ValidateClockGateResizePlacements(const Design& design, const Wrapper& wrapper, const std::vector<PreexistingInstEdit>& edits,
+                                       std::vector<std::string>* overlapping_buffers = nullptr, ClockPlacementCache* cache = nullptr)
+    -> ClockCellPlacementStatus;
 auto ApplyClockCellPlacementPlan(Design& design, const ClockCellPlacementPlan& plan) -> ClockCellPlacementStatus;
 // Verify current footprint/pin feasibility of explicitly edited generated cells
 // against input hard obstacles. This does not certify final overlap-free layout;

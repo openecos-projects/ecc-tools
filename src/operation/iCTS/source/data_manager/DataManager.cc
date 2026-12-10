@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
@@ -53,6 +54,7 @@
 #include "design/Pin.hh"
 #include "dm_config.h"
 #include "idm.h"
+#include "toolkit/utility/Utility.hh"
 #include "wire/ClockRouteSegmentRC.hh"
 
 namespace icts {
@@ -399,7 +401,6 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
   if (!status.ok()) {
     releaseTimingContexts(_timing_contexts);
     _fast_sta.reset();
-    _timing_graph.reset();
     _timing_constraints = {};
     (*_design).reset();
     _wrapper.clearCtsBindings();
@@ -417,9 +418,12 @@ auto DataManager::readClockData() -> DataManagerStatus
   SdcClockData sdc_clock_data;
   const auto sdc_path = dmInst->get_config().get_sdc_path();
   if (!sdc_path.empty()) {
-    // Populate the shared raw Liberty generation once; native STA reuses it.
-    static_cast<void>(_wrapper.queryLibertyRevision());
-    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir());
+    const auto liberty = _wrapper.prepareClockLiberty(_config);
+    (void) Utility::releaseMemory();
+    Monitor sdc_monitor;
+    sdc_clock_data = IstaConstraintReader::read(_config.get_work_dir(), liberty);
+    (void) Utility::releaseMemory();
+    CTSLOG.info(Loc::current(), "CTS SDC read: wall_s=", sdc_monitor.getElapsedSeconds(), ", cpu_s=", sdc_monitor.getCPUSeconds());
     if (!sdc_clock_data.ok()) {
       auto status = failureStatus(DataManagerStatusCode::kExternalDataError, "sdc_constraints_rejected");
       status.diagnostics = std::move(sdc_clock_data.diagnostics);
@@ -432,6 +436,7 @@ auto DataManager::readClockData() -> DataManagerStatus
       return status;
     }
   }
+  Monitor trace_monitor;
   // The design rules are settled before anything downstream reads a budget, because
   // SDC is their authority and the configuration is only the fallback.
   applyDesignRules(sdc_clock_data.electrical_limits, _config);
@@ -538,6 +543,7 @@ auto DataManager::readClockData() -> DataManagerStatus
     logClockTraceSummary(sdc_clock_data, trace);
   }
 
+  const auto input_trace_s = trace_monitor.getElapsedSeconds();
   if (!clock_targets.empty() && !_wrapper.readTraceClockTargets(*_design, clock_targets)) {
     return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_materialization_failed");
   }
@@ -551,9 +557,13 @@ auto DataManager::readClockData() -> DataManagerStatus
     }
   }
 
+  const auto input_materialization_s = trace_monitor.getElapsedSeconds() - input_trace_s;
+  Monitor dag_monitor;
   if (!_design->rebuildClockDAG()) {
     return makeClockGraphFailureStatus(DataManagerStatusCode::kExternalDataError, "clock_input_graph_invalid", _design->get_clock_dag());
   }
+  CTSLOG.info(Loc::current(), "CTS input clock stages: trace_s=", input_trace_s, ", materialization_s=", input_materialization_s,
+              ", dag_s=", dag_monitor.getElapsedSeconds());
   for (const auto* clock : _design->get_clocks()) {
     if (clock == nullptr) {
       continue;
@@ -585,6 +595,7 @@ auto DataManager::readClockData() -> DataManagerStatus
   }
   logDesignDistribution(*_design);
   _timing_constraints = std::move(sdc_clock_data);
+  CTSLOG.info(Loc::current(), "CTS input clock preparation: wall_s=", trace_monitor.getElapsedSeconds(), ", cpu_s=", trace_monitor.getCPUSeconds());
   return okStatus("CTS input data is ready.");
 }
 
@@ -604,20 +615,12 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       || (_config.has_max_cap() && (!std::isfinite(_config.get_max_cap()) || _config.get_max_cap() <= 0.0))) {
     return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_environment_unavailable");
   }
-  Monitor graph_monitor;
-  _timing_graph = _wrapper.collectTimingGraph();
-  const double graph_wall_s = graph_monitor.getElapsedSeconds();
-  const double graph_cpu_s = graph_monitor.getCPUSeconds();
-  if (!_timing_graph->complete()) {
-    return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_graph_unavailable:" + _timing_graph->diagnostic);
-  }
-  const auto& graph = *_timing_graph;
   auto technology = _wrapper.queryClockWireTechnology(static_cast<int>(routing_layers.front()), routing_layers);
-  const auto occupancy = technology ? _wrapper.queryClockWireOccupancy(*technology, &graph) : nullptr;
   _fast_sta.bindEnvironment(FastStaEnvironment{
       .wrapper = &_wrapper,
       .dbu_per_um = *dbu_per_um,
       .routing_layer = static_cast<int>(routing_layers.front()),
+      .clock_layers = routing_layers,
       .wire_width_um = _config.get_wire_width() > 0.0 ? std::optional<double>{_config.get_wire_width()} : std::nullopt,
       .root_input_slew_ns = root_slew_ns,
       .max_cap_pf = _config.has_max_cap() ? std::optional<double>{_config.get_max_cap()} : std::nullopt,
@@ -630,63 +633,116 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       .max_fanout = static_cast<double>(_config.get_max_fanout()),
       .worker_count = Wrapper::queryParallelWorkerCount(),
       .clock_wire_technology = technology ? std::make_shared<const ClockWireTechnology>(std::move(*technology)) : nullptr,
-      .clock_wire_occupancy = occupancy,
   });
-  CTSLOG.info(Loc::current(), "FastSTA timing graph: nodes=", graph.nodes.size(), ", nets=", graph.nets.size(), ", arcs=", graph.arcs.size(),
-              ", launches=", graph.launches.size(), ", checks=", graph.checks.size(), ", graph_construction_runtime_s=", graph.graph_construction_runtime_s,
-              ", logic_rc_construction_runtime_s=", graph.logic_rc_construction_runtime_s, ", snapshot_wall_s=", graph_wall_s, ", snapshot_cpu_s=", graph_cpu_s,
-              ", phase=pre_synthesis.");
-  if (graph.signal_routing_authority.complete() && graph.signal_routing_authority.horizontal.has_value()
-      && graph.signal_routing_authority.vertical.has_value()) {
-    const auto& horizontal = *graph.signal_routing_authority.horizontal;
-    const auto& vertical = *graph.signal_routing_authority.vertical;
-    CTSLOG.info(Loc::current(), "FastSTA signal routing RC: layers[h/v]=", horizontal.name, "/", vertical.name,
-                ", unit_r_ohm_per_um[h/v]=", horizontal.resistance_ohm_per_um, "/", vertical.resistance_ohm_per_um,
-                ", unit_c_pf_per_um[h/v]=", horizontal.capacitance_pf_per_um, "/", vertical.capacitance_pf_per_um, ".");
-  }
   const auto status = buildTimingContexts(*_design, _clock_layout, true, _timing_contexts);
   if (!status.ok()) {
     releaseTimingContexts(_timing_contexts);
     return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_initial_timing_failed:" + status.message);
   }
-  return okStatus("FastSTA initial complete timing and power are ready.");
+  (void) Utility::releaseMemory();
+  return okStatus("FastSTA initial clock timing and power are ready.");
 }
+
+namespace {
+
+auto canShareClockScopes(const std::vector<Clock*>& clocks, const SdcClockData& constraints) -> bool
+{
+  std::unordered_set<std::string_view> names;
+  return clocks.size() > 1U && std::ranges::all_of(clocks, [&](const Clock* clock) {
+           return clock != nullptr && names.insert(clock->get_clock_name()).second
+                  && std::ranges::count(constraints.clocks, clock->get_clock_name(), &SdcClockDecl::clock_name) == 1;
+         });
+}
+
+}  // namespace
 
 auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts)
     -> DataManagerStatus
 {
-  if (!_timing_graph.has_value()) {
-    return design.get_clocks().empty() && !hasTimingConstraints(_timing_constraints)
-               ? okStatus("CTS has no timing contexts to build.")
-               : failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_input_snapshot_unavailable");
-  }
   TimingContextSet candidate;
+  const auto& clocks = design.get_clocks();
+  if (canShareClockScopes(clocks, _timing_constraints)) {
+    const auto shared = _fast_sta.buildContext({.clock = clocks.front(),
+                                                .constraints = &_timing_constraints,
+                                                .require_power = require_power,
+                                                .committed_design = &design,
+                                                .committed_layout = &clock_layout,
+                                                .propagate_all_clocks = true,
+                                                .read_live_timing_graph = true,
+                                                .defer_logic_timing = true,
+                                                .use_design_clock_order = true,
+                                                .collect_clock_scopes = true});
+    if (!shared.ok()) {
+      return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_shared_candidate_rejected:" + shared.failure_reason);
+    }
+    const auto owner = *shared.context_id;
+    std::unordered_set<std::string_view> physical_clocks;
+    for (std::size_t index = 0; index < clocks.size(); ++index) {
+      const auto* clock = clocks[index];
+      physical_clocks.insert(clock->get_clock_name());
+      candidate.clocks.emplace(std::pair{clock->get_clock_name(), clock->get_clock_net_name()},
+                               index == 0U ? owner : _fast_sta.makeClockScopeHandle(owner, index));
+    }
+    const bool has_declarations
+        = std::ranges::any_of(_timing_constraints.clocks, [&](const auto& clock) { return !physical_clocks.contains(clock.clock_name); });
+    if (!_fast_sta.prepareClockScopes(owner, has_declarations)) {
+      releaseTimingContexts(candidate);
+      return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_shared_clock_scopes_unavailable");
+    }
+    if (has_declarations) {
+      const auto declaration = _fast_sta.makeClockScopeHandle(owner, clocks.size());
+      for (const auto& clock : _timing_constraints.clocks) {
+        if (!physical_clocks.contains(clock.clock_name)) {
+          candidate.clocks.emplace(std::pair{clock.clock_name, std::string{}}, declaration);
+        }
+      }
+    }
+    CTSLOG.info(Loc::current(), "FastSTA shared input timing graph: physical_scopes=", clocks.size(), ", declaration_scope=", has_declarations, ".");
+    contexts = std::move(candidate);
+    return okStatus("CTS timing candidates are valid.");
+  }
+  std::optional<FastStaContextId> declaration_context;
+  const FastStaContext* live_graph_source = nullptr;
   auto build_one = [&](const Clock* clock, const FastStaClockRouteGeometry* geometry, const std::string& name) -> DataManagerStatus {
+    if (clock == nullptr && !name.empty() && declaration_context) {
+      candidate.clocks.emplace(std::pair{name, std::string{}}, *declaration_context);
+      return okStatus("CTS declaration shares its timing context.");
+    }
     Monitor build_monitor;
-    const auto result = _fast_sta.buildContext(FastStaBuildInput{
-        .clock = clock,
-        .route_geometry = geometry,
-        .timing_graph = &*_timing_graph,
-        .constraints = &_timing_constraints,
-        .require_power = require_power,
-        .committed_design = &design,
-        .committed_layout = &clock_layout,
-        .propagate_all_clocks = true,
-    });
+    const auto result = _fast_sta.buildContextImpl(
+        FastStaBuildInput{
+            .clock = clock,
+            .route_geometry = geometry,
+            .constraints = &_timing_constraints,
+            .require_power = require_power,
+            .committed_design = &design,
+            .committed_layout = &clock_layout,
+            .propagate_all_clocks = true,
+            .read_live_timing_graph = true,
+            .defer_logic_timing = clock != nullptr || !clocks.empty(),
+        },
+        std::nullopt, std::nullopt, live_graph_source);
     CTSLOG.info(Loc::current(), "FastSTA complete context build: clock=", name.empty() ? "unclocked" : name, ", require_power=", require_power,
                 ", wall_s=", build_monitor.getElapsedSeconds(), ", cpu_s=", build_monitor.getCPUSeconds(), ", success=", result.ok(), ".");
     if (!result.ok()) {
       releaseTimingContexts(candidate);
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_candidate_rejected:" + name + ":" + result.failure_reason);
     }
+    if (live_graph_source == nullptr) {
+      // All scopes in this batch read the same pre-synthesis iDB and Liberty
+      // generation. Keep the first physical clock's canonical node IDs.
+      live_graph_source = _fast_sta.queryContext(*result.context_id);
+    }
     if (name.empty()) {
       candidate.unclocked = result.context_id;
     } else {
       candidate.clocks.emplace(std::pair{name, clock == nullptr ? std::string{} : clock->get_clock_net_name()}, *result.context_id);
+      if (clock == nullptr) {
+        declaration_context = result.context_id;
+      }
     }
     return okStatus("CTS timing candidate is valid.");
   };
-  const auto& clocks = design.get_clocks();
   for (std::size_t index = 0; index < clocks.size(); ++index) {
     const auto* clock = clocks.at(index);
     if (clock == nullptr || clock->get_clock_name().empty() || candidate.clocks.contains(std::pair{clock->get_clock_name(), clock->get_clock_net_name()})) {
@@ -729,9 +785,10 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
   return okStatus("CTS timing candidates are valid.");
 }
 
-auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts) -> DataManagerStatus
+auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts,
+                                        ScopedFastStaContext* reusable_routes) -> DataManagerStatus
 {
-  if (!_timing_graph.has_value()) {
+  if (_timing_contexts.clocks.empty() && !_timing_contexts.unclocked) {
     return design.get_clocks().empty() && !hasTimingConstraints(_timing_constraints)
                ? okStatus("CTS has no timing contexts to synchronize.")
                : failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_initial_context_unavailable");
@@ -742,19 +799,76 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
     }
   }
   TimingContextSet candidate;
+  const auto& clocks = design.get_clocks();
+  const bool multi_clock = clocks.size() > 1U;
+  // Declared clocks have one unambiguous set of sources and timing constraints
+  // across the physical views. Keep the resident graph in one transaction.
+  const bool share_scopes = canShareClockScopes(clocks, _timing_constraints);
+  if (share_scopes) {
+    const auto* owner = clocks.front();
+    const auto source = _timing_contexts.clocks.at({owner->get_clock_name(), owner->get_clock_net_name()});
+    const auto pending = _fast_sta.beginContextTransaction(source);
+    if (!pending.ok()) {
+      return failureStatus(DataManagerStatusCode::kCommitError, pending.failure_reason);
+    }
+    const auto declarations = std::ranges::any_of(_timing_contexts.clocks, [](const auto& entry) { return entry.first.second.empty(); });
+    const auto id = *pending.context_id;
+    const auto update
+        = _fast_sta.synchronizeClockContextImpl(id,
+                                                {.clock = owner,
+                                                 .constraints = &_timing_constraints,
+                                                 .require_power = true,
+                                                 .committed_design = &design,
+                                                 .committed_layout = &clock_layout,
+                                                 .propagate_all_clocks = true,
+                                                 .use_design_clock_order = true,
+                                                 .collect_clock_scopes = true},
+                                                reusable_routes == nullptr ? std::nullopt : reusable_routes->id(), {}, true, nullptr, reusable_routes);
+    if (!update.ok() || !_fast_sta.prepareClockScopes(id, declarations)) {
+      (void) _fast_sta.discardContextTransaction(id);
+      return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_shared_synthesis_sync_failed:" + update.failure_reason);
+    }
+    for (std::size_t index = 0; index < clocks.size(); ++index) {
+      const auto* clock = clocks[index];
+      const auto scope_id = index == 0U ? id : _fast_sta.makeClockScopeHandle(id, index);
+      candidate.clocks.emplace(std::pair{clock->get_clock_name(), clock->get_clock_net_name()}, scope_id);
+    }
+    if (declarations) {
+      const auto decl_id = _fast_sta.makeClockScopeHandle(id, clocks.size());
+      for (const auto& [identity, source_id] : _timing_contexts.clocks) {
+        if (identity.second.empty()) {
+          candidate.clocks.emplace(identity, decl_id);
+        }
+      }
+    }
+    CTSLOG.info(Loc::current(), "FastSTA synthesis shared clock transaction: physical_scopes=", clocks.size(), ", declaration_scope=", declarations, ".");
+    contexts = std::move(candidate);
+    return okStatus("CTS clock topology and affected timing prepared.");
+  }
+  auto remaining = _timing_contexts.uniqueIds().size();
+  std::optional<FastStaContextId> logic_source;
+
+  std::unordered_map<FastStaContextId, FastStaContextId> pending_by_source;
   const auto synchronize = [&](FastStaContextId committed, const Clock* owner) -> FastStaBuildResult {
     auto pending = _fast_sta.beginContextTransaction(committed);
     if (!pending.context_id.has_value()) {
       return pending;
     }
-    const auto result = _fast_sta.synchronizeClockContext(*pending.context_id, {.clock = owner,
-                                                                                .constraints = &_timing_constraints,
-                                                                                .require_power = true,
-                                                                                .committed_design = &design,
-                                                                                .committed_layout = &clock_layout,
-                                                                                .propagate_all_clocks = true});
+    const auto result = _fast_sta.synchronizeClockContextImpl(*pending.context_id,
+                                                              {.clock = owner,
+                                                               .constraints = &_timing_constraints,
+                                                               .require_power = true,
+                                                               .committed_design = &design,
+                                                               .committed_layout = &clock_layout,
+                                                               .propagate_all_clocks = true,
+                                                               .defer_logic_timing = owner == nullptr && !design.get_clocks().empty(),
+                                                               .use_design_clock_order = multi_clock},
+                                                              reusable_routes == nullptr ? std::nullopt : reusable_routes->id(), {}, true, nullptr,
+                                                              --remaining == 0U ? reusable_routes : nullptr, logic_source);
     if (!result.context_id.has_value()) {
       (void) _fast_sta.discardContextTransaction(*pending.context_id);
+    } else if (multi_clock && owner != nullptr && !logic_source) {
+      logic_source = result.context_id;
     }
     return result;
   };
@@ -778,6 +892,10 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
       releaseTimingContexts(candidate);
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_clock_missing:" + identity.first);
     }
+    if (const auto found = pending_by_source.find(id); found != pending_by_source.end()) {
+      candidate.clocks.emplace(identity, found->second);
+      continue;
+    }
     Monitor view_monitor;
     const auto result = synchronize(id, owner);
     CTSLOG.info(Loc::current(), "FastSTA synthesis context synchronization: clock=", identity.first, ", wall_s=", view_monitor.getElapsedSeconds(),
@@ -786,7 +904,10 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
       releaseTimingContexts(candidate);
       return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_sync_failed:" + identity.first + ":" + result.failure_reason);
     }
+    pending_by_source.emplace(id, *result.context_id);
     candidate.clocks.emplace(identity, *result.context_id);
+    if (remaining != 0U)
+      (void) Utility::releaseMemory();
   }
   if (_timing_contexts.unclocked.has_value()) {
     const auto result = synchronize(*_timing_contexts.unclocked, nullptr);
@@ -800,16 +921,25 @@ auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout&
   return okStatus("CTS clock topology and affected timing prepared.");
 }
 
+auto DataManager::TimingContextSet::uniqueIds() const -> std::vector<FastStaContextId>
+{
+  std::vector<FastStaContextId> ids;
+  ids.reserve(clocks.size() + static_cast<std::size_t>(unclocked.has_value()));
+  std::unordered_set<FastStaContextId> seen;
+  for (const auto& [identity, id] : clocks) {
+    if (seen.insert(id).second) {
+      ids.push_back(id);
+    }
+  }
+  if (unclocked && seen.insert(*unclocked).second) {
+    ids.push_back(*unclocked);
+  }
+  return ids;
+}
+
 auto DataManager::commitPreparedTimingContexts(TimingContextSet& contexts) -> DataManagerStatus
 {
-  std::vector<FastStaContextId> pending_ids;
-  pending_ids.reserve(contexts.clocks.size() + static_cast<std::size_t>(contexts.unclocked.has_value()));
-  for (const auto& [identity, id] : contexts.clocks) {
-    pending_ids.push_back(id);
-  }
-  if (contexts.unclocked.has_value()) {
-    pending_ids.push_back(*contexts.unclocked);
-  }
+  const auto pending_ids = contexts.uniqueIds();
   if (pending_ids.empty()) {
     return okStatus("CTS has no pending timing contexts to commit.");
   }
@@ -818,6 +948,7 @@ auto DataManager::commitPreparedTimingContexts(TimingContextSet& contexts) -> Da
     CTSLOG.warn(Loc::current(), "FastSTA: validated synthesis transaction commit failed.");
     return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_transaction_commit_failed");
   }
+  (void) Utility::releaseMemory();
   return okStatus("CTS clock topology and affected timing committed.");
 }
 
@@ -848,7 +979,7 @@ auto DataManager::buildClockProposalContext(const Design& design, const ClockLay
 }
 
 auto DataManager::buildClockProposalBatch(const Design& design, const ClockLayout& clock_layout, std::optional<FastStaContextId> prepared_context,
-                                          bool require_power) -> FastStaClockProposalBatch
+                                          bool require_power, const std::unordered_set<std::string>* dirty_nets) -> FastStaClockProposalBatch
 {
   const auto fail_batch = [](std::string reason) -> FastStaClockProposalBatch {
     return FastStaClockProposalBatch{.shared_context_id = std::nullopt, .clock_context_ids = {}, .failure_reason = std::move(reason)};
@@ -869,21 +1000,19 @@ auto DataManager::buildClockProposalBatch(const Design& design, const ClockLayou
     }
     source_ids.push_back(*source);
   }
-  return _fast_sta.buildClockProposalBatch(source_ids, design, clock_layout, _timing_constraints, prepared_context, require_power);
+  return _fast_sta.buildClockProposalBatch(source_ids, design, clock_layout, _timing_constraints, prepared_context, require_power, dirty_nets);
 }
 
 void DataManager::releaseTimingContexts(TimingContextSet& contexts)
 {
-  for (const auto& [name, id] : contexts.clocks) {
+  for (const auto id : contexts.uniqueIds()) {
     (void) _fast_sta.eraseContext(id);
-  }
-  if (contexts.unclocked.has_value()) {
-    (void) _fast_sta.eraseContext(*contexts.unclocked);
   }
   contexts = {};
 }
 
-auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical)
+auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical,
+                                  ScopedFastStaContext* reusable_routes, OptimizationSummary* optimization, bool reject_electrical_regression)
     -> DataManagerStatus
 {
   Monitor commit_monitor;
@@ -898,7 +1027,7 @@ auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout cl
   }
   TimingContextSet contexts;
   Monitor timing_monitor;
-  auto timing_status = prepareTimingContexts(*design, clock_layout, contexts);
+  auto timing_status = prepareTimingContexts(*design, clock_layout, contexts, reusable_routes);
   const double timing_wall_s = timing_monitor.getElapsedSeconds();
   const double timing_cpu_s = timing_monitor.getCPUSeconds();
   CTSLOG.info(Loc::current(), "FastSTA synthesis commit timing: operation=clock_topology_synchronization, wall_s=", timing_wall_s, ", cpu_s=", timing_cpu_s,
@@ -906,28 +1035,105 @@ auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout cl
   if (!timing_status.ok()) {
     return timing_status;
   }
+  std::vector<ClockElectricalViolations> committed_violations;
+  ClockElectricalViolations total_violations;
   if (verify_clock_electrical) {
-    for (const auto* clock : design->get_clocks()) {
-      const auto id = contexts.clocks.at({clock->get_clock_name(), clock->get_clock_net_name()});
+    const auto clocks = design->get_clocks();
+    committed_violations.reserve(clocks.size());
+    for (std::size_t index = 0U; index < clocks.size(); ++index) {
+      const auto* clock = clocks[index];
+      const auto& clock_name = clock->get_clock_name();
+      const auto id = contexts.clocks.at({clock_name, clock->get_clock_net_name()});
       const auto scope = _fast_sta.queryClockElectricalScope(id);
-      const bool nets_legal = scope && std::ranges::all_of(scope->net_ids, [&](auto net) -> bool {
-                                const auto cap = _fast_sta.queryCapStatus(id, net);
-                                const auto fanout = _fast_sta.queryFanoutStatus(id, net);
-                                return cap && fanout && !cap->violated && !fanout->violated;
-                              });
-      const bool pins_legal = scope && std::ranges::all_of(scope->node_ids, [&](auto pin) -> bool {
-                                const auto slew = _fast_sta.querySlewStatus(id, pin);
-                                return slew && !slew->violated;
-                              });
-      if (!nets_legal || !pins_legal) {
+      const auto electrical_failure = [&] {
         releaseTimingContexts(contexts);
-        return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_electrical_failed:" + clock->get_clock_name());
+        return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_electrical_failed:" + clock_name);
+      };
+      if (!scope) {
+        return electrical_failure();
       }
+      ClockElectricalViolations violations;
+      const auto report_violation = [&](std::string_view kind, const std::string& net, const std::string& pin, double measured, double limit) {
+        CTSLOG.error(Loc::current(), Logger::NonFatal{}, "ERROR: Synthesis commit candidate DRV: clock=", clock_name, ", kind=", kind, ", net=", net,
+                     ", pin=", pin, std::setprecision(std::numeric_limits<double>::max_digits10), ", measured_val=", measured, ", limit_val=", limit);
+      };
+      for (const auto net_id : scope->net_ids) {
+        const auto cap = _fast_sta.queryCapStatus(id, net_id);
+        const auto fanout = _fast_sta.queryFanoutStatus(id, net_id);
+        if (!cap || !fanout) {
+          return electrical_failure();
+        }
+        if (cap->violated || fanout->violated) {
+          const auto* net = design->findNet(cap->net_name);
+          const auto* driver = net == nullptr ? nullptr : net->get_driver();
+          const auto pin = driver == nullptr ? std::string{"<unknown>"} : Design::getPinFullName(driver);
+          if (cap->violated) {
+            ++violations.cap;
+            report_violation("cap", cap->net_name, pin, cap->load_cap_pf, cap->max_cap_pf);
+          }
+          if (fanout->violated) {
+            ++violations.fanout;
+            report_violation("fanout", fanout->net_name, pin, static_cast<double>(fanout->fanout), fanout->max_fanout);
+          }
+        }
+      }
+      const auto slew_limits = _fast_sta.collectClockSlewLimits(id, scope->node_ids);
+      if (!slew_limits) {
+        return electrical_failure();
+      }
+      for (std::size_t i = 0U; i < scope->node_ids.size(); ++i) {
+        if (!(*slew_limits)[i].violated) {
+          continue;
+        }
+        const auto slew = _fast_sta.querySlewStatus(id, scope->node_ids[i]);
+        if (!slew) {
+          return electrical_failure();
+        }
+        ++violations.slew;
+        const auto* pin = design->findPin(slew->node_name);
+        const auto* net = pin == nullptr ? nullptr : pin->get_net();
+        report_violation("slew", net == nullptr ? "<unknown>" : net->get_name(), slew->node_name, slew->slew_ns, slew->max_slew_ns);
+      }
+      if (optimization == nullptr) {
+        if (violations.total() != 0U) {
+          return electrical_failure();
+        }
+      } else {
+        if (index >= optimization->clock_timing.size() || optimization->clock_timing[index].clock != clock_name) {
+          return electrical_failure();
+        }
+        const auto& before = optimization->clock_timing[index].electrical_violations;
+        if (reject_electrical_regression && violations.total() > before.total()) {
+          return electrical_failure();
+        }
+      }
+      committed_violations.push_back(violations);
+      total_violations.cap += violations.cap;
+      total_violations.slew += violations.slew;
+      total_violations.fanout += violations.fanout;
     }
   }
   const auto commit_status = commitPreparedTimingContexts(contexts);
   if (!commit_status.ok()) {
     return commit_status;
+  }
+  if (verify_clock_electrical && optimization != nullptr) {
+    optimization->committed_electrical_violations = total_violations;
+    for (std::size_t index = 0U; index < committed_violations.size(); ++index) {
+      auto& clock = optimization->clock_timing[index];
+      clock.committed_electrical_violations = committed_violations[index];
+      const auto& drv = committed_violations[index];
+      CTSLOG.info(Loc::current(), "Committed clock electrical: clock=", clock.clock, ", DRVs=", drv.cap, "/", drv.slew, "/", drv.fanout);
+    }
+    if (total_violations.total() != 0U) {
+      optimization->status = "optimized_with_residual_drv";
+      if (optimization->electrical_violations.total() == 0U) {
+        optimization->reason = "residual_drv=" + std::to_string(total_violations.cap) + "/" + std::to_string(total_violations.slew) + "/"
+                               + std::to_string(total_violations.fanout);
+      }
+      CTSLOG.error(Loc::current(), Logger::NonFatal{}, "ERROR: Committed clock DRVs: cap/slew/fanout=", total_violations.cap, "/", total_violations.slew, "/",
+                   total_violations.fanout, ", continuing CTS instantiation and export");
+    }
   }
   replaceCommittedDesign(std::move(design), std::move(clock_layout), std::move(contexts));
   _synthesis_summary = summary;
@@ -991,7 +1197,6 @@ void DataManager::reset()
   _clock_layout.reset();
   releaseTimingContexts(_timing_contexts);
   _fast_sta.reset();
-  _timing_graph.reset();
   _timing_constraints = {};
   _wrapper.reset();
   _design = std::make_unique<Design>();

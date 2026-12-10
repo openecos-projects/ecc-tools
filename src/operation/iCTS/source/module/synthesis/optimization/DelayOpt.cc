@@ -16,15 +16,19 @@
 // ***************************************************************************************
 /** @file DelayOpt.cc @brief Electrical margin and critical-path shortening. */
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <sstream>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "ClockTreeModel.hh"
+#include "Logger.hh"
 
 namespace icts::optimization {
 namespace {
@@ -59,43 +63,64 @@ auto midpoint(const Point<int>& a, const Point<int>& b) -> Point<int>
 auto marginObjective(const ClockTreeModel& tree, NodeId id) -> std::optional<Objective>
 {
   const auto& stage = tree.nodes()[id];
-  if (std::max({stage.cap_pf, stage.timing_cap_pf, stage.full_track_trunk_load_pf}) > stage.cap_limit_pf || tree.utilization(id, false) > 1.0) {
+  if (std::max({stage.driverData().cap_pf, stage.driverData().timing_cap_pf, stage.driverData().full_track_trunk_load_pf}) > stage.driverData().cap_limit_pf
+      || tree.utilization(id, false) > 1.0) {
     return Objective::kMargin;
   }
-  return tree.lateOutputSlew(id) > tree.environment().robust_slew_limit_ns ? std::optional{Objective::kSlewMargin} : std::nullopt;
+  return tree.lateOutputSlew(id) > tree.stageSlewLimit(id) ? std::optional{Objective::kSlewMargin} : std::nullopt;
 }
 
 auto relieveElectricalOnce(ClockTreeModel& tree, NodeId id, Objective objective, bool repair) -> bool
 {
-  const auto* cell = tree.nodes()[id].cell;
+  const auto& incumbent = tree.nodes()[id];
+  if (!incumbent.edit_net || incumbent.driverData().cap_limit_pf <= 0.0 || incumbent.driverData().children.empty()) {
+    return false;
+  }
+  if (incumbent.driverData().full_track_trunk_load_pf > incumbent.driverData().cap_limit_pf) {
+    const auto median = tree.medianAnchor(id, incumbent.driverData().children);
+    const auto farthest = *std::ranges::max_element(incumbent.driverData().children, {}, [&](NodeId child) -> double {
+      return icts::ManhattanDbu(incumbent.driverData().output, tree.nodes()[child].input);
+    });
+    if (tree.move(id, median, std::nullopt, objective) || tree.move(id, tree.nodes()[farthest].input, std::nullopt, objective)) {
+      return true;
+    }
+  }
+  const auto* cell = incumbent.driverData().cell;
   for (const auto& master : tree.environment().masters) {
     if (cell != nullptr && master.liberty.area_um2 > cell->area_um2 && tree.resize(id, master, objective)) {
       return true;
     }
   }
-  // Try placement after sizing. The family transition target does not justify an extra stage.
+  // Try placement after sizing. The operating slew target does not justify an extra stage.
   if (objective == Objective::kSlewMargin) {
     const auto& stage = tree.nodes()[id];
-    const auto farthest
-        = *std::ranges::max_element(stage.children, {}, [&](NodeId child) -> double { return icts::ManhattanDbu(stage.output, tree.nodes()[child].input); });
+    const auto farthest = *std::ranges::max_element(
+        stage.driverData().children, {}, [&](NodeId child) -> double { return icts::ManhattanDbu(stage.driverData().output, tree.nodes()[child].input); });
     const auto target = tree.nodes()[farthest].input;
-    return tree.move(id, target, std::nullopt, objective) || tree.move(id, midpoint(stage.output, target), std::nullopt, objective);
+    return tree.move(id, target, std::nullopt, objective) || tree.move(id, midpoint(stage.driverData().output, target), std::nullopt, objective);
   }
   // Start with a coherent distal group. A smaller cut can leave enough
   // capacitance or fanout headroom on the receiving stage or the parent.
   const auto branch = tree.nodes()[id];
-  auto children = branch.children;
-  std::ranges::sort(children, {},
-                    [&](NodeId child) -> std::pair<double, NodeId> { return {icts::ManhattanDbu(branch.output, tree.nodes()[child].input), child}; });
+  auto children = branch.driverData().children;
+  std::ranges::sort(children, {}, [&](NodeId child) -> std::pair<double, NodeId> {
+    return {icts::ManhattanDbu(branch.driverData().output, tree.nodes()[child].input), child};
+  });
   const auto far = tree.nodes()[children.back()].input;
   const bool leaf = tree.leaf(id);
   const double unlimited = std::numeric_limits<double>::infinity();
+  if (objective == Objective::kMaterializedMargin && tree.insert(id, children, branch.driverData().output, objective, unlimited)) {
+    return true;
+  }
   for (std::size_t count = (children.size() + 1U) / 2U; count > 0U; count /= 2U) {
     const auto group = std::span<const NodeId>(children).last(count);
     if (leaf && tree.splitLeaf(id, group, far, objective)) {
       return true;
     }
-    if ((!leaf || children.size() == 1U || repair) && tree.insert(id, group, midpoint(branch.output, far), objective, unlimited)) {
+    if ((!leaf || children.size() == 1U || repair) && tree.insert(id, group, midpoint(branch.driverData().output, far), objective, unlimited)) {
+      return true;
+    }
+    if (objective == Objective::kMaterializedMargin && tree.insert(id, group, branch.driverData().output, objective, unlimited)) {
       return true;
     }
   }
@@ -105,7 +130,7 @@ auto relieveElectricalOnce(ClockTreeModel& tree, NodeId id, Objective objective,
 auto relieveElectrical(ClockTreeModel& tree, NodeId id) -> void
 {
   const auto& stage = tree.nodes()[id];
-  if (!stage.edit_net || stage.cap_limit_pf <= 0.0 || stage.children.empty()) {
+  if (!stage.edit_net || stage.driverData().cap_limit_pf <= 0.0 || stage.driverData().children.empty()) {
     return;
   }
   const auto objective = marginObjective(tree, id);
@@ -114,7 +139,7 @@ auto relieveElectrical(ClockTreeModel& tree, NodeId id) -> void
   }
   if (*objective == Objective::kSlewMargin) {
     const auto& environment = tree.environment();
-    for (std::size_t attempt = 0; attempt < environment.masters.size() && tree.lateOutputSlew(id) > environment.robust_slew_limit_ns; ++attempt) {
+    for (std::size_t attempt = 0; attempt < environment.masters.size() && tree.lateOutputSlew(id) > tree.stageSlewLimit(id); ++attempt) {
       if (!relieveElectricalOnce(tree, id, *objective, false)) {
         break;
       }
@@ -122,9 +147,22 @@ auto relieveElectrical(ClockTreeModel& tree, NodeId id) -> void
     return;
   }
   const bool repair = tree.utilization(id, false) > 1.0;
-  const auto max_attempts = repair ? stage.children.size() + tree.environment().masters.size() : 1U;
+  const std::array incumbent_slew_limits{stage.outputLimitNs(false), stage.outputLimitNs(true)};
+  const auto max_attempts = repair ? stage.driverData().children.size() + tree.environment().masters.size() : 1U;
   for (std::size_t attempt = 0; attempt < max_attempts; ++attempt) {
-    if (!relieveElectricalOnce(tree, id, *objective, repair) || !repair || tree.utilization(id, false) <= 1.0) {
+    if (!relieveElectricalOnce(tree, id, *objective, repair) || !repair) {
+      return;
+    }
+    if (tree.utilization(id, false) <= 1.0) {
+      // A repaired net can receive a different resolved limit on writeback.
+      // Try to recover its incumbent transition margin before materializing.
+      const auto& slew = tree.nodes()[id].driverData().output_slew;
+      for (const auto edge : {2U, 3U}) {
+        if ((slew.valid & (1U << edge)) != 0U && slew.values[edge] > incumbent_slew_limits[edge - 2U]) {
+          relieveElectricalOnce(tree, id, Objective::kSlewMargin, false);
+          break;
+        }
+      }
       return;
     }
   }
@@ -134,7 +172,7 @@ auto tryReparent(ClockTreeModel& tree, NodeId child, Objective objective) -> boo
 {
   const auto parent = tree.nodes()[child].parent;
   const auto ancestor = tree.nodes()[parent].parent;
-  if (ancestor == kNoNode || !tree.nodes()[child].generated || tree.nodes()[parent].children.size() < 2U) {
+  if (ancestor == kNoNode || !tree.nodes()[child].generated || tree.nodes()[parent].driverData().children.size() < 2U) {
     return false;
   }
   if (tree.reparent(child, ancestor, objective)) {
@@ -143,9 +181,9 @@ auto tryReparent(ClockTreeModel& tree, NodeId child, Objective objective) -> boo
   const auto& point = tree.nodes()[child].input;
   const auto cutoff = tree.window(ancestor).latest();
   std::vector<std::pair<double, NodeId>> peers;
-  for (const auto peer : tree.nodes()[ancestor].children) {
+  for (const auto peer : tree.nodes()[ancestor].driverData().children) {
     if (peer != parent && tree.nodes()[peer].generated && !tree.leaf(peer) && tree.window(peer).latest() < cutoff) {
-      peers.emplace_back(icts::ManhattanDbu(point, tree.nodes()[peer].output), peer);
+      peers.emplace_back(icts::ManhattanDbu(point, tree.nodes()[peer].driverData().output), peer);
     }
   }
   std::ranges::sort(peers);
@@ -155,21 +193,22 @@ auto tryReparent(ClockTreeModel& tree, NodeId child, Objective objective) -> boo
 auto relieveCriticalLoad(ClockTreeModel& tree, NodeId id) -> void
 {
   const auto stage = tree.nodes()[id];
-  if (!stage.edit_net || stage.cap_limit_pf <= 0.0 || std::max(stage.cap_pf, stage.timing_cap_pf) <= stage.cap_limit_pf) {
+  if (!stage.edit_net || stage.driverData().cap_limit_pf <= 0.0
+      || std::max(stage.driverData().cap_pf, stage.driverData().timing_cap_pf) <= stage.driverData().cap_limit_pf) {
     return;
   }
   const auto cutoff = tree.window().latest() - tree.environment().target_ns;
   std::vector<NodeId> early;
-  for (const auto child : stage.children) {
+  for (const auto child : stage.driverData().children) {
     if (tree.nodes()[child].reconnect && tree.window(child).latest() < cutoff) {
       early.push_back(child);
     }
   }
-  std::ranges::sort(early, {},
-                    [&](NodeId child) -> std::pair<double, NodeId> { return {-icts::ManhattanDbu(stage.output, tree.nodes()[child].input), child}; });
+  std::ranges::sort(
+      early, {}, [&](NodeId child) -> std::pair<double, NodeId> { return {-icts::ManhattanDbu(stage.driverData().output, tree.nodes()[child].input), child}; });
   for (const auto child : early) {
     if (tree.window(child).latest() < tree.window().latest() - tree.environment().target_ns && tryReparent(tree, child, Objective::kCriticalMargin)
-        && std::max(tree.nodes()[id].cap_pf, tree.nodes()[id].timing_cap_pf) <= tree.nodes()[id].cap_limit_pf) {
+        && std::max(tree.nodes()[id].driverData().cap_pf, tree.nodes()[id].driverData().timing_cap_pf) <= tree.nodes()[id].driverData().cap_limit_pf) {
       return;
     }
   }
@@ -181,9 +220,9 @@ auto relieveCriticalLoad(ClockTreeModel& tree, NodeId id) -> void
   const auto anchor = tree.nodes()[early.front()].input;
   for (std::size_t count = early.size(); count > 0U; count /= 2U) {
     const auto group = std::span<const NodeId>(early).first(count);
-    const bool accepted = tree.leaf(id)
-                              ? tree.splitLeaf(id, group, anchor, Objective::kCriticalDelay)
-                              : tree.insert(id, group, midpoint(stage.output, anchor), Objective::kCriticalDelay, std::numeric_limits<double>::infinity());
+    const bool accepted = tree.leaf(id) ? tree.splitLeaf(id, group, anchor, Objective::kCriticalDelay)
+                                        : tree.insert(id, group, midpoint(stage.driverData().output, anchor), Objective::kCriticalDelay,
+                                                      std::numeric_limits<double>::infinity());
     if (accepted) {
       return;
     }
@@ -193,27 +232,27 @@ auto relieveCriticalLoad(ClockTreeModel& tree, NodeId id) -> void
 auto shortenFork(ClockTreeModel& tree, NodeId id) -> void
 {
   const auto stage = tree.nodes()[id];
-  if (stage.children.empty() || tree.leaf(id)) {
+  if (stage.driverData().children.empty() || tree.leaf(id)) {
     return;
   }
   const auto clock = tree.window();
-  const auto late = *std::ranges::min_element(stage.children, {}, [&](NodeId child) -> std::pair<double, double> {
+  const auto late = *std::ranges::min_element(stage.driverData().children, {}, [&](NodeId child) -> std::pair<double, double> {
     const auto window = tree.window(child);
     return {minLateSlack(clock, window), -window.latest()};
   });
   const auto target = tree.nodes()[late].input;
   if (stage.parent != kNoNode) {
-    const auto median = tree.medianAnchor(stage.parent, stage.children);
+    const auto median = tree.medianAnchor(stage.parent, stage.driverData().children);
     if (median != target
         && (tree.move(id, median, std::nullopt, Objective::kCriticalDelay)
-            || tree.move(id, midpoint(stage.output, median), std::nullopt, Objective::kCriticalDelay))) {
+            || tree.move(id, midpoint(stage.driverData().output, median), std::nullopt, Objective::kCriticalDelay))) {
       tryReparent(tree, late, Objective::kCriticalDelay);
       return;
     }
   }
   for (const double fraction : {1.0, 0.5}) {
-    const Point<int> anchor{static_cast<int>(std::lround(std::lerp(stage.output.get_x(), target.get_x(), fraction))),
-                            static_cast<int>(std::lround(std::lerp(stage.output.get_y(), target.get_y(), fraction)))};
+    const Point<int> anchor{static_cast<int>(std::lround(std::lerp(stage.driverData().output.get_x(), target.get_x(), fraction))),
+                            static_cast<int>(std::lround(std::lerp(stage.driverData().output.get_y(), target.get_y(), fraction)))};
     if (tree.move(id, anchor, std::nullopt, Objective::kCriticalDelay)) {
       break;
     }
@@ -225,9 +264,10 @@ auto mergeSiblingRepeaters(ClockTreeModel& tree, NodeId parent) -> void
 {
   const auto clock = tree.window();
   std::vector<NodeId> repeaters;
-  for (const auto id : tree.nodes()[parent].children) {
+  for (const auto id : tree.nodes()[parent].driverData().children) {
     const auto& stage = tree.nodes()[id];
-    if (stage.active && stage.generated && stage.children.size() == 1U && !tree.leaf(id) && minLateSlack(clock, tree.window(id)) > kTimingEpsilonNs) {
+    if (stage.active && stage.generated && stage.driverData().children.size() == 1U && !tree.leaf(id)
+        && minLateSlack(clock, tree.window(id)) > kTimingEpsilonNs) {
       repeaters.push_back(id);
     }
   }
@@ -262,6 +302,23 @@ struct StagePrices
 
 auto ClockTreeModel::recoverCouplingSensitivity() -> double
 {
+  using Clock = std::chrono::steady_clock;
+  using Seconds = std::chrono::duration<double>;
+  struct Trials
+  {
+    std::size_t count = 0U;
+    Clock::duration time{};
+  };
+  constexpr auto reason_count = static_cast<std::size_t>(EditRejection::kCount);
+  constexpr std::array<std::string_view, reason_count> reasons{"accepted",   "placement", "area",      "before_timing", "after_timing",
+                                                               "net",        "route",     "trunk_cap", "cap",           "output_slew",
+                                                               "input_slew", "recovery",  "objective", "clock_paths"};
+  std::array<Trials, reason_count> trials;
+  Clock::duration scan_time{};
+  Clock::duration sort_time{};
+  std::size_t rounds = 0U;
+  std::size_t ranked = 0U;
+  std::size_t trunk_cache_filtered = 0U;
   const auto masters = environment().masters;
   const auto* routing = environment().routing;
   const bool spatial = routing != nullptr && routing->hasSpatialCoupling();
@@ -269,29 +326,31 @@ auto ClockTreeModel::recoverCouplingSensitivity() -> double
   std::vector<StagePrices> stages;
   for (const auto id : stageIds()) {
     const auto& stage = _nodes[id];
-    if (stage.generated && stage.resize && !stage.balancing && stage.cell != nullptr && stage.placement) {
+    if (stage.generated && stage.resize && !stage.balancing && stage.driverData().cell != nullptr && stage.driverData().placement) {
       stages.push_back({.id = id, .signal = {}, .masters = {}, .rejected = std::vector<TrunkRejection>(masters.size())});
     }
   }
   std::vector<std::size_t> revisions(_nodes.size());
   double reduced_ns = 0.0;
   for (;;) {
+    ++rounds;
+    const auto scan_started = Clock::now();
     const double latest = window().latest();
     std::vector<std::tuple<bool, double, double, std::size_t, std::size_t, double>> candidates;
     for (std::size_t i = 0; i < stages.size(); ++i) {
       auto& prices = stages[i];
       const auto id = prices.id;
       const auto& stage = _nodes[id];
-      if ((spatial ? stage.route_load_reserve_pf <= 0.0 : stage.timing_cap_pf <= stage.cap_pf)
-          || !wireDominates(id, stage.cap_pf + stage.route_load_reserve_pf)) {
+      if ((spatial ? stage.driverData().route_load_reserve_pf <= 0.0 : stage.driverData().timing_cap_pf <= stage.driverData().cap_pf)
+          || !wireDominates(id, stage.driverData().cap_pf + stage.driverData().route_load_reserve_pf)) {
         continue;
       }
-      if (prices.signal != stage.signal || prices.cap_pf != stage.cap_pf || prices.timing_pf != stage.timing_cap_pf
-          || prices.reserve_pf != stage.route_load_reserve_pf) {
+      if (prices.signal != stage.signal || prices.cap_pf != stage.driverData().cap_pf || prices.timing_pf != stage.driverData().timing_cap_pf
+          || prices.reserve_pf != stage.driverData().route_load_reserve_pf) {
         prices.signal = stage.signal;
-        prices.cap_pf = stage.cap_pf;
-        prices.timing_pf = stage.timing_cap_pf;
-        prices.reserve_pf = stage.route_load_reserve_pf;
+        prices.cap_pf = stage.driverData().cap_pf;
+        prices.timing_pf = stage.driverData().timing_cap_pf;
+        prices.reserve_pf = stage.driverData().route_load_reserve_pf;
         prices.masters.clear();
       }
       const auto response = [&](const FastStaLibertyCell& cell) -> std::optional<CouplingResponse> {
@@ -302,7 +361,7 @@ auto ClockTreeModel::recoverCouplingSensitivity() -> double
         }
         return prices.masters.emplace_back(&cell, routeLoadResponse(id, cell)).second;
       };
-      const auto before = response(*stage.cell);
+      const auto before = response(*stage.driverData().cell);
       if (!before) {
         continue;
       }
@@ -313,9 +372,13 @@ auto ClockTreeModel::recoverCouplingSensitivity() -> double
       }
       for (std::size_t index = 0U; index < masters.size(); ++index) {
         const auto& master = masters[index];
-        const double added_area = master.liberty.area_um2 - stage.cell->area_um2;
+        const double added_area = master.liberty.area_um2 - stage.driverData().cell->area_um2;
         const auto& blocked = prices.rejected[index];
-        if ((blocked.net != kNoNode && revisions[blocked.net] == blocked.revision) || added_area <= 0.0 || !canResize(id, master)) {
+        if (blocked.net != kNoNode && revisions[blocked.net] == blocked.revision) {
+          ++trunk_cache_filtered;
+          continue;
+        }
+        if (added_area <= 0.0 || !canResize(id, master)) {
           continue;
         }
         const auto after = response(master.liberty);
@@ -327,12 +390,22 @@ auto ClockTreeModel::recoverCouplingSensitivity() -> double
         }
       }
     }
+    const auto sort_started = Clock::now();
+    scan_time += sort_started - scan_started;
+    ranked += candidates.size();
     std::ranges::sort(candidates);
+    sort_time += Clock::now() - sort_started;
     const auto accepted = std::ranges::find_if(candidates, [&](const auto& candidate) -> bool {
       const auto& [has_headroom, efficiency, risk, i, index, before_ns] = candidate;
       auto& stage = stages[i];
       cache.rejected_trunk = kNoNode;
-      if (!applyResize(stage.id, masters[index], Objective::kLoadedSlewMargin, nullptr, &cache)) {
+      cache.rejection = EditRejection::kNone;
+      const auto trial_started = Clock::now();
+      const bool resized = applyResize(stage.id, masters[index], Objective::kLoadedSlewMargin, nullptr, &cache);
+      auto& stats = trials[static_cast<std::size_t>(cache.rejection)];
+      stats.time += Clock::now() - trial_started;
+      ++stats.count;
+      if (!resized) {
         if (cache.rejected_trunk != kNoNode) {
           stage.rejected[index] = {cache.rejected_trunk, revisions[cache.rejected_trunk]};
         }
@@ -346,16 +419,46 @@ auto ClockTreeModel::recoverCouplingSensitivity() -> double
       return true;
     });
     if (accepted == candidates.end()) {
+      std::ostringstream distribution;
+      for (std::size_t i = 0; i < reasons.size(); ++i) {
+        if (trials[i].count > 0U) {
+          distribution << " " << reasons[i] << "=" << trials[i].count << "/" << Seconds(trials[i].time).count();
+        }
+      }
+      CTSLOG.info(Loc::current(), "Coupling sizing trials: clock=", environment().clock_name, ", rounds=", rounds, ", ranked_candidates=", ranked,
+                  ", trunk_cache_filtered=", trunk_cache_filtered, ", price_queries=", cache.price_queries, ", price_hits=", cache.price_hits,
+                  ", route_hits=", cache.route_hits, ", route_wall_s=", Seconds(cache.route_time).count(), ", scan_wall_s=", Seconds(scan_time).count(),
+                  ", sort_wall_s=", Seconds(sort_time).count(), ", outcomes_count/seconds=", distribution.str());
       return reduced_ns;
     }
   }
 }
 
-auto RepairClockDrv(ClockTreeModel& tree) -> void
+auto RepairClockDrv(ClockTreeModel& tree, std::span<const NodeId> materialized_violating_nodes) -> void
 {
+  std::vector<bool> targeted(tree.nodes().size());
+  for (const auto id : materialized_violating_nodes) {
+    if (id >= targeted.size()) {
+      continue;
+    }
+    targeted[id] = true;
+    const auto& node = tree.nodes()[id];
+    // An output-only violation is repaired on its own net. Feeding that stage
+    // through a new upstream buffer can create an unrelated input violation.
+    if (const auto parent = node.parent; parent != kNoNode && (node.materialized_input_drv || !node.materialized_output_drv)) {
+      targeted[parent] = true;
+    }
+  }
   for (const auto id : tree.stageIds()) {
     if (tree.utilization(id, false) > 1.0) {
+      const auto before = tree.edits();
       relieveElectrical(tree, id);
+      if (tree.edits() != before) {
+        continue;
+      }
+    }
+    if (targeted[id]) {
+      relieveElectricalOnce(tree, id, Objective::kMaterializedMargin, true);
     }
   }
 }
@@ -384,7 +487,7 @@ auto OptimizeClockDelay(ClockTreeModel& tree, bool size_for_coupling, std::strin
     const auto& current = tree.nodes();
     baseline_nodes.reserve(current.size());
     for (const auto& node : current) {
-      baseline_nodes.push_back({node.active, node.parent, node.input, node.output, node.children.size()});
+      baseline_nodes.push_back({node.active, node.parent, node.input, node.driverData().output, node.driverData().children.size()});
     }
   }
   tree.strengthenDelayCuts(clock, checkpoint);
@@ -415,7 +518,7 @@ auto OptimizeClockDelay(ClockTreeModel& tree, bool size_for_coupling, std::strin
       }
       shortenFork(tree, id);
       // Prefer the smallest strength increase that improves the clock.
-      const auto* cell = tree.nodes()[id].cell;
+      const auto* cell = tree.nodes()[id].driverData().cell;
       for (const auto& master : tree.environment().masters) {
         if (master.liberty.area_um2 > cell->area_um2 && tree.resize(id, master, Objective::kCriticalDelay)) {
           break;
@@ -439,8 +542,8 @@ auto OptimizeClockDelay(ClockTreeModel& tree, bool size_for_coupling, std::strin
       }
       const auto& prev = baseline_nodes[id];
       const auto& cur = updated[id];
-      if (cur.active != prev.active || cur.parent != prev.parent || cur.input != prev.input || cur.output != prev.output
-          || cur.children.size() != prev.child_count) {
+      if (cur.active != prev.active || cur.parent != prev.parent || cur.input != prev.input || cur.driverData().output != prev.output
+          || cur.driverData().children.size() != prev.child_count) {
         mark(id);
         mark(prev.parent);
         mark(cur.parent);

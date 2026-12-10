@@ -24,6 +24,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -37,6 +38,7 @@ enum class SdcObjectKind
   kPin,
   kNet,
   kClock,
+  kCell,
   kUnknown,
 };
 
@@ -79,6 +81,8 @@ struct SdcClockDecl
   bool combinational = false;
   bool add = false;
   std::optional<double> duty_cycle_percent = std::nullopt;
+  double setup_uncertainty_ns = 0.0;
+  double hold_uncertainty_ns = 0.0;
 
   auto operator==(const SdcClockDecl&) const -> bool = default;
 };
@@ -117,6 +121,106 @@ struct SdcClockTransition
   bool max = true;
 
   auto operator==(const SdcClockTransition&) const -> bool = default;
+};
+
+struct SdcIoDelay
+{
+  SdcObjectRef port;
+  std::string clock_name;
+  std::optional<SdcObjectRef> reference_pin;
+  std::string group_path;
+  double delay_ns = 0.0;
+  SdcTransition transition = SdcTransition::kBoth;
+  SdcTransition clock_transition = SdcTransition::kRise;
+  bool input = true;
+  bool minimum = false;
+  bool level_sensitive = false;
+  bool network_latency_included = false;
+  bool source_latency_included = false;
+
+  auto operator==(const SdcIoDelay&) const -> bool = default;
+};
+
+enum class SdcExceptionType
+{
+  kFalsePath,
+  kMaxDelay,
+  kMinDelay,
+  kMulticycle,
+};
+
+struct SdcExceptionThrough
+{
+  std::vector<SdcObjectRef> objects;
+  SdcTransition transition = SdcTransition::kBoth;
+
+  auto operator==(const SdcExceptionThrough&) const -> bool = default;
+};
+
+struct SdcPathException
+{
+  SdcExceptionType type = SdcExceptionType::kFalsePath;
+  std::vector<SdcObjectRef> from_objects;
+  std::vector<SdcExceptionThrough> through;
+  std::vector<SdcObjectRef> to_objects;
+  SdcTransition from_transition = SdcTransition::kBoth;
+  SdcTransition to_transition = SdcTransition::kBoth;
+  std::optional<int32_t> setup_multiplier;
+  std::optional<int32_t> hold_multiplier;
+  double delay_ns = 0.0;
+  bool setup = true;
+  bool hold = true;
+  bool rise = true;
+  bool fall = true;
+  bool ignore_clock_latency = false;
+  bool probe = false;
+  bool setup_use_end_clock = true;
+  bool hold_use_end_clock = false;
+  std::string comment;
+
+  auto operator==(const SdcPathException&) const -> bool = default;
+};
+
+enum class SdcClockGroupType
+{
+  kAsynchronous,
+  kLogicallyExclusive,
+  kPhysicallyExclusive,
+  kExclusive,
+};
+
+struct SdcClockGroup
+{
+  std::vector<std::set<std::string>> groups;
+  SdcClockGroupType type = SdcClockGroupType::kAsynchronous;
+  bool allow_paths = false;
+  std::string name;
+  std::string comment;
+
+  auto operator==(const SdcClockGroup&) const -> bool = default;
+};
+
+struct SdcClockUncertainty
+{
+  std::set<std::string> from_clocks;
+  std::set<std::string> to_clocks;
+  SdcTransition from_transition = SdcTransition::kBoth;
+  SdcTransition to_transition = SdcTransition::kBoth;
+  double value_ns = 0.0;
+  bool setup = true;
+  bool hold = true;
+
+  auto operator==(const SdcClockUncertainty&) const -> bool = default;
+};
+
+struct SdcPinUncertainty
+{
+  SdcObjectRef pin;
+  std::string clock_name;
+  std::optional<double> setup_ns;
+  std::optional<double> hold_ns;
+
+  auto operator==(const SdcPinUncertainty&) const -> bool = default;
 };
 
 // Native STA electrical constraint facts. Object names and scopes are already bound
@@ -179,6 +283,11 @@ struct SdcClockData
   std::vector<SdcCaseAnalysis> case_analyses;
   std::vector<std::string> diagnostics;
   std::vector<SdcClockTransition> clock_transitions;
+  std::vector<SdcIoDelay> io_delays;
+  std::vector<SdcPathException> path_exceptions;
+  std::vector<SdcClockGroup> clock_groups;
+  std::vector<SdcClockUncertainty> clock_uncertainties;
+  std::vector<SdcPinUncertainty> pin_uncertainties;
   std::vector<SdcObjectRef> propagated_clocks;
   std::vector<SdcElectricalLimit> electrical_limits;
   // Issues that make the clock model iCTS consumes unusable. These alone decide `status`.

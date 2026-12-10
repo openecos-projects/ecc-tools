@@ -1,5 +1,3 @@
-#include "PyPlaceDB.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +17,7 @@
 #include "IdbInstance.h"
 #include "IdbRegularWire.h"
 #include "IdbTerm.h"
+#include "PyPlaceDB.h"
 #include "liberty/Lib.hh"
 
 namespace python_interface {
@@ -76,8 +75,7 @@ bool is_sizable_master(idb::IdbCellMaster* master)
   return master != nullptr && master->is_core() && !master->is_core_filler() && !master->is_endcap();
 }
 
-bool buffer_signal_pin_names(idb::IdbCellMaster* master, bool require_single, std::string* input_pin_name,
-                             std::string* output_pin_name)
+bool buffer_signal_pin_names(idb::IdbCellMaster* master, bool require_single, std::string* input_pin_name, std::string* output_pin_name)
 {
   if (master == nullptr || input_pin_name == nullptr || output_pin_name == nullptr) {
     return false;
@@ -87,8 +85,7 @@ bool buffer_signal_pin_names(idb::IdbCellMaster* master, bool require_single, st
   int input_count = 0;
   int output_count = 0;
   for (auto* term : master->get_term_list()) {
-    if (term == nullptr || term->get_type() == idb::IdbConnectType::kPower
-        || term->get_type() == idb::IdbConnectType::kGround) {
+    if (term == nullptr || term->get_type() == idb::IdbConnectType::kPower || term->get_type() == idb::IdbConnectType::kGround) {
       continue;
     }
     if (term->get_direction() == idb::IdbConnectDirection::kInput) {
@@ -329,8 +326,7 @@ py::list PyPlaceDB::getNodeMasterNames() const
   auto* instances = _db->get_idb_design()->get_instance_list();
   for (const auto& name : node_names) {
     auto* instance = instances->find_instance(py::cast<std::string>(name));
-    result.append(instance == nullptr || instance->get_cell_master() == nullptr
-                      ? std::string{} : instance->get_cell_master()->get_name());
+    result.append(instance == nullptr || instance->get_cell_master() == nullptr ? std::string{} : instance->get_cell_master()->get_name());
   }
   return result;
 }
@@ -345,10 +341,8 @@ void PyPlaceDB::syncPlacementFromIdb()
   if (instances == nullptr) {
     return;
   }
-  const std::size_t movable_count =
-      (num_nodes >= num_terminals + num_terminal_NIs)
-          ? static_cast<std::size_t>(num_nodes - num_terminals - num_terminal_NIs)
-          : 0;
+  const std::size_t movable_count
+      = (num_nodes >= num_terminals + num_terminal_NIs) ? static_cast<std::size_t>(num_nodes - num_terminals - num_terminal_NIs) : 0;
   const std::size_t limit = std::min(movable_count, node_names.size());
   for (std::size_t node_id = 0; node_id < limit; ++node_id) {
     const std::string instance_name = py::cast<std::string>(node_names[node_id]);
@@ -375,8 +369,7 @@ void PyPlaceDB::syncPlacementFromIdb()
           continue;
         }
         const int pin_id = flat_node2pin_map[p].cast<int>();
-        if (pin_id < 0 || static_cast<std::size_t>(pin_id) >= pin_names.size()
-            || static_cast<std::size_t>(pin_id) >= pin_offset_x.size()
+        if (pin_id < 0 || static_cast<std::size_t>(pin_id) >= pin_names.size() || static_cast<std::size_t>(pin_id) >= pin_offset_x.size()
             || static_cast<std::size_t>(pin_id) >= pin_offset_y.size()) {
           continue;
         }
@@ -496,8 +489,7 @@ py::dict PyPlaceDB::applySizing(const std::vector<int>& cell_ids, const std::vec
       node_size_y[node_id] = bbox->get_height();
     }
     auto* inst_coord = inst->get_coordinate();
-    if (inst_coord != nullptr
-        && static_cast<std::size_t>(node_id + 1) < flat_node2pin_start_map.size()) {
+    if (inst_coord != nullptr && static_cast<std::size_t>(node_id + 1) < flat_node2pin_start_map.size()) {
       const int pin_begin = flat_node2pin_start_map[node_id].cast<int>();
       const int pin_end = flat_node2pin_start_map[node_id + 1].cast<int>();
       const std::string prefix = inst->get_name() + ":";
@@ -506,8 +498,7 @@ py::dict PyPlaceDB::applySizing(const std::vector<int>& cell_ids, const std::vec
           continue;
         }
         const int pin_id = flat_node2pin_map[p].cast<int>();
-        if (pin_id < 0 || static_cast<std::size_t>(pin_id) >= pin_names.size()
-            || static_cast<std::size_t>(pin_id) >= pin_offset_x.size()
+        if (pin_id < 0 || static_cast<std::size_t>(pin_id) >= pin_names.size() || static_cast<std::size_t>(pin_id) >= pin_offset_x.size()
             || static_cast<std::size_t>(pin_id) >= pin_offset_y.size()) {
           continue;
         }
@@ -547,8 +538,8 @@ py::dict PyPlaceDB::applySizing(const std::vector<int>& cell_ids, const std::vec
     if (!_design->replaceInstanceMaster(candidate.instance_name, candidate.target_master_name, true)) {
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
-      summary["message"] = rollback_ok ? "native sizing failed; journal rollback applied"
-                                        : "native sizing failed and journal rollback failed";
+      summary["message"]
+          = rollback_ok ? "native sizing failed; journal rollback applied" : "native sizing failed and journal rollback failed";
       return summary;
     }
     auto* updated_inst = _design->get_instance_list()->find_instance(candidate.instance_name);
@@ -682,8 +673,7 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
         }
       }
     }
-    if (liberty_cell == nullptr || !liberty_cell->isBuffer() || liberty_cell->isSequentialCell()
-        || liberty_cell->isMacroCell()) {
+    if (liberty_cell == nullptr || !liberty_cell->isBuffer() || liberty_cell->isSequentialCell() || liberty_cell->isMacroCell()) {
       add_buffer_rejection(summary, static_cast<int>(index), "buffer removal requires a noninverting Liberty buffer");
       continue;
     }
@@ -723,8 +713,7 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
         continue;
       }
       const auto direction = pin->get_term()->get_direction();
-      if (direction == idb::IdbConnectDirection::kOutput
-          || direction == idb::IdbConnectDirection::kOutputTriState) {
+      if (direction == idb::IdbConnectDirection::kOutput || direction == idb::IdbConnectDirection::kOutputTriState) {
         ++output_pin_count;
       }
     }
@@ -737,17 +726,9 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
       add_buffer_rejection(summary, static_cast<int>(index), "buffer instance has no coordinate");
       continue;
     }
-    candidates.push_back({instance_name,
-                          master->get_name(),
-                          input_pin_name,
-                          output_pin_name,
-                          input_net->get_net_name(),
-                          output_net->get_net_name(),
-                          instance->get_type(),
-                          instance->get_status(),
-                          instance->get_orient(),
-                          coordinate->get_x(),
-                          coordinate->get_y()});
+    candidates.push_back({instance_name, master->get_name(), input_pin_name, output_pin_name, input_net->get_net_name(),
+                          output_net->get_net_name(), instance->get_type(), instance->get_status(), instance->get_orient(),
+                          coordinate->get_x(), coordinate->get_y()});
   }
 
   if (summary["rejected_count"].cast<std::size_t>() != 0) {
@@ -829,17 +810,15 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
       auto* input_net = _design->get_net_list()->find_net(it->input_net_name);
       auto* output_net = _design->get_net_list()->find_net(it->output_net_name);
       if (input_net == nullptr) {
-        input_net = _design->createOrFindNet(it->input_net_name, it->input_connect_type,
-                                             idb::IdbCreatePolicy::kErrorIfExists);
+        input_net = _design->createOrFindNet(it->input_net_name, it->input_connect_type, idb::IdbCreatePolicy::kErrorIfExists);
       }
       if (output_net == nullptr) {
-        output_net = _design->createOrFindNet(it->output_net_name, it->output_connect_type,
-                                              idb::IdbCreatePolicy::kErrorIfExists);
+        output_net = _design->createOrFindNet(it->output_net_name, it->output_connect_type, idb::IdbCreatePolicy::kErrorIfExists);
       }
       idb::IdbInstance* instance = _design->get_instance_list()->find_instance(it->instance_name);
       if (instance == nullptr) {
-        instance = _design->createInstance(it->instance_name, it->master_name, it->type, it->status, it->orient,
-                                           it->x, it->y, idb::IdbCreatePolicy::kErrorIfExists);
+        instance = _design->createInstance(it->instance_name, it->master_name, it->type, it->status, it->orient, it->x, it->y,
+                                           idb::IdbCreatePolicy::kErrorIfExists);
       }
       if (input_net == nullptr || output_net == nullptr || instance == nullptr || input_net == output_net) {
         rollback_ok = false;
@@ -884,7 +863,7 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer removal instance disappeared; journal rollback applied"
-                                        : "buffer removal instance disappeared and journal rollback failed";
+                                       : "buffer removal instance disappeared and journal rollback failed";
       return summary;
     }
     auto* input_pin = instance->get_pin_by_term(candidate.input_pin_name);
@@ -895,7 +874,7 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer removal topology changed; journal rollback applied"
-                                        : "buffer removal topology changed and journal rollback failed";
+                                       : "buffer removal topology changed and journal rollback failed";
       return summary;
     }
     Removed record;
@@ -943,14 +922,14 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer downstream net merge failed; journal rollback applied"
-                                        : "buffer downstream net merge failed and journal rollback failed";
+                                       : "buffer downstream net merge failed and journal rollback failed";
       return summary;
     }
     if (!_design->removeInstanceSafe(candidate.instance_name)) {
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer instance removal failed; journal rollback applied"
-                                        : "buffer instance removal failed and journal rollback failed";
+                                       : "buffer instance removal failed and journal rollback failed";
       return summary;
     }
     removed.back().instance_removed = true;
@@ -970,7 +949,7 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
     const bool rollback_ok = rollback();
     summary["failed_count"] = 1;
     summary["message"] = rollback_ok ? "buffer removal broke IDB connectivity; journal rollback applied"
-                                      : "buffer removal broke IDB connectivity and journal rollback failed";
+                                     : "buffer removal broke IDB connectivity and journal rollback failed";
     return summary;
   }
 
@@ -1232,8 +1211,8 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     const int32_t parent = action.contains("segment_parent_node_id") ? action["segment_parent_node_id"].cast<int32_t>() : -1;
     const int32_t child = action.contains("segment_child_node_id") ? action["segment_child_node_id"].cast<int32_t>() : -1;
     const double ratio = action.contains("segment_split_ratio") ? action["segment_split_ratio"].cast<double>() : 0.0;
-    candidates.push_back({source_net, driver_pin, std::move(loads), master_name, input_pin_name, output_pin_name, x, y,
-                          depth, parent, child, ratio});
+    candidates.push_back(
+        {source_net, driver_pin, std::move(loads), master_name, input_pin_name, output_pin_name, x, y, depth, parent, child, ratio});
   }
 
   if (summary["rejected_count"].cast<std::size_t>() != 0) {
@@ -1345,8 +1324,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     const std::string base_name = source_net->get_net_name() + "__buffer";
     auto& state = next_net_index[source_net];
     auto available = [&](const std::string& name) {
-      return (_design->get_net_list() == nullptr || _design->get_net_list()->find_net(name) == nullptr)
-             && !io_pin_names.contains(name)
+      return (_design->get_net_list() == nullptr || _design->get_net_list()->find_net(name) == nullptr) && !io_pin_names.contains(name)
              && (_design->get_instance_list() == nullptr || _design->get_instance_list()->find_instance(name) == nullptr);
     };
     if (!state.first) {
@@ -1367,8 +1345,10 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
   auto attach_pin_fast = [](idb::IdbPin* pin, idb::IdbNet* net) {
     if (pin->is_io_pin()) {
       net->get_io_pins()->get_pin_list().push_back(pin);
+      net->get_io_pins()->invalidate_pin_ref_index();
     } else {
       net->get_instance_pin_list()->get_pin_list().push_back(pin);
+      net->get_instance_pin_list()->invalidate_pin_ref_index();
     }
     pin->set_net(net);
     pin->set_net_name(net->get_net_name());
@@ -1408,34 +1388,34 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
   };
 
   for (const auto& candidate : candidates) {
-    if (candidate.tree_depth < 0 && std::any_of(candidate.loads.begin(), candidate.loads.end(), [&](auto* load) {
-          return committed_loads.find(load) != committed_loads.end();
-        })) {
+    if (candidate.tree_depth < 0
+        && std::any_of(
+            candidate.loads.begin(), candidate.loads.end(),
+            [&](auto* load) { return committed_loads.find(load) != committed_loads.end(); })) {
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer load partition overlaps a prior action; journal rollback applied"
-                                        : "buffer load partition overlaps a prior action and journal rollback failed";
+                                       : "buffer load partition overlaps a prior action and journal rollback failed";
       return summary;
     }
     auto* upstream = candidate.loads.front()->get_net();
-    if (upstream == nullptr || std::any_of(candidate.loads.begin(), candidate.loads.end(), [&](auto* load) {
-          return load->get_net() != upstream;
-        })) {
+    if (upstream == nullptr
+        || std::any_of(candidate.loads.begin(), candidate.loads.end(), [&](auto* load) { return load->get_net() != upstream; })) {
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer partition spans current branches; journal rollback applied"
-                                        : "buffer partition spans current branches and journal rollback failed";
+                                       : "buffer partition spans current branches and journal rollback failed";
       return summary;
     }
     const std::string instance_name = make_unique_buffer_inst_name();
-    auto* buffer = _design->createInstance(instance_name, candidate.master_name, idb::IdbInstanceType::kTiming,
-                                            idb::IdbPlacementStatus::kPlaced, idb::IdbOrient::kN_R0, candidate.x, candidate.y,
-                                            idb::IdbCreatePolicy::kErrorIfExists);
+    auto* buffer
+        = _design->createInstance(instance_name, candidate.master_name, idb::IdbInstanceType::kTiming, idb::IdbPlacementStatus::kPlaced,
+                                  idb::IdbOrient::kN_R0, candidate.x, candidate.y, idb::IdbCreatePolicy::kErrorIfExists);
     if (buffer == nullptr) {
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer instance creation failed; journal rollback applied"
-                                        : "buffer instance creation failed and journal rollback failed";
+                                       : "buffer instance creation failed and journal rollback failed";
       return summary;
     }
     auto* input_pin = buffer->get_pin_by_term(candidate.input_pin_name);
@@ -1450,7 +1430,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
       const bool rollback_ok = rollback();
       summary["failed_count"] = 1;
       summary["message"] = rollback_ok ? "buffer topology setup failed; journal rollback applied"
-                                        : "buffer topology setup failed and journal rollback failed";
+                                       : "buffer topology setup failed and journal rollback failed";
       return summary;
     }
     mark_dirty_net(upstream);
@@ -1463,7 +1443,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
         const bool rollback_ok = rollback();
         summary["failed_count"] = 1;
         summary["message"] = rollback_ok ? "buffer load reconnect failed; journal rollback applied"
-                                          : "buffer load reconnect failed and journal rollback failed";
+                                         : "buffer load reconnect failed and journal rollback failed";
         return summary;
       }
       attach_pin_fast(load, downstream);
@@ -1484,7 +1464,7 @@ py::dict PyPlaceDB::applyBufferActions(const py::list& actions, const std::strin
     const bool rollback_ok = rollback();
     summary["failed_count"] = 1;
     summary["message"] = rollback_ok ? "buffer topology broke IDB connectivity; journal rollback applied"
-                                      : "buffer topology broke IDB connectivity and journal rollback failed";
+                                     : "buffer topology broke IDB connectivity and journal rollback failed";
     return summary;
   }
 

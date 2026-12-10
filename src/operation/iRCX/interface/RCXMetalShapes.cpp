@@ -71,7 +71,7 @@ void RCXInterface::wrapDensityMetal()
       if (net && net->get_wire_list())
         for (auto* wire : net->get_wire_list()->get_wire_list())
           if (wire)
-            for (auto* segment : wire->get_segment_list()) {
+            for (auto* segment : wire->segments()) {
               if (!segment)
                 continue;
               if (segment->is_via())

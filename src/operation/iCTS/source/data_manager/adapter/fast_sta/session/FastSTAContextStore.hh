@@ -37,6 +37,7 @@
 #include "FastSTAClockTiming.hh"
 #include "FastSTATypes.hh"
 #include "constraints/TimingConstraints.hh"
+#include "timing/FastSTALogicAnalysis.hh"
 
 namespace icts {
 struct FastStaDirtyRegion;
@@ -49,35 +50,46 @@ struct FastStaContextStore
   struct LogicTimingState
   {
     FastStaNodeId id;
-    FastStaTimingPoint scalar;
-    std::array<FastStaTimingPoint, 2U> early;
-    std::array<FastStaTimingPoint, 2U> late;
-    FastStaClockSlewStates<FastStaTimingPoint> clock_worst_slew;
-    std::array<std::vector<FastStaTimingPoint>, 2U> tagged_early;
-    std::array<std::vector<FastStaTimingPoint>, 2U> tagged_late;
+    FastStaClockMatrix<std::array<FastStaTimingPoint, 1U>> scalar;
+    FastStaClockMatrix<FastStaTimingEdges> early;
+    FastStaClockMatrix<FastStaTimingEdges> late;
+    struct LogicEdges
+    {
+      FastStaTimingEdges early;
+      FastStaTimingEdges late;
+    };
+    std::unique_ptr<LogicEdges> logic_edges;
+    FastStaClockSlewStates<FastStaClockWorstWaveform> clock_worst_slew;
+    FastStaLogicTags tagged_early;
+    FastStaLogicTags tagged_late;
 
-    LogicTimingState(FastStaNodeId node_id, const FastStaNode& node);
+    LogicTimingState(FastStaNodeId node_id, FastStaContext& context, bool preserve_logic);
 
     void swap(FastStaContext& context);
   };
 
   struct NodePrepState
   {
+    struct PinFacts
+    {
+      std::string clock_name;
+      std::string clock_from_port;
+      std::string clock_to_port;
+      std::optional<FastStaPinCaps> caps;
+    };
+    std::unique_ptr<PinFacts> pin_facts;
     FastStaNodeId id;
+    double input_cap;
     FastStaNodeKind kind;
     FastStaNodeDomain domain;
-    std::string clock_name;
-    std::string clock_from_port;
-    std::string clock_to_port;
     std::optional<bool> case_value;
-    std::array<std::array<double, 2U>, 2U> caps;
-    double input_cap;
     bool clock_inactive;
     bool clock_edge_triggered;
     FastStaTransition clock_trigger_transition;
     bool cap_available;
 
     NodePrepState(FastStaNodeId node_id, const FastStaNode& node);
+    auto matches(const FastStaNode& node) const -> bool;
 
     void swap(FastStaContext& context);
   };
@@ -87,9 +99,9 @@ struct FastStaContextStore
     std::vector<FastStaNode> node_suffix;
     std::vector<FastStaNet> net_suffix;
     std::vector<NodePrepState> preparation;
-    std::vector<FastStaNodeKind> initial_kinds;
-    std::vector<FastStaNodeDomain> initial_node_domains;
-    std::vector<FastStaNetDomain> initial_net_domains;
+    std::unordered_map<FastStaNodeId, FastStaContext::InitialNodeState> initial_clock_nodes;
+    std::unordered_map<FastStaNetId, FastStaNetDomain> initial_clock_nets;
+    bool clock_domain_initialized;
     std::unordered_map<std::string, FastStaNodeId> initial_inputs;
     std::unordered_map<std::string, FastStaNodeId> initial_outputs;
     std::unordered_map<std::string, FastStaNodeId> inputs;
@@ -109,6 +121,7 @@ struct FastStaContextStore
     std::shared_ptr<const FastStaLogicPreparation> logic_preparation;
     FastStaNodeId source;
     std::string clock_name;
+    std::string clock_net_name;
     double period;
     bool owner_scope;
     bool has_resident_owned_clock_nodes;
@@ -117,7 +130,8 @@ struct FastStaContextStore
     std::vector<FastStaClockScope> clock_scopes;
     std::optional<std::size_t> active_clock_scope_index;
 
-    ClockTopologyState(const FastStaContext& context, const std::unordered_set<FastStaNodeId>& complete_nodes);
+    explicit ClockTopologyState(const FastStaContext& context);
+    void pruneUnchangedPreparation(const FastStaContext& context);
 
     void swap(FastStaContext& context);
   };
@@ -131,6 +145,7 @@ struct FastStaContextStore
     std::vector<std::pair<FastStaNodeId, std::array<double, 3U>>> additional_node_power;
     std::vector<std::pair<FastStaNetId, double>> additional_net_power;
     std::vector<FastStaTimingRelationFact> relations;
+    std::vector<FastStaStoredCheck> stored_checks;
     FastStaTimingSeedSet seeds;
     FastStaSkewSummary skew;
     FastStaTimingSummary summary;
@@ -143,7 +158,7 @@ struct FastStaContextStore
     bool logic_tags_valid = false;
     bool clock_timing_valid = false;
 
-    TimingEditState(FastStaContext& context, const FastStaDirtyRegion* region = nullptr, const std::vector<FastStaNodeId>* affected_logic = nullptr);
+    TimingEditState(FastStaContext& context, const FastStaDirtyRegion* region = nullptr, bool preserve_power = false);
 
     // Swapping is an exact inverse, including published tags/relations and
     // electrical reductions. No propagation or library access occurs here.
@@ -156,6 +171,8 @@ struct FastStaContextStore
     FastStaContextId pending_id;
     bool pending_active = true;
     std::vector<TimingEditState> edits;
+    std::unique_ptr<fast_sta::PendingLogicPublication> deferred_logic;
+    std::optional<FastStaContextId> shared_logic_source;
 
     void activate(FastStaContext& context, bool pending);
   };
@@ -163,6 +180,13 @@ struct FastStaContextStore
   std::shared_ptr<FastStaDriverResponseMemo> driver_response_memo;
   std::vector<std::unique_ptr<FastStaContext>> contexts;
   std::vector<bool> context_valid;
+  struct ClockScopeHandle
+  {
+    FastStaContextId owner;
+    std::size_t scope;
+  };
+  std::unordered_map<FastStaContextId, ClockScopeHandle> clock_scope_handles;
+  std::unordered_map<FastStaContextId, std::size_t> primary_scope_indices;
   std::unordered_map<FastStaContextId, ContextTransaction> transactions;
   std::unordered_map<FastStaContextId, FastStaContextId> pending_by_committed;
 };

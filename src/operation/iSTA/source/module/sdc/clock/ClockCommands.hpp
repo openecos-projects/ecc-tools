@@ -22,6 +22,9 @@ class TclSetClockTransition : public SdcTclCmd
   TclSetClockTransition(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclSetClockLatency : public SdcTclCmd
@@ -30,9 +33,10 @@ class TclSetClockLatency : public SdcTclCmd
   TclSetClockLatency(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyObjects("objects", {SdcObjectType::kPort, SdcObjectType::kClock}); }
 };
-
-
 
 class TclSetClockGroups : public SdcTclCmd
 {
@@ -40,6 +44,9 @@ class TclSetClockGroups : public SdcTclCmd
   TclSetClockGroups(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclCreateGeneratedClock : public SdcTclCmd
@@ -56,9 +63,10 @@ class TclSetClockUncertainty : public SdcTclCmd
   TclSetClockUncertainty(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyObjects("clocks", {SdcObjectType::kPort, SdcObjectType::kClock}); }
 };
-
-
 
 class TclCreateClock : public SdcTclCmd
 {
@@ -66,6 +74,9 @@ class TclCreateClock : public SdcTclCmd
   TclCreateClock(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyPortObjects("objects"); }
 };
 
 class TclSetPropagatedClock : public SdcTclCmd
@@ -74,8 +85,9 @@ class TclSetPropagatedClock : public SdcTclCmd
   TclSetPropagatedClock(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyObjects("clocks", {SdcObjectType::kPort, SdcObjectType::kClock}); }
 };
-
-
 
 }  // namespace ista::sdc

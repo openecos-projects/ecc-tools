@@ -97,7 +97,11 @@ auto Wrapper::reset() -> void
   _clock_wire_occupancy.reset();
   _liberty_loaded = false;
   _lib_cell_by_master.clear();
+  _clock_replacement_liberty.clear();
+  _loaded_replacement_signatures.clear();
+  _requested_clock_replacement_masters.clear();
   _liberty_generation.reset();
+  _clock_liberty_generation.reset();
   {
     std::scoped_lock lock(_lef_capacitance_warning_log.mutex);
     _lef_capacitance_warning_log.reported.clear();
@@ -157,8 +161,13 @@ auto Wrapper::traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTrac
   if (idb_design == nullptr && _idb != nullptr && _idb->get_def_service() != nullptr) {
     idb_design = _idb->get_def_service()->get_design();
   }
-  const SdcLibertyCellLookup liberty_cell_lookup = [this](const std::string& cell_master) -> idb::LibCell* { return findLibertyCell(cell_master); };
-  return ClockTraceResolver::resolve(*input.clock_data, idb_design, liberty_cell_lookup, input.max_fanout);
+  loadLibertyIfNeeded();
+  const auto& library = _lib_cell_by_master;
+  const SdcLibertyCellLookup liberty_cell_lookup = [&](const std::string& cell_master) -> idb::LibCell* {
+    const auto cell = library.find(cell_master);
+    return cell == library.end() ? nullptr : cell->second;
+  };
+  return ClockTraceResolver::resolve(*input.clock_data, idb_design, liberty_cell_lookup, input.max_fanout, queryParallelWorkerCount());
 }
 
 auto Wrapper::collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>

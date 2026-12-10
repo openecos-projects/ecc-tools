@@ -79,16 +79,19 @@ void EMIRInterface::initEMIR(std::map<std::string, std::any> config_map)
   // Initialization clears its output directory. Reject inputs inside it before
   // mutating either the analysis database or the filesystem, including aliases.
   namespace fs = std::filesystem;
-  auto output = fs::weakly_canonical(fs::absolute(
-      EMIRUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./emir_temp_directory"))).lexically_normal();
-  if (output.filename().empty()) output = output.parent_path();
+  auto output = fs::weakly_canonical(fs::absolute(EMIRUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./emir_temp_directory")))
+                    .lexically_normal();
+  if (output.filename().empty())
+    output = output.parent_path();
   std::vector<std::string> inputs = pad_files;
   for (const char* key : {"-ploc_file_path", "-instance_power_file_path", "-technology_file_path", "-em_limit_file_path"}) {
     auto path = EMIRUTIL.getConfigValue<std::string>(config_map, key, "");
-    if (!path.empty()) inputs.push_back(path);
+    if (!path.empty())
+      inputs.push_back(path);
   }
   for (const auto& path : inputs) {
-    if (path.empty()) throw std::invalid_argument("empty supply input path");
+    if (path.empty())
+      throw std::invalid_argument("empty supply input path");
     auto input = fs::weakly_canonical(fs::absolute(path));
     // A symlink can point outside the output tree while its directory entry
     // (or a symlinked parent directory) is still removed by cleanup. Check each
@@ -99,10 +102,12 @@ void EMIRInterface::initEMIR(std::map<std::string, std::any> config_map)
       if (mismatch.first == output.end())
         throw std::invalid_argument("input is inside the analysis output directory: " + path);
       auto parent = entry.parent_path();
-      if (parent == entry) break;
+      if (parent == entry)
+        break;
       entry = parent;
     }
-    if (!fs::is_regular_file(input)) throw std::invalid_argument("cannot read input file: " + path);
+    if (!fs::is_regular_file(input))
+      throw std::invalid_argument("cannot read input file: " + path);
   }
   if (!dmInst->get_idb_design() || !dmInst->get_idb_layout())
     throw std::invalid_argument("load DEF/LEF before initializing EMIR");
@@ -142,8 +147,7 @@ void EMIRInterface::runEMIR()
   EMIRIA.analyze();
   for (const auto* name : {"supply_coverage.tsv", "supply_coverage.rpt"}) {
     std::filesystem::copy_file(std::filesystem::path(EMIRDM.getConfig().ia_temp_directory_path) / name,
-                              std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path) / name,
-                              std::filesystem::copy_options::overwrite_existing);
+                               std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path) / name, std::filesystem::copy_options::overwrite_existing);
   }
 
   EMAnalyzer::initInst();
@@ -300,7 +304,7 @@ PowerNetType EMIRInterface::wrapPowerNetType(idb::IdbConnectType connect_type)
 void EMIRInterface::wrapPowerWireSegmentList(PowerNet& power_net, idb::IdbSpecialNet* idb_power_net)
 {
   for (idb::IdbSpecialWire* idb_wire : idb_power_net->get_wire_list()->get_wire_list()) {
-    for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
+    for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->segments()) {
       if (idb_segment->get_point_num() >= 2) {
         wrapPowerWireSegment(power_net, idb_segment);
       }

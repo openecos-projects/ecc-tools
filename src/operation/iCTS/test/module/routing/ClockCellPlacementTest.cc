@@ -305,6 +305,12 @@ TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotRemoveAnOriginalOb
   EXPECT_FALSE(plan.success);
   EXPECT_TRUE(plan.updates.empty());
   EXPECT_EQ(plan.failure_reason, "clock_cell_input_object_collision:new");
+  const auto collision = icts::ValidateClockCellPlacements(_design, _wrapper, {"new", "missing"});
+  EXPECT_FALSE(collision.valid);
+  EXPECT_EQ(collision.failure_reason, "clock_cell_input_object_collision:new");
+  const auto missing = icts::ValidateClockCellPlacements(_design, _wrapper, {"missing", "new"});
+  EXPECT_FALSE(missing.valid);
+  EXPECT_EQ(missing.failure_reason, "clock_cell_target_pose_unavailable:missing");
   EXPECT_EQ(original->get_coordinate()->get_x(), 0);
 }
 
@@ -317,6 +323,9 @@ TEST_F(ClockCellPlacementFixtureInterface, GeneratedNameCannotClaimAnUnplacedOri
   EXPECT_FALSE(plan.success);
   EXPECT_TRUE(plan.updates.empty());
   EXPECT_EQ(plan.failure_reason, "clock_cell_input_object_collision:new");
+  const auto validation = icts::ValidateClockCellPlacements(_design, _wrapper, {"new"});
+  EXPECT_FALSE(validation.valid);
+  EXPECT_EQ(validation.failure_reason, "clock_cell_input_object_collision:new");
   EXPECT_EQ(original->get_status(), idb::IdbPlacementStatus::kUnplaced);
 }
 

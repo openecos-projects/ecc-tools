@@ -21,16 +21,21 @@
 
 #include "CostDrivenKMeans.hh"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <boost/geometry.hpp>
 #include <boost/geometry/index/rtree.hpp>
 #include <cmath>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <numeric>
 #include <tuple>
 #include <utility>
+
+#include "io/Wrapper.hh"
 
 namespace icts::clustering {
 namespace {
@@ -64,6 +69,7 @@ struct GroupStats
   double min_arrival = std::numeric_limits<double>::infinity();
   double max_arrival = -std::numeric_limits<double>::infinity();
   std::size_t count = 0U;
+  bool has_built = false;
   double detour_dbu = 0.0;
 
   [[nodiscard]] auto hpwl() const -> double { return ManhattanDbu(bounds.get_lower_left(), bounds.get_upper_right()); }
@@ -84,6 +90,7 @@ struct GroupStats
     cap_pf += load.pin_cap_pf;
     min_arrival = std::min(min_arrival, load.arrival_min_ns);
     max_arrival = std::max(max_arrival, load.arrival_max_ns);
+    has_built |= load.kind == LoadKind::kBuiltBuffer;
     ++count;
   }
 };
@@ -101,12 +108,17 @@ struct AssignmentCost
   double cap_per_dbu;
   double delay_per_dbu;
   double safe_cap_pf;
+  double full_track_cap_per_dbu;
+  double hard_cap_pf;
   unsigned max_fanout;
 
-  [[nodiscard]] auto feasible(const GroupStats& group) const -> bool
+  [[nodiscard]] auto feasible(const GroupStats& group, double hpwl) const -> bool
   {
-    return group.count <= max_fanout && group.cap_pf + group.hpwl() * cap_per_dbu <= safe_cap_pf;
+    return group.count <= max_fanout && group.cap_pf + hpwl * cap_per_dbu <= safe_cap_pf
+           && (!group.has_built || group.cap_pf + hpwl * full_track_cap_per_dbu <= hard_cap_pf);
   }
+
+  [[nodiscard]] auto feasible(const GroupStats& group) const -> bool { return feasible(group, group.hpwl()); }
 
   [[nodiscard]] auto distance(const Point<int>& center, const ClockLoad& load) const -> double { return routing->distance(center, load.access_geom.point); }
 };
@@ -134,10 +146,23 @@ auto mean(std::span<const ClockLoad> loads, const LoadGroup& members) -> Point<i
   return {static_cast<int>(std::round(x / count)), static_cast<int>(std::round(y / count))};
 }
 
-// Start with disjoint, balanced spatial regions. Split a seed further only if
-// even its bounding-box cap estimate cannot fit.
-auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std::size_t count, const AssignmentCost& cost, bool all_terminal)
-    -> std::vector<Cluster>
+auto shrunkHpwl(std::span<const ClockLoad> loads, std::span<const std::size_t> region, const Rect<int>& bounds, std::span<const double> pull_budgets_dbu)
+    -> double
+{
+  const Point<int> target{std::midpoint(bounds.get_min_x(), bounds.get_max_x()), std::midpoint(bounds.get_min_y(), bounds.get_max_y())};
+  auto low = bounds.get_upper_right();
+  auto high = bounds.get_lower_left();
+  for (const auto id : region) {
+    const auto point = PullToward(loads[id].access_geom.point, target, pull_budgets_dbu[id]);
+    low = {std::min(low.get_x(), point.get_x()), std::min(low.get_y(), point.get_y())};
+    high = {std::max(high.get_x(), point.get_x()), std::max(high.get_y(), point.get_y())};
+  }
+  return ManhattanDbu(low, high);
+}
+
+// Keep a single region when its children can physically shrink its bounding box.
+auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std::size_t count, const AssignmentCost& cost, bool all_terminal,
+          std::span<const double> pull_budgets_dbu) -> std::vector<Cluster>
 {
   std::vector<Cluster> clusters;
   clusters.reserve(count);
@@ -146,7 +171,9 @@ auto seed(std::span<const ClockLoad> loads, std::span<std::size_t> members, std:
     auto [region, groups] = pending.back();
     pending.pop_back();
     auto stats = summarize(loads, region, loads.size());
-    if (groups == 1U && (region.size() == 1U || cost.feasible(stats))) {
+    if (groups == 1U
+        && (region.size() == 1U || cost.feasible(stats)
+            || (!pull_budgets_dbu.empty() && cost.feasible(stats, shrunkHpwl(loads, region, stats.bounds, pull_budgets_dbu))))) {
       stats.priceDetour(*cost.routing);
       LoadGroup members_to_assign(region.begin(), region.end());
       const auto center = mean(loads, members_to_assign);
@@ -236,33 +263,41 @@ struct NearbyCenters
 {
   std::array<std::size_t, kNearestCenters> ids{};
   std::size_t count = 0U;
-  double regret = 0.0;
 };
 
-auto findNearbyCenters(std::span<const ClockLoad> loads, std::span<const Point<int>> centers, std::span<const std::size_t> owners, const AssignmentCost& cost,
-                       AssignmentWork& work) -> std::vector<NearbyCenters>
+auto findNearbyCenters(std::span<const ClockLoad> loads, std::span<const Point<int>> centers, AssignmentWork& work, int workers) -> std::vector<NearbyCenters>
 {
   const auto tree = makeIndex(centers);
   std::vector<NearbyCenters> nearby(loads.size());
-  std::vector<Center> nearest;
-  nearest.reserve(kNearestCenters);
-  for (std::size_t member = 0U; member < loads.size(); ++member) {
-    const auto point = loads[member].access_geom.point;
-    nearest.clear();
-    tree.query(bgi::nearest(pointForIndex(point), kNearestCenters), std::back_inserter(nearest));
-    ++work.nearest_queries;
-    work.candidates_scored += nearest.size();
-    auto& candidates = nearby[member];
-    double closest = std::numeric_limits<double>::infinity();
-    for (const auto& candidate : nearest) {
-      const auto peer = candidate.second;
-      if (peer != owners[member]) {
-        candidates.ids[candidates.count++] = peer;
-        closest = std::min(closest, cost.distance(centers[peer], loads[member]));
+  std::size_t scored = 0U;
+  std::exception_ptr exception;
+#pragma omp parallel num_threads(workers) if (!omp_in_parallel() && workers > 1 && loads.size() > static_cast<std::size_t>(workers)) reduction(+ : scored)
+  {
+    std::vector<Center> nearest;
+#pragma omp for schedule(static)
+    for (std::ptrdiff_t member = 0; member < std::ssize(loads); ++member) {
+      try {
+        const auto point = loads[member].access_geom.point;
+        nearest.clear();
+        tree.query(bgi::nearest(pointForIndex(point), kNearestCenters), std::back_inserter(nearest));
+        scored += nearest.size();
+        auto& candidates = nearby[member];
+        for (const auto& candidate : nearest) {
+          candidates.ids[candidates.count++] = candidate.second;
+        }
+      } catch (...) {
+#pragma omp critical(icts_assignment_query_failure)
+        if (!exception) {
+          exception = std::current_exception();
+        }
       }
     }
-    candidates.regret = cost.distance(centers[owners[member]], loads[member]) - closest;
   }
+  if (exception) {
+    std::rethrow_exception(exception);
+  }
+  work.nearest_queries += loads.size();
+  work.candidates_scored += scored;
   return nearby;
 }
 
@@ -297,8 +332,17 @@ struct Reassignment
   }
 };
 
+struct AssignmentHistory
+{
+  std::vector<Point<int>> centers;
+  std::vector<NearbyCenters> nearby;
+  std::vector<std::size_t> versions;
+  std::vector<std::size_t> failed_at;
+  std::size_t revision = 0U;
+};
+
 auto refine(std::span<const ClockLoad> loads, const AssignmentCost& cost, std::vector<Cluster>& clusters, LoadGroup& order, std::vector<std::size_t>& owners,
-            AssignmentWork& work) -> bool
+            AssignmentWork& work, int workers, AssignmentHistory& history) -> bool
 {
   std::vector<Point<int>> centers;
   centers.reserve(clusters.size());
@@ -315,19 +359,47 @@ auto refine(std::span<const ClockLoad> loads, const AssignmentCost& cost, std::v
     }
     centers.push_back(cluster.center);
   }
-  const auto nearby = findNearbyCenters(loads, centers, owners, cost, work);
-  std::ranges::sort(order, [&](auto lhs, auto rhs) -> bool { return std::pair{-nearby[lhs].regret, lhs} < std::pair{-nearby[rhs].regret, rhs}; });
-  bool changed = false;
-  for (const auto member : order) {
-    const auto owner = owners[member];
-    auto& sender = clusters[owner];
+  if (centers != history.centers) {
+    history.nearby = findNearbyCenters(loads, centers, work, workers);
+    history.centers = centers;
+    std::ranges::fill(history.failed_at, 0U);
+  }
+  const auto& nearby = history.nearby;
+  auto& versions = history.versions;
+  const auto peers = [&](std::size_t member) { return std::span(nearby[member].ids).first(nearby[member].count); };
+  // The original candidate roster excludes the owner at the start of the round,
+  // even if an earlier swap changes the owner before this load is visited.
+  const auto round_owners = owners;
+  std::vector<double> regret(loads.size());
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && loads.size() > static_cast<std::size_t>(workers))
+  for (std::ptrdiff_t member = 0; member < std::ssize(loads); ++member) {
+    auto closest = std::numeric_limits<double>::infinity();
+    for (const auto peer : peers(member)) {
+      if (peer != owners[member]) {
+        closest = std::min(closest, cost.distance(centers[peer], loads[member]));
+      }
+    }
+    regret[member] = cost.distance(centers[owners[member]], loads[member]) - closest;
+  }
+  std::ranges::sort(order, [&](auto lhs, auto rhs) -> bool { return std::pair{-regret[lhs], lhs} < std::pair{-regret[rhs], rhs}; });
+  const auto choose = [&](std::size_t member, std::size_t owner) -> Reassignment {
+    auto last_change = versions[owner];
+    for (const auto peer : peers(member)) {
+      last_change = std::max(last_change, versions[peer]);
+    }
+    // Versions use one monotonically increasing clock. Any subsequent edit
+    // to the owner or a candidate invalidates this exact negative result.
+    if (owner == round_owners[member] && history.failed_at[member] > last_change) {
+      return {};
+    }
+    const auto& sender = clusters[owner];
     const auto& load = loads[member];
     const auto from = summarize(loads, sender.members, member);
     const double owner_distance = cost.distance(centers[owner], load);
     const double owner_manhattan = ManhattanDbu(centers[owner], load.access_geom.point);
     Reassignment best;
-    for (const auto peer : std::span(nearby[member].ids).first(nearby[member].count)) {
-      if (peer == owner) {
+    for (const auto peer : peers(member)) {
+      if (peer == owner || peer == round_owners[member]) {
         continue;
       }
       const auto& receiver = clusters[peer];
@@ -360,8 +432,16 @@ auto refine(std::span<const ClockLoad> loads, const AssignmentCost& cost, std::v
       const double raw_delta = raw_distance_delta + ManhattanDbu(centers[owner], point) - ManhattanDbu(centers[peer], point);
       best.consider(peer, other, swapped_from, swapped_to, sender, receiver, distance_delta - gain, raw_delta, cost);
     }
+    return best;
+  };
+
+  bool changed = false;
+  const auto commit = [&](std::size_t member, const Reassignment& best) {
+    const auto owner = owners[member];
+    auto& sender = clusters[owner];
     if (best.gain <= 0.0) {
-      continue;
+      history.failed_at[member] = owner == round_owners[member] ? history.revision + 1U : 0U;
+      return;
     }
     auto& receiver = clusters[best.peer];
     owners[member] = best.peer;
@@ -376,7 +456,63 @@ auto refine(std::span<const ClockLoad> loads, const AssignmentCost& cost, std::v
     }
     sender.stats = best.sender;
     receiver.stats = best.receiver;
+    versions[owner] = versions[best.peer] = ++history.revision;
     changed = true;
+  };
+
+  if (omp_in_parallel() || workers == 1 || order.size() < 1024U) {
+    for (const auto member : order) {
+      commit(member, choose(member, owners[member]));
+    }
+    return changed;
+  }
+
+  struct Candidate
+  {
+    Reassignment edit;
+    std::size_t owner;
+    std::size_t owner_version;
+    std::array<std::size_t, kNearestCenters> peer_versions{};
+    std::exception_ptr error;
+  };
+  // The regret order is the authority for greedy edits. Read the same
+  // cluster snapshot in parallel and reprice only conflicting reads.
+  constexpr std::size_t batch_size = 512U;
+  std::vector<Candidate> candidates(std::min(batch_size, order.size()));
+  for (std::size_t first = 0U; first < order.size(); first += batch_size) {
+    const auto count = static_cast<std::ptrdiff_t>(std::min(batch_size, order.size() - first));
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel())
+    for (std::ptrdiff_t offset = 0; offset < count; ++offset) {
+      const auto member = order[first + offset];
+      auto& candidate = candidates[offset];
+      const auto owner = owners[member];
+      candidate.owner = owner;
+      candidate.owner_version = versions[owner];
+      for (std::size_t peer = 0U; peer < nearby[member].count; ++peer) {
+        candidate.peer_versions[peer] = versions[nearby[member].ids[peer]];
+      }
+      try {
+        candidate.edit = choose(member, owner);
+      } catch (...) {
+        candidate.error = std::current_exception();
+      }
+    }
+    for (std::ptrdiff_t offset = 0; offset < count; ++offset) {
+      const auto member = order[first + offset];
+      const auto& candidate = candidates[offset];
+      bool stale = candidate.owner != owners[member] || candidate.owner_version != versions[candidate.owner];
+      for (std::size_t peer = 0U; !stale && peer < nearby[member].count; ++peer) {
+        stale = candidate.peer_versions[peer] != versions[nearby[member].ids[peer]];
+      }
+      if (stale) {
+        commit(member, choose(member, owners[member]));
+      } else if (candidate.error) {
+        std::rethrow_exception(candidate.error);
+      } else {
+        commit(member, candidate.edit);
+      }
+      candidates[offset].error = {};
+    }
   }
   return changed;
 }
@@ -388,9 +524,23 @@ auto terminal(const ClockLoad& load) -> bool
 
 }  // namespace
 
-auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& routing, const MasterTiming& capacity, unsigned max_fanout,
-                      std::size_t minimum_clusters, AssignmentWork& work) -> std::vector<LoadGroup>
+auto PullToward(const Point<int>& origin, const Point<int>& target, double budget_dbu) -> Point<int>
 {
+  const auto distance = ManhattanDbu(origin, target);
+  if (budget_dbu >= distance) {
+    return target;
+  }
+  const auto dx = static_cast<double>(target.get_x()) - origin.get_x();
+  const auto dy = static_cast<double>(target.get_y()) - origin.get_y();
+  const auto step = std::floor(budget_dbu);
+  const auto x_step = std::round(step * std::abs(dx) / distance);
+  return {static_cast<int>(origin.get_x() + std::copysign(x_step, dx)), static_cast<int>(origin.get_y() + std::copysign(step - x_step, dy))};
+}
+
+auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& routing, const MasterTiming& capacity, unsigned max_fanout,
+                      std::size_t minimum_clusters, AssignmentWork& work, std::span<const double> pull_budgets_dbu) -> std::vector<LoadGroup>
+{
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
   if (loads.empty()) {
     return {};
   }
@@ -399,21 +549,27 @@ auto AssignClockLoads(std::span<const ClockLoad> loads, const RouteEstimator& ro
   const double delay_per_um = cap_per_um * capacity.slope_ns_per_pf + capacity.intercept_ns / std::max(1.0, capacity.safe_wirelength_um);
   // When the RC model has no wire cap, use one DBU of physical improvement as
   // a tie-break for equal arrival windows.
-  const AssignmentCost cost{&routing, cap_per_um / rc.dbu_per_um, std::max(delay_per_um / rc.dbu_per_um, std::numeric_limits<double>::epsilon()),
-                            capacity.safe_cap_pf, max_fanout};
+  const AssignmentCost cost{&routing,
+                            cap_per_um / rc.dbu_per_um,
+                            std::max(delay_per_um / rc.dbu_per_um, std::numeric_limits<double>::epsilon()),
+                            capacity.safe_cap_pf,
+                            routing.minFullTrackCapPerUm() / rc.dbu_per_um,
+                            capacity.hard_cap_pf,
+                            max_fanout};
   LoadGroup order(loads.size());
   std::iota(order.begin(), order.end(), 0U);
   const auto count = std::clamp(std::max(minimum_clusters, (loads.size() + max_fanout - 1U) / max_fanout), std::size_t{1U}, loads.size());
   const bool all_terminal = std::ranges::all_of(loads, terminal);
-  auto clusters = seed(loads, order, count, cost, all_terminal);
+  auto clusters = seed(loads, order, count, cost, all_terminal, pull_budgets_dbu);
   std::vector<std::size_t> owners(loads.size());
   for (std::size_t index = 0U; index < clusters.size(); ++index) {
     for (const auto member : clusters[index].members) {
       owners[member] = index;
     }
   }
+  AssignmentHistory history{.versions = std::vector<std::size_t>(clusters.size()), .failed_at = std::vector<std::size_t>(loads.size())};
   for (unsigned round = 0U; round < kAssignmentRounds && clusters.size() > 1U; ++round) {
-    if (!refine(loads, cost, clusters, order, owners, work)) {
+    if (!refine(loads, cost, clusters, order, owners, work, workers, history)) {
       break;
     }
   }
@@ -438,10 +594,25 @@ auto NearestGroups(std::span<const Point<int>> centers, std::span<const Point<in
 {
   const auto tree = makeIndex(centers);
   std::vector<LoadGroup> neighbors(query_points.size());
-  for (std::size_t index = 0U; index < query_points.size(); ++index) {
-    for (auto candidate = tree.qbegin(bgi::nearest(pointForIndex(query_points[index]), kNearestCenters)); candidate != tree.qend(); ++candidate) {
-      neighbors[index].push_back(candidate->second);
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+  std::exception_ptr error;
+#pragma omp parallel for schedule(static) num_threads(workers) if (!omp_in_parallel() && workers > 1 && query_points.size() >= 1024U)
+  for (std::ptrdiff_t index = 0; index < std::ssize(query_points); ++index) {
+    try {
+      auto& group = neighbors[index];
+      group.reserve(std::min(centers.size(), static_cast<std::size_t>(kNearestCenters)));
+      for (auto candidate = tree.qbegin(bgi::nearest(pointForIndex(query_points[index]), kNearestCenters)); candidate != tree.qend(); ++candidate) {
+        group.push_back(candidate->second);
+      }
+    } catch (...) {
+#pragma omp critical(icts_cluster_nearest_failure)
+      if (!error) {
+        error = std::current_exception();
+      }
     }
+  }
+  if (error) {
+    std::rethrow_exception(error);
   }
   return neighbors;
 }

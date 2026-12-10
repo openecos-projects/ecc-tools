@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -68,6 +69,15 @@ struct NetParasitics
   [[nodiscard]] auto fullTrackLoadPf() const -> double { return physical_load_pf + remaining_coupling.physicalPf(); }
 };
 
+using EdgeValues = std::array<double, 2U>;  // rise, fall
+
+struct SlewEnvelopePoint
+{
+  double load_pf;
+  EdgeValues min_ns;
+  EdgeValues max_ns;
+};
+
 struct MasterTiming
 {
   DriverMaster driver;
@@ -75,13 +85,19 @@ struct MasterTiming
   double slope_ns_per_pf = 0.0;
   double safe_cap_pf = 0.0;
   double hard_cap_pf = 0.0;
+  // Self-consistent NLDM input/output slew at the safe operating load.
+  double safe_slew_ns = 0.0;
+  // Hard receiver transition limit, bounded by the characterized input axis.
   double safe_input_slew_ns = 0.0;
   double safe_wirelength_um = 0.0;
+  // Bounds over every admissible input slew, sampled at all output-load knots.
+  std::vector<SlewEnvelopePoint> slew_envelope;
+
+  [[nodiscard]] auto worstOutputSlew(double load_pf) const -> std::optional<EdgeValues>;
+  [[nodiscard]] auto constrainInputSlew(double load_pf, const EdgeValues& output_limits) const -> std::optional<EdgeValues>;
 
   [[nodiscard]] auto delay(double cap_pf) const -> double { return intercept_ns + slope_ns_per_pf * cap_pf; }
 };
-
-using EdgeValues = std::array<double, 2U>;  // rise, fall
 
 struct DriverTiming
 {
@@ -92,7 +108,7 @@ struct DriverTiming
 
   [[nodiscard]] auto acceptsSlew(const ElectricalEdgeLimits& limits, double fallback) const -> bool
   {
-    return worst_slew_ns[0] <= limits[0].value_or(fallback) && worst_slew_ns[1] <= limits[1].value_or(fallback);
+    return worst_slew_ns[0] <= std::min(fallback, limits[0].value_or(fallback)) && worst_slew_ns[1] <= std::min(fallback, limits[1].value_or(fallback));
   }
 };
 
@@ -103,13 +119,11 @@ struct ChildTiming
   EdgeValues worst_slew_ns{};
 };
 
-// Robust clock trunk wire-RC slew budget: driver output slew is bounded by
-// robust_slew_limit_ns (calibrated with zero wire RC), while wire RC slew
-// degradation at a trunk receiver pin stays within half of robust_slew_limit_ns
-// (keeping trunk stages gate-dominated and quadrature slew growth <= ~12%).
-[[nodiscard]] constexpr auto RobustTrunkWireSlewLimit(double robust_slew_limit_ns) -> double
+// Budget one stage's operating slew for wire degradation. The receiver's
+// electrical limit independently bounds the total slew at its input.
+[[nodiscard]] constexpr auto RobustTrunkWireSlewLimit(double stage_slew_ns) -> double
 {
-  return 0.5 * robust_slew_limit_ns;
+  return stage_slew_ns;
 }
 
 class StageTimingModel

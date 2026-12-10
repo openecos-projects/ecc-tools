@@ -15,11 +15,14 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 /** @file TreeRefine.cc @brief Coalesce sibling delay stages and improve adjacent net geometry. */
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -29,6 +32,7 @@
 #include "ClockTreeModel.hh"
 #include "Logger.hh"
 #include "geometry/Rect.hh"
+#include "io/Wrapper.hh"
 
 namespace icts::optimization {
 
@@ -47,10 +51,10 @@ auto includePoint(const Rect<int>& bounds, const Point<int>& point) -> Rect<int>
 
 auto pullSourceRoot(ClockTreeModel& tree, NodeId source, NodeId root) -> bool
 {
-  const auto port = tree.nodes()[source].output;
-  const auto output = tree.nodes()[root].output;
+  const auto port = tree.nodes()[source].driverData().output;
+  const auto output = tree.nodes()[root].driverData().output;
   Rect<int> siblings{port, port};
-  for (const auto child : tree.nodes()[source].children) {
+  for (const auto child : tree.nodes()[source].driverData().children) {
     if (child != root) {
       siblings = includePoint(siblings, tree.nodes()[child].input);
     }
@@ -90,18 +94,18 @@ auto polishUnbufferedSourceRoots(ClockTreeModel& tree) -> void
 {
   for (const auto source : tree.stageIds()) {
     const auto& port = tree.nodes()[source];
-    if (port.parent != kNoNode || port.cell != nullptr || !port.edit_net || port.children.size() < 2U) {
+    if (port.parent != kNoNode || port.driverData().cell != nullptr || !port.edit_net || port.driverData().children.size() < 2U) {
       continue;
     }
-    const double cap_before = std::max(port.cap_pf, port.timing_cap_pf);
+    const double cap_before = std::max(port.driverData().cap_pf, port.driverData().timing_cap_pf);
     std::size_t offered = 0U;
     std::size_t moved = 0U;
     for (std::size_t round = 0U; round < 2U; ++round) {
       std::vector<std::pair<double, NodeId>> roots;
-      for (const auto id : port.children) {
+      for (const auto id : port.driverData().children) {
         const auto& root = tree.nodes()[id];
-        if (root.active && root.move && root.generated && !root.children.empty()) {
-          roots.emplace_back(-icts::ManhattanDbu(port.output, root.input), id);
+        if (root.active && root.move && root.generated && !root.driverData().children.empty()) {
+          roots.emplace_back(-icts::ManhattanDbu(port.driverData().output, root.input), id);
         }
       }
       std::ranges::sort(roots);
@@ -115,8 +119,8 @@ auto polishUnbufferedSourceRoots(ClockTreeModel& tree) -> void
       }
     }
     if (offered > 0U) {
-      CTSLOG.info(Loc::current(), "CP8 source root polish: net=", port.net, ", offered=", offered, ", moved=", moved, ", cap_before_pf=", cap_before,
-                  ", cap_after_pf=", std::max(port.cap_pf, port.timing_cap_pf));
+      CTSLOG.info(Loc::current(), "CP8 source root polish: net=", port.driverData().net.value(), ", offered=", offered, ", moved=", moved,
+                  ", cap_before_pf=", cap_before, ", cap_after_pf=", std::max(port.driverData().cap_pf, port.driverData().timing_cap_pf));
     }
   }
 }
@@ -128,7 +132,7 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
   const auto is_chain_member = [&](NodeId id) -> bool {
     const auto& nodes = tree.nodes();
     const auto& node = nodes[id];
-    return node.active && node.move && node.generated && !node.balancing && node.parent != kNoNode && node.children.size() == 1U && node.edit_net
+    return node.active && node.move && node.generated && !node.balancing && node.parent != kNoNode && node.driverData().children.size() == 1U && node.edit_net
            && nodes[node.parent].edit_net;
   };
   const auto try_add_anchor = [](std::vector<Point<int>>& anchors, const Point<int>& candidate, const Point<int>& current) -> void {
@@ -139,11 +143,11 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
 
   const auto node_quant_dbu = [&](NodeId id) -> double {
     const auto& node = tree.nodes()[id];
-    if (node.placement.has_value()) {
-      const auto& geom = node.placement->geometry;
+    if (node.driverData().placement.has_value()) {
+      const auto& geom = node.driverData().placement->geometry;
       return 2.0 * static_cast<double>(geom.width_dbu + geom.height_dbu);
     }
-    const auto master = std::ranges::find_if(tree.environment().masters, [&](const auto& item) -> bool { return &item.liberty == node.cell; });
+    const auto master = std::ranges::find_if(tree.environment().masters, [&](const auto& item) -> bool { return &item.liberty == node.driverData().cell; });
     if (master != tree.environment().masters.end()) {
       return 2.0 * static_cast<double>(master->geometry.width_dbu + master->geometry.height_dbu);
     }
@@ -151,24 +155,33 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
   };
   const auto* routing = tree.environment().routing;
 
-  for (const auto head : tree.stageIds()) {
+  struct ChainCandidate
+  {
+    std::vector<NodeId> chain;
+    Rect<int> span_box;
+    bool clear_box;
+    std::vector<Point<int>> chord_targets;
+    std::vector<Point<int>> clamped_targets;
+    std::vector<Point<int>> half_clamped_targets;
+  };
+  const auto price = [&](NodeId head) -> std::optional<ChainCandidate> {
     if (!is_chain_member(head) || is_chain_member(tree.nodes()[head].parent)) {
-      continue;
+      return std::nullopt;
     }
     std::vector<NodeId> chain;
-    for (auto id = head; is_chain_member(id); id = tree.nodes()[id].children.front()) {
+    for (auto id = head; is_chain_member(id); id = tree.nodes()[id].driverData().children.front()) {
       chain.push_back(id);
     }
     const auto& nodes = tree.nodes();
     const auto start_node = nodes[chain.front()].parent;
-    const auto end_node = nodes[chain.back()].children.front();
+    const auto end_node = nodes[chain.back()].driverData().children.front();
     if (!touched_nodes.empty()) {
       const auto was_touched = [&](NodeId id) -> bool { return id < touched_nodes.size() && touched_nodes[id] != 0U; };
       if (!was_touched(start_node) && !was_touched(end_node) && std::ranges::none_of(chain, was_touched)) {
-        continue;
+        return std::nullopt;
       }
     }
-    const auto start = nodes[start_node].output;
+    const auto start = nodes[start_node].driverData().output;
     const auto end = nodes[end_node].input;
     const Rect<int> span_box{start, end};
     double via_dbu = icts::ManhattanDbu(start, nodes[chain.front()].input);
@@ -176,13 +189,13 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
     for (std::size_t i = 0U; i < chain.size(); ++i) {
       chain_quant_dbu += node_quant_dbu(chain[i]);
       if (i + 1U < chain.size()) {
-        via_dbu += icts::ManhattanDbu(nodes[chain[i]].output, nodes[chain[i + 1U]].input);
+        via_dbu += icts::ManhattanDbu(nodes[chain[i]].driverData().output, nodes[chain[i + 1U]].input);
       }
     }
-    via_dbu += icts::ManhattanDbu(nodes[chain.back()].output, end);
+    via_dbu += icts::ManhattanDbu(nodes[chain.back()].driverData().output, end);
     const double direct_dbu = routing != nullptr ? routing->distance(start, end) : icts::ManhattanDbu(start, end);
     if (via_dbu - direct_dbu <= chain_quant_dbu) {
-      continue;
+      return std::nullopt;
     }
 
     const bool clear_box = routing == nullptr || !routing->intersectsObstructions(span_box);
@@ -193,7 +206,7 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
     clamped_targets.reserve(chain.size());
     half_clamped_targets.reserve(chain.size());
     for (std::size_t i = 0U; i < chain.size(); ++i) {
-      const auto current = tree.nodes()[chain[i]].output;
+      const auto current = tree.nodes()[chain[i]].driverData().output;
       const auto clamped = span_box.clamp(current);
       clamped_targets.push_back(clamped);
       half_clamped_targets.push_back(midpoint(current, clamped));
@@ -201,6 +214,10 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
       chord_targets.emplace_back(static_cast<int>(std::lround(std::lerp(start.get_x(), end.get_x(), ratio))),
                                  static_cast<int>(std::lround(std::lerp(start.get_y(), end.get_y(), ratio))));
     }
+    return ChainCandidate{std::move(chain), span_box, clear_box, std::move(chord_targets), std::move(clamped_targets), std::move(half_clamped_targets)};
+  };
+  const auto apply = [&](ChainCandidate& candidate) {
+    const auto& [chain, span_box, clear_box, chord_targets, clamped_targets, half_clamped_targets] = candidate;
     if (chain.size() >= 2U) {
       if (!(clear_box && tree.moveChain(chain, chord_targets, objective)) && !tree.moveChain(chain, clamped_targets, objective)
           && objective == Objective::kPolish) {
@@ -211,12 +228,12 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
     for (std::size_t i = 0U; i < chain.size(); ++i) {
       const auto id = chain[i];
       const auto& updated = tree.nodes();
-      if (!updated[id].active || updated[id].children.size() != 1U) {
+      if (!updated[id].active || updated[id].driverData().children.size() != 1U) {
         continue;
       }
-      const auto parent_out = updated[updated[id].parent].output;
-      const auto child_in = updated[updated[id].children.front()].input;
-      const auto current = updated[id].output;
+      const auto parent_out = updated[updated[id].parent].driverData().output;
+      const auto child_in = updated[updated[id].driverData().children.front()].input;
+      const auto current = updated[id].driverData().output;
       const Rect<int> hop_box{parent_out, child_in};
       const double hop_via_dbu = icts::ManhattanDbu(parent_out, updated[id].input) + icts::ManhattanDbu(current, child_in);
       const double hop_direct_dbu = routing != nullptr ? routing->distance(parent_out, child_in) : icts::ManhattanDbu(parent_out, child_in);
@@ -240,6 +257,36 @@ auto StraightenClockChains(ClockTreeModel& tree, Objective objective, std::span<
         }
       }
     }
+  };
+  const auto stages = tree.stageIds();
+  const auto workers = static_cast<int>(Wrapper::queryParallelWorkerCount());
+  if (omp_in_parallel() || workers == 1 || stages.size() < 128U) {
+    for (const auto id : stages) {
+      if (auto candidate = price(id)) {
+        apply(*candidate);
+      }
+    }
+    return;
+  }
+  // Maximal unary chains share no movable nodes. Price their geometry
+  // against fixed boundary pins and retain the original timing-edit order.
+  std::vector<std::optional<ChainCandidate>> candidates(stages.size());
+  std::vector<std::exception_ptr> errors(stages.size());
+#pragma omp parallel for schedule(guided, 16) num_threads(workers)
+  for (std::ptrdiff_t slot = 0; slot < std::ssize(stages); ++slot) {
+    try {
+      candidates[slot] = price(stages[slot]);
+    } catch (...) {
+      errors[slot] = std::current_exception();
+    }
+  }
+  for (std::size_t slot = 0U; slot < candidates.size(); ++slot) {
+    if (errors[slot]) {
+      std::rethrow_exception(errors[slot]);
+    }
+    if (candidates[slot]) {
+      apply(*candidates[slot]);
+    }
   }
 }
 
@@ -247,7 +294,7 @@ auto RefineClockTree(ClockTreeModel& tree) -> void
 {
   const auto stages = tree.stageIds();
   for (const auto id : stages) {
-    const auto children = tree.nodes()[id].children;
+    const auto children = tree.nodes()[id].driverData().children;
     std::vector<NodeId> buffers;
     for (const auto child : children) {
       if (tree.nodes()[child].active && tree.nodes()[child].balancing) {
@@ -259,7 +306,7 @@ auto RefineClockTree(ClockTreeModel& tree) -> void
       for (std::size_t donor = keeper + 1U; donor < buffers.size(); ++donor) {
         const auto keep = buffers[keeper];
         const auto drop = buffers[donor];
-        pairs.emplace_back(icts::ManhattanDbu(tree.nodes()[drop].output, tree.nodes()[keep].output), keep, drop);
+        pairs.emplace_back(icts::ManhattanDbu(tree.nodes()[drop].driverData().output, tree.nodes()[keep].driverData().output), keep, drop);
       }
     }
     std::ranges::sort(pairs);
@@ -272,12 +319,12 @@ auto RefineClockTree(ClockTreeModel& tree) -> void
   polishUnbufferedSourceRoots(tree);
   for (const auto id : stages) {
     const auto branch = tree.nodes()[id];
-    if (!branch.active || !branch.move || branch.parent == kNoNode || tree.leaf(id) || branch.children.empty()) {
+    if (!branch.active || !branch.move || branch.parent == kNoNode || tree.leaf(id) || branch.driverData().children.empty()) {
       continue;
     }
-    std::vector<int> x{tree.nodes()[branch.parent].output.get_x()};
-    std::vector<int> y{tree.nodes()[branch.parent].output.get_y()};
-    for (const auto child : branch.children) {
+    std::vector<int> x{tree.nodes()[branch.parent].driverData().output.get_x()};
+    std::vector<int> y{tree.nodes()[branch.parent].driverData().output.get_y()};
+    for (const auto child : branch.driverData().children) {
       const auto point = tree.nodes()[child].input;
       x.push_back(point.get_x());
       y.push_back(point.get_y());
@@ -286,14 +333,15 @@ auto RefineClockTree(ClockTreeModel& tree) -> void
     std::ranges::sort(y);
     const auto middle = x.size() / 2U;
     const Point<int> median{x[middle], y[middle]};
-    const Point<int> local{std::midpoint(branch.output.get_x(), median.get_x()), std::midpoint(branch.output.get_y(), median.get_y())};
+    const Point<int> local{std::midpoint(branch.driverData().output.get_x(), median.get_x()),
+                           std::midpoint(branch.driverData().output.get_y(), median.get_y())};
     tree.move(id, local, std::nullopt, Objective::kPolish);
     constexpr std::array orientations{CellOrientation::kN, CellOrientation::kFN, CellOrientation::kS, CellOrientation::kFS};
     for (const auto orientation : orientations) {
       const auto& current = tree.nodes()[id];
-      const auto pose = current.placement;
+      const auto pose = current.driverData().placement;
       if (pose && pose->orientation != orientation) {
-        tree.move(id, current.output, orientation, Objective::kPolish);
+        tree.move(id, current.driverData().output, orientation, Objective::kPolish);
       }
     }
   }

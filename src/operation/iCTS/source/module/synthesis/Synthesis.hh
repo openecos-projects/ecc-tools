@@ -32,10 +32,12 @@ namespace icts {
 class ClockLayout;
 class DataManager;
 class Design;
+class ScopedFastStaContext;
 struct DataManagerStatus;
 
 auto CommitSynthesisCandidate(DataManager& data_manager, std::unique_ptr<Design> design, ClockLayout clock_layout, SynthesisTraceSummary summary,
-                              DataManagerStatus& commit_status) -> SynthesisTraceSummary;
+                              DataManagerStatus& commit_status, ScopedFastStaContext* reusable_routes = nullptr, OptimizationSummary* optimization = nullptr,
+                              bool reject_electrical_regression = false) -> SynthesisTraceSummary;
 
 class Synthesis
 {

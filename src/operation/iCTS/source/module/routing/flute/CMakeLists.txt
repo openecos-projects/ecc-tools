@@ -1,4 +1,4 @@
-add_library(icts_source_module_routing_flute FLUTERouter.cc SaltPinBuilder.cc)
+add_library(icts_source_module_routing_flute FLUTERouter.cc)
 
 target_link_libraries(
   icts_source_module_routing_flute
@@ -7,11 +7,14 @@ target_link_libraries(
   PRIVATE
   icts_source_toolkit_geometry
   icts_source_toolkit_logger
-  salt
+  flute
 )
 
 target_include_directories(
   icts_source_module_routing_flute
+  PRIVATE
+  ${HOME_THIRDPARTY}
+  ${ICTS_SOURCE}/toolkit
   PUBLIC
   ${ICTS_MODULE_ROUTING}/flute
 )

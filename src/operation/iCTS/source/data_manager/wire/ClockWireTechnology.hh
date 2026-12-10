@@ -32,6 +32,8 @@ struct ClockWireRect
   int64_t ymin = 0;
   int64_t xmax = 0;
   int64_t ymax = 0;
+
+  auto operator==(const ClockWireRect&) const -> bool = default;
 };
 
 // Sweep along x for horizontal travel and y for vertical travel.
@@ -127,7 +129,7 @@ class ClockWireOccupancyMap
 {
  public:
   static auto build(const ClockWireRect& die, std::span<const ClockWireRect> signal_bounds, const ClockWireTechnology& technology,
-                    std::optional<uint32_t> signal_anchor_order = std::nullopt, std::span<const ClockWirePinMetal> obstructions = {})
+                    std::optional<uint32_t> signal_anchor_order = std::nullopt, std::span<const ClockWirePinMetal> obstructions = {}, int workers = 1)
       -> std::optional<ClockWireOccupancyMap>;
   [[nodiscard]] auto querySegmentOccupancy(const ClockWireRect& segment) const -> ClockWireOccupancy;
 
@@ -147,7 +149,6 @@ struct ClockWireCouplingLayer
   double sidewall_capacitance_pf_per_um = 0.0;
   bool horizontal = false;
   std::optional<bool> above_horizontal;
-  std::optional<bool> below_horizontal;
 
   auto operator==(const ClockWireCouplingLayer&) const -> bool = default;
 };

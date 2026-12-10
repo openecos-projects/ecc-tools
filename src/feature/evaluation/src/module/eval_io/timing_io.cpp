@@ -25,8 +25,8 @@
 #include "timing_io.h"
 
 #include "json/json.hpp"
-#include "utility/logger/Logger.hpp"
 #include "timing_api.hh"
+#include "utility/logger/Logger.hpp"
 
 namespace ieval {
 std::string EvalTiming::_output_path = "./eval_result/timing_result.json";
@@ -54,7 +54,7 @@ void EvalTiming::printTimingResult()
   nlohmann::json result_json;
 
   ECCLOG.info(ecc::Loc::current(), ">> Design Timing Evaluation: ");
-  for (const auto routing_type : {"HPWL", "FLUTE", "SALT", "EGR", "DR"}) {
+  for (const auto routing_type : {"HPWL", "FLUTE", "EGR", "DR"}) {
     if (summary.contains(routing_type) == false) {
       continue;
     }
@@ -67,8 +67,8 @@ void EvalTiming::printTimingResult()
     nlohmann::json clocks_json = nlohmann::json::array();
     for (const auto& clock_timing : timing_summary.clock_timings) {
       ECCLOG.info(ecc::Loc::current(), "Clock: ", clock_timing.clock_name, " Setup WNS: ", clock_timing.setup_wns,
-                   " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ",
-                   clock_timing.hold_tns, " Suggest freq: ", clock_timing.suggest_freq);
+                  " Setup TNS: ", clock_timing.setup_tns, " Hold WNS: ", clock_timing.hold_wns, " Hold TNS: ", clock_timing.hold_tns,
+                  " Suggest freq: ", clock_timing.suggest_freq);
 
       nlohmann::json clock_json;
       clock_json["clock_name"] = clock_timing.clock_name;

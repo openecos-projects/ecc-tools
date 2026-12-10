@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "ClockWireTechnology.hh"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
 #include <boost/polygon/polygon.hpp>
@@ -73,34 +75,150 @@ auto tileIndex(int column, int row, int columns) -> std::size_t
   return static_cast<std::size_t>(row) * static_cast<std::size_t>(columns) + static_cast<std::size_t>(column);
 }
 
-auto addLayerCapacity(std::span<ClockWireOccupancy> capacity, const TileAxis& x_axis, const TileAxis& y_axis, const ClockWireLayer& layer, double tracks_um,
-                      std::span<const ClockWirePinMetal> obstructions) -> void
+// Track interval coverage and report only the portions whose union changes.
+// Uniform or wholly covered subtrees can be updated without visiting leaves.
+class IntervalCoverage
 {
-  bp::polygon_90_set_data<int64_t> obstruction_union;
-  for (const auto& [id, rect] : obstructions) {
-    if (id == layer.id && rect.xmin < rect.xmax && rect.ymin < rect.ymax) {
-      obstruction_union.insert(bp::rectangle_data<int64_t>(rect.xmin, rect.ymin, rect.xmax, rect.ymax));
-    }
+ public:
+  explicit IntervalCoverage(std::size_t intervals) : _intervals(intervals), _nodes(4U * intervals) {}
+
+  auto add(std::size_t first, std::size_t last, int delta, auto&& changed) -> void { update(1U, 0U, _intervals, first, last, delta, changed); }
+
+ private:
+  struct Node
+  {
+    int minimum = 0;
+    int maximum = 0;
+    int pending = 0;
+  };
+
+  static auto shift(Node& node, int delta) -> void
+  {
+    node.minimum += delta;
+    node.maximum += delta;
+    node.pending += delta;
   }
-  // The union decomposes into non-overlapping rectangles. Their clipped tile
-  // areas add directly, including when a tile edge falls between DBUs.
-  std::vector<bp::rectangle_data<int64_t>> rects;
-  obstruction_union.get_rectangles(rects);
-  std::vector<long double> blocked_fraction(capacity.size());
-  for (const auto& rect : rects) {
-    const auto [min_column, max_column] = x_axis.range(bp::xl(rect), bp::xh(rect));
-    const auto [min_row, max_row] = y_axis.range(bp::yl(rect), bp::yh(rect));
-    for (int row = min_row; row <= max_row; ++row) {
-      const auto height = y_axis.tileOverlap(bp::yl(rect), bp::yh(rect), row);
-      for (int col = min_column; col <= max_column; ++col) {
-        blocked_fraction[tileIndex(col, row, x_axis.count)] += height * x_axis.tileOverlap(bp::xl(rect), bp::xh(rect), col);
+
+  auto update(std::size_t slot, std::size_t low, std::size_t high, std::size_t first, std::size_t last, int delta, auto& changed) -> void
+  {
+    auto& node = _nodes[slot];
+    if (first <= low && high <= last) {
+      const int boundary = std::max(0, -delta);
+      if (node.minimum == boundary && node.maximum == boundary) {
+        changed(low, high, delta > 0);
+        shift(node, delta);
+        return;
+      }
+      if (node.minimum > boundary) {
+        shift(node, delta);
+        return;
       }
     }
+    auto& left = _nodes[2U * slot];
+    auto& right = _nodes[2U * slot + 1U];
+    if (node.pending != 0) {
+      shift(left, node.pending);
+      shift(right, node.pending);
+      node.pending = 0;
+    }
+    const auto mid = low + (high - low) / 2U;
+    if (first < mid) {
+      update(2U * slot, low, mid, first, last, delta, changed);
+    }
+    if (last > mid) {
+      update(2U * slot + 1U, mid, high, first, last, delta, changed);
+    }
+    node.minimum = std::min(left.minimum, right.minimum);
+    node.maximum = std::max(left.maximum, right.maximum);
   }
-  for (std::size_t i = 0; i < capacity.size(); ++i) {
-    auto& tracks = layer.horizontal ? capacity[i].horizontal : capacity[i].vertical;
-    tracks += tracks_um * static_cast<double>(std::max(0.0L, 1.0L - blocked_fraction[i]));
+
+  std::size_t _intervals;
+  std::vector<Node> _nodes;
+};
+
+auto blockedTileFractions(const TileAxis& x_axis, const TileAxis& y_axis, std::span<const ClockWireRect* const> boxes) -> std::vector<long double>
+{
+  std::vector<long double> blocked(static_cast<std::size_t>(x_axis.count) * y_axis.count);
+  if (boxes.empty()) {
+    return blocked;
   }
+  struct Vertex
+  {
+    int64_t y;
+    uint32_t x;
+    int delta;
+  };
+  std::vector<int64_t> x_coordinates;
+  x_coordinates.reserve(2U * boxes.size());
+  for (const auto* box : boxes) {
+    x_coordinates.push_back(box->xmin);
+    x_coordinates.push_back(box->xmax);
+  }
+  std::ranges::sort(x_coordinates);
+  const auto duplicates = std::ranges::unique(x_coordinates);
+  x_coordinates.erase(duplicates.begin(), duplicates.end());
+  const auto rank = [&](int64_t x) { return static_cast<uint32_t>(std::ranges::lower_bound(x_coordinates, x) - x_coordinates.begin()); };
+  std::vector<Vertex> events;
+  events.reserve(4U * boxes.size());
+  for (const auto* box : boxes) {
+    const auto low = rank(box->xmin);
+    const auto high = rank(box->xmax);
+    events.insert(events.end(), {{box->ymin, low, 1}, {box->ymin, high, -1}, {box->ymax, low, -1}, {box->ymax, high, 1}});
+  }
+  std::ranges::sort(events, {}, [](const Vertex& e) { return std::pair{e.y, e.x}; });
+  IntervalCoverage coverage(x_coordinates.size() - 1U);
+  using Rectangle = bp::rectangle_data<int64_t>;
+  // Feed the same horizontal outline to the original rectangle formatter.
+  // Its rectangle order preserves each tile's floating-point addition order.
+  bp::rectangle_formation::ScanLineToRects<Rectangle> rectangles(bp::HORIZONTAL, Rectangle{});
+  std::vector<Rectangle> emitted;
+  std::optional<std::tuple<std::size_t, std::size_t, bool>> edge;
+  const auto emit_edge = [&] {
+    if (!edge) {
+      return;
+    }
+    const auto [low, high, opening] = *edge;
+    rectangles.processEdge(emitted, bp::interval_data<int64_t>(x_coordinates[low], x_coordinates[high]));
+    for (const auto& rect : emitted) {
+      const auto [min_col, max_col] = x_axis.range(bp::xl(rect), bp::xh(rect));
+      const auto [min_row, max_row] = y_axis.range(bp::yl(rect), bp::yh(rect));
+      for (int row = min_row; row <= max_row; ++row) {
+        const auto height = y_axis.tileOverlap(bp::yl(rect), bp::yh(rect), row);
+        for (int col = min_col; col <= max_col; ++col) {
+          blocked[tileIndex(col, row, x_axis.count)] += height * x_axis.tileOverlap(bp::xl(rect), bp::xh(rect), col);
+        }
+      }
+    }
+    emitted.clear();
+    edge.reset();
+  };
+  const auto changed = [&](std::size_t low, std::size_t high, bool opening) {
+    if (edge && std::get<1>(*edge) == low && std::get<2>(*edge) == opening) {
+      std::get<1>(*edge) = high;
+    } else {
+      emit_edge();
+      edge.emplace(low, high, opening);
+    }
+  };
+  std::size_t index = 0;
+  while (index < events.size()) {
+    const auto y = events[index].y;
+    rectangles.nextMajorCoordinate(y);
+    int delta = 0;
+    auto previous = events[index].x;
+    while (index < events.size() && events[index].y == y) {
+      const auto x = events[index].x;
+      if (delta != 0 && previous != x) {
+        coverage.add(previous, x, delta, changed);
+      }
+      do {
+        delta += events[index++].delta;
+      } while (index < events.size() && events[index].y == y && events[index].x == x);
+      previous = x;
+    }
+    emit_edge();
+  }
+  return blocked;
 }
 
 using WireBoxes = std::span<const ClockWireRect>;
@@ -245,7 +363,7 @@ ClockWireOccupancyMap::ClockWireOccupancyMap(const ClockWireRect& die, int colum
 }
 
 auto ClockWireOccupancyMap::build(const ClockWireRect& die, std::span<const ClockWireRect> signal_bounds, const ClockWireTechnology& technology,
-                                  std::optional<uint32_t> signal_anchor_order, std::span<const ClockWirePinMetal> obstructions)
+                                  std::optional<uint32_t> signal_anchor_order, std::span<const ClockWirePinMetal> obstructions, int workers)
     -> std::optional<ClockWireOccupancyMap>
 {
   if (technology.dbu_per_um <= 0 || die.xmin >= die.xmax || die.ymin >= die.ymax) {
@@ -258,23 +376,65 @@ auto ClockWireOccupancyMap::build(const ClockWireRect& die, std::span<const Cloc
   const TileAxis x_axis{die.xmin, die.xmax, count(width)};
   const TileAxis y_axis{die.ymin, die.ymax, count(height)};
   ClockWireOccupancyMap map(die, x_axis.count, y_axis.count);
-  bool has_demand = false;
-  for (const auto& bounds : signal_bounds) {
+  const auto add_demand = [&](const ClockWireRect& bounds, int first_row, int last_row) {
+    bool contributed = false;
     const auto dx = static_cast<double>(bounds.xmax - bounds.xmin) / technology.dbu_per_um;
     const auto dy = static_cast<double>(bounds.ymax - bounds.ymin) / technology.dbu_per_um;
     if (dx < 0.0 || dy < 0.0 || (dx == 0.0 && dy == 0.0)) {
-      continue;
+      return false;
     }
     const auto [min_column, max_column] = x_axis.range(bounds.xmin, bounds.xmax);
     const auto [min_row, max_row] = y_axis.range(bounds.ymin, bounds.ymax);
-    for (int row = min_row; row <= max_row; ++row) {
+    for (int row = std::max(first_row, min_row); row <= std::min(last_row, max_row); ++row) {
       const auto y_fraction = y_axis.fraction(bounds.ymin, bounds.ymax, row);
       for (int column = min_column; column <= max_column; ++column) {
         const auto weight = static_cast<double>(y_fraction * x_axis.fraction(bounds.xmin, bounds.xmax, column));
         auto& tile = map._tiles[tileIndex(column, row, x_axis.count)];
         tile.horizontal += dx * weight;
         tile.vertical += dy * weight;
-        has_demand = has_demand || weight > 0.0;
+        contributed |= weight > 0.0;
+      }
+    }
+    return contributed;
+  };
+  bool has_demand = false;
+  const auto demand_workers = std::max(1, std::min(workers, y_axis.count));
+  if (demand_workers == 1 || omp_in_parallel() || signal_bounds.size() < 4096U) {
+    for (const auto& bounds : signal_bounds) {
+      has_demand |= add_demand(bounds, 0, y_axis.count - 1);
+    }
+  } else {
+    // Each row has one writer. Read bounded shards in their original order
+    // so the sequence of additions to any tile is independent of workers.
+    constexpr std::size_t batch_size = 65536U;
+    using RowBins = std::array<std::vector<uint32_t>, kLongAxisTiles>;
+    std::vector<RowBins> bins(demand_workers);
+#pragma omp parallel num_threads(demand_workers) reduction(|| : has_demand)
+    {
+      for (std::size_t first = 0U; first < signal_bounds.size(); first += batch_size) {
+        const auto batch = signal_bounds.subspan(first, std::min(batch_size, signal_bounds.size() - first));
+#pragma omp for schedule(static)
+        for (int shard = 0; shard < demand_workers; ++shard) {
+          auto& rows = bins[shard];
+          for (auto& row : rows) {
+            row.clear();
+          }
+          for (auto index = batch.size() * shard / demand_workers; index < batch.size() * (shard + 1U) / demand_workers; ++index) {
+            const auto& bounds = batch[index];
+            const auto [min_row, max_row] = y_axis.range(bounds.ymin, bounds.ymax);
+            for (int row = min_row; row <= max_row; ++row) {
+              rows[row].push_back(static_cast<uint32_t>(index));
+            }
+          }
+        }
+#pragma omp for schedule(static)
+        for (int row = 0; row < y_axis.count; ++row) {
+          for (const auto& shard : bins) {
+            for (const auto index : shard[row]) {
+              has_demand |= add_demand(batch[index], row, row);
+            }
+          }
+        }
       }
     }
   }
@@ -282,12 +442,37 @@ auto ClockWireOccupancyMap::build(const ClockWireRect& die, std::span<const Cloc
     return std::nullopt;
   }
   const double tile_area = (width / x_axis.count) * (height / y_axis.count);
-  std::vector<ClockWireOccupancy> capacity(map._tiles.size());
+  std::vector<const ClockWireLayer*> layers;
   for (const auto& layer : technology.layers) {
     const bool in_stack = !technology.clock_stack_top_order || layer.order <= *technology.clock_stack_top_order || layer.macro_bypass_eligible;
     if (in_stack && layer.preferred_pitch_dbu > 0 && (!signal_anchor_order || layer.order >= *signal_anchor_order)) {
-      const double tracks_um = tile_area * technology.dbu_per_um / layer.preferred_pitch_dbu;
-      addLayerCapacity(capacity, x_axis, y_axis, layer, tracks_um, obstructions);
+      layers.push_back(&layer);
+    }
+  }
+  std::vector<std::vector<const ClockWireRect*>> boxes(layers.size());
+  for (const auto& [id, rect] : obstructions) {
+    if (!validBox(rect)) {
+      continue;
+    }
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+      if (layers[i]->id == id) {
+        boxes[i].push_back(&rect);
+      }
+    }
+  }
+  std::vector<std::vector<long double>> blocked(layers.size());
+  const auto layer_workers = std::max(1, std::min(workers, static_cast<int>(layers.size())));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(layer_workers) if (!omp_in_parallel() && layer_workers > 1 && obstructions.size() >= 1024U)
+  for (std::ptrdiff_t i = 0; i < std::ssize(layers); ++i) {
+    blocked[i] = blockedTileFractions(x_axis, y_axis, boxes[i]);
+  }
+  std::vector<ClockWireOccupancy> capacity(map._tiles.size());
+  for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+    const auto& metal = *layers[layer];
+    const double tracks_um = tile_area * technology.dbu_per_um / metal.preferred_pitch_dbu;
+    for (std::size_t i = 0; i < capacity.size(); ++i) {
+      auto& tracks = metal.horizontal ? capacity[i].horizontal : capacity[i].vertical;
+      tracks += tracks_um * static_cast<double>(std::max(0.0L, 1.0L - blocked[layer][i]));
     }
   }
   const auto occupancy = [](double demand_um, double capacity_um) -> double {
@@ -307,11 +492,27 @@ auto ClockWireOccupancyMap::querySegmentOccupancy(const ClockWireRect& segment) 
   const TileAxis y_axis{_die.ymin, _die.ymax, _rows};
   const auto [min_column, max_column] = x_axis.range(segment.xmin, segment.xmax);
   const auto [min_row, max_row] = y_axis.range(segment.ymin, segment.ymax);
+  const auto make_fraction = [](const TileAxis& axis, int64_t low, int64_t high) {
+    const auto first = axis.scaled(low);
+    const auto last = axis.scaled(high);
+    const bool point = low == high;
+    const bool point_in_die = point && low >= axis.low && low <= axis.high;
+    return [first, last, point, point_in_die](int tile) -> long double {
+      if (point) {
+        return point_in_die ? 1.0L : 0.0L;
+      }
+      return std::max(0.0L, std::min(last, static_cast<long double>(tile + 1)) - std::max(first, static_cast<long double>(tile))) / (last - first);
+    };
+  };
+  const auto x_fraction = make_fraction(x_axis, segment.xmin, segment.xmax);
+  const auto y_fraction = make_fraction(y_axis, segment.ymin, segment.ymax);
+  // Clock capacitance reports depend on the original row-major, weighted
+  // additions. Factor out coordinate scaling while preserving that order.
   ClockWireOccupancy result;
   for (int row = min_row; row <= max_row; ++row) {
-    const auto y_fraction = y_axis.fraction(segment.ymin, segment.ymax, row);
+    const auto y_weight = y_fraction(row);
     for (int column = min_column; column <= max_column; ++column) {
-      const auto weight = static_cast<double>(y_fraction * x_axis.fraction(segment.xmin, segment.xmax, column));
+      const auto weight = static_cast<double>(y_weight * x_fraction(column));
       const auto& tile = _tiles[tileIndex(column, row, _columns)];
       result.horizontal += tile.horizontal * weight;
       result.vertical += tile.vertical * weight;
@@ -333,16 +534,15 @@ auto DescribeClockWireCoupling(const ClockWireTechnology& technology, std::size_
           .edge_capacitance_pf_per_um = layer.edge_capacitance_pf_per_um,
           .sidewall_capacitance_pf_per_um = sidewall,
           .horizontal = layer.horizontal,
-          .above_horizontal = index + 1 < technology.layers.size() ? std::optional{technology.layers[index + 1].horizontal} : std::nullopt,
-          .below_horizontal = index > 0 ? std::optional{technology.layers[index - 1].horizontal} : std::nullopt};
+          .above_horizontal = index + 1 < technology.layers.size() ? std::optional{technology.layers[index + 1].horizontal} : std::nullopt};
 }
 
 auto MeasureClockWireCoupling(const ClockWireCouplingLayer& layer, const ClockWireOccupancy& occupancy, long double area_um2, long double perimeter_um)
     -> ClockWireCoupling
 {
-  const auto adjacent = [&](std::optional<bool> horizontal) -> double { return horizontal ? occupancy.forDirection(*horizontal) : 0.0; };
   const auto area_cap = static_cast<double>(area_um2 * layer.area_capacitance_pf_per_um2);
-  return {.vertical_pf = (adjacent(layer.above_horizontal) + adjacent(layer.below_horizontal)) * area_cap,
+  // The base area capacitance already accounts for the bottom face.
+  return {.vertical_pf = layer.above_horizontal ? occupancy.forDirection(*layer.above_horizontal) * area_cap : 0.0,
           .coplanar_pf = occupancy.forDirection(layer.horizontal) * static_cast<double>(perimeter_um * layer.sidewall_capacitance_pf_per_um)};
 }
 

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -27,7 +29,7 @@ void LinkNetwork::linkInstancePins()
       continue;
     }
 
-    appendUnique(_network.instances()[pin.get_instance_name()].get_pin_name_list(), pin_pair.first);
+    _network.instances()[pin.get_instance_name()].get_pin_name_list().push_back(pin_pair.first);
   }
 }
 
@@ -54,7 +56,9 @@ void LinkNetwork::linkInstance(Instance& instance)
   if (clock_to_q_arc != nullptr) {
     instance.set_output_pin_name(instancePinName(instance, clock_to_q_arc->get_sink_port()));
     instance.set_clock_to_q_delay(clock_to_q_arc->get_delay());
-    instance.set_clock_to_q_arc(*clock_to_q_arc);
+    if (_copy_timing_tables) {
+      instance.set_clock_to_q_arc(*clock_to_q_arc);
+    }
   } else {
     instance.set_output_pin_name(findOutputPinName(instance, timing_cell));
   }
@@ -85,7 +89,9 @@ TimingCheckArc LinkNetwork::instanceCheck(Instance& instance, TimingCheckArc& ti
   instance_timing_check_arc.set_data_port(instancePinName(instance, timing_check_arc.get_data_port()));
   instance_timing_check_arc.set_check_type(timing_check_arc.get_check_type());
   instance_timing_check_arc.set_check_time(timing_check_arc.get_check_time());
-  instance_timing_check_arc.set_timing_arc_list(timing_check_arc.get_timing_arc_list());
+  if (_copy_timing_tables) {
+    instance_timing_check_arc.set_timing_arc_list(timing_check_arc.get_timing_arc_list());
+  }
   instance_timing_check_arc.set_clock_trans_type(timing_check_arc.get_clock_trans_type());
   return instance_timing_check_arc;
 }
@@ -153,10 +159,23 @@ void LinkNetwork::linkNet(const std::string& net_name, Net& net)
   net.get_driver_pin_list().clear();
   net.get_load_pin_list().clear();
 
+  const auto high_fanout = net.get_pin_name_list().size() >= 64U;
+  std::unordered_set<std::string_view> seen;
+  if (high_fanout) {
+    seen.reserve(net.get_pin_name_list().size());
+    net.get_load_pin_list().reserve(net.get_pin_name_list().size());
+  }
   for (std::string& pin_name : net.get_pin_name_list()) {
+    if (high_fanout && !seen.insert(pin_name).second) {
+      continue;
+    }
     Pin& pin = _network.pins()[pin_name];
     pin.set_net_name(net_name);
-    appendUnique(net.get_load_pin_list(), pin_name);
+    if (high_fanout) {
+      net.get_load_pin_list().push_back(pin_name);
+    } else {
+      appendUnique(net.get_load_pin_list(), pin_name);
+    }
   }
 }
 }  // namespace ista

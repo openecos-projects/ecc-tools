@@ -27,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -54,16 +55,48 @@
 #include "io/Wrapper.hh"
 #include "json.hpp"
 #include "liberty/Lib.hh"
+#include "routing/legalization/ClockCellPlacement.hh"
 #include "synthesis/clustering/ClusterSynthesizer.hh"
 #include "synthesis/optimization/ClockEvalState.hh"
 #include "synthesis/optimization/ClockOptimizer.hh"
 #include "synthesis/optimization/ClockTreeModel.hh"
+#include "synthesis/realization/BufferInsertion.hh"
 #include "synthesis/realization/ClockLayoutProjection.hh"
 #include "timing/FastSTADmpCeff.hh"
 #include "toolkit/io/TestArtifactIO.hh"
 
 namespace icts::optimization {
 namespace {
+
+TEST(UnifiedOpt, RejectedClockReconnectRestoresLoadOwnershipAndOrder)
+{
+  Net first("first");
+  Net second("second");
+  Pin driver_a("driver_a", PinType::kOut, {0, 0});
+  Pin driver_b("driver_b", PinType::kOut, {0, 10});
+  Pin left("left", PinType::kIn, {10, 0});
+  Pin middle("middle", PinType::kIn, {20, 0});
+  Pin right("right", PinType::kIn, {30, 0});
+  topology::ConnectNet({.net = &first, .driver = &driver_a, .sinks = {&middle, &left}});
+  topology::ConnectNet({.net = &second, .driver = &driver_b, .sinks = {&right}});
+  {
+    ClockPlacementJournal journal;
+    journal.record(first);
+    journal.record(second);
+    topology::ReconnectExistingNet({.net = &first, .driver = &driver_a, .sinks = {}});
+    topology::ReconnectExistingNet({.net = &second, .driver = &driver_b, .sinks = {}});
+    topology::ConnectNet({.net = &first, .driver = &driver_a, .sinks = {&right}});
+    topology::ConnectNet({.net = &second, .driver = &driver_b, .sinks = {&left, &middle}});
+    journal.record(first);
+    EXPECT_EQ(right.get_net(), &first);
+    EXPECT_EQ(middle.get_net(), &second);
+  }
+  EXPECT_EQ(first.get_loads(), (std::vector<Pin*>{&middle, &left}));
+  EXPECT_EQ(second.get_loads(), (std::vector<Pin*>{&right}));
+  EXPECT_EQ(left.get_net(), &first);
+  EXPECT_EQ(middle.get_net(), &first);
+  EXPECT_EQ(right.get_net(), &second);
+}
 
 TEST(UnifiedOpt, MaterializedClockSlewUsesTheTighterClockAndPinLimits)
 {
@@ -139,28 +172,64 @@ TEST(UnifiedOpt, MaterializedClockSlewUsesTheTighterClockAndPinLimits)
       EXPECT_DOUBLE_EQ(status->clock_slew_budget_ns, expected_budget);
       EXPECT_GT(status->slew_ns, expected_budget);
       EXPECT_EQ(status->violated, pin == &loose_pin ? !declared : expected_violated);
-      const auto branch = std::ranges::find(eval_state->branches, name, &Branch::input_pin);
+      const auto branch = std::ranges::find(eval_state->branches, name, &Branch::inputPinName);
       ASSERT_NE(branch, eval_state->branches.end());
-      EXPECT_DOUBLE_EQ(branch->input_limit_ns, expected_max);
+      EXPECT_DOUBLE_EQ(branch->inputData().input_limit_ns, expected_max);
     }
   }
 }
 
-TEST(UnifiedOpt, UnavailablePhysicalCheckpointRestoresBalancingAndRequiresLegalIncumbent)
+TEST(UnifiedOpt, MaterializedElectricalAcceptanceKeepsPartialRepairAndPreventsRegression)
 {
-  ClockOptContext facts{};
-  facts.balancing_cells = {"speculative"};
-  std::vector<ClockEvalState> retained(1);
-  retained.front().area_um2 = 1.0;
-  const auto rejected = RejectUnavailableCheckpoint(retained, facts, {"incumbent"}, "PowerAreaRecovery");
-  EXPECT_FALSE(rejected);
-  EXPECT_EQ(facts.balancing_cells, (std::unordered_set<std::string>{"incumbent"}));
-  EXPECT_DOUBLE_EQ(retained.front().area_um2, 1.0);
+  ClockEvalState before;
+  before.endpoints = {.min = {0.0, 0.0, 0.1, 0.1}, .max = {0.0, 0.0, 0.3, 0.3}, .valid = 12U, .endpoints = 2U};
+  before.area_um2 = 10.0;
+  before.editable_subtrees = {{.root_instance = "root", .skew_ns = 0.2}};
+  auto after = before;
+  after.area_um2 = 9.0;
+  after.endpoints.min[2] = after.endpoints.min[3] = 0.2;
+  after.editable_subtrees.front().skew_ns = 0.1;
+  const auto accepts_optimizations = [](const ClockEvalState& from, const ClockEvalState& to) {
+    return AcceptAreaBudgetedDelayReduction(from, to, from.area_um2) && AcceptSkewBalance(from, to) && AcceptEditableSubtreeSkewBalance(from, to, 0.08)
+           && AcceptAreaRecovery(from, to, from.endpoints.latest(), 0.08) && AcceptFinalAreaRecovery(from, to, 0.08);
+  };
+  EXPECT_TRUE(accepts_optimizations(before, after));
+  after.violations.slew = 1U;
+  EXPECT_FALSE(PreservesMaterializedElectrical(before, after));
+  EXPECT_FALSE(AcceptElectricalRepair(before, after));
+  EXPECT_FALSE(AcceptAreaBudgetedDelayReduction(before, after, before.area_um2));
+  EXPECT_FALSE(AcceptSkewBalance(before, after));
+  EXPECT_FALSE(AcceptEditableSubtreeSkewBalance(before, after, 0.08));
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, before.endpoints.latest(), 0.08));
+  EXPECT_FALSE(AcceptFinalAreaRecovery(before, after, 0.08));
 
-  facts.balancing_cells = {"second_trial"};
-  retained.front().violations.cap = 1;
-  EXPECT_EQ(RejectUnavailableCheckpoint(retained, facts, {"incumbent"}, "PowerAreaRecovery"), "unified_opt_checkpoint_unavailable:PowerAreaRecovery");
-  EXPECT_EQ(facts.balancing_cells, (std::unordered_set<std::string>{"incumbent"}));
+  before.violations.slew = 3U;
+  EXPECT_TRUE(AcceptElectricalRepair(before, after));
+  EXPECT_TRUE(accepts_optimizations(before, after));
+  auto retained = after;
+  before = retained;
+  after.area_um2 -= 1.0;
+  after.endpoints.min[2] = after.endpoints.min[3] = 0.25;
+  after.editable_subtrees.front().skew_ns = 0.05;
+  EXPECT_TRUE(accepts_optimizations(before, after));
+  ++after.violations.slew;
+  EXPECT_FALSE(PreservesMaterializedElectrical(before, after));
+  EXPECT_FALSE(AcceptAreaBudgetedDelayReduction(before, after, before.area_um2));
+  EXPECT_FALSE(AcceptSkewBalance(before, after));
+  EXPECT_FALSE(AcceptEditableSubtreeSkewBalance(before, after, 0.08));
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, before.endpoints.latest(), 0.08));
+  EXPECT_FALSE(AcceptFinalAreaRecovery(before, after, 0.08));
+
+  after = retained;
+  after.violations.slew = 0U;
+  after.full_track_violations = 1U;
+  EXPECT_FALSE(AcceptElectricalRepair(retained, after));
+  after.full_track_violations = 0U;
+  --after.endpoints.endpoints;
+  EXPECT_FALSE(AcceptElectricalRepair(retained, after));
+  after.endpoints.endpoints = retained.endpoints.endpoints;
+  after.endpoints.valid = 4U;
+  EXPECT_FALSE(AcceptElectricalRepair(retained, after));
 }
 
 constexpr double kTolerance = 1e-6;
@@ -237,13 +306,13 @@ class TreeFixture
   {
     nodes.emplace_back();
     auto& root = nodes.back();
-    root.net = "root";
-    root.input = root.output = {3, 101};
+    root.editDriver().net = "root";
+    root.input = root.editDriver().output = {3, 101};
     root.signal = signal(0.0);
-    root.input_limit_ns = root.output_limit_ns = 0.5;
-    root.output_slew = signal(0.0).electricalSlew();
-    root.cap_limit_pf = 0.2;
-    root.fanout_limit = 8U;
+    root.editInput().input_limit_ns = root.editDriver().output_limit_ns = 0.5;
+    root.editDriver().output_slew = signal(0.0).electricalSlew();
+    root.editDriver().cap_limit_pf = 0.2;
+    root.editDriver().fanout_limit = 8U;
     root.edit_net = true;
   }
 
@@ -252,23 +321,23 @@ class TreeFixture
     const auto id = nodes.size();
     const auto& master = masters[strength];
     double parent_input_delay = 0.0;
-    if (nodes[parent].cell != nullptr) {
-      parent_input_delay = nodes[parent].cell == &masters[0].liberty ? 0.1 : 0.06;
+    if (nodes[parent].driverData().cell != nullptr) {
+      parent_input_delay = nodes[parent].driverData().cell == &masters[0].liberty ? 0.1 : 0.06;
     }
     const Point<int> origin{x - 3, 100};
     Branch branch;
-    branch.net = "net_" + std::to_string(id);
+    branch.editDriver().net = "net_" + std::to_string(id);
     branch.parent = parent;
-    branch.cell = &master.liberty;
+    branch.editDriver().cell = &master.liberty;
     branch.signal = signal(parent_input_delay + additional_delay);
     branch.input = origin + master.geometry.input_offset_dbu;
-    branch.output = origin + master.geometry.output_offset_dbu;
-    branch.placement = LocalLegalization::CellPlacement{.origin = origin, .orientation = CellOrientation::kN, .geometry = master.geometry};
-    branch.pin_cap_pf = master.liberty.input_cap_pf;
-    branch.cap_limit_pf = master.liberty.output_cap_limit_pf;
-    branch.input_limit_ns = branch.output_limit_ns = 0.5;
-    branch.output_slew = signal(0.0).electricalSlew();
-    branch.fanout_limit = 8U;
+    branch.editDriver().output = origin + master.geometry.output_offset_dbu;
+    branch.editDriver().placement = LocalLegalization::CellPlacement{.origin = origin, .orientation = CellOrientation::kN, .geometry = master.geometry};
+    branch.editInput().pin_cap_pf = master.liberty.input_cap_pf;
+    branch.editDriver().cap_limit_pf = master.liberty.output_cap_limit_pf;
+    branch.editInput().input_limit_ns = branch.editDriver().output_limit_ns = 0.5;
+    branch.editDriver().output_slew = signal(0.0).electricalSlew();
+    branch.editDriver().fanout_limit = 8U;
     branch.generated = branch.resize = branch.move = branch.remove = branch.reconnect = branch.edit_net = true;
     nodes.push_back(std::move(branch));
     connect(parent, id);
@@ -278,13 +347,13 @@ class TreeFixture
   auto endpoint(NodeId parent, int x = 3, double cap = 0.01, double additional_delay = 0.0) -> NodeId
   {
     const auto id = nodes.size();
-    const auto delay = nodes[parent].cell == &masters[0].liberty ? 0.1 : 0.06;
+    const auto delay = nodes[parent].driverData().cell == &masters[0].liberty ? 0.1 : 0.06;
     Branch terminal;
     terminal.parent = parent;
     terminal.signal = signal(delay + additional_delay);
     terminal.input = {x, 101};
-    terminal.pin_cap_pf = cap;
-    terminal.input_limit_ns = 0.5;
+    terminal.editInput().pin_cap_pf = cap;
+    terminal.editInput().input_limit_ns = 0.5;
     terminal.endpoint = true;
     terminal.reconnect = true;
     nodes.push_back(std::move(terminal));
@@ -301,10 +370,49 @@ class TreeFixture
  private:
   auto connect(NodeId parent, NodeId child) -> void
   {
-    nodes[parent].children.push_back(child);
-    nodes[parent].cap_pf += nodes[child].pin_cap_pf;
+    nodes[parent].editDriver().children.push_back(child);
+    nodes[parent].editDriver().cap_pf += nodes[child].inputData().pin_cap_pf;
   }
 };
+
+TEST(UnifiedOpt, MaterializedReceiverSlewIsolatesTheLoadOfAFixedDriver)
+{
+  TreeFixture fixture(20.0, 0.0001);
+  constexpr double hard_limit = 0.12;
+  fixture.environment.slew_limit_ns = hard_limit;
+  fixture.environment.masters = std::span(fixture.masters).subspan(1U, 1U);
+  for (auto& table : fixture.masters[0].liberty.timing_arc.slew_tables) {
+    table.values = {0.04, 0.35, 0.04, 0.35};
+  }
+  const auto driver = fixture.stage(0U, 1003);
+  const auto sink = fixture.endpoint(driver, 9003, 0.035);
+  auto& fixed = fixture.nodes[driver];
+  fixed.generated = fixed.resize = fixed.move = fixed.remove = false;
+  fixed.clock_gate = true;
+  fixed.editDriver().output_limit_ns = hard_limit;
+  fixture.nodes[sink].editInput().input_limit_ns = hard_limit;
+  // The checkpoint identifies a receiver DRV that the local utilization does
+  // not expose. The driver is preserved and its output connection is editable.
+  ClockTreeModel tree(fixture.environment, fixture.nodes);
+  const auto original_load = tree.nodes()[driver].driverData().timing_cap_pf;
+  ASSERT_LE(tree.utilization(driver, false), 1.0);
+  RepairClockDrv(tree);
+  ASSERT_FALSE(tree.changed());
+  const std::array violations{sink, sink};
+  RepairClockDrv(tree, violations);
+  ASSERT_EQ(tree.edits(), 1U);
+  ASSERT_EQ(tree.nodes().size(), fixture.nodes.size() + 1U);
+  const auto repeater = tree.nodes()[sink].parent;
+  ASSERT_TRUE(tree.nodes()[repeater].new_buffer);
+  EXPECT_EQ(tree.nodes()[repeater].parent, driver);
+  EXPECT_EQ(tree.nodes()[driver].driverData().cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(tree.nodes()[driver].driverData().output, fixed.driverData().output);
+  EXPECT_LT(tree.nodes()[driver].driverData().timing_cap_pf, original_load);
+  EXPECT_LT(ManhattanDbu(tree.nodes()[repeater].input, fixed.driverData().output), ManhattanDbu(tree.nodes()[repeater].input, fixture.nodes[sink].input));
+  EXPECT_LT(tree.lateOutputSlew(driver), hard_limit);
+  EXPECT_LT(tree.nodes()[sink].signal.electricalSlew().values[2], hard_limit);
+  EXPECT_LE(tree.utilization(repeater, false), 1.0);
+}
 
 class OptimizationCheckpointTest : public ::testing::Test
 {
@@ -354,8 +462,9 @@ END core_site
 END LIBRARY
 )lef"));
     std::string cells = "VERSION 5.8 ;\n";
-    for (const auto* name : {"GOODBUF", "CAPTIGHTBUF", "CAPLOOSEBUF", "SEQ", "SEQ_HEAVY"}) {
-      const auto width = std::string_view{name} == "CAPLOOSEBUF" ? "2" : std::string_view{name} == "CAPTIGHTBUF" ? "1.5" : "1";
+    for (const auto* name : {"GOODBUF", "CAPTIGHTBUF", "CAPLOOSEBUF", "CAPFINALBUF", "SEQ", "SEQ_HEAVY"}) {
+      const std::string_view master{name};
+      const auto width = master == "CAPFINALBUF" ? "3" : master == "CAPLOOSEBUF" ? "2" : master == "CAPTIGHTBUF" ? "1.5" : "1";
       cells += "MACRO " + std::string{name} + "\n  CLASS CORE ;\n  ORIGIN 0 0 ;\n  SIZE " + width + R"lef( BY 1 ;
   SYMMETRY X Y ;
   SITE core_site ;
@@ -419,6 +528,7 @@ END DESIGN
     kRepairRetained,
     kRepairEqualDrv,
     kRepairRejected,
+    kCascadedSlewRepair,
     kRefinement
   };
 
@@ -426,11 +536,14 @@ END DESIGN
   {
     using icts_test::toolkit::io::WriteTextArtifact;
     const bool reject_batch = scenario == Scenario::kBatchRejected;
-    const bool repair = scenario == Scenario::kRepairRetained || scenario == Scenario::kRepairEqualDrv || scenario == Scenario::kRepairRejected;
+    const bool cascade = scenario == Scenario::kCascadedSlewRepair;
+    const bool repair = scenario == Scenario::kRepairRetained || scenario == Scenario::kRepairEqualDrv || scenario == Scenario::kRepairRejected || cascade;
     const bool refine = scenario == Scenario::kRefinement;
     const bool tighten_materialized_slew = scenario != Scenario::kSizing;
-    const std::vector<const char*> masters
-        = repair || reject_batch ? std::vector{"GOODBUF", "CAPTIGHTBUF", "CAPLOOSEBUF"} : std::vector{"GOODBUF", "CAPLOOSEBUF"};
+    std::vector<const char*> masters = repair || reject_batch ? std::vector{"GOODBUF", "CAPTIGHTBUF", "CAPLOOSEBUF"} : std::vector{"GOODBUF", "CAPLOOSEBUF"};
+    if (cascade) {
+      masters.push_back("CAPFINALBUF");
+    }
     const nlohmann::json config{{"root_input_slew", 0.02}, {"max_cap", 0.5},  {"max_buf_tran", tighten_materialized_slew ? 0.06 : 0.2},
                                 {"max_sink_tran", 0.2},    {"max_fanout", 8}, {"routing_layer", {1}},
                                 {"buffer_type", masters}};
@@ -472,6 +585,18 @@ END DESIGN
     if (reject_batch || scenario == Scenario::kRepairEqualDrv) {
       replace_after(contracts_lib, "cell(GOODBUF)", R"(values("0.08, 0.08", "0.08, 0.08"))", R"(values("0.04, 0.04", "0.04, 0.04"))");
     }
+    if (cascade) {
+      // The tighter receiver limit is satisfied by the first repair. The
+      // second resize is needed to meet the driver's materialized limit.
+      const auto start = cap_lib.find("  cell(CAPLOOSEBUF)");
+      auto cell = cap_lib.substr(start, cap_lib.rfind('}') - start);
+      cell.replace(cell.find("CAPLOOSEBUF"), std::string_view{"CAPLOOSEBUF"}.size(), "CAPFINALBUF");
+      cap_lib.insert(cap_lib.rfind('}'), cell);
+      replace_after(cap_lib, "cell(CAPFINALBUF)", R"(values("0.04, 0.06", "0.05, 0.07"))", R"(values("0.055, 0.055", "0.055, 0.055"))");
+      replace_after(cap_lib, "cell(CAPFINALBUF)", R"(values("0.01, 0.02", "0.02, 0.03"))", R"(values("0.07, 0.07", "0.07, 0.07"))");
+      replace_after(cap_lib, "cell(CAPFINALBUF)", R"(values("0.02, 0.04", "0.03, 0.05"))", R"(values("0.07, 0.07", "0.07, 0.07"))");
+      replace_after(cap_lib, "cell(CAPLOOSEBUF)", R"(values("0.04, 0.06", "0.05, 0.07"))", R"(values("0.062, 0.062", "0.062, 0.062"))");
+    }
     if (scenario == Scenario::kRepairRejected) {
       replace_after(cap_lib, "cell(CAPLOOSEBUF)", R"(values("0.04, 0.06", "0.05, 0.07"))", R"(values("0.065, 0.075", "0.065, 0.075"))");
     }
@@ -508,6 +633,11 @@ END DESIGN
       // FastSTA retains the limit bound at input. Price new masters with a
       // looser editor limit to exercise materialized rejection and repair.
       CTSDM.getConfig().set_max_buf_tran(0.2);
+      if (cascade) {
+        auto* receiver = CTSDM.getWrapper().findLibertyCell("SEQ")->get_cell_port_or_port_bus("CLK");
+        ASSERT_NE(receiver, nullptr);
+        receiver->set_port_slew_limit(idb::AnalysisMode::kMax, 0.075);
+      }
     }
   }
 
@@ -517,7 +647,7 @@ END DESIGN
     dmInst->reset();
   }
 
-  auto prepare(std::unique_ptr<Design>& design, ClockLayout& layout, bool split_sinks = false) -> void
+  auto prepare(std::unique_ptr<Design>& design, ClockLayout& layout, bool split_sinks = false, const char* initial_master = "GOODBUF") -> void
   {
     design = CTSDM.cloneDesign();
     ASSERT_EQ(design->get_clocks().size(), 1U);
@@ -553,7 +683,9 @@ END DESIGN
                                     .inst_name = name,
                                     .cell_master = master,
                                     .origin = buffer->get_location(),
-                                    .width_dbu = master == "CAPLOOSEBUF" ? 2000 : 1000,
+                                    .width_dbu = master == "CAPLOOSEBUF"   ? 2000
+                                                 : master == "CAPTIGHTBUF" ? 1500
+                                                                           : 1000,
                                     .height_dbu = 1000,
                                     .role = LayoutInstRole::kTopologyBuffer});
       return input;
@@ -562,7 +694,7 @@ END DESIGN
       root->set_loads({add_buffer("light_buffer", "CAPLOOSEBUF", 7000, {design->findPin("sink/CLK")}),
                        add_buffer("heavy_buffer", "CAPLOOSEBUF", 11000, {design->findPin("heavy/CLK")})});
     } else {
-      root->set_loads({add_buffer("buffer", "GOODBUF", 5000, sinks)});
+      root->set_loads({add_buffer("buffer", initial_master, 5000, sinks)});
     }
     ASSERT_TRUE(design->rebuildClockDAG());
     ASSERT_TRUE(ClockLayoutProjection::refreshNetGeometry(layout, *design).ok());
@@ -654,20 +786,138 @@ TEST_F(OptimizationCheckpointTest, EqualViolationCountStillTriggersMaterializedR
   EXPECT_TRUE(logContains("refresh used for electrical repair"));
 }
 
-TEST_F(OptimizationCheckpointTest, RejectedMaterializedRepairDiscardsItsSizingEdits)
+TEST_F(OptimizationCheckpointTest, RetainsPartialRepairAndDiscardsNonImprovingRepairRound)
 {
   ASSERT_NO_FATAL_FAILURE(initialize(Scenario::kRepairRejected));
   std::unique_ptr<Design> design;
   ClockLayout layout;
   ASSERT_NO_FATAL_FAILURE(prepare(design, layout));
-  const auto* incumbent = design.get();
   const auto summary = OptimizeClockTree(CTSDM, design, layout, true);
-  EXPECT_FALSE(summary.success);
-  EXPECT_EQ(summary.reason, "unified_opt_materialized_drv_unresolved");
-  EXPECT_EQ(design.get(), incumbent);
-  EXPECT_EQ(summary.accepted_edit_count, 0U);
-  EXPECT_EQ(summary.accepted_sizing_edit_count, std::nullopt);
-  EXPECT_TRUE(logContains("pass=DelayReduction, retained=0, buffer_count=1, area_um2=2"));
+  ASSERT_TRUE(summary.success) << summary.reason;
+  EXPECT_EQ(summary.status, "optimized_with_residual_drv");
+  EXPECT_EQ(summary.electrical_violations.cap, 0U);
+  EXPECT_EQ(summary.electrical_violations.slew, 1U);
+  EXPECT_EQ(summary.electrical_violations.fanout, 0U);
+  EXPECT_EQ(design->findInst("buffer")->get_cell_master(), "CAPTIGHTBUF");
+  EXPECT_EQ(summary.accepted_edit_count, 2U);
+  EXPECT_EQ(summary.accepted_sizing_edit_count, 1U);
+  EXPECT_TRUE(logContains("pass=Initial, retained=1, clock=clock"));
+  EXPECT_TRUE(logContains("DRVs=1/1/0"));
+  EXPECT_TRUE(logContains("Materialized DRV repair: round=1, before=1, after=1, edits=1, retained=0"));
+  EXPECT_TRUE(logContains("pass=DelayReduction, retained=1, buffer_count=1, area_um2=1.5"));
+  EXPECT_TRUE(logContains("Error reportResidualViolations] ERROR: Unresolved materialized clock DRV"));
+  EXPECT_TRUE(logContains("ERROR: Final materialized clock DRVs"));
+  EXPECT_TRUE(logContains("Materialized Clock Electrical Legal | no"));
+}
+
+TEST_F(OptimizationCheckpointTest, CascadedMaterializedSlewRepairReevaluatesEachRound)
+{
+  ASSERT_NO_FATAL_FAILURE(initialize(Scenario::kCascadedSlewRepair));
+  std::unique_ptr<Design> design;
+  ClockLayout layout;
+  ASSERT_NO_FATAL_FAILURE(prepare(design, layout, false, "CAPTIGHTBUF"));
+  auto& wrapper = CTSDM.getWrapper();
+  auto& sta = CTSDM.getFastSTA();
+  const auto& config = CTSDM.getConfig();
+  ClockOptContext facts;
+  for (const auto* name : {"CAPTIGHTBUF", "CAPLOOSEBUF", "CAPFINALBUF"}) {
+    auto model = FastStaLiberty::extractBufferCell(wrapper, name);
+    ASSERT_TRUE(model) << name;
+    const auto geometry = wrapper.queryClockBufferGeometry(name, model->input_port, model->output_port);
+    ASSERT_TRUE(geometry) << name;
+    facts.masters.push_back({std::move(*model), *geometry, wrapper.queryPinRoutingLayers(name, "A"), wrapper.queryPinRoutingLayers(name, "Y")});
+  }
+  ClockPlacementCache placement_cache;
+  facts.electrical_limits = ScopedElectricalLimits(CTSDM.getTimingConstraints());
+  const auto& layers = config.get_routing_layers();
+  const auto technology = wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
+  ASSERT_TRUE(technology);
+  facts.routing
+      = std::make_unique<RouteEstimator>(wrapper.queryConfiguredClockRouteSegmentRcAffine(config, &*technology), wrapper.queryClockRouteObstructions(layers),
+                                         wrapper.queryClockPinAccessObstructions(*technology, std::nullopt), wrapper.queryClockWireOccupancy(*technology),
+                                         std::make_shared<const ClockWireTechnology>(*technology));
+  const auto placement = placement_cache.prepared(wrapper);
+  ASSERT_TRUE(placement);
+  const auto* clock = design->get_clocks().front();
+  const auto slew_limit = config.get_max_buf_tran();
+  facts.environment = {.routing = facts.routing.get(),
+                       .placement = placement,
+                       .masters = facts.masters,
+                       .cap_limit_pf = config.get_max_cap(),
+                       .slew_limit_ns = slew_limit,
+                       .fanout_limit = config.get_max_fanout(),
+                       .target_ns = config.get_skew_bound(),
+                       .electrical_limits = &facts.electrical_limits,
+                       .wrapper = &wrapper,
+                       .clock_name = clock->get_clock_name()};
+  ScopedFastStaContext context;
+  for (const std::size_t expected_slew_count : {2U, 1U, 0U}) {
+    SCOPED_TRACE(expected_slew_count);
+    const auto proposal = CTSDM.buildClockProposalContext(*design, layout, 0U, context.id(), false);
+    ASSERT_TRUE(proposal.context_id) << proposal.failure_reason;
+    context = ScopedFastStaContext(&sta, *proposal.context_id);
+    const auto state = EvaluateClockState(*design, *clock, wrapper, facts, sta, *context.id(), slew_limit, {slew_limit, slew_limit});
+    ASSERT_TRUE(state);
+    ASSERT_EQ(state->violations.slew, expected_slew_count);
+    ASSERT_EQ(state->violations.total(), expected_slew_count);
+    if (expected_slew_count == 0U) {
+      break;
+    }
+    ClockTreeModel tree(facts.environment, state->branches);
+    RepairClockDrv(tree, state->violations.violating_nodes);
+    ASSERT_EQ(tree.edits(), 1U);
+    ASSERT_TRUE(ApplyClockTreeEdits(*design, layout, 0U, 4U, tree, facts.balancing_cells));
+    ASSERT_TRUE(design->rebuildClockDAG());
+    ASSERT_TRUE(ClockLayoutProjection::refreshNetGeometry(layout, *design).ok());
+  }
+  EXPECT_EQ(design->findInst("buffer")->get_cell_master(), "CAPFINALBUF");
+}
+
+TEST_F(OptimizationCheckpointTest, RepeatedRepairCheckpointNamesAvoidExistingInstancesAndNets)
+{
+  ASSERT_NO_FATAL_FAILURE(initialize());
+  std::unique_ptr<Design> design;
+  ClockLayout layout;
+  ASSERT_NO_FATAL_FAILURE(prepare(design, layout));
+  const auto* clock = design->get_clocks().front();
+  const auto* root = clock->get_clock_source_net();
+  const auto* buffer_input = root->get_loads().front();
+  TreeFixture fixture;
+  fixture.environment.wrapper = &CTSDM.getWrapper();
+  const auto stage = fixture.stage(0U, 5100);
+  const auto first = fixture.endpoint(stage, 10100);
+  const auto second = fixture.endpoint(stage, 14100, 0.1);
+  fixture.nodes[0].input_pin = Design::getPinFullName(root->get_driver());
+  fixture.nodes[stage].input_pin = Design::getPinFullName(buffer_input);
+  fixture.nodes[stage].editDriver().net = "buffer_leaf";
+  fixture.nodes[stage].editDriver().instance = "buffer";
+  fixture.nodes[stage].editDriver().output = {5900, 500};
+  fixture.nodes[stage].editDriver().placement.reset();
+  fixture.nodes[stage].editDriver().cell = &fixture.masters[0].liberty;
+  fixture.masters[0].liberty.cell_master = "GOODBUF";
+  for (const auto id : {first, second}) {
+    fixture.nodes[id].input_pin = id == first ? "sink/CLK" : "heavy/CLK";
+  }
+  fixture.nodes[stage].editDriver().cap_limit_pf = 0.09;
+  fixture.nodes[stage].editDriver().driver_cap_limit_pf = 0.09;
+  const auto next = fixture.nodes.size();
+  const unsigned checkpoint = 4U;
+  const auto base = "cts_unified_opt_0_4_" + std::to_string(next);
+  const auto* occupied_instance = design->makeInst(base + "_buf");
+  const auto* occupied_net = design->makeNet(base + "_1_net");
+  ClockTreeModel tree(fixture.environment, fixture.nodes);
+  ASSERT_TRUE(tree.insert(stage, std::array{second}, {7003, 101}, Objective::kMaterializedMargin, std::numeric_limits<double>::infinity()));
+  std::unordered_set<std::string> balancing;
+  ASSERT_TRUE(ApplyClockTreeEdits(*design, layout, 0U, checkpoint, tree, balancing));
+  EXPECT_EQ(design->findInst(base + "_buf"), occupied_instance);
+  EXPECT_EQ(design->findNet(base + "_1_net"), occupied_net);
+  const auto* inserted = design->findInst(base + "_2_buf");
+  const auto* inserted_net = design->findNet(base + "_2_net");
+  ASSERT_NE(inserted, nullptr);
+  ASSERT_NE(inserted_net, nullptr);
+  EXPECT_EQ(inserted_net->get_driver()->get_inst(), inserted);
+  EXPECT_EQ(design->findPin("heavy/CLK")->get_net(), inserted_net);
+  EXPECT_TRUE(design->rebuildClockDAG());
 }
 
 TEST_F(OptimizationCheckpointTest, CountsOnlySizingEditsConfirmedAfterRefinementRejection)
@@ -795,16 +1045,16 @@ TEST(UnifiedOpt, MaterializedMiddleArcSlewTriggersElectricalRepair)
   const auto& measured = *eval_state;
   EXPECT_EQ(measured.violations.total(), 1U);
   EXPECT_EQ(measured.violations.slew, 1U);
-  const auto driver = std::ranges::find(measured.branches, std::string{"middle"}, &Branch::net);
+  const auto driver = std::ranges::find(measured.branches, std::string{"middle"}, &Branch::netName);
   ASSERT_NE(driver, measured.branches.end());
   const TimingValues worst{0.09, 0.04, 0.09, 0.04};
   for (std::size_t state = 0; state < worst.size(); ++state) {
-    EXPECT_NEAR(driver->output_slew.values[state], worst[state], kTolerance);
+    EXPECT_NEAR(driver->driverData().output_slew.values[state], worst[state], kTolerance);
   }
   const auto stage = static_cast<NodeId>(driver - measured.branches.begin());
   EXPECT_EQ(measured.violations.violating_nodes, (std::vector{stage}));
   for (const auto* pin : {&next_a, &near_sink}) {
-    const auto load = std::ranges::find(measured.branches, Design::getPinFullName(pin), &Branch::input_pin);
+    const auto load = std::ranges::find(measured.branches, Design::getPinFullName(pin), &Branch::inputPinName);
     ASSERT_NE(load, measured.branches.end());
     EXPECT_NEAR(load->signal.arrival[0], 0.03, 0.001);
     EXPECT_NEAR(load->signal.arrival[2], 0.08, 0.001);
@@ -820,7 +1070,7 @@ TEST(UnifiedOpt, MaterializedMiddleArcSlewTriggersElectricalRepair)
   RepairClockDrv(tree);
   EXPECT_EQ(tree.edits(), 1U);
   EXPECT_EQ(tree.sizingEdits(), 1U);
-  EXPECT_EQ(tree.nodes()[stage].cell, &facts.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[stage].driverData().cell, &facts.masters[1].liberty);
   EXPECT_LE(tree.utilization(stage, false), 1.0);
 }
 
@@ -1026,16 +1276,16 @@ TEST(UnifiedOpt, MaterializedMixedPolarityMuxSlewTriggersElectricalRepair)
   }
   const auto& measured = *eval_state;
   EXPECT_EQ(measured.violations.slew, 2U);
-  const auto driver = std::ranges::find(measured.branches, std::string{"leaf"}, &Branch::net);
+  const auto driver = std::ranges::find(measured.branches, std::string{"leaf"}, &Branch::netName);
   ASSERT_NE(driver, measured.branches.end());
   const auto stage = static_cast<NodeId>(driver - measured.branches.begin());
-  ASSERT_EQ(driver->children.size(), 1U);
-  const auto terminal = driver->children.front();
+  ASSERT_EQ(driver->driverData().children.size(), 1U);
+  const auto terminal = driver->driverData().children.front();
   EXPECT_DOUBLE_EQ(driver->outputLimitNs(false), loose_limit);
   EXPECT_DOUBLE_EQ(driver->outputLimitNs(true), fall_limit);
-  EXPECT_EQ(driver->output_slew.valid, 15U);
-  EXPECT_NEAR(driver->output_slew.values[2], 0.04, kTolerance);
-  EXPECT_NEAR(driver->output_slew.values[3], 0.08, kTolerance);
+  EXPECT_EQ(driver->driverData().output_slew.valid, 15U);
+  EXPECT_NEAR(driver->driverData().output_slew.values[2], 0.04, kTolerance);
+  EXPECT_NEAR(driver->driverData().output_slew.values[3], 0.08, kTolerance);
   EXPECT_EQ(measured.branches[terminal].signal.falling, (std::array<bool, 4>{false, false, false, false}));
   ASSERT_EQ(driver->signal.valid, 15U);
   EXPECT_EQ(driver->signal.falling, (std::array<bool, 4>{false, false, false, false}));
@@ -1049,16 +1299,16 @@ TEST(UnifiedOpt, MaterializedMixedPolarityMuxSlewTriggersElectricalRepair)
   RepairClockDrv(tree);
   ASSERT_EQ(tree.edits(), 1U);
   EXPECT_EQ(tree.sizingEdits(), 1U);
-  EXPECT_EQ(tree.nodes()[stage].cell, &facts.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[stage].driverData().cell, &facts.masters[1].liberty);
   EXPECT_LE(tree.utilization(stage, false), 1.0);
-  EXPECT_NEAR(tree.nodes()[stage].output_slew.values[3], 0.04, kTolerance);
+  EXPECT_NEAR(tree.nodes()[stage].driverData().output_slew.values[3], 0.04, kTolerance);
   EXPECT_NEAR(tree.nodes()[terminal].signal.electricalSlew().values[3], 0.04, 0.001);
   for (std::size_t state = 0; state < driver->signal.slew.size(); ++state) {
     EXPECT_NEAR(tree.nodes()[stage].signal.slew[state], driver->signal.slew[state], kTolerance);
     EXPECT_NEAR(tree.nodes()[stage].signal.arrival[state], driver->signal.arrival[state], kTolerance);
   }
 
-  const auto mixed = std::ranges::find(measured.branches, std::string{"selected"}, &Branch::net);
+  const auto mixed = std::ranges::find(measured.branches, std::string{"selected"}, &Branch::netName);
   ASSERT_NE(mixed, measured.branches.end());
   EXPECT_FALSE(mixed->edit_net);
 
@@ -1072,10 +1322,10 @@ TEST(UnifiedOpt, MaterializedMixedPolarityMuxSlewTriggersElectricalRepair)
   }
   const auto single = EvaluateClockState(design, *clock, wrapper, facts, sta, *selected.context_id, 0.0, {loose_limit, loose_limit});
   ASSERT_TRUE(single);
-  const auto preserved = std::ranges::find(single->branches, std::string{"selected"}, &Branch::net);
+  const auto preserved = std::ranges::find(single->branches, std::string{"selected"}, &Branch::netName);
   ASSERT_NE(preserved, single->branches.end());
-  ASSERT_NE(preserved->cell, nullptr);
-  EXPECT_EQ(preserved->cell->timing_arcs.size(), 2U);
+  ASSERT_NE(preserved->driverData().cell, nullptr);
+  EXPECT_EQ(preserved->driverData().cell->timing_arcs.size(), 2U);
   EXPECT_FALSE(preserved->edit_net);
   EXPECT_FALSE(preserved->resize);
 
@@ -1088,7 +1338,7 @@ TEST(UnifiedOpt, MaterializedMixedPolarityMuxSlewTriggersElectricalRepair)
   }
   const auto over = EvaluateClockState(design, *clock, wrapper, facts, sta, *repair.context_id, 0.0, {loose_limit, loose_limit});
   ASSERT_TRUE(over);
-  const auto gate = std::ranges::find(over->branches, std::string{"selected"}, &Branch::net);
+  const auto gate = std::ranges::find(over->branches, std::string{"selected"}, &Branch::netName);
   ASSERT_NE(gate, over->branches.end());
   EXPECT_TRUE(gate->edit_net);
   EXPECT_FALSE(gate->resize);
@@ -1122,18 +1372,18 @@ TEST(UnifiedOpt, RepricesEarlyAndLateArcWaveformsWithTheLeafReceiverConvention)
 
   const auto driver = fixture.stage(0U, 23);
   const auto endpoint = fixture.endpoint(driver, 123);
-  fixture.nodes[endpoint].receiver_cell = &receiver;
-  const icts::ClockLoad load{.access_geom = {.point = fixture.nodes[endpoint].input}, .pin_cap_pf = fixture.nodes[endpoint].pin_cap_pf};
-  const auto route = fixture.routing.measure(fixture.nodes[driver].output, std::span(&load, 1U));
+  fixture.nodes[endpoint].editInput().receiver_cell = &receiver;
+  const icts::ClockLoad load{.access_geom = {.point = fixture.nodes[endpoint].input}, .pin_cap_pf = fixture.nodes[endpoint].inputData().pin_cap_pf};
+  const auto route = fixture.routing.measure(fixture.nodes[driver].driverData().output, std::span(&load, 1U));
   ASSERT_TRUE(route);
   const auto original = FastStaDmpCeff::calcInputPortDelaySlew(0.05, route->elmore_ns[0], FastStaTransition::kRise, &receiver);
   fixture.nodes[endpoint].signal.arrival.fill(0.10 + original.wire_delay_ns);
   fixture.nodes[endpoint].signal.slew.fill(original.load_slew_ns);
-  fixture.nodes[endpoint].input_limit_ns = 0.07;
+  fixture.nodes[endpoint].editInput().input_limit_ns = 0.07;
   ClockTreeModel rejected(fixture.environment, fixture.nodes);
   EXPECT_FALSE(rejected.resize(driver, candidate, Objective::kCriticalDelay));
 
-  fixture.nodes[endpoint].input_limit_ns = 0.15;
+  fixture.nodes[endpoint].editInput().input_limit_ns = 0.15;
   ClockTreeModel legal(fixture.environment, fixture.nodes);
   ASSERT_TRUE(legal.resize(driver, candidate, Objective::kCriticalDelay));
   const auto early = FastStaDmpCeff::calcInputPortDelaySlew(0.09, route->elmore_ns[0], FastStaTransition::kRise, &receiver);
@@ -1197,7 +1447,7 @@ TEST(UnifiedOpt, RecoveryPreservesTheDirectedSkewOfTimedForks)
   tree.protectClockPaths(std::span(&setup, 1U), fixture.environment.target_ns);
   EXPECT_FALSE(tree.resize(resized, fixture.masters.front(), Objective::kDownsize));
   EXPECT_EQ(tree.window().max, initial.max);
-  EXPECT_EQ(tree.nodes()[resized].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[resized].driverData().cell, &fixture.masters[1].liberty);
   tree.protectClockPaths(std::span(&hold, 1U), fixture.environment.target_ns);
   EXPECT_TRUE(tree.resize(resized, fixture.masters.front(), Objective::kDownsize));
   EXPECT_EQ(tree.window().max, initial.max);
@@ -1223,7 +1473,7 @@ TEST(UnifiedOpt, RechecksEachAffectedPathWhenTheWorstPairAtAForkChanges)
   ClockTreeModel both(fixture.environment, fixture.nodes);
   both.protectClockPaths(paths, fixture.environment.target_ns);
   EXPECT_FALSE(both.resize(resized, fixture.masters.front(), Objective::kDownsize));
-  EXPECT_EQ(both.nodes()[resized].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(both.nodes()[resized].driverData().cell, &fixture.masters[1].liberty);
 }
 
 TEST(UnifiedOpt, ClockPathSlackUsesOppositeAnalysesAndClockSkewUsesMatchingAnalyses)
@@ -1254,6 +1504,107 @@ TEST(UnifiedOpt, WideForkProtectsAPairThatLosesClockAndDataMargin)
   EXPECT_TRUE(path.preservesAtCheckpoint(next, 0.08));
 }
 
+TEST(UnifiedOpt, LocalEditorEnforcesDivergentForkBoundMatchingCheckpoint)
+{
+  TreeFixture fixture;
+  const auto left = fixture.stage(0U, 23, 1U);
+  const auto resized = fixture.stage(left, 43, 1U);
+  const auto launch = fixture.endpoint(resized, 43, 0.01, 0.02);
+  // A slow sibling under the same fork leg widens fork_bound_ns above target_ns
+  // while (launch, capture) itself sits strictly below target_ns (negative skew).
+  fixture.endpoint(fixture.stage(left, 63, 1U), 63, 0.01, 0.25);
+  const auto right = fixture.stage(0U, 83, 1U);
+  const auto capture = fixture.endpoint(fixture.stage(right, 103), 103, 0.01, 0.08);
+  const ClockPathBudget check{.late = launch, .early = capture, .slack_at_zero_skew_ns = 0.50, .timing = {}};
+
+  for (const auto objective : {Objective::kDownsize, Objective::kEarlyDownsize, Objective::kBalance}) {
+    SCOPED_TRACE(static_cast<int>(objective));
+    ClockTreeModel unprotected(fixture.environment, fixture.nodes);
+    ASSERT_TRUE(unprotected.resize(resized, fixture.masters.front(), objective));
+
+    ClockTreeModel protected_tree(fixture.environment, fixture.nodes);
+    protected_tree.protectClockPaths(std::span(&check, 1U), fixture.environment.target_ns);
+    EXPECT_FALSE(protected_tree.resize(resized, fixture.masters.front(), objective));
+    EXPECT_EQ(protected_tree.nodes()[resized].driverData().cell, &fixture.masters[1].liberty);
+  }
+}
+
+TEST(UnifiedOpt, SequentialPaddingClosesWideForkAndDropsUnfinishedPadding)
+{
+  TreeFixture fixture;
+  fixture.masters.back().liberty.area_um2 = 35.0;
+  const auto left_carrier = fixture.stage(0U, 103);
+  const auto right_carrier = fixture.stage(0U, 503);
+  fixture.nodes[left_carrier].reconnect = fixture.nodes[right_carrier].reconnect = false;
+  const auto left = fixture.stage(left_carrier, 403);
+  const auto launch = fixture.endpoint(fixture.stage(left, 423), 423);
+  fixture.endpoint(fixture.stage(left, 443), 443, 0.01, 0.02);
+  const auto right = fixture.stage(right_carrier, 603);
+  fixture.endpoint(fixture.stage(right, 623), 623, 0.01, 0.03);
+  const auto capture = fixture.endpoint(fixture.stage(right, 643), 643, 0.01, 0.06);
+  const auto late = fixture.stage(0U, 803, fixture.masters.size() - 1U);
+  fixture.endpoint(late, 803, 0.01, 0.40);
+  for (auto& node : fixture.nodes) {
+    node.move = node.resize = false;
+  }
+  const ClockPathBudget check{.late = launch, .early = capture, .slack_at_zero_skew_ns = 0.50, .timing = {}};
+  ClockTreeModel tree(fixture.environment, fixture.nodes);
+  tree.protectClockPaths(std::span(&check, 1U), fixture.environment.target_ns);
+  const double unlimited = std::numeric_limits<double>::infinity();
+  auto trial = tree;
+  ASSERT_TRUE(trial.insert(left_carrier, std::span(&left, 1U), {203, 101}, Objective::kPadding, unlimited));
+  EXPECT_GT(trial.window().skew(), fixture.environment.target_ns);
+  EXPECT_FALSE(trial.preservesPaddedClockPaths());
+  const double one_stage = trial.area();
+  ASSERT_TRUE(trial.insert(right_carrier, std::span(&right, 1U), {553, 101}, Objective::kPadding, unlimited));
+  EXPECT_LE(trial.window().skew(), fixture.environment.target_ns + kTimingEpsilonNs);
+  EXPECT_TRUE(trial.preservesPaddedClockPaths());
+
+  auto limited = tree;
+  BalanceClockSkew(limited, one_stage);
+  EXPECT_EQ(limited.edits(), 0U);
+  EXPECT_TRUE(limited.preservesPaddedClockPaths());
+
+  BalanceClockSkew(tree, unlimited);
+  EXPECT_EQ(tree.edits(), 2U);
+  EXPECT_LE(tree.window().skew(), fixture.environment.target_ns + kTimingEpsilonNs);
+  EXPECT_TRUE(tree.preservesPaddedClockPaths());
+}
+
+TEST(UnifiedOpt, ExcludeRefinementCulpritsPinpointsClockPathViolations)
+{
+  TreeFixture fixture;
+  const auto bad_branch = fixture.stage(0U, 23, 1U);
+  const auto launch = fixture.endpoint(bad_branch, 23, 0.01, 0.04);
+  const auto capture = fixture.endpoint(fixture.stage(0U, 43, 1U), 43, 0.01, 0.08);
+  const auto unrelated = fixture.stage(0U, 63, 1U);
+  fixture.endpoint(unrelated, 63, 0.01, 0.05);
+
+  ClockEvalState before;
+  before.branches = fixture.nodes;
+  before.endpoints.valid = 0xFU;
+  before.endpoints.min = {0.0, 0.0, 0.04, 0.04};
+  before.endpoints.max = {0.0, 0.0, 0.08, 0.08};
+  before.clock_paths = {{.late = launch,
+                         .early = capture,
+                         .late_edge = 0U,
+                         .early_edge = 0U,
+                         .slack_at_zero_skew_ns = 0.50,
+                         .timing = {.skew_ns = -0.04, .slack_ns = 0.54},
+                         .fork_bound_ns = 0.12}};
+  ClockEvalState after = before;
+  after.clock_paths[0].timing = {.skew_ns = -0.02, .slack_ns = 0.52};
+  after.clock_paths[0].fork_bound_ns = 0.12;
+
+  std::vector<ClockTreeEdit> edits{
+      {.kind = EditKind::kResize, .objective = Objective::kFinalDownsize, .target = bad_branch, .direct_nodes = {bad_branch}, .upstream_parent = 0U},
+      {.kind = EditKind::kResize, .objective = Objective::kFinalDownsize, .target = unrelated, .direct_nodes = {unrelated}, .upstream_parent = 0U},
+  };
+  ExcludeRefinementCulprits(edits, before, after, 0.08 + kTimingEpsilonNs, 0.08 + kTimingEpsilonNs, true, 0.08);
+  ASSERT_EQ(edits.size(), 1U);
+  EXPECT_EQ(edits.front().target, unrelated);
+}
+
 TEST(UnifiedOpt, StrengthensEqualSubtreesAsOneCut)
 {
   TreeFixture fixture;
@@ -1269,8 +1620,8 @@ TEST(UnifiedOpt, StrengthensEqualSubtreesAsOneCut)
   EXPECT_FALSE(tree.resize(right, fixture.masters[1], Objective::kCriticalDelay));
 
   tree.strengthenDelayCuts();
-  EXPECT_EQ(tree.nodes()[left].cell, &fixture.masters[1].liberty);
-  EXPECT_EQ(tree.nodes()[right].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[left].driverData().cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[right].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_EQ(tree.edits(), 1U);
   EXPECT_EQ(tree.sizingEdits(), 2U);
   EXPECT_LT(tree.window().latest(), before);
@@ -1289,8 +1640,8 @@ TEST(UnifiedOpt, RejectsCutWhenAreaOutweighsDelayGain)
   const auto area = tree.area();
 
   tree.strengthenDelayCuts();
-  EXPECT_EQ(tree.nodes()[left].cell, &fixture.masters[0].liberty);
-  EXPECT_EQ(tree.nodes()[right].cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(tree.nodes()[left].driverData().cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(tree.nodes()[right].driverData().cell, &fixture.masters[0].liberty);
   EXPECT_EQ(tree.window().min, before.min);
   EXPECT_EQ(tree.window().max, before.max);
   EXPECT_NEAR(tree.window(left_sink).latest(), before.latest(), kTolerance);
@@ -1304,7 +1655,7 @@ TEST(UnifiedOpt, RejectedCutProbesDoNotCountSizingEdits)
 {
   TreeFixture fixture;
   fixture.masters[1].liberty.input_cap_pf = 0.025;
-  fixture.nodes[0].cap_limit_pf = 0.04;
+  fixture.nodes[0].editDriver().cap_limit_pf = 0.04;
   const auto left = fixture.stage(0U);
   const auto right = fixture.stage(0U, 23);
   fixture.endpoint(left);
@@ -1320,8 +1671,8 @@ TEST(UnifiedOpt, RejectedCutProbesDoNotCountSizingEdits)
 
   EXPECT_EQ(tree.edits(), 0U);
   EXPECT_EQ(tree.sizingEdits(), 0U);
-  EXPECT_EQ(tree.nodes()[left].cell, &fixture.masters[0].liberty);
-  EXPECT_EQ(tree.nodes()[right].cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(tree.nodes()[left].driverData().cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(tree.nodes()[right].driverData().cell, &fixture.masters[0].liberty);
 }
 
 TEST(UnifiedOpt, OrientationPolishCountsOnlyPhysicalEdits)
@@ -1330,17 +1681,17 @@ TEST(UnifiedOpt, OrientationPolishCountsOnlyPhysicalEdits)
   auto rows = placement();
   rows.rows.front().orientation = CellOrientation::kFN;
   fixture.environment.placement = LocalLegalization::prepareCellEnvironment(rows);
-  fixture.nodes[0].output = {103, 101};
+  fixture.nodes[0].editDriver().output = {103, 101};
   const auto stage = fixture.stage(0U, 83);
   fixture.endpoint(stage, 63);
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   tree.trackSizingEdits();
-  const auto origin = tree.nodes()[stage].placement->origin;
+  const auto origin = tree.nodes()[stage].driverData().placement->origin;
 
   ASSERT_TRUE(tree.move(stage, {81, 101}, CellOrientation::kFN, Objective::kPolish));
 
-  EXPECT_EQ(tree.nodes()[stage].placement->origin, origin);
-  EXPECT_EQ(tree.nodes()[stage].placement->orientation, CellOrientation::kFN);
+  EXPECT_EQ(tree.nodes()[stage].driverData().placement->origin, origin);
+  EXPECT_EQ(tree.nodes()[stage].driverData().placement->orientation, CellOrientation::kFN);
   EXPECT_EQ(tree.edits(), 1U);
   EXPECT_EQ(tree.sizingEdits(), 0U);
 }
@@ -1377,8 +1728,8 @@ TEST(UnifiedOpt, CutContinuesBelowBalancingStage)
   ASSERT_TRUE(tree.canResize(balancing, fixture.masters[1]));
 
   tree.strengthenDelayCuts();
-  EXPECT_EQ(tree.nodes()[balancing].cell, &fixture.masters[0].liberty);
-  EXPECT_EQ(tree.nodes()[child].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[balancing].driverData().cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(tree.nodes()[child].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_EQ(tree.edits(), 1U);
 }
 
@@ -1396,8 +1747,8 @@ TEST(UnifiedOpt, CutSkipsStageWithoutALegalPose)
   ASSERT_TRUE(tree.canResize(blocked, fixture.masters[2]));
 
   tree.strengthenDelayCuts();
-  EXPECT_EQ(tree.nodes()[blocked].cell, &fixture.masters[1].liberty);
-  EXPECT_EQ(tree.nodes()[editable].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[blocked].driverData().cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[editable].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_EQ(tree.edits(), 1U);
   EXPECT_LT(tree.window().latest(), before);
 }
@@ -1449,7 +1800,7 @@ TEST(UnifiedOpt, ShortensUnaryAndTwoLoadChainsAndUpsizesCriticalLeaf)
   OptimizeClockDelay(tree);
   EXPECT_FALSE(tree.nodes()[unary].active);
   EXPECT_FALSE(tree.nodes()[fork].active);
-  EXPECT_EQ(tree.nodes()[critical].cell->cell_master, "strong");
+  EXPECT_EQ(tree.nodes()[critical].driverData().cell->cell_master, "strong");
   EXPECT_TRUE(tree.nodes()[critical].active);
   EXPECT_TRUE(tree.leaf(critical));
   EXPECT_LT(tree.window().latest(), before - 0.19);
@@ -1475,8 +1826,128 @@ TEST(UnifiedOpt, RecoversEarlyStrengthAndMergesUnderfilledTrunks)
   RecoverClockArea(tree);
   EXPECT_NEAR(tree.window().latest(), before, kTolerance);
   EXPECT_LT(tree.area(), area);
-  EXPECT_EQ(tree.nodes()[strong].cell->cell_master, "weak");
+  EXPECT_EQ(tree.nodes()[strong].driverData().cell->cell_master, "weak");
   EXPECT_FALSE(tree.nodes()[strong].active && tree.nodes()[opposite].active);
+}
+
+TEST(UnifiedOpt, AreaRecoveryMergesATrunkAboveHalfFanout)
+{
+  for (const bool final_recovery : {false, true}) {
+    SCOPED_TRACE(final_recovery);
+    TreeFixture fixture;
+    const auto donor = fixture.stage(0U, 23);
+    const auto keeper = fixture.stage(0U, 43);
+    fixture.nodes[donor].editDriver().fanout_limit = fixture.nodes[keeper].editDriver().fanout_limit = 4U;
+    fixture.nodes[keeper].remove = false;
+    const std::array moved{fixture.stage(donor, 63), fixture.stage(donor, 83), fixture.stage(donor, 103)};
+    const auto retained = fixture.stage(keeper, 123);
+    for (const auto child : moved) {
+      fixture.endpoint(child, fixture.nodes[child].driverData().output.get_x());
+    }
+    fixture.endpoint(retained, 123);
+    const auto late = fixture.stage(0U, 143);
+    fixture.endpoint(late, 143, 0.01, 0.4);
+    ClockTreeModel tree(fixture.environment, fixture.nodes);
+    const auto before = tree.window();
+    const double area = tree.area();
+
+    const auto& stage = tree.nodes()[donor];
+    ASSERT_GT(stage.driverData().children.size(), stage.driverData().fanout_limit / 2U);
+    RecoverClockArea(tree, final_recovery);
+    EXPECT_FALSE(tree.nodes()[donor].active);
+    EXPECT_EQ(tree.nodes()[keeper].driverData().children.size(), tree.nodes()[keeper].driverData().fanout_limit);
+    for (const auto child : moved) {
+      EXPECT_EQ(tree.nodes()[child].parent, keeper);
+    }
+    EXPECT_LT(tree.area(), area);
+    EXPECT_NEAR(tree.window().latest(), before.latest(), kTolerance);
+    EXPECT_LE(tree.window().skew(), before.skew() + kTolerance);
+  }
+}
+
+TEST(UnifiedOpt, DownsizesATrunkWithinItsOwnWorkpointAndReceiverAndTimingLimits)
+{
+  for (const auto objective : {Objective::kDownsize, Objective::kFinalDownsize}) {
+    SCOPED_TRACE(static_cast<int>(objective));
+    TreeFixture fixture;
+    auto& weak = fixture.masters.front().liberty;
+    for (auto& table : weak.timing_arc.slew_tables) {
+      for (std::size_t input = 0; input < table.axes[0].values.size(); ++input) {
+        for (std::size_t load = 0; load < table.axes[1].values.size(); ++load) {
+          table.values[input * table.axes[1].values.size() + load] = 0.08 + 0.25 * table.axes[0].values[input] + 0.2 * table.axes[1].values[load];
+        }
+      }
+    }
+    const auto timing = StageTimingModel::calibrate(fixture.masters, fixture.routing.rc(), fixture.environment.cap_limit_pf, fixture.environment.slew_limit_ns);
+    ASSERT_TRUE(timing.has_value());
+    fixture.environment.timing = &*timing;
+    fixture.environment.robust_slew_limit_ns = timing->robustSlewLimit();
+    const auto focus = fixture.stage(0U, 23, 1U);
+    const auto receiver = fixture.stage(focus, 43, 1U);
+    const auto endpoint = fixture.endpoint(receiver, 43);
+    const auto sibling = fixture.stage(0U, 63, 1U);
+    fixture.endpoint(sibling, 63, 0.01, 0.25);
+    ClockTreeModel tree(fixture.environment, fixture.nodes);
+    const auto before = tree.window();
+    const auto area = tree.area();
+
+    ASSERT_TRUE(tree.resize(focus, fixture.masters.front(), objective));
+    EXPECT_EQ(tree.nodes()[focus].driverData().cell, &weak);
+    EXPECT_GT(tree.lateOutputSlew(focus), timing->robustSlewLimit());
+    EXPECT_LE(tree.lateOutputSlew(focus), tree.stageSlewLimit(focus));
+    EXPECT_LE(tree.nodes()[receiver].signal.electricalSlew().values[2], tree.nodes()[receiver].inputLimitNs(false));
+    EXPECT_LE(tree.nodes()[focus].driverData().full_track_trunk_load_pf, tree.nodes()[focus].driverData().cap_limit_pf);
+    EXPECT_LT(tree.area(), area);
+    EXPECT_NEAR(tree.window().latest(), before.latest(), kTolerance);
+    EXPECT_LE(tree.window().skew(), before.skew() + kTolerance);
+
+    fixture.nodes[receiver].editInput().input_limit_ns = 0.08;
+    ClockTreeModel tight_receiver(fixture.environment, fixture.nodes);
+    EXPECT_FALSE(tight_receiver.resize(focus, fixture.masters.front(), objective));
+    fixture.nodes[receiver].editInput().input_limit_ns = fixture.environment.slew_limit_ns;
+    fixture.nodes[endpoint].signal.arrival.fill(0.4);
+    ClockTreeModel critical(fixture.environment, fixture.nodes);
+    EXPECT_EQ(critical.window(focus).latest(), critical.window().latest());
+    EXPECT_FALSE(critical.resize(focus, fixture.masters.front(), objective));
+  }
+}
+
+TEST(UnifiedOpt, AreaRecoveryRejectsTrunkResizeAboveTheCandidateFullTrackCap)
+{
+  TreeFixture fixture;
+  auto& weak = fixture.masters.front().liberty;
+  weak.output_cap_limit_pf = 0.12;
+  ClockWireTechnology technology;
+  technology.dbu_per_um = fixture.routing.rc().dbu_per_um;
+  technology.layers.resize(1);
+  technology.layers.front().horizontal = true;
+  technology.layers.front().preferred_pitch_dbu = 20;
+  technology.layers.front().edge_capacitance_pf_per_um = 0.002;
+  const std::array signals{ClockWireRect{3000, 1000, 3200, 1200}};
+  const auto occupancy = ClockWireOccupancyMap::build({0, 0, 3200, 1600}, signals, technology);
+  ASSERT_TRUE(occupancy.has_value());
+  auto rc = fixture.routing.rc();
+  rc.coupling_layer = DescribeClockWireCoupling(technology, 0);
+  rc.metal_width_um = 0.1;
+  const RouteEstimator routing(rc, {}, {}, std::make_shared<const ClockWireOccupancyMap>(*occupancy));
+  fixture.environment.routing = &routing;
+  const auto timing = StageTimingModel::calibrate(fixture.masters, rc, fixture.environment.cap_limit_pf, fixture.environment.slew_limit_ns);
+  ASSERT_TRUE(timing.has_value());
+  fixture.environment.timing = &*timing;
+  const auto focus = fixture.stage(0U, 23, 1U);
+  const auto receiver = fixture.stage(focus, 2023);
+  fixture.endpoint(receiver, 2023);
+  const auto late = fixture.stage(0U, 43);
+  fixture.endpoint(late, 43, 0.01, 0.4);
+  ClockTreeModel tree(fixture.environment, fixture.nodes);
+  const auto& trunk = tree.nodes()[focus];
+  EXPECT_LT(std::max(trunk.driverData().cap_pf, trunk.driverData().timing_cap_pf), weak.output_cap_limit_pf);
+  EXPECT_GT(trunk.driverData().full_track_trunk_load_pf, weak.output_cap_limit_pf);
+  EXPECT_LE(trunk.driverData().full_track_trunk_load_pf, trunk.driverData().cap_limit_pf);
+  const double area = tree.area();
+  EXPECT_FALSE(tree.resize(focus, fixture.masters.front(), Objective::kFinalDownsize));
+  EXPECT_EQ(tree.area(), area);
+  EXPECT_EQ(tree.nodes()[focus].driverData().cell, &fixture.masters[1].liberty);
 }
 
 TEST(UnifiedOpt, RecoveryRejectsNoncriticalMergeAboveTheExactCoupledCapLimit)
@@ -1493,20 +1964,20 @@ TEST(UnifiedOpt, RecoveryRejectsNoncriticalMergeAboveTheExactCoupledCapLimit)
   fixture.endpoint(right, 16003);
   const auto late = fixture.stage(0U, 3, 0U, 0.3);
   fixture.endpoint(late, 3);
-  fixture.nodes[first].cap_limit_pf = fixture.nodes[second].cap_limit_pf = 0.14;
+  fixture.nodes[first].editDriver().cap_limit_pf = fixture.nodes[second].editDriver().cap_limit_pf = 0.14;
 
   ClockTreeModel control(fixture.environment, fixture.nodes);
   RecoverClockArea(control);
   ASSERT_NE(control.nodes()[first].active, control.nodes()[second].active);
   const auto retained = control.nodes()[first].active ? first : second;
-  const double margin = fixture.nodes[retained].cap_limit_pf;
-  EXPECT_LT(control.nodes()[retained].cap_pf, margin);
+  const double margin = fixture.nodes[retained].driverData().cap_limit_pf;
+  EXPECT_LT(control.nodes()[retained].driverData().cap_pf, margin);
 
   fixture.environment.routing = &coupled;
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   for (const auto trunk : {first, second}) {
     ASSERT_GT(tree.window().latest() - tree.window(trunk).latest(), tree.environment().target_ns);
-    ASSERT_LT(tree.nodes()[trunk].timing_cap_pf, margin);
+    ASSERT_LT(tree.nodes()[trunk].driverData().timing_cap_pf, margin);
   }
   RecoverClockArea(tree);
   EXPECT_TRUE(tree.nodes()[first].active);
@@ -1569,11 +2040,11 @@ TEST(UnifiedOpt, LibrarySlewCeilingRejectsCliffDownsizeAndTriggersElectricalReli
 
   const auto risky = fixture.stage(0U);
   const auto receiver = fixture.endpoint(risky, 3, 0.12);
-  fixture.nodes[receiver].input_limit_ns = margins->robust_slew_limit_ns;
-  fixture.nodes[risky].output_slew.values.fill(0.25);
+  fixture.nodes[receiver].editInput().input_limit_ns = margins->robust_slew_limit_ns;
+  fixture.nodes[risky].editDriver().output_slew.values.fill(0.25);
   const auto with_headroom = fixture.stage(0U);
   fixture.endpoint(with_headroom, 3, 0.12, -0.1);
-  fixture.nodes[with_headroom].output_slew.values.fill(0.25);
+  fixture.nodes[with_headroom].editDriver().output_slew.values.fill(0.25);
   const auto early_floor = fixture.stage(0U);
   fixture.endpoint(early_floor, 3, 0.01, -0.15);
   const auto late = fixture.stage(0U);
@@ -1581,18 +2052,18 @@ TEST(UnifiedOpt, LibrarySlewCeilingRejectsCliffDownsizeAndTriggersElectricalReli
   fixture.endpoint(late, 3, 0.01, 0.075);
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   EXPECT_GT(tree.utilization(risky), 1.0);
-  EXPECT_LT(tree.nodes()[risky].cap_pf, tree.nodes()[risky].cap_limit_pf);
+  EXPECT_LT(tree.nodes()[risky].driverData().cap_pf, tree.nodes()[risky].driverData().cap_limit_pf);
   EXPECT_GT(tree.window().latest() - tree.window(risky).latest(), fixture.environment.target_ns);
   const auto latest = tree.window().latest();
   EXPECT_GT(latest - tree.window(with_headroom).latest(), tree.lateOutputSlew(with_headroom) - margins->robust_slew_limit_ns);
   OptimizeClockDelay(tree);
   EXPECT_LE(tree.window().latest(), latest + kTimingEpsilonNs);
   EXPECT_LE(tree.lateOutputSlew(with_headroom), margins->robust_slew_limit_ns);
-  EXPECT_EQ(tree.nodes()[risky].cell->cell_master, "strong");
-  EXPECT_LE(tree.nodes()[risky].output_slew.values[2], margins->robust_slew_limit_ns);
+  EXPECT_EQ(tree.nodes()[risky].driverData().cell->cell_master, "strong");
+  EXPECT_LE(tree.nodes()[risky].driverData().output_slew.values[2], margins->robust_slew_limit_ns);
   EXPECT_FALSE(tree.resize(risky, fixture.masters.front(), Objective::kDownsize));
   RecoverClockArea(tree);
-  EXPECT_EQ(tree.nodes()[risky].cell->cell_master, "strong");
+  EXPECT_EQ(tree.nodes()[risky].driverData().cell->cell_master, "strong");
 }
 
 TEST(UnifiedOpt, FamilySlewReliefMovesAnExistingDriverWithoutSplittingALegalBranch)
@@ -1606,8 +2077,8 @@ TEST(UnifiedOpt, FamilySlewReliefMovesAnExistingDriverWithoutSplittingALegalBran
   const auto focus = fixture.stage(0U);
   fixture.endpoint(focus, 3203);
   const auto far = fixture.endpoint(focus, 7203);
-  fixture.nodes[focus].cap_pf = 0.092;
-  fixture.nodes[focus].output_slew.values.fill(0.214);
+  fixture.nodes[focus].editDriver().cap_pf = 0.092;
+  fixture.nodes[focus].editDriver().output_slew.values.fill(0.214);
   const auto late = fixture.stage(0U, 43);
   fixture.endpoint(late, 43, 0.01, 0.2);
   const auto before_count = fixture.nodes.size();
@@ -1615,11 +2086,11 @@ TEST(UnifiedOpt, FamilySlewReliefMovesAnExistingDriverWithoutSplittingALegalBran
   ClockTreeModel movable(fixture.environment, fixture.nodes);
   const auto original_slew = movable.lateOutputSlew(focus);
   const auto original_area = movable.area();
-  const auto original_output = movable.nodes()[focus].output;
+  const auto original_output = movable.nodes()[focus].driverData().output;
   EXPECT_GT(original_slew, fixture.environment.robust_slew_limit_ns);
   EXPECT_LE(movable.utilization(focus, false), 1.0);
   OptimizeClockDelay(movable);
-  EXPECT_NE(movable.nodes()[focus].output, original_output);
+  EXPECT_NE(movable.nodes()[focus].driverData().output, original_output);
   EXPECT_LT(movable.lateOutputSlew(focus), original_slew);
   EXPECT_EQ(movable.nodes().size(), before_count);
   EXPECT_DOUBLE_EQ(movable.area(), original_area);
@@ -1656,13 +2127,13 @@ TEST(UnifiedOpt, FamilySlewReliefResizesBeforeMovingAndStopsAtTheCeiling)
     const auto focus = fixture.stage(0U);
     fixture.endpoint(focus, 3203);
     fixture.endpoint(focus, 7203);
-    fixture.nodes[focus].cap_pf = 0.092;
-    fixture.nodes[focus].output_slew.values.fill(0.214);
+    fixture.nodes[focus].editDriver().cap_pf = 0.092;
+    fixture.nodes[focus].editDriver().output_slew.values.fill(0.214);
     const auto late = fixture.stage(0U, 43);
     fixture.endpoint(late, 43, 0.01, 0.2);
     fixture.nodes[late].resize = false;
     const auto count = fixture.nodes.size();
-    const auto original_output = fixture.nodes[focus].output;
+    const auto original_output = fixture.nodes[focus].driverData().output;
 
     ClockTreeModel movable(fixture.environment, fixture.nodes);
     ASSERT_GT(movable.lateOutputSlew(focus), ceiling);
@@ -1672,8 +2143,8 @@ TEST(UnifiedOpt, FamilySlewReliefResizesBeforeMovingAndStopsAtTheCeiling)
     ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
     OptimizeClockDelay(tree);
     const auto& expected = fixture.masters[ceiling == 0.16 ? 2U : 3U].liberty;
-    EXPECT_EQ(tree.nodes()[focus].cell, &expected);
-    EXPECT_EQ(tree.nodes()[focus].output, original_output);
+    EXPECT_EQ(tree.nodes()[focus].driverData().cell, &expected);
+    EXPECT_EQ(tree.nodes()[focus].driverData().output, original_output);
     EXPECT_LE(tree.lateOutputSlew(focus), ceiling);
     EXPECT_EQ(tree.nodes().size(), count);
     EXPECT_DOUBLE_EQ(tree.area(), expected.area_um2 + fixture.masters.front().liberty.area_um2);
@@ -1699,7 +2170,7 @@ TEST(UnifiedOpt, RecoveryEnforcesHardSlewCeilingWithLateSlack)
 
   EXPECT_FALSE(tree.resize(early, fixture.masters.front(), Objective::kDownsize));
   EXPECT_FALSE(tree.resize(early, fixture.masters.front(), Objective::kRecovery));
-  EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[early].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_NEAR(tree.lateOutputSlew(early), 0.05, kTolerance);
   EXPECT_TRUE(tree.resize(light, fixture.masters.front(), Objective::kDownsize));
   EXPECT_LT(tree.lateOutputSlew(light), fixture.environment.robust_slew_limit_ns);
@@ -1726,11 +2197,11 @@ TEST(UnifiedOpt, LateWireDominatedStagesKeepNominalSlewMargin)
   fixture.endpoint(pin_loaded, 23, 0.05, 0.035);
   const auto latest = fixture.stage(0U, 43, 1U);
   fixture.endpoint(latest, 43, 0.01, 0.135);
-  fixture.nodes[loaded].cap_pf = 0.05;
+  fixture.nodes[loaded].editDriver().cap_pf = 0.05;
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
 
   EXPECT_FALSE(tree.resize(loaded, fixture.masters.front(), Objective::kDownsize));
-  EXPECT_EQ(tree.nodes()[loaded].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[loaded].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_TRUE(tree.resize(pin_loaded, fixture.masters.front(), Objective::kDownsize));
 }
 
@@ -1756,10 +2227,10 @@ TEST(UnifiedOpt, SecondDelayPassFundsTheBestCouplingSensitivityUpgradeRegardless
   }
   const auto weak_wire = fixture.stage(0U);
   fixture.endpoint(weak_wire, 4003, 0.01, 0.15);
-  fixture.nodes[weak_wire].cap_pf = 0.05;
+  fixture.nodes[weak_wire].editDriver().cap_pf = 0.05;
   const auto strong_wire = fixture.stage(0U, 23, 1U);
   fixture.endpoint(strong_wire, 2023, 0.01, 0.195);
-  fixture.nodes[strong_wire].cap_pf = 0.03;
+  fixture.nodes[strong_wire].editDriver().cap_pf = 0.03;
   const auto weak_pin = fixture.stage(0U, 43);
   fixture.endpoint(weak_pin, 43, 0.09, 0.12);
   const auto funding = fixture.stage(0U, 63, 2U);
@@ -1792,10 +2263,10 @@ TEST(UnifiedOpt, SecondDelayPassFundsTheBestCouplingSensitivityUpgradeRegardless
     EXPECT_DOUBLE_EQ(pin_response->delay_penalty_ns, 0.0);
 
     const auto result = OptimizeClockDelay(candidate, true);
-    EXPECT_EQ(candidate.nodes()[weak_wire].cell, &fixture.masters[2].liberty);
-    EXPECT_EQ(candidate.nodes()[strong_wire].cell, &fixture.masters[1].liberty);
-    EXPECT_EQ(candidate.nodes()[weak_pin].cell, &fixture.masters[0].liberty);
-    EXPECT_EQ(candidate.nodes()[funding].cell, &fixture.masters[0].liberty);
+    EXPECT_EQ(candidate.nodes()[weak_wire].driverData().cell, &fixture.masters[2].liberty);
+    EXPECT_EQ(candidate.nodes()[strong_wire].driverData().cell, &fixture.masters[1].liberty);
+    EXPECT_EQ(candidate.nodes()[weak_pin].driverData().cell, &fixture.masters[0].liberty);
+    EXPECT_EQ(candidate.nodes()[funding].driverData().cell, &fixture.masters[0].liberty);
     EXPECT_EQ(result.funding_downsizes, 1U);
     EXPECT_EQ(result.sensitivity_upsizes, 1U);
     EXPECT_NEAR(result.freed_area_um2, result.spent_area_um2, kTolerance);
@@ -1832,8 +2303,8 @@ TEST(UnifiedOpt, SecondDelayCheckpointCanSizeForCouplingAfterMeetingSkew)
   constexpr NodeId port = 0U;
   constexpr int wire_length_um = 40;
   const auto driver = fixture.stage(port);
-  const auto sink = fixture.endpoint(driver, fixture.nodes[driver].output.get_x() + wire_length_um * dbu_per_um);
-  fixture.nodes[driver].cap_pf = fixture.nodes[sink].pin_cap_pf + wire_length_um * wire_cap_per_um;
+  const auto sink = fixture.endpoint(driver, fixture.nodes[driver].driverData().output.get_x() + wire_length_um * dbu_per_um);
+  fixture.nodes[driver].editDriver().cap_pf = fixture.nodes[sink].inputData().pin_cap_pf + wire_length_um * wire_cap_per_um;
 
   const ClockTreeModel baseline(fixture.environment, fixture.nodes);
   ASSERT_FALSE(ExceedsSkewTarget(baseline.window(), fixture.environment.target_ns));
@@ -1845,7 +2316,7 @@ TEST(UnifiedOpt, SecondDelayCheckpointCanSizeForCouplingAfterMeetingSkew)
 
   ClockTreeModel without_allowance(fixture.environment, fixture.nodes, baseline.area());
   EXPECT_EQ(RecoverCouplingMargin(without_allowance).sensitivity_upsizes, 0U);
-  EXPECT_EQ(without_allowance.nodes()[driver].cell, &weak);
+  EXPECT_EQ(without_allowance.nodes()[driver].driverData().cell, &weak);
   EXPECT_DOUBLE_EQ(without_allowance.area(), baseline.area());
 
   const double area_ceiling = baseline.area() + (strong.area_um2 - weak.area_um2);
@@ -1853,7 +2324,7 @@ TEST(UnifiedOpt, SecondDelayCheckpointCanSizeForCouplingAfterMeetingSkew)
   const auto sizing = RecoverCouplingMargin(tree);
   EXPECT_EQ(sizing.sensitivity_upsizes, 1U);
   EXPECT_GT(sizing.sensitivity_reduced_ns, kTimingEpsilonNs);
-  EXPECT_EQ(tree.nodes()[driver].cell, &strong);
+  EXPECT_EQ(tree.nodes()[driver].driverData().cell, &strong);
   EXPECT_LE(tree.area(), area_ceiling);
   EXPECT_LE(tree.window().latest(), baseline.window().latest() + kTimingEpsilonNs);
   EXPECT_FALSE(ExceedsSkewTarget(tree.window(), fixture.environment.target_ns));
@@ -1878,10 +2349,10 @@ TEST(UnifiedOpt, CouplingSizingRanksByEfficiencyWithinTheThreatClass)
     }
     const auto threat = fixture.stage(0U, 3);
     fixture.endpoint(threat, 2003, 0.01, 0.14);
-    fixture.nodes[threat].cap_pf = 0.03;
+    fixture.nodes[threat].editDriver().cap_pf = 0.03;
     const auto higher_efficiency = fixture.stage(0U, 23);
     fixture.endpoint(higher_efficiency, 4023, 0.01, both_threaten ? 0.12 : 0.09);
-    fixture.nodes[higher_efficiency].cap_pf = 0.05;
+    fixture.nodes[higher_efficiency].editDriver().cap_pf = 0.05;
     const auto floor = fixture.stage(0U, 43);
     fixture.endpoint(floor, 43, 0.01, -0.03);
     const auto frontier = fixture.stage(0U, 63);
@@ -1911,8 +2382,8 @@ TEST(UnifiedOpt, CouplingSizingRanksByEfficiencyWithinTheThreatClass)
     const auto result = OptimizeClockDelay(candidate, true);
     EXPECT_EQ(result.sensitivity_upsizes, 1U);
     EXPECT_DOUBLE_EQ(result.spent_area_um2, single_resize_area);
-    EXPECT_EQ(candidate.nodes()[threat].cell, &fixture.masters[both_threaten ? 0U : 1U].liberty);
-    EXPECT_EQ(candidate.nodes()[higher_efficiency].cell, &fixture.masters[both_threaten ? 1U : 0U].liberty);
+    EXPECT_EQ(candidate.nodes()[threat].driverData().cell, &fixture.masters[both_threaten ? 0U : 1U].liberty);
+    EXPECT_EQ(candidate.nodes()[higher_efficiency].driverData().cell, &fixture.masters[both_threaten ? 1U : 0U].liberty);
   }
 }
 
@@ -1956,14 +2427,14 @@ TEST(UnifiedOpt, CouplingResizeAllowsSiblingDelayOnTheNonLimitingEdge)
   fixture.nodes[latest_sink].signal.arrival[2] += 0.06;
   ClockTreeModel ordinary(fixture.environment, fixture.nodes);
   EXPECT_FALSE(ordinary.resize(threat, fixture.masters[1], Objective::kLoadedSlewMargin));
-  EXPECT_EQ(ordinary.nodes()[threat].cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(ordinary.nodes()[threat].driverData().cell, &fixture.masters[0].liberty);
   fixture.nodes[latest_sink].signal.arrival[2] -= 0.06;
 
   const ClockTreeModel uncapped(fixture.environment, fixture.nodes);
-  fixture.nodes[parent].cap_limit_pf = uncapped.nodes()[parent].timing_cap_pf;
+  fixture.nodes[parent].editDriver().cap_limit_pf = uncapped.nodes()[parent].driverData().timing_cap_pf;
   ClockTreeModel capped(fixture.environment, std::move(fixture.nodes));
   EXPECT_FALSE(capped.resize(threat, fixture.masters[1], Objective::kLoadedSlewMargin));
-  EXPECT_EQ(capped.nodes()[threat].cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(capped.nodes()[threat].driverData().cell, &fixture.masters[0].liberty);
   EXPECT_DOUBLE_EQ(capped.area(), uncapped.area());
 }
 
@@ -1979,8 +2450,8 @@ TEST(UnifiedOpt, DownsizingUsesPositiveSlackAndChecksTheExactTimingSensitivity)
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   RecoverClockArea(tree);
   EXPECT_EQ(tree.edits(), 2U);
-  EXPECT_EQ(tree.nodes()[early].cell->cell_master, "weak");
-  EXPECT_EQ(tree.nodes()[near_critical].cell->cell_master, "strong");
+  EXPECT_EQ(tree.nodes()[early].driverData().cell->cell_master, "weak");
+  EXPECT_EQ(tree.nodes()[near_critical].driverData().cell->cell_master, "strong");
   EXPECT_FALSE(tree.resize(near_critical, fixture.masters.front(), Objective::kDownsize));
 }
 
@@ -2034,18 +2505,18 @@ TEST(UnifiedOpt, BranchPromotionKeepsReceiversBehindAnEditableFixedClockGate)
     arc.when = "E";
     master.timing_arcs = {arc};
     auto& boundary = fixture.nodes[crosses_gate ? fork : upstream];
-    boundary.cell = &master;
+    boundary.editDriver().cell = &master;
     boundary.clock_gate = true;
     boundary.generated = boundary.resize = boundary.move = boundary.remove = boundary.reconnect = false;
-    boundary.placement.reset();
+    boundary.editDriver().placement.reset();
     boundary.edit_net = crosses_gate;
     if (crosses_gate) {
-      boundary.cap_limit_pf = 0.018;
+      boundary.editDriver().cap_limit_pf = 0.018;
     }
 
     ClockTreeModel tree(fixture.environment, fixture.nodes);
     if (crosses_gate) {
-      EXPECT_GT(tree.nodes()[fork].cap_pf, tree.nodes()[fork].cap_limit_pf);
+      EXPECT_GT(tree.nodes()[fork].driverData().cap_pf, tree.nodes()[fork].driverData().cap_limit_pf);
     }
     ASSERT_LT(tree.window(promoted).latest(), tree.window().latest() - fixture.environment.target_ns);
     EXPECT_EQ(tree.reparent(promoted, destination, Objective::kCriticalMargin), !crosses_gate);
@@ -2088,7 +2559,7 @@ TEST(UnifiedOpt, BalanceMovePreservesTheUpstreamLateSlewMargin)
   ClockTreeModel uncapped(fixture.environment, fixture.nodes);
   ASSERT_TRUE(uncapped.move(fork, trial_site, std::nullopt, Objective::kBalance));
   ASSERT_GT(uncapped.lateOutputSlew(upstream), robust);
-  EXPECT_LT(uncapped.nodes()[upstream].timing_cap_pf, uncapped.nodes()[upstream].cap_limit_pf);
+  EXPECT_LT(uncapped.nodes()[upstream].driverData().timing_cap_pf, uncapped.nodes()[upstream].driverData().cap_limit_pf);
   EXPECT_LT(uncapped.lateOutputSlew(upstream), fixture.environment.slew_limit_ns);
 
   auto guarded_environment = fixture.environment;
@@ -2096,7 +2567,7 @@ TEST(UnifiedOpt, BalanceMovePreservesTheUpstreamLateSlewMargin)
   ClockTreeModel guarded(guarded_environment, fixture.nodes);
   ASSERT_LT(guarded.lateOutputSlew(upstream), robust);
   EXPECT_FALSE(guarded.move(fork, trial_site, std::nullopt, Objective::kBalance));
-  EXPECT_EQ(guarded.nodes()[fork].output, fixture.nodes[fork].output);
+  EXPECT_EQ(guarded.nodes()[fork].driverData().output, fixture.nodes[fork].driverData().output);
   EXPECT_EQ(guarded.edits(), 0U);
 }
 
@@ -2137,7 +2608,7 @@ TEST(UnifiedOpt, DelayReductionDoesNotSpendAreaOnBranchesWithSlack)
   ASSERT_GT(tree.window(slack).latest(), before.latest() - tree.environment().target_ns);
   ASSERT_LT(tree.window(slack).latest(), before.latest() - kTimingEpsilonNs);
   OptimizeClockDelay(tree);
-  EXPECT_EQ(tree.nodes()[slack].cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(tree.nodes()[slack].driverData().cell, &fixture.masters[0].liberty);
   EXPECT_EQ(tree.window().latest(), before.latest());
   EXPECT_EQ(tree.area(), area);
   EXPECT_FALSE(tree.changed());
@@ -2148,7 +2619,7 @@ TEST(UnifiedOpt, DelayReductionUpsizesFallCriticalBranchWithLaterRiseArrival)
   TreeFixture fixture;
   auto source = makeMaster("source", 5.0, 0.0);
   std::ranges::fill(source.liberty.timing_arc.delay_tables.front().values, 0.7);
-  fixture.nodes.front().cell = &source.liberty;
+  fixture.nodes.front().editDriver().cell = &source.liberty;
   fixture.environment.masters = std::span(fixture.masters).first(2U);
   std::ranges::fill(fixture.masters[1].liberty.timing_arc.delay_tables.front().values, 0.1);
   auto& rise_master = fixture.masters[2];
@@ -2176,7 +2647,7 @@ TEST(UnifiedOpt, DelayReductionUpsizesFallCriticalBranchWithLaterRiseArrival)
   OptimizeClockDelay(tree);
 
   const auto after = tree.window();
-  EXPECT_EQ(tree.nodes()[fall].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[fall].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_DOUBLE_EQ(after.max[2], before.max[2]);
   EXPECT_LT(after.max[3], before.max[3] - kTimingEpsilonNs);
   EXPECT_TRUE(before.preservesDelaySkewBudget(after));
@@ -2191,14 +2662,14 @@ TEST(UnifiedOpt, DelayReductionRelievesGroundedOverloadAtCriticalFork)
   const auto early = fixture.stage(trunk);
   fixture.endpoint(late, 3, 0.01, 0.3);
   fixture.endpoint(early);
-  fixture.nodes[trunk].cap_limit_pf = 0.04;
-  fixture.nodes[trunk].cap_pf = 0.038;
+  fixture.nodes[trunk].editDriver().cap_limit_pf = 0.04;
+  fixture.nodes[trunk].editDriver().cap_pf = 0.038;
   fixture.nodes[trunk].remove = fixture.nodes[trunk].resize = fixture.nodes[trunk].move = false;
-  fixture.nodes[early].pin_cap_pf = 0.028;
+  fixture.nodes[early].editInput().pin_cap_pf = 0.028;
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   const auto before = tree.window().latest();
   OptimizeClockDelay(tree);
-  EXPECT_LE(tree.nodes()[trunk].cap_pf, tree.nodes()[trunk].cap_limit_pf);
+  EXPECT_LE(tree.nodes()[trunk].driverData().cap_pf, tree.nodes()[trunk].driverData().cap_limit_pf);
   EXPECT_EQ(tree.window(0U).endpoints, 2U);
   EXPECT_LT(tree.window().latest(), before);
 }
@@ -2213,22 +2684,22 @@ TEST(UnifiedOpt, DelayReductionRelievesCoupledLoadBelowTheGroundedMargin)
   const auto early = fixture.stage(trunk, 8003);
   fixture.endpoint(late, 3, 0.01, 0.3);
   fixture.endpoint(early, 8003);
-  fixture.nodes[trunk].cap_limit_pf = 0.08;
-  fixture.nodes[trunk].cap_pf = 0.032;
+  fixture.nodes[trunk].editDriver().cap_limit_pf = 0.08;
+  fixture.nodes[trunk].editDriver().cap_pf = 0.032;
   fixture.nodes[trunk].remove = fixture.nodes[trunk].resize = fixture.nodes[trunk].move = false;
   // Exercise critical-load reparenting when the margin pass cannot add a stage.
   const double area = ClockTreeModel(fixture.environment, fixture.nodes).area();
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes), area);
-  const double margin = tree.nodes()[trunk].cap_limit_pf;
+  const double margin = tree.nodes()[trunk].driverData().cap_limit_pf;
   const double before = tree.window().latest();
 
-  ASSERT_LT(tree.nodes()[trunk].cap_pf, margin);
-  ASSERT_GT(tree.nodes()[trunk].timing_cap_pf, margin);
+  ASSERT_LT(tree.nodes()[trunk].driverData().cap_pf, margin);
+  ASSERT_GT(tree.nodes()[trunk].driverData().timing_cap_pf, margin);
   ASSERT_NEAR(tree.window(trunk).latest(), before, kTolerance);
   OptimizeClockDelay(tree);
   EXPECT_EQ(tree.nodes()[early].parent, 0U);
   EXPECT_EQ(tree.nodes()[late].parent, trunk);
-  EXPECT_LT(tree.nodes()[trunk].timing_cap_pf, margin);
+  EXPECT_LT(tree.nodes()[trunk].driverData().timing_cap_pf, margin);
   EXPECT_LE(tree.window().latest(), before);
 }
 
@@ -2239,22 +2710,22 @@ TEST(UnifiedOpt, DelayReductionLeavesLegalCoupledCapOnNoncriticalStage)
   fixture.environment.routing = &routing;
   const auto loaded = fixture.stage(0U);
   fixture.endpoint(loaded, 10003, 0.01);
-  fixture.nodes[loaded].cap_pf = 0.025;
-  fixture.nodes[loaded].cap_limit_pf = 0.095;
+  fixture.nodes[loaded].editDriver().cap_pf = 0.025;
+  fixture.nodes[loaded].editDriver().cap_limit_pf = 0.095;
   const auto late = fixture.stage(0U, 3, 0U, 0.3);
   fixture.endpoint(late, 3);
   fixture.nodes[late].remove = fixture.nodes[late].resize = fixture.nodes[late].move = false;
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   const auto before = tree.window().latest();
-  const auto margin = tree.nodes()[loaded].cap_limit_pf;
+  const auto margin = tree.nodes()[loaded].driverData().cap_limit_pf;
   ASSERT_GT(before - tree.window(loaded).latest(), tree.environment().target_ns);
-  ASSERT_LT(tree.nodes()[loaded].cap_pf, margin);
-  ASSERT_LE(tree.nodes()[loaded].timing_cap_pf, margin);
+  ASSERT_LT(tree.nodes()[loaded].driverData().cap_pf, margin);
+  ASSERT_LE(tree.nodes()[loaded].driverData().timing_cap_pf, margin);
 
   OptimizeClockDelay(tree);
 
-  EXPECT_EQ(tree.nodes()[loaded].cell, &fixture.masters.front().liberty);
-  EXPECT_LE(tree.nodes()[loaded].timing_cap_pf, margin);
+  EXPECT_EQ(tree.nodes()[loaded].driverData().cell, &fixture.masters.front().liberty);
+  EXPECT_LE(tree.nodes()[loaded].driverData().timing_cap_pf, margin);
   EXPECT_NEAR(tree.window().latest(), before, kTolerance);
 }
 
@@ -2265,14 +2736,14 @@ TEST(UnifiedOpt, CoupledLoadPreservesMaterializedDetourCapacitance)
   fixture.environment.routing = &routing;
   const auto trunk = fixture.stage(0U);
   fixture.endpoint(trunk, 10003, 0.01);
-  fixture.nodes[trunk].cap_pf = 0.025;
+  fixture.nodes[trunk].editDriver().cap_pf = 0.025;
   const ClockTreeModel direct(fixture.environment, fixture.nodes);
   constexpr double detour_cap = 0.02;
-  fixture.nodes[trunk].cap_pf += detour_cap;
+  fixture.nodes[trunk].editDriver().cap_pf += detour_cap;
   const ClockTreeModel detoured(fixture.environment, std::move(fixture.nodes));
 
-  ASSERT_GT(direct.nodes()[trunk].timing_cap_pf, direct.nodes()[trunk].cap_pf);
-  EXPECT_NEAR(detoured.nodes()[trunk].timing_cap_pf, direct.nodes()[trunk].timing_cap_pf + detour_cap, kTolerance);
+  ASSERT_GT(direct.nodes()[trunk].driverData().timing_cap_pf, direct.nodes()[trunk].driverData().cap_pf);
+  EXPECT_NEAR(detoured.nodes()[trunk].driverData().timing_cap_pf, direct.nodes()[trunk].driverData().timing_cap_pf + detour_cap, kTolerance);
 }
 
 TEST(UnifiedOpt, DelayReductionClearsGroundedCapThroughSmallerCuts)
@@ -2292,11 +2763,11 @@ TEST(UnifiedOpt, DelayReductionClearsGroundedCapThroughSmallerCuts)
     fixture.endpoint(overloaded, x, 0.061);
   }
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
-  ASSERT_GT(tree.nodes()[overloaded].cap_pf, tree.nodes()[overloaded].cap_limit_pf);
+  ASSERT_GT(tree.nodes()[overloaded].driverData().cap_pf, tree.nodes()[overloaded].driverData().cap_limit_pf);
   OptimizeClockDelay(tree);
   EXPECT_GT(tree.edits(), 0U);
   for (const auto id : tree.stageIds()) {
-    EXPECT_LE(tree.nodes()[id].cap_pf, tree.nodes()[id].cap_limit_pf) << id;
+    EXPECT_LE(tree.nodes()[id].driverData().cap_pf, tree.nodes()[id].driverData().cap_limit_pf) << id;
     EXPECT_LE(tree.utilization(id, false), 1.0) << id;
   }
 }
@@ -2344,7 +2815,7 @@ TEST(UnifiedOpt, FirstBalanceClosesCleanTreeWithoutRecoverySavings)
   ASSERT_NE(tree.nodes()[early].parent, 0U);
   const auto& shared = tree.nodes()[tree.nodes()[early].parent];
   EXPECT_TRUE(shared.balancing);
-  EXPECT_EQ(shared.window.leaf_stages, 2U);
+  EXPECT_EQ(shared.localWindow().leaf_stages, 2U);
   const auto edits = tree.edits();
   BalanceClockSkew(tree, unlimited);
   EXPECT_EQ(tree.edits(), edits);
@@ -2364,11 +2835,127 @@ TEST(UnifiedOpt, DownsizingTheEarlyDriverClosesSkewBeforePadding)
 
   BalanceClockSkew(tree, std::numeric_limits<double>::infinity());
 
-  EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters.front().liberty);
+  EXPECT_EQ(tree.nodes()[early].driverData().cell, &fixture.masters.front().liberty);
   EXPECT_EQ(tree.nodes().size(), fixture.nodes.size());
   EXPECT_LT(tree.area(), area);
   EXPECT_LE(tree.window().skew(), fixture.environment.target_ns);
   EXPECT_EQ(tree.window().max, before.max);
+}
+
+TEST(UnifiedOpt, BalancesAnEditableSubtreeBehindAFixedClockGateWithoutPadding)
+{
+  TreeFixture fixture;
+  for (std::size_t pin = 0U; pin < 4U; ++pin) {
+    fixture.endpoint(0U, static_cast<int>(pin * 4U + 3U), 0.01, 0.24);
+  }
+  const auto gate = fixture.stage(0U, 23, 1U, 0.30);
+  fixture.nodes[gate].editDriver().instance = "fixed_clock_gate";
+  fixture.nodes[gate].clock_gate = true;
+  fixture.nodes[gate].generated = false;
+  fixture.nodes[gate].move = false;
+  fixture.nodes[gate].resize = false;
+  fixture.nodes[gate].remove = false;
+  fixture.nodes[gate].reconnect = false;
+  fixture.nodes[gate].edit_net = false;
+  fixture.nodes[gate].editDriver().placement.reset();
+
+  const auto post_gate = fixture.stage(gate, 43, 1U, 0.40);
+  fixture.nodes[post_gate].editDriver().instance = "post_gate_root";
+  const auto early = fixture.stage(post_gate, 63, 1U, 0.08);
+  const auto late = fixture.stage(post_gate, 83, 1U, 0.16);
+  fixture.endpoint(early, 63);
+  fixture.endpoint(late, 83);
+  for (auto& node : fixture.nodes) {
+    node.move = false;
+  }
+  fixture.nodes[post_gate].resize = false;
+  fixture.nodes[early].reconnect = false;
+  fixture.nodes[late].reconnect = false;
+
+  ClockTreeModel tree(fixture.environment, fixture.nodes);
+  const auto global_before = tree.window();
+  const auto subtree_before = tree.window(post_gate);
+  ASSERT_NEAR(subtree_before.skew(), 0.08, kTolerance);
+  ASSERT_NEAR(global_before.min[2], 0.30, kTolerance);
+  ASSERT_NEAR(global_before.max[2], 1.04, kTolerance);
+  ASSERT_GT(global_before.skew(), fixture.environment.target_ns);
+  const auto node_count = tree.nodes().size();
+  const auto gate_output = tree.nodes()[gate].driverData().output;
+  const auto gate_children = tree.nodes()[gate].driverData().children;
+  const auto* gate_cell = tree.nodes()[gate].driverData().cell;
+
+  BalanceClockSkew(tree, std::numeric_limits<double>::infinity());
+
+  const auto subtree_after = tree.window(post_gate);
+  EXPECT_LT(subtree_after.skew(), subtree_before.skew());
+  EXPECT_LE(subtree_after.skew(), fixture.environment.target_ns);
+  EXPECT_EQ(tree.nodes().size(), node_count);
+  EXPECT_EQ(tree.nodes()[gate].driverData().output, gate_output);
+  EXPECT_EQ(tree.nodes()[gate].driverData().children, gate_children);
+  EXPECT_EQ(tree.nodes()[gate].driverData().cell, gate_cell);
+  EXPECT_EQ(tree.window().skew(), global_before.skew());
+
+  ClockEvalState before{.branches = {},
+                        .endpoints = global_before,
+                        .violations = {},
+                        .area_um2 = tree.area(),
+                        .editable_subtrees = {{.root_instance = "post_gate_root", .skew_ns = subtree_before.skew()}}};
+  ClockEvalState after{.branches = {},
+                       .endpoints = tree.window(),
+                       .violations = {},
+                       .area_um2 = tree.area(),
+                       .editable_subtrees = {{.root_instance = "post_gate_root", .skew_ns = subtree_after.skew()}}};
+  EXPECT_FALSE(AcceptSkewBalance(before, after));
+  EXPECT_TRUE(AcceptEditableSubtreeSkewBalance(before, after, fixture.environment.target_ns));
+}
+
+TEST(UnifiedOpt, PreservesEveryEditableSubtreeBehindAFixedClockGate)
+{
+  constexpr double target_ns = 0.05;
+  // Fixed pins bound global skew. Both editable roots are downstream of the gate.
+  ClockEvalState before;
+  before.endpoints = {.min = {0.0, 0.0, 0.20, 0.20}, .max = {0.0, 0.0, 0.40, 0.40}, .valid = 12U, .endpoints = 6U};
+  before.area_um2 = 12.0;
+  before.has_fixed_subtree_boundary = true;
+  before.editable_subtrees = {{.root_instance = "first_post_gate_root", .skew_ns = 0.08}, {.root_instance = "second_post_gate_root", .skew_ns = 0.03}};
+  auto after = before;
+  after.area_um2 = 11.0;
+  after.editable_subtrees = {{.root_instance = "second_post_gate_root", .skew_ns = target_ns}, {.root_instance = "first_post_gate_root", .skew_ns = 0.06}};
+  const auto accepts = [&](const ClockEvalState& candidate) {
+    return std::array{AcceptEditableSubtreeSkewBalance(before, candidate, target_ns),
+                      AcceptAreaRecovery(before, candidate, before.endpoints.latest(), target_ns), AcceptFinalAreaRecovery(before, candidate, target_ns)};
+  };
+  EXPECT_EQ(accepts(after), (std::array{true, true, true}));
+  after.editable_subtrees.front().skew_ns = target_ns + 2.0 * kTimingEpsilonNs;
+  EXPECT_EQ(accepts(after), (std::array{false, false, false}));
+  after.editable_subtrees.front().skew_ns = target_ns;
+  after.editable_subtrees.back().skew_ns = before.editable_subtrees.front().skew_ns + 2.0 * kTimingEpsilonNs;
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, before.endpoints.latest(), target_ns));
+  EXPECT_FALSE(AcceptFinalAreaRecovery(before, after, target_ns));
+  after.editable_subtrees.pop_back();
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, before.endpoints.latest(), target_ns));
+  EXPECT_FALSE(AcceptFinalAreaRecovery(before, after, target_ns));
+}
+
+TEST(UnifiedOpt, PaddingSkewBoundCanDifferFromTheCouplingAdjustedTarget)
+{
+  TreeFixture fixture(0.0, 0.0, 0.05);
+  const auto early = fixture.stage(0U, 23);
+  fixture.endpoint(early, 23);
+  const auto late = fixture.stage(0U, 43);
+  fixture.endpoint(late, 43, 0.01, 0.06);
+  for (auto& node : fixture.nodes) {
+    node.move = node.resize = false;
+  }
+  ClockTreeModel unpadded(fixture.environment, fixture.nodes);
+  ASSERT_GT(unpadded.window().skew(), fixture.environment.target_ns);
+  fixture.environment.padding_skew_bound_ns = unpadded.window().skew();
+  ClockTreeModel within_bound(fixture.environment, fixture.nodes);
+
+  BalanceClockSkew(within_bound, std::numeric_limits<double>::infinity());
+
+  EXPECT_EQ(within_bound.nodes().size(), fixture.nodes.size());
+  EXPECT_EQ(within_bound.window().skew(), unpadded.window().skew());
 }
 
 TEST(UnifiedOpt, EarlyDownsizePreservesCoupledElectricalAndTimingLimits)
@@ -2388,7 +2975,7 @@ TEST(UnifiedOpt, EarlyDownsizePreservesCoupledElectricalAndTimingLimits)
     const auto early = fixture.stage(0U, 23, 1U);
     const auto receiver = fixture.endpoint(early, 2023);
     if (rejected_rule == "receiver_slew") {
-      fixture.nodes[receiver].input_limit_ns = 0.09;
+      fixture.nodes[receiver].editInput().input_limit_ns = 0.09;
     }
     const auto late = fixture.stage(0U, 43);
     fixture.endpoint(late, 43, 0.01, rejected_rule == "late" ? -0.02 : 0.06);
@@ -2400,10 +2987,10 @@ TEST(UnifiedOpt, EarlyDownsizePreservesCoupledElectricalAndTimingLimits)
     if (legal) {
       EXPECT_LE(tree.lateOutputSlew(early), fixture.environment.robust_slew_limit_ns);
       EXPECT_LE(tree.lateOutputSlew(early), fixture.environment.slew_limit_ns);
-      EXPECT_LT(tree.nodes()[early].cap_pf, tree.nodes()[early].timing_cap_pf);
+      EXPECT_LT(tree.nodes()[early].driverData().cap_pf, tree.nodes()[early].driverData().timing_cap_pf);
       EXPECT_EQ(tree.window().max, before.max);
     } else {
-      EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters[1].liberty);
+      EXPECT_EQ(tree.nodes()[early].driverData().cell, &fixture.masters[1].liberty);
       EXPECT_EQ(tree.window().max, before.max);
       EXPECT_EQ(tree.edits(), 0U);
     }
@@ -2465,7 +3052,7 @@ TEST(UnifiedOpt, AreaRecoveryFallsBackWhenEarlyDownsizeIsRejected)
     tree.captureEdits();
     RecoverClockArea(tree, final_recovery);
     EXPECT_EQ(tree.edits(), 1U);
-    EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters.front().liberty);
+    EXPECT_EQ(tree.nodes()[early].driverData().cell, &fixture.masters.front().liberty);
     EXPECT_LT(tree.area(), area);
     EXPECT_NEAR(tree.window().latest(), before.latest(), kTolerance);
     const auto edits = tree.takeCapturedEdits();
@@ -2478,7 +3065,7 @@ TEST(UnifiedOpt, AreaRecoveryFallsBackWhenEarlyDownsizeIsRejected)
     const ClockEvalState original{.branches = {}, .endpoints = before, .violations = {}, .area_um2 = area, .clock_paths = {}};
     const ClockEvalState reduced{.branches = {}, .endpoints = replay.window(), .violations = {}, .area_um2 = replay.area(), .clock_paths = {}};
     EXPECT_TRUE(final_recovery ? AcceptFinalAreaRecovery(original, reduced, fixture.environment.target_ns)
-                               : AcceptAreaRecovery(original, reduced, before.latest()));
+                               : AcceptAreaRecovery(original, reduced, before.latest(), fixture.environment.target_ns));
   }
 }
 
@@ -2502,14 +3089,14 @@ TEST(UnifiedOpt, DownsizingPreservesTheIsoSlewBoundAtTheDriverAndReceiver)
       } else if (case_name == "worsens_incumbent" || case_name == "improves_incumbent" || case_name == "pin_limit") {
         const bool worsens = case_name == "worsens_incumbent";
         const double measured_slew = worsens ? 0.16 : 0.17;
-        fixture.nodes[early].output_slew.values.fill(measured_slew);
+        fixture.nodes[early].editDriver().output_slew.values.fill(measured_slew);
         fixture.nodes[receiver].signal.slew.fill(measured_slew);
         const double old_modeled_slew = worsens ? 0.15 : measured_slew;
         for (auto& table : fixture.masters[1].liberty.timing_arc.slew_tables) {
           std::ranges::fill(table.values, old_modeled_slew);
         }
         if (case_name == "pin_limit") {
-          fixture.nodes[receiver].input_limit_ns = 0.15;
+          fixture.nodes[receiver].editInput().input_limit_ns = 0.15;
         }
       }
       fixture.endpoint(fixture.stage(0U, 43, 2U), 43, 0.01, 0.2);
@@ -2522,7 +3109,7 @@ TEST(UnifiedOpt, DownsizingPreservesTheIsoSlewBoundAtTheDriverAndReceiver)
         EXPECT_NEAR(tree.lateOutputSlew(early), proposed_slew, kTolerance);
       } else {
         EXPECT_DOUBLE_EQ(tree.area(), area);
-        EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters[1].liberty);
+        EXPECT_EQ(tree.nodes()[early].driverData().cell, &fixture.masters[1].liberty);
       }
     }
   }
@@ -2563,10 +3150,10 @@ TEST(UnifiedOpt, RegionalPaddingAtFixedParentIgnoresSubResolutionSlewChangeOnSib
     for (auto& table : sibling.timing_arc.slew_tables) {
       table.values = {0.25, 0.25, 0.30, 0.30};
     }
-    fixture.nodes.front().cell = &source;
+    fixture.nodes.front().editDriver().cell = &source;
     const auto regional = fixture.stage(0U, 23, 1U);
-    fixture.nodes[regional].pin_cap_pf -= pin_cap_delta;
-    fixture.nodes.front().cap_pf -= pin_cap_delta;
+    fixture.nodes[regional].editInput().pin_cap_pf -= pin_cap_delta;
+    fixture.nodes.front().editDriver().cap_pf -= pin_cap_delta;
     for (const auto x : {43, 63}) {
       const auto leaf = fixture.stage(regional, x);
       fixture.endpoint(leaf, x);
@@ -2581,7 +3168,7 @@ TEST(UnifiedOpt, RegionalPaddingAtFixedParentIgnoresSubResolutionSlewChangeOnSib
       node.move = node.resize = false;
     }
     fixture.nodes[late].signal.slew.fill(0.05 - pin_cap_delta / 2.0);
-    fixture.nodes[late].output_slew.values.fill(0.25 + fixture.nodes[late].signal.slew[2] / 10.0);
+    fixture.nodes[late].editDriver().output_slew.values.fill(0.25 + fixture.nodes[late].signal.slew[2] / 10.0);
     ClockTreeModel tree(fixture.environment, fixture.nodes);
     const auto original = tree.window();
     const auto slew = tree.lateOutputSlew(late);
@@ -2596,8 +3183,8 @@ TEST(UnifiedOpt, RegionalPaddingAtFixedParentIgnoresSubResolutionSlewChangeOnSib
       ASSERT_NE(tree.nodes()[regional].parent, 0U);
       const auto& pad = tree.nodes()[tree.nodes()[regional].parent];
       EXPECT_TRUE(pad.balancing);
-      EXPECT_EQ(pad.children, std::vector{regional});
-      EXPECT_EQ(pad.window.leaf_stages, 2U);
+      EXPECT_EQ(pad.driverData().children, std::vector{regional});
+      EXPECT_EQ(pad.localWindow().leaf_stages, 2U);
       EXPECT_LT(tree.window().skew(), original.skew());
       EXPECT_GT(tree.lateOutputSlew(late), slew);
       EXPECT_LE(tree.lateOutputSlew(late) - slew, kTimingEpsilonNs);
@@ -2688,8 +3275,8 @@ TEST(UnifiedOpt, PaddingSkipsTheEarlyBranchWithCumulativeCouplingExposure)
   BalanceClockSkew(grounded, grounded.area() + pad_area);
   EXPECT_TRUE(grounded.nodes()[grounded.nodes()[exposed].parent].balancing);
 
-  fixture.nodes[trunk].timing_cap_pf = 0.085;
-  fixture.nodes[exposed].timing_cap_pf = 0.085;
+  fixture.nodes[trunk].editDriver().timing_cap_pf = 0.085;
+  fixture.nodes[exposed].editDriver().timing_cap_pf = 0.085;
   ClockTreeModel coupled(fixture.environment, std::move(fixture.nodes));
   const auto branch = coupled.window(exposed);
   const auto clock = coupled.window();
@@ -2729,12 +3316,12 @@ TEST(UnifiedOpt, PaddingDoesNotReapplyTheModeledMillerResponseOnSparseOrDensePat
   for (const auto& [stage, sink_x] : {std::pair{sparse, 70}, std::pair{dense, 170}}) {
     fixture.endpoint(stage, sink_x);
     const std::array load{icts::ClockLoad{.access_geom = {.point = {sink_x, 101}}, .pin_cap_pf = 0.01}};
-    const auto measured = routing.measure(fixture.nodes[stage].output, load);
+    const auto measured = routing.measure(fixture.nodes[stage].driverData().output, load);
     if (!measured) {
       FAIL() << "Spatial route is unavailable";
     }
-    fixture.nodes[stage].cap_pf = measured->physical_load_pf;
-    fixture.nodes[stage].timing_cap_pf = measured->timing_load_pf;
+    fixture.nodes[stage].editDriver().cap_pf = measured->physical_load_pf;
+    fixture.nodes[stage].editDriver().timing_cap_pf = measured->timing_load_pf;
   }
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   const auto sparse_response = tree.couplingResponse(sparse, fixture.masters.front().liberty);
@@ -2753,9 +3340,11 @@ TEST(UnifiedOpt, PaddingDoesNotReapplyTheModeledMillerResponseOnSparseOrDensePat
   EXPECT_NEAR(sparse_reserve->delay_penalty_ns + 2.0 * sparse_response->delay_penalty_ns,
               dense_reserve->delay_penalty_ns + 2.0 * dense_response->delay_penalty_ns, kTolerance);
   const auto projected = tree.coupledTimingWindows();
-  EXPECT_DOUBLE_EQ(projected.branch_windows[sparse].latest(), tree.window(sparse).latest());
-  EXPECT_DOUBLE_EQ(projected.branch_windows[dense].latest(), tree.window(dense).latest());
-  EXPECT_DOUBLE_EQ(projected.clock.latest(), tree.window().latest());
+  const double sparse_late = tree.window(sparse).latest() + sparse_reserve->delay_penalty_ns;
+  const double dense_late = tree.window(dense).latest() + dense_reserve->delay_penalty_ns;
+  EXPECT_DOUBLE_EQ(projected.branch_windows[sparse].latest(), sparse_late);
+  EXPECT_DOUBLE_EQ(projected.branch_windows[dense].latest(), dense_late);
+  EXPECT_DOUBLE_EQ(projected.clock.latest(), std::max(sparse_late, dense_late));
   EXPECT_NEAR(projected.padding_limits[sparse].latest(), tree.window(dense).latest() - dense_response->delay_penalty_ns, kTolerance);
   EXPECT_NEAR(projected.padding_limits[dense].latest(), tree.window(sparse).latest() - sparse_response->delay_penalty_ns, kTolerance);
   EXPECT_GT(tree.independentRouteSkew(), tree.window().skew());
@@ -2793,13 +3382,13 @@ TEST(UnifiedOpt, AreaRecoveryPreservesIndependentRouteMarginNearTheLateFrontier)
     const auto sink = fixture.endpoint(driver, 223);
     const auto peer = fixture.stage(0U, 45, 2U);
     fixture.endpoint(peer, 45, 0.01, 0.005);
-    const std::array loads{icts::ClockLoad{.access_geom = {.point = fixture.nodes[sink].input}, .pin_cap_pf = fixture.nodes[sink].pin_cap_pf}};
-    const auto route = routing.measure(fixture.nodes[driver].output, loads);
+    const std::array loads{icts::ClockLoad{.access_geom = {.point = fixture.nodes[sink].input}, .pin_cap_pf = fixture.nodes[sink].inputData().pin_cap_pf}};
+    const auto route = routing.measure(fixture.nodes[driver].driverData().output, loads);
     if (!route) {
       FAIL() << "Missing stage route";
     }
-    fixture.nodes[driver].cap_pf = route->physical_load_pf;
-    fixture.nodes[driver].timing_cap_pf = route->timing_load_pf;
+    fixture.nodes[driver].editDriver().cap_pf = route->physical_load_pf;
+    fixture.nodes[driver].editDriver().timing_cap_pf = route->timing_load_pf;
     // The two smaller-master models have identical delay at the measured load.
     const double unloaded = 0.06 - slope * route->timing_load_pf;
     for (auto& table : fixture.masters.front().liberty.timing_arc.delay_tables) {
@@ -2823,7 +3412,7 @@ TEST(UnifiedOpt, SharedCouplingExposurePreservesPaddingHeadroom)
   fixture.endpoint(fixture.stage(early, 323), 323);
   const auto late = fixture.stage(trunk, 403);
   fixture.endpoint(late, 403, 0.01, 0.23);
-  fixture.nodes[trunk].timing_cap_pf = 0.145;
+  fixture.nodes[trunk].editDriver().timing_cap_pf = 0.145;
   fixture.nodes[trunk].reconnect = false;
   fixture.nodes[late].reconnect = false;
   for (auto& node : fixture.nodes) {
@@ -2872,8 +3461,8 @@ TEST(UnifiedOpt, SpatialPaddingKeepsTheOpposingSwitchPathWithinTheIndependentLat
     fixture.endpoint(loaded, 3, 0.01, 0.04);
     for (const auto id : {late, loaded}) {
       fixture.nodes[id].reconnect = false;
-      fixture.nodes[id].cap_pf = 0.02;
-      fixture.nodes[id].timing_cap_pf = has_switching_window ? 0.07 : 0.02;
+      fixture.nodes[id].editDriver().cap_pf = 0.02;
+      fixture.nodes[id].editDriver().timing_cap_pf = has_switching_window ? 0.07 : 0.02;
     }
     for (auto& node : fixture.nodes) {
       node.move = false;
@@ -2883,6 +3472,102 @@ TEST(UnifiedOpt, SpatialPaddingKeepsTheOpposingSwitchPathWithinTheIndependentLat
     BalanceClockSkew(tree, tree.area() + 2.0);
     EXPECT_EQ(tree.nodes()[tree.nodes()[early].parent].balancing, !has_switching_window);
   }
+}
+
+auto spatialPaddingRouting() -> icts::RouteEstimator
+{
+  icts::ClockWireTechnology technology;
+  technology.dbu_per_um = 100;
+  technology.layers.resize(1);
+  auto& layer = technology.layers.front();
+  layer.horizontal = true;
+  layer.preferred_pitch_dbu = 20;
+  layer.edge_capacitance_pf_per_um = 0.01;
+  const std::array signals{icts::ClockWireRect{100, 100, 200, 200}};
+  const auto occupancy = icts::ClockWireOccupancyMap::build({0, 0, 3200, 1600}, signals, technology);
+  const ClockRouteSegmentRc rc{.dbu_per_um = 100, .coupling_layer = icts::DescribeClockWireCoupling(technology, 0), .metal_width_um = 0.1};
+  return icts::RouteEstimator(rc, {}, {}, occupancy ? std::make_shared<const icts::ClockWireOccupancyMap>(*occupancy) : nullptr);
+}
+
+TEST(UnifiedOpt, SpatialPaddingRejectsUncommonRouteReserveOverflow)
+{
+  const auto routing = spatialPaddingRouting();
+  ASSERT_TRUE(routing.hasSpatialCoupling());
+  TreeFixture fixture(0.0, 0.0, 0.01);
+  fixture.environment.routing = &routing;
+  fixture.environment.min_stage_delay_ns = 0.05;
+  for (auto& table : fixture.masters.front().liberty.timing_arc.delay_tables) {
+    table.values = {0.09, 0.29, 0.09, 0.29};
+  }
+  const auto safe = fixture.stage(0U, 23);
+  fixture.endpoint(safe, 23);
+  const auto exposed = fixture.stage(0U, 203);
+  fixture.endpoint(exposed, 403);
+  const auto late = fixture.stage(0U, 423, 1U);
+  const auto reference = fixture.endpoint(late, 423, 0.01, 0.4);
+  fixture.nodes[late].reconnect = false;
+  for (auto& node : fixture.nodes) {
+    node.move = node.resize = false;
+  }
+
+  const std::array group{safe, exposed};
+  const Point<int> anchor{23, 101};
+  ClockTreeModel witness(fixture.environment, fixture.nodes);
+  const double area_ceiling = witness.area() + fixture.masters.front().liberty.area_um2;
+  ASSERT_TRUE(witness.insert(0U, group, anchor, Objective::kPadding, area_ceiling));
+  const auto padded = witness.coupledTimingWindows();
+  const double nominal_late = std::max(witness.window(safe).latest(), witness.window(exposed).latest());
+  const double safe_late = std::max(nominal_late, padded.branch_windows[safe].latest());
+  const double exposed_late = padded.branch_windows[exposed].latest();
+  ASSERT_LT(safe_late, exposed_late);
+  fixture.nodes[reference].signal = signal(std::midpoint(safe_late, exposed_late));
+
+  ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+  const auto before = tree.coupledTimingWindows();
+  ASSERT_LT(nominal_late, before.padding_limits[exposed].latest());
+  ASSERT_LT(before.padding_limits[exposed].latest(), exposed_late);
+  ASSERT_LT(before.branch_windows[exposed].latest() + fixture.environment.min_stage_delay_ns, before.padding_limits[exposed].latest());
+  std::vector<NodeId> late_overflow;
+  EXPECT_FALSE(tree.insert(0U, group, anchor, Objective::kPadding, area_ceiling, before.padding_limits, &late_overflow));
+  EXPECT_EQ(late_overflow, (std::vector{exposed}));
+  BalanceClockSkew(tree, area_ceiling);
+  EXPECT_EQ(tree.nodes()[exposed].parent, 0U);
+}
+
+TEST(UnifiedOpt, SpatialPaddingCancelsSharedRouteReserveAboveTheFork)
+{
+  const auto routing = spatialPaddingRouting();
+  ASSERT_TRUE(routing.hasSpatialCoupling());
+  TreeFixture fixture(0.0, 0.0, 0.01);
+  fixture.environment.routing = &routing;
+  fixture.environment.min_stage_delay_ns = 0.05;
+  for (auto& table : fixture.masters.front().liberty.timing_arc.delay_tables) {
+    table.values = {0.09, 0.29, 0.09, 0.29};
+  }
+  const auto trunk = fixture.stage(0U, 23);
+  const auto fork = fixture.stage(trunk, 1223, 1U);
+  const auto early = fixture.stage(fork, 1243);
+  fixture.endpoint(early, 1243);
+  const auto late = fixture.stage(fork, 1263, 1U);
+  fixture.endpoint(late, 1263, 0.01, 0.16);
+  fixture.nodes[late].reconnect = false;
+  for (auto& node : fixture.nodes) {
+    node.move = node.resize = false;
+  }
+  ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
+  const auto before = tree.coupledTimingWindows();
+  const auto shared = tree.routeLoadResponse(trunk, fixture.masters.front().liberty);
+  ASSERT_TRUE(shared);
+  ASSERT_GT(shared->delay_penalty_ns, 0.0);
+  EXPECT_NEAR(before.branch_windows[early].latest() - tree.window(early).latest(), shared->delay_penalty_ns, kTolerance);
+  EXPECT_NEAR(before.padding_limits[early].latest() - tree.window(late).latest(), shared->delay_penalty_ns, kTolerance);
+  const auto area_ceiling = tree.area() + fixture.masters.front().liberty.area_um2;
+  BalanceClockSkew(tree, area_ceiling);
+  const auto pad = tree.nodes()[early].parent;
+  ASSERT_NE(pad, fork);
+  EXPECT_TRUE(tree.nodes()[pad].balancing);
+  const auto after = tree.coupledTimingWindows();
+  EXPECT_LE(after.branch_windows[early].latest(), before.padding_limits[early].latest());
 }
 
 TEST(UnifiedOpt, AddsSharedStagesUntilTimingOrAreaRunsOut)
@@ -2904,7 +3589,7 @@ TEST(UnifiedOpt, AddsSharedStagesUntilTimingOrAreaRunsOut)
     std::size_t shared = 0;
     for (auto parent = tree.nodes()[endpoint].parent; parent != 0U; parent = tree.nodes()[parent].parent) {
       if (tree.nodes()[parent].balancing) {
-        EXPECT_EQ(tree.nodes()[parent].window.endpoints, 2U);
+        EXPECT_EQ(tree.nodes()[parent].localWindow().endpoints, 2U);
         ++shared;
       }
     }
@@ -2929,7 +3614,7 @@ TEST(UnifiedOpt, SharedPaddingCanExtendTheDeepestEarlyPath)
   const auto last = fixture.endpoint(fixture.stage(late, 103, 1U), 103, 0.01, 0.12);
   for (auto& node : fixture.nodes) {
     node.move = false;
-    node.input_limit_ns = node.output_limit_ns = fixture.environment.slew_limit_ns;
+    node.editInput().input_limit_ns = node.editDriver().output_limit_ns = fixture.environment.slew_limit_ns;
   }
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   const auto original_depth = tree.depth(last);
@@ -2944,7 +3629,7 @@ TEST(UnifiedOpt, SharedPaddingCanExtendTheDeepestEarlyPath)
   const auto pad = tree.nodes()[early].parent;
   ASSERT_TRUE(tree.nodes()[pad].balancing);
   EXPECT_EQ(tree.window(pad).endpoints, 2U);
-  EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[early].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_LE(tree.lateOutputSlew(pad), fixture.environment.robust_slew_limit_ns);
   EXPECT_LE(tree.lateOutputSlew(early), fixture.environment.slew_limit_ns);
   EXPECT_EQ(tree.depth(first), original_depth + 1U);
@@ -3001,8 +3686,8 @@ TEST(UnifiedOpt, PaddingUsesTheMinimumAreaMasterWithinRobustSlew)
     }
     ASSERT_TRUE(tree.insert(0U, std::span(&early, 1U), {3, 101}, Objective::kPadding, tree.area() + 3.0));
     const auto& pad = tree.nodes()[tree.nodes()[early].parent];
-    EXPECT_EQ(pad.cell->cell_master, weak_slew > fixture.environment.robust_slew_limit_ns ? "strong" : "weak");
-    EXPECT_LE(pad.output_slew.values[2], fixture.environment.robust_slew_limit_ns);
+    EXPECT_EQ(pad.driverData().cell->cell_master, weak_slew > fixture.environment.robust_slew_limit_ns ? "strong" : "weak");
+    EXPECT_LE(pad.driverData().output_slew.values[2], fixture.environment.robust_slew_limit_ns);
   }
 }
 
@@ -3024,7 +3709,7 @@ TEST(UnifiedOpt, SharedPaddingTriesAQualifiedMasterBelowTheCostOfSplitting)
   ASSERT_TRUE(tree.insert(0U, early, {3, 101}, Objective::kPadding, area + split_area));
   const auto pad = tree.nodes()[early.front()].parent;
   EXPECT_EQ(pad, tree.nodes()[early.back()].parent);
-  EXPECT_EQ(tree.nodes()[pad].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[pad].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_LT(tree.area() - area, split_area);
 }
 
@@ -3059,7 +3744,7 @@ TEST(UnifiedOpt, PrunesTheLateSlackOverflowBeforeSplittingSharedPadding)
 
   const auto pad = tree.nodes()[left].parent;
   ASSERT_NE(pad, 0U);
-  EXPECT_EQ(tree.nodes()[pad].children, (std::vector{left, right}));
+  EXPECT_EQ(tree.nodes()[pad].driverData().children, (std::vector{left, right}));
   EXPECT_EQ(tree.nodes()[overflow].parent, 0U);
 }
 
@@ -3090,10 +3775,10 @@ TEST(UnifiedOpt, SplitsOverCapEarlyGroupIntoCompactSharedSubgroups)
   ASSERT_NE(left, 0U);
   ASSERT_NE(right, 0U);
   EXPECT_NE(left, right);
-  EXPECT_EQ(tree.nodes()[left].children, (std::vector<NodeId>{early.at(0), early.at(1)}));
-  EXPECT_EQ(tree.nodes()[right].children, (std::vector<NodeId>{early.at(2), early.at(3)}));
-  EXPECT_LE(tree.nodes()[left].cap_pf, tree.nodes()[left].cap_limit_pf);
-  EXPECT_LE(tree.nodes()[right].cap_pf, tree.nodes()[right].cap_limit_pf);
+  EXPECT_EQ(tree.nodes()[left].driverData().children, (std::vector<NodeId>{early.at(0), early.at(1)}));
+  EXPECT_EQ(tree.nodes()[right].driverData().children, (std::vector<NodeId>{early.at(2), early.at(3)}));
+  EXPECT_LE(tree.nodes()[left].driverData().cap_pf, tree.nodes()[left].driverData().cap_limit_pf);
+  EXPECT_LE(tree.nodes()[right].driverData().cap_pf, tree.nodes()[right].driverData().cap_limit_pf);
   EXPECT_NEAR(tree.area(), area + 4.0, kTolerance);
 }
 
@@ -3287,14 +3972,14 @@ TEST(UnifiedOpt, PaddingRejectsAnchorsThatSnapToTheParentOrigin)
     }
     const auto size = fixture.nodes.size();
     ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
-    const auto parent_pose = tree.nodes()[parent].placement;
+    const auto parent_pose = tree.nodes()[parent].driverData().placement;
     if (!parent_pose) {
       FAIL() << "Expected a placed parent";
     }
     if (receiver == 23) {
       auto coincident = tree;
       ASSERT_TRUE(coincident.insert(parent, children, {receiver, 101}, Objective::kPadding, std::numeric_limits<double>::infinity()));
-      const auto pose = coincident.nodes().back().placement;
+      const auto pose = coincident.nodes().back().driverData().placement;
       if (!pose) {
         FAIL() << "Expected a placed pad";
       }
@@ -3308,11 +3993,11 @@ TEST(UnifiedOpt, PaddingRejectsAnchorsThatSnapToTheParentOrigin)
       const auto& pad = tree.nodes().back();
       EXPECT_TRUE(pad.balancing);
       EXPECT_EQ(pad.parent, parent);
-      if (!pad.placement) {
+      if (!pad.driverData().placement) {
         FAIL() << "Expected a placed pad";
       }
-      EXPECT_NE(pad.placement->origin, parent_pose->origin);
-      EXPECT_NE(pad.input, tree.nodes()[parent].output);
+      EXPECT_NE(pad.driverData().placement->origin, parent_pose->origin);
+      EXPECT_NE(pad.input, tree.nodes()[parent].driverData().output);
     }
   }
 }
@@ -3363,7 +4048,7 @@ TEST(UnifiedOpt, CoalescesSiblingBalancingStages)
   const auto before = tree.window();
   RefineClockTree(tree);
   EXPECT_FALSE(tree.nodes()[pad_b].active);
-  EXPECT_EQ(tree.nodes()[pad_a].children.size(), 2U);
+  EXPECT_EQ(tree.nodes()[pad_a].driverData().children.size(), 2U);
   EXPECT_NEAR(tree.window().latest(), before.latest(), kTolerance);
   EXPECT_NEAR(tree.window().skew(), before.skew(), kTolerance);
 }
@@ -3383,7 +4068,7 @@ TEST(UnifiedOpt, PolishCoalescesTheNearestPadsWithAStrongerKeeper)
   const auto donor = fixture.stage(0U, 123);
   for (const auto pad : {far, keeper, donor}) {
     fixture.nodes[pad].balancing = true;
-    const auto x = fixture.nodes[pad].output.get_x();
+    const auto x = fixture.nodes[pad].driverData().output.get_x();
     fixture.endpoint(fixture.stage(pad, x), x);
   }
   ClockTreeModel tree(fixture.environment, fixture.nodes);
@@ -3395,7 +4080,7 @@ TEST(UnifiedOpt, PolishCoalescesTheNearestPadsWithAStrongerKeeper)
   EXPECT_TRUE(tree.nodes()[far].active);
   EXPECT_TRUE(tree.nodes()[keeper].active);
   EXPECT_FALSE(tree.nodes()[donor].active);
-  EXPECT_EQ(tree.nodes()[keeper].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[keeper].driverData().cell, &fixture.masters[1].liberty);
   EXPECT_NEAR(area - tree.area(), 2.0 * fixture.masters[0].liberty.area_um2 - fixture.masters[1].liberty.area_um2, kTolerance);
   const auto saved_edits = tree.takeCapturedEdits();
   ASSERT_EQ(saved_edits.size(), 1U);
@@ -3403,8 +4088,8 @@ TEST(UnifiedOpt, PolishCoalescesTheNearestPadsWithAStrongerKeeper)
 
   ClockTreeModel replay(fixture.environment, std::move(fixture.nodes));
   ASSERT_TRUE(replay.replayEdit(saved_edits.front(), nullptr));
-  EXPECT_EQ(replay.nodes()[keeper].children, tree.nodes()[keeper].children);
-  EXPECT_EQ(replay.nodes()[keeper].cell, tree.nodes()[keeper].cell);
+  EXPECT_EQ(replay.nodes()[keeper].driverData().children, tree.nodes()[keeper].driverData().children);
+  EXPECT_EQ(replay.nodes()[keeper].driverData().cell, tree.nodes()[keeper].driverData().cell);
 }
 
 TEST(UnifiedOpt, RefinementReplayKeptInnocentSiblingsOfTheViolatingPath)
@@ -3462,7 +4147,7 @@ TEST(UnifiedOpt, RefinementReplayKeptInnocentSiblingsOfTheViolatingPath)
     std::ranges::reverse(after.branches);
     for (auto& branch : after.branches) {
       branch.parent = reverse_id(branch.parent);
-      std::ranges::transform(branch.children, branch.children.begin(), reverse_id);
+      std::ranges::transform(branch.driverData().children, branch.editDriver().children.begin(), reverse_id);
     }
     after.endpoints.min[3] = trial.window(bad_sink).min[3] - 0.12;
     ExcludeRefinementCulprits(edits, before, after, 0.2 + kTimingEpsilonNs, 0.11);
@@ -3476,7 +4161,7 @@ TEST(UnifiedOpt, RefinementReplayKeptInnocentSiblingsOfTheViolatingPath)
     EXPECT_TRUE(replay.nodes()[culprit].active);
     EXPECT_EQ(replay.nodes()[bad_child].parent, culprit);
     EXPECT_FALSE(replay.nodes()[innocent].active);
-    EXPECT_EQ(replay.nodes()[untouched].children, (std::vector{untouched_child}));
+    EXPECT_EQ(replay.nodes()[untouched].driverData().children, (std::vector{untouched_child}));
   }
 }
 
@@ -3497,15 +4182,15 @@ TEST(UnifiedOpt, PolishReducesSourceLoadOnlyForAnUnbufferedPort)
     const auto root = fixture.stage(port, remote_x);
     const auto sink = fixture.endpoint(root, remote_x);
     if (liberty_driven) {
-      fixture.nodes[port].cell = &fixture.masters.front().liberty;
+      fixture.nodes[port].editDriver().cell = &fixture.masters.front().liberty;
     }
     const auto adjacent_wire = [&](const ClockTreeModel& tree) -> double {
       const auto& nodes = tree.nodes();
-      return icts::ManhattanDbu(nodes[port].output, nodes[root].input) + icts::ManhattanDbu(nodes[root].output, nodes[sink].input);
+      return icts::ManhattanDbu(nodes[port].driverData().output, nodes[root].input) + icts::ManhattanDbu(nodes[root].driverData().output, nodes[sink].input);
     };
     const auto port_cap = [](const ClockTreeModel& tree) -> double {
       const auto& source = tree.nodes()[port];
-      return std::max(source.cap_pf, source.timing_cap_pf);
+      return std::max(source.driverData().cap_pf, source.driverData().timing_cap_pf);
     };
     const ClockTreeModel baseline(fixture.environment, fixture.nodes);
     ClockTreeModel tree(fixture.environment, fixture.nodes, baseline.area());
@@ -3513,7 +4198,7 @@ TEST(UnifiedOpt, PolishReducesSourceLoadOnlyForAnUnbufferedPort)
     tree.trackSizingEdits();
 
     if (!liberty_driven) {
-      ASSERT_TRUE(tree.scoreSourceLoadMove(root, baseline.nodes()[sibling].output));
+      ASSERT_TRUE(tree.scoreSourceLoadMove(root, baseline.nodes()[sibling].driverData().output));
       EXPECT_EQ(tree.edits(), 0U);
       EXPECT_EQ(tree.sizingEdits(), 0U);
     }
@@ -3522,14 +4207,14 @@ TEST(UnifiedOpt, PolishReducesSourceLoadOnlyForAnUnbufferedPort)
 
     const auto edits = tree.takeCapturedEdits();
     if (liberty_driven) {
-      const auto anchor = baseline.nodes()[sibling].output;
+      const auto anchor = baseline.nodes()[sibling].driverData().output;
       EXPECT_FALSE(tree.move(root, anchor, std::nullopt, Objective::kSourceLoad));
-      EXPECT_EQ(tree.nodes()[root].output, baseline.nodes()[root].output);
+      EXPECT_EQ(tree.nodes()[root].driverData().output, baseline.nodes()[root].driverData().output);
       EXPECT_DOUBLE_EQ(port_cap(tree), port_cap(baseline));
     } else {
       EXPECT_TRUE(
           std::ranges::any_of(edits, [&](const ClockTreeEdit& edit) -> bool { return edit.target == root && edit.objective == Objective::kSourceLoad; }));
-      EXPECT_LT(tree.nodes()[root].output.get_x(), baseline.nodes()[root].output.get_x());
+      EXPECT_LT(tree.nodes()[root].driverData().output.get_x(), baseline.nodes()[root].driverData().output.get_x());
       EXPECT_LT(port_cap(tree), port_cap(baseline));
       EXPECT_LE(adjacent_wire(tree), adjacent_wire(baseline));
       EXPECT_LE(tree.window().latest(), baseline.window().latest() + kTimingEpsilonNs);
@@ -3557,8 +4242,8 @@ TEST(UnifiedOpt, PolishKeepsTheAreaEvenWithAnUnusedAllowance)
   const auto leaf = [&](int x, int wire_length, double slew) -> NodeId {
     const auto id = fixture.stage(0U, x);
     fixture.endpoint(id, x + wire_length);
-    fixture.nodes[id].cap_pf = fixture.nodes[id].timing_cap_pf = 0.01 + wire_length * 0.001 / 100.0;
-    fixture.nodes[id].output_slew.values.fill(slew);
+    fixture.nodes[id].editDriver().cap_pf = fixture.nodes[id].editDriver().timing_cap_pf = 0.01 + wire_length * 0.001 / 100.0;
+    fixture.nodes[id].editDriver().output_slew.values.fill(slew);
     return id;
   };
   const auto larger_excess = leaf(3, 3500, 0.17);
@@ -3576,8 +4261,8 @@ TEST(UnifiedOpt, PolishKeepsTheAreaEvenWithAnUnusedAllowance)
   RefineClockTree(tree);
   EXPECT_LE(tree.area(), baseline.area());
   for (const auto id : {better_efficiency, larger_excess, pin_dominated}) {
-    EXPECT_EQ(no_allowance.nodes()[id].cell, &fixture.masters[0].liberty);
-    EXPECT_EQ(tree.nodes()[id].cell, &fixture.masters[0].liberty);
+    EXPECT_EQ(no_allowance.nodes()[id].driverData().cell, &fixture.masters[0].liberty);
+    EXPECT_EQ(tree.nodes()[id].driverData().cell, &fixture.masters[0].liberty);
   }
   EXPECT_LE(tree.window().skew(), baseline.window().skew() + kTimingEpsilonNs);
   EXPECT_LE(tree.window().latest(), baseline.window().latest() + kTimingEpsilonNs);
@@ -3593,16 +4278,16 @@ TEST(UnifiedOpt, RejectsCapSlewAndFanoutViolationsWithoutChangingTree)
     fixture.endpoint(first, 403);
     fixture.endpoint(second, 403);
     if (rejected_rule == 0) {
-      fixture.nodes[0U].cap_limit_pf = 0.02;
+      fixture.nodes[0U].editDriver().cap_limit_pf = 0.02;
     } else if (rejected_rule == 1) {
-      fixture.nodes[0U].fanout_limit = 1U;
+      fixture.nodes[0U].editDriver().fanout_limit = 1U;
     } else {
-      fixture.nodes[first].input_limit_ns = 0.05;
+      fixture.nodes[first].editInput().input_limit_ns = 0.05;
     }
     ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
     const auto before = tree.window();
     EXPECT_FALSE(tree.bypass(trunk)) << rejected_rule;
-    EXPECT_EQ(tree.nodes()[trunk].children, (std::vector<NodeId>{first, second}));
+    EXPECT_EQ(tree.nodes()[trunk].driverData().children, (std::vector<NodeId>{first, second}));
     EXPECT_EQ(tree.window().max, before.max);
     EXPECT_FALSE(tree.changed());
   }
@@ -3631,16 +4316,16 @@ TEST(UnifiedOpt, RetainsJointAreaAndSkewRecoveryOnlyWithinBothTimingBounds)
   after.endpoints.min = {0.0, 0.0, 0.225, 0.225};
   after.endpoints.max = {0.0, 0.0, 0.411, 0.411};
   after.area_um2 = 11.0;
-  EXPECT_TRUE(AcceptAreaRecovery(before, after, 0.40));
-  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.395));
+  EXPECT_TRUE(AcceptAreaRecovery(before, after, 0.40, 0.08));
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.395, 0.08));
   after.violations.slew = 1U;
-  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.40));
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.40, 0.08));
   after.violations.slew = 0U;
   after.endpoints.min[3] = 0.20;
-  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.40));
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.40, 0.08));
   after.endpoints.min[3] = 0.225;
   after.area_um2 = before.area_um2;
-  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.40));
+  EXPECT_FALSE(AcceptAreaRecovery(before, after, 0.40, 0.08));
 }
 
 TEST(UnifiedOpt, SecondCycleUsesExactConfiguredSkewTarget)
@@ -3668,8 +4353,8 @@ TEST(UnifiedOpt, SecondDelayCheckpointKeepsCleanBoundedEditsWithoutRecovery)
   ClockTreeModel tree(fixture.environment, fixture.nodes, 6.0);
   ClockEvalState cp4{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area(), .clock_paths = {}};
   OptimizeClockDelay(tree);
-  EXPECT_EQ(tree.nodes()[critical].cell, &fixture.masters[1].liberty);
-  EXPECT_EQ(tree.nodes()[early].cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[critical].driverData().cell, &fixture.masters[1].liberty);
+  EXPECT_EQ(tree.nodes()[early].driverData().cell, &fixture.masters[1].liberty);
   ClockEvalState cp5{.branches = {}, .endpoints = tree.window(), .violations = {}, .area_um2 = tree.area(), .clock_paths = {}};
   EXPECT_FALSE(AcceptAreaBudgetedDelayReduction(cp4, cp5, cp4.area_um2));
   EXPECT_TRUE(AcceptAreaBudgetedDelayReduction(cp4, cp5, cp5.area_um2));
@@ -3687,7 +4372,7 @@ TEST(UnifiedOpt, SecondDelayCheckpointKeepsCleanBoundedEditsWithoutRecovery)
 
   ClockTreeModel bounded(fixture.environment, std::move(fixture.nodes), cp4.area_um2);
   OptimizeClockDelay(bounded);
-  EXPECT_EQ(bounded.nodes()[critical].cell, &fixture.masters[0].liberty);
+  EXPECT_EQ(bounded.nodes()[critical].driverData().cell, &fixture.masters[0].liberty);
   EXPECT_LE(bounded.area(), cp4.area_um2);
 }
 
@@ -3874,7 +4559,7 @@ TEST(UnifiedOpt, TrunkMergeCanUpsizeTheKeeperAndReplayTheChosenMaster)
     EXPECT_EQ(tree.sizingEdits(), 1U);
     EXPECT_FALSE(tree.nodes()[donor].active);
     EXPECT_EQ(tree.nodes()[moved].parent, keeper);
-    EXPECT_EQ(tree.nodes()[keeper].cell, &fixture.masters[1].liberty);
+    EXPECT_EQ(tree.nodes()[keeper].driverData().cell, &fixture.masters[1].liberty);
     EXPECT_NEAR(area - tree.area(), 1.0, kTolerance);
     EXPECT_LT(tree.window().latest(), before.latest());
 
@@ -3886,8 +4571,8 @@ TEST(UnifiedOpt, TrunkMergeCanUpsizeTheKeeperAndReplayTheChosenMaster)
     ASSERT_TRUE(replay.replayEdit(saved_edits.front(), nullptr));
     EXPECT_EQ(replay.edits(), 1U);
     EXPECT_EQ(replay.sizingEdits(), 1U);
-    EXPECT_EQ(replay.nodes()[keeper].cell, tree.nodes()[keeper].cell);
-    EXPECT_EQ(replay.nodes()[keeper].children, tree.nodes()[keeper].children);
+    EXPECT_EQ(replay.nodes()[keeper].driverData().cell, tree.nodes()[keeper].driverData().cell);
+    EXPECT_EQ(replay.nodes()[keeper].driverData().children, tree.nodes()[keeper].driverData().children);
     EXPECT_EQ(replay.window().max, tree.window().max);
   }
 }
@@ -3902,7 +4587,7 @@ TEST(UnifiedOpt, JointBypassRecentersParentWhenDirectBypassExceedsCap)
     const auto repeater = fixture.stage(parent, 2203, resize_parent ? 1U : 0U);
     const auto child = fixture.stage(repeater, 4203);
     if (resize_parent) {
-      fixture.nodes[child].pin_cap_pf = 0.05;
+      fixture.nodes[child].editInput().pin_cap_pf = 0.05;
     }
     const auto endpoint = fixture.endpoint(child, 4203);
     ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
@@ -3911,7 +4596,7 @@ TEST(UnifiedOpt, JointBypassRecentersParentWhenDirectBypassExceedsCap)
     EXPECT_FALSE(tree.bypass(repeater));
     EXPECT_EQ(tree.nodes()[child].parent, repeater);
     EXPECT_EQ(tree.window().max, before.max);
-    const auto parent_pose = tree.nodes()[parent].placement;
+    const auto parent_pose = tree.nodes()[parent].driverData().placement;
     if (!parent_pose) {
       FAIL() << "Expected a placed parent";
     }
@@ -3919,15 +4604,15 @@ TEST(UnifiedOpt, JointBypassRecentersParentWhenDirectBypassExceedsCap)
     ASSERT_TRUE(tree.bypassWithParentRecenter(repeater, Objective::kCriticalDelay));
     EXPECT_EQ(tree.edits(), 1U);
     EXPECT_EQ(tree.sizingEdits(), resize_parent ? 1U : 0U);
-    EXPECT_EQ(tree.nodes()[parent].cell, &fixture.masters[resize_parent ? 1U : 0U].liberty);
+    EXPECT_EQ(tree.nodes()[parent].driverData().cell, &fixture.masters[resize_parent ? 1U : 0U].liberty);
     EXPECT_FALSE(tree.nodes()[repeater].active);
     EXPECT_EQ(tree.nodes()[child].parent, parent);
-    const auto recentered = tree.nodes()[parent].placement;
+    const auto recentered = tree.nodes()[parent].driverData().placement;
     if (!recentered) {
       FAIL() << "Expected a recentered parent placement";
     }
     EXPECT_NE(recentered->origin, parent_pose->origin);
-    EXPECT_LE(tree.nodes()[parent].cap_pf, tree.nodes()[parent].cap_limit_pf);
+    EXPECT_LE(tree.nodes()[parent].driverData().cap_pf, tree.nodes()[parent].driverData().cap_limit_pf);
     EXPECT_LT(tree.window(endpoint).latest(), before.latest());
     EXPECT_LT(tree.window().latest(), before.latest());
   }
@@ -3940,7 +4625,7 @@ TEST(UnifiedOpt, LateParentMergesTwoEarlySiblingRepeaters)
   for (auto& table : source.timing_arc.delay_tables) {
     table.values = {0.02, 0.42, 0.02, 0.42};
   }
-  fixture.nodes.front().cell = &source;
+  fixture.nodes.front().editDriver().cell = &source;
   const auto first = fixture.stage(0U, 43);
   const auto second = fixture.stage(0U, 83);
   fixture.endpoint(fixture.stage(first, 63), 63);
@@ -3956,7 +4641,7 @@ TEST(UnifiedOpt, LateParentMergesTwoEarlySiblingRepeaters)
   OptimizeClockDelay(tree);
 
   EXPECT_NE(tree.nodes()[first].active, tree.nodes()[second].active);
-  EXPECT_EQ(tree.nodes().front().children.size(), 2U);
+  EXPECT_EQ(tree.nodes().front().driverData().children.size(), 2U);
   EXPECT_LT(tree.window().latest(), before.latest());
   EXPECT_LT(tree.area(), area);
 }
@@ -3973,17 +4658,17 @@ TEST(UnifiedOpt, DelayReductionMovesABacktrackingForkTowardItsRectilinearMedian)
   for (auto& node : fixture.nodes) {
     node.resize = false;
   }
-  const auto old_output = fixture.nodes[fork].output;
+  const auto old_output = fixture.nodes[fork].driverData().output;
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
-  const auto median = tree.medianAnchor(0U, tree.nodes()[fork].children);
+  const auto median = tree.medianAnchor(0U, tree.nodes()[fork].driverData().children);
   const auto before = tree.window();
   ASSERT_EQ(median, (Point<int>{601, 101}));
 
   OptimizeClockDelay(tree);
 
   EXPECT_LT(tree.window().latest(), before.latest());
-  EXPECT_LT(icts::ManhattanDbu(tree.nodes()[fork].output, median), icts::ManhattanDbu(old_output, median));
-  EXPECT_LE(icts::ManhattanDbu(tree.nodes()[fork].output, median), 4.0);
+  EXPECT_LT(icts::ManhattanDbu(tree.nodes()[fork].driverData().output, median), icts::ManhattanDbu(old_output, median));
+  EXPECT_LE(icts::ManhattanDbu(tree.nodes()[fork].driverData().output, median), 4.0);
 }
 
 TEST(UnifiedOpt, RecoveryMergeRepricesTheOutputOfAReparentedDriver)
@@ -4026,7 +4711,7 @@ TEST(UnifiedOpt, RecoveryMergeRepricesTheOutputOfAReparentedDriver)
     ASSERT_TRUE(safe.merge(donor, keeper, objective));
     EXPECT_EQ(safe.edits(), 1U);
     EXPECT_EQ(safe.sizingEdits(), 0U);
-    EXPECT_EQ(safe.nodes()[keeper].cell, &fixture.masters[1].liberty);
+    EXPECT_EQ(safe.nodes()[keeper].driverData().cell, &fixture.masters[1].liberty);
     EXPECT_EQ(safe.nodes()[moved].parent, keeper);
     EXPECT_GT(safe.window(moved_endpoint).max[2], moved_before.max[2]);
     EXPECT_EQ(safe.window().max, safe_before.max);
@@ -4153,8 +4838,8 @@ TEST(UnifiedOpt, DontTouchClockNetDisablesBranchEditNet)
   facts.environment.fanout_limit = 16U;
   const auto snap = EvaluateClockState(design, *clock, wrapper, facts, sta, *built.context_id, 0.5, {0.5, 0.5});
   ASSERT_TRUE(snap.has_value());
-  const auto root_branch = std::ranges::find(snap->branches, std::string{"root"}, &Branch::net);
-  const auto sub_branch = std::ranges::find(snap->branches, std::string{"sub"}, &Branch::net);
+  const auto root_branch = std::ranges::find(snap->branches, std::string{"root"}, &Branch::netName);
+  const auto sub_branch = std::ranges::find(snap->branches, std::string{"sub"}, &Branch::netName);
   ASSERT_NE(root_branch, snap->branches.end());
   ASSERT_NE(sub_branch, snap->branches.end());
   EXPECT_TRUE(root_branch->edit_net);
@@ -4167,15 +4852,15 @@ TEST(UnifiedOpt, PerEdgeSlewLimitUtilizationAndCandidateChecksMatchEachEdge)
 {
   TreeFixture fixture;
   auto& root = fixture.nodes[0];
-  root.input_limit_by_edge_ns = {0.02, 0.10};
-  root.output_limit_by_edge_ns = {0.02, 0.10};
-  root.input_limit_ns = root.output_limit_ns = 0.02;
-  root.cap_pf = root.timing_cap_pf = 0.05;
+  root.editInput().input_limit_by_edge_ns = {0.02, 0.10};
+  root.editDriver().output_limit_by_edge_ns = {0.02, 0.10};
+  root.editInput().input_limit_ns = root.editDriver().output_limit_ns = 0.02;
+  root.editDriver().cap_pf = root.editDriver().timing_cap_pf = 0.05;
   root.signal.slew = {0.015, 0.060, 0.015, 0.060};
-  root.output_slew.values = {0.015, 0.060, 0.015, 0.060};
+  root.editDriver().output_slew.values = {0.015, 0.060, 0.015, 0.060};
   const auto leaf = fixture.endpoint(0, 100);
-  fixture.nodes[leaf].input_limit_by_edge_ns = {0.02, 0.10};
-  fixture.nodes[leaf].input_limit_ns = 0.02;
+  fixture.nodes[leaf].editInput().input_limit_by_edge_ns = {0.02, 0.10};
+  fixture.nodes[leaf].editInput().input_limit_ns = 0.02;
   fixture.nodes[leaf].signal.slew = {0.015, 0.060, 0.015, 0.060};
 
   const ClockTreeModel tree(fixture.environment, fixture.nodes);
@@ -4197,7 +4882,7 @@ TEST(UnifiedOpt, InsertAndResizeRepairViolationsAboveSourceSlewWithinElectricalL
     fixture.environment.slew_target_ns = config.get_clock_buf_tran("clock");
     fixture.environment.robust_slew_limit_ns = config.get_clock_buf_tran("clock");
     fixture.nodes.front().signal.slew.fill(0.02);
-    fixture.nodes.front().output_slew.values.fill(0.02);
+    fixture.nodes.front().editDriver().output_slew.values.fill(0.02);
     for (auto& master : fixture.masters) {
       master.liberty.input_slew_limit_ns = 0.10;
       master.liberty.output_slew_limit_ns = 0.10;
@@ -4210,7 +4895,7 @@ TEST(UnifiedOpt, InsertAndResizeRepairViolationsAboveSourceSlewWithinElectricalL
   TreeFixture fanout;
   configure(fanout);
   fanout.environment.fanout_limit = 2U;
-  fanout.nodes.front().fanout_limit = 2U;
+  fanout.nodes.front().editDriver().fanout_limit = 2U;
   const std::array group{fanout.endpoint(0, 103), fanout.endpoint(0, 107)};
   fanout.endpoint(0, 203);
   ClockTreeModel inserted(fanout.environment, fanout.nodes);
@@ -4230,7 +4915,7 @@ TEST(UnifiedOpt, InsertAndResizeRepairViolationsAboveSourceSlewWithinElectricalL
   const auto stage = cap.stage(0, 103);
   const auto terminal = cap.endpoint(stage, 203, 0.04);
   cap.nodes[stage].signal.slew.fill(0.02);
-  cap.nodes[stage].output_slew.values.fill(0.04);
+  cap.nodes[stage].editDriver().output_slew.values.fill(0.04);
   cap.nodes[terminal].signal.slew.fill(0.04);
   for (const bool track : {false, true}) {
     SCOPED_TRACE(track);
@@ -4240,8 +4925,8 @@ TEST(UnifiedOpt, InsertAndResizeRepairViolationsAboveSourceSlewWithinElectricalL
     }
     ASSERT_GT(resized.utilization(stage, false), 1.0);
     ASSERT_TRUE(resized.resize(stage, cap.masters[1], Objective::kMargin));
-    ASSERT_TRUE(resized.nodes()[stage].placement.has_value());
-    EXPECT_NE(resized.nodes()[stage].placement->origin, cap.nodes[stage].placement->origin);
+    ASSERT_TRUE(resized.nodes()[stage].driverData().placement.has_value());
+    EXPECT_NE(resized.nodes()[stage].driverData().placement->origin, cap.nodes[stage].driverData().placement->origin);
     EXPECT_EQ(resized.edits(), 1U);
     EXPECT_EQ(resized.sizingEdits(), track ? 1U : 0U);
     EXPECT_LE(resized.utilization(stage, false), 1.0);
@@ -4253,10 +4938,56 @@ TEST(UnifiedOpt, InsertAndResizeRepairViolationsAboveSourceSlewWithinElectricalL
   const auto clean_stage = critical.stage(0, 103);
   const auto clean_terminal = critical.endpoint(clean_stage, 203, 0.015);
   critical.nodes[clean_stage].signal.slew.fill(0.015);
-  critical.nodes[clean_stage].output_slew.values.fill(0.015);
+  critical.nodes[clean_stage].editDriver().output_slew.values.fill(0.015);
   critical.nodes[clean_terminal].signal.slew.fill(0.015);
   ClockTreeModel protected_delay(critical.environment, critical.nodes);
   EXPECT_FALSE(protected_delay.resize(clean_stage, critical.masters[1], Objective::kCriticalDelay));
+}
+
+TEST(UnifiedOpt, DownsizeSubtreeStageRosterMatchesAncestryScan)
+{
+  using namespace icts::optimization;
+  std::vector<Branch> branches(10U);
+  const auto link = [&](NodeId parent, std::initializer_list<NodeId> children) {
+    branches[parent].editDriver().children = children;
+    for (const auto child : children) {
+      branches[child].parent = parent;
+    }
+  };
+  link(0U, {5U, 1U});
+  link(1U, {6U, 3U});
+  link(5U, {2U, 4U});
+  link(7U, {9U, 8U});
+  for (NodeId id = 0; id < branches.size(); ++id) {
+    branches[id].generated = true;
+    branches[id].resize = true;
+    branches[id].editDriver().net = BranchName("branch");
+  }
+  branches[2U].active = false;
+  branches[6U].resize = false;
+  // The retired child reference must follow its current parent.
+  branches[7U].editDriver().children.push_back(4U);
+
+  std::vector<NodeId> traversal;
+  for (const auto root : {0U, 1U, 5U, 7U}) {
+    std::vector<NodeId> reference;
+    for (NodeId id = 0U; id < branches.size(); ++id) {
+      const auto& stage = branches[id];
+      if (!stage.active || !stage.driver() || !stage.generated || !stage.resize) {
+        continue;
+      }
+      auto parent = id;
+      while (parent != kNoNode && parent != root) {
+        parent = branches[parent].parent;
+      }
+      if (parent == root) {
+        reference.push_back(id);
+      }
+    }
+    CollectDownsizeSubtreeStages(branches, root, traversal);
+    std::ranges::sort(traversal);
+    EXPECT_EQ(traversal, reference);
+  }
 }
 
 TEST(UnifiedOpt, StraightensDetouredUnaryChainsBeforeSkewBalanceAndProtectsBalancingStages)
@@ -4282,9 +5013,9 @@ TEST(UnifiedOpt, StraightensDetouredUnaryChainsBeforeSkewBalanceAndProtectsBalan
   fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
 
   const auto place_at = [&](NodeId id, const Point<int>& origin) -> void {
-    fixture.nodes[id].placement->origin = origin;
+    fixture.nodes[id].editDriver().placement->origin = origin;
     fixture.nodes[id].input = origin + fixture.masters[0].geometry.input_offset_dbu;
-    fixture.nodes[id].output = origin + fixture.masters[0].geometry.output_offset_dbu;
+    fixture.nodes[id].editDriver().output = origin + fixture.masters[0].geometry.output_offset_dbu;
   };
 
   // Shallow fast leaf sets the global min arrival so multi-stage non-critical
@@ -4326,16 +5057,16 @@ TEST(UnifiedOpt, StraightensDetouredUnaryChainsBeforeSkewBalanceAndProtectsBalan
   const auto before = tree.window();
   OptimizeClockDelay(tree);
 
-  EXPECT_EQ(tree.nodes()[v_buf].output.get_y(), 101);
-  EXPECT_GE(tree.nodes()[v_buf].output.get_x(), 203);
-  EXPECT_LE(tree.nodes()[v_buf].output.get_x(), 603);
+  EXPECT_EQ(tree.nodes()[v_buf].driverData().output.get_y(), 101);
+  EXPECT_GE(tree.nodes()[v_buf].driverData().output.get_x(), 203);
+  EXPECT_LE(tree.nodes()[v_buf].driverData().output.get_x(), 603);
 
-  EXPECT_EQ(tree.nodes()[u1].output.get_y(), 101);
-  EXPECT_EQ(tree.nodes()[u2].output.get_y(), 101);
-  EXPECT_GE(tree.nodes()[u1].output.get_x(), 1003);
-  EXPECT_LE(tree.nodes()[u2].output.get_x(), 1503);
+  EXPECT_EQ(tree.nodes()[u1].driverData().output.get_y(), 101);
+  EXPECT_EQ(tree.nodes()[u2].driverData().output.get_y(), 101);
+  EXPECT_GE(tree.nodes()[u1].driverData().output.get_x(), 1003);
+  EXPECT_LE(tree.nodes()[u2].driverData().output.get_x(), 1503);
 
-  EXPECT_EQ(tree.nodes()[bal_buf].output, (Point<int>{2103, 301}));
+  EXPECT_EQ(tree.nodes()[bal_buf].driverData().output, (Point<int>{2103, 301}));
   EXPECT_LE(tree.window().latest(), before.latest() + kTimingEpsilonNs);
   EXPECT_TRUE(before.preservesDelaySkewBudget(tree.window()));
 }
@@ -4366,13 +5097,13 @@ TEST(UnifiedOpt, StraightenClockChainsIgnoresLocalPinOffsetWithinCellQuantizatio
   // shifted vertically by only 4 DBU (well within 2*(width+height) cell quantization).
   const auto parent = fixture.stage(0U, 203);
   const auto buf = fixture.stage(parent, 400);
-  if (auto& placement = fixture.nodes[buf].placement; placement.has_value()) {
+  if (auto& placement = fixture.nodes[buf].editDriver().placement; placement.has_value()) {
     placement->origin = {400, 104};
   } else {
     FAIL() << "Expected buffer placement";
   }
   fixture.nodes[buf].input = Point<int>{400, 104} + fixture.masters[0].geometry.input_offset_dbu;
-  fixture.nodes[buf].output = Point<int>{400, 104} + fixture.masters[0].geometry.output_offset_dbu;
+  fixture.nodes[buf].editDriver().output = Point<int>{400, 104} + fixture.masters[0].geometry.output_offset_dbu;
   fixture.endpoint(buf, 603);
 
   for (auto& node : fixture.nodes) {
@@ -4383,7 +5114,7 @@ TEST(UnifiedOpt, StraightenClockChainsIgnoresLocalPinOffsetWithinCellQuantizatio
   ClockTreeModel tree(fixture.environment, std::move(fixture.nodes));
   OptimizeClockDelay(tree);
   EXPECT_EQ(tree.edits(), 0U);
-  EXPECT_EQ(tree.nodes()[buf].output.get_y(), 104 + fixture.masters[0].geometry.output_offset_dbu.get_y());
+  EXPECT_EQ(tree.nodes()[buf].driverData().output.get_y(), 104 + fixture.masters[0].geometry.output_offset_dbu.get_y());
 }
 
 TEST(UnifiedOpt, StraightenClockChainsScopedToTouchedNodes)
@@ -4415,13 +5146,13 @@ TEST(UnifiedOpt, StraightenClockChainsScopedToTouchedNodes)
 
   const auto parent = fixture.stage(0U, 203);
   const auto buf = fixture.stage(parent, 400);
-  if (auto& placement = fixture.nodes[buf].placement; placement.has_value()) {
+  if (auto& placement = fixture.nodes[buf].editDriver().placement; placement.has_value()) {
     placement->origin = {400, 300};
   } else {
     FAIL() << "Expected buffer placement";
   }
   fixture.nodes[buf].input = Point<int>{400, 300} + fixture.masters[0].geometry.input_offset_dbu;
-  fixture.nodes[buf].output = Point<int>{400, 300} + fixture.masters[0].geometry.output_offset_dbu;
+  fixture.nodes[buf].editDriver().output = Point<int>{400, 300} + fixture.masters[0].geometry.output_offset_dbu;
   fixture.endpoint(buf, 603);
 
   for (auto& node : fixture.nodes) {
@@ -4434,12 +5165,12 @@ TEST(UnifiedOpt, StraightenClockChainsScopedToTouchedNodes)
   untouched_mask[crit] = 1U;
   StraightenClockChains(tree, Objective::kStraighten, untouched_mask);
   EXPECT_EQ(tree.edits(), 0U);
-  EXPECT_EQ(tree.nodes()[buf].output.get_y(), 300 + fixture.masters[0].geometry.output_offset_dbu.get_y());
+  EXPECT_EQ(tree.nodes()[buf].driverData().output.get_y(), 300 + fixture.masters[0].geometry.output_offset_dbu.get_y());
 
   untouched_mask[buf] = 1U;
   StraightenClockChains(tree, Objective::kStraighten, untouched_mask);
   EXPECT_GT(tree.edits(), 0U);
-  EXPECT_EQ(tree.nodes()[buf].output.get_y(), 101);
+  EXPECT_EQ(tree.nodes()[buf].driverData().output.get_y(), 101);
 }
 
 TEST(UnifiedOpt, RefineClockTreeStraightensPostBalanceDetourChain)
@@ -4465,9 +5196,9 @@ TEST(UnifiedOpt, RefineClockTreeStraightensPostBalanceDetourChain)
   fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
 
   const auto place_at = [&](NodeId id, const Point<int>& origin) -> void {
-    fixture.nodes[id].placement->origin = origin;
+    fixture.nodes[id].editDriver().placement->origin = origin;
     fixture.nodes[id].input = origin + fixture.masters[0].geometry.input_offset_dbu;
-    fixture.nodes[id].output = origin + fixture.masters[0].geometry.output_offset_dbu;
+    fixture.nodes[id].editDriver().output = origin + fixture.masters[0].geometry.output_offset_dbu;
   };
 
   // Fast and critical reference branches bracket the detoured chain's timing window.
@@ -4477,7 +5208,7 @@ TEST(UnifiedOpt, RefineClockTreeStraightensPostBalanceDetourChain)
   fixture.endpoint(crit, 3003, 0.01, 0.0);
 
   const auto start = fixture.stage(0U, 403, 0U, 0.05);
-  fixture.nodes[start].cap_limit_pf = 0.012;
+  fixture.nodes[start].editDriver().cap_limit_pf = 0.012;
   const auto b1 = fixture.stage(start, 403);
   place_at(b1, {400, 104});
   const auto b2 = fixture.stage(b1, 103);
@@ -4503,10 +5234,10 @@ TEST(UnifiedOpt, RefineClockTreeStraightensPostBalanceDetourChain)
   const auto before = tree.window();
   RefineClockTree(tree);
 
-  EXPECT_GE(tree.nodes()[b2].output.get_x(), tree.nodes()[start].output.get_x());
-  EXPECT_LE(tree.nodes()[b2].output.get_x(), tree.nodes()[end].input.get_x());
-  EXPECT_GE(tree.nodes()[b3].output.get_x(), tree.nodes()[start].output.get_x());
-  EXPECT_LE(tree.nodes()[b3].output.get_x(), tree.nodes()[end].input.get_x());
+  EXPECT_GE(tree.nodes()[b2].driverData().output.get_x(), tree.nodes()[start].driverData().output.get_x());
+  EXPECT_LE(tree.nodes()[b2].driverData().output.get_x(), tree.nodes()[end].input.get_x());
+  EXPECT_GE(tree.nodes()[b3].driverData().output.get_x(), tree.nodes()[start].driverData().output.get_x());
+  EXPECT_LE(tree.nodes()[b3].driverData().output.get_x(), tree.nodes()[end].input.get_x());
   EXPECT_LE(tree.window().latest(), before.latest() + kTimingEpsilonNs);
   EXPECT_LE(tree.window().skew(), before.skew() + kTimingEpsilonNs);
 
@@ -4516,8 +5247,8 @@ TEST(UnifiedOpt, RefineClockTreeStraightensPostBalanceDetourChain)
 
   ClockTreeModel replayed(fixture.environment, std::move(nodes_copy));
   EXPECT_TRUE(replayed.replayEdit(*chain_edit, nullptr));
-  EXPECT_EQ(replayed.nodes()[b2].output, tree.nodes()[b2].output);
-  EXPECT_EQ(replayed.nodes()[b3].output, tree.nodes()[b3].output);
+  EXPECT_EQ(replayed.nodes()[b2].driverData().output, tree.nodes()[b2].driverData().output);
+  EXPECT_EQ(replayed.nodes()[b3].driverData().output, tree.nodes()[b3].driverData().output);
 }
 
 TEST(UnifiedOpt, StraightenClockChainsFallsBackToHalfClamp)
@@ -4543,9 +5274,9 @@ TEST(UnifiedOpt, StraightenClockChainsFallsBackToHalfClamp)
   fixture.environment.placement = LocalLegalization::prepareCellEnvironment(multi_row);
 
   const auto place_at = [&](NodeId id, const Point<int>& origin) -> void {
-    fixture.nodes[id].placement->origin = origin;
+    fixture.nodes[id].editDriver().placement->origin = origin;
     fixture.nodes[id].input = origin + fixture.masters[0].geometry.input_offset_dbu;
-    fixture.nodes[id].output = origin + fixture.masters[0].geometry.output_offset_dbu;
+    fixture.nodes[id].editDriver().output = origin + fixture.masters[0].geometry.output_offset_dbu;
   };
 
   // Detoured chain starts at 0.665 ns vs fast at 0.600 ns (65 ps early headroom).
@@ -4576,10 +5307,10 @@ TEST(UnifiedOpt, StraightenClockChainsFallsBackToHalfClamp)
   StraightenClockChains(tree, Objective::kPolish);
 
   EXPECT_GT(tree.edits(), 0U);
-  EXPECT_GT(tree.nodes()[b1].output.get_x(), 103);
-  EXPECT_LT(tree.nodes()[b1].output.get_x(), 1101);
-  EXPECT_GT(tree.nodes()[b2].output.get_x(), 103);
-  EXPECT_LT(tree.nodes()[b2].output.get_x(), 1101);
+  EXPECT_GT(tree.nodes()[b1].driverData().output.get_x(), 103);
+  EXPECT_LT(tree.nodes()[b1].driverData().output.get_x(), 1101);
+  EXPECT_GT(tree.nodes()[b2].driverData().output.get_x(), 103);
+  EXPECT_LT(tree.nodes()[b2].driverData().output.get_x(), 1101);
   EXPECT_LE(tree.window().latest(), before.latest() + kTimingEpsilonNs);
   EXPECT_LE(tree.window().skew(), before.skew() + kTimingEpsilonNs);
 }
@@ -4589,7 +5320,7 @@ TEST(UnifiedOpt, BypassRejectsMergingTrunkWhenChildWireSlewExceedsRobustLimit)
   for (const bool strict_robust_slew : {true, false}) {
     SCOPED_TRACE(strict_robust_slew);
     TreeFixture fixture(200.0, 0.001);
-    fixture.environment.robust_slew_limit_ns = strict_robust_slew ? 0.08 : 0.25;
+    fixture.environment.robust_slew_limit_ns = strict_robust_slew ? 0.04 : 0.25;
     const auto parent = fixture.stage(0U, 3);
     const auto repeater = fixture.stage(parent, 1003);
     const auto child = fixture.stage(repeater, 2003);
@@ -4605,8 +5336,8 @@ TEST(UnifiedOpt, BypassRejectsMergingTrunkWhenChildWireSlewExceedsRobustLimit)
     EXPECT_EQ(tree.nodes()[repeater].active, strict_robust_slew);
     EXPECT_EQ(tree.nodes()[child].parent, strict_robust_slew ? repeater : parent);
     if (!strict_robust_slew) {
-      const double child_wire_slew = tree.nodes()[child].signal.slew[2] - tree.nodes()[parent].output_slew.values[2];
-      EXPECT_GT(child_wire_slew, icts::RobustTrunkWireSlewLimit(0.08));
+      const double child_wire_slew = tree.nodes()[child].signal.slew[2] - tree.nodes()[parent].driverData().output_slew.values[2];
+      EXPECT_GT(child_wire_slew, icts::RobustTrunkWireSlewLimit(0.04));
       EXPECT_LE(child_wire_slew, icts::RobustTrunkWireSlewLimit(0.25));
     }
   }

@@ -1,0 +1,697 @@
+/* Synthetic clock-gate resize fixtures using one characterized corner. */
+library(ClockGateResize) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit(1, pf);
+  voltage_unit : "1V";
+  nom_voltage : 1;
+  default_max_transition : 2;
+  default_max_fanout : 16;
+  lu_table_template(delay) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1("0, 2");
+    index_2("0, 2");
+  }
+  lu_table_template(check) {
+    variable_1 : related_pin_transition;
+    variable_2 : constrained_pin_transition;
+    index_1("0, 2");
+    index_2("0, 2");
+  }
+  power_lut_template(pwr) {
+    variable_1 : input_transition_time;
+    variable_2 : total_output_net_capacitance;
+    index_1("0, 2");
+    index_2("0, 2");
+  }
+  cell(INV_ORIGINAL) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "inv";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(A) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        cell_fall(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "A";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(INV_REPLACEMENT) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "inv";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(A) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        cell_fall(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "A";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(INV_FAST_REPLACEMENT) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "inv";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(A) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!A";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+        cell_fall(delay) { values("0.03, 0.03", "0.03, 0.03"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "A";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(REPEATER) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "buf";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(A) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "A";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        cell_fall(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "A";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(COMB_ORIGINAL) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "comb";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(C) { direction : input; capacitance : 0.02; }
+    pin(E) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!(C | E)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.25, 0.25", "0.25, 0.25"); }
+        cell_fall(delay) { values("0.25, 0.25", "0.25, 0.25"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      timing() {
+        related_pin : "E";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        cell_fall(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(COMB_REPLACEMENT) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "comb";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(C) { direction : input; capacitance : 0.03; }
+    pin(E) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!(C | E)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.1, 0.1", "0.1, 0.1"); }
+        cell_fall(delay) { values("0.1, 0.1", "0.1, 0.1"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      timing() {
+        related_pin : "E";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        cell_fall(delay) { values("0.04, 0.04", "0.04, 0.04"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(COMB_BAD_VT) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "comb";
+    threshold_voltage_group : "other_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(C) { direction : input; capacitance : 0.02; }
+    pin(E) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!(C | E)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      timing() {
+        related_pin : "E";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(COMB_BAD_FOOTPRINT) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "other";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(C) { direction : input; capacitance : 0.02; }
+    pin(E) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!(C | E)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      timing() {
+        related_pin : "E";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(COMB_BAD_FUNCTION) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "comb";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(C) { direction : input; capacitance : 0.02; }
+    pin(E) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!(C & E)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      timing() {
+        related_pin : "E";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(COMB_DONT_USE) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "comb";
+    threshold_voltage_group : "fixture_vt";
+    dont_use : true;
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(C) { direction : input; capacitance : 0.02; }
+    pin(E) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!(C | E)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      timing() {
+        related_pin : "E";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(COMB_PIN_MISMATCH) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "comb";
+    threshold_voltage_group : "fixture_vt";
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(C) { direction : input; capacitance : 0.02; }
+    pin(E) { direction : input; capacitance : 0.02; }
+    pin(Y) {
+      direction : output;
+      function : "!(C | E)";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      timing() {
+        related_pin : "E";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        cell_fall(delay) { values("0.01, 0.01", "0.01, 0.01"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(ICG_ORIGINAL) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "icg";
+    threshold_voltage_group : "fixture_vt";
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    latch(IQ, IQN) { enable : "!C"; data_in : "E | T"; }
+    pin(C) { direction : input; capacitance : 0.02; clock : true; clock_gate_clock_pin : true; min_pulse_width_high : 0.1; min_pulse_width_low : 0.1; }
+    pin(E) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_enable_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+    }
+    pin(T) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_test_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+    }
+    pin(Y) {
+      direction : output;
+      function : "C & IQ";
+      max_capacitance : 1;
+      clock_gate_out_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.25, 0.25", "0.25, 0.25"); }
+        cell_fall(delay) { values("0.25, 0.25", "0.25, 0.25"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(ICG_REPLACEMENT) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "icg";
+    threshold_voltage_group : "fixture_vt";
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    latch(IQ, IQN) { enable : "!C"; data_in : "E | T"; }
+    pin(C) { direction : input; capacitance : 0.02; clock : true; clock_gate_clock_pin : true; min_pulse_width_high : 0.1; min_pulse_width_low : 0.1; }
+    pin(E) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_enable_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+    }
+    pin(T) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_test_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+    }
+    pin(Y) {
+      direction : output;
+      function : "C & IQ";
+      max_capacitance : 1;
+      clock_gate_out_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.1, 0.1", "0.1, 0.1"); }
+        cell_fall(delay) { values("0.1, 0.1", "0.1, 0.1"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(ICG_REGRESSION) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "icg";
+    threshold_voltage_group : "fixture_vt";
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    latch(IQ, IQN) { enable : "!C"; data_in : "E | T"; }
+    pin(C) { direction : input; capacitance : 0.02; clock : true; clock_gate_clock_pin : true; min_pulse_width_high : 0.1; min_pulse_width_low : 0.1; }
+    pin(E) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_enable_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+        fall_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+        fall_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+      }
+    }
+    pin(T) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_test_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+        fall_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+        fall_constraint(check) { values("0.65, 0.65", "0.65, 0.65"); }
+      }
+    }
+    pin(Y) {
+      direction : output;
+      function : "C & IQ";
+      max_capacitance : 1;
+      clock_gate_out_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+        cell_fall(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(ICG_BAD_STATE) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "icg";
+    threshold_voltage_group : "fixture_vt";
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    pg_pin(VP) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VG) { pg_type : primary_ground; voltage_name : VSS; }
+    latch(IQ, IQN) { enable : "!C"; data_in : "E & T"; }
+    pin(C) { direction : input; capacitance : 0.02; clock : true; clock_gate_clock_pin : true; min_pulse_width_high : 0.1; min_pulse_width_low : 0.1; }
+    pin(E) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_enable_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+    }
+    pin(T) {
+      direction : input;
+      capacitance : 0.02;
+      clock_gate_test_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_type : setup_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+      timing() {
+        related_pin : "C";
+        timing_type : hold_rising;
+        rise_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+        fall_constraint(check) { values("0.02, 0.02", "0.02, 0.02"); }
+      }
+    }
+    pin(Y) {
+      direction : output;
+      function : "C & IQ";
+      max_capacitance : 1;
+      clock_gate_out_pin : true;
+      timing() {
+        related_pin : "C";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+        cell_fall(delay) { values("0.05, 0.05", "0.05, 0.05"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+      internal_power() {
+        related_pin : "C";
+        rise_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+        fall_power(pwr) { values("0.01, 0.01", "0.01, 0.01"); }
+      }
+    }
+  }
+  cell(CONTROL_FF) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "control";
+    threshold_voltage_group : "fixture_vt";
+    ff(IQ, IQN) { clocked_on : "!C"; next_state : D; }
+    pin(C) { direction : input; capacitance : 0.02; clock : true; }
+    pin(D) { direction : input; capacitance : 0.02; }
+    pin(Q) {
+      direction : output;
+      function : "IQ";
+      max_capacitance : 1;
+      timing() {
+        related_pin : "C";
+        timing_sense : non_unate;
+        timing_type : falling_edge;
+        cell_rise(delay) { values("0.35, 0.35", "0.35, 0.35"); }
+        cell_fall(delay) { values("0.35, 0.35", "0.35, 0.35"); }
+        rise_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+        fall_transition(delay) { values("0.08, 0.08", "0.08, 0.08"); }
+      }
+    }
+  }
+  cell(CLOCK_RECEIVER) {
+    area : 1;
+    cell_leakage_power : 0;
+    cell_footprint : "receiver";
+    threshold_voltage_group : "fixture_vt";
+    pin(C) { direction : input; capacitance : 0.02; clock : true; }
+  }
+}

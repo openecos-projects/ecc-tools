@@ -22,11 +22,16 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "FastSTAClockNetParasitic.hh"
 #include "FastSTAClockWire.hh"
+#include "FastSTAParasitics.hh"
+#include "IdbLayer.h"
+#include "IdbLayout.h"
+#include "IdbUnits.h"
 #include "gtest/gtest.h"
 #include "io/Wrapper.hh"
 #include "state/FastSTAClockState.hh"
@@ -109,6 +114,76 @@ TEST(ClockWireGeometry, MissingTracksRemainUnavailableAndDeclaredCountIsRespecte
   EXPECT_EQ(FastStaClockWire::nearestTrack(layer, true, -100, -1000, 1000), -100);
 }
 
+TEST(ClockWireGeometry, MissingUnconfiguredLayerRcCanonicalizesAffineSegments)
+{
+  idb::IdbLayout layout;
+  layout.get_units()->set_microns_dbu(1000);
+  for (const auto* name : {"M1", "M2", "M3", "M4", "M5"}) {
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer(name, "ROUTING"));
+    ASSERT_NE(layer, nullptr);
+    layer->set_width(100);
+    if (std::string_view(name) == "M4" || std::string_view(name) == "M5") {
+      layer->set_resistance(0.1);
+      layer->set_capacitance(0.001);
+      layer->set_edge_capacitance(0.0);
+    }
+    layout.get_layers()->add_routing_layer(layer);
+  }
+
+  Wrapper wrapper;
+  wrapper.set_idb_layout(&layout);
+  FastStaContext context;
+  context.wrapper = &wrapper;
+  context.dbu_per_um = 1000;
+  context.routing_layer = 4;
+  context.clock_layers = {4U, 5U};
+  ASSERT_FALSE(wrapper.queryClockWireTechnology(4, context.clock_layers).has_value());
+  ASSERT_FALSE(FastStaClockWire::prepareTechnology(context).has_value());
+  ASSERT_FALSE(context.clock_wire_technology);
+
+  context.nodes.resize(5);
+  context.nodes[0].location = {0, 1000};
+  context.nodes[1].location = {2000, 1000};
+  context.nodes[2].location = {1000, 0};
+  context.nodes[3].location = context.nodes[2].location;
+  context.nodes[4].location = {3000, 2000};
+  FastStaNet net;
+  net.setName("clock");
+  net.domain = FastStaNetDomain::kClock;
+  net.setDriver(0U);
+  net.mutableLoads() = {1U, 2U, 3U, 4U};
+  context.nets.push_back(std::move(net));
+  const std::vector<FastStaRcSegment> segments{
+      {.begin = {0, 1000}, .end = {2000, 1000}},    {.begin = {2000, 1000}, .end = {0, 1000}},    {.begin = {500, 1000}, .end = {1500, 1000}},
+      {.begin = {1000, 0}, .end = {1000, 2000}},    {.begin = {0, 1000}, .end = {0, 2000}},       {.begin = {0, 2000}, .end = {1000, 2000}},
+      {.begin = {2000, 1000}, .end = {3000, 2000}}, {.begin = {2000, 1000}, .end = {2000, 1200}},
+  };
+  ASSERT_TRUE(FastStaParasitics::buildNetParasiticFromSegments(context, 0U, segments)) << context.timing_summary.fallback_reason;
+  const auto& rc = context.nets.front().parasitic();
+  ASSERT_FALSE(rc.rc_nodes.empty());
+  EXPECT_EQ(rc.rc_edges.size(), rc.rc_nodes.size() - 1);
+  EXPECT_EQ(rc.rc_nodes.at(rc.rootRcNodeId()).terminal_node_id, 0U);
+  const auto terminal = std::ranges::find_if(rc.rc_nodes, [](const auto& node) { return node.terminal_node_id == 2U; });
+  ASSERT_NE(terminal, rc.rc_nodes.end());
+  EXPECT_EQ(terminal->details().terminals, (std::vector<FastStaNodeId>{2U, 3U}));
+
+  // The orthogonal branches span 3 um in union and the diagonal is 2 um.
+  // The loop and open stub add no RC to the terminal tree.
+  double resistance = 0.0;
+  double edge_cap = 0.0;
+  for (const auto& edge : rc.rc_edges) {
+    resistance += edge.resistance_ohm;
+    edge_cap += edge.capacitance_pf;
+  }
+  double node_cap = 0.0;
+  for (const auto& node : rc.rc_nodes)
+    node_cap += node.wire_cap_pf;
+  const auto expected = wrapper.queryRequiredClockTimingWireCapacitanceProfile(4, 5.0, std::nullopt);
+  EXPECT_NEAR(resistance, wrapper.queryRequiredWireResistance(4, 5.0, std::nullopt), 1e-12);
+  EXPECT_NEAR(edge_cap, expected.total_cap_pf, 1e-12);
+  EXPECT_NEAR(node_cap, edge_cap, 1e-12);
+}
+
 auto layeringTechnology() -> ClockWireTechnology
 {
   ClockWireTechnology technology;
@@ -160,8 +235,8 @@ TEST(ClockWireGeometry, PinTapReusesExistingMetalAndPrunesTheObsoleteTerminalStu
   for (const auto x : {2, 10}) {
     FastStaContext context;
     context.nodes.resize(2);
-    context.nodes[0].name = "source";
-    context.nodes[1].name = "sink";
+    context.nodes[0].setName("source");
+    context.nodes[1].setName("sink");
     std::vector<ClockWireSite> sites{{"a", {0, 0}, {}, {{0, 1, {x, 0}}}, {}}, {"b", {10, 0}, {}, {{1, 1, {10, 0}}}, {}}};
     std::vector<ClockWireLeg> wires{{0, 1, 1, false, {}, {}}};
     ASSERT_FALSE(FastStaClockWire::attachPinAccess(context, layeringTechnology(), sites, wires));
@@ -560,12 +635,12 @@ TEST(ClockWireGeometry, MacroDetourLeavesABlockedOnTrackViaThroughTheTerminalLay
 auto freshPhysicalNode(std::string name, int x, int y, int layer, FastStaNodeId terminal = kInvalidFastStaNodeId) -> FastStaRcNode
 {
   FastStaRcNode node;
-  node.name = std::move(name);
+  node.editDetails().name = std::move(name);
   node.location = {x, y};
-  node.routing_layer = layer;
+  node.editDetails().routing_layer = layer;
   node.terminal_node_id = terminal;
   if (terminal != kInvalidFastStaNodeId)
-    node.terminal_node_ids.push_back(terminal);
+    node.editDetails().terminals.push_back(terminal);
   return node;
 }
 
@@ -575,7 +650,7 @@ TEST(ClockWireGeometry, PhysicalOverlapIsUnionedAndCleanupIsIdempotent)
   tree.rc_nodes = {freshPhysicalNode("source", 0, 0, 0, 0), freshPhysicalNode("middle", 5, 0, 0, 1), freshPhysicalNode("sink", 10, 0, 0, 2),
                    freshPhysicalNode("same_middle", 5, 0, 0)};
   tree.rc_edges = {{.from = 0, .to = 2, .resistance_ohm = 10}, {.from = 0, .to = 1, .resistance_ohm = 5}, {.from = 3, .to = 2, .resistance_ohm = 5}};
-  tree.root_rc_node_id = 0;
+  tree.setRootRcNodeId(0);
   for (int repeat = 0; repeat < 2; ++repeat) {
     ASSERT_TRUE(FastStaClockWire::canonicalizePhysicalTree(tree));
     ASSERT_EQ(tree.rc_nodes.size(), 3U);
@@ -584,7 +659,7 @@ TEST(ClockWireGeometry, PhysicalOverlapIsUnionedAndCleanupIsIdempotent)
         std::accumulate(tree.rc_edges.begin(), tree.rc_edges.end(), 0.0, [](double r, const auto& edge) -> double { return r + edge.resistance_ohm; }), 10);
     std::set<FastStaNodeId> terminals;
     for (const auto& node : tree.rc_nodes)
-      terminals.insert(node.terminal_node_ids.begin(), node.terminal_node_ids.end());
+      terminals.insert(node.details().terminals.begin(), node.details().terminals.end());
     EXPECT_EQ(terminals, (std::set<FastStaNodeId>{0, 1, 2}));
   }
 }
@@ -598,7 +673,7 @@ TEST(ClockWireGeometry, RepeatedViaAtTheSamePhysicalLandingIsCountedOnce)
                    {.from = 1, .to = 2, .resistance_ohm = 2},
                    {.from = 2, .to = 3, .resistance_ohm = 2},
                    {.from = 3, .to = 4, .resistance_ohm = 10}};
-  tree.root_rc_node_id = 0;
+  tree.setRootRcNodeId(0);
   ASSERT_TRUE(FastStaClockWire::canonicalizePhysicalTree(tree));
   EXPECT_EQ(tree.rc_nodes.size(), 3U);
   EXPECT_EQ(tree.rc_edges.size(), 2U);
@@ -612,7 +687,7 @@ TEST(ClockWireGeometry, SameLayerCrossingConnectsWithoutInventingAVia)
   tree.rc_nodes = {freshPhysicalNode("left", -10, 0, 0, 0), freshPhysicalNode("right", 10, 0, 0, 1), freshPhysicalNode("bottom", 0, -10, 0, 2),
                    freshPhysicalNode("top", 0, 10, 0, 3)};
   tree.rc_edges = {{.from = 0, .to = 1, .resistance_ohm = 20}, {.from = 2, .to = 3, .resistance_ohm = 20}};
-  tree.root_rc_node_id = 0;
+  tree.setRootRcNodeId(0);
   ASSERT_TRUE(FastStaClockWire::canonicalizePhysicalTree(tree));
   EXPECT_EQ(tree.rc_nodes.size(), 5U);
   EXPECT_EQ(tree.rc_edges.size(), 4U);
@@ -625,7 +700,7 @@ TEST(ClockWireGeometry, ConflictingPhysicalDuplicatesFailWithoutPublishingAParti
   FastStaNetParasitic tree;
   tree.rc_nodes = {freshPhysicalNode("source", 0, 0, 0, 0), freshPhysicalNode("sink", 10, 0, 0, 1)};
   tree.rc_edges = {{.from = 0, .to = 1, .resistance_ohm = 10}, {.from = 1, .to = 0, .resistance_ohm = 20}};
-  tree.root_rc_node_id = 0;
+  tree.setRootRcNodeId(0);
   EXPECT_FALSE(FastStaClockWire::canonicalizePhysicalTree(tree));
   EXPECT_EQ(tree.rc_nodes.size(), 2U);
   ASSERT_EQ(tree.rc_edges.size(), 2U);
@@ -702,14 +777,14 @@ TEST(ClockWireGeometry, PinAccessPrefersOwnTrackAndFallsBackToOrthogonalTrack)
   context.wrapper = &wrapper;
   context.nodes.resize(3);
   const auto pin_key = [](const FastStaNode& node) -> std::string {
-    return node.name + '\n' + node.cell_master + '\n' + std::to_string(node.location.x_dbu) + ',' + std::to_string(node.location.y_dbu) + ":placed";
+    return node.name() + '\n' + node.cellMaster() + '\n' + std::to_string(node.location.x_dbu) + ',' + std::to_string(node.location.y_dbu) + ":placed";
   };
   const auto make_node = [](std::string name, std::string inst, FastStaPoint loc) -> FastStaNode {
     FastStaNode node;
-    node.name = std::move(name);
-    node.inst_name = std::move(inst);
-    node.cell_master = "CKG";
-    node.pin_name = "CK";
+    node.setName(std::move(name));
+    node.setInstName(std::move(inst));
+    node.setCellMaster("CKG");
+    node.setPinName("CK");
     node.location = loc;
     return node;
   };

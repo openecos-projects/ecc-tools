@@ -35,6 +35,8 @@
 
 #include "Database.hpp"
 #include "ElectricalLimits.hh"
+#include "Logger.hh"
+#include "Monitor.hh"
 #include "STAInterface.hpp"
 #include "TimingConstraints.hh"
 #include "common/AnalysisType.hpp"
@@ -63,6 +65,51 @@ auto objectKind(ista::ClockSourceKind kind) -> SdcObjectKind
       return SdcObjectKind::kPort;
   }
   return SdcObjectKind::kUnknown;
+}
+
+auto exceptionObjectKind(ista::ExceptionObjectType kind) -> SdcObjectKind
+{
+  switch (kind) {
+    case ista::ExceptionObjectType::kPort:
+      return SdcObjectKind::kPort;
+    case ista::ExceptionObjectType::kPin:
+      return SdcObjectKind::kPin;
+    case ista::ExceptionObjectType::kNet:
+      return SdcObjectKind::kNet;
+    case ista::ExceptionObjectType::kClock:
+      return SdcObjectKind::kClock;
+    case ista::ExceptionObjectType::kCell:
+      return SdcObjectKind::kCell;
+  }
+  return SdcObjectKind::kUnknown;
+}
+
+auto exceptionType(ista::TimingExceptionType type) -> SdcExceptionType
+{
+  switch (type) {
+    case ista::TimingExceptionType::kFalsePath:
+      return SdcExceptionType::kFalsePath;
+    case ista::TimingExceptionType::kMaxDelay:
+      return SdcExceptionType::kMaxDelay;
+    case ista::TimingExceptionType::kMinDelay:
+      return SdcExceptionType::kMinDelay;
+    case ista::TimingExceptionType::kMulticycle:
+      return SdcExceptionType::kMulticycle;
+  }
+  return SdcExceptionType::kFalsePath;
+}
+
+auto objectName(const ista::Database& database, SdcObjectKind kind, const std::string& name) -> std::string;
+
+auto exceptionObjects(const ista::Database& database, const ista::ExceptionObjects& objects) -> std::vector<SdcObjectRef>
+{
+  std::vector<SdcObjectRef> result;
+  result.reserve(objects.size());
+  for (const auto& object : objects) {
+    const auto kind = exceptionObjectKind(object.type);
+    result.push_back({.kind = kind, .name = objectName(database, kind, object.name)});
+  }
+  return result;
 }
 
 auto electricalScope(ista::LimitObject scope) -> SdcElectricalScope
@@ -127,6 +174,13 @@ auto objectName(const ista::Database& database, SdcObjectKind kind, const std::s
   return pin_value.get_is_port() ? pin_value.get_pin_name() : pin_value.get_instance_name() + "/" + pin_value.get_pin_name();
 }
 
+auto pinReference(const ista::Database& database, const std::string& name) -> SdcObjectRef
+{
+  const auto pin = database.network().pins().find(name);
+  const auto kind = pin != database.network().pins().end() && pin->second.get_is_port() ? SdcObjectKind::kPort : SdcObjectKind::kPin;
+  return {.kind = kind, .name = objectName(database, kind, name)};
+}
+
 auto addPinOrNet(const ista::Database& database, SdcObjectKind kind, const std::string& raw_name, std::set<std::string>& nets) -> void
 {
   if (raw_name.empty()) {
@@ -161,6 +215,8 @@ auto clockDeclaration(const ista::Database& database, const std::string& name, c
 {
   SdcClockDecl decl;
   decl.clock_name = name;
+  decl.setup_uncertainty_ns = clock.get_setup_uncertainty();
+  decl.hold_uncertainty_ns = clock.get_hold_uncertainty();
   decl.period_ns = clock.get_period();
   decl.period_resolved = decl.period_ns > 0.0;
   decl.is_virtual = clock.get_source_objects().empty();
@@ -212,7 +268,7 @@ struct OwnedStaSession
 
 }  // namespace
 
-auto IstaConstraintReader::read(const std::string& work_dir) -> SdcClockData
+auto IstaConstraintReader::read(const std::string& work_dir, std::shared_ptr<const idm::RawLibertyGeneration> liberty) -> SdcClockData
 {
   // Check ownership before even initializing the shared STA logger/database.
   auto& sta = ista::STAInterface::getInst();
@@ -227,7 +283,7 @@ auto IstaConstraintReader::read(const std::string& work_dir) -> SdcClockData
   if (dmInst->get_idb_design() == nullptr || dmInst->get_idb_layout() == nullptr) {
     return rejected(SdcConstraintStatusCode::kFileError, "loaded_idb_design_required");
   }
-  const auto generation = dmInst->get_liberty_generation();
+  const auto generation = liberty ? std::move(liberty) : dmInst->get_liberty_generation();
   if (generation == nullptr || generation->get_libraries().empty()) {
     return rejected(SdcConstraintStatusCode::kFileError, "loaded_liberty_generation_required");
   }
@@ -242,7 +298,15 @@ auto IstaConstraintReader::read(const std::string& work_dir) -> SdcClockData
       {"-output_timing_reports", int32_t{0}},
       {"-output_timing_features", int32_t{0}},
   };
-  if (!sta.tryInitConstraints(config, diagnostic)) {
+  Monitor monitor;
+  const bool loaded = sta.tryInitConstraints(config, diagnostic, true, generation);
+  if (ista::DataManager::isInitialized()) {
+    const auto& native = ista::DataManager::getInst();
+    const auto& command = native.firstSdcNetworkPromotionCommand();
+    CTSLOG.info(Loc::current(), "SDC port-view promoted to full network: ", command.empty() ? 0 : 1, ", first_command=", command.empty() ? "<none>" : command,
+                ", ensure_calls=", native.sdcNetworkRequests(), ", wall_s=", monitor.getElapsedSeconds());
+  }
+  if (!loaded) {
     return rejected(SdcConstraintStatusCode::kUnsupported, diagnostic);
   }
   return snapshot(ista::DataManager::getInst().getDatabase());
@@ -293,9 +357,67 @@ auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
     }
   }
   for (const auto& [name, value] : sdc.get_case_analysis_map()) {
-    const auto pin = database.network().pins().find(name);
-    const auto kind = pin != database.network().pins().end() && pin->second.get_is_port() ? SdcObjectKind::kPort : SdcObjectKind::kPin;
-    data.case_analyses.push_back({.value = caseValue(value), .objects = {{.kind = kind, .name = objectName(database, kind, name)}}});
+    data.case_analyses.push_back({.value = caseValue(value), .objects = {pinReference(database, name)}});
+  }
+  for (const auto& group : sdc.get_clock_group_list()) {
+    SdcClockGroupType type = SdcClockGroupType::kAsynchronous;
+    switch (group.get_type()) {
+      case ista::TimingClockGroupType::kAsynchronous:
+        type = SdcClockGroupType::kAsynchronous;
+        break;
+      case ista::TimingClockGroupType::kLogicallyExclusive:
+        type = SdcClockGroupType::kLogicallyExclusive;
+        break;
+      case ista::TimingClockGroupType::kPhysicallyExclusive:
+        type = SdcClockGroupType::kPhysicallyExclusive;
+        break;
+      case ista::TimingClockGroupType::kExclusive:
+        type = SdcClockGroupType::kExclusive;
+        break;
+    }
+    data.clock_groups.push_back(
+        {.groups = group.get_groups(), .type = type, .allow_paths = group.get_allow_paths(), .name = group.get_name(), .comment = group.get_comment()});
+  }
+  for (const auto& uncertainty : sdc.get_clock_uncertainty_list()) {
+    data.clock_uncertainties.push_back({.from_clocks = uncertainty.get_from_clocks(),
+                                        .to_clocks = uncertainty.get_to_clocks(),
+                                        .from_transition = transitionKind(uncertainty.get_from_trans_type()),
+                                        .to_transition = transitionKind(uncertainty.get_to_trans_type()),
+                                        .value_ns = uncertainty.get_value(),
+                                        .setup = uncertainty.get_setup(),
+                                        .hold = uncertainty.get_hold()});
+  }
+  for (const auto& [name, selectors] : sdc.clockPinConstraints()) {
+    for (const auto& [clock, constraint] : selectors) {
+      if (constraint.setup_uncertainty || constraint.hold_uncertainty) {
+        data.pin_uncertainties.push_back({pinReference(database, name), clock, constraint.setup_uncertainty, constraint.hold_uncertainty});
+      }
+    }
+  }
+  for (const auto& exception : sdc.get_path_exception_list()) {
+    SdcPathException fact{.type = exceptionType(exception.get_type()),
+                          .from_objects = exceptionObjects(database, exception.get_from_objects()),
+                          .through = {},
+                          .to_objects = exceptionObjects(database, exception.get_to_objects()),
+                          .from_transition = transitionKind(exception.get_from_trans_type()),
+                          .to_transition = transitionKind(exception.get_to_trans_type()),
+                          .setup_multiplier = exception.get_setup_multiplier(),
+                          .hold_multiplier = exception.get_hold_multiplier(),
+                          .delay_ns = exception.get_delay(),
+                          .setup = exception.get_setup(),
+                          .hold = exception.get_hold(),
+                          .rise = exception.get_rise(),
+                          .fall = exception.get_fall(),
+                          .ignore_clock_latency = exception.get_ignore_clock_latency(),
+                          .probe = exception.get_probe(),
+                          .setup_use_end_clock = exception.get_setup_use_end_clock(),
+                          .hold_use_end_clock = exception.get_hold_use_end_clock(),
+                          .comment = exception.get_comment()};
+    fact.through.reserve(exception.get_through_list().size());
+    for (const auto& through : exception.get_through_list()) {
+      fact.through.push_back({.objects = exceptionObjects(database, through.get_objects()), .transition = transitionKind(through.get_trans_type())});
+    }
+    data.path_exceptions.push_back(std::move(fact));
   }
   for (const auto& [net_name, load] : sdc.get_net_load_map()) {
     addPinOrNet(database, SdcObjectKind::kNet, net_name, data.constrained_nets);
@@ -304,6 +426,25 @@ auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
     if (port_constraint.get_has_load()) {
       addPinOrNet(database, SdcObjectKind::kPort, port_name, data.constrained_nets);
     }
+    const auto append_delays = [&](const auto& delays, bool input) {
+      for (const auto& delay : delays) {
+        data.io_delays.push_back(
+            {.port = {.kind = SdcObjectKind::kPort, .name = port_name},
+             .clock_name = delay.get_clock_name(),
+             .reference_pin = delay.get_reference_pin().empty() ? std::nullopt : std::optional{pinReference(database, delay.get_reference_pin())},
+             .group_path = delay.get_group_path(),
+             .delay_ns = delay.get_delay(),
+             .transition = transitionKind(delay.get_trans_type()),
+             .clock_transition = transitionKind(delay.get_clock_trans_type()),
+             .input = input,
+             .minimum = delay.get_analysis_type() == ista::AnalysisType::kMin,
+             .level_sensitive = delay.get_level_sensitive(),
+             .network_latency_included = delay.get_network_latency_included(),
+             .source_latency_included = delay.get_source_latency_included()});
+      }
+    };
+    append_delays(port_constraint.get_input_delay_list(), true);
+    append_delays(port_constraint.get_output_delay_list(), false);
   }
   const auto fanout = sdc.get_max_fanout();
   if (fanout.has_value()) {

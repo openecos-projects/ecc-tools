@@ -480,8 +480,7 @@ namespace {
 
 size_t getViaRectCount(idb::IdbVia* idb_via);
 void appendPinViaShapeList(std::vector<DRCShape>& shape_list, idb::IdbVia* idb_via, int32_t net_idx);
-void appendWireViaShapeList(std::vector<DRCShape>& shape_list, idb::IdbVia* idb_via, int32_t net_idx,
-                            ids::Shape::SourceType source_type);
+void appendWireViaShapeList(std::vector<DRCShape>& shape_list, idb::IdbVia* idb_via, int32_t net_idx, ids::Shape::SourceType source_type);
 
 }  // namespace
 
@@ -506,8 +505,7 @@ std::vector<DRCShape> DRCInterface::buildEnvShapeList()
     if (idb_pin == nullptr) {
       return -1;
     }
-    idb::IdbSpecialNet* special_net = idb_pin->is_io_pin() ? idb_pin->get_special_net()
-                                                            : idb_design->findSpecialNetForInstancePin(idb_pin);
+    idb::IdbSpecialNet* special_net = idb_pin->is_io_pin() ? idb_pin->get_special_net() : idb_design->findSpecialNetForInstancePin(idb_pin);
     auto special_net_it = special_net_idx_map.find(special_net);
     if (special_net_it != special_net_idx_map.end()) {
       return special_net_it->second;
@@ -576,9 +574,7 @@ std::vector<DRCShape> DRCInterface::buildEnvShapeList()
             // DRCLOG.warn(Loc::current(), "The obs box layer is empty for instance ", idb_instance->get_name());
             continue;
           }
-          DRCShape drc_shape(-1,
-                             LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(),
-                                       obs_box->get_layer()->get_id()),
+          DRCShape drc_shape(-1, LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(), obs_box->get_layer()->get_id()),
                              obs_box->get_layer()->is_routing());
           drc_shape.set_source_type(ids::Shape::SourceType::kInstanceObs);
           env_shape_list.push_back(std::move(drc_shape));
@@ -590,8 +586,7 @@ std::vector<DRCShape> DRCInterface::buildEnvShapeList()
         for (idb::IdbLayerShape* port_box : idb_pin->get_port_box_list()) {
           for (idb::IdbRect* rect : port_box->get_rect_list()) {
             DRCShape drc_shape(net_idx,
-                               LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(),
-                                         port_box->get_layer()->get_id()),
+                               LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(), port_box->get_layer()->get_id()),
                                port_box->get_layer()->is_routing());
             drc_shape.set_source_type(ids::Shape::SourceType::kInstancePin);
             env_shape_list.push_back(std::move(drc_shape));
@@ -608,9 +603,7 @@ std::vector<DRCShape> DRCInterface::buildEnvShapeList()
       int32_t net_idx = get_pin_net_idx(idb_io_pin);
       for (idb::IdbLayerShape* port_box : idb_io_pin->get_port_box_list()) {
         for (idb::IdbRect* rect : port_box->get_rect_list()) {
-          DRCShape drc_shape(net_idx,
-                             LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(),
-                                       port_box->get_layer()->get_id()),
+          DRCShape drc_shape(net_idx, LayerRect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y(), port_box->get_layer()->get_id()),
                              port_box->get_layer()->is_routing());
           drc_shape.set_source_type(ids::Shape::SourceType::kIOPin);
           env_shape_list.push_back(std::move(drc_shape));
@@ -737,7 +730,7 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
     // special net
     for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
       for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
-        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
+        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->segments()) {
           if (idb_segment->is_via()) {
             total_result_shape_num += getViaRectCount(idb_segment->get_via());
           } else {
@@ -765,18 +758,18 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
           int32_t ur_y_offset = half_width;
           if (point_start->get_y() == point_second->get_y()) {
             // horizontal: the run direction is x
-            auto lower_end_ext = point_start->get_x() <= point_second->get_x() ? idb_segment->get_point_ext(point_start)
-                                                                               : idb_segment->get_point_ext(point_second);
-            auto upper_end_ext = point_start->get_x() <= point_second->get_x() ? idb_segment->get_point_ext(point_second)
-                                                                               : idb_segment->get_point_ext(point_start);
+            auto lower_end_ext
+                = point_start->get_x() <= point_second->get_x() ? idb_segment->get_point_ext(point_start) : idb_segment->get_point_ext(point_second);
+            auto upper_end_ext
+                = point_start->get_x() <= point_second->get_x() ? idb_segment->get_point_ext(point_second) : idb_segment->get_point_ext(point_start);
             ll_x_offset = lower_end_ext.value_or(half_width);
             ur_x_offset = upper_end_ext.value_or(half_width);
           } else {
             // vertical: the run direction is y
-            auto lower_end_ext = point_start->get_y() <= point_second->get_y() ? idb_segment->get_point_ext(point_start)
-                                                                               : idb_segment->get_point_ext(point_second);
-            auto upper_end_ext = point_start->get_y() <= point_second->get_y() ? idb_segment->get_point_ext(point_second)
-                                                                               : idb_segment->get_point_ext(point_start);
+            auto lower_end_ext
+                = point_start->get_y() <= point_second->get_y() ? idb_segment->get_point_ext(point_start) : idb_segment->get_point_ext(point_second);
+            auto upper_end_ext
+                = point_start->get_y() <= point_second->get_y() ? idb_segment->get_point_ext(point_second) : idb_segment->get_point_ext(point_start);
             ll_y_offset = lower_end_ext.value_or(half_width);
             ur_y_offset = upper_end_ext.value_or(half_width);
           }
@@ -787,8 +780,7 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
         }
         if (idb_segment->is_via()) {
           for (idb::IdbVia* idb_via : idb_segment->get_via_list()) {
-            appendWireViaShapeList(result_shape_list, idb_via, static_cast<int32_t>(idb_net->get_id()),
-                                   ids::Shape::SourceType::kRegularWire);
+            appendWireViaShapeList(result_shape_list, idb_via, static_cast<int32_t>(idb_net->get_id()), ids::Shape::SourceType::kRegularWire);
           }
         }
         if (idb_segment->is_rect()) {
@@ -809,15 +801,15 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
     idb::IdbSpecialNet* idb_net = idb_special_net_list[i];
     int32_t special_net_id = regular_net_num + static_cast<int32_t>(i);
     for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
-      for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
+      for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->segments()) {
         if (idb_segment->is_via()) {
           appendWireViaShapeList(result_shape_list, idb_segment->get_via(), special_net_id, ids::Shape::SourceType::kSpecialWire);
         } else {
           idb::IdbRect* idb_rect = idb_segment->get_bounding_box();
-          DRCShape drc_shape(special_net_id,
-                             LayerRect(idb_rect->get_low_x(), idb_rect->get_low_y(), idb_rect->get_high_x(), idb_rect->get_high_y(),
-                                       idb_segment->get_layer()->get_id()),
-                             true);
+          DRCShape drc_shape(
+              special_net_id,
+              LayerRect(idb_rect->get_low_x(), idb_rect->get_low_y(), idb_rect->get_high_x(), idb_rect->get_high_y(), idb_segment->get_layer()->get_id()),
+              true);
           drc_shape.set_source_type(ids::Shape::SourceType::kSpecialWire);
           result_shape_list.push_back(std::move(drc_shape));
         }
@@ -827,8 +819,6 @@ std::vector<DRCShape> DRCInterface::buildResultShapeList()
   DRCLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
   return result_shape_list;
 }
-
-
 
 void DRCInterface::printSummary(std::map<std::string, std::vector<ids::Violation>>& type_violation_map)
 {
@@ -851,8 +841,8 @@ void DRCInterface::printSummary(std::map<std::string, std::vector<ids::Violation
 
 namespace {
 
-std::string getNetName(int32_t net_idx, const std::vector<idb::IdbNet*>& net_list,
-                       const std::vector<idb::IdbSpecialNet*>& special_net_list, const std::string& fallback_name);
+std::string getNetName(int32_t net_idx, const std::vector<idb::IdbNet*>& net_list, const std::vector<idb::IdbSpecialNet*>& special_net_list,
+                       const std::string& fallback_name);
 
 }  // namespace
 
@@ -963,8 +953,8 @@ DRCShape DRCInterface::convertToDRCShape(const ids::Shape& ids_shape)
 
 namespace {
 
-std::string getNetName(int32_t net_idx, const std::vector<idb::IdbNet*>& net_list,
-                       const std::vector<idb::IdbSpecialNet*>& special_net_list, const std::string& fallback_name)
+std::string getNetName(int32_t net_idx, const std::vector<idb::IdbNet*>& net_list, const std::vector<idb::IdbSpecialNet*>& special_net_list,
+                       const std::string& fallback_name)
 {
   if (0 <= net_idx && net_idx < static_cast<int32_t>(net_list.size())) {
     return net_list[net_idx]->get_net_name();
@@ -976,28 +966,26 @@ std::string getNetName(int32_t net_idx, const std::vector<idb::IdbNet*>& net_lis
   return fallback_name;
 }
 
-void appendLayerShapeRects(std::vector<DRCShape>& shape_list, idb::IdbLayerShape* layer_shape, int32_t net_idx, int32_t offset_x,
-                           int32_t offset_y, bool is_routing, ids::Shape::SourceType source_type)
+void appendLayerShapeRects(std::vector<DRCShape>& shape_list, idb::IdbLayerShape* layer_shape, int32_t net_idx, int32_t offset_x, int32_t offset_y,
+                           bool is_routing, ids::Shape::SourceType source_type)
 {
   for (idb::IdbRect* rect : layer_shape->get_rect_list()) {
-    DRCShape& drc_shape = shape_list.emplace_back(
-        net_idx,
-        LayerRect(rect->get_low_x() + offset_x, rect->get_low_y() + offset_y, rect->get_high_x() + offset_x,
-                  rect->get_high_y() + offset_y, layer_shape->get_layer()->get_id()),
-        is_routing);
+    DRCShape& drc_shape = shape_list.emplace_back(net_idx,
+                                                  LayerRect(rect->get_low_x() + offset_x, rect->get_low_y() + offset_y, rect->get_high_x() + offset_x,
+                                                            rect->get_high_y() + offset_y, layer_shape->get_layer()->get_id()),
+                                                  is_routing);
     drc_shape.set_source_type(source_type);
   }
 }
 
-void appendLayerShapeBoundingBox(std::vector<DRCShape>& shape_list, idb::IdbLayerShape* layer_shape, int32_t net_idx, int32_t offset_x,
-                                 int32_t offset_y, ids::Shape::SourceType source_type)
+void appendLayerShapeBoundingBox(std::vector<DRCShape>& shape_list, idb::IdbLayerShape* layer_shape, int32_t net_idx, int32_t offset_x, int32_t offset_y,
+                                 ids::Shape::SourceType source_type)
 {
   idb::IdbRect rect = layer_shape->get_bounding_box();
-  DRCShape& drc_shape = shape_list.emplace_back(
-      net_idx,
-      LayerRect(rect.get_low_x() + offset_x, rect.get_low_y() + offset_y, rect.get_high_x() + offset_x, rect.get_high_y() + offset_y,
-                layer_shape->get_layer()->get_id()),
-      true);
+  DRCShape& drc_shape = shape_list.emplace_back(net_idx,
+                                                LayerRect(rect.get_low_x() + offset_x, rect.get_low_y() + offset_y, rect.get_high_x() + offset_x,
+                                                          rect.get_high_y() + offset_y, layer_shape->get_layer()->get_id()),
+                                                true);
   drc_shape.set_source_type(source_type);
 }
 
@@ -1012,16 +1000,13 @@ void appendPinViaShapeList(std::vector<DRCShape>& shape_list, idb::IdbVia* idb_v
 {
   idb::IdbViaMaster* via_master = idb_via->get_instance();
   idb::IdbCoordinate<int32_t>* offset = idb_via->get_coordinate();
-  appendLayerShapeBoundingBox(shape_list, via_master->get_top_layer_shape(), net_idx, offset->get_x(), offset->get_y(),
-                              ids::Shape::SourceType::kInstancePin);
+  appendLayerShapeBoundingBox(shape_list, via_master->get_top_layer_shape(), net_idx, offset->get_x(), offset->get_y(), ids::Shape::SourceType::kInstancePin);
   appendLayerShapeBoundingBox(shape_list, via_master->get_bottom_layer_shape(), net_idx, offset->get_x(), offset->get_y(),
                               ids::Shape::SourceType::kInstancePin);
-  appendLayerShapeRects(shape_list, via_master->get_cut_layer_shape(), net_idx, offset->get_x(), offset->get_y(), false,
-                        ids::Shape::SourceType::kInstancePin);
+  appendLayerShapeRects(shape_list, via_master->get_cut_layer_shape(), net_idx, offset->get_x(), offset->get_y(), false, ids::Shape::SourceType::kInstancePin);
 }
 
-void appendWireViaShapeList(std::vector<DRCShape>& shape_list, idb::IdbVia* idb_via, int32_t net_idx,
-                            ids::Shape::SourceType source_type)
+void appendWireViaShapeList(std::vector<DRCShape>& shape_list, idb::IdbVia* idb_via, int32_t net_idx, ids::Shape::SourceType source_type)
 {
   idb::IdbViaMaster* via_master = idb_via->get_instance();
   idb::IdbCoordinate<int32_t>* offset = idb_via->get_coordinate();

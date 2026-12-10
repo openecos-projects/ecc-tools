@@ -24,12 +24,12 @@
 #include "IdbDesign.h"
 #include "IdbLayout.h"
 #include "IdbSite.h"
+#include "IdbViaMaster.h"
 #include "LVSHeader.hpp"
 #include "LVSInterface.hpp"
 #include "NetlistData.hpp"
 #include "RoutingChecker.hpp"
 #include "Utility.hpp"
-#include "IdbViaMaster.h"
 #include "def_read.h"
 #include "def_service.h"
 #include "def_write.h"
@@ -237,8 +237,7 @@ int main()
         continue;
       }
       const std::vector<std::string>& terminal_name_list = violation.get_terminal_name_list();
-      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A"))
-          && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
+      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A")) && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
     }
     assert(found_terminal_mismatch);
 
@@ -402,8 +401,8 @@ int main()
       auto* buf_master = strict_pad_layout.get_cell_master_list()->set_cell_master("BUF_CORE");
       buf_master->set_type(idb::CellMasterType::kCore);
 
-      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer,
-                                idb::IdbConnectDirection dir, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer, idb::IdbConnectDirection dir, int32_t x0, int32_t y0,
+                                int32_t x1, int32_t y1) {
         auto* pin = inst->addPin(pin_name);
         pin->set_term()->set_name(pin_name);
         pin->get_term()->set_direction(dir);
@@ -618,12 +617,10 @@ int main()
   // pin internal vias, and multi-rect/empty via shapes.
   {
     idb::IdbRect diag_rect(100, 300, 200, 150, 40);
-    assert(diag_rect.get_low_x() == 80 && diag_rect.get_low_y() == 130 && diag_rect.get_high_x() == 220
-           && diag_rect.get_high_y() == 320);
+    assert(diag_rect.get_low_x() == 80 && diag_rect.get_low_y() == 130 && diag_rect.get_high_x() == 220 && diag_rect.get_high_y() == 320);
 
     ilvs::Shape normalized = LVSI.wrapShape(3, idb::IdbRect(500, 600, 100, 200));
-    assert(normalized.get_ll_x() == 100 && normalized.get_ll_y() == 200 && normalized.get_ur_x() == 500
-           && normalized.get_ur_y() == 600);
+    assert(normalized.get_ll_x() == 100 && normalized.get_ll_y() == 200 && normalized.get_ur_x() == 500 && normalized.get_ur_y() == 600);
 
     idb::IdbLayout geom_layout;
     geom_layout.initDie(0, 0, 10000, 10000);
@@ -854,7 +851,7 @@ int main()
     LVSUTIL.removeDir(temp_root.string());
   }
 
-  // Escaped BUSBITCHARS normalization: Innovus-style escaped brackets in Verilog (\P\[0\]_reg_p) align with DEF (P[0]_reg_p),
+  // Escaped BUSBITCHARS normalization: escaped brackets in Verilog (\P\[0\]_reg_p) align with DEF (P[0]_reg_p),
   // non-bus literal backslashes (u\0) remain untouched, and colliding names (dup\[0\] + dup[0]) are never silently merged.
   {
     idb::IdbLayout esc_layout;
@@ -946,6 +943,27 @@ int main()
     ilvs::NetlistData custom_nl_wrapped = LVSI.wrapNetlistData(&custom_nl, custom_def.get_bus_bit_chars());
     assert(custom_nl_wrapped.get_instance_name_set().count("u_bus<0>") == 1);
     assert(custom_nl_wrapped.get_instance_name_set().count(R"(u_lit\[0\])") == 1);
+  }
+
+  {
+    idb::IdbDesign lazy_design(&layout);
+    lazy_design.set_design_name("lazy_pg");
+    auto* master = layout.get_cell_master_list()->set_cell_master("PG_CELL");
+    master->set_width(100);
+    master->set_height(100);
+    auto* pg = master->add_term("VDD");
+    pg->set_type(idb::IdbConnectType::kPower);
+    auto* shape = pg->add_port()->add_layer_shape();
+    shape->set_layer(metal5);
+    shape->add_rect(5, 5, 20, 20);
+    auto* inst = lazy_design.createInstance("lazy", master, idb::IdbInstanceType::kNetlist, idb::IdbPlacementStatus::kPlaced, idb::IdbOrient::kN_R0, 100, 100);
+    auto* special = lazy_design.createOrFindSpecialNet("VDD", idb::IdbConnectType::kPower);
+    special->add_wildcard_instance_pin("VDD");
+    assert(inst != nullptr && inst->get_existing_pin_list()->get_pin_num() == 0);
+    auto physical = LVSI.wrapDefData(&lazy_design);
+    assert(physical.get_physical_graph().get_power_instance_pin_net_map().at("lazy/VDD") == "VDD");
+    assert(inst->find_existing_pin("VDD") != nullptr);
+    assert(special->get_instance_pin_list()->get_pin_num() == 0);
   }
 
   ilvs::LVSInterface::destroyInst();

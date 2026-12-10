@@ -349,10 +349,7 @@ class LibertyVecIterator
 
   bool hasNext() { return _index < (_vec ? _vec->len : 0); }
 
-  T* next()
-  {
-    return _index < (_vec ? _vec->len : 0) ? GetLibertyVecElem<T>(_vec, _index++) : nullptr;
-  }
+  T* next() { return _index < (_vec ? _vec->len : 0) ? GetLibertyVecElem<T>(_vec, _index++) : nullptr; }
 
  private:
   LibertyVec* _vec = nullptr;
@@ -389,7 +386,7 @@ class LibertyExprBuilder
   LibertyExpr* get_result_expr() { return _result_expr; }
 
  private:
-  std::string _expr_str;          //!< The expression string need to be parsed.
+  std::string _expr_str;      //!< The expression string need to be parsed.
   LibertyExpr* _result_expr;  //!< The parsed expr result.
 };
 
@@ -408,11 +405,9 @@ class LibertyReader
   LibertyReader(LibertyReader&& other) noexcept;
   LibertyReader& operator=(LibertyReader&& rhs) noexcept;
 
-  void set_build_cells(std::set<std::string>& build_cells) {
-    _build_cells = build_cells;
-  }
+  void set_build_cells(const std::set<std::string>& build_cells) { _build_cells = build_cells; }
   auto& get_build_cells() { return _build_cells; }
-  bool isNeedBuild(std::string cell_name)
+  bool isNeedBuild(const std::string& cell_name) const
   {
     if (_build_cells.empty()) {
       return true;
@@ -447,6 +442,7 @@ class LibertyReader
 
   unsigned readLib();
   unsigned linkLib();
+  unsigned readAndLinkLib();
 
   void set_library_builder(LibBuilder* library_builder);
   auto* get_library_builder() { return _library_builder.get(); }
@@ -490,7 +486,7 @@ class LibertyReader
   void* _lib_file = nullptr;           //!< The parsered lib file.
   std::set<std::string> _build_cells;  //!< The needed cells.
 
-  std::string _file_name;        //!< The liberty file name.
+  std::string _file_name;                        //!< The liberty file name.
   std::unique_ptr<LibBuilder> _library_builder;  //!< The liberty library builder.
 };
 

@@ -24,90 +24,49 @@
 #include "FLUTERouter.hh"
 
 #include <cstddef>
-#include <functional>
-#include <memory>
 #include <string>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "Logger.hh"
 #include "Point.hh"
-#include "SaltPinBuilder.hh"
+#include "RootedFlute.hh"
 #include "geometry/Geometry.hh"
-#include "salt/base/flute.h"
-#include "salt/base/net.h"
-#include "salt/base/tree.h"
 
 namespace icts {
 
 auto FLUTERouter::buildTree(const ClockTerminal& driver_terminal, const std::vector<ClockTerminal>& load_terminals) -> FLUTERouter::ClockSteinerTreeType
 {
   ClockSteinerTreeType clock_tree;
-  auto root_id = clock_tree.addNode(driver_terminal.name, driver_terminal.location, true, driver_terminal.pin_cap, driver_terminal.insertion_delay);
-  clock_tree.setRoot(root_id);
-
-  std::unordered_map<int, std::size_t> salt_to_tree_id;
-  salt_to_tree_id[0] = root_id;
-  for (std::size_t i = 0; i < load_terminals.size(); ++i) {
-    const auto& terminal = load_terminals.at(i);
-    auto node_id = clock_tree.addNode(terminal.name, terminal.location, true, terminal.pin_cap, terminal.insertion_delay);
-    salt_to_tree_id[static_cast<int>(i + 1)] = node_id;
+  std::vector<FluteCoordinate> coordinates;
+  coordinates.reserve(load_terminals.size() + 1U);
+  std::vector<std::size_t> terminal_ids;
+  terminal_ids.reserve(load_terminals.size() + 1U);
+  const auto add_terminal = [&](const ClockTerminal& terminal) {
+    coordinates.emplace_back(terminal.location.get_x(), terminal.location.get_y());
+    return clock_tree.addNode(terminal.name, terminal.location, true, terminal.pin_cap, terminal.insertion_delay);
+  };
+  terminal_ids.push_back(add_terminal(driver_terminal));
+  clock_tree.setRoot(terminal_ids.front());
+  for (const auto& terminal : load_terminals) {
+    terminal_ids.push_back(add_terminal(terminal));
   }
-
   if (load_terminals.empty()) {
     return clock_tree;
   }
 
-  auto salt_pins = BuildSaltPins(driver_terminal, load_terminals);
-  salt::Net net;
-  net.init(0, "FLUTE", salt_pins);
-
-  salt::Tree tree;
-  salt::FluteBuilder flute_builder;
-  flute_builder.Run(net, tree);
-  tree.UpdateId();
-
-  auto ensure_node = [&](const std::shared_ptr<salt::TreeNode>& salt_node) -> std::size_t {
-    auto iter = salt_to_tree_id.find(salt_node->id);
-    if (iter != salt_to_tree_id.end()) {
-      return iter->second;
+  bool valid_edges = true;
+  auto next_steiner_id = coordinates.size();
+  const bool routed = VisitRootedFluteTree(coordinates, true, [&](FluteCoordinate point, std::size_t terminal, std::size_t parent, FluteCoordinate) {
+    const auto id = terminal == kNoFluteNode ? clock_tree.addNode("steiner_" + std::to_string(next_steiner_id++), Point<int>(point.first, point.second))
+                                             : terminal_ids[terminal];
+    if (parent != kNoFluteNode && id != ClockSteinerTreeType::kInvalidId && parent != ClockSteinerTreeType::kInvalidId) {
+      const auto distance = geometry::Manhattan(clock_tree.get_node(parent)->location, clock_tree.get_node(id)->location);
+      valid_edges &= distance >= 0 && clock_tree.addEdge(parent, id, distance, distance) != ClockSteinerTreeType::kInvalidId;
     }
+    return id;
+  });
 
-    auto node_id = clock_tree.addNode(std::string("steiner_") + std::to_string(salt_node->id), Point<int>(salt_node->loc.x, salt_node->loc.y), false, 0.0, 0.0);
-    salt_to_tree_id[salt_node->id] = node_id;
-    return node_id;
-  };
-
-  auto source = tree.source;
-  auto source_id = ensure_node(source);
-  clock_tree.setRoot(source_id);
-
-  auto connect_node_func = [&](const std::shared_ptr<salt::TreeNode>& salt_node) -> void {
-    auto current_id = ensure_node(salt_node);
-    if (salt_node->id == source->id) {
-      return;
-    }
-
-    auto parent_id = ensure_node(salt_node->parent);
-    const auto* current_node = clock_tree.get_node(current_id);
-    const auto* parent_node = clock_tree.get_node(parent_id);
-    if (current_node == nullptr || parent_node == nullptr) {
-      CTSLOG.error(Loc::current(), "FLUTE clock routing tree node is null.");
-    }
-
-    const auto distance = geometry::Manhattan(parent_node->location, current_node->location);
-    if (distance < 0) {
-      CTSLOG.error(Loc::current(), "FLUTE embedded edge distance is negative.");
-    }
-    auto edge_id = clock_tree.addEdge(parent_id, current_id, distance, distance);
-    if (edge_id == ClockSteinerTreeType::kInvalidId) {
-      CTSLOG.error(Loc::current(), "Failed to add edge when building FLUTE ClockSteinerTree.");
-    }
-  };
-  salt::TreeNode::preOrder(source, connect_node_func);
-
-  if (!clock_tree.validate()) {
+  if (!routed || !valid_edges || !clock_tree.validate()) {
     CTSLOG.error(Loc::current(), "Constructed FLUTE ClockSteinerTree is invalid.");
   }
   return clock_tree;
