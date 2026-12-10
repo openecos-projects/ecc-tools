@@ -35,3 +35,12 @@ target_link_libraries(test_fast_egr PRIVATE irt_early_router flute)
 target_compile_options(test_fast_egr PRIVATE -UNDEBUG)
 set_target_properties(test_fast_egr PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME test_fast_egr COMMAND test_fast_egr)
+
+if(BUILD_TESTING)
+    add_executable(irt_fixed_routing_test
+        ${IRT_TEST}/FixedRoutingTest.cpp)
+    target_include_directories(irt_fixed_routing_test PRIVATE ${IRT_INTERFACE})
+    target_link_libraries(irt_fixed_routing_test PRIVATE idb geometry_db)
+    target_compile_options(irt_fixed_routing_test PRIVATE -UNDEBUG)
+    add_test(NAME irt_fixed_routing_test COMMAND irt_fixed_routing_test)
+endif()

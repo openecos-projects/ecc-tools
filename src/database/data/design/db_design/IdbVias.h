@@ -46,6 +46,7 @@ namespace idb {
 using std::string;
 using std::vector;
 
+class IdbViaRuleGenerate;
 class IdbViaMaster;
 class IdbLayerCut;
 class IdbLayerCutArraySpacing;
@@ -59,6 +60,7 @@ class IdbVia : public IdbObject
   // getter
   const string& get_name() const { return _name; }
   IdbViaMaster* get_instance();
+  IdbViaMaster* peek_instance() const { return _master_instance; }
   IdbCoordinate<int32_t>* get_coordinate() { return _coordinate; }
 
   IdbLayerShape get_bottom_layer_shape();
@@ -123,6 +125,8 @@ class IdbVias
   // operator
   IdbVia* createVia(string via_name, IdbLayerCut* layer_cut, int32_t width_design = 0, int32_t height_design = 0,
                     IdbLayerDirection direction = IdbLayerDirection::kNone);
+  IdbVia* createViaArray(const string& via_name, IdbViaRuleGenerate& rule, int rows, int cols,
+                         int32_t width_design = 0, int32_t height_design = 0, IdbLayerDirection direction = IdbLayerDirection::kNone);
   //   IdbVia* createViaDefault(string via_name, IdbLayerCut* layer_cut);
   std::pair<int32_t, int32_t> calculateRowsCols(IdbLayerCut* layer_cut, int32_t width = 0, int32_t height = 0);
   string createViaPatternString(int row_num, int col_num, IdbLayerCutArraySpacing* _array_spacing);

@@ -89,6 +89,8 @@ class IdbRegularWireSegment
   const bool is_wire() { return _point_list.size() >= _POINT_MAX_ ? true : false; }
   const bool is_via() { return _is_via; }
   vector<IdbVia*>& get_via_list() { return _via_list; }
+  bool is_manual_edit() const { return _manual_edit; }
+  void set_manual_edit(bool value = true) { _manual_edit = value; }
   const bool is_rect() { return _is_rect; }
   IdbRect* get_delta_rect() { return _delta_rect; }
   IdbRect get_segment_rect();
@@ -124,6 +126,7 @@ class IdbRegularWireSegment
   bool _is_new_layer;
   bool _is_via;
   bool _is_rect;
+  bool _manual_edit = false;
 
   string _layer_name;
   IdbLayer* _layer;

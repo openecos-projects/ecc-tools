@@ -19,12 +19,14 @@
 #include <idm.h>
 
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #include "GeometryEditSession.h"
 #include "GeometrySnapshotExporter.h"
 #include "IdbDesign.h"
 #include "IdbNet.h"
+#include "layout_edit/LayoutWireEditEngine.h"
 #include "IdbSpecialNet.h"
 #include "feature_manager.h"
 #include "py_clock_tree.h"
@@ -305,6 +307,48 @@ bool placeInstance(const std::string& inst_name, int llx, int lly, const std::st
                    const std::string& source, const std::string& placement_status, bool create_if_missing)
 {
   return dmInst->placeInst(inst_name, llx, lly, orient, cellmaster, source, placement_status, create_if_missing);
+}
+
+std::string layoutEditInspect()
+{
+  auto* design = dmInst->get_idb_design();
+  if (!design) {
+    throw std::runtime_error("design_not_loaded");
+  }
+  return ecc::geometry::layout_edit_inspect(*design);
+}
+
+std::string layoutEditApply(const std::string& patch_json, bool dry_run, bool snap_to_grid)
+{
+  auto* design = dmInst->get_idb_design();
+  if (!design) {
+    throw std::runtime_error("design_not_loaded");
+  }
+  auto& session = geometry_edit_session();
+  const auto* store = session.initialized_for(*design) ? &session.store() : nullptr;
+  return ecc::geometry::layout_edit_apply(*design, patch_json, dry_run, snap_to_grid, store);
+}
+
+bool syncNetGeometry(const std::string& net_name)
+{
+  auto* design = dmInst->get_idb_design();
+  auto& session = geometry_edit_session();
+  if (!design || !session.initialized_for(*design)) {
+    return false;
+  }
+  auto* net = design->get_net_list()->find_net(net_name);
+  return net && ecc::geometry::GeometryBuilder{}.sync_net(*design, *net, session.store()).ok;
+}
+
+bool syncSpecialNetGeometry(const std::string& net_name)
+{
+  auto* design = dmInst->get_idb_design();
+  auto& session = geometry_edit_session();
+  if (!design || !session.initialized_for(*design)) {
+    return false;
+  }
+  auto* net = design->get_special_net_list()->find_net(net_name);
+  return net && ecc::geometry::GeometryBuilder{}.sync_special_net(*design, *net, session.store()).ok;
 }
 
 bool initializeGeometrySession()

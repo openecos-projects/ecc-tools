@@ -155,7 +155,16 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
     edge.set_end_node_idx(bottom_node_idx);
     edge.set_shape(via.get_cut_layer_shape().get_shape());
     edge.set_via_name(via.get_via_name());
-    edge_list.push_back(std::move(edge));
+    if (via.get_cut_rects().empty()) {
+      edge_list.push_back(std::move(edge));
+    } else {
+      // Cuts share both electrical nodes. Extract parallel resistors using each
+      // cut's actual dimensions, including its individual etch correction.
+      for (const auto& cut : via.get_cut_rects()) {
+        edge.set_shape(cut);
+        edge_list.push_back(edge);
+      }
+    }
   }
   return net_topo;
 }

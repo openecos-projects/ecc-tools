@@ -32,6 +32,7 @@ class Via
   LayerShape& get_top_layer_shape() { return _top_layer_shape; }
   LayerShape& get_cut_layer_shape() { return _cut_layer_shape; }
   LayerShape& get_bottom_layer_shape() { return _bottom_layer_shape; }
+  std::vector<GTLRectInt>& get_cut_rects() { return _cut_rects; }
   // setter
   void set_via_name(const std::string& via_name) { _via_name = via_name; }
   void set_point(const GTLPointInt& point) { _point = point; }
@@ -43,6 +44,7 @@ class Via
  private:
   std::string _via_name;
   GTLPointInt _point;
+  std::vector<GTLRectInt> _cut_rects;
   LayerShape _top_layer_shape = LayerShape();
   LayerShape _cut_layer_shape = LayerShape();
   LayerShape _bottom_layer_shape = LayerShape();

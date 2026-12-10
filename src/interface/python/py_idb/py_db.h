@@ -50,6 +50,10 @@ bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_
 std::size_t canonicalizeNetNames();
 bool placeInstance(const std::string& inst_name, int llx, int lly, const std::string& orient, const std::string& cellmaster,
                    const std::string& source = "", const std::string& placement_status = "fixed", bool create_if_missing = true);
+std::string layoutEditInspect();
+std::string layoutEditApply(const std::string& patch_json, bool dry_run, bool snap_to_grid);
+bool syncNetGeometry(const std::string& net_name);
+bool syncSpecialNetGeometry(const std::string& net_name);
 bool initializeGeometrySession();
 pybind11::dict syncInstanceGeometry(const std::string& inst_name);
 bool saveGeometrySessionSnapshot(const std::filesystem::path& output_dir);
