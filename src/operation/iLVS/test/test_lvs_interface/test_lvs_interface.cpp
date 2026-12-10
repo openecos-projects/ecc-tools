@@ -14,11 +14,13 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 
 #include "DataManager.hpp"
 #include "DefData.hpp"
+#include "EntityChecker.hpp"
 #include "IdbDesign.h"
 #include "IdbLayout.h"
 #include "IdbSite.h"
@@ -27,8 +29,11 @@
 #include "NetlistData.hpp"
 #include "RoutingChecker.hpp"
 #include "Utility.hpp"
+#include "IdbViaMaster.h"
+#include "def_read.h"
 #include "def_service.h"
 #include "def_write.h"
+#include "idm.h"
 #include "lef_service.h"
 
 int main()
@@ -183,6 +188,92 @@ int main()
   classified.get_physical_graph().reset();
   assert(classified.get_physical_graph().get_io_supply_terminal_set().empty());
 
+  // Two independent IDB views: the reference netlist and the layout are
+  // compared as separate designs, and the differences are reported. Matching
+  // views report none, so a clean result comes from a real comparison.
+  {
+    ilvs::DataManager::initInst();
+    ilvs::Database& database = LVSDM.getDatabase();
+    database.reset();
+
+    idb::IdbDesign netlist_design(&layout);
+    netlist_design.set_design_name("top");
+    idb::IdbPin* netlist_in = netlist_design.createOrFindIoPin("IN");
+    netlist_in->set_term()->set_name("IN");
+    idb::IdbInstance* netlist_u0 = netlist_design.get_instance_list()->add_instance("u0");
+    idb::IdbPin* netlist_u0_a = netlist_u0->addPin("A");
+    netlist_u0_a->set_term()->set_name("A");
+    idb::IdbNet* netlist_n1 = netlist_design.createOrFindNet("n1");
+    assert(netlist_design.connectPinToNet(netlist_in, netlist_n1));
+    assert(netlist_design.connectPinToNet(netlist_u0_a, netlist_n1));
+
+    idb::IdbDesign def_design(&layout);
+    def_design.set_design_name("top");
+    idb::IdbPin* def_in = def_design.createOrFindIoPin("IN");
+    def_in->set_term()->set_name("IN");
+    idb::IdbInstance* def_u0 = def_design.get_instance_list()->add_instance("u0");
+    idb::IdbPin* def_u0_b = def_u0->addPin("B");
+    def_u0_b->set_term()->set_name("B");
+    idb::IdbNet* def_n1 = def_design.createOrFindNet("n1");
+    assert(def_design.connectPinToNet(def_in, def_n1));
+    assert(def_design.connectPinToNet(def_u0_b, def_n1));
+    idb::IdbInstance* def_u1 = def_design.get_instance_list()->add_instance("u1");
+    idb::IdbPin* def_u1_a = def_u1->addPin("A");
+    def_u1_a->set_term()->set_name("A");
+
+    database.set_netlist_data(LVSI.wrapNetlistData(&netlist_design));
+    database.set_def_data(LVSI.wrapDefData(&def_design));
+    ilvs::EntityChecker::initInst();
+    LVSEC.check();
+    ilvs::EntityChecker::destroyInst();
+
+    ilvs::Summary& summary = database.get_summary();
+    assert(summary.ec_summary.io_difference_num == 0);
+    assert(summary.ec_summary.instance_difference_num == 1);
+    assert(summary.ec_summary.net_difference_num == 1);
+    bool found_terminal_mismatch = false;
+    for (ilvs::Violation& violation : summary.ec_summary.violation_list) {
+      if (violation.get_net_name() != "n1") {
+        continue;
+      }
+      const std::vector<std::string>& terminal_name_list = violation.get_terminal_name_list();
+      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A"))
+          && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
+    }
+    assert(found_terminal_mismatch);
+
+    database.set_def_data(LVSI.wrapDefData(&netlist_design));
+    database.get_summary().reset();
+    ilvs::EntityChecker::initInst();
+    LVSEC.check();
+    ilvs::EntityChecker::destroyInst();
+    assert(database.get_summary().ec_summary.io_difference_num == 0);
+    assert(database.get_summary().ec_summary.instance_difference_num == 0);
+    assert(database.get_summary().ec_summary.net_difference_num == 0);
+    ilvs::DataManager::destroyInst();
+  }
+
+  // One shared view would make the comparison vacuous: iLVS refuses it.
+  {
+    setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+    idb::IdbDefService* shared_service = new idb::IdbDefService(&layout);
+    shared_service->get_design()->set_design_name("top");
+    dmInst->set_idb_def_service(shared_service);
+    dmInst->set_idb_verilog_service(shared_service);
+    dmInst->get_config().set_def_path("shared.def");
+    bool refused = false;
+    try {
+      LVSI.wrapDatabase();
+    } catch (const std::runtime_error& error) {
+      refused = std::string(error.what()).find("independent") != std::string::npos;
+    }
+    assert(refused);
+    dmInst->set_idb_def_service(nullptr);
+    dmInst->set_idb_verilog_service(nullptr);
+    dmInst->get_config().set_def_path("");
+    delete shared_service;
+  }
+
   // Unplaced signal IO pins share routing shapes with a placed CLASS PAD pin on
   // the same net, while unplaced IO pins on CORE-only nets remain open.
   {
@@ -288,6 +379,129 @@ int main()
       ilvs::DataManager::destroyInst();
     }
 
+    // Case 4: tightened CLASS PAD borrowing:
+    // - core-facing PAD pin (lower routing layer or PORT CLASS CORE) must NOT lend shapes;
+    // - wired PAD+CORE net with an unplaced top-level IO pin must still report open;
+    // - multiple portless IO pins on 1 PAD net must NOT share 1 pad to hide an open;
+    // - crystal PAD with 2 top-metal external bondpads (XIN/XOUT) and 1-to-1 nets remains clean.
+    {
+      idb::IdbLayout strict_pad_layout;
+      strict_pad_layout.initDie(0, 0, 2000, 2000);
+      auto* m2 = dynamic_cast<idb::IdbLayerRouting*>(strict_pad_layout.get_layers()->set_layer("MET2", "ROUTING"));
+      auto* tm = dynamic_cast<idb::IdbLayerRouting*>(strict_pad_layout.get_layers()->set_layer("T4M2", "ROUTING"));
+      assert(m2 != nullptr && tm != nullptr);
+      m2->set_order(1);
+      m2->set_width(100);
+      tm->set_order(6);
+      tm->set_width(1000);
+
+      auto* pbmux_master = strict_pad_layout.get_cell_master_list()->set_cell_master("PBMUX");
+      pbmux_master->set_type(idb::CellMasterType::kPad);
+      auto* xtal_master = strict_pad_layout.get_cell_master_list()->set_cell_master("PWE_XTAL");
+      xtal_master->set_type(idb::CellMasterType::kPad);
+      auto* buf_master = strict_pad_layout.get_cell_master_list()->set_cell_master("BUF_CORE");
+      buf_master->set_type(idb::CellMasterType::kCore);
+
+      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer,
+                                idb::IdbConnectDirection dir, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        auto* pin = inst->addPin(pin_name);
+        pin->set_term()->set_name(pin_name);
+        pin->get_term()->set_direction(dir);
+        auto* shape = new idb::IdbLayerShape();
+        shape->set_layer(layer);
+        shape->add_rect(x0, y0, x1, y1);
+        pin->get_port_box_list().push_back(shape);
+        return pin;
+      };
+
+      idb::IdbDesign strict_design(&strict_pad_layout);
+      strict_design.set_design_name("strict_pad_borrowing");
+
+      // Net A: portless IO connected ONLY to core-side u_pad0/OE (MET2 < T4M2 of u_pad0/PAD) -> open!
+      auto* u_pad0 = strict_design.get_instance_list()->add_instance("u_pad0");
+      u_pad0->set_cell_master(pbmux_master);
+      u_pad0->set_status_fixed();
+      add_layered_pin(u_pad0, "PAD", tm, idb::IdbConnectDirection::kInput, 100, 100, 200, 200);
+      auto* pad0_oe = add_layered_pin(u_pad0, "OE", m2, idb::IdbConnectDirection::kInput, 110, 110, 130, 130);
+      auto* io_bad_oe = strict_design.createOrFindIoPin("BAD_OE");
+      io_bad_oe->set_term()->set_name("BAD_OE");
+      io_bad_oe->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+      auto* net_bad_oe = strict_design.createOrFindNet("BAD_OE");
+      assert(strict_design.connectPinToNet(io_bad_oe, net_bad_oe));
+      assert(strict_design.connectPinToNet(pad0_oe, net_bad_oe));
+
+      // Net B: portless IO on a wired internal net (u_pad0/C wired to u_buf/A on MET2) -> open!
+      auto* pad0_c = add_layered_pin(u_pad0, "C", m2, idb::IdbConnectDirection::kOutput, 300, 300, 320, 320);
+      auto* u_buf = strict_design.get_instance_list()->add_instance("u_buf");
+      u_buf->set_cell_master(buf_master);
+      u_buf->set_status_placed();
+      auto* buf_a = add_layered_pin(u_buf, "A", m2, idb::IdbConnectDirection::kInput, 500, 300, 520, 320);
+      auto* io_unplaced_dbg = strict_design.createOrFindIoPin("UNPLACED_DBG");
+      io_unplaced_dbg->set_term()->set_name("UNPLACED_DBG");
+      io_unplaced_dbg->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+      auto* net_wired_core = strict_design.createOrFindNet("WIRED_CORE");
+      assert(strict_design.connectPinToNet(io_unplaced_dbg, net_wired_core));
+      assert(strict_design.connectPinToNet(pad0_c, net_wired_core));
+      assert(strict_design.connectPinToNet(buf_a, net_wired_core));
+      auto* core_wire = net_wired_core->get_wire_list()->add_wire()->add_segment();
+      core_wire->set_layer(m2);
+      core_wire->add_point(310, 310);
+      core_wire->add_point(510, 310);
+
+      // Net C: 2 portless IO pins on 1 PAD external pin -> open!
+      auto* u_pad1 = strict_design.get_instance_list()->add_instance("u_pad1");
+      u_pad1->set_cell_master(pbmux_master);
+      u_pad1->set_status_fixed();
+      auto* pad1_pad = add_layered_pin(u_pad1, "PAD", tm, idb::IdbConnectDirection::kInput, 600, 100, 700, 200);
+      auto* io_dup1 = strict_design.createOrFindIoPin("DUP1");
+      io_dup1->set_term()->set_name("DUP1");
+      io_dup1->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+      auto* io_dup2 = strict_design.createOrFindIoPin("DUP2");
+      io_dup2->set_term()->set_name("DUP2");
+      io_dup2->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+      auto* net_dup = strict_design.createOrFindNet("DUP_IO");
+      assert(strict_design.connectPinToNet(io_dup1, net_dup));
+      assert(strict_design.connectPinToNet(io_dup2, net_dup));
+      assert(strict_design.connectPinToNet(pad1_pad, net_dup));
+
+      // Nets D & E: crystal oscillator CLASS PAD with XIN & XOUT on T4M2 and XC on MET2 -> both clean!
+      auto* u_xtal = strict_design.get_instance_list()->add_instance("u_xtal");
+      u_xtal->set_cell_master(xtal_master);
+      u_xtal->set_status_fixed();
+      auto* xtal_xin = add_layered_pin(u_xtal, "XIN", tm, idb::IdbConnectDirection::kInput, 800, 100, 900, 200);
+      auto* xtal_xout = add_layered_pin(u_xtal, "XOUT", tm, idb::IdbConnectDirection::kInput, 1000, 100, 1100, 200);
+      add_layered_pin(u_xtal, "XC", m2, idb::IdbConnectDirection::kOutput, 810, 300, 830, 320);
+      auto* io_xin = strict_design.createOrFindIoPin("XTAL_IN");
+      io_xin->set_term()->set_name("XTAL_IN");
+      io_xin->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+      auto* io_xout = strict_design.createOrFindIoPin("XTAL_OUT");
+      io_xout->set_term()->set_name("XTAL_OUT");
+      io_xout->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+      auto* net_xin = strict_design.createOrFindNet("XTAL_IN");
+      auto* net_xout = strict_design.createOrFindNet("XTAL_OUT");
+      assert(strict_design.connectPinToNet(io_xin, net_xin));
+      assert(strict_design.connectPinToNet(xtal_xin, net_xin));
+      assert(strict_design.connectPinToNet(io_xout, net_xout));
+      assert(strict_design.connectPinToNet(xtal_xout, net_xout));
+
+      ilvs::DataManager::initInst();
+      ilvs::RoutingChecker::initInst();
+      LVSDM.getDatabase().reset();
+      LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(&strict_design);
+      LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(&strict_design);
+      const auto& pg = LVSDM.getDatabase().get_def_data().get_physical_graph();
+      assert(pg.getNetRoutingGraph("BAD_OE")->get_terminal_shape_idx_map().count("PIN/BAD_OE") == 0);
+      assert(pg.getNetRoutingGraph("WIRED_CORE")->get_terminal_shape_idx_map().count("PIN/UNPLACED_DBG") == 0);
+      assert(pg.getNetRoutingGraph("DUP_IO")->get_terminal_shape_idx_map().count("PIN/DUP1") == 0);
+      assert(pg.getNetRoutingGraph("DUP_IO")->get_terminal_shape_idx_map().count("PIN/DUP2") == 0);
+      assert(pg.getNetRoutingGraph("XTAL_IN")->get_terminal_shape_idx_map().count("PIN/XTAL_IN") == 1);
+      assert(pg.getNetRoutingGraph("XTAL_OUT")->get_terminal_shape_idx_map().count("PIN/XTAL_OUT") == 1);
+      LVSRC.check();
+      assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 3);
+      ilvs::RoutingChecker::destroyInst();
+      ilvs::DataManager::destroyInst();
+    }
+
     // Abstract LEF export omits empty PORT blocks on unplaced signal IO pins.
     {
       idb::IdbLefService lef_service;
@@ -319,6 +533,419 @@ int main()
       assert(pin_pos != std::string::npos && end_pos != std::string::npos);
       assert(lef_text.substr(pin_pos, end_pos - pin_pos).find("PORT") == std::string::npos);
     }
+  }
+
+  // Regular NETS with power/ground roles and Verilog constant supply nets must not
+  // pollute signal net maps, while preserving physical PG supply metadata.
+  {
+    idb::IdbLayout pg_layout;
+    pg_layout.initDie(0, 0, 1000, 1000);
+    auto* m1 = pg_layout.get_layers()->set_layer("MET1", "ROUTING");
+    assert(m1 != nullptr);
+
+    // 1) Verilog constant supply nets (__ecc_verilog_constant_0/_1) + explicit PG netlist.
+    idb::IdbDesign v_design(&pg_layout);
+    v_design.set_design_name("pg_filter_top");
+    auto* io_out_const = v_design.createOrFindIoPin("OUT_CONST");
+    io_out_const->set_term()->set_name("OUT_CONST");
+    io_out_const->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+    io_out_const->get_term()->set_type(idb::IdbConnectType::kSignal);
+    auto* io_vdd_untyped = v_design.createOrFindIoPin("VDD_EXT");
+    io_vdd_untyped->set_term()->set_name("VDD_EXT");
+    io_vdd_untyped->get_term()->set_direction(idb::IdbConnectDirection::kInOut);
+    io_vdd_untyped->get_term()->set_type(idb::IdbConnectType::kSignal);
+
+    auto* u0 = v_design.get_instance_list()->add_instance("u0");
+    auto* u0_a = u0->addPin("A");
+    u0_a->set_term()->set_name("A");
+    u0_a->get_term()->set_type(idb::IdbConnectType::kSignal);
+    auto* u0_vdd = u0->addPin("VDD");
+    u0_vdd->set_term()->set_name("VDD");
+    u0_vdd->get_term()->set_type(idb::IdbConnectType::kPower);
+    auto* u0_vdd_bad = u0->addPin("VDD_BAD");
+    u0_vdd_bad->set_term()->set_name("VDD_BAD");
+    u0_vdd_bad->get_term()->set_type(idb::IdbConnectType::kPower);
+
+    auto* const0 = v_design.createOrFindNet("__ecc_verilog_constant_0", idb::IdbConnectType::kGround);
+    auto* const1 = v_design.createOrFindNet("__ecc_verilog_constant_1", idb::IdbConnectType::kPower);
+    assert(v_design.connectPinToNet(io_out_const, const0));
+    auto* vdd_wire_net = v_design.createOrFindNet("VDD_EXT", idb::IdbConnectType::kSignal);
+    assert(v_design.connectPinToNet(io_vdd_untyped, vdd_wire_net));
+    assert(v_design.connectPinToNet(u0_vdd, vdd_wire_net));
+    auto* mixed_bad_net = v_design.createOrFindNet("n_mixed_bad", idb::IdbConnectType::kSignal);
+    assert(v_design.connectPinToNet(u0_a, mixed_bad_net));
+    assert(v_design.connectPinToNet(u0_vdd_bad, mixed_bad_net));
+    (void) const1;
+
+    ilvs::NetlistData wrapped_v = LVSI.wrapNetlistData(&v_design);
+    assert(!LVSUTIL.exist(wrapped_v.get_net_map(), std::string("__ecc_verilog_constant_0")));
+    assert(!LVSUTIL.exist(wrapped_v.get_net_map(), std::string("__ecc_verilog_constant_1")));
+    assert(!LVSUTIL.exist(wrapped_v.get_net_map(), std::string("VDD_EXT")));
+    assert(LVSUTIL.exist(wrapped_v.get_net_map(), std::string("n_mixed_bad")));
+    assert(!LVSUTIL.exist(wrapped_v.get_terminal_connect_type_map(), std::string("PIN/OUT_CONST")));
+    assert(wrapped_v.get_terminal_connect_type_map().at("PIN/VDD_EXT") == ilvs::ConnectType::kPower);
+    assert(wrapped_v.get_terminal_connect_type_map().at("u0/VDD") == ilvs::ConnectType::kPower);
+
+    // 2) DEF regular NETS with + USE POWER / + USE GROUND.
+    idb::IdbDesign d_design(&pg_layout);
+    d_design.set_design_name("pg_filter_top");
+    auto* def_io_vdd = d_design.createOrFindIoPin("VDD_REG");
+    def_io_vdd->set_term()->set_name("VDD_REG");
+    auto* d_u0 = d_design.get_instance_list()->add_instance("u0");
+    auto* d_u0_vdd = d_u0->addPin("VDD");
+    d_u0_vdd->set_term()->set_name("VDD");
+    auto* shape = new idb::IdbLayerShape();
+    shape->set_layer(m1);
+    shape->add_rect(0, 0, 20, 20);
+    d_u0_vdd->get_port_box_list().push_back(shape);
+    auto* d_vdd_reg = d_design.createOrFindNet("VDD_REG", idb::IdbConnectType::kPower);
+    assert(d_design.connectPinToNet(def_io_vdd, d_vdd_reg));
+    assert(d_design.connectPinToNet(d_u0_vdd, d_vdd_reg));
+
+    ilvs::DefData wrapped_d = LVSI.wrapDefData(&d_design);
+    assert(!LVSUTIL.exist(wrapped_d.get_net_map(), std::string("VDD_REG")));
+    assert(wrapped_d.get_terminal_connect_type_map().at("PIN/VDD_REG") == ilvs::ConnectType::kPower);
+    assert(wrapped_d.get_terminal_connect_type_map().at("u0/VDD") == ilvs::ConnectType::kPower);
+    assert(wrapped_d.get_physical_graph().get_power_net_name_set().count("VDD_REG") == 1);
+    assert(wrapped_d.get_physical_graph().get_power_instance_pin_net_map().at("u0/VDD") == "VDD_REG");
+    const auto* vdd_reg_graph = wrapped_d.get_physical_graph().getNetRoutingGraph("VDD_REG");
+    assert(vdd_reg_graph != nullptr);
+    assert(vdd_reg_graph->get_driver_terminal_name().empty());
+  }
+
+  // Geometry extraction fixes: diagonal IdbRect initialization, inverted rect normalization,
+  // SPECIALNETS wire+via/width=0/flush/polyline, regular wire virtual/multi-point/wire+RECT,
+  // pin internal vias, and multi-rect/empty via shapes.
+  {
+    idb::IdbRect diag_rect(100, 300, 200, 150, 40);
+    assert(diag_rect.get_low_x() == 80 && diag_rect.get_low_y() == 130 && diag_rect.get_high_x() == 220
+           && diag_rect.get_high_y() == 320);
+
+    ilvs::Shape normalized = LVSI.wrapShape(3, idb::IdbRect(500, 600, 100, 200));
+    assert(normalized.get_ll_x() == 100 && normalized.get_ll_y() == 200 && normalized.get_ur_x() == 500
+           && normalized.get_ur_y() == 600);
+
+    idb::IdbLayout geom_layout;
+    geom_layout.initDie(0, 0, 10000, 10000);
+    auto* gm1 = dynamic_cast<idb::IdbLayerRouting*>(geom_layout.get_layers()->set_layer("MET1", "ROUTING"));
+    auto* gm2 = dynamic_cast<idb::IdbLayerRouting*>(geom_layout.get_layers()->set_layer("MET2", "ROUTING"));
+    assert(gm1 != nullptr && gm2 != nullptr);
+    gm1->set_order(0);
+    gm1->set_width(100);
+    gm2->set_order(1);
+    gm2->set_width(200);
+
+    // Via master with 2 disjoint bottom rects and 1 top rect, plus an empty via master.
+    auto* split_via_master = new idb::IdbViaMaster();
+    split_via_master->set_name("VIA12_SPLIT");
+    split_via_master->set_type_fixed();
+    split_via_master->get_bottom_layer_shape()->set_layer(gm1);
+    split_via_master->get_bottom_layer_shape()->add_rect(-200, -50, -100, 50);
+    split_via_master->get_bottom_layer_shape()->add_rect(100, -50, 200, 50);
+    split_via_master->get_top_layer_shape()->set_layer(gm2);
+    split_via_master->get_top_layer_shape()->add_rect(-50, -50, 50, 50);
+    auto* layout_via = geom_layout.get_via_list()->add_via("VIA12_SPLIT");
+    layout_via->set_instance(split_via_master);
+
+    auto* empty_via_master = new idb::IdbViaMaster();
+    empty_via_master->set_name("VIA_EMPTY");
+    empty_via_master->set_type_fixed();
+    empty_via_master->get_bottom_layer_shape()->set_layer(gm1);
+    empty_via_master->get_top_layer_shape()->set_layer(gm2);
+    auto* empty_via = new idb::IdbVia();
+    empty_via->set_instance(empty_via_master);
+
+    idb::IdbDefService def_service(&geom_layout);
+    const auto def_path = std::filesystem::temp_directory_path() / "test_lvs_interface_geom.def";
+    {
+      std::ofstream out(def_path);
+      out << "VERSION 5.8 ;\n"
+             "DESIGN geom_top ;\n"
+             "UNITS DISTANCE MICRONS 1000 ;\n"
+             "DIEAREA ( 0 0 ) ( 10000 10000 ) ;\n"
+             "COMPONENTS 0 ;\n"
+             "END COMPONENTS\n"
+             "SPECIALNETS 1 ;\n"
+             "  - VDD + USE POWER\n"
+             "    + ROUTED MET2 0 ( 1000 1000 150 ) ( 3000 1000 ) VIA12_SPLIT\n"
+             "      NEW MET1 100 + SHAPE RING ( 0 0 ) ( 400 0 ) ( 400 400 ) ;\n"
+             "END SPECIALNETS\n"
+             "NETS 2 ;\n"
+             "  - n_virt\n"
+             "    + ROUTED MET1 ( 100 500 ) ( 300 500 ) VIRTUAL ( 2000 500 ) ( 2200 500 ) RECT ( -20 -20 20 20 ) ;\n"
+             "  - n_pin_via ;\n"
+             "END NETS\n"
+             "END DESIGN\n";
+    }
+    idb::DefRead reader(&def_service);
+    assert(reader.createDb(def_path.c_str()));
+    std::filesystem::remove(def_path);
+
+    idb::IdbDesign* g_design = def_service.get_design();
+    auto* u_pin_via = g_design->get_instance_list()->add_instance("u_pv");
+    auto* p_out = u_pin_via->addPin("Y");
+    p_out->set_term()->set_name("Y");
+    p_out->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+    auto* p_m1_shape = new idb::IdbLayerShape();
+    p_m1_shape->set_layer(gm1);
+    p_m1_shape->add_rect(4800, 4950, 4900, 5050);
+    p_out->get_port_box_list().push_back(p_m1_shape);
+    auto* internal_via = layout_via->clone();
+    internal_via->set_coordinate(5000, 5000);
+    p_out->get_via_list().push_back(internal_via);
+    p_out->get_via_list().push_back(empty_via);
+
+    auto* u_sink = g_design->get_instance_list()->add_instance("u_sink");
+    auto* p_in = u_sink->addPin("A");
+    p_in->set_term()->set_name("A");
+    p_in->get_term()->set_direction(idb::IdbConnectDirection::kInput);
+    auto* sink_m2_shape = new idb::IdbLayerShape();
+    sink_m2_shape->set_layer(gm2);
+    sink_m2_shape->add_rect(5200, 4950, 5300, 5050);
+    p_in->get_port_box_list().push_back(sink_m2_shape);
+
+    auto* n_pin_via = g_design->get_net_list()->find_net("n_pin_via");
+    assert(n_pin_via != nullptr);
+    assert(g_design->connectPinToNet(p_out, n_pin_via));
+    assert(g_design->connectPinToNet(p_in, n_pin_via));
+    auto* pv_wire = n_pin_via->get_wire_list()->add_wire();
+    auto* pv_seg = pv_wire->add_segment();
+    pv_seg->set_layer(gm2);
+    pv_seg->add_point(5000, 5000);
+    pv_seg->add_point(5250, 5000);
+
+    ilvs::DataManager::initInst();
+    ilvs::RoutingChecker::initInst();
+    LVSDM.getDatabase().reset();
+    LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(g_design);
+    LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(g_design);
+
+    const auto* vdd_g = LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("VDD");
+    assert(vdd_g != nullptr);
+    // VDD has: MET2 wire (850..3000, 900..1100), RING leg1 (0..450, -50..50), RING leg2 (350..450, -50..400),
+    // plus VIA12_SPLIT at (3000, 1000) -> 2 bottom MET1 rects (2800..2900 & 3100..3200) and 1 top MET2 rect (2950..3050).
+    bool has_met2_wire_with_via = false;
+    bool has_ring_leg2 = false;
+    bool has_trailing_via_top = false;
+    int split_bottom_count = 0;
+    for (const auto& rs : vdd_g->get_routing_shape_list()) {
+      const auto& s = rs.get_shape();
+      if (s.get_ll_x() == 850 && s.get_ll_y() == 900 && s.get_ur_x() == 3000 && s.get_ur_y() == 1100) {
+        has_met2_wire_with_via = true;
+      }
+      if (s.get_ll_x() == 350 && s.get_ll_y() == -50 && s.get_ur_x() == 450 && s.get_ur_y() == 400) {
+        has_ring_leg2 = true;
+      }
+      if (s.get_ll_x() == 2950 && s.get_ll_y() == 950 && s.get_ur_x() == 3050 && s.get_ur_y() == 1050) {
+        has_trailing_via_top = true;
+      }
+      if ((s.get_ll_x() == 2800 && s.get_ur_x() == 2900) || (s.get_ll_x() == 3100 && s.get_ur_x() == 3200)) {
+        ++split_bottom_count;
+      }
+    }
+    assert(has_met2_wire_with_via);
+    assert(has_ring_leg2);
+    assert(has_trailing_via_top);
+    assert(split_bottom_count == 2);
+
+    const auto* virt_g = LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("n_virt");
+    assert(virt_g != nullptr);
+    // n_virt must have exactly 3 shapes: wire1 (50..350), wire2 (1950..2250), and trailing patch at (2200, 500) -> (2180..2220, 480..520),
+    // with NO metal bridging the VIRTUAL jump (300 -> 2000).
+    assert(virt_g->get_routing_shape_list().size() == 3);
+    bool has_end_patch = false;
+    for (const auto& rs : virt_g->get_routing_shape_list()) {
+      const auto& s = rs.get_shape();
+      assert(!(s.get_ll_x() <= 1000 && s.get_ur_x() >= 1000));
+      if (s.get_ll_x() == 2180 && s.get_ll_y() == 480 && s.get_ur_x() == 2220 && s.get_ur_y() == 520) {
+        has_end_patch = true;
+      }
+    }
+    assert(has_end_patch);
+
+    LVSRC.check();
+    // n_pin_via connects u_pv/Y (MET1 + internal VIA12_SPLIT) -> MET2 wire -> u_sink/A (MET2) with 0 opens!
+    assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 0);
+    ilvs::RoutingChecker::destroyInst();
+    ilvs::DataManager::destroyInst();
+  }
+
+  // Robustness & toolkit safety checks: Logger reopen/close/thread-safety, Utility::createDirByFile,
+  // ECC_LOGGER_THROW_ON_ERROR exception cleanup, termless get_driving_pin, and OpenMP max-thread preservation.
+  {
+    const auto temp_root = std::filesystem::temp_directory_path() / "test_lvs_robustness";
+    LVSUTIL.removeDir(temp_root.string());
+    const auto nested_log_a = temp_root / "nested" / "a.log";
+    const auto nested_log_b = temp_root / "nested" / "b.log";
+    LVSUTIL.createDirByFile(nested_log_a.string());
+    LVSUTIL.createDirByFile("bare_filename_without_parent.log");
+    assert(std::filesystem::is_directory(temp_root / "nested"));
+
+    ilvs::Logger::initInst();
+    LVSLOG.openLogFileStream(nested_log_a.string());
+    LVSLOG.info(ilvs::Loc::current(), "first stream line");
+    LVSLOG.openLogFileStream(nested_log_b.string());
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i) {
+      workers.emplace_back([i]() { LVSLOG.info(ilvs::Loc::current(), "thread log ", i); });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+    LVSLOG.closeLogFileStream();
+    // Logging after closeLogFileStream() must buffer safely instead of dereferencing a dangling pointer.
+    LVSLOG.info(ilvs::Loc::current(), "after close stream");
+    ilvs::Logger::destroyInst();
+    assert(std::filesystem::exists(nested_log_a));
+    assert(std::filesystem::exists(nested_log_b));
+
+    // Termless pins in IdbNet::get_driving_pin() must not segfault.
+    idb::IdbLayout termless_layout;
+    termless_layout.initDie(0, 0, 100, 100);
+    idb::IdbDesign termless_design(&termless_layout);
+    termless_design.set_design_name("termless");
+    auto* termless_io = termless_design.createOrFindIoPin("NO_TERM_IO");
+    auto* u_termless = termless_design.get_instance_list()->add_instance("u_no_term");
+    auto* termless_inst_pin = u_termless->addPin("A");
+    auto* termless_net = termless_design.createOrFindNet("n_termless");
+    assert(termless_design.connectPinToNet(termless_io, termless_net));
+    assert(termless_design.connectPinToNet(termless_inst_pin, termless_net));
+    assert(termless_net->get_driving_pin() == termless_io);
+
+    // wrapConfig must not mutate global omp_get_max_threads().
+    omp_set_num_threads(2);
+    const int before_omp = omp_get_max_threads();
+    ilvs::DataManager::initInst();
+    std::map<std::string, std::any> cfg = {{"-thread_number", int32_t(16)}};
+    LVSI.wrapConfig(cfg);
+    assert(LVSDM.getConfig().thread_number == 16);
+    assert(omp_get_max_threads() == before_omp);
+    ilvs::DataManager::destroyInst();
+
+    // Under ECC_LOGGER_THROW_ON_ERROR, failed getInputFileStream and initLVS must throw and clean up singletons.
+    setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+    bool caught_stream_err = false;
+    try {
+      (void) LVSUTIL.getInputFileStream((temp_root / "missing_file.txt").string());
+    } catch (const std::runtime_error&) {
+      caught_stream_err = true;
+    }
+    assert(caught_stream_err);
+    ilvs::Logger::destroyInst();
+
+    bool caught_init_err = false;
+    try {
+      LVSI.initLVS({{"-temp_directory_path", (temp_root / "init_fail").string()}, {"-thread_number", int32_t(4)}});
+    } catch (const std::runtime_error&) {
+      caught_init_err = true;
+    }
+    assert(caught_init_err);
+    // DataManager::destroyInst() was called on exception, so getInst() now throws "not initialized".
+    bool dm_was_cleaned = false;
+    try {
+      (void) ilvs::DataManager::getInst();
+    } catch (const std::runtime_error&) {
+      dm_was_cleaned = true;
+    }
+    assert(dm_was_cleaned);
+    ilvs::Logger::destroyInst();
+    unsetenv("ECC_LOGGER_THROW_ON_ERROR");
+
+    LVSUTIL.removeDir(temp_root.string());
+  }
+
+  // Escaped BUSBITCHARS normalization: Innovus-style escaped brackets in Verilog (\P\[0\]_reg_p) align with DEF (P[0]_reg_p),
+  // non-bus literal backslashes (u\0) remain untouched, and colliding names (dup\[0\] + dup[0]) are never silently merged.
+  {
+    idb::IdbLayout esc_layout;
+    esc_layout.initDie(0, 0, 1000, 1000);
+    auto* esc_master = esc_layout.get_cell_master_list()->set_cell_master("BUF_ESC");
+    auto* term_a = esc_master->add_term("A");
+    term_a->set_direction(idb::IdbConnectDirection::kInput);
+    term_a->set_type(idb::IdbConnectType::kSignal);
+    auto* term_y = esc_master->add_term("Y");
+    term_y->set_direction(idb::IdbConnectDirection::kOutput);
+    term_y->set_type(idb::IdbConnectType::kSignal);
+
+    idb::IdbDesign nl_design(&esc_layout);
+    nl_design.set_design_name("esc_top");
+    auto* nl_io = nl_design.createOrFindIoPin(R"(Count\[0\])");
+    nl_io->set_term();
+    nl_io->get_term()->set_name(R"(Count\[0\])");
+    nl_io->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+    nl_io->get_term()->set_type(idb::IdbConnectType::kSignal);
+    nl_io->set_as_io();
+    auto* nl_inst_bus = nl_design.createInstance(R"(P\[0\]_reg_p)", "BUF_ESC");
+    auto* nl_inst_lit = nl_design.createInstance(R"(u\0)", "BUF_ESC");
+    auto* nl_net_bus = nl_design.createOrFindNet(R"(P\[0\]_reg_p_D)");
+    auto* nl_net_shared = nl_design.createOrFindNet("net9");
+    assert(nl_design.connectPinToNet(nl_inst_bus->get_pin("Y"), nl_net_bus));
+    assert(nl_design.connectPinToNet(nl_io, nl_net_bus));
+    assert(nl_design.connectPinToNet(nl_inst_bus->get_pin("A"), nl_net_shared));
+    assert(nl_design.connectPinToNet(nl_inst_lit->get_pin("Y"), nl_net_shared));
+
+    idb::IdbDesign def_design(&esc_layout);
+    def_design.set_design_name("esc_top");
+    auto* def_io = def_design.createOrFindIoPin("Count[0]");
+    def_io->set_term();
+    def_io->get_term()->set_name("Count[0]");
+    def_io->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
+    def_io->get_term()->set_type(idb::IdbConnectType::kSignal);
+    def_io->set_as_io();
+    auto* def_inst_bus = def_design.createInstance("P[0]_reg_p", "BUF_ESC");
+    auto* def_inst_lit = def_design.createInstance(R"(u\0)", "BUF_ESC");
+    auto* def_net_bus = def_design.createOrFindNet("P[0]_reg_p_D");
+    auto* def_net_shared = def_design.createOrFindNet("net9");
+    assert(def_design.connectPinToNet(def_inst_bus->get_pin("Y"), def_net_bus));
+    assert(def_design.connectPinToNet(def_io, def_net_bus));
+    assert(def_design.connectPinToNet(def_inst_bus->get_pin("A"), def_net_shared));
+    assert(def_design.connectPinToNet(def_inst_lit->get_pin("Y"), def_net_shared));
+
+    ilvs::DataManager::initInst();
+    LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(&nl_design, def_design.get_bus_bit_chars());
+    LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(&def_design, def_design.get_bus_bit_chars());
+    LVSDM.getDatabase().get_netlist_data().normalize();
+    LVSDM.getDatabase().get_def_data().normalize();
+    assert(LVSDM.getDatabase().get_netlist_data().get_instance_name_set().count("P[0]_reg_p") == 1);
+    assert(LVSDM.getDatabase().get_netlist_data().get_instance_name_set().count(R"(u\0)") == 1);
+
+    ilvs::EntityChecker::initInst();
+    LVSEC.check();
+    ilvs::EntityChecker::destroyInst();
+    const auto& ec_ok = LVSDM.getDatabase().get_summary().ec_summary;
+    assert(ec_ok.io_difference_num == 0);
+    assert(ec_ok.instance_difference_num == 0);
+    assert(ec_ok.net_difference_num == 0);
+    ilvs::DataManager::destroyInst();
+
+    // Collision guard: if both dup\[0\] and dup[0] exist in the same netlist, neither is merged.
+    idb::IdbDesign col_nl_design(&esc_layout);
+    col_nl_design.set_design_name("col_top");
+    assert(col_nl_design.createInstance(R"(dup\[0\])", "BUF_ESC") != nullptr);
+    assert(col_nl_design.createInstance("dup[0]", "BUF_ESC") != nullptr);
+    assert(col_nl_design.createOrFindNet(R"(n_dup\[0\])") != nullptr);
+    assert(col_nl_design.createOrFindNet("n_dup[0]") != nullptr);
+
+    ilvs::NetlistData col_nl = LVSI.wrapNetlistData(&col_nl_design);
+    assert(col_nl.get_instance_name_set().size() == 2);
+    assert(col_nl.get_instance_name_set().count(R"(dup\[0\])") == 1);
+    assert(col_nl.get_instance_name_set().count("dup[0]") == 1);
+    assert(col_nl.get_net_map().size() == 2);
+    assert(col_nl.get_net_map().count(R"(n_dup\[0\])") == 1);
+    assert(col_nl.get_net_map().count("n_dup[0]") == 1);
+
+    // Custom BUSBITCHARS "<>": only \< and \> are unescaped; \[ and \] remain literal.
+    idb::IdbDesign custom_def(&esc_layout);
+    custom_def.set_design_name("custom_bus");
+    custom_def.get_bus_bit_chars()->setLeftDelimiter('<');
+    custom_def.get_bus_bit_chars()->setRightDelimter('>');
+    idb::IdbDesign custom_nl(&esc_layout);
+    custom_nl.set_design_name("custom_bus");
+    assert(custom_nl.createInstance(R"(u_bus\<0\>)", "BUF_ESC") != nullptr);
+    assert(custom_nl.createInstance(R"(u_lit\[0\])", "BUF_ESC") != nullptr);
+    ilvs::NetlistData custom_nl_wrapped = LVSI.wrapNetlistData(&custom_nl, custom_def.get_bus_bit_chars());
+    assert(custom_nl_wrapped.get_instance_name_set().count("u_bus<0>") == 1);
+    assert(custom_nl_wrapped.get_instance_name_set().count(R"(u_lit\[0\])") == 1);
   }
 
   ilvs::LVSInterface::destroyInst();

@@ -39,6 +39,7 @@ auto IsNegativeClockCellArc(const FastStaContext& context, FastStaNodeId input_i
     -> bool;
 auto QueryClockElectricalScope(const FastStaContext& context) -> std::optional<FastStaClockElectricalScope>;
 auto CollectClockGraph(const FastStaContext& context) -> std::optional<FastStaClockGraph>;
+auto CollectClockPathLimits(const FastStaContext& context) -> std::optional<FastStaClockPathLimits>;
 auto ResolveClockArcCell(const FastStaContext& context, const std::string& inst_name, const std::string& cell_master, const std::string& input_port,
                          const std::string& output_port, FastStaLibertyCell& out) -> bool;
 auto QueryCapStatus(const FastStaContext& context, FastStaNetId net_id) -> std::optional<FastStaCapStatus>;

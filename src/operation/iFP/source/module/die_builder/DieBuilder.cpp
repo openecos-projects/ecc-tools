@@ -261,8 +261,10 @@ void DieBuilder::buildTrackList()
       continue;
     }
 
-    int32_t offset = std::max(routing_layer.get_prefer_track_offset(), 0);
-    buildTrack(routing_layer.get_name(), offset, x_pitch, offset, y_pitch);
+    int32_t fallback_offset = std::max(routing_layer.get_prefer_track_offset(), 0);
+    int32_t x_offset = routing_layer.get_offset_x() >= 0 ? routing_layer.get_offset_x() : fallback_offset;
+    int32_t y_offset = routing_layer.get_offset_y() >= 0 ? routing_layer.get_offset_y() : fallback_offset;
+    buildTrack(routing_layer.get_name(), x_offset, x_pitch, y_offset, y_pitch);
   }
 }
 

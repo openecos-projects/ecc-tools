@@ -9,6 +9,7 @@ endif()
 add_library(irt_early_router
     ## module early_router
     ${IRT_MODULE}/early_router/EarlyRouter.cpp
+    ${IRT_MODULE}/early_router/FastEgr.cpp
 )
 
 target_link_libraries(irt_early_router
@@ -16,7 +17,13 @@ target_link_libraries(irt_early_router
     irt_data_manager
     irt_module
     irt_toolkit
+    OpenMP::OpenMP_CXX
+    PRIVATE
+    idm
+    flute
 )
+
+target_compile_features(irt_early_router PUBLIC cxx_std_20)
 
 target_include_directories(irt_early_router
     PUBLIC

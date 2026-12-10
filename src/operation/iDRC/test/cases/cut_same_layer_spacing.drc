@@ -1,0 +1,9 @@
+# Two cuts 50 apart violate the 60 same-layer cut spacing rule.
+case cut_same_layer_spacing
+die 0 0 10000 10000
+routing M1 dir=H pitch=200 spacing=90
+cut V1 spacing=60
+result n1 V1 0 0 100 100
+result n2 V1 150 0 250 100
+check same_layer_cut_spacing
+expect same_layer_cut_spacing M1 100 0 150 100 nets=n1,n2 required=60

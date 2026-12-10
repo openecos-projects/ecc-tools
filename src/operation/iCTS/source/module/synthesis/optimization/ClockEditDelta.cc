@@ -132,8 +132,14 @@ auto ClockTreeModel::resizeReplacement(NodeId id, const icts::DriverMaster& mast
 
 auto ClockTreeModel::resize(NodeId id, const icts::DriverMaster& master, Objective objective, const TimingWindow* recovery_baseline) -> bool
 {
+  return applyResize(id, master, objective, recovery_baseline, nullptr);
+}
+
+auto ClockTreeModel::applyResize(NodeId id, const icts::DriverMaster& master, Objective objective, const TimingWindow* recovery_baseline, SizingCache* cache)
+    -> bool
+{
   auto next = resizeReplacement(id, master, objective);
-  if (!next || !edit({{id, std::move(*next)}}, id, objective, nullptr, recovery_baseline)) {
+  if (!next || !edit({{id, std::move(*next)}}, id, objective, nullptr, recovery_baseline, nullptr, nullptr, cache)) {
     return false;
   }
   if (_capture_edits) {

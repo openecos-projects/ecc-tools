@@ -73,6 +73,7 @@
 #include "io/Wrapper.hh"
 #include "liberty_model/FastSTACondition.hh"
 #include "liberty_model/FastSTALibertyModel.hh"
+#include "session/FastSTAContextQueries.hh"
 #include "state/FastSTAClockState.hh"
 #include "state/FastSTAClockTiming.hh"
 #include "timing/FastSTAClockPropagation.hh"
@@ -841,6 +842,36 @@ TEST(FastSTATest, SignedSlackReducesTransitionsOncePerEndpoint)
   EXPECT_NEAR(context.timing_summary.hold_tns_ns, -0.20, 1e-12);
   EXPECT_EQ(context.timing_summary.setup_violation_count, 1U);
   EXPECT_EQ(context.timing_summary.hold_violation_count, 1U);
+}
+
+TEST(FastSTATest, ClockPathLimitsProjectSetupAndHoldInOppositeDirections)
+{
+  auto context = MakeClockAndLogicContext();
+  context.timing_launches.front().clock_node_id = 1U;
+  ASSERT_TRUE(icts::FastStaTiming::update(context));
+  ASSERT_EQ(context.timing_relations.size(), 4U);
+  auto other_clock = context.timing_relations.front();
+  other_clock.capture_clock_name = "other";
+  other_clock.slack_ns = -10.0;
+  context.timing_relations.push_back(other_clock);
+  const auto limits = icts::fast_sta::CollectClockPathLimits(context);
+  if (!limits.has_value()) {
+    FAIL() << "Clock path limits unavailable after timing update";
+  }
+  ASSERT_EQ(limits->pins.size(), 2U);
+  ASSERT_EQ(limits->checks.size(), 2U);
+  for (const auto& limit : limits->checks) {
+    const bool setup = limits->pins[limit.late_pin] == "buf/A";
+    EXPECT_EQ(limits->pins[limit.early_pin], setup ? "sink/CLK" : "buf/A");
+    double expected = std::numeric_limits<double>::infinity();
+    for (const auto& relation : context.timing_relations) {
+      if (relation.capture_clock_name == "clk" && (relation.check == icts::FastStaTimingCheckKind::kSetup) == setup) {
+        EXPECT_TRUE(setup ? relation.adverse_clock_skew_ns < 0.0 : relation.adverse_clock_skew_ns > 0.0);
+        expected = std::min(expected, relation.slack_ns + relation.adverse_clock_skew_ns);
+      }
+    }
+    EXPECT_NEAR(limit.slack_at_zero_skew_ns, expected, 1e-12);
+  }
 }
 
 TEST(FastSTATest, PositiveWnsRemainsSigned)

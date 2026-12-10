@@ -529,6 +529,68 @@ int test_pg_connectivity()
          wire("VDD", makeRoutingShape(9, 105, 499, 500, 501));
          check(0, 0, 0);
        }},
+      {"report_counts_pg_signal_and_interdomain_shorts", [] {
+         auto& def_nets = LVSDM.getDatabase().get_def_data().get_net_map();
+         def_nets["sig_short"] = makeNet({"U1/A", "U2/A"});
+         def_nets["sig_pair_a"] = makeNet({"U4/A"});
+         def_nets["sig_pair_b"] = makeNet({"U5/A"});
+         def_nets["sig_clean"] = makeNet({"U3/A"});
+         graph().get_power_net_name_set().insert("VDD_AUX");
+         terminal("VDD", "CORE/VDD", makeRoutingShape(9, 490, 490, 510, 510));
+         terminal("VDD_AUX", "AUX/VDD", makeRoutingShape(9, 510, 490, 515, 510));
+         terminal("VSS", "CORE/VSS", makeRoutingShape(9, 525, 490, 540, 510));
+         auto& sig_routing = graph().getOrCreateNetRoutingGraph("sig_short");
+         sig_routing.set_driver_terminal_name("U1/A");
+         sig_routing.get_routing_shape_list() = {makeRoutingShape(9, 535, 495, 550, 505)};
+         sig_routing.get_terminal_shape_idx_map()["U1/A"] = {0};
+         sig_routing.get_terminal_shape_idx_map()["U2/A"] = {0};
+         sig_routing.set_terminal_routing_shape_num(1);
+
+         auto& pair_a_routing = graph().getOrCreateNetRoutingGraph("sig_pair_a");
+         pair_a_routing.set_driver_terminal_name("U4/A");
+         pair_a_routing.get_routing_shape_list() = {makeRoutingShape(9, 700, 700, 720, 720)};
+         pair_a_routing.get_terminal_shape_idx_map()["U4/A"] = {0};
+         pair_a_routing.set_terminal_routing_shape_num(1);
+
+         auto& pair_b_routing = graph().getOrCreateNetRoutingGraph("sig_pair_b");
+         pair_b_routing.set_driver_terminal_name("U5/A");
+         pair_b_routing.get_routing_shape_list() = {makeRoutingShape(9, 710, 700, 730, 720)};
+         pair_b_routing.get_terminal_shape_idx_map()["U5/A"] = {0};
+         pair_b_routing.set_terminal_routing_shape_num(1);
+
+         auto& clean_routing = graph().getOrCreateNetRoutingGraph("sig_clean");
+         clean_routing.set_driver_terminal_name("U3/A");
+         clean_routing.get_routing_shape_list() = {makeRoutingShape(9, 800, 800, 820, 820)};
+         clean_routing.get_terminal_shape_idx_map()["U3/A"] = {0};
+         clean_routing.set_terminal_routing_shape_num(1);
+
+         supplies();
+         check(1, 0, 3);
+         expectReport("Routing", 0, 2, 2, 4);
+         expectReport("Power VDD", 1, 2, 0, 2);
+         expectReport("Power VSS", 0, 1, 0, 1);
+       }},
+      {"report_deduplicates_shared_global_component_shapes_across_pg_opens", [] {
+         terminal("VDD", "ISL1/VDD", makeRoutingShape(9, 100, 100, 110, 110));
+         terminal("VDD", "ISL2/VDD", makeRoutingShape(9, 200, 100, 210, 110));
+         terminal("VDD", "ISL3/VDD", makeRoutingShape(9, 300, 100, 310, 110));
+         supplies();
+         wire("signal", makeRoutingShape(9, 105, 104, 305, 106));
+         wire("signal", makeRoutingShape(9, 305, 104, 306, 200));
+         wire("signal", makeRoutingShape(9, 300, 198, 400, 200));
+         check(3, 0, 1);
+         expectReport("Power VDD", 3, 3, 0, 3);
+         auto report = nlohmann::json::parse(
+             getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
+         std::vector<size_t> open_shape_counts;
+         for (const auto& violation : report.at("violations")) {
+           if (violation.at("type") == "PowerOpenVDD") {
+             expect(violation.at("components").size() == 1, "PG open lost global component ID");
+             open_shape_counts.push_back(violation.at("shapes").size());
+           }
+         }
+         expect(open_shape_counts == std::vector<size_t>({6, 1, 1}), "shared global component shapes were duplicated across PG opens");
+       }},
   };
   int failed = 0;
   std::map<std::string, OpenGroups> single_thread_groups;
@@ -667,6 +729,18 @@ int main()
   assert(rpt_content.find("2 (40.00%)") != std::string::npos);
   assert(rpt_content.find("1 (20.00%)") != std::string::npos);
   assert(rpt_content.find("1 (33.33%)") != std::string::npos);
+  auto main_report_json = nlohmann::json::parse(json_content);
+  bool checked_main_routing_row = false;
+  for (const auto& row : main_report_json.at("connectivity")) {
+    if (row.at("connectivity") == "Routing") {
+      assert(row.at("open").at("count") == 2);
+      assert(row.at("short").at("count") == 1);
+      assert(row.at("connected").at("count") == 2);
+      assert(row.at("total") == 5);
+      checked_main_routing_row = true;
+    }
+  }
+  assert(checked_main_routing_row);
   assert(json_content.find("\"entity\"") != std::string::npos);
   assert(json_content.find("\"connectivity\"") != std::string::npos);
   assert(json_content.find("\"open\"") != std::string::npos);

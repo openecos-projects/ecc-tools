@@ -279,5 +279,24 @@ TEST(FastSTALogicPreparationTest, LogicNetWithClockDomainLoadCompletesOrdering)
   EXPECT_EQ(context.logic_preparation->traversal.nodes_by_level.size(), 4U);
 }
 
+TEST(FastSTALogicPreparationTest, ClockDomainSourceToLogicTargetCompletesOrderingAndFeedsTraversal)
+{
+  auto context = MakePreparationFixture();
+  // Bidirectional IO pads with a generated clock on PAD and a case-disabled or
+  // clock-as-data receiver C expose a kClock -> kLogic cell arc.
+  context.nodes.at(1U).name = "u_spi_sck_pad.u_PDBSDU/PAD";
+  context.nodes.at(2U).name = "u_spi_sck_pad.u_PDBSDU/C";
+  context.timing_arcs.push_back(FastStaTimingArc{.from_node_id = 1U, .to_node_id = 2U});
+  ExpectColdOutcome(context);
+  ASSERT_NE(context.logic_preparation, nullptr);
+  EXPECT_TRUE(context.logic_preparation->diagnostic.empty());
+  EXPECT_EQ(context.logic_preparation->indegree.at(2U), 1U);
+  ASSERT_EQ(context.logic_preparation->outgoing.at(1U).size(), 1U);
+  EXPECT_EQ(context.logic_preparation->outgoing.at(1U).front().to_node_id, 2U);
+  ASSERT_EQ(context.logic_preparation->traversal.incoming.at(2U).size(), 1U);
+  EXPECT_EQ(context.logic_preparation->traversal.incoming.at(2U).front().first, 1U);
+  EXPECT_EQ(context.logic_preparation->traversal.nodes_by_level.size(), 4U);
+}
+
 }  // namespace
 }  // namespace icts

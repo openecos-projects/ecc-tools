@@ -145,22 +145,23 @@ std::vector<LVSEntitySummaryRow> LVSReporter::getEntitySummaryRowList()
 
 std::vector<LVSConnectivitySummaryRow> LVSReporter::getConnectivitySummaryRowList()
 {
-  RCSummary& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
   PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
   int64_t routing_total_num = static_cast<int64_t>(LVSDM.getDatabase().get_def_data().get_net_map().size());
-  int64_t routing_connected_num = routing_total_num - rc_summary.open_net_num - rc_summary.short_net_num;
+  std::set<std::string> routing_open_net_name_set = getRoutingOpenNetNameSet();
+  int64_t routing_open_num = static_cast<int64_t>(routing_open_net_name_set.size());
+  int64_t routing_short_num = getRoutingShortComponentCount();
+  int64_t routing_connected_num = routing_total_num - routing_open_num - routing_short_num;
   if (routing_connected_num < 0) {
     routing_connected_num = 0;
   }
 
   std::vector<LVSConnectivitySummaryRow> row_list;
-  addConnectivitySummaryRow(row_list, "Routing", rc_summary.open_net_num, rc_summary.short_net_num, routing_connected_num, routing_total_num);
+  addConnectivitySummaryRow(row_list, "Routing", routing_open_num, routing_short_num, routing_connected_num, routing_total_num);
 
-  std::unordered_set<int32_t> power_ground_short_component_id_set = getPowerGroundShortComponentIdSet();
+  std::unordered_set<int32_t> power_short_component_id_set = getSupplyShortComponentIdSet(ConnectType::kPower);
   std::unordered_map<std::string, std::string>& power_instance_pin_net_map = physical_graph.get_power_instance_pin_net_map();
   std::set<std::string> power_open_terminal_name_set = getPowerOpenTerminalNameSet(ConnectType::kPower);
-  std::set<std::string> power_short_terminal_name_set
-      = getPowerShortTerminalNameSet(ConnectType::kPower, power_ground_short_component_id_set);
+  std::set<std::string> power_short_terminal_name_set = getPowerShortTerminalNameSet(ConnectType::kPower, power_short_component_id_set);
   int64_t power_open_num = static_cast<int64_t>(power_open_terminal_name_set.size());
   std::set<std::string> power_fault_terminal_name_set = power_open_terminal_name_set;
   power_fault_terminal_name_set.insert(power_short_terminal_name_set.begin(), power_short_terminal_name_set.end());
@@ -172,10 +173,10 @@ std::vector<LVSConnectivitySummaryRow> LVSReporter::getConnectivitySummaryRowLis
   }
   addConnectivitySummaryRow(row_list, "Power VDD", power_open_num, power_short_num, power_connected_num, power_total_num);
 
+  std::unordered_set<int32_t> ground_short_component_id_set = getSupplyShortComponentIdSet(ConnectType::kGround);
   std::unordered_map<std::string, std::string>& ground_instance_pin_net_map = physical_graph.get_ground_instance_pin_net_map();
   std::set<std::string> ground_open_terminal_name_set = getPowerOpenTerminalNameSet(ConnectType::kGround);
-  std::set<std::string> ground_short_terminal_name_set
-      = getPowerShortTerminalNameSet(ConnectType::kGround, power_ground_short_component_id_set);
+  std::set<std::string> ground_short_terminal_name_set = getPowerShortTerminalNameSet(ConnectType::kGround, ground_short_component_id_set);
   int64_t ground_open_num = static_cast<int64_t>(ground_open_terminal_name_set.size());
   std::set<std::string> ground_fault_terminal_name_set = ground_open_terminal_name_set;
   ground_fault_terminal_name_set.insert(ground_short_terminal_name_set.begin(), ground_short_terminal_name_set.end());
@@ -217,6 +218,79 @@ double LVSReporter::getPercentage(int64_t count, int64_t total_count)
   return std::round(percentage * 100.0) / 100.0;
 }
 
+std::set<std::string> LVSReporter::getRoutingOpenNetNameSet()
+{
+  const auto& def_net_map = LVSDM.getDatabase().get_def_data().get_net_map();
+  const RCSummary& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
+  std::set<std::string> open_net_name_set;
+  for (const Violation& violation : rc_summary.violation_list) {
+    if (violation.get_violation_type() == ViolationType::kRoutingOpen && LVSUTIL.exist(def_net_map, violation.get_net_name())) {
+      open_net_name_set.insert(violation.get_net_name());
+    }
+  }
+  return open_net_name_set;
+}
+
+int64_t LVSReporter::getRoutingShortComponentCount()
+{
+  const auto& def_net_map = LVSDM.getDatabase().get_def_data().get_net_map();
+  const RCSummary& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
+  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
+  std::unordered_set<int32_t> short_component_id_set;
+  int64_t unindexed_short_num = 0;
+  for (const Violation& violation : rc_summary.violation_list) {
+    if (violation.get_violation_type() != ViolationType::kRoutingShort) {
+      continue;
+    }
+    bool has_signal_net = false;
+    for (const std::string& net_name : violation.get_related_net_name_list()) {
+      if (LVSUTIL.exist(def_net_map, net_name)) {
+        has_signal_net = true;
+        break;
+      }
+    }
+    if (!has_signal_net) {
+      continue;
+    }
+    if (violation.get_component_id_list().empty()) {
+      ++unindexed_short_num;
+    } else {
+      for (int32_t component_id : violation.get_component_id_list()) {
+        short_component_id_set.insert(component_id);
+      }
+    }
+  }
+  if (physical_graph.has_optimized_component_data()) {
+    const auto& component_net_id_map = physical_graph.get_component_net_id_map();
+    for (int32_t component_id : physical_graph.get_short_component_id_list()) {
+      auto iter = component_net_id_map.find(component_id);
+      if (iter == component_net_id_map.end() || LVSUTIL.getSortedUniqueList(iter->second).size() <= 1) {
+        continue;
+      }
+      for (int32_t net_id : iter->second) {
+        if (LVSUTIL.exist(def_net_map, physical_graph.get_net_name(net_id))) {
+          short_component_id_set.insert(component_id);
+          break;
+        }
+      }
+    }
+  } else {
+    for (const auto& [component_id, net_name_list] : physical_graph.get_component_net_name_map()) {
+      std::vector<std::string> unique_net_names = LVSUTIL.getSortedUniqueList(net_name_list);
+      if (unique_net_names.size() <= 1) {
+        continue;
+      }
+      for (const std::string& net_name : unique_net_names) {
+        if (LVSUTIL.exist(def_net_map, net_name)) {
+          short_component_id_set.insert(component_id);
+          break;
+        }
+      }
+    }
+  }
+  return static_cast<int64_t>(short_component_id_set.size()) + unindexed_short_num;
+}
+
 std::set<std::string> LVSReporter::getPowerOpenTerminalNameSet(ConnectType connect_type)
 {
   Summary& summary = LVSDM.getDatabase().get_summary();
@@ -238,29 +312,31 @@ std::set<std::string> LVSReporter::getPowerOpenTerminalNameSet(ConnectType conne
   return terminal_name_set;
 }
 
-std::unordered_set<int32_t> LVSReporter::getPowerGroundShortComponentIdSet()
+std::unordered_set<int32_t> LVSReporter::getSupplyShortComponentIdSet(ConnectType connect_type)
 {
   PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  std::set<std::string>& power_net_name_set = physical_graph.get_power_net_name_set();
-  std::set<std::string>& ground_net_name_set = physical_graph.get_ground_net_name_set();
-  std::unordered_set<int32_t> power_ground_short_component_id_set;
-  auto record_power_ground_short = [&](int32_t component_id, const auto& net_list, const auto& get_net_name) {
-    bool has_power_net = false;
-    bool has_ground_net = false;
+  const std::set<std::string>& supply_net_name_set
+      = connect_type == ConnectType::kPower ? physical_graph.get_power_net_name_set() : physical_graph.get_ground_net_name_set();
+  std::unordered_set<int32_t> supply_short_component_id_set;
+  if (supply_net_name_set.empty()) {
+    return supply_short_component_id_set;
+  }
+  auto record_supply_short = [&](int32_t component_id, const auto& net_list, const auto& get_net_name) {
+    std::unordered_set<std::string> unique_nets;
+    bool has_supply_net = false;
     for (const auto& net : net_list) {
       const std::string& net_name = get_net_name(net);
-      if (LVSUTIL.exist(power_net_name_set, net_name)) {
-        has_power_net = true;
+      if (net_name.empty()) {
+        continue;
       }
-      if (LVSUTIL.exist(ground_net_name_set, net_name)) {
-        has_ground_net = true;
+      unique_nets.insert(net_name);
+      if (LVSUTIL.exist(supply_net_name_set, net_name)) {
+        has_supply_net = true;
       }
-      if (has_power_net && has_ground_net) {
-        break;
+      if (has_supply_net && unique_nets.size() > 1) {
+        supply_short_component_id_set.insert(component_id);
+        return;
       }
-    }
-    if (has_power_net && has_ground_net) {
-      power_ground_short_component_id_set.insert(component_id);
     }
   };
   if (physical_graph.has_optimized_component_data()) {
@@ -270,19 +346,19 @@ std::unordered_set<int32_t> LVSReporter::getPowerGroundShortComponentIdSet()
       if (component_iter == component_net_id_map.end()) {
         continue;
       }
-      record_power_ground_short(component_id, component_iter->second,
-                                [&physical_graph](int32_t net_id) -> const std::string& { return physical_graph.get_net_name(net_id); });
+      record_supply_short(component_id, component_iter->second,
+                          [&physical_graph](int32_t net_id) -> const std::string& { return physical_graph.get_net_name(net_id); });
     }
   } else {
     for (const auto& [component_id, net_name_list] : physical_graph.get_component_net_name_map()) {
-      record_power_ground_short(component_id, net_name_list, [](const std::string& net_name) -> const std::string& { return net_name; });
+      record_supply_short(component_id, net_name_list, [](const std::string& net_name) -> const std::string& { return net_name; });
     }
   }
-  return power_ground_short_component_id_set;
+  return supply_short_component_id_set;
 }
 
 std::set<std::string> LVSReporter::getPowerShortTerminalNameSet(
-    ConnectType connect_type, const std::unordered_set<int32_t>& power_ground_short_component_id_set)
+    ConnectType connect_type, const std::unordered_set<int32_t>& supply_short_component_id_set)
 {
   PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
   std::unordered_map<std::string, std::string>& instance_pin_net_map
@@ -292,11 +368,57 @@ std::set<std::string> LVSReporter::getPowerShortTerminalNameSet(
   for (auto& [terminal_name, net_name] : instance_pin_net_map) {
     (void) net_name;
     std::map<std::string, int32_t>::iterator component_iter = terminal_component_map.find(terminal_name);
-    if (component_iter != terminal_component_map.end() && LVSUTIL.exist(power_ground_short_component_id_set, component_iter->second)) {
+    if (component_iter != terminal_component_map.end() && LVSUTIL.exist(supply_short_component_id_set, component_iter->second)) {
       terminal_name_set.insert(terminal_name);
     }
   }
   return terminal_name_set;
+}
+
+std::vector<Shape> LVSReporter::getViolationComponentShapeList(const Violation& violation, int32_t component_id,
+                                                               std::unordered_set<int32_t>& emitted_power_open_component_set)
+{
+  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
+  const ViolationType type = violation.get_violation_type();
+  if (type != ViolationType::kPowerOpenVDD && type != ViolationType::kPowerOpenVSS) {
+    return physical_graph.get_component_shape_list(component_id);
+  }
+  if (emitted_power_open_component_set.insert(component_id).second) {
+    return physical_graph.get_component_shape_list(component_id);
+  }
+
+  std::vector<Shape> island_shape_list;
+  int32_t net_id = physical_graph.getNetId(violation.get_net_name());
+  const NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_id);
+  const std::vector<int32_t>* pg_comp_list = physical_graph.getPGNetRoutingShapeComponentIdList(net_id);
+  const std::vector<int32_t>* global_comp_list = physical_graph.getNetRoutingShapeComponentIdList(net_id);
+  if (routing_graph == nullptr || pg_comp_list == nullptr) {
+    return island_shape_list;
+  }
+
+  std::unordered_set<int32_t> target_pg_comp_set;
+  const auto& pg_term_comp_map = physical_graph.get_pg_terminal_component_map();
+  for (const std::string& terminal_name : violation.get_terminal_name_list()) {
+    auto iter = pg_term_comp_map.find(terminal_name);
+    if (iter != pg_term_comp_map.end() && iter->second >= 0) {
+      target_pg_comp_set.insert(iter->second);
+    }
+  }
+  if (target_pg_comp_set.empty()) {
+    return island_shape_list;
+  }
+
+  const auto& routing_shape_list = routing_graph->get_routing_shape_list();
+  for (size_t idx = 0; idx < routing_shape_list.size() && idx < pg_comp_list->size(); ++idx) {
+    if (!target_pg_comp_set.contains((*pg_comp_list)[idx])) {
+      continue;
+    }
+    if (global_comp_list != nullptr && idx < global_comp_list->size() && (*global_comp_list)[idx] != component_id) {
+      continue;
+    }
+    island_shape_list.push_back(routing_shape_list[idx].get_shape());
+  }
+  return island_shape_list;
 }
 
 std::vector<const Violation*> LVSReporter::getViolationList()
@@ -320,8 +442,7 @@ void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::cha
                             const std::vector<const Violation*>& violation_list)
 {
   std::ofstream* rpt_file = LVSUTIL.getOutputFileStream(lr_model.get_rpt_file_path());
-  DefData& def_data = LVSDM.getDatabase().get_def_data();
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
+  std::unordered_set<int32_t> emitted_power_open_component_set;
 
   *rpt_file << "iLVS Report\n\n";
   for (const fort::char_table& summary_table : summary_table_list) {
@@ -362,7 +483,7 @@ void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::cha
       has_coordinate = true;
     }
     for (int32_t component_id : violation.get_component_id_list()) {
-      for (const Shape& shape : physical_graph.get_component_shape_list(component_id)) {
+      for (const Shape& shape : getViolationComponentShapeList(violation, component_id, emitted_power_open_component_set)) {
         *rpt_file << component_id << " " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " "
                   << shape.get_ur_y() << "\n";
         has_coordinate = true;
@@ -455,6 +576,7 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
   nlohmann::json non_routing_supply = physical_graph.get_non_routing_supply_pin_net_map();
   *json_file << "  \"non_routing_supply_terminals\": " << non_routing_supply.dump(2) << ",\n";
   *json_file << "  \"violations\": [";
+  std::unordered_set<int32_t> emitted_power_open_component_set;
   for (int32_t violation_idx = 0; violation_idx < static_cast<int32_t>(violation_list.size()); violation_idx++) {
     const Violation& violation = *violation_list[violation_idx];
     nlohmann::json violation_json = {{"type", GetViolationTypeName()(violation.get_violation_type())},
@@ -475,7 +597,7 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
           {{"layer", shape.get_layer_idx()}, {"rect", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}});
     }
     for (int32_t component_id : violation.get_component_id_list()) {
-      for (const Shape& shape : physical_graph.get_component_shape_list(component_id)) {
+      for (const Shape& shape : getViolationComponentShapeList(violation, component_id, emitted_power_open_component_set)) {
         violation_json["shapes"].push_back({{"component", component_id},
                                             {"layer", shape.get_layer_idx()},
                                             {"rect", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}});
