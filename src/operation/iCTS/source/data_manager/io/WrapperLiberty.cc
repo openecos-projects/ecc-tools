@@ -214,7 +214,7 @@ auto queryBufferTableAxisMax(idb::LibCell* lib_cell, std::initializer_list<idb::
           return;
         }
 
-        const auto converted_axis_max = convertAxisValue(owner_lib, *variable, axis_values.back()->getFloatValue());
+        const auto converted_axis_max = convertAxisValue(owner_lib, *variable, axis_values.back());
         if (converted_axis_max.has_value() && *converted_axis_max > 0.0) {
           min_axis_max = std::min(min_axis_max, *converted_axis_max);
           found_axis = true;

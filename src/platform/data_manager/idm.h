@@ -31,6 +31,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -145,6 +146,8 @@ class DataManager
   bool readVerilog(string path, string top_module = "");
   bool addVerilog(string path, string top_module = "");
   bool readLib(vector<string> lib_paths);
+  std::shared_ptr<const RawLibertyGeneration> loadLiberty(const vector<string>& lib_paths, const std::set<std::string>& cells = {},
+                                                          bool reuse_worker_team = false);
   bool readSpef(string spef_path);
   bool readVcd(string vcd_path);
 
@@ -315,7 +318,8 @@ class DataManager
   bool initLef(vector<string> lef_paths, bool b_techlef = false);
   bool initDef(string def_path);
   bool initVerilog(string verilog_path, string top_module);
-  bool initLib(vector<string> lib_paths);
+  std::shared_ptr<const RawLibertyGeneration> loadLibertyImpl(const vector<string>& lib_paths, const std::set<std::string>& cells,
+                                                              bool publish, bool reuse_worker_team = false);
   bool initSpef(string spef_path);
   bool initVcd(string vcd_path);
 

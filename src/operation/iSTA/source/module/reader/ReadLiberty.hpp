@@ -17,6 +17,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,10 @@ class LibTable;
 }  // namespace idb
 
 struct LibertyExpr;
+
+namespace idm {
+class RawLibertyGeneration;
+}
 
 namespace ista {
 class LogicExpression;
@@ -53,7 +59,8 @@ class ReadLiberty
 {
  public:
   ReadLiberty(LibertyLibrary& liberty, const Network& network) : _liberty(liberty), _network(network) {}
-  void read(const std::vector<std::string>& min_lib_paths = {});
+  void read(const std::vector<std::string>& min_lib_paths = {}, std::shared_ptr<const idm::RawLibertyGeneration> generation = {});
+  bool readMetadataFromIdb(std::shared_ptr<const idm::RawLibertyGeneration> generation = {});
   void readPort(LibertyCell& timing_cell, idb::LibPort* lib_port);
   LogicExpression readLogicExpression(const std::string& expression_string);
 
@@ -62,8 +69,9 @@ class ReadLiberty
   const Network& _network;
   void readCells(const std::vector<idb::LibLibrary*>& lib_list, const std::vector<std::string>& min_lib_paths);
   void checkCellReferences() const;
-  void readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list);
-  idb::LibLibrary* findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list);
+  using MasterCounts = std::map<std::string, int32_t>;
+  void readLibraryInfo(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
+  idb::LibLibrary* findReferenceLibrary(const std::vector<idb::LibLibrary*>& lib_list, const MasterCounts& counts);
   TimingCapacitiveUnit capacitanceUnit(idb::LibLibrary* lib_library);
   TimingResistanceUnit resistanceUnit(idb::LibLibrary* lib_library);
   TimingTimeUnit timeUnit(idb::LibLibrary* lib_library);

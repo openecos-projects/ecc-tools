@@ -27,14 +27,15 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "idm.h"
+#include <omp.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
-#include <thread>
 #include <utility>
+
+#include "idm.h"
 
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -107,12 +108,21 @@ bool DataManager::initVerilog(string verilog_path, string top_module)
   return _idb_def_service == nullptr ? false : true;
 }
 
-bool DataManager::initLib(vector<string> lib_paths)
+std::shared_ptr<const RawLibertyGeneration> DataManager::loadLiberty(const vector<string>& lib_paths, const std::set<std::string>& cells,
+                                                                     bool reuse_worker_team)
+{
+  return loadLibertyImpl(lib_paths, cells, false, reuse_worker_team);
+}
+
+std::shared_ptr<const RawLibertyGeneration> DataManager::loadLibertyImpl(const vector<string>& lib_paths,
+                                                                         const std::set<std::string>& cells, bool publish,
+                                                                         bool reuse_worker_team)
 {
   std::lock_guard<std::mutex> load_lock(_liberty_load_mutex);
   const auto start_time = std::chrono::steady_clock::now();
   const int32_t configured_workers = std::max(_config.get_thread_number(), 1);
-  const size_t active_workers = lib_paths.empty() ? 0U : std::min(static_cast<size_t>(configured_workers), lib_paths.size());
+  const auto worker_limit = publish ? configured_workers : std::min(configured_workers, reuse_worker_team ? 16 : 15);
+  const auto active_workers = std::min(static_cast<std::size_t>(worker_limit), lib_paths.size());
 
   vector<std::unique_ptr<idb::LibLibrary>> libraries(lib_paths.size());
   vector<string> errors(lib_paths.size());
@@ -124,39 +134,36 @@ bool DataManager::initLib(vector<string> lib_paths)
   {
     LibertySilentOutputGuard silent_output_guard;
     try {
-      vector<std::jthread> workers;
-      workers.reserve(active_workers);
-      for (size_t worker_index = 0U; worker_index < active_workers; ++worker_index) {
-        workers.emplace_back([&]() {
-          while (true) {
-            const size_t lib_index = next_index.fetch_add(1U, std::memory_order_relaxed);
-            if (lib_index >= lib_paths.size()) {
-              return;
-            }
-
-            try {
-              idb::LibertyReader reader(lib_paths[lib_index].c_str());
-              parse_count.fetch_add(1U, std::memory_order_relaxed);
-              if (reader.readLib() == 0U) {
-                errors[lib_index] = "parse failed";
-                continue;
-              }
-              link_count.fetch_add(1U, std::memory_order_relaxed);
-              if (reader.linkLib() == 0U) {
-                errors[lib_index] = "link failed";
-                continue;
-              }
-              libraries[lib_index] = reader.takeLib();
-              if (libraries[lib_index] == nullptr) {
-                errors[lib_index] = "linked library is null";
-              }
-            } catch (const std::exception& exception) {
-              errors[lib_index] = exception.what();
-            } catch (...) {
-              errors[lib_index] = "unknown parser failure";
-            }
+      const auto load_file = [&] {
+        while (true) {
+          const size_t lib_index = next_index.fetch_add(1U, std::memory_order_relaxed);
+          if (lib_index >= lib_paths.size()) {
+            return;
           }
-        });
+
+          try {
+            idb::LibertyReader reader(lib_paths[lib_index].c_str());
+            reader.set_build_cells(cells);
+            parse_count.fetch_add(1U, std::memory_order_relaxed);
+            if (reader.readAndLinkLib() == 0U) {
+              errors[lib_index] = "parse or link failed";
+              continue;
+            }
+            link_count.fetch_add(1U, std::memory_order_relaxed);
+            libraries[lib_index] = reader.takeLib();
+            if (libraries[lib_index] == nullptr) {
+              errors[lib_index] = "linked library is null";
+            }
+          } catch (const std::exception& exception) {
+            errors[lib_index] = exception.what();
+          } catch (...) {
+            errors[lib_index] = "unknown parser failure";
+          }
+        }
+      };
+      if (active_workers > 0U) {
+#pragma omp parallel num_threads(static_cast<int>(active_workers)) if (!omp_in_parallel() && active_workers > 1U)
+        load_file();
       }
     } catch (const std::exception& exception) {
       worker_launch_error = exception.what();
@@ -185,21 +192,22 @@ bool DataManager::initLib(vector<string> lib_paths)
     ECCLOG.warn(ecc::Loc::current(), "Liberty generation was not published: libraries=", lib_paths.size(),
                 ", parse_count=", parse_count.load(std::memory_order_relaxed), ", link_count=", link_count.load(std::memory_order_relaxed),
                 "; the previous generation remains active.");
-    return false;
+    return nullptr;
   }
 
   const double elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
   auto generation
       = std::make_shared<RawLibertyGeneration>(std::move(libraries), lib_paths, configured_workers, active_workers, elapsed_seconds);
-  {
+  if (publish) {
     std::lock_guard<std::mutex> generation_lock(_liberty_generation_mutex);
-    _liberty_generation = std::move(generation);
+    _liberty_generation = generation;
   }
-  ECCLOG.info(ecc::Loc::current(), "Liberty generation published: libraries=", lib_paths.size(),
+  ECCLOG.info(ecc::Loc::current(),
+              publish ? "Liberty generation published: libraries=" : "Liberty generation loaded for CTS: libraries=", lib_paths.size(),
               ", configured_workers=", configured_workers, ", active_workers=", active_workers,
               ", parse_count=", parse_count.load(std::memory_order_relaxed), ", link_count=", link_count.load(std::memory_order_relaxed),
               ", parse_link_seconds=", elapsed_seconds);
-  return true;
+  return generation;
 }
 
 bool DataManager::initSpef(string spef_path)

@@ -1084,18 +1084,10 @@ TimingTable PWInterface::wrapTimingTable(idb::LibTable* lib_table)
   timing_table.set_variable_type1(wrapTimingTableVariableType(lib_table));
   std::vector<std::vector<double>> axis_list;
   for (std::unique_ptr<idb::LibAxis>& lib_axis : lib_table->get_axes()) {
-    std::vector<double> axis_value_list;
-    for (std::unique_ptr<idb::LibAttrValue>& axis_value : lib_axis->get_axis_values()) {
-      axis_value_list.push_back(axis_value->getFloatValue());
-    }
-    axis_list.push_back(axis_value_list);
-  }
-  std::vector<double> value_list;
-  for (std::unique_ptr<idb::LibAttrValue>& lib_value : lib_table->get_table_values()) {
-    value_list.push_back(lib_value->getFloatValue());
+    axis_list.push_back(lib_axis->get_axis_values());
   }
   timing_table.set_axis_list(axis_list);
-  timing_table.set_value_list(value_list);
+  timing_table.set_value_list(lib_table->get_table_values());
   return timing_table;
 }
 

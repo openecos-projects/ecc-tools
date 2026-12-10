@@ -3,10 +3,15 @@
 #include <any>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 
 #include "ClockTreeData.hpp"
 #include "TimingData.hpp"
+
+namespace idm {
+class RawLibertyGeneration;
+}
 
 namespace ista {
 #define STAI (ista::STAInterface::getInst())
@@ -23,7 +28,8 @@ class STAInterface
   bool initSTA(std::map<std::string, std::any> config_map);
   // Load only the native Network, shared Liberty and SDC; do not import SPEF or
   // run timing. Exceptions become owned diagnostics. Caller owns session cleanup.
-  bool tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic);
+  bool tryInitConstraints(std::map<std::string, std::any> config_map, std::string& diagnostic, bool defer_internal_network = false,
+                          std::shared_ptr<const idm::RawLibertyGeneration> liberty = {});
   // Build structural timing state without numeric clock/data propagation.
   void prepareTimingModel();
   void runSTA();
@@ -51,10 +57,11 @@ class STAInterface
   enum class InputScope
   {
     kTiming,
-    kConstraints
+    kConstraints,
+    kPortConstraints
   };
-  bool initialize(std::map<std::string, std::any> config_map, InputScope scope);
-  void readDesign(std::map<std::string, std::any>& config_map);
+  bool initialize(std::map<std::string, std::any> config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> liberty = {});
+  void readDesign(std::map<std::string, std::any>& config_map, InputScope scope, std::shared_ptr<const idm::RawLibertyGeneration> liberty = {});
 
   bool _initialized = false;
   bool _model_ready = false;

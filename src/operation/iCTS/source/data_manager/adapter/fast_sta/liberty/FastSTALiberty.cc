@@ -191,11 +191,8 @@ auto appendAxis(idb::LibCell* lib_cell, idb::LibTable* table, std::optional<idb:
   axis.kind = toFastStaAxisKind(*variable);
   auto& source_axis_values = table->getAxis(axis_index).get_axis_values();
   axis.values.reserve(source_axis_values.size());
-  for (const auto& value : source_axis_values) {
-    if (value == nullptr) {
-      continue;
-    }
-    axis.values.push_back(convertTableAxisValue(lib_cell, *variable, value->getFloatValue()));
+  for (const double value : source_axis_values) {
+    axis.values.push_back(convertTableAxisValue(lib_cell, *variable, value));
   }
   table_record.axes.push_back(std::move(axis));
 }
@@ -217,11 +214,8 @@ auto extractTable(idb::LibCell* lib_cell, idb::LibTable* table, FastStaLibertyTa
 
   const auto& source_values = table->get_table_values();
   table_record.values.reserve(source_values.size());
-  for (const auto& value : source_values) {
-    if (value == nullptr) {
-      continue;
-    }
-    table_record.values.push_back(convertTableValue(lib_cell, kind, value->getFloatValue()));
+  for (const double value : source_values) {
+    table_record.values.push_back(convertTableValue(lib_cell, kind, value));
   }
   return table_record;
 }

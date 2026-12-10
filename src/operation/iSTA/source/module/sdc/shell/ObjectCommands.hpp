@@ -12,16 +12,15 @@
 
 namespace ista::sdc {
 
-
-
-
-
 class TclGetDesigns : public SdcTclCmd
 {
  public:
   TclGetDesigns(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return true; }
 };
 
 class TclRemoveFromCollection : public SdcTclCmd
@@ -30,6 +29,9 @@ class TclRemoveFromCollection : public SdcTclCmd
   TclRemoveFromCollection(const char* cmd_name, ClientData client_data);
   unsigned check() override { return 1; }
   unsigned exec() override;
+
+ private:
+  bool acceptsPortView() override { return hasOnlyPortObjects("collection") && hasOnlyPortObjects("objects"); }
 };
 
 class TclGetFullName : public SdcTclCmd

@@ -377,7 +377,7 @@ void writeAxis(FILE* stream, LibLibrary* lib, LibAxis* lib_axis, LibLutTableTemp
   auto& axis_values = lib_axis->get_axis_values();
   fprintf(stream, "                              index_%d (\"", index_order + 1);
   for (int i = 0; i < axis_values.size(); ++i) {
-    auto axis_float_value = dynamic_cast<LibFloatValue*>(axis_values[i].get())->getFloatValue();
+    auto axis_float_value = axis_values[i];
     fprintf(stream, "%.8f", convertAxisValueForExport(lib, lib_axis, lut_table_template, index_order, axis_float_value));
     if (i < axis_values.size() - 1) {
       fprintf(stream, ",");
@@ -391,7 +391,7 @@ void writeTableValues(FILE* stream, LibLibrary* lib, LibTable* lib_table, int co
   auto& lib_table_values = lib_table->get_table_values();
   fprintf(stream, "                                values (\"");
   for (int i = 0; i < lib_table_values.size(); ++i) {
-    auto lib_table_float_value = dynamic_cast<LibFloatValue*>(lib_table_values[i].get())->getFloatValue();
+    auto lib_table_float_value = lib_table_values[i];
     fprintf(stream, "%.8f", convertTableValueForExport(lib, lib_table, lib_table_float_value));
     if ((i + 1) % columns == 0 && i < lib_table_values.size() - 1) {
       fprintf(stream, "\", \\\n                                        \"");
@@ -422,7 +422,7 @@ void writeDelayTable(FILE* stream, LibLibrary* lib, const char* table_name, LibT
   if (table_values.size() > 1) {
     ECCLOG.error(ecc::Loc::current(), "Liberty scalar table has more than one value.");
   }
-  auto float_value = dynamic_cast<LibFloatValue*>(table_values.front().get())->getFloatValue();
+  auto float_value = table_values.front();
   fprintf(stream, "                        %s(scalar) {\n", table_name);
   fprintf(stream, "                                values (\"%.8f\");\n", convertTableValueForExport(lib, table, float_value));
   fprintf(stream, "                       }\n");
@@ -448,7 +448,7 @@ void writeCheckTable(FILE* stream, LibLibrary* lib, const char* table_name, LibT
   if (table_values.size() > 1) {
     ECCLOG.error(ecc::Loc::current(), "Liberty scalar table has more than one value.");
   }
-  auto float_value = dynamic_cast<LibFloatValue*>(table_values.front().get())->getFloatValue();
+  auto float_value = table_values.front();
   fprintf(stream, "                       %s(scalar) {\n", table_name);
   fprintf(stream, "                                values (\"%.8f\");\n", convertTableValueForExport(lib, table, float_value));
   fprintf(stream, "                       }\n");
@@ -592,7 +592,7 @@ void writeLutTemplateDefinitions(FILE* stream, LibLibrary* lib)
       fprintf(stream, "    index_%d(\"", i + 1);
       auto& axis_values = axes[i]->get_axis_values();
       for (int j = 0; j < axis_values.size(); ++j) {
-        auto axis_float_value = dynamic_cast<LibFloatValue*>(axis_values[j].get())->getFloatValue();
+        auto axis_float_value = axis_values[j];
         fprintf(stream, "%.8f", convertAxisValueForExport(lib, axes[i].get(), lut_template.get(), i, axis_float_value));
         if (j < axis_values.size() - 1) {
           fprintf(stream, ", ");
@@ -717,7 +717,7 @@ nlohmann::json createTimingArcJson(LibArc* lib_arc)
       auto& axis_values = axes[i].get()->get_axis_values();
       nlohmann::json index = nlohmann::json::array();
       for (int j = 0; j < axis_values.size(); ++j) {
-        auto axis_float_value = dynamic_cast<LibFloatValue*>(axis_values[j].get())->getFloatValue();
+        auto axis_float_value = axis_values[j];
         index.push_back(axis_float_value);
       }
       table_data["index_" + std::to_string(i + 1)] = index;
@@ -727,7 +727,7 @@ nlohmann::json createTimingArcJson(LibArc* lib_arc)
     for (size_t i = 0; i < lib_table_values.size(); i += columns) {
       nlohmann::json row = nlohmann::json::array();
       for (size_t j = 0; j < columns && (i + j) < lib_table_values.size(); ++j) {
-        auto lib_table_float_value = dynamic_cast<LibFloatValue*>(lib_table_values[i + j].get())->getFloatValue();
+        auto lib_table_float_value = lib_table_values[i + j];
         row.push_back(lib_table_float_value);
       }
       values_array.push_back(row);

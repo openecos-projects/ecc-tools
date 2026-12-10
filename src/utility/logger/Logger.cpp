@@ -22,6 +22,7 @@ namespace ecc {
 
 void Logger::initInst()
 {
+  const std::lock_guard lock(_instance_mutex);
   if (_log_instance == nullptr) {
     _log_instance = new Logger();
   }
@@ -29,14 +30,16 @@ void Logger::initInst()
 
 Logger& Logger::getInst()
 {
+  const std::lock_guard lock(_instance_mutex);
   if (_log_instance == nullptr) {
-    initInst();
+    _log_instance = new Logger();
   }
   return *_log_instance;
 }
 
 void Logger::destroyInst()
 {
+  const std::lock_guard lock(_instance_mutex);
   if (_log_instance != nullptr) {
     delete _log_instance;
     _log_instance = nullptr;
@@ -46,5 +49,6 @@ void Logger::destroyInst()
 // private
 
 Logger* Logger::_log_instance = nullptr;
+std::mutex Logger::_instance_mutex;
 
 }  // namespace ecc

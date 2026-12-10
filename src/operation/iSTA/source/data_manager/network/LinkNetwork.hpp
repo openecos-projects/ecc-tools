@@ -13,7 +13,10 @@ namespace ista {
 class LinkNetwork
 {
  public:
-  LinkNetwork(Network& network, LibertyLibrary& liberty) : _network(network), _liberty(liberty) {}
+  LinkNetwork(Network& network, LibertyLibrary& liberty, bool copy_timing_tables = true)
+      : _network(network), _liberty(liberty), _copy_timing_tables(copy_timing_tables)
+  {
+  }
   void link();
 
  private:
@@ -30,5 +33,6 @@ class LinkNetwork
   void linkNet(const std::string& net_name, Net& net);
   Network& _network;
   LibertyLibrary& _liberty;
+  bool _copy_timing_tables;
 };
 }  // namespace ista

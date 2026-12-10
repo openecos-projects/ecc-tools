@@ -273,7 +273,7 @@ class GroundPowerTest : public SupplyPowerTest
       for (int edge = 0; edge < 2; ++edge) {
         auto* table = power->get_power_table_model()->getTable(edge);
         for (auto& value : table->get_table_values()) {
-          value = std::make_unique<idb::LibFloatValue>(0.0);
+          value = 0.0;
         }
       }
     }
