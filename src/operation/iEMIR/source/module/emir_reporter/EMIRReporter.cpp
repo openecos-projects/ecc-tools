@@ -17,6 +17,9 @@
 #include "EMIRReporter.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
 
 #include "DataManager.hpp"
 #include "InstancePower.hpp"
@@ -88,6 +91,15 @@ std::string formatPercent(double value)
   }
   return formatCompactFixed(value, 6) + "%";
 }
+
+bool isFullEmirReportsEnabled()
+{
+  const char* value = std::getenv("ECC_EMIR_FULL_REPORTS");
+  return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
+
+constexpr std::size_t kDefaultIrTopNodesPerNet = 1000;
+constexpr std::size_t kDefaultEmTopEdges = 1000;
 
 }  // namespace
 
@@ -169,7 +181,9 @@ void EMIRReporter::buildEMReportFilePath(ERModel& er_model)
 void EMIRReporter::outputIRReport(ERModel& er_model)
 {
   outputIRReportFile(er_model.get_ir_report_file_path());
-  outputIRReportFile(buildDesignReportFilePath(".ir.worst"));
+  if (isFullEmirReportsEnabled()) {
+    outputIRReportFile(buildDesignReportFilePath(".ir.worst"));
+  }
 }
 
 void EMIRReporter::outputIRReportFile(const std::string& report_file_path)
@@ -227,11 +241,26 @@ void EMIRReporter::outputIRReportRows(std::ofstream* ir_report_file)
     }
     return lhs.y < rhs.y;
   });
+  const bool full_reports = isFullEmirReportsEnabled();
+  std::unordered_map<std::string, std::size_t> written_per_net;
+  std::size_t omitted_rows = 0;
   for (IRReportRow& ir_report_row : ir_report_row_list) {
+    if (!full_reports) {
+      std::size_t& net_written = written_per_net[ir_report_row.net_name];
+      if (net_written >= kDefaultIrTopNodesPerNet) {
+        ++omitted_rows;
+        continue;
+      }
+      ++net_written;
+    }
     (*ir_report_file) << std::setw(13) << formatFixed(ir_report_row.voltage, 9) << " " << std::setw(13)
                       << formatFixed(ir_report_row.ideal_voltage, 9) << " " << std::setw(8) << ir_report_row.net_name << " ("
                       << std::setw(10) << formatFixed(ir_report_row.x, 3) << "," << std::setw(10) << formatFixed(ir_report_row.y, 3)
                       << ")  " << ir_report_row.layer_name << "\n";
+  }
+  if (omitted_rows > 0) {
+    (*ir_report_file) << "# Truncated: omitted " << omitted_rows << " lower-severity nodes (top " << kDefaultIrTopNodesPerNet
+                      << " worst nodes per net kept; set ECC_EMIR_FULL_REPORTS=1 for full dump)\n";
   }
 }
 
@@ -346,14 +375,9 @@ void EMIRReporter::outputEMReport(ERModel& er_model)
   const auto started = std::chrono::steady_clock::now();
   const auto rows = buildEMReportRows();
   const auto built = std::chrono::steady_clock::now();
-  // Format each numeric field once, sharing the normal row between both reports.
-  auto* normal = EMIRUTIL.getOutputFileStream(er_model.get_em_report_file_path());
-  auto* design = EMIRUTIL.getOutputFileStream(buildDesignReportFilePath(".em"));
-  outputEMReportHeader(normal, false);
-  outputEMReportHeader(design, false);
-  std::vector<std::string> worst_rows;
-  worst_rows.reserve(rows.size());
-  for (const auto& row : rows) {
+  const bool full_reports = isFullEmirReportsEnabled();
+
+  auto format_normal_row = [](const EMReportRow& row) -> std::string {
     std::string prefix = (row.is_via ? "via " : "") + row.object_name + "  ("
                          + formatFixed(row.first_x, 3) + "," + formatFixed(row.first_y, 3);
     if (!row.is_via) {
@@ -362,20 +386,13 @@ void EMIRReporter::outputEMReport(ERModel& er_model)
     prefix += ")\t" + (row.has_em_limit ? formatPercent(row.em_ratio_percent) : "N/A");
     const auto current = formatScientific(row.current, 6);
     const auto length = formatFixed(row.blech_length, 3);
-    std::string normal_row;
     if (row.is_via) {
-      normal_row = prefix + " " + current + " " + row.net_name + "  " + row.cut_box + " " + row.direction + "  " + length + "\n";
-      worst_rows.push_back(normal_row);
-    } else {
-      const auto dimensions = row.net_name + "  " + formatCompactFixed(row.width, 6) + "  " + length;
-      normal_row = prefix + "\t" + current + "  " + dimensions + "\n";
-      worst_rows.push_back(prefix + "  " + dimensions + "  " + current + "\n");
+      return prefix + " " + current + " " + row.net_name + "  " + row.cut_box + " " + row.direction + "  " + length + "\n";
     }
-    normal->write(normal_row.data(), normal_row.size());
-    design->write(normal_row.data(), normal_row.size());
-  }
-  EMIRUTIL.closeFileStream(normal);
-  EMIRUTIL.closeFileStream(design);
+    const auto dimensions = row.net_name + "  " + formatCompactFixed(row.width, 6) + "  " + length;
+    return prefix + "\t" + current + "  " + dimensions + "\n";
+  };
+
   std::vector<std::size_t> order;
   order.reserve(rows.size());
   for (std::size_t i = 0; i < rows.size(); ++i) order.push_back(i);
@@ -390,13 +407,59 @@ void EMIRReporter::outputEMReport(ERModel& er_model)
     if (lhs_finite && lhs.current != rhs.current) return lhs.current > rhs.current;
     return lhs.order < rhs.order;
   });
-  auto* worst = EMIRUTIL.getOutputFileStream(buildDesignReportFilePath(".em.worst"));
-  outputEMReportHeader(worst, true);
-  for (const auto index : order) {
-    const auto& text = worst_rows[index];
-    worst->write(text.data(), text.size());
+
+  if (!full_reports) {
+    auto* normal = EMIRUTIL.getOutputFileStream(er_model.get_em_report_file_path());
+    outputEMReportHeader(normal, false);
+    const std::size_t emit_count = std::min(order.size(), kDefaultEmTopEdges);
+    for (std::size_t i = 0; i < emit_count; ++i) {
+      const std::string line = format_normal_row(rows[order[i]]);
+      normal->write(line.data(), line.size());
+    }
+    if (order.size() > emit_count) {
+      (*normal) << "# Truncated: omitted " << (order.size() - emit_count) << " lower-severity edges (top " << kDefaultEmTopEdges
+                << " worst edges kept; set ECC_EMIR_FULL_REPORTS=1 for full dump)\n";
+    }
+    EMIRUTIL.closeFileStream(normal);
+  } else {
+    // Full opt-in export: emit complete normal, design, and worst-sorted EM reports.
+    auto* normal = EMIRUTIL.getOutputFileStream(er_model.get_em_report_file_path());
+    auto* design = EMIRUTIL.getOutputFileStream(buildDesignReportFilePath(".em"));
+    outputEMReportHeader(normal, false);
+    outputEMReportHeader(design, false);
+    std::vector<std::string> worst_rows;
+    worst_rows.reserve(rows.size());
+    for (const auto& row : rows) {
+      std::string prefix = (row.is_via ? "via " : "") + row.object_name + "  ("
+                           + formatFixed(row.first_x, 3) + "," + formatFixed(row.first_y, 3);
+      if (!row.is_via) {
+        prefix += " " + formatFixed(row.second_x, 3) + "," + formatFixed(row.second_y, 3);
+      }
+      prefix += ")\t" + (row.has_em_limit ? formatPercent(row.em_ratio_percent) : "N/A");
+      const auto current = formatScientific(row.current, 6);
+      const auto length = formatFixed(row.blech_length, 3);
+      std::string normal_row;
+      if (row.is_via) {
+        normal_row = prefix + " " + current + " " + row.net_name + "  " + row.cut_box + " " + row.direction + "  " + length + "\n";
+        worst_rows.push_back(normal_row);
+      } else {
+        const auto dimensions = row.net_name + "  " + formatCompactFixed(row.width, 6) + "  " + length;
+        normal_row = prefix + "\t" + current + "  " + dimensions + "\n";
+        worst_rows.push_back(prefix + "  " + dimensions + "  " + current + "\n");
+      }
+      normal->write(normal_row.data(), normal_row.size());
+      design->write(normal_row.data(), normal_row.size());
+    }
+    EMIRUTIL.closeFileStream(normal);
+    EMIRUTIL.closeFileStream(design);
+    auto* worst = EMIRUTIL.getOutputFileStream(buildDesignReportFilePath(".em.worst"));
+    outputEMReportHeader(worst, true);
+    for (const auto index : order) {
+      const auto& text = worst_rows[index];
+      worst->write(text.data(), text.size());
+    }
+    EMIRUTIL.closeFileStream(worst);
   }
-  EMIRUTIL.closeFileStream(worst);
   outputEMEvaluation();
   EMIRLOG.info(Loc::current(), "EM report timing: rows=", rows.size(), ", build_seconds=",
       std::chrono::duration<double>(built - started).count(), ", write_and_sort_seconds=",
@@ -484,9 +547,13 @@ void EMIRReporter::outputEMEvaluation()
     return escaped + "\"";
   };
   const std::string directory = EMIRDM.getConfig().er_temp_directory_path;
-  std::ofstream* detail = EMIRUTIL.getOutputFileStream(EMIRUTIL.getString(directory, "em_evaluation.csv"));
-  *detail << "net,edge_id,kind,object,mode,status,result,rule,match,resistance_ohm,voltage_delta_v,signed_current_a,current_a,limit_a,ratio_percent,drawn_width_um,effective_width_um,cut_count\n";
-  *detail << std::setprecision(17);
+  const bool full_reports = isFullEmirReportsEnabled();
+  std::ofstream* detail = nullptr;
+  if (full_reports) {
+    detail = EMIRUTIL.getOutputFileStream(EMIRUTIL.getString(directory, "em_evaluation.csv"));
+    *detail << "net,edge_id,kind,object,mode,status,result,rule,match,resistance_ohm,voltage_delta_v,signed_current_a,current_a,limit_a,ratio_percent,drawn_width_um,effective_width_um,cut_count\n";
+    *detail << std::setprecision(17);
+  }
   std::size_t applicable = 0, evaluated = 0, missing = 0, invalid = 0, excluded = 0, violations = 0;
   for (auto& [net, graph] : EMIRDM.getDatabase().get_power_graph_map()) {
     for (auto& edge : graph.get_edge_list()) {
@@ -498,6 +565,9 @@ void EMIRReporter::outputEMEvaluation()
         if (checked) { ++evaluated; if (edge.get_is_violation()) ++violations; }
         else if (evaluation.status == EMEvalStatus::kNoRule) ++missing;
         else ++invalid;
+      }
+      if (detail == nullptr) {
+        continue;
       }
       const char* result = checked ? (edge.get_is_violation() ? "FAIL" : "PASS")
           : (evaluation.status == EMEvalStatus::kNoRule || evaluation.status == EMEvalStatus::kExcluded
@@ -519,7 +589,9 @@ void EMIRReporter::outputEMEvaluation()
       number(evaluation.effective_width_um); *detail << ',' << edge.get_cut_num() << '\n';
     }
   }
-  EMIRUTIL.closeFileStream(detail);
+  if (detail != nullptr) {
+    EMIRUTIL.closeFileStream(detail);
+  }
   auto* summary = EMIRUTIL.getOutputFileStream(EMIRUTIL.getString(directory, "em_summary.csv"));
   *summary << "applicable,evaluated,no_rule,invalid_input,excluded,violations,coverage_percent,threshold_percent\n"
            << applicable << ',' << evaluated << ',' << missing << ',' << invalid << ',' << excluded << ',' << violations << ',';
@@ -531,6 +603,9 @@ void EMIRReporter::outputEMEvaluation()
 
 void EMIRReporter::outputResNetworkReport()
 {
+  if (!isFullEmirReportsEnabled()) {
+    return;
+  }
   outputResNetworkReportFile(buildDesignReportFilePath(".res_network"));
   outputResNetworkReportFile(EMIRUTIL.getString(EMIRDM.getConfig().er_temp_directory_path, "res_network.rpt"));
 }

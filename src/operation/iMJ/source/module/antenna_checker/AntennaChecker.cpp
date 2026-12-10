@@ -18,6 +18,8 @@
 #include "AntennaChecker.hpp"
 
 #include <cstdio>
+#include <map>
+#include <optional>
 
 #include "ACEdge.hpp"
 #include "ACGraphNode.hpp"
@@ -1980,24 +1982,17 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
   }
 
   if (!ac_model.get_step_json_path().empty()) {
+    constexpr size_t kMaxStepPreviewViolations = 100;
     const std::filesystem::path json_path(ac_model.get_step_json_path());
     if (!json_path.parent_path().empty()) {
       std::filesystem::create_directories(json_path.parent_path());
     }
-    nlohmann::json payload = {{"schema_version", 1},
-                              {"step", "antenna_check"},
-                              {"antenna_check",
-                               {{"violation_count", ac_model.get_violation_num()},
-                                {"signal_net_count", ac_model.get_signal_net_cnt()},
-                                {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
-                                {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
-                                {"components_without_gate", ac_model.get_comps_without_gate().load()},
-                                {"skipped_segments", ac_model.get_skipped_segments().load()},
-                                {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
-                                {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
-                              {"violations", nlohmann::json::array()}};
-    for (const ACViolation& violation : ac_model.get_violation_list()) {
-      nlohmann::json row = {
+    const auto& violations = ac_model.get_violation_list();
+    std::map<std::string, std::map<std::string, int64_t>> distribution_counts;
+    nlohmann::json preview_violations = nlohmann::json::array();
+
+    auto build_violation_row = [](const ACViolation& violation) -> nlohmann::json {
+      return nlohmann::json{
           {"net", violation.net_name},
           {"layer", violation.layer_name},
           {"type", GetACViolationTypeName()(violation.type)},
@@ -2012,7 +2007,114 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
           {"cut_area", violation.cut_area},
           {"location", {{"lx", violation.lx}, {"ly", violation.ly}, {"hx", violation.hx}, {"hy", violation.hy}}},
       };
-      payload["violations"].push_back(std::move(row));
+    };
+
+    std::string detail_artifact;
+    std::ofstream detail_stream;
+    if (!ac_model.get_report_dir().empty()) {
+      const std::filesystem::path detail_path = std::filesystem::path(ac_model.get_report_dir()) / "antenna_violations.json";
+      if (!detail_path.parent_path().empty()) {
+        std::filesystem::create_directories(detail_path.parent_path());
+      }
+      detail_stream.open(detail_path);
+      if (detail_stream.is_open()) {
+        detail_stream << "{\"schema_version\":1,\"violation_count\":" << violations.size() << ",\"violations\":[";
+        std::error_code ec;
+        const auto rel = std::filesystem::relative(detail_path, json_path.parent_path(), ec);
+        detail_artifact = (!ec && !rel.empty()) ? rel.generic_string() : detail_path.filename().string();
+      }
+    }
+
+    std::optional<ecc::geometry::GeometryDisplayWriter> binary;
+    try {
+      auto binary_path = json_path;
+      binary_path.replace_extension(".gdisplay");
+      using Writer = ecc::geometry::GeometryDisplayWriter;
+      binary.emplace(
+          binary_path,
+          nlohmann::json{{"kind", "antenna"},
+                         {"key", "antenna"},
+                         {"label", "Antenna violations"},
+                         {"coordinate_unit", "dbu"},
+                         {"dbu_per_micron", ac_model.get_micron_dbu()}},
+          Writer::Encoding::kRecords);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+    } catch (...) {
+      std::fputs("Warning: Antenna display export failed\n", stderr);
+    }
+
+    for (size_t i = 0; i < violations.size(); ++i) {
+      const auto& violation = violations[i];
+      const std::string type_name = GetACViolationTypeName()(violation.type);
+      ++distribution_counts[type_name][violation.layer_name];
+
+      nlohmann::json row = build_violation_row(violation);
+      if (detail_stream.is_open()) {
+        if (i > 0) {
+          detail_stream << ',';
+        }
+        detail_stream << '\n' << row.dump();
+      }
+      if (i < kMaxStepPreviewViolations) {
+        preview_violations.push_back(row);
+      }
+      if (binary) {
+        try {
+          row["location"] = {{"lx", violation.bbox_lx}, {"ly", violation.bbox_ly}, {"hx", violation.bbox_hx}, {"hy", violation.bbox_hy}};
+          binary->record(row);
+        } catch (const std::exception& e) {
+          binary.reset();
+          std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+        } catch (...) {
+          binary.reset();
+          std::fputs("Warning: Antenna display export failed\n", stderr);
+        }
+      }
+    }
+
+    if (detail_stream.is_open()) {
+      if (!violations.empty()) {
+        detail_stream << '\n';
+      }
+      detail_stream << "]}\n";
+      detail_stream.close();
+    }
+    if (binary) {
+      try {
+        binary->finish();
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+      } catch (...) {
+        std::fputs("Warning: Antenna display export failed\n", stderr);
+      }
+    }
+
+    nlohmann::json distribution = nlohmann::json::object();
+    for (const auto& [type_name, layers] : distribution_counts) {
+      nlohmann::json layer_obj = nlohmann::json::object();
+      for (const auto& [layer_name, count] : layers) {
+        layer_obj[layer_name] = {{"number", count}};
+      }
+      distribution[type_name] = {{"layers", std::move(layer_obj)}};
+    }
+
+    nlohmann::json payload = {{"schema_version", 1},
+                              {"step", "antenna_check"},
+                              {"antenna_check",
+                               {{"violation_count", ac_model.get_violation_num()},
+                                {"signal_net_count", ac_model.get_signal_net_cnt()},
+                                {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
+                                {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
+                                {"components_without_gate", ac_model.get_comps_without_gate().load()},
+                                {"skipped_segments", ac_model.get_skipped_segments().load()},
+                                {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
+                                {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
+                              {"distribution", std::move(distribution)},
+                              {"violations", std::move(preview_violations)},
+                              {"violations_truncated", violations.size() > kMaxStepPreviewViolations}};
+    if (!detail_artifact.empty()) {
+      payload["detail_artifact"] = detail_artifact;
     }
     std::ofstream output(json_path);
     if (!output.is_open()) {
@@ -2024,27 +2126,6 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
     if (!output) {
       MJLOG.warn(Loc::current(), "Failed to finish antenna JSON: ", json_path.string());
       return;
-    }
-    try {
-      auto binary_path = json_path;
-      binary_path.replace_extension(".gdisplay");
-      using Writer = ecc::geometry::GeometryDisplayWriter;
-      Writer binary(
-          binary_path,
-          {{"kind", "antenna"}, {"key", "antenna"}, {"label", "Antenna violations"}, {"coordinate_unit", "dbu"}, {"dbu_per_micron", ac_model.get_micron_dbu()}},
-          Writer::Encoding::kRecords);
-      const auto& violations = ac_model.get_violation_list();
-      for (size_t i = 0; i < violations.size(); ++i) {
-        const auto& violation = violations[i];
-        auto row = payload["violations"][i];
-        row["location"] = {{"lx", violation.bbox_lx}, {"ly", violation.bbox_ly}, {"hx", violation.bbox_hx}, {"hy", violation.bbox_hy}};
-        binary.record(row);
-      }
-      binary.finish();
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
-    } catch (...) {
-      std::fputs("Warning: Antenna display export failed\n", stderr);
     }
   }
 }

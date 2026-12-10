@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -3461,19 +3462,39 @@ void test_geometry_snapshot_writer_writes_manifest_and_core_binary_files()
   assert(grid_manifest.find("type\tindex\tdirection\tstart\tstep\tcount\twidth\tlayers") != std::string::npos);
   assert(grid_manifest.find("track\t0\tx\t100\t200\t4\t2\tM1,M2") != std::string::npos);
 
-  const std::string connectivity_manifest = read_text_file(std::filesystem::path(connectivity_path).replace_extension(".txt"));
+  assert(!std::filesystem::exists(std::filesystem::path(connectivity_path).replace_extension(".txt")));
+  assert(!std::filesystem::exists(std::filesystem::path(nets_path).replace_extension(".txt")));
+  assert(!std::filesystem::exists(std::filesystem::path(buses_path).replace_extension(".txt")));
+  assert(!std::filesystem::exists(std::filesystem::path(groups_path).replace_extension(".txt")));
+
+  const std::filesystem::path output_dir_with_text = output_dir / "with_text";
+  auto text_write_options = write_options;
+  text_write_options.output_dir = output_dir_with_text;
+  setenv("ECC_GEOMETRY_EXPORT_TEXT", "1", 1);
+  const SnapshotWriteResult text_result = writer.write(store, text_write_options);
+  unsetenv("ECC_GEOMETRY_EXPORT_TEXT");
+  assert(text_result.ok);
+  const std::filesystem::path text_manifest_path = output_dir_with_text / "geometry.manifest";
+  const auto text_snapshot_path = [&](const std::string& key) {
+    return output_dir_with_text / manifest_value(text_manifest_path, key);
+  };
+  const std::string connectivity_manifest =
+      read_text_file(std::filesystem::path(text_snapshot_path("connectivity")).replace_extension(".txt"));
   assert(connectivity_manifest.find("net\tkind\tendpoint_type\tinstance\tpin\tmaster") != std::string::npos);
   assert(connectivity_manifest.find("clk\tclock\tinstance\tu0\tA\tINVX1") != std::string::npos);
 
-  const std::string nets_manifest = read_text_file(std::filesystem::path(nets_path).replace_extension(".txt"));
+  const std::string nets_manifest =
+      read_text_file(std::filesystem::path(text_snapshot_path("nets")).replace_extension(".txt"));
   assert(nets_manifest.find("name\tkind") != std::string::npos);
   assert(nets_manifest.find("clk\tclock") != std::string::npos);
 
-  const std::string bus_manifest = read_text_file(std::filesystem::path(buses_path).replace_extension(".txt"));
+  const std::string bus_manifest =
+      read_text_file(std::filesystem::path(text_snapshot_path("buses")).replace_extension(".txt"));
   assert(bus_manifest.find("name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins") != std::string::npos);
   assert(bus_manifest.find("data\tnet\t7\t0\t2\t1\tdata[0],data[1]\tDATA_IN") != std::string::npos);
 
-  const std::string group_manifest = read_text_file(std::filesystem::path(groups_path).replace_extension(".txt"));
+  const std::string group_manifest =
+      read_text_file(std::filesystem::path(text_snapshot_path("groups")).replace_extension(".txt"));
   assert(group_manifest.find("name\tregion\tinstance_count\tinstances") != std::string::npos);
   assert(group_manifest.find("cluster0\tregion0\t2\tu0,u1") != std::string::npos);
 
@@ -3742,9 +3763,18 @@ void test_geometry_snapshot_writer_publishes_hierarchical_drc_in_same_epoch()
       GeometryDrcViolation{Rect32{50, 60, 70, 80}, {}, {}, 0});
 
   GeometrySnapshotWriter writer;
+  unsetenv("ECC_GEOMETRY_EXPORT_TEXT");
+  const SnapshotWriteResult default_write = writer.write(store, options);
+  assert(default_write.ok);
+  const std::filesystem::path manifest = output_dir / "geometry.manifest";
+  const std::string default_drc_path = manifest_value(manifest, "drc");
+  assert(!default_drc_path.empty());
+  assert(std::filesystem::exists(output_dir / default_drc_path));
+  assert(!std::filesystem::exists(std::filesystem::path(output_dir / default_drc_path).replace_extension(".json")));
+
+  setenv("ECC_GEOMETRY_EXPORT_TEXT", "1", 1);
   const SnapshotWriteResult first = writer.write(store, options);
   assert(first.ok);
-  const std::filesystem::path manifest = output_dir / "geometry.manifest";
   const std::string drc_path = manifest_value(manifest, "drc");
   assert(!drc_path.empty());
   const std::filesystem::path first_drc = output_dir / drc_path;
@@ -3766,6 +3796,7 @@ void test_geometry_snapshot_writer_publishes_hierarchical_drc_in_same_epoch()
   SnapshotWriteOptions empty_options{output_dir};
   empty_options.drc.emplace();
   const SnapshotWriteResult third = writer.write(store, empty_options);
+  unsetenv("ECC_GEOMETRY_EXPORT_TEXT");
   assert(third.ok);
   const auto empty_json = nlohmann::json::parse(
       read_text_file(std::filesystem::path(output_dir / manifest_value(manifest, "drc")).replace_extension(".json")));
