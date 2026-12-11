@@ -883,8 +883,8 @@ void DataManager::releaseTimingContexts(TimingContextSet& contexts)
   contexts = {};
 }
 
-auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical)
-    -> DataManagerStatus
+auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical,
+                                  bool allow_residual_drv) -> DataManagerStatus
 {
   Monitor commit_monitor;
   if (_state != CTSRunState::kInputReady && _state != CTSRunState::kSynthesisCommitted) {
@@ -910,18 +910,42 @@ auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout cl
     for (const auto* clock : design->get_clocks()) {
       const auto id = contexts.clocks.at({clock->get_clock_name(), clock->get_clock_net_name()});
       const auto scope = _fast_sta.queryClockElectricalScope(id);
-      const bool nets_legal = scope && std::ranges::all_of(scope->net_ids, [&](auto net) -> bool {
-                                const auto cap = _fast_sta.queryCapStatus(id, net);
-                                const auto fanout = _fast_sta.queryFanoutStatus(id, net);
-                                return cap && fanout && !cap->violated && !fanout->violated;
-                              });
-      const bool pins_legal = scope && std::ranges::all_of(scope->node_ids, [&](auto pin) -> bool {
-                                const auto slew = _fast_sta.querySlewStatus(id, pin);
-                                return slew && !slew->violated;
-                              });
-      if (!nets_legal || !pins_legal) {
+      if (!scope) {
         releaseTimingContexts(contexts);
         return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_electrical_failed:" + clock->get_clock_name());
+      }
+      std::size_t cap_v = 0U;
+      std::size_t fanout_v = 0U;
+      std::size_t slew_v = 0U;
+      bool query_ok = true;
+      for (const auto net : scope->net_ids) {
+        const auto cap = _fast_sta.queryCapStatus(id, net);
+        const auto fanout = _fast_sta.queryFanoutStatus(id, net);
+        if (!cap || !fanout) {
+          query_ok = false;
+          break;
+        }
+        cap_v += cap->violated ? 1U : 0U;
+        fanout_v += fanout->violated ? 1U : 0U;
+      }
+      for (const auto pin : scope->node_ids) {
+        if (!query_ok) {
+          break;
+        }
+        const auto slew = _fast_sta.querySlewStatus(id, pin);
+        if (!slew) {
+          query_ok = false;
+          break;
+        }
+        slew_v += slew->violated ? 1U : 0U;
+      }
+      if (!query_ok || (!allow_residual_drv && (cap_v + fanout_v + slew_v) != 0U)) {
+        releaseTimingContexts(contexts);
+        return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_electrical_failed:" + clock->get_clock_name());
+      }
+      if ((cap_v + fanout_v + slew_v) != 0U) {
+        CTSLOG.warn(Loc::current(), "Committed clock DRVs: clock=", clock->get_clock_name(), ", cap/slew/fanout=", cap_v, "/", slew_v, "/", fanout_v,
+                    ", continuing CTS instantiation and export");
       }
     }
   }

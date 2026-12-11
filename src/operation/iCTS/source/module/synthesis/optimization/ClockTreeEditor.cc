@@ -491,18 +491,19 @@ auto ClockTreeModel::repriceAffectedNets(EditContext& ctx, Trial& trial) -> bool
         }
       }
     }
+    const bool cap_repair = ctx.objective == Objective::kMargin && existed && previous_cap > old.cap_limit_pf;
     if (changed_load && _environment->routing->hasSpatialCoupling()) {
       const bool trunk = node.generated && std::ranges::any_of(node.children, [&](auto child) -> bool { return _nodes[child].generated; });
       node.full_track_trunk_load_pf = trunk ? timing->full_track_load_pf : 0.0;
       node.route_load_reserve_pf = node.generated ? timing->route_load_reserve_pf : 0.0;
-      if (node.full_track_trunk_load_pf > std::max(node.cap_limit_pf, old.full_track_trunk_load_pf) + kElectricalEpsilon) {
+      if (node.full_track_trunk_load_pf > std::max(node.cap_limit_pf, old.full_track_trunk_load_pf) + kElectricalEpsilon
+          && (!cap_repair || next_cap >= previous_cap - kElectricalEpsilon)) {
         if (ctx.sizing_cache != nullptr) {
           ctx.sizing_cache->rejected_trunk = id;
         }
         return false;
       }
     }
-    const bool cap_repair = ctx.objective == Objective::kMargin && existed && previous_cap > old.cap_limit_pf;
     if (next_cap > node.cap_limit_pf && (!cap_repair || next_cap >= previous_cap - kElectricalEpsilon)) {
       return false;
     }

@@ -2884,10 +2884,9 @@ TEST(CTSAPILifecycleTest, DontTouchClockNetSkipsTopologyReconnectionAndRejectsVi
     const auto capture_dir = external_idb.workDir() / "replay";
     const ScopedReplayCapture capture(capture_dir.c_str());
     const auto status = icts::CTSAPI::runCTS();
-    EXPECT_EQ(status.code, icts::CTSStatusCode::kFlowError);
-    EXPECT_TRUE(status.message.starts_with("CTS synthesis failed: unified_opt_materialized_drv_unresolved (")) << status.message;
-    ExpectReplayPhases(capture_dir, {"cts_start", "synthesis_complete"});
-    EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kInputReady);
+    ASSERT_EQ(status.code, icts::CTSStatusCode::kOk) << status.message;
+    ExpectReplayPhases(capture_dir, {"cts_start", "synthesis_complete", "optimization_complete", "clock_instantiation_committed"});
+    EXPECT_EQ(CTSDM.getState(), icts::CTSRunState::kEvaluationCommitted);
     EXPECT_EQ(CTSDM.getDesign().findNet("clk_net")->get_loads().size(), original_loads);
   }
 

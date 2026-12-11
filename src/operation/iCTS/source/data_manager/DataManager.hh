@@ -124,8 +124,8 @@ class DataManager final
   auto buildClockProposalBatch(const Design& design, const ClockLayout& clock_layout, std::optional<FastStaContextId> prepared_context = std::nullopt,
                                bool require_power = false) -> FastStaClockProposalBatch;
 
-  auto commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical = false)
-      -> DataManagerStatus;
+  auto commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical = false,
+                       bool allow_residual_drv = false) -> DataManagerStatus;
   auto commitInstantiation(const InstantiationSummary& summary) -> DataManagerStatus;
   auto commitEvaluation(EvaluationState state) -> DataManagerStatus;
 

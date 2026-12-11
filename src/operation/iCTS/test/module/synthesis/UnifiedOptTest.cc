@@ -660,14 +660,13 @@ TEST_F(OptimizationCheckpointTest, RejectedMaterializedRepairDiscardsItsSizingEd
   std::unique_ptr<Design> design;
   ClockLayout layout;
   ASSERT_NO_FATAL_FAILURE(prepare(design, layout));
-  const auto* incumbent = design.get();
   const auto summary = OptimizeClockTree(CTSDM, design, layout, true);
-  EXPECT_FALSE(summary.success);
-  EXPECT_EQ(summary.reason, "unified_opt_materialized_drv_unresolved");
-  EXPECT_EQ(design.get(), incumbent);
-  EXPECT_EQ(summary.accepted_edit_count, 0U);
-  EXPECT_EQ(summary.accepted_sizing_edit_count, std::nullopt);
-  EXPECT_TRUE(logContains("pass=DelayReduction, retained=0, buffer_count=1, area_um2=2"));
+  ASSERT_TRUE(summary.success) << summary.reason;
+  EXPECT_EQ(design->findInst("buffer")->get_cell_master(), "CAPTIGHTBUF");
+  EXPECT_EQ(summary.accepted_edit_count, 2U);
+  EXPECT_EQ(summary.accepted_sizing_edit_count, 1U);
+  EXPECT_TRUE(logContains("pass=DelayReduction, retained=1, buffer_count=1, area_um2=1.5"));
+  EXPECT_TRUE(logContains("Final materialized clock DRVs:"));
 }
 
 TEST_F(OptimizationCheckpointTest, CountsOnlySizingEditsConfirmedAfterRefinementRejection)

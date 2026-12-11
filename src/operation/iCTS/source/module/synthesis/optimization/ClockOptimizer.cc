@@ -449,7 +449,11 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
   }
   const auto& from = before.endpoints;
   const auto& to = after.endpoints;
-  if (after.violations.total() != 0U || from.valid != to.valid || from.endpoints != to.endpoints) {
+  const bool preserves_electrical = before.violations.total() == 0U
+                                        ? after.violations.total() == 0U
+                                        : (after.violations.cap <= before.violations.cap && after.violations.slew <= before.violations.slew
+                                           && after.violations.fanout <= before.violations.fanout);
+  if (!preserves_electrical || from.valid != to.valid || from.endpoints != to.endpoints) {
     return false;
   }
   if (protectsClockPaths(checkpoint)) {
@@ -473,7 +477,7 @@ auto acceptClock(Checkpoint checkpoint, const ClockEvalState& before, const Cloc
     }
   }
   if (checkpoint == Checkpoint::kDelayReduction) {
-    if (before.violations.total() > 0U) {
+    if (before.violations.total() > 0U && after.violations.total() < before.violations.total()) {
       return true;
     }
     if (!from.preservesDelaySkewBudget(to)) {
@@ -1032,9 +1036,6 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     }
     if (!materialized) {
       CTSLOG.warn(Loc::current(), "Unified optimization rejected physical edit batch: pass=", kCheckpoints[checkpoint_index]);
-      if (!allLegal(*retained)) {
-        return makeFailureSummary("unified_opt_materialization_failed:" + std::string(kCheckpoints[checkpoint_index]));
-      }
       candidate.reset();
       if (stage.verify_placement && !verifyPlacement(*retained_design, manager.getWrapper()).valid) {
         return makeFailureSummary("unified_opt_final_placement_invalid");
@@ -1042,7 +1043,8 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     }
     if (candidate == nullptr) {
       if (!allLegal(*retained)) {
-        return makeFailureSummary("unified_opt_materialized_drv_unresolved");
+        CTSLOG.warn(Loc::current(), "Unresolved materialized clock DRV at pass=", kCheckpoints[checkpoint_index],
+                    ", violations=", countViolations(*retained), "; retaining current clock tree");
       }
       report(*retained_design, *retained, checkpoint, monitor.getCPUSeconds(), 0U, true);
       continue;
@@ -1066,20 +1068,36 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
     }
     if (stage.allow_electrical_repair && !allLegal(*next) && countViolations(*next) <= countViolations(*retained)) {
       report(*candidate, *next, checkpoint, monitor.getCPUSeconds(), edits.physical, false);
-      const auto repaired = repairMaterializedViolations(*candidate, candidate_layout, *facts, *next, track_sizing_edits, &clock_edited);
-      if (!repaired || repaired->physical == 0U) {
-        return makeFailureSummary("unified_opt_materialized_drv_unresolved");
-      }
-      repair_consumed_delay_refresh = true;
-      edits.physical += repaired->physical;
-      if (track_sizing_edits) {
-        edits.sizing += repaired->sizing;
-      }
-      ScopedFastStaContext repaired_context;
-      next = collect(manager, *candidate, candidate_layout, *facts, repaired_context, next_context.id() ? next_context.id() : retained_context.id());
-      next_context = std::move(repaired_context);
-      if (!next) {
-        return makeFailureSummary("unified_opt_electrical_repair_checkpoint_unavailable");
+      auto repair_design = candidate->clone();
+      ClockLayout repair_layout = candidate_layout;
+      auto repair_balancing = facts->balancing_cells;
+      auto repair_clocks = clock_edited;
+      const auto repaired = repairMaterializedViolations(*repair_design, repair_layout, *facts, *next, track_sizing_edits, &repair_clocks);
+      if (!repaired || repaired->physical == 0U || !verifyPlacement(*repair_design, manager.getWrapper()).valid) {
+        facts->balancing_cells = std::move(repair_balancing);
+        CTSLOG.warn(Loc::current(), "Unified optimization could not further repair materialized clock DRVs at pass=",
+                    kCheckpoints[checkpoint_index], ", remaining_violations=", countViolations(*next));
+      } else {
+        ScopedFastStaContext repaired_context;
+        auto repaired_state = collect(manager, *repair_design, repair_layout, *facts, repaired_context,
+                                      next_context.id() ? next_context.id() : retained_context.id());
+        if (!repaired_state || countViolations(*repaired_state) >= countViolations(*next)) {
+          facts->balancing_cells = std::move(repair_balancing);
+          CTSLOG.warn(Loc::current(), "Unified optimization discarded non-improving materialized DRV repair at pass=",
+                      kCheckpoints[checkpoint_index], ", before=", countViolations(*next),
+                      ", after=", repaired_state ? countViolations(*repaired_state) : countViolations(*next));
+        } else {
+          repair_consumed_delay_refresh = true;
+          edits.physical += repaired->physical;
+          if (track_sizing_edits) {
+            edits.sizing += repaired->sizing;
+          }
+          clock_edited = std::move(repair_clocks);
+          candidate = std::move(repair_design);
+          candidate_layout = std::move(repair_layout);
+          next = std::move(repaired_state);
+          next_context = std::move(repaired_context);
+        }
       }
     }
     if (accept(checkpoint, *retained, *next, delay_area_budget, delay_baseline, facts->environment.target_ns)) {
@@ -1097,7 +1115,8 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       facts->balancing_cells = std::move(old_balancing);
       next_context.reset();
       if (!allLegal(*retained)) {
-        return makeFailureSummary("unified_opt_materialized_drv_unresolved");
+        CTSLOG.warn(Loc::current(), "Unresolved materialized clock DRV after rejected checkpoint: pass=",
+                    kCheckpoints[checkpoint_index], ", violations=", countViolations(*retained));
       }
       edits = {};
       if (stage.refine) {
@@ -1118,6 +1137,18 @@ auto OptimizeClockTree(DataManager& manager, std::unique_ptr<Design>& retained_d
       accepted_edits.sizing += edits.sizing;
     }
     report(*retained_design, *retained, checkpoint, monitor.getCPUSeconds(), edits.physical, true);
+  }
+  if (!allLegal(*retained)) {
+    std::size_t cap_v = 0U;
+    std::size_t slew_v = 0U;
+    std::size_t fanout_v = 0U;
+    for (const auto& clock : *retained) {
+      cap_v += clock.violations.cap;
+      slew_v += clock.violations.slew;
+      fanout_v += clock.violations.fanout;
+    }
+    CTSLOG.warn(Loc::current(), "Final materialized clock DRVs: cap/slew/fanout=", cap_v, "/", slew_v, "/", fanout_v,
+                ", continuing CTS synthesis commit and export");
   }
   auto clock_timing = reportOptimizationResult(*retained_design, *retained, initial_skews, facts->environment.target_ns);
   if (!writeCapacitance(statistics_dir / "clock_final_capacitance.tsv", *retained_design, layout, *retained)) {

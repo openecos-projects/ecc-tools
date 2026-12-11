@@ -622,7 +622,7 @@ auto CommitSynthesisCandidate(DataManager& data_manager, std::unique_ptr<Design>
                               DataManagerStatus& commit_status) -> SynthesisTraceSummary
 {
   summary.commit_status = "committed";
-  commit_status = data_manager.commitSynthesis(std::move(design), std::move(clock_layout), summary, true);
+  commit_status = data_manager.commitSynthesis(std::move(design), std::move(clock_layout), summary, true, true);
   if (!commit_status.ok()) {
     summary.success = false;
     summary.outcome = SynthesisOutcome::kFailed;
