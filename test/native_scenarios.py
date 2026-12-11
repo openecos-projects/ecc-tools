@@ -1056,7 +1056,12 @@ def _sta_options(manifest: dict[str, Any], options: dict[str, Any]) -> dict[str,
 
 
 def _run_rcx(manifest: dict[str, Any]) -> str:
-    _require(ecc_py.init_rcx(manifest["config"]["rcx_ecc"]), "init_rcx")
+    from runpy import run_path
+
+    fixture_path = Path(__file__).resolve().parents[1] / "src/operation/iRCX/test/native_fixture.py"
+    fixture = run_path(str(fixture_path))
+    config = fixture["prepare_rcx_config"](manifest)
+    _require(ecc_py.init_rcx(str(config)), "init_rcx")
     try:
         _require(ecc_py.run_rcx(), "run_rcx")
     finally:
@@ -1067,6 +1072,8 @@ def _run_rcx(manifest: dict[str, Any]) -> str:
     typical = [path for path in spefs if "TYPICAL" in path.name]
     selected = typical[0] if typical else spefs[0]
     _require_file(selected)
+    if manifest["name"] == "rcx":
+        fixture["check_nonzero_parasitics"](selected)
     return str(selected)
 
 

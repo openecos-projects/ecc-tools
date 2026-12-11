@@ -11,511 +11,24 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <cmath>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <functional>
-#include <iostream>
-#include <limits>
-#include <stdexcept>
+#include "support/ResistanceFixture.hpp"
 
-#include "RCXInterface.hpp"
-#include "ResExtractor.hpp"
-#include "Utility.hpp"
-#include "VarProcessor.hpp"
-#include "idm.h"
-
-namespace {
-
-using namespace ircx;
-
-void expectNear(double actual, double expected)
-{
-  if (!std::isfinite(actual) || std::abs(actual - expected) > 1e-10 * std::max(1.0, std::abs(expected))) {
-    throw std::runtime_error("expected " + std::to_string(expected) + ", got " + std::to_string(actual));
-  }
-}
-
-class ResistanceFixture
-{
- public:
-  ResistanceFixture()
-  {
-    auto pattern = (std::filesystem::temp_directory_path() / "ircx-resistance-XXXXXX").string();
-    if (mkdtemp(pattern.data()) == nullptr) {
-      throw std::runtime_error("cannot create resistance test directory");
-    }
-    _directory = pattern;
-    Logger::initInst();
-    Utility::initInst();
-    DataManager::initInst();
-    VarProcessor::initInst();
-    ResExtractor::initInst();
-    // DataManager::input imports a real design before loading its ITF corners.
-    dmInst->set_idb_lef_service(&_lef_service);
-    dmInst->set_idb_def_service(&_def_service);
-    auto* design = _def_service.get_design();
-    design->get_units()->set_microns_dbu(1000);
-    design->get_net_list()->add_net("n0");
-    design->get_net_list()->add_net("n1");
-  }
-
-  ~ResistanceFixture()
-  {
-    ResExtractor::destroyInst();
-    VarProcessor::destroyInst();
-    DataManager::destroyInst();
-    RCXInterface::destroyInst();
-    Utility::destroyInst();
-    Logger::destroyInst();
-    dmInst->set_idb_def_service(nullptr);
-    dmInst->set_idb_lef_service(nullptr);
-    std::error_code error;
-    std::filesystem::remove_all(_directory, error);
-  }
-
-  void loadProcess(const std::string& body, double scale = 1.0, double temperature = 25.0)
-  {
-    loadInput("GLOBAL_TEMPERATURE = 25\nHALF_NODE_SCALE_FACTOR = " + std::to_string(scale) + "\n" + body,
-              "process.itf", true, temperature);
-  }
-
-  void loadInput(const std::string& text, const std::string& filename = "process.data", bool legacy = false, double temperature = 25.0)
-  {
-    write(filename, text);
-    loadConfiguration(std::string(R"([{"name":"TEST",")") + (legacy ? "itf_file" : "process_file") + "\":\"" + filename
-                      + R"(","captab_file":"zero.captab","temperature":[)" + std::to_string(temperature) + "]}]");
-    if (RCXDM.getDatabase().get_corner_data_list().size() != 1) {
-      throw std::runtime_error("process was not loaded");
-    }
-  }
-
-  void writeProcess(const std::string& name, const std::string& text) { write(name, text); }
-  void addRoutingLayer(const std::string& name)
-  {
-    auto* layers = _lef_service.get_layout()->get_layers();
-    layers->add_routing_layer(layers->set_layer(name, "ROUTING"));
-  }
-
-  void loadConfiguration(const std::string& corners)
-  {
-    write("mapping.map", mapping_text);
-    write("zero.captab", "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n-1 .2 0 0 0\n.2 -1 0 0 0\n.2 .2 0 0 0\n");
-    write("rcx.json", R"({"thread_num":2,"mapping_file":"mapping.map","output":"output","corners":)" + corners + "}");
-    std::map<std::string, std::any> config{{"-config", (_directory / "rcx.json").string()}};
-    RCXDM.input(config);
-    auto& layers = RCXDM.getDatabase().get_layer_table();
-    layers.register_design_layer(0, "M1");
-    layers.register_design_layer(1, "V1");
-  }
-
-  void addGeometry(bool is_via = false, int32_t cut_x = 100, int32_t cut_y = 200, bool vertical = false, bool reversed = false,
-                   bool adjacent = false)
-  {
-    auto& database = RCXDM.getDatabase();
-    database.get_net_env_list().resize(2);
-    for (int32_t net_idx = 0; net_idx < 2; ++net_idx) {
-      std::vector<TopoNode> nodes{TopoNode(net_idx), TopoNode(net_idx)};
-      nodes[0].set_point(GTLPointInt(0, 0));
-      nodes[1].set_point(is_via ? GTLPointInt(0, 0) : vertical ? GTLPointInt(0, 1000) : GTLPointInt(1000, 0));
-      TopoEdge edge(net_idx);
-      edge.set_start_node_idx(reversed ? 1 : 0);
-      edge.set_end_node_idx(reversed ? 0 : 1);
-      edge.set_layer_idx(is_via ? 1 : 0);
-      if (is_via) {
-        edge.set_via_name("cut");
-        edge.set_shape(GTLRectInt(0, 0, cut_x, cut_y));
-      } else {
-        const int32_t center = adjacent ? 300 * net_idx : 0;
-        edge.set_shape(vertical ? GTLRectInt(-100, 0, 100, 1000) : GTLRectInt(0, center - 100, 1000, center + 100));
-      }
-      database.get_topo_pool().add_net(std::move(nodes), {edge});
-      EdgeEnvInterval interval;
-      interval.set_start_coord(0);
-      interval.set_end_coord(1000);
-      database.get_net_env_list()[net_idx].append_edge_interval_list({interval});
-    }
-    if (adjacent) {
-      auto& lower = database.get_net_env_list()[0].get_edge_interval_list(0)[0];
-      auto& upper = database.get_net_env_list()[1].get_edge_interval_list(0)[0];
-      lower.set_upper_adjacent_edge(&database.get_topo_pool().get_net_edge_list(1)[0]);
-      lower.set_upper_spacing(300);
-      upper.set_lower_adjacent_edge(&database.get_topo_pool().get_net_edge_list(0)[0]);
-      upper.set_lower_spacing(300);
-    }
-    if (!defer_geometry) RCXVP.process();
-  }
-
-  void extractAndExpect(double expected)
-  {
-    auto& database = RCXDM.getDatabase();
-    auto before = database.get_corner_net_etch_profile_pool();
-    RCXRE.extract();
-    for (int32_t net_idx = 0; net_idx < 2; ++net_idx) {
-      const CornerNetIdx index(0, net_idx);
-      expectNear(database.get_rc_data().get_corner_net_resistance_list(index).at(0), expected);
-      const auto old_intervals = before.get_item(index).get_edge_interval_list(0);
-      const auto new_intervals = database.get_corner_net_etch_profile_pool().get_item(index).get_edge_interval_list(0);
-      if (old_intervals.size() != new_intervals.size()) {
-        throw std::runtime_error("shared geometry interval count changed");
-      }
-      for (size_t i = 0; i < old_intervals.size(); ++i) {
-        expectNear(new_intervals[i].get_width(), old_intervals[i].get_width());
-        expectNear(new_intervals[i].get_center(), old_intervals[i].get_center());
-        expectNear(new_intervals[i].get_thickness(), old_intervals[i].get_thickness());
-        expectNear(new_intervals[i].get_start_coord(), old_intervals[i].get_start_coord());
-        expectNear(new_intervals[i].get_end_coord(), old_intervals[i].get_end_coord());
-        expectNear(new_intervals[i].get_lower_spacing(), old_intervals[i].get_lower_spacing());
-        expectNear(new_intervals[i].get_upper_spacing(), old_intervals[i].get_upper_spacing());
-      }
-    }
-  }
-
-  void expectInvalidGeometry()
-  {
-    try {
-      if (defer_geometry) RCXVP.process();
-      RCXRE.extract();
-    } catch (const std::runtime_error&) {
-      return;
-    }
-    throw std::runtime_error("invalid resistance geometry was accepted");
-  }
-
-  std::string mapping_text = "M1 metal1\nM2 metal2\nV1 via1\n";
-  bool defer_geometry = false;
-
- private:
-  void write(const std::string& name, const std::string& content)
-  {
-    std::ofstream file(_directory / name);
-    file.exceptions(std::ios::badbit | std::ios::failbit);
-    file << content;
-  }
-
-  std::filesystem::path _directory;
-  idb::IdbLefService _lef_service;
-  idb::IdbDefService _def_service{_lef_service.get_layout()};
-};
-
-void checkWire(const std::string& properties, double expected, double scale = 1.0, double temperature = 25.0,
-               bool vertical = false, bool reversed = false)
-{
-  ResistanceFixture fixture;
-  fixture.loadProcess("CONDUCTOR metal1 { THICKNESS=0.1 " + properties + " }", scale, temperature);
-  fixture.addGeometry(false, 100, 200, vertical, reversed);
-  fixture.extractAndExpect(expected);
-}
-
-void checkVia(const std::string& properties, double expected, int32_t cut_x = 100, int32_t cut_y = 200,
-              double scale = 1.0, double temperature = 25.0)
-{
-  ResistanceFixture fixture;
-  fixture.loadProcess("CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 } CONDUCTOR metal2 { THICKNESS=.1 RPSQ=.12 } "
-                      "VIA via1 { FROM=metal1 TO=metal2 " + properties + " }", scale, temperature);
-  fixture.addGeometry(true, cut_x, cut_y);
-  fixture.extractAndExpect(expected);
-}
-
-using Test = std::pair<std::string, std::function<void()>>;
-
-std::vector<Test> intervalProcessTests()
-{
-  return {
-      {"etch tables retain the original neighbor spacing", [] {
-         ResistanceFixture fixture;
-         fixture.loadProcess(R"(CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12
-           ETCH_VS_WIDTH_AND_SPACING {WIDTHS {.2} VALUES {.01}}
-           ETCH_VS_WIDTH_AND_SPACING {SPACINGS {.1 .12} VALUES {0 .01}}})");
-         fixture.addGeometry(false, 100, 200, false, false, true);
-         fixture.extractAndExpect(.6666666666666667);
-       }},
-      {"missing neighbors use the lower spacing endpoint", [] {
-         checkWire(R"(RPSQ=.12 ETCH_VS_WIDTH_AND_SPACING {SPACINGS {.1 .3} VALUES {.01 .03}})",
-                   .6666666666666667);
-       }},
-      {"parsed density and sidewall models leave nominal extraction thickness", [] {
-         ResistanceFixture fixture;
-         fixture.loadProcess(R"(USE_SI_DENSITY=YES CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12 SIDE_TANGENT=.2
-           POLYNOMIAL_BASED_THICKNESS_VARIATION {
-             DENSITY_POLYNOMIAL_ORDERS {1} WIDTH_POLYNOMIAL_ORDERS {0}
-             POLYNOMIAL_COEFFICIENTS {1} DENSITY_BOUNDS_VS_WIDTH {(.2,0,1)}}})");
-         fixture.addGeometry();
-         fixture.extractAndExpect(.6);
-       }},
-      {"shared table geometry does not apply scalar etch", [] {
-         ResistanceFixture fixture;
-         fixture.loadProcess(R"(CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12 ETCH=.005 RESISTIVE_ONLY_ETCH=.005
-           ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY {WIDTHS {.2} VALUES {.01}}
-           ETCH_VS_WIDTH_AND_SPACING CAPACITIVE_ONLY {WIDTHS {.2} VALUES {.02}}})");
-         fixture.addGeometry();
-         const auto& interval = RCXDM.getDatabase().get_corner_net_etch_profile_pool().get_item({0,0}).get_edge_interval_list(0)[0];
-         expectNear(interval.get_width(), .14);
-         expectNear(interval.get_thickness(), .1);
-         fixture.extractAndExpect(.75);
-       }},
-      {"scalar sheet resistance remains the interval fallback", [] {
-         ResistanceFixture fixture;
-         fixture.loadInput(R"(metal metal1 {Thickness .1 Resistance 99
-           RPSQ_VS_WIDTH_AND_SPACING {WIDTHS {.1 .3} VALUES {{.08} {.16}}}})");
-         fixture.addGeometry();
-         fixture.extractAndExpect(495);
-       }},
-      {"native via scalar resistance scales with cut area", [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("via via1 {Area .01 Resistance 4}");
-         fixture.addGeometry(true, 100, 200);
-         fixture.extractAndExpect(2);
-       }},
-  };
-}
-
-std::vector<Test> processInputTests()
-{
-  return {
-      {"sectioned maps retain conducting pairs and ignore nonconductive sections",
-       [] {
-         ResistanceFixture fixture;
-         fixture.mapping_text = "conducting_layers\nM1 metal1 # routing\nM2 metal2\nvia_layers\nV1 via1\n"
-                                "marker_layers\nMARK ignored\nremove_layers\nPO\nCT\n";
-         fixture.loadProcess("CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }");
-         fixture.addGeometry();
-         fixture.extractAndExpect(.6);
-         const auto& mapping = RCXDM.getDatabase().get_layer_table().get_design_name_to_process_name_map();
-         if (mapping.size() != 3 || mapping.contains("MARK"))
-           throw std::runtime_error("nonconductive mapping was imported");
-       }},
-      {"cache distinguishes files and accepts the obsolete extension spelling",
-       [] {
-         ResistanceFixture fixture;
-         fixture.writeProcess("a", "metal metal1 {Thickness .1 Resistance .12}");
-         fixture.writeProcess("b", "metal metal1 {Thickness .1 Resistance .24}");
-         fixture.loadConfiguration(R"([{"name":"A","process_file":"a","captab_file":"zero.captab"},
-           {"name":"B","process_file":"b","captab_file":"zero.captab"},
-           {"name":"C","process_file":"a","captab_file":"zero.captab","process_options":{"extensions":["dielectric_surface_fields"]}}])");
-         const auto& corners = RCXDM.getDatabase().get_corner_data_list();
-         if (corners[0].get_process_technology() == corners[1].get_process_technology()
-             || corners[0].get_process_technology() != corners[2].get_process_technology())
-           throw std::runtime_error("cache ignored source/options");
-         expectNear(corners[1].get_process_conductor_list()[0].get_sheet_resistance(), .24);
-       }},
-      {"equivalent aliases and extensionless paths work, missing inputs fail",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}", "process");
-         fixture.loadConfiguration(R"([{"name":"A","process_file":"process","itf_file":"./process","captab_file":"zero.captab"}])");
-         for (const auto& corner : {R"([{"name":"A","captab_file":"zero.captab"}])",
-                                   R"([{"name":"A","process_file":"missing","captab_file":"zero.captab"}])"}) {
-           bool failed = false;
-           try {
-             fixture.loadConfiguration(corner);
-           } catch (const std::exception&) {
-             failed = true;
-           }
-           if (!failed)
-             throw std::runtime_error("missing source accepted");
-         }
-       }},
-      {"used layers without a matching model cannot produce zero resistance",
-       [] {
-         for (bool via : {false, true}) {
-           ResistanceFixture fixture;
-           fixture.loadInput("metal unused {Thickness .1 Resistance .12}");
-           fixture.addGeometry(via);
-           fixture.expectInvalidGeometry();
-         }
-       }},
-      {"via connections are checked at design binding",
-       [] {
-         for (const auto& upper : {"missing", "metal1"}) {
-           ResistanceFixture fixture;
-           bool failed = false;
-           try {
-             fixture.loadInput(std::string("metal metal1 {Thickness .1 Resistance .12} via via1 {Area .01 Resistance 4 LOWERLAYER metal1 UPPERLAYER ") + upper
-                               + "}");
-           } catch (const std::exception&) {
-             failed = true;
-           }
-           if (!failed)
-             throw std::runtime_error("invalid via connection accepted");
-         }
-       }},
-      {"unmapped contact definitions do not prevent routing layer extraction",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput(
-             "CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12} "
-             "CONDUCTOR diffusion {LAYER_TYPE=DIFFUSION THICKNESS=.1 RPSQ=10} "
-             "VIA contact {FROM=SUBSTRATE TO=diffusion RPV=.000001}");
-         const auto& process = RCXDM.getDatabase().get_corner_data_list()[0];
-         if (process.get_process_via_list().size() != 1)
-           throw std::runtime_error("unmapped contact definition was discarded");
-         fixture.addGeometry();
-         fixture.extractAndExpect(.6);
-       }},
-      {"via connections may name process conductors",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12} metal metal2 {Thickness .1 Resistance .12} "
-                           "via via1 {Area .01 Resistance 4 LOWERLAYER metal1 UPPERLAYER metal2}");
-         fixture.addGeometry(true, 100, 100);
-         fixture.extractAndExpect(4);
-       }},
-      {"via references can resolve through mapped LEF routing layers",
-       [] {
-         ResistanceFixture fixture;
-         fixture.addRoutingLayer("M1");
-         fixture.addRoutingLayer("M2");
-         fixture.loadInput("via via1 {Area .01 Resistance 4 LOWERLAYER metal1 UPPERLAYER metal2}");
-         fixture.addGeometry(true, 100, 100);
-         fixture.extractAndExpect(4);
-       }},
-      {"multiple temperatures share immutable technology",
-       [] {
-         ResistanceFixture fixture;
-         fixture.writeProcess("process.data", "metal metal1 {Thickness .1 Resistance .12}");
-         fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":[25,125]},
-                                       {"name":"B","process_file":"process.data","captab_file":"zero.captab"}])");
-         const auto& corners = RCXDM.getDatabase().get_corner_data_list();
-         if (corners.size() != 3 || corners[0].get_process_technology() != corners[1].get_process_technology()
-             || corners[0].get_process_technology() != corners[2].get_process_technology())
-           throw std::runtime_error("source not shared");
-         expectNear(corners[1].get_tmpr(), 125);
-       }},
-      {"failed load preserves state and corrected input retries",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}");
-         const auto original = RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology();
-         const auto original_layers = RCXDM.getDatabase().get_layer_table().get_design_idx_to_name_map();
-         bool failed = false;
-         try {
-           fixture.loadInput("metal metal1 {Thickness .1 Resistance broken}");
-         } catch (const std::exception&) {
-           failed = true;
-         }
-         if (!failed || RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology() != original
-             || RCXDM.getDatabase().get_layer_table().get_design_idx_to_name_map() != original_layers)
-           throw std::runtime_error("failed load changed published state");
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .24}");
-         expectNear(RCXDM.getDatabase().get_corner_data_list()[0].get_process_conductor_list()[0].get_sheet_resistance(), .24);
-         if (RCXDM.getDatabase().get_layout_data().get_regular_net_num() != 2)
-           throw std::runtime_error("retry duplicated design data");
-       }},
-      {"malformed configuration uses the common logger and preserves state",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}");
-         const auto model = RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology();
-         for (const auto& corners :
-              {std::string("["), std::string("null"), std::string("[7]"),
-               std::string(R"([{"name":7,"process_file":"process.data","captab_file":"zero.captab"}])"),
-               std::string(R"([{"name":"A","process_file":7,"captab_file":"zero.captab"}])"),
-               std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","temperature":["hot"]}])"),
-               std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab","process_options":{"extensions":[7]}}])")}) {
-           bool logged_error = false;
-           try {
-             fixture.loadConfiguration(corners);
-           } catch (const std::runtime_error& error) {
-             logged_error = std::string(error.what()).size() > 0;
-           }
-           if (!logged_error)
-             throw std::runtime_error("configuration failure bypassed common logger");
-           if (RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology() != model)
-             throw std::runtime_error("failed configuration replaced previous model");
-         }
-       }},
-      {"process options and temperature require documented containers",
-       [] {
-         ResistanceFixture fixture;
-         fixture.writeProcess("process.data", "metal metal1 {Thickness .1 Resistance .12}");
-         for (const auto& tail : {R"("temperature":25)", R"("process_options":{"extensions":"dielectric_surface_fields"})"}) {
-           bool failed = false;
-           try {
-             fixture.loadConfiguration(std::string(R"([{"name":"A","process_file":"process.data","captab_file":"zero.captab",)") + tail + "}]");
-           } catch (const std::runtime_error&) {
-             failed = true;
-           }
-           if (!failed)
-             throw std::runtime_error("invalid configuration container accepted");
-         }
-       }},
-      {"conflicting input aliases fail without replacing model",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 {Thickness .1 Resistance .12}");
-         const auto original = RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology();
-         bool failed = false;
-         try {
-           fixture.loadConfiguration(R"([{"name":"A","process_file":"process.data","itf_file":"other.data","captab_file":"zero.captab"}])");
-         } catch (const std::exception&) {
-           failed = true;
-         }
-         if (!failed || RCXDM.getDatabase().get_corner_data_list()[0].get_process_technology() != original)
-           throw std::runtime_error("conflicting aliases accepted");
-       }},
-
-      {"ITF through neutral path",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("CONDUCTOR metal1 { THICKNESS=0.1 RPSQ=0.12 RESISTIVE_ONLY_ETCH=0.02 }");
-         fixture.addGeometry();
-         fixture.extractAndExpect(0.75);
-       }},
-      {"Tech content with ITF extension",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("# CONDUCTOR and = in this comment are not syntax\nmetal metal1 { Thickness .1 Resistance .12 }", "wrong.itf");
-         fixture.addGeometry();
-         fixture.extractAndExpect(0.6);
-       }},
-      {"Tech through legacy path alias",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("metal metal1 { Thickness .1 Resistance .12 Tnom 25 Coeff_RT1 .003 }", "process", true, 125);
-         fixture.addGeometry();
-         fixture.extractAndExpect(0.78);
-       }},
-      {"Tech single-axis resistance etch",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput(R"(metal metal1 { Thickness .1 Resistance .12
-           ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY { WIDTHS {.2} VALUES {{.02}} } })");
-         fixture.addGeometry();
-         fixture.extractAndExpect(0.75);
-       }},
-      {"Tech resistance scalar fallback retained",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput(R"(metal metal1 { Thickness .1 Resistance 99
-           RPSQ_VS_WIDTH_AND_SPACING { WIDTHS {.1 .3} VALUES {{.08} {.16}} } })");
-         fixture.addGeometry();
-         fixture.extractAndExpect(495);
-       }},
-      {"Tech reference cut",
-       [] {
-         ResistanceFixture fixture;
-         fixture.loadInput("via via1 { Area .01 Resistance 4 }");
-         fixture.addGeometry(true, 100, 100);
-         fixture.extractAndExpect(4.0);
-       }},
-  };
-}
+namespace ircx::test {
 
 std::vector<Test> wireTests()
 {
   return {
-      {"later etch stages retain drawn gaps", [] {
+      {"later etch stages see the cross-section the earlier ones produced", [] {
          ResistanceFixture fixture;
          fixture.loadProcess(R"(CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12
            ETCH_VS_WIDTH_AND_SPACING { WIDTHS {.2} VALUES {.01} }
            ETCH_VS_WIDTH_AND_SPACING { SPACINGS {.1 .12} VALUES {0 .01} }
          })");
+         // Both facing walls retreat by .01, so the second stage reads gap .12.
          fixture.addGeometry(false, 100, 200, false, false, true);
-         fixture.extractAndExpect(.6666666666666667);
+         fixture.extractAndExpect(.12 / .16);
        }},
-      {"special wires contribute fixed drawn gaps", [] {
+      {"special wires participate in the same etch stages", [] {
          ResistanceFixture fixture;
          fixture.defer_geometry = true;
          fixture.loadProcess(R"(CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12
@@ -538,12 +51,28 @@ std::vector<Test> wireTests()
          special_interval.set_lower_adjacent_edge(&topology.get_net_edge_list(1)[0]);
          special_interval.set_lower_spacing(300);
          database.get_special_edge_env_list() = {{special_interval}};
-         RCXVP.process();
-         fixture.extractAndExpect(.6666666666666667);
-         RCXVP.process();
-         fixture.extractAndExpect(.6666666666666667);
+         for (int pass = 0; pass < 2; ++pass) {
+           RCXVP.process();
+           RCXRE.extract();
+           auto& rc = RCXDM.getDatabase().get_rc_data();
+           expectNear(rc.get_corner_net_resistance_list({0, 0}).at(0), .12 / .16);
+           expectNear(rc.get_corner_net_resistance_list({0, 1}).at(0), .12 / .16);
+         }
        }},
-      {"neighbor interval boundaries do not split the master process interval", [] {
+      {"an isolated special wire does not invalidate regular net geometry", [] {
+         ResistanceFixture fixture;
+         fixture.defer_geometry = true;
+         fixture.loadProcess("CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12 ETCH=.02}");
+         fixture.addGeometry();
+         TopoEdge isolated;
+         isolated.set_layer_idx(0);
+         isolated.set_shape(GTLRectInt(0,10000,1000,10010));
+         RCXDM.getDatabase().get_topo_pool().add_special_edge_list({isolated});
+         RCXDM.getDatabase().get_special_edge_env_list().resize(1);
+         RCXVP.process();
+         fixture.extractAndExpect(.75);
+       }},
+      {"an outer neighbor changes the later etch over only half the master", [] {
          ResistanceFixture fixture;
          fixture.defer_geometry = true;
          fixture.loadProcess(R"(CONDUCTOR metal1 {THICKNESS=.1 RPSQ=.12
@@ -576,11 +105,14 @@ std::vector<Test> wireTests()
          database.get_special_edge_env_list() = {{interval(0, 1000, master, nullptr)}, {interval(500, 1000, nullptr, neighbor)}};
          RCXVP.process();
          RCXRE.extract();
-         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 0}).at(0), .8571428571428571);
+         // The final stage sees the .16 lower gap only over the second half.
+         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 0}).at(0), .06 / .14 + .06 / .13);
          const auto intervals = database.get_corner_net_etch_profile_pool().get_item({0, 0}).get_edge_interval_list(0);
-         if (intervals.size() != 1)
-           throw std::runtime_error("neighbor boundaries changed environment indexes");
-         expectNear(intervals[0].get_width(), .14);
+         require(intervals.size() == 2, "the outer neighbor boundary did not reach the master");
+         expectNear(intervals[0].get_end_coord(), .5);
+         expectNear(intervals[1].get_start_coord(), .5);
+         expectNear(intervals[0].get_resistance_geometry().width, .14);
+         expectNear(intervals[1].get_resistance_geometry().width, .13);
        }},
       {"capacitance etch preserves drawn and resistance geometry", [] {
          ResistanceFixture fixture;
@@ -602,7 +134,8 @@ std::vector<Test> wireTests()
          database.get_net_env_list()[1].get_edge_interval_list(0)[0].set_lower_spacing(100);
          RCXVP.process();
          const auto& upper = database.get_corner_net_etch_profile_pool().get_item({0, 1}).get_edge_interval_list(0)[0];
-         expectNear(upper.get_center(), .1);
+         expectNear(upper.get_center(), .1005);
+         expectNear(upper.get_width(), .101);
          expectNear(upper.get_lower_spacing(), 0);
        }},
       {"no scalar etch", [] { checkWire("RPSQ=0.12", 0.6); }},
@@ -623,9 +156,20 @@ std::vector<Test> wireTests()
            ETCH_VS_WIDTH_AND_SPACING CAPACITIVE_ONLY { WIDTHS {0.2} SPACINGS {0.1} VALUES {0.03} })", 0.75);
        }},
       {"sequential tables before scalar etch", [] {
+         // At width .18 the second table interpolates to .01 per side.
          checkWire(R"(RPSQ=0.12 RESISTIVE_ONLY_ETCH=0.02
            ETCH_VS_WIDTH_AND_SPACING { WIDTHS {0.2} SPACINGS {0.1} VALUES {0.01} }
            ETCH_VS_WIDTH_AND_SPACING RESISTIVE_ONLY { WIDTHS {0.16 0.20} SPACINGS {0.1} VALUES {0.005 0.015} })", 1.0);
+       }},
+      {"fill spacing metadata does not replace wire geometry", [] {
+         // The declared sidewall expansion gives width .22 and R=.12/.22.
+         checkWire(R"(RPSQ=0.12 FILL_SPACING=0.01
+           ETCH_VS_WIDTH_AND_SPACING { WIDTHS {0.2} SPACINGS {0.1} VALUES {-0.01} })", 0.12 / 0.22);
+       }},
+      {"wire expansion is independent of fill spacing metadata", [] {
+         // The same process steps give .22 regardless of the fill metadata.
+         checkWire(R"(RPSQ=0.12 FILL_SPACING=0.5
+           ETCH_VS_WIDTH_AND_SPACING { WIDTHS {0.2} SPACINGS {0.1} VALUES {-0.01} })", 0.12 / 0.22);
        }},
   };
 }
@@ -711,10 +255,12 @@ void checkExistingScaledGeometry(double scale)
   }
 }
 
-}  // namespace
+}  // namespace ircx::test
 
 int main(int argc, char** argv)
 {
+  using namespace ircx;
+  using namespace ircx::test;
   setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
   try {
     const std::string group = argc > 1 ? argv[1] : "0.9";
@@ -764,11 +310,13 @@ int main(int argc, char** argv)
           layout.get_routing_layer_map()[0] = RoutingLayer{};
           Patch metal;
           metal.set_layer_idx(0);
-          metal.set_shape(GTLRectInt(-25000,-25000,25000,25000));
+          metal.set_shape(vertical ? GTLRectInt(-25000,-24500,25000,25500) : GTLRectInt(-24500,-25000,25500,25000));
           layout.get_net_list()[0].get_patch_list().push_back(metal);
           fixture.addGeometry(false,100,200,vertical,true);
           RCXVP.process();
-          fixture.extractAndExpect(1);
+          // At scale 1 the window loses up to .5 um of metal at either end.
+          // The scaled patch fits entirely inside every window at scale .9.
+          fixture.extractAndExpect(scale == 1 ? 100 * (std::atan(1.) - std::atan(.99)) : 1. / (1. + .81 * .81));
         }
       }
       return EXIT_SUCCESS;
@@ -787,18 +335,7 @@ int main(int argc, char** argv)
       checkExistingScaledGeometry(std::stod(group));
       return EXIT_SUCCESS;
     }
-    int failures = 0;
-    for (const auto& [name, test] : tests) {
-      try {
-        test();
-        std::cout << "PASS: " << name << '\n';
-      } catch (const std::exception& error) {
-        std::cerr << "FAIL: " << name << ": " << error.what() << '\n';
-        ++failures;
-      }
-    }
-    std::cout << tests.size() - failures << '/' << tests.size() << " cases passed\n";
-    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    return runTests(tests);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return EXIT_FAILURE;

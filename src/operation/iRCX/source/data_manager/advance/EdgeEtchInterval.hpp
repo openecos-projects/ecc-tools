@@ -16,44 +16,32 @@
 // ***************************************************************************************
 #pragma once
 
-#include "RCXHeader.hpp"
+#include "ProcessGeometry.hpp"
 
 namespace ircx {
 
+// Interval coordinates and drawn dimensions use scaled process micrometres.
 class EdgeEtchInterval
 {
  public:
-  EdgeEtchInterval() = default;
-  ~EdgeEtchInterval() = default;
-  // getter
-  double get_start_coord() const { return _start_coord; }
-  double get_end_coord() const { return _end_coord; }
+  EdgeEtchInterval() : EdgeEtchInterval(0, {}, {}) {}
+  EdgeEtchInterval(double center, WireGeometryQuery drawn, EffectiveWireSegment section)
+      : _center(center), _drawn(std::move(drawn)), _section(std::move(section)) {}
+
+  double get_start_coord() const { return _section.start; }
+  double get_end_coord() const { return _section.end; }
   double get_center() const { return _center; }
-  double get_width() const { return _width; }
-  double get_lower_spacing() const { return _lower_spacing; }
-  double get_upper_spacing() const { return _upper_spacing; }
-  double get_thickness() const { return _thickness; }
-  double get_height() const { return _height; }
-  // setter
-  void set_start_coord(double start_coord) { _start_coord = start_coord; }
-  void set_end_coord(double end_coord) { _end_coord = end_coord; }
-  void set_center(double center) { _center = center; }
-  void set_width(double width) { _width = width; }
-  void set_lower_spacing(double spacing) { _lower_spacing = spacing; }
-  void set_upper_spacing(double spacing) { _upper_spacing = spacing; }
-  void set_thickness(double thickness) { _thickness = thickness; }
-  void set_height(double height) { _height = height; }
-  // function
+  double get_width() const { return _drawn.width; }
+  double get_lower_spacing() const { return _drawn.lower_spacing; }
+  double get_upper_spacing() const { return _drawn.upper_spacing; }
+  const WireGeometryQuery& get_drawn_geometry() const { return _drawn; }
+  const EffectiveWireGeometry& get_resistance_geometry() const { return _section.geometry; }
+  const EffectiveWireSegment& get_resistance_segment() const { return _section; }
 
  private:
-  double _start_coord = -1.0;
-  double _end_coord = -1.0;
-  double _center = -1.0;
-  double _width = -1.0;
-  double _lower_spacing = -1.0;
-  double _upper_spacing = -1.0;
-  double _thickness = -1.0;
-  double _height = -1.0;
+  double _center;
+  WireGeometryQuery _drawn;
+  EffectiveWireSegment _section;
 };
 
 }  // namespace ircx

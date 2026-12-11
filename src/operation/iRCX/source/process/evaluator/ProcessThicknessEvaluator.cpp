@@ -47,7 +47,8 @@ ProcessResult<double> boundedDensity(const ProcessThicknessPolynomial& model, do
     if (!positive(bounds.minimum_width) || !positive(bounds.minimum_spacing) || !positive(bounds.maximum_spacing)
         || bounds.minimum_spacing > bounds.maximum_spacing)
       return std::string("invalid etch axis extrema for polynomial density bounds");
-    const long double effective_width = std::max(bounds.minimum_width, width);
+    // Both limits use the selected wire width, floored at the smallest tabulated width.
+    const long double effective_width = std::max<long double>(bounds.minimum_width, width);
     const double minimum = static_cast<double>(effective_width / (effective_width + bounds.maximum_spacing));
     const double maximum = static_cast<double>(effective_width / (effective_width + bounds.minimum_spacing));
     return std::clamp(*density, minimum, maximum);
@@ -365,6 +366,20 @@ ProcessResult<EffectiveWireGeometry> finalizeWireGeometry(const ProcessConductor
       || !positive(etched.bottom_width()))
     return "invalid final wire cross section on " + conductor.get_layer_name();
   return etched;
+}
+
+bool polynomialNeedsDensity(const ProcessThicknessPolynomial& model, double width)
+{
+  if (!positive(width) || model.density_orders.empty() || model.width_orders.empty()
+      || model.coefficients.size() != model.width_ranges.size() + 1)
+    return false;
+  const auto& coefficients = model.coefficients[coefficientTable(model.width_ranges, width)];
+  if (coefficients.size() != model.density_orders.size() * model.width_orders.size())
+    return false;
+  for (std::size_t i = 0; i < coefficients.size(); ++i)
+    if (coefficients[i] != 0 && model.density_orders[i / model.width_orders.size()] != 0)
+      return true;
+  return false;
 }
 
 }  // namespace ircx

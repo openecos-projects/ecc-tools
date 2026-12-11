@@ -93,8 +93,7 @@ Status resolveThicknessPolynomial(ProcessConductor& conductor, const Field& laye
     const auto& widths = table.get_table().get_row_list();
     const auto& spaces = table.get_table().get_column_list();
     // A zero singleton is the normalized sentinel for an absent axis.
-    if (!widths.empty() && widths.front() > 0)
-      bounds.minimum_width = std::min(bounds.minimum_width, widths.front());
+    if (!widths.empty() && widths.front() > 0) bounds.minimum_width = std::min(bounds.minimum_width, widths.front());
     if (!spaces.empty() && spaces.front() > 0) {
       bounds.minimum_spacing = std::min(bounds.minimum_spacing, spaces.front());
       bounds.maximum_spacing = std::max(bounds.maximum_spacing, spaces.back());

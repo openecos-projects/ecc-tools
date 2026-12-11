@@ -100,6 +100,12 @@ Result<ProcessVia> buildVia(const Field& layer, SyntaxKind kind, const ProcessUn
       auto table = viaEtch(field, units);
       if (!table)
         return table.error;
+      // Via capacitance is not modelled, so a table that also targets the
+      // capacitance domain would be dropped silently.  Report it instead of
+      // leaving the ITF statement looking consumed.
+      if (table->get_effect_type() != ProcessEffectType::kResistance)
+        deferEvaluation(field, ProcessEffectType::kCapacitance, "evaluation of this via geometry model is not implemented",
+                        model.get_evaluation_issues(), diagnostics);
       model.get_etch_table_list().push_back(std::move(*table));
     } else if (key == "CAPACITIVE_ONLY_ETCH") {
       auto value = scalar(field, units, D::kLength);
