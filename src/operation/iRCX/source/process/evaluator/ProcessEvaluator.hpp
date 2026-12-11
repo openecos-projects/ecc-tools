@@ -11,13 +11,10 @@ namespace ircx {
 // snapshot; span boundaries propagate from neighbors before the next stage.
 ProcessResult<WireGeometryProfiles> evaluateWireGeometryProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType effect);
 enum class EtchDimensions { kPlanar, kCrossSection };
-// Physical profiles reject new intersections between different nets.
-// Cross sections require subsequent thickness and sidewall finalization.
+// Produces the complete etch snapshot for a layout density calculation. The
+// caller must finalize thickness/sidewalls before resistance or capacitance use.
 ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType effect,
                                                              EtchDimensions dimensions = EtchDimensions::kCrossSection);
-// Grid profiles retain signed gaps for the two facing wall lookups. Check
-// the span's neighbor indices to distinguish a closed gap from an absent wire.
-ProcessResult<WireGeometryProfiles> evaluateCapacitanceGridProfiles(std::span<const WireGeometryInput> wires);
 ProcessResult<void, std::string> validateWireGeometryProfiles(std::span<const WireGeometryInput> wires, const WireGeometryProfiles& profiles, ProcessEffectType effect);
 // A standalone query represents fixed neighboring sidewalls. Use the profile
 // evaluator when multiple wires undergo the same sequence of process steps.

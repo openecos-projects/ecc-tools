@@ -305,7 +305,7 @@ std::optional<NetTopo> buildNetTopo(LayoutData& layout_data, LayerTable& layer_t
       edge.set_is_contact(true);
     } else {
       edge.set_shape(geometry.has_box ? getEdgeRect(geometry, first_point, second_point, layout_data.get_dbu_per_micron())
-                                      : getFallbackEdgeRect(first_point, second_point));
+                                     : getFallbackEdgeRect(first_point, second_point));
     }
     if (!is_routing_layer && (node_layer_diff || geometry.has_area)) {
       edge.set_via_name("spef_via");

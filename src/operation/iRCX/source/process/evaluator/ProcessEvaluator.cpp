@@ -150,8 +150,9 @@ ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput>
   return query;
 }
 
-ProcessResult<WireGeometryProfiles> etchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain,
-                                                 EtchDimensions dimensions, ProfileView output)
+
+}
+ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain, EtchDimensions dimensions)
 {
   if (domain != ProcessEffectType::kResistance && domain != ProcessEffectType::kCapacitance)
     return std::string("geometry query requires one effect domain");
@@ -180,7 +181,7 @@ ProcessResult<WireGeometryProfiles> etchProfiles(std::span<const WireGeometryInp
       const auto& span = wire.spans[j];
       EffectiveWireSegment segment{j, span.start, span.end, {wire.width, wire.conductor->get_thickness()}};
       if (dimensions == EtchDimensions::kCrossSection) {
-        const auto query = profileQuery(wires, profiles, i, segment, ProfileView::kDrawn);
+        const auto query = profileQuery(wires, profiles, i, segment, true);
         if (!query) return query.error + " on wire " + std::to_string(i);
         const auto geometry = initialGeometry(*wire.conductor, *query, domain);
         if (!geometry) return geometry.error;

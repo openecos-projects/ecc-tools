@@ -57,8 +57,7 @@ class TopologyWires
     const auto index = inputs.size();
     _indices.emplace(edge, index);
     edges.push_back(edge);
-    const std::size_t owner = (std::size_t(edge->get_is_special_net()) << 32) | std::uint32_t(edge->get_net_idx());
-    inputs.push_back({conductor, (lower + edge->get_width() * .5) * _unit, edge->get_width() * _unit, {}, owner});
+    inputs.push_back({conductor, (lower + edge->get_width() * .5) * _unit, edge->get_width() * _unit, {}});
     return index;
   }
 
