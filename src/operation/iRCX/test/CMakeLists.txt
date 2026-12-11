@@ -1,85 +1,95 @@
-if(BUILD_TESTING)
-  add_executable(ircx_metal_density_test RCXMetalDensityTest.cpp)
-  target_link_libraries(ircx_metal_density_test PRIVATE ircx_metal_density)
-  add_test(NAME ircx_metal_density_test COMMAND ircx_metal_density_test)
-  add_executable(ircx_layout_density_test RCXLayoutDensityTest.cpp)
-  target_link_libraries(ircx_layout_density_test PRIVATE ircx_var_processor ircx_process_parser)
-  add_test(NAME ircx_layout_density_test COMMAND ircx_layout_density_test)
-
-  add_executable(ircx_data_manager_test
-      RCXDataManagerTest.cpp
-  )
-
-  target_link_libraries(ircx_data_manager_test
-      PRIVATE
-      ircx_data_manager
-  )
-
-  add_test(NAME ircx_data_manager_test COMMAND ircx_data_manager_test)
-
-  add_executable(ircx_utility_test
-      RCXUtilityTest.cpp
-  )
-
-  target_link_libraries(ircx_utility_test
-      PRIVATE
-      ircx_utility
-  )
-
-  add_test(NAME ircx_utility_test COMMAND ircx_utility_test)
-
-  add_executable(ircx_interface_test
-      RCXInterfaceTest.cpp
-  )
-
-  target_link_libraries(ircx_interface_test
-      PRIVATE
-      ircx_interface
-      ircx_aux
-      ircx_spef_writer
-      ircx_data_manager
-      ircx_utility
-      idm
-      spef
-  )
-
-  add_test(NAME ircx_interface_test COMMAND ircx_interface_test)
-  foreach(scenario missing_database missing_lef missing_def retry_after_missing_database spef_escaping spef_writer_sections spef_writer_names density_metal
-                   grid_capacitive_etch grid_invalid_resistive_etch grid_expanding_resistive_etch)
-    add_test(NAME ircx_interface_${scenario} COMMAND ircx_interface_test ${scenario})
-  endforeach()
-  foreach(scenario grid override corners coupling overlap process_names reject_a reject_b reject_empty reject_mixed reject_v2
-                   override_corners override_v2 removed_mode removed_prebuilt removed_rank removed_table removed_interlayer)
-    add_test(NAME ircx_interface_captab_${scenario} COMMAND ircx_interface_test captab_${scenario})
-  endforeach()
-
-  add_executable(ircx_spef_test RCXSPEFTest.cpp)
-  target_link_libraries(ircx_spef_test PRIVATE ircx_spef_writer ircx_aux spef)
-  foreach(scenario decode names comments empty_sections plot_names topology_names)
-    add_test(NAME ircx_spef_${scenario} COMMAND ircx_spef_test ${scenario})
-  endforeach()
+if(NOT BUILD_TESTING)
+  return()
 endif()
 
-if(BUILD_TESTING)
-  add_executable(ircx_grid_layer_names_test RCXGridLayerNamesTest.cpp)
-  target_link_libraries(ircx_grid_layer_names_test PRIVATE ircx_cap_extractor)
-  add_test(NAME ircx_grid_layer_names_test COMMAND ircx_grid_layer_names_test)
-  add_executable(ircx_pattern_test RCXPatternTest.cpp)
-  target_link_libraries(ircx_pattern_test PRIVATE ircx_cap_extractor)
-  target_compile_options(ircx_pattern_test PRIVATE -UNDEBUG)
-  add_test(NAME ircx_pattern_test COMMAND ircx_pattern_test)
-  foreach(model side_tangent polynomial)
-    add_test(NAME ircx_nominal_table_${model} COMMAND ircx_grid_layer_names_test ${model})
-  endforeach()
+add_custom_target(ircx_tests)
+
+function(ircx_test_target target)
+  cmake_parse_arguments(TEST "" "" "SOURCES;LIBRARIES" ${ARGN})
+  add_executable(${target} ${TEST_SOURCES})
+  target_link_libraries(${target} PRIVATE ${TEST_LIBRARIES})
+  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(${target} PRIVATE cxx_std_20)
+  # Assertions are part of the test contract in every build configuration.
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /UNDEBUG)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
+  endif()
+  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_dependencies(ircx_tests ${target})
+endfunction()
+
+function(ircx_test_case name target labels)
+  add_test(NAME ${name} COMMAND ${target} ${ARGN})
+  set(work_dir "${CMAKE_CURRENT_BINARY_DIR}/work/${name}")
+  file(MAKE_DIRECTORY "${work_dir}")
+  set_tests_properties(${name} PROPERTIES LABELS "ircx;${labels}" TIMEOUT 120 WORKING_DIRECTORY "${work_dir}")
+endfunction()
+
+# These suites are available in both the standalone process and full builds.
+find_package(Threads REQUIRED)
+ircx_test_target(ircx_process_parser_test SOURCES RCXProcessParserTest.cpp
+  LIBRARIES ircx_process_parser Threads::Threads)
+ircx_test_target(ircx_process_evaluator_test SOURCES RCXProcessEvaluatorTest.cpp
+  LIBRARIES ircx_process_parser ircx_process_evaluator)
+ircx_test_target(ircx_spatial_process_test SOURCES RCXSpatialProcessTest.cpp
+  LIBRARIES ircx_process_evaluator)
+foreach(suite process_parser process_evaluator spatial_process)
+  ircx_test_case(ircx_${suite}_test ircx_${suite}_test "process;unit")
+endforeach()
+
+if(NOT TARGET ircx_interface)
+  return()
 endif()
 
-if(BUILD_TESTING)
-  add_executable(ircx_resistance_geometry_test RCXResistanceGeometryTest.cpp)
-  target_link_libraries(ircx_resistance_geometry_test PRIVATE ircx_res_extractor ircx_var_processor ircx_interface idm)
-  foreach(scale 0.9 0.73 1 0 -1 nan)
-    add_test(NAME ircx_resistance_geometry_${scale} COMMAND ircx_resistance_geometry_test ${scale})
-  endforeach()
-  foreach(scenario wire_etch via_area invalid_geometry process_input logger_exit nominal_density interval_process)
-    add_test(NAME ircx_resistance_${scenario} COMMAND ircx_resistance_geometry_test ${scenario})
-  endforeach()
-endif()
+# Unit tests that use the extractor's data types and utilities.
+ircx_test_target(ircx_data_manager_test SOURCES RCXDataManagerTest.cpp LIBRARIES ircx_data_manager)
+ircx_test_target(ircx_utility_test SOURCES RCXUtilityTest.cpp LIBRARIES ircx_utility)
+ircx_test_target(ircx_metal_density_test SOURCES RCXMetalDensityTest.cpp LIBRARIES ircx_metal_density)
+ircx_test_target(ircx_pattern_test SOURCES RCXPatternTest.cpp LIBRARIES ircx_cap_extractor)
+foreach(suite data_manager utility metal_density pattern)
+  ircx_test_case(ircx_${suite}_test ircx_${suite}_test unit)
+endforeach()
+
+# Integration tests use small, synthetic in-memory designs.
+ircx_test_target(ircx_layout_density_test SOURCES RCXLayoutDensityTest.cpp
+  LIBRARIES ircx_var_processor ircx_process_parser)
+ircx_test_case(ircx_layout_density_test ircx_layout_density_test integration)
+
+ircx_test_target(ircx_grid_layer_names_test SOURCES RCXGridLayerNamesTest.cpp LIBRARIES ircx_cap_extractor)
+ircx_test_case(ircx_grid_layer_names_test ircx_grid_layer_names_test integration)
+foreach(model side_tangent polynomial)
+  ircx_test_case(ircx_nominal_table_${model} ircx_grid_layer_names_test integration ${model})
+endforeach()
+
+ircx_test_target(ircx_interface_test
+  SOURCES RCXInterfaceTest.cpp RCXInterfaceCapacitanceTest.cpp RCXInterfaceSPEFTest.cpp
+  LIBRARIES ircx_interface ircx_aux ircx_spef_writer ircx_data_manager ircx_utility idm spef)
+ircx_test_case(ircx_interface_test ircx_interface_test integration)
+foreach(scenario missing_database missing_lef missing_def retry_after_missing_database
+    spef_escaping spef_writer_sections spef_writer_names density_metal touching_routes interior_via pin_via_contact
+    grid_capacitive_etch grid_invalid_resistive_etch grid_expanding_resistive_etch
+    grid_invalid_capacitive_width grid_invalid_capacitive_gap grid_scaled_geometry
+    grid_invalid_taper grid_partitioned_etch)
+  ircx_test_case(ircx_interface_${scenario} ircx_interface_test integration ${scenario})
+endforeach()
+foreach(scenario grid override corners coupling overlap process_names reject_a reject_b reject_empty reject_mixed reject_v2
+    override_corners override_v2 removed_mode removed_prebuilt removed_rank removed_table removed_interlayer)
+  ircx_test_case(ircx_interface_captab_${scenario} ircx_interface_test integration captab_${scenario})
+endforeach()
+
+ircx_test_target(ircx_spef_test SOURCES RCXSPEFTest.cpp LIBRARIES ircx_spef_writer ircx_aux spef)
+foreach(scenario decode names comments empty_sections plot_names topology_names)
+  ircx_test_case(ircx_spef_${scenario} ircx_spef_test integration ${scenario})
+endforeach()
+
+ircx_test_target(ircx_resistance_geometry_test
+  SOURCES RCXResistanceGeometryTest.cpp RCXResistanceProcessTest.cpp RCXResistanceIntervalTest.cpp
+  LIBRARIES ircx_res_extractor ircx_var_processor ircx_interface idm)
+foreach(scale 0.9 0.73 1 0 -1 nan)
+  ircx_test_case(ircx_resistance_geometry_${scale} ircx_resistance_geometry_test integration ${scale})
+endforeach()
+foreach(scenario wire_etch via_area invalid_geometry process_input logger_exit nominal_density interval_process)
+  ircx_test_case(ircx_resistance_${scenario} ircx_resistance_geometry_test integration ${scenario})
+endforeach()

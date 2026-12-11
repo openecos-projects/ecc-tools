@@ -51,7 +51,7 @@ class GridNeighborhood
     const char* output = std::getenv("IRCX_MULTI_OUTPUT");
     if (output && *output) report_directory_ = output;
     auto add = [&](auto& edge) {
-      if (edge.get_is_via())
+      if (!edge.get_is_wire())
         return;
       auto& r = edge.get_shape();
       auto a = edge.get_line_segment().get_is_horizontal() ? boost::polygon::yl(r) : boost::polygon::xl(r);
@@ -98,10 +98,17 @@ class GridNeighborhood
     if (gap_clamped)
       grid_gap_clamped_dbu_ += length;
   }
-  std::vector<Piece> pieces(ircx::TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu)
+  // Only spans that reach capacitance extraction contribute to the optional report.
+  void recordQuery(ircx::TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu)
   {
-    ++spans_;
-    total_dbu_ += hi - lo;
+    if (report_directory_) pieces(master, lo, hi, micron_per_dbu);
+  }
+  std::vector<Piece> pieces(ircx::TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu, bool record = true)
+  {
+    if (record) {
+      ++spans_;
+      total_dbu_ += hi - lo;
+    }
     auto& r = master.get_shape();
     const auto mx0 = master.get_line_segment().get_is_horizontal() ? boost::polygon::yl(r) : boost::polygon::xl(r),
                mx1 = master.get_line_segment().get_is_horizontal() ? boost::polygon::yh(r) : boost::polygon::xh(r);
@@ -133,7 +140,7 @@ class GridNeighborhood
         continue;
       sides[side].push_back({e.edge->get_line_segment().get_lower(), e.edge->get_line_segment().get_upper(), id, e.x0, e.x1});
     }
-    if (overlap) {
+    if (record && overlap) {
       ++overlap_spans_;
       overlap_dbu_ += hi - lo;
     }
@@ -166,8 +173,8 @@ class GridNeighborhood
         else
           merged.push_back(m);
       }
-      for (auto m : merged)
-        duplicate_dbu_ += m.second - m.first;
+      if (record)
+        for (auto m : merged) duplicate_dbu_ += m.second - m.first;
       std::vector<Piece> owned;
       for (const auto& part : out) {
         auto cursor = part.lo;
@@ -181,7 +188,11 @@ class GridNeighborhood
             copy.hi = a;
             owned.push_back(copy);
           }
-          owned.push_back({a, b, {}, true});
+          auto duplicate = part;
+          duplicate.lo = a;
+          duplicate.hi = b;
+          duplicate.duplicate = true;
+          owned.push_back(std::move(duplicate));
           cursor = b;
         }
         if (cursor < part.hi) {

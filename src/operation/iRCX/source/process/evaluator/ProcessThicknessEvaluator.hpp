@@ -12,6 +12,9 @@ namespace ircx {
 ProcessResult<double> evaluatePolynomialThickness(const ProcessThicknessPolynomial& model, double nominal_thickness, const WireGeometryQuery& drawn,
                                                   const EffectiveWireGeometry& etched);
 
+// True when the coefficient table selected at this width depends on density.
+bool polynomialNeedsDensity(const ProcessThicknessPolynomial& model, double width);
+
 // Sorted raw-density endpoints, extrema and clipping crossings for a fixed
 // width. Additional thickness levels may be interpolation knots of a consumer.
 // Every returned point has a valid thickness, including interior extrema.

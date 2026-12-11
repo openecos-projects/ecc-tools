@@ -17,6 +17,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 
 #include "CornerData.hpp"
 #include "CrossLayerOverlap.hpp"
@@ -60,6 +61,15 @@ class CapExtractor
     int32_t first, second, corner, lo, hi;
     double cap;
   };
+  struct GridSection
+  {
+    int32_t lo, hi;
+    TopoEdge* lower;
+    TopoEdge* upper;
+    double width, lower_spacing, upper_spacing;
+  };
+  std::unordered_map<const TopoEdge*, std::vector<GridSection>> _sections;
+  void buildGridSections(CornerData& corner);
   std::unique_ptr<pattern::GridNeighborhood> _neighborhood;
   std::shared_ptr<const pattern::PatternGrid> _grid;
   std::shared_ptr<const pattern::PatternGrid> _grid_override;

@@ -14,175 +14,10 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
-#include <cmath>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <set>
-#include <stdexcept>
+#include "support/InterfaceFixture.hpp"
+#include "topology/SpefTopologyBuilder.hh"
 
-#include "DataManager.hpp"
-#include "RCXInterface.hpp"
-#include "SPEFSanitizer.hpp"
-#include "SPEFWriter.hpp"
-#include "SpefParser.hh"
-#include "Utility.hpp"
-#include "idm.h"
-#include "reader/SpefReader.hh"
-
-namespace {
-
-void require(bool condition, const std::string& message)
-{
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
-
-class InterfaceFixture
-{
- public:
-  InterfaceFixture()
-  {
-    auto pattern = (std::filesystem::temp_directory_path() / "ircx-interface-XXXXXX").string();
-    require(mkdtemp(pattern.data()) != nullptr, "cannot create interface test directory");
-    _directory = pattern;
-  }
-
-  ~InterfaceFixture()
-  {
-    ircx::DataManager::destroyInst();
-    ircx::RCXInterface::destroyInst();
-    ircx::Utility::destroyInst();
-    ircx::Logger::destroyInst();
-    dmInst->set_idb_def_service(nullptr);
-    dmInst->set_idb_lef_service(nullptr);
-    std::error_code error;
-    std::filesystem::remove_all(_directory, error);
-  }
-
-  void prepare(bool has_lef = true, bool has_def = true)
-  {
-    write("mapping.map", "conducting_layers\nM1 metal1\nvia_layers\nmarker_layers\nremove_layers\nPO\nCT\n");
-    write("typical.itf", "CONDUCTOR metal1 { THICKNESS=0.1 RPSQ=0.12 }\n");
-    write("typical.captab", "P M1 SUBSTRATE - .2\n-1 -1 0 0 0\n-1 .2 0 0 0\n.2 -1 0 0 0\n.2 .2 0 0 0\n");
-    write("ircx.config", R"({
-      "thread_num": 1,
-      "output": "output",
-      "mapping_file": "mapping.map",
-      "corners": [{"name":"TYPICAL", "itf_file":"typical.itf", "captab_file":"typical.captab"}]
-    })");
-
-    connectDatabase(has_lef, has_def);
-    auto* layout = _lef_service.get_layout();
-    layout->get_die()->add_point(0, 0);
-    layout->get_die()->add_point(4000, 4000);
-    layout->get_die()->set_bounding_box();
-    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout->get_layers()->set_layer("M1", "ROUTING"));
-    require(layer != nullptr, "cannot create routing layer");
-    layer->set_type(idb::IdbLayerType::kLayerRouting);
-    layer->set_width(200);
-    layer->set_direction("HORIZONTAL");
-    layout->get_layers()->add_routing_layer(layer);
-    for (auto direction : {idb::IdbTrackDirection::kDirectionX, idb::IdbTrackDirection::kDirectionY}) {
-      auto* grid = layout->get_track_grid_list()->add_track_grid();
-      grid->set_track_number(21);
-      grid->get_track()->set_direction(direction);
-      grid->get_track()->set_start(0);
-      grid->get_track()->set_pitch(200);
-      grid->add_layer_list(layer);
-      layer->add_track_grid(grid);
-    }
-
-    auto* design = _def_service.get_design();
-    design->set_design_name("interface_test");
-    design->get_units()->set_microns_dbu(1000);
-    _layer = layer;
-    addNet("n0", 1000);
-  }
-
-  void addNet(const std::string& net_name, int32_t y)
-  {
-    auto* net = _def_service.get_design()->get_net_list()->add_net(net_name);
-    auto* segment = net->get_wire_list()->add_wire()->add_segment();
-    segment->set_layer(_layer);
-    segment->add_point(1000, y);
-    segment->add_point(2000, y);
-  }
-
-  void connectDatabase(bool has_lef = true, bool has_def = true)
-  {
-    dmInst->set_idb_lef_service(has_lef ? &_lef_service : nullptr);
-    dmInst->set_idb_def_service(has_def ? &_def_service : nullptr);
-  }
-
-  void addDensityMetal()
-  {
-    auto* design = _def_service.get_design();
-    auto* pin = design->get_io_pin_list()->add_pin_list("floating");
-    auto* shape = new idb::IdbLayerShape();
-    shape->set_layer(_layer);
-    shape->add_rect(0, 0, 100, 100);
-    shape->add_rect(200, 0, 300, 100);
-    pin->get_port_box_list().push_back(shape);
-    design->get_fill_list()->add_fill_layer(_layer)->add_rect(400, 0, 500, 100);
-    auto make_via = [&](int32_t x) {
-      auto* master = new idb::IdbViaMaster();
-      master->get_bottom_layer_shape()->set_layer(_layer);
-      master->get_bottom_layer_shape()->add_rect(0, 0, 100, 100);
-      master->get_bottom_layer_shape()->add_rect(200, 0, 300, 100);
-      master->get_top_layer_shape()->set_layer(_layer);
-      master->get_top_layer_shape()->add_rect(400, 0, 500, 100);
-      auto* via = new idb::IdbVia();
-      via->set_instance(master);
-      via->set_coordinate(x, 0);
-      return via;
-    };
-    auto* wire = design->get_net_list()->get_net_list().front()->get_wire_list()->add_wire()->add_segment();
-    wire->set_is_via(true);
-    wire->set_via(make_via(600));
-    auto* special = design->get_special_net_list()->add_net("power")->get_wire_list()->add_wire()->add_segment();
-    special->set_is_via(true);
-    special->set_via(make_via(1200));
-    special->set_layer(_layer);
-    special->set_route_width(100);
-    special->add_flush_point(3000,1000,0);
-    special->add_point(4000,1000);
-    special->add_flush_point(4000,2000,25);
-    auto* patched = design->get_special_net_list()->get_net_list().front()->get_wire_list()->add_wire()->add_segment();
-    patched->set_layer(_layer);
-    patched->set_route_width(100);
-    patched->add_point(3000,3000);
-    patched->add_point(4000,3000);
-    patched->set_is_rect(true);
-    patched->set_delta_rect(5000,3000,5100,3100);
-    patched->set_bounding_box();
-    auto* fill = design->get_fill_list()->add_fill_via(make_via(50));
-    fill->add_coordinate(1800, 0);
-    fill->add_coordinate(2400, 0);
-  }
-
-  void init()
-  {
-    RCXI.initRCX({{"-config", (_directory / "ircx.config").string()}});
-  }
-
-  const std::filesystem::path& directory() const { return _directory; }
-
- private:
-  void write(const std::string& name, const std::string& content)
-  {
-    std::ofstream file(_directory / name);
-    file.exceptions(std::ios::badbit | std::ios::failbit);
-    file << content;
-  }
-
-  std::filesystem::path _directory;
-  idb::IdbLayerRouting* _layer = nullptr;
-  idb::IdbLefService _lef_service;
-  idb::IdbDefService _def_service{_lef_service.get_layout()};
-};
+namespace ircx::test {
 
 void checkExtraction()
 {
@@ -216,104 +51,157 @@ void checkExtraction()
   require(found_design && found_resistance, "SPEF is missing the design or resistance section");
 }
 
-void checkPatternGridInput(const std::string& scenario)
+Segment addTouchingRoute(Net& net)
+{
+  Segment second = net.get_segment_list().at(0);
+  const auto shape = second.get_shape();
+  const auto start = second.get_start_point();
+  const auto end = second.get_end_point();
+  const auto width = gtl::yh(shape) - gtl::yl(shape);
+  second.set_shape(GTLRectInt(gtl::xl(shape), gtl::yl(shape) + width, gtl::xh(shape), gtl::yh(shape) + width));
+  second.set_start_point(GTLPointInt(start.x(), start.y() + width));
+  second.set_end_point(GTLPointInt(end.x(), end.y() + width));
+  net.get_segment_list().push_back(second);
+  return second;
+}
+
+void checkTouchingRoutes()
 {
   InterfaceFixture fixture;
   fixture.prepare();
-  const std::string grid = "P M1 SUBSTRATE - .2\n"
-                           "-1 -1 8 0 0\n-1 .2 5 0 3\n.2 -1 5 3 0\n.2 .2 2 3 3\n";
-  const std::string v2_grid = "IRCX_PATTERN_GRID_V2\nP M1 SUBSTRATE - .2\n"
-                              "-1 -1 8 0 0 0 0\n-1 .2 5 0 3 0 0\n.2 -1 5 3 0 0 0\n.2 .2 2 3 3 0 0\n";
-  const std::string a_table = "A metal1 OVER SUBSTRATE\n.1 0 2\n2 0 3\n";
-  const std::string b_table = "B metal1 OVER SUBSTRATE UNDER metal2\n.1 0 2\n2 0 3\n";
-  const bool invalid = scenario.starts_with("reject_");
-  std::ofstream(fixture.directory() / "typical.captab")
-      << (scenario == "reject_a" ? a_table : scenario == "reject_b" ? b_table
-          : scenario == "reject_empty" ? "" : scenario == "reject_mixed" ? grid + a_table
-          : scenario == "reject_v2" ? v2_grid : grid);
-  if (scenario == "override" || scenario == "override_corners" || scenario == "override_v2") {
-    const auto path = fixture.directory() / "explicit-grid.captab";
-    std::ofstream(path) << (scenario == "override_v2" ? v2_grid
-        : "P M1 SUBSTRATE - .2\n-1 -1 4 0 0\n-1 .2 4 0 0\n.2 -1 4 0 0\n.2 .2 4 0 0\n");
-    setenv("IRCX_PATTERN_GRID", path.c_str(), 1);
-  }
-  if (scenario == "corners" || scenario == "override_corners") {
-    std::ofstream(fixture.directory() / "other.captab")
-        << "P M1 SUBSTRATE - .2\n-1 -1 4 0 0\n-1 .2 4 0 0\n.2 -1 4 0 0\n.2 .2 4 0 0\n";
-    std::ofstream(fixture.directory() / "ircx.config") << R"({
-      "thread_num": 2, "output":"output", "mapping_file":"mapping.map",
-      "corners":[
-        {"name":"TYPICAL", "process_file":"typical.itf", "captab_file":"typical.captab", "temperature":[25,125]},
-        {"name":"OTHER", "process_file":"typical.itf", "captab_file":"other.captab"}]
-    })";
-  }
-  if (scenario == "overlap") fixture.addNet("n1", 1050);
-  if (scenario == "coupling" || scenario == "corners") fixture.addNet("n1", 1400);
-  if (scenario == "process_names") {
-    auto process_grid = grid;
-    process_grid.replace(process_grid.find("M1"), 2, "metal1");
-    std::ofstream(fixture.directory() / "typical.captab") << process_grid;
-  }
-  if (invalid) {
-    bool rejected = false;
-    try {
-      fixture.init();
-    } catch (const std::runtime_error& error) {
-      rejected = std::string(error.what()).find("grid") != std::string::npos;
-    }
-    require(rejected, "non-P captab input must fail during initialization: " + scenario);
-    return;
-  }
   fixture.init();
-  if (scenario == "process_names") {
-    bool rejected = false;
-    try {
-      RCXI.runRCX();
-    } catch (const std::runtime_error& error) {
-      rejected = std::string(error.what()).find("missing pattern grid context: M1|SUBSTRATE|-") != std::string::npos;
-    }
-    require(rejected, "captab must use design layer names without a process-name fallback");
-    return;
-  }
-  if (scenario == "removed_mode") setenv("IRCX_MULTI_MODE", "off", 1);
-  if (scenario == "removed_prebuilt") setenv("IRCX_MULTI_MODE", "prebuilt", 1);
-  if (scenario == "removed_rank") setenv("IRCX_MULTI_RANK", "3", 1);
-  if (scenario == "removed_table") setenv("IRCX_PATTERN_TABLE", "unused.captab", 1);
-  if (scenario == "removed_interlayer") setenv("IRCX_XLAYER_TABLE", "unused.captab", 1);
-  if (scenario == "override_corners" || scenario == "override_v2" || scenario.starts_with("removed_")) {
-    bool rejected = false;
-    try {
-      RCXI.runRCX();
-    } catch (const std::runtime_error& error) {
-      const std::string diagnostic(error.what());
-      rejected = diagnostic.find(scenario == "override_corners" ? "exactly one process corner"
-                                 : scenario == "override_v2" ? "grid"
-                                 : scenario == "removed_interlayer" ? "remove IRCX_XLAYER_TABLE" : "PatternGrid") != std::string::npos;
-    }
-    require(rejected, "unsupported extraction setting did not fail explicitly: " + scenario);
-    return;
-  }
-  RCXI.runRCX();
   auto& database = RCXDM.getDatabase();
-  const int corners = scenario == "corners" ? 3 : 1;
-  require(database.get_corner_data_list().size() == corners, "unexpected number of P-grid corners");
-  for (int corner = 0; corner < corners; ++corner) {
-    for (int net = 0; net < database.get_layout_data().get_regular_net_num(); ++net) {
-      const auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(corner, net));
-      // The 1 um route has 0.1 um metal extensions at both ends.
-      const double expected = scenario == "override" || corner == 2 ? 4.8 : scenario == "coupling" || scenario == "corners" ? 6.0 : 9.6;
-      require(ground.size() == 1 && std::isfinite(ground.front()) && std::abs(ground.front() - expected) < 1e-10,
-              "unexpected P-grid capacitance: got " + (ground.empty() ? std::string("no edges") : std::to_string(ground.front())));
-    }
+  auto& layout = database.get_layout_data();
+  auto& net = layout.get_net_list().at(0);
+  Segment second = addTouchingRoute(net);
+  const auto start = net.get_segment_list().front().get_start_point();
+  const auto end = net.get_segment_list().front().get_end_point();
+  auto& names = database.get_spef_name_data();
+  const std::array<std::pair<const char*, GTLPointInt>, 4> terminals{{
+      {"lower_in", start}, {"lower_out", end}, {"upper_in", second.get_start_point()}, {"upper_out", second.get_end_point()}}};
+  for (std::size_t i = 0; i < terminals.size(); ++i) {
+    const auto& [name, point] = terminals[i];
+    const Direction direction = i % 2 == 0 ? Direction::kInput : Direction::kOutput;
+    Pin pin;
+    pin.set_pin_name(name);
+    pin.set_direction(direction);
+    LayerShape port;
+    port.set_layer_idx(second.get_layer_idx());
+    port.set_shape(GTLRectInt(point.x() - 20, point.y() - 20, point.x() + 20, point.y() + 20));
+    pin.get_layer_shape_list().push_back(port);
+    net.get_pin_list().push_back(pin);
+    names.get_port_name_list().emplace_back(name);
+    names.get_port_direction_list().push_back(direction);
   }
-  if (scenario == "coupling" || scenario == "corners") {
-    const auto& coupling = database.get_rc_data().get_merged_coupling_capacitance_map();
-    require(coupling.size() == 1, "grid coupling must be assembled once per reciprocal pair");
-    for (int corner = 0; corner < corners; ++corner)
-      require(std::abs(coupling.begin()->second.at(corner) - (corner == 2 ? 0.0 : 3.6)) < 1e-10,
-              "coupling used the wrong corner grid");
+  RCXDM.getConfig().report_geometry = true;
+  RCXI.runRCX();
+
+  const auto path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
+  spef::SpefReader reader;
+  require(reader.read(path.string()), "cannot read same-net contact SPEF");
+  reader.expandName();
+  const auto& extracted = reader.getSpefFile()->nets.at(0);
+  std::set<std::string> port_names;
+  for (const auto& conn : extracted.conns) {
+    if (conn.conn_type == spef::ConnectionType::kExternal) port_names.insert(conn.pin_port_name);
   }
+  require(port_names == std::set<std::string>{"lower_in", "lower_out", "upper_in", "upper_out"}, "same-net contact lost a port");
+  require(extracted.ress.size() == 3, "touching routes should have one conductor and two port connections");
+  std::vector<double> values;
+  for (const auto& res : extracted.ress) values.push_back(res.res_or_cap);
+  std::sort(values.begin(), values.end());
+  requireNear(values[0], .001);
+  requireNear(values[1], .001);
+  requireNear(values[2], .3);
+
+  TopoPool replay;
+  require(run_rcx_from_topology::SpefTopologyBuilder(replay).build(layout, database.get_layer_table(), path.string(), true),
+          "cannot replay the same-net contacts exported by iRCX");
+  require(replay.get_net_edge_list(0).size() == 3, "replay lost same-net connections");
+  require(std::ranges::count_if(replay.get_net_edge_list(0), &TopoEdge::get_is_contact) == 2,
+          "replay turned electrical connections into physical wire");
   RCXI.destroyRCX();
+}
+
+void checkDuplicateContacts()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.init();
+  auto& database = RCXDM.getDatabase();
+  auto& net = database.get_layout_data().get_net_list().front();
+  Segment second = addTouchingRoute(net);
+  const auto start = net.get_segment_list().front().get_start_point();
+  const auto end = net.get_segment_list().front().get_end_point();
+  const auto layer = second.get_layer_idx();
+
+  Segment crossbar;
+  crossbar.set_layer_idx(layer);
+  crossbar.set_start_point(start);
+  crossbar.set_end_point(second.get_start_point());
+  crossbar.set_shape(GTLRectInt(start.x() - 20, start.y(), start.x() + 20, second.get_start_point().y()));
+  net.get_segment_list().push_back(crossbar);
+
+  for (const auto& point : {end, second.get_end_point()}) {
+    Via via;
+    via.set_via_name("V12");
+    via.set_point(point);
+    LayerShape enclosure;
+    enclosure.set_layer_idx(layer);
+    enclosure.set_shape(GTLRectInt(point.x() - 20, point.y() - 110, point.x() + 20, point.y() + 110));
+    via.set_top_layer_shape(enclosure);
+    enclosure.set_layer_idx(layer + 1);
+    enclosure.set_shape(GTLRectInt(point.x() - 20, point.y() - 20, point.x() + 20, point.y() + 20));
+    via.set_cut_layer_shape(enclosure);
+    enclosure.set_layer_idx(layer + 2);
+    via.set_bottom_layer_shape(enclosure);
+    net.get_via_list().push_back(via);
+  }
+
+  TopoBuilder::initInst();
+  RCXTB.build();
+  TopoBuilder::destroyInst();
+  auto& pool = database.get_topo_pool();
+  const auto edges = pool.get_net_edge_list(0);
+  require(edges.size() == 5, "touching routes have duplicate electrical connections");
+  require(std::ranges::count_if(edges, &TopoEdge::get_is_contact) == 1, "expected a contact only at the end without a crossbar");
+  require(std::ranges::count_if(edges, &TopoEdge::get_is_via) == 2, "contact de-duplication lost the vias");
+  require(std::ranges::count_if(edges, &TopoEdge::get_is_wire) == 2, "expected one merged route and the original crossbar");
+}
+
+void checkMergedRouteLoop()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.init();
+  auto& database = RCXDM.getDatabase();
+  auto& segments = database.get_layout_data().get_net_list().front().get_segment_list();
+  const auto layer = segments.front().get_layer_idx();
+  segments.clear();
+  for (const int32_t row : {1000, 1200}) {
+    Segment horizontal;
+    horizontal.set_layer_idx(layer);
+    horizontal.set_start_point(GTLPointInt(1000, row));
+    horizontal.set_end_point(GTLPointInt(1200, row));
+    horizontal.set_shape(GTLRectInt(980, row - 100, 1220, row + 100));
+    segments.push_back(horizontal);
+  }
+  for (const int32_t column : {1000, 1200}) {
+    Segment vertical;
+    vertical.set_layer_idx(layer);
+    vertical.set_start_point(GTLPointInt(column, 1000));
+    vertical.set_end_point(GTLPointInt(column, 1200));
+    vertical.set_shape(GTLRectInt(column - 100, 980, column + 100, 1220));
+    segments.push_back(vertical);
+  }
+
+  TopoBuilder::initInst();
+  RCXTB.build();
+  TopoBuilder::destroyInst();
+  auto& pool = database.get_topo_pool();
+  const auto edges = pool.get_net_edge_list(0);
+  require(std::ranges::count_if(edges, &TopoEdge::get_is_wire) == 2, "expected two merged conductors");
+  require(std::ranges::count_if(edges, &TopoEdge::get_is_contact) == 2, "merging transverse routes lost a corner connection");
 }
 
 void checkDensityMetal()
@@ -346,328 +234,149 @@ void checkDensityMetal()
   RCXI.destroyRCX();
 }
 
-void checkGridGeometry(const std::string& scenario)
+void checkViaAtInteriorRoutePoint()
 {
   InterfaceFixture fixture;
   fixture.prepare();
-  fixture.addNet("n1", 1400);
-  const bool invalid_resistance = scenario == "grid_invalid_resistive_etch";
-  const bool expanded_resistance = scenario == "grid_expanding_resistive_etch";
-  // Drawn width/gap are both 0.2 um. Scalar etch changes resistance width;
-  // the capacitance grid continues to use the drawn dimensions.
-  std::ofstream(fixture.directory() / "typical.itf")
-      << "CONDUCTOR metal1 { THICKNESS=0.1 RPSQ=0.12 RESISTIVE_ONLY_ETCH="
-      << (invalid_resistance ? "0.15 CAPACITIVE_ONLY_ETCH=0"
-          : expanded_resistance ? "-0.15 CAPACITIVE_ONLY_ETCH=0" : "0.02 CAPACITIVE_ONLY_ETCH=-0.15") << " }\n";
-  std::ofstream(fixture.directory() / "typical.captab")
-      << "P M1 SUBSTRATE - .2\n-1 -1 8 0 0\n-1 .2 5 0 3\n.2 -1 5 3 0\n.2 .2 2 3 3\n";
   fixture.init();
-  const auto path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
-  if (invalid_resistance) {
-    bool rejected = false;
-    try {
-      RCXI.runRCX();
-    } catch (const std::runtime_error& error) {
-      rejected = std::string(error.what()).find("invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH") != std::string::npos;
-    }
-    require(rejected, "P-grid extraction must still reject invalid resistance geometry");
-    require(!std::filesystem::exists(path), "invalid resistance geometry published a SPEF");
-    return;
-  }
+  auto& database = RCXDM.getDatabase();
+  auto& net = database.get_layout_data().get_net_list().front();
+  const auto layer = net.get_segment_list().front().get_layer_idx();
+  Via via;
+  via.set_point(GTLPointInt(1500, 1000));
+  via.set_via_name("V12");
+  via.set_bottom_layer_shape(LayerShape(layer, GTLRectInt(1450, 950, 1550, 1050)));
+  via.set_cut_layer_shape(LayerShape(layer + 1, GTLRectInt(1480, 980, 1520, 1020)));
+  via.set_top_layer_shape(LayerShape(layer + 2, GTLRectInt(1450, 950, 1550, 1050)));
+  net.get_via_list().push_back(std::move(via));
 
-  RCXI.runRCX();
-  auto& rc = RCXDM.getDatabase().get_rc_data();
-  for (int net = 0; net < 2; ++net) {
-    const auto& resistance = rc.get_corner_net_resistance_list(ircx::CornerNetIdx(0, net));
-    // R is 0.12 * 1 / 0.16 = 0.75 ohm, or 0.12 * 1 / 0.5 = 0.24 ohm after expansion.
-    const double expected_resistance = expanded_resistance ? 0.24 : 0.75;
-    require(resistance.size() == 1 && std::abs(resistance.front() - expected_resistance) < 1e-10,
-            "P-grid extraction lost the resistance process geometry");
-    const auto& ground = rc.get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, net));
-    // Drawn length including end extensions is 1.2 um; P-grid ground C is 5 fF/um.
-    require(ground.size() == 1 && std::abs(ground.front() - 6.0) < 1e-10,
-            "P-grid capacitance must use drawn geometry");
-  }
-  const auto& coupling = rc.get_merged_coupling_capacitance_map();
-  require(coupling.size() == 1 && std::abs(coupling.begin()->second.at(0) - 3.6) < 1e-10,
-          "P-grid coupling must use the drawn gap and be counted once");
-  RCXI.destroyRCX();
-  spef::SpefReader reader;
-  require(reader.read(path.string()) && reader.getSpefFile()->nets.size() == 2,
-          "P-grid extraction did not publish a readable two-net SPEF");
+  TopoBuilder::initInst();
+  RCXTB.build();
+  TopoBuilder::destroyInst();
+  auto& pool = database.get_topo_pool();
+  const auto edges = pool.get_net_edge_list(0);
+  require(edges.size() == 3, "a via on the interior of the route must split it into two edges");
+  require(edges[2].get_is_via() && edges[0].get_is_wire() && edges[1].get_is_wire(), "split route or via missing");
+  require(edges[0].get_end_node_idx() == edges[1].get_start_node_idx()
+              && edges[0].get_end_node_idx() == edges[2].get_end_node_idx(),
+          "the via and both routed edges must share the layer node");
+  require(gtl::xh(edges[0].get_shape()) == 1500 && gtl::xl(edges[1].get_shape()) == 1500,
+          "splitting introduced a gap or counted metal twice at the via");
 }
 
-bool hasUnescapedDollar(const std::string& text)
+void checkPinToViaContact()
 {
-  bool in_quotes = false;
-  for (std::size_t idx = 0; idx < text.size(); ++idx) {
-    const char ch = text[idx];
-    if (!in_quotes && ch == '/' && idx + 1 < text.size() && text[idx + 1] == '/') {
-      return false;
-    }
-    if (ch == '"' && (idx == 0 || text[idx - 1] != '\\')) {
-      in_quotes = !in_quotes;
+  for (const int32_t gap : {0, 10}) {
+    InterfaceFixture fixture;
+    fixture.prepare();
+    fixture.init();
+    auto& database = RCXDM.getDatabase();
+    auto& net = database.get_layout_data().get_net_list().front();
+    const auto layer = net.get_segment_list().front().get_layer_idx();
+    Pin pin;
+    pin.set_pin_name("landing");
+    pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(1900, 900, 2100, 1100));
+    net.get_pin_list().push_back(std::move(pin));
+    Via via;
+    via.set_via_name("V12");
+    via.set_point(GTLPointInt(2200 + gap, 1000));
+    via.set_bottom_layer_shape(LayerShape(layer, GTLRectInt(2100 + gap, 900, 2300 + gap, 1100)));
+    via.set_cut_layer_shape(LayerShape(layer + 1, GTLRectInt(2180 + gap, 980, 2220 + gap, 1020)));
+    via.set_top_layer_shape(LayerShape(layer + 2, GTLRectInt(2160 + gap, 960, 2240 + gap, 1040)));
+    net.get_via_list().push_back(std::move(via));
+
+    TopoBuilder::initInst();
+    RCXTB.build();
+    TopoBuilder::destroyInst();
+    auto& pool = database.get_topo_pool();
+    const auto edges = pool.get_net_edge_list(0);
+    if (gap > 0) {
+      require(edges.size() == 2, "a separated pin and via enclosure cannot conduct");
       continue;
     }
-    if (!in_quotes && ch == '$' && (idx == 0 || text[idx - 1] != '\\')) {
-      return true;
-    }
+    require(edges.size() == 3, "touching pin and via enclosure must contribute one conducting edge");
+    require(edges[1].get_is_wire() && edges[1].get_shape() == GTLRectInt(2000, 900, 2200, 1100), "connection must stay in the existing metal");
+    require(edges[0].get_end_node_idx() == edges[1].get_start_node_idx() && edges[1].get_end_node_idx() == edges[2].get_end_node_idx(),
+            "the new metal edge must connect the existing terminal to the via");
   }
-  return false;
 }
 
-void checkSpefEscaping()
+void checkViaEnclosureFace()
 {
-  require(RCXI.getSPEFName("state_8__$_OR__A_Y") == "state_8__\\$_OR__A_Y", "'$' in a flat name was not escaped");
-  require(RCXI.getSPEFName("u_core.cnt_$_NAND__Y") == "u_core\\.cnt_\\$_NAND__Y", "'$' in a hierarchical name was not escaped");
-  require(RCXI.getSPEFName("bus[0]_reg_p") == "bus\\[0\\]_reg_p", "literal brackets in a scalar name were not escaped");
-  require(RCXI.getSPEFName("pre\\$escaped") == "pre\\$escaped", "already escaped '$' was escaped twice");
-
-  InterfaceFixture fixture;
-  fixture.prepare();
-  fixture.addNet("state_8__$_OR__A_Y", 2000);
-  fixture.addNet("u_core.cnt_$_NAND__Y", 3000);
-  fixture.init();
-  RCXI.runRCX();
-  RCXI.destroyRCX();
-
-  const std::filesystem::path spef_path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
-  std::ifstream spef(spef_path);
-  require(spef.is_open(), "interface did not write the SPEF");
-  bool found_flat = false;
-  bool found_hier = false;
-  for (std::string line; std::getline(spef, line);) {
-    require(!hasUnescapedDollar(line), "SPEF contains an unescaped '$': " + line);
-    require(line != "*PORTS", "SPEF must omit empty *PORTS section");
-    require(line != "*CONN", "SPEF must omit pinless *CONN section");
-    found_flat |= line.ends_with(" state_8__\\$_OR__A_Y");
-    found_hier |= line.ends_with(" u_core\\.cnt_\\$_NAND__Y");
-  }
-  require(found_flat && found_hier, "SPEF name map is missing the escaped '$' nets");
-
-  spef::SpefReader reader;
-  require(reader.read(spef_path.string()), "SpefReader failed to parse emitted SPEF");
-  reader.expandName();
-  const spef::Exchange* exchange = reader.getSpefFile();
-  require(exchange != nullptr && exchange->nets.size() == 3, "unexpected net count after SPEF round-trip");
-  std::set<std::string> parsed_nets;
-  for (const auto& parsed_net : exchange->nets) {
-    parsed_nets.insert(parsed_net.name);
-  }
-  require(parsed_nets.count("n0") == 1 && parsed_nets.count("state_8__$_OR__A_Y") == 1
-              && parsed_nets.count("u_core.cnt_$_NAND__Y") == 1,
-          "SpefReader did not unescape SPEF net names back to netlist identifiers");
-
-  // Also cover sanitizing externally generated SPEF files in an output directory.
-  const std::filesystem::path sanitize_dir = fixture.directory() / "sanitize_spef_dir/spef_writer";
-  std::filesystem::create_directories(sanitize_dir);
-  const std::filesystem::path raw_spef_path = sanitize_dir / "external_raw.spef";
-  {
-    std::ofstream raw_spef(raw_spef_path);
-    require(raw_spef.is_open(), "cannot write raw SPEF fixture");
-    raw_spef << "*SPEF \"IEEE 1481-1998\"\n"
-             << "*DESIGN \"external_raw\"\n"
-             << "*DIVIDER /\n"
-             << "*DELIMITER :\n"
-             << "*BUS_DELIMITER []\n"
-             << "*T_UNIT 1.0 NS\n"
-             << "*C_UNIT 1.0 FF\n"
-             << "*R_UNIT 1.0 OHM\n"
-             << "*L_UNIT 1.0 HENRY\n\n"
-             << "*NAME_MAP\n"
-             << "*782 state_8__$_OR__A_Y\n\n"
-             << "*PORTS\n\n"
-             << "*D_NET *782 1.0\n"
-             << "*CONN\n"
-             << "*N *782:1 *C 1.0 1.0\n"
-             << "*CAP\n"
-             << "1 *782:1 1.0\n"
-             << "*RES\n"
-             << "1 *782:1 *782:1 0.5\n"
-             << "*END\n";
-  }
-  require(ircx::sanitizeSPEFDirectory(sanitize_dir.parent_path()), "directory SPEF sanitization failed");
-
-  std::ifstream sanitized(raw_spef_path);
-  require(sanitized.is_open(), "cannot reopen sanitized SPEF");
-  bool found_sanitized_map = false;
-  for (std::string line; std::getline(sanitized, line);) {
-    require(!hasUnescapedDollar(line), "sanitized SPEF contains an unescaped '$': " + line);
-    require(line != "*PORTS", "sanitized SPEF kept empty *PORTS section");
-    require(line != "*CONN", "sanitized SPEF kept pinless *CONN section");
-    found_sanitized_map |= (line == "*782 state_8__\\$_OR__A_Y");
-  }
-  require(found_sanitized_map, "sanitized SPEF missing escaped *NAME_MAP entry");
-
-  spef::SpefReader sanitized_reader;
-  require(sanitized_reader.read(raw_spef_path.string()), "SpefReader failed to parse sanitized SPEF");
-  sanitized_reader.expandName();
-  const spef::Exchange* sanitized_exchange = sanitized_reader.getSpefFile();
-  require(sanitized_exchange != nullptr && sanitized_exchange->nets.size() == 1
-              && sanitized_exchange->nets.front().name == "state_8__$_OR__A_Y",
-          "SpefReader round-trip failed on sanitized SPEF");
-
-  // No-*NAME_MAP SPEF with escaped identifiers + report_geometry: true comment + *D_PNET / *PHYSICAL_PORTS.
-  const std::filesystem::path no_map_spef = sanitize_dir / "no_name_map.spef";
-  {
-    std::ofstream out_stream(no_map_spef);
-    require(out_stream.is_open(), "cannot write no_name_map SPEF fixture");
-    out_stream << "*SPEF \"IEEE 1481-1998\"\n"
-               << "*DESIGN \"no_map\"\n"
-               << "*DIVIDER /\n"
-               << "*DELIMITER :\n"
-               << "*BUS_DELIMITER []\n"
-               << "*T_UNIT 1.0 NS\n"
-               << "*C_UNIT 1.0 FF\n"
-               << "*R_UNIT 1.0 OHM\n"
-               << "*L_UNIT 1.0 HENRY\n\n"
-               << "*NAME_MAP\n"
-               << "// empty name map comment\n\n"
-               << "*PORTS\n\n"
-               << "// *LAYER_MAP\n"
-               << "// *1 M1\n\n"
-               << "*D_NET flat_$_net 1.0\n"
-               << "*CONN\n"
-               << "*I u_cell:pin_$A I *C 1.0 1.0 // $llx=0\n"
-               << "*CAP\n"
-               << "1 u_cell:pin_$A 1.0\n"
-               << "*RES\n"
-               << "1 u_cell:pin_$A u_cell:pin_$A 0.5\n"
-               << "*END\n\n"
-               << "*PORTS\n"
-               << "*PHYSICAL_PORTS\n"
-               << "*END\n";
-  }
-  require(ircx::sanitizeSPEFFile(no_map_spef), "sanitizeSPEFFile failed on no_name_map.spef");
-
-  std::ifstream no_map_in(no_map_spef);
-  require(no_map_in.is_open(), "cannot reopen no_name_map.spef");
-  bool saw_layer_map_comment = false;
-  bool saw_geometry_comment = false;
-  for (std::string line; std::getline(no_map_in, line);) {
-    require(line != "*NAME_MAP", "empty *NAME_MAP followed by comment was not stripped");
-    require(line != "*PORTS", "empty *PORTS followed by // *LAYER_MAP or *PHYSICAL_PORTS was not stripped");
-    require(!hasUnescapedDollar(line), "no_name_map SPEF contains an unescaped '$': " + line);
-    saw_layer_map_comment |= (line == "// *LAYER_MAP");
-    saw_geometry_comment |= (line == "*I u_cell:pin_\\$A I *C 1.0 1.0 // $llx=0");
-  }
-  require(saw_layer_map_comment, "sanitizer stripped // *LAYER_MAP comment");
-  require(saw_geometry_comment, "sanitizer altered trailing // $llx geometry comment or failed to escape *I pin");
-
-  spef::SpefReader no_map_reader;
-  require(no_map_reader.read(no_map_spef.string()), "SpefReader failed on no_name_map.spef");
-  no_map_reader.expandName();
-  const spef::Exchange* no_map_exchange = no_map_reader.getSpefFile();
-  require(no_map_exchange != nullptr && no_map_exchange->nets.size() == 1
-              && no_map_exchange->nets.front().name == "flat_$_net"
-              && no_map_exchange->nets.front().conns.size() == 1
-              && no_map_exchange->nets.front().conns.front().pin_port_name == "u_cell:pin_$A",
-          "expandAllNames skipped unescaping when *NAME_MAP was empty");
-
-  ircx::compare_spef::SpefReader cmp_reader;
-  ircx::compare_spef::Data cmp_data;
-  require(cmp_reader.read(no_map_spef.string(), cmp_data), "compare_spef::SpefReader failed on no_name_map.spef");
-  require(cmp_data.nets.size() == 1 && cmp_data.nets.front().name == "flat_$_net"
-              && cmp_data.nets.front().pins.size() == 1
-              && cmp_data.nets.front().pins.front().name == "u_cell:pin_$A",
-          "compare_spef::NameExpander failed to unescape non-indexed names");
-
-  // Config-relative output sanitization must not depend on process CWD.
-  const std::filesystem::path cfg_dir = fixture.directory() / "cfg_bundle";
-  const std::filesystem::path rel_out = cfg_dir / "rel_out";
-  std::filesystem::create_directories(rel_out);
-  const std::filesystem::path cfg_spef = rel_out / "rel.spef";
-  {
-    std::ofstream s(cfg_spef);
-    s << "*SPEF \"IEEE 1481-1998\"\n*DESIGN \"rel\"\n*DIVIDER /\n*DELIMITER :\n*BUS_DELIMITER []\n"
-         "*T_UNIT 1.0 NS\n*C_UNIT 1.0 FF\n*R_UNIT 1.0 OHM\n*L_UNIT 1.0 HENRY\n*PORTS\n*D_NET sig_$x 1.0\n*CAP\n*RES\n*END\n";
-  }
-  const std::filesystem::path cfg_path = cfg_dir / "rcx.json";
-  {
-    std::ofstream s(cfg_path);
-    s << "{\"output\": \"rel_out\"}\n";
-  }
-  const std::filesystem::path saved_cwd = std::filesystem::current_path();
-  struct CwdRestorer {
-    std::filesystem::path prev;
-    ~CwdRestorer()
-    {
-      std::error_code ec;
-      std::filesystem::current_path(prev, ec);
+  for (const int32_t gap : {0, 1}) {
+    InterfaceFixture fixture;
+    fixture.prepare();
+    fixture.init();
+    auto& database = RCXDM.getDatabase();
+    auto& net = database.get_layout_data().get_net_list().front();
+    const auto layer = net.get_segment_list().front().get_layer_idx();
+    for (const int32_t x : {2200, 2400 + gap}) {
+      Via via;
+      via.set_via_name("V12");
+      via.set_point(GTLPointInt(x, 2000));
+      via.set_bottom_layer_shape(LayerShape(layer, GTLRectInt(x - 100, 1950, x + 100, 2050)));
+      via.set_cut_layer_shape(LayerShape(layer + 1, GTLRectInt(x - 20, 1980, x + 20, 2020)));
+      via.set_top_layer_shape(LayerShape(layer + 2, GTLRectInt(x - 30, 1970, x + 30, 2030)));
+      net.get_via_list().push_back(std::move(via));
     }
-  } restorer{saved_cwd};
-  std::filesystem::current_path(fixture.directory());
-  require(ircx::sanitizeSPEFOutputsForConfig(cfg_path), "sanitizeSPEFOutputsForConfig failed");
-  std::ifstream cfg_in(cfg_spef);
-  std::string cfg_line;
-  bool saw_escaped_sig = false;
-  while (std::getline(cfg_in, cfg_line)) {
-    require(cfg_line != "*PORTS", "config-relative sanitizer missed empty *PORTS");
-    saw_escaped_sig |= (cfg_line == "*D_NET sig_\\$x 1.0");
+
+    TopoBuilder::initInst();
+    RCXTB.build();
+    TopoBuilder::destroyInst();
+    auto& pool = database.get_topo_pool();
+    const auto edges = pool.get_net_edge_list(0);
+    if (gap > 0) {
+      require(edges.size() == 3, "via enclosures with a positive gap must not conduct");
+      continue;
+    }
+    require(edges.size() == 4, "via enclosures with a shared face must contribute one conducting edge");
+    require(edges[1].get_is_wire() && edges[1].get_shape() == GTLRectInt(2200, 1950, 2400, 2050),
+            "the connection must lie within the two enclosures");
+    require(edges[1].get_start_node_idx() == edges[2].get_end_node_idx() && edges[1].get_end_node_idx() == edges[3].get_end_node_idx(),
+            "the wire must connect the two vias on the touching layer");
   }
-  require(saw_escaped_sig, "config-relative sanitizer failed to escape relative output dir SPEF");
 }
 
-void checkSpefWriter(bool check_names)
+void checkOffsetPinToViaContact()
 {
-  InterfaceFixture fixture;
-  fixture.prepare();
-  fixture.init();
-  RCXI.runRCX();
-  auto& database = RCXDM.getDatabase();
-  const auto path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
-  auto write_spef = [&]() {
-    ircx::SPEFWriter::initInst();
-    ircx::SPEFWriter::getInst().write();
-    ircx::SPEFWriter::destroyInst();
-    std::ifstream in(path);
-    require(in.is_open(), "writer did not produce SPEF");
-    return std::string(std::istreambuf_iterator<char>(in), {});
-  };
+  for (const int32_t shift : {0, -40}) {
+    InterfaceFixture fixture;
+    fixture.prepare();
+    fixture.init();
+    auto& database = RCXDM.getDatabase();
+    auto& net = database.get_layout_data().get_net_list().front();
+    const auto layer = net.get_segment_list().front().get_layer_idx();
+    Pin pin;
+    pin.set_pin_name("offset_landing");
+    pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(1880, 975, 2120, 1300));
+    net.get_pin_list().push_back(std::move(pin));
+    const auto x = 1850 + shift;
+    Via via;
+    via.set_via_name("V12");
+    via.set_point(GTLPointInt(x, 1150));
+    via.set_bottom_layer_shape(LayerShape(layer, GTLRectInt(x - 50, 1100, x + 50, 1200)));
+    via.set_cut_layer_shape(LayerShape(layer + 1, GTLRectInt(x - 20, 1130, x + 20, 1170)));
+    via.set_top_layer_shape(LayerShape(layer + 2, GTLRectInt(x - 30, 1120, x + 30, 1180)));
+    net.get_via_list().push_back(std::move(via));
 
-  if (check_names) {
-    auto nodes = database.get_topo_pool().get_net_node_list(0);
-    require(nodes.size() == 2, "writer fixture needs two nodes");
-    nodes[0].set_pin_name(R"(port\:1)");
-    nodes[1].set_pin_name(R"(u\.x:B[3])");
-    auto& names = database.get_spef_name_data();
-    names.get_port_name_list().push_back(R"(port\:1)");
-    names.get_port_direction_list().push_back(ircx::Direction::kInput);
-    ircx::Pin pin;
-    pin.set_pin_name(R"(u\.x:B[3])");
-    pin.set_direction(ircx::Direction::kInput);
-    database.get_layout_data().get_net_list()[0].get_pin_list().push_back(pin);
-    const std::string text = write_spef();
-    require(text.find("*I u\\.x:B[3] I") != std::string::npos, "writer changed an unmapped bus pin into a scalar name");
-    spef::SpefReader reader;
-    require(reader.read(path.string()), "cannot read writer pin names");
-    reader.expandName();
-    const auto& connections = reader.getSpefFile()->nets.at(0).conns;
-    require(connections.size() == 2 && connections[0].conn_type == spef::ConnectionType::kExternal
-                && connections[0].pin_port_name == "port:1" && connections[1].pin_port_name == "u.x:B[3]",
-            "writer treated an escaped colon in a port as a pin delimiter");
-  } else {
-    auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, 0));
-    require(ground.size() == 1, "writer fixture needs one capacitance edge");
-    ground[0] = 2.0;
-    const std::string nonempty = write_spef();
-    require(nonempty.find("\n*CAP\n") != std::string::npos && nonempty.find("\n*RES\n") != std::string::npos,
-            "writer omitted a nonempty CAP or RES section");
-    ground[0] = 0.0;
-    const std::string zero_cap = write_spef();
-    require(zero_cap.find("\n*CAP\n") == std::string::npos && zero_cap.find("\n*RES\n") != std::string::npos,
-            "writer emitted an empty CAP section or dropped a nonempty RES section");
-    const auto old_nodes = database.get_topo_pool().get_net_node_list(0);
-    std::vector<ircx::TopoNode> nodes(old_nodes.begin(), old_nodes.end());
-    ircx::TopoPool isolated;
-    isolated.add_net(std::move(nodes), {});
-    database.get_topo_pool() = std::move(isolated);
-    const std::string no_edges = write_spef();
-    require(no_edges.find("\n*D_NET ") != std::string::npos && no_edges.find("\n*CAP\n") == std::string::npos
-                && no_edges.find("\n*RES\n") == std::string::npos,
-            "writer emitted empty CAP/RES sections for a net without edges");
+    TopoBuilder::initInst();
+    RCXTB.build();
+    TopoBuilder::destroyInst();
+    auto& pool = database.get_topo_pool();
+    const auto edges = pool.get_net_edge_list(0);
+    if (shift != 0) {
+      require(edges.size() == 2, "a separated offset terminal and via enclosure cannot conduct");
+      continue;
+    }
+    require(edges.size() == 4, "the offset terminal and via enclosure must connect through their shared metal");
+    const auto& tap = edges[1];
+    const auto& stem = edges[2];
+    require(tap.get_shape() == GTLRectInt(1850, 1100, 2000, 1200) && stem.get_shape() == GTLRectInt(1880, 1000, 2120, 1150),
+            "the two legs must stay inside the placed pin and via geometries");
+    require(edges[0].get_end_node_idx() == stem.get_start_node_idx() && stem.get_end_node_idx() == tap.get_end_node_idx()
+                && tap.get_start_node_idx() == edges[3].get_end_node_idx(),
+            "the offset connection must join the original terminal and via");
   }
-  RCXI.destroyRCX();
 }
 
 void checkMissingDatabase(bool has_lef, bool has_def, bool retry = false)
@@ -694,10 +403,11 @@ void checkMissingDatabase(bool has_lef, bool has_def, bool retry = false)
   }
 }
 
-}  // namespace
+}  // namespace ircx::test
 
 int main(int argc, char** argv)
 {
+  using namespace ircx::test;
   try {
     require(setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1) == 0, "cannot enable exception error reporting");
     for (const char* name : {"IRCX_MULTI_MODE", "IRCX_MULTI_RANK", "IRCX_PATTERN_GRID", "IRCX_PATTERN_TABLE", "IRCX_MULTI_OUTPUT",
@@ -705,8 +415,21 @@ int main(int argc, char** argv)
     const std::string scenario = argc > 1 ? argv[1] : "extract";
     if (scenario == "extract") {
       checkExtraction();
+    } else if (scenario == "interior_via") {
+      checkViaAtInteriorRoutePoint();
+      checkViaEnclosureFace();
+    } else if (scenario == "pin_via_contact") {
+      checkPinToViaContact();
+      checkOffsetPinToViaContact();
+    } else if (scenario == "touching_routes") {
+      checkTouchingRoutes();
+      checkDuplicateContacts();
+      checkMergedRouteLoop();
+    } else if (scenario == "grid_partitioned_etch") {
+      checkPartitionedCapacitance();
     } else if (scenario == "grid_capacitive_etch" || scenario == "grid_invalid_resistive_etch"
-               || scenario == "grid_expanding_resistive_etch") {
+               || scenario == "grid_invalid_capacitive_width" || scenario == "grid_invalid_capacitive_gap"
+               || scenario == "grid_expanding_resistive_etch" || scenario == "grid_scaled_geometry" || scenario == "grid_invalid_taper") {
       checkGridGeometry(scenario);
     } else if (scenario.starts_with("captab_")) {
       checkPatternGridInput(scenario.substr(7));
