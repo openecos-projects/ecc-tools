@@ -39,6 +39,12 @@ foreach(suite process_parser process_evaluator spatial_process)
   ircx_test_case(ircx_${suite}_test ircx_${suite}_test "process;unit")
 endforeach()
 
+find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  ircx_test_case(ircx_native_fixture_test "${Python3_EXECUTABLE}" python
+    -B -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}" -p test_native_fixture.py -v)
+endif()
+
 if(NOT TARGET ircx_interface)
   return()
 endif()

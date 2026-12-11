@@ -21,6 +21,16 @@ ctest --test-dir build -L ircx --output-on-failure
 ctest --test-dir build -R '^ircx_resistance_' --output-on-failure
 ```
 
+The native fixture tests use Python's standard library:
+
+```sh
+python3 -B -m unittest discover -s src/operation/iRCX/test -p test_native_fixture.py -v
+```
+
+CTest registers these tests when a Python 3 interpreter is available. They
+check configuration, fixed-table generation and the nonzero RC assertions.
+The GCD native smoke runs the module helper with actual extraction.
+
 ## Coverage and ownership
 
 | Files | Essential regressions | CTest labels |
@@ -35,11 +45,19 @@ ctest --test-dir build -R '^ircx_resistance_' --output-on-failure
 | `RCXInterfaceSPEFTest.cpp`, `RCXSPEFTest.cpp` | Writer sections, escaping, sanitization and reader interoperability | `integration` |
 | `RCXResistanceGeometryTest.cpp` | Wire/via resistance, scale, invalid geometry and error reporting | `integration` |
 | `RCXResistanceProcessTest.cpp`, `RCXResistanceIntervalTest.cpp` | Process configuration and interval/density integration | `integration` |
+| `native_fixture.py`, `test_native_fixture.py` | Synthetic process inputs and native smoke output checks | `python` |
 
 All entries also carry the `ircx` label. Existing executable and scenario names
 remain available; `ircx_tests` builds every C++ test registered for that build.
 Assertions stay enabled in Release builds. Each CTest entry has its own working
 directory; file fixtures use `support/TestSupport.hpp` for automatic cleanup.
+
+## Native smoke fixtures
+
+`fixtures/native/nominal.itf` and `layers.map` define a synthetic seven-layer
+stack. `native_fixture.py` generates the P-grid in the test work directory from
+fixed widths, gaps and coefficients. The generated table is independent of
+the design and reference SPEF and checks extraction behavior.
 
 ## Add a regression
 

@@ -228,8 +228,6 @@ def _rewrite_value(
         return str(roots.pdk_root / value.removeprefix("./icsprout55-pdk/"))
     if value.startswith("./fixtures/gcd/"):
         return str(roots.fixture_root / value.removeprefix("./fixtures/gcd/"))
-    if value.startswith("./fixtures/rcx/"):
-        return str(roots.repo_root / "test" / value.removeprefix("./"))
     if value == "./fixtures/gcd/config/gcd.sdc":
         return str(roots.fixture_root / "config" / "gcd.sdc")
     if value == "./output":
