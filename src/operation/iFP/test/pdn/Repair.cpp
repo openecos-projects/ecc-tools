@@ -21,10 +21,10 @@
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "Fixtures.hpp"
 #include "PDNGenerator.hpp"
 #include "Utility.hpp"
 #include "idm.h"
-#include "test_pdn_fixtures.hpp"
 
 namespace ifp {
 

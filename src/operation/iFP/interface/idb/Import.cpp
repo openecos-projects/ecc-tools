@@ -14,16 +14,21 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+
 #include <algorithm>
 #include <fstream>
 #include <set>
 
+#include "Config.hpp"
 #include "DataManager.hpp"
-#include "FPIdbSupply.hpp"
 #include "FPInterface.hpp"
+#include "IdbNet.h"
 #include "IdbObs.h"
 #include "IdbOrientTransform.h"
+#include "IdbPins.h"
 #include "IdbSite.h"
+#include "IdbSpecialNet.h"
+#include "IdbTerm.h"
 #include "IdbUnits.h"
 #include "Logger.hpp"
 #include "idm.h"
@@ -32,6 +37,20 @@
 namespace ifp {
 
 namespace {
+
+bool isConfiguredSupply(const Config& config, const std::string& name)
+{
+  return !name.empty()
+         && (name == config.core_power_net || name == config.core_ground_net
+             || std::any_of(config.pg_connect_list.begin(), config.pg_connect_list.end(),
+                            [&](const PGGlobalConnect& rule) { return rule.get_net_name() == name; }));
+}
+
+bool isSupplyNet(const idb::IdbSpecialNet& net, const Config& config)
+{
+  return net.get_connect_type() == idb::IdbConnectType::kPower || net.get_connect_type() == idb::IdbConnectType::kGround
+         || isConfiguredSupply(config, net.get_net_name());
+}
 
 bool isCornerMaster(idb::IdbCellMaster& master)
 {
@@ -493,13 +512,13 @@ void FPInterface::wrapNetList()
     net.set_ground(regular->is_ground());
     std::set<idb::IdbPin*> seen;
     append_pins(net, regular->get_instance_pin_list(), regular->get_io_pins(), seen);
-    if (auto* supply = special_nets->find_net(net.get_name()); supply != nullptr && detail::isSupplyNet(*supply, FPDM.getConfig())) {
+    if (auto* supply = special_nets->find_net(net.get_name()); supply != nullptr && isSupplyNet(*supply, FPDM.getConfig())) {
       append_supply(net, supply, seen);
     }
   }
 
   for (auto* supply : special_nets->get_net_list()) {
-    if (!detail::isSupplyNet(*supply, FPDM.getConfig()) || design->get_net_list()->find_net(supply->get_net_name()) != nullptr) {
+    if (!isSupplyNet(*supply, FPDM.getConfig()) || design->get_net_list()->find_net(supply->get_net_name()) != nullptr) {
       continue;
     }
     Net& net = nets.emplace_back();
@@ -507,6 +526,18 @@ void FPInterface::wrapNetList()
     std::set<idb::IdbPin*> seen;
     append_supply(net, supply, seen);
   }
+}
+
+bool FPInterface::isPGIOPin(idb::IdbPin& pin, const Config& config)
+{
+  if (auto* special = pin.get_special_net(); special != nullptr) {
+    auto* term = pin.get_term();
+    if (isSupplyNet(*special, config) || (term != nullptr && (term->is_power() || term->is_ground()))) {
+      return true;
+    }
+  }
+  auto* regular = pin.get_net();
+  return regular != nullptr && isConfiguredSupply(config, regular->get_net_name());
 }
 
 void FPInterface::wrapIOPinList()
@@ -521,7 +552,7 @@ void FPInterface::wrapIOPinList()
     io_pin.set_coord(idb_pin->get_average_coordinate()->get_x(), idb_pin->get_average_coordinate()->get_y());
     io_pin.set_offset(idb_term->get_average_position().get_x(), idb_term->get_average_position().get_y());
     io_pin.set_port_exist(idb_term->is_port_exist());
-    io_pin.set_special_net(detail::isPGIOPin(*idb_pin, FPDM.getConfig()));
+    io_pin.set_special_net(isPGIOPin(*idb_pin, FPDM.getConfig()));
     io_pin.set_placed(idb_term->is_placed());
     io_pin.set_fixed(idb_term->get_placement_status() == idb::IdbPlacementStatus::kFixed);
     idb_pin->set_bounding_box();

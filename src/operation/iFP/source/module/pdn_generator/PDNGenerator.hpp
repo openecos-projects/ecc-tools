@@ -22,10 +22,8 @@
 #include "IOPin.hpp"
 #include "Instance.hpp"
 #include "InstancePinShape.hpp"
-#include "PGConnectivity.hpp"
 #include "PGModel.hpp"
 #include "PGNet.hpp"
-#include "PGRepairGroup.hpp"
 #include "PGSegment.hpp"
 #include "PlanarCoord.hpp"
 #include "PlanarRect.hpp"
@@ -36,6 +34,8 @@ namespace ifp {
 #define FPPG (ifp::PDNGenerator::getInst())
 
 struct PGAlignmentIndex;
+struct PGConnectivity;
+struct PGRepairGroup;
 class PGGeometryIndex;
 
 class PDNGenerator

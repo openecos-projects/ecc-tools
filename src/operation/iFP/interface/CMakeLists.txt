@@ -8,10 +8,9 @@ endif()
 
 add_library(ifp_interface
     ${IFP_INTERFACE}/FPInterface.cpp
-    ${IFP_INTERFACE}/FPConfigParser.cpp
-    ${IFP_INTERFACE}/FPIdbImporter.cpp
-    ${IFP_INTERFACE}/FPIdbExporter.cpp
-    ${IFP_INTERFACE}/FPPGViaAdapter.cpp
+    ${IFP_INTERFACE}/idb/Import.cpp
+    ${IFP_INTERFACE}/idb/Export.cpp
+    ${IFP_INTERFACE}/idb/Vias.cpp
 )
 
 target_link_libraries(ifp_interface

@@ -32,6 +32,7 @@ class IdbInstance;
 class IdbLayout;
 class IdbLayerCut;
 class IdbLayerRouting;
+class IdbPin;
 class IdbSpecialWire;
 class IdbVia;
 enum class IdbConnectDirection : uint8_t;
@@ -42,6 +43,7 @@ enum class IdbOrient : uint8_t;
 
 namespace ifp {
 
+class Config;
 class Instance;
 class InstancePinShape;
 class PGSegment;
@@ -196,6 +198,7 @@ class FPInterface
   static std::vector<MacroPlacement> parseMacroPlacements(const std::string& path, int32_t dbu, bool debug_format);
   static int32_t checkedMicronDBU();
   static void validateMicronRanges(int32_t dbu);
+  static bool isPGIOPin(idb::IdbPin& pin, const Config& config);
   void inputMacroPlacement(const std::string& macro_place_file_path);
 };
 

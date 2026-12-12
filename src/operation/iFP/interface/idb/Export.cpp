@@ -14,19 +14,423 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
-#include <algorithm>
-#include <set>
 
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "Config.hpp"
+#include "Core.hpp"
 #include "DataManager.hpp"
-#include "FPIdbPinWriter.hpp"
-#include "FPIdbPlacementWriter.hpp"
+#include "Database.hpp"
 #include "FPInterface.hpp"
+#include "IOCellPlacer.hpp"
+#include "IdbDesign.h"
 #include "IdbHalo.h"
+#include "IdbLayout.h"
+#include "IdbObs.h"
+#include "IdbPins.h"
+#include "IdbTrackGrid.h"
+#include "Instance.hpp"
 #include "Logger.hpp"
+#include "Track.hpp"
 #include "Utility.hpp"
 #include "idm.h"
+#include "json.hpp"
 
 namespace ifp {
+
+namespace {
+
+struct PGIOPinPlan
+{
+  std::string name;
+  PGNetType type;
+  std::vector<IOPort> ports;
+};
+
+inline std::set<std::string> nonPowerPadMasters(const Config& config)
+{
+  std::set<std::string> excluded;
+  if (config.io_cell_definition_file.empty()) {
+    return excluded;
+  }
+  std::ifstream stream(config.io_cell_definition_file);
+  if (!stream) {
+    FPLOG.error(Loc::current(), "Cannot read IO cell definition '", config.io_cell_definition_file, "'.");
+  }
+  nlohmann::json definition;
+  stream >> definition;
+  for (const auto* key : {"ring_cells", "filler_masters"}) {
+    for (const auto& member : definition.value(key, nlohmann::json::array())) {
+      excluded.insert(member.at("master").get<std::string>());
+    }
+  }
+  if (definition.contains("corner")) {
+    excluded.insert(definition.at("corner").at("master").get<std::string>());
+  }
+  return excluded;
+}
+
+template <typename IsPGPin>
+std::vector<PGIOPinPlan> planPGIOPins(const Config& config, const Database& database, idb::IdbDesign& design, idb::IdbLayout& layout, IsPGPin&& is_pg_io_pin)
+{
+  if (config.io_placer_mode != IOPlacerMode::kIOCell || database.get_pg_net_list().empty()) {
+    return {};
+  }
+
+  const auto excluded_masters = nonPowerPadMasters(config);
+  using PadTerminals = std::map<std::pair<std::string, std::string>, const Instance*>;
+  std::map<std::string, PadTerminals> pads_by_net;
+  auto add_pad = [&](const std::string& net, const Instance& instance, const std::string& pin) {
+    const auto master = database.get_cell_master_map().find(instance.get_master_name());
+    if (!instance.get_placed() || instance.is_delete_instance() || instance.get_macro() || pin.empty() || instance.get_name().starts_with("IO_RING_")
+        || instance.get_name().starts_with("IO_CORNER_") || instance.get_name().starts_with("IO_FILL_") || excluded_masters.contains(instance.get_master_name())
+        || master == database.get_cell_master_map().end() || !master->second.get_pad() || master->second.get_pad_filler() || master->second.get_spacer()
+        || master->second.get_corner()) {
+      return;
+    }
+    pads_by_net[net].emplace(std::make_pair(instance.get_name(), pin), &instance);
+  };
+
+  for (const auto& instance : database.get_instance_list()) {
+    if (!instance.get_io_cell_net_name().empty()) {
+      add_pad(instance.get_io_cell_net_name(), instance, instance.get_io_cell_pin_name());
+    }
+  }
+  using Terminal = std::pair<std::string, std::string>;
+  std::map<std::string, std::set<Terminal>> explicit_pins;
+  for (const auto& net : database.get_net_list()) {
+    for (const auto& pin : net.get_net_pin_list()) {
+      if (!pin.get_io() && net.get_pdn()) {
+        explicit_pins[net.get_name()].emplace(pin.get_instance_name(), pin.get_pin_name());
+      }
+    }
+  }
+
+  std::vector<PGIOPinPlan> plans;
+  std::set<std::string> names;
+  for (const auto& net : database.get_pg_net_list()) {
+    const auto& name = net.get_name();
+    const auto& wildcards = net.get_instance_pin_name_list();
+    for (const auto& [instance_name, pin] : net.get_instance_pins()) {
+      const auto idx = database.get_instance_name_to_idx_map().find(instance_name);
+      if (idx == database.get_instance_name_to_idx_map().end()) {
+        continue;
+      }
+      const auto& instance = database.get_instance_list().at(idx->second);
+      if ((instance.get_io_cell_net_name().empty() || instance.get_io_cell_net_name() == name)
+          && (std::find(wildcards.begin(), wildcards.end(), pin) == wildcards.end() || explicit_pins[name].contains({instance_name, pin}))) {
+        add_pad(name, instance, pin);
+      }
+    }
+    auto& pads = pads_by_net[name];
+    PGIOPinPlan plan{name, net.get_type(), {}};
+    for (const auto& [terminal, pad] : pads) {
+      const auto& master = database.get_cell_master_map().at(pad->get_master_name());
+      auto port = IOCellPlacer::buildEmbeddedPadPort(*pad, master.get_pg_pin_shapes(), terminal.second, /*prefer_non_core_port=*/true);
+      if (!port) {
+        FPLOG.warn(Loc::current(), "No routing access rectangle for PG pin '", name, "' on PAD '", terminal.first, "/", terminal.second, "'.");
+        continue;
+      }
+      auto* layer = layout.get_layers()->find_layer(port->get_layer_name());
+      if (layer == nullptr || !layer->is_routing()) {
+        FPLOG.error(Loc::current(), "Unknown routing layer '", port->get_layer_name(), "' for PG pin '", name, "'.");
+      }
+      plan.ports.push_back(*port);
+    }
+    if (plan.ports.empty()) {
+      continue;
+    }
+    if (!names.insert(name).second) {
+      FPLOG.error(Loc::current(), "Duplicate PG IO pin '", name, "'.");
+    }
+    if (auto* existing = design.get_io_pin_list()->find_pin(name); existing != nullptr && !is_pg_io_pin(*existing)) {
+      FPLOG.error(Loc::current(), "PG IO pin '", name, "' collides with a signal IO pin.");
+    }
+    plans.push_back(std::move(plan));
+  }
+  return plans;
+}
+
+inline void writePGIOPin(idb::IdbDesign& design, idb::IdbLayout& layout, idb::IdbSpecialNet& net, const PGIOPinPlan& plan)
+{
+  const auto& name = plan.name;
+  if (auto* existing = design.get_io_pin_list()->find_pin(name); existing != nullptr) {
+    design.removeIoPinSafe(existing);
+  }
+  auto* pin = design.createOrFindIoPin(name, idb::IdbCreatePolicy::kErrorIfExists);
+  if (pin == nullptr) {
+    FPLOG.error(Loc::current(), "Cannot create PG physical IO pin '", name, "'.");
+  }
+  pin->set_as_io();
+  pin->set_net_name(name);
+  pin->set_orient(idb::IdbOrient::kN_R0);
+  auto* term = pin->get_term();
+  if (term == nullptr) {
+    term = pin->set_term(nullptr);
+  }
+  term->set_name(name);
+  term->set_direction(idb::IdbConnectDirection::kInOut);
+  term->set_type(plan.type == PGNetType::kPower ? idb::IdbConnectType::kPower : idb::IdbConnectType::kGround);
+  term->set_special(true);
+  term->set_has_port(true);
+  term->set_placement_status_fix();
+
+  for (const auto& port : plan.ports) {
+    auto* idb_port = term->add_port();
+    idb_port->set_orient(idb::IdbOrient::kN_R0);
+    idb_port->set_placement_status_fix();
+    auto* shape = idb_port->add_layer_shape();
+    shape->set_type_rect();
+    shape->set_layer(layout.get_layers()->find_layer(port.get_layer_name()));
+    shape->add_rect(port.get_ll_x() - port.get_x(), port.get_ll_y() - port.get_y(), port.get_ur_x() - port.get_x(), port.get_ur_y() - port.get_y());
+    idb_port->set_coordinate(port.get_x(), port.get_y());
+  }
+  const auto& anchor = plan.ports.front();
+  pin->set_location(anchor.get_x(), anchor.get_y());
+  pin->set_average_coordinate(anchor.get_x(), anchor.get_y());
+  pin->set_bounding_box();
+  if (!design.connectPinToSpecialNet(pin, &net)) {
+    FPLOG.error(Loc::current(), "Cannot bind PG physical IO pin '", name, "' to its special net.");
+  }
+  FPLOG.info(Loc::current(), "Created PG physical IO pin '", name, "' with ", plan.ports.size(), " port(s).");
+}
+
+inline void updateAuxiliarySites(idb::IdbSites& sites, const Core& core)
+{
+  auto select = [&](const std::string& preferred, idb::IdbSite* existing, idb::IdbSiteClass site_class) -> idb::IdbSite* {
+    if (auto* site = sites.find_site(preferred); site != nullptr && site->get_site_class() == site_class) {
+      return site;
+    }
+    if (existing != nullptr && existing->get_site_class() == site_class) {
+      return existing;
+    }
+    for (auto* site : sites.get_site_list()) {
+      if (site->get_site_class() == site_class) {
+        return site;
+      }
+    }
+    return nullptr;
+  };
+  if (auto* io_site = select(core.get_io_site_name(), sites.get_io_site(), idb::IdbSiteClass::kPad); io_site != nullptr) {
+    sites.set_io_site(io_site);
+  }
+  if (auto* corner = select(core.get_corner_site_name(), sites.get_corner_site(), idb::IdbSiteClass::kCorner); corner != nullptr) {
+    sites.set_corener_site(corner);
+  }
+}
+
+inline idb::IdbSpecialWire* replacementPGWire(idb::IdbSpecialNetList& nets, std::map<std::string, idb::IdbSpecialWire*>& wires, const std::string& name)
+{
+  if (const auto found = wires.find(name); found != wires.end()) {
+    return found->second;
+  }
+  auto* net = nets.find_net(name);
+  if (net == nullptr) {
+    FPLOG.error(Loc::current(), "PG geometry references undeclared net '", name, "'.");
+  }
+  if (wires.empty() && nets.get_segment_array_num() > 0) {
+    nets.clear_edge_list();
+  }
+  net->get_wire_list()->reset();
+  return wires.emplace(name, nets.generateWire(name)).first->second;
+}
+
+inline void replaceTrackGrids(idb::IdbLayout& layout, const std::vector<Track>& tracks)
+{
+  struct Grid
+  {
+    idb::IdbLayerRouting* layer;
+    idb::IdbTrackDirection direction;
+    int32_t start;
+    int32_t pitch;
+    uint32_t count;
+  };
+  std::vector<Grid> replacements;
+  std::set<idb::IdbLayer*> replaced_layers;
+  auto* die = layout.get_die();
+  const int64_t width = static_cast<int64_t>(die->get_urx()) - die->get_llx();
+  const int64_t height = static_cast<int64_t>(die->get_ury()) - die->get_lly();
+  for (const auto& track : tracks) {
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->find_layer(track.get_layer_name()));
+    if (layer == nullptr) {
+      FPLOG.error(Loc::current(), "Cannot regenerate tracks for unknown routing layer '", track.get_layer_name(), "'.");
+    }
+    auto add_grid = [&](idb::IdbTrackDirection direction, int32_t origin, int64_t span, int32_t offset, int32_t pitch) {
+      if (pitch <= 0 || offset < 0 || span < 0) {
+        FPLOG.error(Loc::current(), "Invalid track pitch, offset, or die span for '", track.get_layer_name(), "'.");
+      }
+      const int64_t start = static_cast<int64_t>(origin) + offset;
+      const int64_t count = offset < span ? (span - 1 - offset) / pitch + 1 : 0;
+      const int64_t last = count > 0 ? start + (count - 1) * pitch : start;
+      if (start < std::numeric_limits<int32_t>::min() || last > std::numeric_limits<int32_t>::max() || count > std::numeric_limits<int32_t>::max()) {
+        FPLOG.error(Loc::current(), "Tracks on '", track.get_layer_name(), "' exceed the supported DBU range.");
+      }
+      replacements.push_back({layer, direction, static_cast<int32_t>(start), pitch, static_cast<uint32_t>(count)});
+    };
+    add_grid(idb::IdbTrackDirection::kDirectionX, die->get_llx(), width, track.get_x_offset(), track.get_x_pitch());
+    add_grid(idb::IdbTrackDirection::kDirectionY, die->get_lly(), height, track.get_y_offset(), track.get_y_pitch());
+    replaced_layers.insert(layer);
+  }
+  if (replaced_layers.empty()) {
+    return;
+  }
+
+  // A DEF TRACKS statement can reference several layers. Keep its untouched layers and their back references.
+  auto* track_list = layout.get_track_grid_list();
+  auto& existing = track_list->get_track_grid_list();
+  for (auto it = existing.begin(); it != existing.end();) {
+    auto* grid = *it;
+    const auto layers = grid->get_layer_list();
+    if (std::none_of(layers.begin(), layers.end(), [&](auto* layer) { return replaced_layers.contains(layer); })) {
+      ++it;
+      continue;
+    }
+    for (auto* layer : layers) {
+      auto* routing = dynamic_cast<idb::IdbLayerRouting*>(layer);
+      if (routing != nullptr) {
+        std::erase(routing->get_track_grid_list(), grid);
+      }
+    }
+    auto remaining = layers;
+    std::erase_if(remaining, [&](auto* layer) { return replaced_layers.contains(layer); });
+    if (remaining.empty()) {
+      delete grid;
+      it = existing.erase(it);
+      continue;
+    }
+    auto* replacement = new idb::IdbTrackGrid;
+    *replacement->get_track() = *grid->get_track();
+    replacement->set_track_number(grid->get_track_num());
+    for (auto* layer : remaining) {
+      replacement->add_layer_list(layer);
+      if (auto* routing = dynamic_cast<idb::IdbLayerRouting*>(layer); routing != nullptr) {
+        routing->add_track_grid(replacement);
+      }
+    }
+    delete grid;
+    *it++ = replacement;
+  }
+  for (const auto& spec : replacements) {
+    auto* grid = track_list->add_track_grid();
+    grid->add_layer_list(spec.layer);
+    spec.layer->add_track_grid(grid);
+    grid->get_track()->set_direction(spec.direction);
+    grid->get_track()->set_pitch(spec.pitch);
+    grid->get_track()->set_start(spec.start);
+    grid->set_track_number(spec.count);
+  }
+}
+
+inline void bindIOPowerTerminal(idb::IdbDesign& design, idb::IdbInstance& idb_instance, const Instance& instance)
+{
+  const auto& name = instance.get_io_cell_net_name();
+  const auto& term = instance.get_io_cell_pin_name();
+  if (name.empty() || term.empty()) {
+    return;
+  }
+  auto* pin = idb_instance.get_pin_by_term(term);
+  auto* special = design.get_special_net_list()->find_net(name);
+  if (pin == nullptr || (pin->get_net() != nullptr && pin->get_net()->get_net_name() != name)
+      || (special != nullptr ? !design.connectPinToSpecialNet(pin, special) : !design.connectInstancePinToNet(instance.get_name(), term, name))) {
+    FPLOG.error(Loc::current(), "Cannot bind IO power terminal '", instance.get_name(), "/", term, "' to '", name, "'.");
+  }
+}
+
+inline void placeIOInstance(idb::IdbDesign& design, Instance& instance, idb::IdbOrient orient)
+{
+  auto* existing = design.get_instance_list()->find_instance(instance.get_name());
+  if (existing == nullptr) {
+    FPLOG.error(Loc::current(), "Cannot find IO instance '", instance.get_name(), "'.");
+  }
+  if (existing->get_cell_master() == nullptr || existing->get_cell_master()->get_name() != instance.get_master_name()) {
+    if (instance.is_from_netlist() || !existing->is_physical()) {
+      FPLOG.error(Loc::current(), "Cannot replace the master of netlist instance '", instance.get_name(), "'.");
+    }
+    if (!design.replaceInstanceMaster(instance.get_name(), instance.get_master_name(), /*preserve_connection=*/true)) {
+      FPLOG.error(Loc::current(), "Cannot replace master for IO instance '", instance.get_name(), "'.");
+    }
+  }
+  if (orient == idb::IdbOrient::kNone) {
+    orient = idb::IdbOrient::kN_R0;
+  }
+  if (!design.placeInstance(instance.get_name(), instance.get_x(), instance.get_y(), orient,
+                            instance.get_fixed() ? idb::IdbPlacementStatus::kFixed : idb::IdbPlacementStatus::kPlaced)) {
+    FPLOG.error(Loc::current(), "Cannot place IO instance '", instance.get_name(), "'.");
+  }
+  if (!instance.is_from_netlist()) {
+    bindIOPowerTerminal(design, *existing, instance);
+  }
+  instance.set_placement_updated(false);
+}
+
+inline std::array<int32_t, 4> haloExtensions(const Instance& instance, const PlanarRect& halo)
+{
+  const auto& bounds = instance.get_bounding_rect();
+  const std::array<int64_t, 4> extensions
+      = {static_cast<int64_t>(bounds.get_ll_x()) - halo.get_ll_x(), static_cast<int64_t>(bounds.get_ll_y()) - halo.get_ll_y(),
+         static_cast<int64_t>(halo.get_ur_x()) - bounds.get_ur_x(), static_cast<int64_t>(halo.get_ur_y()) - bounds.get_ur_y()};
+  std::array<int32_t, 4> result{};
+  for (size_t index = 0; index < extensions.size(); ++index) {
+    if (extensions[index] < 0 || extensions[index] > std::numeric_limits<int32_t>::max()) {
+      FPLOG.error(Loc::current(), "Invalid halo for macro '", instance.get_name(), "'.");
+    }
+    result[index] = static_cast<int32_t>(extensions[index]);
+  }
+  return result;
+}
+
+inline idb::IdbLayer* topMacroRoutingLayer(idb::IdbInstance& instance)
+{
+  if (instance.get_cell_master() == nullptr) {
+    return nullptr;
+  }
+  idb::IdbLayer* top_layer = nullptr;
+  auto update_top_routing_layer = [&](idb::IdbLayer* candidate) {
+    if (candidate != nullptr && candidate->is_routing() && (top_layer == nullptr || top_layer->get_order() < candidate->get_order())) {
+      top_layer = candidate;
+    }
+  };
+  for (idb::IdbTerm* term : instance.get_cell_master()->get_term_list()) {
+    if (term == nullptr) {
+      continue;
+    }
+    for (idb::IdbPort* port : term->get_port_list()) {
+      if (port == nullptr) {
+        continue;
+      }
+      for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
+        if (shape != nullptr) {
+          update_top_routing_layer(shape->get_layer());
+        }
+      }
+    }
+  }
+  for (idb::IdbObs* obs : instance.get_cell_master()->get_obs_list()) {
+    if (obs == nullptr) {
+      continue;
+    }
+    for (idb::IdbObsLayer* obs_layer : obs->get_obs_layer_list()) {
+      if (obs_layer != nullptr && obs_layer->get_shape() != nullptr) {
+        update_top_routing_layer(obs_layer->get_shape()->get_layer());
+      }
+    }
+  }
+  for (idb::IdbLayerShape* obs_shape : instance.get_obs_box_list()) {
+    if (obs_shape != nullptr) {
+      update_top_routing_layer(obs_shape->get_layer());
+    }
+  }
+  return top_layer;
+}
+
+}  // namespace
 
 void FPInterface::output()
 {
@@ -154,7 +558,7 @@ void FPInterface::outputCore()
   idb::IdbSites* idb_site_list = idb_layout->get_sites();
   idb::IdbSite* core_site = idb_site_list->find_site(core.get_core_site_name());
   idb_site_list->set_core_site(core_site);
-  detail::updateAuxiliarySites(*idb_site_list, core);
+  updateAuxiliarySites(*idb_site_list, core);
 
   idb_layout->get_core()->set_bounding_box(core.get_ll_x(), core.get_ll_y(), core.get_ur_x(), core.get_ur_y());
 }
@@ -210,7 +614,7 @@ idb::IdbOrient FPInterface::unwrapPlacementOrientation(PlacementOrientation orie
 
 void FPInterface::outputTrackList()
 {
-  detail::replaceTrackGrids(*dmInst->get_idb_layout(), FPDM.getDatabase().get_new_track_list());
+  replaceTrackGrids(*dmInst->get_idb_layout(), FPDM.getDatabase().get_new_track_list());
 }
 
 void FPInterface::outputPGNetList()
@@ -303,9 +707,10 @@ void FPInterface::outputPGIOPinList()
 {
   auto& design = *dmInst->get_idb_design();
   auto& layout = *dmInst->get_idb_layout();
-  for (const auto& plan : detail::planPGIOPins(FPDM.getConfig(), FPDM.getDatabase(), design, layout)) {
+  const auto& config = FPDM.getConfig();
+  for (const auto& plan : planPGIOPins(config, FPDM.getDatabase(), design, layout, [&](idb::IdbPin& pin) { return isPGIOPin(pin, config); })) {
     if (auto* net = design.get_special_net_list()->find_net(plan.name); net != nullptr) {
-      detail::writePGIOPin(design, layout, *net, plan);
+      writePGIOPin(design, layout, *net, plan);
     }
   }
 }
@@ -334,7 +739,7 @@ void FPInterface::outputIOPinList()
   idb::IdbLayout* idb_layout = dmInst->get_idb_layout();
   const Config& config = FPDM.getConfig();
   // Validate the complete set of PG replacements before stripping any pins.
-  static_cast<void>(detail::planPGIOPins(config, FPDM.getDatabase(), *idb_design, *idb_layout));
+  static_cast<void>(planPGIOPins(config, FPDM.getDatabase(), *idb_design, *idb_layout, [&](idb::IdbPin& pin) { return isPGIOPin(pin, config); }));
   std::set<std::string> names;
   for (const auto& pin : FPDM.getDatabase().get_io_pin_list()) {
     if (!names.insert(pin.get_name()).second) {
@@ -351,7 +756,7 @@ void FPInterface::outputIOPinList()
   }
   for (IOPin& io_pin : FPDM.getDatabase().get_io_pin_list()) {
     idb::IdbPin* idb_pin = idb_design->get_io_pin_list()->find_pin(io_pin.get_name());
-    if (idb_pin != nullptr && detail::isPGIOPin(*idb_pin, config)) {
+    if (idb_pin != nullptr && isPGIOPin(*idb_pin, config)) {
       idb_design->removeIoPinSafe(idb_pin);
       continue;
     }
@@ -426,7 +831,7 @@ void FPInterface::outputIOInstancePlacement()
       continue;
     }
     if (instance.is_placement_updated() && !instance.get_macro() && !instance.is_new_instance()) {
-      detail::placeIOInstance(design, instance, unwrapPlacementOrientation(instance.get_orient()));
+      placeIOInstance(design, instance, unwrapPlacementOrientation(instance.get_orient()));
     }
   }
 }
@@ -459,7 +864,7 @@ void FPInterface::outputMacroHalo()
     if (halo_rect == PlanarRect{}) {
       continue;
     }
-    const auto [extend_left, extend_bottom, extend_right, extend_top] = detail::haloExtensions(instance, halo_rect);
+    const auto [extend_left, extend_bottom, extend_right, extend_top] = haloExtensions(instance, halo_rect);
 
     idb::IdbInstance* idb_instance = idb_instance_list->find_instance(instance.get_name());
     if (idb_instance == nullptr) {
@@ -523,7 +928,7 @@ void FPInterface::outputMacroRouteHalo()
     if (halo_rect == PlanarRect{}) {
       continue;
     }
-    const auto [extend_left, extend_bottom, extend_right, extend_top] = detail::haloExtensions(instance, halo_rect);
+    const auto [extend_left, extend_bottom, extend_right, extend_top] = haloExtensions(instance, halo_rect);
     if (extend_left != extend_bottom || extend_left != extend_right || extend_left != extend_top) {
       FPLOG.error(Loc::current(), "The routing halo of macro '", instance.get_name(), "' is asymmetric!");
     }
@@ -534,7 +939,7 @@ void FPInterface::outputMacroRouteHalo()
       continue;
     }
 
-    auto* top_layer = detail::topMacroRoutingLayer(*idb_instance);
+    auto* top_layer = topMacroRoutingLayer(*idb_instance);
     if (top_layer == nullptr || !top_layer->is_routing() || top_layer->get_order() < bottom_layer->get_order()) {
       FPLOG.error(Loc::current(), "Failed to determine a valid top routing layer for macro '", instance.get_name(), "'!");
       continue;
@@ -565,14 +970,14 @@ void FPInterface::outputNewInstanceList()
       if (instance.is_from_netlist() || !existing->is_physical()) {
         FPLOG.error(Loc::current(), "New floorplan instance '", instance.get_name(), "' collides with a netlist instance.");
       }
-      detail::placeIOInstance(design, instance, orient);
+      placeIOInstance(design, instance, orient);
     } else {
       auto* created = design.createInstance(instance.get_name(), instance.get_master_name(), idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed,
                                             orient, instance.get_x(), instance.get_y(), idb::IdbCreatePolicy::kErrorIfExists);
       if (created == nullptr) {
         FPLOG.error(Loc::current(), "Cannot create floorplan instance '", instance.get_name(), "'.");
       }
-      detail::bindIOPowerTerminal(design, *created, instance);
+      bindIOPowerTerminal(design, *created, instance);
     }
     instance.set_new_instance(false);
   }
@@ -590,7 +995,7 @@ void FPInterface::outputPGSegmentList()
     if (!pg_segment.get_generated()) {
       continue;
     }
-    auto* idb_special_wire = detail::replacementPGWire(*nets, wires, pg_segment.get_net_name());
+    auto* idb_special_wire = replacementPGWire(*nets, wires, pg_segment.get_net_name());
     if (pg_segment.get_type() == PGSegmentType::kVia) {
       if (!outputPGVia(idb_special_wire, pg_segment)) {
         FPLOG.error(Loc::current(), "Incomplete PG via stack on '", pg_segment.get_net_name(), "' from '", pg_segment.get_bottom_layer_name(), "' to '",

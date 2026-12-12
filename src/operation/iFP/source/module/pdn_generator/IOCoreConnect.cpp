@@ -13,8 +13,10 @@
 // MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <map>
 #include <numeric>
 #include <set>
@@ -25,7 +27,7 @@
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
-#include "IOCoreGeometry.hpp"
+#include "IOCoreTasks.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PDNGenerator.hpp"
@@ -33,6 +35,155 @@
 #include "Utility.hpp"
 
 namespace ifp {
+
+inline int32_t pinRouteWidth(const InstancePinShape& pin, const RoutingLayer* layer, int32_t target_width)
+{
+  const int32_t span = std::min(pin.get_width(), pin.get_height());
+  return (target_width <= span && target_width >= layer->get_min_width()) ? target_width : 0;
+}
+
+inline PGSegment makeIOLine(const std::string& net, const std::string& layer, int32_t width, const PlanarCoord& start, const PlanarCoord& end)
+{
+  PGSegment line;
+  line.set_net_name(net);
+  line.set_layer_name(layer);
+  line.set_type(PGSegmentType::kIoWire);
+  line.set_width(width);
+  line.set_start_coord(start.get_x(), start.get_y());
+  line.set_end_coord(end.get_x(), end.get_y());
+  line.set_generated(true);
+  return line;
+}
+
+inline bool positiveOverlap(const PlanarRect& first, const PlanarRect& second)
+{
+  return first.get_ll_x() < second.get_ur_x() && second.get_ll_x() < first.get_ur_x() && first.get_ll_y() < second.get_ur_y()
+         && second.get_ll_y() < first.get_ur_y();
+}
+
+inline bool coversPinCrossSection(const PlanarRect& wire, const InstancePinShape& pin, DieSide side)
+{
+  if (!positiveOverlap(wire, pin))
+    return false;
+  if (side == DieSide::kLeft)
+    return wire.get_ur_x() >= pin.get_ur_x() && wire.get_ll_x() < pin.get_ur_x();
+  if (side == DieSide::kRight)
+    return wire.get_ll_x() <= pin.get_ll_x() && wire.get_ur_x() > pin.get_ll_x();
+  if (side == DieSide::kBottom)
+    return wire.get_ur_y() >= pin.get_ur_y() && wire.get_ll_y() < pin.get_ur_y();
+  return wire.get_ll_y() <= pin.get_ll_y() && wire.get_ur_y() > pin.get_ll_y();
+}
+
+inline PlanarRect ioContactBox(const PGSegment& segment)
+{
+  const int32_t hw = segment.get_width() / 2;
+  return PlanarRect(std::min(segment.get_start_x(), segment.get_end_x()) - hw, std::min(segment.get_start_y(), segment.get_end_y()) - hw,
+                    std::max(segment.get_start_x(), segment.get_end_x()) + hw, std::max(segment.get_start_y(), segment.get_end_y()) + hw);
+}
+
+inline bool coversStripeCrossSection(const PlanarRect& wire, const PGSegment& stripe)
+{
+  const auto stripe_box = segmentRect(stripe);
+  if (!positiveOverlap(wire, stripe_box))
+    return false;
+  if (stripe.is_horizontal())
+    return wire.get_ll_y() <= stripe_box.get_ll_y() && wire.get_ur_y() >= stripe_box.get_ur_y();
+  if (stripe.is_vertical())
+    return wire.get_ll_x() <= stripe_box.get_ll_x() && wire.get_ur_x() >= stripe_box.get_ur_x();
+  return false;
+}
+
+inline int32_t snapIOTangentInside(int32_t value, int32_t low, int32_t high, int32_t width, int32_t grid)
+{
+  const int32_t min_center = low + width / 2;
+  const int32_t max_center = high - width / 2;
+  if (min_center > max_center)
+    return INT32_MIN;
+  int32_t result = FPUTIL.alignDown(value, grid);
+  if (result < min_center)
+    result = FPUTIL.alignUp(min_center, grid);
+  if (result > max_center)
+    result = FPUTIL.alignDown(max_center, grid);
+  return result >= min_center && result <= max_center ? result : INT32_MIN;
+}
+
+inline PlanarCoord ioRouteStart(DieSide side, const InstancePinShape& pin, int32_t width, int32_t tangent, int32_t grid)
+{
+  const bool normal_x = side == DieSide::kLeft || side == DieSide::kRight;
+  const int32_t tangent_coord = normal_x ? snapIOTangentInside(tangent, pin.get_ll_y(), pin.get_ur_y(), width, grid)
+                                         : snapIOTangentInside(tangent, pin.get_ll_x(), pin.get_ur_x(), width, grid);
+  if (tangent_coord == INT32_MIN)
+    return PlanarCoord(INT32_MIN, INT32_MIN);
+  if (side == DieSide::kLeft)
+    return PlanarCoord(pin.get_ur_x() - width, tangent_coord);
+  if (side == DieSide::kRight)
+    return PlanarCoord(pin.get_ll_x() + width, tangent_coord);
+  if (side == DieSide::kBottom)
+    return PlanarCoord(tangent_coord, pin.get_ur_y() - width);
+  return PlanarCoord(tangent_coord, pin.get_ll_y() + width);
+}
+
+inline PlanarCoord ioInnerBoundaryPoint(DieSide side, const PlanarRect& box, int32_t tangent)
+{
+  if (side == DieSide::kLeft)
+    return PlanarCoord(box.get_ur_x(), tangent);
+  if (side == DieSide::kRight)
+    return PlanarCoord(box.get_ll_x(), tangent);
+  if (side == DieSide::kBottom)
+    return PlanarCoord(tangent, box.get_ur_y());
+  return PlanarCoord(tangent, box.get_ll_y());
+}
+
+inline PlanarCoord directExtensionTarget(DieSide side, const PGSegment& target, const PlanarCoord& start)
+{
+  const bool normal_x = side == DieSide::kLeft || side == DieSide::kRight;
+  if (target.is_horizontal() && normal_x) {
+    return PlanarCoord(side == DieSide::kLeft ? target.get_start_x() : target.get_end_x(), start.get_y());
+  }
+  if (target.is_vertical() && !normal_x) {
+    return PlanarCoord(start.get_x(), side == DieSide::kBottom ? target.get_start_y() : target.get_end_y());
+  }
+  return PlanarCoord(INT32_MIN, INT32_MIN);
+}
+
+inline PlanarCoord bridgeInnerBoundary(DieSide side, const PGSegment& target, const PlanarCoord& start)
+{
+  if (target.is_horizontal()) {
+    const int32_t x_low = target.get_ll_x() + target.get_width() / 2;
+    const int32_t x_high = target.get_ur_x() - target.get_width() / 2;
+    if (start.get_x() < x_low || start.get_x() > x_high)
+      return PlanarCoord(INT32_MIN, INT32_MIN);
+    return side == DieSide::kBottom ? PlanarCoord(start.get_x(), target.get_ur_y()) : PlanarCoord(start.get_x(), target.get_ll_y());
+  }
+  if (target.is_vertical()) {
+    const int32_t y_low = target.get_ll_y() + target.get_width() / 2;
+    const int32_t y_high = target.get_ur_y() - target.get_width() / 2;
+    if (start.get_y() < y_low || start.get_y() > y_high)
+      return PlanarCoord(INT32_MIN, INT32_MIN);
+    return side == DieSide::kLeft ? PlanarCoord(target.get_ur_x(), start.get_y()) : PlanarCoord(target.get_ll_x(), start.get_y());
+  }
+  return PlanarCoord(INT32_MIN, INT32_MIN);
+}
+
+inline PlanarCoord crossLayerBridgeOuterBoundary(DieSide side, const PGSegment& target, const PlanarCoord& start, int32_t width, int32_t grid)
+{
+  const PlanarRect target_box = wireRect(target);
+  if (target.is_vertical() && (side == DieSide::kLeft || side == DieSide::kRight)) {
+    if (start.get_y() - width / 2 < target_box.get_ll_y() || start.get_y() + width / 2 > target_box.get_ur_y()) {
+      return PlanarCoord(INT32_MIN, INT32_MIN);
+    }
+    const int32_t end_x = side == DieSide::kLeft ? FPUTIL.alignUp(target_box.get_ur_x(), grid) : FPUTIL.alignDown(target_box.get_ll_x(), grid);
+    return PlanarCoord(end_x, start.get_y());
+  }
+  if (target.is_horizontal() && (side == DieSide::kBottom || side == DieSide::kTop)) {
+    if (start.get_x() - width / 2 < target_box.get_ll_x() || start.get_x() + width / 2 > target_box.get_ur_x()) {
+      return PlanarCoord(INT32_MIN, INT32_MIN);
+    }
+    const int32_t end_y = side == DieSide::kBottom ? FPUTIL.alignUp(target_box.get_ur_y(), grid) : FPUTIL.alignDown(target_box.get_ll_y(), grid);
+    return PlanarCoord(start.get_x(), end_y);
+  }
+  return PlanarCoord(INT32_MIN, INT32_MIN);
+}
 
 void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
 {
@@ -538,6 +689,72 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
 
   reportIOCoreConnect(config, tasks, failures, route_stats, contact_details);
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+}
+
+void reportIOCoreConnect(const Config& config, std::vector<IOPortTask>& tasks, std::vector<IOCoreFailure>& failures, const IOCoreRouteStats& stats,
+                         const std::vector<std::string>& contact_details)
+{
+  std::vector<std::string> layer_details;
+  int32_t connected_ports = 0;
+  int32_t ports_with_any_contact = 0;
+  for (auto& task : tasks) {
+    const std::string terminal = task.instance->get_name() + "/" + task.instance->get_io_cell_pin_name() + " PORT " + std::to_string(task.port);
+    bool complete = true;
+    for (const auto& [layer, rails] : task.rails) {
+      const auto& stats = task.layers[layer];
+      if (config.pg_io_core_connect.require_each_pin_layer && stats.count() == 0) {
+        failures.push_back({terminal, "NO_LEGAL_PATH_" + layer});
+        complete = false;
+      }
+      std::string detail = FPUTIL.getString(terminal, " policy=straight outside_core_range=", task.outside_core, " layer=", layer, " rails=", rails.size(),
+                                            " routes=", stats.count(), " stripes=", stats.stripes.size(), " direct=", stats.direct, " bridge=", stats.bridge,
+                                            " candidates=", stats.candidates);
+      for (const auto& [reason, count] : stats.rejected)
+        detail += FPUTIL.getString(" ", reason, "=", count);
+      layer_details.push_back(std::move(detail));
+    }
+    if (task.contacts < config.pg_io_core_connect.min_contacts_per_port) {
+      failures.push_back({terminal, "INSUFFICIENT_CONTACTS"});
+      complete = false;
+    }
+    if (task.contacts > 0)
+      ++ports_with_any_contact;
+    if (complete)
+      ++connected_ports;
+  }
+  std::set<std::string> unresolved, outside_core_instances;
+  for (const auto& failure : failures)
+    unresolved.insert(failure.terminal);
+  for (const auto& task : tasks)
+    if (task.outside_core)
+      outside_core_instances.insert(task.instance->get_name());
+
+  FPLOG.info(Loc::current(), "IO core PG: ", connected_ports, " connected ports, ", unresolved.size(), " unresolved ports, ", ports_with_any_contact,
+             " ports with any contact (direct=", stats.direct_connections, ", bridge=", stats.bridge_connections,
+             ", cross_layer=", stats.cross_layer_connections, ", out_of_core_cells=", outside_core_instances.size(), ").");
+  if (!config.pg_temp_directory_path.empty()) {
+    std::ofstream report(config.pg_temp_directory_path + "/io_core_connect.rpt");
+    report << "Connected ports: " << connected_ports << "\nUnresolved ports: " << unresolved.size() << "\nPorts with any contact: " << ports_with_any_contact
+           << "\nDirect connections: " << stats.direct_connections << "\nBridge connections: " << stats.bridge_connections
+           << "\nCross-layer bridge connections: " << stats.cross_layer_connections << "\nOut-of-core IO cells: " << outside_core_instances.size()
+           << "\nPin cross-section failures: " << stats.pin_cross_section_failures << "\nStripe cross-section failures: " << stats.stripe_cross_section_failures
+           << "\nIO inner-boundary failures: " << stats.io_inner_boundary_failures
+           << "\nStripe inner-boundary failures: " << stats.stripe_inner_boundary_failures << "\n";
+    for (const auto& failure : failures)
+      report << failure.terminal << " " << failure.reason << "\n";
+    report << "[layers]\n";
+    for (const auto& detail : layer_details)
+      report << detail << "\n";
+    report << "[contacts: DBU]\n";
+    for (const auto& contact : contact_details)
+      report << contact << "\n";
+  }
+  if (!failures.empty()) {
+    if (config.pg_io_core_connect.fail_on_unresolved)
+      FPLOG.error(Loc::current(), "IO core PG incomplete: ", unresolved.size(), " ports. See io_core_connect.rpt.");
+    else
+      FPLOG.warn(Loc::current(), "IO core PG incomplete: ", unresolved.size(), " ports; continuing. See io_core_connect.rpt.");
+  }
 }
 
 }  // namespace ifp

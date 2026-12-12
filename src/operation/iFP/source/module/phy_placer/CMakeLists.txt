@@ -8,7 +8,6 @@ endif()
 
 add_library(ifp_phy_placer
     ${IFP_MODULE}/phy_placer/PhyPlacer.cpp
-    ${IFP_MODULE}/phy_placer/PhyRegions.cpp
 )
 
 target_link_libraries(ifp_phy_placer
@@ -19,6 +18,8 @@ target_link_libraries(ifp_phy_placer
 )
 
 target_include_directories(ifp_phy_placer
+    PRIVATE
+    ${IFP_MODULE}
     PUBLIC
     ${IFP_MODULE}/phy_placer/pp_data_manager
     ${IFP_MODULE}/phy_placer
