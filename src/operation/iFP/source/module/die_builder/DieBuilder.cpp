@@ -15,11 +15,11 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "DieBuilder.hpp"
-#include "ReplayCapture.hpp"
 
 #include "DataManager.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
+#include "ReplayCapture.hpp"
 #include "Utility.hpp"
 
 namespace ifp {
@@ -53,11 +53,21 @@ void DieBuilder::destroyInst()
 
 namespace {
 
-bool isDBURepresentable(double micron, int32_t micron_dbu)
+int32_t checkedDBU(double value)
 {
-  const double dbu = std::round(micron * static_cast<double>(micron_dbu));
-  return std::isfinite(dbu) && dbu >= static_cast<double>(std::numeric_limits<int32_t>::min())
-         && dbu <= static_cast<double>(std::numeric_limits<int32_t>::max());
+  if (!std::isfinite(value) || value < 0 || value > INT32_MAX) {
+    FPLOG.error(Loc::current(), "Die or core dimension is outside the supported DBU range.");
+  }
+  return static_cast<int32_t>(value);
+}
+
+int32_t alignUpChecked(int64_t value, int32_t step)
+{
+  const int64_t aligned = (value + step - 1) / step * step;
+  if (aligned > INT32_MAX) {
+    FPLOG.error(Loc::current(), "Aligned core dimension is outside the supported DBU range.");
+  }
+  return static_cast<int32_t>(aligned);
 }
 
 }  // namespace
@@ -76,146 +86,82 @@ void DieBuilder::build()
 
 void DieBuilder::buildFloorplan()
 {
-  Config& config = FPDM.getConfig();
-  double die_width_micron = -1.0;
-  double die_height_micron = -1.0;
+  const Config& config = FPDM.getConfig();
+  if (config.die_mode != DieMode::kDieUtil && config.die_mode != DieMode::kDieSize) {
+    return;
+  }
+  Database& database = FPDM.getDatabase();
+  const int32_t dbu = database.get_micron_dbu();
+  const auto site = database.get_site_map().find(config.die_site_name);
+  if (dbu <= 0 || site == database.get_site_map().end() || site->second.get_width() <= 0 || site->second.get_height() <= 0) {
+    FPLOG.error(Loc::current(), "Invalid micron DBU or site dimensions for '", config.die_site_name, "'.");
+  }
+  auto to_dbu = [dbu](double micron) {
+    if (micron < 0) {
+      FPLOG.error(Loc::current(), "Die dimensions and margins must be nonnegative.");
+    }
+    return checkedDBU(std::round(micron * dbu));
+  };
+  const int32_t left = to_dbu(config.die_margin_left_micron);
+  const int32_t bottom = to_dbu(config.die_margin_bottom_micron);
+  const int32_t right = to_dbu(config.die_margin_right_micron);
+  const int32_t top = to_dbu(config.die_margin_top_micron);
+  int32_t width, height, ux, uy;
   if (config.die_mode == DieMode::kDieUtil) {
-    Database& database = FPDM.getDatabase();
-    if (config.die_utilization <= 0.0 || config.die_utilization > 1.0) {
-      FPLOG.error(Loc::current(), "Die utilization must be in (0, 1]!");
-      return;
+    const double utilization = config.die_utilization;
+    const double aspect = config.die_aspect_ratio;
+    if (!(utilization > 0 && utilization <= 1) || !std::isfinite(aspect) || aspect <= 0) {
+      FPLOG.error(Loc::current(), "Expected die utilization in (0, 1] and a finite positive aspect ratio.");
     }
-    if (config.die_aspect_ratio <= 0.0) {
-      FPLOG.error(Loc::current(), "Die aspect ratio must be greater than 0!");
-      return;
+    const double area = database.get_cell_area() / utilization;
+    if (!std::isfinite(area) || area <= 0) {
+      FPLOG.error(Loc::current(), "Invalid core area for the requested die utilization.");
     }
-    if (database.get_cell_area() <= 0.0) {
-      FPLOG.error(Loc::current(), "Cell area must be greater than 0!");
-      return;
+    const double h = std::sqrt(area / aspect);
+    if (!std::isfinite(h) || h <= 0) {
+      FPLOG.error(Loc::current(), "Invalid core height for the requested aspect ratio.");
     }
-    if (database.get_micron_dbu() <= 0) {
-      FPLOG.error(Loc::current(), "Micron DBU must be greater than 0!");
-      return;
+    const int64_t core_width = alignUpChecked(checkedDBU(std::ceil(area / h * dbu)), site->second.get_width());
+    const int64_t core_height = alignUpChecked(checkedDBU(std::ceil(h * dbu)), site->second.get_height());
+    if (left + core_width + right > INT32_MAX || bottom + core_height + top > INT32_MAX) {
+      FPLOG.error(Loc::current(), "Die size including margins exceeds the supported DBU range.");
     }
-    if (config.die_margin_left_micron < 0.0 || config.die_margin_right_micron < 0.0 || config.die_margin_top_micron < 0.0
-        || config.die_margin_bottom_micron < 0.0) {
-      FPLOG.error(Loc::current(), "Die margins must not be negative!");
-      return;
-    }
-
-    auto site_iter = database.get_site_map().find(config.die_site_name);
-    if (site_iter == database.get_site_map().end() || site_iter->second.get_width() <= 0 || site_iter->second.get_height() <= 0) {
-      FPLOG.error(Loc::current(), "The site '", config.die_site_name, "' does not exist or has invalid dimensions!");
-      return;
-    }
-
-    int32_t micron_dbu = database.get_micron_dbu();
-    Site& core_site = site_iter->second;
-    double core_area = database.get_cell_area() / config.die_utilization;
-    double core_height_micron = std::sqrt(core_area / config.die_aspect_ratio);
-    double core_width_micron = core_area / core_height_micron;
-    int32_t core_width = FPUTIL.alignUp(static_cast<int32_t>(std::ceil(core_width_micron * micron_dbu)), core_site.get_width());
-    int32_t core_height = FPUTIL.alignUp(static_cast<int32_t>(std::ceil(core_height_micron * micron_dbu)), core_site.get_height());
-    int32_t margin_left = FPUTIL.transMicronToDBU(config.die_margin_left_micron, micron_dbu);
-    int32_t margin_right = FPUTIL.transMicronToDBU(config.die_margin_right_micron, micron_dbu);
-    int32_t margin_top = FPUTIL.transMicronToDBU(config.die_margin_top_micron, micron_dbu);
-    int32_t margin_bottom = FPUTIL.transMicronToDBU(config.die_margin_bottom_micron, micron_dbu);
-
-    die_width_micron = (margin_left + core_width + margin_right) / static_cast<double>(micron_dbu);
-    die_height_micron = (margin_bottom + core_height + margin_top) / static_cast<double>(micron_dbu);
-    buildDie(0.0, 0.0, die_width_micron, die_height_micron);
-    buildCore(config.die_margin_left_micron, config.die_margin_bottom_micron, (margin_left + core_width) / static_cast<double>(micron_dbu),
-              (margin_bottom + core_height) / static_cast<double>(micron_dbu), config.die_site_name);
-    return;
-  } else if (config.die_mode == DieMode::kDieSize) {
-    Database& database = FPDM.getDatabase();
-    const double left = config.die_margin_left_micron;
-    const double right = config.die_margin_right_micron;
-    const double bottom = config.die_margin_bottom_micron;
-    const double top = config.die_margin_top_micron;
-    if (database.get_micron_dbu() <= 0 || !std::isfinite(config.die_width_micron) || !std::isfinite(config.die_height_micron)
-        || config.die_width_micron <= 0.0 || config.die_height_micron <= 0.0 || !std::isfinite(left) || !std::isfinite(right)
-        || !std::isfinite(bottom) || !std::isfinite(top) || left < 0.0 || right < 0.0 || bottom < 0.0 || top < 0.0) {
-      FPLOG.error(Loc::current(), "Die size, margins, and micron DBU must be valid!");
-      return;
-    }
-    if (config.die_width_micron <= left + right || config.die_height_micron <= bottom + top) {
-      FPLOG.error(Loc::current(), "Die size must exceed its margins!");
-      return;
-    }
-
-    auto site_iter = database.get_site_map().find(config.die_site_name);
-    if (site_iter == database.get_site_map().end() || site_iter->second.get_width() <= 0 || site_iter->second.get_height() <= 0) {
-      FPLOG.error(Loc::current(), "The site '", config.die_site_name, "' does not exist or has invalid dimensions!");
-      return;
-    }
-
-    const int32_t micron_dbu = database.get_micron_dbu();
-    if (!isDBURepresentable(config.die_width_micron, micron_dbu) || !isDBURepresentable(config.die_height_micron, micron_dbu)
-        || !isDBURepresentable(left, micron_dbu) || !isDBURepresentable(right, micron_dbu)
-        || !isDBURepresentable(bottom, micron_dbu) || !isDBURepresentable(top, micron_dbu)
-        || !isDBURepresentable(config.die_width_micron - right, micron_dbu)
-        || !isDBURepresentable(config.die_height_micron - top, micron_dbu)) {
-      FPLOG.error(Loc::current(), "Die size is outside the supported DBU range!");
-      return;
-    }
-
-    const Site& site = site_iter->second;
-    const int32_t requested_lx = FPUTIL.transMicronToDBU(left, micron_dbu);
-    const int32_t requested_ly = FPUTIL.transMicronToDBU(bottom, micron_dbu);
-    const int32_t requested_ux = FPUTIL.transMicronToDBU(config.die_width_micron - right, micron_dbu);
-    const int32_t requested_uy = FPUTIL.transMicronToDBU(config.die_height_micron - top, micron_dbu);
-    if (FPUTIL.alignDown(requested_ux - requested_lx, site.get_width()) < site.get_width()
-        || FPUTIL.alignDown(requested_uy - requested_ly, site.get_height()) < site.get_height()) {
-      FPLOG.error(Loc::current(), "Die size leaves less than one site after alignment!");
-      return;
-    }
-
-    die_width_micron = config.die_width_micron;
-    die_height_micron = config.die_height_micron;
+    ux = left + core_width;
+    uy = bottom + core_height;
+    width = ux + right;
+    height = uy + top;
   } else {
-    return;
+    width = to_dbu(config.die_width_micron);
+    height = to_dbu(config.die_height_micron);
+    ux = to_dbu(config.die_width_micron - config.die_margin_right_micron);
+    uy = to_dbu(config.die_height_micron - config.die_margin_top_micron);
   }
-
-  buildDie(0.0, 0.0, die_width_micron, die_height_micron);
-  buildCore(config.die_margin_left_micron, config.die_margin_bottom_micron, die_width_micron - config.die_margin_right_micron,
-            die_height_micron - config.die_margin_top_micron, config.die_site_name);
+  buildCore(left, bottom, ux, uy);
+  database.get_die().set_rect(0, 0, width, height);
+  database.set_die_updated(true);
 }
 
-void DieBuilder::buildDie(double die_lx, double die_ly, double die_ux, double die_uy)
+void DieBuilder::buildCore(int32_t requested_lx, int32_t requested_ly, int32_t requested_ux, int32_t requested_uy)
 {
   Database& database = FPDM.getDatabase();
-  Die& die = database.get_die();
-  die.set_rect(FPUTIL.transMicronToDBU(die_lx, database.get_micron_dbu()), FPUTIL.transMicronToDBU(die_ly, database.get_micron_dbu()),
-               FPUTIL.transMicronToDBU(die_ux, database.get_micron_dbu()), FPUTIL.transMicronToDBU(die_uy, database.get_micron_dbu()));
-  FPDM.getDatabase().set_die_updated(true);
-}
-
-void DieBuilder::buildCore(double core_lx, double core_ly, double core_ux, double core_uy, std::string site_name)
-{
-  Database& database = FPDM.getDatabase();
-  auto site_iter = database.get_site_map().find(site_name);
-  if (site_iter == database.get_site_map().end()) {
-    FPLOG.error(Loc::current(), "The site '", site_name, "' does not exist!");
-    return;
+  const auto& site_name = FPDM.getConfig().die_site_name;
+  const auto& site = database.get_site_map().at(site_name);
+  const int32_t grid = std::max(1, database.get_manufacture_grid());
+  const int32_t core_lx_int = alignUpChecked(requested_lx, grid);
+  const int32_t core_ly_int = alignUpChecked(requested_ly, grid);
+  const int32_t site_width = site.get_width();
+  const int32_t site_height = site.get_height();
+  const int32_t core_width = FPUTIL.alignDown(std::max(0, requested_ux - core_lx_int), site_width);
+  const int32_t core_height = FPUTIL.alignDown(std::max(0, requested_uy - core_ly_int), site_height);
+  if (core_width < site_width || core_height < site_height) {
+    FPLOG.error(Loc::current(), "Die size leaves less than one site after alignment!");
   }
-  Site& core_site = site_iter->second;
-
-  int32_t site_width = core_site.get_width();
-  int32_t site_height = core_site.get_height();
-  int32_t requested_lx = FPUTIL.transMicronToDBU(core_lx, database.get_micron_dbu());
-  int32_t requested_ly = FPUTIL.transMicronToDBU(core_ly, database.get_micron_dbu());
-  int32_t requested_ux = FPUTIL.transMicronToDBU(core_ux, database.get_micron_dbu());
-  int32_t requested_uy = FPUTIL.transMicronToDBU(core_uy, database.get_micron_dbu());
-  int32_t core_width = FPUTIL.alignDown(requested_ux - requested_lx, site_width);
-  int32_t core_height = FPUTIL.alignDown(requested_uy - requested_ly, site_height);
-  int32_t core_lx_int = requested_lx;
-  int32_t core_ly_int = requested_ly;
-  int32_t core_ux_int = core_lx_int + core_width;
-  int32_t core_uy_int = core_ly_int + core_height;
+  if (core_height > site_height && site_height % grid != 0) {
+    FPLOG.error(Loc::current(), "Site height would put row origins off the manufacturing grid.");
+  }
 
   Core& core = database.get_core();
-  core.set_rect(core_lx_int, core_ly_int, core_ux_int, core_uy_int);
+  core.set_rect(core_lx_int, core_ly_int, core_lx_int + core_width, core_ly_int + core_height);
   core.set_core_site_name(site_name);
   core.set_io_site_name(site_name);
   core.set_corner_site_name(site_name);

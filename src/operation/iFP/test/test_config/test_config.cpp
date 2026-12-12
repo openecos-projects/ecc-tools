@@ -422,7 +422,7 @@ bool testIOCellPGPhysicalPinExport(const std::string& directory)
   filler->set_type("PAD");
   filler->set_type_pad_filler();
   filler->set_width(1000);
-  filler->set_height(20000);
+  filler->set_height(10000);
 
   auto* pvdd = layout->get_cell_master_list()->set_cell_master("PVDD1");
   pvdd->set_type("PAD");
@@ -683,7 +683,7 @@ bool testIOCellRingCellsExport(const std::string& directory)
   filler->set_type("PAD");
   filler->set_type_pad_filler();
   filler->set_width(1000);
-  filler->set_height(20000);
+  filler->set_height(10000);
 
   auto* pvdd = layout->get_cell_master_list()->set_cell_master("PVDD1");
   pvdd->set_type("PAD");

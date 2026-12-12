@@ -44,8 +44,7 @@ class DieBuilder
   // function
 
   void buildFloorplan();
-  void buildDie(double die_lx, double die_ly, double die_ux, double die_uy);
-  void buildCore(double core_lx, double core_ly, double core_ux, double core_uy, std::string site_name);
+  void buildCore(int32_t requested_lx, int32_t requested_ly, int32_t requested_ux, int32_t requested_uy);
   void buildRowList();
   void buildTrackList();
   void buildTrack(std::string layer_name, int32_t x_offset, int32_t x_pitch, int32_t y_offset, int32_t y_pitch);
