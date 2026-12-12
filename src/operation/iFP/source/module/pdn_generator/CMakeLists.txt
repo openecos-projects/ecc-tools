@@ -9,6 +9,16 @@ endif()
 add_library(ifp_pdn_generator
     ${IFP_MODULE}/pdn_generator/PDNGenerator.cpp
     ${IFP_MODULE}/pdn_generator/IOCoreConnect.cpp
+    ${IFP_MODULE}/pdn_generator/IOCoreReport.cpp
+    ${IFP_MODULE}/pdn_generator/PGMeshBuilder.cpp
+    ${IFP_MODULE}/pdn_generator/PGMeshBlockage.cpp
+    ${IFP_MODULE}/pdn_generator/PGStripeAlignment.cpp
+    ${IFP_MODULE}/pdn_generator/PGMeshCleanup.cpp
+    ${IFP_MODULE}/pdn_generator/PGFollowPinCleanup.cpp
+    ${IFP_MODULE}/pdn_generator/PGViaBuilder.cpp
+    ${IFP_MODULE}/pdn_generator/PGMacroConnect.cpp
+    ${IFP_MODULE}/pdn_generator/PGRepair.cpp
+    ${IFP_MODULE}/pdn_generator/PGRepairAndValidate.cpp
 )
 
 target_link_libraries(ifp_pdn_generator

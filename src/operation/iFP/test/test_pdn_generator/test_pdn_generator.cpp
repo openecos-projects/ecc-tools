@@ -2085,8 +2085,10 @@ bool testRailMergeAndHorizontalMacroStripeAlign(const std::string& directory)
   rail.set_width_micron(0.3);  // 600 DBU (micron_dbu = 2000)
   FPDM.getConfig().pg_rail_list.push_back(rail);
   addConnect("MET1", "MET4");
-  for (int32_t x : {2500, 9500, 10700, 17500, 20500, 29500}) {
+  for (int32_t x : {2500, 7500, 10700, 15500, 20500, 27500}) {
     addLine("VDD", "MET4", PGSegmentType::kStripe, x, 0, x, 40000, 1000);
+  }
+  for (int32_t x : {4500, 9500, 12700, 17500, 22500, 29500}) {
     addLine("VSS", "MET4", PGSegmentType::kStripe, x, 0, x, 40000, 1000);
   }
   FPPG.generate();
