@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
+#include <tuple>
+
 #include "DisjointSet.hpp"
 #include "LVSInterface.hpp"
 #include "Logger.hpp"
@@ -24,6 +26,118 @@
 #include "Utility.hpp"
 
 namespace ilvs {
+
+namespace {
+
+struct RawShortOverlap
+{
+  int32_t first_net_id = -1;
+  int32_t second_net_id = -1;
+  int32_t obs_instance_id = -1;
+  Shape rect;
+};
+
+Shape makeOverlapShape(int32_t layer_idx, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y)
+{
+  Shape shape;
+  shape.set_layer_idx(layer_idx);
+  shape.set_ll_x(ll_x);
+  shape.set_ll_y(ll_y);
+  shape.set_ur_x(ur_x);
+  shape.set_ur_y(ur_y);
+  return shape;
+}
+
+void recordCrossNetOverlap(int32_t layer_idx, const PhysicalGraphBuildNode& first_node, const PhysicalGraphBuildNode& second_node,
+                           std::vector<RawShortOverlap>& sink)
+{
+  int32_t first_net_id = first_node.get_net_id();
+  int32_t second_net_id = second_node.get_net_id();
+  if (first_net_id == second_net_id || first_net_id < 0 || second_net_id < 0) {
+    return;
+  }
+  if (first_net_id > second_net_id) {
+    std::swap(first_net_id, second_net_id);
+  }
+  const Shape& a = first_node.get_shape();
+  const Shape& b = second_node.get_shape();
+  int32_t ll_x = std::max(a.get_ll_x(), b.get_ll_x()), ll_y = std::max(a.get_ll_y(), b.get_ll_y());
+  int32_t ur_x = std::min(a.get_ur_x(), b.get_ur_x()), ur_y = std::min(a.get_ur_y(), b.get_ur_y());
+  if (ll_x <= ur_x && ll_y <= ur_y) {
+    sink.push_back({first_net_id, second_net_id, -1, makeOverlapShape(layer_idx, ll_x, ll_y, ur_x, ur_y)});
+  }
+}
+
+std::vector<ShortMarker> clusterShortMarkers(std::vector<std::vector<RawShortOverlap>>& layer_raw_overlaps)
+{
+  std::vector<RawShortOverlap> all_overlaps;
+  for (auto& overlaps : layer_raw_overlaps) {
+    all_overlaps.insert(all_overlaps.end(), overlaps.begin(), overlaps.end());
+    overlaps.clear();
+  }
+  if (all_overlaps.empty()) {
+    return {};
+  }
+  auto shape_key = [](const Shape& s) { return std::make_tuple(s.get_ll_x(), s.get_ll_y(), s.get_ur_x(), s.get_ur_y()); };
+  std::sort(all_overlaps.begin(), all_overlaps.end(), [&](const RawShortOverlap& a, const RawShortOverlap& b) {
+    return std::make_tuple(a.rect.get_layer_idx(), a.first_net_id, a.second_net_id, a.obs_instance_id, shape_key(a.rect))
+           < std::make_tuple(b.rect.get_layer_idx(), b.first_net_id, b.second_net_id, b.obs_instance_id, shape_key(b.rect));
+  });
+
+  std::vector<ShortMarker> markers;
+  for (size_t group_begin = 0, group_end = 0; group_begin < all_overlaps.size(); group_begin = group_end) {
+    const RawShortOverlap& head = all_overlaps[group_begin];
+    for (group_end = group_begin + 1; group_end < all_overlaps.size(); ++group_end) {
+      const RawShortOverlap& cur = all_overlaps[group_end];
+      if (cur.rect.get_layer_idx() != head.rect.get_layer_idx() || cur.first_net_id != head.first_net_id
+          || cur.second_net_id != head.second_net_id || cur.obs_instance_id != head.obs_instance_id) {
+        break;
+      }
+    }
+    int32_t group_size = static_cast<int32_t>(group_end - group_begin);
+    if (group_size == 1) {
+      markers.push_back({head.first_net_id, head.second_net_id, head.obs_instance_id, head.rect});
+      continue;
+    }
+    DisjointSet dsu(group_size);
+    std::vector<int32_t> active;
+    for (int32_t idx = 0; idx < group_size; ++idx) {
+      const Shape& cur = all_overlaps[group_begin + idx].rect;
+      active.erase(std::remove_if(active.begin(), active.end(),
+                                  [&](int32_t prev_idx) { return all_overlaps[group_begin + prev_idx].rect.get_ur_x() < cur.get_ll_x(); }),
+                   active.end());
+      for (int32_t prev_idx : active) {
+        const Shape& prev = all_overlaps[group_begin + prev_idx].rect;
+        if (prev.get_ll_y() <= cur.get_ur_y() && cur.get_ll_y() <= prev.get_ur_y()) {
+          dsu.unite(prev_idx, idx);
+        }
+      }
+      active.push_back(idx);
+    }
+    std::vector<int32_t> root_marker_idx(group_size, -1);
+    for (int32_t idx = 0; idx < group_size; ++idx) {
+      int32_t root = dsu.find(idx);
+      const Shape& cur = all_overlaps[group_begin + idx].rect;
+      if (root_marker_idx[root] < 0) {
+        root_marker_idx[root] = static_cast<int32_t>(markers.size());
+        markers.push_back({head.first_net_id, head.second_net_id, head.obs_instance_id, cur});
+      } else {
+        Shape& b = markers[root_marker_idx[root]].bounds;
+        b.set_ll_x(std::min(b.get_ll_x(), cur.get_ll_x()));
+        b.set_ll_y(std::min(b.get_ll_y(), cur.get_ll_y()));
+        b.set_ur_x(std::max(b.get_ur_x(), cur.get_ur_x()));
+        b.set_ur_y(std::max(b.get_ur_y(), cur.get_ur_y()));
+      }
+    }
+  }
+  std::sort(markers.begin(), markers.end(), [&](const ShortMarker& a, const ShortMarker& b) {
+    return std::make_tuple(a.bounds.get_layer_idx(), a.first_net_id, a.second_net_id, a.obs_instance_id, shape_key(a.bounds))
+           < std::make_tuple(b.bounds.get_layer_idx(), b.first_net_id, b.second_net_id, b.obs_instance_id, shape_key(b.bounds));
+  });
+  return markers;
+}
+
+}  // namespace
 
 // public
 
@@ -285,6 +399,11 @@ void DataManager::buildPhysicalGraphComponent(PhysicalGraphBuildData& physical_g
   int32_t layer_thread_num = std::max<int32_t>(
       1, std::min<int32_t>({kMaxLayerThreadNum, std::max(_config.thread_number, 1), static_cast<int32_t>(layer_work_list.size())}));
   std::vector<std::vector<std::pair<int32_t, int32_t>>> layer_terminal_abutment_list(layer_work_list.size());
+  std::vector<std::vector<RawShortOverlap>> layer_raw_overlap_list(layer_work_list.size());
+  std::unordered_map<int32_t, std::vector<const ObstacleShape*>> layer_obstacle_map;
+  for (const ObstacleShape& obstacle : physical_graph.get_obstacle_shape_list()) {
+    layer_obstacle_map[obstacle.shape.get_layer_idx()].push_back(&obstacle);
+  }
 
   // Same-layer sets are disjoint until via connectivity is added, so their DSU writes do not overlap.
 #pragma omp parallel for schedule(dynamic) num_threads(layer_thread_num)
@@ -301,6 +420,7 @@ void DataManager::buildPhysicalGraphComponent(PhysicalGraphBuildData& physical_g
     bgi::rtree<std::pair<BGRectInt, int32_t>, bgi::quadratic<16>> bg_rtree(bg_rect_node_pair_list);
     // Keep terminal contacts deferred until all same-layer scans have finished.
     std::vector<std::pair<int32_t, int32_t>>& terminal_abutment_list = layer_terminal_abutment_list[layer_work_idx];
+    std::vector<RawShortOverlap>& raw_overlap_list = layer_raw_overlap_list[layer_work_idx];
 
 #pragma omp critical(ilvs_physical_graph_log)
     LVSLOG.info(Loc::current(), "Querying layer ", layer_idx, " routing connectivity.");
@@ -319,6 +439,7 @@ void DataManager::buildPhysicalGraphComponent(PhysicalGraphBuildData& physical_g
         const Shape& active_shape = graph_node_list[active_node_idx].get_shape();
         if (active_shape.get_ll_x() <= node_shape.get_ur_x() && node_shape.get_ll_x() <= active_shape.get_ur_x()
             && active_shape.get_ll_y() <= node_shape.get_ur_y() && node_shape.get_ll_y() <= active_shape.get_ur_y()) {
+          recordCrossNetOverlap(layer_idx, graph_node_list[active_node_idx], graph_node_list[node_idx], raw_overlap_list);
           if (terminal_abutment) {
             terminal_abutment_list.emplace_back(active_node_idx, node_idx);
           } else {
@@ -328,9 +449,28 @@ void DataManager::buildPhysicalGraphComponent(PhysicalGraphBuildData& physical_g
         }
       }
     }
+    if (auto obs_iter = layer_obstacle_map.find(layer_idx); obs_iter != layer_obstacle_map.end()) {
+      for (const ObstacleShape* obstacle : obs_iter->second) {
+        const Shape& obs_shape = obstacle->shape;
+        for (auto query_iter = bg_rtree.qbegin(bgi::intersects(convertToBGRectInt(obs_shape))); query_iter != bg_rtree.qend();
+             ++query_iter) {
+          const PhysicalGraphBuildNode& node = graph_node_list[query_iter->second];
+          if (node.get_is_terminal() || node.get_net_id() < 0) {
+            continue;
+          }
+          const Shape& s = node.get_shape();
+          int32_t ll_x = std::max(obs_shape.get_ll_x(), s.get_ll_x()), ll_y = std::max(obs_shape.get_ll_y(), s.get_ll_y());
+          int32_t ur_x = std::min(obs_shape.get_ur_x(), s.get_ur_x()), ur_y = std::min(obs_shape.get_ur_y(), s.get_ur_y());
+          if (ll_x < ur_x && ll_y < ur_y) {
+            raw_overlap_list.push_back({node.get_net_id(), -1, obstacle->obs_instance_id, makeOverlapShape(layer_idx, ll_x, ll_y, ur_x, ur_y)});
+          }
+        }
+      }
+    }
 #pragma omp critical(ilvs_physical_graph_log)
     LVSLOG.info(Loc::current(), "Completed layer ", layer_idx, " routing connectivity.");
   }
+  physical_graph.get_short_marker_list() = clusterShortMarkers(layer_raw_overlap_list);
 
   LVSLOG.info(Loc::current(), "Building terminal abutment...");
   for (std::vector<std::pair<int32_t, int32_t>>& terminal_abutment_list : layer_terminal_abutment_list) {

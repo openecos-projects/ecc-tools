@@ -1,0 +1,295 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
+#include "support/InterfaceFixture.hpp"
+
+namespace ircx::test {
+
+bool hasUnescapedDollar(const std::string& text)
+{
+  bool in_quotes = false;
+  for (std::size_t idx = 0; idx < text.size(); ++idx) {
+    const char ch = text[idx];
+    if (!in_quotes && ch == '/' && idx + 1 < text.size() && text[idx + 1] == '/') {
+      return false;
+    }
+    if (ch == '"' && (idx == 0 || text[idx - 1] != '\\')) {
+      in_quotes = !in_quotes;
+      continue;
+    }
+    if (!in_quotes && ch == '$' && (idx == 0 || text[idx - 1] != '\\')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void checkSpefEscaping()
+{
+  require(RCXI.getSPEFName("state_8__$_OR__A_Y") == "state_8__\\$_OR__A_Y", "'$' in a flat name was not escaped");
+  require(RCXI.getSPEFName("u_core.cnt_$_NAND__Y") == "u_core\\.cnt_\\$_NAND__Y", "'$' in a hierarchical name was not escaped");
+  require(RCXI.getSPEFName("bus[0]_reg_p") == "bus\\[0\\]_reg_p", "literal brackets in a scalar name were not escaped");
+  require(RCXI.getSPEFName("pre\\$escaped") == "pre\\$escaped", "already escaped '$' was escaped twice");
+
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.addNet("state_8__$_OR__A_Y", 2000);
+  fixture.addNet("u_core.cnt_$_NAND__Y", 3000);
+  fixture.init();
+  RCXI.runRCX();
+  RCXI.destroyRCX();
+
+  const std::filesystem::path spef_path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
+  std::ifstream spef(spef_path);
+  require(spef.is_open(), "interface did not write the SPEF");
+  bool found_flat = false;
+  bool found_hier = false;
+  for (std::string line; std::getline(spef, line);) {
+    require(!hasUnescapedDollar(line), "SPEF contains an unescaped '$': " + line);
+    require(line != "*PORTS", "SPEF must omit empty *PORTS section");
+    require(line != "*CONN", "SPEF must omit pinless *CONN section");
+    found_flat |= line.ends_with(" state_8__\\$_OR__A_Y");
+    found_hier |= line.ends_with(" u_core\\.cnt_\\$_NAND__Y");
+  }
+  require(found_flat && found_hier, "SPEF name map is missing the escaped '$' nets");
+
+  spef::SpefReader reader;
+  require(reader.read(spef_path.string()), "SpefReader failed to parse emitted SPEF");
+  reader.expandName();
+  const spef::Exchange* exchange = reader.getSpefFile();
+  require(exchange != nullptr && exchange->nets.size() == 3, "unexpected net count after SPEF round-trip");
+  std::set<std::string> parsed_nets;
+  for (const auto& parsed_net : exchange->nets) {
+    parsed_nets.insert(parsed_net.name);
+  }
+  require(parsed_nets.count("n0") == 1 && parsed_nets.count("state_8__$_OR__A_Y") == 1
+              && parsed_nets.count("u_core.cnt_$_NAND__Y") == 1,
+          "SpefReader did not unescape SPEF net names back to netlist identifiers");
+
+  // Also cover sanitizing externally generated SPEF files in an output directory.
+  const std::filesystem::path sanitize_dir = fixture.directory() / "sanitize_spef_dir/spef_writer";
+  std::filesystem::create_directories(sanitize_dir);
+  const std::filesystem::path raw_spef_path = sanitize_dir / "external_raw.spef";
+  {
+    std::ofstream raw_spef(raw_spef_path);
+    require(raw_spef.is_open(), "cannot write raw SPEF fixture");
+    raw_spef << "*SPEF \"IEEE 1481-1998\"\n"
+             << "*DESIGN \"external_raw\"\n"
+             << "*DIVIDER /\n"
+             << "*DELIMITER :\n"
+             << "*BUS_DELIMITER []\n"
+             << "*T_UNIT 1.0 NS\n"
+             << "*C_UNIT 1.0 FF\n"
+             << "*R_UNIT 1.0 OHM\n"
+             << "*L_UNIT 1.0 HENRY\n\n"
+             << "*NAME_MAP\n"
+             << "*782 state_8__$_OR__A_Y\n\n"
+             << "*PORTS\n\n"
+             << "*D_NET *782 1.0\n"
+             << "*CONN\n"
+             << "*N *782:1 *C 1.0 1.0\n"
+             << "*CAP\n"
+             << "1 *782:1 1.0\n"
+             << "*RES\n"
+             << "1 *782:1 *782:1 0.5\n"
+             << "*END\n";
+  }
+  require(ircx::sanitizeSPEFDirectory(sanitize_dir.parent_path()), "directory SPEF sanitization failed");
+
+  std::ifstream sanitized(raw_spef_path);
+  require(sanitized.is_open(), "cannot reopen sanitized SPEF");
+  bool found_sanitized_map = false;
+  for (std::string line; std::getline(sanitized, line);) {
+    require(!hasUnescapedDollar(line), "sanitized SPEF contains an unescaped '$': " + line);
+    require(line != "*PORTS", "sanitized SPEF kept empty *PORTS section");
+    require(line != "*CONN", "sanitized SPEF kept pinless *CONN section");
+    found_sanitized_map |= (line == "*782 state_8__\\$_OR__A_Y");
+  }
+  require(found_sanitized_map, "sanitized SPEF missing escaped *NAME_MAP entry");
+
+  spef::SpefReader sanitized_reader;
+  require(sanitized_reader.read(raw_spef_path.string()), "SpefReader failed to parse sanitized SPEF");
+  sanitized_reader.expandName();
+  const spef::Exchange* sanitized_exchange = sanitized_reader.getSpefFile();
+  require(sanitized_exchange != nullptr && sanitized_exchange->nets.size() == 1
+              && sanitized_exchange->nets.front().name == "state_8__$_OR__A_Y",
+          "SpefReader round-trip failed on sanitized SPEF");
+
+  // No-*NAME_MAP SPEF with escaped identifiers + report_geometry: true comment + *D_PNET / *PHYSICAL_PORTS.
+  const std::filesystem::path no_map_spef = sanitize_dir / "no_name_map.spef";
+  {
+    std::ofstream out_stream(no_map_spef);
+    require(out_stream.is_open(), "cannot write no_name_map SPEF fixture");
+    out_stream << "*SPEF \"IEEE 1481-1998\"\n"
+               << "*DESIGN \"no_map\"\n"
+               << "*DIVIDER /\n"
+               << "*DELIMITER :\n"
+               << "*BUS_DELIMITER []\n"
+               << "*T_UNIT 1.0 NS\n"
+               << "*C_UNIT 1.0 FF\n"
+               << "*R_UNIT 1.0 OHM\n"
+               << "*L_UNIT 1.0 HENRY\n\n"
+               << "*NAME_MAP\n"
+               << "// empty name map comment\n\n"
+               << "*PORTS\n\n"
+               << "// *LAYER_MAP\n"
+               << "// *1 M1\n\n"
+               << "*D_NET flat_$_net 1.0\n"
+               << "*CONN\n"
+               << "*I u_cell:pin_$A I *C 1.0 1.0 // $llx=0\n"
+               << "*CAP\n"
+               << "1 u_cell:pin_$A 1.0\n"
+               << "*RES\n"
+               << "1 u_cell:pin_$A u_cell:pin_$A 0.5\n"
+               << "*END\n\n"
+               << "*PORTS\n"
+               << "*PHYSICAL_PORTS\n"
+               << "*END\n";
+  }
+  require(ircx::sanitizeSPEFFile(no_map_spef), "sanitizeSPEFFile failed on no_name_map.spef");
+
+  std::ifstream no_map_in(no_map_spef);
+  require(no_map_in.is_open(), "cannot reopen no_name_map.spef");
+  bool saw_layer_map_comment = false;
+  bool saw_geometry_comment = false;
+  for (std::string line; std::getline(no_map_in, line);) {
+    require(line != "*NAME_MAP", "empty *NAME_MAP followed by comment was not stripped");
+    require(line != "*PORTS", "empty *PORTS followed by // *LAYER_MAP or *PHYSICAL_PORTS was not stripped");
+    require(!hasUnescapedDollar(line), "no_name_map SPEF contains an unescaped '$': " + line);
+    saw_layer_map_comment |= (line == "// *LAYER_MAP");
+    saw_geometry_comment |= (line == "*I u_cell:pin_\\$A I *C 1.0 1.0 // $llx=0");
+  }
+  require(saw_layer_map_comment, "sanitizer stripped // *LAYER_MAP comment");
+  require(saw_geometry_comment, "sanitizer altered trailing // $llx geometry comment or failed to escape *I pin");
+
+  spef::SpefReader no_map_reader;
+  require(no_map_reader.read(no_map_spef.string()), "SpefReader failed on no_name_map.spef");
+  no_map_reader.expandName();
+  const spef::Exchange* no_map_exchange = no_map_reader.getSpefFile();
+  require(no_map_exchange != nullptr && no_map_exchange->nets.size() == 1
+              && no_map_exchange->nets.front().name == "flat_$_net"
+              && no_map_exchange->nets.front().conns.size() == 1
+              && no_map_exchange->nets.front().conns.front().pin_port_name == "u_cell:pin_$A",
+          "expandAllNames skipped unescaping when *NAME_MAP was empty");
+
+  ircx::compare_spef::SpefReader cmp_reader;
+  ircx::compare_spef::Data cmp_data;
+  require(cmp_reader.read(no_map_spef.string(), cmp_data), "compare_spef::SpefReader failed on no_name_map.spef");
+  require(cmp_data.nets.size() == 1 && cmp_data.nets.front().name == "flat_$_net"
+              && cmp_data.nets.front().pins.size() == 1
+              && cmp_data.nets.front().pins.front().name == "u_cell:pin_$A",
+          "compare_spef::NameExpander failed to unescape non-indexed names");
+
+  // Config-relative output sanitization must not depend on process CWD.
+  const std::filesystem::path cfg_dir = fixture.directory() / "cfg_bundle";
+  const std::filesystem::path rel_out = cfg_dir / "rel_out";
+  std::filesystem::create_directories(rel_out);
+  const std::filesystem::path cfg_spef = rel_out / "rel.spef";
+  {
+    std::ofstream s(cfg_spef);
+    s << "*SPEF \"IEEE 1481-1998\"\n*DESIGN \"rel\"\n*DIVIDER /\n*DELIMITER :\n*BUS_DELIMITER []\n"
+         "*T_UNIT 1.0 NS\n*C_UNIT 1.0 FF\n*R_UNIT 1.0 OHM\n*L_UNIT 1.0 HENRY\n*PORTS\n*D_NET sig_$x 1.0\n*CAP\n*RES\n*END\n";
+  }
+  const std::filesystem::path cfg_path = cfg_dir / "rcx.json";
+  {
+    std::ofstream s(cfg_path);
+    s << "{\"output\": \"rel_out\"}\n";
+  }
+  const std::filesystem::path saved_cwd = std::filesystem::current_path();
+  struct CwdRestorer {
+    std::filesystem::path prev;
+    ~CwdRestorer()
+    {
+      std::error_code ec;
+      std::filesystem::current_path(prev, ec);
+    }
+  } restorer{saved_cwd};
+  std::filesystem::current_path(fixture.directory());
+  require(ircx::sanitizeSPEFOutputsForConfig(cfg_path), "sanitizeSPEFOutputsForConfig failed");
+  std::ifstream cfg_in(cfg_spef);
+  std::string cfg_line;
+  bool saw_escaped_sig = false;
+  while (std::getline(cfg_in, cfg_line)) {
+    require(cfg_line != "*PORTS", "config-relative sanitizer missed empty *PORTS");
+    saw_escaped_sig |= (cfg_line == "*D_NET sig_\\$x 1.0");
+  }
+  require(saw_escaped_sig, "config-relative sanitizer failed to escape relative output dir SPEF");
+}
+
+void checkSpefWriter(bool check_names)
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.init();
+  RCXI.runRCX();
+  auto& database = RCXDM.getDatabase();
+  const auto path = fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef";
+  auto write_spef = [&]() {
+    ircx::SPEFWriter::initInst();
+    ircx::SPEFWriter::getInst().write();
+    ircx::SPEFWriter::destroyInst();
+    std::ifstream in(path);
+    require(in.is_open(), "writer did not produce SPEF");
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+
+  if (check_names) {
+    auto nodes = database.get_topo_pool().get_net_node_list(0);
+    require(nodes.size() == 2, "writer fixture needs two nodes");
+    nodes[0].set_pin_name(R"(port\:1)");
+    nodes[1].set_pin_name(R"(u\.x:B[3])");
+    auto& names = database.get_spef_name_data();
+    names.get_port_name_list().push_back(R"(port\:1)");
+    names.get_port_direction_list().push_back(ircx::Direction::kInput);
+    ircx::Pin pin;
+    pin.set_pin_name(R"(u\.x:B[3])");
+    pin.set_direction(ircx::Direction::kInput);
+    database.get_layout_data().get_net_list()[0].get_pin_list().push_back(pin);
+    const std::string text = write_spef();
+    require(text.find("*I u\\.x:B[3] I") != std::string::npos, "writer changed an unmapped bus pin into a scalar name");
+    spef::SpefReader reader;
+    require(reader.read(path.string()), "cannot read writer pin names");
+    reader.expandName();
+    const auto& connections = reader.getSpefFile()->nets.at(0).conns;
+    require(connections.size() == 2 && connections[0].conn_type == spef::ConnectionType::kExternal
+                && connections[0].pin_port_name == R"(port\:1)" && connections[1].conn_type == spef::ConnectionType::kInternal
+                && connections[1].pin_port_name == "u.x:B[3]",
+            "writer treated an escaped colon in a port as a pin delimiter");
+  } else {
+    auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, 0));
+    require(ground.size() == 1, "writer fixture needs one capacitance edge");
+    ground[0] = 2.0;
+    const std::string nonempty = write_spef();
+    require(nonempty.find("\n*CAP\n") != std::string::npos && nonempty.find("\n*RES\n") != std::string::npos,
+            "writer omitted a nonempty CAP or RES section");
+    ground[0] = 0.0;
+    const std::string zero_cap = write_spef();
+    require(zero_cap.find("\n*CAP\n") == std::string::npos && zero_cap.find("\n*RES\n") != std::string::npos,
+            "writer emitted an empty CAP section or dropped a nonempty RES section");
+    const auto old_nodes = database.get_topo_pool().get_net_node_list(0);
+    std::vector<ircx::TopoNode> nodes(old_nodes.begin(), old_nodes.end());
+    ircx::TopoPool isolated;
+    isolated.add_net(std::move(nodes), {});
+    database.get_topo_pool() = std::move(isolated);
+    const std::string no_edges = write_spef();
+    require(no_edges.find("\n*D_NET ") != std::string::npos && no_edges.find("\n*CAP\n") == std::string::npos
+                && no_edges.find("\n*RES\n") == std::string::npos,
+            "writer emitted empty CAP/RES sections for a net without edges");
+  }
+  RCXI.destroyRCX();
+}
+
+}  // namespace ircx::test

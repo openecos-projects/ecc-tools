@@ -72,7 +72,9 @@ ProcessResult<EffectiveWireGeometry> scalarEtch(const ProcessConductor& conducto
       ? conductor.get_resistive_only_etch() : conductor.get_capacitive_only_etch());
   geometry.width -= 2 * scalar;
   if (!positive(geometry.width))
-    return "invalid width after scalar etch on " + conductor.get_layer_name();
+    return std::string(domain == ProcessEffectType::kResistance ? "invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH on "
+                                                                 : "invalid capacitance wire width after ETCH/CAPACITIVE_ONLY_ETCH on ")
+           + conductor.get_layer_name();
   return geometry;
 }
 }
@@ -106,6 +108,7 @@ ProcessResult<EffectiveWireGeometry> evaluateWireGeometry(const ProcessConductor
     return "final sidewalls overlap fixed neighbors on " + conductor.get_layer_name();
   return geometry;
 }
+
 namespace {
 const EffectiveWireSegment* segmentAt(const std::vector<EffectiveWireSegment>& segments, double coordinate)
 {
@@ -145,7 +148,7 @@ ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput>
 
 
 }
-ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain)
+ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain, EtchDimensions dimensions)
 {
   if (domain != ProcessEffectType::kResistance && domain != ProcessEffectType::kCapacitance)
     return std::string("geometry query requires one effect domain");
@@ -173,11 +176,13 @@ ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const Wir
     for (std::size_t j = 0; j < wire.spans.size(); ++j) {
       const auto& span = wire.spans[j];
       EffectiveWireSegment segment{j, span.start, span.end, {wire.width, wire.conductor->get_thickness()}};
-      const auto query = profileQuery(wires, profiles, i, segment, true);
-      if (!query) return query.error + " on wire " + std::to_string(i);
-      const auto geometry = initialGeometry(*wire.conductor, *query, domain);
-      if (!geometry) return geometry.error;
-      segment.geometry = *geometry;
+      if (dimensions == EtchDimensions::kCrossSection) {
+        const auto query = profileQuery(wires, profiles, i, segment, true);
+        if (!query) return query.error + " on wire " + std::to_string(i);
+        const auto geometry = initialGeometry(*wire.conductor, *query, domain);
+        if (!geometry) return geometry.error;
+        segment.geometry = *geometry;
+      }
       profiles[i].push_back(segment);
     }
   }
@@ -251,8 +256,10 @@ ProcessResult<double> evaluateWireResistance(const ProcessConductor& conductor, 
   return evaluateWireResistanceFromGeometry(conductor, query, *geometry, length, temperature, nominal_temperature);
 }
 ProcessResult<double> evaluateWireResistanceFromGeometry(const ProcessConductor& conductor, const WireGeometryQuery& query,
-    const EffectiveWireGeometry& geometry, double length, double temperature, double nominal_temperature)
+    const EffectiveWireGeometry& geometry, double length, double temperature, double nominal_temperature,
+    std::optional<WireResistanceModel> selection)
 {
+  const auto model = selection.value_or(conductor.get_resistance_model());
   if (const auto* issue = findEvaluationIssue(conductor.get_evaluation_issues(), ProcessEffectType::kResistance))
     return "cannot evaluate conductor " + conductor.get_layer_name() + ": " + issue->field + ": " + issue->message;
   if (!positive(geometry.width) || !positive(geometry.thickness))
@@ -267,7 +274,7 @@ ProcessResult<double> evaluateWireResistanceFromGeometry(const ProcessConductor&
   double rho = 0, sheet = 0;
   std::optional<double> table;
   bool rho_table = false;
-  switch (conductor.get_resistance_model()) {
+  switch (model) {
     case WireResistanceModel::kResistivity: rho = conductor.get_resistivity(); break;
     case WireResistanceModel::kSheet: sheet = conductor.get_sheet_resistance(); break;
     case WireResistanceModel::kSheetByWidth:
@@ -287,7 +294,7 @@ ProcessResult<double> evaluateWireResistanceFromGeometry(const ProcessConductor&
     case WireResistanceModel::kNone:
       return "missing resistance model on " + name;
   }
-  if (conductor.get_resistance_model() != WireResistanceModel::kResistivity && conductor.get_resistance_model() != WireResistanceModel::kSheet) {
+  if (model != WireResistanceModel::kResistivity && model != WireResistanceModel::kSheet) {
     if (!table)
       return "missing or out-of-range resistance table on " + name;
     if (!positive(*table))

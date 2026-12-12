@@ -339,8 +339,10 @@ void CaseParser::parseRouting(const std::vector<std::string>& token_list)
 
 void CaseParser::parseCut(const std::vector<std::string>& token_list)
 {
-  if (token_list.size() != 2) {
-    error("expected 'cut <name>' (cut rules are not supported yet)");
+  if (token_list.size() < 2) {
+    error("expected 'cut <name> [spacing=<int>] [prl=<int>] [prl_spacing=<int>] "
+          "[same_net_spacing=<int>] [adjacent_spacing=<int> adjacent_cuts=<int> within=<int>] "
+          "[eol_spacing=<int>]'");
   }
   const std::string& layer_name = token_list[1];
   std::vector<CutLayer>& cut_layer_list = _drc_case.database.get_cut_layer_list();
@@ -351,6 +353,51 @@ void CaseParser::parseCut(const std::vector<std::string>& token_list)
   cut_layer.set_layer_idx(static_cast<int32_t>(cut_layer_list.size()));
   cut_layer.set_layer_order(_layer_order++);
   cut_layer.set_layer_name(layer_name);
+  std::map<std::string, std::string> attribute_map = parseAttributeMap(token_list, 2);
+  std::set<ViolationType>& exist_rule_set = _drc_case.database.get_exist_rule_set();
+  SameLayerCutSpacing spacing_rule;
+  AdjacentCutSpacingRule& adjacent_rule = cut_layer.get_adjacent_cut_rule();
+  for (auto& [key, value] : attribute_map) {
+    if (key == "spacing") {
+      spacing_rule.curr_spacing = parseInt(value);
+      exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
+    } else if (key == "prl") {
+      spacing_rule.curr_prl = parseInt(value);
+    } else if (key == "prl_spacing") {
+      spacing_rule.curr_prl_spacing = parseInt(value);
+      exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
+    } else if (key == "same_net_spacing") {
+      SameLayerCutSpacing same_net_rule;
+      same_net_rule.curr_spacing = parseInt(value);
+      same_net_rule.has_same_net = true;
+      cut_layer.get_same_layer_cut_spacing_rule().spacings.push_back(same_net_rule);
+      exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
+    } else if (key == "adjacent_spacing") {
+      adjacent_rule.cut_spacing = parseInt(value);
+      adjacent_rule.has_rule = true;
+      exist_rule_set.insert(ViolationType::kAdjacentCutSpacing);
+    } else if (key == "adjacent_cuts") {
+      adjacent_rule.adjacnet_cuts = parseInt(value);
+      adjacent_rule.has_rule = true;
+      exist_rule_set.insert(ViolationType::kAdjacentCutSpacing);
+    } else if (key == "within") {
+      adjacent_rule.cut_within = parseInt(value);
+      adjacent_rule.has_rule = true;
+      exist_rule_set.insert(ViolationType::kAdjacentCutSpacing);
+    } else if (key == "eol_spacing") {
+      cut_layer.get_cut_eol_spacing_rule().eol_spacing = parseInt(value);
+      exist_rule_set.insert(ViolationType::kCutEOLSpacing);
+    } else {
+      error("unsupported cut layer attribute '" + key + "'");
+    }
+  }
+  if (spacing_rule.curr_spacing != -1 || spacing_rule.curr_prl_spacing != -1) {
+    cut_layer.get_same_layer_cut_spacing_rule().spacings.push_back(spacing_rule);
+  }
+  if (adjacent_rule.has_rule
+      && (adjacent_rule.cut_spacing == -1 || adjacent_rule.adjacnet_cuts == -1 || adjacent_rule.cut_within == -1)) {
+    error("adjacent cut spacing needs adjacent_spacing=, adjacent_cuts= and within= together");
+  }
   cut_layer_list.push_back(std::move(cut_layer));
   _drc_case.cut_layer_name_list.push_back(layer_name);
 }

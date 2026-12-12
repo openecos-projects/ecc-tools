@@ -28,6 +28,22 @@ struct PhysicalShapeRef
   int32_t routing_shape_idx = -1;
 };
 
+struct ObstacleShape
+{
+  Shape shape;
+  int32_t obs_instance_id = -1;
+};
+
+struct ShortMarker
+{
+  int32_t first_net_id = -1;
+  int32_t second_net_id = -1;
+  int32_t obs_instance_id = -1;
+  Shape bounds;
+
+  bool is_obstacle_short() const { return obs_instance_id >= 0; }
+};
+
 class PhysicalGraph
 {
  public:
@@ -47,6 +63,8 @@ class PhysicalGraph
   std::unordered_map<int32_t, std::vector<int32_t>>& get_component_net_id_map() { return _component_net_id_map; }
   std::unordered_map<int32_t, std::vector<PhysicalShapeRef>>& get_component_shape_ref_map() { return _component_shape_ref_map; }
   std::vector<int32_t>& get_short_component_id_list() { return _short_component_id_list; }
+  std::vector<ObstacleShape>& get_obstacle_shape_list() { return _obstacle_shape_list; }
+  std::vector<ShortMarker>& get_short_marker_list() { return _short_marker_list; }
   // const getter
   const std::map<int32_t, std::vector<std::string>>& get_component_net_name_map() const { return _component_net_name_map; }
   const std::map<int32_t, std::vector<Shape>>& get_component_shape_map() const { return _component_shape_map; }
@@ -61,6 +79,8 @@ class PhysicalGraph
   const std::unordered_map<int32_t, std::vector<int32_t>>& get_component_net_id_map() const { return _component_net_id_map; }
   const std::unordered_map<int32_t, std::vector<PhysicalShapeRef>>& get_component_shape_ref_map() const { return _component_shape_ref_map; }
   const std::vector<int32_t>& get_short_component_id_list() const { return _short_component_id_list; }
+  const std::vector<ObstacleShape>& get_obstacle_shape_list() const { return _obstacle_shape_list; }
+  const std::vector<ShortMarker>& get_short_marker_list() const { return _short_marker_list; }
   bool has_optimized_component_data() const { return _optimized_component_data_valid; }
   int32_t getNetId(const std::string& net_name) const
   {
@@ -165,6 +185,19 @@ class PhysicalGraph
     return iter == _component_shape_map.end() ? std::vector<Shape>() : iter->second;
   }
   const std::string& get_net_name(int32_t net_id) const { return _net_name_list.at(net_id); }
+  int32_t getOrCreateObsInstanceId(const std::string& instance_name)
+  {
+    auto iter = _obs_instance_id_map.find(instance_name);
+    if (iter != _obs_instance_id_map.end()) {
+      return iter->second;
+    }
+    int32_t obs_instance_id = static_cast<int32_t>(_obs_instance_name_list.size());
+    _obs_instance_id_map.emplace(instance_name, obs_instance_id);
+    _obs_instance_name_list.push_back(instance_name);
+    return obs_instance_id;
+  }
+  const std::string& get_obs_instance_name(int32_t obs_instance_id) const { return _obs_instance_name_list.at(obs_instance_id); }
+  void addObstacleShape(const Shape& shape, int32_t obs_instance_id) { _obstacle_shape_list.push_back({shape, obs_instance_id}); }
   void set_optimized_component_data_valid(bool valid) { _optimized_component_data_valid = valid; }
   // function
   void resetDerivedData()
@@ -178,6 +211,7 @@ class PhysicalGraph
     _component_net_id_map.clear();
     _component_shape_ref_map.clear();
     _short_component_id_list.clear();
+    _short_marker_list.clear();
     _optimized_component_data_valid = false;
   }
   void reset()
@@ -192,6 +226,9 @@ class PhysicalGraph
     _ground_instance_pin_net_map.clear();
     _non_routing_supply_pin_net_map.clear();
     _io_supply_terminal_set.clear();
+    _obstacle_shape_list.clear();
+    _obs_instance_id_map.clear();
+    _obs_instance_name_list.clear();
   }
 
  private:
@@ -210,9 +247,13 @@ class PhysicalGraph
   std::set<std::string> _io_supply_terminal_set;
   std::unordered_map<std::string, int32_t> _net_id_map;
   std::vector<std::string> _net_name_list;
+  std::unordered_map<std::string, int32_t> _obs_instance_id_map;
+  std::vector<std::string> _obs_instance_name_list;
+  std::vector<ObstacleShape> _obstacle_shape_list;
   std::unordered_map<int32_t, std::vector<int32_t>> _component_net_id_map;
   std::unordered_map<int32_t, std::vector<PhysicalShapeRef>> _component_shape_ref_map;
   std::vector<int32_t> _short_component_id_list;
+  std::vector<ShortMarker> _short_marker_list;
   bool _optimized_component_data_valid = false;
 };
 

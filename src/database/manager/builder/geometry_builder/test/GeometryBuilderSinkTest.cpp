@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "ClockTreeCollector.h"
 #include "GeometryBuilder.h"
 #include "GeometryEditApplier.h"
 #include "GeometryEditJson.h"
@@ -4044,6 +4045,88 @@ void test_snapshot_display_failure_preserves_manifest()
   std::filesystem::remove_all(directory);
 }
 
+void test_clock_tree_collector_skips_inout_pad_self_loop_and_orients_primary_input()
+{
+  idb::IdbLayout layout;
+  layout.initDie(0, 0, 1000, 1000);
+  idb::IdbDesign design(&layout);
+
+  idb::IdbCellMaster pad_master;
+  pad_master.set_name("PDBSDU");
+  pad_master.set_width(50);
+  pad_master.set_height(100);
+  idb::IdbTerm* pad_term = pad_master.add_term("PAD");
+  pad_term->set_direction(idb::IdbConnectDirection::kInOut);
+  idb::IdbTerm* c_term = pad_master.add_term("C");
+  c_term->set_direction(idb::IdbConnectDirection::kOutput);
+
+  idb::IdbInstance* pad_inst = design.get_instance_list()->add_instance("u_clk_pad.u_PDBSDU");
+  pad_inst->set_id(801);
+  pad_inst->set_cell_master(&pad_master);
+  pad_inst->set_coodinate(100, 100);
+  pad_inst->set_status_placed();
+  idb::IdbPin* pad_pin = pad_inst->get_pin_list()->add_pin_list("PAD");
+  pad_pin->set_instance(pad_inst);
+  pad_pin->set_term(pad_term);
+  pad_pin->set_average_coordinate(120, 150);
+  idb::IdbPin* c_pin = pad_inst->get_pin_list()->add_pin_list("C");
+  c_pin->set_instance(pad_inst);
+  c_pin->set_term(c_term);
+  c_pin->set_average_coordinate(130, 150);
+
+  idb::IdbPin* clk_io_pin = design.get_io_pin_list()->add_pin_list("clk");
+  clk_io_pin->set_id(802);
+  clk_io_pin->set_as_io();
+  clk_io_pin->set_location(10, 150);
+  idb::IdbTerm* clk_io_term = clk_io_pin->set_term();
+  clk_io_term->set_name("clk");
+  clk_io_term->set_direction(idb::IdbConnectDirection::kInput);
+
+  idb::IdbNet* clk_net = design.get_net_list()->add_net("clk");
+  clk_net->set_id(901);
+  clk_net->set_connect_type(idb::IdbConnectType::kClock);
+  clk_net->add_io_pin(clk_io_pin);
+  clk_net->add_instance_pin(pad_pin);
+
+  GeometryStore store;
+  GeometryBuilder builder;
+  builder.rebuild_from_design(design, layout, store);
+
+  ClockTreeCollectOptions options;
+  options.stage = ClockTreeStage::kPostFloorplan;
+  options.timing_unavailable_reason = "post_floorplan topology only";
+  const std::optional<ClockTreeSnapshot> post_fp_snapshot = collect_clock_tree_snapshot(design, layout, store, options);
+  assert(post_fp_snapshot.has_value());
+  assert(post_fp_snapshot->clocks.size() == 1);
+  assert(post_fp_snapshot->nodes.size() == 2);
+  assert(post_fp_snapshot->edges.size() == 1);
+  assert(post_fp_snapshot->edges[0].from_node != post_fp_snapshot->edges[0].to_node);
+  assert(post_fp_snapshot->nodes[post_fp_snapshot->edges[0].from_node].kind == static_cast<uint8_t>(ClockNodeKind::kRootPort));
+
+  const std::filesystem::path output_dir = std::filesystem::temp_directory_path() / "geometry_clock_tree_inout_pad_test";
+  std::filesystem::remove_all(output_dir);
+  const SnapshotWriteResult exported = export_geometry_snapshot(design, layout, output_dir, std::nullopt, {}, options);
+  assert(exported.ok);
+  assert(exported.clock_tree_clock_count == 1);
+  assert(exported.clock_tree_node_count == 2);
+  assert(exported.clock_tree_edge_count == 1);
+
+  idb::IdbNet* core_clk_net = design.get_net_list()->add_net("core_clk");
+  core_clk_net->set_id(902);
+  core_clk_net->set_connect_type(idb::IdbConnectType::kClock);
+  core_clk_net->add_instance_pin(c_pin);
+  const std::optional<ClockTreeSnapshot> with_c_snapshot = collect_clock_tree_snapshot(design, layout, store, options);
+  assert(with_c_snapshot.has_value());
+  assert(with_c_snapshot->nodes.size() == 3);
+  assert(with_c_snapshot->edges.size() == 2);
+  for (const ClockEdgeRecord& edge : with_c_snapshot->edges) {
+    assert(edge.from_node != edge.to_node);
+  }
+  const SnapshotWriteResult exported_with_c = export_geometry_snapshot(design, layout, output_dir, std::nullopt, {}, options);
+  assert(exported_with_c.ok);
+  std::filesystem::remove_all(output_dir);
+}
+
 }  // namespace
 
 int main()
@@ -4114,5 +4197,6 @@ int main()
   test_geometry_snapshot_reader_round_trips_core_binary_files();
   test_geometry_snapshot_reload_preserves_shape_id_and_version_during_rebuild();
   test_geometry_snapshot_apply_edit_on_reloaded_store_is_incremental_without_rebuild();
+  test_clock_tree_collector_skips_inout_pad_self_loop_and_orients_primary_input();
   return 0;
 }

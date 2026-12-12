@@ -215,6 +215,102 @@ ConnectionType parseConnectionType(const char* text)
   return ConnectionType::kInternal;
 }
 
+namespace {
+
+char firstNonSpace(const std::string& text, char fallback)
+{
+  for (unsigned char ch : text) {
+    if (!std::isspace(ch)) {
+      return static_cast<char>(ch);
+    }
+  }
+  return fallback;
+}
+
+char declaredPinDelimiter(const Exchange& exchange)
+{
+  for (const auto& entry : exchange.header) {
+    if (entry.key == "*DELIMITER") {
+      return firstNonSpace(entry.value, ':');
+    }
+  }
+  return ':';
+}
+
+std::string structuralDelimiters(const Exchange& exchange)
+{
+  char divider = '/';
+  char delimiter = ':';
+  std::string bus = "[]";
+  for (const auto& entry : exchange.header) {
+    if (entry.key == "*DIVIDER") {
+      divider = firstNonSpace(entry.value, divider);
+    } else if (entry.key == "*DELIMITER") {
+      delimiter = firstNonSpace(entry.value, delimiter);
+    } else if (entry.key == "*BUS_DELIMITER") {
+      std::string parsed;
+      for (unsigned char ch : entry.value) {
+        if (!std::isspace(ch)) {
+          parsed.push_back(static_cast<char>(ch));
+        }
+      }
+      if (!parsed.empty()) {
+        bus = std::move(parsed);
+      }
+    }
+  }
+  std::string delims;
+  delims.push_back(divider);
+  delims.push_back(delimiter);
+  delims.push_back('\\');
+  delims += bus;
+  return delims;
+}
+
+std::string unescapeNonStructural(const std::string& name, const std::string& structural)
+{
+  std::string result;
+  result.reserve(name.size());
+  for (std::size_t idx = 0; idx < name.size(); ++idx) {
+    if (name[idx] == '\\' && idx + 1 < name.size()) {
+      const char next = name[idx + 1];
+      if (structural.find(next) != std::string::npos) {
+        result.push_back('\\');
+        result.push_back(next);
+      } else {
+        result.push_back(next);
+      }
+      ++idx;
+      continue;
+    }
+    result.push_back(name[idx]);
+  }
+  return result;
+}
+
+std::string expandNameWith(const Exchange& exchange, const std::string& name, char pin_delimiter, const std::string& structural)
+{
+  if (!text::startsWithNameIndex(name)) {
+    return unescapeNonStructural(name, structural);
+  }
+
+  const std::size_t begin = 1;
+  const std::size_t sep = name.find(pin_delimiter, begin);
+  const std::size_t index = static_cast<std::size_t>(std::strtoull(name.substr(begin, sep - begin).c_str(), nullptr, 10));
+  const auto map_it = exchange.index_to_name_map.find(index);
+  if (map_it == exchange.index_to_name_map.end()) {
+    return name;
+  }
+
+  std::string expanded = unescapeNonStructural(map_it->second, structural);
+  if (sep != std::string::npos) {
+    expanded += unescapeNonStructural(name.substr(sep), structural);
+  }
+  return expanded;
+}
+
+}  // namespace
+
 std::string removeEscapes(const std::string& name)
 {
   std::string result;
@@ -230,66 +326,53 @@ std::string removeEscapes(const std::string& name)
 
 std::string expandName(const Exchange& exchange, const std::string& name)
 {
-  if (!text::startsWithNameIndex(name)) {
-    return removeEscapes(name);
-  }
-
-  const std::size_t begin = 1;
-  const std::size_t colon = name.find(':', begin);
-  const std::size_t index = static_cast<std::size_t>(
-      std::strtoull(name.substr(begin, colon - begin).c_str(), nullptr, 10));
-  const auto map_it = exchange.index_to_name_map.find(index);
-  if (map_it == exchange.index_to_name_map.end()) {
-    return name;
-  }
-
-  std::string expanded = removeEscapes(map_it->second);
-  if (colon != std::string::npos) {
-    expanded += removeEscapes(name.substr(colon));
-  }
-  return expanded;
+  return expandNameWith(exchange, name, declaredPinDelimiter(exchange), structuralDelimiters(exchange));
 }
 
 void expandAllNames(Exchange& exchange)
 {
+  const char pin_delimiter = declaredPinDelimiter(exchange);
+  const std::string structural = structuralDelimiters(exchange);
+  const auto expand = [&](const std::string& name) { return expandNameWith(exchange, name, pin_delimiter, structural); };
+
   for (auto& port : exchange.ports) {
-    port.name = expandName(exchange, port.name);
+    port.name = expand(port.name);
   }
 
   for (auto& net : exchange.nets) {
     const std::string current_net_name = net.name;
-    net.name = expandName(exchange, net.name);
+    net.name = expand(net.name);
     for (auto& conn : net.conns) {
-      conn.pin_port_name = expandName(exchange, conn.pin_port_name);
+      conn.pin_port_name = expand(conn.pin_port_name);
     }
     for (auto& cap : net.caps) {
-      cap.node1 = expandName(exchange, cap.node1);
+      cap.node1 = expand(cap.node1);
       if (!cap.node2.empty()) {
-        cap.node2 = expandName(exchange, cap.node2);
+        cap.node2 = expand(cap.node2);
       } else if (cap.node1 == current_net_name) {
         cap.node1 = net.name;
       }
     }
     for (auto& res : net.ress) {
-      res.node1 = expandName(exchange, res.node1);
+      res.node1 = expand(res.node1);
       if (!res.node2.empty()) {
-        res.node2 = expandName(exchange, res.node2);
+        res.node2 = expand(res.node2);
       }
     }
     for (auto& inductance : net.inductances) {
-      inductance.node1 = expandName(exchange, inductance.node1);
+      inductance.node1 = expand(inductance.node1);
       if (!inductance.node2.empty()) {
-        inductance.node2 = expandName(exchange, inductance.node2);
+        inductance.node2 = expand(inductance.node2);
       }
     }
   }
 
   for (auto& reduced_net : exchange.reduced_nets) {
-    reduced_net.name = expandName(exchange, reduced_net.name);
+    reduced_net.name = expand(reduced_net.name);
     for (auto& driver : reduced_net.drivers) {
-      driver.pin_name = expandName(exchange, driver.pin_name);
+      driver.pin_name = expand(driver.pin_name);
       for (auto& load : driver.loads) {
-        load.pin_name = expandName(exchange, load.pin_name);
+        load.pin_name = expand(load.pin_name);
       }
     }
   }

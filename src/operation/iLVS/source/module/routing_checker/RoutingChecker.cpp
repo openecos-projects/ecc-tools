@@ -98,7 +98,8 @@ void RoutingChecker::checkRouting(RCModel& rc_model)
   std::vector<RoutingCheck>& routing_check_list = rc_model.get_routing_check_list();
   routing_check_list.resize(task_list.size());
 
-#pragma omp parallel for schedule(guided, 64)
+  int32_t thread_num = std::max(LVSDM.getConfig().thread_number, 1);
+#pragma omp parallel for schedule(guided, 64) num_threads(thread_num)
   for (int32_t task_idx = 0; task_idx < static_cast<int32_t>(task_list.size()); task_idx++) {
     const RoutingCheckTask& task = task_list[task_idx];
     routing_check_list[task_idx] = checkNetRoutingConnectivity(*task.net_name, *task.net, task.routing_graph);

@@ -24,6 +24,8 @@ namespace ircx {
 class TopoEdge
 {
  public:
+  static constexpr double kContactResistance = .001;
+
   TopoEdge() = default;
   explicit TopoEdge(int32_t net_idx) : _net_idx(net_idx) {}
   ~TopoEdge() = default;
@@ -47,7 +49,13 @@ class TopoEdge
   void set_start_node_idx(int32_t start_node_idx) { _start_node_idx = start_node_idx; }
   void set_end_node_idx(int32_t end_node_idx) { _end_node_idx = end_node_idx; }
   void set_layer_idx(int32_t layer_idx) { _layer_idx = layer_idx; }
+  void set_is_contact(bool is_contact) { _is_contact = is_contact; }
   void set_shape(const GTLRectInt& shape)
+  {
+    set_shape(shape, boost::polygon::xh(shape) - boost::polygon::xl(shape)
+                     >= boost::polygon::yh(shape) - boost::polygon::yl(shape));
+  }
+  void set_shape(const GTLRectInt& shape, bool is_horizontal)
   {
     _shape = shape;
 
@@ -57,8 +65,6 @@ class TopoEdge
     int32_t upper_y = boost::polygon::yh(_shape);
     int32_t x_span = upper_x - lower_x;
     int32_t y_span = upper_y - lower_y;
-    bool is_horizontal = x_span >= y_span;
-
     _width = is_horizontal ? y_span : x_span;
     _half_width = _width / 2;
     _length = is_horizontal ? x_span : y_span;
@@ -71,6 +77,8 @@ class TopoEdge
   }
   // function
   bool get_is_via() const { return !_via_name.empty(); }
+  bool get_is_contact() const { return _is_contact; }
+  bool get_is_wire() const { return !get_is_via() && !get_is_contact(); }
   bool get_is_special_net() const { return _is_special_net; }
 
  private:
@@ -82,6 +90,7 @@ class TopoEdge
   int32_t _edge_idx = -1;
   int32_t _net_idx = -1;
   bool _is_special_net = false;
+  bool _is_contact = false;
   std::string _via_name;
   int32_t _start_node_idx = -1;
   int32_t _end_node_idx = -1;

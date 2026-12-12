@@ -29,6 +29,7 @@
 #include "DRCInterface.hpp"
 #include "DetailedRouter.hpp"
 #include "EarlyRouter.hpp"
+#include "FastEgr.hpp"
 #include "GDSPlotter.hpp"
 #include "GlobalRouter.hpp"
 #include "Monitor.hpp"
@@ -624,6 +625,25 @@ void RTInterface::initRT(std::map<std::string, std::any> config_map)
 
 void RTInterface::runERT(std::map<std::string, std::any> config_map)
 {
+  for (const auto* name : {"-stage", "stage"}) {
+    const auto option = config_map.find(name);
+    if (option == config_map.end()) {
+      continue;
+    }
+    std::string_view stage;
+    if (auto value = std::any_cast<std::string>(&option->second)) {
+      stage = *value;
+    } else if (auto value = std::any_cast<const char*>(&option->second); value && *value) {
+      stage = *value;
+    }
+    if (stage == "fast_egr") {
+      auto session = FastEgrSession::initFromIdb(fastEgrInitOptions(config_map));
+      auto result = session->refresh(nullptr, nullptr, 0, nullptr, fastEgrRefreshOptions(config_map));
+      RTLOG.info(Loc::current(), "FastEGR overflow nets=", result.num_overflow_nets, " max H/V utilization=", result.h_util_max, "/", result.v_util_max,
+                 " elapsed_ms=", result.elapsed_ms);
+      return;
+    }
+  }
   Monitor monitor;
   RTLOG.info(Loc::current(), "Starting...");
 

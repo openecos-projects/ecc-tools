@@ -169,11 +169,15 @@ auto makeLogicOrder(const FastStaContext& context, std::vector<std::vector<Logic
   for (const auto& node : context.nodes) {
     logic_node_count += node.domain == FastStaNodeDomain::kLogic ? 1U : 0U;
   }
+  std::vector<std::size_t> remaining(context.nodes.size(), 0U);
   if (!VisitLogicEdges(
           context,
           [&](FastStaNodeId from, const LogicEdge& edge) -> bool {
             outgoing.at(from).push_back(edge);
             ++indegree.at(edge.to_node_id);
+            if (context.nodes.at(from).domain == FastStaNodeDomain::kLogic) {
+              ++remaining.at(edge.to_node_id);
+            }
             return true;
           },
           diagnostic)) {
@@ -181,11 +185,10 @@ auto makeLogicOrder(const FastStaContext& context, std::vector<std::vector<Logic
   }
   std::priority_queue<FastStaNodeId, std::vector<FastStaNodeId>, std::greater<>> ready;
   for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
-    if (context.nodes.at(node_id).domain == FastStaNodeDomain::kLogic && indegree.at(node_id) == 0U) {
+    if (context.nodes.at(node_id).domain == FastStaNodeDomain::kLogic && remaining.at(node_id) == 0U) {
       ready.push(node_id);
     }
   }
-  auto remaining = indegree;
   std::vector<FastStaNodeId> order;
   order.reserve(logic_node_count);
   std::size_t logic_ordered_count = 0U;
@@ -287,6 +290,14 @@ auto makeLogicTraversal(const FastStaContext& context, const std::vector<FastSta
   traversal.incoming.resize(context.nodes.size());
   std::vector<std::size_t> node_level(context.nodes.size(), 0U);
   std::size_t maximum_level = 0U;
+  for (FastStaNodeId node_id = 0U; node_id < context.nodes.size(); ++node_id) {
+    if (context.nodes.at(node_id).domain == FastStaNodeDomain::kLogic) {
+      continue;
+    }
+    for (const auto& edge : outgoing.at(node_id)) {
+      traversal.incoming.at(edge.to_node_id).emplace_back(node_id, edge);
+    }
+  }
   for (const auto node_id : order) {
     for (const auto& edge : outgoing.at(node_id)) {
       traversal.incoming.at(edge.to_node_id).emplace_back(node_id, edge);

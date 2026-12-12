@@ -34,16 +34,20 @@ class Logger
   // function
   void openLogFileStream(const std::string& log_file_path)
   {
+    std::lock_guard<std::recursive_mutex> lock(_log_mutex);
+    closeLogFileStreamUnlocked();
     _log_file_path = log_file_path;
     _log_file = new std::ofstream(_log_file_path);
+    if (!_log_file->is_open()) {
+      delete _log_file;
+      _log_file = nullptr;
+    }
   }
 
   void closeLogFileStream()
   {
-    if (_log_file != nullptr) {
-      _log_file->close();
-      delete _log_file;
-    }
+    std::lock_guard<std::recursive_mutex> lock(_log_mutex);
+    closeLogFileStreamUnlocked();
   }
 
   void printLogFilePath()
@@ -86,6 +90,7 @@ class Logger
   std::string _log_file_path;
   std::ofstream* _log_file = nullptr;
   std::vector<std::string> _temp_log_list;
+  std::recursive_mutex _log_mutex;
 
   Logger() = default;
   Logger(const Logger& other) = delete;
@@ -94,9 +99,19 @@ class Logger
   Logger& operator=(const Logger& other) = delete;
   Logger& operator=(Logger&& other) = delete;
   // function
+  void closeLogFileStreamUnlocked()
+  {
+    if (_log_file != nullptr) {
+      _log_file->close();
+      delete _log_file;
+      _log_file = nullptr;
+    }
+  }
+
   template <typename T, typename... Args>
   void printLog(LogLevel log_level, Loc location, const T& value, const Args&... args)
   {
+    std::lock_guard<std::recursive_mutex> lock(_log_mutex);
     const char* log_color_start;
     const char* log_level_char;
 
@@ -126,7 +141,8 @@ class Logger
       std::string::size_type pos = file_name.find_last_of('/') + 1;
       file_name = file_name.substr(pos, file_name.length() - pos);
     }
-    std::string prefix = getString("[LVS ", getTimestamp(), " ", getCompressedBase62(std::stoul(getString(std::this_thread::get_id()))), " ", file_name, " ");
+    uint64_t thread_hash = static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    std::string prefix = getString("[LVS ", getTimestamp(), " ", getCompressedBase62(thread_hash), " ", file_name, " ");
     std::string suffix = getString(" ", location.function_name());
     std::string message = getString(value, args...);
 
@@ -173,23 +189,21 @@ class Logger
 
   std::string getTimestamp()
   {
-    std::string timestamp;
-
     time_t now = time(nullptr);
-    tm* t = localtime(&now);
-    char* buffer = new char[32];
-    strftime(buffer, 32, "%Y%m%d %H:%M:%S", t);
-    timestamp = buffer;
-    delete[] buffer;
-    buffer = nullptr;
-    return timestamp;
+    tm tm_buf{};
+    localtime_r(&now, &tm_buf);
+    char buffer[32] = {};
+    strftime(buffer, sizeof(buffer), "%Y%m%d %H:%M:%S", &tm_buf);
+    return std::string(buffer);
   }
 
   std::string getCompressedBase62(uint64_t origin)
   {
-    std::string base = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-    std::string result = "";
+    static constexpr std::string_view base = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (origin == 0) {
+      return "0";
+    }
+    std::string result;
     while (origin != 0) {
       result.push_back(base[origin % base.size()]);
       origin /= base.size();

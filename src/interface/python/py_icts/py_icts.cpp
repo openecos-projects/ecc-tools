@@ -19,6 +19,7 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 
 #include "CTSAPI.hh"
@@ -168,7 +169,7 @@ pybind11::dict CtsClockGraph()
         timing["analysis"] = state.analysis;
         timing["source_edge"] = state.source_edge;
         timing["local_edge"] = state.local_edge;
-        timing["predecessor"] = state.predecessor;
+        timing["predecessor"] = state.predecessor == UINT64_MAX ? py::none() : py::cast(state.predecessor);
         timing["arrival_ns"] = state.arrival_valid ? py::cast(state.arrival_ns) : py::none();
         timing["slew_ns"] = state.slew_valid ? py::cast(state.slew_ns) : py::none();
         states.append(std::move(timing));

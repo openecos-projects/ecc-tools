@@ -58,7 +58,9 @@ bool getHasCoord(const spef::Coord& coord)
 
 std::string getNormalizedSpefName(const std::string& name)
 {
-  return spef::removeEscapes(spef::stripQuotes(name));
+  // The layout uses the default SPEF separators and has no name-map indices.
+  static const spef::Exchange layout_syntax("");
+  return spef::expandName(layout_syntax, spef::stripQuotes(name));
 }
 
 GTLPointInt getPoint(const spef::Coord& coord, int32_t dbu_per_micron)
@@ -323,11 +325,17 @@ std::optional<NetTopo> buildNetTopo(LayoutData& layout_data, LayerTable& layer_t
       edge.set_start_node_idx(second_node_it->second.get_local_node_idx());
       edge.set_end_node_idx(first_node_it->second.get_local_node_idx());
     }
-    edge.set_shape(res.geometry.has_box ? getEdgeRect(res.geometry, first_point, second_point, layout_data.get_dbu_per_micron())
-                                        : getFallbackEdgeRect(first_point, second_point));
     bool node_layer_diff = first_node_it->second.get_layer_idx() != second_node_it->second.get_layer_idx();
     bool is_routing_layer = layout_data.get_routing_layer_map().find(*layer_idx) != layout_data.get_routing_layer_map().end();
-    if (!is_routing_layer && (node_layer_diff || res.geometry.has_area)) {
+    const auto& geometry = res.geometry;
+    if (!node_layer_diff && is_routing_layer && !geometry.has_box && !geometry.has_area && geometry.has_length && geometry.length == 0.0
+        && geometry.has_width && geometry.width == 0.0) {
+      edge.set_is_contact(true);
+    } else {
+      edge.set_shape(geometry.has_box ? getEdgeRect(geometry, first_point, second_point, layout_data.get_dbu_per_micron())
+                                     : getFallbackEdgeRect(first_point, second_point));
+    }
+    if (!is_routing_layer && (node_layer_diff || geometry.has_area)) {
       edge.set_via_name("spef_via");
     }
     net_topo.edge_list.push_back(std::move(edge));

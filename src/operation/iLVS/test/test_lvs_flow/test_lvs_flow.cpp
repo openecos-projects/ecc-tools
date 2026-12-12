@@ -178,6 +178,8 @@ void buildDefData(ilvs::Database& database)
   physical_graph.get_component_shape_ref_map()[42] = {{connected_net_id, 0}};
   physical_graph.get_component_shape_ref_map()[300] = {{power_net_id, 0}, {ground_net_id, 0}};
   physical_graph.get_short_component_id_list() = {42, 300};
+  physical_graph.get_short_marker_list() = {{std::min(connected_net_id, open_net_id), std::max(connected_net_id, open_net_id), -1, makeShape(2, 0, 20, 30, 22)},
+                                            {std::min(power_net_id, ground_net_id), std::max(power_net_id, ground_net_id), -1, makeShape(9, 500, 490, 510, 510)}};
   physical_graph.set_optimized_component_data_valid(true);
   buildPGComponentFixture(physical_graph);
   database.set_def_data(std::move(def_data));
@@ -498,8 +500,8 @@ int test_pg_connectivity()
          supplies();
          wire("VSS", makeRoutingShape(9, 105, 499, 530, 501));
          check(1, 0, 1);
-         expectReport("Power VDD", 1, 2, 1, 3);
-         expectReport("Power VSS", 0, 1, 0, 1);
+         expectReport("Power VDD", 1, 2, 0, 3);
+         expectReport("Power VSS", 0, 2, 0, 1);
          auto report = nlohmann::json::parse(
              getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
          auto open = std::find_if(report.at("violations").begin(), report.at("violations").end(), [](const auto& violation) {
@@ -528,6 +530,122 @@ int test_pg_connectivity()
          check(1, 0, 0);
          wire("VDD", makeRoutingShape(9, 105, 499, 500, 501));
          check(0, 0, 0);
+       }},
+      {"report_counts_pg_signal_and_interdomain_shorts", [] {
+         auto& def_nets = LVSDM.getDatabase().get_def_data().get_net_map();
+         def_nets["sig_short"] = makeNet({"U1/A", "U2/A"});
+         def_nets["sig_pair_a"] = makeNet({"U4/A"});
+         def_nets["sig_pair_b"] = makeNet({"U5/A"});
+         def_nets["sig_clean"] = makeNet({"U3/A"});
+         graph().get_power_net_name_set().insert("VDD_AUX");
+         terminal("VDD", "CORE/VDD", makeRoutingShape(9, 490, 490, 510, 510));
+         terminal("VDD_AUX", "AUX/VDD", makeRoutingShape(9, 510, 490, 515, 510));
+         terminal("VSS", "CORE/VSS", makeRoutingShape(9, 525, 490, 540, 510));
+         auto& sig_routing = graph().getOrCreateNetRoutingGraph("sig_short");
+         sig_routing.set_driver_terminal_name("U1/A");
+         sig_routing.get_routing_shape_list() = {makeRoutingShape(9, 535, 495, 550, 505)};
+         sig_routing.get_terminal_shape_idx_map()["U1/A"] = {0};
+         sig_routing.get_terminal_shape_idx_map()["U2/A"] = {0};
+         sig_routing.set_terminal_routing_shape_num(1);
+
+         auto& pair_a_routing = graph().getOrCreateNetRoutingGraph("sig_pair_a");
+         pair_a_routing.set_driver_terminal_name("U4/A");
+         pair_a_routing.get_routing_shape_list() = {makeRoutingShape(9, 700, 700, 720, 720)};
+         pair_a_routing.get_terminal_shape_idx_map()["U4/A"] = {0};
+         pair_a_routing.set_terminal_routing_shape_num(1);
+
+         auto& pair_b_routing = graph().getOrCreateNetRoutingGraph("sig_pair_b");
+         pair_b_routing.set_driver_terminal_name("U5/A");
+         pair_b_routing.get_routing_shape_list() = {makeRoutingShape(9, 710, 700, 730, 720)};
+         pair_b_routing.get_terminal_shape_idx_map()["U5/A"] = {0};
+         pair_b_routing.set_terminal_routing_shape_num(1);
+
+         auto& clean_routing = graph().getOrCreateNetRoutingGraph("sig_clean");
+         clean_routing.set_driver_terminal_name("U3/A");
+         clean_routing.get_routing_shape_list() = {makeRoutingShape(9, 800, 800, 820, 820)};
+         clean_routing.get_terminal_shape_idx_map()["U3/A"] = {0};
+         clean_routing.set_terminal_routing_shape_num(1);
+
+         supplies();
+         check(1, 0, 3);
+         expectReport("Routing", 0, 1, 3, 4);
+         expectReport("Power VDD", 1, 1, 0, 2);
+         expectReport("Power VSS", 0, 1, 0, 1);
+       }},
+      {"marker_mode_splits_multi_stripe_pg_crossings_and_obstacle_shorts", [] {
+         auto& def_nets = LVSDM.getDatabase().get_def_data().get_net_map();
+         def_nets["sig_trunk"] = makeNet({"U1/A"});
+         def_nets["sig_victim_a"] = makeNet({"U2/A"});
+         def_nets["sig_victim_b"] = makeNet({"U3/A"});
+         def_nets["sig_obs"] = makeNet({"U4/A"});
+         def_nets["sig_clean"] = makeNet({"U5/A"});
+
+         for (int idx = 0; idx < 4; ++idx) {
+           int x0 = 100 + idx * 50;
+           terminal("VDD", "U_PG" + std::to_string(idx) + "/VDD", makeRoutingShape(9, x0, 490, x0 + 10, 510));
+         }
+         terminal("VSS", "U_PG0/VSS", makeRoutingShape(9, 520, 490, 540, 510));
+         for (int idx = 0; idx < 4; ++idx) {
+           int x0 = 100 + idx * 50;
+           via("VDD", 9, 10, x0, 490, x0 + 10, 510);
+         }
+         wire("VDD", makeRoutingShape(10, 90, 495, 500, 505));
+         supplies();
+         // Single rogue wire crossing 4 disjoint VDD stripes -> 4 Power VDD markers.
+         wire("rogue_tie", makeRoutingShape(9, 90, 498, 280, 502));
+
+         // Single signal trunk touching two different signal victims + one cell OBS blockage -> 3 Routing markers.
+         terminal("sig_victim_a", "U2/A", makeRoutingShape(1, 100, 100, 120, 120));
+         terminal("sig_victim_b", "U3/A", makeRoutingShape(1, 200, 100, 220, 120));
+         wire("sig_trunk", makeRoutingShape(1, 90, 108, 230, 112));
+         // Two touching OBS boxes on U_obs overlapped by sig_obs wire -> merged into 1 ShortMarker island.
+         int32_t obs_id = graph().getOrCreateObsInstanceId("U_obs");
+         graph().addObstacleShape(makeShape(1, 300, 100, 310, 120), obs_id);
+         graph().addObstacleShape(makeShape(1, 310, 100, 320, 120), obs_id);
+         // Boundary-only touch on another OBS must NOT report a positive-area blockage short.
+         int32_t flush_obs_id = graph().getOrCreateObsInstanceId("U_flush");
+         graph().addObstacleShape(makeShape(1, 300, 112, 320, 130), flush_obs_id);
+         wire("sig_obs", makeRoutingShape(1, 305, 108, 315, 112));
+
+         check(0, 0, 2);
+         expectReport("Routing", 0, 3, 2, 5);
+         expectReport("Power VDD", 0, 4, 0, 4);
+         expectReport("Power VSS", 0, 0, 1, 1);
+
+         auto report = nlohmann::json::parse(
+             getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
+         int obs_violation_num = 0;
+         for (const auto& violation : report.at("violations")) {
+           if (violation.at("type") == "RoutingShort" && violation.contains("instance")) {
+             ++obs_violation_num;
+             expect(violation.at("instance") == "U_obs", "unexpected obstacle short instance");
+             expect(violation.at("shapes").size() == 1, "merged obstacle island should emit one marker shape");
+             expect(violation.at("shapes")[0].at("rect") == nlohmann::json::array({305, 108, 315, 112}),
+                    "unexpected merged obstacle short bounds");
+           }
+         }
+         expect(obs_violation_num == 1, "expected exactly one merged obstacle short violation");
+       }},
+      {"report_deduplicates_shared_global_component_shapes_across_pg_opens", [] {
+         terminal("VDD", "ISL1/VDD", makeRoutingShape(9, 100, 100, 110, 110));
+         terminal("VDD", "ISL2/VDD", makeRoutingShape(9, 200, 100, 210, 110));
+         terminal("VDD", "ISL3/VDD", makeRoutingShape(9, 300, 100, 310, 110));
+         supplies();
+         wire("signal", makeRoutingShape(9, 105, 104, 305, 106));
+         wire("signal", makeRoutingShape(9, 305, 104, 306, 200));
+         wire("signal", makeRoutingShape(9, 300, 198, 400, 200));
+         check(3, 0, 1);
+         expectReport("Power VDD", 3, 3, 0, 3);
+         auto report = nlohmann::json::parse(
+             getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
+         std::vector<size_t> open_shape_counts;
+         for (const auto& violation : report.at("violations")) {
+           if (violation.at("type") == "PowerOpenVDD") {
+             expect(violation.at("components").size() == 1, "PG open lost global component ID");
+             open_shape_counts.push_back(violation.at("shapes").size());
+           }
+         }
+         expect(open_shape_counts == std::vector<size_t>({6, 1, 1}), "shared global component shapes were duplicated across PG opens");
        }},
   };
   int failed = 0;
@@ -667,6 +785,18 @@ int main()
   assert(rpt_content.find("2 (40.00%)") != std::string::npos);
   assert(rpt_content.find("1 (20.00%)") != std::string::npos);
   assert(rpt_content.find("1 (33.33%)") != std::string::npos);
+  auto main_report_json = nlohmann::json::parse(json_content);
+  bool checked_main_routing_row = false;
+  for (const auto& row : main_report_json.at("connectivity")) {
+    if (row.at("connectivity") == "Routing") {
+      assert(row.at("open").at("count") == 2);
+      assert(row.at("short").at("count") == 1);
+      assert(row.at("connected").at("count") == 2);
+      assert(row.at("total") == 5);
+      checked_main_routing_row = true;
+    }
+  }
+  assert(checked_main_routing_row);
   assert(json_content.find("\"entity\"") != std::string::npos);
   assert(json_content.find("\"connectivity\"") != std::string::npos);
   assert(json_content.find("\"open\"") != std::string::npos);

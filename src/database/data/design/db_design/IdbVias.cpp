@@ -119,7 +119,9 @@ void IdbVia::reset_instance(IdbViaMaster* instance)
 
 void IdbVia::set_coordinate(IdbCoordinate<int32_t>* point)
 {
-  _coordinate->set_xy(point->get_x(), point->get_y());
+  if (point != nullptr) {
+    _coordinate->set_xy(point->get_x(), point->get_y());
+  }
   //   set_bounding_box();
 }
 

@@ -147,6 +147,93 @@ void checkConnectivity(const std::filesystem::path& file)
   reader.read();
   require(parasitics.nets().empty(), "SPEF pin moved to another net retained stale parasitics");
 }
+
+void checkEscapedNamesAndCustomDelimiter(const std::filesystem::path& file)
+{
+  const auto run_case = [&](char delim) {
+    const std::string d(1, delim);
+    std::ofstream out(file);
+    out << "*SPEF \"IEEE 1481-1998\"\n"
+           "*DESIGN \"escape_test\"\n"
+           "*DIVIDER /\n"
+           "*DELIMITER "
+        << d
+        << "\n"
+           "*BUS_DELIMITER [ ]\n"
+           "*T_UNIT 1.0 PS\n"
+           "*C_UNIT 1.0 FF\n"
+           "*R_UNIT 1.0 OHM\n"
+           "*L_UNIT 1.0 UH\n"
+           "*NAME_MAP\n"
+           "*1 data\\[0\\]\n"
+           "*2 data[0]\n"
+           "*3 scalar_inst\n"
+           "*4 bus_inst\n"
+           "*PORTS\n"
+           "port\\[0\\] I\n"
+           "port[0] I\n"
+           "*D_NET *1 11.0\n"
+           "*CONN\n"
+           "*P port\\[0\\] I\n"
+           "*I *3"
+        << d
+        << "D\\[0\\] I\n"
+           "*CAP\n"
+           "1 port\\[0\\] 4.0\n"
+           "2 *3"
+        << d
+        << "D\\[0\\] 7.0\n"
+           "*RES\n"
+           "1 port\\[0\\] *3"
+        << d
+        << "D\\[0\\] 10.0\n"
+           "*END\n"
+           "*D_NET *2 29.0\n"
+           "*CONN\n"
+           "*P port[0] I\n"
+           "*I *4"
+        << d
+        << "D[0] I\n"
+           "*CAP\n"
+           "1 port[0] 13.0\n"
+           "2 *4"
+        << d
+        << "D[0] 16.0\n"
+           "*RES\n"
+           "1 port[0] *4"
+        << d
+        << "D[0] 20.0\n"
+           "*END\n";
+    out.close();
+
+    spef::SpefReader reader;
+    require(reader.read(file.string()), "escaped SPEF fixture failed to parse");
+    reader.expandName();
+    const auto* spef_file = reader.getSpefFile();
+    require(spef_file != nullptr && spef_file->nets.size() == 2, "expected 2 nets in escaped SPEF fixture");
+    require(spef_file->ports.size() == 2 && spef_file->ports[0].name == "port\\[0\\]" && spef_file->ports[1].name == "port[0]",
+            "escaped port name collided with bus port");
+    require(spef_file->nets[0].name == "data\\[0\\]" && spef_file->nets[1].name == "data[0]", "escaped scalar net collided with bus bit net");
+    require(spef_file->nets[0].conns.size() == 2 && spef_file->nets[0].conns[1].pin_port_name == ("scalar_inst" + d + "D\\[0\\]"),
+            "escaped instance pin expansion dropped suffix or escape");
+    require(spef_file->nets[1].conns.size() == 2 && spef_file->nets[1].conns[1].pin_port_name == ("bus_inst" + d + "D[0]"),
+            "bus instance pin expansion changed name");
+    require(spef_file->nets[0].caps.size() == 2 && spef_file->nets[0].caps[0].node1 == "port\\[0\\]"
+                && spef_file->nets[0].caps[1].node1 == ("scalar_inst" + d + "D\\[0\\]"),
+            "escaped cap nodes did not preserve escapes or delimiter");
+    require(spef_file->nets[0].ress.size() == 1 && spef_file->nets[0].ress[0].node1 == "port\\[0\\]"
+                && spef_file->nets[0].ress[0].node2 == ("scalar_inst" + d + "D\\[0\\]"),
+            "escaped res nodes did not preserve escapes or delimiter");
+    require(
+        spef_file->nets[1].caps.size() == 2 && spef_file->nets[1].caps[0].node1 == "port[0]" && spef_file->nets[1].caps[1].node1 == ("bus_inst" + d + "D[0]"),
+        "bus cap nodes changed name");
+    require(
+        spef_file->nets[1].ress.size() == 1 && spef_file->nets[1].ress[0].node1 == "port[0]" && spef_file->nets[1].ress[0].node2 == ("bus_inst" + d + "D[0]"),
+        "bus res nodes changed name");
+  };
+  run_case(':');
+  run_case('|');
+}
 }  // namespace
 
 int main()
@@ -158,6 +245,7 @@ int main()
     checkImport(directory / "net.spef", "0.001 PF", "0.001 KOHM");
     checkImport(directory / "net.spef", "1 FF", "1 KOHM", 1000.);
     checkConnectivity(directory / "stale.spef");
+    checkEscapedNamesAndCustomDelimiter(directory / "brackets.spef");
   } catch (...) {
     std::filesystem::remove_all(directory);
     throw;
