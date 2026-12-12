@@ -25,7 +25,6 @@ class CornerNetPool
 {
  public:
   CornerNetPool() = default;
-  ~CornerNetPool() = default;
   // getter
   int32_t get_corner_num() const { return _corner_num; }
   int32_t get_net_num() const { return _net_num; }

@@ -21,6 +21,48 @@
 
 namespace ircx {
 
+namespace {
+void reportDrawnRoutingShorts(LayoutData& layout)
+{
+  using Shape = std::pair<BGRectInt, std::size_t>;
+  using SpatialIndex = bgi::rtree<Shape, bgi::quadratic<16>>;
+
+  auto& nets = layout.get_net_list();
+  auto& routing_layers = layout.get_routing_layer_map();
+  std::map<int32_t, std::vector<Shape>> shapes_by_layer;
+  for (std::size_t net = 0; net < nets.size(); ++net) {
+    for (auto& segment : nets[net].get_segment_list()) {
+      if (!routing_layers.contains(segment.get_layer_idx())) continue;
+      const auto& shape = segment.get_shape();
+      const BGPointInt lo(gtl::xl(shape), gtl::yl(shape));
+      const BGPointInt hi(gtl::xh(shape), gtl::yh(shape));
+      shapes_by_layer[segment.get_layer_idx()].emplace_back(BGRectInt(lo, hi), net);
+    }
+  }
+
+  for (const auto& [layer, shapes] : shapes_by_layer) {
+    const SpatialIndex index(shapes.begin(), shapes.end());
+    const auto& layer_name = routing_layers.at(layer).get_layer_name();
+    std::set<std::pair<std::size_t, std::size_t>> reported;
+    for (const auto& [shape, net] : shapes) {
+      const auto candidates = bgi::intersects(shape) && bgi::satisfies([net](const Shape& other) { return other.second < net; });
+      for (auto it = index.qbegin(candidates); it != index.qend(); ++it) {
+        const auto& [other, other_net] = *it;
+        const auto x_lo = std::max(RCXUTIL.minX(shape), RCXUTIL.minX(other));
+        const auto y_lo = std::max(RCXUTIL.minY(shape), RCXUTIL.minY(other));
+        const auto x_hi = std::min(RCXUTIL.maxX(shape), RCXUTIL.maxX(other));
+        const auto y_hi = std::min(RCXUTIL.maxY(shape), RCXUTIL.maxY(other));
+        // A single corner has no common conductor edge.
+        if (x_lo == x_hi && y_lo == y_hi) continue;
+        if (!reported.emplace(other_net, net).second) continue;
+        RCXLOG.warn(Loc::current(), "Drawn routing short between net ", nets[other_net].get_net_name(), " and net ", nets[net].get_net_name(),
+                    " on layer ", layer_name, " at (", x_lo, ", ", y_lo, ") to (", x_hi, ", ", y_hi, ") DBU");
+      }
+    }
+  }
+}
+}  // namespace
+
 // public
 
 void EnvBuilder::initInst()
@@ -53,6 +95,7 @@ void EnvBuilder::build()
 
   EBModel eb_model;
   buildEBModel(eb_model);
+  reportDrawnRoutingShorts(RCXDM.getDatabase().get_layout_data());
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -94,7 +137,7 @@ bool EnvBuilder::buildNetEnvList(EBModel& eb_model)
     NetEnv& net_env = net_env_list[net_idx];
 
     for (TopoEdge& edge : topo_pool.get_net_edge_list(net_idx)) {
-      if (edge.get_is_via()) {
+      if (!edge.get_is_wire()) {
         net_env.append_edge_interval_list({});  // placeholder to keep idx aligned with TopoPool
         continue;
       }
@@ -126,7 +169,7 @@ bool EnvBuilder::buildNetEnvList(EBModel& eb_model)
   special_env.resize(special_edges.size());
 #pragma omp parallel for schedule(dynamic) num_threads(thread_num)
   for (std::size_t i = 0; i < special_edges.size(); ++i) {
-    if (!special_edges[i].get_is_via()) special_env[i] = buildSameLayerEnv(eb_model, special_edges[i]);
+    if (special_edges[i].get_is_wire()) special_env[i] = buildSameLayerEnv(eb_model, special_edges[i]);
   }
 
   return true;
@@ -272,7 +315,7 @@ bool EnvBuilder::buildTrackIdxMap(EBModel& eb_model)
 
 void EnvBuilder::addTopoEdgeToTrackIdx(EBModel& eb_model, TopoEdge& edge)
 {
-  if (edge.get_is_via()) {
+  if (!edge.get_is_wire()) {
     return;
   }
 
@@ -387,7 +430,7 @@ bool EnvBuilder::buildPixelGridMap(EBModel& eb_model)
 
 void EnvBuilder::addTopoEdgeToPixelGrid(EBModel& eb_model, TopoEdge& edge)
 {
-  if (edge.get_is_via()) {
+  if (!edge.get_is_wire()) {
     return;
   }
 

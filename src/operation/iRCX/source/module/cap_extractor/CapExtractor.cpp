@@ -16,10 +16,16 @@
 // ***************************************************************************************
 #include "CapExtractor.hpp"
 
-#include "PatternCrossLayers.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <map>
+
 #include "GridSides.hpp"
-#include "Utility.hpp"
+#include "PatternCrossLayers.hpp"
 #include "ProcessBinding.hpp"
+#include "ProcessEvaluator.hpp"
+#include "TopologyWires.hpp"
+#include "Utility.hpp"
 
 namespace ircx {
 
@@ -80,6 +86,7 @@ void CapExtractor::extract()
   _neighborhood = std::make_unique<pattern::GridNeighborhood>(database.get_topo_pool());
   _directed.assign(RCXDM.getDatabase().get_layout_data().get_regular_net_num(), {});
   extractCapacitance();
+  _sections.clear();
   _neighborhood.reset();
   _grid.reset();
   _grid_override.reset();
@@ -104,8 +111,11 @@ void CapExtractor::extractCapacitance()
 void CapExtractor::extractCornerCapacitance(int32_t corner_idx)
 {
   const auto& corner = RCXDM.getDatabase().get_corner_data_list()[corner_idx];
+  if (!std::isfinite(corner.get_half_node_scale_factor()) || corner.get_half_node_scale_factor() <= 0)
+    RCXLOG.error(Loc::current(), "invalid capacitance HALF_NODE_SCALE_FACTOR");
   _grid = _grid_override ? _grid_override : corner.get_pattern_grid();
   if (!_grid) RCXLOG.error(Loc::current(), "missing pattern grid for process corner ", corner_idx);
+  buildGridSections(RCXDM.getDatabase().get_corner_data_list()[corner_idx]);
   int32_t net_num = RCXDM.getDatabase().get_layout_data().get_regular_net_num();
   int32_t thread_num = RCXUTIL.getThreadNum(net_num, RCXDM.getConfig().thread_number);
   std::vector<std::string> errors(net_num);
@@ -116,6 +126,38 @@ void CapExtractor::extractCornerCapacitance(int32_t corner_idx)
   for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
     if (!errors[net_idx].empty())
       RCXLOG.error(Loc::current(), "Capacitance extraction failed for net ", net_idx, ": ", errors[net_idx]);
+  }
+}
+
+void CapExtractor::buildGridSections(CornerData& corner)
+{
+  auto& database = RCXDM.getDatabase();
+  const double unit = 1.0 / database.get_layout_data().get_dbu_per_micron();
+  TopologyWires wires(database, corner, unit);
+  std::vector<std::vector<bool>> duplicates(wires.inputs.size());
+  for (std::size_t i = 0; i < wires.inputs.size(); ++i) {
+    auto& edge = *wires.edges[i];
+    const auto& line = edge.get_line_segment();
+    for (const auto& piece : _neighborhood->pieces(edge, line.get_lower(), line.get_upper(), unit, false)) {
+      const auto sides = pattern::gridSides(edge, piece, unit);
+      wires.addSpan(i, piece.lo, piece.hi, sides.lower, sides.upper);
+      if (!edge.get_is_special_net()) duplicates[i].push_back(piece.duplicate);
+    }
+  }
+  const auto etched = evaluateWireEtchProfiles(wires.inputs, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar);
+  if (!etched) RCXLOG.error(Loc::current(), "Invalid capacitance geometry: ", etched.error);
+  _sections.clear();
+  for (std::size_t i = 0; i < wires.inputs.size(); ++i) {
+    if (wires.edges[i]->get_is_special_net()) continue;
+    auto& sections = _sections[wires.edges[i]];
+    for (const auto& segment : (*etched)[i]) {
+      if (duplicates[i][segment.source_span]) continue;
+      const auto& span = wires.inputs[i].spans[segment.source_span];
+      sections.push_back({static_cast<int32_t>(std::llround(segment.start / unit)), static_cast<int32_t>(std::llround(segment.end / unit)),
+                          span.lower_neighbor == kNoWireNeighbor ? nullptr : wires.edges[span.lower_neighbor],
+                          span.upper_neighbor == kNoWireNeighbor ? nullptr : wires.edges[span.upper_neighbor],
+                          segment.geometry.width, segment.lower_spacing, segment.upper_spacing});
+    }
   }
 }
 
@@ -135,7 +177,7 @@ std::string CapExtractor::extractEdgeCapacitance(int32_t corner_idx, int32_t net
   Database& database = RCXDM.getDatabase();
   std::span<TopoEdge> edge_list = database.get_topo_pool().get_net_edge_list(net_idx);
   TopoEdge& edge = edge_list[edge_idx];
-  if (edge.get_is_via()) {
+  if (!edge.get_is_wire()) {
     return {};
   }
 
@@ -189,23 +231,25 @@ std::string CapExtractor::extractCapacitanceSpan(int32_t corner_idx, int32_t net
   const auto& master = design_names.at(edge.get_layer_idx());
   const std::string below = below_layer == 0 ? "SUBSTRATE" : design_names.at(below_layer);
   const std::string above = above_layer == -1 ? "-" : design_names.at(above_layer);
+  // Captab dimensions are planar micrometres; cross-layer context can split an etched section.
   const double unit = 1.0 / database.get_layout_data().get_dbu_per_micron();
-  const auto parts = _neighborhood->pieces(edge, start_coord, end_coord, unit);
+  _neighborhood->recordQuery(edge, start_coord, end_coord, unit);
+  const auto& sections = std::as_const(_sections).at(&edge);
   auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(CornerNetIdx(corner_idx, net_idx));
-  for (const auto& part : parts) {
-    if (part.duplicate) continue;
-    const auto sides = pattern::gridSides(edge, part, unit);
+  auto part = std::lower_bound(sections.begin(), sections.end(), start_coord,
+                               [](const GridSection& section, int32_t start) { return section.hi <= start; });
+  for (; part != sections.end() && part->lo < end_coord; ++part) {
+    const int32_t lo = std::max(start_coord, part->lo), hi = std::min(end_coord, part->hi);
     std::string error;
-    const auto caps = _grid->queryChecked(master, below, above, edge.get_width() * unit,
-                                          sides.lower ? sides.lower_spacing : -1., sides.upper ? sides.upper_spacing : -1., error);
+    const auto caps = _grid->queryChecked(master, below, above, part->width, part->lower_spacing, part->upper_spacing, error);
     if (!caps) return error;
-    _neighborhood->recordGridCoverage(part.hi - part.lo, caps->width_clamped, caps->gap_clamped);
-    const double length = unit * (part.hi - part.lo);
+    _neighborhood->recordGridCoverage(hi - lo, caps->width_clamped, caps->gap_clamped);
+    const double length = unit * (hi - lo);
     ground[edge_idx] += length * caps->ground;
-    if (sides.lower)
-      addDirectedCoupling(corner_idx, net_idx, edge_idx, sides.lower, part.lo, part.hi, length * caps->left);
-    if (sides.upper)
-      addDirectedCoupling(corner_idx, net_idx, edge_idx, sides.upper, part.lo, part.hi, length * caps->right);
+    if (part->lower)
+      addDirectedCoupling(corner_idx, net_idx, edge_idx, part->lower, lo, hi, length * caps->left);
+    if (part->upper)
+      addDirectedCoupling(corner_idx, net_idx, edge_idx, part->upper, lo, hi, length * caps->right);
   }
   return {};
 }

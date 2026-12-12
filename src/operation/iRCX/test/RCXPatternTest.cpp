@@ -85,9 +85,11 @@ int main()
   long owned_length = 0, masked = 0;
   for (int i = 1; i <= 2; ++i)
     for (auto& part : canonical.pieces(duplicate.get_edge(i), i == 1 ? 0 : 400, i == 1 ? 600 : 1000, .001)) {
-      if (part.duplicate)
+      if (part.duplicate) {
         masked += part.hi - part.lo;
-      else
+        const auto sides = pattern::gridSides(duplicate.get_edge(i), part, .001);
+        assert(sides.upper == &duplicate.get_edge(0) && std::abs(sides.upper_spacing - .1) < 1e-12);
+      } else
         owned_length += part.hi - part.lo;
     }
   assert(owned_length == 1000 && masked == 200);
@@ -166,6 +168,21 @@ int main()
   const auto interpolated = grid.query("M2", "M1", "M3", 2, -1, -1);
   assert(interpolated.ground == 12 && interpolated.ground_low == 4.5 && interpolated.ground_high == 7.5);
   assert(interpolated.left == 0 && interpolated.right == 0);
+  // A characterisation may sample several master widths for one context.  Every
+  // header adds an entry to that context's width axis, so a query between two of
+  // them interpolates instead of clamping to whichever width happened to be first.
+  std::istringstream width_axis("P M1 SUBSTRATE - 0.1\n-1 -1 10 0 0\n-1 0.1 10 0 2\n0.1 -1 10 2 0\n0.1 0.1 10 2 2\n"
+                                "P M1 SUBSTRATE - 0.3\n-1 -1 30 0 0\n-1 0.1 30 0 6\n0.1 -1 30 6 0\n0.1 0.1 30 6 6\n");
+  grid.read(width_axis);
+  const auto midway = grid.query("M1", "SUBSTRATE", "", 0.2, 0.1, 0.1);
+  assert(midway.ground == 20 && midway.left == 4 && midway.right == 4);
+  assert(!midway.width_clamped);
+  const auto at_low = grid.query("M1", "SUBSTRATE", "", 0.1, -1, -1);
+  assert(at_low.ground == 10 && !at_low.width_clamped);
+  const auto at_high = grid.query("M1", "SUBSTRATE", "", 0.3, -1, -1);
+  assert(at_high.ground == 30 && !at_high.width_clamped);
+  const auto beyond = grid.query("M1", "SUBSTRATE", "", 0.5, -1, -1);
+  assert(beyond.width_clamped && beyond.ground == 30);
   std::istringstream aggregate("P M1 SUBSTRATE - 1\n-1 -1 8 0 0\n-1 1 5 0 3\n1 -1 5 3 0\n1 1 2 3 3\n");
   grid.read(aggregate);
   const auto reloaded = grid.query("M1", "SUBSTRATE", "", 1, -1, -1);

@@ -35,6 +35,9 @@
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include <set>
 #include <algorithm>
@@ -68,8 +71,8 @@ typedef struct csoln ***LUT_TYPE;
 typedef int **NUMSOLN_TYPE;
 
 // Dynamically allocate LUTs.
-LUT_TYPE LUT;
-NUMSOLN_TYPE numsoln;
+LUT_TYPE LUT = nullptr;
+NUMSOLN_TYPE numsoln = nullptr;
 
 struct point {
         DTYPE x, y;
@@ -220,47 +223,92 @@ static int lut_valid_d = 0;
 extern std::string post9;
 extern std::string powv9;
 
-void readLUT() {
-  makeLUT(LUT, numsoln);
+static std::mutex lut_mutex;
+static std::condition_variable lut_idle;
+static unsigned lut_readers = 0;
 
-#if LUT_SOURCE==LUT_FILE
-  readLUTfiles(LUT, numsoln);
-  lut_valid_d = FLUTE_D;
+static void readLUTLocked()
+{
+  if (LUT != nullptr && lut_valid_d == FLUTE_D) {
+    return;
+  }
+  LUT_TYPE next_lut = nullptr;
+  NUMSOLN_TYPE next_numsoln = nullptr;
+  try {
+    makeLUT(next_lut, next_numsoln);
 
-#elif LUT_SOURCE==LUT_VAR
-  // Only init to d=8 on startup because d=9 is big and slow.
-  initLUT(FLUTE_D, LUT, numsoln);
+#if LUT_SOURCE == LUT_FILE
+    readLUTfiles(next_lut, next_numsoln);
+    lut_valid_d = FLUTE_D;
 
-#elif LUT_SOURCE==LUT_VAR_CHECK
-  readLUTfiles(LUT, numsoln);
-  // Temporaries to compare to file results.
-  LUT_TYPE LUT_;
-  NUMSOLN_TYPE numsoln_;
-  makeLUT(LUT_, numsoln_);
-  initLUT(FLUTE_D, LUT_, numsoln_);
-  checkLUT(LUT, numsoln, LUT_, numsoln_);
+#elif LUT_SOURCE == LUT_VAR
+    initLUT(FLUTE_D, next_lut, next_numsoln);
+
+#elif LUT_SOURCE == LUT_VAR_CHECK
+    readLUTfiles(next_lut, next_numsoln);
+    // Temporaries to compare to file results.
+    LUT_TYPE LUT_ = nullptr;
+    NUMSOLN_TYPE numsoln_ = nullptr;
+    makeLUT(LUT_, numsoln_);
+    initLUT(FLUTE_D, LUT_, numsoln_);
+    checkLUT(next_lut, next_numsoln, LUT_, numsoln_);
 #endif
+  } catch (...) {
+    if (next_lut != nullptr || next_numsoln != nullptr) {
+      deleteLUT(next_lut, next_numsoln);
+    }
+    lut_valid_d = 0;
+    throw;
+  }
+  LUT = next_lut;
+  numsoln = next_numsoln;
+}
+
+void readLUT()
+{
+  std::lock_guard<std::mutex> lock(lut_mutex);
+  readLUTLocked();
+}
+
+LutLease::LutLease()
+{
+  std::lock_guard<std::mutex> lock(lut_mutex);
+  readLUTLocked();
+  ++lut_readers;
+}
+
+LutLease::~LutLease()
+{
+  std::lock_guard<std::mutex> lock(lut_mutex);
+  if (--lut_readers == 0) {
+    lut_idle.notify_all();
+  }
 }
 
 static void
 makeLUT(LUT_TYPE &LUT,
 	NUMSOLN_TYPE &numsoln)
 {
-  LUT = new struct csoln **[FLUTE_D + 1];
-  numsoln = new int*[FLUTE_D + 1];
+  LUT = new struct csoln**[FLUTE_D + 1]();
+  numsoln = new int*[FLUTE_D + 1]();
   for (int d = 4; d <= FLUTE_D; d++) {
-    LUT[d] = new struct csoln *[MGROUP];
-    for (int k = 0; k < MGROUP; k++) {
-      LUT[d][k] = nullptr;
-    }
-    numsoln[d] = new int[MGROUP];
+    LUT[d] = new struct csoln*[MGROUP]();
+    numsoln[d] = new int[MGROUP]();
   }
 }
 
 void
 deleteLUT()
 {
+  std::unique_lock<std::mutex> lock(lut_mutex);
+  lut_idle.wait(lock, [] { return lut_readers == 0; });
+  if (LUT == nullptr) {
+    return;
+  }
   deleteLUT(LUT, numsoln);
+  LUT = nullptr;
+  numsoln = nullptr;
+  lut_valid_d = 0;
 }
 
 static void
@@ -268,10 +316,15 @@ deleteLUT(LUT_TYPE &LUT,
 	  NUMSOLN_TYPE &numsoln)
 {
   std::set<struct csoln*> ref_set;
-  for (int d = 4; d <= FLUTE_D; d++) {
-    for (int k = 0; k < MGROUP; k++) {
-      if (LUT[d][k] != nullptr) {
-        ref_set.insert(LUT[d][k]);
+  if (LUT != nullptr) {
+    for (int d = 4; d <= FLUTE_D; d++) {
+      if (LUT[d] == nullptr) {
+        continue;
+      }
+      for (int k = 0; k < MGROUP; k++) {
+        if (LUT[d][k] != nullptr) {
+          ref_set.insert(LUT[d][k]);
+        }
       }
     }
   }
@@ -280,8 +333,12 @@ deleteLUT(LUT_TYPE &LUT,
   }
 
   for (int d = 4; d <= FLUTE_D; d++) {
-    delete [] LUT[d];
-    delete [] numsoln[d];
+    if (LUT != nullptr) {
+      delete[] LUT[d];
+    }
+    if (numsoln != nullptr) {
+      delete[] numsoln[d];
+    }
   }
   delete [] numsoln;
   delete [] LUT;
@@ -298,6 +355,19 @@ charNum(unsigned char c)
     return 0;
 }
 
+static inline int parseUnsignedInt(const char*& ptr)
+{
+  while (*ptr == ' ' || *ptr == '\t' || *ptr == '\n' || *ptr == '\r') {
+    ++ptr;
+  }
+  int value = 0;
+  while (*ptr >= '0' && *ptr <= '9') {
+    value = value * 10 + (*ptr - '0');
+    ++ptr;
+  }
+  return value;
+}
+
 // Init LUTs from base64 encoded string variables.
 static void
 initLUT(int to_d,
@@ -312,21 +382,21 @@ initLUT(int to_d,
 #endif
 
   for (int d = 4; d <= to_d; d++) {
-    int char_cnt;
-    sscanf(pwv, "d=%d%n", &d, &char_cnt);
-    pwv += char_cnt + 1;
+    pwv += 2;  // "d="
+    d = parseUnsignedInt(pwv);
+    ++pwv;  // '\n'
 #if FLUTE_ROUTING == 1
-    sscanf(prt, "d=%d%n", &d, &char_cnt);
-    prt += char_cnt + 1;
+    prt += 2;  // "d="
+    d = parseUnsignedInt(prt);
+    ++prt;  // '\n'
 #endif
     for (int k = 0; k < numgrp[d]; k++) {
       int ns = charNum(*pwv++);
       if (ns == 0) {  // same as some previous group
-	int kk;
-	sscanf(pwv, "%d%n", &kk, &char_cnt);
-	pwv += char_cnt + 1;
-	numsoln[d][k] = numsoln[d][kk];
-	LUT[d][k] = LUT[d][kk];
+        int kk = parseUnsignedInt(pwv);
+        ++pwv;  // '\n'
+        numsoln[d][k] = numsoln[d][kk];
+        LUT[d][k] = LUT[d][kk];
       } else {
 	pwv++;   // '\n'
 	numsoln[d][k] = ns;
@@ -444,55 +514,50 @@ checkLUT(LUT_TYPE LUT1,
 
 */
 
-static const std::string base64_chars = 
-             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-             "abcdefghijklmnopqrstuvwxyz"
-             "0123456789+/";
-
-
-static inline bool is_base64(unsigned char c) {
-  return (isalnum(c) || (c == '+') || (c == '/'));
-}
-
-static std::string
-base64_decode(std::string const& encoded_string) {
-  int in_len = encoded_string.size();
-  int i = 0;
-  int j = 0;
-  int in_ = 0;
-  char char_array_4[4], char_array_3[3];
+static std::string base64_decode(std::string const& encoded_string)
+{
+  static const int8_t kDecode[256] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, -1, -1, 63, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -1, -1, -1,
+      -1, 0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, -1,
+      -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  };
+  const size_t in_len = encoded_string.size();
   std::string ret;
-
-  while (in_len-- && ( encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
-    char_array_4[i++] = encoded_string[in_]; in_++;
-    if (i ==4) {
-      for (i = 0; i <4; i++)
-        char_array_4[i] = base64_chars.find(char_array_4[i]);
-
-      char_array_3[0] = (char_array_4[0] << 2) + ((char_array_4[1] & 0x30) >> 4);
-      char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-      char_array_3[2] = ((char_array_4[2] & 0x3) << 6) + char_array_4[3];
-
-      for (i = 0; (i < 3); i++)
-        ret += char_array_3[i];
+  ret.reserve((in_len / 4) * 3 + 3);
+  const unsigned char* src = reinterpret_cast<const unsigned char*>(encoded_string.data());
+  uint8_t quad[4];
+  int i = 0;
+  for (size_t pos = 0; pos < in_len; ++pos) {
+    const int8_t val = kDecode[src[pos]];
+    if (val < 0) {
+      break;
+    }
+    quad[i++] = static_cast<uint8_t>(val);
+    if (i == 4) {
+      ret.push_back(static_cast<char>((quad[0] << 2) | (quad[1] >> 4)));
+      ret.push_back(static_cast<char>(((quad[1] & 0x0f) << 4) | (quad[2] >> 2)));
+      ret.push_back(static_cast<char>(((quad[2] & 0x03) << 6) | quad[3]));
       i = 0;
     }
   }
-
-  if (i) {
-    for (j = i; j <4; j++)
-      char_array_4[j] = 0;
-
-    for (j = 0; j <4; j++)
-      char_array_4[j] = base64_chars.find(char_array_4[j]);
-
-    char_array_3[0] = (char_array_4[0] << 2) + ((char_array_4[1] & 0x30) >> 4);
-    char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-    char_array_3[2] = ((char_array_4[2] & 0x3) << 6) + char_array_4[3];
-
-    for (j = 0; (j < i - 1); j++) ret += char_array_3[j];
+  if (i > 0) {
+    for (int j = i; j < 4; ++j) {
+      quad[j] = 0;
+    }
+    const char out3[3] = {
+        static_cast<char>((quad[0] << 2) | (quad[1] >> 4)),
+        static_cast<char>(((quad[1] & 0x0f) << 4) | (quad[2] >> 2)),
+        static_cast<char>(((quad[2] & 0x03) << 6) | quad[3]),
+    };
+    for (int j = 0; j < i - 1; ++j) {
+      ret.push_back(out3[j]);
+    }
   }
-
   return ret;
 }
 
@@ -712,18 +777,46 @@ DTYPE flutes_wl_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
         int *si, *s1, *s2;
         
         degree = d + 1;
-        score = (float *)malloc(sizeof(float) * (2 * degree));
-        penalty = (float *)malloc(sizeof(float) * (degree));
-        
-        x1 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        x2 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        y1 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        y2 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        distx = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        disty = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        si = (int *)malloc(sizeof(int) * (degree));
-        s1 = (int *)malloc(sizeof(int) * (degree));
-        s2 = (int *)malloc(sizeof(int) * (degree));
+        constexpr int kStackDeg = 128;
+        float score_stack[2 * kStackDeg];
+        float penalty_stack[kStackDeg];
+        DTYPE x1_stack[kStackDeg];
+        DTYPE x2_stack[kStackDeg];
+        DTYPE y1_stack[kStackDeg];
+        DTYPE y2_stack[kStackDeg];
+        DTYPE distx_stack[kStackDeg];
+        DTYPE disty_stack[kStackDeg];
+        int si_stack[kStackDeg];
+        int s1_stack[kStackDeg];
+        int s2_stack[kStackDeg];
+        const bool use_stack = degree <= kStackDeg;
+        score = use_stack ? score_stack : (float *)malloc(sizeof(float) * (2 * degree));
+        penalty = use_stack ? penalty_stack : (float *)malloc(sizeof(float) * (degree));
+
+        x1 = use_stack ? x1_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        x2 = use_stack ? x2_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        y1 = use_stack ? y1_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        y2 = use_stack ? y2_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        distx = use_stack ? distx_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        disty = use_stack ? disty_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        si = use_stack ? si_stack : (int *)malloc(sizeof(int) * (degree));
+        s1 = use_stack ? s1_stack : (int *)malloc(sizeof(int) * (degree));
+        s2 = use_stack ? s2_stack : (int *)malloc(sizeof(int) * (degree));
+        auto free_bufs = [&]() {
+                if (!use_stack) {
+                        free(score);
+                        free(penalty);
+                        free(x1);
+                        free(x2);
+                        free(y1);
+                        free(y2);
+                        free(distx);
+                        free(disty);
+                        free(si);
+                        free(s1);
+                        free(s2);
+                }
+        };
 
         ensureLUT(d);
 
@@ -747,17 +840,7 @@ DTYPE flutes_wl_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
 
                         return_val = flutes_wl_LMD(ms + 2, x1, y1, s1, acc) +
                                      flutes_wl_LMD(d - ms, xs + ms, ys + ms, s2, acc);
-                        free(score);
-                        free(penalty);
-                        free(x1);
-                        free(x2);
-                        free(y1);
-                        free(y2);
-                        free(distx);
-                        free(disty);
-                        free(si);
-                        free(s1);
-                        free(s2);
+                        free_bufs();
                         
                         return return_val;
                 }
@@ -784,17 +867,7 @@ DTYPE flutes_wl_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
 
                         return_val = flutes_wl_LMD(d + 1 - ms, x1, y1, s1, acc) +
                                 flutes_wl_LMD(ms + 1, xs, ys + d - 1 - ms, s2, acc);
-                        free(score);
-                        free(penalty);
-                        free(x1);
-                        free(x2);
-                        free(y1);
-                        free(y2);
-                        free(distx);
-                        free(disty);
-                        free(si);
-                        free(s1);
-                        free(s2);
+                        free_bufs();
                         return return_val;
                 }
         }
@@ -971,17 +1044,7 @@ DTYPE flutes_wl_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc) {
         }
         return_val = minl;
         
-        free(score);
-        free(penalty);
-        free(x1);
-        free(x2);
-        free(y1);
-        free(y2);
-        free(distx);
-        free(disty);
-        free(si);
-        free(s1);
-        free(s2);
+        free_bufs();
         return return_val;
 }
 
@@ -1026,12 +1089,19 @@ Tree flute(int d, DTYPE x[], DTYPE y[], int acc) {
                 t.branch[1].n = 1;
         } else {
                 ensureLUT(d);
-                
-                xs = (DTYPE *)malloc(sizeof(DTYPE) * (d));
-                ys = (DTYPE *)malloc(sizeof(DTYPE) * (d));
-                s = (int *)malloc(sizeof(int) * (d));
-                pt = (struct point *)malloc(sizeof(struct point) * (d + 1));
-                ptp = (struct point **)malloc(sizeof(struct point *) * (d + 1));
+
+                constexpr int kStackDeg = 128;
+                DTYPE xs_stack[kStackDeg];
+                DTYPE ys_stack[kStackDeg];
+                int s_stack[kStackDeg];
+                struct point pt_stack[kStackDeg + 1];
+                struct point *ptp_stack[kStackDeg + 1];
+                const bool use_stack = d <= kStackDeg;
+                xs = use_stack ? xs_stack : (DTYPE *)malloc(sizeof(DTYPE) * (d));
+                ys = use_stack ? ys_stack : (DTYPE *)malloc(sizeof(DTYPE) * (d));
+                s = use_stack ? s_stack : (int *)malloc(sizeof(int) * (d));
+                pt = use_stack ? pt_stack : (struct point *)malloc(sizeof(struct point) * (d + 1));
+                ptp = use_stack ? ptp_stack : (struct point **)malloc(sizeof(struct point *) * (d + 1));
 
                 for (i = 0; i < d; i++) {
                         pt[i].x = x[i];
@@ -1105,11 +1175,13 @@ Tree flute(int d, DTYPE x[], DTYPE y[], int acc) {
 
                 t = flutes(d, xs, ys, s, acc);
 
-                free(xs);
-                free(ys);
-                free(s);
-                free(pt);
-                free(ptp);
+                if (!use_stack) {
+                        free(xs);
+                        free(ys);
+                        free(s);
+                        free(pt);
+                        free(ptp);
+                }
         }
 
         return t;
@@ -1307,18 +1379,46 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
         DTYPE *x1, *x2, *y1, *y2;
         
         degree = d + 1;
-        score = (float *)malloc(sizeof(float) * (2 * degree));
-        penalty = (float *)malloc(sizeof(float) * (degree));
-        
-        x1 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        x2 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        y1 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        y2 = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        distx = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        disty = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        si = (int *)malloc(sizeof(int) * (degree));
-        s1 = (int *)malloc(sizeof(int) * (degree));
-        s2 = (int *)malloc(sizeof(int) * (degree));
+        constexpr int kStackDeg = 128;
+        float score_stack[2 * kStackDeg];
+        float penalty_stack[kStackDeg];
+        DTYPE x1_stack[kStackDeg];
+        DTYPE x2_stack[kStackDeg];
+        DTYPE y1_stack[kStackDeg];
+        DTYPE y2_stack[kStackDeg];
+        DTYPE distx_stack[kStackDeg];
+        DTYPE disty_stack[kStackDeg];
+        int si_stack[kStackDeg];
+        int s1_stack[kStackDeg];
+        int s2_stack[kStackDeg];
+        const bool use_stack = degree <= kStackDeg;
+        score = use_stack ? score_stack : (float *)malloc(sizeof(float) * (2 * degree));
+        penalty = use_stack ? penalty_stack : (float *)malloc(sizeof(float) * (degree));
+
+        x1 = use_stack ? x1_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        x2 = use_stack ? x2_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        y1 = use_stack ? y1_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        y2 = use_stack ? y2_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        distx = use_stack ? distx_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        disty = use_stack ? disty_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        si = use_stack ? si_stack : (int *)malloc(sizeof(int) * (degree));
+        s1 = use_stack ? s1_stack : (int *)malloc(sizeof(int) * (degree));
+        s2 = use_stack ? s2_stack : (int *)malloc(sizeof(int) * (degree));
+        auto free_bufs = [&]() {
+                if (!use_stack) {
+                        free(score);
+                        free(penalty);
+                        free(x1);
+                        free(x2);
+                        free(y1);
+                        free(y2);
+                        free(distx);
+                        free(disty);
+                        free(si);
+                        free(s1);
+                        free(s2);
+                }
+        };
 
         if (s[0] < s[d - 1]) {
                 ms = std::max(s[0], s[1]);
@@ -1344,17 +1444,7 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
                         free(t1.branch);
                         free(t2.branch);
                         
-                        free(score);
-                        free(penalty);
-                        free(x1);
-                        free(x2);
-                        free(y1);
-                        free(y2);
-                        free(distx);
-                        free(disty);
-                        free(si);
-                        free(s1);
-                        free(s2);
+                        free_bufs();
                         
                         return t;
                 }
@@ -1385,17 +1475,7 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
                         free(t1.branch);
                         free(t2.branch);
                         
-                        free(score);
-                        free(penalty);
-                        free(x1);
-                        free(x2);
-                        free(y1);
-                        free(y2);
-                        free(distx);
-                        free(disty);
-                        free(si);
-                        free(s1);
-                        free(s2);
+                        free_bufs();
 
                         return t;
                 }
@@ -1603,17 +1683,7 @@ Tree flutes_MD(int d, DTYPE xs[], DTYPE ys[], int s[], int acc)
         free(bestt1.branch);
         free(bestt2.branch);
 
-        free(score);
-        free(penalty);
-        free(x1);
-        free(x2);
-        free(y1);
-        free(y2);
-        free(distx);
-        free(disty);
-        free(si);
-        free(s1);
-        free(s2);
+        free_bufs();
         
         return t;
 }
@@ -1805,12 +1875,20 @@ void local_refinement(int deg, Tree *tp, int p) {
         Tree tt;
         
         degree = deg + 1;
-        SteinerPin = (int *)malloc(sizeof(int) * (2 * degree));
-        index = (int *)malloc(sizeof(int) * (2 * degree));
-        x = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        xs = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        ys = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
-        ss = (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        constexpr int kStackDeg = 128;
+        int steiner_pin_stack[2 * kStackDeg];
+        int index_stack[2 * kStackDeg];
+        DTYPE x_stack[kStackDeg];
+        DTYPE xs_stack[kStackDeg];
+        DTYPE ys_stack[kStackDeg];
+        int ss_stack[kStackDeg];
+        const bool use_stack = degree <= kStackDeg;
+        SteinerPin = use_stack ? steiner_pin_stack : (int *)malloc(sizeof(int) * (2 * degree));
+        index = use_stack ? index_stack : (int *)malloc(sizeof(int) * (2 * degree));
+        x = use_stack ? x_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        xs = use_stack ? xs_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        ys = use_stack ? ys_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
+        ss = use_stack ? ss_stack : (DTYPE *)malloc(sizeof(DTYPE) * (degree));
 
         d = tp->deg;
         root = tp->branch[p].n;
@@ -1903,12 +1981,14 @@ void local_refinement(int deg, Tree *tp, int p) {
                 free(tt.branch);
         }
 
-        free(SteinerPin);
-        free(index);
-        free(x);
-        free(xs);
-        free(ys);
-        free(ss);
+        if (!use_stack) {
+                free(SteinerPin);
+                free(index);
+                free(x);
+                free(xs);
+                free(ys);
+                free(ss);
+        }
         
         return;
 }

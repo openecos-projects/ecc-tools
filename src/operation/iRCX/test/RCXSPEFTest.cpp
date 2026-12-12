@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,16 +18,12 @@
 #include "model/PlotSpefModel.hh"
 #include "reader/SpefReader.hh"
 #include "select/PlotSpefSelect.hh"
+#include "support/TestSupport.hpp"
 #include "topology/SpefTopologyBuilder.hh"
 
 namespace {
 
-void require(bool condition, const std::string& message)
-{
-  if (!condition) {
-    throw std::runtime_error(message);
-  }
-}
+using ircx::test::require;
 
 const std::string kHeader = R"(*SPEF "IEEE 1481-1999"
 *DESIGN "spef_regression"
@@ -49,20 +44,9 @@ const std::string kHeader = R"(*SPEF "IEEE 1481-1999"
 class Fixture
 {
  public:
-  Fixture()
-  {
-    auto pattern = (std::filesystem::temp_directory_path() / "ircx-spef-XXXXXX").string();
-    require(mkdtemp(pattern.data()) != nullptr, "cannot create SPEF fixture directory");
-    _directory = pattern;
-  }
-  ~Fixture()
-  {
-    std::error_code error;
-    std::filesystem::remove_all(_directory, error);
-  }
   auto write(const std::string& body) const -> std::filesystem::path
   {
-    const auto path = _directory / "test.spef";
+    const auto path = _temporary.path() / "test.spef";
     std::ofstream out(path);
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out << kHeader << body;
@@ -85,7 +69,7 @@ class Fixture
   }
 
  private:
-  std::filesystem::path _directory;
+  ircx::test::TemporaryDirectory _temporary{"ircx-spef"};
 };
 
 void checkDecode()
@@ -96,7 +80,7 @@ void checkDecode()
   require(spef::removeEscapes(R"(\A\_\$\\)") == R"(A_$\)", "decoder mishandled consecutive escape pairs");
   spef::Exchange exchange("test.spef");
   exchange.index_to_name_map[1] = "inst";
-  require(spef::expandName(exchange, R"(*1:p\\x)") == R"(inst:p\x)", "indexed pin suffix lost a backslash");
+  require(spef::expandName(exchange, R"(*1:p\\x)") == R"(inst:p\\x)", "indexed pin suffix lost its escaped backslash");
 
   Fixture fixture;
   const auto path = fixture.write(R"(*D_NET n\\x 1
@@ -110,8 +94,8 @@ void checkDecode()
   require(reader.read(path.string()), "cannot parse escaped names");
   reader.expandName();
   const auto& net = reader.getSpefFile()->nets.at(0);
-  require(net.name == R"(n\x)" && net.conns.at(0).pin_port_name == R"(inst:p\x)"
-              && net.caps.at(0).node1 == R"(inst:p\x)",
+  require(net.name == R"(n\\x)" && net.conns.at(0).pin_port_name == R"(inst:p\\x)"
+              && net.caps.at(0).node1 == R"(inst:p\\x)",
           "SPEF reader changed name identity");
   ircx::compare_spef::SpefReader compare_reader;
   ircx::compare_spef::Data data;
@@ -218,6 +202,51 @@ void checkConsumers(bool topology_only)
           "topology import lost escaped-name nodes or edges");
 }
 
+void checkTopologyBusAndContact()
+{
+  Fixture fixture;
+  const auto path = fixture.write(R"(*D_NET block/data\[0\] 0
+*CONN
+*I u:data\[0\] I *C 0 0 // $lvl=1
+*N block/data\[0\]:1 *C 0 1 // $lvl=1
+*RES
+1 u:data\[0\] block/data\[0\]:1 0.001 // $lvl=1 $l=0 $w=0
+*END
+*D_NET block/data[0] 0
+*CONN
+*I u:data[0] I *C 0 0 // $lvl=1
+*N block/data[0]:1 *C 1 0 // $lvl=1
+*RES
+1 u:data[0] block/data[0]:1 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)");
+  ircx::LayoutData layout;
+  layout.set_dbu_per_micron(1000);
+  layout.get_routing_layer_map()[1] = ircx::RoutingLayer{};
+  ircx::LayerTable layers;
+  layers.register_design_layer(1, "M1");
+  for (const std::string name : {R"(data\[0\])", "data[0]"}) {
+    ircx::Net net;
+    net.set_net_idx(static_cast<int32_t>(layout.get_net_list().size()));
+    net.set_net_name("block/" + name);
+    ircx::Pin pin;
+    pin.set_pin_name("u:" + name);
+    net.get_pin_list().push_back(std::move(pin));
+    layout.get_net_list().push_back(std::move(net));
+  }
+
+  ircx::TopoPool topology;
+  require(ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, path.string(), true),
+          "could not import distinct literal and bus names");
+  for (int index = 0; index < 2; ++index) {
+    const auto nodes = topology.get_net_node_list(index);
+    const auto edges = topology.get_net_edge_list(index);
+    require(nodes.size() == 2 && nodes[0].get_pin_name() == layout.get_net_list()[index].get_pin_list()[0].get_pin_name(),
+            "topology import changed a literal or bus pin identity");
+    require(edges.size() == 1 && edges[0].get_is_contact() == (index == 0), "topology import changed the resistor edge kind");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -236,6 +265,7 @@ int main(int argc, char** argv)
       checkConsumers(false);
     } else if (scenario == "topology_names") {
       checkConsumers(true);
+      checkTopologyBusAndContact();
     } else {
       throw std::runtime_error("unknown SPEF scenario: " + scenario);
     }

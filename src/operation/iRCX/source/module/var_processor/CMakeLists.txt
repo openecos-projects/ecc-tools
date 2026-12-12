@@ -13,6 +13,7 @@ target_include_directories(ircx_metal_density PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 add_library(ircx_var_processor
     ${IRCX_MODULE}/var_processor/VarProcessor.cpp
     ${IRCX_MODULE}/var_processor/vp_data_manager/LayoutMetal.cpp
+    ${IRCX_MODULE}/var_processor/vp_data_manager/FabricatedMetal.cpp
     ${IRCX_MODULE}/var_processor/vp_data_manager/DensityGeometry.cpp
 )
 
