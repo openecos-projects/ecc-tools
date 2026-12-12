@@ -64,8 +64,8 @@ class LVSReporter
   std::set<std::string> getRoutingOpenNetNameSet();
   std::set<std::string> getPowerOpenTerminalNameSet(ConnectType connect_type);
   std::vector<Violation> buildShortMarkerViolations();
-  std::vector<Shape> getViolationComponentShapeList(const Violation& violation, int32_t component_id,
-                                                    std::unordered_set<int32_t>& emitted_power_open_component_set);
+  void indexPowerOpenIslands(LRModel& lr_model, const std::vector<const Violation*>& violation_list);
+  std::vector<Shape> getViolationComponentShapeList(const LRModel& lr_model, const Violation& violation, int32_t component_id);
   std::vector<const Violation*> getViolationList(const std::vector<Violation>& marker_short_violation_list);
   void outputRPT(const LRModel& lr_model, const std::vector<fort::char_table>& summary_table_list, const std::vector<const Violation*>& violation_list);
   std::string getJoinedString(const std::vector<int32_t>& value_list);

@@ -49,8 +49,12 @@ class PhysicalGraph
  public:
   PhysicalGraph() = default;
   // getter
-  std::map<std::string, int32_t>& get_terminal_component_map() { return _terminal_component_map; }
-  std::map<std::string, int32_t>& get_pg_terminal_component_map() { return _pg_terminal_component_map; }
+  std::unordered_map<std::string, int32_t>& get_terminal_component_map()
+  {
+    materializeTerminalComponentMap();
+    return _terminal_component_map;
+  }
+  std::unordered_map<std::string, int32_t>& get_pg_terminal_component_map() { return _pg_terminal_component_map; }
   std::vector<NetRoutingGraph>& get_net_routing_graph_list() { return _net_routing_graph_list; }
   std::set<std::string>& get_power_net_name_set() { return _power_net_name_set; }
   std::set<std::string>& get_ground_net_name_set() { return _ground_net_name_set; }
@@ -64,8 +68,12 @@ class PhysicalGraph
   std::vector<ObstacleShape>& get_obstacle_shape_list() { return _obstacle_shape_list; }
   std::vector<ShortMarker>& get_short_marker_list() { return _short_marker_list; }
   // const getter
-  const std::map<std::string, int32_t>& get_terminal_component_map() const { return _terminal_component_map; }
-  const std::map<std::string, int32_t>& get_pg_terminal_component_map() const { return _pg_terminal_component_map; }
+  const std::unordered_map<std::string, int32_t>& get_terminal_component_map() const
+  {
+    materializeTerminalComponentMap();
+    return _terminal_component_map;
+  }
+  const std::unordered_map<std::string, int32_t>& get_pg_terminal_component_map() const { return _pg_terminal_component_map; }
   const std::vector<NetRoutingGraph>& get_net_routing_graph_list() const { return _net_routing_graph_list; }
   const std::set<std::string>& get_power_net_name_set() const { return _power_net_name_set; }
   const std::set<std::string>& get_ground_net_name_set() const { return _ground_net_name_set; }
@@ -111,17 +119,51 @@ class PhysicalGraph
   }
   NetRoutingGraph* getNetRoutingGraph(const std::string& net_name) { return getNetRoutingGraph(getNetId(net_name)); }
   const NetRoutingGraph* getNetRoutingGraph(const std::string& net_name) const { return getNetRoutingGraph(getNetId(net_name)); }
-  std::vector<int32_t>& getOrCreateNetRoutingShapeComponentIdList(int32_t net_id) { return _net_routing_shape_component_id_list_map[net_id]; }
+  void reserveNetRoutingShapeComponentIdLists(size_t net_num) { _net_routing_shape_component_id_lists.reserve(net_num); }
+  std::vector<int32_t>& getOrCreateNetRoutingShapeComponentIdList(int32_t net_id)
+  {
+    if (net_id < 0) {
+      throw std::out_of_range("Negative net ID");
+    }
+    size_t index = static_cast<size_t>(net_id);
+    if (index >= _net_routing_shape_component_id_lists.size()) {
+      _net_routing_shape_component_id_lists.resize(index + 1);
+    }
+    return _net_routing_shape_component_id_lists[index];
+  }
   std::vector<int32_t>* getNetRoutingShapeComponentIdList(int32_t net_id)
   {
-    auto iter = _net_routing_shape_component_id_list_map.find(net_id);
-    return iter == _net_routing_shape_component_id_list_map.end() ? nullptr : &iter->second;
+    return const_cast<std::vector<int32_t>*>(std::as_const(*this).getNetRoutingShapeComponentIdList(net_id));
   }
   const std::vector<int32_t>* getNetRoutingShapeComponentIdList(int32_t net_id) const
   {
-    auto iter = _net_routing_shape_component_id_list_map.find(net_id);
-    return iter == _net_routing_shape_component_id_list_map.end() ? nullptr : &iter->second;
+    return net_id >= 0 && static_cast<size_t>(net_id) < _net_routing_shape_component_id_lists.size() ? &_net_routing_shape_component_id_lists[net_id] : nullptr;
   }
+  void deferTerminalComponentMapBuild()
+  {
+    _terminal_component_map.clear();
+    _terminal_component_map_pending = true;
+  }
+  int32_t findTerminalComponentId(int32_t net_id, const std::string& terminal_name) const
+  {
+    if (!_terminal_component_map_pending) {
+      auto iter = _terminal_component_map.find(terminal_name);
+      return iter == _terminal_component_map.end() ? -1 : iter->second;
+    }
+    const NetRoutingGraph* routing_graph = getNetRoutingGraph(net_id);
+    const auto* component_ids = getNetRoutingShapeComponentIdList(net_id);
+    if (routing_graph == nullptr || component_ids == nullptr) {
+      return -1;
+    }
+    auto iter = routing_graph->get_terminal_shape_idx_map().find(terminal_name);
+    if (iter == routing_graph->get_terminal_shape_idx_map().end()) {
+      return -1;
+    }
+    int32_t shape_idx = NetRoutingGraph::getFirstValidShapeIdx(iter->second, component_ids->size());
+    return shape_idx < 0 ? -1 : (*component_ids)[shape_idx];
+  }
+  void reservePGTerminalComponentMap(size_t terminal_num) { _pg_terminal_component_map.reserve(terminal_num); }
+  void setPGTerminalComponentId(const std::string& terminal_name, int32_t component_id) { _pg_terminal_component_map[terminal_name] = component_id; }
   // PG component IDs describe connectivity within one net, independently of global shorts.
   std::vector<int32_t>& getOrCreatePGNetRoutingShapeComponentIdList(int32_t net_id) { return _pg_net_routing_shape_component_id_list_map[net_id]; }
   const std::vector<int32_t>* getPGNetRoutingShapeComponentIdList(int32_t net_id) const
@@ -189,8 +231,9 @@ class PhysicalGraph
   void resetDerivedData()
   {
     _terminal_component_map.clear();
+    _terminal_component_map_pending = false;
     _pg_terminal_component_map.clear();
-    _net_routing_shape_component_id_list_map.clear();
+    _net_routing_shape_component_id_lists.clear();
     _pg_net_routing_shape_component_id_list_map.clear();
     _component_net_id_map.clear();
     _component_shape_ref_map.clear();
@@ -215,10 +258,29 @@ class PhysicalGraph
   }
 
  private:
-  std::map<std::string, int32_t> _terminal_component_map;
-  std::map<std::string, int32_t> _pg_terminal_component_map;
+  // Only the compatibility getters materialize the full map. Production checks use the per-net index.
+  void materializeTerminalComponentMap() const
+  {
+    if (!_terminal_component_map_pending) {
+      return;
+    }
+    for (size_t net_id = 0; net_id < std::min(_net_routing_graph_list.size(), _net_routing_shape_component_id_lists.size()); ++net_id) {
+      const auto& component_ids = _net_routing_shape_component_id_lists[net_id];
+      for (const auto& [terminal_name, shape_idx_list] : _net_routing_graph_list[net_id].get_terminal_shape_idx_map()) {
+        int32_t shape_idx = NetRoutingGraph::getFirstValidShapeIdx(shape_idx_list, component_ids.size());
+        if (shape_idx >= 0) {
+          _terminal_component_map[terminal_name] = component_ids[shape_idx];
+        }
+      }
+    }
+    _terminal_component_map_pending = false;
+  }
+
+  mutable std::unordered_map<std::string, int32_t> _terminal_component_map;
+  mutable bool _terminal_component_map_pending = false;
+  std::unordered_map<std::string, int32_t> _pg_terminal_component_map;
   std::vector<NetRoutingGraph> _net_routing_graph_list;
-  std::unordered_map<int32_t, std::vector<int32_t>> _net_routing_shape_component_id_list_map;
+  std::vector<std::vector<int32_t>> _net_routing_shape_component_id_lists;
   std::unordered_map<int32_t, std::vector<int32_t>> _pg_net_routing_shape_component_id_list_map;
   std::set<std::string> _power_net_name_set;
   std::set<std::string> _ground_net_name_set;

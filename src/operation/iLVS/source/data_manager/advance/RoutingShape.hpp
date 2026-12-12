@@ -25,7 +25,6 @@ class RoutingShape
 {
  public:
   RoutingShape() = default;
-  ~RoutingShape() = default;
   // getter
   Shape& get_shape() { return _shape; }
   int32_t get_layer_order() const { return _layer_order; }

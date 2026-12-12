@@ -54,7 +54,8 @@ class RoutingChecker
 
   RCModel initRCModel();
   void checkRouting(RCModel& rc_model);
-  RoutingCheck checkNetRoutingConnectivity(const std::string& net_name, const Net& net, const NetRoutingGraph* routing_graph);
+  RoutingCheck checkNetRoutingConnectivity(const std::string& net_name, const Net& net, const NetRoutingGraph* routing_graph,
+                                           const std::vector<int32_t>* shape_comp_ids, const std::vector<uint8_t>& is_short_component);
   bool isIntersected(const Shape& first_shape, const Shape& second_shape);
   int32_t getTerminalRoot(const NetRoutingGraph& routing_graph, const std::string& terminal_name, DisjointSet& graph);
   void checkShort(RCModel& rc_model);

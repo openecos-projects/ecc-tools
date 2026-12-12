@@ -88,6 +88,8 @@ struct LVSReporter::LRModel
 {
   std::string rpt_file_path;
   std::string json_file_path;
+  std::unordered_map<int32_t, const Violation*> first_power_open_by_component;
+  std::unordered_map<const Violation*, std::vector<int32_t>> island_shape_indices;
 };
 
 struct LVSReporter::LVSConnectivitySummaryRow
@@ -148,6 +150,7 @@ void LVSReporter::report()
   // With repeated runs, invalidate the previous completion marker before updating its siblings.
   LVSUTIL.removeOutputFile(lr_model.json_file_path);
   try {
+    indexPowerOpenIslands(lr_model, violation_list);
     LVSLOG.info(Loc::current(), "Writing RPT...");
     outputRPT(lr_model, summary_table_list, violation_list);
     LVSLOG.info(Loc::current(), "Writing JSON...");
@@ -365,50 +368,80 @@ std::vector<Violation> LVSReporter::buildShortMarkerViolations()
   return violations;
 }
 
-std::vector<Shape> LVSReporter::getViolationComponentShapeList(const Violation& violation, int32_t component_id,
-                                                               std::unordered_set<int32_t>& emitted_power_open_component_set)
+void LVSReporter::indexPowerOpenIslands(LRModel& lr_model, const std::vector<const Violation*>& violation_list)
 {
   const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  const ViolationType type = violation.get_violation_type();
+  const auto& pg_terminals = physical_graph.get_pg_terminal_component_map();
+  // The first open shows the entire global component. Later opens show only their own PG island.
+  std::unordered_map<int32_t, std::unordered_map<int32_t, const Violation*>> islands_by_net;
+  for (const Violation* violation : violation_list) {
+    const auto type = violation->get_violation_type();
+    if (type != ViolationType::kPowerOpenVDD && type != ViolationType::kPowerOpenVSS) {
+      continue;
+    }
+    bool needs_island = false;
+    for (int32_t component_id : violation->get_component_id_list()) {
+      if (!lr_model.first_power_open_by_component.emplace(component_id, violation).second) {
+        needs_island = true;
+      }
+    }
+    if (!needs_island) {
+      continue;
+    }
+    // PDNChecker groups disconnected terminals by net and PG component.
+    int32_t net_id = physical_graph.getNetId(violation->get_net_name());
+    auto& islands = islands_by_net[net_id];
+    for (const auto& terminal : violation->get_terminal_name_list()) {
+      auto iter = pg_terminals.find(terminal);
+      if (iter != pg_terminals.end() && iter->second >= 0) {
+        islands.emplace(iter->second, violation);
+      }
+    }
+  }
+
+  for (const auto& [net_id, islands] : islands_by_net) {
+    const auto* pg_ids = physical_graph.getPGNetRoutingShapeComponentIdList(net_id);
+    const auto* routing_graph = physical_graph.getNetRoutingGraph(net_id);
+    if (pg_ids == nullptr || routing_graph == nullptr || islands.empty()) {
+      continue;
+    }
+    const size_t count = std::min(pg_ids->size(), routing_graph->get_routing_shape_list().size());
+    for (size_t idx = 0; idx < count; ++idx) {
+      auto iter = islands.find((*pg_ids)[idx]);
+      if (iter != islands.end()) {
+        lr_model.island_shape_indices[iter->second].push_back(static_cast<int32_t>(idx));
+      }
+    }
+  }
+}
+
+std::vector<Shape> LVSReporter::getViolationComponentShapeList(const LRModel& lr_model, const Violation& violation, int32_t component_id)
+{
+  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
+  const auto type = violation.get_violation_type();
   if (type != ViolationType::kPowerOpenVDD && type != ViolationType::kPowerOpenVSS) {
     return physical_graph.get_component_shape_list(component_id);
   }
-  if (emitted_power_open_component_set.insert(component_id).second) {
+  auto first_open = lr_model.first_power_open_by_component.find(component_id);
+  if (first_open == lr_model.first_power_open_by_component.end() || first_open->second == &violation) {
     return physical_graph.get_component_shape_list(component_id);
   }
 
-  std::vector<Shape> island_shape_list;
+  auto island = lr_model.island_shape_indices.find(&violation);
+  if (island == lr_model.island_shape_indices.end()) {
+    return {};
+  }
   int32_t net_id = physical_graph.getNetId(violation.get_net_name());
-  const NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_id);
-  const std::vector<int32_t>* pg_comp_list = physical_graph.getPGNetRoutingShapeComponentIdList(net_id);
-  const std::vector<int32_t>* global_comp_list = physical_graph.getNetRoutingShapeComponentIdList(net_id);
-  if (routing_graph == nullptr || pg_comp_list == nullptr) {
-    return island_shape_list;
-  }
-
-  std::unordered_set<int32_t> target_pg_comp_set;
-  const auto& pg_term_comp_map = physical_graph.get_pg_terminal_component_map();
-  for (const std::string& terminal_name : violation.get_terminal_name_list()) {
-    auto iter = pg_term_comp_map.find(terminal_name);
-    if (iter != pg_term_comp_map.end() && iter->second >= 0) {
-      target_pg_comp_set.insert(iter->second);
+  const auto& routing_shapes = physical_graph.getNetRoutingGraph(net_id)->get_routing_shape_list();
+  const auto* global_ids = physical_graph.getNetRoutingShapeComponentIdList(net_id);
+  std::vector<Shape> shapes;
+  shapes.reserve(island->second.size());
+  for (size_t idx : island->second) {
+    if (global_ids == nullptr || idx >= global_ids->size() || (*global_ids)[idx] == component_id) {
+      shapes.push_back(routing_shapes[idx].get_shape());
     }
   }
-  if (target_pg_comp_set.empty()) {
-    return island_shape_list;
-  }
-
-  const auto& routing_shape_list = routing_graph->get_routing_shape_list();
-  for (size_t idx = 0; idx < routing_shape_list.size() && idx < pg_comp_list->size(); ++idx) {
-    if (!target_pg_comp_set.contains((*pg_comp_list)[idx])) {
-      continue;
-    }
-    if (global_comp_list != nullptr && idx < global_comp_list->size() && (*global_comp_list)[idx] != component_id) {
-      continue;
-    }
-    island_shape_list.push_back(routing_shape_list[idx].get_shape());
-  }
-  return island_shape_list;
+  return shapes;
 }
 
 std::vector<const Violation*> LVSReporter::getViolationList(const std::vector<Violation>& marker_short_violation_list)
@@ -439,7 +472,6 @@ void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::cha
 {
   AtomicReportFile report(lr_model.rpt_file_path);
   auto& rpt_file = report.stream();
-  std::unordered_set<int32_t> emitted_power_open_component_set;
 
   rpt_file << "iLVS Report\n\n";
   for (const fort::char_table& summary_table : summary_table_list) {
@@ -480,7 +512,7 @@ void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::cha
       has_coordinate = true;
     }
     for (int32_t component_id : violation.get_component_id_list()) {
-      for (const Shape& shape : getViolationComponentShapeList(violation, component_id, emitted_power_open_component_set)) {
+      for (const Shape& shape : getViolationComponentShapeList(lr_model, violation, component_id)) {
         rpt_file << component_id << " " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " "
                  << shape.get_ur_y() << "\n";
         has_coordinate = true;
@@ -558,7 +590,6 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
   nlohmann::json non_routing_supply = physical_graph.get_non_routing_supply_pin_net_map();
   json_file << "  \"non_routing_supply_terminals\": " << non_routing_supply.dump(2) << ",\n";
   json_file << "  \"violations\": [";
-  std::unordered_set<int32_t> emitted_power_open_component_set;
   for (int32_t violation_idx = 0; violation_idx < static_cast<int32_t>(violation_list.size()); violation_idx++) {
     const Violation& violation = *violation_list[violation_idx];
     nlohmann::json violation_json = {{"type", GetViolationTypeName()(violation.get_violation_type())},
@@ -579,7 +610,7 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
           {{"layer", shape.get_layer_idx()}, {"rect", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}});
     }
     for (int32_t component_id : violation.get_component_id_list()) {
-      for (const Shape& shape : getViolationComponentShapeList(violation, component_id, emitted_power_open_component_set)) {
+      for (const Shape& shape : getViolationComponentShapeList(lr_model, violation, component_id)) {
         violation_json["shapes"].push_back({{"component", component_id},
                                             {"layer", shape.get_layer_idx()},
                                             {"rect", {shape.get_ll_x(), shape.get_ll_y(), shape.get_ur_x(), shape.get_ur_y()}}});

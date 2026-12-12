@@ -673,11 +673,25 @@ int test_pg_connectivity()
          check(3, 0, 1);
          expectReport("Power VDD", 3, 3, 0, 3);
          auto report = nlohmann::json::parse(getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
+         auto rpt = getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.rpt");
          std::vector<size_t> open_shape_counts;
          for (const auto& violation : report.at("violations")) {
            if (violation.at("type") == "PowerOpenVDD") {
              expect(violation.at("components").size() == 1, "PG open lost global component ID");
              open_shape_counts.push_back(violation.at("shapes").size());
+             if (open_shape_counts.size() > 1) {
+               const auto island = std::to_string(open_shape_counts.size());
+               const auto terminal_name = "ISL" + island + "/VDD";
+               const int x = static_cast<int>(open_shape_counts.size()) * 100;
+               expect(violation.at("terminals") == nlohmann::json::array({terminal_name}), "PG islands changed order");
+               expect(violation.at("shapes").at(0).at("rect") == nlohmann::json::array({x, 100, x + 10, 110}), "JSON used another island's shape");
+               const auto start = rpt.find("Terminals: " + terminal_name + "\n");
+               expect(start != std::string::npos, "RPT omitted a repeated component");
+               auto detail = rpt.substr(start, rpt.find("\n[", start) - start);
+               expect(detail.find(" 9 " + std::to_string(x) + " 100 " + std::to_string(x + 10) + " 110") != std::string::npos
+                          && detail.find("105 104 305 106") == std::string::npos,
+                      "RPT emitted incorrect island geometry");
+             }
            }
          }
          expect(open_shape_counts == std::vector<size_t>({6, 1, 1}), "shared global component shapes were duplicated across PG opens");

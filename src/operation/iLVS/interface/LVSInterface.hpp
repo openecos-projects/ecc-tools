@@ -19,6 +19,7 @@
 #include <any>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -31,6 +32,7 @@ class IdbNet;
 class IdbPin;
 class IdbPins;
 class IdbRect;
+class IdbSpecialNet;
 class IdbRegularWireSegment;
 class IdbVia;
 }  // namespace idb
@@ -64,22 +66,30 @@ class LVSInterface
   DefData wrapDefData(idb::IdbDesign* idb_design, const idb::IdbBusBitChars* bus_bit_chars = nullptr);
 
  private:
+  struct WrapConnectivityCache
+  {
+    explicit WrapConnectivityCache(idb::IdbDesign* design);
+
+    std::unordered_map<idb::IdbNet*, ConnectType> regular_net_connect_types;
+    std::unordered_map<idb::IdbSpecialNet*, std::vector<idb::IdbPin*>> wildcard_pins_by_special_net;
+    std::vector<idb::IdbSpecialNet*> wildcard_special_net_list;
+  };
+
   Database wrapDatabase();
   void wrapDie(idb::IdbDesign* idb_design, DefData& def_data);
-  void wrapDesignData(idb::IdbDesign* idb_design, DesignData& design_data);
+  void wrapDesignData(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
   void wrapInstanceList(idb::IdbDesign* idb_design, DesignData& design_data);
   void wrapInstance(idb::IdbInstance* idb_instance, DesignData& design_data);
   void wrapIOPinList(idb::IdbDesign* idb_design, DesignData& design_data);
   std::string wrapDesignTerminal(idb::IdbPin* idb_pin);
-  void wrapNetList(idb::IdbDesign* idb_design, DesignData& design_data);
+  void wrapNetList(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
   void wrapNetPinList(idb::IdbPins* idb_pin_list, Net& net);
-  ConnectType getRegularNetConnectType(idb::IdbDesign* idb_design, idb::IdbNet* idb_net);
   bool isVerilogConstantSupplyNet(idb::IdbNet* idb_net);
-  void wrapPowerGroundTerminal(idb::IdbDesign* idb_design, DesignData& design_data);
+  void wrapPowerGroundTerminal(idb::IdbDesign* idb_design, DesignData& design_data, const WrapConnectivityCache& cache);
   void wrapPowerGroundPin(idb::IdbPin* idb_pin, DesignData& design_data, const std::string& net_name, ConnectType connect_type,
                           std::unordered_set<idb::IdbPin*>& idb_pin_set);
-  void wrapDefRoutingData(idb::IdbDesign* idb_design, DefData& def_data);
-  void wrapNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data);
+  void wrapDefRoutingData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
+  void wrapNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
   bool isExternalPadSignalPin(idb::IdbPin* idb_pin);
   void wrapNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
@@ -88,10 +98,10 @@ class LVSInterface
   RoutingShape wrapRoutingDataShape(idb::IdbLayer* idb_layer, const idb::IdbRect& idb_rect);
   int32_t appendRoutingShape(NetRoutingGraph& net_routing_graph, RoutingShape routing_shape);
   void wrapRoutingDataVia(idb::IdbVia* idb_via, NetRoutingGraph& net_routing_graph, std::vector<int32_t>* shape_idx_sink = nullptr);
-  void wrapSpecialNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data);
+  void wrapSpecialNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data, const WrapConnectivityCache& cache);
   void wrapSpecialNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapSpecialNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
-  void wrapObstacleData(idb::IdbDesign* idb_design, DefData& def_data);
+  void wrapObstacleData(idb::IdbDesign* idb_design, DefData& def_data, bool has_wildcard_pins);
   Shape wrapShape(int32_t layer_idx, idb::IdbRect idb_rect);
   idb::IdbRect getPhysicalSegmentRect(idb::IdbRegularWireSegment* idb_segment);
   std::string getTerminalName(idb::IdbPin* idb_pin);

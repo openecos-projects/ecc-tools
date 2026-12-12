@@ -35,17 +35,11 @@ struct PhysicalGraphBuildNode
   int32_t routing_shape_idx;
 };
 
-struct PhysicalGraphBuildTerminal
-{
-  std::string terminal_name;
-  std::vector<int32_t> node_idx_list;
-};
-
 struct PhysicalGraphBuildData
 {
   std::vector<PhysicalGraphBuildNode> graph_node_list;
   std::vector<std::pair<int32_t, int32_t>> via_node_pair_list;
-  std::unordered_map<int32_t, std::vector<PhysicalGraphBuildTerminal>> net_terminal_build_data_map;
+  std::vector<std::pair<int32_t, int32_t>> same_terminal_node_pair_list;
 };
 
 struct RawShortOverlap
@@ -89,65 +83,61 @@ void recordCrossNetOverlap(int32_t layer_idx, const PhysicalGraphBuildNode& firs
 
 std::vector<ShortMarker> clusterShortMarkers(std::vector<std::vector<RawShortOverlap>>& layer_raw_overlaps)
 {
-  std::vector<RawShortOverlap> all_overlaps;
-  for (auto& overlaps : layer_raw_overlaps) {
-    all_overlaps.insert(all_overlaps.end(), overlaps.begin(), overlaps.end());
-    overlaps.clear();
-  }
-  if (all_overlaps.empty()) {
-    return {};
-  }
   auto shape_key = [](const Shape& s) { return std::make_tuple(s.get_ll_x(), s.get_ll_y(), s.get_ur_x(), s.get_ur_y()); };
-  std::sort(all_overlaps.begin(), all_overlaps.end(), [&](const RawShortOverlap& a, const RawShortOverlap& b) {
-    return std::make_tuple(a.rect.get_layer_idx(), a.first_net_id, a.second_net_id, a.obs_instance_id, shape_key(a.rect))
-           < std::make_tuple(b.rect.get_layer_idx(), b.first_net_id, b.second_net_id, b.obs_instance_id, shape_key(b.rect));
-  });
-
   std::vector<ShortMarker> markers;
-  for (size_t group_begin = 0, group_end = 0; group_begin < all_overlaps.size(); group_begin = group_end) {
-    const RawShortOverlap& head = all_overlaps[group_begin];
-    for (group_end = group_begin + 1; group_end < all_overlaps.size(); ++group_end) {
-      const RawShortOverlap& cur = all_overlaps[group_end];
-      if (cur.rect.get_layer_idx() != head.rect.get_layer_idx() || cur.first_net_id != head.first_net_id || cur.second_net_id != head.second_net_id
-          || cur.obs_instance_id != head.obs_instance_id) {
-        break;
-      }
-    }
-    int32_t group_size = static_cast<int32_t>(group_end - group_begin);
-    if (group_size == 1) {
-      markers.push_back({head.first_net_id, head.second_net_id, head.obs_instance_id, head.rect});
+  for (auto& overlaps : layer_raw_overlaps) {
+    if (overlaps.empty()) {
       continue;
     }
-    DisjointSet dsu(group_size);
-    std::vector<int32_t> active;
-    for (int32_t idx = 0; idx < group_size; ++idx) {
-      const Shape& cur = all_overlaps[group_begin + idx].rect;
-      active.erase(
-          std::remove_if(active.begin(), active.end(), [&](int32_t prev_idx) { return all_overlaps[group_begin + prev_idx].rect.get_ur_x() < cur.get_ll_x(); }),
-          active.end());
-      for (int32_t prev_idx : active) {
-        const Shape& prev = all_overlaps[group_begin + prev_idx].rect;
-        if (prev.get_ll_y() <= cur.get_ur_y() && cur.get_ll_y() <= prev.get_ur_y()) {
-          dsu.unite(prev_idx, idx);
+    std::sort(overlaps.begin(), overlaps.end(), [&](const RawShortOverlap& a, const RawShortOverlap& b) {
+      return std::make_tuple(a.first_net_id, a.second_net_id, a.obs_instance_id, shape_key(a.rect))
+             < std::make_tuple(b.first_net_id, b.second_net_id, b.obs_instance_id, shape_key(b.rect));
+    });
+    for (size_t group_begin = 0, group_end = 0; group_begin < overlaps.size(); group_begin = group_end) {
+      const RawShortOverlap& head = overlaps[group_begin];
+      for (group_end = group_begin + 1; group_end < overlaps.size(); ++group_end) {
+        const RawShortOverlap& cur = overlaps[group_end];
+        if (cur.first_net_id != head.first_net_id || cur.second_net_id != head.second_net_id || cur.obs_instance_id != head.obs_instance_id) {
+          break;
         }
       }
-      active.push_back(idx);
-    }
-    std::vector<int32_t> root_marker_idx(group_size, -1);
-    for (int32_t idx = 0; idx < group_size; ++idx) {
-      int32_t root = dsu.find(idx);
-      const Shape& cur = all_overlaps[group_begin + idx].rect;
-      if (root_marker_idx[root] < 0) {
-        root_marker_idx[root] = static_cast<int32_t>(markers.size());
-        markers.push_back({head.first_net_id, head.second_net_id, head.obs_instance_id, cur});
-      } else {
-        Shape& b = markers[root_marker_idx[root]].bounds;
-        b.set_ll_x(std::min(b.get_ll_x(), cur.get_ll_x()));
-        b.set_ll_y(std::min(b.get_ll_y(), cur.get_ll_y()));
-        b.set_ur_x(std::max(b.get_ur_x(), cur.get_ur_x()));
-        b.set_ur_y(std::max(b.get_ur_y(), cur.get_ur_y()));
+      int32_t group_size = static_cast<int32_t>(group_end - group_begin);
+      if (group_size == 1) {
+        markers.push_back({head.first_net_id, head.second_net_id, head.obs_instance_id, head.rect});
+        continue;
+      }
+      DisjointSet dsu(group_size);
+      std::vector<int32_t> active;
+      for (int32_t idx = 0; idx < group_size; ++idx) {
+        const Shape& cur = overlaps[group_begin + idx].rect;
+        active.erase(
+            std::remove_if(active.begin(), active.end(), [&](int32_t prev_idx) { return overlaps[group_begin + prev_idx].rect.get_ur_x() < cur.get_ll_x(); }),
+            active.end());
+        for (int32_t prev_idx : active) {
+          const Shape& prev = overlaps[group_begin + prev_idx].rect;
+          if (prev.get_ll_y() <= cur.get_ur_y() && cur.get_ll_y() <= prev.get_ur_y()) {
+            dsu.unite(prev_idx, idx);
+          }
+        }
+        active.push_back(idx);
+      }
+      std::vector<int32_t> root_marker_idx(group_size, -1);
+      for (int32_t idx = 0; idx < group_size; ++idx) {
+        int32_t root = dsu.find(idx);
+        const Shape& cur = overlaps[group_begin + idx].rect;
+        if (root_marker_idx[root] < 0) {
+          root_marker_idx[root] = static_cast<int32_t>(markers.size());
+          markers.push_back({head.first_net_id, head.second_net_id, head.obs_instance_id, cur});
+        } else {
+          Shape& b = markers[root_marker_idx[root]].bounds;
+          b.set_ll_x(std::min(b.get_ll_x(), cur.get_ll_x()));
+          b.set_ll_y(std::min(b.get_ll_y(), cur.get_ll_y()));
+          b.set_ur_x(std::max(b.get_ur_x(), cur.get_ur_x()));
+          b.set_ur_y(std::max(b.get_ur_y(), cur.get_ur_y()));
+        }
       }
     }
+    std::vector<RawShortOverlap>().swap(overlaps);
   }
   std::sort(markers.begin(), markers.end(), [&](const ShortMarker& a, const ShortMarker& b) {
     return std::make_tuple(a.bounds.get_layer_idx(), a.first_net_id, a.second_net_id, a.obs_instance_id, shape_key(a.bounds))
@@ -162,45 +152,47 @@ BGRectInt convertToBGRectInt(const Shape& shape)
 }
 
 void buildPhysicalGraphNode(PhysicalGraph& physical_graph, PhysicalGraphBuildData& physical_graph_build_data, int32_t net_id,
-                            const NetRoutingGraph& routing_graph)
+                            const NetRoutingGraph& routing_graph, std::vector<const std::pair<const std::string, std::vector<int32_t>>*>& multi_shape_terminals)
 {
   const std::vector<RoutingShape>& routing_shape_list = routing_graph.get_routing_shape_list();
   int32_t terminal_routing_shape_num = routing_graph.get_terminal_routing_shape_num();
-  std::vector<int32_t> graph_node_idx_list(routing_shape_list.size(), -1);
+  int32_t node_offset = static_cast<int32_t>(physical_graph_build_data.graph_node_list.size());
+  int32_t shape_num = static_cast<int32_t>(routing_shape_list.size());
   physical_graph.getOrCreateNetRoutingShapeComponentIdList(net_id).assign(routing_shape_list.size(), -1);
-  for (int32_t routing_shape_idx = 0; routing_shape_idx < static_cast<int32_t>(routing_shape_list.size()); routing_shape_idx++) {
+  for (int32_t routing_shape_idx = 0; routing_shape_idx < shape_num; routing_shape_idx++) {
     bool is_terminal = routing_shape_idx < terminal_routing_shape_num;
     const RoutingShape& routing_shape = routing_shape_list[routing_shape_idx];
     physical_graph_build_data.graph_node_list.push_back({net_id, routing_shape.get_shape(), is_terminal, routing_shape_idx});
-    graph_node_idx_list[routing_shape_idx] = static_cast<int32_t>(physical_graph_build_data.graph_node_list.size()) - 1;
   }
-  for (auto& [bottom_shape_idx, top_shape_idx] : routing_graph.get_via_shape_idx_pair_list()) {
-    if (bottom_shape_idx < 0 || top_shape_idx < 0 || bottom_shape_idx >= static_cast<int32_t>(graph_node_idx_list.size())
-        || top_shape_idx >= static_cast<int32_t>(graph_node_idx_list.size())) {
-      continue;
+  for (const auto& [bottom_shape_idx, top_shape_idx] : routing_graph.get_via_shape_idx_pair_list()) {
+    if (bottom_shape_idx >= 0 && bottom_shape_idx < shape_num && top_shape_idx >= 0 && top_shape_idx < shape_num) {
+      physical_graph_build_data.via_node_pair_list.emplace_back(node_offset + bottom_shape_idx, node_offset + top_shape_idx);
     }
-    int32_t bottom_node_idx = graph_node_idx_list[bottom_shape_idx];
-    int32_t top_node_idx = graph_node_idx_list[top_shape_idx];
-    if (bottom_node_idx < 0 || top_node_idx < 0) {
-      continue;
-    }
-    physical_graph_build_data.via_node_pair_list.emplace_back(bottom_node_idx, top_node_idx);
   }
-  for (auto& [terminal_name, shape_idx_list] : routing_graph.get_terminal_shape_idx_map()) {
-    std::vector<int32_t> terminal_node_idx_list;
+  multi_shape_terminals.clear();
+  for (const auto& terminal : routing_graph.get_terminal_shape_idx_map()) {
+    if (terminal.second.size() >= 2) {
+      multi_shape_terminals.push_back(&terminal);
+    }
+  }
+  // Match the previous ordered terminal-map traversal so component IDs stay stable.
+  std::sort(multi_shape_terminals.begin(), multi_shape_terminals.end(), [](const auto* first, const auto* second) { return first->first < second->first; });
+  auto append_terminal_pairs = [&](const std::vector<int32_t>& shape_idx_list) {
+    int32_t first_valid_node_idx = -1;
     for (int32_t shape_idx : shape_idx_list) {
-      if (shape_idx < 0 || shape_idx >= static_cast<int32_t>(graph_node_idx_list.size())) {
+      if (shape_idx < 0 || shape_idx >= shape_num) {
         continue;
       }
-      int32_t node_idx = graph_node_idx_list[shape_idx];
-      if (node_idx >= 0) {
-        terminal_node_idx_list.push_back(node_idx);
+      int32_t node_idx = node_offset + shape_idx;
+      if (first_valid_node_idx < 0) {
+        first_valid_node_idx = node_idx;
+      } else {
+        physical_graph_build_data.same_terminal_node_pair_list.emplace_back(first_valid_node_idx, node_idx);
       }
     }
-    if (terminal_node_idx_list.empty()) {
-      continue;
-    }
-    physical_graph_build_data.net_terminal_build_data_map[net_id].push_back({terminal_name, std::move(terminal_node_idx_list)});
+  };
+  for (const auto* terminal : multi_shape_terminals) {
+    append_terminal_pairs(terminal->second);
   }
 }
 
@@ -211,8 +203,6 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
 
   const std::vector<PhysicalGraphBuildNode>& graph_node_list = physical_graph_build_data.graph_node_list;
   const std::vector<std::pair<int32_t, int32_t>>& via_node_pair_list = physical_graph_build_data.via_node_pair_list;
-  const std::unordered_map<int32_t, std::vector<PhysicalGraphBuildTerminal>>& net_terminal_build_data_map
-      = physical_graph_build_data.net_terminal_build_data_map;
 
   DisjointSet graph(static_cast<int32_t>(graph_node_list.size()));
   // Retain PG geometry even when its component is not shorted.
@@ -231,11 +221,16 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
   }
   // Pack PG shapes by net so the extra DSU only allocates storage for PG geometry.
   std::vector<int32_t> pg_net_node_offset_list(keep_net_shape_list.size(), -1);
+  std::vector<int32_t> pg_net_id_list;
+  size_t pg_terminal_num = 0;
   int32_t pg_node_num = 0;
   for (int32_t net_id = 0; net_id < static_cast<int32_t>(keep_net_shape_list.size()); net_id++) {
     if (keep_net_shape_list[net_id]) {
       pg_net_node_offset_list[net_id] = pg_node_num;
-      int32_t shape_num = static_cast<int32_t>(physical_graph.getNetRoutingGraph(net_id)->get_routing_shape_list().size());
+      pg_net_id_list.push_back(net_id);
+      const NetRoutingGraph& routing_graph = *physical_graph.getNetRoutingGraph(net_id);
+      pg_terminal_num += routing_graph.get_terminal_shape_idx_map().size();
+      int32_t shape_num = static_cast<int32_t>(routing_graph.get_routing_shape_list().size());
       physical_graph.getOrCreatePGNetRoutingShapeComponentIdList(net_id).assign(shape_num, -1);
       pg_node_num += shape_num;
     }
@@ -353,15 +348,9 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
   }
 
   LVSLOG.info(Loc::current(), "Building terminal connectivity...");
-  for (auto& [net_id, terminal_build_data_list] : net_terminal_build_data_map) {
-    (void) net_id;
-    for (const PhysicalGraphBuildTerminal& build_terminal : terminal_build_data_list) {
-      const std::vector<int32_t>& node_idx_list = build_terminal.node_idx_list;
-      for (int32_t node_idx = 1; node_idx < static_cast<int32_t>(node_idx_list.size()); node_idx++) {
-        graph.unite(node_idx_list.front(), node_idx_list[node_idx]);
-        unite_pg(node_idx_list.front(), node_idx_list[node_idx]);
-      }
-    }
+  for (const auto& [first_node_idx, second_node_idx] : physical_graph_build_data.same_terminal_node_pair_list) {
+    graph.unite(first_node_idx, second_node_idx);
+    unite_pg(first_node_idx, second_node_idx);
   }
 
   LVSLOG.info(Loc::current(), "Collecting physical graph components...");
@@ -425,27 +414,19 @@ void buildPhysicalGraphComponent(PhysicalGraph& physical_graph, const PhysicalGr
       component_shape_ref_map[node_component_id].push_back({graph_node.net_id, graph_node.routing_shape_idx});
     }
   }
-  for (auto& [net_id, terminal_build_data_list] : net_terminal_build_data_map) {
-    for (const PhysicalGraphBuildTerminal& build_terminal : terminal_build_data_list) {
-      const std::vector<int32_t>& node_idx_list = build_terminal.node_idx_list;
-      int32_t root = graph.find(node_idx_list.front());
-      int32_t terminal_component_id = root_component_id_list[root];
-      physical_graph.get_terminal_component_map()[build_terminal.terminal_name] = terminal_component_id;
-      int32_t offset = pg_net_node_offset_list[net_id];
-      if (offset >= 0) {
-        int32_t shape_idx = graph_node_list[node_idx_list.front()].routing_shape_idx;
-        physical_graph.get_pg_terminal_component_map()[build_terminal.terminal_name] = pg_graph.find(offset + shape_idx);
-      }
-    }
-  }
-  for (int32_t net_id = 0; net_id < static_cast<int32_t>(pg_net_node_offset_list.size()); net_id++) {
+  physical_graph.deferTerminalComponentMapBuild();
+  physical_graph.reservePGTerminalComponentMap(pg_terminal_num);
+  for (int32_t net_id : pg_net_id_list) {
     int32_t offset = pg_net_node_offset_list[net_id];
-    if (offset < 0) {
-      continue;
-    }
     std::vector<int32_t>& component_ids = physical_graph.getOrCreatePGNetRoutingShapeComponentIdList(net_id);
     for (int32_t shape_idx = 0; shape_idx < static_cast<int32_t>(component_ids.size()); shape_idx++) {
       component_ids[shape_idx] = pg_graph.find(offset + shape_idx);
+    }
+    for (const auto& [terminal_name, shape_idx_list] : physical_graph.getNetRoutingGraph(net_id)->get_terminal_shape_idx_map()) {
+      int32_t shape_idx = NetRoutingGraph::getFirstValidShapeIdx(shape_idx_list, component_ids.size());
+      if (shape_idx >= 0) {
+        physical_graph.setPGTerminalComponentId(terminal_name, component_ids[shape_idx]);
+      }
     }
   }
 
@@ -600,10 +581,20 @@ void DataManager::buildPhysicalGraph()
 
   PhysicalGraphBuildData physical_graph_build_data;
   const std::vector<NetRoutingGraph>& routing_graph_list = physical_graph.get_net_routing_graph_list();
+  size_t routing_shape_num = 0;
+  size_t via_pair_num = 0;
+  for (const NetRoutingGraph& routing_graph : routing_graph_list) {
+    routing_shape_num += routing_graph.get_routing_shape_list().size();
+    via_pair_num += routing_graph.get_via_shape_idx_pair_list().size();
+  }
+  physical_graph_build_data.graph_node_list.reserve(routing_shape_num);
+  physical_graph_build_data.via_node_pair_list.reserve(via_pair_num);
+  physical_graph.reserveNetRoutingShapeComponentIdLists(routing_graph_list.size());
+  std::vector<const std::pair<const std::string, std::vector<int32_t>>*> multi_shape_terminals;
   for (int32_t net_id = 0; net_id < static_cast<int32_t>(routing_graph_list.size()); net_id++) {
     const NetRoutingGraph& routing_graph = routing_graph_list[net_id];
     // Signal pins must participate even on nets without wires: foreign routing can short to them.
-    buildPhysicalGraphNode(physical_graph, physical_graph_build_data, net_id, routing_graph);
+    buildPhysicalGraphNode(physical_graph, physical_graph_build_data, net_id, routing_graph, multi_shape_terminals);
   }
   buildPhysicalGraphComponent(physical_graph, physical_graph_build_data, _config.thread_number);
 

@@ -24,7 +24,6 @@ class ECSummary
 {
  public:
   ECSummary() = default;
-  ~ECSummary() = default;
   int64_t netlist_io_num = 0;
   int64_t def_io_num = 0;
   int64_t io_difference_num = 0;
@@ -43,7 +42,6 @@ class RCSummary
 {
  public:
   RCSummary() = default;
-  ~RCSummary() = default;
   int64_t open_net_num = 0;
   int64_t short_net_num = 0;
   std::vector<Violation> violation_list;
@@ -55,7 +53,6 @@ class PCSummary
 {
  public:
   PCSummary() = default;
-  ~PCSummary() = default;
   int64_t open_vdd_num = 0;
   int64_t open_vss_num = 0;
   std::vector<Violation> violation_list;
@@ -67,7 +64,6 @@ class Summary
 {
  public:
   Summary() = default;
-  ~Summary() = default;
   void reset()
   {
     ec_summary.reset();

@@ -44,15 +44,15 @@ class DesignData
   const std::unordered_map<std::string, std::string>& get_pg_terminal_net_map() const { return _pg_terminal_net_map; }
   const std::unordered_map<std::string, Net>& get_net_map() const { return _net_map; }
   // setter
-  void set_design_name(const std::string& design_name) { _design_name = design_name; }
-  void set_io_terminal_name_list(const std::vector<std::string>& io_terminal_name_list) { _io_terminal_name_list = io_terminal_name_list; }
+  void set_design_name(std::string design_name) { _design_name = std::move(design_name); }
+  void set_io_terminal_name_list(std::vector<std::string> io_terminal_name_list) { _io_terminal_name_list = std::move(io_terminal_name_list); }
   // function
   void normalize()
   {
-    _io_terminal_name_list = LVSUTIL.getSortedUniqueList(_io_terminal_name_list);
+    _io_terminal_name_list = LVSUTIL.getSortedUniqueList(std::move(_io_terminal_name_list));
     for (auto& [net_name, net] : _net_map) {
       (void) net_name;
-      net.get_terminal_name_list() = LVSUTIL.getSortedUniqueList(net.get_terminal_name_list());
+      net.get_terminal_name_list() = LVSUTIL.getSortedUniqueList(std::move(net.get_terminal_name_list()));
     }
   }
   void reset()

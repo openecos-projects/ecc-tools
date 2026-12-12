@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "RoutingChecker.hpp"
 
+#include <iterator>
+
 #include "DisjointSet.hpp"
 #include "LVSHeader.hpp"
 #include "Logger.hpp"
@@ -39,6 +41,7 @@ struct RoutingCheckTask
   const std::string* net_name = nullptr;
   const Net* net = nullptr;
   const NetRoutingGraph* routing_graph = nullptr;
+  int32_t net_id = -1;
 };
 
 }  // namespace
@@ -48,6 +51,7 @@ struct RoutingChecker::RCModel
   std::vector<RoutingCheckTask> routing_check_task_list;
   std::vector<RoutingCheck> routing_check_list;
   std::vector<int32_t> short_component_id_list;
+  std::vector<uint8_t> is_short_component;
 };
 
 // public
@@ -106,32 +110,64 @@ RoutingChecker::RCModel RoutingChecker::initRCModel()
   task_list.reserve(net_map.size());
   // The database maps are immutable for the lifetime of this model, so these pointers remain stable.
   for (auto& [net_name, net] : net_map) {
-    NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_name);
+    int32_t net_id = physical_graph.getNetId(net_name);
+    const NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_id);
     if (net.get_terminal_name_list().size() <= 1 && (routing_graph == nullptr || !routing_graph->has_unmodeled_routing())) {
       continue;
     }
-    task_list.push_back({&net_name, &net, routing_graph});
+    task_list.push_back({&net_name, &net, routing_graph, net_id});
   }
   std::sort(task_list.begin(), task_list.end(),
             [](const RoutingCheckTask& first, const RoutingCheckTask& second) { return *first.net_name < *second.net_name; });
+  const auto& short_component_ids = physical_graph.get_short_component_id_list();
+  if (!short_component_ids.empty()) {
+    int32_t max_short_comp_id = *std::max_element(short_component_ids.begin(), short_component_ids.end());
+    if (max_short_comp_id >= 0) {
+      rc_model.is_short_component.resize(static_cast<size_t>(max_short_comp_id) + 1);
+      for (int32_t component_id : short_component_ids) {
+        if (component_id >= 0) {
+          rc_model.is_short_component[component_id] = 1;
+        }
+      }
+    }
+  }
   return rc_model;
 }
 
 void RoutingChecker::checkRouting(RCModel& rc_model)
 {
   const std::vector<RoutingCheckTask>& task_list = rc_model.routing_check_task_list;
-  std::vector<RoutingCheck>& routing_check_list = rc_model.routing_check_list;
-  routing_check_list.resize(task_list.size());
+  const PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
+  std::vector<std::pair<int32_t, RoutingCheck>> opens;
 
   int32_t thread_num = std::max(LVSDM.getConfig().thread_number, 1);
-#pragma omp parallel for schedule(guided, 64) num_threads(thread_num)
-  for (int32_t task_idx = 0; task_idx < static_cast<int32_t>(task_list.size()); task_idx++) {
-    const RoutingCheckTask& task = task_list[task_idx];
-    routing_check_list[task_idx] = checkNetRoutingConnectivity(*task.net_name, *task.net, task.routing_graph);
+#pragma omp parallel num_threads(thread_num)
+  {
+    std::vector<std::pair<int32_t, RoutingCheck>> local_opens;
+#pragma omp for schedule(guided, 64) nowait
+    for (int32_t task_idx = 0; task_idx < static_cast<int32_t>(task_list.size()); task_idx++) {
+      const RoutingCheckTask& task = task_list[task_idx];
+      RoutingCheck check = checkNetRoutingConnectivity(*task.net_name, *task.net, task.routing_graph,
+                                                       physical_graph.getNetRoutingShapeComponentIdList(task.net_id), rc_model.is_short_component);
+      if (!check.disconnected_terminal_name_list.empty()) {
+        local_opens.emplace_back(task_idx, std::move(check));
+      }
+    }
+    if (!local_opens.empty()) {
+#pragma omp critical(ilvs_routing_open_merge)
+      opens.insert(opens.end(), std::make_move_iterator(local_opens.begin()), std::make_move_iterator(local_opens.end()));
+    }
+  }
+  std::sort(opens.begin(), opens.end(), [](const auto& first, const auto& second) { return first.first < second.first; });
+  rc_model.routing_check_list.reserve(opens.size());
+  for (auto& entry : opens) {
+    rc_model.routing_check_list.push_back(std::move(entry.second));
   }
 }
 
-RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const std::string& net_name, const Net& net, const NetRoutingGraph* routing_graph)
+RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const std::string& net_name, const Net& net, const NetRoutingGraph* routing_graph,
+                                                                         const std::vector<int32_t>* shape_comp_ids,
+                                                                         const std::vector<uint8_t>& is_short_component)
 {
   RoutingCheck routing_check;
   const std::vector<std::string>& terminal_name_list = net.get_terminal_name_list();
@@ -149,6 +185,23 @@ RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const s
     return routing_check;
   }
   const std::vector<RoutingShape>& routing_shape_list = routing_graph->get_routing_shape_list();
+  // Global components can prove connectivity only when no foreign net can bridge a local open.
+  if (!routing_graph->has_unmodeled_routing() && !driver_terminal_name.empty() && shape_comp_ids != nullptr
+      && shape_comp_ids->size() == routing_shape_list.size() && std::all_of(shape_comp_ids->begin(), shape_comp_ids->end(), [&](int32_t component_id) {
+           return component_id >= 0 && (static_cast<size_t>(component_id) >= is_short_component.size() || !is_short_component[component_id]);
+         })) {
+    int32_t driver_idx = routing_graph->findTerminalShapeIdx(driver_terminal_name);
+    if (driver_idx >= 0) {
+      int32_t driver_component = (*shape_comp_ids)[driver_idx];
+      if (std::all_of(terminal_name_list.begin(), terminal_name_list.end(), [&](const std::string& terminal_name) {
+            int32_t shape_idx = routing_graph->findTerminalShapeIdx(terminal_name);
+            return shape_idx >= 0 && (*shape_comp_ids)[shape_idx] == driver_component;
+          })) {
+        return {};
+      }
+    }
+  }
+
   DisjointSet graph(static_cast<int32_t>(routing_shape_list.size()));
   std::map<int32_t, std::vector<int32_t>> layer_shape_idx_map;
   for (int32_t shape_idx = 0; shape_idx < static_cast<int32_t>(routing_shape_list.size()); shape_idx++) {
@@ -255,17 +308,8 @@ bool RoutingChecker::isIntersected(const Shape& first_shape, const Shape& second
 
 int32_t RoutingChecker::getTerminalRoot(const NetRoutingGraph& routing_graph, const std::string& terminal_name, DisjointSet& graph)
 {
-  auto terminal_iter = routing_graph.get_terminal_shape_idx_map().find(terminal_name);
-  if (terminal_iter == routing_graph.get_terminal_shape_idx_map().end()) {
-    return -1;
-  }
-  const std::vector<RoutingShape>& routing_shape_list = routing_graph.get_routing_shape_list();
-  for (int32_t shape_idx : terminal_iter->second) {
-    if (shape_idx >= 0 && shape_idx < static_cast<int32_t>(routing_shape_list.size())) {
-      return graph.find(shape_idx);
-    }
-  }
-  return -1;
+  int32_t shape_idx = routing_graph.findTerminalShapeIdx(terminal_name);
+  return shape_idx >= 0 ? graph.find(shape_idx) : -1;
 }
 
 void RoutingChecker::checkShort(RCModel& rc_model)
@@ -288,10 +332,10 @@ void RoutingChecker::updateSummary(RCModel& rc_model)
     rc_summary.open_net_num++;
     Violation violation;
     violation.set_violation_type(ViolationType::kRoutingOpen);
-    violation.set_net_name(routing_check.net_name);
-    violation.set_driver_terminal_name(routing_check.driver_terminal_name);
-    violation.set_terminal_name_list(routing_check.disconnected_terminal_name_list);
-    violation.set_shape_list(routing_check.disconnected_shape_list);
+    violation.set_net_name(std::move(routing_check.net_name));
+    violation.set_driver_terminal_name(std::move(routing_check.driver_terminal_name));
+    violation.set_terminal_name_list(std::move(routing_check.disconnected_terminal_name_list));
+    violation.set_shape_list(std::move(routing_check.disconnected_shape_list));
     rc_summary.violation_list.push_back(std::move(violation));
   }
   for (int32_t component_id : rc_model.short_component_id_list) {
@@ -302,7 +346,7 @@ void RoutingChecker::updateSummary(RCModel& rc_model)
     Violation violation;
     violation.set_violation_type(ViolationType::kRoutingShort);
     violation.get_component_id_list().push_back(component_id);
-    violation.set_related_net_name_list(LVSUTIL.getSortedUniqueList(net_name_list));
+    violation.set_related_net_name_list(LVSUTIL.getSortedUniqueList(std::move(net_name_list)));
     rc_summary.short_net_num++;
     rc_summary.violation_list.push_back(std::move(violation));
   }

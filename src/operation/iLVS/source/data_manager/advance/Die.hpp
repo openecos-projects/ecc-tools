@@ -24,7 +24,6 @@ class Die
 {
  public:
   Die() = default;
-  ~Die() = default;
   // getter
   int32_t get_real_ll_x() const { return _real_ll_x; }
   int32_t get_real_ll_y() const { return _real_ll_y; }

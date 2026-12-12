@@ -220,7 +220,7 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
     net_terminal_map[net_name].push_back(terminal_name);
   }
   std::unordered_set<std::string> waived_io_nets;
-  const std::map<std::string, int32_t>& terminal_component_map = physical_graph.get_pg_terminal_component_map();
+  const auto& terminal_component_map = physical_graph.get_pg_terminal_component_map();
   const auto& io_supply_terminals = physical_graph.get_io_supply_terminal_set();
   for (const auto& [net_name, terminal_name_list] : net_terminal_map) {
     // Independent IO rails need a complete ring, not a connection to the core
@@ -267,14 +267,15 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
     Violation violation;
     violation.set_violation_type(connect_type == ConnectType::kPower ? ViolationType::kPowerOpenVDD : ViolationType::kPowerOpenVSS);
     violation.set_net_name(key.first);
-    violation.set_terminal_name_list(terminal_name_list);
+    int32_t net_id = physical_graph.getNetId(key.first);
     for (const std::string& terminal_name : terminal_name_list) {
-      auto global_iter = physical_graph.get_terminal_component_map().find(terminal_name);
-      if (global_iter != physical_graph.get_terminal_component_map().end() && global_iter->second >= 0) {
-        violation.get_component_id_list().push_back(global_iter->second);
+      int32_t component_id = physical_graph.findTerminalComponentId(net_id, terminal_name);
+      if (component_id >= 0) {
+        violation.get_component_id_list().push_back(component_id);
       }
     }
-    violation.set_component_id_list(LVSUTIL.getSortedUniqueList(violation.get_component_id_list()));
+    violation.set_terminal_name_list(std::move(terminal_name_list));
+    violation.set_component_id_list(LVSUTIL.getSortedUniqueList(std::move(violation.get_component_id_list())));
     violation_list.push_back(std::move(violation));
   }
 }
