@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -33,6 +34,12 @@ struct BoundaryArrivalWindow
   std::size_t endpoints;
 };
 
+struct SynthesizedPinSlew
+{
+  EdgeValues late_ns;
+  std::optional<EdgeValues> early_ns;
+};
+
 class ClockTreeBuilder
 {
  public:
@@ -42,6 +49,7 @@ class ClockTreeBuilder
 
  private:
   std::unordered_map<std::string, BoundaryArrivalWindow> _built_windows;
+  std::unordered_map<std::string, SynthesizedPinSlew> _built_load_slews;
   FastStaReceiverCellCache _receiver_cells;
   ScopedElectricalLimits _limits;
   DriverAnchorPullStats _driver_pulls;

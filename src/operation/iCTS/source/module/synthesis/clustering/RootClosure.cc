@@ -107,6 +107,7 @@ auto leaf(const ClusterNode& node, const Visit& visit, ClusterSynthMetrics& metr
     metrics.edge_arrival_max_ns[edge] = std::max(metrics.edge_arrival_max_ns[edge], visit.arrival[edge] + node.load.arrival_max_ns);
   }
   metrics.depths[visit.node] = visit.depth;
+  metrics.load_slews_ns[visit.node] = visit.slew;
   metrics.terminal_count += node.load.sink_weight;
 }
 
@@ -195,6 +196,7 @@ auto close(const ClusterSynthInput& input, const RouteEstimator& routing, std::s
   }
   metrics.routed_wirelength_um = route->wirelength_um;
   metrics.depths.resize(input.loads.size());
+  metrics.load_slews_ns.resize(input.loads.size());
   metrics.checked_net_count = 1U;
   std::vector<Visit> order;
   order.reserve(nodes.size());
@@ -243,6 +245,7 @@ auto close(const ClusterSynthInput& input, const RouteEstimator& routing, std::s
     }
     metrics.arrival_min_ns = std::numeric_limits<double>::infinity();
     metrics.edge_arrival_min_ns.fill(std::numeric_limits<double>::infinity());
+    metrics.load_early_slews_ns.resize(input.loads.size());
     order.clear();
     if (!enqueueLoads(nodes, roots, *route, early_source, *early_root, cell, order)) {
       return reject(&DirectClosureRejections::child_slew);
@@ -255,6 +258,7 @@ auto close(const ClusterSynthInput& input, const RouteEstimator& routing, std::s
         for (std::size_t edge = 0U; edge < visit.arrival.size(); ++edge) {
           metrics.edge_arrival_min_ns[edge] = std::min(metrics.edge_arrival_min_ns[edge], visit.arrival[edge] + node.load.arrival_min_ns);
         }
+        metrics.load_early_slews_ns[visit.node] = visit.slew;
         continue;
       }
       const auto& driver_cell = node.driver->master->driver.liberty;
@@ -812,6 +816,44 @@ auto shareCorridors(const ClusterSynthInput& input, const RouteEstimator& routin
   }
 }
 
+auto sourceEffectiveCapBudget(const ClusterSynthInput& input, const FastStaLibertyCell* source, bool check_early, double cap_share) -> double
+{
+  if (source == nullptr || cap_share <= 0.0) {
+    return std::max(0.0, cap_share);
+  }
+  const auto early_slew = input.source.early_slew_ns.value_or(input.source.slew_ns);
+  const auto slew_legal = [&](double load_pf) -> bool {
+    const auto late = StageTimingModel::evaluateDriver(*source, input.source.slew_ns, load_pf, FastStaAnalysisKind::kLate);
+    if (!late || !driverLegal(source, *late, input.max_slew_ns, input.source.electrical.slew_ns)) {
+      return false;
+    }
+    if (check_early) {
+      const auto early = StageTimingModel::evaluateDriver(*source, early_slew, load_pf, FastStaAnalysisKind::kEarly);
+      if (!early || !driverLegal(source, *early, input.max_slew_ns, input.source.electrical.slew_ns)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (slew_legal(cap_share)) {
+    return cap_share;
+  }
+  if (!slew_legal(0.0)) {
+    return 0.0;
+  }
+  double lo = 0.0;
+  double hi = cap_share;
+  for (int iter = 0; iter < 20; ++iter) {
+    const double mid = 0.5 * (lo + hi);
+    if (slew_legal(mid)) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 auto bufferedRoots(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
                    std::vector<ClusterNode>& nodes, const LoadGroup& frontier, bool shared) -> LoadGroup
 {
@@ -876,24 +918,35 @@ auto bufferedRoots(const ClusterSynthInput& input, const RouteEstimator& routing
     }
   }
   const double cap_share = remaining_cap / static_cast<double>(remaining);
-  double repeater_cap = 0.0;
+  const double effective_cap_share = sourceEffectiveCapBudget(input, source, check_early, cap_share);
+  double max_repeater_cap = 0.0;
+  double min_repeater_cap = std::numeric_limits<double>::infinity();
   for (const auto& master : timing.masters()) {
     const auto& cell = master.driver.liberty;
-    if (cell.timing_arc.positive_unate && cell.input_cap_pf < cap_share) {
-      repeater_cap = std::max(repeater_cap, cell.input_cap_pf);
+    if (cell.timing_arc.positive_unate && cell.input_cap_pf < effective_cap_share) {
+      max_repeater_cap = std::max(max_repeater_cap, cell.input_cap_pf);
+      min_repeater_cap = std::min(min_repeater_cap, cell.input_cap_pf);
     }
   }
   const double wire_cap_per_um = std::max(rc.capacitance_per_um_pf, rc.timing_capacitance_per_um_pf);
   const double end_cap = std::max(rc.capacitance_end_pf, rc.timing_capacitance_end_pf);
-  const double available_cap = std::max(0.0, cap_share - repeater_cap - 2.0 * end_cap);
+  double available_cap = std::max(0.0, effective_cap_share - max_repeater_cap - 2.0 * end_cap);
+  if (available_cap <= 0.0 && std::isfinite(min_repeater_cap)) {
+    available_cap = std::max(0.0, effective_cap_share - min_repeater_cap - 2.0 * end_cap);
+  }
   const double pitch = input.minimum_route_pitch_dbu;
-  const double source_reach_dbu
+  double source_reach_dbu
       = wire_cap_per_um > 0.0 ? std::floor(available_cap / wire_cap_per_um * rc.dbu_per_um / pitch) * pitch : std::numeric_limits<double>::infinity();
+  if (source_reach_dbu <= 0.0 && std::isfinite(min_repeater_cap)) {
+    // Weak source driver (e.g. small clock gate): still allow placing an adjacent
+    // repeater one pitch from the source so the source drives minimal wire.
+    source_reach_dbu = pitch;
+  }
   for (std::size_t index = 0U; index < roots.size(); ++index) {
     if (direct[index]) {
       continue;
     }
-    const auto root = bufferLeg(input, routing, placement, timing, nodes, roots[index], source_reach_dbu, cap_share);
+    const auto root = bufferLeg(input, routing, placement, timing, nodes, roots[index], source_reach_dbu, effective_cap_share);
     if (!root) {
       return {};
     }
@@ -905,32 +958,51 @@ auto bufferedRoots(const ClusterSynthInput& input, const RouteEstimator& routing
 auto closeBufferedCandidate(const ClusterSynthInput& input, const RouteEstimator& routing, const DriverPlacement& placement, const StageTimingModel& timing,
                             std::vector<ClusterNode>& nodes, const LoadGroup& frontier, bool shared) -> std::optional<ClosedTree>
 {
+  const auto before_roots = nodes.size();
   auto roots = bufferedRoots(input, routing, placement, timing, nodes, frontier, shared);
-  if (roots.empty()) {
+  if (!roots.empty()) {
+    if (auto metrics = close(input, routing, nodes, roots)) {
+      metrics->used_final_buffer_level = roots != frontier;
+      return ClosedTree{std::move(roots), std::move(*metrics)};
+    }
+  } else if (shared) {
     return std::nullopt;
-  }
-  if (auto metrics = close(input, routing, nodes, roots)) {
-    metrics->used_final_buffer_level = roots != frontier;
-    return ClosedTree{std::move(roots), std::move(*metrics)};
-  }
-  if (roots.size() == 1U) {
-    return std::nullopt;
+  } else {
+    nodes.resize(before_roots);
+    roots = frontier;
   }
 
-  // A shared entrance can drive the repeater inputs when their combined
-  // load exceeds the source budget.
+  // A source-adjacent entrance buffer can shield a weak source driver (such as a
+  // small clock gate) when either a single leg or combined repeater loads exceed
+  // the source cap or slew budget.
   std::vector<ClockLoad> loads;
   LoadGroup members;
   for (const auto root : roots) {
     members.push_back(loads.size());
     loads.push_back(nodes[root].load);
   }
+  const auto before_entrance = nodes.size();
   if (auto entrance = placement.selectAt(loads, input.source.polarity, input.source.point)) {
-    PlacedCluster cluster{std::move(members), std::move(entrance)};
+    PlacedCluster cluster{members, std::move(entrance)};
     LoadGroup joined{AppendCluster(nodes, cluster, roots)};
     if (auto metrics = close(input, routing, nodes, joined)) {
       metrics->used_final_buffer_level = true;
       return ClosedTree{std::move(joined), std::move(*metrics)};
+    }
+    nodes.resize(before_entrance);
+  }
+  if (roots.size() == 1U) {
+    const auto* source = input.source.liberty ? &*input.source.liberty : nullptr;
+    const bool check_early = needsSeparateEarlyTiming(input.source);
+    const double eff_cap = sourceEffectiveCapBudget(input, source, check_early, input.source.cap_limit_pf);
+    if (auto entrance = placement.selectRepeaterAt(nodes[roots[0U]].load, input.source.point, eff_cap, SingleLoadFallback::kAllow)) {
+      PlacedCluster cluster{{0U}, std::move(entrance)};
+      LoadGroup joined{AppendCluster(nodes, cluster, roots)};
+      if (auto metrics = close(input, routing, nodes, joined)) {
+        metrics->used_final_buffer_level = true;
+        return ClosedTree{std::move(joined), std::move(*metrics)};
+      }
+      nodes.resize(before_entrance);
     }
   }
   return std::nullopt;

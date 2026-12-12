@@ -4647,4 +4647,81 @@ TEST(UnifiedCluster, AdvanceIsolatedLoadBridgesUnplaceableSpanBeyondRobustTrunkR
   EXPECT_LE(std::ranges::max(bridged_child.worst_slew_ns), far_trunk.slew_limit_ns);
 }
 
+TEST(UnifiedCluster, WeakSourceDriverClosesSingleFrontierWithEntranceBuffer)
+{
+  ClusterFixture fixture({10, 40}, 4U, 2000, 10);
+  auto& input = fixture.input;
+  input.max_slew_ns = 0.25;
+  input.route_rc.resistance_per_um_ohm = 10.0;
+  input.route_rc.capacitance_per_um_pf = 0.002;
+  input.route_rc.timing_capacitance_per_um_pf = 0.002;
+  input.masters.front().liberty.input_cap_pf = 0.004;
+  input.masters.front().liberty.output_slew_limit_ns = 0.25;
+
+  auto weak_source = makeMaster(false, 0.08).liberty;
+  weak_source.cell_master = "WEAK_SOURCE";
+  weak_source.output_slew_limit_ns = 0.25;
+  weak_source.timing_arc.slew_tables.clear();
+  for (const auto transition : {FastStaTransition::kRise, FastStaTransition::kFall}) {
+    FastStaLibertyTable table{
+        .kind = FastStaLibertyTableKind::kOutputSlew,
+        .transition = transition,
+        .axes = {{FastStaLibertyAxisKind::kInputSlew, {0.0, 0.1, 0.5}}, {FastStaLibertyAxisKind::kOutputLoad, {0.0, 0.02, 0.08}}},
+        .values = {},
+    };
+    for (const double slew : table.axes[0].values) {
+      for (const double cap : table.axes[1].values) {
+        table.values.push_back(0.02 + 12.0 * cap + 0.15 * slew);
+      }
+    }
+    weak_source.timing_arc.slew_tables.push_back(std::move(table));
+  }
+  weak_source.timing_arcs = {weak_source.timing_arc};
+  input.source.liberty = weak_source;
+  input.source.cap_limit_pf = 0.08;
+
+  // Distance (~160 um) exceeds weak source slew-limited cap budget (~0.018 pF) and prevents
+  // pulling the leaf buffer to the source, requiring a source-adjacent entrance buffer.
+  fixture.addLoad({1600, 40});
+  fixture.addLoad({1605, 40});
+  fixture.addLoad({1600, 50});
+  fixture.addLoad({1605, 50});
+
+  ClusterSynthMetrics metrics;
+  const auto result = ClusterSynthesizer::build(input, &metrics);
+  ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+  EXPECT_GE(result.output.inserted_insts.size(), 2U);
+  EXPECT_TRUE(metrics.used_final_buffer_level);
+  EXPECT_EQ(metrics.load_slews_ns.size(), input.loads.size());
+  for (const auto& slew : metrics.load_slews_ns) {
+    EXPECT_GT(slew[0], 0.0);
+    EXPECT_LE(slew[0], input.max_slew_ns);
+    EXPECT_GT(slew[1], 0.0);
+    EXPECT_LE(slew[1], input.max_slew_ns);
+  }
+}
+
+TEST(UnifiedCluster, ClosePopulatesSynthesizedLoadLateAndEarlySlews)
+{
+  ClusterFixture fixture({0, 40}, 4U);
+  fixture.input.source.slew_ns = {0.35, 0.35};
+  fixture.input.source.early_slew_ns = icts::EdgeValues{0.02, 0.02};
+  fixture.addLoad({100, 40});
+  fixture.addLoad({100, 140});
+
+  ClusterSynthMetrics metrics;
+  const auto result = ClusterSynthesizer::build(fixture.input, &metrics);
+  ASSERT_TRUE(result.summary.success) << result.summary.failure_reason;
+  ASSERT_EQ(metrics.load_slews_ns.size(), fixture.input.loads.size());
+  ASSERT_EQ(metrics.load_early_slews_ns.size(), fixture.input.loads.size());
+  for (std::size_t i = 0U; i < fixture.input.loads.size(); ++i) {
+    for (std::size_t edge = 0U; edge < 2U; ++edge) {
+      EXPECT_GT(metrics.load_slews_ns[i][edge], 0.0);
+      EXPECT_LE(metrics.load_slews_ns[i][edge], fixture.input.max_slew_ns);
+      EXPECT_GT(metrics.load_early_slews_ns[i][edge], 0.0);
+      EXPECT_LE(metrics.load_early_slews_ns[i][edge], metrics.load_slews_ns[i][edge]);
+    }
+  }
+}
+
 }  // namespace

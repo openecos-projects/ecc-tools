@@ -272,9 +272,43 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
     if (!input) {
       return std::nullopt;
     }
-    const auto set_source_slews = [&](const Pin& slew_pin) -> void {
+    const auto set_source_slews = [&](const Pin& slew_pin, bool clamp_to_pin_limit) -> void {
+      if (const auto synthesized = _built_load_slews.find(Design::getPinFullName(&slew_pin)); synthesized != _built_load_slews.end()) {
+        input->source.slew_ns = synthesized->second.late_ns;
+        if (synthesized->second.early_ns && *synthesized->second.early_ns != input->source.slew_ns) {
+          input->source.early_slew_ns = *synthesized->second.early_ns;
+        }
+        return;
+      }
       input->source.slew_ns = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kLate);
-      const auto early_slew = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kEarly);
+      auto early_slew = boundary.slew(slew_pin, port_slew, FastStaClockGraphAnalysis::kEarly);
+      if (clamp_to_pin_limit && !slew_pin.is_io()) {
+        const double configured_tran = request.config->get_max_buf_tran();
+        const auto pin_slew = request.wrapper->queryPinSlewLimit(Wrapper::PinSlewLimitInput{
+            .pin = &slew_pin,
+            .configured_max_sink_tran_ns = configured_tran,
+            .sdc_max_transition_ns = request.config->has_sdc_max_transition() ? std::optional<double>{request.config->get_sdc_max_transition_ns()} : std::nullopt,
+        });
+        const auto* inst = slew_pin.get_inst();
+        const auto master = inst == nullptr ? std::string{} : inst->get_cell_master();
+        const auto pin_elec = _limits.clockPin(
+            {Design::getPinFullName(&slew_pin), master, slew_pin.get_name(), slew_pin.is_io()},
+            request.wrapper->queryLibertyElectricalPin(master, slew_pin.get_name()), clock_name, UsableElectricalLimit(configured_tran), std::nullopt,
+            UsableElectricalLimit(request.config->get_sdc_max_transition_ns()), UsableElectricalLimit(request.config->get_sdc_max_cap_pf()));
+        for (std::size_t edge = 0U; edge < input->source.slew_ns.size(); ++edge) {
+          double upper = pin_slew.value_or(configured_tran);
+          if (pin_elec.slew_ns[edge].has_value()) {
+            upper = std::min(upper, *pin_elec.slew_ns[edge]);
+          }
+          if (use_slew_target && has_clock_tran_budget) {
+            upper = std::min(upper, *clock_tran);
+          }
+          if (std::isfinite(upper) && upper > 0.0) {
+            input->source.slew_ns[edge] = std::min(input->source.slew_ns[edge], upper);
+            early_slew[edge] = std::min(early_slew[edge], input->source.slew_ns[edge]);
+          }
+        }
+      }
       if (early_slew != input->source.slew_ns) {
         input->source.early_slew_ns = early_slew;
       }
@@ -296,16 +330,16 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
       }
       // The closure's arrival is relative to the exact pin whose waveform it priced.
       arrival_reference = input->source.liberty ? source_arc->input_pin : source;
-      set_source_slews(*arrival_reference);
+      set_source_slews(*arrival_reference, arrival_reference == source_arc->input_pin);
     } else if (input->source.liberty && source->get_inst() != nullptr) {
       for (const auto* pin : source->get_inst()->get_pins()) {
         if (pin->get_name() == input->source.liberty->input_port) {
-          set_source_slews(*pin);
+          set_source_slews(*pin, true);
           break;
         }
       }
     } else {
-      set_source_slews(*source);
+      set_source_slews(*source, false);
     }
     return ClusterSynthesizer::build(*input, &out_metrics, &out_pulls);
   };
@@ -339,6 +373,19 @@ auto ClockTreeBuilder::buildForNet(const ClockBuildRequest& request) -> ClockBui
   }
   auto result = std::move(*build_result);
   if (result.summary.success) {
+    if (metrics.load_slews_ns.size() == loads.size()) {
+      const bool has_early = metrics.load_early_slews_ns.size() == loads.size();
+      for (std::size_t i = 0U; i < loads.size(); ++i) {
+        if (loads[i].pin == nullptr) {
+          continue;
+        }
+        std::optional<EdgeValues> early;
+        if (has_early && metrics.load_early_slews_ns[i] != metrics.load_slews_ns[i]) {
+          early = metrics.load_early_slews_ns[i];
+        }
+        _built_load_slews.insert_or_assign(Design::getPinFullName(loads[i].pin), SynthesizedPinSlew{metrics.load_slews_ns[i], early});
+      }
+    }
     _built_windows.insert_or_assign(Design::getPinFullName(arrival_reference),
                                     BoundaryArrivalWindow{metrics.arrival_min_ns, metrics.arrival_max_ns, metrics.terminal_count});
     if (arrival_reference != source) {

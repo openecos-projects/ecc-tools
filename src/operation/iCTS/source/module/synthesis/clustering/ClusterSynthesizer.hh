@@ -102,6 +102,9 @@ struct ClusterSynthMetrics
   std::vector<std::size_t> internal_fanouts;
   // Inserted cell depth at each original input, in input order.
   std::vector<std::size_t> depths;
+  // Synthesized late (and optional early) arrival slews at each original input, in input order.
+  std::vector<EdgeValues> load_slews_ns;
+  std::vector<EdgeValues> load_early_slews_ns;
   std::size_t terminal_count = 0U;
   std::size_t checked_net_count = 0U;
   std::size_t nearest_queries = 0U;
