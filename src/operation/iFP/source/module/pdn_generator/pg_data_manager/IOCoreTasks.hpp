@@ -291,10 +291,14 @@ inline void collectIOCorePortTasks(Database& database, const Config& config, con
         ports[shape.get_port_idx()].push_back(&shape);
       }
     }
-    for (auto& [port, shapes] : ports) {
-      if (std::any_of(shapes.begin(), shapes.end(), [](const auto* shape) { return shape->is_core_port(); })) {
-        std::erase_if(shapes, [](const auto* shape) { return !shape->is_core_port(); });
-      }
+    const bool has_core_port = std::any_of(ports.begin(), ports.end(), [](const auto& entry) {
+      return std::any_of(entry.second.begin(), entry.second.end(), [](const auto* shape) { return shape->is_core_port(); });
+    });
+    if (has_core_port) {
+      std::erase_if(ports, [](auto& entry) {
+        std::erase_if(entry.second, [](const auto* shape) { return !shape->is_core_port(); });
+        return entry.second.empty();
+      });
     }
     if (ports.empty()) {
       failures.push_back({terminal, "NO_ROUTING_SHAPE"});

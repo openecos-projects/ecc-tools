@@ -1,0 +1,614 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
+
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+#include "DataManager.hpp"
+#include "FPInterface.hpp"
+#include "PDNGenerator.hpp"
+#include "Utility.hpp"
+#include "idm.h"
+#include "test_pdn_fixtures.hpp"
+
+namespace ifp {
+
+namespace {
+
+bool testGeneratedStripes(const std::string& directory)
+{
+  initFixture(directory);
+  for (std::string layer : {"M2", "M10"}) {
+    PGStripe stripe;
+    stripe.set_layer_name(layer);
+    stripe.set_width_micron(0.2);
+    stripe.set_pitch_micron(4.0);
+    stripe.set_offset_micron(0.0);
+    FPDM.getConfig().pg_stripe_list.push_back(stripe);
+  }
+  addConnect("M2", "M10");
+  addConnect("M10", "M2");
+  FPPG.generate();
+  std::map<std::string, std::vector<PlanarCoord>> expected;
+  for (int32_t x : {1201, 9201, 17201}) {
+    for (int32_t y : {2203, 10203, 18203}) {
+      expected["VDD_A"].emplace_back(x, y);
+    }
+  }
+  for (int32_t x : {5201, 13201}) {
+    for (int32_t y : {6203, 14203}) {
+      expected["VSS_B"].emplace_back(x, y);
+    }
+  }
+  return checkPowerFile(directory, expected);
+}
+
+bool testConnectionTypes(const std::string& directory)
+{
+  initFixture(directory);
+  addLine("VDD_A", "M2", PGSegmentType::kStripe, 100001, 600007, 900001, 600007);
+  addLine("VDD_A", "M10", PGSegmentType::kStripe, 400003, 200001, 400003, 1000001);
+  addLine("VDD_A", "M10", PGSegmentType::kStripe, 400003, 200001, 400003, 1000001, 300);
+  addLine("VDD_A", "M99", PGSegmentType::kStripe, 100001, 300007, 900001, 300007);
+  addLine("VDD_A", "M2", PGSegmentType::kFollowPin, 100001, 700013, 900001, 700013);
+  addLine("VSS_B", "M2", PGSegmentType::kStripe, 100001, 800011, 900001, 800011);
+  addLine("VSS_B", "M10", PGSegmentType::kStripe, 700009, 200001, 700009, 1000001);
+  addConnect("M10", "M99");
+  addConnect("M2", "M10");
+  addConnect("M10", "M2");
+
+  Instance macro;
+  macro.set_macro(true);
+  macro.set_placed(true);
+  macro.get_routing_halo_rect().set_rect(499917, 599907, 500117, 600107);
+  InstancePinShape pin;
+  pin.set_pin_name("PWR");
+  pin.set_layer_name("M10");
+  pin.set_rect(499967, 599957, 500067, 600057);
+  macro.get_pin_shape_list().push_back(pin);
+  FPDM.getDatabase().get_instance_list().push_back(macro);
+  FPPG.generate();
+  return checkPowerFile(directory, {{"VDD_A", {PlanarCoord(400003, 600007)}}, {"VSS_B", {PlanarCoord(700009, 800011)}}})
+         && check(hasVia("VDD_A", "M99", "M10", 400003, 300007), "Fixture must contain a lower-layer via")
+         && check(hasVia("VDD_A", "M10", "M2", 400003, 700013), "Fixture must contain a rail-to-stripe via")
+         && check(hasVia("VDD_A", "M10", "M2", 500017, 600007), "Fixture must contain a macro-pin via");
+}
+
+bool testPGSegmentRect()
+{
+  PGSegment vertical;
+  vertical.set_type(PGSegmentType::kStripe);
+  vertical.set_start_coord(1000, 2000);
+  vertical.set_end_coord(1000, 5000);
+  vertical.set_width(200);
+  bool passed = check(vertical.get_ll_x() == 900 && vertical.get_ur_x() == 1100 && vertical.get_ll_y() == 2000 && vertical.get_ur_y() == 5000,
+                      "Vertical PGSegment rectangle is incorrect");
+
+  PGSegment horizontal;
+  horizontal.set_type(PGSegmentType::kStripe);
+  horizontal.set_start_coord(2000, 1000);
+  horizontal.set_end_coord(5000, 1000);
+  horizontal.set_width(200);
+  passed = check(horizontal.get_ll_x() == 2000 && horizontal.get_ur_x() == 5000 && horizontal.get_ll_y() == 900 && horizontal.get_ur_y() == 1100,
+                 "Horizontal PGSegment rectangle is incorrect")
+           && passed;
+  return passed;
+}
+
+bool testBoundaryRailConnections(const std::string& directory)
+{
+  initFixture(directory);
+  addLine("VDD_A", "M99", PGSegmentType::kFollowPin, 1001, 2003, 21001, 2003, 160);
+  addLine("VSS_B", "M99", PGSegmentType::kFollowPin, 1001, 22003, 21001, 22003, 160);
+  addLine("VDD_A", "M10", PGSegmentType::kStripe, 5001, 2003, 5001, 22003, 1000);
+  addLine("VSS_B", "M10", PGSegmentType::kStripe, 15001, 22003, 15001, 2003, 1000);
+  addConnect("M99", "M10");
+  FPPG.generate();
+
+  bool passed = check(hasVia("VDD_A", "M99", "M10", 5001, 2003), "Bottom rail via must remain centered on the rail");
+  passed = check(hasVia("VSS_B", "M99", "M10", 15001, 22003), "Top rail via must remain centered on the rail") && passed;
+  for (PGSegment& segment : FPDM.getDatabase().get_pg_segment_list()) {
+    if (segment.get_type() == PGSegmentType::kVia) {
+      passed = check(segment.get_via_width() == 1000 && segment.get_via_height() == 160, "Boundary rail via must use the full rail width") && passed;
+    } else if (segment.get_type() == PGSegmentType::kStripe) {
+      passed = check(segment.get_width() == 1000, "Stripe width must not change") && passed;
+      if (segment.get_net_name() == "VDD_A") {
+        passed = check(segment.get_start_y() == 1923 && segment.get_end_y() == 22003, "Bottom stripe must cover the lower rail edge") && passed;
+      } else {
+        passed = check(segment.get_start_y() == 22083 && segment.get_end_y() == 2003, "Reversed stripe must cover the upper rail edge") && passed;
+      }
+    }
+  }
+
+  initFixture(directory);
+  addLine("VDD_A", "M10", PGSegmentType::kFollowPin, 1001, 2003, 1001, 22003, 160);
+  addLine("VSS_B", "M10", PGSegmentType::kFollowPin, 21001, 2003, 21001, 22003, 160);
+  addLine("VDD_A", "M2", PGSegmentType::kStripe, 1001, 5003, 21001, 5003, 1000);
+  addLine("VSS_B", "M2", PGSegmentType::kStripe, 21001, 15003, 1001, 15003, 1000);
+  addConnect("M10", "M2");
+  FPPG.generate();
+  passed = check(hasVia("VDD_A", "M10", "M2", 1001, 5003), "Left rail via must remain centered on the rail") && passed;
+  passed = check(hasVia("VSS_B", "M10", "M2", 21001, 15003), "Right rail via must remain centered on the rail") && passed;
+  for (PGSegment& segment : FPDM.getDatabase().get_pg_segment_list()) {
+    if (segment.get_type() == PGSegmentType::kVia) {
+      passed = check(segment.get_via_width() == 160 && segment.get_via_height() == 1000, "Horizontal stripe must cover the full vertical rail") && passed;
+    }
+  }
+  return passed;
+}
+
+bool testUnconnectedRail(const std::string& directory)
+{
+  initFixture(directory);
+  addLine("VSS_B", "M99", PGSegmentType::kFollowPin, 1001, 2003, 21001, 2003, 160);
+  addLine("VDD_A", "M2", PGSegmentType::kFollowPin, 1001, 22003, 21001, 22003, 160);
+  addLine("VDD_A", "M10", PGSegmentType::kStripe, 5001, 2003, 5001, 22003, 1000);
+  addConnect("M99", "M10");
+  bool rejected = false;
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    rejected = std::string(error.what()).find("without a physical connection") != std::string::npos;
+  }
+  bool passed = check(rejected, "An unconnected rail must stop the PDN flow");
+  for (PGSegment& segment : FPDM.getDatabase().get_pg_segment_list()) {
+    if (segment.get_type() == PGSegmentType::kStripe) {
+      passed = check(segment.get_start_y() == 2003 && segment.get_end_y() == 22003, "Unconnected rail must not extend a stripe") && passed;
+    }
+    passed = check(segment.get_type() != PGSegmentType::kVia, "Wrong-net or unconfigured-layer rail must not generate a via") && passed;
+  }
+  return passed;
+}
+
+bool testDisconnectedMesh(const std::string& directory)
+{
+  bool passed = true;
+  for (bool lower_connection : {false, true}) {
+    initFixture(directory);
+    addLine("VDD_A", "M99", PGSegmentType::kFollowPin, 1001, 5003, 21001, 5003, 160);
+    addLine("VDD_A", "M10", PGSegmentType::kStripe, 5001, 2003, 5001, 22003, 1000);
+    if (lower_connection) {
+      addConnect("M99", "M10");
+      addLine("VDD_A", "M2", PGSegmentType::kStripe, 30001, 5003, 40001, 5003, 1000);
+      addConnect("M10", "M2");
+    }
+    bool rejected = false;
+    try {
+      FPPG.generate();
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("without a physical connection") != std::string::npos;
+    }
+    passed = check(rejected, lower_connection ? "A rail/stripe island must connect to the supply mesh"
+                                              : "Projected cross-layer overlap without a via must not count as connected")
+             && passed;
+  }
+  return passed;
+}
+
+bool testPhyRailCoverage(const std::string& directory)
+{
+  bool passed = true;
+  for (int32_t scenario = 0; scenario < 3; scenario++) {
+    initFixture(directory);
+    Database& database = FPDM.getDatabase();
+    Row row;
+    row.set_rect(1001, 2003, 21001, 3003);
+    row.set_y(2003);
+    row.set_orient(PlacementOrientation::kN);
+    database.get_row_list().push_back(row);
+    CellMaster master;
+    master.set_name("PHY");
+    master.set_width(200);
+    master.set_height(1000);
+    for (std::string pin_name : {"PWR", "GND"}) {
+      bool power = pin_name == "PWR";
+      master.get_pg_pin_types()[pin_name] = power ? PGNetType::kPower : PGNetType::kGround;
+      InstancePinShape pin;
+      pin.set_pin_name(pin_name);
+      pin.set_layer_name("M99");
+      int32_t y = power ? 1000 : 0;
+      pin.set_rect(0, y - 80, 200, y + 80);
+      master.get_pg_pin_shapes().push_back(pin);
+    }
+    database.get_cell_master_map()[master.get_name()] = master;
+    Instance instance;
+    instance.set_name("PHY_1");
+    instance.set_master_name("PHY");
+    instance.set_placed(true);
+    instance.set_new_instance(true);
+    instance.set_coord(scenario == 2 ? 0 : 2001, 2003);
+    instance.set_orient(PlacementOrientation::kN);
+    instance.set_bounding_rect(instance.get_x(), 2003, instance.get_x() + 200, 3003);
+    instance.set_width(200);
+    instance.set_height(1000);
+    database.get_instance_list().push_back(instance);
+    database.get_instance_name_to_idx_map()[instance.get_name()] = 0;
+    addLine("VSS_B", "M99", PGSegmentType::kFollowPin, 1001, 2003, 21001, 2003, 160);
+    if (scenario != 1) {
+      addLine("VDD_A", "M99", PGSegmentType::kFollowPin, 1001, 3003, 21001, 3003, 160);
+    }
+    addLine("VDD_A", "M10", PGSegmentType::kStripe, 5001, 2003, 5001, 22003, 1000);
+    addLine("VSS_B", "M10", PGSegmentType::kStripe, 15001, 2003, 15001, 22003, 1000);
+    addConnect("M99", "M10");
+    bool rejected = false;
+    try {
+      FPPG.generate();
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("without complete PDN rail coverage") != std::string::npos;
+    }
+    passed = check(rejected == (scenario != 0), "Physical cells must occupy a usable row with both power rails") && passed;
+  }
+  return passed;
+}
+
+bool testMissingConnections(const std::string& directory)
+{
+  initFixture(directory);
+  addLine("VDD_A", "M2", PGSegmentType::kStripe, 0, 2000, 8000, 2000);
+  addLine("VDD_A", "M10", PGSegmentType::kStripe, 4000, 0, 4000, 8000);
+  addLine("VDD_A", "M99", PGSegmentType::kStripe, 0, 6000, 8000, 6000);
+  addConnect("M99", "M10");
+  FPPG.generate();
+  if (!checkPowerFile(directory, {})) {
+    return false;
+  }
+  initFixture(directory);
+  addLine("VDD_A", "M2", PGSegmentType::kStripe, 0, 2000, 8000, 2000);
+  addLine("VDD_A", "M10", PGSegmentType::kFollowPin, 4000, 0, 4000, 8000);
+  addConnect("M10", "M2");
+  FPPG.generate();
+  if (!checkPowerFile(directory, {})) {
+    return false;
+  }
+  initFixture(directory);
+  FPPG.generate();
+  return checkPowerFile(directory, {});
+}
+
+bool testStripePlacementHalo(const std::string& directory)
+{
+  PGStripe met4_stripe;
+  met4_stripe.set_layer_name("MET4");
+  met4_stripe.set_width_micron(0.5);
+  met4_stripe.set_pitch_micron(500.0);
+  met4_stripe.set_offset_micron(74.75);
+
+  initPlacementHaloFixture(directory);
+  addPlacementHaloMacro(100000, 100000, 200000, 200000, 5000, 1000);
+  addPlacementHaloMacro(100000, 210000, 200000, 310000, 5000, 1000);
+  FPDM.getConfig().pg_stripe_list.push_back(met4_stripe);
+  FPPG.generate();
+
+  bool passed = true;
+  passed = check(!hasVerticalSegmentSpanning("MET4", 150000, 100000, 310000), "MET4 stripe must not survive inside the placement halo corridor") && passed;
+  passed = check(hasVerticalSegmentSpanning("MET4", 150000, 0, 100000), "MET4 stripe below macro A must remain") && passed;
+  passed = check(hasVerticalSegmentSpanning("MET4", 150000, 310000, 400000), "MET4 stripe above macro B must remain") && passed;
+
+  initPlacementHaloFixture(directory);
+  addPlacementHaloMacro(100000, 100000, 200000, 200000, 5000, 1000);
+  addPlacementHaloMacro(100000, 230000, 200000, 330000, 5000, 1000);
+  FPDM.getConfig().pg_stripe_list.push_back(met4_stripe);
+  FPPG.generate();
+  passed = check(hasVerticalSegmentSpanning("MET4", 150000, 205000, 225000), "MET4 stripe must remain in the gap outside both placement halos") && passed;
+
+  initPlacementHaloFixture(directory);
+  addPlacementHaloMacro(100000, 100000, 200000, 200000, 5000, 1000);
+  PGStripe met5_stripe;
+  met5_stripe.set_layer_name("MET5");
+  met5_stripe.set_width_micron(0.5);
+  met5_stripe.set_pitch_micron(500.0);
+  met5_stripe.set_offset_micron(74.75);
+  FPDM.getConfig().pg_stripe_list.push_back(met5_stripe);
+  FPPG.generate();
+  passed = check(hasHorizontalSegmentSpanning("MET5", 150000, 0, 400000), "MET5 stripe must pass over the macro") && passed;
+  return passed;
+}
+
+bool testMacroGapStripePruning(const std::string& directory)
+{
+  auto init_macro_gap_mesh = [&](double upper_offset) {
+    initPlacementHaloFixture(directory);
+    addPlacementHaloMacro(100000, 100000, 200000, 200000, 5000, 1000);
+    addPlacementHaloMacro(100000, 230000, 200000, 330000, 5000, 1000);
+
+    PGStripe lower_stripe;
+    lower_stripe.set_layer_name("MET4");
+    lower_stripe.set_width_micron(0.5);
+    lower_stripe.set_pitch_micron(500.0);
+    lower_stripe.set_offset_micron(74.75);
+    FPDM.getConfig().pg_stripe_list.push_back(lower_stripe);
+
+    PGStripe upper_stripe;
+    upper_stripe.set_layer_name("MET5");
+    upper_stripe.set_width_micron(0.5);
+    upper_stripe.set_pitch_micron(500.0);
+    upper_stripe.set_offset_micron(upper_offset);
+    FPDM.getConfig().pg_stripe_list.push_back(upper_stripe);
+    addConnect("MET4", "MET5");
+  };
+
+  init_macro_gap_mesh(107.25);
+  FPPG.generate();
+  bool passed = true;
+  passed = check(!hasVerticalSegmentSpanning("VDD", "MET4", 150000, 205000, 225000), "A macro-gap stripe connected to only one upper stripe must be removed")
+           && passed;
+  passed = check(!hasVia("VDD", "MET4", "MET5", 150000, 215000), "The exclusive via of a removed macro-gap stripe must be removed") && passed;
+  passed = check(hasHorizontalSegmentSpanning("MET5", 215000, 0, 400000), "Removing a macro-gap stripe must not trim the upper stripe") && passed;
+  passed = checkPowerFile(directory, {}, "MET4", "MET5") && passed;
+
+  init_macro_gap_mesh(107.25);
+  addLine("VDD", "MET1", PGSegmentType::kFollowPin, 120000, 215000, 180000, 215000, 1000);
+  addConnect("MET1", "MET4");
+  FPPG.generate();
+  passed = check(hasVerticalSegmentSpanning("VDD", "MET4", 150000, 205000, 225000), "A macro-gap stripe tapped by a lower rail must remain") && passed;
+  passed = check(hasVia("VDD", "MET1", "MET4", 150000, 215000), "A macro-gap rail tap via must remain") && passed;
+  passed = check(hasVia("VDD", "MET4", "MET5", 150000, 215000), "The upper mesh via for a rail-fed stripe must remain") && passed;
+  passed = checkPowerFile(directory, {{"VDD", {PlanarCoord(150000, 215000)}}}, "MET4", "MET5") && passed;
+
+  init_macro_gap_mesh(107.25);
+  Instance fallback_macro;
+  fallback_macro.set_name("PG_PIN_NO_MASTER");
+  fallback_macro.set_master_name("MISSING_MASTER");
+  fallback_macro.set_macro(true);
+  fallback_macro.set_placed(true);
+  fallback_macro.set_bounding_rect(0, 0, 1000, 1000);
+  fallback_macro.get_placement_halo_rect().set_rect(0, 0, 1000, 1000);
+  fallback_macro.get_routing_halo_rect().set_rect(0, 0, 1000, 1000);
+  InstancePinShape fallback_pin;
+  fallback_pin.set_pin_name("VDD");
+  fallback_pin.set_layer_name("MET4");
+  fallback_pin.set_rect(149500, 214500, 150500, 215500);
+  fallback_macro.get_pin_shape_list().push_back(fallback_pin);
+  Database& database = FPDM.getDatabase();
+  database.get_instance_name_to_idx_map()[fallback_macro.get_name()] = static_cast<int32_t>(database.get_instance_list().size());
+  database.get_instance_list().push_back(fallback_macro);
+  FPPG.generate();
+  passed = check(hasVerticalSegmentSpanning("VDD", "MET4", 150000, 205000, 225000), "A stripe touching a bound fallback macro pin must remain") && passed;
+  passed = check(hasVia("VDD", "MET4", "MET5", 150000, 215000), "The upper mesh via for a fallback macro pin must remain") && passed;
+
+  init_macro_gap_mesh(107.25);
+  Net io_net;
+  io_net.set_name("VDD");
+  NetPin io_net_pin;
+  io_net_pin.set_pin_name("PWR_PORT");
+  io_net_pin.set_io(true);
+  io_net.get_net_pin_list().push_back(io_net_pin);
+  FPDM.getDatabase().get_net_list().push_back(io_net);
+  IOPin io_pin;
+  io_pin.set_name("PWR_PORT");
+  io_pin.set_placed(true);
+  IOPort io_port;
+  io_port.set_layer_name("MET4");
+  io_port.set_rect(149500, 214500, 150500, 215500);
+  io_pin.get_port_list().push_back(io_port);
+  FPDM.getDatabase().get_io_pin_name_to_idx_map()["PWR_PORT"] = 0;
+  FPDM.getDatabase().get_io_pin_list().push_back(io_pin);
+  FPPG.generate();
+  passed = check(hasVerticalSegmentSpanning("VDD", "MET4", 150000, 205000, 225000), "A macro-gap stripe touching an IO PG pin must remain") && passed;
+  passed = check(hasVia("VDD", "MET4", "MET5", 150000, 215000), "The upper mesh via for an IO-connected stripe must remain") && passed;
+  passed = checkPowerFile(directory, {{"VDD", {PlanarCoord(150000, 215000)}}}, "MET4", "MET5") && passed;
+
+  init_macro_gap_mesh(107.25);
+  addLine("VDD", "MET5", PGSegmentType::kStripe, 0, 220000, 400000, 220000, 1000);
+  FPDM.getDatabase().get_pg_segment_list().back().set_generated(true);
+  FPPG.generate();
+  passed = check(hasVerticalSegmentSpanning("VDD", "MET4", 150000, 205000, 225000), "A stripe bridging two upper mesh lines must remain") && passed;
+  passed = check(hasVia("VDD", "MET4", "MET5", 150000, 215000) && hasVia("VDD", "MET4", "MET5", 150000, 220000),
+                 "Both upper mesh connections of a bridge stripe must remain")
+           && passed;
+  passed = checkPowerFile(directory, {{"VDD", {PlanarCoord(150000, 215000), PlanarCoord(150000, 220000)}}}, "MET4", "MET5") && passed;
+
+  init_macro_gap_mesh(102.0);
+  FPPG.generate();
+  passed = check(!hasVerticalSegmentSpanning("VDD", "MET4", 150000, 205000, 225000), "A mere edge-touch to an upper stripe must not keep a macro-gap stripe")
+           && passed;
+  passed = check(!hasVia("VDD", "MET4", "MET5", 150000, 204500), "An edge-touch must not create a via") && passed;
+  passed = checkPowerFile(directory, {}, "MET4", "MET5") && passed;
+  return passed;
+}
+
+bool testRailExtensionHalo(const std::string& directory)
+{
+  initPlacementHaloFixture(directory);
+  addPlacementHaloMacro(100000, 100000, 200000, 200000, 0, 0);
+  addLine("VDD", "MET1", PGSegmentType::kFollowPin, 100000, 100000, 200000, 100000, 160);
+  addLine("VDD", "MET4", PGSegmentType::kStripe, 150000, 0, 150000, 100000, 1000);
+  addConnect("MET1", "MET4");
+  FPPG.generate();
+  return check(!hasVerticalSegmentSpanning("MET4", 150000, 100000, 200000), "Rail extension must not enter a macro placement halo");
+}
+
+bool testDanglingFollowPinTrim(const std::string& directory)
+{
+  bool passed = true;
+  for (const bool has_row : {false, true}) {
+    initPlacementHaloFixture(directory);
+    auto& db = FPDM.getDatabase();
+    if (has_row) {
+      auto& row = db.get_row_list().emplace_back();
+      row.set_rect(200, 1000, 1600, 2000);
+      row.set_y(1000);
+    }
+    addLine("VDD", "MET1", PGSegmentType::kFollowPin, 0, 1000, 2000, 1000, 160);
+    addLine("VDD", "MET1", PGSegmentType::kStripe, 500, 900, 500, 1100, 100);
+    FPPG.generate();
+
+    const auto& segments = db.get_pg_segment_list();
+    auto rail = std::ranges::find_if(segments,
+                                     [](const auto& segment) { return segment.get_type() == PGSegmentType::kFollowPin && segment.get_net_name() == "VDD"; });
+    const auto expected = has_row ? std::pair{200, 1600} : std::pair{450, 550};
+    passed = check(rail != segments.end() && std::pair{rail->get_start_x(), rail->get_end_x()} == expected,
+                   "Follow-pin trim must preserve the row interval and remove tails beyond the row or last contact")
+             && passed;
+  }
+  return passed;
+}
+
+bool testCrossNetShort(const std::string& directory)
+{
+  initPlacementHaloFixture(directory);
+  addLine("VDD", "MET4", PGSegmentType::kIoWire, 5000, 4000, 5000, 6000);
+  addLine("VSS", "MET4", PGSegmentType::kIoWire, 4000, 5000, 6000, 5000);
+  try {
+    FPPG.generate();
+  } catch (const std::runtime_error& error) {
+    const std::string message = error.what();
+    return check(message.find("Cross-net PDN short on MET4") != std::string::npos && message.find("VDD") != std::string::npos
+                     && message.find("VSS") != std::string::npos,
+                 "A same-layer cross-net short must report both nets and the affected layer");
+  }
+  return check(false, "A same-layer cross-net short must fail PDN generation");
+}
+
+bool testRailMergeAndHorizontalMacroStripeAlign(const std::string& directory)
+{
+  initPlacementHaloFixture(directory);
+  Database& database = FPDM.getDatabase();
+
+  auto add_row = [&](int32_t llx, int32_t urx) {
+    Row row;
+    row.set_rect(llx, 10000, urx, 13600);
+    row.set_y(10000);
+    row.set_orient(PlacementOrientation::kN);
+    database.get_row_list().push_back(row);
+  };
+  // Gap [10000, 10200] is 200 DBU < rail_width (600 DBU) and must NOT merge;
+  // abutting [20000, 25000] + [25000, 30000] MUST merge into [20000, 30000].
+  add_row(2000, 10000);
+  add_row(10200, 18000);
+  add_row(20000, 25000);
+  add_row(25000, 30000);
+
+  PGRail rail;
+  rail.set_layer_name("MET1");
+  rail.set_width_micron(0.3);  // 600 DBU (micron_dbu = 2000)
+  FPDM.getConfig().pg_rail_list.push_back(rail);
+  addConnect("MET1", "MET4");
+  for (int32_t x : {2500, 7500, 10700, 15500, 20500, 27500}) {
+    addLine("VDD", "MET4", PGSegmentType::kStripe, x, 0, x, 40000, 1000);
+  }
+  for (int32_t x : {4500, 9500, 12700, 17500, 22500, 29500}) {
+    addLine("VSS", "MET4", PGSegmentType::kStripe, x, 0, x, 40000, 1000);
+  }
+  FPPG.generate();
+
+  std::vector<std::pair<int32_t, int32_t>> vdd_rails;
+  for (const PGSegment& seg : database.get_pg_segment_list()) {
+    if (seg.get_type() == PGSegmentType::kFollowPin && seg.get_net_name() == "VDD" && seg.get_start_y() == 13600) {
+      vdd_rails.emplace_back(seg.get_ll_x(), seg.get_ur_x());
+    }
+  }
+  std::sort(vdd_rails.begin(), vdd_rails.end());
+  bool passed = check(vdd_rails == std::vector<std::pair<int32_t, int32_t>>{{2000, 10000}, {10200, 18000}, {20000, 30000}},
+                      "Followpin merging must keep gaps narrower than rail width open while merging touching rows");
+
+  // Verify non-generated horizontal stripes cut at macro blockage edges align to orthogonal cross-stripes.
+  initPlacementHaloFixture(directory);
+  addLayer("MET3", 3, Direction::kHorizontal);
+  addPlacementHaloMacro(100000, 100000, 200000, 300000, 5000, 1000);
+  addConnect("MET3", "MET4");
+  addLine("VDD", "MET4", PGSegmentType::kStripe, 50000, 0, 50000, 400000, 1000);
+  addLine("VDD", "MET4", PGSegmentType::kStripe, 250000, 0, 250000, 400000, 1000);
+  addLine("VDD", "MET3", PGSegmentType::kStripe, 0, 200000, 95000, 200000, 1000);
+  addLine("VDD", "MET3", PGSegmentType::kStripe, 205000, 200000, 400000, 200000, 1000);
+  FPPG.generate();
+
+  std::vector<std::pair<int32_t, int32_t>> met3_spans;
+  for (const PGSegment& seg : FPDM.getDatabase().get_pg_segment_list()) {
+    if (seg.get_type() == PGSegmentType::kStripe && seg.get_layer_name() == "MET3" && seg.get_start_y() == 200000) {
+      met3_spans.emplace_back(seg.get_ll_x(), seg.get_ur_x());
+    }
+  }
+  std::sort(met3_spans.begin(), met3_spans.end());
+  passed = check(met3_spans == std::vector<std::pair<int32_t, int32_t>>{{0, 50500}, {249500, 400000}},
+                 "Horizontal stripes abutting macro blockage edges must align to the nearest connected cross-stripes")
+           && passed;
+  return passed;
+}
+
+bool testStripeEndKeepsCollinearIoWire(const std::string& directory)
+{
+  idb::IdbLefService* previous_lef = dmInst->get_idb_lef_service();
+  idb::IdbDefService* previous_def = dmInst->get_idb_def_service();
+  idb::IdbLefService lef;
+  idb::IdbDefService def(lef.get_layout());
+  dmInst->set_idb_lef_service(&lef);
+  dmInst->set_idb_def_service(&def);
+  FPInterface::destroyInst();
+
+  addIDBViaRule(lef, "M99", "VIA_TRIM_TEST", "M10");
+  initFixture(directory);
+  addConnect("M99", "M10");
+
+  // One crossing keeps the stripe alive; the collinear IO extension touches
+  // its top endpoint exactly and must not be trimmed away.
+  addLine("VDD_A", "M99", PGSegmentType::kStripe, 5000, 10000, 15000, 10000, 1000);
+  addLine("VDD_A", "M10", PGSegmentType::kStripe, 10000, 2003, 10000, 22003, 1000);
+  FPDM.getDatabase().get_pg_segment_list().back().set_generated(true);
+  addLine("VDD_A", "M10", PGSegmentType::kIoWire, 10000, 22003, 10000, 23000, 1000);
+
+  FPPG.generate();
+
+  bool stripe_found = false;
+  bool io_wire_found = false;
+  bool end_preserved = false;
+  for (PGSegment& segment : FPDM.getDatabase().get_pg_segment_list()) {
+    if (segment.get_net_name() != "VDD_A" || segment.get_layer_name() != "M10") {
+      continue;
+    }
+    if (segment.get_type() == PGSegmentType::kStripe && segment.get_start_x() == 10000 && segment.get_end_x() == 10000) {
+      stripe_found = true;
+      end_preserved = segment.get_end_y() == 22003;
+    } else if (segment.get_type() == PGSegmentType::kIoWire) {
+      io_wire_found = true;
+    }
+  }
+
+  bool passed = check(stripe_found, "Generated stripe must survive the final trim pass");
+  passed = check(io_wire_found, "Collinear IO extension must survive the final trim pass") && passed;
+  passed = check(end_preserved, "Final trim must not detach a collinear IO extension from the stripe endpoint") && passed;
+
+  FPInterface::destroyInst();
+  dmInst->set_idb_def_service(previous_def);
+  dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
+
+}  // namespace
+
+bool testPDNMesh(const std::string& directory)
+{
+  bool passed = true;
+  passed = testGeneratedStripes(directory) && passed;
+  passed = testConnectionTypes(directory) && passed;
+  passed = testPGSegmentRect() && passed;
+  passed = testBoundaryRailConnections(directory) && passed;
+  passed = testUnconnectedRail(directory) && passed;
+  passed = testDisconnectedMesh(directory) && passed;
+  passed = testPhyRailCoverage(directory) && passed;
+  passed = testMissingConnections(directory) && passed;
+  passed = testStripePlacementHalo(directory) && passed;
+  passed = testMacroGapStripePruning(directory) && passed;
+  passed = testRailExtensionHalo(directory) && passed;
+  passed = testDanglingFollowPinTrim(directory) && passed;
+  passed = testCrossNetShort(directory) && passed;
+  passed = testRailMergeAndHorizontalMacroStripeAlign(directory) && passed;
+  passed = testStripeEndKeepsCollinearIoWire(directory) && passed;
+  return passed;
+}
+
+}  // namespace ifp
