@@ -228,6 +228,7 @@ void LVSInterface::destroyInst()
 
 void LVSInterface::initLVS(std::map<std::string, std::any> config_map)
 {
+  destroyLVS();
   Logger::initInst();
   // clang-format off
   LVSLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
@@ -245,8 +246,8 @@ void LVSInterface::initLVS(std::map<std::string, std::any> config_map)
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
-  DataManager::initInst();
   try {
+    DataManager::initInst();
     Config config = wrapConfig(config_map);
     LVSDM.build(std::move(config), wrapDatabase());
   } catch (...) {
@@ -299,11 +300,17 @@ void LVSInterface::runLVS()
 
 void LVSInterface::destroyLVS()
 {
+  if (!Logger::hasInst()) {
+    DataManager::destroyInst();
+    return;
+  }
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
   try {
-    LVSDM.destroyLVS();
+    if (DataManager::hasInst()) {
+      LVSDM.destroyLVS();
+    }
   } catch (...) {
     DataManager::destroyInst();
     Logger::destroyInst();
@@ -436,7 +443,11 @@ void LVSInterface::wrapInstanceList(idb::IdbDesign* design, DesignData& design_d
 void LVSInterface::wrapInstance(idb::IdbInstance* instance, DesignData& design_data)
 {
   if (instance != nullptr) {
-    design_data.get_instance_name_set().insert(getNormalizedInstanceName(instance->get_name()));
+    std::string instance_name = getNormalizedInstanceName(instance->get_name());
+    design_data.get_instance_name_set().insert(instance_name);
+    if (auto* master = instance->get_cell_master(); master != nullptr && !master->get_name().empty()) {
+      design_data.get_instance_master_map()[instance_name] = master->get_name();
+    }
   }
 }
 
@@ -631,15 +642,16 @@ void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& d
       if (connect_type != ConnectType::kPower && connect_type != ConnectType::kGround) {
         continue;
       }
+      const std::string net_name = getNormalizedNetName(idb_net->get_net_name());
       std::unordered_set<idb::IdbPin*> regular_pin_set;
       if (idb::IdbPins* io_pin_list = idb_net->get_io_pins(); io_pin_list != nullptr) {
         for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
-          wrapPowerGroundPin(pin, design_data, connect_type, regular_pin_set);
+          wrapPowerGroundPin(pin, design_data, net_name, connect_type, regular_pin_set);
         }
       }
       if (idb::IdbPins* instance_pin_list = idb_net->get_instance_pin_list(); instance_pin_list != nullptr) {
         for (idb::IdbPin* pin : instance_pin_list->get_pin_list()) {
-          wrapPowerGroundPin(pin, design_data, connect_type, regular_pin_set);
+          wrapPowerGroundPin(pin, design_data, net_name, connect_type, regular_pin_set);
         }
       }
     }
@@ -652,15 +664,16 @@ void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& d
       continue;
     }
     ConnectType connect_type = special_net->is_vdd() ? ConnectType::kPower : ConnectType::kGround;
+    const std::string net_name = getNormalizedNetName(special_net->get_net_name());
     std::unordered_set<idb::IdbPin*> special_pin_set;
     if (idb::IdbPins* io_pin_list = special_net->get_io_pins(); io_pin_list != nullptr) {
       for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
-        wrapPowerGroundPin(pin, design_data, connect_type, special_pin_set);
+        wrapPowerGroundPin(pin, design_data, net_name, connect_type, special_pin_set);
       }
     }
     if (idb::IdbPins* instance_pin_list = special_net->get_instance_pin_list(); instance_pin_list != nullptr) {
       for (idb::IdbPin* pin : instance_pin_list->get_pin_list()) {
-        wrapPowerGroundPin(pin, design_data, connect_type, special_pin_set);
+        wrapPowerGroundPin(pin, design_data, net_name, connect_type, special_pin_set);
       }
     }
     if (special_net->has_wildcard_instance_pins() && design->get_instance_list() != nullptr) {
@@ -670,7 +683,7 @@ void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& d
         }
         for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
           if (design->findSpecialNetForInstancePin(pin) == special_net) {
-            wrapPowerGroundPin(pin, design_data, connect_type, special_pin_set);
+            wrapPowerGroundPin(pin, design_data, net_name, connect_type, special_pin_set);
           }
         }
       }
@@ -678,7 +691,8 @@ void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& d
   }
 }
 
-void LVSInterface::wrapPowerGroundPin(idb::IdbPin* pin, DesignData& design_data, const ConnectType connect_type, std::unordered_set<idb::IdbPin*>& pin_set)
+void LVSInterface::wrapPowerGroundPin(idb::IdbPin* pin, DesignData& design_data, const std::string& net_name, const ConnectType connect_type,
+                                      std::unordered_set<idb::IdbPin*>& pin_set)
 {
   if (pin == nullptr || !pin_set.insert(pin).second) {
     return;
@@ -688,6 +702,7 @@ void LVSInterface::wrapPowerGroundPin(idb::IdbPin* pin, DesignData& design_data,
     return;
   }
   design_data.get_terminal_connect_type_map()[terminal_name] = connect_type;
+  design_data.get_pg_terminal_net_map()[terminal_name] = net_name;
 }
 
 // private

@@ -51,6 +51,31 @@ idb::IdbRect makeWireRect(idb::IdbCoordinate<int32_t>& first, idb::IdbCoordinate
   return rect;
 }
 
+template <typename Visitor>
+void forEachRoutingRect(idb::IdbLayerShape* shape, const Visitor& visit)
+{
+  auto* layer = shape == nullptr ? nullptr : shape->get_layer();
+  if (layer == nullptr || !layer->is_routing()) {
+    return;
+  }
+  for (const auto* rect : shape->get_rect_list()) {
+    if (rect != nullptr) {
+      visit(layer, *rect);
+    }
+  }
+}
+
+template <typename Visitor>
+void forEachViaEnclosure(idb::IdbVia* via, const Visitor& visit)
+{
+  if (via != nullptr) {
+    auto bottom = via->get_bottom_layer_shape();
+    auto top = via->get_top_layer_shape();
+    forEachRoutingRect(&bottom, visit);
+    forEachRoutingRect(&top, visit);
+  }
+}
+
 }  // namespace
 
 void LVSInterface::wrapDie(idb::IdbDesign* design, DefData& def_data)
@@ -129,6 +154,9 @@ void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data
       const bool is_power_net = !is_constant_supply && net_connect_type == ConnectType::kPower;
       const bool is_ground_net = !is_constant_supply && net_connect_type == ConnectType::kGround;
       const bool is_pg_net = net_connect_type != ConnectType::kNone;
+      if (!is_pg_net && idb_net->has_unmodeled_def_routing()) {
+        routing_graph->set_has_unmodeled_routing(true);
+      }
       if (is_power_net) {
         physical_graph.get_power_net_name_set().insert(net_name);
       } else if (is_ground_net) {
@@ -199,7 +227,7 @@ bool LVSInterface::isExternalPadSignalPin(idb::IdbPin* pin)
   }
   idb::IdbInstance* inst = pin->get_instance();
   idb::IdbCellMaster* master = inst == nullptr ? nullptr : inst->get_cell_master();
-  if (inst == nullptr || !inst->has_placed() || master == nullptr || !master->is_pad()) {
+  if (inst == nullptr || !inst->has_placed() || inst->is_unplaced() || master == nullptr || !master->is_pad()) {
     return false;
   }
   idb::IdbTerm* term = pin->get_term();
@@ -374,10 +402,9 @@ void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t
   if (terminal_name.empty()) {
     return;
   }
-  if (is_power_net) {
-    def_data.get_terminal_connect_type_map()[terminal_name] = ConnectType::kPower;
-  } else if (is_ground_net) {
-    def_data.get_terminal_connect_type_map()[terminal_name] = ConnectType::kGround;
+  if (is_power_net || is_ground_net) {
+    def_data.get_terminal_connect_type_map()[terminal_name] = is_power_net ? ConnectType::kPower : ConnectType::kGround;
+    def_data.get_pg_terminal_net_map()[terminal_name] = net_name;
   }
   // Well/implant terminals have no metal connection to the routing graph.
   // Keep their logical supply assignment, and report the missing extraction
@@ -415,15 +442,9 @@ void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t
   }
   std::vector<int32_t> terminal_shape_idx_list;
   for (idb::IdbLayerShape* layer_shape : pin->get_port_box_list()) {
-    if (layer_shape == nullptr || layer_shape->get_layer() == nullptr || !layer_shape->get_layer()->is_routing()) {
-      continue;
-    }
-    for (idb::IdbRect* rect : layer_shape->get_rect_list()) {
-      if (rect == nullptr) {
-        continue;
-      }
-      terminal_shape_idx_list.push_back(appendRoutingShape(*routing_graph, wrapRoutingDataShape(layer_shape->get_layer(), *rect)));
-    }
+    forEachRoutingRect(layer_shape, [&](idb::IdbLayer* layer, const idb::IdbRect& rect) {
+      terminal_shape_idx_list.push_back(appendRoutingShape(*routing_graph, wrapRoutingDataShape(layer, rect)));
+    });
   }
   for (idb::IdbVia* via : pin->get_via_list()) {
     wrapRoutingDataVia(via, *routing_graph, &terminal_shape_idx_list);
@@ -705,18 +726,20 @@ void LVSInterface::wrapObstacleData(idb::IdbDesign* design, DefData& def_data)
   };
   auto build_master_obs = [&](idb::IdbCellMaster* master) {
     std::unordered_map<int32_t, std::vector<Box2D>> pin_boxes_by_layer;
+    auto add_cutout = [&](idb::IdbLayer* layer, const idb::IdbRect& rect) { pin_boxes_by_layer[layer->get_id()].push_back(to_box(rect)); };
     for (idb::IdbTerm* term : master->get_term_list()) {
-      for (idb::IdbPort* port : (term == nullptr ? std::vector<idb::IdbPort*>{} : term->get_port_list())) {
-        for (idb::IdbLayerShape* shape : (port == nullptr ? std::vector<idb::IdbLayerShape*>{} : port->get_layer_shape())) {
-          if (shape == nullptr || shape->get_layer() == nullptr || !shape->get_layer()->is_routing()) {
-            continue;
-          }
-          auto& boxes = pin_boxes_by_layer[shape->get_layer()->get_id()];
-          for (idb::IdbRect* rect : shape->get_rect_list()) {
-            if (rect != nullptr) {
-              boxes.push_back(to_box(*rect));
-            }
-          }
+      if (term == nullptr) {
+        continue;
+      }
+      for (idb::IdbPort* port : term->get_port_list()) {
+        if (port == nullptr) {
+          continue;
+        }
+        for (idb::IdbLayerShape* shape : port->get_layer_shape()) {
+          forEachRoutingRect(shape, add_cutout);
+        }
+        for (idb::IdbVia* via : port->get_via_list()) {
+          forEachViaEnclosure(via, add_cutout);
         }
       }
     }
@@ -752,25 +775,44 @@ void LVSInterface::wrapObstacleData(idb::IdbDesign* design, DefData& def_data)
     if (instance == nullptr || !instance->has_placed() || instance->is_unplaced()) {
       continue;
     }
-    idb::IdbCellMaster* master = instance->get_cell_master();
-    idb::IdbCoordinate<int32_t>* coord = instance->get_coordinate();
-    if (master == nullptr || coord == nullptr || master->get_obs_list().empty()) {
+    int32_t obs_instance_id = -1;
+    auto add_obstacle = [&](int32_t layer_idx, const idb::IdbRect& rect) {
+      if (obs_instance_id < 0) {
+        obs_instance_id = physical_graph.getOrCreateObsInstanceId(getNormalizedInstanceName(instance->get_name()));
+      }
+      physical_graph.addObstacleShape(wrapShape(layer_idx, rect), obs_instance_id);
+    };
+    auto* master = instance->get_cell_master();
+    auto* coord = instance->get_coordinate();
+    if (master != nullptr && coord != nullptr && !master->get_obs_list().empty()) {
+      auto [cache_iter, inserted] = master_obs_cache.try_emplace(master);
+      if (inserted) {
+        cache_iter->second = build_master_obs(master);
+      }
+      idb::IdbOrientTransform db_transform(instance->get_orient(), coord, master->get_width(), master->get_height());
+      for (const MasterObsRect& master_obs : cache_iter->second) {
+        idb::IdbRect transformed(master_obs.box.ll_x, master_obs.box.ll_y, master_obs.box.ur_x, master_obs.box.ur_y);
+        transformed.moveByStep(coord->get_x(), coord->get_y());
+        db_transform.transformRect(&transformed);
+        add_obstacle(master_obs.layer_idx, transformed);
+      }
+    }
+    if (instance->get_pin_list() == nullptr) {
       continue;
     }
-    auto [cache_iter, inserted] = master_obs_cache.try_emplace(master);
-    if (inserted) {
-      cache_iter->second = build_master_obs(master);
-    }
-    if (cache_iter->second.empty()) {
-      continue;
-    }
-    int32_t obs_instance_id = physical_graph.getOrCreateObsInstanceId(getNormalizedInstanceName(instance->get_name()));
-    idb::IdbOrientTransform db_transform(instance->get_orient(), coord, master->get_width(), master->get_height());
-    for (const MasterObsRect& master_obs : cache_iter->second) {
-      idb::IdbRect transformed(master_obs.box.ll_x, master_obs.box.ll_y, master_obs.box.ur_x, master_obs.box.ur_y);
-      transformed.moveByStep(coord->get_x(), coord->get_y());
-      db_transform.transformRect(&transformed);
-      physical_graph.addObstacleShape(wrapShape(master_obs.layer_idx, transformed), obs_instance_id);
+    for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
+      if (pin == nullptr || pin->get_term() == nullptr || pin->get_term()->is_pdn() || pin->get_net() != nullptr || pin->get_special_net() != nullptr
+          || design->findSpecialNetForInstancePin(pin) != nullptr) {
+        continue;
+      }
+      // IDB pin boxes and vias already use design coordinates.
+      auto add_pin_obstacle = [&](idb::IdbLayer* layer, const idb::IdbRect& rect) { add_obstacle(layer->get_id(), rect); };
+      for (idb::IdbLayerShape* shape : pin->get_port_box_list()) {
+        forEachRoutingRect(shape, add_pin_obstacle);
+      }
+      for (idb::IdbVia* via : pin->get_via_list()) {
+        forEachViaEnclosure(via, add_pin_obstacle);
+      }
     }
   }
 }

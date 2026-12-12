@@ -106,10 +106,10 @@ RoutingChecker::RCModel RoutingChecker::initRCModel()
   task_list.reserve(net_map.size());
   // The database maps are immutable for the lifetime of this model, so these pointers remain stable.
   for (auto& [net_name, net] : net_map) {
-    if (net.get_terminal_name_list().size() <= 1) {
+    NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_name);
+    if (net.get_terminal_name_list().size() <= 1 && (routing_graph == nullptr || !routing_graph->has_unmodeled_routing())) {
       continue;
     }
-    NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_name);
     task_list.push_back({&net_name, &net, routing_graph});
   }
   std::sort(task_list.begin(), task_list.end(),
@@ -142,6 +142,12 @@ RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const s
   }
 
   const std::string& driver_terminal_name = routing_graph->get_driver_terminal_name();
+  if (routing_graph->has_unmodeled_routing() && terminal_name_list.size() <= 1) {
+    routing_check.net_name = net_name;
+    routing_check.driver_terminal_name = driver_terminal_name;
+    routing_check.disconnected_terminal_name_list = terminal_name_list.empty() ? std::vector<std::string>{"UNMODELED_DEF_ROUTING"} : terminal_name_list;
+    return routing_check;
+  }
   const std::vector<RoutingShape>& routing_shape_list = routing_graph->get_routing_shape_list();
   DisjointSet graph(static_cast<int32_t>(routing_shape_list.size()));
   std::map<int32_t, std::vector<int32_t>> layer_shape_idx_map;
@@ -223,6 +229,12 @@ RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const s
     }
   }
   if (routing_check.disconnected_terminal_name_list.empty()) {
+    if (routing_graph->has_unmodeled_routing()) {
+      routing_check.net_name = net_name;
+      routing_check.driver_terminal_name = driver_terminal_name;
+      std::copy_if(terminal_name_list.begin(), terminal_name_list.end(), std::back_inserter(routing_check.disconnected_terminal_name_list),
+                   [&](const std::string& terminal) { return terminal != driver_terminal_name; });
+    }
     return routing_check;
   }
   routing_check.net_name = net_name;

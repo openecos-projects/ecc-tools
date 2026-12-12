@@ -76,7 +76,8 @@ class LVSInterface
   ConnectType getRegularNetConnectType(idb::IdbDesign* idb_design, idb::IdbNet* idb_net);
   bool isVerilogConstantSupplyNet(idb::IdbNet* idb_net);
   void wrapPowerGroundTerminal(idb::IdbDesign* idb_design, DesignData& design_data);
-  void wrapPowerGroundPin(idb::IdbPin* idb_pin, DesignData& design_data, ConnectType connect_type, std::unordered_set<idb::IdbPin*>& idb_pin_set);
+  void wrapPowerGroundPin(idb::IdbPin* idb_pin, DesignData& design_data, const std::string& net_name, ConnectType connect_type,
+                          std::unordered_set<idb::IdbPin*>& idb_pin_set);
   void wrapDefRoutingData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapNetTerminalData(idb::IdbDesign* idb_design, DefData& def_data);
   bool isExternalPadSignalPin(idb::IdbPin* idb_pin);

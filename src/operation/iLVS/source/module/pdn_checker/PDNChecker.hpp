@@ -54,12 +54,7 @@ class PDNChecker
   PCModel initPCModel();
   void buildSupplyPoint(PCModel& pc_model);
   std::vector<SupplyPoint> getSupplyPointList();
-  bool getSupplyRoutingLayerOrder(int32_t& top_layer_order, int32_t& second_top_layer_order);
-  void addSupplyViaLayerOrder(std::set<int32_t>& layer_order_set, ConnectType connect_type);
-  bool isPowerGround(ConnectType connect_type);
-  void addCenterSupplyPoint(std::vector<SupplyPoint>& supply_point_list, int32_t center_x, int32_t center_y, int32_t top_layer_order,
-                            int32_t second_top_layer_order);
-  SupplyPoint getCenterSupplyPoint(ConnectType connect_type, int32_t center_x, int32_t center_y, int32_t top_layer_order, int32_t second_top_layer_order);
+  int32_t getCenterSupplyComponent(const NetRoutingGraph& routing_graph, const std::vector<int32_t>& component_ids, int32_t center_x, int32_t center_y);
   int32_t getTopRoutingShapeIdx(const NetRoutingGraph& routing_graph, const std::pair<int32_t, int32_t>& via_shape_idx_pair, int32_t top_layer_order,
                                 int32_t second_top_layer_order);
   bool isValidRoutingShapeIdx(int32_t routing_shape_idx, const std::vector<RoutingShape>& routing_shape_list);

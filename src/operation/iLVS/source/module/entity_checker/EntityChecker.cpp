@@ -176,6 +176,23 @@ void EntityChecker::checkInstance(ECModel& ec_model)
     violation.set_instance_name(LVSUTIL.getString("DEF/", instance_name));
     violation_list.push_back(std::move(violation));
   }
+  const Database& database = LVSDM.getDatabase();
+  const auto& netlist_masters = database.get_netlist_data().get_instance_master_map();
+  const auto& def_data = database.get_def_data();
+  const auto& def_masters = def_data.get_instance_master_map();
+  for (const auto& instance_name : netlist_instance_name_list) {
+    const auto netlist_master = netlist_masters.find(instance_name);
+    const auto def_master = def_masters.find(instance_name);
+    if (!def_data.get_instance_name_set().contains(instance_name) || netlist_master == netlist_masters.end() || def_master == def_masters.end()
+        || netlist_master->second.empty() || def_master->second.empty() || netlist_master->second == def_master->second) {
+      continue;
+    }
+    Violation violation;
+    violation.set_violation_type(ViolationType::kInstance);
+    violation.set_instance_name(instance_name);
+    violation.set_terminal_name_list({LVSUTIL.getString("NETLIST/", netlist_master->second), LVSUTIL.getString("DEF/", def_master->second)});
+    violation_list.push_back(std::move(violation));
+  }
 }
 
 void EntityChecker::checkNet(ECModel& ec_model)
@@ -221,6 +238,34 @@ void EntityChecker::checkNet(ECModel& ec_model)
     }
     for (std::string& terminal_name : getDifference(def_terminal_name_list, netlist_terminal_name_list)) {
       violation.get_terminal_name_list().push_back(LVSUTIL.getString("DEF/", terminal_name));
+    }
+    violation_list.push_back(std::move(violation));
+  }
+  const auto& def_pg_bindings = def_data.get_pg_terminal_net_map();
+  if (def_pg_bindings.empty()) {
+    return;
+  }
+  std::map<std::string, std::vector<std::string>> mismatched_pg_terminals;
+  for (const auto& [terminal, net] : netlist_data.get_pg_terminal_net_map()) {
+    // DEF top-level supply ports can be represented differently in NETS and SPECIALNETS.
+    if (LVSUTIL.isIOName(terminal)) {
+      continue;
+    }
+    const auto def_binding = def_pg_bindings.find(terminal);
+    if (def_binding == def_pg_bindings.end() || def_binding->second != net) {
+      mismatched_pg_terminals[net].push_back(terminal);
+    }
+  }
+  for (auto& [net, terminals] : mismatched_pg_terminals) {
+    std::sort(terminals.begin(), terminals.end());
+    Violation violation;
+    violation.set_violation_type(ViolationType::kNet);
+    violation.set_net_name(net);
+    for (const auto& terminal : terminals) {
+      violation.get_terminal_name_list().push_back(LVSUTIL.getString("NETLIST/", terminal));
+      if (const auto def_binding = def_pg_bindings.find(terminal); def_binding != def_pg_bindings.end()) {
+        violation.get_terminal_name_list().push_back(LVSUTIL.getString("DEF/", terminal, ":", def_binding->second));
+      }
     }
     violation_list.push_back(std::move(violation));
   }

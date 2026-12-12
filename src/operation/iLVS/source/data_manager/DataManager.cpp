@@ -529,19 +529,31 @@ void DataManager::buildConfig()
   _config.lr_temp_directory_path = _config.temp_directory_path + "lvs_reporter/";
   /////////////////////////////////////////////
   // **********       LVS        ********** //
-  LVSUTIL.removeDir(_config.temp_directory_path);
-  LVSUTIL.createDir(_config.temp_directory_path);
-  LVSUTIL.createDirByFile(_config.log_file_path);
-  // **********   DataManager    ********** //
-  LVSUTIL.createDir(_config.dm_temp_directory_path);
-  // **********  EntityChecker   ********** //
-  LVSUTIL.createDir(_config.ec_temp_directory_path);
-  // **********  RoutingChecker  ********** //
-  LVSUTIL.createDir(_config.rc_temp_directory_path);
-  // **********    PDNChecker    ********** //
-  LVSUTIL.createDir(_config.pc_temp_directory_path);
-  // **********   LVSReporter    ********** //
-  LVSUTIL.createDir(_config.lr_temp_directory_path);
+  for (const auto& directory : {_config.temp_directory_path, _config.dm_temp_directory_path, _config.ec_temp_directory_path, _config.rc_temp_directory_path,
+                                _config.pc_temp_directory_path, _config.lr_temp_directory_path}) {
+    std::filesystem::create_directories(directory);
+  }
+  // Remove JSON first because its presence signals that the reports are complete.
+  for (const auto& file : {_config.lr_temp_directory_path + "ilvs.json", _config.lr_temp_directory_path + "ilvs.rpt",
+                           _config.lr_temp_directory_path + "ilvs.gdisplay", _config.log_file_path}) {
+    LVSUTIL.removeOutputFile(file);
+    LVSUTIL.removeOutputFile(file + ".tmp");
+  }
+  // GeometryDisplayWriter names its temporary files ilvs.gdisplay.tmp.<pid>.<sequence>.
+  constexpr std::string_view display_temp_prefix = "ilvs.gdisplay.tmp.";
+  for (const auto& entry : std::filesystem::directory_iterator(_config.lr_temp_directory_path)) {
+    const auto filename = entry.path().filename().string();
+    std::string_view suffix(filename);
+    if (!suffix.starts_with(display_temp_prefix) || std::filesystem::is_directory(entry.symlink_status())) {
+      continue;
+    }
+    suffix.remove_prefix(display_temp_prefix.size());
+    const auto dot = suffix.find('.');
+    if (dot != std::string_view::npos && dot > 0 && dot + 1 < suffix.size() && suffix.find_first_not_of("0123456789") == dot
+        && suffix.find_first_not_of("0123456789", dot + 1) == std::string_view::npos) {
+      LVSUTIL.removeOutputFile(entry.path());
+    }
+  }
   /////////////////////////////////////////////
   LVSLOG.openLogFileStream(_config.log_file_path);
 }

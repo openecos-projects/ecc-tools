@@ -32,12 +32,16 @@ class DesignData
   std::vector<std::string>& get_io_terminal_name_list() { return _io_terminal_name_list; }
   std::unordered_map<std::string, ConnectType>& get_terminal_connect_type_map() { return _terminal_connect_type_map; }
   std::unordered_set<std::string>& get_instance_name_set() { return _instance_name_set; }
+  std::unordered_map<std::string, std::string>& get_instance_master_map() { return _instance_master_map; }
+  std::unordered_map<std::string, std::string>& get_pg_terminal_net_map() { return _pg_terminal_net_map; }
   std::unordered_map<std::string, Net>& get_net_map() { return _net_map; }
   // const getter
   const std::string& get_design_name() const { return _design_name; }
   const std::vector<std::string>& get_io_terminal_name_list() const { return _io_terminal_name_list; }
   const std::unordered_map<std::string, ConnectType>& get_terminal_connect_type_map() const { return _terminal_connect_type_map; }
   const std::unordered_set<std::string>& get_instance_name_set() const { return _instance_name_set; }
+  const std::unordered_map<std::string, std::string>& get_instance_master_map() const { return _instance_master_map; }
+  const std::unordered_map<std::string, std::string>& get_pg_terminal_net_map() const { return _pg_terminal_net_map; }
   const std::unordered_map<std::string, Net>& get_net_map() const { return _net_map; }
   // setter
   void set_design_name(const std::string& design_name) { _design_name = design_name; }
@@ -57,6 +61,8 @@ class DesignData
     _io_terminal_name_list.clear();
     _terminal_connect_type_map.clear();
     _instance_name_set.clear();
+    _instance_master_map.clear();
+    _pg_terminal_net_map.clear();
     _net_map.clear();
   }
 
@@ -65,6 +71,8 @@ class DesignData
   std::vector<std::string> _io_terminal_name_list;
   std::unordered_map<std::string, ConnectType> _terminal_connect_type_map;
   std::unordered_set<std::string> _instance_name_set;
+  std::unordered_map<std::string, std::string> _instance_master_map;
+  std::unordered_map<std::string, std::string> _pg_terminal_net_map;
   std::unordered_map<std::string, Net> _net_map;
 };
 

@@ -31,6 +31,7 @@ class DataManager
  public:
   static void initInst();
   static DataManager& getInst();
+  static bool hasInst() { return _dm_instance != nullptr; }
   static void destroyInst();
 
   // function

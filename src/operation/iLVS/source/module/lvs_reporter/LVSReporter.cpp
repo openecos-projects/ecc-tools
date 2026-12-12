@@ -16,9 +16,7 @@
 // ***************************************************************************************
 #include "LVSReporter.hpp"
 
-#include <cstdio>
-#include <memory>
-#include <optional>
+#include <fstream>
 
 #include "GeometryDisplayWriter.h"
 #include "LVSHeader.hpp"
@@ -26,6 +24,65 @@
 #include "Utility.hpp"
 
 namespace ilvs {
+
+namespace {
+
+class AtomicReportFile
+{
+ public:
+  explicit AtomicReportFile(const std::string& path) : _path(path), _temporary(path + ".tmp")
+  {
+    LVSUTIL.removeOutputFile(_temporary);
+    _stream.open(_temporary);
+    if (!_stream) {
+      removeTemporary();
+      throw std::runtime_error(LVSUTIL.getString("Failed to open report '", _temporary, "'"));
+    }
+  }
+
+  ~AtomicReportFile() { removeTemporary(); }
+
+  std::ofstream& stream() { return _stream; }
+
+  void close()
+  {
+    _stream.flush();
+    const bool flushed = !_stream.fail();
+    _stream.close();
+    if (!flushed || _stream.fail()) {
+      throw std::runtime_error(LVSUTIL.getString("Failed to write report '", _temporary, "'"));
+    }
+  }
+
+  void publish()
+  {
+    std::error_code error;
+    std::filesystem::rename(_temporary, _path, error);
+    if (error) {
+      throw std::runtime_error(LVSUTIL.getString("Failed to publish report '", _path, "': ", error.message()));
+    }
+    _published = true;
+  }
+
+ private:
+  void removeTemporary()
+  {
+    if (_stream.is_open()) {
+      _stream.close();
+    }
+    if (!_published) {
+      std::error_code error;
+      std::filesystem::remove(_temporary, error);
+    }
+  }
+
+  std::string _path;
+  std::string _temporary;
+  std::ofstream _stream;
+  bool _published = false;
+};
+
+}  // namespace
 
 struct LVSReporter::LRModel
 {
@@ -88,10 +145,16 @@ void LVSReporter::report()
   std::vector<fort::char_table> summary_table_list = getSummaryTableList(entity_summary_row_list, connectivity_summary_row_list);
   std::vector<Violation> marker_short_violation_list = buildShortMarkerViolations();
   std::vector<const Violation*> violation_list = getViolationList(marker_short_violation_list);
-  LVSLOG.info(Loc::current(), "Writing RPT...");
-  outputRPT(lr_model, summary_table_list, violation_list);
-  LVSLOG.info(Loc::current(), "Writing JSON...");
-  outputJson(lr_model, violation_list, entity_summary_row_list, connectivity_summary_row_list);
+  // With repeated runs, invalidate the previous completion marker before updating its siblings.
+  LVSUTIL.removeOutputFile(lr_model.json_file_path);
+  try {
+    LVSLOG.info(Loc::current(), "Writing RPT...");
+    outputRPT(lr_model, summary_table_list, violation_list);
+    LVSLOG.info(Loc::current(), "Writing JSON...");
+    outputJson(lr_model, violation_list, entity_summary_row_list, connectivity_summary_row_list);
+  } catch (const std::exception& error) {
+    LVSLOG.error(Loc::current(), "Failed to write LVS reports: ", error.what());
+  }
   printSummary(summary_table_list);
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -374,59 +437,61 @@ std::vector<const Violation*> LVSReporter::getViolationList(const std::vector<Vi
 void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::char_table>& summary_table_list,
                             const std::vector<const Violation*>& violation_list)
 {
-  std::ofstream* rpt_file = LVSUTIL.getOutputFileStream(lr_model.rpt_file_path);
+  AtomicReportFile report(lr_model.rpt_file_path);
+  auto& rpt_file = report.stream();
   std::unordered_set<int32_t> emitted_power_open_component_set;
 
-  *rpt_file << "iLVS Report\n\n";
+  rpt_file << "iLVS Report\n\n";
   for (const fort::char_table& summary_table : summary_table_list) {
-    *rpt_file << summary_table.to_string() << "\n";
+    rpt_file << summary_table.to_string() << "\n";
   }
-  *rpt_file << "[Violation Details]\n";
+  rpt_file << "[Violation Details]\n";
   if (violation_list.empty()) {
-    *rpt_file << "None\n";
+    rpt_file << "None\n";
   }
   for (int32_t violation_idx = 0; violation_idx < static_cast<int32_t>(violation_list.size()); violation_idx++) {
     const Violation& violation = *violation_list[violation_idx];
     std::string violation_type_name = GetViolationTypeName()(violation.get_violation_type());
-    *rpt_file << "\n[" << violation_idx + 1 << "] " << violation_type_name << "\n";
-    *rpt_file << "Type: " << violation_type_name << "\n";
-    *rpt_file << "Net: " << (violation.get_net_name().empty() ? "-" : violation.get_net_name()) << "\n";
+    rpt_file << "\n[" << violation_idx + 1 << "] " << violation_type_name << "\n";
+    rpt_file << "Type: " << violation_type_name << "\n";
+    rpt_file << "Net: " << (violation.get_net_name().empty() ? "-" : violation.get_net_name()) << "\n";
     if (!violation.get_instance_name().empty()) {
-      *rpt_file << "Instance: " << violation.get_instance_name() << "\n";
+      rpt_file << "Instance: " << violation.get_instance_name() << "\n";
     }
     if (!violation.get_driver_terminal_name().empty()) {
-      *rpt_file << "Driver: " << violation.get_driver_terminal_name() << "\n";
+      rpt_file << "Driver: " << violation.get_driver_terminal_name() << "\n";
     }
     if (!violation.get_related_net_name_list().empty()) {
-      *rpt_file << "Net Count: " << violation.get_related_net_name_list().size() << "\n";
+      rpt_file << "Net Count: " << violation.get_related_net_name_list().size() << "\n";
     }
-    *rpt_file << "Component Count: " << violation.get_component_id_list().size() << "\n";
-    *rpt_file << "Terminal Count: " << violation.get_terminal_name_list().size() << "\n";
-    *rpt_file << "Components: " << getJoinedString(violation.get_component_id_list()) << "\n";
+    rpt_file << "Component Count: " << violation.get_component_id_list().size() << "\n";
+    rpt_file << "Terminal Count: " << violation.get_terminal_name_list().size() << "\n";
+    rpt_file << "Components: " << getJoinedString(violation.get_component_id_list()) << "\n";
     if (!violation.get_related_net_name_list().empty()) {
-      *rpt_file << "Nets: " << getJoinedString(violation.get_related_net_name_list()) << "\n";
+      rpt_file << "Nets: " << getJoinedString(violation.get_related_net_name_list()) << "\n";
     }
-    *rpt_file << "Terminals: " << getJoinedString(violation.get_terminal_name_list()) << "\n";
-    *rpt_file << "Coordinates (DBU)\n";
-    *rpt_file << "Component Layer LLX LLY URX URY\n";
+    rpt_file << "Terminals: " << getJoinedString(violation.get_terminal_name_list()) << "\n";
+    rpt_file << "Coordinates (DBU)\n";
+    rpt_file << "Component Layer LLX LLY URX URY\n";
     bool has_coordinate = false;
     for (const Shape& shape : violation.get_shape_list()) {
-      *rpt_file << "- " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " " << shape.get_ur_y()
-                << "\n";
+      rpt_file << "- " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " " << shape.get_ur_y()
+               << "\n";
       has_coordinate = true;
     }
     for (int32_t component_id : violation.get_component_id_list()) {
       for (const Shape& shape : getViolationComponentShapeList(violation, component_id, emitted_power_open_component_set)) {
-        *rpt_file << component_id << " " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " "
-                  << shape.get_ur_y() << "\n";
+        rpt_file << component_id << " " << shape.get_layer_idx() << " " << shape.get_ll_x() << " " << shape.get_ll_y() << " " << shape.get_ur_x() << " "
+                 << shape.get_ur_y() << "\n";
         has_coordinate = true;
       }
     }
     if (!has_coordinate) {
-      *rpt_file << "None\n";
+      rpt_file << "None\n";
     }
   }
-  LVSUTIL.closeFileStream(rpt_file);
+  report.close();
+  report.publish();
 }
 
 std::string LVSReporter::getJoinedString(const std::vector<int32_t>& value_list)
@@ -480,33 +545,19 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
                                  {"total", row.total_num}});
   }
 
-  std::optional<ecc::geometry::GeometryDisplayWriter> binary;
-  auto write_display = [&](auto&& operation) {
-    try {
-      operation();
-    } catch (const std::exception& e) {
-      binary.reset();
-      std::fprintf(stderr, "Warning: display export failed: %s\n", e.what());
-    } catch (...) {
-      binary.reset();
-      std::fputs("Warning: Display export failed\n", stderr);
-    }
-  };
-  write_display([&] {
-    auto binary_path = std::filesystem::path(lr_model.json_file_path);
-    binary_path.replace_extension(".gdisplay");
-    binary.emplace(binary_path,
-                   nlohmann::json{{"kind", "lvs"}, {"key", "lvs"}, {"label", "LVS violations"}, {"entity", entity_json}, {"connectivity", connectivity_json}},
-                   ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
-  });
-  auto close_file = [](std::ofstream* stream) { LVSUTIL.closeFileStream(stream); };
-  std::unique_ptr<std::ofstream, decltype(close_file)> json_file(LVSUTIL.getOutputFileStream(lr_model.json_file_path), close_file);
-  *json_file << "{\n";
-  *json_file << "  \"entity\": " << entity_json.dump(2) << ",\n";
-  *json_file << "  \"connectivity\": " << connectivity_json.dump(2) << ",\n";
+  AtomicReportFile report(lr_model.json_file_path);
+  auto& json_file = report.stream();
+  auto binary_path = std::filesystem::path(lr_model.json_file_path);
+  binary_path.replace_extension(".gdisplay");
+  ecc::geometry::GeometryDisplayWriter binary(
+      binary_path, nlohmann::json{{"kind", "lvs"}, {"key", "lvs"}, {"label", "LVS violations"}, {"entity", entity_json}, {"connectivity", connectivity_json}},
+      ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
+  json_file << "{\n";
+  json_file << "  \"entity\": " << entity_json.dump(2) << ",\n";
+  json_file << "  \"connectivity\": " << connectivity_json.dump(2) << ",\n";
   nlohmann::json non_routing_supply = physical_graph.get_non_routing_supply_pin_net_map();
-  *json_file << "  \"non_routing_supply_terminals\": " << non_routing_supply.dump(2) << ",\n";
-  *json_file << "  \"violations\": [";
+  json_file << "  \"non_routing_supply_terminals\": " << non_routing_supply.dump(2) << ",\n";
+  json_file << "  \"violations\": [";
   std::unordered_set<int32_t> emitted_power_open_component_set;
   for (int32_t violation_idx = 0; violation_idx < static_cast<int32_t>(violation_list.size()); violation_idx++) {
     const Violation& violation = *violation_list[violation_idx];
@@ -535,20 +586,19 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
       }
     }
     if (violation_idx > 0) {
-      *json_file << ",";
+      json_file << ",";
     }
-    if (binary)
-      write_display([&] { binary->record(violation_json); });
-    *json_file << "\n" << violation_json.dump(2);
+    binary.record(violation_json);
+    json_file << "\n" << violation_json.dump(2);
   }
   if (!violation_list.empty()) {
-    *json_file << "\n";
+    json_file << "\n";
   }
-  *json_file << "  ]\n";
-  *json_file << "}\n";
-  json_file.reset();
-  if (binary)
-    write_display([&] { binary->finish(); });
+  json_file << "  ]\n";
+  json_file << "}\n";
+  report.close();
+  binary.finish();
+  report.publish();
 }
 
 void LVSReporter::printSummary(const std::vector<fort::char_table>& summary_table_list)

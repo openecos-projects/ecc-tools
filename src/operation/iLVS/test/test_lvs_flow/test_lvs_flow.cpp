@@ -360,6 +360,27 @@ int test_pg_connectivity()
   ilvs::PDNChecker::initInst();
   ilvs::LVSReporter::initInst();
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+      {"power_domains_select_their_own_supply_layers",
+       [] {
+         graph().get_power_net_name_set().insert({"VDD1", "VDD2"});
+         terminal("VDD1", "CORE/VDD", makeRoutingShape(9, 490, 490, 510, 510));
+         terminal("VDD2", "SRAM/VDD", makeRoutingShape(7, 520, 490, 540, 510));
+         via("VDD1", 9, 10, 490, 490, 510, 510);
+         via("VDD2", 7, 8, 520, 490, 540, 510);
+         check(0, 0, 0);
+         terminal("VDD2", "ISLAND/VDD", makeRoutingShape(7, 100, 100, 110, 110));
+         check(1, 0, 0);
+         expectOpenGroups({{"VDD2", {"ISLAND/VDD"}}});
+       }},
+      {"io_rail_with_a_supply_trunk_checks_against_that_trunk",
+       [] {
+         graph().get_power_net_name_set().insert("VDDIO");
+         terminal("VDDIO", "PAD/VDD", makeRoutingShape(7, 100, 100, 110, 110), true);
+         supplies();
+         via("VDDIO", 7, 8, 490, 490, 510, 510);
+         check(1, 0, 0);
+         expectOpenGroups({{"VDDIO", {"PAD/VDD"}}});
+       }},
       {"own_net_vias_connect_both_supplies",
        [] {
          terminal("VDD", "U/VDD", makeRoutingShape(8, 490, 490, 510, 510));
