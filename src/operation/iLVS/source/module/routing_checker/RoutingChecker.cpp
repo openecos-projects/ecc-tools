@@ -19,10 +19,36 @@
 #include "DisjointSet.hpp"
 #include "LVSHeader.hpp"
 #include "Logger.hpp"
-#include "RCSummary.hpp"
+#include "Summary.hpp"
 #include "Utility.hpp"
 
 namespace ilvs {
+
+struct RoutingChecker::RoutingCheck
+{
+  std::string net_name;
+  std::string driver_terminal_name;
+  std::vector<std::string> disconnected_terminal_name_list;
+  std::vector<Shape> disconnected_shape_list;
+};
+
+namespace {
+
+struct RoutingCheckTask
+{
+  const std::string* net_name = nullptr;
+  const Net* net = nullptr;
+  const NetRoutingGraph* routing_graph = nullptr;
+};
+
+}  // namespace
+
+struct RoutingChecker::RCModel
+{
+  std::vector<RoutingCheckTask> routing_check_task_list;
+  std::vector<RoutingCheck> routing_check_list;
+  std::vector<int32_t> short_component_id_list;
+};
 
 // public
 
@@ -69,14 +95,14 @@ void RoutingChecker::check()
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-RCModel RoutingChecker::initRCModel()
+RoutingChecker::RCModel RoutingChecker::initRCModel()
 {
   DefData& def_data = LVSDM.getDatabase().get_def_data();
   std::unordered_map<std::string, Net>& net_map = def_data.get_net_map();
   PhysicalGraph& physical_graph = def_data.get_physical_graph();
 
   RCModel rc_model;
-  std::vector<RoutingCheckTask>& task_list = rc_model.get_routing_check_task_list();
+  std::vector<RoutingCheckTask>& task_list = rc_model.routing_check_task_list;
   task_list.reserve(net_map.size());
   // The database maps are immutable for the lifetime of this model, so these pointers remain stable.
   for (auto& [net_name, net] : net_map) {
@@ -86,16 +112,15 @@ RCModel RoutingChecker::initRCModel()
     NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_name);
     task_list.push_back({&net_name, &net, routing_graph});
   }
-  std::sort(task_list.begin(), task_list.end(), [](const RoutingCheckTask& first, const RoutingCheckTask& second) {
-    return *first.net_name < *second.net_name;
-  });
+  std::sort(task_list.begin(), task_list.end(),
+            [](const RoutingCheckTask& first, const RoutingCheckTask& second) { return *first.net_name < *second.net_name; });
   return rc_model;
 }
 
 void RoutingChecker::checkRouting(RCModel& rc_model)
 {
-  const std::vector<RoutingCheckTask>& task_list = rc_model.get_routing_check_task_list();
-  std::vector<RoutingCheck>& routing_check_list = rc_model.get_routing_check_list();
+  const std::vector<RoutingCheckTask>& task_list = rc_model.routing_check_task_list;
+  std::vector<RoutingCheck>& routing_check_list = rc_model.routing_check_list;
   routing_check_list.resize(task_list.size());
 
   int32_t thread_num = std::max(LVSDM.getConfig().thread_number, 1);
@@ -106,13 +131,13 @@ void RoutingChecker::checkRouting(RCModel& rc_model)
   }
 }
 
-RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const std::string& net_name, const Net& net, const NetRoutingGraph* routing_graph)
+RoutingChecker::RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const std::string& net_name, const Net& net, const NetRoutingGraph* routing_graph)
 {
   RoutingCheck routing_check;
   const std::vector<std::string>& terminal_name_list = net.get_terminal_name_list();
   if (routing_graph == nullptr) {
-    routing_check.set_net_name(net_name);
-    routing_check.set_disconnected_terminal_name_list(terminal_name_list);
+    routing_check.net_name = net_name;
+    routing_check.disconnected_terminal_name_list = terminal_name_list;
     return routing_check;
   }
 
@@ -175,11 +200,11 @@ RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const std::string& net_
 
   int32_t driver_root = getTerminalRoot(*routing_graph, driver_terminal_name, graph);
   if (driver_terminal_name.empty() || driver_root == -1) {
-    routing_check.set_net_name(net_name);
-    routing_check.set_driver_terminal_name(driver_terminal_name);
-    routing_check.set_disconnected_terminal_name_list(terminal_name_list);
+    routing_check.net_name = net_name;
+    routing_check.driver_terminal_name = driver_terminal_name;
+    routing_check.disconnected_terminal_name_list = terminal_name_list;
     for (const RoutingShape& routing_shape : routing_shape_list) {
-      routing_check.get_disconnected_shape_list().push_back(routing_shape.get_shape());
+      routing_check.disconnected_shape_list.push_back(routing_shape.get_shape());
     }
     return routing_check;
   }
@@ -191,20 +216,20 @@ RoutingCheck RoutingChecker::checkNetRoutingConnectivity(const std::string& net_
     }
     int32_t terminal_root = getTerminalRoot(*routing_graph, terminal_name, graph);
     if (terminal_root == -1 || terminal_root != driver_root) {
-      routing_check.get_disconnected_terminal_name_list().push_back(terminal_name);
+      routing_check.disconnected_terminal_name_list.push_back(terminal_name);
       if (terminal_root != -1) {
         disconnected_root_set.insert(terminal_root);
       }
     }
   }
-  if (routing_check.get_disconnected_terminal_name_list().empty()) {
+  if (routing_check.disconnected_terminal_name_list.empty()) {
     return routing_check;
   }
-  routing_check.set_net_name(net_name);
-  routing_check.set_driver_terminal_name(driver_terminal_name);
+  routing_check.net_name = net_name;
+  routing_check.driver_terminal_name = driver_terminal_name;
   for (int32_t shape_idx = 0; shape_idx < static_cast<int32_t>(routing_shape_list.size()); shape_idx++) {
     if (LVSUTIL.exist(disconnected_root_set, graph.find(shape_idx))) {
-      routing_check.get_disconnected_shape_list().push_back(routing_shape_list[shape_idx].get_shape());
+      routing_check.disconnected_shape_list.push_back(routing_shape_list[shape_idx].get_shape());
     }
   }
   return routing_check;
@@ -234,16 +259,7 @@ int32_t RoutingChecker::getTerminalRoot(const NetRoutingGraph& routing_graph, co
 void RoutingChecker::checkShort(RCModel& rc_model)
 {
   PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  std::vector<int32_t>& short_component_id_list = rc_model.get_short_component_id_list();
-  if (physical_graph.has_optimized_component_data()) {
-    short_component_id_list = physical_graph.get_short_component_id_list();
-  } else {
-    for (const auto& [component_id, net_name_list] : physical_graph.get_component_net_name_map()) {
-      if (LVSUTIL.getSortedUniqueList(net_name_list).size() > 1) {
-        short_component_id_list.push_back(component_id);
-      }
-    }
-  }
+  rc_model.short_component_id_list = physical_graph.get_short_component_id_list();
 }
 
 void RoutingChecker::updateSummary(RCModel& rc_model)
@@ -251,22 +267,22 @@ void RoutingChecker::updateSummary(RCModel& rc_model)
   RCSummary& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
   rc_summary.reset();
   PhysicalGraph& physical_graph = LVSDM.getDatabase().get_def_data().get_physical_graph();
-  std::vector<RoutingCheck>& routing_check_list = rc_model.get_routing_check_list();
+  std::vector<RoutingCheck>& routing_check_list = rc_model.routing_check_list;
 
   for (RoutingCheck& routing_check : routing_check_list) {
-    if (routing_check.get_disconnected_terminal_name_list().empty()) {
+    if (routing_check.disconnected_terminal_name_list.empty()) {
       continue;
     }
     rc_summary.open_net_num++;
     Violation violation;
     violation.set_violation_type(ViolationType::kRoutingOpen);
-    violation.set_net_name(routing_check.get_net_name());
-    violation.set_driver_terminal_name(routing_check.get_driver_terminal_name());
-    violation.set_terminal_name_list(routing_check.get_disconnected_terminal_name_list());
-    violation.set_shape_list(routing_check.get_disconnected_shape_list());
+    violation.set_net_name(routing_check.net_name);
+    violation.set_driver_terminal_name(routing_check.driver_terminal_name);
+    violation.set_terminal_name_list(routing_check.disconnected_terminal_name_list);
+    violation.set_shape_list(routing_check.disconnected_shape_list);
     rc_summary.violation_list.push_back(std::move(violation));
   }
-  for (int32_t component_id : rc_model.get_short_component_id_list()) {
+  for (int32_t component_id : rc_model.short_component_id_list) {
     std::vector<std::string> net_name_list = physical_graph.get_component_net_name_list(component_id);
     if (net_name_list.empty()) {
       continue;

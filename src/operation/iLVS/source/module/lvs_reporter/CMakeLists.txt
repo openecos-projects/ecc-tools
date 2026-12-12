@@ -16,13 +16,9 @@ target_link_libraries(ilvs_lvs_reporter
     fort
     geometry_data
     ilvs_data_manager
-    ilvs_module
-    ilvs_toolkit
-    fort
 )
 
 target_include_directories(ilvs_lvs_reporter
     PUBLIC
-    ${ILVS_MODULE}/lvs_reporter/lr_data_manager
     ${ILVS_MODULE}/lvs_reporter
 )

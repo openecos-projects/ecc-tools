@@ -22,8 +22,6 @@
 #include <unordered_set>
 #include <vector>
 
-#if 1  // 前置声明
-
 namespace idb {
 class IdbBusBitChars;
 class IdbDesign;
@@ -39,6 +37,7 @@ class IdbVia;
 
 namespace ilvs {
 enum class ConnectType;
+class Database;
 class DefData;
 class DesignData;
 class NetRoutingGraph;
@@ -47,8 +46,6 @@ class Net;
 class RoutingShape;
 class Shape;
 }  // namespace ilvs
-
-#endif
 
 namespace ilvs {
 
@@ -60,26 +57,14 @@ class LVSInterface
   static LVSInterface& getInst();
   static void destroyInst();
 
-#if 1  // 外部调用LVS的API
-
-#if 1  // iLVS
   void initLVS(std::map<std::string, std::any> config_map);
   void runLVS();
   void destroyLVS();
-#endif
-
-#endif
-
-#if 1  // LVS调用外部的API
-
-#if 1  // 顶层数据
-
-#if 1  // 输入
-  void input(std::map<std::string, std::any>& config_map);
-  void wrapConfig(std::map<std::string, std::any>& config_map);
-  void wrapDatabase();
   NetlistData wrapNetlistData(idb::IdbDesign* idb_design, const idb::IdbBusBitChars* bus_bit_chars = nullptr);
   DefData wrapDefData(idb::IdbDesign* idb_design, const idb::IdbBusBitChars* bus_bit_chars = nullptr);
+
+ private:
+  Database wrapDatabase();
   void wrapDie(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapDesignData(idb::IdbDesign* idb_design, DesignData& design_data);
   void wrapInstanceList(idb::IdbDesign* idb_design, DesignData& design_data);
@@ -97,8 +82,8 @@ class LVSInterface
   bool isExternalPadSignalPin(idb::IdbPin* idb_pin);
   void wrapNetWireData(idb::IdbDesign* idb_design, DefData& def_data);
   void wrapNetViaData(idb::IdbDesign* idb_design, DefData& def_data);
-  void wrapRoutingDataPin(const std::string& net_name, int32_t net_id, const std::string& terminal_name, idb::IdbPin* idb_pin,
-                          bool is_power_net, bool is_ground_net, DefData& def_data);
+  void wrapRoutingDataPin(const std::string& net_name, int32_t net_id, const std::string& terminal_name, idb::IdbPin* idb_pin, bool is_power_net,
+                          bool is_ground_net, DefData& def_data);
   RoutingShape wrapRoutingDataShape(idb::IdbLayer* idb_layer, const idb::IdbRect& idb_rect);
   int32_t appendRoutingShape(NetRoutingGraph& net_routing_graph, RoutingShape routing_shape);
   void wrapRoutingDataVia(idb::IdbVia* idb_via, NetRoutingGraph& net_routing_graph, std::vector<int32_t>* shape_idx_sink = nullptr);
@@ -109,17 +94,6 @@ class LVSInterface
   Shape wrapShape(int32_t layer_idx, idb::IdbRect idb_rect);
   idb::IdbRect getPhysicalSegmentRect(idb::IdbRegularWireSegment* idb_segment);
   std::string getTerminalName(idb::IdbPin* idb_pin);
-#endif
-
-#if 1  // 输出
-  void output();
-#endif
-
-#endif
-
-#endif
-
- private:
   struct DesignNameNormalizer;
 
   static LVSInterface* _lvs_interface_instance;

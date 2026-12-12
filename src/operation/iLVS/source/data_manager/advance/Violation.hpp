@@ -18,9 +18,47 @@
 
 #include "LVSHeader.hpp"
 #include "Shape.hpp"
-#include "ViolationType.hpp"
 
 namespace ilvs {
+
+enum class ViolationType
+{
+  kNone,
+  kIO,
+  kInstance,
+  kNet,
+  kRoutingOpen,
+  kRoutingShort,
+  kPowerOpenVDD,
+  kPowerOpenVSS
+};
+
+class GetViolationTypeName
+{
+ public:
+  std::string operator()(const ViolationType& violation_type) const
+  {
+    switch (violation_type) {
+      case ViolationType::kIO:
+        return "IO";
+      case ViolationType::kInstance:
+        return "Instance";
+      case ViolationType::kNet:
+        return "Net";
+      case ViolationType::kRoutingOpen:
+        return "RoutingOpen";
+      case ViolationType::kRoutingShort:
+        return "RoutingShort";
+      case ViolationType::kPowerOpenVDD:
+        return "PowerOpenVDD";
+      case ViolationType::kPowerOpenVSS:
+        return "PowerOpenVSS";
+      case ViolationType::kNone:
+      default:
+        return "None";
+    }
+  }
+};
 
 class Violation
 {

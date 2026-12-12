@@ -16,13 +16,6 @@
 // ***************************************************************************************
 #include "PDNChecker.hpp"
 
-#include "Die.hpp"
-#include "LVSHeader.hpp"
-#include "Logger.hpp"
-#include "PCSummary.hpp"
-#include "PhysicalGraph.hpp"
-#include "Utility.hpp"
-
 #include <algorithm>
 #include <set>
 #include <string>
@@ -30,7 +23,28 @@
 #include <unordered_set>
 #include <vector>
 
+#include "Die.hpp"
+#include "LVSHeader.hpp"
+#include "Logger.hpp"
+#include "PhysicalGraph.hpp"
+#include "Summary.hpp"
+#include "Utility.hpp"
+
 namespace ilvs {
+
+struct PDNChecker::SupplyPoint
+{
+  // Component within the supply net, independent of global shorts.
+  int32_t component_id = -1;
+  int32_t net_id = -1;
+  ConnectType connect_type = ConnectType::kNone;
+};
+
+struct PDNChecker::PCModel
+{
+  std::vector<SupplyPoint> supply_point_list;
+  std::vector<Violation> violation_list;
+};
 
 // public
 
@@ -73,7 +87,7 @@ void PDNChecker::check()
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-PCModel PDNChecker::initPCModel()
+PDNChecker::PCModel PDNChecker::initPCModel()
 {
   PCModel pc_model;
   return pc_model;
@@ -81,11 +95,11 @@ PCModel PDNChecker::initPCModel()
 
 void PDNChecker::buildSupplyPoint(PCModel& pc_model)
 {
-  std::vector<SupplyPoint>& supply_point_list = pc_model.get_supply_point_list();
+  std::vector<SupplyPoint>& supply_point_list = pc_model.supply_point_list;
   supply_point_list = getSupplyPointList();
 }
 
-std::vector<SupplyPoint> PDNChecker::getSupplyPointList()
+std::vector<PDNChecker::SupplyPoint> PDNChecker::getSupplyPointList()
 {
   std::vector<SupplyPoint> supply_point_list;
   int32_t top_layer_order = 0;
@@ -154,17 +168,17 @@ void PDNChecker::addCenterSupplyPoint(std::vector<SupplyPoint>& supply_point_lis
                                       const int32_t top_layer_order, const int32_t second_top_layer_order)
 {
   SupplyPoint power_supply_point = getCenterSupplyPoint(ConnectType::kPower, center_x, center_y, top_layer_order, second_top_layer_order);
-  if (power_supply_point.get_component_id() >= 0) {
+  if (power_supply_point.component_id >= 0) {
     supply_point_list.push_back(std::move(power_supply_point));
   }
   SupplyPoint ground_supply_point = getCenterSupplyPoint(ConnectType::kGround, center_x, center_y, top_layer_order, second_top_layer_order);
-  if (ground_supply_point.get_component_id() >= 0) {
+  if (ground_supply_point.component_id >= 0) {
     supply_point_list.push_back(std::move(ground_supply_point));
   }
 }
 
-SupplyPoint PDNChecker::getCenterSupplyPoint(const ConnectType connect_type, const int32_t center_x, const int32_t center_y, const int32_t top_layer_order,
-                                             const int32_t second_top_layer_order)
+PDNChecker::SupplyPoint PDNChecker::getCenterSupplyPoint(const ConnectType connect_type, const int32_t center_x, const int32_t center_y,
+                                                         const int32_t top_layer_order, const int32_t second_top_layer_order)
 {
   SupplyPoint supply_point;
   if (!isPowerGround(connect_type)) {
@@ -198,9 +212,9 @@ SupplyPoint PDNChecker::getCenterSupplyPoint(const ConnectType connect_type, con
       // Break ties by geometry identity so a foreign short cannot change the chosen reference.
       if (!has_supply_point || distance < shortest_distance
           || (distance == shortest_distance && std::make_pair(net_name, top_routing_shape_idx) < supply_shape_key)) {
-        supply_point.set_component_id(component_id);
-        supply_point.set_net_id(net_id);
-        supply_point.set_connect_type(connect_type);
+        supply_point.component_id = component_id;
+        supply_point.net_id = net_id;
+        supply_point.connect_type = connect_type;
         supply_shape_key = {net_name, top_routing_shape_idx};
         shortest_distance = distance;
         has_supply_point = true;
@@ -247,8 +261,8 @@ int64_t PDNChecker::getShapeCenterDistance(const Shape& shape, const int32_t poi
 
 void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType connect_type)
 {
-  std::vector<SupplyPoint>& supply_point_list = pc_model.get_supply_point_list();
-  std::vector<Violation>& violation_list = pc_model.get_violation_list();
+  std::vector<SupplyPoint>& supply_point_list = pc_model.supply_point_list;
+  std::vector<Violation>& violation_list = pc_model.violation_list;
   if (!isPowerGround(connect_type)) {
     return;
   }
@@ -261,8 +275,8 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
 
   std::unordered_map<int32_t, std::set<int32_t>> net_supply_component_map;
   for (const SupplyPoint& supply_point : supply_point_list) {
-    if (supply_point.get_connect_type() == connect_type && supply_point.get_net_id() >= 0 && supply_point.get_component_id() >= 0) {
-      net_supply_component_map[supply_point.get_net_id()].insert(supply_point.get_component_id());
+    if (supply_point.connect_type == connect_type && supply_point.net_id >= 0 && supply_point.component_id >= 0) {
+      net_supply_component_map[supply_point.net_id].insert(supply_point.component_id);
     }
   }
 
@@ -277,9 +291,9 @@ void PDNChecker::checkSupplyConnectivity(PCModel& pc_model, const ConnectType co
   for (const auto& [net_name, terminal_name_list] : net_terminal_map) {
     // Independent IO rails need a complete ring, not a connection to the core
     // supply reference. Classify every terminal from LEF, never from its name.
-    if (net_supply_component_map.empty()
-        || !std::all_of(terminal_name_list.begin(), terminal_name_list.end(),
-                        [&](const std::string& terminal) { return io_supply_terminals.contains(terminal); })) {
+    if (net_supply_component_map.empty() || !std::all_of(terminal_name_list.begin(), terminal_name_list.end(), [&](const std::string& terminal) {
+          return io_supply_terminals.contains(terminal);
+        })) {
       continue;
     }
     std::set<int32_t> component_id_set;
@@ -336,7 +350,7 @@ void PDNChecker::updateSummary(PCModel& pc_model)
   PCSummary& pc_summary = LVSDM.getDatabase().get_summary().pc_summary;
   pc_summary.reset();
 
-  std::vector<Violation>& violation_list = pc_model.get_violation_list();
+  std::vector<Violation>& violation_list = pc_model.violation_list;
   for (Violation& violation : violation_list) {
     if (violation.get_violation_type() == ViolationType::kPowerOpenVDD) {
       pc_summary.open_vdd_num += violation.get_terminal_name_list().size();

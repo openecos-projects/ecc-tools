@@ -22,7 +22,6 @@
 #include "LVSHeader.hpp"
 #include "Monitor.hpp"
 #include "NetRoutingGraph.hpp"
-#include "PCModel.hpp"
 #include "Shape.hpp"
 
 namespace ilvs {
@@ -39,6 +38,9 @@ class PDNChecker
   void check();
 
  private:
+  struct SupplyPoint;
+  struct PCModel;
+
   // self
   static PDNChecker* _pc_instance;
 

@@ -24,12 +24,12 @@
 #include "IdbDesign.h"
 #include "IdbLayout.h"
 #include "IdbSite.h"
+#include "IdbViaMaster.h"
 #include "LVSHeader.hpp"
 #include "LVSInterface.hpp"
 #include "NetlistData.hpp"
 #include "RoutingChecker.hpp"
 #include "Utility.hpp"
-#include "IdbViaMaster.h"
 #include "def_read.h"
 #include "def_service.h"
 #include "def_write.h"
@@ -237,8 +237,7 @@ int main()
         continue;
       }
       const std::vector<std::string>& terminal_name_list = violation.get_terminal_name_list();
-      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A"))
-          && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
+      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A")) && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
     }
     assert(found_terminal_mismatch);
 
@@ -263,7 +262,7 @@ int main()
     dmInst->get_config().set_def_path("shared.def");
     bool refused = false;
     try {
-      LVSI.wrapDatabase();
+      LVSI.initLVS({});
     } catch (const std::runtime_error& error) {
       refused = std::string(error.what()).find("independent") != std::string::npos;
     }
@@ -403,8 +402,8 @@ int main()
       auto* buf_master = strict_pad_layout.get_cell_master_list()->set_cell_master("BUF_CORE");
       buf_master->set_type(idb::CellMasterType::kCore);
 
-      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer,
-                                idb::IdbConnectDirection dir, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer, idb::IdbConnectDirection dir, int32_t x0, int32_t y0,
+                                int32_t x1, int32_t y1) {
         auto* pin = inst->addPin(pin_name);
         pin->set_term()->set_name(pin_name);
         pin->get_term()->set_direction(dir);
@@ -619,12 +618,7 @@ int main()
   // pin internal vias, and multi-rect/empty via shapes.
   {
     idb::IdbRect diag_rect(100, 300, 200, 150, 40);
-    assert(diag_rect.get_low_x() == 80 && diag_rect.get_low_y() == 130 && diag_rect.get_high_x() == 220
-           && diag_rect.get_high_y() == 320);
-
-    ilvs::Shape normalized = LVSI.wrapShape(3, idb::IdbRect(500, 600, 100, 200));
-    assert(normalized.get_ll_x() == 100 && normalized.get_ll_y() == 200 && normalized.get_ur_x() == 500
-           && normalized.get_ur_y() == 600);
+    assert(diag_rect.get_low_x() == 80 && diag_rect.get_low_y() == 130 && diag_rect.get_high_x() == 220 && diag_rect.get_high_y() == 320);
 
     idb::IdbLayout geom_layout;
     geom_layout.initDie(0, 0, 10000, 10000);
@@ -689,7 +683,7 @@ int main()
     p_out->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
     auto* p_m1_shape = new idb::IdbLayerShape();
     p_m1_shape->set_layer(gm1);
-    p_m1_shape->add_rect(4800, 4950, 4900, 5050);
+    p_m1_shape->add_rect(4900, 5050, 4800, 4950);
     p_out->get_port_box_list().push_back(p_m1_shape);
     auto* internal_via = layout_via->clone();
     internal_via->set_coordinate(5000, 5000);
@@ -720,6 +714,11 @@ int main()
     LVSDM.getDatabase().reset();
     LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(g_design);
     LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(g_design);
+
+    const auto& pin_graph = *LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("n_pin_via");
+    const auto& pin_shape = pin_graph.get_routing_shape_list().at(pin_graph.get_terminal_shape_idx_map().at("u_pv/Y").front()).get_shape();
+    assert((std::tuple{pin_shape.get_layer_idx(), pin_shape.get_ll_x(), pin_shape.get_ll_y(), pin_shape.get_ur_x(), pin_shape.get_ur_y()}
+            == std::tuple{gm1->get_id(), 4800, 4950, 4900, 5050}));
 
     const auto* vdd_g = LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("VDD");
     assert(vdd_g != nullptr);
@@ -813,15 +812,25 @@ int main()
     assert(termless_design.connectPinToNet(termless_inst_pin, termless_net));
     assert(termless_net->get_driving_pin() == termless_io);
 
-    // wrapConfig must not mutate global omp_get_max_threads().
+    // Initializing and running LVS must preserve the process-wide OpenMP setting.
     omp_set_num_threads(2);
     const int before_omp = omp_get_max_threads();
-    ilvs::DataManager::initInst();
-    std::map<std::string, std::any> cfg = {{"-thread_number", int32_t(16)}};
-    LVSI.wrapConfig(cfg);
+    idb::IdbDefService netlist_service(&termless_layout);
+    idb::IdbDefService def_service(&termless_layout);
+    netlist_service.get_design()->set_design_name("top");
+    def_service.get_design()->set_design_name("top");
+    dmInst->set_idb_verilog_service(&netlist_service);
+    dmInst->set_idb_def_service(&def_service);
+    dmInst->get_config().set_def_path("top.def");
+    LVSI.initLVS({{"-temp_directory_path", (temp_root / "init_success").string()}, {"-thread_number", int32_t(16)}});
     assert(LVSDM.getConfig().thread_number == 16);
     assert(omp_get_max_threads() == before_omp);
-    ilvs::DataManager::destroyInst();
+    LVSI.runLVS();
+    assert(omp_get_max_threads() == before_omp);
+    LVSI.destroyLVS();
+    dmInst->set_idb_verilog_service(nullptr);
+    dmInst->set_idb_def_service(nullptr);
+    dmInst->get_config().set_def_path("");
 
     // Under ECC_LOGGER_THROW_ON_ERROR, failed getInputFileStream and initLVS must throw and clean up singletons.
     setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
@@ -984,8 +993,7 @@ int main()
     for (const auto& item : obs_shapes) {
       assert(obs_def.get_physical_graph().get_obs_instance_name(item.obs_instance_id) == "u_placed");
       const auto& s = item.shape;
-      bool overlaps_carved_pin = std::max(s.get_ll_x(), 120) < std::min(s.get_ur_x(), 140)
-                                 && std::max(s.get_ll_y(), 220) < std::min(s.get_ur_y(), 240);
+      bool overlaps_carved_pin = std::max(s.get_ll_x(), 120) < std::min(s.get_ur_x(), 140) && std::max(s.get_ll_y(), 220) < std::min(s.get_ur_y(), 240);
       assert(!overlaps_carved_pin);
     }
   }

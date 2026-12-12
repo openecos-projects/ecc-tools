@@ -27,6 +27,29 @@
 
 namespace ilvs {
 
+struct LVSReporter::LRModel
+{
+  std::string rpt_file_path;
+  std::string json_file_path;
+};
+
+struct LVSReporter::LVSConnectivitySummaryRow
+{
+  std::string connectivity;
+  int64_t open_num = 0;
+  int64_t short_num = 0;
+  int64_t connected_num = 0;
+  int64_t total_num = 0;
+};
+
+struct LVSReporter::LVSEntitySummaryRow
+{
+  std::string entity;
+  int64_t netlist_num = 0;
+  int64_t def_num = 0;
+  int64_t difference_num = 0;
+};
+
 // public
 
 void LVSReporter::initInst()
@@ -78,17 +101,16 @@ void LVSReporter::report()
 
 LVSReporter* LVSReporter::_lr_instance = nullptr;
 
-LRModel LVSReporter::initLRModel()
+LVSReporter::LRModel LVSReporter::initLRModel()
 {
   LRModel lr_model;
-  lr_model.set_rpt_file_path(LVSUTIL.getString(LVSDM.getConfig().lr_temp_directory_path, "ilvs.rpt"));
-  lr_model.set_json_file_path(LVSUTIL.getString(LVSDM.getConfig().lr_temp_directory_path, "ilvs.json"));
+  lr_model.rpt_file_path = LVSUTIL.getString(LVSDM.getConfig().lr_temp_directory_path, "ilvs.rpt");
+  lr_model.json_file_path = LVSUTIL.getString(LVSDM.getConfig().lr_temp_directory_path, "ilvs.json");
   return lr_model;
 }
 
-std::vector<fort::char_table> LVSReporter::getSummaryTableList(
-    const std::vector<LVSEntitySummaryRow>& entity_summary_row_list,
-    const std::vector<LVSConnectivitySummaryRow>& connectivity_summary_row_list)
+std::vector<fort::char_table> LVSReporter::getSummaryTableList(const std::vector<LVSEntitySummaryRow>& entity_summary_row_list,
+                                                               const std::vector<LVSConnectivitySummaryRow>& connectivity_summary_row_list)
 {
   fort::char_table entity_summary_table;
   {
@@ -98,7 +120,7 @@ std::vector<fort::char_table> LVSReporter::getSummaryTableList(
                          << "DEF"
                          << "Difference" << fort::endr;
     for (const LVSEntitySummaryRow& row : entity_summary_row_list) {
-      entity_summary_table << row.get_entity() << row.get_netlist_num() << row.get_def_num() << row.get_difference_num() << fort::endr;
+      entity_summary_table << row.entity << row.netlist_num << row.def_num << row.difference_num << fort::endr;
     }
   }
 
@@ -111,9 +133,9 @@ std::vector<fort::char_table> LVSReporter::getSummaryTableList(
                                << "Connected"
                                << "Total" << fort::endr;
     for (const LVSConnectivitySummaryRow& row : connectivity_summary_row_list) {
-      connectivity_summary_table << row.get_connectivity() << getCountPercentageText(row.get_open_num(), row.get_total_num())
-                                 << getCountPercentageText(row.get_short_num(), row.get_total_num())
-                                 << getCountPercentageText(row.get_connected_num(), row.get_total_num()) << row.get_total_num() << fort::endr;
+      connectivity_summary_table << row.connectivity << getCountPercentageText(row.open_num, row.total_num)
+                                 << getCountPercentageText(row.short_num, row.total_num) << getCountPercentageText(row.connected_num, row.total_num)
+                                 << row.total_num << fort::endr;
     }
   }
 
@@ -123,28 +145,28 @@ std::vector<fort::char_table> LVSReporter::getSummaryTableList(
   return summary_table_list;
 }
 
-std::vector<LVSEntitySummaryRow> LVSReporter::getEntitySummaryRowList()
+std::vector<LVSReporter::LVSEntitySummaryRow> LVSReporter::getEntitySummaryRowList()
 {
   ECSummary& ec_summary = LVSDM.getDatabase().get_summary().ec_summary;
   LVSEntitySummaryRow io_row;
-  io_row.set_entity("IO(without pg)");
-  io_row.set_netlist_num(ec_summary.netlist_io_num);
-  io_row.set_def_num(ec_summary.def_io_num);
-  io_row.set_difference_num(ec_summary.io_difference_num);
+  io_row.entity = "IO(without pg)";
+  io_row.netlist_num = ec_summary.netlist_io_num;
+  io_row.def_num = ec_summary.def_io_num;
+  io_row.difference_num = ec_summary.io_difference_num;
   LVSEntitySummaryRow instance_row;
-  instance_row.set_entity("Instance");
-  instance_row.set_netlist_num(ec_summary.netlist_instance_num);
-  instance_row.set_def_num(ec_summary.def_instance_num);
-  instance_row.set_difference_num(ec_summary.instance_difference_num);
+  instance_row.entity = "Instance";
+  instance_row.netlist_num = ec_summary.netlist_instance_num;
+  instance_row.def_num = ec_summary.def_instance_num;
+  instance_row.difference_num = ec_summary.instance_difference_num;
   LVSEntitySummaryRow net_row;
-  net_row.set_entity("Net");
-  net_row.set_netlist_num(ec_summary.netlist_net_num);
-  net_row.set_def_num(ec_summary.def_net_num);
-  net_row.set_difference_num(ec_summary.net_difference_num);
+  net_row.entity = "Net";
+  net_row.netlist_num = ec_summary.netlist_net_num;
+  net_row.def_num = ec_summary.def_net_num;
+  net_row.difference_num = ec_summary.net_difference_num;
   return {std::move(io_row), std::move(instance_row), std::move(net_row)};
 }
 
-std::vector<LVSConnectivitySummaryRow> LVSReporter::getConnectivitySummaryRowList()
+std::vector<LVSReporter::LVSConnectivitySummaryRow> LVSReporter::getConnectivitySummaryRowList()
 {
   const DefData& def_data = LVSDM.getDatabase().get_def_data();
   const auto& def_net_map = def_data.get_net_map();
@@ -180,8 +202,8 @@ std::vector<LVSConnectivitySummaryRow> LVSReporter::getConnectivitySummaryRowLis
 
   int64_t power_total_num = static_cast<int64_t>(physical_graph.get_power_instance_pin_net_map().size());
   int64_t power_open_num = static_cast<int64_t>(getPowerOpenTerminalNameSet(ConnectType::kPower).size());
-  addConnectivitySummaryRow(row_list, "Power VDD", power_open_num, power_short_num,
-                            std::max<int64_t>(power_total_num - power_open_num - power_short_num, 0), power_total_num);
+  addConnectivitySummaryRow(row_list, "Power VDD", power_open_num, power_short_num, std::max<int64_t>(power_total_num - power_open_num - power_short_num, 0),
+                            power_total_num);
 
   int64_t ground_total_num = static_cast<int64_t>(physical_graph.get_ground_instance_pin_net_map().size());
   int64_t ground_open_num = static_cast<int64_t>(getPowerOpenTerminalNameSet(ConnectType::kGround).size());
@@ -194,11 +216,11 @@ void LVSReporter::addConnectivitySummaryRow(std::vector<LVSConnectivitySummaryRo
                                             int64_t short_num, int64_t connected_num, int64_t total_num)
 {
   LVSConnectivitySummaryRow row;
-  row.set_connectivity(connectivity);
-  row.set_open_num(open_num);
-  row.set_short_num(short_num);
-  row.set_connected_num(connected_num);
-  row.set_total_num(total_num);
+  row.connectivity = connectivity;
+  row.open_num = open_num;
+  row.short_num = short_num;
+  row.connected_num = connected_num;
+  row.total_num = total_num;
   row_list.push_back(std::move(row));
 }
 
@@ -330,8 +352,8 @@ std::vector<const Violation*> LVSReporter::getViolationList(const std::vector<Vi
 {
   Summary& summary = LVSDM.getDatabase().get_summary();
   std::vector<const Violation*> violation_list;
-  violation_list.reserve(summary.ec_summary.violation_list.size() + summary.rc_summary.violation_list.size()
-                         + marker_short_violation_list.size() + summary.pc_summary.violation_list.size());
+  violation_list.reserve(summary.ec_summary.violation_list.size() + summary.rc_summary.violation_list.size() + marker_short_violation_list.size()
+                         + summary.pc_summary.violation_list.size());
   for (const Violation& violation : summary.ec_summary.violation_list) {
     violation_list.push_back(&violation);
   }
@@ -352,7 +374,7 @@ std::vector<const Violation*> LVSReporter::getViolationList(const std::vector<Vi
 void LVSReporter::outputRPT(const LRModel& lr_model, const std::vector<fort::char_table>& summary_table_list,
                             const std::vector<const Violation*>& violation_list)
 {
-  std::ofstream* rpt_file = LVSUTIL.getOutputFileStream(lr_model.get_rpt_file_path());
+  std::ofstream* rpt_file = LVSUTIL.getOutputFileStream(lr_model.rpt_file_path);
   std::unordered_set<int32_t> emitted_power_open_component_set;
 
   *rpt_file << "iLVS Report\n\n";
@@ -446,18 +468,16 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
 
   nlohmann::json entity_json = nlohmann::json::array();
   for (const LVSEntitySummaryRow& row : entity_summary_row_list) {
-    entity_json.push_back(
-        {{"entity", row.get_entity()}, {"netlist", row.get_netlist_num()}, {"def", row.get_def_num()}, {"difference", row.get_difference_num()}});
+    entity_json.push_back({{"entity", row.entity}, {"netlist", row.netlist_num}, {"def", row.def_num}, {"difference", row.difference_num}});
   }
 
   nlohmann::json connectivity_json = nlohmann::json::array();
   for (const LVSConnectivitySummaryRow& row : connectivity_summary_row_list) {
-    connectivity_json.push_back(
-        {{"connectivity", row.get_connectivity()},
-         {"open", {{"count", row.get_open_num()}, {"percentage", getPercentage(row.get_open_num(), row.get_total_num())}}},
-         {"short", {{"count", row.get_short_num()}, {"percentage", getPercentage(row.get_short_num(), row.get_total_num())}}},
-         {"connected", {{"count", row.get_connected_num()}, {"percentage", getPercentage(row.get_connected_num(), row.get_total_num())}}},
-         {"total", row.get_total_num()}});
+    connectivity_json.push_back({{"connectivity", row.connectivity},
+                                 {"open", {{"count", row.open_num}, {"percentage", getPercentage(row.open_num, row.total_num)}}},
+                                 {"short", {{"count", row.short_num}, {"percentage", getPercentage(row.short_num, row.total_num)}}},
+                                 {"connected", {{"count", row.connected_num}, {"percentage", getPercentage(row.connected_num, row.total_num)}}},
+                                 {"total", row.total_num}});
   }
 
   std::optional<ecc::geometry::GeometryDisplayWriter> binary;
@@ -473,14 +493,14 @@ void LVSReporter::outputJson(const LRModel& lr_model, const std::vector<const Vi
     }
   };
   write_display([&] {
-    auto binary_path = std::filesystem::path(lr_model.get_json_file_path());
+    auto binary_path = std::filesystem::path(lr_model.json_file_path);
     binary_path.replace_extension(".gdisplay");
     binary.emplace(binary_path,
                    nlohmann::json{{"kind", "lvs"}, {"key", "lvs"}, {"label", "LVS violations"}, {"entity", entity_json}, {"connectivity", connectivity_json}},
                    ecc::geometry::GeometryDisplayWriter::Encoding::kRecords);
   });
   auto close_file = [](std::ofstream* stream) { LVSUTIL.closeFileStream(stream); };
-  std::unique_ptr<std::ofstream, decltype(close_file)> json_file(LVSUTIL.getOutputFileStream(lr_model.get_json_file_path()), close_file);
+  std::unique_ptr<std::ofstream, decltype(close_file)> json_file(LVSUTIL.getOutputFileStream(lr_model.json_file_path), close_file);
   *json_file << "{\n";
   *json_file << "  \"entity\": " << entity_json.dump(2) << ",\n";
   *json_file << "  \"connectivity\": " << connectivity_json.dump(2) << ",\n";

@@ -67,10 +67,8 @@ int main()
   physical_graph.get_component_net_id_map()[0] = {first_net_id, second_net_id};
   physical_graph.get_component_shape_ref_map()[0] = {{first_net_id, 0}};
   physical_graph.get_short_component_id_list().push_back(0);
-  physical_graph.set_optimized_component_data_valid(true);
   assert(physical_graph.get_component_net_name_list(0) == std::vector<std::string>({"n1", "n2"}));
   assert(physical_graph.get_short_component_id_list() == std::vector<int32_t>({0}));
-  assert(physical_graph.get_component_shape_map().empty());
   std::vector<ilvs::Shape> component_shape_list = physical_graph.get_component_shape_list(0);
   assert(component_shape_list.size() == 1);
   assert(component_shape_list.front().get_layer_idx() == 3);

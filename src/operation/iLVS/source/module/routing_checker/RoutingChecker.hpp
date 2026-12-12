@@ -24,7 +24,6 @@
 #include "Monitor.hpp"
 #include "Net.hpp"
 #include "PhysicalGraph.hpp"
-#include "RCModel.hpp"
 
 namespace ilvs {
 
@@ -40,6 +39,9 @@ class RoutingChecker
   void check();
 
  private:
+  struct RoutingCheck;
+  struct RCModel;
+
   // self
   static RoutingChecker* _rc_instance;
 
