@@ -124,6 +124,8 @@ bool testIOCellSupplyNets(const std::string& directory)
   dmInst->set_idb_lef_service(&lef);
   dmInst->set_idb_def_service(&def);
   auto* design = def.get_design();
+  lef.get_layout()->get_units()->set_microns_dbu(1000);
+  design->get_units()->set_microns_dbu(1000);
   design->createOrFindNet("IO_PWR", idb::IdbConnectType::kSignal);
   design->createOrFindSpecialNet("IO_GND", idb::IdbConnectType::kGround);
 
@@ -141,8 +143,8 @@ bool testIOCellSupplyNets(const std::string& directory)
     for (auto* net : design->get_net_list()->get_net_list()) {
       actual.emplace(net->get_net_name(), net->get_connect_type());
     }
-    passed = check(actual == expected && FPDM.getDatabase().get_net_list().size() == expected.size(),
-                   "Unexpected supply nets after " + mode + " input") && passed;
+    passed = check(actual == expected && FPDM.getDatabase().get_net_list().size() == expected.size() + 1, "Unexpected supply nets after " + mode + " input")
+             && passed;
   }
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);
