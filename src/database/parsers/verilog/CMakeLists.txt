@@ -26,6 +26,7 @@ endif()
 
 find_package(FLEX 2.6 REQUIRED)
 find_package(BISON 3.2 REQUIRED)
+find_package(Boost REQUIRED)
 set(verilog_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/generated_frontend")
 file(MAKE_DIRECTORY "${verilog_generated_dir}")
 BISON_TARGET(VerilogGrammar VerilogParser.yy "${verilog_generated_dir}/VerilogParser.cc"
@@ -51,6 +52,7 @@ add_library(verilog
   VerilogFrontend.cc
 )
 target_link_libraries(verilog PRIVATE ZLIB::ZLIB)
+target_include_directories(verilog SYSTEM PRIVATE ${Boost_INCLUDE_DIRS})
 target_include_directories(verilog PRIVATE "${verilog_generated_dir}")
 target_include_directories(verilog PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
