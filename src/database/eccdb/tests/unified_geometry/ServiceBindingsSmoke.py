@@ -6,6 +6,7 @@
 """Exercise Python layout queries and native file round trips."""
 
 from pathlib import Path
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
 from ecc_py import eccdb as native
@@ -98,6 +99,29 @@ def run(directory: Path) -> None:
         assert model.describe(wire_shapes[0].kind, wire_shapes[0].id, owner=wire_shapes[0].owner) is not None
 
     check_layout(database)
+    bundle = directory / "stage bundle.edb"
+    thumbnail = directory / "stage thumbnail.png"
+    database.write_binary(bundle, codec="none")
+
+    def render(args, *, env, check):
+        assert args == ("viewer path", "--eccdb", bundle, "--write-thumbnail", thumbnail)
+        assert env["ECOS_CHIP_VIEWER_CACHE_DIR"] == "" and "LD_LIBRARY_PATH" not in env
+        assert check
+        thumbnail.write_bytes(b"preview")
+
+    with patch.dict("os.environ", ECOS_CHIP_VIEWER_BIN="viewer path"), patch("subprocess.run", side_effect=render) as viewer:
+        database.render_thumbnail_png(thumbnail, 1024, 1024)
+        assert thumbnail.read_bytes() == b"preview"
+        thumbnail.unlink()
+        bundle.unlink()
+        try:
+            database.render_thumbnail_png(thumbnail)
+        except RuntimeError as error:
+            assert "current v3 bundle" in str(error)
+        else:
+            raise AssertionError("missing staged bundle was accepted")
+        viewer.assert_called_once()
+
     exported = directory / "roundtrip.def"
     database.write_def(str(exported))
     check_layout(native.Database.open_lef_def([str(lef)], str(exported)))

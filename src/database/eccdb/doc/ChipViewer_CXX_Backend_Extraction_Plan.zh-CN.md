@@ -4,6 +4,10 @@
 
 [公共几何计划](ECCDB_Public_Geometry_Refactor_Plan.zh-CN.md#上游选取的实施结果)记录 GDS SDK 标志、LEF/DEF 和适配器拆分及 Replay 采集缓存。ChipViewer 继续通过 CXX 会话读取现行格式，CXX 持有 Overview、Shape 索引和 LOD。真实窗口已复验查询、布线拖动并保存重开，以及 Replay 报告定位和帧切换。
 
+## 阶段快照交付边界
+
+Studio 独立锁定原生 Viewer 源码。ECC 的阶段发布端通过新版 ecc-tools Python 绑定转交暂存包给同版 Viewer。几何、LOD 和 PNG 绘制仍归 CXX backend。若单独安装的 ECC 仍携带旧工具，输出的历史 Tech 与 Netlist 块无法打开。ECC 自己的 binary_v3_toc 仍检查旧 CRC 与显示块，不能将可选的复用优化当作当前格式的前置条件。需由 ECC 的发行流程升级依赖，验证完整流程后再分发。仓库内不增加旧格式读取路径。
+
 ## 2026-12-12 两仓维护范围
 
 本任务维护 ecc-tools 和 ecos-studio。独立的 ecc 工作流仓库仅用于核对调用契约与依赖版本，其 Python 改动、合并及发布交给上游维护。保留 ecc 子模块工作树既有改动，当前不推进子模块指针。Viewer 的 CXX 接口和构建接线归 Studio。Studio 用 ecos/chip-viewer/ecc-tools.rev 单独锁定 Viewer 所用源码。开发构建、CI 与打包须使用同一份提交，先验证本地干净检出，再分别验证各平台打包。分发前必须确保该提交可从 ecc-tools 上游取得。外部 ECC 运行时仍按其自身版本配套，不能把新版 SDK 单独替换进旧 CLI。依赖本机 ecc 未提交修改才成立的结果，不计为两仓独立接通。

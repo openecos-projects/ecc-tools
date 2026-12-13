@@ -594,14 +594,18 @@ sequenceDiagram
     participant Archive as ECCDB v3
     participant Viewer as ChipViewer CXX backend
     Studio->>Archive: 保存暂存权威设计
-    Studio->>Viewer: 无窗口请求 PNG
+    participant SDK as ecc-tools Python 绑定
+    Studio->>SDK: render_thumbnail_png(临时路径, 1024, 1024)
+    SDK->>Viewer: --eccdb 暂存包 --write-thumbnail 临时路径
     Viewer->>Archive: 读取同一份暂存设计
     Viewer->>Viewer: 计算占用格并生成 PNG
     alt PNG 写出成功
-        Viewer-->>Studio: 退出成功
+        Viewer-->>SDK: 退出成功
+        SDK-->>Studio: PNG 已写出
         Studio->>Studio: 发布 v3 与 PNG
     else 渲染失败
-        Viewer-->>Studio: 返回错误
+        Viewer-->>SDK: 返回错误
+        SDK-->>Studio: 发布失败
         Studio->>Studio: 清理此次暂存并保留上次产物
     end
 ```

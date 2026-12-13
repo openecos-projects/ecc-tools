@@ -43,6 +43,15 @@ class Database : public std::enable_shared_from_this<Database>
   void abandon() noexcept;
   void checkAccess() const;
 
+  // The flow requests a thumbnail immediately after writing a staged v3 bundle.
+  struct SavedBundle
+  {
+    std::filesystem::path path;
+    std::filesystem::file_time_type modified;
+    uintmax_t size;
+    uint64_t revision;
+  };
+  std::optional<SavedBundle> saved_bundle;
   std::optional<PartialDesign> partial;
   std::vector<eccdb::ImportDiagnostic> diagnostics;
 
