@@ -9,7 +9,7 @@
 
 namespace eccdb {
 
-TechStore::TechStore(TechStoreOptions options)
+TechStore::TechStore()
     : _tech_root(_registry.registry().create()),
       _globals(_registry, _tech_root),
       _routing_layers(_registry),
@@ -19,8 +19,8 @@ TechStore::TechStore(TechStoreOptions options)
       _overlap_layers(_registry),
       _via_rule_generates(_registry),
       _via_rules(_registry, _tech_root),
-      _non_default_rules(_registry, _geometry),
-      _via_masters(_registry, _geometry)
+      _non_default_rules(_registry),
+      _via_masters(_registry)
 {
   _registry.registry().emplace<TechRoot>(_tech_root.entity());
   _registry.registry().emplace<TechLayerSequence>(_tech_root.entity());
@@ -29,7 +29,6 @@ TechStore::TechStore(TechStoreOptions options)
 void TechStore::resetForBinaryLoad()
 {
   _registry.registry() = TechRegistry::registry_type{};
-  _geometry = DomainGeometryStorage{};
   _tech_root = {};
   _globals.rebindRoot(_tech_root);
   _via_rules.rebindRoot(_tech_root);
@@ -49,9 +48,6 @@ void TechStore::bindBinaryLoadedRoot()
   _tech_root = TechRootId{root};
   _globals.rebindRoot(_tech_root);
   _via_rules.rebindRoot(_tech_root);
-  for (const auto entity : _geometry.geometryRegistry().registry().view<const GeometryShape>()) {
-    static_cast<void>(_geometry.geometryRegistry().ensureBounds(GeometryShapeId{entity}));
-  }
 }
 
 bool TechStore::contains(TechRootId id) const noexcept

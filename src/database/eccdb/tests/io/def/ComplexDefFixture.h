@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2026 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #pragma once
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <streambuf>
+#include <string>
 #include <string_view>
-#include <variant>
-#include <vector>
+#include <utility>
 
-#include "design/DesignStore.h"
+#include "def/DefDesignExporter.h"
+#include "def/DefDesignImporter.h"
 #include "library/LibraryStore.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/cut_layer/model/CutLayerComponents.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
@@ -42,8 +47,8 @@ class ComplexDefFixture : public testing::Test
     tech.registry().emplace<TechViaRuleGenerate>(via_rule_entity, TechViaRuleGenerate{.name = "GEN12", .properties = {}});
     tech.registry().emplace<TechViaRuleGenerateBottomLayer>(via_rule_entity,
                                                             TechViaRuleGenerateBottomLayer{.layer = TechRoutingLayerId{layer_entity}});
-    tech.registry().emplace<TechViaRuleGenerateCutLayer>(via_rule_entity,
-                                                         TechViaRuleGenerateCutLayer{.layer = TechCutLayerId{cut_entity}, .cut_rect = {}});
+    tech.registry().emplace<TechViaRuleGenerateCutLayer>(
+        via_rule_entity, TechViaRuleGenerateCutLayer{.layer = TechCutLayerId{cut_entity}, .cut_rect = {}});
     tech.registry().emplace<TechViaRuleGenerateTopLayer>(via_rule_entity,
                                                          TechViaRuleGenerateTopLayer{.layer = TechRoutingLayerId{top_entity}});
 
@@ -61,6 +66,15 @@ class ComplexDefFixture : public testing::Test
         master, LibraryMasterTerm{.name = "A", .direction = LibraryMasterTermDirection::kInput, .master = {}, .ports = {}}));
     static_cast<void>(library.masterTermStorage().createMasterTerm(
         master, LibraryMasterTerm{.name = "Y", .direction = LibraryMasterTermDirection::kOutput, .master = {}, .ports = {}}));
+  }
+
+  std::filesystem::path writeInput(std::string_view text, std::string_view name)
+  {
+    const auto path = std::filesystem::path(testing::TempDir()) / std::string(name);
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output << text;
+    output.close();
+    return path;
   }
 
   TechRegistry tech;
@@ -209,9 +223,10 @@ inline void expectComplexRouting(const DesignStore& design)
       ++regular_segments;
       saw_virtual_point = saw_virtual_point || (segment->begin.flags & DesignWirePointFlag::kVirtual) != 0u
                           || (segment->end.flags & DesignWirePointFlag::kVirtual) != 0u;
-      saw_extended_point = saw_extended_point
-                           || ((segment->begin.flags & DesignWirePointFlag::kHasExtension) != 0u && segment->begin.extension == 5)
-                           || ((segment->end.flags & DesignWirePointFlag::kHasExtension) != 0u && segment->end.extension == 5);
+      saw_extended_point = saw_extended_point || ((segment->begin.flags & DesignWirePointFlag::kHasExtension) != 0u
+                                                   && segment->begin.extension == 5)
+                           || ((segment->end.flags & DesignWirePointFlag::kHasExtension) != 0u
+                               && segment->end.extension == 5);
     } else if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry); via != nullptr) {
       ++regular_vias;
       EXPECT_EQ(via->via.orientation, DesignOrientation::kFN);
@@ -228,8 +243,9 @@ inline void expectComplexRouting(const DesignStore& design)
   EXPECT_EQ(regular_patches, 1u);
   EXPECT_TRUE(saw_virtual_point);
   EXPECT_TRUE(saw_extended_point);
-  EXPECT_TRUE(std::all_of(regular_path1.begin(), regular_path1.end(),
-                          [&](const auto shape_id) { return (routing.shape(shape_id).flags & DesignWirePathFlag::kTaper) != 0u; }));
+  EXPECT_TRUE(std::all_of(regular_path1.begin(), regular_path1.end(), [&](const auto shape_id) {
+    return (routing.shape(shape_id).flags & DesignWirePathFlag::kTaper) != 0u;
+  }));
 
   const auto special_net = netlist.findNet("VDD");
   ASSERT_TRUE(special_net);
@@ -250,8 +266,7 @@ inline void expectComplexRouting(const DesignStore& design)
   ASSERT_EQ(special_wires.size(), 1u);
   std::vector<DesignRouteShapeId> special_path0;
   for (const auto shape_id : routing.shapeIds(special_wires.front())) {
-    if (routing.shape(shape_id).source_path == 0u)
-      special_path0.push_back(shape_id);
+    if (routing.shape(shape_id).source_path == 0u) special_path0.push_back(shape_id);
   }
   ASSERT_FALSE(special_path0.empty());
   bool saw_special_attributes = false;
@@ -275,20 +290,18 @@ inline void expectComplexRouting(const DesignStore& design)
   EXPECT_TRUE(saw_special_attributes);
   EXPECT_TRUE(saw_special_via);
 
-  const auto& geometry_storage = design.geometryStorage();
-  const auto geometry_ids = geometry_storage.netShapeIds(special_net);
-  ASSERT_EQ(geometry_ids.size(), 3u);
-  const DesignGeometryRectangle* rectangle = nullptr;
-  const DesignGeometryPolygon* polygon = nullptr;
-  const DesignGeometryNetVia* via = nullptr;
-  for (const auto shape_id : geometry_ids) {
-    const auto view = geometry_storage.shape(shape_id);
-    if (const auto* value = std::get_if<const DesignGeometryRectangle*>(&view.payload)) {
-      rectangle = *value;
-    } else if (const auto* value = std::get_if<const DesignGeometryPolygon*>(&view.payload)) {
-      polygon = *value;
-    } else if (const auto* value = std::get_if<const DesignGeometryNetVia*>(&view.payload)) {
-      via = *value;
+  const auto records = design.routingStorage().netShapes(special_net);
+  ASSERT_EQ(records.size(), 3u);
+  const DesignNetRectangle* rectangle = nullptr;
+  const DesignNetPolygon* polygon = nullptr;
+  const DesignNetVia* via = nullptr;
+  for (const auto& record : records) {
+    if (const auto* value = std::get_if<DesignNetRectangle>(&record.shape)) {
+      rectangle = value;
+    } else if (const auto* value = std::get_if<DesignNetPolygon>(&record.shape)) {
+      polygon = value;
+    } else if (const auto* value = std::get_if<DesignNetVia>(&record.shape)) {
+      via = value;
     }
   }
   ASSERT_NE(rectangle, nullptr);

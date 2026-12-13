@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/GeometryBounds.h"
 #include "design/DesignStore.h"
 #include "design/constraint/storage/DesignConstraintStorage.h"
 #include "design/netlist/storage/DesignNetlistStorage.h"
@@ -46,13 +45,13 @@ void InstanceService::ensureInstance(DesignInstanceId instance) const
 std::vector<DesignNetId> InstanceService::connectedNets(DesignInstanceId instance) const
 {
   const auto& netlist = design().netlistStorage();
-  const auto pins = netlist.instancePins(instance);
+  const auto pins = netlist.instanceTerms(instance);
   std::vector<DesignNetId> nets;
   nets.reserve(pins.size() * 2u);
   for (const auto pin : pins) {
     const auto& value = netlist.instanceTerm(pin);
     appendUnique(nets, value.net);
-    appendUnique(nets, netlist.specialNetForInstancePin(pin));
+    appendUnique(nets, netlist.specialNetForInstanceTerm(pin));
   }
   return nets;
 }
@@ -60,7 +59,7 @@ std::vector<DesignNetId> InstanceService::connectedNets(DesignInstanceId instanc
 void InstanceService::clearPinAccess(DesignInstanceId instance) const
 {
   auto& pin_access = design().pinAccessStorage();
-  const auto pins = design().netlistStorage().instancePins(instance);
+  const auto pins = design().netlistStorage().instanceTerms(instance);
   // A group selection cannot be removed while any preferred entry remains.
   // Clear the sparse per-Term entries first, then remove the instance-level
   // selection.  Both operations are no-ops when no derived PA state exists.
@@ -68,12 +67,6 @@ void InstanceService::clearPinAccess(DesignInstanceId instance) const
     static_cast<void>(pin_access.clearPreferredInstancePinAccess(pin));
   }
   static_cast<void>(pin_access.clearInstancePinAccessGroup(instance));
-}
-
-void InstanceService::invalidateInstanceBounds(DesignInstanceId instance) const
-{
-  auto& registry = design().designRegistry().registry();
-  registry.get_or_emplace<GeometryBounds>(instance.entity()).invalidate();
 }
 
 void InstanceService::notifyBefore(DatabaseChangeDomain domains,
@@ -95,11 +88,12 @@ void InstanceService::notifyAfter(DatabaseChangeDomain domains,
 DesignInstanceId InstanceService::create(DesignInstance instance, std::span<const Rect> region_bounds)
 {
   const auto write = _context.writeGuard();
+  const bool has_region_bounds = !instance.region_bounds.empty() || !region_bounds.empty();
   const auto id = design().netlistStorage().createInstance(std::move(instance), region_bounds);
   // A newly placed master occurrence is observable geometry even if it has no
   // inline COMPONENT REGION rectangles.  The storage only advances its epoch
   // for the latter, so cover the ordinary instance case here.
-  if (region_bounds.empty()) {
+  if (!has_region_bounds) {
     design().designRegistry().markGeometryChanged();
   }
   const std::array instances{id};
@@ -116,7 +110,7 @@ bool InstanceService::destroy(DesignInstanceId instance)
   auto& design_store = design();
   auto& netlist = design_store.netlistStorage();
   auto& constraints = design_store.constraintStorage();
-  const auto pins = netlist.instancePins(instance);
+  const auto pins = netlist.instanceTerms(instance);
   const auto nets = connectedNets(instance);
   for (const auto net : nets) {
     if ((netlist.net(net).flags & DesignNetFlag::kMustJoin) != 0u) {
@@ -182,7 +176,8 @@ void InstanceService::update(DesignInstanceId instance,
   }
   const bool placement_changed = value.origin != previous.origin || value.orientation != previous.orientation
                                  || value.placement_status != previous.placement_status;
-  const bool region_bounds_replaced = !region_bounds.empty();
+  const bool region_bounds_replaced = !region_bounds.empty()
+      || (!value.region_bounds.empty() && value.region_bounds != previous.region_bounds);
   const bool name_changed = value.name != previous.name;
   const bool constraint_changed = value.region != previous.region
       || ((value.flags ^ previous.flags) & DesignInstanceFlag::kHasRegion) != 0u;
@@ -218,9 +213,6 @@ void InstanceService::update(DesignInstanceId instance,
   netlist.updateInstance(instance, std::move(value), region_bounds);
   if (placement_changed) {
     clearPinAccess(instance);
-  }
-  if (placement_changed || region_bounds_replaced || halo_changed) {
-    invalidateInstanceBounds(instance);
   }
   if ((placement_changed || halo_changed) && !region_bounds_replaced) {
     design().designRegistry().markGeometryChanged();
@@ -261,8 +253,6 @@ void InstanceService::placeBatch(std::span<const InstancePlacement> placements)
     const auto related = connectedNets(placement.instance);
     nets.insert(nets.end(), related.begin(), related.end());
     instances.push_back(placement.instance);
-    // Ensure any derived bounds storage exists before applying the batch.
-    static_cast<void>(registry.get_or_emplace<GeometryBounds>(placement.instance.entity()));
   }
 
   const auto sortUnique = [](auto& ids) {
@@ -283,7 +273,6 @@ void InstanceService::placeBatch(std::span<const InstancePlacement> placements)
     instance.orientation = placement.orientation;
     instance.placement_status = placement.status;
     clearPinAccess(placement.instance);
-    invalidateInstanceBounds(placement.instance);
     store.designRegistry().markInstanceChanged(placement.instance);
     changed = true;
   }

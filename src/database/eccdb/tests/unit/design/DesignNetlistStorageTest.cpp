@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "DesignTestFixture.h"
-#include "geometry/DomainGeometryComponents.h"
 
 namespace eccdb {
 namespace {
@@ -23,11 +22,11 @@ struct InstanceTermTestMarker
 TEST_F(DesignStorageTest, BlockPinsHaveIndependentIdentityAndOwnedLifecycle)
 {
   auto& netlist = design.netlistStorage();
-  const auto terminal = netlist.createIoPin(
+  const auto terminal = netlist.createBlockTerm(
       DesignBlockTerm{.name = "IN"},
-      {{.flags = DesignIoPinPortFlag::kExplicit,
+      {{.flags = DesignBlockPinFlag::kExplicit,
         .rectangles = {{.layer = layer, .rectangle = {0, 0, 20, 20}}}},
-       {.flags = DesignIoPinPortFlag::kExplicit,
+       {.flags = DesignBlockPinFlag::kExplicit,
         .rectangles = {{.layer = layer, .rectangle = {100, 0, 120, 20}}}}});
   const auto ids = netlist.blockPins(terminal);
   ASSERT_EQ(ids.size(), 2u);
@@ -40,28 +39,24 @@ TEST_F(DesignStorageTest, BlockPinsHaveIndependentIdentityAndOwnedLifecycle)
   EXPECT_EQ(netlist.blockPin(second).term, terminal);
   const auto first_shape = netlist.blockPin(first).rectangles.front();
   const auto original_second_shape = netlist.blockPin(second).rectangles.front();
-  EXPECT_EQ(design.geometryRegistry().shape(first_shape).owner, designBlockPinOwner(first));
-  EXPECT_EQ(netlist.blockPinRectangle(first_shape).rectangle, (Rect{0, 0, 20, 20}));
+  EXPECT_EQ(first_shape.rectangle, (Rect{0, 0, 20, 20}));
 
-  const auto& original_second = netlist.blockPin(second);
-  auto changed = DesignBlockPinInput{.flags = original_second.flags,
-                                     .placement_status = original_second.placement_status,
-                                     .origin = original_second.origin,
-                                     .orientation = original_second.orientation,
-                                     .rectangles = {{.layer = layer, .rectangle = {200, 0, 220, 20}}}};
+  auto changed = netlist.blockPin(second);
+  changed.term = {};
+  changed.rectangles = {{.layer = layer, .rectangle = {200, 0, 220, 20}}};
   netlist.updateBlockPin(second, changed);
-  EXPECT_EQ(netlist.blockPinRectangle(netlist.blockPin(first).rectangles.front()).rectangle, (Rect{0, 0, 20, 20}));
+  EXPECT_EQ(netlist.blockPin(second).term, terminal);
+  EXPECT_EQ(netlist.blockPin(first).rectangles.front(), first_shape);
   const auto updated_second_shape = netlist.blockPin(second).rectangles.front();
-  EXPECT_EQ(netlist.blockPinRectangle(updated_second_shape).rectangle, (Rect{200, 0, 220, 20}));
-  EXPECT_FALSE(design.geometryRegistry().contains(original_second_shape));
+  EXPECT_EQ(updated_second_shape.rectangle, (Rect{200, 0, 220, 20}));
+  EXPECT_NE(updated_second_shape, original_second_shape);
 
-  auto metadata = netlist.ioPin(terminal);
-  metadata.direction = DesignIoPinDirection::kInput;
-  netlist.updateIoPin(terminal, metadata);
+  auto metadata = netlist.blockTerm(terminal);
+  metadata.direction = DesignBlockTermDirection::kInput;
+  netlist.updateBlockTerm(terminal, metadata);
   EXPECT_EQ(netlist.blockPins(terminal)[1], second);
   EXPECT_TRUE(netlist.destroyBlockPin(first));
   EXPECT_FALSE(netlist.contains(first));
-  EXPECT_FALSE(design.geometryRegistry().contains(first_shape));
   ASSERT_EQ(netlist.blockPins(terminal).size(), 1u);
   EXPECT_EQ(netlist.blockPins(terminal).front(), second);
   const auto replacement = netlist.createBlockPin(terminal, changed);
@@ -69,10 +64,9 @@ TEST_F(DesignStorageTest, BlockPinsHaveIndependentIdentityAndOwnedLifecycle)
   EXPECT_FALSE(netlist.contains(first));
   EXPECT_EQ(netlist.blockPin(replacement).term, terminal);
   EXPECT_EQ(netlist.blockPinCount(), 2u);
-  EXPECT_TRUE(netlist.destroyIoPin(terminal));
+  EXPECT_TRUE(netlist.destroyBlockTerm(terminal));
   EXPECT_FALSE(netlist.contains(second));
   EXPECT_FALSE(netlist.contains(replacement));
-  EXPECT_FALSE(design.geometryRegistry().contains(updated_second_shape));
   EXPECT_EQ(netlist.blockPinCount(), 0u);
 }
 
@@ -90,7 +84,7 @@ TEST_F(DesignStorageTest, AppendingExplicitBlockPinsUsesGeometricOwnerCapacity)
     const auto old_capacity = before.capacity();
     const auto id = netlist.createBlockPin(
         term,
-        DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+        DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                             .rectangles = {{.layer = layer, .rectangle = {index * 20, 0, index * 20 + 10, 10}}}});
     created.push_back(id);
 
@@ -115,18 +109,18 @@ TEST_F(DesignStorageTest, AppendingExplicitBlockPinsUsesGeometricOwnerCapacity)
 TEST_F(DesignStorageTest, RollsBackBlockTermWhenALaterBlockPinIsInvalid)
 {
   auto& netlist = design.netlistStorage();
-  const auto term_count = netlist.ioPinCount();
+  const auto term_count = netlist.blockTermCount();
   const auto pin_count = netlist.blockPinCount();
   EXPECT_THROW(
       (void) netlist.createBlockTerm(
           DesignBlockTerm{.name = "IN"},
-          {{.flags = DesignIoPinPortFlag::kExplicit,
+          {{.flags = DesignBlockPinFlag::kExplicit,
             .rectangles = {{.layer = layer, .rectangle = {0, 0, 20, 20}}}},
-           {.flags = DesignIoPinPortFlag::kExplicit,
+           {.flags = DesignBlockPinFlag::kExplicit,
             .rectangles = {{.layer = {}, .rectangle = {100, 0, 120, 20}}}}}),
       std::invalid_argument);
   EXPECT_FALSE(netlist.findBlockTerm("IN"));
-  EXPECT_EQ(netlist.ioPinCount(), term_count);
+  EXPECT_EQ(netlist.blockTermCount(), term_count);
   EXPECT_EQ(netlist.blockPinCount(), pin_count);
   EXPECT_NO_THROW(netlist.rebuildNameIndexes());
 
@@ -141,21 +135,21 @@ TEST_F(DesignStorageTest, MaterializesInstancePinsAndConnectsBothPinKinds)
   const auto instance = netlist.createInstance(createInstance("u1", Point{200, 400}));
   const auto signal = netlist.createNet(DesignNet{.name = "n1", .use = DesignSignalUse::kSignal});
   const auto power = netlist.createSpecialNet(DesignNet{.name = "VDD", .use = DesignSignalUse::kPower});
-  const auto io = netlist.createIoPin(DesignIoPin{.name = "IN",
-                                                  .direction = DesignIoPinDirection::kInput,
+  const auto io = netlist.createBlockTerm(DesignBlockTerm{.name = "IN",
+                                                  .direction = DesignBlockTermDirection::kInput,
                                                   .use = DesignSignalUse::kSignal},
-                                                  {{.flags = DesignIoPinPortFlag::kHasPlacement,
+                                                  {{.flags = DesignBlockPinFlag::kHasPlacement,
                                                              .placement_status = DesignPlacementStatus::kFixed,
                                                              .origin = {0, 500},
                                                              .rectangles = {{.layer = layer, .rectangle = {-10, -10, 10, 10}}}}});
 
-  ASSERT_EQ(netlist.instancePins(instance).size(), 2u);
-  const auto a = netlist.findInstancePin(instance, input_term);
-  const auto y = netlist.findInstancePin(instance, "Y");
+  ASSERT_EQ(netlist.instanceTerms(instance).size(), 2u);
+  const auto a = netlist.findInstanceTerm(instance, input_term);
+  const auto y = netlist.findInstanceTerm(instance, "Y");
   ASSERT_TRUE(a);
   ASSERT_TRUE(y);
-  EXPECT_EQ(netlist.instancePin(a).instance, instance);
-  EXPECT_EQ(netlist.instancePin(y).master_term, output_term);
+  EXPECT_EQ(netlist.instanceTerm(a).instance, instance);
+  EXPECT_EQ(netlist.instanceTerm(y).master_term, output_term);
 
   netlist.connect(a, signal);
   netlist.connect(io, signal);
@@ -163,20 +157,20 @@ TEST_F(DesignStorageTest, MaterializesInstancePinsAndConnectsBothPinKinds)
   netlist.connect(a, power);
   netlist.connect(io, power);
 
-  ASSERT_EQ(netlist.instancePins(signal).size(), 1u);
-  EXPECT_EQ(netlist.instancePins(signal).front(), a);
-  ASSERT_EQ(netlist.ioPins(signal).size(), 1u);
-  EXPECT_EQ(netlist.ioPins(signal).front(), io);
-  const auto power_pins = netlist.instancePins(power);
+  ASSERT_EQ(netlist.instanceTerms(signal).size(), 1u);
+  EXPECT_EQ(netlist.instanceTerms(signal).front(), a);
+  ASSERT_EQ(netlist.blockTerms(signal).size(), 1u);
+  EXPECT_EQ(netlist.blockTerms(signal).front(), io);
+  const auto power_pins = netlist.instanceTerms(power);
   ASSERT_EQ(power_pins.size(), 2u);
   EXPECT_NE(std::find(power_pins.begin(), power_pins.end(), a), power_pins.end());
   EXPECT_NE(std::find(power_pins.begin(), power_pins.end(), y), power_pins.end());
-  ASSERT_EQ(netlist.ioPins(power).size(), 1u);
-  EXPECT_EQ(netlist.ioPins(power).front(), io);
-  EXPECT_EQ(netlist.instancePin(a).net, signal);
-  EXPECT_EQ(netlist.instancePin(a).special_net, power);
-  EXPECT_EQ(netlist.ioPin(io).net, signal);
-  EXPECT_EQ(netlist.ioPin(io).special_net, power);
+  ASSERT_EQ(netlist.blockTerms(power).size(), 1u);
+  EXPECT_EQ(netlist.blockTerms(power).front(), io);
+  EXPECT_EQ(netlist.instanceTerm(a).net, signal);
+  EXPECT_EQ(netlist.instanceTerm(a).special_net, power);
+  EXPECT_EQ(netlist.blockTerm(io).net, signal);
+  EXPECT_EQ(netlist.blockTerm(io).special_net, power);
   EXPECT_TRUE(netlist.isSpecialNet(power));
   EXPECT_FALSE(netlist.isSpecialNet(signal));
   EXPECT_EQ(netlist.regularNets().size(), 1u);
@@ -184,12 +178,12 @@ TEST_F(DesignStorageTest, MaterializesInstancePinsAndConnectsBothPinKinds)
   EXPECT_TRUE(netlist.referencesMaster(master));
   EXPECT_TRUE(netlist.referencesMasterTerm(input_term));
   EXPECT_EQ(netlist.instanceCount(), 1u);
-  EXPECT_EQ(netlist.instancePinCount(), 2u);
-  EXPECT_EQ(netlist.ioPinCount(), 1u);
+  EXPECT_EQ(netlist.instanceTermCount(), 2u);
+  EXPECT_EQ(netlist.blockTermCount(), 1u);
   EXPECT_EQ(netlist.netCount(), 2u);
 
-  std::vector<DesignInstancePinId> visited_instance_pins;
-  netlist.forEachInstancePin([&](DesignInstancePinId id, const DesignInstancePin& pin) {
+  std::vector<DesignInstanceTermId> visited_instance_pins;
+  netlist.forEachInstanceTerm([&](DesignInstanceTermId id, const DesignInstanceTerm& pin) {
     visited_instance_pins.push_back(id);
     EXPECT_EQ(pin.instance, instance);
   });
@@ -197,15 +191,15 @@ TEST_F(DesignStorageTest, MaterializesInstancePinsAndConnectsBothPinKinds)
   EXPECT_NE(std::find(visited_instance_pins.begin(), visited_instance_pins.end(), a), visited_instance_pins.end());
   EXPECT_NE(std::find(visited_instance_pins.begin(), visited_instance_pins.end(), y), visited_instance_pins.end());
 
-  std::vector<DesignIoPinId> visited_io_pins;
-  netlist.forEachIoPin([&](DesignIoPinId id, const DesignIoPin& pin) {
+  std::vector<DesignBlockTermId> visited_io_pins;
+  netlist.forEachBlockTerm([&](DesignBlockTermId id, const DesignBlockTerm& pin) {
     visited_io_pins.push_back(id);
     EXPECT_EQ(pin.name, "IN");
   });
-  EXPECT_EQ(visited_io_pins, (std::vector<DesignIoPinId>{io}));
+  EXPECT_EQ(visited_io_pins, (std::vector<DesignBlockTermId>{io}));
 
   std::vector<DesignInstanceId> visited_instances;
-  netlist.forEachInstance([&](DesignInstanceId id, const DesignInstance& value, std::span<const DesignInstancePinId> pins) {
+  netlist.forEachInstance([&](DesignInstanceId id, const DesignInstance& value, std::span<const DesignInstanceTermId> pins) {
     visited_instances.push_back(id);
     EXPECT_EQ(value.name, "u1");
     EXPECT_EQ(pins.size(), 2u);
@@ -229,20 +223,20 @@ TEST_F(DesignStorageTest, MaterializesInstancePinsAndConnectsBothPinKinds)
 
   EXPECT_FALSE(netlist.destroyNet(signal));
   EXPECT_FALSE(netlist.destroyInstance(instance));
-  EXPECT_FALSE(netlist.destroyIoPin(io));
+  EXPECT_FALSE(netlist.destroyBlockTerm(io));
 
   netlist.disconnect(a, signal);
   netlist.disconnect(io, signal);
-  EXPECT_EQ(netlist.instancePin(a).special_net, power);
-  EXPECT_EQ(netlist.ioPin(io).special_net, power);
+  EXPECT_EQ(netlist.instanceTerm(a).special_net, power);
+  EXPECT_EQ(netlist.blockTerm(io).special_net, power);
   netlist.disconnect(a);
   netlist.disconnect(io);
   netlist.disconnect(y);
   EXPECT_TRUE(netlist.destroyNet(signal));
   EXPECT_TRUE(netlist.destroyNet(power));
-  EXPECT_TRUE(netlist.destroyIoPin(io));
+  EXPECT_TRUE(netlist.destroyBlockTerm(io));
   EXPECT_TRUE(netlist.destroyInstance(instance));
-  EXPECT_EQ(netlist.instancePinCount(), 0u);
+  EXPECT_EQ(netlist.instanceTermCount(), 0u);
 }
 
 TEST_F(DesignStorageTest, ReconnectsBothPinKindsAfterExplicitDisconnect)
@@ -250,8 +244,8 @@ TEST_F(DesignStorageTest, ReconnectsBothPinKindsAfterExplicitDisconnect)
   auto& netlist = design.netlistStorage();
   auto& registry = design.designRegistry().registry();
   const auto instance = netlist.createInstance(createInstance("u1"));
-  const auto pin = netlist.findInstancePin(instance, "A");
-  const auto io = netlist.createIoPin(DesignIoPin{.name = "IN"});
+  const auto pin = netlist.findInstanceTerm(instance, "A");
+  const auto io = netlist.createBlockTerm(DesignBlockTerm{.name = "IN"});
   const auto signal = netlist.createNet(DesignNet{.name = "n1"});
   const auto next_signal = netlist.createNet(DesignNet{.name = "n2"});
   const auto power = netlist.createSpecialNet(DesignNet{.name = "VDD"});
@@ -260,29 +254,29 @@ TEST_F(DesignStorageTest, ReconnectsBothPinKindsAfterExplicitDisconnect)
   for (const auto [original, replacement] : {std::pair{signal, next_signal}, std::pair{power, next_power}}) {
     netlist.connect(pin, original);
     netlist.connect(io, original);
-    ASSERT_EQ(netlist.instancePins(original).size(), 1u);
-    EXPECT_EQ(netlist.instancePins(original).front(), pin);
-    ASSERT_EQ(netlist.ioPins(original).size(), 1u);
-    EXPECT_EQ(netlist.ioPins(original).front(), io);
-    EXPECT_FALSE(registry.all_of<DesignNetInstancePins>(replacement.entity()));
-    EXPECT_FALSE(registry.all_of<DesignNetIoPins>(replacement.entity()));
+    ASSERT_EQ(netlist.instanceTerms(original).size(), 1u);
+    EXPECT_EQ(netlist.instanceTerms(original).front(), pin);
+    ASSERT_EQ(netlist.blockTerms(original).size(), 1u);
+    EXPECT_EQ(netlist.blockTerms(original).front(), io);
+    EXPECT_FALSE(registry.all_of<DesignNetInstanceTerms>(replacement.entity()));
+    EXPECT_FALSE(registry.all_of<DesignNetBlockTerms>(replacement.entity()));
 
     netlist.disconnect(pin, original);
     netlist.disconnect(io, original);
-    EXPECT_TRUE(netlist.instancePins(original).empty());
-    EXPECT_TRUE(netlist.ioPins(original).empty());
+    EXPECT_TRUE(netlist.instanceTerms(original).empty());
+    EXPECT_TRUE(netlist.blockTerms(original).empty());
     netlist.connect(pin, replacement);
     netlist.connect(io, replacement);
-    ASSERT_EQ(netlist.instancePins(replacement).size(), 1u);
-    EXPECT_EQ(netlist.instancePins(replacement).front(), pin);
-    ASSERT_EQ(netlist.ioPins(replacement).size(), 1u);
-    EXPECT_EQ(netlist.ioPins(replacement).front(), io);
+    ASSERT_EQ(netlist.instanceTerms(replacement).size(), 1u);
+    EXPECT_EQ(netlist.instanceTerms(replacement).front(), pin);
+    ASSERT_EQ(netlist.blockTerms(replacement).size(), 1u);
+    EXPECT_EQ(netlist.blockTerms(replacement).front(), io);
   }
 
-  EXPECT_EQ(netlist.instancePin(pin).net, next_signal);
-  EXPECT_EQ(netlist.instancePin(pin).special_net, next_power);
-  EXPECT_EQ(netlist.ioPin(io).net, next_signal);
-  EXPECT_EQ(netlist.ioPin(io).special_net, next_power);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, next_signal);
+  EXPECT_EQ(netlist.instanceTerm(pin).special_net, next_power);
+  EXPECT_EQ(netlist.blockTerm(io).net, next_signal);
+  EXPECT_EQ(netlist.blockTerm(io).special_net, next_power);
 }
 
 TEST_F(DesignStorageTest, StoresIndependentInstanceTermEntitiesAndInvalidatesDeletedIds)
@@ -290,7 +284,7 @@ TEST_F(DesignStorageTest, StoresIndependentInstanceTermEntitiesAndInvalidatesDel
   auto& netlist = design.netlistStorage();
   auto& registry = design.designRegistry().registry();
   const auto first = netlist.createInstance(createInstance("first"));
-  const auto first_pin = netlist.findInstancePin(first, "A");
+  const auto first_pin = netlist.findInstanceTerm(first, "A");
   const auto& terms = registry.get<const DesignInstanceTerms>(first.entity());
   ASSERT_EQ(terms.values.size(), 2u);
   EXPECT_EQ(terms.values.front(), first_pin);
@@ -302,13 +296,13 @@ TEST_F(DesignStorageTest, StoresIndependentInstanceTermEntitiesAndInvalidatesDel
   EXPECT_EQ(pin, netlist.findInstanceTermData(first, "A"));
   EXPECT_EQ(pin->instance, first);
   EXPECT_EQ(pin->master_term, input_term);
-  EXPECT_EQ(netlist.instancePin(first_pin).instance, first);
-  EXPECT_EQ(netlist.instancePin(first_pin).master_term, input_term);
+  EXPECT_EQ(netlist.instanceTerm(first_pin).instance, first);
+  EXPECT_EQ(netlist.instanceTerm(first_pin).master_term, input_term);
   registry.emplace<InstanceTermTestMarker>(first_pin.entity(), InstanceTermTestMarker{.value = 7});
   EXPECT_EQ(registry.get<const InstanceTermTestMarker>(first_pin.entity()).value, 7);
 
   const auto survivor = netlist.createInstance(createInstance("survivor"));
-  const auto survivor_pin = netlist.findInstancePin(survivor, "A");
+  const auto survivor_pin = netlist.findInstanceTerm(survivor, "A");
   const auto signal = netlist.createNet(DesignNet{.name = "survivor_signal"});
   netlist.connect(survivor_pin, signal);
   ASSERT_TRUE(netlist.destroyInstance(first));
@@ -316,16 +310,16 @@ TEST_F(DesignStorageTest, StoresIndependentInstanceTermEntitiesAndInvalidatesDel
   EXPECT_FALSE(registry.valid(first_pin.entity()));
   EXPECT_FALSE(registry.all_of<DesignInstanceTerm>(first_pin.entity()));
   EXPECT_FALSE(registry.all_of<InstanceTermTestMarker>(first_pin.entity()));
-  EXPECT_THROW((void) netlist.instancePin(first_pin), std::out_of_range);
+  EXPECT_THROW((void) netlist.instanceTerm(first_pin), std::out_of_range);
   EXPECT_TRUE(netlist.contains(survivor_pin));
-  EXPECT_EQ(netlist.findInstancePin(survivor, "A"), survivor_pin);
-  EXPECT_EQ(netlist.instancePin(survivor_pin).instance, survivor);
-  EXPECT_EQ(netlist.instancePin(survivor_pin).master_term, input_term);
-  EXPECT_EQ(netlist.instancePin(survivor_pin).net, signal);
-  ASSERT_EQ(netlist.instancePins(signal).size(), 1u);
-  EXPECT_EQ(netlist.instancePins(signal).front(), survivor_pin);
+  EXPECT_EQ(netlist.findInstanceTerm(survivor, "A"), survivor_pin);
+  EXPECT_EQ(netlist.instanceTerm(survivor_pin).instance, survivor);
+  EXPECT_EQ(netlist.instanceTerm(survivor_pin).master_term, input_term);
+  EXPECT_EQ(netlist.instanceTerm(survivor_pin).net, signal);
+  ASSERT_EQ(netlist.instanceTerms(signal).size(), 1u);
+  EXPECT_EQ(netlist.instanceTerms(signal).front(), survivor_pin);
   const auto replacement = netlist.createInstance(createInstance("replacement"));
-  const auto replacement_pin = netlist.findInstancePin(replacement, "A");
+  const auto replacement_pin = netlist.findInstanceTerm(replacement, "A");
   EXPECT_NE(first_pin, replacement_pin);
   const auto replacement_terms = netlist.instanceTerms(replacement);
   const auto reused_slot = std::find_if(replacement_terms.begin(), replacement_terms.end(), [first_pin](const auto id) {
@@ -337,15 +331,15 @@ TEST_F(DesignStorageTest, StoresIndependentInstanceTermEntitiesAndInvalidatesDel
   EXPECT_FALSE(registry.all_of<DesignInstanceTerm>(first_pin.entity()));
 
   netlist.rebuildNameIndexes();
-  netlist.validateRestoredInstancePins();
+  netlist.validateRestoredInstanceTerms();
   EXPECT_FALSE(netlist.contains(first_pin));
-  EXPECT_EQ(netlist.findInstancePin(survivor, "A"), survivor_pin);
-  EXPECT_EQ(netlist.instancePin(survivor_pin).instance, survivor);
-  EXPECT_EQ(netlist.instancePin(survivor_pin).master_term, input_term);
-  EXPECT_EQ(netlist.instancePin(survivor_pin).net, signal);
-  ASSERT_EQ(netlist.instancePins(signal).size(), 1u);
-  EXPECT_EQ(netlist.instancePins(signal).front(), survivor_pin);
-  EXPECT_EQ(netlist.instancePinCount(), 4u);
+  EXPECT_EQ(netlist.findInstanceTerm(survivor, "A"), survivor_pin);
+  EXPECT_EQ(netlist.instanceTerm(survivor_pin).instance, survivor);
+  EXPECT_EQ(netlist.instanceTerm(survivor_pin).master_term, input_term);
+  EXPECT_EQ(netlist.instanceTerm(survivor_pin).net, signal);
+  ASSERT_EQ(netlist.instanceTerms(signal).size(), 1u);
+  EXPECT_EQ(netlist.instanceTerms(signal).front(), survivor_pin);
+  EXPECT_EQ(netlist.instanceTermCount(), 4u);
 }
 
 TEST_F(DesignStorageTest, ExposesInstanceTermsThroughRegistryViewsWithOptionalComponents)
@@ -422,7 +416,7 @@ TEST_F(DesignStorageTest, RejectsBrokenNetlistReferencesAndManagedFieldUpdates)
   netlist.updateInstance(instance, replacement);
   EXPECT_EQ(netlist.findInstance("u1"), DesignInstanceId{});
   EXPECT_EQ(netlist.findInstance("u1_new"), instance);
-  EXPECT_TRUE(netlist.findInstancePin(instance, "A"));
+  EXPECT_TRUE(netlist.findInstanceTerm(instance, "A"));
 
   EXPECT_TRUE(netlist.destroyNet(net));
   EXPECT_TRUE(netlist.destroyInstance(instance));
@@ -435,13 +429,13 @@ TEST_F(DesignStorageTest, FindsInstancePinsByIndexedMasterTermNameAfterMasterTer
       output_term, LibraryMasterTerm{.name = "Z", .direction = LibraryMasterTermDirection::kOutput});
   const auto instance = netlist.createInstance(createInstance("u1"));
 
-  const auto a = netlist.findInstancePin(instance, input_term);
+  const auto a = netlist.findInstanceTerm(instance, input_term);
   ASSERT_TRUE(a);
-  EXPECT_EQ(netlist.instancePin(a).master_term, input_term);
-  EXPECT_FALSE(netlist.findInstancePin(instance, "Y"));
-  const auto z = netlist.findInstancePin(instance, "Z");
+  EXPECT_EQ(netlist.instanceTerm(a).master_term, input_term);
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "Y"));
+  const auto z = netlist.findInstanceTerm(instance, "Z");
   ASSERT_TRUE(z);
-  EXPECT_EQ(netlist.instancePin(z).master_term, output_term);
+  EXPECT_EQ(netlist.instanceTerm(z).master_term, output_term);
 }
 
 TEST_F(DesignStorageTest, UsesRenamedMasterTermWithoutMovingInstancePin)
@@ -451,18 +445,18 @@ TEST_F(DesignStorageTest, UsesRenamedMasterTermWithoutMovingInstancePin)
   const auto instance = netlist.createInstance(createInstance("u1"));
   const auto& initial_terms = registry.get<const DesignInstanceTerms>(instance.entity());
   ASSERT_EQ(initial_terms.values.size(), 2u);
-  const auto output_pin = netlist.findInstancePin(instance, "Y");
+  const auto output_pin = netlist.findInstanceTerm(instance, "Y");
   ASSERT_TRUE(output_pin);
   const auto* const original_term = &registry.get<const DesignInstanceTerm>(output_pin.entity());
 
   library.masterTermStorage().updateMasterTerm(
       output_term, LibraryMasterTerm{.name = "Z", .direction = LibraryMasterTermDirection::kOutput});
-  EXPECT_FALSE(netlist.findInstancePin(instance, "Y"));
-  EXPECT_EQ(netlist.findInstancePin(instance, "Z"), output_pin);
-  netlist.validateRestoredInstancePins();
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "Y"));
+  EXPECT_EQ(netlist.findInstanceTerm(instance, "Z"), output_pin);
+  netlist.validateRestoredInstanceTerms();
   EXPECT_EQ(&registry.get<const DesignInstanceTerm>(output_pin.entity()), original_term);
   EXPECT_EQ(netlist.findInstanceTermData(instance, "Z"), &netlist.instanceTerm(output_pin));
-  EXPECT_EQ(netlist.findInstancePin(instance, "Z"), output_pin);
+  EXPECT_EQ(netlist.findInstanceTerm(instance, "Z"), output_pin);
 }
 
 TEST_F(DesignStorageTest, IgnoresDeletedAndReusedMasterTermHandles)
@@ -470,23 +464,23 @@ TEST_F(DesignStorageTest, IgnoresDeletedAndReusedMasterTermHandles)
   auto& netlist = design.netlistStorage();
   auto& master_terms = library.masterTermStorage();
   const auto instance = netlist.createInstance(createInstance("u1"));
-  const auto old_input = netlist.findInstancePin(instance, "A");
-  const auto output = netlist.findInstancePin(instance, "Y");
+  const auto old_input = netlist.findInstanceTerm(instance, "A");
+  const auto output = netlist.findInstanceTerm(instance, "Y");
   ASSERT_TRUE(old_input);
   ASSERT_TRUE(output);
   ASSERT_TRUE(master_terms.destroyMasterTerm(input_term));
-  EXPECT_FALSE(netlist.findInstancePin(instance, "A"));
-  EXPECT_FALSE(netlist.findInstancePin(instance, input_term));
-  EXPECT_EQ(netlist.findInstancePin(instance, "Y"), output);
-  EXPECT_EQ(netlist.instancePin(old_input).master_term, input_term);
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "A"));
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, input_term));
+  EXPECT_EQ(netlist.findInstanceTerm(instance, "Y"), output);
+  EXPECT_EQ(netlist.instanceTerm(old_input).master_term, input_term);
   const auto new_input = master_terms.createMasterTerm(master, {.name = "A"});
   EXPECT_NE(new_input, input_term);
-  EXPECT_FALSE(netlist.findInstancePin(instance, "A"));
-  EXPECT_FALSE(netlist.findInstancePin(instance, new_input));
-  EXPECT_EQ(netlist.findInstancePin(instance, "Y"), output);
-  EXPECT_EQ(netlist.instancePinCount(), 2u);
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "A"));
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, new_input));
+  EXPECT_EQ(netlist.findInstanceTerm(instance, "Y"), output);
+  EXPECT_EQ(netlist.instanceTermCount(), 2u);
   EXPECT_TRUE(netlist.destroyInstance(instance));
-  EXPECT_EQ(netlist.instancePinCount(), 0u);
+  EXPECT_EQ(netlist.instanceTermCount(), 0u);
 }
 
 TEST_F(DesignStorageTest, FindsPinOrdinalsAfterMasterTermsAreFinalized)
@@ -497,17 +491,17 @@ TEST_F(DesignStorageTest, FindsPinOrdinalsAfterMasterTermsAreFinalized)
       master, LibraryMasterTerm{.name = "NEW", .direction = LibraryMasterTermDirection::kInput});
   ASSERT_TRUE(terms.destroyMasterTerm(input_term));
   const auto instance = netlist.createInstance(createInstance("u1"));
-  const auto output_pin = netlist.findInstancePin(instance, "Y");
-  const auto added_pin = netlist.findInstancePin(instance, "NEW");
+  const auto output_pin = netlist.findInstanceTerm(instance, "Y");
+  const auto added_pin = netlist.findInstanceTerm(instance, "NEW");
   ASSERT_TRUE(output_pin);
   ASSERT_TRUE(added_pin);
-  EXPECT_FALSE(netlist.findInstancePin(instance, "A"));
-  EXPECT_FALSE(netlist.findInstancePin(instance, "MISSING"));
-  EXPECT_EQ(netlist.instancePin(output_pin).master_term, output_term);
-  EXPECT_EQ(netlist.instancePin(added_pin).master_term, added);
-  ASSERT_EQ(netlist.instancePins(instance).size(), 2u);
-  EXPECT_EQ(netlist.instancePins(instance)[0], output_pin);
-  EXPECT_EQ(netlist.instancePins(instance)[1], added_pin);
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "A"));
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "MISSING"));
+  EXPECT_EQ(netlist.instanceTerm(output_pin).master_term, output_term);
+  EXPECT_EQ(netlist.instanceTerm(added_pin).master_term, added);
+  ASSERT_EQ(netlist.instanceTerms(instance).size(), 2u);
+  EXPECT_EQ(netlist.instanceTerms(instance)[0], output_pin);
+  EXPECT_EQ(netlist.instanceTerms(instance)[1], added_pin);
 }
 
 TEST_F(DesignStorageTest, ReturnsNoPinForMasterWithoutTerms)
@@ -515,8 +509,8 @@ TEST_F(DesignStorageTest, ReturnsNoPinForMasterWithoutTerms)
   auto& netlist = design.netlistStorage();
   const auto empty_master = library.cellMasterStorage().createCellMaster(LibraryCellMaster{.name = "EMPTY"});
   const auto instance = netlist.createInstance(DesignInstance{.name = "empty", .master = empty_master});
-  EXPECT_TRUE(netlist.instancePins(instance).empty());
-  EXPECT_FALSE(netlist.findInstancePin(instance, "A"));
+  EXPECT_TRUE(netlist.instanceTerms(instance).empty());
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "A"));
 }
 
 TEST_F(DesignStorageTest, KeepsInstancePinPointersAndRelationsAcrossOtherInstanceDeletionAndUpdate)
@@ -525,7 +519,7 @@ TEST_F(DesignStorageTest, KeepsInstancePinPointersAndRelationsAcrossOtherInstanc
   const auto& registry = design.designRegistry().registry();
   const auto first = netlist.createInstance(createInstance("first"));
   const auto second = netlist.createInstance(createInstance("second"));
-  const auto pin = netlist.findInstancePin(second, "A");
+  const auto pin = netlist.findInstanceTerm(second, "A");
   const auto net = netlist.createNet(DesignNet{.name = "n1"});
   ASSERT_TRUE(pin);
   netlist.connect(pin, net);
@@ -534,32 +528,32 @@ TEST_F(DesignStorageTest, KeepsInstancePinPointersAndRelationsAcrossOtherInstanc
   const auto* const registry_pin = &registry.get<const DesignInstanceTerm>(pin.entity());
   EXPECT_EQ(cached_pin, &netlist.instanceTerm(pin));
   EXPECT_EQ(cached_pin, registry_pin);
-  EXPECT_EQ(netlist.instancePin(pin).instance, second);
-  EXPECT_EQ(netlist.instancePin(pin).master_term, input_term);
-  EXPECT_EQ(netlist.instancePin(pin).net, net);
-  EXPECT_EQ(netlist.findInstancePin(second, "A"), pin);
+  EXPECT_EQ(netlist.instanceTerm(pin).instance, second);
+  EXPECT_EQ(netlist.instanceTerm(pin).master_term, input_term);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, net);
+  EXPECT_EQ(netlist.findInstanceTerm(second, "A"), pin);
 
   ASSERT_TRUE(netlist.destroyInstance(first));
   EXPECT_EQ(netlist.instanceCount(), 1u);
-  EXPECT_EQ(netlist.findInstancePin(second, "A"), pin);
-  EXPECT_EQ(&netlist.instancePin(pin), cached_pin);
+  EXPECT_EQ(netlist.findInstanceTerm(second, "A"), pin);
+  EXPECT_EQ(&netlist.instanceTerm(pin), cached_pin);
   EXPECT_EQ(&registry.get<const DesignInstanceTerm>(pin.entity()), registry_pin);
-  EXPECT_EQ(netlist.instancePin(pin).instance, second);
-  EXPECT_EQ(netlist.instancePin(pin).master_term, input_term);
-  EXPECT_EQ(netlist.instancePin(pin).net, net);
-  ASSERT_EQ(netlist.instancePins(net).size(), 1u);
-  EXPECT_EQ(netlist.instancePins(net).front(), pin);
+  EXPECT_EQ(netlist.instanceTerm(pin).instance, second);
+  EXPECT_EQ(netlist.instanceTerm(pin).master_term, input_term);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, net);
+  ASSERT_EQ(netlist.instanceTerms(net).size(), 1u);
+  EXPECT_EQ(netlist.instanceTerms(net).front(), pin);
 
   netlist.updateInstance(second, createInstance("second_renamed"));
   EXPECT_EQ(netlist.findInstance("second_renamed"), second);
-  EXPECT_EQ(netlist.findInstancePin(second, "A"), pin);
-  EXPECT_EQ(&netlist.instancePin(pin), cached_pin);
+  EXPECT_EQ(netlist.findInstanceTerm(second, "A"), pin);
+  EXPECT_EQ(&netlist.instanceTerm(pin), cached_pin);
   EXPECT_EQ(&registry.get<const DesignInstanceTerm>(pin.entity()), registry_pin);
-  EXPECT_EQ(netlist.instancePin(pin).instance, second);
-  EXPECT_EQ(netlist.instancePin(pin).master_term, input_term);
-  EXPECT_EQ(netlist.instancePin(pin).net, net);
-  ASSERT_EQ(netlist.instancePins(net).size(), 1u);
-  EXPECT_EQ(netlist.instancePins(net).front(), pin);
+  EXPECT_EQ(netlist.instanceTerm(pin).instance, second);
+  EXPECT_EQ(netlist.instanceTerm(pin).master_term, input_term);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, net);
+  ASSERT_EQ(netlist.instanceTerms(net).size(), 1u);
+  EXPECT_EQ(netlist.instanceTerms(net).front(), pin);
 }
 
 TEST_F(DesignStorageTest, FindsInstancePinsAfterRemovingMasterTermBeforeInstanceCreation)
@@ -568,10 +562,10 @@ TEST_F(DesignStorageTest, FindsInstancePinsAfterRemovingMasterTermBeforeInstance
   ASSERT_TRUE(library.masterTermStorage().destroyMasterTerm(input_term));
   const auto instance = netlist.createInstance(createInstance("u1"));
 
-  EXPECT_FALSE(netlist.findInstancePin(instance, "A"));
-  const auto y = netlist.findInstancePin(instance, "Y");
+  EXPECT_FALSE(netlist.findInstanceTerm(instance, "A"));
+  const auto y = netlist.findInstanceTerm(instance, "Y");
   ASSERT_TRUE(y);
-  EXPECT_EQ(netlist.instancePin(y).master_term, output_term);
+  EXPECT_EQ(netlist.instanceTerm(y).master_term, output_term);
 }
 
 TEST_F(DesignStorageTest, RejectsInvalidNetlistEnums)
@@ -582,9 +576,9 @@ TEST_F(DesignStorageTest, RejectsInvalidNetlistEnums)
   instance.placement_status = static_cast<DesignPlacementStatus>(255);
   EXPECT_THROW((void) netlist.createInstance(instance), std::invalid_argument);
 
-  auto io = DesignIoPin{.name = "IN"};
-  io.direction = static_cast<DesignIoPinDirection>(255);
-  EXPECT_THROW((void) netlist.createIoPin(io), std::invalid_argument);
+  auto io = DesignBlockTerm{.name = "IN"};
+  io.direction = static_cast<DesignBlockTermDirection>(255);
+  EXPECT_THROW((void) netlist.createBlockTerm(io), std::invalid_argument);
 
   auto net = DesignNet{.name = "n1"};
   net.source = static_cast<DesignNetSource>(255);
@@ -595,7 +589,7 @@ TEST_F(DesignStorageTest, StoresComponentConstraintsAndNetNonDefaultRule)
 {
   auto& constraints = design.constraintStorage();
   const auto region = constraints.createRegion(
-      DesignRegionInput{.name = "FENCE", .type = DesignRegionType::kFence, .rectangles = {{0, 0, 1000, 1000}}});
+      DesignRegion{.name = "FENCE", .type = DesignRegionType::kFence, .rectangles = {{0, 0, 1000, 1000}}});
 
   auto named = createInstance("named");
   named.flags
@@ -619,16 +613,14 @@ TEST_F(DesignStorageTest, StoresComponentConstraintsAndNetNonDefaultRule)
   EXPECT_EQ(stored_named.route_halo.distance, 50);
   const auto stored_bounds = design.netlistStorage().instance(bounded_id).region_bounds;
   ASSERT_EQ(stored_bounds.size(), 2u);
-  EXPECT_EQ(design.geometryRegistry().shape(stored_bounds.front()).owner, designInstanceOwner(bounded_id));
-  EXPECT_EQ(design.geometryRegistry().get<const GeometryRectangle>(stored_bounds.front()).rectangle, region_bounds.front());
+  EXPECT_EQ(stored_bounds, (std::vector<Rect>{region_bounds.begin(), region_bounds.end()}));
   EXPECT_EQ(design.netlistStorage().net(net).non_default_rule, non_default_rule);
   EXPECT_FALSE(constraints.destroyRegion(region));
 
   EXPECT_TRUE(design.netlistStorage().destroyNet(net));
   EXPECT_TRUE(design.netlistStorage().destroyInstance(named_id));
   EXPECT_TRUE(design.netlistStorage().destroyInstance(bounded_id));
-  EXPECT_FALSE(design.geometryRegistry().contains(stored_bounds.front()));
-  EXPECT_FALSE(design.geometryRegistry().contains(stored_bounds.back()));
+  EXPECT_FALSE(design.netlistStorage().contains(bounded_id));
   EXPECT_TRUE(constraints.destroyRegion(region));
 }
 
@@ -647,6 +639,34 @@ TEST_F(DesignStorageTest, PreservesZeroDistanceRouteHaloAndRejectsNegativeDistan
   instance.name = "negative_route_halo";
   instance.route_halo.distance = -1;
   EXPECT_THROW((void) design.netlistStorage().createInstance(instance), std::invalid_argument);
+}
+
+TEST_F(DesignStorageTest, InlineRegionValuesSurviveMetadataUpdatesAndRejectInvalidReplacement)
+{
+  auto& netlist = design.netlistStorage();
+  auto instance = createInstance("bounded_values");
+  instance.flags = DesignInstanceFlag::kHasRegionBounds;
+  instance.region_bounds = {{100, 200, 300, 400}, {500, 600, 700, 800}};
+  const auto bounds = instance.region_bounds;
+  const auto id = netlist.createInstance(instance);
+
+  auto metadata = createInstance("bounded_renamed");
+  metadata.origin = {70, 80};
+  netlist.updateInstance(id, metadata);
+  EXPECT_EQ(netlist.instance(id).name, "bounded_renamed");
+  EXPECT_EQ(netlist.instance(id).origin, (Point{70, 80}));
+  EXPECT_EQ(netlist.instance(id).region_bounds, bounds);
+  EXPECT_NE(netlist.instance(id).flags & DesignInstanceFlag::kHasRegionBounds, 0u);
+
+  auto invalid = netlist.instance(id);
+  invalid.name = "rejected";
+  invalid.region_bounds = {{100, 200, 100, 400}};
+  const auto epoch = design.routingStorage().geometryEpoch();
+  EXPECT_THROW(netlist.updateInstance(id, invalid), std::invalid_argument);
+  EXPECT_FALSE(netlist.findInstance("rejected"));
+  EXPECT_EQ(netlist.findInstance("bounded_renamed"), id);
+  EXPECT_EQ(netlist.instance(id).region_bounds, bounds);
+  EXPECT_EQ(design.routingStorage().geometryEpoch(), epoch);
 }
 
 TEST_F(DesignStorageTest, RejectsInconsistentComponentConstraintAndNetNdrFields)

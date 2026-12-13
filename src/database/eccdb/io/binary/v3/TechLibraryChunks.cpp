@@ -3,10 +3,11 @@
 #include "binary/v3/Projection.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "library/LibraryStore.h"
 #include "tech/TechStore.h"
-#include "tech/common/TechRuleRelations.h"
+#include "tech/TechRuleRelations.h"
 #include "tech/cut_layer/model/CutRuleComponents.h"
 #include "tech/cut_layer/model/CutRuleIds.h"
 #include "tech/routing_layer/model/RoutingRuleComponents.h"
@@ -37,17 +38,14 @@ int32_t minimumSpacing(const TechRegistry::registry_type& reg, TechEntity entity
   return minimum;
 }
 
-void appendViaRects(const TechStore& tech, const TechViaGeometry& geometry, Point origin, std::vector<LayerRectPod>& boxes)
+void appendViaRects(const TechViaGeometry& geometry, Point origin, std::vector<LayerRectPod>& boxes)
 {
-  const auto append = [&](TechLayerId layer, const auto& ids) {
-    for (auto id : ids) {
-      const auto b = tech.geometryStorage().bounds(id);
-      const auto add = [](int32_t a, int32_t b) {
-        return static_cast<int32_t>(std::clamp(int64_t{a} + b, int64_t{INT32_MIN}, int64_t{INT32_MAX}));
-      };
-      boxes.push_back({{add(b.ll_x, origin.x), add(b.ll_y, origin.y), add(b.ur_x, origin.x), add(b.ur_y, origin.y)},
-                       id32(layer), 0});
-    }
+  const auto append = [&](TechLayerId layer, const PlanarGeometry& values) {
+    const auto appendBounds = [&](Rect bounds) {
+      boxes.push_back({rect(bounds.offset(origin.x, origin.y)), id32(layer), 0});
+    };
+    for (const auto rectangle : values.rects) appendBounds(rectangle);
+    for (const auto& polygon : values.polygons) appendBounds(polygon.bounds());
   };
   append(geometry.bottom_layer.layer(), geometry.bottom_geometry);
   append(TechLayerId{geometry.cut_layer.entity()}, geometry.cut_geometry);
@@ -65,24 +63,19 @@ struct MasterGeometry
   std::vector<LayerPolygonPod> polygons;
   std::vector<PointPod> points;
 
-  void append(const LibraryStore& library, const TechStore& tech, const auto& clauses, std::span<const GeometryShapeId> vias)
+  void append(const TechStore& tech, const auto& clauses, std::span<const LibraryViaPlacement> vias)
   {
-    const auto& storage = library.geometryStorage();
     for (const auto& clause : clauses) {
-      for (const auto id : clause.geometry) {
-        const auto layer = id32(clause.layer);
-        if (const auto* shape = library.geometryRegistry().tryGet<const GeometryPolygon>(id)) {
-          polygons.push_back({layer, count32(points.size()), count32(shape->points.size()), 0});
-          for (auto point : shape->points) points.push_back({point.x, point.y});
-        } else {
-          rectangles.push_back({rect(storage.rectangle(id).rectangle), layer, 0});
-        }
+      const auto layer = id32(clause.layer);
+      for (const auto& rectangle : clause.geometry.rects) rectangles.push_back({rect(rectangle), layer, 0});
+      for (const auto& polygon : clause.geometry.polygons) {
+        polygons.push_back({layer, count32(points.size()), count32(polygon.points.size()), 0});
+        for (const auto point : polygon.points) points.push_back({point.x, point.y});
       }
     }
-    for (const auto id : vias) {
-      const auto& via = library.geometryRegistry().get<const LibraryViaPlacement>(id);
+    for (const auto& via : vias) {
       const auto& geometry = tech.techRegistry().registry().get<const TechViaGeometry>(via.via.entity());
-      appendViaRects(tech, geometry, via.origin, rectangles);
+      appendViaRects(geometry, via.origin, rectangles);
     }
   }
 };
@@ -139,7 +132,7 @@ void encodeTech(std::vector<BinaryV3Chunk>& chunks, const TechStore& tech, Symbo
   std::vector<LayerRectPod> boxes;
   for (auto [entity, via, geometry] : registry.view<const TechViaMaster, const TechViaGeometry>().each()) {
     const auto first = count32(boxes.size());
-    appendViaRects(tech, geometry, {}, boxes);
+    appendViaRects(geometry, {}, boxes);
     vias.push_back({id32(TechViaMasterId{entity}), symbol(symbols, via.name), first, count32(boxes.size() - first), via.flags, 0});
   }
   ChunkBuilder via_chunk(sizeof(TechViasHeader));
@@ -186,7 +179,7 @@ LibraryIndices encodeLibrary(std::vector<BinaryV3Chunk>* chunks, const LibrarySt
       if (chunks) {
         for (const auto port : value.ports) {
           const auto& payload = registry.get<const LibraryMasterPort>(port.entity());
-          geometry.append(library, tech, payload.layer_clauses, payload.vias);
+          geometry.append(tech, payload.layer_clauses, payload.vias);
         }
       }
       terms.push_back({id64(term), symbol(symbols, value.name), rect_first, count32(geometry.rectangles.size() - rect_first),
@@ -197,7 +190,7 @@ LibraryIndices encodeLibrary(std::vector<BinaryV3Chunk>* chunks, const LibrarySt
     row.obs_first = count32(geometry.rectangles.size());
     row.polygon_first = count32(geometry.polygons.size());
     if (const auto* obs = registry.try_get<const LibraryMasterObs>(entity); chunks && obs) {
-      geometry.append(library, tech, obs->layer_clauses, obs->vias);
+      geometry.append(tech, obs->layer_clauses, obs->vias);
     }
     row.obs_count = count32(geometry.rectangles.size() - row.obs_first);
     row.polygon_count = count32(geometry.polygons.size() - row.polygon_first);
@@ -212,7 +205,9 @@ LibraryIndices encodeLibrary(std::vector<BinaryV3Chunk>* chunks, const LibrarySt
     ChunkBuilder masters_chunk(sizeof(LibMastersHeader));
     const LibMastersHeader header{masters_chunk.table(masters), masters_chunk.table(terms), masters_chunk.table(geometry.rectangles),
                                   masters_chunk.table(geometry.polygons), masters_chunk.table(geometry.points), masters_chunk.append(archive)};
-    chunks->push_back(masters_chunk.finish(kLibMastersPod, sizeof(CellMasterPod), header));
+    auto chunk = masters_chunk.finish(kLibMastersPod, sizeof(CellMasterPod), header);
+    chunk.entry.schema_minor = kLibMastersOwnerValuesMinor;
+    chunks->push_back(std::move(chunk));
   }
   return indices;
 }

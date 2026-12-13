@@ -6,6 +6,7 @@ include(GoogleTest)
 
 set(_eccdb_design_test_sources
   NativeAccessTest.cpp
+  StorageHeaderDependenciesTest.cpp
   ConnectivityServiceTest.cpp
   InstanceServiceTest.cpp
   ConstraintServiceTest.cpp
@@ -18,11 +19,13 @@ set(_eccdb_design_test_sources
   SymbolTableTest.cpp
   DesignPinAccessStorageTest.cpp
   DesignRouteShapeTest.cpp
+  RouteViaArrayTest.cpp
   CompactWireBufferTest.cpp
   RoutingViaServiceTest.cpp
   RoutingRouteServiceTest.cpp
   RoutingServiceTest.cpp
   PhysicalDesignServiceTest.cpp
+  LibraryOwnerGeometryTest.cpp
   RoutingPinAccessServiceTest.cpp
   DesignRoutingConstraintStorageTest.cpp
 )

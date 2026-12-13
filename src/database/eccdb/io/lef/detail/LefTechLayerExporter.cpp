@@ -8,7 +8,7 @@
 
 #include "antenna/AntennaService.h"
 #include "lef/detail/TechLefWriter.h"
-#include "tech/common/TechLayerAntennaComponents.h"
+#include "tech/antenna/TechLayerAntennaComponents.h"
 
 namespace eccdb::lef_export_detail {
 

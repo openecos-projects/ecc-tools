@@ -12,8 +12,6 @@
 #include <vector>
 
 #include "design/DesignStore.h"
-#include "design/geometry/DesignGeometryStorage.h"
-#include "design/guide/storage/DesignGuideStorage.h"
 #include "design/netlist/storage/DesignNetlistStorage.h"
 #include "design/pin_access/storage/DesignPinAccessStorage.h"
 #include "design/routing/storage/DesignRoutingStorage.h"
@@ -170,10 +168,8 @@ bool ConnectivityService::deleteNet(DesignNetId net)
   auto& store = design();
   auto& netlist = store.netlistStorage();
   auto& routing = store.routingStorage();
-  auto& geometry = store.geometryStorage();
-  auto& guides = store.guideStorage();
 
-  const auto instance_terms = netlist.resolvedInstancePins(net);
+  const auto instance_terms = netlist.resolvedInstanceTerms(net);
   std::vector<DesignInstanceId> changed_instances;
   changed_instances.reserve(instance_terms.size());
   for (const auto term : instance_terms) {
@@ -182,12 +178,6 @@ bool ConnectivityService::deleteNet(DesignNetId net)
   sortAndUnique(changed_instances);
 
   const auto wires = routing.wires(net);
-  std::vector<GeometryShapeId> standalone_shapes;
-  if (const auto* standalone = routing.netGeometry(net); standalone != nullptr) {
-    standalone_shapes = standalone->shapes;
-  }
-  const bool has_guides = guides.hasGuides(net);
-  const bool has_tracks = guides.hasTrackAssignments(net);
   const std::array nets{net};
   const auto domains = DatabaseChangeDomain::kConnectivity | DatabaseChangeDomain::kRouting | DatabaseChangeDomain::kGeometry;
   const DatabaseChange change{.domains = domains, .instances = changed_instances, .nets = nets};
@@ -199,15 +189,7 @@ bool ConnectivityService::deleteNet(DesignNetId net)
   for (const auto wire : wires) {
     static_cast<void>(routing.destroyWire(wire));
   }
-  for (const auto shape : standalone_shapes) {
-    static_cast<void>(geometry.destroy(shape));
-  }
-  if (has_guides) {
-    guides.clearGuides(net);
-  }
-  if (has_tracks) {
-    guides.clearTrackAssignments(net);
-  }
+  routing.clearNetGeometry(net);
   if (!netlist.destroyNet(net)) {
     throw std::logic_error("connectivity service could not remove a prepared design net");
   }
@@ -462,7 +444,7 @@ void ConnectivityService::disconnectAll(DesignNetId net)
   const auto write = _context.writeGuard();
   ensureNet(net);
   auto& netlist = design().netlistStorage();
-  const auto instance_terms = netlist.resolvedInstancePins(net);
+  const auto instance_terms = netlist.resolvedInstanceTerms(net);
   const auto block_terms = netlist.blockTerms(net);
   if (instance_terms.empty() && block_terms.empty() && netlist.specialNetWildcard(net) == nullptr) {
     return;
@@ -496,7 +478,7 @@ void ConnectivityService::replaceNetConnections(DesignNetId net,
 
   const bool special = netlist.isSpecialNet(net);
   ensureMustJoinReplacement(netlist, net, instance_terms, block_terms);
-  const auto current_instance_terms = netlist.resolvedInstancePins(net);
+  const auto current_instance_terms = netlist.resolvedInstanceTerms(net);
   const auto current_block_terms = netlist.blockTerms(net);
   const bool same_instance_terms = current_instance_terms.size() == instance_terms.size()
                                    && std::equal(current_instance_terms.begin(), current_instance_terms.end(), instance_terms.begin());
@@ -548,7 +530,7 @@ void ConnectivityService::replaceNetConnections(DesignNetId net,
   notifyAfter(connectionDomains(!current_block_terms.empty() || !block_terms.empty()), changed_instances, changed_nets);
 }
 
-DesignBlockTermId ConnectivityService::createBlockTerm(DesignBlockTerm term, std::vector<DesignBlockPinInput> pins)
+DesignBlockTermId ConnectivityService::createBlockTerm(DesignBlockTerm term, std::vector<DesignBlockPin> pins)
 {
   const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();

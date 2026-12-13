@@ -12,11 +12,13 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "design/DesignStore.h"
+#include "design/GeometryTransform.h"
 #include "binary/BinaryDatabaseExporter.h"
 #include "def/DefDesignExporter.h"
 #include "binary/BinaryDatabaseImporter.h"
@@ -26,6 +28,11 @@
 #include "DesignSemanticSnapshot.h"
 #include "library/LibraryStore.h"
 #include "binary/BinaryFormat.h"
+#include "binary/BinaryArchive.h"
+#include "binary/BinarySchema.h"
+#include "binary/v3/BinaryV3Archive.h"
+#include "binary/v3/ArchiveSection.h"
+#include "binary/v3/Projection.h"
 #include "tech/TechStore.h"
 
 namespace eccdb {
@@ -155,9 +162,10 @@ struct DesignFixture
 {
   TemporaryFile lef{"input", ".lef", kLef};
   TemporaryFile def{"input", ".def", kDef};
-  TechStore technology;
-  LibraryStore library{technology.techRegistry()};
-  DesignStore design{technology.techRegistry(), library.libraryRegistry()};
+  ChipSession session;
+  TechStore& technology = session.technology();
+  LibraryStore& library = session.library();
+  DesignStore& design = session.design();
 
   DesignFixture()
   {
@@ -170,6 +178,319 @@ struct DesignFixture
     }
   }
 };
+
+struct OwnerFixture
+{
+  DesignFixture source;
+  TemporaryFile v3_baseline{"owner-v3-baseline", ".edb"};
+  DesignRegionId region;
+  DesignBlockageId blockage;
+  DesignFillId fill;
+  DesignViaId via;
+  DesignBlockPinId block_pin;
+
+  OwnerFixture()
+  {
+    auto& design = source.design;
+    const auto layer = TechRoutingLayerId{source.technology.findLayer("M1").entity()};
+    const auto component = design.netlistStorage().findInstance("u1");
+    const auto net = design.netlistStorage().findRegularNet("n1");
+    const auto upper_layer = TechRoutingLayerId{source.technology.findLayer("M2").entity()};
+    const auto cut_layer = source.technology.findLayer("V1");
+    region = design.constraintStorage().findRegion("FENCE");
+    blockage = design.constraintStorage().blockages().front();
+    fill = design.fillStorage().fills().front();
+    design.constraintStorage().updateRegion(region,
+        {.name = "FENCE", .type = DesignRegionType::kGuide, .rectangles = {{0, 0, 100, 200}, {300, 400, 500, 600}}});
+    design.constraintStorage().updateBlockage(blockage,
+        {.kind = DesignBlockageKind::kRouting,
+         .flags = DesignBlockageFlag::kHasLayer | DesignBlockageFlag::kHasComponent
+                  | DesignBlockageFlag::kHasDesignRuleWidth | DesignBlockageFlag::kHasMask,
+         .layer = layer, .component = component, .design_rule_width = 13, .mask = 1,
+         .geometry = {.rects = {{700, 800, 900, 1000}},
+         .polygons = {Polygon{{{1000, 1100}, {1200, 1100}, {1200, 1300}, {1000, 1300}}}}}});
+    design.fillStorage().updateFill(fill,
+        {.layer = TechLayerId{layer.entity()}, .flags = DesignFillFlag::kHasMask | DesignFillFlag::kOpc, .mask = 1,
+         .geometry = {.rects = {{1400, 1500, 1600, 1700}, {1700, 1800, 1900, 1950}}}});
+    design.floorplanStorage().setCoreArea(
+        {.boundary = {{20, 20}, {1800, 20}, {1800, 1600}, {1600, 1600}, {1600, 1800}, {20, 1800}}});
+    auto instance = design.netlistStorage().instance(component);
+    instance.flags |= DesignInstanceFlag::kHasRegionBounds;
+    instance.region_bounds = {{40, 50, 60, 70}, {80, 90, 100, 110}};
+    design.netlistStorage().updateInstance(component, std::move(instance));
+    design.guideStorage().replaceGuides(net,
+        {{.box = {110, 120, 130, 140}, .layer = layer, .via_layer = upper_layer,
+          .flags = DesignRouteGuideFlag::kCongested | DesignRouteGuideFlag::kConnectedToTerm},
+         {.box = {150, 160, 180, 190}, .layer = upper_layer, .via_layer = layer,
+          .flags = DesignRouteGuideFlag::kJumper}});
+    design.guideStorage().replaceTrackAssignments(net,
+        {{.layer = layer, .box = {100, 200, 900, 200}}, {.layer = upper_layer, .box = {300, 100, 300, 800}},
+         {.layer = layer, .box = {100, 200, 900, 200}}});
+    via = design.routingStorage().findVia("LOCAL12");
+    design.routingStorage().updateVia(via,
+        {.name = "LOCAL12", .flags = DesignViaFlag::kHasPatternName, .pattern_name = "LOCAL_PATTERN",
+         .rectangles = {{.layer = TechLayerId{layer.entity()}, .rectangle = {-80, -80, 80, 80}, .mask = 1},
+                        {.layer = cut_layer, .rectangle = {-40, -40, 40, 40}, .mask = 2},
+                        {.layer = TechLayerId{upper_layer.entity()}, .rectangle = {-90, -90, 90, 90}, .mask = 3}},
+         .polygons = {{.layer = TechLayerId{upper_layer.entity()},
+                       .points = {{-100, -70}, {70, -70}, {100, 10}, {50, 80}, {-100, 80}}, .mask = 4}}});
+    const auto term = design.netlistStorage().findBlockTerm("IN");
+    block_pin = design.netlistStorage().blockPins(term).front();
+    design.netlistStorage().updateBlockPin(block_pin,
+        {.flags = DesignBlockPinFlag::kHasPlacement, .placement_status = DesignPlacementStatus::kFixed,
+         .origin = {100, 200}, .orientation = DesignOrientation::kFE,
+         .rectangles = {{.layer = TechLayerId{layer.entity()}, .rectangle = {-25, -35, 25, 35},
+                         .flags = DesignPinShapeFlag::kHasMask | DesignPinShapeFlag::kHasSpacing, .mask = 2, .spacing = 7},
+                        {.layer = TechLayerId{upper_layer.entity()}, .rectangle = {40, 50, 60, 80},
+                         .flags = DesignPinShapeFlag::kHasDesignRuleWidth, .design_rule_width = 9}},
+         .polygons = {{.layer = TechLayerId{upper_layer.entity()},
+                       .points = {{-20, -10}, {40, -10}, {40, 20}, {10, 40}, {-20, 20}},
+                       .flags = DesignPinShapeFlag::kHasMask | DesignPinShapeFlag::kHasDesignRuleWidth,
+                       .mask = 3, .design_rule_width = 11}},
+         .vias = {{.tech_via = source.technology.viaMasterStorage().findViaMaster("VIA12"), .origin = {6, 7},
+                   .flags = DesignPinViaFlag::kHasMask, .top_mask = 1, .cut_mask = 2, .bottom_mask = 3},
+                  {.design_via = via, .origin = {-20, 30}, .flags = DesignPinViaFlag::kHasMask,
+                   .top_mask = 4, .cut_mask = 5, .bottom_mask = 6}}});
+    const auto special_net = design.netlistStorage().findSpecialNet("VDD");
+    auto& routing = design.routingStorage();
+    static_cast<void>(routing.appendNetShape(special_net,
+        DesignNetRectangle{.layer = layer, .rectangle = {100, 300, 200, 400}, .route_status = DesignWireStatus::kFixed,
+                           .flags = DesignNetGeometryFlag::kHasMask | DesignNetGeometryFlag::kHasShape,
+                           .mask = 2, .shape = "RING"}));
+    static_cast<void>(routing.appendNetShape(special_net,
+        DesignNetPolygon{.layer = upper_layer, .points = {{300, 300}, {500, 300}, {500, 450}, {400, 500}, {300, 450}},
+                         .route_status = DesignWireStatus::kShield, .flags = DesignNetGeometryFlag::kHasShape,
+                         .shield_net = "VSS", .shape = "STRIPE"}));
+    static_cast<void>(routing.appendNetShape(special_net,
+        DesignNetVia{.tech_via = source.technology.viaMasterStorage().findViaMaster("VIA12"),
+                     .origins = {{600, 700}, {800, 900}}, .orientation = DesignOrientation::kE,
+                     .route_status = DesignWireStatus::kCover,
+                     .flags = DesignNetGeometryFlag::kHasMask | DesignNetGeometryFlag::kHasShape,
+                     .top_mask = 1, .cut_mask = 2, .bottom_mask = 3, .shape = "RING"}));
+    static_cast<void>(routing.appendNetShape(special_net,
+        DesignNetVia{.design_via = via, .origins = {{1000, 1200}}, .orientation = DesignOrientation::kFN}));
+    binary_v3::BinaryV3Archive::save(v3_baseline.path(), source.session,
+                                    binary_v3::BinaryDomainKind::kBundle, {binary_v3::BinaryCodec::kNone});
+  }
+};
+
+TEST(DesignBinaryDatabaseArchiveTest, OwnerSpecialNetSnapshotsPreserveIdsAndCountersWithoutPrimitivePools)
+{
+  OwnerFixture fixture;
+  auto clean = binary_v3::BinaryV3Archive::load(fixture.v3_baseline.path());
+  auto& design = clean->design();
+  auto& routing = design.routingStorage();
+  const auto net = design.netlistStorage().findSpecialNet("VDD");
+  ASSERT_TRUE(routing.destroyNetShape(net, DesignNetShapeId{1}));
+  const auto other = design.netlistStorage().createSpecialNet(DesignNet{.name = "VSS"});
+  const auto m1 = TechRoutingLayerId{clean->technology().findLayer("M1").entity()};
+  EXPECT_EQ(routing.appendNetShape(other, DesignNetRectangle{.layer = m1, .rectangle = {10, 20, 30, 40}}).value, 0u);
+  const TemporaryFile native{"owner-specialnet-native", ".edb"};
+  BinaryDatabaseExporter::saveDesign(native.path(), design);
+  binary_detail::readBinaryFile(native.path(), binary_detail::BinaryDatabaseKind::kDesign,
+      binary_detail::kDesignSchemaVersion, [&](std::istream& input, const binary_detail::BinaryFileHeader& header) {
+    binary_detail::BinaryInputArchive archive(input, header.payload_size);
+    DesignEntityMode mode{};
+    SymbolTable::BulkData symbols;
+    archive(mode, symbols.bytes, symbols.ranges);
+    DesignRegistry::registry_type objects;
+    binary_detail::readRegistrySnapshot<DesignEntity>(objects, archive, binary_detail::DesignBinaryComponents{});
+    std::string version;
+    archive(version);
+    EXPECT_EQ(version, "5.8");
+    EXPECT_EQ(archive.byteCount(), header.payload_size);
+  });
+  auto restored = BinaryDatabaseImporter::loadDesign(native.path(), clean->technology(), clean->library());
+  const auto expect_ids = [&](DesignStore& loaded) {
+    const auto records = loaded.routingStorage().netShapes(net);
+    ASSERT_EQ(records.size(), 3u);
+    EXPECT_EQ(records[0].id.value, 0u);
+    EXPECT_EQ(records[1].id.value, 2u);
+    EXPECT_EQ(records[2].id.value, 3u);
+    EXPECT_EQ(loaded.routingStorage().netShapes(other).front().id.value, 0u);
+    EXPECT_EQ(loaded.routingStorage().appendNetShape(net, DesignNetRectangle{.layer = m1, .rectangle = {10, 20, 30, 40}}).value, 4u);
+    loaded.routingStorage().clearNetGeometry(net);
+  };
+  expect_ids(*restored);
+  BinaryDatabaseExporter::saveDesign(native.path(), *restored);
+  restored = BinaryDatabaseImporter::loadDesign(native.path(), clean->technology(), clean->library());
+  EXPECT_EQ(restored->routingStorage().appendNetShape(net, DesignNetRectangle{.layer = m1, .rectangle = {10, 20, 30, 40}}).value, 5u);
+
+  const TemporaryFile v3{"owner-specialnet-v3", ".edb"};
+  binary_v3::BinaryV3Archive::save(v3.path(), *clean, binary_v3::BinaryDomainKind::kBundle,
+                                 {binary_v3::BinaryCodec::kNone});
+  auto loaded_v3 = binary_v3::BinaryV3Archive::load(v3.path());
+  expect_ids(loaded_v3->design());
+  binary_v3::BinaryV3Archive::save(v3.path(), *loaded_v3);
+  loaded_v3 = binary_v3::BinaryV3Archive::load(v3.path());
+  EXPECT_EQ(loaded_v3->design().routingStorage().appendNetShape(
+                net, DesignNetRectangle{.layer = m1, .rectangle = {10, 20, 30, 40}}).value, 5u);
+  const auto clone = binary_v3::BinaryV3Archive::clone(*clean);
+  expect_ids(clone->design());
+
+  using namespace binary_v3;
+  using namespace binary_v3::detail;
+  BinaryV3Reader reader(fixture.v3_baseline.path());
+  const auto chunks = reader.load();
+  for (const auto& chunk : chunks) {
+    if (chunk.entry.chunk_type != static_cast<uint32_t>(BinaryV3ChunkType::kDesignGeometryPod)) continue;
+    EXPECT_EQ(chunk.entry.schema_minor, kGeometryNetValuesMinor);
+    const ChunkView view(chunk.bytes);
+    const auto header = view.at<GeometryHeader>();
+    const auto rows = view.table<GeometryPod>(header.records);
+    ASSERT_EQ(rows.size(), 4u);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      EXPECT_EQ(rows[i].id, i);
+      EXPECT_EQ(rows[i].owner_id, net.packed());
+      EXPECT_EQ(rows[i].owner_type, static_cast<uint8_t>(GeometryOwnerDomain::kDesignNet));
+    }
+    EXPECT_EQ(rows[0].flags, DesignNetGeometryFlag::kHasMask | DesignNetGeometryFlag::kHasShape);
+    EXPECT_EQ(rows[1].point_count, 5u);
+    EXPECT_EQ(rows[1].kind, static_cast<uint8_t>(GeometryShapeKind::kPolygon));
+    EXPECT_EQ(rows[2].bbox.xl, 520);
+    EXPECT_EQ(rows[2].bbox.yh, 980);
+    ArchiveInput input(view.slice(header.archive));
+    DesignRegistry::registry_type objects;
+    using Owners = binary_detail::BinaryTypeList<DesignRoot, DesignInfo, DesignDieArea, DesignCoreArea,
+        DesignNetGeometry, DesignVia, DesignNonDefaultRule, DesignNetRouteGuides, DesignNetTrackAssignments>;
+    binary_detail::readRegistrySnapshot<DesignEntity>(objects, input.archive, Owners{});
+    EXPECT_NO_THROW(input.finish());
+  }
+}
+
+// Successful load is part of the contract. Only explicit diagnostics reject
+// structurally readable snapshots with invalid business values.
+void expectDiagnostic(const ChipSession& session)
+{
+  const TemporaryFile native{"diagnostic", ".edb"};
+  const TemporaryFile v3{"diagnostic-v3", ".edb"};
+  BinaryDatabaseExporter::saveDesign(native.path(), session.design());
+  binary_v3::BinaryV3Archive::save(v3.path(), session);
+  auto restored = BinaryDatabaseImporter::loadDesign(native.path(), session.technology(), session.library());
+  auto bundle = binary_v3::BinaryV3Archive::load(v3.path());
+  EXPECT_THROW(restored->validate(), std::runtime_error);
+  EXPECT_THROW(bundle->design().validate(), std::runtime_error);
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, RejectsOutOfBoundsWireSlotDuringNativeAndV3Load)
+{
+  DesignFixture fixture;
+  auto& design = fixture.design;
+  const auto net = design.netlistStorage().findRegularNet("n1");
+  const auto wire = design.routingStorage().wires(net).front();
+  auto& stored = design.designRegistry().registry().get<DesignWire>(wire.entity());
+  stored.order.front() = wireOrder(RoutePrimitiveKind::kSegment, static_cast<uint32_t>(stored.segments.size()));
+  const TemporaryFile native{"bad-slot", ".edb"};
+  const TemporaryFile v3{"bad-slot-v3", ".edb"};
+  BinaryDatabaseExporter::saveDesign(native.path(), design);
+  binary_v3::BinaryV3Archive::save(v3.path(), fixture.session);
+  EXPECT_THROW(BinaryDatabaseImporter::loadDesign(native.path(), fixture.technology, fixture.library), std::invalid_argument);
+  EXPECT_THROW(binary_v3::BinaryV3Archive::load(v3.path()), std::invalid_argument);
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, RestoresFillOrderWithoutSortingOrRunningDiagnostics)
+{
+  OwnerFixture fixture;
+  auto& fills = fixture.source.design.fillStorage();
+  const auto last = fills.createFill(fills.fill(fixture.fill));
+  const auto order = fills.fill(last).source_order;
+  ASSERT_TRUE(fills.destroyFill(fixture.fill));
+  const TemporaryFile native{"fill-order", ".edb"};
+  BinaryDatabaseExporter::saveDesign(native.path(), fixture.source.design);
+  auto restored = BinaryDatabaseImporter::loadDesign(native.path(), fixture.source.technology, fixture.source.library);
+  auto& loaded = restored->fillStorage();
+  const auto next = loaded.createFill(loaded.fill(last));
+  EXPECT_EQ(loaded.fill(next).source_order, order + 1);
+  EXPECT_NO_THROW(restored->validate());
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, DiagnosesInvalidSpecialNetIdsOwnersCountersAndPayloads)
+{
+  OwnerFixture fixture;
+  auto clean = binary_v3::BinaryV3Archive::load(fixture.v3_baseline.path());
+  auto& design = clean->design();
+  auto& objects = design.designRegistry().registry();
+  const auto net = design.netlistStorage().findSpecialNet("VDD");
+  const auto regular = design.netlistStorage().findRegularNet("n1");
+  auto& geometry = objects.get<DesignNetGeometry>(net.entity());
+  const auto original = geometry;
+  geometry.shapes.front().id = DesignNetShapeId{};
+  expectDiagnostic(*clean);
+  geometry = original;
+  geometry.shapes[1].id = geometry.shapes[0].id;
+  expectDiagnostic(*clean);
+  geometry = original;
+  std::swap(geometry.shapes[0], geometry.shapes[1]);
+  expectDiagnostic(*clean);
+  geometry = original;
+  geometry.next_shape_id = geometry.shapes.back().id.value;
+  expectDiagnostic(*clean);
+  geometry = original;
+  std::get<DesignNetRectangle>(geometry.shapes.front().shape).mask = 0;
+  expectDiagnostic(*clean);
+  geometry = original;
+  objects.emplace<DesignNetGeometry>(regular.entity(), original);
+  expectDiagnostic(*clean);
+  objects.remove<DesignNetGeometry>(regular.entity());
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, RejectsUnknownSpecialNetRecordVariant)
+{
+  std::ostringstream output(std::ios::binary);
+  binary_detail::BinaryOutputArchive archive(output);
+  archive(uint64_t{0}, uint8_t{3});
+  archive.flush();
+  std::istringstream input(output.str(), std::ios::binary);
+  binary_detail::BinaryInputArchive decoder(input);
+  DesignNetGeometryRecord record;
+  EXPECT_THROW(decoder(record), std::runtime_error);
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, PolygonValuesKeepThePointVectorEncoding)
+{
+  const std::vector<std::vector<Point>> previous{{{3, 4}, {-7, 9}, {5, -6}, {3, 4}},
+                                                  {{20, 15}, {25, 15}, {24, 30}}};
+  const std::vector<Polygon> polygons{Polygon{previous[0]}, Polygon{previous[1]}};
+  const auto encode = [](const auto& value) {
+    std::ostringstream output(std::ios::binary);
+    binary_detail::BinaryOutputArchive archive(output);
+    archive(value);
+    archive.flush();
+    return output.str();
+  };
+  const auto legacy_bytes = encode(previous);
+  EXPECT_EQ(encode(polygons), legacy_bytes);
+  std::istringstream input(legacy_bytes, std::ios::binary);
+  binary_detail::BinaryInputArchive archive(input);
+  std::vector<Polygon> restored;
+  archive(restored);
+  EXPECT_EQ(restored, polygons);
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, DiagnosesInvalidGuideValuesInNativeAndV3Snapshots)
+{
+  DesignFixture fixture;
+  const auto net = fixture.design.netlistStorage().findRegularNet("n1");
+  const auto layer = TechRoutingLayerId{fixture.technology.findLayer("M1").entity()};
+  fixture.design.guideStorage().replaceGuides(net, {{.box = {10, 20, 30, 40}, .layer = layer}});
+  auto& guide = fixture.design.designRegistry().registry().get<DesignNetRouteGuides>(net.entity()).values.front();
+  guide.flags = 1u << 31;
+  expectDiagnostic(fixture.session);
+}
+
+TEST(DesignBinaryDatabaseArchiveTest, DiagnosesInvalidViaAndPinValuesInNativeAndV3Snapshots)
+{
+  OwnerFixture fixture;
+  auto clean = binary_v3::BinaryV3Archive::load(fixture.v3_baseline.path());
+  auto& clean_objects = clean->design().designRegistry().registry();
+  auto& rectangle = clean_objects.get<DesignVia>(fixture.via.entity()).rectangles.front();
+  const auto layer = rectangle.layer;
+  rectangle.layer = {};
+  expectDiagnostic(*clean);
+  rectangle.layer = layer;
+  clean_objects.get<DesignBlockPin>(fixture.block_pin.entity()).rectangles.front().flags |= 1u << 31;
+  expectDiagnostic(*clean);
+}
 
 TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDefSemanticsShapeRoutingAndIndexes)
 {
@@ -207,6 +528,7 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDefSemanticsShapeRoutingAndIndex
 
   auto restored = BinaryDatabaseImporter::loadDesign(binary.path(), fixture.technology, fixture.library);
 
+  EXPECT_NO_THROW(restored->validate());
   EXPECT_EQ(test::makeDesignSemanticSnapshot(*restored), expected);
   EXPECT_EQ(DefDesignExporter(*restored).exportText(), expected_def);
   EXPECT_TRUE(restored->netlistStorage().findInstance("u1"));
@@ -220,8 +542,8 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsDefSemanticsShapeRoutingAndIndex
   ASSERT_NE(wildcard, nullptr);
   ASSERT_EQ(wildcard->selectors.size(), 1u);
   EXPECT_EQ(wildcard->selectors.front().term_name, "Y");
-  EXPECT_EQ(restored->netlistStorage().resolvedInstancePins(source_power),
-            source_netlist.resolvedInstancePins(source_power));
+  EXPECT_EQ(restored->netlistStorage().resolvedInstanceTerms(source_power),
+            source_netlist.resolvedInstanceTerms(source_power));
   EXPECT_EQ(restored->routingStorage().wires(restored_regular).size(), 1u);
 
   const auto restored_instance = restored->netlistStorage().findInstance("u1");
@@ -342,8 +664,8 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsRouterGuidesTracksAndPinAccess)
   const auto term = fixture.library.masterTermStorage().findMasterTerm(master, "A");
   const auto ports = fixture.library.masterPortStorage().masterPorts(term);
   ASSERT_FALSE(ports.empty());
-  const auto pin = fixture.design.netlistStorage().findInstancePin(instance, term);
-  const auto io_pin = fixture.design.netlistStorage().findIoPin("IN");
+  const auto pin = fixture.design.netlistStorage().findInstanceTerm(instance, term);
+  const auto io_pin = fixture.design.netlistStorage().findBlockTerm("IN");
   ASSERT_TRUE(net);
   ASSERT_TRUE(instance);
   ASSERT_TRUE(pin);
@@ -372,10 +694,10 @@ TEST(DesignBinaryDatabaseArchiveTest, RoundTripsRouterGuidesTracksAndPinAccess)
 
   const auto restored_guides = restored->guideStorage().guides(net);
   ASSERT_EQ(restored_guides.size(), 1u);
-  EXPECT_EQ(restored->guideStorage().guide(restored_guides.front()).box, (Rect{0, 100, 900, 300}));
+  EXPECT_EQ(restored_guides.front().box, (Rect{0, 100, 900, 300}));
   const auto restored_assignments = restored->guideStorage().trackAssignments(net);
   ASSERT_EQ(restored_assignments.size(), 1u);
-  EXPECT_EQ(restored->guideStorage().trackAssignment(restored_assignments.front()).box, (Rect{0, 200, 900, 200}));
+  EXPECT_EQ(restored_assignments.front().box, (Rect{0, 200, 900, 200}));
   ASSERT_EQ(restored->pinAccessStorage().masterPortCandidateGroup(ports.front(), 0u).points.size(), 1u);
   EXPECT_EQ(restored->pinAccessStorage().masterPortCandidateGroup(ports.front(), 0u).points.front().point,
             (Point{10, 20}));
@@ -428,7 +750,8 @@ TEST(DesignBinaryDatabaseArchiveTest, RejectsLegacyDesignSchemas)
   const TemporaryFile binary{"legacy-design-schema", ".edb"};
   constexpr uint32_t kEmbeddedInstanceTermSchemaVersion = 12u;
   constexpr uint32_t kBeforeNetAliasesSchemaVersion = 14u;
-  for (const uint32_t schema_version : {6u, 7u, 8u, kEmbeddedInstanceTermSchemaVersion, kBeforeNetAliasesSchemaVersion}) {
+  for (const uint32_t schema_version : {6u, 7u, 8u, kEmbeddedInstanceTermSchemaVersion, kBeforeNetAliasesSchemaVersion,
+                                       15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u}) {
     binary_detail::BinaryFileHeader header;
     header.kind = binary_detail::BinaryDatabaseKind::kDesign;
     header.schema_version = schema_version;
@@ -489,7 +812,7 @@ TEST(DesignBinaryDatabaseArchiveTest, LargeIspd19ShapeRoutingReachesByteExactFix
   const auto actual_statistics = restored->routingStorage().routingStatistics();
   EXPECT_EQ(restored->routingStorage().wireCount(), source->routingStorage().wireCount());
   EXPECT_EQ(restored->netlistStorage().instanceCount(), source->netlistStorage().instanceCount());
-  EXPECT_EQ(restored->netlistStorage().instancePinCount(), source->netlistStorage().instancePinCount());
+  EXPECT_EQ(restored->netlistStorage().instanceTermCount(), source->netlistStorage().instanceTermCount());
   EXPECT_EQ(restored->netlistStorage().netCount(), source->netlistStorage().netCount());
   EXPECT_EQ(actual_statistics.shapes.count, expected_statistics.shapes.count);
   EXPECT_EQ(actual_statistics.paths.count, expected_statistics.paths.count);

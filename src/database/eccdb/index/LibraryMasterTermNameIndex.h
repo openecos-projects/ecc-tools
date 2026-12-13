@@ -11,7 +11,7 @@
 #include <entt/entity/component.hpp>
 
 #include "index/NameHash.h"
-#include "library/common/LibraryTypes.h"
+#include "library/LibraryTypes.h"
 
 namespace eccdb {
 

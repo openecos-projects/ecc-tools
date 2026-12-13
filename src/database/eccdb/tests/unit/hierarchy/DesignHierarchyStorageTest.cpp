@@ -36,7 +36,7 @@ TEST(DesignHierarchyStorageTest, FlattensNestedOccurrencesAndBusBindings)
       {.name = "top",
        .nets = {{"bit"}, {"other"}, {"out"}},
        .ports
-       = {{"A[0]", 0, DesignIoPinDirection::kInput}, {"A[1]", 1, DesignIoPinDirection::kInput}, {"Y", 2, DesignIoPinDirection::kOutput}},
+       = {{"A[0]", 0, DesignBlockTermDirection::kInput}, {"A[1]", 1, DesignBlockTermDirection::kInput}, {"Y", 2, DesignBlockTermDirection::kOutput}},
        .instances = {{.name = "u", .module = wrapper, .bindings = {{"I", 1}, {"O", 2}}}},
        .buses = {{.name = "A", .left = 0, .right = 1, .bits = {0, 1}}}});
   hierarchy.setTop(top);
@@ -44,10 +44,10 @@ TEST(DesignHierarchyStorageTest, FlattensNestedOccurrencesAndBusBindings)
   hierarchy.flattenTo(flat);
   const auto gate = flat.findInstance("u/inner/gate");
   ASSERT_TRUE(gate);
-  EXPECT_EQ(flat.instancePin(flat.findInstancePin(gate, "A")).net, flat.findNet("A[1]"));
-  EXPECT_EQ(flat.instancePin(flat.findInstancePin(gate, "Y")).net, flat.findNet("out"));
+  EXPECT_EQ(flat.instanceTerm(flat.findInstanceTerm(gate, "A")).net, flat.findNet("A[1]"));
+  EXPECT_EQ(flat.instanceTerm(flat.findInstanceTerm(gate, "Y")).net, flat.findNet("out"));
   EXPECT_TRUE(flat.findNet("u/inner/local"));
-  EXPECT_EQ(flat.ioPin(flat.findIoPin("A[0]")).net, flat.findNet("A[0]"));
+  EXPECT_EQ(flat.blockTerm(flat.findBlockTerm("A[0]")).net, flat.findNet("A[0]"));
 }
 
 TEST(DesignHierarchyStorageTest, RollsBackBadLeafPortAndRejectsInvalidNet)
@@ -56,7 +56,7 @@ TEST(DesignHierarchyStorageTest, RollsBackBadLeafPortAndRejectsInvalidNet)
   auto master = inverter(session);
   auto& flat = session.design().netlistStorage();
   const auto keep = flat.createNet({.name = "existing"});
-  const auto keep_port = flat.createIoPin({.name = "existing"});
+  const auto keep_port = flat.createBlockTerm({.name = "existing"});
   flat.connect(keep_port, keep);
 
   DesignHierarchyStorage hierarchy;
@@ -66,8 +66,8 @@ TEST(DesignHierarchyStorageTest, RollsBackBadLeafPortAndRejectsInvalidNet)
                                                       {.name = "bad", .master = master, .bindings = {{"bad", 0}}}}}));
   EXPECT_THROW(hierarchy.flattenTo(flat), std::invalid_argument);
   EXPECT_EQ(flat.nets(), std::vector{keep});
-  EXPECT_EQ(flat.ioPins(), std::vector{keep_port});
-  EXPECT_EQ(flat.ioPin(keep_port).net, keep);
+  EXPECT_EQ(flat.blockTerms(), std::vector{keep_port});
+  EXPECT_EQ(flat.blockTerm(keep_port).net, keep);
   EXPECT_TRUE(flat.instances().empty());
 
   hierarchy.setTop(hierarchy.addModule({.name = "invalid_net", .ports = {{"bad", 7}}}));

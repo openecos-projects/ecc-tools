@@ -40,7 +40,6 @@ class Fingerprint
   std::unique_ptr<XXH3_state_s, decltype(&freeState)> _state;
 };
 
-[[nodiscard]] uint32_t crc(std::span<const char> data);
 [[nodiscard]] bool known(uint32_t type) noexcept;
 [[nodiscard]] std::vector<char> compress(BinaryCodec codec, std::span<const char> raw);
 [[nodiscard]] std::vector<char> decompress(const BinaryV3ChunkEntry& entry, std::vector<char> data);

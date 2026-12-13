@@ -9,7 +9,7 @@
 
 #include "design/DesignStore.h"
 #include "library/LibraryStore.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 #include "tech/via_master/model/ViaMasterComponents.h"

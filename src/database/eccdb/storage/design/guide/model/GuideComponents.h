@@ -7,9 +7,9 @@
 #include <vector>
 
 #include "common/GeometryTypes.h"
-#include "design/common/DesignTypes.h"
-#include "geometry/GeometryEntity.h"
-#include "tech/common/TechLayerIds.h"
+#include "design/DesignIds.h"
+#include "design/GeometryOwner.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 
@@ -27,12 +27,8 @@ struct DesignRouteGuide
   TechRoutingLayerId layer;
   TechRoutingLayerId via_layer;
   uint32_t flags = 0;
-};
 
-template <>
-struct GeometryPayloadTraits<DesignRouteGuide>
-{
-  static constexpr GeometryShapeKind kind = GeometryShapeKind::kGuide;
+  friend bool operator==(const DesignRouteGuide&, const DesignRouteGuide&) = default;
 };
 
 [[nodiscard]] inline GeometryOwner designGuideOwner(DesignNetId id) noexcept
@@ -40,11 +36,10 @@ struct GeometryPayloadTraits<DesignRouteGuide>
   return GeometryOwner::from(GeometryOwnerDomain::kDesignGuide, id);
 }
 
-// Optional ordered owner relation. Each guide has an independent geometry
-// entity; TritonRoute still replaces the complete net-local relation at once.
+// Optional ordered source values, replaced as a complete net-local result.
 struct DesignNetRouteGuides
 {
-  std::vector<GeometryShapeId> values;
+  std::vector<DesignRouteGuide> values;
 };
 
 // One ODB dbNetTrack-like result from track assignment. Unlike guides, a
@@ -53,12 +48,8 @@ struct DesignTrackAssignmentShape
 {
   TechRoutingLayerId layer;
   Rect box;
-};
 
-template <>
-struct GeometryPayloadTraits<DesignTrackAssignmentShape>
-{
-  static constexpr GeometryShapeKind kind = GeometryShapeKind::kTrackAssignment;
+  friend bool operator==(const DesignTrackAssignmentShape&, const DesignTrackAssignmentShape&) = default;
 };
 
 [[nodiscard]] inline GeometryOwner designTrackAssignmentOwner(DesignNetId id) noexcept
@@ -69,7 +60,7 @@ struct GeometryPayloadTraits<DesignTrackAssignmentShape>
 // Optional component owned by one DesignNet entity.
 struct DesignNetTrackAssignments
 {
-  std::vector<GeometryShapeId> values;
+  std::vector<DesignTrackAssignmentShape> values;
 };
 
 }  // namespace eccdb

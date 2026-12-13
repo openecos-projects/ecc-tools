@@ -12,17 +12,15 @@
 
 #include "design/guide/model/GuideComponents.h"
 #include "design/non_default_rule/component/NonDefaultRuleComponents.h"
-#include "common/GeometryBounds.h"
 #include "design/routing/component/RoutingComponents.h"
 #include "design/routing/storage/DesignRoutingStorage.h"
-#include "design/via/component/ViaComponents.h"
-#include "geometry/DomainGeometryComponents.h"
+#include "design/routing/via/ViaComponents.h"
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
-#include "common/DenseMapCapacity.h"
+#include "common/ContainerUtils.h"
 
 namespace eccdb {
 
@@ -46,7 +44,7 @@ bool isValidNetSource(DesignNetSource source)
 }
 
 template <typename Component, typename Id>
-void unlinkNetPin(DesignNetlistStorage::registry_type& registry, DesignNetId owner, Id pin)
+void unlinkNetTerm(DesignNetlistStorage::registry_type& registry, DesignNetId owner, Id pin)
 {
   auto* connections = registry.try_get<Component>(owner.entity());
   if (connections == nullptr) {
@@ -60,11 +58,11 @@ void unlinkNetPin(DesignNetlistStorage::registry_type& registry, DesignNetId own
 
 }  // namespace
 
-std::span<const DesignInstancePinId> DesignNetlistStorage::instancePins(DesignNetId owner) const
+std::span<const DesignInstanceTermId> DesignNetlistStorage::instanceTerms(DesignNetId owner) const
 {
   ensureNet(owner);
-  const auto* connections = _registry.try_get<const DesignNetInstancePins>(owner.entity());
-  return connections == nullptr ? std::span<const DesignInstancePinId>{} : std::span<const DesignInstancePinId>{connections->values};
+  const auto* connections = _registry.try_get<const DesignNetInstanceTerms>(owner.entity());
+  return connections == nullptr ? std::span<const DesignInstanceTermId>{} : std::span<const DesignInstanceTermId>{connections->values};
 }
 
 DesignNetId DesignNetlistStorage::createNet(DesignNet net)
@@ -114,7 +112,7 @@ void DesignNetlistStorage::updateNet(DesignNetId id, DesignNet net)
 
 bool DesignNetlistStorage::destroyNet(DesignNetId id)
 {
-  if (!contains(id) || !instancePins(id).empty() || !ioPins(id).empty() || specialNetWildcard(id) != nullptr) {
+  if (!contains(id) || !instanceTerms(id).empty() || !blockTerms(id).empty() || specialNetWildcard(id) != nullptr) {
     return false;
   }
   if (const auto* geometry = _registry.try_get<const DesignNetGeometry>(id.entity());
@@ -124,20 +122,11 @@ bool DesignNetlistStorage::destroyNet(DesignNetId id)
   if (!_routing.wireIds(id).empty()) {
     return false;
   }
-  std::vector<GeometryShapeId> guide_shapes;
-  if (const auto* guides = _registry.try_get<const DesignNetRouteGuides>(id.entity()); guides != nullptr) {
-    guide_shapes = guides->values;
-  }
-  std::vector<GeometryShapeId> track_shapes;
-  if (const auto* tracks = _registry.try_get<const DesignNetTrackAssignments>(id.entity()); tracks != nullptr) {
-    track_shapes = tracks->values;
-  }
+  const bool had_guides_or_tracks = _registry.any_of<DesignNetRouteGuides, DesignNetTrackAssignments>(id.entity());
   auto& names = isSpecialNet(id) ? _special_net_names : _regular_net_names;
   names.erase(_symbols.find(_registry.get<const DesignNet>(id.entity()).name));
   _registry.destroy(id.entity());
-  geometryRegistry().destroy(guide_shapes);
-  geometryRegistry().destroy(track_shapes);
-  if (!guide_shapes.empty() || !track_shapes.empty()) {
+  if (had_guides_or_tracks) {
     _design_registry.markGeometryChanged();
   }
   return true;
@@ -231,87 +220,87 @@ const DesignNetAliases* DesignNetlistStorage::netAliases(DesignNetId net) const
   return _registry.try_get<const DesignNetAliases>(net.entity());
 }
 
-void DesignNetlistStorage::connect(DesignInstancePinId pin, DesignNetId owner)
+void DesignNetlistStorage::connect(DesignInstanceTermId pin, DesignNetId owner)
 {
-  auto& stored = uncheckedInstancePin(pin);
+  auto& stored = uncheckedInstanceTerm(pin);
   auto& relation = _registry.all_of<DesignSpecialNet>(owner.entity()) ? stored.special_net : stored.net;
   if (relation == owner) {
     return;
   }
-  _registry.get_or_emplace<DesignNetInstancePins>(owner.entity()).append(pin);
+  _registry.get_or_emplace<DesignNetInstanceTerms>(owner.entity()).append(pin);
   if (relation) {
-    unlinkNetPin<DesignNetInstancePins>(_registry, relation, pin);
+    unlinkNetTerm<DesignNetInstanceTerms>(_registry, relation, pin);
   }
   relation = owner;
 }
 
-void DesignNetlistStorage::disconnect(DesignInstancePinId pin)
+void DesignNetlistStorage::disconnect(DesignInstanceTermId pin)
 {
-  ensureInstancePin(pin);
-  auto& stored = uncheckedInstancePin(pin);
+  ensureInstanceTerm(pin);
+  auto& stored = uncheckedInstanceTerm(pin);
   if (stored.net) {
-    unlinkNetPin<DesignNetInstancePins>(_registry, stored.net, pin);
+    unlinkNetTerm<DesignNetInstanceTerms>(_registry, stored.net, pin);
   }
   if (stored.special_net) {
-    unlinkNetPin<DesignNetInstancePins>(_registry, stored.special_net, pin);
+    unlinkNetTerm<DesignNetInstanceTerms>(_registry, stored.special_net, pin);
   }
   stored.net = {};
   stored.special_net = {};
 }
 
-void DesignNetlistStorage::disconnect(DesignInstancePinId pin, DesignNetId owner)
+void DesignNetlistStorage::disconnect(DesignInstanceTermId pin, DesignNetId owner)
 {
-  ensureInstancePin(pin);
+  ensureInstanceTerm(pin);
   ensureNet(owner);
-  auto& stored = uncheckedInstancePin(pin);
+  auto& stored = uncheckedInstanceTerm(pin);
   auto& relation = isSpecialNet(owner) ? stored.special_net : stored.net;
   if (relation != owner) {
     throw std::logic_error("design instance pin is not connected to the requested net");
   }
-  unlinkNetPin<DesignNetInstancePins>(_registry, owner, pin);
+  unlinkNetTerm<DesignNetInstanceTerms>(_registry, owner, pin);
   relation = {};
 }
 
-void DesignNetlistStorage::connect(DesignIoPinId pin, DesignNetId owner)
+void DesignNetlistStorage::connect(DesignBlockTermId pin, DesignNetId owner)
 {
-  auto& stored = _registry.get<DesignIoPin>(pin.entity());
+  auto& stored = _registry.get<DesignBlockTerm>(pin.entity());
   auto& relation = _registry.all_of<DesignSpecialNet>(owner.entity()) ? stored.special_net : stored.net;
   if (relation == owner) {
     return;
   }
-  _registry.get_or_emplace<DesignNetIoPins>(owner.entity()).append(pin);
+  _registry.get_or_emplace<DesignNetBlockTerms>(owner.entity()).append(pin);
   if (relation) {
-    unlinkNetPin<DesignNetIoPins>(_registry, relation, pin);
+    unlinkNetTerm<DesignNetBlockTerms>(_registry, relation, pin);
   }
   relation = owner;
   _design_registry.markGeometryChanged();
 }
 
-void DesignNetlistStorage::disconnect(DesignIoPinId pin)
+void DesignNetlistStorage::disconnect(DesignBlockTermId pin)
 {
-  ensureIoPin(pin);
-  auto& stored = _registry.get<DesignIoPin>(pin.entity());
+  ensureBlockTerm(pin);
+  auto& stored = _registry.get<DesignBlockTerm>(pin.entity());
   if (stored.net) {
-    unlinkNetPin<DesignNetIoPins>(_registry, stored.net, pin);
+    unlinkNetTerm<DesignNetBlockTerms>(_registry, stored.net, pin);
   }
   if (stored.special_net) {
-    unlinkNetPin<DesignNetIoPins>(_registry, stored.special_net, pin);
+    unlinkNetTerm<DesignNetBlockTerms>(_registry, stored.special_net, pin);
   }
   stored.net = {};
   stored.special_net = {};
   _design_registry.markGeometryChanged();
 }
 
-void DesignNetlistStorage::disconnect(DesignIoPinId pin, DesignNetId owner)
+void DesignNetlistStorage::disconnect(DesignBlockTermId pin, DesignNetId owner)
 {
-  ensureIoPin(pin);
+  ensureBlockTerm(pin);
   ensureNet(owner);
-  auto& stored = _registry.get<DesignIoPin>(pin.entity());
+  auto& stored = _registry.get<DesignBlockTerm>(pin.entity());
   auto& relation = isSpecialNet(owner) ? stored.special_net : stored.net;
   if (relation != owner) {
     throw std::logic_error("design IO pin is not connected to the requested net");
   }
-  unlinkNetPin<DesignNetIoPins>(_registry, owner, pin);
+  unlinkNetTerm<DesignNetBlockTerms>(_registry, owner, pin);
   relation = {};
   _design_registry.markGeometryChanged();
 }
@@ -321,19 +310,19 @@ void DesignNetlistStorage::disconnectAll(DesignNetId owner)
   ensureNet(owner);
   clearSpecialNetWildcards(owner);
   const bool special = _registry.all_of<DesignSpecialNet>(owner.entity());
-  if (const auto* pins = _registry.try_get<DesignNetInstancePins>(owner.entity())) {
+  if (const auto* pins = _registry.try_get<DesignNetInstanceTerms>(owner.entity())) {
     for (const auto id : pins->values) {
-      auto& term = uncheckedInstancePin(id);
+      auto& term = uncheckedInstanceTerm(id);
       (special ? term.special_net : term.net) = {};
     }
-    _registry.remove<DesignNetInstancePins>(owner.entity());
+    _registry.remove<DesignNetInstanceTerms>(owner.entity());
   }
-  if (const auto* pins = _registry.try_get<DesignNetIoPins>(owner.entity())) {
+  if (const auto* pins = _registry.try_get<DesignNetBlockTerms>(owner.entity())) {
     for (const auto id : pins->values) {
       auto& term = _registry.get<DesignBlockTerm>(id.entity());
       (special ? term.special_net : term.net) = {};
     }
-    _registry.remove<DesignNetIoPins>(owner.entity());
+    _registry.remove<DesignNetBlockTerms>(owner.entity());
     _design_registry.markGeometryChanged();
   }
 }
@@ -344,8 +333,8 @@ void DesignNetlistStorage::replaceConnections(DesignNetId owner,
 {
   ensureNet(owner);
   // Own inputs first: they may borrow target or source reverse lists.
-  DesignNetInstancePins new_instance_pins;
-  DesignNetIoPins new_block_pins;
+  DesignNetInstanceTerms new_instance_pins;
+  DesignNetBlockTerms new_block_pins;
   auto& new_instances = new_instance_pins.values;
   auto& new_blocks = new_block_pins.values;
   new_instances.assign(instance_terms.begin(), instance_terms.end());
@@ -356,8 +345,8 @@ void DesignNetlistStorage::replaceConnections(DesignNetId owner,
   struct Source
   {
     DesignNetId net;
-    DesignNetInstancePins instances;
-    DesignNetIoPins blocks;
+    DesignNetInstanceTerms instances;
+    DesignNetBlockTerms blocks;
   };
   std::vector<Source> sources;
   std::unordered_map<uint64_t, std::size_t> source_indices;
@@ -371,7 +360,7 @@ void DesignNetlistStorage::replaceConnections(DesignNetId owner,
     sources.push_back(Source{.net = source});
   };
   for (const auto id : new_instances) {
-    const auto& term = uncheckedInstancePin(id);
+    const auto& term = uncheckedInstanceTerm(id);
     incoming_instances.insert(id.packed());
     add_source(special ? term.special_net : term.net);
   }
@@ -383,12 +372,12 @@ void DesignNetlistStorage::replaceConnections(DesignNetId owner,
   // Filter each affected source once rather than repeatedly find/erase the
   // same large vector. Every allocation precedes the first relation change.
   for (auto& source : sources) {
-    const auto old_instances = instancePins(source.net);
+    const auto old_instances = instanceTerms(source.net);
     source.instances.values.reserve(old_instances.size());
     for (const auto id : old_instances) {
       if (!incoming_instances.contains(id.packed())) source.instances.values.push_back(id);
     }
-    const auto old_blocks = ioPins(source.net);
+    const auto old_blocks = blockTerms(source.net);
     source.blocks.values.reserve(old_blocks.size());
     for (const auto id : old_blocks) {
       if (!incoming_blocks.contains(id.packed())) source.blocks.values.push_back(id);
@@ -396,44 +385,44 @@ void DesignNetlistStorage::replaceConnections(DesignNetId owner,
     source.instances.rebuildPositions();
     source.blocks.rebuildPositions();
   }
-  static_cast<void>(_registry.get_or_emplace<DesignNetInstancePins>(owner.entity()));
-  static_cast<void>(_registry.get_or_emplace<DesignNetIoPins>(owner.entity()));
+  static_cast<void>(_registry.get_or_emplace<DesignNetInstanceTerms>(owner.entity()));
+  static_cast<void>(_registry.get_or_emplace<DesignNetBlockTerms>(owner.entity()));
   clearSpecialNetWildcards(owner);
-  for (const auto id : instancePins(owner)) {
-    auto& term = uncheckedInstancePin(id);
+  for (const auto id : instanceTerms(owner)) {
+    auto& term = uncheckedInstanceTerm(id);
     (special ? term.special_net : term.net) = {};
   }
-  const bool block_geometry_changed = !ioPins(owner).empty() || !new_blocks.empty();
-  for (const auto id : ioPins(owner)) {
+  const bool block_geometry_changed = !blockTerms(owner).empty() || !new_blocks.empty();
+  for (const auto id : blockTerms(owner)) {
     auto& term = _registry.get<DesignBlockTerm>(id.entity());
     (special ? term.special_net : term.net) = {};
   }
   for (auto& source : sources) {
-    if (auto* list = _registry.try_get<DesignNetInstancePins>(source.net.entity())) {
+    if (auto* list = _registry.try_get<DesignNetInstanceTerms>(source.net.entity())) {
       *list = std::move(source.instances);
-      if (list->values.empty()) _registry.remove<DesignNetInstancePins>(source.net.entity());
+      if (list->values.empty()) _registry.remove<DesignNetInstanceTerms>(source.net.entity());
     }
-    if (auto* list = _registry.try_get<DesignNetIoPins>(source.net.entity())) {
+    if (auto* list = _registry.try_get<DesignNetBlockTerms>(source.net.entity())) {
       *list = std::move(source.blocks);
-      if (list->values.empty()) _registry.remove<DesignNetIoPins>(source.net.entity());
+      if (list->values.empty()) _registry.remove<DesignNetBlockTerms>(source.net.entity());
     }
   }
   // Removing a source component can swap another component into its dense
   // slot. Reacquire target references only after all source removals.
-  auto& instances = _registry.get<DesignNetInstancePins>(owner.entity());
-  auto& blocks = _registry.get<DesignNetIoPins>(owner.entity());
+  auto& instances = _registry.get<DesignNetInstanceTerms>(owner.entity());
+  auto& blocks = _registry.get<DesignNetBlockTerms>(owner.entity());
   instances = std::move(new_instance_pins);
   blocks = std::move(new_block_pins);
   for (const auto id : instances.values) {
-    auto& term = uncheckedInstancePin(id);
+    auto& term = uncheckedInstanceTerm(id);
     (special ? term.special_net : term.net) = owner;
   }
   for (const auto id : blocks.values) {
     auto& term = _registry.get<DesignBlockTerm>(id.entity());
     (special ? term.special_net : term.net) = owner;
   }
-  if (instances.values.empty()) _registry.remove<DesignNetInstancePins>(owner.entity());
-  if (blocks.values.empty()) _registry.remove<DesignNetIoPins>(owner.entity());
+  if (instances.values.empty()) _registry.remove<DesignNetInstanceTerms>(owner.entity());
+  if (blocks.values.empty()) _registry.remove<DesignNetBlockTerms>(owner.entity());
   if (block_geometry_changed) _design_registry.markGeometryChanged();
 }
 
@@ -449,7 +438,7 @@ void DesignNetlistStorage::rebuildNameIndexes()
   decltype(_regular_net_names) regular_net_names;
   decltype(_special_net_names) special_net_names;
   instance_names.reserve(_registry.storage<DesignInstance>().size());
-  io_pin_names.reserve(ioPinCount());
+  io_pin_names.reserve(blockTermCount());
   regular_net_names.reserve(netCount());
   special_net_names.reserve(_registry.storage<DesignSpecialNet>().size());
 
@@ -460,29 +449,11 @@ void DesignNetlistStorage::rebuildNameIndexes()
     }
   }
 
-  const auto io_pin_view = _registry.view<const DesignIoPin>();
+  const auto io_pin_view = _registry.view<const DesignBlockTerm>();
   for (const auto entity : io_pin_view) {
-    const auto& term = io_pin_view.get<const DesignIoPin>(entity);
-    if (!io_pin_names.emplace(_symbols.intern(term.name), DesignIoPinId{entity}).second) {
+    const auto& term = io_pin_view.get<const DesignBlockTerm>(entity);
+    if (!io_pin_names.emplace(_symbols.intern(term.name), DesignBlockTermId{entity}).second) {
       throw std::logic_error("duplicate design IO pin while rebuilding name indexes");
-    }
-    // Restore/rollback boundary only: both sides of the persistent ownership
-    // relation must refer to the same live BTerm and BPin entities.
-    for (const auto pin : term.pins) {
-      if (!contains(pin) || _registry.get<const DesignBlockPin>(pin.entity()).term != DesignBlockTermId{entity}) {
-        throw std::logic_error("invalid block term to block pin relation after restore");
-      }
-    }
-  }
-  const auto block_pin_view = _registry.view<const DesignBlockPin>();
-  for (const auto entity : block_pin_view) {
-    const auto owner = block_pin_view.get<const DesignBlockPin>(entity).term;
-    if (!contains(owner)) {
-      throw std::logic_error("invalid block pin owner after restore");
-    }
-    const auto& ids = _registry.get<const DesignBlockTerm>(owner.entity()).pins;
-    if (std::count(ids.begin(), ids.end(), DesignBlockPinId{entity}) != 1) {
-      throw std::logic_error("block pin must occur once in its owner relation after restore");
     }
   }
 
@@ -510,7 +481,6 @@ DesignNetId DesignNetlistStorage::createNet(DesignNet net, bool special)
   const DesignNetId id{entity};
   try {
     _registry.emplace<DesignNet>(entity, std::move(net));
-    _registry.emplace<GeometryBounds>(entity);
     if (special) {
       _registry.emplace<DesignSpecialNet>(entity);
     }
@@ -544,7 +514,7 @@ void DesignNetlistStorage::validateNet(const DesignNet& value, bool special, Des
   }
   const bool has_ndr = (value.flags & DesignNetFlag::kHasNonDefaultRule) != 0u;
   const bool must_join = (value.flags & DesignNetFlag::kMustJoin) != 0u;
-  if ((must_join && special) || (must_join && ignored && !ioPins(ignored).empty())) {
+  if ((must_join && special) || (must_join && ignored && !blockTerms(ignored).empty())) {
     throw std::invalid_argument("design MUSTJOIN must be a regular net without top-level IO pins");
   }
   const auto& tech = _tech_registry.registry();

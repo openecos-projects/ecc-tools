@@ -26,7 +26,7 @@ class RecordingObserver final : public DatabaseObserver
     bool before = false;
     DatabaseChangeDomain domains = DatabaseChangeDomain::kNone;
     std::vector<DesignNetId> nets;
-    std::vector<GeometryShapeId> shapes;
+    std::vector<DesignRouteShapeId> shapes;
     std::vector<GeometryOwner> geometry_replacements;
   };
 
@@ -65,6 +65,44 @@ class RoutingServiceTest : public testing::Test
   DesignNetId net;
 };
 
+TEST_F(RoutingServiceTest, CoordinateBatchValidatesBeforePublicationAndNotifiesOnce)
+{
+  RoutingService service{context};
+  const auto add = [&](DesignWireStatus status) {
+    const auto wire = service.createWire({.net = net, .status = status});
+    return service.createShape(wire, {.layer = m1, .source_path = 7,
+        .geometry = DesignRouteSegment{.begin = {.position = {10, 20}}, .end = {.position = {30, 20}}}});
+  };
+  const auto a = add(DesignWireStatus::kRouted);
+  const auto b = add(DesignWireStatus::kRouted);
+  const auto fixed = add(DesignWireStatus::kFixed);
+  RecordingObserver observer;
+  context.addObserver(observer);
+  const auto revision = context.revision();
+  const auto epoch = design.routingStorage().geometryEpoch();
+  const RouteTranslation move{a, 30, -10};
+  const auto preview = service.previewTranslation(move);
+  EXPECT_EQ(preview, (Rect{35, 5, 65, 15}));
+  for (const auto invalid : {RouteTranslation{fixed, 1, 0}, RouteTranslation{b, INT32_MAX, 0}, move}) {
+    EXPECT_THROW(service.translateRoutes(std::array{move, invalid}), std::exception);
+  }
+  service.translateRoutes(std::array{RouteTranslation{a, 0, 0}});
+  EXPECT_EQ(service.shapeBoundingBox(a), (Rect{5, 15, 35, 25}));
+  EXPECT_EQ(context.revision(), revision);
+  EXPECT_EQ(design.routingStorage().geometryEpoch(), epoch);
+  EXPECT_TRUE(observer.events.empty());
+  service.translateRoutes(std::array{move, RouteTranslation{b, -2, 4}});
+  EXPECT_EQ(service.shapeBoundingBox(a), preview);
+  EXPECT_EQ(service.shape(a).source_path, 7u);
+  EXPECT_EQ(context.revision(), revision + 1);
+  EXPECT_EQ(design.routingStorage().geometryEpoch(), epoch + 1);
+  ASSERT_EQ(observer.events.size(), 2u);
+  EXPECT_TRUE(observer.events.front().before);
+  EXPECT_FALSE(observer.events.back().before);
+  EXPECT_EQ(observer.events.back().nets, (std::vector<DesignNetId>{net}));
+  EXPECT_EQ(observer.events.back().shapes, (std::vector<DesignRouteShapeId>{a, b}));
+}
+
 TEST_F(RoutingServiceTest, RawShapeEditsKeepMetadataInSyncAndNotifyOnce)
 {
   RoutingService service{context};
@@ -86,7 +124,7 @@ TEST_F(RoutingServiceTest, RawShapeEditsKeepMetadataInSyncAndNotifyOnce)
   EXPECT_TRUE(includes(observer.events.back().domains, DatabaseChangeDomain::kRouting));
   EXPECT_TRUE(includes(observer.events.back().domains, DatabaseChangeDomain::kGeometry));
   EXPECT_EQ(observer.events.back().nets, (std::vector<DesignNetId>{net}));
-  EXPECT_EQ(observer.events.back().shapes, (std::vector<GeometryShapeId>{shape}));
+  EXPECT_EQ(observer.events.back().shapes, (std::vector<DesignRouteShapeId>{shape}));
 
   observer.events.clear();
   auto edited = service.shape(shape);
@@ -97,8 +135,8 @@ TEST_F(RoutingServiceTest, RawShapeEditsKeepMetadataInSyncAndNotifyOnce)
   ASSERT_EQ(observer.events.size(), 2u);
   EXPECT_EQ(service.shape(shape).source_path, 7u);
   EXPECT_TRUE(std::holds_alternative<DesignRoutePatch>(service.shape(shape).geometry));
-  const auto& metadata = design.geometryStorage().metadata(shape);
-  EXPECT_EQ(metadata.kind, GeometryShapeKind::kPatch);
+  const auto metadata = design.routingStorage().shape(shape);
+  EXPECT_EQ(routeShapeKind(metadata), GeometryShapeKind::kPatch);
   EXPECT_EQ(metadata.layer, m1);
   EXPECT_EQ(metadata.flags, 0u);
   EXPECT_EQ(metadata.source_path, 7u);
@@ -122,13 +160,13 @@ TEST_F(RoutingServiceTest, NativeWireAndShapeCrudPublishesOneChangePerEdit)
       DesignRouteShape{.layer = m1,
                        .geometry = DesignRouteSegment{.begin = {.position = {0, 0}}, .end = {.position = {10, 0}}}});
   ASSERT_EQ(observer.events.size(), 2u);
-  EXPECT_EQ(observer.events.back().shapes, (std::vector<GeometryShapeId>{shape}));
+  EXPECT_EQ(observer.events.back().shapes, (std::vector<DesignRouteShapeId>{shape}));
 
   observer.events.clear();
   EXPECT_TRUE(service.destroyShape(shape));
   ASSERT_EQ(observer.events.size(), 2u);
-  EXPECT_EQ(observer.events.front().shapes, (std::vector<GeometryShapeId>{shape}));
-  EXPECT_EQ(observer.events.back().shapes, (std::vector<GeometryShapeId>{shape}));
+  EXPECT_EQ(observer.events.front().shapes, (std::vector<DesignRouteShapeId>{shape}));
+  EXPECT_EQ(observer.events.back().shapes, (std::vector<DesignRouteShapeId>{shape}));
 
   observer.events.clear();
   EXPECT_TRUE(service.destroyWire(wire));
@@ -143,11 +181,11 @@ TEST_F(RoutingServiceTest, ReplacementOperationsInvalidateOnlyTheirSurvivingGeom
   context.addObserver(observer);
 
   const auto via = service.createVia(
-      DesignViaInput{.name = "LOCAL_VIA", .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {-2, -2, 2, 2}}}});
+      DesignVia{.name = "LOCAL_VIA", .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {-2, -2, 2, 2}}}});
   observer.events.clear();
   service.updateVia(
       via,
-      DesignViaInput{.name = "LOCAL_VIA", .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {-3, -2, 3, 2}}}});
+      DesignVia{.name = "LOCAL_VIA", .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {-3, -2, 3, 2}}}});
   ASSERT_EQ(observer.events.size(), 2u);
   EXPECT_EQ(observer.events.back().geometry_replacements, (std::vector<GeometryOwner>{designViaOwner(via)}));
 
@@ -282,8 +320,8 @@ TEST_F(RoutingServiceTest, GuideStageReplacesDependentAssignmentTogetherAndPrese
                            {{.layer = m1, .box = {30, 40, 50, 40}}});
   EXPECT_EQ(context.revision(), revision + 1u);
   ASSERT_EQ(observer.events.size(), 2u);
-  EXPECT_EQ(service.guide(service.guides(net).front()).box, (Rect{30, 30, 50, 50}));
-  EXPECT_EQ(service.trackAssignment(service.trackAssignments(net).front()).box, (Rect{30, 40, 50, 40}));
+  EXPECT_EQ(service.guides(net).front().box, (Rect{30, 30, 50, 50}));
+  EXPECT_EQ(service.trackAssignments(net).front().box, (Rect{30, 40, 50, 40}));
   const auto preserved_guide = service.guides(net).front();
   service.replaceGuideStage(net, std::nullopt, {{.layer = m1, .box = {40, 40, 50, 40}}});
   EXPECT_EQ(service.guides(net).front(), preserved_guide);
@@ -370,7 +408,7 @@ TEST_F(RoutingServiceTest, StreamStagesBorrowedShapesAndRollsBackOnProducerFailu
   RecordingObserver observer;
   context.addObserver(observer);
   const auto revision = context.revision();
-  const auto initial_epoch = design.geometryStorage().geometryEpoch();
+  const auto initial_epoch = design.routingStorage().geometryEpoch();
   bool fail = true;
   const auto produce = [&](const RoutingService::RoutedResultSink& emit) {
     DesignRouteShape scratch{.layer = m1,
@@ -384,7 +422,7 @@ TEST_F(RoutingServiceTest, StreamStagesBorrowedShapesAndRollsBackOnProducerFailu
   EXPECT_THROW((void)service.commitRoutedResults(2, produce), std::runtime_error);
   EXPECT_TRUE(observer.events.empty());
   EXPECT_EQ(context.revision(), revision);
-  EXPECT_EQ(design.geometryStorage().geometryEpoch(), initial_epoch);
+  EXPECT_EQ(design.routingStorage().geometryEpoch(), initial_epoch);
   EXPECT_TRUE(std::ranges::equal(design.routingStorage().wireIds(net), std::array{old_first}));
   EXPECT_TRUE(std::ranges::equal(design.routingStorage().wireIds(other_net), std::array{old_second}));
 

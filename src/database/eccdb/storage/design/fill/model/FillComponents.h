@@ -6,9 +6,10 @@
 #include <cstdint>
 #include <vector>
 
-#include "common/GeometryTypes.h"
-#include "tech/common/TechLayerIds.h"
-#include "geometry/GeometryEntity.h"
+#include "common/PlanarGeometry.h"
+#include "design/DesignIds.h"
+#include "design/GeometryOwner.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 
@@ -17,28 +18,25 @@ constexpr uint32_t kOpc = 1u << 0;
 constexpr uint32_t kHasMask = 1u << 1;
 }  // namespace DesignFillFlag
 
-// DEF 5.8 rectangular layer fill:
+// DEF 5.8 FILL clause:
 //   FILLS count ;
 //     - LAYER layerName [ + MASK mask ] [ + OPC ]
 //       RECT pt pt ... ;
 //   END FILLS
 //
-// Polygon and VIA fill alternatives are intentionally outside the current
-// model. Rectangles share the layer, mask and OPC options of one DEF entry.
+// Layer geometry or VIA origins share the MASK and OPC options of one entry.
 struct DesignFill
 {
   TechLayerId layer;
   uint32_t flags = 0;
   uint32_t mask = 0;
-  std::vector<GeometryShapeId> rectangles;
-};
+  PlanarGeometry geometry;
+  TechViaMasterId tech_via;
+  DesignViaId design_via;
+  std::vector<Point> origins;
+  uint64_t source_order = 0;
 
-struct DesignFillInput
-{
-  TechLayerId layer;
-  uint32_t flags = 0;
-  uint32_t mask = 0;
-  std::vector<Rect> rectangles;
+  [[nodiscard]] bool isVia() const noexcept { return tech_via || design_via; }
 };
 
 [[nodiscard]] inline GeometryOwner designFillOwner(DesignFillId id) noexcept

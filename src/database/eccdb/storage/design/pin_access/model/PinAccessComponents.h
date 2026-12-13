@@ -8,10 +8,9 @@
 #include <vector>
 
 #include "common/GeometryTypes.h"
-#include "design/common/DesignTypes.h"
-#include "library/common/LibraryTypes.h"
-#include "tech/common/TechLayerIds.h"
-#include "tech/via_master/model/ViaMasterComponents.h"
+#include "design/DesignIds.h"
+#include "library/LibraryTypes.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 
@@ -126,7 +125,7 @@ struct DesignPreferredPinAccessRef
 // until a preferred candidate has been selected for it.
 struct DesignInstancePreferredPinAccessEntry
 {
-  DesignInstancePinId pin;
+  DesignInstanceTermId pin;
   std::vector<DesignPreferredPinAccessRef> values;
 };
 

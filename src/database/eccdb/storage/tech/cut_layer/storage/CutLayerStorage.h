@@ -11,8 +11,8 @@
 #include <vector>
 
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
-#include "tech/common/TechRuleRelations.h"
+#include "tech/layer/TechLayerTypes.h"
+#include "tech/TechRuleRelations.h"
 #include "tech/cut_layer/model/CutLayerComponents.h"
 #include "tech/cut_layer/model/CutRuleComponents.h"
 #include "tech/cut_layer/model/CutRuleIds.h"

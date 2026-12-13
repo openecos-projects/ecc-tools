@@ -8,6 +8,8 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cmath>
+#include <limits>
 #include <deque>
 #include <entt/container/dense_map.hpp>
 #include <entt/container/dense_set.hpp>
@@ -162,6 +164,16 @@ inline std::string upper(std::string value)
 inline std::string requiredText(const char* value, const char* field)
 {
   return std::string(requiredName(value, field));
+}
+
+inline int32_t toDbu(double value, int32_t units, const char* field)
+{
+  const double scaled = value * static_cast<double>(units);
+  if (!std::isfinite(value) || !std::isfinite(scaled) || scaled < static_cast<double>(std::numeric_limits<int32_t>::min())
+      || scaled > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+    throw std::runtime_error(std::string(field) + " is outside int32 DBU range");
+  }
+  return static_cast<int32_t>(std::llround(scaled));
 }
 
 inline void recordDiagnostic(Staging& staging, std::string statement, size_t count = 1)

@@ -1,52 +1,48 @@
-// SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
-
-#include <cstdint>
-#include <string>
-#include <vector>
-
 #include "def/detail/DefExportWriter.h"
+
+#include <algorithm>
+#include <tuple>
+
 #include "design/constraint/model/ConstraintComponents.h"
+#include "design/fill/model/FillComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
+#include "design/global/model/DesignGlobalComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
-#include "geometry/GeometryRegistry.h"
+#include "library/site/model/SiteComponents.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace eccdb::def_detail {
-
 namespace {
-
 void writeFloorplanRect(DefTextOutput& output, Rect rectangle)
 {
-  output << "\n  RECT ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( " << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
+  output << "\n  RECT ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( "
+         << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
 }
 
-void writeFloorplanPolygons(DefTextOutput& output, const std::vector<std::vector<Point>>& polygons)
+void writeFloorplanGeometry(DefTextOutput& output, const PlanarGeometry& geometry)
 {
-  for (const auto& polygon : polygons) {
+  for (const auto rect : geometry.rects) writeFloorplanRect(output, rect);
+  for (const auto& polygon : geometry.polygons) {
     output << "\n  POLYGON";
-    writePolygon(output, polygon);
+    writePolygon(output, polygon.points);
   }
 }
 
 void writeFillOptions(DefTextOutput& output, uint32_t mask, bool has_mask, bool opc)
 {
-  if (has_mask)
-    output << " + MASK " << mask;
-  if (opc)
-    output << " + OPC";
+  if (has_mask) output << " + MASK " << mask;
+  if (opc) output << " + OPC";
 }
 
 void writeSlotsAndFills(DefTextOutput& output, const DefNameCache& names, const DesignStore& design,
                         const DefFloorplanExtensions& extensions)
 {
+
   if (!extensions.slots.empty()) {
     output << "SLOTS " << extensions.slots.size() << " ;\n";
     for (const auto& slot : extensions.slots) {
       output << "- LAYER " << names.layerInfo(slot.layer).name;
-      for (const auto rect : slot.rectangles)
-        writeFloorplanRect(output, rect);
-      writeFloorplanPolygons(output, slot.polygons);
+      writeFloorplanGeometry(output, slot.geometry);
       output << " ;\n";
     }
     output << "END SLOTS\n\n";
@@ -54,50 +50,98 @@ void writeSlotsAndFills(DefTextOutput& output, const DefNameCache& names, const 
 
   const auto& storage = design.fillStorage();
   const auto fills = storage.fills();
-  const auto count = fills.size() + extensions.polygon_fills.size() + extensions.via_fills.size();
-  if (count == 0)
-    return;
-  output << "FILLS " << count << " ;\n";
+  if (fills.empty()) return;
+  output << "FILLS " << fills.size() << " ;\n";
   for (const auto id : fills) {
     const auto& fill = storage.fill(id);
-    output << "- LAYER " << names.layerInfo(fill.layer).name;
-    writeFillOptions(output, fill.mask, (fill.flags & DesignFillFlag::kHasMask) != 0u, (fill.flags & DesignFillFlag::kOpc) != 0u);
-    for (const auto shape : fill.rectangles) {
-      writeFloorplanRect(output, design.geometryRegistry().get<GeometryRectangle>(shape).rectangle);
+    const bool opc = (fill.flags & DesignFillFlag::kOpc) != 0;
+    if (fill.isVia()) {
+      output << "- VIA " << (fill.tech_via ? names.viaName(fill.tech_via) : names.viaName(fill.design_via));
+      if (fill.mask != 0) {
+        output << " + MASK " << (fill.mask / 100) << ((fill.mask / 10) % 10) << (fill.mask % 10);
+      }
+      if (opc) output << " + OPC";
+      writePolygon(output, fill.origins);
+    } else {
+      output << "- LAYER " << names.layerInfo(fill.layer).name;
+      writeFillOptions(output, fill.mask, (fill.flags & DesignFillFlag::kHasMask) != 0u, opc);
+      writeFloorplanGeometry(output, fill.geometry);
     }
-    if (const auto* polygons = design.designRegistry().registry().try_get<DesignLayerFillPolygons>(id.entity())) {
-      writeFloorplanPolygons(output, polygons->polygons);
-    }
-    output << " ;\n";
-  }
-  for (const auto& fill : extensions.polygon_fills) {
-    output << "- LAYER " << names.layerInfo(fill.layer).name;
-    writeFillOptions(output, fill.mask, fill.mask != 0, fill.opc);
-    writeFloorplanPolygons(output, fill.geometry.polygons);
-    output << " ;\n";
-  }
-  for (const auto& fill : extensions.via_fills) {
-    output << "- VIA " << (fill.tech_via ? names.viaName(fill.tech_via) : names.viaName(fill.design_via));
-    if (fill.mask != 0) {
-      output << " + MASK " << (fill.mask / 100) << ((fill.mask / 10) % 10) << (fill.mask % 10);
-    }
-    if (fill.opc)
-      output << " + OPC";
-    writePolygon(output, fill.origins);
     output << " ;\n";
   }
   output << "END FILLS\n\n";
 }
-
 }  // namespace
 
-void writeFloorplanSections(DefTextOutput& output, const DesignStore& design, const DefNameCache& names,
+void writeFloorplanGrid(DefTextOutput& output, const DesignStore& design, const DefNameCache& names)
+{
+  const auto& floorplan = design.floorplanStorage();
+  const auto& library = design.libraryRegistry().registry();
+  for (const auto id : floorplan.rows()) {
+    const auto& row = floorplan.row(id);
+    const auto& site = library.get<const LibrarySite>(row.site.entity());
+    output << "ROW " << row.name << ' ' << site.name << ' ' << row.origin.x << ' ' << row.origin.y << ' '
+           << orientationName(row.orientation);
+    if ((row.flags & DesignRowFlag::kHasDo) != 0u) {
+      output << " DO " << row.repeat_count_x << " BY " << row.repeat_count_y;
+      if ((row.flags & DesignRowFlag::kHasStep) != 0u) {
+        output << " STEP " << row.step_x << ' ' << row.step_y;
+      }
+    }
+    writeProperties(output, row.properties);
+    output << " ;\n";
+  }
+  auto track_grids = floorplan.trackGrids();
+  const auto track_key = [&](DesignTrackGridId id) {
+    const auto& grid = floorplan.trackGrid(id);
+    std::string layers;
+    for (const auto layer : grid.layers) {
+      layers.append(names.layerName(layer));
+      layers.push_back('\0');
+    }
+    return std::tuple{std::move(layers), static_cast<uint8_t>(grid.axis), grid.start, grid.track_count, grid.step, grid.flags, grid.mask};
+  };
+  std::sort(track_grids.begin(), track_grids.end(), [&](DesignTrackGridId lhs, DesignTrackGridId rhs) {
+    return track_key(lhs) < track_key(rhs);
+  });
+  for (const auto id : track_grids) {
+    const auto& grid = floorplan.trackGrid(id);
+    output << "TRACKS " << axisName(grid.axis) << ' ' << grid.start << " DO " << grid.track_count << " STEP " << grid.step;
+    if ((grid.flags & DesignTrackGridFlag::kHasMask) != 0u) {
+      output << " MASK " << grid.mask;
+      if ((grid.flags & DesignTrackGridFlag::kSameMask) != 0u) {
+        output << " SAMEMASK";
+      }
+    }
+    if (!grid.layers.empty()) {
+      output << " LAYER";
+      for (const auto layer : grid.layers) {
+        output << ' ' << names.layerName(layer);
+      }
+    }
+    output << " ;\n";
+  }
+  auto gcell_grids = floorplan.gcellGrids();
+  std::sort(gcell_grids.begin(), gcell_grids.end(), [&](DesignGCellGridId lhs, DesignGCellGridId rhs) {
+    const auto& left = floorplan.gcellGrid(lhs);
+    const auto& right = floorplan.gcellGrid(rhs);
+    return std::tie(left.axis, left.start, left.line_count, left.step) < std::tie(right.axis, right.start, right.line_count, right.step);
+  });
+  for (const auto id : gcell_grids) {
+    const auto& grid = floorplan.gcellGrid(id);
+    output << "GCELLGRID " << axisName(grid.axis) << ' ' << grid.start << " DO " << grid.line_count << " STEP " << grid.step << " ;\n";
+  }
+  output << '\n';
+
+}
+
+void writeFloorplanSections(DefTextOutput& output, const DefNameCache& names, const DesignStore& design,
                             const DefFloorplanExtensions& extensions, const std::vector<DesignInstanceId>& instances,
-                            const std::vector<DesignRegionId>& regions, const entt::dense_map<uint64_t, std::string>& inline_region_names)
+                            const std::vector<DesignRegionId>& regions,
+                            const entt::dense_map<uint64_t, std::string>& inline_region_names)
 {
   const auto& constraints = design.constraintStorage();
   const auto& netlist = design.netlistStorage();
-  const auto& geometry = design.geometryRegistry();
   const auto blockages = constraints.blockages();
   if (!blockages.empty()) {
     output << "BLOCKAGES " << blockages.size() << " ;\n";
@@ -139,14 +183,12 @@ void writeFloorplanSections(DefTextOutput& output, const DesignStore& design, co
       if ((blockage.flags & DesignBlockageFlag::kHasMask) != 0u) {
         output << " + MASK " << blockage.mask;
       }
-      for (const auto shape : blockage.rectangles) {
-        const auto& rectangle = geometry.get<GeometryRectangle>(shape).rectangle;
+      for (const auto rectangle : blockage.geometry.rects) {
         output << " RECT ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( " << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
       }
-      for (const auto shape : blockage.polygons) {
-        const auto& polygon = geometry.get<GeometryPolygon>(shape).points;
+      for (const auto& polygon : blockage.geometry.polygons) {
         output << " POLYGON";
-        writePolygon(output, polygon);
+        writePolygon(output, polygon.points);
       }
       output << " ;\n";
     }
@@ -160,8 +202,7 @@ void writeFloorplanSections(DefTextOutput& output, const DesignStore& design, co
     for (const auto id : regions) {
       const auto& region = constraints.region(id);
       output << "- " << region.name;
-      for (const auto shape : region.rectangles) {
-        const auto& rectangle = geometry.get<GeometryRectangle>(shape).rectangle;
+      for (const auto rectangle : region.rectangles) {
         output << " ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( " << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
       }
       output << " + TYPE " << (region.type == DesignRegionType::kFence ? "FENCE" : "GUIDE");
@@ -174,8 +215,7 @@ void writeFloorplanSections(DefTextOutput& output, const DesignStore& design, co
         continue;
       }
       output << "- " << found->second;
-      for (const auto shape : netlist.instance(id).region_bounds) {
-        const auto& rectangle = geometry.get<GeometryRectangle>(shape).rectangle;
+      for (const auto rectangle : netlist.instance(id).region_bounds) {
         output << " ( " << rectangle.ll_x << ' ' << rectangle.ll_y << " ) ( " << rectangle.ur_x << ' ' << rectangle.ur_y << " )";
       }
       output << " + TYPE FENCE ;\n";
@@ -200,6 +240,7 @@ void writeFloorplanSections(DefTextOutput& output, const DesignStore& design, co
     }
     output << "END GROUPS\n\n";
   }
+
 }
 
 }  // namespace eccdb::def_detail

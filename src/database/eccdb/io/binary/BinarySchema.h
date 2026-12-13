@@ -9,9 +9,11 @@
 #include <type_traits>
 #include <vector>
 
-#include "tech/common/TechLayerAntennaComponents.h"
+#include "binary/LibraryArchive.h"
+#include "tech/antenna/TechLayerAntennaComponents.h"
 #include "design/constraint/model/ConstraintComponents.h"
 #include "design/fill/model/FillComponents.h"
+#include "design/floorplan/model/DefFloorplanComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
 #include "design/global/model/DesignGlobalComponents.h"
 #include "design/guide/model/GuideComponents.h"
@@ -19,16 +21,13 @@
 #include "design/pin_access/model/PinAccessComponents.h"
 #include "design/non_default_rule/component/NonDefaultRuleComponents.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "design/via/component/ViaComponents.h"
-#include "design/geometry/DesignGeometryComponents.h"
-#include "geometry/DomainGeometryComponents.h"
-#include "geometry/GeometryEntity.h"
+#include "design/routing/via/ViaComponents.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/cell_master/model/MasterObsComponents.h"
 #include "library/master_port/model/MasterPortComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "library/site/model/SiteComponents.h"
-#include "tech/common/TechRuleRelations.h"
+#include "tech/TechRuleRelations.h"
 #include "tech/cut_layer/model/CutLayerComponents.h"
 #include "tech/cut_layer/model/CutRuleComponents.h"
 #include "tech/cut_layer/model/CutRuleIds.h"
@@ -46,6 +45,20 @@
 
 namespace eccdb {
 
+template <typename Archive, typename Definition>
+  requires std::is_same_v<std::remove_cv_t<Definition>, DesignPropertyDefinition>
+void binaryArchive(Archive& archive, Definition& value)
+{
+  archive(value.object_type, value.name, value.type);
+  bool has_range = value.range.has_value();
+  archive(has_range);
+  if constexpr (!std::is_const_v<Definition>) {
+    if (has_range) value.range.emplace();
+  }
+  if (has_range) archive(value.range->first, value.range->second);
+  archive(value.number, value.text, value.name_map_string);
+}
+
 // TechConductorLayerRef has convenience constructors and is not an aggregate.
 template <typename Archive>
 void binaryArchive(Archive& archive, const TechConductorLayerRef& value)
@@ -59,11 +72,10 @@ void binaryArchive(Archive& archive, TechConductorLayerRef& value)
   archive(value.kind, value.entity);
 }
 
-// The serialized relationships retain the schema 15 field order. Ordinals
-// and reverse list positions are derived from the ordered vectors on load.
+// Ordinals and reverse positions are rebuilt from the ordered vectors.
 template <typename Archive, typename Value>
-  requires std::is_same_v<std::remove_cv_t<Value>, DesignNetInstancePins>
-           || std::is_same_v<std::remove_cv_t<Value>, DesignNetIoPins>
+  requires std::is_same_v<std::remove_cv_t<Value>, DesignNetInstanceTerms>
+           || std::is_same_v<std::remove_cv_t<Value>, DesignNetBlockTerms>
 void binaryArchive(Archive& archive, Value& value)
 {
   archive(value.values);
@@ -72,39 +84,30 @@ void binaryArchive(Archive& archive, Value& value)
   }
 }
 
-template <typename Archive>
-void binaryArchive(Archive& archive, const DesignInstanceTerm& value)
+template <typename Archive, typename Term>
+  requires std::is_same_v<std::remove_cv_t<Term>, DesignInstanceTerm>
+void binaryArchive(Archive& archive, Term& value)
 {
-  archive(value.instance, value.master_term, value.net, value.special_net);
+  archive(value.instance, value.master_term, value.net, value.special_net, value.flags);
 }
 
 template <typename Archive>
-void binaryArchive(Archive& archive, DesignInstanceTerm& value)
+void binaryArchive(Archive& archive, const DesignNetGeometryRecord& value)
 {
-  archive(value.instance, value.master_term, value.net, value.special_net);
+  archive(value.id.value, static_cast<uint8_t>(value.shape.index()));
+  std::visit([&](const auto& shape) { archive(shape); }, value.shape);
 }
 
 template <typename Archive>
-void binaryArchive(Archive& archive, const DesignRouteShape& value)
+void binaryArchive(Archive& archive, DesignNetGeometryRecord& value)
 {
-  archive(value.wire, value.layer, value.flags, value.source_path);
-  const auto kind = static_cast<uint8_t>(value.geometry.index());
-  archive(kind);
-  std::visit([&](const auto& geometry) { archive(geometry); }, value.geometry);
-}
-
-template <typename Archive>
-void binaryArchive(Archive& archive, DesignRouteShape& value)
-{
-  archive(value.wire, value.layer, value.flags, value.source_path);
   uint8_t kind = 0;
-  archive(kind);
+  archive(value.id.value, kind);
   switch (kind) {
-    case 0: { DesignRouteSegment geometry; archive(geometry); value.geometry = geometry; break; }
-    case 1: { DesignRouteVia geometry; archive(geometry); value.geometry = geometry; break; }
-    case 2: { DesignRoutePatch geometry; archive(geometry); value.geometry = geometry; break; }
-    case 3: { DesignRoutePoint geometry; archive(geometry); value.geometry = geometry; break; }
-    default: throw std::runtime_error("binary design has an invalid route Shape kind");
+    case 0: { DesignNetRectangle shape; archive(shape); value.shape = std::move(shape); break; }
+    case 1: { DesignNetPolygon shape; archive(shape); value.shape = std::move(shape); break; }
+    case 2: { DesignNetVia shape; archive(shape); value.shape = std::move(shape); break; }
+    default: throw std::runtime_error("binary design has an invalid SPECIALNET geometry kind");
   }
 }
 
@@ -137,33 +140,15 @@ void binaryArchive(Archive& archive, Wire& wire)
       wire.cold = std::make_unique<CompactWireColdData>();
       archive(*wire.cold);
     }
+    wire.checkBufferBounds();
   }
 }
 
 namespace binary_detail {
 
-// GeometryEntity is a 64-bit EnTT identifier.  Its width is part of each
-// geometry registry snapshot, so changing it invalidates all three archive
-// payloads even when the domain component lists stay unchanged.
-inline constexpr uint32_t kTechSchemaVersion = 12;
-inline constexpr uint32_t kLibrarySchemaVersion = 6;
-// Version 13 changes instance terms from records embedded in their owner to
-// independent DesignRegistry entities. Older payloads have a different
-// component layout and are intentionally rejected rather than migrated.
-// Version 15 adds optional DesignNetAliases provenance metadata.
-inline constexpr uint32_t kDesignSchemaVersionBeforeWildcards = 15;
-// Version 16 adds compact DEF special-net wildcard selectors.
-inline constexpr uint32_t kDesignSchemaVersionBeforeCompactWires = 16;
-inline constexpr uint32_t kDesignSchemaVersion = 17;
-
-struct LegacyDesignWire
-{
-  DesignNetId net;
-  DesignWireStatus status = DesignWireStatus::kRouted;
-  std::string shield_net;
-  std::vector<GeometryShapeId> shapes;
-  uint32_t next_source_path = 0;
-};
+inline constexpr uint32_t kTechSchemaVersion = 13;
+inline constexpr uint32_t kLibrarySchemaVersion = 7;
+inline constexpr uint32_t kDesignSchemaVersion = 23;
 
 template <typename... Types>
 struct BinaryTypeList
@@ -209,42 +194,28 @@ using TechBinaryComponents = BinaryTypeList<
 using LibraryBinaryComponents = BinaryTypeList<LibrarySite, LibraryCellMaster, LibraryMasterTerm, LibraryMasterTermAntenna,
                                                LibraryMasterPort, LibraryMasterObs>;
 
-// Geometry has its own EnTT registry.  These lists are deliberately separate
-// from the design/tech/library registries: a geometry entity is a first-class
-// editable object, and its owner keeps only the relation ID.
-using DomainGeometryBinaryComponents = BinaryTypeList<GeometryShape, GeometryRectangle, GeometryPolygon>;
-using LibraryGeometryBinaryComponents = BinaryTypeList<GeometryShape, GeometryRectangle, GeometryPolygon, LibraryViaPlacement>;
-
-template <typename... LegacyComponents>
-using DesignGeometryBinaryComponentsWith = BinaryTypeList<GeometryShape, LegacyComponents..., DesignGeometryRectangle, DesignGeometryPolygon, DesignGeometryNetVia,
-                                                        GeometryRectangle, GeometryPolygon, GeometryBoundary,
-                                                        DesignPinRectangle, DesignPinPolygon, DesignPinVia,
-                                                        DesignViaRectangle, DesignViaPolygon,
-                                                        DesignRouteGuide, DesignTrackAssignmentShape>;
-
-using DesignGeometryBinaryComponents = DesignGeometryBinaryComponentsWith<>;
-using LegacyDesignGeometryBinaryComponents = DesignGeometryBinaryComponentsWith<DesignRouteShape, DesignRouteShapeAttributes>;
-
-template <typename Wire, typename... Additional>
-using DesignBinaryComponentsWith
-    = BinaryTypeList<DesignRoot, DesignInfo, DesignDieArea, DesignCoreArea, DesignRow, DesignTrackGrid, DesignGCellGrid,
-                     DesignInstance, DesignInstanceTerms, DesignInstanceTerm, DesignBlockTerm, DesignBlockTermAntenna, DesignBlockPin, DesignNet,
-                     DesignNetInstancePins,
-                     DesignNetIoPins, DesignSpecialNet, DesignNetOptions, DesignNetAliases, Wire, DesignNetGeometry, DesignVia,
-                     DesignNonDefaultRule, DesignRegion, DesignGroup, DesignBlockage, DesignFill, DesignNetRouteGuides,
-                     DesignNetTrackAssignments, DesignPinAccessCatalog, DesignInstancePinAccessGroupIndex,
-                     DesignInstancePreferredPinAccess, DesignBlockPinAccessGroups, Additional...>;
-
-using DesignBinaryComponents = DesignBinaryComponentsWith<DesignWire, DesignSpecialNetWildcard>;
-using DesignBinaryComponentsV16 = DesignBinaryComponentsWith<LegacyDesignWire, DesignSpecialNetWildcard>;
-using DesignBinaryComponentsV15 = DesignBinaryComponentsWith<LegacyDesignWire>;
+using DesignBinaryComponents = BinaryTypeList<
+    DesignRoot, DesignInfo, DesignDieArea, DesignCoreArea, DesignRow, DesignTrackGrid, DesignGCellGrid,
+    DesignInstance, DesignInstanceTerms, DesignInstanceTerm, DesignBlockTerm, DesignBlockTermAntenna, DesignBlockPin,
+    DesignNet, DesignNetInstanceTerms, DesignNetBlockTerms, DesignSpecialNet, DesignNetOptions, DesignNetAliases,
+    DesignWire, DesignNetGeometry, DesignVia, DesignNonDefaultRule, DesignRegion, DesignGroup, DesignBlockage,
+    DesignFill, DesignNetRouteGuides, DesignNetTrackAssignments, DesignPinAccessCatalog, DesignInstancePinAccessGroupIndex,
+    DesignInstancePreferredPinAccess, DesignBlockPinAccessGroups, DesignSpecialNetWildcard, DefFloorplanExtensions,
+    DesignObjectProperties>;
 
 template <typename Entity, bool IncludeEntities = true, typename Registry, typename Archive, typename... Components>
-void writeRegistrySnapshot(const Registry& registry, Archive& archive, BinaryTypeList<Components...>)
+void writeRegistrySnapshot(const Registry& registry, Archive& archive, BinaryTypeList<Components...>,
+                           std::span<const DesignEntity> ordered_wires = {})
 {
   entt::basic_snapshot snapshot{registry};
   if constexpr (IncludeEntities) snapshot.template get<Entity>(archive);
   const auto write_component = [&]<typename Component>() {
+    if constexpr (std::same_as<Component, DesignWire>) {
+      if (!ordered_wires.empty()) {
+        snapshot.template get<Component>(archive, ordered_wires.begin(), ordered_wires.end());
+        return;
+      }
+    }
     if constexpr (entt::component_traits<Component, Entity>::in_place_delete) {
       // Stable deletion leaves tombstones in component storage. Persist only
       // live components: entity snapshot state retains generations/free slots,

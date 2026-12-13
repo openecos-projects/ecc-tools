@@ -28,7 +28,6 @@ set_target_properties(eccdb_tech_via_master_objects PROPERTIES EXPORT_NAME tech_
 target_link_libraries(eccdb_tech_via_master_objects
   PUBLIC
     eccdb_tech_layers_objects
-    eccdb_geometry_objects
 )
 
 eccdb_core_module(eccdb_tech_via_rule
@@ -58,7 +57,6 @@ set_target_properties(eccdb_tech_non_default_rule_objects PROPERTIES EXPORT_NAME
 target_link_libraries(eccdb_tech_non_default_rule_objects
   PUBLIC
     eccdb_entt
-    eccdb_geometry_objects
     eccdb_tech_layers_objects
     eccdb_tech_via_master_objects
     eccdb_tech_via_rule_generate_objects
@@ -71,7 +69,6 @@ eccdb_storage_target(eccdb_tech_database_objects)
 set_target_properties(eccdb_tech_database_objects PROPERTIES EXPORT_NAME tech_database)
 target_link_libraries(eccdb_tech_database_objects
   PUBLIC
-    eccdb_geometry_objects
     eccdb_tech_global_objects
     eccdb_tech_layers_objects
     eccdb_tech_via_rule_objects

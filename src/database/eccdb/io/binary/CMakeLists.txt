@@ -4,6 +4,7 @@
 eccdb_core_module(eccdb_binary_persistence
   BinaryFormat.cpp
   BinaryPayload.cpp
+  LibraryArchive.cpp
 )
 eccdb_storage_target(eccdb_binary_persistence_objects)
 set_target_properties(eccdb_binary_persistence_objects PROPERTIES EXPORT_NAME binary_persistence)
@@ -21,7 +22,7 @@ eccdb_core_module(eccdb_binary_import
 )
 eccdb_storage_target(eccdb_binary_import_objects)
 set_target_properties(eccdb_binary_import_objects PROPERTIES EXPORT_NAME binary_import)
-target_link_libraries(eccdb_binary_import_objects PUBLIC eccdb_binary_persistence_objects)
+target_link_libraries(eccdb_binary_import_objects PUBLIC eccdb_binary_persistence_objects PRIVATE eccdb_session_objects)
 
 eccdb_core_module(eccdb_binary_export
   BinaryDatabaseExporter.cpp

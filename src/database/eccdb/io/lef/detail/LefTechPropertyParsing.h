@@ -13,7 +13,7 @@
 #include <string>
 #include <string_view>
 
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace eccdb::lef_detail::property_parsing {
 

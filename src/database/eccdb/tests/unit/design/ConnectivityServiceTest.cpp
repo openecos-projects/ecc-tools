@@ -11,7 +11,6 @@
 
 #include "DesignTestFixture.h"
 #include "context/DatabaseContext.h"
-#include "design/geometry/DesignGeometryStorage.h"
 #include "design/guide/storage/DesignGuideStorage.h"
 #include "design/pin_access/model/PinAccessComponents.h"
 #include "design/routing/storage/DesignRoutingStorage.h"
@@ -89,8 +88,8 @@ TEST_F(ConnectivityServiceTest, HighDegreeNetsGrowWithoutRelocatingEveryEndpoint
     const auto block = service->createBlockTerm(DesignBlockTerm{.name = "IO" + std::to_string(index)});
     service->connect(term, net);
     service->connect(block, net);
-    const auto next_instance_capacity = registry.get<DesignNetInstancePins>(net.entity()).values.capacity();
-    const auto next_block_capacity = registry.get<DesignNetIoPins>(net.entity()).values.capacity();
+    const auto next_instance_capacity = registry.get<DesignNetInstanceTerms>(net.entity()).values.capacity();
+    const auto next_block_capacity = registry.get<DesignNetBlockTerms>(net.entity()).values.capacity();
     instance_relocations += next_instance_capacity != instance_capacity;
     block_relocations += next_block_capacity != block_capacity;
     instance_capacity = next_instance_capacity;
@@ -153,30 +152,30 @@ TEST_F(ConnectivityServiceTest, DeleteNetDetachesTermsAndDestroysOwnedRouting)
 {
   auto& netlist = design.netlistStorage();
   auto& routing = design.routingStorage();
-  auto& geometry = design.geometryStorage();
   auto& guides = design.guideStorage();
   const auto instance = netlist.createInstance(createInstance("u1"));
   const auto term = netlist.findInstanceTerm(instance, "A");
   const auto net = service->createNet(DesignNet{.name = "route"}, true);
   service->connect(term, net);
   const auto wire = routing.createWire(DesignWire{.net = net});
-  const auto standalone = geometry.appendNetShape(
+  const auto standalone = routing.appendNetShape(
       net, DesignNetRectangle{.layer = routing_layer, .rectangle = {0, 0, 20, 20}});
   guides.replaceGuides(net, {{.box = {0, 0, 20, 20}, .layer = routing_layer}});
-  const auto guide = guides.guides(net).front();
   guides.replaceTrackAssignments(net, {{.layer = routing_layer, .box = {0, 10, 20, 10}}});
-  const auto track = guides.trackAssignments(net).front();
 
   ASSERT_TRUE(routing.contains(wire));
-  ASSERT_TRUE(design.geometryRegistry().contains(standalone));
-  ASSERT_TRUE(design.geometryRegistry().contains(guide));
-  ASSERT_TRUE(design.geometryRegistry().contains(track));
+  ASSERT_EQ(routing.netShapes(net).size(), 1u);
+  EXPECT_EQ(routing.netShapes(net).front().id, standalone);
+  ASSERT_EQ(guides.guides(net).size(), 1u);
+  EXPECT_EQ(guides.guides(net).front().box, (Rect{0, 0, 20, 20}));
+  ASSERT_EQ(guides.trackAssignments(net).size(), 1u);
+  EXPECT_EQ(guides.trackAssignments(net).front().box, (Rect{0, 10, 20, 10}));
   EXPECT_TRUE(service->deleteNet(net));
   EXPECT_FALSE(netlist.contains(net));
   EXPECT_FALSE(routing.contains(wire));
-  EXPECT_FALSE(design.geometryRegistry().contains(standalone));
-  EXPECT_FALSE(design.geometryRegistry().contains(guide));
-  EXPECT_FALSE(design.geometryRegistry().contains(track));
+  EXPECT_TRUE(design.designRegistry().registry().view<const DesignNetGeometry>().empty());
+  EXPECT_TRUE(design.designRegistry().registry().view<const DesignNetRouteGuides>().empty());
+  EXPECT_TRUE(design.designRegistry().registry().view<const DesignNetTrackAssignments>().empty());
   EXPECT_FALSE(netlist.instanceTerm(term).net);
   EXPECT_FALSE(netlist.instanceTerm(term).special_net);
 }

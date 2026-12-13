@@ -7,9 +7,9 @@
 #include <string>
 
 #include "common/GeometryTypes.h"
-#include "design/common/DesignTypes.h"
-#include "tech/common/TechLayerIds.h"
-#include "tech/via_master/model/ViaMasterComponents.h"
+#include "design/DesignIds.h"
+#include "design/Orientation.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 
@@ -29,7 +29,6 @@ struct DesignWirePoint
 // design_via is populated.
 struct DesignWireVia
 {
-  uint32_t point_index = 0;
   TechViaMasterId tech_via;
   DesignViaId design_via;
   DesignOrientation orientation = DesignOrientation::kN;
@@ -47,13 +46,6 @@ namespace DesignWireViaFlag {
 constexpr uint32_t kHasMask = 1u << 0;
 constexpr uint32_t kHasArray = 1u << 1;
 }  // namespace DesignWireViaFlag
-
-// DEF path RECT is relative to one path point and is independent of a VIA.
-struct DesignWireRectangle
-{
-  uint32_t point_index = 0;
-  Rect delta;
-};
 
 namespace DesignWirePathFlag {
 constexpr uint32_t kHasWidth = 1u << 0;

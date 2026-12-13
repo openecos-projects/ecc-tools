@@ -53,12 +53,12 @@ bool isPg(Use use)
   return use == Use::kPower || use == Use::kGround;
 }
 
-const char* direction(DesignIoPinDirection direction)
+const char* direction(DesignBlockTermDirection direction)
 {
   switch (direction) {
-    case DesignIoPinDirection::kInput:
+    case DesignBlockTermDirection::kInput:
       return "input";
-    case DesignIoPinDirection::kOutput:
+    case DesignBlockTermDirection::kOutput:
       return "output";
     default:
       return "inout";
@@ -68,13 +68,13 @@ const char* direction(DesignIoPinDirection direction)
 struct Signal
 {
   std::string_view name;
-  DesignIoPinDirection direction = DesignIoPinDirection::kNone;
+  DesignBlockTermDirection direction = DesignBlockTermDirection::kNone;
 };
 
 struct Declaration
 {
   std::string_view name;
-  DesignIoPinDirection direction;
+  DesignBlockTermDirection direction;
   std::map<int, std::string_view> bits;
 };
 
@@ -146,17 +146,17 @@ class NetlistWriter
   void write()
   {
     std::map<std::string_view, Signal> names;
-    std::map<std::string_view, const DesignIoPin*> ports;
-    _netlist.forEachIoPin([&](auto, const DesignIoPin& pin) {
+    std::map<std::string_view, const DesignBlockTerm*> ports;
+    _netlist.forEachBlockTerm([&](auto, const DesignBlockTerm& pin) {
       if (_options.include_pg_nets || !isPg(pin.use)) {
         ports.emplace(pin.name, &pin);
-        const auto dir = pin.direction == DesignIoPinDirection::kNone ? DesignIoPinDirection::kInOut : pin.direction;
+        const auto dir = pin.direction == DesignBlockTermDirection::kNone ? DesignBlockTermDirection::kInOut : pin.direction;
         names.emplace(pin.name, Signal{pin.name, dir});
       }
     });
     for (const auto& [name, pin] : ports) {
       const auto net = connection(pin->net, pin->special_net);
-      if (net && pin->direction != DesignIoPinDirection::kInput && pin->direction != DesignIoPinDirection::kOutput) {
+      if (net && pin->direction != DesignBlockTermDirection::kInput && pin->direction != DesignBlockTermDirection::kOutput) {
         const auto& net_name = _netlist.net(net).name;
         const auto [alias, inserted] = _inout_names.emplace(net_name, name);
         if ((!inserted && alias->second != name) || (net_name != name && ports.contains(net_name))) {
@@ -175,7 +175,7 @@ class NetlistWriter
     _output << "module " << identifier(_info.name) << '(';
     bool first = true;
     for (const auto& [name, decl] : signals.declarations) {
-      if (decl.direction != DesignIoPinDirection::kNone) {
+      if (decl.direction != DesignBlockTermDirection::kNone) {
         _output << (first ? "" : ", ") << identifier(name);
         first = false;
       }
@@ -183,7 +183,7 @@ class NetlistWriter
     _output << ");\n";
 
     for (const auto& [name, decl] : signals.declarations) {
-      _output << "  " << (decl.direction == DesignIoPinDirection::kNone ? "wire" : direction(decl.direction)) << ' ';
+      _output << "  " << (decl.direction == DesignBlockTermDirection::kNone ? "wire" : direction(decl.direction)) << ' ';
       if (!decl.bits.empty()) {
         _output << '[' << decl.bits.rbegin()->first << ':' << decl.bits.begin()->first << "] ";
       }
@@ -197,7 +197,7 @@ class NetlistWriter
       }
       const auto& port = signals.ref(name);
       const auto& wire = signals.ref(netName(net));
-      if (pin->direction == DesignIoPinDirection::kInput) {
+      if (pin->direction == DesignBlockTermDirection::kInput) {
         _output << "  assign " << wire << " = " << port << ";\n";
       } else {
         _output << "  assign " << port << " = " << wire << ";\n";
@@ -244,13 +244,13 @@ class NetlistWriter
     }
 
     std::map<std::string_view, std::string_view> connections;
-    for (const auto pin_id : _netlist.instancePins(id)) {
-      const auto& pin = _netlist.instancePin(pin_id);
+    for (const auto pin_id : _netlist.instanceTerms(id)) {
+      const auto& pin = _netlist.instanceTerm(pin_id);
       const auto& term = _library.masterTermStorage().masterTerm(pin.master_term);
       if ((!_options.include_pg_nets && isPg(term.use)) || (constant && term.direction != LibraryMasterTermDirection::kOutput)) {
         continue;
       }
-      const auto special = _options.include_pg_nets ? _netlist.specialNetForInstancePin(pin_id) : DesignNetId{};
+      const auto special = _options.include_pg_nets ? _netlist.specialNetForInstanceTerm(pin_id) : DesignNetId{};
       const auto net = connection(pin.net, special);
       if (net) {
         connections.emplace(term.name, netName(net));

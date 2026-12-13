@@ -19,6 +19,7 @@
 #include "GdsWriter.h"
 #include "design/DesignStore.h"
 #include "design/fill/model/FillComponents.h"
+#include "design/routing/RouteViaArray.h"
 #include "geometry/PhysicalDesignService.h"
 
 namespace eccdb {
@@ -127,29 +128,30 @@ class ExportGeometry
     }
   }
 
-  void ioPin(DesignIoPinId id) { _physical.forEachIoPinGeometry(id, visitor(Purpose::kPin)); }
+  void blockTerm(DesignBlockTermId id) { _physical.forEachIoPinGeometry(id, visitor(Purpose::kPin)); }
 
   void net(DesignNetId id, bool special)
   {
+    const auto& routing = _physical.design().routingStorage();
     const auto purpose = special ? Purpose::kSpnet : Purpose::kNet;
-    _physical.forEachNetGeometry(
+    routing.forEachNetGeometry(
         id,
         {.rectangle
-         = [&](const DesignGeometryRectangle& value) { rectangle(layer(TechLayerId{value.layer.entity()}, purpose), value.rectangle); },
-         .polygon = [&](const DesignGeometryPolygon& value) { polygon(layer(TechLayerId{value.layer.entity()}, purpose), value.points); },
+         = [&](const DesignNetRectangle& value) { rectangle(layer(TechLayerId{value.layer.entity()}, purpose), value.rectangle); },
+         .polygon = [&](const DesignNetPolygon& value) { polygon(layer(TechLayerId{value.layer.entity()}, purpose), value.points); },
          .via =
-             [&](const DesignGeometryNetVia& value) {
+             [&](const DesignNetVia& value) {
                for (const auto origin : value.origins)
                  via(value.tech_via, value.design_via, origin, value.orientation, Purpose::kVia);
              }});
-    _physical.forEachNetWireShape(id, [&](DesignWireId, const DesignWire&, DesignRouteShapeId shape_id, const DesignRouteShape& shape,
+    routing.forEachNetWireShape(id, [&](DesignWireId, const DesignWire&, DesignRouteShapeId shape_id, const DesignRouteShape& shape,
                                           const DesignRouteShapeAttributes* attributes) {
       if (const auto* patch = std::get_if<DesignRoutePatch>(&shape.geometry)) {
         rectangle(layer(TechLayerId{shape.layer.entity()}, purpose), patch->rectangle);
       } else if (const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry)) {
         const auto mapping = layer(TechLayerId{shape.layer.entity()}, purpose);
         if (segment->begin.position.x == segment->end.position.x || segment->begin.position.y == segment->end.position.y) {
-          auto bounds = _physical.routeShapeBounds(shape_id);
+          auto bounds = routing.shapeBoundingBox(shape_id);
           // DEF default extensions use the integer half width at both ends.
           const bool horizontal = segment->begin.position.y == segment->end.position.y;
           const auto width = horizontal ? static_cast<int64_t>(bounds.ur_y) - bounds.ll_y : static_cast<int64_t>(bounds.ur_x) - bounds.ll_x;
@@ -165,15 +167,9 @@ class ExportGeometry
         }
       } else if (const auto* placement = std::get_if<DesignRouteVia>(&shape.geometry)) {
         const auto& definition = placement->via;
-        const auto origin = placement->origin.position;
-        const bool array = (definition.flags & DesignWireViaFlag::kHasArray) != 0;
-        for (uint32_t row = 0; row < (array ? definition.rows : 1); ++row) {
-          for (uint32_t col = 0; col < (array ? definition.columns : 1); ++col) {
-            const Point point{coordinate(origin.x + static_cast<double>(col) * definition.step_x),
-                              coordinate(origin.y + static_cast<double>(row) * definition.step_y)};
-            via(definition.tech_via, definition.design_via, point, definition.orientation, Purpose::kVia);
-          }
-        }
+        forEachRouteViaOrigin(*placement, [&](Point origin) {
+          via(definition.tech_via, definition.design_via, origin, definition.orientation, Purpose::kVia);
+        });
       }
     });
   }
@@ -181,44 +177,37 @@ class ExportGeometry
   void floorplan()
   {
     const auto& design = _physical.design();
-    const auto& geometry = design.geometryRegistry();
     const auto& constraints = design.constraintStorage();
     for (const auto id : constraints.blockages()) {
       const auto& blockage = constraints.blockage(id);
-      const auto mapping = blockage.kind == DesignBlockageKind::kRouting ? layer(TechLayerId{blockage.layer.entity()}, Purpose::kLefObs)
-                                                                         : _component_layer;
-      for (const auto shape : blockage.rectangles)
-        rectangle(mapping, geometry.get<GeometryRectangle>(shape).rectangle);
-      for (const auto shape : blockage.polygons)
-        polygon(mapping, geometry.get<GeometryPolygon>(shape).points);
+      const auto mapping
+          = blockage.kind == DesignBlockageKind::kRouting ? layer(TechLayerId{blockage.layer.entity()}, Purpose::kLefObs) : _component_layer;
+      for (const auto rect : blockage.geometry.rects)
+        rectangle(mapping, rect);
+      for (const auto& contour : blockage.geometry.polygons)
+        polygon(mapping, contour.points);
     }
     const auto& storage = design.fillStorage();
     for (const auto id : storage.fills()) {
       const auto& fill = storage.fill(id);
-      const auto mapping = layer(fill.layer, Purpose::kFill);
-      for (const auto shape : fill.rectangles)
-        rectangle(mapping, geometry.get<GeometryRectangle>(shape).rectangle);
-      if (const auto* polygons = design.designRegistry().registry().try_get<DesignLayerFillPolygons>(id.entity())) {
-        for (const auto& points : polygons->polygons)
-          polygon(mapping, points);
+      if (fill.isVia()) {
+        for (const auto origin : fill.origins)
+          via(fill.tech_via, fill.design_via, origin, DesignOrientation::kN, Purpose::kViaFill);
+      } else {
+        const auto mapping = layer(fill.layer, Purpose::kFill);
+        for (const auto rect : fill.geometry.rects) rectangle(mapping, rect);
+        for (const auto& contour : fill.geometry.polygons) polygon(mapping, contour.points);
       }
     }
     if (const auto* extensions = design.floorplanStorage().defExtensions()) {
       for (const auto& slot : extensions->slots) {
         const auto mapping = layer(slot.layer, Purpose::kSlot);
-        for (const auto rect : slot.rectangles)
+        for (const auto rect : slot.geometry.rects)
           rectangle(mapping, rect);
-        for (const auto& points : slot.polygons)
-          polygon(mapping, points);
+        for (const auto& contour : slot.geometry.polygons)
+          polygon(mapping, contour.points);
       }
-      for (const auto& fill : extensions->polygon_fills) {
-        for (const auto& points : fill.geometry.polygons)
-          polygon(layer(fill.layer, Purpose::kFill), points);
-      }
-      for (const auto& fill : extensions->via_fills) {
-        for (const auto origin : fill.origins)
-          via(fill.tech_via, fill.design_via, origin, DesignOrientation::kN, Purpose::kViaFill);
-      }
+
     }
   }
 
@@ -229,7 +218,7 @@ class ExportGeometry
     _writer.beginStructure(name);
     rectangle(_component_layer, {0, 0, coordinate(master.width), coordinate(master.height)});
     for (const auto term : master.terms) {
-      for (const auto pin : _physical.masterPins(term))
+      for (const auto pin : _physical.masterPorts(term))
         _physical.forEachMasterPinGeometry(pin, visitor(Purpose::kLefPin));
     }
     _physical.forEachMasterObstructionGeometry(id, visitor(Purpose::kLefObs));
@@ -408,7 +397,7 @@ void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions
   writer.beginStructure(info.name);
   geometry.die();
   physical.forEachInstance([&](DesignInstanceId id, const DesignInstance& instance, auto) { geometry.instance(id, instance); });
-  physical.forEachBlockTerm([&](DesignBlockTermId id, const DesignBlockTerm&) { geometry.ioPin(id); });
+  physical.forEachBlockTerm([&](DesignBlockTermId id, const DesignBlockTerm&) { geometry.blockTerm(id); });
   physical.forEachSpecialNet([&](DesignNetId id, const DesignNet&) { geometry.net(id, true); });
   physical.forEachRegularNet([&](DesignNetId id, const DesignNet&) { geometry.net(id, false); });
   geometry.floorplan();

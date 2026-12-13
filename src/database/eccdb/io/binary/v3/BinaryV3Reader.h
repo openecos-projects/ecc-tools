@@ -9,13 +9,12 @@
 
 namespace eccdb::binary_v3 {
 
-enum class BinaryLoadMask { kGlobalOnly, kNetlistOnly, kViewerFirstFrame, kFull };
+enum class BinaryLoadMask { kGlobalOnly, kNetlistOnly, kViewerFirstFrame, kFull, kNativeDesign };
 
 class BinaryV3Reader
 {
  public:
-  // Opens and validates only the header and TOC. Individual payloads are
-  // validated when read. A full load additionally verifies the file hash.
+  // Validates header and TOC structure before reading the requested payloads.
   explicit BinaryV3Reader(const std::filesystem::path& path);
 
   [[nodiscard]] const BinaryV3FileHeader& header() const noexcept { return _header; }

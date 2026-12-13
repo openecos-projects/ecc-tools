@@ -352,14 +352,6 @@ void rollbackImport(TechStore& database) noexcept
   database.globalStorage().removeUseMinSpacingObs();
   database.globalStorage().removeManufacturingGrid();
   database.globalStorage().removeUnits();
-  auto& geometry_registry = database.geometryRegistry().registry();
-  std::vector<GeometryShapeId> shapes;
-  for (const auto entity : geometry_registry.view<const GeometryShape>()) {
-    shapes.emplace_back(entity);
-  }
-  for (const auto shape : shapes) {
-    static_cast<void>(database.geometryRegistry().destroy(shape));
-  }
 }
 
 void commitImport(TechStore& database, const PreparedImport& prepared)

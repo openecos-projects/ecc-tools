@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #pragma once
 
@@ -8,8 +7,7 @@
 
 #include "common/SymbolTable.h"
 #include "design/DesignAccess.h"
-#include "design/common/DesignTypes.h"
-#include "geometry/GeometryRegistry.h"
+#include "design/DesignIds.h"
 
 namespace eccdb {
 
@@ -23,8 +21,6 @@ class DesignRegistry
 
   [[nodiscard]] registry_type& registry() noexcept { return _registry; }
   [[nodiscard]] const registry_type& registry() const noexcept { return _registry; }
-  [[nodiscard]] GeometryRegistry& geometryRegistry() noexcept { return _geometry; }
-  [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _geometry; }
 
   [[nodiscard]] auto writeGuard() { return DesignAccess::WriteGuard{_access}; }
   [[nodiscard]] auto tryWriteGuard() { return _access.tryWriteGuard(); }
@@ -49,7 +45,6 @@ class DesignRegistry
   uint64_t _instances_epoch = 1;
   SymbolTable _symbols;
   registry_type _registry;
-  GeometryRegistry _geometry;
   uint64_t _geometry_epoch = 1;
 };
 

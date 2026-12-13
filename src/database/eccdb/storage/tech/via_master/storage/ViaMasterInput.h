@@ -3,23 +3,24 @@
 
 #pragma once
 
-#include "geometry/GeometryInput.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/via_master/model/ViaMasterComponents.h"
 
 namespace eccdb {
 
-// Write-side geometry for one fixed or generated VIA. Storage validates the
-// layer roles and materializes each primitive as an independent GeometryShapeId.
+// Write-side layer geometry for one fixed or generated VIA. Storage validates
+// layer roles and moves these values onto the owning VIA definition.
 struct TechViaMasterShapeInput
 {
   TechConductorLayerRef bottom_layer;
-  GeometryInput bottom_geometry;
+  PlanarGeometry bottom_geometry;
 
   TechCutLayerId cut_layer;
-  GeometryInput cut_geometry;
+  PlanarGeometry cut_geometry;
 
   TechConductorLayerRef top_layer;
-  GeometryInput top_geometry;
+  PlanarGeometry top_geometry;
 };
+
+[[nodiscard]] TechViaGeometry makeViaGeometry(TechViaMasterShapeInput shapes);
 
 }  // namespace eccdb

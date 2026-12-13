@@ -26,22 +26,20 @@ struct FloorplanProjection
     for (const auto point : value) points.push_back({point.x, point.y});
   }
 
-  FloorplanObjectPod area(const DesignGeometryStorage& storage, uint64_t id, uint16_t kind, uint32_t layer,
-                          std::span<const GeometryShapeId> rect_ids, std::span<const GeometryShapeId> poly_ids)
+  FloorplanObjectPod area(uint64_t id, uint16_t kind, uint32_t layer, std::span<const Rect> rects,
+                          std::span<const Polygon> contours)
   {
-    FloorplanObjectPod row{.id = id, .kind = kind, .first = count32(rectangles.size()), .count = count32(rect_ids.size()),
-                           .polygon_first = count32(polygons.size()), .polygon_count = count32(poly_ids.size()), .layer_id = layer};
+    FloorplanObjectPod row{.id = id, .kind = kind, .first = count32(rectangles.size()), .count = count32(rects.size()),
+                           .polygon_first = count32(polygons.size()), .polygon_count = count32(contours.size()), .layer_id = layer};
     std::optional<Rect> bbox;
-    const auto recordBounds = [&](GeometryShapeId shape) {
-      const auto box = storage.boundsUncached(shape);
-      bbox = bbox ? bbox->united(box) : box;
-      return box;
-    };
-    for (const auto shape : rect_ids) appendRect(layer, recordBounds(shape));
-    for (const auto shape : poly_ids) {
-      const auto view = storage.shape(shape);
-      if (const auto* polygon = std::get_if<const GeometryPolygon*>(&view.payload)) appendPolygon(layer, (*polygon)->points);
-      static_cast<void>(recordBounds(shape));
+    const auto include = [&](Rect box) { bbox = bbox ? bbox->united(box) : box; };
+    for (const auto box : rects) {
+      appendRect(layer, box);
+      include(box);
+    }
+    for (const auto& contour : contours) {
+      appendPolygon(layer, contour.points);
+      include(contour.bounds());
     }
     row.bbox = rect(bbox.value_or(Rect{}));
     return row;
@@ -55,7 +53,6 @@ BinaryV3Chunk encodeFloorplan(const DesignStore& design, const LibraryIndices& l
 {
   FloorplanProjection projection;
   const auto& registry = design.designRegistry().registry();
-  const auto& geometry = design.geometryStorage();
   for (auto [entity, row] : registry.view<const DesignRow>().each()) {
     const DesignRowId id{entity};
     projection.rows.push_back({.id = id64(id), .name_sym = symbol(symbols, row.name), .kind = 1,
@@ -76,7 +73,7 @@ BinaryV3Chunk encodeFloorplan(const DesignStore& design, const LibraryIndices& l
                                .count_x = grid.line_count, .step_x = grid.step, .aux = static_cast<uint32_t>(grid.axis)});
   }
   for (auto [entity, region] : registry.view<const DesignRegion>().each()) {
-    auto row = projection.area(geometry, id64(DesignRegionId{entity}), 4, 0, region.rectangles, {});
+    auto row = projection.area(id64(DesignRegionId{entity}), 4, 0, region.rectangles, {});
     row.name_sym = symbol(symbols, region.name);
     row.aux = static_cast<uint32_t>(region.type);
     projection.rows.push_back(row);
@@ -88,44 +85,38 @@ BinaryV3Chunk encodeFloorplan(const DesignStore& design, const LibraryIndices& l
     for (const auto id : group.instances) projection.refs.push_back(indexOf(indices.instances, id64(id)));
   }
   for (auto [entity, blockage] : registry.view<const DesignBlockage>().each()) {
-    auto row = projection.area(geometry, id64(DesignBlockageId{entity}), 6, blockage.layer ? id32(blockage.layer) : 0,
-                               blockage.rectangles, blockage.polygons);
+    auto row = projection.area(id64(DesignBlockageId{entity}), 6, blockage.layer ? id32(blockage.layer) : 0,
+                               blockage.geometry.rects, blockage.geometry.polygons);
     row.flags = static_cast<uint16_t>(blockage.flags);
     row.aux = static_cast<uint32_t>(blockage.kind);
     projection.rows.push_back(row);
   }
-  for (auto [entity, fill] : registry.view<const DesignFill>().each()) {
-    auto row = projection.area(geometry, id64(DesignFillId{entity}), 7, id32(fill.layer), fill.rectangles, {});
-    row.flags = static_cast<uint16_t>(fill.flags);
-    row.aux = fill.mask;
-    projection.rows.push_back(row);
+  for (const auto id : design.fillStorage().fills()) {
+    const auto& fill = design.fillStorage().fill(id);
+    if (fill.isVia()) {
+      projection.rows.push_back({.id = fill.tech_via ? id64(fill.tech_via) : id64(fill.design_via), .kind = 10,
+                                 .flags = static_cast<uint16_t>(bool(fill.flags & DesignFillFlag::kOpc) | (bool(fill.design_via) << 1)),
+                                 .first = count32(projection.points.size()), .count = count32(fill.origins.size()), .aux = fill.mask});
+      for (const auto p : fill.origins) projection.points.push_back({p.x, p.y});
+    } else {
+      auto row = projection.area(id64(id), 7, id32(fill.layer), fill.geometry.rects, fill.geometry.polygons);
+      row.flags = static_cast<uint16_t>(fill.flags);
+      row.aux = fill.mask;
+      projection.rows.push_back(row);
+    }
   }
   for (uint32_t i = 0, size = count32(projection.rows.size()); i < size; ++i) {
-    indices.floorplan.emplace(projection.rows[i].id, i);
+    if (projection.rows[i].kind != 10) indices.floorplan.emplace(projection.rows[i].id, i);
   }
 
   if (const auto* ext = design.floorplanStorage().defExtensions()) {
     for (const auto& slot : ext->slots) {
       const auto layer = id32(slot.layer);
       projection.rows.push_back({.id = UINT64_MAX, .kind = 8, .first = count32(projection.rectangles.size()),
-                                 .count = count32(slot.rectangles.size()), .polygon_first = count32(projection.polygons.size()),
-                                 .polygon_count = count32(slot.polygons.size()), .layer_id = layer});
-      for (const auto box : slot.rectangles) projection.appendRect(layer, box);
-      for (const auto& polygon : slot.polygons) projection.appendPolygon(layer, polygon);
-    }
-    for (const auto& fill : ext->polygon_fills) {
-      const auto layer = id32(fill.layer);
-      projection.rows.push_back({.id = UINT64_MAX, .kind = 9, .flags = static_cast<uint16_t>(fill.opc),
-                                 .polygon_first = count32(projection.polygons.size()), .polygon_count = count32(fill.geometry.polygons.size()),
-                                 .layer_id = layer, .aux = static_cast<uint32_t>(fill.mask)});
-      for (const auto& polygon : fill.geometry.polygons) projection.appendPolygon(layer, polygon);
-    }
-    for (const auto& fill : ext->via_fills) {
-      projection.rows.push_back({.id = fill.tech_via ? id64(fill.tech_via) : id64(fill.design_via), .kind = 10,
-                                 .flags = static_cast<uint16_t>(fill.opc | (bool(fill.design_via) << 1)),
-                                 .first = count32(projection.points.size()), .count = count32(fill.origins.size()),
-                                 .aux = static_cast<uint32_t>(fill.mask)});
-      for (const auto p : fill.origins) projection.points.push_back({p.x, p.y});
+                                 .count = count32(slot.geometry.rects.size()), .polygon_first = count32(projection.polygons.size()),
+                                 .polygon_count = count32(slot.geometry.polygons.size()), .layer_id = layer});
+      for (const auto box : slot.geometry.rects) projection.appendRect(layer, box);
+      for (const auto& polygon : slot.geometry.polygons) projection.appendPolygon(layer, polygon.points);
     }
     for (const auto& property : ext->property_definitions) {
       projection.rows.push_back({.id = UINT64_MAX, .name_sym = symbol(symbols, property.name), .kind = 11,

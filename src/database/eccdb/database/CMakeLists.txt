@@ -9,7 +9,7 @@ set_target_properties(eccdb_database_owner_objects PROPERTIES EXPORT_NAME databa
 eccdb_storage_target(eccdb_database_owner_objects)
 target_link_libraries(eccdb_database_owner_objects
   PUBLIC
-    eccdb_service_objects
+    eccdb_session_objects
   PRIVATE
     eccdb_binary_export_objects
     eccdb_binary_import_objects

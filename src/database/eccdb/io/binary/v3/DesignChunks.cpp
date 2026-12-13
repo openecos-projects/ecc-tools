@@ -6,6 +6,7 @@
 #include <numeric>
 
 #include "design/DesignStore.h"
+#include "design/GeometryTransform.h"
 #include "design/hierarchy/DesignHierarchyStorage.h"
 
 namespace eccdb::binary_v3::detail {
@@ -23,15 +24,17 @@ uint64_t interleave(uint32_t coordinate)
   return (bits | bits << 1) & 0x5555555555555555ull;
 }
 
-Rect blockPinBounds(const DesignGeometryStorage& geometry, const DesignBlockPin& pin)
+Rect blockPinBounds(const DesignRoutingStorage& routing, const DesignBlockPin& pin)
 {
   std::optional<Rect> bbox;
-  for (auto shapes : {std::span<const GeometryShapeId>{pin.rectangles}, std::span<const GeometryShapeId>{pin.polygons},
-                      std::span<const GeometryShapeId>{pin.vias}}) {
-    for (const auto shape : shapes) {
-      const auto b = geometry.boundsUncached(shape);
-      bbox = bbox ? bbox->united(b) : b;
-    }
+  const auto append = [&](Rect local) {
+    const auto placed = placeOrientedRect(local, pin.origin, pin.orientation);
+    bbox = bbox ? bbox->united(placed) : placed;
+  };
+  for (const auto& rectangle : pin.rectangles) append(rectangle.rectangle);
+  for (const auto& polygon : pin.polygons) append(pointBounds(polygon.points));
+  for (const auto& via : pin.vias) {
+    append(routing.viaPlacementBounds(via.tech_via, via.design_via, via.origin, DesignOrientation::kN));
   }
   return bbox.value_or(Rect{pin.origin.x, pin.origin.y, pin.origin.x, pin.origin.y});
 }
@@ -104,7 +107,7 @@ BinaryV3Chunk encodeNetlist(const DesignStore& design, const DesignHierarchyStor
     indices.block_pins.emplace(id, count32(block_pins.size()));
     block_pins.push_back({id, indexOf(term_indices, id64(pin.term)), static_cast<uint8_t>(pin.orientation),
                           static_cast<uint8_t>(pin.placement_status), static_cast<uint16_t>(pin.flags),
-                          rect(blockPinBounds(design.geometryStorage(), pin)), pin.origin.x, pin.origin.y});
+                          rect(blockPinBounds(design.routingStorage(), pin)), pin.origin.x, pin.origin.y});
   }
 
   std::vector<uint32_t> offsets(nets.size() + 1);
@@ -140,20 +143,51 @@ BinaryV3Chunk encodeNetlist(const DesignStore& design, const DesignHierarchyStor
   return builder.finish(kDesignNetlistCsrPod, sizeof(NetPod), header);
 }
 
-void restoreInstanceTermFlags(const BinaryV3Chunk& netlist, DesignStore& design)
+BinaryV3Chunk encodeGeometry(const DesignStore& design, std::span<const char> archive)
 {
-  const ChunkView view(netlist.bytes);
-  const auto table = view.at<NetlistCsrHeader>().pins;
-  auto& registry = design.designRegistry().registry();
-  for (const auto& pin : view.table<NetPinPod>(table)) {
-    if (pin.instance_index == kNoIndex || pin.flags == 0) continue;
-    const auto entity = static_cast<DesignEntity>(pin.id);
-    auto* term = registry.try_get<DesignInstanceTerm>(entity);
-    if (!term || id64(DesignInstanceTermId{entity}) != pin.id || pin.flags > UINT16_MAX) {
-      throw std::runtime_error("invalid Binary v3 instance terminal flags or identity");
+  const auto& routing = design.routingStorage();
+  const auto owners = design.designRegistry().registry().view<const DesignNetGeometry>();
+  std::vector<DesignNetId> nets;
+  nets.reserve(owners.size());
+  for (const auto entity : owners) nets.emplace_back(entity);
+  std::sort(nets.begin(), nets.end(), [](auto lhs, auto rhs) { return id64(lhs) < id64(rhs); });
+  std::vector<GeometryPod> rows;
+  std::vector<PointPod> points;
+  for (const auto net : nets) {
+    for (const auto& record : routing.netShapes(net)) {
+      std::visit([&](const auto& value) {
+        using Shape = std::remove_cvref_t<decltype(value)>;
+        const auto first = count32(points.size());
+        Rect bounds;
+        uint32_t layer = 0;
+        uint32_t point_count = 0;
+        if constexpr (std::is_same_v<Shape, DesignNetRectangle>) {
+          bounds = value.rectangle;
+          layer = id32(value.layer);
+        } else if constexpr (std::is_same_v<Shape, DesignNetPolygon>) {
+          bounds = pointBounds(value.points);
+          layer = id32(value.layer);
+          point_count = count32(value.points.size());
+          for (const auto point : value.points) points.push_back({point.x, point.y});
+        } else {
+          std::optional<Rect> envelope;
+          for (const auto origin : value.origins) {
+            const auto placed = routing.viaPlacementBounds(value.tech_via, value.design_via, origin, value.orientation);
+            envelope = envelope ? envelope->united(placed) : placed;
+          }
+          bounds = envelope.value_or(Rect{});
+        }
+        // This is a deterministic row identity for the exported table. The
+        // private archive separately retains each Net's local record ID.
+        rows.push_back({static_cast<uint64_t>(rows.size()), id64(net), rect(bounds), layer, value.flags, first, point_count,
+                        static_cast<uint8_t>(netShapeKind(value)),
+                        static_cast<uint8_t>(GeometryOwnerDomain::kDesignNet), 0, UINT32_MAX});
+      }, record.shape);
     }
-    term->flags = static_cast<uint16_t>(pin.flags);
   }
+  ChunkBuilder builder(sizeof(GeometryHeader));
+  const GeometryHeader header{builder.table(rows), builder.table(points), builder.append(archive)};
+  return builder.finish(kDesignGeometryPod, sizeof(GeometryPod), header);
 }
 
 }  // namespace eccdb::binary_v3::detail

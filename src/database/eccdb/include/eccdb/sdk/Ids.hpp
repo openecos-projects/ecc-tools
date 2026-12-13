@@ -41,7 +41,6 @@ class Id
 
 using InstanceId = detail::Id<eccdb_instance_id_t>;
 using NetId = detail::Id<eccdb_net_id_t>;
-using ShapeId = detail::Id<eccdb_shape_id_t>;
 using LayerId = detail::Id<eccdb_layer_id_t>;
 using MasterId = detail::Id<eccdb_master_id_t>;
 using ViaId = detail::Id<eccdb_via_id_t>;

@@ -22,14 +22,11 @@
 #include "lef/LefLibraryExporter.h"
 #include "lef/LefTechExporter.h"
 #include "binary/BinaryDatabaseImporter.h"
-#include "geometry/DomainGeometryComponents.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
 #include "LefPdkCorpus.h"
 #include "binary/BinaryArchive.h"
-#include "library/cell_master/storage/MasterObsInput.h"
-#include "library/common/LibraryGeometry.h"
-#include "library/master_port/storage/MasterPortInput.h"
+#include "library/LibraryGeometry.h"
 #include "tech/TechStore.h"
 #include "tech/via_master/storage/ViaMasterInput.h"
 
@@ -278,16 +275,12 @@ END LIBRARY
   ASSERT_EQ(source_ports.size(), 1u);
   const auto& source_port = source_library.masterPortStorage().masterPort(source_ports.front());
   ASSERT_EQ(source_port.vias.size(), 1u);
-  const auto source_port_via = source_port.vias.front();
-  EXPECT_EQ(source_library.geometryRegistry().shape(source_port_via).kind, GeometryShapeKind::kLibraryVia);
-  const auto& source_port_placement = source_library.geometryRegistry().get<const LibraryViaPlacement>(source_port_via);
+  const auto& source_port_placement = source_port.vias.front();
   EXPECT_EQ(source_port_placement.via, source_via);
   EXPECT_EQ(source_port_placement.origin, (Point{500, 600}));
   const auto& source_obs = source_library.cellMasterStorage().obs(master);
   ASSERT_EQ(source_obs.vias.size(), 1u);
-  const auto source_obs_via = source_obs.vias.front();
-  EXPECT_EQ(source_library.geometryRegistry().shape(source_obs_via).kind, GeometryShapeKind::kLibraryVia);
-  const auto& source_obs_placement = source_library.geometryRegistry().get<const LibraryViaPlacement>(source_obs_via);
+  const auto& source_obs_placement = source_obs.vias.front();
   EXPECT_EQ(source_obs_placement.via, source_via);
   EXPECT_EQ(source_obs_placement.origin, (Point{700, 800}));
 
@@ -382,16 +375,12 @@ END LIBRARY
   ASSERT_EQ(restored_ports.size(), 1u);
   const auto& restored_port = library->masterPortStorage().masterPort(restored_ports.front());
   ASSERT_EQ(restored_port.vias.size(), 1u);
-  const auto restored_port_via = restored_port.vias.front();
-  EXPECT_EQ(library->geometryRegistry().shape(restored_port_via).kind, GeometryShapeKind::kLibraryVia);
-  const auto& restored_port_placement = library->geometryRegistry().get<const LibraryViaPlacement>(restored_port_via);
+  const auto& restored_port_placement = restored_port.vias.front();
   EXPECT_EQ(restored_port_placement.via, restored_library_via);
   EXPECT_EQ(restored_port_placement.origin, (Point{500, 600}));
   const auto& restored_obs = library->cellMasterStorage().obs(restored_master);
   ASSERT_EQ(restored_obs.vias.size(), 1u);
-  const auto restored_obs_via = restored_obs.vias.front();
-  EXPECT_EQ(library->geometryRegistry().shape(restored_obs_via).kind, GeometryShapeKind::kLibraryVia);
-  const auto& restored_obs_placement = library->geometryRegistry().get<const LibraryViaPlacement>(restored_obs_via);
+  const auto& restored_obs_placement = restored_obs.vias.front();
   EXPECT_EQ(restored_obs_placement.via, restored_library_via);
   EXPECT_EQ(restored_obs_placement.origin, (Point{700, 800}));
   const auto restored_ndr = technology->nonDefaultRuleStorage().findNonDefaultRule("WIDE");
@@ -492,37 +481,36 @@ TEST(BinaryDatabaseArchiveTest, LibraryViaPlacementsResolveAndCascadeWithTheirOw
   const auto term = library.masterTermStorage().createMasterTerm(master, LibraryMasterTerm{.name = "A"});
 
   const auto port = library.masterPortStorage().createMasterPort(
-      term, LibraryMasterPortInput{.vias = {{.via = tech_via, .origin = {10, 20}}}});
+      term, LibraryMasterPort{.vias = {{.via = tech_via, .origin = {10, 20}}}});
   const auto first_port_via = library.masterPortStorage().masterPort(port).vias.front();
-  ASSERT_TRUE(library.geometryRegistry().contains(first_port_via));
-  EXPECT_EQ(library.geometryRegistry().shape(first_port_via).kind, GeometryShapeKind::kLibraryVia);
-  EXPECT_EQ(library.geometryRegistry().get<const LibraryViaPlacement>(first_port_via).origin, (Point{10, 20}));
+  EXPECT_EQ(first_port_via.via, tech_via);
+  EXPECT_EQ(first_port_via.origin, (Point{10, 20}));
 
-  library.masterPortStorage().updateMasterPort(port, LibraryMasterPortInput{.vias = {{.via = tech_via, .origin = {30, 40}}}});
+  library.masterPortStorage().updateMasterPort(port, LibraryMasterPort{.vias = {{.via = tech_via, .origin = {30, 40}}}});
   const auto updated_port_via = library.masterPortStorage().masterPort(port).vias.front();
-  EXPECT_FALSE(library.geometryRegistry().contains(first_port_via));
-  ASSERT_TRUE(library.geometryRegistry().contains(updated_port_via));
-  EXPECT_EQ(library.geometryRegistry().get<const LibraryViaPlacement>(updated_port_via).via, tech_via);
-  EXPECT_EQ(library.geometryRegistry().get<const LibraryViaPlacement>(updated_port_via).origin, (Point{30, 40}));
+  EXPECT_EQ(updated_port_via.via, tech_via);
+  EXPECT_EQ(updated_port_via.origin, (Point{30, 40}));
 
   const auto deleted_port = library.masterPortStorage().createMasterPort(
-      term, LibraryMasterPortInput{.vias = {{.via = tech_via, .origin = {50, 60}}}});
-  const auto deleted_port_via = library.masterPortStorage().masterPort(deleted_port).vias.front();
+      term, LibraryMasterPort{.vias = {{.via = tech_via, .origin = {50, 60}}}});
   ASSERT_TRUE(library.masterPortStorage().destroyMasterPort(deleted_port));
-  EXPECT_FALSE(library.geometryRegistry().contains(deleted_port_via));
+  EXPECT_FALSE(library.libraryRegistry().registry().valid(deleted_port.entity()));
+  ASSERT_EQ(library.masterPortStorage().masterPorts(term).size(), 1u);
+  EXPECT_EQ(library.masterPortStorage().masterPorts(term).front(), port);
 
-  library.cellMasterStorage().setObs(master, LibraryMasterObsInput{.vias = {{.via = tech_via, .origin = {70, 80}}}});
+  library.cellMasterStorage().setObs(master, LibraryMasterObs{.vias = {{.via = tech_via, .origin = {70, 80}}}});
   const auto obs_via = library.cellMasterStorage().obs(master).vias.front();
-  ASSERT_TRUE(library.geometryRegistry().contains(obs_via));
-  EXPECT_EQ(library.geometryRegistry().get<const LibraryViaPlacement>(obs_via).origin, (Point{70, 80}));
+  EXPECT_EQ(obs_via.via, tech_via);
+  EXPECT_EQ(obs_via.origin, (Point{70, 80}));
   library.cellMasterStorage().clearObs(master);
-  EXPECT_FALSE(library.geometryRegistry().contains(obs_via));
+  EXPECT_FALSE(library.cellMasterStorage().hasObs(master));
 
   ASSERT_TRUE(library.cellMasterStorage().destroyCellMaster(master));
-  EXPECT_FALSE(library.geometryRegistry().contains(updated_port_via));
+  EXPECT_FALSE(library.libraryRegistry().registry().valid(port.entity()));
+  EXPECT_FALSE(library.libraryRegistry().registry().valid(term.entity()));
 }
 
-TEST(BinaryDatabaseArchiveTest, RejectsRestoredLibraryGeometryWithAmbiguousOrOrphanPayloads)
+TEST(BinaryDatabaseArchiveTest, ExplicitDiagnosticsRejectInvalidLibraryGeometryAndOwners)
 {
   TechStore technology;
   const auto m1 = technology.createRoutingLayer(
@@ -539,48 +527,42 @@ TEST(BinaryDatabaseArchiveTest, RejectsRestoredLibraryGeometryWithAmbiguousOrOrp
                               .top_layer = m2,
                               .top_geometry = {.rects = {{-3, -3, 3, 3}}}});
 
-  const auto add_port = [](LibraryStore& library, LibraryMasterPortInput input) {
+  const auto add_port = [](LibraryStore& library, LibraryMasterPort input) {
     const auto master = library.cellMasterStorage().createCellMaster(LibraryCellMaster{.name = "CELL"});
     const auto term = library.masterTermStorage().createMasterTerm(master, LibraryMasterTerm{.name = "A"});
     return library.masterPortStorage().createMasterPort(term, input);
   };
-  const auto expect_restore_rejected = [&](const LibraryStore& library, std::string_view stem) {
+  const auto expect_diagnostic = [&](const LibraryStore& library, std::string_view stem) {
     const TemporaryFile archive{stem, ".edb"};
     ASSERT_NO_THROW(BinaryDatabaseExporter::saveLibrary(archive.path(), library));
-    EXPECT_THROW(BinaryDatabaseImporter::loadLibrary(archive.path(), technology), std::runtime_error);
+    auto restored = BinaryDatabaseImporter::loadLibrary(archive.path(), technology);
+    EXPECT_THROW(restored->validateRestoredGeometry(), std::runtime_error);
   };
 
   {
     LibraryStore library(technology.techRegistry());
     const auto port = add_port(
-        library, LibraryMasterPortInput{.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{0, 0, 10, 10}}}}}});
-    const auto& stored_port = library.masterPortStorage().masterPort(port);
-    ASSERT_EQ(stored_port.layer_clauses.size(), 1u);
-    ASSERT_EQ(stored_port.layer_clauses.front().geometry.size(), 1u);
-    const auto rectangle = stored_port.layer_clauses.front().geometry.front();
-    library.geometryRegistry().registry().emplace<GeometryPolygon>(rectangle.entity(), GeometryPolygon{.points = {{0, 0}, {10, 0}, {10, 10}}});
-    expect_restore_rejected(library, "library-double-layer-payload");
+        library, LibraryMasterPort{.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{0, 0, 10, 10}}}}}});
+    auto& stored_port = library.libraryRegistry().registry().get<LibraryMasterPort>(port.entity());
+    stored_port.layer_clauses.front().geometry.rects.front() = {0, 0, 0, 10};
+    expect_diagnostic(library, "library-degenerate-rectangle");
   }
 
   {
     LibraryStore library(technology.techRegistry());
-    const auto port = add_port(library, LibraryMasterPortInput{.vias = {{.via = tech_via, .origin = {10, 20}}}});
-    const auto& stored_port = library.masterPortStorage().masterPort(port);
-    ASSERT_EQ(stored_port.vias.size(), 1u);
-    const auto via = stored_port.vias.front();
-    library.geometryRegistry().registry().emplace<GeometryRectangle>(via.entity(), GeometryRectangle{.rectangle = {0, 0, 10, 10}});
-    expect_restore_rejected(library, "library-via-with-rectangle-payload");
+    const auto port = add_port(library, LibraryMasterPort{.vias = {{.via = tech_via, .origin = {10, 20}}}});
+    auto& stored_port = library.libraryRegistry().registry().get<LibraryMasterPort>(port.entity());
+    stored_port.vias.front().via = {};
+    expect_diagnostic(library, "library-missing-tech-via");
   }
 
   {
     LibraryStore library(technology.techRegistry());
     const auto port = add_port(
-        library, LibraryMasterPortInput{.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{20, 20, 30, 30}}}}}});
+        library, LibraryMasterPort{.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{20, 20, 30, 30}}}}}});
     auto& stored_port = library.libraryRegistry().registry().get<LibraryMasterPort>(port.entity());
-    const auto rectangle = stored_port.layer_clauses.front().geometry.front();
-    stored_port.layer_clauses.front().geometry.clear();
-    library.geometryRegistry().registry().remove<GeometryShape>(rectangle.entity());
-    expect_restore_rejected(library, "library-payload-without-metadata");
+    stored_port.term = {};
+    expect_diagnostic(library, "library-port-without-term");
   }
 }
 

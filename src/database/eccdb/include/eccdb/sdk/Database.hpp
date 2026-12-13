@@ -83,10 +83,6 @@ class Database
                                       static_cast<eccdb_binary_codec_t>(codec)));
   }
 
-  void renderThumbnailPng(const std::filesystem::path& path, std::uint32_t width, std::uint32_t height) const
-  {
-    checkStatus(eccdb_render_thumbnail_png(_db.get(), path.string().c_str(), width, height));
-  }
 
   void prepareReadViews() const { checkStatus(eccdb_prepare_read_views(_db.get())); }
 

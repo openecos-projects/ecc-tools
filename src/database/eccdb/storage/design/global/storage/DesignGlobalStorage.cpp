@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "design/common/DesignGeometryValidation.h"
+#include "design/floorplan/BoundaryValidation.h"
 
 namespace eccdb {
 
@@ -34,6 +34,22 @@ void DesignGlobalStorage::setInfo(DesignInfo info)
   _registry.emplace_or_replace<DesignInfo>(rootEntity(), std::move(info));
 }
 
+std::string_view DesignGlobalStorage::defVersion() const noexcept
+{
+  if (!containsRoot()) return {};
+  const auto* version = _registry.try_get<const DesignDefVersion>(_root.entity());
+  return version ? std::string_view(version->value) : std::string_view{};
+}
+
+void DesignGlobalStorage::setDefVersion(std::string value)
+{
+  if (value.empty()) {
+    _registry.remove<DesignDefVersion>(rootEntity());
+  } else {
+    _registry.emplace_or_replace<DesignDefVersion>(rootEntity(), std::move(value));
+  }
+}
+
 bool DesignGlobalStorage::hasDieArea() const noexcept
 {
   return containsRoot() && _registry.all_of<DesignDieArea>(_root.entity());
@@ -49,29 +65,29 @@ const DesignDieArea& DesignGlobalStorage::dieArea() const
 
 std::span<const Point> DesignGlobalStorage::dieBoundary() const
 {
-  return geometryRegistry().get<const GeometryBoundary>(dieArea().boundary).points;
+  return dieArea().boundary;
 }
 
 Rect DesignGlobalStorage::dieBounds() const
 {
-  return validateAndGetDieBounds(dieBoundary());
+  return pointBounds(dieBoundary());
 }
 
-void DesignGlobalStorage::setDieArea(DesignDieAreaInput die_area)
+void DesignGlobalStorage::setDieArea(DesignDieArea die_area)
 {
-  static_cast<void>(validateAndGetDieBounds(die_area.boundary));
-  const auto root = rootEntity();
-  const auto boundary = geometryRegistry().createBoundary(designDieAreaOwner(_root), std::move(die_area.boundary));
-  const auto* previous = _registry.try_get<const DesignDieArea>(root);
-  const auto old_boundary = previous == nullptr ? GeometryShapeId{} : previous->boundary;
-  try {
-    _registry.emplace_or_replace<DesignDieArea>(root, DesignDieArea{.boundary = boundary});
-  } catch (...) {
-    static_cast<void>(geometryRegistry().destroy(boundary));
-    throw;
-  }
-  static_cast<void>(geometryRegistry().destroy(old_boundary));
+  validateDesignOrthogonalBoundary(die_area.boundary, "design die area");
+  _registry.emplace_or_replace<DesignDieArea>(rootEntity(), std::move(die_area));
   _design_registry.markGeometryChanged();
+}
+
+void DesignGlobalStorage::validateRestoredDieArea() const
+{
+  for (const auto [entity, area] : _registry.view<const DesignDieArea>().each()) {
+    if (entity != _root.entity() || !containsRoot()) {
+      throw std::runtime_error("binary die area is not owned by the design root");
+    }
+    validateDesignOrthogonalBoundary(area.boundary, "design die area");
+  }
 }
 
 DesignEntity DesignGlobalStorage::rootEntity() const
@@ -96,11 +112,6 @@ void DesignGlobalStorage::validateInfo(const DesignInfo& info)
   if (info.bus_bit_characters.size() != 2u) {
     throw std::invalid_argument("design bus bit characters must contain two characters");
   }
-}
-
-Rect DesignGlobalStorage::validateAndGetDieBounds(std::span<const Point> boundary)
-{
-  return validateDesignOrthogonalBoundary(boundary, "design die area");
 }
 
 }  // namespace eccdb

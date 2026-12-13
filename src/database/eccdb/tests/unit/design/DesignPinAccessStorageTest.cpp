@@ -7,7 +7,7 @@
 
 #include "DesignTestFixture.h"
 #include "design/pin_access/storage/DesignPinAccessStorage.h"
-#include "design/via/component/ViaComponents.h"
+#include "design/routing/via/ViaComponents.h"
 
 namespace eccdb {
 namespace {
@@ -17,15 +17,15 @@ TEST_F(DesignStorageTest, StoresSharedMasterCandidatesBlockPinCandidatesAndInsta
   const auto input_port = library.masterPortStorage().createMasterPort(input_term);
   const auto output_port = library.masterPortStorage().createMasterPort(output_term);
   const auto design_via = design.routingStorage().createVia(
-      DesignViaInput{.name = "DVIA", .rectangles = {{.layer = layer, .rectangle = {-2, -2, 2, 2}}}});
+      DesignVia{.name = "DVIA", .rectangles = {{.layer = layer, .rectangle = {-2, -2, 2, 2}}}});
   const auto io_design_via = design.routingStorage().createVia(
-      DesignViaInput{.name = "IO_DVIA", .rectangles = {{.layer = layer, .rectangle = {-2, -2, 2, 2}}}});
+      DesignVia{.name = "IO_DVIA", .rectangles = {{.layer = layer, .rectangle = {-2, -2, 2, 2}}}});
   const auto instance = design.netlistStorage().createInstance(createInstance("u1", {100, 200}));
-  const auto input_pin = design.netlistStorage().findInstancePin(instance, input_term);
-  const auto output_pin = design.netlistStorage().findInstancePin(instance, output_term);
-  const auto io = design.netlistStorage().createIoPin(
-      DesignIoPin{.name = "OUT"},
-      {{.flags = DesignIoPinPortFlag::kExplicit}, {.flags = DesignIoPinPortFlag::kExplicit}});
+  const auto input_pin = design.netlistStorage().findInstanceTerm(instance, input_term);
+  const auto output_pin = design.netlistStorage().findInstanceTerm(instance, output_term);
+  const auto io = design.netlistStorage().createBlockTerm(
+      DesignBlockTerm{.name = "OUT"},
+      {{.flags = DesignBlockPinFlag::kExplicit}, {.flags = DesignBlockPinFlag::kExplicit}});
   const auto block_pins = design.netlistStorage().blockPins(io);
   ASSERT_EQ(block_pins.size(), 2u);
   const auto first_block_pin = block_pins[0];
@@ -107,7 +107,7 @@ TEST_F(DesignStorageTest, RejectsInvalidCandidateReferencesAndPreferredIndexes)
   const auto input_port = library.masterPortStorage().createMasterPort(input_term);
   const auto output_port = library.masterPortStorage().createMasterPort(output_term);
   const auto instance = design.netlistStorage().createInstance(createInstance("u1"));
-  const auto input_pin = design.netlistStorage().findInstancePin(instance, input_term);
+  const auto input_pin = design.netlistStorage().findInstanceTerm(instance, input_term);
   DesignPinAccessStorage pin_access{design.designRegistry(), tech, library.libraryRegistry(), design.netlistStorage(), design.rootId()};
 
   const auto point = DesignPinAccessPoint{.point = {10, 20}, .layer = routing_layer};
@@ -141,9 +141,9 @@ TEST_F(DesignStorageTest, RejectsInvalidCandidateReferencesAndPreferredIndexes)
 
 TEST_F(DesignStorageTest, AppendsIoPinCandidatesWithoutPartialState)
 {
-  const auto io = design.netlistStorage().createIoPin(
-      DesignIoPin{.name = "IO"},
-      {{.flags = DesignIoPinPortFlag::kExplicit}, {.flags = DesignIoPinPortFlag::kExplicit}});
+  const auto io = design.netlistStorage().createBlockTerm(
+      DesignBlockTerm{.name = "IO"},
+      {{.flags = DesignBlockPinFlag::kExplicit}, {.flags = DesignBlockPinFlag::kExplicit}});
   DesignPinAccessStorage pin_access{design.designRegistry(), tech, library.libraryRegistry(), design.netlistStorage(), design.rootId()};
   const DesignPinAccessPoint first{.point = {100, 200}, .layer = routing_layer};
   const DesignPinAccessPoint second{.point = {300, 400}, .layer = routing_layer};
@@ -176,7 +176,7 @@ TEST_F(DesignStorageTest, InvalidatesOnlyEditedBlockPinCandidates)
   auto& netlist = design.netlistStorage();
   const auto term = netlist.createBlockTerm(
       DesignBlockTerm{.name = "OUT"},
-      {{.flags = DesignIoPinPortFlag::kExplicit}, {.flags = DesignIoPinPortFlag::kExplicit}});
+      {{.flags = DesignBlockPinFlag::kExplicit}, {.flags = DesignBlockPinFlag::kExplicit}});
   const auto pins = netlist.blockPins(term);
   ASSERT_EQ(pins.size(), 2u);
   const auto first = pins[0];
@@ -187,7 +187,7 @@ TEST_F(DesignStorageTest, InvalidatesOnlyEditedBlockPinCandidates)
   pin_access.setBlockPinCandidateGroup(second, 1u, {point});
 
   const auto& current = netlist.blockPin(first);
-  auto changed = DesignBlockPinInput{.flags = current.flags,
+  auto changed = DesignBlockPin{.flags = current.flags,
                                      .placement_status = current.placement_status,
                                      .origin = current.origin,
                                      .orientation = current.orientation,
@@ -204,9 +204,9 @@ TEST_F(DesignStorageTest, InvalidatesOnlyEditedBlockPinCandidates)
 TEST_F(DesignStorageTest, KeepsBlockPinCandidatesIndependentWhenOnePinIsDeleted)
 {
   auto& netlist = design.netlistStorage();
-  const auto term = netlist.createIoPin(
-      DesignIoPin{.name = "OUT"},
-      {{.flags = DesignIoPinPortFlag::kExplicit}, {.flags = DesignIoPinPortFlag::kExplicit}});
+  const auto term = netlist.createBlockTerm(
+      DesignBlockTerm{.name = "OUT"},
+      {{.flags = DesignBlockPinFlag::kExplicit}, {.flags = DesignBlockPinFlag::kExplicit}});
   const auto pins = netlist.blockPins(term);
   ASSERT_EQ(pins.size(), 2u);
   const auto first = pins[0];

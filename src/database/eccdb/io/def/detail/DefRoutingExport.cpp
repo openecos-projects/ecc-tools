@@ -1,28 +1,36 @@
-// SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+#include "def/detail/DefExportWriter.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <limits>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <variant>
 #include <vector>
 
-#include "def/detail/DefExportWriter.h"
-#include "design/geometry/DesignGeometryComponents.h"
+#include "design/constraint/model/ConstraintComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "design/non_default_rule/component/NonDefaultRuleComponents.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "design/via/component/ViaComponents.h"
-#include "geometry/GeometryRegistry.h"
+#include "design/routing/view/DefPathState.h"
+#include "design/routing/via/ViaComponents.h"
+#include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
+#include "tech/antenna/AntennaRuleTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
+#include "tech/via_master/model/ViaMasterComponents.h"
 #include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
 namespace eccdb::def_detail {
-
 namespace {
-
 std::string_view netSourceName(DesignNetSource source)
 {
   switch (source) {
@@ -76,44 +84,6 @@ std::string_view wireStatusName(DesignWireStatus status)
   throw std::logic_error("invalid wire status during DEF export");
 }
 
-std::string_view nonDefaultRuleName(const DesignStore& design, TechNonDefaultRuleId id)
-{
-  const auto& registry = design.techRegistry().registry();
-  if (!id || !registry.valid(id.entity()) || !registry.all_of<TechNonDefaultRule>(id.entity())) {
-    throw std::logic_error("Design references an invalid Tech NONDEFAULTRULE during DEF export");
-  }
-  return registry.get<const TechNonDefaultRule>(id.entity()).name;
-}
-
-std::string_view nonDefaultRuleName(const DesignStore& design, DesignNonDefaultRuleId id)
-{
-  return design.routingStorage().nonDefaultRule(id).name;
-}
-
-std::string_view nonDefaultRuleName(const DesignStore& design, const DesignNet& net)
-{
-  if (net.design_non_default_rule) {
-    return nonDefaultRuleName(design, net.design_non_default_rule);
-  }
-  return nonDefaultRuleName(design, net.non_default_rule);
-}
-
-std::string_view viaName(const DefNameCache& names, const DesignNdrViaRef& via)
-{
-  if (via.tech_via) {
-    return names.viaName(via.tech_via);
-  }
-  return names.viaName(via.design_via);
-}
-
-std::string_view viaName(const DefNameCache& names, const DesignGeometryNetVia& via)
-{
-  if (via.tech_via) {
-    return names.viaName(via.tech_via);
-  }
-  return names.viaName(via.design_via);
-}
-
 void writeNetGeometryPrefix(DefTextOutput& output, DesignWireStatus status, std::string_view shield_net, uint32_t flags,
                             std::string_view shape)
 {
@@ -126,41 +96,30 @@ void writeNetGeometryPrefix(DefTextOutput& output, DesignWireStatus status, std:
   }
 }
 
-void writeNetGeometry(DefTextOutput& output, const DefNameCache& names, const DesignStore& design, const DesignNetGeometry& geometry)
+void writeNetGeometry(DefTextOutput& output, const DefNameCache& names, std::span<const DesignNetGeometryRecord> records)
 {
-  for (const auto id : geometry.shapes) {
-    const auto view = design.geometryStorage().shape(id);
-    if (const auto* rectangle = std::get_if<const DesignGeometryRectangle*>(&view.payload)) {
-      const auto& value = **rectangle;
+  for (const auto& record : records) {
+    std::visit([&](const auto& value) {
+      using Value = std::remove_cvref_t<decltype(value)>;
       writeNetGeometryPrefix(output, value.route_status, value.shield_net, value.flags, value.shape);
-      if ((value.flags & DesignNetGeometryFlag::kHasMask) != 0u) {
-        output << " + MASK " << value.mask;
+      if (value.flags & DesignNetGeometryFlag::kHasMask) {
+        if constexpr (std::is_same_v<Value, DesignNetVia>) {
+          output << " + MASK " << value.top_mask << value.cut_mask << value.bottom_mask;
+        } else {
+          output << " + MASK " << value.mask;
+        }
       }
-      output << " + RECT " << names.layerName(value.layer) << " ( " << value.rectangle.ll_x << ' ' << value.rectangle.ll_y << " ) ( "
-             << value.rectangle.ur_x << ' ' << value.rectangle.ur_y << " )";
-      continue;
-    }
-    if (const auto* polygon = std::get_if<const DesignGeometryPolygon*>(&view.payload)) {
-      const auto& value = **polygon;
-      writeNetGeometryPrefix(output, value.route_status, value.shield_net, value.flags, value.shape);
-      if ((value.flags & DesignNetGeometryFlag::kHasMask) != 0u) {
-        output << " + MASK " << value.mask;
+      if constexpr (std::is_same_v<Value, DesignNetRectangle>) {
+        output << " + RECT " << names.layerName(value.layer) << " ( " << value.rectangle.ll_x << ' ' << value.rectangle.ll_y
+               << " ) ( " << value.rectangle.ur_x << ' ' << value.rectangle.ur_y << " )";
+      } else if constexpr (std::is_same_v<Value, DesignNetPolygon>) {
+        output << " + POLYGON " << names.layerName(value.layer);
+        writePolygon(output, value.points);
+      } else {
+        output << " + VIA " << viaName(names, value) << ' ' << orientationName(value.orientation);
+        for (const auto origin : value.origins) output << " ( " << origin.x << ' ' << origin.y << " )";
       }
-      output << " + POLYGON " << names.layerName(value.layer);
-      writePolygon(output, value.points);
-      continue;
-    }
-    if (const auto* via = std::get_if<const DesignGeometryNetVia*>(&view.payload)) {
-      const auto& value = **via;
-      writeNetGeometryPrefix(output, value.route_status, value.shield_net, value.flags, value.shape);
-      if ((value.flags & DesignNetGeometryFlag::kHasMask) != 0u) {
-        output << " + MASK " << value.top_mask << value.cut_mask << value.bottom_mask;
-      }
-      output << " + VIA " << viaName(names, value) << ' ' << orientationName(value.orientation);
-      for (const auto origin : value.origins) {
-        output << " ( " << origin.x << ' ' << origin.y << " )";
-      }
-    }
+    }, record.shape);
   }
 }
 
@@ -195,18 +154,6 @@ void writeNetOptions(DefTextOutput& output, const DefNameCache& names, const Des
   }
 }
 
-bool sameRoutingPoint(const DesignWirePoint& lhs, const DesignWirePoint& rhs) noexcept
-{
-  return lhs.position == rhs.position && lhs.flags == rhs.flags && lhs.extension == rhs.extension;
-}
-
-bool samePathAttributes(const DesignRouteShapeAttributes& lhs, const DesignRouteShapeAttributes* attributes) noexcept
-{
-  const DesignRouteShapeAttributes empty;
-  const auto& rhs = attributes == nullptr ? empty : *attributes;
-  return lhs.width == rhs.width && lhs.taper_rule == rhs.taper_rule && lhs.shape == rhs.shape && lhs.style == rhs.style;
-}
-
 int32_t relativeCoordinate(int32_t coordinate, int32_t anchor, const char* field)
 {
   const int64_t result = static_cast<int64_t>(coordinate) - anchor;
@@ -227,8 +174,9 @@ Rect relativeRouteRectangle(Rect rectangle, Point anchor)
 void writeShapePathHeader(DefTextOutput& output, const DefNameCache& names, const DesignRouteShape& shape,
                           const DesignRouteShapeAttributes* attributes, bool first, bool special)
 {
-  constexpr uint32_t kShapeValueFlags = DesignWirePathFlag::kHasWidth | DesignWirePathFlag::kHasMask | DesignWirePathFlag::kHasTaperRule
-                                        | DesignWirePathFlag::kHasShape | DesignWirePathFlag::kHasStyle;
+  constexpr uint32_t kShapeValueFlags = DesignWirePathFlag::kHasWidth | DesignWirePathFlag::kHasMask
+                                         | DesignWirePathFlag::kHasTaperRule | DesignWirePathFlag::kHasShape
+                                         | DesignWirePathFlag::kHasStyle;
   if ((shape.flags & kShapeValueFlags) != 0u && attributes == nullptr) {
     throw std::logic_error("route Shape has value flags but no attributes during DEF export");
   }
@@ -259,8 +207,8 @@ void writeShapePathHeader(DefTextOutput& output, const DefNameCache& names, cons
   }
 }
 
-void writeShapePathFirstPointOptions(DefTextOutput& output, const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes,
-                                     bool special)
+void writeShapePathFirstPointOptions(DefTextOutput& output, const DesignRouteShape& shape,
+                                    const DesignRouteShapeAttributes* attributes, bool special)
 {
   const DesignWirePathExtra empty_attributes;
   const auto& extra = attributes == nullptr ? empty_attributes : *attributes;
@@ -289,54 +237,33 @@ void writeShapeVia(DefTextOutput& output, const DefNameCache& names, const Desig
 class ShapePathWriter
 {
  public:
-  ShapePathWriter(DefTextOutput& output, const DefNameCache& names, bool special) : _output(output), _names(names), _special(special) {}
+  ShapePathWriter(DefTextOutput& output, const DefNameCache& names, bool special)
+      : _output(output), _names(names), _special(special)
+  {
+  }
 
   void append(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes)
   {
-    std::visit(
-        [&](const auto& geometry) {
-          using Geometry = std::remove_cvref_t<decltype(geometry)>;
-          if constexpr (std::is_same_v<Geometry, DesignRouteSegment>) {
-            if (!compatible(shape, attributes) || !_last_point.has_value() || !sameRoutingPoint(*_last_point, geometry.begin)) {
-              begin(shape, attributes);
-              writeFirstPoint(shape, attributes, geometry.begin);
-            }
-            writeMask(shape, attributes);
-            writeContinuationPoint(geometry.end);
-          } else if constexpr (std::is_same_v<Geometry, DesignRouteVia>) {
-            if (!compatible(shape, attributes) || !_last_point.has_value() || !sameRoutingPoint(*_last_point, geometry.origin)) {
-              begin(shape, attributes);
-              writeFirstPoint(shape, attributes, geometry.origin);
-            }
-            writeShapeVia(_output, _names, geometry.via);
-            _active_layer = geometry.exit_layer;
-            _last_point = geometry.origin;
-          } else if constexpr (std::is_same_v<Geometry, DesignRoutePatch>) {
-            if (!compatible(shape, attributes) || !_last_point.has_value() || !sameRoutingPoint(*_last_point, geometry.anchor)) {
-              begin(shape, attributes);
-              writeFirstPoint(shape, attributes, geometry.anchor);
-            }
-            writeMask(shape, attributes);
-            _output.writeRoutingRectangle(relativeRouteRectangle(geometry.rectangle, geometry.anchor.position));
-            _last_point = geometry.anchor;
-          } else {
-            if (!compatible(shape, attributes) || !_last_point.has_value() || !sameRoutingPoint(*_last_point, geometry.point)) {
-              begin(shape, attributes);
-              writeFirstPoint(shape, attributes, geometry.point);
-            }
-            _last_point = geometry.point;
-          }
-        },
-        shape.geometry);
+    const auto step = _path.advance(shape, attributes);
+    if (!step.previous) {
+      writeShapePathHeader(_output, _names, shape, attributes, _first, _special);
+      _first = false;
+      _output.writeRoutingPoint(step.start.position, nullptr, step.start.flags, step.start.extension);
+      writeShapePathFirstPointOptions(_output, shape, attributes, _special);
+    }
+    if (const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry)) {
+      writeMask(shape, attributes);
+      const auto& end = segment->end;
+      _output.writeRoutingPoint(end.position, &step.start.position, end.flags, end.extension);
+    } else if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry)) {
+      writeShapeVia(_output, _names, via->via);
+    } else if (const auto* patch = std::get_if<DesignRoutePatch>(&shape.geometry)) {
+      writeMask(shape, attributes);
+      _output.writeRoutingRectangle(relativeRouteRectangle(patch->rectangle, patch->anchor.position));
+    }
   }
 
  private:
-  [[nodiscard]] bool compatible(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) const noexcept
-  {
-    return _open && _source_path == shape.source_path && _flags == (shape.flags & ~DesignWirePathFlag::kHasMask)
-           && _active_layer == shape.layer && samePathAttributes(_attributes, attributes);
-  }
-
   void writeMask(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes)
   {
     if ((shape.flags & DesignWirePathFlag::kHasMask) != 0u) {
@@ -347,49 +274,15 @@ class ShapePathWriter
     }
   }
 
-  void begin(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes)
-  {
-    writeShapePathHeader(_output, _names, shape, attributes, _first, _special);
-    _first = false;
-    _open = true;
-    _source_path = shape.source_path;
-    _flags = shape.flags & ~DesignWirePathFlag::kHasMask;
-    _active_layer = shape.layer;
-    _attributes = attributes == nullptr ? DesignRouteShapeAttributes{} : *attributes;
-    _last_point.reset();
-  }
-
-  void writeFirstPoint(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes, DesignWirePoint point)
-  {
-    _output.writeRoutingPoint(point.position, nullptr, point.flags, point.extension);
-    writeShapePathFirstPointOptions(_output, shape, attributes, _special);
-    _last_point = point;
-  }
-
-  void writeContinuationPoint(DesignWirePoint point)
-  {
-    if (!_last_point.has_value()) {
-      throw std::logic_error("route segment continuation has no previous point during DEF export");
-    }
-    const Point previous = _last_point->position;
-    _output.writeRoutingPoint(point.position, &previous, point.flags, point.extension);
-    _last_point = point;
-  }
-
   DefTextOutput& _output;
   const DefNameCache& _names;
   bool _special;
   bool _first = true;
-  bool _open = false;
-  uint32_t _source_path = std::numeric_limits<uint32_t>::max();
-  uint32_t _flags = 0u;
-  TechRoutingLayerId _active_layer;
-  DesignRouteShapeAttributes _attributes;
-  std::optional<DesignWirePoint> _last_point;
+  DefPathState _path;
 };
 
-void writeNetSection(DefTextOutput& output, const DesignStore& design, const DefNameCache& names, const std::vector<DesignNetId>& nets,
-                     std::string_view section)
+void writeNetSection(DefTextOutput& output, const DesignStore& design, const DefNameCache& names,
+                     const std::vector<DesignNetId>& nets, std::string_view section)
 {
   if (nets.empty()) {
     return;
@@ -401,15 +294,15 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
   output << section << ' ' << nets.size() << " ;\n";
   for (const auto id : nets) {
     const auto& net = netlist.net(id);
-    const auto instance_pins = netlist.instancePins(id);
-    const auto io_pins = netlist.ioPins(id);
+    const auto instance_pins = netlist.instanceTerms(id);
+    const auto io_pins = netlist.blockTerms(id);
     const bool must_join = (net.flags & DesignNetFlag::kMustJoin) != 0u;
     std::size_t first_instance_pin = 0;
     if (must_join) {
       if (special || instance_pins.size() != 1u || !io_pins.empty()) {
         throw std::logic_error("DEF MUSTJOIN requires exactly one component pin and no top-level IO pins");
       }
-      const auto& pin = netlist.instancePin(instance_pins.front());
+      const auto& pin = netlist.instanceTerm(instance_pins.front());
       const auto& instance = netlist.instance(pin.instance);
       const auto& term = library.get<const LibraryMasterTerm>(pin.master_term.entity());
       output << "- MUSTJOIN ( " << instance.name << ' ' << term.name << " )";
@@ -424,13 +317,13 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
     }
     for (std::size_t index = first_instance_pin; index < instance_pins.size(); ++index) {
       const auto pin_id = instance_pins[index];
-      const auto& pin = netlist.instancePin(pin_id);
+      const auto& pin = netlist.instanceTerm(pin_id);
       const auto& instance = netlist.instance(pin.instance);
       const auto& term = library.get<const LibraryMasterTerm>(pin.master_term.entity());
       output << "\n  ( " << instance.name << ' ' << term.name << " )";
     }
     for (const auto pin_id : io_pins) {
-      output << "\n  ( PIN " << netlist.ioPin(pin_id).name << " )";
+      output << "\n  ( PIN " << netlist.blockTerm(pin_id).name << " )";
     }
     if (const auto use = signalUseName(net.use); !use.empty()) {
       output << "\n  + USE " << use;
@@ -450,16 +343,14 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
     if (const auto* options = netlist.netOptions(id); options != nullptr) {
       writeNetOptions(output, names, *options);
     }
-    if (const auto* geometry = routing.netGeometry(id); geometry != nullptr) {
-      writeNetGeometry(output, names, design, *geometry);
-    }
+    writeNetGeometry(output, names, routing.netShapes(id));
     for (const auto wire_id : routing.wireIds(id)) {
       const auto& wire = routing.wire(wire_id);
       output << "\n  + " << wireStatusName(wire.status);
-      if (const auto shield = routing.shieldNet(wire); !shield.empty())
-        output << ' ' << shield;
+      if (const auto shield = routing.shieldNet(wire); !shield.empty()) output << ' ' << shield;
       ShapePathWriter path_writer{output, names, special};
-      routing.forEachShape(wire_id, [&](DesignRouteShapeId, const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) {
+      routing.forEachShape(wire_id, [&](DesignRouteShapeId, const DesignRouteShape& shape,
+                                        const DesignRouteShapeAttributes* attributes) {
         path_writer.append(shape, attributes);
       });
     }
@@ -468,12 +359,10 @@ void writeNetSection(DefTextOutput& output, const DesignStore& design, const Def
   }
   output << "END " << section << "\n\n";
 }
-
 }  // namespace
 
 void writeViasAndNonDefaultRules(DefTextOutput& output, const DesignStore& design, const DefNameCache& names)
 {
-  const auto& geometry = design.geometryRegistry();
   const auto& routing = design.routingStorage();
   const auto vias = routing.vias();
   if (!vias.empty()) {
@@ -508,8 +397,7 @@ void writeViasAndNonDefaultRules(DefTextOutput& output, const DesignStore& desig
                  << formula.top_offset.y;
         }
       } else {
-        for (const auto shape : via.rectangles) {
-          const auto& rectangle = geometry.get<DesignViaRectangle>(shape);
+        for (const auto& rectangle : via.rectangles) {
           output << "\n  + RECT " << names.layerInfo(rectangle.layer).name;
           if (rectangle.mask != 0u) {
             output << " + MASK " << rectangle.mask;
@@ -517,8 +405,7 @@ void writeViasAndNonDefaultRules(DefTextOutput& output, const DesignStore& desig
           output << " ( " << rectangle.rectangle.ll_x << ' ' << rectangle.rectangle.ll_y << " ) ( " << rectangle.rectangle.ur_x << ' '
                  << rectangle.rectangle.ur_y << " )";
         }
-        for (const auto shape : via.polygons) {
-          const auto& polygon = geometry.get<DesignViaPolygon>(shape);
+        for (const auto& polygon : via.polygons) {
           output << "\n  + POLYGON " << names.layerInfo(polygon.layer).name;
           if (polygon.mask != 0u) {
             output << " + MASK " << polygon.mask;
@@ -566,6 +453,7 @@ void writeViasAndNonDefaultRules(DefTextOutput& output, const DesignStore& desig
     }
     output << "END NONDEFAULTRULES\n\n";
   }
+
 }
 
 void writeNets(DefTextOutput& output, const DesignStore& design, const DefNameCache& names)
@@ -577,7 +465,8 @@ void writeNets(DefTextOutput& output, const DesignStore& design, const DefNameCa
     const auto* wildcard = netlist.specialNetWildcard(net);
     return wildcard == nullptr ? UINT64_MAX : wildcard->selectors.front().order;
   };
-  std::stable_sort(special_nets.begin(), special_nets.end(), [&](auto lhs, auto rhs) { return wildcard_order(lhs) < wildcard_order(rhs); });
+  std::stable_sort(special_nets.begin(), special_nets.end(),
+                   [&](auto lhs, auto rhs) { return wildcard_order(lhs) < wildcard_order(rhs); });
   writeNetSection(output, design, names, special_nets, "SPECIALNETS");
   writeNetSection(output, design, names, netlist.regularNets(), "NETS");
 }

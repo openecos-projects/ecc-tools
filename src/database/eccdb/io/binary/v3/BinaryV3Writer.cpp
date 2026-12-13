@@ -163,7 +163,11 @@ BinaryV3FileHeader BinaryV3Writer::write(const std::filesystem::path& path, Bina
   header.format_major = 3;
   header.domain_kind = static_cast<uint16_t>(domain);
   if constexpr (sizeof(DesignEntity) == 8) header.flags |= kEntity64;
-  if (codec == BinaryCodec::kNone) header.flags |= kViewerMmap;
+  if (domain == BinaryDomainKind::kBundle || domain == BinaryDomainKind::kDesign) {
+    header.flags |= kNativeDesignOnly;
+  } else if (codec == BinaryCodec::kNone) {
+    header.flags |= kViewerMmap;
+  }
   header.dep_tech_hash = tech_hash;
   header.dep_lib_hash = lib_hash;
   header.chunk_count = static_cast<uint32_t>(chunks.size());
@@ -171,7 +175,6 @@ BinaryV3FileHeader BinaryV3Writer::write(const std::filesystem::path& path, Bina
   PendingFile pending(path);
   std::ofstream output(pending.path(), std::ios::binary | std::ios::trunc);
   writeBytes(output, detail::bytes(header));
-  detail::Fingerprint hash;
   std::vector<BinaryV3ChunkEntry> entries;
   entries.reserve(chunks.size());
   uint64_t offset = sizeof(header);
@@ -179,12 +182,11 @@ BinaryV3FileHeader BinaryV3Writer::write(const std::filesystem::path& path, Bina
   const auto write_chunk = [&](const BinaryV3Chunk& chunk, std::span<const char> stored) {
     auto entry = chunk.entry;
     entry.codec = static_cast<uint8_t>(codec);
-    entry.crc32 = detail::crc(stored);
+    entry.crc32 = 0;
     entry.file_offset = offset;
     entry.stored_bytes = stored.size();
     entry.raw_bytes = chunk.bytes.size();
     writeBytes(output, stored);
-    hash.update(stored);
     offset += stored.size();
     writeBytes(output, std::span{padding, detail::align8(offset) - offset});
     offset = detail::align8(offset);
@@ -203,11 +205,6 @@ BinaryV3FileHeader BinaryV3Writer::write(const std::filesystem::path& path, Bina
   header.toc_offset = offset;
   const auto toc = detail::bytes(std::span<const BinaryV3ChunkEntry>{entries});
   writeBytes(output, toc);
-  hash.update(toc);
-  const auto digest = hash.digest();
-  header.self_hash_lo = digest.low64;
-  header.self_hash_hi = digest.high64;
-  header.header_crc32 = detail::crc(detail::bytes(header).first(offsetof(BinaryV3FileHeader, header_crc32)));
   output.seekp(0);
   writeBytes(output, detail::bytes(header));
   output.close();

@@ -7,7 +7,6 @@
 #include <eccdb_c/eccdb_packs.h>
 #include <eccdb_c/eccdb_tech_lib.h>
 
-#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -267,74 +266,11 @@ struct QueryResult
 class GeometryView
 {
  public:
-  [[nodiscard]] QueryResult<ShapeId> queryLayerShapes(LayerId layer, Rect bounds, std::uint32_t capacity) const
-  {
-    return query<ShapeId, eccdb_shape_id_t>(capacity, [&](auto* ids, auto* count, auto* truncated) {
-      return eccdb_query_layer_shapes(_db, layer.abi(), bounds, capacity, ids, count, truncated);
-    });
-  }
-
-  [[nodiscard]] std::vector<ShapeId> queryLayerSample(LayerId layer, Rect bounds, std::uint32_t maxCandidates, std::uint32_t capacity) const
-  {
-    return query<ShapeId, eccdb_shape_id_t>(
-               capacity, [&](auto* ids, auto* count,
-                             auto*) { return eccdb_query_layer_sample(_db, layer.abi(), bounds, maxCandidates, capacity, ids, count); })
-        .ids;
-  }
-
-  [[nodiscard]] QueryResult<ShapeId> queryLayerPrefix(LayerId layer, Rect bounds, std::uint32_t budget,
-                                                      const std::atomic<std::int32_t>& cancel) const
-  {
-    return queryLayerPrefix(layer, bounds, budget, cancel, budget);
-  }
-
-  [[nodiscard]] QueryResult<ShapeId> queryLayerPrefix(LayerId layer, Rect bounds, std::uint32_t budget,
-                                                      const std::atomic<std::int32_t>& cancel, std::uint32_t capacity) const
-  {
-    // The C ABI polls a lock-free int32_t with the compiler's atomic load.
-    // Interop requires an atomic<int32_t> backed by one aligned int32_t at
-    // offset zero, as on the supported GNU toolchain.
-    static_assert(std::atomic<std::int32_t>::is_always_lock_free);
-    static_assert(sizeof(cancel) == sizeof(eccdb_cancel_flag_t));
-    static_assert(alignof(std::atomic<std::int32_t>) == alignof(eccdb_cancel_flag_t));
-    const auto* flag = reinterpret_cast<const eccdb_cancel_flag_t*>(&cancel);
-    return query<ShapeId, eccdb_shape_id_t>(capacity, [&](auto* ids, auto* count, auto* truncated) {
-      return eccdb_query_layer_prefix(_db, layer.abi(), bounds, budget, flag, capacity, ids, count, truncated);
-    });
-  }
-
   [[nodiscard]] QueryResult<InstanceId> queryInstancesInRect(Rect bounds, std::uint32_t capacity) const
   {
     return query<InstanceId, eccdb_instance_id_t>(capacity, [&](auto* ids, auto* count, auto* truncated) {
       return eccdb_query_instances_in_rect(_db, bounds, capacity, ids, count, truncated);
     });
-  }
-
-  [[nodiscard]] std::optional<ShapeId> hitTestPoint(Point point, std::int32_t radius) const
-  {
-    eccdb_shape_id_t id{};
-    const auto status = eccdb_hit_test_point(_db, point, radius, &id);
-    if (status == ECCDB_ERR_NOT_FOUND) {
-      return std::nullopt;
-    }
-    checkStatus(status);
-    return ShapeId(id);
-  }
-
-  [[nodiscard]] GeometryPayloadBatch exportGeometryPayloadBatch(LayerId layer, Rect bounds) const
-  {
-    eccdb_geom_payload_batch_t* handle{};
-    eccdb_geom_payload_view_t view{};
-    checkStatus(eccdb_export_geom_payload_batch(_db, layer.abi(), bounds, &handle, &view));
-    return GeometryPayloadBatch(handle, view);
-  }
-
-  [[nodiscard]] OverviewBatch exportOverviewBatch(std::uint8_t lod, LayerId layer, Rect bounds) const
-  {
-    eccdb_overview_batch_t* handle{};
-    eccdb_overview_view_t view{};
-    checkStatus(eccdb_export_overview_batch(_db, lod, layer.abi(), bounds, &handle, &view));
-    return OverviewBatch(handle, view);
   }
 
  private:

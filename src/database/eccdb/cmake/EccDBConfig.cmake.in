@@ -42,7 +42,7 @@ foreach(_eccdb_component IN ITEMS
     internal_core
     core
     database
-    viewer
+    storage_base
     binary_persistence
     binary_v3
     binary_import
@@ -62,8 +62,7 @@ foreach(_eccdb_component IN ITEMS
     verilog_import
     macro_tcl_export
     entt
-    boost_pfr
-    thumbnail)
+    boost_pfr)
   if(TARGET EccDB::${_eccdb_component})
     set(EccDB_${_eccdb_component}_FOUND TRUE)
   endif()

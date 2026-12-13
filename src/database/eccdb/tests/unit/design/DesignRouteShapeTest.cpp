@@ -40,7 +40,7 @@ TEST_F(DesignStorageTest, ShapeCrudKeepsIdsBoundingBoxesAndWireOwnership)
                        .geometry = DesignRoutePoint{.point = {.position = {60, 70}, .flags = DesignWirePointFlag::kVirtual}}},
       DesignRouteShapeAttributes{.width = 20});
 
-  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, patch, point}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<DesignRouteShapeId>{segment, patch, point}));
   ASSERT_TRUE(routing.contains(segment));
   ASSERT_TRUE(routing.contains(patch));
   ASSERT_NE(routing.shapeAttributes(segment), nullptr);
@@ -63,11 +63,11 @@ TEST_F(DesignStorageTest, ShapeCrudKeepsIdsBoundingBoxesAndWireOwnership)
   EXPECT_EQ(routing.shapeBoundingBox(patch), (Rect{35, 45, 55, 65}));
   EXPECT_TRUE(routing.contains(patch));
   EXPECT_TRUE(routing.contains(point));
-  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, patch, point}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<DesignRouteShapeId>{segment, patch, point}));
 
   EXPECT_TRUE(routing.destroyShape(patch));
   EXPECT_FALSE(routing.contains(patch));
-  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, point}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<DesignRouteShapeId>{segment, point}));
 
   EXPECT_TRUE(routing.destroyWire(wire));
   EXPECT_FALSE(routing.contains(wire));

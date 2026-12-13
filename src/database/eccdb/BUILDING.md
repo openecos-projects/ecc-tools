@@ -7,15 +7,15 @@ Native C++ API: [原生接口与生命周期](doc/Native_API.md)
 
 Differential testing guides: [English](doc/Differential_Testing.en.md) | [简体中文](doc/Differential_Testing.zh-CN.md)
 
-Architecture guides: [English](doc/Architecture.en.md) | [简体中文](doc/Architecture.zh-CN.md)
+[Core architecture](doc/ECCDB_Core_Architecture_Review.zh-CN.md) · [Benchmarks](benchmarks/README.md) · [Documentation index](doc/README.md)
 
-## Core EnTTDB
+## Core ECCDB
 
 ```bash
 cmake -S src/database/eccdb -B build/eccdb-core -G Ninja \
   -DECCDB_BUILD_TESTS=ON
 
-# Build only the EnTTDB libraries.
+# Build only the ECCDB libraries.
 cmake --build build/eccdb-core --target eccdb_database --parallel 128
 
 # Build and run the standalone core tests.
@@ -23,7 +23,7 @@ cmake --build build/eccdb-core --parallel 128
 ctest --test-dir build/eccdb-core --output-on-failure --parallel 128
 ```
 
-This builds the EnTTDB storage, binary persistence, exporters, and core unit
+This builds the ECCDB storage, binary persistence, exporters, and core unit
 tests. It does not build a LEF or DEF parser.
 
 ## Direct LEF/DEF and OpenDB differential tests
@@ -41,7 +41,7 @@ ctest --test-dir build/eccdb-differential --output-on-failure \
 ```
 
 This configuration adds only the checked-in SI2 LEF/DEF parsers. OpenDB is a
-runtime differential oracle and is not linked into EnTTDB; its paths are
+runtime differential oracle and is not linked into ECCDB; its paths are
 optional, and tests that require unavailable external corpora are skipped.
 
 Every standalone configure emits `compile_commands.json` in its build
@@ -49,12 +49,12 @@ directory for clangd.
 
 ## Installable native C++ API
 
-The API uses native Storage types and services. `Database` only owns the
-stores and loads/saves them; duplicate Data/Ref types and the old C/Rust APIs
-have been removed. Pin the source version and compile configuration: the
-native C++ ABI is not a cross-version compatibility boundary.
+The native API exposes storage types and services. Database owns the
+session and handles loading and saving. Use the same source revision and
+C++ ABI for the library and its consumers. The C ABI, C++ SDK and Rust
+bindings have separate entry points.
 
-Build and install the prototype with direct LEF/DEF support:
+Build and install with direct LEF/DEF support:
 
 ```bash
 cmake -S src/database/eccdb -B build/eccdb-api -G Ninja \
@@ -104,9 +104,8 @@ views are short-lived borrows and must be reacquired after relevant mutations.
 The owning Database must outlive its Context and services. See the
 [native API guide](doc/Native_API.md) for the ownership and move contract.
 
-Design schema 13 stores independent InstanceTerm entities and rebuilds their
-name/pointer caches after restore. Embedded-Term schema 12 snapshots are
-rejected; reimport their original LEF/DEF inputs with this build.
+The current [schema versions](io/binary/BinarySchema.h) are tracked per
+registry. Reimport the original LEF/DEF after a schema change.
 
 Binary input and output use three files because technology, library and
 design registries have independent schemas:

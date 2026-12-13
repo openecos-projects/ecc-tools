@@ -27,7 +27,7 @@ struct DesignModPort
 {
   std::string name;
   std::size_t net;
-  DesignIoPinDirection direction = DesignIoPinDirection::kNone;
+  DesignBlockTermDirection direction = DesignBlockTermDirection::kNone;
 };
 
 struct DesignModBinding

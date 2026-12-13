@@ -29,15 +29,15 @@ TEST_F(DesignStorageTest, RoutingServiceReadsAndWritesNetRoutingContext)
   EXPECT_TRUE(service.hasGuides(net));
   const auto guides = service.guides(net);
   ASSERT_EQ(guides.size(), 1u);
-  const auto& guide = service.guide(guides.front());
+  const auto& guide = guides.front();
   EXPECT_EQ(guide.box, (Rect{0, 0, 100, 100}));
   EXPECT_EQ(guide.flags,
             DesignRouteGuideFlag::kCongested | DesignRouteGuideFlag::kConnectedToTerm);
   EXPECT_TRUE(service.hasTrackAssignments(net));
   const auto assignments = service.trackAssignments(net);
   ASSERT_EQ(assignments.size(), 3u);
-  EXPECT_EQ(service.trackAssignment(assignments.front()).box, (Rect{0, 50, 100, 50}));
-  EXPECT_EQ(service.trackAssignment(assignments.back()).box, (Rect{0, 50, 100, 50}));
+  EXPECT_EQ(assignments.front().box, (Rect{0, 50, 100, 50}));
+  EXPECT_EQ(assignments.back().box, (Rect{0, 50, 100, 50}));
 
   service.clearGuides(net);
   service.clearTrackAssignments(net);
@@ -51,9 +51,9 @@ TEST_F(DesignStorageTest, RoutingServiceManagesCandidateGroupsSelectionsAndPrefe
 {
   const auto master_port = library.masterPortStorage().createMasterPort(input_term);
   const auto instance = design.netlistStorage().createInstance(createInstance("u1", {100, 200}));
-  const auto instance_pin = design.netlistStorage().findInstancePin(instance, input_term);
-  const auto io_pin = design.netlistStorage().createIoPin(
-      DesignBlockTerm{.name = "IO"}, {{.flags = DesignIoPinPortFlag::kExplicit}});
+  const auto instance_pin = design.netlistStorage().findInstanceTerm(instance, input_term);
+  const auto io_pin = design.netlistStorage().createBlockTerm(
+      DesignBlockTerm{.name = "IO"}, {{.flags = DesignBlockPinFlag::kExplicit}});
   DatabaseContext context{design};
   RoutingService service{context};
 
@@ -96,7 +96,7 @@ TEST_F(DesignStorageTest, PinAccessStageReplacesCatalogSelectionAndPreferenceAsO
 {
   const auto port = library.masterPortStorage().createMasterPort(input_term);
   const auto instance = design.netlistStorage().createInstance(createInstance("u1"));
-  const auto pin = design.netlistStorage().findInstancePin(instance, input_term);
+  const auto pin = design.netlistStorage().findInstanceTerm(instance, input_term);
   DatabaseContext context{design};
   RoutingService service{context};
   service.setMasterPortCandidateGroup(port, 7u, {{.point = {10, 20}, .layer = routing_layer}});
@@ -121,9 +121,9 @@ TEST_F(DesignStorageTest, PinAccessStageRejectsDanglingReferencesWithoutClearing
 {
   const auto port = library.masterPortStorage().createMasterPort(input_term);
   const auto instance = design.netlistStorage().createInstance(createInstance("u1"));
-  const auto pin = design.netlistStorage().findInstancePin(instance, input_term);
+  const auto pin = design.netlistStorage().findInstanceTerm(instance, input_term);
   const auto term = design.netlistStorage().createBlockTerm(DesignBlockTerm{.name = "IO"});
-  const auto block_pin = design.netlistStorage().createBlockPin(term, DesignBlockPinInput{});
+  const auto block_pin = design.netlistStorage().createBlockPin(term, DesignBlockPin{});
   DatabaseContext context{design};
   RoutingService service{context};
   service.setMasterPortCandidateGroup(port, 7u, {{.point = {10, 20}, .layer = routing_layer}});

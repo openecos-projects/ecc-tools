@@ -16,7 +16,7 @@
 #include "lef/detail/LefTechPropertyParsing.h"
 #include "lef/detail/parser/LayerPropertyParser.h"
 #include "lefiLayer.hpp"
-#include "tech/common/AntennaRuleTypes.h"
+#include "tech/antenna/AntennaRuleTypes.h"
 
 namespace eccdb::lef_detail::tech_import {
 

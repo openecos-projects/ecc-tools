@@ -5,7 +5,7 @@
 
 #include <entt/entt.hpp>
 
-#include "tech/common/TechEntity.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 

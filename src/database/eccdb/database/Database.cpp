@@ -11,9 +11,7 @@
 #include "binary/BinaryDatabaseImporter.h"
 #include "context/DatabaseContext.h"
 #include "def/DefDesignExporter.h"
-#include "design/DesignStore.h"
-#include "library/LibraryStore.h"
-#include "tech/TechStore.h"
+#include "session/ChipSession.h"
 
 #if ECCDB_HAS_VERILOG
 #include "import/verilog/VerilogNetlistImportService.h"
@@ -50,31 +48,10 @@ void validateBinaryFiles(const BinaryFiles& files)
 
 }  // namespace
 
-// Only lifetime state lives here. Keeping its address stable lets native
-// services continue borrowing the Context when the owning Database moves.
-// Declaration order releases Context before Design, Library and Technology.
-struct Database::State
+Database::Database(std::unique_ptr<ChipSession> session, std::vector<ImportDiagnostic> diagnostics) noexcept
+    : _session(std::move(session)), _diagnostics(std::move(diagnostics))
 {
-  State(std::unique_ptr<TechStore> technology_value,
-        std::unique_ptr<LibraryStore> library_value,
-        std::unique_ptr<DesignStore> design_value,
-        std::vector<ImportDiagnostic> diagnostic_values)
-      : technology(std::move(technology_value)),
-        library(std::move(library_value)),
-        design(std::move(design_value)),
-        context(*technology, *library, *design),
-        diagnostics(std::move(diagnostic_values))
-  {
-  }
-
-  std::unique_ptr<TechStore> technology;
-  std::unique_ptr<LibraryStore> library;
-  std::unique_ptr<DesignStore> design;
-  DatabaseContext context;
-  std::vector<ImportDiagnostic> diagnostics;
-};
-
-Database::Database(std::unique_ptr<State> state) noexcept : _state(std::move(state)) {}
+}
 
 Database::~Database() = default;
 Database::Database(Database&&) noexcept = default;
@@ -82,16 +59,12 @@ Database& Database::operator=(Database&&) noexcept = default;
 
 Database Database::open(const Config& config)
 {
-  std::unique_ptr<TechStore> technology;
-  std::unique_ptr<LibraryStore> library;
-  std::unique_ptr<DesignStore> design;
+  auto session = std::make_unique<ChipSession>();
   std::vector<ImportDiagnostic> diagnostics;
 
 #if ECCDB_HAS_LEF_DEF
   const auto load_lefs = [&](const auto& paths) {
-    technology = std::make_unique<TechStore>();
-    library = std::make_unique<LibraryStore>(technology->techRegistry());
-    LefCombinedImporter import(*technology, *library);
+    LefCombinedImporter import(session->technology(), session->library());
     import.import(paths);
     for (const auto& diagnostic : import.diagnostics()) {
       diagnostics.push_back({.source = "LEF", .statement = diagnostic.statement,
@@ -105,9 +78,7 @@ Database Database::open(const Config& config)
       throw std::invalid_argument("binary_cache is only valid with LEF/DEF input");
     }
     validateBinaryFiles(binary->files);
-    technology = BinaryDatabaseImporter::loadTech(binary->files.technology);
-    library = BinaryDatabaseImporter::loadLibrary(binary->files.library, *technology);
-    design = BinaryDatabaseImporter::loadDesign(binary->files.design, *technology, *library);
+    BinaryDatabaseImporter::restore(binary->files, *session);
   } else if (const auto* lef_verilog = std::get_if<LefVerilogInput>(&config.input)) {
     if (lef_verilog->lef_files.empty()) {
       throw std::invalid_argument("LEF/Verilog input requires at least one LEF file");
@@ -119,8 +90,6 @@ Database Database::open(const Config& config)
 
 #if ECCDB_HAS_LEF_DEF
     load_lefs(lef_verilog->lef_files);
-    design = std::make_unique<DesignStore>(technology->techRegistry(), library->libraryRegistry(),
-                                           &technology->geometryRegistry());
 #else
     throw std::runtime_error(
         "this EccDB build has no LEF parser support; configure with ECCDB_STANDALONE_LEF_DEF=ON");
@@ -137,9 +106,7 @@ Database Database::open(const Config& config)
 
 #if ECCDB_HAS_LEF_DEF
     load_lefs(lef_def.lef_files);
-    design = std::make_unique<DesignStore>(technology->techRegistry(), library->libraryRegistry(),
-                                         &technology->geometryRegistry());
-    DefDesignImporter design_importer(*design);
+    DefDesignImporter design_importer(session->design());
     design_importer.import(lef_def.def_file);
     for (const auto& diagnostic : design_importer.diagnostics()) {
       if (diagnostic.stored_in_def_extensions) continue;
@@ -153,8 +120,7 @@ Database Database::open(const Config& config)
 #endif
   }
 
-  Database database{std::make_unique<State>(std::move(technology), std::move(library), std::move(design),
-                                          std::move(diagnostics))};
+  Database database{std::move(session), std::move(diagnostics)};
   if (const auto* lef_verilog = std::get_if<LefVerilogInput>(&config.input)) {
     static_cast<void>(database.importVerilog(lef_verilog->verilog_file, lef_verilog->top_module));
   }
@@ -173,30 +139,38 @@ bool Database::supportsLefDef() noexcept
 #endif
 }
 
-Database::State& Database::state() const
+ChipSession& Database::session() const
 {
-  if (!_state) {
+  if (!_session) {
     throw std::logic_error("operation on a moved-from EccDB Database");
   }
-  return *_state;
+  return *_session;
+}
+
+std::unique_ptr<ChipSession> Database::takeSession() &&
+{
+  static_cast<void>(session());
+  return std::move(_session);
 }
 
 DatabaseContext& Database::context() const
 {
-  return state().context;
+  return session().context();
 }
 
 const std::vector<ImportDiagnostic>& Database::diagnostics() const noexcept
 {
   static const std::vector<ImportDiagnostic> empty;
-  return _state ? _state->diagnostics : empty;
+  return _session ? _diagnostics : empty;
 }
 
 VerilogNetlistImportResult Database::importVerilog(const std::filesystem::path& file,
                                                    std::string_view top_module)
 {
 #if ECCDB_HAS_VERILOG
-  return VerilogNetlistImportService(state().context).import(file, top_module);
+  auto result = VerilogNetlistImportService(context()).import(file, top_module);
+  if (result.hierarchy) session().hierarchy() = *result.hierarchy;
+  return result;
 #else
   static_cast<void>(file);
   static_cast<void>(top_module);
@@ -206,18 +180,21 @@ VerilogNetlistImportResult Database::importVerilog(const std::filesystem::path& 
 
 void Database::writeDef(const std::filesystem::path& file) const
 {
-  const auto& owned = state();
   requirePath(file, "DEF output");
-  DefDesignExporter(*owned.design).write(file);
+  DefDesignExporter(session().design()).write(file);
 }
 
 void Database::writeBinary(const BinaryFiles& files) const
 {
-  const auto& owned = state();
+  writeBinary(session(), files);
+}
+
+void Database::writeBinary(const ChipSession& session, const BinaryFiles& files)
+{
   validateBinaryFiles(files);
-  BinaryDatabaseExporter::saveTech(files.technology, *owned.technology);
-  BinaryDatabaseExporter::saveLibrary(files.library, *owned.library);
-  BinaryDatabaseExporter::saveDesign(files.design, *owned.design);
+  BinaryDatabaseExporter::saveTech(files.technology, session.technology());
+  BinaryDatabaseExporter::saveLibrary(files.library, session.library());
+  BinaryDatabaseExporter::saveDesign(files.design, session.design());
 }
 
 }  // namespace eccdb

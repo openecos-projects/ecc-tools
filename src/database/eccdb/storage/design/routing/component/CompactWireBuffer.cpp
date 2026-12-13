@@ -221,7 +221,7 @@ void DesignWire::store(uint32_t index, const DesignRouteShape& shape, std::optio
         case RoutePrimitiveKind::kPoint: break;
       }
       if (existing < kOverflowCold) {
-        destination.extras[existing] = std::move(data);
+        destination.extras.at(existing) = std::move(data);
         return existing;
       }
     }
@@ -323,18 +323,35 @@ void DesignWire::store(uint32_t index, const DesignRouteShape& shape, std::optio
   if (index + 1 == order.size()) last_source_path = shape.source_path;
 }
 
-void DesignWire::validateBuffers() const
+void DesignWire::checkBufferBounds() const
 {
   if (order.size() > ShapeHandle::kOrderMask + 1u || (cold ? cold->point_layers.size() : 0u) != lone_points.size()) {
     throw std::invalid_argument("invalid compact wire buffer size");
   }
+  const std::array sizes{segments.size(), vias.size(), patches.size(), lone_points.size()};
+  for (const auto entry : order) {
+    if (wireTypedIndex(entry) >= sizes[static_cast<std::size_t>(wireOrderKind(entry))]) {
+      throw std::invalid_argument("invalid compact wire typed index");
+    }
+  }
+  if (cold && !cold->permutation.empty()) {
+    if (cold->permutation.size() != order.size()) throw std::invalid_argument("invalid compact wire permutation size");
+    for (const auto index : cold->permutation) {
+      if (index >= order.size()) throw std::invalid_argument("invalid compact wire permutation index");
+    }
+  }
+}
+
+void DesignWire::validateBuffers() const
+{
+  checkBufferBounds();
   const std::array sizes{segments.size(), vias.size(), patches.size(), lone_points.size()};
   std::array<std::vector<bool>, 4> seen;
   for (std::size_t kind = 0; kind < sizes.size(); ++kind) seen[kind].resize(sizes[kind]);
   for (uint32_t index = 0; index < order.size(); ++index) {
     const auto kind = static_cast<std::size_t>(wireOrderKind(order[index]));
     const auto typed = wireTypedIndex(order[index]);
-    if (typed >= sizes[kind] || seen[kind][typed]) throw std::invalid_argument("invalid compact wire typed index");
+    if (seen[kind][typed]) throw std::invalid_argument("invalid compact wire typed index");
     seen[kind][typed] = true;
     const auto flags = primitiveFlags(index);
     if (((flags & kHasColdPath) != 0u) != (extra(index) != nullptr) || (index == 0 && (flags & kSameSource))) {
@@ -355,9 +372,8 @@ void DesignWire::validateBuffers() const
   }
   if (cold && !cold->permutation.empty()) {
     std::vector<bool> visited(order.size());
-    if (cold->permutation.size() != order.size()) throw std::invalid_argument("invalid compact wire permutation size");
     for (const auto index : cold->permutation) {
-      if (index >= order.size() || visited[index]) throw std::invalid_argument("invalid compact wire permutation");
+      if (visited[index]) throw std::invalid_argument("invalid compact wire permutation");
       visited[index] = true;
     }
   }

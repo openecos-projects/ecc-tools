@@ -7,14 +7,14 @@
 #include <string>
 #include <vector>
 
-#include "tech/common/AntennaRuleTypes.h"
+#include "tech/antenna/AntennaRuleTypes.h"
 #include "common/GeometryTypes.h"
-#include "design/common/DesignTypes.h"
-#include "geometry/GeometryEntity.h"
-#include "design/netlist/model/NetPinList.h"
-#include "library/common/LibraryTypes.h"
-#include "tech/common/TechLayerIds.h"
-#include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
+#include "design/DesignIds.h"
+#include "design/Orientation.h"
+#include "design/GeometryOwner.h"
+#include "design/netlist/model/NetTermList.h"
+#include "library/LibraryTypes.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 
@@ -60,10 +60,10 @@ struct DesignInstanceRouteHalo
 };
 
 // DEF COMPONENT / OpenDB dbInst. Instance terminals are materialized from the
-// referenced LibraryCellMaster terms and are tracked in DesignInstancePins.
+// referenced LibraryCellMaster terms and are tracked in DesignInstanceTerms.
 struct DesignInstance
 {
-  // Instance terminals cache this address; do not sort or compact this storage.
+  // Borrowed instance pointers remain stable until the instance is destroyed.
   static constexpr bool in_place_delete = true;
 
   std::string name;
@@ -75,9 +75,8 @@ struct DesignInstance
   uint32_t flags = 0;
   int32_t weight = 0;
   DesignRegionId region;
-  // DEF COMPONENT inline REGION bounds. The owner relation preserves DEF
-  // order; each rectangle itself lives in GeometryRegistry.
-  std::vector<GeometryShapeId> region_bounds;
+  // DEF COMPONENT inline REGION bounds, preserving source order.
+  std::vector<Rect> region_bounds;
   DesignInstanceHalo halo;
   DesignInstanceRouteHalo route_halo;
 };
@@ -122,7 +121,7 @@ enum class DesignSignalUse : uint8_t
   kReset
 };
 
-enum class DesignIoPinDirection : uint8_t
+enum class DesignBlockTermDirection : uint8_t
 {
   kNone,
   kInput,
@@ -131,9 +130,9 @@ enum class DesignIoPinDirection : uint8_t
   kFeedThru
 };
 
-namespace DesignIoPinFlag {
+namespace DesignBlockTermFlag {
 constexpr uint32_t kSpecial = 1u << 0;
-}  // namespace DesignIoPinFlag
+}  // namespace DesignBlockTermFlag
 
 namespace DesignPinShapeFlag {
 constexpr uint32_t kHasMask = 1u << 0;
@@ -149,6 +148,8 @@ struct DesignPinRectangle
   uint32_t mask = 0;
   int32_t spacing = 0;
   int32_t design_rule_width = 0;
+
+  bool operator==(const DesignPinRectangle&) const = default;
 };
 
 struct DesignPinPolygon
@@ -159,6 +160,8 @@ struct DesignPinPolygon
   uint32_t mask = 0;
   int32_t spacing = 0;
   int32_t design_rule_width = 0;
+
+  bool operator==(const DesignPinPolygon&) const = default;
 };
 
 namespace DesignPinViaFlag {
@@ -174,44 +177,14 @@ struct DesignPinVia
   uint32_t top_mask = 0;
   uint32_t cut_mask = 0;
   uint32_t bottom_mask = 0;
+
+  bool operator==(const DesignPinVia&) const = default;
 };
 
-template <>
-struct GeometryPayloadTraits<DesignPinRectangle>
-{
-  static constexpr GeometryShapeKind kind = GeometryShapeKind::kRectangle;
-};
-
-template <>
-struct GeometryPayloadTraits<DesignPinPolygon>
-{
-  static constexpr GeometryShapeKind kind = GeometryShapeKind::kPolygon;
-};
-
-template <>
-struct GeometryPayloadTraits<DesignPinVia>
-{
-  static constexpr GeometryShapeKind kind = GeometryShapeKind::kPinVia;
-};
-
-// Parser/API write-side value. A block-pin owns ordered geometry entities in
-// canonical storage, while this aggregate carries the physical payload before
-// it has an owner ID.
-struct DesignBlockPinInput
-{
-  uint32_t flags = 0;
-  DesignPlacementStatus placement_status = DesignPlacementStatus::kUnplaced;
-  Point origin;
-  DesignOrientation orientation = DesignOrientation::kN;
-  std::vector<DesignPinRectangle> rectangles;
-  std::vector<DesignPinPolygon> polygons;
-  std::vector<DesignPinVia> vias;
-};
-
-namespace DesignIoPinPortFlag {
+namespace DesignBlockPinFlag {
 constexpr uint32_t kExplicit = 1u << 0;
 constexpr uint32_t kHasPlacement = 1u << 1;
-}  // namespace DesignIoPinPortFlag
+}  // namespace DesignBlockPinFlag
 
 // One DEF PIN geometry group / OpenDB dbBPin semantic unit. An explicit group
 // begins with "+ PORT"; legacy top-level PIN geometry is represented by one
@@ -222,9 +195,9 @@ struct DesignBlockPin
   DesignPlacementStatus placement_status = DesignPlacementStatus::kUnplaced;
   Point origin;
   DesignOrientation orientation = DesignOrientation::kN;
-  std::vector<GeometryShapeId> rectangles;
-  std::vector<GeometryShapeId> polygons;
-  std::vector<GeometryShapeId> vias;
+  std::vector<DesignPinRectangle> rectangles;
+  std::vector<DesignPinPolygon> polygons;
+  std::vector<DesignPinVia> vias;
   // Owner dbBTerm. Storage assigns this relation; callers cannot forge it
   // through the block-term child vector.
   DesignBlockTermId term;
@@ -235,11 +208,6 @@ struct DesignBlockPin
   return GeometryOwner::from(GeometryOwnerDomain::kDesignBlockPin, id);
 }
 
-[[nodiscard]] inline GeometryOwner designInstanceOwner(DesignInstanceId id) noexcept
-{
-  return GeometryOwner::from(GeometryOwnerDomain::kDesignInstance, id);
-}
-
 // DEF PIN / OpenDB dbBTerm. Physical dbBPins are independent entities so a
 // port's geometry, pin-access data and identity can be edited independently.
 struct DesignBlockTerm
@@ -247,7 +215,7 @@ struct DesignBlockTerm
   std::string name;
   DesignNetId net;
   DesignNetId special_net;
-  DesignIoPinDirection direction = DesignIoPinDirection::kNone;
+  DesignBlockTermDirection direction = DesignBlockTermDirection::kNone;
   DesignSignalUse use = DesignSignalUse::kNone;
   uint32_t flags = 0;
   std::vector<DesignBlockPinId> pins;
@@ -284,16 +252,10 @@ struct DesignNet
   DesignNonDefaultRuleId design_non_default_rule;
 };
 
-// Optional reverse connectivity components attached to a DesignNet entity.
-// Pin-side net references and these vectors are updated together by Storage;
-// keeping the two pin kinds separate avoids an ID variant in hot traversals.
-struct DesignNetInstancePins : NetPinList<DesignInstanceTermId>
-{
-};
-
-struct DesignNetIoPins : NetPinList<DesignBlockTermId>
-{
-};
+// The two typed reverse lists are optional components of the Net. Their
+// entries identify logical terminals, including those without physical pins.
+using DesignNetInstanceTerms = NetTermList<DesignInstanceTermId>;
+using DesignNetBlockTerms = NetTermList<DesignBlockTermId>;
 
 // Presence distinguishes DEF SPECIALNETS from ordinary NETS while preserving
 // one common DesignNet component and ID type.

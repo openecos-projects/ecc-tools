@@ -8,8 +8,6 @@
 
 #include "design/DesignRegistry.h"
 #include "design/fill/model/FillComponents.h"
-#include "geometry/DomainGeometryComponents.h"
-#include "geometry/GeometryRegistry.h"
 
 namespace eccdb {
 
@@ -25,29 +23,24 @@ class DesignFillStorage
   {
   }
 
-  [[nodiscard]] DesignFillId createFill(DesignFillInput fill);
-  void updateFill(DesignFillId id, DesignFillInput fill);
+  [[nodiscard]] DesignFillId createFill(DesignFill fill);
+  void updateFill(DesignFillId id, DesignFill fill);
   [[nodiscard]] bool destroyFill(DesignFillId id);
   [[nodiscard]] bool contains(DesignFillId id) const;
   [[nodiscard]] const DesignFill& fill(DesignFillId id) const;
-  [[nodiscard]] GeometryRegistry& geometryRegistry() noexcept { return _design_registry.geometryRegistry(); }
-  [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _design_registry.geometryRegistry(); }
-  [[nodiscard]] Rect rectangle(GeometryShapeId id) const noexcept
-  {
-    return geometryRegistry().get<const GeometryRectangle>(id).rectangle;
-  }
   [[nodiscard]] std::vector<DesignFillId> fills() const;
   [[nodiscard]] uint32_t fillCount() const;
+  void rebuildSourceOrder();
+  void validateRestoredState() const;
 
  private:
-  void validateFill(const DesignFillInput& fill) const;
-  [[nodiscard]] DesignFill materializeFill(DesignFillId id, DesignFillInput fill);
-  void destroyFillGeometry(const DesignFill& fill) noexcept;
+  void validateFill(const DesignFill& fill) const;
   void ensureFill(DesignFillId id) const;
 
   DesignRegistry& _design_registry;
   registry_type& _registry;
   const TechRegistry& _tech_registry;
+  uint64_t _next_source_order = 0;
 };
 
 }  // namespace eccdb

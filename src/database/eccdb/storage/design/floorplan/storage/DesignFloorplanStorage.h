@@ -3,13 +3,13 @@
 
 #pragma once
 
+#include <functional>
 #include <string_view>
 #include <span>
 #include <vector>
 
 #include "design/DesignRegistry.h"
 #include "design/floorplan/model/DefFloorplanComponents.h"
-#include "geometry/GeometryRegistry.h"
 
 namespace eccdb {
 
@@ -54,6 +54,12 @@ class DesignFloorplanStorage
   [[nodiscard]] Rect rowBounds(DesignRowId id) const;
   [[nodiscard]] std::vector<DesignRowId> rows() const;
 
+  using TrackGridVisitor = std::function<void(DesignTrackGridId, const DesignTrackGrid&)>;
+  using GCellGridVisitor = std::function<void(DesignGCellGridId, const DesignGCellGrid&)>;
+  void forEachTrackGrid(const TrackGridVisitor& visitor) const;
+  void forEachTrackGrid(TechRoutingLayerId layer, const TrackGridVisitor& visitor) const;
+  void forEachGCellGrid(const GCellGridVisitor& visitor) const;
+
   [[nodiscard]] DesignTrackGridId createTrackGrid(DesignTrackGrid grid);
   void updateTrackGrid(DesignTrackGridId id, DesignTrackGrid grid);
   [[nodiscard]] bool destroyTrackGrid(DesignTrackGridId id);
@@ -74,10 +80,9 @@ class DesignFloorplanStorage
   [[nodiscard]] bool hasCoreArea() const noexcept;
   [[nodiscard]] const DesignCoreArea& coreArea() const;
   [[nodiscard]] std::span<const Point> coreBoundary() const;
-  void setCoreArea(DesignCoreAreaInput area);
+  void setCoreArea(DesignCoreArea area);
   [[nodiscard]] Rect coreBounds() const;
-  [[nodiscard]] GeometryRegistry& geometryRegistry() noexcept { return _design_registry.geometryRegistry(); }
-  [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _design_registry.geometryRegistry(); }
+  void validateRestoredCoreArea() const;
   [[nodiscard]] bool referencesSite(LibrarySiteId id) const;
   [[nodiscard]] uint32_t rowCount() const;
   [[nodiscard]] uint32_t trackGridCount() const;

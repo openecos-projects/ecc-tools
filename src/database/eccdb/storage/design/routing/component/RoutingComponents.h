@@ -12,12 +12,12 @@
 
 #include "common/GeometryTypes.h"
 #include "common/SymbolTable.h"
-#include "design/common/DesignTypes.h"
-#include "design/routing/component/WireRouting.h"
+#include "design/DesignIds.h"
+#include "design/Orientation.h"
+#include "design/routing/component/ShapeHandle.h"
 #include "design/routing/component/CompactWireBuffer.h"
-#include "geometry/GeometryRegistry.h"
-#include "tech/common/TechLayerIds.h"
-#include "tech/via_master/model/ViaMasterComponents.h"
+#include "design/GeometryOwner.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 
@@ -58,10 +58,19 @@ struct DesignWire
   [[nodiscard]] bool deleted(uint32_t index) const;
   void setDeleted(uint32_t index, bool deleted);
   void store(uint32_t index, const DesignRouteShape& shape, std::optional<DesignWirePathExtra> attributes);
+  void checkBufferBounds() const;
   void validateBuffers() const;
 
  private:
   [[nodiscard]] const CompactRouteExtra* extra(uint32_t index) const;
+};
+
+// A difference of two DBU coordinates can exceed the signed 32-bit range.
+struct RouteTranslation
+{
+  DesignRouteShapeId shape;
+  int64_t dx;
+  int64_t dy;
 };
 
 struct DesignRouteSegment
@@ -73,7 +82,6 @@ struct DesignRouteSegment
 struct DesignRouteVia
 {
   DesignWirePoint origin;
-  // point_index is unused in canonical geometry; projections set the anchor.
   DesignWireVia via;
   TechRoutingLayerId exit_layer;
 };
@@ -166,14 +174,42 @@ struct DesignNetVia
   std::string shape;
 };
 
-// Optional relation component attached directly to a SPECIALNET DesignNet
-// entity. The payloads are owned by GeometryRegistry as independent typed
-// entities; this component keeps only DEF order. The DesignNetRectangle /
-// DesignNetPolygon / DesignNetVia structs above are the canonical payloads,
-// also used directly by import and edit callers.
+struct DesignNetShapeId
+{
+  uint64_t value = UINT64_MAX;
+
+  constexpr explicit operator bool() const noexcept { return value != UINT64_MAX; }
+  friend constexpr bool operator==(DesignNetShapeId, DesignNetShapeId) = default;
+};
+
+constexpr GeometryShapeKind netShapeKind(const DesignNetRectangle&) noexcept { return GeometryShapeKind::kRectangle; }
+constexpr GeometryShapeKind netShapeKind(const DesignNetPolygon&) noexcept { return GeometryShapeKind::kPolygon; }
+constexpr GeometryShapeKind netShapeKind(const DesignNetVia&) noexcept { return GeometryShapeKind::kNetVia; }
+
+using DesignNetShape = std::variant<DesignNetRectangle, DesignNetPolygon, DesignNetVia>;
+
+struct DesignNetGeometryRecord
+{
+  DesignNetShapeId id;
+  DesignNetShape shape;
+};
+
+// Ordered source geometry owned directly by its SPECIALNET. Record IDs are
+// local to the Net and remain stable when an earlier record is deleted.
 struct DesignNetGeometry
 {
-  std::vector<GeometryShapeId> shapes;
+  uint64_t next_shape_id = 0;
+  std::vector<DesignNetGeometryRecord> shapes;
 };
+
+[[nodiscard]] inline GeometryOwner designWireOwner(DesignWireId id) noexcept
+{
+  return GeometryOwner::from(GeometryOwnerDomain::kDesignWire, id);
+}
+
+[[nodiscard]] inline GeometryOwner designNetOwner(DesignNetId id) noexcept
+{
+  return GeometryOwner::from(GeometryOwnerDomain::kDesignNet, id);
+}
 
 }  // namespace eccdb

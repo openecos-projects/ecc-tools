@@ -5,10 +5,8 @@
 #include <vector>
 
 #include "DesignTestFixture.h"
-#include "common/GeometryBounds.h"
 #include "context/DatabaseContext.h"
 #include "floorplan/FloorplanService.h"
-#include "geometry/GeometryEditService.h"
 
 namespace eccdb {
 namespace {
@@ -33,13 +31,13 @@ TEST_F(DesignStorageTest, FloorplanServiceUpdatesDieAndCoreAreasAsOneGeometryCha
   context.addObserver(changes);
   FloorplanService service{context};
 
-  service.setDieArea(DesignDieAreaInput{.boundary = {{0, 0}, {1000, 0}, {1000, 800}, {0, 800}}});
+  service.setDieArea(DesignDieArea{.boundary = {{0, 0}, {1000, 0}, {1000, 800}, {0, 800}}});
   EXPECT_EQ(design.globalStorage().dieBounds(), (Rect{0, 0, 1000, 800}));
   ASSERT_EQ(changes.domains.size(), 1u);
   EXPECT_TRUE(includes(changes.domains.back(), DatabaseChangeDomain::kFloorplan));
   EXPECT_TRUE(includes(changes.domains.back(), DatabaseChangeDomain::kGeometry));
 
-  service.setCoreArea(DesignCoreAreaInput{.boundary = {{100, 100}, {900, 100}, {900, 700}, {100, 700}}});
+  service.setCoreArea(DesignCoreArea{.boundary = {{100, 100}, {900, 100}, {900, 700}, {100, 700}}});
   EXPECT_EQ(design.floorplanStorage().coreBounds(), (Rect{100, 100, 900, 700}));
   ASSERT_EQ(changes.domains.size(), 2u);
   EXPECT_TRUE(includes(changes.domains.back(), DatabaseChangeDomain::kFloorplan));
@@ -105,7 +103,7 @@ TEST_F(DesignStorageTest, FloorplanServicePlacementPreservesBlockPinPayloadAndIn
   auto& netlist = design.netlistStorage();
   const auto term = netlist.createBlockTerm(
       DesignBlockTerm{.name = "IN"},
-      {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+      {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer,
                                            .rectangle = {1, 2, 11, 12},
                                            .flags = DesignPinShapeFlag::kHasMask,
@@ -113,7 +111,7 @@ TEST_F(DesignStorageTest, FloorplanServicePlacementPreservesBlockPinPayloadAndIn
   const auto pin = netlist.blockPins(term).front();
   design.pinAccessStorage().setBlockPinCandidateGroup(
       pin, 7u, {DesignPinAccessPoint{.point = {4, 5}, .layer = routing_layer}});
-  const auto epoch = design.geometryStorage().geometryEpoch();
+  const auto epoch = design.routingStorage().geometryEpoch();
 
   service.placeBlockPin(pin, {100, 200}, DesignOrientation::kFS, DesignPlacementStatus::kFixed);
 
@@ -121,17 +119,14 @@ TEST_F(DesignStorageTest, FloorplanServicePlacementPreservesBlockPinPayloadAndIn
   EXPECT_EQ(placed.origin, (Point{100, 200}));
   EXPECT_EQ(placed.orientation, DesignOrientation::kFS);
   EXPECT_EQ(placed.placement_status, DesignPlacementStatus::kFixed);
-  EXPECT_NE(placed.flags & DesignIoPinPortFlag::kHasPlacement, 0u);
+  EXPECT_NE(placed.flags & DesignBlockPinFlag::kHasPlacement, 0u);
   ASSERT_EQ(placed.rectangles.size(), 1u);
-  const auto& rectangle = netlist.blockPinRectangle(placed.rectangles.front());
+  const auto& rectangle = placed.rectangles.front();
   EXPECT_EQ(rectangle.layer, layer);
   EXPECT_EQ(rectangle.rectangle, (Rect{1, 2, 11, 12}));
   EXPECT_EQ(rectangle.mask, 2u);
   EXPECT_TRUE(design.pinAccessStorage().blockPinCandidateGroups(pin).empty());
-  EXPECT_GT(design.geometryStorage().geometryEpoch(), epoch);
-  const auto* bounds = design.designRegistry().registry().try_get<const GeometryBounds>(pin.entity());
-  ASSERT_NE(bounds, nullptr);
-  EXPECT_TRUE(bounds->dirty);
+  EXPECT_GT(design.routingStorage().geometryEpoch(), epoch);
 }
 
 TEST_F(DesignStorageTest, FloorplanServiceCreatesAndUpdatesPhysicalPortsWithoutChangingConnectedBlockTerm)
@@ -144,23 +139,20 @@ TEST_F(DesignStorageTest, FloorplanServiceCreatesAndUpdatesPhysicalPortsWithoutC
   const auto net = netlist.createNet(DesignNet{.name = "N"});
   const auto term = netlist.createBlockTerm(
       DesignBlockTerm{.name = "IO"},
-      {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+      {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer, .rectangle = {0, 0, 10, 10}}}}});
   netlist.connect(term, net);
   const auto original = netlist.blockPins(term).front();
   const auto revision = context.revision();
-  auto& term_bounds = design.designRegistry().registry().get<GeometryBounds>(term.entity());
-  term_bounds.set({0, 0, 10, 10}, BoundsSpace::kGlobal, design.geometryStorage().geometryEpoch());
 
   const auto port = service.createBlockPin(
       term,
-      DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+      DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                           .rectangles = {{.layer = layer, .rectangle = {20, 0, 30, 10}},
                                          {.layer = layer, .rectangle = {32, 0, 42, 10}}},
                           .polygons = {{.layer = layer, .points = {{20, 20}, {30, 20}, {25, 30}}}},
                           .vias = {{.tech_via = tech_via, .origin = {25, 5}}}});
 
-  EXPECT_TRUE(design.designRegistry().registry().get<const GeometryBounds>(term.entity()).dirty);
   EXPECT_EQ(context.revision(), revision + 1u);
   ASSERT_EQ(changes.domains.size(), 1u);
   EXPECT_TRUE(includes(changes.domains.back(), DatabaseChangeDomain::kFloorplan));
@@ -175,42 +167,31 @@ TEST_F(DesignStorageTest, FloorplanServiceCreatesAndUpdatesPhysicalPortsWithoutC
   ASSERT_EQ(stored.rectangles.size(), 2u);
   ASSERT_EQ(stored.polygons.size(), 1u);
   ASSERT_EQ(stored.vias.size(), 1u);
-  for (const auto shape : stored.rectangles) {
-    EXPECT_EQ(design.geometryStorage().owner(shape), designBlockPinOwner(port));
-  }
-  EXPECT_EQ(design.geometryStorage().owner(stored.polygons.front()), designBlockPinOwner(port));
-  EXPECT_EQ(design.geometryStorage().owner(stored.vias.front()), designBlockPinOwner(port));
-  EXPECT_EQ(netlist.blockPinVia(stored.vias.front()).tech_via, tech_via);
+  EXPECT_EQ(stored.rectangles[0].rectangle, (Rect{20, 0, 30, 10}));
+  EXPECT_EQ(stored.rectangles[1].rectangle, (Rect{32, 0, 42, 10}));
+  EXPECT_EQ(stored.polygons.front().points, (std::vector<Point>{{20, 20}, {30, 20}, {25, 30}}));
+  EXPECT_EQ(stored.vias.front().tech_via, tech_via);
 
   design.pinAccessStorage().setBlockPinCandidateGroup(
       port, 2u, {DesignPinAccessPoint{.point = {24, 5}, .layer = routing_layer}});
-  term_bounds = {};
-  term_bounds.set({0, 0, 42, 30}, BoundsSpace::kGlobal, design.geometryStorage().geometryEpoch());
   service.updateBlockPin(port,
-                         DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+                         DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                                              .rectangles = {{.layer = layer, .rectangle = {50, 0, 60, 10}}}});
   EXPECT_TRUE(netlist.contains(port));
   EXPECT_EQ(netlist.blockTerm(term).net, net);
   EXPECT_EQ((std::vector<DesignBlockPinId>{netlist.blockPins(term).begin(), netlist.blockPins(term).end()}),
             (std::vector<DesignBlockPinId>{original, port}));
   ASSERT_EQ(netlist.blockPin(port).rectangles.size(), 1u);
-  EXPECT_EQ(netlist.blockPinRectangle(netlist.blockPin(port).rectangles.front()).rectangle, (Rect{50, 0, 60, 10}));
+  EXPECT_EQ(netlist.blockPin(port).rectangles.front().rectangle, (Rect{50, 0, 60, 10}));
   EXPECT_TRUE(design.pinAccessStorage().blockPinCandidateGroups(port).empty());
   EXPECT_EQ(context.revision(), revision + 2u);
   ASSERT_EQ(changes.domains.size(), 2u);
-  const auto* bounds = design.designRegistry().registry().try_get<const GeometryBounds>(port.entity());
-  ASSERT_NE(bounds, nullptr);
-  EXPECT_TRUE(bounds->dirty);
-  EXPECT_TRUE(design.designRegistry().registry().get<const GeometryBounds>(term.entity()).dirty);
 
-  term_bounds = {};
-  term_bounds.set({0, 0, 60, 30}, BoundsSpace::kGlobal, design.geometryStorage().geometryEpoch());
   EXPECT_TRUE(service.destroyBlockPin(port));
   EXPECT_FALSE(netlist.contains(port));
   EXPECT_EQ((std::vector<DesignBlockPinId>{netlist.blockPins(term).begin(), netlist.blockPins(term).end()}),
             (std::vector<DesignBlockPinId>{original}));
   EXPECT_EQ(netlist.blockTerm(term).net, net);
-  EXPECT_TRUE(design.designRegistry().registry().get<const GeometryBounds>(term.entity()).dirty);
   EXPECT_EQ(context.revision(), revision + 3u);
   ASSERT_EQ(changes.domains.size(), 3u);
   EXPECT_FALSE(service.destroyBlockPin(port));
@@ -228,31 +209,26 @@ TEST_F(DesignStorageTest, FloorplanServiceConvertsImplicitPortToExplicitPortsWit
   const auto net = netlist.createNet(DesignNet{.name = "N"});
   const auto term = netlist.createBlockTerm(
       DesignBlockTerm{.name = "IN"},
-      {DesignBlockPinInput{.rectangles = {{.layer = layer, .rectangle = {0, 0, 10, 10}}}}});
+      {DesignBlockPin{.rectangles = {{.layer = layer, .rectangle = {0, 0, 10, 10}}}}});
   netlist.connect(term, net);
   const auto implicit = netlist.blockPins(term).front();
-  const auto old_shape = netlist.blockPin(implicit).rectangles.front();
   const auto revision = context.revision();
-  auto& term_bounds = design.designRegistry().registry().get<GeometryBounds>(term.entity());
-  term_bounds.set({0, 0, 10, 10}, BoundsSpace::kGlobal, design.geometryStorage().geometryEpoch());
 
   const auto ports = service.replaceAllBlockPinPorts(
       term,
-      {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+      {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer, .rectangle = {100, 0, 110, 10}}}},
-       DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+       DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer, .rectangle = {120, 0, 130, 10}}}}});
 
   ASSERT_EQ(ports.size(), 2u);
   EXPECT_FALSE(netlist.contains(implicit));
-  EXPECT_FALSE(design.geometryStorage().contains(old_shape));
   EXPECT_EQ((std::vector<DesignBlockPinId>{netlist.blockPins(term).begin(), netlist.blockPins(term).end()}), ports);
   EXPECT_EQ(netlist.blockTerm(term).net, net);
-  EXPECT_TRUE(design.designRegistry().registry().get<const GeometryBounds>(term.entity()).dirty);
   EXPECT_EQ((std::vector<DesignBlockTermId>{netlist.blockTerms(net).begin(), netlist.blockTerms(net).end()}),
             (std::vector<DesignBlockTermId>{term}));
   for (const auto port : ports) {
-    EXPECT_NE(netlist.blockPin(port).flags & DesignIoPinPortFlag::kExplicit, 0u);
+    EXPECT_NE(netlist.blockPin(port).flags & DesignBlockPinFlag::kExplicit, 0u);
   }
   EXPECT_EQ(context.revision(), revision + 1u);
   ASSERT_EQ(changes.domains.size(), 1u);
@@ -262,21 +238,20 @@ TEST_F(DesignStorageTest, FloorplanServiceConvertsImplicitPortToExplicitPortsWit
   ASSERT_EQ(changes.geometry_replacements.front(), (std::vector<GeometryOwner>{designBlockPinOwner(implicit)}));
 }
 
-TEST_F(DesignStorageTest, FloorplanServiceReplacesOnlySelectedPortsAndReleasesTheirDetachedGeometry)
+TEST_F(DesignStorageTest, FloorplanServiceReplacesOnlySelectedPortsAndReleasesTheirGeometry)
 {
   DatabaseContext context{design};
   FloorplanService service{context};
-  GeometryEditService edit{context};
   auto& netlist = design.netlistStorage();
   const auto net = netlist.createNet(DesignNet{.name = "N"});
   const auto term = netlist.createBlockTerm(
       DesignBlockTerm{.name = "IO"},
-      {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+      {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer, .rectangle = {0, 0, 10, 10}}}},
-       DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+       DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer, .rectangle = {20, 0, 30, 10}},
                                           {.layer = layer, .rectangle = {32, 0, 42, 10}}}},
-       DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+       DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer, .rectangle = {50, 0, 60, 10}}}}});
   netlist.connect(term, net);
   const auto original_ports = netlist.blockPins(term);
@@ -285,16 +260,14 @@ TEST_F(DesignStorageTest, FloorplanServiceReplacesOnlySelectedPortsAndReleasesTh
   const auto replaced = original_ports[1];
   const auto last = original_ports[2];
   const auto first_shape = netlist.blockPin(first).rectangles.front();
-  const auto detached_shape = netlist.blockPin(replaced).rectangles.front();
   design.pinAccessStorage().setBlockPinCandidateGroup(
       first, 1u, {DesignPinAccessPoint{.point = {5, 5}, .layer = routing_layer}});
   design.pinAccessStorage().setBlockPinCandidateGroup(
       replaced, 1u, {DesignPinAccessPoint{.point = {25, 5}, .layer = routing_layer}});
-  ASSERT_TRUE(edit.removeShape(detached_shape.packed()));
 
   const auto new_ports = service.replaceSelectedBlockPinPorts(
       term, std::array{replaced},
-      {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+      {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                            .rectangles = {{.layer = layer, .rectangle = {70, 0, 80, 10}}}}});
 
   ASSERT_EQ(new_ports.size(), 1u);
@@ -307,9 +280,8 @@ TEST_F(DesignStorageTest, FloorplanServiceReplacesOnlySelectedPortsAndReleasesTh
   EXPECT_EQ(netlist.blockPin(first).rectangles.front(), first_shape);
   EXPECT_EQ(netlist.blockTerm(term).net, net);
   EXPECT_FALSE(design.pinAccessStorage().blockPinCandidateGroups(first).empty());
-  EXPECT_FALSE(edit.restoreShape(detached_shape.packed()));
-  EXPECT_FALSE(design.geometryRegistry().registry().valid(detached_shape.entity()));
-  EXPECT_NO_THROW(design.geometryStorage().validateRestoredState());
+  EXPECT_EQ(netlist.blockPin(replacement).rectangles.front().rectangle, (Rect{70, 0, 80, 10}));
+  EXPECT_NO_THROW(design.routingStorage().validateRestoredRoutingState());
 }
 
 TEST_F(DesignStorageTest, FloorplanServiceDoesNotNotifyOrRetirePortsWhenReplacementValidationFails)
@@ -322,7 +294,7 @@ TEST_F(DesignStorageTest, FloorplanServiceDoesNotNotifyOrRetirePortsWhenReplacem
   const auto net = netlist.createNet(DesignNet{.name = "N"});
   const auto term = netlist.createBlockTerm(
       DesignBlockTerm{.name = "IN"},
-      {DesignBlockPinInput{.rectangles = {{.layer = layer, .rectangle = {0, 0, 10, 10}}}}});
+      {DesignBlockPin{.rectangles = {{.layer = layer, .rectangle = {0, 0, 10, 10}}}}});
   netlist.connect(term, net);
   const auto implicit = netlist.blockPins(term).front();
   const auto old_shape = netlist.blockPin(implicit).rectangles.front();
@@ -332,7 +304,7 @@ TEST_F(DesignStorageTest, FloorplanServiceDoesNotNotifyOrRetirePortsWhenReplacem
   // storage must reject the final relation before retiring the existing port.
   EXPECT_THROW((void) service.replaceSelectedBlockPinPorts(
                    term, {},
-                   {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit,
+                   {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit,
                                         .rectangles = {{.layer = layer, .rectangle = {20, 0, 30, 10}}}}}),
                std::invalid_argument);
 
@@ -341,31 +313,28 @@ TEST_F(DesignStorageTest, FloorplanServiceDoesNotNotifyOrRetirePortsWhenReplacem
   EXPECT_TRUE(netlist.contains(implicit));
   EXPECT_EQ((std::vector<DesignBlockPinId>{netlist.blockPins(term).begin(), netlist.blockPins(term).end()}),
             (std::vector<DesignBlockPinId>{implicit}));
-  EXPECT_TRUE(design.geometryStorage().contains(old_shape));
+  EXPECT_EQ(netlist.blockPin(implicit).rectangles.front(), old_shape);
   EXPECT_EQ(netlist.blockTerm(term).net, net);
 }
 
-TEST_F(DesignStorageTest, FloorplanServiceUpdatesHaloAndInvalidatesInstanceBounds)
+TEST_F(DesignStorageTest, FloorplanServiceUpdatesHaloAndAdvancesGeometry)
 {
   DatabaseContext context{design};
   FloorplanService service{context};
   const auto instance = design.netlistStorage().createInstance(createInstance("u_halo", {10, 20}));
-  const auto epoch = design.geometryStorage().geometryEpoch();
+  const auto epoch = design.routingStorage().geometryEpoch();
 
   service.setInstanceHalo(instance, DesignInstanceHalo{.left = 1, .bottom = 2, .right = 3, .top = 4}, true);
   const auto& with_halo = design.netlistStorage().instance(instance);
   EXPECT_NE(with_halo.flags & DesignInstanceFlag::kHasHalo, 0u);
   EXPECT_NE(with_halo.flags & DesignInstanceFlag::kHaloSoft, 0u);
   EXPECT_EQ(with_halo.halo.top, 4);
-  EXPECT_GT(design.geometryStorage().geometryEpoch(), epoch);
+  EXPECT_GT(design.routingStorage().geometryEpoch(), epoch);
 
   service.clearInstanceHalo(instance);
   const auto& cleared = design.netlistStorage().instance(instance);
   EXPECT_EQ(cleared.flags & (DesignInstanceFlag::kHasHalo | DesignInstanceFlag::kHaloSoft), 0u);
   EXPECT_EQ(cleared.halo.left, 0);
-  const auto* bounds = design.designRegistry().registry().try_get<const GeometryBounds>(instance.entity());
-  ASSERT_NE(bounds, nullptr);
-  EXPECT_TRUE(bounds->dirty);
 }
 
 TEST_F(DesignStorageTest, TrackReplacementInvalidatesDerivedPinAccessAndAssignmentsOnlyAfterSuccess)
@@ -384,11 +353,12 @@ TEST_F(DesignStorageTest, TrackReplacementInvalidatesDerivedPinAccessAndAssignme
   const auto net = design.netlistStorage().createNet(DesignNet{.name = "N"});
   design.guideStorage().replaceTrackAssignments(net, {{.layer = routing_layer, .box = {0, 20, 100, 20}}});
   design.guideStorage().replaceGuides(net, {{.box = {0, 0, 100, 100}, .layer = routing_layer}});
-  const auto assignment = design.guideStorage().trackAssignments(net).front();
 
   EXPECT_THROW((void) service.replaceTrackGrids({DesignTrackGrid{.track_count = 0}}), std::invalid_argument);
   EXPECT_TRUE(access.instancePinAccessGroup(instance).has_value());
   EXPECT_TRUE(design.guideStorage().hasTrackAssignments(net));
+  ASSERT_EQ(design.guideStorage().trackAssignments(net).size(), 1u);
+  EXPECT_EQ(design.guideStorage().trackAssignments(net).front().box, (Rect{0, 20, 100, 20}));
   EXPECT_TRUE(design.floorplanStorage().contains(track));
 
   const auto revision = context.revision();
@@ -399,7 +369,7 @@ TEST_F(DesignStorageTest, TrackReplacementInvalidatesDerivedPinAccessAndAssignme
   EXPECT_FALSE(access.instancePinAccessGroup(instance).has_value());
   EXPECT_TRUE(access.preferredInstancePinAccess(term).empty());
   EXPECT_FALSE(design.guideStorage().hasTrackAssignments(net));
-  EXPECT_FALSE(design.geometryStorage().contains(assignment));
+  EXPECT_TRUE(design.guideStorage().trackAssignments(net).empty());
   EXPECT_TRUE(design.guideStorage().hasGuides(net));
   EXPECT_TRUE(design.netlistStorage().contains(instance));
   EXPECT_NO_THROW(access.validateRestoredState());

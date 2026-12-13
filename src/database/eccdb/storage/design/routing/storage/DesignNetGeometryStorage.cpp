@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
+#include <variant>
 
-#include "design/geometry/DesignGeometryComponents.h"
+#include "design/routing/via/ViaReference.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
 namespace eccdb {
@@ -35,65 +37,106 @@ void validateNetGeometryOptions(DesignWireStatus status, uint32_t flags, uint32_
 
 }  // namespace
 
-DesignNetGeometry& DesignRoutingStorage::ensureNetGeometry(DesignNetId net)
+template <class Payload>
+DesignNetShapeId DesignRoutingStorage::appendNetPayload(DesignNetId net, Payload value)
 {
+  const auto write = designRegistry().writeGuard();
   if (!_registry.valid(net.entity()) || !_registry.all_of<DesignNet>(net.entity())) {
     throw std::out_of_range("invalid design Net id");
   }
   if (!_registry.all_of<DesignSpecialNet>(net.entity())) {
     throw std::invalid_argument("standalone geometry requires a SPECIALNET owner");
   }
-  return _registry.get_or_emplace<DesignNetGeometry>(net.entity());
+  validateNetShape(value);
+  auto& owner = _registry.get_or_emplace<DesignNetGeometry>(net.entity());
+  if (owner.next_shape_id == UINT64_MAX) throw std::overflow_error("SPECIALNET geometry record IDs are exhausted");
+  const DesignNetShapeId id{owner.next_shape_id};
+  owner.shapes.push_back({.id = id, .shape = std::move(value)});
+  ++owner.next_shape_id;
+  markGeometryChanged();
+  return id;
 }
 
-DesignNetGeometry* DesignRoutingStorage::netGeometry(DesignNetId net)
+DesignNetShapeId DesignRoutingStorage::appendNetShape(DesignNetId net, DesignNetRectangle value)
 {
-  if (!net || !_registry.valid(net.entity()) || !_registry.all_of<DesignNet>(net.entity())) {
-    throw std::out_of_range("invalid design net id");
-  }
-  return _registry.try_get<DesignNetGeometry>(net.entity());
+  return appendNetPayload(net, std::move(value));
 }
 
-bool DesignRoutingStorage::pruneEmptyNetGeometry(DesignNetId net)
+DesignNetShapeId DesignRoutingStorage::appendNetShape(DesignNetId net, DesignNetPolygon value)
 {
-  if (!net || !_registry.valid(net.entity()) || !_registry.all_of<DesignNet>(net.entity())) {
-    throw std::out_of_range("invalid design net id");
-  }
-  auto* relation = _registry.try_get<DesignNetGeometry>(net.entity());
-  if (relation == nullptr || !relation->shapes.empty()) {
+  return appendNetPayload(net, std::move(value));
+}
+
+DesignNetShapeId DesignRoutingStorage::appendNetShape(DesignNetId net, DesignNetVia value)
+{
+  return appendNetPayload(net, std::move(value));
+}
+
+bool DesignRoutingStorage::destroyNetShape(DesignNetId net, DesignNetShapeId id)
+{
+  const auto write = designRegistry().writeGuard();
+  if (!_registry.valid(net.entity()) || !_registry.all_of<DesignNet, DesignSpecialNet>(net.entity())) {
     return false;
   }
-  _registry.remove<DesignNetGeometry>(net.entity());
+  auto* relation = _registry.try_get<DesignNetGeometry>(net.entity());
+  if (relation == nullptr) {
+    return false;
+  }
+  const auto record = std::ranges::lower_bound(relation->shapes, id.value, {}, [](const auto& shape) { return shape.id.value; });
+  if (record == relation->shapes.end() || record->id != id) return false;
+  relation->shapes.erase(record);
   markGeometryChanged();
   return true;
 }
 
-void DesignRoutingStorage::setNetGeometry(DesignNetId net, DesignNetGeometry geometry)
+void DesignRoutingStorage::clearNetGeometry(DesignNetId net)
 {
-  validateNetGeometry(net, geometry);
-
-  // A net relation owns the lifetime of its standalone geometry entities. Do
-  // not leave the previous SPECIALNET payloads orphaned when a DEF import or
-  // an editor replaces the relation. IDs that are retained by the new
-  // relation remain alive, which also makes a no-op replacement cheap.
-  if (const auto* previous = _registry.try_get<const DesignNetGeometry>(net.entity()); previous != nullptr) {
-    for (const auto id : previous->shapes) {
-      if (std::find(geometry.shapes.begin(), geometry.shapes.end(), id) == geometry.shapes.end()) {
-        static_cast<void>(_geometry_registry.destroy(id));
-      }
-    }
+  const auto write = designRegistry().writeGuard();
+  if (netGeometry(net)) {
+    _registry.get<DesignNetGeometry>(net.entity()).shapes.clear();
+    markGeometryChanged();
   }
-  _registry.emplace_or_replace<DesignNetGeometry>(net.entity(), std::move(geometry));
-  markGeometryChanged();
 }
-
 
 const DesignNetGeometry* DesignRoutingStorage::netGeometry(DesignNetId net) const
 {
   if (!net || !_registry.valid(net.entity()) || !_registry.all_of<DesignNet>(net.entity())) {
     throw std::out_of_range("invalid design net id");
   }
-  return _registry.try_get<const DesignNetGeometry>(net.entity());
+  const auto* geometry = _registry.try_get<const DesignNetGeometry>(net.entity());
+  return geometry && !geometry->shapes.empty() ? geometry : nullptr;
+}
+
+std::span<const DesignNetGeometryRecord> DesignRoutingStorage::netShapes(DesignNetId net) const
+{
+  const auto* geometry = netGeometry(net);
+  return geometry ? std::span<const DesignNetGeometryRecord>{geometry->shapes} : std::span<const DesignNetGeometryRecord>{};
+}
+
+void DesignRoutingStorage::forEachNetWireShape(DesignNetId net, const NetWireShapeVisitor& visitor) const
+{
+  if (!visitor) return;
+  forEachWire(net, [&](DesignWireId wire_id, const DesignWire& wire) {
+    forEachShape(wire_id, [&](DesignRouteShapeId id, const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) {
+      visitor(wire_id, wire, id, shape, attributes);
+    });
+  });
+}
+
+void DesignRoutingStorage::forEachNetGeometry(DesignNetId net, const NetGeometryVisitor& visitor) const
+{
+  for (const auto& record : netShapes(net)) {
+    std::visit([&](const auto& value) {
+      using Value = std::remove_cvref_t<decltype(value)>;
+      if constexpr (std::is_same_v<Value, DesignNetRectangle>) {
+        if (visitor.rectangle) visitor.rectangle(value);
+      } else if constexpr (std::is_same_v<Value, DesignNetPolygon>) {
+        if (visitor.polygon) visitor.polygon(value);
+      } else if constexpr (std::is_same_v<Value, DesignNetVia>) {
+        if (visitor.via) visitor.via(value);
+      }
+    }, record.shape);
+  }
 }
 
 void DesignRoutingStorage::validateNetShape(const DesignNetRectangle& rectangle) const
@@ -121,11 +164,8 @@ void DesignRoutingStorage::validateNetShape(const DesignNetVia& via) const
   const auto& tech = _tech_registry.registry();
   validateNetGeometryOptions(via.route_status, via.flags, via.top_mask || via.cut_mask || via.bottom_mask,
                              via.shield_net, via.shape);
-  const bool has_tech_via = static_cast<bool>(via.tech_via);
-  const bool has_design_via = static_cast<bool>(via.design_via);
-  if (has_tech_via == has_design_via || via.origins.empty() || !isValidDesignOrientation(via.orientation)
-      || (has_tech_via && (!tech.valid(via.tech_via.entity()) || !tech.all_of<TechViaMaster>(via.tech_via.entity())))
-      || (has_design_via && !contains(via.design_via))) {
+  if (via.origins.empty() || !isValidDesignOrientation(via.orientation)
+      || !detail::hasValidViaReference(_registry, tech, via.tech_via, via.design_via)) {
     throw std::invalid_argument("standalone net VIA is invalid");
   }
 }
@@ -135,47 +175,15 @@ void DesignRoutingStorage::validateNetGeometry(DesignNetId net, const DesignNetG
   if (!net || !_registry.valid(net.entity()) || !_registry.all_of<DesignNet, DesignSpecialNet>(net.entity())) {
     throw std::invalid_argument("standalone net geometry requires a valid SPECIALNET owner");
   }
-  if (geometry.shapes.empty()) {
-    throw std::invalid_argument("standalone net geometry cannot be empty");
-  }
-
-  for (const auto id : geometry.shapes) {
-    if (!_geometry_registry.contains(id)) {
-      throw std::invalid_argument("SPECIALNET references a missing geometry entity");
+  uint64_t previous_id = 0;
+  bool first = true;
+  for (const auto& record : geometry.shapes) {
+    if (!record.id || record.id.value >= geometry.next_shape_id || (!first && record.id.value <= previous_id)) {
+      throw std::invalid_argument("SPECIALNET geometry record IDs are invalid or unordered");
     }
-    const auto& metadata = _geometry_registry.shape(id);
-    const auto expected_owner = designNetOwner(net);
-    if (metadata.owner.domain != expected_owner.domain || metadata.owner.value != expected_owner.value) {
-      throw std::invalid_argument("SPECIALNET geometry owner relation is inconsistent");
-    }
-    switch (metadata.kind) {
-      case GeometryShapeKind::kRectangle: {
-        const auto* rectangle = _geometry_registry.tryGet<DesignGeometryRectangle>(id);
-        if (rectangle == nullptr) {
-          throw std::invalid_argument("SPECIALNET rectangle payload is missing");
-        }
-        validateNetShape(*rectangle);
-        break;
-      }
-      case GeometryShapeKind::kPolygon: {
-        const auto* polygon = _geometry_registry.tryGet<DesignGeometryPolygon>(id);
-        if (polygon == nullptr) {
-          throw std::invalid_argument("SPECIALNET polygon payload is missing");
-        }
-        validateNetShape(*polygon);
-        break;
-      }
-      case GeometryShapeKind::kNetVia: {
-        const auto* via = _geometry_registry.tryGet<DesignGeometryNetVia>(id);
-        if (via == nullptr) {
-          throw std::invalid_argument("SPECIALNET VIA payload is missing");
-        }
-        validateNetShape(*via);
-        break;
-      }
-      default:
-        throw std::invalid_argument("SPECIALNET relation contains a non-standalone geometry kind");
-    }
+    std::visit([this](const auto& value) { validateNetShape(value); }, record.shape);
+    previous_id = record.id.value;
+    first = false;
   }
 }
 

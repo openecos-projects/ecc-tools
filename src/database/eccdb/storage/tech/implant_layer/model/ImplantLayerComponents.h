@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace eccdb {
 

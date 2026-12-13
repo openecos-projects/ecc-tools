@@ -6,7 +6,7 @@
 #include <limits>
 #include <stdexcept>
 
-#include "common/DenseMapCapacity.h"
+#include "common/ContainerUtils.h"
 
 namespace eccdb {
 

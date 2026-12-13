@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -208,12 +209,6 @@ LibraryMasterPortClass portClass(const char* value)
   throw std::runtime_error("unsupported LEF PORT CLASS: " + type);
 }
 
-int32_t fastDbu(double value, int32_t units) noexcept
-{
-  // Match OpenDB's dbdist(double) conversion.
-  return static_cast<int32_t>(std::lround(value * static_cast<double>(units)));
-}
-
 template <typename Shape, typename Function>
 void forEachOffset(const Shape& shape, Function function)
 {
@@ -344,7 +339,7 @@ StagedGeometry stageGeometry(const lefiGeometries& source, LefNamePool& names, G
 
 Point toPoint(const MicronPoint& point, int32_t units)
 {
-  return {fastDbu(point.first, units), fastDbu(point.second, units)};
+  return {toDbu(point.first, units, "geometry X"), toDbu(point.second, units, "geometry Y")};
 }
 
 void appendPath(std::vector<Rect>& rectangles, const StagedPath& path, const Staging& staging, TechLayerId layer)
@@ -353,18 +348,24 @@ void appendPath(std::vector<Rect>& rectangles, const StagedPath& path, const Sta
   const auto& registry = staging.technology.techRegistry().registry();
   int32_t width = 0;
   if (path.width != 0.0) {
-    width = fastDbu(path.width, units);
+    width = toDbu(path.width, units, "geometry PATH width");
   } else if (registry.all_of<TechRoutingLayer>(layer.entity())) {
     width = registry.get<const TechRoutingLayer>(layer.entity()).width;
   }
 
   // Match OpenDB's symmetric half-width and Manhattan segment handling.
   const int64_t half_width = width >> 1;
+  const auto coordinate = [](int64_t value) {
+    if (value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max()) {
+      throw std::runtime_error("geometry PATH is outside int32 DBU range");
+    }
+    return static_cast<int32_t>(value);
+  };
   const auto appendSegment = [&](Point start, Point end) {
     if (start.x == end.x || start.y == end.y) {
       rectangles.push_back(
-          {static_cast<int32_t>(std::min(start.x, end.x) - half_width), static_cast<int32_t>(std::min(start.y, end.y) - half_width),
-           static_cast<int32_t>(std::max(start.x, end.x) + half_width), static_cast<int32_t>(std::max(start.y, end.y) + half_width)});
+          {coordinate(std::min(start.x, end.x) - half_width), coordinate(std::min(start.y, end.y) - half_width),
+           coordinate(std::max(start.x, end.x) + half_width), coordinate(std::max(start.y, end.y) + half_width)});
     }
   };
   if (path.points.empty()) {
@@ -386,7 +387,7 @@ Input materializeGeometry(const StagedGeometry& source, const Staging& staging)
 {
   const auto units = *staging.units;
   Input result;
-  if constexpr (std::is_same_v<Input, LibraryMasterPortInput>) {
+  if constexpr (std::is_same_v<Input, LibraryMasterPort>) {
     result.port_class = source.port_class;
   }
   result.layer_clauses.reserve(source.layers.size());
@@ -398,17 +399,17 @@ Input materializeGeometry(const StagedGeometry& source, const Staging& staging)
     }
     auto& target = result.layer_clauses.emplace_back();
     target.layer = found->second;
-    if constexpr (std::is_same_v<Input, LibraryMasterObsInput>) {
+    if constexpr (std::is_same_v<Input, LibraryMasterObs>) {
       target.flags = clause.flags;
-      target.spacing = fastDbu(clause.spacing, units);
-      target.design_rule_width = fastDbu(clause.design_rule_width, units);
-      target.path_width = fastDbu(clause.path_width, units);
+      target.spacing = toDbu(clause.spacing, units, "OBS SPACING");
+      target.design_rule_width = toDbu(clause.design_rule_width, units, "OBS DESIGNRULEWIDTH");
+      target.path_width = toDbu(clause.path_width, units, "OBS WIDTH");
     }
     target.geometry.rects.reserve(clause.rectangles.size());
     for (const auto& shape : clause.rectangles) {
       if (const auto* rect = std::get_if<StagedRect>(&shape)) {
-        target.geometry.rects.push_back(
-            Rect{fastDbu(rect->x1, units), fastDbu(rect->y1, units), fastDbu(rect->x2, units), fastDbu(rect->y2, units)}.normalized());
+        target.geometry.rects.push_back(Rect{toDbu(rect->x1, units, "RECT X1"), toDbu(rect->y1, units, "RECT Y1"),
+                                    toDbu(rect->x2, units, "RECT X2"), toDbu(rect->y2, units, "RECT Y2")}.normalized());
       } else {
         appendPath(target.geometry.rects, std::get<StagedPath>(shape), staging, target.layer);
       }
@@ -480,10 +481,10 @@ void writeTerm(Staging& staging, LibraryCellMasterId master, StagedTerm& source)
   }
   for (const auto& port : source.ports) {
     const auto prepare_start = Clock::now();
-    auto input = materializeGeometry<LibraryMasterPortInput>(port, staging);
+    auto input = materializeGeometry<LibraryMasterPort>(port, staging);
     staging.timing.geometry_prepare_microseconds += elapsedMicroseconds(prepare_start);
     const auto write_start = Clock::now();
-    static_cast<void>(library.masterPortStorage().createMasterPortTrusted(term, std::move(input)));
+    static_cast<void>(library.masterPortStorage().createMasterPort(term, std::move(input)));
     staging.timing.geometry_write_microseconds += elapsedMicroseconds(write_start);
   }
 }
@@ -491,10 +492,10 @@ void writeTerm(Staging& staging, LibraryCellMasterId master, StagedTerm& source)
 void writeObs(Staging& staging, LibraryCellMasterId master, const StagedGeometry& source)
 {
   const auto prepare_start = Clock::now();
-  auto input = materializeGeometry<LibraryMasterObsInput>(source, staging);
+  auto input = materializeGeometry<LibraryMasterObs>(source, staging);
   staging.timing.geometry_prepare_microseconds += elapsedMicroseconds(prepare_start);
   const auto write_start = Clock::now();
-  staging.library.cellMasterStorage().appendObsTrusted(master, std::move(input));
+  staging.library.cellMasterStorage().appendObs(master, std::move(input));
   staging.timing.geometry_write_microseconds += elapsedMicroseconds(write_start);
 }
 

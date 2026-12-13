@@ -13,9 +13,10 @@
 #include <string_view>
 #include <vector>
 
+#include "common/PlanarGeometry.h"
 #include "lef/LefExportFormat.h"
 #include "tech/TechStore.h"
-#include "tech/common/AntennaRuleTypes.h"
+#include "tech/antenna/AntennaRuleTypes.h"
 
 namespace eccdb::lef_export_detail {
 
@@ -99,7 +100,7 @@ class TechLefWriter
   void writeViaDefinition(const TechViaMaster& master, const TechViaGeometry& geometry, const TechGeneratedViaMaster* generated);
   void writeGeneratedViaFormula(const TechViaGeometry& geometry, const TechGeneratedViaMaster& generated);
   void writeFixedViaGeometry(const TechViaGeometry& geometry);
-  void writeViaGeometryLayer(std::string_view layer, std::span<const GeometryShapeId> geometry);
+  void writeViaGeometryLayer(std::string_view layer, const PlanarGeometry& geometry);
   void writeRect(Rect rect);
   void writePolygon(std::span<const Point> points);
   void writeViaRules();

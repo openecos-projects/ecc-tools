@@ -7,7 +7,7 @@
 
 #include "common/SymbolTable.h"
 
-#include "library/common/LibraryTypes.h"
+#include "library/LibraryTypes.h"
 
 namespace eccdb {
 

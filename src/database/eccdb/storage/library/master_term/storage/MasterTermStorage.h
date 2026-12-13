@@ -9,7 +9,6 @@
 #include <string_view>
 #include <vector>
 
-#include "geometry/DomainGeometryStorage.h"
 #include "index/LibraryMasterTermNameIndex.h"
 #include "library/LibraryRegistry.h"
 #include "library/master_term/model/MasterTermComponents.h"
@@ -24,8 +23,8 @@ class LibraryMasterTermStorage
  public:
   using registry_type = LibraryRegistry::registry_type;
 
-  LibraryMasterTermStorage(LibraryRegistry& registry, DomainGeometryStorage& geometry)
-      : _registry(registry.registry()), _symbols(registry.symbols()), _geometry(geometry)
+  explicit LibraryMasterTermStorage(LibraryRegistry& registry)
+      : _registry(registry.registry()), _symbols(registry.symbols())
   {
   }
 
@@ -53,7 +52,6 @@ class LibraryMasterTermStorage
 
   registry_type& _registry;
   SymbolTable& _symbols;
-  DomainGeometryStorage& _geometry;
 };
 
 }  // namespace eccdb

@@ -15,7 +15,7 @@
 #include "lef/detail/LefImport.h"
 #include "lef/detail/LefTechLayerRules.h"
 #include "lef/detail/LefTechObjects.h"
-#include "tech/common/TechLayerAntennaComponents.h"
+#include "tech/antenna/TechLayerAntennaComponents.h"
 
 namespace eccdb::lef_detail {
 

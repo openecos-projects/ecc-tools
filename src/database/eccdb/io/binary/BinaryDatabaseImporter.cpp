@@ -3,130 +3,88 @@
 
 #include "binary/BinaryDatabaseImporter.h"
 
-#include <array>
-
-#include <stdexcept>
-#include <utility>
-
-#include "design/DesignStore.h"
-#include "library/LibraryStore.h"
 #include "binary/BinaryArchive.h"
 #include "binary/BinaryFormat.h"
+#include "binary/BinaryPayload.h"
 #include "binary/BinarySchema.h"
-#include "tech/TechStore.h"
+#include "database/DatabaseConfig.h"
+#include "session/ChipSession.h"
 
 namespace eccdb {
-namespace {
+using namespace binary_detail;
 
-void migrateLegacyWires(DesignStore& design)
+void BinaryDatabaseImporter::restore(const BinaryFiles& files, ChipSession& session)
 {
-  auto& registry = design.designRegistry().registry();
-  auto& geometry = design.geometryRegistry();
-  auto& routing = design.routingStorage();
-  const auto legacy = registry.view<const binary_detail::LegacyDesignWire>();
-  for (const auto entity : legacy) {
-    const auto& old = legacy.get<const binary_detail::LegacyDesignWire>(entity);
-    DesignWire wire{.net = old.net,
-                    .status = old.status,
-                    .shield_net = design.designRegistry().symbols().intern(old.shield_net)};
-    wire.order.reserve(old.shapes.size());
-    for (const auto id : old.shapes) {
-      const auto* shape = geometry.tryGet<const DesignRouteShape>(id);
-      if (!geometry.contains(id) || shape == nullptr || shape->wire != DesignWireId{entity}) {
-        throw std::runtime_error("invalid legacy Wire Shape relation");
-      }
-      const auto* attributes = geometry.tryGet<const DesignRouteShapeAttributes>(id);
-      routing.appendShape(wire, *shape, attributes ? std::optional{*attributes} : std::nullopt);
-      static_cast<void>(geometry.destroy(id));
-    }
-    if (old.next_source_path < wire.next_source_path) {
-      throw std::runtime_error("invalid legacy Wire source-path counter");
-    }
-    wire.next_source_path = old.next_source_path;
-    registry.emplace<DesignWire>(entity, std::move(wire));
-  }
-  registry.clear<binary_detail::LegacyDesignWire>();
-  if (!geometry.registry().view<const DesignRouteShape>().empty()) {
-    throw std::runtime_error("unowned legacy Wire Shape");
-  }
+  restoreTech(files.technology, session.technology());
+  restoreLibrary(files.library, session.library());
+  restoreDesign(files.design, session.design());
 }
-
-}  // namespace
 
 std::unique_ptr<TechStore> BinaryDatabaseImporter::loadTech(const std::filesystem::path& path)
 {
-  std::unique_ptr<TechStore> result;
-  binary_detail::readBinaryFile(
-      path, binary_detail::BinaryDatabaseKind::kTech, binary_detail::kTechSchemaVersion,
-      [&result](std::istream& input, const binary_detail::BinaryFileHeader&) {
-        binary_detail::BinaryInputArchive archive(input);
-        result = std::make_unique<TechStore>();
-        result->resetForBinaryLoad();
-        binary_detail::readRegistrySnapshot<TechEntity>(result->techRegistry().registry(), archive, binary_detail::TechBinaryComponents{});
-        binary_detail::readRegistrySnapshot<GeometryEntity>(result->geometryRegistry().registry(), archive,
-                                                             binary_detail::DomainGeometryBinaryComponents{});
-        result->bindBinaryLoadedRoot();
-      });
-  return result;
+  auto store = std::make_unique<TechStore>();
+  restoreTech(path, *store);
+  return store;
 }
 
 std::unique_ptr<LibraryStore> BinaryDatabaseImporter::loadLibrary(const std::filesystem::path& path,
-                                                                     const TechStore& technology)
+                                                                  const TechStore& technology)
 {
-  std::unique_ptr<LibraryStore> result;
-  binary_detail::readBinaryFile(
-      path, binary_detail::BinaryDatabaseKind::kLibrary, binary_detail::kLibrarySchemaVersion,
-      [&result, &technology](std::istream& input, const binary_detail::BinaryFileHeader&) {
-        binary_detail::BinaryInputArchive archive(input);
-        result = std::make_unique<LibraryStore>(technology.techRegistry());
-        binary_detail::readRegistrySnapshot<LibraryEntity>(result->libraryRegistry().registry(), archive,
-                                                           binary_detail::LibraryBinaryComponents{});
-        binary_detail::readRegistrySnapshot<GeometryEntity>(result->geometryRegistry().registry(), archive,
-                                                             binary_detail::LibraryGeometryBinaryComponents{});
-        result->validateRestoredGeometry();
-        result->masterTermStorage().rebuildNameIndexes();
-      });
-  return result;
+  auto store = std::make_unique<LibraryStore>(technology.techRegistry());
+  restoreLibrary(path, *store);
+  return store;
 }
 
-std::unique_ptr<DesignStore> BinaryDatabaseImporter::loadDesign(const std::filesystem::path& path, const TechStore& technology,
-                                                                   const LibraryStore& library)
+std::unique_ptr<DesignStore> BinaryDatabaseImporter::loadDesign(const std::filesystem::path& path,
+                                                               const TechStore& technology, const LibraryStore& library)
 {
-  std::unique_ptr<DesignStore> result;
-  constexpr std::array compatible_versions{binary_detail::kDesignSchemaVersionBeforeWildcards,
-                                             binary_detail::kDesignSchemaVersionBeforeCompactWires};
-  binary_detail::readBinaryFile(
-      path, binary_detail::BinaryDatabaseKind::kDesign, binary_detail::kDesignSchemaVersion,
-      [&result, &technology, &library](std::istream& input, const binary_detail::BinaryFileHeader& header) {
-        binary_detail::BinaryInputArchive archive(input);
-        DesignEntityMode entity_mode{};
-        archive(entity_mode);
-        if (entity_mode != ActiveDesignEntitySchema::mode) {
-          throw std::runtime_error("design binary entity mode does not match this build");
-        }
-        result = std::make_unique<DesignStore>(technology.techRegistry(), library.libraryRegistry(),
-                                               &technology.geometryRegistry());
-        result->resetForBinaryLoad();
-        auto& registry = result->designRegistry().registry();
-        auto& geometry = result->geometryRegistry().registry();
-        if (header.schema_version == binary_detail::kDesignSchemaVersion) {
-          SymbolTable::BulkData symbols;
-          archive(symbols.bytes, symbols.ranges);
-          result->designRegistry().symbols().importBulk(symbols.bytes, symbols.ranges);
-          binary_detail::readRegistrySnapshot<DesignEntity>(registry, archive, binary_detail::DesignBinaryComponents{});
-          binary_detail::readRegistrySnapshot<GeometryEntity>(geometry, archive, binary_detail::DesignGeometryBinaryComponents{});
-        } else {
-          if (header.schema_version == binary_detail::kDesignSchemaVersionBeforeCompactWires) {
-            binary_detail::readRegistrySnapshot<DesignEntity>(registry, archive, binary_detail::DesignBinaryComponentsV16{});
-          } else {
-            binary_detail::readRegistrySnapshot<DesignEntity>(registry, archive, binary_detail::DesignBinaryComponentsV15{});
-          }
-          binary_detail::readRegistrySnapshot<GeometryEntity>(geometry, archive, binary_detail::LegacyDesignGeometryBinaryComponents{});
-          migrateLegacyWires(*result);
-        }
-        result->bindBinaryLoadedRoot();
-      }, compatible_versions);
-  return result;
+  auto store = std::make_unique<DesignStore>(technology.techRegistry(), library.libraryRegistry());
+  restoreDesign(path, *store);
+  return store;
+}
+
+void BinaryDatabaseImporter::restoreTech(const std::filesystem::path& path, TechStore& store)
+{
+  readBinaryFile(path, BinaryDatabaseKind::kTech, kTechSchemaVersion, [&](std::istream& input, const BinaryFileHeader& header) {
+    BinaryInputArchive archive(input, header.payload_size);
+    store.resetForBinaryLoad();
+    readTechSnapshot(archive, store.techRegistry(), header.schema_version);
+    store.bindBinaryLoadedRoot();
+  });
+}
+
+void BinaryDatabaseImporter::restoreLibrary(const std::filesystem::path& path, LibraryStore& store)
+{
+  readBinaryFile(path, BinaryDatabaseKind::kLibrary, kLibrarySchemaVersion, [&](std::istream& input, const BinaryFileHeader& header) {
+    BinaryInputArchive archive(input, header.payload_size);
+    readLibrarySnapshot(archive, store, header.schema_version);
+  });
+}
+
+void BinaryDatabaseImporter::restoreDesign(const std::filesystem::path& path, DesignStore& store)
+{
+  readBinaryFile(path, BinaryDatabaseKind::kDesign, kDesignSchemaVersion, [&](std::istream& input, const BinaryFileHeader& header) {
+    BinaryInputArchive archive(input, header.payload_size);
+    readDesign(archive, store);
+  });
+}
+
+void BinaryDatabaseImporter::readDesign(BinaryInputArchive& archive, DesignStore& store)
+{
+  DesignEntityMode entity_mode{};
+  archive(entity_mode);
+  if (entity_mode != ActiveDesignEntitySchema::mode) {
+    throw std::runtime_error("design binary entity mode does not match this build");
+  }
+  store.resetForBinaryLoad();
+  SymbolTable::BulkData symbols;
+  archive(symbols.bytes, symbols.ranges);
+  store.designRegistry().symbols().importBulk(symbols.bytes, symbols.ranges);
+  readRegistrySnapshot<DesignEntity>(store.designRegistry().registry(), archive, DesignBinaryComponents{});
+  store.bindBinaryLoadedRoot();
+  std::string version;
+  archive(version);
+  if (!version.empty()) store.globalStorage().setDefVersion(std::move(version));
 }
 
 }  // namespace eccdb

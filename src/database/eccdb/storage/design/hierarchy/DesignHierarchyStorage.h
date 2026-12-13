@@ -19,6 +19,7 @@ class DesignHierarchyStorage
   [[nodiscard]] DesignModuleId addModule(DesignModule module);
   [[nodiscard]] const DesignModule& module(DesignModuleId id) const { return _modules.at(id); }
   [[nodiscard]] std::size_t moduleCount() const noexcept { return _modules.size(); }
+  [[nodiscard]] std::optional<DesignModuleId> top() const noexcept { return _top; }
   void setTop(DesignModuleId id);
 
   // Inserts the selected hierarchy using '/' for hierarchy paths and '[i]'

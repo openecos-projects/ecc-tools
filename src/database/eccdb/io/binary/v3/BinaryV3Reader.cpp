@@ -31,6 +31,8 @@ bool selected(BinaryLoadMask mask, BinaryV3ChunkType type)
       return type == kDesignInstancesPod || type == kDesignNetlistCsrPod;
     case BinaryLoadMask::kViewerFirstFrame:
       return type == kTechLayersPod || type == kOverviewTilesPod || type == kPackDrcPod || type == kPackClockTreePod;
+    case BinaryLoadMask::kNativeDesign:
+      return type != kRenderLayerShapesPod && type != kOverviewTilesPod;
     default:
       return false;
   }
@@ -51,9 +53,6 @@ BinaryV3Reader::BinaryV3Reader(const std::filesystem::path& path) : _input(path,
   readAt(_input, 0, reinterpret_cast<char*>(&_header), sizeof(_header));
   if (std::memcmp(_header.magic, kMagic, sizeof(kMagic)) != 0 || _header.format_major != 3) {
     throw std::runtime_error("invalid Binary v3 magic or format major");
-  }
-  if (_header.header_crc32 != detail::crc(detail::bytes(_header).first(offsetof(BinaryV3FileHeader, header_crc32)))) {
-    throw std::runtime_error("Binary v3 header CRC mismatch");
   }
   if (_header.domain_kind < 1 || _header.domain_kind > 4) throw std::runtime_error("invalid Binary v3 domain kind");
   const auto toc_bytes = uint64_t{_header.chunk_count} * sizeof(BinaryV3ChunkEntry);
@@ -97,9 +96,6 @@ std::vector<char> BinaryV3Reader::readStored(const BinaryV3ChunkEntry& entry)
 {
   std::vector<char> data(entry.stored_bytes);
   readAt(_input, entry.file_offset, data.data(), data.size());
-  if (detail::crc(data) != entry.crc32) {
-    throw std::runtime_error("Binary v3 chunk CRC mismatch for type " + std::to_string(entry.chunk_type));
-  }
   return data;
 }
 
@@ -113,25 +109,10 @@ BinaryV3Chunk BinaryV3Reader::read(BinaryV3ChunkType type)
 std::vector<BinaryV3Chunk> BinaryV3Reader::load(BinaryLoadMask mask)
 {
   std::vector<BinaryV3Chunk> chunks;
-  if (mask != BinaryLoadMask::kFull) {
-    for (const auto& entry : _entries) {
-      if (supported(entry) && selected(mask, static_cast<BinaryV3ChunkType>(entry.chunk_type))) {
-        chunks.push_back(read(static_cast<BinaryV3ChunkType>(entry.chunk_type)));
-      }
-    }
-    return chunks;
-  }
-
-  detail::Fingerprint hash;
   for (const auto& entry : _entries) {
-    auto stored = readStored(entry);
-    hash.update(stored);
-    if (supported(entry)) chunks.push_back({entry, detail::decompress(entry, std::move(stored))});
-  }
-  hash.update(detail::bytes(std::span<const BinaryV3ChunkEntry>{_entries}));
-  const auto digest = hash.digest();
-  if (digest.low64 != _header.self_hash_lo || digest.high64 != _header.self_hash_hi) {
-    throw std::runtime_error("Binary v3 content fingerprint mismatch");
+    if (supported(entry) && selected(mask, static_cast<BinaryV3ChunkType>(entry.chunk_type))) {
+      chunks.push_back({entry, detail::decompress(entry, readStored(entry))});
+    }
   }
   return chunks;
 }

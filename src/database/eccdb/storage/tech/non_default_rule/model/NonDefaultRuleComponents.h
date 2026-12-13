@@ -7,16 +7,11 @@
 #include <string>
 #include <vector>
 
-#include "common/EnttId.h"
-#include "tech/common/TechLayerTypes.h"
-#include "tech/via_master/model/ViaMasterComponents.h"
-#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
+#include "tech/TechIds.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace eccdb {
 
-struct TechNonDefaultRule;
-
-using TechNonDefaultRuleId = EnttId<TechEntity, TechNonDefaultRule>;
 
 namespace TechNonDefaultRuleFlag {
 constexpr uint32_t kHardSpacing = 1u << 0;

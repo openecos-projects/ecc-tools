@@ -167,7 +167,7 @@ void DesignHierarchyStorage::flattenTo(DesignNetlistStorage& target) const
   auto plan = Planner{*this}.build(*_top);
   std::vector<DesignNetId> nets;
   std::vector<DesignInstanceId> instances;
-  std::vector<DesignIoPinId> ports;
+  std::vector<DesignBlockTermId> ports;
   nets.reserve(plan.nets.size());
   instances.reserve(plan.instances.size());
   ports.reserve(plan.ports.size());
@@ -179,7 +179,7 @@ void DesignHierarchyStorage::flattenTo(DesignNetlistStorage& target) const
       const auto instance = target.createInstance(std::move(leaf.instance));
       instances.push_back(instance);
       for (const auto& binding : leaf.bindings) {
-        const auto pin = target.findInstancePin(instance, binding.port);
+        const auto pin = target.findInstanceTerm(instance, binding.port);
         if (!pin) {
           throw std::invalid_argument("unknown leaf terminal " + binding.port);
         }
@@ -188,7 +188,7 @@ void DesignHierarchyStorage::flattenTo(DesignNetlistStorage& target) const
     }
     for (auto& port : plan.ports) {
       const auto net = nets[port.net];
-      const auto pin = target.createIoPin({.name = std::move(port.name), .direction = port.direction, .use = target.net(net).use});
+      const auto pin = target.createBlockTerm({.name = std::move(port.name), .direction = port.direction, .use = target.net(net).use});
       ports.push_back(pin);
       target.connect(pin, net);
     }
@@ -197,7 +197,7 @@ void DesignHierarchyStorage::flattenTo(DesignNetlistStorage& target) const
       target.disconnectAll(id);
     }
     for (auto id : ports) {
-      static_cast<void>(target.destroyIoPin(id));
+      static_cast<void>(target.destroyBlockTerm(id));
     }
     for (auto id : instances) {
       static_cast<void>(target.destroyInstance(id));

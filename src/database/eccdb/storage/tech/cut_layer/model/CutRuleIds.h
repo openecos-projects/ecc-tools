@@ -4,7 +4,7 @@
 #pragma once
 
 #include "common/EnttId.h"
-#include "tech/common/TechEntity.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 

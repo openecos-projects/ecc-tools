@@ -10,7 +10,7 @@
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "library/LibraryStore.h"
-#include "viewer/DesignModelAdapter.h"
+#include "DesignModelAdapter.h"
 #include "tech/TechStore.h"
 
 namespace eccdb {
@@ -41,8 +41,8 @@ class DesignModelAdapterTest : public testing::Test
         master, LibraryMasterTerm{.name = "A", .direction = LibraryMasterTermDirection::kInput});
     output = library.masterTermStorage().createMasterTerm(
         master, LibraryMasterTerm{.name = "Y", .direction = LibraryMasterTermDirection::kOutput});
-    input_pin = library.masterPortStorage().createMasterPin(
-        input, LibraryMasterPortInput{.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{1, 2, 5, 6}}}}}});
+    input_pin = library.masterPortStorage().createMasterPort(
+        input, LibraryMasterPort{.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{1, 2, 5, 6}}}}}});
 
     first_instance = design.netlistStorage().createInstance(
         DesignInstance{.name = "u0",
@@ -62,8 +62,8 @@ class DesignModelAdapterTest : public testing::Test
     ASSERT_TRUE(input_term);
     design.netlistStorage().connect(input_term, net);
     block_term = design.netlistStorage().createBlockTerm(
-        DesignBlockTerm{.name = "IN", .direction = DesignIoPinDirection::kInput},
-        {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kHasPlacement,
+        DesignBlockTerm{.name = "IN", .direction = DesignBlockTermDirection::kInput},
+        {DesignBlockPin{.flags = DesignBlockPinFlag::kHasPlacement,
                              .placement_status = DesignPlacementStatus::kPlaced,
                              .origin = {40, 50},
                              .orientation = DesignOrientation::kN,
@@ -73,7 +73,7 @@ class DesignModelAdapterTest : public testing::Test
     static_cast<void>(design.floorplanStorage().createTrackGrid(
         DesignTrackGrid{.axis = DesignAxis::kX, .start = 12, .track_count = 9, .step = 80, .layers = {m1, m2}}));
     wire = design.routingStorage().createWire(DesignWire{.net = net, .status = DesignWireStatus::kRouted});
-    route_shape = design.geometryStorage().createRouteShape(
+    route_shape = design.routingStorage().createShape(
         wire, DesignRouteShape{.layer = m1,
                                .geometry = DesignRouteSegment{.begin = {.position = {100, 200}}, .end = {.position = {180, 200}}}});
   }
@@ -92,15 +92,46 @@ class DesignModelAdapterTest : public testing::Test
   LibraryCellMasterId master;
   LibraryMasterTermId input;
   LibraryMasterTermId output;
-  LibraryMasterPinId input_pin;
+  LibraryMasterPortId input_pin;
   DesignInstanceId first_instance;
   DesignInstanceId second_instance;
   DesignInstanceTermId input_term;
   DesignBlockTermId block_term;
   DesignNetId net;
   DesignWireId wire;
-  GeometryShapeId route_shape;
+  DesignRouteShapeId route_shape;
 };
+
+TEST_F(DesignModelAdapterTest, BlockPinDescriptionsExposeDetachedSourceValuesAndPlacedBounds)
+{
+  DatabaseContext context{design};
+  DesignModelAdapter service{context};
+  const auto pin = design.netlistStorage().blockPins(block_term).front();
+  const ModelObjectRef parent{.kind = std::string(ModelEntityKind::kBlockPin), .id = pin.packed()};
+  const auto description = service.describe(ModelEntityKind::kBlockPin, pin.packed());
+  ASSERT_TRUE(description);
+  ASSERT_TRUE(description->bounds);
+  EXPECT_EQ(*description->bounds, (Rect{40, 50, 52, 58}));
+  ASSERT_TRUE(description->block_pin_geometry);
+  ASSERT_EQ(description->block_pin_geometry->rectangles.size(), 1u);
+  EXPECT_EQ(description->block_pin_geometry->rectangles.front().rectangle, (Rect{0, 0, 12, 8}));
+  EXPECT_EQ(description->relations, (std::vector<ModelObjectRef>{{.kind = std::string(ModelEntityKind::kBlockTerm),
+                                                               .id = block_term.packed()}}));
+  EXPECT_TRUE(service.list(ModelEntityKind::kShape, 0, 16, parent).records.empty());
+  EXPECT_TRUE(service.listIds(ModelEntityKind::kShape, 0, 16, parent).empty());
+  const auto page = service.list(ModelEntityKind::kBlockPin, 0, 16);
+  ASSERT_EQ(page.records.size(), 1u);
+  EXPECT_FALSE(page.records.front().block_pin_geometry);
+
+  design.netlistStorage().updateBlockPin(pin,
+      {.flags = DesignBlockPinFlag::kHasPlacement, .placement_status = DesignPlacementStatus::kPlaced,
+       .origin = {100, 200}, .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {1, 2, 5, 6}}}});
+  EXPECT_EQ(description->block_pin_geometry->rectangles.front().rectangle, (Rect{0, 0, 12, 8}));
+  const auto updated = service.describe(ModelEntityKind::kBlockPin, pin.packed());
+  ASSERT_TRUE(updated);
+  ASSERT_TRUE(updated->bounds);
+  EXPECT_EQ(*updated->bounds, (Rect{101, 202, 105, 206}));
+}
 
 TEST_F(DesignModelAdapterTest, NavigatesNativeEntitiesWithoutCopyingTheDesign)
 {
@@ -169,6 +200,57 @@ TEST_F(DesignModelAdapterTest, NavigatesNativeEntitiesWithoutCopyingTheDesign)
   EXPECT_EQ(shape->parent->kind, ModelEntityKind::kWire);
   EXPECT_EQ(shape->parent->id, wire.packed());
   EXPECT_EQ(shape->net->id, net.packed());
+}
+
+TEST_F(DesignModelAdapterTest, SpecialNetShapeReferencesIncludeOwnerAndRejectStaleSerials)
+{
+  auto& routing = design.routingStorage();
+  auto& netlist = design.netlistStorage();
+  const auto supply = netlist.createSpecialNet(DesignNet{.name = "VDD"});
+  const auto ground = netlist.createSpecialNet(DesignNet{.name = "VSS"});
+  const auto first = routing.appendNetShape(supply, DesignNetRectangle{.layer = m1, .rectangle = {1, 2, 11, 12}});
+  const auto second = routing.appendNetShape(supply, DesignNetPolygon{.layer = m2, .points = {{20, 20}, {40, 20}, {30, 40}}});
+  const auto independent = routing.appendNetShape(ground, DesignNetRectangle{.layer = m2, .rectangle = {100, 200, 110, 220}});
+  EXPECT_EQ(first, independent);
+  DatabaseContext context{design};
+  DesignModelAdapter service{context};
+  const ModelObjectRef parent{.kind = std::string(ModelEntityKind::kNet), .id = supply.packed()};
+  const auto page = service.list(ModelEntityKind::kShape, 0, 1, parent);
+  ASSERT_EQ(page.records.size(), 1u);
+  EXPECT_TRUE(page.has_more);
+  EXPECT_EQ(page.next_offset, 1u);
+  EXPECT_EQ(page.records.front().object, (ModelObjectRef{
+      .kind = std::string(ModelEntityKind::kShape), .id = first.value, .owner = supply.packed()}));
+  const auto tail = service.listIds(ModelEntityKind::kShape, 1, 1, parent);
+  ASSERT_EQ(tail.size(), 1u);
+  EXPECT_EQ(tail.front().id, second.value);
+  EXPECT_EQ(tail.front().owner, supply.packed());
+  EXPECT_TRUE(service.listIds(ModelEntityKind::kShape, 2, 1, parent).empty());
+  const auto detached = service.describe(ModelEntityKind::kShape, first.value, supply.packed());
+  ASSERT_TRUE(detached);
+  ASSERT_TRUE(detached->bounds);
+  EXPECT_EQ(*detached->bounds, (Rect{1, 2, 11, 12}));
+  EXPECT_EQ(detached->parent, parent);
+  const auto other = service.describe(ModelEntityKind::kShape, independent.value, ground.packed());
+  ASSERT_TRUE(other);
+  EXPECT_EQ(*other->bounds, (Rect{100, 200, 110, 220}));
+  EXPECT_FALSE(service.describe(ModelEntityKind::kShape, first.value));
+  EXPECT_FALSE(service.describe(ModelEntityKind::kShape, first.value, net.packed()));
+  const auto refs = service.listIds(ModelEntityKind::kShape, 0, 16);
+  EXPECT_NE(std::find(refs.begin(), refs.end(), detached->object), refs.end());
+  EXPECT_NE(std::find(refs.begin(), refs.end(), other->object), refs.end());
+  const auto owner = service.describe(ModelEntityKind::kNet, supply.packed());
+  ASSERT_TRUE(owner);
+  EXPECT_NE(std::find(owner->relations.begin(), owner->relations.end(), detached->object), owner->relations.end());
+  ASSERT_TRUE(routing.destroyNetShape(supply, first));
+  EXPECT_FALSE(service.describe(ModelEntityKind::kShape, first.value, supply.packed()));
+  EXPECT_TRUE(service.describe(ModelEntityKind::kShape, independent.value, ground.packed()));
+  EXPECT_EQ(*detached->bounds, (Rect{1, 2, 11, 12}));
+  routing.clearNetGeometry(supply);
+  const auto replacement = routing.appendNetShape(supply, DesignNetRectangle{.layer = m1, .rectangle = {50, 60, 70, 80}});
+  EXPECT_GT(replacement.value, second.value);
+  EXPECT_FALSE(service.describe(ModelEntityKind::kShape, second.value, supply.packed()));
+  EXPECT_TRUE(service.describe(ModelEntityKind::kShape, replacement.value, supply.packed()));
 }
 
 TEST_F(DesignModelAdapterTest, ReturnsOrderedLayerStackTrackMetadataAndPlacedInstanceBounds)

@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <vector>
 
-#include "geometry/GeometryEntity.h"
-#include "library/common/LibraryGeometry.h"
+#include "common/PlanarGeometry.h"
+#include "library/ViaPlacement.h"
 
 namespace eccdb {
 
@@ -33,7 +33,7 @@ struct LibraryObsLayerClause
   int32_t spacing = 0;
   int32_t design_rule_width = 0;
   int32_t path_width = 0;
-  std::vector<GeometryShapeId> geometry;
+  PlanarGeometry geometry;
 };
 
 // Anonymous OBS sections of one MACRO are normalized into this component. VIA
@@ -41,7 +41,7 @@ struct LibraryObsLayerClause
 struct LibraryMasterObs
 {
   std::vector<LibraryObsLayerClause> layer_clauses;
-  std::vector<GeometryShapeId> vias;
+  std::vector<LibraryViaPlacement> vias;
 };
 
 }  // namespace eccdb

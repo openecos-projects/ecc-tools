@@ -56,15 +56,11 @@ BinaryV3Chunk encodeInstances(const DesignStore& design, const LibraryIndices& l
 BinaryV3Chunk encodeNetlist(const DesignStore& design, const DesignHierarchyStorage& hierarchy,
                             const LibraryIndices& library, DesignIndices& indices, SymbolTable& symbols,
                             std::span<const char> archive);
-void restoreInstanceTermFlags(const BinaryV3Chunk& netlist, DesignStore& design);
 BinaryV3Chunk encodeRouting(const DesignStore& design, DesignIndices& indices);
 void restoreRouting(const BinaryV3Chunk& routing, const BinaryV3Chunk& netlist, DesignStore& design);
 BinaryV3Chunk encodeFloorplan(const DesignStore& design, const LibraryIndices& library, DesignIndices& indices,
                               SymbolTable& symbols, std::span<const char> archive);
 BinaryV3Chunk encodeGeometry(const DesignStore& design, std::span<const char> archive);
-BinaryV3Chunk encodeRender(const DesignStore& design, const DesignIndices& indices, DesignGlobalPod& global);
-BinaryV3Chunk encodeOverview(const DesignStore& design, Rect coverage);
-void restoreOverview(const BinaryV3Chunk& chunk, DesignStore& design);
 void encodePacks(std::vector<BinaryV3Chunk>& chunks, const ChipSession& session);
 void restorePack(const BinaryV3Chunk& chunk, ChipSession& session);
 

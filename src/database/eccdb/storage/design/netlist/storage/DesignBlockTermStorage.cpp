@@ -9,15 +9,11 @@
 #include <unordered_set>
 #include <utility>
 
-#include "common/GeometryBounds.h"
-#include "common/VectorCapacity.h"
+#include "common/ContainerUtils.h"
 #include "design/pin_access/model/PinAccessComponents.h"
-#include "design/via/component/ViaComponents.h"
-#include "geometry/DomainGeometryComponents.h"
+#include "design/routing/via/ViaReference.h"
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
-
-#include "common/DenseMapCapacity.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace eccdb {
 
@@ -27,14 +23,14 @@ using netlist_detail::componentIds;
 
 namespace {
 
-bool isValidIoPinDirection(DesignIoPinDirection direction)
+bool isValidBlockTermDirection(DesignBlockTermDirection direction)
 {
   switch (direction) {
-    case DesignIoPinDirection::kNone:
-    case DesignIoPinDirection::kInput:
-    case DesignIoPinDirection::kOutput:
-    case DesignIoPinDirection::kInOut:
-    case DesignIoPinDirection::kFeedThru:
+    case DesignBlockTermDirection::kNone:
+    case DesignBlockTermDirection::kInput:
+    case DesignBlockTermDirection::kOutput:
+    case DesignBlockTermDirection::kInOut:
+    case DesignBlockTermDirection::kFeedThru:
       return true;
   }
   return false;
@@ -57,10 +53,10 @@ void validatePinShapeFields(const TechRegistry& tech_registry, TechLayerId layer
 
 void validateBlockPinPayload(const DesignNetlistStorage::registry_type& registry,
                              const TechRegistry& tech_registry,
-                             const DesignBlockPinInput& pin)
+                             const DesignBlockPin& pin)
 {
-  constexpr uint32_t kKnownFlags = DesignIoPinPortFlag::kExplicit | DesignIoPinPortFlag::kHasPlacement;
-  const bool has_placement = (pin.flags & DesignIoPinPortFlag::kHasPlacement) != 0u;
+  constexpr uint32_t kKnownFlags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement;
+  const bool has_placement = (pin.flags & DesignBlockPinFlag::kHasPlacement) != 0u;
   if ((pin.flags & ~kKnownFlags) != 0u || !isValidPlacementStatus(pin.placement_status) || !isValidDesignOrientation(pin.orientation)
       || (!has_placement
           && (pin.placement_status != DesignPlacementStatus::kUnplaced || pin.origin != Point{}
@@ -82,13 +78,10 @@ void validateBlockPinPayload(const DesignNetlistStorage::registry_type& registry
   const auto& tech = tech_registry.registry();
   for (const auto& via : pin.vias) {
     constexpr uint32_t kKnownViaFlags = DesignPinViaFlag::kHasMask;
-    const bool has_tech_via = static_cast<bool>(via.tech_via);
-    const bool has_design_via = static_cast<bool>(via.design_via);
     const bool has_mask = (via.flags & DesignPinViaFlag::kHasMask) != 0u;
     const bool any_mask = via.top_mask != 0u || via.cut_mask != 0u || via.bottom_mask != 0u;
-    if ((via.flags & ~kKnownViaFlags) != 0u || has_tech_via == has_design_via || has_mask != any_mask
-        || (has_tech_via && (!tech.valid(via.tech_via.entity()) || !tech.all_of<TechViaMaster>(via.tech_via.entity())))
-        || (has_design_via && (!registry.valid(via.design_via.entity()) || !registry.all_of<DesignVia>(via.design_via.entity())))) {
+    if ((via.flags & ~kKnownViaFlags) != 0u || has_mask != any_mask
+        || !detail::hasValidViaReference(registry, tech, via.tech_via, via.design_via)) {
       throw std::invalid_argument("design IO pin via reference or mask is invalid");
     }
   }
@@ -96,7 +89,7 @@ void validateBlockPinPayload(const DesignNetlistStorage::registry_type& registry
 
 }  // namespace
 
-DesignIoPinId DesignNetlistStorage::createIoPin(DesignIoPin pin, std::vector<DesignBlockPinInput> pins)
+DesignBlockTermId DesignNetlistStorage::createBlockTerm(DesignBlockTerm pin, std::vector<DesignBlockPin> pins)
 {
   if (pin.net || pin.special_net) {
     throw std::invalid_argument("create IO pin before connecting it to a net");
@@ -104,14 +97,13 @@ DesignIoPinId DesignNetlistStorage::createIoPin(DesignIoPin pin, std::vector<Des
   // The term owns its relation. Ignore caller-provided IDs rather than
   // accepting a cross-term or stale entity reference.
   pin.pins.clear();
-  validateIoPin(pin);
+  validateBlockTerm(pin);
   const auto name = _symbols.intern(pin.name);
   detail::reserveDenseMapInsert(_io_pin_names);
   const auto entity = _registry.create();
   try {
-    const auto id = DesignIoPinId{entity};
+    const auto id = DesignBlockTermId{entity};
     _registry.emplace<DesignBlockTerm>(entity, std::move(pin));
-    _registry.emplace<GeometryBounds>(entity);
     for (auto& block_pin : pins) {
       static_cast<void>(createBlockPin(id, std::move(block_pin)));
     }
@@ -120,7 +112,7 @@ DesignIoPinId DesignNetlistStorage::createIoPin(DesignIoPin pin, std::vector<Des
       throw std::logic_error("design IO pin name index is inconsistent");
     }
   } catch (...) {
-    const auto id = DesignIoPinId{entity};
+    const auto id = DesignBlockTermId{entity};
     const auto indexed = _io_pin_names.find(name);
     if (indexed != _io_pin_names.end() && indexed->second == id) {
       _io_pin_names.erase(name);
@@ -129,7 +121,6 @@ DesignIoPinId DesignNetlistStorage::createIoPin(DesignIoPin pin, std::vector<Des
       const auto block_pins = _registry.get<const DesignBlockTerm>(entity).pins;
       for (const auto block_pin : block_pins) {
         if (_registry.valid(block_pin.entity())) {
-          destroyBlockPinGeometry(_registry.get<const DesignBlockPin>(block_pin.entity()));
           _registry.destroy(block_pin.entity());
         }
       }
@@ -139,19 +130,19 @@ DesignIoPinId DesignNetlistStorage::createIoPin(DesignIoPin pin, std::vector<Des
     }
     throw;
   }
-  return DesignIoPinId{entity};
+  return DesignBlockTermId{entity};
 }
 
-void DesignNetlistStorage::updateIoPin(DesignIoPinId id, DesignIoPin pin)
+void DesignNetlistStorage::updateBlockTerm(DesignBlockTermId id, DesignBlockTerm pin)
 {
-  ensureIoPin(id);
-  const auto& stored = _registry.get<const DesignIoPin>(id.entity());
+  ensureBlockTerm(id);
+  const auto& stored = _registry.get<const DesignBlockTerm>(id.entity());
   if (pin.net != stored.net || pin.special_net != stored.special_net) {
     throw std::invalid_argument("use connect or disconnect to change an IO pin net");
   }
   // dbBPin ownership and ordering are edited through the BlockPin APIs.
   pin.pins = stored.pins;
-  validateIoPin(pin, id);
+  validateBlockTerm(pin, id);
   if (pin.name == stored.name) {
     _registry.replace<DesignBlockTerm>(id.entity(), std::move(pin));
     return;
@@ -176,12 +167,12 @@ void DesignNetlistStorage::updateIoPin(DesignIoPinId id, DesignIoPin pin)
   _io_pin_names.erase(old_name);
 }
 
-bool DesignNetlistStorage::destroyIoPin(DesignIoPinId id)
+bool DesignNetlistStorage::destroyBlockTerm(DesignBlockTermId id)
 {
   if (!contains(id)) {
     return false;
   }
-  const auto& pin = _registry.get<const DesignIoPin>(id.entity());
+  const auto& pin = _registry.get<const DesignBlockTerm>(id.entity());
   if (pin.net || pin.special_net) {
     return false;
   }
@@ -203,33 +194,33 @@ bool DesignNetlistStorage::destroyIoPin(DesignIoPinId id)
   return true;
 }
 
-bool DesignNetlistStorage::contains(DesignIoPinId id) const
+bool DesignNetlistStorage::contains(DesignBlockTermId id) const
 {
-  return _registry.valid(id.entity()) && _registry.all_of<DesignIoPin>(id.entity());
+  return _registry.valid(id.entity()) && _registry.all_of<DesignBlockTerm>(id.entity());
 }
 
-DesignIoPinId DesignNetlistStorage::findIoPin(std::string_view name) const
+DesignBlockTermId DesignNetlistStorage::findBlockTerm(std::string_view name) const
 {
   const auto found = _io_pin_names.find(_symbols.find(name));
-  return found == _io_pin_names.end() ? DesignIoPinId{} : found->second;
+  return found == _io_pin_names.end() ? DesignBlockTermId{} : found->second;
 }
 
-const DesignIoPin& DesignNetlistStorage::ioPin(DesignIoPinId id) const
+const DesignBlockTerm& DesignNetlistStorage::blockTerm(DesignBlockTermId id) const
 {
-  ensureIoPin(id);
+  ensureBlockTerm(id);
   return _registry.get<const DesignBlockTerm>(id.entity());
 }
 
-std::vector<DesignIoPinId> DesignNetlistStorage::ioPins() const
+std::vector<DesignBlockTermId> DesignNetlistStorage::blockTerms() const
 {
-  return componentIds<DesignIoPinId, DesignIoPin>(_registry);
+  return componentIds<DesignBlockTermId, DesignBlockTerm>(_registry);
 }
 
-std::span<const DesignIoPinId> DesignNetlistStorage::ioPins(DesignNetId owner) const
+std::span<const DesignBlockTermId> DesignNetlistStorage::blockTerms(DesignNetId owner) const
 {
   ensureNet(owner);
-  const auto* connections = _registry.try_get<const DesignNetIoPins>(owner.entity());
-  return connections == nullptr ? std::span<const DesignIoPinId>{} : std::span<const DesignIoPinId>{connections->values};
+  const auto* connections = _registry.try_get<const DesignNetBlockTerms>(owner.entity());
+  return connections == nullptr ? std::span<const DesignBlockTermId>{} : std::span<const DesignBlockTermId>{connections->values};
 }
 
 bool DesignNetlistStorage::contains(DesignBlockPinId id) const
@@ -245,13 +236,13 @@ const DesignBlockPin& DesignNetlistStorage::blockPin(DesignBlockPinId id) const
 
 std::span<const DesignBlockPinId> DesignNetlistStorage::blockPins(DesignBlockTermId term) const
 {
-  ensureIoPin(term);
+  ensureBlockTerm(term);
   return _registry.get<const DesignBlockTerm>(term.entity()).pins;
 }
 
-DesignBlockPinId DesignNetlistStorage::createBlockPin(DesignBlockTermId term, DesignBlockPinInput pin)
+DesignBlockPinId DesignNetlistStorage::createBlockPin(DesignBlockTermId term, DesignBlockPin pin)
 {
-  ensureIoPin(term);
+  ensureBlockTerm(term);
   validateBlockPin(pin);
   validateBlockPinRelation(term, pin);
   auto& term_pins = _registry.get<DesignBlockTerm>(term.entity()).pins;
@@ -259,14 +250,11 @@ DesignBlockPinId DesignNetlistStorage::createBlockPin(DesignBlockTermId term, De
 
   const auto entity = _registry.create();
   const DesignBlockPinId id{entity};
-  DesignBlockPin materialized;
   try {
-    materialized = materializeBlockPin(id, term, std::move(pin));
-    _registry.emplace<DesignBlockPin>(entity, std::move(materialized));
-    _registry.emplace<GeometryBounds>(entity);
+    pin.term = term;
+    _registry.emplace<DesignBlockPin>(entity, std::move(pin));
     term_pins.emplace_back(entity);
   } catch (...) {
-    destroyBlockPinGeometry(materialized);
     if (_registry.valid(entity)) {
       _registry.destroy(entity);
     }
@@ -276,21 +264,14 @@ DesignBlockPinId DesignNetlistStorage::createBlockPin(DesignBlockTermId term, De
   return id;
 }
 
-void DesignNetlistStorage::updateBlockPin(DesignBlockPinId id, DesignBlockPinInput pin)
+void DesignNetlistStorage::updateBlockPin(DesignBlockPinId id, DesignBlockPin pin)
 {
   ensureBlockPin(id);
-  const auto old = blockPin(id);
-  const auto term = old.term;
+  const auto term = blockPin(id).term;
   validateBlockPin(pin);
   validateBlockPinRelation(term, pin, id);
-  auto replacement = materializeBlockPin(id, term, std::move(pin));
-  try {
-    _registry.replace<DesignBlockPin>(id.entity(), std::move(replacement));
-  } catch (...) {
-    destroyBlockPinGeometry(replacement);
-    throw;
-  }
-  destroyBlockPinGeometry(old);
+  pin.term = term;
+  _registry.replace<DesignBlockPin>(id.entity(), std::move(pin));
   if (_registry.all_of<DesignBlockPinAccessGroups>(id.entity())) {
     _registry.remove<DesignBlockPinAccessGroups>(id.entity());
   }
@@ -303,25 +284,23 @@ bool DesignNetlistStorage::destroyBlockPin(DesignBlockPinId id)
     return false;
   }
   const auto term = blockPin(id).term;
-  ensureIoPin(term);
+  ensureBlockTerm(term);
   auto& pins = _registry.get<DesignBlockTerm>(term.entity()).pins;
   const auto found = std::find(pins.begin(), pins.end(), id);
   if (found == pins.end()) {
     throw std::logic_error("design block pin is missing from its owner relation");
   }
-  const auto value = blockPin(id);
   pins.erase(found);
   _registry.destroy(id.entity());
-  destroyBlockPinGeometry(value);
   _design_registry.markGeometryChanged();
   return true;
 }
 
 std::vector<DesignBlockPinId> DesignNetlistStorage::replaceBlockPins(DesignBlockTermId term,
                                                                       std::span<const DesignBlockPinId> retired,
-                                                                      std::vector<DesignBlockPinInput> replacements)
+                                                                      std::vector<DesignBlockPin> replacements)
 {
-  ensureIoPin(term);
+  ensureBlockTerm(term);
   validateBlockPinReplacement(term, retired, replacements);
 
   const auto current = blockPins(term);
@@ -332,9 +311,7 @@ std::vector<DesignBlockPinId> DesignNetlistStorage::replaceBlockPins(DesignBlock
   // The new entities intentionally remain unattached to the BTerm until their
   // geometry and components are complete.
   auto& pin_storage = _registry.storage<DesignBlockPin>();
-  auto& bounds_storage = _registry.storage<GeometryBounds>();
   pin_storage.reserve(pin_storage.size() + replacements.size());
-  bounds_storage.reserve(bounds_storage.size() + replacements.size());
 
   struct StagedPin
   {
@@ -351,14 +328,7 @@ std::vector<DesignBlockPinId> DesignNetlistStorage::replaceBlockPins(DesignBlock
       if (!_registry.valid(staged_pin.id.entity())) {
         continue;
       }
-      if (_registry.all_of<DesignBlockPin>(staged_pin.id.entity())) {
-        auto value = std::move(_registry.get<DesignBlockPin>(staged_pin.id.entity()));
-        _registry.destroy(staged_pin.id.entity());
-        destroyBlockPinGeometry(value);
-      } else {
-        destroyBlockPinGeometry(staged_pin.value);
-        _registry.destroy(staged_pin.id.entity());
-      }
+      _registry.destroy(staged_pin.id.entity());
     }
   };
 
@@ -366,12 +336,10 @@ std::vector<DesignBlockPinId> DesignNetlistStorage::replaceBlockPins(DesignBlock
     for (auto& replacement : replacements) {
       const auto entity = _registry.create();
       const DesignBlockPinId id{entity};
-      DesignBlockPin materialized;
       try {
-        materialized = materializeBlockPin(id, term, std::move(replacement));
-        staged.push_back(StagedPin{.id = id, .value = std::move(materialized)});
+        replacement.term = term;
+        staged.push_back(StagedPin{.id = id, .value = std::move(replacement)});
       } catch (...) {
-        destroyBlockPinGeometry(materialized);
         if (_registry.valid(entity)) {
           _registry.destroy(entity);
         }
@@ -406,7 +374,6 @@ std::vector<DesignBlockPinId> DesignNetlistStorage::replaceBlockPins(DesignBlock
 
     for (auto& staged_pin : staged) {
       _registry.emplace<DesignBlockPin>(staged_pin.id.entity(), std::move(staged_pin.value));
-      _registry.emplace<GeometryBounds>(staged_pin.id.entity());
     }
 
   } catch (...) {
@@ -419,15 +386,13 @@ std::vector<DesignBlockPinId> DesignNetlistStorage::replaceBlockPins(DesignBlock
   // constructing a new port must never clean an already-installed port.
   _registry.get<DesignBlockTerm>(term.entity()).pins.swap(final_pins);
   for (const auto id : retired) {
-    auto value = std::move(_registry.get<DesignBlockPin>(id.entity()));
     _registry.destroy(id.entity());
-    destroyBlockPinGeometry(value);
   }
   _design_registry.markGeometryChanged();
   return result;
 }
 
-uint32_t DesignNetlistStorage::ioPinCount() const
+uint32_t DesignNetlistStorage::blockTermCount() const
 {
   return static_cast<uint32_t>(_registry.storage<DesignBlockTerm>().size());
 }
@@ -437,10 +402,10 @@ uint32_t DesignNetlistStorage::blockPinCount() const
   return static_cast<uint32_t>(_registry.storage<DesignBlockPin>().size());
 }
 
-void DesignNetlistStorage::validateIoPin(const DesignIoPin& value, DesignIoPinId ignored) const
+void DesignNetlistStorage::validateBlockTerm(const DesignBlockTerm& value, DesignBlockTermId ignored) const
 {
-  constexpr uint32_t kKnownFlags = DesignIoPinFlag::kSpecial;
-  if (value.name.empty() || ioPinNameInUse(value.name, ignored) || !isValidIoPinDirection(value.direction) || !isValidSignalUse(value.use)
+  constexpr uint32_t kKnownFlags = DesignBlockTermFlag::kSpecial;
+  if (value.name.empty() || blockTermNameInUse(value.name, ignored) || !isValidBlockTermDirection(value.direction) || !isValidSignalUse(value.use)
       || (value.flags & ~kKnownFlags) != 0u) {
     throw std::invalid_argument("design IO pin name or enum is invalid");
   }
@@ -450,16 +415,16 @@ void DesignNetlistStorage::validateIoPin(const DesignIoPin& value, DesignIoPinId
   }
 }
 
-void DesignNetlistStorage::validateBlockPin(const DesignBlockPinInput& value) const
+void DesignNetlistStorage::validateBlockPin(const DesignBlockPin& value) const
 {
   validateBlockPinPayload(_registry, _tech_registry, value);
 }
 
 void DesignNetlistStorage::validateBlockPinRelation(DesignBlockTermId term,
-                                                     const DesignBlockPinInput& value,
+                                                     const DesignBlockPin& value,
                                                      DesignBlockPinId ignored) const
 {
-  ensureIoPin(term);
+  ensureBlockTerm(term);
 
   bool has_explicit_port = false;
   bool has_implicit_port = false;
@@ -476,12 +441,12 @@ void DesignNetlistStorage::validateBlockPinRelation(DesignBlockTermId term,
     if (sibling.term != term) {
       throw std::logic_error("design block term and block pin ownership are inconsistent");
     }
-    has_explicit_port |= (sibling.flags & DesignIoPinPortFlag::kExplicit) != 0u;
-    has_implicit_port |= (sibling.flags & DesignIoPinPortFlag::kExplicit) == 0u;
+    has_explicit_port |= (sibling.flags & DesignBlockPinFlag::kExplicit) != 0u;
+    has_implicit_port |= (sibling.flags & DesignBlockPinFlag::kExplicit) == 0u;
     ++count;
   }
-  has_explicit_port |= (value.flags & DesignIoPinPortFlag::kExplicit) != 0u;
-  has_implicit_port |= (value.flags & DesignIoPinPortFlag::kExplicit) == 0u;
+  has_explicit_port |= (value.flags & DesignBlockPinFlag::kExplicit) != 0u;
+  has_implicit_port |= (value.flags & DesignBlockPinFlag::kExplicit) == 0u;
   ++count;
   if ((has_explicit_port && has_implicit_port) || (has_implicit_port && count != 1u)) {
     throw std::invalid_argument("design IO pin cannot mix explicit and implicit ports");
@@ -490,9 +455,9 @@ void DesignNetlistStorage::validateBlockPinRelation(DesignBlockTermId term,
 
 void DesignNetlistStorage::validateBlockPinReplacement(DesignBlockTermId term,
                                                         std::span<const DesignBlockPinId> retired,
-                                                        std::span<const DesignBlockPinInput> replacements) const
+                                                        std::span<const DesignBlockPin> replacements) const
 {
-  ensureIoPin(term);
+  ensureBlockTerm(term);
   const auto term_pins = blockPins(term);
   for (std::size_t index = 0; index < retired.size(); ++index) {
     const auto id = retired[index];
@@ -513,14 +478,14 @@ void DesignNetlistStorage::validateBlockPinReplacement(DesignBlockTermId term,
       continue;
     }
     const auto& pin = blockPin(id);
-    has_explicit_port |= (pin.flags & DesignIoPinPortFlag::kExplicit) != 0u;
-    has_implicit_port |= (pin.flags & DesignIoPinPortFlag::kExplicit) == 0u;
+    has_explicit_port |= (pin.flags & DesignBlockPinFlag::kExplicit) != 0u;
+    has_implicit_port |= (pin.flags & DesignBlockPinFlag::kExplicit) == 0u;
     ++count;
   }
   for (const auto& pin : replacements) {
     validateBlockPin(pin);
-    has_explicit_port |= (pin.flags & DesignIoPinPortFlag::kExplicit) != 0u;
-    has_implicit_port |= (pin.flags & DesignIoPinPortFlag::kExplicit) == 0u;
+    has_explicit_port |= (pin.flags & DesignBlockPinFlag::kExplicit) != 0u;
+    has_implicit_port |= (pin.flags & DesignBlockPinFlag::kExplicit) == 0u;
     ++count;
   }
   if ((has_explicit_port && has_implicit_port) || (has_implicit_port && count != 1u)) {
@@ -528,67 +493,45 @@ void DesignNetlistStorage::validateBlockPinReplacement(DesignBlockTermId term,
   }
 }
 
-DesignBlockPin DesignNetlistStorage::materializeBlockPin(DesignBlockPinId id,
-                                                          DesignBlockTermId term,
-                                                          DesignBlockPinInput input)
+void DesignNetlistStorage::validateRestoredBlockPins() const
 {
-  DesignBlockPin result{.flags = input.flags,
-                        .placement_status = input.placement_status,
-                        .origin = input.origin,
-                        .orientation = input.orientation,
-                        .term = term};
-  std::vector<GeometryShapeId> created;
-  created.reserve(input.rectangles.size() + input.polygons.size() + input.vias.size());
   try {
-    result.rectangles.reserve(input.rectangles.size());
-    result.polygons.reserve(input.polygons.size());
-    result.vias.reserve(input.vias.size());
-    for (auto& rectangle : input.rectangles) {
-      const auto shape = geometryRegistry().create(designBlockPinOwner(id), GeometryShape{.flags = rectangle.flags},
-                                                   std::move(rectangle));
-      created.push_back(shape);
-      result.rectangles.push_back(shape);
+    std::unordered_set<DesignEntity> claimed;
+    for (const auto entity : _registry.view<const DesignBlockTerm>()) {
+      const auto term = DesignBlockTermId{entity};
+      const auto& pins = _registry.get<const DesignBlockTerm>(entity).pins;
+      bool has_explicit_port = false;
+      bool has_implicit_port = false;
+      for (const auto id : pins) {
+        if (!contains(id) || !claimed.insert(id.entity()).second || blockPin(id).term != term) {
+          throw std::invalid_argument("design block term and block pin ownership are inconsistent");
+        }
+        const auto& pin = blockPin(id);
+        validateBlockPinPayload(_registry, _tech_registry, pin);
+        has_explicit_port |= (pin.flags & DesignBlockPinFlag::kExplicit) != 0u;
+        has_implicit_port |= (pin.flags & DesignBlockPinFlag::kExplicit) == 0u;
+      }
+      if ((has_explicit_port && has_implicit_port) || (has_implicit_port && pins.size() != 1u)) {
+        throw std::invalid_argument("design IO pin cannot mix explicit and implicit ports");
+      }
     }
-    for (auto& polygon : input.polygons) {
-      const auto shape = geometryRegistry().create(designBlockPinOwner(id), GeometryShape{.flags = polygon.flags},
-                                                   std::move(polygon));
-      created.push_back(shape);
-      result.polygons.push_back(shape);
+    for (const auto entity : _registry.view<const DesignBlockPin>()) {
+      if (!claimed.contains(entity)) {
+        throw std::invalid_argument("design block pin is missing from its owner relation");
+      }
     }
-    for (auto& via : input.vias) {
-      const auto shape = geometryRegistry().create(designBlockPinOwner(id), GeometryShape{.flags = via.flags}, std::move(via));
-      created.push_back(shape);
-      result.vias.push_back(shape);
-    }
-    return result;
-  } catch (...) {
-    for (const auto shape : created) {
-      static_cast<void>(geometryRegistry().destroy(shape));
-    }
-    throw;
+  } catch (const std::exception& error) {
+    throw std::runtime_error(std::string{"invalid restored block pins: "} + error.what());
   }
 }
 
-void DesignNetlistStorage::destroyBlockPinGeometry(const DesignBlockPin& pin) noexcept
-{
-  for (const auto shape : pin.rectangles) {
-    static_cast<void>(geometryRegistry().destroy(shape));
-  }
-  for (const auto shape : pin.polygons) {
-    static_cast<void>(geometryRegistry().destroy(shape));
-  }
-  for (const auto shape : pin.vias) {
-    static_cast<void>(geometryRegistry().destroy(shape));
-  }
-}
-
-bool DesignNetlistStorage::ioPinNameInUse(std::string_view name, DesignIoPinId ignored) const
+bool DesignNetlistStorage::blockTermNameInUse(std::string_view name, DesignBlockTermId ignored) const
 {
   const auto found = _io_pin_names.find(_symbols.find(name));
   return found != _io_pin_names.end() && found->second != ignored;
 }
 
-void DesignNetlistStorage::ensureIoPin(DesignIoPinId id) const
+void DesignNetlistStorage::ensureBlockTerm(DesignBlockTermId id) const
 {
   if (!contains(id)) {
     throw std::out_of_range("invalid design IO pin id");

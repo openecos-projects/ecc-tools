@@ -3,6 +3,10 @@
 
 find_package(GTest REQUIRED)
 
+add_executable(eccdb_library_value_archive_test LibraryValueArchiveTest.cpp)
+eccdb_storage_target(eccdb_library_value_archive_test)
+target_link_libraries(eccdb_library_value_archive_test PRIVATE eccdb_binary_export eccdb_binary_import eccdb_binary_v3 GTest::gtest_main)
+
 add_executable(eccdb_binary_database_archive_test
   BinaryDatabaseArchiveTest.cpp
 )
@@ -24,6 +28,7 @@ target_link_libraries(eccdb_binary_database_archive_test
 )
 
 include(GoogleTest)
+gtest_discover_tests(eccdb_library_value_archive_test)
 gtest_discover_tests(eccdb_binary_database_archive_test)
 
 add_executable(eccdb_antenna_binary_archive_test
@@ -62,6 +67,7 @@ if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
     PRIVATE
       eccdb_binary_export
       eccdb_binary_import
+      eccdb_binary_v3
       eccdb_def_export
       eccdb_def_import
       eccdb_lef_import
@@ -73,8 +79,8 @@ endif()
 if(TARGET eccdb_def_import AND TARGET eccdb_def_export)
   add_executable(eccdb_binary_v3_archive_test BinaryV3ArchiveTest.cpp)
   eccdb_storage_target(eccdb_binary_v3_archive_test)
-  target_include_directories(eccdb_binary_v3_archive_test PRIVATE ../def ../../../benchmarks)
+  target_include_directories(eccdb_binary_v3_archive_test PRIVATE ../def)
   target_link_libraries(eccdb_binary_v3_archive_test PRIVATE eccdb_binary_v3 eccdb_hierarchy
-    eccdb_lef_import eccdb_lef_export eccdb_def_import eccdb_def_export EccDB::c ZLIB::ZLIB GTest::gtest_main)
+    eccdb_lef_import eccdb_lef_export eccdb_def_import eccdb_def_export GTest::gtest_main)
   gtest_discover_tests(eccdb_binary_v3_archive_test DISCOVERY_MODE PRE_TEST)
 endif()

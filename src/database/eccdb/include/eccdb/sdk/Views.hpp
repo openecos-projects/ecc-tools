@@ -179,42 +179,6 @@ class InstanceViewBatch : private detail::Batch<eccdb_instance_view_batch_t, ecc
   using Batch::Batch;
 };
 
-class GeometryPayloadBatch : private detail::Batch<eccdb_geom_payload_batch_t, eccdb_geom_payload_view_t, eccdb_geom_payload_batch_release>
-{
- public:
-  using Batch::release;
-  GeometryPayloadBatch() noexcept = default;
-
-  [[nodiscard]] std::span<const eccdb_geom_header_t> headers() const noexcept { return {view().headers, view().header_count}; }
-  [[nodiscard]] std::span<const eccdb_geom_segment_t> segments() const noexcept { return {view().segments, view().segment_count}; }
-  [[nodiscard]] std::span<const eccdb_geom_rectangle_t> rectangles() const noexcept { return {view().rectangles, view().rectangle_count}; }
-  [[nodiscard]] std::span<const eccdb_geom_polygon_t> polygons() const noexcept { return {view().polygons, view().polygon_count}; }
-  [[nodiscard]] std::span<const Point> polygonPoints() const noexcept { return {view().polygon_points, view().polygon_point_count}; }
-  [[nodiscard]] std::span<const eccdb_geom_point_t> points() const noexcept { return {view().points, view().point_count}; }
-  [[nodiscard]] std::span<const eccdb_geom_via_t> vias() const noexcept { return {view().vias, view().via_count}; }
-  [[nodiscard]] std::uint64_t geometryEpoch() const noexcept { return view().geometry_epoch; }
-
- private:
-  friend class GeometryView;
-  using Batch::Batch;
-};
-
-class OverviewBatch : private detail::Batch<eccdb_overview_batch_t, eccdb_overview_view_t, eccdb_overview_batch_release>
-{
- public:
-  using Batch::release;
-  OverviewBatch() noexcept = default;
-
-  [[nodiscard]] std::span<const eccdb_overview_tile_t> tiles() const noexcept { return {view().tiles, view().count}; }
-  [[nodiscard]] std::uint8_t lod() const noexcept { return view().lod; }
-  [[nodiscard]] std::int64_t baseTileSize() const noexcept { return view().base_tile_size; }
-  [[nodiscard]] std::uint64_t geometryEpoch() const noexcept { return view().geometry_epoch; }
-
- private:
-  friend class GeometryView;
-  using Batch::Batch;
-};
-
 class DeltaEvents : private detail::Batch<const eccdb_delta_event_t, std::uint32_t, eccdb_delta_events_release>
 {
  public:

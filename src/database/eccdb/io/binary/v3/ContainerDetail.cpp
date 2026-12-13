@@ -63,11 +63,6 @@ void Fingerprint::update(std::span<const char> data)
   }
 }
 
-uint32_t crc(std::span<const char> data)
-{
-  return crc32_z(0, reinterpret_cast<const Bytef*>(data.data()), data.size());
-}
-
 bool known(uint32_t type) noexcept
 {
   return (type >= 1 && type <= 0x000f) || (type >= 0x1001 && type <= 0x1006);

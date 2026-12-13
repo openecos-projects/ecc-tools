@@ -8,7 +8,6 @@
 #include <string_view>
 #include <vector>
 
-#include "geometry/DomainGeometryStorage.h"
 #include "tech/TechRegistry.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
 #include "tech/via_master/storage/ViaMasterInput.h"
@@ -25,7 +24,7 @@ class TechNonDefaultRuleStorage
  public:
   using registry_type = TechRegistry::registry_type;
 
-  TechNonDefaultRuleStorage(TechRegistry& registry, DomainGeometryStorage& geometry) : _registry(registry.registry()), _geometry(geometry) {}
+  explicit TechNonDefaultRuleStorage(TechRegistry& registry) : _registry(registry.registry()) {}
 
   [[nodiscard]] registry_type& registry() noexcept { return _registry; }
   [[nodiscard]] const registry_type& registry() const noexcept { return _registry; }
@@ -78,7 +77,6 @@ class TechNonDefaultRuleStorage
   [[nodiscard]] TechViaMasterId createViaDefinition(TechNonDefaultRuleId owner, TechViaMaster master,
                                                     TechViaMasterShapeInput shapes, TechGeneratedViaMaster* generated);
   [[nodiscard]] bool isViaReferencedOutsideOwner(TechViaMasterId via, TechNonDefaultRuleId owner) const;
-  void destroyViaGeometry(TechViaMasterId id) noexcept;
 
   void ensureRule(TechNonDefaultRuleId id) const;
   void ensureViaDefinition(TechViaMasterId id) const;
@@ -92,7 +90,6 @@ class TechNonDefaultRuleStorage
   void validateSameNetSpacingRule(TechNonDefaultRuleId owner, const TechNdrSameNetSpacingRule& rule) const;
 
   registry_type& _registry;
-  DomainGeometryStorage& _geometry;
 };
 
 }  // namespace eccdb

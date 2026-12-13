@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "tech/common/AntennaRuleTypes.h"
-#include "library/common/LibraryTypes.h"
+#include "tech/antenna/AntennaRuleTypes.h"
+#include "library/LibraryTypes.h"
 
 namespace eccdb {
 

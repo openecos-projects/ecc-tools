@@ -66,13 +66,12 @@ std::vector<T> wireSlice(const ChunkView& view, PodTable table, uint32_t first, 
 BinaryV3Chunk encodeRouting(const DesignStore& design, DesignIndices& indices)
 {
   const auto& storage = design.routingStorage();
-  auto ordered = storage.wires();
+  const auto ordered = storage.wiresInNetOrder();
   std::vector<std::tuple<uint32_t, uint32_t, DesignWireId>> order_by_net;
   order_by_net.reserve(ordered.size());
-  // EnTT component pool order affects the restored wire traversal order.
-  // Store that order independently of the wire table's net grouping.
+  // Restore in live Net-to-Wire order even when component slots have changed.
   for (uint32_t i = 0, count = count32(ordered.size()); i < count; ++i) {
-    order_by_net.emplace_back(indexOf(indices.nets, id64(storage.wire(ordered[i]).net)), count - i - 1, ordered[i]);
+    order_by_net.emplace_back(indexOf(indices.nets, id64(storage.wire(ordered[i]).net)), i, ordered[i]);
   }
   std::sort(order_by_net.begin(), order_by_net.end(), [](const auto& a, const auto& b) {
     return std::pair{std::get<0>(a), std::get<1>(a)} < std::pair{std::get<0>(b), std::get<1>(b)};
@@ -153,6 +152,7 @@ void restoreRouting(const BinaryV3Chunk& routing, const BinaryV3Chunk& netlist, 
       input.archive(*wire.cold);
       input.finish();
     }
+    wire.checkBufferBounds();
     registry.emplace<DesignWire>(entity, std::move(wire));
   }
 }

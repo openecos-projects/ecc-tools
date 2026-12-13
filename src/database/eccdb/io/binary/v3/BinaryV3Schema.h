@@ -11,16 +11,22 @@ namespace eccdb::binary_v3 {
 // chunk start. Absent IDs and absent dense indices use all-one bits unless
 // otherwise noted. Symbol 0 is invalid. Reserved fields are written as zero.
 // TOC entries are in ascending file-offset order and the TOC ends at EOF.
-// Chunk CRC covers stored bytes. The file XXH3-128 hashes stored payloads in
-// TOC order, excluding alignment padding, followed by the serialized TOC.
+// The former header and chunk CRC slots are reserved and written as zero.
+// The legacy self-hash fields are retained for format compatibility.
 // Dependency hashes are XXH3-128 low64 of the raw Tech rules chunk and the
 // raw Library masters archive range. These are independent of the codec.
-// The header CRC is IEEE CRC32 over the first 60 bytes.
 // A ByteRange named archive contains private C++ state for lossless restore.
 inline constexpr char kMagic[8] = {'E', 'C', 'C', 'D', 'B', 3, 0, 0};
 inline constexpr uint16_t kEntity64 = 1;
 inline constexpr uint16_t kViewerMmap = 2;
+inline constexpr uint16_t kNativeDesignOnly = 4;
 inline constexpr uint8_t kOptional = 1;
+inline constexpr uint16_t kTechRulesViaValuesMinor = 1;
+inline constexpr uint16_t kFloorplanUnifiedFillsMinor = 3;
+inline constexpr uint16_t kInstancesOwnerValuesMinor = 1;
+inline constexpr uint16_t kNetlistTermFlagsMinor = 2;
+inline constexpr uint16_t kGeometryNetValuesMinor = 2;
+inline constexpr uint16_t kLibMastersOwnerValuesMinor = 1;
 inline constexpr uint32_t kNoIndex = UINT32_MAX;
 
 enum class BinaryDomainKind : uint16_t { kTech = 1, kLib, kDesign, kBundle };
@@ -412,7 +418,10 @@ struct alignas(8) CompactRoutingHeader
   PodTable points;
   ByteRange archive;
 };
-// Geometry points are owner-local for block pins and absolute otherwise.
+// Geometry points are owner-local for historical block-pin rows and absolute
+// otherwise. From minor 2 onward, id is a deterministic export-row identity
+// ordered by Net ID and source order. The private archive preserves Net-local
+// DesignNetShapeId values and their next_shape_id counter.
 struct alignas(8) GeometryPod
 {
   uint64_t id;

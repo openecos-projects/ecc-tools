@@ -22,8 +22,8 @@ class FloorplanService
  public:
   explicit FloorplanService(DatabaseContext& context) noexcept;
 
-  void setDieArea(DesignDieAreaInput area);
-  void setCoreArea(DesignCoreAreaInput area);
+  void setDieArea(DesignDieArea area);
+  void setCoreArea(DesignCoreArea area);
 
   [[nodiscard]] DesignRowId createRow(DesignRow row);
   void updateRow(DesignRowId id, DesignRow row);
@@ -55,8 +55,8 @@ class FloorplanService
   // Physical dbBPin edits preserve the owning dbBTerm and its Net
   // relationship. A block term can therefore remain logically connected while
   // its PORT geometry is created, edited, or removed.
-  [[nodiscard]] DesignBlockPinId createBlockPin(DesignBlockTermId term, DesignBlockPinInput pin);
-  void updateBlockPin(DesignBlockPinId pin, DesignBlockPinInput value);
+  [[nodiscard]] DesignBlockPinId createBlockPin(DesignBlockTermId term, DesignBlockPin pin);
+  void updateBlockPin(DesignBlockPinId pin, DesignBlockPin value);
   [[nodiscard]] bool destroyBlockPin(DesignBlockPinId pin);
 
   // Retires only the selected physical ports. Unselected ports retain their
@@ -64,12 +64,12 @@ class FloorplanService
   [[nodiscard]] std::vector<DesignBlockPinId> replaceSelectedBlockPinPorts(
       DesignBlockTermId term,
       std::span<const DesignBlockPinId> retired,
-      std::vector<DesignBlockPinInput> replacements);
+      std::vector<DesignBlockPin> replacements);
   // Replaces every physical PORT beneath one surviving BTerm. This supports
   // a deliberate implicit-to-explicit PORT conversion without rebuilding or
   // disconnecting the logical BTerm.
   [[nodiscard]] std::vector<DesignBlockPinId> replaceAllBlockPinPorts(DesignBlockTermId term,
-                                                                        std::vector<DesignBlockPinInput> replacements);
+                                                                        std::vector<DesignBlockPin> replacements);
 
   void setInstanceHalo(DesignInstanceId instance, DesignInstanceHalo halo, bool soft);
   void clearInstanceHalo(DesignInstanceId instance);
@@ -85,13 +85,10 @@ class FloorplanService
                    std::span<const DesignInstanceId> instances = {},
                    std::span<const DesignNetId> nets = {},
                    std::span<const GeometryOwner> replacements = {}) noexcept;
-  void invalidateInstanceBounds(DesignInstanceId instance) const;
-  void invalidateBlockTermBounds(DesignBlockTermId term) const;
-  void invalidateBlockPinBounds(DesignBlockPinId pin) const;
-  void updateBlockPinValue(DesignBlockPinId pin, DesignBlockPinInput value);
+  void updateBlockPinValue(DesignBlockPinId pin, DesignBlockPin value);
   [[nodiscard]] std::vector<DesignBlockPinId> replaceBlockPinPorts(DesignBlockTermId term,
                                                                      std::span<const DesignBlockPinId> retired,
-                                                                     std::vector<DesignBlockPinInput> replacements);
+                                                                     std::vector<DesignBlockPin> replacements);
   [[nodiscard]] std::vector<GeometryOwner> trackAssignmentOwners() const;
   void notifyTracksChanged(std::span<const GeometryOwner> assignments) noexcept;
 

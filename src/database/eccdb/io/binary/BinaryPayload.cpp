@@ -10,19 +10,23 @@
 #include "tech/TechStore.h"
 
 namespace eccdb::binary_detail {
+void readTechSnapshot(BinaryInputArchive& archive, TechRegistry& tech, uint32_t version)
+{
+  if (version != kTechSchemaVersion) throw std::runtime_error("unsupported technology snapshot version");
+  readRegistrySnapshot<TechEntity>(tech.registry(), archive, TechBinaryComponents{});
+}
+
 void writeTechPayload(std::ostream& output, const TechStore& database)
 {
   BinaryOutputArchive archive(output);
   writeRegistrySnapshot<TechEntity>(database.techRegistry().registry(), archive, TechBinaryComponents{});
-  writeRegistrySnapshot<GeometryEntity>(database.geometryRegistry().registry(), archive, DomainGeometryBinaryComponents{});
   archive.flush();
 }
 
 void writeLibraryPayload(std::ostream& output, const LibraryStore& database)
 {
   BinaryOutputArchive archive(output);
-  writeRegistrySnapshot<LibraryEntity>(database.libraryRegistry().registry(), archive, LibraryBinaryComponents{});
-  writeRegistrySnapshot<GeometryEntity>(database.geometryRegistry().registry(), archive, LibraryGeometryBinaryComponents{});
+  writeLibrarySnapshot(archive, database);
   archive.flush();
 }
 
@@ -33,8 +37,12 @@ void writeDesignPayload(std::ostream& output, const DesignStore& database)
   archive(entity_mode);
   const auto symbols = database.designRegistry().symbols().exportBulk();
   archive(symbols.bytes, symbols.ranges);
-  writeRegistrySnapshot<DesignEntity>(database.designRegistry().registry(), archive, DesignBinaryComponents{});
-  writeRegistrySnapshot<GeometryEntity>(database.geometryRegistry().registry(), archive, DesignGeometryBinaryComponents{});
+  const auto wires = database.routingStorage().wiresInNetOrder();
+  std::vector<DesignEntity> wire_entities;
+  wire_entities.reserve(wires.size());
+  for (const auto id : wires) wire_entities.push_back(id.entity());
+  writeRegistrySnapshot<DesignEntity>(database.designRegistry().registry(), archive, DesignBinaryComponents{}, wire_entities);
+  archive(std::string(database.globalStorage().defVersion()));
   archive.flush();
 }
 

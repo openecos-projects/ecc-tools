@@ -44,15 +44,6 @@ void appendUnique(std::vector<DesignInstanceId>& instances, DesignInstanceId ins
   return result;
 }
 
-[[nodiscard]] std::vector<GeometryShapeId> blockageShapes(const DesignBlockage& blockage)
-{
-  std::vector<GeometryShapeId> result;
-  result.reserve(blockage.rectangles.size() + blockage.polygons.size());
-  result.insert(result.end(), blockage.rectangles.begin(), blockage.rectangles.end());
-  result.insert(result.end(), blockage.polygons.begin(), blockage.polygons.end());
-  return result;
-}
-
 }  // namespace
 
 ConstraintService::ConstraintService(DatabaseContext& context) noexcept : _context(context)
@@ -94,38 +85,36 @@ void ConstraintService::ensureInstance(DesignInstanceId instance) const
 
 void ConstraintService::notifyBefore(DatabaseChangeDomain domains,
                                      std::span<const DesignInstanceId> instances,
-                                     std::span<const GeometryShapeId> shapes) noexcept
+                                     std::span<const GeometryOwner> replacements) noexcept
 {
-  _context.notifyBefore(DatabaseChange{.domains = domains, .instances = instances, .nets = {}, .shapes = shapes});
+  _context.notifyBefore(DatabaseChange{.domains = domains, .instances = instances, .geometry_replacements = replacements});
 }
 
 void ConstraintService::notifyAfter(DatabaseChangeDomain domains,
                                     std::span<const DesignInstanceId> instances,
-                                    std::span<const GeometryShapeId> shapes,
                                     std::span<const GeometryOwner> replacements) noexcept
 {
-  _context.notifyAfter(DatabaseChange{.domains = domains, .instances = instances, .shapes = shapes,
-                                     .geometry_replacements = replacements});
+  _context.notifyAfter(DatabaseChange{.domains = domains, .instances = instances, .geometry_replacements = replacements});
 }
 
-DesignRegionId ConstraintService::createRegion(DesignRegionInput region)
+DesignRegionId ConstraintService::createRegion(DesignRegion region)
 {
   const auto write = _context.writeGuard();
   auto& constraints = design().constraintStorage();
   const auto id = constraints.createRegion(std::move(region));
-  notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry, {}, constraints.region(id).rectangles);
+  const std::array replacements{designRegionOwner(id)};
+  notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry, {}, replacements);
   return id;
 }
 
-void ConstraintService::updateRegion(DesignRegionId region, DesignRegionInput value)
+void ConstraintService::updateRegion(DesignRegionId region, DesignRegion value)
 {
   const auto write = _context.writeGuard();
   ensureRegion(region);
   auto& constraints = design().constraintStorage();
   constraints.updateRegion(region, std::move(value));
-  const std::array replacements{GeometryOwner::from(GeometryOwnerDomain::kDesignRegion, region)};
-  notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry, {},
-              constraints.region(region).rectangles, replacements);
+  const std::array replacements{designRegionOwner(region)};
+  notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry, {}, replacements);
 }
 
 bool ConstraintService::deleteRegion(DesignRegionId region)
@@ -144,7 +133,7 @@ bool ConstraintService::deleteRegion(DesignRegionId region)
   const auto group_view = registry.view<const DesignGroup>();
   std::vector<DesignInstanceId> instances;
   std::vector<DesignGroupId> groups;
-  const auto shapes = constraints.region(region).rectangles;
+  const std::array replacements{designRegionOwner(region)};
   for (const auto entity : instance_view) {
     if (instance_view.get<const DesignInstance>(entity).region == region) {
       instances.emplace_back(entity);
@@ -162,7 +151,7 @@ bool ConstraintService::deleteRegion(DesignRegionId region)
 
   const auto domains = DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry
                        | DatabaseChangeDomain::kInstances;
-  notifyBefore(domains, instances, shapes);
+  notifyBefore(domains, instances, replacements);
   for (const auto instance : instances) {
     auto& value = registry.get<DesignInstance>(instance.entity());
     if (value.region == region) {
@@ -178,7 +167,7 @@ bool ConstraintService::deleteRegion(DesignRegionId region)
   if (!constraints.destroyRegion(region)) {
     throw std::logic_error("constraint service could not remove a prepared design region");
   }
-  notifyAfter(domains, instances, shapes);
+  notifyAfter(domains, instances, replacements);
   return true;
 }
 
@@ -248,7 +237,7 @@ void ConstraintService::assignGroupRegion(DesignGroupId group, std::optional<Des
   updateGroup(group, std::move(replacement));
 }
 
-DesignBlockageId ConstraintService::createBlockage(DesignBlockageInput blockage)
+DesignBlockageId ConstraintService::createBlockage(DesignBlockage blockage)
 {
   const auto write = _context.writeGuard();
   std::vector<DesignInstanceId> instances;
@@ -257,12 +246,13 @@ DesignBlockageId ConstraintService::createBlockage(DesignBlockageInput blockage)
   }
   auto& constraints = design().constraintStorage();
   const auto id = constraints.createBlockage(std::move(blockage));
+  const std::array replacements{designBlockageOwner(id)};
   notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kInstances,
-              instances);
+              instances, replacements);
   return id;
 }
 
-void ConstraintService::updateBlockage(DesignBlockageId blockage, DesignBlockageInput value)
+void ConstraintService::updateBlockage(DesignBlockageId blockage, DesignBlockage value)
 {
   const auto write = _context.writeGuard();
   ensureBlockage(blockage);
@@ -272,9 +262,9 @@ void ConstraintService::updateBlockage(DesignBlockageId blockage, DesignBlockage
   appendUnique(instances, before.component);
   appendUnique(instances, value.component);
   constraints.updateBlockage(blockage, std::move(value));
-  const std::array replacements{GeometryOwner::from(GeometryOwnerDomain::kDesignBlockage, blockage)};
+  const std::array replacements{designBlockageOwner(blockage)};
   notifyAfter(DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kInstances,
-              instances, {}, replacements);
+              instances, replacements);
 }
 
 bool ConstraintService::deleteBlockage(DesignBlockageId blockage)
@@ -286,19 +276,19 @@ bool ConstraintService::deleteBlockage(DesignBlockageId blockage)
   }
   const auto& value = constraints.blockage(blockage);
   const auto component = value.component;
-  const auto shapes = blockageShapes(value);
+  const std::array replacements{designBlockageOwner(blockage)};
   const std::array instances{component};
   auto domains = DatabaseChangeDomain::kConstraints | DatabaseChangeDomain::kGeometry;
   if (component) {
     domains = domains | DatabaseChangeDomain::kInstances;
   }
   notifyBefore(
-      domains, component ? std::span<const DesignInstanceId>{instances} : std::span<const DesignInstanceId>{}, shapes);
+      domains, component ? std::span<const DesignInstanceId>{instances} : std::span<const DesignInstanceId>{}, replacements);
   if (!constraints.destroyBlockage(blockage)) {
     throw std::logic_error("constraint service could not remove a prepared design blockage");
   }
   notifyAfter(
-      domains, component ? std::span<const DesignInstanceId>{instances} : std::span<const DesignInstanceId>{}, shapes);
+      domains, component ? std::span<const DesignInstanceId>{instances} : std::span<const DesignInstanceId>{}, replacements);
   return true;
 }
 

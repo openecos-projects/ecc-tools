@@ -449,6 +449,28 @@ TEST(GdsDesignExporterTest, MergesLibraryCellsAndScalesTheirCoordinates)
   EXPECT_THROW(exportGds(lefs, def, {.layer_map = mapping, .lib_gds_paths = {library, library}}), std::runtime_error);
 }
 
+TEST(GdsDesignExporterTest, ExportsEveryViaArrayOriginWithNegativeAndPositiveSteps)
+{
+  test::TemporaryDirectory temporary;
+  const std::vector lefs{temporary.write("tech.lef", test::kRoutedLef)};
+  const auto mapping = temporary.write("layers.layermap", test::kLayerMap);
+  auto source = std::string(test::kRoutedDef);
+  const std::string anchor = "( 5500 800 )";
+  const auto position = source.find(anchor);
+  ASSERT_NE(position, std::string::npos);
+  source.insert(position + anchor.size(), " V12 W DO 2 BY 2 STEP -200 300");
+  const auto layout = exportGds(lefs, temporary.write("array.def", source), {.layer_map = mapping});
+  const auto polygons = layout.flattened("top");
+  for (const auto [x, y] : std::array<XY, 4>{{{5500, 800}, {5300, 800}, {5500, 1100}, {5300, 1100}}}) {
+    const auto rectangle = [&](uint32_t layer, int half) -> Polygon {
+      return {layer, 1, {{x - half, y - half}, {x - half, y + half}, {x + half, y + half}, {x + half, y - half}}};
+    };
+    EXPECT_EQ(polygons.count(rectangle(81, 40)), 1u);
+    EXPECT_EQ(polygons.count(rectangle(91, 20)), 1u);
+    EXPECT_EQ(polygons.count(rectangle(82, 50)), 1u);
+  }
+}
+
 TEST(GdsDesignExporterTest, RejectsUnresolvedAndCyclicReachableLibraryReferencesBeforeWriting)
 {
   test::TemporaryDirectory temporary;

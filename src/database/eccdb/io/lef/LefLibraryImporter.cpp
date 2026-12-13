@@ -100,16 +100,6 @@ int32_t technologyUnits(const TechStore& technology)
   return units.database_units_per_micron;
 }
 
-int32_t toDbu(double value, int32_t units, const char* field)
-{
-  const double scaled = value * static_cast<double>(units);
-  if (!std::isfinite(value) || !std::isfinite(scaled) || scaled < static_cast<double>(std::numeric_limits<int32_t>::min())
-      || scaled > static_cast<double>(std::numeric_limits<int32_t>::max())) {
-    throw std::runtime_error(std::string(field) + " is outside int32 DBU range");
-  }
-  return static_cast<int32_t>(std::llround(scaled));
-}
-
 int64_t toDbu64(double value, int32_t units, const char* field)
 {
   const long double scaled = static_cast<long double>(value) * static_cast<long double>(units);
@@ -138,29 +128,13 @@ void ensureEmptyTarget(const LibraryStore& library)
   if (entities != nullptr && entities->free_list() != 0u) {
     throw std::logic_error("direct LEF library importer requires a new empty LibraryStore");
   }
-  if (!library.geometryRegistry().registry().view<const GeometryShape>().empty()) {
-    throw std::logic_error("direct LEF library importer requires an empty geometry registry");
-  }
 }
 
 void rollbackImport(LibraryStore& library) noexcept
 {
   auto& registry = library.libraryRegistry().registry();
-  std::vector<LibraryEntity> entities;
-  for (const auto [entity] : registry.storage<LibraryEntity>().each()) {
-    entities.push_back(entity);
-  }
-  for (const auto entity : entities) {
-    registry.destroy(entity);
-  }
-  auto& geometry_registry = library.geometryRegistry().registry();
-  std::vector<GeometryShapeId> shapes;
-  for (const auto entity : geometry_registry.view<const GeometryShape>()) {
-    shapes.emplace_back(entity);
-  }
-  for (const auto shape : shapes) {
-    static_cast<void>(library.geometryRegistry().destroy(shape));
-  }
+  // The target was empty on entry; owner components also own all geometry.
+  registry.clear();
 }
 
 void bindTechnology(Staging& staging)

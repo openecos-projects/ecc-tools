@@ -8,7 +8,7 @@
 #include "library/LibraryRegistry.h"
 #include "library/master_term/model/MasterTermComponents.h"
 
-#include "common/DenseMapCapacity.h"
+#include "common/ContainerUtils.h"
 
 namespace eccdb {
 
@@ -67,9 +67,9 @@ void DesignNetlistStorage::clearSpecialNetWildcards(DesignNetId net)
   }
 }
 
-DesignNetId DesignNetlistStorage::specialNetForInstancePin(DesignInstancePinId id) const
+DesignNetId DesignNetlistStorage::specialNetForInstanceTerm(DesignInstanceTermId id) const
 {
-  const auto& pin = instancePin(id);
+  const auto& pin = instanceTerm(id);
   if (pin.special_net || _wildcards_by_name.empty()) {
     return pin.special_net;
   }
@@ -85,16 +85,16 @@ DesignNetId DesignNetlistStorage::specialNetForInstancePin(DesignInstancePinId i
   return found == _wildcards_by_name.end() || found->second.empty() ? DesignNetId{} : found->second.back().net;
 }
 
-void DesignNetlistStorage::forEachConnectedInstancePin(DesignNetId net, const std::function<void(DesignInstancePinId)>& visitor) const
+void DesignNetlistStorage::forEachConnectedInstanceTerm(DesignNetId net, const std::function<void(DesignInstanceTermId)>& visitor) const
 {
-  for (const auto pin : instancePins(net)) {
+  for (const auto pin : instanceTerms(net)) {
     visitor(pin);
   }
   if (const auto* wildcard = specialNetWildcard(net)) {
     for (const auto [entity, instance] : _registry.view<const DesignInstance>().each()) {
       for (const auto& selector : wildcard->selectors) {
-        const auto pin = findInstancePin(DesignInstanceId{entity}, selector.term_name);
-        if (pin && !uncheckedInstancePin(pin).special_net && specialNetForInstancePin(pin) == net) {
+        const auto pin = findInstanceTerm(DesignInstanceId{entity}, selector.term_name);
+        if (pin && !uncheckedInstanceTerm(pin).special_net && specialNetForInstanceTerm(pin) == net) {
           visitor(pin);
         }
       }
@@ -102,11 +102,11 @@ void DesignNetlistStorage::forEachConnectedInstancePin(DesignNetId net, const st
   }
 }
 
-std::vector<DesignInstancePinId> DesignNetlistStorage::resolvedInstancePins(DesignNetId net) const
+std::vector<DesignInstanceTermId> DesignNetlistStorage::resolvedInstanceTerms(DesignNetId net) const
 {
-  std::vector<DesignInstancePinId> pins;
-  pins.reserve(instancePins(net).size());
-  forEachConnectedInstancePin(net, [&](auto pin) { pins.push_back(pin); });
+  std::vector<DesignInstanceTermId> pins;
+  pins.reserve(instanceTerms(net).size());
+  forEachConnectedInstanceTerm(net, [&](auto pin) { pins.push_back(pin); });
   return pins;
 }
 

@@ -261,17 +261,14 @@ void TechLefWriter::writeFixedViaGeometry(const TechViaGeometry& geometry)
   writeViaGeometryLayer(conductorLayerName(geometry.top_layer), geometry.top_geometry);
 }
 
-void TechLefWriter::writeViaGeometryLayer(std::string_view layer, std::span<const GeometryShapeId> geometry)
+void TechLefWriter::writeViaGeometryLayer(std::string_view layer, const PlanarGeometry& geometry)
 {
   _output << "  LAYER " << layer << " ;\n";
-  const auto& storage = _database.geometryStorage();
-  for (const auto shape : geometry) {
-    const auto kind = storage.geometryRegistry().shape(shape).kind;
-    if (kind == GeometryShapeKind::kRectangle) {
-      writeRect(storage.rectangle(shape).rectangle);
-    } else if (kind == GeometryShapeKind::kPolygon) {
-      writePolygon(storage.polygonPoints(shape));
-    }
+  for (const auto rect : geometry.rects) {
+    writeRect(rect);
+  }
+  for (const auto& polygon : geometry.polygons) {
+    writePolygon(polygon.points);
   }
 }
 

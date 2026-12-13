@@ -14,7 +14,7 @@ namespace eccdb {
 class DesignStore;
 
 // Coordinates constraint lifecycle operations whose ownership crosses the
-// constraint, instance, and geometry stores.  The native constraint storage
+// constraint and instance stores. The native constraint storage
 // remains the source of truth for individual Region/Group/Blockage payload
 // validation; this service owns relationship cleanup and change boundaries.
 class ConstraintService
@@ -22,10 +22,10 @@ class ConstraintService
  public:
   explicit ConstraintService(DatabaseContext& context) noexcept;
 
-  [[nodiscard]] DesignRegionId createRegion(DesignRegionInput region);
-  void updateRegion(DesignRegionId region, DesignRegionInput value);
+  [[nodiscard]] DesignRegionId createRegion(DesignRegion region);
+  void updateRegion(DesignRegionId region, DesignRegion value);
   // Detaches named Region references from Instances and Groups before
-  // deleting Region-owned rectangle geometry.
+  // deleting the Region and its rectangle values.
   [[nodiscard]] bool deleteRegion(DesignRegionId region);
 
   [[nodiscard]] DesignGroupId createGroup(DesignGroup group);
@@ -35,8 +35,8 @@ class ConstraintService
   void replaceGroupMembers(DesignGroupId group, std::span<const DesignInstanceId> members);
   void assignGroupRegion(DesignGroupId group, std::optional<DesignRegionId> region);
 
-  [[nodiscard]] DesignBlockageId createBlockage(DesignBlockageInput blockage);
-  void updateBlockage(DesignBlockageId blockage, DesignBlockageInput value);
+  [[nodiscard]] DesignBlockageId createBlockage(DesignBlockage blockage);
+  void updateBlockage(DesignBlockageId blockage, DesignBlockage value);
   // Removes blockage-owned geometry but preserves the referenced Instance.
   [[nodiscard]] bool deleteBlockage(DesignBlockageId blockage);
 
@@ -53,10 +53,9 @@ class ConstraintService
   void ensureInstance(DesignInstanceId instance) const;
   void notifyBefore(DatabaseChangeDomain domains,
                     std::span<const DesignInstanceId> instances,
-                    std::span<const GeometryShapeId> shapes = {}) noexcept;
+                    std::span<const GeometryOwner> replacements = {}) noexcept;
   void notifyAfter(DatabaseChangeDomain domains,
                    std::span<const DesignInstanceId> instances,
-                   std::span<const GeometryShapeId> shapes = {},
                    std::span<const GeometryOwner> replacements = {}) noexcept;
 
   DatabaseContext& _context;

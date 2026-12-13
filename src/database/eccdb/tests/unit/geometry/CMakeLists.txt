@@ -4,15 +4,13 @@
 find_package(GTest REQUIRED)
 include(GoogleTest)
 
-add_executable(eccdb_geometry_registry_test
-  GeometryRegistryTest.cpp
-)
-eccdb_storage_target(eccdb_geometry_registry_test)
-target_link_libraries(eccdb_geometry_registry_test
+add_executable(eccdb_public_geometry_test PublicGeometryTest.cpp)
+eccdb_storage_target(eccdb_public_geometry_test)
+target_link_libraries(eccdb_public_geometry_test
   PRIVATE
-    eccdb_geometry
-    eccdb_entt
+    eccdb_storage_base
+    eccdb_polygon_decomposition
     GTest::gtest_main
 )
 
-gtest_discover_tests(eccdb_geometry_registry_test)
+gtest_discover_tests(eccdb_public_geometry_test)

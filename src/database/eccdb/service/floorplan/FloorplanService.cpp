@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/GeometryBounds.h"
 #include "design/DesignStore.h"
 #include "design/floorplan/storage/DesignFloorplanStorage.h"
 #include "design/global/storage/DesignGlobalStorage.h"
@@ -17,31 +16,6 @@
 #include "design/pin_access/storage/DesignPinAccessStorage.h"
 
 namespace eccdb {
-namespace {
-
-[[nodiscard]] DesignBlockPinInput blockPinInput(const DesignNetlistStorage& netlist, DesignBlockPinId id)
-{
-  const auto& pin = netlist.blockPin(id);
-  DesignBlockPinInput result{.flags = pin.flags,
-                              .placement_status = pin.placement_status,
-                              .origin = pin.origin,
-                              .orientation = pin.orientation};
-  result.rectangles.reserve(pin.rectangles.size());
-  result.polygons.reserve(pin.polygons.size());
-  result.vias.reserve(pin.vias.size());
-  for (const auto shape : pin.rectangles) {
-    result.rectangles.push_back(netlist.blockPinRectangle(shape));
-  }
-  for (const auto shape : pin.polygons) {
-    result.polygons.push_back(netlist.blockPinPolygon(shape));
-  }
-  for (const auto shape : pin.vias) {
-    result.vias.push_back(netlist.blockPinVia(shape));
-  }
-  return result;
-}
-
-}  // namespace
 
 FloorplanService::FloorplanService(DatabaseContext& context) noexcept : _context(context) {}
 
@@ -59,35 +33,20 @@ void FloorplanService::notifyAfter(DatabaseChangeDomain domains,
                                      .geometry_replacements = replacements});
 }
 
-void FloorplanService::invalidateInstanceBounds(DesignInstanceId instance) const
-{
-  auto& design_store = design();
-  design_store.designRegistry().registry().get_or_emplace<GeometryBounds>(instance.entity()).invalidate();
-  design_store.designRegistry().markGeometryChanged();
-}
-
-void FloorplanService::invalidateBlockTermBounds(DesignBlockTermId term) const
-{
-  design().designRegistry().registry().get_or_emplace<GeometryBounds>(term.entity()).invalidate();
-}
-
-void FloorplanService::invalidateBlockPinBounds(DesignBlockPinId pin) const
-{
-  design().designRegistry().registry().get_or_emplace<GeometryBounds>(pin.entity()).invalidate();
-}
-
-void FloorplanService::setDieArea(DesignDieAreaInput area)
+void FloorplanService::setDieArea(DesignDieArea area)
 {
   const auto write = _context.writeGuard();
   design().globalStorage().setDieArea(std::move(area));
-  notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry);
+  const std::array replacements{designDieAreaOwner(design().rootId())};
+  notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry, {}, {}, replacements);
 }
 
-void FloorplanService::setCoreArea(DesignCoreAreaInput area)
+void FloorplanService::setCoreArea(DesignCoreArea area)
 {
   const auto write = _context.writeGuard();
   design().floorplanStorage().setCoreArea(std::move(area));
-  notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry);
+  const std::array replacements{designCoreAreaOwner(design().rootId())};
+  notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry, {}, {}, replacements);
 }
 
 DesignRowId FloorplanService::createRow(DesignRow row)
@@ -254,24 +213,23 @@ void FloorplanService::placeBlockPin(DesignBlockPinId pin,
 {
   const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
-  auto input = blockPinInput(netlist, pin);
-  input.flags |= DesignIoPinPortFlag::kHasPlacement;
+  auto input = netlist.blockPin(pin);
+  input.flags |= DesignBlockPinFlag::kHasPlacement;
   input.origin = origin;
   input.orientation = orientation;
   input.placement_status = placement_status;
   updateBlockPinValue(pin, std::move(input));
 }
 
-DesignBlockPinId FloorplanService::createBlockPin(DesignBlockTermId term, DesignBlockPinInput pin)
+DesignBlockPinId FloorplanService::createBlockPin(DesignBlockTermId term, DesignBlockPin pin)
 {
   const auto write = _context.writeGuard();
   const auto id = design().netlistStorage().createBlockPin(term, std::move(pin));
-  invalidateBlockTermBounds(term);
   notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kPinAccess);
   return id;
 }
 
-void FloorplanService::updateBlockPin(DesignBlockPinId pin, DesignBlockPinInput value)
+void FloorplanService::updateBlockPin(DesignBlockPinId pin, DesignBlockPin value)
 {
   const auto write = _context.writeGuard();
   updateBlockPinValue(pin, std::move(value));
@@ -284,12 +242,10 @@ bool FloorplanService::destroyBlockPin(DesignBlockPinId pin)
   if (!netlist.contains(pin)) {
     return false;
   }
-  const auto term = netlist.blockPin(pin).term;
   const std::array replacements{designBlockPinOwner(pin)};
   if (!netlist.destroyBlockPin(pin)) {
     throw std::logic_error("prepared block pin disappeared during physical-port deletion");
   }
-  invalidateBlockTermBounds(term);
   notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kPinAccess,
               {}, {}, replacements);
   return true;
@@ -298,14 +254,14 @@ bool FloorplanService::destroyBlockPin(DesignBlockPinId pin)
 std::vector<DesignBlockPinId> FloorplanService::replaceSelectedBlockPinPorts(
     DesignBlockTermId term,
     std::span<const DesignBlockPinId> retired,
-    std::vector<DesignBlockPinInput> replacements)
+    std::vector<DesignBlockPin> replacements)
 {
   const auto write = _context.writeGuard();
   return replaceBlockPinPorts(term, retired, std::move(replacements));
 }
 
 std::vector<DesignBlockPinId> FloorplanService::replaceAllBlockPinPorts(DesignBlockTermId term,
-                                                                          std::vector<DesignBlockPinInput> replacements)
+                                                                          std::vector<DesignBlockPin> replacements)
 {
   const auto write = _context.writeGuard();
   const auto& netlist = design().netlistStorage();
@@ -314,14 +270,11 @@ std::vector<DesignBlockPinId> FloorplanService::replaceAllBlockPinPorts(DesignBl
   return replaceBlockPinPorts(term, retired, std::move(replacements));
 }
 
-void FloorplanService::updateBlockPinValue(DesignBlockPinId pin, DesignBlockPinInput value)
+void FloorplanService::updateBlockPinValue(DesignBlockPinId pin, DesignBlockPin value)
 {
   const auto write = _context.writeGuard();
   auto& netlist = design().netlistStorage();
-  const auto term = netlist.blockPin(pin).term;
   netlist.updateBlockPin(pin, std::move(value));
-  invalidateBlockPinBounds(pin);
-  invalidateBlockTermBounds(term);
   const std::array replacements{designBlockPinOwner(pin)};
   notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kPinAccess,
               {}, {}, replacements);
@@ -329,7 +282,7 @@ void FloorplanService::updateBlockPinValue(DesignBlockPinId pin, DesignBlockPinI
 
 std::vector<DesignBlockPinId> FloorplanService::replaceBlockPinPorts(DesignBlockTermId term,
                                                                        std::span<const DesignBlockPinId> retired,
-                                                                       std::vector<DesignBlockPinInput> replacements)
+                                                                       std::vector<DesignBlockPin> replacements)
 {
   const auto write = _context.writeGuard();
   std::vector<GeometryOwner> owner_replacements;
@@ -339,7 +292,6 @@ std::vector<DesignBlockPinId> FloorplanService::replaceBlockPinPorts(DesignBlock
   }
 
   auto ids = design().netlistStorage().replaceBlockPins(term, retired, std::move(replacements));
-  invalidateBlockTermBounds(term);
   notifyAfter(DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry | DatabaseChangeDomain::kPinAccess,
               {}, {}, owner_replacements);
   return ids;
@@ -358,7 +310,7 @@ void FloorplanService::setInstanceHalo(DesignInstanceId instance, DesignInstance
     value.flags &= ~DesignInstanceFlag::kHaloSoft;
   }
   netlist.updateInstance(instance, std::move(value));
-  invalidateInstanceBounds(instance);
+  design().designRegistry().markGeometryChanged();
   const std::array instances{instance};
   notifyAfter(DatabaseChangeDomain::kInstances | DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry, instances);
 }
@@ -371,7 +323,7 @@ void FloorplanService::clearInstanceHalo(DesignInstanceId instance)
   value.halo = {};
   value.flags &= ~(DesignInstanceFlag::kHasHalo | DesignInstanceFlag::kHaloSoft);
   netlist.updateInstance(instance, std::move(value));
-  invalidateInstanceBounds(instance);
+  design().designRegistry().markGeometryChanged();
   const std::array instances{instance};
   notifyAfter(DatabaseChangeDomain::kInstances | DatabaseChangeDomain::kFloorplan | DatabaseChangeDomain::kGeometry, instances);
 }

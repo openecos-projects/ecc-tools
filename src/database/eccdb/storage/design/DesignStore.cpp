@@ -5,7 +5,6 @@
 
 #include <stdexcept>
 
-#include "common/GeometryBounds.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "design/routing/component/RoutingComponents.h"
 #include "design/global/model/DesignGlobalComponents.h"
@@ -22,18 +21,14 @@ DesignRootId createRoot(DesignRegistry& registry)
 
 }  // namespace
 
-DesignStore::DesignStore(const TechRegistry& tech_registry, const LibraryRegistry& library_registry,
-                         const GeometryRegistry* tech_geometry_registry)
+DesignStore::DesignStore(const TechRegistry& tech_registry, const LibraryRegistry& library_registry)
     : _tech_registry(tech_registry),
       _library_registry(library_registry),
       _root(createRoot(_registry)),
       _global(_registry, _root),
       _floorplan(_registry, _tech_registry, _library_registry, _root),
-      _routing(_registry, _tech_registry, tech_geometry_registry),
+      _routing(_registry, _tech_registry),
       _netlist(_registry, _tech_registry, _library_registry, _routing),
-      _geometry(_routing),
-      _geometry_index(*this),
-      _geometry_overview(*this),
       _instance_index(*this),
       _guides(_registry, _tech_registry),
       _pin_access(_registry, _tech_registry, _library_registry, _netlist, _root),
@@ -54,9 +49,8 @@ void DesignStore::resetForBinaryLoad()
 {
   const auto write = writeGuard();
   _registry.markInstanceChanged({});
-  _routing.clearGeometry();
   _registry.registry() = DesignRegistry::registry_type{};
-  _netlist.validateRestoredInstancePins();
+  _netlist.rebuildInstanceTerms();
   _root = {};
   _global.rebindRoot(_root);
   _floorplan.rebindRoot(_root);
@@ -88,26 +82,23 @@ void DesignStore::bindBinaryLoadedRoot()
   _netlist.rebuildSpecialNetWildcards();
   _routing.rebuildWireIndex();
   _routing.markGeometryChanged();
-  // GeometryBounds is a rebuildable runtime component and is intentionally
-  // absent from the binary schema. Reattach it to restored design entities so
-  // subsequent edits and queries can use the same component contract as newly
-  // created objects.
-  auto& objects = _registry.registry();
-  const auto attach = [&objects](auto view) {
-    for (const auto entity : view) {
-      static_cast<void>(objects.get_or_emplace<GeometryBounds>(entity));
-    }
-  };
-  attach(objects.view<DesignInstance>());
-  attach(objects.view<DesignBlockTerm>());
-  attach(objects.view<DesignBlockPin>());
-  attach(objects.view<DesignNet>());
-  attach(objects.view<DesignWire>());
-  _routing.validateRestoredRoutingState();
-  _geometry.validateRestoredState();
-  _guides.validateRestoredState();
-  _netlist.validateRestoredInstancePins();
+  _netlist.rebuildInstanceTerms();
   _constraints.rebuildInstanceReferences();
+  _fills.rebuildSourceOrder();
+}
+
+void DesignStore::validate() const
+{
+  const auto read = freezeReads();
+  _global.validateRestoredDieArea();
+  _floorplan.validateRestoredCoreArea();
+  _netlist.validateRestoredInstances();
+  _netlist.validateRestoredBlockPins();
+  _routing.validateRestoredRoutingState();
+  _guides.validateRestoredState();
+  _netlist.validateRestoredInstanceTerms();
+  _constraints.validateRestoredState();
+  _fills.validateRestoredState();
   _pin_access.validateRestoredState();
 }
 

@@ -6,7 +6,7 @@
 #include <cstdint>
 
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/overlap_layer/model/OverlapLayerComponents.h"
 
 namespace eccdb {

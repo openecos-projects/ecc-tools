@@ -3,6 +3,7 @@
 
 #include "tech/via_master/storage/ViaMasterStorage.h"
 
+#include <optional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,7 @@
 #include "tech/masterslice_layer/model/MastersliceLayerComponents.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
+#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
 namespace eccdb {
 
@@ -33,18 +35,14 @@ TechViaMasterId TechViaMasterStorage::createFixedViaMaster(TechViaMaster master,
 {
   validateMaster(master);
   validateGeometryInput(shapes);
+  auto geometry = makeViaGeometry(std::move(shapes));
   const auto entity = _registry.create();
   const TechViaMasterId id{entity};
-  TechViaGeometry geometry;
   try {
     _registry.emplace<TechViaMaster>(entity, std::move(master));
-    geometry = storeGeometry(id, std::move(shapes));
-    _registry.emplace<TechViaGeometry>(entity, geometry);
+    _registry.emplace<TechViaGeometry>(entity, std::move(geometry));
     return id;
   } catch (...) {
-    _geometry.destroy(geometry.bottom_geometry);
-    _geometry.destroy(geometry.cut_geometry);
-    _geometry.destroy(geometry.top_geometry);
     if (_registry.valid(entity)) {
       _registry.destroy(entity);
     }
@@ -58,19 +56,15 @@ TechViaMasterId TechViaMasterStorage::createGeneratedViaMaster(TechViaMaster mas
   validateMaster(master);
   validateGenerated(generated, shapes);
   validateGeometryInput(shapes);
+  auto geometry = makeViaGeometry(std::move(shapes));
   const auto entity = _registry.create();
   const TechViaMasterId id{entity};
-  TechViaGeometry geometry;
   try {
     _registry.emplace<TechViaMaster>(entity, std::move(master));
-    geometry = storeGeometry(id, std::move(shapes));
-    _registry.emplace<TechViaGeometry>(entity, geometry);
+    _registry.emplace<TechViaGeometry>(entity, std::move(geometry));
     _registry.emplace<TechGeneratedViaMaster>(entity, std::move(generated));
     return id;
   } catch (...) {
-    _geometry.destroy(geometry.bottom_geometry);
-    _geometry.destroy(geometry.cut_geometry);
-    _geometry.destroy(geometry.top_geometry);
     if (_registry.valid(entity)) {
       _registry.destroy(entity);
     }
@@ -173,144 +167,47 @@ const TechGeneratedViaMaster& TechViaMasterStorage::generatedViaMaster(TechViaMa
   return _registry.get<TechGeneratedViaMaster>(id.entity());
 }
 
-TechViaGeometry& TechViaMasterStorage::geometry(TechViaMasterId id)
-{
-  ensureViaMaster(id);
-  return _registry.get<TechViaGeometry>(id.entity());
-}
-
 const TechViaGeometry& TechViaMasterStorage::geometry(TechViaMasterId id) const
 {
   ensureViaMaster(id);
   return _registry.get<TechViaGeometry>(id.entity());
 }
 
-std::vector<Rect> TechViaMasterStorage::bottomRects(TechViaMasterId id) const
-{
-  std::vector<Rect> result;
-  for (const auto shape : geometry(id).bottom_geometry) {
-    if (_geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kRectangle) {
-      result.push_back(_geometry.rectangle(shape).rectangle);
-    }
-  }
-  return result;
-}
-
-std::vector<Rect> TechViaMasterStorage::cutRects(TechViaMasterId id) const
-{
-  std::vector<Rect> result;
-  for (const auto shape : geometry(id).cut_geometry) {
-    if (_geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kRectangle) {
-      result.push_back(_geometry.rectangle(shape).rectangle);
-    }
-  }
-  return result;
-}
-
-std::vector<Rect> TechViaMasterStorage::topRects(TechViaMasterId id) const
-{
-  std::vector<Rect> result;
-  for (const auto shape : geometry(id).top_geometry) {
-    if (_geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kRectangle) {
-      result.push_back(_geometry.rectangle(shape).rectangle);
-    }
-  }
-  return result;
-}
-
-uint32_t TechViaMasterStorage::bottomPolygonCount(TechViaMasterId id) const
-{
-  uint32_t result = 0;
-  for (const auto shape : geometry(id).bottom_geometry) {
-    result += _geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kPolygon;
-  }
-  return result;
-}
-
-uint32_t TechViaMasterStorage::cutPolygonCount(TechViaMasterId id) const
-{
-  uint32_t result = 0;
-  for (const auto shape : geometry(id).cut_geometry) {
-    result += _geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kPolygon;
-  }
-  return result;
-}
-
-uint32_t TechViaMasterStorage::topPolygonCount(TechViaMasterId id) const
-{
-  uint32_t result = 0;
-  for (const auto shape : geometry(id).top_geometry) {
-    result += _geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kPolygon;
-  }
-  return result;
-}
-
-std::span<const Point> TechViaMasterStorage::bottomPolygonPoints(TechViaMasterId id, uint32_t polygon_index) const
-{
-  for (const auto shape : geometry(id).bottom_geometry) {
-    if (_geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kPolygon && polygon_index-- == 0) {
-      return _geometry.polygonPoints(shape);
-    }
-  }
-  throw std::out_of_range("invalid bottom polygon index");
-}
-
-std::span<const Point> TechViaMasterStorage::cutPolygonPoints(TechViaMasterId id, uint32_t polygon_index) const
-{
-  for (const auto shape : geometry(id).cut_geometry) {
-    if (_geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kPolygon && polygon_index-- == 0) {
-      return _geometry.polygonPoints(shape);
-    }
-  }
-  throw std::out_of_range("invalid cut polygon index");
-}
-
-std::span<const Point> TechViaMasterStorage::topPolygonPoints(TechViaMasterId id, uint32_t polygon_index) const
-{
-  for (const auto shape : geometry(id).top_geometry) {
-    if (_geometry.geometryRegistry().shape(shape).kind == GeometryShapeKind::kPolygon && polygon_index-- == 0) {
-      return _geometry.polygonPoints(shape);
-    }
-  }
-  throw std::out_of_range("invalid top polygon index");
-}
-
 uint32_t TechViaMasterStorage::shapeCount(TechViaMasterId id) const
 {
   const auto& shapes = geometry(id);
-  const auto count = static_cast<uint64_t>(shapes.bottom_geometry.size()) + shapes.cut_geometry.size() + shapes.top_geometry.size();
+  const auto count = static_cast<uint64_t>(shapes.bottom_geometry.rects.size() + shapes.bottom_geometry.polygons.size())
+                     + shapes.cut_geometry.rects.size() + shapes.cut_geometry.polygons.size()
+                     + shapes.top_geometry.rects.size() + shapes.top_geometry.polygons.size();
   if (count > std::numeric_limits<uint32_t>::max()) {
     throw std::overflow_error("too many shapes in tech via master");
   }
   return static_cast<uint32_t>(count);
 }
 
-TechViaGeometry TechViaMasterStorage::storeGeometry(TechViaMasterId owner, TechViaMasterShapeInput shapes)
+TechViaGeometry makeViaGeometry(TechViaMasterShapeInput shapes)
 {
   normalizeAndValidateRects(shapes.bottom_geometry.rects, "bottom");
   normalizeAndValidateRects(shapes.cut_geometry.rects, "cut");
   normalizeAndValidateRects(shapes.top_geometry.rects, "top");
 
-  std::vector<GeometryShapeId> created;
-  try {
-    TechViaGeometry geometry;
-    geometry.bottom_layer = shapes.bottom_layer;
-    geometry.bottom_geometry = _geometry.append(GeometryOwner::from(GeometryOwnerDomain::kTechnologyVia, owner), shapes.bottom_geometry);
-    created.insert(created.end(), geometry.bottom_geometry.begin(), geometry.bottom_geometry.end());
-    geometry.cut_layer = shapes.cut_layer;
-    geometry.cut_geometry = _geometry.append(GeometryOwner::from(GeometryOwnerDomain::kTechnologyVia, owner), shapes.cut_geometry);
-    created.insert(created.end(), geometry.cut_geometry.begin(), geometry.cut_geometry.end());
-    geometry.top_layer = shapes.top_layer;
-    geometry.top_geometry = _geometry.append(GeometryOwner::from(GeometryOwnerDomain::kTechnologyVia, owner), shapes.top_geometry);
-    created.insert(created.end(), geometry.top_geometry.begin(), geometry.top_geometry.end());
-    geometry.bounding_box = _geometry.bounds(geometry.bottom_geometry)
-                                .united(_geometry.bounds(geometry.cut_geometry))
-                                .united(_geometry.bounds(geometry.top_geometry));
-    return geometry;
-  } catch (...) {
-    _geometry.destroy(created);
-    throw;
+  TechViaGeometry geometry{.bottom_layer = shapes.bottom_layer,
+                           .bottom_geometry = std::move(shapes.bottom_geometry),
+                           .cut_layer = shapes.cut_layer,
+                           .cut_geometry = std::move(shapes.cut_geometry),
+                           .top_layer = shapes.top_layer,
+                           .top_geometry = std::move(shapes.top_geometry)};
+  std::optional<Rect> bounds;
+  const auto include = [&bounds](Rect rect) { bounds = bounds ? bounds->united(rect) : rect; };
+  for (const auto* group : {&geometry.bottom_geometry, &geometry.cut_geometry, &geometry.top_geometry}) {
+    for (const auto rect : group->rects) include(rect);
+    for (const auto& polygon : group->polygons) {
+      polygon.validate();
+      include(polygon.bounds());
+    }
   }
+  geometry.bounding_box = bounds.value_or(Rect{});
+  return geometry;
 }
 
 void TechViaMasterStorage::ensureViaMaster(TechViaMasterId id) const

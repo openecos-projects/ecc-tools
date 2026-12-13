@@ -14,12 +14,14 @@
 #include <vector>
 
 #include "context/DatabaseContext.h"
-#include "design/common/DesignTypes.h"
+#include "design/DesignIds.h"
+#include "design/Orientation.h"
+#include "design/routing/component/ShapeHandle.h"
 #include "design/guide/model/GuideComponents.h"
 #include "design/pin_access/model/PinAccessComponents.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "design/via/component/ViaComponents.h"
-#include "tech/common/TechLayerIds.h"
+#include "design/routing/via/ViaComponents.h"
+#include "tech/TechIds.h"
 #include "tech/via_master/model/ViaMasterComponents.h"
 
 namespace eccdb {
@@ -121,10 +123,10 @@ class RoutingService
   [[nodiscard]] const DesignStore& design() const noexcept;
 
   // Design-local VIA definitions.
-  [[nodiscard]] DesignViaId createVia(DesignViaInput via);
+  [[nodiscard]] DesignViaId createVia(DesignVia via);
   [[nodiscard]] DesignViaId findVia(std::string_view name) const;
   [[nodiscard]] const DesignVia& via(DesignViaId id) const;
-  void updateVia(DesignViaId id, DesignViaInput via);
+  void updateVia(DesignViaId id, DesignVia via);
   [[nodiscard]] bool destroyVia(DesignViaId id);
 
   // A wire owns its compact primitives. Their handles remain stable through
@@ -134,17 +136,25 @@ class RoutingService
   [[nodiscard]] bool contains(DesignWireId id) const;
   [[nodiscard]] const DesignWire& wire(DesignWireId id) const;
 
-  [[nodiscard]] ShapeHandle createShape(DesignWireId wire,
+  [[nodiscard]] DesignRouteShapeId createShape(DesignWireId wire,
                                              DesignRouteShape shape,
                                              std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  void updateShape(ShapeHandle id,
+  void updateShape(DesignRouteShapeId id,
                    DesignRouteShape shape,
                    std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  [[nodiscard]] bool destroyShape(ShapeHandle id);
-  [[nodiscard]] bool contains(ShapeHandle id) const;
-  [[nodiscard]] DesignRouteShape shape(ShapeHandle id) const;
-  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(ShapeHandle id) const;
-  [[nodiscard]] Rect shapeBoundingBox(ShapeHandle id) const;
+  [[nodiscard]] bool destroyShape(DesignRouteShapeId id);
+  [[nodiscard]] bool contains(DesignRouteShapeId id) const;
+  [[nodiscard]] DesignRouteShape shape(DesignRouteShapeId id) const;
+  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(DesignRouteShapeId id) const;
+  [[nodiscard]] Rect shapeBoundingBox(DesignRouteShapeId id) const;
+
+  // Source-only movement. Callers may preview under a read freeze. Commit
+  // revalidates every target before publishing a single change for the batch.
+  [[nodiscard]] Rect previewTranslation(RouteTranslation move) const;
+  void translateRoutes(std::span<const RouteTranslation> moves);
+
+  // Remove an independently stored SPECIALNET record.
+  [[nodiscard]] bool destroyNetShape(DesignNetId net, DesignNetShapeId id);
 
   // Adapter projection for ordinary DEF NETS. Snapshot needs only canonical
   // design data. Replacement additionally requires the context TechStore to
@@ -166,8 +176,7 @@ class RoutingService
 
   // Global-route guides and track-assignment results are Net-owned geometry.
   [[nodiscard]] bool hasGuides(DesignNetId net) const;
-  [[nodiscard]] std::span<const GeometryShapeId> guides(DesignNetId net) const;
-  [[nodiscard]] const DesignRouteGuide& guide(GeometryShapeId id) const;
+  [[nodiscard]] std::span<const DesignRouteGuide> guides(DesignNetId net) const;
   void replaceGuides(DesignNetId net, std::vector<DesignRouteGuide> guides);
   void clearGuides(DesignNetId net);
   // Guide updates invalidate old TA. A combined stage replacement preserves
@@ -177,8 +186,7 @@ class RoutingService
                          std::vector<DesignTrackAssignmentShape> assignments);
 
   [[nodiscard]] bool hasTrackAssignments(DesignNetId net) const;
-  [[nodiscard]] std::span<const GeometryShapeId> trackAssignments(DesignNetId net) const;
-  [[nodiscard]] const DesignTrackAssignmentShape& trackAssignment(GeometryShapeId id) const;
+  [[nodiscard]] std::span<const DesignTrackAssignmentShape> trackAssignments(DesignNetId net) const;
   void replaceTrackAssignments(DesignNetId net, std::vector<DesignTrackAssignmentShape> assignments);
   void appendTrackAssignments(DesignNetId net, std::vector<DesignTrackAssignmentShape> assignments);
   void clearTrackAssignments(DesignNetId net);
@@ -209,30 +217,30 @@ class RoutingService
 
   // Trace compatibility for dbBTerm + port ordinal addressing. Both forms
   // delegate to the same DesignPinAccessStorage data.
-  [[nodiscard]] bool hasIoPinPortCandidateGroup(DesignIoPinId pin, uint32_t port_index, uint32_t group_index) const;
-  [[nodiscard]] std::span<const DesignPinAccessCandidateGroup> ioPinPortCandidateGroups(DesignIoPinId pin,
+  [[nodiscard]] bool hasIoPinPortCandidateGroup(DesignBlockTermId pin, uint32_t port_index, uint32_t group_index) const;
+  [[nodiscard]] std::span<const DesignPinAccessCandidateGroup> ioPinPortCandidateGroups(DesignBlockTermId pin,
                                                                                             uint32_t port_index) const;
-  [[nodiscard]] const DesignPinAccessCandidateGroup& ioPinPortCandidateGroup(DesignIoPinId pin,
+  [[nodiscard]] const DesignPinAccessCandidateGroup& ioPinPortCandidateGroup(DesignBlockTermId pin,
                                                                                 uint32_t port_index,
                                                                                 uint32_t group_index) const;
-  void setIoPinPortCandidateGroup(DesignIoPinId pin,
+  void setIoPinPortCandidateGroup(DesignBlockTermId pin,
                                   uint32_t port_index,
                                   uint32_t group_index,
                                   std::vector<DesignPinAccessPoint> points);
-  void appendIoPinPortCandidatePoints(DesignIoPinId pin,
+  void appendIoPinPortCandidatePoints(DesignBlockTermId pin,
                                       uint32_t port_index,
                                       uint32_t group_index,
                                       std::vector<DesignPinAccessPoint> points);
-  [[nodiscard]] bool clearIoPinPortCandidateGroup(DesignIoPinId pin, uint32_t port_index, uint32_t group_index);
-  [[nodiscard]] bool clearIoPinPortCandidateGroups(DesignIoPinId pin, uint32_t port_index);
+  [[nodiscard]] bool clearIoPinPortCandidateGroup(DesignBlockTermId pin, uint32_t port_index, uint32_t group_index);
+  [[nodiscard]] bool clearIoPinPortCandidateGroups(DesignBlockTermId pin, uint32_t port_index);
 
   void setInstancePinAccessGroup(DesignInstanceId instance, uint32_t group_index);
   [[nodiscard]] std::optional<uint32_t> instancePinAccessGroup(DesignInstanceId instance) const;
   [[nodiscard]] bool clearInstancePinAccessGroup(DesignInstanceId instance);
 
-  void setPreferredInstancePinAccess(DesignInstancePinId pin, std::vector<DesignPreferredPinAccessRef> preferences);
-  [[nodiscard]] std::span<const DesignPreferredPinAccessRef> preferredInstancePinAccess(DesignInstancePinId pin) const;
-  [[nodiscard]] bool clearPreferredInstancePinAccess(DesignInstancePinId pin);
+  void setPreferredInstancePinAccess(DesignInstanceTermId pin, std::vector<DesignPreferredPinAccessRef> preferences);
+  [[nodiscard]] std::span<const DesignPreferredPinAccessRef> preferredInstancePinAccess(DesignInstanceTermId pin) const;
+  [[nodiscard]] bool clearPreferredInstancePinAccess(DesignInstanceTermId pin);
   void replacePinAccess(DesignPinAccessUpdate update);
 
  private:
@@ -240,11 +248,11 @@ class RoutingService
   void notifyBefore(DatabaseChangeDomain domains,
                     std::span<const DesignInstanceId> instances = {},
                     std::span<const DesignNetId> nets = {},
-                    std::span<const GeometryShapeId> shapes = {}) noexcept;
+                    std::span<const DesignRouteShapeId> shapes = {}) noexcept;
   void notifyAfter(DatabaseChangeDomain domains,
                    std::span<const DesignInstanceId> instances = {},
                    std::span<const DesignNetId> nets = {},
-                   std::span<const GeometryShapeId> shapes = {},
+                   std::span<const DesignRouteShapeId> shapes = {},
                    std::span<const GeometryOwner> geometry_replacements = {}) noexcept;
 
   DatabaseContext& _context;

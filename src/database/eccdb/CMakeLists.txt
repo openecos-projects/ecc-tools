@@ -113,6 +113,8 @@ set_target_properties(eccdb_core_shared PROPERTIES
   EXPORT_NAME internal_core OUTPUT_NAME eccdb_core VERSION 1.0.0 SOVERSION 1)
 eccdb_storage_target(eccdb_core_shared)
 target_link_libraries(eccdb_core_shared PUBLIC eccdb_entt eccdb_boost_pfr)
+find_package(Threads REQUIRED)
+target_link_libraries(eccdb_core_shared PRIVATE Threads::Threads)
 
 function(eccdb_core_module target)
   add_library(${target}_objects OBJECT ${ARGN})
@@ -134,9 +136,6 @@ target_link_libraries(eccdb_core INTERFACE eccdb_core_shared)
 # meaningful in the full ecc-tools build, where the corresponding Operation
 # targets are provided later by src/operation; the adaptor CMake file keeps
 # those target names as explicit link dependencies.
-if(NOT ECCDB_STANDALONE)
-  add_subdirectory(replay)
-endif()
 add_subdirectory(adapters)
 
 find_package(ZLIB REQUIRED)
@@ -144,7 +143,6 @@ add_subdirectory(io/binary)
 add_subdirectory(io/lef)
 add_subdirectory(io/def)
 add_subdirectory(io/gds)
-add_subdirectory(io/thumbnail)
 add_subdirectory(io/tcl)
 add_subdirectory(io/verilog)
 add_subdirectory(session)
@@ -162,10 +160,7 @@ foreach(_target IN LISTS _eccdb_modules)
   endif()
 endforeach()
 target_compile_definitions(eccdb_core_shared PUBLIC ECCDB_DESIGN_ENTITY_BITS=${ECCDB_DESIGN_ENTITY_BITS})
-target_include_directories(eccdb_core_shared PUBLIC
-  $<BUILD_INTERFACE:${ECCDB_SOURCE_DIR}/io/thumbnail>)
 target_link_libraries(eccdb_core_shared PRIVATE ZLIB::ZLIB ecc_gds_writer EccDBV3::xxhash)
-target_link_libraries(eccdb_thumbnail INTERFACE $<BUILD_INTERFACE:ZLIB::ZLIB>)
 foreach(_dependency IN ITEMS lef def verilog EccDBV3::zstd)
   if(TARGET ${_dependency})
     target_link_libraries(eccdb_core_shared PRIVATE ${_dependency})
@@ -179,7 +174,6 @@ if(UNIX AND NOT APPLE)
   set_target_properties(eccdb_core_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
 endif()
 
-add_subdirectory(viewer)
 add_subdirectory(bindings/c)
 
 add_library(eccdb_sdk INTERFACE)
@@ -205,7 +199,6 @@ if(ECCDB_BUILD_TESTS)
   if(TARGET eccdb_lef_import)
     add_subdirectory(tests/io/lef)
   endif()
-  add_subdirectory(tests/io/thumbnail)
   add_subdirectory(tests/unit/geometry)
   add_subdirectory(tests/unified_geometry)
   add_subdirectory(tests/unit/design)
@@ -243,7 +236,6 @@ set(_eccdb_database_targets
   eccdb_library
   eccdb_service
   eccdb_database_owner
-  eccdb_viewer
   eccdb_tech_database
 )
 foreach(_target IN ITEMS
@@ -269,7 +261,7 @@ set(ECCDB_INSTALL_CMAKEDIR
     CACHE STRING "Install directory for the EccDB CMake package")
 
 set(_eccdb_export_targets
-  eccdb_core_shared eccdb_core eccdb_entt eccdb_boost_pfr eccdb_viewer eccdb_sdk ${_eccdb_modules})
+  eccdb_core_shared eccdb_core eccdb_entt eccdb_boost_pfr eccdb_sdk ${_eccdb_modules})
 
 # Licenses accompany both the native SDK and the Python runtime wheel.
 if(ECCDB_INSTALL_SDK)
@@ -334,21 +326,19 @@ foreach(_eccdb_io_header_dir IN ITEMS binary lef def gds tcl verilog)
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
       PATTERN "DefExportWriter.h" EXCLUDE
       PATTERN "DefImportContext.h" EXCLUDE
+      PATTERN "GzipDef.h" EXCLUDE
       PATTERN "LefImport.h" EXCLUDE
       PATTERN "LefLibraryImportState.h" EXCLUDE
       PATTERN "LefTechImportState.h" EXCLUDE
       PATTERN "LefTechPropertyParsing.h" EXCLUDE
-      PATTERN "LegacyViewWriter.h" EXCLUDE
       PATTERN "TechLefWriter.h" EXCLUDE
+      PATTERN "LegacyViewWriter.h" EXCLUDE
   )
 endforeach()
 unset(_eccdb_io_header_dir)
 install(DIRECTORY "${ECCDB_SOURCE_DIR}/index/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/index"
   FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
-)
-install(FILES "${ECCDB_SOURCE_DIR}/viewer/DesignModelAdapter.h"
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/viewer"
 )
 install(DIRECTORY "${ECCDB_ECC_TOOLS_ROOT}/src/third_party/entt/entt/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/eccdb/third_party/entt/entt"

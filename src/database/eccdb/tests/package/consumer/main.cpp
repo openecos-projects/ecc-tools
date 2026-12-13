@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 
-#if __has_include(<entt/entt.hpp>) || __has_include(<boost/pfr.hpp>)
+#if (!ECCDB_SYSTEM_ENTT && __has_include(<entt/entt.hpp>)) || (!ECCDB_SYSTEM_PFR && __has_include(<boost/pfr.hpp>))
 #error "EccDB::sdk leaked a native dependency into a consumer include path"
 #endif
 
 #include <array>
-#include <atomic>
 #include <eccdb/sdk/Sdk.hpp>
 #include <filesystem>
 #include <fstream>
@@ -29,9 +28,9 @@ constexpr bool moveOnly = std::is_nothrow_move_constructible_v<T>&&
 static_assert(moveOnly<Database> && moveOnly<Transaction> && moveOnly<EditSession>);
 static_assert(
     moveOnly<
-        PlacementBatch> && moveOnly<InstanceViewBatch> && moveOnly<GeometryPayloadBatch> && moveOnly<OverviewBatch> && moveOnly<DeltaEvents>);
+        PlacementBatch> && moveOnly<InstanceViewBatch> && moveOnly<DeltaEvents>);
 static_assert(!std::is_convertible_v<NetId, InstanceId> && !InstanceId{}.valid());
-static_assert(ShapeId({0, 1}).valid() && ShapeId({0, 1}) != ShapeId({0, 2}));
+static_assert(InstanceId({0, 1}).valid() && InstanceId({0, 1}) != InstanceId({0, 2}));
 
 void check(bool condition, std::string_view message)
 {
@@ -122,34 +121,12 @@ END DESIGN
 
 constexpr Rect bounds{0, 0, 2000, 2000};
 
-void testGeometry(Database& db, LayerId layer, InstanceId instance)
+void testGeometry(Database& db, InstanceId instance)
 {
   const auto geometry = db.geometry();
-  const auto sample = geometry.queryLayerSample(layer, bounds, 32, 8);
-  check(!sample.empty() && sample.front().valid(), "cold layer sample is empty");
-
-  std::atomic<std::int32_t> cancel{0};
-  const auto prefix = geometry.queryLayerPrefix(layer, bounds, 4, cancel);
-  check(!prefix.ids.empty(), "layer prefix is empty");
-  cancel.store(1);
-  expectError(ECCDB_ERR_CANCELLED, [&] { static_cast<void>(geometry.queryLayerPrefix(layer, bounds, 4, cancel)); });
-
-  check(!geometry.queryLayerShapes(layer, bounds, 8).ids.empty(), "layer shapes are empty");
-  check(geometry.queryLayerShapes(layer, bounds, 0).truncated, "zero-capacity shape query lost truncation");
   const auto instances = geometry.queryInstancesInRect(bounds, 4);
   check(instances.ids.size() == 1 && instances.ids.front() == instance && !instances.truncated, "unexpected instance query");
-  check(geometry.hitTestPoint({450, 300}, 1).has_value(), "routed wire missed by hit test");
-  check(!geometry.hitTestPoint({3000, 3000}, 0), "unexpected shape outside the die");
 
-  auto payload = geometry.exportGeometryPayloadBatch(layer, bounds);
-  check(!payload.headers().empty() && !payload.segments().empty(), "geometry payload is empty");
-  const auto* segments = payload.segments().data();
-  const auto moved = std::move(payload);
-  check(payload.segments().empty() && moved.segments().data() == segments, "geometry move changed its backing storage");
-  auto overview = geometry.exportOverviewBatch(0, layer, bounds);
-  check(!overview.tiles().empty() && overview.lod() == 0, "overview tiles are empty");
-  overview.release();
-  check(overview.tiles().empty(), "released overview still exposes tiles");
 }
 
 DeltaEvents testEditing(Database& db, MasterId master, InstanceId original)
@@ -278,9 +255,8 @@ void testExport(const Database& db, const fs::path& output)
   db.writeGds(output / "output.gds");
   db.writeAbstractLef(output / "output.lef");
   db.writeMacroTcl(output / "output.tcl");
-  db.renderThumbnailPng(output / "output.png", 64, 64);
   check(fs::is_regular_file(output / "output.tcl"), "missing macro placement export");
-  for (const auto* name : {"output.def", "output.v", "output.gds", "output.lef", "output.png"}) {
+  for (const auto* name : {"output.def", "output.v", "output.gds", "output.lef"}) {
     check(fs::file_size(output / name) > 0, name);
   }
 }
@@ -311,7 +287,7 @@ void lifecycle()
     check(master.name == "INV" && master.width == 200 && db.library().masterTermCount(master.id) == 2, "unexpected cell master");
     const auto instance = db.design().findInstance("u0");
     expectError(ECCDB_ERR_INVALID_DB_HANDLE, [&] { static_cast<void>(other.design().getInstance(instance)); });
-    testGeometry(db, layer.id, instance);
+    testGeometry(db, instance);
     events = testEditing(db, master.id, instance);
     placement = testPlacement(db, other, instance);
     db.prepareReadViews();

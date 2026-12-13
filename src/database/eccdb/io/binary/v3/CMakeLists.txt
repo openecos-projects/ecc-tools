@@ -22,7 +22,6 @@ eccdb_core_module(eccdb_binary_v3
   DesignChunks.cpp
   FloorplanChunk.cpp
   PackChunks.cpp
-  RenderChunks.cpp
   RoutingChunk.cpp
   TechLibraryChunks.cpp
 )

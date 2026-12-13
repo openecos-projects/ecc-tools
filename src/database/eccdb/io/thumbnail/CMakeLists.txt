@@ -1,5 +1,0 @@
-find_package(ZLIB REQUIRED)
-eccdb_core_module(eccdb_thumbnail ThumbnailRenderer.cpp)
-target_compile_features(eccdb_thumbnail_objects PUBLIC cxx_std_20)
-target_include_directories(eccdb_thumbnail_objects PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(eccdb_thumbnail_objects PUBLIC ZLIB::ZLIB)

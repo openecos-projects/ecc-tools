@@ -20,6 +20,33 @@
 namespace eccdb {
 namespace {
 
+struct FixtureVia
+{
+  uint32_t point_index;
+  TechViaMasterId tech_via;
+  DesignOrientation orientation = DesignOrientation::kN;
+};
+
+struct FixtureRect
+{
+  uint32_t point_index;
+  Rect delta;
+};
+
+struct FixturePath
+{
+  TechRoutingLayerId layer;
+  uint32_t flags = 0;
+  int32_t width = 0;
+  uint32_t mask = 0;
+  std::string taper_rule;
+  std::string shape;
+  int32_t style = 0;
+  std::vector<DesignWirePoint> points;
+  std::vector<FixtureVia> vias;
+  std::vector<FixtureRect> rectangles;
+};
+
 class RoutingRouteServiceTest : public testing::Test
 {
  protected:
@@ -50,7 +77,7 @@ class RoutingRouteServiceTest : public testing::Test
   }
 
   [[nodiscard]] DesignWireId addWireFor(DesignNetId target, DesignWireStatus status,
-                                         std::vector<DesignWirePath> paths, std::string shield_net = {})
+                                         std::vector<FixturePath> paths, std::string shield_net = {})
   {
     auto& routing = design.routingStorage();
     const auto wire = routing.createWire(
@@ -74,7 +101,7 @@ class RoutingRouteServiceTest : public testing::Test
           shape.source_path = static_cast<uint32_t>(path_index);
           static_cast<void>(routing.createShape(wire, std::move(shape), make_attributes()));
         };
-        auto exit_layer = [&](const DesignWireVia& via, TechRoutingLayerId current) {
+        auto exit_layer = [&](const FixtureVia& via, TechRoutingLayerId current) {
           if (!via.tech_via) {
             return current;
           }
@@ -119,7 +146,7 @@ class RoutingRouteServiceTest : public testing::Test
               add_shape(DesignRouteShape{.layer = current_layer,
                                          .flags = path.flags,
                                          .geometry = DesignRouteVia{.origin = path.points[point_index],
-                                                                    .via = via,
+                                                                    .via = {.tech_via = via.tech_via, .orientation = via.orientation},
                                                                     .exit_layer = next_layer}});
               current_layer = next_layer;
             }
@@ -133,7 +160,7 @@ class RoutingRouteServiceTest : public testing::Test
     }
   }
 
-  [[nodiscard]] DesignWireId addWire(DesignWireStatus status, std::vector<DesignWirePath> paths, std::string shield_net = {})
+  [[nodiscard]] DesignWireId addWire(DesignWireStatus status, std::vector<FixturePath> paths, std::string shield_net = {})
   {
     return addWireFor(net, status, std::move(paths), std::move(shield_net));
   }
@@ -155,7 +182,7 @@ TEST_F(RoutingRouteServiceTest, ReadsSegmentViaPatchWithLayerTransitions)
 {
   const auto wire = addWire(
       DesignWireStatus::kRouted,
-      {DesignWirePath{.layer = m1,
+      {FixturePath{.layer = m1,
                       .points = {DesignWirePoint{.position = {0, 0},
                                                   .flags = DesignWirePointFlag::kHasExtension,
                                                   .extension = 4},
@@ -203,10 +230,10 @@ TEST_F(RoutingRouteServiceTest, ReadsSegmentViaPatchWithLayerTransitions)
 TEST_F(RoutingRouteServiceTest, ReplacesOnlyRoutedWiresAndCanonicalizesMixedShapes)
 {
   const auto fixed = addWire(DesignWireStatus::kFixed,
-                             {DesignWirePath{.layer = m1,
+                             {FixturePath{.layer = m1,
                                              .points = {DesignWirePoint{.position = {0, 20}}, DesignWirePoint{.position = {30, 20}}}}});
   const auto old_routed = addWire(DesignWireStatus::kRouted,
-                                  {DesignWirePath{.layer = m1,
+                                  {FixturePath{.layer = m1,
                                                   .points = {DesignWirePoint{.position = {0, 0}}, DesignWirePoint{.position = {10, 0}}}}});
 
   const std::vector<RouteShape> replacement_shapes{
@@ -258,11 +285,11 @@ TEST_F(RoutingRouteServiceTest, RejectsLateInvalidReplacementWithoutLeakingStage
 {
   auto& routing = design.routingStorage();
   const auto fixed = addWire(DesignWireStatus::kFixed,
-                             {DesignWirePath{.layer = m1,
+                             {FixturePath{.layer = m1,
                                              .points = {DesignWirePoint{.position = {0, 20}},
                                                         DesignWirePoint{.position = {30, 20}}}}});
   const auto routed = addWire(DesignWireStatus::kRouted,
-                              {DesignWirePath{.layer = m1,
+                              {FixturePath{.layer = m1,
                                               .points = {DesignWirePoint{.position = {0, 0}},
                                                          DesignWirePoint{.position = {10, 0}}}}});
   const auto routed_shapes = routing.shapeIds(routed);
@@ -312,7 +339,7 @@ TEST_F(RoutingRouteServiceTest, RejectsLateInvalidReplacementWithoutLeakingStage
 TEST_F(RoutingRouteServiceTest, SuccessfulReplacementAdvancesDefSourcePathForLaterShapeEdits)
 {
   const auto old_wire = addWire(DesignWireStatus::kRouted,
-                                {DesignWirePath{.layer = m1,
+                                {FixturePath{.layer = m1,
                                                 .points = {{.position = {0, 0}}, {.position = {10, 0}}}}});
   const std::vector<RouteShape> replacement{
       RouteSegment{.layer = m1, .begin = {10, 0}, .end = {30, 0}},
@@ -343,12 +370,12 @@ TEST_F(RoutingRouteServiceTest, SuccessfulReplacementAdvancesDefSourcePathForLat
 TEST_F(RoutingRouteServiceTest, PreservesShieldWireMetadataAndLeavesItUntouched)
 {
   const auto shield = addWire(DesignWireStatus::kShield,
-                              {DesignWirePath{.layer = m1,
+                              {FixturePath{.layer = m1,
                                               .points = {DesignWirePoint{.position = {0, 20}},
                                                          DesignWirePoint{.position = {30, 20}}}}},
                               "VSS");
   const auto routed = addWire(DesignWireStatus::kRouted,
-                              {DesignWirePath{.layer = m1,
+                              {FixturePath{.layer = m1,
                                               .points = {DesignWirePoint{.position = {0, 0}},
                                                          DesignWirePoint{.position = {30, 0}}}}});
 
@@ -370,7 +397,7 @@ TEST_F(RoutingRouteServiceTest, PreservesShieldWireMetadataAndLeavesItUntouched)
 TEST_F(RoutingRouteServiceTest, ReplacesRoutedWiresWithDirectShapeInput)
 {
   const auto old_wire = addWire(DesignWireStatus::kRouted,
-                                {DesignWirePath{.layer = m1,
+                                {FixturePath{.layer = m1,
                                                 .points = {{.position = {0, 0}}, {.position = {10, 0}}}}});
   DatabaseContext context{design, &technology};
   RoutingService service{context};
@@ -386,7 +413,7 @@ TEST_F(RoutingRouteServiceTest, PreservesTaperFlagInSnapshotAndReplacement)
 {
   const auto old_wire = addWire(
       DesignWireStatus::kRouted,
-      {DesignWirePath{.layer = m1,
+      {FixturePath{.layer = m1,
                       .flags = DesignWirePathFlag::kTaper,
                       .points = {{.position = {0, 0}}, {.position = {10, 0}}}}});
   DatabaseContext context{design, &technology};
@@ -412,7 +439,7 @@ TEST_F(RoutingRouteServiceTest, RejectsInvalidViaLayerTransition)
   // Shape creation resolves the active layer once, so this invalid reference
   // is rejected at ingestion rather than every subsequent snapshot.
   EXPECT_THROW((void) addWire(DesignWireStatus::kRouted,
-                            {DesignWirePath{.layer = m1,
+                            {FixturePath{.layer = m1,
                                             .points = {DesignWirePoint{.position = {0, 0}}, DesignWirePoint{.position = {20, 0}}},
                                             .vias = {{.point_index = 1u, .tech_via = via23}}}}), std::invalid_argument);
 
@@ -428,7 +455,7 @@ TEST_F(RoutingRouteServiceTest, ReadsUnorderedViasWithStableSameAnchorOrder)
 {
   const auto wire = addWire(
       DesignWireStatus::kRouted,
-      {DesignWirePath{.layer = m1,
+      {FixturePath{.layer = m1,
                       .points = {DesignWirePoint{.position = {0, 0}}, DesignWirePoint{.position = {10, 0}},
                                  DesignWirePoint{.position = {20, 0}}, DesignWirePoint{.position = {30, 0}}},
                       .vias = {{.point_index = 2u, .tech_via = via23, .orientation = DesignOrientation::kS},
@@ -459,7 +486,7 @@ TEST_F(RoutingRouteServiceTest, ReadsUnorderedPatchesWithStableSameAnchorOrder)
 {
   const auto wire = addWire(
       DesignWireStatus::kRouted,
-      {DesignWirePath{.layer = m1,
+      {FixturePath{.layer = m1,
                       .points = {DesignWirePoint{.position = {0, 0}}, DesignWirePoint{.position = {10, 0}},
                                  DesignWirePoint{.position = {20, 0}}, DesignWirePoint{.position = {30, 0}}},
                       .rectangles = {{.point_index = 2u, .delta = {-6, -2, -4, 2}},
@@ -502,9 +529,9 @@ TEST_F(RoutingRouteServiceTest, RejectsTrustedOutOfRangePrimitiveAnchors)
 TEST_F(RoutingRouteServiceTest, ReadsMixedPathsAndResolvesPatchViaAnchorLayers)
 {
   const auto mixed = addWire(DesignWireStatus::kRouted,
-                             {DesignWirePath{.layer = m1,
+                             {FixturePath{.layer = m1,
                                              .points = {DesignWirePoint{.position = {0, 0}}, DesignWirePoint{.position = {20, 0}}}},
-                              DesignWirePath{.layer = m2,
+                              FixturePath{.layer = m2,
                                              .points = {DesignWirePoint{.position = {40, 0}}, DesignWirePoint{.position = {40, 20}}}}});
 
   DatabaseContext context{design, &technology};
@@ -520,7 +547,7 @@ TEST_F(RoutingRouteServiceTest, ReadsMixedPathsAndResolvesPatchViaAnchorLayers)
   const auto ambiguous_wire = addWireFor(
       ambiguous_net,
       DesignWireStatus::kRouted,
-      {DesignWirePath{.layer = m1,
+      {FixturePath{.layer = m1,
                       .points = {DesignWirePoint{.position = {0, 0}}, DesignWirePoint{.position = {20, 0}},
                                  DesignWirePoint{.position = {40, 0}}},
                       .vias = {{.point_index = 2u, .tech_via = via12}, {.point_index = 1u, .tech_via = via12}},

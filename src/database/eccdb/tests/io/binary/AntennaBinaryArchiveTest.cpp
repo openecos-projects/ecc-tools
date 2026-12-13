@@ -16,7 +16,7 @@
 #include "library/LibraryStore.h"
 #include "tech/TechStore.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
-#include "tech/common/TechLayerAntennaComponents.h"
+#include "tech/antenna/TechLayerAntennaComponents.h"
 
 namespace eccdb {
 namespace {

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -18,9 +19,7 @@
 #include "design/DesignRegistry.h"
 #include "design/non_default_rule/component/NonDefaultRuleComponents.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "design/routing/component/WireRouting.h"
-#include "design/via/component/ViaComponents.h"
-#include "geometry/GeometryRegistry.h"
+#include "design/routing/via/ViaComponents.h"
 
 namespace eccdb {
 
@@ -54,23 +53,27 @@ class DesignRoutingStorage
 {
  public:
   using registry_type = DesignRegistry::registry_type;
-  using geometry_registry_type = GeometryRegistry::registry_type;
   // Called synchronously while canonical VIA geometry is borrowed. The
-  // callback must not mutate the design or technology geometry registries.
+  // callback must not mutate the design or technology source records.
   using ViaLayerBoundsVisitor = std::function<void(TechLayerId, Rect)>;
 
-  DesignRoutingStorage(DesignRegistry& design_registry, const TechRegistry& tech_registry,
-                       const GeometryRegistry* tech_geometry_registry = nullptr)
+  struct NetGeometryVisitor
+  {
+    // References borrow the current record from the Net's ordered geometry list.
+    std::function<void(const DesignNetRectangle&)> rectangle;
+    std::function<void(const DesignNetPolygon&)> polygon;
+    std::function<void(const DesignNetVia&)> via;
+  };
+
+  DesignRoutingStorage(DesignRegistry& design_registry, const TechRegistry& tech_registry)
       : _design_registry(design_registry),
         _registry(design_registry.registry()),
-        _tech_registry(tech_registry),
-        _geometry_registry(design_registry.geometryRegistry()),
-        _tech_geometry_registry(tech_geometry_registry)
+        _tech_registry(tech_registry)
   {
   }
 
-  [[nodiscard]] DesignViaId createVia(DesignViaInput via);
-  void updateVia(DesignViaId id, DesignViaInput via);
+  [[nodiscard]] DesignViaId createVia(DesignVia via);
+  void updateVia(DesignViaId id, DesignVia via);
   [[nodiscard]] bool destroyVia(DesignViaId id);
   [[nodiscard]] bool contains(DesignViaId id) const;
   [[nodiscard]] DesignViaId findVia(std::string_view name) const;
@@ -86,19 +89,18 @@ class DesignRoutingStorage
   [[nodiscard]] std::vector<DesignNonDefaultRuleId> nonDefaultRules() const;
 
   [[nodiscard]] DesignWireId createWire(DesignWire wire);
-  [[nodiscard]] ShapeHandle createShape(DesignWireId wire, DesignRouteShape shape,
+  [[nodiscard]] DesignRouteShapeId createShape(DesignWireId wire, DesignRouteShape shape,
                                         std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  void updateShape(ShapeHandle id, DesignRouteShape shape,
+  void updateShape(DesignRouteShapeId id, DesignRouteShape shape,
                    std::optional<DesignRouteShapeAttributes> attributes = std::nullopt);
-  [[nodiscard]] bool destroyShape(ShapeHandle id);
-  [[nodiscard]] bool restoreShape(ShapeHandle id);
-  [[nodiscard]] bool contains(ShapeHandle id) const noexcept;
-  [[nodiscard]] DesignRouteShape shape(ShapeHandle id) const;
-  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(ShapeHandle id) const;
-  [[nodiscard]] static ShapeHandle shapeHandle(DesignWireId wire, uint32_t index) noexcept;
-  [[nodiscard]] static DesignWireId shapeWire(ShapeHandle id) noexcept;
-  [[nodiscard]] std::vector<GeometryShapeId> shapeIds(DesignWireId wire) const;
-  [[nodiscard]] Rect shapeBoundingBox(ShapeHandle id) const;
+  [[nodiscard]] bool destroyShape(DesignRouteShapeId id);
+  [[nodiscard]] bool contains(DesignRouteShapeId id) const noexcept;
+  [[nodiscard]] DesignRouteShape shape(DesignRouteShapeId id) const;
+  [[nodiscard]] const DesignRouteShapeAttributes* shapeAttributes(DesignRouteShapeId id) const;
+  [[nodiscard]] static DesignRouteShapeId shapeHandle(DesignWireId wire, uint32_t index) noexcept;
+  [[nodiscard]] static DesignWireId shapeWire(DesignRouteShapeId id) noexcept;
+  [[nodiscard]] std::vector<DesignRouteShapeId> shapeIds(DesignWireId wire) const;
+  [[nodiscard]] Rect shapeBoundingBox(DesignRouteShapeId id) const;
   [[nodiscard]] int32_t segmentWidth(const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) const;
   [[nodiscard]] std::string_view shieldNet(const DesignWire& wire) const noexcept
   {
@@ -109,17 +111,17 @@ class DesignRoutingStorage
   // no registry lookup or epoch update. createWire publishes the finished wire.
   void appendShape(DesignWire& wire, DesignRouteShape shape,
                    std::optional<DesignRouteShapeAttributes> attributes = std::nullopt) const;
-  void reorderShapes(DesignWireId wire, std::span<const GeometryShapeId> order);
+  [[nodiscard]] std::optional<std::array<TechRoutingLayerId, 2>> viaRoutingLayers(TechViaMasterId tech_via,
+                                                                               DesignViaId design_via) const;
   [[nodiscard]] Rect viaPlacementBounds(TechViaMasterId tech_via, DesignViaId design_via,
                                         Point origin, DesignOrientation orientation) const;
   // Expand one placed VIA shape into physical per-layer primitive bounds.
-  // Returns false for non-VIA geometry or when a technology VIA's separate
-  // canonical geometry registry was not bound by the owning DesignStore.
-  [[nodiscard]] bool forEachViaLayerBounds(ShapeHandle id, const ViaLayerBoundsVisitor& visitor, bool array_envelope = false) const;
-  // Technology geometry is owned by TechStore, not copied into DesignStore.
-  // Rebinding invalidates derived Design geometry views once through the
-  // common epoch; the caller retains lifetime ownership of the registry.
-  void setTechnologyGeometryRegistry(const GeometryRegistry* tech_geometry_registry) noexcept;
+  // Returns false when the source has no resolved VIA geometry.
+  [[nodiscard]] bool forEachViaLayerBounds(DesignRouteShapeId id, const ViaLayerBoundsVisitor& visitor, bool array_envelope = false) const;
+  // Visit every SPECIALNET origin in source order. Envelope mode uses one
+  // cut envelope for each generated VIA placement.
+  [[nodiscard]] bool forEachViaLayerBounds(const DesignNetVia& via, const ViaLayerBoundsVisitor& visitor,
+                                           bool envelope = false) const;
   // Derived BBox indexes use this revision to detect geometry edits.
   [[nodiscard]] uint64_t geometryEpoch() const noexcept { return _design_registry.geometryEpoch(); }
   void markGeometryChanged() noexcept { _design_registry.markGeometryChanged(); }
@@ -154,9 +156,10 @@ class DesignRoutingStorage
 
   [[nodiscard]] bool destroyWire(DesignWireId id);
   [[nodiscard]] bool contains(DesignWireId id) const;
-  [[nodiscard]] DesignWire& wire(DesignWireId id);
   [[nodiscard]] const DesignWire& wire(DesignWireId id) const;
   [[nodiscard]] std::vector<DesignWireId> wires() const;
+  // Archive order preserves the order of Wires within each Net.
+  [[nodiscard]] std::vector<DesignWireId> wiresInNetOrder() const;
   [[nodiscard]] std::vector<DesignWireId> wires(DesignNetId net) const;
   // The returned view is invalidated when this Net's Wire storage changes.
   [[nodiscard]] std::span<const DesignWireId> wireIds(DesignNetId net) const;
@@ -177,23 +180,20 @@ class DesignRoutingStorage
   [[nodiscard]] DesignRoutingStatistics routingStatistics() const;
   void validateRestoredRoutingState() const;
 
-  void setNetGeometry(DesignNetId net, DesignNetGeometry geometry);
-  // Creates the empty relation used by the editable geometry facade.  The
-  // relation is intentionally separate from the geometry entities themselves.
-  DesignNetGeometry& ensureNetGeometry(DesignNetId net);
-  // Mutable relation access for editor operations that remove or reorder a
-  // standalone geometry entity. Unlike ensureNetGeometry this never creates
-  // a relation as a side effect.
-  [[nodiscard]] DesignNetGeometry* netGeometry(DesignNetId net);
+  [[nodiscard]] DesignNetShapeId appendNetShape(DesignNetId net, DesignNetRectangle value);
+  [[nodiscard]] DesignNetShapeId appendNetShape(DesignNetId net, DesignNetPolygon value);
+  [[nodiscard]] DesignNetShapeId appendNetShape(DesignNetId net, DesignNetVia value);
+  [[nodiscard]] bool destroyNetShape(DesignNetId net, DesignNetShapeId id);
+  void clearNetGeometry(DesignNetId net);
+  [[nodiscard]] std::span<const DesignNetGeometryRecord> netShapes(DesignNetId net) const;
   [[nodiscard]] const DesignNetGeometry* netGeometry(DesignNetId net) const;
-  // Remove an empty standalone-geometry relation after the last shape is
-  // deleted. Binary validation treats an empty relation as invalid, so the
-  // editor must drop the relation component instead of retaining a tombstone.
-  bool pruneEmptyNetGeometry(DesignNetId net);
-  // Shared by single-Shape edits and binary restore; never run on read paths.
-  void validateNetShape(const DesignNetRectangle& rectangle) const;
-  void validateNetShape(const DesignNetPolygon& polygon) const;
-  void validateNetShape(const DesignNetVia& via) const;
+
+  using NetWireShapeVisitor = std::function<void(DesignWireId, const DesignWire&, DesignRouteShapeId,
+                                                const DesignRouteShape&, const DesignRouteShapeAttributes*)>;
+  // Visit decoded Wire records and independent SPECIALNET clauses in source
+  // order. Callback data is borrowed and the source may not be mutated.
+  void forEachNetWireShape(DesignNetId net, const NetWireShapeVisitor& visitor) const;
+  void forEachNetGeometry(DesignNetId net, const NetGeometryVisitor& visitor) const;
 
   [[nodiscard]] uint32_t viaCount() const;
   [[nodiscard]] uint32_t nonDefaultRuleCount() const;
@@ -202,23 +202,19 @@ class DesignRoutingStorage
   [[nodiscard]] DesignRegistry& designRegistry() noexcept { return _design_registry; }
   [[nodiscard]] const DesignRegistry& designRegistry() const noexcept { return _design_registry; }
 
-  // Geometry entities have a separate EnTT domain.  The registry is exposed
-  // for binary persistence and GUI/index layers; route code should normally
-  // use the typed create/update/destroy methods above.
-  [[nodiscard]] GeometryRegistry& geometryRegistry() noexcept { return _geometry_registry; }
-  [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _geometry_registry; }
-  void clearGeometry() noexcept
-  {
-    _geometry_registry.registry().clear();
-    markGeometryChanged();
-  }
-
  private:
-  void validateVia(const DesignViaInput& via, DesignViaId ignored = {}) const;
-  void validateVia(const DesignVia& via, DesignViaId id) const;
+  friend class RoutingService;
+  // Called only after the whole batch was checked under the context write guard.
+  void applyTranslations(std::span<const RouteTranslation> moves) noexcept;
+
+  template <class Payload>
+  [[nodiscard]] DesignNetShapeId appendNetPayload(DesignNetId net, Payload value);
+  void validateNetShape(const DesignNetRectangle& rectangle) const;
+  void validateNetShape(const DesignNetPolygon& polygon) const;
+  void validateNetShape(const DesignNetVia& via) const;
+  void validateVia(const DesignVia& via, DesignViaId ignored = {}) const;
   void validateNonDefaultRule(const DesignNonDefaultRule& rule, DesignNonDefaultRuleId ignored = {}) const;
   void normalizeVia(TechRoutingLayerId layer, DesignRouteVia& via) const;
-  [[nodiscard]] TechRoutingLayerId viaExitLayer(TechRoutingLayerId layer, const DesignWireVia& via) const;
   void validateNetGeometry(DesignNetId net, const DesignNetGeometry& geometry) const;
   [[nodiscard]] bool viaNameInUse(std::string_view name, DesignViaId ignored = {}) const;
   [[nodiscard]] bool nonDefaultRuleNameInUse(std::string_view name, DesignNonDefaultRuleId ignored = {}) const;
@@ -226,12 +222,11 @@ class DesignRoutingStorage
   void ensureVia(DesignViaId id) const;
   void ensureNonDefaultRule(DesignNonDefaultRuleId id) const;
   void ensureWire(DesignWireId id) const;
+  [[nodiscard]] DesignWire& mutableWire(DesignWireId id);
 
   DesignRegistry& _design_registry;
   registry_type& _registry;
   const TechRegistry& _tech_registry;
-  GeometryRegistry& _geometry_registry;
-  const GeometryRegistry* _tech_geometry_registry = nullptr;
   entt::dense_map<uint64_t, std::vector<DesignWireId>> _wires_by_net;
 };
 

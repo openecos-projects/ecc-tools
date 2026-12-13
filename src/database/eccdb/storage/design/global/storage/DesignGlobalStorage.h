@@ -4,10 +4,10 @@
 #pragma once
 
 #include <span>
+#include <string_view>
 
 #include "design/DesignRegistry.h"
 #include "design/global/model/DesignGlobalComponents.h"
-#include "geometry/GeometryRegistry.h"
 
 namespace eccdb {
 
@@ -25,19 +25,19 @@ class DesignGlobalStorage
   [[nodiscard]] bool hasInfo() const noexcept;
   [[nodiscard]] const DesignInfo& info() const;
   void setInfo(DesignInfo info);
+  [[nodiscard]] std::string_view defVersion() const noexcept;
+  void setDefVersion(std::string value);
 
   [[nodiscard]] bool hasDieArea() const noexcept;
   [[nodiscard]] const DesignDieArea& dieArea() const;
   [[nodiscard]] std::span<const Point> dieBoundary() const;
   [[nodiscard]] Rect dieBounds() const;
-  void setDieArea(DesignDieAreaInput die_area);
-  [[nodiscard]] GeometryRegistry& geometryRegistry() noexcept { return _design_registry.geometryRegistry(); }
-  [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _design_registry.geometryRegistry(); }
+  void setDieArea(DesignDieArea die_area);
+  void validateRestoredDieArea() const;
 
  private:
   [[nodiscard]] DesignEntity rootEntity() const;
   static void validateInfo(const DesignInfo& info);
-  static Rect validateAndGetDieBounds(std::span<const Point> boundary);
 
   DesignRegistry& _design_registry;
   registry_type& _registry;

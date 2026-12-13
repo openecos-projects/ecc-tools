@@ -16,14 +16,11 @@ Generated ViaMaster entity
 
 `TechGeneratedViaMaster` is optional; its presence distinguishes generated
 VIAs from fixed VIAs. It stores the generation parameters and an optional
-`TechViaRuleGenerateId`. `TechViaGeometry` remains materialized for router,
-DRC, extraction, and UI consumers.
+`TechViaRuleGenerateId`. `TechViaGeometry` stores the source geometry used by
+router, DRC, extraction, and LEF export.
 
-The bottom, CUT, and top shape sets are `GeometryShapeId` vectors in
-`TechViaGeometry`. Each ID resolves to an independent typed rectangle or
-polygon entity in the Tech geometry registry; the component owns only the
-ordered relation. `TechViaMasterShapeInput` remains a transient parser value;
-insertion creates one free EnTT geometry ID per physical primitive.
-
-Geometry entities can be edited or removed independently. There is no append
-only pool, group ordinal, checkpoint, or hidden range backing a handle.
+The bottom, CUT, and top layer clauses each directly own a `PlanarGeometry`
+value containing rectangles and ordered polygons. `TechViaMasterShapeInput`
+uses the same value representation, which storage validates before moving it
+onto the VIA definition. The enclosing `TechViaMasterId` is the stable business
+identity. Per-primitive EnTT geometry identities are not used by consumers.

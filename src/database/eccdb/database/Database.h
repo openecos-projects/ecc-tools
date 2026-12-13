@@ -15,6 +15,7 @@
 namespace eccdb {
 
 class DatabaseContext;
+class ChipSession;
 
 struct ImportDiagnostic
 {
@@ -47,16 +48,18 @@ class Database
                                                          std::string_view top_module = {});
   void writeDef(const std::filesystem::path& file) const;
   void writeBinary(const BinaryFiles& files) const;
+  static void writeBinary(const ChipSession& session, const BinaryFiles& files);
+  [[nodiscard]] std::unique_ptr<ChipSession> takeSession() &&;
   // Borrowed services follow the owned state through moves. Move assignment
   // destroys the target's previous state and invalidates its previous borrows.
   [[nodiscard]] DatabaseContext& context() const;
 
  private:
-  struct State;
-  explicit Database(std::unique_ptr<State> state) noexcept;
-  [[nodiscard]] State& state() const;
+  Database(std::unique_ptr<ChipSession> session, std::vector<ImportDiagnostic> diagnostics) noexcept;
+  [[nodiscard]] ChipSession& session() const;
 
-  std::unique_ptr<State> _state;
+  std::unique_ptr<ChipSession> _session;
+  std::vector<ImportDiagnostic> _diagnostics;
 };
 
 }  // namespace eccdb

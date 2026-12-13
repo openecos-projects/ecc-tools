@@ -11,12 +11,12 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "design/common/DesignGeometryValidation.h"
+#include "design/floorplan/BoundaryValidation.h"
 #include "design/global/model/DesignGlobalComponents.h"
 #include "library/LibraryRegistry.h"
 #include "library/site/model/SiteComponents.h"
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
 namespace eccdb {
@@ -207,6 +207,41 @@ const DesignTrackGrid& DesignFloorplanStorage::trackGrid(DesignTrackGridId id) c
   return _registry.get<const DesignTrackGrid>(id.entity());
 }
 
+void DesignFloorplanStorage::forEachTrackGrid(const TrackGridVisitor& visitor) const
+{
+  if (!visitor) {
+    return;
+  }
+  const auto view = std::as_const(_registry).view<const DesignTrackGrid>();
+  view.each([&visitor](const auto entity, const DesignTrackGrid& grid) {
+    visitor(DesignTrackGridId{entity}, grid);
+  });
+}
+
+void DesignFloorplanStorage::forEachTrackGrid(TechRoutingLayerId layer, const TrackGridVisitor& visitor) const
+{
+  if (!visitor) {
+    return;
+  }
+  const auto view = std::as_const(_registry).view<const DesignTrackGrid>();
+  view.each([&visitor, layer](const auto entity, const DesignTrackGrid& grid) {
+    if (std::find(grid.layers.begin(), grid.layers.end(), layer) != grid.layers.end()) {
+      visitor(DesignTrackGridId{entity}, grid);
+    }
+  });
+}
+
+void DesignFloorplanStorage::forEachGCellGrid(const GCellGridVisitor& visitor) const
+{
+  if (!visitor) {
+    return;
+  }
+  const auto view = std::as_const(_registry).view<const DesignGCellGrid>();
+  view.each([&visitor](const auto entity, const DesignGCellGrid& grid) {
+    visitor(DesignGCellGridId{entity}, grid);
+  });
+}
+
 std::vector<DesignTrackGridId> DesignFloorplanStorage::trackGrids() const
 {
   return componentIds<DesignTrackGridId, DesignTrackGrid>(_registry);
@@ -220,13 +255,7 @@ std::vector<DesignTrackGridId> DesignFloorplanStorage::trackGridsForLayer(TechRo
   }
 
   std::vector<DesignTrackGridId> result;
-  const auto view = _registry.view<const DesignTrackGrid>();
-  for (const auto entity : view) {
-    const auto& layers = view.get<const DesignTrackGrid>(entity).layers;
-    if (std::find(layers.begin(), layers.end(), layer) != layers.end()) {
-      result.emplace_back(entity);
-    }
-  }
+  forEachTrackGrid(layer, [&](DesignTrackGridId id, const DesignTrackGrid&) { result.push_back(id); });
   std::sort(result.begin(), result.end(), [](DesignTrackGridId lhs, DesignTrackGridId rhs) { return lhs.packed() < rhs.packed(); });
   return result;
 }
@@ -321,32 +350,33 @@ const DesignCoreArea& DesignFloorplanStorage::coreArea() const
 
 std::span<const Point> DesignFloorplanStorage::coreBoundary() const
 {
-  return geometryRegistry().get<const GeometryBoundary>(coreArea().boundary).points;
+  return coreArea().boundary;
 }
 
-void DesignFloorplanStorage::setCoreArea(DesignCoreAreaInput area)
+void DesignFloorplanStorage::setCoreArea(DesignCoreArea area)
 {
   if (!_registry.valid(_root.entity()) || !_registry.all_of<DesignRoot>(_root.entity())) {
     throw std::logic_error("invalid design root id");
   }
-  static_cast<void>(validateDesignOrthogonalBoundary(area.boundary, "design core area"));
-  const auto boundary = geometryRegistry().createBoundary(designCoreAreaOwner(_root), std::move(area.boundary));
-  const auto* previous = _registry.try_get<const DesignCoreArea>(_root.entity());
-  const auto old_boundary = previous == nullptr ? GeometryShapeId{} : previous->boundary;
-  try {
-    _registry.emplace_or_replace<DesignCoreArea>(_root.entity(), DesignCoreArea{.boundary = boundary});
-  } catch (...) {
-    static_cast<void>(geometryRegistry().destroy(boundary));
-    throw;
-  }
-  static_cast<void>(geometryRegistry().destroy(old_boundary));
+  validateDesignOrthogonalBoundary(area.boundary, "design core area");
+  _registry.emplace_or_replace<DesignCoreArea>(_root.entity(), std::move(area));
   _design_registry.markGeometryChanged();
+}
+
+void DesignFloorplanStorage::validateRestoredCoreArea() const
+{
+  for (const auto [entity, area] : _registry.view<const DesignCoreArea>().each()) {
+    if (entity != _root.entity() || !_registry.valid(entity) || !_registry.all_of<DesignRoot>(entity)) {
+      throw std::runtime_error("binary core area is not owned by the design root");
+    }
+    validateDesignOrthogonalBoundary(area.boundary, "design core area");
+  }
 }
 
 Rect DesignFloorplanStorage::coreBounds() const
 {
   if (hasCoreArea()) {
-    return validateDesignOrthogonalBoundary(coreBoundary(), "design core area");
+    return pointBounds(coreBoundary());
   }
 
   const auto view = _registry.view<const DesignRow>();
@@ -370,8 +400,7 @@ Rect DesignFloorplanStorage::coreBounds() const
   if (!_registry.valid(_root.entity()) || !_registry.all_of<DesignRoot, DesignDieArea>(_root.entity())) {
     throw std::logic_error("design core bounds require rows or a die area");
   }
-  const auto die_boundary = _registry.get<const DesignDieArea>(_root.entity()).boundary;
-  return validateDesignOrthogonalBoundary(geometryRegistry().get<const GeometryBoundary>(die_boundary).points, "design die area");
+  return pointBounds(_registry.get<const DesignDieArea>(_root.entity()).boundary);
 }
 
 bool DesignFloorplanStorage::referencesSite(LibrarySiteId id) const

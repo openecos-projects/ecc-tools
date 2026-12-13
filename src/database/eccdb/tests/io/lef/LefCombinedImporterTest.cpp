@@ -18,6 +18,7 @@
 
 #include "binary/BinaryDatabaseExporter.h"
 #include "lef/LefCombinedImporter.h"
+#include "lef/LefLibraryExporter.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
 #include "session/ChipSession.h"
@@ -216,11 +217,12 @@ TEST_F(LefCombinedImporterTest, SplitAndCombinedFilesProduceIdenticalStores)
   ASSERT_EQ(ports.size(), 1u);
   const auto& port = cell_library.masterPortStorage().masterPort(ports.front());
   ASSERT_EQ(port.vias.size(), 1u);
-  EXPECT_EQ(cell_library.geometryRegistry().get<LibraryViaPlacement>(port.vias.front()).via, tech.viaMasterStorage().findViaMaster("V12"));
+  EXPECT_EQ(port.vias.front().via, tech.viaMasterStorage().findViaMaster("V12"));
   ASSERT_EQ(port.layer_clauses.size(), 2u);
-  ASSERT_EQ(port.layer_clauses.front().geometry.size(), 4u);
-  EXPECT_EQ(cell_library.geometryRegistry().get<GeometryRectangle>(port.layer_clauses.front().geometry.front()).rectangle,
-            (Rect{50, 50, 250, 150}));
+  ASSERT_EQ(port.layer_clauses.front().geometry.rects.size(), 3u);
+  ASSERT_EQ(port.layer_clauses.front().geometry.polygons.size(), 1u);
+  EXPECT_EQ(port.layer_clauses.front().geometry.rects.front(), (Rect{50, 50, 250, 150}));
+  EXPECT_EQ(port.layer_clauses.front().geometry.polygons.front().points, (std::vector<Point>{{0, 0}, {100, 0}, {100, 100}, {0, 100}}));
   const auto& obs = cell_library.cellMasterStorage().obs(master_id);
   ASSERT_EQ(obs.layer_clauses.size(), 1u);
   EXPECT_EQ(obs.layer_clauses.front().spacing, 50);
@@ -241,6 +243,73 @@ TEST_F(LefCombinedImporterTest, ResolvesTechnologyFromLaterFiles)
   expectEquivalent(combined, separate, importer.diagnostics(), library.diagnostics());
 }
 
+TEST_F(LefCombinedImporterTest, LibraryRoundTripPreservesRepeatedObsRulesPolygonsAndViaPlacements)
+{
+  constexpr std::string_view cells = R"lef(
+MACRO REPEATED_OBS
+  CLASS BLOCK ;
+  SIZE 1.0 BY 1.0 ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.01 0.02 0.05 0.06 ;
+        POLYGON 0.02 0.01 0.02 0.03 0.04 0.03 0.04 0.01 ;
+      VIA 0.10 0.20 V12 ;
+    END
+  END A
+  OBS
+    LAYER M1 EXCEPTPGNET SPACING 0.007 ;
+      RECT 0.01 0.02 0.05 0.06 ;
+    LAYER M1 DESIGNRULEWIDTH 0.009 ;
+      WIDTH 0.011 ;
+      POLYGON 0.02 0.01 0.04 0.01 0.04 0.03 0.02 0.03 ;
+    VIA 0.30 0.40 V12 ;
+  END
+END REPEATED_OBS
+)lef";
+  ChipSession source;
+  LefCombinedImporter(source.technology(), source.library()).import(writeLef("repeated-obs.lef", kTechnology, cells));
+  const auto exported = writeLef("repeated-obs-exported.lef", {});
+  LefLibraryExporter::write(exported, source.technology(), source.library());
+  LibraryStore restored(source.technology().techRegistry());
+  LefLibraryImporter(source.technology(), restored).import(exported);
+
+  for (const auto* library : {&source.library(), &restored}) {
+    const auto master = library->cellMasterStorage().findCellMaster("REPEATED_OBS");
+    ASSERT_TRUE(master);
+    const auto term = library->masterTermStorage().findMasterTerm(master, "A");
+    ASSERT_TRUE(term);
+    const auto& ports = library->masterTermStorage().masterTerm(term).ports;
+    ASSERT_EQ(ports.size(), 1u);
+    const auto& port = library->masterPortStorage().masterPort(ports.front());
+    ASSERT_EQ(port.layer_clauses.size(), 1u);
+    EXPECT_EQ(port.layer_clauses.front().layer, source.technology().findLayer("M1"));
+    EXPECT_EQ(port.layer_clauses.front().geometry.rects, (std::vector<Rect>{{10, 20, 50, 60}}));
+    ASSERT_EQ(port.layer_clauses.front().geometry.polygons.size(), 1u);
+    EXPECT_EQ(port.layer_clauses.front().geometry.polygons.front().points, (std::vector<Point>{{20, 10}, {20, 30}, {40, 30}, {40, 10}}));
+    ASSERT_EQ(port.vias.size(), 1u);
+    EXPECT_EQ(port.vias.front().via, source.technology().viaMasterStorage().findViaMaster("V12"));
+    EXPECT_EQ(port.vias.front().origin, (Point{100, 200}));
+
+    const auto& obs = library->cellMasterStorage().obs(master);
+    ASSERT_EQ(obs.layer_clauses.size(), 2u);
+    EXPECT_EQ(obs.layer_clauses[0].layer, source.technology().findLayer("M1"));
+    EXPECT_EQ(obs.layer_clauses[0].flags, LibraryObsLayerFlag::kExceptPgNet | LibraryObsLayerFlag::kHasSpacing);
+    EXPECT_EQ(obs.layer_clauses[0].spacing, 7);
+    EXPECT_EQ(obs.layer_clauses[0].geometry.rects, (std::vector<Rect>{{10, 20, 50, 60}}));
+    EXPECT_EQ(obs.layer_clauses[1].layer, source.technology().findLayer("M1"));
+    EXPECT_EQ(obs.layer_clauses[1].flags, LibraryObsLayerFlag::kHasDesignRuleWidth | LibraryObsLayerFlag::kHasPathWidth);
+    EXPECT_EQ(obs.layer_clauses[1].design_rule_width, 9);
+    EXPECT_EQ(obs.layer_clauses[1].path_width, 11);
+    ASSERT_EQ(obs.layer_clauses[1].geometry.polygons.size(), 1u);
+    EXPECT_EQ(obs.layer_clauses[1].geometry.polygons.front().points, (std::vector<Point>{{20, 10}, {40, 10}, {40, 30}, {20, 30}}));
+    ASSERT_EQ(obs.vias.size(), 1u);
+    EXPECT_EQ(obs.vias.front().via, source.technology().viaMasterStorage().findViaMaster("V12"));
+    EXPECT_EQ(obs.vias.front().origin, (Point{300, 400}));
+  }
+}
+
 TEST_F(LefCombinedImporterTest, RollsBackBothStoresAfterUnresolvedGeometry)
 {
   std::string bad_cells(kCells);
@@ -253,10 +322,45 @@ TEST_F(LefCombinedImporterTest, RollsBackBothStoresAfterUnresolvedGeometry)
   EXPECT_FALSE(session.technology().globalStorage().hasUnits());
   EXPECT_TRUE(session.technology().layerSequence().empty());
   EXPECT_TRUE(session.technology().viaMasterStorage().viaMasters().empty());
-  EXPECT_TRUE(session.technology().geometryRegistry().registry().view<const GeometryShape>().empty());
+  EXPECT_TRUE(session.technology().viaMasterStorage().viaMasters().empty());
   EXPECT_TRUE(session.library().siteStorage().sites().empty());
   EXPECT_TRUE(session.library().cellMasterStorage().cellMasters().empty());
-  EXPECT_TRUE(session.library().geometryRegistry().registry().view<const GeometryShape>().empty());
+  EXPECT_TRUE(session.library().masterTermStorage().masterTerms().empty());
+  EXPECT_TRUE(session.library().masterPortStorage().masterPorts().empty());
+  EXPECT_NO_THROW(LefCombinedImporter(session.technology(), session.library()).import(good));
+}
+
+TEST_F(LefCombinedImporterTest, RollsBackBothStoresAfterInvalidSourcePolygon)
+{
+  std::string bad_cells(kCells);
+  const std::string_view valid = "POLYGON 0.0 0.0 0.1 0.0 0.1 0.1 0.0 0.1";
+  bad_cells.replace(bad_cells.find(valid), valid.size(), "POLYGON 0.0 0.0 0.1 0.1 0.0 0.1 0.1 0.0");
+  const auto bad = writeLef("self-intersecting.lef", kTechnology, bad_cells);
+  const auto good = writeLef("after-invalid-polygon.lef", kTechnology, kCells);
+  ChipSession session;
+  EXPECT_THROW(LefCombinedImporter(session.technology(), session.library()).import(bad), std::invalid_argument);
+  EXPECT_FALSE(session.technology().globalStorage().hasUnits());
+  EXPECT_TRUE(session.technology().layerSequence().empty());
+  EXPECT_TRUE(session.library().cellMasterStorage().cellMasters().empty());
+  EXPECT_TRUE(session.library().masterTermStorage().masterTerms().empty());
+  EXPECT_TRUE(session.library().masterPortStorage().masterPorts().empty());
+  EXPECT_NO_THROW(LefCombinedImporter(session.technology(), session.library()).import(good));
+}
+
+TEST_F(LefCombinedImporterTest, RollsBackBothStoresAfterSourceCoordinateOverflow)
+{
+  std::string bad_cells(kCells);
+  const std::string_view valid = "RECT 0.05 0.05 0.2 0.1";
+  bad_cells.replace(bad_cells.find(valid), valid.size(), "RECT 0.05 0.05 3000000.0 0.1");
+  const auto bad = writeLef("coordinate-overflow.lef", kTechnology, bad_cells);
+  const auto good = writeLef("after-coordinate-overflow.lef", kTechnology, kCells);
+  ChipSession session;
+  EXPECT_THROW(LefCombinedImporter(session.technology(), session.library()).import(bad), std::runtime_error);
+  EXPECT_FALSE(session.technology().globalStorage().hasUnits());
+  EXPECT_TRUE(session.technology().layerSequence().empty());
+  EXPECT_TRUE(session.library().cellMasterStorage().cellMasters().empty());
+  EXPECT_TRUE(session.library().masterTermStorage().masterTerms().empty());
+  EXPECT_TRUE(session.library().masterPortStorage().masterPorts().empty());
   EXPECT_NO_THROW(LefCombinedImporter(session.technology(), session.library()).import(good));
 }
 

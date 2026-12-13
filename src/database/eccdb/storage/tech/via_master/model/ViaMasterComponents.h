@@ -7,19 +7,14 @@
 #include <string>
 #include <vector>
 
-#include "common/EnttId.h"
-#include "geometry/GeometryEntity.h"
-#include "tech/common/TechLayerTypes.h"
-#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
+#include "tech/TechIds.h"
+#include "common/PlanarGeometry.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace eccdb {
 
-struct TechViaMaster;
 struct TechViaGeometry;
 struct TechGeneratedViaMaster;
-
-// A concrete technology VIA definition is one entity in the shared TechRegistry.
-using TechViaMasterId = EnttId<TechEntity, TechViaMaster>;
 
 namespace TechViaMasterFlag {
 constexpr uint32_t kDefault = 1u << 0;
@@ -61,19 +56,18 @@ struct TechViaMaster
   std::vector<TechProperty> properties;
 };
 
-// Materialized payload of the three fixed-VIA LAYER clauses. Every physical
-// rectangle/polygon is an independent geometry entity. The vectors preserve
-// LEF clause order while the geometry registry owns the payloads.
+// Source geometry of the three fixed-VIA LAYER clauses. The VIA definition
+// owns its layer-local values directly. bounding_box is a derived query value.
 struct TechViaGeometry
 {
   TechConductorLayerRef bottom_layer;
-  std::vector<GeometryShapeId> bottom_geometry;
+  PlanarGeometry bottom_geometry;
 
   TechCutLayerId cut_layer;
-  std::vector<GeometryShapeId> cut_geometry;
+  PlanarGeometry cut_geometry;
 
   TechConductorLayerRef top_layer;
-  std::vector<GeometryShapeId> top_geometry;
+  PlanarGeometry top_geometry;
 
   Rect bounding_box;
 };

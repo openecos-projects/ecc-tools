@@ -28,13 +28,12 @@ class ConstraintServiceTest : public DesignStorageTest
   std::unique_ptr<ConstraintService> service;
 };
 
-TEST_F(ConstraintServiceTest, DeleteRegionDetachesInstancesAndGroupsBeforeDestroyingGeometry)
+TEST_F(ConstraintServiceTest, DeleteRegionDetachesInstancesAndGroups)
 {
   auto& netlist = design.netlistStorage();
   auto& constraints = design.constraintStorage();
   const auto region = service->createRegion(
-      DesignRegionInput{.name = "FENCE", .type = DesignRegionType::kFence, .rectangles = {{0, 0, 100, 100}}});
-  const auto region_shape = constraints.region(region).rectangles.front();
+      DesignRegion{.name = "FENCE", .type = DesignRegionType::kFence, .rectangles = {{0, 0, 100, 100}}});
   const auto instance = netlist.createInstance(createInstance("u1"));
   service->assignInstanceRegion(instance, region);
   const auto group = service->createGroup(DesignGroup{.name = "G", .instances = {instance}});
@@ -42,7 +41,7 @@ TEST_F(ConstraintServiceTest, DeleteRegionDetachesInstancesAndGroupsBeforeDestro
 
   EXPECT_TRUE(service->deleteRegion(region));
   EXPECT_FALSE(constraints.contains(region));
-  EXPECT_FALSE(design.geometryRegistry().contains(region_shape));
+  EXPECT_FALSE(constraints.findRegion("FENCE"));
 
   const auto& stored_instance = netlist.instance(instance);
   EXPECT_FALSE(stored_instance.region);
@@ -67,20 +66,18 @@ TEST_F(ConstraintServiceTest, InvalidGroupMemberReplacementLeavesExistingMembers
   EXPECT_EQ(constraints.group(group).instances.front(), first);
 }
 
-TEST_F(ConstraintServiceTest, DeleteBlockageDestroysOwnedShapesAndPreservesComponent)
+TEST_F(ConstraintServiceTest, DeleteBlockagePreservesComponent)
 {
   auto& netlist = design.netlistStorage();
   auto& constraints = design.constraintStorage();
   const auto instance = netlist.createInstance(createInstance("u1"));
-  const auto blockage = service->createBlockage(DesignBlockageInput{.kind = DesignBlockageKind::kPlacement,
+  const auto blockage = service->createBlockage(DesignBlockage{.kind = DesignBlockageKind::kPlacement,
                                                                        .flags = DesignBlockageFlag::kHasComponent,
                                                                        .component = instance,
-                                                                       .rectangles = {{10, 20, 60, 80}}});
-  const auto rectangle = constraints.blockage(blockage).rectangles.front();
+                                                                       .geometry = {.rects = {{10, 20, 60, 80}}}});
 
   EXPECT_TRUE(service->deleteBlockage(blockage));
   EXPECT_FALSE(constraints.contains(blockage));
-  EXPECT_FALSE(design.geometryRegistry().contains(rectangle));
   EXPECT_TRUE(netlist.contains(instance));
 }
 
@@ -93,9 +90,9 @@ TEST_F(ConstraintServiceTest, GroupAndRegionDeletionNotifyIndirectlyConstrainedM
     }
   } observer;
   const auto region = service->createRegion(
-      DesignRegionInput{.name = "R", .rectangles = {{0, 0, 100, 100}}});
+      DesignRegion{.name = "R", .rectangles = {{0, 0, 100, 100}}});
   const auto other_region = service->createRegion(
-      DesignRegionInput{.name = "OTHER", .rectangles = {{100, 0, 200, 100}}});
+      DesignRegion{.name = "OTHER", .rectangles = {{100, 0, 200, 100}}});
   const auto instance = design.netlistStorage().createInstance(createInstance("u1"));
   service->assignInstanceRegion(instance, other_region);
   const auto group = service->createGroup(DesignGroup{.name = "G", .instances = {instance}});

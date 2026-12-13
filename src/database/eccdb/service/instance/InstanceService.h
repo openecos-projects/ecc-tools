@@ -35,8 +35,8 @@ class InstanceService
   [[nodiscard]] DesignInstanceId create(DesignInstance instance, std::span<const Rect> region_bounds = {});
   [[nodiscard]] bool destroy(DesignInstanceId instance);
 
-  // Update the complete instance value.  The storage keeps inline region
-  // geometry when region_bounds is empty; pass a non-empty span to replace it.
+  // Update the complete instance value. A non-empty region_bounds span or
+  // owner vector replaces inline REGION; empty inputs keep installed bounds.
   void update(DesignInstanceId instance, DesignInstance value, std::span<const Rect> region_bounds = {});
 
   void place(DesignInstanceId instance,
@@ -58,7 +58,6 @@ class InstanceService
   void ensureInstance(DesignInstanceId instance) const;
   [[nodiscard]] std::vector<DesignNetId> connectedNets(DesignInstanceId instance) const;
   void clearPinAccess(DesignInstanceId instance) const;
-  void invalidateInstanceBounds(DesignInstanceId instance) const;
   void notifyBefore(DatabaseChangeDomain domains,
                     std::span<const DesignInstanceId> instances,
                     std::span<const DesignNetId> nets) noexcept;

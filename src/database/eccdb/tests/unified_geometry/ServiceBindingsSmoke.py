@@ -3,7 +3,7 @@
 # Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
 # Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
-"""Exercise native Context services through the existing Python viewer API."""
+"""Exercise Python layout queries and native file round trips."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -55,6 +55,10 @@ NETS 1 ;
 - N ( PIN IN ) ( U1 A )
   + ROUTED M1 ( 0 2000 ) ( 1200 2000 ) ( 1200 2200 ) ;
 END NETS
+SPECIALNETS 2 ;
+- VDD + USE POWER + FIXED + RECT M1 ( 100 100 ) ( 200 200 ) ;
+- VSS + USE GROUND + FIXED + RECT M1 ( 300 300 ) ( 400 400 ) ;
+END SPECIALNETS
 END DESIGN
 """
 
@@ -64,48 +68,44 @@ def run(directory: Path) -> None:
     lef.write_text(LEF)
     definition.write_text(DEF)
     database = native.Database.open_lef_def([str(lef)], str(definition))
-    query = native.GeometryQueryService(database)
-    payloads = native.GeometryPayloadService(database)
-    occurrences = native.GeometryOccurrenceService(database)
-    model = native.DesignModelService(database)
-    edits = native.GeometryEditService(database)
     viewport = native.Rect(-100, -100, 21000, 21000)
 
-    instances = model.list("instance").records
-    assert [instance.name for instance in instances] == ["U1"]
-    assert occurrences.fetch_instance_pins([instances[0].id]).occurrence_count == 1
-    records = query.query_refs(viewport).records
-    # Two routed segments, one BPin rectangle and the canonical DIEAREA.
-    assert len(records) == 4
-    assert payloads.fetch_shapes([record.id for record in records]).shape_count == 4
-    shape = next(record for record in records if record.wire != (1 << 64) - 1)
-    original_x = shape.bounds.ll_x
-    epoch = query.geometry_epoch
-    edits.move_shape(shape.id, 100, 0)
-    moved = next(record for record in query.query_refs(viewport).records if record.id == shape.id)
-    assert moved.bounds.ll_x == original_x + 100
-    assert query.geometry_epoch > epoch
-    assert edits.remove_shape(shape.id)
-    assert not query.contains(shape.id)
-    assert edits.restore_shape(shape.id)
-    assert query.contains(shape.id)
-    assert len(query.query_refs(viewport).records) == 4
+    def check_layout(db):
+        model = db.model()
+        instances = model.list("instance").records
+        assert [instance.name for instance in instances] == ["U1"]
+        assert db.query_instances_in_rect(viewport) == [instances[0].id]
+        assert db.routing.compact_wire_counts()["segments"] == 2
+        supply, ground = model.find("net", "VDD"), model.find("net", "VSS")
+        assert supply is not None and ground is not None
+        supply_shape = model.list("shape", parent=supply).records[0]
+        ground_shape = model.list("shape", parent=ground).records[0]
+        assert supply_shape.id == ground_shape.id
+        assert supply_shape.owner == supply.id
+        assert ground_shape.owner == ground.id
+        assert model.describe("shape", supply_shape.id) is None
+        for shape, owner, expected in (
+            (supply_shape, supply, (100, 100, 200, 200)),
+            (ground_shape, ground, (300, 300, 400, 400)),
+        ):
+            reference = native.ModelObjectRef("shape", shape.id, owner=shape.owner)
+            descriptor = model.describe(reference.kind, reference.id, owner=reference.owner)
+            assert descriptor.parent.id == owner.id
+            bounds = descriptor.bounds
+            assert (bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y) == expected
+        wire_shapes = [shape for shape in model.list_ids("shape") if shape.owner is None]
+        assert len(wire_shapes) == 2
+        assert model.describe(wire_shapes[0].kind, wire_shapes[0].id, owner=wire_shapes[0].owner) is not None
 
-    exported = directory / "edited.def"
+    check_layout(database)
+    exported = directory / "roundtrip.def"
     database.write_def(str(exported))
-    reopened = native.Database.open_lef_def([str(lef)], str(exported))
-    assert len(native.GeometryQueryService(reopened).query_refs(viewport).records) == 4
+    check_layout(native.Database.open_lef_def([str(lef)], str(exported)))
     binary = [str(directory / f"{kind}.bin") for kind in ("technology", "library", "design")]
     database.write_binary(*binary)
-    restored = native.Database.open_binary(*binary)
-    restored_query = native.GeometryQueryService(restored)
-    assert len(restored_query.query_refs(viewport).records) == 4
-    restored_shape = next(
-        record for record in restored_query.query_refs(viewport).records if record.id == shape.id
-    )
-    assert restored_shape.bounds.ll_x == original_x + 100
-    assert native.DesignModelService(restored).list("instance").records[0].name == "U1"
-    print("PASS: unified geometry services and DEF/binary round trips")
+    check_layout(native.Database.open_binary(*binary))
+    print("PASS: layout queries and DEF/binary round trips")
+
 
 
 if __name__ == "__main__":

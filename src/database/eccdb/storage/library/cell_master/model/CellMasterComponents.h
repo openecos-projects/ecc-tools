@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "library/common/LibraryTypes.h"
+#include "library/LibraryTypes.h"
 
 namespace eccdb {
 

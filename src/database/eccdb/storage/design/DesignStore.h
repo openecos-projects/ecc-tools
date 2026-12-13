@@ -4,14 +4,12 @@
 
 #pragma once
 
+
 #include "design/DesignRegistry.h"
 #include "design/constraint/storage/DesignConstraintStorage.h"
 #include "design/fill/storage/DesignFillStorage.h"
 #include "design/floorplan/storage/DesignFloorplanStorage.h"
-#include "design/geometry/DesignGeometryOverview.h"
-#include "design/geometry/DesignGeometrySpatialIndex.h"
-#include "design/geometry/DesignGeometryStorage.h"
-#include "design/geometry/DesignInstanceSpatialIndex.h"
+#include "design/netlist/storage/DesignInstanceSpatialIndex.h"
 #include "design/global/storage/DesignGlobalStorage.h"
 #include "design/guide/storage/DesignGuideStorage.h"
 #include "design/netlist/storage/DesignNetlistStorage.h"
@@ -28,17 +26,12 @@ class BinaryV3Archive;
 }
 
 // Composition root for one physical design. Tech and Library registries are
-// non-owning dependencies and must outlive this database. While Design pins
-// cache pointers, no LibraryMasterTerm may be removed and its storage must not
-// be reordered; removing even an unrelated term can move a referenced term.
+// non-owning dependencies and must outlive this database. Instance terminals
+// refer to their library terms by ID. Keep referenced definitions alive.
 class DesignStore
 {
  public:
-  // The optional registry is borrowed from TechStore. Legacy callers that
-  // only have a TechRegistry remain valid, but cannot expand technology-VIA
-  // primitives into per-layer design overview geometry.
-  DesignStore(const TechRegistry& tech_registry, const LibraryRegistry& library_registry,
-              const GeometryRegistry* tech_geometry_registry = nullptr);
+  DesignStore(const TechRegistry& tech_registry, const LibraryRegistry& library_registry);
   DesignStore(const DesignStore&) = delete;
   DesignStore& operator=(const DesignStore&) = delete;
   DesignStore(DesignStore&&) = delete;
@@ -59,6 +52,9 @@ class DesignStore
     return _registry;
   }
   [[nodiscard]] const DesignRegistry& designRegistry() const noexcept { return _registry; }
+  // Explicit semantic diagnostics for a restored design. Binary open skips this scan.
+  void validate() const;
+
   [[nodiscard]] DesignRootId rootId() const noexcept { return _root; }
 
   [[nodiscard]] DesignGlobalStorage& globalStorage()
@@ -85,30 +81,7 @@ class DesignStore
     return _routing;
   }
   [[nodiscard]] const DesignRoutingStorage& routingStorage() const noexcept { return _routing; }
-  void setTechnologyGeometryRegistry(const GeometryRegistry* tech_geometry_registry) noexcept
-  {
-    _routing.setTechnologyGeometryRegistry(tech_geometry_registry);
-  }
-  [[nodiscard]] DesignGeometryStorage& geometryStorage()
-  {
-    _registry.checkWritable();
-    return _geometry;
-  }
-  [[nodiscard]] const DesignGeometryStorage& geometryStorage() const noexcept { return _geometry; }
-  // Derived and lazy: constructing a DesignStore does not build this index.
-  [[nodiscard]] DesignGeometrySpatialIndex& geometryIndex() noexcept { return _geometry_index; }
-  [[nodiscard]] const DesignGeometrySpatialIndex& geometryIndex() const noexcept { return _geometry_index; }
   [[nodiscard]] const DesignInstanceSpatialIndex& instanceIndex() const noexcept { return _instance_index; }
-  // Runtime-only level-of-detail summaries for GUI overview rendering.  This
-  // cache is derived from GeometryRegistry and is never part of persistence.
-  [[nodiscard]] DesignGeometryOverview& geometryOverview() noexcept { return _geometry_overview; }
-  [[nodiscard]] const DesignGeometryOverview& geometryOverview() const noexcept { return _geometry_overview; }
-  [[nodiscard]] GeometryRegistry& geometryRegistry()
-  {
-    _registry.checkWritable();
-    return _geometry.registry();
-  }
-  [[nodiscard]] const GeometryRegistry& geometryRegistry() const noexcept { return _geometry.registry(); }
   [[nodiscard]] DesignGuideStorage& guideStorage()
   {
     _registry.checkWritable();
@@ -149,9 +122,6 @@ class DesignStore
   DesignFloorplanStorage _floorplan;
   DesignRoutingStorage _routing;
   DesignNetlistStorage _netlist;
-  DesignGeometryStorage _geometry;
-  DesignGeometrySpatialIndex _geometry_index;
-  DesignGeometryOverview _geometry_overview;
   DesignInstanceSpatialIndex _instance_index;
   DesignGuideStorage _guides;
   DesignPinAccessStorage _pin_access;

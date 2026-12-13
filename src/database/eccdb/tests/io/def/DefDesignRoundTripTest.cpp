@@ -12,34 +12,20 @@
 #include <string_view>
 #include <utility>
 
-#include "ComplexDefFixture.h"
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
-#include "geometry/DomainGeometryComponents.h"
 #include "library/LibraryStore.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/cut_layer/model/CutLayerComponents.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 #include "tech/via_master/model/ViaMasterComponents.h"
 #include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
+#include "ComplexDefFixture.h"
+
 namespace eccdb {
 namespace {
-
-using test::expectComplexRouting;
-using test::kComplexDef;
-
-std::vector<Rect> instanceRegionBounds(const DesignStore& design, const DesignInstance& instance)
-{
-  std::vector<Rect> result;
-  result.reserve(instance.region_bounds.size());
-  const auto& geometry = design.geometryRegistry();
-  for (const auto id : instance.region_bounds) {
-    result.push_back(geometry.get<const GeometryRectangle>(id).rectangle);
-  }
-  return result;
-}
 
 class RejectingStreamBuffer : public std::streambuf
 {
@@ -48,18 +34,31 @@ class RejectingStreamBuffer : public std::streambuf
   int_type overflow(int_type) override { return traits_type::eof(); }
 };
 
-class DefDesignRoundTripTest : public test::ComplexDefFixture
+using DefDesignRoundTripTest = test::ComplexDefFixture;
+using test::kComplexDef;
+using test::expectComplexRouting;
+
+constexpr std::string_view kLocalVia12 = R"DEF(VIAS 1 ;
+- LOCAL12
+  + RECT M1 ( -5 -5 ) ( 5 5 )
+  + RECT V1 ( -2 -2 ) ( 2 2 )
+  + RECT M2 ( -5 -5 ) ( 5 5 )
+  ;
+END VIAS
+)DEF";
+
+std::string singleRouteDef(std::string_view route, std::string_view via_section = {})
 {
- protected:
-  std::filesystem::path writeInput(std::string_view text, std::string_view name)
-  {
-    const auto path = std::filesystem::path(testing::TempDir()) / std::string(name);
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output << text;
-    output.close();
-    return path;
-  }
-};
+  std::string text = "VERSION 5.8 ;\n"
+                     "DESIGN route_semantics ;\n"
+                     "UNITS DISTANCE MICRONS 1000 ;\n"
+                     "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\n";
+  text += via_section;
+  text += "NETS 1 ;\n- signal + ROUTED ";
+  text += route;
+  text += " ;\nEND NETS\nEND DESIGN\n";
+  return text;
+}
 
 TEST_F(DefDesignRoundTripTest, PreservesCompactSpecialNetWildcardConnections)
 {
@@ -91,12 +90,12 @@ END DESIGN
     ASSERT_NE(wildcard, nullptr);
     ASSERT_EQ(wildcard->selectors.size(), 1u);
     EXPECT_EQ(wildcard->selectors.front().term_name, "A");
-    EXPECT_EQ(netlist.instancePins(vdd).size(), 1u);
-    EXPECT_EQ(netlist.resolvedInstancePins(vdd).size(), 2u);
+    EXPECT_EQ(netlist.instanceTerms(vdd).size(), 1u);
+    EXPECT_EQ(netlist.resolvedInstanceTerms(vdd).size(), 2u);
     const auto u1 = netlist.findInstance("u1");
     const auto u2 = netlist.findInstance("u2");
-    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstancePin(u1, "A")), vdd);
-    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstancePin(u2, "A")), vss);
+    EXPECT_EQ(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(u1, "A")), vdd);
+    EXPECT_EQ(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(u2, "A")), vss);
   };
   verify(first);
   const auto output = DefDesignExporter(first).exportText();
@@ -105,28 +104,6 @@ END DESIGN
   DesignStore second(tech, library.libraryRegistry());
   DefDesignImporter(second).import(writeInput(output, "eccdb_wildcard_roundtrip.def"));
   verify(second);
-}
-
-constexpr std::string_view kLocalVia12 = R"DEF(VIAS 1 ;
-- LOCAL12
-  + RECT M1 ( -5 -5 ) ( 5 5 )
-  + RECT V1 ( -2 -2 ) ( 2 2 )
-  + RECT M2 ( -5 -5 ) ( 5 5 )
-  ;
-END VIAS
-)DEF";
-
-std::string singleRouteDef(std::string_view route, std::string_view via_section = {})
-{
-  std::string text = "VERSION 5.8 ;\n"
-                     "DESIGN route_semantics ;\n"
-                     "UNITS DISTANCE MICRONS 1000 ;\n"
-                     "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\n";
-  text += via_section;
-  text += "NETS 1 ;\n- signal + ROUTED ";
-  text += route;
-  text += " ;\nEND NETS\nEND DESIGN\n";
-  return text;
 }
 
 TEST_F(DefDesignRoundTripTest, ImportsAndExportsComplexNewVirtualFlushAndViaPathTokens)
@@ -151,7 +128,7 @@ TEST_F(DefDesignRoundTripTest, ImportsAndExportsComplexNewVirtualFlushAndViaPath
   EXPECT_EQ(first_row.properties[0].type, DesignPropertyType::kString);
   EXPECT_EQ(first_row.properties[1].type, DesignPropertyType::kInteger);
   EXPECT_EQ(first.netlistStorage().instanceCount(), 1u);
-  EXPECT_EQ(first.netlistStorage().ioPinCount(), 1u);
+  EXPECT_EQ(first.netlistStorage().blockTermCount(), 1u);
   EXPECT_EQ(first.netlistStorage().netCount(), 2u);
   EXPECT_EQ(first.routingStorage().viaCount(), 1u);
   EXPECT_EQ(first.constraintStorage().regionCount(), 1u);
@@ -162,24 +139,24 @@ TEST_F(DefDesignRoundTripTest, ImportsAndExportsComplexNewVirtualFlushAndViaPath
   EXPECT_NE(blockage.flags & DesignBlockageFlag::kExceptPgNet, 0u);
   EXPECT_EQ(blockage.spacing, 5);
   EXPECT_EQ(blockage.mask, 2u);
-  ASSERT_EQ(blockage.polygons.size(), 1u);
-  const auto io_pin_id = first.netlistStorage().findIoPin("IN");
+  ASSERT_EQ(blockage.geometry.polygons.size(), 1u);
+  const auto io_pin_id = first.netlistStorage().findBlockTerm("IN");
   ASSERT_TRUE(io_pin_id);
-  const auto& io_pin = first.netlistStorage().ioPin(io_pin_id);
+  const auto& io_pin = first.netlistStorage().blockTerm(io_pin_id);
   ASSERT_EQ(io_pin.pins.size(), 2u);
   const auto& first_bpin = first.netlistStorage().blockPin(io_pin.pins[0]);
   const auto& second_bpin = first.netlistStorage().blockPin(io_pin.pins[1]);
   ASSERT_EQ(first_bpin.rectangles.size(), 1u);
   ASSERT_EQ(first_bpin.vias.size(), 1u);
-  const auto& first_rectangle = first.netlistStorage().blockPinRectangle(first_bpin.rectangles[0]);
-  const auto& first_via = first.netlistStorage().blockPinVia(first_bpin.vias[0]);
+  const auto& first_rectangle = first_bpin.rectangles[0];
+  const auto& first_via = first_bpin.vias[0];
   EXPECT_EQ(first_rectangle.mask, 2u);
   EXPECT_EQ(first_rectangle.spacing, 4);
   EXPECT_EQ(first_via.top_mask, 1u);
   EXPECT_EQ(first_via.cut_mask, 2u);
   EXPECT_EQ(first_via.bottom_mask, 3u);
   ASSERT_EQ(second_bpin.polygons.size(), 1u);
-  EXPECT_EQ(first.netlistStorage().blockPinPolygon(second_bpin.polygons[0]).design_rule_width, 6);
+  EXPECT_EQ(second_bpin.polygons[0].design_rule_width, 6);
   const auto instance_id = first.netlistStorage().findInstance("u1");
   ASSERT_TRUE(instance_id);
   const auto& instance = first.netlistStorage().instance(instance_id);
@@ -248,19 +225,19 @@ TEST_F(DefDesignRoundTripTest, ImportsAndExportsComplexNewVirtualFlushAndViaPath
   EXPECT_EQ(second_row.properties[1].value, "2");
   expectComplexRouting(second);
   EXPECT_EQ(second.netlistStorage().instanceCount(), first.netlistStorage().instanceCount());
-  EXPECT_EQ(second.netlistStorage().instancePinCount(), first.netlistStorage().instancePinCount());
+  EXPECT_EQ(second.netlistStorage().instanceTermCount(), first.netlistStorage().instanceTermCount());
   EXPECT_EQ(second.routingStorage().wireCount(), first.routingStorage().wireCount());
   const auto second_instance = second.netlistStorage().findInstance("u1");
   ASSERT_TRUE(second_instance);
-  EXPECT_EQ(instanceRegionBounds(second, second.netlistStorage().instance(second_instance)), instanceRegionBounds(first, instance));
+  EXPECT_EQ(second.netlistStorage().instance(second_instance).region_bounds, instance.region_bounds);
   EXPECT_EQ(second.netlistStorage().instance(second_instance).halo.left, instance.halo.left);
   EXPECT_EQ(second.netlistStorage().instance(second_instance).route_halo.distance, instance.route_halo.distance);
   const auto second_net = second.netlistStorage().findRegularNet("n1");
   ASSERT_TRUE(second_net);
   EXPECT_EQ(second.netlistStorage().net(second_net).non_default_rule, net.non_default_rule);
-  const auto second_io_pin = second.netlistStorage().findIoPin("IN");
+  const auto second_io_pin = second.netlistStorage().findBlockTerm("IN");
   ASSERT_TRUE(second_io_pin);
-  EXPECT_EQ(second.netlistStorage().ioPin(second_io_pin).pins.size(), io_pin.pins.size());
+  EXPECT_EQ(second.netlistStorage().blockTerm(second_io_pin).pins.size(), io_pin.pins.size());
 }
 
 TEST_F(DefDesignRoundTripTest, PreservesZeroDistanceRouteHaloAndClearsParserPresenceBetweenComponents)
@@ -350,9 +327,8 @@ TEST_F(DefDesignRoundTripTest, KeepsDefinedViaBetweenSegmentsInOnePath)
   ASSERT_TRUE(local_via);
   const auto& via_geometry = design.routingStorage().via(local_via).rectangles;
   ASSERT_EQ(via_geometry.size(), 3u);
-  const auto& geometry = design.geometryRegistry();
-  EXPECT_EQ(tech.registry().get<const TechLayerInfo>(geometry.get<const DesignViaRectangle>(via_geometry[0]).layer.entity()).name, "M1");
-  EXPECT_EQ(tech.registry().get<const TechLayerInfo>(geometry.get<const DesignViaRectangle>(via_geometry[2]).layer.entity()).name, "M2");
+  EXPECT_EQ(tech.registry().get<const TechLayerInfo>(via_geometry[0].layer.entity()).name, "M1");
+  EXPECT_EQ(tech.registry().get<const TechLayerInfo>(via_geometry[2].layer.entity()).name, "M2");
 
   const auto net = design.netlistStorage().findRegularNet("signal");
   ASSERT_TRUE(net);
@@ -435,6 +411,7 @@ TEST_F(DefDesignRoundTripTest, PreservesMaskChangesWithinOnePath)
 
   const auto output = DefDesignExporter(design).exportText();
   EXPECT_NE(output.find("M1 ( 100 100 ) MASK 1 ( 200 * ) ( 300 * ) MASK 2 ( 400 * )"), std::string::npos);
+  EXPECT_EQ(design.routingStorage().routingStatistics().paths.count, 1u);
 }
 
 TEST_F(DefDesignRoundTripTest, ReportsBufferedOutputFailure)
@@ -470,7 +447,7 @@ END DESIGN
   EXPECT_FALSE(design.globalStorage().hasInfo());
   EXPECT_FALSE(design.globalStorage().hasDieArea());
   EXPECT_EQ(design.netlistStorage().instanceCount(), 0u);
-  EXPECT_EQ(design.netlistStorage().instancePinCount(), 0u);
+  EXPECT_EQ(design.netlistStorage().instanceTermCount(), 0u);
   const auto& registry = std::as_const(design.designRegistry().registry());
   const auto terms = registry.view<const DesignInstanceTerm>();
   EXPECT_EQ(terms.begin(), terms.end());
@@ -491,8 +468,8 @@ END DESIGN
   EXPECT_NO_THROW(DefDesignImporter(design).import(recovery));
   EXPECT_TRUE(design.netlistStorage().findInstance("u1"));
   EXPECT_TRUE(design.netlistStorage().findRegularNet("n1"));
-  EXPECT_EQ(design.netlistStorage().instancePinCount(), 2u);
-  EXPECT_NO_THROW(design.netlistStorage().validateRestoredInstancePins());
+  EXPECT_EQ(design.netlistStorage().instanceTermCount(), 2u);
+  EXPECT_NO_THROW(design.netlistStorage().validateRestoredInstanceTerms());
 }
 
 TEST_F(DefDesignRoundTripTest, ImportsAndExportsGeneratedDefVia)
@@ -509,7 +486,7 @@ VIAS 1 ;
   + CUTSPACING 20 22
   + ENCLOSURE 3 4 5 6
   + ROWCOL 2 3
-  + PATTERN CUT_PATTERN
+  + PATTERN 1_80_1_60_MR
   + ORIGIN 7 -8
   + OFFSET 9 10 -11 -12
   ;
@@ -527,22 +504,40 @@ END DESIGN
   EXPECT_EQ(via.generated.cut_size_y, 12);
   EXPECT_EQ(via.generated.row_count, 2u);
   EXPECT_EQ(via.generated.column_count, 3u);
-  EXPECT_EQ(via.generated.cut_pattern, "CUT_PATTERN");
+  EXPECT_EQ(via.generated.cut_pattern, "1_80_1_60_MR");
   EXPECT_EQ(via.generated.origin, (Point{7, -8}));
   EXPECT_EQ(via.generated.bottom_offset, (Point{9, 10}));
   EXPECT_EQ(via.generated.top_offset, (Point{-11, -12}));
+  const TechLayerId cut_layer{via.generated.cut_layer.entity()};
+  const DesignNetVia placement{.design_via = id, .origins = {{0, 0}}, .orientation = DesignOrientation::kN};
+  std::vector<Rect> cuts;
+  const auto collect_cut = [&](TechLayerId layer, Rect bounds) {
+    if (layer == cut_layer) cuts.push_back(bounds);
+  };
+  ASSERT_TRUE(first.routingStorage().forEachViaLayerBounds(placement, collect_cut));
+  EXPECT_EQ(cuts, (std::vector<Rect>{{-28, -31, -18, -19}, {2, 3, 12, 15}, {32, 3, 42, 15}}));
+
+  auto sparse = via;
+  sparse.generated.cut_pattern = "1_80_1_40";
+  first.routingStorage().updateVia(id, std::move(sparse));
+  cuts.clear();
+  ASSERT_TRUE(first.routingStorage().forEachViaLayerBounds(placement, collect_cut, true));
+  EXPECT_EQ(cuts, (std::vector<Rect>{{-28, -31, 12, 15}}));
+  auto original = first.routingStorage().via(id);
+  original.generated.cut_pattern = "1_80_1_60_MR";
+  first.routingStorage().updateVia(id, std::move(original));
 
   const auto text = DefDesignExporter(first).exportText();
   EXPECT_NE(text.find("+ VIARULE GEN12"), std::string::npos);
   EXPECT_NE(text.find("+ ROWCOL 2 3"), std::string::npos);
-  EXPECT_NE(text.find("+ PATTERN CUT_PATTERN"), std::string::npos);
+  EXPECT_NE(text.find("+ PATTERN 1_80_1_60_MR"), std::string::npos);
   const auto output = writeInput(text, "eccdb_generated_via_output.def");
   DesignStore second{tech, library.libraryRegistry()};
   DefDesignImporter(second).import(output);
   const auto second_id = second.routingStorage().findVia("GENERATED");
   ASSERT_TRUE(second_id);
-  EXPECT_EQ(second.routingStorage().via(second_id).generated.cut_pattern, via.generated.cut_pattern);
-  EXPECT_EQ(second.routingStorage().via(second_id).generated.top_offset, via.generated.top_offset);
+  EXPECT_EQ(second.routingStorage().via(second_id).generated.cut_pattern, "1_80_1_60_MR");
+  EXPECT_EQ(second.routingStorage().via(second_id).generated.top_offset, (Point{-11, -12}));
 }
 
 TEST_F(DefDesignRoundTripTest, PreservesRegularAndSpecialConnectionsOnTheSamePins)
@@ -577,20 +572,20 @@ END DESIGN
   ASSERT_TRUE(regular);
   ASSERT_TRUE(special);
   ASSERT_NE(regular, special);
-  const auto io = first.netlistStorage().findIoPin("IO");
+  const auto io = first.netlistStorage().findBlockTerm("IO");
   const auto instance = first.netlistStorage().findInstance("u1");
-  const auto instance_pin = first.netlistStorage().findInstancePin(instance, "A");
+  const auto instance_pin = first.netlistStorage().findInstanceTerm(instance, "A");
   ASSERT_TRUE(io);
   ASSERT_TRUE(instance_pin);
-  EXPECT_EQ(first.netlistStorage().ioPin(io).net, regular);
-  EXPECT_EQ(first.netlistStorage().ioPin(io).special_net, special);
-  EXPECT_EQ(first.netlistStorage().instancePin(instance_pin).net, regular);
-  EXPECT_EQ(first.netlistStorage().instancePin(instance_pin).special_net, special);
+  EXPECT_EQ(first.netlistStorage().blockTerm(io).net, regular);
+  EXPECT_EQ(first.netlistStorage().blockTerm(io).special_net, special);
+  EXPECT_EQ(first.netlistStorage().instanceTerm(instance_pin).net, regular);
+  EXPECT_EQ(first.netlistStorage().instanceTerm(instance_pin).special_net, special);
   for (const auto net : {regular, special}) {
-    ASSERT_EQ(first.netlistStorage().instancePins(net).size(), 1u);
-    EXPECT_EQ(first.netlistStorage().instancePins(net).front(), instance_pin);
-    ASSERT_EQ(first.netlistStorage().ioPins(net).size(), 1u);
-    EXPECT_EQ(first.netlistStorage().ioPins(net).front(), io);
+    ASSERT_EQ(first.netlistStorage().instanceTerms(net).size(), 1u);
+    EXPECT_EQ(first.netlistStorage().instanceTerms(net).front(), instance_pin);
+    ASSERT_EQ(first.netlistStorage().blockTerms(net).size(), 1u);
+    EXPECT_EQ(first.netlistStorage().blockTerms(net).front(), io);
   }
 
   const auto text = DefDesignExporter(first).exportText();
@@ -627,16 +622,16 @@ END DESIGN
   auto& netlist = design.netlistStorage();
   const auto first = netlist.findRegularNet("n1");
   const auto second = netlist.findRegularNet("n2");
-  const auto pin = netlist.findInstancePin(netlist.findInstance("u1"), "A");
-  const auto io = netlist.findIoPin("IO");
-  EXPECT_TRUE(netlist.instancePins(first).empty());
-  EXPECT_TRUE(netlist.ioPins(first).empty());
-  ASSERT_EQ(netlist.instancePins(second).size(), 1u);
-  EXPECT_EQ(netlist.instancePins(second).front(), pin);
-  ASSERT_EQ(netlist.ioPins(second).size(), 1u);
-  EXPECT_EQ(netlist.ioPins(second).front(), io);
-  EXPECT_EQ(netlist.instancePin(pin).net, second);
-  EXPECT_EQ(netlist.ioPin(io).net, second);
+  const auto pin = netlist.findInstanceTerm(netlist.findInstance("u1"), "A");
+  const auto io = netlist.findBlockTerm("IO");
+  EXPECT_TRUE(netlist.instanceTerms(first).empty());
+  EXPECT_TRUE(netlist.blockTerms(first).empty());
+  ASSERT_EQ(netlist.instanceTerms(second).size(), 1u);
+  EXPECT_EQ(netlist.instanceTerms(second).front(), pin);
+  ASSERT_EQ(netlist.blockTerms(second).size(), 1u);
+  EXPECT_EQ(netlist.blockTerms(second).front(), io);
+  EXPECT_EQ(netlist.instanceTerm(pin).net, second);
+  EXPECT_EQ(netlist.blockTerm(io).net, second);
 }
 
 TEST_F(DefDesignRoundTripTest, RejectsMustJoinIoPinBeforeConnecting)
@@ -657,7 +652,7 @@ END DESIGN
   DesignStore design{tech, library.libraryRegistry()};
   EXPECT_THROW(DefDesignImporter(design).import(input), std::runtime_error);
   EXPECT_EQ(design.netlistStorage().netCount(), 0u);
-  EXPECT_EQ(design.netlistStorage().ioPinCount(), 0u);
+  EXPECT_EQ(design.netlistStorage().blockTermCount(), 0u);
 }
 
 TEST_F(DefDesignRoundTripTest, ImportsAndExportsRectangularFillsAndMustJoinNets)
@@ -692,13 +687,13 @@ END DESIGN
   const auto& fill = first.fillStorage().fill(fill_id);
   EXPECT_EQ(fill.mask, 2u);
   EXPECT_NE(fill.flags & DesignFillFlag::kOpc, 0u);
-  ASSERT_EQ(fill.rectangles.size(), 2u);
-  EXPECT_EQ(first.fillStorage().rectangle(fill.rectangles[0]), (Rect{10, 20, 30, 40}));
+  ASSERT_EQ(fill.geometry.rects.size(), 2u);
+  EXPECT_EQ(fill.geometry.rects, (std::vector<Rect>{{10, 20, 30, 40}, {50, 60, 80, 90}}));
 
   const auto nets = first.netlistStorage().regularNets();
   ASSERT_EQ(nets.size(), 1u);
   EXPECT_NE(first.netlistStorage().net(nets.front()).flags & DesignNetFlag::kMustJoin, 0u);
-  EXPECT_EQ(first.netlistStorage().instancePins(nets.front()).size(), 1u);
+  EXPECT_EQ(first.netlistStorage().instanceTerms(nets.front()).size(), 1u);
 
   const auto text = DefDesignExporter(first).exportText();
   EXPECT_NE(text.find("FILLS 1 ;"), std::string::npos);
@@ -715,7 +710,7 @@ END DESIGN
   const auto second_nets = second.netlistStorage().regularNets();
   ASSERT_EQ(second_nets.size(), 1u);
   EXPECT_NE(second.netlistStorage().net(second_nets.front()).flags & DesignNetFlag::kMustJoin, 0u);
-  EXPECT_EQ(second.netlistStorage().instancePins(second_nets.front()).size(), 1u);
+  EXPECT_EQ(second.netlistStorage().instanceTerms(second_nets.front()).size(), 1u);
 }
 
 TEST_F(DefDesignRoundTripTest, ResolvesGroupRegionDeclaredAfterGroups)
@@ -751,7 +746,7 @@ END DESIGN
   EXPECT_EQ(design.netlistStorage().instance(group.instances.front()).name, "u1");
 }
 
-TEST_F(DefDesignRoundTripTest, ReportsUnsupportedPolygonAndViaFills)
+TEST_F(DefDesignRoundTripTest, StoresPolygonAndViaFillsWithLayerFills)
 {
   const auto input = writeInput(R"DEF(VERSION 5.8 ;
 DESIGN unsupported_fills ;
@@ -770,12 +765,11 @@ END DESIGN
   DesignStore design{tech, library.libraryRegistry()};
   DefDesignImporter importer(design);
   importer.import(input);
-  EXPECT_EQ(design.fillStorage().fillCount(), 0u);
-  ASSERT_EQ(importer.diagnostics().size(), 2u);
-  EXPECT_EQ(importer.diagnostics()[0].statement, "FILL POLYGON");
-  EXPECT_EQ(importer.diagnostics()[0].occurrence_count, 1u);
-  EXPECT_EQ(importer.diagnostics()[1].statement, "FILL VIA");
-  EXPECT_EQ(importer.diagnostics()[1].occurrence_count, 1u);
+  const auto fills = design.fillStorage().fills();
+  ASSERT_EQ(fills.size(), 2u);
+  EXPECT_EQ(design.fillStorage().fill(fills.front()).geometry.polygons.size(), 1u);
+  EXPECT_TRUE(design.fillStorage().fill(fills.back()).isVia());
+  EXPECT_TRUE(importer.diagnostics().empty());
 }
 
 }  // namespace

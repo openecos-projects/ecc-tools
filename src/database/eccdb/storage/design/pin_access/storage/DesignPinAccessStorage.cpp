@@ -13,13 +13,13 @@
 #include "design/global/model/DesignGlobalComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "design/netlist/storage/DesignNetlistStorage.h"
-#include "design/via/component/ViaComponents.h"
+#include "design/routing/via/ViaReference.h"
 #include "library/LibraryRegistry.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_port/model/MasterPortComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
 namespace eccdb {
@@ -86,8 +86,8 @@ void DesignPinAccessStorage::replacePinAccess(DesignPinAccessUpdate update)
     if (!preferences) return;
     for (auto entry_it = preferences->entries.begin(); entry_it != preferences->entries.end(); ++entry_it) {
       const auto& entry = *entry_it;
-      ensureInstancePin(entry.pin);
-      if (entry.values.empty() || _netlist.instancePin(entry.pin).instance != instance
+      ensureInstanceTerm(entry.pin);
+      if (entry.values.empty() || _netlist.instanceTerm(entry.pin).instance != instance
           || std::any_of(preferences->entries.begin(), entry_it, [&](const auto& previous) { return previous.pin == entry.pin; }))
         throw std::invalid_argument("invalid preferred pin-access entry");
       for (auto reference_it = entry.values.begin(); reference_it != entry.values.end(); ++reference_it) {
@@ -222,7 +222,7 @@ DesignPinAccessCandidateGroup* findGroup(Groups& groups, uint32_t group_index)
 }
 
 template <typename Entries>
-auto findPreferredEntry(Entries& entries, DesignInstancePinId pin)
+auto findPreferredEntry(Entries& entries, DesignInstanceTermId pin)
 {
   const auto found = std::find_if(entries.begin(), entries.end(), [pin](const auto& entry) {
     return entry.pin == pin;
@@ -477,7 +477,7 @@ bool DesignPinAccessStorage::clearBlockPinCandidateGroups(DesignBlockPinId pin)
   return true;
 }
 
-void DesignPinAccessStorage::setIoPinPortCandidateGroup(DesignIoPinId pin,
+void DesignPinAccessStorage::setIoPinPortCandidateGroup(DesignBlockTermId pin,
                                                          uint32_t port_index,
                                                          uint32_t group_index,
                                                          std::vector<DesignPinAccessPoint> points)
@@ -485,7 +485,7 @@ void DesignPinAccessStorage::setIoPinPortCandidateGroup(DesignIoPinId pin,
   setBlockPinCandidateGroup(blockPinAt(pin, port_index), group_index, std::move(points));
 }
 
-void DesignPinAccessStorage::appendIoPinPortCandidatePoints(DesignIoPinId pin,
+void DesignPinAccessStorage::appendIoPinPortCandidatePoints(DesignBlockTermId pin,
                                                              uint32_t port_index,
                                                              uint32_t group_index,
                                                              std::vector<DesignPinAccessPoint> points)
@@ -493,34 +493,34 @@ void DesignPinAccessStorage::appendIoPinPortCandidatePoints(DesignIoPinId pin,
   appendBlockPinCandidatePoints(blockPinAt(pin, port_index), group_index, std::move(points));
 }
 
-bool DesignPinAccessStorage::hasIoPinPortCandidateGroup(DesignIoPinId pin,
+bool DesignPinAccessStorage::hasIoPinPortCandidateGroup(DesignBlockTermId pin,
                                                          uint32_t port_index,
                                                          uint32_t group_index) const
 {
   return hasBlockPinCandidateGroup(blockPinAt(pin, port_index), group_index);
 }
 
-std::span<const DesignPinAccessCandidateGroup> DesignPinAccessStorage::ioPinPortCandidateGroups(DesignIoPinId pin,
+std::span<const DesignPinAccessCandidateGroup> DesignPinAccessStorage::ioPinPortCandidateGroups(DesignBlockTermId pin,
                                                                                                     uint32_t port_index) const
 {
   return blockPinCandidateGroups(blockPinAt(pin, port_index));
 }
 
-const DesignPinAccessCandidateGroup& DesignPinAccessStorage::ioPinPortCandidateGroup(DesignIoPinId pin,
+const DesignPinAccessCandidateGroup& DesignPinAccessStorage::ioPinPortCandidateGroup(DesignBlockTermId pin,
                                                                                         uint32_t port_index,
                                                                                         uint32_t group_index) const
 {
   return blockPinCandidateGroup(blockPinAt(pin, port_index), group_index);
 }
 
-bool DesignPinAccessStorage::clearIoPinPortCandidateGroup(DesignIoPinId pin,
+bool DesignPinAccessStorage::clearIoPinPortCandidateGroup(DesignBlockTermId pin,
                                                            uint32_t port_index,
                                                            uint32_t group_index)
 {
   return clearBlockPinCandidateGroup(blockPinAt(pin, port_index), group_index);
 }
 
-bool DesignPinAccessStorage::clearIoPinPortCandidateGroups(DesignIoPinId pin, uint32_t port_index)
+bool DesignPinAccessStorage::clearIoPinPortCandidateGroups(DesignBlockTermId pin, uint32_t port_index)
 {
   return clearBlockPinCandidateGroups(blockPinAt(pin, port_index));
 }
@@ -554,17 +554,17 @@ bool DesignPinAccessStorage::clearInstancePinAccessGroup(DesignInstanceId instan
   return true;
 }
 
-void DesignPinAccessStorage::setPreferredInstancePinAccess(DesignInstancePinId pin,
+void DesignPinAccessStorage::setPreferredInstancePinAccess(DesignInstanceTermId pin,
                                                             std::vector<DesignPreferredPinAccessRef> preferences)
 {
   ensureRoot();
-  ensureInstancePin(pin);
+  ensureInstanceTerm(pin);
   if (preferences.empty()) {
     (void) clearPreferredInstancePinAccess(pin);
     return;
   }
   validatePreferences(pin, preferences);
-  const auto instance = _netlist.instancePin(pin).instance;
+  const auto instance = _netlist.instanceTerm(pin).instance;
   auto* existing = _registry.try_get<DesignInstancePreferredPinAccess>(instance.entity());
   if (existing == nullptr) {
     DesignInstancePreferredPinAccess replacement;
@@ -580,10 +580,10 @@ void DesignPinAccessStorage::setPreferredInstancePinAccess(DesignInstancePinId p
   existing->entries.push_back(DesignInstancePreferredPinAccessEntry{.pin = pin, .values = std::move(preferences)});
 }
 
-std::span<const DesignPreferredPinAccessRef> DesignPinAccessStorage::preferredInstancePinAccess(DesignInstancePinId pin) const
+std::span<const DesignPreferredPinAccessRef> DesignPinAccessStorage::preferredInstancePinAccess(DesignInstanceTermId pin) const
 {
-  ensureInstancePin(pin);
-  const auto instance = _netlist.instancePin(pin).instance;
+  ensureInstanceTerm(pin);
+  const auto instance = _netlist.instanceTerm(pin).instance;
   const auto* preferences = _registry.try_get<const DesignInstancePreferredPinAccess>(instance.entity());
   if (preferences == nullptr) {
     return {};
@@ -593,10 +593,10 @@ std::span<const DesignPreferredPinAccessRef> DesignPinAccessStorage::preferredIn
                           : std::span<const DesignPreferredPinAccessRef>{entry->values};
 }
 
-bool DesignPinAccessStorage::clearPreferredInstancePinAccess(DesignInstancePinId pin)
+bool DesignPinAccessStorage::clearPreferredInstancePinAccess(DesignInstanceTermId pin)
 {
-  ensureInstancePin(pin);
-  const auto instance = _netlist.instancePin(pin).instance;
+  ensureInstanceTerm(pin);
+  const auto instance = _netlist.instanceTerm(pin).instance;
   auto* preferences = _registry.try_get<DesignInstancePreferredPinAccess>(instance.entity());
   if (preferences == nullptr) {
     return false;
@@ -614,63 +614,52 @@ bool DesignPinAccessStorage::clearPreferredInstancePinAccess(DesignInstancePinId
   return true;
 }
 
-bool DesignPinAccessStorage::referencesDesignVia(DesignViaId via) const
+namespace {
+
+template <typename Visit>
+bool visitDesignViaReferences(const DesignPinAccessStorage::registry_type& registry, Visit visit)
 {
-  if (!via || !_registry.valid(via.entity()) || !_registry.all_of<DesignVia>(via.entity())) {
-    return false;
-  }
-  const auto references = [via](const auto& groups) {
+  const auto visit_groups = [&](const auto& groups) {
     for (const auto& group : groups) {
       for (const auto& point : group.points) {
-        if (std::any_of(point.vias.begin(), point.vias.end(), [via](const auto& candidate) {
-              return candidate.design_via == via;
-            })) {
-          return true;
+        for (const auto& via : point.vias) {
+          if (via.design_via && visit(via.design_via)) return true;
         }
       }
     }
     return false;
   };
-
-  if (const auto* root_catalog = catalog(); root_catalog != nullptr) {
-    for (const auto& port_groups : root_catalog->master_port_groups) {
-      if (references(port_groups.groups)) {
-        return true;
-      }
+  for (const auto [entity, catalog] : registry.view<const DesignPinAccessCatalog>().each()) {
+    for (const auto& port : catalog.master_port_groups) {
+      if (visit_groups(port.groups)) return true;
     }
   }
-  const auto block_pins = _registry.view<const DesignBlockPin, const DesignBlockPinAccessGroups>();
-  for (const auto entity : block_pins) {
-    if (references(block_pins.get<const DesignBlockPinAccessGroups>(entity).groups)) {
-      return true;
-    }
+  for (const auto [entity, pin, groups] : registry.view<const DesignBlockPin, const DesignBlockPinAccessGroups>().each()) {
+    if (visit_groups(groups.groups)) return true;
   }
   return false;
+}
+
+}  // namespace
+
+bool DesignPinAccessStorage::referencesDesignVia(DesignViaId via) const
+{
+  return referencesDesignVia(_registry, via);
+}
+
+bool DesignPinAccessStorage::referencesDesignVia(const registry_type& registry, DesignViaId via)
+{
+  return detail::containsVia(registry, via)
+         && visitDesignViaReferences(registry, [via](DesignViaId candidate) { return candidate == via; });
 }
 
 std::vector<DesignViaId> DesignPinAccessStorage::referencedDesignVias() const
 {
   std::vector<DesignViaId> result;
-  const auto append = [&result](const auto& groups) {
-    for (const auto& group : groups) {
-      for (const auto& point : group.points) {
-        for (const auto& via : point.vias) {
-          if (via.design_via && std::find(result.begin(), result.end(), via.design_via) == result.end()) {
-            result.push_back(via.design_via);
-          }
-        }
-      }
-    }
-  };
-  if (const auto* root_catalog = catalog(); root_catalog != nullptr) {
-    for (const auto& port_groups : root_catalog->master_port_groups) {
-      append(port_groups.groups);
-    }
-  }
-  const auto block_pins = _registry.view<const DesignBlockPin, const DesignBlockPinAccessGroups>();
-  for (const auto entity : block_pins) {
-    append(block_pins.get<const DesignBlockPinAccessGroups>(entity).groups);
-  }
+  visitDesignViaReferences(_registry, [&result](DesignViaId via) {
+    if (std::ranges::find(result, via) == result.end()) result.push_back(via);
+    return false;
+  });
   return result;
 }
 
@@ -711,19 +700,19 @@ void DesignPinAccessStorage::ensureRoot() const
 
 void DesignPinAccessStorage::ensureInstance(DesignInstanceId id) const
 {
-  if (!id || !_registry.valid(id.entity()) || !_registry.all_of<DesignInstance, DesignInstancePins>(id.entity())) {
+  if (!id || !_registry.valid(id.entity()) || !_registry.all_of<DesignInstance, DesignInstanceTerms>(id.entity())) {
     throw std::out_of_range("invalid design instance id");
   }
 }
 
-void DesignPinAccessStorage::ensureInstancePin(DesignInstancePinId id) const
+void DesignPinAccessStorage::ensureInstanceTerm(DesignInstanceTermId id) const
 {
   if (!_netlist.contains(id)) {
     throw std::out_of_range("invalid design instance pin id");
   }
 }
 
-void DesignPinAccessStorage::ensureIoPin(DesignIoPinId id) const
+void DesignPinAccessStorage::ensureBlockTerm(DesignBlockTermId id) const
 {
   if (!id || !_registry.valid(id.entity()) || !_registry.all_of<DesignBlockTerm>(id.entity())) {
     throw std::out_of_range("invalid design IO pin id");
@@ -758,11 +747,7 @@ void DesignPinAccessStorage::validateAccessPoint(const DesignPinAccessPoint& poi
     throw std::invalid_argument("pin-access point layer, direction mask or access type is invalid");
   }
   for (const auto& via : point.vias) {
-    const bool has_tech_via = static_cast<bool>(via.tech_via);
-    const bool has_design_via = static_cast<bool>(via.design_via);
-    if (via.cut_count == 0u || has_tech_via == has_design_via
-        || (has_tech_via && (!tech.valid(via.tech_via.entity()) || !tech.all_of<TechViaMaster>(via.tech_via.entity())))
-        || (has_design_via && (!_registry.valid(via.design_via.entity()) || !_registry.all_of<DesignVia>(via.design_via.entity())))) {
+    if (via.cut_count == 0u || !detail::hasValidViaReference(_registry, tech, via.tech_via, via.design_via)) {
       throw std::invalid_argument("pin-access point VIA reference is invalid");
     }
   }
@@ -818,11 +803,11 @@ void DesignPinAccessStorage::validateInstanceGroup(DesignInstanceId instance, ui
   }
 }
 
-void DesignPinAccessStorage::validatePreferences(DesignInstancePinId pin,
+void DesignPinAccessStorage::validatePreferences(DesignInstanceTermId pin,
                                                   const std::vector<DesignPreferredPinAccessRef>& preferences) const
 {
-  ensureInstancePin(pin);
-  const auto& instance_pin = _netlist.instancePin(pin);
+  ensureInstanceTerm(pin);
+  const auto& instance_pin = _netlist.instanceTerm(pin);
   const auto* selection = _registry.try_get<const DesignInstancePinAccessGroupIndex>(instance_pin.instance.entity());
   if (selection == nullptr) {
     throw std::invalid_argument("preferred pin-access point requires an instance group selection");
@@ -852,8 +837,8 @@ void DesignPinAccessStorage::validatePreferredAccess(DesignInstanceId instance,
   }
   for (std::size_t index = 0; index < preferences.entries.size(); ++index) {
     const auto& entry = preferences.entries[index];
-    ensureInstancePin(entry.pin);
-    if (entry.values.empty() || _netlist.instancePin(entry.pin).instance != instance
+    ensureInstanceTerm(entry.pin);
+    if (entry.values.empty() || _netlist.instanceTerm(entry.pin).instance != instance
         || std::any_of(preferences.entries.begin(), preferences.entries.begin() + index,
                        [&entry](const auto& prior) { return prior.pin == entry.pin; })) {
       throw std::invalid_argument("instance preferred pin-access entry is invalid");
@@ -881,9 +866,9 @@ DesignMasterPortPinAccessGroups* DesignPinAccessStorage::findMasterPortGroups(De
   return found == root_catalog.master_port_groups.end() ? nullptr : &*found;
 }
 
-DesignBlockPinId DesignPinAccessStorage::blockPinAt(DesignIoPinId pin, uint32_t port_index) const
+DesignBlockPinId DesignPinAccessStorage::blockPinAt(DesignBlockTermId pin, uint32_t port_index) const
 {
-  ensureIoPin(pin);
+  ensureBlockTerm(pin);
   const auto pins = _netlist.blockPins(DesignBlockTermId{pin.entity()});
   if (port_index >= pins.size()) {
     throw std::out_of_range("IO pin access references an invalid port index");
@@ -955,13 +940,13 @@ bool DesignPinAccessStorage::instanceHasCandidateGroup(DesignInstanceId instance
   return false;
 }
 
-bool DesignPinAccessStorage::masterPortBelongsToInstancePin(LibraryMasterPortId master_port, DesignInstancePinId pin) const
+bool DesignPinAccessStorage::masterPortBelongsToInstancePin(LibraryMasterPortId master_port, DesignInstanceTermId pin) const
 {
   ensureMasterPort(master_port);
-  ensureInstancePin(pin);
+  ensureInstanceTerm(pin);
   const auto& library = _library_registry.registry();
   const auto& port = library.get<const LibraryMasterPort>(master_port.entity());
-  return port.term == _netlist.instancePin(pin).master_term;
+  return port.term == _netlist.instanceTerm(pin).master_term;
 }
 
 }  // namespace eccdb

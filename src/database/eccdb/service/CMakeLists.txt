@@ -17,16 +17,12 @@ eccdb_core_module(eccdb_service
   constraint/ConstraintService.cpp
   floorplan/FloorplanService.cpp
   connectivity/ConnectivityService.cpp
-  geometry/GeometryQueryService.cpp
-  geometry/GeometryPayloadService.cpp
-  geometry/GeometryOccurrenceService.cpp
-  geometry/GeometryHitTestService.cpp
-  geometry/GeometryEditService.cpp
-  geometry/GeometryMutation.cpp
+  fill/FillService.cpp
   geometry/PhysicalDesignService.cpp
-  geometry/PhysicalDesignNetQueries.cpp
   geometry/PhysicalDesignGeometry.cpp
+  geometry/PhysicalDesignNetQueries.cpp
   routing/RoutingService.cpp
+  routing/RouteTranslation.cpp
 )
 eccdb_storage_target(eccdb_service_objects)
 set_target_properties(eccdb_service_objects PROPERTIES EXPORT_NAME service)

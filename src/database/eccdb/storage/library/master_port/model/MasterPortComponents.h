@@ -6,10 +6,9 @@
 #include <cstdint>
 #include <vector>
 
-#include "geometry/GeometryEntity.h"
-#include "library/common/LibraryGeometry.h"
-#include "library/common/LibraryTypes.h"
-#include "tech/common/TechLayerTypes.h"
+#include "library/ViaPlacement.h"
+#include "library/LibraryTypes.h"
+#include "tech/layer/LayerGeometry.h"
 
 namespace eccdb {
 
@@ -25,22 +24,13 @@ enum class LibraryMasterPortClass : uint8_t
   kBump
 };
 
-// Persistent payload for one LEF PORT LAYER clause. Geometry primitives are
-// independent entities; this vector preserves the source order of RECT and
-// POLYGON values without duplicating their payload in the PORT component.
-struct LibraryPortLayerGeometry
-{
-  TechLayerId layer;
-  std::vector<GeometryShapeId> geometry;
-};
-
 // One complete LEF PORT and the only payload component on its entity. The
 // owner term is maintained by LibraryMasterPortStorage.
-struct LibraryMasterPin
+struct LibraryMasterPort
 {
   LibraryMasterPortClass port_class = LibraryMasterPortClass::kNone;
-  std::vector<LibraryPortLayerGeometry> layer_clauses;
-  std::vector<GeometryShapeId> vias;
+  std::vector<LayerGeometry> layer_clauses;
+  std::vector<LibraryViaPlacement> vias;
 
   // Storage-managed reverse link to the logical PIN that owns this PORT.
   LibraryMasterTermId term;

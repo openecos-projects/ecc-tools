@@ -14,7 +14,6 @@
 #include "DesignTestFixture.h"
 #include "connectivity/ConnectivityService.h"
 #include "context/DatabaseContext.h"
-#include "geometry/GeometryEditService.h"
 #include "instance/InstanceService.h"
 
 namespace eccdb {
@@ -65,7 +64,7 @@ TEST_F(DesignStorageTest, NativeStorageReadsServiceManagedConnectivityAndLifecyc
   const auto instance = instances.create(createInstance("u1", {10, 20}));
   const auto input = netlist.findInstanceTerm(instance, "A");
   const auto block = connectivity.createBlockTerm(
-      DesignBlockTerm{.name = "IN", .direction = DesignIoPinDirection::kInput, .use = DesignSignalUse::kSignal});
+      DesignBlockTerm{.name = "IN", .direction = DesignBlockTermDirection::kInput, .use = DesignSignalUse::kSignal});
 
   ASSERT_TRUE(signal);
   ASSERT_TRUE(power);
@@ -239,7 +238,7 @@ TEST_F(DesignStorageTest, DeferredNotificationsPreservePermanentGeometryDeletion
   ChangeObserver observer;
   context.addObserver(observer);
   const auto revision = context.revision();
-  const std::array deletions{GeometryShapeId{static_cast<GeometryEntity>(42)}};
+  const std::array deletions{ShapeHandle::compactWire(1, 0, 0)};
   const DatabaseChange change{.domains = DatabaseChangeDomain::kGeometry, .geometry_deletions = deletions};
 
   {
@@ -347,7 +346,6 @@ TEST_F(DesignStorageTest, DeferredCommitCompletesWhileObserverFreezesReads)
   DatabaseContext context{design};
   ReadFreezingBatchObserver observer{context};
   context.addObserver(observer);
-  GeometryEditService geometry_edits{context};
   const auto revision = context.revision();
   std::latch contenders_started{2};
   std::latch batch_published{1};

@@ -11,8 +11,9 @@
 #include <vector>
 
 #include "design/DesignAccess.h"
-#include "design/common/DesignTypes.h"
-#include "geometry/GeometryEntity.h"
+#include "design/DesignIds.h"
+#include "design/routing/component/ShapeHandle.h"
+#include "design/GeometryOwner.h"
 
 namespace eccdb {
 
@@ -52,13 +53,13 @@ struct DatabaseChange
   DatabaseChangeDomain domains = DatabaseChangeDomain::kNone;
   std::span<const DesignInstanceId> instances;
   std::span<const DesignNetId> nets;
-  std::span<const GeometryShapeId> shapes;
+  std::span<const DesignRouteShapeId> shapes;
   // Canonical children replaced under surviving owners. Detached journals
   // must not restore old children into the new collection.
   std::span<const GeometryOwner> geometry_replacements;
   // Permanent child deletions, distinct from reversible session removal.
   // beforeChange may capture the live owner/ordinal; afterChange commits it.
-  std::span<const GeometryShapeId> geometry_deletions;
+  std::span<const DesignRouteShapeId> geometry_deletions;
 };
 
 class DatabaseObserver

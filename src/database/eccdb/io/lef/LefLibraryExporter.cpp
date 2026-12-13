@@ -14,7 +14,7 @@
 #include "lef/LefExportFormat.h"
 #include "antenna/AntennaService.h"
 #include "library/LibraryStore.h"
-#include "tech/common/AntennaRuleTypes.h"
+#include "tech/antenna/AntennaRuleTypes.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "tech/TechStore.h"
 
@@ -407,8 +407,8 @@ class LibraryWriter
       _output << "      LAYER " << layerName(clause.layer) << " ;\n";
       writeGeometry(clause.geometry, "        ");
     }
-    for (const auto shape : port.vias) {
-      writeVia(_library.geometryRegistry().get<LibraryViaPlacement>(shape), "      ");
+    for (const auto& via : port.vias) {
+      writeVia(via, "      ");
     }
     _output << "    END\n";
   }
@@ -433,32 +433,27 @@ class LibraryWriter
       }
       writeGeometry(clause.geometry, "      ");
     }
-    for (const auto shape : obs.vias) {
-      writeVia(_library.geometryRegistry().get<LibraryViaPlacement>(shape), "    ");
+    for (const auto& via : obs.vias) {
+      writeVia(via, "    ");
     }
     _output << "  END\n";
   }
 
-  void writeGeometry(std::span<const GeometryShapeId> geometry, std::string_view indent)
+  void writeGeometry(const PlanarGeometry& geometry, std::string_view indent)
   {
-    const auto& storage = _library.geometryStorage();
-    for (const auto shape : geometry) {
-      const auto kind = storage.geometryRegistry().shape(shape).kind;
-      if (kind == GeometryShapeKind::kRectangle) {
-        const auto rect = storage.rectangle(shape).rectangle;
-        _output << indent << "RECT " << distance(rect.ll_x) << ' ' << distance(rect.ll_y) << ' ' << distance(rect.ur_x) << ' '
-                << distance(rect.ur_y) << " ;\n";
-      } else if (kind == GeometryShapeKind::kPolygon) {
-        const auto points = storage.polygonPoints(shape);
-        if (points.size() < 3u) {
-          throw std::logic_error("Library polygon has fewer than three points");
-        }
-        _output << indent << "POLYGON";
-        for (const auto point : points) {
-          _output << ' ' << distance(point.x) << ' ' << distance(point.y);
-        }
-        _output << " ;\n";
+    for (const auto rect : geometry.rects) {
+      _output << indent << "RECT " << distance(rect.ll_x) << ' ' << distance(rect.ll_y) << ' ' << distance(rect.ur_x) << ' '
+              << distance(rect.ur_y) << " ;\n";
+    }
+    for (const auto& polygon : geometry.polygons) {
+      if (polygon.points.size() < 3u) {
+        throw std::logic_error("Library polygon has fewer than three points");
       }
+      _output << indent << "POLYGON";
+      for (const auto point : polygon.points) {
+        _output << ' ' << distance(point.x) << ' ' << distance(point.y);
+      }
+      _output << " ;\n";
     }
   }
 

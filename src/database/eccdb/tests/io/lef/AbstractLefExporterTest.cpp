@@ -37,8 +37,8 @@ TEST(AbstractLefExporterTest, ReimportsPlacedPortAndRoutingObstructionInDieCoord
   design.globalStorage().setInfo({.name = "hardened_block", .database_units_per_micron = 2000});
   design.globalStorage().setDieArea({.boundary = {{200, 400}, {4200, 6400}}});
   static_cast<void>(
-      design.netlistStorage().createIoPin({.name = "IN", .direction = DesignIoPinDirection::kInput, .use = DesignSignalUse::kClock},
-                                          {{.flags = DesignIoPinPortFlag::kHasPlacement,
+      design.netlistStorage().createBlockTerm({.name = "IN", .direction = DesignBlockTermDirection::kInput, .use = DesignSignalUse::kClock},
+                                          {{.flags = DesignBlockPinFlag::kHasPlacement,
                                             .placement_status = DesignPlacementStatus::kFixed,
                                             .origin = {400, 800},
                                             .orientation = DesignOrientation::kW,
@@ -46,7 +46,7 @@ TEST(AbstractLefExporterTest, ReimportsPlacedPortAndRoutingObstructionInDieCoord
   static_cast<void>(design.constraintStorage().createBlockage({.kind = DesignBlockageKind::kRouting,
                                                                .flags = DesignBlockageFlag::kHasLayer,
                                                                .layer = routing,
-                                                               .rectangles = {{800, 1200, 1400, 1800}}}));
+                                                               .geometry = {.rects = {{800, 1200, 1400, 1800}}}}));
 
   const auto path = std::filesystem::path(testing::TempDir()) / "eccdb-wp06b1-abstract.lef";
   AbstractLefExporter::write(path, tech, session.library(), design);
@@ -68,9 +68,8 @@ TEST(AbstractLefExporterTest, ReimportsPlacedPortAndRoutingObstructionInDieCoord
   ASSERT_EQ(pin.ports.size(), 1u);
   const auto& port = library.masterPortStorage().masterPort(pin.ports.front());
   ASSERT_EQ(port.layer_clauses.size(), 1u);
-  ASSERT_EQ(port.layer_clauses.front().geometry.size(), 1u);
-  EXPECT_EQ(library.geometryRegistry().get<GeometryRectangle>(port.layer_clauses.front().geometry.front()).rectangle,
-            (Rect{50, 200, 100, 300}));
+  ASSERT_EQ(port.layer_clauses.front().geometry.rects.size(), 1u);
+  EXPECT_EQ(port.layer_clauses.front().geometry.rects.front(), (Rect{50, 200, 100, 300}));
   ASSERT_TRUE(masters.hasObs(id));
   ASSERT_EQ(masters.obs(id).layer_clauses.size(), 1u);
   EXPECT_EQ(masters.obs(id).layer_clauses.front().layer, layer);

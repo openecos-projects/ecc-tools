@@ -8,11 +8,9 @@
 #include <string_view>
 #include <vector>
 
-#include "geometry/DomainGeometryStorage.h"
 #include "library/LibraryRegistry.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/cell_master/model/MasterObsComponents.h"
-#include "library/cell_master/storage/MasterObsInput.h"
 
 namespace eccdb {
 
@@ -23,8 +21,8 @@ class LibraryCellMasterStorage
  public:
   using registry_type = LibraryRegistry::registry_type;
 
-  LibraryCellMasterStorage(LibraryRegistry& registry, const TechRegistry& tech_registry, DomainGeometryStorage& geometry)
-      : _registry(registry.registry()), _tech_registry(tech_registry), _geometry(geometry)
+  LibraryCellMasterStorage(LibraryRegistry& registry, const TechRegistry& tech_registry)
+      : _registry(registry.registry()), _tech_registry(tech_registry)
   {
   }
 
@@ -43,22 +41,16 @@ class LibraryCellMasterStorage
 
   [[nodiscard]] bool hasObs(LibraryCellMasterId owner) const;
   [[nodiscard]] const LibraryMasterObs& obs(LibraryCellMasterId owner) const;
-  void setObs(LibraryCellMasterId owner, LibraryMasterObsInput obs);
-  void appendObs(LibraryCellMasterId owner, LibraryMasterObsInput obs);
-  void appendObsTrusted(LibraryCellMasterId owner, LibraryMasterObsInput obs);
+  void setObs(LibraryCellMasterId owner, LibraryMasterObs obs);
+  void appendObs(LibraryCellMasterId owner, LibraryMasterObs obs);
+  void validateObs(const LibraryMasterObs& obs) const;
   void clearObs(LibraryCellMasterId owner);
 
  private:
   void ensureCellMaster(LibraryCellMasterId id) const;
   void validateCellMaster(const LibraryCellMaster& master, LibraryCellMasterId ignored = {}) const;
-  void validateObs(const LibraryMasterObsInput& obs) const;
-  void validateObsLayerClause(const LibraryObsLayerClauseInput& clause) const;
-  [[nodiscard]] LibraryMasterObs materializeObs(LibraryCellMasterId owner, LibraryMasterObsInput obs, bool validate_geometry);
-  void destroyGeometry(const LibraryMasterObs& obs) noexcept;
-
   registry_type& _registry;
   const TechRegistry& _tech_registry;
-  DomainGeometryStorage& _geometry;
 };
 
 }  // namespace eccdb

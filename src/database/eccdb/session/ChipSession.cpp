@@ -11,7 +11,7 @@ namespace eccdb {
 
 ChipSession::ChipSession()
     : _library(_technology.techRegistry()),
-      _design(_technology.techRegistry(), _library.libraryRegistry(), &_technology.geometryRegistry()),
+      _design(_technology.techRegistry(), _library.libraryRegistry()),
       _context(_technology, _library, _design)
 {
 }

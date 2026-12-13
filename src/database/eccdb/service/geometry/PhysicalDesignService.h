@@ -8,24 +8,22 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <vector>
 
 #include "common/GeometryTypes.h"
-#include "design/common/DesignTypes.h"
+#include "design/DesignIds.h"
+#include "design/Orientation.h"
 #include "design/constraint/model/ConstraintComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
-#include "design/geometry/DesignGeometryComponents.h"
 #include "design/global/model/DesignGlobalComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "design/non_default_rule/component/NonDefaultRuleComponents.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "design/routing/component/WireRouting.h"
-#include "design/via/component/ViaComponents.h"
+#include "design/routing/via/ViaComponents.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/cell_master/model/MasterObsComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "library/site/model/SiteComponents.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/cut_layer/model/CutLayerComponents.h"
 #include "tech/cut_layer/model/CutRuleComponents.h"
 #include "tech/cut_layer/model/CutRuleIds.h"
@@ -102,8 +100,8 @@ struct PhysicalGeometryVisitor
 
 struct PhysicalNetPinVisitor
 {
-  std::function<void(DesignInstancePinId, const DesignInstancePin&, const DesignInstance&, const LibraryMasterTerm&)> instance_pin;
-  std::function<void(DesignIoPinId, const DesignIoPin&)> io_pin;
+  std::function<void(DesignInstanceTermId, const DesignInstanceTerm&, const DesignInstance&, const LibraryMasterTerm&)> instance_pin;
+  std::function<void(DesignBlockTermId, const DesignBlockTerm&)> io_pin;
 };
 
 // A DesignNet may reference either a technology-scope LEF NDR or a
@@ -125,19 +123,6 @@ struct PhysicalRoutingViaLayers
   TechRoutingLayerId top;
 };
 
-// These visitors borrow EccDB route/geometry storage. Callback arguments are
-// valid only during the callback; callers must not mutate the corresponding
-// storage while visiting it.
-struct PhysicalNetGeometryVisitor
-{
-  // These are borrowed canonical GeometryRegistry components.  In
-  // particular, polygon points and VIA origins are not copied into an
-  // import-boundary DTO for every callback.
-  std::function<void(const DesignGeometryRectangle&)> rectangle;
-  std::function<void(const DesignGeometryPolygon&)> polygon;
-  std::function<void(const DesignGeometryNetVia&)> via;
-};
-
 // Read-only, adapter-facing view over the three EccDB storage roots. It does
 // not expose ODB/iRT types and does not cache pointers into mutable storage.
 class PhysicalDesignService
@@ -148,10 +133,7 @@ class PhysicalDesignService
   using CutLayerVisitor = std::function<void(TechCutLayerId, uint32_t sequence_index, const TechLayerInfo&, const TechCutLayer&)>;
   using MastersliceLayerVisitor
       = std::function<void(TechMastersliceLayerId, uint32_t sequence_index, const TechLayerInfo&, const TechMastersliceLayer&)>;
-  using TrackGridVisitor = std::function<void(DesignTrackGridId, const DesignTrackGrid&)>;
-  using GCellGridVisitor = std::function<void(DesignGCellGridId, const DesignGCellGrid&)>;
   using NetVisitor = std::function<void(DesignNetId, const DesignNet&)>;
-  using NetWireVisitor = std::function<void(DesignWireId, const DesignWire&)>;
   using RoutingBlockageVisitor = std::function<void(DesignBlockageId, const DesignBlockage&)>;
   using TechViaVisitor = std::function<void(TechViaMasterId, const TechViaMaster&, const TechViaGeometry&)>;
   using TechViaRuleGenerateVisitor
@@ -184,9 +166,7 @@ class PhysicalDesignService
   [[nodiscard]] bool hasCoreArea() const noexcept;
   [[nodiscard]] Rect coreBounds() const;
 
-  [[nodiscard]] TechLayerId findLayer(std::string_view name) const;
   [[nodiscard]] std::optional<uint32_t> layerPosition(TechLayerId layer) const noexcept;
-  [[nodiscard]] LibrarySiteId findSite(std::string_view name) const;
   [[nodiscard]] const LibrarySite& site(LibrarySiteId id) const;
   [[nodiscard]] const LibraryCellMaster& master(LibraryCellMasterId id) const;
   [[nodiscard]] const LibraryMasterTerm& masterTerm(LibraryMasterTermId id) const;
@@ -194,8 +174,6 @@ class PhysicalDesignService
   [[nodiscard]] const DesignInstanceTerm& instanceTerm(DesignInstanceTermId id) const;
   [[nodiscard]] std::span<const DesignInstanceTermId> instanceTerms(DesignInstanceId instance) const;
   [[nodiscard]] const DesignBlockPin& blockPin(DesignBlockPinId id) const;
-  [[nodiscard]] const DesignPinRectangle& blockPinRectangle(GeometryShapeId id) const noexcept;
-  [[nodiscard]] DesignNetId findSpecialNet(std::string_view name) const;
 
   void forEachSite(const SiteVisitor& visitor) const;
   void forEachMaster(const MasterVisitor& visitor) const;
@@ -217,44 +195,11 @@ class PhysicalDesignService
   void forEachMastersliceLayer(const MastersliceLayerVisitor& visitor) const;
   void forEachCutSpacingRule(TechCutLayerId layer, const CutSpacingRuleVisitor& visitor) const;
 
-  [[nodiscard]] const TechViaRuleGenerate& techViaRuleGenerate(TechViaRuleGenerateId id) const;
-  [[nodiscard]] const TechViaRuleGenerateBottomLayer& techViaRuleGenerateBottomLayer(TechViaRuleGenerateId id) const;
-  [[nodiscard]] const TechViaRuleGenerateCutLayer& techViaRuleGenerateCutLayer(TechViaRuleGenerateId id) const;
-  [[nodiscard]] const TechViaRuleGenerateTopLayer& techViaRuleGenerateTopLayer(TechViaRuleGenerateId id) const;
-  [[nodiscard]] std::vector<TechViaRuleGenerateId> viaRuleGeneratesForLayer(TechLayerId layer) const;
-  [[nodiscard]] std::vector<TechViaRuleGenerateId> viaRuleGeneratesForCutLayer(TechCutLayerId layer) const;
-
-  void forEachTrackGrid(const TrackGridVisitor& visitor) const;
-  void forEachTrackGrid(TechRoutingLayerId layer, const TrackGridVisitor& visitor) const;
-  void forEachGCellGrid(const GCellGridVisitor& visitor) const;
-  [[nodiscard]] std::vector<int32_t> trackCoordinates(DesignTrackGridId grid) const;
-  [[nodiscard]] std::vector<int32_t> trackCoordinates(TechRoutingLayerId layer, DesignAxis axis) const;
-
   void forEachRegularNet(const NetVisitor& visitor) const;
   void forEachSpecialNet(const NetVisitor& visitor) const;
-  [[nodiscard]] DesignNetId findRegularNet(std::string_view name) const;
-  [[nodiscard]] DesignInstanceId findInstance(std::string_view name) const;
-  // The pin name is the logical LibraryMasterTerm name, not a physical PORT
-  // name. Requires a live instance and library cache, with master-term
-  // membership/order unchanged since instance creation.
-  [[nodiscard]] DesignInstancePinId findInstancePin(DesignInstanceId instance, std::string_view master_term_name) const;
-  // OpenDB-aligned dbITerm spelling. InstancePin remains a compatibility
-  // alias for the same independent design-term component.
-  [[nodiscard]] DesignInstanceTermId findInstanceTerm(DesignInstanceId instance, std::string_view master_term_name) const;
-  [[nodiscard]] const DesignInstanceTerm* findInstanceTermData(DesignInstanceId instance,
-                                                                 std::string_view master_term_name) const;
-  [[nodiscard]] DesignIoPinId findIoPin(std::string_view name) const;
-  // OpenDB-aligned dbBTerm spelling. IoPin remains a compatibility alias for
-  // the same block-term entity.
-  [[nodiscard]] DesignBlockTermId findBlockTerm(std::string_view name) const;
-  [[nodiscard]] LibraryCellMasterId findMaster(std::string_view name) const;
-  [[nodiscard]] LibraryMasterTermId findMasterTerm(LibraryCellMasterId master, std::string_view name) const;
   // Preserves source LEF PORT order. The span is invalidated if the term's
   // port storage is changed.
   [[nodiscard]] std::span<const LibraryMasterPortId> masterPorts(LibraryMasterTermId term) const;
-  // OpenDB-aligned dbMPin spelling. MasterPort remains a compatibility alias
-  // for the same independent library-pin entity.
-  [[nodiscard]] std::span<const LibraryMasterPinId> masterPins(LibraryMasterTermId term) const;
   // Preserves source DEF BPin order. The span is invalidated if the block
   // term's pin storage is changed.
   [[nodiscard]] std::span<const DesignBlockPinId> blockPins(DesignBlockTermId term) const;
@@ -264,20 +209,7 @@ class PhysicalDesignService
   // the read path does not revalidate them.
   void forEachNetPin(DesignNetId net, const PhysicalNetPinVisitor& visitor) const;
   [[nodiscard]] PhysicalNdrReference nonDefaultRule(DesignNetId net) const;
-  [[nodiscard]] bool netHasJumpers(DesignNetId net) const;
-  [[nodiscard]] bool isNetConnectedByAbutment(DesignNetId net) const;
-  [[nodiscard]] std::optional<std::string_view> nonDefaultRuleName(DesignNetId net) const;
 
-  void forEachNetWire(DesignNetId net, const NetWireVisitor& visitor) const;
-  using NetWireShapeVisitor = std::function<void(DesignWireId, const DesignWire&, DesignRouteShapeId,
-                                                const DesignRouteShape&, const DesignRouteShapeAttributes*)>;
-  // Direct geometry access; no DEF path decoding or per-Shape snapshot.
-  void forEachNetWireShape(DesignNetId net, const NetWireShapeVisitor& visitor) const;
-  // Resolves width/NDR and DEF endpoint extensions in the owning net context.
-  // Exact rectangle for Manhattan segments/patches; conservative bounds for
-  // diagonal segments and complex via geometry.
-  [[nodiscard]] Rect routeShapeBounds(DesignRouteShapeId shape) const;
-  void forEachNetGeometry(DesignNetId net, const PhysicalNetGeometryVisitor& visitor) const;
   [[nodiscard]] std::string_view viaName(TechViaMasterId tech_via, DesignViaId design_via) const;
   [[nodiscard]] PhysicalRoutingViaLayers routingViaLayers(TechViaMasterId tech_via, DesignViaId design_via) const;
 
@@ -288,17 +220,17 @@ class PhysicalDesignService
   // Visits one LEF PORT / dbMPin in master-local coordinates. The visitor
   // borrows only for the callback duration; it does not create design-domain
   // Shape objects for library geometry.
-  void forEachMasterPinGeometry(LibraryMasterPinId pin, const PhysicalGeometryVisitor& visitor) const;
+  void forEachMasterPinGeometry(LibraryMasterPortId pin, const PhysicalGeometryVisitor& visitor) const;
   // Visits one LEF PORT as it occurs below one placed dbITerm. This is the
   // precise occurrence counterpart to the aggregate dbITerm method below.
-  void forEachPlacedInstanceMasterPinGeometry(DesignInstanceTermId iterm, LibraryMasterPinId pin,
+  void forEachPlacedInstanceMasterPinGeometry(DesignInstanceTermId iterm, LibraryMasterPortId pin,
                                               const PhysicalGeometryVisitor& visitor) const;
-  void forEachPlacedInstancePinGeometry(DesignInstancePinId pin, const PhysicalGeometryVisitor& visitor) const;
+  void forEachPlacedInstancePinGeometry(DesignInstanceTermId pin, const PhysicalGeometryVisitor& visitor) const;
   // Visits one OpenDB dbBPin / DEF PORT. The geometry is transformed from the
   // BPin-local coordinates using only this BPin's placement.
   void forEachBlockPinGeometry(DesignBlockPinId pin, const PhysicalGeometryVisitor& visitor) const;
   // Compatibility aggregate over every dbBPin owned by one dbBTerm.
-  void forEachIoPinGeometry(DesignIoPinId pin, const PhysicalGeometryVisitor& visitor) const;
+  void forEachIoPinGeometry(DesignBlockTermId pin, const PhysicalGeometryVisitor& visitor) const;
   void forEachMasterObstructionGeometry(LibraryCellMasterId master, const PhysicalGeometryVisitor& visitor) const;
   void forEachPlacedMasterObstructionGeometry(DesignInstanceId instance, const PhysicalGeometryVisitor& visitor) const;
 

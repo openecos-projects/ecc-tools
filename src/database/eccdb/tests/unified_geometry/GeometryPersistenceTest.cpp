@@ -18,6 +18,7 @@
 
 #include "binary/BinaryDatabaseExporter.h"
 #include "binary/BinaryDatabaseImporter.h"
+#include "binary/v3/BinaryV3Archive.h"
 #include "def/DefDesignExporter.h"
 #include "def/DefDesignImporter.h"
 #include "design/DesignStore.h"
@@ -110,9 +111,10 @@ struct ImportedDesign
 {
   TemporaryFile lef{"geometry-edit", ".lef", kLef};
   TemporaryFile def{"geometry-edit", ".def", kDef};
-  TechStore technology;
-  LibraryStore library{technology.techRegistry()};
-  DesignStore design{technology.techRegistry(), library.libraryRegistry()};
+  ChipSession session;
+  TechStore& technology = session.technology();
+  LibraryStore& library = session.library();
+  DesignStore& design = session.design();
 
   ImportedDesign()
   {
@@ -132,7 +134,7 @@ struct ImportedDesign
   return layer ? TechRoutingLayerId{layer.entity()} : TechRoutingLayerId{};
 }
 
-[[nodiscard]] GeometryShapeId firstSegment(const DesignStore& design, DesignNetId net)
+[[nodiscard]] DesignRouteShapeId firstSegment(const DesignStore& design, DesignNetId net)
 {
   const auto& routing = design.routingStorage();
   for (const auto wire : routing.wireIds(net)) {
@@ -145,7 +147,7 @@ struct ImportedDesign
   return {};
 }
 
-[[nodiscard]] GeometryShapeId shapeWithWidth(const DesignStore& design, DesignNetId net, int32_t width)
+[[nodiscard]] DesignRouteShapeId shapeWithWidth(const DesignStore& design, DesignNetId net, int32_t width)
 {
   const auto& routing = design.routingStorage();
   for (const auto wire : routing.wireIds(net)) {
@@ -159,22 +161,25 @@ struct ImportedDesign
   return {};
 }
 
-void expectRectangle(const DesignStore& design, GeometryShapeId id, DesignNetId owner, Rect expected)
+bool hasNetShape(const DesignStore& design, DesignNetId owner, DesignNetShapeId id)
 {
-  const auto view = design.geometryStorage().shape(id);
-  ASSERT_TRUE(view.valid());
-  ASSERT_TRUE(view.valid());
-  EXPECT_EQ(view.metadata.kind, GeometryShapeKind::kRectangle);
-  EXPECT_EQ(view.metadata.owner.domain, GeometryOwnerDomain::kDesignNet);
-  EXPECT_EQ(view.metadata.owner.value, owner.packed());
-  const auto* rectangle = std::get_if<const DesignGeometryRectangle*>(&view.payload);
-  ASSERT_NE(rectangle, nullptr);
-  EXPECT_EQ((*rectangle)->rectangle, expected);
-  EXPECT_EQ((*rectangle)->mask, 2u);
-  EXPECT_EQ((*rectangle)->shape, "STRIPE");
+  const auto records = design.routingStorage().netShapes(owner);
+  return std::any_of(records.begin(), records.end(), [id](const auto& record) { return record.id == id; });
 }
 
-void expectSegmentCenterline(const DesignStore& design, GeometryShapeId id, Point begin, Point end)
+void expectRectangle(const DesignStore& design, DesignNetShapeId id, DesignNetId owner, Rect expected)
+{
+  const auto records = design.routingStorage().netShapes(owner);
+  const auto record = std::find_if(records.begin(), records.end(), [id](const auto& value) { return value.id == id; });
+  ASSERT_NE(record, records.end());
+  const auto* rectangle = std::get_if<DesignNetRectangle>(&record->shape);
+  ASSERT_NE(rectangle, nullptr);
+  EXPECT_EQ(rectangle->rectangle, expected);
+  EXPECT_EQ(rectangle->mask, 2u);
+  EXPECT_EQ(rectangle->shape, "STRIPE");
+}
+
+void expectSegmentCenterline(const DesignStore& design, DesignRouteShapeId id, Point begin, Point end)
 {
   const auto& shape = design.routingStorage().shape(id);
   const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry);
@@ -189,14 +194,14 @@ void populateAllOwnerGeometry(ImportedDesign& fixture)
   auto& netlist = design.netlistStorage();
   const auto m1 = routingLayer(fixture.technology, "M1");
   const auto signal = netlist.findRegularNet("sig");
-  const auto pin = netlist.findIoPin("IN");
+  const auto pin = netlist.findBlockTerm("IN");
   const auto instance = netlist.findInstance("u1");
   if (!m1 || !signal || !pin || !instance) {
     throw std::runtime_error("owner geometry fixture did not resolve imported objects");
   }
 
   const auto local_via = design.routingStorage().createVia(
-      DesignViaInput{.name = "OWNER_VIA",
+      DesignVia{.name = "OWNER_VIA",
                      .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {-4, -4, 4, 4}}},
                      .polygons = {{.layer = TechLayerId{m1.entity()}, .points = {{-3, -3}, {3, -3}, {3, 3}, {-3, 3}}}}});
 
@@ -204,7 +209,7 @@ void populateAllOwnerGeometry(ImportedDesign& fixture)
   const auto& existing_block_pin = netlist.blockPin(block_pin);
   netlist.updateBlockPin(
       block_pin,
-      DesignBlockPinInput{.flags = existing_block_pin.flags,
+      DesignBlockPin{.flags = existing_block_pin.flags,
                           .placement_status = existing_block_pin.placement_status,
                           .origin = existing_block_pin.origin,
                           .orientation = existing_block_pin.orientation,
@@ -216,7 +221,7 @@ void populateAllOwnerGeometry(ImportedDesign& fixture)
                           .vias = {{.design_via = local_via, .origin = {10, 10}}}});
 
   static_cast<void>(design.constraintStorage().createRegion(
-      DesignRegionInput{.name = "OWNER_FENCE", .type = DesignRegionType::kFence, .rectangles = {{0, 0, 500, 500}}}));
+      DesignRegion{.name = "OWNER_FENCE", .type = DesignRegionType::kFence, .rectangles = {{0, 0, 500, 500}}}));
   auto updated_instance = netlist.instance(instance);
   updated_instance.flags &= ~DesignInstanceFlag::kHasRegion;
   updated_instance.flags |= DesignInstanceFlag::kHasRegionBounds;
@@ -225,14 +230,14 @@ void populateAllOwnerGeometry(ImportedDesign& fixture)
   netlist.updateInstance(instance, std::move(updated_instance), region_bounds);
 
   static_cast<void>(design.constraintStorage().createBlockage(
-      DesignBlockageInput{.kind = DesignBlockageKind::kRouting,
+      DesignBlockage{.kind = DesignBlockageKind::kRouting,
                           .flags = DesignBlockageFlag::kHasLayer,
                           .layer = m1,
-                          .rectangles = {{600, 600, 650, 650}},
-                          .polygons = {{{700, 700}, {750, 700}, {750, 750}, {700, 750}}}}));
+                          .geometry = {.rects = {{600, 600, 650, 650}},
+                          .polygons = {Polygon{{{700, 700}, {750, 700}, {750, 750}, {700, 750}}}}}}));
   static_cast<void>(design.fillStorage().createFill(
-      DesignFillInput{.layer = TechLayerId{m1.entity()}, .rectangles = {{800, 800, 850, 850}}}));
-  design.floorplanStorage().setCoreArea(DesignCoreAreaInput{.boundary = {{10, 10}, {1900, 1900}}});
+      DesignFill{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{800, 800, 850, 850}}}}));
+  design.floorplanStorage().setCoreArea(DesignCoreArea{.boundary = {{10, 10}, {1900, 1900}}});
   design.guideStorage().replaceGuides(signal, {{.box = {0, 300, 200, 400}, .layer = m1}});
   design.guideStorage().replaceTrackAssignments(signal, {{.layer = m1, .box = {0, 450, 200, 450}}});
 }
@@ -251,29 +256,28 @@ void expectAllOwnerGeometry(const DesignStore& design, bool expect_runtime_conte
   const auto& via = design.routingStorage().via(local_via);
   ASSERT_EQ(via.rectangles.size(), 1u);
   ASSERT_EQ(via.polygons.size(), 1u);
-  const auto& geometry = design.geometryRegistry();
-  EXPECT_EQ(geometry.get<const DesignViaRectangle>(via.rectangles.front()).rectangle, (Rect{-4, -4, 4, 4}));
-  EXPECT_EQ(geometry.get<const DesignViaPolygon>(via.polygons.front()).points,
+  EXPECT_EQ(via.rectangles.front().rectangle, (Rect{-4, -4, 4, 4}));
+  EXPECT_EQ(via.polygons.front().points,
             (std::vector<Point>{{-3, -3}, {3, -3}, {3, 3}, {-3, 3}}));
 
-  const auto pin = netlist.findIoPin("IN");
+  const auto pin = netlist.findBlockTerm("IN");
   ASSERT_TRUE(pin);
   const auto block_pin = netlist.blockPins(pin).front();
   const auto& port = netlist.blockPin(block_pin);
   ASSERT_EQ(port.rectangles.size(), 1u);
   ASSERT_EQ(port.polygons.size(), 1u);
   ASSERT_EQ(port.vias.size(), 1u);
-  EXPECT_EQ(netlist.blockPinRectangle(port.rectangles.front()).rectangle, (Rect{-25, -25, 25, 25}));
-  EXPECT_EQ(netlist.blockPinPolygon(port.polygons.front()).points,
+  EXPECT_EQ(port.rectangles.front().rectangle, (Rect{-25, -25, 25, 25}));
+  EXPECT_EQ(port.polygons.front().points,
             (std::vector<Point>{{30, 0}, {50, 0}, {50, 20}, {30, 20}}));
-  EXPECT_EQ(netlist.blockPinVia(port.vias.front()).design_via, local_via);
-  EXPECT_EQ(netlist.blockPinVia(port.vias.front()).origin, (Point{10, 10}));
+  EXPECT_EQ(port.vias.front().design_via, local_via);
+  EXPECT_EQ(port.vias.front().origin, (Point{10, 10}));
 
   const auto region = design.constraintStorage().findRegion("OWNER_FENCE");
   ASSERT_TRUE(region);
   const auto& region_value = design.constraintStorage().region(region);
   ASSERT_EQ(region_value.rectangles.size(), 1u);
-  EXPECT_EQ(design.constraintStorage().regionRectangle(region_value.rectangles.front()), (Rect{0, 0, 500, 500}));
+  EXPECT_EQ(region_value.rectangles, (std::vector<Rect>{{0, 0, 500, 500}}));
 
   const auto instance = netlist.findInstance("u1");
   ASSERT_TRUE(instance);
@@ -282,8 +286,7 @@ void expectAllOwnerGeometry(const DesignStore& design, bool expect_runtime_conte
     EXPECT_NE(instance_value.flags & DesignInstanceFlag::kHasRegionBounds, 0u);
     EXPECT_EQ(instance_value.flags & DesignInstanceFlag::kHasRegion, 0u);
     ASSERT_EQ(instance_value.region_bounds.size(), 2u);
-    EXPECT_EQ(geometry.get<const GeometryRectangle>(instance_value.region_bounds[0]).rectangle, (Rect{20, 30, 60, 80}));
-    EXPECT_EQ(geometry.get<const GeometryRectangle>(instance_value.region_bounds[1]).rectangle, (Rect{100, 120, 180, 220}));
+    EXPECT_EQ(instance_value.region_bounds, (std::vector<Rect>{{20, 30, 60, 80}, {100, 120, 180, 220}}));
   } else {
     EXPECT_EQ(instance_value.flags & DesignInstanceFlag::kHasRegionBounds, 0u);
     EXPECT_NE(instance_value.flags & DesignInstanceFlag::kHasRegion, 0u);
@@ -291,23 +294,20 @@ void expectAllOwnerGeometry(const DesignStore& design, bool expect_runtime_conte
     const auto& normalized_region = design.constraintStorage().region(instance_value.region);
     EXPECT_EQ(normalized_region.type, DesignRegionType::kFence);
     ASSERT_EQ(normalized_region.rectangles.size(), 2u);
-    EXPECT_EQ(design.constraintStorage().regionRectangle(normalized_region.rectangles[0]), (Rect{20, 30, 60, 80}));
-    EXPECT_EQ(design.constraintStorage().regionRectangle(normalized_region.rectangles[1]), (Rect{100, 120, 180, 220}));
+    EXPECT_EQ(normalized_region.rectangles, (std::vector<Rect>{{20, 30, 60, 80}, {100, 120, 180, 220}}));
   }
 
   ASSERT_EQ(design.constraintStorage().blockageCount(), 1u);
   const auto& blockage = design.constraintStorage().blockage(design.constraintStorage().blockages().front());
-  ASSERT_EQ(blockage.rectangles.size(), 1u);
-  ASSERT_EQ(blockage.polygons.size(), 1u);
-  EXPECT_EQ(design.constraintStorage().blockageRectangle(blockage.rectangles.front()), (Rect{600, 600, 650, 650}));
-  const auto blockage_polygon = design.constraintStorage().blockagePolygon(blockage.polygons.front());
-  EXPECT_EQ((std::vector<Point>{blockage_polygon.begin(), blockage_polygon.end()}),
-            (std::vector<Point>{{700, 700}, {750, 700}, {750, 750}, {700, 750}}));
+  ASSERT_EQ(blockage.geometry.rects.size(), 1u);
+  ASSERT_EQ(blockage.geometry.polygons.size(), 1u);
+  EXPECT_EQ(blockage.geometry.rects, (std::vector<Rect>{{600, 600, 650, 650}}));
+  EXPECT_EQ(blockage.geometry.polygons, (std::vector{Polygon{{{700, 700}, {750, 700}, {750, 750}, {700, 750}}}}));
 
   ASSERT_EQ(design.fillStorage().fillCount(), 1u);
   const auto& fill = design.fillStorage().fill(design.fillStorage().fills().front());
-  ASSERT_EQ(fill.rectangles.size(), 1u);
-  EXPECT_EQ(design.fillStorage().rectangle(fill.rectangles.front()), (Rect{800, 800, 850, 850}));
+  ASSERT_EQ(fill.geometry.rects.size(), 1u);
+  EXPECT_EQ(fill.geometry.rects, (std::vector<Rect>{{800, 800, 850, 850}}));
   const auto die_boundary = design.globalStorage().dieBoundary();
   EXPECT_EQ((std::vector<Point>{die_boundary.begin(), die_boundary.end()}),
             (std::vector<Point>{{0, 0}, {2000, 2000}}));
@@ -322,18 +322,18 @@ void expectAllOwnerGeometry(const DesignStore& design, bool expect_runtime_conte
   ASSERT_TRUE(signal);
   const auto guides = design.guideStorage().guides(signal);
   ASSERT_EQ(guides.size(), 1u);
-  EXPECT_EQ(design.guideStorage().guide(guides.front()).box, (Rect{0, 300, 200, 400}));
+  EXPECT_EQ(guides.front().box, (Rect{0, 300, 200, 400}));
   const auto assignments = design.guideStorage().trackAssignments(signal);
   ASSERT_EQ(assignments.size(), 1u);
-  EXPECT_EQ(design.guideStorage().trackAssignment(assignments.front()).box, (Rect{0, 450, 200, 450}));
+  EXPECT_EQ(assignments.front().box, (Rect{0, 450, 200, 450}));
 }
 
 struct EditedGeometry
 {
-  GeometryShapeId moved_route;
-  GeometryShapeId special_rectangle;
-  GeometryShapeId removed_polygon;
-  GeometryShapeId special_width_shape;
+  DesignRouteShapeId moved_route;
+  DesignNetShapeId special_rectangle;
+  DesignNetShapeId removed_polygon;
+  DesignRouteShapeId special_width_shape;
 };
 
 [[nodiscard]] EditedGeometry editImportedGeometry(ImportedDesign& fixture)
@@ -351,28 +351,28 @@ struct EditedGeometry
     throw std::runtime_error("geometry persistence fixture did not import routed Shapes");
   }
 
-  fixture.design.geometryStorage().moveShape(moved_route, 25, -10);
+  auto& routing = fixture.design.routingStorage();
+  auto route = routing.shape(moved_route);
+  auto& segment = std::get<DesignRouteSegment>(route.geometry);
+  segment.begin.position.x += 25;
+  segment.begin.position.y -= 10;
+  segment.end.position.x += 25;
+  segment.end.position.y -= 10;
+  routing.updateShape(moved_route, std::move(route));
 
-  const auto special_rectangle = fixture.design.geometryStorage().appendNetShape(
+  const auto special_rectangle = fixture.design.routingStorage().appendNetShape(
       special, DesignNetRectangle{.layer = m1,
-                                   .rectangle = {10, 20, 30, 40},
+                                   .rectangle = {50, 60, 90, 100},
                                    .route_status = DesignWireStatus::kRouted,
                                    .flags = DesignNetGeometryFlag::kHasMask | DesignNetGeometryFlag::kHasShape,
-                                   .mask = 1,
-                                   .shape = "BLOCK"});
-  fixture.design.geometryStorage().replaceNetShape(
-      special_rectangle, DesignNetRectangle{.layer = m1,
-                                             .rectangle = {50, 60, 90, 100},
-                                             .route_status = DesignWireStatus::kRouted,
-                                             .flags = DesignNetGeometryFlag::kHasMask | DesignNetGeometryFlag::kHasShape,
-                                             .mask = 2,
-                                             .shape = "STRIPE"});
+                                   .mask = 2,
+                                   .shape = "STRIPE"});
 
-  const auto removed_polygon = fixture.design.geometryStorage().appendNetShape(
+  const auto removed_polygon = fixture.design.routingStorage().appendNetShape(
       special, DesignNetPolygon{.layer = m1,
                                  .points = {{300, 300}, {340, 300}, {340, 340}, {300, 340}},
                                  .route_status = DesignWireStatus::kRouted});
-  if (!fixture.design.geometryStorage().destroy(removed_polygon)) {
+  if (!routing.destroyNetShape(special, removed_polygon)) {
     throw std::runtime_error("failed to remove editable SPECIALNET polygon");
   }
   return {.moved_route = moved_route,
@@ -393,8 +393,8 @@ TEST(GeometryPersistenceTest, BinarySnapshotPreservesEditedCanonicalEntitiesAndR
 
   ASSERT_TRUE(signal);
   ASSERT_TRUE(special);
-  ASSERT_FALSE(fixture.design.geometryStorage().contains(edits.removed_polygon));
-  EXPECT_EQ(fixture.design.geometryStorage().bounds(edits.moved_route), moved_bounds);
+  ASSERT_FALSE(hasNetShape(fixture.design, special, edits.removed_polygon));
+  EXPECT_EQ(fixture.design.routingStorage().shapeBoundingBox(edits.moved_route), moved_bounds);
   expectSegmentCenterline(fixture.design, edits.moved_route, {25, 190}, {225, 190});
   expectRectangle(fixture.design, edits.special_rectangle, special, Rect{50, 60, 90, 100});
 
@@ -408,9 +408,9 @@ TEST(GeometryPersistenceTest, BinarySnapshotPreservesEditedCanonicalEntitiesAndR
   ASSERT_TRUE(restored_special);
   EXPECT_EQ(restored_signal, signal);
   EXPECT_EQ(restored_special, special);
-  EXPECT_TRUE(restored->geometryStorage().contains(edits.moved_route));
-  EXPECT_FALSE(restored->geometryStorage().contains(edits.removed_polygon));
-  EXPECT_EQ(restored->geometryStorage().bounds(edits.moved_route), moved_bounds);
+  EXPECT_TRUE(restored->routingStorage().contains(edits.moved_route));
+  EXPECT_FALSE(hasNetShape(*restored, restored_special, edits.removed_polygon));
+  EXPECT_EQ(restored->routingStorage().shapeBoundingBox(edits.moved_route), moved_bounds);
   expectSegmentCenterline(*restored, edits.moved_route, {25, 190}, {225, 190});
   const auto restored_route_wire = restored->routingStorage().shape(edits.moved_route).wire;
   EXPECT_EQ(restored_route_wire, fixture.design.routingStorage().shape(edits.moved_route).wire);
@@ -423,7 +423,7 @@ TEST(GeometryPersistenceTest, BinarySnapshotPreservesEditedCanonicalEntitiesAndR
   const auto* relation = restored->routingStorage().netGeometry(restored_special);
   ASSERT_NE(relation, nullptr);
   ASSERT_EQ(relation->shapes.size(), 1u);
-  EXPECT_EQ(relation->shapes.front(), edits.special_rectangle);
+  EXPECT_EQ(relation->shapes.front().id, edits.special_rectangle);
   expectRectangle(*restored, edits.special_rectangle, restored_special, Rect{50, 60, 90, 100});
   EXPECT_NO_THROW(restored->routingStorage().validateRestoredRoutingState());
 }
@@ -434,12 +434,47 @@ TEST(GeometryPersistenceTest, BinarySnapshotPreservesAllOwnerGeometryPayloads)
   populateAllOwnerGeometry(fixture);
   expectAllOwnerGeometry(fixture.design, true, InstanceRegionEncoding::kInlineBounds);
 
+  const TemporaryFile tech_archive{"all-owner-technology", ".edb"};
+  const TemporaryFile library_archive{"all-owner-library", ".edb"};
   const TemporaryFile archive{"all-owner-geometry", ".edb"};
+  BinaryDatabaseExporter::saveTech(tech_archive.path(), fixture.technology);
+  BinaryDatabaseExporter::saveLibrary(library_archive.path(), fixture.library);
   BinaryDatabaseExporter::saveDesign(archive.path(), fixture.design);
-  auto restored = BinaryDatabaseImporter::loadDesign(archive.path(), fixture.technology, fixture.library);
+  const auto restored_tech = BinaryDatabaseImporter::loadTech(tech_archive.path());
+  const auto restored_library = BinaryDatabaseImporter::loadLibrary(library_archive.path(), *restored_tech);
+  auto restored = BinaryDatabaseImporter::loadDesign(archive.path(), *restored_tech, *restored_library);
 
   expectAllOwnerGeometry(*restored, true, InstanceRegionEncoding::kInlineBounds);
-  EXPECT_NO_THROW(restored->geometryStorage().validateRestoredState());
+  EXPECT_EQ(restored->constraintStorage().findRegion("OWNER_FENCE"), fixture.design.constraintStorage().findRegion("OWNER_FENCE"));
+  EXPECT_EQ(restored->constraintStorage().blockages(), fixture.design.constraintStorage().blockages());
+  EXPECT_EQ(restored->fillStorage().fills(), fixture.design.fillStorage().fills());
+  EXPECT_NO_THROW(restored->routingStorage().validateRestoredRoutingState());
+}
+
+TEST(GeometryPersistenceTest, BinaryV3PreservesOwnerValuesInBundleAndDependentDesign)
+{
+  using namespace binary_v3;
+  ImportedDesign fixture;
+  populateAllOwnerGeometry(fixture);
+  const TemporaryFile tech_archive{"all-owner-v3-tech", ".edb"};
+  const TemporaryFile library_archive{"all-owner-v3-library", ".edb"};
+  const TemporaryFile design_archive{"all-owner-v3-design", ".edb"};
+  const TemporaryFile bundle_archive{"all-owner-v3-bundle", ".edb"};
+  BinaryV3Archive::save(tech_archive.path(), fixture.session, BinaryDomainKind::kTech, {BinaryCodec::kNone});
+  BinaryV3Archive::save(library_archive.path(), fixture.session, BinaryDomainKind::kLib, {BinaryCodec::kNone});
+  BinaryV3Archive::save(design_archive.path(), fixture.session, BinaryDomainKind::kDesign, {BinaryCodec::kNone});
+  BinaryV3Archive::save(bundle_archive.path(), fixture.session, BinaryDomainKind::kBundle, {BinaryCodec::kNone});
+  const auto bundle = BinaryV3Archive::load(bundle_archive.path());
+  const auto dependent = BinaryV3Archive::load(design_archive.path(), {tech_archive.path(), library_archive.path()});
+  const auto clone = BinaryV3Archive::clone(fixture.session);
+  for (const auto* session : {bundle.get(), dependent.get(), clone.get()}) {
+    expectAllOwnerGeometry(session->design(), true, InstanceRegionEncoding::kInlineBounds);
+    EXPECT_EQ(session->design().constraintStorage().findRegion("OWNER_FENCE"),
+              fixture.design.constraintStorage().findRegion("OWNER_FENCE"));
+    EXPECT_EQ(session->design().constraintStorage().blockages(), fixture.design.constraintStorage().blockages());
+    EXPECT_EQ(session->design().fillStorage().fills(), fixture.design.fillStorage().fills());
+    EXPECT_NO_THROW(session->design().routingStorage().validateRestoredRoutingState());
+  }
 }
 
 TEST(GeometryPersistenceTest, DefRoundTripRebuildsEditedCanonicalGeometryAndRouteWidth)
@@ -460,7 +495,7 @@ TEST(GeometryPersistenceTest, DefRoundTripRebuildsEditedCanonicalGeometryAndRout
 
   const auto segment = firstSegment(reimported, signal);
   ASSERT_TRUE(segment);
-  EXPECT_EQ(reimported.geometryStorage().bounds(segment), (Rect{-25, 140, 275, 240}));
+  EXPECT_EQ(reimported.routingStorage().shapeBoundingBox(segment), (Rect{-25, 140, 275, 240}));
   expectSegmentCenterline(reimported, segment, {25, 190}, {225, 190});
 
   const auto width_shape = shapeWithWidth(reimported, special, 40);
@@ -471,9 +506,41 @@ TEST(GeometryPersistenceTest, DefRoundTripRebuildsEditedCanonicalGeometryAndRout
   const auto* relation = reimported.routingStorage().netGeometry(special);
   ASSERT_NE(relation, nullptr);
   ASSERT_EQ(relation->shapes.size(), 1u);
-  const auto rectangle = relation->shapes.front();
-  EXPECT_TRUE(reimported.geometryStorage().contains(rectangle));
+  const auto rectangle = relation->shapes.front().id;
   expectRectangle(reimported, rectangle, special, Rect{50, 60, 90, 100});
+}
+
+TEST(GeometryPersistenceTest, SpecialNetSerialIsNotReusedAfterClearAndNativeOrV3Reopen)
+{
+  ImportedDesign fixture;
+  const auto net = fixture.design.netlistStorage().findSpecialNet("VDD");
+  const auto layer = routingLayer(fixture.technology, "M1");
+  const auto stale = fixture.design.routingStorage().appendNetShape(
+      net, DesignNetRectangle{.layer = layer, .rectangle = {10, 10, 20, 20}});
+  fixture.design.routingStorage().clearNetGeometry(net);
+  EXPECT_TRUE(fixture.design.routingStorage().netShapes(net).empty());
+  const TemporaryFile native{"cleared-special-net", ".edb"};
+  const TemporaryFile v3{"cleared-special-net-v3", ".edb"};
+  BinaryDatabaseExporter::saveDesign(native.path(), fixture.design);
+  binary_v3::BinaryV3Archive::save(v3.path(), fixture.session);
+  const auto check = [&](DesignStore& restored) {
+    EXPECT_EQ(restored.netlistStorage().findSpecialNet("VDD"), net);
+    EXPECT_TRUE(restored.routingStorage().netShapes(net).empty());
+    const auto current = restored.routingStorage().appendNetShape(
+        net, DesignNetRectangle{.layer = layer, .rectangle = {30, 40, 50, 60}});
+    EXPECT_GT(current.value, stale.value);
+    const auto epoch = restored.routingStorage().geometryEpoch();
+    EXPECT_FALSE(restored.routingStorage().destroyNetShape(net, stale));
+    EXPECT_EQ(restored.routingStorage().geometryEpoch(), epoch);
+    ASSERT_EQ(restored.routingStorage().netShapes(net).size(), 1u);
+    EXPECT_EQ(restored.routingStorage().netShapes(net).front().id, current);
+    EXPECT_EQ(std::get<DesignNetRectangle>(restored.routingStorage().netShapes(net).front().shape).rectangle,
+              (Rect{30, 40, 50, 60}));
+  };
+  const auto restored = BinaryDatabaseImporter::loadDesign(native.path(), fixture.technology, fixture.library);
+  check(*restored);
+  const auto session = binary_v3::BinaryV3Archive::load(v3.path());
+  check(session->design());
 }
 
 TEST(GeometryPersistenceTest, DefRoundTripRebuildsAllDefOwnerGeometryPayloads)

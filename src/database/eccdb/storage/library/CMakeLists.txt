@@ -31,22 +31,13 @@ if(NOT COMMAND eccdb_storage_target)
   endfunction()
 endif()
 
-if(NOT TARGET eccdb_geometry)
-  eccdb_core_module(eccdb_geometry
-    "${CMAKE_CURRENT_LIST_DIR}/../geometry/PolygonRectDecomposer.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/../common/SymbolTable.cpp"
-  )
-  target_compile_features(eccdb_geometry_objects PUBLIC cxx_std_20)
-  target_link_libraries(eccdb_geometry_objects PUBLIC eccdb_entt)
-  target_include_directories(eccdb_geometry_objects
-    PUBLIC
-      "${CMAKE_CURRENT_LIST_DIR}/.."
-  )
+if(NOT TARGET eccdb_storage_base)
+  add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../common" "${CMAKE_CURRENT_BINARY_DIR}/common")
 endif()
 
 eccdb_core_module(eccdb_library
   LibraryStore.cpp
-  common/LibraryGeometry.cpp
+  LibraryGeometry.cpp
   cell_master/storage/CellMasterStorage.cpp
   master_port/storage/MasterPortStorage.cpp
   master_term/storage/MasterTermStorage.cpp
@@ -56,13 +47,14 @@ eccdb_storage_target(eccdb_library_objects)
 set_target_properties(eccdb_library_objects PROPERTIES EXPORT_NAME library)
 target_include_directories(eccdb_library_objects
   PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../..>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/..>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/eccdb/storage>
 )
 target_link_libraries(eccdb_library_objects
   PUBLIC
     eccdb_entt
-    eccdb_geometry_objects
+    eccdb_storage_base_objects
 )
 
 if(NOT DEFINED ECCDB_BUILD_TESTS)

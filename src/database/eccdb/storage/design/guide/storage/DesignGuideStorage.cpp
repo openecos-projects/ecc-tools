@@ -3,14 +3,13 @@
 
 #include "design/guide/storage/DesignGuideStorage.h"
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "design/netlist/model/NetlistComponents.h"
 #include "tech/TechRegistry.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
 namespace eccdb {
@@ -22,43 +21,24 @@ void DesignGuideStorage::replaceGuideStage(DesignNetId net,
   ensureNet(net);
   if (guides && !guides->empty()) validateGuides(*guides);
   if (!assignments.empty()) validateTrackAssignments(assignments);
-  std::vector<GeometryShapeId> guide_ids;
-  std::vector<GeometryShapeId> assignment_ids;
-  if (guides) guide_ids.reserve(guides->size());
-  assignment_ids.reserve(assignments.size());
   const bool had_guides = _registry.all_of<DesignNetRouteGuides>(net.entity());
   const bool had_assignments = _registry.all_of<DesignNetTrackAssignments>(net.entity());
   try {
-    if (guides) {
-      for (auto& value : *guides) {
-        guide_ids.push_back(_geometry_registry.create(
-            designGuideOwner(net), GeometryShape{.layer = value.layer, .flags = value.flags}, std::move(value)));
-      }
-    }
-    for (auto& value : assignments) {
-      assignment_ids.push_back(_geometry_registry.create(
-          designTrackAssignmentOwner(net), GeometryShape{.layer = value.layer}, std::move(value)));
-    }
-    // Allocate optional relation components before changing their old values.
-    if (!guide_ids.empty()) static_cast<void>(_registry.get_or_emplace<DesignNetRouteGuides>(net.entity()));
-    if (!assignment_ids.empty()) static_cast<void>(_registry.get_or_emplace<DesignNetTrackAssignments>(net.entity()));
+    // Allocate both optional components before publishing either result.
+    // Their vectors then move without further allocation.
+    if (guides && !guides->empty()) static_cast<void>(_registry.get_or_emplace<DesignNetRouteGuides>(net.entity()));
+    if (!assignments.empty()) static_cast<void>(_registry.get_or_emplace<DesignNetTrackAssignments>(net.entity()));
   } catch (...) {
-    for (const auto id : guide_ids) static_cast<void>(_geometry_registry.destroy(id));
-    for (const auto id : assignment_ids) static_cast<void>(_geometry_registry.destroy(id));
     if (!had_guides) _registry.remove<DesignNetRouteGuides>(net.entity());
     if (!had_assignments) _registry.remove<DesignNetTrackAssignments>(net.entity());
     throw;
   }
-  const auto install = [&]<typename Relation>(std::vector<GeometryShapeId>& ids) {
-    auto* relation = _registry.try_get<Relation>(net.entity());
-    if (relation == nullptr) return;
-    auto old_ids = std::move(relation->values);
-    if (ids.empty()) _registry.remove<Relation>(net.entity());
-    else relation->values = std::move(ids);
-    for (const auto id : old_ids) static_cast<void>(_geometry_registry.destroy(id));
+  const auto install = [&]<typename Component, typename Value>(std::vector<Value>& values) {
+    if (values.empty()) _registry.remove<Component>(net.entity());
+    else _registry.get<Component>(net.entity()).values = std::move(values);
   };
-  if (guides) install.template operator()<DesignNetRouteGuides>(guide_ids);
-  install.template operator()<DesignNetTrackAssignments>(assignment_ids);
+  if (guides) install.template operator()<DesignNetRouteGuides>(*guides);
+  install.template operator()<DesignNetTrackAssignments>(assignments);
   _design_registry.markGeometryChanged();
 }
 
@@ -71,49 +51,16 @@ void DesignGuideStorage::replaceGuides(DesignNetId net, std::vector<DesignRouteG
   }
   validateGuides(values);
 
-  std::vector<GeometryShapeId> ids;
-  ids.reserve(values.size());
-  const bool had_relation = _registry.all_of<DesignNetRouteGuides>(net.entity());
-  try {
-    for (auto& value : values) {
-      ids.push_back(_geometry_registry.create(
-          designGuideOwner(net), GeometryShape{.layer = value.layer, .flags = value.flags}, std::move(value)));
-    }
-
-    auto& relation = _registry.get_or_emplace<DesignNetRouteGuides>(net.entity());
-    auto replaced = relation.values;
-    relation.values = std::move(ids);
-    for (const auto id : replaced) {
-      static_cast<void>(_geometry_registry.destroy(id));
-    }
-    _design_registry.markGeometryChanged();
-  } catch (...) {
-    for (const auto id : ids) {
-      static_cast<void>(_geometry_registry.destroy(id));
-    }
-    if (!had_relation && _registry.all_of<DesignNetRouteGuides>(net.entity())) {
-      const auto& relation = _registry.get<const DesignNetRouteGuides>(net.entity());
-      if (relation.values.empty()) {
-        _registry.remove<DesignNetRouteGuides>(net.entity());
-      }
-    }
-    throw;
-  }
+  _registry.emplace_or_replace<DesignNetRouteGuides>(net.entity(), DesignNetRouteGuides{std::move(values)});
+  _design_registry.markGeometryChanged();
 }
 
 void DesignGuideStorage::clearGuides(DesignNetId net)
 {
   ensureNet(net);
-  auto* relation = _registry.try_get<DesignNetRouteGuides>(net.entity());
-  if (relation == nullptr) {
-    return;
+  if (_registry.remove<DesignNetRouteGuides>(net.entity()) != 0u) {
+    _design_registry.markGeometryChanged();
   }
-  auto ids = std::move(relation->values);
-  _registry.remove<DesignNetRouteGuides>(net.entity());
-  for (const auto id : ids) {
-    static_cast<void>(_geometry_registry.destroy(id));
-  }
-  _design_registry.markGeometryChanged();
 }
 
 bool DesignGuideStorage::hasGuides(DesignNetId net) const
@@ -122,16 +69,11 @@ bool DesignGuideStorage::hasGuides(DesignNetId net) const
   return _registry.all_of<DesignNetRouteGuides>(net.entity());
 }
 
-std::span<const GeometryShapeId> DesignGuideStorage::guides(DesignNetId net) const
+std::span<const DesignRouteGuide> DesignGuideStorage::guides(DesignNetId net) const
 {
   ensureNet(net);
   const auto* component = _registry.try_get<const DesignNetRouteGuides>(net.entity());
-  return component == nullptr ? std::span<const GeometryShapeId>{} : std::span<const GeometryShapeId>{component->values};
-}
-
-const DesignRouteGuide& DesignGuideStorage::guide(GeometryShapeId id) const
-{
-  return _geometry_registry.get<DesignRouteGuide>(id);
+  return component == nullptr ? std::span<const DesignRouteGuide>{} : std::span<const DesignRouteGuide>{component->values};
 }
 
 void DesignGuideStorage::replaceTrackAssignments(DesignNetId net, std::vector<DesignTrackAssignmentShape> values)
@@ -143,34 +85,8 @@ void DesignGuideStorage::replaceTrackAssignments(DesignNetId net, std::vector<De
   }
   validateTrackAssignments(values);
 
-  std::vector<GeometryShapeId> ids;
-  ids.reserve(values.size());
-  const bool had_relation = _registry.all_of<DesignNetTrackAssignments>(net.entity());
-  try {
-    for (auto& value : values) {
-      ids.push_back(_geometry_registry.create(designTrackAssignmentOwner(net),
-                                              GeometryShape{.layer = value.layer}, std::move(value)));
-    }
-
-    auto& relation = _registry.get_or_emplace<DesignNetTrackAssignments>(net.entity());
-    auto replaced = relation.values;
-    relation.values = std::move(ids);
-    for (const auto id : replaced) {
-      static_cast<void>(_geometry_registry.destroy(id));
-    }
-    _design_registry.markGeometryChanged();
-  } catch (...) {
-    for (const auto id : ids) {
-      static_cast<void>(_geometry_registry.destroy(id));
-    }
-    if (!had_relation && _registry.all_of<DesignNetTrackAssignments>(net.entity())) {
-      const auto& relation = _registry.get<const DesignNetTrackAssignments>(net.entity());
-      if (relation.values.empty()) {
-        _registry.remove<DesignNetTrackAssignments>(net.entity());
-      }
-    }
-    throw;
-  }
+  _registry.emplace_or_replace<DesignNetTrackAssignments>(net.entity(), DesignNetTrackAssignments{std::move(values)});
+  _design_registry.markGeometryChanged();
 }
 
 void DesignGuideStorage::appendTrackAssignments(DesignNetId net, std::vector<DesignTrackAssignmentShape> values)
@@ -181,51 +97,25 @@ void DesignGuideStorage::appendTrackAssignments(DesignNetId net, std::vector<Des
   }
   validateTrackAssignments(values);
 
-  std::vector<GeometryShapeId> ids;
-  ids.reserve(values.size());
-  const bool had_relation = _registry.all_of<DesignNetTrackAssignments>(net.entity());
-  try {
-    for (auto& value : values) {
-      ids.push_back(_geometry_registry.create(designTrackAssignmentOwner(net),
-                                              GeometryShape{.layer = value.layer}, std::move(value)));
+  if (auto* component = _registry.try_get<DesignNetTrackAssignments>(net.entity())) {
+    auto& installed = component->values;
+    if (values.size() > installed.max_size() - installed.size()) {
+      throw std::length_error("net track-assignment capacity exceeded");
     }
-
-    auto& relation = _registry.get_or_emplace<DesignNetTrackAssignments>(net.entity());
-    relation.values.reserve(relation.values.size() + ids.size());
-    relation.values.insert(relation.values.end(), ids.begin(), ids.end());
-    _design_registry.markGeometryChanged();
-  } catch (...) {
-    if (auto* relation = _registry.try_get<DesignNetTrackAssignments>(net.entity()); relation != nullptr) {
-      for (const auto id : ids) {
-        std::erase(relation->values, id);
-      }
-    }
-    for (const auto id : ids) {
-      static_cast<void>(_geometry_registry.destroy(id));
-    }
-    if (!had_relation && _registry.all_of<DesignNetTrackAssignments>(net.entity())) {
-      const auto& relation = _registry.get<const DesignNetTrackAssignments>(net.entity());
-      if (relation.values.empty()) {
-        _registry.remove<DesignNetTrackAssignments>(net.entity());
-      }
-    }
-    throw;
+    installed.reserve(installed.size() + values.size());
+    installed.insert(installed.end(), values.begin(), values.end());
+  } else {
+    _registry.emplace<DesignNetTrackAssignments>(net.entity(), DesignNetTrackAssignments{std::move(values)});
   }
+  _design_registry.markGeometryChanged();
 }
 
 void DesignGuideStorage::clearTrackAssignments(DesignNetId net)
 {
   ensureNet(net);
-  auto* relation = _registry.try_get<DesignNetTrackAssignments>(net.entity());
-  if (relation == nullptr) {
-    return;
+  if (_registry.remove<DesignNetTrackAssignments>(net.entity()) != 0u) {
+    _design_registry.markGeometryChanged();
   }
-  auto ids = std::move(relation->values);
-  _registry.remove<DesignNetTrackAssignments>(net.entity());
-  for (const auto id : ids) {
-    static_cast<void>(_geometry_registry.destroy(id));
-  }
-  _design_registry.markGeometryChanged();
 }
 
 bool DesignGuideStorage::hasTrackAssignments(DesignNetId net) const
@@ -234,16 +124,11 @@ bool DesignGuideStorage::hasTrackAssignments(DesignNetId net) const
   return _registry.all_of<DesignNetTrackAssignments>(net.entity());
 }
 
-std::span<const GeometryShapeId> DesignGuideStorage::trackAssignments(DesignNetId net) const
+std::span<const DesignTrackAssignmentShape> DesignGuideStorage::trackAssignments(DesignNetId net) const
 {
   ensureNet(net);
   const auto* component = _registry.try_get<const DesignNetTrackAssignments>(net.entity());
-  return component == nullptr ? std::span<const GeometryShapeId>{} : std::span<const GeometryShapeId>{component->values};
-}
-
-const DesignTrackAssignmentShape& DesignGuideStorage::trackAssignment(GeometryShapeId id) const
-{
-  return _geometry_registry.get<DesignTrackAssignmentShape>(id);
+  return component == nullptr ? std::span<const DesignTrackAssignmentShape>{} : std::span<const DesignTrackAssignmentShape>{component->values};
 }
 
 void DesignGuideStorage::validateRestoredState() const
@@ -253,7 +138,7 @@ void DesignGuideStorage::validateRestoredState() const
     try {
       const auto net = DesignNetId{entity};
       ensureNet(net);
-      validateGuideIds(net, guide_view.get<const DesignNetRouteGuides>(entity).values);
+      validateGuides(guide_view.get<const DesignNetRouteGuides>(entity).values);
     } catch (const std::exception& error) {
       throw std::runtime_error(std::string{"binary design has invalid net route guides: "} + error.what());
     }
@@ -264,7 +149,7 @@ void DesignGuideStorage::validateRestoredState() const
     try {
       const auto net = DesignNetId{entity};
       ensureNet(net);
-      validateTrackAssignmentIds(net, track_view.get<const DesignNetTrackAssignments>(entity).values);
+      validateTrackAssignments(track_view.get<const DesignNetTrackAssignments>(entity).values);
     } catch (const std::exception& error) {
       throw std::runtime_error(std::string{"binary design has invalid net track assignments: "} + error.what());
     }
@@ -279,7 +164,7 @@ void DesignGuideStorage::validateGuides(std::span<const DesignRouteGuide> values
     throw std::invalid_argument("net route guide component is empty");
   }
   for (const auto& value : values) {
-    if (!value.box.isValid() || !value.box.hasArea() || (value.flags & ~kKnownFlags) != 0u) {
+    if (!value.box.hasArea() || (value.flags & ~kKnownFlags) != 0u) {
       throw std::invalid_argument("net route guide geometry or flags are invalid");
     }
     validateRoutingLayer(value.layer);
@@ -299,51 +184,6 @@ void DesignGuideStorage::validateTrackAssignments(std::span<const DesignTrackAss
       throw std::invalid_argument("net track-assignment geometry is invalid");
     }
     validateRoutingLayer(value.layer);
-  }
-}
-
-void DesignGuideStorage::validateGuideIds(DesignNetId net, std::span<const GeometryShapeId> ids) const
-{
-  if (ids.empty()) {
-    throw std::invalid_argument("net route guide component is empty");
-  }
-  const auto owner = designGuideOwner(net);
-  for (const auto id : ids) {
-    if (!_geometry_registry.contains(id)) {
-      throw std::invalid_argument("net route guide references missing geometry");
-    }
-    const auto& metadata = _geometry_registry.shape(id);
-    if (metadata.owner.domain != owner.domain || metadata.owner.value != owner.value || metadata.kind != GeometryShapeKind::kGuide) {
-      throw std::invalid_argument("net route guide geometry owner is inconsistent");
-    }
-    const auto* value = _geometry_registry.tryGet<DesignRouteGuide>(id);
-    if (value == nullptr || metadata.layer != value->layer || metadata.flags != value->flags) {
-      throw std::invalid_argument("net route guide geometry payload is inconsistent");
-    }
-    validateGuides(std::span<const DesignRouteGuide>{value, 1u});
-  }
-}
-
-void DesignGuideStorage::validateTrackAssignmentIds(DesignNetId net, std::span<const GeometryShapeId> ids) const
-{
-  if (ids.empty()) {
-    throw std::invalid_argument("net track-assignment component is empty");
-  }
-  const auto owner = designTrackAssignmentOwner(net);
-  for (const auto id : ids) {
-    if (!_geometry_registry.contains(id)) {
-      throw std::invalid_argument("net track-assignment references missing geometry");
-    }
-    const auto& metadata = _geometry_registry.shape(id);
-    if (metadata.owner.domain != owner.domain || metadata.owner.value != owner.value
-        || metadata.kind != GeometryShapeKind::kTrackAssignment) {
-      throw std::invalid_argument("net track-assignment geometry owner is inconsistent");
-    }
-    const auto* value = _geometry_registry.tryGet<DesignTrackAssignmentShape>(id);
-    if (value == nullptr || metadata.layer != value->layer || metadata.flags != 0u) {
-      throw std::invalid_argument("net track-assignment geometry payload is inconsistent");
-    }
-    validateTrackAssignments(std::span<const DesignTrackAssignmentShape>{value, 1u});
   }
 }
 

@@ -16,7 +16,6 @@
 
 #include "design/DesignStore.h"
 #include "design/routing/storage/DesignRoutingStorage.h"
-#include "geometry/GeometryMutation.h"
 #include "tech/TechStore.h"
 
 namespace eccdb {
@@ -92,7 +91,6 @@ RouteViaLayers routeViaLayers(const DesignStore& design, const TechStore& techno
   }
 
   std::vector<TechRoutingLayerId> routing_layers;
-  const auto& geometry = design.designRegistry().geometryRegistry();
   const auto append_routing_layer = [&](TechLayerId layer) {
     const auto routing_layer = TechRoutingLayerId{layer.entity()};
     if (technology.routingLayerStorage().contains(routing_layer)
@@ -100,11 +98,11 @@ RouteViaLayers routeViaLayers(const DesignStore& design, const TechStore& techno
       routing_layers.push_back(routing_layer);
     }
   };
-  for (const auto shape : via.rectangles) {
-    append_routing_layer(geometry.get<DesignViaRectangle>(shape).layer);
+  for (const auto& rectangle : via.rectangles) {
+    append_routing_layer(rectangle.layer);
   }
-  for (const auto shape : via.polygons) {
-    append_routing_layer(geometry.get<DesignViaPolygon>(shape).layer);
+  for (const auto& polygon : via.polygons) {
+    append_routing_layer(polygon.layer);
   }
   if (routing_layers.size() != 2u) {
     throw std::invalid_argument("fixed design VIA must have geometry on exactly two routing layers");
@@ -271,7 +269,7 @@ DatabaseChangeDomain RoutingService::routingGeometryDomains() const noexcept
 void RoutingService::notifyBefore(DatabaseChangeDomain domains,
                                   std::span<const DesignInstanceId> instances,
                                   std::span<const DesignNetId> nets,
-                                  std::span<const GeometryShapeId> shapes) noexcept
+                                  std::span<const DesignRouteShapeId> shapes) noexcept
 {
   DatabaseChange change;
   change.domains = domains;
@@ -284,7 +282,7 @@ void RoutingService::notifyBefore(DatabaseChangeDomain domains,
 void RoutingService::notifyAfter(DatabaseChangeDomain domains,
                                  std::span<const DesignInstanceId> instances,
                                  std::span<const DesignNetId> nets,
-                                 std::span<const GeometryShapeId> shapes,
+                                 std::span<const DesignRouteShapeId> shapes,
                                  std::span<const GeometryOwner> geometry_replacements) noexcept
 {
   DatabaseChange change;
@@ -296,7 +294,7 @@ void RoutingService::notifyAfter(DatabaseChangeDomain domains,
   _context.notifyAfter(change);
 }
 
-DesignViaId RoutingService::createVia(DesignViaInput via)
+DesignViaId RoutingService::createVia(DesignVia via)
 {
   const auto write = _context.writeGuard();
   notifyBefore(routingGeometryDomains());
@@ -315,7 +313,7 @@ const DesignVia& RoutingService::via(DesignViaId id) const
   return design().routingStorage().via(id);
 }
 
-void RoutingService::updateVia(DesignViaId id, DesignViaInput via)
+void RoutingService::updateVia(DesignViaId id, DesignVia via)
 {
   const auto write = _context.writeGuard();
   notifyBefore(routingGeometryDomains());
@@ -327,9 +325,7 @@ void RoutingService::updateVia(DesignViaId id, DesignViaInput via)
 bool RoutingService::destroyVia(DesignViaId id)
 {
   const auto write = _context.writeGuard();
-  // Storage must also inspect route and pin-access references. Avoid a
-  // destructive before notification when those references make this a no-op.
-  if (design().pinAccessStorage().referencesDesignVia(id) || !design().routingStorage().destroyVia(id)) {
+  if (!design().routingStorage().destroyVia(id)) {
     return false;
   }
   notifyAfter(routingGeometryDomains());
@@ -373,7 +369,7 @@ const DesignWire& RoutingService::wire(DesignWireId id) const
   return design().routingStorage().wire(id);
 }
 
-ShapeHandle RoutingService::createShape(DesignWireId wire_id,
+DesignRouteShapeId RoutingService::createShape(DesignWireId wire_id,
                                             DesignRouteShape shape,
                                             std::optional<DesignRouteShapeAttributes> attributes)
 {
@@ -382,56 +378,75 @@ ShapeHandle RoutingService::createShape(DesignWireId wire_id,
   auto net = routing.wire(wire_id).net;
   notifyBefore(routingGeometryDomains(), {}, one(net));
   const auto id = routing.createShape(wire_id, std::move(shape), std::move(attributes));
-  GeometryShapeId changed_shape = id;
+  DesignRouteShapeId changed_shape = id;
   notifyAfter(routingGeometryDomains(), {}, one(net), one(changed_shape));
   return id;
 }
 
-void RoutingService::updateShape(ShapeHandle id,
+void RoutingService::updateShape(DesignRouteShapeId id,
                                  DesignRouteShape shape,
                                  std::optional<DesignRouteShapeAttributes> attributes)
 {
   const auto write = _context.writeGuard();
-  const auto mutation = detail::captureGeometryMutation(design(), id);
-  _context.notifyBefore(mutation.change());
-  design().routingStorage().updateShape(id, std::move(shape), std::move(attributes));
-  detail::finishGeometryMutation(design(), mutation);
-  _context.notifyAfter(mutation.change());
+  auto& routing = design().routingStorage();
+  if (!routing.contains(id)) throw std::out_of_range("invalid route Shape id");
+  const auto net = routing.wire(DesignRoutingStorage::shapeWire(id)).net;
+  const DesignRouteShapeId changed_shape = id;
+  notifyBefore(routingGeometryDomains(), {}, one(net), one(changed_shape));
+  routing.updateShape(id, std::move(shape), std::move(attributes));
+  notifyAfter(routingGeometryDomains(), {}, one(net), one(changed_shape));
 }
 
-bool RoutingService::destroyShape(ShapeHandle id)
+bool RoutingService::destroyShape(DesignRouteShapeId id)
 {
   const auto write = _context.writeGuard();
   auto& routing = design().routingStorage();
   if (!routing.contains(id)) {
     return false;
   }
-  const auto mutation = detail::captureGeometryMutation(design(), id);
-  _context.notifyBefore(mutation.change(true));
+  const auto net = routing.wire(DesignRoutingStorage::shapeWire(id)).net;
+  const DesignRouteShapeId changed_shape = id;
+  const DatabaseChange change{.domains = routingGeometryDomains(), .nets = one(net),
+                              .shapes = one(changed_shape), .geometry_deletions = one(changed_shape)};
+  _context.notifyBefore(change);
   if (!routing.destroyShape(id)) {
     return false;
   }
-  detail::finishGeometryMutation(design(), mutation, true);
-  _context.notifyAfter(mutation.change(true));
+  _context.notifyAfter(change);
   return true;
 }
 
-bool RoutingService::contains(ShapeHandle id) const
+bool RoutingService::destroyNetShape(DesignNetId net, DesignNetShapeId id)
+{
+  const auto write = _context.writeGuard();
+  auto& routing = design().routingStorage();
+  if (!design().netlistStorage().contains(net)) return false;
+  const auto records = routing.netShapes(net);
+  if (!std::ranges::binary_search(records, id.value, {}, [](const auto& record) { return record.id.value; })) return false;
+  const auto owner = designNetOwner(net);
+  const DatabaseChange change{.domains = routingGeometryDomains(), .nets = one(net), .geometry_replacements = one(owner)};
+  _context.notifyBefore(change);
+  if (!routing.destroyNetShape(net, id)) return false;
+  _context.notifyAfter(change);
+  return true;
+}
+
+bool RoutingService::contains(DesignRouteShapeId id) const
 {
   return design().routingStorage().contains(id);
 }
 
-DesignRouteShape RoutingService::shape(ShapeHandle id) const
+DesignRouteShape RoutingService::shape(DesignRouteShapeId id) const
 {
   return design().routingStorage().shape(id);
 }
 
-const DesignRouteShapeAttributes* RoutingService::shapeAttributes(ShapeHandle id) const
+const DesignRouteShapeAttributes* RoutingService::shapeAttributes(DesignRouteShapeId id) const
 {
   return design().routingStorage().shapeAttributes(id);
 }
 
-Rect RoutingService::shapeBoundingBox(ShapeHandle id) const
+Rect RoutingService::shapeBoundingBox(DesignRouteShapeId id) const
 {
   return design().routingStorage().shapeBoundingBox(id);
 }
@@ -461,7 +476,7 @@ NetRouteSnapshot RoutingService::snapshot(DesignNetId net) const
             .tapered = (segment.flags & CompactRouteFlag::kTaper) != 0u});
       }
     } else {
-      routing.forEachShape(wire_id, [&](ShapeHandle, const DesignRouteShape& shape_value, const DesignRouteShapeAttributes*) {
+      routing.forEachShape(wire_id, [&](DesignRouteShapeId, const DesignRouteShape& shape_value, const DesignRouteShapeAttributes*) {
         snapshot_value.shapes.emplace_back(projectShape(shape_value));
       });
     }
@@ -524,7 +539,7 @@ DesignWireId RoutingService::replaceRouted(DesignNetId net,
     }
     record(&NetRouteWriteProfile::destroy_old_ns);
   } else {
-    if (shapes.size() > ShapeHandle::kOrderMask + 1u) throw std::overflow_error("compact wire order is full");
+    if (shapes.size() > DesignRouteShapeId::kOrderMask + 1u) throw std::overflow_error("compact wire order is full");
     std::array<std::size_t, std::variant_size_v<RouteShape>> counts{};
     for (const auto& shape : shapes) ++counts[shape.index()];
     DesignWire replacement_wire{.net = net, .status = DesignWireStatus::kRouted};
@@ -644,14 +659,9 @@ bool RoutingService::hasGuides(DesignNetId net) const
   return design().guideStorage().hasGuides(net);
 }
 
-std::span<const GeometryShapeId> RoutingService::guides(DesignNetId net) const
+std::span<const DesignRouteGuide> RoutingService::guides(DesignNetId net) const
 {
   return design().guideStorage().guides(net);
-}
-
-const DesignRouteGuide& RoutingService::guide(GeometryShapeId id) const
-{
-  return design().guideStorage().guide(id);
 }
 
 void RoutingService::replaceGuides(DesignNetId net, std::vector<DesignRouteGuide> guides)
@@ -688,14 +698,9 @@ bool RoutingService::hasTrackAssignments(DesignNetId net) const
   return design().guideStorage().hasTrackAssignments(net);
 }
 
-std::span<const GeometryShapeId> RoutingService::trackAssignments(DesignNetId net) const
+std::span<const DesignTrackAssignmentShape> RoutingService::trackAssignments(DesignNetId net) const
 {
   return design().guideStorage().trackAssignments(net);
-}
-
-const DesignTrackAssignmentShape& RoutingService::trackAssignment(GeometryShapeId id) const
-{
-  return design().guideStorage().trackAssignment(id);
 }
 
 void RoutingService::replaceTrackAssignments(DesignNetId net, std::vector<DesignTrackAssignmentShape> assignments)
@@ -837,25 +842,25 @@ bool RoutingService::clearBlockPinCandidateGroups(DesignBlockPinId pin)
   return true;
 }
 
-bool RoutingService::hasIoPinPortCandidateGroup(DesignIoPinId pin, uint32_t port_index, uint32_t group_index) const
+bool RoutingService::hasIoPinPortCandidateGroup(DesignBlockTermId pin, uint32_t port_index, uint32_t group_index) const
 {
   return design().pinAccessStorage().hasIoPinPortCandidateGroup(pin, port_index, group_index);
 }
 
-std::span<const DesignPinAccessCandidateGroup> RoutingService::ioPinPortCandidateGroups(DesignIoPinId pin,
+std::span<const DesignPinAccessCandidateGroup> RoutingService::ioPinPortCandidateGroups(DesignBlockTermId pin,
                                                                                             uint32_t port_index) const
 {
   return design().pinAccessStorage().ioPinPortCandidateGroups(pin, port_index);
 }
 
-const DesignPinAccessCandidateGroup& RoutingService::ioPinPortCandidateGroup(DesignIoPinId pin,
+const DesignPinAccessCandidateGroup& RoutingService::ioPinPortCandidateGroup(DesignBlockTermId pin,
                                                                                 uint32_t port_index,
                                                                                 uint32_t group_index) const
 {
   return design().pinAccessStorage().ioPinPortCandidateGroup(pin, port_index, group_index);
 }
 
-void RoutingService::setIoPinPortCandidateGroup(DesignIoPinId pin,
+void RoutingService::setIoPinPortCandidateGroup(DesignBlockTermId pin,
                                                  uint32_t port_index,
                                                  uint32_t group_index,
                                                  std::vector<DesignPinAccessPoint> points)
@@ -866,7 +871,7 @@ void RoutingService::setIoPinPortCandidateGroup(DesignIoPinId pin,
   notifyAfter(DatabaseChangeDomain::kPinAccess);
 }
 
-void RoutingService::appendIoPinPortCandidatePoints(DesignIoPinId pin,
+void RoutingService::appendIoPinPortCandidatePoints(DesignBlockTermId pin,
                                                     uint32_t port_index,
                                                     uint32_t group_index,
                                                     std::vector<DesignPinAccessPoint> points)
@@ -880,7 +885,7 @@ void RoutingService::appendIoPinPortCandidatePoints(DesignIoPinId pin,
   notifyAfter(DatabaseChangeDomain::kPinAccess);
 }
 
-bool RoutingService::clearIoPinPortCandidateGroup(DesignIoPinId pin, uint32_t port_index, uint32_t group_index)
+bool RoutingService::clearIoPinPortCandidateGroup(DesignBlockTermId pin, uint32_t port_index, uint32_t group_index)
 {
   const auto write = _context.writeGuard();
   if (!design().pinAccessStorage().clearIoPinPortCandidateGroup(pin, port_index, group_index)) {
@@ -890,7 +895,7 @@ bool RoutingService::clearIoPinPortCandidateGroup(DesignIoPinId pin, uint32_t po
   return true;
 }
 
-bool RoutingService::clearIoPinPortCandidateGroups(DesignIoPinId pin, uint32_t port_index)
+bool RoutingService::clearIoPinPortCandidateGroups(DesignBlockTermId pin, uint32_t port_index)
 {
   const auto write = _context.writeGuard();
   if (!design().pinAccessStorage().clearIoPinPortCandidateGroups(pin, port_index)) {
@@ -929,7 +934,7 @@ bool RoutingService::clearInstancePinAccessGroup(DesignInstanceId instance)
   return true;
 }
 
-void RoutingService::setPreferredInstancePinAccess(DesignInstancePinId pin,
+void RoutingService::setPreferredInstancePinAccess(DesignInstanceTermId pin,
                                                    std::vector<DesignPreferredPinAccessRef> preferences)
 {
   const auto write = _context.writeGuard();
@@ -940,12 +945,12 @@ void RoutingService::setPreferredInstancePinAccess(DesignInstancePinId pin,
   notifyAfter(DatabaseChangeDomain::kPinAccess, one(changed_instance));
 }
 
-std::span<const DesignPreferredPinAccessRef> RoutingService::preferredInstancePinAccess(DesignInstancePinId pin) const
+std::span<const DesignPreferredPinAccessRef> RoutingService::preferredInstancePinAccess(DesignInstanceTermId pin) const
 {
   return design().pinAccessStorage().preferredInstancePinAccess(pin);
 }
 
-bool RoutingService::clearPreferredInstancePinAccess(DesignInstancePinId pin)
+bool RoutingService::clearPreferredInstancePinAccess(DesignInstanceTermId pin)
 {
   const auto write = _context.writeGuard();
   const auto instance = design().netlistStorage().instanceTerm(pin).instance;

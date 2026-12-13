@@ -35,11 +35,8 @@ endif()
 
 eccdb_core_module(eccdb_design
   DesignStore.cpp
-  common/DesignGeometryValidation.cpp
-  geometry/DesignGeometryStorage.cpp
-  geometry/DesignGeometrySpatialIndex.cpp
-  geometry/DesignInstanceSpatialIndex.cpp
-  geometry/DesignGeometryOverview.cpp
+  floorplan/BoundaryValidation.cpp
+  netlist/storage/DesignInstanceSpatialIndex.cpp
   constraint/storage/DesignConstraintStorage.cpp
   fill/storage/DesignFillStorage.cpp
   floorplan/storage/DesignFloorplanStorage.cpp
@@ -51,12 +48,10 @@ eccdb_core_module(eccdb_design
   netlist/storage/DesignSpecialNetWildcard.cpp
   pin_access/storage/DesignPinAccessStorage.cpp
   routing/component/CompactWireBuffer.cpp
-  routing/component/WireRouting.cpp
   routing/storage/DesignRoutingStorage.cpp
   routing/storage/DesignNetGeometryStorage.cpp
   routing/storage/DesignRoutingBounds.cpp
   routing/storage/DesignRoutingDefinitions.cpp
-  routing/view/WireRoutingView.cpp
 )
 target_compile_features(eccdb_design_objects PUBLIC cxx_std_20)
 set_target_properties(eccdb_design_objects PROPERTIES EXPORT_NAME design)
@@ -73,5 +68,5 @@ target_link_libraries(eccdb_design_objects
   PUBLIC
     eccdb_entt
     eccdb_library_objects
-    eccdb_boost_pfr
+    $<TARGET_NAME_IF_EXISTS:eccdb_boost_pfr>
 )

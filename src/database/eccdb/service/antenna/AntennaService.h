@@ -6,11 +6,11 @@
 #include <string_view>
 
 #include "context/DatabaseContext.h"
-#include "tech/common/TechLayerAntennaComponents.h"
+#include "tech/antenna/TechLayerAntennaComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
-#include "library/common/LibraryTypes.h"
-#include "tech/common/TechLayerIds.h"
+#include "library/LibraryTypes.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 

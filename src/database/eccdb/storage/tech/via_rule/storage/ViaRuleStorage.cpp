@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
+#include "tech/via_master/model/ViaMasterComponents.h"
 
 namespace eccdb {
 

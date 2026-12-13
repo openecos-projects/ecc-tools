@@ -118,7 +118,7 @@ void ensureEmptyTarget(const TechStore& database)
   if (!database.contains(database.techRootId()) || registry.storage<TechEntity>()->free_list() != 1u || !database.layerSequence().empty()
       || database.globalStorage().hasUnits() || database.globalStorage().hasManufacturingGrid()
       || database.globalStorage().hasUseMinSpacingObs() || database.globalStorage().hasUseMinSpacingPin()
-      || database.globalStorage().hasMaxViaStack() || !database.geometryRegistry().registry().view<const GeometryShape>().empty()) {
+      || database.globalStorage().hasMaxViaStack()) {
     throw std::logic_error("direct LEF importer requires a new empty TechStore");
   }
 }

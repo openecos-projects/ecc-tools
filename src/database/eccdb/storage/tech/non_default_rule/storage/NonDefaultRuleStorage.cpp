@@ -11,50 +11,9 @@
 #include "tech/cut_layer/model/CutLayerComponents.h"
 #include "tech/masterslice_layer/model/MastersliceLayerComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
+#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
 namespace eccdb {
-namespace {
-
-TechViaGeometry makeViaGeometry(DomainGeometryStorage& geometry_storage, TechViaMasterId owner,
-                                TechViaMasterShapeInput shapes)
-{
-  const auto normalize = [](std::vector<Rect>& rects) {
-    for (auto& rect : rects) {
-      rect = rect.normalized();
-      if (!rect.hasArea()) {
-        throw std::invalid_argument("NDR VIA rectangle has no area");
-      }
-    }
-  };
-  normalize(shapes.bottom_geometry.rects);
-  normalize(shapes.cut_geometry.rects);
-  normalize(shapes.top_geometry.rects);
-
-  std::vector<GeometryShapeId> created;
-  try {
-    TechViaGeometry result;
-    result.bottom_layer = shapes.bottom_layer;
-    const auto geometry_owner = GeometryOwner::from(GeometryOwnerDomain::kTechnologyVia, owner);
-    result.bottom_geometry = geometry_storage.append(geometry_owner, shapes.bottom_geometry);
-    created.insert(created.end(), result.bottom_geometry.begin(), result.bottom_geometry.end());
-    result.cut_layer = shapes.cut_layer;
-    result.cut_geometry = geometry_storage.append(geometry_owner, shapes.cut_geometry);
-    created.insert(created.end(), result.cut_geometry.begin(), result.cut_geometry.end());
-    result.top_layer = shapes.top_layer;
-    result.top_geometry = geometry_storage.append(geometry_owner, shapes.top_geometry);
-    created.insert(created.end(), result.top_geometry.begin(), result.top_geometry.end());
-    result.bounding_box = geometry_storage.bounds(result.bottom_geometry)
-                              .united(geometry_storage.bounds(result.cut_geometry))
-                              .united(geometry_storage.bounds(result.top_geometry));
-    return result;
-  } catch (...) {
-    geometry_storage.destroy(created);
-    throw;
-  }
-}
-
-}  // namespace
-
 TechNonDefaultRuleId TechNonDefaultRuleStorage::createNonDefaultRule(TechNonDefaultRule rule)
 {
   validateRule(rule);
@@ -91,7 +50,6 @@ bool TechNonDefaultRuleStorage::destroyNonDefaultRule(TechNonDefaultRuleId id)
     }
   }
   for (const auto via : vias) {
-    destroyViaGeometry(via);
     _registry.destroy(via.entity());
   }
   _registry.destroy(id.entity());
@@ -211,7 +169,6 @@ bool TechNonDefaultRuleStorage::destroyViaDefinition(TechViaMasterId id)
     throw std::logic_error("NDR VIA is absent from its owner");
   }
   definitions.erase(found);
-  destroyViaGeometry(id);
   _registry.destroy(id.entity());
   return true;
 }
@@ -393,45 +350,24 @@ TechViaMasterId TechNonDefaultRuleStorage::createViaDefinition(TechNonDefaultRul
                                                                TechViaMasterShapeInput shapes, TechGeneratedViaMaster* generated)
 {
   ensureRule(owner);
+  auto geometry = makeViaGeometry(std::move(shapes));
   const auto entity = _registry.create();
   const auto id = TechViaMasterId{entity};
-  TechViaGeometry geometry;
   try {
-    // Allocate the owning VIA entity first so every primitive records the
-    // actual TechViaMasterId, not the parent NDR id.
-    geometry = makeViaGeometry(_geometry, id, std::move(shapes));
     _registry.emplace<TechNdrViaDefinition>(entity, TechNdrViaDefinition{.owner = owner});
     _registry.emplace<TechViaMaster>(entity, std::move(master));
-    // Keep the local vectors intact until the complete owner relation is
-    // committed.  This makes every failure path able to reclaim the newly
-    // created geometry, including a later generated-component emplace or
-    // owner-vector growth failure.
-    _registry.emplace<TechViaGeometry>(entity, geometry);
+    _registry.emplace<TechViaGeometry>(entity, std::move(geometry));
     if (generated != nullptr) {
       _registry.emplace<TechGeneratedViaMaster>(entity, std::move(*generated));
     }
     _registry.get<TechNdrViaDefinitions>(owner.entity()).values.push_back(id);
     return id;
   } catch (...) {
-    _geometry.destroy(geometry.bottom_geometry);
-    _geometry.destroy(geometry.cut_geometry);
-    _geometry.destroy(geometry.top_geometry);
     if (_registry.valid(entity)) {
       _registry.destroy(entity);
     }
     throw;
   }
-}
-
-void TechNonDefaultRuleStorage::destroyViaGeometry(TechViaMasterId id) noexcept
-{
-  if (!_registry.valid(id.entity()) || !_registry.all_of<TechViaGeometry>(id.entity())) {
-    return;
-  }
-  const auto& geometry = _registry.get<const TechViaGeometry>(id.entity());
-  _geometry.destroy(geometry.bottom_geometry);
-  _geometry.destroy(geometry.cut_geometry);
-  _geometry.destroy(geometry.top_geometry);
 }
 
 bool TechNonDefaultRuleStorage::isViaReferencedOutsideOwner(TechViaMasterId via, TechNonDefaultRuleId owner) const

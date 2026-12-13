@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
-#include <algorithm>
-#include <stdexcept>
+#include "geometry/PhysicalDesignService.h"
 
 #include "design/DesignStore.h"
-#include "design/geometry/DesignGeometryComponents.h"
-#include "geometry/GeometryRegistry.h"
-#include "geometry/PhysicalDesignService.h"
 #include "library/LibraryStore.h"
 #include "tech/TechStore.h"
+
+#include <stdexcept>
 
 namespace eccdb {
 
@@ -30,59 +27,9 @@ void PhysicalDesignService::forEachSpecialNet(const NetVisitor& visitor) const
   _design.netlistStorage().forEachSpecialNet(visitor);
 }
 
-DesignNetId PhysicalDesignService::findRegularNet(std::string_view name) const
-{
-  return _design.netlistStorage().findRegularNet(name);
-}
-
-DesignInstanceId PhysicalDesignService::findInstance(std::string_view name) const
-{
-  return _design.netlistStorage().findInstance(name);
-}
-
-DesignInstancePinId PhysicalDesignService::findInstancePin(DesignInstanceId instance, std::string_view master_term_name) const
-{
-  return _design.netlistStorage().findInstancePin(instance, master_term_name);
-}
-
-DesignInstanceTermId PhysicalDesignService::findInstanceTerm(DesignInstanceId instance, std::string_view master_term_name) const
-{
-  return _design.netlistStorage().findInstanceTerm(instance, master_term_name);
-}
-
-const DesignInstanceTerm* PhysicalDesignService::findInstanceTermData(DesignInstanceId instance, std::string_view master_term_name) const
-{
-  return _design.netlistStorage().findInstanceTermData(instance, master_term_name);
-}
-
-DesignIoPinId PhysicalDesignService::findIoPin(std::string_view name) const
-{
-  return _design.netlistStorage().findIoPin(name);
-}
-
-DesignBlockTermId PhysicalDesignService::findBlockTerm(std::string_view name) const
-{
-  return _design.netlistStorage().findBlockTerm(name);
-}
-
-LibraryCellMasterId PhysicalDesignService::findMaster(std::string_view name) const
-{
-  return _library.cellMasterStorage().findCellMaster(name);
-}
-
-LibraryMasterTermId PhysicalDesignService::findMasterTerm(LibraryCellMasterId master, std::string_view name) const
-{
-  return _library.masterTermStorage().findMasterTerm(master, name);
-}
-
 std::span<const LibraryMasterPortId> PhysicalDesignService::masterPorts(LibraryMasterTermId term) const
 {
   return _library.masterTermStorage().masterTerm(term).ports;
-}
-
-std::span<const LibraryMasterPinId> PhysicalDesignService::masterPins(LibraryMasterTermId term) const
-{
-  return masterPorts(term);
 }
 
 std::span<const DesignBlockPinId> PhysicalDesignService::blockPins(DesignBlockTermId term) const
@@ -104,7 +51,7 @@ void PhysicalDesignService::forEachNetPin(DesignNetId net, const PhysicalNetPinV
   const auto& netlist = _design.netlistStorage();
   if (visitor.instance_pin) {
     const auto& terms = _library.masterTermStorage();
-    netlist.forEachConnectedInstancePin(net, [&](const auto pin_id) {
+    netlist.forEachConnectedInstanceTerm(net, [&](const auto pin_id) {
       const auto& pin = netlist.instanceTerm(pin_id);
       if (terms.contains(pin.master_term)) {
         visitor.instance_pin(pin_id, pin, netlist.instance(pin.instance), terms.masterTerm(pin.master_term));
@@ -112,8 +59,8 @@ void PhysicalDesignService::forEachNetPin(DesignNetId net, const PhysicalNetPinV
     });
   }
   if (visitor.io_pin) {
-    if (const auto* connections = design_registry.try_get<const DesignNetIoPins>(net.entity()); connections != nullptr) {
-      const auto* terms = design_registry.storage<DesignIoPin>();
+    if (const auto* connections = design_registry.try_get<const DesignNetBlockTerms>(net.entity()); connections != nullptr) {
+      const auto* terms = design_registry.storage<DesignBlockTerm>();
       for (const auto pin_id : connections->values) {
         visitor.io_pin(pin_id, terms->get(pin_id.entity()));
       }
@@ -125,74 +72,6 @@ PhysicalNdrReference PhysicalDesignService::nonDefaultRule(DesignNetId net) cons
 {
   const auto& value = _design.netlistStorage().net(net);
   return PhysicalNdrReference{.tech_rule = value.non_default_rule, .design_rule = value.design_non_default_rule};
-}
-
-bool PhysicalDesignService::netHasJumpers(DesignNetId net) const
-{
-  return (_design.netlistStorage().net(net).flags & DesignNetFlag::kHasJumpers) != 0u;
-}
-
-std::optional<std::string_view> PhysicalDesignService::nonDefaultRuleName(DesignNetId net) const
-{
-  const auto reference = nonDefaultRule(net);
-  if (reference.tech_rule && reference.design_rule) {
-    throw std::logic_error("design net references both a technology and design non-default rule");
-  }
-  if (reference.tech_rule) {
-    return _tech.nonDefaultRuleStorage().nonDefaultRule(reference.tech_rule).name;
-  }
-  if (reference.design_rule) {
-    return _design.routingStorage().nonDefaultRule(reference.design_rule).name;
-  }
-  return std::nullopt;
-}
-
-void PhysicalDesignService::forEachNetWire(DesignNetId net, const NetWireVisitor& visitor) const
-{
-  if (!visitor) {
-    return;
-  }
-  _design.routingStorage().forEachWire(net, visitor);
-}
-
-void PhysicalDesignService::forEachNetWireShape(DesignNetId net, const NetWireShapeVisitor& visitor) const
-{
-  if (!visitor)
-    return;
-  const auto& storage = _design.routingStorage();
-  storage.forEachWire(net, [&](DesignWireId wire_id, const DesignWire& wire) {
-    storage.forEachShape(wire_id, [&](DesignRouteShapeId id, const DesignRouteShape& shape, const DesignRouteShapeAttributes* attributes) {
-      visitor(wire_id, wire, id, shape, attributes);
-    });
-  });
-}
-
-Rect PhysicalDesignService::routeShapeBounds(DesignRouteShapeId shape) const
-{
-  return _design.routingStorage().shapeBoundingBox(shape);
-}
-
-void PhysicalDesignService::forEachNetGeometry(DesignNetId net, const PhysicalNetGeometryVisitor& visitor) const
-{
-  const auto* geometry = _design.routingStorage().netGeometry(net);
-  if (geometry == nullptr) {
-    return;
-  }
-  const auto& storage = _design.routingStorage();
-  const auto& registry = storage.geometryRegistry();
-  for (const auto id : geometry->shapes) {
-    const auto kind = registry.shape(id).kind;
-    if (kind == GeometryShapeKind::kRectangle && visitor.rectangle) {
-      const auto& value = registry.get<const DesignGeometryRectangle>(id);
-      visitor.rectangle(value);
-    } else if (kind == GeometryShapeKind::kPolygon && visitor.polygon) {
-      const auto& value = registry.get<const DesignGeometryPolygon>(id);
-      visitor.polygon(value);
-    } else if (kind == GeometryShapeKind::kNetVia && visitor.via) {
-      const auto& value = registry.get<const DesignGeometryNetVia>(id);
-      visitor.via(value);
-    }
-  }
 }
 
 std::string_view PhysicalDesignService::viaName(TechViaMasterId tech_via, DesignViaId design_via) const
@@ -229,43 +108,53 @@ PhysicalRoutingViaLayers PhysicalDesignService::routingViaLayers(TechViaMasterId
     throw std::invalid_argument("routing VIA layers do not have a technology-stack order");
   };
 
+  const auto& routing = _design.routingStorage();
   if (tech_via) {
-    const auto& geometry = _tech.viaMasterStorage().geometry(tech_via);
-    if (geometry.bottom_layer.kind != TechConductorLayerKind::kRouting || geometry.top_layer.kind != TechConductorLayerKind::kRouting) {
-      throw std::invalid_argument("technology VIA does not have routing layers on both sides");
-    }
-    return order(TechRoutingLayerId{geometry.bottom_layer.entity}, TechRoutingLayerId{geometry.top_layer.entity});
+    static_cast<void>(_tech.viaMasterStorage().geometry(tech_via));
+  } else {
+    static_cast<void>(routing.via(design_via));
   }
+  const auto layers = routing.viaRoutingLayers(tech_via, design_via);
+  if (!layers) {
+    throw std::invalid_argument(tech_via ? "technology VIA does not have routing layers on both sides"
+                                        : "fixed design VIA does not have geometry on exactly two routing layers");
+  }
+  return order((*layers)[0], (*layers)[1]);
+}
 
-  const auto& via = _design.routingStorage().via(design_via);
-  if ((via.flags & DesignViaFlag::kGenerated) != 0u) {
-    return order(via.generated.bottom_layer, via.generated.top_layer);
+void PhysicalDesignService::forEachTechVia(const TechViaVisitor& visitor) const
+{
+  if (!visitor) {
+    return;
   }
+  const auto view = _tech.techRegistry().registry().view<const TechViaMaster, const TechViaGeometry>();
+  view.each([&visitor](const auto entity, const TechViaMaster& via, const TechViaGeometry& geometry) {
+    visitor(TechViaMasterId{entity}, via, geometry);
+  });
+}
 
-  const auto& registry = _tech.techRegistry().registry();
-  std::vector<TechRoutingLayerId> layers;
-  const auto append = [&](TechLayerId layer) {
-    if (!layer || !registry.valid(layer.entity()) || !registry.all_of<TechRoutingLayer>(layer.entity())) {
-      return;
-    }
-    const auto routing_layer = TechRoutingLayerId{layer.entity()};
-    if (std::find(layers.begin(), layers.end(), routing_layer) == layers.end()) {
-      layers.push_back(routing_layer);
-    }
-  };
-  const auto& geometry = _design.geometryRegistry();
-  for (const auto id : via.rectangles) {
-    const auto& rectangle = geometry.get<DesignViaRectangle>(id);
-    append(rectangle.layer);
+void PhysicalDesignService::forEachTechViaRuleGenerate(const TechViaRuleGenerateVisitor& visitor) const
+{
+  if (!visitor) {
+    return;
   }
-  for (const auto id : via.polygons) {
-    const auto& polygon = geometry.get<DesignViaPolygon>(id);
-    append(polygon.layer);
+  const auto view = _tech.techRegistry().registry().view<const TechViaRuleGenerate, const TechViaRuleGenerateBottomLayer,
+                                                         const TechViaRuleGenerateCutLayer, const TechViaRuleGenerateTopLayer>();
+  view.each([&visitor](const auto entity, const TechViaRuleGenerate& rule, const TechViaRuleGenerateBottomLayer& bottom,
+                       const TechViaRuleGenerateCutLayer& cut, const TechViaRuleGenerateTopLayer& top) {
+    visitor(TechViaRuleGenerateId{entity}, rule, bottom, cut, top);
+  });
+}
+
+void PhysicalDesignService::forEachDesignVia(const DesignViaVisitor& visitor) const
+{
+  if (!visitor) {
+    return;
   }
-  if (layers.size() != 2u) {
-    throw std::invalid_argument("fixed design VIA does not have geometry on exactly two routing layers");
-  }
-  return order(layers[0], layers[1]);
+  const auto view = _design.designRegistry().registry().view<const DesignVia>();
+  view.each([&visitor](const auto entity, const DesignVia& via) {
+    visitor(DesignViaId{entity}, via);
+  });
 }
 
 }  // namespace eccdb

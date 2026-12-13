@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "DesignTestFixture.h"
-#include "design/geometry/DesignGeometryComponents.h"
 
 namespace eccdb {
 namespace {
@@ -18,9 +17,9 @@ TEST_F(DesignStorageTest, StoresWireShapesAndStandaloneNetGeometry)
   auto& routing = design.routingStorage();
   const auto net = netlist.createSpecialNet(DesignNet{.name = "n1"});
   const auto local_via = routing.createVia(
-      DesignViaInput{.name = "LOCAL_VIA", .rectangles = {{.layer = layer, .rectangle = {-5, -5, 5, 5}}}});
+      DesignVia{.name = "LOCAL_VIA", .rectangles = {{.layer = layer, .rectangle = {-5, -5, 5, 5}}}});
   const auto geometry_via = routing.createVia(
-      DesignViaInput{.name = "GEOMETRY_VIA", .rectangles = {{.layer = layer, .rectangle = {-4, -4, 4, 4}}}});
+      DesignVia{.name = "GEOMETRY_VIA", .rectangles = {{.layer = layer, .rectangle = {-4, -4, 4, 4}}}});
 
   const auto wire = routing.createWire(DesignWire{.net = net, .status = DesignWireStatus::kRouted});
   const auto segment = routing.createShape(
@@ -52,30 +51,29 @@ TEST_F(DesignStorageTest, StoresWireShapesAndStandaloneNetGeometry)
                                                     .rectangle = {118, -2, 122, 2}}},
       DesignRouteShapeAttributes{.width = 20});
 
-  ASSERT_EQ(routing.shapeIds(wire), (std::vector<GeometryShapeId>{segment, via, patch}));
+  ASSERT_EQ(routing.shapeIds(wire), (std::vector<DesignRouteShapeId>{segment, via, patch}));
   EXPECT_EQ(routing.shape(segment).source_path, 0u);
   EXPECT_EQ(routing.shape(patch).source_path, 1u);
   // SPECIALNETS points default to zero extension along the segment.
   EXPECT_EQ(routing.shapeBoundingBox(segment), (Rect{0, -10, 100, 10}));
   EXPECT_EQ(routing.shapeBoundingBox(patch), (Rect{118, -2, 122, 2}));
 
-  auto& geometry = design.geometryStorage();
   const auto special_rectangle
-      = geometry.appendNetShape(net, DesignNetRectangle{.layer = routing_layer, .rectangle = {0, 0, 20, 20}});
-  const auto special_polygon = geometry.appendNetShape(
+      = routing.appendNetShape(net, DesignNetRectangle{.layer = routing_layer, .rectangle = {0, 0, 20, 20}});
+  const auto special_polygon = routing.appendNetShape(
       net, DesignNetPolygon{.layer = routing_layer, .points = {{0, 0}, {20, 0}, {20, 20}}});
   const auto special_via
-      = geometry.appendNetShape(net, DesignNetVia{.design_via = geometry_via, .origins = {{10, 10}, {30, 10}}});
+      = routing.appendNetShape(net, DesignNetVia{.design_via = geometry_via, .origins = {{10, 10}, {30, 10}}});
   ASSERT_NE(routing.netGeometry(net), nullptr);
   ASSERT_EQ(routing.netGeometry(net)->shapes.size(), 3u);
-  EXPECT_EQ(geometry.registry().get<const DesignGeometryNetVia>(special_via).origins.size(), 2u);
+  EXPECT_EQ(std::get<DesignNetVia>(routing.netShapes(net).back().shape).origins.size(), 2u);
   EXPECT_FALSE(routing.destroyVia(local_via));
   EXPECT_FALSE(routing.destroyVia(geometry_via));
 
   EXPECT_TRUE(routing.destroyWire(wire));
-  EXPECT_TRUE(geometry.destroy(special_rectangle));
-  EXPECT_TRUE(geometry.destroy(special_polygon));
-  EXPECT_TRUE(geometry.destroy(special_via));
+  EXPECT_TRUE(routing.destroyNetShape(net, special_rectangle));
+  EXPECT_TRUE(routing.destroyNetShape(net, special_polygon));
+  EXPECT_TRUE(routing.destroyNetShape(net, special_via));
   EXPECT_TRUE(routing.destroyVia(local_via));
   EXPECT_TRUE(netlist.destroyNet(net));
   EXPECT_TRUE(routing.destroyVia(geometry_via));
@@ -117,7 +115,7 @@ TEST_F(DesignStorageTest, ViaShapeKeepsDesignViaAliveUntilWireIsDestroyed)
   auto& routing = design.routingStorage();
   const auto net = netlist.createNet(DesignNet{.name = "signal"});
   const auto design_via = routing.createVia(
-      DesignViaInput{.name = "WIRE_VIA", .rectangles = {{.layer = layer, .rectangle = {-2, -2, 2, 2}}}});
+      DesignVia{.name = "WIRE_VIA", .rectangles = {{.layer = layer, .rectangle = {-2, -2, 2, 2}}}});
   const auto wire = routing.createWire(DesignWire{.net = net});
   const auto shape = routing.createShape(wire,
                                          DesignRouteShape{.wire = wire,

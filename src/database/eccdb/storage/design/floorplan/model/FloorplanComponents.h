@@ -8,21 +8,18 @@
 #include <vector>
 
 #include "common/GeometryTypes.h"
-#include "design/common/DesignTypes.h"
-#include "geometry/GeometryEntity.h"
-#include "library/common/LibraryTypes.h"
-#include "tech/common/TechLayerIds.h"
+#include "design/DesignIds.h"
+#include "design/DesignTypes.h"
+#include "design/Orientation.h"
+#include "design/GeometryOwner.h"
+#include "library/LibraryTypes.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 
 // Optional operational Core boundary. DEF has no COREAREA statement; when
 // absent, DesignFloorplanStorage derives the Core from non-PAD Rows.
 struct DesignCoreArea
-{
-  GeometryShapeId boundary;
-};
-
-struct DesignCoreAreaInput
 {
   std::vector<Point> boundary;
 };

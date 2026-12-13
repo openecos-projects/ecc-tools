@@ -3,7 +3,6 @@
 
 #include "binary/BinaryFormat.h"
 
-#include <algorithm>
 
 #include <array>
 #include <fstream>
@@ -77,7 +76,7 @@ void writeBinaryFile(const std::filesystem::path& path, BinaryFileHeader header,
 }
 
 void readBinaryFile(const std::filesystem::path& path, BinaryDatabaseKind expected_kind, uint32_t expected_schema_version,
-                    const BinaryPayloadReader& reader, std::span<const uint32_t> compatible_schema_versions)
+                    const BinaryPayloadReader& reader)
 {
   std::ifstream header_input(path, std::ios::binary);
   if (!header_input) {
@@ -87,9 +86,7 @@ void readBinaryFile(const std::filesystem::path& path, BinaryDatabaseKind expect
   if (header.kind != expected_kind) {
     throw std::runtime_error("binary database kind does not match the requested loader");
   }
-  if (header.schema_version != expected_schema_version
-      && std::find(compatible_schema_versions.begin(), compatible_schema_versions.end(), header.schema_version)
-             == compatible_schema_versions.end()) {
+  if (header.schema_version != expected_schema_version) {
     throw std::runtime_error("unsupported binary database schema version");
   }
   header_input.close();

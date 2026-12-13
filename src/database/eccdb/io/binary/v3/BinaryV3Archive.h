@@ -14,6 +14,9 @@ struct BinaryDependencies
   std::filesystem::path library;
 };
 
+[[nodiscard]] uint32_t techSnapshotVersion(uint16_t chunk_minor);
+[[nodiscard]] uint32_t librarySnapshotVersion(uint16_t chunk_minor);
+
 class BinaryV3Archive
 {
  public:
@@ -31,9 +34,9 @@ class BinaryV3Archive
 
  private:
   static std::vector<BinaryV3Chunk> encodeBundle(const ChipSession& session, BinaryDomainKind domain,
-                                                 BinaryWriteOptions options, uint64_t& tech_hash, uint64_t& library_hash);
-  static void restoreTech(ChipSession& session, std::span<const char> data);
-  static void restoreLibrary(ChipSession& session, std::span<const char> data);
+                                                  uint64_t& tech_hash, uint64_t& library_hash);
+  static void restoreTech(ChipSession& session, const BinaryV3Chunk& chunk);
+  static void restoreLibrary(ChipSession& session, const BinaryV3Chunk& chunk);
   static void restoreDesign(ChipSession& session, std::span<const BinaryV3Chunk> chunks,
                             const BinaryV3FileHeader& header);
 };

@@ -7,21 +7,16 @@
 #include <string>
 #include <vector>
 
-#include "common/EnttId.h"
-#include "tech/common/RoutingTypes.h"
-#include "tech/common/TechLayerTypes.h"
-#include "tech/via_master/model/ViaMasterComponents.h"
+#include "tech/TechIds.h"
+#include "tech/layer/RoutingTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace eccdb {
 
-struct TechViaRule;
 struct TechViaRuleLowerLayer;
 struct TechViaRuleUpperLayer;
 struct TechViaRuleCandidates;
 struct TechViaRuleProperties;
-
-// A non-GENERATE LEF VIARULE is one entity in the shared TechRegistry.
-using TechViaRuleId = EnttId<TechEntity, TechViaRule>;
 
 namespace TechViaRuleLayerFlag {
 constexpr uint32_t kHasWidth = 1u << 0;

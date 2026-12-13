@@ -75,7 +75,7 @@ class ConnectivityService
                              std::span<const DesignNetId> allowed_source_nets = {});
 
   [[nodiscard]] DesignBlockTermId createBlockTerm(DesignBlockTerm term,
-                                                    std::vector<DesignBlockPinInput> pins = {});
+                                                    std::vector<DesignBlockPin> pins = {});
   [[nodiscard]] bool deleteBlockTerm(DesignBlockTermId term);
   void renameBlockTerm(DesignBlockTermId term, std::string name);
 

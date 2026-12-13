@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include "geometry/PhysicalDesignService.h"
+#include "context/DatabaseContext.h"
 
 #include <algorithm>
+#include <stdexcept>
 
-#include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
 #include "library/LibraryStore.h"
 #include "tech/TechStore.h"
@@ -14,9 +14,9 @@
 namespace eccdb {
 
 PhysicalDesignService::PhysicalDesignService(const DatabaseContext& context)
-    : PhysicalDesignService(
-        context.technology() ? *context.technology() : throw std::invalid_argument("physical queries require technology storage"),
-        context.library() ? *context.library() : throw std::invalid_argument("physical queries require library storage"), context.design())
+    : PhysicalDesignService(context.technology() ? *context.technology() : throw std::invalid_argument("physical queries require technology storage"),
+                            context.library() ? *context.library() : throw std::invalid_argument("physical queries require library storage"),
+                            context.design())
 {
 }
 
@@ -74,19 +74,9 @@ Rect PhysicalDesignService::coreBounds() const
   return _design.floorplanStorage().coreBounds();
 }
 
-TechLayerId PhysicalDesignService::findLayer(std::string_view name) const
-{
-  return _tech.findLayer(name);
-}
-
 std::optional<uint32_t> PhysicalDesignService::layerPosition(TechLayerId layer) const noexcept
 {
   return _tech.layerPosition(layer);
-}
-
-LibrarySiteId PhysicalDesignService::findSite(std::string_view name) const
-{
-  return _library.siteStorage().findSite(name);
 }
 
 const LibrarySite& PhysicalDesignService::site(LibrarySiteId id) const
@@ -122,16 +112,6 @@ std::span<const DesignInstanceTermId> PhysicalDesignService::instanceTerms(Desig
 const DesignBlockPin& PhysicalDesignService::blockPin(DesignBlockPinId id) const
 {
   return _design.netlistStorage().blockPin(id);
-}
-
-const DesignPinRectangle& PhysicalDesignService::blockPinRectangle(GeometryShapeId id) const noexcept
-{
-  return _design.netlistStorage().blockPinRectangle(id);
-}
-
-DesignNetId PhysicalDesignService::findSpecialNet(std::string_view name) const
-{
-  return _design.netlistStorage().findSpecialNet(name);
 }
 
 void PhysicalDesignService::forEachSite(const SiteVisitor& visitor) const
@@ -319,102 +299,6 @@ void PhysicalDesignService::forEachCutSpacingRule(TechCutLayerId layer, const Cu
   for (const auto id : storage.spacingRules(layer)) {
     visitor(id, storage.spacingRule(id));
   }
-}
-
-const TechViaRuleGenerate& PhysicalDesignService::techViaRuleGenerate(TechViaRuleGenerateId id) const
-{
-  return _tech.viaRuleGenerateStorage().viaRuleGenerate(id);
-}
-
-const TechViaRuleGenerateBottomLayer& PhysicalDesignService::techViaRuleGenerateBottomLayer(TechViaRuleGenerateId id) const
-{
-  return _tech.viaRuleGenerateStorage().bottomLayer(id);
-}
-
-const TechViaRuleGenerateCutLayer& PhysicalDesignService::techViaRuleGenerateCutLayer(TechViaRuleGenerateId id) const
-{
-  return _tech.viaRuleGenerateStorage().cutLayer(id);
-}
-
-const TechViaRuleGenerateTopLayer& PhysicalDesignService::techViaRuleGenerateTopLayer(TechViaRuleGenerateId id) const
-{
-  return _tech.viaRuleGenerateStorage().topLayer(id);
-}
-
-std::vector<TechViaRuleGenerateId> PhysicalDesignService::viaRuleGeneratesForLayer(TechLayerId layer) const
-{
-  return _tech.viaRuleGenerateStorage().viaRuleGeneratesForLayer(layer);
-}
-
-std::vector<TechViaRuleGenerateId> PhysicalDesignService::viaRuleGeneratesForCutLayer(TechCutLayerId layer) const
-{
-  return _tech.viaRuleGenerateStorage().viaRuleGeneratesForCutLayer(layer);
-}
-
-void PhysicalDesignService::forEachTrackGrid(const TrackGridVisitor& visitor) const
-{
-  if (!visitor) {
-    return;
-  }
-  const auto view = _design.designRegistry().registry().view<const DesignTrackGrid>();
-  view.each([&visitor](const auto entity, const DesignTrackGrid& grid) { visitor(DesignTrackGridId{entity}, grid); });
-}
-
-void PhysicalDesignService::forEachTrackGrid(TechRoutingLayerId layer, const TrackGridVisitor& visitor) const
-{
-  if (!visitor) {
-    return;
-  }
-  const auto view = _design.designRegistry().registry().view<const DesignTrackGrid>();
-  view.each([&visitor, layer](const auto entity, const DesignTrackGrid& grid) {
-    if (std::find(grid.layers.begin(), grid.layers.end(), layer) != grid.layers.end()) {
-      visitor(DesignTrackGridId{entity}, grid);
-    }
-  });
-}
-
-void PhysicalDesignService::forEachGCellGrid(const GCellGridVisitor& visitor) const
-{
-  if (!visitor) {
-    return;
-  }
-  const auto view = _design.designRegistry().registry().view<const DesignGCellGrid>();
-  view.each([&visitor](const auto entity, const DesignGCellGrid& grid) { visitor(DesignGCellGridId{entity}, grid); });
-}
-
-std::vector<int32_t> PhysicalDesignService::trackCoordinates(DesignTrackGridId grid) const
-{
-  return _design.floorplanStorage().trackCoordinates(grid);
-}
-
-std::vector<int32_t> PhysicalDesignService::trackCoordinates(TechRoutingLayerId layer, DesignAxis axis) const
-{
-  return _design.floorplanStorage().trackCoordinates(layer, axis);
-}
-
-void PhysicalDesignService::forEachTechVia(const TechViaVisitor& visitor) const
-{
-  if (!visitor) {
-    return;
-  }
-  const auto view = _tech.techRegistry().registry().view<const TechViaMaster, const TechViaGeometry>();
-  view.each([&visitor](const auto entity, const TechViaMaster& via, const TechViaGeometry& geometry) {
-    visitor(TechViaMasterId{entity}, via, geometry);
-  });
-}
-
-void PhysicalDesignService::forEachTechViaRuleGenerate(const TechViaRuleGenerateVisitor& visitor) const
-{
-  if (!visitor) {
-    return;
-  }
-  const auto view = _tech.techRegistry()
-                        .registry()
-                        .view<const TechViaRuleGenerate, const TechViaRuleGenerateBottomLayer, const TechViaRuleGenerateCutLayer,
-                              const TechViaRuleGenerateTopLayer>();
-  view.each([&visitor](const auto entity, const TechViaRuleGenerate& rule, const TechViaRuleGenerateBottomLayer& bottom,
-                       const TechViaRuleGenerateCutLayer& cut,
-                       const TechViaRuleGenerateTopLayer& top) { visitor(TechViaRuleGenerateId{entity}, rule, bottom, cut, top); });
 }
 
 }  // namespace eccdb

@@ -20,9 +20,9 @@ target_link_libraries(eccdb_def_export_objects
 if(TARGET def)
   eccdb_core_module(eccdb_def_import
     DefDesignImporter.cpp
-    detail/DefParserMutex.cpp
     detail/DefPlacementImport.cpp
     detail/DefRoutingImport.cpp
+    detail/DefParserMutex.cpp
     detail/GzipDefInput.cpp
   )
   eccdb_storage_target(eccdb_def_import_objects)

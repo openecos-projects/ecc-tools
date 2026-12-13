@@ -7,22 +7,19 @@
 #include <string>
 #include <vector>
 
-#include "common/EnttId.h"
+#include "tech/TechIds.h"
 #include "common/GeometryTypes.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
 namespace eccdb {
 
-struct TechViaRuleGenerate;
 struct TechViaRuleGenerateBottomLayer;
 struct TechViaRuleGenerateCutLayer;
 struct TechViaRuleGenerateTopLayer;
 
 // VIARULE ... GENERATE is one complete technology object. Its three mandatory
 // LAYER clauses share the rule entity rather than receiving child entity IDs.
-using TechViaRuleGenerateId = EnttId<TechEntity, TechViaRuleGenerate>;
-
 namespace TechViaRuleGenerateFlag {
 constexpr uint32_t kDefault = 1u << 0;
 }  // namespace TechViaRuleGenerateFlag

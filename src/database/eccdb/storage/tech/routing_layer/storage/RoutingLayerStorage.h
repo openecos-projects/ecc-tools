@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "tech/TechRegistry.h"
-#include "tech/common/TechRuleRelations.h"
+#include "tech/TechRuleRelations.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 #include "tech/routing_layer/model/RoutingRuleComponents.h"
 #include "tech/routing_layer/model/RoutingRuleIds.h"

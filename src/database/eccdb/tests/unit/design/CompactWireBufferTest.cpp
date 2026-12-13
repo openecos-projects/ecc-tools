@@ -8,10 +8,19 @@
 
 #include "DesignTestFixture.h"
 #include "context/DatabaseContext.h"
-#include "geometry/GeometryEditService.h"
+#include "routing/RoutingService.h"
 
 namespace eccdb {
 namespace {
+
+template <typename Id>
+concept HasEntity = requires(Id id) { id.entity(); };
+
+template <typename Id>
+concept HasRegistryTag = requires(Id id) { id.isRegistry(); };
+
+static_assert(!HasEntity<DesignRouteShapeId>);
+static_assert(!HasRegistryTag<DesignRouteShapeId>);
 
 class CompactWireBufferTest : public DesignStorageTest
 {
@@ -44,7 +53,6 @@ TEST_F(CompactWireBufferTest, OrdinaryPathsUseOnlyCompactBuffers)
   EXPECT_EQ(routing.shape(via).source_path, routing.shape(second).source_path);
   EXPECT_EQ(wireOrderKind(buffer.order[0]), RoutePrimitiveKind::kSegment);
   EXPECT_EQ(wireOrderKind(buffer.order[2]), RoutePrimitiveKind::kVia);
-  EXPECT_EQ(design.geometryRegistry().registry().view<const GeometryShape>().size(), 0u);
 }
 
 TEST_F(CompactWireBufferTest, ColdPathRetainsExtensionsMasksAndViaArray)
@@ -104,10 +112,12 @@ TEST_F(CompactWireBufferTest, HandlesPackAllFieldsAndRejectStaleWireGeneration)
   EXPECT_EQ(packed.wireSlot(), 0x0ABCDEF0u);
   EXPECT_EQ(packed.wireGeneration(), 0x987u);
   EXPECT_EQ(packed.orderIndex(), 0x54321u);
+  EXPECT_EQ(DesignRouteShapeId{packed.packed()}, packed);
   EXPECT_FALSE(ShapeHandle::compactWire(0, 0x1000, 0));
   EXPECT_FALSE(ShapeHandle::compactWire(0, 0, 0x100000));
   EXPECT_FALSE(ShapeHandle{});
-  EXPECT_TRUE(ShapeHandle{GeometryShapeId{static_cast<GeometryEntity>(42)}}.isRegistry());
+  EXPECT_FALSE(DesignRouteShapeId{42});
+  EXPECT_FALSE(routing.contains(DesignRouteShapeId{42}));
 
   const auto net = design.netlistStorage().createNet(DesignNet{.name = "n"});
   const auto wire = routing.createWire(DesignWire{.net = net});
@@ -121,22 +131,18 @@ TEST_F(CompactWireBufferTest, HandlesPackAllFieldsAndRejectStaleWireGeneration)
   EXPECT_TRUE(routing.contains(current));
 }
 
-TEST_F(CompactWireBufferTest, MoveRemoveAndUndoRetainHandleAndSibling)
+TEST_F(CompactWireBufferTest, DeletionPreservesSibling)
 {
   const auto net = design.netlistStorage().createNet(DesignNet{.name = "n"});
   const auto wire = routing.createWire(DesignWire{.net = net});
   const auto first = routing.createShape(wire, segment(0));
   const auto second = routing.createShape(wire, segment(1));
   DatabaseContext context{design};
-  GeometryEditService edits{context};
-  edits.moveShape(first.raw, 20, 30);
-  ASSERT_TRUE(edits.removeShape(first.raw));
+  RoutingService edits{context};
+  ASSERT_TRUE(edits.destroyShape(first));
   EXPECT_FALSE(routing.contains(first));
   EXPECT_TRUE(routing.wire(wire).deleted(first.orderIndex()));
   EXPECT_TRUE(routing.contains(second));
-  ASSERT_TRUE(edits.restoreShape(first.raw));
-  EXPECT_FALSE(routing.wire(wire).deleted(first.orderIndex()));
-  EXPECT_EQ(std::get<DesignRouteSegment>(routing.shape(first).geometry).begin.position, (Point{20, 30}));
   EXPECT_EQ(std::get<DesignRouteSegment>(routing.shape(second).geometry).begin.position, (Point{1, 0}));
 }
 

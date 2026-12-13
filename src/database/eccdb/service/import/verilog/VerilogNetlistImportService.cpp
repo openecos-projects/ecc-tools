@@ -48,13 +48,13 @@ idb::verilog::Direction toDir(LibraryMasterTermDirection value)
     default: return idb::verilog::Direction::none;
   }
 }
-DesignIoPinDirection toIoDir(idb::verilog::Direction value)
+DesignBlockTermDirection toIoDir(idb::verilog::Direction value)
 {
   switch (value) {
-    case idb::verilog::Direction::input: return DesignIoPinDirection::kInput;
-    case idb::verilog::Direction::output: return DesignIoPinDirection::kOutput;
-    case idb::verilog::Direction::inout: return DesignIoPinDirection::kInOut;
-    default: return DesignIoPinDirection::kNone;
+    case idb::verilog::Direction::input: return DesignBlockTermDirection::kInput;
+    case idb::verilog::Direction::output: return DesignBlockTermDirection::kOutput;
+    case idb::verilog::Direction::inout: return DesignBlockTermDirection::kInOut;
+    default: return DesignBlockTermDirection::kNone;
   }
 }
 DesignSignalUse toUse(idb::verilog::NetType value)

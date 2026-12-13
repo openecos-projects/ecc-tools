@@ -8,8 +8,8 @@
 #include <vector>
 
 #include "common/GeometryTypes.h"
-#include "design/common/DesignTypes.h"
-#include "geometry/GeometryEntity.h"
+#include "design/DesignIds.h"
+#include "design/GeometryOwner.h"
 
 namespace eccdb {
 
@@ -26,13 +26,13 @@ struct DesignInfo
   std::string bus_bit_characters = "[]";
 };
 
-// DEF DIEAREA accepts a rectangle or a rectilinear polygon.
-struct DesignDieArea
+struct DesignDefVersion
 {
-  GeometryShapeId boundary;
+  std::string value;
 };
 
-struct DesignDieAreaInput
+// DEF DIEAREA accepts a rectangle or a rectilinear polygon.
+struct DesignDieArea
 {
   std::vector<Point> boundary;
 };

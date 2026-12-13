@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 // Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
+#include "tech/via_master/ViaCutPattern.h"
+
 #include "lef/detail/LefTechObjects.h"
 
 #include <algorithm>
@@ -92,12 +94,12 @@ Rect prepareRect(const StagedRect& source, int32_t units, const char* field)
       .normalized();
 }
 
-GeometryPolygonInput preparePolygon(const StagedPolygon& source, int32_t units, const char* field)
+Polygon preparePolygon(const StagedPolygon& source, int32_t units, const char* field)
 {
   if (source.points.size() < 3u) {
     throw std::runtime_error(std::string(field) + " requires at least three points");
   }
-  GeometryPolygonInput result;
+  Polygon result;
   result.points.reserve(source.points.size());
   for (const auto [x, y] : source.points) {
     result.points.push_back(Point{.x = toDatabaseUnits(x, units, field, true), .y = toDatabaseUnits(y, units, field, true)});
@@ -226,118 +228,21 @@ TechConductorLayerRef requireConductorLayer(const TechStore& database, const std
   throw std::runtime_error(std::string(field) + " requires a ROUTING or MASTERSLICE LAYER " + name);
 }
 
-int32_t checkedCoordinate(int64_t value, const char* field)
-{
-  if (value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max()) {
-    throw std::runtime_error(std::string(field) + " is outside int32 DBU range");
-  }
-  return static_cast<int32_t>(value);
-}
-
-int hexValue(char value)
-{
-  if (value >= '0' && value <= '9') return value - '0';
-  if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-  if (value >= 'A' && value <= 'F') return value - 'A' + 10;
-  return -1;
-}
-
-std::optional<std::vector<bool>> decodeCutPattern(std::string_view pattern, uint32_t row_count, uint32_t column_count)
-{
-  if (pattern.empty()) return std::nullopt;
-  std::vector<std::string_view> tokens;
-  for (size_t begin = 0; begin <= pattern.size();) {
-    const auto end = pattern.find('_', begin);
-    const auto token = pattern.substr(begin, end == std::string_view::npos ? pattern.size() - begin : end - begin);
-    if (!token.empty()) tokens.push_back(token);
-    if (end == std::string_view::npos) break;
-    begin = end + 1u;
-  }
-  if (tokens.empty() || tokens.size() % 2u != 0u) return std::nullopt;
-
-  std::vector<bool> result(static_cast<size_t>(row_count) * column_count, false);
-  uint32_t row = 0;
-  for (size_t token_index = 0; token_index < tokens.size(); token_index += 2u) {
-    uint32_t repeated_rows = 0;
-    for (const auto digit : tokens[token_index]) {
-      const auto value = hexValue(digit);
-      if (value < 0 || repeated_rows > (std::numeric_limits<uint32_t>::max() - static_cast<uint32_t>(value)) / 16u) {
-        return std::nullopt;
-      }
-      repeated_rows = repeated_rows * 16u + static_cast<uint32_t>(value);
-    }
-
-    std::vector<bool> row_bits;
-    const auto encoded = tokens[token_index + 1u];
-    for (size_t index = 0; index < encoded.size();) {
-      uint32_t repeat = 1;
-      char nibble = encoded[index++];
-      if (nibble == 'R') {
-        if (index + 1u >= encoded.size()) return std::nullopt;
-        const auto count = hexValue(encoded[index++]);
-        if (count < 0) return std::nullopt;
-        repeat = static_cast<uint32_t>(count);
-        nibble = encoded[index++];
-      }
-      const auto value = hexValue(nibble);
-      if (value < 0) return std::nullopt;
-      for (uint32_t copy = 0; copy < repeat; ++copy) {
-        for (int bit = 3; bit >= 0; --bit) row_bits.push_back((value & (1 << bit)) != 0);
-      }
-    }
-    for (uint32_t copy = 0; copy < repeated_rows && row < row_count; ++copy, ++row) {
-      for (uint32_t column = 0; column < column_count && column < row_bits.size(); ++column) {
-        result[static_cast<size_t>(row) * column_count + column] = row_bits[column];
-      }
-    }
-  }
-  return result;
-}
-
 TechViaMasterShapeInput materializeGeneratedVia(const TechStore& database, const PreparedGeneratedVia& source)
 {
-  if (source.cut_size_x <= 0 || source.cut_size_y <= 0 || source.row_count == 0 || source.column_count == 0) {
-    throw std::runtime_error("generated VIA requires positive CUTSIZE and ROWCOL");
-  }
-  const auto total_x = static_cast<int64_t>(source.column_count) * source.cut_size_x
-                       + static_cast<int64_t>(source.column_count - 1u) * source.cut_spacing_x;
-  const auto total_y
-      = static_cast<int64_t>(source.row_count) * source.cut_size_y + static_cast<int64_t>(source.row_count - 1u) * source.cut_spacing_y;
-  const auto dx = total_x / 2;
-  const auto dy = total_y / 2;
+  const ViaArrayGeometry array({source.origin_x, source.origin_y}, source.row_count, source.column_count,
+                               {source.cut_size_x, source.cut_size_y}, {source.cut_spacing_x, source.cut_spacing_y});
 
   TechViaMasterShapeInput shapes;
   shapes.bottom_layer = requireConductorLayer(database, source.bottom_layer, "generated VIA bottom layer");
   shapes.cut_layer = requireCutLayer(database, source.cut_layer, "generated VIA cut layer");
   shapes.top_layer = requireConductorLayer(database, source.top_layer, "generated VIA top layer");
-  shapes.cut_geometry.rects.reserve(static_cast<size_t>(source.row_count) * source.column_count);
-  const auto pattern = decodeCutPattern(source.pattern, source.row_count, source.column_count);
-  for (uint32_t row = 0; row < source.row_count; ++row) {
-    for (uint32_t column = 0; column < source.column_count; ++column) {
-      if (pattern && !(*pattern)[static_cast<size_t>(row) * source.column_count + column]) {
-        continue;
-      }
-      const auto x = static_cast<int64_t>(column) * (source.cut_size_x + source.cut_spacing_x) - dx + source.origin_x;
-      const auto y = static_cast<int64_t>(row) * (source.cut_size_y + source.cut_spacing_y) - dy + source.origin_y;
-      shapes.cut_geometry.rects.push_back(Rect{checkedCoordinate(x, "generated VIA cut X"), checkedCoordinate(y, "generated VIA cut Y"),
-                                               checkedCoordinate(x + source.cut_size_x, "generated VIA cut X"),
-                                               checkedCoordinate(y + source.cut_size_y, "generated VIA cut Y")});
-    }
-  }
-
-  const auto min_x = -dx + source.origin_x;
-  const auto min_y = -dy + source.origin_y;
-  const auto max_x = total_x - dx + source.origin_x;
-  const auto max_y = total_y - dy + source.origin_y;
-  shapes.bottom_geometry.rects.push_back(
-      Rect{checkedCoordinate(min_x - source.bottom_enclosure_x + source.bottom_offset_x, "generated VIA bottom X"),
-           checkedCoordinate(min_y - source.bottom_enclosure_y + source.bottom_offset_y, "generated VIA bottom Y"),
-           checkedCoordinate(max_x + source.bottom_enclosure_x + source.bottom_offset_x, "generated VIA bottom X"),
-           checkedCoordinate(max_y + source.bottom_enclosure_y + source.bottom_offset_y, "generated VIA bottom Y")});
-  shapes.top_geometry.rects.push_back(Rect{checkedCoordinate(min_x - source.top_enclosure_x + source.top_offset_x, "generated VIA top X"),
-                                           checkedCoordinate(min_y - source.top_enclosure_y + source.top_offset_y, "generated VIA top Y"),
-                                           checkedCoordinate(max_x + source.top_enclosure_x + source.top_offset_x, "generated VIA top X"),
-                                           checkedCoordinate(max_y + source.top_enclosure_y + source.top_offset_y, "generated VIA top Y")});
+  eccdb::detail::visitViaCuts(array, source.row_count, source.column_count, source.pattern, false,
+                              [&](Rect cut) { shapes.cut_geometry.rects.push_back(cut); });
+  shapes.bottom_geometry.rects.push_back(array.enclosure(
+      {source.bottom_enclosure_x, source.bottom_enclosure_y}, {source.bottom_offset_x, source.bottom_offset_y}));
+  shapes.top_geometry.rects.push_back(array.enclosure(
+      {source.top_enclosure_x, source.top_enclosure_y}, {source.top_offset_x, source.top_offset_y}));
   return shapes;
 }
 
@@ -347,12 +252,12 @@ TechViaMasterShapeInput fixedViaShapes(const TechStore& database, const Prepared
   {
     TechConductorLayerRef layer;
     std::vector<Rect> rects;
-    std::vector<GeometryPolygonInput> polygons;
+    std::vector<Polygon> polygons;
   };
   std::vector<ConductorShapes> conductors;
   TechCutLayerId cut;
   std::vector<Rect> cut_rects;
-  std::vector<GeometryPolygonInput> cut_polygons;
+  std::vector<Polygon> cut_polygons;
 
   for (const auto& clause : source.layers) {
     const auto layer = requireLayer(database, clause.name, "fixed VIA geometry");

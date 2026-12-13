@@ -12,8 +12,6 @@ namespace eccdb::binary_v3 {
 struct BinaryWriteOptions
 {
   BinaryCodec codec = BinaryCodec::kZstd;
-  bool include_render = true;
-  bool include_overview = true;
   uint32_t compression_threads = 0;  // Auto uses up to eight hardware threads.
 };
 

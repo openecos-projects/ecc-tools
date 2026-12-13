@@ -17,14 +17,14 @@
 namespace eccdb {
 namespace {
 
-const char* pinDirection(DesignIoPinDirection direction)
+const char* pinDirection(DesignBlockTermDirection direction)
 {
   switch (direction) {
-    case DesignIoPinDirection::kInput: return "INPUT";
-    case DesignIoPinDirection::kOutput: return "OUTPUT";
-    case DesignIoPinDirection::kInOut: return "INOUT";
-    case DesignIoPinDirection::kFeedThru: return "FEEDTHRU";
-    case DesignIoPinDirection::kNone: return nullptr;
+    case DesignBlockTermDirection::kInput: return "INPUT";
+    case DesignBlockTermDirection::kOutput: return "OUTPUT";
+    case DesignBlockTermDirection::kInOut: return "INOUT";
+    case DesignBlockTermDirection::kFeedThru: return "FEEDTHRU";
+    case DesignBlockTermDirection::kNone: return nullptr;
   }
   throw std::invalid_argument("invalid abstract pin direction");
 }
@@ -66,10 +66,10 @@ class AbstractWriter
             << distance(static_cast<int64_t>(_die.ur_y) - _die.ll_y) << " ;\n";
 
     const auto& netlist = _design.netlistStorage();
-    auto pins = netlist.ioPins();
-    std::ranges::sort(pins, {}, [&](auto id) -> const std::string& { return netlist.ioPin(id).name; });
+    auto pins = netlist.blockTerms();
+    std::ranges::sort(pins, {}, [&](auto id) -> const std::string& { return netlist.blockTerm(id).name; });
     for (const auto id : pins) {
-      const auto& pin = netlist.ioPin(id);
+      const auto& pin = netlist.blockTerm(id);
       _output << "  PIN " << pin.name << '\n';
       if (const auto* direction = pinDirection(pin.direction)) {
         _output << "    DIRECTION " << direction << " ;\n";

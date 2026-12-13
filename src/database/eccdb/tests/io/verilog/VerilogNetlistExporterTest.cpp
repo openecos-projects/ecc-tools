@@ -44,17 +44,17 @@ TEST(VerilogNetlistExporterTest, RoundTripsPlainAndGzipWithEscapedNamesAndFilter
   const auto lo = netlist.createNet({.name = "const[0]"});
   const auto vdd = netlist.createSpecialNet({.name = "VDD", .use = DesignSignalUse::kPower});
   for (const auto& [name, net] : {std::pair{"data[1]", input}, std::pair{"data[0]", second}}) {
-    netlist.connect(netlist.createIoPin({.name = name, .direction = DesignIoPinDirection::kInput}), net);
+    netlist.connect(netlist.createBlockTerm({.name = name, .direction = DesignBlockTermDirection::kInput}), net);
   }
-  netlist.connect(netlist.createIoPin({.name = "result!", .direction = DesignIoPinDirection::kOutput}), output);
-  netlist.connect(netlist.createIoPin({.name = "VDD", .direction = DesignIoPinDirection::kInOut, .use = DesignSignalUse::kPower}), vdd);
+  netlist.connect(netlist.createBlockTerm({.name = "result!", .direction = DesignBlockTermDirection::kOutput}), output);
+  netlist.connect(netlist.createBlockTerm({.name = "VDD", .direction = DesignBlockTermDirection::kInOut, .use = DesignSignalUse::kPower}), vdd);
   const auto instance = netlist.createInstance({.name = "u/0", .master = gate});
-  netlist.connect(netlist.findInstancePin(instance, "module"), input);
-  netlist.connect(netlist.findInstancePin(instance, "VDD"), vdd);
-  netlist.connect(netlist.findInstancePin(instance, "Y"), output);
+  netlist.connect(netlist.findInstanceTerm(instance, "module"), input);
+  netlist.connect(netlist.findInstanceTerm(instance, "VDD"), vdd);
+  netlist.connect(netlist.findInstanceTerm(instance, "Y"), output);
   for (const auto& [name, cell, net] : {std::tuple{"hi", high, hi}, std::tuple{"lo", low, lo}}) {
     const auto tie = netlist.createInstance({.name = name, .master = cell});
-    netlist.connect(netlist.findInstancePin(tie, "Y"), net);
+    netlist.connect(netlist.findInstanceTerm(tie, "Y"), net);
   }
   static_cast<void>(netlist.createInstance({.name = "filler", .master = filler}));
 

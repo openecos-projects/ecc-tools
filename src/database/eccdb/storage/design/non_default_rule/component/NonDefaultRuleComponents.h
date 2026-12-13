@@ -7,11 +7,9 @@
 #include <string>
 #include <vector>
 
-#include "design/common/DesignGeometry.h"
-#include "design/common/DesignTypes.h"
-#include "tech/common/TechLayerIds.h"
-#include "tech/via_master/model/ViaMasterComponents.h"
-#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
+#include "design/DesignIds.h"
+#include "design/DesignTypes.h"
+#include "tech/TechIds.h"
 
 namespace eccdb {
 

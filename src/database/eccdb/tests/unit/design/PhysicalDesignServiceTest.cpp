@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
+
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
@@ -10,9 +12,8 @@
 #include <vector>
 
 #include "design/DesignStore.h"
+#include "design/GeometryTransform.h"
 #include "library/LibraryStore.h"
-#include "library/cell_master/storage/MasterObsInput.h"
-#include "library/master_port/storage/MasterPortInput.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "tech/TechStore.h"
 #include "tech/via_master/storage/ViaMasterInput.h"
@@ -63,20 +64,20 @@ struct PhysicalDesignServiceFixture : testing::Test
     term = library.masterTermStorage().createMasterTerm(master, LibraryMasterTerm{.name = "A", .direction = LibraryMasterTermDirection::kInput});
     first_port = library.masterPortStorage().createMasterPort(
         term,
-        LibraryMasterPortInput{.layer_clauses = {{.layer = TechLayerId{m1.entity()},
+        LibraryMasterPort{.layer_clauses = {{.layer = TechLayerId{m1.entity()},
                                                    .geometry = {.rects = {{1, 2, 5, 6}},
-                                                                .polygons = {{.points = {{2, 1}, {4, 1}, {4, 3}, {2, 3}}}}}}},
+                                                   .polygons = {{.points = {{2, 1}, {4, 1}, {4, 3}, {2, 3}}}}}}},
                                .vias = {{.via = via, .origin = {10, 20}}}});
     second_port = library.masterPortStorage().createMasterPort(term);
     library.cellMasterStorage().setObs(
         master,
-        LibraryMasterObsInput{.layer_clauses = {{.layer = TechLayerId{m1.entity()},
+        LibraryMasterObs{.layer_clauses = {{.layer = TechLayerId{m1.entity()},
                                                   .flags = LibraryObsLayerFlag::kHasSpacing,
                                                   .spacing = 7,
                                                   .geometry = {.rects = {{7, 8, 11, 12}}}}}});
 
     design.globalStorage().setInfo(DesignInfo{.name = "service", .database_units_per_micron = 1000});
-    design.globalStorage().setDieArea(DesignDieAreaInput{.boundary = {{0, 0}, {1000, 0}, {1000, 800}, {0, 800}}});
+    design.globalStorage().setDieArea(DesignDieArea{.boundary = {{0, 0}, {1000, 0}, {1000, 800}, {0, 800}}});
     static_cast<void>(design.floorplanStorage().createTrackGrid(
         DesignTrackGrid{.axis = DesignAxis::kX, .start = 20, .track_count = 3, .step = 40, .layers = {m1}}));
     static_cast<void>(design.floorplanStorage().createGCellGrid(
@@ -85,7 +86,7 @@ struct PhysicalDesignServiceFixture : testing::Test
     design_ndr = design.routingStorage().createNonDefaultRule(
         DesignNonDefaultRule{.name = "WIDE", .layer_rules = {{.layer = TechLayerId{m1.entity()}, .width = 20}}});
     design_via = design.routingStorage().createVia(
-        DesignViaInput{.name = "LOCAL_VIA",
+        DesignVia{.name = "LOCAL_VIA",
                        .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {1, 2, 3, 4}, .mask = 2}},
                        .polygons = {{.layer = TechLayerId{m2.entity()}, .points = {{1, 1}, {3, 1}, {3, 2}, {1, 2}}, .mask = 1}}});
     regular = design.netlistStorage().createNet(
@@ -96,19 +97,19 @@ struct PhysicalDesignServiceFixture : testing::Test
                                                                        .origin = {100, 200},
                                                                        .orientation = DesignOrientation::kE,
                                                                        .placement_status = DesignPlacementStatus::kPlaced});
-    instance_pin = design.netlistStorage().findInstancePin(instance, term);
+    instance_pin = design.netlistStorage().findInstanceTerm(instance, term);
     design.netlistStorage().connect(instance_pin, regular);
-    io_regular = design.netlistStorage().createIoPin(DesignIoPin{.name = "in"});
-    io_special = design.netlistStorage().createIoPin(DesignIoPin{.name = "vdd"});
+    io_regular = design.netlistStorage().createBlockTerm(DesignBlockTerm{.name = "in"});
+    io_special = design.netlistStorage().createBlockTerm(DesignBlockTerm{.name = "vdd"});
     design.netlistStorage().connect(io_regular, regular);
     design.netlistStorage().connect(io_special, special);
     blockage = design.constraintStorage().createBlockage(
-        DesignBlockageInput{.kind = DesignBlockageKind::kRouting,
+        DesignBlockage{.kind = DesignBlockageKind::kRouting,
                             .flags = DesignBlockageFlag::kHasLayer | DesignBlockageFlag::kHasMask,
                             .layer = m2,
                             .mask = 3,
-                            .rectangles = {{300, 310, 340, 360}},
-                            .polygons = {{{400, 400}, {420, 400}, {420, 430}, {400, 430}}}});
+                            .geometry = {.rects = {{300, 310, 340, 360}},
+                            .polygons = {Polygon{{{400, 400}, {420, 400}, {420, 430}, {400, 430}}}}}});
 
     service = std::make_unique<PhysicalDesignService>(tech, library, design);
   }
@@ -132,11 +133,32 @@ struct PhysicalDesignServiceFixture : testing::Test
   DesignNetId regular;
   DesignNetId special;
   DesignInstanceId instance;
-  DesignInstancePinId instance_pin;
-  DesignIoPinId io_regular;
-  DesignIoPinId io_special;
+  DesignInstanceTermId instance_pin;
+  DesignBlockTermId io_regular;
+  DesignBlockTermId io_special;
   DesignBlockageId blockage;
 };
+
+TEST(MasterPlacementTest, OrientsAsymmetricMasterAndChecksFinalCoordinates)
+{
+  const Point local{2, 3};
+  const Point origin{-5, 7};
+  const std::pair<DesignOrientation, Point> cases[] = {
+      {DesignOrientation::kN, {-3, 10}}, {DesignOrientation::kW, {12, 9}},
+      {DesignOrientation::kS, {3, 24}}, {DesignOrientation::kE, {-2, 15}},
+      {DesignOrientation::kFN, {3, 10}}, {DesignOrientation::kFS, {-3, 24}},
+      {DesignOrientation::kFW, {-2, 9}}, {DesignOrientation::kFE, {12, 15}}};
+  for (const auto& [orientation, expected] : cases) {
+    EXPECT_EQ(placeMasterPoint(local, origin, orientation, 10, 20), expected);
+    EXPECT_EQ(placedMasterBounds(origin, orientation, 10, 20),
+              placeMasterRect({0, 0, 10, 20}, origin, orientation, 10, 20));
+  }
+  EXPECT_EQ(placeMasterRect({8, 0, 10, 1}, {INT32_MAX - 2, 0}, DesignOrientation::kFN, 10, 1),
+            (Rect{INT32_MAX - 2, 0, INT32_MAX, 1}));
+  EXPECT_EQ(placedMasterBounds({INT32_MIN, 0}, DesignOrientation::kN, UINT32_MAX, 1),
+            (Rect{INT32_MIN, 0, INT32_MAX, 1}));
+  EXPECT_THROW((void)placeMasterPoint({0, 0}, {INT32_MAX, 0}, DesignOrientation::kFN, 1, 1), std::overflow_error);
+}
 
 TEST_F(PhysicalDesignServiceFixture, EnumeratesPhysicalMetadataAndTransformsInstancePinGeometry)
 {
@@ -147,7 +169,7 @@ TEST_F(PhysicalDesignServiceFixture, EnumeratesPhysicalMetadataAndTransformsInst
   EXPECT_EQ(service->layerKind(TechLayerId{m1.entity()}), GeometryLayerKind::kRouting);
   EXPECT_EQ(service->layerKind(TechLayerId{cut.entity()}), GeometryLayerKind::kCut);
   EXPECT_EQ(service->routingLevel(m2), std::optional<uint32_t>{2});
-  EXPECT_EQ(service->trackCoordinates(m1, DesignAxis::kX), (std::vector<int32_t>{20, 60, 100}));
+  EXPECT_EQ(design.floorplanStorage().trackCoordinates(m1, DesignAxis::kX), (std::vector<int32_t>{20, 60, 100}));
 
   std::vector<TechRoutingLayerId> routing_layers;
   service->forEachRoutingLayer([&](TechRoutingLayerId id, uint32_t, uint32_t, const TechLayerInfo&, const TechRoutingLayer&) {
@@ -189,6 +211,49 @@ TEST_F(PhysicalDesignServiceFixture, EnumeratesPhysicalMetadataAndTransformsInst
   EXPECT_EQ(local_via_rectangles.front().mask, 2u);
 }
 
+TEST_F(PhysicalDesignServiceFixture, MultiplePlacedInstancesLeaveSharedMasterPinAndObsValuesLocal)
+{
+  const auto second_instance = design.netlistStorage().createInstance({.name = "u1",
+                                                                      .master = master,
+                                                                      .origin = {300, 400},
+                                                                      .orientation = DesignOrientation::kN,
+                                                                      .placement_status = DesignPlacementStatus::kPlaced});
+  const auto second_pin = design.netlistStorage().findInstanceTerm(second_instance, term);
+  std::vector<Rect> second_rects;
+  std::vector<std::vector<Point>> second_polygons;
+  std::vector<Point> second_vias;
+  service->forEachPlacedInstancePinGeometry(
+      second_pin,
+      {.rectangle = [&](const PhysicalLayerRect& shape) { second_rects.push_back(shape.rectangle); },
+       .polygon = [&](const PhysicalLayerPolygon& shape) { second_polygons.emplace_back(shape.points.begin(), shape.points.end()); },
+       .via = [&](const PhysicalViaPlacement& placement) { second_vias.push_back(placement.origin); }});
+  EXPECT_EQ(second_rects, (std::vector<Rect>{{301, 402, 305, 406}}));
+  EXPECT_EQ(second_polygons, (std::vector<std::vector<Point>>{{{302, 401}, {304, 401}, {304, 403}, {302, 403}}}));
+  EXPECT_EQ(second_vias, (std::vector<Point>{{310, 420}}));
+
+  std::vector<Rect> first_rects;
+  service->forEachPlacedInstancePinGeometry(
+      instance_pin, {.rectangle = [&](const PhysicalLayerRect& shape) { first_rects.push_back(shape.rectangle); }});
+  EXPECT_EQ(first_rects, (std::vector<Rect>{{102, 215, 106, 219}}));
+  std::vector<Rect> second_obs;
+  service->forEachPlacedMasterObstructionGeometry(
+      second_instance, {.rectangle = [&](const PhysicalLayerRect& shape) { second_obs.push_back(shape.rectangle); }});
+  EXPECT_EQ(second_obs, (std::vector<Rect>{{307, 408, 311, 412}}));
+  std::vector<Rect> first_obs;
+  service->forEachPlacedMasterObstructionGeometry(
+      instance, {.rectangle = [&](const PhysicalLayerRect& shape) { first_obs.push_back(shape.rectangle); }});
+  EXPECT_EQ(first_obs, (std::vector<Rect>{{108, 209, 112, 213}}));
+
+  const auto& local_port = library.masterPortStorage().masterPort(first_port);
+  ASSERT_EQ(local_port.layer_clauses.size(), 1u);
+  EXPECT_EQ(local_port.layer_clauses.front().geometry.rects, (std::vector<Rect>{{1, 2, 5, 6}}));
+  ASSERT_EQ(local_port.layer_clauses.front().geometry.polygons.size(), 1u);
+  EXPECT_EQ(local_port.layer_clauses.front().geometry.polygons.front().points, (std::vector<Point>{{2, 1}, {4, 1}, {4, 3}, {2, 3}}));
+  ASSERT_EQ(local_port.vias.size(), 1u);
+  EXPECT_EQ(local_port.vias.front().origin, (Point{10, 20}));
+  EXPECT_EQ(library.cellMasterStorage().obs(master).layer_clauses.front().geometry.rects, (std::vector<Rect>{{7, 8, 11, 12}}));
+}
+
 TEST_F(PhysicalDesignServiceFixture, EnumeratesViaGenerateRuleClauses)
 {
   std::size_t visited = 0;
@@ -216,7 +281,7 @@ TEST_F(PhysicalDesignServiceFixture, EnumeratesViaGenerateRuleClauses)
 TEST_F(PhysicalDesignServiceFixture, ExpandsGeneratedDesignViaWithOriginOffsetsAndOrientation)
 {
   const auto generated_via = design.routingStorage().createVia(
-      DesignViaInput{.name = "LOCAL_GENERATED",
+      DesignVia{.name = "LOCAL_GENERATED",
                      .flags = DesignViaFlag::kGenerated,
                      .generated = {.via_rule = generated_via_rule,
                                    .bottom_layer = m1,
@@ -259,6 +324,25 @@ TEST_F(PhysicalDesignServiceFixture, ExpandsGeneratedDesignViaWithOriginOffsetsA
   ASSERT_EQ(rectangles.size(), 8u);
   EXPECT_EQ(rectangles[0].rectangle, (Rect{94, 187, 114, 205}));
   EXPECT_EQ(rectangles[1].rectangle, (Rect{91, 203, 97, 207}));
+
+  const auto net = design.netlistStorage().createSpecialNet(DesignNet{.name = "generated_via"});
+  const auto shape = design.routingStorage().appendNetShape(
+      net, DesignNetVia{.design_via = generated_via, .origins = {{100, 200}}, .orientation = DesignOrientation::kE});
+  std::map<uint64_t, Rect> envelopes;
+  const auto& placed_via = std::get<DesignNetVia>(design.routingStorage().netShapes(net).front().shape);
+  ASSERT_TRUE(design.routingStorage().forEachViaLayerBounds(placed_via, [&](TechLayerId layer, Rect bounds) {
+    const auto [it, inserted] = envelopes.try_emplace(layer.packed(), bounds);
+    if (!inserted) it->second = it->second.united(bounds);
+  }, true));
+  EXPECT_EQ(design.routingStorage().netShapes(net).front().id, shape);
+  ASSERT_EQ(envelopes.size(), 3u);
+  for (const auto& [layer, envelope] : envelopes) {
+    Rect expected{1, 1, 0, 0};
+    for (const auto& rect : rectangles) {
+      if (rect.layer.packed() == layer) expected = expected.united(rect.rectangle);
+    }
+    EXPECT_EQ(envelope, expected);
+  }
 }
 
 TEST_F(PhysicalDesignServiceFixture, EnumeratesRegularAndSpecialNetPinsAndNdr)
@@ -269,28 +353,28 @@ TEST_F(PhysicalDesignServiceFixture, EnumeratesRegularAndSpecialNetPinsAndNdr)
   service->forEachSpecialNet([&](DesignNetId id, const DesignNet&) { special_nets.push_back(id); });
   EXPECT_EQ(regular_nets, (std::vector<DesignNetId>{regular}));
   EXPECT_EQ(special_nets, (std::vector<DesignNetId>{special}));
-  EXPECT_EQ(service->findRegularNet("signal"), regular);
-  EXPECT_FALSE(service->findRegularNet("VDD"));
-  EXPECT_EQ(service->findInstance("u0"), instance);
-  EXPECT_FALSE(service->findInstance("missing"));
-  EXPECT_EQ(service->findInstancePin(instance, "A"), instance_pin);
-  EXPECT_FALSE(service->findInstancePin(instance, "Y"));
-  EXPECT_EQ(service->findIoPin("in"), io_regular);
-  EXPECT_FALSE(service->findIoPin("missing"));
-  EXPECT_EQ(service->findMaster("CELL"), master);
-  EXPECT_FALSE(service->findMaster("missing"));
-  EXPECT_EQ(service->findMasterTerm(master, "A"), term);
-  EXPECT_FALSE(service->findMasterTerm(master, "missing"));
+  EXPECT_EQ(design.netlistStorage().findRegularNet("signal"), regular);
+  EXPECT_FALSE(design.netlistStorage().findRegularNet("VDD"));
+  EXPECT_EQ(design.netlistStorage().findInstance("u0"), instance);
+  EXPECT_FALSE(design.netlistStorage().findInstance("missing"));
+  EXPECT_EQ(design.netlistStorage().findInstanceTerm(instance, "A"), instance_pin);
+  EXPECT_FALSE(design.netlistStorage().findInstanceTerm(instance, "Y"));
+  EXPECT_EQ(design.netlistStorage().findBlockTerm("in"), io_regular);
+  EXPECT_FALSE(design.netlistStorage().findBlockTerm("missing"));
+  EXPECT_EQ(library.cellMasterStorage().findCellMaster("CELL"), master);
+  EXPECT_FALSE(library.cellMasterStorage().findCellMaster("missing"));
+  EXPECT_EQ(library.masterTermStorage().findMasterTerm(master, "A"), term);
+  EXPECT_FALSE(library.masterTermStorage().findMasterTerm(master, "missing"));
   const auto ports = service->masterPorts(term);
   ASSERT_EQ(ports.size(), 2u);
   EXPECT_EQ(ports[0], first_port);
   EXPECT_EQ(ports[1], second_port);
 
-  std::vector<DesignInstancePinId> instance_pins;
-  std::vector<DesignIoPinId> io_pins;
+  std::vector<DesignInstanceTermId> instance_pins;
+  std::vector<DesignBlockTermId> io_pins;
   service->forEachNetPin(
       regular,
-      PhysicalNetPinVisitor{.instance_pin = [&](DesignInstancePinId id, const DesignInstancePin& pin, const DesignInstance& owner,
+      PhysicalNetPinVisitor{.instance_pin = [&](DesignInstanceTermId id, const DesignInstanceTerm& pin, const DesignInstance& owner,
                                                  const LibraryMasterTerm& master_term) {
                                 instance_pins.push_back(id);
                                 EXPECT_EQ(owner.name, "u0");
@@ -299,156 +383,28 @@ TEST_F(PhysicalDesignServiceFixture, EnumeratesRegularAndSpecialNetPinsAndNdr)
                                 EXPECT_EQ(pin.master_term, term);
                                 EXPECT_EQ(pin.net, regular);
                               },
-                             .io_pin = [&](DesignIoPinId id, const DesignIoPin&) { io_pins.push_back(id); }});
-  EXPECT_EQ(instance_pins, (std::vector<DesignInstancePinId>{instance_pin}));
-  EXPECT_EQ(io_pins, (std::vector<DesignIoPinId>{io_regular}));
+                             .io_pin = [&](DesignBlockTermId id, const DesignBlockTerm&) { io_pins.push_back(id); }});
+  EXPECT_EQ(instance_pins, (std::vector<DesignInstanceTermId>{instance_pin}));
+  EXPECT_EQ(io_pins, (std::vector<DesignBlockTermId>{io_regular}));
 
-  std::vector<DesignIoPinId> special_io_pins;
-  service->forEachNetPin(special, PhysicalNetPinVisitor{.io_pin = [&](DesignIoPinId id, const DesignIoPin&) { special_io_pins.push_back(id); }});
-  EXPECT_EQ(special_io_pins, (std::vector<DesignIoPinId>{io_special}));
+  std::vector<DesignBlockTermId> special_io_pins;
+  service->forEachNetPin(special, PhysicalNetPinVisitor{.io_pin = [&](DesignBlockTermId id, const DesignBlockTerm&) { special_io_pins.push_back(id); }});
+  EXPECT_EQ(special_io_pins, (std::vector<DesignBlockTermId>{io_special}));
   const auto ndr = service->nonDefaultRule(regular);
   EXPECT_FALSE(ndr.tech_rule);
   EXPECT_EQ(ndr.design_rule, design_ndr);
 }
 
-TEST_F(PhysicalDesignServiceFixture, ReadsNetJumpers)
-{
-  EXPECT_FALSE(service->netHasJumpers(regular));
-  const auto jumper_net = design.netlistStorage().createNet(DesignNet{.name = "jumpers", .flags = DesignNetFlag::kHasJumpers});
-  EXPECT_TRUE(service->netHasJumpers(jumper_net));
-}
-
-TEST_F(PhysicalDesignServiceFixture, IdentifiesOnlyOdbCompatibleAbutmentNets)
-{
-  auto& netlist = design.netlistStorage();
-  const auto block_master = library.cellMasterStorage().createCellMaster(
-      LibraryCellMaster{.name = "BLOCK", .type = LibraryCellMasterType::kBlock, .width = 20, .height = 20});
-  const auto block_term = library.masterTermStorage().createMasterTerm(
-      block_master, LibraryMasterTerm{.name = "A", .direction = LibraryMasterTermDirection::kInput});
-  static_cast<void>(library.masterPortStorage().createMasterPort(
-      block_term, LibraryMasterPortInput{.layer_clauses = {{.layer = TechLayerId{m1.entity()}, .geometry = {.rects = {{1, 2, 5, 6}}}}}}));
-
-  const auto blackbox_master = library.cellMasterStorage().createCellMaster(
-      LibraryCellMaster{.name = "BLOCK_BLACKBOX", .type = LibraryCellMasterType::kBlockBlackbox, .width = 20, .height = 20});
-  const auto blackbox_term = library.masterTermStorage().createMasterTerm(
-      blackbox_master, LibraryMasterTerm{.name = "A", .direction = LibraryMasterTermDirection::kInput});
-  static_cast<void>(library.masterPortStorage().createMasterPort(
-      blackbox_term,
-      LibraryMasterPortInput{.layer_clauses = {{.layer = TechLayerId{m2.entity()}, .geometry = {.rects = {{1, 2, 5, 6}}}}}}));
-
-  const auto first_block = netlist.createInstance(DesignInstance{.name = "block_first",
-                                                                    .master = block_master,
-                                                                    .origin = {100, 200},
-                                                                    .placement_status = DesignPlacementStatus::kPlaced});
-  const auto second_block = netlist.createInstance(DesignInstance{.name = "block_second",
-                                                                     .master = blackbox_master,
-                                                                     .origin = {90, 188},
-                                                                     .orientation = DesignOrientation::kS,
-                                                                     .placement_status = DesignPlacementStatus::kPlaced});
-  const auto first_block_pin = netlist.findInstancePin(first_block, block_term);
-  const auto second_block_pin = netlist.findInstancePin(second_block, blackbox_term);
-  ASSERT_TRUE(first_block_pin);
-  ASSERT_TRUE(second_block_pin);
-  const auto abutment_net = netlist.createNet(DesignNet{.name = "abutment"});
-  netlist.connect(first_block_pin, abutment_net);
-  netlist.connect(second_block_pin, abutment_net);
-  EXPECT_TRUE(service->isNetConnectedByAbutment(abutment_net));
-
-  const auto non_block_first = netlist.createInstance(DesignInstance{.name = "core_first",
-                                                                        .master = master,
-                                                                        .origin = {100, 200},
-                                                                        .placement_status = DesignPlacementStatus::kPlaced});
-  const auto non_block_second = netlist.createInstance(DesignInstance{.name = "core_second",
-                                                                         .master = master,
-                                                                         .origin = {100, 200},
-                                                                         .placement_status = DesignPlacementStatus::kPlaced});
-  const auto non_block_first_pin = netlist.findInstancePin(non_block_first, term);
-  const auto non_block_second_pin = netlist.findInstancePin(non_block_second, term);
-  ASSERT_TRUE(non_block_first_pin);
-  ASSERT_TRUE(non_block_second_pin);
-  const auto non_block_net = netlist.createNet(DesignNet{.name = "non_block"});
-  netlist.connect(non_block_first_pin, non_block_net);
-  netlist.connect(non_block_second_pin, non_block_net);
-  EXPECT_FALSE(service->isNetConnectedByAbutment(non_block_net));
-
-  const auto make_block_instance = [&](std::string name, Point origin,
-                                       DesignPlacementStatus placement_status = DesignPlacementStatus::kPlaced) {
-    return netlist.createInstance(DesignInstance{.name = std::move(name),
-                                                  .master = block_master,
-                                                  .origin = origin,
-                                                  .placement_status = placement_status});
-  };
-  const auto bterm_first = make_block_instance("bterm_first", {300, 300});
-  const auto bterm_second = make_block_instance("bterm_second", {300, 300});
-  const auto bterm_first_pin = netlist.findInstancePin(bterm_first, block_term);
-  const auto bterm_second_pin = netlist.findInstancePin(bterm_second, block_term);
-  ASSERT_TRUE(bterm_first_pin);
-  ASSERT_TRUE(bterm_second_pin);
-  const auto bterm_net = netlist.createNet(DesignNet{.name = "with_bterm"});
-  netlist.connect(bterm_first_pin, bterm_net);
-  netlist.connect(bterm_second_pin, bterm_net);
-  const auto bterm = netlist.createIoPin(DesignIoPin{.name = "BTERM"});
-  netlist.connect(bterm, bterm_net);
-  EXPECT_FALSE(service->isNetConnectedByAbutment(bterm_net));
-
-  const auto overfull_first = make_block_instance("overfull_first", {400, 400});
-  const auto overfull_second = make_block_instance("overfull_second", {400, 400});
-  const auto overfull_third = make_block_instance("overfull_third", {400, 400});
-  const auto overfull_first_pin = netlist.findInstancePin(overfull_first, block_term);
-  const auto overfull_second_pin = netlist.findInstancePin(overfull_second, block_term);
-  const auto overfull_third_pin = netlist.findInstancePin(overfull_third, block_term);
-  ASSERT_TRUE(overfull_first_pin);
-  ASSERT_TRUE(overfull_second_pin);
-  ASSERT_TRUE(overfull_third_pin);
-  const auto overfull_net = netlist.createNet(DesignNet{.name = "overfull"});
-  netlist.connect(overfull_first_pin, overfull_net);
-  netlist.connect(overfull_second_pin, overfull_net);
-  netlist.connect(overfull_third_pin, overfull_net);
-  EXPECT_FALSE(service->isNetConnectedByAbutment(overfull_net));
-
-  const auto unplaced_block = make_block_instance("unplaced", {500, 500}, DesignPlacementStatus::kUnplaced);
-  const auto placed_block = make_block_instance("placed", {500, 500});
-  const auto unplaced_block_pin = netlist.findInstancePin(unplaced_block, block_term);
-  const auto placed_block_pin = netlist.findInstancePin(placed_block, block_term);
-  ASSERT_TRUE(unplaced_block_pin);
-  ASSERT_TRUE(placed_block_pin);
-  const auto unplaced_net = netlist.createNet(DesignNet{.name = "unplaced"});
-  netlist.connect(unplaced_block_pin, unplaced_net);
-  netlist.connect(placed_block_pin, unplaced_net);
-  EXPECT_FALSE(service->isNetConnectedByAbutment(unplaced_net));
-}
-
-TEST_F(PhysicalDesignServiceFixture, RejectsRoutingPolygonsInBlockAbutmentQuery)
-{
-  auto& netlist = design.netlistStorage();
-  const auto block_soft_master = library.cellMasterStorage().createCellMaster(
-      LibraryCellMaster{.name = "BLOCK_SOFT", .type = LibraryCellMasterType::kBlockSoft, .width = 20, .height = 20});
-  const auto block_soft_term = library.masterTermStorage().createMasterTerm(
-      block_soft_master, LibraryMasterTerm{.name = "A", .direction = LibraryMasterTermDirection::kInput});
-  static_cast<void>(library.masterPortStorage().createMasterPort(
-      block_soft_term,
-      LibraryMasterPortInput{.layer_clauses = {{.layer = TechLayerId{m1.entity()},
-                                                 .geometry = {.polygons = {{.points = {{0, 0}, {10, 0}, {10, 10}, {0, 10}}}}}}}}));
-  const auto block_soft_instance = netlist.createInstance(DesignInstance{.name = "block_soft",
-                                                                            .master = block_soft_master,
-                                                                            .placement_status = DesignPlacementStatus::kPlaced});
-  const auto block_soft_pin = netlist.findInstancePin(block_soft_instance, block_soft_term);
-  ASSERT_TRUE(block_soft_pin);
-  const auto polygon_net = netlist.createNet(DesignNet{.name = "polygon"});
-  netlist.connect(block_soft_pin, polygon_net);
-  EXPECT_THROW((void) service->isNetConnectedByAbutment(polygon_net), std::logic_error);
-}
-
 TEST_F(PhysicalDesignServiceFixture, PreservesIndependentBlockPinGeometryAndPlacements)
 {
   auto& netlist = design.netlistStorage();
-  const auto terminal = netlist.createIoPin(
+  const auto terminal = netlist.createBlockTerm(
       DesignBlockTerm{.name = "two_physical_pins"},
-      {{.flags = DesignIoPinPortFlag::kExplicit | DesignIoPinPortFlag::kHasPlacement,
+      {{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
         .placement_status = DesignPlacementStatus::kFixed,
         .origin = {100, 200},
         .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {0, 0, 10, 20}}}},
-       {.flags = DesignIoPinPortFlag::kExplicit | DesignIoPinPortFlag::kHasPlacement,
+       {.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
         .placement_status = DesignPlacementStatus::kFixed,
         .origin = {300, 400},
         .rectangles = {{.layer = TechLayerId{m2.entity()}, .rectangle = {0, 0, 20, 10}}}}});
@@ -470,16 +426,16 @@ TEST_F(PhysicalDesignServiceFixture, PreservesIndependentBlockPinGeometryAndPlac
 
 TEST_F(PhysicalDesignServiceFixture, SupportsPartialNetPinVisitors)
 {
-  std::vector<DesignInstancePinId> instance_pins;
+  std::vector<DesignInstanceTermId> instance_pins;
   service->forEachNetPin(
       regular,
-      PhysicalNetPinVisitor{.instance_pin = [&](DesignInstancePinId id, const DesignInstancePin&, const DesignInstance&,
+      PhysicalNetPinVisitor{.instance_pin = [&](DesignInstanceTermId id, const DesignInstanceTerm&, const DesignInstance&,
                                                  const LibraryMasterTerm&) { instance_pins.push_back(id); }});
-  EXPECT_EQ(instance_pins, (std::vector<DesignInstancePinId>{instance_pin}));
+  EXPECT_EQ(instance_pins, (std::vector<DesignInstanceTermId>{instance_pin}));
 
-  std::vector<DesignIoPinId> io_pins;
-  service->forEachNetPin(regular, PhysicalNetPinVisitor{.io_pin = [&](DesignIoPinId id, const DesignIoPin&) { io_pins.push_back(id); }});
-  EXPECT_EQ(io_pins, (std::vector<DesignIoPinId>{io_regular}));
+  std::vector<DesignBlockTermId> io_pins;
+  service->forEachNetPin(regular, PhysicalNetPinVisitor{.io_pin = [&](DesignBlockTermId id, const DesignBlockTerm&) { io_pins.push_back(id); }});
+  EXPECT_EQ(io_pins, (std::vector<DesignBlockTermId>{io_regular}));
 }
 
 TEST_F(PhysicalDesignServiceFixture, ResolvesMasterTermByIdAfterUnrelatedTermCreation)
@@ -488,7 +444,7 @@ TEST_F(PhysicalDesignServiceFixture, ResolvesMasterTermByIdAfterUnrelatedTermCre
   static_cast<void>(library.masterTermStorage().createMasterTerm(unrelated_master, LibraryMasterTerm{.name = "A"}));
   std::size_t visited = 0;
   service->forEachNetPin(regular,
-                        PhysicalNetPinVisitor{.instance_pin = [&](DesignInstancePinId id, const DesignInstancePin& pin,
+                        PhysicalNetPinVisitor{.instance_pin = [&](DesignInstanceTermId id, const DesignInstanceTerm& pin,
                                                                  const DesignInstance& owner, const LibraryMasterTerm& value) {
                           EXPECT_EQ(id, instance_pin);
                           EXPECT_EQ(owner.name, "u0");

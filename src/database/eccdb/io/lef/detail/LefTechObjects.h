@@ -10,9 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include "geometry/GeometryInput.h"
-#include "tech/common/RoutingTypes.h"
-#include "tech/common/TechLayerTypes.h"
+#include "common/PlanarGeometry.h"
+#include "tech/layer/RoutingTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 
 namespace LefDefParser {
 class lefiNonDefault;
@@ -149,7 +149,7 @@ struct PreparedViaLayer
 {
   std::string name;
   std::vector<Rect> rects;
-  std::vector<GeometryPolygonInput> polygons;
+  std::vector<Polygon> polygons;
 };
 
 struct PreparedGeneratedVia

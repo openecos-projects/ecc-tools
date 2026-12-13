@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/cut_layer/model/CutRuleComponents.h"
 #include "tech/routing_layer/model/RoutingRuleComponents.h"
 

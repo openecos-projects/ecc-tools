@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "DesignTestFixture.h"
-#include "common/GeometryBounds.h"
 #include "design/constraint/storage/DesignConstraintStorage.h"
 #include "design/pin_access/storage/DesignPinAccessStorage.h"
 #include "service/context/DatabaseContext.h"
@@ -137,10 +136,10 @@ TEST_F(InstanceServiceTest, DestroyDetachesBothNetKindsAndCleansOwnedConstraints
 
   const auto group = design.constraintStorage().createGroup(DesignGroup{.name = "group", .instances = {instance}});
   const auto blockage = design.constraintStorage().createBlockage(
-      DesignBlockageInput{.kind = DesignBlockageKind::kPlacement,
+      DesignBlockage{.kind = DesignBlockageKind::kPlacement,
                           .flags = DesignBlockageFlag::kHasComponent,
                           .component = instance,
-                          .rectangles = {{10, 20, 30, 40}}});
+                          .geometry = {.rects = {{10, 20, 30, 40}}}});
   RecordingObserver observer;
   context->addObserver(observer);
 
@@ -170,19 +169,16 @@ TEST_F(InstanceServiceTest, DestroyDetachesBothNetKindsAndCleansOwnedConstraints
   EXPECT_EQ(observer.after->nets, observer.before->nets);
 }
 
-TEST_F(InstanceServiceTest, MoveInvalidatesBoundsAdvancesGeometryAndClearsPinAccess)
+TEST_F(InstanceServiceTest, MoveAdvancesGeometryAndClearsPinAccess)
 {
   const auto instance = design.netlistStorage().createInstance(createInstance("u1", {100, 200}));
   const auto term = design.netlistStorage().findInstanceTerm(instance, input_term);
   configurePinAccess(instance, term);
-  auto& bounds = design.designRegistry().registry().get<GeometryBounds>(instance.entity());
   const auto epoch = design.designRegistry().geometryEpoch();
-  bounds.set({100, 200, 120, 240}, BoundsSpace::kPlaced, epoch);
 
   service->move(instance, 30, -40);
 
   EXPECT_EQ(design.netlistStorage().instance(instance).origin, (Point{130, 160}));
-  EXPECT_FALSE(bounds.usable());
   EXPECT_GT(design.designRegistry().geometryEpoch(), epoch);
   EXPECT_FALSE(design.pinAccessStorage().instancePinAccessGroup(instance).has_value());
   EXPECT_TRUE(design.pinAccessStorage().preferredInstancePinAccess(term).empty());
@@ -339,20 +335,20 @@ TEST_F(InstanceServiceTest, FullValueUpdateClassifiesConstraintAndHaloChanges)
 {
   const auto instance = design.netlistStorage().createInstance(createInstance("u1"));
   const auto region = design.constraintStorage().createRegion(
-      DesignRegionInput{.name = "region", .rectangles = {{0, 0, 100, 100}}});
+      DesignRegion{.name = "region", .rectangles = {{0, 0, 100, 100}}});
   RecordingObserver observer;
   context->addObserver(observer);
   auto value = design.netlistStorage().instance(instance);
   value.flags |= DesignInstanceFlag::kHasRegion | DesignInstanceFlag::kHasHalo;
   value.region = region;
   value.halo = {.left = 1, .bottom = 2, .right = 3, .top = 4};
-  const auto epoch = design.geometryStorage().geometryEpoch();
+  const auto epoch = design.routingStorage().geometryEpoch();
   service->update(instance, std::move(value));
   ASSERT_TRUE(observer.after.has_value());
   EXPECT_TRUE(includes(observer.after->domains, DatabaseChangeDomain::kConstraints));
   EXPECT_TRUE(includes(observer.after->domains, DatabaseChangeDomain::kFloorplan));
   EXPECT_TRUE(includes(observer.after->domains, DatabaseChangeDomain::kGeometry));
-  EXPECT_GT(design.geometryStorage().geometryEpoch(), epoch);
+  EXPECT_GT(design.routingStorage().geometryEpoch(), epoch);
 }
 
 }  // namespace
