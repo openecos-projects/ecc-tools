@@ -387,36 +387,17 @@ std::string netKey(const DesignStore& design, DesignNetId id)
   return std::string(storage.isSpecialNet(id) ? "special:" : "regular:") + storage.net(id).name;
 }
 
-void expectShapeSet(const DesignShapeSet& expected, const DesignShapeSet& actual)
-{
-  EXPECT_EQ(expected.rectangles, actual.rectangles);
-  EXPECT_EQ(expected.polygons, actual.polygons);
-}
-
-void expectGeometry(const std::vector<DesignLayerGeometry>& expected, const std::vector<DesignLayerGeometry>& actual)
-{
-  ASSERT_EQ(expected.size(), actual.size());
-  for (std::size_t index = 0; index < expected.size(); ++index) {
-    SCOPED_TRACE(index);
-    EXPECT_EQ(expected[index].layer, actual[index].layer);
-    expectShapeSet(expected[index].shapes, actual[index].shapes);
-  }
-}
-
 std::vector<std::string> viaGeometryKeys(const DesignStore& design, const DesignVia& via)
 {
   std::vector<std::string> result;
-  const auto& geometry = design.geometryRegistry();
-  for (const auto shape_id : via.rectangles) {
-    const auto& rectangle = geometry.get<const DesignViaRectangle>(shape_id);
+  for (const auto& rectangle : via.rectangles) {
     const auto& layer = design.techRegistry().registry().get<const TechLayerInfo>(rectangle.layer.entity());
     std::ostringstream key;
     key << "rect|" << layer.name << '|' << rectangle.mask << '|' << rectangle.rectangle.ll_x << ',' << rectangle.rectangle.ll_y << ','
         << rectangle.rectangle.ur_x << ',' << rectangle.rectangle.ur_y;
     result.push_back(key.str());
   }
-  for (const auto shape_id : via.polygons) {
-    const auto& polygon = geometry.get<const DesignViaPolygon>(shape_id);
+  for (const auto& polygon : via.polygons) {
     const auto& layer = design.techRegistry().registry().get<const TechLayerInfo>(polygon.layer.entity());
     std::ostringstream key;
     key << "polygon|" << layer.name << '|' << polygon.mask;
@@ -426,28 +407,6 @@ std::vector<std::string> viaGeometryKeys(const DesignStore& design, const Design
     result.push_back(key.str());
   }
   std::sort(result.begin(), result.end());
-  return result;
-}
-
-std::vector<Rect> rectanglePayloads(const DesignStore& design, const std::vector<GeometryShapeId>& ids)
-{
-  std::vector<Rect> result;
-  result.reserve(ids.size());
-  const auto& geometry = design.geometryRegistry();
-  for (const auto id : ids) {
-    result.push_back(geometry.get<const GeometryRectangle>(id).rectangle);
-  }
-  return result;
-}
-
-std::vector<std::vector<Point>> polygonPayloads(const DesignStore& design, const std::vector<GeometryShapeId>& ids)
-{
-  std::vector<std::vector<Point>> result;
-  result.reserve(ids.size());
-  const auto& geometry = design.geometryRegistry();
-  for (const auto id : ids) {
-    result.push_back(geometry.get<const GeometryPolygon>(id).points);
-  }
   return result;
 }
 
@@ -472,16 +431,14 @@ std::string pinViaName(const DesignStore& design, const DesignPinVia& via)
   return design.routingStorage().via(via.design_via).name;
 }
 
-std::vector<std::string> pinPortKeys(const DesignStore& design, const DesignIoPin& pin)
+std::vector<std::string> pinPortKeys(const DesignStore& design, const DesignBlockTerm& pin)
 {
   std::vector<std::string> result;
   result.reserve(pin.pins.size());
   for (const auto id : pin.pins) {
     const auto& port = design.netlistStorage().blockPin(id);
     std::vector<std::string> primitives;
-    const auto& storage = design.netlistStorage();
-    for (const auto shape_id : port.rectangles) {
-      const auto& rectangle = storage.blockPinRectangle(shape_id);
+    for (const auto& rectangle : port.rectangles) {
       const auto& layer = design.techRegistry().registry().get<const TechLayerInfo>(rectangle.layer.entity());
       std::ostringstream key;
       key << "rect|" << layer.name << '|' << rectangle.rectangle.ll_x << ',' << rectangle.rectangle.ll_y << ',' << rectangle.rectangle.ur_x
@@ -489,8 +446,7 @@ std::vector<std::string> pinPortKeys(const DesignStore& design, const DesignIoPi
           << rectangle.design_rule_width;
       primitives.push_back(key.str());
     }
-    for (const auto shape_id : port.polygons) {
-      const auto& polygon = storage.blockPinPolygon(shape_id);
+    for (const auto& polygon : port.polygons) {
       const auto& layer = design.techRegistry().registry().get<const TechLayerInfo>(polygon.layer.entity());
       std::ostringstream key;
       key << "polygon|" << layer.name << '|' << polygon.flags << '|' << polygon.mask << '|' << polygon.spacing << '|'
@@ -500,8 +456,7 @@ std::vector<std::string> pinPortKeys(const DesignStore& design, const DesignIoPi
       }
       primitives.push_back(key.str());
     }
-    for (const auto shape_id : port.vias) {
-      const auto& via = storage.blockPinVia(shape_id);
+    for (const auto& via : port.vias) {
       std::ostringstream key;
       key << "via|" << pinViaName(design, via) << '|' << via.origin.x << ',' << via.origin.y << '|' << via.flags << '|' << via.top_mask
           << ',' << via.cut_mask << ',' << via.bottom_mask;
@@ -509,7 +464,7 @@ std::vector<std::string> pinPortKeys(const DesignStore& design, const DesignIoPi
     }
     std::sort(primitives.begin(), primitives.end());
     std::ostringstream port_key;
-    const bool has_placement = (port.flags & DesignIoPinPortFlag::kHasPlacement) != 0u;
+    const bool has_placement = (port.flags & DesignBlockPinFlag::kHasPlacement) != 0u;
     port_key << "placement|" << has_placement << '|' << static_cast<unsigned>(port.placement_status) << '|' << port.origin.x << ','
              << port.origin.y << '|' << static_cast<unsigned>(port.orientation);
     for (const auto& primitive : primitives) {
@@ -529,33 +484,31 @@ std::vector<std::string> wirePrimitives(const DesignStore& design, DesignNetId n
 std::vector<std::string> netGeometryPrimitives(const DesignStore& design, DesignNetId net)
 {
   std::vector<std::string> result;
-  const auto& geometry_storage = design.geometryStorage();
-  for (const auto shape_id : geometry_storage.netShapeIds(net)) {
-    const auto view = geometry_storage.shape(shape_id);
-    if (const auto* rectangle = std::get_if<const DesignGeometryRectangle*>(&view.payload)) {
+  for (const auto& record : design.routingStorage().netShapes(net)) {
+    if (const auto* rectangle = std::get_if<DesignNetRectangle>(&record.shape)) {
       std::ostringstream key;
-      key << "rect|" << static_cast<unsigned>((*rectangle)->route_status) << '|' << (*rectangle)->shield_net << '|'
-          << layerName(design, (*rectangle)->layer) << '|' << (*rectangle)->flags << '|' << (*rectangle)->mask << '|'
-          << (*rectangle)->shape << '|' << (*rectangle)->rectangle.ll_x << ',' << (*rectangle)->rectangle.ll_y << ','
-          << (*rectangle)->rectangle.ur_x << ',' << (*rectangle)->rectangle.ur_y;
+      key << "rect|" << static_cast<unsigned>(rectangle->route_status) << '|' << rectangle->shield_net << '|'
+          << layerName(design, rectangle->layer) << '|' << rectangle->flags << '|' << rectangle->mask << '|'
+          << rectangle->shape << '|' << rectangle->rectangle.ll_x << ',' << rectangle->rectangle.ll_y << ','
+          << rectangle->rectangle.ur_x << ',' << rectangle->rectangle.ur_y;
       result.push_back(key.str());
-    } else if (const auto* polygon = std::get_if<const DesignGeometryPolygon*>(&view.payload)) {
+    } else if (const auto* polygon = std::get_if<DesignNetPolygon>(&record.shape)) {
       std::ostringstream key;
-      key << "polygon|" << static_cast<unsigned>((*polygon)->route_status) << '|' << (*polygon)->shield_net << '|'
-          << layerName(design, (*polygon)->layer) << '|' << (*polygon)->flags << '|' << (*polygon)->mask << '|'
-          << (*polygon)->shape;
-      for (const auto point : (*polygon)->points) {
+      key << "polygon|" << static_cast<unsigned>(polygon->route_status) << '|' << polygon->shield_net << '|'
+          << layerName(design, polygon->layer) << '|' << polygon->flags << '|' << polygon->mask << '|'
+          << polygon->shape;
+      for (const auto point : polygon->points) {
         key << '|' << point.x << ',' << point.y;
       }
       result.push_back(key.str());
-    } else if (const auto* via = std::get_if<const DesignGeometryNetVia*>(&view.payload)) {
-      const auto name = (*via)->tech_via ? design.techRegistry().registry().get<const TechViaMaster>((*via)->tech_via.entity()).name
-                                         : design.routingStorage().via((*via)->design_via).name;
-      for (const auto origin : (*via)->origins) {
+    } else if (const auto* via = std::get_if<DesignNetVia>(&record.shape)) {
+      const auto name = via->tech_via ? design.techRegistry().registry().get<const TechViaMaster>(via->tech_via.entity()).name
+                                         : design.routingStorage().via(via->design_via).name;
+      for (const auto origin : via->origins) {
       std::ostringstream key;
-        key << "via|" << static_cast<unsigned>((*via)->route_status) << '|' << (*via)->shield_net << '|' << name << '|'
-            << static_cast<unsigned>((*via)->orientation) << '|' << (*via)->flags << '|' << (*via)->top_mask << ','
-            << (*via)->cut_mask << ',' << (*via)->bottom_mask << '|' << (*via)->shape << '|' << origin.x << ',' << origin.y;
+        key << "via|" << static_cast<unsigned>(via->route_status) << '|' << via->shield_net << '|' << name << '|'
+            << static_cast<unsigned>(via->orientation) << '|' << via->flags << '|' << via->top_mask << ','
+            << via->cut_mask << ',' << via->bottom_mask << '|' << via->shape << '|' << origin.x << ',' << origin.y;
         result.push_back(key.str());
       }
     }
@@ -603,14 +556,14 @@ void expectNet(const DesignStore& expected, const DesignStore& actual, std::stri
 
   auto pin_keys = [](const DesignStore& design, DesignNetId net) {
     std::vector<std::string> keys;
-    for (const auto pin_id : design.netlistStorage().resolvedInstancePins(net)) {
-      const auto& pin = design.netlistStorage().instancePin(pin_id);
+    for (const auto pin_id : design.netlistStorage().resolvedInstanceTerms(net)) {
+      const auto& pin = design.netlistStorage().instanceTerm(pin_id);
       const auto& instance = design.netlistStorage().instance(pin.instance);
       const auto& term = design.libraryRegistry().registry().get<const LibraryMasterTerm>(pin.master_term.entity());
       keys.push_back(instance.name + '/' + term.name);
     }
-    for (const auto pin_id : design.netlistStorage().ioPins(net)) {
-      keys.push_back("PIN/" + design.netlistStorage().ioPin(pin_id).name);
+    for (const auto pin_id : design.netlistStorage().blockTerms(net)) {
+      keys.push_back("PIN/" + design.netlistStorage().blockTerm(pin_id).name);
     }
     std::sort(keys.begin(), keys.end());
     return keys;
@@ -686,13 +639,13 @@ void expectEquivalent(const DesignStore& expected, const DesignStore& actual)
     EXPECT_EQ(lhs.weight, rhs.weight);
   }
 
-  ASSERT_EQ(expected.netlistStorage().ioPinCount(), actual.netlistStorage().ioPinCount());
-  const auto expected_pin_id = expected.netlistStorage().findIoPin("IN");
-  const auto actual_pin_id = actual.netlistStorage().findIoPin("IN");
+  ASSERT_EQ(expected.netlistStorage().blockTermCount(), actual.netlistStorage().blockTermCount());
+  const auto expected_pin_id = expected.netlistStorage().findBlockTerm("IN");
+  const auto actual_pin_id = actual.netlistStorage().findBlockTerm("IN");
   ASSERT_TRUE(expected_pin_id);
   ASSERT_TRUE(actual_pin_id);
-  const auto& expected_pin = expected.netlistStorage().ioPin(expected_pin_id);
-  const auto& actual_pin = actual.netlistStorage().ioPin(actual_pin_id);
+  const auto& expected_pin = expected.netlistStorage().blockTerm(expected_pin_id);
+  const auto& actual_pin = actual.netlistStorage().blockTerm(actual_pin_id);
   EXPECT_EQ(netKey(expected, expected_pin.net), netKey(actual, actual_pin.net));
   EXPECT_EQ(expected_pin.direction, actual_pin.direction);
   EXPECT_EQ(expected_pin.use, actual_pin.use);
@@ -716,8 +669,8 @@ void expectEquivalent(const DesignStore& expected, const DesignStore& actual)
   ASSERT_TRUE(expected_region_id);
   ASSERT_TRUE(actual_region_id);
   EXPECT_EQ(expected.constraintStorage().region(expected_region_id).type, actual.constraintStorage().region(actual_region_id).type);
-  EXPECT_EQ(rectanglePayloads(expected, expected.constraintStorage().region(expected_region_id).rectangles),
-            rectanglePayloads(actual, actual.constraintStorage().region(actual_region_id).rectangles));
+  EXPECT_EQ(expected.constraintStorage().region(expected_region_id).rectangles,
+            actual.constraintStorage().region(actual_region_id).rectangles);
 
   ASSERT_EQ(expected.constraintStorage().groupCount(), actual.constraintStorage().groupCount());
   const auto expected_group_id = expected.constraintStorage().findGroup("logic");
@@ -741,8 +694,8 @@ void expectEquivalent(const DesignStore& expected, const DesignStore& actual)
   EXPECT_EQ(expected_blockage.spacing, actual_blockage.spacing);
   EXPECT_EQ(expected_blockage.design_rule_width, actual_blockage.design_rule_width);
   EXPECT_EQ(expected_blockage.mask, actual_blockage.mask);
-  EXPECT_EQ(rectanglePayloads(expected, expected_blockage.rectangles), rectanglePayloads(actual, actual_blockage.rectangles));
-  EXPECT_EQ(polygonPayloads(expected, expected_blockage.polygons), polygonPayloads(actual, actual_blockage.polygons));
+  EXPECT_EQ(expected_blockage.geometry.rects, actual_blockage.geometry.rects);
+  EXPECT_EQ(expected_blockage.geometry.polygons, actual_blockage.geometry.polygons);
 }
 
 std::string_view testLef()
@@ -1131,7 +1084,7 @@ RoutingCoverage routingCoverage(const DesignStore& design)
                 shape.geometry);
           });
     }
-    result.geometry_primitive_count += design.geometryStorage().netShapeIds(net).size();
+    result.geometry_primitive_count += design.routingStorage().netShapes(net).size();
   }
   return result;
 }

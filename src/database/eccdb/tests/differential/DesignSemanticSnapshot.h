@@ -18,16 +18,14 @@
 #include "design/constraint/model/ConstraintComponents.h"
 #include "design/fill/model/FillComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
-#include "design/geometry/DesignGeometryComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "design/non_default_rule/component/NonDefaultRuleComponents.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "design/via/component/ViaComponents.h"
-#include "geometry/DomainGeometryComponents.h"
+#include "design/routing/via/ViaComponents.h"
 #include "library/cell_master/model/CellMasterComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "library/site/model/SiteComponents.h"
-#include "tech/common/TechLayerTypes.h"
+#include "tech/layer/TechLayerTypes.h"
 #include "tech/non_default_rule/model/NonDefaultRuleComponents.h"
 #include "tech/via_master/model/ViaMasterComponents.h"
 #include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
@@ -122,22 +120,6 @@ inline std::vector<std::string> rectangleKeys(const std::vector<Rect>& rectangle
     result.push_back(rectangleKey(rectangle));
   }
   return result;
-}
-
-inline std::vector<Rect> resolveRectangles(const DesignStore& design, const std::vector<GeometryShapeId>& ids)
-{
-  std::vector<Rect> result;
-  result.reserve(ids.size());
-  const auto& geometry = design.geometryRegistry();
-  for (const auto id : ids) {
-    result.push_back(geometry.get<const GeometryRectangle>(id).rectangle);
-  }
-  return result;
-}
-
-inline std::vector<Point> resolvePolygon(const DesignStore& design, GeometryShapeId id)
-{
-  return design.geometryRegistry().get<const GeometryPolygon>(id).points;
 }
 
 template <typename LayerId>
@@ -395,7 +377,7 @@ inline std::vector<std::string> instanceKeys(const DesignStore& design)
     key.unsignedValue(instance.flags);
     key.signedValue(instance.weight);
     key.text(regionName(design, instance.region));
-    appendKeys(key, rectangleKeys(resolveRectangles(design, instance.region_bounds)));
+    appendKeys(key, rectangleKeys(instance.region_bounds));
     key.signedValue(instance.halo.left);
     key.signedValue(instance.halo.bottom);
     key.signedValue(instance.halo.right);
@@ -413,13 +395,13 @@ inline std::vector<std::string> instancePinKeys(const DesignStore& design)
 {
   std::vector<std::string> result;
   for (const auto instance_id : design.netlistStorage().instances()) {
-    for (const auto pin_id : design.netlistStorage().instancePins(instance_id)) {
-      const auto& pin = design.netlistStorage().instancePin(pin_id);
+    for (const auto pin_id : design.netlistStorage().instanceTerms(instance_id)) {
+      const auto& pin = design.netlistStorage().instanceTerm(pin_id);
       SemanticKey key;
       key.text(instanceName(design, pin.instance));
       key.text(masterTermName(design, pin.master_term));
       key.text(netName(design, pin.net));
-      key.text(netName(design, design.netlistStorage().specialNetForInstancePin(pin_id)));
+      key.text(netName(design, design.netlistStorage().specialNetForInstanceTerm(pin_id)));
       result.push_back(key.str());
     }
   }
@@ -474,21 +456,20 @@ inline std::string pinViaKey(const DesignStore& design, const DesignPinVia& via,
 inline std::string blockPinKey(const DesignStore& design, const DesignBlockPin& pin)
 {
   SemanticKey key;
-  key.unsignedValue(pin.flags & ~DesignIoPinPortFlag::kExplicit);
+  key.unsignedValue(pin.flags & ~DesignBlockPinFlag::kExplicit);
   key.unsignedValue(static_cast<uint8_t>(pin.placement_status));
   std::vector<std::string> primitives;
   primitives.reserve(pin.rectangles.size() + pin.polygons.size() + pin.vias.size());
-  const auto& storage = design.netlistStorage();
-  for (const auto id : pin.rectangles) {
-    primitives.push_back(pinRectangleKey(design, storage.blockPinRectangle(id), pin));
+  for (const auto& rectangle : pin.rectangles) {
+    primitives.push_back(pinRectangleKey(design, rectangle, pin));
   }
-  for (const auto id : pin.polygons) {
-    primitives.push_back(pinPolygonKey(design, storage.blockPinPolygon(id), pin));
+  for (const auto& polygon : pin.polygons) {
+    primitives.push_back(pinPolygonKey(design, polygon, pin));
   }
-  for (const auto id : pin.vias) {
-    primitives.push_back(pinViaKey(design, storage.blockPinVia(id), pin));
+  for (const auto& via : pin.vias) {
+    primitives.push_back(pinViaKey(design, via, pin));
   }
-  if (primitives.empty() && (pin.flags & DesignIoPinPortFlag::kHasPlacement) != 0u) {
+  if (primitives.empty() && (pin.flags & DesignBlockPinFlag::kHasPlacement) != 0u) {
     SemanticKey location;
     location.text("location");
     location.point(pin.origin);
@@ -502,8 +483,8 @@ inline std::string blockPinKey(const DesignStore& design, const DesignBlockPin& 
 inline std::vector<std::string> ioPinKeys(const DesignStore& design, bool default_unspecified_use_to_signal = false)
 {
   std::vector<std::string> result;
-  for (const auto id : design.netlistStorage().ioPins()) {
-    const auto& pin = design.netlistStorage().ioPin(id);
+  for (const auto id : design.netlistStorage().blockTerms()) {
+    const auto& pin = design.netlistStorage().blockTerm(id);
     SemanticKey key;
     key.text(pin.name);
     key.text(netName(design, pin.net));
@@ -511,7 +492,7 @@ inline std::vector<std::string> ioPinKeys(const DesignStore& design, bool defaul
     key.unsignedValue(static_cast<uint8_t>(pin.direction));
     const auto use = default_unspecified_use_to_signal && pin.use == DesignSignalUse::kNone ? DesignSignalUse::kSignal : pin.use;
     key.unsignedValue(static_cast<uint8_t>(use));
-    key.unsignedValue(pin.flags & ~DesignIoPinFlag::kSpecial);
+    key.unsignedValue(pin.flags & ~DesignBlockTermFlag::kSpecial);
     std::vector<std::string> block_pins;
     block_pins.reserve(pin.pins.size());
     for (const auto block_pin : pin.pins) {
@@ -555,12 +536,11 @@ inline std::vector<std::string> viaKeys(const DesignStore& design)
     key.text(via.pattern_name);
     std::vector<std::string> geometry;
     geometry.reserve(via.rectangles.size() + via.polygons.size());
-    const auto& geometry_registry = design.geometryRegistry();
-    for (const auto shape_id : via.rectangles) {
-      geometry.push_back(viaRectangleKey(design, geometry_registry.get<const DesignViaRectangle>(shape_id)));
+    for (const auto& rectangle : via.rectangles) {
+      geometry.push_back(viaRectangleKey(design, rectangle));
     }
-    for (const auto shape_id : via.polygons) {
-      geometry.push_back(viaPolygonKey(design, geometry_registry.get<const DesignViaPolygon>(shape_id)));
+    for (const auto& polygon : via.polygons) {
+      geometry.push_back(viaPolygonKey(design, polygon));
     }
     appendKeys(key, std::move(geometry));
 
@@ -734,44 +714,42 @@ inline std::vector<std::string> wirePrimitiveKeys(const DesignStore& design, Des
 inline std::vector<std::string> netGeometryKeys(const DesignStore& design, DesignNetId id)
 {
   std::vector<std::string> result;
-  const auto& geometry_storage = design.geometryStorage();
-  for (const auto shape_id : geometry_storage.netShapeIds(id)) {
-    const auto view = geometry_storage.shape(shape_id);
-    if (const auto* rectangle = std::get_if<const DesignGeometryRectangle*>(&view.payload)) {
+  for (const auto& record : design.routingStorage().netShapes(id)) {
+    if (const auto* rectangle = std::get_if<DesignNetRectangle>(&record.shape)) {
       SemanticKey key;
       key.text("rectangle");
-      key.text(layerName(design, (*rectangle)->layer));
-      key.rectangle((*rectangle)->rectangle);
-      key.unsignedValue(static_cast<uint8_t>((*rectangle)->route_status));
-      key.unsignedValue((*rectangle)->flags);
-      key.unsignedValue((*rectangle)->mask);
-      key.text((*rectangle)->shield_net);
-      key.text((*rectangle)->shape);
+      key.text(layerName(design, rectangle->layer));
+      key.rectangle(rectangle->rectangle);
+      key.unsignedValue(static_cast<uint8_t>(rectangle->route_status));
+      key.unsignedValue(rectangle->flags);
+      key.unsignedValue(rectangle->mask);
+      key.text(rectangle->shield_net);
+      key.text(rectangle->shape);
       result.push_back(key.str());
-    } else if (const auto* polygon = std::get_if<const DesignGeometryPolygon*>(&view.payload)) {
+    } else if (const auto* polygon = std::get_if<DesignNetPolygon>(&record.shape)) {
       SemanticKey key;
       key.text("polygon");
-      key.text(layerName(design, (*polygon)->layer));
-      key.points((*polygon)->points);
-      key.unsignedValue(static_cast<uint8_t>((*polygon)->route_status));
-      key.unsignedValue((*polygon)->flags);
-      key.unsignedValue((*polygon)->mask);
-      key.text((*polygon)->shield_net);
-      key.text((*polygon)->shape);
+      key.text(layerName(design, polygon->layer));
+      key.points(polygon->points);
+      key.unsignedValue(static_cast<uint8_t>(polygon->route_status));
+      key.unsignedValue(polygon->flags);
+      key.unsignedValue(polygon->mask);
+      key.text(polygon->shield_net);
+      key.text(polygon->shape);
       result.push_back(key.str());
-    } else if (const auto* via = std::get_if<const DesignGeometryNetVia*>(&view.payload)) {
-      for (const auto origin : (*via)->origins) {
+    } else if (const auto* via = std::get_if<DesignNetVia>(&record.shape)) {
+      for (const auto origin : via->origins) {
       SemanticKey key;
       key.text("via");
-      key.text(viaName(design, (*via)->tech_via, (*via)->design_via));
-      key.unsignedValue(static_cast<uint8_t>((*via)->orientation));
-      key.unsignedValue(static_cast<uint8_t>((*via)->route_status));
-      key.unsignedValue((*via)->flags);
-      key.unsignedValue((*via)->top_mask);
-      key.unsignedValue((*via)->cut_mask);
-      key.unsignedValue((*via)->bottom_mask);
-      key.text((*via)->shield_net);
-      key.text((*via)->shape);
+      key.text(viaName(design, via->tech_via, via->design_via));
+      key.unsignedValue(static_cast<uint8_t>(via->orientation));
+      key.unsignedValue(static_cast<uint8_t>(via->route_status));
+      key.unsignedValue(via->flags);
+      key.unsignedValue(via->top_mask);
+      key.unsignedValue(via->cut_mask);
+      key.unsignedValue(via->bottom_mask);
+      key.text(via->shield_net);
+      key.text(via->shape);
       key.point(origin);
       result.push_back(key.str());
       }
@@ -821,7 +799,7 @@ inline bool isEmptyRegularAliasOfSpecialNet(const DesignStore& design, DesignNet
   }
   return net.use == DesignSignalUse::kNone && net.source == DesignNetSource::kNone && net.flags == 0u && net.weight == 0
          && !net.non_default_rule && !net.design_non_default_rule && design.netlistStorage().netOptions(id) == nullptr
-         && design.netlistStorage().instancePins(id).empty() && design.netlistStorage().ioPins(id).empty()
+         && design.netlistStorage().instanceTerms(id).empty() && design.netlistStorage().blockTerms(id).empty()
          && design.routingStorage().wires(id).empty() && design.routingStorage().netGeometry(id) == nullptr;
 }
 
@@ -866,7 +844,7 @@ inline std::vector<std::string> regionKeys(const DesignStore& design)
     SemanticKey key;
     key.text(region.name);
     key.unsignedValue(static_cast<uint8_t>(region.type));
-    appendKeys(key, rectangleKeys(resolveRectangles(design, region.rectangles)));
+    appendKeys(key, rectangleKeys(region.rectangles));
     result.push_back(key.str());
   }
   sortKeys(result);
@@ -901,6 +879,15 @@ inline std::string polygonKey(const std::vector<Point>& polygon)
   return key.str();
 }
 
+inline void appendGeometryKeys(SemanticKey& key, const PlanarGeometry& geometry)
+{
+  appendKeys(key, rectangleKeys(geometry.rects));
+  std::vector<std::string> polygons;
+  polygons.reserve(geometry.polygons.size());
+  for (const auto& polygon : geometry.polygons) polygons.push_back(polygonKey(polygon.points));
+  appendKeys(key, std::move(polygons));
+}
+
 inline std::vector<std::string> blockageKeys(const DesignStore& design)
 {
   std::vector<std::string> result;
@@ -915,13 +902,7 @@ inline std::vector<std::string> blockageKeys(const DesignStore& design)
     key.signedValue(blockage.spacing);
     key.signedValue(blockage.design_rule_width);
     key.unsignedValue(blockage.mask);
-    appendKeys(key, rectangleKeys(resolveRectangles(design, blockage.rectangles)));
-    std::vector<std::string> polygons;
-    polygons.reserve(blockage.polygons.size());
-    for (const auto shape_id : blockage.polygons) {
-      polygons.push_back(polygonKey(resolvePolygon(design, shape_id)));
-    }
-    appendKeys(key, std::move(polygons));
+    appendGeometryKeys(key, blockage.geometry);
     result.push_back(key.str());
   }
   sortKeys(result);
@@ -937,7 +918,7 @@ inline std::vector<std::string> fillKeys(const DesignStore& design)
     key.text(layerName(design, fill.layer));
     key.unsignedValue(fill.flags);
     key.unsignedValue(fill.mask);
-    appendKeys(key, rectangleKeys(resolveRectangles(design, fill.rectangles)));
+    appendGeometryKeys(key, fill.geometry);
     result.push_back(key.str());
   }
   sortKeys(result);
@@ -953,7 +934,7 @@ inline DesignSemanticSnapshot makeDesignSemanticSnapshot(const DesignStore& desi
       .component_counts
       = {detail::componentCount<DesignRow>(design), detail::componentCount<DesignTrackGrid>(design),
          detail::componentCount<DesignGCellGrid>(design), detail::componentCount<DesignInstance>(design),
-         design.netlistStorage().instancePinCount(), detail::componentCount<DesignIoPin>(design), design.netlistStorage().blockPinCount(),
+         design.netlistStorage().instanceTermCount(), detail::componentCount<DesignBlockTerm>(design), design.netlistStorage().blockPinCount(),
          detail::semanticNetCount(design),
          detail::componentCount<DesignWire>(design), detail::componentCount<DesignVia>(design),
          detail::componentCount<DesignNonDefaultRule>(design), detail::componentCount<DesignRegion>(design),

@@ -380,15 +380,15 @@ inline CanonicalNet canonicalNet(const DesignStore& design, DesignNetId id)
     canonicalSort(result.options.spacing_rules, std::less{});
   }
 
-  for (const auto pin_id : design.netlistStorage().resolvedInstancePins(id)) {
-    const auto& pin = design.netlistStorage().instancePin(pin_id);
+  for (const auto pin_id : design.netlistStorage().resolvedInstanceTerms(id)) {
+    const auto& pin = design.netlistStorage().instanceTerm(pin_id);
     result.pins.push_back(CanonicalPin{.instance = detail::instanceName(design, pin.instance),
                                        .master_term = detail::masterTermName(design, pin.master_term),
                                        .net = netReference(design, pin.net),
-                                       .special_net = netReference(design, design.netlistStorage().specialNetForInstancePin(pin_id))});
+                                       .special_net = netReference(design, design.netlistStorage().specialNetForInstanceTerm(pin_id))});
   }
-  for (const auto pin_id : design.netlistStorage().ioPins(id)) {
-    const auto& pin = design.netlistStorage().ioPin(pin_id);
+  for (const auto pin_id : design.netlistStorage().blockTerms(id)) {
+    const auto& pin = design.netlistStorage().blockTerm(pin_id);
     result.pins.push_back(CanonicalPin{.instance = "PIN/" + pin.name,
                                        .master_term = {},
                                        .net = netReference(design, pin.net),
@@ -475,38 +475,36 @@ inline CanonicalNet canonicalNet(const DesignStore& design, DesignNetId id)
         });
   }
 
-  const auto& geometry_storage = design.geometryStorage();
-  for (const auto shape_id : geometry_storage.netShapeIds(id)) {
-    const auto view = geometry_storage.shape(shape_id);
-    if (const auto* rectangle = std::get_if<const DesignGeometryRectangle*>(&view.payload)) {
-      result.rectangles.push_back(CanonicalNetRectangle{.layer = detail::layerName(design, (*rectangle)->layer),
-                                                        .rectangle = canonicalRect((*rectangle)->rectangle),
-                                                        .status = (*rectangle)->route_status,
-                                                        .flags = (*rectangle)->flags,
-                                                        .mask = (*rectangle)->mask,
-                                                        .shield_net = (*rectangle)->shield_net,
-                                                        .shape = (*rectangle)->shape});
-    } else if (const auto* polygon = std::get_if<const DesignGeometryPolygon*>(&view.payload)) {
-      result.polygons.push_back(CanonicalNetPolygon{.layer = detail::layerName(design, (*polygon)->layer),
-                                                    .points = canonicalPolygon((*polygon)->points),
-                                                    .status = (*polygon)->route_status,
-                                                    .flags = (*polygon)->flags,
-                                                    .mask = (*polygon)->mask,
-                                                    .shield_net = (*polygon)->shield_net,
-                                                    .shape = (*polygon)->shape});
-    } else if (const auto* via = std::get_if<const DesignGeometryNetVia*>(&view.payload)) {
-      auto origins = (*via)->origins;
+  for (const auto& record : design.routingStorage().netShapes(id)) {
+    if (const auto* rectangle = std::get_if<DesignNetRectangle>(&record.shape)) {
+      result.rectangles.push_back(CanonicalNetRectangle{.layer = detail::layerName(design, rectangle->layer),
+                                                        .rectangle = canonicalRect(rectangle->rectangle),
+                                                        .status = rectangle->route_status,
+                                                        .flags = rectangle->flags,
+                                                        .mask = rectangle->mask,
+                                                        .shield_net = rectangle->shield_net,
+                                                        .shape = rectangle->shape});
+    } else if (const auto* polygon = std::get_if<DesignNetPolygon>(&record.shape)) {
+      result.polygons.push_back(CanonicalNetPolygon{.layer = detail::layerName(design, polygon->layer),
+                                                    .points = canonicalPolygon(polygon->points),
+                                                    .status = polygon->route_status,
+                                                    .flags = polygon->flags,
+                                                    .mask = polygon->mask,
+                                                    .shield_net = polygon->shield_net,
+                                                    .shape = polygon->shape});
+    } else if (const auto* via = std::get_if<DesignNetVia>(&record.shape)) {
+      auto origins = via->origins;
       canonicalSort(origins, structured::pointLess);
-      result.net_vias.push_back(CanonicalNetVia{.name = detail::viaName(design, (*via)->tech_via, (*via)->design_via),
+      result.net_vias.push_back(CanonicalNetVia{.name = detail::viaName(design, via->tech_via, via->design_via),
                                                 .origins = std::move(origins),
-                                                .orientation = (*via)->orientation,
-                                                .status = (*via)->route_status,
-                                                .flags = (*via)->flags,
-                                                .top_mask = (*via)->top_mask,
-                                                .cut_mask = (*via)->cut_mask,
-                                                .bottom_mask = (*via)->bottom_mask,
-                                                .shield_net = (*via)->shield_net,
-                                                .shape = (*via)->shape});
+                                                .orientation = via->orientation,
+                                                .status = via->route_status,
+                                                .flags = via->flags,
+                                                .top_mask = via->top_mask,
+                                                .cut_mask = via->cut_mask,
+                                                .bottom_mask = via->bottom_mask,
+                                                .shield_net = via->shield_net,
+                                                .shape = via->shape});
     }
   }
 

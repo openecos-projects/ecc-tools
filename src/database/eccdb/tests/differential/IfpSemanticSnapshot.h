@@ -251,10 +251,8 @@ inline std::string staticViaKey(const DesignStore& design, const DesignVia& via)
   key.unsignedValue(via.flags);
   key.text(via.pattern_name);
   std::vector<std::string> primitives;
-  const auto& geometry = design.geometryRegistry();
   primitives.reserve(via.rectangles.size() + via.polygons.size());
-  for (const auto id : via.rectangles) {
-    const auto& rectangle = geometry.get<const DesignViaRectangle>(id);
+  for (const auto& rectangle : via.rectangles) {
     detail::SemanticKey primitive;
     primitive.text("rectangle");
     primitive.text(detail::layerName(design, rectangle.layer));
@@ -262,8 +260,7 @@ inline std::string staticViaKey(const DesignStore& design, const DesignVia& via)
     primitive.unsignedValue(rectangle.mask);
     primitives.push_back(primitive.str());
   }
-  for (const auto id : via.polygons) {
-    const auto& polygon = geometry.get<const DesignViaPolygon>(id);
+  for (const auto& polygon : via.polygons) {
     detail::SemanticKey primitive;
     primitive.text("polygon");
     primitive.text(detail::layerName(design, polygon.layer));
@@ -293,7 +290,7 @@ inline std::string pinRectangleKey(const DesignStore& design, const DesignPinRec
   detail::SemanticKey key;
   key.text("rectangle");
   key.text(detail::layerName(design, rectangle.layer));
-  const bool has_placement = (pin.flags & DesignIoPinPortFlag::kHasPlacement) != 0u;
+  const bool has_placement = (pin.flags & DesignBlockPinFlag::kHasPlacement) != 0u;
   const auto orientation = has_placement ? pin.orientation : DesignOrientation::kN;
   const Point origin = has_placement ? pin.origin : Point{};
   key.rectangle(structured::canonicalRect(detail::transformRectangle(rectangle.rectangle, orientation, origin)));
@@ -311,7 +308,7 @@ inline std::string pinPolygonKey(const DesignStore& design, const DesignPinPolyg
   key.text(detail::layerName(design, polygon.layer));
   std::vector<Point> points;
   points.reserve(polygon.points.size());
-  const bool has_placement = (pin.flags & DesignIoPinPortFlag::kHasPlacement) != 0u;
+  const bool has_placement = (pin.flags & DesignBlockPinFlag::kHasPlacement) != 0u;
   const auto orientation = has_placement ? pin.orientation : DesignOrientation::kN;
   const Point origin = has_placement ? pin.origin : Point{};
   for (const auto point : polygon.points) {
@@ -330,7 +327,7 @@ inline std::string pinViaKey(const DesignStore& design, ViaReferences& reference
   detail::SemanticKey key;
   key.text("via");
   key.text(references.reference(via.tech_via, via.design_via));
-  const bool has_placement = (pin.flags & DesignIoPinPortFlag::kHasPlacement) != 0u;
+  const bool has_placement = (pin.flags & DesignBlockPinFlag::kHasPlacement) != 0u;
   const Point origin = has_placement ? detail::transformPoint(via.origin, pin.orientation, pin.origin) : via.origin;
   const auto orientation = has_placement ? pin.orientation : DesignOrientation::kN;
   key.point(origin);
@@ -368,21 +365,20 @@ inline std::string blockPinKey(const DesignStore& design, ViaReferences& referen
   detail::SemanticKey key;
   // `+ PORT` is syntax, not a separate physical connection class.  The
   // nested primitive list keeps its strong-connectivity group intact.
-  key.unsignedValue(pin.flags & ~DesignIoPinPortFlag::kExplicit);
+  key.unsignedValue(pin.flags & ~DesignBlockPinFlag::kExplicit);
   key.unsignedValue(static_cast<uint8_t>(pin.placement_status));
   std::vector<std::string> primitives;
   primitives.reserve(pin.rectangles.size() + pin.polygons.size() + pin.vias.size());
-  const auto& storage = design.netlistStorage();
-  for (const auto id : pin.rectangles) {
-    primitives.push_back(pinRectangleKey(design, storage.blockPinRectangle(id), pin));
+  for (const auto& rectangle : pin.rectangles) {
+    primitives.push_back(pinRectangleKey(design, rectangle, pin));
   }
-  for (const auto id : pin.polygons) {
-    primitives.push_back(pinPolygonKey(design, storage.blockPinPolygon(id), pin));
+  for (const auto& polygon : pin.polygons) {
+    primitives.push_back(pinPolygonKey(design, polygon, pin));
   }
-  for (const auto id : pin.vias) {
-    primitives.push_back(pinViaKey(design, references, storage.blockPinVia(id), pin));
+  for (const auto& via : pin.vias) {
+    primitives.push_back(pinViaKey(design, references, via, pin));
   }
-  if (primitives.empty() && (pin.flags & DesignIoPinPortFlag::kHasPlacement) != 0u) {
+  if (primitives.empty() && (pin.flags & DesignBlockPinFlag::kHasPlacement) != 0u) {
     detail::SemanticKey location;
     location.text("location");
     location.point(pin.origin);
@@ -396,15 +392,15 @@ inline std::string blockPinKey(const DesignStore& design, ViaReferences& referen
 inline std::vector<std::string> ioPinKeys(const DesignStore& design, ViaReferences& references)
 {
   std::vector<std::string> result;
-  for (const auto id : design.netlistStorage().ioPins()) {
-    const auto& pin = design.netlistStorage().ioPin(id);
+  for (const auto id : design.netlistStorage().blockTerms()) {
+    const auto& pin = design.netlistStorage().blockTerm(id);
     detail::SemanticKey key;
     key.text(pin.name);
     key.text(detail::netName(design, pin.net));
     key.text(detail::netName(design, pin.special_net));
     key.unsignedValue(static_cast<uint8_t>(pin.direction));
     key.unsignedValue(static_cast<uint8_t>(canonicalSignalUse(pin.use)));
-    key.unsignedValue(pin.flags & ~DesignIoPinFlag::kSpecial);
+    key.unsignedValue(pin.flags & ~DesignBlockTermFlag::kSpecial);
     std::vector<std::string> ports;
     ports.reserve(pin.pins.size());
     for (const auto port : pin.pins) {

@@ -99,7 +99,7 @@ class SemanticModel
 {
  public:
   explicit SemanticModel(const ModelOptions& options)
-      : library(technology.techRegistry()), design(technology.techRegistry(), library.libraryRegistry(), &technology.geometryRegistry())
+      : library(technology.techRegistry()), design(technology.techRegistry(), library.libraryRegistry())
   {
     build(options);
   }
@@ -120,7 +120,7 @@ class SemanticModel
   void addUnusedMalformedGeneratedVia()
   {
     const auto unused = design.routingStorage().createVia(
-        DesignViaInput{.name = "UNUSED_MALFORMED",
+        DesignVia{.name = "UNUSED_MALFORMED",
                        .flags = DesignViaFlag::kGenerated,
                        .generated = {.via_rule = generated_rule,
                                      .bottom_layer = m1,
@@ -146,8 +146,8 @@ class SemanticModel
     auto replacement = design.routingStorage().shape(route_via_shape);
     auto& route_via = std::get<DesignRouteVia>(replacement.geometry);
     route_via.via.design_via = missing;
-    auto& routing = design.routingStorage();
-    routing.wire(replacement.wire).store(ShapeHandle{route_via_shape}.orderIndex(), replacement, std::nullopt);
+    auto& wire = design.designRegistry().registry().get<DesignWire>(replacement.wire.entity());
+    wire.store(route_via_shape.orderIndex(), replacement, std::nullopt);
   }
 
   TechStore technology;
@@ -158,8 +158,8 @@ class SemanticModel
   TechRoutingLayerId m2;
   TechViaRuleGenerateId generated_rule;
   DesignViaId generated_via;
-  GeometryShapeId route_segment_shape;
-  GeometryShapeId route_via_shape;
+  DesignRouteShapeId route_segment_shape;
+  DesignRouteShapeId route_via_shape;
 
  private:
   void build(const ModelOptions& options)
@@ -199,11 +199,11 @@ class SemanticModel
 
     design.globalStorage().setInfo(DesignInfo{.name = "ifp-semantic", .database_units_per_micron = 1000});
     if (options.polygon_die_boundary) {
-      design.globalStorage().setDieArea(DesignDieAreaInput{.boundary = {{1000, 1000}, {1000, 0}, {0, 0}, {0, 1000}}});
-      design.floorplanStorage().setCoreArea(DesignCoreAreaInput{.boundary = {{900, 900}, {100, 900}, {100, 100}, {900, 100}}});
+      design.globalStorage().setDieArea(DesignDieArea{.boundary = {{1000, 1000}, {1000, 0}, {0, 0}, {0, 1000}}});
+      design.floorplanStorage().setCoreArea(DesignCoreArea{.boundary = {{900, 900}, {100, 900}, {100, 100}, {900, 100}}});
     } else {
-      design.globalStorage().setDieArea(DesignDieAreaInput{.boundary = {{0, 0}, {1000, 1000}}});
-      design.floorplanStorage().setCoreArea(DesignCoreAreaInput{.boundary = {{100, 100}, {900, 900}}});
+      design.globalStorage().setDieArea(DesignDieArea{.boundary = {{0, 0}, {1000, 1000}}});
+      design.floorplanStorage().setCoreArea(DesignCoreArea{.boundary = {{100, 100}, {900, 900}}});
     }
     static_cast<void>(design.floorplanStorage().createTrackGrid(
         DesignTrackGrid{.axis = DesignAxis::kX, .start = 20, .track_count = 10, .step = 40, .layers = {m1}}));
@@ -213,7 +213,7 @@ class SemanticModel
         DesignNet{.name = options.signal_name, .use = options.clock_use ? DesignSignalUse::kClock : DesignSignalUse::kSignal});
     const auto alternate = design.netlistStorage().createNet(DesignNet{.name = "alternate", .use = DesignSignalUse::kSignal});
     const auto fixed_via = design.routingStorage().createVia(
-        DesignViaInput{.name = "FIXED", .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {0, 0, 4, 8}},
+        DesignVia{.name = "FIXED", .rectangles = {{.layer = TechLayerId{m1.entity()}, .rectangle = {0, 0, 4, 8}},
                                                             {.layer = TechLayerId{v1.entity()}, .rectangle = {-1, -2, 2, 3}},
                                                             {.layer = TechLayerId{m2.entity()}, .rectangle = {-3, -2, 5, 3}}}});
 
@@ -222,7 +222,7 @@ class SemanticModel
       generated_flags |= DesignGeneratedViaFlag::kHasOrigin | DesignGeneratedViaFlag::kHasOffset;
     }
     generated_via = design.routingStorage().createVia(
-        DesignViaInput{.name = options.generated_via_name,
+        DesignVia{.name = options.generated_via_name,
                        .flags = DesignViaFlag::kGenerated,
                        .generated = {.via_rule = generated_rule,
                                      .bottom_layer = m1,
@@ -255,7 +255,7 @@ class SemanticModel
 
     const auto first_port = [&](bool transformed) {
       const bool rotated = options.rotate_non_symmetric_pin_via && transformed;
-      return DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit | DesignIoPinPortFlag::kHasPlacement,
+      return DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
                                  .placement_status = DesignPlacementStatus::kPlaced,
                                  .origin = {100, 100},
                                  .orientation = rotated ? DesignOrientation::kE : DesignOrientation::kN,
@@ -264,7 +264,7 @@ class SemanticModel
                                  .vias = {{.design_via = fixed_via, .origin = {0, 0}}}};
     };
     const auto second_port = [&](bool world_coordinates) {
-      return DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit | DesignIoPinPortFlag::kHasPlacement,
+      return DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
                                  .placement_status = DesignPlacementStatus::kPlaced,
                                  .origin = world_coordinates ? Point{0, 0} : Point{300, 100},
                                  .orientation = DesignOrientation::kN,
@@ -272,11 +272,11 @@ class SemanticModel
                                                  .rectangle = world_coordinates ? Rect{280, 90, 320, 110} : Rect{-20, -10, 20, 10}}}};
     };
 
-    const auto append_first_port_rectangles = [&](DesignBlockPinInput& port) {
+    const auto append_first_port_rectangles = [&](DesignBlockPin& port) {
       port.rectangles.push_back({.layer = TechLayerId{m1.entity()}, .rectangle = {-4, -4, 4, 4}});
     };
 
-    std::vector<DesignBlockPinInput> ports;
+    std::vector<DesignBlockPin> ports;
     if (options.split_port) {
       auto first = first_port(false);
       append_first_port_rectangles(first);
@@ -308,11 +308,11 @@ class SemanticModel
       if (options.reverse_port_order) std::reverse(ports.begin(), ports.end());
     }
     const auto block_term = design.netlistStorage().createBlockTerm(
-        DesignBlockTerm{.name = "IN", .direction = DesignIoPinDirection::kInput, .use = DesignSignalUse::kSignal}, std::move(ports));
+        DesignBlockTerm{.name = "IN", .direction = DesignBlockTermDirection::kInput, .use = DesignSignalUse::kSignal}, std::move(ports));
     design.netlistStorage().connect(block_term, signal);
 
     const auto add_segment = [&](DesignWireId wire, Point begin, Point end, uint32_t source_path) {
-      static_cast<void>(design.geometryStorage().createRouteShape(
+      static_cast<void>(design.routingStorage().createShape(
           wire, DesignRouteShape{.layer = m1,
                                  .source_path = source_path,
                                  .geometry = DesignRouteSegment{.begin = {.position = begin}, .end = {.position = end}}}));
@@ -320,7 +320,7 @@ class SemanticModel
     const auto first_wire = design.routingStorage().createWire(DesignWire{.net = signal});
     const Point first_begin = options.reverse_segment_direction ? Point{100, 0} : Point{0, 0};
     const Point first_end = options.reverse_segment_direction ? Point{0, 0} : Point{100, 0};
-    route_segment_shape = design.geometryStorage().createRouteShape(
+    route_segment_shape = design.routingStorage().createShape(
         first_wire, DesignRouteShape{.layer = m1,
                                      .source_path = 0,
                                      .geometry = DesignRouteSegment{.begin = {.position = first_begin}, .end = {.position = first_end}}});
@@ -329,7 +329,7 @@ class SemanticModel
     if (options.split_route_containers) {
       const auto second_wire = design.routingStorage().createWire(DesignWire{.net = signal});
       add_segment(second_wire, second_begin, second_end, 1);
-      route_via_shape = design.geometryStorage().createRouteShape(
+      route_via_shape = design.routingStorage().createShape(
           second_wire,
           DesignRouteShape{.layer = m1,
                            .source_path = 1,
@@ -338,7 +338,7 @@ class SemanticModel
                                                       .exit_layer = m2}});
     } else {
       add_segment(first_wire, second_begin, second_end, 1);
-      route_via_shape = design.geometryStorage().createRouteShape(
+      route_via_shape = design.routingStorage().createShape(
           first_wire,
           DesignRouteShape{.layer = m1,
                            .source_path = 1,
@@ -350,13 +350,13 @@ class SemanticModel
       auto moved = design.routingStorage().shape(route_segment_shape);
       auto& segment = std::get<DesignRouteSegment>(moved.geometry);
       segment.end.position.y += 1;
-      design.geometryStorage().updateRouteShape(route_segment_shape, std::move(moved));
+      design.routingStorage().updateShape(route_segment_shape, std::move(moved));
     }
     if (options.move_route_via_one_dbu) {
       auto moved = design.routingStorage().shape(route_via_shape);
       auto& via = std::get<DesignRouteVia>(moved.geometry);
       via.origin.position.x += 1;
-      design.geometryStorage().updateRouteShape(route_via_shape, std::move(moved));
+      design.routingStorage().updateShape(route_via_shape, std::move(moved));
     }
   }
 };
@@ -446,8 +446,8 @@ TEST(IfpSemanticSnapshotTest, FailsClosedForUnexpandableAndMissingViaReferences)
 
 struct ImportedPair
 {
-  ImportedPair() : library(technology.techRegistry()), lhs(technology.techRegistry(), library.libraryRegistry(), &technology.geometryRegistry()),
-                   rhs(technology.techRegistry(), library.libraryRegistry(), &technology.geometryRegistry()) {}
+  ImportedPair() : library(technology.techRegistry()), lhs(technology.techRegistry(), library.libraryRegistry()),
+                   rhs(technology.techRegistry(), library.libraryRegistry()) {}
 
   TechStore technology;
   LibraryStore library;
