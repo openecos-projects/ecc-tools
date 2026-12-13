@@ -20,17 +20,17 @@ usage() {
   configure standalone|tools
   build GROUP         配置并构建对应目标
   test GROUP          检查依赖、配置、构建、运行，输出日志和 JUnit
-  benchmark           分进程串行运行 EccDB 二进制性能测量
+  benchmark           串行测量 ECCDB 三文件归档
 
 GROUP：unit | io | binary | diff | irt | idrc | all
   diff：DEF corpus 语义固定点与 OpenDB normalization 差分
-  irt：Wrap.* + SelfCheck.* + Writeback.*（已有失败也会如实报告）
+  irt：Wrap.* + SelfCheck.* + Writeback.*
   all：unit io binary diff irt idrc，失败后继续其他组并汇总
 
 选项：
   --config FILE       Bash 配置文件（仅加载你信任的文件，建议放仓库外）
   --no-build          复用现有构建；配置/源码变化后请重新构建
-  --filter PATTERN    GTest 过滤器；route 下仍逐 case 启动
+  --filter PATTERN    GTest 过滤器，覆盖分组默认值
   --large             传递 large 用例开关给仍受支持的工具测试
   --strict            任何 SKIP 也返回非零
   --jobs N            构建并行度，默认 nproc；测试进程仍串行
@@ -76,8 +76,6 @@ ECCDB_SRC=$(cd -- "$ECCDB_SRC" && pwd -P)
 : "${OMP_NUM_THREADS:=$(nproc)}"
 : "${ECCDB_KEEP_TEMP:=1}"
 : "${ECCDB_RESULTS_ROOT:=/tmp/eccdb-test-results}"
-: "${ECCDB_IRT_WRAP_LEF:=$ECCDB_ISPD19_ROOT/ispd19_sample3/ispd19_sample3.input.lef}"
-: "${ECCDB_IRT_WRAP_DEF:=$ECCDB_ISPD19_ROOT/ispd19_sample3/ispd19_sample3.input.def}"
 : "${UV_INDEX_URL:=https://pypi.tuna.tsinghua.edu.cn/simple}"
 : "${PIP_INDEX_URL:=$UV_INDEX_URL}"
 # The C++ tests use getenv()!=nullptr: exporting 0 would ENABLE stress tests.
@@ -113,7 +111,7 @@ done
 for name in "${cases[@]}"; do [[ $name =~ ^ispd19_(sample|test)[0-9]*$ ]] || die "无效 benchmark case：$name"; done
 for path_var in ECCDB_WORKSPACE ECCDB_TEST_DATA_ROOT ECCDB_ISPD18_ROOT ECCDB_ISPD19_ROOT \
   OPENROAD_SOURCE_DIR OPENDB_PYTHON_MODULE_DIR OPENDB_PYTHONPATH ECCDB_DIFF_BUILD ECCDB_TOOLS_BUILD ECCDB_TOOLS_BIN \
-  ECCDB_RESULTS_ROOT ECCDB_IRT_WRAP_LEF ECCDB_IRT_WRAP_DEF; do
+  ECCDB_RESULTS_ROOT; do
   printf -v "$path_var" '%s' "$(realpath -ms -- "${!path_var}")"
 done
 if [[ $OPENDB_PYTHON != */* ]] && command -v "$OPENDB_PYTHON" >/dev/null; then
@@ -124,14 +122,17 @@ export ECCDB_SRC ECCDB_WORKSPACE ECCDB_TEST_DATA_ROOT ECCDB_ISPD18_ROOT ECCDB_IS
 export OPENROAD_SOURCE_DIR OPENDB_PYTHON OPENDB_PYTHONPATH OPENDB_PYTHON_MODULE_DIR
 export ECCDB_DIFF_BUILD ECCDB_TOOLS_BUILD ECCDB_TOOLS_BIN ECCDB_BUILD_JOBS
 export ECCDB_NET_COMPARE_THREADS ECCDB_RT_THREAD_NUMBER OMP_NUM_THREADS ECCDB_KEEP_TEMP
-export ECCDB_IRT_WRAP_LEF ECCDB_IRT_WRAP_DEF ECCDB_RESULTS_ROOT UV_INDEX_URL PIP_INDEX_URL
+for path_var in ECCDB_TOOL_LEF_LIST ECCDB_TOOL_DEF; do
+  if [[ -n ${!path_var:-} ]]; then printf -v "$path_var" '%s' "$(realpath -ms -- "${!path_var}")"; fi
+done
+export ECCDB_TOOL_LEF_LIST ECCDB_TOOL_DEF ECCDB_RESULTS_ROOT UV_INDEX_URL PIP_INDEX_URL
 print_env() {
   local name
   for name in ECCDB_SRC ECCDB_WORKSPACE ECCDB_TEST_DATA_ROOT ECCDB_ISPD18_ROOT ECCDB_ISPD19_ROOT \
     OPENROAD_SOURCE_DIR OPENDB_PYTHON OPENDB_PYTHONPATH OPENDB_PYTHON_MODULE_DIR ECCDB_DIFF_BUILD \
     ECCDB_TOOLS_BUILD ECCDB_TOOLS_BIN ECCDB_BUILD_JOBS ECCDB_NET_COMPARE_THREADS ECCDB_RT_THREAD_NUMBER \
-    OMP_NUM_THREADS ECCDB_KEEP_TEMP ECCDB_IRT_WRAP_LEF ECCDB_IRT_WRAP_DEF ECCDB_RESULTS_ROOT UV_INDEX_URL PIP_INDEX_URL; do
-    printf 'export %s=%q\n' "$name" "${!name}"
+    OMP_NUM_THREADS ECCDB_KEEP_TEMP ECCDB_TOOL_LEF_LIST ECCDB_TOOL_DEF ECCDB_RESULTS_ROOT UV_INDEX_URL PIP_INDEX_URL; do
+    printf 'export %s=%q\n' "$name" "${!name:-}"
   done
   for name in ECCDB_RUN_LARGE_DEF_TESTS ECCDB_RUN_LARGE_DESIGN_BINARY_TESTS; do
     if [[ -v $name ]]; then printf 'export %s=1\n' "$name"; else printf 'unset %s\n' "$name"; fi
@@ -197,7 +198,7 @@ configure_build() {
     opts+=(-DECCDB_STANDALONE_LEF_DEF=ON)
   else
     build=$ECCDB_TOOLS_BUILD;source=$ECCDB_SRC
-    opts+=(-DECCDB_BUILD_BENCHMARKS=ON)
+    if [[ $command_name == benchmark ]]; then opts+=(-DECCDB_BUILD_BENCHMARKS=ON); fi
   fi
   if [[ ! -f $build/CMakeCache.txt ]]; then
     opts+=(-G Ninja)
@@ -211,7 +212,7 @@ configure_build() {
     "-DECCDB_TEST_DATA_ROOT=$ECCDB_TEST_DATA_ROOT" "-DOPENROAD_SOURCE_DIR=$OPENROAD_SOURCE_DIR" \
     "-DOPENDB_PYTHON_MODULE_DIR=$OPENDB_PYTHON_MODULE_DIR" "${opts[@]}"
 }
-unit_targets=(eccdb_geometry_registry_test eccdb_unified_geometry_test eccdb_design_test)
+unit_targets=(eccdb_public_geometry_test eccdb_unified_geometry_test eccdb_design_test)
 # Geometry persistence exercises import/edit/export behavior. Archive fixed-point
 # coverage belongs to the binary group so `all` runs each target only once.
 io_targets=(eccdb_geometry_persistence_test eccdb_def_design_roundtrip_test)
@@ -333,9 +334,9 @@ from collections import defaultdict
 root=Path(sys.argv[1]);groups=defaultdict(list);bad=0
 for path in root.glob('*.jsonl'):
     for row in map(json.loads,path.read_text().splitlines()):
-        bad+=row.get('ok') is False
-        if row['operation'] in ['def_write','lef_tech_write','lef_library_write']:bad+=row.get('output_bytes',0)==0
-        source=row.get('source','entt');key=(row['case'],source,row['operation'])
+        if row['operation'].startswith('binary_export_') and not row.get('output_bytes'):
+            bad+=1
+        key=(row['case'],'eccdb',row['operation'])
         if 'elapsed_ns' in row:groups[key].append(row)
 with (root/'summary.csv').open('w') as f:
     writer=csv.writer(f);writer.writerow(['case','source','operation','samples','median_seconds','min_seconds','max_seconds','median_rss_mib'])

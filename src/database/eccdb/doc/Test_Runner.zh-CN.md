@@ -10,14 +10,14 @@
 cd /path/to/workspace/ecc-tools
 RUNNER="$PWD/src/database/eccdb/doc/run_tests.sh"
 
-"$RUNNER" doctor                   # 检查配置的数据与构建依赖
+"$RUNNER" doctor                   # 检查基础命令和 EnTT 头
 "$RUNNER" test unit                # Geometry、Design/Service 单元测试
 "$RUNNER" test io                  # unified Geometry 持久化与 DEF round-trip
 "$RUNNER" test binary              # 二进制固定点；默认大用例会明确 SKIP
 "$RUNNER" test diff                # DEF corpus 固定点、OpenROAD golden/OpenDB 差分
 "$RUNNER" test irt --filter 'Wrap.*:SelfCheck.*'
 "$RUNNER" test idrc
-"$RUNNER" test route-smoke         # ISPD18 sample，完整 route + writeback
+"$RUNNER" doctor benchmark         # 额外检查默认 sample3 LEF/DEF
 ```
 
 `test` 默认先检查依赖、增量配置/构建，再执行。独立测试与根工程使用不同构建目录；不需要手动重复 export 或输入 CMake 参数。脚本可以从任何目录调用，源码路径默认由脚本位置推导，workspace 默认是源码目录的父目录。配置中的相对文件路径按启动目录解析；工具命令随后在本次结果目录执行，避免工具的默认日志写入源码目录。工具用例串行运行，构建并行度默认 `nproc`。
@@ -45,9 +45,7 @@ RUNNER="$PWD/src/database/eccdb/doc/run_tests.sh"
 
 `ECCDB_TEST_DATA_ROOT=/path/to/workspace` 是 **CMake 编译时**的 PDK 数据根，不能填成 `reference` 或 `scripts`。改变这个变量后需要重新配置并编译；运行时只改 export 对已经编译的路径不起作用。
 
-`OPENDB_PYTHON` 必须是可执行文件名或解释器绝对路径，不能包含额外命令参数。脚本会将 `python3` 等命令名解析成绝对路径，因为当前 C++ oracle 检查要求解释器是实际文件路径；`OPENDB_PYTHONPATH` 应是一个包含 `odb.py`、`_odb.so` 的目录。脚本用该解释器实际执行 `import odb` 和创建数据库，能发现 `_odb.so` 的 Python ABI 或动态库加载问题。模块目录既传给 CMake，也通过运行时环境传给测试；不会修改全局 `PYTHONPATH`。本脚本走 Python oracle 路径；需要 `odbtcl` 时按差分指南手动配置。
-
-doctor 检查完整 Sky130/IHP130 LEF 清单（从当前 `LefPdkCorpus.h` 提取）、ISPD 目录及 OpenROAD 核心语料；更细的 DEF 语料文件仍由测试检查。`doctor unit`、`doctor idrc` 等可只检查某一组。它不会把“目录存在”等同于差分通过。
+`doctor` 检查 CMake、Ninja、Python 3 和 EnTT 头。`doctor benchmark` 还会检查每个指定用例的 LEF、DEF 是否存在且非空。外部 PDK、OpenROAD 语料和 OpenDB 绑定由实际用例检查。需要 OpenDB 时请按[数据来源](Data_Sources.zh-CN.md#openroad--opendb)验证导入。
 
 ## 自定义配置
 
@@ -74,19 +72,15 @@ source <("$RUNNER" --config /tmp/my-eccdb-tests.sh env)
 
 | 组 | 范围 | 构建树 |
 | --- | --- | --- |
-| `unit` | GeometryRegistry、Unified Geometry、Design/Service（3 个目标） | standalone |
+| `unit` | 公共几何值、统一几何、Design/Service（3 个目标） | standalone |
 | `io` | Geometry persistence、DEF round-trip（2 个目标） | standalone |
 | `binary` | Tech/Library 和 Design binary archive | standalone |
 | `diff` | DEF full corpus 与 OpenDB Design differential（2 个目标） | standalone |
 | `irt` | `Wrap.*:SelfCheck.*:Writeback.*` | tools |
 | `idrc` | `Wrap.*:Shapes.*:SelfCheck.*` | tools |
-| `route-smoke` | `IspdUnder100k/*/Ispd18Sample` | tools |
-| `route` | `IspdUnder100k/*` | tools |
-| `all` | 上述组，但 route 只跑 smoke | 两者 |
+| `all` | 以上六组 | 两者 |
 
-`all` 的范围不包含完整 routing、memory comparison 或 benchmark。普通测试失败后继续其他测试组并汇总为非零退出；缺依赖或构建失败会直接停止。过滤器不会放宽组级数据检查。
-
-统一 Geometry 重构后，依赖旧 GeometryPool/schema 的 LEF/library/tech 专用目标已退出构建；相关迁移验证由 Geometry persistence、Tech/Library binary 和 OpenROAD golden 差分覆盖。`all` 每个 focused target 仅运行一次。本轮实际执行结果与未运行范围见 [Geometry_Migration_20261003.md](Geometry_Migration_20261003.md)，不能把这里的脚本分组清单当作本轮全部已执行。
+`all` 不运行性能测试。单个测试失败后继续下一组并汇总失败数。配置或构建失败会中止。
 
 ```bash
 "$RUNNER" configure standalone
@@ -97,54 +91,25 @@ source <("$RUNNER" --config /tmp/my-eccdb-tests.sh env)
 "$RUNNER" test all
 ```
 
-默认构建目录为 `build/eccdb-differential`、`build/adapter-differential`，配置 Release、开启 EccDB tests；tools 另开启 benchmark。已有 cache 的编译器/toolchain 参数保留；新目录优先使用已安装的 GCC 13，可提前设置 `CC/CXX`。切换编译器请使用新构建目录。根工程默认把可执行文件写到仓库 `bin/`，即使改变构建目录也可能共享此位置，不要同时在不同构建树重建相同工具目标。
+默认构建目录为 `build/eccdb-differential`、`build/adapter-differential`，配置 Release、开启 EccDB tests。`benchmark` 命令额外开启 ECCDB_BUILD_BENCHMARKS。已有 cache 的编译器/toolchain 参数保留；新目录优先使用已安装的 GCC 13，可提前设置 `CC/CXX`。切换编译器请使用新构建目录。根工程默认把可执行文件写到仓库 `bin/`，即使改变构建目录也可能共享此位置，不要同时在不同构建树重建相同工具目标。
 
 `--no-build` 仅用于明确知道产物与当前源码一致时，不保证自动检测源码过期；standalone 会检查已编译的 PDK 数据根是否匹配。根工程自定义二进制输出目录时配置 `ECCDB_TOOLS_BIN`。
 
 `--filter` 使用 **GTest 模式**而不是 CTest 正则。对当前组所有二进制应用；全部未匹配会报错，不会显示通过。日志中记录实际选中的模式。
 
-## 超大测试与已知失败
+## 大用例
 
-```bash
-"$RUNNER" doctor --large
-"$RUNNER" test diff --large
-"$RUNNER" test binary --large --filter '*LargeIspd19ShapeRouting*'
-"$RUNNER" test route --filter 'IspdAround100k/*'
-```
-
-默认 `diff` **明确排除** `*test10_team12*`：当前 C++ 对这个 ISPD19 用例没有使用 `ECCDB_RUN_LARGE_DEF_TESTS` 来控制执行，仅不 export 变量仍会跑它。`--large` 才将它纳入。OpenROAD 的 large01/AES 和 binary stress 则由现有 C++ 开关控制，不启用时会报告 SKIP。
-
-重要：底层测试判断环境变量是否存在，原始 shell 中 `export ECCDB_RUN_LARGE_DEF_TESTS=0` 仍会开启大测试。脚本把 `0/false/OFF` 转为 `unset`，把 `1/true/ON` 转为 `1`；`--large` 同时启用两个大测试开关。
-
-超大 routed solution 需要组合目录：
-
-```text
-reference/ispd2019/input/ispd19_test10/ispd19_test10.input.lef
-reference/ispd2019/solutions/extracted/test10/def/12.t10.def
-```
-
-扁平目录里的 `.input.def` 不能替代 `12.t10.def`。这类用例可能耗时几十分钟，不能按普通 wrapper 用例估算。
-
-当前版本注意：
-
-- iRT 的 wrapper 包围盒检查已移到路由后快照；wrapper 阶段保留 pin/shape 输入比较。
-- `Writeback.IdbGeneratedViaPreservesOriginAndOffset` 在旧 iDB 回退后曾因 DEF writer 未输出 ORIGIN/OFFSET 而失败，`test irt` 不会隐藏它。只测 wrapper 可使用前面的过滤器。
-- 完整 `route` 仍包含差分指南记录的历史失败，脚本不将它们变成 PASS 或预期失败。
-- 路由测试内部使用 `fork`；在同一进程先跑 wrapper 后再路由，曾出现线程锁停滞。脚本通过 GTest 列出所选路由用例，然后 **每个用例启动一个全新进程**，不与 `Wrap.*` 混跑。
+`--large` 设置 `ECCDB_RUN_LARGE_DEF_TESTS` 和 `ECCDB_RUN_LARGE_DESIGN_BINARY_TESTS`。脚本将配置中的 0 转成 unset，避免底层 getenv 仅判断变量是否存在。ISPD19 的 `test10_team12` 独立于这两个开关。需要限制执行范围时请显式传入 `--filter`，例如 `"$RUNNER" test diff --filter '*Complete*'`。
 
 ## Benchmark
 
-完整的测试范围、参数、JSONL/CSV 字段和比较方法见 [性能测试指南](Benchmark.zh-CN.md)。
-
 ```bash
-"$RUNNER" benchmark                       # sample3 冒烟
+"$RUNNER" benchmark
 "$RUNNER" benchmark --case ispd19_test8 --case ispd19_test10 --repeat 3
 "$RUNNER" benchmark --no-build --case ispd19_test10 --repeat 3
 ```
 
-每个用例每轮运行 5 个独立进程：通用 benchmark 的 iDB/EccDB、iRT input 的 iDB/EccDB、二进制存档。各进程串行；偶数轮交换 iDB/EccDB 顺序。结果含原始 JSONL、存档和中位数/最小/最大值 CSV。
-
-这里测量的是数据访问和物化，不是完整布线速度。`routing_batch_append` 只在 EccDB 路径测 256 次，不能与 iDB 做成对比较。输入 DEF 通常没有完整普通 net 路由；special route 等操作的两条路径工作量计数可能不同，需结合 benchmark README 解释。读回是写出之后的文件缓存场景，不会清理整机缓存。
+每个用例每轮启动一次 `eccdb_binary_archive_benchmark`，串行执行 LEF/DEF 导入、三文件写出和读回。脚本汇总 JSONL 中的操作耗时与操作结束时的 RSS，并检查归档输出字节数。读回时文件系统缓存可能仍然有效。独立测导入、网表操作或 v3 归档见[基准说明](../benchmarks/README.md)。
 
 ## 结果与清理
 

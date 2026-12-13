@@ -1,6 +1,6 @@
 # 测试数据来源与下载布局
 
-配合 [测试脚本](Test_Runner.zh-CN.md) 使用：`./run_tests.sh sources` 可在终端查看本文，`./run_tests.sh doctor --large` 检查落盘后的核心依赖。以下下载命令用于首次准备数据，已有数据可直接通过配置指定。示例中的 `/path/to/workspace` 需要替换为实际工作目录。
+配合 [测试脚本](Test_Runner.zh-CN.md) 使用：`./run_tests.sh sources` 可在终端查看本文，`./run_tests.sh doctor benchmark` 检查默认 sample3 输入。以下下载命令用于首次准备数据，已有数据可直接通过配置指定。示例中的 `/path/to/workspace` 需要替换为实际工作目录。
 
 ## 来源和用途
 
@@ -28,8 +28,6 @@
 
 它是最终布线结果，和输入包 **`ispd19_test10.tgz` 是两个不同的文件**。输入包提供 LEF、原始 DEF 和 guide；solution 包提供提交的 routed DEF 与评分报告。测试还需要从输入包取得 `ispd19_test10.input.lef`。
 
-下载后可用 `sha256sum` 记录文件指纹，随测试结果保存，以便确认后续运行使用同一份语料。
-
 可在浏览器下载，也可使用 [gdown 官方工具](https://github.com/wkentaro/gdown)。通过 `uv tool run` 临时运行工具，包索引沿用国内镜像，不需要向项目 venv 安装：
 
 ```bash
@@ -43,7 +41,6 @@ UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
   -O "$ispd19_root/test10.tgz"
 
 gzip -t "$ispd19_root/test10.tgz"
-sha256sum "$ispd19_root/test10.tgz"
 # 仅提取差分需要的队伍 12；若需全部参赛作品，省略最后的 member 参数。
 tar -xzf "$ispd19_root/test10.tgz" \
   -C "$ispd19_root/solutions/extracted" test10/def/12.t10.def
@@ -57,16 +54,15 @@ tar -xzf "$ispd19_root/test10.tgz" \
 ln -s ../ispd19_test10 "$ispd19_root/input/ispd19_test10"
 ```
 
-最终两份必须的文件：
+[OpenDB 差分](../tests/differential/OpenDbDesignDifferentialTest.cpp) 和 [Design 归档压力测试](../tests/io/binary/DesignBinaryDatabaseArchiveTest.cpp) 使用同一份 LEF 和参赛 DEF，查找路径不同。下面以符号链接复用原文件，已有相应目录时保留现有布局。
 
 ```text
 ECCDB_ISPD19_ROOT/
 ├── ispd19_test10/ispd19_test10.input.lef
+├── test10 -> solutions/extracted/test10
 ├── input/ispd19_test10 -> ../ispd19_test10
 └── solutions/extracted/test10/def/12.t10.def
 ```
-
-如果已有解压目录 `reference/ispd2019/test10/`，`solutions/extracted/test10` 可以是指向该目录的链接。关键是配置根下的上述两个测试路径能够解析，无需复制数 GiB 的相同数据。
 
 ## ISPD2018/2019 输入包
 
@@ -77,7 +73,7 @@ ECCDB_ISPD19_ROOT/
 - [ISPD19 sample3](https://ispd.cc/contests/19/benchmarks/ispd19_sample3.tgz)
 - [ISPD19 test10 输入包](https://ispd.cc/contests/19/benchmarks/ispd19_test10.tgz)
 
-路径规律来自官网链接：2018 在 `/contests/18/` 下，2019 在 `/contests/19/benchmarks/` 下。全量 wrapper 需要 2018 的 sample/sample2/sample3、test1–10，以及 2019 的 sample/sample2/sample3/sample4、test1–10。可同时保留原始 `.tgz` 和解压结果以便复现。
+路径规律来自官网链接：2018 在 `/contests/18/` 下，2019 在 `/contests/19/benchmarks/` 下。历史全量语料包含 2018 的 sample/sample2/sample3、test1–10，以及 2019 的 sample/sample2/sample3/sample4、test1–10。可同时保留原始 `.tgz` 和解压结果以便复现。
 
 首次准备单个 ISPD19 case 示例：
 
@@ -124,7 +120,7 @@ PYTHONPATH="$OPENDB_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}" \
   "$OPENDB_PYTHON" -c 'import odb; print(odb.__file__); print(odb.dbDatabase.create())'
 ```
 
-Python ABI 必须与 `_odb.so` 匹配；本脚本的 `doctor diff` 会做同样的实际导入检查。EccDB 测试不会自动编译/更新你的 OpenROAD。
+Python ABI 必须与 `_odb.so` 匹配，请用上面的命令验证实际导入。EccDB 测试不会自动编译/更新你的 OpenROAD。
 
 ## IHP130
 
@@ -141,7 +137,7 @@ git -C "$workspace/scripts/foundry/ihp130" checkout \
   68eebafcd9b2f5e92c69d37a8d3d90eb266550f5
 ```
 
-克隆根必须是 `foundry/ihp130`，因为仓库自身已经含有 `ihp-sg13g2/`。测试使用 stdcell、IO、SRAM 的 LEF，完整文件清单来自 `tests/differential/LefPdkCorpus.h`，由 doctor 逐项检查。
+克隆根必须是 `foundry/ihp130`，因为仓库自身已经含有 `ihp-sg13g2/`。测试使用 stdcell、IO、SRAM 的 LEF，完整文件清单来自 `tests/differential/LefPdkCorpus.h`。
 
 ## Sky130 与历史 scripts
 

@@ -18,6 +18,9 @@ build
 /build_*/
 /src/database/eccdb/build-*/
 /src/database/eccdb/build_*/
+# ECCDB run artifacts and local handoff notes
+/src/database/eccdb/doc/results/
+/src/database/eccdb/doc/daily-*.md
 cmake-build-*/
 .build/
 _build/

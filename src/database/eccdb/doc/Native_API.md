@@ -1,6 +1,6 @@
 # EccDB 原生 C++ 接口
 
-2026-10-08 起，EccDB 直接使用 Storage 中定义的类型和 ID，不再提供第二套 Data/Ref 对象模型。旧 C ABI 和 Rust API 已移除。接口仍在演进，消费者应固定源码版本、编译配置和依赖版本。
+2026-12-12 工作树。原生 C++ 接口直接使用 Storage 中的类型和 ID。另有 C ABI、基于它的 C++ SDK 和 Rust 绑定。各入口的实际持有关系及后续建议见[整体架构审查](ECCDB_Core_Architecture_Review.zh-CN.md)。
 
 ## 对象读取与业务修改
 
@@ -25,27 +25,33 @@ eccdb::InstanceService instances{context};
 instances.move(instance, 100, 0);
 ```
 
-`DesignInstance`、`DesignNet`、原生 Term/Pin/Wire/Shape 及其 ID 就是数据库模型。读取直接返回原生对象、引用或 span，调用方需要副本时可以显式复制原生值，不经过 `InstanceData/NetData` 转换。
+`DesignInstance`、`DesignNet`、Term、Port 和 Wire 使用业务 ID。Wire 内的线段、Via、Patch 和独立点以紧凑记录保存，使用 ShapeHandle 寻址。常规读取可以借用组件、span 或逐条解码。
 
 原生 Component 的字段约定仍需遵守，例如设置 Net 的 `weight` 时同时设置 `DesignNetFlag::kHasWeight`。业务 Service 沿用原生数据语义，不再经过另一套 DTO 的默认值或 flag 转换。
 
 持久保存对象身份使用原生 ID。引用、指针、span 和 string_view 是短期借用；删除对象或改变对应存储后应重新取值。ID 仅在所属 Store/Registry 域内有意义，相同数值不表示来自同一数据库。
 
-跨 Storage 的业务修改通过 Instance、Connectivity、Floorplan、Constraint、Routing 和 Geometry 服务完成。这样可以维护连接关系、级联删除、Bounds、空间索引、overview 与 Context 通知。原生 Storage 的低层写原语主要供 importer 和业务实现使用；上层不应直接修改 Component 字段代替这些业务操作。
+Instance、Connectivity、Floorplan、Constraint、Routing、Fill 等服务负责业务修改和 Context 通知。原生 Storage 提供导入、业务实现使用的低层写入。直接写 Store 不自动发布 Context 通知。实例邻域索引位于 ECCDB，Viewer 图形索引和概览由 Studio CXX backend 管理。
+
+## 原生头与网表入口
+
+只声明 ID 时引用 [design/DesignIds.h](../storage/design/DesignIds.h)、[library/LibraryTypes.h](../storage/library/LibraryTypes.h) 或 [tech/TechIds.h](../storage/tech/TechIds.h)。朝向见 [design/Orientation.h](../storage/design/Orientation.h)。需要布线源句柄时显式引用 [ShapeHandle.h](../storage/design/routing/component/ShapeHandle.h)。使用核心原生头的 CMake 消费者链接 EccDB::core，原生安装组件 storage_base 取代原 geometry 构建目标。
+
+`netlist.instanceTerms(net)` 和 `netlist.blockTerms(net)` 分别枚举实例端点与设计顶层端点。`netlist.blockPins(block_term)` 才返回物理端口组。端点查询使用 instanceTerm、findInstanceTerm、blockTerm、findBlockTerm，删除旧 InstancePin 与 IoPin 同义接口。直接传入 DesignFill、DesignVia、DesignRegion、DesignBlockage、DesignDieArea 和 DesignCoreArea 源记录，原生调用方需随头文件更新并重编。
 
 ## InstanceTerm 身份与所有权
 
-`DesignInstanceTerm` 是现有 DesignRegistry 中的独立 EnTT entity component。`DesignInstanceTerms::values` 按 master 顺序保存 TermId，`names` 是名称到 TermId 的派生索引；Instance 不再内嵌 Term payload。Net 的端点列表继续保存这些 TermId。ID 的槽位回收和 generation 由 EnTT 管理，不再维护单调 Term OID 或全局 Term 指针表。
+`DesignInstanceTerm` 是 DesignRegistry 中的独立实体组件，保存实例、库端点与连接 ID。`DesignInstanceTerms::values` 按 Master 端点顺序保存 TermId。Net 的端点列表引用这些 ID。
 
-`findInstanceTerm(instance, name)` 直接查询名称索引；`instanceTerm(id)` 返回原生 Component，批量遍历使用 `forEachInstanceTerm` 或 registry view。Term 可以按需附着工具 Component。InstanceService 删除时先断开连接、清理 PA 和引用，再级联销毁所属 Term entity；compatible master swap 保留 Term ID 与连接。
+`findInstanceTerm(instance, name)` 查询库 Master 的名称索引，以序号和 MasterTerm ID 核对实例端点，必要时遍历回退。InstanceService 删除时断开连接、清理 Pin Access 和引用，再销毁所属 Term。兼容的 Master 替换保留 Term ID 与连接。
 
-Instance 和 InstanceTerm 使用 `in_place_delete`，无关同类对象的删除不移动既有 Component。现有 instance/master 指针缓存只用于运行时，Library 使用期间须保持约定的地址稳定性；禁止对有借用指针的 storage 执行 sort/compact。删除所属 Instance/Term、重置 Store 或读入快照后，旧指针失效。实例 Pin geometry 仍引用共享 MasterPin 并应用 Instance transform，不因 Term 独立而复制几何。
+Instance 和 InstanceTerm 使用 `in_place_delete`，无关同类对象的删除不移动既有组件。调用方不得在持有借用指针时重排对应存储。删除对象、重置 Store 或替换会话后应重新取得引用。实例端口轮廓由共享库 Port 应用实例变换得到。
 
 ## 最小数据库持有容器
 
 `Database` 负责：
 
-- `open(Config)`：从 LEF/DEF 或三个 binary 文件构造原生 Store。
+- `open(Config)` 支持 LEF/DEF、LEF/Verilog 和原生三文件输入。
 - `context()`：提供该数据库长期共享的原生 Context。
 - `diagnostics()`：提供导入诊断。
 - `writeDef()` / `writeBinary()`：导出当前原生数据。
@@ -53,9 +59,9 @@ Instance 和 InstanceTerm 使用 `in_place_delete`，无关同类对象的删除
 
 它不提供 Net/Instance/Pin/Wire 的 CRUD 转发，也不持有另一套对象副本。`Config` 只描述输入和可选 binary_cache；不再提供未实际接入的 PolygonMode/RuntimeOptions。
 
-源码中的数据库持有功能集中在 `database/Database.h`、`database/Database.cpp` 和 `database/DatabaseConfig.h`；根 `eccdb.h` 是原生入口。旧 `api/`、`api/internal/` 和 `include/` 源目录已删除。
+原生入口见 [Database.h](../database/Database.h) 和 eccdb.h。完整设计由 [ChipSession](../session/ChipSession.h) 持有三域、借用三域的 Context、层次与分析包。Database 内保存该会话的唯一所有权和导入诊断。
 
-`Database.cpp` 内的私有 `Database::State` 只保存三个 Store 的所有权、Context 和导入诊断，导入/导出直接调用原生 IO。它不再是另一层提供 open/write 方法的 DatabaseState 类。Context 在三个 Store 导入完成后一次构造，无需 optional 的未初始化状态。
+需要移交时包含 session/ChipSession.h，调用 `auto session = std::move(database).takeSession();`。移交后由接收者维持借用的生命周期。三文件写出可直接调用 `Database::writeBinary(*session, files)`。v3 完整恢复使用 `BinaryV3Archive::load(reader)`，需要层次及分析包时用 v3 持久化。
 
 数据库持有 TechStore、LibraryStore 和 DesignStore。销毁顺序保证 Context 和 Design 先于 Library、Tech 释放。移动 `Database` 转移其内部持有指针，已经借用的 Context 和 Service 地址保持有效，但新持有者必须活得比这些借用更久。移动赋值会销毁目标原先持有的数据库，其旧借用也随之失效。
 
@@ -78,7 +84,7 @@ auto restored = eccdb::Database::open({
 
 三个文件对应独立的技术、库和设计 Registry。`binary_cache` 在成功文本导入后写快照，不自动判断或命中已有缓存。读取 binary 时不能再指定文本导入缓存。
 
-当前 Design binary schema 为 **15**。存档保存独立 InstanceTerm、所有权列表和连接，以及可选的 Net alias 溯源数据。读取时重建名称索引与运行时指针缓存。旧 Design schema 的快照需要从原始设计输入重建。
+当前原生三文件版本为 Tech 13、Library 7、Design 23。v3 Netlist 1.2 保存实例端点标志。读取恢复名称、连接、Wire 顺序和约束等索引并验证源关系。[导入器](../io/binary/BinaryDatabaseImporter.cpp) 拒绝旧布局，请从原始 LEF、DEF 等重新导入。
 
 ## CMake 消费
 
@@ -89,10 +95,8 @@ target_link_libraries(my_tool PRIVATE EccDB::database EccDB::core)
 
 `EccDB::core` 提供原生 Storage/Context/Service；`EccDB::database` 提供持有容器及其 IO 链接。调用方也可仅使用原生 Store 和对应 IO target，无需创建 Database。安装包传递原生头文件、EnTT、Boost 与 ID 位宽配置；消费者必须使用一致的 C++20/ABI 配置。
 
-安装包按原生模块安装 `database/`、Storage、Service 和 IO 头；私有 State 只定义在实现文件中。包消费者验证位于 `tests/package/consumer`。构建方法见 [BUILDING.md](../BUILDING.md)。
+安装包按原生模块安装 `database/`、Storage、Service 和 IO 头。包消费者验证位于 `tests/package/consumer`。构建方法见 [BUILDING.md](../BUILDING.md)。
 
 ## Python 与 GUI
 
-当前 Python 扩展继续提供 `eccdb_viewer.Database.open_lef_def/open_binary`、保存方法和基于 Context 的原生几何服务。批量数组是视口查询的派生数据，由绑定管理生命周期；没有第二份可独立修改的数据库。颜色、相机、选择、Qt/GPU 运行状态由 GUI 管理。
-
-本轮完成原生接口清理及独立 InstanceTerm 迁移；未执行 workspace 开发区搬迁、项目拆仓或 benchmark 外置。
+Python 的 [eccdb 子模块](../../../interface/python/py_eccdb/py_eccdb.cpp) 提供文本、三文件和 v3 入口。v3 可按需加载只读表。Studio ChipViewer 的 CXX backend 持有完整设计，负责投影、缓存和拾取。Rust 负责界面、交互和绘制。

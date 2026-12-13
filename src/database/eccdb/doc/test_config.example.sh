@@ -28,8 +28,10 @@ ECCDB_RESULTS_ROOT=/tmp/eccdb-test-results
 # The runner converts 0 into unset; raw C++ tests treat even '=0' as enabled!
 ECCDB_RUN_LARGE_DEF_TESTS=0
 ECCDB_RUN_LARGE_DESIGN_BINARY_TESTS=0
-ECCDB_IRT_WRAP_LEF="$ECCDB_ISPD19_ROOT/ispd19_sample3/ispd19_sample3.input.lef"
-ECCDB_IRT_WRAP_DEF="$ECCDB_ISPD19_ROOT/ispd19_sample3/ispd19_sample3.input.def"
+
+# Optional iRT Wrap.RepresentativeTechnologyFromConfiguredLefDef inputs.
+# ECCDB_TOOL_LEF_LIST=/absolute/path/to/lefs.txt  # technology LEF, then cell LEFs, one absolute path per line
+# ECCDB_TOOL_DEF=/absolute/path/to/design.def
 
 UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 PIP_INDEX_URL="$UV_INDEX_URL"
