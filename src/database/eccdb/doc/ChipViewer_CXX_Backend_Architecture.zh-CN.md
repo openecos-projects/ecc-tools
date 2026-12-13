@@ -210,11 +210,11 @@ test10 全量签名首轮暴露缺口：1,281 个 Rows 投影缺失，78,404 个
 
 构建使用以下环境变量。
 
-- `ECCDB_SOURCE_DIR` 指向 `ecc-tools/src/database/eccdb`。未设置时使用相邻 workspace 默认路径。
-- `ECCDB_BUILD_DIR` 指向包含 `libeccdb_core.so` 的 CMake build 目录。未设置时使用 ECCDB 源树下 `build/eccdb-core`。
+- `ECCDB_SOURCE_DIR` 指向 `ecc-tools/src/database/eccdb`。未设置时，构建脚本从相邻 ecc-tools 仓库或上游检出 ecc-tools.rev 指定的提交。可用 ECC_TOOLS_REPOSITORY 指定离线仓库。
+- `ECCDB_BUILD_DIR` 指向原生库构建目录。默认在 Studio 的 `ecos/chip-viewer/target/native/<提交>/build`，与锁定源码目录 source 并列。手动指定外部源码时应同时指定独立的构建目录。
 - Cargo `build.rs` 用 `cxx-build` 编译 backend C++ 并链接 ECCDB core。运行时动态加载器也必须能定位 `libeccdb_core.so.1`。开发可设置 `LD_LIBRARY_PATH=$ECCDB_BUILD_DIR`。Release 打包使用相对 RUNPATH。通过 wrapper 的 `--build-only` 构建后，需在隔离环境验证打包程序可以找到动态库。
 
-Ecos Studio 的 native build wrapper 会从 `ecc/chipcompiler/thirdparty/ecc-tools/src/database/eccdb` 构建 `eccdb_core`。Linux 打包调用 `stage-chip-viewer-linux.sh`，将主库以 SONAME `libeccdb_core.so.1` 复制到 `resources/binaries/eccdb/`，同目录分发 xxHash 和 Zstd。ChipViewer RUNPATH 设为 `$ORIGIN/eccdb`，core RUNPATH 设为 `$ORIGIN`。CI 和 Release 共用 ECCDB 源码与 Boost 1.91 依赖准备，上传 AppImage 前核对完整库文件名。锁定的 Agent 依赖经 USTC 镜像构建后，Linux AppImage 和 deb 已生成。AppImage 的正常流程面板入口已启动包内 Viewer。预布局查看传入 `--eccdb`，宏编辑传入三域和命令、结果目录，Replay 传入 catalog 和进度文件。
+Studio 的开发脚本与打包脚本共用 `chip-viewer-eccdb.sh`，从独立检出的源码构建 `eccdb_core_shared`。Windows 使用 MinGW 与 Rust GNU 工具链，macOS 使用动态库，两者都需要随 Viewer 分发原生依赖。Linux 打包调用 `stage-chip-viewer-linux.sh`，将主库以 SONAME `libeccdb_core.so.1` 复制到 `resources/binaries/eccdb/`，同目录分发 xxHash 和 Zstd。ChipViewer RUNPATH 设为 `$ORIGIN/eccdb`，core RUNPATH 设为 `$ORIGIN`。CI 和 Release 共用 ECCDB 源码与 Boost 1.91 依赖准备，上传 AppImage 前核对完整库文件名。锁定的 Agent 依赖经 USTC 镜像构建后，Linux AppImage 和 deb 已生成。AppImage 的正常流程面板入口已启动包内 Viewer。预布局查看传入 `--eccdb`，宏编辑传入三域和命令、结果目录，Replay 传入 catalog 和进度文件。
 
 ## 持有关系
 

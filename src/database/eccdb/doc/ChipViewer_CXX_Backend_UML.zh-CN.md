@@ -571,7 +571,22 @@ sequenceDiagram
     Viewer->>Viewer: 生成并缓存显示投影
 ```
 
+### 原生 Viewer 构建
+
+```mermaid
+flowchart LR
+    Pin[Studio ecc-tools.rev] --> Checkout[独立检出 ecc-tools]
+    Checkout --> Core[CMake eccdb_core_shared]
+    Checkout --> Bridge[Cargo CXX backend]
+    Core --> Bridge
+    Bridge --> Bundle[Viewer 和平台动态库]
+    Runtime[独立 ECC 运行时] --> Snapshot[阶段 v3]
+    Snapshot --> Bundle
+```
+
 ### 阶段缩略图发布
+
+下面描述调用 Viewer 的发布契约。独立安装的 ECC 运行时可能仍使用它配套的 Python SDK 渲染，不能据此认定上游已切换。
 
 ```mermaid
 sequenceDiagram

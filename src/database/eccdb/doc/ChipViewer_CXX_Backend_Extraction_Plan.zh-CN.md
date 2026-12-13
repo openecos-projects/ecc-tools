@@ -6,7 +6,7 @@
 
 ## 2026-12-12 两仓维护范围
 
-本任务维护 ecc-tools 和 ecos-studio。独立的 ecc 工作流仓库仅用于核对调用契约与依赖版本，其 Python 改动、合并及发布交给上游维护。保留 ecc 子模块工作树既有改动，当前不推进子模块指针。Viewer 的 CXX 接口和构建接线归 Studio。Linux CI 通过 ecc 的嵌套指针选取 ECCDB，交付前需在 Studio 侧明确所用的 ecc-tools 版本，并在干净检出中验证。依赖本机 ecc 未提交修改才成立的结果，不计为两仓独立接通。
+本任务维护 ecc-tools 和 ecos-studio。独立的 ecc 工作流仓库仅用于核对调用契约与依赖版本，其 Python 改动、合并及发布交给上游维护。保留 ecc 子模块工作树既有改动，当前不推进子模块指针。Viewer 的 CXX 接口和构建接线归 Studio。Studio 用 ecos/chip-viewer/ecc-tools.rev 单独锁定 Viewer 所用源码。开发构建、CI 与打包须使用同一份提交，先验证本地干净检出，再分别验证各平台打包。分发前必须确保该提交可从 ecc-tools 上游取得。外部 ECC 运行时仍按其自身版本配套，不能把新版 SDK 单独替换进旧 CLI。依赖本机 ecc 未提交修改才成立的结果，不计为两仓独立接通。
 
 ## 2026-12-12 读档职责调整
 
