@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 #include "PlaceSession.h"
+#include "design/DesignStore.h"
 #include "adapters/irt/NativeEarlyRoute.h"
 #include "geometry/PhysicalDesignService.h"
 #include "session/ChipSession.h"
@@ -41,7 +42,7 @@ void PlaceSession::buildRoutability(PlaceTable& t)
     widths.push_back(width);
     spacings.push_back(physical.routingSpacing(layer, width));
     int64_t tracks_x = 0, tracks_y = 0;
-    physical.forEachTrackGrid(layer, [&](auto, const DesignTrackGrid& grid) {
+    physical.design().floorplanStorage().forEachTrackGrid(layer, [&](auto, const DesignTrackGrid& grid) {
       (grid.axis == DesignAxis::kX ? tracks_x : tracks_y) += grid.track_count;
     });
     tracks.push_back({{DesignAxis::kX, tracks_x}, {DesignAxis::kY, tracks_y}});

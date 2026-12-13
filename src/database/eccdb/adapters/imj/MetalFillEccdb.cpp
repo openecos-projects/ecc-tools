@@ -25,12 +25,12 @@
 
 #include "MetalFillKernel.hpp"
 #include "context/DatabaseContext.h"
+#include "design/DesignStore.h"
 #include "design/fill/model/FillComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
-#include "geometry/GeometryEntity.h"
-#include "service/geometry/GeometryEditService.h"
-#include "service/geometry/GeometryPayloadService.h"
+#include "service/fill/FillService.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/geometry/RouteViaArray.h"
 #include "tech/TechStore.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 #include "tech/routing_layer/model/RoutingRuleComponents.h"
@@ -117,34 +117,6 @@ struct LayerSnapshot
   return std::max(spacing, 0);
 }
 
-[[nodiscard]] bool contributesToDensity(eccdb::GeometryOwnerDomain domain) noexcept
-{
-  // This mirrors the legacy GeometryStore source: routed metal/vias, pin
-  // ports, existing fills, and LEF/DEF obstructions count as metal.
-  switch (domain) {
-    case eccdb::GeometryOwnerDomain::kDesignWire:
-    case eccdb::GeometryOwnerDomain::kDesignNet:
-    case eccdb::GeometryOwnerDomain::kDesignBlockPin:
-    case eccdb::GeometryOwnerDomain::kDesignBlockage:
-    case eccdb::GeometryOwnerDomain::kDesignFill: return true;
-    default: return false;
-  }
-}
-
-[[nodiscard]] bool blocksFill(eccdb::GeometryOwnerDomain domain) noexcept
-{
-  // The legacy planner ignores floorplan/grid bookkeeping records. The
-  // payload query is layer-filtered, so unlayered records normally never
-  // appear here; retaining this policy makes that invariant explicit.
-  switch (domain) {
-    case eccdb::GeometryOwnerDomain::kDesignDieArea:
-    case eccdb::GeometryOwnerDomain::kDesignCoreArea:
-    case eccdb::GeometryOwnerDomain::kDesignGuide:
-    case eccdb::GeometryOwnerDomain::kDesignTrackAssignment: return false;
-    default: return domain != eccdb::GeometryOwnerDomain::kNone;
-  }
-}
-
 [[nodiscard]] IndexBox indexBox(const MIRect& rectangle) noexcept
 {
   return IndexBox{IndexPoint{rectangle.get_ll_x(), rectangle.get_ll_y()}, IndexPoint{rectangle.get_ur_x(), rectangle.get_ur_y()}};
@@ -156,44 +128,14 @@ struct LayerSnapshot
   return MIRect{rectangle.ll_x, rectangle.ll_y, rectangle.ur_x, rectangle.ur_y};
 }
 
-[[nodiscard]] MIRect polygonBounds(std::span<const eccdb::Point> points);
-
-[[nodiscard]] MIRect polygonBounds(const eccdb::GeometryPayloadBatch& batch, const eccdb::GeometryPayloadPolygon& polygon)
-{
-  const auto begin = static_cast<std::size_t>(polygon.point_offset);
-  const auto count = static_cast<std::size_t>(polygon.point_count);
-  if (count == 0 || begin > batch.polygon_points.size() || count > batch.polygon_points.size() - begin) {
-    return {};
-  }
-  return polygonBounds(std::span<const eccdb::Point>{batch.polygon_points}.subspan(begin, count));
-}
-
-[[nodiscard]] MIRect polygonBounds(std::span<const eccdb::Point> points)
-{
-  if (points.empty()) {
-    return {};
-  }
-  auto lower_x = points.front().x;
-  auto lower_y = points.front().y;
-  auto upper_x = lower_x;
-  auto upper_y = lower_y;
-  for (const auto point : points.subspan(1)) {
-    lower_x = std::min(lower_x, point.x);
-    lower_y = std::min(lower_y, point.y);
-    upper_x = std::max(upper_x, point.x);
-    upper_y = std::max(upper_y, point.y);
-  }
-  return MIRect{lower_x, lower_y, upper_x, upper_y};
-}
-
 class EccdbMetalFillSource final : public MetalFillSource
 {
  public:
   EccdbMetalFillSource(eccdb::DatabaseContext& context, eccdb::Rect die, std::vector<MetalFillLayer> layers)
-      : _context(context), _die(die.normalized()), _payload(context), _physical(context)
+      : _context(context), _die(die.normalized()), _physical(context)
   {
     for (auto& layer : layers) {
-      _layer_names.emplace(eccdb::TechLayerId{layer.id.entity()}.packed(), layer.name);
+      _occupancies.try_emplace(layer.id.packed());
       _layers.emplace(layer.name, std::move(layer));
     }
   }
@@ -249,55 +191,10 @@ class EccdbMetalFillSource final : public MetalFillSource
       return found->second;
     }
 
-    ensureDerivedPhysicalOccupancy();
+    collectOccupancy();
     const auto& descriptor = layerFor(name);
     LayerSnapshot snapshot;
-    eccdb::GeometryQueryFilter filter;
-    filter.layer = eccdb::TechLayerId{descriptor.id.entity()}.packed();
-    const auto batch = _payload.queryGeometry(_die, filter);
-    const auto add = [&](MetalFillOccupancy occupancy) {
-      if (!occupancy.bounds.is_valid()) {
-        return;
-      }
-      snapshot.occupancies.push_back(occupancy);
-    };
-    const auto addPayload = [&](const MIRect& bounds, uint32_t header_index) {
-      if (!bounds.is_valid() || header_index >= batch.headers.size()) {
-        return;
-      }
-      const auto domain = static_cast<eccdb::GeometryOwnerDomain>(batch.headers[header_index].owner_domain);
-      add(MetalFillOccupancy{.bounds = bounds, .contributes_density = contributesToDensity(domain), .blocks_fill = blocksFill(domain)});
-    };
-
-    // Route segments use their resolved physical header bounds. VIA entries
-    // deliberately do not use their logical header bounds: queryGeometry has
-    // already expanded their individual metal/cut primitives, and the layer
-    // filter below retains only this routing layer's physical shapes.
-    for (const auto& segment : batch.segments) {
-      if (segment.header_index < batch.headers.size()) {
-        addPayload(toMIRect(batch.headers[segment.header_index].bounds), segment.header_index);
-      }
-    }
-    for (const auto& rectangle : batch.rectangles) {
-      if (rectangle.header_index < batch.headers.size() && rectangle.layer == filter.layer) {
-        addPayload(toMIRect(rectangle.rectangle), rectangle.header_index);
-      }
-    }
-    for (const auto& polygon : batch.polygons) {
-      if (polygon.header_index < batch.headers.size() && polygon.layer == filter.layer) {
-        addPayload(polygonBounds(batch, polygon), polygon.header_index);
-      }
-    }
-
-    if (const auto extras = _derived_physical.find(name); extras != _derived_physical.end()) {
-      for (const auto& occupancy : extras->second) {
-        add(occupancy);
-      }
-    }
-
-    // A layer-local shape without a primitive payload is not a physical metal
-    // candidate. In particular this prevents a logical VIA's cross-layer
-    // bounding box from becoming an obstacle on every layer.
+    snapshot.occupancies = std::move(_occupancies.at(descriptor.id.packed()));
     std::vector<IndexValue> entries;
     entries.reserve(snapshot.occupancies.size());
     for (std::size_t index = 0; index < snapshot.occupancies.size(); ++index) {
@@ -309,70 +206,116 @@ class EccdbMetalFillSource final : public MetalFillSource
     return inserted->second;
   }
 
-  void appendDerivedPhysical(eccdb::TechLayerId layer, const MIRect& bounds, bool contributes_density, bool blocks_fill) const
+  // Collect source geometry once across the selected layers. The planner
+  // builds a tree only when it first queries a layer.
+  void collectOccupancy() const
   {
-    if (!bounds.is_valid()) {
+    if (_occupancy_collected) {
       return;
     }
-    const auto found = _layer_names.find(layer.packed());
-    if (found == _layer_names.end()) {
-      return;
-    }
-    _derived_physical[found->second].push_back(
-        MetalFillOccupancy{.bounds = bounds, .contributes_density = contributes_density, .blocks_fill = blocks_fill});
-  }
+    const auto append = [this](eccdb::TechLayerId layer, eccdb::Rect bounds, bool require_die_intersection) {
+      const auto target = _occupancies.find(layer.packed());
+      if (target == _occupancies.end()) {
+        return;
+      }
+      bounds = bounds.normalized();
+      if (bounds.hasArea() && (!require_die_intersection || bounds.intersects(_die))) {
+        target->second.push_back({.bounds = toMIRect(bounds), .contributes_density = true, .blocks_fill = true});
+      }
+    };
+    const auto append_polygon = [&](eccdb::TechLayerId layer, std::span<const eccdb::Point> points, bool require_die_intersection) {
+      if (!points.empty()) {
+        append(layer, eccdb::pointBounds(points), require_die_intersection);
+      }
+    };
+    const auto visitor_for = [&](bool require_die_intersection) -> eccdb::PhysicalGeometryVisitor {
+      return {
+          .rectangle = [&, require_die_intersection](const auto& shape) { append(shape.layer, shape.rectangle, require_die_intersection); },
+          .polygon = [&, require_die_intersection](const auto& shape) { append_polygon(shape.layer, shape.points, require_die_intersection); }};
+    };
+    // Via primitives may extend past the die edge and still impose spacing.
+    const auto expanded_via = visitor_for(false);
+    const auto append_via = [&](const eccdb::PhysicalViaPlacement& via) {
+      eccdb::visitViaPlacement(_physical, via, expanded_via);
+    };
 
-  void appendDerivedVia(const eccdb::PhysicalViaPlacement& via, bool contributes_density, bool blocks_fill) const
-  {
-    const eccdb::PhysicalGeometryVisitor expanded{
-        .rectangle = [this, contributes_density, blocks_fill](const eccdb::PhysicalLayerRect& rectangle) {
-          appendDerivedPhysical(rectangle.layer, toMIRect(rectangle.rectangle), contributes_density, blocks_fill);
-        },
-        .polygon = [this, contributes_density, blocks_fill](const eccdb::PhysicalLayerPolygon& polygon) {
-          appendDerivedPhysical(polygon.layer, polygonBounds(polygon.points), contributes_density, blocks_fill);
-        }};
-    if (via.tech_via) {
-      _physical.forEachTechViaGeometry(via.tech_via, via.origin, via.orientation, expanded);
-    } else {
-      _physical.forEachDesignViaGeometry(via.design_via, via.origin, via.orientation, expanded);
-    }
-  }
+    const auto collect_net = [&](eccdb::DesignNetId net, const eccdb::DesignNet&) {
+      _physical.design().routingStorage().forEachNetWireShape(net, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
+        if (const auto* via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry)) {
+          eccdb::forEachRouteViaPlacement(*via, append_via);
+          return;
+        }
+        const auto layer = eccdb::TechLayerId{shape.layer.entity()};
+        if (!_occupancies.contains(layer.packed())) {
+          return;
+        }
+        if (std::holds_alternative<eccdb::DesignRouteSegment>(shape.geometry)) {
+          append(layer, _physical.design().routingStorage().shapeBoundingBox(id), true);
+        } else if (const auto* patch = std::get_if<eccdb::DesignRoutePatch>(&shape.geometry)) {
+          append(layer, patch->rectangle, true);
+        }
+      });
+      _physical.design().routingStorage().forEachNetGeometry(net, {
+          .rectangle = [&](const auto& shape) { append(eccdb::TechLayerId{shape.layer.entity()}, shape.rectangle, true); },
+          .polygon = [&](const auto& shape) { append_polygon(eccdb::TechLayerId{shape.layer.entity()}, shape.points, true); },
+          .via = [&](const auto& via) {
+            for (const auto origin : via.origins) {
+              append_via({.tech_via = via.tech_via, .design_via = via.design_via, .origin = origin, .orientation = via.orientation});
+            }
+          }});
+    };
+    _physical.forEachRegularNet(collect_net);
+    _physical.forEachSpecialNet(collect_net);
 
-  void ensureDerivedPhysicalOccupancy() const
-  {
-    if (_derived_physical_built) {
-      return;
+    auto design_geometry = visitor_for(true);
+    design_geometry.via = append_via;
+    _physical.forEachBlockTerm([&](eccdb::DesignBlockTermId term, const auto&) {
+      _physical.forEachIoPinGeometry(term, design_geometry);
+    });
+    _physical.forEachRoutingBlockage([&](eccdb::DesignBlockageId id, const auto& blockage) {
+      if (_occupancies.contains(blockage.layer.packed())) {
+        _physical.forEachRoutingBlockageGeometry(id, design_geometry);
+      }
+    });
+    const auto& fills = std::as_const(_context).design().fillStorage();
+    for (const auto id : fills.fills()) {
+      const auto& fill = fills.fill(id);
+      if (fill.isVia()) {
+        for (const auto origin : fill.origins) {
+          append_via({.tech_via = fill.tech_via, .design_via = fill.design_via, .origin = origin});
+        }
+      } else if (_occupancies.contains(fill.layer.packed())) {
+        for (const auto rectangle : fill.geometry.rects) {
+          append(fill.layer, rectangle, true);
+        }
+        for (const auto& polygon : fill.geometry.polygons) {
+          append_polygon(fill.layer, polygon.points, true);
+        }
+      }
     }
-    const eccdb::PhysicalGeometryVisitor visitor{
-        .rectangle = [this](const eccdb::PhysicalLayerRect& rectangle) {
-          appendDerivedPhysical(rectangle.layer, toMIRect(rectangle.rectangle), true, true);
-        },
-        .polygon = [this](const eccdb::PhysicalLayerPolygon& polygon) {
-          appendDerivedPhysical(polygon.layer, polygonBounds(polygon.points), true, true);
-        },
-        .via = [this](const eccdb::PhysicalViaPlacement& via) { appendDerivedVia(via, true, true); }};
-    _physical.forEachInstance([this, &visitor](eccdb::DesignInstanceId instance, const eccdb::DesignInstance&,
-                                                std::span<const eccdb::DesignInstanceTermId> terms) {
+
+    auto instance_geometry = visitor_for(false);
+    instance_geometry.via = append_via;
+    _physical.forEachInstance([&](eccdb::DesignInstanceId instance, const eccdb::DesignInstance&,
+                                  std::span<const eccdb::DesignInstanceTermId> terms) {
       if (!_physical.isPlaced(instance)) {
         return;
       }
       for (const auto term : terms) {
-        _physical.forEachPlacedInstancePinGeometry(term, visitor);
+        _physical.forEachPlacedInstancePinGeometry(term, instance_geometry);
       }
-      _physical.forEachPlacedMasterObstructionGeometry(instance, visitor);
+      _physical.forEachPlacedMasterObstructionGeometry(instance, instance_geometry);
     });
-    _derived_physical_built = true;
+    _occupancy_collected = true;
   }
 
   eccdb::DatabaseContext& _context;
   eccdb::Rect _die;
-  eccdb::GeometryPayloadService _payload;
   eccdb::PhysicalDesignService _physical;
   std::map<std::string, MetalFillLayer, std::less<>> _layers;
-  std::map<uint64_t, std::string> _layer_names;
   mutable std::map<std::string, LayerSnapshot, std::less<>> _snapshots;
-  mutable std::map<std::string, std::vector<MetalFillOccupancy>, std::less<>> _derived_physical;
-  mutable bool _derived_physical_built = false;
+  mutable std::map<uint64_t, std::vector<MetalFillOccupancy>> _occupancies;
+  mutable bool _occupancy_collected = false;
 };
 
 [[nodiscard]] std::pair<int32_t, int32_t> preferredTrack(const eccdb::PhysicalDesignService& physical,
@@ -380,7 +323,7 @@ class EccdbMetalFillSource final : public MetalFillSource
 {
   const auto axis = horizontal ? eccdb::DesignAxis::kY : eccdb::DesignAxis::kX;
   std::optional<std::pair<uint64_t, std::pair<int32_t, int32_t>>> selected;
-  physical.forEachTrackGrid(descriptor.id, [&](eccdb::DesignTrackGridId id, const eccdb::DesignTrackGrid& grid) {
+  physical.design().floorplanStorage().forEachTrackGrid(descriptor.id, [&](eccdb::DesignTrackGridId id, const eccdb::DesignTrackGrid& grid) {
     if (grid.axis != axis || grid.step <= 0) {
       return;
     }
@@ -496,12 +439,12 @@ void insertMetalEccdb(eccdb::DatabaseContext& context, std::map<std::string, std
   }
   model.set_mi_layer_list(model_layers);
 
-  // Each source layer snapshots EccDB's exact physical primitives once, then
-  // services the many density/track queries through its compact R-tree.
+  // The source enumerates native geometry and uses its layer-local R-trees
+  // for repeated density and track queries.
   EccdbMetalFillSource source{context, die, selected_layers};
   MetalFillKernel::build(model, source);
 
-  eccdb::GeometryEditService edits{context};
+  eccdb::FillService edits{context};
   std::vector<eccdb::DesignFillId> created;
   try {
     for (std::size_t index = 0; index < model.get_mi_layer_list().size(); ++index) {
@@ -509,10 +452,10 @@ void insertMetalEccdb(eccdb::DatabaseContext& context, std::map<std::string, std
       if (planned.get_fill_rect_list().empty()) {
         continue;
       }
-      eccdb::DesignFillInput input{.layer = eccdb::TechLayerId{selected_layers[index].id.entity()}};
-      input.rectangles.reserve(planned.get_fill_rect_list().size());
+      eccdb::DesignFill input{.layer = eccdb::TechLayerId{selected_layers[index].id.entity()}};
+      input.geometry.rects.reserve(planned.get_fill_rect_list().size());
       for (const auto& rectangle : planned.get_fill_rect_list()) {
-        input.rectangles.push_back(eccdb::Rect{.ll_x = rectangle.get_ll_x(),
+        input.geometry.rects.push_back(eccdb::Rect{.ll_x = rectangle.get_ll_x(),
                                                .ll_y = rectangle.get_ll_y(),
                                                .ur_x = rectangle.get_ur_x(),
                                                .ur_y = rectangle.get_ur_y()});

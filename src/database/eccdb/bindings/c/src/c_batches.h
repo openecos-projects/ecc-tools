@@ -24,17 +24,6 @@ struct Instances
   std::string names;
 };
 
-struct Payload
-{
-  std::vector<eccdb_geom_header_t> headers;
-  std::vector<eccdb_geom_segment_t> segments;
-  std::vector<eccdb_geom_rectangle_t> rectangles;
-  std::vector<eccdb_geom_polygon_t> polygons;
-  std::vector<eccdb_point_t> polygon_points;
-  std::vector<eccdb_geom_point_t> points;
-  std::vector<eccdb_geom_via_t> vias;
-};
-
 }  // namespace eccdb::c_api
 
 struct eccdb_placement_batch
@@ -45,14 +34,4 @@ struct eccdb_placement_batch
 struct eccdb_instance_view_batch
 {
   std::shared_ptr<eccdb::c_api::Instances> data;
-};
-
-struct eccdb_geom_payload_batch
-{
-  std::shared_ptr<eccdb::c_api::Payload> data;
-};
-
-struct eccdb_overview_batch
-{
-  std::shared_ptr<std::vector<eccdb_overview_tile_t>> data;
 };

@@ -1,31 +1,53 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
+#include "tech/via_master/ViaArrayGeometry.h"
 #include "FPInterfaceEccdb.h"
 
+#include "FPInterface.hpp"
+#include "FPInterfaceEccdbDetail.h"
+
 #include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include "DataManager.hpp"
-#include "FPInterface.hpp"
-#include "FPInterfaceEccdbDetail.h"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
+#include "design/floorplan/model/FloorplanComponents.h"
+#include "design/global/model/DesignGlobalComponents.h"
+#include "design/netlist/model/NetlistComponents.h"
+#include "design/netlist/storage/DesignNetlistStorage.h"
+#include "design/routing/component/RoutingComponents.h"
+#include "design/routing/via/ViaComponents.h"
 #include "library/LibraryStore.h"
+#include "library/cell_master/model/CellMasterComponents.h"
+#include "library/master_port/model/MasterPortComponents.h"
+#include "library/master_term/model/MasterTermComponents.h"
+#include "service/connectivity/ConnectivityService.h"
+#include "service/floorplan/FloorplanService.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/instance/InstanceService.h"
+#include "service/routing/RoutingService.h"
+#include "tech/TechStore.h"
+#include "tech/cut_layer/model/CutRuleComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
+#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
 namespace ifp {
-
 namespace eccdb_detail {
-
 bool isMacro(eccdb::LibraryCellMasterType type) noexcept
 {
   using Type = eccdb::LibraryCellMasterType;
@@ -43,11 +65,9 @@ eccdb::DesignSignalUse toSignalUse(PGNetType type) noexcept
       return eccdb::DesignSignalUse::kNone;
   }
 }
-
 }  // namespace eccdb_detail
 
 namespace {
-
 using eccdb_detail::isMacro;
 using eccdb_detail::toSignalUse;
 
@@ -77,7 +97,8 @@ PlacementOrientation toFpOrientation(eccdb::DesignOrientation orientation) noexc
 bool isPad(eccdb::LibraryCellMasterType type) noexcept
 {
   using Type = eccdb::LibraryCellMasterType;
-  return type == Type::kPad || type == Type::kPadInput || type == Type::kPadOutput || type == Type::kPadInOut || type == Type::kPadPower;
+  return type == Type::kPad || type == Type::kPadInput || type == Type::kPadOutput || type == Type::kPadInOut
+         || type == Type::kPadPower;
 }
 
 bool isPadFiller(eccdb::LibraryCellMasterType type) noexcept
@@ -90,18 +111,18 @@ bool isSpacer(eccdb::LibraryCellMasterType type) noexcept
   return type == eccdb::LibraryCellMasterType::kCoreSpacer;
 }
 
-IOPinDirection toFpIoDirection(eccdb::DesignIoPinDirection direction) noexcept
+IOPinDirection toFpIoDirection(eccdb::DesignBlockTermDirection direction) noexcept
 {
   switch (direction) {
-    case eccdb::DesignIoPinDirection::kInput:
+    case eccdb::DesignBlockTermDirection::kInput:
       return IOPinDirection::kInput;
-    case eccdb::DesignIoPinDirection::kOutput:
+    case eccdb::DesignBlockTermDirection::kOutput:
       return IOPinDirection::kOutput;
-    case eccdb::DesignIoPinDirection::kInOut:
+    case eccdb::DesignBlockTermDirection::kInOut:
       return IOPinDirection::kInOut;
-    case eccdb::DesignIoPinDirection::kFeedThru:
+    case eccdb::DesignBlockTermDirection::kFeedThru:
       return IOPinDirection::kFeedThru;
-    case eccdb::DesignIoPinDirection::kNone:
+    case eccdb::DesignBlockTermDirection::kNone:
       return IOPinDirection::kNone;
   }
   return IOPinDirection::kNone;
@@ -118,6 +139,8 @@ PGNetType toPgNetType(eccdb::DesignSignalUse use) noexcept
       return PGNetType::kNone;
   }
 }
+
+
 
 eccdb::Rect instanceBounds(const eccdb::DesignInstance& instance, const eccdb::LibraryCellMaster& master)
 {
@@ -150,17 +173,15 @@ struct PinAnchor
 
   eccdb::PhysicalGeometryVisitor visitor()
   {
-    return {.rectangle =
-                [&](const eccdb::PhysicalLayerRect& shape) {
-                  add({shape.rectangle.ll_x, shape.rectangle.ll_y});
-                  add({shape.rectangle.ur_x, shape.rectangle.ur_y});
-                },
-            .polygon =
-                [&](const eccdb::PhysicalLayerPolygon& shape) {
-                  for (const auto point : shape.points) {
-                    add(point);
-                  }
-                }};
+    return {.rectangle = [&](const eccdb::PhysicalLayerRect& shape) {
+              add({shape.rectangle.ll_x, shape.rectangle.ll_y});
+              add({shape.rectangle.ur_x, shape.rectangle.ur_y});
+            },
+            .polygon = [&](const eccdb::PhysicalLayerPolygon& shape) {
+              for (const auto point : shape.points) {
+                add(point);
+              }
+            }};
   }
 
   eccdb::Point location(eccdb::Point fallback = {}) const
@@ -174,7 +195,8 @@ struct PinAnchor
 // the IO pin's net by finding the instance-side pin on the same net.  Keep the
 // same compatibility lookup at the adaptor boundary instead of adding an
 // artificial DesignBlockPin -> DesignInstance ownership relation.
-std::optional<std::string> findIoCellName(const eccdb::PhysicalDesignService& physical, eccdb::DesignBlockTermId block_term_id)
+std::optional<std::string> findIoCellName(const eccdb::PhysicalDesignService& physical,
+                                          eccdb::DesignBlockTermId block_term_id)
 {
   const auto& netlist = physical.design().netlistStorage();
   const auto& block_term = netlist.blockTerm(block_term_id);
@@ -183,17 +205,19 @@ std::optional<std::string> findIoCellName(const eccdb::PhysicalDesignService& ph
       return std::nullopt;
     }
     std::optional<std::string> result;
-    physical.forEachNetPin(net, {.instance_pin =
-                                     [&](eccdb::DesignInstanceTermId, const eccdb::DesignInstanceTerm&,
-                                         const eccdb::DesignInstance& instance, const eccdb::LibraryMasterTerm& master_term) {
-                                       // Match DataManager::getIoCellByIoPin(): the instance-side pin with
-                                       // a different pin name is the IO-cell endpoint for this top-level
-                                       // IO pin.  GCD/standard IO cases have one such endpoint.
-                                       if (!result && master_term.name != block_term.name) {
-                                         result = instance.name;
-                                       }
-                                     },
-                                 .io_pin = {}});
+    physical.forEachNetPin(net, {
+        .instance_pin = [&](eccdb::DesignInstanceTermId,
+                            const eccdb::DesignInstanceTerm&,
+                            const eccdb::DesignInstance& instance,
+                            const eccdb::LibraryMasterTerm& master_term) {
+          // Match DataManager::getIoCellByIoPin(): the instance-side pin with
+          // a different pin name is the IO-cell endpoint for this top-level
+          // IO pin.  GCD/standard IO cases have one such endpoint.
+          if (!result && master_term.name != block_term.name) {
+            result = instance.name;
+          }
+        },
+        .io_pin = {}});
     return result;
   };
 
@@ -205,54 +229,52 @@ std::optional<std::string> findIoCellName(const eccdb::PhysicalDesignService& ph
 
 void appendNetPins(const eccdb::PhysicalDesignService& physical, eccdb::DesignNetId net_id, Net& target)
 {
-  physical.forEachNetPin(net_id, {.instance_pin =
-                                      [&](eccdb::DesignInstanceTermId, const eccdb::DesignInstanceTerm& term,
-                                          const eccdb::DesignInstance& instance, const eccdb::LibraryMasterTerm& master_term) {
-                                        PinAnchor anchor;
-                                        const auto visitor = anchor.visitor();
-                                        for (const auto pin : physical.masterPins(term.master_term)) {
-                                          physical.forEachMasterPinGeometry(pin, visitor);
-                                        }
-                                        const auto offset = anchor.location();
-                                        NetPin pin;
-                                        pin.set_instance_name(instance.name);
-                                        pin.set_pin_name(master_term.name);
-                                        pin.set_offset_x(offset.x);
-                                        pin.set_offset_y(offset.y);
-                                        const bool placed = instance.placement_status != eccdb::DesignPlacementStatus::kUnplaced;
-                                        pin.set_placed(placed);
-                                        if (placed) {
-                                          const auto position = physical.placeInstanceMasterPoint(term.instance, offset);
-                                          pin.set_coord(position.x, position.y);
-                                        }
-                                        target.get_net_pin_list().push_back(std::move(pin));
-                                      },
-                                  .io_pin =
-                                      [&](eccdb::DesignBlockTermId term_id, const eccdb::DesignBlockTerm& term) {
-                                        NetPin pin;
-                                        pin.set_pin_name(term.name);
-                                        pin.set_io(true);
-                                        PinAnchor anchor;
-                                        eccdb::Point fallback{};
-                                        bool placed = false;
-                                        physical.forEachBlockPin(term_id,
-                                                                 [&](eccdb::DesignBlockPinId pin_id, const eccdb::DesignBlockPin& port) {
-                                                                   if (port.placement_status == eccdb::DesignPlacementStatus::kUnplaced) {
-                                                                     return;
-                                                                   }
-                                                                   if (!placed) {
-                                                                     fallback = port.origin;
-                                                                   }
-                                                                   placed = true;
-                                                                   physical.forEachBlockPinGeometry(pin_id, anchor.visitor());
-                                                                 });
-                                        pin.set_placed(placed);
-                                        if (placed) {
-                                          const auto position = anchor.location(fallback);
-                                          pin.set_coord(position.x, position.y);
-                                        }
-                                        target.get_net_pin_list().push_back(std::move(pin));
-                                      }});
+  physical.forEachNetPin(net_id, {
+      .instance_pin = [&](eccdb::DesignInstanceTermId, const eccdb::DesignInstanceTerm& term,
+                           const eccdb::DesignInstance& instance, const eccdb::LibraryMasterTerm& master_term) {
+        PinAnchor anchor;
+        const auto visitor = anchor.visitor();
+        for (const auto pin : physical.masterPorts(term.master_term)) {
+          physical.forEachMasterPinGeometry(pin, visitor);
+        }
+        const auto offset = anchor.location();
+        NetPin pin;
+        pin.set_instance_name(instance.name);
+        pin.set_pin_name(master_term.name);
+        pin.set_offset_x(offset.x);
+        pin.set_offset_y(offset.y);
+        const bool placed = instance.placement_status != eccdb::DesignPlacementStatus::kUnplaced;
+        pin.set_placed(placed);
+        if (placed) {
+          const auto position = physical.placeInstanceMasterPoint(term.instance, offset);
+          pin.set_coord(position.x, position.y);
+        }
+        target.get_net_pin_list().push_back(std::move(pin));
+      },
+      .io_pin = [&](eccdb::DesignBlockTermId term_id, const eccdb::DesignBlockTerm& term) {
+        NetPin pin;
+        pin.set_pin_name(term.name);
+        pin.set_io(true);
+        PinAnchor anchor;
+        eccdb::Point fallback{};
+        bool placed = false;
+        physical.forEachBlockPin(term_id, [&](eccdb::DesignBlockPinId pin_id, const eccdb::DesignBlockPin& port) {
+          if (port.placement_status == eccdb::DesignPlacementStatus::kUnplaced) {
+            return;
+          }
+          if (!placed) {
+            fallback = port.origin;
+          }
+          placed = true;
+          physical.forEachBlockPinGeometry(pin_id, anchor.visitor());
+        });
+        pin.set_placed(placed);
+        if (placed) {
+          const auto position = anchor.location(fallback);
+          pin.set_coord(position.x, position.y);
+        }
+        target.get_net_pin_list().push_back(std::move(pin));
+      }});
   target.set_pin_num(static_cast<int32_t>(target.get_net_pin_list().size()));
 }
 
@@ -276,8 +298,9 @@ void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, bool use
                           std::span<const eccdb::DesignInstanceTermId> terms, Instance& target)
 {
   const auto append_via = [&](std::string_view pin_name, const eccdb::PhysicalViaPlacement& placement) {
-    const auto append_rectangle
-        = [&](const eccdb::PhysicalLayerRect& rectangle) { appendMacroPinRectangle(target, pin_name, rectangle, physical); };
+    const auto append_rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
+      appendMacroPinRectangle(target, pin_name, rectangle, physical);
+    };
     if (placement.tech_via) {
       physical.forEachTechViaGeometry(placement.tech_via, placement.origin, placement.orientation,
                                       eccdb::PhysicalGeometryVisitor{.rectangle = append_rectangle});
@@ -290,12 +313,13 @@ void appendMacroPinShapes(const eccdb::PhysicalDesignService& physical, bool use
   for (const auto term_id : terms) {
     const auto& instance_term = physical.instanceTerm(term_id);
     const auto& master_term = physical.masterTerm(instance_term.master_term);
-    const auto append_geometry
-        = [&](const eccdb::PhysicalLayerRect& rectangle) { appendMacroPinRectangle(target, master_term.name, rectangle, physical); };
+    const auto append_geometry = [&](const eccdb::PhysicalLayerRect& rectangle) {
+      appendMacroPinRectangle(target, master_term.name, rectangle, physical);
+    };
     const auto visitor = eccdb::PhysicalGeometryVisitor{
         .rectangle = append_geometry,
         .via = [&](const eccdb::PhysicalViaPlacement& placement) { append_via(master_term.name, placement); }};
-    for (const auto master_pin : physical.masterPins(instance_term.master_term)) {
+    for (const auto master_pin : physical.masterPorts(instance_term.master_term)) {
       if (use_master_geometry) {
         // Legacy iFP exposes unplaced macro PORT rectangles in master-local
         // coordinates.  Keep that contract while the placed case is fully
@@ -350,6 +374,7 @@ void rebuildNativeMaps(Database& database)
   }
 }
 
+
 }  // namespace
 
 void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
@@ -364,7 +389,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     for (const auto& rule : config.pg_connect_list) {
       const auto& name = rule.get_net_name();
       if (!netlist.findRegularNet(name) && !netlist.findSpecialNet(name)) {
-        netlist.createNet({.name = name, .use = toSignalUse(rule.get_net_type())});
+        static_cast<void>(netlist.createNet({.name = name, .use = toSignalUse(rule.get_net_type())}));
       }
     }
   }
@@ -409,20 +434,19 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
       }
       auto& shapes = pg ? target.get_pg_pin_shapes() : target.get_obstruction_shapes();
       int32_t port_index = 0;
-      for (const auto pin : physical.masterPins(term_id)) {
-        const auto& port = context.library()->masterPortStorage().masterPin(pin);
+      for (const auto pin : physical.masterPorts(term_id)) {
+        const auto& port = context.library()->masterPortStorage().masterPort(pin);
         physical.forEachMasterPinGeometry(pin, {.rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
-                                            if (physical.layerKind(rectangle.layer) != eccdb::GeometryLayerKind::kRouting)
-                                              return;
-                                            InstancePinShape shape;
-                                            shape.set_pin_name(term.name);
-                                            shape.set_layer_name(physical.layerInfo(rectangle.layer).name);
-                                            shape.set_port_idx(port_index);
-                                            shape.set_core_port(port.port_class == eccdb::LibraryMasterPortClass::kCore);
-                                            const auto& box = rectangle.rectangle;
-                                            shape.set_rect(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
-                                            shapes.push_back(std::move(shape));
-                                          }});
+          if (physical.layerKind(rectangle.layer) != eccdb::GeometryLayerKind::kRouting) return;
+          InstancePinShape shape;
+          shape.set_pin_name(term.name);
+          shape.set_layer_name(physical.layerInfo(rectangle.layer).name);
+          shape.set_port_idx(port_index);
+          shape.set_core_port(port.port_class == eccdb::LibraryMasterPortClass::kCore);
+          const auto& box = rectangle.rectangle;
+          shape.set_rect(box.ll_x, box.ll_y, box.ur_x, box.ur_y);
+          shapes.push_back(std::move(shape));
+        }});
         ++port_index;
       }
     }
@@ -446,10 +470,9 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     target.set_prefer_track_offset(source.direction == eccdb::TechRoutingDirection::kHorizontal ? source.offset_y : source.offset_x);
     target.set_prefer_track_pitch(source.direction == eccdb::TechRoutingDirection::kHorizontal ? source.pitch_y : source.pitch_x);
     target.set_nonprefer_track_pitch(source.direction == eccdb::TechRoutingDirection::kHorizontal ? source.pitch_x : source.pitch_y);
-    target.set_prefer_direction(
-        source.direction == eccdb::TechRoutingDirection::kHorizontal
-            ? Direction::kHorizontal
-            : (source.direction == eccdb::TechRoutingDirection::kVertical ? Direction::kVertical : Direction::kNone));
+    target.set_prefer_direction(source.direction == eccdb::TechRoutingDirection::kHorizontal
+                                    ? Direction::kHorizontal
+                                    : (source.direction == eccdb::TechRoutingDirection::kVertical ? Direction::kVertical : Direction::kNone));
     database.get_routing_layer_list().push_back(std::move(target));
   });
 
@@ -475,33 +498,33 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   });
 
   double cell_area = 0.0;
-  physical.forEachInstance(
-      [&](eccdb::DesignInstanceId, const eccdb::DesignInstance& source, std::span<const eccdb::DesignInstanceTermId> terms) {
-        const auto& master = physical.master(source.master);
-        Instance target;
-        target.set_name(source.name);
-        target.set_from_netlist(true);
-        target.set_master_name(master.name);
-        target.set_orient(toFpOrientation(source.orientation));
-        target.set_width(static_cast<int32_t>(master.width));
-        target.set_height(static_cast<int32_t>(master.height));
-        target.set_macro(isMacro(master.type));
-        target.set_fixed(source.placement_status == eccdb::DesignPlacementStatus::kFixed);
-        target.set_cover(source.placement_status == eccdb::DesignPlacementStatus::kCover);
-        target.set_placed(source.placement_status != eccdb::DesignPlacementStatus::kUnplaced);
-        if (target.get_placed()) {
-          target.set_coord(source.origin.x, source.origin.y);
-          const auto bounds = instanceBounds(source, master);
-          target.set_bounding_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
-        }
-        const bool pad = isPad(master.type);
-        if (pad || target.get_macro()) {
-          appendMacroPinShapes(physical, pad || use_macro_placement || !target.get_placed(), terms, target);
-        }
-        cell_area += static_cast<double>(master.width) * static_cast<double>(master.height)
-                     / (static_cast<double>(info.database_units_per_micron) * info.database_units_per_micron);
-        database.get_instance_list().push_back(std::move(target));
-      });
+  physical.forEachInstance([&](eccdb::DesignInstanceId, const eccdb::DesignInstance& source,
+                              std::span<const eccdb::DesignInstanceTermId> terms) {
+    const auto& master = physical.master(source.master);
+    Instance target;
+    target.set_name(source.name);
+    target.set_from_netlist(true);
+    target.set_master_name(master.name);
+    target.set_orient(toFpOrientation(source.orientation));
+    target.set_width(static_cast<int32_t>(master.width));
+    target.set_height(static_cast<int32_t>(master.height));
+    target.set_macro(isMacro(master.type));
+    target.set_fixed(source.placement_status == eccdb::DesignPlacementStatus::kFixed);
+    target.set_cover(source.placement_status == eccdb::DesignPlacementStatus::kCover);
+    target.set_placed(source.placement_status != eccdb::DesignPlacementStatus::kUnplaced);
+    if (target.get_placed()) {
+      target.set_coord(source.origin.x, source.origin.y);
+      const auto bounds = instanceBounds(source, master);
+      target.set_bounding_rect(bounds.ll_x, bounds.ll_y, bounds.ur_x, bounds.ur_y);
+    }
+    const bool pad = isPad(master.type);
+    if (pad || target.get_macro()) {
+      appendMacroPinShapes(physical, pad || use_macro_placement || !target.get_placed(), terms, target);
+    }
+    cell_area += static_cast<double>(master.width) * static_cast<double>(master.height)
+                 / (static_cast<double>(info.database_units_per_micron) * info.database_units_per_micron);
+    database.get_instance_list().push_back(std::move(target));
+  });
   database.set_cell_area(cell_area);
 
   const auto add_net = [&](eccdb::DesignNetId net_id, const eccdb::DesignNet& source) {
@@ -522,7 +545,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   const auto& netlist = _database_context->design().netlistStorage();
   physical.forEachInstanceTerm([&](eccdb::DesignInstanceTermId term_id, const eccdb::DesignInstanceTerm& term) {
     const auto& name = physical.masterTerm(term.master_term).name;
-    const auto special_net = netlist.specialNetForInstancePin(term_id);
+    const auto special_net = netlist.specialNetForInstanceTerm(term_id);
     auto [existing, inserted] = pin_net_by_name.try_emplace(name, special_net);
     if (!inserted && existing->second != special_net) {
       existing->second = {};
@@ -537,17 +560,16 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
         target.add_instance_pin(selector.term_name);
       }
     }
-    physical.forEachNetPin(
-        id, {.instance_pin =
-                 [&](eccdb::DesignInstanceTermId, const eccdb::DesignInstanceTerm&, const eccdb::DesignInstance& instance,
-                     const eccdb::LibraryMasterTerm& term) {
-                   target.add_instance_pin(instance.name, term.name);
-                   if (pin_net_by_name.at(term.name) == id) {
-                     target.add_instance_pin(term.name);
-                   }
-                 },
-             .io_pin = [&](eccdb::DesignBlockTermId,
-                           const eccdb::DesignBlockTerm& term) { target.add_io_pin(term.name, toFpIoDirection(term.direction)); }});
+    physical.forEachNetPin(id, {.instance_pin = [&](eccdb::DesignInstanceTermId, const eccdb::DesignInstanceTerm&,
+                                                   const eccdb::DesignInstance& instance, const eccdb::LibraryMasterTerm& term) {
+                                 target.add_instance_pin(instance.name, term.name);
+                                 if (pin_net_by_name.at(term.name) == id) {
+                                   target.add_instance_pin(term.name);
+                                 }
+                               },
+                               .io_pin = [&](eccdb::DesignBlockTermId, const eccdb::DesignBlockTerm& term) {
+                                 target.add_io_pin(term.name, toFpIoDirection(term.direction));
+                               }});
     database.get_pg_net_list().push_back(std::move(target));
   });
 
@@ -559,7 +581,8 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
     }
     target.set_special_net(static_cast<bool>(source.special_net));
     const auto ports = physical.blockPins(id);
-    target.set_port_exist(!ports.empty() && (physical.blockPin(ports.front()).flags & eccdb::DesignIoPinPortFlag::kExplicit) != 0u);
+    target.set_port_exist(!ports.empty()
+                          && (physical.blockPin(ports.front()).flags & eccdb::DesignBlockPinFlag::kExplicit) != 0u);
     if (!ports.empty()) {
       const auto& first = physical.blockPin(ports.front());
       target.set_coord(first.origin.x, first.origin.y);
@@ -568,8 +591,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
       target.set_fixed(first.placement_status == eccdb::DesignPlacementStatus::kFixed);
       for (const auto port_id : ports) {
         const auto& port = physical.blockPin(port_id);
-        for (const auto rectangle : port.rectangles) {
-          const auto& shape = physical.blockPinRectangle(rectangle);
+        for (const auto& shape : port.rectangles) {
           IOPort wrapped;
           wrapped.set_layer_name(physical.layerInfo(shape.layer).name);
           wrapped.set_rect(shape.rectangle.ll_x, shape.rectangle.ll_y, shape.rectangle.ur_x, shape.rectangle.ur_y);
@@ -583,6 +605,7 @@ void EccdbFpSource::wrapDatabase(Database& database, bool use_macro_placement)
   });
   rebuildNativeMaps(database);
 }
+
 
 }  // namespace ifp
 

@@ -13,7 +13,6 @@
 #include "adapters/place/PlaceSession.h"
 #include "connectivity/ConnectivityService.h"
 #include "def/DefDesignImporter.h"
-#include "geometry/GeometryEditService.h"
 #include "instance/InstanceService.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
@@ -196,7 +195,6 @@ TEST_F(PlaceSessionTest, SizingAndBufferCommitsPublishBeforeConcurrentReads)
   auto& context = db->context();
   PublicationObserver observer{context};
   context.addObserver(observer);
-  GeometryEditService geometry_edits{context};
   PlaceSession peer(db, {.timing_model_only = true, .liberty_paths = {liberty.string()}, .work_dir = pattern});
   const auto check_commit = [&](const auto& mutate, const std::vector<float>& widths, std::size_t net_count, std::string_view sink_net) {
     const auto before_timing = peer.refreshTiming("incremental_sizing");
@@ -330,7 +328,7 @@ TEST_F(PlaceSessionTest, ChildBufferSinksMustBeASubsetOfTheParentBranch)
   auto& context = db->context();
   ConnectivityService connectivity(context);
   const auto output = [&](const char* name) {
-    const auto id = connectivity.createBlockTerm({.name = name, .direction = DesignIoPinDirection::kOutput});
+    const auto id = connectivity.createBlockTerm({.name = name, .direction = DesignBlockTermDirection::kOutput});
     connectivity.connect(id, signal);
     return id;
   };

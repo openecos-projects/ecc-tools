@@ -21,7 +21,7 @@ ECCDB_C_API eccdb_status_t eccdb_open_lef_verilog(uint32_t lef_count, const char
                                                   const char* top_or_null, eccdb_db_t** out_db);
 /* Partial masks load and validate the selected chunks at open. All provide
  * design metadata. NETLIST_ONLY also provides name lookups, and
- * VIEWER_FIRST_FRAME provides layers, saved overview tiles and viewer packs.
+ * VIEWER_FIRST_FRAME is a reserved legacy enum value.
  * Operations requiring native stores materialize them lazily. */
 ECCDB_C_API eccdb_status_t eccdb_open_binary_v3(const char* path, eccdb_load_mask_t load_mask, const char* tech_dep_or_null,
                                                 const char* lib_dep_or_null, eccdb_db_t** out_db);
@@ -34,7 +34,6 @@ ECCDB_C_API eccdb_status_t eccdb_write_abstract_lef(const eccdb_db_t* db, const 
 ECCDB_C_API eccdb_status_t eccdb_write_macro_tcl(const eccdb_db_t* db, const char* path);
 ECCDB_C_API eccdb_status_t eccdb_write_binary_v3(const eccdb_db_t* db, const char* path, eccdb_binary_domain_t domain_kind,
                                                  eccdb_binary_codec_t codec);
-ECCDB_C_API eccdb_status_t eccdb_render_thumbnail_png(const eccdb_db_t* db, const char* path, uint32_t width, uint32_t height);
 
 /* Warms read indexes. Calls on one database are serialized. */
 ECCDB_C_API eccdb_status_t eccdb_prepare_read_views(const eccdb_db_t* db);

@@ -104,6 +104,8 @@ test
 !src/operation/iCTS/test/data_manager/adapter/sdc/CMakeLists.txt
 !test/
 test/**
+!test/eccdb_python/
+!test/eccdb_python/test_eccdb_thread_options.py
 !test/conftest.py
 !test/native_scenarios.py
 !test/native/

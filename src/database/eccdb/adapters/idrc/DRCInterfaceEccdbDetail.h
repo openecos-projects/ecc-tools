@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 // Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
-
 #pragma once
-
+#include <cstddef>
 #include <cstdint>
 #include <entt/container/dense_map.hpp>
-
 #include "tech/TechStore.h"
-
 namespace eccdb {
 class DesignStore;
-}  // namespace eccdb
-
+}
 namespace idrc::eccdb_detail {
-
 struct EccdbLayerIndex
 {
   int32_t wrap_idx = -1;
@@ -63,7 +58,5 @@ class EccdbLayerTable
  private:
   entt::dense_map<uint32_t, EccdbLayerIndex> _by_entity;
 };
-
 void wrapTechnology(const eccdb::DesignStore& design, const eccdb::TechStore& tech, const EccdbLayerTable& layers);
-
 }  // namespace idrc::eccdb_detail

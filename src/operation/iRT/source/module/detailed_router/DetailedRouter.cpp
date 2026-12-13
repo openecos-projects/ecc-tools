@@ -142,7 +142,126 @@ DRModel DetailedRouter::initDRModel(bool resume)
     dr_net.set_connect_type(net.get_connect_type());
     dr_net.get_dr_pin_list().reserve(net.get_pin_list().size());
     for (Pin& pin : net.get_pin_list()) {
-      dr_net.get_dr_pin_list().emplace_back(&pin);
+      dr_net.get_dr_pin_list().emplace_back(pin);
+    }
+  }
+  dr_model.set_dr_net_list(dr_net_list);
+
+  Die& die = RTDM.getDatabase().get_die();
+  dr_model.get_curr_result().get_net_detailed_result_map() = RTDM.getDatabase().get_net_detailed_result_map();
+  dr_model.get_curr_result().get_net_detailed_patch_map() = RTDM.getDatabase().get_net_detailed_patch_map();
+  dr_model.get_curr_result().get_route_violation_list() = RTDM.getViolationList(die);
+  return dr_model;
+}
+
+bool DetailedRouter::routeDRModel(DRModel& dr_model)
+{
+  int32_t cost_unit = RTDM.getOnlyPitch();
+  double prefer_wire_unit = 1;
+  double non_prefer_wire_unit = 2.5 * prefer_wire_unit;
+  double off_track_wire_unit = 1 * prefer_wire_unit;
+  double bend_unit = 2 * prefer_wire_unit * cost_unit;
+  double via_unit = 2 * non_prefer_wire_unit * cost_unit;
+  double fixed_rect_unit = 8 * non_prefer_wire_unit * cost_unit;
+  double routed_rect_unit = 2 * non_prefer_wire_unit * cost_unit;
+  double violation_unit = 2 * non_prefer_wire_unit * cost_unit;
+  /**
+   * prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, size, offset, schedule_interval, fixed_rect_unit, routed_rect_unit,
+   * violation_unit, max_routed_times, max_candidate_patch_num, all_violation_update, reroute_clean_box
+   */
+  std::vector<DRIterParam> normal_param_list;
+  // clang-format off
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 12, 6, 2, fixed_rect_unit, routed_rect_unit, violation_unit, 9, 10);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 12, 0, 2, fixed_rect_unit, routed_rect_unit, violation_unit, 9, 10);
+
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 12, 0, 2, 2 * fixed_rect_unit, 2 * routed_rect_unit, 2 * violation_unit, 12, 10);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 12, 6, 2, 2 * fixed_rect_unit, 2 * routed_rect_unit, 2 * violation_unit, 12, 10);
+
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 12, 0, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 2 * violation_unit, 12, 10, true);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 12, 6, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 2 * violation_unit, 12, 10, true);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 6, 3, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 2 * violation_unit, 12, 10, false, true);
+
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 20, 0, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 8 * violation_unit, 12, 10);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 20, 10, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 8 * violation_unit, 12, 10);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 10, 5, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 8 * violation_unit, 12, 10, false, true);
+
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 20, 0, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 4 * violation_unit, 12, 10, true);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 20, 10, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 4 * violation_unit, 12, 10, true);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 10, 5, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 4 * violation_unit, 12, 10, false, true);
+
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 20, 0, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 8 * violation_unit, 12, 10);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 20, 10, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 8 * violation_unit, 12, 10);
+  normal_param_list.emplace_back(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 10, 5, 2, 4 * fixed_rect_unit, 4 * routed_rect_unit, 8 * violation_unit, 12, 10, false, true);
+  // clang-format on
+
+  DRIterParam repair_param_10(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 10, 0, 1, 4 * fixed_rect_unit,
+                              4 * routed_rect_unit, 4 * violation_unit, 12, 10, true);
+  DRIterParam repair_param_20(prefer_wire_unit, non_prefer_wire_unit, off_track_wire_unit, bend_unit, via_unit, 20, 0, 1, 4 * fixed_rect_unit,
+                              4 * routed_rect_unit, 4 * violation_unit, 12, 10, true);
+  std::vector<DRIterParam> final_repair_param_list;
+  final_repair_param_list.push_back(repair_param_10);
+  final_repair_param_list.push_back(repair_param_20);
+
+  constexpr int32_t kRepairAbortViolationLimit = 5000;
+  constexpr int32_t kFinalRepairViolationLimit = 100;
+  std::vector<DRStep> step_list;
+  int32_t normal_iter = 0;
+  for (DRIterParam& normal_param : normal_param_list) {
+    ++normal_iter;
+    step_list.push_back({false, normal_param, 0});
+    if (normal_iter == 7 || normal_iter == 10 || normal_iter == 13) {
+      step_list.push_back({true, repair_param_10, 100});
+    }
+  }
+  int32_t normal_iter_num = static_cast<int32_t>(normal_param_list.size());
+
+  int32_t step_iter = 0;
+  normal_iter = 0;
+  int32_t prev_violation_num = 0;
+  const bool replay_on = ecc::replay::enabled();
+  int32_t last_sampled_step = 0;
+  bool abort_routing = false;
+  for (DRStep& step : step_list) {
+    ++step_iter;
+    if (!step.is_repair) {
+      ++normal_iter;
+      const bool capture_replay = replay_on && (normal_iter == 1 || normal_iter == 2 || normal_iter == 4 || normal_iter == 8);
+      runNormalIteration(dr_model, step.iter_param, normal_iter, normal_iter_num, step_iter, capture_replay);
+      if (capture_replay) {
+        last_sampled_step = step_iter;
+      }
+
+      int32_t curr_violation_num = getRouteViolationNum(dr_model);
+      if (9 <= normal_iter && prev_violation_num + 1000 < curr_violation_num) {
+        RTLOG.warn(Loc::current(), "***** Violations increased by more than 1000 in normal iteration ", normal_iter, ", stop iterating *****");
+        abort_routing = true;
+        break;
+      }
+      prev_violation_num = curr_violation_num;
+
+      dr_model.set_initial_routing(false);
+      if (stopIteration(dr_model)) {
+        break;
+      }
+      continue;
+    }
+
+    int32_t violation_num = getRouteViolationNum(dr_model);
+    if (violation_num > kRepairAbortViolationLimit) {
+      RTLOG.warn(Loc::current(), "Stopping DR before repair after normal iteration ", normal_iter, ", violation_num=", violation_num,
+                 " exceeds ", kRepairAbortViolationLimit);
+      abort_routing = true;
+      break;
+    }
+    if (violation_num == 0 || violation_num >= step.max_violation_num) {
+      RTLOG.info(Loc::current(), "Skip repair after normal_iter=", normal_iter, " violation_num=", violation_num, " limit=", step.max_violation_num);
+      continue;
+    }
+    runRepairIteration(dr_model, step.iter_param, step_iter);
+    updateBestResult(dr_model);
+
+    if (stopIteration(dr_model)) {
+      break;
     }
   }
   dr_model.set_dr_net_list(std::move(dr_net_list));
@@ -154,7 +273,46 @@ DRModel DetailedRouter::initDRModel(bool resume)
     dr_model.get_curr_result().get_net_detailed_patch_map() = std::move(db.get_net_detailed_patch_map());
     dr_model.get_curr_result().get_route_violation_list() = RTDM.getViolationList(db.get_die());
   }
-  return dr_model;
+  reportDetourStat(dr_model, "DR final");
+  captureReplay(dr_model, "detailed_route_final");
+  uploadDRModel(dr_model);
+  return !abort_routing;
+}
+
+void DetailedRouter::runNormalIteration(DRModel& dr_model, DRIterParam& iter_param, int32_t normal_iter, int32_t normal_iter_num, int32_t step_iter,
+                                        bool capture_replay)
+{
+  Monitor monitor;
+  RTLOG.info(Loc::current(), "***** Begin normal iteration ", normal_iter, "/", normal_iter_num, "(", RTUTIL.getPercentage(normal_iter, normal_iter_num), ") *****");
+
+  // debugPlotDRModel(dr_model, "before");
+  setDRIterParam(dr_model, step_iter, iter_param);
+
+  initDRBoxMap(dr_model);
+  buildBoxSchedule(dr_model);
+  pruneAbnormalPatch(dr_model);
+  splitNetResult(dr_model);
+  // debugPlotDRModel(dr_model, "middle");
+  routeDRBoxMap(dr_model);
+  updateDRModel(dr_model);
+  updateNetResult(dr_model);
+  updateNetPatch(dr_model);
+  updateViolation(dr_model);
+  auto replay_regions = capture_replay ? replayRegions(dr_model) : nlohmann::json{};
+  freeDRBoxMap(dr_model);
+  patchFinalMinArea(dr_model);
+  updateBestResult(dr_model);
+  // debugPlotDRModel(dr_model, "after");
+  updateSummary(dr_model);
+  printSummary(dr_model);
+  outputNetCSV(dr_model);
+  outputViolationCSV(dr_model);
+
+  RTLOG.info(Loc::current(), "***** End normal iteration ", normal_iter, "/", normal_iter_num, "(", RTUTIL.getPercentage(normal_iter, normal_iter_num), ")",
+             monitor.getStatsInfo(), " *****");
+  if (capture_replay) {
+    captureReplay(dr_model, "detailed_route_iteration", std::move(replay_regions));
+  }
 }
 
 void DetailedRouter::setDRIterParam(DRModel& dr_model, int32_t iter, DRIterParam& dr_iter_param)

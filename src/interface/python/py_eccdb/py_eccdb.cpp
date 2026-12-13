@@ -13,6 +13,7 @@ void register_eccdb(pybind11::module_& module)
   sdk_module.attr("NATIVE_DEF_GZIP") = true;
   sdk_module.attr("NATIVE_THREAD_OVERRIDES") = true;
   sdk_module.attr("GDS_EXPORT_REPORT") = true;
+  sdk_module.attr("GDS_TRANSITIVE_LIBRARY_MERGE") = true;
   sdk::DatabaseClass database(sdk_module, "Database");
   sdk::bindCoreTypes(sdk_module, database);
   sdk::bindTechLib(sdk_module, database);

@@ -153,16 +153,6 @@ impl Database {
         })
     }
 
-    pub fn render_thumbnail_png(
-        &self,
-        path: impl AsRef<Path>,
-        width: u32,
-        height: u32,
-    ) -> Result<()> {
-        let path = c_path(path.as_ref())?;
-        // SAFETY: The handle and NUL-terminated path are live for the call.
-        check(unsafe { sys::eccdb_render_thumbnail_png(self.raw, path.as_ptr(), width, height) })
-    }
 
     pub fn prepare_read_views(&self) -> Result<()> {
         // SAFETY: self owns a live database handle on the calling thread.

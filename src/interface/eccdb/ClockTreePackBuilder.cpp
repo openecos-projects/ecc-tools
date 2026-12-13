@@ -16,6 +16,7 @@
 #include "CTSAPI.hh"
 #include "ClockTreeData.hpp"
 #include "service/geometry/PhysicalDesignService.h"
+#include "storage/design/DesignStore.h"
 
 namespace ecc::scripting {
 namespace {
@@ -42,6 +43,7 @@ uint8_t transition(std::string_view name)
 
 std::optional<Point> pinPosition(const PhysicalDesignService& physical, std::string_view instance, std::string_view pin)
 {
+  const auto& netlist = physical.design().netlistStorage();
   int64_t x = 0;
   int64_t y = 0;
   int64_t count = 0;
@@ -58,7 +60,7 @@ std::optional<Point> pinPosition(const PhysicalDesignService& physical, std::str
                                             }};
   std::optional<Point> origin;
   if (instance.empty()) {
-    if (const auto term = physical.findBlockTerm(pin)) {
+    if (const auto term = netlist.findBlockTerm(pin)) {
       physical.forEachBlockPin(term, [&](DesignBlockPinId id, const DesignBlockPin& block_pin) {
         if (block_pin.placement_status == DesignPlacementStatus::kUnplaced)
           return;
@@ -66,9 +68,9 @@ std::optional<Point> pinPosition(const PhysicalDesignService& physical, std::str
         physical.forEachBlockPinGeometry(id, visitor);
       });
     }
-  } else if (const auto id = physical.findInstance(instance); id && physical.isPlaced(id)) {
+  } else if (const auto id = netlist.findInstance(instance); id && physical.isPlaced(id)) {
     origin = physical.instance(id).origin;
-    if (const auto term = physical.findInstanceTerm(id, pin)) {
+    if (const auto term = netlist.findInstanceTerm(id, pin)) {
       physical.forEachPlacedInstancePinGeometry(term, visitor);
     }
   }
@@ -445,7 +447,7 @@ std::unique_ptr<eccdb::ClockTreePack> buildTopologyClockTreePack(const DatabaseC
     std::optional<uint32_t> port;
     physical.forEachNetPin(
         id, {.instance_pin =
-                 [&](DesignInstancePinId, const DesignInstancePin&, const DesignInstance& inst, const LibraryMasterTerm& term) {
+                 [&](DesignInstanceTermId, const DesignInstanceTerm&, const DesignInstance& inst, const LibraryMasterTerm& term) {
                    using enum LibraryMasterTermDirection;
                    const auto index = static_cast<uint32_t>(pins.size());
                    const bool output = term.direction == kOutput || term.direction == kOutputTriState || term.direction == kInOut;
@@ -457,8 +459,8 @@ std::unique_ptr<eccdb::ClockTreePack> buildTopologyClockTreePack(const DatabaseC
                                    term.use == LibraryMasterTermUse::kClock});
                  },
              .io_pin =
-                 [&](DesignIoPinId, const DesignIoPin& pin) {
-                   const bool input = pin.direction == DesignIoPinDirection::kInput || pin.direction == DesignIoPinDirection::kInOut;
+                 [&](DesignBlockTermId, const DesignBlockTerm& pin) {
+                   const bool input = pin.direction == DesignBlockTermDirection::kInput || pin.direction == DesignBlockTermDirection::kInOut;
                    if (!port || (input && !pins[*port].input))
                      port = pins.size();
                    pins.push_back({{}, pin.name, {}, input, false, true});
@@ -479,7 +481,7 @@ std::unique_ptr<eccdb::ClockTreePack> buildTopologyClockTreePack(const DatabaseC
       for (const auto output : indices) {
         if (input == output || !pins[output].output)
           continue;
-        edges.push_back({input, output, {}, true, role == "inverter", static_cast<uint64_t>(physical.findInstance(instance).packed())});
+        edges.push_back({input, output, {}, true, role == "inverter", static_cast<uint64_t>(physical.design().netlistStorage().findInstance(instance).packed())});
         propagates[input] = true;
       }
     }

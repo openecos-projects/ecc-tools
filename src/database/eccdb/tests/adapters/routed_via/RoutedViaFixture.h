@@ -42,9 +42,26 @@ class RoutedViaFixture : public testing::Test
                 .step_x = power ? 300 : 0, .step_y = power ? 400 : 0}}}, attrs));
   }
 
+  DesignNetId addSpecialNetSourceGeometry()
+  {
+    auto& routing = design.routingStorage();
+    const auto net = design.netlistStorage().findSpecialNet("VDD");
+    const auto bottom = TechRoutingLayerId{tech.findLayer("M1").entity()};
+    const auto top = TechRoutingLayerId{tech.findLayer("M2").entity()};
+    static_cast<void>(routing.appendNetShape(net, DesignNetRectangle{
+        .layer = bottom, .rectangle = {0, 0, 100, 20}, .route_status = DesignWireStatus::kFixed,
+        .flags = DesignNetGeometryFlag::kHasMask, .mask = 1}));
+    static_cast<void>(routing.appendNetShape(net, DesignNetPolygon{
+        .layer = top, .points = {{2000, 0}, {2040, 0}, {2040, 20}, {2020, 20}, {2020, 60}, {2000, 60}}}));
+    static_cast<void>(routing.appendNetShape(net, DesignNetVia{
+        .design_via = routing.findVia("MULTICUT"), .origins = {{1000, 2000}, {1300, 2400}},
+        .orientation = DesignOrientation::kW, .route_status = DesignWireStatus::kCover}));
+    return net;
+  }
+
   TechStore tech;
   LibraryStore library{tech.techRegistry()};
-  DesignStore design{tech.techRegistry(), library.libraryRegistry(), &tech.geometryRegistry()};
+  DesignStore design{tech.techRegistry(), library.libraryRegistry()};
   DatabaseContext context{tech, library, design};
 };
 

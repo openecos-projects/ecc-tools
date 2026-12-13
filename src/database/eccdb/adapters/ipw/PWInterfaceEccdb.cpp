@@ -53,15 +53,15 @@ namespace {
   }
 }
 
-[[nodiscard]] PinDirection toDirection(const eccdb::DesignIoPinDirection direction)
+[[nodiscard]] PinDirection toDirection(const eccdb::DesignBlockTermDirection direction)
 {
   switch (direction) {
-    case eccdb::DesignIoPinDirection::kInput:
+    case eccdb::DesignBlockTermDirection::kInput:
       return PinDirection::kInput;
-    case eccdb::DesignIoPinDirection::kOutput:
+    case eccdb::DesignBlockTermDirection::kOutput:
       return PinDirection::kOutput;
-    case eccdb::DesignIoPinDirection::kInOut:
-    case eccdb::DesignIoPinDirection::kFeedThru:
+    case eccdb::DesignBlockTermDirection::kInOut:
+    case eccdb::DesignBlockTermDirection::kFeedThru:
       return PinDirection::kInout;
     default:
       return PinDirection::kNone;
@@ -120,7 +120,7 @@ class SpefPowerNameIndex
 
   [[nodiscard]] std::string ioPinName(const std::string_view raw_name) const { return projectAtomic(raw_name, _pin_names); }
 
-  [[nodiscard]] SpefSpellingMatch instancePin(const std::string_view raw_instance, const std::string_view raw_term) const
+  [[nodiscard]] SpefSpellingMatch instanceTerm(const std::string_view raw_instance, const std::string_view raw_term) const
   {
     if (_pin_names.empty()) {
       return SpefSpellingMatch::kUnmatched;
@@ -237,7 +237,7 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
       if (!isSignal(term.use)) {
         continue;
       }
-      const auto match = spef_names.instancePin(source.name, term.name);
+      const auto match = spef_names.instanceTerm(source.name, term.name);
       has_exact_spef_pin |= match == SpefSpellingMatch::kExact;
       has_decoded_spef_pin |= match == SpefSpellingMatch::kDecoded;
     }
@@ -268,7 +268,7 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
       if (!isSignal(term.use)) {
         continue;
       }
-      const auto match = spef_names.instancePin(source.name, term.name);
+      const auto match = spef_names.instanceTerm(source.name, term.name);
       const auto pin_name = match == SpefSpellingMatch::kDecoded ? decodeSpefEscapes(term.name) : term.name;
       const auto full_name = instance_name + ":" + pin_name;
       const auto raw_full_name = source.name + ":" + term.name;
@@ -286,7 +286,7 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
     }
   });
 
-  netlist.forEachIoPin([&](const auto pin_id, const auto& source) {
+  netlist.forEachBlockTerm([&](const auto pin_id, const auto& source) {
     if (!isSignal(source.use)) {
       return;
     }
@@ -316,13 +316,13 @@ void populateDatabaseFromEccdb(PWInterface& interface, eccdb::DatabaseContext& c
     // instance pins. iPW's graph builder uses this order for multi-driver
     // resolution, so PhysicalDesignService's generic instance-first visitor
     // is not appropriate at this boundary.
-    for (const auto pin_id : netlist.ioPins(net_id)) {
+    for (const auto pin_id : netlist.blockTerms(net_id)) {
       const auto name = io_pin_names.find(static_cast<uint64_t>(pin_id.packed()));
       if (name != io_pin_names.end()) {
         appendUnique(target, name->second);
       }
     }
-    netlist.forEachConnectedInstancePin(net_id, [&](const auto pin_id) {
+    netlist.forEachConnectedInstanceTerm(net_id, [&](const auto pin_id) {
       const auto name = instance_pin_names.find(static_cast<uint64_t>(pin_id.packed()));
       if (name != instance_pin_names.end()) {
         appendUnique(target, name->second);

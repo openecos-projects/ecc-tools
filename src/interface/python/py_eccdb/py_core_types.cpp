@@ -19,15 +19,6 @@ ChipSession& Database::session()
   return *_session;
 }
 
-GeometryEditService& Database::editor()
-{
-  auto& ctx = context();
-  if (!_editor) {
-    _editor = std::make_unique<GeometryEditService>(ctx);
-  }
-  return *_editor;
-}
-
 void Database::checkAccess() const
 {
   if (_rollback && _transaction_owner != std::this_thread::get_id()) {
@@ -44,7 +35,6 @@ uint64_t Database::revision() const
 void Database::replace(std::unique_ptr<ChipSession> next)
 {
   _revision = revision() + 1;
-  _editor.reset();
   _session = std::move(next);
 }
 
@@ -70,7 +60,6 @@ void Database::finish(bool rollback)
 void Database::abandon() noexcept
 {
   _revision += _session->context().revision();
-  _editor.reset();
   _session = std::move(_rollback);
 }
 
@@ -143,6 +132,7 @@ void bindCoreTypes(py::module_& module, DatabaseClass& db)
       .value("kGlobalOnly", M::kGlobalOnly)
       .value("kNetlistOnly", M::kNetlistOnly)
       .value("kViewerFirstFrame", M::kViewerFirstFrame)
+      .value("kNativeDesign", M::kNativeDesign)
       .value("kFull", M::kFull);
   using C = v3::BinaryCodec;
   module.def("available_binary_codec", &v3::BinaryV3Writer::availableCodec);

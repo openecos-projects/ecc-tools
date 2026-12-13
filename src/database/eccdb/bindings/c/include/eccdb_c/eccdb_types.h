@@ -30,8 +30,6 @@ typedef struct eccdb_db eccdb_db_t;
 typedef struct eccdb_tx eccdb_tx_t;
 typedef struct eccdb_edit_session eccdb_edit_session_t;
 typedef struct eccdb_placement_batch eccdb_placement_batch_t;
-typedef struct eccdb_geom_payload_batch eccdb_geom_payload_batch_t;
-typedef struct eccdb_overview_batch eccdb_overview_batch_t;
 typedef struct eccdb_instance_view_batch eccdb_instance_view_batch_t;
 
 /* IDs are database-local. A zero cookie is invalid. */
@@ -43,10 +41,6 @@ typedef struct
 {
   uint64_t raw, db_cookie;
 } eccdb_net_id_t;
-typedef struct
-{
-  uint64_t raw, db_cookie;
-} eccdb_shape_id_t;
 typedef struct
 {
   uint64_t raw, db_cookie;

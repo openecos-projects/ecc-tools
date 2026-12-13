@@ -27,7 +27,7 @@ eccdb_status_t clockSlice(const eccdb_db_t* key, uint64_t first, uint32_t count,
 {
   return withDb(key, [&](Db& db) {
     require(count == 0 || out, "clock tree output pointer is null");
-    const auto* pack = db.readPacks().findPack<ClockTreePack>();
+    const auto* pack = db.chip().findPack<ClockTreePack>();
     const uint64_t size = pack ? (pack->*member).size() : 0;
     found(first <= size && count <= size - first, "clock tree slice is out of range");
     if (!count)
@@ -50,7 +50,7 @@ eccdb_status_t clockSlice(const eccdb_db_t* key, uint64_t first, uint32_t count,
 eccdb_status_t eccdb_drc_pack_count(const eccdb_db_t* key, uint32_t* out)
 {
   return withDb(key, [&](Db& db) {
-    const auto* pack = db.readPacks().findPack<SignoffDrcPack>();
+    const auto* pack = db.chip().findPack<SignoffDrcPack>();
     output(out) = pack ? count32(pack->violations.size()) : 0;
   });
 }
@@ -58,7 +58,7 @@ eccdb_status_t eccdb_drc_pack_count(const eccdb_db_t* key, uint32_t* out)
 eccdb_status_t eccdb_drc_pack_get(const eccdb_db_t* key, uint32_t index, eccdb_drc_violation_t* out)
 {
   return withDb(key, [&](Db& db) {
-    const auto& chip = db.readPacks();
+    const auto& chip = db.chip();
     const auto* pack = chip.findPack<SignoffDrcPack>();
     found(pack, "DRC pack is unavailable");
     const auto& row = pack->violations.at(index);
@@ -109,7 +109,7 @@ eccdb_status_t eccdb_clock_tree_pack_summary(const eccdb_db_t* key, eccdb_clock_
   return withDb(key, [&](Db& db) {
     auto& summary = output(out);
     summary = {};
-    if (const auto* pack = db.readPacks().findPack<ClockTreePack>()) {
+    if (const auto* pack = db.chip().findPack<ClockTreePack>()) {
       const auto& meta = pack->meta;
       summary
           = {meta.schema_version, meta.dbu_per_micron, meta.stage,         meta.status,        meta.analysis_source, meta.flags,

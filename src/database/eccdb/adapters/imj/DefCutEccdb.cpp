@@ -5,15 +5,16 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #include "DCModel.hpp"
 #include "DEFCutter.hpp"
 #include "design/DesignStore.h"
-#include "geometry/PolygonRectDecomposer.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "service/connectivity/ConnectivityService.h"
 #include "service/context/DatabaseContext.h"
 #include "service/floorplan/FloorplanService.h"
-#include "service/geometry/GeometryEditService.h"
+#include "service/fill/FillService.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/instance/InstanceService.h"
 #include "service/routing/RoutingService.h"
@@ -43,12 +44,12 @@ imj::DCPinType pinType(Direction direction)
   }
 }
 
-DesignIoPinDirection ioDirection(imj::DCPinType type)
+DesignBlockTermDirection ioDirection(imj::DCPinType type)
 {
   switch (type) {
-    case imj::DCPinType::kInput: return DesignIoPinDirection::kInput;
-    case imj::DCPinType::kOutput: return DesignIoPinDirection::kOutput;
-    default: return DesignIoPinDirection::kInOut;
+    case imj::DCPinType::kInput: return DesignBlockTermDirection::kInput;
+    case imj::DCPinType::kOutput: return DesignBlockTermDirection::kOutput;
+    default: return DesignBlockTermDirection::kInOut;
   }
 }
 
@@ -98,7 +99,7 @@ class CutSource final : public imj::DCDesignSource
   std::vector<DesignRegionId> _regions;
   std::vector<DesignBlockageId> _blockages;
   std::vector<DesignWireId> _original_wires;
-  std::vector<GeometryShapeId> _special_geometry;
+  std::vector<std::pair<DesignNetId, DesignNetShapeId>> _special_geometry;
   std::vector<RouteOrigin> _route_origins;
   std::unordered_map<uint64_t, int32_t> _instance_index;
   std::unordered_map<uint64_t, int32_t> _port_index;
@@ -124,14 +125,14 @@ void CutSource::wrapGrid(imj::DCModel& model)
     grid.get_count()[index] = count;
     grid.get_step()[index] = step;
   };
-  _physical.forEachTrackGrid([&](auto id, const auto& track) {
+  _design.floorplanStorage().forEachTrackGrid([&](auto id, const auto& track) {
     auto& grid = model.get_track_list().emplace_back();
     grid.set_source_idx(_tracks.size());
     _tracks.push_back(id);
     set_grid(grid, track.axis, track.start, track.track_count, track.step);
     for (const auto layer : track.layers) grid.layers.push_back(_physical.layerInfo(TechLayerId{layer.entity()}).name);
   });
-  _physical.forEachGCellGrid([&](auto id, const auto& gcell) {
+  _design.floorplanStorage().forEachGCellGrid([&](auto id, const auto& gcell) {
     auto& grid = model.get_gcell_list().emplace_back();
     grid.set_source_idx(_gcells.size());
     _gcells.push_back(id);
@@ -203,23 +204,25 @@ void CutSource::wrapObjects(imj::DCModel& model)
     object.set_source_idx(_blockages.size());
     _blockages.push_back(id);
     const auto& blockage = constraints.blockage(id);
-    for (const auto shape : blockage.rectangles) object.get_rect_list().push_back(wrapRect(constraints.blockageRectangle(shape)));
-    for (const auto shape : blockage.polygons) {
-      for (const auto rect : decomposePolygonToRectangles(constraints.blockagePolygon(shape))) object.get_rect_list().push_back(wrapRect(rect));
+    for (const auto rectangle : blockage.geometry.rects) object.get_rect_list().push_back(wrapRect(rectangle));
+    for (const auto& polygon : blockage.geometry.polygons) {
+      for (const auto rect : decomposePolygonToRectangles(polygon.points)) object.get_rect_list().push_back(wrapRect(rect));
     }
   }
   for (const auto id : constraints.regions()) {
     auto& object = model.get_region_list().emplace_back();
     object.set_source_idx(_regions.size());
     _regions.push_back(id);
-    for (const auto shape : constraints.region(id).rectangles) object.get_rect_list().push_back(wrapRect(constraints.regionRectangle(shape)));
+    for (const auto rectangle : constraints.region(id).rectangles) object.get_rect_list().push_back(wrapRect(rectangle));
   }
   const auto& fills = _design.fillStorage();
   for (const auto id : fills.fills()) {
+    const auto& fill = fills.fill(id);
+    if (fill.geometry.rects.empty()) continue;
     auto& object = model.get_fill_list().emplace_back();
     object.set_source_idx(_fills.size());
     _fills.push_back(id);
-    for (const auto shape : fills.fill(id).rectangles) object.get_rect_list().push_back(wrapRect(fills.rectangle(shape)));
+    for (const auto rectangle : fill.geometry.rects) object.get_rect_list().push_back(wrapRect(rectangle));
   }
 }
 
@@ -243,7 +246,7 @@ void CutSource::wrapNet(imj::DCModel& model, DesignNetId id, const DesignNet& va
           _physical.forEachPlacedInstancePinGeometry(pin_id, pinShapes(connection.get_shape_list()));
         }
         std::vector<imj::DCLayerRect> local_shapes;
-        for (auto port : _physical.masterPins(pin.master_term)) {
+        for (auto port : _physical.masterPorts(pin.master_term)) {
           _physical.forEachMasterPinGeometry(port, pinShapes(local_shapes));
         }
         for (const auto& shape : local_shapes) connection.get_layer_name_set().insert(shape.get_layer_name());
@@ -263,7 +266,8 @@ void CutSource::wrapNet(imj::DCModel& model, DesignNetId id, const DesignNet& va
 void CutSource::wrapRoutes(imj::DCNet& net, DesignNetId id)
 {
   const auto& storage = _design.routingStorage();
-  _physical.forEachNetWire(id, [&](auto wire, const auto&) { _original_wires.push_back(wire); });
+  const auto wires = storage.wireIds(id);
+  _original_wires.insert(_original_wires.end(), wires.begin(), wires.end());
   const auto add_route = [&](TechLayerId layer, Rect rect, RouteOrigin origin) -> imj::DCRoute& {
     auto& route = net.get_route_list().emplace_back();
     route.set_segment_idx(_route_origins.size());
@@ -272,9 +276,9 @@ void CutSource::wrapRoutes(imj::DCNet& net, DesignNetId id)
     route.set_rect(wrapRect(rect));
     return route;
   };
-  _physical.forEachNetWireShape(id, [&](auto wire, const auto&, auto shape_id, const auto& shape, const auto*) {
+  _design.routingStorage().forEachNetWireShape(id, [&](auto wire, const auto&, auto shape_id, const auto& shape, const auto*) {
     if (std::holds_alternative<DesignRoutePoint>(shape.geometry)) return;
-    auto& route = add_route(TechLayerId{shape.layer.entity()}, _physical.routeShapeBounds(shape_id), {.wire = wire, .shape = shape_id});
+    auto& route = add_route(TechLayerId{shape.layer.entity()}, storage.shapeBoundingBox(shape_id), {.wire = wire, .shape = shape_id});
     if (std::holds_alternative<DesignRouteVia>(shape.geometry)) {
       route.set_via_idx(0);
       static_cast<void>(storage.forEachViaLayerBounds(shape_id, [&](auto layer, auto bounds) {
@@ -282,10 +286,8 @@ void CutSource::wrapRoutes(imj::DCNet& net, DesignNetId id)
       }));
     }
   });
-  if (const auto* geometry = storage.netGeometry(id)) {
-    _special_geometry.insert(_special_geometry.end(), geometry->shapes.begin(), geometry->shapes.end());
-  }
-  _physical.forEachNetGeometry(id, {
+  for (const auto& shape : storage.netShapes(id)) _special_geometry.emplace_back(id, shape.id);
+  _design.routingStorage().forEachNetGeometry(id, {
       .rectangle = [&](const auto& value) {
         add_route(TechLayerId{value.layer.entity()}, value.rectangle, {.special_rectangle = value});
       },
@@ -360,8 +362,7 @@ void CutSource::appendIOObstacles(const imj::DCModel& model, imj::DCObstacleMap&
 void CutSource::commitRouting(const imj::DCModel& model)
 {
   std::map<uint64_t, DesignWireId> wires;
-  std::vector<GeometryShapeId> created;
-  GeometryEditService geometry(_context);
+  std::vector<std::pair<DesignNetId, DesignNetShapeId>> created;
   try {
     for (const auto& net : model.get_net_list()) {
       if (!net.get_retained()) continue;
@@ -370,10 +371,11 @@ void CutSource::commitRouting(const imj::DCModel& model)
         if (!item.get_retained()) continue;
         const auto& source = _route_origins.at(item.get_segment_idx());
         if (item.get_via_idx() >= 0 && !source.wire) {
-          created.push_back(_design.geometryStorage().appendNetShape(target, source.special_via));
+          auto& record = created.emplace_back(target, DesignNetShapeId{});
+          record.second = _design.routingStorage().appendNetShape(target, source.special_via);
           continue;
         }
-        const auto layer = TechRoutingLayerId{_physical.findLayer(item.get_layer_name()).entity()};
+        const auto layer = TechRoutingLayerId{_physical.tech().findLayer(item.get_layer_name()).entity()};
         const auto rect = unwrapRect(item.get_rect());
         if (item.get_via_idx() < 0 && net.get_is_special()) {
           auto value = source.special_rectangle;
@@ -384,7 +386,8 @@ void CutSource::commitRouting(const imj::DCModel& model)
           }
           value.layer = layer;
           value.rectangle = rect;
-          created.push_back(_design.geometryStorage().appendNetShape(target, std::move(value)));
+          auto& record = created.emplace_back(target, DesignNetShapeId{});
+          record.second = _design.routingStorage().appendNetShape(target, std::move(value));
           continue;
         }
         const auto [wire, insert] = wires.try_emplace(source.wire.packed());
@@ -404,12 +407,12 @@ void CutSource::commitRouting(const imj::DCModel& model)
       }
     }
   } catch (...) {
-    for (const auto id : created) static_cast<void>(geometry.destroyShape(id.packed()));
+    for (const auto& [net, id] : created) static_cast<void>(_routing.destroyNetShape(net, id));
     for (const auto& [old, id] : wires) if (id) static_cast<void>(_routing.destroyWire(id));
     throw;
   }
   for (const auto id : _original_wires) static_cast<void>(_routing.destroyWire(id));
-  for (const auto id : _special_geometry) static_cast<void>(geometry.destroyShape(id.packed()));
+  for (const auto& [net, id] : _special_geometry) static_cast<void>(_routing.destroyNetShape(net, id));
 }
 
 void CutSource::commitPins(const imj::DCModel& model)
@@ -422,13 +425,13 @@ void CutSource::commitPins(const imj::DCModel& model)
   for (const auto& pin : model.get_cut_pin_list()) {
     const auto& net = model.get_net_list().at(pin.get_net_idx());
     const auto net_id = _nets.at(net.get_source_idx());
-    std::vector<DesignBlockPinInput> ports;
+    std::vector<DesignBlockPin> ports;
     for (const auto& shape : pin.get_shape_list()) {
       const auto rect = unwrapRect(shape.get_rect());
       const Point origin{rect.ll_x, rect.ll_y};
-      ports.push_back({.flags = DesignIoPinPortFlag::kExplicit | DesignIoPinPortFlag::kHasPlacement,
+      ports.push_back({.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
                        .placement_status = DesignPlacementStatus::kFixed, .origin = origin,
-                       .rectangles = {{.layer = _physical.findLayer(shape.get_layer_name()),
+                       .rectangles = {{.layer = _physical.tech().findLayer(shape.get_layer_name()),
                                         .rectangle = {0, 0, rect.ur_x - rect.ll_x, rect.ur_y - rect.ll_y}}}});
     }
     if (pin.get_source_idx() >= 0) {
@@ -493,10 +496,10 @@ void CutSource::commitConstraints(const imj::DCModel& model)
       continue;
     }
     const auto& source = store.blockage(id);
-    DesignBlockageInput value{.kind = source.kind, .flags = source.flags, .layer = source.layer,
+    DesignBlockage value{.kind = source.kind, .flags = source.flags, .layer = source.layer,
                              .component = source.component, .partial = source.partial, .spacing = source.spacing,
                              .design_rule_width = source.design_rule_width, .mask = source.mask};
-    for (const auto& rect : object.get_rect_list()) value.rectangles.push_back(unwrapRect(rect));
+    for (const auto& rect : object.get_rect_list()) value.geometry.rects.push_back(unwrapRect(rect));
     store.updateBlockage(id, std::move(value));
   }
   for (const auto& object : model.get_region_list()) {
@@ -518,27 +521,57 @@ void CutSource::commitConstraints(const imj::DCModel& model)
       continue;
     }
     const auto& source = store.region(id);
-    DesignRegionInput value{.name = source.name, .type = source.type};
+    DesignRegion value{.name = source.name, .type = source.type};
     for (const auto& rect : object.get_rect_list()) value.rectangles.push_back(unwrapRect(rect));
     store.updateRegion(id, std::move(value));
   }
-  GeometryEditService geometry(_context);
+  FillService fill_service(_context);
   auto& fills = _design.fillStorage();
   for (const auto& object : model.get_fill_list()) {
     const auto id = _fills.at(object.get_source_idx());
-    if (!object.get_retained()) {
-      static_cast<void>(geometry.destroyFill(id));
+    auto fill = fills.fill(id);
+    if (!object.get_retained() && fill.geometry.polygons.empty()) {
+      static_cast<void>(fill_service.destroyFill(id));
       continue;
     }
-    const auto& source = fills.fill(id);
-    DesignFillInput fill{.layer = source.layer, .flags = source.flags, .mask = source.mask};
-    for (const auto& rect : object.get_rect_list()) fill.rectangles.push_back(unwrapRect(rect));
-    geometry.updateFill(id, std::move(fill));
+    fill.geometry.rects.clear();
+    if (object.get_retained()) {
+      for (const auto& rect : object.get_rect_list()) fill.geometry.rects.push_back(unwrapRect(rect));
+    }
+    fill_service.updateFill(id, std::move(fill));
   }
+
 }
 
 void CutSource::cutDefExtensions(const imj::DCRect& die)
 {
+  FillService fill_service(_context);
+  auto& fills = _design.fillStorage();
+  for (const auto id : fills.fills()) {
+    auto fill = fills.fill(id);
+    if (fill.isVia()) {
+      std::erase_if(fill.origins, [&](Point origin) {
+        return !die.contains(wrapRect(_design.routingStorage().viaPlacementBounds(
+            fill.tech_via, fill.design_via, origin, DesignOrientation::kN)));
+      });
+    } else if (!fill.geometry.polygons.empty()) {
+      std::vector<Polygon> pieces;
+      for (const auto& polygon : fill.geometry.polygons) {
+        for (const auto rect : decomposePolygonToRectangles(polygon.points)) {
+          const auto part = die.intersect(wrapRect(rect));
+          if (part.isValid()) pieces.push_back(Polygon{boundary(unwrapRect(part))});
+        }
+      }
+      fill.geometry.polygons = std::move(pieces);
+    } else {
+      continue;
+    }
+    if (fill.origins.empty() && fill.geometry.empty()) {
+      static_cast<void>(fill_service.destroyFill(id));
+    } else {
+      fill_service.updateFill(id, std::move(fill));
+    }
+  }
   auto& store = _design.floorplanStorage();
   if (!store.defExtensions()) return;
   auto& extensions = store.editDefExtensions();
@@ -549,34 +582,17 @@ void CutSource::cutDefExtensions(const imj::DCRect& die)
       const auto part = clipped(rect);
       if (part.isValid()) retained.push_back(unwrapRect(part));
     };
-    for (const auto rect : slot.rectangles) keep(rect);
-    for (const auto& polygon : slot.polygons) {
-      for (const auto rect : decomposePolygonToRectangles(polygon)) keep(rect);
+    for (const auto rect : slot.geometry.rects) keep(rect);
+    for (const auto& polygon : slot.geometry.polygons) {
+      for (const auto rect : decomposePolygonToRectangles(polygon.points)) keep(rect);
     }
-    slot.rectangles = std::move(retained);
-    slot.polygons.clear();
+    slot.geometry.rects = std::move(retained);
+    slot.geometry.polygons.clear();
   }
-  std::erase_if(extensions.slots, [](const auto& slot) { return slot.rectangles.empty(); });
-  for (auto& fill : extensions.polygon_fills) {
-    std::vector<std::vector<Point>> pieces;
-    for (const auto& polygon : fill.geometry.polygons) {
-      for (const auto rect : decomposePolygonToRectangles(polygon)) {
-        const auto part = clipped(rect);
-        if (part.isValid()) pieces.push_back(boundary(unwrapRect(part)));
-      }
-    }
-    fill.geometry.polygons = std::move(pieces);
-  }
-  std::erase_if(extensions.polygon_fills, [](const auto& fill) { return fill.geometry.polygons.empty(); });
-  for (auto& fill : extensions.via_fills) {
-    std::erase_if(fill.origins, [&](Point origin) {
-      return !die.contains(wrapRect(_design.routingStorage().viaPlacementBounds(
-          fill.tech_via, fill.design_via, origin, DesignOrientation::kN)));
-    });
-  }
-  std::erase_if(extensions.via_fills, [](const auto& fill) { return fill.origins.empty(); });
+  std::erase_if(extensions.slots, [](const auto& slot) { return slot.geometry.rects.empty(); });
+  const auto& netlist = _design.netlistStorage();
   std::erase_if(extensions.pin_properties, [&](const auto& pin) {
-    return pin.instance == "PIN" ? !_physical.findBlockTerm(pin.pin) : !_physical.findInstance(pin.instance);
+    return pin.instance == "PIN" ? !netlist.findBlockTerm(pin.pin) : !netlist.findInstance(pin.instance);
   });
 }
 

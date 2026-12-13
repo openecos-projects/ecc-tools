@@ -25,7 +25,6 @@
 #include "design/DesignStore.h"
 #include "design/netlist/storage/DesignNetlistStorage.h"
 #include "library/LibraryStore.h"
-#include "library/master_port/storage/MasterPortInput.h"
 #include "tech/TechStore.h"
 #include "service/instance/InstanceService.h"
 
@@ -188,7 +187,7 @@ class NativeCtsEccdbAdapterTest : public testing::Test
     power_net = netlist.createSpecialNet(DesignNet{.name = "supply_alpha"});
     ground_net = netlist.createSpecialNet(DesignNet{.name = "return_beta"});
     clock_port = netlist.createBlockTerm(
-        DesignBlockTerm{.name = "clk", .direction = DesignIoPinDirection::kInput, .use = DesignSignalUse::kClock});
+        DesignBlockTerm{.name = "clk", .direction = DesignBlockTermDirection::kInput, .use = DesignSignalUse::kClock});
     sink_one = netlist.createInstance(DesignInstance{.name = "sink_one",
                                                       .master = sink_master,
                                                       .origin = {500, 100},
@@ -304,7 +303,7 @@ TEST_F(NativeCtsEccdbAdapterTest, TracesIcgAndMaterializesGatedSinks)
   netlist.connect(netlist.findInstanceTerm(inst, "Q"), gated);
   netlist.disconnect(sink_two_clock);
   netlist.connect(sink_two_clock, gated);
-  const auto output = netlist.createBlockTerm({.name = "clock_observer", .direction = DesignIoPinDirection::kOutput});
+  const auto output = netlist.createBlockTerm({.name = "clock_observer", .direction = DesignBlockTermDirection::kOutput});
   netlist.connect(output, gated);
 
   auto source = makeSource({}, [&](const std::string& name) { return name == "ICG" ? &gate : nullptr; });
@@ -646,9 +645,9 @@ TEST_F(NativeCtsEccdbAdapterTest, MaterializesRectOnlyClockPinLocationsWithIdbCo
       LibraryCellMaster{.name = "DFFQX1H7R_WITNESS", .type = LibraryCellMasterType::kCore, .site = site, .width = 4400, .height = 1400});
   const auto clock_term = library.masterTermStorage().createMasterTerm(
       master, LibraryMasterTerm{.name = "CK", .direction = LibraryMasterTermDirection::kInput, .use = LibraryMasterTermUse::kClock});
-  const auto clock_pin = library.masterPortStorage().createMasterPin(
+  const auto clock_pin = library.masterPortStorage().createMasterPort(
       clock_term,
-      LibraryMasterPortInput{.layer_clauses = {{.layer = m1, .geometry = {.rects = {{250, 570, 350, 840}}}},
+      LibraryMasterPort{.layer_clauses = {{.layer = m1, .geometry = {.rects = {{250, 570, 350, 840}}}},
                                                  {.layer = TechLayerId{m2.entity()}, .geometry = {.rects = {{250, 425, 350, 960}}}},
                                                  {.layer = TechLayerId{via1.entity()}, .geometry = {.rects = {{255, 655, 345, 745}}}}}});
   ASSERT_TRUE(clock_pin);

@@ -1,46 +1,67 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
+#include "tech/via_master/ViaArrayGeometry.h"
+#include "FPInterfaceEccdb.h"
+
+#include "FPInterface.hpp"
+#include "FPInterfaceEccdbDetail.h"
+
+#include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "DataManager.hpp"
-#include "FPInterfaceEccdbDetail.h"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
+#include "design/floorplan/model/FloorplanComponents.h"
+#include "design/global/model/DesignGlobalComponents.h"
+#include "design/netlist/model/NetlistComponents.h"
+#include "design/netlist/storage/DesignNetlistStorage.h"
+#include "design/routing/component/RoutingComponents.h"
+#include "design/routing/via/ViaComponents.h"
 #include "library/LibraryStore.h"
+#include "library/cell_master/model/CellMasterComponents.h"
+#include "library/master_port/model/MasterPortComponents.h"
+#include "library/master_term/model/MasterTermComponents.h"
 #include "service/connectivity/ConnectivityService.h"
 #include "service/floorplan/FloorplanService.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/instance/InstanceService.h"
+#include "service/routing/RoutingService.h"
+#include "tech/TechStore.h"
+#include "tech/cut_layer/model/CutRuleComponents.h"
+#include "tech/routing_layer/model/RoutingLayerComponents.h"
+#include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
 namespace ifp {
-
 namespace eccdb_detail {
-
 eccdb::TechRoutingLayerId requireRoutingLayer(const eccdb::PhysicalDesignService& physical, std::string_view name)
 {
-  const auto generic = physical.findLayer(name);
+  const auto generic = physical.tech().findLayer(name);
   const auto layer = eccdb::TechRoutingLayerId{generic.entity()};
   if (!generic || physical.layerKind(generic) != eccdb::GeometryLayerKind::kRouting) {
     throw std::invalid_argument("iFP native adapter requires a known routing layer: " + std::string{name});
   }
   return layer;
 }
-
 }  // namespace eccdb_detail
 
 namespace {
-
-using eccdb_detail::isMacro;
 using eccdb_detail::requireRoutingLayer;
+using eccdb_detail::isMacro;
 using eccdb_detail::toSignalUse;
 
 eccdb::DesignOrientation toDesignOrientation(PlacementOrientation orientation)
@@ -83,10 +104,8 @@ std::vector<eccdb::Point> rectangleBoundary(const PlanarRect& rect)
   if (!hasArea(rect)) {
     throw std::invalid_argument("iFP native floorplan output requires an area rectangle");
   }
-  return {{rect.get_ll_x(), rect.get_ll_y()},
-          {rect.get_ur_x(), rect.get_ll_y()},
-          {rect.get_ur_x(), rect.get_ur_y()},
-          {rect.get_ll_x(), rect.get_ur_y()}};
+  return {{rect.get_ll_x(), rect.get_ll_y()}, {rect.get_ur_x(), rect.get_ll_y()},
+          {rect.get_ur_x(), rect.get_ur_y()}, {rect.get_ll_x(), rect.get_ur_y()}};
 }
 
 eccdb::DesignPlacementStatus placementStatus(const Instance& instance, bool macro)
@@ -108,63 +127,34 @@ eccdb::DesignPlacementStatus placementStatus(const IOPin& pin)
   return pin.get_placed() ? eccdb::DesignPlacementStatus::kPlaced : eccdb::DesignPlacementStatus::kUnplaced;
 }
 
-eccdb::DesignIoPinDirection toIoDirection(IOPinDirection direction) noexcept
+eccdb::DesignBlockTermDirection toIoDirection(IOPinDirection direction) noexcept
 {
   switch (direction) {
     case IOPinDirection::kInput:
-      return eccdb::DesignIoPinDirection::kInput;
+      return eccdb::DesignBlockTermDirection::kInput;
     case IOPinDirection::kOutput:
     case IOPinDirection::kOutputTriState:
-      return eccdb::DesignIoPinDirection::kOutput;
+      return eccdb::DesignBlockTermDirection::kOutput;
     case IOPinDirection::kInOut:
-      return eccdb::DesignIoPinDirection::kInOut;
+      return eccdb::DesignBlockTermDirection::kInOut;
     case IOPinDirection::kFeedThru:
-      return eccdb::DesignIoPinDirection::kFeedThru;
+      return eccdb::DesignBlockTermDirection::kFeedThru;
     default:
-      return eccdb::DesignIoPinDirection::kNone;
+      return eccdb::DesignBlockTermDirection::kNone;
   }
-}
-
-eccdb::DesignInstanceId requireInstance(const eccdb::PhysicalDesignService& physical, std::string_view name)
-{
-  const auto id = physical.findInstance(name);
-  if (!id) {
-    throw std::invalid_argument("iFP native adapter cannot find instance: " + std::string{name});
-  }
-  return id;
-}
-
-bool isIpfPhysicalInstanceName(std::string_view name) noexcept
-{
-  return name.starts_with("BNDRY_CAP_") || name.starts_with("BNDRY_CAP_TAP_") || name.starts_with("WELLTAP_");
-}
-
-std::string allocateIpfRerunName(const eccdb::PhysicalDesignService& physical, std::unordered_set<std::string>& reserved,
-                                 std::string_view base)
-{
-  for (uint64_t suffix = 1; suffix != 0; ++suffix) {
-    auto candidate = std::string{base} + "__IFP_RERUN_" + std::to_string(suffix);
-    if (reserved.contains(candidate) || physical.findInstance(candidate)) {
-      continue;
-    }
-    reserved.insert(candidate);
-    return candidate;
-  }
-  throw std::overflow_error("iFP native output exhausted rerun instance names");
 }
 
 std::optional<eccdb::TechRoutingLayerId> firstRoutingLayer(const eccdb::PhysicalDesignService& physical)
 {
   std::optional<eccdb::TechRoutingLayerId> first;
   physical.forEachRoutingLayer([&](auto id, auto, auto, const auto&, const auto&) {
-    if (!first)
-      first = id;
+    if (!first) first = id;
   });
   return first;
 }
 
 std::optional<eccdb::TechRoutingLayerId> macroTopRoutingLayer(const eccdb::PhysicalDesignService& physical,
-                                                              eccdb::DesignInstanceId instance)
+                                                               eccdb::DesignInstanceId instance)
 {
   std::optional<eccdb::TechRoutingLayerId> top;
   const auto consider_rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
@@ -189,12 +179,41 @@ std::optional<eccdb::TechRoutingLayerId> macroTopRoutingLayer(const eccdb::Physi
   const auto visitor = eccdb::PhysicalGeometryVisitor{.rectangle = consider_rectangle, .via = consider_via};
   for (const auto term : physical.instanceTerms(instance)) {
     const auto& instance_term = physical.instanceTerm(term);
-    for (const auto pin : physical.masterPins(instance_term.master_term)) {
+    for (const auto pin : physical.masterPorts(instance_term.master_term)) {
       physical.forEachPlacedInstanceMasterPinGeometry(term, pin, visitor);
     }
   }
   physical.forEachPlacedMasterObstructionGeometry(instance, visitor);
   return top;
+}
+
+eccdb::DesignInstanceId requireInstance(const eccdb::PhysicalDesignService& physical, std::string_view name)
+{
+  const auto id = physical.design().netlistStorage().findInstance(name);
+  if (!id) {
+    throw std::invalid_argument("iFP native adapter cannot find instance: " + std::string{name});
+  }
+  return id;
+}
+
+bool isIpfPhysicalInstanceName(std::string_view name) noexcept
+{
+  return name.starts_with("BNDRY_CAP_") || name.starts_with("BNDRY_CAP_TAP_") || name.starts_with("WELLTAP_");
+}
+
+std::string allocateIpfRerunName(const eccdb::PhysicalDesignService& physical,
+                                 std::unordered_set<std::string>& reserved,
+                                 std::string_view base)
+{
+  for (uint64_t suffix = 1; suffix != 0; ++suffix) {
+    auto candidate = std::string{base} + "__IFP_RERUN_" + std::to_string(suffix);
+    if (reserved.contains(candidate) || physical.design().netlistStorage().findInstance(candidate)) {
+      continue;
+    }
+    reserved.insert(candidate);
+    return candidate;
+  }
+  throw std::overflow_error("iFP native output exhausted rerun instance names");
 }
 
 void writeIoPins(eccdb::DatabaseContext& context, Database& database)
@@ -206,7 +225,7 @@ void writeIoPins(eccdb::DatabaseContext& context, Database& database)
     if (!pin.is_updated()) {
       continue;
     }
-    auto term = physical.findBlockTerm(pin.get_name());
+    auto term = physical.design().netlistStorage().findBlockTerm(pin.get_name());
     if (!term) {
       // iFP updates existing terminals; IOPin does not carry the Net/USE/
       // direction metadata required to construct a new logical terminal.
@@ -219,12 +238,11 @@ void writeIoPins(eccdb::DatabaseContext& context, Database& database)
     // iFP's port_exist tracks explicit DEF +PORT syntax, not whether any
     // physical geometry exists. Preserve it unless the tool updates it.
     const auto previous_ports = physical.blockPins(term);
-    const bool previously_explicit = previous_ports.empty()
-                                         ? pin.get_port_exist()
-                                         : (physical.blockPin(previous_ports.front()).flags & eccdb::DesignIoPinPortFlag::kExplicit) != 0u;
+    const bool previously_explicit = previous_ports.empty() ? pin.get_port_exist()
+        : (physical.blockPin(previous_ports.front()).flags & eccdb::DesignBlockPinFlag::kExplicit) != 0u;
     const bool explicit_ports = pin.is_port_exist_updated() ? pin.get_port_exist() : previously_explicit;
     const auto build_new_ports = [&]() {
-      std::vector<eccdb::DesignBlockPinInput> inputs;
+      std::vector<eccdb::DesignBlockPin> inputs;
       inputs.reserve(pin.get_new_port_list().size());
       for (const auto& port : pin.get_new_port_list()) {
         const auto layer = requireRoutingLayer(physical, port.get_layer_name());
@@ -232,16 +250,16 @@ void writeIoPins(eccdb::DatabaseContext& context, Database& database)
           // Explicit PORTs may have independent anchors. Implicit geometry
           // shares the PIN anchor, including IOPlacer's direct-location form.
           const auto port_origin = explicit_ports && port.get_placed() ? eccdb::Point{port.get_x(), port.get_y()} : origin;
-          inputs.push_back(eccdb::DesignBlockPinInput{
-              .flags = eccdb::DesignIoPinPortFlag::kHasPlacement | (explicit_ports ? eccdb::DesignIoPinPortFlag::kExplicit : 0u),
+          inputs.push_back(eccdb::DesignBlockPin{
+              .flags = eccdb::DesignBlockPinFlag::kHasPlacement | (explicit_ports ? eccdb::DesignBlockPinFlag::kExplicit : 0u),
               .placement_status = status,
               .origin = port_origin,
               .orientation = orientation});
         }
         // Upstream emits all implicit geometry under one PIN, rather than
         // treating each new rectangle as a separate explicit PORT group.
-        inputs.back().rectangles.push_back(
-            eccdb::DesignPinRectangle{.layer = eccdb::TechLayerId{layer.entity()}, .rectangle = toRect(port)});
+        inputs.back().rectangles.push_back(eccdb::DesignPinRectangle{.layer = eccdb::TechLayerId{layer.entity()},
+                                                                      .rectangle = toRect(port)});
       }
       return inputs;
     };
@@ -288,22 +306,21 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
     if (!instance.is_new_instance() && generated_indices.contains(instance.get_name())) {
       continue;
     }
-    auto id = physical.findInstance(instance.get_name());
+    auto id = physical.design().netlistStorage().findInstance(instance.get_name());
     const bool generated = instance.is_new_instance();
     bool place_generated_instance = false;
     if (generated) {
-      const auto master = physical.findMaster(instance.get_master_name());
+      const auto master = physical.library().cellMasterStorage().findCellMaster(instance.get_master_name());
       if (!master) {
         throw std::invalid_argument("iFP native adapter cannot find master: " + instance.get_master_name());
       }
       const auto& master_value = physical.master(master);
       if (id) {
         const auto& stored = physical.instance(id);
-        const bool previous_ifp_instance
-            = isIpfPhysicalInstanceName(instance.get_name()) && stored.source == eccdb::DesignInstanceSource::kDist;
+        const bool previous_ifp_instance = isIpfPhysicalInstanceName(instance.get_name())
+                                            && stored.source == eccdb::DesignInstanceSource::kDist;
         if (!previous_ifp_instance) {
-          throw std::invalid_argument("iFP native output refuses to overwrite an existing non-distribution instance: "
-                                      + instance.get_name());
+          throw std::invalid_argument("iFP native output refuses to overwrite an existing non-distribution instance: " + instance.get_name());
         }
         if (stored.master != master) {
           try {
@@ -324,19 +341,19 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
         }
       } else {
         id = instances.create(eccdb::DesignInstance{.name = instance.get_name(),
-                                                    .master = master,
-                                                    .origin = {instance.get_x(), instance.get_y()},
-                                                    .orientation = toDesignOrientation(instance.get_orient()),
-                                                    .placement_status = placementStatus(instance, isMacro(master_value.type)),
-                                                    .source = eccdb::DesignInstanceSource::kDist});
+                                                     .master = master,
+                                                     .origin = {instance.get_x(), instance.get_y()},
+                                                     .orientation = toDesignOrientation(instance.get_orient()),
+                                                     .placement_status = placementStatus(instance, isMacro(master_value.type)),
+                                                     .source = eccdb::DesignInstanceSource::kDist});
       }
       if (!id) {
         id = instances.create(eccdb::DesignInstance{.name = instance.get_name(),
-                                                    .master = master,
-                                                    .origin = {instance.get_x(), instance.get_y()},
-                                                    .orientation = toDesignOrientation(instance.get_orient()),
-                                                    .placement_status = placementStatus(instance, isMacro(master_value.type)),
-                                                    .source = eccdb::DesignInstanceSource::kDist});
+                                                     .master = master,
+                                                     .origin = {instance.get_x(), instance.get_y()},
+                                                     .orientation = toDesignOrientation(instance.get_orient()),
+                                                     .placement_status = placementStatus(instance, isMacro(master_value.type)),
+                                                     .source = eccdb::DesignInstanceSource::kDist});
       }
       instance.set_new_instance(false);
     }
@@ -346,8 +363,7 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
     if (instance.is_placement_updated() || place_generated_instance) {
       const auto& stored = physical.instance(id);
       const auto& master = physical.master(stored.master);
-      instances.place(id, {instance.get_x(), instance.get_y()}, toDesignOrientation(instance.get_orient()),
-                      placementStatus(instance, isMacro(master.type)));
+      instances.place(id, {instance.get_x(), instance.get_y()}, toDesignOrientation(instance.get_orient()), placementStatus(instance, isMacro(master.type)));
       instance.set_placement_updated(false);
     }
   }
@@ -382,8 +398,9 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
     const auto id = requireInstance(physical, instance.get_name());
     const auto& macro = instance.get_bounding_rect();
     const auto& route_halo = instance.get_routing_halo_rect();
-    if (!hasArea(macro) || !hasArea(route_halo) || route_halo.get_ll_x() > macro.get_ll_x() || route_halo.get_ll_y() > macro.get_ll_y()
-        || route_halo.get_ur_x() < macro.get_ur_x() || route_halo.get_ur_y() < macro.get_ur_y()) {
+    if (!hasArea(macro) || !hasArea(route_halo) || route_halo.get_ll_x() > macro.get_ll_x()
+        || route_halo.get_ll_y() > macro.get_ll_y() || route_halo.get_ur_x() < macro.get_ur_x()
+        || route_halo.get_ur_y() < macro.get_ur_y()) {
       continue;
     }
     const int32_t left = macro.get_ll_x() - route_halo.get_ll_x();
@@ -416,11 +433,11 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
 
   // Register all wildcards before resolving any scoped connections.
   for (const auto& pg_net : database.get_pg_net_list()) {
-    auto id = physical.findSpecialNet(pg_net.get_name());
+    auto id = physical.design().netlistStorage().findSpecialNet(pg_net.get_name());
     if (!id) {
-      id = connectivity.createNet(
-          eccdb::DesignNet{.name = pg_net.get_name(), .use = toSignalUse(pg_net.get_type()), .source = eccdb::DesignNetSource::kDist},
-          true);
+      id = connectivity.createNet(eccdb::DesignNet{.name = pg_net.get_name(), .use = toSignalUse(pg_net.get_type()),
+                                                    .source = eccdb::DesignNetSource::kDist},
+                                  true);
     }
     PgBinding binding{.net = id, .wildcard_names = {}};
     std::vector<std::string_view> wildcards;
@@ -437,10 +454,10 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
   for (const auto& pg_net : database.get_pg_net_list()) {
     const auto& [id, wildcard_names] = bindings[index++];
     for (const auto& [pin_name, direction] : pg_net.get_io_pin_name_to_direction_map()) {
-      auto term = physical.findBlockTerm(pin_name);
+      auto term = physical.design().netlistStorage().findBlockTerm(pin_name);
       if (!term) {
-        term = connectivity.createBlockTerm(
-            eccdb::DesignBlockTerm{.name = pin_name, .direction = toIoDirection(direction), .use = toSignalUse(pg_net.get_type())});
+        term = connectivity.createBlockTerm(eccdb::DesignBlockTerm{.name = pin_name, .direction = toIoDirection(direction),
+                                                                      .use = toSignalUse(pg_net.get_type())});
       }
       connectivity.connect(term, id);
     }
@@ -452,7 +469,7 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
         const auto& name = physical.masterTerm(netlist.instanceTerm(term).master_term).name;
         if (wildcard_names.contains(name)) {
           connectivity.disconnect(term, id);
-          if (netlist.specialNetForInstancePin(term) != id) {
+          if (netlist.specialNetForInstanceTerm(term) != id) {
             connectivity.connect(term, id);
           }
         }
@@ -461,7 +478,7 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
 
     for (const auto& [instance_name, pin_name] : pg_net.get_instance_pins()) {
       const auto instance = requireInstance(physical, instance_name);
-      const auto term = physical.findInstanceTerm(instance, pin_name);
+      const auto term = physical.design().netlistStorage().findInstanceTerm(instance, pin_name);
       if (!term) {
         throw std::invalid_argument("iFP native adapter cannot find PG terminal: " + instance_name + "/" + pin_name);
       }
@@ -471,12 +488,13 @@ void writePgNets(eccdb::DatabaseContext& context, Database& database)
         }
         connectivity.disconnect(term, explicit_net);
       }
-      if (netlist.specialNetForInstancePin(term) != id) {
+      if (netlist.specialNetForInstanceTerm(term) != id) {
         connectivity.connect(term, id);
       }
     }
   }
 }
+
 
 }  // namespace
 
@@ -498,7 +516,7 @@ void EccdbFpSource::output(Database& database)
     std::vector<eccdb::DesignRow> rows;
     rows.reserve(database.get_new_row_list().size());
     for (const auto& row : database.get_new_row_list()) {
-      const auto site = physical.findSite(row.get_site_name());
+      const auto site = physical.library().siteStorage().findSite(row.get_site_name());
       if (!site) {
         throw std::invalid_argument("iFP native adapter cannot find row site: " + row.get_site_name());
       }
@@ -533,20 +551,20 @@ void EccdbFpSource::output(Database& database)
         const auto grid = boundedTrackGrid(die.ll_x, die.ur_x, track.get_x_offset(), track.get_x_pitch());
         if (grid.count > 0) {
           grids.push_back(eccdb::DesignTrackGrid{.axis = eccdb::DesignAxis::kX,
-                                                 .start = grid.start,
-                                                 .track_count = static_cast<uint32_t>(grid.count),
-                                                 .step = track.get_x_pitch(),
-                                                 .layers = {layer}});
+                                               .start = grid.start,
+                                               .track_count = static_cast<uint32_t>(grid.count),
+                                               .step = track.get_x_pitch(),
+                                               .layers = {layer}});
         }
       }
       if (track.get_y_pitch() > 0) {
         const auto grid = boundedTrackGrid(die.ll_y, die.ur_y, track.get_y_offset(), track.get_y_pitch());
         if (grid.count > 0) {
           grids.push_back(eccdb::DesignTrackGrid{.axis = eccdb::DesignAxis::kY,
-                                                 .start = grid.start,
-                                                 .track_count = static_cast<uint32_t>(grid.count),
-                                                 .step = track.get_y_pitch(),
-                                                 .layers = {layer}});
+                                               .start = grid.start,
+                                               .track_count = static_cast<uint32_t>(grid.count),
+                                               .step = track.get_y_pitch(),
+                                               .layers = {layer}});
         }
       }
     }

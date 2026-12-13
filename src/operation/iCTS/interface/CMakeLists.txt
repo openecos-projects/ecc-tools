@@ -6,7 +6,7 @@ target_link_libraries(
   icts_interface
   PRIVATE
   icts_source
-  eccdb_replay
+  ecc_replay_capture
 )
 
 if(DEBUG_ICTS_INTERFACE)

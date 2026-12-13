@@ -110,7 +110,7 @@ class StaNativeAdapterTest : public testing::Test
  protected:
   StaNativeAdapterTest()
       : library(technology.techRegistry()),
-        design(technology.techRegistry(), library.libraryRegistry(), &technology.geometryRegistry()),
+        design(technology.techRegistry(), library.libraryRegistry()),
         context(technology, library, design)
   {
   }
@@ -190,7 +190,7 @@ TEST_F(StaNativeAdapterTest, LinksHierarchyVerilogToFlatEccdbNames)
   eccdb::InstanceService instances(context);
   eccdb::ConnectivityService connectivity(context);
   const auto leaf = instances.create({.name = "u/leaf", .master = master});
-  const auto external = connectivity.createBlockTerm({.name = "A", .direction = eccdb::DesignIoPinDirection::kInput});
+  const auto external = connectivity.createBlockTerm({.name = "A", .direction = eccdb::DesignBlockTermDirection::kInput});
   const auto input_net = connectivity.createNet({.name = "top_in", .use = eccdb::DesignSignalUse::kSignal});
   connectivity.connect(netlist.findInstanceTerm(leaf, input), input_net);
   connectivity.connect(external, input_net);

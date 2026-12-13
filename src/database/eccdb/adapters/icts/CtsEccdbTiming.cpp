@@ -92,8 +92,8 @@ auto appendNativeTimingNode(const NativeEndpoint& endpoint, idb::LibCell* lib_ce
   node.y_dbu = endpoint.location.y;
 
   if (node.top_level) {
-    node.input = endpoint.block_direction == DesignIoPinDirection::kInput || endpoint.block_direction == DesignIoPinDirection::kInOut;
-    node.output = endpoint.block_direction == DesignIoPinDirection::kOutput || endpoint.block_direction == DesignIoPinDirection::kInOut;
+    node.input = endpoint.block_direction == DesignBlockTermDirection::kInput || endpoint.block_direction == DesignBlockTermDirection::kInOut;
+    node.output = endpoint.block_direction == DesignBlockTermDirection::kOutput || endpoint.block_direction == DesignBlockTermDirection::kInOut;
     if (!node.input && !node.output) {
       graph.status = ::icts::WrapperTimingGraphStatus::kConnectivityInvalid;
       graph.diagnostic = "native_top_level_pin_direction_unavailable:" + endpoint.debug_name;
@@ -406,7 +406,7 @@ auto buildNativeNetWireModel(const std::vector<NativeEndpoint>& endpoints, std::
     std::vector<NativeEndpoint> endpoints;
     physical.forEachNetPin(
         net_id, PhysicalNetPinVisitor{.instance_pin =
-                                          [&](DesignInstancePinId pin, const DesignInstanceTerm&, const DesignInstance& instance,
+                                          [&](DesignInstanceTermId pin, const DesignInstanceTerm&, const DesignInstance& instance,
                                               const LibraryMasterTerm& term) {
                                             NativeEndpoint endpoint;
                                             endpoint.is_instance = true;
@@ -419,7 +419,7 @@ auto buildNativeNetWireModel(const std::vector<NativeEndpoint>& endpoints, std::
                                             endpoints.push_back(std::move(endpoint));
                                           },
                                       .io_pin =
-                                          [&](DesignIoPinId pin, const DesignIoPin& term) {
+                                          [&](DesignBlockTermId pin, const DesignBlockTerm& term) {
                                             NativeEndpoint endpoint;
                                             endpoint.is_instance = false;
                                             endpoint.block_term = pin;

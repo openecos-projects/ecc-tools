@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
+#include "DRCInterface.hpp"
+#include "DRCInterfaceEccdbDetail.h"
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <set>
 #include <utility>
 #include <vector>
-
 #include "CutLayer.hpp"
-#include "DRCInterface.hpp"
-#include "DRCInterfaceEccdbDetail.h"
 #include "DataManager.hpp"
-#include "Database.hpp"
 #include "Direction.hpp"
 #include "EndOfLineSpacingRule.hpp"
 #include "RoutingLayer.hpp"
@@ -20,15 +18,7 @@
 #include "design/DesignStore.h"
 
 namespace idrc::eccdb_detail {
-
 namespace {
-
-int32_t effectiveMinWidth(const eccdb::TechRoutingLayer& tech_layer)
-{
-  // iDB lef_read defaults omitted MINWIDTH to WIDTH.
-  return (tech_layer.flags & eccdb::TechRoutingLayerFlag::kHasMinWidth) != 0 ? tech_layer.min_width : tech_layer.width;
-}
-
 Direction directionFromTech(eccdb::TechRoutingDirection direction)
 {
   switch (direction) {
@@ -39,6 +29,12 @@ Direction directionFromTech(eccdb::TechRoutingDirection direction)
     default:
       return Direction::kOblique;
   }
+}
+
+int32_t effectiveMinWidth(const eccdb::TechRoutingLayer& tech_layer)
+{
+  // iDB lef_read defaults omitted MINWIDTH to WIDTH.
+  return (tech_layer.flags & eccdb::TechRoutingLayerFlag::kHasMinWidth) != 0 ? tech_layer.min_width : tech_layer.width;
 }
 
 void fillPrlTable(ParallelRunLengthSpacingRule& rule, const std::vector<int32_t>& widths, const std::vector<int32_t>& parallels,
@@ -55,8 +51,8 @@ void fillPrlTable(ParallelRunLengthSpacingRule& rule, const std::vector<int32_t>
   }
 }
 
-void wrapTrackAxisFromEccdb(RoutingLayer& routing_layer, const eccdb::TechRoutingLayer& tech_layer, eccdb::TechRoutingLayerId layer_id,
-                            const eccdb::DesignStore& design)
+void wrapTrackAxisFromEccdb(RoutingLayer& routing_layer, const eccdb::TechRoutingLayer& tech_layer,
+                           eccdb::TechRoutingLayerId layer_id, const eccdb::DesignStore& design)
 {
   const bool prefer_horizontal = tech_layer.direction == eccdb::TechRoutingDirection::kHorizontal;
   const auto wanted = prefer_horizontal ? eccdb::DesignAxis::kY : eccdb::DesignAxis::kX;
@@ -69,11 +65,11 @@ void wrapTrackAxisFromEccdb(RoutingLayer& routing_layer, const eccdb::TechRoutin
   }
   // LEF provides the routing pitch before DEF tracks are materialized.
   const auto pitch = prefer_horizontal && tech_layer.pitch_y > 0 ? tech_layer.pitch_y : tech_layer.pitch_x;
-  if (pitch > 0)
-    routing_layer.set_pitch(pitch);
+  if (pitch > 0) routing_layer.set_pitch(pitch);
 }
 
-void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRoutingLayerId layer_id, const eccdb::TechStore& tech)
+void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRoutingLayerId layer_id,
+                                   const eccdb::TechStore& tech)
 {
   std::set<ViolationType>& exist_rule_set = DRCDM.getDatabase().get_exist_rule_set();
   const auto& storage = tech.routingLayerStorage();
@@ -179,8 +175,8 @@ void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRout
 
   {
     auto& maximum_width = routing_layer.get_maximum_width_rule();
-    maximum_width.max_width
-        = (tech_layer.flags & eccdb::TechRoutingLayerFlag::kHasMaxWidth) != 0 ? tech_layer.max_width : std::numeric_limits<int32_t>::max();
+    maximum_width.max_width = (tech_layer.flags & eccdb::TechRoutingLayerFlag::kHasMaxWidth) != 0 ? tech_layer.max_width
+                                                                                                         : std::numeric_limits<int32_t>::max();
     exist_rule_set.insert(ViolationType::kMaximumWidth);
   }
 
@@ -290,8 +286,8 @@ void wrapRoutingDesignRuleFromEccdb(RoutingLayer& routing_layer, eccdb::TechRout
     const auto spacing_ids = storage.spacingRules(layer_id);
     for (const auto spacing_id : spacing_ids) {
       const auto& src = storage.rule(spacing_id);
-      const auto type
-          = src.type == eccdb::TechRoutingSpacingType::kRange ? LayerSpacingType::kSpacingRange : LayerSpacingType::kSpacingDefault;
+      const auto type = src.type == eccdb::TechRoutingSpacingType::kRange ? LayerSpacingType::kSpacingRange
+                                                                                  : LayerSpacingType::kSpacingDefault;
       spacing_rule.spacing_list.push_back({type, src.min_spacing, src.min_width, src.max_width});
     }
     // The legacy iDB owns an allocated spacing-list object even when the LEF
@@ -424,7 +420,10 @@ void wrapCutDesignRuleFromEccdb(CutLayer& cut_layer, eccdb::TechCutLayerId layer
         if ((spacing_rule.flags & eccdb::TechCutSpacingRuleFlag::kHasAdjacentCuts) != 0) {
           continue;
         }
-        same.spacings.push_back({spacing_rule.spacing, -1, -1, (spacing_rule.flags & eccdb::TechCutSpacingRuleFlag::kSameNet) != 0});
+        same.spacings.push_back({spacing_rule.spacing,
+                                 -1,
+                                 -1,
+                                 (spacing_rule.flags & eccdb::TechCutSpacingRuleFlag::kSameNet) != 0});
       }
       if (!same.spacings.empty()) {
         exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
@@ -511,5 +510,4 @@ void wrapTechnology(const eccdb::DesignStore& design, const eccdb::TechStore& te
 
   DRCI.wrapLayerInfo();
 }
-
 }  // namespace idrc::eccdb_detail

@@ -8,7 +8,8 @@ add_library(py_eccdb
     py_design_views.cpp
     py_tech_lib.cpp
     py_geometry_view.cpp
-    py_geometry_payload.cpp
+    py_design_model.cpp
+    DesignModelAdapter.cpp
     py_columnar.cpp
     py_place_session.cpp
     py_tools.cpp
@@ -36,7 +37,7 @@ target_include_directories(py_eccdb PRIVATE
     ${PROJECT_SOURCE_DIR}/src/database/eccdb/io
     ${PROJECT_SOURCE_DIR}/src/database/eccdb/storage
 )
-target_link_libraries(py_eccdb PRIVATE eccdb_replay EccDB::viewer eccdb_binary_v3 eccdb_place_adapter eccdb_irt_adapter)
+target_link_libraries(py_eccdb PRIVATE ecc_replay_capture eccdb_binary_v3 eccdb_place_adapter eccdb_irt_adapter)
 
 if(ECCDB_BUILD_TESTS AND TARGET eccdb_lef_import AND TARGET eccdb_def_import)
     add_test(NAME eccdb_service_bindings_smoke

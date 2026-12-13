@@ -198,7 +198,7 @@ std::vector<::icts::WrapperCellGeometry> CtsEccdbAdapter::collectLogicCellGeomet
   }
   const auto& library = *_context->library();
   _context->design().netlistStorage().forEachInstance(
-      [&](DesignInstanceId, const DesignInstance& instance, std::span<const DesignInstancePinId>) {
+      [&](DesignInstanceId, const DesignInstance& instance, std::span<const DesignInstanceTermId>) {
         const auto& master = library.cellMasterStorage().cellMaster(instance.master);
         if (!isLogicMaster(master.type) || instance.source == DesignInstanceSource::kTiming) {
           return;

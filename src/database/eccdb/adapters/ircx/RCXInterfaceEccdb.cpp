@@ -10,7 +10,7 @@
 #include "RCXInterface.hpp"
 #include "SPEFSanitizer.hpp"
 #include "design/DesignStore.h"
-#include "geometry/PolygonRectDecomposer.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/geometry/RouteViaArray.h"
 
@@ -32,13 +32,13 @@ bool isSupply(DesignSignalUse use)
   return use == DesignSignalUse::kPower || use == DesignSignalUse::kGround;
 }
 
-ircx::Direction pinDirection(DesignIoPinDirection direction)
+ircx::Direction pinDirection(DesignBlockTermDirection direction)
 {
   switch (direction) {
-    case DesignIoPinDirection::kInput: return ircx::Direction::kInput;
-    case DesignIoPinDirection::kOutput: return ircx::Direction::kOutput;
-    case DesignIoPinDirection::kInOut:
-    case DesignIoPinDirection::kFeedThru: return ircx::Direction::kInOut;
+    case DesignBlockTermDirection::kInput: return ircx::Direction::kInput;
+    case DesignBlockTermDirection::kOutput: return ircx::Direction::kOutput;
+    case DesignBlockTermDirection::kInOut:
+    case DesignBlockTermDirection::kFeedThru: return ircx::Direction::kInOut;
     default: return ircx::Direction::kNone;
   }
 }
@@ -95,7 +95,7 @@ void RcxProjection::loadLayers()
     layer.set_layer_width(source.width);
     layer.set_is_prefer_horizontal(source.direction == TechRoutingDirection::kHorizontal);
     ircx::TrackInfo tracks;
-    _physical.forEachTrackGrid(id, [&](auto, const auto& grid) {
+    _physical.design().floorplanStorage().forEachTrackGrid(id, [&](auto, const auto& grid) {
       if (grid.axis == DesignAxis::kX) {
         tracks.set_x_origin(grid.start);
         tracks.set_x_step(grid.step);
@@ -147,15 +147,15 @@ void RcxProjection::loadPins(DesignNetId net_id, ircx::Net& net)
     priority.push_back(driver_priority);
   };
   const auto& netlist = _physical.design().netlistStorage();
-  for (const auto id : netlist.ioPins(net_id)) {
-    const auto& port = netlist.ioPin(id);
-    if (isSupply(port.use) || (port.flags & DesignIoPinFlag::kSpecial)) continue;
-    const unsigned rank = port.direction == DesignIoPinDirection::kInput ? 1
-                          : port.direction == DesignIoPinDirection::kInOut ? 2 : 3;
+  for (const auto id : netlist.blockTerms(net_id)) {
+    const auto& port = netlist.blockTerm(id);
+    if (isSupply(port.use) || (port.flags & DesignBlockTermFlag::kSpecial)) continue;
+    const unsigned rank = port.direction == DesignBlockTermDirection::kInput ? 1
+                          : port.direction == DesignBlockTermDirection::kInOut ? 2 : 3;
     append_pin(ircx::escapeSPEFName(port.name), pinDirection(port.direction), rank,
                [&](const auto& visitor) { _physical.forEachIoPinGeometry(id, visitor); });
   }
-  netlist.forEachConnectedInstancePin(net_id, [&](auto id) {
+  netlist.forEachConnectedInstanceTerm(net_id, [&](auto id) {
     const auto& pin = _physical.instanceTerm(id);
     const auto& instance = _physical.instance(pin.instance);
     const auto& term = _physical.masterTerm(pin.master_term);
@@ -229,12 +229,12 @@ void RcxProjection::appendVia(TechViaMasterId tech, DesignViaId design, Point or
 
 void RcxProjection::loadWires(DesignNetId net_id, ircx::Net& net, bool special)
 {
-  // The service traverses the compact wire primitives, with width, NDR and
-  // flush extensions resolved by routeShapeBounds.
-  _physical.forEachNetWireShape(net_id, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
+  // The service traverses the compact wire primitives; routing resolves
+  // their width, NDR and flush extensions for the conductor bounds.
+  _physical.design().routingStorage().forEachNetWireShape(net_id, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
     const TechLayerId layer{shape.layer.entity()};
     if (const auto* path = std::get_if<DesignRouteSegment>(&shape.geometry)) {
-      const auto bounds = _physical.routeShapeBounds(id);
+      const auto bounds = _physical.design().routingStorage().shapeBoundingBox(id);
       ircx::Segment segment;
       segment.set_layer_idx(layerIndex(layer));
       segment.set_start_point(rcxPoint(path->begin.position));
@@ -258,7 +258,7 @@ void RcxProjection::loadWires(DesignNetId net_id, ircx::Net& net, bool special)
     }
   });
   if (special) {
-    _physical.forEachNetGeometry(net_id, {
+    _physical.design().routingStorage().forEachNetGeometry(net_id, {
         .rectangle = [&](const auto& rect) { appendDensity(TechLayerId{rect.layer.entity()}, rect.rectangle); },
         .polygon = [&](const auto& polygon) {
           for (const auto rect : decomposePolygonToRectangles(polygon.points)) {
@@ -291,20 +291,9 @@ void RcxProjection::loadDensityGeometry()
   const auto& fills = _physical.design().fillStorage();
   for (const auto id : fills.fills()) {
     const auto& fill = fills.fill(id);
-    for (const auto rect : fill.rectangles) {
-      appendDensity(fill.layer, fills.rectangle(rect));
-    }
-  }
-  if (const auto* extensions = _physical.design().floorplanStorage().defExtensions()) {
-    for (const auto& fill : extensions->polygon_fills) {
-      for (const auto& polygon : fill.geometry.polygons) {
-        for (const auto rect : decomposePolygonToRectangles(polygon)) appendDensity(fill.layer, rect);
-      }
-    }
-    for (const auto& fill : extensions->via_fills) {
-      for (const auto origin : fill.origins) {
-        appendVia(fill.tech_via, fill.design_via, origin, DesignOrientation::kN, nullptr);
-      }
+    forEachGeometryRect(fill.geometry, [&](Rect rect) { appendDensity(fill.layer, rect); });
+    for (const auto origin : fill.origins) {
+      appendVia(fill.tech_via, fill.design_via, origin, DesignOrientation::kN, nullptr);
     }
   }
 }
@@ -319,10 +308,10 @@ void RcxProjection::load()
 
   auto& names = _output.get_spef_name_data();
   _physical.forEachBlockTerm([&](auto, const auto& port) {
-    if (!port.net || isSupply(port.use) || (port.flags & DesignIoPinFlag::kSpecial)) return;
+    if (!port.net || isSupply(port.use) || (port.flags & DesignBlockTermFlag::kSpecial)) return;
     names.get_port_name_list().push_back(ircx::escapeSPEFName(port.name));
-    const auto direction = port.direction == DesignIoPinDirection::kInput ? ircx::Direction::kInput
-                           : port.direction == DesignIoPinDirection::kOutput ? ircx::Direction::kOutput : ircx::Direction::kInOut;
+    const auto direction = port.direction == DesignBlockTermDirection::kInput ? ircx::Direction::kInput
+                           : port.direction == DesignBlockTermDirection::kOutput ? ircx::Direction::kOutput : ircx::Direction::kInOut;
     names.get_port_direction_list().push_back(direction);
   });
   _physical.forEachInstance([&](auto, const auto& instance, auto) {

@@ -14,7 +14,7 @@ add_library(ifp_data_manager
 target_link_libraries(ifp_data_manager
     PUBLIC
     ifp_toolkit
-    eccdb_replay
+    ecc_replay_capture
 )
 
 target_include_directories(ifp_data_manager

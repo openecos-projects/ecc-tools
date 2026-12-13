@@ -14,7 +14,7 @@ add_library(ircx_spef_writer
 
 target_link_libraries(ircx_spef_writer
     PUBLIC
-    eccdb_replay
+    ecc_replay_capture
     ircx_data_manager
     ircx_toolkit
     PRIVATE

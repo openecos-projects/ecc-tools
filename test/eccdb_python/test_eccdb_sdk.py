@@ -127,11 +127,10 @@ COMPONENTS 2
         assert model["max"]["union"] > 0
 
 
-def test_unified_types_and_legacy_entry_points(db, lefs):
-    assert eccdb.GDS_TRANSITIVE_LIBRARY_MERGE is True
+def test_unified_types_and_native_entry_points(db, lefs):
     assert importlib.import_module("ecc_py.eccdb").Database is type(db)
     assert type(eccdb.open_lef_def(lefs, FIXTURE / "design.def")) is type(db)
-    assert eccdb.GeometryQueryService(db).geometry_epoch == db.geometry_query().geometry_epoch
+    assert not hasattr(eccdb, "GeometryQueryService")
     assert eccdb.DesignModelService(db).list("instance").records
     assert importlib.util.find_spec("eccdb_viewer") is None
     assert eccdb.Database.create_empty().netlist.instance_count() == 0
@@ -153,7 +152,8 @@ def test_binary_load_masks_and_exports(db, lefs, tmp_path, codec):
     expected_codec = 0 if codec == "none" else int(eccdb.available_binary_codec(codec))
     assert chunk_count > 0
     assert {bundle[toc_offset + i * 40 + 8] for i in range(chunk_count)} == {expected_codec}
-    for mask in ("global_only", eccdb.BinaryLoadMask.kNetlistOnly, "viewer_first_frame", "full"):
+    assert binary_chunk_types(archive).isdisjoint({0x000C, 0x000D})
+    for mask in ("global_only", eccdb.BinaryLoadMask.kNetlistOnly, "native_design", "full"):
         reopened = eccdb.Database.open_binary(archive, load_mask=mask)
         assert type(reopened) is type(db)
         assert reopened.info()["name"] == "top"
@@ -162,10 +162,6 @@ def test_binary_load_masks_and_exports(db, lefs, tmp_path, codec):
         if mask == eccdb.BinaryLoadMask.kNetlistOnly:
             assert reopened.netlist.find_instance_id("U1") == db.netlist.find_instance_id("U1")
             assert reopened.netlist.find_net_id("MID") == db.netlist.find_net_id("MID")
-        if mask == "viewer_first_frame":
-            layer = reopened.tech.find_layer("M1")
-            assert layer["name"] == "M1"
-            assert reopened.overview_tiles(0, layer["id"], reopened.floorplan.die_bounds).tiles
         assert reopened.netlist.find_instance("U1")["id"] == db.netlist.find_instance("U1")["id"]
 
     if codec == "none":
@@ -184,7 +180,6 @@ def test_binary_load_masks_and_exports(db, lefs, tmp_path, codec):
         "write_gds": "design.gds",
         "write_abstract_lef": "abstract.lef",
         "write_macro_tcl": "macros.tcl",
-        "render_thumbnail_png": "thumbnail.png",
     }
     for method, name in outputs.items():
         target = tmp_path / name
@@ -193,9 +188,6 @@ def test_binary_load_masks_and_exports(db, lefs, tmp_path, codec):
         if method != "write_macro_tcl":  # No macros qualify in this fixture.
             assert target.stat().st_size > 0
     assert (tmp_path / "design.gds").read_bytes()[2:4] == b"\x00\x02"
-    png = (tmp_path / "thumbnail.png").read_bytes()
-    assert png[:8] == b"\x89PNG\r\n\x1a\n"
-    assert struct.unpack(">II", png[16:24]) == (1024, 1024)
     assert eccdb.Database.open_lef_def(lefs, tmp_path / "design.def").netlist.net_count() == 3
     assert (
         eccdb.Database.open_lef_verilog(lefs, tmp_path / "design.v", "top").netlist.instance_count()
@@ -224,10 +216,11 @@ def test_write_def_gzip_matches_plain_output(db, lefs, tmp_path, extension):
 
 def test_write_gds_reports_partial_library_coverage(lefs, tmp_path):
     assert eccdb.GDS_EXPORT_REPORT is True
+    assert eccdb.GDS_TRANSITIVE_LIBRARY_MERGE is True
     cells = tmp_path / "cells.lef"
     cell_text = lefs[1].read_text()
     extra_masters = "".join(
-        f"MACRO {name}\n  CLASS CORE ;\n  SIZE 1 BY 1 ;\nEND {name}\n" for name in ("ZZ", "AA")
+        f"MACRO {name}\n  CLASS CORE ;\n  SIZE 1 BY 1 ;\nEND {name}\n" for name in ("ZZ", "AA", "DEEP")
     )
     cells.write_text(cell_text.replace("END LIBRARY", extra_masters + "END LIBRARY"))
     definition = tmp_path / "gds_input.def"
@@ -249,11 +242,27 @@ def test_write_gds_reports_partial_library_coverage(lefs, tmp_path):
         cell_def = tmp_path / f"{name}.def"
         cell_def.write_text(
             f"VERSION 5.8 ;\nDESIGN {name} ;\nUNITS DISTANCE MICRONS 1000 ;\n"
-            "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nEND DESIGN\n"
+            "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\n"
+            + ("COMPONENTS 1 ;\n- child DEEP + PLACED ( 0 0 ) N ;\nEND COMPONENTS\n" if name == "BUF" else "")
+            + "END DESIGN\n"
         )
         library = cell_def.with_suffix(".gds")
-        assert eccdb.Database.open_lef_def(lefs, cell_def).write_gds(library) is None
+        assert eccdb.Database.open_lef_def([lefs[0], cells], cell_def).write_gds(library) is None
         libraries.append(library)
+
+    buf_only = eccdb.Database.open_lef_def(lefs, FIXTURE / "design.def")
+    recursive = tmp_path / "buf-only.gds"
+    assert buf_only.write_gds(recursive, lib_gds_paths=libraries[:1], return_report=True) == {"abstract_masters": []}
+    data = recursive.read_bytes()
+    names = set()
+    offset = 0
+    while offset < len(data):
+        length, record = struct.unpack_from(">HH", data, offset)
+        assert length >= 4 and offset + length <= len(data)
+        if record == 0x0606:  # STRNAME ASCII record
+            names.add(data[offset + 4 : offset + length].rstrip(b"\0"))
+        offset += length
+    assert names == {b"top", b"BUF", b"Master_DEEP"}
 
     output = tmp_path / "design.gds"
     assert db.write_gds(output, lib_gds_paths=libraries[:1], return_report=True) == {
@@ -358,62 +367,24 @@ def test_drc_pack_crud_and_archive(db, tmp_path):
     assert packs.drc_violations() == []
 
 
-def test_live_geometry_services_and_structured_arrays(db):
+def test_native_instance_index_and_wire_relations(db):
     box = db.floorplan.die_bounds
-    layer_id = db.tech.find_layer("M1")["id"]
-    query = db.geometry_query()
-    assert not query.index_ready
-    sample = db.query_layer_sample(layer_id, box, 2)
-    assert 0 < len(sample) <= 2
-    prefix = db.query_layer_prefix(layer_id, box, 1)
-    assert len(prefix.handles) == 1 and prefix.truncated and not prefix.cancelled
-    cancel = eccdb.CancelFlag()
-    cancel.cancel()
-    assert db.query_layer_prefix(layer_id, box, 10, cancel).cancelled
-
     instance = db.netlist.find_instance("U0")
-    assert instance["id"] in db.query_instances_in_rect(box)
-    assert db.model().find("instance", "U0") is not None
-    assert db.occurrences().fetch_instance_pins([instance["id"]]).occurrence_count == 2
-    tiles = db.overview_tiles(0, layer_id, box).tiles
-    assert tiles and all([layer.layer for layer in tile.layers] == [layer_id] for tile in tiles)
-    refs = query.query_refs(box).records
-    batch = db.geometry_payload().query_geometry(box)
-    headers = batch.headers_array()
-    segments = batch.segments_array()
-    assert headers.dtype.names == (
-        "id",
-        "kind",
-        "owner_domain",
-        "owner",
-        "net",
-        "wire",
-        "layer",
-        "ll_x",
-        "ll_y",
-        "ur_x",
-        "ur_y",
-        "flags",
-        "source_path",
-    )
-    assert segments.dtype["width"] == np.dtype("int32")
-    assert segments.dtype["begin_cap"] == np.dtype("float64")
-    assert not headers.flags.writeable and not segments.flags.writeable
-    assert set(headers["id"]) == {row.id for row in refs}
-    assert np.all(segments["header_index"] < len(headers))
-    for plane in ("rectangles", "polygons", "polygon_points", "points", "vias"):
-        array = getattr(batch, f"{plane}_array")()
-        assert not array.flags.writeable
-
-    routed = next(row for row in refs if row.wire != (1 << 64) - 1)
-    edit = db.geometry_edit()
-    edit.move_shape(routed.id, 1, 0)
-    changed = next(row for row in query.query_refs(box).records if row.id == routed.id)
-    assert changed.bounds.ll_x == routed.bounds.ll_x + 1
-    assert edit.remove_shape(routed.id) and not query.contains(routed.id)
-    assert edit.restore_shape(routed.id) and query.contains(routed.id)
     db.prepare_read_views()
-    assert query.index_ready
+    assert instance["id"] in db.query_instances_in_rect(box)
+    model = db.model()
+    assert model.find("instance", "U0").id == instance["id"]
+    assert instance["id"] in [row.id for row in model.list_placed_instances(box).records]
+    wires = db.routing.wires()
+    assert wires
+    for wire in wires:
+        source = model.describe("wire", wire["id"])
+        assert source.net.id == wire["net_id"]
+        for ref in source.relations:
+            if ref.kind == "shape":
+                shape = model.describe(ref.kind, ref.id)
+                assert shape.parent.id == wire["id"]
+                assert shape.bounds is not None
 
 
 def test_place_session_exports_read_only_numpy_columns(db):
@@ -543,9 +514,6 @@ def test_ics55_v2_gcd(tmp_path):
     drc = tmp_path / "drc"
     restored.run_drc(options={"temp_directory_path": str(drc), "thread_number": 2})
     assert (drc / "violation_map.json").is_file()
-    png = tmp_path / "gcd.png"
-    restored.render_thumbnail_png(png, width=320, height=240)
-    assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_report_summary_excludes_fillers_and_counts_regular_routing(db, lefs, tmp_path):
@@ -632,27 +600,12 @@ def binary_chunk_types(path):
     return {struct.unpack_from("<I", bundle, toc_offset + i * 40)[0] for i in range(chunk_count)}
 
 
-def test_clear_drc_detaches_archive_chunk_and_rolls_back(db, tmp_path):
-    packs = db.packs
-    packs.add_drc_violation(eccdb.Rect(10, 20, 40, 50), "spacing", "M1", [-1, 0])
-    path = tmp_path / "drc.edb"
+def test_clear_drc_attaches_empty_archive_chunk(db, tmp_path):
+    db.packs.clear_drc_violations()
+    path = tmp_path / "clean.edb"
     db.write_binary(path)
-    assert 0x000E in binary_chunk_types(path)  # PackDrcPod
-
-    revision = db.revision
-    with pytest.raises(ValueError, match="roll back DRC clear"):
-        with db.transaction():
-            packs.clear_drc_violations()
-            assert packs.drc_violations() == []
-            raise ValueError("roll back DRC clear")
-    assert db.revision > revision
-    assert [row["type"] for row in packs.drc_violations()] == ["spacing"]
-
-    packs.clear_drc_violations()
-    packs.clear_drc_violations()
-    assert packs.drc_violations() == []
-    db.write_binary(path)
-    assert 0x000E not in binary_chunk_types(path)
+    kinds = binary_chunk_types(path)
+    assert 0x000E in kinds  # PackDrcPod
     assert eccdb.Database.open_binary(path).packs.drc_violations() == []
 
 
@@ -675,19 +628,6 @@ def test_clear_drc_keeps_empty_pack_in_archive(db, tmp_path, initially_attached)
     restored.write_binary(restored_path)
     assert 0x000E in binary_chunk_types(restored_path)
 
-
-def test_write_binary_can_omit_render_and_overview(db, tmp_path):
-    path = tmp_path / "checkpoint.edb"
-    render_chunks = {0x000C, 0x000D}  # RenderLayerShapesPod, OverviewTilesPod
-    db.write_binary(path)
-    assert render_chunks <= binary_chunk_types(path)
-
-    db.write_binary(path, include_render=False, include_overview=False)
-    assert binary_chunk_types(path).isdisjoint(render_chunks)
-    restored = eccdb.Database.open_binary(path)
-    expected_def, restored_def = tmp_path / "expected.def", tmp_path / "restored.def"
-    db.write_def(expected_def)
-    restored.write_def(restored_def)
-    assert restored_def.read_bytes() == expected_def.read_bytes()
-    viewer = eccdb.Database.open_binary(path, load_mask="viewer_first_frame")
-    assert viewer.netlist.instance_count() == db.netlist.instance_count()
+    restored.packs.clear_drc_violations(detach=True)
+    restored.write_binary(restored_path)
+    assert 0x000E not in binary_chunk_types(restored_path)

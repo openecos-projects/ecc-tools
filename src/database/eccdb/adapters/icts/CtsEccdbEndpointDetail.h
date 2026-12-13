@@ -24,7 +24,7 @@ struct NativeEndpoint
   DesignInstanceTermId instance_term;
   DesignBlockTermId block_term;
   LibraryMasterTermDirection instance_direction = LibraryMasterTermDirection::kNone;
-  DesignIoPinDirection block_direction = DesignIoPinDirection::kNone;
+  DesignBlockTermDirection block_direction = DesignBlockTermDirection::kNone;
   std::string debug_name;
   Point location;
   std::string cell_master;
@@ -32,7 +32,7 @@ struct NativeEndpoint
 };
 
 auto resolveDriverIndex(const std::vector<NativeEndpoint>& endpoints) -> std::optional<std::size_t>;
-auto averageInstancePinLocationLikeIdb(const PhysicalDesignService& physical, DesignInstancePinId pin, Point fallback) -> Point;
+auto averageInstancePinLocationLikeIdb(const PhysicalDesignService& physical, DesignInstanceTermId pin, Point fallback) -> Point;
 auto averageBlockPinLocation(const PhysicalDesignService& physical, DesignBlockTermId pin, Point fallback) -> Point;
 
 }  // namespace eccdb::adapter::icts::detail

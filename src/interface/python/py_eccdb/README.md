@@ -27,6 +27,28 @@ db.write_def("routed.def")
 db.write_binary("chip.edb")
 ```
 
+The v3 writer stores the authoritative design and attached reports.
+ChipViewer computes display projections from the design.
+
+`db.library.pin_geometry(term_id)` and `db.library.obs_geometry(master_id)`
+return layer-tagged rectangle and polygon coordinates. The term and master
+remain the identifiers for these queries. Individual outline rows have no
+separate geometry ID.
+
+`db.model().describe("bpin", pin_id).source_geometry` returns a detached dictionary
+with `rectangles`, `polygons`, and `vias` in the BlockPin's source order. Each
+entry includes its layer or via reference and source attributes; coordinates
+remain local to the pin. The descriptor's `bounds` includes pin placement.
+These values have no separate shape IDs, so listing `"shape"` children of a
+`"bpin"` returns an empty page. `source_geometry` is `None` on list records and
+other object kinds; describe a pin to obtain its geometry snapshot.
+
+SPECIALNET `"shape"` references pair `id` with their Net's `owner` ID. Pass
+both to `db.model().describe("shape", ref.id, owner=ref.owner)`. The serial
+stays stable when earlier records are removed and is not reused after clear.
+Wire shape references keep their existing handles and have `owner=None`.
+Listing shapes under a Net returns its SPECIALNET source records.
+
 `supports_lef_def()` reports whether this build includes the native LEF/DEF
 reader before a script attempts text import. `Database.info()` returns the
 same compact diagnostic summary as a Python dictionary; `info_json()` returns
@@ -95,10 +117,12 @@ output directory. In this checkout, PW uses the averaged `runPW()` API;
 `peak=True` raises an error because the newer peak-flow API is unavailable.
 
 Binary v3 supports a single bundle or separate technology, library, and design
-archives. Use `Database.open_binary("chip.edb", load_mask="viewer_first_frame")`
-to read first-frame metadata before loading the full design. The three-file
-legacy format remains readable. Liberty, SDC, and SPEF files are explicit tool
+archives. The three-file legacy format remains readable. Liberty, SDC, and SPEF files are explicit tool
 inputs.
+
+Use `load_mask="native_design"` for a mutable design session with Tech, Library,
+and analysis packs. This mode skips archived Render and Overview chunks. Use
+`load_mask="global_only"` with `info()` for a bundle's name, units, and counts.
 
 Use the same database for tooling, inspection, placement, and geometry:
 
@@ -106,10 +130,8 @@ Use the same database for tooling, inspection, placement, and geometry:
 from ecc_py import eccdb
 
 db = eccdb.Database.open_binary("chip.edb")
-layer = db.tech.find_layer("M1")
-shapes = db.query_layer_sample(layer["id"], db.floorplan.die_bounds, 256)
-payload = db.geometry_payload().fetch_shapes(shapes)
-headers = payload.headers_array()
+instance_ids = db.query_instances_in_rect(eccdb.Rect(0, 0, 100000, 100000))
+routing_counts = db.routing.compact_wire_counts()
 
 placement = db.export_placement_arrays()
 with db.transaction():

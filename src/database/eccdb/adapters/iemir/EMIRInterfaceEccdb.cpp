@@ -9,6 +9,8 @@
 #include <array>
 #include <cmath>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -22,6 +24,8 @@
 #include "PowerPin.hpp"
 #include "PowerVia.hpp"
 #include "PowerWireSegment.hpp"
+#include "common/Polygon.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/geometry/RouteViaArray.h"
@@ -73,14 +77,34 @@ void appendSegment(PowerNet& power_net, const eccdb::PhysicalDesignService& phys
 void appendRectangle(PowerNet& power_net, const eccdb::PhysicalDesignService& physical, const eccdb::TechRoutingLayerId layer,
                      const eccdb::Rect rectangle)
 {
-  const int32_t width_x = rectangle.ur_x - rectangle.ll_x;
-  const int32_t width_y = rectangle.ur_y - rectangle.ll_y;
+  // Each EMIR edge stores both its length and width in signed DBU.
+  const auto width_x = eccdb::checkedDbu(rectangle.width());
+  const auto width_y = eccdb::checkedDbu(rectangle.height());
+  const auto center = rectangle.center();
   if (width_x >= width_y) {
-    appendSegment(power_net, physical, layer, {.x = rectangle.ll_x, .y = rectangle.ll_y + width_y / 2},
-                  {.x = rectangle.ur_x, .y = rectangle.ll_y + width_y / 2}, width_y);
+    appendSegment(power_net, physical, layer, {.x = rectangle.ll_x, .y = center.y},
+                  {.x = rectangle.ur_x, .y = center.y}, width_y);
   } else {
-    appendSegment(power_net, physical, layer, {.x = rectangle.ll_x + width_x / 2, .y = rectangle.ll_y},
-                  {.x = rectangle.ll_x + width_x / 2, .y = rectangle.ur_y}, width_x);
+    appendSegment(power_net, physical, layer, {.x = center.x, .y = rectangle.ll_y},
+                  {.x = center.x, .y = rectangle.ur_y}, width_x);
+  }
+}
+
+void appendPolygon(PowerNet& power_net, const eccdb::PhysicalDesignService& physical,
+                   const eccdb::TechRoutingLayerId layer, std::span<const eccdb::Point> source)
+{
+  const auto points = eccdb::openPolygonPoints(source);
+  for (std::size_t index = 0; index < points.size(); ++index) {
+    const auto begin = points[index];
+    const auto end = points[(index + 1) % points.size()];
+    if (begin.x != end.x && begin.y != end.y) {
+      throw std::invalid_argument("Native EMIR requires Manhattan special-net polygons on " + power_net.get_net_name());
+    }
+  }
+  // A staircase cover would change conductor area and resistance. Only exact
+  // Manhattan decomposition is supported by EMIR's segment representation.
+  for (const auto rectangle : eccdb::decomposePolygonToRectangles(source)) {
+    appendRectangle(power_net, physical, layer, rectangle);
   }
 }
 
@@ -111,7 +135,7 @@ void includeBounds(std::optional<eccdb::Rect>& bounds, const eccdb::Rect rectang
     if (!rule || data.cut_count <= 0) {
       return 0.0;
     }
-    const auto resistance = physical.techViaRuleGenerateCutLayer(rule).resistance_per_cut;
+    const auto resistance = physical.tech().viaRuleGenerateStorage().cutLayer(rule).resistance_per_cut;
     return resistance > 0.0 ? resistance / data.cut_count : 0.0;
   };
 
@@ -152,7 +176,7 @@ void includeBounds(std::optional<eccdb::Rect>& bounds, const eccdb::Rect rectang
                                 const eccdb::TechViaGeometry& geometry) {
       if (ambiguous || !storage.hasFixedViaMaster(candidate_id) || (candidate.flags & eccdb::TechViaMasterFlag::kDefault) == 0u
           || candidate.resistance <= 0.0 || geometry.cut_layer.entity() != data.cut_layer->entity()
-          || storage.cutRects(candidate_id).size() != 1u) {
+          || geometry.cut_geometry.rects.size() + geometry.cut_geometry.polygons.size() != 1u) {
         return;
       }
       const auto candidate_layers = physical.routingViaLayers(candidate_id, {});
@@ -187,21 +211,30 @@ void appendVia(PowerNet& power_net, const eccdb::PhysicalDesignService& physical
   target.set_x(placement.origin.x);
   target.set_y(placement.origin.y);
   const int32_t dbu_per_micron = physical.databaseUnitsPerMicron();
-  const auto append_cut_rectangle = [&](const eccdb::TechLayerId layer, const eccdb::Rect rectangle) {
+  const auto append_cut = [&](const eccdb::TechLayerId layer, const eccdb::Rect bounds, double area_dbu2) {
     data.cut_layer = layer;
     ++data.cut_count;
-    includeBounds(data.cut_bounds, rectangle);
+    includeBounds(data.cut_bounds, bounds);
     if (dbu_per_micron > 0) {
-      data.cut_area_um2 += static_cast<double>(rectangle.ur_x - rectangle.ll_x) * static_cast<double>(rectangle.ur_y - rectangle.ll_y)
-                           / static_cast<double>(dbu_per_micron) / static_cast<double>(dbu_per_micron);
+      data.cut_area_um2 += area_dbu2 / static_cast<double>(dbu_per_micron) / static_cast<double>(dbu_per_micron);
     }
   };
   const auto append_metal_rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
     if (rectangle.layer.entity() != layers.bottom.entity() && rectangle.layer.entity() != layers.top.entity()) {
-      append_cut_rectangle(rectangle.layer, rectangle.rectangle);
+      append_cut(rectangle.layer, rectangle.rectangle,
+                 static_cast<double>(rectangle.rectangle.width()) * static_cast<double>(rectangle.rectangle.height()));
     }
   };
-  const eccdb::PhysicalGeometryVisitor visitor{.rectangle = append_metal_rectangle};
+  const eccdb::PhysicalGeometryVisitor visitor{
+      .rectangle = append_metal_rectangle,
+      .polygon = [&](const eccdb::PhysicalLayerPolygon& polygon) {
+        if (polygon.layer.entity() == layers.bottom.entity() || polygon.layer.entity() == layers.top.entity()) return;
+        const auto twice_area = eccdb::polygonTwiceSignedArea(polygon.points);
+        // A polygon is one original cut, regardless of how many rectangles a
+        // consumer might need to cover it. Preserve its exact physical area.
+        append_cut(polygon.layer, eccdb::pointBounds(polygon.points),
+                   static_cast<double>(twice_area < 0 ? -twice_area : twice_area) / 2.0);
+      }};
   if (placement.tech_via) {
     physical.forEachTechViaGeometry(placement.tech_via, placement.origin, placement.orientation, visitor);
   } else if (placement.design_via) {
@@ -259,7 +292,7 @@ void appendPin(PowerNet& power_net, const uint64_t instance_id, const eccdb::Des
   power_net.get_pin_list().push_back(std::move(target));
 }
 
-void appendIoPin(PowerNet& power_net, const eccdb::DesignIoPin& pin, const eccdb::PhysicalLayerRect& rectangle)
+void appendIoPin(PowerNet& power_net, const eccdb::DesignBlockTerm& pin, const eccdb::PhysicalLayerRect& rectangle)
 {
   PowerPin target;
   target.set_pin_name(pin.name);
@@ -314,6 +347,27 @@ void addPinLayerBox(std::vector<PinLayerBox>& boxes, const eccdb::PhysicalLayerR
   }
 }
 
+void addViaPinLayerBoxes(std::vector<PinLayerBox>& boxes, const eccdb::PhysicalDesignService& physical,
+                         const eccdb::PhysicalViaPlacement& via)
+{
+  const eccdb::PhysicalGeometryVisitor visitor{
+      .rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
+        if (physical.tech().routingLayerStorage().contains(eccdb::TechRoutingLayerId{rectangle.layer.entity()})) {
+          addPinLayerBox(boxes, rectangle);
+        }
+      },
+      .polygon = [&](const eccdb::PhysicalLayerPolygon& polygon) {
+        if (physical.tech().routingLayerStorage().contains(eccdb::TechRoutingLayerId{polygon.layer.entity()})) {
+          addPinLayerBox(boxes, {.layer = polygon.layer, .rectangle = eccdb::pointBounds(polygon.points)});
+        }
+      }};
+  if (via.tech_via) {
+    physical.forEachTechViaGeometry(via.tech_via, via.origin, via.orientation, visitor);
+  } else if (via.design_via) {
+    physical.forEachDesignViaGeometry(via.design_via, via.origin, via.orientation, visitor);
+  }
+}
+
 }  // namespace
 
 static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
@@ -350,16 +404,16 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
     PowerNet target;
     target.set_net_name(net.name);
     target.set_type(type);
-    physical.forEachNetWireShape(net_id, [&](const auto, const auto&, const auto, const auto& shape, const auto* attributes) {
+    physical.design().routingStorage().forEachNetWireShape(net_id, [&](const auto, const auto&, const auto, const auto& shape, const auto* attributes) {
       appendRouteShape(target, physical, shape, attributes);
     });
-    physical.forEachNetGeometry(
+    physical.design().routingStorage().forEachNetGeometry(
         net_id,
-        {.rectangle = [&](const eccdb::DesignGeometryRectangle& rectangle) { appendRectangle(target, physical, rectangle.layer, rectangle.rectangle); },
-         .polygon = [&](const eccdb::DesignGeometryPolygon& polygon) {
-           EMIRLOG.warn(Loc::current(), "Native EMIR skips non-rectangular special-net polygon on ", net.name, ".");
+        {.rectangle = [&](const eccdb::DesignNetRectangle& rectangle) { appendRectangle(target, physical, rectangle.layer, rectangle.rectangle); },
+         .polygon = [&](const eccdb::DesignNetPolygon& polygon) {
+           appendPolygon(target, physical, polygon.layer, polygon.points);
          },
-         .via = [&](const eccdb::DesignGeometryNetVia& via) {
+         .via = [&](const eccdb::DesignNetVia& via) {
            for (const auto origin : via.origins) {
              appendVia(target, physical, {.tech_via = via.tech_via, .design_via = via.design_via, .origin = origin, .orientation = via.orientation});
            }
@@ -373,9 +427,8 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
              has_geometry = true;
              return;
            }
-           for (const auto master_pin : physical.masterPins(instance_pin.master_term)) {
-             const auto& port = physical.library().masterPortStorage().masterPin(master_pin);
-             const auto& geometry = physical.library().geometryStorage();
+           for (const auto master_pin : physical.masterPorts(instance_pin.master_term)) {
+             const auto& port = physical.library().masterPortStorage().masterPort(master_pin);
              for (const auto& clause : port.layer_clauses) {
                if (physical.isMastersliceLayer(clause.layer)
                    || physical.tech().implantLayerStorage().contains(eccdb::TechImplantLayerId{clause.layer.entity()})) {
@@ -383,18 +436,28 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
                }
                has_geometry |= !clause.geometry.empty();
                std::optional<eccdb::Rect> bounds;
-               for (const auto shape : clause.geometry) {
-                 if (!geometry.geometryRegistry().template has<eccdb::GeometryRectangle>(shape)) {
-                   continue;
-                 }
-                 const auto placed = placedBounds(physical, instance_pin.instance, geometry.rectangle(shape).rectangle);
-                 includeBounds(bounds, placed);
+               for (const auto rectangle : clause.geometry.rects) {
+                 includeBounds(bounds, placedBounds(physical, instance_pin.instance, rectangle));
+               }
+               for (const auto& polygon : clause.geometry.polygons) {
+                 includeBounds(bounds, placedBounds(physical, instance_pin.instance, polygon.bounds()));
                }
                if (bounds) {
                  appendPin(target, instance_id, instance, term,
                            eccdb::PhysicalLayerRect{.layer = clause.layer, .rectangle = *bounds});
                }
              }
+             physical.forEachPlacedInstanceMasterPinGeometry(
+                 pin_id, master_pin,
+                 {.via = [&](const eccdb::PhysicalViaPlacement& via) {
+                   std::vector<PinLayerBox> boxes;
+                   addViaPinLayerBoxes(boxes, physical, via);
+                   has_geometry |= !boxes.empty();
+                   for (const auto& box : boxes) {
+                     appendPin(target, instance_id, instance, term,
+                               eccdb::PhysicalLayerRect{.layer = box.layer, .rectangle = box.bounds});
+                   }
+                 }});
            }
          },
          .io_pin = [&](const auto pin_id, const auto& pin) {
@@ -407,7 +470,11 @@ static void populateEmirDatabaseFromEccdb(eccdb::DatabaseContext& context)
                  block_pin,
                  {.rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
                     addPinLayerBox(boxes, rectangle);
-                  }});
+                  },
+                  .polygon = [&](const eccdb::PhysicalLayerPolygon& polygon) {
+                    addPinLayerBox(boxes, {.layer = polygon.layer, .rectangle = eccdb::pointBounds(polygon.points)});
+                  },
+                  .via = [&](const eccdb::PhysicalViaPlacement& via) { addViaPinLayerBoxes(boxes, physical, via); }});
              for (const auto& box : boxes) {
                appendIoPin(target, pin, eccdb::PhysicalLayerRect{.layer = box.layer, .rectangle = box.bounds});
              }

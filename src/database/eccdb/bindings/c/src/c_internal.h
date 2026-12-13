@@ -124,20 +124,6 @@ struct Names
   uint64_t net(std::string_view name) const;
 };
 
-struct FirstFrame
-{
-  struct Layer
-  {
-    binary_v3::TechLayerPod record;
-    std::string name;
-  };
-
-  std::vector<Layer> layers;
-  std::vector<binary_v3::OverviewTilePod> tiles;
-  int64_t base_tile_size = 0;
-  std::unique_ptr<ChipSession> packs;
-};
-
 struct PartialLoad
 {
   std::unique_ptr<binary_v3::BinaryV3Reader> reader;
@@ -145,7 +131,6 @@ struct PartialLoad
   binary_v3::DesignGlobalPod global{};
   std::string name;
   std::optional<Names> netlist;
-  std::optional<FirstFrame> viewer;
 };
 
 PartialLoad loadPartial(std::unique_ptr<binary_v3::BinaryV3Reader> reader, binary_v3::BinaryDependencies dependencies,
@@ -171,9 +156,7 @@ struct Db
   std::vector<eccdb_edit_session_t*> edits;
 
   ChipSession& chip();
-  const ChipSession& readPacks();
   const Names* partialNetlist() const;
-  const FirstFrame* firstFrame() const;
   Snapshot snapshot();
   void restore(Snapshot&& snapshot);
   void checkAccess() const;
@@ -264,7 +247,6 @@ inline Point point(eccdb_point_t p)
 DesignInstanceId instanceId(Db& db, uint64_t token);
 DesignNetId netId(Db& db, uint64_t token);
 LibraryCellMasterId masterId(Db& db, eccdb_master_id_t id);
-void validateLayer(Db& db, eccdb_layer_id_t id);
 void closeEdits(Db& db);
 
 }  // namespace eccdb::c_api

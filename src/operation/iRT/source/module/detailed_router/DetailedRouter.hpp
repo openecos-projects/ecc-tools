@@ -36,6 +36,7 @@
 #include "Database.hpp"
 #include "Net.hpp"
 #include "RTHeader.hpp"
+#include "json.hpp"
 
 namespace ids {
 struct VerificationOptions;
@@ -123,10 +124,10 @@ class DetailedRouter
   DetailedRouter& operator=(DetailedRouter&& other) = delete;
 
   // function
-  DRModel initDRModel(bool resume);
-  bool routeDRModel(DRModel& dr_model, const DRCheckpointOptions& checkpoints);
-  void captureReplay(DRModel& model, std::string_view phase);
-  bool touchesMiddleRepairScope(DRModel& model, const PlanarRect& rect, const std::set<DRBoxId, CmpDRBoxId>* scope);
+  DRModel initDRModel();
+  bool routeDRModel(DRModel& dr_model);
+  void runNormalIteration(DRModel& dr_model, DRIterParam& iter_param, int32_t normal_iter, int32_t normal_iter_num, int32_t step_iter,
+                          bool capture_replay);
   void setDRIterParam(DRModel& dr_model, int32_t iter, DRIterParam& dr_iter_param);
   void initDRBoxMap(DRModel& dr_model);
   void buildBoxSchedule(DRModel& dr_model);
@@ -141,7 +142,8 @@ class DetailedRouter
   static std::optional<PlanarRect> getDRBoxIndexRect(DRModel& model, const PlanarRect& rect);
   std::set<DRBoxId, CmpDRBoxId> getDRBoxIdSet(DRModel& dr_model, PlanarRect real_rect);
   void routeDRBoxMap(DRModel& dr_model);
-  bool routeNormalBoxes(DRModel& dr_model);
+  nlohmann::json replayRegions(DRModel& model);
+  void captureReplay(DRModel& model, std::string_view phase, nlohmann::json regions = nlohmann::json::object());
   void routeDRBoxList(DRModel& dr_model, const std::vector<DRBoxId>& dr_box_id_list);
   void routeDRBox(DRModel& dr_model, DRBox& dr_box, DRProgressGuard* repair_progress = nullptr, bool need_route_violations = true);
   void rerouteCleanDRBox(DRModel& dr_model, DRBox& dr_box, bool need_route_violations = true);

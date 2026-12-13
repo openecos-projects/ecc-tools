@@ -19,7 +19,8 @@
 #include "Logger.hpp"
 #include "RTInterfaceEccdbTechDetail.h"
 #include "design/DesignStore.h"
-#include "geometry/PolygonRectDecomposer.h"
+#include "design/GeometryTransform.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "library/LibraryStore.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/geometry/RouteViaArray.h"
@@ -82,7 +83,7 @@ class InstancePinPointerTable
  public:
   explicit InstancePinPointerTable(const eccdb::DesignNetlistStorage& netlist)
   {
-    netlist.forEachInstancePin([this](eccdb::DesignInstancePinId id, const eccdb::DesignInstancePin& pin) {
+    netlist.forEachInstanceTerm([this](eccdb::DesignInstanceTermId id, const eccdb::DesignInstanceTerm& pin) {
       const auto index = static_cast<std::size_t>(entt::to_entity(id.entity()));
       if (index >= _values.size()) {
         _values.resize(index + 1u);
@@ -91,7 +92,7 @@ class InstancePinPointerTable
     });
   }
 
-  [[nodiscard]] const eccdb::DesignInstancePin* tryGet(eccdb::DesignInstancePinId id) const noexcept
+  [[nodiscard]] const eccdb::DesignInstanceTerm* tryGet(eccdb::DesignInstanceTermId id) const noexcept
   {
     const auto index = static_cast<std::size_t>(entt::to_entity(id.entity()));
     return index < _values.size() ? _values[index] : nullptr;
@@ -99,13 +100,13 @@ class InstancePinPointerTable
 
   // All caller IDs come from the immutable design's own pin lists, which were
   // used to populate this table.
-  [[nodiscard]] const eccdb::DesignInstancePin& get(eccdb::DesignInstancePinId id) const noexcept
+  [[nodiscard]] const eccdb::DesignInstanceTerm& get(eccdb::DesignInstanceTermId id) const noexcept
   {
     return *_values[static_cast<std::size_t>(entt::to_entity(id.entity()))];
   }
 
  private:
-  std::vector<const eccdb::DesignInstancePin*> _values;
+  std::vector<const eccdb::DesignInstanceTerm*> _values;
 };
 
 struct WrapperEntityTables
@@ -127,7 +128,7 @@ struct WrapperEntityTables
 
   InstancePinPointerTable instance_pins;
   EntityPointerTable<eccdb::DesignInstance, eccdb::DesignRegistry::registry_type> instances;
-  EntityPointerTable<eccdb::DesignIoPin, eccdb::DesignRegistry::registry_type> io_pins;
+  EntityPointerTable<eccdb::DesignBlockTerm, eccdb::DesignRegistry::registry_type> io_pins;
   EntityPointerTable<eccdb::DesignBlockPin, eccdb::DesignRegistry::registry_type> block_pins;
   EntityPointerTable<eccdb::DesignNet, eccdb::DesignRegistry::registry_type> nets;
   EntityPointerTable<eccdb::LibraryCellMaster, eccdb::LibraryRegistry::registry_type> masters;
@@ -139,88 +140,6 @@ struct WrapperEntityTables
 inline bool isPadMaster(eccdb::LibraryCellMasterType type)
 {
   return type >= eccdb::LibraryCellMasterType::kPad && type <= eccdb::LibraryCellMasterType::kPadAreaIo;
-}
-
-inline void transformCoordinate(int32_t& x, int32_t& y, eccdb::DesignOrientation orient, eccdb::Point origin, int32_t width, int32_t height)
-{
-  switch (orient) {
-    case eccdb::DesignOrientation::kN:
-      return;
-    case eccdb::DesignOrientation::kW: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dy + height + origin.x;
-      y = dx + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kS: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dx + width + origin.x;
-      y = -dy + height + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kE: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = dy + origin.x;
-      y = -dx + width + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFN: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dx + width + origin.x;
-      y = dy + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFS: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = dx + origin.x;
-      y = -dy + height + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFW: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = dy + origin.x;
-      y = dx + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFE: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dy + height + origin.x;
-      y = -dx + width + origin.y;
-      return;
-    }
-  }
-}
-
-inline eccdb::Rect transformRect(eccdb::Rect rect, eccdb::DesignOrientation orient, eccdb::Point origin, int32_t width, int32_t height)
-{
-  int32_t ll_x = rect.ll_x;
-  int32_t ll_y = rect.ll_y;
-  int32_t ur_x = rect.ur_x;
-  int32_t ur_y = rect.ur_y;
-  transformCoordinate(ll_x, ll_y, orient, origin, width, height);
-  transformCoordinate(ur_x, ur_y, orient, origin, width, height);
-  return eccdb::Rect{
-      .ll_x = std::min(ll_x, ur_x), .ll_y = std::min(ll_y, ur_y), .ur_x = std::max(ll_x, ur_x), .ur_y = std::max(ll_y, ur_y)};
-}
-
-inline eccdb::Rect placeMasterRect(eccdb::Rect local, eccdb::Point origin, eccdb::DesignOrientation orient, int32_t width, int32_t height)
-{
-  return transformRect(local.offset(origin.x, origin.y), orient, origin, width, height);
-}
-
-inline eccdb::Point placeMasterPoint(eccdb::Point local, eccdb::Point origin, eccdb::DesignOrientation orient, int32_t width,
-                                     int32_t height)
-{
-  eccdb::Point placed{local.x + origin.x, local.y + origin.y};
-  transformCoordinate(placed.x, placed.y, orient, origin, width, height);
-  return placed;
 }
 
 struct LayeredRect
@@ -310,13 +229,13 @@ inline NetSkipInfo analyzeNetSkip(const eccdb::DesignStore& design, const Wrappe
     return info;
   }
   const auto& design_registry = design.designRegistry().registry();
-  const auto* io_pin_component = design_registry.try_get<const eccdb::DesignNetIoPins>(net.entity());
-  const auto* instance_pin_component = design_registry.try_get<const eccdb::DesignNetInstancePins>(net.entity());
-  const auto io_pins = io_pin_component == nullptr ? std::span<const eccdb::DesignIoPinId>{}
-                                                   : std::span<const eccdb::DesignIoPinId>{io_pin_component->values};
+  const auto* io_pin_component = design_registry.try_get<const eccdb::DesignNetBlockTerms>(net.entity());
+  const auto* instance_pin_component = design_registry.try_get<const eccdb::DesignNetInstanceTerms>(net.entity());
+  const auto io_pins = io_pin_component == nullptr ? std::span<const eccdb::DesignBlockTermId>{}
+                                                   : std::span<const eccdb::DesignBlockTermId>{io_pin_component->values};
   const auto instance_pins = instance_pin_component == nullptr
-                                 ? std::span<const eccdb::DesignInstancePinId>{}
-                                 : std::span<const eccdb::DesignInstancePinId>{instance_pin_component->values};
+                                 ? std::span<const eccdb::DesignInstanceTermId>{}
+                                 : std::span<const eccdb::DesignInstanceTermId>{instance_pin_component->values};
   const bool has_io_pin = io_pins.size() == 1;
   bool has_io_cell = false;
   if (instance_pins.size() == 1) {

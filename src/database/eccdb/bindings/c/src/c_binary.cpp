@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 
 #include "binary/v3/ChunkData.h"
-#include "binary/v3/Projection.h"
 #include "c_internal.h"
 
 using namespace eccdb;
@@ -11,17 +10,12 @@ using namespace eccdb::binary_v3::detail;
 
 namespace {
 
-const BinaryV3Chunk* findChunk(const std::vector<BinaryV3Chunk>& chunks, BinaryV3ChunkType type)
-{
-  const auto it = std::ranges::find_if(chunks, [&](const auto& chunk) { return chunk.entry.chunk_type == static_cast<uint32_t>(type); });
-  return it == chunks.end() ? nullptr : &*it;
-}
-
 const BinaryV3Chunk& chunkAt(const std::vector<BinaryV3Chunk>& chunks, BinaryV3ChunkType type)
 {
-  if (const auto* chunk = findChunk(chunks, type))
-    return *chunk;
-  throw SchemaError("missing required Binary v3 projection chunk");
+  const auto it = std::ranges::find_if(chunks, [&](const auto& chunk) { return chunk.entry.chunk_type == static_cast<uint32_t>(type); });
+  if (it == chunks.end())
+    throw SchemaError("missing required Binary v3 projection chunk");
+  return *it;
 }
 
 class Strings
@@ -76,35 +70,6 @@ Names loadNames(const std::vector<BinaryV3Chunk>& chunks, const Strings& strings
   return names;
 }
 
-FirstFrame loadFirstFrame(const std::vector<BinaryV3Chunk>& chunks, const Strings& strings, const BinaryV3Chunk& symbols)
-{
-  using enum BinaryV3ChunkType;
-  FirstFrame frame;
-  const auto& layers = chunkAt(chunks, kTechLayersPod);
-  const auto stride = layers.entry.record_stride;
-  if (stride < sizeof(TechLayerPod) || layers.bytes.size() % stride)
-    throw SchemaError("invalid Binary v3 layer table");
-  const auto count = eccdb::c_api::count32(layers.bytes.size() / stride);
-  frame.layers.reserve(count);
-  for (const auto& row : ChunkView(layers.bytes).table<TechLayerPod>({0, count, stride})) {
-    frame.layers.push_back({row, std::string(strings.at(row.name_sym))});
-  }
-
-  if (const auto* overview = findChunk(chunks, kOverviewTilesPod)) {
-    const ChunkView tiles(overview->bytes);
-    const auto header = tiles.at<OverviewHeader>();
-    if (header.base_tile_size <= 0)
-      throw SchemaError("invalid Binary v3 overview tile size");
-    frame.base_tile_size = header.base_tile_size;
-    frame.tiles = tiles.table<OverviewTilePod>(header.records);
-  }
-  frame.packs = std::make_unique<ChipSession>();
-  decodeDesignSymbols(symbols, frame.packs->symbols());
-  for (const auto& chunk : chunks)
-    restorePack(chunk, *frame.packs);
-  return frame;
-}
-
 }  // namespace
 
 uint64_t Names::instance(std::string_view name) const
@@ -132,8 +97,6 @@ PartialLoad eccdb::c_api::loadPartial(std::unique_ptr<BinaryV3Reader> reader, Bi
   partial.name = strings.at(partial.global.design_name_sym);
   if (mask == BinaryLoadMask::kNetlistOnly)
     partial.netlist = loadNames(chunks, strings);
-  if (mask == BinaryLoadMask::kViewerFirstFrame)
-    partial.viewer = loadFirstFrame(chunks, strings, symbols);
   partial.reader = std::move(reader);
   partial.dependencies = std::move(dependencies);
   return partial;

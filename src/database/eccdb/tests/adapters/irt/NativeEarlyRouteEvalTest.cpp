@@ -38,9 +38,9 @@ class NativeEvalTest : public testing::Test
     const auto net = netlist.createNet({.name = "net" + std::to_string(net_count++), .use = use});
     int pin_index = 0;
     for (const auto point : points) {
-      const auto io = netlist.createIoPin(
+      const auto io = netlist.createBlockTerm(
           {.name = "pin" + std::to_string(net_count) + "_" + std::to_string(pin_index++)},
-          {DesignBlockPinInput{.flags = DesignIoPinPortFlag::kExplicit | DesignIoPinPortFlag::kHasPlacement,
+          {DesignBlockPin{.flags = DesignBlockPinFlag::kExplicit | DesignBlockPinFlag::kHasPlacement,
                                .placement_status = DesignPlacementStatus::kFixed,
                                .origin = point,
                                .rectangles = {{.layer = TechLayerId{pin_layer.entity()}, .rectangle = {0, 0, 2, 2}}}}});
@@ -60,7 +60,7 @@ class NativeEvalTest : public testing::Test
 
   TechStore tech;
   LibraryStore library{tech.techRegistry()};
-  DesignStore design{tech.techRegistry(), library.libraryRegistry(), &tech.geometryRegistry()};
+  DesignStore design{tech.techRegistry(), library.libraryRegistry()};
   DatabaseContext context{tech, library, design};
   TechRoutingLayerId pin_layer;
   int net_count = 0;

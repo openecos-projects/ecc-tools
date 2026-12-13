@@ -140,13 +140,14 @@ auto canonicalSegmentKey(const Segment<LayerCoord>* segment)
   if (second < first) {
     std::swap(first, second);
   }
-  return std::tuple{std::get<0>(first),  std::get<1>(first),  std::get<2>(first),
-                    std::get<0>(second), std::get<1>(second), std::get<2>(second)};
+  return std::tuple{std::get<0>(first), std::get<1>(first), std::get<2>(first), std::get<0>(second), std::get<1>(second),
+                    std::get<2>(second)};
 }
 
 auto canonicalPatchKey(const EXTLayerRect* patch)
 {
-  return std::tuple{patch->get_layer_idx(), patch->get_real_ll_x(), patch->get_real_ll_y(), patch->get_real_ur_x(), patch->get_real_ur_y()};
+  return std::tuple{patch->get_layer_idx(), patch->get_real_ll_x(), patch->get_real_ll_y(), patch->get_real_ur_x(),
+                    patch->get_real_ur_y()};
 }
 
 }  // namespace
@@ -161,17 +162,17 @@ void EccdbRtDesignSource::outputTrackGrid(Database& database)
     auto& axis = routing_layers[static_cast<std::size_t>(index)].get_track_axis();
     for (const ScaleGrid& grid : axis.get_x_grid_list()) {
       replacements.push_back(eccdb::DesignTrackGrid{.axis = eccdb::DesignAxis::kX,
-                                                    .start = grid.get_start_line(),
-                                                    .track_count = static_cast<uint32_t>(grid.get_step_num() + 1),
-                                                    .step = grid.get_step_length(),
-                                                    .layers = {layer}});
+                                                            .start = grid.get_start_line(),
+                                                            .track_count = static_cast<uint32_t>(grid.get_step_num() + 1),
+                                                            .step = grid.get_step_length(),
+                                                            .layers = {layer}});
     }
     for (const ScaleGrid& grid : axis.get_y_grid_list()) {
       replacements.push_back(eccdb::DesignTrackGrid{.axis = eccdb::DesignAxis::kY,
-                                                    .start = grid.get_start_line(),
-                                                    .track_count = static_cast<uint32_t>(grid.get_step_num() + 1),
-                                                    .step = grid.get_step_length(),
-                                                    .layers = {layer}});
+                                                            .start = grid.get_start_line(),
+                                                            .track_count = static_cast<uint32_t>(grid.get_step_num() + 1),
+                                                            .step = grid.get_step_length(),
+                                                            .layers = {layer}});
     }
   }
 
@@ -184,15 +185,15 @@ void EccdbRtDesignSource::outputGCellGrid(Database& database)
   std::vector<eccdb::DesignGCellGrid> replacements;
   for (const ScaleGrid& grid : axis.get_x_grid_list()) {
     replacements.push_back(eccdb::DesignGCellGrid{.axis = eccdb::DesignAxis::kX,
-                                                  .start = grid.get_start_line(),
-                                                  .line_count = static_cast<uint32_t>(grid.get_step_num() + 1),
-                                                  .step = grid.get_step_length()});
+                                                          .start = grid.get_start_line(),
+                                                          .line_count = static_cast<uint32_t>(grid.get_step_num() + 1),
+                                                          .step = grid.get_step_length()});
   }
   for (const ScaleGrid& grid : axis.get_y_grid_list()) {
     replacements.push_back(eccdb::DesignGCellGrid{.axis = eccdb::DesignAxis::kY,
-                                                  .start = grid.get_start_line(),
-                                                  .line_count = static_cast<uint32_t>(grid.get_step_num() + 1),
-                                                  .step = grid.get_step_length()});
+                                                          .start = grid.get_start_line(),
+                                                          .line_count = static_cast<uint32_t>(grid.get_step_num() + 1),
+                                                          .step = grid.get_step_length()});
   }
 
   static_cast<void>(eccdb::FloorplanService{databaseContext()}.replaceGCellGrids(std::move(replacements)));
@@ -281,20 +282,20 @@ void EccdbRtDesignSource::outputNetList(DataManager& results)
       if (const auto found = raw_result_map.find(net_idx); found != raw_result_map.end()) {
         segments.clear();
         segments.reserve(found->second.size());
-        for (const auto& segment : found->second)
-          segments.push_back(&segment);
-        std::sort(segments.begin(), segments.end(),
-                  [](const auto* lhs, const auto* rhs) { return canonicalSegmentKey(lhs) < canonicalSegmentKey(rhs); });
+        for (const auto& segment : found->second) segments.push_back(&segment);
+        std::sort(segments.begin(), segments.end(), [](const auto* lhs, const auto* rhs) {
+          return canonicalSegmentKey(lhs) < canonicalSegmentKey(rhs);
+        });
         for (const auto* segment : segments) {
           const LayerCoord& first = segment->get_first();
           const LayerCoord& second = segment->get_second();
           if (first.get_layer_idx() == second.get_layer_idx()) {
             const auto layer = requireLayer(first.get_layer_idx());
-            shapes.push_back(
-                eccdb::DesignRouteShape{.layer = layer,
-                                        .source_path = nextSourcePath(),
-                                        .geometry = eccdb::DesignRouteSegment{.begin = {.position = {first.get_x(), first.get_y()}},
-                                                                              .end = {.position = {second.get_x(), second.get_y()}}}});
+            shapes.push_back(eccdb::DesignRouteShape{.layer = layer,
+                                                     .source_path = nextSourcePath(),
+                                                     .geometry = eccdb::DesignRouteSegment{
+                                                         .begin = {.position = {first.get_x(), first.get_y()}},
+                                                         .end = {.position = {second.get_x(), second.get_y()}}}});
           } else {
             const int32_t below_layer = std::min(first.get_layer_idx(), second.get_layer_idx());
             const int32_t top_layer = std::max(first.get_layer_idx(), second.get_layer_idx());
@@ -321,32 +322,35 @@ void EccdbRtDesignSource::outputNetList(DataManager& results)
             shapes.push_back(eccdb::DesignRouteShape{
                 .layer = entry_layer,
                 .source_path = nextSourcePath(),
-                .geometry
-                = eccdb::DesignRouteVia{.origin = {.position = {first.get_x(), first.get_y()}}, .via = via, .exit_layer = exit_layer}});
+                .geometry = eccdb::DesignRouteVia{
+                    .origin = {.position = {first.get_x(), first.get_y()}},
+                    .via = via,
+                    .exit_layer = exit_layer}});
           }
         }
       }
       if (const auto found = raw_patch_map.find(net_idx); found != raw_patch_map.end()) {
         patches.clear();
         patches.reserve(found->second.size());
-        for (const auto& patch : found->second)
-          patches.push_back(&patch);
-        std::sort(patches.begin(), patches.end(),
-                  [](const auto* lhs, const auto* rhs) { return canonicalPatchKey(lhs) < canonicalPatchKey(rhs); });
+        for (const auto& patch : found->second) patches.push_back(&patch);
+        std::sort(patches.begin(), patches.end(), [](const auto* lhs, const auto* rhs) {
+          return canonicalPatchKey(lhs) < canonicalPatchKey(rhs);
+        });
         for (const auto* patch : patches) {
           const auto anchor = eccdb::DesignWirePoint{.position = {patch->get_real_ll_x(), patch->get_real_ll_y()}};
-          shapes.push_back(eccdb::DesignRouteShape{.layer = requireLayer(patch->get_layer_idx()),
-                                                   .source_path = nextSourcePath(),
-                                                   .geometry = eccdb::DesignRoutePatch{.anchor = anchor,
-                                                                                       .rectangle = {.ll_x = patch->get_real_ll_x(),
-                                                                                                     .ll_y = patch->get_real_ll_y(),
-                                                                                                     .ur_x = patch->get_real_ur_x(),
-                                                                                                     .ur_y = patch->get_real_ur_y()}}});
+          shapes.push_back(eccdb::DesignRouteShape{
+              .layer = requireLayer(patch->get_layer_idx()),
+              .source_path = nextSourcePath(),
+              .geometry = eccdb::DesignRoutePatch{
+                  .anchor = anchor,
+                  .rectangle = {.ll_x = patch->get_real_ll_x(),
+                                .ll_y = patch->get_real_ll_y(),
+                                .ur_x = patch->get_real_ur_x(),
+                                .ur_y = patch->get_real_ur_y()}}});
         }
       }
       // Omitting a Net with no detailed results preserves its existing routes.
-      if (!shapes.empty())
-        emit({.net = net, .outcome = eccdb::RoutedResultOutcome::kReplace, .shapes = shapes});
+      if (!shapes.empty()) emit({.net = net, .outcome = eccdb::RoutedResultOutcome::kReplace, .shapes = shapes});
     }
   };
   const auto result_count_hint = std::min(net_order.size(), raw_result_map.size() + raw_patch_map.size());

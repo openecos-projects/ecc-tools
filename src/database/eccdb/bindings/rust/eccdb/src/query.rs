@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 
-use std::sync::atomic::AtomicI32;
 
 use eccdb_sys as sys;
 
 use crate::{
-    error::{check, output},
-    Database, InstanceId, LayerId, Point, Rect, Result, ShapeId,
+    error::check,
+    Database, InstanceId, Rect, Result,
 };
 
 /// Results in the order returned by the spatial index.
@@ -33,84 +32,6 @@ fn query<T: Default + Clone, I>(
 }
 
 impl Database {
-    pub fn query_layer_shapes(
-        &self,
-        layer: LayerId,
-        rect: Rect,
-        capacity: u32,
-    ) -> Result<QueryHits<ShapeId>> {
-        query(capacity, ShapeId, |ids, count, truncated| {
-            // SAFETY: The handle and outputs are live; ids has capacity entries.
-            unsafe {
-                sys::eccdb_query_layer_shapes(
-                    self.raw,
-                    layer.0,
-                    rect.into(),
-                    capacity,
-                    ids,
-                    count,
-                    truncated,
-                )
-            }
-        })
-    }
-
-    /// Examines at most max_candidates directory entries without warming the spatial tree.
-    pub fn query_layer_sample(
-        &self,
-        layer: LayerId,
-        rect: Rect,
-        max_candidates: u32,
-        capacity: u32,
-    ) -> Result<Vec<ShapeId>> {
-        let capacity = capacity.min(max_candidates);
-        let hits = query(capacity, ShapeId, |ids, count, _| {
-            // SAFETY: The handle and outputs are live; ids has capacity entries.
-            unsafe {
-                sys::eccdb_query_layer_sample(
-                    self.raw,
-                    layer.0,
-                    rect.into(),
-                    max_candidates,
-                    capacity,
-                    ids,
-                    count,
-                )
-            }
-        })?;
-        Ok(hits.ids)
-    }
-
-    /// Stops after budget hits or when cancel is set to a nonzero value.
-    pub fn query_layer_prefix(
-        &self,
-        layer: LayerId,
-        rect: Rect,
-        budget: u32,
-        cancel: &AtomicI32,
-        capacity: u32,
-    ) -> Result<QueryHits<ShapeId>> {
-        let capacity = capacity.min(budget);
-        query(capacity, ShapeId, |ids, count, truncated| {
-            // SAFETY: The handle and outputs are live; ids has capacity entries.
-            // AtomicI32 supplies aligned i32 storage and the C ABI reads it
-            // only through aligned, relaxed 32-bit atomic loads.
-            unsafe {
-                sys::eccdb_query_layer_prefix(
-                    self.raw,
-                    layer.0,
-                    rect.into(),
-                    budget,
-                    cancel.as_ptr().cast(),
-                    capacity,
-                    ids,
-                    count,
-                    truncated,
-                )
-            }
-        })
-    }
-
     pub fn query_instances_in_rect(
         &self,
         rect: Rect,
@@ -129,11 +50,5 @@ impl Database {
                 )
             }
         })
-    }
-
-    pub fn hit_test_point(&self, point: Point, radius: i32) -> Result<ShapeId> {
-        // SAFETY: The handle and writable output slot are live.
-        output(|out| unsafe { sys::eccdb_hit_test_point(self.raw, point.into(), radius, out) })
-            .map(ShapeId)
     }
 }

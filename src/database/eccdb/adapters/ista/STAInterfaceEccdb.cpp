@@ -60,15 +60,15 @@ namespace {
   }
 }
 
-[[nodiscard]] PinDirection toDirection(const eccdb::DesignIoPinDirection direction)
+[[nodiscard]] PinDirection toDirection(const eccdb::DesignBlockTermDirection direction)
 {
   switch (direction) {
-    case eccdb::DesignIoPinDirection::kInput:
+    case eccdb::DesignBlockTermDirection::kInput:
       return PinDirection::kInput;
-    case eccdb::DesignIoPinDirection::kOutput:
+    case eccdb::DesignBlockTermDirection::kOutput:
       return PinDirection::kOutput;
-    case eccdb::DesignIoPinDirection::kInOut:
-    case eccdb::DesignIoPinDirection::kFeedThru:
+    case eccdb::DesignBlockTermDirection::kInOut:
+    case eccdb::DesignBlockTermDirection::kFeedThru:
       return PinDirection::kInout;
     default:
       return PinDirection::kNone;
@@ -134,7 +134,7 @@ class SpefTimingNameIndex
 
   [[nodiscard]] std::string ioPinName(const std::string_view raw_name) const { return projectAtomic(raw_name, _pin_names); }
 
-  [[nodiscard]] SpefSpellingMatch instancePin(const std::string_view raw_instance, const std::string_view raw_term) const
+  [[nodiscard]] SpefSpellingMatch instanceTerm(const std::string_view raw_instance, const std::string_view raw_term) const
   {
     if (_pin_names.empty()) {
       return SpefSpellingMatch::kUnmatched;
@@ -212,14 +212,7 @@ struct BoundsAccumulator
   void add(std::span<const eccdb::Point> points)
   {
     if (points.empty()) return;
-    eccdb::Rect rectangle{.ll_x = points.front().x, .ll_y = points.front().y, .ur_x = points.front().x, .ur_y = points.front().y};
-    for (const auto point : points) {
-      rectangle.ll_x = std::min(rectangle.ll_x, point.x);
-      rectangle.ll_y = std::min(rectangle.ll_y, point.y);
-      rectangle.ur_x = std::max(rectangle.ur_x, point.x);
-      rectangle.ur_y = std::max(rectangle.ur_y, point.y);
-    }
-    add(rectangle);
+    add(eccdb::pointBounds(points));
   }
 };
 
@@ -272,12 +265,12 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
     bool has_exact_spef_pin = false;
     bool has_decoded_spef_pin = false;
     for (const auto pin_id : instance_pins) {
-      const auto& instance_pin = netlist.instancePin(pin_id);
+      const auto& instance_pin = netlist.instanceTerm(pin_id);
       const auto& term = library.masterTermStorage().masterTerm(instance_pin.master_term);
       if (!isSignal(term.use)) {
         continue;
       }
-      const auto match = spef_names.instancePin(instance.name, term.name);
+      const auto match = spef_names.instanceTerm(instance.name, term.name);
       has_exact_spef_pin |= match == SpefSpellingMatch::kExact;
       has_decoded_spef_pin |= match == SpefSpellingMatch::kDecoded;
     }
@@ -297,12 +290,12 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
     network.instances().try_emplace(instance_name, std::move(target));
 
     for (const auto pin_id : instance_pins) {
-      const auto& instance_pin = netlist.instancePin(pin_id);
+      const auto& instance_pin = netlist.instanceTerm(pin_id);
       const auto& term = library.masterTermStorage().masterTerm(instance_pin.master_term);
       if (!isSignal(term.use)) {
         continue;
       }
-      const auto match = spef_names.instancePin(instance.name, term.name);
+      const auto match = spef_names.instanceTerm(instance.name, term.name);
       const auto pin_name = match == SpefSpellingMatch::kDecoded ? decodeSpefEscapes(term.name) : term.name;
       const auto full_name = instance_name + ":" + pin_name;
       const auto raw_full_name = instance.name + ":" + term.name;
@@ -327,7 +320,7 @@ void populateDatabaseFromEccdb(eccdb::DatabaseContext& context, const NativeTimi
     }
   });
 
-  netlist.forEachIoPin([&](const auto pin_id, const auto& pin) {
+  netlist.forEachBlockTerm([&](const auto pin_id, const auto& pin) {
     if (!isSignal(pin.use) || (pin.net && !isSignal(netlist.net(pin.net).use))
         || (pin.special_net && !isSignal(netlist.net(pin.special_net).use))) {
       return;

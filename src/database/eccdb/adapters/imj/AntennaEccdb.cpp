@@ -27,12 +27,14 @@
 #include "ACModel.hpp"
 #include "ACViolationType.hpp"
 #include "context/DatabaseContext.h"
+#include "design/DesignStore.h"
 #include "geometry/PhysicalDesignService.h"
-#include "geometry/PolygonRectDecomposer.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "service/antenna/AntennaService.h"
 #include "design/routing/component/RoutingComponents.h"
 #include "design/routing/storage/DesignRoutingStorage.h"
 #include "library/master_term/model/MasterTermComponents.h"
+#include "tech/TechStore.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 
 namespace imj {
@@ -50,9 +52,9 @@ namespace {
          || direction == eccdb::LibraryMasterTermDirection::kInOut;
 }
 
-[[nodiscard]] bool isOutputLike(eccdb::DesignIoPinDirection direction) noexcept
+[[nodiscard]] bool isOutputLike(eccdb::DesignBlockTermDirection direction) noexcept
 {
-  return direction == eccdb::DesignIoPinDirection::kOutput || direction == eccdb::DesignIoPinDirection::kInOut;
+  return direction == eccdb::DesignBlockTermDirection::kOutput || direction == eccdb::DesignBlockTermDirection::kInOut;
 }
 
 [[nodiscard]] std::string violationTypeName(ACViolationType type)
@@ -405,7 +407,7 @@ struct NetGraphBuilder
         ++summary.partial_areas_dropped;
         continue;
       }
-      const auto layer = physical.findLayer(partial.layer);
+      const auto layer = physical.tech().findLayer(partial.layer);
       if (!layer) {
         ++summary.partial_areas_dropped;
         continue;
@@ -432,7 +434,8 @@ void appendWireGeometry(NetGraphBuilder& builder,
             ++builder.summary.unsupported_route_shape_count;
             return;
           }
-          static_cast<void>(builder.addConductor(eccdb::TechLayerId{shape.layer.entity()}, {physical.routeShapeBounds(id)}));
+          static_cast<void>(builder.addConductor(eccdb::TechLayerId{shape.layer.entity()},
+                                                  {physical.design().routingStorage().shapeBoundingBox(id)}));
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
           static_cast<void>(builder.addConductor(eccdb::TechLayerId{shape.layer.entity()}, {geometry.rectangle}));
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
@@ -612,8 +615,8 @@ NativeAntennaSummary checkAntennaEccdb(eccdb::DatabaseContext& context, std::map
                                           builder.appendPartialAreas(info, gate >= 0 ? gate : first);
                                         }});
 
-    physical.forEachNetWire(net_id, [&](eccdb::DesignWireId, const eccdb::DesignWire&) { ++summary.wire_count; });
-    physical.forEachNetWireShape(net_id, [&](eccdb::DesignWireId,
+    summary.wire_count += physical.design().routingStorage().wireIds(net_id).size();
+    physical.design().routingStorage().forEachNetWireShape(net_id, [&](eccdb::DesignWireId,
                                              const eccdb::DesignWire&,
                                              eccdb::DesignRouteShapeId shape_id,
                                              const eccdb::DesignRouteShape& shape,

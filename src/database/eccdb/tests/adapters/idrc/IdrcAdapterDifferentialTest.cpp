@@ -28,7 +28,6 @@
 #include "Logger.hpp"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
-#include "design/geometry/DesignGeometryStorage.h"
 #include "design/routing/component/RoutingComponents.h"
 #include "def/DefDesignImporter.h"
 #include "lef/LefLibraryImporter.h"
@@ -579,7 +578,7 @@ TEST(NetIndex, EccdbRunSnapshotTracksShapeOrdinalsAndRefreshesAfterStructuralCha
   const auto late_special_0 = netlist.createSpecialNet(eccdb::DesignNet{.name = "late_special_0"});
   static_cast<void>(netlist.createSpecialNet(eccdb::DesignNet{.name = "late_special_1"}));
   const auto m2 = eccdb::TechRoutingLayerId{tech.findLayer("M2").entity()};
-  static_cast<void>(design.geometryStorage().appendNetShape(
+  static_cast<void>(design.routingStorage().appendNetShape(
       late_special_0, eccdb::DesignNetRectangle{.layer = m2, .rectangle = {1700, 300, 1800, 400}}));
 
   init("net-index-refreshed");

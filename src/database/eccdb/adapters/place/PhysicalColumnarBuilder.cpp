@@ -165,8 +165,8 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   for (auto id : constraints.blockages()) {
     const auto& blockage = constraints.blockage(id);
     if (blockage.kind == DesignBlockageKind::kPlacement)
-      for (auto shape : blockage.rectangles)
-        blockages.insert(box(constraints.blockageRectangle(shape)));
+      for (const auto rectangle : blockage.geometry.rects)
+        blockages.insert(box(rectangle));
   }
   auto& rail_boxes = t.column<int32_t>("m2_pg_rail_boxes", {4});
   auto& density_boxes = t.column<int32_t>("m2_pg_rail_density_boxes", {4});
@@ -179,10 +179,10 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
         const auto& net = netlist.net(id);
         if (net.use != DesignSignalUse::kPower && net.use != DesignSignalUse::kGround)
           continue;
-        physical.forEachNetWireShape(id, [&](auto, const auto&, auto shape_id, const DesignRouteShape& shape, const auto*) {
+        physical.design().routingStorage().forEachNetWireShape(id, [&](auto, const auto&, auto shape_id, const DesignRouteShape& shape, const auto*) {
           if (shape.layer != layers[1] || !std::holds_alternative<DesignRouteSegment>(shape.geometry))
             return;
-          const auto bounds = physical.routeShapeBounds(shape_id);
+          const auto bounds = design.routingStorage().shapeBoundingBox(shape_id);
           if (bounds.hasArea()) {
             rails.insert(box(bounds));
             appendRect(rail_boxes, bounds);
@@ -219,7 +219,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
   obstacles &= box(core);
   const auto fixed_area = static_cast<double>(bp::area(obstacles));
 
-  std::vector<DesignBlockTermId> io_order = netlist.ioPins();
+  std::vector<DesignBlockTermId> io_order = netlist.blockTerms();
   std::ranges::reverse(io_order);
   for (const auto id : io_order) {
     const auto& term = netlist.blockTerm(id);
@@ -228,10 +228,10 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     bool placed = false;
     if (!term.pins.empty()) {
       const auto& pin = netlist.blockPin(term.pins.front());
-      placed = (pin.flags & DesignIoPinPortFlag::kHasPlacement) && pin.placement_status != DesignPlacementStatus::kUnplaced;
+      placed = (pin.flags & DesignBlockPinFlag::kHasPlacement) && pin.placement_status != DesignPlacementStatus::kUnplaced;
       if (placed)
         fallback = pin.origin;
-      if (pin.flags & DesignIoPinPortFlag::kExplicit)
+      if (pin.flags & DesignBlockPinFlag::kExplicit)
         physical.forEachBlockPinGeometry(term.pins.front(), center.visitor());
     }
     Point point = center.value(fallback);
@@ -268,7 +268,7 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     const auto& net = netlist.net(id);
     if (net.use == DesignSignalUse::kClock)
       clock_nets.push_back(net.name);
-    if (net.use == DesignSignalUse::kPower || net.use == DesignSignalUse::kGround || netlist.instancePins(id).empty())
+    if (net.use == DesignSignalUse::kPower || net.use == DesignSignalUse::kGround || netlist.instanceTerms(id).empty())
       continue;
     const int32_t first = pin_names.size();
     int32_t driver = -1, first_io = -1, io_input = -1, io_inout = -1;
@@ -304,9 +304,9 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
                                          block_pins.emplace(pin.packed(), index);
                                          if (first_io < 0)
                                            first_io = index;
-                                         if (io_input < 0 && term.direction == DesignIoPinDirection::kInput)
+                                         if (io_input < 0 && term.direction == DesignBlockTermDirection::kInput)
                                            io_input = index;
-                                         if (io_inout < 0 && term.direction == DesignIoPinDirection::kInOut)
+                                         if (io_inout < 0 && term.direction == DesignBlockTermDirection::kInOut)
                                            io_inout = index;
                                        },
                                });
@@ -348,8 +348,8 @@ std::shared_ptr<PlaceTable> PlaceSession::buildPhysical()
     if (region.type == DesignRegionType::kFence)
       fence_ids.emplace(id.packed(), region_start.size());
     region_start.push_back(region_boxes.size() / 4);
-    for (const auto shape : region.rectangles)
-      appendRect(region_boxes, constraints.regionRectangle(shape));
+    for (const auto rectangle : region.rectangles)
+      appendRect(region_boxes, rectangle);
   }
   region_start.push_back(region_boxes.size() / 4);
   auto setFence = [&](DesignInstanceId inst, DesignRegionId region) {

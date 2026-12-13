@@ -405,6 +405,29 @@ TEST(MacroObs, ProjectsRoutingSpacingPinExemptionsAndTransforms)
 
 }
 
+TEST(MacroObs, KeepsRepeatedLayerClausesAndTheirSpacingAcrossPlacements)
+{
+  std::string lef{kRoutingMacroObsLef};
+  constexpr std::string_view first_rectangle = "      RECT 0.60 0.20 1.00 0.60 ;";
+  const auto position = lef.find(first_rectangle);
+  ASSERT_NE(position, std::string::npos);
+  lef.insert(position + first_rectangle.size(),
+             "\n    LAYER M1 SPACING 0.35 ;\n      RECT 1.20 0.20 1.40 0.60 ;");
+  ImportedCase fixture{lef};
+  Database native = captureWrappedDatabase(fixture.nativeSource(), fixture.workspace.path("repeated-obs-layer"));
+  ASSERT_EQ(native.get_macro_obs_list().size(), 2U);
+  for (const auto& macro : native.get_macro_obs_list()) EXPECT_EQ(macro.obs_layer_list.size(), 2U);
+
+  expectLayer(native, {1600, 1200, 2000, 1600}, 0, true, 200, {{1600, 1200, 2000, 1600}},
+              {{1400, 1200, 1600, 1400}});
+  expectLayer(native, {2200, 1200, 2400, 1600}, 0, true, 350, {{2200, 1200, 2400, 1600}},
+              {{1400, 1200, 1600, 1400}});
+  expectLayer(native, {4600, 2400, 5000, 2800}, 0, true, 200, {{4600, 2400, 5000, 2800}},
+              {{4400, 2600, 4600, 2800}});
+  expectLayer(native, {5200, 2400, 5400, 2800}, 0, true, 350, {{5200, 2400, 5400, 2800}},
+              {{4400, 2600, 4600, 2800}});
+}
+
 TEST(MacroObsComparer, CoversContentsAndIgnoresContainerOrdering)
 {
   ImportedCase fixture{kRoutingMacroObsLef};

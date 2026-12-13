@@ -112,14 +112,6 @@ std::array<Column, 7> placementColumns(const Placement& data)
            {"status", "C", data.status.data()}}};
 }
 
-template <class Record>
-void binaryArrow(ArrowArray* array, ArrowSchema* schema, std::shared_ptr<const void> owner, const std::vector<Record>& rows,
-                 const char* label)
-{
-  const Column column{label, "w:" + std::to_string(sizeof(Record)), rows.data()};
-  makeArrow(array, schema, std::move(owner), count32(rows.size()), std::span{&column, 1}, false);
-}
-
 }  // namespace
 
 eccdb_status_t eccdb_placement_batch_arrow(const eccdb_placement_batch_t* batch, ArrowArray* array, ArrowSchema* schema)
@@ -142,48 +134,5 @@ eccdb_status_t eccdb_instance_view_batch_arrow(const eccdb_instance_view_batch_t
     columns.push_back({"master_id", "L", data.master.data()});
     columns.push_back({"name", "z", data.names.data(), data.offsets.data()});
     makeArrow(array, schema, batch->data, count32(data.placement.ids.size()), columns, true);
-  });
-}
-
-eccdb_status_t eccdb_geom_payload_batch_arrow(const eccdb_geom_payload_batch_t* batch, uint8_t plane, ArrowArray* array,
-                                              ArrowSchema* schema)
-{
-  return guarded([&] {
-    require(batch, "batch is null");
-    const auto& data = *batch->data;
-    const auto exportRows = [&](const auto& rows, const char* label) { binaryArrow(array, schema, batch->data, rows, label); };
-    switch (plane) {
-      case ECCDB_GEOM_HEADERS:
-        exportRows(data.headers, "headers");
-        break;
-      case ECCDB_GEOM_SEGMENTS:
-        exportRows(data.segments, "segments");
-        break;
-      case ECCDB_GEOM_RECTANGLES:
-        exportRows(data.rectangles, "rectangles");
-        break;
-      case ECCDB_GEOM_POLYGONS:
-        exportRows(data.polygons, "polygons");
-        break;
-      case ECCDB_GEOM_POLYGON_POINTS:
-        exportRows(data.polygon_points, "polygon_points");
-        break;
-      case ECCDB_GEOM_POINTS:
-        exportRows(data.points, "points");
-        break;
-      case ECCDB_GEOM_VIAS:
-        exportRows(data.vias, "vias");
-        break;
-      default:
-        throw Error{ECCDB_ERR_INVALID_ARGUMENT, "unknown geometry plane"};
-    }
-  });
-}
-
-eccdb_status_t eccdb_overview_batch_arrow(const eccdb_overview_batch_t* batch, ArrowArray* array, ArrowSchema* schema)
-{
-  return guarded([&] {
-    require(batch, "batch is null");
-    binaryArrow(array, schema, batch->data, *batch->data, "tiles");
   });
 }

@@ -173,7 +173,7 @@ std::vector<Diode> Repair::diodes(std::string_view selected) const
       if (signal) return;
       signal = term;
     }
-    if (!signal || _physical.masterPins(signal).empty()) return;
+    if (!signal || _physical.masterPorts(signal).empty()) return;
     const auto direction = _physical.masterTerm(signal).direction;
     if (direction != LibraryMasterTermDirection::kInput && direction != LibraryMasterTermDirection::kInOut) return;
     const auto* pin = antenna.masterTermAntenna(signal);
@@ -209,7 +209,7 @@ std::vector<Site> Repair::sites(const Diode& diode, Point anchor, int64_t radius
   for (const auto id : constraints.blockages()) {
     const auto& blockage = constraints.blockage(id);
     if (blockage.kind != DesignBlockageKind::kPlacement || (blockage.flags & DesignBlockageFlag::kSoft)) continue;
-    for (const auto shape : blockage.rectangles) blockages.push_back(constraints.blockageRectangle(shape));
+    blockages.insert(blockages.end(), blockage.geometry.rects.begin(), blockage.geometry.rects.end());
   }
   _physical.forEachRow([&](auto, const DesignRow& row) {
     if (master.site && *master.site != row.site) return;
@@ -257,7 +257,7 @@ std::vector<Rect> Repair::goals(DesignNetId net, TechRoutingLayerId layer) const
     },
     .io_pin = [&](auto id, const auto&) { _physical.forEachIoPinGeometry(id, visitor); }
   });
-  _physical.forEachNetWireShape(net, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
+  _physical.design().routingStorage().forEachNetWireShape(net, [&](auto, const auto&, auto id, const auto& shape, const auto*) {
     if (const auto* via = std::get_if<DesignRouteVia>(&shape.geometry)) {
       forEachRouteViaPlacement(*via, [&](const auto& placement) {
         if (placement.tech_via) _physical.forEachTechViaGeometry(placement.tech_via, placement.origin, placement.orientation, visitor);
@@ -265,7 +265,7 @@ std::vector<Rect> Repair::goals(DesignNetId net, TechRoutingLayerId layer) const
       });
     } else if (shape.layer == layer && (std::holds_alternative<DesignRouteSegment>(shape.geometry)
                                  || std::holds_alternative<DesignRoutePatch>(shape.geometry))) {
-      result.push_back(_physical.routeShapeBounds(id));
+      result.push_back(_physical.design().routingStorage().shapeBoundingBox(id));
     }
   });
   return result;
@@ -319,7 +319,7 @@ std::optional<imj::ARPlacedDiode> Repair::insert(const Diode& diode, const Site&
   std::string name;
   do {
     name = "__antenna_diode_" + std::to_string(_serial++);
-  } while (_physical.findInstance(name));
+  } while (netlist.findInstance(name));
   const auto instance = _instances.create({.name = name, .master = diode.master, .origin = site.origin,
                                             .orientation = site.orientation, .placement_status = DesignPlacementStatus::kPlaced,
                                             .source = DesignInstanceSource::kDist});
@@ -379,7 +379,7 @@ std::optional<imj::ARPlacedDiode> Repair::insert(const Diode& diode, const Site&
         bool inside = true;
         if (wire) {
           _physical.design().routingStorage().forEachShape(wire, [&](auto id, const auto&, const auto*) {
-            inside &= contains(_physical.dieBounds(), _physical.routeShapeBounds(id));
+            inside &= contains(_physical.dieBounds(), _physical.design().routingStorage().shapeBoundingBox(id));
           });
         }
         if (inside) {
@@ -425,12 +425,12 @@ imj::ARSummary Repair::run(const imj::ARConfig& config)
       for (const auto& item : violations) by_net[item.net_name].push_back(&item);
       bool progress = false;
       for (const auto& [name, net_violations] : by_net) {
-        const auto id = _physical.findRegularNet(name);
+        const auto id = _physical.design().netlistStorage().findRegularNet(name);
         bool done = false;
         std::set<std::string> checked_layers;
         for (const auto* issue : net_violations) {
           if (done || !checked_layers.insert(issue->layer_name).second) continue;
-          const auto layer = landingLayer(_physical.findLayer(issue->layer_name));
+          const auto layer = landingLayer(_physical.tech().findLayer(issue->layer_name));
           if (!layer) continue;
           const auto dbu = _physical.databaseUnitsPerMicron();
           const Point anchor{static_cast<int32_t>(std::llround((issue->lx + issue->hx) * dbu / 2)),

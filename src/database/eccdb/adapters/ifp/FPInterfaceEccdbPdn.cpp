@@ -1,57 +1,83 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+
+#include "tech/via_master/ViaArrayGeometry.h"
+#include "FPInterfaceEccdb.h"
+
+#include "FPInterface.hpp"
+#include "FPInterfaceEccdbDetail.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "DataManager.hpp"
-#include "FPInterface.hpp"
-#include "FPInterfaceEccdbDetail.h"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
+#include "design/floorplan/model/FloorplanComponents.h"
+#include "design/global/model/DesignGlobalComponents.h"
+#include "design/netlist/model/NetlistComponents.h"
+#include "design/netlist/storage/DesignNetlistStorage.h"
+#include "design/routing/component/RoutingComponents.h"
+#include "design/routing/via/ViaComponents.h"
+#include "library/LibraryStore.h"
+#include "library/cell_master/model/CellMasterComponents.h"
+#include "library/master_port/model/MasterPortComponents.h"
+#include "library/master_term/model/MasterTermComponents.h"
+#include "service/connectivity/ConnectivityService.h"
+#include "service/floorplan/FloorplanService.h"
 #include "service/geometry/PhysicalDesignService.h"
+#include "service/instance/InstanceService.h"
 #include "service/routing/RoutingService.h"
+#include "tech/TechStore.h"
 #include "tech/cut_layer/model/CutRuleComponents.h"
 #include "tech/routing_layer/model/RoutingLayerComponents.h"
 #include "tech/via_rule_generate/model/ViaRuleGenerateComponents.h"
 
 namespace ifp {
-
 namespace eccdb_detail {
-
 PgViaTechnology::PgViaTechnology(const eccdb::PhysicalDesignService& physical)
-{
-  physical.forEachRoutingLayer([&](auto id, uint32_t position, uint32_t, const auto&, const auto&) {
-    routing_layers.push_back({id, position});
-  });
-  physical.forEachCutLayer([&](auto id, uint32_t position, const auto&, const auto&) { cut_layers.push_back({id, position}); });
-  physical.forEachTechVia([&](auto id, const auto& via, const auto&) { tech_vias.try_emplace(via.name, id); });
-  physical.forEachTechViaRuleGenerate(
-      [&](auto id, const auto&, const auto&, const auto& cut, const auto&) { rules_by_cut[cut.layer.packed()].push_back(id); });
-  for (auto& [cut, rules] : rules_by_cut) {
-    static_cast<void>(cut);
-    std::sort(rules.begin(), rules.end(), [&](auto lhs, auto rhs) {
-      const auto& left = physical.techViaRuleGenerate(lhs);
-      const auto& right = physical.techViaRuleGenerate(rhs);
-      if (left.isDefault() != right.isDefault()) {
-        return left.isDefault();
-      }
-      return left.name < right.name;
+  {
+    physical.forEachRoutingLayer([&](auto id, uint32_t position, uint32_t, const auto&, const auto&) {
+      routing_layers.push_back({id, position});
     });
+    physical.forEachCutLayer([&](auto id, uint32_t position, const auto&, const auto&) {
+      cut_layers.push_back({id, position});
+    });
+    physical.forEachTechVia([&](auto id, const auto& via, const auto&) { tech_vias.try_emplace(via.name, id); });
+    physical.forEachTechViaRuleGenerate([&](auto id, const auto&, const auto&, const auto& cut, const auto&) {
+      rules_by_cut[cut.layer.packed()].push_back(id);
+    });
+    const auto& via_rules = physical.tech().viaRuleGenerateStorage();
+    for (auto& [cut, rules] : rules_by_cut) {
+      static_cast<void>(cut);
+      std::sort(rules.begin(), rules.end(), [&](auto lhs, auto rhs) {
+        const auto& left = via_rules.viaRuleGenerate(lhs);
+        const auto& right = via_rules.viaRuleGenerate(rhs);
+        if (left.isDefault() != right.isDefault()) {
+          return left.isDefault();
+        }
+        return left.name < right.name;
+      });
+    }
   }
-}
+}  // namespace eccdb_detail
 
 namespace {
+using eccdb_detail::PgViaTechnology;
+using eccdb_detail::requireRoutingLayer;
 
 struct GeneratedPgViaSpec
 {
@@ -80,7 +106,10 @@ struct PgViaEdge
   eccdb::TechCutLayerId cut;
 };
 
-std::vector<PgViaEdge> pgViaEdges(const eccdb::PhysicalDesignService& physical, const PgViaTechnology& technology, const PGSegment& segment)
+
+
+std::vector<PgViaEdge> pgViaEdges(const eccdb::PhysicalDesignService& physical, const PgViaTechnology& technology,
+                                  const PGSegment& segment)
 {
   const auto entry = requireRoutingLayer(physical, segment.get_bottom_layer_name());
   const auto exit = requireRoutingLayer(physical, segment.get_top_layer_name());
@@ -101,7 +130,7 @@ std::vector<PgViaEdge> pgViaEdges(const eccdb::PhysicalDesignService& physical, 
 
   eccdb::TechCutLayerId requested_cut;
   if (!segment.get_cut_layer_name().empty()) {
-    const auto generic = physical.findLayer(segment.get_cut_layer_name());
+    const auto generic = physical.tech().findLayer(segment.get_cut_layer_name());
     if (!generic || physical.layerKind(generic) != eccdb::GeometryLayerKind::kCut) {
       throw std::invalid_argument("iFP native PG VIA references an unknown cut layer: " + segment.get_cut_layer_name());
     }
@@ -136,7 +165,8 @@ std::vector<PgViaEdge> pgViaEdges(const eccdb::PhysicalDesignService& physical, 
     edges.push_back({lower.id, upper.id, selected_cut});
   }
   if (!matched_requested_cut) {
-    throw std::invalid_argument("iFP native PG VIA cut layer is outside the requested routing stack: " + segment.get_cut_layer_name());
+    throw std::invalid_argument("iFP native PG VIA cut layer is outside the requested routing stack: "
+                                + segment.get_cut_layer_name());
   }
   if (entry_index > exit_index) {
     std::reverse(edges.begin(), edges.end());
@@ -147,8 +177,9 @@ std::vector<PgViaEdge> pgViaEdges(const eccdb::PhysicalDesignService& physical, 
   return edges;
 }
 
-std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesignService& physical, const PgViaTechnology& technology,
-                                                     const PgViaEdge& edge, const PGSegment& segment)
+std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesignService& physical,
+                                                    const PgViaTechnology& technology, const PgViaEdge& edge,
+                                                    const PGSegment& segment)
 {
   const auto candidates = technology.rules_by_cut.find(edge.cut.packed());
   if (candidates == technology.rules_by_cut.end()) {
@@ -165,11 +196,13 @@ std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesign
     }
   });
 
+  const auto& via_rules = physical.tech().viaRuleGenerateStorage();
   for (const auto selected : candidates->second) {
-    const auto& bottom = physical.techViaRuleGenerateBottomLayer(selected);
-    const auto& cut = physical.techViaRuleGenerateCutLayer(selected);
-    const auto& top = physical.techViaRuleGenerateTopLayer(selected);
-    if (bottom.layer.kind != eccdb::TechConductorLayerKind::kRouting || top.layer.kind != eccdb::TechConductorLayerKind::kRouting) {
+    const auto& bottom = via_rules.bottomLayer(selected);
+    const auto& cut = via_rules.cutLayer(selected);
+    const auto& top = via_rules.topLayer(selected);
+    if (bottom.layer.kind != eccdb::TechConductorLayerKind::kRouting
+        || top.layer.kind != eccdb::TechConductorLayerKind::kRouting) {
       continue;
     }
     const auto bottom_layer = eccdb::TechRoutingLayerId{bottom.layer.entity};
@@ -260,8 +293,8 @@ bool sameGeneratedPgVia(const eccdb::DesignVia& via, const GeneratedPgViaSpec& s
   }
   const auto& generated = via.generated;
   return generated.flags == eccdb::DesignGeneratedViaFlag::kHasRowCol && generated.via_rule == spec.rule
-         && generated.bottom_layer == spec.bottom_layer && generated.cut_layer == spec.cut_layer && generated.top_layer == spec.top_layer
-         && generated.cut_size_x == spec.cut_size_x && generated.cut_size_y == spec.cut_size_y
+         && generated.bottom_layer == spec.bottom_layer && generated.cut_layer == spec.cut_layer
+         && generated.top_layer == spec.top_layer && generated.cut_size_x == spec.cut_size_x && generated.cut_size_y == spec.cut_size_y
          && generated.cut_spacing_x == spec.cut_spacing_x && generated.cut_spacing_y == spec.cut_spacing_y
          && generated.bottom_enclosure_x == spec.bottom_enclosure_x && generated.bottom_enclosure_y == spec.bottom_enclosure_y
          && generated.top_enclosure_x == spec.top_enclosure_x && generated.top_enclosure_y == spec.top_enclosure_y
@@ -275,11 +308,12 @@ eccdb::DesignViaId getOrCreateGeneratedPgVia(eccdb::RoutingService& routing, con
   // iDB names generated PG vias after the cut layer and requested enclosure
   // dimensions (for example VIA1_1000x160).  Keep that name as the canonical
   // design-VIA name; the fallback suffix is only for a real name collision.
-  const auto key = std::string{preferred_name} + ":" + std::to_string(spec.rule.packed()) + ":" + std::to_string(spec.cut_size_x) + "x"
-                   + std::to_string(spec.cut_size_y) + ":" + std::to_string(spec.rows) + "x" + std::to_string(spec.columns) + ":"
-                   + std::to_string(spec.cut_spacing_x) + "," + std::to_string(spec.cut_spacing_y) + ":"
-                   + std::to_string(spec.bottom_enclosure_x) + "," + std::to_string(spec.bottom_enclosure_y) + ":"
-                   + std::to_string(spec.top_enclosure_x) + "," + std::to_string(spec.top_enclosure_y);
+  const auto key = std::string{preferred_name} + ":" + std::to_string(spec.rule.packed()) + ":"
+                   + std::to_string(spec.cut_size_x) + "x"
+                   + std::to_string(spec.cut_size_y) + ":" + std::to_string(spec.rows) + "x" + std::to_string(spec.columns)
+                   + ":" + std::to_string(spec.cut_spacing_x) + "," + std::to_string(spec.cut_spacing_y)
+                   + ":" + std::to_string(spec.bottom_enclosure_x) + "," + std::to_string(spec.bottom_enclosure_y)
+                   + ":" + std::to_string(spec.top_enclosure_x) + "," + std::to_string(spec.top_enclosure_y);
   if (const auto found = cache.find(key); found != cache.end()) {
     return found->second;
   }
@@ -299,23 +333,24 @@ eccdb::DesignViaId getOrCreateGeneratedPgVia(eccdb::RoutingService& routing, con
     return existing;
   }
 
-  const auto created = routing.createVia(eccdb::DesignViaInput{.name = name,
-                                                               .flags = eccdb::DesignViaFlag::kGenerated,
-                                                               .generated = {.via_rule = spec.rule,
-                                                                             .bottom_layer = spec.bottom_layer,
-                                                                             .cut_layer = spec.cut_layer,
-                                                                             .top_layer = spec.top_layer,
-                                                                             .flags = eccdb::DesignGeneratedViaFlag::kHasRowCol,
-                                                                             .cut_size_x = spec.cut_size_x,
-                                                                             .cut_size_y = spec.cut_size_y,
-                                                                             .cut_spacing_x = spec.cut_spacing_x,
-                                                                             .cut_spacing_y = spec.cut_spacing_y,
-                                                                             .bottom_enclosure_x = spec.bottom_enclosure_x,
-                                                                             .bottom_enclosure_y = spec.bottom_enclosure_y,
-                                                                             .top_enclosure_x = spec.top_enclosure_x,
-                                                                             .top_enclosure_y = spec.top_enclosure_y,
-                                                                             .row_count = spec.rows,
-                                                                             .column_count = spec.columns}});
+  const auto created = routing.createVia(eccdb::DesignVia{
+      .name = name,
+      .flags = eccdb::DesignViaFlag::kGenerated,
+      .generated = {.via_rule = spec.rule,
+                    .bottom_layer = spec.bottom_layer,
+                    .cut_layer = spec.cut_layer,
+                    .top_layer = spec.top_layer,
+                    .flags = eccdb::DesignGeneratedViaFlag::kHasRowCol,
+                    .cut_size_x = spec.cut_size_x,
+                    .cut_size_y = spec.cut_size_y,
+                    .cut_spacing_x = spec.cut_spacing_x,
+                    .cut_spacing_y = spec.cut_spacing_y,
+                    .bottom_enclosure_x = spec.bottom_enclosure_x,
+                    .bottom_enclosure_y = spec.bottom_enclosure_y,
+                    .top_enclosure_x = spec.top_enclosure_x,
+                    .top_enclosure_y = spec.top_enclosure_y,
+                    .row_count = spec.rows,
+                    .column_count = spec.columns}});
   cache.emplace(key, created);
   return created;
 }
@@ -349,28 +384,26 @@ bool compatiblePgVia(const eccdb::PhysicalDesignService& physical, const PgViaEd
       }
     };
     const eccdb::PhysicalGeometryVisitor visitor{
-        .rectangle =
-            [&](const eccdb::PhysicalLayerRect& rectangle) {
-              consider(rectangle.layer,
-                       rectangle.rectangle.ll_x < rectangle.rectangle.ur_x && rectangle.rectangle.ll_y < rectangle.rectangle.ur_y);
-            },
-        .polygon =
-            [&](const eccdb::PhysicalLayerPolygon& polygon) {
-              if (polygon.points.size() < 3u) {
-                return;
-              }
-              int32_t min_x = polygon.points.front().x;
-              int32_t min_y = polygon.points.front().y;
-              int32_t max_x = min_x;
-              int32_t max_y = min_y;
-              for (const auto point : polygon.points) {
-                min_x = std::min(min_x, point.x);
-                min_y = std::min(min_y, point.y);
-                max_x = std::max(max_x, point.x);
-                max_y = std::max(max_y, point.y);
-              }
-              consider(polygon.layer, min_x < max_x && min_y < max_y);
-            }};
+        .rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
+          consider(rectangle.layer, rectangle.rectangle.ll_x < rectangle.rectangle.ur_x
+                                        && rectangle.rectangle.ll_y < rectangle.rectangle.ur_y);
+        },
+        .polygon = [&](const eccdb::PhysicalLayerPolygon& polygon) {
+          if (polygon.points.size() < 3u) {
+            return;
+          }
+          int32_t min_x = polygon.points.front().x;
+          int32_t min_y = polygon.points.front().y;
+          int32_t max_x = min_x;
+          int32_t max_y = min_y;
+          for (const auto point : polygon.points) {
+            min_x = std::min(min_x, point.x);
+            min_y = std::min(min_y, point.y);
+            max_x = std::max(max_x, point.x);
+            max_y = std::max(max_y, point.y);
+          }
+          consider(polygon.layer, min_x < max_x && min_y < max_y);
+        }};
     if (via.design_via) {
       physical.forEachDesignViaGeometry(via.design_via, visitor);
     } else {
@@ -400,7 +433,8 @@ eccdb::DesignWireVia resolvePgVia(const eccdb::PhysicalDesignService& physical, 
   const bool has_tech_via = tech != technology.tech_vias.end();
   // A DEF reference cannot disambiguate Design/Tech VIAs with the same name.
   if (static_cast<bool>(design_via) != has_tech_via) {
-    const auto candidate = design_via ? eccdb::DesignWireVia{.design_via = design_via} : eccdb::DesignWireVia{.tech_via = tech->second};
+    const auto candidate = design_via ? eccdb::DesignWireVia{.design_via = design_via}
+                                      : eccdb::DesignWireVia{.tech_via = tech->second};
     if (compatiblePgVia(physical, edge, candidate)) {
       resolved.emplace(name, candidate);
       return candidate;
@@ -411,17 +445,16 @@ eccdb::DesignWireVia resolvePgVia(const eccdb::PhysicalDesignService& physical, 
   if (!spec) {
     throw std::invalid_argument("iFP native PG VIA has no compatible existing VIA or satisfiable VIARULE GENERATE for "
                                 + physical.layerInfo(eccdb::TechLayerId{edge.entry.entity()}).name + " to "
-                                + physical.layerInfo(eccdb::TechLayerId{edge.exit.entity()}).name + " using " + cut_name + " (requested "
-                                + std::to_string(segment.get_via_width()) + "x" + std::to_string(segment.get_via_height()) + ")");
+                                + physical.layerInfo(eccdb::TechLayerId{edge.exit.entity()}).name + " using " + cut_name
+                                + " (requested " + std::to_string(segment.get_via_width()) + "x"
+                                + std::to_string(segment.get_via_height()) + ")");
   }
   const eccdb::DesignWireVia result{.design_via = getOrCreateGeneratedPgVia(routing, technology, *spec, name, generated)};
   resolved.emplace(name, result);
   return result;
 }
 
-}  // namespace
-
-void writePgSegments(eccdb::DatabaseContext& context, Database& database, FPInterface& interface)
+void writePgSegmentsImpl(eccdb::DatabaseContext& context, Database& database, FPInterface& interface)
 {
   const eccdb::PhysicalDesignService physical{context};
   std::optional<PgViaTechnology> via_technology;
@@ -465,26 +498,17 @@ void writePgSegments(eccdb::DatabaseContext& context, Database& database, FPInte
       // Reuse iFP's pure stripe-coverage algorithm. EccDB supplies concrete
       // enclosure geometry through its Service, including every stacked edge.
       const eccdb::PhysicalGeometryVisitor visitor{
-          .rectangle =
-              [&](const eccdb::PhysicalLayerRect& rectangle) {
-                if (physical.layerKind(rectangle.layer) == eccdb::GeometryLayerKind::kRouting) {
-                  adjust_line(rectangle.layer, rectangle.rectangle);
-                }
-              },
-          .polygon =
-              [&](const eccdb::PhysicalLayerPolygon& polygon) {
-                if (polygon.points.empty() || physical.layerKind(polygon.layer) != eccdb::GeometryLayerKind::kRouting) {
-                  return;
-                }
-                eccdb::Rect bounds{polygon.points.front().x, polygon.points.front().y, polygon.points.front().x, polygon.points.front().y};
-                for (const auto point : polygon.points) {
-                  bounds.ll_x = std::min(bounds.ll_x, point.x);
-                  bounds.ll_y = std::min(bounds.ll_y, point.y);
-                  bounds.ur_x = std::max(bounds.ur_x, point.x);
-                  bounds.ur_y = std::max(bounds.ur_y, point.y);
-                }
-                adjust_line(polygon.layer, bounds);
-              }};
+          .rectangle = [&](const eccdb::PhysicalLayerRect& rectangle) {
+            if (physical.layerKind(rectangle.layer) == eccdb::GeometryLayerKind::kRouting) {
+              adjust_line(rectangle.layer, rectangle.rectangle);
+            }
+          },
+          .polygon = [&](const eccdb::PhysicalLayerPolygon& polygon) {
+            if (polygon.points.empty() || physical.layerKind(polygon.layer) != eccdb::GeometryLayerKind::kRouting) {
+              return;
+            }
+            adjust_line(polygon.layer, eccdb::pointBounds(polygon.points));
+          }};
       const eccdb::Point origin{segment.get_start_x(), segment.get_start_y()};
       if (via.design_via) {
         physical.forEachDesignViaGeometry(via.design_via, origin, eccdb::DesignOrientation::kN, visitor);
@@ -498,12 +522,13 @@ void writePgSegments(eccdb::DatabaseContext& context, Database& database, FPInte
     if (!segment.get_generated()) {
       continue;
     }
-    const auto net = physical.findSpecialNet(segment.get_net_name());
+    const auto net = physical.design().netlistStorage().findSpecialNet(segment.get_net_name());
     if (!net) {
       throw std::invalid_argument("iFP native PG segment references a missing special net: " + segment.get_net_name()
-                                  + " (type=" + std::to_string(static_cast<int>(segment.get_type())) + ", layer=" + segment.get_layer_name()
-                                  + ", bottom=" + segment.get_bottom_layer_name() + ", top=" + segment.get_top_layer_name() + ", origin="
-                                  + std::to_string(segment.get_start_x()) + "," + std::to_string(segment.get_start_y()) + ")");
+                                  + " (type=" + std::to_string(static_cast<int>(segment.get_type())) + ", layer="
+                                  + segment.get_layer_name() + ", bottom=" + segment.get_bottom_layer_name() + ", top="
+                                  + segment.get_top_layer_name() + ", origin=" + std::to_string(segment.get_start_x()) + ","
+                                  + std::to_string(segment.get_start_y()) + ")");
     }
     auto [wire_it, inserted] = wires.try_emplace(segment.get_net_name());
     if (inserted) {
@@ -516,9 +541,10 @@ void writePgSegments(eccdb::DatabaseContext& context, Database& database, FPInte
             .layer = prepared.entry_layer,
             .flags = eccdb::DesignWirePathFlag::kHasWidth | eccdb::DesignWirePathFlag::kHasShape,
             .geometry = eccdb::DesignRouteVia{.origin = {.position = {segment.get_start_x(), segment.get_start_y()}},
-                                              .via = prepared.via,
-                                              .exit_layer = prepared.exit_layer}};
-        static_cast<void>(routing.createShape(wire_it->second, shape, eccdb::DesignRouteShapeAttributes{.width = 0, .shape = "STRIPE"}));
+                                               .via = prepared.via,
+                                               .exit_layer = prepared.exit_layer}};
+        static_cast<void>(routing.createShape(wire_it->second, shape,
+                                              eccdb::DesignRouteShapeAttributes{.width = 0, .shape = "STRIPE"}));
       }
     } else {
       if (!segment.is_line()) {
@@ -534,19 +560,23 @@ void writePgSegments(eccdb::DatabaseContext& context, Database& database, FPInte
           .layer = layer,
           .flags = eccdb::DesignWirePathFlag::kHasWidth | eccdb::DesignWirePathFlag::kHasShape,
           .geometry = eccdb::DesignRouteSegment{.begin = {.position = {segment.get_start_x(), segment.get_start_y()}},
-                                                .end = {.position = {segment.get_end_x(), segment.get_end_y()}}}};
+                                                 .end = {.position = {segment.get_end_x(), segment.get_end_y()}}}};
       const auto shape_name = segment.get_type() == PGSegmentType::kFollowPin ? "FOLLOWPIN" : "STRIPE";
-      static_cast<void>(
-          routing.createShape(wire_it->second, shape, eccdb::DesignRouteShapeAttributes{.width = width, .shape = shape_name}));
+      static_cast<void>(routing.createShape(wire_it->second, shape,
+                                            eccdb::DesignRouteShapeAttributes{.width = width, .shape = shape_name}));
     }
     segment.set_generated(false);
   }
 }
 
-}  // namespace eccdb_detail
+}  // namespace
 
-using eccdb_detail::generatedPgViaSpec;
-using eccdb_detail::pgViaEdges;
+namespace eccdb_detail {
+void writePgSegments(eccdb::DatabaseContext& context, Database& database, FPInterface& interface)
+{
+  writePgSegmentsImpl(context, database, interface);
+}
+}  // namespace eccdb_detail
 
 std::vector<InstancePinShape> EccdbFpSource::pgViaShapes(const PGSegment& segment)
 {
@@ -555,7 +585,8 @@ std::vector<InstancePinShape> EccdbFpSource::pgViaShapes(const PGSegment& segmen
     _via_technology.emplace(physical);
   }
   const auto& technology = *_via_technology;
-  if (!physical.findLayer(segment.get_bottom_layer_name()) || !physical.findLayer(segment.get_top_layer_name())) {
+  if (!physical.tech().findLayer(segment.get_bottom_layer_name())
+      || !physical.tech().findLayer(segment.get_top_layer_name())) {
     return {};
   }
   std::vector<InstancePinShape> shapes;
@@ -565,13 +596,13 @@ std::vector<InstancePinShape> EccdbFpSource::pgViaShapes(const PGSegment& segmen
     if (!spec) {
       return {};
     }
-    const int64_t width = int64_t(spec->columns) * spec->cut_size_x + int64_t(spec->columns - 1) * spec->cut_spacing_x;
-    const int64_t height = int64_t(spec->rows) * spec->cut_size_y + int64_t(spec->rows - 1) * spec->cut_spacing_y;
+    const eccdb::ViaArrayGeometry array(origin, spec->rows, spec->columns, {spec->cut_size_x, spec->cut_size_y},
+                                        {spec->cut_spacing_x, spec->cut_spacing_y});
     auto append = [&](eccdb::TechRoutingLayerId layer, int32_t enclosure_x, int32_t enclosure_y) {
+      const auto rect = array.enclosure({enclosure_x, enclosure_y});
       auto& shape = shapes.emplace_back();
       shape.set_layer_name(physical.layerInfo(eccdb::TechLayerId{layer.entity()}).name);
-      shape.set_rect(origin.x - width / 2 - enclosure_x, origin.y - height / 2 - enclosure_y, origin.x + (width + 1) / 2 + enclosure_x,
-                     origin.y + (height + 1) / 2 + enclosure_y);
+      shape.set_rect(rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y);
     };
     append(spec->bottom_layer, spec->bottom_enclosure_x, spec->bottom_enclosure_y);
     append(spec->top_layer, spec->top_enclosure_x, spec->top_enclosure_y);
@@ -586,7 +617,7 @@ std::pair<int32_t, int32_t> EccdbFpSource::pgViaMinSize(const std::string& botto
     _via_technology.emplace(physical);
   }
   const auto& technology = *_via_technology;
-  if (bottom == top || !physical.findLayer(bottom) || !physical.findLayer(top)) {
+  if (bottom == top || !physical.tech().findLayer(bottom) || !physical.tech().findLayer(top)) {
     return {};
   }
   PGSegment segment;
@@ -600,14 +631,15 @@ std::pair<int32_t, int32_t> EccdbFpSource::pgViaMinSize(const std::string& botto
     }
     std::pair<int32_t, int32_t> best;
     int64_t best_span = std::numeric_limits<int64_t>::max();
+    const auto& via_rules = physical.tech().viaRuleGenerateStorage();
     for (const auto rule : rules->second) {
-      const auto& lower = physical.techViaRuleGenerateBottomLayer(rule);
-      const auto& upper = physical.techViaRuleGenerateTopLayer(rule);
-      const auto& cut = physical.techViaRuleGenerateCutLayer(rule).cut_rect;
+      const auto& lower = via_rules.bottomLayer(rule);
+      const auto& upper = via_rules.topLayer(rule);
+      const auto& cut = via_rules.cutLayer(rule).cut_rect;
       for (const auto& [bx, by] : {std::pair{lower.enclosure_overhang1, lower.enclosure_overhang2},
-                                   std::pair{lower.enclosure_overhang2, lower.enclosure_overhang1}}) {
+                                    std::pair{lower.enclosure_overhang2, lower.enclosure_overhang1}}) {
         for (const auto& [tx, ty] : {std::pair{upper.enclosure_overhang1, upper.enclosure_overhang2},
-                                     std::pair{upper.enclosure_overhang2, upper.enclosure_overhang1}}) {
+                                      std::pair{upper.enclosure_overhang2, upper.enclosure_overhang1}}) {
           const auto width = cut.ur_x - cut.ll_x + 2 * std::max({bx, tx, 0});
           const auto height = cut.ur_y - cut.ll_y + 2 * std::max({by, ty, 0});
           const auto span = std::max(width, height);
@@ -623,5 +655,4 @@ std::pair<int32_t, int32_t> EccdbFpSource::pgViaMinSize(const std::string& botto
   }
   return required;
 }
-
 }  // namespace ifp

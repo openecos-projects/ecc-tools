@@ -78,7 +78,7 @@ def main() -> None:
 
     if not args.skip_viewer:
         assert importlib.import_module("ecc_py.eccdb").Database is type(database)
-        assert database.geometry_query().design_bounds() is not None
+        assert database.query_instances_in_rect(native.Rect(-100, -100, 100000, 100000)) is not None
 
     print("ecc_py.eccdb smoke: PASS")
 

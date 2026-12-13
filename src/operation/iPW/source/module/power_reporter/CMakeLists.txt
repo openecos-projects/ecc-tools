@@ -6,7 +6,7 @@ add_library(ipw_power_reporter
 
 target_link_libraries(ipw_power_reporter
     PUBLIC
-    eccdb_replay
+    ecc_replay_capture
     ipw_data_manager
     ipw_toolkit
 )

@@ -14,7 +14,7 @@ add_library(ilvs_lvs_reporter
 target_link_libraries(ilvs_lvs_reporter
     PUBLIC
     fort
-    eccdb_replay
+    ecc_replay_capture
     ilvs_data_manager
 )
 

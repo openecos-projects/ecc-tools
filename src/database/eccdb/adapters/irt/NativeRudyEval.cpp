@@ -160,7 +160,7 @@ void collectPins(const PhysicalDesignService& physical, DesignNetId net, std::ve
                                                   physical.forEachPlacedInstancePinGeometry(pin, visit);
                                                 }).value_or(instance.origin));
                                },
-                               [&](auto io, const DesignIoPin&) {
+                               [&](auto io, const DesignBlockTerm&) {
                                  const auto center = pinCenter([&](const auto& visit) {
                                    physical.forEachBlockPin(io, [&](auto pin, const DesignBlockPin& port) {
                                      if (port.placement_status != DesignPlacementStatus::kUnplaced)

@@ -3,15 +3,13 @@
 add_library(eccdb_c SHARED
   src/c_error.cpp src/c_db.cpp src/c_binary.cpp src/c_io.cpp src/c_tx.cpp src/c_tech_lib.cpp
   src/c_design.cpp src/c_geometry.cpp src/c_edit.cpp
-  src/c_batch.cpp src/c_geom_batch.cpp src/c_arrow.cpp src/c_packs.cpp)
+  src/c_batch.cpp src/c_arrow.cpp src/c_packs.cpp)
 add_library(EccDB::c ALIAS eccdb_c)
 set_target_properties(eccdb_c PROPERTIES
   EXPORT_NAME c VERSION 1.0.0 SOVERSION 1
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
   INSTALL_RPATH "$ORIGIN")
-target_compile_definitions(eccdb_c PRIVATE ECCDB_C_BUILD
-  ECCDB_C_HAS_LEF_DEF=$<BOOL:$<TARGET_EXISTS:eccdb_lef_import>>
-  ECCDB_C_HAS_VERILOG=$<BOOL:$<TARGET_EXISTS:eccdb_verilog_import>>)
+target_compile_definitions(eccdb_c PRIVATE ECCDB_C_BUILD)
 target_link_libraries(eccdb_c PRIVATE eccdb_core_shared)
 target_include_directories(eccdb_c PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/eccdb_c>

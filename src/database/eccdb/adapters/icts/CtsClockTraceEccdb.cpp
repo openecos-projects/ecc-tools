@@ -107,12 +107,12 @@ auto ClockTracer::resolve(const SdcObjectRef& ref) const -> DesignNetId
 {
   using enum SdcObjectKind;
   if (ref.kind == kNet || ref.kind == kUnknown) {
-    if (const auto net = _physical.findRegularNet(ref.name)) return net;
+    if (const auto net = _netlist.findRegularNet(ref.name)) return net;
   }
   if (ref.kind == kPin || ref.kind == kUnknown) {
     const auto separator = ref.name.find_last_of("/:");
     if (separator != std::string::npos) {
-      if (const auto inst = _physical.findInstance(ref.name.substr(0, separator))) {
+      if (const auto inst = _netlist.findInstance(ref.name.substr(0, separator))) {
         if (const auto pin = _netlist.findInstanceTerm(inst, ref.name.substr(separator + 1))) {
           return _netlist.instanceTerm(pin).net;
         }
@@ -121,7 +121,7 @@ auto ClockTracer::resolve(const SdcObjectRef& ref) const -> DesignNetId
   }
   if (ref.kind == kPort || ref.kind == kPin || ref.kind == kUnknown) {
     if (const auto pin = _netlist.findBlockTerm(ref.name)) return _netlist.blockTerm(pin).net;
-    if (ref.kind == kPort) return _physical.findRegularNet(ref.name);
+    if (ref.kind == kPort) return _netlist.findRegularNet(ref.name);
   }
   return {};
 }
@@ -325,7 +325,7 @@ void ClockTracer::trace(const SdcClockDecl& declaration, DesignNetId root)
           }
           if (!lib) return;
           for (auto step : transitions(visit.net, pin, inst, input, *lib, primary)) {
-            const auto next = _physical.findRegularNet(step.output_net_name);
+            const auto next = _netlist.findRegularNet(step.output_net_name);
             if (!next || visited.contains(next.packed())) continue;
             step.clock_name = clock;
             auto path = visit.path + " -> " + step.inst_name + "/" + step.output_pin_name + "->" + step.output_net_name;
@@ -335,7 +335,7 @@ void ClockTracer::trace(const SdcClockDecl& declaration, DesignNetId root)
             pending.push_back({next, std::move(path), std::move(steps)});
           }
         },
-        .io_pin = [&](auto, const auto& pin) { io_boundary |= pin.direction == DesignIoPinDirection::kOutput; }});
+        .io_pin = [&](auto, const auto& pin) { io_boundary |= pin.direction == DesignBlockTermDirection::kOutput; }});
     if (io_boundary) record(name, "trace_stop", "io_pin_clock_boundary", visit.path, "non_propagation_clock_boundary");
     if (visit.net == root || sequential || macros || gates) {
       for (const auto& step : visit.steps) {

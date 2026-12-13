@@ -5,8 +5,9 @@
 #include <pybind11/stl/filesystem.h>
 
 #include "EccdbCommands.h"
-#include "binary/BinaryDatabaseExporter.h"
-#include "binary/BinarySchema.h"
+#include "binary/BinaryPayload.h"
+#include "binary/LibraryArchive.h"
+#include "binary/v3/BinaryV3Archive.h"
 #include "binary/v3/ArchiveSection.h"
 #include "binary/v3/ChunkData.h"
 #include "bindings.h"
@@ -34,49 +35,6 @@ BinaryFiles legacyFiles(const fs::path& directory)
   throw std::invalid_argument("expected a legacy binary directory containing technology, library and design archives");
 }
 
-void writeLegacy(const ChipSession& session, const BinaryFiles& files)
-{
-  const auto tech = files.technology.lexically_normal();
-  const auto lib = files.library.lexically_normal();
-  const auto design = files.design.lexically_normal();
-  if (tech.empty() || lib.empty() || design.empty() || tech == lib || tech == design || lib == design) {
-    throw std::invalid_argument("legacy binary outputs require three distinct paths");
-  }
-  BinaryDatabaseExporter::saveTech(files.technology, session.technology());
-  BinaryDatabaseExporter::saveLibrary(files.library, session.library());
-  BinaryDatabaseExporter::saveDesign(files.design, session.design());
-}
-
-std::unique_ptr<ChipSession> adoptLegacy(eccdb::Database& legacy)
-{
-  auto result = std::make_unique<ChipSession>();
-  auto& context = legacy.context();
-  auto& tech = result->technology();
-  auto& library = result->library();
-  auto& design = result->design();
-  auto& source_design = context.design();
-  // Legacy import has already validated the registries. Transfer their
-  // contents into fresh stores, then rebuild the indexes bound to each store.
-  if (source_design.rootId() != design.rootId() || context.technology()->techRootId() != tech.techRootId()) {
-    throw std::runtime_error("legacy archive has unexpected root IDs");
-  }
-  const auto symbols = source_design.designRegistry().symbols().exportBulk();
-  result->symbols().importBulk(symbols.bytes, symbols.ranges);
-  tech.techRegistry().registry().swap(context.technology()->techRegistry().registry());
-  tech.geometryRegistry().registry().swap(context.technology()->geometryRegistry().registry());
-  library.libraryRegistry().registry().swap(context.library()->libraryRegistry().registry());
-  library.geometryRegistry().registry().swap(context.library()->geometryRegistry().registry());
-  library.masterTermStorage().rebuildNameIndexes();
-  design.designRegistry().registry().swap(source_design.designRegistry().registry());
-  design.geometryRegistry().registry().swap(source_design.geometryRegistry().registry());
-  design.netlistStorage().rebuildNameIndexes();
-  design.netlistStorage().rebuildSpecialNetWildcards();
-  design.netlistStorage().validateRestoredInstancePins();
-  design.routingStorage().rebuildWireIndex();
-  design.constraintStorage().rebuildInstanceReferences();
-  return result;
-}
-
 namespace {
 
 // The v3 read view already holds the design's logical projections. Build a
@@ -96,17 +54,14 @@ std::unique_ptr<ChipSession> timingSession(const Database& db)
   const auto tech_chunk = reader.read(kTechRulesOpaque);
   verify(tech_chunk.bytes, reader.header().dep_tech_hash);
   auto& tech = session->technology();
-  TechRegistry::registry_type tech_registry;
-  GeometryRegistry::registry_type tech_geometry;
+  TechRegistry tech_registry;
   ArchiveInput tech_input(tech_chunk.bytes);
-  readRegistrySnapshot<TechEntity>(tech_registry, tech_input.archive, TechBinaryComponents{});
-  readRegistrySnapshot<GeometryEntity>(tech_geometry, tech_input.archive, DomainGeometryBinaryComponents{});
+  readTechSnapshot(tech_input.archive, tech_registry, v3::techSnapshotVersion(tech_chunk.entry.schema_minor));
   tech_input.finish();
-  if (!tech_registry.all_of<TechRoot>(tech.techRootId().entity())) {
+  if (!tech_registry.registry().all_of<TechRoot>(tech.techRootId().entity())) {
     throw std::runtime_error("Binary v3 timing technology root mismatch");
   }
-  tech.techRegistry().registry().swap(tech_registry);
-  tech.geometryRegistry().registry().swap(tech_geometry);
+  tech.techRegistry().registry().swap(tech_registry.registry());
 
   const auto library_chunk = reader.read(kLibMastersPod);
   const ChunkView library_view(library_chunk.bytes);
@@ -115,11 +70,8 @@ std::unique_ptr<ChipSession> timingSession(const Database& db)
   verify(library_archive, reader.header().dep_lib_hash);
   ArchiveInput library_input(library_archive);
   auto& library = session->library();
-  readRegistrySnapshot<LibraryEntity>(library.libraryRegistry().registry(), library_input.archive, LibraryBinaryComponents{});
-  readRegistrySnapshot<GeometryEntity>(library.geometryRegistry().registry(), library_input.archive, LibraryGeometryBinaryComponents{});
+  readLibrarySnapshot(library_input.archive, library, v3::librarySnapshotVersion(library_chunk.entry.schema_minor));
   library_input.finish();
-  library.validateRestoredGeometry();
-  library.masterTermStorage().rebuildNameIndexes();
   const auto masters = library_view.table<v3::CellMasterPod>(library_header.masters);
   const auto terms = library_view.table<v3::MasterTermPod>(library_header.terms);
 
@@ -148,7 +100,7 @@ std::unique_ptr<ChipSession> timingSession(const Database& db)
   std::vector<DesignBlockTermId> ports;
   for (const auto& row : net_view.table<v3::BlockTermPod>(header.block_terms)) {
     ports.push_back(netlist.createBlockTerm({.name = name(row.name_sym),
-                                            .direction = static_cast<DesignIoPinDirection>(row.direction),
+                                            .direction = static_cast<DesignBlockTermDirection>(row.direction),
                                             .use = static_cast<DesignSignalUse>(row.use), .flags = row.flags}));
   }
   const auto connect = [&](auto pin, const v3::NetPinPod& row) {

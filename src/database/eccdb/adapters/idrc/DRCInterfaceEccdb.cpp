@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MulanPSL-2.0
-// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences;
-// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+// Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include "DRCInterfaceEccdb.h"
+#include "DRCInterface.hpp"
+#include "DRCInterfaceEccdbDetail.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <entt/container/dense_map.hpp>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -18,22 +19,29 @@
 #include <variant>
 #include <vector>
 
-#include "DRCInterface.hpp"
-#include "DRCInterfaceEccdbDetail.h"
+#include <entt/container/dense_map.hpp>
+
+#include "CutLayer.hpp"
 #include "DataManager.hpp"
 #include "Database.hpp"
+#include "Direction.hpp"
+#include "EndOfLineSpacingRule.hpp"
+#include "RoutingLayer.hpp"
+#include "ViolationType.hpp"
 #include "context/DatabaseContext.h"
 #include "design/DesignStore.h"
-#include "geometry/PolygonRectDecomposer.h"
+#include "design/GeometryTransform.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "library/LibraryStore.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/geometry/RouteViaArray.h"
+#include "tech/TechStore.h"
 
 namespace idrc {
-
 namespace {
 
 using eccdb_detail::EccdbLayerTable;
+
 
 bool isPadMaster(eccdb::LibraryCellMasterType type)
 {
@@ -44,96 +52,6 @@ bool isBlockMaster(eccdb::LibraryCellMasterType type)
 {
   return type == eccdb::LibraryCellMasterType::kBlock || type == eccdb::LibraryCellMasterType::kBlockBlackbox
          || type == eccdb::LibraryCellMasterType::kBlockSoft;
-}
-
-void transformCoordinate(int32_t& x, int32_t& y, eccdb::DesignOrientation orient, eccdb::Point origin, int32_t width, int32_t height)
-{
-  switch (orient) {
-    case eccdb::DesignOrientation::kN:
-      return;
-    case eccdb::DesignOrientation::kW: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dy + height + origin.x;
-      y = dx + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kS: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dx + width + origin.x;
-      y = -dy + height + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kE: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = dy + origin.x;
-      y = -dx + width + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFN: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dx + width + origin.x;
-      y = dy + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFS: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = dx + origin.x;
-      y = -dy + height + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFW: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = dy + origin.x;
-      y = dx + origin.y;
-      return;
-    }
-    case eccdb::DesignOrientation::kFE: {
-      const int32_t dx = x - origin.x;
-      const int32_t dy = y - origin.y;
-      x = -dy + height + origin.x;
-      y = -dx + width + origin.y;
-      return;
-    }
-  }
-}
-
-eccdb::Rect transformRect(eccdb::Rect rect, eccdb::DesignOrientation orient, eccdb::Point origin, int32_t width, int32_t height)
-{
-  int32_t ll_x = rect.ll_x;
-  int32_t ll_y = rect.ll_y;
-  int32_t ur_x = rect.ur_x;
-  int32_t ur_y = rect.ur_y;
-  transformCoordinate(ll_x, ll_y, orient, origin, width, height);
-  transformCoordinate(ur_x, ur_y, orient, origin, width, height);
-  return eccdb::Rect{
-      .ll_x = std::min(ll_x, ur_x), .ll_y = std::min(ll_y, ur_y), .ur_x = std::max(ll_x, ur_x), .ur_y = std::max(ll_y, ur_y)};
-}
-
-eccdb::Rect placeMasterRect(eccdb::Rect local, eccdb::Point origin, eccdb::DesignOrientation orient, int32_t width, int32_t height)
-{
-  return transformRect(local.offset(origin.x, origin.y), orient, origin, width, height);
-}
-
-template <typename GeometryStorage>
-std::vector<eccdb::Rect> geometryRects(const GeometryStorage& storage, std::span<const eccdb::GeometryShapeId> shapes)
-{
-  std::vector<eccdb::Rect> rects;
-  for (const auto shape : shapes) {
-    const auto& metadata = storage.geometryRegistry().shape(shape);
-    if (metadata.kind == eccdb::GeometryShapeKind::kRectangle) {
-      rects.push_back(storage.rectangle(shape).rectangle);
-    } else if (metadata.kind == eccdb::GeometryShapeKind::kPolygon) {
-      const auto decomposed = eccdb::decomposePolygonToRectangles(storage.polygonPoints(shape));
-      rects.insert(rects.end(), decomposed.begin(), decomposed.end());
-    }
-  }
-  return rects;
 }
 
 eccdb::Rect boundingBox(const std::vector<eccdb::Rect>& rects)
@@ -173,9 +91,9 @@ ViaShapes techViaShapes(const eccdb::TechStore& tech, eccdb::TechViaMasterId via
       }
     }
   };
-  append(geometry.bottom_layer.layer(), geometryRects(tech.geometryStorage(), geometry.bottom_geometry), false);
-  append(eccdb::TechLayerId{geometry.cut_layer.entity()}, geometryRects(tech.geometryStorage(), geometry.cut_geometry), true);
-  append(geometry.top_layer.layer(), geometryRects(tech.geometryStorage(), geometry.top_geometry), false);
+  append(geometry.bottom_layer.layer(), eccdb::geometryRects(geometry.bottom_geometry), false);
+  append(eccdb::TechLayerId{geometry.cut_layer.entity()}, eccdb::geometryRects(geometry.cut_geometry), true);
+  append(geometry.top_layer.layer(), eccdb::geometryRects(geometry.top_geometry), false);
   return shapes;
 }
 
@@ -188,7 +106,8 @@ struct NetSkipInfo
 using NetSkipCache = entt::dense_map<uint64_t, NetSkipInfo>;
 using NetIndexMap = entt::dense_map<uint64_t, int32_t>;
 
-NetSkipInfo analyzeNetSkip(const eccdb::DesignStore& design, const eccdb::LibraryStore& library, eccdb::DesignNetId net)
+NetSkipInfo analyzeNetSkip(const eccdb::DesignStore& design, const eccdb::LibraryStore& library,
+                           eccdb::DesignNetId net)
 {
   NetSkipInfo info;
   if (!net) {
@@ -196,12 +115,12 @@ NetSkipInfo analyzeNetSkip(const eccdb::DesignStore& design, const eccdb::Librar
     return info;
   }
   const auto& netlist = design.netlistStorage();
-  const auto io_pins = netlist.ioPins(net);
-  const auto instance_pins = netlist.instancePins(net);
+  const auto io_pins = netlist.blockTerms(net);
+  const auto instance_pins = netlist.instanceTerms(net);
   const bool has_io_pin = io_pins.size() == 1;
   bool has_io_cell = false;
   if (instance_pins.size() == 1) {
-    const auto& instance = netlist.instance(netlist.instancePin(instance_pins.front()).instance);
+    const auto& instance = netlist.instance(netlist.instanceTerm(instance_pins.front()).instance);
     const auto& master = library.cellMasterStorage().cellMaster(instance.master);
     has_io_cell = isPadMaster(master.type);
   }
@@ -211,7 +130,7 @@ NetSkipInfo analyzeNetSkip(const eccdb::DesignStore& design, const eccdb::Librar
   }
 
   for (const auto pin_id : instance_pins) {
-    const auto& pin = netlist.instancePin(pin_id);
+    const auto& pin = netlist.instanceTerm(pin_id);
     if (library.masterTermStorage().masterTerm(pin.master_term).ports.empty()) {
       continue;
     }
@@ -227,7 +146,8 @@ NetSkipInfo analyzeNetSkip(const eccdb::DesignStore& design, const eccdb::Librar
   return info;
 }
 
-bool netIsSkipping(const eccdb::DesignStore& design, const eccdb::LibraryStore& library, eccdb::DesignNetId net, NetSkipCache& cache)
+bool netIsSkipping(const eccdb::DesignStore& design, const eccdb::LibraryStore& library, eccdb::DesignNetId net,
+                   NetSkipCache& cache)
 {
   if (!net) {
     return true;
@@ -262,18 +182,18 @@ int32_t netIndex(eccdb::DesignNetId net, const NetIndexMap& net_index_map)
   return it == net_index_map.end() ? -1 : it->second;
 }
 
-eccdb::DesignNetId instancePinNet(const eccdb::DesignInstancePin& pin)
+eccdb::DesignNetId instancePinNet(const eccdb::DesignInstanceTerm& pin)
 {
   return pin.net;
 }
 
-eccdb::DesignNetId ioPinNet(const eccdb::DesignIoPin& pin)
+eccdb::DesignNetId ioPinNet(const eccdb::DesignBlockTerm& pin)
 {
   return pin.net;
 }
 
-void appendShape(std::vector<ids::Shape>& shape_list, const EccdbLayerTable& layers, eccdb::TechLayerId layer, eccdb::Rect rect,
-                 int32_t net_idx)
+void appendShape(std::vector<ids::Shape>& shape_list, const EccdbLayerTable& layers, eccdb::TechLayerId layer,
+                 eccdb::Rect rect, int32_t net_idx)
 {
   const auto* index = layers.find(layer);
   if (index == nullptr || index->wrap_idx < 0) {
@@ -290,12 +210,12 @@ void appendShape(std::vector<ids::Shape>& shape_list, const EccdbLayerTable& lay
   shape_list.push_back(shape);
 }
 
-void appendViaRoutingBoundingBoxes(std::vector<ids::Shape>& shape_list, const EccdbLayerTable& layers, const ViaShapes& shapes,
-                                   int32_t net_idx)
+void appendViaRoutingBoundingBoxes(std::vector<ids::Shape>& shape_list, const EccdbLayerTable& layers, const ViaShapes& shapes, int32_t net_idx)
 {
   std::vector<std::pair<eccdb::TechLayerId, std::vector<eccdb::Rect>>> routing_by_layer;
   for (const auto& shape : shapes.routing) {
-    auto it = std::find_if(routing_by_layer.begin(), routing_by_layer.end(), [&](const auto& entry) { return entry.first == shape.layer; });
+    auto it = std::find_if(routing_by_layer.begin(), routing_by_layer.end(),
+                           [&](const auto& entry) { return entry.first == shape.layer; });
     if (it == routing_by_layer.end()) {
       routing_by_layer.push_back({shape.layer, {shape.rect}});
     } else {
@@ -310,13 +230,14 @@ void appendViaRoutingBoundingBoxes(std::vector<ids::Shape>& shape_list, const Ec
   }
 }
 
-void collectPortGeometry(const eccdb::LibraryStore& library, const eccdb::TechStore& tech, const EccdbLayerTable& layers,
-                         const eccdb::LibraryMasterPort& port, eccdb::Point origin, eccdb::DesignOrientation orient, int32_t width,
-                         int32_t height, std::vector<LayeredRect>& routing, std::vector<LayeredRect>& cut, std::vector<ViaShapes>& vias)
+void collectPortGeometry(const eccdb::TechStore& tech,
+                         const EccdbLayerTable& layers, const eccdb::LibraryMasterPort& port, eccdb::Point origin,
+                         eccdb::DesignOrientation orient, uint32_t width, uint32_t height, std::vector<LayeredRect>& routing,
+                         std::vector<LayeredRect>& cut, std::vector<ViaShapes>& vias)
 {
   for (const auto& clause : port.layer_clauses) {
     const auto* index = layers.find(clause.layer);
-    for (const auto& rect : geometryRects(library.geometryStorage(), clause.geometry)) {
+    for (const auto& rect : eccdb::geometryRects(clause.geometry)) {
       LayeredRect placed{.layer = clause.layer, .rect = placeMasterRect(rect, origin, orient, width, height)};
       if (index != nullptr && index->cut) {
         cut.push_back(placed);
@@ -325,12 +246,10 @@ void collectPortGeometry(const eccdb::LibraryStore& library, const eccdb::TechSt
       }
     }
   }
-  for (const auto shape : port.vias) {
-    const auto& via = library.geometryRegistry().get<eccdb::LibraryViaPlacement>(shape);
+  for (const auto& via : port.vias) {
     auto shapes = techViaShapes(tech, via.via, via.origin);
     for (auto* side : {&shapes.routing, &shapes.cut}) {
-      for (auto& geometry : *side)
-        geometry.rect = placeMasterRect(geometry.rect, origin, orient, width, height);
+      for (auto& geometry : *side) geometry.rect = placeMasterRect(geometry.rect, origin, orient, width, height);
     }
     vias.push_back(std::move(shapes));
   }
@@ -344,39 +263,41 @@ void appendMacroPinRect(MacroPinRectMap& pin_rects, const EccdbLayerTable& layer
   if (index == nullptr || index->wrap_idx < 0) {
     return;
   }
-  pin_rects[{index->wrap_idx, index->routing}].emplace_back(shape.rect.ll_x, shape.rect.ll_y, shape.rect.ur_x, shape.rect.ur_y);
+  pin_rects[{index->wrap_idx, index->routing}].emplace_back(shape.rect.ll_x, shape.rect.ll_y, shape.rect.ur_x,
+                                                             shape.rect.ur_y);
 }
 
-MacroPinRectMap collectMacroPinRects(const eccdb::DesignStore& design, const eccdb::TechStore& tech, const eccdb::LibraryStore& library,
-                                     const EccdbLayerTable& layers, eccdb::DesignInstanceId instance_id,
-                                     const eccdb::DesignInstance& instance, const eccdb::LibraryCellMaster& master)
+MacroPinRectMap collectMacroPinRects(const eccdb::DesignStore& design, const eccdb::TechStore& tech,
+                                     const eccdb::LibraryStore& library, const EccdbLayerTable& layers,
+                                     eccdb::DesignInstanceId instance_id, const eccdb::DesignInstance& instance,
+                                     const eccdb::LibraryCellMaster& master)
 {
   MacroPinRectMap pin_rects;
   const auto& netlist = design.netlistStorage();
-  const int32_t width = static_cast<int32_t>(master.width);
-  const int32_t height = static_cast<int32_t>(master.height);
-  for (const auto pin_id : netlist.instancePins(instance_id)) {
-    const auto& pin = netlist.instancePin(pin_id);
+  const auto width = master.width;
+  const auto height = master.height;
+  for (const auto pin_id : netlist.instanceTerms(instance_id)) {
+    const auto& pin = netlist.instanceTerm(pin_id);
     const auto& term = library.masterTermStorage().masterTerm(pin.master_term);
     for (const auto port_id : term.ports) {
       const auto& port = library.masterPortStorage().masterPort(port_id);
       for (const auto& clause : port.layer_clauses) {
-        for (const auto local : geometryRects(library.geometryStorage(), clause.geometry)) {
+        for (const auto local : eccdb::geometryRects(clause.geometry)) {
           appendMacroPinRect(pin_rects, layers,
-                             {.layer = clause.layer, .rect = placeMasterRect(local, instance.origin, instance.orientation, width, height)});
+                             {.layer = clause.layer,
+                              .rect = placeMasterRect(local, instance.origin, instance.orientation, width, height)});
         }
       }
-      for (const auto shape : port.vias) {
-        const auto& via = library.geometryRegistry().get<eccdb::LibraryViaPlacement>(shape);
+      for (const auto& via : port.vias) {
         // Expand in master-local coordinates first, then transform every
         // rectangle. Transforming only the VIA origin loses W/E rotation of
         // non-square metal or cut rectangles.
         const auto local_via = techViaShapes(tech, via.via, via.origin);
         const auto append_placed = [&](const std::vector<LayeredRect>& local_shapes) {
           for (const auto& local : local_shapes) {
-            appendMacroPinRect(
-                pin_rects, layers,
-                {.layer = local.layer, .rect = placeMasterRect(local.rect, instance.origin, instance.orientation, width, height)});
+            appendMacroPinRect(pin_rects, layers,
+                               {.layer = local.layer,
+                                .rect = placeMasterRect(local.rect, instance.origin, instance.orientation, width, height)});
           }
         };
         append_placed(local_via.routing);
@@ -392,8 +313,9 @@ PlanarRect planarRect(eccdb::Rect rect)
   return PlanarRect{rect.ll_x, rect.ll_y, rect.ur_x, rect.ur_y};
 }
 
-void appendMacroObs(std::vector<MacroObs>& macro_obs_list, const eccdb::DesignStore& design, const eccdb::TechStore& tech,
-                    const eccdb::LibraryStore& library, const EccdbLayerTable& layers)
+void appendMacroObs(std::vector<MacroObs>& macro_obs_list, const eccdb::DesignStore& design,
+                    const eccdb::TechStore& tech, const eccdb::LibraryStore& library,
+                    const EccdbLayerTable& layers)
 {
   const eccdb::PhysicalDesignService physical(tech, library, design);
   const auto& netlist = design.netlistStorage();
@@ -409,8 +331,8 @@ void appendMacroObs(std::vector<MacroObs>& macro_obs_list, const eccdb::DesignSt
 
     const auto pin_rects = collectMacroPinRects(design, tech, library, layers, instance_id, instance, master);
     const auto& obs = library.cellMasterStorage().obs(instance.master);
-    const int32_t width = static_cast<int32_t>(master.width);
-    const int32_t height = static_cast<int32_t>(master.height);
+    const auto width = master.width;
+    const auto height = master.height;
     MacroObs macro_obs;
     for (const auto& clause : obs.layer_clauses) {
       if ((clause.flags & eccdb::LibraryObsLayerFlag::kHasSpacing) == 0u) {
@@ -421,7 +343,7 @@ void appendMacroObs(std::vector<MacroObs>& macro_obs_list, const eccdb::DesignSt
         continue;
       }
 
-      const auto local_rects = geometryRects(library.geometryStorage(), clause.geometry);
+      const auto local_rects = eccdb::geometryRects(clause.geometry);
       if (local_rects.empty()) {
         continue;
       }
@@ -452,15 +374,14 @@ void appendMacroObs(std::vector<MacroObs>& macro_obs_list, const eccdb::DesignSt
   }
 }
 
+
 }  // namespace
 
 class EccdbDrcSource final : public DRCDesignSource
 {
  public:
   EccdbDrcSource(eccdb::DesignStore& design, eccdb::TechStore& tech, eccdb::LibraryStore& library)
-      : _design(&design), _tech(&tech), _library(&library)
-  {
-  }
+      : _design(&design), _tech(&tech), _library(&library) {}
 
   void beginRun() override;
   void endRun() noexcept override;
@@ -565,8 +486,8 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
     }
     const auto& instance = design.netlistStorage().instance(instance_id);
     const auto& master = library.cellMasterStorage().cellMaster(instance.master);
-    const int32_t width = static_cast<int32_t>(master.width);
-    const int32_t height = static_cast<int32_t>(master.height);
+    const auto width = master.width;
+    const auto height = master.height;
 
     const auto append_obstruction = [&](eccdb::TechLayerId layer, eccdb::Rect rect) {
       const auto shape_index = env_shape_list.size();
@@ -575,21 +496,20 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
         obs_shape_idx_set->insert(shape_index);
       }
     };
-    const eccdb::PhysicalGeometryVisitor obstruction{.rectangle = [&](const auto& rect) { append_obstruction(rect.layer, rect.rectangle); },
-                                                     .polygon =
-                                                         [&](const auto& polygon) {
-                                                           for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points))
-                                                             append_obstruction(polygon.layer, rect);
-                                                         }};
+    const eccdb::PhysicalGeometryVisitor obstruction{
+        .rectangle = [&](const auto& rect) { append_obstruction(rect.layer, rect.rectangle); },
+        .polygon = [&](const auto& polygon) {
+          for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) append_obstruction(polygon.layer, rect);
+        }};
     auto master_obstruction = obstruction;
     master_obstruction.via = [&](const auto& via) { eccdb::visitViaPlacement(physical, via, obstruction); };
     physical.forEachPlacedMasterObstructionGeometry(instance_id, master_obstruction);
 
-    for (const auto pin_id : design.netlistStorage().instancePins(instance_id)) {
-      const auto& pin = design.netlistStorage().instancePin(pin_id);
+    for (const auto pin_id : design.netlistStorage().instanceTerms(instance_id)) {
+      const auto& pin = design.netlistStorage().instanceTerm(pin_id);
       int32_t net_idx = -1;
       const auto pin_net = instancePinNet(pin);
-      if (const auto special_net = design.netlistStorage().specialNetForInstancePin(pin_id)) {
+      if (const auto special_net = design.netlistStorage().specialNetForInstanceTerm(pin_id)) {
         net_idx = netIndex(special_net, net_index_map);
       } else if (!netIsSkipping(design, library, pin_net, skip_cache)) {
         net_idx = netIndex(pin_net, net_index_map);
@@ -600,8 +520,8 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
         std::vector<LayeredRect> routing;
         std::vector<LayeredRect> cut;
         std::vector<ViaShapes> vias;
-        collectPortGeometry(library, tech, layers, library.masterPortStorage().masterPort(port_id), instance.origin, instance.orientation,
-                            width, height, routing, cut, vias);
+        collectPortGeometry(tech, layers, library.masterPortStorage().masterPort(port_id), instance.origin, instance.orientation, width,
+                            height, routing, cut, vias);
         for (const auto& shape : routing) {
           appendShape(env_shape_list, layers, shape.layer, shape.rect, net_idx);
         }
@@ -615,8 +535,8 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
     }
   }
 
-  for (const auto pin_id : design.netlistStorage().ioPins()) {
-    const auto& io_pin = design.netlistStorage().ioPin(pin_id);
+  for (const auto pin_id : design.netlistStorage().blockTerms()) {
+    const auto& io_pin = design.netlistStorage().blockTerm(pin_id);
     int32_t net_idx = -1;
     const auto pin_net = ioPinNet(io_pin);
     if (io_pin.special_net) {
@@ -627,17 +547,16 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
     for (const auto block_pin_id : design.netlistStorage().blockPins(pin_id)) {
       const auto& block_pin = design.netlistStorage().blockPin(block_pin_id);
       if (block_pin.placement_status == eccdb::DesignPlacementStatus::kUnplaced
-          && (block_pin.flags & eccdb::DesignIoPinPortFlag::kHasPlacement) == 0) {
+          && (block_pin.flags & eccdb::DesignBlockPinFlag::kHasPlacement) == 0) {
         continue;
       }
       const eccdb::PhysicalGeometryVisitor shapes{
           .rectangle = [&](const auto& rect) { appendShape(env_shape_list, layers, rect.layer, rect.rectangle, net_idx); },
-          .polygon =
-              [&](const auto& polygon) {
-                for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
-                  appendShape(env_shape_list, layers, polygon.layer, rect, net_idx);
-                }
-              }};
+          .polygon = [&](const auto& polygon) {
+            for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
+              appendShape(env_shape_list, layers, polygon.layer, rect, net_idx);
+            }
+          }};
       auto pin_shapes = shapes;
       pin_shapes.via = [&](const auto& via) { eccdb::visitViaPlacement(physical, via, shapes); };
       physical.forEachBlockPinGeometry(block_pin_id, pin_shapes);
@@ -646,16 +565,16 @@ std::vector<ids::Shape> EccdbDrcSource::environmentShapes(std::set<size_t>* obs_
 
   physical.forEachRoutingBlockage([&](const auto blockage_id, const auto&) {
     physical.forEachRoutingBlockageGeometry(
-        blockage_id, eccdb::PhysicalGeometryVisitor{.rectangle =
-                                                        [&](const eccdb::PhysicalLayerRect& shape) {
-                                                          appendShape(env_shape_list, layers, shape.layer, shape.rectangle, -1);
-                                                        },
-                                                    .polygon =
-                                                        [&](const eccdb::PhysicalLayerPolygon& shape) {
-                                                          for (const auto& rect : eccdb::decomposePolygonToRectangles(shape.points)) {
-                                                            appendShape(env_shape_list, layers, shape.layer, rect, -1);
-                                                          }
-                                                        }});
+        blockage_id,
+        eccdb::PhysicalGeometryVisitor{
+            .rectangle = [&](const eccdb::PhysicalLayerRect& shape) {
+              appendShape(env_shape_list, layers, shape.layer, shape.rectangle, -1);
+            },
+            .polygon = [&](const eccdb::PhysicalLayerPolygon& shape) {
+              for (const auto& rect : eccdb::decomposePolygonToRectangles(shape.points)) {
+                appendShape(env_shape_list, layers, shape.layer, rect, -1);
+              }
+            }});
   });
 
   return env_shape_list;
@@ -677,26 +596,25 @@ std::vector<ids::Shape> EccdbDrcSource::resultShapes() const
   const NetIndexMap net_index_map = netIndexMap(design);
 
   const auto append_via = [&](const eccdb::PhysicalViaPlacement& via, int32_t net_idx) {
-    eccdb::visitViaPlacement(
-        physical, via,
-        {.rectangle = [&](const auto& rect) { appendShape(result_shape_list, layers, rect.layer, rect.rectangle, net_idx); },
-         .polygon =
-             [&](const auto& polygon) {
-               for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
-                 appendShape(result_shape_list, layers, polygon.layer, rect, net_idx);
-               }
-             }});
+    eccdb::visitViaPlacement(physical, via, {
+        .rectangle = [&](const auto& rect) { appendShape(result_shape_list, layers, rect.layer, rect.rectangle, net_idx); },
+        .polygon = [&](const auto& polygon) {
+          for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
+            appendShape(result_shape_list, layers, polygon.layer, rect, net_idx);
+          }
+        }});
   };
 
   const auto appendWireShapes = [&](eccdb::DesignWireId wire_id, int32_t net_idx) {
     design.routingStorage().forEachShape(
-        wire_id, [&](eccdb::DesignRouteShapeId shape_id, const eccdb::DesignRouteShape& shape, const eccdb::DesignRouteShapeAttributes*) {
+        wire_id, [&](eccdb::DesignRouteShapeId shape_id, const eccdb::DesignRouteShape& shape,
+                     const eccdb::DesignRouteShapeAttributes*) {
           std::visit(
               [&](const auto& geometry) {
                 using Geometry = std::decay_t<decltype(geometry)>;
                 const auto layer = eccdb::TechLayerId{shape.layer.entity()};
                 if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteSegment>) {
-                  appendShape(result_shape_list, layers, layer, physical.routeShapeBounds(shape_id), net_idx);
+                  appendShape(result_shape_list, layers, layer, design.routingStorage().shapeBoundingBox(shape_id), net_idx);
                 } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
                   eccdb::forEachRouteViaPlacement(geometry, [&](const auto& via) { append_via(via, net_idx); });
                 } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
@@ -710,27 +628,23 @@ std::vector<ids::Shape> EccdbDrcSource::resultShapes() const
   };
 
   const auto appendStandaloneGeometry = [&](eccdb::DesignNetId net_id, int32_t net_idx) {
-    physical.forEachNetGeometry(
+    physical.design().routingStorage().forEachNetGeometry(
         net_id,
-        eccdb::PhysicalNetGeometryVisitor{
-            .rectangle =
-                [&](const eccdb::DesignGeometryRectangle& shape) {
-                  appendShape(result_shape_list, layers, eccdb::TechLayerId{shape.layer.entity()}, shape.rectangle, net_idx);
-                },
-            .polygon =
-                [&](const eccdb::DesignGeometryPolygon& shape) {
-                  for (const auto& rect : eccdb::decomposePolygonToRectangles(shape.points)) {
-                    appendShape(result_shape_list, layers, eccdb::TechLayerId{shape.layer.entity()}, rect, net_idx);
-                  }
-                },
-            .via =
-                [&](const eccdb::DesignGeometryNetVia& shape) {
-                  for (const auto origin : shape.origins) {
-                    append_via(
-                        {.tech_via = shape.tech_via, .design_via = shape.design_via, .origin = origin, .orientation = shape.orientation},
-                        net_idx);
-                  }
-                }});
+        {
+            .rectangle = [&](const eccdb::DesignNetRectangle& shape) {
+              appendShape(result_shape_list, layers, eccdb::TechLayerId{shape.layer.entity()}, shape.rectangle, net_idx);
+            },
+            .polygon = [&](const eccdb::DesignNetPolygon& shape) {
+              for (const auto& rect : eccdb::decomposePolygonToRectangles(shape.points)) {
+                appendShape(result_shape_list, layers, eccdb::TechLayerId{shape.layer.entity()}, rect, net_idx);
+              }
+            },
+            .via = [&](const eccdb::DesignNetVia& shape) {
+              for (const auto origin : shape.origins) {
+                append_via({.tech_via = shape.tech_via, .design_via = shape.design_via, .origin = origin,
+                            .orientation = shape.orientation}, net_idx);
+              }
+            }});
   };
 
   for (const auto net_id : design.netlistStorage().regularNets()) {

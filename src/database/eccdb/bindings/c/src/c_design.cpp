@@ -239,7 +239,7 @@ eccdb_status_t eccdb_block_term_count(const eccdb_db_t* key, uint32_t* out)
 {
   return withDb(key, [&](Db& db) {
     const auto* netlist = db.partialNetlist();
-    output(out) = netlist ? netlist->block_terms : db.chip().design().netlistStorage().ioPinCount();
+    output(out) = netlist ? netlist->block_terms : db.chip().design().netlistStorage().blockTermCount();
   });
 }
 

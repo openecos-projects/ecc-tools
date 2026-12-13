@@ -147,12 +147,12 @@ void wrapNets(Database& database, const eccdb::DesignStore& design, const eccdb:
 {
   const auto& design_registry = design.designRegistry().registry();
   const auto net_instance_pins_for = [&design_registry](eccdb::DesignNetId net) {
-    const auto* pins = design_registry.try_get<const eccdb::DesignNetInstancePins>(net.entity());
-    return pins == nullptr ? std::span<const eccdb::DesignInstancePinId>{} : std::span<const eccdb::DesignInstancePinId>{pins->values};
+    const auto* pins = design_registry.try_get<const eccdb::DesignNetInstanceTerms>(net.entity());
+    return pins == nullptr ? std::span<const eccdb::DesignInstanceTermId>{} : std::span<const eccdb::DesignInstanceTermId>{pins->values};
   };
   const auto net_io_pins_for = [&design_registry](eccdb::DesignNetId net) {
-    const auto* pins = design_registry.try_get<const eccdb::DesignNetIoPins>(net.entity());
-    return pins == nullptr ? std::span<const eccdb::DesignIoPinId>{} : std::span<const eccdb::DesignIoPinId>{pins->values};
+    const auto* pins = design_registry.try_get<const eccdb::DesignNetBlockTerms>(net.entity());
+    return pins == nullptr ? std::span<const eccdb::DesignBlockTermId>{} : std::span<const eccdb::DesignBlockTermId>{pins->values};
   };
 
   auto& net_list = database.get_net_list();
@@ -257,18 +257,16 @@ void wrapNets(Database& database, const eccdb::DesignStore& design, const eccdb:
         pin.set_is_core(false);
         for (const auto block_pin_id : io_pin.pins) {
           const auto& block_pin = entities.block_pins.get(block_pin_id.entity());
-          const auto& geometry = design.geometryRegistry();
-          if (block_pin.placement_status == eccdb::DesignPlacementStatus::kUnplaced
-              && (block_pin.flags & eccdb::DesignIoPinPortFlag::kHasPlacement) == 0) {
+                    if (block_pin.placement_status == eccdb::DesignPlacementStatus::kUnplaced
+              && (block_pin.flags & eccdb::DesignBlockPinFlag::kHasPlacement) == 0) {
             continue;
           }
           routing_scratch.clear();
           cut_scratch.clear();
-          for (const auto id : block_pin.rectangles) {
-            const auto& rect = geometry.get<eccdb::DesignPinRectangle>(id);
+          for (const auto& rect : block_pin.rectangles) {
             const auto* index = layers.find(rect.layer);
             LayeredRect placed{.layer = rect.layer,
-                               .rect = placeMasterRect(rect.rectangle, block_pin.origin, block_pin.orientation, 0, 0),
+                               .rect = eccdb::placeOrientedRect(rect.rectangle, block_pin.origin, block_pin.orientation),
                                .index = index};
             if (index != nullptr && index->cut) {
               cut_scratch.push_back(placed);
@@ -276,12 +274,11 @@ void wrapNets(Database& database, const eccdb::DesignStore& design, const eccdb:
               routing_scratch.push_back(placed);
             }
           }
-          for (const auto id : block_pin.polygons) {
-            const auto& polygon = geometry.get<eccdb::DesignPinPolygon>(id);
+          for (const auto& polygon : block_pin.polygons) {
             for (const auto& rect : eccdb::decomposePolygonToRectangles(polygon.points)) {
               const auto* index = layers.find(polygon.layer);
               LayeredRect placed{
-                  .layer = polygon.layer, .rect = placeMasterRect(rect, block_pin.origin, block_pin.orientation, 0, 0), .index = index};
+                  .layer = polygon.layer, .rect = eccdb::placeOrientedRect(rect, block_pin.origin, block_pin.orientation), .index = index};
               if (index != nullptr && index->cut) {
                 cut_scratch.push_back(placed);
               } else {
@@ -290,9 +287,8 @@ void wrapNets(Database& database, const eccdb::DesignStore& design, const eccdb:
             }
           }
           appendPinShapes(pin, routing_scratch, cut_scratch, layers);
-          for (const auto id : block_pin.vias) {
-            const auto& via = geometry.get<eccdb::DesignPinVia>(id);
-            const auto placed = placeMasterPoint(via.origin, block_pin.origin, block_pin.orientation, 0, 0);
+          for (const auto& via : block_pin.vias) {
+            const auto placed = eccdb::placeOrientedPoint(via.origin, block_pin.origin, block_pin.orientation);
             appendViaToPin(
                 pin,
                 resolveViaShapes(
@@ -344,7 +340,7 @@ void wrapNets(Database& database, const eccdb::DesignStore& design, const eccdb:
       if (!found_driven) {
         for (const auto pin_id : io_pins) {
           const auto& io_pin = entities.io_pins.get(pin_id.entity());
-          if (io_pin.direction == eccdb::DesignIoPinDirection::kInput) {
+          if (io_pin.direction == eccdb::DesignBlockTermDirection::kInput) {
             driven_name = io_pin.name;
             found_driven = true;
             break;
@@ -354,7 +350,7 @@ void wrapNets(Database& database, const eccdb::DesignStore& design, const eccdb:
       if (!found_driven) {
         for (const auto pin_id : io_pins) {
           const auto& io_pin = entities.io_pins.get(pin_id.entity());
-          if (io_pin.direction == eccdb::DesignIoPinDirection::kInOut) {
+          if (io_pin.direction == eccdb::DesignBlockTermDirection::kInOut) {
             driven_name = io_pin.name;
             found_driven = true;
             break;

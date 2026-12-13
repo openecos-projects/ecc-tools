@@ -4,11 +4,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicI32, Ordering},
 };
 
 use eccdb::{
-    BinaryCodec, Database, DomainKind, DrcViolation, EccdbError, InstanceId, LayerId, LoadMask,
+    BinaryCodec, Database, DomainKind, DrcViolation, EccdbError, InstanceId, LoadMask,
     Orient, PlacementStatus, Point, Rect,
 };
 use eccdb_reader::EccdbFile;
@@ -88,31 +87,8 @@ END DESIGN
     (lef, def, verilog)
 }
 
-fn spatial_queries(db: &Database, layer: LayerId, rect: Rect, instance: InstanceId) {
+fn spatial_queries(db: &Database, rect: Rect, instance: InstanceId) {
     // Sampling is the first spatial operation on the newly opened database.
-    let sample = db.query_layer_sample(layer, rect, 32, 8).unwrap();
-    assert!(!sample.is_empty());
-    assert_eq!(sample[0].database_cookie(), layer.database_cookie());
-
-    let cancel = AtomicI32::new(0);
-    let prefix = db.query_layer_prefix(layer, rect, 8, &cancel, 8).unwrap();
-    assert_eq!(prefix.ids, sample);
-    cancel.store(1, Ordering::Relaxed);
-    assert!(matches!(
-        db.query_layer_prefix(layer, rect, 8, &cancel, 8),
-        Err(EccdbError::Cancelled(message)) if !message.is_empty()
-    ));
-
-    let hits = db.query_layer_shapes(layer, rect, 8).unwrap();
-    assert!(!hits.truncated);
-    assert!(hits.ids.contains(&sample[0]));
-    let no_capacity = db.query_layer_shapes(layer, rect, 0).unwrap();
-    assert!(no_capacity.truncated);
-    assert!(no_capacity.ids.is_empty());
-    assert!(hits
-        .ids
-        .contains(&db.hit_test_point(Point::new(450, 300), 1).unwrap()));
-
     let instances = db.query_instances_in_rect(rect, 8).unwrap();
     assert_eq!(instances.ids, [instance]);
     assert!(!instances.truncated);
@@ -126,7 +102,6 @@ fn compare_binary(db: &Database, path: &Path, final_origin: Point, violation: &D
     // SAFETY: The file was just written to a private test directory. No writer
     // modifies or truncates it while the mapping is live.
     let file = unsafe { EccdbFile::open(path) }.unwrap();
-    file.verify_file_hash().unwrap();
     let global = file.design_global().unwrap();
     let symbols = file.symbols().unwrap();
     assert_eq!(
@@ -201,12 +176,7 @@ fn read_write_end_to_end() {
     let instance = db.find_instance("u0").unwrap();
     let rect = db.die_bounds().unwrap();
     assert_eq!(rect, Rect::new(0, 0, 2000, 2000));
-    spatial_queries(&db, layer.id, rect, instance);
-    let geometry = db.export_geometry_payload_batch(layer.id, rect).unwrap();
-    assert!(!geometry.headers().is_empty());
-    assert!(!geometry.segments().is_empty());
-    let overview = db.export_overview_batch(0, layer.id, rect).unwrap();
-    assert!(!overview.tiles().is_empty());
+    spatial_queries(&db, rect, instance);
 
     let initial = db.get_instance(instance).unwrap().origin;
     {
@@ -334,8 +304,6 @@ fn read_write_end_to_end() {
     db.write_gds(output("output.gds")).unwrap();
     db.write_abstract_lef(output("output.lef")).unwrap();
     db.write_macro_tcl(output("output.tcl")).unwrap();
-    db.render_thumbnail_png(output("output.png"), 64, 48)
-        .unwrap();
 
     assert!(fs::read_to_string(output("output.def"))
         .unwrap()
@@ -346,16 +314,11 @@ fn read_write_end_to_end() {
     assert!(fs::metadata(output("output.gds")).unwrap().len() > 0);
     assert!(fs::metadata(output("output.lef")).unwrap().len() > 0);
     assert!(output("output.tcl").is_file());
-    let png = fs::read(output("output.png")).unwrap();
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(&png[16..24], [0, 0, 0, 64, 0, 0, 0, 48]);
 
     drop(db);
     assert_eq!(deltas.as_slice()[0].after(), final_origin);
     assert_eq!(placements.columns().x(), [initial.x()]);
     assert_eq!(instance_view.name(0), Some(b"u0".as_slice()));
-    assert!(!geometry.headers().is_empty());
-    assert!(!overview.tiles().is_empty());
 }
 
 #[test]

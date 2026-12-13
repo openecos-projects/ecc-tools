@@ -14,7 +14,7 @@ add_library(iemir_emir_reporter
 
 target_link_libraries(iemir_emir_reporter
     PUBLIC
-    eccdb_replay
+    ecc_replay_capture
     iemir_data_manager
     iemir_toolkit
 )

@@ -27,7 +27,6 @@
 #include "design/routing/component/RoutingComponents.h"
 #include "library/LibraryStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
-#include "library/master_port/storage/MasterPortInput.h"
 #include "library/site/model/SiteComponents.h"
 #include "service/antenna/AntennaService.h"
 #include "service/connectivity/ConnectivityService.h"
@@ -35,7 +34,7 @@
 #include "service/instance/InstanceService.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/routing/RoutingService.h"
-#include "tech/common/TechLayerAntennaComponents.h"
+#include "tech/antenna/TechLayerAntennaComponents.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "tech/TechStore.h"
 #include "tech/masterslice_layer/model/MastersliceLayerComponents.h"
@@ -65,7 +64,7 @@ class ImjNativeAdapterTest : public testing::Test
  protected:
   ImjNativeAdapterTest()
       : library(technology.techRegistry()),
-        design(technology.techRegistry(), library.libraryRegistry(), &technology.geometryRegistry()),
+        design(technology.techRegistry(), library.libraryRegistry()),
         context(technology, library, design)
   {
   }
@@ -270,21 +269,21 @@ TEST_F(ImjNativeAdapterTest, FillerBlocksHardPlacementBlockagesButNotInitialPlac
 
   auto& constraints = design.constraintStorage();
   static_cast<void>(constraints.createBlockage(
-      {.kind = eccdb::DesignBlockageKind::kPlacement, .rectangles = {{0, 0, 10, 10}}}));
+      {.kind = eccdb::DesignBlockageKind::kPlacement, .geometry = {.rects = {{0, 0, 10, 10}}}}));
   static_cast<void>(constraints.createBlockage(
       {.kind = eccdb::DesignBlockageKind::kPlacement,
        .flags = eccdb::DesignBlockageFlag::kSoft,
-       .rectangles = {{10, 0, 20, 10}}}));
+       .geometry = {.rects = {{10, 0, 20, 10}}}}));
   static_cast<void>(constraints.createBlockage(
       {.kind = eccdb::DesignBlockageKind::kPlacement,
        .flags = eccdb::DesignBlockageFlag::kHasPartial,
        .partial = 50.0,
-       .rectangles = {{20, 0, 30, 10}}}));
+       .geometry = {.rects = {{20, 0, 30, 10}}}}));
   static_cast<void>(constraints.createBlockage(
       {.kind = eccdb::DesignBlockageKind::kPlacement,
        .flags = eccdb::DesignBlockageFlag::kHasComponent | eccdb::DesignBlockageFlag::kPushdown,
        .component = cover,
-       .rectangles = {{50, 0, 60, 10}}}));
+       .geometry = {.rects = {{50, 0, 60, 10}}}}));
 
   std::map<std::string, std::any> config{{"-filler", std::string{"FILL1"}}, {"-min_filler_width", int32_t{1}}};
   ASSERT_NO_THROW(MJI.insertFiller(config));
@@ -313,7 +312,123 @@ TEST_F(ImjNativeAdapterTest, MetalReadsTracksAndWritesNativeFill)
   ASSERT_EQ(fills.size(), 1u);
   const auto& fill = design.fillStorage().fill(fills.front());
   EXPECT_EQ(fill.layer, eccdb::TechLayerId{routing_layer.entity()});
-  EXPECT_FALSE(fill.rectangles.empty());
+  EXPECT_FALSE(fill.geometry.rects.empty());
+}
+
+TEST_F(ImjNativeAdapterTest, MetalRespectsViaArray)
+{
+  using namespace eccdb;
+  const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 6});
+  const auto upper = technology.createRoutingLayer({.name = "M2"},
+      {.direction = TechRoutingDirection::kVertical, .width = 10, .pitch_x = 40, .pitch_y = 40});
+  const auto net = ConnectivityService(context).createNet({.name = "N"}, true);
+  RoutingService routing(context);
+  const auto via = routing.createVia({.name = "V12", .rectangles = {
+      {TechLayerId{routing_layer.entity()}, {-5, -5, 5, 5}}, {TechLayerId{cut.entity()}, {-3, -3, 3, 3}},
+      {TechLayerId{upper.entity()}, {-5, -5, 5, 5}}}});
+  const auto wire = routing.createWire({.net = net});
+  static_cast<void>(routing.createShape(wire, {.wire = wire, .layer = routing_layer, .flags = DesignWirePathFlag::kHasWidth,
+      .geometry = DesignRouteVia{.origin = {.position = {25, 20}}, .via = {
+          .design_via = via, .flags = DesignWireViaFlag::kHasArray, .rows = 1, .columns = 2, .step_x = 50}}},
+      DesignRouteShapeAttributes{.width = 10}));
+  std::map<std::string, std::any> config{{"-min_fill_layer", std::string{"M1"}}, {"-max_fill_layer", std::string{"M1"}}};
+  ASSERT_NO_THROW(MJI.insertMetal(config));
+  ASSERT_GT(design.fillStorage().fillCount(), 0u);
+  for (const auto fill : design.fillStorage().fills()) {
+    for (const auto rectangle : design.fillStorage().fill(fill).geometry.rects) {
+      EXPECT_FALSE(rectangle.intersects({20, 15, 30, 25}, false));
+      EXPECT_FALSE(rectangle.intersects({70, 15, 80, 25}, false));
+    }
+  }
+}
+
+TEST_F(ImjNativeAdapterTest, CutReplacesMixedSpecialGeometryWithOwnerQualifiedSerials)
+{
+  using namespace eccdb;
+  const auto cut = technology.createCutLayer({.name = "V1"}, {.width = 4});
+  const auto upper = technology.createRoutingLayer({.name = "M2"},
+      {.direction = TechRoutingDirection::kVertical, .width = 10, .pitch_x = 40, .pitch_y = 40});
+  RoutingService edit(context);
+  const auto via = edit.createVia({.name = "CUT_V12", .rectangles = {
+      {TechLayerId{routing_layer.entity()}, {-5, -5, 5, 5}}, {TechLayerId{cut.entity()}, {-2, -2, 2, 2}},
+      {TechLayerId{upper.entity()}, {-5, -5, 5, 5}}}});
+  auto& routing = design.routingStorage();
+  const auto supply = ConnectivityService(context).createNet({.name = "VDD", .use = DesignSignalUse::kPower}, true);
+  const auto ground = ConnectivityService(context).createNet({.name = "VSS", .use = DesignSignalUse::kGround}, true);
+  const auto rectangle = routing.appendNetShape(supply, DesignNetRectangle{
+      .layer = routing_layer, .rectangle = {10, 10, 70, 20}, .route_status = DesignWireStatus::kFixed,
+      .flags = DesignNetGeometryFlag::kHasMask | DesignNetGeometryFlag::kHasShape, .mask = 1, .shape = "STRIPE"});
+  const auto other = routing.appendNetShape(ground, DesignNetRectangle{
+      .layer = routing_layer, .rectangle = {0, 40, 10, 50}});
+  ASSERT_EQ(rectangle, other);
+  static_cast<void>(routing.appendNetShape(supply, DesignNetPolygon{
+      .layer = routing_layer, .points = {{10, 30}, {70, 30}, {70, 40}, {30, 40}, {30, 70}, {10, 70}},
+      .route_status = DesignWireStatus::kCover}));
+  static_cast<void>(routing.appendNetShape(supply, DesignNetVia{
+      .design_via = via, .origins = {{20, 80}, {80, 80}}, .orientation = DesignOrientation::kW,
+      .route_status = DesignWireStatus::kFixed}));
+  const auto wire = edit.createWire({.net = supply, .status = DesignWireStatus::kFixed});
+  static_cast<void>(edit.createShape(wire, {.layer = routing_layer, .flags = DesignWirePathFlag::kHasWidth,
+      .geometry = DesignRouteSegment{.begin = {.position = {0, 90}}, .end = {.position = {90, 90}}}},
+      DesignRouteShapeAttributes{.width = 10}));
+  const auto epoch = routing.geometryEpoch();
+  const TemporaryDirectory temp;
+  MJI.initMJ({{"-temp_directory_path", temp.path}});
+  struct Cleanup
+  {
+    ~Cleanup() { MJI.destroyMJ(); }
+  } cleanup;
+  ASSERT_NO_THROW(MJI.cutDEF({{"-rect", std::string{"0 0 0.05 0.1"}}, {"-temp_directory_path", temp.path}}));
+  EXPECT_GT(routing.geometryEpoch(), epoch);
+  EXPECT_EQ(PhysicalDesignService(context).dieBounds(), (Rect{0, 0, 50, 100}));
+  EXPECT_FALSE(routing.destroyNetShape(supply, rectangle));
+  EXPECT_FALSE(routing.destroyNetShape(ground, other));
+  ASSERT_EQ(routing.netShapes(ground).size(), 1U);
+  EXPECT_EQ(std::get<DesignNetRectangle>(routing.netShapes(ground).front().shape).rectangle, (Rect{0, 40, 10, 50}));
+  std::size_t vias = 0;
+  bool clipped_rectangle = false;
+  bool clipped_wire = false;
+  int64_t polygon_area = 0;
+  bool fills_polygon_notch = false;
+  for (const auto& record : routing.netShapes(supply)) {
+    EXPECT_GT(record.id.value, 2U);
+    if (const auto* value = std::get_if<DesignNetRectangle>(&record.shape)) {
+      EXPECT_LE(value->rectangle.ur_x, 50);
+      if (value->rectangle == Rect{10, 10, 50, 20}) {
+        clipped_rectangle = true;
+        EXPECT_EQ(value->route_status, DesignWireStatus::kFixed);
+        EXPECT_EQ(value->mask, 1U);
+        EXPECT_EQ(value->shape, "STRIPE");
+      }
+      clipped_wire |= value->rectangle == Rect{0, 85, 50, 95};
+      if (value->route_status == DesignWireStatus::kCover) {
+        const auto& box = value->rectangle;
+        polygon_area += int64_t{box.ur_x - box.ll_x} * (box.ur_y - box.ll_y);
+        fills_polygon_notch |= box.ll_x < 40 && box.ur_x > 40 && box.ll_y < 60 && box.ur_y > 60;
+      }
+    } else if (const auto* value = std::get_if<DesignNetVia>(&record.shape)) {
+      ++vias;
+      EXPECT_EQ(value->origins, (std::vector<Point>{{20, 80}}));
+      EXPECT_EQ(value->orientation, DesignOrientation::kW);
+      EXPECT_EQ(value->route_status, DesignWireStatus::kFixed);
+    }
+  }
+  EXPECT_TRUE(clipped_rectangle);
+  EXPECT_TRUE(clipped_wire);
+  EXPECT_EQ(polygon_area, 1000);
+  EXPECT_FALSE(fills_polygon_notch);
+  EXPECT_EQ(vias, 1U);
+  EXPECT_NO_THROW(routing.validateRestoredRoutingState());
+}
+
+TEST_F(ImjNativeAdapterTest, MetalHonorsExistingFillDensity)
+{
+  using namespace eccdb;
+  static_cast<void>(design.fillStorage().createFill(
+      {.layer = TechLayerId{routing_layer.entity()}, .geometry = {.rects = {{0, 0, 100, 100}}}}));
+  std::map<std::string, std::any> config{{"-min_fill_layer", std::string{"M1"}}, {"-max_fill_layer", std::string{"M1"}}};
+  ASSERT_NO_THROW(MJI.insertMetal(config));
+  ASSERT_EQ(design.fillStorage().fillCount(), 1u);
 }
 
 TEST_F(ImjNativeAdapterTest, FlattenedLeafPinsStayOnWiresAcrossBlockOrientations)
@@ -353,9 +468,9 @@ END DESIGN
   for (std::size_t i = 0; i < orientations.size(); ++i) {
     SCOPED_TRACE(i);
     const auto prefix = "block" + std::to_string(i) + "__";
-    const auto leaf = physical.findInstance(prefix + "leaf");
+    const auto leaf = physical.design().netlistStorage().findInstance(prefix + "leaf");
     ASSERT_TRUE(leaf);
-    const auto term = physical.findInstanceTerm(leaf, "A");
+    const auto term = physical.design().netlistStorage().findInstanceTerm(leaf, "A");
     ASSERT_TRUE(term);
     std::optional<Rect> box;
     physical.forEachPlacedInstancePinGeometry(term, {.rectangle = [&](const auto& shape) { box = shape.rectangle; }});
@@ -363,7 +478,7 @@ END DESIGN
     const auto net = physical.instanceTerm(term).net;
     ASSERT_TRUE(net);
     unsigned count = 0;
-    physical.forEachNetWireShape(net, [&](auto, const auto&, auto, const auto& shape, const auto*) {
+    physical.design().routingStorage().forEachNetWireShape(net, [&](auto, const auto&, auto, const auto& shape, const auto*) {
       if (const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry)) {
         const auto contains = [&](Point p) { return p.x >= box->ll_x && p.x <= box->ur_x && p.y >= box->ll_y && p.y <= box->ur_y; };
         EXPECT_TRUE(contains(segment->begin.position) || contains(segment->end.position));
@@ -420,9 +535,9 @@ TEST_F(ImjNativeAdapterTest, RepairsUpperMetalAndCutViolationsWithM1Diode)
     MJI.checkAntenna({});
     EXPECT_EQ(MJI.lastAntennaSummary().violation_count, 0U);
     const PhysicalDesignService physical(context);
-    const auto inserted = physical.findInstance("__antenna_diode_0");
+    const auto inserted = physical.design().netlistStorage().findInstance("__antenna_diode_0");
     ASSERT_TRUE(inserted);
-    EXPECT_EQ(physical.instanceTerm(physical.findInstanceTerm(inserted, "A")).net, signal.net);
+    EXPECT_EQ(physical.instanceTerm(physical.design().netlistStorage().findInstanceTerm(inserted, "A")).net, signal.net);
     static_cast<void>(InstanceService(context).destroy(inserted));
     setAntennaRule(layer, {});
   }
@@ -521,8 +636,8 @@ TEST_F(ImjNativeAdapterTest, AntennaDoesNotTreatTopIoPortGeometryAsRoutedWire)
   eccdb::ConnectivityService connectivity{context};
   const auto net = connectivity.createNet({.name = "N_TOP_IO_ONLY", .use = eccdb::DesignSignalUse::kSignal});
   const auto top_io = connectivity.createBlockTerm(
-      {.name = "TOP_IO", .direction = eccdb::DesignIoPinDirection::kInput, .use = eccdb::DesignSignalUse::kSignal},
-      std::vector<eccdb::DesignBlockPinInput>{eccdb::DesignBlockPinInput{
+      {.name = "TOP_IO", .direction = eccdb::DesignBlockTermDirection::kInput, .use = eccdb::DesignSignalUse::kSignal},
+      std::vector<eccdb::DesignBlockPin>{eccdb::DesignBlockPin{
           .rectangles = {{.layer = eccdb::TechLayerId{routing_layer.entity()}, .rectangle = {0, 0, 10, 10}}}}});
   connectivity.connect(top_io, net);
 

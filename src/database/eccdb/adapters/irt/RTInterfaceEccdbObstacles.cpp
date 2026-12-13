@@ -16,21 +16,6 @@ namespace irt::eccdb_detail {
 
 namespace {
 
-template <typename GeometryStorage, typename Function>
-void forEachGeometryRect(const GeometryStorage& storage, std::span<const eccdb::GeometryShapeId> shapes, Function&& function)
-{
-  for (const auto shape : shapes) {
-    const auto& metadata = storage.geometryRegistry().shape(shape);
-    if (metadata.kind == eccdb::GeometryShapeKind::kRectangle) {
-      std::invoke(function, storage.rectangle(shape).rectangle);
-    } else if (metadata.kind == eccdb::GeometryShapeKind::kPolygon) {
-      for (const auto& rect : eccdb::decomposePolygonToRectangles(storage.polygonPoints(shape))) {
-        std::invoke(function, rect);
-      }
-    }
-  }
-}
-
 struct ObstacleSink
 {
   std::vector<Obstacle>& routing;
@@ -84,12 +69,12 @@ void appendObstacle(ObstacleSink& sink, const LayeredRect& shape)
 // iDB wrapObstacleList calls isSkipping(pin->get_net()), which is the regular
 // net only. Special-net-only pins (VDD/VSS) have a null regular net and become
 // obstacles. Do not fall back to special_net here.
-eccdb::DesignNetId instancePinNet(const eccdb::DesignInstancePin& pin)
+eccdb::DesignNetId instancePinNet(const eccdb::DesignInstanceTerm& pin)
 {
   return pin.net;
 }
 
-eccdb::DesignNetId ioPinNet(const eccdb::DesignIoPin& pin)
+eccdb::DesignNetId ioPinNet(const eccdb::DesignBlockTerm& pin)
 {
   return pin.net;
 }
@@ -165,7 +150,7 @@ struct InstanceObstacleWork
   eccdb::LibraryCellMasterId master;
   eccdb::Point origin;
   eccdb::DesignOrientation orientation = eccdb::DesignOrientation::kN;
-  std::span<const eccdb::DesignInstancePinId> pins;
+  std::span<const eccdb::DesignInstanceTermId> pins;
   size_t routing_offset = 0;
   size_t routing_count = 0;
   size_t cut_offset = 0;
@@ -184,8 +169,8 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
   const auto build_obs_geometry = [&](eccdb::LibraryCellMasterId master_id, eccdb::DesignOrientation orientation) {
     CachedMasterGeometry geometry;
     const auto& master = entities.masters.get(master_id.entity());
-    const int32_t width = static_cast<int32_t>(master.width);
-    const int32_t height = static_cast<int32_t>(master.height);
+    const auto width = master.width;
+    const auto height = master.height;
     const auto* obs = entities.master_obs.tryGet(master_id.entity());
     if (obs != nullptr) {
       for (const auto& clause : obs->layer_clauses) {
@@ -193,7 +178,7 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
         if (index == nullptr) {
           continue;
         }
-        forEachGeometryRect(library.geometryStorage(), clause.geometry, [&](const eccdb::Rect& rect) {
+        eccdb::forEachGeometryRect(clause.geometry, [&](const eccdb::Rect& rect) {
           LayeredRect shape{.layer = clause.layer, .rect = placeMasterRect(rect, {}, orientation, width, height), .index = index};
           if (index->cut) {
             geometry.cut.push_back(shape);
@@ -202,8 +187,7 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
           }
         });
       }
-      for (const auto shape : obs->vias) {
-        const auto& via = library.geometryRegistry().get<eccdb::LibraryViaPlacement>(shape);
+      for (const auto& via : obs->vias) {
         const auto placed = placeMasterPoint(via.origin, {}, orientation, width, height);
         auto shapes = resolveViaShapes(physical, {.tech_via = via.via, .origin = placed, .orientation = orientation});
         resolveCachedLayers(shapes, layers);
@@ -217,8 +201,8 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
     CachedMasterGeometry geometry;
     const auto& term = entities.master_terms.get(term_id.entity());
     const auto& master = entities.masters.get(term.master.entity());
-    const int32_t width = static_cast<int32_t>(master.width);
-    const int32_t height = static_cast<int32_t>(master.height);
+    const auto width = master.width;
+    const auto height = master.height;
     for (const auto port_id : term.ports) {
       const auto& port = entities.master_ports.get(port_id.entity());
       for (const auto& clause : port.layer_clauses) {
@@ -226,7 +210,7 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
         if (index == nullptr) {
           continue;
         }
-        forEachGeometryRect(library.geometryStorage(), clause.geometry, [&](const eccdb::Rect& rect) {
+        eccdb::forEachGeometryRect(clause.geometry, [&](const eccdb::Rect& rect) {
           LayeredRect shape{.layer = clause.layer, .rect = placeMasterRect(rect, {}, orientation, width, height), .index = index};
           if (index->cut) {
             geometry.cut.push_back(shape);
@@ -235,8 +219,7 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
           }
         });
       }
-      for (const auto shape : port.vias) {
-        const auto& via = library.geometryRegistry().get<eccdb::LibraryViaPlacement>(shape);
+      for (const auto& via : port.vias) {
         const auto placed = placeMasterPoint(via.origin, {}, orientation, width, height);
         auto shapes = resolveViaShapes(physical, {.tech_via = via.via, .origin = placed, .orientation = orientation});
         resolveCachedLayers(shapes, layers);
@@ -318,14 +301,14 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
         appendObstacle(sink, shape);
     };
     const auto append_net_obstacles = [&](eccdb::DesignNetId net, bool special) {
-      physical.forEachNetWireShape(net, [&](auto, const auto& wire, auto shape_id, const auto& shape, const auto*) {
+      physical.design().routingStorage().forEachNetWireShape(net, [&](auto, const auto& wire, auto shape_id, const auto& shape, const auto*) {
         // The router replaces ordinary regular routes. Fixed and cover wires
         // retain physical authority when projecting obstacles.
         if (!special && wire.status != eccdb::DesignWireStatus::kFixed && wire.status != eccdb::DesignWireStatus::kCover)
           return;
         const auto layer = eccdb::TechLayerId{shape.layer.entity()};
         if (std::holds_alternative<eccdb::DesignRouteSegment>(shape.geometry)) {
-          appendObstacle(sink, layer, physical.routeShapeBounds(shape_id));
+          appendObstacle(sink, layer, physical.design().routingStorage().shapeBoundingBox(shape_id));
         } else if (const auto* via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry)) {
           eccdb::forEachRouteViaPlacement(*via, append_via_obstacle);
         } else if (const auto* patch = std::get_if<eccdb::DesignRoutePatch>(&shape.geometry)) {
@@ -334,7 +317,7 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
       });
       if (!special)
         return;
-      physical.forEachNetGeometry(
+      physical.design().routingStorage().forEachNetGeometry(
           net, {.rectangle = [&](const auto& rect) { appendObstacle(sink, eccdb::TechLayerId{rect.layer.entity()}, rect.rectangle); },
                 .polygon =
                     [&](const auto& polygon) {
@@ -353,14 +336,14 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
     physical.forEachSpecialNet([&](auto net, const auto&) { append_net_obstacles(net, true); });
     physical.forEachRegularNet([&](auto net, const auto&) { append_net_obstacles(net, false); });
 
-    design.netlistStorage().forEachIoPin([&](const auto, const auto& io_pin) {
+    design.netlistStorage().forEachBlockTerm([&](const auto, const auto& io_pin) {
       if (!netIsSkipping(design, entities, ioPinNet(io_pin), skip_cache, false)) {
         return;
       }
       for (const auto block_pin_id : io_pin.pins) {
         const auto& block_pin = entities.block_pins.get(block_pin_id.entity());
         if (block_pin.placement_status == eccdb::DesignPlacementStatus::kUnplaced
-            && (block_pin.flags & eccdb::DesignIoPinPortFlag::kHasPlacement) == 0) {
+            && (block_pin.flags & eccdb::DesignBlockPinFlag::kHasPlacement) == 0) {
           continue;
         }
         physical.forEachBlockPinGeometry(block_pin_id,
@@ -416,9 +399,7 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
         continue;
       }
 
-      const auto body = placeMasterRect(
-          eccdb::Rect{.ll_x = 0, .ll_y = 0, .ur_x = static_cast<int32_t>(master.width), .ur_y = static_cast<int32_t>(master.height)},
-          work.origin, work.orientation, static_cast<int32_t>(master.width), static_cast<int32_t>(master.height));
+      const auto body = placedMasterBounds(work.origin, work.orientation, master.width, master.height);
       std::vector<std::vector<eccdb::Rect>> obstacles_by_layer(static_cast<size_t>(layers.routingCount()));
       std::vector<int32_t> x_coordinates{body.ll_x, body.ur_x};
       std::vector<int32_t> y_coordinates{body.ll_y, body.ur_y};
@@ -486,9 +467,7 @@ void wrapObstaclesAndMacros(Database& database, const Config& config, const eccd
           && master.type != eccdb::LibraryCellMasterType::kBlockSoft) {
         return;
       }
-      const auto body = placeMasterRect(
-          eccdb::Rect{.ll_x = 0, .ll_y = 0, .ur_x = static_cast<int32_t>(master.width), .ur_y = static_cast<int32_t>(master.height)},
-          instance.origin, instance.orientation, static_cast<int32_t>(master.width), static_cast<int32_t>(master.height));
+      const auto body = placedMasterBounds(instance.origin, instance.orientation, master.width, master.height);
       Macro macro;
       macro.set_inst_name(instance.name);
       macro.set_body_rect(PlanarRect{body.ll_x, body.ll_y, body.ur_x, body.ur_y});

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -1167,7 +1168,7 @@ TEST(Writeback, NativeEccdbCanonicallySortsRepeatedSegmentsViasAndPatches)
   std::size_t design_via_count = 0u;
   std::size_t tech_via_count = 0u;
   for (const auto wire : routing.wires(routed_net)) {
-    routing.forEachShape(wire, [&](eccdb::GeometryShapeId, const eccdb::DesignRouteShape& shape,
+    routing.forEachShape(wire, [&](eccdb::DesignRouteShapeId, const eccdb::DesignRouteShape& shape,
                                    const eccdb::DesignRouteShapeAttributes*) {
       const auto* route_via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry);
       if (route_via == nullptr) {
@@ -1202,7 +1203,7 @@ TEST(Writeback, InvalidLaterNetLeavesAllPublishedRoutesIntact)
   injectWritebackResults();
 
   const auto revision = context.revision();
-  const auto initial_epoch = actual.design.geometryStorage().geometryEpoch();
+  const auto initial_epoch = actual.design.routingStorage().geometryEpoch();
   const auto before = eccdb::DefDesignExporter(actual.design).exportText();
   const auto expectRollback = [&](const std::string& message) {
     try {
@@ -1212,7 +1213,7 @@ TEST(Writeback, InvalidLaterNetLeavesAllPublishedRoutesIntact)
       EXPECT_EQ(error.what(), message);
     }
     EXPECT_EQ(context.revision(), revision);
-    EXPECT_EQ(actual.design.geometryStorage().geometryEpoch(), initial_epoch);
+    EXPECT_EQ(actual.design.routingStorage().geometryEpoch(), initial_epoch);
     EXPECT_EQ(eccdb::DefDesignExporter(actual.design).exportText(), before);
   };
 
@@ -1438,6 +1439,127 @@ TEST(Wrap, NativeEccdbSortsDefaultViaMaterializationWithoutChangingGeometry)
     DataManager::destroyInst();
     eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
   }
+}
+
+TEST(Wrap, NativeEccdbCombinesOwnerGeometryAndCompactSpecialWireObstacles)
+{
+  TemporaryWorkspace workspace;
+  const auto lef = workspace.path("mixed-special-net.lef");
+  const auto def = workspace.path("mixed-special-net.def");
+  writeText(lef, kGeneratedViaLef);
+  writeText(def, kGeneratedViaDef);
+  EccdbDesignFixture fixture(lef, def);
+  auto& routing = fixture.design.routingStorage();
+  const auto net = fixture.design.netlistStorage().findSpecialNet("VDD");
+  const auto m1 = eccdb::TechRoutingLayerId{fixture.technology.findLayer("M1").entity()};
+  const auto m2 = eccdb::TechRoutingLayerId{fixture.technology.findLayer("M2").entity()};
+  const std::vector<eccdb::Point> points{{100, 100}, {300, 100}, {300, 200}, {200, 200}, {200, 400}, {100, 400}};
+  static_cast<void>(routing.appendNetShape(net, eccdb::DesignNetRectangle{
+      .layer = m1, .rectangle = {100, 500, 300, 520}, .route_status = eccdb::DesignWireStatus::kFixed}));
+  static_cast<void>(routing.appendNetShape(net, eccdb::DesignNetPolygon{.layer = m2, .points = points}));
+  static_cast<void>(routing.appendNetShape(net, eccdb::DesignNetVia{
+      .tech_via = fixture.technology.viaMasterStorage().findViaMaster("VIA12"),
+      .origins = {{300, 600}, {600, 700}}, .orientation = eccdb::DesignOrientation::kW}));
+  Logger::initInst();
+  DataManager::initInst();
+  struct Cleanup
+  {
+    ~Cleanup()
+    {
+      DataManager::destroyInst();
+      eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
+    }
+  } cleanup;
+  eccdb::adapters::bindRtSource(RTI, &fixture.design, &fixture.technology, &fixture.library);
+  RTI.wrapDatabase();
+  const auto snapshot = captureBuiltOrder();
+  const auto has = [](const auto& values, BuiltRectKey expected) {
+    return std::find(values.begin(), values.end(), expected) != values.end();
+  };
+  EXPECT_TRUE(has(snapshot.routing_obstacles, {0, 100, 500, 300, 520}));
+  EXPECT_TRUE(has(snapshot.routing_obstacles, {0, 220, 520, 380, 680}));
+  EXPECT_TRUE(has(snapshot.routing_obstacles, {1, 520, 620, 680, 780}));
+  EXPECT_TRUE(has(snapshot.cut_obstacles, {0, 260, 560, 340, 640}));
+  EXPECT_TRUE(has(snapshot.cut_obstacles, {0, 560, 660, 640, 740}));
+  // The original compact Wire's generated VIA remains present too.
+  EXPECT_TRUE(std::ranges::any_of(snapshot.routing_obstacles, [](const auto& box) {
+    return std::get<1>(box) < 1000 && std::get<3>(box) > 1000 && std::get<2>(box) < 1000 && std::get<4>(box) > 1000;
+  }));
+  int64_t polygon_area = 0;
+  bool fills_notch = false;
+  for (const auto& [layer, ll_x, ll_y, ur_x, ur_y] : snapshot.routing_obstacles) {
+    if (layer != 1 || ll_x < 100 || ur_x > 300 || ll_y < 100 || ur_y > 400) continue;
+    polygon_area += int64_t{ur_x - ll_x} * (ur_y - ll_y);
+    fills_notch |= ll_x < 250 && ur_x > 250 && ll_y < 300 && ur_y > 300;
+  }
+  EXPECT_EQ(polygon_area, 40000);
+  EXPECT_FALSE(fills_notch);
+  EXPECT_EQ(std::get<eccdb::DesignNetPolygon>(routing.netShapes(net)[1].shape).points, points);
+  EXPECT_EQ(std::get<eccdb::DesignNetRectangle>(routing.netShapes(net).front().shape).route_status,
+            eccdb::DesignWireStatus::kFixed);
+}
+
+TEST(Wrap, RepresentativeTechnologyFromConfiguredLefDef)
+{
+  const auto lef_list = envPath("ECCDB_TOOL_LEF_LIST");
+  const auto def = envPath("ECCDB_TOOL_DEF");
+  if (lef_list.empty() || def.empty()) GTEST_SKIP() << "set ECCDB_TOOL_LEF_LIST and ECCDB_TOOL_DEF for real technology projection";
+  std::ifstream input(lef_list);
+  ASSERT_TRUE(input);
+  std::vector<std::filesystem::path> lefs;
+  for (std::string path; std::getline(input, path);) {
+    if (!path.empty() && path.back() == '\r') path.pop_back();
+    if (!path.empty()) lefs.emplace_back(path);
+  }
+  ASSERT_GE(lefs.size(), 2U) << "list technology LEF first, followed by cell LEFs";
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  eccdb::TechStore technology;
+  eccdb::LefTechImporter(technology).import(lefs);
+  eccdb::LibraryStore library{technology.techRegistry()};
+  eccdb::LefLibraryImporter(technology, library).import(lefs);
+  eccdb::DesignStore design{technology.techRegistry(), library.libraryRegistry()};
+  eccdb::DefDesignImporter(design).import(def);
+  const auto imported = Clock::now();
+  const auto epoch = design.routingStorage().geometryEpoch();
+  const auto drc = eccdb::adapters::makeDrcSource(design, technology, library);
+  drc->beginRun();
+  const auto environment = drc->environmentShapes(nullptr);
+  const auto routed = drc->resultShapes();
+  drc->endRun();
+  EXPECT_FALSE(environment.empty());
+  EXPECT_FALSE(routed.empty());
+  const auto projected_drc = Clock::now();
+  Logger::initInst();
+  DataManager::initInst();
+  struct Cleanup
+  {
+    ~Cleanup()
+    {
+      DataManager::destroyInst();
+      eccdb::adapters::bindRtSource(RTI, nullptr, nullptr, nullptr);
+    }
+  } cleanup;
+  eccdb::adapters::bindRtSource(RTI, &design, &technology, &library);
+  RTI.wrapDatabase();
+  auto& database = RTDM.getDatabase();
+  EXPECT_FALSE(database.get_net_list().empty());
+  EXPECT_FALSE(database.get_routing_obstacle_list().empty());
+  EXPECT_FALSE(database.get_layer_via_master_list().empty());
+  EXPECT_EQ(design.routingStorage().geometryEpoch(), epoch);
+  const auto seconds = [](auto begin, auto end) { return std::chrono::duration<double>(end - begin).count(); };
+  std::cout << "[REAL_TOOL_PROJECTION] def=" << def << " lef_count=" << lefs.size()
+            << " instances=" << design.netlistStorage().instanceCount()
+            << " nets=" << design.netlistStorage().netCount()
+            << " wires=" << design.routingStorage().wireCount()
+            << " shapes=" << design.routingStorage().routingStatistics().shapes.count
+            << " drc_environment=" << environment.size() << " drc_routed=" << routed.size()
+            << " rt_nets=" << database.get_net_list().size()
+            << " rt_routing_obstacles=" << database.get_routing_obstacle_list().size()
+            << " rt_cut_obstacles=" << database.get_cut_obstacle_list().size()
+            << " import_s=" << seconds(start, imported)
+            << " drc_s=" << seconds(imported, projected_drc)
+            << " rt_s=" << seconds(projected_drc, Clock::now()) << '\n';
 }
 
 TEST(Wrap, NativeEccdbIncludesRoutingBlockage)

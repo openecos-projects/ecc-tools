@@ -9,6 +9,7 @@
 #include "ReadHierarchy.hpp"
 #include "network/Network.hpp"
 #include "service/geometry/PhysicalDesignService.h"
+#include "storage/library/LibraryStore.h"
 #include "verilog/VerilogFrontend.hh"
 #include "verilog/VerilogImportPlan.hh"
 
@@ -75,7 +76,7 @@ void readEccdbHierarchy(Network& network, const eccdb::PhysicalDesignService& ph
   std::map<std::string, verilog::ImportCellInterface, std::less<>> cells;
   const auto lookup = [&](std::string_view name) -> const verilog::ImportCellInterface* {
     if (const auto it = cells.find(name); it != cells.end()) return &it->second;
-    const auto id = physical.findMaster(name);
+    const auto id = physical.library().cellMasterStorage().findCellMaster(name);
     return id ? &cells.emplace(name, cellInterface(physical, id)).first->second : nullptr;
   };
   const auto flat = verilog::compileFiles({file}, network.name(), {}, [&](std::string_view name) {

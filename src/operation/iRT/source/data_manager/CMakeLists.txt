@@ -13,7 +13,7 @@ add_library(irt_data_manager
 target_link_libraries(irt_data_manager
     PUBLIC
     irt_toolkit
-    eccdb_replay
+    ecc_replay_capture
 )
 
 target_include_directories(irt_data_manager

@@ -24,11 +24,10 @@
 #include "design/global/model/DesignGlobalComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
 #include "design/routing/component/RoutingComponents.h"
-#include "design/via/component/ViaComponents.h"
+#include "design/routing/via/ViaComponents.h"
 #include "io/def/DefDesignExporter.h"
 #include "library/LibraryStore.h"
 #include "library/cell_master/model/CellMasterComponents.h"
-#include "library/master_port/storage/MasterPortInput.h"
 #include "library/master_term/model/MasterTermComponents.h"
 #include "library/site/model/SiteComponents.h"
 #include "service/connectivity/ConnectivityService.h"
@@ -69,7 +68,7 @@ class IfpNativeAdapterTest : public testing::Test
  protected:
   IfpNativeAdapterTest()
       : library(technology.techRegistry()),
-        design(technology.techRegistry(), library.libraryRegistry(), &technology.geometryRegistry()),
+        design(technology.techRegistry(), library.libraryRegistry()),
         context(technology, library, design)
   {
   }
@@ -112,7 +111,7 @@ class IfpNativeAdapterTest : public testing::Test
     eccdb::ConnectivityService connectivity{context};
     vdd = connectivity.createNet({.name = "VDD", .use = eccdb::DesignSignalUse::kPower}, true);
     const auto block_term = connectivity.createBlockTerm(
-        {.name = "VDD", .direction = eccdb::DesignIoPinDirection::kInOut, .use = eccdb::DesignSignalUse::kPower});
+        {.name = "VDD", .direction = eccdb::DesignBlockTermDirection::kInOut, .use = eccdb::DesignSignalUse::kPower});
     connectivity.connect(block_term, vdd);
     connectivity.connect(design.netlistStorage().findInstanceTerm(instance, vdd_term), vdd);
 
@@ -186,7 +185,7 @@ class IfpNativeAdapterTest : public testing::Test
                                    eccdb::TechRoutingLayerId top)
   {
     eccdb::RoutingService routing{context};
-    return routing.createVia(eccdb::DesignViaInput{
+    return routing.createVia(eccdb::DesignVia{
         .name = std::move(name),
         .rectangles = {{.layer = eccdb::TechLayerId{bottom.entity()}, .rectangle = {-5, -5, 5, 5}},
                        {.layer = eccdb::TechLayerId{cut.entity()}, .rectangle = {-1, -1, 1, 1}},
@@ -368,10 +367,10 @@ TEST_F(IfpNativeAdapterTest, UpdatedIoPortListGroupsImplicitGeometryAtThePinAnch
   ASSERT_EQ(ports.size(), 1u);
   const auto& stored = design.netlistStorage().blockPin(ports.front());
   EXPECT_EQ(stored.origin, (eccdb::Point{40, 50}));
-  EXPECT_EQ(stored.flags & eccdb::DesignIoPinPortFlag::kExplicit, 0u);
+  EXPECT_EQ(stored.flags & eccdb::DesignBlockPinFlag::kExplicit, 0u);
   ASSERT_EQ(stored.rectangles.size(), 2u);
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(stored.rectangles[0]).rectangle, (eccdb::Rect{-5, -2, 5, 2}));
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(stored.rectangles[1]).rectangle, (eccdb::Rect{-2, -6, 2, 6}));
+  EXPECT_EQ(stored.rectangles[0].rectangle, (eccdb::Rect{-5, -2, 5, 2}));
+  EXPECT_EQ(stored.rectangles[1].rectangle, (eccdb::Rect{-2, -6, 2, 6}));
   const auto physical = physicalBlockPinRectangles(ports.front());
   ASSERT_EQ(physical.size(), 2u);
   EXPECT_EQ(physical[0], (eccdb::Rect{35, 48, 45, 52}));
@@ -388,7 +387,7 @@ TEST_F(IfpNativeAdapterTest, UpdatedExplicitIoPortListUsesPerPortCoordinatesAndC
 {
   const auto term = design.netlistStorage().findBlockTerm("VDD");
   eccdb::FloorplanService floorplan{context};
-  eccdb::DesignBlockPinInput input{.flags = eccdb::DesignIoPinPortFlag::kExplicit | eccdb::DesignIoPinPortFlag::kHasPlacement,
+  eccdb::DesignBlockPin input{.flags = eccdb::DesignBlockPinFlag::kExplicit | eccdb::DesignBlockPinFlag::kHasPlacement,
                                    .placement_status = eccdb::DesignPlacementStatus::kPlaced,
                                    .origin = {10, 20},
                                    .orientation = eccdb::DesignOrientation::kN};
@@ -420,23 +419,23 @@ TEST_F(IfpNativeAdapterTest, UpdatedExplicitIoPortListUsesPerPortCoordinatesAndC
   EXPECT_EQ(design.netlistStorage().blockTerm(term).special_net, vdd);
 
   const auto& placed = design.netlistStorage().blockPin(ports[0]);
-  EXPECT_NE(placed.flags & eccdb::DesignIoPinPortFlag::kExplicit, 0u);
+  EXPECT_NE(placed.flags & eccdb::DesignBlockPinFlag::kExplicit, 0u);
   EXPECT_EQ(placed.origin, (eccdb::Point{311, 419}));
   EXPECT_EQ(placed.orientation, eccdb::DesignOrientation::kE);
   ASSERT_EQ(placed.rectangles.size(), 1u);
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(placed.rectangles.front()).rectangle, (eccdb::Rect{-4, -2, 6, 3}));
+  EXPECT_EQ(placed.rectangles.front().rectangle, (eccdb::Rect{-4, -2, 6, 3}));
   const auto placed_geometry = physicalBlockPinRectangles(ports[0]);
   ASSERT_EQ(placed_geometry.size(), 1u);
   EXPECT_EQ(placed_geometry.front(), (eccdb::Rect{309, 413, 314, 423}));
 
   const auto& direct_location = design.netlistStorage().blockPin(ports[1]);
-  EXPECT_NE(direct_location.flags & eccdb::DesignIoPinPortFlag::kExplicit, 0u);
+  EXPECT_NE(direct_location.flags & eccdb::DesignBlockPinFlag::kExplicit, 0u);
   // A non-placed IOPort deliberately uses the IOPin anchor instead of its
   // unset/placeholder coordinate.
   EXPECT_EQ(direct_location.origin, (eccdb::Point{101, 203}));
   EXPECT_EQ(direct_location.orientation, eccdb::DesignOrientation::kE);
   ASSERT_EQ(direct_location.rectangles.size(), 1u);
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(direct_location.rectangles.front()).rectangle, (eccdb::Rect{-2, -3, 4, 1}));
+  EXPECT_EQ(direct_location.rectangles.front().rectangle, (eccdb::Rect{-2, -3, 4, 1}));
   const auto direct_geometry = physicalBlockPinRectangles(ports[1]);
   ASSERT_EQ(direct_geometry.size(), 1u);
   EXPECT_EQ(direct_geometry.front(), (eccdb::Rect{98, 199, 102, 205}));
@@ -448,10 +447,10 @@ TEST_F(IfpNativeAdapterTest, UpdatedImplicitIoPortListReplacesOldGeometryAtTheSh
 {
   eccdb::ConnectivityService connectivity{context};
   const auto signal = connectivity.createNet({.name = "SIG_IMPLICIT"}, false);
-  const auto term = connectivity.createBlockTerm({.name = "SIG_IMPLICIT", .direction = eccdb::DesignIoPinDirection::kInput});
+  const auto term = connectivity.createBlockTerm({.name = "SIG_IMPLICIT", .direction = eccdb::DesignBlockTermDirection::kInput});
   connectivity.connect(term, signal);
   eccdb::FloorplanService floorplan{context};
-  eccdb::DesignBlockPinInput input{.flags = eccdb::DesignIoPinPortFlag::kHasPlacement,
+  eccdb::DesignBlockPin input{.flags = eccdb::DesignBlockPinFlag::kHasPlacement,
                                    .placement_status = eccdb::DesignPlacementStatus::kPlaced,
                                    .origin = {10, 20},
                                    .orientation = eccdb::DesignOrientation::kN};
@@ -489,11 +488,11 @@ TEST_F(IfpNativeAdapterTest, UpdatedImplicitIoPortListReplacesOldGeometryAtTheSh
   ASSERT_EQ(ports.size(), 1u);
   EXPECT_FALSE(design.netlistStorage().contains(existing));
   const auto& replacement = design.netlistStorage().blockPin(ports.front());
-  EXPECT_EQ(replacement.flags & eccdb::DesignIoPinPortFlag::kExplicit, 0u);
+  EXPECT_EQ(replacement.flags & eccdb::DesignBlockPinFlag::kExplicit, 0u);
   EXPECT_EQ(replacement.origin, (eccdb::Point{41, 53}));
   ASSERT_EQ(replacement.rectangles.size(), 2u);
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(replacement.rectangles[0]).rectangle, (eccdb::Rect{-5, -2, 5, 2}));
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(replacement.rectangles[1]).rectangle, (eccdb::Rect{-2, -6, 2, 6}));
+  EXPECT_EQ(replacement.rectangles[0].rectangle, (eccdb::Rect{-5, -2, 5, 2}));
+  EXPECT_EQ(replacement.rectangles[1].rectangle, (eccdb::Rect{-2, -6, 2, 6}));
   const auto physical = physicalBlockPinRectangles(ports.front());
   ASSERT_EQ(physical.size(), 2u);
   EXPECT_EQ(physical[0], (eccdb::Rect{36, 51, 46, 55}));
@@ -507,7 +506,7 @@ TEST_F(IfpNativeAdapterTest, AutoIoPlacementReplacesExplicitPortWithoutAccumulat
 {
   const auto term = design.netlistStorage().findBlockTerm("VDD");
   eccdb::FloorplanService floorplan{context};
-  eccdb::DesignBlockPinInput input{.flags = eccdb::DesignIoPinPortFlag::kExplicit | eccdb::DesignIoPinPortFlag::kHasPlacement,
+  eccdb::DesignBlockPin input{.flags = eccdb::DesignBlockPinFlag::kExplicit | eccdb::DesignBlockPinFlag::kHasPlacement,
                                    .placement_status = eccdb::DesignPlacementStatus::kPlaced,
                                    .origin = {10, 20},
                                    .orientation = eccdb::DesignOrientation::kN};
@@ -539,7 +538,7 @@ TEST_F(IfpNativeAdapterTest, AutoIoPlacementReplacesExplicitPortWithoutAccumulat
   const auto& first_port = design.netlistStorage().blockPin(first);
   ASSERT_EQ(first_port.rectangles.size(), 1u);
   const auto first_origin = first_port.origin;
-  const auto first_local = design.netlistStorage().blockPinRectangle(first_port.rectangles.front()).rectangle;
+  const auto first_local = first_port.rectangles.front().rectangle;
   EXPECT_NE(first_origin, (eccdb::Point{10, 20}));
 
   ASSERT_NO_THROW(place_auto());
@@ -550,14 +549,14 @@ TEST_F(IfpNativeAdapterTest, AutoIoPlacementReplacesExplicitPortWithoutAccumulat
   const auto& second_port = design.netlistStorage().blockPin(second_ports.front());
   ASSERT_EQ(second_port.rectangles.size(), 1u);
   EXPECT_EQ(second_port.origin, first_origin);
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(second_port.rectangles.front()).rectangle, first_local);
+  EXPECT_EQ(second_port.rectangles.front().rectangle, first_local);
 }
 
 TEST_F(IfpNativeAdapterTest, AutoIoPlacementUsesDirectLocationAnchorForRegularIoPort)
 {
   eccdb::ConnectivityService connectivity{context};
   const auto signal = connectivity.createNet({.name = "SIG"}, false);
-  const auto signal_term = connectivity.createBlockTerm({.name = "SIG", .direction = eccdb::DesignIoPinDirection::kInput});
+  const auto signal_term = connectivity.createBlockTerm({.name = "SIG", .direction = eccdb::DesignBlockTermDirection::kInput});
   connectivity.connect(signal_term, signal);
   static_cast<void>(technology.createRoutingLayer(
       {.name = "M2"}, {.direction = eccdb::TechRoutingDirection::kVertical, .width = 10, .min_width = 10, .pitch_x = 20, .pitch_y = 20,
@@ -598,7 +597,9 @@ TEST_F(IfpNativeAdapterTest, AutoIoPlacementUsesDirectLocationAnchorForRegularIo
   EXPECT_EQ(stored.origin, anchor);
   EXPECT_NE(stored.origin, (eccdb::Point{-1, -1}));
   ASSERT_EQ(stored.rectangles.size(), 1u);
-  const auto bounds = design.geometryStorage().bounds(stored.rectangles.front());
+  const auto physical = physicalBlockPinRectangles(ports.front());
+  ASSERT_EQ(physical.size(), 1u);
+  const auto bounds = physical.front();
   const auto die = design.globalStorage().dieBounds();
   EXPECT_TRUE(bounds.ll_x == die.ll_x || bounds.ur_x == die.ur_x || bounds.ll_y == die.ll_y || bounds.ur_y == die.ur_y);
 }
@@ -607,7 +608,7 @@ TEST_F(IfpNativeAdapterTest, EmptyUpdatedIoPortListClearsPhysicalPortsButKeepsLo
 {
   const auto term = design.netlistStorage().findBlockTerm("VDD");
   eccdb::FloorplanService floorplan{context};
-  eccdb::DesignBlockPinInput input{.flags = eccdb::DesignIoPinPortFlag::kExplicit | eccdb::DesignIoPinPortFlag::kHasPlacement,
+  eccdb::DesignBlockPin input{.flags = eccdb::DesignBlockPinFlag::kExplicit | eccdb::DesignBlockPinFlag::kHasPlacement,
                                    .placement_status = eccdb::DesignPlacementStatus::kPlaced,
                                    .origin = {10, 20},
                                    .orientation = eccdb::DesignOrientation::kN};
@@ -632,7 +633,7 @@ TEST_F(IfpNativeAdapterTest, UnmodifiedIoPinLeavesExistingPhysicalPortAndPending
 {
   const auto term = design.netlistStorage().findBlockTerm("VDD");
   eccdb::FloorplanService floorplan{context};
-  eccdb::DesignBlockPinInput input{.flags = eccdb::DesignIoPinPortFlag::kExplicit | eccdb::DesignIoPinPortFlag::kHasPlacement,
+  eccdb::DesignBlockPin input{.flags = eccdb::DesignBlockPinFlag::kExplicit | eccdb::DesignBlockPinFlag::kHasPlacement,
                                    .placement_status = eccdb::DesignPlacementStatus::kPlaced,
                                    .origin = {10, 20},
                                    .orientation = eccdb::DesignOrientation::kN};
@@ -657,7 +658,7 @@ TEST_F(IfpNativeAdapterTest, UnmodifiedIoPinLeavesExistingPhysicalPortAndPending
   const auto& stored = design.netlistStorage().blockPin(existing);
   EXPECT_EQ(stored.origin, (eccdb::Point{10, 20}));
   ASSERT_EQ(stored.rectangles.size(), 1u);
-  EXPECT_EQ(design.netlistStorage().blockPinRectangle(stored.rectangles.front()).rectangle, (eccdb::Rect{-5, -2, 5, 2}));
+  EXPECT_EQ(stored.rectangles.front().rectangle, (eccdb::Rect{-5, -2, 5, 2}));
   EXPECT_EQ(design.netlistStorage().blockTerm(term).special_net, vdd);
   EXPECT_FALSE(pin.is_updated());
   EXPECT_EQ(pin.get_new_port_list().size(), 1u);
@@ -754,7 +755,7 @@ TEST_F(IfpNativeAdapterTest, WritesGeneratedPowerShapeSemanticsToDef)
   bool saw_stripe = false;
   for (const auto wire : design.routingStorage().wires(vdd)) {
     design.routingStorage().forEachShape(
-        wire, [&](eccdb::GeometryShapeId, const eccdb::DesignRouteShape& shape,
+        wire, [&](eccdb::DesignRouteShapeId, const eccdb::DesignRouteShape& shape,
                   const eccdb::DesignRouteShapeAttributes* attributes) {
           const auto* segment = std::get_if<eccdb::DesignRouteSegment>(&shape.geometry);
           if (segment == nullptr || (segment->begin.position.y != 30 && segment->begin.position.y != 50)) {
@@ -786,9 +787,9 @@ TEST_F(IfpNativeAdapterTest, WrapsMacroPortsAndWritesRouteHalo)
   const auto macro_term = library.masterTermStorage().createMasterTerm(
       macro_master,
       {.name = "VDD", .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kPower});
-  static_cast<void>(library.masterPortStorage().createMasterPin(
+  static_cast<void>(library.masterPortStorage().createMasterPort(
       macro_term,
-      eccdb::LibraryMasterPortInput{.layer_clauses = {
+      eccdb::LibraryMasterPort{.layer_clauses = {
           {.layer = eccdb::TechLayerId{routing_layer.entity()}, .geometry = {.rects = {{1, 2, 5, 6}}}},
           {.layer = eccdb::TechLayerId{cut.entity()}, .geometry = {.rects = {{0, 0, 2, 2}}}},
       }}));
@@ -867,9 +868,9 @@ TEST_F(IfpNativeAdapterTest, WrapsRegularNetPinsWithSingleAnchorRoundingAndPlace
 {
   const auto signal_term = library.masterTermStorage().createMasterTerm(
       master, {.name = "SIG", .direction = eccdb::LibraryMasterTermDirection::kInput, .use = eccdb::LibraryMasterTermUse::kSignal});
-  static_cast<void>(library.masterPortStorage().createMasterPin(
+  static_cast<void>(library.masterPortStorage().createMasterPort(
       signal_term,
-      eccdb::LibraryMasterPortInput{.layer_clauses = {
+      eccdb::LibraryMasterPort{.layer_clauses = {
           {.layer = eccdb::TechLayerId{routing_layer.entity()}, .geometry = {.rects = {{1, 1, 4, 4}, {8, 4, 11, 7}}}},
       }}));
 
@@ -887,15 +888,15 @@ TEST_F(IfpNativeAdapterTest, WrapsRegularNetPinsWithSingleAnchorRoundingAndPlace
   connectivity.connect(design.netlistStorage().findInstanceTerm(fs_instance, signal_term), net);
   connectivity.connect(design.netlistStorage().findInstanceTerm(unplaced_instance, signal_term), net);
 
-  eccdb::DesignBlockPinInput io_port{.flags = eccdb::DesignIoPinPortFlag::kExplicit | eccdb::DesignIoPinPortFlag::kHasPlacement,
+  eccdb::DesignBlockPin io_port{.flags = eccdb::DesignBlockPinFlag::kExplicit | eccdb::DesignBlockPinFlag::kHasPlacement,
                                       .placement_status = eccdb::DesignPlacementStatus::kPlaced,
                                       .origin = {300, 400},
                                       .orientation = eccdb::DesignOrientation::kN};
   io_port.rectangles.push_back({.layer = eccdb::TechLayerId{routing_layer.entity()}, .rectangle = {1, 3, 4, 6}});
-  std::vector<eccdb::DesignBlockPinInput> io_ports;
+  std::vector<eccdb::DesignBlockPin> io_ports;
   io_ports.push_back(std::move(io_port));
   const auto io_term = connectivity.createBlockTerm(
-      {.name = "IO_SIG", .direction = eccdb::DesignIoPinDirection::kInput}, std::move(io_ports));
+      {.name = "IO_SIG", .direction = eccdb::DesignBlockTermDirection::kInput}, std::move(io_ports));
   connectivity.connect(io_term, net);
 
   ASSERT_NO_THROW(FPI.wrapDatabase());
@@ -1039,8 +1040,8 @@ TEST_F(IfpNativeAdapterTest, PowerPinNamesAreUniqueAndWritebackConnectsNewOccurr
   ASSERT_NE(wildcard, nullptr);
   ASSERT_EQ(wildcard->selectors.size(), 1u);
   EXPECT_EQ(wildcard->selectors.front().term_name, "VDD");
-  EXPECT_EQ(netlist.specialNetForInstancePin(term), vdd);
-  EXPECT_EQ(netlist.resolvedInstancePins(vdd).size(), 129u);
+  EXPECT_EQ(netlist.specialNetForInstanceTerm(term), vdd);
+  EXPECT_EQ(netlist.resolvedInstanceTerms(vdd).size(), 129u);
   EXPECT_TRUE(netlist.instanceTerms(vdd).empty());
 }
 
@@ -1066,9 +1067,9 @@ TEST_F(IfpNativeAdapterTest, PgWildcardsConnectPostFloorplanInstancesAndSurviveR
     for (const auto& [name, net] : {std::pair{"VDD", vdd}, std::pair{"VSS", vss}}) {
       const auto term = netlist.findInstanceTerm(added, name);
       ASSERT_TRUE(term);
-      EXPECT_EQ(netlist.specialNetForInstancePin(term), net);
+      EXPECT_EQ(netlist.specialNetForInstanceTerm(term), net);
       std::size_t matches = 0;
-      netlist.forEachConnectedInstancePin(net, [&](auto pin) { matches += pin == term; });
+      netlist.forEachConnectedInstanceTerm(net, [&](auto pin) { matches += pin == term; });
       EXPECT_EQ(matches, 1u);
       EXPECT_TRUE(netlist.instanceTerms(net).empty());
       EXPECT_NE(def.find(std::string{"( * "} + name + " )"), std::string::npos);
@@ -1114,9 +1115,9 @@ TEST_F(IfpNativeAdapterTest, PgWildcardPreservesScopedPowerDomainOverride)
   const auto macro_pin = netlist.findInstanceTerm(macro_instance, "VDD");
   const auto assert_domains = [&] {
     EXPECT_EQ(netlist.instanceTerm(macro_pin).special_net, macro_net);
-    EXPECT_EQ(netlist.specialNetForInstancePin(macro_pin), macro_net);
-    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstanceTerm(instance, vdd_term)), core_net);
-    EXPECT_EQ(netlist.specialNetForInstancePin(netlist.findInstanceTerm(added, vdd_term)), core_net);
+    EXPECT_EQ(netlist.specialNetForInstanceTerm(macro_pin), macro_net);
+    EXPECT_EQ(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(instance, vdd_term)), core_net);
+    EXPECT_EQ(netlist.specialNetForInstanceTerm(netlist.findInstanceTerm(added, vdd_term)), core_net);
     EXPECT_TRUE(netlist.instanceTerms(core_net).empty());
     EXPECT_EQ(netlist.instanceTerms(macro_net).size(), 1u);
   };
@@ -1161,7 +1162,7 @@ TEST_F(IfpNativeAdapterTest, WritesGeneratedPowerViaAsNativeDesignVia)
   EXPECT_EQ(design.routingStorage().viaCount(), 1u);
   bool found_via_shape = false;
   for (const auto wire : design.routingStorage().wires(vdd)) {
-    design.routingStorage().forEachShape(wire, [&](eccdb::GeometryShapeId, const eccdb::DesignRouteShape& shape,
+    design.routingStorage().forEachShape(wire, [&](eccdb::DesignRouteShapeId, const eccdb::DesignRouteShape& shape,
                                                    const eccdb::DesignRouteShapeAttributes* attributes) {
       const auto* route_via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry);
       if (route_via != nullptr) {
@@ -1246,7 +1247,7 @@ TEST_F(IfpNativeAdapterTest, GeneratedPowerStripesCoverViaEnclosuresInBothDirect
     std::optional<eccdb::DesignRouteVia> output_via;
     for (const auto wire : design.routingStorage().wires(vdd)) {
       design.routingStorage().forEachShape(
-          wire, [&](eccdb::GeometryShapeId, const eccdb::DesignRouteShape& shape,
+          wire, [&](eccdb::DesignRouteShapeId, const eccdb::DesignRouteShape& shape,
                     const eccdb::DesignRouteShapeAttributes* attributes) {
             if (const auto* via = std::get_if<eccdb::DesignRouteVia>(&shape.geometry)) {
               if (via->origin.position == test_case.via_origin) {
@@ -1367,7 +1368,7 @@ TEST_F(IfpNativeAdapterTest, RepeatedCompletedOutputDoesNotDuplicateUpdatedIoOrG
   const auto expected_shapes = count_shapes();
   const auto expected_vias = design.routingStorage().viaCount();
   const auto expected_ports = design.netlistStorage().blockPins(term).size();
-  const auto expected_terms = design.netlistStorage().resolvedInstancePins(vdd);
+  const auto expected_terms = design.netlistStorage().resolvedInstanceTerms(vdd);
   ASSERT_EQ(expected_wires, 2u);
   ASSERT_EQ(expected_shapes, 3u);
   ASSERT_EQ(expected_vias, 1u);
@@ -1383,7 +1384,7 @@ TEST_F(IfpNativeAdapterTest, RepeatedCompletedOutputDoesNotDuplicateUpdatedIoOrG
   EXPECT_EQ(count_shapes(), expected_shapes);
   EXPECT_EQ(design.routingStorage().viaCount(), expected_vias);
   EXPECT_EQ(design.netlistStorage().blockPins(term).size(), expected_ports);
-  EXPECT_EQ(design.netlistStorage().resolvedInstancePins(vdd), expected_terms);
+  EXPECT_EQ(design.netlistStorage().resolvedInstanceTerms(vdd), expected_terms);
   wildcard = design.netlistStorage().specialNetWildcard(vdd);
   ASSERT_NE(wildcard, nullptr);
   ASSERT_EQ(wildcard->selectors.size(), 1u);

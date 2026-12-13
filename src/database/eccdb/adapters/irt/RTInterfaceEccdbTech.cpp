@@ -21,7 +21,7 @@
 #include "SpacingTable.hpp"
 #include "ViaMaster.hpp"
 #include "design/DesignStore.h"
-#include "geometry/PolygonRectDecomposer.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "library/LibraryStore.h"
 
 namespace irt::eccdb_detail {
@@ -38,22 +38,6 @@ Direction directionFromTech(eccdb::TechRoutingDirection direction)
     default:
       return Direction::kOblique;
   }
-}
-
-template <typename GeometryStorage>
-std::vector<eccdb::Rect> geometryRects(const GeometryStorage& storage, std::span<const eccdb::GeometryShapeId> shapes)
-{
-  std::vector<eccdb::Rect> rects;
-  for (const auto shape : shapes) {
-    const auto& metadata = storage.geometryRegistry().shape(shape);
-    if (metadata.kind == eccdb::GeometryShapeKind::kRectangle) {
-      rects.push_back(storage.rectangle(shape).rectangle);
-    } else if (metadata.kind == eccdb::GeometryShapeKind::kPolygon) {
-      const auto decomposed = eccdb::decomposePolygonToRectangles(storage.polygonPoints(shape));
-      rects.insert(rects.end(), decomposed.begin(), decomposed.end());
-    }
-  }
-  return rects;
 }
 
 eccdb::Rect boundingBox(const std::vector<eccdb::Rect>& rects)
@@ -333,9 +317,9 @@ void wrapTechnology(Database& database, const eccdb::DesignStore& design, const 
         continue;
       }
       const auto& geometry = tech.viaMasterStorage().geometry(via_id);
-      const auto top_rects = geometryRects(tech.geometryStorage(), geometry.top_geometry);
-      const auto bottom_rects = geometryRects(tech.geometryStorage(), geometry.bottom_geometry);
-      const auto cut_rects = geometryRects(tech.geometryStorage(), geometry.cut_geometry);
+      const auto top_rects = eccdb::geometryRects(geometry.top_geometry);
+      const auto bottom_rects = eccdb::geometryRects(geometry.bottom_geometry);
+      const auto cut_rects = eccdb::geometryRects(geometry.cut_geometry);
       const auto* top_index = layers.find(geometry.top_layer.layer());
       const auto* bottom_index = layers.find(geometry.bottom_layer.layer());
       const auto* cut_index = layers.find(eccdb::TechLayerId{geometry.cut_layer.entity()});

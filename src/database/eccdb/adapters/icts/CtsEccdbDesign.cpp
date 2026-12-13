@@ -36,7 +36,7 @@ auto isOutputLike(LibraryMasterTermDirection direction) -> bool
   return direction == LibraryMasterTermDirection::kOutput || direction == LibraryMasterTermDirection::kOutputTriState;
 }
 
-auto averageInstancePinLocation(const PhysicalDesignService& physical, DesignInstancePinId pin, Point fallback) -> Point
+auto averageInstancePinLocation(const PhysicalDesignService& physical, DesignInstanceTermId pin, Point fallback) -> Point
 {
   int64_t sum_x = 0;
   int64_t sum_y = 0;
@@ -88,7 +88,7 @@ auto resolveDriverIndex(const std::vector<NativeEndpoint>& endpoints) -> std::op
     return std::nullopt;
   }
   for (std::size_t index = 0U; index < endpoints.size(); ++index) {
-    if (!endpoints[index].is_instance && endpoints[index].block_direction == DesignIoPinDirection::kInput) {
+    if (!endpoints[index].is_instance && endpoints[index].block_direction == DesignBlockTermDirection::kInput) {
       candidates.push_back(index);
     }
   }
@@ -99,7 +99,7 @@ auto resolveDriverIndex(const std::vector<NativeEndpoint>& endpoints) -> std::op
     return std::nullopt;
   }
   for (std::size_t index = 0U; index < endpoints.size(); ++index) {
-    if (!endpoints[index].is_instance && endpoints[index].block_direction == DesignIoPinDirection::kInOut) {
+    if (!endpoints[index].is_instance && endpoints[index].block_direction == DesignBlockTermDirection::kInOut) {
       candidates.push_back(index);
     }
   }
@@ -113,7 +113,7 @@ auto resolveDriverIndex(const std::vector<NativeEndpoint>& endpoints) -> std::op
   return candidates.size() == 1U ? std::optional<std::size_t>{candidates.front()} : std::nullopt;
 }
 
-auto averageInstancePinLocationLikeIdb(const PhysicalDesignService& physical, DesignInstancePinId pin, Point fallback) -> Point
+auto averageInstancePinLocationLikeIdb(const PhysicalDesignService& physical, DesignInstanceTermId pin, Point fallback) -> Point
 {
   const auto& instance_term = physical.design().netlistStorage().instanceTerm(pin);
   if (!physical.isPlaced(instance_term.instance)) {
@@ -132,7 +132,7 @@ auto averageInstancePinLocationLikeIdb(const PhysicalDesignService& physical, De
                                               endpoint_count += 2;
                                             },
                                         .polygon = [&](const PhysicalLayerPolygon&) { has_polygon = true; }};
-  for (const auto master_pin : physical.masterPins(instance_term.master_term)) {
+  for (const auto master_pin : physical.masterPorts(instance_term.master_term)) {
     physical.forEachMasterPinGeometry(master_pin, visitor);
   }
   if (has_polygon) {
@@ -209,13 +209,13 @@ auto toCtsPinType(const DesignBlockTerm& term) -> ::icts::PinType
   if (term.use == DesignSignalUse::kClock) {
     return ::icts::PinType::kClock;
   }
-  if (term.direction == DesignIoPinDirection::kOutput) {
+  if (term.direction == DesignBlockTermDirection::kOutput) {
     return ::icts::PinType::kOut;
   }
-  if (term.direction == DesignIoPinDirection::kInput) {
+  if (term.direction == DesignBlockTermDirection::kInput) {
     return ::icts::PinType::kIn;
   }
-  if (term.direction == DesignIoPinDirection::kInOut) {
+  if (term.direction == DesignBlockTermDirection::kInOut) {
     return ::icts::PinType::kInOut;
   }
   return ::icts::PinType::kOther;
@@ -256,14 +256,14 @@ auto collectEndpoints(const PhysicalDesignService& physical, DesignNetId net) ->
   physical.forEachNetPin(
       net, PhysicalNetPinVisitor{
                .instance_pin =
-                   [&](DesignInstancePinId pin, const DesignInstanceTerm&, const DesignInstance& instance, const LibraryMasterTerm& term) {
+                   [&](DesignInstanceTermId pin, const DesignInstanceTerm&, const DesignInstance& instance, const LibraryMasterTerm& term) {
                      endpoints.push_back(NativeEndpoint{.is_instance = true,
                                                         .instance_term = pin,
                                                         .instance_direction = term.direction,
                                                         .debug_name = instance.name + "/" + term.name});
                    },
                .io_pin =
-                   [&](DesignIoPinId pin, const DesignIoPin& term) {
+                   [&](DesignBlockTermId pin, const DesignBlockTerm& term) {
                      endpoints.push_back(NativeEndpoint{
                          .is_instance = false, .block_term = pin, .block_direction = term.direction, .debug_name = term.name});
                    }});
@@ -384,7 +384,7 @@ class NativeDesignMaterializer
 
   auto materializeNet(const std::string& name) -> ::icts::Net*
   {
-    const auto net_id = _physical.findRegularNet(name);
+    const auto net_id = _physical.design().netlistStorage().findRegularNet(name);
     if (!net_id)
       return nullptr;
     if (const auto iter = _net_by_id.find(idKey(net_id)); iter != _net_by_id.end())

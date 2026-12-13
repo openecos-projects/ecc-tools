@@ -32,12 +32,6 @@ eccdb_tech_layer_info_t layerInfo(Db& db, TechLayerId id)
   return info;
 }
 
-eccdb_tech_layer_info_t layerInfo(const Db& db, const FirstFrame::Layer& layer)
-{
-  const auto& row = layer.record;
-  return {{row.id, db.cookie}, view(layer.name), row.order, row.flags, row.type, row.dir, row.width, row.pitch_x, row.pitch_y};
-}
-
 eccdb_cell_master_info_t masterInfo(Db& db, LibraryCellMasterId id)
 {
   found(bool(id), "cell master not found");
@@ -47,16 +41,6 @@ eccdb_cell_master_info_t masterInfo(Db& db, LibraryCellMasterId id)
 }
 
 }  // namespace
-
-void eccdb::c_api::validateLayer(Db& db, eccdb_layer_id_t id)
-{
-  const auto native = nativeId<TechLayerId>(checkedCookie(db, id));
-  if (const auto* frame = db.firstFrame()) {
-    found(std::ranges::any_of(frame->layers, [&](const auto& layer) { return layer.record.id == id.raw; }), "layer not found");
-    return;
-  }
-  found(db.chip().technology().contains(native), "layer not found");
-}
 
 LibraryCellMasterId eccdb::c_api::masterId(Db& db, eccdb_master_id_t id)
 {
@@ -68,16 +52,14 @@ LibraryCellMasterId eccdb::c_api::masterId(Db& db, eccdb_master_id_t id)
 eccdb_status_t eccdb_tech_layer_count(const eccdb_db_t* key, uint32_t* out)
 {
   return withDb(key, [&](Db& db) {
-    const auto* frame = db.firstFrame();
-    output(out) = count32(frame ? frame->layers.size() : db.chip().technology().layerSequence().size());
+    output(out) = count32(db.chip().technology().layerSequence().size());
   });
 }
 
 eccdb_status_t eccdb_tech_layer_at(const eccdb_db_t* key, uint32_t index, eccdb_tech_layer_info_t* out)
 {
   return withDb(key, [&](Db& db) {
-    const auto* frame = db.firstFrame();
-    output(out) = frame ? layerInfo(db, frame->layers.at(index)) : layerInfo(db, db.chip().technology().layerSequence().at(index));
+    output(out) = layerInfo(db, db.chip().technology().layerSequence().at(index));
   });
 }
 
@@ -85,12 +67,6 @@ eccdb_status_t eccdb_tech_layer_by_name(const eccdb_db_t* key, eccdb_str_view_t 
 {
   return withDb(key, [&](Db& db) {
     const auto requested = name(layer);
-    if (const auto* frame = db.firstFrame()) {
-      const auto row = std::ranges::find(frame->layers, requested, &FirstFrame::Layer::name);
-      found(row != frame->layers.end(), "layer not found");
-      output(out) = layerInfo(db, *row);
-      return;
-    }
     output(out) = layerInfo(db, db.chip().technology().findLayer(requested));
   });
 }

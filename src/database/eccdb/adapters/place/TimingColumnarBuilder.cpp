@@ -9,6 +9,7 @@
 #include "TimingColumns.h"
 #include "TimingData.hpp"
 #include "geometry/PhysicalDesignService.h"
+#include "storage/library/LibraryStore.h"
 
 namespace eccdb {
 namespace {
@@ -262,7 +263,7 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     cell_ids.emplace(cell.name, id);
     flat_libcell_names.push_back(cell.name);
     appendTimingRow(flat_libcell_info_indices, cell.main_id, cell.size_index, cell.vt_index);
-    const auto master_id = cell_masters[index] = physical.findMaster(cell.name);
+    const auto master_id = cell_masters[index] = physical.library().cellMasterStorage().findCellMaster(cell.name);
     const auto* master = master_id ? &physical.master(master_id) : nullptr;
     flat_libcell_width.push_back(master == nullptr ? 0.0 : static_cast<double>(master->width));
     flat_libcell_height.push_back(master == nullptr ? 0.0 : static_cast<double>(master->height));
@@ -356,11 +357,11 @@ void buildBaseTimingImpl(PlaceTable& table, const PlaceTable& geometry, const Ph
     const auto master_id = cell_masters[index];
     for (const LibertyPortData& port : cell.ports) {
       flat_lib_pin_names.push_back(port.name);
-      const auto term = master_id ? physical.findMasterTerm(master_id, port.name) : LibraryMasterTermId{};
+      const auto term = master_id ? physical.library().masterTermStorage().findMasterTerm(master_id, port.name) : LibraryMasterTermId{};
       Rect bounds;
       bool found = false;
       if (term)
-        for (auto port_id : physical.masterPins(term))
+        for (auto port_id : physical.masterPorts(term))
           physical.forEachMasterPinGeometry(port_id, {.rectangle = [&](const PhysicalLayerRect& shape) {
                                               bounds = found ? bounds.united(shape.rectangle) : shape.rectangle;
                                               found = true;

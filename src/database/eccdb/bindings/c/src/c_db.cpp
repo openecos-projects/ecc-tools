@@ -3,15 +3,8 @@
 #include <fstream>
 
 #include "c_internal.h"
-#include "geometry/GeometryQueryService.h"
 
-#if ECCDB_C_HAS_LEF_DEF
-#include "def/DefDesignImporter.h"
-#include "lef/LefCombinedImporter.h"
-#endif
-#if ECCDB_C_HAS_VERILOG
-#include "import/verilog/VerilogNetlistImportService.h"
-#endif
+#include "database/Database.h"
 
 using namespace eccdb;
 using namespace eccdb::c_api;
@@ -34,21 +27,10 @@ std::unique_ptr<ChipSession> openText(uint32_t count, const char* const* lefs, c
     readable(lefs[i]);
     files.emplace_back(lefs[i]);
   }
-#if ECCDB_C_HAS_LEF_DEF
-  auto chip = std::make_unique<ChipSession>();
-  LefCombinedImporter(chip->technology(), chip->library()).import(files);
-  if (!verilog) {
-    DefDesignImporter(chip->design()).import(path);
-    return chip;
+  if (verilog) {
+    return Database::open({.input = LefVerilogInput{std::move(files), path, top ? top : ""}}).takeSession();
   }
-#if ECCDB_C_HAS_VERILOG
-  static_cast<void>(VerilogNetlistImportService(chip->context()).import(path, top ? top : ""));
-  return chip;
-#endif
-#endif
-  static_cast<void>(verilog);
-  static_cast<void>(top);
-  throw Error{ECCDB_ERR_IO_FAILED, "requested importer is unavailable in this build"};
+  return Database::open({.input = LefDefInput{std::move(files), path}}).takeSession();
 }
 
 template <class Open>
@@ -86,18 +68,6 @@ const Names* Db::partialNetlist() const
   return partial && partial->netlist ? &*partial->netlist : nullptr;
 }
 
-const FirstFrame* Db::firstFrame() const
-{
-  return partial && partial->viewer ? &*partial->viewer : nullptr;
-}
-
-const ChipSession& Db::readPacks()
-{
-  if (const auto* frame = firstFrame())
-    return *frame->packs;
-  return chip();
-}
-
 void Db::checkAccess() const
 {
   require(cookie != 0, "database is closed", ECCDB_ERR_INVALID_DB_HANDLE);
@@ -127,6 +97,7 @@ eccdb_status_t eccdb_open_binary_v3(const char* path, eccdb_load_mask_t mask, co
       out,
       [&](Db& db) {
         require(mask <= ECCDB_LOAD_FULL, "unknown load mask");
+        require(mask != ECCDB_LOAD_VIEWER_FIRST_FRAME, "Viewer first-frame loading moved to ChipViewer");
         readable(path);
         auto reader = std::make_unique<BinaryV3Reader>(path);
         const auto domain = static_cast<BinaryDomainKind>(reader->header().domain_kind);
@@ -169,9 +140,6 @@ uint64_t eccdb_revision(const eccdb_db_t* key)
 eccdb_status_t eccdb_prepare_read_views(const eccdb_db_t* key)
 {
   return withDb(key, [](Db& db) {
-    GeometryQueryService query(db.chip().context());
-    query.prepareLayerQueries();
-    query.warmupIndex();
     db.chip().design().instanceIndex().prepare();
   });
 }

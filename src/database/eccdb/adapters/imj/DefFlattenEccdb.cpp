@@ -13,12 +13,11 @@
 
 #include "DFConfig.hpp"
 #include "design/DesignStore.h"
-#include "geometry/PolygonRectDecomposer.h"
+#include "adapters/common/PolygonRectDecomposer.h"
 #include "io/def/DefDesignImporter.h"
 #include "library/LibraryStore.h"
 #include "service/connectivity/ConnectivityService.h"
 #include "service/context/DatabaseContext.h"
-#include "service/geometry/GeometryEditService.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/instance/InstanceService.h"
 #include "service/routing/RoutingService.h"
@@ -141,7 +140,8 @@ class Flattener
   template <typename Value>
   void addSpecialGeometry(DesignNetId net, Value value)
   {
-    _geometry.push_back(_target.geometryStorage().appendNetShape(net, std::move(value)));
+    auto& record = _geometry.emplace_back(net, DesignNetShapeId{});
+    record.second = _target.routingStorage().appendNetShape(net, std::move(value));
   }
 
   DatabaseContext& _context;
@@ -163,18 +163,18 @@ class Flattener
   std::vector<DesignNonDefaultRuleId> _created_rules;
   std::vector<DesignRegionId> _created_regions;
   std::vector<DesignBlockageId> _created_blockages;
-  std::vector<GeometryShapeId> _geometry;
+  std::vector<std::pair<DesignNetId, DesignNetShapeId>> _geometry;
 };
 
 void Flattener::run(const imj::DFConfig& config)
 {
   const PhysicalDesignService physical(_context);
   for (const auto& path : config.get_hierarchy_def_path_list()) {
-    auto child = std::make_unique<DesignStore>(_tech.techRegistry(), _library.libraryRegistry(), &_tech.geometryRegistry());
+    auto child = std::make_unique<DesignStore>(_tech.techRegistry(), _library.libraryRegistry());
     DefDesignImporter(*child).import(path);
     const PhysicalDesignService source(_tech, _library, *child);
     const auto& name = source.designInfo().name;
-    const auto master = source.findMaster(name);
+    const auto master = source.library().cellMasterStorage().findCellMaster(name);
     if (!master || source.databaseUnitsPerMicron() != physical.databaseUnitsPerMicron()) {
       throw std::invalid_argument("flatten_def requires matching LEF masters and DEF database units for " + name);
     }
@@ -188,7 +188,7 @@ void Flattener::run(const imj::DFConfig& config)
     }
   }
   for (const auto& group : config.get_pg_connect_list()) {
-    const auto top = physical.findSpecialNet(group.get_top_net_name());
+    const auto top = physical.design().netlistStorage().findSpecialNet(group.get_top_net_name());
     if (!top) throw std::invalid_argument("flatten_def top PG net does not exist: " + group.get_top_net_name());
     for (const auto& child : group.get_child_net_name_list()) {
       _pg.emplace(child, top);
@@ -217,8 +217,7 @@ void Flattener::run(const imj::DFConfig& config)
     for (const auto id : roots) projectOccurrence(physical, id, top);
     mergeAliases(top, physical);
   } catch (...) {
-    GeometryEditService geometry(_context);
-    for (const auto id : _geometry) static_cast<void>(geometry.destroyShape(id.packed()));
+    for (const auto& [net, id] : _geometry) static_cast<void>(_routes.destroyNetShape(net, id));
     for (const auto id : _created_blockages) static_cast<void>(_target.constraintStorage().destroyBlockage(id));
     for (const auto id : _created_wires) static_cast<void>(_routes.destroyWire(id));
     for (const auto id : _created_nets) static_cast<void>(_connections.deleteNet(id));
@@ -304,7 +303,7 @@ void Flattener::projectOccurrence(const PhysicalDesignService& parent, DesignIns
   for (const auto term_id : parent.instanceTerms(id)) {
     const auto& term = parent.instanceTerm(term_id);
     const auto& pin_name = parent.masterTerm(term.master_term).name;
-    const auto port_id = source.findBlockTerm(pin_name);
+    const auto port_id = source.design().netlistStorage().findBlockTerm(pin_name);
     if (!port_id) {
       if (term.net || term.special_net) throw std::invalid_argument("flatten_def missing connected child port " + name + "/" + pin_name);
       continue;
@@ -362,11 +361,10 @@ DesignViaId Flattener::copyVia(Scope& scope, DesignViaId id)
   if (!id) return {};
   if (const auto found = scope.vias.find(id); found != scope.vias.end()) return found->second;
   const auto& source = scope.design.routingStorage().via(id);
-  DesignViaInput via{.name = uniqueName(scope.prefix + source.name, [&](auto name) { return _routes.findVia(name); }),
+  DesignVia via{.name = uniqueName(scope.prefix + source.name, [&](auto name) { return _routes.findVia(name); }),
                      .flags = source.flags, .pattern_name = source.pattern_name, .generated = source.generated};
-  const auto& geometry = scope.design.geometryRegistry();
-  for (const auto shape : source.rectangles) via.rectangles.push_back(geometry.get<const DesignViaRectangle>(shape));
-  for (const auto shape : source.polygons) via.polygons.push_back(geometry.get<const DesignViaPolygon>(shape));
+  via.rectangles = source.rectangles;
+  via.polygons = source.polygons;
   const auto target = _routes.createVia(std::move(via));
   _created_vias.push_back(target);
   scope.vias.emplace(id, target);
@@ -390,7 +388,7 @@ void Flattener::copyRoutes(Scope& scope, DesignNetId source, DesignNetId target,
 {
   const auto& geometry = scope.design.routingStorage();
   const auto& transform = scope.transform;
-  physical.forEachNetWire(source, [&](auto id, const auto& wire) {
+  geometry.forEachWire(source, [&](auto id, const auto& wire) {
     const auto shield = geometry.shieldNet(wire);
     auto& symbols = _target.designRegistry().symbols();
     const auto output = _routes.createWire({.net = target, .status = wire.status,
@@ -423,7 +421,7 @@ void Flattener::copyRoutes(Scope& scope, DesignNetId source, DesignNetId target,
       static_cast<void>(_routes.createShape(output, std::move(shape), attributes ? std::optional{*attributes} : std::nullopt));
     });
   });
-  physical.forEachNetGeometry(source, {
+  physical.design().routingStorage().forEachNetGeometry(source, {
       .rectangle = [&](auto rect) {
         rect.rectangle = transform.rectangle(rect.rectangle);
         addSpecialGeometry(target, std::move(rect));
@@ -515,9 +513,9 @@ void Flattener::copyRegions(Scope& scope)
   auto& result = _target.constraintStorage();
   for (const auto id : source.regions()) {
     const auto& value = source.region(id);
-    DesignRegionInput region{.name = uniqueName(scope.prefix + value.name, [&](auto name) { return result.findRegion(name); }),
+    DesignRegion region{.name = uniqueName(scope.prefix + value.name, [&](auto name) { return result.findRegion(name); }),
                               .type = value.type};
-    for (const auto shape : value.rectangles) region.rectangles.push_back(scope.transform.rectangle(source.regionRectangle(shape)));
+    for (const auto rectangle : value.rectangles) region.rectangles.push_back(scope.transform.rectangle(rectangle));
     const auto target = result.createRegion(std::move(region));
     _created_regions.push_back(target);
     scope.regions.emplace(id, target);
@@ -529,17 +527,18 @@ void Flattener::copyBlockages(const Scope& scope)
   const auto& source = scope.design.constraintStorage();
   for (const auto id : source.blockages()) {
     const auto& value = source.blockage(id);
-    DesignBlockageInput blockage{.kind = value.kind, .flags = value.flags, .layer = value.layer, .partial = value.partial,
+    DesignBlockage blockage{.kind = value.kind, .flags = value.flags, .layer = value.layer, .partial = value.partial,
                                   .spacing = value.spacing, .design_rule_width = value.design_rule_width, .mask = value.mask};
     if (value.component) {
       const auto leaf = scope.instances.find(value.component);
       if (leaf != scope.instances.end()) blockage.component = leaf->second;
       else blockage.flags &= ~DesignBlockageFlag::kHasComponent;
     }
-    for (const auto shape : value.rectangles) blockage.rectangles.push_back(scope.transform.rectangle(source.blockageRectangle(shape)));
-    for (const auto shape : value.polygons) {
-      auto& points = blockage.polygons.emplace_back();
-      for (const auto point : source.blockagePolygon(shape)) points.push_back(scope.transform.point(point));
+    for (const auto rectangle : value.geometry.rects) blockage.geometry.rects.push_back(scope.transform.rectangle(rectangle));
+    for (const auto& polygon : value.geometry.polygons) {
+      auto& points = blockage.geometry.polygons.emplace_back().points;
+      points.reserve(polygon.size());
+      for (const auto point : polygon) points.push_back(scope.transform.point(point));
     }
     _created_blockages.push_back(_target.constraintStorage().createBlockage(std::move(blockage)));
   }
@@ -559,8 +558,9 @@ void Flattener::copyLeaf(Scope& scope, DesignInstanceId id, const DesignInstance
   value.orientation = scope.transform.orient(source.orientation);
   if (value.region) value.region = scope.regions.at(value.region);
   std::vector<Rect> bounds;
-  for (const auto shape : value.region_bounds) {
-    bounds.push_back(scope.transform.rectangle(scope.design.geometryRegistry().get<const GeometryRectangle>(shape).rectangle));
+  bounds.reserve(value.region_bounds.size());
+  for (const auto rectangle : value.region_bounds) {
+    bounds.push_back(scope.transform.rectangle(rectangle));
   }
   value.region_bounds.clear();
   const auto output = _instances.create(std::move(value), bounds);

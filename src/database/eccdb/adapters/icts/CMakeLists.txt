@@ -32,7 +32,7 @@ target_link_libraries(
     icts_source_data_manager_adapter_sdc
   PRIVATE
     eccdb_core
-    eccdb_replay
+    ecc_replay_capture
     eccdb_ista_adapter
     ista_data_manager
     icts_source_data_manager_design

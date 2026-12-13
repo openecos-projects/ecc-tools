@@ -9,7 +9,6 @@
 
 #include "binary/v3/BinaryV3Archive.h"
 #include "database/Database.h"
-#include "geometry/GeometryEditService.h"
 
 namespace python_interface::sdk {
 
@@ -36,7 +35,6 @@ class Database : public std::enable_shared_from_this<Database>
     return _session;
   }
   eccdb::DatabaseContext& context() { return session().context(); }
-  eccdb::GeometryEditService& editor();
   uint64_t revision() const;
   void changed() { ++_revision; }
   void replace(std::unique_ptr<eccdb::ChipSession> session);
@@ -50,7 +48,6 @@ class Database : public std::enable_shared_from_this<Database>
 
  private:
   std::shared_ptr<eccdb::ChipSession> _session;
-  std::unique_ptr<eccdb::GeometryEditService> _editor;
   std::shared_ptr<eccdb::ChipSession> _rollback;
   std::thread::id _transaction_owner;
   uint64_t _revision = 0;
@@ -94,8 +91,6 @@ void bindPlaceSession(py::module_& module);
 void bindTools(py::module_& module, DatabaseClass& db);
 
 eccdb::BinaryFiles legacyFiles(const std::filesystem::path& directory);
-void writeLegacy(const eccdb::ChipSession& session, const eccdb::BinaryFiles& files);
-std::unique_ptr<eccdb::ChipSession> adoptLegacy(eccdb::Database& db);
 const v3::BinaryV3Chunk* findChunk(const Database& db, v3::BinaryV3ChunkType type);
 std::string_view archiveSymbol(const Database& db, uint32_t index);
 py::dict databaseInfo(Database& db);

@@ -11,7 +11,6 @@
 #include <set>
 #include <fstream>
 
-#include "ThumbnailRenderer.h"
 #include "adapters/common/PinCenter.h"
 #include "adapters/irt/NativeEarlyRoute.h"
 #include "adapters/irt/NativeRudyEval.h"
@@ -19,15 +18,11 @@
 #include "binary/v3/ChunkData.h"
 #include "ReplayCapture.h"
 #include "bindings.h"
-#include "geometry/PhysicalDesignService.h"
 #include "def/DefDesignExporter.h"
-#include "def/DefDesignImporter.h"
-#include "design/geometry/DesignInstanceSpatialIndex.h"
+#include "design/netlist/storage/DesignInstanceSpatialIndex.h"
 #include "gds/GdsDesignExporter.h"
-#include "geometry/GeometryQueryService.h"
 #include "geometry/PhysicalDesignService.h"
 #include "lef/AbstractLefExporter.h"
-#include "lef/LefCombinedImporter.h"
 #include "tcl/MacroTclExporter.h"
 #include "tech/TechStore.h"
 #include "verilog/VerilogNetlistExporter.h"
@@ -62,18 +57,19 @@ std::shared_ptr<Database> openV3(const Path& path, const py::object& mask, const
                                         {"kGlobalOnly", Mask::kGlobalOnly},
                                         {"netlist_only", Mask::kNetlistOnly},
                                         {"kNetlistOnly", Mask::kNetlistOnly},
-                                        {"viewer_first_frame", Mask::kViewerFirstFrame},
-                                        {"kViewerFirstFrame", Mask::kViewerFirstFrame},
+                                        {"native_design", Mask::kNativeDesign},
+                                        {"kNativeDesign", Mask::kNativeDesign},
                                         {"full", Mask::kFull},
                                         {"kFull", Mask::kFull}});
+  if (load == Mask::kViewerFirstFrame) throw py::value_error("Viewer first-frame loading moved to ChipViewer");
   py::gil_scoped_release release;
   if (std::filesystem::is_directory(path)) {
-    auto legacy = eccdb::Database::open(Config{.input = BinaryInput{legacyFiles(path)}});
-    return std::make_shared<Database>(adoptLegacy(legacy));
+    auto database = eccdb::Database::open(Config{.input = BinaryInput{legacyFiles(path)}});
+    return std::make_shared<Database>(std::move(database).takeSession());
   }
   auto reader = std::make_unique<v3::BinaryV3Reader>(path);
   const v3::BinaryDependencies dependencies{tech, lib};
-  if (load == Mask::kFull || reader->header().domain_kind != static_cast<uint32_t>(Domain::kBundle)) {
+  if (load == Mask::kNativeDesign || load == Mask::kFull || reader->header().domain_kind != static_cast<uint32_t>(Domain::kBundle)) {
     return std::make_shared<Database>(v3::BinaryV3Archive::load(*reader, dependencies));
   }
   auto chunks = reader->load(load);
@@ -81,8 +77,7 @@ std::shared_ptr<Database> openV3(const Path& path, const py::object& mask, const
   db->partial.emplace(PartialDesign{std::move(reader), dependencies, std::move(chunks)});
   using enum v3::BinaryV3ChunkType;
   if (!findChunk(*db, kDesignGlobalPod) || !findChunk(*db, kSymbolTable)
-      || (load == Mask::kNetlistOnly && (!findChunk(*db, kDesignInstancesPod) || !findChunk(*db, kDesignNetlistCsrPod)))
-      || (load == Mask::kViewerFirstFrame && !findChunk(*db, kTechLayersPod))) {
+      || (load == Mask::kNetlistOnly && (!findChunk(*db, kDesignInstancesPod) || !findChunk(*db, kDesignNetlistCsrPod)))) {
     throw std::runtime_error("Binary v3 is missing required read-view chunks");
   }
   return db;
@@ -90,33 +85,24 @@ std::shared_ptr<Database> openV3(const Path& path, const py::object& mask, const
 
 std::shared_ptr<Database> openLegacy(const Path& technology, const Path& library, const Path& design)
 {
-  auto legacy = eccdb::Database::open(Config{.input = BinaryInput{{technology, library, design}}});
-  return std::make_shared<Database>(adoptLegacy(legacy));
+  auto database = eccdb::Database::open(Config{.input = BinaryInput{{technology, library, design}}});
+  return std::make_shared<Database>(std::move(database).takeSession());
 }
 
-void writeLegacyBinary(Database& db, const Path& technology, const Path& library, const Path& design)
+void writeBinary(Database& db, const Path& path, const py::object& domain, const py::object& codec, int compression_threads)
 {
-  const auto session = db.sessionHandle();
-  writeLegacy(*session, {technology, library, design});
-}
-
-void writeBinary(Database& db, const Path& path, const py::object& domain, const py::object& codec, bool include_render,
-                 bool include_overview, int compression_threads)
-{
-  if (compression_threads < 0) {
-    throw py::value_error("compression_threads must be non-negative");
-  }
+  if (compression_threads < 0) throw py::value_error("compression_threads must be non-negative");
   // The previous three-path overload also accepted strings positionally.
   // Existing path arguments can be distinguished from the v3 option names.
   if (py::hasattr(domain, "__fspath__")) {
-    writeLegacyBinary(db, path, domain.cast<Path>(), codec.cast<Path>());
+    eccdb::Database::writeBinary(db.session(), {path, domain.cast<Path>(), codec.cast<Path>()});
     return;
   }
   if (py::isinstance<py::str>(domain) && py::isinstance<py::str>(codec)) {
     const auto lib = domain.cast<Path>();
     const auto design = codec.cast<Path>();
     if (lib.has_extension() || lib.has_parent_path() || design.has_extension() || design.has_parent_path()) {
-      writeLegacyBinary(db, path, lib, design);
+      eccdb::Database::writeBinary(db.session(), {path, lib, design});
       return;
     }
   }
@@ -126,37 +112,21 @@ void writeBinary(Database& db, const Path& path, const py::object& domain, const
                                             {"design", Domain::kDesign},
                                             {"bundle", Domain::kBundle}});
   const auto compression = option<Codec>(codec, {{"none", Codec::kNone}, {"zstd", Codec::kZstd}, {"zlib", Codec::kZlib}});
-  v3::BinaryWriteOptions options{compression, include_render, include_overview};
-  options.compression_threads = static_cast<std::size_t>(compression_threads);
-  const auto session = db.sessionHandle();
-  v3::BinaryV3Archive::save(path, *session, kind, options);
+  v3::BinaryV3Archive::save(path, db.session(), kind, {.codec = compression, .compression_threads = static_cast<uint32_t>(compression_threads)});
 }
 
-std::shared_ptr<Database> openLefs(const std::vector<Path>& files)
+std::shared_ptr<Database> openText(Config config)
 {
-  if (files.empty())
-    throw std::invalid_argument("at least one LEF file is required");
-  auto db = std::make_shared<Database>(std::make_unique<ChipSession>());
-  auto& session = db->session();
-  LefCombinedImporter importer(session.technology(), session.library());
-  importer.import(files);
-  for (const auto& diagnostic : importer.diagnostics()) {
-    db->diagnostics.push_back({"LEF", diagnostic.statement, diagnostic.occurrence_count});
-  }
+  auto database = eccdb::Database::open(config);
+  auto diagnostics = database.diagnostics();
+  auto db = std::make_shared<Database>(std::move(database).takeSession());
+  db->diagnostics = std::move(diagnostics);
   return db;
 }
 
 std::shared_ptr<Database> openLefDef(const std::vector<Path>& files, const Path& path)
 {
-  auto db = openLefs(files);
-  DefDesignImporter importer(db->session().design());
-  importer.import(path);
-  for (const auto& diagnostic : importer.diagnostics()) {
-    if (!diagnostic.stored_in_def_extensions) {
-      db->diagnostics.push_back({"DEF", diagnostic.statement, diagnostic.occurrence_count});
-    }
-  }
-  return db;
+  return openText({.input = LefDefInput{files, path}});
 }
 
 VerilogNetlistImportResult importVerilog(Database& db, const Path& path, const std::string& top, bool flatten)
@@ -172,41 +142,7 @@ VerilogNetlistImportResult importVerilog(Database& db, const Path& path, const s
 
 std::shared_ptr<Database> openLefVerilog(const std::vector<Path>& files, const Path& path, const std::string& top)
 {
-  auto db = openLefs(files);
-  importVerilog(*db, path, top, true);
-  return db;
-}
-
-ThumbnailRenderer::Bounds imageBounds(Rect value)
-{
-  return {value.ll_x, value.ll_y, value.ur_x, value.ur_y};
-}
-
-void renderThumbnail(Database& db, const Path& path, uint32_t width, uint32_t height)
-{
-  auto& session = db.session();
-  const GeometryQueryService query(session.context());
-  const auto die = query.designBounds().value_or(Rect{});
-  const auto& floorplan = session.design().floorplanStorage();
-  std::optional<ThumbnailRenderer::Bounds> core;
-  if (floorplan.hasCoreArea())
-    core = imageBounds(floorplan.coreBounds());
-  std::vector<ThumbnailRenderer::Rectangle> shapes;
-  if (die.hasArea()) {
-    const auto span = std::max(die.width(), die.height());
-    uint8_t lod = 0;
-    while (span / session.design().geometryOverview().tileSize(lod) > 64)
-      ++lod;
-    for (const auto& tile : query.queryOverview(die, lod).tiles) {
-      if (tile.shape_count)
-        shapes.push_back({imageBounds(tile.occupied), {102, 166, 198, 160}});
-    }
-  }
-  const auto png = ThumbnailRenderer::render(imageBounds(die), core, shapes, {.width = width, .height = height});
-  std::ofstream output(path, std::ios::binary);
-  output.exceptions(std::ios::failbit | std::ios::badbit);
-  output.write(reinterpret_cast<const char*>(png.data()), png.size());
-  output.close();
+  return openText({.input = LefVerilogInput{files, path, top}});
 }
 
 }  // namespace
@@ -260,7 +196,7 @@ py::dict databaseInfo(Database& db)
   result.attr("update")(py::dict(
       "name"_a = global.hasInfo() ? global.info().name : "",
       "dbu_per_micron"_a = global.hasInfo() ? global.info().database_units_per_micron : 0, "instances"_a = netlist.instanceCount(),
-      "instance_terms"_a = netlist.instancePinCount(), "block_terms"_a = netlist.ioPinCount(), "nets"_a = netlist.netCount(),
+      "instance_terms"_a = netlist.instanceTermCount(), "block_terms"_a = netlist.blockTermCount(), "nets"_a = netlist.netCount(),
       "regular_nets"_a = netlist.regularNets().size(), "special_nets"_a = netlist.specialNets().size(), "wires"_a = routing.wireCount(),
       "design_vias"_a = routing.viaCount(), "geometry_epoch"_a = routing.geometryEpoch(),
       "cell_masters"_a = session.library().cellMasterStorage().cellMasterCount(),
@@ -299,10 +235,10 @@ void appendRoutingSummary(py::dict& result, const ChipSession& session, int dbu)
   int64_t signal_length = 0, clock_length = 0;
   WireMetrics total;
 
-  const auto count_via_layers = [&](ShapeHandle id) {
+  const auto count_via_layers = [&](const auto& source) {
     // A definition can contain several cut rectangles on the same layer.
     std::set<uint32_t> cuts;
-    (void) routing.forEachViaLayerBounds(id, [&](TechLayerId layer, Rect) {
+    (void) routing.forEachViaLayerBounds(source, [&](TechLayerId layer, Rect) {
       if (tech.cutLayerStorage().contains(TechCutLayerId{layer.entity()})) {
         cuts.insert(layer.packed());
       }
@@ -322,7 +258,7 @@ void appendRoutingSummary(py::dict& result, const ChipSession& session, int dbu)
     pins += netlist.instanceTerms(net).size() + netlist.blockTerms(net).size();
     int64_t length = 0;
     for (const auto wire : routing.wireIds(net)) {
-      routing.forEachShape(wire, [&](ShapeHandle id, const DesignRouteShape& shape, const auto*) {
+      routing.forEachShape(wire, [&](DesignRouteShapeId id, const DesignRouteShape& shape, const auto*) {
         if (const auto* segment = std::get_if<DesignRouteSegment>(&shape.geometry)) {
           const auto begin = segment->begin.position;
           const auto end = segment->end.position;
@@ -347,9 +283,12 @@ void appendRoutingSummary(py::dict& result, const ChipSession& session, int dbu)
   }
   for (const auto net : netlist.specialNets()) {
     for (const auto wire : routing.wireIds(net)) {
-      routing.forEachShape(wire, [&](ShapeHandle id, const DesignRouteShape& shape, const auto*) {
+      routing.forEachShape(wire, [&](DesignRouteShapeId id, const DesignRouteShape& shape, const auto*) {
         if (std::holds_alternative<DesignRouteVia>(shape.geometry)) count_via_layers(id);
       });
+    }
+    for (const auto& record : routing.netShapes(net)) {
+      if (const auto* via = std::get_if<DesignNetVia>(&record.shape)) count_via_layers(*via);
     }
   }
   const auto microns = [dbu](int64_t length) { return ratio(length, dbu); };
@@ -443,7 +382,7 @@ py::dict reportSummary(Database& database)
                                      "die_bounding_width"_a = microns(die.width()), "die_bounding_height"_a = microns(die.height()),
                                      "core_bounding_width"_a = microns(core.width()), "core_bounding_height"_a = microns(core.height()),
                                      "die_usage"_a = ratio(functional_area, die_area), "core_usage"_a = ratio(functional_area, core_area));
-  result["Design Statis"] = py::dict("num_instances"_a = total.count, "num_iopins"_a = netlist.ioPinCount(),
+  result["Design Statis"] = py::dict("num_instances"_a = total.count, "num_iopins"_a = netlist.blockTermCount(),
                                      "num_nets"_a = netlist.regularNets().size(), "num_pdn"_a = netlist.specialNets().size());
   result["Instances"] = std::move(instances);
   appendRoutingSummary(result, session, dbu);
@@ -468,11 +407,11 @@ py::dict placementEval(Database& database)
       bounds = bounds ? bounds->united(point) : point;
     };
     physical.forEachNetPin(id, {
-        [&](auto pin, const DesignInstancePin&, const DesignInstance& instance, const auto&) {
+        [&](auto pin, const DesignInstanceTerm&, const DesignInstance& instance, const auto&) {
           if (instance.placement_status == DesignPlacementStatus::kUnplaced) return;
           add(adapters::pinCenter([&](const auto& visitor) { physical.forEachPlacedInstancePinGeometry(pin, visitor); }).value_or(instance.origin));
         },
-        [&](auto pin, const DesignIoPin&) {
+        [&](auto pin, const DesignBlockTerm&) {
           if (const auto point = adapters::pinCenter([&](const auto& visitor) { physical.forEachIoPinGeometry(pin, visitor); })) add(*point);
         }});
     if (bounds) hpwl += bounds->width() + bounds->height();
@@ -550,7 +489,6 @@ py::dict evalMap(Database& database, const std::optional<Path>& json_path, const
 void bindDesignApi(py::module_& module, DatabaseClass& db)
 {
   using namespace py::literals;
-  module.attr("GDS_TRANSITIVE_LIBRARY_MERGE") = true;
   module.def("supports_lef_def", &eccdb::Database::supportsLefDef);
   module.def("open_lef_def", openLefDef, "lef_files"_a, "def_file"_a, py::call_guard<py::gil_scoped_release>());
   module.def("open_lef_verilog", openLefVerilog, "lef_files"_a, "verilog_file"_a, "top_module"_a = "",
@@ -574,13 +512,19 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "verilog_file"_a, "top_module"_a = "", "flatten_hierarchy"_a = true)
       .def(
           "write_def", [](Database& database, const Path& path) { DefDesignExporter(database.session().design()).write(path); }, "path"_a)
-      .def("replay_geometry", [](Database& database) { return ecc::replay::geometry(PhysicalDesignService{database.context()}).dump(); })
+      .def("replay_geometry", [](Database& database) {
+        return ecc::replay::geometry(PhysicalDesignService{database.context()}).dump();
+      })
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
       .def("eval_map", evalMap, "json_path"_a = py::none(), "work_dir"_a = py::none(), "threads"_a = 1)
-      .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd", py::kw_only(), "include_render"_a = true,
-           "include_overview"_a = true, py::arg("compression_threads") = 0)
-      .def("write_binary", writeLegacyBinary, "technology"_a, "library"_a, "design"_a)
+      .def("write_binary", writeBinary, "path"_a, "domain"_a = "bundle", "codec"_a = "zstd", py::kw_only(), "compression_threads"_a = 0)
+      .def(
+          "write_binary",
+          [](Database& database, const Path& technology, const Path& library, const Path& design) {
+            eccdb::Database::writeBinary(database.session(), {technology, library, design});
+          },
+          "technology"_a, "library"_a, "design"_a)
       .def(
           "write_verilog",
           [](Database& database, const Path& path, const std::set<std::string, std::less<>>& excluded, bool pg) {
@@ -595,8 +539,7 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
             GdsDesignExportReport report;
             GdsDesignExporter(session.technology(), session.library(), session.design())
                 .write(path, {map, libraries}, return_report ? &report : nullptr);
-            if (return_report)
-              return py::dict("abstract_masters"_a = report.abstract_masters);
+            if (return_report) return py::dict("abstract_masters"_a = report.abstract_masters);
             return py::none();
           },
           "path"_a, "layer_map"_a = "", "lib_gds_paths"_a = py::tuple(), py::kw_only(), "return_report"_a = false)
@@ -614,12 +557,8 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
             MacroTclExporter::write(path, session.design(), session.library());
           },
           "path"_a)
-      .def("render_thumbnail_png", renderThumbnail, "path"_a, "width"_a = 1024, "height"_a = 1024)
       .def("prepare_read_views",
            [](Database& database) {
-             GeometryQueryService query(database.context());
-             query.prepareLayerQueries();
-             query.warmupIndex();
              database.session().design().instanceIndex().prepare();
            })
       .def("info", databaseInfo)

@@ -310,8 +310,8 @@ void insertFillerEccdb(eccdb::DatabaseContext& context, MJConfigMap& config_map)
     if (!blocksPostPlacementFiller(blockage)) {
       continue;
     }
-    for (const auto rectangle_id : blockage.rectangles) {
-      placement_obstacles.push_back(rectangleBounds(constraints.blockageRectangle(rectangle_id)));
+    for (const auto rectangle : blockage.geometry.rects) {
+      placement_obstacles.push_back(rectangleBounds(rectangle));
     }
   }
   std::vector<PlacementIndexValue> placement_index_values;

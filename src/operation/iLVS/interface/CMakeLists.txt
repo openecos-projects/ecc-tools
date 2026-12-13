@@ -14,7 +14,7 @@ add_library(ilvs_interface
 target_link_libraries(ilvs_interface
     PRIVATE
     ilvs_source
-    eccdb_replay
+    ecc_replay_capture
 )
 
 target_include_directories(ilvs_interface

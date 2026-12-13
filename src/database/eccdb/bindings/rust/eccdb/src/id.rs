@@ -23,7 +23,6 @@ macro_rules! database_id {
 
 database_id!(InstanceId, sys::eccdb_instance_id_t);
 database_id!(NetId, sys::eccdb_net_id_t);
-database_id!(ShapeId, sys::eccdb_shape_id_t);
 database_id!(LayerId, sys::eccdb_layer_id_t);
 database_id!(MasterId, sys::eccdb_master_id_t);
 database_id!(ViaId, sys::eccdb_via_id_t);

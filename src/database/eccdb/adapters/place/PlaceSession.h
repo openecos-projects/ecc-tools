@@ -12,6 +12,7 @@
 
 #include "common/GeometryTypes.h"
 #include "context/DatabaseContext.h"
+#include "design/Orientation.h"
 
 namespace eccdb {
 

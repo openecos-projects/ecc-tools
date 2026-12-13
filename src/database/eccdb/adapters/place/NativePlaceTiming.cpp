@@ -106,7 +106,7 @@ std::shared_ptr<PlaceTable> PlaceSession::refreshTimingLocked(const std::string&
         replacement.set_is_io_cell(inst.get_is_io_cell());
         for (const auto& pin_name : inst.get_pin_name_list()) {
           auto& pin = timing.network().pins().at(pin_name);
-          const auto terminal = physical.findInstanceTerm(id, pin.get_pin_name());
+          const auto terminal = physical.design().netlistStorage().findInstanceTerm(id, pin.get_pin_name());
           if (!terminal)
             continue;
           Rect bounds;

@@ -5,7 +5,7 @@
 
 #include "binary/v3/ChunkData.h"
 #include "bindings.h"
-#include "viewer/DesignModelAdapter.h"
+#include "DesignModelAdapter.h"
 
 namespace python_interface::sdk {
 using namespace eccdb;
@@ -59,17 +59,17 @@ py::dict masterInfo(const LibraryCellMasterStorage& storage, LibraryCellMasterId
                   "origin"_a = py::make_tuple(item.origin_x, item.origin_y), "type"_a = static_cast<uint8_t>(item.type));
 }
 
-void appendGeometry(py::list& result, const LibraryStore& library, const auto& layers)
+void appendGeometry(py::list& result, const auto& layers)
 {
-  const auto& geometry = library.geometryStorage();
   for (const auto& layer : layers) {
-    for (const auto id : layer.geometry) {
-      const auto& shape = geometry.geometryRegistry().shape(id);
-      py::dict row("id"_a = id.packed(), "layer"_a = layer.layer.packed(), "kind"_a = static_cast<uint8_t>(shape.kind),
-                   "bounds"_a = geometry.bounds(id));
-      if (shape.kind == GeometryShapeKind::kPolygon)
-        row["points"] = geometry.polygon(id).points;
-      result.append(std::move(row));
+    for (const auto rect : layer.geometry.rects) {
+      result.append(py::dict("layer"_a = layer.layer.packed(),
+                             "kind"_a = static_cast<uint8_t>(GeometryShapeKind::kRectangle), "bounds"_a = rect));
+    }
+    for (const auto& polygon : layer.geometry.polygons) {
+      result.append(py::dict("layer"_a = layer.layer.packed(),
+                             "kind"_a = static_cast<uint8_t>(GeometryShapeKind::kPolygon),
+                             "bounds"_a = polygon.bounds(), "points"_a = polygon.points));
     }
   }
 }
@@ -162,7 +162,7 @@ void bindTechLib(py::module_& module, DatabaseClass& db)
             const auto& storage = lib.masterTermStorage();
             py::list result;
             for (const auto port : storage.masterTerm(checkedId<LibraryMasterTermId>(storage, term)).ports) {
-              appendGeometry(result, lib, lib.masterPortStorage().masterPort(port).layer_clauses);
+              appendGeometry(result, lib.masterPortStorage().masterPort(port).layer_clauses);
             }
             return result;
           },
@@ -175,7 +175,7 @@ void bindTechLib(py::module_& module, DatabaseClass& db)
             const auto id = checkedId<LibraryCellMasterId>(storage, master);
             py::list result;
             if (storage.hasObs(id))
-              appendGeometry(result, lib, storage.obs(id).layer_clauses);
+              appendGeometry(result, storage.obs(id).layer_clauses);
             return result;
           },
           "master_id"_a);

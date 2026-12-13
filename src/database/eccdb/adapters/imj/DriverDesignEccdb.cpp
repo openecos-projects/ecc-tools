@@ -40,7 +40,7 @@ void wrapMjDriverDesign(const DatabaseContext& context, imj::DAModel& model)
         else if (term.direction == kInOut) pin.set_type(imj::DAPinType::kInout);
       },
       .io_pin = [&](auto, const auto& term) {
-        using enum DesignIoPinDirection;
+        using enum DesignBlockTermDirection;
         entry.is_supply |= term.use == DesignSignalUse::kPower || term.use == DesignSignalUse::kGround;
         auto& pin = entry.net.get_pin_list().emplace_back();
         pin.set_pin_name(term.name);

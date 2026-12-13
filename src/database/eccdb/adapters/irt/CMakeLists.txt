@@ -28,6 +28,7 @@ target_link_libraries(
     irt_source
     idrc_interface
     eccdb_idrc_adapter
+    eccdb_polygon_decomposition
     eccdb_core
 )
 

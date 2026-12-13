@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 
+# Only consumers of rectangular projections need polygon decomposition.
+if(NOT ECCDB_STANDALONE OR ECCDB_BUILD_TESTS)
+  add_library(eccdb_polygon_decomposition STATIC common/PolygonRectDecomposer.cpp)
+  eccdb_storage_target(eccdb_polygon_decomposition)
+  target_link_libraries(eccdb_polygon_decomposition PRIVATE eccdb_boost_pfr)
+  set_target_properties(eccdb_polygon_decomposition PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
 # These libraries are the Operation-facing boundary for the native EccDB
 # providers.  Operation itself is configured after the database tree in the
 # full ecc-tools build, so keep the operation target names as link items here
@@ -14,6 +22,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
         idrc_interface
       PRIVATE
         idrc_source
+        eccdb_polygon_decomposition
         eccdb_core
   )
   target_include_directories(eccdb_idrc_adapter
@@ -29,6 +38,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
         iemir_interface
       PRIVATE
         iemir_source
+        eccdb_polygon_decomposition
         eccdb_core
   )
   target_include_directories(eccdb_iemir_adapter
@@ -54,7 +64,7 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
   add_library(eccdb_ircx_adapter ircx/RCXInterfaceEccdb.cpp)
   target_compile_features(eccdb_ircx_adapter PRIVATE cxx_std_20)
   target_include_directories(eccdb_ircx_adapter PUBLIC ${ECCDB_SOURCE_DIR})
-  target_link_libraries(eccdb_ircx_adapter PUBLIC ircx_interface PRIVATE ircx_source eccdb_core)
+  target_link_libraries(eccdb_ircx_adapter PUBLIC ircx_interface PRIVATE ircx_source eccdb_core eccdb_polygon_decomposition)
 
   add_library(eccdb_imj_adapter
       ${CMAKE_CURRENT_LIST_DIR}/imj/MJInterfaceEccdb.cpp
@@ -71,7 +81,8 @@ if(NOT ECCDB_STANDALONE AND TARGET eccdb_core)
         imj_interface
       PRIVATE
         imj_source
-        eccdb_replay
+        ecc_replay_capture
+        eccdb_polygon_decomposition
         eccdb_core
         eccdb_def_import
         eccdb_idrc_adapter

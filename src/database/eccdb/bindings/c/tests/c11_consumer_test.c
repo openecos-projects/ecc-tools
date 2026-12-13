@@ -52,45 +52,16 @@ static void fixture(void)
   write_text(verilog, "module consumer (input a, output y); INV u0 (.A(a), .Y(y)); endmodule\n");
 }
 
-static void geometry(eccdb_db_t* db, eccdb_layer_id_t layer)
+static void geometry(eccdb_db_t* db)
 {
   eccdb_rect_t box = {0, 0, 2000, 2000};
-  eccdb_shape_id_t ids[8], shape;
   eccdb_instance_id_t viewport[4];
   uint32_t count;
   uint8_t truncated;
-  eccdb_cancel_flag_t cancel = 0;
-  OK(eccdb_query_layer_sample(db, layer, box, 32, 8, ids, &count));
-  CHECK(count > 0 && ids[0].db_cookie == layer.db_cookie);
-  OK(eccdb_query_layer_prefix(db, layer, box, 4, &cancel, 8, ids, &count, &truncated));
-  CHECK(count > 0);
-  atomic_store(&cancel, 1);
-  CHECK(eccdb_query_layer_prefix(db, layer, box, 4, &cancel, 8, ids, &count, &truncated) == ECCDB_ERR_CANCELLED);
-  CHECK(count == 0);
-  OK(eccdb_query_layer_shapes(db, layer, box, 8, ids, &count, &truncated));
-  CHECK(count > 0);
   OK(eccdb_query_instances_in_rect(db, box, 4, viewport, &count, &truncated));
   CHECK(count == 1 && !truncated);
-  OK(eccdb_hit_test_point(db, (eccdb_point_t){450, 300}, 1, &shape));
 
-  eccdb_geom_payload_batch_t* geom;
-  eccdb_geom_payload_view_t payload;
-  OK(eccdb_export_geom_payload_batch(db, layer, box, &geom, &payload));
-  CHECK(payload.header_count > 0 && payload.segment_count > 0);
-  struct ArrowArray array = {0};
-  struct ArrowSchema schema = {0};
-  OK(eccdb_geom_payload_batch_arrow(geom, ECCDB_GEOM_SEGMENTS, &array, &schema));
-  CHECK(array.buffers[1] == payload.segments);
-  eccdb_geom_payload_batch_release(geom);
-  CHECK(array.length > 0);
-  schema.release(&schema);
-  array.release(&array);
 
-  eccdb_overview_batch_t* overview;
-  eccdb_overview_view_t tiles;
-  OK(eccdb_export_overview_batch(db, 0, layer, box, &overview, &tiles));
-  CHECK(tiles.count > 0);
-  eccdb_overview_batch_release(overview);
 }
 
 static void edit(eccdb_db_t* db, eccdb_master_id_t master, eccdb_instance_id_t existing)
@@ -197,22 +168,16 @@ static void binary_round_trip(eccdb_db_t* db)
     eccdb_design_info_t info;
     eccdb_instance_id_t id;
     uint32_t count;
+    if (mask == ECCDB_LOAD_VIEWER_FIRST_FRAME) {
+      CHECK(eccdb_open_binary_v3(bundle, mask, NULL, NULL, &opened) != ECCDB_OK);
+      continue;
+    }
     OK(eccdb_open_binary_v3(bundle, mask, NULL, NULL, &opened));
     OK(eccdb_design_info(opened, &info));
     CHECK(info.dbu_per_micron == 1000 && info.name.len == 8 && memcmp(info.name.data, "consumer", 8) == 0);
     OK(eccdb_instance_count(opened, &count));
     CHECK(count == 1);
-    if (mask == ECCDB_LOAD_VIEWER_FIRST_FRAME) {
-      eccdb_tech_layer_info_t layer;
-      eccdb_overview_batch_t* overview;
-      eccdb_overview_view_t tiles;
-      OK(eccdb_tech_layer_by_name(opened, STR("M1"), &layer));
-      OK(eccdb_export_overview_batch(opened, 0, layer.id, (eccdb_rect_t){0, 0, 2000, 2000}, &overview, &tiles));
-      CHECK(tiles.count > 0);
-      eccdb_overview_batch_release(overview);
-      OK(eccdb_drc_pack_count(opened, &count));
-      CHECK(count == 1);
-    } else if (mask == ECCDB_LOAD_NETLIST_ONLY) {
+    if (mask == ECCDB_LOAD_NETLIST_ONLY) {
       eccdb_net_id_t net;
       OK(eccdb_find_net(opened, STR("n0"), &net));
       OK(eccdb_block_term_count(opened, &count));
@@ -269,7 +234,7 @@ int main(void)
   eccdb_instance_info_t info;
   OK(eccdb_find_instance(db, STR("u0"), &instance));
   CHECK(eccdb_get_instance(other, instance, &info) == ECCDB_ERR_INVALID_DB_HANDLE);
-  geometry(db, layer.id);
+  geometry(db);
   edit(db, master.id, instance);
   batches(db, other, instance);
   OK(eccdb_prepare_read_views(db));
@@ -283,7 +248,6 @@ int main(void)
   OK(eccdb_write_gds(db, "output.gds"));
   OK(eccdb_write_abstract_lef(db, "output.lef"));
   OK(eccdb_write_macro_tcl(db, "output.tcl"));
-  OK(eccdb_render_thumbnail_png(db, "output.png", 64, 64));
   OK(eccdb_close(db));
   CHECK(eccdb_instance_count(db, &count) == ECCDB_ERR_INVALID_DB_HANDLE);
   CHECK(eccdb_close(db) == ECCDB_ERR_INVALID_DB_HANDLE);

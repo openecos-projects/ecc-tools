@@ -93,14 +93,7 @@ void registerLvsNetName(std::unordered_map<std::string, std::string>& physical_n
   if (points.empty()) {
     return {};
   }
-  eccdb::Rect bounds{.ll_x = points.front().x, .ll_y = points.front().y, .ur_x = points.front().x, .ur_y = points.front().y};
-  for (const auto point : points) {
-    bounds.ll_x = std::min(bounds.ll_x, point.x);
-    bounds.ll_y = std::min(bounds.ll_y, point.y);
-    bounds.ur_x = std::max(bounds.ur_x, point.x);
-    bounds.ur_y = std::max(bounds.ur_y, point.y);
-  }
-  return bounds;
+  return eccdb::pointBounds(points);
 }
 
 [[nodiscard]] RoutingShape toRoutingShape(const eccdb::PhysicalDesignService& physical, const eccdb::TechLayerId layer,
@@ -177,7 +170,7 @@ void appendRouteShape(NetRoutingGraph& routing, const eccdb::PhysicalDesignServi
             throw std::invalid_argument("native iLVS requires Manhattan route segments");
           }
           appendRoutingShape(routing, toRoutingShape(physical, eccdb::TechLayerId{shape.layer.entity()},
-                                                     physical.routeShapeBounds(shape_id)));
+                                                     physical.design().routingStorage().shapeBoundingBox(shape_id)));
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRoutePatch>) {
           appendRoutingShape(routing, toRoutingShape(physical, eccdb::TechLayerId{shape.layer.entity()}, geometry.rectangle));
         } else if constexpr (std::is_same_v<Geometry, eccdb::DesignRouteVia>) {
@@ -264,7 +257,7 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
          def_data.get_terminal_connect_type_map()[terminal_name] = type;
          // A top-level input is the source when a regular net has no cell output.
          // Defer assignment until all instance terms have had priority.
-         if (!power && !ground && pin.direction == eccdb::DesignIoPinDirection::kInput && !input_io_driver.has_value()) {
+         if (!power && !ground && pin.direction == eccdb::DesignBlockTermDirection::kInput && !input_io_driver.has_value()) {
            input_io_driver = terminal_name;
          }
          std::vector<RoutingShape> shapes;
@@ -287,24 +280,24 @@ void appendNetRouting(DefData& def_data, const eccdb::PhysicalDesignService& phy
                       const std::string& net_name)
 {
   auto& routing = def_data.get_physical_graph().getOrCreateNetRoutingGraph(net_name);
-  physical.forEachNetWireShape(net_id, [&](const auto, const auto&, const auto shape_id, const auto& shape, const auto*) {
+  physical.design().routingStorage().forEachNetWireShape(net_id, [&](const auto, const auto&, const auto shape_id, const auto& shape, const auto*) {
     appendRouteShape(routing, physical, shape_id, shape);
   });
-  physical.forEachNetGeometry(
+  physical.design().routingStorage().forEachNetGeometry(
       net_id,
-      {.rectangle = [&](const eccdb::DesignGeometryRectangle& rectangle) {
+      {.rectangle = [&](const eccdb::DesignNetRectangle& rectangle) {
          if (physical.layerKind(eccdb::TechLayerId{rectangle.layer.entity()}) != eccdb::GeometryLayerKind::kRouting) {
            return;
          }
          appendRoutingShape(routing, toRoutingShape(physical, eccdb::TechLayerId{rectangle.layer.entity()}, rectangle.rectangle));
        },
-       .polygon = [&](const eccdb::DesignGeometryPolygon& polygon) {
+       .polygon = [&](const eccdb::DesignNetPolygon& polygon) {
          if (physical.layerKind(eccdb::TechLayerId{polygon.layer.entity()}) != eccdb::GeometryLayerKind::kRouting) {
            return;
          }
          appendRoutingShape(routing, toRoutingShape(physical, eccdb::TechLayerId{polygon.layer.entity()}, polygonBounds(polygon.points)));
        },
-       .via = [&](const eccdb::DesignGeometryNetVia& via) {
+       .via = [&](const eccdb::DesignNetVia& via) {
          for (const auto origin : via.origins) {
            appendVia(routing, physical,
                      {.tech_via = via.tech_via, .design_via = via.design_via, .origin = origin, .orientation = via.orientation});
@@ -342,7 +335,7 @@ NetlistData wrapLvsNetlist(const eccdb::DatabaseContext& context)
     target.get_terminal_name_list() = LVSUTIL.getSortedUniqueList(std::move(target.get_terminal_name_list()));
   };
   const auto markPowerGroundPins = [&](const eccdb::DesignNetId net_id, const ConnectType type) {
-    netlist.forEachConnectedInstancePin(net_id, [&](const auto pin_id) {
+    netlist.forEachConnectedInstanceTerm(net_id, [&](const auto pin_id) {
       result.get_terminal_connect_type_map()[terminalName(pin_id)] = type;
     });
     for (const auto pin_id : netlist.blockTerms(net_id)) {
@@ -413,7 +406,7 @@ void wrapDatabaseFromEccdb(eccdb::DatabaseContext* context, const NetlistData* r
   }
 
   netlist.forEachInstance([&](const auto, const auto& instance, const auto) { def_data.get_instance_name_set().insert(instance.name); });
-  netlist.forEachIoPin([&](const auto, const auto& pin) {
+  netlist.forEachBlockTerm([&](const auto, const auto& pin) {
     const std::string terminal_name = ioTerminalName(pin.name);
     def_data.get_io_terminal_name_list().push_back(terminal_name);
     def_data.get_terminal_connect_type_map()[terminal_name] = ConnectType::kNone;

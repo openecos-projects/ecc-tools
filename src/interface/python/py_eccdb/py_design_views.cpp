@@ -56,7 +56,7 @@ py::dict instanceInfo(const DesignNetlistStorage& store, DesignInstanceId id)
 py::dict netInfo(const DesignNetlistStorage& store, DesignNetId id)
 {
   return py::dict("id"_a = id.packed(), "name"_a = store.net(id).name, "special"_a = store.isSpecialNet(id),
-                  "instance_terms"_a = packed<DesignInstanceTermId>(store.resolvedInstancePins(id)),
+                  "instance_terms"_a = packed<DesignInstanceTermId>(store.resolvedInstanceTerms(id)),
                   "block_terms"_a = packed<DesignBlockTermId>(store.blockTerms(id)));
 }
 
@@ -132,14 +132,6 @@ std::optional<Rect> bounds(const Floorplan& view, bool core)
   if (!core && design.globalStorage().hasDieArea())
     return design.globalStorage().dieBounds();
   return std::nullopt;
-}
-
-py::list rectangleBounds(const DesignStore& store, const std::vector<GeometryShapeId>& ids)
-{
-  py::list output;
-  for (const auto id : ids)
-    output.append(store.geometryRegistry().get<GeometryRectangle>(id).rectangle);
-  return output;
 }
 
 SignoffDrcPack& drcPack(ChipSession& session)
@@ -340,9 +332,11 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
              py::list result;
              for (const auto id : storage.blockages()) {
                const auto& b = storage.blockage(id);
+               py::list polygons;
+               for (const auto& polygon : b.geometry.polygons) polygons.append(py::cast(polygon.points));
                result.append(py::dict("id"_a = id.packed(), "kind"_a = static_cast<uint8_t>(b.kind), "flags"_a = b.flags,
-                                      "layer_id"_a = optionalId(b.layer), "rectangles"_a = rectangleBounds(design, b.rectangles),
-                                      "polygons"_a = packed<GeometryShapeId>(b.polygons)));
+                                      "layer_id"_a = optionalId(b.layer), "rectangles"_a = b.geometry.rects,
+                                      "polygons"_a = std::move(polygons)));
              }
              return result;
            })
@@ -353,7 +347,7 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
         for (const auto id : storage.regions()) {
           const auto& region = storage.region(id);
           result.append(py::dict("id"_a = id.packed(), "name"_a = region.name, "type"_a = static_cast<uint8_t>(region.type),
-                                 "rectangles"_a = rectangleBounds(design, region.rectangles)));
+                                 "rectangles"_a = region.rectangles));
         }
         return result;
       });
@@ -422,12 +416,10 @@ void bindDesignViews(py::module_& module, DatabaseClass& db)
             const auto* existing = session.findPack<SignoffDrcPack>();
             if (existing && existing->violations.empty())
               return;
-            auto& pack = drcPack(session);
-            pack.violations.clear();
-            pack.markChanged();
+            drcPack(session).clear();
             view.db->changed();
           },
-          "detach"_a = true)
+          "detach"_a = false)
       .def(
           "capture_clock_tree_topology",
           [](const Packs& view, std::string_view stage) {

@@ -104,7 +104,7 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
       throw std::invalid_argument("sizing node must be a unique movable instance");
     const auto id = _node_to_instance[node];
     const auto previous = _db->design().netlistStorage().instance(id).master;
-    const auto target = physical.findMaster(masters[i]);
+    const auto target = physical.library().cellMasterStorage().findCellMaster(masters[i]);
     if (!target)
       throw std::invalid_argument("unknown sizing master " + masters[i]);
     if (target == previous)
@@ -116,7 +116,7 @@ std::size_t PlaceSession::applySizing(std::span<const int32_t> nodes, std::span<
       throw std::invalid_argument("incompatible sizing master " + masters[i]);
     for (auto term : replacement.terms) {
       const auto& to = physical.masterTerm(term);
-      const auto* from_ref = physical.findInstanceTermData(id, to.name);
+      const auto* from_ref = physical.design().netlistStorage().findInstanceTermData(id, to.name);
       if (!from_ref)
         throw std::invalid_argument("incompatible sizing terminal " + to.name);
       const auto& from = physical.masterTerm(from_ref->master_term);
@@ -201,16 +201,16 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
   std::set<std::string> instance_names, net_names;
   std::map<std::string, std::size_t> ids;
   for (const auto& action : actions) {
-    const auto net = physical.findRegularNet(action.source_net);
-    const auto master = physical.findMaster(action.master);
+    const auto net = netlist.findRegularNet(action.source_net);
+    const auto master = physical.library().cellMasterStorage().findCellMaster(action.master);
     if (action.action_id.empty() || !ids.emplace(action.action_id, plans.size()).second || !net
         || (netlist.net(net).flags & DesignNetFlag::kMustJoin) || !master || action.sink_pins.empty() || action.instance_name.empty()
-        || !instance_names.insert(action.instance_name).second || physical.findInstance(action.instance_name) || action.net_name.empty()
-        || !net_names.insert(action.net_name).second || physical.findRegularNet(action.net_name)
-        || physical.findSpecialNet(action.net_name))
+        || !instance_names.insert(action.instance_name).second || netlist.findInstance(action.instance_name) || action.net_name.empty()
+        || !net_names.insert(action.net_name).second || netlist.findRegularNet(action.net_name)
+        || netlist.findSpecialNet(action.net_name))
       throw std::invalid_argument("invalid buffer action " + action.action_id);
-    const auto input = physical.findMasterTerm(master, action.input_pin);
-    const auto output = physical.findMasterTerm(master, action.output_pin);
+    const auto input = physical.library().masterTermStorage().findMasterTerm(master, action.input_pin);
+    const auto output = physical.library().masterTermStorage().findMasterTerm(master, action.output_pin);
     if (!input || !output || physical.masterTerm(input).direction != LibraryMasterTermDirection::kInput
         || physical.masterTerm(output).direction != LibraryMasterTermDirection::kOutput)
       throw std::invalid_argument("invalid buffer input or output terminal");
@@ -219,16 +219,16 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
     for (const auto& sink : action.sink_pins) {
       if (!sinks.insert(sink).second)
         throw std::invalid_argument("duplicate buffer sink " + sink);
-      if (const auto id = physical.findBlockTerm(sink);
-          id && netlist.blockTerm(id).net == net && netlist.blockTerm(id).direction == DesignIoPinDirection::kOutput) {
+      if (const auto id = netlist.findBlockTerm(sink);
+          id && netlist.blockTerm(id).net == net && netlist.blockTerm(id).direction == DesignBlockTermDirection::kOutput) {
         plan.sinks.emplace_back(id);
         continue;
       }
       const auto separator = sink.find_last_of(":/");
       if (separator == std::string::npos)
         throw std::invalid_argument("unknown buffer sink " + sink);
-      const auto inst = physical.findInstance(sink.substr(0, separator));
-      const auto terminal = inst ? physical.findInstanceTerm(inst, sink.substr(separator + 1)) : DesignInstanceTermId{};
+      const auto inst = netlist.findInstance(sink.substr(0, separator));
+      const auto terminal = inst ? netlist.findInstanceTerm(inst, sink.substr(separator + 1)) : DesignInstanceTermId{};
       if (!terminal || physical.instanceTerm(terminal).net != net
           || physical.masterTerm(physical.instanceTerm(terminal).master_term).direction != LibraryMasterTermDirection::kInput)
         throw std::invalid_argument("buffer sink is outside its source net " + sink);
@@ -312,8 +312,8 @@ std::size_t PlaceSession::applyBufferActions(std::span<const PlaceBufferAction> 
         const auto net = connectivity.createNet({.name = action.net_name, .use = netlist.net(source).use});
         created_nets.push_back(net);
         downstream[i] = net;
-        connectivity.connect(physical.findInstanceTerm(instance, action.input_pin), source);
-        connectivity.connect(physical.findInstanceTerm(instance, action.output_pin), net);
+        connectivity.connect(netlist.findInstanceTerm(instance, action.input_pin), source);
+        connectivity.connect(netlist.findInstanceTerm(instance, action.output_pin), net);
         for (const auto& sink : plan.sinks) {
           reconnect(sink, net);
           moved.emplace_back(sink, source);
