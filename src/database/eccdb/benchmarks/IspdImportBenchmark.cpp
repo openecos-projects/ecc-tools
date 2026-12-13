@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 // Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
-// Import-only half of the ISPD18 test6 OpenDB/EccDB comparison.  The Python
-// runner prepares the repaired LEF once and supplies that exact path here and
-// to OpenDB; keeping the repair outside this executable prevents either
-// backend from silently measuring a different input.
-
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -21,7 +16,7 @@
 #include "design/constraint/model/ConstraintComponents.h"
 #include "design/floorplan/model/FloorplanComponents.h"
 #include "design/netlist/model/NetlistComponents.h"
-#include "design/via/component/ViaComponents.h"
+#include "design/routing/via/ViaComponents.h"
 #include "lef/LefLibraryImporter.h"
 #include "lef/LefTechImporter.h"
 #include "library/LibraryStore.h"
@@ -52,7 +47,7 @@ struct Counts
   uint64_t master_terms = 0;
   uint64_t rows = 0;
   // EccDB retains each DEF TRACKS statement.  A statement can name multiple
-  // layers, so this is the representation-neutral count used against OpenDB.
+  // layers, so count the layer patterns separately.
   uint64_t track_grid_axis_patterns = 0;
   uint64_t track_grids = 0;
   uint64_t instances = 0;
@@ -110,7 +105,7 @@ template <typename Component, typename Registry>
     } else if (argument == "--output") {
       options.output = value(argument);
     } else if (argument == "--help" || argument == "-h") {
-      std::cout << "usage: eccdb_ispd18_import_benchmark --lef REPAIRED_LEF --def DEF [--output JSON]\n";
+      std::cout << "usage: eccdb_ispd18_import_benchmark --lef LEF --def DEF [--output JSON]\n";
       std::exit(0);
     } else {
       throw std::runtime_error("unknown argument: " + std::string(argument));
@@ -148,8 +143,8 @@ template <typename Component, typename Registry>
     result.track_grid_axis_patterns += grid.layers.size();
   });
   result.instances = countComponent<eccdb::DesignInstance>(design_registry);
-  result.instance_pins = design.netlistStorage().instancePinCount();
-  result.io_pins = countComponent<eccdb::DesignIoPin>(design_registry);
+  result.instance_pins = design.netlistStorage().instanceTermCount();
+  result.io_pins = countComponent<eccdb::DesignBlockTerm>(design_registry);
   result.special_nets = countComponent<eccdb::DesignSpecialNet>(design_registry);
   const auto regular_nets = design_registry.view<const eccdb::DesignNet>(entt::exclude<eccdb::DesignSpecialNet>);
   regular_nets.each([&result](const auto, const eccdb::DesignNet&) { ++result.regular_nets; });
