@@ -2,6 +2,8 @@
 
 #include "binary/v3/BinaryV3Writer.h"
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -203,6 +205,11 @@ BinaryV3FileHeader BinaryV3Writer::write(const std::filesystem::path& path, Bina
     }
   }
   header.toc_offset = offset;
+  // ECC parallel STA inspects the fixed header before dispatching a bundle.
+  // Its TOC reader requires this field, but never needs a payload scan.
+  if (domain == BinaryDomainKind::kBundle) {
+    header.header_crc32 = crc32(0, reinterpret_cast<const Bytef*>(&header), offsetof(BinaryV3FileHeader, header_crc32));
+  }
   const auto toc = detail::bytes(std::span<const BinaryV3ChunkEntry>{entries});
   writeBytes(output, toc);
   output.seekp(0);

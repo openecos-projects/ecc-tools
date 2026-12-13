@@ -6,7 +6,7 @@
 
 ## 阶段快照交付边界
 
-Studio 独立锁定原生 Viewer 源码。ECC 的阶段发布端通过新版 ecc-tools Python 绑定转交暂存包给同版 Viewer。几何、LOD 和 PNG 绘制仍归 CXX backend。若单独安装的 ECC 仍携带旧工具，输出的历史 Tech 与 Netlist 块无法打开。ECC 自己的 binary_v3_toc 仍检查旧 CRC 与显示块，不能将可选的复用优化当作当前格式的前置条件。需由 ECC 的发行流程升级依赖，验证完整流程后再分发。仓库内不增加旧格式读取路径。
+Studio 独立锁定原生 Viewer 源码。ECC 的阶段发布端通过新版 ecc-tools Python 绑定转交暂存包给同版 Viewer。几何、LOD 和 PNG 绘制仍归 CXX backend。若单独安装的 ECC 仍携带旧工具，输出的历史 Tech 与 Netlist 块无法打开。ECC 的并行 STA 入口在派发前读取 bundle 的 64 字节头。仅在写 bundle 时填入前 60 字节的 CRC 字段，满足这一入口。ECCDB 与 Viewer 不做 CRC 校验，数据块 CRC 保持为零。旧工作流可选的快照复用要求历史显示块，现行格式走重新发布路径。需由 ECC 的发行流程升级依赖，验证完整流程后再分发。仓库内不增加旧格式读取路径。
 
 ## 2026-12-12 两仓维护范围
 

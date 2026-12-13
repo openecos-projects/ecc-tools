@@ -6,8 +6,9 @@
 """Exercise Python layout queries and native file round trips."""
 
 from pathlib import Path
-from unittest.mock import patch
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zlib import crc32
 
 from ecc_py import eccdb as native
 
@@ -102,6 +103,9 @@ def run(directory: Path) -> None:
     bundle = directory / "stage bundle.edb"
     thumbnail = directory / "stage thumbnail.png"
     database.write_binary(bundle, codec="none")
+    with bundle.open("rb") as stream:
+        header = stream.read(64)
+    assert int.from_bytes(header[60:], "little") == crc32(header[:60])
 
     def render(args, *, env, check):
         assert args == ("viewer path", "--eccdb", bundle, "--write-thumbnail", thumbnail)

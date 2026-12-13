@@ -11,7 +11,8 @@ namespace eccdb::binary_v3 {
 // chunk start. Absent IDs and absent dense indices use all-one bits unless
 // otherwise noted. Symbol 0 is invalid. Reserved fields are written as zero.
 // TOC entries are in ascending file-offset order and the TOC ends at EOF.
-// The former header and chunk CRC slots are reserved and written as zero.
+// Bundle writers populate the 60-byte header prefix CRC for the ECC STA dispatcher.
+// Chunk CRCs remain zero. Native readers ignore both fields.
 // The legacy self-hash fields are retained for format compatibility.
 // Dependency hashes are XXH3-128 low64 of the raw Tech rules chunk and the
 // raw Library masters archive range. These are independent of the codec.
