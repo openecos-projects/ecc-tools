@@ -6,11 +6,21 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <streambuf>
 #include <utility>
 
 namespace eccdb::io_detail {
+
+inline gzFile openGzip(const std::filesystem::path& path, const char* mode)
+{
+#ifdef _WIN32
+  return gzopen_w(path.c_str(), mode);
+#else
+  return gzopen(path.c_str(), mode);
+#endif
+}
 
 class GzipOutputBuffer : public std::streambuf
 {

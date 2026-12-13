@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <stdexcept>
 
+#include "detail/PathIO.h"
 #include "lef/detail/LefParserMutex.h"
 
 namespace eccdb::lef_detail {
@@ -68,14 +69,15 @@ void parseLefFiles(std::span<const std::filesystem::path> files, TechImport* tec
       throw std::invalid_argument("LEF path must not be empty");
     }
 
+    const auto filename = path.string();
     ParserSession session(tech != nullptr, library != nullptr);
-    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "r"), &std::fclose);
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(io_detail::openTextInput(path), &std::fclose);
     if (!file) {
       throw std::runtime_error("cannot open LEF file: " + path.string());
     }
 
     const auto start = std::chrono::steady_clock::now();
-    const auto result = lefrRead(file.get(), path.c_str(), &parser);
+    const auto result = lefrRead(file.get(), filename.c_str(), &parser);
     if (timing != nullptr) {
       timing->parser_microseconds
           += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());

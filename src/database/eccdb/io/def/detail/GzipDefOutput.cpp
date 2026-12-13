@@ -3,7 +3,13 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 #include <zlib.h>
 
 #ifdef __linux__
@@ -82,7 +88,7 @@ class FileDescriptor
   throw std::system_error(error, std::generic_category(), action + path.string());
 }
 
-int openTemporaryFile(const fs::path& destination, mode_t mode, fs::path& temporary)
+int openTemporaryFile(const fs::path& destination, [[maybe_unused]] int mode, fs::path& temporary)
 {
   constexpr int max_attempts = 64;
   static std::atomic<unsigned long> sequence{0};
@@ -92,7 +98,11 @@ int openTemporaryFile(const fs::path& destination, mode_t mode, fs::path& tempor
   for (int attempt = 0; attempt < max_attempts; ++attempt) {
     const auto number = sequence.fetch_add(1, std::memory_order_relaxed);
     temporary = parent / (prefix + std::to_string(number) + "." + std::to_string(random()));
+#ifdef _WIN32
+    const int fd = ::_wopen(temporary.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+#else
     const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+#endif
     if (fd != -1) {
       return fd;
     }
@@ -163,6 +173,7 @@ void rejectUnsupportedAclXattrs(const fs::path& destination, int existing_fd)
 }
 #endif
 
+#ifndef _WIN32
 void copyAccessControls(const fs::path& destination, int existing_fd, int fd)
 {
   struct stat dest_stat;
@@ -193,6 +204,7 @@ void copyAccessControls(const fs::path& destination, int existing_fd, int fd)
     throwFileError("cannot preserve permissions of gzip DEF output: ", destination);
   }
 }
+#endif
 
 }  // namespace
 
@@ -203,7 +215,7 @@ void writeGzipDef(const DefDesignExporter& exporter, const fs::path& path)
   const auto target_status = is_symlink ? fs::status(path) : link_status;
   const bool replacing = fs::exists(target_status);
   if (replacing && !fs::is_regular_file(target_status)) {
-    writeGzipStream(exporter, path, gzopen(path.c_str(), "wb"));
+    writeGzipStream(exporter, path, io_detail::openGzip(path, "wb"));
     return;
   }
 
@@ -211,30 +223,48 @@ void writeGzipDef(const DefDesignExporter& exporter, const fs::path& path)
   if (is_symlink) {
     destination = replacing ? fs::canonical(path) : resolveDanglingTarget(path);
   }
+#ifndef _WIN32
   FileDescriptor existing_fd(replacing ? ::open(destination.c_str(), O_WRONLY | O_CLOEXEC) : -1);
   if (replacing && existing_fd.get() == -1) {
     throwFileError("cannot open gzip DEF output for writing: ", destination);
   }
+#endif
   fs::path temporary;
   FileDescriptor output_fd(openTemporaryFile(destination, replacing ? 0600 : 0666, temporary));
   try {
     {
+#ifndef _WIN32
       FileDescriptor access_fd(replacing ? ::fcntl(output_fd.get(), F_DUPFD_CLOEXEC, 0) : -1);
       if (replacing && access_fd.get() == -1) {
         throwFileError("cannot duplicate temporary gzip DEF output for ", destination);
       }
+#endif
       gzFile file = gzdopen(output_fd.get(), "wb");
       if (file != nullptr) {
         output_fd.release();  // zlib closes the descriptor.
       }
       writeGzipStream(exporter, path, file);
+#ifndef _WIN32
       if (replacing) {
         copyAccessControls(destination, existing_fd.get(), access_fd.get());
       }
+#endif
     }
+#ifdef _WIN32
+    // ReplaceFileW preserves the original file's ACL on a successful replacement.
+    if (replacing) {
+      if (!::ReplaceFileW(destination.c_str(), temporary.c_str(), nullptr, 0, nullptr, nullptr)) {
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "cannot replace gzip DEF output");
+      }
+    } else {
+      fs::rename(temporary, destination);
+    }
+#else
     fs::rename(temporary, destination);
+#endif
   } catch (...) {
-    ::unlink(temporary.c_str());
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
     throw;
   }
 }

@@ -296,7 +296,7 @@ void VerilogNetlistExporter::write(const std::filesystem::path& path, const Desi
                                    const VerilogExportOptions& options)
 {
   if (path.extension() == ".gz") {
-    const auto file = gzopen(path.c_str(), "wb");
+    const auto file = io_detail::openGzip(path, "wb");
     if (!file) {
       throw std::runtime_error("cannot open gzip Verilog output: " + path.string());
     }

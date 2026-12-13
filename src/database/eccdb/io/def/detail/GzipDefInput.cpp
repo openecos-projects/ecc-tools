@@ -9,20 +9,23 @@
 #include <stdexcept>
 
 #include "def/detail/GzipDef.h"
+#include "detail/GzipStreamBuf.h"
+#include "detail/PathIO.h"
 #include "defrReader.hpp"
 
 namespace eccdb::def_detail {
 
 int readDefFile(const std::filesystem::path& path, void* user_data)
 {
+  const auto filename = path.string();
   if (!hasGzipExtension(path)) {
-    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "r"), std::fclose);
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(io_detail::openTextInput(path), std::fclose);
     if (!file)
       throw std::runtime_error("cannot open DEF file: " + path.string());
-    return defrRead(file.get(), path.c_str(), user_data, 1);
+    return defrRead(file.get(), filename.c_str(), user_data, 1);
   }
 
-  std::unique_ptr<gzFile_s, decltype(&gzclose)> file(gzopen(path.c_str(), "rb"), gzclose);
+  std::unique_ptr<gzFile_s, decltype(&gzclose)> file(io_detail::openGzip(path, "rb"), gzclose);
   if (!file)
     throw std::runtime_error("cannot open gzip DEF file: " + path.string());
 
@@ -36,7 +39,7 @@ int readDefFile(const std::filesystem::path& path, void* user_data)
     {
       ~ReadFunctionGuard() { defrUnsetReadFunction(); }
     } guard;
-    result = defrRead(reinterpret_cast<FILE*>(file.get()), path.c_str(), user_data, 1);
+    result = defrRead(reinterpret_cast<FILE*>(file.get()), filename.c_str(), user_data, 1);
   }
 
   // SI2 can stop at END DESIGN before zlib has checked the gzip trailer.
