@@ -696,6 +696,45 @@ int test_pg_connectivity()
          }
          expect(open_shape_counts == std::vector<size_t>({6, 1, 1}), "shared global component shapes were duplicated across PG opens");
        }},
+      {"report_bounds_large_pg_short_and_summarizes_non_routing_supply",
+       [] {
+         auto& def_nets = LVSDM.getDatabase().get_def_data().get_net_map();
+         def_nets["sig_hit"] = makeNet({"U1/A"});
+         graph().get_non_routing_supply_pin_net_map()["U1/VNW"] = "VDD";
+         graph().get_non_routing_supply_pin_net_map()["U2/VNW"] = "VDD";
+         graph().get_non_routing_supply_pin_net_map()["U1/VPW"] = "VSS";
+         terminal("VSS", "ISLAND/VSS", makeRoutingShape(9, 898, 100, 901, 110));
+         supplies();
+         // Build a large VSS grid (400 shapes) plus 1 signal wire intersecting only one VSS stripe.
+         for (int i = 0; i < 400; ++i) {
+           wire("VSS", makeRoutingShape(9, 100 + i * 2, 100, 103 + i * 2, 110));
+         }
+         auto& sig = graph().getOrCreateNetRoutingGraph("sig_hit");
+         sig.set_driver_terminal_name("U1/A");
+         sig.get_routing_shape_list() = {makeRoutingShape(9, 101, 102, 102, 108)};
+         sig.get_terminal_shape_idx_map()["U1/A"] = {0};
+         sig.set_terminal_routing_shape_num(1);
+         check(0, 1, 1);
+         expectReport("Power VSS", 1, 1, 0, 1);
+         expectReport("Routing", 0, 0, 1, 1);
+         auto report = nlohmann::json::parse(getFileContent(std::filesystem::current_path() / "test_lvs_flow_output" / "pg_connectivity" / "ilvs.json"));
+         expect(!report.contains("non_routing_supply_terminals"), "raw non_routing_supply_terminals map should not be emitted");
+         expect(report.at("non_routing_supply_summary").at("total") == 3, "wrong non_routing_supply_summary total");
+         expect(report.at("non_routing_supply_summary").at("by_net").at("VDD") == 2, "wrong by_net VDD count");
+         expect(report.at("non_routing_supply_summary").at("by_pin").at("VNW") == 2, "wrong by_pin VNW count");
+         auto short_v = std::find_if(report.at("violations").begin(), report.at("violations").end(),
+                                     [](const auto& violation) { return violation.at("type") == "RoutingShort"; });
+         expect(short_v != report.at("violations").end(), "missing RoutingShort violation");
+         // Shorts use the clustered contact marker. The open retains the bounded global component.
+         expect(short_v->at("shapes_truncated") == false && short_v->at("total_shape_count") == 1, "expected one complete short marker");
+         expect(short_v->at("shapes").size() == 1 && short_v->at("bbox") == nlohmann::json::array({101, 102, 102, 108}),
+                "short marker should be local to the signal contact");
+         auto open = std::find_if(report.at("violations").begin(), report.at("violations").end(),
+                                  [](const auto& violation) { return violation.at("type") == "PowerOpenVSS"; });
+         expect(open != report.at("violations").end(), "missing PowerOpenVSS violation");
+         expect(open->at("shapes_truncated") == true && open->at("total_shape_count") == 402, "expected full grid, terminal and signal count");
+         expect(open->at("shapes").size() == 256, "large island should use the bounded shape budget");
+       }},
   };
   int failed = 0;
   std::map<std::string, OpenGroups> single_thread_groups;

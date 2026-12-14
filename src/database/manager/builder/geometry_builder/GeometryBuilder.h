@@ -21,6 +21,8 @@ class IdbSpecialNet;
 
 namespace ecc::geometry {
 
+const char* special_net_kind(idb::IdbSpecialNet& net);
+
 struct GeometryBuildResult
 {
   uint64_t shape_count = 0;

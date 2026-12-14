@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -1481,6 +1482,7 @@ void test_geometry_builder_syncs_regular_net_updates_and_adds_segments()
   segment->add_point(0, 50);
   segment->add_point(20, 50);
 
+  wire->set_wire_state(idb::IdbWiringStatement::kFixed);
   GeometryStore store;
   GeometryBuilder builder;
   builder.rebuild_from_design(design, layout, store);
@@ -1488,6 +1490,9 @@ void test_geometry_builder_syncs_regular_net_updates_and_adds_segments()
   const ShapeId original_shape = find_shape_by_owner_path(store, OwnerType::kNetWireSegment, 102, 0, 0);
   assert(original_shape != 0);
 
+  assert(store.find_shape(original_shape)->flags == 2);
+  segment->set_manual_edit();
+  wire->set_wire_state(idb::IdbWiringStatement::kCover);
   store.clear_delta_events();
   segment->get_point_start()->set_xy(10, 70);
   segment->get_point_second()->set_xy(30, 70);
@@ -1508,6 +1513,7 @@ void test_geometry_builder_syncs_regular_net_updates_and_adds_segments()
 
   const ShapeRecord* updated_record = store.find_shape(original_shape);
   assert(updated_record != nullptr);
+  assert(updated_record->flags == 131);
   assert(updated_record->version == 2);
   assert(updated_record->bbox.lx == 8);
   assert(updated_record->bbox.ly == 68);
@@ -1525,6 +1531,11 @@ void test_geometry_builder_syncs_regular_net_updates_and_adds_segments()
   assert(store.delta_events()[0].shape_id == original_shape);
   assert(store.delta_events()[1].op == GeometryDeltaOp::kInsert);
   assert(store.delta_events()[1].shape_id == added_shape);
+
+  wire->set_wire_state(idb::IdbWiringStatement::kNoShield);
+  const auto status_sync = builder.sync_net(design, *net, store);
+  assert(status_sync.ok && status_sync.updated_shape_count == 2);
+  assert(store.find_shape(original_shape)->flags == 132);
 }
 
 void test_geometry_builder_syncs_regular_net_deletes_removed_segments()
@@ -1627,12 +1638,18 @@ void test_geometry_builder_syncs_regular_net_vias_incrementally()
   moved_via->set_coordinate(100, 200);
   moved_segment->set_via(moved_via);
 
+  wire->set_wire_state(idb::IdbWiringStatement::kRouted);
   GeometryStore store;
   GeometryBuilder builder;
   builder.rebuild_from_design(design, layout, store);
 
   const std::vector<ShapeId> initial_via_shapes = store.query_owner_name("n_sync_via");
   assert(initial_via_shapes.size() == 3);
+  for (auto id : initial_via_shapes) {
+    assert(store.find_shape(id)->flags == 1);
+  }
+  moved_segment->set_manual_edit();
+  wire->set_wire_state(idb::IdbWiringStatement::kFixed);
   const OwnerRef via_owner = store.owner_of(initial_via_shapes[0]);
   assert(via_owner.type == OwnerType::kVia);
 
@@ -1662,6 +1679,9 @@ void test_geometry_builder_syncs_regular_net_vias_incrementally()
 
   const ShapeRecord* moved_record = store.find_shape(moved_shape);
   assert(moved_record != nullptr);
+  for (auto id : initial_via_shapes) {
+    assert(store.find_shape(id)->flags == 130);
+  }
   assert(moved_record->version == 2);
   assert(moved_record->layer_id == 12);
   assert(moved_record->bbox.lx == 118);
@@ -1695,6 +1715,7 @@ void test_geometry_builder_syncs_special_net_updates_and_adds_segments()
   segment->add_point(100, 40);
   segment->set_bounding_box();
 
+  wire->set_wire_state(idb::IdbWiringStatement::kFixed);
   GeometryStore store;
   GeometryBuilder builder;
   builder.rebuild_from_design(design, layout, store);
@@ -1702,6 +1723,9 @@ void test_geometry_builder_syncs_special_net_updates_and_adds_segments()
   const ShapeId original_shape = find_shape_by_owner_path(store, OwnerType::kSpecialWireSegment, 0, 0, 0);
   assert(original_shape != 0);
 
+  assert(store.find_shape(original_shape)->flags == 34);
+  segment->set_manual_edit();
+  wire->set_wire_state(idb::IdbWiringStatement::kCover);
   store.clear_delta_events();
   segment->get_point_start()->set_xy(110, 20);
   segment->get_point_second()->set_xy(110, 50);
@@ -1723,6 +1747,7 @@ void test_geometry_builder_syncs_special_net_updates_and_adds_segments()
 
   const ShapeRecord* updated_record = store.find_shape(original_shape);
   assert(updated_record != nullptr);
+  assert(updated_record->flags == 163);
   assert(updated_record->version == 2);
   assert(updated_record->bbox.lx == 107);
   assert(updated_record->bbox.ly == 20);
@@ -1733,6 +1758,27 @@ void test_geometry_builder_syncs_special_net_updates_and_adds_segments()
   assert(added_shape != 0);
   assert(store.find_shape(added_shape)->bbox.lx == 197);
   assert(store.find_shape(added_shape)->bbox.hy == 30);
+
+  wire->set_wire_state(idb::IdbWiringStatement::kNoShield);
+  const auto status_sync = builder.sync_special_net(design, *special_net, store);
+  assert(status_sync.ok && status_sync.updated_shape_count == 2);
+  assert(store.find_shape(original_shape)->flags == 164);
+
+  using Kind = idb::IdbWireShapeType;
+  const Kind kinds[] = {Kind::kNone,   Kind::kRing,     Kind::kPadRing,   Kind::kBlockRing,    Kind::kStripe,  Kind::kFollowPin,
+                        Kind::kIoWire, Kind::kCoreWire, Kind::kBlockWire, Kind::kBlockageWire, Kind::kFillWire};
+  segment->set_manual_edit(false);
+  wire->set_wire_state(idb::IdbWiringStatement::kNone);
+  for (uint16_t i = 0; i < std::size(kinds); ++i) {
+    segment->set_shape_type(kinds[i]);
+    const auto flags_sync = builder.sync_special_net(design, *special_net, store);
+    assert(flags_sync.ok);
+    assert(store.find_shape(original_shape)->flags == i << 3);
+  }
+  segment->set_shape_type(Kind::kDrcFill);
+  const auto unknown_sync = builder.sync_special_net(design, *special_net, store);
+  assert(unknown_sync.ok);
+  assert(store.find_shape(original_shape)->flags == 0);
 }
 
 void test_geometry_builder_syncs_special_net_vias_incrementally()
@@ -1784,12 +1830,19 @@ void test_geometry_builder_syncs_special_net_vias_incrementally()
   moved_segment->set_via(moved_via);
   moved_segment->set_bounding_box();
 
+  moved_segment->set_shape_type(idb::IdbWireShapeType::kFollowPin);
+  wire->set_wire_state(idb::IdbWiringStatement::kRouted);
   GeometryStore store;
   GeometryBuilder builder;
   builder.rebuild_from_design(design, layout, store);
 
   const std::vector<ShapeId> initial_via_shapes = store.query_owner_name("VSS_SYNC_VIA");
   assert(initial_via_shapes.size() == 3);
+  for (auto id : initial_via_shapes) {
+    assert(store.find_shape(id)->flags == 41);
+  }
+  moved_segment->set_manual_edit();
+  wire->set_wire_state(idb::IdbWiringStatement::kFixed);
   const OwnerRef via_owner = store.owner_of(initial_via_shapes[0]);
   assert(via_owner.type == OwnerType::kVia);
 
@@ -1821,6 +1874,9 @@ void test_geometry_builder_syncs_special_net_vias_incrementally()
 
   const ShapeRecord* moved_record = store.find_shape(moved_shape);
   assert(moved_record != nullptr);
+  for (auto id : initial_via_shapes) {
+    assert(store.find_shape(id)->flags == 170);
+  }
   assert(moved_record->version == 2);
   assert(moved_record->layer_id == 12);
   assert(moved_record->bbox.lx == 118);
@@ -2370,10 +2426,18 @@ void test_geometry_builder_rebuilds_wire_vias_and_instance_obs_shapes()
   instance->set_status_placed();
   instance->set_coodinate(1000, 2000);
 
+  // An export may also be used for a read-only edit preview.
+  // Leave the IDB's cached obstruction list deliberately empty.
+  for (auto* cached_shape : instance->get_obs_box_list()) {
+    delete cached_shape;
+  }
+  instance->get_obs_box_list().clear();
+
   GeometryStore store;
   GeometryBuilder builder;
   const GeometryBuildResult result = builder.rebuild_from_design(design, layout, store);
 
+  assert(instance->get_obs_box_list().empty());
   const std::map<OwnerType, uint64_t> owner_counts = store.count_alive_shapes_by_owner_type();
   assert(owner_counts.contains(OwnerType::kVia));
   assert(owner_counts.at(OwnerType::kVia) == 9);
@@ -3461,19 +3525,34 @@ void test_geometry_snapshot_writer_writes_manifest_and_core_binary_files()
   assert(grid_manifest.find("type\tindex\tdirection\tstart\tstep\tcount\twidth\tlayers") != std::string::npos);
   assert(grid_manifest.find("track\t0\tx\t100\t200\t4\t2\tM1,M2") != std::string::npos);
 
-  const std::string connectivity_manifest = read_text_file(std::filesystem::path(connectivity_path).replace_extension(".txt"));
+  assert(!std::filesystem::exists(std::filesystem::path(connectivity_path).replace_extension(".txt")));
+  assert(!std::filesystem::exists(std::filesystem::path(nets_path).replace_extension(".txt")));
+  assert(!std::filesystem::exists(std::filesystem::path(buses_path).replace_extension(".txt")));
+  assert(!std::filesystem::exists(std::filesystem::path(groups_path).replace_extension(".txt")));
+
+  const std::filesystem::path output_dir_with_text = output_dir / "with_text";
+  auto text_write_options = write_options;
+  text_write_options.output_dir = output_dir_with_text;
+  setenv("ECC_GEOMETRY_EXPORT_TEXT", "1", 1);
+  const SnapshotWriteResult text_result = writer.write(store, text_write_options);
+  unsetenv("ECC_GEOMETRY_EXPORT_TEXT");
+  assert(text_result.ok);
+  const std::filesystem::path text_manifest_path = output_dir_with_text / "geometry.manifest";
+  const auto text_snapshot_path = [&](const std::string& key) { return output_dir_with_text / manifest_value(text_manifest_path, key); };
+  const std::string connectivity_manifest
+      = read_text_file(std::filesystem::path(text_snapshot_path("connectivity")).replace_extension(".txt"));
   assert(connectivity_manifest.find("net\tkind\tendpoint_type\tinstance\tpin\tmaster") != std::string::npos);
   assert(connectivity_manifest.find("clk\tclock\tinstance\tu0\tA\tINVX1") != std::string::npos);
 
-  const std::string nets_manifest = read_text_file(std::filesystem::path(nets_path).replace_extension(".txt"));
+  const std::string nets_manifest = read_text_file(std::filesystem::path(text_snapshot_path("nets")).replace_extension(".txt"));
   assert(nets_manifest.find("name\tkind") != std::string::npos);
   assert(nets_manifest.find("clk\tclock") != std::string::npos);
 
-  const std::string bus_manifest = read_text_file(std::filesystem::path(buses_path).replace_extension(".txt"));
+  const std::string bus_manifest = read_text_file(std::filesystem::path(text_snapshot_path("buses")).replace_extension(".txt"));
   assert(bus_manifest.find("name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins") != std::string::npos);
   assert(bus_manifest.find("data\tnet\t7\t0\t2\t1\tdata[0],data[1]\tDATA_IN") != std::string::npos);
 
-  const std::string group_manifest = read_text_file(std::filesystem::path(groups_path).replace_extension(".txt"));
+  const std::string group_manifest = read_text_file(std::filesystem::path(text_snapshot_path("groups")).replace_extension(".txt"));
   assert(group_manifest.find("name\tregion\tinstance_count\tinstances") != std::string::npos);
   assert(group_manifest.find("cluster0\tregion0\t2\tu0,u1") != std::string::npos);
 
@@ -3641,10 +3720,17 @@ void test_geometry_builder_collects_site_and_master_metadata()
   assert(connectivity[1].net_kind == "clock");
   assert(connectivity[1].pin_name == "clk_in");
 
-  const std::vector<GeometryNetMetadata> nets = builder.collect_net_metadata(design);
-  assert(nets.size() == 1);
-  assert(nets[0].name == "clk");
-  assert(nets[0].kind == "clock");
+  design.createOrFindSpecialNet("rail1", idb::IdbConnectType::kGround);
+  design.createOrFindSpecialNet("GND_OVERRIDE", idb::IdbConnectType::kPower);
+  design.createOrFindSpecialNet("analog_VsS");
+  design.createOrFindSpecialNet("rail2");
+  const auto nets = builder.collect_net_metadata(design);
+  assert(nets.size() == 5);
+  assert(nets[0].name == "GND_OVERRIDE" && nets[0].kind == "power");
+  assert(nets[1].name == "analog_VsS" && nets[1].kind == "ground");
+  assert(nets[2].name == "clk" && nets[2].kind == "clock");
+  assert(nets[3].name == "rail1" && nets[3].kind == "ground");
+  assert(nets[4].name == "rail2" && nets[4].kind == "power");
 
   const std::vector<GeometryBusMetadata> buses = builder.collect_bus_metadata(design);
   assert(buses.size() == 1);
@@ -3742,9 +3828,18 @@ void test_geometry_snapshot_writer_publishes_hierarchical_drc_in_same_epoch()
       GeometryDrcViolation{Rect32{50, 60, 70, 80}, {}, {}, 0});
 
   GeometrySnapshotWriter writer;
+  unsetenv("ECC_GEOMETRY_EXPORT_TEXT");
+  const SnapshotWriteResult default_write = writer.write(store, options);
+  assert(default_write.ok);
+  const std::filesystem::path manifest = output_dir / "geometry.manifest";
+  const std::string default_drc_path = manifest_value(manifest, "drc");
+  assert(!default_drc_path.empty());
+  assert(std::filesystem::exists(output_dir / default_drc_path));
+  assert(!std::filesystem::exists(std::filesystem::path(output_dir / default_drc_path).replace_extension(".json")));
+
+  setenv("ECC_GEOMETRY_EXPORT_TEXT", "1", 1);
   const SnapshotWriteResult first = writer.write(store, options);
   assert(first.ok);
-  const std::filesystem::path manifest = output_dir / "geometry.manifest";
   const std::string drc_path = manifest_value(manifest, "drc");
   assert(!drc_path.empty());
   const std::filesystem::path first_drc = output_dir / drc_path;
@@ -3766,6 +3861,7 @@ void test_geometry_snapshot_writer_publishes_hierarchical_drc_in_same_epoch()
   SnapshotWriteOptions empty_options{output_dir};
   empty_options.drc.emplace();
   const SnapshotWriteResult third = writer.write(store, empty_options);
+  unsetenv("ECC_GEOMETRY_EXPORT_TEXT");
   assert(third.ok);
   const auto empty_json = nlohmann::json::parse(
       read_text_file(std::filesystem::path(output_dir / manifest_value(manifest, "drc")).replace_extension(".json")));
