@@ -4,6 +4,7 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include "def/DefDesignExporter.h"
+#include "def/detail/DefPropertyNumber.h"
 #include "def/detail/GzipDef.h"
 
 #include <algorithm>
@@ -513,12 +514,6 @@ inline void writeObjectProperties(DefTextOutput& output, const DesignStore& desi
 inline void writePropertyDefinitions(DefTextOutput& output, const std::vector<DesignPropertyDefinition>& properties)
 {
   if (properties.empty()) return;
-  const auto number = [&](double value) {
-    char buffer[64];
-    const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general);
-    if (formatted.ec != std::errc{}) throw std::runtime_error("failed to format DEF property definition number");
-    output << std::string_view(buffer, formatted.ptr - buffer);
-  };
   output << "PROPERTYDEFINITIONS\n";
   for (const auto& property : properties) {
     output << "  " << property.object_type << ' ' << property.name << ' ';
@@ -526,15 +521,9 @@ inline void writePropertyDefinitions(DefTextOutput& output, const std::vector<De
     if (property.type == DesignPropertyType::kReal) output << "REAL";
     if (property.type == DesignPropertyType::kString) output << (property.name_map_string ? "NAMEMAPSTRING" : "STRING");
     if (property.range) {
-      output << " RANGE ";
-      number(property.range->first);
-      output << ' ';
-      number(property.range->second);
+      output << " RANGE " << formatPropertyNumber(property.range->first) << ' ' << formatPropertyNumber(property.range->second);
     }
-    if (property.number) {
-      output << ' ';
-      number(*property.number);
-    }
+    if (property.number) output << ' ' << formatPropertyNumber(*property.number);
     if (property.text) {
       output << ' ';
       if (property.name_map_string) output << *property.text;

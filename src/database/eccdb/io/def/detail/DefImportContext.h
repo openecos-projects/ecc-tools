@@ -4,12 +4,12 @@
 // Copyright (c) 2023-2025 Peng Cheng Laboratory; Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences; Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include "def/DefDesignImporter.h"
+#include "def/detail/DefPropertyNumber.h"
 #include "def/detail/GzipDef.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <deque>
@@ -199,8 +199,7 @@ inline DesignPropertyType propertyType(char parser_type, std::string_view value)
   if (value.empty()) return DesignPropertyType::kString;
   if (value.front() == '+') value.remove_prefix(1);
   double number = 0;
-  const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
-  if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return DesignPropertyType::kString;
+  if (!parsePropertyNumber(value, number)) return DesignPropertyType::kString;
   return value.find_first_of(".eE") == std::string_view::npos ? DesignPropertyType::kInteger : DesignPropertyType::kReal;
 }
 
@@ -212,13 +211,7 @@ std::vector<DesignProperty> readProperties(const Source& source)
   for (int i = 0; i < source.numProps(); ++i) {
     std::string value = source.propValue(i);
     auto type = propertyType(source.propType(i), value);
-    if (source.propIsNumber(i)) {
-      char buffer[64];
-      const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), source.propNumber(i),
-                                           std::chars_format::general);
-      if (formatted.ec != std::errc{}) throw std::runtime_error("invalid DEF property number");
-      value.assign(buffer, formatted.ptr);
-    }
+    if (source.propIsNumber(i)) value = formatPropertyNumber(source.propNumber(i));
     properties.push_back({requiredText(source.propName(i), "PROPERTY name"), std::move(value), type});
   }
   return properties;
