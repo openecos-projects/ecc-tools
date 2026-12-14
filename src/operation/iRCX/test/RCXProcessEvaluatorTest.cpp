@@ -563,6 +563,25 @@ int main()
          const auto expansion = parse("CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12 ETCH=-.02}");
          rejects([&] { return evaluateWireGeometry(expansion.conductors[0], {.2, .01, .01}, ProcessEffectType::kResistance); });
        }},
+      {"negative capacitive etch clamps same-net jog contact while rejecting different-net overlap",
+       [] {
+         const auto model = parse("metal MET2 { Thickness .21 Resistance .0653 CAPACITIVE_ONLY_ETCH -.009 }");
+         const auto* conductor = &model.conductors[0];
+         // 5nm drawn gap between two 100nm wires closes under -0.009um total capacitive etch (width -> 109nm).
+         const std::vector<WireGeometryInput> different_nets{
+             {conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{1}},
+             {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{2}}};
+         rejects([&] { return evaluateWireEtchProfiles(different_nets, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar); });
+         const std::vector<WireGeometryInput> same_net{
+             {conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{42}},
+             {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{42}}};
+         const auto profiles = checked(evaluateWireEtchProfiles(same_net, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar));
+         near(profiles[0][0].geometry.width, .109);
+         near(profiles[0][0].upper_spacing, 0.0);
+         near(profiles[1][0].lower_spacing, 0.0);
+         if (const auto valid = validateWireGeometryProfiles(same_net, profiles, ProcessEffectType::kCapacitance); !valid)
+           throw std::runtime_error(valid.error);
+       }},
   };
   return ircx::test::runTests(tests);
 }
