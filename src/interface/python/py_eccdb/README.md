@@ -124,12 +124,9 @@ Use `load_mask="native_design"` for a mutable design session with Tech, Library,
 and analysis packs. This mode skips archived Render and Overview chunks. Use
 `load_mask="global_only"` with `info()` for a bundle's name, units, and counts.
 
-For ECC stage publication, call `db.render_thumbnail_png(new_path, 1024, 1024)`
-immediately after `db.write_binary(bundle)`. The Python adapter passes that
-staged bundle to the executable in `ECOS_CHIP_VIEWER_BIN` or to
-`chip-viewer-native` on PATH. The renderer belongs to Studio. A missing
-bundle, changed design revision, existing output, or viewer failure aborts
-publication. ECC owns the staging directory and publishes both files together.
+ECC owns stage publication. It passes the staged design directly to
+`chip-viewer-native --eccdb <bundle> --write-thumbnail <png>` when a preview
+is requested and a viewer is available. The database only writes the bundle.
 
 Use the same database for tooling, inspection, placement, and geometry:
 

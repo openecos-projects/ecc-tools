@@ -606,28 +606,27 @@ flowchart LR
 
 ### 阶段缩略图发布
 
-下面描述调用 Viewer 的发布契约。独立安装的 ECC 运行时可能仍使用它配套的 Python SDK 渲染，不能据此认定上游已切换。
+ECC 持有暂存目录。Viewer 对同一份待发布设计生成图片。
 
 ```mermaid
 sequenceDiagram
-    participant Studio as Studio ECC 阶段
+    participant ECC as ECC 阶段
     participant Archive as ECCDB v3
     participant Viewer as ChipViewer CXX backend
-    Studio->>Archive: 保存暂存权威设计
-    participant SDK as ecc-tools Python 绑定
-    Studio->>SDK: render_thumbnail_png(临时路径, 1024, 1024)
-    SDK->>Viewer: --eccdb 暂存包 --write-thumbnail 临时路径
-    Viewer->>Archive: 读取同一份暂存设计
-    Viewer->>Viewer: 计算占用格并生成 PNG
-    alt PNG 写出成功
-        Viewer-->>SDK: 退出成功
-        SDK-->>Studio: PNG 已写出
-        Studio->>Studio: 发布 v3 与 PNG
-    else 渲染失败
-        Viewer-->>SDK: 返回错误
-        SDK-->>Studio: 发布失败
-        Studio->>Studio: 清理此次暂存并保留上次产物
+    ECC->>Archive: 写入或复制暂存设计
+    alt 有匹配的上游缩略图
+        ECC->>ECC: 校对来源并复制图片
+    else 可用或显式配置了 Viewer
+        ECC->>Viewer: --eccdb 暂存包 --write-thumbnail 临时路径
+        Viewer->>Archive: 读取同一份暂存设计
+        Viewer-->>ECC: 返回渲染结果
+        break 进程失败或没有写出 PNG
+            ECC->>ECC: 放弃暂存并保留上次产物
+        end
+    else 独立 CLI 没有安装 Viewer
+        ECC->>ECC: 标记旧图片待删除
     end
+    ECC->>ECC: 成组发布快照和图片变更
 ```
 
 ## 目标 Studio 保存与 revision 冲突

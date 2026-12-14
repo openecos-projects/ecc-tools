@@ -7,8 +7,6 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
-from zlib import crc32
 
 from ecc_py import eccdb as native
 
@@ -101,30 +99,8 @@ def run(directory: Path) -> None:
 
     check_layout(database)
     bundle = directory / "stage bundle.edb"
-    thumbnail = directory / "stage thumbnail.png"
     database.write_binary(bundle, codec="none")
-    with bundle.open("rb") as stream:
-        header = stream.read(64)
-    assert int.from_bytes(header[60:], "little") == crc32(header[:60])
-
-    def render(args, *, env, check):
-        assert args == ("viewer path", "--eccdb", bundle, "--write-thumbnail", thumbnail)
-        assert env["ECOS_CHIP_VIEWER_CACHE_DIR"] == "" and "LD_LIBRARY_PATH" not in env
-        assert check
-        thumbnail.write_bytes(b"preview")
-
-    with patch.dict("os.environ", ECOS_CHIP_VIEWER_BIN="viewer path"), patch("subprocess.run", side_effect=render) as viewer:
-        database.render_thumbnail_png(thumbnail, 1024, 1024)
-        assert thumbnail.read_bytes() == b"preview"
-        thumbnail.unlink()
-        bundle.unlink()
-        try:
-            database.render_thumbnail_png(thumbnail)
-        except RuntimeError as error:
-            assert "current v3 bundle" in str(error)
-        else:
-            raise AssertionError("missing staged bundle was accepted")
-        viewer.assert_called_once()
+    check_layout(native.Database.open_binary(bundle))
 
     exported = directory / "roundtrip.def"
     database.write_def(str(exported))

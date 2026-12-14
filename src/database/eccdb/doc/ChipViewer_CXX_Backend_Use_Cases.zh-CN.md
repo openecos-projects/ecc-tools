@@ -52,7 +52,7 @@ ECCDB 保存已应用的实例位置、朝向、状态、Net 连接和原始布�
 
 ### ECCDB 精简后的 v3 保存与缩略图
 
-C++、C SDK 与 Python 分别保存同一已布线设计。三个入口只生成权威 v3，重开后核对 DEF 和报告；当前 Viewer 从权威包按视口生成画面。历史归档的 Tech、Library 或 Netlist 版本不匹配时需用当前工具重新生成。新发布入口应将同一份暂存 v3 传给 `chip-viewer-native --eccdb <bundle> --write-thumbnail <png>`。当前 ECC 的阶段发布可通过 Python SDK 的 render_thumbnail_png 将刚保存的 bundle 转交 Viewer。旧发行包内置的 SDK 生成不同版本的块，发行时需同步升级。验证无显示环境发布 1024×1024 PNG、渲染失败保留上次产物及打开该阶段的普通窗口。[UML](ChipViewer_CXX_Backend_UML.zh-CN.md#权威-v3-保存与视图生成)
+C++、C SDK 与 Python 分别保存同一已布线设计。三个入口只生成权威 v3，重开后核对 DEF 和报告；当前 Viewer 从权威包按视口生成画面。历史归档的 Tech、Library 或 Netlist 版本不匹配时需用当前工具重新生成。新发布入口应将同一份暂存 v3 传给 `chip-viewer-native --eccdb <bundle> --write-thumbnail <png>`。ECC 直接将新写或复制的暂存包交给 Viewer。无 Viewer 的独立 CLI 仍应发布设计并清除过期缩略图。旧发行包内置的 SDK 生成不同版本的块，发行时需同步升级。验证无显示环境发布 1024×1024 PNG、渲染失败保留上次产物及打开该阶段的普通窗口。[UML](ChipViewer_CXX_Backend_UML.zh-CN.md#权威-v3-保存与视图生成)
 
 ### 几何索引所有权与命中
 

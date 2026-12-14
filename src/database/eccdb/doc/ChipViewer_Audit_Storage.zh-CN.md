@@ -329,7 +329,7 @@ Viewer 和 Probe 的 workspace 成员、锁文件和全 feature 编译图均已�
 
 以 Studio 81250823 锁定的 ecc 16e31ca9 与 ecc-tools 7cab97485 为基准。ecc 的 DRC 发布代码使用 Python Packs 写入违规；零违规写入存在的空包，非 DRC 快照重写时可移除继承的包。post-floorplan、CTS 和 filler/STA 阶段在请求时捕获时钟树。后续若迁移附件，需要保留阶段写入、清理与读取语义。Rust/C++ 对 C Pack ABI 有包装，C11 和 v3 归档有测试；本轮没有发现使用这些 C 符号的独立生产工具。DreamPlace 使用另一项 Python PlaceSession 接口。
 
-合并上游 snapshot.py 时，保留其复用/发布回滚逻辑，分别核对复用所要求的 Render/Overview 块，以及无法复用缩略图时的 Python render_thumbnail_png 回退，将两处与当前无 Viewer 块的核心归档和 CXX 缩略图接线对齐。尚未合并或运行该组合。
+ECC snapshot.py 复用核心归档，保留来源校验和成组发布回滚。缩略图由工作流将暂存包交给 CXX Viewer 生成。独立 CLI 可以只发布设计。
 
 ### 几何目录清理后的文件归属
 

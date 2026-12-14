@@ -12,11 +12,11 @@ R5 已完成 Linux Viewer 编译、原生 Probe 查询、安装包内 Viewer 的
 
 ## 阶段快照交付边界
 
-Studio 独立锁定原生 Viewer 源码。ECC 的阶段发布端通过新版 ecc-tools Python 绑定转交暂存包给同版 Viewer。几何、LOD 和 PNG 绘制仍归 CXX backend。若单独安装的 ECC 仍携带旧工具，输出的历史 Tech 与 Netlist 块无法打开。ECC 的并行 STA 入口在派发前读取 bundle 的 64 字节头。仅在写 bundle 时填入前 60 字节的 CRC 字段，满足这一入口。ECCDB 与 Viewer 不做 CRC 校验，数据块 CRC 保持为零。旧工作流可选的快照复用要求历史显示块，现行格式走重新发布路径。需由 ECC 的发行流程升级依赖，验证完整流程后再分发。仓库内不增加旧格式读取路径。
+ECC 将新写或复用的暂存 design.edb 直接交给原生 Viewer。快照与 STA 按目录检查版次和范围，不扫描载荷。ECCDB 保留头和块的校验字段并写零。Tech、Library 的依赖指纹仍用于三文件配对。复用只要求核心数据，排除带有阶段专属 DRC 和时钟树的包。独立 CLI 未发现 Viewer 时仍发布设计并移除过期预览。已配置的 Viewer 执行失败则回滚整组产物。
 
-## 2026-12-12 两仓维护范围
+## 三仓发布顺序
 
-本任务维护 ecc-tools 和 ecos-studio。独立的 ecc 工作流仓库仅用于核对调用契约与依赖版本，其 Python 改动、合并及发布交给上游维护。保留 ecc 子模块工作树既有改动，当前不推进子模块指针。Viewer 的 CXX 接口和构建接线归 Studio。Studio 用 ecos/chip-viewer/ecc-tools.rev 单独锁定 Viewer 所用源码。开发构建、CI 与打包须使用同一份提交，先验证本地干净检出，再分别验证各平台打包。分发前必须确保该提交可从 ecc-tools 上游取得。外部 ECC 运行时仍按其自身版本配套，不能把新版 SDK 单独替换进旧 CLI。依赖本机 ecc 未提交修改才成立的结果，不计为两仓独立接通。
+ecc-tools 发布核心和 Python SDK。ECC v2 锁定对应的 ecc-tools 提交，负责快照、并行 STA 及可选的预览调用。Studio 用 ecos/chip-viewer/ecc-tools.rev 锁定原生 Viewer 所用源码，同时锁定生成运行时的 ECC 提交和 CI 产物。先验证 SDK 回读与独立 CLI，再核对同一归档在 Studio 和 Probe 的结果。切换发行版时重新生成旧设计快照，保留独立的 Replay 录制读取入口。
 
 ## 2026-12-12 读档职责调整
 

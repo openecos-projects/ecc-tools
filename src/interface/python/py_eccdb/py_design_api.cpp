@@ -92,7 +92,6 @@ std::shared_ptr<Database> openLegacy(const Path& technology, const Path& library
 void writeBinary(Database& db, const Path& path, const py::object& domain, const py::object& codec, int compression_threads)
 {
   db.checkAccess();
-  db.saved_bundle.reset();
   if (compression_threads < 0) throw py::value_error("compression_threads must be non-negative");
   // The previous three-path overload also accepted strings positionally.
   // Existing path arguments can be distinguished from the v3 option names.
@@ -115,34 +114,6 @@ void writeBinary(Database& db, const Path& path, const py::object& domain, const
                                             {"bundle", Domain::kBundle}});
   const auto compression = option<Codec>(codec, {{"none", Codec::kNone}, {"zstd", Codec::kZstd}, {"zlib", Codec::kZlib}});
   v3::BinaryV3Archive::save(path, db.session(), kind, {.codec = compression, .compression_threads = static_cast<uint32_t>(compression_threads)});
-  if (kind == Domain::kBundle) {
-    db.saved_bundle.emplace(std::filesystem::absolute(path), std::filesystem::last_write_time(path), std::filesystem::file_size(path),
-                            db.revision());
-  }
-}
-
-// ECC owns publication and rollback. The Python adapter only forwards the staged
-// file to ChipViewer, so there is no second serialization or renderer in ECCDB.
-void renderStagedThumbnail(Database& db, const Path& output, int width, int height)
-{
-  namespace fs = std::filesystem;
-  if (width != 1024 || height != 1024) throw py::value_error("ChipViewer stage thumbnails are 1024 x 1024");
-  db.checkAccess();
-  const auto bundle = db.saved_bundle;
-  if (!bundle || bundle->revision != db.revision() || !fs::is_regular_file(bundle->path)
-      || fs::last_write_time(bundle->path) != bundle->modified || fs::file_size(bundle->path) != bundle->size) {
-    throw std::runtime_error("write the current v3 bundle before requesting a stage thumbnail");
-  }
-  if (fs::exists(output)) throw py::value_error("stage thumbnail requires a fresh output path");
-  auto env = py::module_::import("os").attr("environ").attr("copy")().cast<py::dict>();
-  auto viewer = env.attr("get")("ECOS_CHIP_VIEWER_BIN", "chip-viewer-native").cast<std::string>();
-  for (const auto key : {"ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ATTACH_CONSOLE", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH"}) {
-    env.attr("pop")(key, py::none());
-  }
-  env["ECOS_CHIP_VIEWER_CACHE_DIR"] = "";
-  auto args = py::make_tuple(viewer, "--eccdb", bundle->path, "--write-thumbnail", output);
-  py::module_::import("subprocess").attr("run")(args, py::arg("env") = env, py::arg("check") = true);
-  if (!fs::is_regular_file(output) || !fs::file_size(output)) throw std::runtime_error("ChipViewer did not produce a thumbnail");
 }
 
 std::shared_ptr<Database> openText(Config config)
@@ -545,7 +516,6 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
       .def("replay_geometry", [](Database& database) {
         return ecc::replay::geometry(PhysicalDesignService{database.context()}).dump();
       })
-      .def("render_thumbnail_png", renderStagedThumbnail, "path"_a, "width"_a = 1024, "height"_a = 1024)
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
       .def("eval_map", evalMap, "json_path"_a = py::none(), "work_dir"_a = py::none(), "threads"_a = 1)
@@ -554,7 +524,6 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           "write_binary",
           [](Database& database, const Path& technology, const Path& library, const Path& design) {
             database.checkAccess();
-            database.saved_bundle.reset();
             eccdb::Database::writeBinary(database.session(), {technology, library, design});
           },
           "technology"_a, "library"_a, "design"_a)
