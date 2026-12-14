@@ -1690,6 +1690,49 @@ TEST_F(IfpNativeAdapterTest, ViaRuleFallsBackWhenPreferredRuleCannotFit)
   EXPECT_EQ(generated.cut_size_y, 2);
 }
 
+TEST_F(IfpNativeAdapterTest, FollowpinStackRespectsIntermediateCoreObsInPreviewAndOutput)
+{
+  const auto cut1 = technology.createCutLayer({.name = "V1"}, {.width = 2});
+  const auto middle = technology.createRoutingLayer(
+      {.name = "M2"}, {.direction = eccdb::TechRoutingDirection::kVertical, .width = 10, .min_width = 10});
+  const auto cut2 = technology.createCutLayer({.name = "V2"}, {.width = 2});
+  const auto upper = technology.createRoutingLayer(
+      {.name = "M3"}, {.direction = eccdb::TechRoutingDirection::kHorizontal, .width = 10, .min_width = 10});
+  ASSERT_TRUE(createViaRule("GEN12", routing_layer, cut1, middle));
+  ASSERT_TRUE(createViaRule("GEN23", middle, cut2, upper));
+  static_cast<void>(technology.routingLayerStorage().addSpacingRule(
+      middle, eccdb::TechRoutingSpacingRule{.type = eccdb::TechRoutingSpacingType::kDefault, .min_spacing = 1}));
+  const auto cell = library.cellMasterStorage().createCellMaster(
+      {.name = "OBS_CELL", .type = eccdb::LibraryCellMasterType::kCore, .site = site, .width = 20, .height = 30});
+  library.cellMasterStorage().setObs(
+      cell, {.layer_clauses = {{.layer = eccdb::TechLayerId{middle.entity()}, .geometry = {.rects = {{1, 7, 3, 23}}}}}});
+
+  ASSERT_NO_THROW(FPI.wrapDatabase());
+  requestVia("M1", "M3", {20, 20}, 14, 16);
+  requestVia("M3", "M1", {40, 20}, 14, 16);
+  auto& rail = FPDM.getDatabase().get_pg_segment_list().back();
+  rail.mark_followpin_via();
+  const auto preview = FPI.getPGViaShapes(rail);
+  ASSERT_EQ(preview.size(), 4u);
+  for (const auto& pad : preview) {
+    EXPECT_EQ(pad.get_height(), 12);  // Both cuts must clear the same M2 obstruction.
+  }
+  auto& layer = technology.routingLayerStorage().routingLayer(middle);
+  layer.area = 210;
+  const auto fallback = FPI.getPGViaShapes(rail);
+  ASSERT_EQ(fallback.size(), 4u);
+  for (const auto& pad : fallback) {
+    EXPECT_EQ(pad.get_height(), 16);
+  }
+  layer.area = 0;
+  ASSERT_NO_THROW(FPI.output());
+  const eccdb::RoutingService routing{context};
+  EXPECT_TRUE(routing.findVia("V1_14x12"));
+  EXPECT_TRUE(routing.findVia("V2_14x12"));
+  EXPECT_TRUE(routing.findVia("V1_14x16"));
+  EXPECT_TRUE(routing.findVia("V2_14x16"));
+}
+
 TEST_F(IfpNativeAdapterTest, StackedViaReusesAndGeneratesInBothDirections)
 {
   const auto cut1 = technology.createCutLayer({.name = "V1"}, {.width = 2});

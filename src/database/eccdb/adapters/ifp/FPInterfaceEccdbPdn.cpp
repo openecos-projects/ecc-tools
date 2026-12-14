@@ -104,6 +104,7 @@ struct PgViaEdge
   eccdb::TechRoutingLayerId entry;
   eccdb::TechRoutingLayerId exit;
   eccdb::TechCutLayerId cut;
+  eccdb::TechRoutingLayerId stack_base;
 };
 
 
@@ -162,7 +163,7 @@ std::vector<PgViaEdge> pgViaEdges(const eccdb::PhysicalDesignService& physical, 
                                   + physical.layerInfo(eccdb::TechLayerId{lower.id.entity()}).name + " and "
                                   + physical.layerInfo(eccdb::TechLayerId{upper.id.entity()}).name);
     }
-    edges.push_back({lower.id, upper.id, selected_cut});
+    edges.push_back({lower.id, upper.id, selected_cut, technology.routing_layers[first].id});
   }
   if (!matched_requested_cut) {
     throw std::invalid_argument("iFP native PG VIA cut layer is outside the requested routing stack: "
@@ -284,6 +285,102 @@ std::optional<GeneratedPgViaSpec> generatedPgViaSpec(const eccdb::PhysicalDesign
                               .columns = best.columns};
   }
   return std::nullopt;
+}
+
+// A followpin is centered on a row boundary. A cell placed later can
+// expose either edge of its master to the via, even after mirroring.
+int32_t coreViaHeightLimit(const eccdb::PhysicalDesignService& physical, eccdb::TechRoutingLayerId layer, int32_t width)
+{
+  const int32_t grid = std::max(physical.manufacturingGrid().value_or(1), 1);
+  const int32_t base_spacing = physical.routingSpacing(layer, 0);
+  int32_t limit = std::numeric_limits<int32_t>::max();
+  physical.forEachMaster([&](auto id, const eccdb::LibraryCellMaster& master) {
+    using Type = eccdb::LibraryCellMasterType;
+    if (master.type < Type::kCore || master.type > Type::kCoreWelltap || master.height == 0) {
+      return;
+    }
+    const auto inspect = [&](const eccdb::PhysicalLayerRect& shape) {
+      if (shape.layer.entity() != layer.entity()) {
+        return;
+      }
+      const auto& rect = shape.rectangle;
+      const auto cell_height = static_cast<int32_t>(master.height);
+      const int32_t distance = std::min(rect.ll_y > 0 ? rect.ll_y : cell_height,
+                                        rect.ur_y < cell_height ? cell_height - rect.ur_y : cell_height);
+      if (distance >= cell_height || distance <= base_spacing) {
+        return;
+      }
+      const int32_t dx = rect.ur_x - rect.ll_x;
+      const int32_t shape_width = std::min(dx, rect.ur_y - rect.ll_y);
+      const int32_t prl = std::min(width, dx);
+      // LEF effective width is the smaller dimension of each metal pad.
+      int32_t half = std::min(distance - base_spacing, std::numeric_limits<int32_t>::max() / 2) / grid * grid;
+      while (half > 0) {
+        const int32_t effective_width = std::max(std::min(width, 2 * half), shape_width);
+        const auto spacing = physical.routingSpacing(layer, effective_width, prl);
+        if (distance - half >= spacing) {
+          limit = std::min(limit, 2 * half);
+          break;
+        }
+        half = (distance - spacing) / grid * grid;
+      }
+    };
+    const eccdb::PhysicalGeometryVisitor visitor{.rectangle = inspect};
+    physical.forEachMasterObstructionGeometry(id, visitor);
+    for (auto term_id : physical.library().masterTermStorage().masterTerms(id)) {
+      const auto use = physical.masterTerm(term_id).use;
+      if (use == eccdb::LibraryMasterTermUse::kGround || use == eccdb::LibraryMasterTermUse::kPower) {
+        continue;
+      }
+      for (auto port : physical.masterPorts(term_id)) {
+        physical.forEachMasterPinGeometry(port, visitor);
+      }
+    }
+  });
+  return limit;
+}
+
+PGSegment effectiveViaSegment(const eccdb::PhysicalDesignService& physical, PgViaTechnology& technology,
+                              const PgViaEdge& edge, const PGSegment& segment)
+{
+  const int32_t width = segment.get_via_width();
+  if (!segment.is_followpin_via() || width <= 0) {
+    return segment;
+  }
+  // Both cuts adjacent to an intermediate layer land on that layer.
+  // Only the lowest rail itself is exempt from the cell-edge limit.
+  int32_t height = segment.get_via_height();
+  for (const auto layer : {edge.entry, edge.exit}) {
+    if (layer == edge.stack_base) {
+      continue;
+    }
+    auto [it, inserted] = technology.followpin_limits.try_emplace(std::pair{layer.packed(), width});
+    if (inserted) {
+      it->second = coreViaHeightLimit(physical, layer, width);
+    }
+    height = std::min(height, it->second);
+  }
+  if (height >= segment.get_via_height()) {
+    return segment;
+  }
+  auto capped = segment;
+  capped.set_via_height(height);
+  const auto spec = generatedPgViaSpec(physical, technology, edge, capped);
+  if (!spec) {
+    return segment;
+  }
+  const eccdb::ViaArrayGeometry array({}, spec->rows, spec->columns, {spec->cut_size_x, spec->cut_size_y},
+                                      {spec->cut_spacing_x, spec->cut_spacing_y});
+  const auto pad = array.enclosure({spec->top_enclosure_x, spec->top_enclosure_y});
+  const int32_t dx = pad.ur_x - pad.ll_x;
+  const int32_t dy = pad.ur_y - pad.ll_y;
+  for (const auto layer : {edge.entry, edge.exit}) {
+    const auto& metal = physical.routingLayer(layer);
+    if (std::min(dx, dy) < metal.min_width || int64_t{dx} * dy < metal.area) {
+      return segment;
+    }
+  }
+  return capped;
 }
 
 bool sameGeneratedPgVia(const eccdb::DesignVia& via, const GeneratedPgViaSpec& spec) noexcept
@@ -487,7 +584,8 @@ void writePgSegmentsImpl(eccdb::DatabaseContext& context, Database& database, FP
     auto& prepared = prepared_vias[&segment];
     prepared.reserve(edges.size());
     for (const auto& edge : edges) {
-      const auto via = resolvePgVia(physical, routing, *via_technology, edge, segment, resolved_vias, generated_vias);
+      const auto effective = effectiveViaSegment(physical, *via_technology, edge, segment);
+      const auto via = resolvePgVia(physical, routing, *via_technology, edge, effective, resolved_vias, generated_vias);
       prepared.push_back({via, edge.entry, edge.exit});
       const auto adjust_line = [&](eccdb::TechLayerId layer, const eccdb::Rect& enclosure) {
         const auto candidates = lines.find({segment.get_net_name(), physical.layerInfo(layer).name});
@@ -584,7 +682,7 @@ std::vector<InstancePinShape> EccdbFpSource::pgViaShapes(const PGSegment& segmen
   if (!_via_technology) {
     _via_technology.emplace(physical);
   }
-  const auto& technology = *_via_technology;
+  auto& technology = *_via_technology;
   if (!physical.tech().findLayer(segment.get_bottom_layer_name())
       || !physical.tech().findLayer(segment.get_top_layer_name())) {
     return {};
@@ -592,7 +690,8 @@ std::vector<InstancePinShape> EccdbFpSource::pgViaShapes(const PGSegment& segmen
   std::vector<InstancePinShape> shapes;
   const eccdb::Point origin{segment.get_start_x(), segment.get_start_y()};
   for (const auto& edge : pgViaEdges(physical, technology, segment)) {
-    const auto spec = generatedPgViaSpec(physical, technology, edge, segment);
+    const auto effective = effectiveViaSegment(physical, technology, edge, segment);
+    const auto spec = generatedPgViaSpec(physical, technology, edge, effective);
     if (!spec) {
       return {};
     }

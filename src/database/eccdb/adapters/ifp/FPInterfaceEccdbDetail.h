@@ -3,6 +3,7 @@
 
 #pragma once
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,6 +33,7 @@ struct PgViaTechnology {
   std::vector<CutLayer> cut_layers;
   std::unordered_map<std::string, eccdb::TechViaMasterId> tech_vias;
   std::unordered_map<uint64_t, std::vector<eccdb::TechViaRuleGenerateId>> rules_by_cut;
+  std::map<std::pair<uint64_t, int32_t>, int32_t> followpin_limits;
   explicit PgViaTechnology(const eccdb::PhysicalDesignService& physical);
 };
 bool isMacro(eccdb::LibraryCellMasterType type) noexcept;
