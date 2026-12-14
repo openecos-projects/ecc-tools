@@ -18,7 +18,7 @@ flowchart LR
   B -->|"详情、选择摘要、影响范围与 revision"| R
 ```
 
-CV-01／02、CAN-04／18。默认构建中的普通 2D GPU 和软件模式共用 CXX 会话提交的 exact、overview 和高亮几何。旧 Rust CPU scene、旧 GPU tile worker、旧 heatmap composition 及相关缓存和索引由 `legacy-comparison` 或旧行为测试编入。默认依赖图及对照构建已检查。设备回退、软件模式画面、回退后的缩放和选中仍按集中 GUI 用例验收。
+CV-01／02、CAN-04／18。GPU、软件和 EguiOnly 共用 CXX 会话的精确批次、概览和高亮。旧 CPU scene、tile worker、旧热图组合路径和相关索引已删除。真实窗口验证包含软件框选、设备回退和隐藏物理层后的 3D 拾取。
 
 ## 2. 普通画布的逐项行为
 

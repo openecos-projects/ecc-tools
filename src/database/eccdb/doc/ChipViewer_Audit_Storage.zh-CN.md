@@ -192,7 +192,7 @@ C、C++、Rust 的上述查询／批量接口共用同一个 C ABI。两仓内�
 | ST-10 | `query_cached_layer_record_indices`、`WindowQueries` | 相同窗口复用、包含过滤、平移暴露条带查询及去重、缓存 key | Rust 请求和 GPU 缓存 | 已接入正式画布的单批及渐进精细查询。CXX 会话按图层集合、ECCDB revision 与 geometry epoch 复用候选。同窗口复用，有包含关系时按候选包围盒过滤，重叠平移仅查询暴露条带。按句柄去重和排序，再进入 ECCDB 同一 payload 展开。定向验证与整窗查询相等、查询计数、Via 和宏编辑失效。routed test10 Release Xvfb 平移验证整窗计数保持 19，平移多出 76 次条带查询和 38 次复用，已核对截图。实例与行仍走各自的查询 |
 | ST-11 | `pick_top_rect/pick_top_shape/nearest_shape` | 精确形状/容差命中、可见层/类别、叠放优先级及确定性 tie-break | Rust 屏幕容差到 DBU 转换 | 部分：hit/nearest 已有；原版 bbox picking 与新精确 picking 有差异，需同图回放确认 intended behavior；逻辑层的 Halo／Row 已接正式 point/hover/marquee；按自身投影范围与当前类别过滤，Halo 外伸区可单独命中。大坐标边界待集中覆盖 |
 | ST-12 | Owner 名称、aliases、local name 与 owner type 过滤 | DB 对象名称/别名和 shape 关联；不解析展示文本作为事实 | DB 保存 canonical name/alias；Rust 展示文案 | 正式 Selection 和 Probe 由同一 CXX 实体详情返回 owner 类型、名称、Pin 局部名和端子／端口句柄。Net 别名来自 ECCDB 原有关系，All 和 Net 搜索均纳入。布线 owner 分类区分普通、特殊与 Via，Probe 可按所属 Wire 或 Net 筛选。实例 OBS 已使用独立投影句柄和实例 owner。DEF Slot 已接画布和 Probe，Grid 仍以原生参数显示。历史图元过滤和旧快照别名对照继续核对 |
-| ST-13 | `query_owner_name_pattern_bounded`、Instance/Net 搜索 | regex/字面匹配、限额、取消、去重和定位 bounds | Rust 当前可拥有 matcher 与输入校验 | 部分：六种搜索已接 CXX，使用 Rust matcher。默认搜索 worker 及其定向单测使用原生会话，旧搜索仅在显式 legacy-comparison 构建启用；六类搜索的联合 GUI 对照待验。2D Shape ID 查询已走 CXX，会话句柄受图层和类别过滤 |
+| ST-13 | `query_owner_name_pattern_bounded`、Instance/Net 搜索 | regex/字面匹配、限额、取消、去重和定位 bounds | Rust 当前可拥有 matcher 与输入校验 | 部分：六种搜索已接 CXX，使用 Rust matcher。默认搜索 worker 及其定向单测使用原生会话，旧搜索已删除；六类搜索的联合 GUI 对照待验。2D Shape ID 查询已走 CXX，会话句柄受图层和类别过滤 |
 | ST-14 | `query_pin_name_bounded/query_endpoint_pin_name` | 顶层/实例端子消歧、普通/特殊 Net 连接、Pin 实际几何与连接线 | DB 端子关系；Rust 搜索输入 | 部分：search_pins/render_pin_highlights 已有；正式 Pin 搜索新增仅 Via 的顶层端口，查找普通和特殊两条连接，未放置实例仅查询关联走线。原版局部名 fallback 和多端口顺序待逐项对照 |
 | ST-15 | `query_bus_name/query_bus_name_bounded` | Bus 位范围、成员 Net/Pin 和 fallback，不能靠名字猜成员 | hierarchy 来源由核心逻辑数据或 backend companion 提供 | 部分：CXX `bus_catalog/search_buses` 从 snapshot 的 `ChipSession::hierarchy()` 按声明位序和 occurrence 端口绑定解析扁平 Net，返回包含 Via/Patch 的成员几何与顶层 Pin；普通 search worker 的 Bus 已接原生接口，不再借用旧 DB。`load_bus_metadata(revision,path)` 在 C++ 直接读取原版 TSV/gdisplay 及 JSON 显式成员，同名覆盖、原子替换、失败保留。嵌套双实例、降序位、逐 Bus fallback、多匹配、去重、limit、取消、无声明不猜 Bus、文本/display 成员与坏索引/过期 revision 的定向验证通过。三域/LEFDEF 不含 hierarchy。Studio 三域和 v3 产物按清单显式传入成员文件，CLI 同会话加载并监测；独立三域及 v3 另存均持久化已加载的外部成员，Viewer 和 Probe 自动发现。三域整目录发布，v3 先发布附件再发布档案。Locate 已接线。2026-12-09 AppImage Release headless GUI 用 `--eccdb`、兼容 v3 Bus hierarchy 与显式 geometry companion 搜索 `BUS`，返回 6 个成员几何 ID，Locate 后镜头聚焦联合范围并高亮 Net/Via/Pin，旧 DB trace 为零。三域产品工作区 companion 的正式 GUI 联验、六模式 parity 与搜索性能仍待验 |
 | ST-16 | `query_group_name/query_group_name_bounded` | Group 成员实例及 Region，去重/取消/有界结果 | DB 原始 Group/Region；Rust 输入 | 部分：C++ `search_groups` 查成员、Halo 与 Region，原生画布搜索和 Locate 已接通。2026-12-09 Release GUI 通过正常 `--eccdb design.edb` 入口读取 ECCDB 原生 `IEDAEDB` 三域，返回两个已放置实例、Halo 和 Region 的 4 个唯一 ID，bounds 与 backend 测试一致，Locate 后截图确认对象高亮，旧 DB trace 为零。定向测试覆盖重叠组、截断、缺失和取消。Studio Electron 工作区全链路、旧版对照、大设计交互继续验收 |
@@ -208,7 +208,7 @@ C、C++、Rust 的上述查询／批量接口共用同一个 C ABI。两仓内�
 | ST-26 | `ClockGraphIndex/ClockTreeView` | 报告完整性、阶段/corner 与实体映射可放 analysis provider | Rust 保留树布局、屏幕交互和必要邻接浏览；DB 不承担 STA | 已接 CXX 拓扑邻接、深度与子树统计；普通窗口从当前 ECCDB session 解析对象，Replay 从冻结帧解析。带时序的 CTS Replay 和实地编辑后的双向定位待验 |
 | ST-27 | `GeometryEditCommand/Result`、delta 记录 | command ID、source/expected version、staging revision、事务结果及重放 | DB 权威修改；Rust 操作事件；Studio 工程发布 | 宏编辑提交、撤销/重做、独立保存和工程发布均已接正常入口；源版本校验及冲突保留草稿有证据，同窗口重同步与失败路径见 ME-11/13 |
 | ST-28 | `replay::{Manifest,Frame,Object,SharedGeometry}`、analysis reference | 历史 source/attempt/fingerprint、帧对象与增量及 analysis binding | Rust 播放交互；DB 不拥有录制产物 | 正式 Replay 用 CXX 核对发布身份、恢复帧、查询空间与分析关联；Rust 保留兼容 schema 适配与播放。各录制来源及余项见 Replay 审计 |
-| ST-29 | probe CLI 的查询、JSON、bench-open/point/viewport 和六类名称查询 | 与 GUI 共享 session/provider 查询，不维护第二套 shape 表 | Rust CLI 解析和输出格式、独立进程测量 | 默认 CLI 经 CXX BackendSession 与 ECCDB，历史 ChipViewDb 限于 legacy-comparison feature。workspace smoke 已切换并以真实三域通过。已接 Site/Master/Via 目录、owner、形状详情、Bus/grid/clock、命名连接端点、可选全量 JSON 连接输出、视口/点/nearest/名称基准和峰值 RSS。按名连接与全量流式导出已接通。使用 --json --connectivity 输出全表，默认只返回计数和按名结果。routed test10 导出 3,957,499 条，等于同一会话的连接摘要。JSON 约 507 MiB，默认报告不包含明细。精确视口已输出 ECCDB 空间候选数；三域 schema、companion 写入统计与历史 delta 已接线，Probe 和 Viewer 共用时钟扩展入口。物理层冷抽样输出实际检查的记录数，最多 4096；精确查询计入规范空间候选和原生 DEF 扩展投影候选。旧 mmap 指标与索引内部节点访问量待对照。新增断言待集中执行 |
+| ST-29 | probe CLI 的查询、JSON、bench-open/point/viewport 和六类名称查询 | 与 GUI 共享 session/provider 查询，不维护第二套 shape 表 | Rust CLI 解析和输出格式、独立进程测量 | 默认 CLI 经 CXX BackendSession 与 ECCDB，不再编入历史数据库。workspace smoke 已切换并以真实三域通过。已接 Site/Master/Via 目录、owner、形状详情、Bus/grid/clock、命名连接端点、可选全量 JSON 连接输出、视口/点/nearest/名称基准和峰值 RSS。按名连接与全量流式导出已接通。使用 --json --connectivity 输出全表，默认只返回计数和按名结果。routed test10 导出 3,957,499 条，等于同一会话的连接摘要。JSON 约 507 MiB，默认报告不包含明细。精确视口已输出 ECCDB 空间候选数；三域 schema、companion 写入统计与历史 delta 已接线，Probe 和 Viewer 共用时钟扩展入口。物理层冷抽样输出实际检查的记录数，最多 4096；精确查询计入规范空间候选和原生 DEF 扩展投影候选。旧 mmap 指标与索引内部节点访问量待对照。新增断言待集中执行 |
 
 ## 4. 当前 CXX 工作树的边界核对
 
@@ -319,11 +319,11 @@ Instance、Halo、Row、Pin 使用投影 ID；Pin ID 由当前 session 中的 ke
 - `cold_sample.approximate=true` 表示调用 ECCDB stratified sample。`limit_reached` 表示返回记录达到返回上限，无法证明还有未返回结果。`trees_built` 来自 backend 当前物理空间索引状态。layer 0 的 instance/boundary refs 为 viewport query。
 - `bench_viewport.p50_ns/p95_ns` 包括 CXX 视口查询和 Rust shape ID 排序、去重。JSON 序列化在计时窗口外。Probe full-process wall/RSS 单独记录。候选访问数目前未提供。
 - `memory.peak_rss_bytes` 在 Linux 从 `/proc/self/status` 的 VmHWM 取得，其他平台为 null。它是进程峰值 RSS，不与旧 mmap-plus-index bytes 互换。
-- 历史 Probe 通过 `legacy-comparison` Cargo feature 编译，并由同名 CLI 参数启动，用于同源 Binary v3 语义比较。普通可执行 target dependency tree 不含 `chip-view-db`。
+- 历史 Probe 从独立旧版本构建。当前 CLI 仅提供 CXX 入口。
 
 ### ST-01／29 默认构建与旧版对照
 
-Viewer 和 Probe 的 Cargo normal 依赖图均已排除 `chip-view-db`，旧版对照通过 `legacy-comparison` 显式启用。ST-13 搜索 worker 的默认单测也已改用原生会话或缺失会话，覆盖去抖、代际取消及 Pin、Group 和 Bus。其他 Viewer 单测仍有旧行为夹具。退役前需要迁移这些夹具，冻结原版 Release 构建方法及输入，并复核实际打包二进制、错误回退及旧索引构造探针。
+Viewer 和 Probe 的 workspace 成员、锁文件和全 feature 编译图均已移除旧库。搜索 worker 的测试使用原生会话，覆盖去抖、取消及 Pin、Group 和 Bus。仓库路径清单中的旧 crate 文件属于原版审计基线。
 
 ### 上游 v2 的阶段快照与附件调用（2026-12-10）
 

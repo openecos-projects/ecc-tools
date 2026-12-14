@@ -255,7 +255,14 @@ Shape ID 输入现在已通过原生三域正式入口验证。`--eccdb design.e
 | 保存失败 | 使输出位置不可写，或让工程提交返回失败 | 返回具体错误，dirty 和前台数据可恢复；旧已发布文件仍可打开，不出现成功提示 |
 | 宿主失去响应 | 保存等待时请求关闭，点击 Stop waiting，再点击 Close without saving | 停止等待后仍显示本地草稿和未保存提示；确认关闭后工作区 revision 保持原值 |
 
-当前 CLI staging 流程提交 `macro.placements` 和 `macro_location.tcl`，legacy RPC 流程还验证 DEF/IDB/GDS/geometry 发布结果。验收需列明当前采用哪条工程路径及其产物。原生 DB 保存和工程发布分别留存证据。
+Studio 通过 CLI 提交 `macro.placements` 和 `macro_location.tcl`。原生 DB 保存和工程发布分别留存证据。
+
+| 服务输入 | 预期行为 |
+| --- | --- |
+| 仅有投影文件，没有 ECCDB | 提示重新生成阶段结果，不启动编辑窗口 |
+| 旧逐图形命令 | 忽略，不改动工程 |
+| Save 缺少原生摆放或 DBU 比例，坐标越界或实例重复 | 返回错误，不调用 CLI 导入 |
+| Save 引用过期工程版本 | 不覆盖新结果，Sync 后再按新版本提交 |
 
 ### UC-05d 在独立快照中移动 Wire 线段或 Via
 
@@ -371,7 +378,7 @@ Replay 的 DRC 扫描使用冻结层目录核对物理层。用分别写成层�
 
 旧入口与新入口使用同源输入，分别记录冷进程、冷文件缓存和 backend cache 状态。当前 AppImage Viewer 的正式 `--eccdb` 入口已与旧 Release 完成 routed test10 的首屏、远景平移和 RSS 五组配对，旧用无压缩 v3，新用三域，OS 页缓存未清。其余测量继续按以下步骤执行。
 
-1. 启动正常 Viewer，计数 DB 打开、旧 `ChipViewDb` 构造、全量 shape 表创建、backend 索引和 LOD 构建。新入口的普通打开、重载、3D、STA、RCX、时钟和 Replay 查询均消费对应 backend session。
+1. 先检查源码、锁文件、全 feature 依赖图和包内动态库。启动正常 Viewer，核对原生打开、索引、LOD 和按范围返回的几何。旧库事件写入器随 crate 删除，空日志不能单独作为验收证据。新入口的普通打开、重载、3D、STA、RCX、时钟和 Replay 查询均消费对应 backend session。
 2. 对相同 trace 测量 DB 读取与恢复、backend 准备、首个有效几何帧、冷热 viewport、搜索、点选／框选、编辑至刷新、保存重开和 Replay seek。记录 CPU/wall、p50/p95、RSS、候选数、返回数、cache hit/miss 与 CXX marshal。
 3. 删除该输入的可重建 backend cache，保留核心 DB 与原始报告。重新打开后全部几何、选择、报告定位和帧签名相同，重建耗时另计。
 4. 核心 DB 的打开／保存测试检查未启动 render／LOD 构建。三域 native、旧 v3 和各压缩配置分别出表，避免把不同工作量的归档时间合并。

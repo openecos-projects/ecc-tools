@@ -81,7 +81,7 @@ AE-01／02／03 已接 Studio 及直接打开三域／v3 的旁置 DRC。首次�
 
 | ID | 原版功能与耦合 | 目标接口/数据所有者 | 当前覆盖与验收差额 |
 |---|---|---|---|
-| AE-01 | 后台加载、错误/空状态、重载重建、默认页签 | backend attach/catalog/status；Rust active tab | 普通窗口从 CXX 会话启动分析加载及重载。旧 ChipViewDb 的 DRC 入口仅在测试或 legacy-comparison 构建启用。普通 DRC 手动重载已实测更新、损坏与恢复。已修复新天线和 LVS 报告继承旧报告行号的问题，LVS 有修复前后 Release 视觉对照。按当前 CXX geometry epoch 拒绝迟到的原生加载结果。摆放造成实际几何变化后清除旧 DRC、天线、LVS 的定位索引和选中行，保留原报告统计，并显示来源过期提示。按最新范围保留 CXX 会话 epoch 和报告阶段判断，撤销跨独立发布的 SHA-256 校验。真实产品重跑及晚到 GUI 待验 普通层显隐的 DRC 绘制及拾取测试已迁到原生会话，覆盖报告小写层名与技术层 M1 的关联。 当前 ECCDB writer 生成的 v3 fixture 通过普通窗口的 CXX 会话验证了显式 DRC 覆盖非空／空内嵌 pack，以及重载后清空旧选中并加载另一份 pack。 |
+| AE-01 | 后台加载、错误/空状态、重载重建、默认页签 | backend attach/catalog/status；Rust active tab | 普通窗口从 CXX 会话启动分析加载及重载。旧 ChipViewDb 的 DRC 入口已移除。普通 DRC 手动重载已实测更新、损坏与恢复。已修复新天线和 LVS 报告继承旧报告行号的问题，LVS 有修复前后 Release 视觉对照。按当前 CXX geometry epoch 拒绝迟到的原生加载结果。摆放造成实际几何变化后清除旧 DRC、天线、LVS 的定位索引和选中行，保留原报告统计，并显示来源过期提示。按最新范围保留 CXX 会话 epoch 和报告阶段判断，撤销跨独立发布的 SHA-256 校验。真实产品重跑及晚到 GUI 待验 普通层显隐的 DRC 绘制及拾取测试已迁到原生会话，覆盖报告小写层名与技术层 M1 的关联。 当前 ECCDB writer 生成的 v3 fixture 通过普通窗口的 CXX 会话验证了显式 DRC 覆盖非空／空内嵌 pack，以及重载后清空旧选中并加载另一份 pack。 |
 | AE-02 | manifest/display 发现、key 唯一、单位和 stage 归属 | backend 输入描述与 dataset identity | 已接 companion 与阶段筛选。Studio AppImage 已从已提交 DRC 步骤发现无 manifest 的原生三域、外部 DRC 报告与统计 CSV。待补数据集来源版本和同名旧报告排除回放 |
 | AE-03 | DRC 类型和逐层统计，CSV/记录计数合并 | backend reported/located summary | 已接普通窗口。CXX 读取 JSON/display/CSV，并把报告统计优先于推导计数；错误保留伴随来源。三域统计 JSON 与 companion display 共存时保留计数和落点。定向覆盖仅统计、损坏 display、视口索引和 v3 内嵌读取。2026-12-09 Release GUI 以真实 GCD finding 和对应统计显示 15/15、metal_short、met1 15；ECC CLI 与 Studio AppImage DRC 流程卡均已实际传入 feature JSON/统计 CSV，报告显示一致。legacy trace 零。provider 输入为临时转换产物，原始发布、换版和旧版 parity 待验 |
 | AE-04 | DRC 类型 All/None、单类和可见层/viewport 过滤 | Rust filter state → backend marker batch/counts | 普通窗口使用 CXX 空间索引取得视口内的 finding 下标，Rust 对展示批次应用类别及图层条件。Release GUI XTest 验证 All 15/15、None 0/15、All 恢复。隐藏 MET1 使稳定帧 primitive 从 9,741 降到 9,597，恢复后回到 9,741；报告统计仍为 15/15。层级组合与 report reload 待验 |
@@ -91,7 +91,7 @@ AE-01／02／03 已接 Studio 及直接打开三域／v3 的旁置 DRC。首次�
 | AE-08 | LVS Show All/单组 Focus、最多 8 个 component 和 3 个 terminal 例子 | backend 有界数据与聚焦范围；Rust cards/toggle | 普通窗口 Show All 和单组绘制调用 CXX 视口索引。CXX 提供范围及有界例子。空范围禁用 Focus。重载时清除旧 Focus 组下标。GCD 布线上的双版本 fixture 经 Release 鼠标回放，替换报告后新组保持未选中，相机维持原视口。原始发布报告的换版、错误提示和旧版视觉仍待验 |
 | AE-09 | STA 多 corner/catalog、setup/hold/violations-only、最小 slack 默认 | backend timing catalog/page/detail | 普通窗口通过 CXX 读取路径与 corner 汇总，按 slack/corner/type/id 排序并跨文件去重。UI 继续负责 corner、setup/hold 与 violations-only 的选择。Rust STA 卡片列表对当前 corner/过滤结果每页显示 50 条，切换过滤时定位到当前有效选择所在页；CXX 仍一次读取报告并提供排序结果。新版 Release 已载入 TinyRocket iSTA 的真实 FAST/SLOW 各 10 条 Setup 和 Hold。鼠标切角、切 Hold、打开违例筛选后，FAST 为 +0.0322 ns，SLOW 首条为 −0.2924 ns，画布显示路径。同轮 ICS55 GCD 以实际 FAST/SLOW Liberty 验证切角，Hold 分别 +0.1106／+0.3054 ns。大报告分页待验 |
 | AE-10 | STA schema/version/有限数值和规模限制 | backend parser/status diagnostics | 普通窗口的 JSON 和索引式 display 均由 CXX 校验，限制 128 文件、每文件 1024 paths、每路径各段列表 4096 stages。坏文件保留诊断且不影响其他有效文件。普通加载与 Replay 复用 display 容器解码，Replay 保留原始详情与已有生命周期 |
-| AE-11 | stage Pin/instance bbox 和实际 Net 关联、层级/IO Pin | backend stable entity resolution | 普通窗口和 Replay 使用 CXX 会话查询实际 Pin、Net 及 Via 范围。普通 STA 的旧端点和投影查询仅在测试或 legacy-comparison 构建启用。Rust 组装 stage anchor，按普通窗口的 Pin、实例、走线顺序选 fallback。普通数据和时钟路径已保留实际 PORT 层。TinyRocket 实际报告已回放首条和下一条路径，验证 Pin 端点与路由标记。别名、歧义及同源旧新逐端点对照待联验 |
+| AE-11 | stage Pin/instance bbox 和实际 Net 关联、层级/IO Pin | backend stable entity resolution | 普通窗口和 Replay 使用 CXX 会话查询实际 Pin、Net 及 Via 范围。普通 STA 的旧端点和投影查询已移除。Rust 组装 stage anchor，按普通窗口的 Pin、实例、走线顺序选 fallback。普通数据和时钟路径已保留实际 PORT 层。TinyRocket 实际报告已回放首条和下一条路径，验证 Pin 端点与路由标记。别名、歧义及同源旧新逐端点对照待联验 |
 | AE-12 | 普通 STA routed/simplified/both、source–sink 裁剪、missing/untrimmed/truncated | backend shared route query + diagnostics | 普通窗口和 Replay 使用同一个 CXX 走线图与 BFS。普通窗口以实际 PORT 层及 2 DBU 范围吸附求分支图形 ID，保留无 PORT 的范围吸附和 untrimmed fallback。用同 XY 的 M1/M2 走线定向验证只接到实际 PORT 层。Replay 按实际同层 Pin PORT 相交吸附，CXX 生成金属内正交线段。截断的 native Net 不作连通真值。端点/分支跨视图及真实数据待验 |
 | AE-13 | launch/capture clock 路径、virtual clock、legacy 推断 | backend timing endpoint/clock route details | CXX 报告包含 launch/capture clock 的路径可用性、virtual 标志和源／目标 Pin。空路径与未导出路径分别映射到 Rust。legacy 推断和实际时钟交互待验 |
 | AE-14 | stage 选择聚焦、timeline 最大/负 delay、tooltips | backend stage 数值与 bbox；Rust timeline | 已接普通时间轴与路径聚焦。cell stage 对应前一个 incoming net，net stage 用自身。真实 TinyRocket 路径切换后时间线、端点和描边同步，修复 path selection 重绘及 endpoint 重复文案。stage 点击、展示范围回退及旧新版逐项对照待验 |
@@ -104,7 +104,7 @@ AE-01／02／03 已接 Studio 及直接打开三域／v3 的旁置 DRC。首次�
 | AE-21 | IR JSON/display、V→mV、层/全层 maxima、公共 scale、holes | backend solved samples/aggregation/query | 普通地图的旧 IR JSON 由 backend 限量读取并解码，CXX 生成网络及格网结果。Replay 的显式采样点由 backend 适配至同一 CXX 聚合。display cell 数值、稀疏与公共色阶也走 CXX。Replay 各电源网复用同批冻结资产映射。旧 JSON 的超范围点和层身份已回归。此前 Xvfb 合成 VDD/VSS 已核对全层、M1 峰值及公共色阶。同源真实报告及新构建 GUI 待集中验收 |
 | AE-22 | IR/EM solver 空间结果与动画 reveal | backend 原始 sample/bounds + Rust presentation | 普通 EM 地图已接 CXX `read_em_map`，由求解器 bbox/segment 生成格网矩形，保留数值、范围和输入顺序。缺失数值跳过，零宽线段扩展至 1 DBU。Replay 已通过 CXX 解码冻结 display 并解析历史对象关联，Rust 负责显露动画和绘制。GCD 实际布局的 iEMIR 测试工况已在新版普通窗口切换 VDD／VSS EM 和定位 VSS IR 峰值。同源 Replay 的 2D／3D 显示 EM，点击条目可局部取景，VDD IR 已从 All layers 切到 MET1。ICS55 的 PDK 派生规则与测试负载重新求解，iPW 在 VSS 功耗关联被拒绝，真实 iPW→iEMIR 待补 |
 | AE-23 | RCX aliases、Net geometry、corner/value、report-only | backend RCX mapping/overlay；复用已持有 session | 普通地图 worker 复用当前 CXX session 解码 RCX display、解析 Net 名称和别名、取几何并构造格网。相同 Net 的多条记录共享几何，各记录保留独立数值，未匹配 Net 不进入格网。Replay 历史会话已有批量 Net 解析和跨 corner 几何共享。GCD 实际布局经 iRCX 生成 25°C／80°C 两份报告，普通窗口与 Replay 已点击切角，显示 fF 数值。Replay 各角 325 个 Net 均关联，2D／3D 显示覆盖。report-only、错配诊断与大网待补 |
-| AE-24 | 时钟 catalog/metadata、diagnostics、parents/children/path/subtree、layout 双向选择 | backend clock view/lookup/link/details | 部分。普通窗口用现有 CXX session 提供 Clock pack，树展示沿用 Rust。旧时钟树加载和布局查询仅在测试或 legacy-comparison 构建启用。普通原生窗口的 companion 和 Replay 共用 CXX 的五张历史时钟表读取；点选的名称及连接由原生画布提供。普通窗口和 Replay 已接 CXX 父子邻接、DAG 深度、环检测和子树统计。Rust 适配现有表及名称索引，并沿返回的父节点展示路径。GCD20 CTS 归档覆盖表内容和越界引用。同源 ILVS 夹具已用 XTest 复核节点定位以及从布局 OUT 切到第二棵时钟树。使用真实 TinyRocket CTS DEF 生成同源原生拓扑，Xvfb 已复核 4,107 节点的折叠、定位和清理。带时序的 CTS Replay 及编辑后重定位继续验收 普通 v3 快照走正式异步重载后，时钟面板重新从 CXX 会话取得输入端口坐标，定向验证从 120 到 360 DBU。 |
+| AE-24 | 时钟 catalog/metadata、diagnostics、parents/children/path/subtree、layout 双向选择 | backend clock view/lookup/link/details | 部分。普通窗口用现有 CXX session 提供 Clock pack，树展示沿用 Rust。旧时钟树加载和布局查询已移除。普通原生窗口的 companion 和 Replay 共用 CXX 的五张历史时钟表读取；点选的名称及连接由原生画布提供。普通窗口和 Replay 已接 CXX 父子邻接、DAG 深度、环检测和子树统计。Rust 适配现有表及名称索引，并沿返回的父节点展示路径。GCD20 CTS 归档覆盖表内容和越界引用。同源 ILVS 夹具已用 XTest 复核节点定位以及从布局 OUT 切到第二棵时钟树。使用真实 TinyRocket CTS DEF 生成同源原生拓扑，Xvfb 已复核 4,107 节点的折叠、定位和清理。带时序的 CTS Replay 及编辑后重定位继续验收 普通 v3 快照走正式异步重载后，时钟面板重新从 CXX 会话取得输入端口坐标，定向验证从 120 到 360 DBU。 |
 | AE-25 | 时钟 root fit、fold/search/issues、unit/real delay、tree dot/triangle | Rust graph layout/presentation，C++ topology stats | Rust 保留；postFloorplan 禁用后续真实时序、缺叶子 arrival/skew unknown、超大 fanout 不丢节点 |
 | AE-26 | layout 时钟父/子/selected overlay、markers 和 stale 清除 | backend revision-tagged highlight batch；Rust colors | 普通窗口端点按 ECCDB 精确查找，支持只有 Via 的块端口、命名实例端点及当前投影中心。关闭图及编辑后清理高亮。时钟网查询合并普通和特殊同名网，返回去重后的端口及布线图形。未布线网可按已放置端口定位，Via-only IO Pin、未放置端口排除及同名网阵列 Via 已有后端证据。真实 CTS 打开、定位及关图通过 Xvfb，编辑后重定位仍待验 |
 | AE-27 | 搜索 All/Net/Instance/Pin/Bus/Group、regex、cancel、truncated | backend 批量实体/投影查询；Rust regex/debounce | Net/Instance/Pin 部分；Group 已接原生 search worker 与 Locate，定向测试通过，实际 GUI 待验收；All 已由原生 worker 和 Locate 消费，定向用例通过；真实 GUI 与旧版结果对照待验收；Bus 从原生快照层级或显式成员文件查询，已接原生 worker 与 Locate；真实窗口待验。原生 regex callback 不能逐候选跨界成为最终高速路径，需量测 |
@@ -124,7 +124,7 @@ AE-01／02／03 已接 Studio 及直接打开三域／v3 的旁置 DRC。首次�
 | ME-13 | 保存/丢弃/关闭、等待进度和失败恢复 | backend native archive/staging；Studio 工程发布；Rust dialogs | 已接原生丢弃、独立 v3 保存与 Studio 宏保存握手。CXX 定向测试实际写出并重开，Studio 服务测试核对三域编辑的 revision、DBU 和位置；已复验真实 Electron 主进程启动的三域编辑窗口，经 ECC CLI 发布、正常关闭并重新打开。宏参数与 Tcl 一致，下游失效，原先已摆放的宏显示最新位置。v3 工程发布及 Pre Floorplan 工程输入保存也经实际 GUI 和 CLI 复验。已回放关闭 pending、宿主进程失去响应、停止等待并无保存关闭 关闭等待停止、宿主不可用时结束窗口与恢复 dirty 的定向用例已在原生会话执行。新版 Release 四宏三域已键盘撤销和重做，点击另存再重开验证位置。 |
 | ME-14 | 计划中要求 undo/redo | backend journal/apply/restore | 原版未发现生产 undo/redo 接线。新版原生会话已有事务栈和快捷键，定向验证纯暂存的移动和旋转、进 Core 后回退至上一次暂存位置、重做以及丢弃回到初始槽。暂存变化推进会话 revision，过期预览被拒绝。真实 GUI 快捷键回放待验。 |
 
-ME-11／13 的 Studio 正式编辑和 Sync 都先解析并验证阶段 ECCDB。只发布旧投影时，服务在打开编辑 workspace 前提示重新生成。以 companion 为唯一阶段元数据、旁置三域设计的宏编辑及工程发布已通过服务回归。旧 RPC 路径仅由显式对照 fixture 启用。同窗口双发布者与仅投影错误提示的实际窗口用例待集中验收。
+ME-11／13 的 Studio 正式编辑和 Sync 都先解析并验证阶段 ECCDB。只发布旧投影时，服务在打开编辑 workspace 前提示重新生成。以 companion 为唯一阶段元数据、旁置三域设计的宏编辑及工程发布已通过服务回归。Studio 已移除旧布局 RPC 和对照开关。同窗口双发布者与仅投影错误提示的实际窗口用例待集中验收。
 
 ## 5. 隐含调用链和已确认差额
 
@@ -150,11 +150,13 @@ AE-21 的旧 IR JSON 迁移沿用已有格式。backend 负责受限文件读取
 
 ### 5.4 宏编辑并非仅有一个 move API
 
+新版 Rust 从 CXX 获取预览和批量提交结果。逐图形文件队列已从 Viewer 移除。工程保存继续提交完整宏清单并处理工程 revision 冲突。
+
 原版 `run_macro_op` → `plan_macro_op_with_snap` → 全组 validation → `MacroOpQueue` → `pump_macro_queue`，随后每个宏写 `command-*.json`；`poll_edit_result`/snapshot reload 再 reconcile 和推进下一项。完整覆盖应包含上述全部工具、暂存宏、顺序和状态，不止“移动实例”。
 
 旧 staging 需要 `orient_by_name/status_by_name`，因为 snapshot 不足以表达这些权威属性；新 backend 应读取 ECCDB 真实属性。未提交草稿位置、选择/预览以及世界坐标 staging 槽由 backend 持有。拖动预览不得悄悄修改已提交设计。提交后 Instance bbox、Pin/OBS、Halo、hit、LOD、连接飞线、分类计数、analysis 关联和选择详情必须发布同一 revision。
 
-Studio 有 legacy RPC 和 CLI/local staging 两条路径。后者接受命令时仅更新本地 placements/sourceShapeVersions/stagingRevision，真正保存提交 workspace 宏参数/Tcl 并触发原工程发布规则；前者调用 ECC layoutEditApply/save 并校验 DEF/IDB/GDS/geometry。CXX 本地事务不能把 Studio 工程保存语义一并吞掉。
+CXX 会话持有编辑状态。Studio 不再维护逐图形的摆放副本。Save 通过 CLI 按工程版本提交宏参数和 Tcl，Sync 重新解析 ECCDB 来源并提供相应版本。只有保存成功后才能通知工程窗口采用新版本。
 
 ## 6. Backend 合同和数据生命周期
 

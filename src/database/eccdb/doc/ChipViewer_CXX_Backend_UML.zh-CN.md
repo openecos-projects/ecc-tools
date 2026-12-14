@@ -1,5 +1,25 @@
 # ChipViewer CXX Backend UML
 
+## 工程编辑的两个交互阶段
+
+```mermaid
+sequenceDiagram
+    actor User as 用户
+    participant UI as Rust Viewer
+    participant Native as CXX + ECCDB
+    participant Host as Studio
+    participant CLI as ECC
+    User->>UI: 拖动或批量调整宏
+    UI->>Native: 按 revision 预览并整组提交
+    Native-->>UI: 更新后的 revision 或拒绝原因
+    User->>UI: 保存工程
+    UI->>Host: control-save + 宏清单 + DBU + 已采用同步编号
+    Host->>CLI: 按工程版本导入 TCL
+    CLI-->>Host: 新版本或冲突
+    Host-->>UI: 控制结果
+    Note over UI,Host: 成功才清除脏状态。同步候选须在加载成功后采用
+```
+
 ## 2026-12-12 编辑手势
 
 ```mermaid
@@ -61,7 +81,7 @@ flowchart TD
 
 三文件加载和文本导入移交同一个会话。事务克隆才创建独立副本，按域往返原生载荷并复制层次与分析包。Studio 正常打开无需克隆。
 
-本文件给出核心用例图、所有权和 session/缓存时序。2026-12-07 审计基线为 ECCDB `4b600f87e`、Studio `2f1a33fc` 加当前工作树。普通主窗口权威输入现创建 CXX session，旧 `ChipViewDb` 相关类型仍有未迁移消费者。带“当前”的图描述已接入的路径，带“目标”的图定义后续实现合同。目标图中的操作名称描述能力，实际 CXX 方法与 DTO 尚待实现。
+本文件给出核心用例图、所有权和 session/缓存时序。2026-12-07 审计基线为 ECCDB `4b600f87e`、Studio `2f1a33fc` 加当前工作树。普通主窗口权威输入现创建 CXX session，Viewer 与 Probe 已删除旧库。带“当前”的图描述已接入的路径，带“目标”的图定义后续实现合同。目标图中的操作名称描述能力，实际 CXX 方法与 DTO 尚待实现。
 
 ## 用例图
 
@@ -117,7 +137,7 @@ flowchart TB
 
 DB 内的 Library PORT/OBS、IO Pin、显式 Patch/Rect/Polygon 和 Via 定义属于源几何。Backend 从这些数据生成实例坐标下的端口、线段轮廓和 Via 各层投影。普通实例 Pin 由 `PinProjection` 构造矩形、多边形和 Via 来源；普通路由由 `geometry_projection` 生成 exact batch 并做精确 hit-test。ECCDB 只提供权威存储和通用空间候选索引。[现有 CXX Session](../../../../../ecos-studio/ecos/chip-viewer/crates/chip-view-backend/cpp/chip_view_backend.cpp) · [DesignStore](../storage/design/DesignStore.h)
 
-默认窗口的准备态与已加载态都通过 CXX session 持有设计。成功完成重载后才替换 session 和对应 generation。旧 DB 句柄字段只在测试与 `legacy-comparison` 构建存在。
+默认窗口的准备态与已加载态都通过 CXX session 持有设计。成功完成重载后才替换 session 和对应 generation。单测同样使用原生夹具。
 
 | 标识或版本 | 维护方 | 用途和失效范围 |
 |---|---|---|

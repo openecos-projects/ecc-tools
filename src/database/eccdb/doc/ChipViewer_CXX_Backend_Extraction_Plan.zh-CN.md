@@ -1,5 +1,11 @@
 # ECCDB 核心与 ChipViewer CXX Backend 设计和迁移计划
 
+## 当前入口与退役范围
+
+Viewer、Probe 和单测均使用 CXX backend 与 ECCDB。Studio 集成分支的 R1 移除了旧库打开回退，R2–R4 移除了旧 crate、构建开关、分析与渲染支路和专属夹具。宏预览与整组提交、布线源记录平移通过会话执行。Rust 不再发送逐图形编辑 JSON，工程保存、放弃、同步仍通过控制目录与 Studio 协作。外部报告、录制及 Bus 等 companion 数据继续独立读取。历史版本仅从独立检出构建。下方带日期的旧基线描述用于追溯，接手以本节和 R0–R5 表为准。
+
+R5 已完成 Linux Viewer 编译、原生 Probe 查询、安装包内 Viewer 的真实拖动保存重开、普通 3D 拾取、软件渲染、外部 DRC 刷新、查询与 Replay 对照。远景纹理和 Replay 布线遮挡仍有差异。Electron 已删除旧布局 RPC、只读投影启动分支、逐图形命令接收端及重复的 DEF 和 masters 解析，保留工程版本校验、控制命令和报告联动。剩余验收包括从完整 ECC CLI 生成录制并从 Studio 打开，以及补齐可比的旧版编辑保存测量。结果、截图和环境只记录在工作区 daily。
+
 ## 2026-12-12 ECCDB 上游选取后的接入
 
 [公共几何计划](ECCDB_Public_Geometry_Refactor_Plan.zh-CN.md#上游选取的实施结果)记录 GDS SDK 标志、LEF/DEF 和适配器拆分及 Replay 采集缓存。ChipViewer 继续通过 CXX 会话读取现行格式，CXX 持有 Overview、Shape 索引和 LOD。真实窗口已复验查询、布线拖动并保存重开，以及 Replay 报告定位和帧切换。
@@ -22,7 +28,7 @@ Studio 独立锁定原生 Viewer 源码。ECC 的阶段发布端通过新版 ecc
 
 ## 2026-12-12 原生窗口 Release 对照
 
-窗口验收覆盖普通 2D/3D、选中及搜索、布线与宏编辑、报告刷新、LVS 回放和两种渲染后端。已修复 CAN-10 轮廓悬停、3D 截层顶面及 RP-34 无索引日志来源。默认 Release 在本批普通、查询、Replay 对照中旧库 trace 为空。对照专用 crate 仍存在。
+窗口验收覆盖普通 2D/3D、选中及搜索、布线与宏编辑、报告刷新、LVS 回放和两种渲染后端。已修复 CAN-10 轮廓悬停、3D 截层顶面及 RP-34 无索引日志来源。默认 Release 在本批普通、查询、Replay 对照中旧库 trace 为空。在这一历史基线中仍有对照 crate，已于 R4 移除。
 
 test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰值内存改善。后续分开处理开库耗时、远景纹理与 Replay 遮挡差异。当前结果不覆盖最终 AppImage、全部 Electron 操作及等价编辑性能，不能据此关闭整个迁移计划。
 
@@ -46,7 +52,7 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 
 本次复核直接沿 Studio service、`ChipViewerApp::open`、`PreparedViewer::prepare_native`、`NativeCanvasScene::open`、`LoadedViewer` 及 CXX `BackendSession` 查询调用链核对，没有把 bridge 声明或审计表单独算作已接通。
 
-- **已形成的主干。** CLI/Studio 能发现权威 ECCDB；正式 native canvas 由 CXX 持有 ECCDB session，普通 2D/3D、精确视口、概览、选择、搜索、连接、布线投影、宏放置及多类报告查询均有生产调用方。默认 Viewer 状态中的 `ChipViewDb` 句柄受 test/legacy-comparison 条件编译控制，主视图存在以 native session 为先的分支。默认 Viewer 和 Probe 的 Cargo normal 依赖图已排除 `chip-view-db`。旧查询与渲染 worker 留在显式 `legacy-comparison` 和少量历史 CPU/宏/时钟测试。分析 loader 的默认阶段 sidecar、地图回退和报告后台测试已改用 CXX native fixture。需继续迁移剩余夹具，并在发布产物中复核各入口、延迟错误及旧索引 trace。
+- **已形成的主干。** 普通 2D/3D、精确视口、概览、选择、搜索、连接、布线投影、宏放置及多类报告查询使用 CXX 会话。分析 loader 和报告后台测试使用原生 fixture。
 
 - **旁置报告晚发布已接线（CV-04、AE-01／02、ST-01／02）。** 直接打开三域或单文件 v3，以及带 geometry companion 打开时，都把设计旁的 `display.manifest` 登记到同一份监视清单。读取时沿已识别的权威路径，支持非标准 v3 后缀。新增回归检查晚发布后收到实际 DRC finding。仅旁置目录变化会刷新分析及报告状态，并保留现有 CXX 会话。设计文件或 companion 同时变化仍触发完整重载。12 月 10 日在同一个 AppImage Release 以裸三域、非标准后缀 v3、三域加 companion 分别完成 Xvfb，核对 GCD MET1 finding 发布、损坏、移除与相机和 epoch 保持。
 
@@ -54,30 +60,30 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 
 - **测试状态。** 之前完成的 Electron 服务 105 项与类型检查、ECC CLI 18 项、部分 Studio/Release/Xvfb 交互记录仍有效。旁置报告监视定向已通过。真实 v3（非标准后缀）、裸三域和 companion 三种入口均验证了晚发布、损坏、移除及保持同一个 CXX 会话。所有剩余功能接线后再统一执行完整回归、真实 headless 交互/视觉审查及同源旧新 Release/RSS 对照。
 
-- **旧 DB 退役进展。** `chip-render` 已脱离 `chip-view-db`，纯缓存只从调用方接收批次。图形 DTO 与 owner 类型标签由 `chip-model` 提供。普通窗口与 Replay 的时钟图面板由 Rust 的 `clock_tree/view_model.rs` 适配记录及 CXX 拓扑，旧拓扑算法只在对照与测试构建编入。v3 测试夹具已归到 `eccdb-reader/tests/support`。Viewer 和 Probe 默认编译均已移除对旧 crate 的生产依赖。显式对照编译通过，旧 Release 的提交、构建命令和现有产物路径已登记。集中验收需复核打包和生产零旧 DB 调用，达到退役条件后移除旧 crate。随后按非 Viewer 调用方清点 ECCDB 的兼容服务与归档选项。
+- **旧 DB 退役进展。** 图形 DTO 与 owner 类型标签由 chip-model 提供，普通窗口与 Replay 的时钟图由 Rust 适配记录及 CXX 拓扑。v3 测试夹具归 eccdb-reader/tests/support，Viewer 和 Probe 已移除旧 crate。
 
 ### ChipViewer 旧 ChipViewDb 实现彻底退役计划（2026-12-13）
 
-本计划把“旧库没有被常用场景调用”推进到“新版 ChipViewer 仓库和产品路径不再包含 ChipViewDb 实现”。上一批 AppImage 测试在 ECCDB 打开、宏编辑、布线编辑和重开场景中记录到零旧库事件，但这不能证明源码已移除。审计发现 `chip-view-db` crate 仍在 workspace；`chip-viewer-native` 仍保留可选 `legacy-comparison` feature、旧启动回退，以及 CPU 渲染、分析和宏暂存代码引用。普通测试通过不能替代这些路径的迁移与删除。
+目标是新版 ChipViewer 的源码、所有 Cargo feature、单测和打包图均不含旧库。历史对照由独立检出提供。
 
 | 阶段 | 工作范围 | 完成条件 |
 |---|---|---|
 | R0 调用面冻结 | 以 Studio 集成分支为准，按正式窗口、默认/可选渲染器、重载与错误回退、后台 worker、宏编辑、报告、Replay、Probe、测试/基准区分引用。逐条登记 `chip_view_db`/`ChipViewDb` 消费者和当前触发条件 | 清单覆盖 `ecos/chip-viewer` 全仓源码、构建脚本和正常入口；明确每项是迁移、删弃或独立基线工具；不把 isolated test 或零 trace 记成删除 |
 | R1 唯一原生打开路径 | 删除 `app.rs` 在原生来源缺失时的 `ChipViewDb::open_auto` 回退。整理 `snapshot_reload.rs` 的成功/失败、dirty 草稿和错误状态，使其只打开 CXX session。`native_canvas.rs` 中旧快照对照逻辑转成独立比较程序/旧分支，不进入 native app | 正常打开、重载、后台加载和失败回退均接受当前 ECCDB 输入并保持既有状态语义；默认程序不再包含旧 DB 打开路径 |
-| R2 渲染和编辑消费者迁移 | 审计 `app/cpu`、`app/render`、`cpu_world_source.rs`、`instance_visibility.rs`、`macro_staging.rs`、`step_view.rs` 和 `state.rs`。所有正式 CPU/GPU 渲染、图层/网格信息、编辑限制及 owner 查询改由现有 CXX scene/session 接口提供。未使用或已被 GPU/CXX 取代的旧 worker 直接删除 | 各受支持 renderer 及宏编辑均只从原生 scene/session 获取设计数据；不为保留旧数据库而维持影子索引或第二份 shape table |
-| R3 报告与后台分析迁移 | 清除 `analysis_loader.rs`、`search_worker.rs`、`timing.rs`、`clock_tree`、`diagnostics.rs` 的 Legacy 分支。外部 JSON/CSV/manifest 继续按其自身文件接口读取，设计几何、层信息、Net 和定位查询统一由 CXX session 提供 | DRC、天线、LVS、STA、时钟、搜索和地图的产品入口与异步重载继续工作；报告副文件与设计会话的配对和错误行为不退化 |
+| R2 原生宏与渲染保留、旧支路删除 | 宏打开、选取、放置、碰撞和重载已有 CXX `NativeMacroPlacement`/`BackendSession` 实现；删除 `macro_staging.rs` 里仅供 test/legacy-comparison 的 ChipViewDb helper。旧 `app/cpu`、`gpu_tile_worker`、`heatmap_composition` 按 module gate 只在测试/对照编译；正式 `Software`/`EguiOnly` 使用原生 CanvasScene，故删除旧数据库渲染实现和专属回归。保留几何算法、绘制策略等不依赖旧 DB 的纯单测 | 宏编辑和安全渲染模式继续使用 native session；以原生 fixture 覆盖宏选择、编辑、碰撞和 Software/EguiOnly 启动，确认不需要旧 shape index |
+| R3 原生分析保留、Legacy 数据源删除 | `analysis_loader.rs`、`search_worker.rs`、`timing.rs`、`clock_tree` 和 diagnostics 已有 native `BackendSession`/外部报告路径。移除 `AnalysisDesign::Legacy`、`TimingSource::Legacy`、旧 ClockTree 查询、旧搜索请求字段和所有 `cfg(test)` 的 ChipViewDb 分支。保留 JSON/CSV/manifest 报告解析，它们不是旧 DB | 原生入口继续覆盖 DRC、天线、LVS、STA、时钟、搜索与地图，既有对应功能测试继续由原生 session 或报告 fixture 验证 |
 | R4 测试与依赖图退役 | 将保留的 CPU/宏/时钟用例改为原生会话 fixture；删除不可迁移的旧实现专属测试、`legacy-comparison` feature、native app/probe 对 `chip-view-db` 的依赖及 workspace 成员；清理仅服务旧 crate 的文件和 Cargo.lock | `rg`/Cargo metadata 确认 ChipViewer workspace、Studio 正常构建、测试与打包图不含 `chip-view-db` 源码或依赖。旧版性能基线从独立旧 commit/worktree 生成，不从新版保留旧实现 |
 | R5 集中验收 | 在新默认构建和最终安装包验证所有正式入口，包括 GPU/CPU 如仍受支持、3D、报告、Replay、重载、宏/布线编辑、失败回退与后台任务。对比独立旧版同源 Release 的功能结果、耗时和 RSS | 功能矩阵通过；生产二进制静态依赖和动态 trace 均无旧 DB 构造、打开、查询、索引或全量 shape/owner 重建；旧新 Release 数据和环境配对，证据归 workspace daily |
 
 **实施顺序与边界。** 先做 R0 源码审计并更新调用清单，再按 R1–R4 连续迁移与删除，最后统一执行 R5。旧版本只允许在独立旧 commit/worktree 中用于对照，不可通过 feature 或旧 crate 留在新版产品仓库。Probe 若是新版工具，也迁移到 CXX backend；旧 Probe 性能基线同样由独立旧 commit 运行。SDK、报告数据文件和 Replay 输入不是 `ChipViewDb`，不因退役旧数据库而删除。开始时不扩大到 ECCDB 非 Viewer 服务清理。
 
-**R0 消费者审计。** Studio `19e1151d` 的 Viewer 和 Probe 源码有 37 个文件、112 行旧类型或模块引用。R1 已在 Studio 本地提交 `a7ff02aa` 中完成，正常打开和重载在没有原生 ECCDB 输入时统一返回缺少设计的错误，不再调用 `ChipViewDb::open_auto`。以下旧实现主要由测试和对照开关启用，正式软件模式不依赖旧 CPU 引擎。R2–R5 仍待实施。
+**R0 消费者审计。** Studio `19e1151d` 的 Viewer 和 Probe 源码有 37 个文件、112 行旧类型或模块引用。逐点查看 `app.rs` 模块 gate、宏暂存与 placement API、Analysis/Search/Timing/ClockTree source enum 后确认：这些主要是 `cfg(test)` 或 `legacy-comparison` 下的旧参考实现。正式宏、报告/搜索和时钟路径已有 CXX backend/native-session 实现；`app/cpu` 旧 scene/raster 只由对应测试/对照 gate 装载，普通 Software/EguiOnly 安全模式使用 native canvas。正常启动和 snapshot reload 的回退已在 Studio 本地提交 `a7ff02aa` 删除。原生能力已有产品调用。R2–R4 已完成，R5 由当前接手说明跟踪。
 
 | 范围 | 退役内容 | 保留行为 |
 |---|---|---|
 | R1 打开、重载与对照 | app.rs、snapshot_reload.rs 的 open_auto 和 native_canvas.rs 的双库比较 | 原生输入解析、失败保留原会话、独立旧提交对照 |
-| R2 渲染、编辑 | app/cpu 两个模块树、gpu_tile_worker、heatmap_composition、state、step_view、instance_visibility、macro_staging 的旧库实现 | 原生画布和软件显示、宏事务、图层规则 |
-| R3 分析 | analysis_loader、search_worker、timing、clock_tree、diagnostics 的旧数据源 | 原生几何与报告、时钟、地图和后台任务 |
+| R2 渲染、编辑 | app/cpu 测试/对照实现、旧 tile worker、macro_staging 的 ChipViewDb helper | 原生画布、安全渲染、宏事务及摆放查询已是正式路径，按原生 fixture 保留测试 |
+| R3 分析 | analysis_loader、search_worker、timing、clock_tree 的 Legacy enum/cases 和旧 DB 测试 fixture | CXX 几何查询及独立 JSON/CSV 报告读取；外部报告格式不属于 ChipViewDb |
 | R4 测试与依赖 | general、geometry_maps 和旧渲染夹具、Probe legacy 模块与 Cargo 依赖 | 用原生会话覆盖产品行为，保留独立格式与报告消费者 |
 
 - **ME-11／13 同窗口 Sync 失败恢复。** Studio 按同步编号保留候选发布版本。Viewer 后台打开失败或停止等待时保留旧会话与已采用编号。保存以已采用编号的工程版本提交，从而保留 ECC CLI 的冲突判定。
@@ -150,7 +156,7 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 
 | 范围 | 正式入口及已有证据 | 剩余工作 |
 |---|---|---|
-| CV-01 打开与重载 | 三域、v3、LEF/DEF 及带权威文件的 manifest 进入原生会话。旧会话字段仅在测试和显式 `legacy-comparison` 中编译。已有 test10 打开、三域原子重载和宏保存重开记录 | 逐条覆盖错误、重载、后台和回退路径，汇总默认构建旧 DB 调用点与运行计数 |
+| CV-01 打开与重载 | 三域、v3、LEF/DEF 及带权威文件的 manifest 进入原生会话。打开失败保留原会话，已删除旧库句柄。已有 test10 打开、三域原子重载和宏保存重开记录 | 逐条覆盖错误、重载、后台和回退路径，汇总默认构建旧 DB 调用点与运行计数 |
 | CV-02/03 画布与查询 | CXX 供应视口图形、LOD、层目录、搜索、点击和框选结果。当前 CXX Session 拥有普通画布的 primary 和有序框选 ID、Replace/Add/Toggle/Clear 状态及截断标记。当前 Release 两宏 manifest 正常入口已用鼠标验证 U1 点选、owner/bounds 详情、Replace/Add/Toggle 框选与 Escape 清空；三组件 GUI fixture 中 U0 宏及 Halo、U1、U_UNPLACED 加选为四个唯一句柄，Toggle 原区域后清空，视觉及旧 DB trace 均通过。异步重载回归确认失败时保留旧 session 选择，成功替换后新 session 为空选择。当前 AppImage 还验证关闭 Instances 显示类后拖框返回空集合；先选 U1 再隐藏后，详情仍保留且画布不绘制对象，符合原版行为。`invalidate_after_edit` 定向测试确认移动被选中的实例后 primary ID 保持、CXX 详情 bounds 更新到新位置。物理层规则已由 CXX 接入普通窗口提示。布线 Via 的名称、层序与默认标记已通过普通选择链路的定向用例。普通 2D exact 已使用设计线宽和端帽延伸量，并保留凹多边形缺口。实例 Pin 过孔命中、矩形空心填充和普通 3D 近景拾取已有定向证据 | 普通 Canvas selection 状态已迁至 CXX。继续验证编辑后真实 GUI 刷新、复杂对象、隐藏状态下 Search/Clock overlay、Overview/3D 高亮及像素 parity。宏编辑暂存工具选择仍由其独立编辑会话维护 |
 | CV-04 报告与地图 | 普通窗口已接 CXX DRC/天线/LVS finding 解码和位置索引，STA、IR/功耗及 3D 有产品入口。旧 IR JSON 的读取、校验和采样聚合已移入 backend。EM 和 RCX 普通地图已调用 CXX 格网接口，RCX 复用当前会话解析 Net。普通功耗图和 Replay 可显示 iPW 报告中的未匹配实例数。TinyRocket 的 131 条 RoutingOpen 有定位截图。2026-12-09 Release GUI 以原始 GCD `output.def` 和 ICsprout55 PDK 重新生成当前 schema 三域，并加载来自同一 GCD run 的 15 条 `metal_short` finding；稳定帧绘制 9,741 个 primitive，侧栏 15/15，双击 finding 显示原始 bounds 和 nets。ECC CLI `chipview` 入口已有真实 Viewer 回放。Studio AppImage 正常打开 workspace 的 DRC 流程卡，并由 `chipViewerService` 按快照中的已提交 step 传入原生三域和 DRC JSON/CSV；Xvfb 中用 None/All 清除并恢复 15 条 finding，旧 DB trace 为零 | Studio workspace 是用 ECC `commit_engineering_snapshot` 从 ledger 发布的完成态 DRC 快照；三域设计与 finding 来自同一归档 GCD run，provider JSON/CSV 为临时标准化产物，未重新运行 DRC solver。普通 DRC 已回放手动重载、损坏 JSON 保留统计及修复恢复。原生重载清除上份天线和 LVS 的选中行，LVS 已经修复前后 Release 视觉对照。仍需真实报告发布换版、晚到结果、端点歧义、缺失来源、IR/EM/RCX 跨视图定位及同源报告旧版 parity 与性能 |
 | CV-05 宏编辑 | CXX 已处理拖动、组吸附、摆放规划、提交及历史。三域和 v3 经真实 CLI 发布、冲突拒绝和重开已有记录 | 普通窗口的暂存状态、碰撞和历史已由 CXX 管理。宏点选和框选已接 CXX，Rust 合并有序选择。继续核对编辑后投影失效与关闭错误路径 |
@@ -188,7 +194,7 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 | 报告和地图 | `analysis_loader` 由原生会话启动，实际入口覆盖 DRC、天线、LVS、STA、时钟、IR、功耗、EM、RCX。裸 ECCDB 旁置报告晚发布、损坏、移除已有窗口证据。GCD iEMIR／iRCX 和 TinyRocket 多角 iSTA 报告已完成普通窗口交互；GCD 同源报告及 TinyRocket 时钟到达值已从原生 Replay 回放。ICS55 GCD 的 STA 和原生 iCTS Replay 已补验 | 真实 iPW 至 iEMIR 链路受 ICS55 Liberty 地线关联阻塞，正式工艺提取参数及 TinyRocket iCTS 重跑仍开放。 |
 | 宏编辑与保存 | Viewer 的原生摆放工具、预览、批量校验、提交与历史已接 CXX；独立快照及 Studio/ECC 发布、关闭与重开已接正式链路 | 三域宏编辑已在 Release 用键盘撤销、重做，点击保存后重开保留位置。同一窗口双发布者和随另存的外部来源仍有补验场景 |
 | Replay | `--replay`、Studio Replay 按钮从 CXX 恢复帧，支持时间轴和 2D/3D 报告及路由观察。sample3 的 ECC CLI 录制、Studio 按钮、拥塞和详细布线已回放；TinyRocket LVS 的 3D 全报告和单条定位已确认 | 原版 Release 不能直接打开新 sample3 录制。该限制影响旧格式性能对照，已保存当前产品验收证据 |
-| Backend 缓存与退役 | CXX 会话持有粗 LOD、投影和索引并在编辑后失效。Viewer／Probe 默认 normal 依赖树无旧 crate；真实运行探针已有零事件 | 三域及 v3 的粗 Overview、图层和类别统计已接 CXX 磁盘缓存。真实窗口、最终包与配对性能待集中验收。显式对照和部分测试仍引用旧 crate，退役及最终包复核待完成。ECCDB 的旧概览绑定已退役，阶段缩略图走原生 Viewer |
+| Backend 缓存与退役 | CXX 会话持有粗 LOD、投影和索引并在编辑后失效。Viewer／Probe 默认 normal 依赖树无旧 crate；真实运行探针已有零事件 | 三域及 v3 的粗 Overview、图层和类别统计已接 CXX 磁盘缓存。真实窗口、最终包与配对性能待集中验收。旧 crate 已从所有 Cargo 目标删除。ECCDB 的旧概览绑定已退役，阶段缩略图走原生 Viewer |
 
 ### 2026-12-10 退役与核心构建接手点
 
@@ -203,7 +209,7 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 - **几何目录收敛**。原 `storage/design/geometry` 已并入 `storage/geometry`，CMake、ECCDB 和 Studio CXX 引用已统一。Tech／Library／Design 共用几何存储实现，各域持有自己的数据。Design 门面统一查询非 Wire 记录与紧凑 Wire。已将点集范围、原点八向变换统一供存储、物理服务与 Viewer。生成式 Design Via 的逐 cut 与盒查询已复用同一公式。[存储审计](ChipViewer_Audit_Storage.zh-CN.md#两个几何目录的收敛) · [当前几何存储调研](ECCDB_Geometry_Storage_Survey.zh-CN.md)
 - **公共几何重构接手点（2026-12-11）**。Tech、Library 和 Design 的几何由业务对象持有。当前 native 容器 v2 写 Tech/Library/Design schema 13/7/21，v3 的 geometry minor 2 保存 SPECIALNET 局部序号。Wire 使用紧凑句柄。CXX 已支持普通网和 PDN Wire 上的线段与 Via 平移，画布、保存和实际工具的验收见阶段表与 daily。[需求规格](ECCDB_Public_Geometry_Requirements.zh-CN.md) · [精简计划](ECCDB_Public_Geometry_Refactor_Plan.zh-CN.md#8-阶段计划和交接条件) · [UML](ECCDB_Public_Geometry_UML.zh-CN.md)
 - **阶段缩略图和索引减重**。Studio 阶段保存通过 `chip-viewer-native --eccdb … --write-thumbnail …` 读取暂存的权威 v3，由现有 CXX 会话的 Overview 占用格生成 1024×1024 PNG。渲染成功才开始发布文件。空间候选记录从 72 B 减为 48 B，保留 Wire、Net、layer 筛选和增量维护。后续按实际编辑工作量判断反查表是否值得减重。
-- 先解除可独立迁移的新版测试对旧 DB fixture 的依赖。搜索 worker、普通 DRC 显隐拾取、宏暂存清单解析与设计状态合并已使用原生会话。普通 v3 的报告覆盖、空 DRC pack、重载后 DRC 与时钟换源、STA display 损坏回退，以及 Replay 的冻结归档附件校验，改用当前 writer 产生的权威 v3 fixture。并发重载限制、恢复 dirty、关闭等待及 CPU 回退入口测试使用原生会话。显式 `legacy-comparison` 和剩余旧渲染参考用例留待集中验收达到退役条件后清理。对照 Release 继续取独立原版工作树。
+- 先解除可独立迁移的新版测试对旧 DB fixture 的依赖。搜索 worker、普通 DRC 显隐拾取、宏暂存清单解析与设计状态合并已使用原生会话。普通 v3 的报告覆盖、空 DRC pack、重载后 DRC 与时钟换源、STA display 损坏回退，以及 Replay 的冻结归档附件校验，改用当前 writer 产生的权威 v3 fixture。并发重载限制、恢复 dirty、关闭等待及 CPU 回退入口测试使用原生会话。旧 feature 已删除，独立渲染参考计算仅用于测试。对照 Release 继续取独立原版工作树。
 - TinyRocket 常规 Replay 2D 已恢复可辨认的 PDN 条带及 LVS 点击定位。test10 远景配色已按层密度及图层顺序合成并完成新 Release 目视复核，纹理仍比原版细碎。Replay 3D 的 TinyRocket LVS 全报告与第三项结果定位均已通过真实窗口复核。最终打包继续验收。sample3 当前 CLI 录制在原版 Release 的旧摘要字段合同上被拒绝，登记为格式差异。用等价旧格式夹具补正式配对。
 
 以 ChipViewer 的实际功能为需求来源，将 ECCDB 的权威设计数据、Viewer 的显示投影和 Rust 界面拆清楚。C++ backend 持有原生 ECCDB session，负责数据查询和 Viewer 派生数据。Rust Viewer 负责输入、界面和绘制。用新旧版本在同一数据和同一交互序列下的结果与性能对比验证拆分效果。
@@ -218,7 +224,7 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 ### 最终完成标准（适用于主代理与全部子代理）
 
 - **功能覆盖。** 原版审计矩阵中每项用户功能均已通过新版正式入口接通。所有设计读写、查询、几何投影及对象关联都走 CXX backend，由它直接访问 ECCDB。Rust 保留界面与渲染；外部报告及纯报告 Replay 由 backend 依其实际来源加载。
-- **旧 DB 在新版产品路径使用次数为零。** 核查正式构建及其生产调用链，包括启动、重载、后台 worker、2D/3D、报告定位、编辑和 Replay 的延迟分支与错误回退。依赖／调用点检查与正式运行 trace 并用。`ECOS_LEGACY_CHIP_VIEW_DB_TRACE` 记录旧库打开、构造、查询与索引构建，GUI harness 保存 `legacy-db-count.json`。另用仅提供新输入的真实运行确认旧 `ChipViewDb` 的构造、打开、查询以及 Rust 全量 shape/owner 索引重建均为零。旧程序和独立转换工具可用于对照，分开构建或运行。
+- **旧 DB 在新版产品路径使用次数为零。** 核查正式构建及其生产调用链，包括启动、重载、后台 worker、2D/3D、报告定位、编辑和 Replay 的延迟分支与错误回退。依赖／调用点检查与正式运行 trace 并用。旧源码退役后，旧事件写入器也已移除。空 trace 仅供历史对照。核对全部构建目标、锁文件和调用点，并核对包内 ECCDB 动态链接、原生查询、编辑 revision 与帧记录。另用仅提供新输入的真实运行确认旧 `ChipViewDb` 的构造、打开、查询以及 Rust 全量 shape/owner 索引重建均为零。旧程序和独立转换工具可用于对照，分开构建或运行。
 - **开发与集中验收。** 连续完成整批功能；期间仅为当前改动做必要编译、定向检查或复现。接线完成后统一执行完整回归与真实 headless 操作，逐张目视审查关键截图。差异登记到对应功能行，修复并重跑受影响场景，最终以修复后的同一构建验收。
 - **新旧性能交付。** 按第 8 节，用同源输入、相同操作和配置对照正式旧／新 Release，至少包含 routed test10 和真实报告／多帧录制。逐项列出冷／热打开、首个有效帧、平移缩放与 LOD、搜索／选择、编辑刷新、保存重开、分析定位、Replay 切帧的耗时，以及 CPU、峰值 RSS、归档及缓存大小。报告原始样本、P50/P95 和差值，解释退化及修复结果。全部功能、零旧 DB、视觉和性能证据齐备后才标记整体完成。
 
@@ -528,7 +534,7 @@ ChipViewer 的 Offline Replay 是产品功能，必须纳入新架构需求。iR
 ### CV-01 三域文件接入主窗口
 
 - 普通窗口几何输入支持 `--native-canvas-binary TECH LIBRARY DESIGN`，并与 LEF/DEF 输入互斥，由同一个正式加载和重载入口交给 CXX。三域均纳入文件监视。
-- 普通 `--eccdb`、三域、LEF/DEF 和 companion-backed `--manifest` 在生产构建均选择 native CXX session。旧 `ChipViewDb` open、旧几何查询和 CPU/GPU 网格索引 worker 仅留 `test`/`legacy-comparison` 配置。默认 Viewer 和 Probe 的 normal Cargo 依赖图均已排除旧库。逐 worker、延迟错误回退和 packaged binary 的零构造/查询 trace 仍待完整验收。
+- 普通 `--eccdb`、三域、LEF/DEF 和附带权威设计的 manifest 均使用 CXX session。全目标 Cargo 依赖图和正常运行时入口都要复核。
 - 已用同源 ILVS 旧 v3 和三域文件跑通 Release 主窗口的 XTest 回放，覆盖 LOD、缩放、平移、点选、DBU/微米、M1 开关和 Pin 搜索高亮。结合小设计及完整 routed 基准的文件恢复结果验证后续格式选择。
 
 ### CV-02 原生 2D 的 LOD 输入

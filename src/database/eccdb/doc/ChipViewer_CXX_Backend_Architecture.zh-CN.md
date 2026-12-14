@@ -25,9 +25,9 @@ ECCDB 保存可编辑、可交换的核心 EDA 数据、稳定 ID、关系和恢
 
 ECCDB 可以提供数据库语义所必需的实体关系、通用查询能力和最小权威索引。Viewer 专用空间树、投影 Shape、LOD、tile/render cache 与可选 sidecar 由 C++ backend 拥有。backend sidecar 可删除重建，并通过 source identity/revision、schema 和 projection/cache algorithm version 校验。
 
-Studio Electron 从阶段产物定位并预检权威设计。查看和宏编辑传 v3 或三域入口，随附的 geometry companion 可提供 Bus、DRC、时钟和 display 目录。预检缺少权威设计时直接返回工程步骤错误。编辑 Sync 复用这套预检，完成后将来源写入同步响应，由 CXX 准备并原子替换当前会话。旧的投影及布局 RPC 由显式对照夹具启用。
+Studio Electron 从阶段产物定位并预检权威设计。查看和宏编辑传 v3 或三域入口，随附的 geometry companion 可提供 Bus、DRC、时钟和 display 目录。预检缺少权威设计时直接返回工程步骤错误。编辑 Sync 复用这套预检，完成后将来源写入同步响应，由 CXX 准备并原子替换当前会话。Electron 只接收会话控制命令。宏初始位置可从工程 Tcl 读取，图形编辑、碰撞和预览均由原生会话处理。
 
-ChipViewer 和 Probe 的默认生产依赖通过 `chip-view-backend` 到 ECCDB。普通 2D 的 GPU 与软件绘制共用同一原生设计会话。旧 Rust DB 及其索引、tile worker 和软件场景保留在显式 `legacy-comparison` 及旧行为测试中，供退役前核对和性能复现。
+ChipViewer 和 Probe 的所有 Cargo 目标经 `chip-view-backend` 访问 ECCDB。GPU、Software、EguiOnly 共用原生画布。旧 Rust DB、索引、tile worker、CPU 场景和对照 feature 已删除。测试参考代码只处理值，不创建第二份设计。
 
 ```mermaid
 flowchart LR
@@ -169,7 +169,7 @@ Selection 和 Probe 按选中句柄向 CXX 请求路由详情。CXX 访问所属
 
 普通近景 2D/3D Pin 和 OBS 由 CXX query_instance_details 从视口相交实例展开。Pin 组件保留端子对应的普通或特殊 Net ID，OBS 保留图层、变换后多边形及 flags。会话按实例 packed ID 和未裁剪源序号分配 OBS 投影句柄，按需重展开用于详情与高亮。布局编辑保持源句柄，更新坐标；会话重开时按新会话解析。2D 只有启用实例近景细节时才将实例 OBS 纳入拾取，设计本身的 blockage 一直按现有显隐参与。实例的位置和原始 Master 几何来自 ECCDB，PhysicalDesignService 执行底层变换。
 
-默认构建中的 STA、时钟树、嵌入式 DRC、搜索及后台图元分类与引导线准备以 CXX 会话或报告接口为数据源。时钟端点返回当前会话的实例 Pin 或 IO Pin 图形标识，时钟网从 ECCDB 按名称查两类网及其连接，返回预算内去重的已放置端口与布线实体。Rust 按节点邻接关系应用高亮及相机联动。普通功耗报告目录绑定当前 CXX 几何 epoch，报告工作线程仍可返回数据，UI 只发布同 epoch 的功耗叠图。旧 DB 对应分支与 Rust 设计索引预热仅在测试或 legacy-comparison 构建编译。 Replay 完成帧为时钟报告引用建立 CXX 定位索引，随本次结果批次发布。Rust 根据当前场景版次提交点击并消费对象和范围。
+默认构建中的 STA、时钟树、嵌入式 DRC、搜索及后台图元分类与引导线准备以 CXX 会话或报告接口为数据源。时钟端点返回当前会话的实例 Pin 或 IO Pin 图形标识，时钟网从 ECCDB 按名称查两类网及其连接，返回预算内去重的已放置端口与布线实体。Rust 按节点邻接关系应用高亮及相机联动。普通功耗报告目录绑定当前 CXX 几何 epoch，报告工作线程仍可返回数据，UI 只发布同 epoch 的功耗叠图。旧 DB 分支和设计索引预热已移除。 Replay 完成帧为时钟报告引用建立 CXX 定位索引，随本次结果批次发布。Rust 根据当前场景版次提交点击并消费对象和范围。
 
 普通 STA 由 Rust 收集单条路径的有序 (instance, pin) 请求，通过一次 CXX timing_endpoints 调用查询。CXX 保持输入次序和重复端点对应关系，并复用现有实例 Pin 几何与 net resolver。Rust 按单路径缓存已查询端点并过滤重复请求。Rust 继续处理 report schema、corners 和路径呈现。
 
@@ -323,7 +323,7 @@ Replay 维护独立历史场景。Backend 读取 catalog、attempt、manifest �
 
 宏工具栏和快捷键将有序选择的 DBU 矩形、暂存标记、Core/Die 与网格定义提交给 CXX 规划器。宏工具的移动、间距、对齐、方向变换及编排由 CXX 返回目标矩形、DEF 朝向与跳过原因，Rust 用选择下标恢复实例身份并提交现有 CXX/ECCDB 批量事务。居中使用包围盒中心，对齐可用首个选中且可操作的宏作参考，吸附保持原入口的整数舍入规则。方向变换以 master symmetry 校验目标朝向，按单宏或组包围盒中心定位。Swap 交换中心并保留当前朝向及其摆放尺寸。宏画布拖动将起始矩形与指针 DBU 增量交给 CXX。CXX 按组包围盒吸附，已摆放组可夹紧到 Core，包含暂存宏时须拖入 Core 才能提交。Rust 在手势开始时捕获 CXX 会话和 revision。目标变化后用同会话的只读校验生成预览结果，CXX 在正式提交时复用尺寸、边界、组内和静止实例碰撞规则，并在写锁下复核 revision。Rust 显示预览并处理手势、取消与释放，暂存画布的槽位、保存位置矩形和标准单元面积占位投影由 CXX 计算。打开、重载与 Sync 在后台调用 CXX 读取 Studio schema 1 暂存清单。CXX 转交有类型的配置，Rust 按清单顺序组装初始槽位，交给 CXX 会话。预览和写锁内的提交使用 CXX 当前槽位，和 ECCDB 的实际摆放一起校验。CXX 会话事务记录暂存位置和朝向，应用、撤销、重做与丢弃推进会话 revision。仅改变暂存时，ECCDB 的设计 revision 保持原值。Rust 读取当前可见的槽位，用于绘制和保持选中对象。标准单元占位只用于显示。 三域、Binary v3 及直接打开由 CXX 从 ECCDB 查询宏目录，以及未放置的非宏实例数量和 master 面积。Studio 原生编辑传工作区 Tcl 坐标，旧清单仍可为历史工作流提供既有聚合值。Studio 工程保存提交 Tcl 和宏参数，阶段 ECCDB 文件可继续保留发布前的位置。从 Pre Floorplan 保存时登记下一步的手工宏位置，从已成功 Macro Placement 保存时确认该阶段的已发布宏位置。编辑入口将工作区 Tcl 的微米坐标随暂存数据交给 CXX。CXX 以原生 DBU 换算，使用工作区已保存的位置和朝向初始化对应宏，旧暂存清单的 DBU 位置只补齐未放置的宏。初始化校验批次并作为撤销和丢弃的基线。保存获工程确认时 Studio 刷新来源文件，后续重载在后台准备新会话。
 
-独立打开时，backend 提交至持有的 ECCDB，并调用 DB 原生归档保存。独立三域保存生成的目录可用 `--eccdb <目录>` 直接重开，入口展开三个原生域并使用同一 CXX 会话；单文件继续走归档读取。Studio 模式下，backend 仍管理编辑与预览，工程层负责锁、expected workspace revision、幂等 command ID、`macro.placements`/Tcl 发布和下游阶段失效。现有 CLI staging 保存主要提交工程参数和 Tcl，legacy RPC 保存还核对 DEF/IDB/GDS/geometry 产物。因此验收分别检查 DB 保存重开和工程发布完成，并覆盖旧 workspace revision 的冲突与失败恢复。Studio 两条编辑/保存路径（`ecos-studio/ecos/gui/apps/desktop-electron/electron/services/chipViewerService.ts`） · 工程提交边界（`ecos-studio/ecc/chipcompiler/cli/command_handlers/macro.py`）
+独立打开时，backend 提交至持有的 ECCDB，并调用 DB 原生归档保存。独立三域保存生成的目录可用 `--eccdb <目录>` 直接重开，入口展开三个原生域并使用同一 CXX 会话；单文件继续走归档读取。Studio 模式下，backend 仍管理编辑与预览，工程层负责锁、expected workspace revision、幂等 command ID、`macro.placements`/Tcl 发布和下游阶段失效。Viewer 保存时提供原生摆放与 DBU 比例，Electron 调用 CLI 导入并向工程窗口通知新版本。验收分别检查 DB 保存重开和工程发布完成，并覆盖过期 workspace revision 的冲突与失败恢复。Studio 会话控制（`ecos-studio/ecos/gui/apps/desktop-electron/electron/services/chipViewerService.ts`） · 工程提交边界（`ecos-studio/ecc/chipcompiler/cli/command_handlers/macro.py`）
 
 Studio 原生宏编辑的 Sync 命令经既有窗口通道发给宿主。宿主比对解析前后的 workspace revision，并返回已发布 ECCDB 路径、可选 companion 和本次专用宏位置文件。Viewer 后台打开新 CXX 会话并核对来源与 staging，成功后才切换并保存同步编号。同步失败或用户停止等待时，已有会话、草稿和已采用编号保留。后续保存携带当前会话的编号，宿主查该编号对应的 workspace revision，再交 ECC CLI 校验。新的候选响应在保存前独立记录，成功提交会清理已过期的候选。
 
@@ -343,7 +343,7 @@ C／Python 事务回滚快照复用 v3 的权威对象序列化，保留报告 p
 
 Rust 用 `grid_catalog` 的源 ID、关联层和步长选择需要绘制的 TRACKS 与 GCELLGRID，并提交视口。`Session::query_grid_lines` 从当前 ECCDB Floorplan 定义展开网格，以设计范围裁剪，按可见序号均匀抽样，每组至多返回 4096 条 DBU 线段。返回线段带源 ID，Rust 依此选择描边样式并变换到屏幕坐标。
 
-现有 `ChipViewBackend` 面向不可变快照，要求 `shapes()`/`owners()` 全量切片，`ChipViewDb::build` 据此构造图层和 ShapeId 索引。默认 Viewer 的 `PreparedViewer` 和 `LoadedViewer` 持有原生 session，旧 DB 字段只编入测试和显式对照构建。旧 CPU 场景 worker 收到首个对照请求才启动。普通窗口和 Replay 共用 CXX 时钟拓扑计算。Rust 将既有时钟报告记录转成局部节点、边和根的批次，CXX 返回父子邻接、深度、环状态和子树统计。Rust 持有屏幕图、文本搜索索引和当前选择。
+原版 ChipViewBackend 依赖完整 shapes/owners 切片，已退役。Viewer 的 PreparedViewer 与 LoadedViewer 使用原生会话。普通窗口和 Replay 共用 CXX 时钟拓扑计算。Rust 将既有时钟报告记录转成局部节点、边和根的批次，CXX 返回父子邻接、深度、环状态和子树统计。Rust 持有屏幕图、文本搜索索引和当前选择。
 
 普通 `--eccdb`、三域、LEF/DEF、manifest companion 均通过 native session。当前 CXX 提供 category-filtered exact render/hit-test、详情、Instance/Net/Pin 按需搜索、连接查询、marquee 和分类粗粒度 overview。`U0/A` 的实例 Pin 高亮、关联 Net 和联合范围聚焦已有小型 GUI 回放记录。原生 2D 的 All、Group 和 Shape ID 已接线。Bus、3D/部分覆盖和宏编辑已接原生会话。完整 owner-local attributes、Replay frame session、旧清单兼容以及剩余分析与编辑能力继续按主计划迁移。接口存在、生产入口调用和交互验收分别由主计划维护。
 
