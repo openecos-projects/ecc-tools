@@ -41,55 +41,11 @@ namespace {
 using IndexedRect = std::pair<GTLRectInt, int32_t>;
 using RectRTree = bgi::rtree<GTLRectInt, bgi::quadratic<16>>;
 
-bool isRequested(RVCluster& cluster, ViolationType type)
-{
-  const auto& types = *cluster.get_drc_check_type_set();
-  return types.empty() || types.contains(type);
-}
-
-void copyCachedViolations(const CachedViolations& src, CachedViolations* dst, std::vector<Violation>& out, const RVLayerSelection* dirty,
-                          bool exact_types, const auto& keep)
-{
-  const auto copy_bucket = [&](const std::vector<Violation>& bucket, auto destination) {
-    if (exact_types) {
-      auto& target = dst ? destination() : out;
-      target.insert(target.end(), bucket.begin(), bucket.end());
-      return;
-    }
-    auto* target = dst ? (dirty ? nullptr : &destination()) : &out;
-    for (const Violation& violation : bucket) {
-      if (keep(violation.get_violation_type())) {
-        if (!target) {
-          target = &destination();
-        }
-        target->push_back(violation);
-      }
-    }
-  };
-  for (const auto& [layer, bucket] : src.routing) {
-    const uint64_t bit = layerBit(layer);
-    if (!dirty || (bit && !(dirty->routing & bit))) {
-      copy_bucket(bucket, [&]() -> auto& { return dst->routing.try_emplace(dst->routing.end(), layer)->second; });
-    }
-  }
-  for (const auto& [layer, bucket] : src.cut) {
-    const uint64_t bit = layerBit(layer.first);
-    if (!dirty || (bit && !((layer.second ? dirty->cut_with_routing : dirty->cut) & bit))) {
-      copy_bucket(bucket, [&]() -> auto& { return dst->cut.try_emplace(dst->cut.end(), layer)->second; });
-    }
-  }
-  if (!dirty || !dirty->cut) {
-    copy_bucket(src.diff_layer_cut, [&]() -> auto& { return dst->diff_layer_cut; });
-    copy_bucket(src.max_via_stack, [&]() -> auto& { return dst->max_via_stack; });
-  }
-}
-
 bool sameShape(const DRCShape* lhs, const DRCShape* rhs)
 {
   return lhs->get_rect() == rhs->get_rect() && lhs->get_layer_idx() == rhs->get_layer_idx() && lhs->get_net_idx() == rhs->get_net_idx()
-         && lhs->get_is_routing() == rhs->get_is_routing() && lhs->get_is_obs() == rhs->get_is_obs() && lhs->get_is_special_net() == rhs->get_is_special_net()
-         && lhs->get_source_type() == rhs->get_source_type() && lhs->get_ndr_spacing() == rhs->get_ndr_spacing()
-         && lhs->has_hard_spacing() == rhs->has_hard_spacing();
+         && lhs->get_is_routing() == rhs->get_is_routing() && lhs->get_is_obs() == rhs->get_is_obs()
+         && lhs->get_is_special_net() == rhs->get_is_special_net() && lhs->get_source_type() == rhs->get_source_type();
 }
 
 template <typename Fn>
@@ -193,9 +149,6 @@ void addShapeToLayerData(std::map<int32_t, RVLayerData>& layer_data, DRCShape* d
     return;
   }
 
-  if (drc_shape->get_ndr_spacing() > 0) {
-    rv_layer_data.ndr_shapes.push_back(drc_shape);
-  }
   rv_layer_data.has_obs_shapes |= drc_shape->get_is_obs();
   RVRoutingNet& routing_net = rv_layer_data.nets[drc_shape->get_net_idx()];
   routing_net.has_obs |= drc_shape->get_is_obs();
@@ -275,7 +228,6 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
     polygon.hole_poly.set(vertices.begin(), vertices.end());
     if (!need_polygon_only) {
       rv_layer_data.max_rect_pool.push_back({rect, polygon_id, is_env});
-      polygon.updateMaxRectWidth(rect);
       if (is_env) {
         env_rect_rtree_inputs.emplace_back(rect, net_idx);
       }
@@ -386,7 +338,6 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
         }
       }
       rv_layer_data.max_rect_pool.push_back({gtl_rect, polygon_id, is_env});
-      polygon_data.updateMaxRectWidth(gtl_rect);
       if (from_env && (!has_result || separate)) {
         env_rect_rtree_inputs.emplace_back(gtl_rect, net_idx);
       }
@@ -548,8 +499,8 @@ std::vector<Violation> RuleValidator::verify(std::vector<DRCShape> drc_env_shape
   // Allocate the cached model before clusters take pointers into it.
   auto retained = cache ? std::make_shared<RVModel>(std::move(model_storage)) : nullptr;
   RVModel& rv_model = retained ? *retained : model_storage;
-  if (options) {
-    rv_model.recordVerificationContext(DRCDM.getDatabaseRevision(), *options, cache != nullptr);
+  if (retained) {
+    retained->recordVerificationContext(DRCDM.getDatabaseRevision(), *options);
   }
   setRVComParam(rv_model);
   buildRVClusterList(rv_model, cache ? cache->get() : nullptr, options);
@@ -573,11 +524,6 @@ void RuleValidator::setRVComParam(RVModel& rv_model)
   int32_t only_pitch = DRCDM.getOnlyPitch();
   int32_t cluster_size = ids::kRuleClusterPitchCount * only_pitch;
   int32_t expand_size = ids::kRuleClusterHaloPitchCount * only_pitch;
-  for (const auto* shapes : {&rv_model.get_drc_env_shape_list(), &rv_model.get_drc_result_shape_list()}) {
-    for (const auto& shape : *shapes) {
-      expand_size = std::max(expand_size, shape.get_ndr_spacing());
-    }
-  }
   /**
    * cluster_size, expand_size
    */
@@ -597,11 +543,6 @@ void RuleValidator::buildRVClusterList(RVModel& rv_model, RVModel* previous, con
   auto& env = rv_model.get_drc_env_shape_list();
   auto& result = rv_model.get_drc_result_shape_list();
   const auto& regions = rv_model.get_drc_check_region_list();
-  for (DRCShape& drc_result_shape : result) {
-    if (drc_result_shape.get_net_idx() < 0) {
-      DRCLOG.error(Loc::current(), "The drc_result_shape_list exist idx < 0!");
-    }
-  }
   const bool parallel = env.size() + result.size() >= 16384 && !omp_in_parallel() && (!options || options->max_threads != 1);
   const int threads = options && options->max_threads > 0 ? options->max_threads : omp_get_max_threads();
   const PlanarRect empty(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN);
@@ -624,35 +565,11 @@ void RuleValidator::buildRVClusterList(RVModel& rv_model, RVModel* previous, con
     return PlanarRect(lx, ly, ux, uy);
   };
   PlanarRect bounding_box = empty;
-  PlanarRect result_bounds = empty;
-  const RVModel* env_source = options && options->env_cluster_cache ? options->env_cluster_cache->get() : nullptr;
-  const auto shares_environment = [&](const RVModel* source) {
-    return source && rv_model.get_shared_env_shapes() && rv_model.get_shared_env_shapes() == source->get_shared_env_shapes()
-           && source->get_database_revision() == rv_model.get_database_revision();
-  };
+  const bool shared_env = previous && rv_model.get_shared_env_shapes() && rv_model.get_shared_env_shapes() == previous->get_shared_env_shapes();
   if (regions.empty()) {
-    const PlanarRect* cached_bounds = nullptr;
-    for (const RVModel* source : {static_cast<const RVModel*>(previous), env_source}) {
-      if (shares_environment(source) && !source->hasCheckRegions()) {
-        cached_bounds = &source->get_env_bounds();
-        break;
-      }
-    }
-    if (options && options->env_bounds) {
-      const auto& [lx, ly, ux, uy] = *options->env_bounds;
-      rv_model.get_env_bounds() = PlanarRect(lx, ly, ux, uy);
-    } else {
-      rv_model.get_env_bounds() = cached_bounds ? *cached_bounds : bounds_of(env);
-    }
+    rv_model.get_env_bounds() = shared_env && previous->get_drc_check_region_list().empty() ? previous->get_env_bounds() : bounds_of(env);
     bounding_box = rv_model.get_env_bounds();
-    if (result.empty()) {
-      rv_model.get_cluster_bounds() = bounding_box;
-      rv_model.clearActiveClusterRange();
-      rv_cluster_list.clear();
-      return;
-    }
-    result_bounds = bounds_of(result);
-    ids::extendRegionBounds(bounding_box, result_bounds);
+    ids::extendRegionBounds(bounding_box, bounds_of(result));
   } else {
     for (const auto& region : regions) {
       ids::extendRegionBounds(bounding_box, Utility::getEnlargedRect(region.get_rect(), expand_size));
@@ -663,58 +580,21 @@ void RuleValidator::buildRVClusterList(RVModel& rv_model, RVModel* previous, con
   const int64_t offset_y = bounding_box.get_ll_y();
   const int32_t grid_x_size = static_cast<int32_t>((bounding_box.get_ur_x() - offset_x) / cluster_size + 1);
   const int32_t grid_y_size = static_cast<int32_t>((bounding_box.get_ur_y() - offset_y) / cluster_size + 1);
-  int32_t active_lx = 0;
-  int32_t active_ly = 0;
-  int32_t active_ux = grid_x_size - 1;
-  int32_t active_uy = grid_y_size - 1;
-  if (regions.empty()) {
-    const int64_t dx_lo = static_cast<int64_t>(result_bounds.get_ll_x()) - offset_x;
-    const int64_t dx_hi = static_cast<int64_t>(result_bounds.get_ur_x()) - offset_x;
-    const int64_t dy_lo = static_cast<int64_t>(result_bounds.get_ll_y()) - offset_y;
-    const int64_t dy_hi = static_cast<int64_t>(result_bounds.get_ur_y()) - offset_y;
-    active_lx = std::clamp<int32_t>(dx_lo > 0 ? static_cast<int32_t>((dx_lo - 1) / cluster_size) : 0, 0, grid_x_size - 1);
-    active_ly = std::clamp<int32_t>(dy_lo > 0 ? static_cast<int32_t>((dy_lo - 1) / cluster_size) : 0, 0, grid_y_size - 1);
-    active_ux = std::clamp<int32_t>(static_cast<int32_t>(dx_hi / cluster_size), 0, grid_x_size - 1);
-    active_uy = std::clamp<int32_t>(static_cast<int32_t>(dy_hi / cluster_size), 0, grid_y_size - 1);
-  }
-  rv_model.setActiveClusterRange(active_lx, active_ly, active_ux, active_uy);
-  const size_t active_x_size = static_cast<size_t>(rv_model.getActiveClusterXSize());
-  const size_t active_y_size = static_cast<size_t>(rv_model.getActiveClusterYSize());
-  const auto local_index = [&](int32_t gx, int32_t gy) {
-    return static_cast<size_t>(gx - active_lx) + static_cast<size_t>(gy - active_ly) * active_x_size;
-  };
-  const auto compatible_bins = [&](const RVModel* source) {
-    if (!shares_environment(source) || source->get_cluster_bounds() != bounding_box || source->get_rv_com_param().get_cluster_size() != cluster_size
-        || source->get_rv_com_param().get_expand_size() != expand_size || !rv_model.hasSameRegionFilter(*source)
-        || !source->containsClusterRange(active_lx, active_ly, active_ux, active_uy)) {
-      return false;
-    }
-    for (int32_t gy = active_ly; gy <= active_uy; ++gy) {
-      for (int32_t gx = active_lx; gx <= active_ux; ++gx) {
-        const RVCluster* cluster = source->findCluster(gx, gy);
-        if (!cluster || !cluster->get_shared_env_shapes()) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-  const RVModel* env_bins = compatible_bins(previous) ? previous : (compatible_bins(env_source) ? env_source : nullptr);
+  const bool reuse_bins = shared_env && previous->get_cluster_bounds() == bounding_box && previous->get_rv_com_param().get_cluster_size() == cluster_size
+                          && previous->get_rv_com_param().get_expand_size() == expand_size && rv_model.hasSameRegionFilter(*previous)
+                          && previous->get_database_revision() == rv_model.get_database_revision();
   const auto grid_edge = [cluster_size](int64_t offset, int64_t index) {
     const int64_t coord = offset + index * cluster_size;
     return static_cast<int32_t>(std::clamp<int64_t>(coord, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
   };
-  rv_cluster_list.resize(active_x_size * active_y_size);
-  for (int32_t gy = active_ly; gy <= active_uy; ++gy) {
-    for (int32_t gx = active_lx; gx <= active_ux; ++gx) {
-      RVCluster& rv_cluster = rv_cluster_list[local_index(gx, gy)];
-      rv_cluster.set_cluster_idx(static_cast<int32_t>(static_cast<int64_t>(gx) + static_cast<int64_t>(gy) * grid_x_size));
-      rv_cluster.get_cluster_rect_list().emplace_back(grid_edge(offset_x, gx), grid_edge(offset_y, gy), grid_edge(offset_x, gx + 1),
-                                                      grid_edge(offset_y, gy + 1));
+  rv_cluster_list.resize(grid_x_size * grid_y_size);
+  for (int32_t grid_x = 0; grid_x < grid_x_size; grid_x++) {
+    for (int32_t grid_y = 0; grid_y < grid_y_size; grid_y++) {
+      RVCluster& rv_cluster = rv_cluster_list[grid_x + grid_y * grid_x_size];
+      rv_cluster.set_cluster_idx(grid_x + grid_y * grid_x_size);
+      rv_cluster.get_cluster_rect_list().emplace_back(grid_edge(offset_x, grid_x), grid_edge(offset_y, grid_y),
+                                                      grid_edge(offset_x, grid_x + 1), grid_edge(offset_y, grid_y + 1));
       rv_cluster.set_rv_com_param(&rv_model.get_rv_com_param());
-      if (env_bins) {
-        rv_cluster.set_shared_env_shapes(env_bins->findCluster(gx, gy)->get_shared_env_shapes());
-      }
     }
   }
   const auto visit_bins = [&](const DRCShape& shape, auto visit) {
@@ -723,16 +603,13 @@ void RuleValidator::buildRVClusterList(RVModel& rv_model, RVModel* previous, con
       return;
     }
     const auto rect = Utility::getRegularRect(enlarged, bounding_box);
-    const int32_t lx = std::max(active_lx, static_cast<int32_t>((rect.get_ll_x() - offset_x) / cluster_size));
-    const int32_t ly = std::max(active_ly, static_cast<int32_t>((rect.get_ll_y() - offset_y) / cluster_size));
-    const int32_t ux = std::min(active_ux, static_cast<int32_t>((rect.get_ur_x() - offset_x) / cluster_size));
-    const int32_t uy = std::min(active_uy, static_cast<int32_t>((rect.get_ur_y() - offset_y) / cluster_size));
-    if (lx > ux || ly > uy) {
-      return;
-    }
+    const int32_t lx = (rect.get_ll_x() - offset_x) / cluster_size;
+    const int32_t ly = (rect.get_ll_y() - offset_y) / cluster_size;
+    const int32_t ux = (rect.get_ur_x() - offset_x) / cluster_size;
+    const int32_t uy = (rect.get_ur_y() - offset_y) / cluster_size;
     for (int32_t x = lx; x <= ux; ++x) {
       for (int32_t y = ly; y <= uy; ++y) {
-        visit(local_index(x, y));
+        visit(x + y * grid_x_size);
       }
     }
   };
@@ -776,6 +653,16 @@ void RuleValidator::buildRVClusterList(RVModel& rv_model, RVModel* previous, con
       }
     }
   };
+  if (!reuse_bins) {
+    bin(env, [](RVCluster& cluster) -> auto& { return cluster.get_mutable_env_shape_list(); });
+  }
+  bin(result, [](RVCluster& cluster) -> auto& { return cluster.get_drc_result_shape_list(); });
+  if (reuse_bins) {
+    const auto& old_clusters = previous->get_rv_cluster_list();
+    for (size_t idx = 0; idx < rv_cluster_list.size(); ++idx) {
+      rv_cluster_list[idx].set_shared_env_shapes(old_clusters[idx].get_shared_env_shapes());
+    }
+  };
   if (!env_bins) {
     bin(env, [](RVCluster& cluster) -> auto& { return cluster.get_mutable_env_shape_list(); });
   }
@@ -791,19 +678,8 @@ void RuleValidator::verifyRVModel(RVModel& rv_model, RVModel* previous, const id
   auto monitor = Monitor::create();
   DRCLOG.info(Loc::current(), "Starting...");
   auto& clusters = rv_model.get_rv_cluster_list();
-  const auto covers_check_types = [](const std::set<ViolationType>& old_types, const std::set<ViolationType>& curr_types) {
-    return old_types.empty() || (!curr_types.empty() && std::ranges::includes(old_types, curr_types));
-  };
-  const RVModel* env_source = options && options->env_cluster_cache ? options->env_cluster_cache->get() : nullptr;
-  const auto can_reuse_from = [&](const RVModel* source) {
-    return source && covers_check_types(source->get_drc_check_type_set(), rv_model.get_drc_check_type_set())
-           && source->hasSameVerificationContext(rv_model);
-  };
-  const RVModel* reuse_source = can_reuse_from(previous) ? previous : (can_reuse_from(env_source) ? env_source : nullptr);
-  const bool exact_types = reuse_source && reuse_source->get_drc_check_type_set() == rv_model.get_drc_check_type_set();
-  const auto* previous_clusters = reuse_source ? &reuse_source->get_rv_cluster_list() : nullptr;
-  const bool same_grid = reuse_source && reuse_source->get_cluster_bounds() == rv_model.get_cluster_bounds()
-                         && reuse_source->get_rv_com_param().get_cluster_size() == rv_model.get_rv_com_param().get_cluster_size();
+  const bool can_reuse = previous && previous->get_drc_check_type_set() == rv_model.get_drc_check_type_set() && previous->hasSameVerificationContext(rv_model);
+  auto* previous_clusters = can_reuse ? &previous->get_rv_cluster_list() : nullptr;
   std::optional<ids::RuleRegionFilter<PlanarRect>> filter;
   const auto& regions = rv_model.get_drc_check_region_list();
   if (!regions.empty()) {
@@ -822,62 +698,27 @@ void RuleValidator::verifyRVModel(RVModel& rv_model, RVModel* previous, const id
     if (!env_already_filtered && rv_model.get_env_cache_key() != 0) {
       cluster.shareEnvironment();
     }
-    const RVCluster* old_cluster = nullptr;
-    if (same_grid) {
-      const auto [gx, gy] = rv_model.getClusterGridCoord(idx);
-      old_cluster = reuse_source->findCluster(gx, gy);
-    } else if (previous_clusters && idx < previous_clusters->size()) {
-      old_cluster = &(*previous_clusters)[idx];
-    }
-    if (old_cluster) {
-      const RVCluster& old = *old_cluster;
+    if (previous_clusters && idx < previous_clusters->size()) {
+      RVCluster& old = (*previous_clusters)[idx];
       // Compare all ordered shapes because removed geometry and unreported nets can affect cached violations.
       if (cluster.get_cluster_rect_list() == old.get_cluster_rect_list()
           && ((cluster.get_shared_env_shapes() && cluster.get_shared_env_shapes() == old.get_shared_env_shapes())
               || std::ranges::equal(cluster.get_drc_env_shape_list(), old.get_drc_env_shape_list(), sameShape))) {
         if (std::ranges::equal(cluster.get_drc_result_shape_list(), old.get_drc_result_shape_list(), sameShape)) {
-          if (exact_types) {
-            cluster.set_violation_list(old.get_violation_list());
-            if (options && options->cluster_cache) {
-              cluster.shareCachedViolations(old);
-            }
-          } else {
-            auto& out = cluster.get_violation_list();
-            for (const Violation& violation : old.get_violation_list()) {
-              if (isRequested(cluster, violation.get_violation_type())) {
-                out.push_back(violation);
-              }
-            }
-            if (options && options->cluster_cache && old.getCachedViolations()) {
-              copyCachedViolations(*old.getCachedViolations(), &cluster.createCachedViolations(), out, nullptr, false,
-                                   [&](ViolationType type) { return isRequested(cluster, type); });
-            }
-          }
+          cluster.set_violation_list(old.get_violation_list());
+          cluster.shareCachedViolations(old);
           return;
         }
         if (old.getCachedViolations() && needVerifying(cluster)) {
-          if (const auto dirty = selectDirtyLayers(cluster, old)) {
-            RVLayerSelection verify_sel = *dirty;
-            if (const auto cold = selectColdLayers(cluster)) {
-              verify_sel.routing &= cold->routing;
-              verify_sel.cut &= cold->cut;
-              verify_sel.cut_with_routing &= cold->cut_with_routing;
-              verify_sel.prepare_routing &= cold->prepare_routing;
-              verify_sel.prepare_cut &= cold->prepare_cut;
-              if (dirty->cut && cold->cut && needVerifying(cluster, ViolationType::kDifferentLayerCutSpacing)) {
-                verify_sel.cut |= cold->cut;
-                verify_sel.prepare_cut |= cold->prepare_cut;
-              }
-            }
-            buildViolationList(cluster, options, &old, &verify_sel, &*dirty, exact_types);
+          if (const auto selection = selectDirtyLayers(cluster, old)) {
+            buildViolationList(cluster, options, &old, &*selection);
             return;
           }
         }
       }
     }
     if (needVerifying(cluster)) {
-      const auto selection = selectColdLayers(cluster);
-      buildViolationList(cluster, options, nullptr, selection ? &*selection : nullptr);
+      buildViolationList(cluster, options);
     }
   };
   if ((options && options->max_threads == 1) || clusters.size() <= 1) {
@@ -931,55 +772,28 @@ bool RuleValidator::needVerifying(RVCluster& rv_cluster)
   return false;
 }
 
-namespace {
-
-bool collectLayers(const std::vector<DRCShape*>& shapes, uint64_t& routing, uint64_t& cut)
-{
-  for (const auto* shape : shapes) {
-    const uint64_t bit = layerBit(shape->get_layer_idx());
-    if (!bit) {
-      return false;
-    }
-    (shape->get_is_routing() ? routing : cut) |= bit;
-  }
-  return true;
-}
-
-}  // namespace
-
-std::optional<RVLayerSelection> RuleValidator::selectColdLayers(RVCluster& cluster)
-{
-  for (const auto type : {ViolationType::kAdjacentCutSpacing, ViolationType::kCornerFillSpacing, ViolationType::kCornerSpacing,
-                          ViolationType::kCutEOLSpacing, ViolationType::kEnclosureEdge, ViolationType::kEnclosureParallel,
-                          ViolationType::kMaxViaStack, ViolationType::kMinHole, ViolationType::kMinStep, ViolationType::kNotchSpacing}) {
-    if (needVerifying(cluster, type)) {
-      return {};
-    }
-  }
-
-  RVLayerSelection selection;
-  if (!collectLayers(cluster.get_drc_result_shape_list(), selection.routing, selection.cut)) {
-    return {};
-  }
-  uint64_t routing_layers = selection.routing, cut_layers = selection.cut;
-  if (!collectLayers(cluster.get_drc_env_shape_list(), routing_layers, cut_layers)) {
-    return {};
-  }
-  return expandLayerSelection(cluster, selection, routing_layers, cut_layers, cut_layers);
-}
-
-std::optional<RVLayerSelection> RuleValidator::selectDirtyLayers(RVCluster& cluster, const RVCluster& old)
+std::optional<RVLayerSelection> RuleValidator::selectDirtyLayers(RVCluster& cluster, RVCluster& old)
 {
   const auto& old_results = old.get_drc_result_shape_list();
   const auto& results = cluster.get_drc_result_shape_list();
   const auto& env = cluster.get_drc_env_shape_list();
   uint64_t routing_layers = 0, cut_layers = 0, old_cut_layers = 0;
+  const auto collect_layers = [](const auto& shapes, uint64_t& routing, uint64_t& cut) {
+    for (const auto* shape : shapes) {
+      const uint64_t bit = layerBit(shape->get_layer_idx());
+      if (!bit) {
+        return false;
+      }
+      (shape->get_is_routing() ? routing : cut) |= bit;
+    }
+    return true;
+  };
   uint64_t unused_routing = 0;
-  if (!collectLayers(env, routing_layers, cut_layers)) {
+  if (!collect_layers(env, routing_layers, cut_layers)) {
     return {};
   }
   old_cut_layers = cut_layers;
-  if (!collectLayers(results, routing_layers, cut_layers) || !collectLayers(old_results, unused_routing, old_cut_layers)) {
+  if (!collect_layers(results, routing_layers, cut_layers) || !collect_layers(old_results, unused_routing, old_cut_layers)) {
     return {};
   }
 
@@ -1013,12 +827,6 @@ std::optional<RVLayerSelection> RuleValidator::selectDirtyLayers(RVCluster& clus
     }
   }
 
-  return expandLayerSelection(cluster, selection, routing_layers, cut_layers, old_cut_layers);
-}
-
-std::optional<RVLayerSelection> RuleValidator::expandLayerSelection(RVCluster& cluster, RVLayerSelection selection, uint64_t routing_layers,
-                                                                   uint64_t cut_layers, uint64_t old_cut_layers)
-{
   const bool edge = needVerifying(cluster, ViolationType::kEnclosureEdge);
   const bool cut_eol = needVerifying(cluster, ViolationType::kCutEOLSpacing);
   const bool cut_with_routing = edge || cut_eol || needVerifying(cluster, ViolationType::kEnclosure)
@@ -1071,12 +879,7 @@ std::optional<RVLayerSelection> RuleValidator::expandLayerSelection(RVCluster& c
         return;
       }
       const auto& adjacent = DRCDM.getAdjacentCutLayerIdxList(layer);
-      if (adjacent.empty()) {
-        valid = false;
-        return;
-      }
       const auto bit = layerBit(*std::min_element(adjacent.begin(), adjacent.end()));
-      valid &= bit != 0;
       if (selection.cut & bit) {
         selection.routing |= layerBit(layer);
       }
@@ -1084,9 +887,6 @@ std::optional<RVLayerSelection> RuleValidator::expandLayerSelection(RVCluster& c
         selection.prepare_cut |= bit;
       }
     });
-  }
-  if (!valid) {
-    return {};
   }
   selection.prepare_routing = selection.routing;
   forEachLayer(old_cut_layers | cut_layers, [&](int32_t layer) {
@@ -1113,26 +913,30 @@ std::optional<RVLayerSelection> RuleValidator::expandLayerSelection(RVCluster& c
 }
 
 void RuleValidator::buildViolationList(RVCluster& rv_cluster, const ids::VerificationOptions* options, const RVCluster* old,
-                                       const RVLayerSelection* selection, const RVLayerSelection* dirty_selection, bool exact_check_types)
+                                       const RVLayerSelection* selection)
 {
   auto* cached = options && options->cluster_cache ? &rv_cluster.createCachedViolations() : nullptr;
-  const RVLayerSelection* dirty = dirty_selection ? dirty_selection : selection;
-  const auto copy_reused = [&] {
-    if (old && dirty) {
-      copyCachedViolations(*old->getCachedViolations(), cached, rv_cluster.get_violation_list(), dirty, exact_check_types,
-                           [&](ViolationType type) { return isRequested(rv_cluster, type); });
-    }
-  };
-  if (cached) {
-    copy_reused();
-  }
   rv_cluster.setLayerSelection(selection);
+  if (selection) {
+    const auto& previous = *old->getCachedViolations();
+    for (const auto& [layer, violations] : previous.routing) {
+      if (!rv_cluster.checksRoutingLayer(layer)) {
+        cached->routing.emplace_hint(cached->routing.end(), layer, violations);
+      }
+    }
+    for (const auto& [layer, violations] : previous.cut) {
+      if (!rv_cluster.checksCutLayer(layer.first, layer.second)) {
+        cached->cut.emplace_hint(cached->cut.end(), layer, violations);
+      }
+    }
+    if (!selection->cut) {
+      cached->diff_layer_cut = previous.diff_layer_cut;
+      cached->max_via_stack = previous.max_via_stack;
+    }
+  }
   prepareRVCluster(rv_cluster, options, selection);
   verifyRVCluster(rv_cluster, cached, selection);
   rv_cluster.setLayerSelection(nullptr);
-  if (!cached) {
-    copy_reused();
-  }
 
   // destroy cluster cache after verify
   rv_cluster.get_layer_data().clear();

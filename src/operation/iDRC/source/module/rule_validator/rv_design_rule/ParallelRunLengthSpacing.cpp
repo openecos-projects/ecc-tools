@@ -16,7 +16,6 @@
 // ***************************************************************************************
 #include <algorithm>
 #include <limits>
-#include <tuple>
 
 #include "RuleValidator.hpp"
 
@@ -325,21 +324,12 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
     ParallelRunLengthSpacingRule& parallel_run_length_spacing_rule = routing_layer.get_parallel_run_length_spacing_rule();
     const bool has_spacing_table = parallel_run_length_spacing_rule.has_spacing_table;
     const bool has_spacing_list = parallel_run_length_spacing_rule.has_spacing_list;
-    if (!has_spacing_table && !has_spacing_list && rv_layer_data.ndr_shapes.empty()) {
+    if (!has_spacing_table && !has_spacing_list) {
       continue;
     }
     const int32_t spacing_table_check = has_spacing_table ? parallel_run_length_spacing_rule.getMaxSpacing() : 0;
     const int32_t spacing_list_check = has_spacing_list ? parallel_run_length_spacing_rule.getSpacingMaxWidth() : 0;
-    int32_t check_spacing = std::max(spacing_table_check, spacing_list_check);
-    std::vector<Source> sources;
-    for (const auto* shape : rv_layer_data.ndr_shapes) {
-      check_spacing = std::max(check_spacing, shape->get_ndr_spacing());
-      sources.emplace_back(DRCUTIL.convertToGTLRectInt(shape->get_rect()), shape);
-    }
-    const bgi::rtree<Source, bgi::quadratic<16>> ndr_index(sources);
-    std::vector<Source> candidates;
-    const size_t first_pos = firstPositivePRLIndex(parallel_run_length_spacing_rule);
-    const int32_t merged_width_threshold = mergedPRLWidthThreshold(parallel_run_length_spacing_rule, first_pos);
+    const int32_t check_spacing = std::max(spacing_table_check, spacing_list_check);
 
     // Check both directions when clipping or shrinking can change which shapes cover the spacing rectangle.
     const auto obs_net = rv_layer_data.nets.find(-1);
@@ -350,31 +340,12 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
                                         return gtl::xl(rect) >= 0 && gtl::yl(rect) >= 0 && gtl::xh(rect) <= max_coord && gtl::yh(rect) <= max_coord;
                                       });
 
-    // Keep advisories separate from hard violations during environment filtering.
-    std::vector<SpacingMarker> ndr_markers;
-    using RequiredViolationRects = std::map<Requirement, std::vector<PlanarRect>>;
+    using RequiredViolationRects = std::map<int32_t, std::vector<PlanarRect>>;
     std::map<std::set<int32_t>, RequiredViolationRects> net_required_violation_rect_map;
     std::map<std::set<int32_t>, RequiredViolationRects> env_net_required_violation_rect_map;
     std::set<int32_t> nets_needing_env_checks;
     std::vector<std::pair<GTLRectInt, int32_t>> neighbor_rect_id_list;
     const auto collect_violations = [&](bool env_pass) {
-      MergedPRL merged(rv_layer_data, parallel_run_length_spacing_rule, first_pos, env_pass);
-      auto& violations = env_pass ? env_net_required_violation_rect_map : net_required_violation_rect_map;
-      const auto emit = [&](int32_t anchor_id, int32_t target_poly_id, int32_t required, const PlanarRect& marker) {
-        std::set<int32_t> nets{rv_layer_data.getNetIdxByMaxRectId(anchor_id), rv_layer_data.getNetIdxByPolygonId(target_poly_id)};
-        const Requirement requirement{required, false};
-        if (env_pass) {
-          const auto it = net_required_violation_rect_map.find(nets);
-          if (it == net_required_violation_rect_map.end() || !it->second.contains(requirement)) {
-            return false;
-          }
-        }
-        auto& rects = violations[std::move(nets)][requirement];
-        if (std::ranges::find(rects, marker) == rects.end()) {
-          rects.push_back(marker);
-        }
-        return true;
-      };
       for (const auto& [net_idx, routing_net] : rv_layer_data.nets) {
         if (net_idx == -1 || (env_pass && (!routing_net.has_env || !nets_needing_env_checks.contains(net_idx)))
             || (!env_pass && symmetric_queries && !routing_net.has_result)) {
@@ -404,57 +375,23 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
               continue;
             }
 
-            const int32_t max_w = std::max(rect.getWidth(), env_rect.getWidth());
-            const double dist = DRCUTIL.getEuclideanDistance(rect, env_rect);
+            PlanarRect violation_rect = DRCUTIL.getSpacingRect(rect, env_rect);
             bool is_prl_violation = false, is_spacing_violation = false;
             int32_t real_prl_spacing = 0, real_spacing = 0;
             // prl rules
             if (has_spacing_table) {
-              const int32_t prl = DRCUTIL.getParallelLength(rect, env_rect);
-              real_prl_spacing = parallel_run_length_spacing_rule.getSpacing(max_w, prl);
-              is_prl_violation = dist < real_prl_spacing;
-              if (net_idx != env_net_idx && prl > 0) {
-                const auto try_merged = [&](int32_t anchor_id, const PlanarRect& anchor, int32_t target_poly_id, const PlanarRect& target) {
-                  const auto& target_poly = rv_layer_data.getPolygon(target_poly_id);
-                  if (target_poly.max_rect_count < 2) {
-                    return;
-                  }
-                  const int32_t probe_w = std::max(anchor.getWidth(), target_poly.max_rect_width);
-                  if (probe_w > merged_width_threshold) {
-                    const int32_t max_possible_spacing = parallel_run_length_spacing_rule.getSpacing(probe_w, std::numeric_limits<int32_t>::max());
-                    if (max_possible_spacing > real_prl_spacing && dist < max_possible_spacing) {
-                      merged.collect(anchor_id, anchor, target_poly_id, target, emit);
-                    }
-                  }
-                };
-                try_merged(env_max_rect_id, env_rect, max_rect_data.polygon_id, rect);
-                try_merged(curr_id, rect, other.polygon_id, env_rect);
-              }
+              int32_t prl = DRCUTIL.getParallelLength(rect, env_rect);
+              real_prl_spacing = parallel_run_length_spacing_rule.getSpacing(std::max(rect.getWidth(), env_rect.getWidth()), prl);
+              is_prl_violation = DRCUTIL.getEuclideanDistance(rect, env_rect) < real_prl_spacing;
             }
 
             // spacing rules
             if (has_spacing_list) {
-              real_spacing = parallel_run_length_spacing_rule.getSpacingWithWidth(max_w);
-              is_spacing_violation = dist < real_spacing;
+              real_spacing = parallel_run_length_spacing_rule.getSpacingWithWidth(std::max(rect.getWidth(), env_rect.getWidth()));
+              is_spacing_violation = DRCUTIL.getEuclideanDistance(rect, env_rect) < real_spacing;
             }
 
-            const bool check_ndr = !sources.empty() && (net_idx != env_net_idx || is_spacing_violation || is_prl_violation);
-            if (!check_ndr && !is_prl_violation && !is_spacing_violation) {
-              continue;
-            }
-
-            PlanarRect violation_rect = DRCUTIL.getSpacingRect(rect, env_rect);
-            ndr_markers.clear();
-            if (check_ndr) {
-              candidates.clear();
-              ndr_index.query(bgi::intersects(DRCUTIL.convertToGTLRectInt(violation_rect)), std::back_inserter(candidates));
-              if (!candidates.empty()
-                  && collectNdrSpacing(candidates, net_idx, rect, env_net_idx, env_rect, violation_rect,
-                                       std::max(real_prl_spacing, real_spacing), ndr_markers)) {
-                is_prl_violation = is_spacing_violation = false;
-              }
-            }
-            if (!is_prl_violation && !is_spacing_violation && ndr_markers.empty()) {
+            if (!is_prl_violation && !is_spacing_violation) {
               continue;
             }
 
@@ -464,10 +401,9 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
               if (result_it == net_required_violation_rect_map.end()) {
                 continue;
               }
-              is_prl_violation = is_prl_violation && result_it->second.contains({real_prl_spacing, false});
-              is_spacing_violation = is_spacing_violation && result_it->second.contains({real_spacing, false});
-              std::erase_if(ndr_markers, [&](const auto& marker) { return !result_it->second.contains(marker.first); });
-              if (!is_prl_violation && !is_spacing_violation && ndr_markers.empty()) {
+              is_prl_violation = is_prl_violation && result_it->second.contains(real_prl_spacing);
+              is_spacing_violation = is_spacing_violation && result_it->second.contains(real_spacing);
+              if (!is_prl_violation && !is_spacing_violation) {
                 continue;
               }
             }
@@ -499,7 +435,16 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
                       orient_inside.insert(orient);
                     }
                   }
-                }
+                  const int32_t probe_w = std::max(anchor.getWidth(), target_poly.max_rect_width);
+                  if (probe_w > merged_width_threshold) {
+                    const int32_t max_possible_spacing = parallel_run_length_spacing_rule.getSpacing(probe_w, std::numeric_limits<int32_t>::max());
+                    if (max_possible_spacing > real_prl_spacing && dist < max_possible_spacing) {
+                      merged.collect(anchor_id, anchor, target_poly_id, target, emit);
+                    }
+                  }
+                };
+                try_merged(env_max_rect_id, env_rect, max_rect_data.polygon_id, rect);
+                try_merged(curr_id, rect, other.polygon_id, env_rect);
               }
               bool hor = DRCUTIL.exist(orient_inside, Orientation::kWest) && DRCUTIL.exist(orient_inside, Orientation::kEast);
               bool ver = DRCUTIL.exist(orient_inside, Orientation::kNorth) && DRCUTIL.exist(orient_inside, Orientation::kSouth);
@@ -544,15 +489,13 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
               }
             }
 
+            auto& violations = env_pass ? env_net_required_violation_rect_map : net_required_violation_rect_map;
             auto& required_rects = violations[std::move(violation_net_set)];
-            for (const auto& [requirement, marker] : ndr_markers) {
-              required_rects[requirement].push_back(marker);
-            }
             if (is_prl_violation) {
-              required_rects[{real_prl_spacing, false}].push_back(violation_rect);
+              required_rects[real_prl_spacing].push_back(violation_rect);
             }
             if (is_spacing_violation) {
-              required_rects[{real_spacing, false}].push_back(violation_rect);
+              required_rects[real_spacing].push_back(violation_rect);
             }
           }
         }

@@ -170,8 +170,6 @@ struct RVLayerData
 {
   using MetalShortMetalRTree = bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>>;
 
-  // Polygon union can join an NDR path to a TAPER. Keep the original extents.
-  std::vector<const DRCShape*> ndr_shapes;
   bool has_obs_shapes = false;
   std::map<int32_t, RVRoutingNet> nets;
   std::vector<CutData> cut_pool;

@@ -58,6 +58,7 @@ void DataManager::input(std::map<std::string, std::any>& config_map, std::functi
   auto monitor = Monitor::create();
   DRCLOG.info(Loc::current(), "Starting...");
   wrapConfig(config_map);
+  ++_database_revision;
   database_wrapper();
   buildConfig();
   buildDatabase();

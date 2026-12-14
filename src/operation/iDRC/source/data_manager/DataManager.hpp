@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
+#include <cstdint>
 #include <functional>
 
 #include "Config.hpp"
@@ -55,7 +56,6 @@ class DataManager
   Config& getConfig() { return _config; }
   Database& getDatabase() { return _database; }
   uint64_t getDatabaseRevision() const { return _database_revision; }
-  const auto& getMacroObsLayerIndexes() const { return _macro_obs_layer_indexes; }
 
  private:
   friend class DRCInterface;
