@@ -234,6 +234,88 @@ void checkEscapedNamesAndCustomDelimiter(const std::filesystem::path& file)
   run_case(':');
   run_case('|');
 }
+
+void checkEscapedNetworkMatching(const std::filesystem::path& file)
+{
+  // iRCX escapes embedded brackets such as Memory[0]_7__reg_p as
+  // Memory\[0\]_7__reg_p in SPEF while iDB stores the unescaped Verilog name.
+  // Exact matches must still win when both data\[0\] and data[0] exist.
+  std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DESIGN "probe"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*NAME_MAP
+*1 icache\.data_0_ext\.Memory\[0\]_0_
+*2 icache\.tag_ext\.Memory\[0\]_7__reg_p
+*3 data\[0\]
+*4 data[0]
+*D_NET *1 18.0
+*CONN
+*P in I
+*I *2:D I
+*CAP
+1 in 6.0
+2 *1:1 4.0
+3 *2:D 8.0
+*RES
+1 in *1:1 12.0
+2 *1:1 *2:D 15.0
+*END
+*D_NET *3 10.0
+*CONN
+*P in I
+*I drv:Y O
+*CAP
+1 in 4.0
+2 drv:Y 6.0
+*RES
+1 in drv:Y 5.0
+*END
+*D_NET *4 20.0
+*CONN
+*P in I
+*I bus_drv:Y O
+*CAP
+1 in 9.0
+2 bus_drv:Y 11.0
+*RES
+1 in bus_drv:Y 7.0
+*END
+)";
+  require(dmInst->readSpef(file.string()), "escaped network SPEF fixture failed to parse");
+  ista::Network network;
+  const std::string unescaped_net = "icache.data_0_ext.Memory[0]_0_";
+  const std::string unescaped_pin = "icache.tag_ext.Memory[0]_7__reg_p:D";
+  network.nets()[unescaped_net].set_pin_name_list({"in", unescaped_pin});
+  network.nets()[R"(data\[0\])"].set_pin_name_list({"in", "drv:Y"});
+  network.nets()["data[0]"].set_pin_name_list({"in", "bus_drv:Y"});
+  ista::Parasitics parasitics;
+  ista::ReadParasitics reader(parasitics, network);
+  reader.read();
+
+  require(parasitics.nets().contains(unescaped_net), "escaped SPEF net failed to resolve to unescaped timing net");
+  auto& mem_net = parasitics.nets().at(unescaped_net);
+  require(mem_net.get_node_map().contains(unescaped_pin), "escaped SPEF terminal was not aliased to network pin name");
+  require(std::abs(mem_net.get_node_map().at(unescaped_pin).get_capacitance() - 0.008) < 1e-12,
+          "escaped SPEF terminal capacitance was not accumulated onto network pin");
+  require(mem_net.get_resistor_list().size() == 2 && mem_net.get_resistor_list()[1].get_sink_node() == unescaped_pin,
+          "escaped SPEF resistor sink was not aliased to network pin");
+
+  require(parasitics.nets().contains(R"(data\[0\])") && parasitics.nets().contains("data[0]"), "exact-match escaped scalar net collided with bus bit net");
+  require(std::abs(parasitics.nets().at(R"(data\[0\])").get_lumped_capacitance() - 0.010) < 1e-12
+              && std::abs(parasitics.nets().at("data[0]").get_lumped_capacitance() - 0.020) < 1e-12,
+          "exact-match escaped scalar net and bus bit net swapped parasitics");
+
+  // A genuinely stale escaped pin must still be rejected.
+  network.nets()[unescaped_net].set_pin_name_list({"in"});
+  reader.read();
+  require(!parasitics.nets().contains(unescaped_net), "stale escaped SPEF pin was incorrectly accepted");
+}
 }  // namespace
 
 int main()
@@ -246,6 +328,7 @@ int main()
     checkImport(directory / "net.spef", "1 FF", "1 KOHM", 1000.);
     checkConnectivity(directory / "stale.spef");
     checkEscapedNamesAndCustomDelimiter(directory / "brackets.spef");
+    checkEscapedNetworkMatching(directory / "escaped_network.spef");
   } catch (...) {
     std::filesystem::remove_all(directory);
     throw;
