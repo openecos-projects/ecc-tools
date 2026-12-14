@@ -125,20 +125,19 @@ bool writeRepairOutputs(const ARSummary& summary, const std::string& report_path
         }
       }
 
-      nlohmann::json payload = {
-          {"schema_version", 1},
-          {"step", "antenna_repair"},
-          {"antenna_repair",
-           {{"violations_before", summary.violations_before},
-            {"violations_after", summary.violations_after},
-            {"diodes_inserted", summary.diodes_inserted},
-            {"nets_repaired", summary.nets_repaired},
-            {"nets_unrepaired", summary.nets_unrepaired},
-            {"iterations", summary.iterations},
-            {"diode_masters_used", summary.diode_masters_used}}},
-          {"placed_diodes_total", summary.placed_diodes.size()},
-          {"placed_diodes_truncated", summary.placed_diodes.size() > kMaxStepPreviewDiodes},
-          {"placed_diodes", nlohmann::json::array()}};
+      nlohmann::json payload = {{"schema_version", 1},
+                                {"step", "antenna_repair"},
+                                {"antenna_repair",
+                                 {{"violations_before", summary.violations_before},
+                                  {"violations_after", summary.violations_after},
+                                  {"diodes_inserted", summary.diodes_inserted},
+                                  {"nets_repaired", summary.nets_repaired},
+                                  {"nets_unrepaired", summary.nets_unrepaired},
+                                  {"iterations", summary.iterations},
+                                  {"diode_masters_used", summary.diode_masters_used}}},
+                                {"placed_diodes_total", summary.placed_diodes.size()},
+                                {"placed_diodes_truncated", summary.placed_diodes.size() > kMaxStepPreviewDiodes},
+                                {"placed_diodes", nlohmann::json::array()}};
       if (!detail_artifact.empty()) {
         payload["detail_artifact"] = detail_artifact;
       }

@@ -1,12 +1,19 @@
 #include "GeometryBuilder.h"
 
+#include <algorithm>
+#include <cctype>
+#include <limits>
+#include <tuple>
+#include <unordered_set>
+#include <vector>
+
 #include "IdbBlockages.h"
 #include "IdbBus.h"
 #include "IdbDesign.h"
 #include "IdbEnum.h"
 #include "IdbFill.h"
-#include "IdbGroup.h"
 #include "IdbGCellGrid.h"
+#include "IdbGroup.h"
 #include "IdbInstance.h"
 #include "IdbLayout.h"
 #include "IdbNet.h"
@@ -18,13 +25,6 @@
 #include "IdbTrackGrid.h"
 #include "IdbViaMaster.h"
 #include "IdbVias.h"
-
-#include <algorithm>
-#include <cctype>
-#include <limits>
-#include <tuple>
-#include <unordered_set>
-#include <vector>
 
 namespace ecc::geometry {
 
@@ -720,28 +720,44 @@ bool is_same_rect(Rect32 lhs, Rect32 rhs)
 RouteStatus route_status(idb::IdbWiringStatement status)
 {
   switch (status) {
-    case idb::IdbWiringStatement::kRouted: return RouteStatus::kRouted;
-    case idb::IdbWiringStatement::kCover: return RouteStatus::kCover;
-    case idb::IdbWiringStatement::kFixed: return RouteStatus::kFixed;
-    case idb::IdbWiringStatement::kNoShield: return RouteStatus::kNoShield;
-    default: return RouteStatus::kUnknown;
+    case idb::IdbWiringStatement::kRouted:
+      return RouteStatus::kRouted;
+    case idb::IdbWiringStatement::kCover:
+      return RouteStatus::kCover;
+    case idb::IdbWiringStatement::kFixed:
+      return RouteStatus::kFixed;
+    case idb::IdbWiringStatement::kNoShield:
+      return RouteStatus::kNoShield;
+    default:
+      return RouteStatus::kUnknown;
   }
 }
 
 SpecialShapeKind shape_kind(idb::IdbWireShapeType type)
 {
   switch (type) {
-    case idb::IdbWireShapeType::kRing: return SpecialShapeKind::kRing;
-    case idb::IdbWireShapeType::kPadRing: return SpecialShapeKind::kPadRing;
-    case idb::IdbWireShapeType::kBlockRing: return SpecialShapeKind::kBlockRing;
-    case idb::IdbWireShapeType::kStripe: return SpecialShapeKind::kStripe;
-    case idb::IdbWireShapeType::kFollowPin: return SpecialShapeKind::kFollowPin;
-    case idb::IdbWireShapeType::kIoWire: return SpecialShapeKind::kIoWire;
-    case idb::IdbWireShapeType::kCoreWire: return SpecialShapeKind::kCoreWire;
-    case idb::IdbWireShapeType::kBlockWire: return SpecialShapeKind::kBlockWire;
-    case idb::IdbWireShapeType::kBlockageWire: return SpecialShapeKind::kBlockageWire;
-    case idb::IdbWireShapeType::kFillWire: return SpecialShapeKind::kFillWire;
-    default: return SpecialShapeKind::kNone;
+    case idb::IdbWireShapeType::kRing:
+      return SpecialShapeKind::kRing;
+    case idb::IdbWireShapeType::kPadRing:
+      return SpecialShapeKind::kPadRing;
+    case idb::IdbWireShapeType::kBlockRing:
+      return SpecialShapeKind::kBlockRing;
+    case idb::IdbWireShapeType::kStripe:
+      return SpecialShapeKind::kStripe;
+    case idb::IdbWireShapeType::kFollowPin:
+      return SpecialShapeKind::kFollowPin;
+    case idb::IdbWireShapeType::kIoWire:
+      return SpecialShapeKind::kIoWire;
+    case idb::IdbWireShapeType::kCoreWire:
+      return SpecialShapeKind::kCoreWire;
+    case idb::IdbWireShapeType::kBlockWire:
+      return SpecialShapeKind::kBlockWire;
+    case idb::IdbWireShapeType::kBlockageWire:
+      return SpecialShapeKind::kBlockageWire;
+    case idb::IdbWireShapeType::kFillWire:
+      return SpecialShapeKind::kFillWire;
+    default:
+      return SpecialShapeKind::kNone;
   }
 }
 
@@ -911,8 +927,8 @@ uint64_t emit_gcell_grid_lines(GeometryStore& store, idb::IdbGCellGrid* gcell_gr
   return shape_count;
 }
 
-uint64_t emit_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer_shape, OwnerRef owner,
-                                uint32_t path3_prefix, uint16_t flags = 0)
+uint64_t emit_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer_shape, OwnerRef owner, uint32_t path3_prefix,
+                                uint16_t flags = 0)
 {
   if (layer_shape.get_layer() == nullptr) {
     return 0;
@@ -941,8 +957,7 @@ uint64_t emit_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner,
   idb::IdbLayerShape bottom_shape = via->get_bottom_layer_shape();
   idb::IdbLayerShape cut_shape = via->get_cut_layer_shape();
   idb::IdbLayerShape top_shape = via->get_top_layer_shape();
-  return emit_layer_shape_rects(store, bottom_shape, owner, 0U, flags)
-         + emit_layer_shape_rects(store, cut_shape, owner, 1U << 30U, flags)
+  return emit_layer_shape_rects(store, bottom_shape, owner, 0U, flags) + emit_layer_shape_rects(store, cut_shape, owner, 1U << 30U, flags)
          + emit_layer_shape_rects(store, top_shape, owner, 2U << 30U, flags);
 }
 
@@ -1216,9 +1231,8 @@ void reconcile_rect_shape(GeometryStore& store, OwnerType type, OwnerId owner_id
   }
 }
 
-void reconcile_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer_shape, OwnerRef owner,
-                                 uint32_t path3_prefix, std::unordered_set<ShapeId>& seen_shape_ids,
-                                 GeometrySyncResult& result, uint16_t flags = 0)
+void reconcile_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer_shape, OwnerRef owner, uint32_t path3_prefix,
+                                 std::unordered_set<ShapeId>& seen_shape_ids, GeometrySyncResult& result, uint16_t flags = 0)
 {
   if (layer_shape.get_layer() == nullptr) {
     return;
@@ -1236,8 +1250,8 @@ void reconcile_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer
   }
 }
 
-void reconcile_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner,
-                          std::unordered_set<ShapeId>& seen_shape_ids, GeometrySyncResult& result, uint16_t flags = 0)
+void reconcile_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner, std::unordered_set<ShapeId>& seen_shape_ids,
+                          GeometrySyncResult& result, uint16_t flags = 0)
 {
   if (via == nullptr || via->peek_instance() == nullptr) {
     return;
@@ -1655,7 +1669,8 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
           owner.path1 = current_segment_index;
 
           if (emit_rect_if_present(store, layer_id_from_idb(segment == nullptr ? nullptr : segment->get_layer()),
-                                   rect_from_regular_segment(segment), owner, flags) != 0) {
+                                   rect_from_regular_segment(segment), owner, flags)
+              != 0) {
             ++result.net_wire_shape_count;
           }
 
@@ -2056,9 +2071,12 @@ std::vector<GeometryConnectivityMetadata> GeometryBuilder::collect_connectivity_
 const char* special_net_kind(idb::IdbSpecialNet& net)
 {
   switch (net.get_connect_type()) {
-    case idb::IdbConnectType::kPower: return "power";
-    case idb::IdbConnectType::kGround: return "ground";
-    default: break;
+    case idb::IdbConnectType::kPower:
+      return "power";
+    case idb::IdbConnectType::kGround:
+      return "ground";
+    default:
+      break;
   }
   auto name = net.get_net_name();
   std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });

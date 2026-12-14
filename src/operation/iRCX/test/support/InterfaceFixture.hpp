@@ -121,7 +121,8 @@ class InterfaceFixture
     layers->add_routing_layer(top);
     top->set_direction("VERTICAL");
     top->set_width(200);
-    for (auto* track : _layer->get_track_grid_list()) top->add_track_grid(track);
+    for (auto* track : _layer->get_track_grid_list())
+      top->add_track_grid(track);
 
     auto* master = new idb::IdbViaMaster;
     master->get_bottom_layer_shape()->set_layer(_layer);
@@ -139,8 +140,9 @@ class InterfaceFixture
     wire->set_via(via);
     wire->set_is_via(true);
     write("mapping.map", "conducting_layers\nM1 metal1\nM2 metal2\nvia_layers\nV1 via1\nmarker_layers\nremove_layers\nPO\nCT\n");
-    write("typical.itf", "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }\nCONDUCTOR metal2 { THICKNESS=.1 RPSQ=.12 }\n"
-                         "VIA via1 { FROM=metal1 TO=metal2 AREA=.01 RPV=4 }\n");
+    write("typical.itf",
+          "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 }\nCONDUCTOR metal2 { THICKNESS=.1 RPSQ=.12 }\n"
+          "VIA via1 { FROM=metal1 TO=metal2 AREA=.01 RPV=4 }\n");
   }
 
   void addDensityMetal()

@@ -18,19 +18,19 @@
 
 #include <bit>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <cstdlib>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
 
-#include "FixedRouting.h"
 #include "DRCEngine.hpp"
 #include "DRCInterface.hpp"
 #include "DetailedRouter.hpp"
 #include "EarlyRouter.hpp"
 #include "FastEgr.hpp"
+#include "FixedRouting.h"
 #include "GDSPlotter.hpp"
 #include "GlobalRouter.hpp"
 #include "Monitor.hpp"
@@ -1576,14 +1576,17 @@ void RTInterface::wrapObstacleList()
       }
     }
     for (auto* net : idb_design->get_net_list()->get_net_list()) {
-      if (!net) continue;
+      if (!net)
+        continue;
       visitFixedGeometry(*net, [&](idb::IdbLayer* layer, const idb::IdbRect& rect, size_t) {
         Obstacle obstacle;
         obstacle.set_real_ll(rect.get_low_x(), rect.get_low_y());
         obstacle.set_real_ur(rect.get_high_x(), rect.get_high_y());
         obstacle.set_layer_idx(layer->get_id());
-        if (layer->is_routing()) routing_obstacle_list.push_back(obstacle);
-        if (layer->is_cut()) cut_obstacle_list.push_back(obstacle);
+        if (layer->is_routing())
+          routing_obstacle_list.push_back(obstacle);
+        if (layer->is_cut())
+          cut_obstacle_list.push_back(obstacle);
       });
     }
     // special net

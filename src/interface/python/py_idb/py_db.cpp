@@ -26,9 +26,9 @@
 #include "GeometrySnapshotExporter.h"
 #include "IdbDesign.h"
 #include "IdbNet.h"
-#include "layout_edit/LayoutWireEditEngine.h"
 #include "IdbSpecialNet.h"
 #include "feature_manager.h"
+#include "layout_edit/LayoutWireEditEngine.h"
 #include "py_clock_tree.h"
 #include "utility/logger/Logger.hpp"
 

@@ -9,11 +9,11 @@
 
 #include "IdbDesign.h"
 #include "IdbViaMaster.h"
-#include "layout_edit/LayoutEditVias.h"
-#include "layout_edit/LayoutWireEditEngine.h"
 #include "def_read.h"
 #include "def_write.h"
 #include "json.hpp"
+#include "layout_edit/LayoutEditVias.h"
+#include "layout_edit/LayoutWireEditEngine.h"
 
 namespace {
 using namespace idb;

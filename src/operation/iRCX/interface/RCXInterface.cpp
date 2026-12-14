@@ -739,9 +739,8 @@ void RCXInterface::wrapVia(Net& net, idb::IdbVia* idb_via)
   idb::IdbLayerShape idb_top_layer_shape = idb_via->get_top_layer_shape();
   idb::IdbLayerShape idb_cut_layer_shape = idb_via->get_cut_layer_shape();
   idb::IdbLayerShape idb_bottom_layer_shape = idb_via->get_bottom_layer_shape();
-  if (!idb_top_layer_shape.get_layer() || !idb_cut_layer_shape.get_layer() || !idb_bottom_layer_shape.get_layer()
-      || idb_top_layer_shape.get_rect_list().empty() || idb_cut_layer_shape.get_rect_list().empty()
-      || idb_bottom_layer_shape.get_rect_list().empty()) {
+  if (!idb_top_layer_shape.get_layer() || !idb_cut_layer_shape.get_layer() || !idb_bottom_layer_shape.get_layer() || idb_top_layer_shape.get_rect_list().empty()
+      || idb_cut_layer_shape.get_rect_list().empty() || idb_bottom_layer_shape.get_rect_list().empty()) {
     return;
   }
 
@@ -758,7 +757,8 @@ void RCXInterface::wrapVia(Net& net, idb::IdbVia* idb_via)
   via.set_bottom_layer_shape(bounds(idb_bottom_layer_shape));
   if (idb_cut_layer_shape.get_rect_list().size() > 1) {
     for (auto* cut : idb_cut_layer_shape.get_rect_list()) {
-      if (cut) via.get_cut_rects().emplace_back(cut->get_low_x(), cut->get_low_y(), cut->get_high_x(), cut->get_high_y());
+      if (cut)
+        via.get_cut_rects().emplace_back(cut->get_low_x(), cut->get_low_y(), cut->get_high_x(), cut->get_high_y());
     }
   }
   net.get_via_list().push_back(std::move(via));

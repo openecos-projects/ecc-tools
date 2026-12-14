@@ -568,13 +568,11 @@ int main()
          const auto model = parse("metal MET2 { Thickness .21 Resistance .0653 CAPACITIVE_ONLY_ETCH -.009 }");
          const auto* conductor = &model.conductors[0];
          // 5nm drawn gap between two 100nm wires closes under -0.009um total capacitive etch (width -> 109nm).
-         const std::vector<WireGeometryInput> different_nets{
-             {conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{1}},
-             {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{2}}};
+         const std::vector<WireGeometryInput> different_nets{{conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{1}},
+                                                             {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{2}}};
          rejects([&] { return evaluateWireEtchProfiles(different_nets, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar); });
-         const std::vector<WireGeometryInput> same_net{
-             {conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{42}},
-             {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{42}}};
+         const std::vector<WireGeometryInput> same_net{{conductor, 0.0, .1, {{0, 1, kNoWireNeighbor, 1}}, std::size_t{42}},
+                                                       {conductor, .105, .1, {{0, 1, 0, kNoWireNeighbor}}, std::size_t{42}}};
          const auto profiles = checked(evaluateWireEtchProfiles(same_net, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar));
          near(profiles[0][0].geometry.width, .109);
          near(profiles[0][0].upper_spacing, 0.0);

@@ -125,8 +125,8 @@ class IdbVias
   // operator
   IdbVia* createVia(string via_name, IdbLayerCut* layer_cut, int32_t width_design = 0, int32_t height_design = 0,
                     IdbLayerDirection direction = IdbLayerDirection::kNone);
-  IdbVia* createViaArray(const string& via_name, IdbViaRuleGenerate& rule, int rows, int cols,
-                         int32_t width_design = 0, int32_t height_design = 0, IdbLayerDirection direction = IdbLayerDirection::kNone);
+  IdbVia* createViaArray(const string& via_name, IdbViaRuleGenerate& rule, int rows, int cols, int32_t width_design = 0,
+                         int32_t height_design = 0, IdbLayerDirection direction = IdbLayerDirection::kNone);
   //   IdbVia* createViaDefault(string via_name, IdbLayerCut* layer_cut);
   std::pair<int32_t, int32_t> calculateRowsCols(IdbLayerCut* layer_cut, int32_t width = 0, int32_t height = 0);
   string createViaPatternString(int row_num, int col_num, IdbLayerCutArraySpacing* _array_spacing);

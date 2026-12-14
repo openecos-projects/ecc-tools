@@ -185,8 +185,7 @@ auto Output::run(const std::string& save_dir) -> OutputSummary
   const auto paths = OutputPathResolver::resolvePaths(config, save_dir);
   const bool statistics_success = QorReport::write(*evaluation_state, paths.statistics_dir.string()) && writeClockTiming(CTSDM, paths.statistics_dir);
   const char* vis_env = std::getenv("ECC_CTS_EXPORT_VIS");
-  const bool emit_vis
-      = vis_env != nullptr && (std::strcmp(vis_env, "1") == 0 || std::strcmp(vis_env, "true") == 0 || std::strcmp(vis_env, "TRUE") == 0);
+  const bool emit_vis = vis_env != nullptr && (std::strcmp(vis_env, "1") == 0 || std::strcmp(vis_env, "true") == 0 || std::strcmp(vis_env, "TRUE") == 0);
   VisualizationSummary visualization_summary{
       .svg_success = true,
       .gds_success = true,
@@ -198,8 +197,7 @@ auto Output::run(const std::string& save_dir) -> OutputSummary
         .wrapper = &CTSDM.getWrapper(),
         .clock_layout = &CTSDM.getClockLayout(),
     });
-    visualization_summary = Visualization::emit(paths.visualization_dir, config, drawing,
-                                                VisualizationConfig{.emit_svg = true, .emit_gds = true});
+    visualization_summary = Visualization::emit(paths.visualization_dir, config, drawing, VisualizationConfig{.emit_svg = true, .emit_gds = true});
   }
   const bool output_success = statistics_success && visualization_summary.success;
 

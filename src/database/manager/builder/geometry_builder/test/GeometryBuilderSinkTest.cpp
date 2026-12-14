@@ -1765,7 +1765,7 @@ void test_geometry_builder_syncs_special_net_updates_and_adds_segments()
   assert(store.find_shape(original_shape)->flags == 164);
 
   using Kind = idb::IdbWireShapeType;
-  const Kind kinds[] = {Kind::kNone, Kind::kRing, Kind::kPadRing, Kind::kBlockRing, Kind::kStripe, Kind::kFollowPin,
+  const Kind kinds[] = {Kind::kNone,   Kind::kRing,     Kind::kPadRing,   Kind::kBlockRing,    Kind::kStripe,  Kind::kFollowPin,
                         Kind::kIoWire, Kind::kCoreWire, Kind::kBlockWire, Kind::kBlockageWire, Kind::kFillWire};
   segment->set_manual_edit(false);
   wire->set_wire_state(idb::IdbWiringStatement::kNone);
@@ -3538,26 +3538,21 @@ void test_geometry_snapshot_writer_writes_manifest_and_core_binary_files()
   unsetenv("ECC_GEOMETRY_EXPORT_TEXT");
   assert(text_result.ok);
   const std::filesystem::path text_manifest_path = output_dir_with_text / "geometry.manifest";
-  const auto text_snapshot_path = [&](const std::string& key) {
-    return output_dir_with_text / manifest_value(text_manifest_path, key);
-  };
-  const std::string connectivity_manifest =
-      read_text_file(std::filesystem::path(text_snapshot_path("connectivity")).replace_extension(".txt"));
+  const auto text_snapshot_path = [&](const std::string& key) { return output_dir_with_text / manifest_value(text_manifest_path, key); };
+  const std::string connectivity_manifest
+      = read_text_file(std::filesystem::path(text_snapshot_path("connectivity")).replace_extension(".txt"));
   assert(connectivity_manifest.find("net\tkind\tendpoint_type\tinstance\tpin\tmaster") != std::string::npos);
   assert(connectivity_manifest.find("clk\tclock\tinstance\tu0\tA\tINVX1") != std::string::npos);
 
-  const std::string nets_manifest =
-      read_text_file(std::filesystem::path(text_snapshot_path("nets")).replace_extension(".txt"));
+  const std::string nets_manifest = read_text_file(std::filesystem::path(text_snapshot_path("nets")).replace_extension(".txt"));
   assert(nets_manifest.find("name\tkind") != std::string::npos);
   assert(nets_manifest.find("clk\tclock") != std::string::npos);
 
-  const std::string bus_manifest =
-      read_text_file(std::filesystem::path(text_snapshot_path("buses")).replace_extension(".txt"));
+  const std::string bus_manifest = read_text_file(std::filesystem::path(text_snapshot_path("buses")).replace_extension(".txt"));
   assert(bus_manifest.find("name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins") != std::string::npos);
   assert(bus_manifest.find("data\tnet\t7\t0\t2\t1\tdata[0],data[1]\tDATA_IN") != std::string::npos);
 
-  const std::string group_manifest =
-      read_text_file(std::filesystem::path(text_snapshot_path("groups")).replace_extension(".txt"));
+  const std::string group_manifest = read_text_file(std::filesystem::path(text_snapshot_path("groups")).replace_extension(".txt"));
   assert(group_manifest.find("name\tregion\tinstance_count\tinstances") != std::string::npos);
   assert(group_manifest.find("cluster0\tregion0\t2\tu0,u1") != std::string::npos);
 

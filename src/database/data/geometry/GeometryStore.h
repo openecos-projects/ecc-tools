@@ -1,6 +1,14 @@
 #pragma once
 
+#include <cstddef>
+#include <functional>
+#include <map>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include "GeometryDelta.h"
 #include "GeometryName.h"
@@ -9,15 +17,6 @@
 #include "OwnerRef.h"
 #include "ShapeId.h"
 #include "ShapeTable.h"
-
-#include <cstddef>
-#include <functional>
-#include <map>
-#include <span>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
 
 namespace ecc::geometry {
 

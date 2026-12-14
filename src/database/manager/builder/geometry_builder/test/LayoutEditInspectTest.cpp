@@ -1,9 +1,8 @@
-#include "layout_edit/LayoutWireEditEngine.h"
-
 #include <stdexcept>
 
 #include "IdbDesign.h"
 #include "json.hpp"
+#include "layout_edit/LayoutWireEditEngine.h"
 
 namespace {
 void expect(bool condition, const char* message)
@@ -58,14 +57,18 @@ int main()
     }
   }
   expect(result.at("vias") == Json::array(), "empty via master array");
-  expect(result.at("via_rules").at(0) == Json({{"name", "via_12"}, {"bottom_layer", "M1"}, {"cut_layer", "V1"},
-                                              {"top_layer", "M2"}, {"cut_width", 100}, {"cut_height", 80},
-                                              {"cut_spacing_x", 200}, {"cut_spacing_y", 160}}), "VIARULE");
+  expect(result.at("via_rules").at(0)
+             == Json({{"name", "via_12"},
+                      {"bottom_layer", "M1"},
+                      {"cut_layer", "V1"},
+                      {"top_layer", "M2"},
+                      {"cut_width", 100},
+                      {"cut_height", 80},
+                      {"cut_spacing_x", 200},
+                      {"cut_spacing_y", 160}}),
+         "VIARULE");
   expect(result.at("tracks").size() == 2, "multi-layer track grid");
-  expect(result.at("tracks").at(0) == Json({{"layer", "M1"}, {"direction", "y"}, {"start", 120},
-                                           {"step", 480}, {"count", 8}}), "track");
-  expect(result.at("signal_nets").at(0) == Json({{"name", "clk"}, {"use", "clock"}, {"wire_count", 0}, {"via_count", 0}}),
-         "signal net");
-  expect(result.at("pdn_nets").at(0) == Json({{"name", "VssCore"}, {"use", "ground"}, {"wire_count", 1}, {"via_count", 0}}),
-         "PDN net");
+  expect(result.at("tracks").at(0) == Json({{"layer", "M1"}, {"direction", "y"}, {"start", 120}, {"step", 480}, {"count", 8}}), "track");
+  expect(result.at("signal_nets").at(0) == Json({{"name", "clk"}, {"use", "clock"}, {"wire_count", 0}, {"via_count", 0}}), "signal net");
+  expect(result.at("pdn_nets").at(0) == Json({{"name", "VssCore"}, {"use", "ground"}, {"wire_count", 1}, {"via_count", 0}}), "PDN net");
 }

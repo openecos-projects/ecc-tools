@@ -2030,14 +2030,13 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
       auto binary_path = json_path;
       binary_path.replace_extension(".gdisplay");
       using Writer = ecc::geometry::GeometryDisplayWriter;
-      binary.emplace(
-          binary_path,
-          nlohmann::json{{"kind", "antenna"},
-                         {"key", "antenna"},
-                         {"label", "Antenna violations"},
-                         {"coordinate_unit", "dbu"},
-                         {"dbu_per_micron", ac_model.get_micron_dbu()}},
-          Writer::Encoding::kRecords);
+      binary.emplace(binary_path,
+                     nlohmann::json{{"kind", "antenna"},
+                                    {"key", "antenna"},
+                                    {"label", "Antenna violations"},
+                                    {"coordinate_unit", "dbu"},
+                                    {"dbu_per_micron", ac_model.get_micron_dbu()}},
+                     Writer::Encoding::kRecords);
     } catch (const std::exception& e) {
       std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
     } catch (...) {

@@ -430,8 +430,7 @@ void EMIRReporter::outputEMReport(ERModel& er_model)
     std::vector<std::string> worst_rows;
     worst_rows.reserve(rows.size());
     for (const auto& row : rows) {
-      std::string prefix = (row.is_via ? "via " : "") + row.object_name + "  ("
-                           + formatFixed(row.first_x, 3) + "," + formatFixed(row.first_y, 3);
+      std::string prefix = (row.is_via ? "via " : "") + row.object_name + "  (" + formatFixed(row.first_x, 3) + "," + formatFixed(row.first_y, 3);
       if (!row.is_via) {
         prefix += " " + formatFixed(row.second_x, 3) + "," + formatFixed(row.second_y, 3);
       }
@@ -551,7 +550,8 @@ void EMIRReporter::outputEMEvaluation()
   std::ofstream* detail = nullptr;
   if (full_reports) {
     detail = EMIRUTIL.getOutputFileStream(EMIRUTIL.getString(directory, "em_evaluation.csv"));
-    *detail << "net,edge_id,kind,object,mode,status,result,rule,match,resistance_ohm,voltage_delta_v,signed_current_a,current_a,limit_a,ratio_percent,drawn_width_um,effective_width_um,cut_count\n";
+    *detail << "net,edge_id,kind,object,mode,status,result,rule,match,resistance_ohm,voltage_delta_v,signed_current_a,current_a,limit_a,ratio_percent,drawn_"
+               "width_um,effective_width_um,cut_count\n";
     *detail << std::setprecision(17);
   }
   std::size_t applicable = 0, evaluated = 0, missing = 0, invalid = 0, excluded = 0, violations = 0;

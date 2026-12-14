@@ -13,10 +13,10 @@
 #include "GeometryBuilder.h"
 #include "IdbDesign.h"
 #include "IdbViaMaster.h"
+#include "json.hpp"
 #include "layout_edit/LayoutEditGeometry.h"
 #include "layout_edit/LayoutEditModel.h"
 #include "layout_edit/LayoutEditVias.h"
-#include "json.hpp"
 
 namespace ecc::geometry {
 namespace {
