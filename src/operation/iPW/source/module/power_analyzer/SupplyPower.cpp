@@ -11,23 +11,41 @@ std::string resolvePowerSupply(TimingCell& cell, const std::string& pg_pin, cons
   if (supplies.empty()) {
     return "";
   }
-  std::string name = pg_pin;
-  if (name.empty()) {
-    auto port = cell.get_port_map().find(signal_pin);
-    if (port != cell.get_port_map().end()) {
-      name = port->second.get_related_power_pin();
-    }
+  if (supplies.contains(pg_pin)) {
+    return pg_pin;
   }
-  if (name.empty() && supplies.size() == 1) {
+  const auto& ports = cell.get_port_map();
+  const auto port = ports.find(signal_pin);
+  const std::string related = port == ports.end() ? "" : port->second.get_related_power_pin();
+  if (pg_pin.empty() && related.empty() && supplies.size() == 1) {
     return supplies.begin()->first;
   }
-  if (!supplies.contains(name)) {
-    throw std::runtime_error(
-        "Missing or invalid power supply '" + name + "' for signal '" + signal_pin + "' in library "
-        + cell.get_library_name()
-    );
+  // Liberty internal_power and leakage_power may name the return pin.
+  // Account for the energy on the paired supply, including shared grounds
+  // where the signal's related_power_pin identifies the correct domain.
+  if (const auto supply = supplies.find(related); supply != supplies.end()
+      && (pg_pin.empty() || supply->second.ground_pin == pg_pin)) {
+    return supply->first;
   }
-  return name;
+  if (!pg_pin.empty() && related.empty()) {
+    const std::string* match = nullptr;
+    for (const auto& [name, supply] : supplies) {
+      if (supply.ground_pin != pg_pin) {
+        continue;
+      }
+      if (match != nullptr) {
+        throw std::runtime_error("Ambiguous return pin '" + pg_pin + "' in library " + cell.get_library_name());
+      }
+      match = &name;
+    }
+    if (match != nullptr) {
+      return *match;
+    }
+  }
+  throw std::runtime_error(
+      "Missing or invalid power supply '" + (pg_pin.empty() ? related : pg_pin) + "' for signal '" + signal_pin
+      + "' in library " + cell.get_library_name()
+  );
 }
 
 double supplyVoltage(TimingCell& cell, const std::string& pg_pin)

@@ -537,6 +537,22 @@ TEST_F(SupplyPowerTest, InvalidGeometryDestinationPreservesDisplays)
   EXPECT_TRUE(std::filesystem::exists(directory / "total-power.gdisplay"));
 }
 
+TEST_F(SupplyPowerTest, AttributeGroundReferencedPowerToItsSupply)
+{
+  ipw::TimingCell cell;
+  ipw::wrapLibertySupplies(cell, *library->findCell("PAD"));
+  cell.get_port_map()["C"].set_related_power_pin("VC");
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GC", "C"), "VC");
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GI"), "VI");
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "unknown", "C"), std::runtime_error);
+
+  cell.get_power_supplies().at("VI").ground_pin = "GC";
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "GC", "C"), "VC");
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "GC"), std::runtime_error);
+  EXPECT_THROW(ipw::resolvePowerSupply(cell, "GI", "C"), std::runtime_error);
+  EXPECT_EQ(ipw::resolvePowerSupply(cell, "VI", "C"), "VI");
+}
+
 TEST_F(SupplyPowerTest, RejectMissingVoltageAndPreserveUnknownGround)
 {
   auto* raw = library->findCell("PAD");
