@@ -3,6 +3,7 @@
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 
 #include "verilog/VerilogNetlistExporter.h"
+#include "verilog/VerilogSignalName.h"
 
 #include <zlib.h>
 
@@ -158,7 +159,7 @@ class NetlistWriter
       const auto net = connection(pin->net, pin->special_net);
       if (net && pin->direction != DesignBlockTermDirection::kInput && pin->direction != DesignBlockTermDirection::kOutput) {
         const auto& net_name = _netlist.net(net).name;
-        const auto [alias, inserted] = _inout_names.emplace(net_name, name);
+        const auto [alias, inserted] = _net_aliases.emplace(net.entity(), name);
         if ((!inserted && alias->second != name) || (net_name != name && ports.contains(net_name))) {
           throw std::invalid_argument("multiple Verilog ports share bidirectional net " + net_name);
         }
@@ -166,9 +167,15 @@ class NetlistWriter
     }
     for (const auto id : _netlist.nets()) {
       const auto& net = _netlist.net(id);
-      if (visible(id) && !_inout_names.contains(net.name)) {
-        names.try_emplace(net.name, Signal{net.name});
+      if (!visible(id) || _net_aliases.contains(id.entity())) continue;
+      std::string_view name = net.name;
+      // A buffer can move a port to another net without renaming the old
+      // internal wire. Verilog puts both names in the same module scope.
+      const auto port = ports.find(name);
+      if (port != ports.end() && connection(port->second->net, port->second->special_net) != id) {
+        name = _net_aliases.emplace(id.entity(), verilog_detail::internalWireName(_netlist, net.name)).first->second;
       }
+      names.try_emplace(name, Signal{name});
     }
     const Signals signals(names, _info.bus_bit_characters);
 
@@ -228,9 +235,8 @@ class NetlistWriter
 
   std::string_view netName(DesignNetId id) const
   {
-    const auto& name = _netlist.net(id).name;
-    const auto alias = _inout_names.find(name);
-    return alias == _inout_names.end() ? std::string_view{name} : alias->second;
+    const auto alias = _net_aliases.find(id.entity());
+    return alias == _net_aliases.end() ? _netlist.net(id).name : alias->second;
   }
 
   void writeInstance(DesignInstanceId id, const Signals& signals)
@@ -278,7 +284,7 @@ class NetlistWriter
   const LibraryStore& _library;
   const VerilogExportOptions& _options;
   const DesignInfo& _info;
-  std::map<std::string_view, std::string_view> _inout_names;
+  std::map<DesignEntity, std::string> _net_aliases;
 };
 
 }  // namespace

@@ -84,4 +84,44 @@ TEST(VerilogNetlistExporterTest, RoundTripsPlainAndGzipWithEscapedNamesAndFilter
   EXPECT_TRUE(std::ranges::any_of(parsed_pg.design->ports, [](const auto& port) { return port.name == "VDD"; }));
 }
 
+TEST(VerilogNetlistExporterTest, KeepsBufferedOutputSeparateFromItsFormerNet)
+{
+  ChipSession session;
+  auto& design = session.design();
+  auto& library = session.library();
+  auto& netlist = design.netlistStorage();
+  design.globalStorage().setInfo({.name = "top", .database_units_per_micron = 1000});
+  const auto master = library.cellMasterStorage().createCellMaster({.name = "BUF", .type = LibraryCellMasterType::kCore});
+  auto& terms = library.masterTermStorage();
+  static_cast<void>(terms.createMasterTerm(master, {.name = "A", .direction = LibraryMasterTermDirection::kInput}));
+  static_cast<void>(terms.createMasterTerm(master, {.name = "Y", .direction = LibraryMasterTermDirection::kOutput}));
+
+  // Sizing moves both output ports to the buffer output but leaves the
+  // original port name on its input net.
+  const auto source = netlist.createNet({.name = "src"});
+  const auto internal = netlist.createNet({.name = "data"});
+  const auto buffered = netlist.createNet({.name = "copy"});
+  static_cast<void>(netlist.createNet({.name = "data_internal"}));
+  netlist.connect(netlist.createBlockTerm({.name = "src", .direction = DesignBlockTermDirection::kInput}), source);
+  for (const auto* name : {"data", "copy"}) {
+    netlist.connect(netlist.createBlockTerm({.name = name, .direction = DesignBlockTermDirection::kOutput}), buffered);
+  }
+  auto add_buffer = [&](const char* name, DesignNetId input, DesignNetId output) {
+    const auto inst = netlist.createInstance({.name = name, .master = master});
+    netlist.connect(netlist.findInstanceTerm(inst, "A"), input);
+    netlist.connect(netlist.findInstanceTerm(inst, "Y"), output);
+  };
+  add_buffer("u1", source, internal);
+  add_buffer("u2", internal, buffered);
+
+  std::ostringstream text;
+  VerilogNetlistExporter::write(text, design, library);
+  EXPECT_NE(text.view().find("assign data = copy;"), std::string_view::npos);
+  EXPECT_NE(text.view().find("wire data_internal_1;"), std::string_view::npos);
+  EXPECT_NE(text.view().find("u1 (.A(src), .Y(data_internal_1))"), std::string_view::npos);
+  EXPECT_NE(text.view().find("u2 (.A(data_internal_1), .Y(copy))"), std::string_view::npos);
+  EXPECT_EQ(netlist.net(internal).name, "data");
+  EXPECT_TRUE(idb::verilog::compile(text.view()));
+}
+
 }  // namespace eccdb
