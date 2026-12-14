@@ -16,8 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
-#include "MPComParam.hpp"
 #include "Instance.hpp"
+#include "MPComParam.hpp"
 #include "Row.hpp"
 
 namespace ifp {
@@ -48,13 +48,10 @@ class MacroPlacer
   void setMPComParam(MPComParam& mp_com_param);
   void checkMacroPlacement();
   void checkMacroInCore();
-  void buildMacroPlacementHalo(MPComParam& mp_com_param);
-  void buildMacroRoutingHalo(MPComParam& mp_com_param);
+  void buildMacroHalos(const MPComParam& mp_com_param);
   void cutRowList();
   int32_t getMinPGChannelWidth();
-  void cutRow(Row& row, std::vector<Row>& cut_row_list);
-  std::vector<std::pair<int32_t, int32_t>> getRowBlockageIntervalList(Row& row);
-  void addCutRow(Row& row, std::vector<Row>& cut_row_list, int32_t start_x, int32_t end_x, int32_t cut_row_idx);
+  void checkPlacedCells(const std::vector<Row>& usable_rows);
   void reportMissingRowIntervals(const std::vector<Row>& usable_row_list);
 
   std::vector<Instance*> _placed_macro_list;

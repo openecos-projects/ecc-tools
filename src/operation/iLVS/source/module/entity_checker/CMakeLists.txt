@@ -14,12 +14,9 @@ add_library(ilvs_entity_checker
 target_link_libraries(ilvs_entity_checker
     PUBLIC
     ilvs_data_manager
-    ilvs_module
-    ilvs_toolkit
 )
 
 target_include_directories(ilvs_entity_checker
     PUBLIC
-    ${ILVS_MODULE}/entity_checker/ec_data_manager
     ${ILVS_MODULE}/entity_checker
 )

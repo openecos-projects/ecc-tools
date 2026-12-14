@@ -19,6 +19,14 @@
 
 namespace ifp {
 
+enum class SiteClass
+{
+  kNone,
+  kCore,
+  kPad,
+  kCorner
+};
+
 class Site
 {
  public:
@@ -29,6 +37,11 @@ class Site
   int32_t get_width() const { return _width; }
   int32_t get_height() const { return _height; }
 
+  SiteClass get_site_class() const { return _site_class; }
+  bool get_symmetry_x() const { return _symmetry_x; }
+  bool get_symmetry_y() const { return _symmetry_y; }
+  bool get_symmetry_r90() const { return _symmetry_r90; }
+
   // const getter
   const std::string& get_name() const { return _name; }
 
@@ -37,12 +50,22 @@ class Site
   void set_width(int32_t width) { _width = width; }
   void set_height(int32_t height) { _height = height; }
 
-  // function
+  void set_site_class(SiteClass value) { _site_class = value; }
+  void set_symmetry(bool x, bool y, bool r90)
+  {
+    _symmetry_x = x;
+    _symmetry_y = y;
+    _symmetry_r90 = r90;
+  }
 
  private:
   std::string _name;
   int32_t _width = -1;
   int32_t _height = -1;
+  SiteClass _site_class = SiteClass::kNone;
+  bool _symmetry_x = false;
+  bool _symmetry_y = false;
+  bool _symmetry_r90 = false;
 };
 
 }  // namespace ifp

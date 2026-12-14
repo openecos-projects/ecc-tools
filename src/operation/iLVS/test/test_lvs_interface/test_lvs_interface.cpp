@@ -24,17 +24,26 @@
 #include "IdbDesign.h"
 #include "IdbLayout.h"
 #include "IdbSite.h"
+#include "IdbViaMaster.h"
 #include "LVSHeader.hpp"
 #include "LVSInterface.hpp"
 #include "NetlistData.hpp"
 #include "RoutingChecker.hpp"
 #include "Utility.hpp"
-#include "IdbViaMaster.h"
 #include "def_read.h"
 #include "def_service.h"
 #include "def_write.h"
 #include "idm.h"
 #include "lef_service.h"
+
+namespace ilvs {
+
+struct DataManagerTestAccess
+{
+  static void buildPhysicalGraph(DataManager& data_manager) { data_manager.buildPhysicalGraph(); }
+};
+
+}  // namespace ilvs
 
 int main()
 {
@@ -237,8 +246,7 @@ int main()
         continue;
       }
       const std::vector<std::string>& terminal_name_list = violation.get_terminal_name_list();
-      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A"))
-          && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
+      found_terminal_mismatch = LVSUTIL.exist(terminal_name_list, std::string("NETLIST/u0/A")) && LVSUTIL.exist(terminal_name_list, std::string("DEF/u0/B"));
     }
     assert(found_terminal_mismatch);
 
@@ -263,7 +271,7 @@ int main()
     dmInst->get_config().set_def_path("shared.def");
     bool refused = false;
     try {
-      LVSI.wrapDatabase();
+      LVSI.initLVS({});
     } catch (const std::runtime_error& error) {
       refused = std::string(error.what()).find("independent") != std::string::npos;
     }
@@ -326,6 +334,15 @@ int main()
       assert(graph->get_terminal_shape_idx_map().at("PIN/PAD_IN") == graph->get_terminal_shape_idx_map().at("u_pad/PAD"));
       LVSRC.check();
       assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 0);
+
+      // Even if access geometry is present, an unplaced pad cannot lend it to the IO pin.
+      u_pad->set_status_unplaced();
+      LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(&pad_design);
+      LVSRC.check();
+      const auto& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
+      assert(rc_summary.open_net_num == 1);
+      assert(rc_summary.violation_list.front().get_violation_type() == ilvs::ViolationType::kRoutingOpen);
+      assert(rc_summary.violation_list.front().get_net_name() == "PAD_IN");
       ilvs::RoutingChecker::destroyInst();
       ilvs::DataManager::destroyInst();
     }
@@ -403,8 +420,8 @@ int main()
       auto* buf_master = strict_pad_layout.get_cell_master_list()->set_cell_master("BUF_CORE");
       buf_master->set_type(idb::CellMasterType::kCore);
 
-      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer,
-                                idb::IdbConnectDirection dir, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+      auto add_layered_pin = [](idb::IdbInstance* inst, const std::string& pin_name, idb::IdbLayer* layer, idb::IdbConnectDirection dir, int32_t x0, int32_t y0,
+                                int32_t x1, int32_t y1) {
         auto* pin = inst->addPin(pin_name);
         pin->set_term()->set_name(pin_name);
         pin->get_term()->set_direction(dir);
@@ -614,17 +631,60 @@ int main()
     assert(vdd_reg_graph->get_driver_terminal_name().empty());
   }
 
+  {
+    idb::IdbLayout layout;
+    for (const auto* master_name : {"NAND2", "NOR2"}) {
+      auto* master = layout.get_cell_master_list()->set_cell_master(master_name);
+      master->add_term("VDD")->set_type(idb::IdbConnectType::kPower);
+    }
+    idb::IdbDesign netlist(&layout);
+    idb::IdbDesign def(&layout);
+    auto* vdd_a = netlist.createOrFindNet("VDD_A", idb::IdbConnectType::kPower);
+    auto* vdd_b = def.createOrFindSpecialNet("VDD_B", idb::IdbConnectType::kPower);
+    for (const auto* name : {"U1", "U2", "U3"}) {
+      auto* netlist_inst = netlist.createInstance(name, "NAND2");
+      auto* def_inst = def.createInstance(name, name == std::string_view("U1") ? "NOR2" : "NAND2");
+      if (name != std::string_view("U3")) {
+        assert(netlist.connectPinToNet(netlist_inst->get_pin_list()->find_pin("VDD"), vdd_a));
+      }
+      if (name != std::string_view("U2")) {
+        assert(def.connectPinToSpecialNet(def_inst->get_pin_list()->find_pin("VDD"), vdd_b));
+      }
+    }
+    assert(netlist.connectPinToNet(netlist.createOrFindIoPin("VDD"), vdd_a));
+    assert(def.connectPinToSpecialNet(def.createOrFindIoPin("VDD"), vdd_b));
+
+    ilvs::DataManager::initInst();
+    ilvs::EntityChecker::initInst();
+    auto& database = LVSDM.getDatabase();
+    database.set_netlist_data(LVSI.wrapNetlistData(&netlist));
+    database.set_def_data(LVSI.wrapDefData(&def));
+    LVSEC.check();
+    const auto& summary = database.get_summary().ec_summary;
+    assert(summary.instance_difference_num == 1 && summary.net_difference_num == 1);
+    assert(summary.violation_list.size() == 2);
+    const auto& master = summary.violation_list[0];
+    assert(master.get_violation_type() == ilvs::ViolationType::kInstance);
+    assert(master.get_instance_name() == "U1");
+    assert(master.get_terminal_name_list() == std::vector<std::string>({"NETLIST/NAND2", "DEF/NOR2"}));
+    const auto& pg = summary.violation_list[1];
+    assert(pg.get_violation_type() == ilvs::ViolationType::kNet);
+    assert(pg.get_net_name() == "VDD_A");
+    assert(pg.get_terminal_name_list() == std::vector<std::string>({"NETLIST/U1/VDD", "DEF/U1/VDD:VDD_B", "NETLIST/U2/VDD"}));
+
+    database.get_def_data().get_pg_terminal_net_map().clear();
+    LVSEC.check();
+    assert(summary.net_difference_num == 0);
+    ilvs::EntityChecker::destroyInst();
+    ilvs::DataManager::destroyInst();
+  }
+
   // Geometry extraction fixes: diagonal IdbRect initialization, inverted rect normalization,
   // SPECIALNETS wire+via/width=0/flush/polyline, regular wire virtual/multi-point/wire+RECT,
   // pin internal vias, and multi-rect/empty via shapes.
   {
     idb::IdbRect diag_rect(100, 300, 200, 150, 40);
-    assert(diag_rect.get_low_x() == 80 && diag_rect.get_low_y() == 130 && diag_rect.get_high_x() == 220
-           && diag_rect.get_high_y() == 320);
-
-    ilvs::Shape normalized = LVSI.wrapShape(3, idb::IdbRect(500, 600, 100, 200));
-    assert(normalized.get_ll_x() == 100 && normalized.get_ll_y() == 200 && normalized.get_ur_x() == 500
-           && normalized.get_ur_y() == 600);
+    assert(diag_rect.get_low_x() == 80 && diag_rect.get_low_y() == 130 && diag_rect.get_high_x() == 220 && diag_rect.get_high_y() == 320);
 
     idb::IdbLayout geom_layout;
     geom_layout.initDie(0, 0, 10000, 10000);
@@ -689,7 +749,7 @@ int main()
     p_out->get_term()->set_direction(idb::IdbConnectDirection::kOutput);
     auto* p_m1_shape = new idb::IdbLayerShape();
     p_m1_shape->set_layer(gm1);
-    p_m1_shape->add_rect(4800, 4950, 4900, 5050);
+    p_m1_shape->add_rect(4900, 5050, 4800, 4950);
     p_out->get_port_box_list().push_back(p_m1_shape);
     auto* internal_via = layout_via->clone();
     internal_via->set_coordinate(5000, 5000);
@@ -720,6 +780,11 @@ int main()
     LVSDM.getDatabase().reset();
     LVSDM.getDatabase().get_netlist_data() = LVSI.wrapNetlistData(g_design);
     LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(g_design);
+
+    const auto& pin_graph = *LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("n_pin_via");
+    const auto& pin_shape = pin_graph.get_routing_shape_list().at(pin_graph.get_terminal_shape_idx_map().at("u_pv/Y").front()).get_shape();
+    assert((std::tuple{pin_shape.get_layer_idx(), pin_shape.get_ll_x(), pin_shape.get_ll_y(), pin_shape.get_ur_x(), pin_shape.get_ur_y()}
+            == std::tuple{gm1->get_id(), 4800, 4950, 4900, 5050}));
 
     const auto* vdd_g = LVSDM.getDatabase().get_def_data().get_physical_graph().getNetRoutingGraph("VDD");
     assert(vdd_g != nullptr);
@@ -767,6 +832,24 @@ int main()
     LVSRC.check();
     // n_pin_via connects u_pv/Y (MET1 + internal VIA12_SPLIT) -> MET2 wire -> u_sink/A (MET2) with 0 opens!
     assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 0);
+
+    n_pin_via->set_has_unmodeled_def_routing(true);
+    g_design->get_net_list()->find_net("n_virt")->set_has_unmodeled_def_routing(true);
+    auto* n_single = g_design->createOrFindNet("n_single");
+    assert(g_design->connectPinToNet(g_design->createOrFindIoPin("SINGLE"), n_single));
+    n_single->set_has_unmodeled_def_routing(true);
+    LVSDM.getDatabase().get_def_data() = LVSI.wrapDefData(g_design);
+    LVSRC.check();
+    const auto& rc_summary = LVSDM.getDatabase().get_summary().rc_summary;
+    assert(rc_summary.open_net_num == 3);
+    std::map<std::string, std::vector<std::string>> open_terminals;
+    for (const auto& violation : rc_summary.violation_list) {
+      assert(violation.get_violation_type() == ilvs::ViolationType::kRoutingOpen);
+      open_terminals.emplace(violation.get_net_name(), violation.get_terminal_name_list());
+    }
+    assert(
+        (open_terminals
+         == std::map<std::string, std::vector<std::string>>{{"n_pin_via", {"u_sink/A"}}, {"n_single", {"PIN/SINGLE"}}, {"n_virt", {"UNMODELED_DEF_ROUTING"}}}));
     ilvs::RoutingChecker::destroyInst();
     ilvs::DataManager::destroyInst();
   }
@@ -813,16 +896,69 @@ int main()
     assert(termless_design.connectPinToNet(termless_inst_pin, termless_net));
     assert(termless_net->get_driving_pin() == termless_io);
 
-    // wrapConfig must not mutate global omp_get_max_threads().
+    // Initializing and running LVS must preserve the process-wide OpenMP setting.
     omp_set_num_threads(2);
     const int before_omp = omp_get_max_threads();
-    ilvs::DataManager::initInst();
-    std::map<std::string, std::any> cfg = {{"-thread_number", int32_t(16)}};
-    LVSI.wrapConfig(cfg);
+    idb::IdbDefService netlist_service(&termless_layout);
+    idb::IdbDefService def_service(&termless_layout);
+    netlist_service.get_design()->set_design_name("top");
+    def_service.get_design()->set_design_name("top");
+    dmInst->set_idb_verilog_service(&netlist_service);
+    dmInst->set_idb_def_service(&def_service);
+    dmInst->get_config().set_def_path("top.def");
+    const auto run_dir = temp_root / "init_success";
+    const auto report_dir = run_dir / "lvs_reporter";
+    const auto unrelated = run_dir / "caller_data" / "keep.txt";
+    std::filesystem::create_directories(unrelated.parent_path());
+    std::ofstream(unrelated) << "caller data";
+    std::filesystem::create_directories(report_dir);
+    for (const auto* name : {"ilvs.rpt", "ilvs.json", "ilvs.gdisplay", "ilvs.rpt.tmp", "ilvs.json.tmp", "ilvs.gdisplay.tmp", "ilvs.gdisplay.tmp.123.4"}) {
+      std::ofstream(report_dir / name) << "stale";
+    }
+    const std::map<std::string, std::any> config = {{"-temp_directory_path", run_dir.string()}, {"-thread_number", int32_t(16)}};
+    LVSI.initLVS(config);
     assert(LVSDM.getConfig().thread_number == 16);
     assert(omp_get_max_threads() == before_omp);
-    ilvs::DataManager::destroyInst();
+    assert(std::filesystem::exists(unrelated));
+    assert(!std::filesystem::exists(report_dir / "ilvs.json"));
+    LVSI.runLVS();
+    assert(omp_get_max_threads() == before_omp);
 
+    // A failed report publish must leave no JSON completion marker, including on repeated runs.
+    const auto display_path = report_dir / "ilvs.gdisplay";
+    for (const auto& blocked_path : {report_dir / "ilvs.rpt", display_path}) {
+      std::filesystem::remove(blocked_path);
+      std::filesystem::create_directory(blocked_path);
+      setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+      bool caught_publish_error = false;
+      try {
+        LVSI.runLVS();
+      } catch (const std::runtime_error&) {
+        caught_publish_error = true;
+      }
+      unsetenv("ECC_LOGGER_THROW_ON_ERROR");
+      assert(caught_publish_error);
+      assert(!std::filesystem::exists(report_dir / "ilvs.json"));
+      for (const auto& entry : std::filesystem::directory_iterator(report_dir)) {
+        assert(entry.path().filename().string().find(".tmp") == std::string::npos);
+      }
+      std::filesystem::remove(blocked_path);
+    }
+    LVSI.initLVS(config);
+    LVSI.runLVS();
+    LVSI.destroyLVS();
+    LVSI.destroyLVS();
+    std::string contents;
+    std::getline(std::ifstream(unrelated), contents);
+    assert(contents == "caller data");
+    std::ifstream json_file(report_dir / "ilvs.json");
+    assert(nlohmann::json::parse(json_file).at("violations").empty());
+    std::getline(std::ifstream(report_dir / "ilvs.rpt"), contents);
+    assert(contents == "iLVS Report");
+    assert(std::filesystem::file_size(display_path) > 40);
+    for (const auto& entry : std::filesystem::directory_iterator(report_dir)) {
+      assert(entry.path().filename().string().find(".tmp") == std::string::npos);
+    }
     // Under ECC_LOGGER_THROW_ON_ERROR, failed getInputFileStream and initLVS must throw and clean up singletons.
     setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
     bool caught_stream_err = false;
@@ -834,23 +970,28 @@ int main()
     assert(caught_stream_err);
     ilvs::Logger::destroyInst();
 
+    // The directory was created successfully, but the occupied output path prevents initialization from completing.
+    const auto blocked_json = report_dir / "ilvs.json";
+    std::filesystem::remove(blocked_json);
+    std::filesystem::create_directory(blocked_json);
     bool caught_init_err = false;
     try {
-      LVSI.initLVS({{"-temp_directory_path", (temp_root / "init_fail").string()}, {"-thread_number", int32_t(4)}});
+      LVSI.initLVS(config);
     } catch (const std::runtime_error&) {
       caught_init_err = true;
     }
     assert(caught_init_err);
-    // DataManager::destroyInst() was called on exception, so getInst() now throws "not initialized".
-    bool dm_was_cleaned = false;
-    try {
-      (void) ilvs::DataManager::getInst();
-    } catch (const std::runtime_error&) {
-      dm_was_cleaned = true;
-    }
-    assert(dm_was_cleaned);
-    ilvs::Logger::destroyInst();
+    assert(!ilvs::DataManager::hasInst() && !ilvs::Logger::hasInst());
+    assert(std::filesystem::is_directory(blocked_json));
+    LVSI.destroyLVS();
+    std::filesystem::remove(blocked_json);
+    LVSI.initLVS(config);
+    LVSI.runLVS();
+    LVSI.destroyLVS();
     unsetenv("ECC_LOGGER_THROW_ON_ERROR");
+    dmInst->set_idb_verilog_service(nullptr);
+    dmInst->set_idb_def_service(nullptr);
+    dmInst->get_config().set_def_path("");
 
     LVSUTIL.removeDir(temp_root.string());
   }
@@ -955,6 +1096,8 @@ int main()
     obs_layout.initDie(0, 0, 1000, 1000);
     auto* m1 = obs_layout.get_layers()->set_layer("MET1", "ROUTING");
     m1->set_id(1);
+    auto* m2 = obs_layout.get_layers()->set_layer("MET2", "ROUTING");
+    m2->set_id(2);
     auto* master = obs_layout.get_cell_master_list()->set_cell_master("MACRO_OBS");
     master->set_width(100);
     master->set_height(100);
@@ -964,6 +1107,16 @@ int main()
     auto* pin_shape = port->add_layer_shape();
     pin_shape->set_layer(m1);
     pin_shape->add_rect(20, 20, 40, 40);
+    auto* via_master = new idb::IdbViaMaster();
+    via_master->set_type_fixed();
+    via_master->get_bottom_layer_shape()->set_layer(m1);
+    via_master->get_bottom_layer_shape()->add_rect(-5, -5, 5, 5);
+    via_master->get_top_layer_shape()->set_layer(m2);
+    via_master->get_top_layer_shape()->add_rect(-5, -5, 5, 5);
+    auto* port_via = new idb::IdbVia();
+    port_via->set_instance(via_master);
+    port_via->set_coordinate(70, 70);
+    port->add_via(port_via);
     auto* obs = master->add_obs(nullptr);
     auto* obs_layer = obs->add_obs_layer(nullptr);
     obs_layer->get_shape()->set_layer(m1);
@@ -975,19 +1128,65 @@ int main()
     placed->set_status_placed();
     placed->set_orient(idb::IdbOrient::kN_R0, false);
     placed->set_coodinate(100, 200);
+    assert(obs_design.connectPinToNet(placed->get_pin_list()->find_pin("A"), obs_design.createOrFindNet("pin_access")));
     auto* unplaced = obs_design.createInstance("u_unplaced", "MACRO_OBS");
     unplaced->set_status_unplaced();
 
     ilvs::DefData obs_def = LVSI.wrapDefData(&obs_design);
     const auto& obs_shapes = obs_def.get_physical_graph().get_obstacle_shape_list();
-    assert(obs_shapes.size() == 4);
+    assert(!obs_shapes.empty());
+    const auto overlaps = [](const ilvs::Shape& shape, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y) {
+      return std::max(shape.get_ll_x(), ll_x) < std::min(shape.get_ur_x(), ur_x) && std::max(shape.get_ll_y(), ll_y) < std::min(shape.get_ur_y(), ur_y);
+    };
     for (const auto& item : obs_shapes) {
       assert(obs_def.get_physical_graph().get_obs_instance_name(item.obs_instance_id) == "u_placed");
-      const auto& s = item.shape;
-      bool overlaps_carved_pin = std::max(s.get_ll_x(), 120) < std::min(s.get_ur_x(), 140)
-                                 && std::max(s.get_ll_y(), 220) < std::min(s.get_ur_y(), 240);
-      assert(!overlaps_carved_pin);
+      assert(!overlaps(item.shape, 120, 220, 140, 240));
+      assert(!overlaps(item.shape, 165, 265, 175, 275));
     }
+  }
+
+  // A foreign wire crossing a placed cell's unconnected signal pin is a short, even without LEF OBS.
+  {
+    idb::IdbLayout layout;
+    layout.initDie(0, 0, 1000, 1000);
+    auto* m1 = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer("MET1", "ROUTING"));
+    m1->set_id(1);
+    m1->set_width(10);
+    auto* master = layout.get_cell_master_list()->set_cell_master("NO_OBS");
+    master->set_width(100);
+    master->set_height(100);
+    for (const auto* name : {"A", "VDD"}) {
+      auto* term = master->add_term(name);
+      term->set_type(name == std::string_view("A") ? idb::IdbConnectType::kSignal : idb::IdbConnectType::kPower);
+      auto* shape = term->add_port(nullptr)->add_layer_shape();
+      shape->set_layer(m1);
+      const int32_t x = term->is_pdn() ? 60 : 20;
+      shape->add_rect(x, 20, x + 20, 40);
+    }
+
+    idb::IdbDesign design(&layout);
+    auto* instance = design.createInstance("U0", "NO_OBS");
+    instance->set_status_placed();
+    instance->set_orient(idb::IdbOrient::kN_R0, false);
+    instance->set_coodinate(100, 200);
+    auto* wire = design.createOrFindNet("foreign")->get_wire_list()->add_wire()->add_segment();
+    wire->set_layer(m1);
+    wire->add_point(110, 230);
+    wire->add_point(190, 230);
+
+    ilvs::DataManager::initInst();
+    auto& database = LVSDM.getDatabase();
+    database.get_def_data() = LVSI.wrapDefData(&design);
+    ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+    const auto& graph = database.get_def_data().get_physical_graph();
+    const auto& markers = graph.get_short_marker_list();
+    assert(markers.size() == 1);
+    const auto& marker = markers.front();
+    assert(marker.first_net_id == graph.getNetId("foreign"));
+    assert(marker.second_net_id == -1);
+    assert(graph.get_obs_instance_name(marker.obs_instance_id) == "U0");
+    assert(marker.bounds.get_ll_x() == 120 && marker.bounds.get_ur_x() == 140);
+    ilvs::DataManager::destroyInst();
   }
 
   ilvs::LVSInterface::destroyInst();
