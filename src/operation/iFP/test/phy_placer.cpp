@@ -257,8 +257,7 @@ bool testSparseRowGrid()
   for (const Row& row : database.get_row_list()) {
     int32_t row_idx = (row.get_y() - 176000) / 1000;
     actual_row_indices.insert(row_idx);
-    passed = check(row.get_y() == 176000 + row_idx * 1000
-                       && row.get_orient() == (row_idx % 2 == 0 ? PlacementOrientation::kN : PlacementOrientation::kFS),
+    passed = check(row.get_y() == 176000 + row_idx * 1000 && row.get_orient() == (row_idx % 2 == 0 ? PlacementOrientation::kN : PlacementOrientation::kFS),
                    "Row y and orientation must follow physical indices, not compacted vector indices")
              && passed;
   }
@@ -275,8 +274,7 @@ bool testSparseRowGrid()
     }
     int32_t row_idx = (instance.get_y() - 176000) / 1000;
     physical_row_indices.insert(row_idx);
-    passed = check(expected_row_indices.count(row_idx) != 0 && instance.get_y() == 176000 + row_idx * 1000,
-                   "No physical cell may occupy a missing row level")
+    passed = check(expected_row_indices.count(row_idx) != 0 && instance.get_y() == 176000 + row_idx * 1000, "No physical cell may occupy a missing row level")
              && passed;
     passed = check(instance.get_orient() == (row_idx % 2 == 0 ? PlacementOrientation::kN : PlacementOrientation::kFS),
                    "Physical-cell orientation must follow its actual row above and below each hole")
@@ -284,8 +282,7 @@ bool testSparseRowGrid()
     int32_t x = instance.get_x();
     int32_t end_x = x + instance.get_width();
     bool contained = std::any_of(expected_row_list.begin(), expected_row_list.end(), [&instance, x, end_x](const Row& row) {
-      return row.get_ll_x() <= x && end_x <= row.get_ur_x() && row.get_ll_y() <= instance.get_y()
-             && instance.get_y() + instance.get_height() <= row.get_ur_y();
+      return row.get_ll_x() <= x && end_x <= row.get_ur_x() && row.get_ll_y() <= instance.get_y() && instance.get_y() + instance.get_height() <= row.get_ur_y();
     });
     passed = check(contained && (x - 2000) % 200 == 0, "Physical cells must fit a surviving row on the original site grid") && passed;
     for (const std::pair<int32_t, int32_t>& interval : occupied_intervals[instance.get_y()]) {
@@ -301,9 +298,9 @@ bool testSparseRowGrid()
                                    [&original](const Instance& instance) { return instance.get_name() == original.get_name(); });
     passed = check(macro_iter != database.get_instance_list().end(), "Sparse-row pruning must preserve every macro") && passed;
     if (macro_iter != database.get_instance_list().end()) {
-      passed = check(macro_iter->get_x() == original.get_x() && macro_iter->get_y() == original.get_y()
-                         && macro_iter->get_width() == original.get_width() && macro_iter->get_height() == original.get_height()
-                         && macro_iter->get_orient() == original.get_orient() && macro_iter->get_bounding_rect() == original.get_bounding_rect()
+      passed = check(macro_iter->get_x() == original.get_x() && macro_iter->get_y() == original.get_y() && macro_iter->get_width() == original.get_width()
+                         && macro_iter->get_height() == original.get_height() && macro_iter->get_orient() == original.get_orient()
+                         && macro_iter->get_bounding_rect() == original.get_bounding_rect()
                          && macro_iter->get_placement_halo_rect() == original.get_placement_halo_rect()
                          && macro_iter->get_routing_halo_rect() == original.get_routing_halo_rect(),
                      "Sparse-row handling must not move/resize macros or change their halos")
@@ -362,8 +359,8 @@ bool testMacroCutRow(int32_t narrow_width, int32_t expected_side_count)
     int32_t end_x = x + instance.get_width();
     passed = check(y >= 176000 && y < 179000 && (y - 176000) % 1000 == 0, "Physical cell must occupy a valid row") && passed;
     passed = check((x - 2000) % 200 == 0, "Physical cell must align to its site") && passed;
-    passed = check((2000 <= x && end_x <= 2000 + narrow_width) || (8000 <= x && end_x <= 16000),
-                   "Physical cell must stay inside a macro-cut row interval") && passed;
+    passed = check((2000 <= x && end_x <= 2000 + narrow_width) || (8000 <= x && end_x <= 16000), "Physical cell must stay inside a macro-cut row interval")
+             && passed;
     for (const std::pair<int32_t, int32_t>& interval : row_intervals[y]) {
       passed = check(end_x <= interval.first || interval.second <= x, "Physical cells must not overlap") && passed;
     }
@@ -469,7 +466,8 @@ bool testEdgeMacroBoundaryAndTapCoverage()
   int32_t min_tap_dist_right = INT32_MAX;
   int32_t odd_channel_welltaps = 0;
   for (const Instance& inst : database.get_instance_list()) {
-    if (inst.get_macro()) continue;
+    if (inst.get_macro())
+      continue;
     if (inst.get_y() == 176000 && inst.get_x() >= 2000 && inst.get_x() + inst.get_width() <= 5800) {
       covered_width_row0 += inst.get_width();
       if (inst.get_name().rfind("BNDRY_CAP_TAP_", 0) == 0) {
@@ -477,8 +475,7 @@ bool testEdgeMacroBoundaryAndTapCoverage()
         min_tap_dist_right = std::min(min_tap_dist_right, 5800 - (inst.get_x() + inst.get_width()));
       }
     }
-    if (inst.get_y() == 177000 && inst.get_x() >= 5800 && inst.get_x() + inst.get_width() <= 7600
-        && inst.get_name().rfind("WELLTAP_", 0) == 0) {
+    if (inst.get_y() == 177000 && inst.get_x() >= 5800 && inst.get_x() + inst.get_width() <= 7600 && inst.get_name().rfind("WELLTAP_", 0) == 0) {
       ++odd_channel_welltaps;
     }
   }
@@ -486,9 +483,8 @@ bool testEdgeMacroBoundaryAndTapCoverage()
   passed = check(min_tap_dist_left <= 2000 && min_tap_dist_right <= 2000,
                  "Boundary tap placement on (rule, 2*rule) span must keep both ends within boundary_tap_rule")
            && passed;
-  passed = check(odd_channel_welltaps >= 1,
-                 "Narrow isolated macro channel (< tap_distance/2) with non-tap side endcaps must get an internal WellTap")
-           && passed;
+  passed
+      = check(odd_channel_welltaps >= 1, "Narrow isolated macro channel (< tap_distance/2) with non-tap side endcaps must get an internal WellTap") && passed;
   return passed;
 }
 
