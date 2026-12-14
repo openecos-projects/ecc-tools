@@ -70,11 +70,12 @@ auto buildCtsPgBindingIndex(const DatabaseContext& context) -> CtsPgBindingIndex
   const auto& master_terms = context.library()->masterTermStorage();
 
   netlist.forEachSpecialNet([&](const DesignNetId net, const DesignNet& value) {
-    for (const auto term_id : netlist.instanceTerms(net)) {
+    // DEF supply rails may use (* VDD) without any explicit instance connections.
+    netlist.forEachConnectedInstanceTerm(net, [&](DesignInstanceTermId term_id) {
       const auto& term = netlist.instanceTerm(term_id);
       const auto& master_term = master_terms.masterTerm(term.master_term);
       if (!pgSignalUse(master_term.use).has_value()) {
-        continue;
+        return;
       }
       const CtsPgBindingIndex::TermKey key{master_term.use, master_term.name};
       const auto found = result.nets_by_term.find(key);
@@ -83,7 +84,7 @@ auto buildCtsPgBindingIndex(const DatabaseContext& context) -> CtsPgBindingIndex
       } else if (found->second != net) {
         result.ambiguous_terms.insert(key);
       }
-    }
+    });
 
     for (const auto use : {LibraryMasterTermUse::kPower, LibraryMasterTermUse::kGround}) {
       const auto expected = pgSignalUse(use);

@@ -603,6 +603,35 @@ TEST_F(NativeCtsEccdbAdapterTest, RollsBackClockWritebackAfterInvalidEndpoint)
   EXPECT_EQ(netlist.blockTerm(clock_port).net, source_net);
 }
 
+TEST_F(NativeCtsEccdbAdapterTest, ResolvesWildcardSupplyPinsWithMultiplePowerAndGroundNets)
+{
+  auto& netlist = design.netlistStorage();
+  netlist.disconnect(pg_seed_power, power_net);
+  netlist.disconnect(pg_seed_ground, ground_net);
+  netlist.updateNet(power_net, DesignNet{.name = "supply_alpha", .use = DesignSignalUse::kPower});
+  netlist.updateNet(ground_net, DesignNet{.name = "return_beta", .use = DesignSignalUse::kGround});
+  const auto pad_power = netlist.createSpecialNet(DesignNet{.name = "pad_supply", .use = DesignSignalUse::kPower});
+  const auto pad_ground = netlist.createSpecialNet(DesignNet{.name = "pad_return", .use = DesignSignalUse::kGround});
+  netlist.addSpecialNetWildcard(power_net, "P_SUPPLY");
+  netlist.addSpecialNetWildcard(ground_net, "G_RETURN");
+  netlist.addSpecialNetWildcard(pad_power, "PAD_POWER");
+  netlist.addSpecialNetWildcard(pad_ground, "PAD_GROUND");
+  ASSERT_TRUE(netlist.instanceTerms(power_net).empty());
+  ASSERT_TRUE(netlist.instanceTerms(ground_net).empty());
+
+  ::icts::Wrapper wrapper;
+  wrapper.init(makeSource());
+  ::icts::Design cts_design;
+  auto* clock = makeBufferedClockTree(wrapper, cts_design, "cts_buf_wildcard");
+  ASSERT_NE(clock, nullptr);
+  const auto summary = wrapper.writeClocksDetailed(cts_design, {clock});
+  ASSERT_TRUE(summary.success) << summary.reason;
+  const auto buffer = netlist.findInstance("cts_buf_wildcard");
+  ASSERT_TRUE(buffer);
+  EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(buffer, "P_SUPPLY")).special_net, power_net);
+  EXPECT_EQ(netlist.instanceTerm(netlist.findInstanceTerm(buffer, "G_RETURN")).special_net, ground_net);
+}
+
 TEST_F(NativeCtsEccdbAdapterTest, RejectsAmbiguousPowerRailBindingsBeforeWritingClockTree)
 {
   auto& netlist = design.netlistStorage();
