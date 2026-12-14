@@ -1,6 +1,7 @@
 // iEDA is licensed under Mulan PSL v2. See LICENSE for details.
 #pragma once
 
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <unordered_map>
