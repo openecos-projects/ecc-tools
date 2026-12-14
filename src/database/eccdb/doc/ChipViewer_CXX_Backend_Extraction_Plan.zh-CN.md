@@ -4,7 +4,7 @@
 
 Viewer、Probe 和单测均使用 CXX backend 与 ECCDB。Studio 集成分支的 R1 移除了旧库打开回退，R2–R4 移除了旧 crate、构建开关、分析与渲染支路和专属夹具。宏预览与整组提交、布线源记录平移通过会话执行。Rust 不再发送逐图形编辑 JSON，工程保存、放弃、同步仍通过控制目录与 Studio 协作。外部报告、录制及 Bus 等 companion 数据继续独立读取。历史版本仅从独立检出构建。下方带日期的旧基线描述用于追溯，接手以本节和 R0–R5 表为准。
 
-R5 已完成 Linux Viewer 编译、原生 Probe 查询、安装包内 Viewer 的真实拖动保存重开、普通 3D 拾取、软件渲染、外部 DRC 刷新、查询与 Replay 对照。远景纹理和 Replay 布线遮挡仍有差异。Electron 已删除旧布局 RPC、只读投影启动分支、逐图形命令接收端及重复的 DEF 和 masters 解析，保留工程版本校验、控制命令和报告联动。剩余验收包括从完整 ECC CLI 生成录制并从 Studio 打开，以及补齐可比的旧版编辑保存测量。结果、截图和环境只记录在工作区 daily。
+R5 已完成 Linux Viewer 编译、原生 Probe 查询、安装包内 Viewer 的真实拖动保存重开、普通 3D 拾取、软件渲染、外部 DRC 刷新、查询与 Replay 对照。远景纹理和 Replay 布线遮挡仍有差异。Electron 已删除旧布局 RPC、只读投影启动分支、逐图形命令接收端及重复的 DEF 和 masters 解析，保留工程版本校验、控制命令和报告联动。已用当前 Linux 包从 Studio 打开 ECC CLI 现场生成的 sample3 录制，并在两个编辑窗口验证冲突、同步、再次发布和重开。ICS55 已经接通 iPW 至 iEMIR，验证功耗、EM、IR 和 Replay 地图。仍待补齐可比的旧版编辑保存测量。结果、截图和环境只记录在工作区 daily。
 
 ## 2026-12-12 ECCDB 上游选取后的接入
 
@@ -150,7 +150,7 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 - ST-17 连接分页、ST-22 持久 LOD 缓存作为大设计与启动优化单列。原版及当前 Selection 面板均只显示六条连接预览。
 - CAN-11 普通 Selection 面板已从 CXX 显示实际路由 Net 名、类型、几何 epoch、master／Site 与可用的 owner flags。切层选择 Via、实例移动后刷新详情的定向回归通过。布线路径的可选 DEF 字段、可读 owner 类型、实际 Pin 局部名和来源句柄已接正式 Selection 和 Probe。All 和 Net 搜索读取 ECCDB 别名，Pin 搜索包含仅有 Via 的顶层端口和两类连接。近景 OBS 按实例及源序号使用独立会话句柄，已接 2D/3D、详情、高亮与 Probe。Halo 与 Row 的直接拾取及按实际范围绘制已接入。DEF Slot、polygon fill、Via fill 已从 ECCDB 接入画布和 Probe；三域 Design 18 及 v3 Floorplan chunk 1.1 保留相应权威字段。Replay 同批接入原生 Slot、Fill、polygon blockage 和无层 TRACKS；Probe 网格目录返回 ECCDB 源 ID、层 ID、mask 与 SAMEMASK。继续核对普通视口的网格展开、真实图形和帧行为。
 - ME-01 的 Studio 宏暂存清单由 CXX 读取及验证 schema。普通打开和重载共用解析入口；Sync 收到坏清单时保留当前会话及草稿。已通过宏编辑定向回归，集中回放待验。
-- ME-11/13 已接同窗口 Sync。Studio 提供当前发布设计和独立宏位置文件，Viewer 仅在 CXX 会话完整打开后提交新会话并采用编号，后续保存按该编号使用对应工程 revision。失败保留当前草稿；真实窗口的双发布者回放待验。普通和 Probe 的默认构建已通过编译检查，生产调用零使用仍需按最终标准运行审计。
+- ME-11/13 已接同窗口 Sync。Studio 提供当前发布设计和独立宏位置文件，Viewer 仅在 CXX 会话完整打开后提交新会话并采用编号，后续保存按该编号使用对应工程 revision。失败保留当前草稿。已复验同一工程两个原生编辑窗口的版本冲突与同步恢复。普通和 Probe 的默认构建已通过编译检查，生产调用零使用仍需按最终标准运行审计。
 
 ### 已经接通到哪里
 
@@ -191,8 +191,8 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 | 范围 | 正常产品入口及覆盖 | 仍开放 |
 | --- | --- | --- |
 | 普通画布、搜索与检查 | `ChipViewerApp` 原生加载和原子重载，`NativeCanvasScene` 的 2D、层／类开关、LOD、命中、框选、详情与连接，`native_scene_3d` 的 CXX 线射拾取，`search_worker` 的 All/Net/Instance/Pin/Bus/Group | 已在普通窗口复验 Pin 查找、定位、连接高亮、跨 LOD 和 3D 图层开关与截层下的拾取。跨层 Via 等组合仍待回放。独立三域和 v3 另存已发布当前 Bus 附件，重开可直接搜索 |
-| 报告和地图 | `analysis_loader` 由原生会话启动，实际入口覆盖 DRC、天线、LVS、STA、时钟、IR、功耗、EM、RCX。裸 ECCDB 旁置报告晚发布、损坏、移除已有窗口证据。GCD iEMIR／iRCX 和 TinyRocket 多角 iSTA 报告已完成普通窗口交互；GCD 同源报告及 TinyRocket 时钟到达值已从原生 Replay 回放。ICS55 GCD 的 STA 和原生 iCTS Replay 已补验 | 真实 iPW 至 iEMIR 链路受 ICS55 Liberty 地线关联阻塞，正式工艺提取参数及 TinyRocket iCTS 重跑仍开放。 |
-| 宏编辑与保存 | Viewer 的原生摆放工具、预览、批量校验、提交与历史已接 CXX；独立快照及 Studio/ECC 发布、关闭与重开已接正式链路 | 三域宏编辑已在 Release 用键盘撤销、重做，点击保存后重开保留位置。同一窗口双发布者和随另存的外部来源仍有补验场景 |
+| 报告和地图 | `analysis_loader` 由原生会话启动，实际入口覆盖 DRC、天线、LVS、STA、时钟、IR、功耗、EM、RCX。裸 ECCDB 旁置报告晚发布、损坏、移除已有窗口证据。GCD iEMIR／iRCX 和 TinyRocket 多角 iSTA 报告已完成普通窗口交互；GCD 同源报告及 TinyRocket 时钟到达值已从原生 Replay 回放。ICS55 GCD 的 STA 和原生 iCTS Replay 已补验 | ICS55 测试副本补齐 CTS 电源连接、校正摆放后通过 iPW 至 iEMIR 严格接点检查。正式工艺提取参数及 TinyRocket iCTS 重跑仍开放。 |
+| 宏编辑与保存 | Viewer 的原生摆放工具、预览、批量校验、提交与历史已接 CXX；独立快照及 Studio/ECC 发布、关闭与重开已接正式链路 | 三域宏编辑已在 Release 用键盘撤销、重做，点击保存后重开保留位置。两个窗口同时编辑时，旧版本保存被拒，Sync 后可保存并重开。随另存的外部来源仍有补验场景 |
 | Replay | `--replay`、Studio Replay 按钮从 CXX 恢复帧，支持时间轴和 2D/3D 报告及路由观察。sample3 的 ECC CLI 录制、Studio 按钮、拥塞和详细布线已回放；TinyRocket LVS 的 3D 全报告和单条定位已确认 | 原版 Release 不能直接打开新 sample3 录制。该限制影响旧格式性能对照，已保存当前产品验收证据 |
 | Backend 缓存与退役 | CXX 会话持有粗 LOD、投影和索引并在编辑后失效。Viewer／Probe 默认 normal 依赖树无旧 crate；真实运行探针已有零事件 | 三域及 v3 的粗 Overview、图层和类别统计已接 CXX 磁盘缓存。真实窗口、最终包与配对性能待集中验收。旧 crate 已从所有 Cargo 目标删除。ECCDB 的旧概览绑定已退役，阶段缩略图走原生 Viewer |
 
