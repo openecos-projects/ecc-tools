@@ -143,7 +143,7 @@ bool EnvBuilder::buildNetEnvList(EBModel& eb_model)
       }
 
       int32_t layer_idx = edge.get_layer_idx();
-      LineSegment& query_line_segment = edge.get_line_segment();
+      const auto query_line_segment = edge.get_capacitance_line();
 
       std::vector<EdgeEnvInterval> edge_env_interval_list = buildSameLayerEnv(eb_model, edge);
 
@@ -155,8 +155,8 @@ bool EnvBuilder::buildNetEnvList(EBModel& eb_model)
                          cross_layer_overlap_list);
 
       for (EdgeEnvInterval& edge_env_interval : edge_env_interval_list) {
-        edge_env_interval.set_cross_layer_overlap_list(
-            getClippedCrossLayerOverlapList(cross_layer_overlap_list, edge_env_interval.get_start_coord(), edge_env_interval.get_end_coord()));
+        const auto [lo, hi] = edge.get_capacitance_span(edge_env_interval.get_start_coord(), edge_env_interval.get_end_coord());
+        edge_env_interval.set_cross_layer_overlap_list(getClippedCrossLayerOverlapList(cross_layer_overlap_list, lo, hi));
       }
 
       net_env.append_edge_interval_list(std::move(edge_env_interval_list));
