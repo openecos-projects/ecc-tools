@@ -24,6 +24,7 @@
 #include "NetlistData.hpp"
 #include "RoutingShape.hpp"
 #include "Shape.hpp"
+#include "io/verilog/VerilogSignalName.h"
 #include "service/context/DatabaseContext.h"
 #include "service/geometry/PhysicalDesignService.h"
 #include "service/geometry/RouteViaArray.h"
@@ -56,6 +57,28 @@ namespace {
     result.push_back(name[index]);
   }
   return result;
+}
+
+// Restore only a port collision rename made by the Verilog exporter. Exact
+// reference names win, and iLVS still compares every terminal on both nets.
+void restoreExportedWireName(NetlistData& reference, const eccdb::DesignNetlistStorage& netlist, eccdb::DesignNetId id,
+                             const std::string& name, const std::string& physical)
+{
+  auto& logical = reference.get_net_map();
+  if (logical.contains(physical)) return;
+  const auto port = netlist.findBlockTerm(name);
+  if (!port || netlist.blockTerm(port).net == id) return;
+
+  const auto wire = eccdb::verilog_detail::internalWireName(netlist, name);
+  auto node = logical.extract(wire);
+  if (node.empty()) return;
+  node.key() = physical;
+  logical.insert(std::move(node));
+  auto& aliases = reference.get_net_alias_map();
+  if (auto entry = aliases.extract(wire); !entry.empty()) {
+    entry.key() = physical;
+    aliases.insert(std::move(entry));
+  }
 }
 
 void registerLvsNetName(std::unordered_map<std::string, std::string>& physical_names, std::string_view physical_name,
@@ -412,6 +435,7 @@ void wrapDatabaseFromEccdb(eccdb::DatabaseContext* context, const NetlistData* r
     def_data.get_terminal_connect_type_map()[terminal_name] = ConnectType::kNone;
   });
 
+  NetlistData reference = *reference_netlist;
   std::unordered_map<std::string, std::string> physical_net_names;
   physical.forEachRegularNet([&](const auto net_id, const auto& net) {
     const auto net_name = lvsNetName(net.name);
@@ -424,6 +448,7 @@ void wrapDatabaseFromEccdb(eccdb::DatabaseContext* context, const NetlistData* r
          },
          .io_pin = [&](const auto, const auto& pin) { target.get_terminal_name_list().push_back(ioTerminalName(pin.name)); }});
     target.get_terminal_name_list() = LVSUTIL.getSortedUniqueList(std::move(target.get_terminal_name_list()));
+    restoreExportedWireName(reference, netlist, net_id, net.name, net_name);
     def_data.get_net_map()[net_name] = std::move(target);
     const bool power = isPower(net.use);
     const bool ground = isGround(net.use);
@@ -449,7 +474,6 @@ void wrapDatabaseFromEccdb(eccdb::DatabaseContext* context, const NetlistData* r
   });
 
   def_data.normalize();
-  NetlistData reference = *reference_netlist;
   if (!reference.get_design_name().empty() && !def_data.get_design_name().empty() && reference.get_design_name() != def_data.get_design_name()) {
     LVSLOG.error(Loc::current(), "Native iLVS reference netlist design differs from EccDB: netlist='", reference.get_design_name(), "' design='",
                  def_data.get_design_name(), "'.");
