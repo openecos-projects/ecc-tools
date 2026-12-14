@@ -136,7 +136,7 @@ void DelayCalculator::completeCellArcDelays(Graph& graph)
 
 void DelayCalculator::initializeArcTiming(Arc& arc)
 {
-  arc.clearRcFailures();
+  arc.clearRcObservations();
   initializeAnalysisArcTiming(arc, AnalysisType::kMax);
   initializeAnalysisArcTiming(arc, AnalysisType::kMin);
   arc.set_delay_max(std::max(arc.get_trans_delay_map()[AnalysisType::kMax][TransType::kRise], arc.get_trans_delay_map()[AnalysisType::kMax][TransType::kFall]));

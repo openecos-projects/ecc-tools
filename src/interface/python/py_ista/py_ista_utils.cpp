@@ -132,6 +132,9 @@ void initStaConfigMapByDict(std::map<std::string, std::string>& config_dict, std
   if (config_dict.count("-output_timing_features") > 0 && !config_dict["-output_timing_features"].empty()) {
     config_map["-output_timing_features"] = std::stoi(config_dict["-output_timing_features"]);
   }
+  if (config_dict.contains("-output_parasitic_usage")) {
+    config_map["-output_parasitic_usage"] = std::stoi(config_dict.at("-output_parasitic_usage"));
+  }
   if (config_dict.count("-timing_path_limit") > 0 && !config_dict["-timing_path_limit"].empty()) {
     config_map["-timing_path_limit"] = std::stoi(config_dict["-timing_path_limit"]);
   }

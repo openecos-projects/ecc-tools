@@ -84,6 +84,40 @@ nlohmann::json clockPathValue(Database& database, const std::vector<ClockPathPoi
   }
   return result;
 }
+void writeParasiticUsage(Database& database, const std::filesystem::path& destination, const std::string& corner)
+{
+  auto file = STAUTIL.openOutputFile(destination.string());
+  auto clocks = nlohmann::json::object();
+  for (const auto& [name, clock] : database.sdc().get_clock_map()) {
+    clocks[name] = {{"sources", clock.get_source_list()}, {"propagated", clock.get_is_propagated()}, {"generated", clock.get_is_generated()}};
+  }
+  file << nlohmann::json{{"schema_version", 1}, {"corner", corner}, {"clocks", std::move(clocks)}}.dump();
+  // The header and each connection occupy their own line for streaming lookup.
+  file << '\n';
+  const auto& parasitics = database.parasitics().nets();
+  for (auto& arc : database.graph().arcs()) {
+    if (arc.get_type() != ArcType::kNet)
+      continue;
+    const bool loaded = parasitics.contains(arc.get_owner_name());
+    auto status = [&](AnalysisType mode, TransType edge) {
+      if (!loaded)
+        return "missing_parasitics";
+      if (arc.rcNonbounding())
+        return "rc_failed";
+      return arc.rcApplied(mode, edge) ? "applied" : "unverified";
+    };
+    file << nlohmann::json{{"source", arc.get_source_pin()},
+                           {"sink", arc.get_sink_pin()},
+                           {"net", arc.get_owner_name()},
+                           {"max_rise", status(AnalysisType::kMax, TransType::kRise)},
+                           {"max_fall", status(AnalysisType::kMax, TransType::kFall)},
+                           {"min_rise", status(AnalysisType::kMin, TransType::kRise)},
+                           {"min_fall", status(AnalysisType::kMin, TransType::kFall)}}
+                .dump()
+         << '\n';
+  }
+  STAUTIL.finishOutputFile(file);
+}
 }  // namespace
 
 void TimingJsonWriter::write()
@@ -143,6 +177,9 @@ void TimingJsonWriter::write()
   }
   json_file << "]\n}\n";
   STAUTIL.finishOutputFile(json_file);
+  if (_config.output_parasitic_usage) {
+    writeParasiticUsage(database, std::filesystem::path(getTimingPathsJsonFilePath()).parent_path() / "parasitic_usage.jsonl", corner);
+  }
   if (binary)
     write_display([&] { binary->finish(); });
 }
