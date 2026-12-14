@@ -1872,6 +1872,38 @@ TEST_F(IfpNativeAdapterTest, SwapsCompatiblePriorDistributionMasterOnRerun)
   EXPECT_EQ(native_instance.origin.x, 70);
 }
 
+TEST_F(IfpNativeAdapterTest, ReusedIoFillerChangesWidthAndRetainsItsSupplyPin)
+{
+  const auto filler = [&](const char* name, uint32_t width) {
+    const auto cell = library.cellMasterStorage().createCellMaster(
+        {.name = name, .type = eccdb::LibraryCellMasterType::kPadSpacer, .width = width, .height = 10});
+    static_cast<void>(library.masterTermStorage().createMasterTerm(
+        cell, {.name = "P", .direction = eccdb::LibraryMasterTermDirection::kInOut, .use = eccdb::LibraryMasterTermUse::kPower}));
+    return cell;
+  };
+  const auto small = filler("NARROW", 1);
+  const auto large = filler("WIDE", 10);
+  auto& netlist = design.netlistStorage();
+  const auto id = netlist.createInstance({.name = "IO_FILL_top_1", .master = small, .origin = {10, 10},
+                                          .placement_status = eccdb::DesignPlacementStatus::kFixed,
+                                          .source = eccdb::DesignInstanceSource::kDist});
+  const auto term = netlist.findInstanceTerm(id, "P");
+  const auto supply = netlist.createSpecialNet({.name = "AUX", .use = eccdb::DesignSignalUse::kPower});
+  netlist.connect(term, supply);
+  FPI.wrapDatabase();
+  auto& database = FPDM.getDatabase();
+  auto& reused = database.get_instance_list().at(database.get_instance_name_to_idx_map().at("IO_FILL_top_1"));
+  ASSERT_FALSE(reused.is_new_instance());
+  reused.set_master_name("WIDE");
+  reused.set_coord(60, 10);
+  reused.set_placement_updated(true);
+  ASSERT_NO_THROW(FPI.output());
+  EXPECT_EQ(netlist.instance(id).master, large);
+  EXPECT_EQ(netlist.instance(id).origin.x, 60);
+  EXPECT_EQ(netlist.findInstanceTerm(id, "P"), term);
+  EXPECT_EQ(netlist.specialNetForInstanceTerm(term), supply);
+}
+
 TEST_F(IfpNativeAdapterTest, FloorplanRouteHaloServicePreservesInstanceMasterAndTermConnectivity)
 {
   const auto term = design.netlistStorage().findInstanceTerm(instance, vdd_term);

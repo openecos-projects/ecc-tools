@@ -362,6 +362,15 @@ void writeInstances(eccdb::DatabaseContext& context, Database& database)
     }
     if (instance.is_placement_updated() || place_generated_instance) {
       const auto& stored = physical.instance(id);
+      // The second floorplan pass reuses the IO ring records in place. A
+      // resized gap can change the filler width without creating a new instance.
+      const auto& name = instance.get_name();
+      if (!generated && stored.source == eccdb::DesignInstanceSource::kDist
+          && (name.starts_with("IO_FILL_") || name.starts_with("IO_CORNER_") || name.starts_with("IO_POWER_"))
+          && physical.master(stored.master).name != instance.get_master_name()) {
+        const auto replacement = physical.library().cellMasterStorage().findCellMaster(instance.get_master_name());
+        instances.swapMasterCompatible(id, replacement);
+      }
       const auto& master = physical.master(stored.master);
       instances.place(id, {instance.get_x(), instance.get_y()}, toDesignOrientation(instance.get_orient()), placementStatus(instance, isMacro(master.type)));
       instance.set_placement_updated(false);
