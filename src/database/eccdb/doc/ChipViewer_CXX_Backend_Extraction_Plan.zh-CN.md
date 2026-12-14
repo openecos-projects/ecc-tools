@@ -56,6 +56,30 @@ test10 远景首屏回退，主耗时为打开会话。远景拖动响应和峰�
 
 - **旧 DB 退役进展。** `chip-render` 已脱离 `chip-view-db`，纯缓存只从调用方接收批次。图形 DTO 与 owner 类型标签由 `chip-model` 提供。普通窗口与 Replay 的时钟图面板由 Rust 的 `clock_tree/view_model.rs` 适配记录及 CXX 拓扑，旧拓扑算法只在对照与测试构建编入。v3 测试夹具已归到 `eccdb-reader/tests/support`。Viewer 和 Probe 默认编译均已移除对旧 crate 的生产依赖。显式对照编译通过，旧 Release 的提交、构建命令和现有产物路径已登记。集中验收需复核打包和生产零旧 DB 调用，达到退役条件后移除旧 crate。随后按非 Viewer 调用方清点 ECCDB 的兼容服务与归档选项。
 
+### ChipViewer 旧 ChipViewDb 实现彻底退役计划（2026-12-13）
+
+本计划把“旧库没有被常用场景调用”推进到“新版 ChipViewer 仓库和产品路径不再包含 ChipViewDb 实现”。上一批 AppImage 测试在 ECCDB 打开、宏编辑、布线编辑和重开场景中记录到零旧库事件，但这不能证明源码已移除。审计发现 `chip-view-db` crate 仍在 workspace；`chip-viewer-native` 仍保留可选 `legacy-comparison` feature、旧启动回退，以及 CPU 渲染、分析和宏暂存代码引用。普通测试通过不能替代这些路径的迁移与删除。
+
+| 阶段 | 工作范围 | 完成条件 |
+|---|---|---|
+| R0 调用面冻结 | 以 Studio 集成分支为准，按正式窗口、默认/可选渲染器、重载与错误回退、后台 worker、宏编辑、报告、Replay、Probe、测试/基准区分引用。逐条登记 `chip_view_db`/`ChipViewDb` 消费者和当前触发条件 | 清单覆盖 `ecos/chip-viewer` 全仓源码、构建脚本和正常入口；明确每项是迁移、删弃或独立基线工具；不把 isolated test 或零 trace 记成删除 |
+| R1 唯一原生打开路径 | 删除 `app.rs` 在原生来源缺失时的 `ChipViewDb::open_auto` 回退。整理 `snapshot_reload.rs` 的成功/失败、dirty 草稿和错误状态，使其只打开 CXX session。`native_canvas.rs` 中旧快照对照逻辑转成独立比较程序/旧分支，不进入 native app | 正常打开、重载、后台加载和失败回退均接受当前 ECCDB 输入并保持既有状态语义；默认程序不再包含旧 DB 打开路径 |
+| R2 渲染和编辑消费者迁移 | 审计 `app/cpu`、`app/render`、`cpu_world_source.rs`、`instance_visibility.rs`、`macro_staging.rs`、`step_view.rs` 和 `state.rs`。所有正式 CPU/GPU 渲染、图层/网格信息、编辑限制及 owner 查询改由现有 CXX scene/session 接口提供。未使用或已被 GPU/CXX 取代的旧 worker 直接删除 | 各受支持 renderer 及宏编辑均只从原生 scene/session 获取设计数据；不为保留旧数据库而维持影子索引或第二份 shape table |
+| R3 报告与后台分析迁移 | 清除 `analysis_loader.rs`、`search_worker.rs`、`timing.rs`、`clock_tree`、`diagnostics.rs` 的 Legacy 分支。外部 JSON/CSV/manifest 继续按其自身文件接口读取，设计几何、层信息、Net 和定位查询统一由 CXX session 提供 | DRC、天线、LVS、STA、时钟、搜索和地图的产品入口与异步重载继续工作；报告副文件与设计会话的配对和错误行为不退化 |
+| R4 测试与依赖图退役 | 将保留的 CPU/宏/时钟用例改为原生会话 fixture；删除不可迁移的旧实现专属测试、`legacy-comparison` feature、native app/probe 对 `chip-view-db` 的依赖及 workspace 成员；清理仅服务旧 crate 的文件和 Cargo.lock | `rg`/Cargo metadata 确认 ChipViewer workspace、Studio 正常构建、测试与打包图不含 `chip-view-db` 源码或依赖。旧版性能基线从独立旧 commit/worktree 生成，不从新版保留旧实现 |
+| R5 集中验收 | 在新默认构建和最终安装包验证所有正式入口，包括 GPU/CPU 如仍受支持、3D、报告、Replay、重载、宏/布线编辑、失败回退与后台任务。对比独立旧版同源 Release 的功能结果、耗时和 RSS | 功能矩阵通过；生产二进制静态依赖和动态 trace 均无旧 DB 构造、打开、查询、索引或全量 shape/owner 重建；旧新 Release 数据和环境配对，证据归 workspace daily |
+
+**实施顺序与边界。** 先做 R0 源码审计并更新调用清单，再按 R1–R4 连续迁移与删除，最后统一执行 R5。旧版本只允许在独立旧 commit/worktree 中用于对照，不可通过 feature 或旧 crate 留在新版产品仓库。Probe 若是新版工具，也迁移到 CXX backend；旧 Probe 性能基线同样由独立旧 commit 运行。SDK、报告数据文件和 Replay 输入不是 `ChipViewDb`，不因退役旧数据库而删除。开始时不扩大到 ECCDB 非 Viewer 服务清理。
+
+**R0 消费者审计。** Studio `19e1151d` 的 Viewer 和 Probe 源码有 37 个文件、112 行旧类型或模块引用。R1 已在 Studio 本地提交 `a7ff02aa` 中完成，正常打开和重载在没有原生 ECCDB 输入时统一返回缺少设计的错误，不再调用 `ChipViewDb::open_auto`。以下旧实现主要由测试和对照开关启用，正式软件模式不依赖旧 CPU 引擎。R2–R5 仍待实施。
+
+| 范围 | 退役内容 | 保留行为 |
+|---|---|---|
+| R1 打开、重载与对照 | app.rs、snapshot_reload.rs 的 open_auto 和 native_canvas.rs 的双库比较 | 原生输入解析、失败保留原会话、独立旧提交对照 |
+| R2 渲染、编辑 | app/cpu 两个模块树、gpu_tile_worker、heatmap_composition、state、step_view、instance_visibility、macro_staging 的旧库实现 | 原生画布和软件显示、宏事务、图层规则 |
+| R3 分析 | analysis_loader、search_worker、timing、clock_tree、diagnostics 的旧数据源 | 原生几何与报告、时钟、地图和后台任务 |
+| R4 测试与依赖 | general、geometry_maps 和旧渲染夹具、Probe legacy 模块与 Cargo 依赖 | 用原生会话覆盖产品行为，保留独立格式与报告消费者 |
+
 - **ME-11／13 同窗口 Sync 失败恢复。** Studio 按同步编号保留候选发布版本。Viewer 后台打开失败或停止等待时保留旧会话与已采用编号。保存以已采用编号的工程版本提交，从而保留 ECC CLI 的冲突判定。
 
 - **ECCDB 回滚快照精简。** C 与 Python 事务的内存克隆保存权威设计、报告 pack 和显式概览网格配置。事务开始时跳过 Render 与 Overview 投影的生成，兼容调用可稍后按需生成派生瓦片。
