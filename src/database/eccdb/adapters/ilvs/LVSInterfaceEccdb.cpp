@@ -30,6 +30,8 @@
 #include "service/geometry/RouteViaArray.h"
 #include "storage/design/DesignStore.h"
 #include "storage/library/LibraryStore.h"
+#include "storage/library/cell_master/model/CellMasterComponents.h"
+#include "storage/library/site/model/SiteComponents.h"
 #include "storage/tech/TechStore.h"
 
 namespace ilvs::detail {
@@ -94,6 +96,18 @@ void registerLvsNetName(std::unordered_map<std::string, std::string>& physical_n
 [[nodiscard]] std::string instanceTerminalName(const eccdb::DesignInstance& instance, const eccdb::LibraryMasterTerm& term)
 {
   return instance.name + "/" + term.name;
+}
+
+[[nodiscard]] bool isPad(eccdb::LibraryCellMasterType type)
+{
+  return type >= eccdb::LibraryCellMasterType::kPad && type <= eccdb::LibraryCellMasterType::kPadAreaIo;
+}
+
+[[nodiscard]] bool isIoSupplyMaster(const eccdb::PhysicalDesignService& physical, const eccdb::LibraryCellMaster& master)
+{
+  if (isPad(master.type)) return true;
+  if (master.type < eccdb::LibraryCellMasterType::kEndcap || !master.site) return false;
+  return physical.site(*master.site).site_class == eccdb::LibrarySiteClass::kPad;
 }
 
 [[nodiscard]] bool isPower(const eccdb::DesignSignalUse use)
@@ -241,6 +255,8 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
   auto& routing = def_data.get_physical_graph().getOrCreateNetRoutingGraph(net_name);
   auto& physical_graph = def_data.get_physical_graph();
   std::optional<std::string> input_io_driver;
+  std::optional<std::string> pad_terminal;
+  bool multiple_pads = false;
   physical.forEachNetPin(
       net_id,
       {.instance_pin = [&](const auto pin_id, const auto& instance_pin, const auto& instance, const auto& term) {
@@ -260,6 +276,10 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
          } else if (ground) {
            physical_graph.get_ground_instance_pin_net_map()[terminal_name] = net_name;
          }
+         const auto& master = physical.master(instance.master);
+         if ((power || ground) && isIoSupplyMaster(physical, master)) {
+           physical_graph.get_io_supply_terminal_set().insert(terminal_name);
+         }
          if (isDriver(term.direction) && routing.get_driver_terminal_name().empty()) {
            routing.set_driver_terminal_name(terminal_name);
          }
@@ -271,6 +291,10 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
            shape_indices.reserve(shape_indices.size() + shapes.size());
            for (auto& shape : shapes) {
              shape_indices.push_back(appendRoutingShape(routing, std::move(shape)));
+           }
+           if (!power && !ground && isPad(master.type)) {
+             if (pad_terminal) multiple_pads = true;
+             pad_terminal = terminal_name;
            }
          }
        },
@@ -285,6 +309,12 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
          }
          std::vector<RoutingShape> shapes;
          appendPinGeometry(shapes, physical, [&](const eccdb::PhysicalGeometryVisitor& visitor) { physical.forEachIoPinGeometry(pin_id, visitor); });
+         // Only a genuinely portless IO can share its unique placed PAD's metal.
+         // An explicit port must still pass the normal geometric connectivity check.
+         if (shapes.empty() && pad_terminal && !multiple_pads && physical.design().netlistStorage().blockPins(pin_id).empty()) {
+           auto& indices = routing.get_terminal_shape_idx_map();
+           indices.try_emplace(terminal_name, indices.at(*pad_terminal));
+         }
          if (!shapes.empty()) {
            auto& shape_indices = routing.get_terminal_shape_idx_map()[terminal_name];
            shape_indices.reserve(shape_indices.size() + shapes.size());
@@ -293,8 +323,14 @@ void appendNetPins(DefData& def_data, const eccdb::PhysicalDesignService& physic
            }
          }
        }});
-  if (routing.get_driver_terminal_name().empty() && input_io_driver.has_value()) {
-    routing.set_driver_terminal_name(*input_io_driver);
+  // A bidirectional PAD on a top-level output has no logical output
+  // driver. Use its metal as the root of the undirected connectivity check.
+  if (routing.get_driver_terminal_name().empty()) {
+    if (input_io_driver) {
+      routing.set_driver_terminal_name(*input_io_driver);
+    } else if (pad_terminal && !physical.design().netlistStorage().blockTerms(net_id).empty()) {
+      routing.set_driver_terminal_name(*pad_terminal);
+    }
   }
   routing.set_terminal_routing_shape_num(static_cast<int32_t>(routing.get_routing_shape_list().size()));
 }
