@@ -20,9 +20,6 @@
 #include "ConnectType.hpp"
 #include "DataManager.hpp"
 #include "Database.hpp"
-#include "LRModel.hpp"
-#include "LVSConnectivitySummaryRow.hpp"
-#include "LVSEntitySummaryRow.hpp"
 #include "LVSHeader.hpp"
 #include "Monitor.hpp"
 
@@ -40,6 +37,10 @@ class LVSReporter
   void report();
 
  private:
+  struct LRModel;
+  struct LVSConnectivitySummaryRow;
+  struct LVSEntitySummaryRow;
+
   // self
   static LVSReporter* _lr_instance;
 
@@ -63,14 +64,13 @@ class LVSReporter
   std::set<std::string> getRoutingOpenNetNameSet();
   std::set<std::string> getPowerOpenTerminalNameSet(ConnectType connect_type);
   std::vector<Violation> buildShortMarkerViolations();
-  std::vector<Shape> getViolationComponentShapeList(const Violation& violation, int32_t component_id,
-                                                    std::unordered_set<int32_t>& emitted_power_open_component_set);
+  void indexPowerOpenIslands(LRModel& lr_model, const std::vector<const Violation*>& violation_list);
+  std::vector<Shape> getViolationComponentShapeList(const LRModel& lr_model, const Violation& violation, int32_t component_id);
   std::vector<const Violation*> getViolationList(const std::vector<Violation>& marker_short_violation_list);
   void outputRPT(const LRModel& lr_model, const std::vector<fort::char_table>& summary_table_list, const std::vector<const Violation*>& violation_list);
   std::string getJoinedString(const std::vector<int32_t>& value_list);
   std::string getJoinedString(const std::vector<std::string>& value_list);
-  void outputJson(const LRModel& lr_model, const std::vector<const Violation*>& violation_list,
-                  const std::vector<LVSEntitySummaryRow>& entity_summary_row_list,
+  void outputJson(const LRModel& lr_model, const std::vector<const Violation*>& violation_list, const std::vector<LVSEntitySummaryRow>& entity_summary_row_list,
                   const std::vector<LVSConnectivitySummaryRow>& connectivity_summary_row_list);
   void printSummary(const std::vector<fort::char_table>& summary_table_list);
 };

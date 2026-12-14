@@ -20,7 +20,6 @@
 #include "Database.hpp"
 #include "LVSHeader.hpp"
 #include "NetRoutingGraph.hpp"
-#include "PhysicalGraphBuildData.hpp"
 #include "RoutingShape.hpp"
 
 namespace ilvs {
@@ -32,11 +31,12 @@ class DataManager
  public:
   static void initInst();
   static DataManager& getInst();
+  static bool hasInst() { return _dm_instance != nullptr; }
   static void destroyInst();
 
   // function
-  void input(std::map<std::string, std::any>& config_map);
-  void output();
+  void build(Config config, Database database);
+  void destroyLVS();
 
   // getter
   Config& getConfig() { return _config; }
@@ -57,22 +57,13 @@ class DataManager
   DataManager& operator=(const DataManager& other) = delete;
   DataManager& operator=(DataManager&& other) = delete;
 
-#if 1  // 构建
   void buildConfig();
   void buildDatabase();
   void buildNetlistData();
   void buildDefData();
   void buildPhysicalGraph();
-  void buildPhysicalGraphNode(PhysicalGraphBuildData& physical_graph_build_data, int32_t net_id, const NetRoutingGraph& routing_graph);
-  void buildPhysicalGraphComponent(PhysicalGraphBuildData& physical_graph_build_data);
-  BGRectInt convertToBGRectInt(const Shape& shape);
   void printConfig();
   void printDatabase();
-#endif
-
-#if 1  // 销毁
-  void destroyDatabase();
-#endif
 };
 
 }  // namespace ilvs
