@@ -140,8 +140,7 @@ ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput>
     const double neighbor_width = adjacent ? adjacent->geometry.width : neighbor.width;
     const double gap = (lower ? center - neighbor_center : neighbor_center - center) - (segment.geometry.width + neighbor_width) / 2;
     const double drawn_gap = (lower ? wire.center - neighbor.center : neighbor.center - wire.center) - (wire.width + neighbor.width) / 2;
-    const bool grid = view == ProfileView::kCapacitanceGrid;
-    if (!std::isfinite(gap) || (!grid && drawn_gap > 1e-12 && gap < -1e-12 && !sameWireOwner(wire, neighbor)))
+    if (!std::isfinite(gap) || (!sameWireOwner(wire, neighbor) && drawn_gap > 1e-12 && gap < -1e-12))
       return std::string("etch creates overlapping or nonfinite adjacent wire geometry");
     // Only a spacing closed by the capacitance model needs a wall correction.
     // Existing contacts keep their zero boundary in both representations.

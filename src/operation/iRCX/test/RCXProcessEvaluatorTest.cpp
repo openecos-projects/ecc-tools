@@ -618,13 +618,6 @@ int main()
          near(profiles[1][0].lower_spacing, 0.0);
          if (const auto valid = validateWireGeometryProfiles(same_net, profiles, ProcessEffectType::kCapacitance); !valid)
            throw std::runtime_error(valid.error);
-         // The same pair of walls closes by 4 nm in the grid model for
-         // either ownership. Neither lookup changes the electrical topology.
-         for (const auto* pair : {&same_net, &different_nets}) {
-           const auto grid = checked(evaluateCapacitanceGridProfiles(*pair));
-           near(grid[0][0].upper_spacing, -.004);
-           near(grid[1][0].lower_spacing, -.004);
-         }
        }},
   };
   return ircx::test::runTests(tests);

@@ -26,10 +26,8 @@
 #include <utility>
 #include <vector>
 
-#include <array>
 #include <cstdlib>
 #include <cstring>
-#include <type_traits>
 
 #include "DataManager.hpp"
 #include "GDSPlotter.hpp"
