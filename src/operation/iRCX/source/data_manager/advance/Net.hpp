@@ -29,6 +29,9 @@ class Net
   Net() = default;
   ~Net() = default;
   // getter
+  bool needs_metal_contacts() const { return _has_special_routing || _has_ndr_routing; }
+  void mark_ndr_routing() { _has_ndr_routing = true; }
+  bool has_special_routing() const { return _has_special_routing; }
   int32_t get_net_idx() const { return _net_idx; }
   std::string& get_net_name() { return _net_name; }
   std::vector<Segment>& get_segment_list() { return _segment_list; }
@@ -41,6 +44,7 @@ class Net
   const std::vector<Via>& get_via_list() const { return _via_list; }
   const std::vector<Pin>& get_pin_list() const { return _pin_list; }
   // setter
+  void set_has_special_routing(bool value) { _has_special_routing = value; }
   void set_net_idx(int32_t net_idx) { _net_idx = net_idx; }
   void set_net_name(const std::string& net_name) { _net_name = net_name; }
   void set_segment_list(const std::vector<Segment>& segment_list) { _segment_list = segment_list; }
@@ -51,6 +55,8 @@ class Net
 
  private:
   int32_t _net_idx = -1;
+  bool _has_special_routing = false;
+  bool _has_ndr_routing = false;
   std::string _net_name;
   std::vector<Segment> _segment_list;
   std::vector<Patch> _patch_list;

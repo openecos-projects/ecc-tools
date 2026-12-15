@@ -1003,10 +1003,10 @@ void RTInterface::wrapDatabase()
   wrapLayerList();
   wrapLayerInfo();
   wrapLayerViaMasterList();
-  wrapObstacleList();
   wrapMacroList();
   wrapMacroObsList();
   wrapNetList();
+  wrapObstacleList();
 }
 
 void RTInterface::wrapDBInfo()
@@ -1328,6 +1328,62 @@ void RTInterface::wrapLayerViaMasterList()
   }
 }
 
+namespace {
+// Move only electrically reachable metal into a pin's access shapes. The fixed
+// index includes pin shapes, so other nets still see each rectangle exactly once.
+void extendPinAccess(Net& net, std::vector<Obstacle>& metal, size_t first, const std::vector<std::pair<size_t, size_t>>& via_landings)
+{
+  using MetalIndex = bgi::rtree<std::pair<BGRectInt, size_t>, bgi::quadratic<16>>;
+  std::map<int32_t, MetalIndex> layers;
+  for (size_t i = first; i < metal.size(); ++i) {
+    layers[metal[i].get_layer_idx()].insert({RTUTIL.convertToBGRectInt(metal[i].get_real_rect()), i});
+  }
+  std::unordered_map<size_t, std::pair<size_t, size_t>> vias;
+  for (const auto& range : via_landings) {
+    for (size_t i = range.first; i < range.second; ++i) {
+      vias.emplace(i, range);
+    }
+  }
+  std::vector<bool> reached(metal.size() - first);
+  for (auto& pin : net.get_pin_list()) {
+    auto& shapes = pin.get_routing_shape_list();
+    const auto attach = [&](size_t index) {
+      if (!reached[index - first]) {
+        reached[index - first] = true;
+        shapes.push_back(metal[index]);
+      }
+    };
+    // Newly reached shapes can lead to another leg or a via, in either DEF order.
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      const auto layer = layers.find(shapes[i].get_layer_idx());
+      if (layer == layers.end()) {
+        continue;
+      }
+      const auto box = RTUTIL.convertToBGRectInt(shapes[i].get_real_rect());
+      for (auto it = layer->second.qbegin(bgi::intersects(box)); it != layer->second.qend(); ++it) {
+        const auto index = it->second;
+        if (reached[index - first]) {
+          continue;
+        }
+        attach(index);
+        if (auto via = vias.find(index); via != vias.end()) {
+          for (size_t j = via->second.first; j < via->second.second; ++j) {
+            attach(j);
+          }
+        }
+      }
+    }
+  }
+  size_t next = first;
+  for (size_t i = first; i < metal.size(); ++i) {
+    if (!reached[i - first]) {
+      metal[next++] = metal[i];
+    }
+  }
+  metal.resize(next);
+}
+}  // namespace
+
 void RTInterface::wrapObstacleList()
 {
   Monitor monitor;
@@ -1407,13 +1463,12 @@ void RTInterface::wrapObstacleList()
     for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
       for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
         for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
-          if (idb_segment->is_via()) {
-            idb::IdbViaMaster* via_master = idb_segment->get_via()->get_instance();
+          total_routing_obstacle_num += idb_segment->get_metal_rects().size();
+          for (auto* via : idb_segment->get_via_list()) {
+            idb::IdbViaMaster* via_master = via->get_instance();
             total_routing_obstacle_num += via_master->get_top_layer_shape()->get_rect_list().size();
             total_routing_obstacle_num += via_master->get_bottom_layer_shape()->get_rect_list().size();
             total_cut_obstacle_num += via_master->get_cut_layer_shape()->get_rect_list().size();
-          } else {
-            total_routing_obstacle_num += 1;
           }
         }
       }
@@ -1575,55 +1630,53 @@ void RTInterface::wrapObstacleList()
         }
       }
     }
-    for (auto* net : idb_design->get_net_list()->get_net_list()) {
-      if (!net)
-        continue;
-      visitFixedGeometry(*net, [&](idb::IdbLayer* layer, const idb::IdbRect& rect, size_t) {
-        Obstacle obstacle;
+    auto& nets = RTDM.getDatabase().get_net_list();
+    const auto add_fixed = [&](auto* wires, int32_t owner) {
+      const auto first = routing_obstacle_list.size();
+      std::vector<std::pair<size_t, size_t>> via_landings;
+      const auto append = [&](idb::IdbLayer* layer, const idb::IdbRect& rect) {
+        if (!layer || (!layer->is_routing() && !layer->is_cut())) {
+          return;
+        }
+        auto& obstacle = (layer->is_routing() ? routing_obstacle_list : cut_obstacle_list).emplace_back();
+        obstacle.set_net_idx(owner);
+        obstacle.set_layer_idx(layer->get_id());
         obstacle.set_real_ll(rect.get_low_x(), rect.get_low_y());
         obstacle.set_real_ur(rect.get_high_x(), rect.get_high_y());
-        obstacle.set_layer_idx(layer->get_id());
-        if (layer->is_routing())
-          routing_obstacle_list.push_back(obstacle);
-        if (layer->is_cut())
-          cut_obstacle_list.push_back(obstacle);
-      });
-    }
-    // special net
-    for (idb::IdbSpecialNet* idb_net : idb_special_net_list) {
-      for (idb::IdbSpecialWire* idb_wire : idb_net->get_wire_list()->get_wire_list()) {
-        for (idb::IdbSpecialWireSegment* idb_segment : idb_wire->get_segment_list()) {
-          if (idb_segment->is_via()) {
-            idb::IdbVia* idb_via = idb_segment->get_via();
-            idb::IdbViaMaster* via_master = idb_via->get_instance();
-            idb::IdbCoordinate<int32_t>* coordinate = idb_via->get_coordinate();
-            for (idb::IdbLayerShape* layer_shape : {via_master->get_top_layer_shape(), via_master->get_bottom_layer_shape()}) {
-              for (idb::IdbRect* rect : layer_shape->get_rect_list()) {
-                Obstacle obstacle;
-                obstacle.set_real_ll(rect->get_low_x() + coordinate->get_x(), rect->get_low_y() + coordinate->get_y());
-                obstacle.set_real_ur(rect->get_high_x() + coordinate->get_x(), rect->get_high_y() + coordinate->get_y());
-                obstacle.set_layer_idx(layer_shape->get_layer()->get_id());
-                routing_obstacle_list.push_back(obstacle);
-              }
-            }
-            idb::IdbLayerShape* cut_layer_shape = via_master->get_cut_layer_shape();
-            for (idb::IdbRect* rect : cut_layer_shape->get_rect_list()) {
-              Obstacle obstacle;
-              obstacle.set_real_ll(rect->get_low_x() + coordinate->get_x(), rect->get_low_y() + coordinate->get_y());
-              obstacle.set_real_ur(rect->get_high_x() + coordinate->get_x(), rect->get_high_y() + coordinate->get_y());
-              obstacle.set_layer_idx(cut_layer_shape->get_layer()->get_id());
-              cut_obstacle_list.push_back(obstacle);
-            }
-          } else {
-            idb::IdbRect* idb_rect = idb_segment->get_bounding_box();
-            // wire
-            Obstacle obstacle;
-            obstacle.set_real_ll(idb_rect->get_low_x(), idb_rect->get_low_y());
-            obstacle.set_real_ur(idb_rect->get_high_x(), idb_rect->get_high_y());
-            obstacle.set_layer_idx(idb_segment->get_layer()->get_id());
-            routing_obstacle_list.push_back(obstacle);
+      };
+      for (auto* wire : wires->get_wire_list()) {
+        if (!wire)
+          continue;
+        visitWireShapes(*wire, append, [&](idb::IdbVia& via) {
+          const auto start = routing_obstacle_list.size();
+          visitViaShapes(via, append);
+          if (owner >= 0 && start < routing_obstacle_list.size()) {
+            via_landings.emplace_back(start, routing_obstacle_list.size());
           }
-        }
+        });
+      }
+      if (owner >= 0) {
+        extendPinAccess(nets[owner], routing_obstacle_list, first, via_landings);
+      }
+    };
+    for (auto* net : idb_special_net_list) {
+      add_fixed(net->get_wire_list(), -1);
+    }
+    // Use the same dense indices as buildNetList, including when DEF nets were skipped.
+    for (size_t idx = 0; idx < nets.size(); ++idx) {
+      auto* net = nets[idx].get_idb_net();
+      if (net->get_wire_list()->has_fixed_wire()) {
+        add_fixed(net->get_wire_list(), static_cast<int32_t>(idx));
+      }
+      if (net->has_special_wires()) {
+        add_fixed(net->get_special_wire_list(), static_cast<int32_t>(idx));
+      }
+    }
+    for (auto* net : idb_design->get_net_list()->get_net_list()) {
+      if ((net->has_special_wires() || net->get_wire_list()->get_num()) && should_skip(net)) {
+        // Skipped nets receive no replacement. Both sections remain fixed.
+        add_fixed(net->get_wire_list(), -1);
+        add_fixed(net->get_special_wire_list(), -1);
       }
     }
     // io pin without net
@@ -1870,7 +1923,7 @@ bool RTInterface::isSkipping(idb::IdbNet* idb_net, bool with_log)
       RTLOG.warn(Loc::current(), "The ultra large net: ", idb_net->get_net_name(), " has ", pin_num, " pins!");
     }
   }
-  return fixedGeometryConnectsPins(*idb_net);
+  return preserveFixedRouting(*idb_net);
 }
 
 void RTInterface::wrapPinList(Net& net, idb::IdbNet* idb_net)
@@ -1928,46 +1981,29 @@ void RTInterface::wrapPinShapeList(Pin& pin, idb::IdbPin* idb_pin)
   std::vector<EXTLayerRect>& routing_shape_list = pin.get_routing_shape_list();
   std::vector<EXTLayerRect>& cut_shape_list = pin.get_cut_shape_list();
 
-  for (idb::IdbLayerShape* layer_shape : idb_pin->get_port_box_list()) {
-    for (idb::IdbRect* rect : layer_shape->get_rect_list()) {
-      EXTLayerRect pin_shape;
+  const auto append = [&](idb::IdbLayerShape& shape) {
+    auto* layer = shape.get_layer();
+    if (!layer || (!layer->is_routing() && !layer->is_cut())) {
+      return;
+    }
+    for (auto* rect : shape.get_rect_list()) {
+      auto& pin_shape = (layer->is_routing() ? routing_shape_list : cut_shape_list).emplace_back();
       pin_shape.set_real_ll(rect->get_low_x(), rect->get_low_y());
       pin_shape.set_real_ur(rect->get_high_x(), rect->get_high_y());
-      pin_shape.set_layer_idx(layer_shape->get_layer()->get_id());
-      if (layer_shape->get_layer()->is_routing()) {
-        routing_shape_list.push_back(pin_shape);
-      } else if (layer_shape->get_layer()->is_cut()) {
-        cut_shape_list.push_back(pin_shape);
-      }
+      pin_shape.set_layer_idx(layer->get_id());
     }
+  };
+  for (auto* shape : idb_pin->get_port_box_list()) {
+    append(*shape);
   }
-  for (idb::IdbVia* idb_via : idb_pin->get_via_list()) {
-    {
-      idb::IdbLayerShape idb_shape_top = idb_via->get_top_layer_shape();
-      idb::IdbRect idb_box_top = idb_shape_top.get_bounding_box();
-      EXTLayerRect pin_shape;
-      pin_shape.set_real_ll(idb_box_top.get_low_x(), idb_box_top.get_low_y());
-      pin_shape.set_real_ur(idb_box_top.get_high_x(), idb_box_top.get_high_y());
-      pin_shape.set_layer_idx(idb_shape_top.get_layer()->get_id());
-      routing_shape_list.push_back(pin_shape);
-    }
-    {
-      idb::IdbLayerShape idb_shape_bottom = idb_via->get_bottom_layer_shape();
-      idb::IdbRect idb_box_bottom = idb_shape_bottom.get_bounding_box();
-      EXTLayerRect pin_shape;
-      pin_shape.set_real_ll(idb_box_bottom.get_low_x(), idb_box_bottom.get_low_y());
-      pin_shape.set_real_ur(idb_box_bottom.get_high_x(), idb_box_bottom.get_high_y());
-      pin_shape.set_layer_idx(idb_shape_bottom.get_layer()->get_id());
-      routing_shape_list.push_back(pin_shape);
-    }
-    idb::IdbLayerShape idb_shape_cut = idb_via->get_cut_layer_shape();
-    for (idb::IdbRect* idb_rect : idb_shape_cut.get_rect_list()) {
-      EXTLayerRect pin_shape;
-      pin_shape.set_real_ll(idb_rect->get_low_x(), idb_rect->get_low_y());
-      pin_shape.set_real_ur(idb_rect->get_high_x(), idb_rect->get_high_y());
-      pin_shape.set_layer_idx(idb_shape_cut.get_layer()->get_id());
-      cut_shape_list.push_back(pin_shape);
-    }
+  for (auto* via : idb_pin->get_via_list()) {
+    // The gap between separate via enclosures cannot seed access to a trunk.
+    auto top = via->get_top_layer_shape();
+    auto bottom = via->get_bottom_layer_shape();
+    auto cut = via->get_cut_layer_shape();
+    append(top);
+    append(bottom);
+    append(cut);
   }
 }
 
@@ -2200,9 +2236,9 @@ void RTInterface::outputNetList(bool release_routes)
     }
   }
 
+  auto& nets = database.get_net_list();
   auto& routes = database.get_net_detailed_result_map();
   auto& patches = database.get_net_detailed_patch_map();
-  auto& nets = database.get_net_list();
   struct NetOutput
   {
     std::vector<Segment<LayerCoord>>* segments;

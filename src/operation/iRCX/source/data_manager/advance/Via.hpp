@@ -33,6 +33,14 @@ class Via
   LayerShape& get_cut_layer_shape() { return _cut_layer_shape; }
   LayerShape& get_bottom_layer_shape() { return _bottom_layer_shape; }
   std::vector<GTLRectInt>& get_cut_rects() { return _cut_rects; }
+  std::vector<LayerShape>& get_additional_enclosures() { return _additional_enclosures; }
+  template <class Visitor>
+  void for_each_enclosure(Visitor&& visit) const
+  {
+    visit(_bottom_layer_shape);
+    visit(_top_layer_shape);
+    for (const auto& shape : _additional_enclosures) visit(shape);
+  }
   // setter
   void set_via_name(const std::string& via_name) { _via_name = via_name; }
   void set_point(const GTLPointInt& point) { _point = point; }
@@ -48,6 +56,7 @@ class Via
   LayerShape _top_layer_shape = LayerShape();
   LayerShape _cut_layer_shape = LayerShape();
   LayerShape _bottom_layer_shape = LayerShape();
+  std::vector<LayerShape> _additional_enclosures;
 };
 
 }  // namespace ircx

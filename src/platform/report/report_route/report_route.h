@@ -31,7 +31,8 @@ class ReportRoute : public ReportBase
  private:
   std::shared_ptr<ecc::ReportTable> getDesignStatsTable(int64_t pins_number);
   std::shared_ptr<ecc::ReportTable> getPinStatsTable(vector<int64_t>& pin_net_count, int64_t nets);
-  std::shared_ptr<ecc::ReportTable> getWireLengthStatsTable(const std::vector<int64_t>& routing_layer_length);
+  std::shared_ptr<ecc::ReportTable> getWireLengthStatsTable(const std::vector<int64_t>& routing_layer_length,
+                                                            const std::vector<uint64_t>& metal_area);
   std::shared_ptr<ecc::ReportTable> getViaCutStatsTable(const std::vector<int64_t>& via_cut_nums);
   std::shared_ptr<ecc::ReportTable> getLengthRangeTable(std::vector<int64_t>& lengths, int64_t d);
 };
@@ -43,6 +44,7 @@ struct NetStatistics
   int64_t TotalLength = 0;
   int64_t TotalVias = 0;
   std::vector<int64_t> RouteLayerLength;
+  std::vector<uint64_t> RouteLayerArea;
   std::vector<int64_t> CutLayerVias;
   std::map<std::string, int64_t> Vias;
   int64_t FanIn = 0;
@@ -50,6 +52,7 @@ struct NetStatistics
   int64_t PinNum = 0;
   NetStatistics()
       : RouteLayerLength(dmInst->get_idb_layout()->get_layers()->get_routing_layers_number(), 0),
+        RouteLayerArea(RouteLayerLength.size(), 0),
         CutLayerVias(dmInst->get_idb_layout()->get_layers()->get_cut_layers_number(), 0)
   {
   }

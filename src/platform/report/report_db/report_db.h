@@ -50,6 +50,7 @@ class ReportDB : public ReportBase
     std::string layer_name;
     int32_t layer_order;
     uint64_t wire_len;
+    uint64_t metal_rect_area = 0;
     uint64_t seg_num;
     uint64_t wire_num;
     uint64_t via_num;

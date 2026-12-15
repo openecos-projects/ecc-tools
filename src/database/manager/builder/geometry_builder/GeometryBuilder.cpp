@@ -1,4 +1,5 @@
 #include "GeometryBuilder.h"
+#include "NetWireEditAdapter.h"
 
 #include <algorithm>
 #include <cctype>
@@ -48,7 +49,7 @@ Rect32 rect_from_idb(idb::IdbRect* rect)
   return Rect32{rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y()};
 }
 
-Rect32 rect_from_idb(idb::IdbRect& rect)
+Rect32 rect_from_idb(const idb::IdbRect& rect)
 {
   return Rect32{rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y()};
 }
@@ -947,6 +948,12 @@ uint64_t emit_layer_shape_rects(GeometryStore& store, idb::IdbLayerShape& layer_
   return shape_count;
 }
 
+OwnerRef with_mask(OwnerRef owner, int32_t mask)
+{
+  owner.mask = mask;
+  return owner;
+}
+
 uint64_t emit_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner, uint16_t flags = 0)
 {
   if (via == nullptr || via->peek_instance() == nullptr) {
@@ -957,8 +964,9 @@ uint64_t emit_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner,
   idb::IdbLayerShape bottom_shape = via->get_bottom_layer_shape();
   idb::IdbLayerShape cut_shape = via->get_cut_layer_shape();
   idb::IdbLayerShape top_shape = via->get_top_layer_shape();
-  return emit_layer_shape_rects(store, bottom_shape, owner, 0U, flags) + emit_layer_shape_rects(store, cut_shape, owner, 1U << 30U, flags)
-         + emit_layer_shape_rects(store, top_shape, owner, 2U << 30U, flags);
+  return emit_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U, flags)
+         + emit_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U, flags)
+         + emit_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U, flags);
 }
 
 uint64_t emit_via_shapes_at(GeometryStore& store, idb::IdbVia* via, idb::IdbCoordinate<int32_t>* origin, OwnerRef owner)
@@ -977,9 +985,9 @@ uint64_t emit_via_shapes_at(GeometryStore& store, idb::IdbVia* via, idb::IdbCoor
   idb::IdbLayerShape top_shape;
   via->peek_instance()->get_top_layer_shape()->clone(top_shape);
   top_shape.moveToLocation(origin);
-  return emit_layer_shape_rects(store, bottom_shape, owner, 0U)
-         + emit_layer_shape_rects(store, cut_shape, owner, 1U << 30U)
-         + emit_layer_shape_rects(store, top_shape, owner, 2U << 30U);
+  return emit_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U)
+         + emit_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U)
+         + emit_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U);
 }
 
 ShapeId find_shape_by_owner_path(const GeometryStore& store, OwnerType type, OwnerId owner_id, uint32_t path0, uint32_t path1,
@@ -1207,7 +1215,7 @@ void reconcile_rect_shape(GeometryStore& store, OwnerType type, OwnerId owner_id
     return;
   }
 
-  if (record->layer_id != layer_id) {
+  if (record->layer_id != layer_id || store.owner_of(shape_id).mask != owner.mask) {
     const bool deleted = store.delete_shape(shape_id);
     const ShapeId added_shape_id = deleted ? store.add_rect(layer_id, bbox, owner, flags) : 0;
     if (deleted && added_shape_id != 0) {
@@ -1261,9 +1269,9 @@ void reconcile_via_shapes(GeometryStore& store, idb::IdbVia* via, OwnerRef owner
   idb::IdbLayerShape bottom_shape = via->get_bottom_layer_shape();
   idb::IdbLayerShape cut_shape = via->get_cut_layer_shape();
   idb::IdbLayerShape top_shape = via->get_top_layer_shape();
-  reconcile_layer_shape_rects(store, bottom_shape, owner, 0U, seen_shape_ids, result, flags);
-  reconcile_layer_shape_rects(store, cut_shape, owner, 1U << 30U, seen_shape_ids, result, flags);
-  reconcile_layer_shape_rects(store, top_shape, owner, 2U << 30U, seen_shape_ids, result, flags);
+  reconcile_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U, seen_shape_ids, result, flags);
+  reconcile_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U, seen_shape_ids, result, flags);
+  reconcile_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U, seen_shape_ids, result, flags);
 }
 
 void reconcile_via_shapes_at(GeometryStore& store, idb::IdbVia* via, idb::IdbCoordinate<int32_t>* origin, OwnerRef owner,
@@ -1283,65 +1291,70 @@ void reconcile_via_shapes_at(GeometryStore& store, idb::IdbVia* via, idb::IdbCoo
   idb::IdbLayerShape top_shape;
   via->peek_instance()->get_top_layer_shape()->clone(top_shape);
   top_shape.moveToLocation(origin);
-  reconcile_layer_shape_rects(store, bottom_shape, owner, 0U, seen_shape_ids, result);
-  reconcile_layer_shape_rects(store, cut_shape, owner, 1U << 30U, seen_shape_ids, result);
-  reconcile_layer_shape_rects(store, top_shape, owner, 2U << 30U, seen_shape_ids, result);
+  reconcile_layer_shape_rects(store, bottom_shape, with_mask(owner, via->get_mask().bottom), 0U, seen_shape_ids, result);
+  reconcile_layer_shape_rects(store, cut_shape, with_mask(owner, via->get_mask().cut), 1U << 30U, seen_shape_ids, result);
+  reconcile_layer_shape_rects(store, top_shape, with_mask(owner, via->get_mask().top), 2U << 30U, seen_shape_ids, result);
 }
 
-Rect32 rect_from_regular_segment(idb::IdbRegularWireSegment* segment)
+template <class EmitMetal>
+void visit_regular_metal(idb::IdbRegularWireSegment* segment, OwnerRef owner, EmitMetal emit)
 {
-  if (segment == nullptr) {
-    return Rect32{};
+  if (!segment || !segment->get_layer()) {
+    return;
   }
+  const auto layer = layer_id_from_idb(segment->get_layer());
+  owner.mask = segment->get_mask();
+  if (segment->is_rect() && segment->get_delta_rect()) {
+    emit(layer, rect_from_idb(segment->get_segment_rect()), owner);
+    return;
+  }
+  segment->for_each_wire_rect([&](size_t edge, const idb::IdbRect& rect) {
+    owner.path2 = static_cast<uint32_t>(edge);
+    emit(layer, rect_from_idb(rect), owner);
+  });
+}
 
-  if (segment->is_rect()) {
-    if (segment->get_delta_rect() == nullptr) {
-      return Rect32{};
+// Rebuild and incremental sync must assign identical paths, including each polyline leg.
+template <class EmitMetal, class EmitVia>
+void visit_special_wires(idb::IdbSpecialWireList* wires, OwnerType type, OwnerId owner_id, EmitMetal emit_metal, EmitVia emit_via)
+{
+  if (!wires) {
+    return;
+  }
+  uint32_t wire_index = type == OwnerType::kNetWireSegment ? kSpecialWirePathBit : 0;
+  for (auto* wire : wires->get_wire_list()) {
+    OwnerRef owner;
+    owner.type = type;
+    owner.owner_id = owner_id;
+    owner.path0 = wire_index++;
+    if (!wire) {
+      continue;
     }
-    idb::IdbRect rect = segment->get_segment_rect();
-    return rect_from_idb(rect);
+    uint32_t segment_index = 0;
+    for (auto* segment : wire->get_segment_list()) {
+      owner.path1 = segment_index++;
+      if (!segment) {
+        continue;
+      }
+      const uint16_t flags = segment_flags(wire, segment);
+      auto via_owner = owner;
+      via_owner.type = OwnerType::kVia;
+      via_owner.owner_id = make_derived_owner_id(type, owner_id);
+      via_owner.path2 = 0;
+      for (auto* via : segment->get_via_list()) {
+        emit_via(via, via_owner, flags);
+        ++via_owner.path2;
+      }
+      owner.path2 = 0;
+      for (const auto& rect : segment->get_metal_rects()) {
+        const auto bbox = rect_from_idb(rect);
+        if (is_non_empty(bbox)) {
+          emit_metal(layer_id_from_idb(segment->get_layer()), bbox, with_mask(owner, segment->get_mask(owner.path2)), flags);
+        }
+        ++owner.path2;
+      }
+    }
   }
-
-  if (segment->is_wire() && segment->get_layer() != nullptr) {
-    idb::IdbRect rect = segment->get_segment_rect();
-    return rect_from_idb(rect);
-  }
-
-  return Rect32{};
-}
-
-Rect32 rect_from_special_segment(idb::IdbSpecialWireSegment* segment)
-{
-  if (segment == nullptr) {
-    return Rect32{};
-  }
-
-  if (segment->is_rect()) {
-    return rect_from_idb(segment->get_delta_rect());
-  }
-
-  if (is_non_empty(rect_from_idb(segment->get_bounding_box()))) {
-    return rect_from_idb(segment->get_bounding_box());
-  }
-
-  if (segment->get_point_num() < 2 || segment->get_route_width() < 0) {
-    return Rect32{};
-  }
-
-  idb::IdbCoordinate<int32_t>* begin = segment->get_point_start();
-  idb::IdbCoordinate<int32_t>* end = segment->get_point_second();
-  if (begin == nullptr || end == nullptr) {
-    return Rect32{};
-  }
-
-  const int32_t half_width = segment->get_route_width() / 2;
-  if (begin->get_y() == end->get_y()) {
-    return Rect32{std::min(begin->get_x(), end->get_x()), begin->get_y() - half_width,
-                  std::max(begin->get_x(), end->get_x()), begin->get_y() + segment->get_route_width() - half_width};
-  }
-
-  return Rect32{begin->get_x() - half_width, std::min(begin->get_y(), end->get_y()),
-                begin->get_x() + segment->get_route_width() - half_width, std::max(begin->get_y(), end->get_y())};
 }
 
 struct PinPortShapeCounts
@@ -1668,11 +1681,9 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
           owner.path0 = wire_index;
           owner.path1 = current_segment_index;
 
-          if (emit_rect_if_present(store, layer_id_from_idb(segment == nullptr ? nullptr : segment->get_layer()),
-                                   rect_from_regular_segment(segment), owner, flags)
-              != 0) {
-            ++result.net_wire_shape_count;
-          }
+          visit_regular_metal(segment, owner, [&](LayerId layer, Rect32 bbox, OwnerRef path) {
+            result.net_wire_shape_count += emit_rect_if_present(store, layer, bbox, path, flags) != 0;
+          });
 
           if (segment != nullptr) {
             uint32_t via_index = 0;
@@ -1691,6 +1702,13 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
         ++wire_index;
       }
 
+      visit_special_wires(
+          net->get_special_wire_list(), OwnerType::kNetWireSegment, net_owner_id,
+          [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
+            result.net_wire_shape_count += emit_rect_if_present(store, layer, bbox, owner, flags) != 0;
+          },
+          [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) { result.via_shape_count += emit_via_shapes(store, via, owner, flags); });
+
       ++net_index;
     }
   }
@@ -1708,42 +1726,12 @@ GeometryBuildResult GeometryBuilder::rebuild_from_design(idb::IdbDesign& design,
       const OwnerId via_owner_id = make_derived_owner_id(OwnerType::kSpecialWireSegment, net_owner_id);
       store.add_owner_name(OwnerType::kVia, via_owner_id, net->get_net_name());
 
-      uint32_t wire_index = 0;
-      for (auto* wire : net->get_wire_list()->get_wire_list()) {
-        if (wire == nullptr) {
-          ++wire_index;
-          continue;
-        }
-
-        uint32_t segment_index = 0;
-        for (auto* segment : wire->get_segment_list()) {
-          const uint32_t current_segment_index = segment_index++;
-          const uint16_t flags = segment_flags(wire, segment);
-          OwnerRef owner;
-          owner.type = OwnerType::kSpecialWireSegment;
-          owner.owner_id = net_owner_id;
-          owner.path0 = wire_index;
-          owner.path1 = current_segment_index;
-
-          if (segment != nullptr && !segment->is_via()
-              && emit_rect_if_present(store, layer_id_from_idb(segment->get_layer()), rect_from_special_segment(segment), owner, flags)
-                     != 0) {
-            ++result.special_net_wire_shape_count;
-          }
-
-          if (segment != nullptr && segment->get_via() != nullptr) {
-            OwnerRef via_owner;
-            via_owner.type = OwnerType::kVia;
-            via_owner.owner_id = via_owner_id;
-            via_owner.path0 = wire_index;
-            via_owner.path1 = current_segment_index;
-            via_owner.path2 = 0;
-            result.via_shape_count += emit_via_shapes(store, segment->get_via(), via_owner, flags);
-          }
-        }
-
-        ++wire_index;
-      }
+      visit_special_wires(
+          net->get_wire_list(), OwnerType::kSpecialWireSegment, net_owner_id,
+          [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
+            result.special_net_wire_shape_count += emit_rect_if_present(store, layer, bbox, owner, flags) != 0;
+          },
+          [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) { result.via_shape_count += emit_via_shapes(store, via, owner, flags); });
 
       ++net_index;
     }
@@ -2287,11 +2275,11 @@ GeometrySyncResult GeometryBuilder::sync_net(idb::IdbDesign& design, idb::IdbNet
         owner.path0 = wire_index;
         owner.path1 = current_segment_index;
 
-        const Rect32 bbox = rect_from_regular_segment(segment);
-        if (is_non_empty(bbox)) {
-          reconcile_rect_shape(store, owner.type, owner.owner_id, layer_id_from_idb(segment == nullptr ? nullptr : segment->get_layer()),
-                               bbox, owner, seen_shape_ids, result, flags);
-        }
+        visit_regular_metal(segment, owner, [&](LayerId layer, Rect32 bbox, OwnerRef path) {
+          if (is_non_empty(bbox)) {
+            reconcile_rect_shape(store, path.type, path.owner_id, layer, bbox, path, seen_shape_ids, result, flags);
+          }
+        });
 
         if (segment != nullptr) {
           uint32_t via_index = 0;
@@ -2310,6 +2298,13 @@ GeometrySyncResult GeometryBuilder::sync_net(idb::IdbDesign& design, idb::IdbNet
       ++wire_index;
     }
   }
+
+  visit_special_wires(
+      net.get_special_wire_list(), OwnerType::kNetWireSegment, owner_id,
+      [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
+        reconcile_rect_shape(store, owner.type, owner.owner_id, layer, bbox, owner, seen_shape_ids, result, flags);
+      },
+      [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) { reconcile_via_shapes(store, via, owner, seen_via_shape_ids, result, flags); });
 
   for (const ShapeId shape_id : store.query_owner(OwnerType::kNetWireSegment, owner_id)) {
     if (seen_shape_ids.contains(shape_id)) {
@@ -2352,48 +2347,12 @@ GeometrySyncResult GeometryBuilder::sync_special_net(idb::IdbDesign& design, idb
 
   std::unordered_set<ShapeId> seen_shape_ids;
   std::unordered_set<ShapeId> seen_via_shape_ids;
-  if (auto* wire_list = net.get_wire_list(); wire_list != nullptr) {
-    uint32_t wire_index = 0;
-    for (auto* wire : wire_list->get_wire_list()) {
-      if (wire == nullptr) {
-        ++wire_index;
-        continue;
-      }
-
-      uint32_t segment_index = 0;
-      for (auto* segment : wire->get_segment_list()) {
-        const uint32_t current_segment_index = segment_index++;
-        const uint16_t flags = segment_flags(wire, segment);
-        OwnerRef owner;
-        owner.type = OwnerType::kSpecialWireSegment;
-        owner.owner_id = owner_id;
-        owner.path0 = wire_index;
-        owner.path1 = current_segment_index;
-
-        if (segment != nullptr && !segment->is_rect()) {
-          segment->set_bounding_box();
-        }
-
-        const Rect32 bbox = segment != nullptr && !segment->is_via() ? rect_from_special_segment(segment) : Rect32{};
-        if (is_non_empty(bbox)) {
-          reconcile_rect_shape(store, owner.type, owner.owner_id, layer_id_from_idb(segment == nullptr ? nullptr : segment->get_layer()),
-                               bbox, owner, seen_shape_ids, result, flags);
-        }
-
-        if (segment != nullptr && segment->get_via() != nullptr) {
-          OwnerRef via_owner;
-          via_owner.type = OwnerType::kVia;
-          via_owner.owner_id = via_owner_id;
-          via_owner.path0 = wire_index;
-          via_owner.path1 = current_segment_index;
-          via_owner.path2 = 0;
-          reconcile_via_shapes(store, segment->get_via(), via_owner, seen_via_shape_ids, result, flags);
-        }
-      }
-
-      ++wire_index;
-    }
-  }
+  visit_special_wires(
+      net.get_wire_list(), OwnerType::kSpecialWireSegment, owner_id,
+      [&](LayerId layer, Rect32 bbox, OwnerRef owner, uint16_t flags) {
+        reconcile_rect_shape(store, owner.type, owner.owner_id, layer, bbox, owner, seen_shape_ids, result, flags);
+      },
+      [&](idb::IdbVia* via, OwnerRef owner, uint16_t flags) { reconcile_via_shapes(store, via, owner, seen_via_shape_ids, result, flags); });
 
   for (const ShapeId shape_id : store.query_owner(OwnerType::kSpecialWireSegment, owner_id)) {
     if (seen_shape_ids.contains(shape_id)) {

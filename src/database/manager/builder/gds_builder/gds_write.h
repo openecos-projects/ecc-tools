@@ -114,21 +114,18 @@ class Def2GdsWrite
   int32_t write_net_wire_segment_rect(gdstk::Cell* gds_cell, IdbRegularWireSegment* segment);
   int32_t write_specialnet_wire(gdstk::Cell* gds_cell, IdbSpecialWire* wire);
   int32_t write_specialnet_wire_segment(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment);
-  int32_t write_specialnet_wire_segment_points(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment);
-  int32_t write_specialnet_wire_segment_via(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment);
-  int32_t write_specialnet_wire_segment_rect(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment);
 
   bool loadLayerMap(const char* layer_map_path);
-  bool resolveLayer(IdbLayer* layer, const string& purpose, int32_t& layer_id, int32_t& datatype);
+  bool resolveLayer(IdbLayer* layer, const string& purpose, int32_t& layer_id, int32_t& datatype, int32_t mask = 0);
   bool resolveVirtualLayer(const string& layer_name, const string& purpose, int32_t& layer_id, int32_t& datatype);
-  bool mapRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose);
+  bool mapRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose, int32_t mask = 0);
   void packVia(gdstk::Cell* gds_cell, IdbVia* via, const string& purpose = "VIA");
   bool packGeneratedVia(gdstk::Cell* gds_cell, IdbVia* via, const string& purpose);
   gdstk::Cell* getGeneratedViaCutCell(IdbViaMasterGenerate* master_generate, const string& purpose);
   gdstk::Cell* getComponentMasterCell(IdbCellMaster* cell_master);
   void packTerm(gdstk::Cell* gds_cell, IdbTerm* term);
   void packPin(gdstk::Cell* gds_cell, IdbPin* pin);
-  void packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_shape, const string& purpose);
+  void packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_shape, const string& purpose, int32_t mask = 0);
   void packRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer);
   void packRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose);
   void packRect(gdstk::Cell* gds_cell, IdbRect* rect, int32_t layer_id);
@@ -136,8 +133,5 @@ class Def2GdsWrite
   void packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer, const string& purpose);
   void packRect(gdstk::Cell* gds_cell, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, int32_t layer_id,
                 int32_t datatype = 0);
-  void packSegment(gdstk::Cell* gds_cell, IdbLayerRouting* routing_layer, IdbCoordinate<int32_t>* point_1,
-                   IdbCoordinate<int32_t>* point_2, int32_t width = -1, const string& purpose = "NET",
-                   std::optional<int32_t> ext_1 = std::nullopt, std::optional<int32_t> ext_2 = std::nullopt);
 };
 }  // namespace idb

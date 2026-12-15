@@ -18,7 +18,7 @@ class GdsLayerMap
   bool load(const std::string& path);
   bool empty() const { return _entries.empty(); }
 
-  bool resolve(const std::string& layer_name, const std::string& purpose, GdsLayerMapValue& value) const;
+  bool resolve(const std::string& layer_name, const std::string& purpose, GdsLayerMapValue& value, int32_t mask = 0) const;
   const std::string& error() const { return _error; }
 
  private:

@@ -109,9 +109,11 @@ void checkNames()
   // Literal punctuation and structural bus delimiters have different roles (9.3.1.2 / 9.3.3.1).
   const std::vector<std::pair<std::string, std::string>> cases{
       {"sig-1", R"(sig\-1)"}, {"a@b", R"(a\@b)"}, {"bus[0]_reg_p", R"(bus\[0\]_reg_p)"},
-      {"bus[0]", "bus[0]"}, {"u[1]/q[2]", "u[1]/q[2]"}, {"u.foo[3]", R"(u\.foo[3])"},
+      {"bus[0]", "bus[0]"}, {"u[1]/q[2]", R"(u\[1\]/q[2])"}, {"u.foo[3]", R"(u\.foo[3])"},
       {R"(a\/[0])", R"(a\/[0])"},
-      {"bus[-1]", R"(bus\[\-1\])"}, {"a[0][1]", R"(a\[0\][1])"},
+      {"bus[-1]", R"(bus[\-1])"}, {"a[0][1]", R"(a\[0\][1])"},
+      {"gen[9]/unit", R"(gen\[9\]/unit)"}, {"test[2", R"(test\[2)"}, {"test[-]", R"(test\[\-\])"},
+      {R"(bus\[0\])", R"(bus\[0\])"}, {"a[-2]/b[-1]", R"(a\[\-2\]/b[\-1])"},
       {R"(bus\[0])", R"(bus\[0\])"}, {R"(bus[0\])", R"(bus\[0\])"},
       {"pin:1", R"(pin\:1)"}, {"sig_$x", R"(sig_\$x)"}, {R"(pre\$escaped)", R"(pre\$escaped)"},
       {R"(n\\x)", R"(n\\x)"}, {R"(tail\)", R"(tail\\)"},

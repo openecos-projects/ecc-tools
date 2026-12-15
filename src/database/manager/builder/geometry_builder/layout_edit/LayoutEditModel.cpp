@@ -230,7 +230,7 @@ IdbVia* take_via(EditShape& shape)
 {
   auto* via = shape.master;
   if (shape.special_segment) {
-    shape.special_segment->set_via(nullptr);
+    via = shape.special_segment->release_via();
   } else if (shape.regular_segment) {
     std::erase(shape.regular_segment->get_via_list(), via);
   } else {

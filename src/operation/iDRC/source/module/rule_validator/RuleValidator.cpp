@@ -44,8 +44,9 @@ using RectRTree = bgi::rtree<GTLRectInt, bgi::quadratic<16>>;
 bool sameShape(const DRCShape* lhs, const DRCShape* rhs)
 {
   return lhs->get_rect() == rhs->get_rect() && lhs->get_layer_idx() == rhs->get_layer_idx() && lhs->get_net_idx() == rhs->get_net_idx()
-         && lhs->get_is_routing() == rhs->get_is_routing() && lhs->get_is_obs() == rhs->get_is_obs()
-         && lhs->get_is_special_net() == rhs->get_is_special_net() && lhs->get_source_type() == rhs->get_source_type();
+         && lhs->get_is_routing() == rhs->get_is_routing() && lhs->get_is_obs() == rhs->get_is_obs() && lhs->get_is_special_net() == rhs->get_is_special_net()
+         && lhs->get_source_type() == rhs->get_source_type() && lhs->get_ndr_spacing() == rhs->get_ndr_spacing()
+         && lhs->has_hard_spacing() == rhs->has_hard_spacing();
 }
 
 template <typename Fn>
@@ -149,6 +150,9 @@ void addShapeToLayerData(std::map<int32_t, RVLayerData>& layer_data, DRCShape* d
     return;
   }
 
+  if (drc_shape->get_ndr_spacing() > 0) {
+    rv_layer_data.ndr_shapes.push_back(drc_shape);
+  }
   rv_layer_data.has_obs_shapes |= drc_shape->get_is_obs();
   RVRoutingNet& routing_net = rv_layer_data.nets[drc_shape->get_net_idx()];
   routing_net.has_obs |= drc_shape->get_is_obs();
@@ -524,6 +528,11 @@ void RuleValidator::setRVComParam(RVModel& rv_model)
   int32_t only_pitch = DRCDM.getOnlyPitch();
   int32_t cluster_size = ids::kRuleClusterPitchCount * only_pitch;
   int32_t expand_size = ids::kRuleClusterHaloPitchCount * only_pitch;
+  for (const auto* shapes : {&rv_model.get_drc_env_shape_list(), &rv_model.get_drc_result_shape_list()}) {
+    for (const auto& shape : *shapes) {
+      expand_size = std::max(expand_size, shape.get_ndr_spacing());
+    }
+  }
   /**
    * cluster_size, expand_size
    */
@@ -1096,11 +1105,15 @@ bool RuleValidator::needVerifying(RVCluster& rv_cluster, ViolationType violation
 
   std::set<ViolationType>* drc_check_type_set = rv_cluster.get_drc_check_type_set();
 
-  if (drc_check_type_set->empty()) {
-    return DRCUTIL.exist(exist_rule_set, violation_type);
-  } else {
-    return (DRCUTIL.exist(*drc_check_type_set, violation_type) && DRCUTIL.exist(exist_rule_set, violation_type));
+  if (!drc_check_type_set->empty() && !drc_check_type_set->contains(violation_type)) {
+    return false;
   }
+  if (exist_rule_set.contains(violation_type)) {
+    return true;
+  }
+  // An NDR may be the only spacing rule in a minimal technology.
+  return violation_type == ViolationType::kParallelRunLengthSpacing
+         && std::ranges::any_of(rv_cluster.get_layer_data(), [](const auto& layer) { return !layer.second.ndr_shapes.empty(); });
 }
 
 void RuleValidator::processRVCluster(RVCluster& rv_cluster)

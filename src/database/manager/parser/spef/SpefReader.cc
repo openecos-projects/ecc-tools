@@ -8,6 +8,7 @@
 
 int spef_parse(spef::ParserContext* context);
 void spef_restart(FILE* input_file);
+int spef_lex_destroy();
 extern FILE* spef_in;
 
 namespace spef {
@@ -28,6 +29,8 @@ Exchange* parseSpefFile(const char* spef_path)
   spef_in = file;
   spef_restart(file);
   const int parse_status = spef_parse(&context);
+  // Restart alone preserves the previous file's start condition and line number.
+  spef_lex_destroy();
   std::fclose(file);
   spef_in = nullptr;
 

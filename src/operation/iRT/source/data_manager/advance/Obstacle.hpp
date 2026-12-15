@@ -28,13 +28,12 @@ class Obstacle : public EXTLayerRect
  public:
   Obstacle() = default;
   ~Obstacle() = default;
-  // getter
-
-  // setter
-
-  // function
+  int32_t get_net_idx() const { return _net_idx; }
+  void set_net_idx(int32_t net_idx) { _net_idx = net_idx; }
 
  private:
+  // Fixed signal metal has an owner. Anonymous blockages and PG remain global.
+  int32_t _net_idx = -1;
 };
 
 }  // namespace irt
