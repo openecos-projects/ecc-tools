@@ -28,7 +28,8 @@ inline bool isUtilizationInstance(IdbInstance& inst, const std::string& io_corne
 {
   auto* master = inst.get_cell_master();
   if (inst.is_physical() || master == nullptr || master->is_pad() || master->is_cover() || master->is_ring() || master->is_endcap()
-      || master->is_core_filler() || master->get_type() == CellMasterType::kCoreWelltap) {
+      || master->is_core_filler() || master->get_type() == CellMasterType::kCoreAntenaCell
+      || master->get_type() == CellMasterType::kCoreWelltap) {
     return false;
   }
   const auto* site = master->get_site();

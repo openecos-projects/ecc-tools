@@ -15,6 +15,7 @@ def test_utilization_keeps_logic_and_macro_area_independent_of_io_source(
         "TIE_CELL": ("CORE TIEHIGH", 0.4, 1.8),
         "SPARE_SPACE": ("CORE SPACER", 1, 1.8),
         "TAP_CELL": ("CORE WELLTAP", 1, 1.8),
+        "ANTENNA_CELL": ("CORE ANTENNACELL", 1, 1.8),
         "ROW_END": ("ENDCAP PRE", 1, 1.8),
     }
     lef.write_text(
@@ -33,7 +34,7 @@ DESIGN area ;
 UNITS DISTANCE MICRONS 1000 ;
 DIEAREA ( 1000 1000 ) ( 601000 1000 ) ( 601000 501000 )
         ( 301000 501000 ) ( 301000 601000 ) ( 1000 601000 ) ;
-COMPONENTS 8 ;
+COMPONENTS 9 ;
 - u_ip HARD_IP + SOURCE USER + FIXED ( 101000 101000 ) N ;
 - u_pad IO_CELL {pad_source} + FIXED ( 1000 1000 ) N ;
 - u_tie TIE_CELL + UNPLACED ;
@@ -41,6 +42,7 @@ COMPONENTS 8 ;
 - u_physical TIE_CELL + SOURCE DIST + UNPLACED ;
 - u_fill SPARE_SPACE + UNPLACED ;
 - u_tap TAP_CELL + UNPLACED ;
+- u_diode ANTENNA_CELL + UNPLACED ;
 - u_end ROW_END + UNPLACED ;
 END COMPONENTS
 NETS 0 ;
@@ -60,7 +62,7 @@ END DESIGN
         == pytest.approx((24000 + 2 * 0.72) / 330000, abs=1e-12)
     )
     assert report["Instances"]["macros"]["area"] == 24000
-    assert report["Instances"]["total"]["area"] == pytest.approx(24000 + 3585 + 3 * 0.72 + 3 * 1.8)
+    assert report["Instances"]["total"]["area"] == pytest.approx(24000 + 3585 + 3 * 0.72 + 4 * 1.8)
     assert layout["std_cell_utilization"] is None
     assert layout["core_physical_occupancy"] == pytest.approx((24000 + 3585) / 330000)
     assert layout["die_physical_occupancy"] == layout["core_physical_occupancy"]
@@ -162,3 +164,37 @@ END DESIGN
         assert layout["std_cell_utilization"] == pytest.approx(2 / capacity)
         assert layout["core_physical_occupancy"] == 0
         design = result.output_path("def")
+
+
+def test_invalid_macro_footprint_is_not_free_space(test_roots, tmp_path):
+    lef = tmp_path / "cells.lef"
+    lef.write_text("""VERSION 5.8 ;
+SITE rowSite
+ CLASS CORE ;
+ SIZE 1 BY 1 ;
+END rowSite
+MACRO INCOMPLETE_IP
+ CLASS BLOCK ;
+END INCOMPLETE_IP
+END LIBRARY
+""")
+    design = tmp_path / "incomplete.def"
+    design.write_text("""VERSION 5.8 ;
+DESIGN area ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+ROW R rowSite 0 0 N DO 10 BY 1 STEP 1000 0 ;
+COMPONENTS 1 ;
+- ip INCOMPLETE_IP + FIXED ( 0 0 ) N ;
+END COMPONENTS
+NETS 0 ;
+END NETS
+END DESIGN
+""")
+    result = run_scenario(
+        test_roots, "utilization", timeout=120, input_overrides={"lef": lef, "def": design}
+    )
+    layout = json.loads(result.output_path("summary").read_text())["Design Layout"]
+    assert layout["std_cell_utilization"] is None
+    assert layout["core_physical_occupancy"] is None
+    assert layout["die_physical_occupancy"] is None
