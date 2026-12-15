@@ -14,6 +14,8 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <algorithm>
+
 #include "support/InterfaceFixture.hpp"
 #include "topology/SpefTopologyBuilder.hh"
 
@@ -186,6 +188,83 @@ void checkDuplicateContacts()
   require(std::ranges::count_if(edges, &TopoEdge::get_is_contact) == 1, "expected a contact only at the end without a crossbar");
   require(std::ranges::count_if(edges, &TopoEdge::get_is_via) == 2, "contact de-duplication lost the vias");
   require(std::ranges::count_if(edges, &TopoEdge::get_is_wire) == 2, "expected one merged route and the original crossbar");
+}
+
+void checkFacingWalls()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.addNet("n1", 1205);
+  fixture.addNet("n2", 1420);
+  std::ofstream(fixture.directory() / "typical.itf")
+      << "HALF_NODE_SCALE_FACTOR=.9\nCONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 CAPACITIVE_ONLY_ETCH=-.009 }\n";
+  {
+    // The 5 nm and 15 nm drawn gaps close by 13.5 nm and 4.5 nm.
+    // The two walls of the middle wire must use different lookup widths.
+    std::ofstream table(fixture.directory() / "typical.captab");
+    auto sample = [&](double width, int low, int high) {
+      table << "P M1 SUBSTRATE - " << width << '\n';
+      for (double l : {-1., .00001}) for (double r : {-1., .00001})
+        table << l << ' ' << r << ' ' << low + high << ' ' << (l < 0 ? 0 : high) << ' ' << (r < 0 ? 0 : high)
+              << ' ' << low << ' ' << high << '\n';
+    };
+    sample(.2125, 1, 2);
+    sample(.2175, 3, 4);
+    sample(.22, 5, 6);
+  }
+  fixture.init();
+  RCXI.runRCX();
+  auto& rc = RCXDM.getDatabase().get_rc_data();
+  const double ground[] = {5 + 2, 1 + 4, 3 + 6};
+  for (int net = 0; net < 3; ++net) {
+    requireNear(rc.get_corner_net_ground_capacitance_list({0, net}).at(0), 1.2 * ground[net]);
+    requireNear(rc.get_corner_net_resistance_list({0, net}).at(0), .6);
+  }
+  std::vector<double> coupling;
+  for (const auto& item : rc.get_merged_coupling_capacitance_map()) coupling.push_back(item.second.at(0));
+  std::sort(coupling.begin(), coupling.end());
+  require(coupling.size() == 2, "closed gaps changed the coupling topology");
+  requireNear(coupling[0], 1.2 * 2);
+  requireNear(coupling[1], 1.2 * 4);
+  RCXI.destroyRCX();
+}
+
+void checkSameNetJog(bool flush)
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  std::ofstream(fixture.directory() / "typical.itf")
+      << "CONDUCTOR metal1 { THICKNESS=.1 RPSQ=.12 CAPACITIVE_ONLY_ETCH=-.009 }\n";
+  std::ofstream(fixture.directory() / "typical.captab")
+      << "P M1 SUBSTRATE - .218\n-1 -1 1 0 0\n-1 .2 2 0 3\n.2 -1 2 3 0\n.2 .2 3 3 3\n";
+  fixture.init();
+  auto& db = RCXDM.getDatabase();
+  auto& segments = db.get_layout_data().get_net_list().front().get_segment_list();
+  // The vertical leg fills the 5 nm gap between the two horizontal end extensions.
+  const auto layer = segments.front().get_layer_idx();
+  if (flush) segments.front().set_shape({900, 900, 2000, 1100});
+  auto append = [&](GTLPointInt start, GTLPointInt end, GTLRectInt shape) {
+    auto& segment = segments.emplace_back();
+    segment.set_layer_idx(layer);
+    segment.set_start_point(start);
+    segment.set_end_point(end);
+    segment.set_shape(shape);
+  };
+  append({2000, 1000}, {2000, 1205}, {1900, 900, 2100, 1305});
+  append({2000, 1205}, {3000, 1205}, {flush ? 2000 : 1900, 1105, 3100, 1305});
+  RCXI.runRCX();
+
+  auto& rc = db.get_rc_data();
+  const auto& resistance = rc.get_corner_net_resistance_list({0, 0});
+  require(resistance.size() == 3, "jog lost a resistive leg");
+  requireNear(resistance[1], .12 * .205 / .2);
+  require(rc.get_merged_coupling_capacitance_map().empty(), "jog produced self coupling");
+  const auto& ground = rc.get_corner_net_ground_capacitance_list({0, 0});
+  // The same metal contour must give the same capacitance with flush ends.
+  requireNear(ground.at(0), 1.2);
+  requireNear(ground.at(1), .405);
+  requireNear(ground.at(2), 1.2);
+  RCXI.destroyRCX();
 }
 
 void checkMergedRouteLoop()
@@ -444,10 +523,14 @@ int main(int argc, char** argv)
       checkTouchingRoutes();
       checkDuplicateContacts();
       checkMergedRouteLoop();
+    } else if (scenario == "grid_same_net_jog" || scenario == "grid_flush_jog") {
+      checkSameNetJog(scenario == "grid_flush_jog");
+    } else if (scenario == "grid_facing_walls") {
+      checkFacingWalls();
     } else if (scenario == "grid_partitioned_etch") {
       checkPartitionedCapacitance();
     } else if (scenario == "grid_capacitive_etch" || scenario == "grid_invalid_resistive_etch"
-               || scenario == "grid_invalid_capacitive_width" || scenario == "grid_invalid_capacitive_gap"
+               || scenario == "grid_invalid_capacitive_width" || scenario == "grid_closed_capacitive_gap"
                || scenario == "grid_expanding_resistive_etch" || scenario == "grid_scaled_geometry" || scenario == "grid_invalid_taper") {
       checkGridGeometry(scenario);
     } else if (scenario.starts_with("captab_")) {
