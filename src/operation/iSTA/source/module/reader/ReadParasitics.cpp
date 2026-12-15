@@ -5,10 +5,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "Logger.hpp"
@@ -18,6 +20,13 @@
 #include "spef/SpefParser.hh"
 
 namespace ista {
+namespace {
+const std::string& resolveNodeAlias(const std::string& node_name, const std::unordered_map<std::string, std::string>& node_aliases)
+{
+  const auto it = node_aliases.find(node_name);
+  return it != node_aliases.end() ? it->second : node_name;
+}
+}  // namespace
 
 void ReadParasitics::read()
 {
@@ -39,27 +48,40 @@ void ReadParasitics::read()
 
 void ReadParasitics::readNet(spef::Net& spef_net)
 {
-  std::string net_name = spef_net.name;
-  if (!_network.nets().contains(net_name)) {
+  const auto resolveNetName = [&](const std::string& candidate) -> std::optional<std::string> {
+    if (_network.nets().contains(candidate)) {
+      return candidate;
+    }
     // A top-level assign may be linked under its internal wire name while
     // extraction names the same connection after the port. Resolve only an
     // actual port alias, then validate every extracted terminal below.
-    const auto port = _network.pins().find(net_name);
-    if (port != _network.pins().end() && port->second.get_is_port())
-      net_name = port->second.get_net_name();
+    const auto port = _network.pins().find(candidate);
+    if (port != _network.pins().end() && port->second.get_is_port()) {
+      return port->second.get_net_name();
+    }
+    return std::nullopt;
+  };
+  std::string net_name = spef_net.name;
+  if (auto resolved = resolveNetName(net_name)) {
+    net_name = std::move(*resolved);
+  } else if (net_name.find('\\') != std::string::npos) {
+    if (auto resolved = resolveNetName(spef::removeEscapes(net_name))) {
+      net_name = std::move(*resolved);
+    }
   }
+  NodeAliasMap node_aliases;
   // An ECO can leave the old extracted terminals in SPEF. Those nodes must
   // not replace the loads of the linked netlist or become a fictitious RC tree.
-  if (!connectionsMatch(spef_net, net_name))
+  if (!connectionsMatch(spef_net, net_name, node_aliases))
     return;
   ParasiticNet parasitic_net;
   parasitic_net.set_net_name(net_name);
   parasitic_net.set_lumped_capacitance(readCapacitance(spef_net.lcap));
   for (spef::ConnEntry& spef_conn : spef_net.conns) {
-    readConnection(parasitic_net, spef_conn);
+    readConnection(parasitic_net, spef_conn, node_aliases);
   }
   for (spef::ResCap& spef_res : spef_net.ress) {
-    readResistance(parasitic_net, spef_res);
+    readResistance(parasitic_net, spef_res, node_aliases);
   }
   // On ip2 `_07829_` (`_11805_`/MUX4X1P4H7R driving `_11807_`/AOI22X0P5H7R) the
   // driver cell's own output-to-input coupling (`Y | S1` = 0.062109 fF) is
@@ -105,7 +127,7 @@ void ReadParasitics::readNet(spef::Net& spef_net)
     }
   }
   for (spef::ResCap& spef_cap : spef_net.caps) {
-    readCapacitance(parasitic_net, spef_cap, driver_instance, driver_pin);
+    readCapacitance(parasitic_net, spef_cap, driver_instance, driver_pin, node_aliases);
   }
   // The U-2022.12 model normalizes extracted nodes to at least 1 zF.
   // Apply this in pF after duplicate CAP entries have been summed, including
@@ -117,7 +139,7 @@ void ReadParasitics::readNet(spef::Net& spef_net)
   _parasitics.nets()[parasitic_net.get_net_name()] = parasitic_net;
 }
 
-bool ReadParasitics::connectionsMatch(const spef::Net& net, const std::string& net_name) const
+bool ReadParasitics::connectionsMatch(const spef::Net& net, const std::string& net_name, NodeAliasMap& node_aliases) const
 {
   const auto found = _network.nets().find(net_name);
   if (found == _network.nets().end()) {
@@ -126,46 +148,62 @@ bool ReadParasitics::connectionsMatch(const spef::Net& net, const std::string& n
   }
   const auto& pins = found->second.get_pin_name_list();
   const std::unordered_set<std::string_view> pin_names(pins.begin(), pins.end());
+  const auto matches = [&](const std::string& name) {
+    if (pin_names.contains(name))
+      return true;
+    const auto boundary = _network.hierarchyPins().find(name);
+    return boundary != _network.hierarchyPins().end() && boundary->second.error.empty() && boundary->second.net == net_name;
+  };
+  const auto tryMatch = [&](std::string candidate) -> std::optional<std::string> {
+    if (matches(candidate)) {
+      return candidate;
+    }
+    // Only replace an instance/pin separator, preserving hierarchy separators.
+    for (auto slash = candidate.rfind('/'); slash != std::string::npos; slash = slash == 0 ? std::string::npos : candidate.rfind('/', slash - 1)) {
+      candidate[slash] = ':';
+      if (matches(candidate)) {
+        return candidate;
+      }
+      candidate[slash] = '/';
+    }
+    return std::nullopt;
+  };
   for (const auto& connection : net.conns) {
     if (connection.conn_direction == spef::ConnectionDirection::kInternal)
       continue;  // *N entries describe wire geometry, not netlist terminals.
-    const auto matches = [&](const std::string& name) {
-      if (pin_names.contains(name))
-        return true;
-      const auto boundary = _network.hierarchyPins().find(name);
-      return boundary != _network.hierarchyPins().end() && boundary->second.error.empty() && boundary->second.net == net_name;
-    };
-    std::string name = connection.pin_port_name;
-    bool matched = matches(name);
-    // Only replace an instance/pin separator, preserving hierarchy separators.
-    for (auto slash = name.rfind('/'); !matched && slash != std::string::npos; slash = slash == 0 ? std::string::npos : name.rfind('/', slash - 1)) {
-      name[slash] = ':';
-      matched = matches(name);
-      name[slash] = '/';
+    const std::string& raw = connection.pin_port_name;
+    if (tryMatch(raw).has_value()) {
+      continue;
     }
-    if (!matched) {
-      STALOG.warn(Loc::current(), "Ignoring stale SPEF net ", net.name, ": terminal ", connection.pin_port_name,
-                  " is not connected in the timing network; retaining netlist pin/port loads");
-      return false;
+    if (raw.find('\\') != std::string::npos) {
+      if (auto resolved = tryMatch(spef::removeEscapes(raw))) {
+        node_aliases.emplace(raw, std::move(*resolved));
+        continue;
+      }
     }
+    STALOG.warn(Loc::current(), "Ignoring stale SPEF net ", net.name, ": terminal ", raw,
+                " is not connected in the timing network; retaining netlist pin/port loads");
+    return false;
   }
   return true;
 }
 
-void ReadParasitics::readConnection(ParasiticNet& parasitic_net, spef::ConnEntry& spef_conn)
+void ReadParasitics::readConnection(ParasiticNet& parasitic_net, spef::ConnEntry& spef_conn, const NodeAliasMap& node_aliases)
 {
-  ParasiticNode& parasitic_node = ensureNode(parasitic_net, spef_conn.pin_port_name);
+  ParasiticNode& parasitic_node = ensureNode(parasitic_net, resolveNodeAlias(spef_conn.pin_port_name, node_aliases));
   parasitic_node.set_x(spef_conn.coordinate.x);
   parasitic_node.set_y(spef_conn.coordinate.y);
 }
 
-void ReadParasitics::readCapacitance(ParasiticNet& parasitic_net, spef::ResCap& spef_cap, const std::string& driver_instance,
-                                    const std::string& driver_pin)
+void ReadParasitics::readCapacitance(ParasiticNet& parasitic_net, spef::ResCap& spef_cap, const std::string& driver_instance, const std::string& driver_pin,
+                                     const NodeAliasMap& node_aliases)
 {
+  const std::string& node1 = resolveNodeAlias(spef_cap.node1, node_aliases);
+  const std::string& node2 = spef_cap.node2.empty() ? spef_cap.node2 : resolveNodeAlias(spef_cap.node2, node_aliases);
   double capacitance = readCapacitance(spef_cap.res_or_cap);
   // Skip a coupling whose endpoints both belong to the driving cell: it is an
   // intra-cell effect already modelled by the liberty tables.
-  if (!driver_instance.empty() && !spef_cap.node2.empty()) {
+  if (!driver_instance.empty() && !node2.empty()) {
     const auto instanceOf = [](const std::string& node) -> std::string {
       const auto colon = node.rfind(':');
       return colon == std::string::npos ? std::string() : node.substr(0, colon);
@@ -173,37 +211,39 @@ void ReadParasitics::readCapacitance(ParasiticNet& parasitic_net, spef::ResCap& 
     // Only the driver's own output-to-input coupling is an intra-cell effect.
     // Receiver input-to-input coupling stays in the wire capacitance.
     static const char* dc = std::getenv("ISTA_DUMP_DRIVER_CC");
-    const bool both_driver = instanceOf(spef_cap.node1) == driver_instance && instanceOf(spef_cap.node2) == driver_instance;
+    const bool both_driver = instanceOf(node1) == driver_instance && instanceOf(node2) == driver_instance;
     if (dc != nullptr && both_driver) {
       if (FILE* f = std::fopen(dc, "a"); f != nullptr) {
-        std::fprintf(f, "CC,%s|%s,%.9f,drv=%s\n", spef_cap.node1.c_str(), spef_cap.node2.c_str(), capacitance, driver_pin.c_str());
+        std::fprintf(f, "CC,%s|%s,%.9f,drv=%s\n", node1.c_str(), node2.c_str(), capacitance, driver_pin.c_str());
         std::fclose(f);
       }
     }
-    if (both_driver && (spef_cap.node1 == driver_pin || spef_cap.node2 == driver_pin))
+    if (both_driver && (node1 == driver_pin || node2 == driver_pin))
       return;
   }
-  ParasiticNode& parasitic_node = ensureNode(parasitic_net, spef_cap.node1);
+  ParasiticNode& parasitic_node = ensureNode(parasitic_net, node1);
   parasitic_node.set_capacitance(parasitic_node.get_capacitance() + capacitance);
 
-  if (spef_cap.node2.empty()) {
+  if (node2.empty()) {
     return;
   }
-  if (parasitic_net.get_node_map().count(spef_cap.node2) > 0) {
-    ParasiticNode& coupled_node = parasitic_net.get_node_map()[spef_cap.node2];
+  if (parasitic_net.get_node_map().count(node2) > 0) {
+    ParasiticNode& coupled_node = parasitic_net.get_node_map()[node2];
     coupled_node.set_capacitance(coupled_node.get_capacitance() + capacitance);
   }
 }
 
-void ReadParasitics::readResistance(ParasiticNet& parasitic_net, spef::ResCap& spef_res)
+void ReadParasitics::readResistance(ParasiticNet& parasitic_net, spef::ResCap& spef_res, const NodeAliasMap& node_aliases)
 {
+  const std::string& source_node = resolveNodeAlias(spef_res.node1, node_aliases);
+  const std::string& sink_node = resolveNodeAlias(spef_res.node2, node_aliases);
   ParasiticResistor parasitic_resistor;
-  parasitic_resistor.set_source_node(spef_res.node1);
-  parasitic_resistor.set_sink_node(spef_res.node2);
+  parasitic_resistor.set_source_node(source_node);
+  parasitic_resistor.set_sink_node(sink_node);
   parasitic_resistor.set_resistance(readResistance(spef_res.res_or_cap));
   parasitic_net.get_resistor_list().push_back(parasitic_resistor);
-  ensureNode(parasitic_net, spef_res.node1);
-  ensureNode(parasitic_net, spef_res.node2);
+  ensureNode(parasitic_net, source_node);
+  ensureNode(parasitic_net, sink_node);
 }
 
 double ReadParasitics::readCapacitance(double spef_capacitance)
