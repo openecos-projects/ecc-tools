@@ -17,6 +17,7 @@
 
 #include "DRCInterface.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -140,6 +141,25 @@ int32_t DRCInterface::getClusterPitch()
   return DRCDM.getOnlyPitch();
 }
 
+std::vector<int32_t> DRCInterface::getEnvOnlyRoutingLayers()
+{
+  auto& database = DRCDM.getDatabase();
+  const auto& enabled = database.get_exist_rule_set();
+  std::vector<int32_t> layers;
+  for (auto& layer : database.get_routing_layer_list()) {
+    const auto& step = layer.get_min_step_rule();
+    const auto& notch = layer.get_notch_spacing_rule();
+    if ((enabled.contains(ViolationType::kCornerFillSpacing) && layer.get_corner_fill_spacing_rule().has_corner_fill)
+        || (enabled.contains(ViolationType::kCornerSpacing) && !layer.get_corner_spacing_rule_list().empty())
+        || (enabled.contains(ViolationType::kMinHole) && layer.get_min_hole_rule().min_hole_area > 0)
+        || (enabled.contains(ViolationType::kMinStep) && (step.min_step > 0 || step.lef58_min_step > 0))
+        || (enabled.contains(ViolationType::kNotchSpacing) && notch.notch_spacing > 0 && notch.notch_length > 0)) {
+      layers.push_back(layer.get_layer_idx());
+    }
+  }
+  return layers;
+}
+
 std::vector<ids::Violation> DRCInterface::getViolationList(const std::vector<ids::Shape>& ids_env_shape_list,
                                                            const std::vector<ids::Shape>& ids_result_shape_list,
                                                            const std::set<std::string>& ids_check_type_set,
@@ -147,10 +167,13 @@ std::vector<ids::Violation> DRCInterface::getViolationList(const std::vector<ids
                                                            bool check_default_macro)
 {
   std::shared_ptr<std::vector<DRCShape>> shared_env_shapes;
-  if (options && options->env_cache_key != 0 && options->cluster_cache) {
-    const auto& previous = *options->cluster_cache;
-    if (previous && previous->get_env_cache_key() == options->env_cache_key && previous->get_database_revision() == DRCDM.getDatabaseRevision()) {
-      shared_env_shapes = previous->get_shared_env_shapes();
+  if (options && options->env_cache_key != 0) {
+    for (const auto* source : {static_cast<const ids::RVClusterCache*>(options->cluster_cache), options->env_cluster_cache}) {
+      if (source && *source && (*source)->get_env_cache_key() == options->env_cache_key
+          && (*source)->get_database_revision() == DRCDM.getDatabaseRevision() && (*source)->get_shared_env_shapes()) {
+        shared_env_shapes = (*source)->get_shared_env_shapes();
+        break;
+      }
     }
   }
   const bool allow_parallel = !omp_in_parallel() && (!options || options->max_threads != 1);
@@ -195,24 +218,63 @@ std::vector<Violation> DRCInterface::getMacroViolationList(const std::vector<DRC
 {
   const auto& macro_obs_list = DRCDM.getDatabase().get_macro_obs_list();
   const auto& indexes = DRCDM.getMacroObsLayerIndexes();
-  std::map<DataManager::MacroObsLayerId, std::vector<const DRCShape*>> shapes_by_macro_layer;
-
-  // Feed each macro layer its candidates in result-shape order.
-  for (const DRCShape& shape : drc_result_shape_list) {
-    auto index_it = indexes.find({shape.get_is_routing(), shape.get_layer_idx()});
-    if (index_it == indexes.end()) {
-      continue;
+  if (indexes.empty()) {
+    return {};
+  }
+  std::array<std::vector<const DataManager::MacroObsLayerRTree*>, 2> layer_indexes;
+  for (const auto& [layer, index] : indexes) {
+    const auto [is_routing, layer_idx] = layer;
+    if (layer_idx >= 0) {
+      auto& by_layer = layer_indexes[is_routing];
+      by_layer.resize(static_cast<size_t>(layer_idx) + 1);
+      by_layer[layer_idx] = &index;
     }
-    const auto& index = index_it->second;
-    const auto query_rect = DataManager::getMacroObsIndexBox(shape.get_rect());
-    for (auto it = index.qbegin(bgi::intersects(query_rect)); it != index.qend(); ++it) {
-      const auto& [macro_idx, obs_layer_idx] = it->second;
-      const MacroObsLayer& obs_layer = macro_obs_list[macro_idx].obs_layer_list[obs_layer_idx];
-      const PlanarRect check_rect = DRCUTIL.getEnlargedRect(obs_layer.bounding_box, obs_layer.min_spacing);
-      if (DRCUTIL.isClosedOverlap(check_rect, shape.get_rect())) {
-        shapes_by_macro_layer[it->second].push_back(&shape);
+  }
+
+  using MacroLayerShapes = std::map<DataManager::MacroObsLayerId, std::vector<const DRCShape*>>;
+  const auto collect = [&](size_t begin, size_t end, MacroLayerShapes& buckets) {
+    for (size_t i = begin; i < end; ++i) {
+      const DRCShape& shape = drc_result_shape_list[i];
+      const auto& by_layer = layer_indexes[shape.get_is_routing()];
+      const auto layer = static_cast<size_t>(shape.get_layer_idx());
+      if (layer >= by_layer.size() || !by_layer[layer]) {
+        continue;
+      }
+      const auto& index = *by_layer[layer];
+      const auto query_rect = DataManager::getMacroObsIndexBox(shape.get_rect());
+      for (auto it = index.qbegin(bgi::intersects(query_rect)); it != index.qend(); ++it) {
+        const auto& [macro_idx, obs_layer_idx] = it->second;
+        const MacroObsLayer& obs_layer = macro_obs_list[macro_idx].obs_layer_list[obs_layer_idx];
+        const PlanarRect check_rect = DRCUTIL.getEnlargedRect(obs_layer.bounding_box, obs_layer.min_spacing);
+        if (DRCUTIL.isClosedOverlap(check_rect, shape.get_rect())) {
+          buckets[it->second].push_back(&shape);
+        }
       }
     }
+  };
+  MacroLayerShapes shapes_by_macro_layer;
+  const size_t shape_count = drc_result_shape_list.size();
+  if (allow_parallel && shape_count >= 16384 && max_threads > 1) {
+    const int chunks = static_cast<int>(std::min<size_t>(max_threads, shape_count / 8192));
+    std::vector<MacroLayerShapes> chunk_buckets(chunks);
+#pragma omp parallel for schedule(static) num_threads(chunks)
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+      collect(shape_count * chunk / chunks, shape_count * (chunk + 1) / chunks, chunk_buckets[chunk]);
+    }
+    shapes_by_macro_layer = std::move(chunk_buckets.front());
+    for (int chunk = 1; chunk < chunks; ++chunk) {
+      for (auto& [id, shapes] : chunk_buckets[chunk]) {
+        auto [entry, inserted] = shapes_by_macro_layer.try_emplace(id, std::move(shapes));
+        if (!inserted) {
+          entry->second.insert(entry->second.end(), shapes.begin(), shapes.end());
+        }
+      }
+    }
+  } else {
+    collect(0, shape_count, shapes_by_macro_layer);
+  }
+  if (shapes_by_macro_layer.empty()) {
+    return {};
   }
 
   struct MacroLayerCheck

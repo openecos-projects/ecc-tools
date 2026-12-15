@@ -338,7 +338,7 @@ void testDRCCallbackIndirectRollback()
       expected_modified.erase(nearby);
       return {{nearby}};
     };
-    const auto stats = SpacingOptimizer::optimizeDetailedRoutes({rule()}, {}, frozen, routes, {}, check);
+    const auto stats = SpacingOptimizer::optimizeDetailedRoutes({rule()}, {}, frozen, routes, SpacingOptimizerConfig{.max_drc_rollback_iterations = 4}, check);
     if (unresolved_pass == 0) {
       require(calls == 2 && stats.drc_rollback_nets == 1 && stats.modified_nets == 4, "A clean second check must preserve the other four edits");
       require(std::ranges::equal(routes.at(2), original.at(2), sameWire), "The nearby edit must be restored");
@@ -807,7 +807,9 @@ void testStageResume()
   };
   check_invalid("gr_refine", "basegr", "ECC_RT_STOP_AFTER precedes ECC_RT_RESUME_FROM");
   check_invalid("gr", "pa", "ECC_RT_STOP_AFTER precedes ECC_RT_RESUME_FROM");
-  check_invalid("basegr", "", "ECC_RT_RESUME_FROM requires ECC_RT_CHECKPOINT_DIR and a stage of gr, gr_refine, ta, dr, or so");
+  check_invalid("basegr", "",
+                "ECC_RT_RESUME_FROM requires ECC_RT_CHECKPOINT_DIR and a stage of gr, gr_refine, ta, dr, dr_iter2, dr_middleclean, "
+                "dr_middleclean_after, dr_prerepair, dr_finalclean, dr_residual, dr_postclean, or so");
 
   const auto basegr = temp.path / "basegr";
   const auto checkpoints = basegr / "checkpoints";

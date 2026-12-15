@@ -41,6 +41,8 @@ struct SpacingOptimizerConfig
   double jog_penalty_weight = 0.65;
   bool enable_drc_rollback = true;
   bool skip_existing_violation_nets = true;
+  int32_t max_drc_rollback_iterations = 32;
+  bool freeze_clock_nets = true;
 };
 
 struct SpacingOptimizerStats
@@ -82,6 +84,8 @@ struct SpacingLayerRule
   PlanarRect die_rect;
   // A supplied callback must support concurrent reads on different layers.
   std::function<int32_t(int32_t)> prl_spacing_for_width;
+  int32_t cut_grid_origin = 0;
+  int32_t cut_grid_step = 0;
 };
 
 struct SpacingStaticObstacle
@@ -113,5 +117,4 @@ class SpacingOptimizer
   SpacingOptimizer(const SpacingOptimizer&) = delete;
   SpacingOptimizer& operator=(const SpacingOptimizer&) = delete;
 };
-
 }

@@ -59,9 +59,13 @@ class RuleValidator
   void verifyRVModel(RVModel& rv_model, RVModel* previous, const ids::VerificationOptions* options);
   void buildRVCluster(RVCluster& rv_cluster, const ids::RuleRegionFilter<PlanarRect>* filter, bool env_already_filtered);
   bool needVerifying(RVCluster& rv_cluster);
-  std::optional<RVLayerSelection> selectDirtyLayers(RVCluster& cluster, RVCluster& old);
+  std::optional<RVLayerSelection> selectColdLayers(RVCluster& cluster);
+  std::optional<RVLayerSelection> selectDirtyLayers(RVCluster& cluster, const RVCluster& old);
+  std::optional<RVLayerSelection> expandLayerSelection(RVCluster& cluster, RVLayerSelection selection, uint64_t routing_layers,
+                                                       uint64_t cut_layers, uint64_t old_cut_layers);
   void buildViolationList(RVCluster& rv_cluster, const ids::VerificationOptions* options, const RVCluster* old = nullptr,
-                          const RVLayerSelection* selection = nullptr);
+                          const RVLayerSelection* selection = nullptr, const RVLayerSelection* dirty_selection = nullptr,
+                          bool exact_check_types = true);
   void prepareRVCluster(RVCluster& rv_cluster, const ids::VerificationOptions* options, const RVLayerSelection* selection);
   void verifyRVCluster(RVCluster& rv_cluster, CachedViolations* cached, const RVLayerSelection* selection);
   void verifyAdjacentCutSpacing(RVCluster& rv_cluster);

@@ -17,7 +17,9 @@
 #include "DataManager.hpp"
 
 #include <array>
+#include <boost/iterator/function_output_iterator.hpp>
 #include <cstdlib>
+#include <numeric>
 
 #include "Monitor.hpp"
 #include "RTHeader.hpp"
@@ -78,15 +80,252 @@ void DataManager::output()
 
 #if 1  // 更新Database
 
+namespace {
+
+struct CutGaps
+{
+  CutGaps(const PlanarRect& a, const PlanarRect& b)
+      : x(std::max(b.get_ll_x() - a.get_ur_x(), a.get_ll_x() - b.get_ur_x())),
+        y(std::max(b.get_ll_y() - a.get_ur_y(), a.get_ll_y() - b.get_ur_y()))
+  {
+  }
+  bool overlap() const { return x <= 0 && y <= 0; }
+  bool closerThan(int32_t spacing) const
+  {
+    const int64_t dx = std::max(x, 0);
+    const int64_t dy = std::max(y, 0);
+    return spacing > 0 && dx * dx + dy * dy < int64_t{spacing} * spacing;
+  }
+  bool inPrlWindow(int32_t extension, int32_t spacing) const
+  {
+    return spacing > 0 && ((x < extension && y < spacing) || (y < extension && x < spacing));
+  }
+  int32_t x;
+  int32_t y;
+};
+
+int32_t fixedCutEOLReach(const CutLayer& layer)
+{
+  return std::max({layer.get_curr_eol_spacing(), layer.get_curr_eol_prl_spacing(), std::abs(layer.get_curr_eol_prl())});
+}
+
+// Resolve CutEOLSpacing against fixed metal context via iDRC.
+bool violatesFixedCutEOL(const Database& db, int32_t net_idx, const PlanarCoord& coord, const ViaMaster& via, const PlanarRect& cut,
+                         int32_t obs_net, const PlanarRect& obs)
+{
+  const auto& upper = via.get_above_enclosure();
+  const int32_t layer = upper.get_layer_idx();
+  const int32_t cut_layer = via.get_cut_layer_idx();
+  const LayerRect enclosure(RTUTIL.getOffsetRect(upper, coord), layer);
+  const auto& trees = db.get_type_layer_fixed_rect_rtree_map()[true];
+  const auto it = trees.find(layer);
+  if (it == trees.end()) {
+    return false;
+  }
+  std::vector<ids::Shape> env;
+  const int32_t reach = std::max(db.get_detection_distance(), fixedCutEOLReach(db.get_cut_layer_list()[cut_layer]));
+  const auto query = RTUTIL.convertToBGRectInt(RTUTIL.getEnlargedRect(RTUTIL.getBoundingBox({enclosure, obs}), reach));
+  for (auto hit = it->second.qbegin(bgi::intersects(query)); hit != it->second.qend(); ++hit) {
+    env.push_back(RTI.getIDSShape(hit->second.first, hit->second.second->getRealLayerRect(), true));
+  }
+  if (env.empty()) {
+    return false;
+  }
+  env.push_back(RTI.getIDSShape(obs_net, LayerRect(obs, cut_layer), false));
+  const std::vector<ids::Shape> shapes{RTI.getIDSShape(net_idx, enclosure, true), RTI.getIDSShape(net_idx, LayerRect(cut, cut_layer), false)};
+  ids::VerificationOptions options;
+  options.max_threads = 1;
+  return !RTI.getViolationList(env, shapes, {ViolationType::kCutEOLSpacing}, {}, &options).empty();
+}
+
+}  // namespace
+
+bool DataManager::hasFixedCutObstacleConflict(int32_t net_idx, const PlanarCoord& coord, const ViaMaster& via) const
+{
+  if (via.get_cut_shape_list().empty() || !hasFixedCuts()) {
+    return false;
+  }
+  const int32_t idx = via.get_cut_layer_idx();
+  const auto& layers = _database.get_cut_layer_list();
+  if (idx < 0 || static_cast<size_t>(idx) >= layers.size()) {
+    return false;
+  }
+  const CutLayer& layer = layers[idx];
+  const auto& trees = _database.get_type_layer_fixed_rect_rtree_map()[false];
+  const auto same = trees.find(idx);
+  const int32_t radius = std::max({layer.get_curr_spacing(), layer.get_curr_prl(), layer.get_curr_prl_spacing(), fixedCutEOLReach(layer)});
+  for (const PlanarRect& shape : via.get_cut_shape_list()) {
+    const PlanarRect cut = RTUTIL.getOffsetRect(shape, coord);
+    const auto conflicts = [&](const Database::FixedRectRTree& tree, int32_t reach, const auto& test) {
+      const auto query = RTUTIL.convertToBGRectInt(RTUTIL.getEnlargedRect(cut, reach));
+      bool found = false;
+      tree.query(bgi::intersects(query), boost::make_function_output_iterator([&](const Database::FixedRectRTree::value_type& hit) {
+        const int32_t obs_net = hit.second.first;
+        if (!found) {
+          const auto& box = hit.first;
+          const PlanarRect obs(box.min_corner().x(), box.min_corner().y(), box.max_corner().x(), box.max_corner().y());
+          found = test(obs_net, obs, CutGaps(cut, obs));
+        }
+      }));
+      return found;
+    };
+    const auto same_layer = [&](int32_t obs_net, const PlanarRect& obs, const CutGaps& gap) {
+      if (obs_net == net_idx) {
+        return gap.overlap() && cut != obs;
+      }
+      if (gap.overlap() || gap.closerThan(layer.get_curr_spacing()) || gap.inPrlWindow(layer.get_curr_prl(), layer.get_curr_prl_spacing())) {
+        return true;
+      }
+      return obs_net >= 0 && (gap.closerThan(layer.get_curr_eol_spacing())
+                              || gap.inPrlWindow(std::abs(layer.get_curr_eol_prl()), layer.get_curr_eol_prl_spacing()))
+             && violatesFixedCutEOL(_database, net_idx, coord, via, cut, obs_net, obs);
+    };
+    if (same != trees.end() && conflicts(same->second, radius, same_layer)) {
+      return true;
+    }
+    const auto adjacent = [&](int32_t other, int32_t spacing, int32_t prl, int32_t prl_spacing) {
+      const int32_t reach = std::max(spacing, prl_spacing);
+      if (reach <= 0) {
+        return false;
+      }
+      const auto tree = trees.find(other);
+      if (tree == trees.end()) {
+        return false;
+      }
+      return conflicts(tree->second, reach, [&](int32_t obs_net, const PlanarRect& obs, const CutGaps& gap) {
+        if (obs_net == net_idx || gap.overlap()) {
+          return false;
+        }
+        const int32_t parallel = std::max(std::min(cut.get_ur_x(), obs.get_ur_x()) - std::max(cut.get_ll_x(), obs.get_ll_x()),
+                                          std::min(cut.get_ur_y(), obs.get_ur_y()) - std::max(cut.get_ll_y(), obs.get_ll_y()));
+        return gap.closerThan(parallel > -prl ? prl_spacing : spacing);
+      });
+    };
+    if (adjacent(idx - 1, layer.get_below_spacing(), layer.get_below_prl(), layer.get_below_prl_spacing())
+        || adjacent(idx + 1, layer.get_above_spacing(), layer.get_above_prl(), layer.get_above_prl_spacing())) {
+      return true;
+    }
+    if (const auto macro = _macro_cut_trees.find(idx); macro != _macro_cut_trees.end()) {
+      const auto query = RTUTIL.convertToBGRectInt(cut);
+      const auto close = [&](const MacroCutTree::value_type& hit) {
+        const auto& layer_obs = *hit.second;
+        return std::ranges::any_of(layer_obs.obs_rect_list, [&](const PlanarRect& obs) {
+          return CutGaps(cut, obs).closerThan(layer_obs.min_spacing);
+        });
+      };
+      if (macro->second.qbegin(bgi::intersects(query) && bgi::satisfies(close)) != macro->second.qend()) {
+        ids::VerificationOptions options;
+        options.max_threads = 1;
+        const std::vector<ids::Shape> result{RTI.getIDSShape(net_idx, LayerRect(cut, idx), false)};
+        const auto violations = RTI.getViolationList({}, result, {ViolationType::kMacroObsSpacing}, {}, &options, true);
+        if (std::ranges::any_of(violations, [](const Violation& v) { return v.get_violation_type() == ViolationType::kMacroObsSpacing; })) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const ViaMaster* DataManager::findViaMaster(int32_t below_layer, int32_t via_idx) const
+{
+  const auto& masters = _database.get_layer_via_master_list();
+  if (static_cast<size_t>(below_layer) >= masters.size() || static_cast<size_t>(via_idx) >= masters[below_layer].size()) {
+    return nullptr;
+  }
+  return &masters[below_layer][via_idx];
+}
+
+bool DataManager::hasFixedCutObstacleConflict(int32_t net_idx, const AccessPoint& ap, int32_t below_layer) const
+{
+  const auto& vias = ap.get_candidate_via_list();
+  bool matched = false;
+  bool any_clean = false;
+  for (const ViaMasterIdx& index : vias) {
+    if (index.get_below_layer_idx() == below_layer) {
+      matched = true;
+      if (const auto* via = findViaMaster(below_layer, index.get_via_idx()); via && !hasFixedCutObstacleConflict(net_idx, ap.get_real_coord(), *via)) {
+        any_clean = true;
+        break;
+      }
+    }
+  }
+  if (matched) {
+    return !any_clean;
+  }
+  if (!vias.empty()) {
+    return true;
+  }
+  const auto* via = findViaMaster(below_layer, 0);
+  return via && hasFixedCutObstacleConflict(net_idx, ap.get_real_coord(), *via);
+}
+
+bool DataManager::hasDefaultCutObstacleConflict(int32_t net_idx, const LayerCoord& coord) const
+{
+  const int32_t layer = coord.get_layer_idx();
+  const int32_t target = selectDefaultEscapeTargetLayer(layer, _config.bottom_routing_layer_idx, _config.top_routing_layer_idx,
+                                                        _database.get_routing_layer_list().size());
+  if (target == layer) {
+    return false;
+  }
+  const auto* via = findViaMaster(std::min(layer, target), 0);
+  return via && hasFixedCutObstacleConflict(net_idx, coord, *via);
+}
+
+bool DataManager::filterAccessPointVias(int32_t net_idx, AccessPoint& candidate) const
+{
+  if (!hasFixedCuts()) {
+    return true;
+  }
+  auto& vias = candidate.get_candidate_via_list();
+  if (!vias.empty()) {
+    std::erase_if(vias, [&](const ViaMasterIdx& index) {
+      const auto* via = findViaMaster(index.get_below_layer_idx(), index.get_via_idx());
+      return !via || hasFixedCutObstacleConflict(net_idx, candidate.get_real_coord(), *via);
+    });
+    return !vias.empty();
+  }
+
+  const int32_t layer = candidate.get_layer_idx();
+  const int32_t target = selectDefaultEscapeTargetLayer(layer, _config.bottom_routing_layer_idx, _config.top_routing_layer_idx,
+                                                        _database.get_routing_layer_list().size());
+  if (target == layer) {
+    return true;
+  }
+  const auto clean = [&](int32_t below) {
+    const auto* via = findViaMaster(below, 0);
+    return via && !hasFixedCutObstacleConflict(net_idx, candidate.get_real_coord(), *via);
+  };
+  if (layer <= _config.bottom_routing_layer_idx || layer >= _config.top_routing_layer_idx || target < layer) {
+    return clean(std::min(layer, target));
+  }
+  const bool up = clean(layer);
+  const bool down = clean(layer - 1);
+  if (up != down) {
+    vias.emplace_back(up ? layer : layer - 1, 0);
+  }
+  return up || down;
+}
+
 void DataManager::rebuildAccessPointRTree()
 {
-  std::vector<Database::AccessPointRTree::value_type> value_list;
-  for (Net& net : _database.get_net_list()) {
+  auto& nets = _database.get_net_list();
+  std::vector<size_t> offsets(nets.size() + 1);
+#pragma omp parallel for schedule(static)
+  for (size_t i = 0; i < nets.size(); ++i) {
+    offsets[i + 1] = std::ranges::count_if(nets[i].get_pin_list(), [](Pin& pin) { return pin.get_access_point().get_layer_idx() >= 0; });
+  }
+  std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+  std::vector<Database::AccessPointRTree::value_type> value_list(offsets.back());
+#pragma omp parallel for schedule(static)
+  for (size_t i = 0; i < nets.size(); ++i) {
+    Net& net = nets[i];
+    size_t next = offsets[i];
     for (Pin& pin : net.get_pin_list()) {
       AccessPoint& access_point = pin.get_access_point();
       if (access_point.get_layer_idx() >= 0) {
-        value_list.emplace_back(RTUTIL.convertToBGRectInt(PlanarRect(access_point.get_real_coord(), access_point.get_real_coord())),
-                                std::make_pair(net.get_net_idx(), &access_point));
+        const auto& coord = access_point.get_real_coord();
+        value_list[next++] = {RTUTIL.convertToBGRectInt(PlanarRect(coord, coord)), {net.get_net_idx(), &access_point}};
       }
     }
   }
@@ -632,22 +871,50 @@ void DataManager::makeRoutingLayerList()
     }
     return frequent_num;
   };
-  int32_t start_line;
-  {
-    std::vector<int32_t> start_line_list;
-    for (RoutingLayer& routing_layer : routing_layer_list) {
-      start_line_list.push_back(routing_layer.getPreferTrackGridList().front().get_start_line());
+  std::vector<int32_t> step_length_list;
+  std::vector<int32_t> preferred_starts;
+  for (RoutingLayer& routing_layer : routing_layer_list) {
+    const auto& grids = routing_layer.getPreferTrackGridList();
+    if (!grids.empty()) {
+      step_length_list.push_back(grids.front().get_step_length());
+      preferred_starts.push_back(grids.front().get_start_line());
     }
-    start_line = getFrequentNum(start_line_list);
   }
-  int32_t step_length;
-  {
-    std::vector<int32_t> step_length_list;
-    for (RoutingLayer& routing_layer : routing_layer_list) {
-      step_length_list.push_back(routing_layer.getPreferTrackGridList().front().get_step_length());
+  const int32_t step_length = getFrequentNum(step_length_list);
+  const auto phase = [step_length](int32_t start) {
+    const int32_t offset = step_length > 0 ? start % step_length : start;
+    return offset < 0 && step_length > 0 ? offset + step_length : offset;
+  };
+  std::ranges::transform(preferred_starts, preferred_starts.begin(), phase);
+  auto getStartLine = [&](Direction direction) {
+    std::vector<int32_t> matching_starts;
+    std::vector<int32_t> directional_starts;
+    std::vector<int32_t> axis_starts;
+    for (const RoutingLayer& layer : routing_layer_list) {
+      const auto& grids = direction == Direction::kVertical ? layer.getXTrackGridList() : layer.getYTrackGridList();
+      if (grids.empty()) {
+        continue;
+      }
+      const ScaleGrid& grid = grids.front();
+      const int32_t start = phase(grid.get_start_line());
+      axis_starts.push_back(start);
+      if (layer.get_prefer_direction() == direction) {
+        directional_starts.push_back(start);
+        if (grid.get_step_length() == step_length) {
+          matching_starts.push_back(start);
+        }
+      }
     }
-    step_length = getFrequentNum(step_length_list);
-  }
+    if (!matching_starts.empty()) {
+      return getFrequentNum(matching_starts);
+    }
+    if (!directional_starts.empty()) {
+      return getFrequentNum(directional_starts);
+    }
+    return getFrequentNum(axis_starts.empty() ? preferred_starts : axis_starts);
+  };
+  const int32_t x_start_line = getStartLine(Direction::kVertical);
+  const int32_t y_start_line = getStartLine(Direction::kHorizontal);
   auto getScaleGrid = [](int32_t real_ll_scale, int32_t real_ur_scale, int32_t start_line, int32_t step_length) {
     while (start_line < step_length) {
       start_line += step_length;
@@ -672,8 +939,8 @@ void DataManager::makeRoutingLayerList()
   };
   ScaleAxis track_axis;
   {
-    track_axis.set_x_grid_list({getScaleGrid(die.get_real_ll_x(), die.get_real_ur_x(), start_line, step_length)});
-    track_axis.set_y_grid_list({getScaleGrid(die.get_real_ll_y(), die.get_real_ur_y(), start_line, step_length)});
+    track_axis.set_x_grid_list({getScaleGrid(die.get_real_ll_x(), die.get_real_ur_x(), x_start_line, step_length)});
+    track_axis.set_y_grid_list({getScaleGrid(die.get_real_ll_y(), die.get_real_ur_y(), y_start_line, step_length)});
   }
   for (RoutingLayer& routing_layer : routing_layer_list) {
     routing_layer.set_track_axis(track_axis);
@@ -950,6 +1217,15 @@ void DataManager::checkMacroList()
 void DataManager::buildMacroObsList()
 {
   transMacroObsList();
+  _macro_cut_trees.clear();
+  for (const auto& macro : _database.get_macro_obs_list()) {
+    for (const auto& layer : macro.obs_layer_list) {
+      if (!layer.is_routing && layer.min_spacing > 0) {
+        const auto bounds = RTUTIL.getEnlargedRect(layer.bounding_box, layer.min_spacing);
+        _macro_cut_trees[layer.layer_idx].insert({RTUTIL.convertToBGRectInt(bounds), &layer});
+      }
+    }
+  }
 }
 
 void DataManager::transMacroObsList()
@@ -1033,20 +1309,22 @@ void DataManager::makeLayerViaMasterList()
     size_t horizontal_count = 0;
     size_t vertical_count = 0;
     size_t default_count = 0;
+    if (const auto bottom_idb_layer_id = _database.findRoutingIDBLayerId(0)) {
 #pragma omp parallel for schedule(static) reduction(+ : horizontal_count, vertical_count, default_count)
-    for (Net& net : net_list) {
-      for (Pin& pin : net.get_pin_list()) {
-        for (const EXTLayerRect& routing_shape : pin.get_routing_shape_list()) {
-          if (routing_shape.get_layer_idx() != 0) {
-            continue;
-          }
-          const Direction direction = routing_shape.get_real_rect().getRectDirection(default_direction);
-          if (direction == Direction::kHorizontal) {
-            ++horizontal_count;
-          } else if (direction == Direction::kVertical) {
-            ++vertical_count;
-          } else {
-            ++default_count;
+      for (Net& net : net_list) {
+        for (Pin& pin : net.get_pin_list()) {
+          for (const EXTLayerRect& routing_shape : pin.get_routing_shape_list()) {
+            if (routing_shape.get_layer_idx() != *bottom_idb_layer_id) {
+              continue;
+            }
+            const Direction direction = routing_shape.get_real_rect().getRectDirection(default_direction);
+            if (direction == Direction::kHorizontal) {
+              ++horizontal_count;
+            } else if (direction == Direction::kVertical) {
+              ++vertical_count;
+            } else {
+              ++default_count;
+            }
           }
         }
       }
@@ -1380,9 +1658,22 @@ void DataManager::buildFixRectMap()
 
   // Give each source chunk a disjoint slice of each layer's packed input.
   std::vector<std::vector<size_t>> offsets(chunk_count, std::vector<size_t>(bucket_count));
+  std::vector<std::vector<bool>> worker_has_cut_pin(omp_get_max_threads(), std::vector<bool>(cut_layer_count));
 #pragma omp parallel for schedule(dynamic, 1)
   for (size_t chunk = 0; chunk < chunk_count; ++chunk) {
-    visit_chunk(chunk, [&](size_t bucket, int32_t, EXTLayerRect&, const PlanarRect&) { ++offsets[chunk][bucket]; });
+    visit_chunk(chunk, [&](size_t bucket, int32_t net_idx, EXTLayerRect&, const PlanarRect&) {
+      ++offsets[chunk][bucket];
+      if (bucket < cut_layer_count && net_idx >= 0) {
+        worker_has_cut_pin[omp_get_thread_num()][bucket] = true;
+      }
+    });
+  }
+  auto& cut_layer_has_fixed_pin = _database.get_cut_layer_has_fixed_pin();
+  cut_layer_has_fixed_pin.assign(cut_layer_count, false);
+  for (const auto& worker : worker_has_cut_pin) {
+    for (size_t cut = 0; cut < cut_layer_count; ++cut) {
+      cut_layer_has_fixed_pin[cut] = cut_layer_has_fixed_pin[cut] || worker[cut];
+    }
   }
   std::vector<size_t> totals(bucket_count);
   for (auto& chunk_offsets : offsets) {
@@ -1662,6 +1953,7 @@ void DataManager::releaseAfterDR()
 void DataManager::releaseAfterVR()
 {
   releaseAfterDR();
+  _macro_cut_trees.clear();
   for (auto& layer_trees : _database.get_type_layer_fixed_rect_rtree_map()) {
     layer_trees.clear();
   }
