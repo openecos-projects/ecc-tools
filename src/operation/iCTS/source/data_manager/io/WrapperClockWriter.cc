@@ -43,6 +43,10 @@
 #include "IdbTerm.h"
 #include "Logger.hh"
 #include "Wrapper.hh"
+#include "adapter/fast_sta/state/FastSTATypes.hh"
+#include "boost/geometry/geometries/box.hpp"
+#include "boost/geometry/geometries/point.hpp"
+#include "boost/geometry/index/rtree.hpp"
 #include "design/CellPlacement.hh"
 #include "design/Clock.hh"
 #include "design/ClockDAG.hh"
@@ -54,6 +58,120 @@
 
 namespace icts {
 namespace {
+
+// FastSTA's layered tree has one rectilinear leg or adjacent-layer via per edge.
+// Stage complete ordinary wires separately so failed edits never own the trunk.
+auto stageClockWire(idb::IdbLayout& layout, const ClockWireTechnology& technology, const FastStaParasiticNetFact& route,
+                    idb::IdbRegularWireList& output) -> bool
+{
+  auto* wire = output.add_wire();
+  wire->set_wire_state(idb::IdbWiringStatement::kRouted);
+  for (const auto& edge : route.edges) {
+    if (edge.source_node_index >= route.nodes.size() || edge.target_node_index >= route.nodes.size())
+      return false;
+    const auto& a = route.nodes[edge.source_node_index];
+    const auto& b = route.nodes[edge.target_node_index];
+    const auto [low, high] = std::minmax(a.routing_layer, b.routing_layer);
+    if (low < 0 || static_cast<size_t>(high) >= technology.layers.size())
+      return false;
+    auto* layer = layout.get_layers()->find_layer(technology.layers[high].name);
+    if (!layer || !layer->is_routing())
+      return false;
+    auto* segment = wire->add_segment();
+    segment->set_layer(layer);
+    segment->set_layer_as_new();
+    segment->add_point(a.location.x_dbu, a.location.y_dbu);
+    if (low == high) {
+      if ((a.location.x_dbu == b.location.x_dbu) == (a.location.y_dbu == b.location.y_dbu))
+        return false;
+      segment->add_point(b.location.x_dbu, b.location.y_dbu);
+    } else {
+      if (high != low + 1 || a.location != b.location || static_cast<size_t>(low) >= technology.vias.size() || !technology.vias[low])
+        return false;
+      auto* via = layout.get_via_list()->find_via(technology.vias[low]->name);
+      if (!via)
+        return false;
+      segment->set_is_via(true);
+      segment->copy_via(via)->set_coordinate(a.location.x_dbu, a.location.y_dbu);
+    }
+  }
+  return wire->get_num() != 0;
+}
+
+// The provisional timing search can omit movable cells and separately routed
+// trees. Check the final pin ownership and all published branches together.
+auto conflictingClockNet(idb::IdbDesign& design, const std::map<idb::IdbNet*, idb::IdbRegularWireList>& replacements,
+                         const ClockWireTechnology& technology) -> idb::IdbNet*
+{
+  namespace bg = boost::geometry;
+  namespace bgi = bg::index;
+  using Point = bg::model::point<int64_t, 2, bg::cs::cartesian>;
+  using Box = bg::model::box<Point>;
+  using Index = bgi::rtree<std::pair<Box, idb::IdbNet*>, bgi::quadratic<16>>;
+  std::unordered_map<idb::IdbLayer*, Index> staged;
+  for (const auto& entry : replacements) {
+    auto* net = entry.first;
+    net->for_each_segment([&](auto* segment) {
+      const idb::IdbRoutingGeometry geometry(segment);
+      for (const auto& [layer, r] : geometry.rectangles()) {
+        staged[layer].insert({Box{{r.get_low_x(), r.get_low_y()}, {r.get_high_x(), r.get_high_y()}}, net});
+      }
+    });
+  }
+  std::unordered_map<idb::IdbLayer*, int64_t> margins;
+  for (const auto& entry : staged) {
+    auto* layer = entry.first;
+    const auto it = std::ranges::find(technology.layers, layer->get_name(), &ClockWireLayer::name);
+    if (it != technology.layers.end()) {
+      margins[layer] = std::max(0, it->spacing_dbu.value_or(0) - 1);
+    }
+  }
+  idb::IdbNet* conflict = nullptr;
+  const auto check = [&](auto* object, idb::IdbNet* owner) {
+    if (conflict || !object) {
+      return;
+    }
+    const idb::IdbRoutingGeometry geometry(object);
+    for (const auto& [layer, r] : geometry.rectangles()) {
+      const auto found = staged.find(layer);
+      if (found == staged.end()) {
+        continue;
+      }
+      const auto m = margins[layer];
+      const Box box{{r.get_low_x() - m, r.get_low_y() - m}, {r.get_high_x() + m, r.get_high_y() + m}};
+      const auto query = bgi::intersects(box) && bgi::satisfies([&](const auto& item) { return item.second != owner; });
+      const auto it = found->second.qbegin(query);
+      if (it != found->second.qend()) {
+        conflict = it->second;
+        return;
+      }
+    }
+  };
+  for (auto* net : design.get_net_list()->get_net_list()) {
+    net->for_each_segment([&](auto* segment) { check(segment, net); });
+  }
+  for (auto* net : design.get_special_net_list()->get_net_list()) {
+    for (auto* wire : net->get_wire_list()->get_wire_list()) {
+      for (auto* segment : wire->get_segment_list()) {
+        check(segment, nullptr);
+      }
+    }
+  }
+  const auto checkPins = [&](idb::IdbPins* pins) {
+    if (pins) {
+      for (auto* pin : pins->get_pin_list()) {
+        if (pin) {
+          check(pin, pin->get_net());
+        }
+      }
+    }
+  };
+  checkPins(design.get_io_pin_list());
+  for (auto* inst : design.get_instance_list()->get_instance_list()) {
+    checkPins(inst->get_pin_list());
+  }
+  return conflict;
+}
 
 auto ToIdbClockCellOrientation(CellOrientation facing) -> std::optional<idb::IdbOrient>
 {
@@ -218,7 +336,8 @@ class Wrapper::CtsClockIdbWriter
  public:
   CtsClockIdbWriter(Wrapper& wrapper, Design& design) : _wrapper(&wrapper), _design(&design) {}
 
-  auto writeClocksDetailed(const std::vector<Clock*>& clocks) -> WrapperWriteSummary
+  auto writeClocksDetailed(const std::vector<Clock*>& clocks, const ClockWireTechnology* technology,
+                           std::span<const FastStaParasiticNetFact> routes) -> WrapperWriteSummary
   {
     WrapperWriteSummary result;
     if (!validateIdbWriteBoundary(result) || !rebuildAndValidateClockDAG(result)) {
@@ -231,6 +350,18 @@ class Wrapper::CtsClockIdbWriter
       result.reason = "invalid_clock_dag";
       CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization found no reachable clock nets: ", _design->get_clock_dag().get_status());
       return result;
+    }
+    for (const auto& route : routes) {
+      auto* net = _wrapper->_idb_design->get_net_list()->find_net(route.net_name);
+      if (!net || !net->has_special_wires() || !scope.touched_net_names.contains(route.net_name) || _wrapper->isPreexistingRoutedNet(route.net_name)
+          || _replacement.contains(net))
+        continue;
+      if (!technology || !_wrapper->_idb_layout
+          || !stageClockWire(*_wrapper->_idb_layout, *technology, route, _replacement.try_emplace(net, net).first->second)) {
+        result.reason = "invalid_layered_clock_route";
+        result.failed_net = route.net_name;
+        return result;
+      }
     }
     const auto restore_data = captureClockTreeIdbPreexistingObjects(scope);
     if (!validateSourceEdits(scope, restore_data)) {
@@ -275,7 +406,31 @@ class Wrapper::CtsClockIdbWriter
       return result;
     }
 
+    const auto swap_routes = [&] {
+      for (auto& [net, wires] : _replacement)
+        net->get_wire_list()->get_wire_list().swap(wires.get_wire_list());
+    };
+    swap_routes();
+    for (const auto& [net, wires] : _replacement) {
+      if (!net->checkConnection()) {
+        result.reason = "disconnected_layered_clock_route";
+        result.failed_net = net->get_net_name();
+        swap_routes();
+        result.idb_clock_tree_restored = restorePreexistingClockTreeIdbObjects(scope, restore_data);
+        return result;
+      }
+    }
+    if (!_replacement.empty()) {
+      if (auto* net = conflictingClockNet(*_wrapper->_idb_design, _replacement, *technology)) {
+        result.reason = "conflicting_layered_clock_route";
+        result.failed_net = net->get_net_name();
+        swap_routes();
+        result.idb_clock_tree_restored = restorePreexistingClockTreeIdbObjects(scope, restore_data);
+        return result;
+      }
+    }
     if (!removeAbsorbedObjects()) {
+      swap_routes();
       result.success = false;
       result.reason = "clock_source_absorption_write_failed";
       result.idb_clock_tree_restored = restorePreexistingClockTreeIdbObjects(scope, restore_data);
@@ -405,7 +560,7 @@ class Wrapper::CtsClockIdbWriter
         continue;
       }
       restore_data.net_names.insert(net_name);
-      if (_wrapper->isPreexistingRoutedNet(net_name)) {
+      if (!_replacement.contains(idb_net) && _wrapper->hasPreexistingNetRouting(net_name)) {
         restore_data.routed_net_names.insert(net_name);
       }
       restore_data.net_types.emplace(net_name, idb_net->get_connect_type());
@@ -505,7 +660,8 @@ class Wrapper::CtsClockIdbWriter
     }
     for (const auto& name : edits.absorbed_preexisting_net_names) {
       auto* net = _wrapper->_idb_design->get_net_list()->find_net(name);
-      if (net == nullptr || scope.touched_net_names.contains(name) || _design->findNet(name) != nullptr || original.routed_net_names.contains(name)) {
+      if (net == nullptr || net->has_special_def_section() || net->has_special_wires() || scope.touched_net_names.contains(name)
+          || _design->findNet(name) != nullptr || original.routed_net_names.contains(name)) {
         return false;
       }
     }
@@ -1110,15 +1266,17 @@ class Wrapper::CtsClockIdbWriter
     return net->get_name().empty() ? clock.get_clock_net_name() : net->get_name();
   }
 
+  std::map<idb::IdbNet*, idb::IdbRegularWireList> _replacement;
   Wrapper* _wrapper = nullptr;
   Design* _design = nullptr;
   std::string _failed_net_name;
   std::string _failure_reason;
 };
 
-auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary
+auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks, const ClockWireTechnology* technology,
+                                  std::span<const FastStaParasiticNetFact> routes) -> WrapperWriteSummary
 {
-  return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks);
+  return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks, technology, routes);
 }
 
 }  // namespace icts

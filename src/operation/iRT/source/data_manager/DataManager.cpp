@@ -1359,10 +1359,11 @@ void DataManager::buildFixRectMap()
       }
     };
     for (size_t i = begin; i < std::min(end, cut_begin); ++i) {
-      add(true, -1, routing_obstacle_list[i]);
+      add(true, routing_obstacle_list[i].get_net_idx(), routing_obstacle_list[i]);
     }
     for (size_t i = std::max(begin, cut_begin); i < std::min(end, net_begin); ++i) {
-      add(false, -1, cut_obstacle_list[i - cut_begin]);
+      auto& obstacle = cut_obstacle_list[i - cut_begin];
+      add(false, obstacle.get_net_idx(), obstacle);
     }
     for (size_t i = std::max(begin, net_begin); i < end; ++i) {
       Net& net = net_list[i - net_begin];

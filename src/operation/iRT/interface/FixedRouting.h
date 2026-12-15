@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include "IdbLayer.h"
@@ -9,9 +10,44 @@
 
 namespace irt {
 
-inline bool isFixedWire(idb::IdbRegularWire* wire)
+// Use the same physical metal for pin connectivity and the obstacle index.
+// Each placement in a DEF array has its own pair of landings.
+template <class Wire, class MetalVisitor, class ViaVisitor>
+void visitWireShapes(Wire& wire, MetalVisitor metal, ViaVisitor via)
 {
-  return wire && (wire->get_wire_statement() == idb::IdbWiringStatement::kFixed || wire->get_wire_statement() == idb::IdbWiringStatement::kCover);
+  for (auto* segment : wire.get_segment_list()) {
+    if (!segment)
+      continue;
+    auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
+    if (layer) {
+      if constexpr (std::is_same_v<Wire, idb::IdbSpecialWire>) {
+        for (const auto& rect : segment->get_metal_rects())
+          metal(layer, rect);
+      } else {
+        if (segment->is_rect() && segment->get_delta_rect())
+          metal(layer, segment->get_segment_rect());
+        segment->for_each_wire_rect([&](size_t, const idb::IdbRect& rect) { metal(layer, rect); });
+      }
+    }
+    for (auto* placement : segment->get_via_list()) {
+      if (placement && placement->peek_instance())
+        via(*placement);
+    }
+  }
+}
+
+template <class Visitor>
+void visitViaShapes(idb::IdbVia& via, Visitor visit)
+{
+  auto visit_layer = [&](idb::IdbLayerShape shape) {
+    if (auto* layer = shape.get_layer())
+      for (auto* rect : shape.get_rect_list())
+        if (rect)
+          visit(layer, *rect);
+  };
+  visit_layer(via.get_bottom_layer_shape());
+  visit_layer(via.get_cut_layer_shape());
+  visit_layer(via.get_top_layer_shape());
 }
 
 // The rectangles of one via form a single conductor across layers. Each wire leg
@@ -21,52 +57,12 @@ void visitFixedGeometry(idb::IdbNet& net, Visitor visit)
 {
   size_t conductor = 0;
   for (auto* wire : net.get_wire_list()->get_wire_list()) {
-    if (!isFixedWire(wire))
+    if (!wire || !wire->is_fixed())
       continue;
-    for (auto* segment : wire->get_segment_list()) {
-      if (!segment)
-        continue;
-      auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
-      if (layer && segment->is_rect() && segment->get_delta_rect()) {
-        visit(layer, segment->get_segment_rect(), conductor++);
-      }
-      if (layer && segment->is_wire()) {
-        const auto& points = segment->get_point_list();
-        const int32_t width = layer->get_width();
-        for (size_t i = 1; i < points.size(); ++i) {
-          auto* a = points[i - 1];
-          auto* b = points[i];
-          if (!a || !b || segment->is_virtual(a) || segment->is_virtual(b))
-            continue;
-          const bool horizontal = a->get_y() == b->get_y();
-          if ((horizontal && a->get_x() > b->get_x()) || (!horizontal && a->get_y() > b->get_y()))
-            std::swap(a, b);
-          const auto low = segment->get_point_ext(a).value_or(width / 2);
-          const auto high = segment->get_point_ext(b).value_or(width / 2);
-          if (horizontal) {
-            const auto y = a->get_y() - width / 2;
-            visit(layer, idb::IdbRect(a->get_x() - low, y, b->get_x() + high, y + width), conductor++);
-          } else {
-            const auto x = std::min(a->get_x(), b->get_x()) - width / 2;
-            visit(layer, idb::IdbRect(x, a->get_y() - low, std::max(a->get_x(), b->get_x()) - width / 2 + width, b->get_y() + high), conductor++);
-          }
-        }
-      }
-      for (auto* via : segment->get_via_list()) {
-        if (!via || !via->get_instance())
-          continue;
-        auto visit_layer = [&](idb::IdbLayerShape shape) {
-          if (auto* layer = shape.get_layer())
-            for (auto* rect : shape.get_rect_list())
-              if (rect)
-                visit(layer, *rect, conductor);
-        };
-        visit_layer(via->get_bottom_layer_shape());
-        visit_layer(via->get_cut_layer_shape());
-        visit_layer(via->get_top_layer_shape());
-        ++conductor;
-      }
-    }
+    visitWireShapes(*wire, [&](auto* layer, const auto& rect) { visit(layer, rect, conductor++); }, [&](idb::IdbVia& via) {
+      visitViaShapes(via, [&](auto* layer, const auto& rect) { visit(layer, rect, conductor); });
+      ++conductor;
+    });
   }
 }
 
@@ -132,6 +128,20 @@ inline bool fixedGeometryConnectsPins(idb::IdbNet& net)
     if (root(i) != root(0))
       return false;
   return true;
+}
+
+// Preserve an existing routing solution as a unit when it contains an
+// immutable branch. A lone unfinished FIXED/COVER trunk can still be extended.
+inline bool preserveFixedRouting(idb::IdbNet& net)
+{
+  auto* wires = net.get_wire_list();
+  if (!wires->has_fixed_wire())
+    return false;
+  if (net.has_special_wires() || std::ranges::any_of(wires->get_wire_list(), [](auto* wire) {
+        return wire && !wire->is_fixed() && wire->get_num() > 0;
+      }))
+    return true;
+  return fixedGeometryConnectsPins(net);
 }
 
 inline void clearRoutedWires(idb::IdbRegularWireList& list)

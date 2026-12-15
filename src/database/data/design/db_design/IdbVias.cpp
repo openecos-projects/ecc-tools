@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "../IdbOrientTransform.h"
 #include "../db_layout/IdbLayer.h"
 #include "IdbViaMaster.h"
 
@@ -80,6 +81,8 @@ IdbVia* IdbVia::clone()
 {
   IdbVia* via_new = new IdbVia();
   via_new->_name = _name;
+  via_new->_orient = _orient;
+  via_new->_mask = _mask;
   via_new->_master_instance = _master_instance;  //_via_instance->clone();
   via_new->_b_master_clone = true;
   via_new->_coordinate->set_xy(_coordinate->get_x(), _coordinate->get_y());
@@ -145,6 +148,19 @@ void IdbVia::set_coordinate(IdbCoordinate<int32_t>* point)
 //   return true;
 // }
 
+void IdbVia::place_shape(IdbLayerShape& shape) const
+{
+  shape.moveToLocation(_coordinate);
+  if (_orient == IdbOrient::kNone || _orient == IdbOrient::kN_R0) {
+    return;
+  }
+  // DEF via orientations rotate or mirror about the origin of this placement.
+  IdbOrientTransform transform(_orient, _coordinate, 0, 0);
+  for (auto* rect : shape.get_rect_list()) {
+    transform.transformRect(rect);
+  }
+}
+
 IdbLayerShape IdbVia::get_bottom_layer_shape()
 {
   if (_master_instance == nullptr || _coordinate == nullptr) {
@@ -157,7 +173,7 @@ IdbLayerShape IdbVia::get_bottom_layer_shape()
 
   IdbLayerShape via_shape;
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  place_shape(via_shape);
 
   return via_shape;
 }
@@ -180,7 +196,7 @@ IdbLayerShape IdbVia::get_top_layer_shape()
 
   IdbLayerShape via_shape;
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  place_shape(via_shape);
 
   return via_shape;
 }
@@ -204,7 +220,7 @@ IdbLayerShape IdbVia::get_cut_layer_shape()
   }
 
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  place_shape(via_shape);
 
   return via_shape;
 }

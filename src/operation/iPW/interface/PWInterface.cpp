@@ -460,7 +460,7 @@ void PWInterface::wrapNetList()
 
 void PWInterface::wrapNet(idb::IdbNet* idb_net)
 {
-  if (!wrapSignalConnectType(idb_net->get_connect_type())) {
+  if (idb_net->is_pinless_special_net() || !wrapSignalConnectType(idb_net->get_connect_type())) {
     return;
   }
 

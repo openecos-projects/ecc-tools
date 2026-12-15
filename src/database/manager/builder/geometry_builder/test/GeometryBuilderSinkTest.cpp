@@ -1462,6 +1462,76 @@ void test_geometry_edit_session_writes_incremental_snapshot()
   std::filesystem::remove_all(output_dir);
 }
 
+void test_mixed_routing_uses_one_net_owner()
+{
+  idb::IdbLayout layout;
+  idb::IdbDesign design(&layout);
+  idb::IdbLayerRouting layer;
+  layer.set_id(11);
+  layer.set_width(100);
+  auto* net = design.get_net_list()->add_net("mixed");
+  net->set_id(101);
+  auto* regular = net->get_wire_list()->add_wire()->add_segment();
+  regular->set_layer(&layer);
+  regular->add_point(1000, 500);
+  regular->add_point(2000, 500);
+  auto* special = net->get_special_wire_list()->add_wire()->add_segment();
+  special->set_layer(&layer);
+  special->set_route_width(400);
+  special->add_point(2000, 500);
+  special->add_flush_point(3000, 500, 25);
+  special->add_point(3000, 1200);
+  regular->set_mask(3);
+  special->set_mask(1);
+  special->set_mask(2, 1);
+
+  GeometryStore store;
+  GeometryBuilder builder;
+  builder.rebuild_from_design(design, layout, store);
+  const auto ids = store.query_owner(OwnerType::kNetWireSegment, 101);
+  assert(ids.size() == 3);
+  ShapeId trunk = 0;
+  for (auto id : ids) {
+    const auto& box = store.find_shape(id)->bbox;
+    if (box.lx == 2000 && box.ly == 300 && box.hx == 3025 && box.hy == 700) {
+      trunk = id;
+      assert(store.owner_of(id).mask == 1);
+    } else {
+      assert(store.owner_of(id).mask == (box.lx < 2000 ? 3 : 2));
+    }
+  }
+  assert(trunk != 0);
+  special->set_mask(3, 1);
+  const auto recolor = builder.sync_net(design, *net, store);
+  assert(recolor.ok && recolor.deleted_shape_count == 1 && recolor.added_shape_count == 1);
+  net->clear_wire_list();
+  auto sync = builder.sync_net(design, *net, store);
+  assert(sync.ok && sync.deleted_shape_count == 1 && sync.added_shape_count == 0);
+  assert(store.query_owner(OwnerType::kNetWireSegment, 101).size() == 2);
+  assert(store.find_shape(trunk)->bbox.hx == 3025);
+  net->clear_special_wire_list();
+  sync = builder.sync_net(design, *net, store);
+  assert(sync.ok && sync.deleted_shape_count == 2);
+
+  auto* reversed = net->get_special_wire_list()->add_wire()->add_segment();
+  reversed->set_layer(&layer);
+  reversed->set_route_width(400);
+  reversed->add_flush_point(3000, 500, 25);
+  reversed->add_point(2000, 500);
+  sync = builder.sync_net(design, *net, store);
+  assert(sync.ok && sync.added_shape_count == 1);
+  GeometryEditCommand command;
+  command.command_id = 910;
+  command.shape_id = store.query_owner(OwnerType::kNetWireSegment, 101).at(0);
+  command.expected_version = 1;
+  command.op = GeometryEditOp::kResizeRect;
+  command.requested_bbox = Rect32{1900, 300, 3225, 700};
+  const auto edit = GeometryEditApplier{}.apply_edit(command, design, store);
+  assert(edit.status == GeometryEditStatus::kAccepted);
+  assert(edit.committed_bbox.lx == 1900 && edit.committed_bbox.hx == 3225);
+  assert(reversed->get_point_start()->get_x() == 3200 && reversed->get_point_second()->get_x() == 1900);
+}
+
 void test_geometry_builder_syncs_regular_net_updates_and_adds_segments()
 {
   idb::IdbLayout layout;
@@ -1887,6 +1957,27 @@ void test_geometry_builder_syncs_special_net_vias_incrementally()
   assert(added_shape != moved_shape);
   assert(store.find_shape(added_shape)->bbox.lx == 498);
   assert(store.find_shape(added_shape)->bbox.hy == 602);
+  added_via->set_mask({0, 3, 1});
+  assert(added_segment->set_via_array({3, 2, 200, 300}));
+  auto* polygon = wire->add_segment();
+  polygon->set_layer(&bottom_layer);
+  polygon->set_polygon({{0, 0}, {100, 0}, {100, 20}, {20, 20}, {20, 100}, {0, 100}});
+  polygon->set_mask(2);
+  const auto check_array = [&] {
+    assert(store.query_owner_name("VSS_SYNC_VIA").size() == 23);
+    auto far = find_shape_by_owner_path(store, OwnerType::kVia, via_owner.owner_id, 0, 1, 5, 1U << 30U);
+    assert(far && store.owner_of(far).mask == 3 && store.find_shape(far)->bbox.lx == 898 && store.find_shape(far)->bbox.hy == 902);
+    auto bottom = find_shape_by_owner_path(store, OwnerType::kVia, via_owner.owner_id, 0, 1, 0, 0);
+    assert(bottom && store.owner_of(bottom).mask == 1);
+    for (auto id : store.query_owner(OwnerType::kSpecialWireSegment, 0)) {
+      auto box = store.find_shape(id)->bbox;
+      assert(store.owner_of(id).mask == 2 && (box.hx <= 20 || box.hy <= 20));
+    }
+  };
+  assert(builder.sync_special_net(design, *special_net, store).ok);
+  check_array();
+  builder.rebuild_from_design(design, layout, store);
+  check_array();
 }
 
 void test_geometry_builder_syncs_blockage_rects_incrementally()
@@ -2624,6 +2715,54 @@ void test_geometry_edit_applier_moves_regular_net_wire_segment_back_to_idb()
   assert(store.delta_events().back().command_id == 801);
 }
 
+void test_ndr_edit_preserves_point_order_and_extensions()
+{
+  idb::IdbLayout layout;
+  idb::IdbDesign design(&layout);
+  idb::IdbLayerRouting layer;
+  layer.set_name("M1");
+  layer.set_id(11);
+  layer.set_width(4);
+  auto& rule = design.get_non_default_rules()["wide"];
+  rule.name = "wide";
+  rule.layers.push_back({"M1", 8, {}, {}, 7});
+  auto* net = design.get_net_list()->add_net("n");
+  net->set_id(101);
+  net->set_non_default_rule_name("wide");
+  auto* segment = net->get_wire_list()->add_wire()->add_segment();
+  segment->set_layer(&layer);
+  segment->add_flush_point(20, 50, 0);
+  segment->add_point(10, 50);
+  GeometryStore store;
+  GeometryBuilder builder;
+  builder.rebuild_from_design(design, layout, store);
+  GeometryEditCommand command;
+  command.shape_id = store.query_owner(OwnerType::kNetWireSegment, 101).at(0);
+  assert(store.find_shape(command.shape_id)->bbox.lx == 3);
+  command.expected_version = 1;
+  command.op = GeometryEditOp::kResizeRect;
+  command.requested_bbox = Rect32{3, 46, 40, 54};
+  GeometryEditApplier applier;
+  const auto result = applier.apply_edit(command, design, store);
+  assert(result.status == GeometryEditStatus::kAccepted);
+  assert(segment->get_point_start()->get_x() == 40 && segment->get_point_second()->get_x() == 10);
+  assert(result.committed_bbox.lx == 3 && result.committed_bbox.hx == 40);
+  // Direct database clients can also build polylines without going through DEF.
+  auto* polyline = net->get_wire_list()->find_wire(0)->add_segment();
+  polyline->set_layer(&layer);
+  polyline->add_point(40, 20);
+  polyline->add_point(80, 20);
+  polyline->add_point(80, 40);
+  polyline->add_virtual_point(90, 40);
+  GeometryStore rebuilt;
+  builder.rebuild_from_design(design, layout, rebuilt);
+  const auto ids = rebuilt.query_owner(OwnerType::kNetWireSegment, 101);
+  assert(ids.size() == 3);
+  const auto vertical = find_shape_by_owner_path(rebuilt, OwnerType::kNetWireSegment, 101, 0, 1, 1, 0);
+  const auto* shape = rebuilt.find_shape(vertical);
+  assert(shape && shape->bbox.lx == 76 && shape->bbox.hx == 84 && shape->bbox.ly == 13 && shape->bbox.hy == 47);
+}
+
 void test_geometry_edit_applier_resizes_regular_net_wire_segment_back_to_idb()
 {
   idb::IdbLayout layout;
@@ -3140,6 +3279,7 @@ void test_geometry_edit_applier_updates_placed_io_port_rect_back_to_idb()
   term->set_bounding_box(0, 0, 10, 20);
   idb::IdbPort* port = term->add_port();
   port->set_coordinate(100, 200);
+  assert(port->get_io_bounding_box()->get_low_x() == 100 && port->get_io_bounding_box()->get_high_y() == 200);
   port->set_placement_status_fix();
   port->set_orient(idb::IdbOrient::kN_R0);
   idb::IdbLayerShape* pin_shape = port->add_layer_shape();
@@ -4259,6 +4399,7 @@ int main()
   test_geometry_edit_session_returns_stable_instance_delta();
   test_geometry_edit_session_requires_initial_snapshot();
   test_geometry_edit_session_writes_incremental_snapshot();
+  test_mixed_routing_uses_one_net_owner();
   test_geometry_builder_syncs_regular_net_updates_and_adds_segments();
   test_geometry_builder_syncs_regular_net_deletes_removed_segments();
   test_geometry_builder_syncs_regular_net_vias_incrementally();
@@ -4273,6 +4414,7 @@ int main()
   test_geometry_builder_rebuilds_and_syncs_regular_net_patch_shape_at_route_origin();
   test_geometry_builder_rebuilds_wire_vias_and_instance_obs_shapes();
   test_geometry_edit_applier_moves_regular_net_wire_segment_back_to_idb();
+  test_ndr_edit_preserves_point_order_and_extensions();
   test_geometry_edit_applier_resizes_regular_net_wire_segment_back_to_idb();
   test_geometry_edit_applier_moves_special_net_wire_segment_back_to_idb();
   test_geometry_edit_applier_resizes_special_net_wire_segment_back_to_idb();

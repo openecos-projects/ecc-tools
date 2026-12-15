@@ -31,6 +31,7 @@
 #include "IdbTerm.h"
 #include "IdbUnits.h"
 #include "Logger.hpp"
+#include "PGNetValidation.hpp"
 #include "idm.h"
 #include "json.hpp"
 
@@ -445,6 +446,7 @@ PlacementOrientation FPInterface::wrapPlacementOrientation(idb::IdbOrient idb_or
 
 void FPInterface::wrapNetList()
 {
+  validateConfiguredSupplies(*dmInst->get_idb_design(), FPDM.getConfig());
   auto& database = FPDM.getDatabase();
   std::map<std::string, Instance*> instance_map;
   for (auto& instance : database.get_instance_list()) {
@@ -512,8 +514,11 @@ void FPInterface::wrapNetList()
     net.set_ground(regular->is_ground());
     std::set<idb::IdbPin*> seen;
     append_pins(net, regular->get_instance_pin_list(), regular->get_io_pins(), seen);
-    if (auto* supply = special_nets->find_net(net.get_name()); supply != nullptr && isSupplyNet(*supply, FPDM.getConfig())) {
-      append_supply(net, supply, seen);
+    if (auto* supply = special_nets->find_net(net.get_name())) {
+      // An IdbNet's own special wires never enter the independent PG list.
+      validateSupplyName(*design, net.get_name(), supply->get_connect_type());
+      if (isSupplyNet(*supply, FPDM.getConfig()))
+        append_supply(net, supply, seen);
     }
   }
 

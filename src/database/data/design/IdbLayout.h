@@ -50,6 +50,7 @@
 #include "db_layout/IdbTerm.h"
 #include "db_layout/IdbUnits.h"
 #include "db_layout/IdbViaMaster.h"
+#include "IdbNonDefaultRule.h"
 #include "db_layout/IdbViaRule.h"
 
 namespace idb {
@@ -65,6 +66,7 @@ class IdbLayout
  public:
   IdbLayout();
   ~IdbLayout();
+  IdbNonDefaultRules& get_non_default_rules() { return _non_default_rules; }
 
   // getter
   int32_t get_munufacture_grid() { return _manufacture_grid; }
@@ -186,6 +188,7 @@ class IdbLayout
                     int32_t num_y, int32_t step_x, int32_t step_y);
 
  private:
+  IdbNonDefaultRules _non_default_rules;
   // LEF's documented default when CLEARANCEMEASURE is absent.
   IdbClearanceMeasure _clearance_measure = IdbClearanceMeasure::kEuclidean;
   int32_t _manufacture_grid;  //<---------tbd---------------

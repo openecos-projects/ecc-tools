@@ -38,6 +38,7 @@
 #include "IdbTrackGrid.h"
 #include "Instance.hpp"
 #include "Logger.hpp"
+#include "PGNetValidation.hpp"
 #include "Track.hpp"
 #include "Utility.hpp"
 #include "idm.h"
@@ -430,11 +431,27 @@ inline idb::IdbLayer* topMacroRoutingLayer(idb::IdbInstance& instance)
   return top_layer;
 }
 
+void validatePGOutput(idb::IdbDesign& design)
+{
+  using Type = idb::IdbConnectType;
+  validateConfiguredSupplies(design, FPDM.getConfig());
+  for (const auto& net : FPDM.getDatabase().get_pg_net_list()) {
+    const auto type = net.get_type() == PGNetType::kPower ? Type::kPower : net.get_type() == PGNetType::kGround ? Type::kGround : Type::kNone;
+    validateSupplyName(design, net.get_name(), type);
+  }
+  for (auto* net : design.get_special_net_list()->get_net_list()) {
+    if (net) {
+      validateSupplyName(design, net->get_net_name(), net->get_connect_type());
+    }
+  }
+}
+
 }  // namespace
 
 void FPInterface::output()
 {
   _run_state = RunCommitState::kFailed;
+  validatePGOutput(*dmInst->get_idb_design());
   outputInstanceNameChanges();
   outputFloorplan();
   outputIOPinList();
@@ -620,10 +637,16 @@ void FPInterface::outputTrackList()
 void FPInterface::outputPGNetList()
 {
   idb::IdbDesign* idb_design = dmInst->get_idb_design();
+  validatePGOutput(*idb_design);
   for (PGNet& pg_net : FPDM.getDatabase().get_pg_net_list()) {
     idb::IdbNet* shadow_net = idb_design->get_net_list()->find_net(pg_net.get_name());
     bool remove_shadow_net = false;
-    if (shadow_net != nullptr) {
+    using Type = idb::IdbConnectType;
+    const auto connect_type = pg_net.get_type() == PGNetType::kPower ? Type::kPower : pg_net.get_type() == PGNetType::kGround ? Type::kGround : Type::kNone;
+    // A logical POWER/GROUND net is a legitimate second DEF section. Only
+    // generated supply aliases without a DEF section can be removed.
+    if (shadow_net != nullptr && !shadow_net->has_special_def_section()
+        && !(shadow_net->is_pdn() && (shadow_net->has_regular_def_section() || shadow_net->get_segment_num() != 0))) {
       // A NETS entry can be dropped only when it carries no routing and all of
       // its terminals are already owned by the PG net.  Verilog often connects
       // PAD/PLL supply pins as ordinary wires; leaving both NETS and SPECIALNETS
@@ -649,12 +672,6 @@ void FPInterface::outputPGNetList()
         continue;
       }
       remove_shadow_net = true;
-    }
-    idb::IdbConnectType connect_type = idb::IdbConnectType::kNone;
-    if (pg_net.get_type() == PGNetType::kPower) {
-      connect_type = idb::IdbConnectType::kPower;
-    } else if (pg_net.get_type() == PGNetType::kGround) {
-      connect_type = idb::IdbConnectType::kGround;
     }
     idb::IdbSpecialNet* idb_special_net = idb_design->createOrFindSpecialNet(pg_net.get_name(), connect_type);
     if (idb_special_net == nullptr) {
@@ -697,7 +714,10 @@ void FPInterface::outputPGNetList()
     // by outputPGIOPinList() after all SPECIALNETS are established.
   }
   for (idb::IdbSpecialNet* idb_special_net : idb_design->get_special_net_list()->get_net_list()) {
-    if (idb_special_net != nullptr && idb_design->get_net_list()->find_net(idb_special_net->get_net_name()) != nullptr) {
+    if (!idb_special_net)
+      continue;
+    auto* logical = idb_design->get_net_list()->find_net(idb_special_net->get_net_name());
+    if (logical && !matchesPhysicalSupply(*logical, idb_special_net)) {
       FPLOG.error(Loc::current(), "SPECIALNETS/NETS name conflict: '", idb_special_net->get_net_name(), "'.");
     }
   }
@@ -738,6 +758,7 @@ void FPInterface::outputIOPinList()
   idb::IdbDesign* idb_design = dmInst->get_idb_design();
   idb::IdbLayout* idb_layout = dmInst->get_idb_layout();
   const Config& config = FPDM.getConfig();
+  validatePGOutput(*idb_design);
   // Validate the complete set of PG replacements before stripping any pins.
   static_cast<void>(planPGIOPins(config, FPDM.getDatabase(), *idb_design, *idb_layout, [&](idb::IdbPin& pin) { return isPGIOPin(pin, config); }));
   std::set<std::string> names;

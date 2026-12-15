@@ -179,8 +179,8 @@ enum class SectionState {
 
 std::string escapeSPEFName(std::string_view name)
 {
-  // The native writer uses '/' for hierarchy and '[]' for bus bits. A bus
-  // index is structural only at the end of its path component (Syntax 92).
+  // Only the final numeric suffix denotes a bus bit. Brackets on a
+  // generate block inside the hierarchy belong to the instance name.
   std::string escaped;
   escaped.reserve(name.size() + 4);
   for (std::size_t idx = 0; idx < name.size(); ++idx) {
@@ -191,19 +191,20 @@ std::string escapeSPEFName(std::string_view name)
       continue;
     }
     if (ch == '[' && idx > 0 && (name[idx - 1] != '/' || hasPrecedingEscape(name, idx - 1))) {
-      std::size_t end = idx + 1;
+      std::size_t digits = idx + 1;
+      if (name.substr(digits).starts_with(R"(\-)")) {
+        digits += 2;
+      } else if (name.substr(digits).starts_with('-')) {
+        ++digits;
+      }
+      std::size_t end = digits;
       while (end < name.size() && name[end] >= '0' && name[end] <= '9') {
         ++end;
       }
-      if (end > idx + 1) {
-        if (end < name.size() && name[end] == ']') {
-          ++end;
-        }
-        if (end == name.size() || name[end] == '/') {
-          escaped.append(name.substr(idx, end - idx));
-          idx = end - 1;
-          continue;
-        }
+      if (end > digits && end + 1 == name.size() && name[end] == ']') {
+        escaped.append(digits == idx + 1 ? "[" : R"([\-)");
+        escaped.append(name.substr(digits));
+        break;
       }
     }
     const bool identifier_char = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';

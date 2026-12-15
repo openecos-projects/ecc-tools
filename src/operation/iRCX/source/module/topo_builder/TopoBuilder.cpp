@@ -17,11 +17,14 @@
 #include "TopoBuilder.hpp"
 
 #include <algorithm>
+#include <span>
 #include <tuple>
 
 #include "LayerShape.hpp"
+#include "MixedRouteContacts.hpp"
 #include "OffsetPinViaConnections.hpp"
 #include "PinToViaConnections.hpp"
+#include "ProcessBinding.hpp"
 #include "Utility.hpp"
 #include "ViaEnclosureConnections.hpp"
 
@@ -30,10 +33,119 @@ namespace ircx {
 namespace {
 using EndpointPair = std::pair<int32_t, int32_t>;
 
-std::vector<Segment> splitRoutesAtViaCenters(Net& net)
+// Resolve LEF PORT cut rectangles through the process stack. Both landing
+// layers must contain metal of this pin at the cut.
+void collectPinVias(Pin& pin, std::vector<Via>& vias)
 {
-  using Track = std::tuple<int32_t, bool, int32_t>;
-  std::map<Track, std::set<int32_t>> centers;
+  auto& db = RCXDM.getDatabase();
+  const auto& corners = db.get_corner_data_list();
+  if (corners.empty()) return;
+  auto& layers = db.get_layer_table();
+  const auto& routing = db.get_layout_data().get_routing_layer_map();
+  const auto& shapes = pin.get_layer_shape_list();
+  for (const auto& cut : shapes) {
+    const auto layer = cut.get_layer_idx();
+    if (routing.contains(layer)) continue;
+    const auto* process = findProcessVia(corners.front(), layers, layer);
+    if (!process) continue;
+    const auto& rect = cut.get_shape();
+    if (gtl::xl(rect) >= gtl::xh(rect) || gtl::yl(rect) >= gtl::yh(rect)) continue;
+    int32_t bottom = -1, top = -1;
+    for (const auto& metal : shapes) {
+      const auto index = metal.get_layer_idx();
+      if (!routing.contains(index) || !gtl::contains(metal.get_shape(), rect)) continue;
+      const auto* name = findProcessLayerName(layers, index);
+      if (!name) continue;
+      if (*name == process->get_from_layer_name()) bottom = index;
+      if (*name == process->get_to_layer_name()) top = index;
+    }
+    if (bottom < 0 || top < 0 || bottom == top) continue;
+    const GTLPointInt point = RCXUTIL.center(rect);
+    if (std::ranges::any_of(vias, [&](Via& via) {
+          return via.get_cut_layer_shape().get_layer_idx() == layer && via.get_point() == point;
+        })) continue;
+    auto& via = vias.emplace_back();
+    via.set_point(point);
+    via.set_via_name(layers.get_design_idx_to_name_map().at(layer));
+    via.set_cut_layer_shape(cut);
+    via.set_bottom_layer_shape(LayerShape(bottom, rect));
+    via.set_top_layer_shape(LayerShape(top, rect));
+  }
+}
+
+// Slice a pin rectangle along its long axis. The cut can be off the
+// centre line, so each tap keeps its physical point and its axial position.
+void appendPinMetal(int32_t net_idx, const LayerShape& metal, bool start_crossing, bool end_crossing, std::span<Via> vias,
+                    std::vector<TopoEdge>& edges, std::set<EndpointPair>& contacts, const auto& nodeAt)
+{
+  const auto layer = metal.get_layer_idx();
+  const auto& rect = metal.get_shape();
+  const bool horizontal = RCXUTIL.isHorizontalDominant(rect);
+  const auto low = horizontal ? gtl::xl(rect) : gtl::yl(rect);
+  const auto high = horizontal ? gtl::xh(rect) : gtl::yh(rect);
+  const auto half_width = (horizontal ? RCXUTIL.deltaY(rect) : RCXUTIL.deltaX(rect)) / 2;
+  const auto endpoint = [&](int32_t axis) {
+    return horizontal ? GTLPointInt(axis, RCXUTIL.centerY(rect)) : GTLPointInt(RCXUTIL.centerX(rect), axis);
+  };
+  std::map<int32_t, GTLPointInt> taps;
+  for (Via& via : vias) {
+    if (via.get_bottom_layer_shape().get_layer_idx() != layer && via.get_top_layer_shape().get_layer_idx() != layer) continue;
+    // A pad already encloses the cut on this layer. A second strip of the
+    // same pin can meet the cut over only part of its width.
+    if (!RCXUTIL.hasAreaOverlap(rect, via.get_cut_layer_shape().get_shape())) continue;
+    const auto& point = via.get_point();
+    const auto position = horizontal ? point.x() : point.y();
+    if (position < low || position > high) continue;
+    auto [tap, inserted] = taps.emplace(position, point);
+    if (inserted) continue;
+
+    // Side-by-side cuts share a cross-section. Keep each via resistor and
+    // join its landing to the others without duplicating the metal area.
+    const auto a = nodeAt(tap->second);
+    const auto b = nodeAt(point);
+    if (a != b && contacts.insert(std::minmax(a, b)).second) {
+      auto& contact = edges.emplace_back(net_idx);
+      contact.set_layer_idx(layer);
+      contact.set_start_node_idx(a);
+      contact.set_end_node_idx(b);
+      contact.set_is_contact(true);
+    }
+    tap->second = point;
+  }
+
+  // A same-layer crossing conducts up to the centre of the wider shape.
+  const auto start = low + (start_crossing ? half_width : 0);
+  const auto end = high - (end_crossing ? half_width : 0);
+  taps.try_emplace(start, endpoint(start));
+  taps.try_emplace(end, endpoint(end));
+  int32_t previous = -1;
+  auto lo = low;
+  for (const auto& [position, point] : taps) {
+    const auto node = nodeAt(point);
+    if (previous >= 0) {
+      const auto hi = position == taps.rbegin()->first ? high : position;
+      auto& edge = edges.emplace_back(net_idx);
+      edge.set_layer_idx(layer);
+      edge.set_start_node_idx(previous);
+      edge.set_end_node_idx(node);
+      // Even a short leg must keep the width and direction of its parent.
+      edge.set_shape(horizontal ? GTLRectInt(lo, gtl::yl(rect), hi, gtl::yh(rect)) : GTLRectInt(gtl::xl(rect), lo, gtl::xh(rect), hi), horizontal);
+      lo = hi;
+    }
+    previous = node;
+  }
+}
+
+std::vector<Segment> splitRoutes(Net& net, std::vector<mixed_route::Line>& contacts)
+{
+  mixed_route::SplitPoints centers;
+  std::vector<Segment> with_patches;
+  if (net.needs_metal_contacts() && !net.get_patch_list().empty()) {
+    with_patches = net.get_segment_list();
+    for (auto& patch : net.get_patch_list())
+      with_patches.push_back(mixed_route::patchSegment(patch));
+  }
+  auto& routes = with_patches.empty() ? net.get_segment_list() : with_patches;
   for (auto& via : net.get_via_list()) {
     const auto& point = via.get_point();
     for (const auto* enclosure : {&via.get_top_layer_shape(), &via.get_bottom_layer_shape()}) {
@@ -44,11 +156,13 @@ std::vector<Segment> splitRoutesAtViaCenters(Net& net)
       centers[{layer, false, point.x()}].insert(point.y());
     }
   }
-  if (centers.empty()) return {};
+  if (net.needs_metal_contacts())
+    contacts = mixed_route::collectContacts(net, routes, centers);
+  if (centers.empty()) return with_patches;
 
   std::vector<Segment> result;
-  result.reserve(net.get_segment_list().size());
-  for (auto& segment : net.get_segment_list()) {
+  result.reserve(routes.size());
+  for (auto& segment : routes) {
     const auto& a = segment.get_start_point();
     const auto& b = segment.get_end_point();
     const bool horizontal = a.y() == b.y();
@@ -81,7 +195,7 @@ std::vector<Segment> splitRoutesAtViaCenters(Net& net)
       result.push_back(std::move(leg));
     };
     // Keep the original exterior bounds and cut each interior rectangle at
-    // the actual via center. The pieces still cover exactly the drawn metal.
+    // each junction. The pieces still cover exactly the drawn metal.
     auto previous = lo;
     for (auto point = first; point != last; ++point) {
       append(previous, *point, previous == lo ? extent_lo : previous, *point);
@@ -269,7 +383,8 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
   std::map<TBNodeKey, int32_t> node_key_to_idx_map;
   std::set<std::string> consumed_pin_name_set;
 
-  auto segmented_routes = splitRoutesAtViaCenters(net);
+  std::vector<mixed_route::Line> contacts;
+  auto segmented_routes = splitRoutes(net, contacts);
   auto& segments = segmented_routes.empty() ? net.get_segment_list() : segmented_routes;
   for (Segment& segment : segments) {
     appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, segment.get_layer_idx(), segment.get_start_point());
@@ -280,64 +395,48 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
     appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, via.get_bottom_layer_shape().get_layer_idx(), via.get_point());
   }
 
-  // A pin owns metal of its own: the layer shapes it declares continue past the
-  // point where routing attaches to it, and on a net without any routing that
-  // metal is the whole conductor.  Seed a node per long-edge endpoint so those
-  // shapes take part in the network instead of collapsing to nothing.  The
-  // endpoints are pulled half a line width inwards whenever the end sits on a
-  // crossing with a wider shape of the same layer, because the resistance there
-  // is counted up to the crossing centre line rather than to the outer corner.
-  const std::map<int32_t, RoutingLayer>& routing_layer_map = RCXDM.getDatabase().get_layout_data().get_routing_layer_map();
-  // A net whose only metal is the pin shapes has nothing else describing that
-  // metal, so the shapes become the conductor.  On a routed net the routing is
-  // the conductor, and adding the shapes on top of it would place a second path
-  // in parallel with the first.
-  const bool is_pin_only_net = net.get_segment_list().empty() && net.get_via_list().empty();
-  for (Pin& pin : net.get_pin_list()) {
-    for (LayerShape& layer_shape : pin.get_layer_shape_list()) {
-      if (!is_pin_only_net) {
-        continue;
+  // On unrouted nets the pin metal is the conductor. Keep it local to the
+  // topology so routed nets cannot acquire a second path through cell metal.
+  const auto nodeIndex = [&](int32_t layer, const GTLPointInt& point) {
+    return node_key_to_idx_map.at(TBNodeKey(layer, point.x(), point.y()));
+  };
+  const bool is_pin_only_net = segments.empty() && net.get_via_list().empty();
+  std::vector<Via> pin_vias;
+  if (is_pin_only_net) {
+    const auto& routing = RCXDM.getDatabase().get_layout_data().get_routing_layer_map();
+    std::set<EndpointPair> contacts;
+    for (Pin& pin : net.get_pin_list()) {
+      const auto first = pin_vias.size();
+      collectPinVias(pin, pin_vias);
+      const auto cuts = std::span<Via>(pin_vias).subspan(first);
+      // Bind the terminal at the lower landing before visiting metal endpoints.
+      for (Via& via : cuts) {
+        for (const auto* face : {&via.get_bottom_layer_shape(), &via.get_top_layer_shape()}) {
+          appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, face->get_layer_idx(), via.get_point());
+          // Rebuild its bounds from the local cross-section and cut footprint.
+          node_list[nodeIndex(face->get_layer_idx(), via.get_point())].set_is_shape_valid(false);
+        }
       }
-      if (routing_layer_map.count(layer_shape.get_layer_idx()) == 0) {
-        continue;
+      for (const auto& metal : pin.get_layer_shape_list()) {
+        const auto layer = metal.get_layer_idx();
+        if (!routing.contains(layer)) continue;
+        const auto& rect = metal.get_shape();
+        const bool horizontal = RCXUTIL.isHorizontalDominant(rect);
+        const auto nodeAt = [&](const GTLPointInt& p) {
+          appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, layer, p);
+          const auto node = nodeIndex(layer, p);
+          const auto section = horizontal ? GTLRectInt(p.x(), gtl::yl(rect), p.x(), gtl::yh(rect))
+                                          : GTLRectInt(gtl::xl(rect), p.y(), gtl::xh(rect), p.y());
+          mergeNodeShape(node_list, node, section);
+          return node;
+        };
+        const bool start = isEndOnWiderSameLayerShape(pin, metal, horizontal, true);
+        const bool end = isEndOnWiderSameLayerShape(pin, metal, horizontal, false);
+        appendPinMetal(net.get_net_idx(), metal, start, end, cuts, edge_list, contacts, nodeAt);
       }
-      const GTLRectInt& rect = layer_shape.get_shape();
-      const int32_t x_low = RCXUTIL.minX(rect);
-      const int32_t x_high = RCXUTIL.maxX(rect);
-      const int32_t y_low = RCXUTIL.minY(rect);
-      const int32_t y_high = RCXUTIL.maxY(rect);
-      const bool is_horizontal = (x_high - x_low) >= (y_high - y_low);
-      const int32_t half_short_edge = (is_horizontal ? (y_high - y_low) : (x_high - x_low)) / 2;
-      const int32_t centre_y = (y_low + y_high) / 2;
-      const int32_t centre_x = (x_low + x_high) / 2;
-      const bool is_start_crossing = isEndOnWiderSameLayerShape(pin, layer_shape, is_horizontal, true);
-      const bool is_end_crossing = isEndOnWiderSameLayerShape(pin, layer_shape, is_horizontal, false);
-      const int32_t start_inset = is_start_crossing ? half_short_edge : 0;
-      const int32_t end_inset = is_end_crossing ? half_short_edge : 0;
-      const GTLPointInt start_point = is_horizontal ? GTLPointInt(x_low + start_inset, centre_y) : GTLPointInt(centre_x, y_low + start_inset);
-      const GTLPointInt end_point = is_horizontal ? GTLPointInt(x_high - end_inset, centre_y) : GTLPointInt(centre_x, y_high - end_inset);
-      appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, layer_shape.get_layer_idx(), start_point);
-      appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, layer_shape.get_layer_idx(), end_point);
-
-      // The shape itself conducts between the two endpoints it just produced.
-      const int32_t start_node_idx =
-          node_key_to_idx_map[TBNodeKey(layer_shape.get_layer_idx(), RCXUTIL.x(start_point), RCXUTIL.y(start_point))];
-      const int32_t end_node_idx = node_key_to_idx_map[TBNodeKey(layer_shape.get_layer_idx(), RCXUTIL.x(end_point), RCXUTIL.y(end_point))];
-      if (start_node_idx == end_node_idx) {
-        continue;
-      }
-      TopoEdge pin_edge(net.get_net_idx());
-      pin_edge.set_layer_idx(layer_shape.get_layer_idx());
-      pin_edge.set_start_node_idx(start_node_idx);
-      pin_edge.set_end_node_idx(end_node_idx);
-      pin_edge.set_shape(rect);
-      edge_list.push_back(std::move(pin_edge));
     }
   }
 
-  const auto nodeIndex = [&](int32_t layer, const GTLPointInt& point) {
-    return node_key_to_idx_map.at(TBNodeKey(layer, RCXUTIL.x(point), RCXUTIL.y(point)));
-  };
   auto append_route = [&](Segment& segment) {
     int32_t layer_idx = segment.get_layer_idx();
     int32_t start_node_idx = nodeIndex(layer_idx, segment.get_start_point());
@@ -368,14 +467,31 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
   for (Segment& segment : segments) {
     append_route(segment);
   }
-  const auto contact_endpoints = is_pin_only_net ? std::set<EndpointPair>{} : mergeParallelRoutes(edge_list, node_list);
+  auto contact_endpoints = is_pin_only_net ? std::set<EndpointPair>{} : mergeParallelRoutes(edge_list, node_list);
+  if (!contacts.empty()) {
+    std::set<EndpointPair> connected;
+    for (const auto& edge : edge_list)
+      connected.emplace(std::minmax(edge.get_start_node_idx(), edge.get_end_node_idx()));
+    for (const auto& contact : contacts) {
+      for (const auto& point : {contact.a, contact.b})
+        appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, contact.layer, point);
+      const int a = nodeIndex(contact.layer, contact.a), b = nodeIndex(contact.layer, contact.b);
+      if (!connected.emplace(std::minmax(a, b)).second) continue;
+      contact_endpoints.emplace(std::minmax(a, b));
+      auto& edge = edge_list.emplace_back(net.get_net_idx());
+      edge.set_layer_idx(contact.layer);
+      edge.set_start_node_idx(a);
+      edge.set_end_node_idx(b);
+      edge.set_is_contact(true);
+    }
+  }
   auto append_bridge = [&](Segment& bridge) {
     const auto layer = bridge.get_layer_idx();
     const auto& start = bridge.get_start_point();
     const auto& end = bridge.get_end_point();
     appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, layer, start);
     appendNodeIfAbsent(net, node_list, node_key_to_idx_map, consumed_pin_name_set, layer, end);
-    // A merged conductor already connects this pair through its contact edge.
+    // A contact edge already connects this pair.
     if (!contact_endpoints.contains(std::minmax(nodeIndex(layer, start), nodeIndex(layer, end)))) append_route(bridge);
   };
   for (Segment& bridge : buildViaEnclosureConnections(net)) {
@@ -388,11 +504,11 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
     append_bridge(bridge);
   }
 
-  for (Via& via : net.get_via_list()) {
+  for (Via& via : is_pin_only_net ? pin_vias : net.get_via_list()) {
     int32_t top_layer_idx = via.get_top_layer_shape().get_layer_idx();
     int32_t bottom_layer_idx = via.get_bottom_layer_shape().get_layer_idx();
-    int32_t top_node_idx = node_key_to_idx_map[TBNodeKey(top_layer_idx, RCXUTIL.x(via.get_point()), RCXUTIL.y(via.get_point()))];
-    int32_t bottom_node_idx = node_key_to_idx_map[TBNodeKey(bottom_layer_idx, RCXUTIL.x(via.get_point()), RCXUTIL.y(via.get_point()))];
+    const auto top_node_idx = nodeIndex(top_layer_idx, via.get_point());
+    const auto bottom_node_idx = nodeIndex(bottom_layer_idx, via.get_point());
     mergeNodeShape(node_list, top_node_idx, via.get_top_layer_shape().get_shape());
     mergeNodeShape(node_list, bottom_node_idx, via.get_bottom_layer_shape().get_shape());
 
