@@ -573,9 +573,15 @@ int32_t DefWrite::write_row()
   for (IdbRow* row : rows->get_row_list()) {
     IdbSite* site = row->get_site();
     string site_orient = IdbEnum::GetInstance()->get_site_property()->get_orient_name(site->get_orient());
-    writestr("ROW %s %s %d %d %s DO %d BY %d STEP %d %d ;\n", row->get_name().c_str(), row->get_site()->get_name().c_str(),
-             row->get_original_coordinate()->get_x(), row->get_original_coordinate()->get_y(), site_orient.c_str(), row->get_row_num_x(),
-             row->get_row_num_y(), row->get_step_x(), row->get_step_y());
+    writestr("ROW %s %s %d %d %s", row->get_name().c_str(), site->get_name().c_str(), row->get_original_coordinate()->get_x(),
+             row->get_original_coordinate()->get_y(), site_orient.c_str());
+    if (row->get_row_num_x() > 0 && row->get_row_num_y() > 0) {
+      writestr(" DO %d BY %d", row->get_row_num_x(), row->get_row_num_y());
+      if (row->get_step_x() >= 0 && row->get_step_y() >= 0) {
+        writestr(" STEP %d %d", row->get_step_x(), row->get_step_y());
+      }
+    }
+    writestr(" ;\n");
   }
 
   writestr(" \n");
@@ -644,7 +650,9 @@ int32_t DefWrite::write_component()
     string status = IdbEnum::GetInstance()->get_instance_property()->get_status_str(instance->get_status());
     string orient = IdbEnum::GetInstance()->get_site_property()->get_orient_name(instance->get_orient());
 
-    if (instance->has_placed()) {
+    if (instance->is_unplaced() && orient.empty()) {
+      writestr("    - %s %s %s + UNPLACED\n", inst_name.c_str(), instance->get_cell_master()->get_name().c_str(), type.c_str());
+    } else if (instance->has_placed()) {
       writestr("    - %s %s %s + %s ( %d %d ) %s \n", inst_name.c_str(), instance->get_cell_master()->get_name().c_str(), type.c_str(),
                status.c_str(), instance->get_coordinate()->get_x(), instance->get_coordinate()->get_y(), orient.c_str());
     } else {
@@ -654,7 +662,7 @@ int32_t DefWrite::write_component()
     /// halo
     auto halo = instance->get_halo();
     if (halo != nullptr) {
-      std::string str_soft = halo->is_soft() ? " [SOFT] " : " ";
+      std::string str_soft = halo->is_soft() ? " SOFT " : " ";
       writestr("      + HALO%s%d %d %d %d\n", str_soft.c_str(), halo->get_extend_lef(), halo->get_extend_bottom(), halo->get_extend_right(),
                halo->get_extend_top());
     }
@@ -781,6 +789,11 @@ int32_t DefWrite::write_blockage()
       IdbPlacementBlockage* placement_blockage = dynamic_cast<IdbPlacementBlockage*>(blockage);
 
       writestr("    - PLACEMENT ");
+      if (placement_blockage->is_soft()) {
+        writestr("+ SOFT ");
+      } else if (placement_blockage->is_partial()) {
+        writestr("+ PARTIAL %g ", placement_blockage->get_max_density());
+      }
 
       if (placement_blockage->is_pushdown() == true) {
         writestr("+ PUSHDOWN ");

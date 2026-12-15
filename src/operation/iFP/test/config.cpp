@@ -972,6 +972,7 @@ bool testIOCellRingCellsExport(const std::string& directory)
   const std::string capacity_path = directory + "/ring_cells/io_placer/io_capacity.rpt";
   std::ifstream cap2_stream(capacity_path);
   const std::string cap2_text((std::istreambuf_iterator<char>(cap2_stream)), std::istreambuf_iterator<char>());
+  cap2_stream.close();
   passed = check(cap2_text.find("right (DBU): line=180000 power=20000 signal=0 free=150000") != std::string::npos
                      && cap2_text.find("top (DBU): line=180000 power=20000 signal=0 free=150000") != std::string::npos
                      && cap2_text.find("left (DBU): line=180000 power=20000 signal=0 free=160000") != std::string::npos,
@@ -987,6 +988,7 @@ bool testIOCellRingCellsExport(const std::string& directory)
   passed = run_pass(1) && passed;
   std::ifstream cap1_stream(capacity_path);
   const std::string cap1_text((std::istreambuf_iterator<char>(cap1_stream)), std::istreambuf_iterator<char>());
+  cap1_stream.close();
   idb::IdbInstance* poc0 = design->get_instance_list()->find_instance("IO_RING_PVDDPOC_0");
   passed = check(cap1_text.find("right (DBU): line=180000 power=20000 signal=0 free=150000") != std::string::npos
                      && cap1_text.find("top (DBU): line=180000 power=20000 signal=0 free=160000") != std::string::npos && poc0 != nullptr

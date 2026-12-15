@@ -66,6 +66,17 @@ def antenna(manifest: dict[str, Any]) -> dict[str, Path]:
     return {"report": report_file}
 
 
+def utilization(manifest: dict[str, Any]) -> dict[str, Path]:
+    manifest["pdk"]["lefs"].append(manifest["inputs"]["lef"])
+    _setup(manifest)
+    _read_design(manifest)
+    output = _output(manifest, "summary.json")
+    _require(ecc_py.feature_summary(str(output)), "feature_summary")
+    written = _output(manifest, "area.def")
+    _require(ecc_py.def_save(str(written)), "def_save")
+    return {"summary": output, "def": written}
+
+
 def def_round_trip(manifest: dict[str, Any]) -> dict[str, Path]:
     _setup(manifest)
     _read_design(manifest)
@@ -1107,6 +1118,7 @@ SCENARIOS = {
     "combined_io": combined_io,
     "cts": cts,
     "def_round_trip": def_round_trip,
+    "utilization": utilization,
     "def_verify": def_verify,
     "drc": drc,
     "floorplan": floorplan,

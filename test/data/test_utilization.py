@@ -1,0 +1,164 @@
+import json
+
+import pytest
+from support import run_scenario
+
+
+@pytest.mark.parametrize("pad_source", ["", "+ SOURCE NETLIST", "+ SOURCE DIST"])
+def test_utilization_keeps_logic_and_macro_area_independent_of_io_source(
+    test_roots, tmp_path, pad_source
+):
+    lef = tmp_path / "cells.lef"
+    cells = {
+        "HARD_IP": ("BLOCK", 200, 120),
+        "IO_CELL": ("PAD", 30, 119.5),
+        "TIE_CELL": ("CORE TIEHIGH", 0.4, 1.8),
+        "SPARE_SPACE": ("CORE SPACER", 1, 1.8),
+        "TAP_CELL": ("CORE WELLTAP", 1, 1.8),
+        "ROW_END": ("ENDCAP PRE", 1, 1.8),
+    }
+    lef.write_text(
+        "VERSION 5.8 ;\n"
+        + "".join(
+            f"MACRO {name}\n CLASS {kind} ;\n SIZE {w} BY {h} ;\n END {name}\n"
+            for name, (kind, w, h) in cells.items()
+        )
+        + "END LIBRARY\n"
+    )
+    # Counterclockwise, open L shape with a nonzero origin and no rows.
+    design = tmp_path / "area.def"
+    design.write_text(
+        f"""VERSION 5.8 ;
+DESIGN area ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 1000 1000 ) ( 601000 1000 ) ( 601000 501000 )
+        ( 301000 501000 ) ( 301000 601000 ) ( 1000 601000 ) ;
+COMPONENTS 8 ;
+- u_ip HARD_IP + SOURCE USER + FIXED ( 101000 101000 ) N ;
+- u_pad IO_CELL {pad_source} + FIXED ( 1000 1000 ) N ;
+- u_tie TIE_CELL + UNPLACED ;
+- u_timing TIE_CELL + SOURCE TIMING + UNPLACED ;
+- u_physical TIE_CELL + SOURCE DIST + UNPLACED ;
+- u_fill SPARE_SPACE + UNPLACED ;
+- u_tap TAP_CELL + UNPLACED ;
+- u_end ROW_END + UNPLACED ;
+END COMPONENTS
+NETS 0 ;
+END NETS
+END DESIGN
+"""
+    )
+    result = run_scenario(
+        test_roots, "utilization", timeout=120, input_overrides={"lef": lef, "def": design}
+    )
+    report = json.loads(result.output_path("summary").read_text())
+    layout = report["Design Layout"]
+    assert layout["core_area"] == layout["die_area"] == 330000
+    assert (
+        layout["core_usage"]
+        == layout["die_usage"]
+        == pytest.approx((24000 + 2 * 0.72) / 330000, abs=1e-12)
+    )
+    assert report["Instances"]["macros"]["area"] == 24000
+    assert report["Instances"]["total"]["area"] == pytest.approx(24000 + 3585 + 3 * 0.72 + 3 * 1.8)
+    assert layout["std_cell_utilization"] is None
+    assert layout["core_physical_occupancy"] == pytest.approx((24000 + 3585) / 330000)
+    assert layout["die_physical_occupancy"] == layout["core_physical_occupancy"]
+
+
+def test_capacity_and_occupancy_use_clipped_unions(test_roots, tmp_path):
+    lef = tmp_path / "cells.lef"
+    lef.write_text("""VERSION 5.8 ;
+SITE unitSite
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+END unitSite
+MACRO IP_CELL
+  CLASS BLOCK ;
+  SIZE 1 BY 10 ;
+END IP_CELL
+MACRO UNIT_CELL
+  CLASS CORE ;
+  SIZE 1 BY 1 ;
+END UNIT_CELL
+END LIBRARY
+""")
+    design = tmp_path / "capacity.def"
+    design.write_text("""VERSION 5.8 ;
+DESIGN area ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 100000 10000 ) ;
+ROW R0 unitSite 0 0 N DO 100 BY 1 STEP 1000 0 ;
+ROW R1 unitSite 0 1000 FS DO 100 BY 1 STEP 1000 0 ;
+ROW R3 unitSite 0 3000 FS DO 100 BY 1 STEP 1000 0 ;
+ROW R4 unitSite 0 4000 N DO 50 BY 1 STEP 2000 0 ;
+COMPONENTS 6 ;
+- ip IP_CELL + FIXED ( 0 0 ) W + HALO 0 0 2000 0 ;
+- tap UNIT_CELL + SOURCE DIST + FIXED ( 14000 0 ) N ;
+- a UNIT_CELL + PLACED ( 15000 0 ) N ;
+- b UNIT_CELL + PLACED ( 15000 0 ) N ;
+- c UNIT_CELL + UNPLACED ;
+- outside UNIT_CELL + SOURCE DIST + FIXED ( 99500 6000 ) N ;
+END COMPONENTS
+BLOCKAGES 3 ;
+- PLACEMENT RECT ( 8000 0 ) ( 14000 1000 ) ;
+- PLACEMENT + SOFT RECT ( 0 1000 ) ( 100000 2000 ) ;
+- PLACEMENT + PARTIAL 50 RECT ( 0 3000 ) ( 100000 4000 ) ;
+END BLOCKAGES
+NETS 0 ;
+END NETS
+END DESIGN
+""")
+    for _ in range(2):
+        result = run_scenario(
+            test_roots, "utilization", timeout=120, input_overrides={"lef": lef, "def": design}
+        )
+        layout = json.loads(result.output_path("summary").read_text())["Design Layout"]
+        # Rows supply 350 sites. Macro + halo + overlapping blockage consume
+        # 14 sites once, plus one fixed physical cell. Unplaced c adds demand.
+        assert layout["std_cell_utilization"] == pytest.approx(3 / (350 - 14 - 1))
+        assert layout["core_usage"] == pytest.approx(13 / 500)
+        assert layout["core_physical_occupancy"] == pytest.approx(12 / 500)
+        assert layout["die_physical_occupancy"] == pytest.approx(12.5 / 1000)
+        design = result.output_path("def")
+
+
+@pytest.mark.parametrize(
+    ("row", "core_area", "capacity"),
+    [("W DO 1 BY 3 STEP 0 2000", 10, 6), ("N", 2, 2), ("N DO 4 BY 1", 8, 8)],
+)
+def test_row_site_extents_survive_round_trip(test_roots, tmp_path, row, core_area, capacity):
+    lef = tmp_path / "sites.lef"
+    lef.write_text("""VERSION 5.8 ;
+SITE rowSite
+ CLASS CORE ;
+ SIZE 1 BY 2 ;
+END rowSite
+MACRO ROW_CELL
+ CLASS CORE ;
+ SIZE 1 BY 2 ;
+END ROW_CELL
+END LIBRARY
+""")
+    design = tmp_path / "sites.def"
+    design.write_text(f"""VERSION 5.8 ;
+DESIGN area ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+ROW R rowSite 0 0 {row} ;
+COMPONENTS 1 ;
+- a ROW_CELL + UNPLACED ;
+END COMPONENTS
+NETS 0 ;
+END NETS
+END DESIGN
+""")
+    for _ in range(2):
+        result = run_scenario(
+            test_roots, "utilization", timeout=120, input_overrides={"lef": lef, "def": design}
+        )
+        layout = json.loads(result.output_path("summary").read_text())["Design Layout"]
+        assert layout["core_area"] == core_area
+        assert layout["std_cell_utilization"] == pytest.approx(2 / capacity)
+        assert layout["core_physical_occupancy"] == 0
+        design = result.output_path("def")

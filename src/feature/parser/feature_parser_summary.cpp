@@ -76,6 +76,10 @@ json FeatureParser::buildSummaryLayout()
 
   node["core_area"] = db_summary.layout.core_area;
   node["core_usage"] = db_summary.layout.core_usage;
+  const auto nullable = [](std::optional<double> value) { return value ? json(*value) : json(nullptr); };
+  node["std_cell_utilization"] = nullable(db_summary.layout.std_cell_utilization);
+  node["core_physical_occupancy"] = nullable(db_summary.layout.core_physical_occupancy);
+  node["die_physical_occupancy"] = nullable(db_summary.layout.die_physical_occupancy);
   node["core_bounding_width"] = db_summary.layout.core_bounding_width;
   node["core_bounding_height"] = db_summary.layout.core_bounding_height;
 

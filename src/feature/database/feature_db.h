@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,9 @@ struct SummaryLayout
   double core_usage;
   double core_bounding_width;
   double core_bounding_height;
+  std::optional<double> std_cell_utilization;
+  std::optional<double> core_physical_occupancy;
+  std::optional<double> die_physical_occupancy;
 };
 
 struct SummaryStatis
