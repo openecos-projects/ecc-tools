@@ -17,16 +17,20 @@
 #include "RCXInterface.hpp"
 
 #include "CapExtractor.hpp"
+#include "CaptabGenerator.hpp"
 #include "CompareSpefTool.hh"
 #include "Corner.hpp"
 #include "CornerData.hpp"
 #include "DataManager.hpp"
 #include "DumpNetShapeTool.hh"
 #include "EnvBuilder.hpp"
+#include "FRWCapExtractor.hpp"
+#include "FieldStackAdapter.hpp"
 #include "LayerShape.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PlotSpefTool.hh"
+#include "ProcessReader.hpp"
 #include "RCXHeader.hpp"
 #include "ResExtractor.hpp"
 #include "RunRCXFromTopologyTool.hh"
@@ -43,9 +47,194 @@
 
 namespace ircx {
 
+namespace {
+
+std::string stripLeadingDashes(std::string_view raw_key)
+{
+  while (!raw_key.empty() && raw_key.front() == '-') {
+    raw_key.remove_prefix(1);
+  }
+  return std::string(raw_key);
+}
+
+const std::any* findOptionValue(const std::map<std::string, std::any>& config_map, std::string_view bare_key)
+{
+  const std::string k1 = "-" + std::string(bare_key);
+  if (auto it = config_map.find(k1); it != config_map.end() && it->second.has_value()) {
+    return &it->second;
+  }
+  const std::string k2 = "--" + std::string(bare_key);
+  if (auto it = config_map.find(k2); it != config_map.end() && it->second.has_value()) {
+    return &it->second;
+  }
+  const std::string k3(bare_key);
+  if (auto it = config_map.find(k3); it != config_map.end() && it->second.has_value()) {
+    return &it->second;
+  }
+  return nullptr;
+}
+
+bool parseAnyBool(const std::any& val, bool& out)
+{
+  if (val.type() == typeid(bool)) {
+    out = std::any_cast<bool>(val);
+    return true;
+  }
+  if (val.type() == typeid(int)) {
+    const int v = std::any_cast<int>(val);
+    if (v == 0 || v == 1) {
+      out = (v != 0);
+      return true;
+    }
+    return false;
+  }
+  if (val.type() == typeid(std::string)) {
+    std::string s = std::any_cast<std::string>(val);
+    for (char& ch : s) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (s == "1" || s == "true" || s == "on" || s == "yes") {
+      out = true;
+      return true;
+    }
+    if (s == "0" || s == "false" || s == "off" || s == "no") {
+      out = false;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool parseAnyInt(const std::any& val, int& out)
+{
+  if (val.type() == typeid(int)) {
+    out = std::any_cast<int>(val);
+    return true;
+  }
+  if (val.type() == typeid(std::int64_t)) {
+    const auto v = std::any_cast<std::int64_t>(val);
+    if (v >= std::numeric_limits<int>::min() && v <= std::numeric_limits<int>::max()) {
+      out = static_cast<int>(v);
+      return true;
+    }
+    return false;
+  }
+  if (val.type() == typeid(std::string)) {
+    const std::string& s = std::any_cast<std::string>(val);
+    try {
+      std::size_t idx = 0;
+      const long long v = std::stoll(s, &idx);
+      if (idx == s.size() && v >= std::numeric_limits<int>::min() && v <= std::numeric_limits<int>::max()) {
+        out = static_cast<int>(v);
+        return true;
+      }
+    } catch (...) {
+      return false;
+    }
+  }
+  return false;
+}
+
+bool parseAnyUInt64(const std::any& val, std::uint64_t& out)
+{
+  if (val.type() == typeid(std::uint64_t)) {
+    out = std::any_cast<std::uint64_t>(val);
+    return true;
+  }
+  if (val.type() == typeid(std::size_t)) {
+    out = static_cast<std::uint64_t>(std::any_cast<std::size_t>(val));
+    return true;
+  }
+  if (val.type() == typeid(int)) {
+    const int v = std::any_cast<int>(val);
+    if (v >= 0) {
+      out = static_cast<std::uint64_t>(v);
+      return true;
+    }
+    return false;
+  }
+  if (val.type() == typeid(std::int64_t)) {
+    const auto v = std::any_cast<std::int64_t>(val);
+    if (v >= 0) {
+      out = static_cast<std::uint64_t>(v);
+      return true;
+    }
+    return false;
+  }
+  if (val.type() == typeid(std::string)) {
+    const std::string& s = std::any_cast<std::string>(val);
+    if (s.empty() || s.find('-') != std::string::npos) {
+      return false;
+    }
+    try {
+      std::size_t idx = 0;
+      const unsigned long long v = std::stoull(s, &idx);
+      if (idx == s.size()) {
+        out = static_cast<std::uint64_t>(v);
+        return true;
+      }
+    } catch (...) {
+      return false;
+    }
+  }
+  return false;
+}
+
+bool parseAnyDouble(const std::any& val, double& out)
+{
+  if (val.type() == typeid(double)) {
+    out = std::any_cast<double>(val);
+    return std::isfinite(out);
+  }
+  if (val.type() == typeid(int)) {
+    out = static_cast<double>(std::any_cast<int>(val));
+    return true;
+  }
+  if (val.type() == typeid(std::int64_t)) {
+    out = static_cast<double>(std::any_cast<std::int64_t>(val));
+    return true;
+  }
+  if (val.type() == typeid(std::uint64_t)) {
+    out = static_cast<double>(std::any_cast<std::uint64_t>(val));
+    return true;
+  }
+  if (val.type() == typeid(std::string)) {
+    const std::string& s = std::any_cast<std::string>(val);
+    try {
+      std::size_t idx = 0;
+      const double v = std::stod(s, &idx);
+      if (idx == s.size() && std::isfinite(v)) {
+        out = v;
+        return true;
+      }
+    } catch (...) {
+      return false;
+    }
+  }
+  return false;
+}
+
+bool parseAnyString(const std::any& val, std::string& out)
+{
+  if (val.type() == typeid(std::string)) {
+    out = std::any_cast<std::string>(val);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+field_solver::FieldSolverConfig& RCXInterface::activeFieldSolverConfig()
+{
+  if (DataManager::hasInst()) {
+    return RCXDM.getConfig().field_solver;
+  }
+  return _standalone_fs_config;
+}
+
 int32_t RCXInterface::normalizeThreadNumber(const nlohmann::json& config_json)
 {
-  // 使用当前运行环境的线程上限做保护。
   int32_t safe_thread_limit = std::max(1, omp_get_num_procs());
   const int32_t omp_thread_limit = omp_get_thread_limit();
   if (omp_thread_limit > 0) {
@@ -108,7 +297,7 @@ void RCXInterface::destroyInst()
   }
 }
 
-#if 1  // 外部调用RCX的API
+#if 1
 
 #if 1  // iRCX
 
@@ -169,6 +358,319 @@ void RCXInterface::runRCX()
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
+void RCXInterface::useFS(std::map<std::string, std::any> config_map)
+{
+  Logger::initInst();
+  std::string preset;
+  if (const std::any* v = findOptionValue(config_map, "preset")) {
+    if (!parseAnyString(*v, preset)) {
+      RCXLOG.error(Loc::current(), "use_fs: -preset expects a string (default | balanced | fast | signoff)");
+    }
+  } else {
+    RCXLOG.error(Loc::current(), "use_fs requires -preset <default|balanced|fast|signoff>");
+  }
+
+  field_solver::FieldSolverConfig& fs_cfg = activeFieldSolverConfig();
+  if (sfs::Status st = fs_cfg.applyPreset(preset); !st.ok()) {
+    RCXLOG.error(Loc::current(), "use_fs failed: ", st.message);
+  }
+  RCXLOG.info(Loc::current(), "Field solver preset set to '", sfs::accuracy_preset_name(fs_cfg.preset), "'.");
+}
+
+void RCXInterface::setFS(std::map<std::string, std::any> config_map)
+{
+  Logger::initInst();
+  if (config_map.empty()) {
+    RCXLOG.warn(Loc::current(), "set_fs called with no attributes; configuration unchanged.");
+    return;
+  }
+
+  field_solver::FieldSolverConfig staged = activeFieldSolverConfig();
+  sfs::ParamTable fdm_table;
+  sfs::ParamTable compile_table;
+  sfs::ParamTable solve_table;
+  bool touched_threads = false;
+  int requested_threads = 1;
+
+  for (const auto& [raw_key, raw_val] : config_map) {
+    if (!raw_val.has_value()) {
+      continue;
+    }
+    const std::string key = stripLeadingDashes(raw_key);
+
+    if (key == "use_uniform_grid") {
+      bool b = false;
+      if (!parseAnyBool(raw_val, b)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects boolean (0/1 or false/true)");
+      }
+      fdm_table.emplace_back(key, b);
+    } else if (key == "h_min" || key == "stretch_ratio" || key == "h_max" || key == "open_padding_xy"
+               || key == "padding_xy" || key == "open_padding_z" || key == "padding_z_top" || key == "coord_eps") {
+      double d = 0.0;
+      if (!parseAnyDouble(raw_val, d)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects a finite floating-point value");
+      }
+      fdm_table.emplace_back(key, d);
+    } else if (key == "enable_layered_diel") {
+      bool b = false;
+      if (!parseAnyBool(raw_val, b)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects boolean (0/1 or false/true)");
+      }
+      compile_table.emplace_back(key, b);
+    } else if (key == "unit_cube_panels" || key == "diel_z_slots" || key == "octree_max_depth"
+               || key == "octree_leaf_max_cands") {
+      int iv = 0;
+      if (!parseAnyInt(raw_val, iv)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects an integer value");
+      }
+      compile_table.emplace_back(key, iv);
+    } else if (key == "open_kill_radius_factor" || key == "kill_radius_factor") {
+      double d = 0.0;
+      if (!parseAnyDouble(raw_val, d)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects a finite floating-point value");
+      }
+      compile_table.emplace_back(key, d);
+      solve_table.emplace_back(key, d);
+    } else if (key == "target_rel_error" || key == "target_coupling_rel_error" || key == "coupling_min_ratio"
+               || key == "absorb_eps" || key == "default_inflate" || key == "halo_margin") {
+      double d = 0.0;
+      if (!parseAnyDouble(raw_val, d)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects a finite floating-point value");
+      }
+      solve_table.emplace_back(key, d);
+    } else if (key == "min_walks" || key == "max_walks" || key == "batch_size" || key == "seed") {
+      std::uint64_t uv = 0;
+      if (!parseAnyUInt64(raw_val, uv)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects a non-negative integer value");
+      }
+      solve_table.emplace_back(key, uv);
+    } else if (key == "use_antithetic" || key == "report_subnode_couplings" || key == "enable_tag_attribution") {
+      bool b = false;
+      if (!parseAnyBool(raw_val, b)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects boolean (0/1 or false/true)");
+      }
+      solve_table.emplace_back(key, b);
+    } else if (key == "max_hops_per_walk") {
+      int iv = 0;
+      if (!parseAnyInt(raw_val, iv)) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects an integer value");
+      }
+      solve_table.emplace_back(key, iv);
+    } else if (key == "num_threads") {
+      int iv = 0;
+      if (!parseAnyInt(raw_val, iv)) {
+        RCXLOG.error(Loc::current(), "set_fs: -num_threads expects a non-negative integer");
+      }
+      fdm_table.emplace_back(key, iv);
+      compile_table.emplace_back(key, iv);
+      solve_table.emplace_back(key, iv);
+      touched_threads = true;
+      requested_threads = iv;
+    } else if (key == "coup_cap_thresh" || key == "coupling_cap_threshold_ff") {
+      double d = 0.0;
+      if (!parseAnyDouble(raw_val, d) || d < 0.0) {
+        RCXLOG.error(Loc::current(), "set_fs: -", key, " expects a non-negative floating-point value (fF)");
+      }
+      staged.coupling_cap_threshold_ff = d;
+    } else {
+      RCXLOG.error(Loc::current(), "set_fs: unknown field solver attribute '-", key, "'");
+    }
+  }
+
+  if (!fdm_table.empty()) {
+    if (sfs::Status st = staged.fdm2d.apply(fdm_table); !st.ok()) {
+      RCXLOG.error(Loc::current(), "set_fs (FDM2D) failed: ", st.message);
+    }
+  }
+  if (!compile_table.empty()) {
+    if (sfs::Status st = staged.frw_compile.apply(compile_table); !st.ok()) {
+      RCXLOG.error(Loc::current(), "set_fs (FRWCompile) failed: ", st.message);
+    }
+  }
+  if (!solve_table.empty()) {
+    if (sfs::Status st = staged.frw_solve.apply(solve_table); !st.ok()) {
+      RCXLOG.error(Loc::current(), "set_fs (FRWSolve) failed: ", st.message);
+    }
+  }
+  if (touched_threads) {
+    staged.has_thread_override = true;
+    staged.thread_override = requested_threads;
+  }
+
+  activeFieldSolverConfig() = std::move(staged);
+  RCXLOG.info(Loc::current(), "Field solver configuration updated (", config_map.size(), " attribute(s)).");
+}
+
+void RCXInterface::captabGen(std::map<std::string, std::any> config_map)
+{
+  Logger::initInst();
+  Monitor monitor;
+  RCXLOG.info(Loc::current(), "Starting captab_gen...");
+
+  const bool has_dm = DataManager::hasInst();
+  field_solver::FieldSolverConfig fs_cfg = activeFieldSolverConfig();
+
+  if (const std::any* preset_val = findOptionValue(config_map, "preset")) {
+    std::string preset_str;
+    if (!parseAnyString(*preset_val, preset_str)) {
+      RCXLOG.error(Loc::current(), "captab_gen: -preset expects a string");
+    }
+    if (sfs::Status st = fs_cfg.applyPreset(preset_str); !st.ok()) {
+      RCXLOG.error(Loc::current(), "captab_gen: ", st.message);
+    }
+  }
+
+  std::string itf_path;
+  if (const std::any* v = findOptionValue(config_map, "itf")) {
+    parseAnyString(*v, itf_path);
+  } else if (has_dm && !RCXDM.getConfig().corner_list.empty()) {
+    itf_path = RCXDM.getConfig().corner_list.front().get_process_file_path();
+  }
+  if (itf_path.empty()) {
+    RCXLOG.error(Loc::current(), "captab_gen requires -itf <process_file> (or an initialized RCX corner)");
+  }
+
+  std::string map_path;
+  if (const std::any* v = findOptionValue(config_map, "map")) {
+    parseAnyString(*v, map_path);
+  } else if (has_dm && !RCXDM.getConfig().mapping_file_path.empty()) {
+    map_path = RCXDM.getConfig().mapping_file_path;
+  }
+
+  std::string width_map_path;
+  if (const std::any* v = findOptionValue(config_map, "width_map")) {
+    parseAnyString(*v, width_map_path);
+  }
+
+  std::string out_path;
+  if (const std::any* v = findOptionValue(config_map, "out")) {
+    parseAnyString(*v, out_path);
+  } else if (has_dm && !RCXDM.getConfig().corner_list.empty()) {
+    out_path = RCXDM.getConfig().corner_list.front().get_captab_file_path();
+  }
+  if (out_path.empty()) {
+    RCXLOG.error(Loc::current(), "captab_gen requires -out <captab_file>");
+  }
+
+  field_solver::CaptabOptions opts;
+  opts.fdm_config = fs_cfg.fdm2d;
+
+  if (const std::any* v = findOptionValue(config_map, "plane")) {
+    if (!parseAnyDouble(*v, opts.plane_width_um) || opts.plane_width_um <= 0.0) {
+      RCXLOG.error(Loc::current(), "captab_gen: -plane must be > 0 (um)");
+    }
+  }
+
+  if (const std::any* v = findOptionValue(config_map, "ratios")) {
+    std::string ratios_csv;
+    if (!parseAnyString(*v, ratios_csv)) {
+      RCXLOG.error(Loc::current(), "captab_gen: -ratios expects a comma-separated string");
+    }
+    opts.spacing_ratios = field_solver::CaptabGenerator::parseSpacingRatios(ratios_csv);
+  }
+
+  if (const std::any* v = findOptionValue(config_map, "threads")) {
+    if (!parseAnyInt(*v, opts.num_threads) || opts.num_threads <= 0) {
+      RCXLOG.error(Loc::current(), "captab_gen: -threads must be a positive integer");
+    }
+  } else if (has_dm) {
+    opts.num_threads = fs_cfg.resolveThreads(RCXDM.getConfig().thread_number);
+  } else if (fs_cfg.has_thread_override) {
+    opts.num_threads = fs_cfg.resolveThreads(1);
+  } else {
+    opts.num_threads = std::max(1, omp_get_max_threads());
+  }
+
+  if (const std::any* v = findOptionValue(config_map, "apply_scale")) {
+    if (!parseAnyBool(*v, opts.apply_half_node_scale)) {
+      RCXLOG.error(Loc::current(), "captab_gen: -apply_scale expects 0/1 or false/true");
+    }
+  }
+
+  ProcessParseOptions parse_options;
+  if (has_dm && !RCXDM.getConfig().corner_list.empty()) {
+    parse_options = RCXDM.getConfig().corner_list.front().get_process_options();
+  }
+  auto parsed = readProcessFile(itf_path, parse_options);
+  std::ostringstream errors;
+  for (const auto& diagnostic : parsed.diagnostics) {
+    const auto message = diagnostic.source_name + ":" + std::to_string(diagnostic.begin.line) + ":"
+        + std::to_string(diagnostic.begin.column) + " [" + diagnostic.code + "] " + diagnostic.field_path + ": " + diagnostic.message;
+    if (diagnostic.severity == ProcessSeverity::kError) {
+      errors << message << '\n';
+    } else {
+      RCXLOG.warn(Loc::current(), message);
+    }
+  }
+  if (!parsed) {
+    RCXLOG.error(Loc::current(), "captab_gen failed to parse process file '", itf_path, "':\n", errors.str());
+  }
+
+  field_solver::FieldStack stack;
+  if (!map_path.empty()) {
+    const field_solver::StandaloneLayerMap layer_map = field_solver::FieldStackAdapter::readLayerMapFile(map_path);
+    stack = field_solver::FieldStackAdapter::build(*parsed.technology, &layer_map);
+  } else if (has_dm && !RCXDM.getDatabase().get_layer_table().get_design_name_to_process_name_map().empty()) {
+    stack = field_solver::FieldStackAdapter::buildFromLayerTable(*parsed.technology, RCXDM.getDatabase().get_layer_table());
+  } else {
+    stack = field_solver::FieldStackAdapter::build(*parsed.technology, nullptr);
+  }
+
+  if (!width_map_path.empty()) {
+    field_solver::FieldStackAdapter::applyWidthMapFile(width_map_path, stack);
+  }
+
+  const field_solver::CaptabGenStats stats = field_solver::CaptabGenerator::generateToFile(stack, opts, out_path);
+  RCXLOG.info(Loc::current(),
+              "Completed captab_gen -> '",
+              out_path,
+              "' (rows=",
+              stats.total_rows,
+              ", solved_2d_fdm=",
+              stats.solved_patterns,
+              ", threads=",
+              opts.num_threads,
+              ", elapsed_s=",
+              stats.elapsed_sec,
+              ")",
+              monitor.getStatsInfo());
+}
+
+void RCXInterface::runFSFRW()
+{
+  if (!DataManager::hasInst()) {
+    Logger::initInst();
+    RCXLOG.error(Loc::current(), "fs_frw requires init_rcx to be called first.");
+  }
+
+  Monitor monitor;
+  RCXLOG.info(Loc::current(), "Starting fs_frw...");
+
+  TopoBuilder::initInst();
+  RCXTB.build();
+  TopoBuilder::destroyInst();
+
+  EnvBuilder::initInst();
+  RCXEB.build();
+  EnvBuilder::destroyInst();
+
+  VarProcessor::initInst();
+  RCXVP.process();
+  VarProcessor::destroyInst();
+
+  ResExtractor::initInst();
+  RCXRE.extract();
+  ResExtractor::destroyInst();
+
+  field_solver::FRWCapExtractor::extract();
+
+  SPEFWriter::initInst();
+  RCXSW.write();
+  SPEFWriter::destroyInst();
+
+  RCXLOG.info(Loc::current(), "Completed fs_frw", monitor.getStatsInfo());
+}
+
 void RCXInterface::destroyRCX()
 {
   Monitor monitor;
@@ -176,6 +678,7 @@ void RCXInterface::destroyRCX()
 
   RCXDM.output();
   DataManager::destroyInst();
+  _standalone_fs_config = field_solver::FieldSolverConfig{};
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 
@@ -306,7 +809,7 @@ void RCXInterface::plotSpef(std::map<std::string, std::any> config_map)
 
 #endif
 
-#if 1  // RCX调用外部的API
+#if 1
 
 #if 1  // TopData
 
@@ -329,7 +832,6 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   config.output_directory_path = ".";
   config.report_geometry = false;
 
-  // 配置文件
   std::error_code path_error;
   std::filesystem::path config_file_path = std::filesystem::absolute(RCXUTIL.getConfigValue<std::string>(config_map, "-config", ""), path_error);
   if (path_error)
@@ -356,7 +858,6 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 
   std::filesystem::path config_directory_path = config_file_path.parent_path();
 
-  // 通用配置
   config.thread_number = normalizeThreadNumber(config_json);
   if (config_json.contains("output")) {
     std::string output_directory_path = string_field(config_json, "output");
@@ -455,6 +956,7 @@ void RCXInterface::wrapDatabase()
   wrapNetList();
   wrapSpecialNet();
   wrapDensityMetal();
+  wrapEnvGroundShapes();
 }
 
 void RCXInterface::wrapDBInfo()

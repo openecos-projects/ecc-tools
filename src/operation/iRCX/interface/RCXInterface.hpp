@@ -16,9 +16,10 @@
 // ***************************************************************************************
 #pragma once
 
+#include "FieldSolverConfig.hpp"
 #include "RCXHeader.hpp"
 
-#if 1  // 前向声明
+#if 1
 
 namespace idb {
 class IdbLayerRouting;
@@ -44,11 +45,15 @@ class RCXInterface
   static RCXInterface& getInst();
   static void destroyInst();
 
-#if 1  // 外部调用RCX的API
+#if 1
 
 #if 1  // iRCX
   void initRCX(std::map<std::string, std::any> config_map);
   void runRCX();
+  void useFS(std::map<std::string, std::any> config_map);
+  void setFS(std::map<std::string, std::any> config_map);
+  void captabGen(std::map<std::string, std::any> config_map);
+  void runFSFRW();
   void destroyRCX();
   void compareSpef(std::map<std::string, std::any> config_map);
   void dumpNetShape();
@@ -58,7 +63,7 @@ class RCXInterface
 
 #endif
 
-#if 1  // RCX调用外部的API
+#if 1
 
 #if 1  // TopData
 
@@ -84,6 +89,7 @@ class RCXInterface
   void wrapVia(Net& net, idb::IdbVia* idb_via);
   void wrapSpecialNet();
   void wrapDensityMetal();
+  void wrapEnvGroundShapes();
 #endif
 #endif
 
@@ -105,8 +111,10 @@ class RCXInterface
   RCXInterface& operator=(const RCXInterface& other) = delete;
   RCXInterface& operator=(RCXInterface&& other) = delete;
   // function
-  // 归一化 thread_num，避免过量起线程。
   static int32_t normalizeThreadNumber(const nlohmann::json& config_json);
+  field_solver::FieldSolverConfig& activeFieldSolverConfig();
+
+  field_solver::FieldSolverConfig _standalone_fs_config;
 };
 
 }  // namespace ircx

@@ -82,4 +82,16 @@ if(BUILD_TESTING)
   foreach(scenario wire_etch via_area invalid_geometry process_input logger_exit nominal_density interval_process)
     add_test(NAME ircx_resistance_${scenario} COMMAND ircx_resistance_geometry_test ${scenario})
   endforeach()
+
+  add_executable(ircx_field_solver_test RCXFieldSolverTest.cpp)
+  target_link_libraries(ircx_field_solver_test
+      PRIVATE
+      ircx_interface
+      ircx_data_manager
+      ircx_process_parser
+      ircx_cap_table
+      ircx_utility
+      idm
+  )
+  add_test(NAME ircx_field_solver_test COMMAND ircx_field_solver_test)
 endif()
