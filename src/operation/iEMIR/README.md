@@ -38,8 +38,10 @@ destroy_emir
 | `-thread_number` | OpenMP thread count. |
 
 The `# iEMIR_INSTANCE_POWER_V1` line emitted by iPW is an optional comment,
-not a required format marker. Blank lines and lines whose first non-whitespace
-character is `#` are ignored. The seven-column TSV header is required:
+not a required format marker (V2 marks averaged per-supply export and V3 marks
+peak-window per-supply export; all are ignored). Blank lines and lines whose
+first non-whitespace character is `#` are ignored. The seven-column TSV header
+is required:
 
 ```text
 instance_name	voltage_v	internal_power_w	switching_power_w	leakage_power_w	total_power_w	average_current_a

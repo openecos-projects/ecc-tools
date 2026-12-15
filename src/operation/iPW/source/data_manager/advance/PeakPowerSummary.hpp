@@ -84,10 +84,13 @@ class PeakPowerSummary
   void set_is_enabled(const bool is_enabled) { _is_enabled = is_enabled; }
   // function
   // 复位峰值结果，重复运行前调用；峰值与窗口列表必须同时清，否则导出会对不上。
+  // 实例峰值值体（含每轨峰值）必须一并复位：update/merge 只在更大功率时覆盖，
+  // 残留的上一轮峰值会污染下一轮结果。
   void reset()
   {
     _is_enabled = false;
     _total_peak_value = PeakPowerValue();
+    _instance_peak_value_list.assign(_instance_peak_value_list.size(), PeakPowerValue());
     std::fill(_instance_peak_written.begin(), _instance_peak_written.end(), 0);
     _window_list.clear();
   }
