@@ -1482,6 +1482,12 @@ auto BuildClusterLevel(std::span<const ClockLoad> loads, const StageTimingModel&
         continue;
       }
       if (members.size() <= 1U) {
+        if (members.size() == 1U && invert) {
+          if (auto buffered = select(loads, members, placement, loads[members.front()].polarity)) {
+            certified.clusters.push_back({std::move(members), std::move(buffered)});
+            continue;
+          }
+        }
         certified.success = false;
         break;
       }

@@ -848,8 +848,7 @@ auto RunSynthesis(const Callback& on_synthesis_complete, bool track_sizing_edits
     CTSLOG.info(Loc::current(), "Clock route obstructions: vertical_regions=", obstructions.vertical_blocked.size(),
                 " horizontal_regions=", obstructions.horizontal_blocked.size(), " via_regions=", obstructions.via_blocked.size(), " distinct_x=", xs.size(),
                 " distinct_y=", ys.size(), " query_wall_s=", query_wall_s);
-    Router::installClockRouteObstructions(std::move(obstructions.vertical_blocked), std::move(obstructions.horizontal_blocked),
-                                          std::move(obstructions.via_blocked));
+    Router::installClockRouteObstructions(std::move(obstructions));
   }
   CTSLOG.info(Loc::current(), "CTS cluster memory: stage=route_obstructions, rss_mib=", Utility::currentRssMb().value_or(0.0));
   SynthesisTraceSummary summary;

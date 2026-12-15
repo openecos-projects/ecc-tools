@@ -69,6 +69,12 @@ struct ClockRouteObstructions
   std::vector<ClockWireRect> vertical_blocked;
   std::vector<ClockWireRect> horizontal_blocked;
   std::vector<ClockWireRect> via_blocked;
+  // Physical-only channel obstacles (same metal OBS, saturated bypass keepouts,
+  // and ROUTEHALO, omitting placement-HALO channel pinching). Populated only
+  // when placement-HALO pinching closed at least one additional channel.
+  std::vector<ClockWireRect> physical_vertical_blocked;
+  std::vector<ClockWireRect> physical_horizontal_blocked;
+  bool has_placement_halo_pinch = false;
 };
 
 struct ClockWireTrack

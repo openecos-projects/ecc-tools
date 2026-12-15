@@ -364,6 +364,7 @@ struct MacroRouteObstructions
   LayerBoxes layers;
   int64_t lower_halo;
   int64_t upper_halo;
+  int64_t route_halo = 0;
 
   auto channelBoxes() -> const std::vector<ClockWireRect>&
   {
@@ -401,7 +402,7 @@ auto routeHaloDistance(idb::IdbRouteHalo* halo, const std::vector<int32_t>& ids,
   return covers_direction ? std::max(0, halo->get_route_distance()) : 0;
 }
 
-auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool vertical, std::vector<ClockWireRect>& blocked) -> void
+auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool vertical, std::vector<ClockWireRect>& blocked, bool placement_halo_only) -> void
 {
   const auto across_channel = [vertical](ClockWireRect box) -> ClockWireRect {
     if (!vertical) {
@@ -413,8 +414,10 @@ auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool ver
   for (auto& lower : macros) {
     const auto lower_bounds = across_channel(lower.bounds);
     for (auto& upper : macros) {
-      const auto reach = lower.upper_halo + upper.lower_halo;
-      if (&lower == &upper || reach <= 0) {
+      const auto route_reach = lower.route_halo + upper.route_halo;
+      const auto full_reach = std::max(lower.route_halo, lower.upper_halo) + std::max(upper.route_halo, upper.lower_halo);
+      const auto reach = placement_halo_only ? full_reach : route_reach;
+      if (&lower == &upper || reach <= 0 || (placement_halo_only && full_reach <= route_reach)) {
         continue;
       }
       const auto upper_bounds = across_channel(upper.bounds);
@@ -429,7 +432,8 @@ auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool ver
           const auto b = across_channel(second);
           const auto overlap_low = std::max(a.ymin, b.ymin);
           const auto overlap_high = std::min(a.ymax, b.ymax);
-          if (a.xmax >= b.xmin || b.xmin - a.xmax > reach || overlap_low >= overlap_high)
+          const auto gap = b.xmin - a.xmax;
+          if (gap <= 0 || gap > reach || (placement_halo_only && gap <= route_reach) || overlap_low >= overlap_high)
             continue;
           // Include the already blocked faces in the shared strip. The route index uses
           // open bounds, so a gap-only rectangle would leave a seam at either face.
@@ -1038,7 +1042,7 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
         layer_boxes.push_back(std::move(common));
       }
       const auto route_halo = routeHaloDistance(inst->get_route_halo(), ids, layers);
-      macros.push_back({bounds, std::move(layer_boxes), std::max<int64_t>(route_halo, lower_halo), std::max<int64_t>(route_halo, upper_halo)});
+      macros.push_back({bounds, std::move(layer_boxes), lower_halo, upper_halo, route_halo});
     };
     append_blocked(vertical_ids, output.obstructions.vertical_blocked, output.vertical, hard_halo ? halo->get_extend_lef() : 0,
                    hard_halo ? halo->get_extend_right() : 0, false);
@@ -1068,17 +1072,36 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
       append(horizontal_macros, macro.horizontal);
     }
   }
-  appendPinchedChannels(vertical_macros, true, result.vertical_blocked);
-  appendPinchedChannels(horizontal_macros, false, result.horizontal_blocked);
+  appendPinchedChannels(vertical_macros, true, result.vertical_blocked, false);
+  appendPinchedChannels(horizontal_macros, false, result.horizontal_blocked, false);
+  const auto physical_vertical_count = result.vertical_blocked.size();
+  const auto physical_horizontal_count = result.horizontal_blocked.size();
+  appendPinchedChannels(vertical_macros, true, result.vertical_blocked, true);
+  appendPinchedChannels(horizontal_macros, false, result.horizontal_blocked, true);
+  result.has_placement_halo_pinch = result.vertical_blocked.size() > physical_vertical_count || result.horizontal_blocked.size() > physical_horizontal_count;
+  const auto finalize_blocked = [&](std::vector<ClockWireRect>& rects, bool across_x) -> void {
+    if (technology) {
+      rects = BuildClockWireBlockedSlabs(rects, across_x);
+    } else {
+      mergeCollinearObstructions(rects, true, true);
+      mergeCollinearObstructions(rects, false, true);
+    }
+  };
+  if (result.has_placement_halo_pinch) {
+    result.physical_vertical_blocked.assign(result.vertical_blocked.begin(),
+                                            result.vertical_blocked.begin() + static_cast<std::ptrdiff_t>(physical_vertical_count));
+    result.physical_horizontal_blocked.assign(result.horizontal_blocked.begin(),
+                                              result.horizontal_blocked.begin() + static_cast<std::ptrdiff_t>(physical_horizontal_count));
+    finalize_blocked(result.physical_vertical_blocked, false);
+    finalize_blocked(result.physical_horizontal_blocked, true);
+  }
+  finalize_blocked(result.vertical_blocked, false);
+  finalize_blocked(result.horizontal_blocked, true);
   if (technology) {
-    result.vertical_blocked = BuildClockWireBlockedSlabs(result.vertical_blocked, false);
-    result.horizontal_blocked = BuildClockWireBlockedSlabs(result.horizontal_blocked, true);
     result.via_blocked = BuildClockViaBlockedSlabs(result.via_blocked);
   } else {
-    for (auto* blocked : {&result.vertical_blocked, &result.horizontal_blocked, &result.via_blocked}) {
-      mergeCollinearObstructions(*blocked, true, true);
-      mergeCollinearObstructions(*blocked, false, true);
-    }
+    mergeCollinearObstructions(result.via_blocked, true, true);
+    mergeCollinearObstructions(result.via_blocked, false, true);
   }
   return _clock_route_obstructions.try_emplace(key, std::move(result)).first->second;
 }

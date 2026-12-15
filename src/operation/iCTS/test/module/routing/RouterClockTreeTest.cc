@@ -1061,5 +1061,79 @@ TEST(RouterClockTreeTest, ClockRouteReachesAPinInsideARegionFromItsNearestEdge)
   EXPECT_EQ(ClockRouteLengthDbu(Point(200, 250), Point(200, 101)), 351);
 }
 
+TEST(RouterClockTreeTest, PlacementHaloPinchRetainsPhysicalChannelsWhileRouteHaloClosesBoth)
+{
+  idb::IdbLayout layout;
+  idb::IdbCellMaster master;
+  idb::IdbDesign design(&layout);
+  master.set_type(idb::CellMasterType::kBlock);
+  master.set_width(100);
+  master.set_height(100);
+  auto* vertical = dynamic_cast<idb::IdbLayerRouting*>(layout.get_layers()->set_layer("vertical", "ROUTING"));
+  ASSERT_NE(vertical, nullptr);
+  vertical->set_direction(idb::IdbLayerDirection::kVertical);
+  layout.get_layers()->add_routing_layer(vertical);
+  auto* metal = master.add_obs()->add_obs_layer()->get_shape();
+  metal->set_layer(vertical);
+  metal->add_rect(0, 0, 100, 100);
+
+  auto* first = design.get_instance_list()->add_instance("first");
+  auto* second = design.get_instance_list()->add_instance("second");
+  for (auto* inst : {first, second}) {
+    inst->set_cell_master(&master);
+    inst->set_orient(idb::IdbOrient::kN_R0, false);
+    inst->set_status_placed();
+  }
+  first->set_coodinate(100, 100);
+  second->set_coodinate(230, 100);
+  for (auto* inst : {first, second}) {
+    auto* halo = inst->set_halo();
+    halo->set_extend_lef(15);
+    halo->set_extend_right(15);
+    halo->set_soft(false);
+  }
+  icts::Wrapper wrapper;
+  wrapper.set_idb_layout(&layout);
+  wrapper.set_idb_design(&design);
+
+  const auto placement_only = wrapper.queryClockRouteObstructions({1U});
+  EXPECT_TRUE(placement_only.has_placement_halo_pinch);
+  const icts::ClockRouteObstacles pinched(placement_only.vertical_blocked, placement_only.horizontal_blocked, placement_only.via_blocked);
+  const icts::ClockRouteObstacles physical(placement_only.physical_vertical_blocked, placement_only.physical_horizontal_blocked, placement_only.via_blocked);
+  EXPECT_FALSE(pinched.direct(Point(215, 50), Point(215, 250)));
+  EXPECT_TRUE(physical.direct(Point(215, 50), Point(215, 250)));
+  EXPECT_FALSE(physical.direct(Point(150, 50), Point(150, 250)));
+  EXPECT_FALSE(physical.direct(Point(280, 50), Point(280, 250)));
+
+  // An explicit ROUTEHALO covering the same gap closes the physical channel too.
+  for (auto* inst : {first, second}) {
+    auto* route_halo = inst->set_route_halo();
+    route_halo->set_route_distance(15);
+    route_halo->set_layer_bottom(vertical);
+    route_halo->set_layer_top(vertical);
+  }
+  const auto with_route_halo = wrapper.queryClockRouteObstructions({1U});
+  EXPECT_FALSE(with_route_halo.has_placement_halo_pinch);
+  const icts::ClockRouteObstacles route_blocked(with_route_halo.vertical_blocked, with_route_halo.horizontal_blocked, with_route_halo.via_blocked);
+  EXPECT_FALSE(route_blocked.direct(Point(215, 50), Point(215, 250)));
+}
+
+TEST(RouterClockTreeTest, EscapeCornersExposeBothSidesOfBlockingObstacle)
+{
+  const icts::ClockRouteObstacles vertical_wall({{100, 100, 300, 200}}, {}, {});
+  const auto vertical_corners = vertical_wall.escapeCorners(Point(200, 50), Point(200, 250));
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(100, 50)), vertical_corners.end());
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(300, 50)), vertical_corners.end());
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(100, 250)), vertical_corners.end());
+  EXPECT_NE(std::ranges::find(vertical_corners, Point(300, 250)), vertical_corners.end());
+
+  const icts::ClockRouteObstacles horizontal_wall({}, {{100, 100, 200, 300}}, {});
+  const auto horizontal_corners = horizontal_wall.escapeCorners(Point(50, 200), Point(250, 200));
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(50, 100)), horizontal_corners.end());
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(50, 300)), horizontal_corners.end());
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(250, 100)), horizontal_corners.end());
+  EXPECT_NE(std::ranges::find(horizontal_corners, Point(250, 300)), horizontal_corners.end());
+}
+
 }  // namespace
 }  // namespace icts_test

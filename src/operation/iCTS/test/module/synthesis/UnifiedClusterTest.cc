@@ -6250,4 +6250,167 @@ TEST(UnifiedCluster, AdvanceIsolatedLoadBridgesUnplaceableSpanBeyondRobustTrunkR
   EXPECT_LE(std::ranges::max(bridged_child.worst_slew_ns), far_trunk.slew_limit_ns);
 }
 
+TEST(UnifiedCluster, SingleSinkLeafUsesOpenUpperBypassInsteadOfBasePairDetour)
+{
+  const ClockRouteSegmentRc rc{.dbu_per_um = 10, .resistance_per_um_ohm = 1.0, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002};
+  const ClockRouteObstructions upper_open{};
+  ClockRouteObstructions base_blocked;
+  base_blocked.vertical_blocked = {{100, 100, 500, 200}};
+  base_blocked.horizontal_blocked = {{100, 100, 500, 200}};
+  const RouteEstimator routing(rc, upper_open, base_blocked);
+  const RouteEstimator base_only(rc, base_blocked);
+
+  for (const auto kind : {LoadKind::kSinkMacro, LoadKind::kSinkFF}) {
+    const ClockLoad sink{.kind = kind, .access_geom = {.point = {300, 250}}, .pin_cap_pf = 0.005, .slew_limit_ns = 0.5};
+    const auto measured = routing.measure({300, 50}, std::span(&sink, 1U));
+    const auto base = base_only.measure({300, 50}, std::span(&sink, 1U));
+    ASSERT_TRUE(measured.has_value());
+    ASSERT_TRUE(base.has_value());
+    EXPECT_NEAR(measured->wirelength_um, 20.0, kTolerance);
+    EXPECT_GT(base->wirelength_um, 50.0);
+  }
+
+  // A shared multi-load leaf straddling the base-pair macro wall still prices the base-pair detour.
+  const std::array shared{
+      ClockLoad{.kind = LoadKind::kSinkFF, .access_geom = {.point = {300, 50}}, .pin_cap_pf = 0.005, .slew_limit_ns = 0.5},
+      ClockLoad{.kind = LoadKind::kSinkMacro, .access_geom = {.point = {300, 250}}, .pin_cap_pf = 0.005, .slew_limit_ns = 0.5},
+  };
+  const auto shared_route = routing.measure({300, 50}, shared);
+  const auto shared_base = base_only.measure({300, 50}, shared);
+  ASSERT_TRUE(shared_route.has_value());
+  ASSERT_TRUE(shared_base.has_value());
+  EXPECT_DOUBLE_EQ(shared_route->wirelength_um, shared_base->wirelength_um);
+}
+
+TEST(UnifiedCluster, TrappedMacroLeafEscapesBehindPlacementHaloPinchedRowAndMatchesRouter)
+{
+  // Three Row-1 macros separated by 30-DBU inter-macro vertical channels under a shared placement halo.
+  ClusterFixture fixture({100, 100}, 4U, 2000, 10);
+  auto& input = fixture.input;
+  input.route_rc = {.dbu_per_um = 10, .resistance_per_um_ohm = 1.0, .capacitance_per_um_pf = 0.0025, .timing_capacitance_per_um_pf = 0.0025};
+  input.max_cap_pf = 0.15;
+  input.source.cap_limit_pf = 0.15;
+
+  constexpr icts::ClockWireRect row1_left{100, 1000, 550, 1040};
+  constexpr icts::ClockWireRect row1_mid{580, 1000, 1030, 1040};
+  constexpr icts::ClockWireRect row1_right{1060, 1000, 1510, 1040};
+  constexpr icts::ClockWireRect row1_pinched{100, 1000, 1510, 1040};
+  constexpr icts::ClockWireRect row2_mid{580, 1070, 1030, 1110};
+  input.obstructions = {
+      .vertical_blocked = {row1_pinched, row2_mid},
+      .horizontal_blocked = {},
+      .via_blocked = {row1_left, row1_mid, row1_right, row2_mid},
+      .physical_vertical_blocked = {row1_left, row1_mid, row1_right, row2_mid},
+      .physical_horizontal_blocked = {},
+      .has_placement_halo_pinch = true,
+  };
+  input.pin_access_obstructions.vertical_blocked = {row1_left, row1_mid, row1_right, row2_mid};
+  input.pin_access_obstructions.horizontal_blocked = {row1_left, row1_mid, row1_right, row2_mid};
+  // Placement halo blocks stdcells across the whole macro array and its 30-DBU south margin.
+  input.placement.blockages.push_back({.bounds = {70, 970, 1540, 2000}, .max_density = std::nullopt});
+
+  const ClockLoad macro_load{
+      .kind = LoadKind::kSinkMacro,
+      .access_geom = {.point = {805, 1070}},
+      .pin_cap_pf = 0.004,
+      .slew_limit_ns = 0.5,
+      .polarity = Polarity::kNonInverted,
+      .sink_weight = 1U,
+  };
+  const auto timing = StageTimingModel::calibrate(input.masters, input.route_rc, input.max_cap_pf, input.max_slew_ns);
+  ASSERT_TRUE(timing.has_value());
+  const RouteEstimator routing(input.route_rc, input.obstructions, input.pin_access_obstructions);
+  const DriverPlacement placement(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+
+  // Midpoint south of Row 1 requires a U-turn around row1_mid (~55 um -> 0.14+ pF);
+  // escape at the channel entrance (x=580 or x=1030) cuts it to ~33 um (~0.086 pF).
+  const auto midpoint_route = routing.measure({805, 960}, std::span(&macro_load, 1U));
+  ASSERT_TRUE(midpoint_route.has_value());
+  EXPECT_GT(midpoint_route->wirelength_um, 50.0);
+
+  const auto selected = placement.select(std::span(&macro_load, 1U), Polarity::kNonInverted);
+  ASSERT_TRUE(selected.has_value());
+  EXPECT_EQ(selected->anchor, AnchorKind::kMacroEscape);
+  EXPECT_LT(selected->route.wirelength_um, 40.0);
+  EXPECT_LE(std::max(selected->route.physical_load_pf, selected->route.timing_load_pf), input.max_cap_pf);
+
+  // Router::buildRoutedClockNetTree agrees with RouteEstimator for dedicated macro leaves
+  // and keeps trunks detouring around the placement-halo pinched slab.
+  struct ResetObstructions
+  {
+    ~ResetObstructions() { icts::Router::clearClockRouteObstructions(); }
+  };
+  const ResetObstructions reset;
+  icts::Router::installClockRouteObstructions(input.obstructions);
+
+  icts::Inst buf_inst("leaf_buf", "BUF", icts::InstType::kBuffer, selected->output);
+  icts::Inst macro_inst("sram_cut", "SRAM", icts::InstType::kMacroBlock, {580, 1070});
+  icts::Inst trunk_inst("trunk_buf", "BUF", icts::InstType::kBuffer, {805, 1070});
+  Pin drv_pin("Y", icts::PinType::kOut, selected->output);
+  Pin macro_pin("CLK", icts::PinType::kIn, macro_load.access_geom.point);
+  Pin trunk_pin("A", icts::PinType::kIn, {805, 1070});
+  drv_pin.set_inst(&buf_inst);
+  macro_pin.set_inst(&macro_inst);
+  trunk_pin.set_inst(&trunk_inst);
+
+  icts::Net macro_net("macro_leaf_net");
+  macro_net.set_driver(&drv_pin);
+  macro_net.set_loads({&macro_pin});
+  const auto macro_tree = icts::Router::buildRoutedClockNetTree(macro_net);
+  ASSERT_TRUE(macro_tree.validate());
+  double macro_tree_um = 0.0;
+  for (const auto& edge : macro_tree.get_edges()) {
+    macro_tree_um += static_cast<double>(edge.routed_distance) / input.route_rc.dbu_per_um;
+  }
+  EXPECT_NEAR(macro_tree_um, selected->route.wirelength_um, kTolerance);
+
+  icts::Net trunk_net("trunk_net");
+  trunk_net.set_driver(&drv_pin);
+  trunk_net.set_loads({&trunk_pin});
+  const auto trunk_tree = icts::Router::buildRoutedClockNetTree(trunk_net);
+  ASSERT_TRUE(trunk_tree.validate());
+  double trunk_tree_um = 0.0;
+  for (const auto& edge : trunk_tree.get_edges()) {
+    trunk_tree_um += static_cast<double>(edge.routed_distance) / input.route_rc.dbu_per_um;
+  }
+  EXPECT_GT(trunk_tree_um, 100.0);
+
+  // When the closer edge (x=580) is placement-blocked, escape corners still find the open opposite edge (x=1030).
+  input.placement.blockages.push_back({.bounds = {0, 0, 800, 2000}, .max_density = std::nullopt});
+  const DriverPlacement east_only(*timing, routing, input.placement, input.source.point, input.max_slew_ns);
+  const auto east_selected = east_only.select(std::span(&macro_load, 1U), Polarity::kNonInverted);
+  ASSERT_TRUE(east_selected.has_value());
+  EXPECT_GE(east_selected->output.get_x(), 1020);
+  EXPECT_LT(east_selected->route.wirelength_um, 40.0);
+}
+
+TEST(UnifiedCluster, SingleInvertedRawLoadFallsBackToNonInvertingLeafDriverWhenInverterCannotReach)
+{
+  ClusterFixture fixture({100, 100}, 4U, 1000, 10);
+  auto& input = fixture.input;
+  input.route_rc = {.dbu_per_um = 10, .resistance_per_um_ohm = 1.0, .capacitance_per_um_pf = 0.002, .timing_capacitance_per_um_pf = 0.002};
+  input.max_cap_pf = 0.20;
+  input.source.cap_limit_pf = 0.20;
+
+  // Give the buffer higher output cap limit (0.20 pF) than the weak inverter (0.04 pF).
+  auto inv = input.masters.front();
+  inv.liberty.cell_master = "WEAK_INV";
+  inv.liberty.area_um2 = 1.0;
+  inv.liberty.timing_arc.positive_unate = false;
+  inv.liberty.timing_arc.negative_unate = true;
+  inv.liberty.output_cap_limit_pf = 0.04;
+  inv.output_limits.cap_pf = 0.04;
+  input.masters.push_back(std::move(inv));
+
+  // Block placement around the inverted sink so the nearest legal driver is 40 um away (~0.085 pF > 0.04 pF, <= 0.20 pF).
+  input.placement.blockages.push_back({.bounds = {100, 120, 900, 920}, .max_density = std::nullopt});
+  fixture.addLoad({500, 520}, {.kind = LoadKind::kSinkMacro, .polarity = Polarity::kInverted});
+
+  const auto tree = ClusterSynthesizer::build(input);
+  ASSERT_TRUE(tree.summary.success) << tree.summary.failure_reason;
+  EXPECT_GE(tree.output.inserted_insts.size(), 2U);
+  EXPECT_TRUE(std::ranges::any_of(tree.output.inserted_insts, [](const auto& inst) -> bool { return inst->get_cell_master() == "TESTBUF"; }));
+  EXPECT_TRUE(std::ranges::any_of(tree.output.inserted_insts, [](const auto& inst) -> bool { return inst->get_cell_master() == "WEAK_INV"; }));
+}
+
 }  // namespace

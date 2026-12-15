@@ -55,6 +55,7 @@ class RouteEstimator
   [[nodiscard]] auto fullTrackExtensionCapPf(double distance_dbu) const -> double;
   [[nodiscard]] auto hasSpatialCoupling() const -> bool { return _occupancy != nullptr && _rc.coupling_layer.has_value(); }
   [[nodiscard]] auto hasPinAccessObstructions() const -> bool { return _pin_access != nullptr; }
+  [[nodiscard]] auto hasRoutingObstructions() const -> bool { return !_router.empty() || (_macro_access_router && !_macro_access_router->empty()); }
   [[nodiscard]] auto measure(const Point<int>& driver, std::span<const ClockLoad> loads,
                              const std::optional<std::vector<int32_t>>& driver_layers = std::nullopt) const -> std::optional<NetParasitics>;
   [[nodiscard]] auto pinAccessDetours(const Point<int>& driver, std::span<const ClockLoad> loads, PinAccessLoads scope = PinAccessLoads::kFixedSinks) const
@@ -69,8 +70,10 @@ class RouteEstimator
   [[nodiscard]] auto intersectsObstructions(const Rect<int>& bounds) const -> bool;
   [[nodiscard]] auto outsideObstructions(const Point<int>& point) const -> bool;
   [[nodiscard]] auto escapeAnchor(const Point<int>& anchor, std::span<const ClockLoad> loads) const -> std::optional<Point<int>>;
+  [[nodiscard]] auto detourEscapeAnchors(const Point<int>& driver, std::span<const ClockLoad> loads) const -> std::vector<Point<int>>;
 
  private:
+  [[nodiscard]] auto singleLoadRouter(const ClockLoad& load) const -> const ClockRouteObstacles&;
   [[nodiscard]] auto requiresPinAccessDetour(const Point<int>& from, const Point<int>& target) const -> bool;
 
   enum class PathMode
@@ -109,6 +112,7 @@ class RouteEstimator
   std::shared_ptr<const ClockWireTechnology> _technology;
   std::vector<ViaLayerMetal> _via_metal;
   ClockRouteObstacles _router;
+  std::unique_ptr<ClockRouteObstacles> _macro_access_router;
   std::unique_ptr<ClockRouteObstacles> _pin_access;
   std::unique_ptr<MacroCrossings> _pin_access_horizontal;
   std::unique_ptr<MacroCrossings> _pin_access_vertical;

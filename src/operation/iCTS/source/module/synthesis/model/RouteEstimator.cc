@@ -267,6 +267,10 @@ RouteEstimator::RouteEstimator(const ClockRouteSegmentRc& rc, const ClockRouteOb
       _horizontal(obstructions.horizontal_blocked, true),
       _vertical(obstructions.vertical_blocked, false)
 {
+  if (obstructions.has_placement_halo_pinch) {
+    _macro_access_router
+        = std::make_unique<ClockRouteObstacles>(obstructions.physical_vertical_blocked, obstructions.physical_horizontal_blocked, obstructions.via_blocked);
+  }
   if (!pin_access.vertical_blocked.empty() || !pin_access.horizontal_blocked.empty()) {
     _pin_access = std::make_unique<ClockRouteObstacles>(pin_access.vertical_blocked, pin_access.horizontal_blocked);
     _pin_access_horizontal = std::make_unique<MacroCrossings>(pin_access.horizontal_blocked, true);
@@ -447,13 +451,13 @@ auto RouteEstimator::measure(const Point<int>& driver, std::span<const ClockLoad
       }
       return net;
     };
-    auto route = measure_leg(_router);
-    if (route && _pin_access && (load.kind == LoadKind::kSinkMacro || load.kind == LoadKind::kSinkFF)) {
-      auto access = measure_leg(*_pin_access);
-      if (access) {
-        const auto pin_edge = _pin_access->projectOutside(target);
-        const bool buried = load.kind == LoadKind::kSinkMacro && !_pin_access->containsWire(pin_edge) && _router.containsWire(pin_edge);
-        if (buried || std::max(access->physical_load_pf, access->timing_load_pf) > std::max(route->physical_load_pf, route->timing_load_pf)) {
+    const auto& active_router = singleLoadRouter(load);
+    auto route = measure_leg(active_router);
+    if (route && !_macro_access_router && _pin_access && load.kind == LoadKind::kSinkMacro) {
+      const auto pin_edge = _pin_access->projectOutside(target);
+      const bool buried = !_pin_access->containsWire(pin_edge) && active_router.containsWire(pin_edge);
+      if (buried) {
+        if (auto access = measure_leg(*_pin_access)) {
           return access;
         }
       }
@@ -472,20 +476,10 @@ auto RouteEstimator::measure(const Point<int>& driver, std::span<const ClockLoad
   if (!has_macro && !all_flip_flops) {
     return route;
   }
-  // Price the base-pair detour to terminal pins when it carries more load.
-  // For a dedicated single-macro leaf whose physical pin-access edge is
-  // swallowed by a halo-pinched channel in _router, use the physical
-  // macro-OBS route instead of wrapping to a distant opposite macro face.
+  // Price the base-pair detour for shared terminal leaves when it carries more load.
   auto access = measureOn(*_pin_access, topology, driver, loads, driver_layers);
-  if (access) {
-    bool pin_edge_buried = false;
-    if (loads.size() == 1U && has_macro) {
-      const auto pin_edge = _pin_access->projectOutside(loads.front().access_geom.point);
-      pin_edge_buried = !_pin_access->containsWire(pin_edge) && _router.containsWire(pin_edge);
-    }
-    if (pin_edge_buried || std::max(access->physical_load_pf, access->timing_load_pf) > std::max(route->physical_load_pf, route->timing_load_pf)) {
-      return access;
-    }
+  if (access && std::max(access->physical_load_pf, access->timing_load_pf) > std::max(route->physical_load_pf, route->timing_load_pf)) {
+    return access;
   }
   return route;
 }
@@ -626,9 +620,15 @@ auto RouteEstimator::measureOn(const ClockRouteObstacles& router, const RouteTop
   return net;
 }
 
+auto RouteEstimator::singleLoadRouter(const ClockLoad& load) const -> const ClockRouteObstacles&
+{
+  return _macro_access_router && load.kind == LoadKind::kSinkMacro ? *_macro_access_router : _router;
+}
+
 auto RouteEstimator::buildPath(const Point<int>& from, const ClockLoad& load, PathMode mode) const -> std::vector<Point<int>>
 {
-  const auto route = _router.route(from, load.access_geom.point, true, true);
+  const auto& router = singleLoadRouter(load);
+  const auto route = router.route(from, load.access_geom.point, true, true);
   std::vector<Point<int>> path;
   path.reserve(route.size());
   for (const auto& end : route) {
@@ -644,9 +644,9 @@ auto RouteEstimator::buildPath(const Point<int>& from, const ClockLoad& load, Pa
         const Point<int> vertical{start.get_x(), end.get_y()};
         const auto& first = mode == PathMode::kVerticalFirst ? vertical : horizontal;
         const auto& second = mode == PathMode::kVerticalFirst ? horizontal : vertical;
-        if (_router.direct(start, first) && _router.direct(first, end)) {
+        if (router.direct(start, first) && router.direct(first, end)) {
           path.push_back(first);
-        } else if (_router.direct(start, second) && _router.direct(second, end)) {
+        } else if (router.direct(start, second) && router.direct(second, end)) {
           path.push_back(second);
         } else {
           return {};
@@ -739,6 +739,45 @@ auto RouteEstimator::escapeAnchor(const Point<int>& anchor, std::span<const Cloc
     }
   }
   return route.size() > 2U ? std::optional{route[1]} : std::nullopt;
+}
+
+auto RouteEstimator::detourEscapeAnchors(const Point<int>& driver, std::span<const ClockLoad> loads) const -> std::vector<Point<int>>
+{
+  if (loads.size() != 1U) {
+    return {};
+  }
+  const auto& load = loads.front();
+  const auto& target = load.access_geom.point;
+  const auto& router = singleLoadRouter(load);
+  const auto goal = router.projectOutside(target);
+  if (!router.contains(driver) && router.direct(driver, goal)) {
+    return {};
+  }
+  std::vector<Point<int>> candidates;
+  const auto append_unique = [&](const Point<int>& point) -> void {
+    if (point != driver && point != target && std::ranges::find(candidates, point) == candidates.end()) {
+      candidates.push_back(point);
+    }
+  };
+  if (router.contains(driver)) {
+    append_unique(router.projectOutside(driver));
+  }
+  for (const auto mode : {PathMode::kHorizontalFirst, PathMode::kVerticalFirst}) {
+    const auto route = buildPath(driver, load, mode);
+    if (route.size() <= 2U) {
+      continue;
+    }
+    if (route.size() == 3U && ManhattanDbu(driver, route[1]) + ManhattanDbu(route[1], target) == ManhattanDbu(driver, target)) {
+      continue;
+    }
+    for (std::size_t index = 1U; index + 1U < route.size(); ++index) {
+      append_unique(route[index]);
+    }
+  }
+  for (const auto& corner : router.escapeCorners(driver, goal)) {
+    append_unique(corner);
+  }
+  return candidates;
 }
 
 }  // namespace icts

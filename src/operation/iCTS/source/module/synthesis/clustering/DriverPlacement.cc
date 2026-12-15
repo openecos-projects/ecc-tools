@@ -929,6 +929,18 @@ auto DriverPlacement::selectWithLimits(std::span<const ClockLoad> loads, Polarit
       }
     };
     std::ranges::for_each(anchors, consider);
+    // When legalization pushes a single-load driver onto the far side of a
+    // routing obstacle, offer the obstacle-bypass corners as escape anchors.
+    if (_routing->hasRoutingObstructions() && loads.size() == 1U && selection != Selection::kClosure && !anchors.empty()) {
+      if (const auto& pose = placeAnchor(anchors.front(), master.driver.geometry)) {
+        const auto output = terminalAt(*pose, pose->geometry.output_offset_dbu);
+        for (const auto& escape : _routing->detourEscapeAnchors(output, loads)) {
+          if (std::ranges::find(anchors, escape, &DriverAnchor::point) == anchors.end()) {
+            consider({AnchorKind::kMacroEscape, escape});
+          }
+        }
+      }
+    }
     // Legalization can snap a median across a wall. The load locations
     // provide additional local anchors when the usual candidates cross it.
     if (!all_terminal && minimum && minimum->pin_access_detours != 0U && (selection == Selection::kLevel || selection == Selection::kMerge)) {
