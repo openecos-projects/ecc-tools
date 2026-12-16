@@ -125,8 +125,8 @@ int main(int argc, char** argv)
   }
   auto& clock_point = db.graph().points()["ff:CK"];
   clock_point.set_is_clock_point(true);
-  clock_point.setDefaultClock("capture");
-  clock_point.setLaunchClock("capture");
+  clock_point.setDefaultClock(db.strings(), "capture");
+  clock_point.setLaunchClock(db.strings(), "capture");
   clock_point.get_clock_state("capture").waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 0.;
   TimingClockUncertainty uncertainty;
   uncertainty.set_from_clocks({"launch"});
@@ -136,9 +136,9 @@ int main(int argc, char** argv)
   uncertainty.set_hold(false);
   db.sdc().get_clock_uncertainty_list().push_back(uncertainty);
   auto& state = db.graph().points()["ff:D"].get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["path"];
-  state.set_path_state_tag("path");
-  state.set_start_point("in");
-  state.set_clock_name("launch");
+  state.set_path_state_tag(db.strings(), "path");
+  state.set_start_point(db.strings(), "in");
+  state.set_clock_name(db.strings(), "launch");
   state.set_trans_type(TransType::kRise);
   state.set_arrival(3);
   DelayCalculator delay(db, config);

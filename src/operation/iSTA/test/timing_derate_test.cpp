@@ -34,7 +34,7 @@ static void reconvergentCandidates(bool variation)
     pin.set_instance_name(db.strings(), name.substr(0, 1));
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(graph.vertices().size() - 1);
     if (name == "end")
@@ -44,7 +44,7 @@ static void reconvergentCandidates(bool variation)
     instance.set_clock_pin_name(name);
     instance.set_output_pin_name(name.substr(0, 1) + ":Q");
     point.set_is_clock_point(true);
-    point.setLaunchClock("clk");
+    point.setLaunchClock(db.strings(), "clk");
     auto& state = point.get_clock_state("clk");
     for (auto edge : {TransType::kRise, TransType::kFall}) {
       state.waveforms[edge].arrival_map[AnalysisType::kMin][edge] = name == "a:CK" ? 1. : 1.2;
@@ -98,7 +98,7 @@ static void dominatedLaunch(double downstream = 0., bool opposite_capture = fals
     pin.set_instance_name(db.strings(), name.substr(0, 1));
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(graph.vertices().size() - 1);
     if (name == "end") {
@@ -111,7 +111,7 @@ static void dominatedLaunch(double downstream = 0., bool opposite_capture = fals
     instance.set_clock_pin_name(name);
     instance.set_output_pin_name(name.substr(0, 1) + ":Q");
     point.set_is_clock_point(true);
-    point.setLaunchClock("clk");
+    point.setLaunchClock(db.strings(), "clk");
     auto& state = point.get_clock_state("clk");
     for (auto edge : {TransType::kRise, TransType::kFall}) {
       state.waveforms[edge].arrival_map[AnalysisType::kMin][edge] = name == "a:CK" ? 1. : name == "b:CK" ? 1.2 : 0.;
@@ -152,7 +152,7 @@ static void dominatedLaunch(double downstream = 0., bool opposite_capture = fals
     pin.set_direction(PinDirection::kOutput);
     pin.set_load_vertex_idx(4);
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name("other");
+    vertex.set_pin_name(db.strings(), "other");
     vertex.set_timing_point(&graph.points()["other"]);
     graph.vertexOrder().push_back(4);
     graph.endpoints().push_back("other");
@@ -279,7 +279,7 @@ static void cumulativeMergeTolerance(bool hold)
     pin.set_instance_name(db.strings(), name.substr(0, 1));
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(graph.vertices().size() - 1);
     if (name == "end") {
@@ -292,7 +292,7 @@ static void cumulativeMergeTolerance(bool hold)
       instance.set_clock_pin_name(name);
       instance.set_output_pin_name(name.substr(0, 1) + ":Q");
       point.set_is_clock_point(true);
-      point.setLaunchClock("clk");
+      point.setLaunchClock(db.strings(), "clk");
       auto& state = point.get_clock_state("clk");
       for (auto edge : {TransType::kRise, TransType::kFall}) {
         const double early = name == "a:CK" ? .9 : .900005;

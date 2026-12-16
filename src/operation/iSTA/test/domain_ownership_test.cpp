@@ -83,7 +83,7 @@ void graphOwnership()
   require(&graph.driverPoint("other") == &graph.points().at("other"), "driver fallback changed");
   for (const auto& [name, driver] : {std::pair{"io", false}, std::pair{"io", true}, std::pair{"other", true}}) {
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(graph.strings(), name);
     vertex.set_is_driver(driver);
     vertex.set_timing_point(driver ? &graph.driverPoint(name) : &graph.points().at(name));
   }

@@ -329,7 +329,7 @@ int main(int argc, char** argv)
   TimingAnalyzer(db, delay).analyze();
   db.sdc().electricalLimits() = ElectricalLimits{};
   auto& input = db.graph().driverPoint("in");
-  input.get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["core"].set_clock_name("core");
+  input.get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["core"].set_clock_name(db.strings(), "core");
   input.get_clock_state("core").waveforms[TransType::kRise].physical_slew_map[AnalysisType::kMax][TransType::kRise] = .15;
   input.get_clock_state("core").summarize();
   db.sdc().electricalLimits().set({ElectricalRule::kTransition, LimitObject::kClock, "core", true, TransType::kRise, .1});
@@ -359,7 +359,7 @@ int main(int argc, char** argv)
   auto& point = db.graph().points()["u:A"];
   point.get_data_slew_map()[AnalysisType::kMax][TransType::kRise] = .3;
   auto& vertex = db.graph().vertices().emplace_back();
-  vertex.set_pin_name("u:A");
+  vertex.set_pin_name(db.strings(), "u:A");
   vertex.set_timing_point(&point);
   db.sdc().electricalLimits().set({ElectricalRule::kTransition, LimitObject::kPin, "u:A", false, TransType::kNone, .2});
   checks = ElectricalChecker(db, delay).check();

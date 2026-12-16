@@ -25,11 +25,13 @@
 #include "path/PathEnd.hpp"
 
 namespace ista {
-// Materialize a selected path and its timing detail using the same check context.
+// Snapshot selected paths as shared immutable predecessor chains.
 class PathTracer
 {
  public:
-  explicit PathTracer(Database& database) : _database(database), _query(database) {}
+  explicit PathTracer(Database& database)
+      : _database(database), _query(database), _storage(std::make_shared<TimingPathStorage>(database.network().stringStorage())) {}
+  ~PathTracer() { _storage->seal(); }
   TimingPath buildTimingPath(const std::string& end_point, AnalysisType analysis_type, PathSourceType source_type, const PathEnd& path_end);
   void buildPathTrace(const std::string& end_point, AnalysisType analysis_type, PathSourceType source_type, const TimingPathState& end_path_state,
                       std::vector<std::string>& path_pin_name_list, std::vector<TransType>& path_trans_type_list, std::vector<std::string>& path_state_tag_list,
@@ -38,10 +40,11 @@ class PathTracer
  private:
   Database& _database;
   TimingStateQuery _query;
+  std::shared_ptr<TimingPathStorage> _storage;
 
   void updatePathDelay(TimingPath& timing_path, Arc* arc, double arc_delay);
   void updateClockInfo(TimingPath& timing_path, const TimingPathState& end_path_state, const PathCheck& check);
-  TimingPathPoint makeTimingPathPoint(const std::string& pin_name, Arc* arc, AnalysisType analysis_type, PathSourceType source_type, TransType input_trans_type,
+  TimingPathNode makeTimingPathNode(const std::string& pin_name, Arc* arc, AnalysisType analysis_type, PathSourceType source_type, TransType input_trans_type,
                                       TransType trans_type, const std::string& path_state_tag);
 };
 }  // namespace ista

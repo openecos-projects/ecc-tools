@@ -137,6 +137,7 @@ void TimingJsonWriter::write()
       if (binary)
         write_display([&] { binary->record(value); });
       json_file << value.dump();
+      timing_path->releasePointList();
       first_path = false;
       output_count++;
     }

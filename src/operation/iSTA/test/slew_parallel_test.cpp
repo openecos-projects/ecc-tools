@@ -24,7 +24,8 @@ void same(double a, double b)
 {
   require(std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b), "slew/delay changed bits");
 }
-template <typename K, typename V> void same(const std::map<K, V>& a, const std::map<K, V>& b)
+template <typename A, typename B> requires requires (const A& a, const B& b) { a.begin(); b.begin(); }
+void same(const A& a, const B& b)
 {
   require(a.size() == b.size(), "timing map size changed");
   for (const auto& [key, value] : a)

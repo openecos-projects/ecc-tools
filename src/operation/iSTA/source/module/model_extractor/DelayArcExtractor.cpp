@@ -172,10 +172,10 @@ std::string DelayArcExtractor::getDelayArcTimingSense(TimingPath& timing_path)
   if (_model_path_query.isRegisterStartPoint(timing_path.get_start_point())) {
     return "non_unate";
   }
-  if (timing_path.get_point_list().empty()) {
+  if (!timing_path.firstPointTransition()) {
     return "positive_unate";
   }
-  if (timing_path.get_trans_type() == timing_path.get_point_list().front().get_trans_type()) {
+  if (timing_path.get_trans_type() == *timing_path.firstPointTransition()) {
     return "positive_unate";
   }
   return "negative_unate";

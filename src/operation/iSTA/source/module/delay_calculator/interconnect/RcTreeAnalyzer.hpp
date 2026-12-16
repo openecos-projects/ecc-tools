@@ -15,6 +15,7 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
+#include "common/TimingValues.hpp"
 
 #include <cstdint>
 #include <map>
@@ -93,6 +94,6 @@ class RcTreeAnalyzer
     double wire_capacitance_per_load = 0.;
   };
   std::map<std::pair<std::string, std::string>, BalancedModel> _balanced_models;
-  std::map<std::string, std::map<AnalysisType, std::map<TransType, RcTiming>>> _timing;
+  std::map<std::string, SparseEnumTable<RcTiming, AnalysisType, TransType>> _timing;
 };
 }  // namespace ista

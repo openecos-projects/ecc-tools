@@ -66,19 +66,19 @@ void addPath(Database& db, const std::string& from, const std::string& to, PathS
   const ExceptionMatcher matcher(db.sdc(), db.network());
   for (auto analysis : {AnalysisType::kMax, AnalysisType::kMin}) {
     TimingPathState start;
-    start.set_start_point(from);
-    start.set_clock_name("clk");
+    start.set_start_point(db.strings(), from);
+    start.set_clock_name(db.strings(), "clk");
     start.set_trans_type(input);
-    start.set_path_state_tag(tag);
+    start.set_path_state_tag(db.strings(), tag);
     start.set_arrival(0.0);
     start.set_exception_state_list(matcher.initState(from, "clk", input, analysis, TransType::kRise));
     db.graph().points()[from].get_path_state_map()[analysis][source][input][tag] = start;
     auto end = start;
     end.set_trans_type(output);
-    end.set_predecessor(from);
+    end.set_predecessor(db.strings(), from);
     end.set_predecessor_arc_idx(index);
     end.set_predecessor_trans_type(input);
-    end.set_predecessor_path_state_tag(tag);
+    end.set_predecessor_path_state_tag(db.strings(), tag);
     end.set_predecessor_arc_delay(analysis == AnalysisType::kMax ? maximum : minimum);
     end.set_arrival(analysis == AnalysisType::kMax ? maximum : minimum);
     db.graph().points()[to].get_path_state_map()[analysis][source][output][tag] = end;

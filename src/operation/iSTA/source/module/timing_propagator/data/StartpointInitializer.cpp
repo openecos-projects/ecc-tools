@@ -43,7 +43,7 @@ void StartpointInitializer::seed(std::vector<std::string>& startpoints)
     TimingPoint& timing_point = database.graph().driverPoint(start_point);
     timing_point.set_arrival(getStartPointArrival(start_point, AnalysisType::kMax));
     timing_point.set_launch_time(getStartPointLaunchTime(start_point, AnalysisType::kMax));
-    timing_point.setLaunchClock(getClockName(start_point));
+    timing_point.setLaunchClock(database.strings(), getClockName(start_point));
     seedPathState(start_point, AnalysisType::kMax);
     seedPathState(start_point, AnalysisType::kMin);
   }
@@ -626,16 +626,16 @@ void StartpointInitializer::seedPathState(std::string& start_point, AnalysisType
   path_state.set_launch_clock_trans_type(launch_transition);
   if (edge_index)
     path_state.set_launch_clock_edge_index(*edge_index);
-  path_state.set_start_point(path_state_start_point);
-  path_state.set_clock_name(clock_name);
+  path_state.set_start_point(database.strings(), path_state_start_point);
+  path_state.set_clock_name(database.strings(), clock_name);
   path_state.set_is_clock_source_path(clock_source_path);
-  path_state.set_crpr_clock_pin(crpr_pin);
+  path_state.set_crpr_clock_pin(database.strings(), crpr_pin);
   path_state.set_preserve_crpr_path(preserve_crpr);
   path_state.setClockPathBound(crpr_bound);
-  path_state.set_path_state_tag(path_state_tag);
-  path_state.set_predecessor_path_state_tag("");
+  path_state.set_path_state_tag(database.strings(), path_state_tag);
+  path_state.set_predecessor_path_state_tag(database.strings(), "");
   path_state.set_exception_state_list(exception_state_list);
-  path_state.set_predecessor("");
+  path_state.set_predecessor(database.strings(), "");
   path_state.set_predecessor_arc_idx(std::numeric_limits<std::size_t>::max());
   path_state.set_predecessor_arc_delay(0.0);
   path_state.set_trans_type(trans_type);

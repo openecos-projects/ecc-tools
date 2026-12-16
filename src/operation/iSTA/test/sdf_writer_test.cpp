@@ -136,8 +136,8 @@ static void cellArcAndCheckValues()
   table_arc.get_check_table_map()[TransType::kRise] = table;
   width.get_timing_arc_list().push_back(table_arc);
   auto& clock = db.graph().points()["u:CK"];
-  clock.setLaunchClock("clock");
-  clock.setDefaultClock("clock");
+  clock.setLaunchClock(db.strings(), "clock");
+  clock.setDefaultClock(db.strings(), "clock");
   clock.get_clock_state("clock").slew_map[AnalysisType::kMin][TransType::kRise] = 0.0;
   clock.get_clock_state("clock").slew_map[AnalysisType::kMax][TransType::kRise] = 1.0;
   auto width_values = extractor.checkValues(instance, width, table_arc, TransType::kRise);

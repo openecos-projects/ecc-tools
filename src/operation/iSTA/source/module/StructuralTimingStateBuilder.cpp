@@ -113,12 +113,12 @@ void propagate(Database& database, ExceptionThroughIndex& through_index)
                 TimingPathState target = source_state;
                 target.set_arrival(kModelReferenceArrival);
                 target.set_slew(kModelReferenceSlew);
-                target.set_predecessor(arc.get_source_pin(database.strings()));
+                target.set_predecessor(database.strings(), arc.get_source_pin(database.strings()));
                 target.set_predecessor_arc_idx(arc_index);
                 target.set_predecessor_arc_delay(0.0);
-                target.set_predecessor_path_state_tag(source_tag);
+                target.set_predecessor_path_state_tag(database.strings(), source_tag);
                 target.set_exception_state_list(progress);
-                target.set_path_state_tag(tag);
+                target.set_path_state_tag(database.strings(), tag);
                 target.set_trans_type(output_transition);
                 target.set_predecessor_trans_type(input_transition);
                 target_map.emplace(tag, std::move(target));

@@ -27,6 +27,7 @@
 #include "common/AnalysisType.hpp"
 #include "common/StringTable.hpp"
 #include "common/TransType.hpp"
+#include "common/TimingValues.hpp"
 #include "graph/ArcType.hpp"
 #include "liberty/LibertyArcId.hpp"
 
@@ -54,6 +55,8 @@ class Arc
     return _derive_arc_name ? get_owner_name(strings) + ":" + get_source_pin(strings) + "->" + get_sink_pin(strings) : strings.get(_arc_name);
   }
   const std::string& get_source_pin(const StringTable& strings) const { return strings.get(_source_pin); }
+  bool derivesArcName() const { return _derive_arc_name; }
+  StringId explicitArcNameId() const { return _arc_name; }
   StringId get_source_pin_id() const { return _source_pin; }
   const std::string& get_sink_pin(const StringTable& strings) const { return strings.get(_sink_pin); }
   StringId get_sink_pin_id() const { return _sink_pin; }
@@ -67,11 +70,11 @@ class Arc
   double get_delay() const { return _delay; }
   double get_delay_max() const { return _delay_max; }
   double get_delay_min() const { return _delay_min; }
-  std::map<AnalysisType, std::map<TransType, double>>& get_trans_delay_map() { return _trans_delay_map; }
-  std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>& get_input_output_delay_map() { return _input_output_delay_map; }
-  std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>& get_graph_delay_map() { return _graph_delay_map; }
-  std::map<int32_t, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>>& get_timing_arc_delay_map() { return _timing_arc_delay_map; }
-  std::map<TransType, TransType>& get_trans_type_map() { return _trans_type_map; }
+  AnalysisEdgeValues& get_trans_delay_map() { return _trans_delay_map; }
+  ArcDelayValues& get_input_output_delay_map() { return _input_output_delay_map; }
+  ArcDelayValues& get_graph_delay_map() { return _graph_delay_map; }
+  std::map<int32_t, TimingArcValues>& get_timing_arc_delay_map() { return _timing_arc_delay_map; }
+  TransitionValues& get_trans_type_map() { return _trans_type_map; }
   std::optional<LibertyArcView> libertyArcId(const StringTable& strings) const
   {
     if (!_liberty_arc_id)
@@ -111,8 +114,9 @@ class Arc
   }
   void set_timing_arc_delay_map(const std::map<int32_t, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>>& timing_arc_delay_map)
   {
-    _timing_arc_delay_map = timing_arc_delay_map;
-    _timing_arc_delay_fallback_key_set.clear();
+    _timing_arc_delay_map.clear();
+    for (const auto& [index, values] : timing_arc_delay_map)
+      static_cast<ArcDelayValues&>(_timing_arc_delay_map[index]) = values;
   }
   void set_trans_type_map(const std::map<TransType, TransType>& trans_type_map) { _trans_type_map = trans_type_map; }
   void setLibertyArcId(StringTable& strings, std::optional<LibertyArcId> id)
@@ -130,7 +134,7 @@ class Arc
   void update_timing_arc_delay(int32_t timing_arc_idx, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double delay,
                                bool is_initialization)
   {
-    std::tuple<int32_t, AnalysisType, TransType, TransType> fallback_key = std::make_tuple(timing_arc_idx, analysis_type, input_trans_type, output_trans_type);
+    const auto fallback_bit = TimingArcValues::bit(analysis_type, input_trans_type, output_trans_type);
     auto& analysis_delay_map = _timing_arc_delay_map[timing_arc_idx];
     bool has_delay = analysis_delay_map.count(analysis_type) > 0 && analysis_delay_map[analysis_type].count(input_trans_type) > 0
                      && analysis_delay_map[analysis_type][input_trans_type].count(output_trans_type) > 0;
@@ -138,15 +142,15 @@ class Arc
     if (!has_delay) {
       analysis_delay_map[analysis_type][input_trans_type][output_trans_type] = delay;
       if (is_initialization) {
-        _timing_arc_delay_fallback_key_set.insert(fallback_key);
+        analysis_delay_map.initialization |= fallback_bit;
       }
       return;
     }
 
-    bool is_fallback = _timing_arc_delay_fallback_key_set.count(fallback_key) > 0;
+    bool is_fallback = (analysis_delay_map.initialization & fallback_bit) != 0;
     if (!is_initialization && is_fallback) {
       analysis_delay_map[analysis_type][input_trans_type][output_trans_type] = delay;
-      _timing_arc_delay_fallback_key_set.erase(fallback_key);
+      analysis_delay_map.initialization &= ~fallback_bit;
       return;
     }
     if (is_initialization && !is_fallback) {
@@ -173,12 +177,11 @@ class Arc
   double _delay = 1.0;
   double _delay_max = 1.0;
   double _delay_min = 1.0;
-  std::map<AnalysisType, std::map<TransType, double>> _trans_delay_map;
-  std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>> _input_output_delay_map;
-  std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>> _graph_delay_map;
-  std::map<int32_t, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>> _timing_arc_delay_map;
-  std::set<std::tuple<int32_t, AnalysisType, TransType, TransType>> _timing_arc_delay_fallback_key_set;
-  std::map<TransType, TransType> _trans_type_map;
+  AnalysisEdgeValues _trans_delay_map;
+  ArcDelayValues _input_output_delay_map;
+  ArcDelayValues _graph_delay_map;
+  std::map<int32_t, TimingArcValues> _timing_arc_delay_map;
+  TransitionValues _trans_type_map;
   std::optional<std::pair<StringId, std::size_t>> _liberty_arc_id;
   bool _derive_arc_name = false;
   bool _is_clock_arc = false;

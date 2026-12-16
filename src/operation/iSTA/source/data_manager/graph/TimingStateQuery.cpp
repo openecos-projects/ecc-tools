@@ -609,7 +609,7 @@ std::vector<TransType> TimingStateQuery::getOutputTransTypeList(Arc& arc, Analys
   if (arc.get_input_output_delay_map().count(analysis_type) == 0 || arc.get_input_output_delay_map()[analysis_type].count(input_trans_type) == 0) {
     return output_trans_type_list;
   }
-  for (std::pair<const TransType, double>& delay_pair : arc.get_input_output_delay_map()[analysis_type][input_trans_type]) {
+  for (auto& delay_pair : arc.get_input_output_delay_map()[analysis_type][input_trans_type]) {
     output_trans_type_list.push_back(delay_pair.first);
   }
   return output_trans_type_list;

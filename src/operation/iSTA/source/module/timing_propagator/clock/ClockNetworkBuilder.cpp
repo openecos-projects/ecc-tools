@@ -93,7 +93,7 @@ void ClockNetworkBuilder::markClock(ClockSource& clock)
     int32_t vertex_idx = pin_queue.front();
     pin_queue.pop();
     GraphVertex& vertex = database.graph().vertices()[vertex_idx];
-    std::string& pin_name = vertex.get_pin_name();
+    const std::string& pin_name = vertex.get_pin_name();
     // Rebuilding the graph after clock propagation must still collect every
     // point.  The timing points already carry clock states at that stage, so
     // traversal is deduplicated locally instead of via has_clock_state().
@@ -123,8 +123,8 @@ void ClockNetworkBuilder::markClock(ClockSource& clock)
     timing_point.set_is_clock_point(true);
     timing_point.get_clock_state(clock.get_clock_name());
     if (timing_point.defaultClock().empty()) {
-      timing_point.setDefaultClock(clock.get_clock_name());
-      timing_point.setLaunchClock(clock.get_clock_name());
+      timing_point.setDefaultClock(database.strings(), clock.get_clock_name());
+      timing_point.setLaunchClock(database.strings(), clock.get_clock_name());
     }
     clock.add_clock_pin(pin_name);
 

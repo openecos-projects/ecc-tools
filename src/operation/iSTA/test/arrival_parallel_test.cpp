@@ -89,7 +89,7 @@ Database fixture(int width, int depth, int tags, bool rich)
     pin.set_direction(index < width ? PinDirection::kInput : PinDirection::kOutput);
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(index);
     point.get_data_slew_map()[AnalysisType::kMax][TransType::kRise] = .1;
@@ -103,8 +103,8 @@ Database fixture(int width, int depth, int tags, bool rich)
             for (int tag = 0; tag < tags; ++tag) {
               TimingPathState state;
               const auto clock = "clk" + std::to_string(tag);
-              state.set_clock_name(clock);
-              state.set_start_point(name);
+              state.set_clock_name(db.strings(), clock);
+              state.set_start_point(db.strings(), name);
               state.set_arrival(point.get_arrival() + tag * .01);
               state.set_slew(.1);
               state.set_input_delay(.01);
@@ -114,12 +114,12 @@ Database fixture(int width, int depth, int tags, bool rich)
               state.set_trans_type(edge);
               state.set_launch_clock_edge_index(tag % 2);
               state.set_preserve_crpr_path(rich);
-              state.set_crpr_clock_pin("clock_pin_" + std::to_string(tag));
+              state.set_crpr_clock_pin(db.strings(), "clock_pin_" + std::to_string(tag));
               state.setClockPathBound(.125);
               state.set_exception_state_list(rich ? std::vector<int32_t>{0} : std::vector<int32_t>{});
               const auto key = ExceptionMatcher(db.sdc(), db.network()).makePathStateTag(clock, TransType::kRise,
                   state.get_exception_state_list(), false, state.crprPathTag(), state.get_launch_clock_edge_index());
-              state.set_path_state_tag(key);
+              state.set_path_state_tag(db.strings(), key);
               point.get_path_state_map()[mode][source][edge][key] = std::move(state);
             }
           }
@@ -177,6 +177,19 @@ void required(Database& db, int threads)
 }
 void regression()
 {
+  // The map key remains the predecessor identity even for imported states
+  // whose redundant stored tag is missing or different.
+  auto aliases = fixture(1, 2, 1, false);
+  auto& initial = aliases.graph().points().at("v0").get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise];
+  const auto predecessor_key = initial.begin()->first;
+  initial.begin()->second.set_path_state_tag(aliases.strings(), "");
+  DataArrivalPropagator(aliases, 1).propagate();
+  bool checked = false;
+  for (const auto& [tag, state] : aliases.graph().points().at("v1").get_path_state_map().at(AnalysisType::kMax).at(PathSourceType::kInput).at(TransType::kRise)) {
+    require(state.get_predecessor_path_state_tag() == predecessor_key, "indexed predecessor used the stored tag instead of the map key");
+    checked = true;
+  }
+  require(checked, "predecessor identity fixture did not propagate");
   auto original = fixture(256, 5, 2, true);
   auto serial = original;
   DataArrivalPropagator(serial, 1).propagate();
@@ -212,10 +225,10 @@ void regression()
           const auto seeded = states;
           for (auto [original_tag, state] : seeded) {
             state.set_arrival(state.get_arrival() + (mode == AnalysisType::kMax ? -1. : 1.));
-            state.set_crpr_clock_pin("alternate_" + state.get_crpr_clock_pin());
+            state.set_crpr_clock_pin(pruning.strings(), "alternate_" + state.get_crpr_clock_pin());
             const auto tag = ExceptionMatcher(pruning.sdc(), pruning.network()).makePathStateTag(state.get_clock_name(), state.get_launch_clock_trans_type(),
                 state.get_exception_state_list(), false, state.crprPathTag(), state.get_launch_clock_edge_index());
-            state.set_path_state_tag(tag);
+            state.set_path_state_tag(pruning.strings(), tag);
             states.emplace(tag, std::move(state));
           }
         }
@@ -249,7 +262,7 @@ void regression()
   const auto name = graph.vertices()[receiver].get_pin_name();
   inout.network().pins().at(name).set_direction(PinDirection::kInout);
   auto& output = graph.vertices().emplace_back();
-  output.set_pin_name(name);
+  output.set_pin_name(inout.strings(), name);
   output.set_is_driver(true);
   output.set_timing_point(&graph.driverPoints()[name]);
   output.get_outgoing_arc_list() = std::move(graph.vertices()[receiver].get_outgoing_arc_list());

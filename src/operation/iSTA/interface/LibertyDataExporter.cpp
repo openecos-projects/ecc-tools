@@ -89,7 +89,7 @@ void copyArcTables(TimingArc& arc, LibertyArcData& result)
 {
   const double time_scale = 1000.0 / arc.get_time_unit_scale();
   const double cap_scale = 1.0 / arc.get_cap_unit_scale();
-  auto copy = [&](std::map<TransType, TimingTable>& tables, LibertyTableData& rise, LibertyTableData& fall) {
+  auto copy = [&](SparseEnumTable<TimingTable, TransType>& tables, LibertyTableData& rise, LibertyTableData& fall) {
     const auto rise_it = tables.find(TransType::kRise);
     const auto fall_it = tables.find(TransType::kFall);
     if (rise_it != tables.end() && rise.values.empty())

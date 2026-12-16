@@ -141,7 +141,7 @@ static void clockPathJson()
     pin.set_net_name(db.strings(), net_name);
     pin.set_load_vertex_idx(static_cast<int32_t>(db.graph().vertices().size()));
     auto& vertex = db.graph().vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&db.graph().points()[name]);
   };
   add_pin("clk", "clk", "", true, PinDirection::kInput, "clk_root");

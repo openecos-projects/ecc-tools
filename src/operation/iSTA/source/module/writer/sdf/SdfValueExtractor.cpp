@@ -339,20 +339,20 @@ SdfDelay SdfValueExtractor::cellArcDelay(TimingCellArc& timing_cell_arc, TimingA
   return sdf_delay;
 }
 
-void SdfValueExtractor::updateDelay(SdfDelay& sdf_delay, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>& delay_map,
+void SdfValueExtractor::updateDelay(SdfDelay& sdf_delay, ArcDelayValues& delay_map,
                                     TransType input_trans_type, DerateDelay kind, const DerateContext& context)
 {
   const auto& derates = _database.sdc().timingDerates();
-  for (std::pair<const AnalysisType, std::map<TransType, std::map<TransType, double>>>& analysis_delay_pair : delay_map) {
+  for (auto& analysis_delay_pair : delay_map) {
     AnalysisType analysis_type = analysis_delay_pair.first;
     if (analysis_type != AnalysisType::kMin && analysis_type != AnalysisType::kMax) {
       continue;
     }
-    for (std::pair<const TransType, std::map<TransType, double>>& input_delay_pair : analysis_delay_pair.second) {
+    for (auto& input_delay_pair : analysis_delay_pair.second) {
       if (input_trans_type != TransType::kNone && input_delay_pair.first != input_trans_type) {
         continue;
       }
-      for (std::pair<const TransType, double>& output_delay_pair : input_delay_pair.second) {
+      for (auto& output_delay_pair : input_delay_pair.second) {
         if (output_delay_pair.first == TransType::kRise || output_delay_pair.first == TransType::kFall) {
           // Vary each alternative before the entries collapse into one number per
           // corner. A factor above one grows a negative delay toward zero, so the

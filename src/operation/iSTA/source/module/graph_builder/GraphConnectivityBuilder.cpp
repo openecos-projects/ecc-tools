@@ -273,7 +273,7 @@ int32_t GraphConnectivityBuilder::addGraphVertex(const std::string& pin_name, bo
 {
   Database& database = _database;
   GraphVertex vertex;
-  vertex.set_pin_name(pin_name);
+  vertex.set_pin_name(database.strings(), pin_name);
   vertex.set_is_driver(is_driver);
   vertex.set_timing_point(&point);
   database.graph().vertices().push_back(vertex);

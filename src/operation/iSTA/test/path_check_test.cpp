@@ -45,8 +45,8 @@ static void registerChecks(bool reverse, bool split_tables, ista::AnalysisType m
     const auto clock = second ? "b" : "a";
     auto& point = db.graph().points()[pin];
     point.set_is_clock_point(true);
-    point.setDefaultClock(clock);
-    point.setLaunchClock(clock);
+    point.setDefaultClock(db.strings(), clock);
+    point.setLaunchClock(db.strings(), clock);
     for (auto analysis : {AnalysisType::kMax, AnalysisType::kMin})
       for (auto edge : {TransType::kRise, TransType::kFall})
         point.get_clock_state(clock).waveforms[edge].arrival_map[analysis][edge] = second ? 0.7 : 0.4;
@@ -65,8 +65,8 @@ static void registerChecks(bool reverse, bool split_tables, ista::AnalysisType m
   if (reverse)
     std::reverse(instance.get_check_arc_list().begin(), instance.get_check_arc_list().end());
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("launch");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "launch");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kFall);
   path.set_arrival(1);
@@ -152,7 +152,7 @@ static void asynchronousChecks()
     }
     auto& ck = db.graph().points()["ff:CK"];
     ck.set_is_clock_point(true);
-    ck.setDefaultClock("clk");
+    ck.setDefaultClock(db.strings(), "clk");
     for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
       ck.get_clock_state("clk").waveforms[TransType::kRise].arrival_map[mode][TransType::kRise] = .5;
       ck.get_clock_state("clk").waveforms[TransType::kRise].slew_map[mode][TransType::kRise] = .1;
@@ -170,8 +170,8 @@ static void asynchronousChecks()
     arc.get_timing_arc_list().push_back(timing);
     instance.get_check_arc_list().push_back(arc);
     TimingPathState path;
-    path.set_start_point("in");
-    path.set_clock_name("clk");
+    path.set_start_point(db.strings(), "in");
+    path.set_clock_name(db.strings(), "clk");
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_trans_type(TransType::kRise);
     path.set_slew(.3);
@@ -207,7 +207,7 @@ static void checkSlewRange()
   }
   auto& point = db.graph().points()["ff:CK"];
   point.set_is_clock_point(true);
-  point.setDefaultClock("clk");
+  point.setDefaultClock(db.strings(), "clk");
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
     point.get_clock_state("clk").waveforms[TransType::kRise].arrival_map[mode][TransType::kRise] = 0.;
     point.get_clock_state("clk").waveforms[TransType::kRise].slew_map[mode][TransType::kRise] = mode == AnalysisType::kMin ? .1 : .2;
@@ -227,8 +227,8 @@ static void checkSlewRange()
   arc.get_timing_arc_list().push_back(timing);
   instance.get_check_arc_list().push_back(arc);
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("clk");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "clk");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   path.set_slew(.3);
@@ -307,8 +307,8 @@ static void outputPathBudget()
   output.set_trans_type(TransType::kRise);
   db.sdc().get_port_constraint_map()["out"].set_output_delays({output}, false);
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("clk");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "clk");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   path.set_launch_time(.4);
@@ -377,8 +377,8 @@ int main()
   PathChecker check(db, delay);
   PathChecker second(other, other_delay);
   TimingPathState path;
-  path.set_start_point("out");
-  path.set_clock_name("clk");
+  path.set_start_point(db.strings(), "out");
+  path.set_clock_name(db.strings(), "clk");
   path.set_trans_type(TransType::kRise);
   path.set_arrival(3.0);
   const double setup = check.checkPath(path, "out", AnalysisType::kMax)->required();

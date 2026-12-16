@@ -79,8 +79,8 @@ static void missingAndZeroClockSlew()
   db.graph().incomingArcs()[name] = {0};
   std::vector<std::string> starts{name};
   auto& point = db.graph().points()[name];
-  point.setLaunchClock("clock");
-  point.setDefaultClock("clock");
+  point.setLaunchClock(db.strings(), "clock");
+  point.setDefaultClock(db.strings(), "clock");
   StartpointInitializer(db, delay).seed(starts);
   require(point.get_data_slew_map().empty(), "missing divider waveform was seeded as zero");
   point.get_clock_state("clock").slew_map[AnalysisType::kMin][TransType::kRise] = 0.0;

@@ -180,10 +180,10 @@ void DataArrivalPropagator::propagateArrivalArc(std::size_t arc_idx)
     if (_path_query.isFinite(candidate_arrival)
         && (!_path_query.isFinite(sink_point.get_arrival()) || candidate_arrival > sink_point.get_arrival() + kEpsilon)) {
       sink_point.set_arrival(candidate_arrival);
-      sink_point.set_predecessor(arc.get_source_pin(_database.strings()));
+      sink_point.set_predecessor(database.strings(), arc.get_source_pin(_database.strings()));
       sink_point.set_predecessor_arc_idx(arc_idx);
       sink_point.set_launch_time(source_point.get_launch_time());
-      sink_point.setLaunchClock(source_point.launchClock());
+      sink_point.setLaunchClock(database.strings(), source_point.launchClock());
     }
   }
   propagatePathStateArc(arc_idx, AnalysisType::kMax, PathSourceType::kInput);
@@ -268,16 +268,17 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
       sink_path_state = source_path_state;
       sink_path_state.set_arrival(candidate_arrival);
       sink_path_state.set_slew(_path_query.getDataSlew(sink_point, analysis_type, output_trans_type));
-      sink_path_state.set_start_point(source_path_state.get_start_point());
-      sink_path_state.set_predecessor(arc.get_source_pin(_database.strings()));
+      sink_path_state.setPredecessorId(database.strings(), arc.get_source_pin_id());
       sink_path_state.set_predecessor_arc_idx(arc_idx);
       sink_path_state.set_predecessor_arc_delay(arc_delay);
       sink_path_state.set_launch_time(source_path_state.get_launch_time());
-      sink_path_state.set_clock_name(source_path_state.get_clock_name());
       sink_path_state.set_is_clock_source_path(source_path_state.get_is_clock_source_path());
-      sink_path_state.set_crpr_clock_pin(source_path_state.get_crpr_clock_pin());
-      sink_path_state.set_path_state_tag(path_state_tag);
-      sink_path_state.set_predecessor_path_state_tag(source_path_state_pair.first);
+      if (path_state_tag != source_path_state.get_path_state_tag())
+        sink_path_state.set_path_state_tag(database.strings(), path_state_tag);
+      if (source_path_state_pair.first == source_path_state.get_path_state_tag())
+        sink_path_state.setPredecessorTagId(database.strings(), source_path_state.pathStateTagId());
+      else
+        sink_path_state.set_predecessor_path_state_tag(database.strings(), source_path_state_pair.first);
       sink_path_state.set_exception_state_list(exception_state_list);
       sink_path_state.set_trans_type(output_trans_type);
       sink_path_state.set_predecessor_trans_type(input_trans_type);

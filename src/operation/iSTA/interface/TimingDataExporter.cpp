@@ -95,7 +95,8 @@ int32_t senseCode(TimingArcSense sense)
   }
 }
 
-double mapValue(const std::map<AnalysisType, std::map<TransType, double>>& values, AnalysisType analysis, TransType trans, double fallback)
+template <typename Values>
+double mapValue(const Values& values, AnalysisType analysis, TransType trans, double fallback)
 {
   const auto analysis_it = values.find(analysis);
   if (analysis_it == values.end())

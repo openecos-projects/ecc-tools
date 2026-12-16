@@ -463,3 +463,13 @@ target_link_libraries(test_ista_slew_parallel PRIVATE ista_data_slew_propagator 
 add_test(NAME ista_slew_parallel COMMAND test_ista_slew_parallel)
 set_tests_properties(ista_slew_parallel PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_WAIT_POLICY=passive")
 set_tests_properties(ista_arrival_parallel PROPERTIES TIMEOUT 60 ENVIRONMENT "OMP_WAIT_POLICY=passive")
+
+add_executable(test_ista_enum_table EXCLUDE_FROM_ALL enum_table_test.cpp)
+target_link_libraries(test_ista_enum_table PRIVATE ista_data_manager)
+add_test(NAME ista_enum_table COMMAND test_ista_enum_table)
+set_tests_properties(ista_enum_table PROPERTIES TIMEOUT 30)
+
+add_executable(test_ista_path_storage EXCLUDE_FROM_ALL path_storage_test.cpp)
+target_link_libraries(test_ista_path_storage PRIVATE ista_path_analyzer ista_timing_reporter)
+add_test(NAME ista_path_storage COMMAND test_ista_path_storage)
+set_tests_properties(ista_path_storage PROPERTIES TIMEOUT 30)

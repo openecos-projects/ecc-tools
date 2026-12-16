@@ -52,14 +52,14 @@ int main()
   }
   auto& capture = database.graph().points()["ff:CK"];
   capture.set_is_clock_point(true);
-  capture.setDefaultClock("capture");
-  capture.setLaunchClock("capture");
+  capture.setDefaultClock(database.strings(), "capture");
+  capture.setLaunchClock(database.strings(), "capture");
   capture.get_clock_state("capture").waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 0;
   for (auto edge : {TransType::kRise, TransType::kFall}) {
     auto& path = capture.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][edge]["clock"];
-    path.set_path_state_tag("clock");
-    path.set_start_point("ff:CK");
-    path.set_clock_name("capture");
+    path.set_path_state_tag(database.strings(), "clock");
+    path.set_start_point(database.strings(), "ff:CK");
+    path.set_clock_name(database.strings(), "capture");
     path.set_trans_type(edge);
     path.set_arrival(0);
   }
@@ -82,9 +82,9 @@ int main()
   for (auto edge : {TransType::kRise, TransType::kFall}) {
     for (const auto* tag : {"first", "second"}) {
       auto& path = database.graph().points()["ff:D"].get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][edge][tag];
-      path.set_path_state_tag(tag);
-      path.set_start_point("in");
-      path.set_clock_name("launch");
+      path.set_path_state_tag(database.strings(), tag);
+      path.set_start_point(database.strings(), "in");
+      path.set_clock_name(database.strings(), "launch");
       path.set_trans_type(edge);
       path.set_arrival(3);
     }
@@ -133,9 +133,9 @@ int main()
   out.set_direction(PinDirection::kOutput);
   database.graph().endpoints().push_back("out");
   auto& path = database.graph().points()["out"].get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["data"];
-  path.set_path_state_tag("data");
-  path.set_start_point("in");
-  path.set_clock_name("launch");
+  path.set_path_state_tag(database.strings(), "data");
+  path.set_start_point(database.strings(), "in");
+  path.set_clock_name(database.strings(), "launch");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   path.set_arrival(3);

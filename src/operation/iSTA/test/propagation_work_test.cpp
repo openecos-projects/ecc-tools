@@ -91,14 +91,14 @@ static std::size_t requiredAllocations(std::size_t name_size)
     pin.set_load_vertex_idx(i);
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(i);
     auto& path = point.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][TransType::kRise]["clk"];
-    path.set_clock_name("clk");
-    path.set_start_point("p0");
+    path.set_clock_name(db.strings(), "clk");
+    path.set_start_point(db.strings(), "p0");
     path.set_trans_type(TransType::kRise);
-    path.set_crpr_clock_pin(capture);
+    path.set_crpr_clock_pin(db.strings(), capture);
     path.set_crpr_clock_trans_type(TransType::kRise);
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_arrival(2. + i * .125);
@@ -126,7 +126,7 @@ static std::size_t requiredAllocations(std::size_t name_size)
     }
   }
   auto& clock_vertex = graph.vertices().emplace_back();
-  clock_vertex.set_pin_name(capture);
+  clock_vertex.set_pin_name(db.strings(), capture);
   clock_vertex.set_timing_point(&clock_point);
   graph.vertexOrder().push_back(count);
   graph.setPathStatesPruned(true);
@@ -179,14 +179,14 @@ static void diamondFrontierRetirement()
     pin.set_load_vertex_idx(i);
     auto& point = graph.points()[names[i]];
     auto& vertex = graph.vertices().emplace_back();
-    vertex.set_pin_name(names[i]);
+    vertex.set_pin_name(db.strings(), names[i]);
     vertex.set_timing_point(&point);
     graph.vertexOrder().push_back(i);
     auto& path = point.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][TransType::kRise]["clk"];
-    path.set_clock_name("clk");
-    path.set_start_point("p0");
+    path.set_clock_name(db.strings(), "clk");
+    path.set_start_point(db.strings(), "p0");
     path.set_trans_type(TransType::kRise);
-    path.set_crpr_clock_pin(capture);
+    path.set_crpr_clock_pin(db.strings(), capture);
     path.set_crpr_clock_trans_type(TransType::kRise);
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_arrival(arrivals[i]);
@@ -220,7 +220,7 @@ static void diamondFrontierRetirement()
   db.sdc().get_port_constraint_map()["p3"].set_output_delays({output}, false);
 
   auto& clock_vertex = graph.vertices().emplace_back();
-  clock_vertex.set_pin_name(capture);
+  clock_vertex.set_pin_name(db.strings(), capture);
   clock_vertex.set_timing_point(&clock_point);
   graph.vertexOrder().push_back(4);
   graph.setPathStatesPruned(true);

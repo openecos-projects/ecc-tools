@@ -38,7 +38,7 @@ TimingPath PathTracer::buildTimingPath(const std::string& end_point, AnalysisTyp
   const double required_time = path_end.required();
   const double slack = path_end.slack();
   TimingPath timing_path;
-  timing_path.get_point_list().reserve(path_pin_name_list.size());
+  std::uint32_t trace_tail = 0;
   timing_path.set_start_point(start_point);
   timing_path.set_end_point(end_point);
   timing_path.set_path_delay(end_path_state.get_arrival());
@@ -67,13 +67,13 @@ TimingPath PathTracer::buildTimingPath(const std::string& end_point, AnalysisTyp
       arc_delay = path_state.get_predecessor_arc_delay();
       updatePathDelay(timing_path, arc, arc_delay);
     }
-    timing_path.get_point_list().push_back(makeTimingPathPoint(path_pin_name_list[i], arc, analysis_type, source_type,
-                                                               i > 0 ? path_trans_type_list[i - 1] : TransType::kNone, path_trans_type_list[i],
-                                                               path_state_tag_list[i]));
-    if (i > 0) {
-      timing_path.get_point_list().back().set_arc_delay(arc_delay);
-    }
+    auto node = makeTimingPathNode(path_pin_name_list[i], arc, analysis_type, source_type,
+                                   i > 0 ? path_trans_type_list[i - 1] : TransType::kNone, path_trans_type_list[i], path_state_tag_list[i]);
+    node.predecessor = trace_tail;
+    if (i > 0) node.arc_delay = arc_delay;
+    trace_tail = _storage->append(node);
   }
+  timing_path.setTrace(_storage, trace_tail);
   return timing_path;
 }
 
@@ -143,34 +143,32 @@ void PathTracer::updateClockInfo(TimingPath& timing_path, const TimingPathState&
   timing_path.set_setup_time(check.check_time);
 }
 
-TimingPathPoint PathTracer::makeTimingPathPoint(const std::string& pin_name, Arc* arc, AnalysisType analysis_type, PathSourceType source_type,
+TimingPathNode PathTracer::makeTimingPathNode(const std::string& pin_name, Arc* arc, AnalysisType analysis_type, PathSourceType source_type,
                                                 TransType input_trans_type, TransType trans_type, const std::string& path_state_tag)
 {
   Database& database = _database;
   Pin& pin = database.network().pins()[pin_name];
   TimingPoint& timing_point = arc == nullptr ? database.graph().driverPoint(pin_name) : database.graph().sinkPoint(*arc);
   TimingPathState& path_state = _query.getPathState(timing_point, analysis_type, source_type, trans_type, path_state_tag);
-  TimingPathPoint path_point;
-  path_point.set_pin_name(pin_name);
-  path_point.set_instance_name(pin.get_instance_name(database.strings()));
-  if (!pin.get_instance_name(database.strings()).empty()) {
-    path_point.set_cell_name(database.network().instances()[pin.get_instance_name(_database.strings())].get_cell_name());
-  }
-  path_point.set_net_name(pin.get_net_name(database.strings()));
-  path_point.set_arrival(path_state.get_arrival());
-  path_point.set_required(timing_point.get_required());
-  path_point.set_slack(timing_point.get_slack());
-  path_point.set_trans_type(trans_type);
+  TimingPathNode result;
+  auto& strings = database.strings();
+  result.names[TimingPathNode::kPin] = strings.intern(pin_name);
+  result.names[TimingPathNode::kInstance] = pin.get_instance_name_id();
+  if (!pin.get_instance_name(strings).empty())
+    result.names[TimingPathNode::kCell] = strings.intern(database.network().instances()[pin.get_instance_name(strings)].get_cell_name());
+  result.names[TimingPathNode::kNet] = pin.get_net_name_id();
+  result.arrival = path_state.get_arrival(); result.required = timing_point.get_required(); result.slack = timing_point.get_slack();
+  result.transition = trans_type;
   if (arc != nullptr) {
-    path_point.set_arc_name(arc->get_arc_name(_database.strings()));
-    path_point.set_source_pin(arc->get_source_pin(_database.strings()));
-    path_point.set_sink_pin(arc->get_sink_pin(_database.strings()));
-    path_point.set_arc_type(arc->get_type());
-    path_point.set_arc_delay(path_state.get_predecessor_arc_delay());
-    path_point.setRcFailed(arc->rcFailed(analysis_type, trans_type));
-    path_point.setRcNonbounding(arc->rcNonbounding());
+    result.names[TimingPathNode::kArc] = arc->derivesArcName() ? arc->get_owner_name_id() : arc->explicitArcNameId();
+    result.names[TimingPathNode::kSource] = arc->get_source_pin_id();
+    result.names[TimingPathNode::kSink] = arc->get_sink_pin_id();
+    result.arc_type = arc->get_type(); result.arc_delay = path_state.get_predecessor_arc_delay();
+    if (arc->derivesArcName()) result.flags |= TimingPathNode::kDerivedArc;
+    if (arc->rcFailed(analysis_type, trans_type)) result.flags |= TimingPathNode::kRcFailed;
+    if (arc->rcNonbounding()) result.flags |= TimingPathNode::kRcNonbounding;
   }
-  return path_point;
+  return result;
 }
 
 }  // namespace ista

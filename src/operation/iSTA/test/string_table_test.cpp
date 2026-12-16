@@ -3,6 +3,8 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include <thread>
+#include <atomic>
 
 #include "DataManager.hpp"
 
@@ -69,6 +71,20 @@ int main()
   for (int index = 0; index < 20000; ++index)
     strings.intern("new_" + std::to_string(index));
   require(&strings.get(id) == address && strings.get(id).data() == bytes, "string/index growth invalidated resolved names");
+  // Published IDs remain readable while multiple workers intern new tags.
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> workers;
+  for (int worker = 0; worker < 4; ++worker)
+    workers.emplace_back([&, worker] {
+      for (int i = 0; i < 6000; ++i) {
+        auto name = "worker_" + std::to_string(worker) + "_" + std::to_string(i);
+        auto added = strings.intern(name);
+        if (strings.get(added) != name || strings.get(id) != long_name || strings.intern(long_name) != id)
+          failed.store(true);
+      }
+    });
+  for (auto& worker : workers) worker.join();
+  require(!failed.load(), "parallel append changed a published string or duplicated its ID");
   auto string_copy = strings;
   strings.intern("only_original");
   require(string_copy.get(id) == long_name, "copied string table changed ID meaning");
@@ -79,6 +95,23 @@ int main()
     rejected = true;
   }
   require(rejected, "invalid string ID was accepted");
+  auto owned = std::make_shared<StringTable>();
+  NameMap<int> index(owned);
+  std::map<std::string, int> reference;
+  for (int i = 0; i < 1000; ++i) {
+    auto temporary = std::string(100, 'q') + std::to_string(i);
+    index[temporary] = i;
+    reference[temporary] = i;
+  }
+  auto borrowed_copy = index;
+  owned.reset();
+  auto expected = reference.begin();
+  for (const auto& [name, value] : borrowed_copy) {
+    require(name == expected->first && value == expected->second, "shared name index changed lexical order or retained temporary bytes");
+    require(borrowed_copy.find(name)->second == value, "shared name lookup changed");
+    ++expected;
+  }
+  require(expected == reference.end(), "name index dropped entries");
   Database database;
   Pin pin;
   pin.set_pin_name(database.strings(), "Y");
@@ -100,6 +133,15 @@ int main()
   require(custom.get_arc_name(database.strings()).empty(), "explicit empty arc name changed");
   arc.setLibertyArcId(database.strings(), LibertyArcId{"long_library_master_name", 3});
   database.graph().arcs().push_back(arc);
+  auto& point = database.graph().points()[long_name];
+  point.setDefaultClock(database.strings(), "clk");
+  auto& state = point.get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["tag"];
+  state.set_start_point(database.strings(), long_name);
+  state.set_predecessor(database.strings(), "previous");
+  state.set_path_state_tag(database.strings(), "tag");
+  auto& vertex = database.graph().vertices().emplace_back();
+  vertex.set_pin_name(database.strings(), long_name);
+  vertex.set_timing_point(&point);
   Database copy = database;
   database = Database();
   require(copy.network().pins().at(long_name).get_full_name(copy.strings()) == long_name, "database copy borrowed destroyed string storage");
@@ -107,6 +149,10 @@ int main()
   Graph graph_copy = copy.graph();
   Network network_copy = copy.network();
   copy = Database();
+  require(graph_copy.vertices()[0].get_pin_name() == long_name, "vertex name borrowed a destroyed owner");
+  require(graph_copy.points().at(long_name).defaultClock() == "clk", "TimingPoint lost indexed clock");
+  require(graph_copy.points().at(long_name).get_path_state_map().at(AnalysisType::kMax).at(PathSourceType::kInput).at(TransType::kRise).at("tag").get_start_point() == long_name,
+          "path state lost indexed names after owner copy");
   require(graph_copy.arcs()[0].get_source_pin(graph_copy.strings()) == long_name, "standalone Graph copy lost name ownership");
   const auto binding = graph_copy.arcs()[0].libertyArcId(graph_copy.strings());
   require(binding && binding->cell == "long_library_master_name" && binding->index == 3, "Liberty binding lost its interned cell name");
