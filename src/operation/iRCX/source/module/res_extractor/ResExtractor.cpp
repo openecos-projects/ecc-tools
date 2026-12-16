@@ -162,7 +162,7 @@ ProcessResult<double> ResExtractor::extractWireResistance(CornerData& corner_dat
   Database& database = RCXDM.getDatabase();
   TopoNode& start_node = database.get_topo_pool().get_node(edge.get_start_node_idx());
   TopoNode& end_node = database.get_topo_pool().get_node(edge.get_end_node_idx());
-  double micron_per_dbu = 1 / 1.0 / database.get_layout_data().get_dbu_per_micron();
+  const double micron_per_dbu = 1.0 / database.get_layout_data().get_dbu_per_micron();
   double segment_start
       = edge.get_line_segment().get_is_horizontal() ? RCXUTIL.x(start_node.get_point()) * micron_per_dbu : RCXUTIL.y(start_node.get_point()) * micron_per_dbu;
   double segment_end
@@ -199,7 +199,7 @@ ProcessResult<double> ResExtractor::extractWireResistance(CornerData& corner_dat
 ProcessResult<double> ResExtractor::extractViaResistance(CornerData& corner_data, const ProcessVia& via, TopoEdge& edge)
 {
   Database& database = RCXDM.getDatabase();
-  double micron_per_dbu = 1 / 1.0 / database.get_layout_data().get_dbu_per_micron();
+  const double micron_per_dbu = 1.0 / database.get_layout_data().get_dbu_per_micron();
   GTLRectInt& via_shape = edge.get_shape();
   double x_span = (RCXUTIL.maxX(via_shape) - RCXUTIL.minX(via_shape)) * micron_per_dbu;
   double y_span = (RCXUTIL.maxY(via_shape) - RCXUTIL.minY(via_shape)) * micron_per_dbu;
