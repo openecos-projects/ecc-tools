@@ -22,6 +22,7 @@ add_library(ircx_aux
     ${IRCX_INTERFACE}/spef_tools/plot_spef/select/PlotSpefSelect.cc
     ${IRCX_INTERFACE}/spef_tools/run_rcx_from_topology/RunRCXFromTopologyTool.cc
     ${IRCX_INTERFACE}/spef_tools/run_rcx_from_topology/config/RunRCXFromTopologyConfig.cc
+    ${IRCX_INTERFACE}/spef_tools/run_rcx_from_topology/topology/SpefNameResolver.cc
     ${IRCX_INTERFACE}/spef_tools/run_rcx_from_topology/topology/SpefTopologyBuilder.cc
 )
 

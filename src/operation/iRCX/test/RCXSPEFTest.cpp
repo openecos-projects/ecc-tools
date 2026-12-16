@@ -44,13 +44,17 @@ const std::string kHeader = R"(*SPEF "IEEE 1481-1999"
 class Fixture
 {
  public:
-  auto write(const std::string& body) const -> std::filesystem::path
+  auto writeRaw(const std::string& content, const std::string& filename = "custom.spef") const -> std::filesystem::path
   {
-    const auto path = _temporary.path() / "test.spef";
+    const auto path = _temporary.path() / filename;
     std::ofstream out(path);
     out.exceptions(std::ios::failbit | std::ios::badbit);
-    out << kHeader << body;
+    out << content;
     return path;
+  }
+  auto write(const std::string& body) const -> std::filesystem::path
+  {
+    return writeRaw(kHeader + body, "test.spef");
   }
   static auto read(const std::filesystem::path& path) -> std::string
   {
@@ -249,6 +253,117 @@ void checkTopologyBusAndContact()
   }
 }
 
+void checkTopologyCustomDelimiters()
+{
+  Fixture fixture;
+  auto makeLayout = []() {
+    ircx::LayoutData layout;
+    layout.set_dbu_per_micron(1000);
+    layout.get_routing_layer_map()[1] = ircx::RoutingLayer{};
+    ircx::Net net;
+    net.set_net_idx(0);
+    net.set_net_name("blk/bus[2]");
+    ircx::Pin pin;
+    pin.set_pin_name("blk/u0:D[2]");
+    net.get_pin_list().push_back(std::move(pin));
+    layout.get_net_list().push_back(std::move(net));
+    return layout;
+  };
+  ircx::LayerTable layers;
+  layers.register_design_layer(1, "M1");
+
+  // 1. Custom *DIVIDER / *DELIMITER / *BUS_DELIMITER matching layout names.
+  const auto custom_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "custom_delim"
+*DATE "2026-12-16"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER .
+*DELIMITER /
+*BUS_DELIMITER < >
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET blk.bus<2> 0
+*CONN
+*I blk.u0/D<2> I *C 0 0 // $lvl=1
+*N blk.bus<2>/1 *C 1 0 // $lvl=1
+*RES
+1 blk.u0/D<2> blk.bus<2>/1 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                            "custom_delim.spef");
+  {
+    auto layout = makeLayout();
+    ircx::TopoPool topology;
+    require(ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, custom_path.string(), true),
+            "topology import failed with custom SPEF delimiters");
+    const auto nodes = topology.get_net_node_list(0);
+    require(nodes.size() == 2 && nodes[0].get_pin_name() == "blk/u0:D[2]",
+            "custom-delimiter topology import lost canonical pin name");
+  }
+
+  // 2. Mismatched *BUS_DELIMITER <> header with square-bracket names in body.
+  const auto mismatched_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "mismatched_bus"
+*DATE "2026-12-16"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER < >
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET blk/bus[2] 0
+*CONN
+*I blk/u0:D[2] I *C 0 0 // $lvl=1
+*N blk/bus[2]:1 *C 1 0 // $lvl=1
+*RES
+1 blk/u0:D[2] blk/bus[2]:1 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                                "mismatched_bus.spef");
+  {
+    auto layout = makeLayout();
+    ircx::TopoPool topology;
+    require(ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, mismatched_path.string(), true),
+            "topology import failed to disambiguate square bus indices under <> header");
+    const auto nodes = topology.get_net_node_list(0);
+    require(nodes.size() == 2 && nodes[0].get_pin_name() == "blk/u0:D[2]",
+            "bus-disambiguated topology import lost canonical pin name");
+  }
+
+  // 3. Ambiguous duplicate layout net key must be rejected cleanly.
+  {
+    auto layout = makeLayout();
+    ircx::Net duplicate;
+    duplicate.set_net_idx(1);
+    duplicate.set_net_name("blk/bus[2]");
+    layout.get_net_list().push_back(std::move(duplicate));
+    ircx::TopoPool topology;
+    require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, custom_path.string(), true),
+            "topology import accepted an ambiguous duplicate layout net");
+  }
+
+  // 4. Ambiguous duplicate pin key under strict mode must be rejected cleanly.
+  {
+    auto layout = makeLayout();
+    ircx::Pin duplicate_pin;
+    duplicate_pin.set_pin_name("blk/u0:D[2]");
+    layout.get_net_list()[0].get_pin_list().push_back(std::move(duplicate_pin));
+    ircx::TopoPool topology;
+    require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, custom_path.string(), true),
+            "topology import accepted an ambiguous duplicate pin in strict mode");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -268,6 +383,7 @@ int main(int argc, char** argv)
     } else if (scenario == "topology_names") {
       checkConsumers(true);
       checkTopologyBusAndContact();
+      checkTopologyCustomDelimiters();
     } else {
       throw std::runtime_error("unknown SPEF scenario: " + scenario);
     }

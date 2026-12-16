@@ -15,6 +15,8 @@
 // ***************************************************************************************
 #include "topology/SpefTopologyBuilder.hh"
 
+#include <utility>
+
 #include "Geometry.hh"
 #include "LayerTable.hpp"
 #include "LayoutData.hpp"
@@ -26,6 +28,7 @@
 #include "TopoEdge.hpp"
 #include "TopoNode.hpp"
 #include "TopoPool.hpp"
+#include "topology/SpefNameResolver.hh"
 
 namespace ircx::run_rcx_from_topology::detail {
 
@@ -54,13 +57,6 @@ class NodeInfo
 bool getHasCoord(const spef::Coord& coord)
 {
   return coord.x >= 0.0 && coord.y >= 0.0;
-}
-
-std::string getNormalizedSpefName(const std::string& name)
-{
-  // The layout uses the default SPEF separators and has no name-map indices.
-  static const spef::Exchange layout_syntax("");
-  return spef::expandName(layout_syntax, spef::stripQuotes(name));
 }
 
 GTLPointInt getPoint(const spef::Coord& coord, int32_t dbu_per_micron)
@@ -154,30 +150,6 @@ GTLRectInt getFallbackEdgeRect(const GTLPointInt& first_point, const GTLPointInt
                                     std::max(geom::y(first_point), geom::y(second_point)));
 }
 
-std::unordered_map<std::string, int32_t> getLayoutNetIdxMap(LayoutData& layout_data)
-{
-  std::unordered_map<std::string, int32_t> net_name_to_idx_map;
-  std::vector<Net>& net_list = layout_data.get_net_list();
-  net_name_to_idx_map.reserve(net_list.size());
-  for (int32_t net_idx = 0; net_idx < static_cast<int32_t>(net_list.size()); ++net_idx) {
-    std::string& net_name = net_list[net_idx].get_net_name();
-    if (!net_name.empty()) {
-      net_name_to_idx_map[getNormalizedSpefName(net_name)] = net_idx;
-    }
-  }
-  return net_name_to_idx_map;
-}
-
-std::unordered_map<std::string, std::string> getLayoutPinNameMap(Net& net)
-{
-  std::unordered_map<std::string, std::string> normalized_name_to_pin_name_map;
-  normalized_name_to_pin_name_map.reserve(net.get_pin_list().size());
-  for (Pin& pin : net.get_pin_list()) {
-    normalized_name_to_pin_name_map[getNormalizedSpefName(pin.get_pin_name())] = pin.get_pin_name();
-  }
-  return normalized_name_to_pin_name_map;
-}
-
 std::optional<int32_t> getLayerIdx(int32_t net_idx, const spef::Exchange& exchange, LayerTable& layer_table, int32_t annotation_layer_idx, bool strict)
 {
   std::unordered_map<int, spef::LayerMapEntry>::const_iterator layer_map_it = exchange.layer_map.find(annotation_layer_idx);
@@ -246,21 +218,15 @@ std::optional<GTLPointInt> getConnPoint(const spef::ConnEntry& conn, int32_t dbu
   return std::nullopt;
 }
 
-bool getIsPin(const spef::ConnEntry& conn)
-{
-  return conn.conn_type == spef::ConnectionType::kExternal || conn.conn_direction == spef::ConnectionDirection::kInput
-         || conn.conn_direction == spef::ConnectionDirection::kOutput || conn.conn_direction == spef::ConnectionDirection::kInout;
-}
-
 std::optional<NetTopo> buildNetTopo(LayoutData& layout_data, LayerTable& layer_table, const spef::Exchange& exchange, const spef::Net& spef_net,
-                                    int32_t net_idx, bool strict)
+                                    int32_t net_idx, bool strict, const SpefNameResolver& name_resolver)
 {
   NetTopo net_topo;
   net_topo.node_list.reserve(spef_net.conns.size());
   net_topo.edge_list.reserve(spef_net.ress.size());
   std::unordered_map<std::string, NodeInfo> node_name_to_info_map;
   node_name_to_info_map.reserve(spef_net.conns.size());
-  std::unordered_map<std::string, std::string> pin_name_map = getLayoutPinNameMap(layout_data.get_net_list()[net_idx]);
+  const auto pin_index = name_resolver.buildPinIndex(layout_data.get_net_list()[net_idx]);
 
   for (const spef::ConnEntry& conn : spef_net.conns) {
     // Exchange names have already been decoded by SpefReader::expandName().
@@ -282,10 +248,16 @@ std::optional<NetTopo> buildNetTopo(LayoutData& layout_data, LayerTable& layer_t
     node.set_point(*point);
     node.set_shape(conn.geometry.has_box ? getGeometryRect(conn.geometry, layout_data.get_dbu_per_micron()) : geom::boxAround(*point, 1));
     node.set_is_shape_valid(true);
-    if (getIsPin(conn)) {
-      std::unordered_map<std::string, std::string>::iterator pin_name_it = pin_name_map.find(node_name);
-      if (pin_name_it != pin_name_map.end()) {
-        node.set_pin_name(pin_name_it->second);
+    if (SpefNameResolver::isPinConnection(conn)) {
+      const auto pin_lookup = pin_index.find(node_name);
+      if (pin_lookup.isAmbiguous()) {
+        RCXLOG.warn(Loc::current(), (strict ? "run_rcx_from_topology failed" : "run_rcx_from_topology warning"),
+                    ": ambiguous pin name, net=", spef_net.name, ", pin=", conn.pin_port_name, ".");
+        if (strict) {
+          return std::nullopt;
+        }
+      } else if (pin_lookup.isUnique() && pin_lookup.value != nullptr) {
+        node.set_pin_name(*pin_lookup.value);
       }
     }
     int32_t local_node_idx = static_cast<int32_t>(net_topo.node_list.size());
@@ -333,9 +305,9 @@ std::optional<NetTopo> buildNetTopo(LayoutData& layout_data, LayerTable& layer_t
       edge.set_is_contact(true);
     } else {
       edge.set_shape(geometry.has_box ? getEdgeRect(geometry, first_point, second_point, layout_data.get_dbu_per_micron())
-                                     : getFallbackEdgeRect(first_point, second_point));
+                                            : getFallbackEdgeRect(first_point, second_point));
     }
-    if (!is_routing_layer && (node_layer_diff || geometry.has_area)) {
+    if (!is_routing_layer && (node_layer_diff || res.geometry.has_area)) {
       edge.set_via_name("spef_via");
     }
     net_topo.edge_list.push_back(std::move(edge));
@@ -378,18 +350,24 @@ bool SpefTopologyBuilder::build(LayoutData& layout_data, LayerTable& layer_table
     RCXLOG.warn(Loc::current(), "run_rcx_from_topology failed: read SPEF failed: ", spef_file_path);
     return false;
   }
-  reader.expandName();
-  const spef::Exchange* exchange = reader.getSpefFile();
+  auto* exchange = reader.getSpefFile();
   if (exchange == nullptr) {
     RCXLOG.warn(Loc::current(), "run_rcx_from_topology failed: parser returned null exchange.");
     return false;
   }
 
-  std::unordered_map<std::string, int32_t> layout_net_name_to_idx_map = detail::getLayoutNetIdxMap(layout_data);
+  SpefNameResolver name_resolver;
+  if (!name_resolver.prepare(layout_data, *exchange)) {
+    RCXLOG.warn(Loc::current(), "run_rcx_from_topology failed: ambiguous SPEF bus names in ", spef_file_path, ".");
+    return false;
+  }
+  reader.expandName();
+
   std::vector<detail::NetTopo> net_topo_list(net_num);
+  std::vector<bool> seen(net_num, false);
   for (const spef::Net& spef_net : exchange->nets) {
-    std::unordered_map<std::string, int32_t>::iterator net_idx_it = layout_net_name_to_idx_map.find(spef::stripQuotes(spef_net.name));
-    if (net_idx_it == layout_net_name_to_idx_map.end()) {
+    const auto net_lookup = name_resolver.lookupNet(spef_net.name);
+    if (net_lookup.isMissing()) {
       RCXLOG.warn(Loc::current(), (strict ? "run_rcx_from_topology failed" : "run_rcx_from_topology warning"), ": net not found in layout, net=", spef_net.name,
                   ".");
       if (strict) {
@@ -397,11 +375,17 @@ bool SpefTopologyBuilder::build(LayoutData& layout_data, LayerTable& layer_table
       }
       continue;
     }
-    std::optional<detail::NetTopo> net_topo = detail::buildNetTopo(layout_data, layer_table, *exchange, spef_net, net_idx_it->second, strict);
+    if (net_lookup.isAmbiguous() || seen[net_lookup.value]) {
+      RCXLOG.warn(Loc::current(), "run_rcx_from_topology failed: ambiguous net name, net=", spef_net.name, ".");
+      return false;
+    }
+    const int32_t net_idx = net_lookup.value;
+    seen[net_idx] = true;
+    auto net_topo = detail::buildNetTopo(layout_data, layer_table, *exchange, spef_net, net_idx, strict, name_resolver);
     if (!net_topo.has_value()) {
       return false;
     }
-    net_topo_list[net_idx_it->second] = std::move(*net_topo);
+    net_topo_list[net_idx] = std::move(*net_topo);
   }
 
   int32_t node_num = 0;
