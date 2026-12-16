@@ -7,6 +7,7 @@
 #include "IdbSpecialWire.h"
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace ecc::geometry {
@@ -37,7 +38,7 @@ int32_t midpoint(int32_t low, int32_t high)
   return low + (high - low) / 2;
 }
 
-bool set_regular_wire_points_from_bbox(idb::IdbRegularWireSegment& segment, Rect32 current_bbox, Rect32 requested_bbox)
+bool set_wire_points_from_bbox(auto& segment, Rect32 requested_bbox, int32_t default_extension)
 {
   auto* start = segment.get_point_start();
   auto* end = segment.get_point_second();
@@ -45,66 +46,30 @@ bool set_regular_wire_points_from_bbox(idb::IdbRegularWireSegment& segment, Rect
     return false;
   }
 
-  current_bbox = normalize(current_bbox);
+  const bool horizontal = start->get_y() == end->get_y();
+  if (!horizontal && start->get_x() != end->get_x()) {
+    return false;
+  }
+  if (start->get_x() > end->get_x() || start->get_y() > end->get_y()) {
+    std::swap(start, end);
+  }
+
+  // Move the low/high endpoints without reversing point order or exchanging their extensions.
   requested_bbox = normalize(requested_bbox);
-  if (start->get_y() == end->get_y()) {
-    const int32_t half_width = (current_bbox.hy - current_bbox.ly) / 2;
-    const int32_t x0 = requested_bbox.lx + half_width;
-    const int32_t x1 = requested_bbox.hx - half_width;
-    if (x1 < x0) {
-      return false;
-    }
+  const int32_t lo = (horizontal ? requested_bbox.lx : requested_bbox.ly) + segment.get_point_ext(start).value_or(default_extension);
+  const int32_t hi = (horizontal ? requested_bbox.hx : requested_bbox.hy) - segment.get_point_ext(end).value_or(default_extension);
+  if (hi < lo) {
+    return false;
+  }
+  if (horizontal) {
     const int32_t y = midpoint(requested_bbox.ly, requested_bbox.hy);
-    start->set_xy(x0, y);
-    end->set_xy(x1, y);
-    return true;
+    start->set_xy(lo, y);
+    end->set_xy(hi, y);
+  } else {
+    const int32_t x = midpoint(requested_bbox.lx, requested_bbox.hx);
+    start->set_xy(x, lo);
+    end->set_xy(x, hi);
   }
-
-  if (start->get_x() != end->get_x()) {
-    return false;
-  }
-
-  const int32_t half_width = (current_bbox.hx - current_bbox.lx) / 2;
-  const int32_t y0 = requested_bbox.ly + half_width;
-  const int32_t y1 = requested_bbox.hy - half_width;
-  if (y1 < y0) {
-    return false;
-  }
-  const int32_t x = midpoint(requested_bbox.lx, requested_bbox.hx);
-  start->set_xy(x, y0);
-  end->set_xy(x, y1);
-  return true;
-}
-
-bool set_special_wire_points_from_bbox(idb::IdbSpecialWireSegment& segment, Rect32 requested_bbox)
-{
-  auto* start = segment.get_point_start();
-  auto* end = segment.get_point_second();
-  if (start == nullptr || end == nullptr) {
-    return false;
-  }
-
-  requested_bbox = normalize(requested_bbox);
-  if (start->get_y() == end->get_y()) {
-    if (requested_bbox.hx < requested_bbox.lx) {
-      return false;
-    }
-    const int32_t y = midpoint(requested_bbox.ly, requested_bbox.hy);
-    start->set_xy(requested_bbox.lx, y);
-    end->set_xy(requested_bbox.hx, y);
-    return true;
-  }
-
-  if (start->get_x() != end->get_x()) {
-    return false;
-  }
-
-  if (requested_bbox.hy < requested_bbox.ly) {
-    return false;
-  }
-  const int32_t x = midpoint(requested_bbox.lx, requested_bbox.hx);
-  start->set_xy(x, requested_bbox.ly);
-  end->set_xy(x, requested_bbox.hy);
   return true;
 }
 
@@ -149,7 +114,9 @@ idb::IdbRegularWireSegment* find_regular_segment(idb::IdbDesign& design, OwnerRe
     return nullptr;
   }
 
-  return wire->get_segment_list()[owner.path1];
+  auto* segment = wire->get_segment_list()[owner.path1];
+  // A single-rectangle edit cannot move a polyline's shared vertex independently.
+  return segment && segment->get_point_number() <= 2 && owner.path2 == 0 ? segment : nullptr;
 }
 
 idb::IdbSpecialNet* find_special_net(idb::IdbDesign& design, OwnerId owner_id)
@@ -164,6 +131,16 @@ idb::IdbSpecialNet* find_special_net(idb::IdbDesign& design, OwnerId owner_id)
 
 idb::IdbSpecialWireSegment* find_special_segment(idb::IdbDesign& design, OwnerRef owner)
 {
+  if (owner.type == OwnerType::kNetWireSegment && (owner.path0 & kSpecialWirePathBit)) {
+    auto* net = find_regular_net(design, owner.owner_id);
+    auto* wire = net ? net->get_special_wire_list()->find_wire(owner.path0 & ~kSpecialWirePathBit) : nullptr;
+    auto* segment = wire ? wire->get_segment(owner.path1) : nullptr;
+    // An edit to one rectangle cannot safely reposition other legs or an attached via.
+    if (!segment || segment->is_via() || segment->is_polygon() || segment->get_metal_rects().size() != 1 || owner.path2 != 0) {
+      return nullptr;
+    }
+    return segment;
+  }
   idb::IdbSpecialNet* net = find_special_net(design, owner.owner_id);
   if (net == nullptr || net->get_wire_list() == nullptr) {
     return nullptr;
@@ -174,7 +151,11 @@ idb::IdbSpecialWireSegment* find_special_segment(idb::IdbDesign& design, OwnerRe
     return nullptr;
   }
 
-  return wire->get_segment_list()[owner.path1];
+  auto* segment = wire->get_segment_list()[owner.path1];
+  if (!segment || segment->is_via() || segment->is_polygon() || segment->get_metal_rects().size() != 1 || owner.path2 != 0) {
+    return nullptr;
+  }
+  return segment;
 }
 
 }  // namespace
@@ -182,6 +163,9 @@ idb::IdbSpecialWireSegment* find_special_segment(idb::IdbDesign& design, OwnerRe
 bool NetWireEditAdapter::move_regular_segment(idb::IdbDesign& design, OwnerRef owner, Rect32 current_bbox,
                                               Rect32 requested_bbox, Rect32& committed_bbox) const
 {
+  if (owner.path0 & kSpecialWirePathBit) {
+    return move_special_segment(design, owner, current_bbox, requested_bbox, committed_bbox);
+  }
   auto* segment = find_regular_segment(design, owner);
   if (segment == nullptr) {
     return false;
@@ -221,6 +205,9 @@ bool NetWireEditAdapter::move_regular_segment(idb::IdbDesign& design, OwnerRef o
 bool NetWireEditAdapter::resize_regular_segment(idb::IdbDesign& design, OwnerRef owner, Rect32 current_bbox,
                                                 Rect32 requested_bbox, Rect32& committed_bbox) const
 {
+  if (owner.path0 & kSpecialWirePathBit) {
+    return resize_special_segment(design, owner, current_bbox, requested_bbox, committed_bbox);
+  }
   auto* segment = find_regular_segment(design, owner);
   if (segment == nullptr) {
     return false;
@@ -244,7 +231,7 @@ bool NetWireEditAdapter::resize_regular_segment(idb::IdbDesign& design, OwnerRef
     return true;
   }
 
-  if (!segment->is_wire() || !set_regular_wire_points_from_bbox(*segment, current_bbox, requested_bbox)) {
+  if (!segment->is_wire() || !set_wire_points_from_bbox(*segment, requested_bbox, segment->get_default_extension())) {
     return false;
   }
 
@@ -278,7 +265,7 @@ bool NetWireEditAdapter::move_special_segment(idb::IdbDesign& design, OwnerRef o
     }
 
     rect->set_rect(committed_bbox.lx, committed_bbox.ly, committed_bbox.hx, committed_bbox.hy);
-    return true;
+    return segment->set_bounding_box();
   }
 
   if (segment->get_point_num() < 2) {
@@ -311,10 +298,10 @@ bool NetWireEditAdapter::resize_special_segment(idb::IdbDesign& design, OwnerRef
 
     rect->set_rect(requested_bbox.lx, requested_bbox.ly, requested_bbox.hx, requested_bbox.hy);
     committed_bbox = requested_bbox;
-    return true;
+    return segment->set_bounding_box();
   }
 
-  if (segment->get_point_num() < 2 || !set_special_wire_points_from_bbox(*segment, requested_bbox)) {
+  if (segment->get_point_num() < 2 || !set_wire_points_from_bbox(*segment, requested_bbox, 0)) {
     return false;
   }
 

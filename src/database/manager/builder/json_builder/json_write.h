@@ -78,9 +78,6 @@ class Gds2JsonWrite
   int32_t write_special_net();
   int32_t write_specialnet_wire(JsonStruct* json_struct, IdbSpecialWire* wire);
   int32_t write_specialnet_wire_segment(JsonStruct* json_struct, IdbSpecialWireSegment* segment);
-  int32_t write_specialnet_wire_segment_points(JsonStruct* json_struct, IdbSpecialWireSegment* segment);
-  int32_t write_specialnet_wire_segment_via(JsonStruct* json_struct, IdbSpecialWireSegment* segment);
-  int32_t write_specialnet_wire_segment_rect(JsonStruct* json_struct, IdbSpecialWireSegment* segment);
   int32_t write_pin();
   int32_t write_via();
   int32_t write_blockage();
@@ -133,12 +130,10 @@ class Gds2JsonWrite
   ///
   void packVia(JsonStruct* json_struct, IdbVia* via);
   void packPin(JsonStruct* json_struct, IdbPin* pin);
-  void packLayerShape(JsonStruct* json_struct, IdbLayerShape* layer_shape);
-  void packRect(JsonStruct* json_struct, IdbRect* rect, IdbLayer* layer);
-  void packRect(JsonStruct* json_struct, IdbRect* rect, int32_t layer_id);
+  void packLayerShape(JsonStruct* json_struct, IdbLayerShape* layer_shape, int32_t mask = 0);
+  void packRect(JsonStruct* json_struct, IdbRect* rect, IdbLayer* layer, int32_t mask = 0);
+  void packRect(JsonStruct* json_struct, IdbRect* rect, int32_t layer_id, int32_t mask = 0);
   void packRect(JsonStruct* json_struct, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer);
-  void packSegment(JsonStruct* json_struct, IdbLayerRouting* routing_layer, IdbCoordinate<int32_t>* point_1, IdbCoordinate<int32_t>* point_2,
-                   int32_t width = -1);
 };
 
 

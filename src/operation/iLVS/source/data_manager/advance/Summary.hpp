@@ -16,17 +16,54 @@
 // ***************************************************************************************
 #pragma once
 
-#include "ECSummary.hpp"
-#include "PCSummary.hpp"
-#include "RCSummary.hpp"
+#include "Violation.hpp"
 
 namespace ilvs {
+
+class ECSummary
+{
+ public:
+  ECSummary() = default;
+  int64_t netlist_io_num = 0;
+  int64_t def_io_num = 0;
+  int64_t io_difference_num = 0;
+  int64_t netlist_instance_num = 0;
+  int64_t def_instance_num = 0;
+  int64_t instance_difference_num = 0;
+  int64_t netlist_net_num = 0;
+  int64_t def_net_num = 0;
+  int64_t net_difference_num = 0;
+  std::vector<Violation> violation_list;
+
+  void reset() { *this = {}; }
+};
+
+class RCSummary
+{
+ public:
+  RCSummary() = default;
+  int64_t open_net_num = 0;
+  int64_t short_net_num = 0;
+  std::vector<Violation> violation_list;
+
+  void reset() { *this = {}; }
+};
+
+class PCSummary
+{
+ public:
+  PCSummary() = default;
+  int64_t open_vdd_num = 0;
+  int64_t open_vss_num = 0;
+  std::vector<Violation> violation_list;
+
+  void reset() { *this = {}; }
+};
 
 class Summary
 {
  public:
   Summary() = default;
-  ~Summary() = default;
   void reset()
   {
     ec_summary.reset();

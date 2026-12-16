@@ -74,10 +74,10 @@ ircx_test_target(ircx_interface_test
   LIBRARIES ircx_interface ircx_aux ircx_spef_writer ircx_data_manager ircx_utility idm spef)
 ircx_test_case(ircx_interface_test ircx_interface_test integration)
 foreach(scenario missing_database missing_lef missing_def retry_after_missing_database
-    spef_escaping spef_writer_sections spef_writer_names density_metal touching_routes interior_via pin_via_contact
+    spef_escaping spef_writer_sections spef_writer_names density_metal multicut touching_routes interior_via pin_via_contact
     grid_capacitive_etch grid_invalid_resistive_etch grid_expanding_resistive_etch
-    grid_invalid_capacitive_width grid_invalid_capacitive_gap grid_scaled_geometry
-    grid_invalid_taper grid_partitioned_etch)
+    grid_invalid_capacitive_width grid_closed_capacitive_gap grid_scaled_geometry
+    grid_invalid_taper grid_partitioned_etch grid_same_net_jog grid_flush_jog grid_facing_walls)
   ircx_test_case(ircx_interface_${scenario} ircx_interface_test integration ${scenario})
 endforeach()
 foreach(scenario grid override corners coupling overlap process_names reject_a reject_b reject_empty reject_mixed reject_v2

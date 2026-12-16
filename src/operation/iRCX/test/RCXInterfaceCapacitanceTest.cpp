@@ -126,7 +126,8 @@ void checkGridGeometry(const std::string& scenario)
   fixture.addNet("n1", invalid_taper ? 1205 : 1400);
   const bool invalid_resistance = scenario == "grid_invalid_resistive_etch";
   const bool expanded_resistance = scenario == "grid_expanding_resistive_etch";
-  const bool invalid_capacitance = scenario == "grid_invalid_capacitive_width" || scenario == "grid_invalid_capacitive_gap";
+  const bool invalid_capacitance = scenario == "grid_invalid_capacitive_width";
+  const bool closed_gap = scenario == "grid_closed_capacitive_gap";
   const bool scaled = scenario == "grid_scaled_geometry";
   const bool capacitive_etch = scenario == "grid_capacitive_etch" || scaled;
   // Drawn width and gap are .2 um. Each domain changes its own geometry.
@@ -138,7 +139,7 @@ void checkGridGeometry(const std::string& scenario)
           : invalid_resistance ? "0.15 CAPACITIVE_ONLY_ETCH=0"
           : expanded_resistance ? "-0.05 CAPACITIVE_ONLY_ETCH=0"
           : scenario == "grid_invalid_capacitive_width" ? "0.02 CAPACITIVE_ONLY_ETCH=.15"
-          : scenario == "grid_invalid_capacitive_gap" ? "0.02 CAPACITIVE_ONLY_ETCH=-.15"
+          : closed_gap ? "0.02 CAPACITIVE_ONLY_ETCH=-.15"
           : "0.02 CAPACITIVE_ONLY_ETCH=.01") << " }\n";
   {
     const double tight = .12, nominal = .2, wide = .22;
@@ -180,17 +181,15 @@ void checkGridGeometry(const std::string& scenario)
             "P-grid resistance mismatched: actual=" + std::to_string(resistance.empty() ? -1.0 : resistance.front())
                 + " expected=" + std::to_string(expected_resistance));
     const auto& ground = rc.get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, net));
-    // This fixture checks the current capacitance query convention: changing
-    // HALF_NODE_SCALE_FACTOR leaves its capacitance values unchanged.
-    // It covers per-piece etch at nominal thickness; table-axis compatibility,
-    // variable thickness, and tapered cross sections need separate validation.
-    const double expected_ground = capacitive_etch ? 7.2 : 8.4;
+    // At half scale the etched width and spacing are .08 and .12 um.
+    // These correspond to .16 and .24 um on the layout grid.
+    const double expected_ground = scaled ? 6.72 : closed_gap ? 7.8 : capacitive_etch ? 7.2 : 8.4;
     require(ground.size() == 1 && std::abs(ground.front() - expected_ground) < 1e-10,
             "P-grid ground capacitance mismatched: actual=" + std::to_string(ground.empty() ? -1.0 : ground.front())
                 + " expected=" + std::to_string(expected_ground));
   }
   const auto& coupling = rc.get_merged_coupling_capacitance_map();
-  const double expected_coupling = capacitive_etch ? 4.8 : 3.6;
+  const double expected_coupling = closed_gap ? 2.4 : capacitive_etch ? 4.8 : 3.6;
   require(coupling.size() == 1 && std::abs(coupling.begin()->second.at(0) - expected_coupling) < 1e-10,
           "P-grid coupling mismatched: actual=" + std::to_string(coupling.empty() ? -1.0 : coupling.begin()->second.at(0))
               + " expected=" + std::to_string(expected_coupling));

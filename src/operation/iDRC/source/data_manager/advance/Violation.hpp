@@ -31,7 +31,7 @@ class Violation : public LayerRect
   bool operator==(const Violation& other) const
   {
     return (LayerRect::operator==(other) && _violation_type == other._violation_type && _is_routing == other._is_routing
-            && _violation_net_set == other._violation_net_set && _required_size == other._required_size);
+            && _violation_net_set == other._violation_net_set && _required_size == other._required_size && _soft_spacing == other._soft_spacing);
   }
   bool operator!=(const Violation& other) const { return !((*this) == other); }
   // getter
@@ -39,6 +39,8 @@ class Violation : public LayerRect
   bool get_is_routing() const { return _is_routing; }
   std::set<int32_t>& get_violation_net_set() { return _violation_net_set; }
   int32_t get_required_size() const { return _required_size; }
+  bool is_soft_spacing() const { return _soft_spacing; }
+  void set_soft_spacing(bool soft) { _soft_spacing = soft; }
   // const getter
   const std::set<int32_t>& get_violation_net_set() const { return _violation_net_set; }
   // setter
@@ -53,6 +55,7 @@ class Violation : public LayerRect
   bool _is_routing = true;
   std::set<int32_t> _violation_net_set;
   int32_t _required_size = 0;
+  bool _soft_spacing = false;
 };
 
 struct CmpViolation
@@ -133,6 +136,9 @@ struct CmpViolation
       } else {
         sort_status = SortStatus::kEqual;
       }
+    }
+    if (sort_status == SortStatus::kEqual) {
+      return a.is_soft_spacing() < b.is_soft_spacing();
     }
     if (sort_status == SortStatus::kTrue) {
       return true;

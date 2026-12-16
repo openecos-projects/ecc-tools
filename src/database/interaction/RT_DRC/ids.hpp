@@ -67,6 +67,8 @@ struct Shape
   int32_t layer_idx = -1;
   bool is_routing = true;
   SourceType source_type = SourceType::kUnknown;
+  int32_t ndr_spacing = 0;
+  bool hard_spacing = false;
 };
 
 struct Violation
@@ -80,6 +82,7 @@ struct Violation
   bool is_routing = true;
   std::set<int32_t> violation_net_set;
   int32_t required_size = 0;
+  bool soft_spacing = false;
 };
 
 }  // namespace ids

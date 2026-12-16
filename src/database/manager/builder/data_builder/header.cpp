@@ -864,6 +864,11 @@ void write_via(BinaryWriter& writer, IdbVia* via)
     return;
   }
   writer.write_string(via->get_name());
+  writer.write_enum(via->get_orient());
+  const auto mask = via->get_mask();
+  writer.write(mask.top);
+  writer.write(mask.cut);
+  writer.write(mask.bottom);
   write_coord(writer, via->get_coordinate());
   write_via_master(writer, via->get_instance());
 }
@@ -875,14 +880,79 @@ IdbVia* read_via(BinaryReader& reader, IdbLayers* layers, IdbViaRuleList* rules,
   }
   auto* via = new IdbVia();
   via->set_name(reader.read_string());
-  if (auto* coord = read_coord(reader)) {
-    via->set_coordinate(coord);
+  if (reader.version() >= 3) {
+    via->set_orient(reader.read_enum<IdbOrient>());
+  }
+  if (reader.version() >= 5) {
+    IdbViaMask mask;
+    reader.read(mask.top);
+    reader.read(mask.cut);
+    reader.read(mask.bottom);
+    via->set_mask(mask);
+  }
+  if (std::unique_ptr<IdbCoordinate<int32_t>> coord(read_coord(reader)); coord) {
+    via->set_coordinate(coord.get());
   }
   via->set_instance(read_via_master(reader, layers, rules));
   if (auto* matched_master = find_matching_via_master(known_vias, via)) {
     via->set_instance_reference(matched_master);
   }
   return via;
+}
+
+// v3 used a one-byte has-extension flag. v4 adds the virtual-point tag.
+enum class WirePointKind : uint8_t
+{
+  kNormal = 0,
+  kFlush = 1,
+  kVirtual = 2
+};
+
+template <class Segment>
+void write_wire_points(BinaryWriter& writer, Segment* segment)
+{
+  const auto& points = segment->get_point_list();
+  writer.write(static_cast<uint64_t>(points.size()));
+  for (auto* point : points) {
+    write_coord(writer, point);
+    if constexpr (std::is_same_v<Segment, IdbRegularWireSegment>) {
+      if (segment->is_virtual(point)) {
+        writer.write_enum(WirePointKind::kVirtual);
+        continue;
+      }
+    }
+    const auto ext = segment->get_point_ext(point);
+    writer.write_enum(ext ? WirePointKind::kFlush : WirePointKind::kNormal);
+    if (ext) {
+      writer.write(*ext);
+    }
+  }
+}
+
+template <class Segment>
+void read_wire_points(BinaryReader& reader, Segment* segment)
+{
+  uint64_t point_count = 0;
+  reader.read(point_count);
+  for (uint64_t i = 0; i < point_count; ++i) {
+    std::unique_ptr<IdbCoordinate<int32_t>> point(read_coord(reader));
+    const auto kind = reader.version() >= 3 ? reader.read_enum<WirePointKind>() : WirePointKind::kNormal;
+    if constexpr (std::is_same_v<Segment, IdbRegularWireSegment>) {
+      if (kind == WirePointKind::kVirtual && point) {
+        segment->add_virtual_point(point->get_x(), point->get_y());
+        continue;
+      }
+    }
+    if (kind == WirePointKind::kFlush) {
+      int32_t ext = 0;
+      reader.read(ext);
+      if (point) {
+        segment->add_flush_point(point->get_x(), point->get_y(), ext);
+      }
+    } else if (point) {
+      segment->add_point(point->get_x(), point->get_y());
+    }
+  }
 }
 
 void write_regular_wire_segment(BinaryWriter& writer, IdbRegularWireSegment* segment)
@@ -892,15 +962,14 @@ void write_regular_wire_segment(BinaryWriter& writer, IdbRegularWireSegment* seg
     return;
   }
   writer.write_bool(segment->is_new_layer());
+  writer.write_bool(segment->is_taper());
+  writer.write_string(segment->get_taper_rule_name());
+  writer.write(segment->get_mask());
   writer.write_bool(segment->is_via());
   writer.write_bool(segment->is_rect());
   writer.write_string(segment->get_layer_name().empty() ? layer_name(segment->get_layer()) : segment->get_layer_name());
   write_rect(writer, segment->get_delta_rect());
-  auto& points = segment->get_point_list();
-  writer.write(static_cast<uint64_t>(points.size()));
-  for (auto* point : points) {
-    write_coord(writer, point);
-  }
+  write_wire_points(writer, segment);
   auto vias = segment->get_via_list();
   writer.write(static_cast<uint64_t>(vias.size()));
   for (auto* via : vias) {
@@ -915,6 +984,16 @@ IdbRegularWireSegment* read_regular_wire_segment(BinaryReader& reader, IdbLayers
   }
   auto* segment = new IdbRegularWireSegment();
   segment->set_layer_status(reader.read_bool());
+  if (reader.version() >= 4) {
+    const bool taper = reader.read_bool();
+    segment->set_taper_rule_name(reader.read_string());
+    segment->set_taper(taper);
+  }
+  if (reader.version() >= 5) {
+    int32_t mask;
+    reader.read(mask);
+    segment->set_mask(mask);
+  }
   segment->set_is_via(reader.read_bool());
   segment->set_is_rect(reader.read_bool());
   const auto name = reader.read_string();
@@ -923,14 +1002,7 @@ IdbRegularWireSegment* read_regular_wire_segment(BinaryReader& reader, IdbLayers
   if (std::unique_ptr<IdbRect> rect(read_rect(reader)); rect != nullptr) {
     segment->set_delta_rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
   }
-  uint64_t point_count = 0;
-  reader.read(point_count);
-  for (uint64_t i = 0; i < point_count; ++i) {
-    std::unique_ptr<IdbCoordinate<int32_t>> point(read_coord(reader));
-    if (point != nullptr) {
-      segment->add_point(point->get_x(), point->get_y());
-    }
-  }
+  read_wire_points(reader, segment);
   uint64_t via_count = 0;
   reader.read(via_count);
   for (uint64_t i = 0; i < via_count; ++i) {
@@ -989,10 +1061,22 @@ void write_special_wire_segment(BinaryWriter& writer, IdbSpecialWireSegment* seg
   writer.write(segment->get_style());
   write_rect(writer, segment->get_delta_rect());
   write_via(writer, segment->get_via());
-  auto& points = segment->get_point_list();
-  writer.write(static_cast<uint64_t>(points.size()));
-  for (auto* point : points) {
-    write_coord(writer, point);
+  write_wire_points(writer, segment);
+  if (segment->get_via()) {
+    const auto array = segment->get_via_array();
+    writer.write(array.num_x);
+    writer.write(array.num_y);
+    writer.write(array.step_x);
+    writer.write(array.step_y);
+  }
+  writer.write(static_cast<uint64_t>(segment->get_masks().size()));
+  for (auto mask : segment->get_masks()) {
+    writer.write(mask);
+  }
+  writer.write(static_cast<uint64_t>(segment->get_polygon().size()));
+  for (const auto& point : segment->get_polygon()) {
+    writer.write(point.get_x());
+    writer.write(point.get_y());
   }
 }
 
@@ -1001,7 +1085,7 @@ IdbSpecialWireSegment* read_special_wire_segment(BinaryReader& reader, IdbLayers
   if (!reader.read_bool()) {
     return nullptr;
   }
-  auto* segment = new IdbSpecialWireSegment();
+  auto segment = std::make_unique<IdbSpecialWireSegment>();
   segment->set_layer_status(reader.read_bool());
   segment->set_is_via(reader.read_bool());
   segment->set_is_rect(reader.read_bool());
@@ -1016,16 +1100,37 @@ IdbSpecialWireSegment* read_special_wire_segment(BinaryReader& reader, IdbLayers
     segment->set_delta_rect(rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
   }
   segment->set_via(read_via(reader, layers, rules, known_vias));
-  uint64_t point_count = 0;
-  reader.read(point_count);
-  for (uint64_t i = 0; i < point_count; ++i) {
-    std::unique_ptr<IdbCoordinate<int32_t>> point(read_coord(reader));
-    if (point != nullptr) {
-      segment->add_point(point->get_x(), point->get_y());
+  read_wire_points(reader, segment.get());
+  if (reader.version() >= 5) {
+    if (segment->get_via()) {
+      IdbViaArray array;
+      reader.read(array.num_x);
+      reader.read(array.num_y);
+      reader.read(array.step_x);
+      reader.read(array.step_y);
+      if (!segment->set_via_array(array)) {
+        throw std::runtime_error("invalid special wire via array");
+      }
     }
+    uint64_t count;
+    reader.read(count);
+    for (uint64_t i = 0; i < count; ++i) {
+      int32_t mask;
+      reader.read(mask);
+      segment->set_mask(mask, i);
+    }
+    reader.read(count);
+    IdbSpecialWireSegment::Polygon points;
+    for (uint64_t i = 0; i < count; ++i) {
+      int32_t x, y;
+      reader.read(x);
+      reader.read(y);
+      points.emplace_back(x, y);
+    }
+    segment->set_polygon(std::move(points));
   }
   segment->set_bounding_box();
-  return segment;
+  return segment.release();
 }
 
 void write_special_wire(BinaryWriter& writer, IdbSpecialWire* wire)
@@ -1061,10 +1166,102 @@ IdbSpecialWire* read_special_wire(BinaryReader& reader, IdbLayers* layers, IdbVi
   return wire;
 }
 
+void write_special_wire_list(BinaryWriter& writer, IdbSpecialWireList* list)
+{
+  const auto& wires = list->get_wire_list();
+  writer.write(static_cast<uint64_t>(wires.size()));
+  for (auto* wire : wires) {
+    write_special_wire(writer, wire);
+  }
+}
+
+void read_special_wire_list(BinaryReader& reader, IdbSpecialWireList* list, IdbLayout* layout, IdbVias* vias)
+{
+  uint64_t count = 0;
+  reader.read(count);
+  for (uint64_t i = 0; i < count; ++i) {
+    if (auto* wire = read_special_wire(reader, layout->get_layers(), layout->get_via_rule_list(), vias)) {
+      list->add_wire(wire);
+    }
+  }
+}
+
+void write_non_default_rules(BinaryWriter& writer, const IdbNonDefaultRules& rules)
+{
+  writer.write(static_cast<uint64_t>(rules.size()));
+  for (const auto& [name, rule] : rules) {
+    writer.write_string(name);
+    writer.write_bool(rule.hard_spacing);
+    writer.write(static_cast<uint64_t>(rule.layers.size()));
+    for (const auto& layer : rule.layers) {
+      writer.write_string(layer.layer_name);
+      writer.write(layer.width);
+      for (auto value : {layer.diag_width, layer.spacing, layer.wire_ext}) {
+        writer.write_bool(value.has_value());
+        if (value) {
+          writer.write(*value);
+        }
+      }
+    }
+    for (const auto* names : {&rule.use_vias, &rule.use_via_rules}) {
+      writer.write(static_cast<uint64_t>(names->size()));
+      for (const auto& value : *names) {
+        writer.write_string(value);
+      }
+    }
+    writer.write(static_cast<uint64_t>(rule.min_cuts.size()));
+    for (const auto& [layer, cuts] : rule.min_cuts) {
+      writer.write_string(layer);
+      writer.write(cuts);
+    }
+  }
+}
+
+void read_non_default_rules(BinaryReader& reader, IdbNonDefaultRules& rules)
+{
+  rules.clear();
+  if (reader.version() < 4) {
+    return;
+  }
+  uint64_t count = 0;
+  reader.read(count);
+  for (uint64_t i = 0; i < count; ++i) {
+    IdbNonDefaultRule rule;
+    rule.name = reader.read_string();
+    rule.hard_spacing = reader.read_bool();
+    uint64_t size = 0;
+    reader.read(size);
+    for (uint64_t j = 0; j < size; ++j) {
+      auto& layer = rule.layers.emplace_back();
+      layer.layer_name = reader.read_string();
+      reader.read(layer.width);
+      for (auto* value : {&layer.diag_width, &layer.spacing, &layer.wire_ext}) {
+        if (reader.read_bool()) {
+          reader.read(value->emplace());
+        }
+      }
+    }
+    for (auto* names : {&rule.use_vias, &rule.use_via_rules}) {
+      reader.read(size);
+      for (uint64_t j = 0; j < size; ++j) {
+        names->push_back(reader.read_string());
+      }
+    }
+    reader.read(size);
+    for (uint64_t j = 0; j < size; ++j) {
+      auto& [layer, cuts] = rule.min_cuts.emplace_back();
+      layer = reader.read_string();
+      reader.read(cuts);
+    }
+    rules[rule.name] = std::move(rule);
+  }
+}
+
 void write_layout_metadata(const std::string& folder, IdbLayout* layout)
 {
   BinaryWriter writer(section_path(folder, kLayoutDir, "metadata"), ArchiveSection::kLayoutMetadata);
   writer.write(layout == nullptr ? int32_t{-1} : layout->get_munufacture_grid());
+  write_non_default_rules(writer, layout->get_non_default_rules());
 }
 
 void read_layout_metadata(const std::string& folder, IdbLayout* layout)
@@ -1073,6 +1270,7 @@ void read_layout_metadata(const std::string& folder, IdbLayout* layout)
   int32_t grid = -1;
   reader.read(grid);
   layout->set_manufacture_grid(grid);
+  read_non_default_rules(reader, layout->get_non_default_rules());
 }
 
 void write_layout_units(const std::string& folder, IdbLayout* layout)
@@ -1849,6 +2047,7 @@ void write_design_metadata(const std::string& folder, IdbDesign* design)
     writer.write(bus_bit_chars->getLeftDelimiter());
     writer.write(bus_bit_chars->getRightDelimiter());
   }
+  write_non_default_rules(writer, design->get_non_default_rules());
 }
 
 void read_design_metadata(const std::string& folder, IdbDesign* design)
@@ -1865,6 +2064,7 @@ void read_design_metadata(const std::string& folder, IdbDesign* design)
     design->get_bus_bit_chars()->setLeftDelimiter(left);
     design->get_bus_bit_chars()->setRightDelimter(right);
   }
+  read_non_default_rules(reader, design->get_non_default_rules());
 }
 
 void write_design_instances(const std::string& folder, IdbDesign* design)
@@ -2085,7 +2285,9 @@ void write_design_nets(const std::string& folder, IdbDesign* design)
   writer.write(static_cast<uint64_t>(list.size()));
   for (auto* net : list) {
     writer.write_string(net->get_net_name());
-    writer.write_enum(net->get_connect_type());
+    writer.write_string(net->get_non_default_rule_name());
+    // The v3 section flag restores the SIGNAL default when USE was omitted.
+    writer.write_enum(net->get_declared_connect_type());
     writer.write_enum(net->get_source_type());
     writer.write(net->get_weight());
     writer.write_string(net->get_original_net_name());
@@ -2110,6 +2312,14 @@ void write_design_nets(const std::string& folder, IdbDesign* design)
     for (auto* wire : wires) {
       write_regular_wire(writer, wire);
     }
+    writer.write_bool(net->has_regular_def_section());
+    writer.write_bool(net->has_special_def_section());
+    writer.write_bool(net->has_unmodeled_def_routing());
+    writer.write(static_cast<uint64_t>(net->get_special_pin_patterns().size()));
+    for (const auto& pattern : net->get_special_pin_patterns()) {
+      writer.write_string(pattern);
+    }
+    write_special_wire_list(writer, net->get_special_wire_list());
   }
 }
 
@@ -2126,6 +2336,7 @@ void read_design_nets(const std::string& folder, IdbDesign* design, IdbLayout* l
     try {
       net_name_value = reader.read_string();
       auto* net = design->createOrFindNet(net_name_value);
+      net->set_non_default_rule_name(reader.version() >= 4 ? reader.read_string() : std::string{});
       net->set_connect_type(reader.read_enum<IdbConnectType>());
       net->set_source_type(IdbEnum::GetInstance()->get_instance_property()->get_type_str(reader.read_enum<IdbInstanceType>()));
       int32_t value = 0;
@@ -2165,6 +2376,22 @@ void read_design_nets(const std::string& folder, IdbDesign* design, IdbLayout* l
                                    + ": " + e.what());
         }
       }
+      net->clear_special_wire_list();
+      net->clear_special_pin_patterns();
+      if (reader.version() >= 3) {
+        net->set_has_regular_def_section(reader.read_bool());
+        net->set_has_special_def_section(reader.read_bool());
+        net->set_has_unmodeled_def_routing(reader.read_bool());
+        uint64_t patterns = 0;
+        reader.read(patterns);
+        for (uint64_t j = 0; j < patterns; ++j) {
+          net->add_special_pin_pattern(reader.read_string());
+        }
+        read_special_wire_list(reader, net->get_special_wire_list(), layout, design->get_via_list());
+      } else {
+        net->set_has_regular_def_section();
+        net->set_has_special_def_section(false);
+      }
     } catch (const std::exception& e) {
       throw std::runtime_error("net_index=" + std::to_string(i) + "/" + std::to_string(net_count) + ": " + e.what());
     }
@@ -2201,11 +2428,7 @@ void write_design_special_nets(const std::string& folder, IdbDesign* design)
       write_pin_ref(writer, pin);
     }
 
-    auto& wires = net->get_wire_list()->get_wire_list();
-    writer.write(static_cast<uint64_t>(wires.size()));
-    for (auto* wire : wires) {
-      write_special_wire(writer, wire);
-    }
+    write_special_wire_list(writer, net->get_wire_list());
   }
 }
 
@@ -2244,12 +2467,7 @@ void read_design_special_nets(const std::string& folder, IdbDesign* design, IdbL
       }
     }
 
-    reader.read(count);
-    for (uint64_t j = 0; j < count; ++j) {
-      if (auto* wire = read_special_wire(reader, layout->get_layers(), layout->get_via_rule_list(), design->get_via_list())) {
-        net->get_wire_list()->add_wire(wire);
-      }
-    }
+    read_special_wire_list(reader, net->get_wire_list(), layout, design->get_via_list());
   }
 }
 

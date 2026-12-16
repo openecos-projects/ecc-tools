@@ -165,6 +165,11 @@ bool RepairTransaction::commit(idb::IdbDesign* design, idb::IdbNet* net, const D
       rollback();
       return false;
     }
+    // LocalStubRouter checked these new diode stubs at the technology width.
+    // Preserve all existing clock rules, including on rollback.
+    if (!net->get_non_default_rule_name().empty()) {
+      seg->set_taper();
+    }
     _added_segments.push_back(seg);
     if (!first_seg) {
       seg->set_layer_as_new();
@@ -206,7 +211,7 @@ bool RepairTransaction::commit(idb::IdbDesign* design, idb::IdbNet* net, const D
         seg->add_point(mv.x1, mv.y1);
         seg->add_point(mv.x2, mv.y2);
       }
-      metal_shapes.push_back({mv.layer_idx, router.wireBox(mv.layer_idx, mv.x1, mv.y1, mv.x2, mv.y2)});
+      metal_shapes.push_back({mv.layer_idx, seg->get_wire_rect()});
       ++_wire_segments_added;
     }
   }

@@ -2,6 +2,11 @@ add_library(geometry_builder
     ReplayCapture.cpp
     BlockageEditAdapter.cpp
     ClockTreeCollector.cpp
+    layout_edit/LayoutEditGeometry.cpp
+    layout_edit/LayoutEditInspect.cpp
+    layout_edit/LayoutEditModel.cpp
+    layout_edit/LayoutEditVias.cpp
+    layout_edit/LayoutWireEditEngine.cpp
     GeometryBuilder.cpp
     GeometryEditSession.cpp
     GeometryEditApplier.cpp
@@ -51,3 +56,18 @@ if(UNIX)
     target_compile_options(replay_capture_gate_test PRIVATE -UNDEBUG)
     add_test(NAME replay_capture_gate_test COMMAND replay_capture_gate_test)
 endif()
+
+add_executable(layout_wire_edit_test test/LayoutWireEditTest.cpp)
+target_link_libraries(layout_wire_edit_test PRIVATE geometry_builder def_builder def_service idb ecc_logger)
+target_compile_options(layout_wire_edit_test PRIVATE -UNDEBUG)
+add_test(NAME layout_wire_edit_test COMMAND layout_wire_edit_test)
+
+add_executable(layout_edit_inspect_test test/LayoutEditInspectTest.cpp)
+target_link_libraries(layout_edit_inspect_test PRIVATE geometry_builder)
+target_compile_options(layout_edit_inspect_test PRIVATE -UNDEBUG)
+add_test(NAME layout_edit_inspect_test COMMAND layout_edit_inspect_test)
+
+add_executable(layout_edit_via_tests test/LayoutEditViasTest.cpp)
+target_link_libraries(layout_edit_via_tests PRIVATE geometry_builder def_builder def_service idb ecc_logger)
+target_compile_options(layout_edit_via_tests PRIVATE -UNDEBUG)
+add_test(NAME layout_edit_via_tests COMMAND layout_edit_via_tests)

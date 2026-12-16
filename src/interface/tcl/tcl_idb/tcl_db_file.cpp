@@ -47,9 +47,10 @@ unsigned CmdInitIdb::exec()
 
   auto data_config = option->getStringVal();
 
-  if (dmInst->init(data_config)) {
-    ECCLOG.info(ecc::Loc::current(), "idb start.");
+  if (data_config == nullptr || !dmInst->init(data_config)) {
+    return 0;
   }
+  ECCLOG.info(ecc::Loc::current(), "idb start.");
 
   return 1;
 }
@@ -153,12 +154,11 @@ unsigned CmdInitDef::exec()
 
   TclOption* def_name = getOptionOrArg(TCL_PATH);
   auto def_path = def_name->getStringVal();
-  if (def_path != nullptr) {
-    dmInst->get_config().set_def_path(def_path);
-    dmInst->readDef(def_path);
-    return 1;
+  if (def_path == nullptr) {
+    return 0;
   }
-  return 1;
+  dmInst->get_config().set_def_path(def_path);
+  return dmInst->readDef(def_path) ? 1 : 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

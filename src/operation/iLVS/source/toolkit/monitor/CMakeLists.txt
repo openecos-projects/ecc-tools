@@ -12,7 +12,9 @@ add_library(ilvs_monitor
 
 target_link_libraries(ilvs_monitor
     PUBLIC
-    ilvs_data_manager
+    ilvs_logger
+    PRIVATE
+    ilvs_utility
 )
 
 target_include_directories(ilvs_monitor
