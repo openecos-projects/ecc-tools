@@ -125,6 +125,39 @@ auto matchDefGroupPattern(std::string_view pattern, std::string_view inst_name) 
   return p == pattern.size();
 }
 
+void finalizeDefNets(IdbDesign* design)
+{
+  // A SPECIAL port can declare its net in PINS while SPECIALNETS lists
+  // only the pad. Wait for explicit connections from both sections before
+  // resolving these declarations, and do so before port-name collisions
+  // cause the net to be renamed.
+  for (auto* pin : design->get_io_pin_list()->get_pin_list()) {
+    auto* term = pin->get_term();
+    if (pin->get_net() || pin->get_special_net() || !term || !term->is_special_net()
+        || (term->get_type() != IdbConnectType::kSignal && term->get_type() != IdbConnectType::kClock))
+      continue;
+    auto* net = design->get_net_list()->find_net(pin->get_net_name());
+    if (!net || !net->has_special_def_section() || (!net->is_signal() && !net->is_clock()))
+      continue;
+    // An omitted USE defaults to SIGNAL but can still denote a physical supply.
+    if (!net->has_explicit_non_pg_special_use()) {
+      auto* rail = design->get_special_net_list()->find_net(net->get_net_name());
+      if (rail && (rail->is_vdd() || rail->is_vss()))
+        continue;
+    }
+
+    // Physical-only stripes and untyped supplies have no signal endpoint.
+    const auto& endpoints = net->get_instance_pin_list()->get_pin_list();
+    if (std::any_of(endpoints.begin(), endpoints.end(), [](IdbPin* endpoint) {
+          auto* terminal = endpoint->get_term();
+          return terminal && !terminal->is_power() && !terminal->is_ground();
+        })) {
+      design->connectPinToNet(pin, net);
+    }
+  }
+  design->canonicalizeNetNames();
+}
+
 }  // namespace
 
 constexpr auto kParseProgressInterval = 100000;
@@ -170,6 +203,7 @@ void DefRead::resetError(const char* file)
 {
   _last_error.reset();
   reset_special_paths();
+  _seen_def_nets.clear();
   _file_path = file;
 }
 
@@ -234,7 +268,7 @@ bool DefRead::createDb(const char* file)
     defrSetNetStartCbk(netBeginCallback);
     defrSetNetCbk(netCallback);
     defrSetNetEndCbk(netEndCallback);
-    //   defrSetNonDefaultCbk(nonDefaultRuleCallback);
+    defrSetNonDefaultCbk(nonDefaultRuleCallback);
     defrSetPinCbk(pinCallback);
     defrSetPinEndCbk(pinsEndCallback);
     defrSetStartPinsCbk(pinsBeginCallback);
@@ -261,6 +295,7 @@ bool DefRead::createDb(const char* file)
     // void* userData = (void*) 0x01020304;
 
     int res = defrRead(f, file, (defiUserData) this, /* case sensitive */ 1);
+    decltype(_seen_def_nets){}.swap(_seen_def_nets);
     if (res != 0 && get_last_error() == nullptr) {
       recordError("parser", "DEF parser returned a failure status.", res, defrLongLineNumber());
     }
@@ -387,7 +422,7 @@ bool DefRead::createDb(const char* file)
       return false;
     }
 
-    _def_service->get_design()->canonicalizeNetNames();
+    finalizeDefNets(_def_service->get_design());
     return true;
   }
 }
@@ -434,7 +469,7 @@ bool DefRead::createDbGzip(const char* gzip_file)
   defrSetNetStartCbk(netBeginCallback);
   defrSetNetCbk(netCallback);
   defrSetNetEndCbk(netEndCallback);
-  //   defrSetNonDefaultCbk(nonDefaultRuleCallback);
+  defrSetNonDefaultCbk(nonDefaultRuleCallback);
   defrSetPinCbk(pinCallback);
   defrSetPinEndCbk(pinsEndCallback);
   defrSetStartPinsCbk(pinsBeginCallback);
@@ -461,6 +496,7 @@ bool DefRead::createDbGzip(const char* gzip_file)
   // void* userData = (void*) 0x01020304;
 
   int res = defrReadGZip(f, gzip_file, (defiUserData) this);
+  decltype(_seen_def_nets){}.swap(_seen_def_nets);
   if (res != 0 && get_last_error() == nullptr) {
     recordError("parser", "DEF parser returned a failure status.", res, defrLongLineNumber());
   }
@@ -587,7 +623,7 @@ bool DefRead::createDbGzip(const char* gzip_file)
     return false;
   }
 
-  _def_service->get_design()->canonicalizeNetNames();
+  finalizeDefNets(_def_service->get_design());
   return true;
 }
 
@@ -627,7 +663,7 @@ bool DefRead::createFloorplanDb(const char* file)
   defrSetNetStartCbk(netBeginCallback);
   defrSetNetCbk(netCallback);
   defrSetNetEndCbk(netEndCallback);
-  //   defrSetNonDefaultCbk(nonDefaultRuleCallback);
+  defrSetNonDefaultCbk(nonDefaultRuleCallback);
   defrSetPinCbk(pinCallback);
   defrSetPinEndCbk(pinsEndCallback);
   defrSetStartPinsCbk(pinsBeginCallback);
@@ -1144,6 +1180,68 @@ int32_t DefRead::parse_net_number(int32_t def_net_num)
   return kDbSuccess;
 }
 
+int32_t DefRead::checkDefNetName(const char* raw_name, NetSection section)
+{
+  if (raw_name == nullptr || *raw_name == '\0' || std::string_view(raw_name) == "MUSTJOIN") {
+    return kDbSuccess;
+  }
+
+  // A net can span multiple sections. Keep its first spelling and location for the entire input.
+  const int64_t line = defrLongLineNumber();
+  const auto [it, inserted] = _seen_def_nets.try_emplace(unescapeDefName(raw_name), raw_name, section, line);
+  const auto& first = it->second;
+  if (inserted || first.raw_name == raw_name) {
+    return kDbSuccess;
+  }
+
+  const auto sectionName = [](NetSection value) { return value == NetSection::kNets ? "NETS" : "SPECIALNETS"; };
+  const std::string message = "DEF net collision for linked name '" + it->first + "', first '" + first.raw_name + "' ("
+                              + sectionName(first.section) + " line " + std::to_string(first.line) + "), conflicting '" + raw_name
+                              + "' (" + sectionName(section) + " line " + std::to_string(line) + ")";
+  recordError("net", message.c_str(), kDbFail, line);
+  return kDbFail;
+}
+
+int32_t DefRead::nonDefaultRuleCallback(defrCallbackType_e type, defiNonDefault* source, defiUserData data)
+{
+  auto* reader = static_cast<DefRead*>(data);
+  if (!source || !reader->check_type(type)) {
+    return kDbFail;
+  }
+  auto* design = reader->get_service()->get_design();
+  IdbNonDefaultRule rule;
+  rule.name = source->name();
+  rule.hard_spacing = source->hasHardspacing();
+  for (int i = 0; i < source->numLayers(); ++i) {
+    auto& layer = rule.layers.emplace_back();
+    layer.layer_name = source->layerName(i);
+    layer.width = source->layerWidthVal(i);
+    if (source->hasLayerDiagWidth(i)) {
+      layer.diag_width = source->layerDiagWidthVal(i);
+    }
+    if (source->hasLayerSpacing(i)) {
+      layer.spacing = source->layerSpacingVal(i);
+    }
+    if (source->hasLayerWireExt(i)) {
+      // The DEF parser exposes both integer DBU and legacy fractional micron values.
+      double value = source->layerWireExt(i);
+      layer.wire_ext
+          = value == source->layerWireExtVal(i) ? source->layerWireExtVal(i) : std::lround(value * design->get_units()->get_micron_dbu());
+    }
+  }
+  for (int i = 0; i < source->numVias(); ++i) {
+    rule.use_vias.emplace_back(source->viaName(i));
+  }
+  for (int i = 0; i < source->numViaRules(); ++i) {
+    rule.use_via_rules.emplace_back(source->viaRuleName(i));
+  }
+  for (int i = 0; i < source->numMinCuts(); ++i) {
+    rule.min_cuts.emplace_back(source->cutLayerName(i), source->numCuts(i));
+  }
+  design->get_non_default_rules()[rule.name] = std::move(rule);
+  return kDbSuccess;
+}
+
 int32_t DefRead::netCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data)
 {
   if (def_net == nullptr) {
@@ -1157,10 +1255,18 @@ int32_t DefRead::netCallback(defrCallbackType_e type, defiNet* def_net, defiUser
     return kDbFail;
   }
 
+  if (def_reader->checkDefNetName(def_net->name(), NetSection::kNets) != kDbSuccess) {
+    return kDbFail;
+  }
   return def_reader->recordCallbackResult("net", def_reader->parse_net(def_net));
 }
 
-int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
+int32_t DefRead::parse_net(defiNet* def_net)
+{
+  return parse_net(def_net, NetSection::kNets);
+}
+
+int32_t DefRead::parse_net(defiNet* def_net, NetSection section)
 {
   if (def_net == nullptr) {
     ECCLOG.info(ecc::Loc::current(), "Net is nullPtr...");
@@ -1168,20 +1274,29 @@ int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
   }
 
   IdbDesign* design = _def_service->get_design();  // Def
+  IdbLayout* layout = _def_service->get_layout();  // Lef
+  IdbLayers* layer_list = layout->get_layers();
 
   IdbPins* io_pin_list = design->get_io_pin_list();
   IdbInstanceList* instance_list = design->get_instance_list();
 
-  //   IdbNet* net = net_list->add_net(def_net->name());
-
-  std::string net_name = def_net->name();
-  std::string new_net_name = net_name;
-  std::erase(new_net_name, '\\');
+  const char* raw_name = def_net->name() == nullptr ? "" : def_net->name();
+  const auto new_net_name = unescapeDefName(raw_name);
   IdbNet* net = design->createOrFindNet(new_net_name);
-
   if (net == nullptr) {
-    ECCLOG.warn(ecc::Loc::current(), "Create Net Error...");
+    const std::string message = "Cannot create DEF net '" + std::string(raw_name) + "' with linked name '" + new_net_name + "'";
+    recordError("net", message.c_str(), kDbFail, defrLongLineNumber());
     return kDbFail;
+  }
+
+  const bool special = section == NetSection::kSpecialNets;
+  if (special) {
+    net->set_has_special_def_section();
+  } else {
+    net->set_has_regular_def_section();
+    if (def_net->hasNonDefaultRule()) {
+      net->set_non_default_rule_name(def_net->nonDefaultRule());
+    }
   }
 
   if (def_net->hasUse()) {
@@ -1207,16 +1322,63 @@ int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
   if (def_net->hasOriginal()) {
     net->set_original_net_name(def_net->original());
   }
-  bool has_unmodeled_routing = (special_section && _special_has_unmodeled_routing) || def_net->numPaths() > 0 || def_net->isRouted() != 0
-                               || def_net->isFixed() != 0 || def_net->isCover() != 0 || def_net->numShields() > 0
-                               || def_net->numNoShields() > 0 || def_net->numPolygons() > 0 || def_net->numRectangles() > 0
-                               || def_net->numViaSpecs() > 0;
-  for (int i = 0; !has_unmodeled_routing && i < def_net->numSubnets(); ++i) {
-    const defiSubnet* subnet = def_net->subnet(i);
-    if (subnet != nullptr
-        && (subnet->numWires() > 0 || subnet->numPaths() > 0 || subnet->isRouted() != 0 || subnet->isFixed() != 0
-            || subnet->isCover() != 0)) {
-      has_unmodeled_routing = true;
+  bool has_unmodeled_routing = (special && _special_has_unmodeled_routing) || def_net->numPaths() > 0 || def_net->isRouted() != 0 || def_net->isFixed() != 0 || def_net->isCover() != 0
+                               || def_net->numShields() > 0 || def_net->numNoShields() > 0
+                               || (!special && (def_net->numPolygons() > 0 || def_net->numRectangles() > 0 || def_net->numViaSpecs() > 0));
+  // Standalone POLYGON is a SPECIALNETS production. Never drop the protection
+  // for an unresolved layer or for unsupported standalone geometry in NETS.
+  if (special) {
+    for (int i = 0; i < def_net->numPolygons(); ++i) {
+      has_unmodeled_routing |= !layer_list->find_layer(def_net->polygonName(i));
+    }
+  }
+  std::vector<defiWire*> regular_wires;
+  if (!special) {
+    for (int i = 0; i < def_net->numWires(); ++i) {
+      regular_wires.push_back(def_net->wire(i));
+    }
+    // Route SUBNET wires with the parent NET rule when no subnet rule is set.
+    // Keep unresolvable paths protected when reading a DEF without a technology (e.g. a floorplan).
+    for (int i = 0; i < def_net->numSubnets(); ++i) {
+      auto* subnet = def_net->subnet(i);
+      if (!subnet) {
+        continue;
+      }
+      has_unmodeled_routing |= subnet->numPaths() > 0 || subnet->isRouted() || subnet->isFixed() || subnet->isCover();
+      for (int j = 0; j < subnet->numWires(); ++j) {
+        auto* wire = subnet->wire(j);
+        bool resolved = wire->numPaths() > 0;
+        for (int k = 0; resolved && k < wire->numPaths(); ++k) {
+          auto* path = wire->path(k);
+          path->initTraverse();
+          resolved = path->next() == DEFIPATH_LAYER && layer_list->find_layer(path->getLayer());
+          // A diagonal cannot be represented by an orthogonal metal rectangle.
+          int prev_x = 0, prev_y = 0;
+          bool have_point = false;
+          for (int token = path->next(); resolved && token != DEFIPATH_DONE; token = path->next()) {
+            int x, y, ext;
+            if (token == DEFIPATH_POINT) {
+              path->getPoint(&x, &y);
+            } else if (token == DEFIPATH_FLUSHPOINT) {
+              path->getFlushPoint(&x, &y, &ext);
+            } else if (token == DEFIPATH_VIRTUALPOINT) {
+              path->getVirtualPoint(&x, &y);
+              have_point = false;
+            } else {
+              continue;
+            }
+            resolved = !have_point || prev_x == x || prev_y == y;
+            prev_x = x;
+            prev_y = y;
+            have_point = true;
+          }
+        }
+        if (resolved) {
+          regular_wires.push_back(wire);
+        } else {
+          has_unmodeled_routing = true;
+        }
+      }
     }
   }
   if (has_unmodeled_routing) {
@@ -1232,7 +1394,7 @@ int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
     } else {
       design->connectPinToNet(pin, net);
     }
-    // Logical PG ports may be listed only in NETS.
+    // Logical PG ports may be listed only in NETS (as in native Innovus DEF).
     // Retain their association with the physical supply without requiring a
     // duplicate PIN connection or a SPECIAL marker in the exported netlist.
     if (pin->is_io_pin() && pin->get_net() == net && net->is_pdn() && (pin->get_term()->is_power() || pin->get_term()->is_ground())) {
@@ -1248,7 +1410,9 @@ int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
     std::erase(io_name, '\\');
 
     IdbPin* pin = nullptr;
-    if (io_name.compare("PIN") == 0) {
+    if (special && io_name == "*") {
+      net->add_special_pin_pattern(def_net->pin(i));
+    } else if (io_name.compare("PIN") == 0) {
       std::string pin_name = def_net->pin(i);
       std::erase(pin_name, '\\');
       pin = io_pin_list->find_pin(pin_name);
@@ -1274,33 +1438,11 @@ int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
     }
   }
 
-  if (special_section) {
-    for (auto& paths : _special_path_wires) {
-      auto* wire = net->get_wire_list()->add_wire();
-      wire->set_wire_state(paths.wire->get_wire_state());
-      wire->set_shield_name(paths.wire->get_shiled_name());
-      size_t path_index = 0;
-      auto regular = paths.regular_paths.begin();
-      for (auto* path : paths.wire->segments()) {
-        if (regular != paths.regular_paths.end() && regular->first == path_index) {
-          wire->add_segment(regular->second.release());
-          ++regular;
-        } else {
-          auto* segment = wire->add_segment();
-          segment->set_layer(path->get_layer());
-          segment->set_layer_name(path->get_layer()->get_name());
-          segment->set_is_via(true);
-          auto* point = path->get_point_start();
-          segment->add_point(point->get_x(), point->get_y());
-          segment->copy_via(path->get_via());
-        }
-        ++path_index;
-      }
-    }
+  if (special) {
+    return finish_special_paths(def_net, net->get_special_wire_list());
   }
-  for (int i = 0; !special_section && i < def_net->numWires(); ++i) {
-    defiWire* def_wire = def_net->wire(i);
 
+  for (auto* def_wire : regular_wires) {
     IdbRegularWire* wire = net->get_wire_list()->add_wire(nullptr);
     wire->set_wire_state(def_wire->wireType());
     if (wire->get_wire_statement() == IdbWiringStatement::kShield) {
@@ -1312,7 +1454,137 @@ int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
     for (int j = 0; j < path_num; ++j) {
       IdbRegularWireSegment* segment = wire->add_segment(nullptr);
       defiPath* def_path = def_wire->path(j);
-      parse_regular_path(def_path, segment);
+      def_path->initTraverse();
+
+      // A MASK is consumed by the next shape, potentially after a segment split.
+      int32_t pending_mask = 0;
+      IdbViaMask pending_via_mask;
+      int32_t path_id = 0;
+      while ((path_id = def_path->next()) != DEFIPATH_DONE) {
+        const bool next_point = path_id == DEFIPATH_POINT || path_id == DEFIPATH_FLUSHPOINT || path_id == DEFIPATH_VIRTUALPOINT;
+        const bool new_shape = (next_point || path_id == DEFIPATH_RECT) && segment->is_wire();
+        const bool after_terminal
+            = (segment->is_via() || segment->is_rect()) && (next_point || path_id == DEFIPATH_RECT || path_id == DEFIPATH_VIA);
+        if ((new_shape || after_terminal) && segment->get_point_end()) {
+          auto* previous = segment;
+          auto* anchor = previous->get_point_end();
+          auto* layer = previous->get_layer();
+          // After an inline via the same path modifier applies on the opposite metal layer.
+          for (auto* via : previous->get_via_list()) {
+            auto* bottom = via->get_bottom_layer_shape().get_layer();
+            auto* top = via->get_top_layer_shape().get_layer();
+            if (bottom && top && (layer == bottom || layer == top)) {
+              layer = layer == bottom ? top : bottom;
+            }
+          }
+          segment = wire->add_segment(layer ? layer->get_name() : previous->get_layer_name());
+          segment->set_layer(layer);
+          segment->set_taper_rule_name(previous->get_taper_rule_name());
+          segment->set_taper(previous->is_taper());
+          if (auto ext = previous->get_point_ext(anchor)) {
+            segment->add_flush_point(anchor->get_x(), anchor->get_y(), *ext);
+          } else {
+            segment->add_point(anchor->get_x(), anchor->get_y());
+          }
+        }
+        if (next_point || path_id == DEFIPATH_RECT) {
+          segment->set_mask(pending_mask);
+          pending_mask = 0;
+        }
+        switch (path_id) {
+          case DEFIPATH_LAYER: {
+            segment->set_layer_name(def_path->getLayer());
+            segment->set_layer(layer_list->find_layer(def_path->getLayer()));
+            break;
+          }
+          case DEFIPATH_VIA: {
+            segment->set_is_via(true);
+
+            IdbVias* via_list_def = design->get_via_list();
+            IdbVias* via_list_lef = layout->get_via_list();
+            IdbVia* via = via_list_def->find_via(def_path->getVia());
+            if (via == nullptr) {
+              via = via_list_lef->find_via(def_path->getVia());
+            }
+
+            if (via == nullptr) {
+              ECCLOG.warn(ecc::Loc::current(), "Error : can not find the via = ", def_path->getVia());
+              break;
+            }
+
+            IdbCoordinate<int32_t>* coordinate = segment->get_point_end();
+            IdbVia* via_new = segment->copy_via(via);
+            if (via_new != nullptr) {
+              via_new->set_coordinate(coordinate);
+              via_new->set_mask(pending_via_mask);
+              pending_via_mask = {};
+            }
+
+            break;
+          }
+          case DEFIPATH_VIAROTATION:
+            if (!segment->get_via_list().empty()) {
+              segment->get_via_list().back()->set_orient(
+                  IdbEnum::GetInstance()->get_site_property()->get_orient_idb_value(def_path->getViaRotation()));
+            }
+            break;
+          case DEFIPATH_WIDTH:
+            break;
+          case DEFIPATH_POINT: {
+            int x;
+            int y;
+            def_path->getPoint(&x, &y);
+            segment->add_point(x, y);
+            break;
+          }
+
+          case DEFIPATH_FLUSHPOINT: {
+            int x;
+            int y;
+            int ext;
+            def_path->getFlushPoint(&x, &y, &ext);
+            segment->add_flush_point(x, y, ext);
+
+            break;
+          }
+          case DEFIPATH_VIRTUALPOINT: {
+            int x, y;
+            def_path->getVirtualPoint(&x, &y);
+            segment->add_virtual_point(x, y);
+            break;
+          }
+          case DEFIPATH_SHAPE:
+            break;
+          case DEFIPATH_STYLE:
+            break;
+          case DEFIPATH_TAPER:
+            segment->set_taper();
+            break;
+          case DEFIPATH_TAPERRULE:
+            segment->set_taper_rule_name(def_path->getTaperRule());
+            break;
+          case DEFIPATH_VIADATA:
+            break;
+          case DEFIPATH_RECT: {
+            int ll_x;
+            int ll_y;
+            int ur_x;
+            int ur_y;
+            def_path->getViaRect(&ll_x, &ll_y, &ur_x, &ur_y);
+            segment->set_is_rect(true);
+            segment->set_delta_rect(ll_x, ll_y, ur_x, ur_y);
+            break;
+          }
+          case DEFIPATH_MASK:
+            pending_mask = def_path->getMask();
+            break;
+          case DEFIPATH_VIAMASK:
+            pending_via_mask = {def_path->getViaTopMask(), def_path->getViaCutMask(), def_path->getViaBottomMask()};
+            break;
+          default:
+            break;
+        }
+      }
     }
   }
 
@@ -1326,101 +1598,6 @@ int32_t DefRead::parse_net(defiNet* def_net, bool special_section)
   return kDbSuccess;
 }
 
-void DefRead::parse_regular_path(defiPath* def_path, IdbRegularWireSegment* segment, bool warn)
-{
-  auto* design = _def_service->get_design();
-  auto* layout = _def_service->get_layout();
-  auto* layer_list = layout->get_layers();
-  def_path->initTraverse();
-
-  int32_t path_id = 0;
-  while ((path_id = def_path->next()) != DEFIPATH_DONE) {
-    switch (path_id) {
-      case DEFIPATH_LAYER: {
-        segment->set_layer_name(def_path->getLayer());
-        segment->set_layer(layer_list->find_layer(def_path->getLayer()));
-        break;
-      }
-      case DEFIPATH_VIA: {
-        segment->set_is_via(true);
-
-        IdbVias* via_list_def = design->get_via_list();
-        IdbVias* via_list_lef = layout->get_via_list();
-        IdbVia* via = via_list_def->find_via(def_path->getVia());
-        if (via == nullptr) {
-          via = via_list_lef->find_via(def_path->getVia());
-        }
-
-        if (via == nullptr) {
-          if (warn) {
-            ECCLOG.warn(ecc::Loc::current(), "Error : can not find the via = ", def_path->getVia());
-          }
-          break;
-        }
-
-        IdbCoordinate<int32_t>* coordinate = segment->get_point_end();
-        IdbVia* via_new = segment->copy_via(via);
-        if (via_new != nullptr) {
-          via_new->set_coordinate(coordinate);
-        }
-
-        break;
-      }
-      case DEFIPATH_VIAROTATION:
-        break;
-      case DEFIPATH_WIDTH:
-        break;
-      case DEFIPATH_POINT: {
-        int x;
-        int y;
-        def_path->getPoint(&x, &y);
-        segment->add_point(x, y);
-        break;
-      }
-
-      case DEFIPATH_FLUSHPOINT: {
-        int x;
-        int y;
-        int ext;
-        def_path->getFlushPoint(&x, &y, &ext);
-        segment->add_flush_point(x, y, ext);
-
-        break;
-      }
-      case DEFIPATH_VIRTUALPOINT: {
-        int x, y;
-        def_path->getVirtualPoint(&x, &y);
-        segment->add_virtual_point(x, y);
-        break;
-      }
-      case DEFIPATH_SHAPE:
-        break;
-      case DEFIPATH_STYLE:
-        break;
-      case DEFIPATH_TAPERRULE:
-        break;
-      case DEFIPATH_VIADATA:
-        break;
-      case DEFIPATH_RECT: {
-        int ll_x;
-        int ll_y;
-        int ur_x;
-        int ur_y;
-        def_path->getViaRect(&ll_x, &ll_y, &ur_x, &ur_y);
-        segment->set_is_rect(true);
-        segment->set_delta_rect(ll_x, ll_y, ur_x, ur_y);
-        break;
-      }
-      case DEFIPATH_MASK:
-        break;
-      case DEFIPATH_VIAMASK:
-        break;
-      default:
-        break;
-    }
-  }
-}
-
 int32_t DefRead::netEndCallback(defrCallbackType_e type, void*, defiUserData data)
 {
   DefRead* def_reader = (DefRead*) data;
@@ -1428,6 +1605,7 @@ int32_t DefRead::netEndCallback(defrCallbackType_e type, void*, defiUserData dat
     ECCLOG.warn(ecc::Loc::current(), "Check Type Error [Def : Net] ...");
     return kDbFail;
   }
+
 
   return kDbSuccess;
 }
@@ -1445,9 +1623,69 @@ int32_t DefRead::specialNetBeginCallback(defrCallbackType_e type, int def_num, d
   return kDbSuccess;
 }
 
+bool DefRead::append_simple_via(defiPath* path, IdbSpecialWire& wire)
+{
+  const char* layer_name = nullptr;
+  const char* via_name = nullptr;
+  auto shape = IdbWireShapeType::kNone;
+  int32_t width = -1;
+  int32_t style = -1;
+  int32_t x = 0;
+  int32_t y = 0;
+  bool saw_point = false;
+
+  path->initTraverse();
+  for (auto token = path->next(); token != DEFIPATH_DONE; token = path->next()) {
+    switch (token) {
+      case DEFIPATH_LAYER:
+        layer_name = path->getLayer();
+        break;
+      case DEFIPATH_WIDTH:
+        width = path->getWidth();
+        break;
+      case DEFIPATH_SHAPE:
+        shape = IdbEnum::GetInstance()->get_connect_property()->get_wire_shape(path->getShape());
+        break;
+      case DEFIPATH_STYLE:
+        style = path->getStyle();
+        break;
+      case DEFIPATH_POINT:
+        if (saw_point || via_name != nullptr) {
+          return false;
+        }
+        path->getPoint(&x, &y);
+        saw_point = true;
+        break;
+      case DEFIPATH_VIA:
+        if (!saw_point || via_name != nullptr) {
+          return false;
+        }
+        via_name = path->getVia();
+        break;
+      default:
+        return false;
+    }
+  }
+  if (layer_name == nullptr || via_name == nullptr) {
+    return false;
+  }
+
+  auto* layout = _def_service->get_layout();
+  auto* layer = layout->get_layers()->find_layer(layer_name);
+  auto* via = _def_service->get_design()->get_via_list()->find_via(via_name);
+  if (via == nullptr) {
+    via = layout->get_via_list()->find_via(via_name);
+  }
+  if (via == nullptr || layer == nullptr) {
+    return false;
+  }
+  wire.add_simple_via(via, layer, width, shape, style, x, y, wire.get_num() != 0);
+  return true;
+}
+
 void DefRead::reset_special_paths()
 {
-  _special_path_wires.clear();
+  _special_path_wires.reset();
   _special_rects.reset();
   _continue_special_wire = false;
   _special_has_unmodeled_routing = false;
@@ -1456,15 +1694,35 @@ void DefRead::reset_special_paths()
 int32_t DefRead::specialNetPathCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data)
 {
   auto* reader = static_cast<DefRead*>(data);
-  reader->parse_special_paths(def_net);
-
-  // Si2 resets the last wire's paths after a partial callback and frees the
-  // wire after a wire callback. RECT entries are cleared in both cases except
-  // when closing a pre-5.4 SHIELD, which has no defiWire.
+  if (reader->parse_pdn_wire(def_net, &reader->_special_path_wires) != kDbSuccess) {
+    return reader->recordCallbackResult("special net path", kDbFail);
+  }
+  // Si2 frees standalone shapes with the wire, except for a pre-5.4 SHIELD.
   if (type == defrSNetPartialPathCbkType || def_net->numWires() != 0) {
-    reader->parse_pdn_rects(def_net, &reader->_special_rects);
+    auto* layers = reader->_def_service->get_layout()->get_layers();
+    for (int i = 0; i < def_net->numPolygons(); ++i) {
+      reader->_special_has_unmodeled_routing |= !layers->find_layer(def_net->polygonName(i));
+    }
+    if (reader->parse_pdn_rects(def_net, &reader->_special_rects) != kDbSuccess) {
+      return reader->recordCallbackResult("special net shapes", kDbFail);
+    }
   }
   reader->_continue_special_wire = type == defrSNetPartialPathCbkType && def_net->numWires() != 0;
+  return kDbSuccess;
+}
+
+// USE can follow the routing. Attach both streamed and remaining shapes only
+// after the final callback determines whether this is a supply or a signal.
+int32_t DefRead::finish_special_paths(defiNet* def_net, IdbSpecialWireList* wire_list)
+{
+  if (parse_pdn_wire(def_net, &_special_path_wires) != kDbSuccess || parse_pdn_rects(def_net, &_special_rects) != kDbSuccess) {
+    return kDbFail;
+  }
+  for (auto* paths : {&_special_path_wires, &_special_rects}) {
+    for (auto*& wire : paths->get_wire_list()) {
+      wire_list->add_wire(std::exchange(wire, nullptr));
+    }
+  }
   return kDbSuccess;
 }
 
@@ -1481,8 +1739,9 @@ int32_t DefRead::specialNetCallback(defrCallbackType_e type, defiNet* def_net, d
     return kDbFail;
   }
 
-  def_reader->parse_special_paths(def_net);
-  def_reader->parse_pdn_rects(def_net, &def_reader->_special_rects);
+  if (def_reader->checkDefNetName(def_net->name(), NetSection::kSpecialNets) != kDbSuccess) {
+    return kDbFail;
+  }
   const auto status = def_reader->parse_special_net(def_net);
   def_reader->reset_special_paths();
   return def_reader->recordCallbackResult("special net", status);
@@ -1501,11 +1760,11 @@ int32_t DefRead::parse_special_net(defiNet* def_net)
       return parse_pdn(def_net);
     }
 
-    if (enum_property->is_net(def_net->use())) {
-      return parse_net(def_net, true);
+    if (enum_property->get_type(def_net->use()) == IdbConnectType::kNone) {
+      return kDbSuccess;
     }
   }
-  return kDbSuccess;
+  return parse_net(def_net, NetSection::kSpecialNets);
 }
 
 int32_t DefRead::parse_pdn(defiNet* def_net)
@@ -1585,11 +1844,8 @@ int32_t DefRead::parse_pdn(defiNet* def_net)
   }
 
   IdbSpecialWireList* wire_list = net->get_wire_list();
-  for (auto& paths : _special_path_wires) {
-    wire_list->add_wire(paths.wire.release());
-  }
-  for (auto*& rect : _special_rects.get_wire_list()) {
-    wire_list->add_wire(std::exchange(rect, nullptr));
+  if (finish_special_paths(def_net, wire_list) != kDbSuccess) {
+    return kDbFail;
   }
 
   const auto special_net_num = design->get_special_net_list()->get_num();
@@ -1600,125 +1856,94 @@ int32_t DefRead::parse_pdn(defiNet* def_net)
   return kDbSuccess;
 }
 
-bool DefRead::append_simple_via(defiPath* path, IdbSpecialWire& wire)
+int32_t DefRead::parse_pdn_wire(defiNet* def_net, IdbSpecialWireList* wire_list)
 {
-  const char* layer_name = nullptr;
-  const char* via_name = nullptr;
-  auto shape = IdbWireShapeType::kNone;
-  int32_t width = -1;
-  int32_t style = -1;
-  int32_t x = 0;
-  int32_t y = 0;
-  bool saw_point = false;
-
-  path->initTraverse();
-  for (auto token = path->next(); token != DEFIPATH_DONE; token = path->next()) {
-    switch (token) {
-      case DEFIPATH_LAYER:
-        layer_name = path->getLayer();
-        break;
-      case DEFIPATH_WIDTH:
-        width = path->getWidth();
-        break;
-      case DEFIPATH_SHAPE:
-        shape = IdbEnum::GetInstance()->get_connect_property()->get_wire_shape(path->getShape());
-        break;
-      case DEFIPATH_STYLE:
-        style = path->getStyle();
-        break;
-      case DEFIPATH_POINT:
-        if (saw_point || via_name != nullptr) {
-          return false;
-        }
-        path->getPoint(&x, &y);
-        saw_point = true;
-        break;
-      case DEFIPATH_VIA:
-        if (!saw_point || via_name != nullptr) {
-          return false;
-        }
-        via_name = path->getVia();
-        break;
-      default:
-        return false;
-    }
-  }
-  if (layer_name == nullptr || via_name == nullptr) {
-    return false;
-  }
-
-  auto* layout = _def_service->get_layout();
-  auto* layer = layout->get_layers()->find_layer(layer_name);
-  auto* via = _def_service->get_design()->get_via_list()->find_via(via_name);
-  if (via == nullptr) {
-    via = layout->get_via_list()->find_via(via_name);
-  }
-  if (via == nullptr || layer == nullptr) {
-    return false;
-  }
-  wire.add_simple_via(via, layer, width, shape, style, x, y, wire.get_num() != 0);
-  return true;
-}
-
-void DefRead::parse_special_paths(defiNet* def_net)
-{
-  auto* design = _def_service->get_design();
-  auto* layout = _def_service->get_layout();
-  auto* layer_list = layout->get_layers();
-  _special_has_unmodeled_routing
-      |= def_net->numPolygons() != 0 || def_net->numRectangles() != 0 || def_net->numViaSpecs() != 0 || def_net->numShields() != 0;
+  IdbDesign* design = _def_service->get_design();  // Def
+  IdbLayout* layout = _def_service->get_layout();  // Lef
+  IdbLayers* layer_list = layout->get_layers();
+  int32_t status = kDbSuccess;
 
   for (int i = 0; i < def_net->numWires(); ++i) {
-    auto* def_wire = def_net->wire(i);
-    if (!_continue_special_wire || i != 0) {
-      _special_path_wires.emplace_back();
-      auto& wire = _special_path_wires.back().wire;
-      wire = std::make_unique<IdbSpecialWire>();
-      wire->set_wire_state(def_wire->wireType());
-      if (wire->get_wire_state() == IdbWiringStatement::kShield) {
-        wire->set_shield_name(def_wire->wireShieldNetName());
-      }
+    defiWire* def_wire = def_net->wire(i);
+    const bool continuation = _continue_special_wire && i == 0 && wire_list->get_num() > 0;
+    IdbSpecialWire* wire = continuation ? wire_list->get_wire_list().back() : wire_list->add_wire();
+    wire->set_wire_state(def_wire->wireType());
+    if (wire->get_wire_state() == IdbWiringStatement::kShield) {
+      wire->set_shield_name(def_wire->wireShieldNetName());
     }
-    auto& paths = _special_path_wires.back();
-    auto* wire = paths.wire.get();
-    for (int j = 0; j < def_wire->numPaths(); ++j) {
-      auto* def_path = def_wire->path(j);
+
+    int32_t path_num = def_wire->numPaths();
+    wire->init(path_num);
+    for (int j = 0; j < path_num; ++j) {
+      defiPath* def_path = def_wire->path(j);
       if (append_simple_via(def_path, *wire)) {
         continue;
       }
-      auto regular = std::make_unique<IdbRegularWireSegment>();
-      parse_regular_path(def_path, regular.get(), false);
-      paths.regular_paths.emplace_back(wire->get_num(), std::move(regular));
-      auto* segment = wire->add_segment();
+      IdbSpecialWireSegment* segment = wire->add_segment(nullptr);
       def_path->initTraverse();
 
+      // A MASK is consumed by the next shape, potentially after a segment split.
+      int32_t pending_mask = 0;
+      IdbViaMask pending_via_mask;
       int32_t path_id = 0;
       while ((path_id = def_path->next()) != DEFIPATH_DONE) {
+        // A special segment has one terminal VIA and one anchored RECT. Start a NEW
+        // path at the same point if more routing follows, so neither anchor moves.
+        if ((segment->is_via() || segment->is_rect())
+            && (path_id == DEFIPATH_POINT || path_id == DEFIPATH_FLUSHPOINT || path_id == DEFIPATH_VIA || path_id == DEFIPATH_RECT)) {
+          segment->set_bounding_box();
+          auto* previous = segment;
+          auto* layer = previous->get_layer();
+          if (auto* via = previous->get_via()) {
+            auto* master = via->get_instance();
+            auto* bottom = master->get_bottom_layer_shape()->get_layer();
+            auto* top = master->get_top_layer_shape()->get_layer();
+            layer = layer == bottom ? top : bottom;
+          }
+          segment = wire->add_segment();
+          segment->set_layer(layer);
+          segment->set_route_width(previous->get_route_width());
+          segment->set_shape_type(previous->get_shape_type());
+          segment->set_style(previous->get_style());
+          auto* anchor = previous->get_point_list().back();
+          if (auto ext = previous->get_point_ext(anchor)) {
+            segment->add_flush_point(anchor->get_x(), anchor->get_y(), *ext);
+          } else {
+            segment->add_point(anchor->get_x(), anchor->get_y());
+          }
+        }
+        if (path_id == DEFIPATH_POINT || path_id == DEFIPATH_FLUSHPOINT || path_id == DEFIPATH_RECT) {
+          if (segment->get_point_num() > 0) {
+            segment->set_mask(pending_mask, segment->get_point_num() - 1);
+          }
+          pending_mask = 0;
+        }
         switch (path_id) {
           case DEFIPATH_LAYER: {
             segment->set_layer(layer_list->find_layer(def_path->getLayer()));
             break;
           }
           case DEFIPATH_VIA: {
+            auto* via = design->get_via_list()->find_via(def_path->getVia());
+            if (!via) {
+              via = layout->get_via_list()->find_via(def_path->getVia());
+            }
+            if (!via || segment->get_point_list().empty()) {
+              ECCLOG.warn(ecc::Loc::current(), "Cannot resolve SPECIALNETS path via ", def_path->getVia());
+              status = kDbFail;
+              break;
+            }
             segment->set_is_via(true);
-
-            IdbVias* via_list_def = design->get_via_list();
-            IdbVias* via_list_lef = layout->get_via_list();
-            IdbVia* via = via_list_def->find_via(def_path->getVia());
-            if (via == nullptr) {
-              via = via_list_lef->find_via(def_path->getVia());
-            }
-
-            //---------------tbd----------------
-            IdbVia* via_new = segment->copy_via(via);
-            if (via_new != nullptr) {
-              IdbCoordinate<int32_t>* point_end
-                  = segment->get_point_num() > 0 ? segment->get_point(segment->get_point_num() - 1) : segment->get_point_start();
-              via_new->set_coordinate(point_end);
-            }
+            auto* placed = segment->copy_via(via);
+            placed->set_coordinate(segment->get_point_list().back());
+            placed->set_mask(pending_via_mask);
+            pending_via_mask = {};
             break;
           }
           case DEFIPATH_VIAROTATION:
+            if (auto* via = segment->get_via()) {
+              via->set_orient(IdbEnum::GetInstance()->get_site_property()->get_orient_idb_value(def_path->getViaRotation()));
+            }
             break;
           case DEFIPATH_WIDTH: {
             segment->set_route_width(def_path->getWidth());
@@ -1750,8 +1975,15 @@ void DefRead::parse_special_paths(defiNet* def_net)
           }
           case DEFIPATH_TAPERRULE:
             break;
-          case DEFIPATH_VIADATA:
+          case DEFIPATH_VIADATA: {
+            IdbViaArray array;
+            def_path->getViaData(&array.num_x, &array.num_y, &array.step_x, &array.step_y);
+            if (!segment->set_via_array(array)) {
+              ECCLOG.warn(ecc::Loc::current(), "Invalid SPECIALNETS via array on ", def_net->name());
+              return kDbFail;
+            }
             break;
+          }
           case DEFIPATH_RECT: {
             int32_t ll_x;
             int32_t ll_y;
@@ -1773,8 +2005,10 @@ void DefRead::parse_special_paths(defiNet* def_net)
           case DEFIPATH_VIRTUALPOINT:
             break;
           case DEFIPATH_MASK:
+            pending_mask = def_path->getMask();
             break;
           case DEFIPATH_VIAMASK:
+            pending_via_mask = {def_path->getViaTopMask(), def_path->getViaCutMask(), def_path->getViaBottomMask()};
             break;
           default:
             break;
@@ -1784,13 +2018,14 @@ void DefRead::parse_special_paths(defiNet* def_net)
       segment->set_bounding_box();
     }
   }
+  return status;
 }
 
 int32_t DefRead::parse_pdn_rects(defiNet* def_net, IdbSpecialWireList* wire_list)
 {
-  // IdbDesign* design = _def_service->get_design();  // Def
   IdbLayout* layout = _def_service->get_layout();  // Lef
   IdbLayers* layer_list = layout->get_layers();
+  int32_t status = kDbSuccess;
 
   for (int i = 0; i < def_net->numRectangles(); ++i) {
     IdbSpecialWire* wire = wire_list->add_wire(nullptr);
@@ -1809,6 +2044,7 @@ int32_t DefRead::parse_pdn_rects(defiNet* def_net, IdbSpecialWireList* wire_list
     int urx = def_net->xh(i);
     int ury = def_net->yh(i);
 
+    segment->set_mask(def_net->rectMask(i));
     segment->set_shape_type(def_net->rectShapeType(i));
     segment->set_layer(layer_list->find_layer(layer));
     segment->set_is_rect(true);
@@ -1817,7 +2053,54 @@ int32_t DefRead::parse_pdn_rects(defiNet* def_net, IdbSpecialWireList* wire_list
     segment->set_bounding_box();
   }
 
-  return kDbSuccess;
+  for (int i = 0; i < def_net->numPolygons(); ++i) {
+    auto* wire = wire_list->add_wire();
+    wire->set_wire_state(def_net->polyRouteStatus(i));
+    if (wire->get_wire_state() == IdbWiringStatement::kShield) {
+      wire->set_shield_name(def_net->polyRouteStatusShieldName(i));
+    }
+    auto* segment = wire->add_segment();
+    segment->set_layer(layer_list->find_layer(def_net->polygonName(i)));
+    segment->set_shape_type(def_net->polyShapeType(i));
+    segment->set_mask(def_net->polyMask(i));
+    const auto points = def_net->getPolygon(i);
+    IdbSpecialWireSegment::Polygon vertices;
+    for (int j = 0; j < points.numPoints; ++j) {
+      vertices.emplace_back(points.x[j], points.y[j]);
+    }
+    segment->set_polygon(std::move(vertices));
+    segment->set_bounding_box();
+  }
+
+  // A standalone DEF 5.8 VIA can have several origins, unlike a path via.
+  for (int i = 0; i < def_net->numViaSpecs(); ++i) {
+    auto* via = _def_service->get_design()->get_via_list()->find_via(def_net->viaName(i));
+    if (!via) {
+      via = layout->get_via_list()->find_via(def_net->viaName(i));
+    }
+    if (!via) {
+      ECCLOG.warn(ecc::Loc::current(), "Cannot find SPECIALNETS via ", def_net->viaName(i));
+      status = kDbFail;
+      continue;
+    }
+    const auto points = def_net->getViaPts(i);
+    for (int j = 0; j < points.numPoints; ++j) {
+      auto* wire = wire_list->add_wire();
+      wire->set_wire_state(def_net->viaRouteStatus(i));
+      if (wire->get_wire_state() == IdbWiringStatement::kShield) {
+        wire->set_shield_name(def_net->viaRouteStatusShieldName(i));
+      }
+      auto* segment = wire->add_segment();
+      segment->set_shape_type(def_net->viaShapeType(i));
+      segment->set_is_via(true);
+      auto* placed = segment->copy_via(via);
+      placed->set_mask({def_net->topMaskNum(i), def_net->cutMaskNum(i), def_net->bottomMaskNum(i)});
+      placed->set_orient(IdbEnum::GetInstance()->get_site_property()->get_orient_idb_value(def_net->viaOrient(i)));
+      placed->set_coordinate(segment->add_point(points.x[j], points.y[j]));
+      segment->set_bounding_box();
+    }
+  }
+  return status;
 }
 
 int32_t DefRead::specialNetEndCallback(defrCallbackType_e type, void*, defiUserData data)
@@ -1827,6 +2110,7 @@ int32_t DefRead::specialNetEndCallback(defrCallbackType_e type, void*, defiUserD
     ECCLOG.warn(ecc::Loc::current(), "Check Type Error [Def : Special Net] ...");
     return kDbFail;
   }
+
 
   ECCLOG.info(ecc::Loc::current(), "End parse Specialnet.");
 

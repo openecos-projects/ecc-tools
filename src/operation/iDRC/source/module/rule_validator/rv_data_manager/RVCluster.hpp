@@ -56,6 +56,7 @@ class RVCluster
   // getter
   int32_t get_cluster_idx() const { return _cluster_idx; }
   std::vector<PlanarRect>& get_cluster_rect_list() { return _cluster_rect_list; }
+  const std::vector<PlanarRect>& get_cluster_rect_list() const { return _cluster_rect_list; }
   RVComParam* get_rv_com_param() { return _rv_com_param; }
   const std::vector<DRCShape*>& get_drc_env_shape_list() const { return _shared_env_shapes ? *_shared_env_shapes : _drc_env_shape_list; }
   std::vector<DRCShape*>& get_mutable_env_shape_list() { return _drc_env_shape_list; }
@@ -63,9 +64,11 @@ class RVCluster
   void set_shared_env_shapes(const std::shared_ptr<const std::vector<DRCShape*>>& shapes) { _shared_env_shapes = shapes; }
   void shareEnvironment() { _shared_env_shapes = std::make_shared<const std::vector<DRCShape*>>(std::move(_drc_env_shape_list)); }
   std::vector<DRCShape*>& get_drc_result_shape_list() { return _drc_result_shape_list; }
+  const std::vector<DRCShape*>& get_drc_result_shape_list() const { return _drc_result_shape_list; }
   std::set<ViolationType>* get_drc_check_type_set() { return _drc_check_type_set; }
   std::vector<DRCShape>* get_drc_check_region_list() { return _drc_check_region_list; }
   std::vector<Violation>& get_violation_list() { return _violation_list; }
+  const std::vector<Violation>& get_violation_list() const { return _violation_list; }
   std::map<int32_t, RVLayerData>& get_layer_data() { return _layer_data; }
   const auto& getCachedViolations() const { return _cached_violations; }
   void shareCachedViolations(const RVCluster& other) { _cached_violations = other._cached_violations; }

@@ -1012,7 +1012,7 @@ auto buildPhysicalEnvironment(FastStaContext& context, const ClockWireTechnology
     }
   }
   const auto placed_started = std::chrono::steady_clock::now();
-  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances, &clock_instances);
+  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances, &clock_instances, &technology);
   if (!fixed)
     return "layered_placed_pin_metal_unavailable";
   const auto placed_finished = std::chrono::steady_clock::now();

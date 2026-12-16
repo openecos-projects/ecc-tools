@@ -214,7 +214,7 @@ void readNets(Network& network)
 
 void readNet(Network& network, idb::IdbNet* idb_net)
 {
-  if (!isSignalConnectType(idb_net->get_connect_type()) || isPGNet(idb_net)) {
+  if (idb_net->is_pinless_special_net() || !isSignalConnectType(idb_net->get_connect_type()) || isPGNet(idb_net)) {
     return;
   }
 

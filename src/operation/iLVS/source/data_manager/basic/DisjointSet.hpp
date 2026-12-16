@@ -23,7 +23,6 @@ class DisjointSet
 {
  public:
   explicit DisjointSet(const int32_t size) : _parent(size), _rank(size, 0) { std::iota(_parent.begin(), _parent.end(), 0); }
-  ~DisjointSet() = default;
   // function
   int32_t find(const int32_t node)
   {

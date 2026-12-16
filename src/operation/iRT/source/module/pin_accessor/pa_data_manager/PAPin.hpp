@@ -30,6 +30,8 @@ class PAPin
   explicit PAPin(const Pin& pin) : _origin_pin(std::make_shared<Pin>(pin)), _access_point(_origin_pin->get_access_point()) {}
 
   int32_t get_pin_idx() const { return _origin_pin->get_pin_idx(); }
+  bool get_via_candidates_expanded() const { return _via_candidates_expanded; }
+  bool needs_boundary_recovery() const { return _needs_boundary_recovery; }
   bool get_is_core() const { return _origin_pin->get_is_core(); }
   bool get_is_macro() const { return _origin_pin->get_is_macro(); }
   bool get_is_pad() const { return _origin_pin->get_is_pad(); }
@@ -46,6 +48,11 @@ class PAPin
   bool has_best_empty_access_result() const { return _has_best_empty_access_result; }
   void set_has_best_empty_access_result(bool value) { _has_best_empty_access_result = value; }
 
+  bool has_access_patch_entry() const { return _has_access_patch_entry; }
+  void set_has_access_patch_entry(bool value) { _has_access_patch_entry = value; }
+  bool has_best_access_patch_entry() const { return _has_best_access_patch_entry; }
+  void set_has_best_access_patch_entry(bool value) { _has_best_access_patch_entry = value; }
+
   // getter
   std::vector<AccessPoint>& get_access_point_list() { return _access_point_list; }
   const std::vector<AccessPoint>& get_access_point_list() const { return _access_point_list; }
@@ -53,7 +60,8 @@ class PAPin
   PABoxId& get_owner_pa_box_id() { return _owner_pa_box_id; }
   AccessPoint& get_best_access_point() { return _best_access_point; }
   // setter
-  void set_access_point_list(const std::vector<AccessPoint>& access_point_list) { _access_point_list = access_point_list; }
+  void set_via_candidates_expanded(bool expanded) { _via_candidates_expanded = expanded; }
+  void set_needs_boundary_recovery(bool value) { _needs_boundary_recovery = value; }
   void set_key_grid_coord(const PlanarCoord& key_grid_coord) { _key_grid_coord = key_grid_coord; }
   void set_owner_pa_box_id(const PABoxId& owner_pa_box_id) { _owner_pa_box_id = owner_pa_box_id; }
   void set_best_access_point(const AccessPoint& best_access_point) { _best_access_point = best_access_point; }
@@ -67,6 +75,10 @@ class PAPin
   AccessPoint _best_access_point;
   bool _has_empty_access_result = false;
   bool _has_best_empty_access_result = false;
+  bool _has_access_patch_entry = false;
+  bool _has_best_access_patch_entry = false;
+  bool _via_candidates_expanded = false;
+  bool _needs_boundary_recovery = false;
 };
 
 }  // namespace irt

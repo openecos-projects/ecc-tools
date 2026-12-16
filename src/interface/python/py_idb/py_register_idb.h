@@ -55,6 +55,10 @@ void register_idb(py::module& m)
         py::arg("thumbnail_path") = py::none(), py::arg("clock_tree_stage") = py::none(), py::arg("clock_tree_graph") = py::none());
   m.def("place_instance", placeInstance, py::arg("inst_name"), py::arg("llx"), py::arg("lly"), py::arg("orient"), py::arg("cellmaster"),
         py::arg("source") = "", py::arg("placement_status") = "fixed", py::arg("create_if_missing") = true);
+  m.def("layout_edit_inspect", layoutEditInspect);
+  m.def("layout_edit_apply", layoutEditApply, py::arg("patch_json"), py::arg("dry_run") = false, py::arg("snap_to_grid") = true);
+  m.def("sync_net_geometry", syncNetGeometry, py::arg("net_name"));
+  m.def("sync_special_net_geometry", syncSpecialNetGeometry, py::arg("net_name"));
   m.def("initialize_geometry_session", initializeGeometrySession);
   m.def("sync_instance_geometry", syncInstanceGeometry, py::arg("inst_name"));
   m.def("geometry_session_snapshot_save", saveGeometrySessionSnapshot, py::arg("output_dir"));

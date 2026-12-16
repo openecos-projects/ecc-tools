@@ -274,8 +274,7 @@ void testStreamingArchiveAndExport()
   layout.get_die()->reset();
   IdbDefService reloaded(&layout);
   require(DefRead(&reloaded).createDbGzip(compressed.c_str()), "gzip DEF reload failed");
-  // The DEF writer has historically omitted STYLE, while the binary archive stores it.
-  checkSpecialNet(*reloaded.get_design(), -1);
+  checkSpecialNet(*reloaded.get_design(), 3);
   const auto roundtrip = temporary.path / "reloaded.def";
   require(DefWrite(&reloaded).writeDb(roundtrip.c_str()), "round-trip DEF export failed");
   const auto original_text = readFile(plain);

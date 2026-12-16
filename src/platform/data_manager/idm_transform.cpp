@@ -75,10 +75,7 @@ bool DataManager::alignCoord(IdbCoordinate<int32_t>* coord)
     return false;
   }
 
-  if (!coord->is_init()) {
-    return false;
-  }
-
+  // (0, 0) is a valid physical point when the die extends below the origin.
   auto idb_die = _layout->get_die();
   coord->set_xy(coord->get_x() - idb_die->get_llx(), coord->get_y() - idb_die->get_lly());
 
@@ -154,8 +151,7 @@ bool DataManager::alignSignalSegment(IdbRegularWireSegment* idb_segment)
     alignVia(via);
   }
 
-  /// delta rect
-  alignRect(idb_segment->get_delta_rect());
+  // A regular RECT is relative to its path anchor and must not be translated twice.
 
   /// segment
   for (auto pt : idb_segment->get_point_list()) {
@@ -171,17 +167,27 @@ bool DataManager::alignSpecialSegment(IdbSpecialWireSegment* idb_segment)
     return false;
   }
 
-  alignRect(idb_segment->get_bounding_box());
+  // SPECIALNETS stores absolute RECT coordinates, including path RECTs.
+  alignRect(idb_segment->get_delta_rect());
 
   /// via
-  alignVia(idb_segment->get_via());
+  for (auto* via : idb_segment->get_via_list()) {
+    alignVia(via);
+  }
+  if (idb_segment->is_polygon()) {
+    auto points = idb_segment->get_polygon();
+    for (auto& point : points) {
+      alignCoord(&point);
+    }
+    idb_segment->set_polygon(std::move(points));
+  }
 
   /// segment
   for (auto pt : idb_segment->get_point_list()) {
     alignCoord(pt);
   }
 
-  return true;
+  return idb_segment->set_bounding_box();
 }
 
 bool DataManager::alignVia(IdbVia* idb_via)
@@ -288,7 +294,6 @@ bool DataManager::transformByDie()
   /// Netlist
   auto idb_net_list = _design->get_net_list();
   for (auto net : idb_net_list->get_net_list()) {
-    alignRect(net->get_bounding_box());
     alignCoord(net->get_average_coordinate());
 
     for (auto wire : net->wires()) {
@@ -296,6 +301,12 @@ bool DataManager::transformByDie()
         alignSignalSegment(segment);
       }
     }
+    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+      for (auto* segment : wire->get_segment_list()) {
+        alignSpecialSegment(segment);
+      }
+    }
+    net->set_bounding_box();
   }
 
   /// special net list
@@ -354,11 +365,11 @@ bool DataManager::transformByDie()
     }
   }
 
-  /// die
-  alignRect(idb_die->get_bounding_box());
-  for (auto pt : idb_die->get_points()) {
-    alignCoord(pt);
+  // All vertices must use the original offset, before the die bounds change.
+  for (auto* point : idb_die->get_points()) {
+    alignCoord(point);
   }
+  idb_die->set_bounding_box();
 
   return true;
 }

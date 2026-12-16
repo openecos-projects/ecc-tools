@@ -54,10 +54,13 @@ IdbNet::IdbNet()
   _frequency = -1;
   _instance_pin_list = new IdbPins();
   _instance_list = new IdbInstanceList();
+
+  _special_wire_list = new IdbSpecialWireList();
 }
 
 IdbNet::~IdbNet()
 {
+  delete _special_wire_list;
   delete _instance_pin_list;
   _instance_list->reset(false);
   delete _instance_list;
@@ -80,7 +83,7 @@ const std::vector<IdbPin*>& IdbNet::io_pins() const
 IdbRegularWireList* IdbNet::get_wire_list()
 {
   if (!_wire_list) {
-    _wire_list = std::make_unique<IdbRegularWireList>();
+    _wire_list = std::make_unique<IdbRegularWireList>(this);
   }
   return _wire_list.get();
 }
@@ -101,10 +104,10 @@ void IdbNet::clear_wire_list()
 void IdbNet::set_net_name(string name)
 {
   assert(!name.empty());
-  if (_name_owner == nullptr) {
+  if (_owner == nullptr) {
     _net_name = std::move(name);
   } else {
-    _name_owner->rename_net(this, std::move(name));
+    _owner->rename_net(this, std::move(name));
   }
 }
 
@@ -215,25 +218,132 @@ IdbRect* IdbNet::get_bounding_box()
   return IdbObject::get_bounding_box();
 }
 
+void IdbNet::add_special_pin_pattern(const std::string& pattern)
+{
+  if (std::find(_special_pin_patterns.begin(), _special_pin_patterns.end(), pattern) == _special_pin_patterns.end()) {
+    _special_pin_patterns.push_back(pattern);
+  }
+}
+
+void IdbRoutingGeometry::add_shape(IdbLayerShape& shape)
+{
+  if (auto* layer = shape.get_layer()) {
+    for (auto* rect : shape.get_rect_list()) {
+      _rectangles.emplace_back(layer, *rect);
+    }
+  }
+}
+
+void IdbRoutingGeometry::add_via(IdbVia* via)
+{
+  if (via) {
+    auto bottom = via->get_bottom_layer_shape();
+    auto top = via->get_top_layer_shape();
+    add_shape(bottom);
+    add_shape(top);
+  }
+}
+
+IdbRoutingGeometry::IdbRoutingGeometry(IdbPin* pin)
+{
+  for (auto* shape : pin->get_port_box_list()) {
+    if (shape) {
+      add_shape(*shape);
+    }
+  }
+}
+
+IdbRoutingGeometry::IdbRoutingGeometry(IdbRegularWireSegment* segment)
+{
+  auto* layer = segment->get_layer();
+  if (segment->is_wire() && dynamic_cast<IdbLayerRouting*>(layer)) {
+    segment->for_each_wire_rect([&](size_t, const IdbRect& rect) { _rectangles.emplace_back(layer, rect); });
+  }
+  if (layer && segment->is_rect() && segment->get_delta_rect()) {
+    _rectangles.emplace_back(layer, segment->get_segment_rect());
+  }
+  for (auto* via : segment->get_via_list()) {
+    add_via(via);
+  }
+}
+
+IdbRoutingGeometry::IdbRoutingGeometry(IdbSpecialWireSegment* segment, bool include_vias)
+{
+  if (auto* layer = segment->get_layer()) {
+    for (const auto& rect : segment->get_metal_rects()) {
+      _rectangles.emplace_back(layer, rect);
+    }
+  }
+  if (include_vias) {
+    for (auto* via : segment->get_via_list()) {
+      add_via(via);
+    }
+  }
+}
+
+std::vector<IdbRoutingGeometry> IdbNet::get_routing_nodes() const
+{
+  std::vector<IdbRoutingGeometry> nodes;
+  nodes.reserve(get_segment_num());
+  for_each_segment([&](auto* segment) {
+    if constexpr (std::is_same_v<decltype(segment), IdbSpecialWireSegment*>) {
+      if (segment->get_via_list().size() > 1) {
+        if (segment->is_wire() || segment->is_rect()) {
+          nodes.emplace_back(segment, false);
+        }
+        for (auto* via : segment->get_via_list()) {
+          nodes.emplace_back(via);
+        }
+        return;
+      }
+    }
+    nodes.emplace_back(segment);
+  });
+  return nodes;
+}
+
+bool IdbRoutingGeometry::intersects(const IdbRoutingGeometry& other) const
+{
+  for (const auto& [layer, box] : _rectangles) {
+    for (const auto& [other_layer, rect] : other._rectangles) {
+      if (layer == other_layer && box.get_low_x() <= rect.get_high_x() && box.get_high_x() >= rect.get_low_x()
+          && box.get_low_y() <= rect.get_high_y() && box.get_high_y() >= rect.get_low_y()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool IdbNet::set_bounding_box()
 {
   int32_t min_lx = INT32_MAX;
   int32_t min_ly = INT32_MAX;
   int32_t max_ux = INT32_MIN;
   int32_t max_uy = INT32_MIN;
-  auto* idb_driving_pin = get_driving_pin();
-  if (idb_driving_pin != nullptr) {
-    min_lx = idb_driving_pin->get_average_coordinate()->get_x();
-    min_ly = idb_driving_pin->get_average_coordinate()->get_y();
-    max_ux = idb_driving_pin->get_average_coordinate()->get_x();
-    max_uy = idb_driving_pin->get_average_coordinate()->get_y();
+  auto include = [&](int32_t x, int32_t y) {
+    min_lx = std::min(min_lx, x);
+    min_ly = std::min(min_ly, y);
+    max_ux = std::max(max_ux, x);
+    max_uy = std::max(max_uy, y);
+  };
+  for (auto* pins : {_io_pin_list.get(), _instance_pin_list}) {
+    if (pins == nullptr) {
+      continue;
+    }
+    for (auto* pin : pins->get_pin_list()) {
+      if (auto* point = pin->get_average_coordinate()) {
+        include(point->get_x(), point->get_y());
+      }
+    }
   }
-  for (auto* idb_load_pin : get_load_pins()) {
-    min_lx = std::min(min_lx, idb_load_pin->get_average_coordinate()->get_x());
-    min_ly = std::min(min_ly, idb_load_pin->get_average_coordinate()->get_y());
-    max_ux = std::max(max_ux, idb_load_pin->get_average_coordinate()->get_x());
-    max_uy = std::max(max_uy, idb_load_pin->get_average_coordinate()->get_y());
-  }
+  for_each_segment([&](auto* segment) {
+    IdbRoutingGeometry geometry(segment);
+    for (const auto& [layer, rect] : geometry.rectangles()) {
+      include(rect.get_low_x(), rect.get_low_y());
+      include(rect.get_high_x(), rect.get_high_y());
+    }
+  });
   if (min_lx == INT32_MAX) {
     return IdbObject::set_bounding_box(0, 0, 0, 0);
   }
@@ -314,28 +424,88 @@ void IdbNet::remove_segment(IdbRegularWireSegment* seg_del)
 
 bool IdbNet::checkConnection()
 {
-  bool b_result = false;
-
-  // /// build pin
-  // for (IdbPin* pin : _instance_pin_list->get_pin_list()) {
-  // }
-
-  // /// build wire
-  // for (IdbRegularWire* wire : wires()) {
-  //   for (IdbRegularWireSegment* segment : wire->get_segment_list()) {
-  //   }
-  // }
-
-  if (!b_result) {
-    ECCLOG.warn(ecc::Loc::current(), "[IdbNetList Error] Net connected failed. Net name = ", get_net_name());
+  const size_t pins = get_pin_number();
+  if (pins < 2 || !get_segment_num()) {
+    return false;
   }
+  std::vector<IdbRoutingGeometry> nodes;
+  for (auto* list : {_instance_pin_list, _io_pin_list.get()}) {
+    if (list == nullptr) {
+      continue;
+    }
+    for (auto* pin : list->get_pin_list()) {
+      nodes.emplace_back(pin);
+    }
+  }
+  for (auto& node : get_routing_nodes()) {
+    nodes.push_back(std::move(node));
+  }
+  std::vector<bool> visited(nodes.size());
+  std::vector<size_t> queue{0};
+  visited[0] = true;
+  size_t connected = 1;
+  for (size_t i = 0; i < queue.size(); ++i) {
+    const auto current = queue[i];
+    for (size_t j = current < pins ? pins : 0; j < nodes.size(); ++j) {
+      if (!visited[j] && nodes[current].intersects(nodes[j])) {
+        visited[j] = true;
+        queue.push_back(j);
+        if (j < pins && ++connected == pins) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
-  return b_result;
+uint64_t IdbNet::get_segment_num() const
+{
+  uint64_t count = 0;
+  for (auto* wire : wires()) {
+    count += wire->get_num();
+  }
+  for (auto* wire : _special_wire_list->get_wire_list()) {
+    count += wire->get_num();
+  }
+  return count;
+}
+
+uint64_t IdbNet::get_segment_wire_num() const
+{
+  uint64_t count = 0;
+  for_each_segment([&](auto* segment) { count += segment->is_wire(); });
+  return count;
+}
+
+uint64_t IdbNet::get_patch_num() const
+{
+  uint64_t count = 0;
+  for_each_segment([&](auto* segment) { count += segment->is_rect(); });
+  return count;
+}
+
+uint IdbNet::get_via_num() const
+{
+  uint count = 0;
+  for (auto* wire : wires()) {
+    count += wire->get_via_num();
+  }
+  for (auto* wire : _special_wire_list->get_wire_list()) {
+    count += wire->get_via_num();
+  }
+  return count;
 }
 
 uint64_t IdbNet::wireLength()
 {
-  return _wire_list ? _wire_list->wireLength() : 0;
+  uint64_t length = _wire_list ? _wire_list->wireLength() : 0;
+  for (auto* wire : _special_wire_list->get_wire_list()) {
+    for (auto* segment : wire->segments()) {
+      length += segment->length();
+    }
+  }
+  return length;
 }
 
 uint64_t IdbNet::get_via_number()
@@ -346,7 +516,9 @@ uint64_t IdbNet::get_via_number()
       number += segment->get_via_list().size();
     }
   }
-
+  for (auto* wire : _special_wire_list->get_wire_list()) {
+    number += wire->get_via_num();
+  }
   return number;
 }
 
@@ -453,8 +625,9 @@ void IdbNet::mergeWireSegments()
       if (_wire_list->get_wire_list().empty()) {
         _wire_list->add_wire();
       }
-      auto& wire_segs = _wire_list->get_wire_list()[0]->get_segment_list();
-      wire_segs.insert(wire_segs.end(), new_segments.begin(), new_segments.end());
+      for (auto* segment : new_segments) {
+        _wire_list->find_wire(0)->add_segment(segment);
+      }
     }
   };
 
@@ -474,6 +647,11 @@ void IdbNet::mergeWireSegments()
         continue;
       }
 
+      // Merging across a rule boundary or flush point would change the metal.
+      if (segment->get_mask() || segment->is_taper() || !segment->get_taper_rule_name().empty()
+          || segment->get_point_ext(segment->get_point_start()) || segment->get_point_ext(segment->get_point_second())) {
+        continue;
+      }
       auto& layer_data = layer_map[segment->get_layer()->get_order()];
       auto* point_start = segment->get_point_start();
       auto* point_second = segment->get_point_second();
@@ -500,6 +678,24 @@ void IdbNet::mergeWireSegments()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+const IdbNonDefaultRule* IdbNet::find_non_default_rule(const std::string& name) const
+{
+  return _owner && !name.empty() ? _owner->find_non_default_rule(name) : nullptr;
+}
+
+const IdbNonDefaultRule* IdbNetList::find_non_default_rule(const std::string& name) const
+{
+  if (auto it = _non_default_rules.find(name); it != _non_default_rules.end()) {
+    return &it->second;
+  }
+  if (_lef_rules) {
+    if (auto it = _lef_rules->find(name); it != _lef_rules->end()) {
+      return &it->second;
+    }
+  }
+  return nullptr;
+}
+
 IdbNetList::IdbNetList()
 {
 }
@@ -582,7 +778,7 @@ IdbNet* IdbNetList::add_net(IdbNet* net)
   }
 
   pNet->set_id(_mutex_index++);
-  pNet->_name_owner = this;
+  pNet->_owner = this;
   _net_list.emplace_back(pNet);
   if (!pNet->get_net_name().empty()) {
     _net_map[pNet->get_net_name_ref()] = pNet;
@@ -603,7 +799,7 @@ IdbNet* IdbNetList::add_net(string name, IdbConnectType type)
   pNet->set_net_name(name);
   pNet->set_connect_type(type);
   _net_map[pNet->get_net_name_ref()] = pNet;
-  pNet->_name_owner = this;
+  pNet->_owner = this;
   _net_list.emplace_back(pNet);
 
   return pNet;
@@ -671,13 +867,8 @@ void IdbNetList::clear_wire_list()
  */
 bool IdbNetList::checkConnection()
 {
-  bool b_result = false;
-  for (IdbNet* net : _net_list) {
-    if (!net->checkConnection()) {
-    }
-  }
-
-  return b_result;
+  return std::all_of(_net_list.begin(), _net_list.end(),
+                     [](auto* net) { return net && (net->is_pinless_special_net() || net->checkConnection()); });
 }
 
 uint64_t IdbNetList::maxFanout()
@@ -694,25 +885,11 @@ uint64_t IdbNetList::maxFanout()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+IdbNetChecker::IdbNetChecker() = default;
+
 bool IdbNetChecker::checkNetConnection(IdbNet* net)
 {
-  bool b_result = false;
-
-  // /// build pin
-  // for (IdbPin* pin : net->get_instance_pin_list()->get_pin_list()) {
-  // }
-
-  // /// build wire
-  // for (IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
-  //   for (IdbRegularWireSegment* segment : wire->get_segment_list()) {
-  //   }
-  // }
-
-  if (!b_result) {
-    ECCLOG.warn(ecc::Loc::current(), "[IdbNetList Error] Net connected failed. Net name = ", net->get_net_name());
-  }
-
-  return b_result;
+  return net && net->checkConnection();
 }
 
 }  // namespace idb

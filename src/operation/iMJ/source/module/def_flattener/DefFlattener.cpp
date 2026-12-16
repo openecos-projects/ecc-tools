@@ -26,6 +26,7 @@
 #include "IdbLayerShape.h"
 #include "IdbLayout.h"
 #include "IdbNet.h"
+#include "IdbNetAttributes.hpp"
 #include "IdbPins.h"
 #include "IdbRegion.h"
 #include "IdbRegularWire.h"
@@ -43,6 +44,67 @@
 #include "lef_service.h"
 
 namespace imj {
+
+namespace {
+
+// Child databases are private copies. Rewrite references once per design,
+// before instantiating the child any number of times.
+void mergeNonDefaultRules(idb::IdbDesign& top, idb::IdbDesign& child)
+{
+  std::map<std::string, std::string> renamed;
+  auto& destination = top.get_non_default_rules();
+  auto& source = child.get_non_default_rules();
+  const auto rename = [&](const std::string& name, const idb::IdbNonDefaultRule& rule) {
+    auto base = child.get_design_name() + "__" + name;
+    auto unique = base;
+    for (int i = 1; top.find_non_default_rule(unique) || child.find_non_default_rule(unique); ++i) {
+      unique = base + "_" + std::to_string(i);
+    }
+    auto& copy = destination[unique];
+    copy = rule;
+    copy.name = unique;
+    renamed.emplace(name, unique);
+  };
+  for (const auto& [name, rule] : source) {
+    const auto* existing = top.find_non_default_rule(name);
+    if (!existing || *existing == rule) {
+      destination.try_emplace(name, rule);
+    } else {
+      rename(name, rule);
+    }
+  }
+  // A top DEF may also shadow a child reference to a shared LEF rule. Materialize
+  // a renamed DEF copy only for a conflicting reference used by this child.
+  const auto remap = [&](const std::string& name) -> const std::string* {
+    if (name.empty()) {
+      return nullptr;
+    }
+    if (!renamed.contains(name) && !source.contains(name) && destination.contains(name)) {
+      if (const auto* rule = child.find_non_default_rule(name); rule && *rule != destination.at(name)) {
+        rename(name, *rule);
+      }
+    }
+    auto it = renamed.find(name);
+    return it == renamed.end() ? nullptr : &it->second;
+  };
+  for (auto* net : child.get_net_list()->get_net_list()) {
+    if (const auto* name = remap(net->get_non_default_rule_name())) {
+      net->set_non_default_rule_name(*name);
+    }
+    for (auto* wire : net->get_wire_list()->get_wire_list()) {
+      for (auto* segment : wire->get_segment_list()) {
+        if (const auto* name = remap(segment->get_taper_rule_name())) {
+          segment->set_taper_rule_name(*name);
+        }
+      }
+    }
+  }
+  for (const auto& [name, unique] : renamed) {
+    source.emplace(unique, destination.at(unique));
+  }
+}
+
+}  // namespace
 
 // public
 
@@ -85,6 +147,9 @@ void DefFlattener::flatten(std::map<std::string, std::any> config_map)
   }
 
   idb::IdbDesign* output_design = dmInst->get_idb_design();
+  for (auto& [name, source] : df_model.get_child_master_to_df_source_map()) {
+    mergeNonDefaultRules(*output_design, *source.get_design());
+  }
   DFNetBinding root_net_binding;
   buildRootNetBinding(output_design, root_net_binding);
 
@@ -836,6 +901,11 @@ bool DefFlattener::validateDFDesignData(DFModel&, idb::IdbDesign* source_design)
     if (source_net == nullptr) {
       continue;
     }
+    for (auto* wire : source_net->get_special_wire_list()->get_wire_list()) {
+      if (!validateDFSpecialWire(wire)) {
+        return false;
+      }
+    }
     for (idb::IdbRegularWire* source_wire : source_net->get_wire_list()->get_wire_list()) {
       if (!validateDFRegularWire(source_wire)) {
         return false;
@@ -904,11 +974,11 @@ bool DefFlattener::validateDFInstance(DFModel& df_model, idb::IdbDesign* source_
       child_regular_net = nullptr;
     }
     std::string parent_top_pg_net_name;
-    if (parent_regular_net != nullptr) {
+    if (parent_regular_net != nullptr && !parent_regular_net->has_explicit_non_pg_special_use()) {
       parent_top_pg_net_name = df_model.get_df_config().get_top_pg_net_name(parent_regular_net->get_net_name());
     }
     std::string child_top_pg_net_name;
-    if (child_regular_net != nullptr) {
+    if (child_regular_net != nullptr && !child_regular_net->has_explicit_non_pg_special_use()) {
       child_top_pg_net_name = df_model.get_df_config().get_top_pg_net_name(child_regular_net->get_net_name());
     }
     std::string parent_special_output_net_name;
@@ -974,8 +1044,10 @@ bool DefFlattener::validateDFSpecialWire(idb::IdbSpecialWire* source_wire)
     return false;
   }
   for (idb::IdbSpecialWireSegment* source_segment : source_wire->segments()) {
-    if (source_segment == nullptr || source_segment->get_layer() == nullptr
-        || output_layout->get_layers()->find_layer(source_segment->get_layer()->get_name()) == nullptr) {
+    // A standalone DEF + VIA is located by its master and has no path layer.
+    auto* layer = source_segment ? source_segment->get_layer() : nullptr;
+    if (!source_segment || (!layer && (!source_segment->is_via() || source_segment->get_point_num() > 1 || source_segment->is_rect()))
+        || (layer && !output_layout->get_layers()->find_layer(layer->get_name()))) {
       MJLOG.error(Loc::current(), "A child special wire uses a layer missing from the active LEF data.");
       return false;
     }
@@ -1154,7 +1226,7 @@ bool DefFlattener::bindChildSpecialNet(DFModel& df_model, idb::IdbDesign* output
 
 idb::IdbSpecialNet* DefFlattener::getOutputPGNet(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbNet* source_net)
 {
-  if (source_net == nullptr) {
+  if (source_net == nullptr || source_net->has_explicit_non_pg_special_use()) {
     return nullptr;
   }
   std::string top_pg_net_name = df_model.get_df_config().get_top_pg_net_name(source_net->get_net_name());
@@ -1195,6 +1267,11 @@ bool DefFlattener::mergeOutputRegularNet(DFModel& df_model, idb::IdbDesign* outp
   std::string source_root_name = df_model.get_regular_net_union().get_root_name(source_net_name);
   if (target_root_name == source_root_name) {
     return true;
+  }
+  auto* target = output_design->get_net_list()->find_net(target_root_name);
+  auto* source = output_design->get_net_list()->find_net(source_root_name);
+  if (target && source) {
+    inheritNetAttributes(*target, *source);
   }
   if (!output_design->mergeNetInto(target_root_name, source_root_name, true)) {
     MJLOG.error(Loc::current(), "Cannot merge hierarchy regular nets: ", target_root_name, " and ", source_root_name);
@@ -1325,14 +1402,32 @@ void DefFlattener::copyRegularNetWireList(DFModel& df_model, idb::IdbDesign* out
     }
     idb::IdbSpecialNet* output_pg_net = getOutputPGNet(df_model, output_design, source_net);
     if (output_pg_net != nullptr) {
+      for (const auto& pattern : source_net->get_special_pin_patterns()) {
+        output_pg_net->add_wildcard_instance_pin(pattern);
+      }
+      for (auto* wire : source_net->get_special_wire_list()->get_wire_list()) {
+        copySpecialWire(output_design, output_pg_net->get_wire_list(), wire, transform);
+      }
       for (idb::IdbRegularWire* source_wire : source_net->get_wire_list()->get_wire_list()) {
         copyRegularWire(output_design, output_pg_net, source_wire, transform);
       }
       continue;
     }
     idb::IdbNet* output_net = getOutputRegularNet(df_model, output_design, source_net, hierarchy_name, net_binding);
+    inheritNetAttributes(*output_net, *source_net);
+    const auto& source_rule = source_net->get_non_default_rule_name();
+    if (output_net->get_non_default_rule_name().empty() && !source_rule.empty()) {
+      for (auto* wire : output_net->get_wire_list()->get_wire_list()) {
+        wire->preserve_rule_on_move("", source_rule);
+      }
+      output_net->set_non_default_rule_name(source_rule);
+    }
+    for (auto* wire : source_net->get_special_wire_list()->get_wire_list()) {
+      copySpecialWire(output_design, output_net->get_special_wire_list(), wire, transform);
+    }
     for (idb::IdbRegularWire* source_wire : source_net->get_wire_list()->get_wire_list()) {
       copyRegularWire(output_design, output_net, source_wire, transform);
+      output_net->get_wire_list()->get_wire_list().back()->preserve_rule_on_move(source_rule, output_net->get_non_default_rule_name());
     }
   }
 }
@@ -1363,8 +1458,11 @@ void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::Id
                                           DFTransform transform)
 {
   idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_segment->get_layer()->get_name());
+  output_segment->set_taper_rule_name(source_segment->get_taper_rule_name());
+  output_segment->set_taper(source_segment->is_taper());
   output_segment->set_layer_name(output_layer->get_name());
   output_segment->set_layer(output_layer);
+  output_segment->set_mask(source_segment->get_mask());
   output_segment->set_layer_status(source_segment->is_new_layer());
   for (idb::IdbCoordinate<int32_t>* source_point : source_segment->get_point_list()) {
     idb::IdbCoordinate<int32_t> output_point = transform.get_transformed_coordinate(source_point->get_x(), source_point->get_y());
@@ -1398,6 +1496,8 @@ void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::Id
       idb::IdbCoordinate<int32_t>* source_coordinate = source_via->get_coordinate();
       idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
       output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
+      output_via_copy->set_mask(source_via->get_mask());
+      output_via_copy->set_orient(transform.get_composed_orient(source_via->get_orient()));
     }
   }
 }
@@ -1407,13 +1507,16 @@ void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::Id
 {
   idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_segment->get_layer()->get_name());
   output_segment->set_layer(output_layer);
+  output_segment->set_mask(source_segment->get_mask());
   output_segment->set_layer_status(source_segment->is_new_layer());
-  output_segment->set_route_width(static_cast<idb::IdbLayerRouting*>(output_layer)->get_width());
+  output_segment->set_route_width(source_segment->get_effective_width());
   for (idb::IdbCoordinate<int32_t>* source_point : source_segment->get_point_list()) {
     idb::IdbCoordinate<int32_t> output_point = transform.get_transformed_coordinate(source_point->get_x(), source_point->get_y());
     std::optional<int32_t> point_ext = source_segment->get_point_ext(source_point);
     if (point_ext.has_value()) {
       output_segment->add_flush_point(output_point.get_x(), output_point.get_y(), point_ext.value());
+    } else if (source_segment->is_wire()) {
+      output_segment->add_flush_point(output_point.get_x(), output_point.get_y(), source_segment->get_default_extension());
     } else {
       output_segment->add_point(output_point.get_x(), output_point.get_y());
     }
@@ -1430,6 +1533,8 @@ void DefFlattener::copyRegularWireSegment(idb::IdbDesign* output_design, idb::Id
     idb::IdbCoordinate<int32_t>* source_coordinate = source_segment->get_via_list().front()->get_coordinate();
     idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
     output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
+    output_via_copy->set_mask(source_segment->get_via_list().front()->get_mask());
+    output_via_copy->set_orient(transform.get_composed_orient(source_segment->get_via_list().front()->get_orient()));
   }
   output_segment->set_bounding_box();
 }
@@ -1443,31 +1548,45 @@ void DefFlattener::copySpecialNetWireList(DFModel& df_model, idb::IdbDesign* out
     }
     idb::IdbSpecialNet* output_net = getOutputSpecialNet(df_model, output_design, source_net, hierarchy_name, net_binding);
     for (idb::IdbSpecialWire* source_wire : source_net->get_wire_list()->get_wire_list()) {
-      copySpecialWire(output_design, output_net, source_wire, transform);
+      copySpecialWire(output_design, output_net->get_wire_list(), source_wire, transform);
     }
   }
 }
 
-void DefFlattener::copySpecialWire(idb::IdbDesign* output_design, idb::IdbSpecialNet* output_net, idb::IdbSpecialWire* source_wire, DFTransform transform)
+void DefFlattener::copySpecialWire(idb::IdbDesign* output_design, idb::IdbSpecialWireList* output_wires, idb::IdbSpecialWire* source_wire,
+                                   DFTransform transform)
 {
-  idb::IdbSpecialWire* output_wire = output_net->get_wire_list()->add_wire();
+  idb::IdbSpecialWire* output_wire = output_wires->add_wire();
   output_wire->set_wire_state(source_wire->get_wire_state());
   output_wire->set_shield_name(source_wire->get_shiled_name());
   for (idb::IdbSpecialWireSegment* source_segment : source_wire->segments()) {
-    idb::IdbSpecialWireSegment* output_segment = output_wire->add_segment();
-    copySpecialWireSegment(output_design, output_segment, source_segment, transform);
+    copySpecialWireSegment(output_design, output_wire, source_segment, transform);
   }
 }
 
-void DefFlattener::copySpecialWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWireSegment* output_segment, idb::IdbSpecialWireSegment* source_segment,
+void DefFlattener::copySpecialWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWire* output_wire, idb::IdbSpecialWireSegment* source_segment,
                                           DFTransform transform)
 {
-  idb::IdbLayer* output_layer = output_design->get_layout()->get_layers()->find_layer(source_segment->get_layer()->get_name());
-  output_segment->set_layer(output_layer);
-  output_segment->set_layer_status(source_segment->is_new_layer());
-  output_segment->set_route_width(source_segment->get_route_width());
-  output_segment->set_shape_type(source_segment->get_shape_type());
-  output_segment->set_style(source_segment->get_style());
+  const auto new_segment = [&] {
+    auto* segment = output_wire->add_segment();
+    if (auto* layer = source_segment->get_layer()) {
+      segment->set_layer(output_design->get_layout()->get_layers()->find_layer(layer->get_name()));
+    }
+    segment->set_layer_status(source_segment->is_new_layer());
+    segment->set_route_width(source_segment->get_route_width());
+    segment->set_shape_type(source_segment->get_shape_type());
+    segment->set_style(source_segment->get_style());
+    return segment;
+  };
+  auto* output_segment = new_segment();
+  output_segment->set_masks(source_segment->get_masks());
+  if (source_segment->is_polygon()) {
+    idb::IdbSpecialWireSegment::Polygon vertices;
+    for (const auto& point : source_segment->get_polygon()) {
+      vertices.push_back(transform.get_transformed_coordinate(point.get_x(), point.get_y()));
+    }
+    output_segment->set_polygon(std::move(vertices));
+  }
   for (idb::IdbCoordinate<int32_t>* source_point : source_segment->get_point_list()) {
     idb::IdbCoordinate<int32_t> output_point = transform.get_transformed_coordinate(source_point->get_x(), source_point->get_y());
     std::optional<int32_t> point_ext = source_segment->get_point_ext(source_point);
@@ -1483,12 +1602,47 @@ void DefFlattener::copySpecialWireSegment(idb::IdbDesign* output_design, idb::Id
     output_segment->set_delta_rect(output_rect.get_low_x(), output_rect.get_low_y(), output_rect.get_high_x(), output_rect.get_high_y());
   }
   if (source_segment->is_via()) {
+    auto* source_via = source_segment->get_via();
+    const auto transform_origin = [&](idb::IdbVia* via) {
+      const auto* point = via->get_coordinate();
+      return transform.get_transformed_coordinate(point->get_x(), point->get_y());
+    };
+    auto origin = transform_origin(source_via);
+    auto array = source_segment->get_via_array();
+    if (source_segment->get_via_list().size() > 1) {
+      // An orthogonal transform maps opposite corners to opposite corners.
+      // Use positive steps, splitting off the VIA if its new origin differs
+      // from the transformed endpoint of the preceding wire.
+      const auto opposite = transform_origin(source_segment->get_via_list().back());
+      if (transform.get_xx() == 0) {
+        std::swap(array.num_x, array.num_y);
+        std::swap(array.step_x, array.step_y);
+      }
+      array.step_x = std::abs(array.step_x);
+      array.step_y = std::abs(array.step_y);
+      const int32_t x = std::min(origin.get_x(), opposite.get_x());
+      const int32_t y = std::min(origin.get_y(), opposite.get_y());
+      if (x != origin.get_x() || y != origin.get_y()) {
+        if (output_segment->is_wire()) {
+          output_segment->set_bounding_box();
+          output_segment = new_segment();
+          output_segment->add_point(x, y);
+        } else if (output_segment->get_point_num()) {
+          output_segment->get_point_start()->set_xy(x, y);
+        } else {
+          output_segment->add_point(x, y);
+        }
+        origin.set_xy(x, y);
+      }
+    }
     output_segment->set_is_via(true);
-    idb::IdbVia* output_via = getOutputVia(output_design, source_segment->get_via());
-    idb::IdbVia* output_via_copy = output_segment->copy_via(output_via);
-    idb::IdbCoordinate<int32_t>* source_coordinate = source_segment->get_via()->get_coordinate();
-    idb::IdbCoordinate<int32_t> output_coordinate = transform.get_transformed_coordinate(source_coordinate->get_x(), source_coordinate->get_y());
-    output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
+    auto* via = output_segment->copy_via(getOutputVia(output_design, source_via));
+    via->set_coordinate(&origin);
+    via->set_mask(source_via->get_mask());
+    via->set_orient(transform.get_composed_orient(source_via->get_orient()));
+    if (!output_segment->set_via_array(array)) {
+      MJLOG.error(Loc::current(), "Transformed via array outside DEF coordinates: ", source_via->get_name());
+    }
   }
   output_segment->set_bounding_box();
 }
@@ -1583,6 +1737,8 @@ void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin
     output_segment->set_is_via(true);
     idb::IdbVia* output_via_copy = output_segment->copy_via(getOutputVia(output_design, source_via));
     output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
+    output_via_copy->set_mask(source_via->get_mask());
+    output_via_copy->set_orient(transform.get_composed_orient(source_via->get_orient()));
   }
 }
 
@@ -1604,6 +1760,8 @@ void DefFlattener::copyBoundaryPinVia(idb::IdbDesign* output_design, idb::IdbPin
     output_segment->set_is_via(true);
     idb::IdbVia* output_via_copy = output_segment->copy_via(getOutputVia(output_design, source_via));
     output_via_copy->set_coordinate(output_coordinate.get_x(), output_coordinate.get_y());
+    output_via_copy->set_mask(source_via->get_mask());
+    output_via_copy->set_orient(transform.get_composed_orient(source_via->get_orient()));
     output_segment->set_bounding_box();
   }
 }
@@ -1666,7 +1824,7 @@ idb::IdbNet* DefFlattener::getOutputRegularNet(DFModel& df_model, idb::IdbDesign
     net_binding.set_regular_net_name(source_net, output_net_name);
   }
   output_net_name = df_model.get_regular_net_union().get_root_name(output_net_name);
-  return output_design->createOrFindNet(output_net_name, source_net->get_connect_type());
+  return output_design->createOrFindNet(output_net_name, source_net->get_declared_connect_type());
 }
 
 idb::IdbSpecialNet* DefFlattener::getOutputSpecialNet(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbSpecialNet* source_net,

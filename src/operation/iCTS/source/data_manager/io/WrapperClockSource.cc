@@ -56,7 +56,9 @@ auto signalTerm(idb::IdbTerm* term) -> bool
 
 auto hasRouting(idb::IdbNet* net) -> bool
 {
-  return net != nullptr && ((net->get_wire_list() != nullptr && !net->get_wire_list()->get_wire_list().empty()) || net->has_unmodeled_def_routing());
+  return net != nullptr
+         && (net->has_special_wires() || net->has_unmodeled_def_routing()
+             || (net->get_wire_list() != nullptr && !net->get_wire_list()->get_wire_list().empty()));
 }
 
 auto pinName(idb::IdbPin& pin) -> std::string
@@ -694,12 +696,26 @@ auto Wrapper::hasPreexistingNetRouting(const std::string& name) const -> bool
   return net == nullptr || hasRouting(net);
 }
 
+auto Wrapper::hasSignalTrunk(const std::string& name) const -> bool
+{
+  auto* nets = _idb_design ? _idb_design->get_net_list() : nullptr;
+  auto* net = nets ? nets->find_net(name) : nullptr;
+  return net && !net->is_pdn() && net->has_special_wires();
+}
+
 auto Wrapper::isPreexistingRoutedNet(const std::string& name) const -> bool
 {
   if (_idb_design == nullptr || _idb_design->get_net_list() == nullptr) {
     return false;
   }
-  return hasRouting(_idb_design->get_net_list()->find_net(name));
+  auto* net = _idb_design->get_net_list()->find_net(name);
+  // An immutable trunk may receive new branches. Preserve the existing veto
+  // for unmodeled routing, fixed ordinary wires and ordinary-only routed nets.
+  if (net && !net->is_pdn() && net->has_special_wires() && !net->has_unmodeled_def_routing()) {
+    return std::ranges::any_of(net->get_wire_list()->get_wire_list(),
+                               [](auto* wire) { return !wire || wire->get_wire_statement() != idb::IdbWiringStatement::kRouted; });
+  }
+  return hasRouting(net);
 }
 
 auto Wrapper::hasPreexistingClockEditName(const std::string& instance, const std::string& net) const -> bool
@@ -734,6 +750,8 @@ auto Wrapper::hasNonPgSpecialNetConnection(const std::string& inst_name) const -
     if (pin == nullptr) {
       return false;
     }
+    if (pin->get_net() && pin->get_net()->has_special_wires())
+      return true;
     auto* special = pin->get_special_net();
     if (special == nullptr) {
       return false;

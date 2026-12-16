@@ -206,44 +206,23 @@ auto visitPinShapes(idb::IdbInstance& inst, idb::IdbPin* pin, idb::IdbTerm* term
   return done;
 }
 
-auto specialWireRect(idb::IdbSpecialWireSegment& segment) -> std::optional<ClockWireRect>
+auto appendFixedMetal(auto& wires, const auto& append) -> void
 {
-  if (segment.is_rect()) {
-    return routingRect(segment.get_delta_rect());
+  for (auto* wire : wires.get_wire_list()) {
+    if (!wire)
+      continue;
+    for (auto* segment : wire->segments()) {
+      if (!segment)
+        continue;
+      const idb::IdbRoutingGeometry geometry(segment);
+      for (const auto& [layer, rect] : geometry.rectangles()) {
+        const auto id = layerId(layer);
+        const auto bounds = routingRect(&rect);
+        if (id && bounds)
+          append(ClockWirePinMetal{*id, *bounds});
+      }
+    }
   }
-  // The DEF reader stores absolute bounds including any explicit flush extensions.
-  if (auto bounds = routingRect(segment.get_bounding_box())) {
-    return bounds;
-  }
-  if (static_cast<unsigned>(segment.get_point_num()) < 2U) {
-    return std::nullopt;
-  }
-  auto* a = segment.get_point_start();
-  auto* b = segment.get_point_second();
-  int64_t width = segment.get_route_width();
-  if (width <= 0) {
-    const auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment.get_layer());
-    width = layer == nullptr ? 0 : layer->get_width();
-  }
-  if (a == nullptr || b == nullptr || width <= 0) {
-    return std::nullopt;
-  }
-  const bool horizontal = a->get_y() == b->get_y();
-  if (!horizontal && a->get_x() != b->get_x()) {
-    return std::nullopt;
-  }
-  const auto along = [horizontal](auto* point) -> int64_t { return horizontal ? point->get_x() : point->get_y(); };
-  if (along(a) > along(b)) {
-    std::swap(a, b);
-  }
-  const auto low = along(a) - segment.get_point_ext(a).value_or(0);
-  const auto high = along(b) + segment.get_point_ext(b).value_or(0);
-  if (low >= high) {
-    return std::nullopt;
-  }
-  const int64_t across = horizontal ? a->get_y() : a->get_x();
-  const auto edge = across - width / 2;
-  return horizontal ? ClockWireRect{low, edge, high, edge + width} : ClockWireRect{edge, low, edge + width, high};
 }
 
 auto appendMacroObstructions(idb::IdbInstance& inst, const auto& append) -> void
@@ -293,12 +272,62 @@ auto copyPlacedMetal(const Point<int>& canonical, idb::IdbCoordinate<int32_t> av
   return result.empty() ? std::nullopt : std::optional{std::move(result)};
 }
 
+auto appendConnectedTrunk(idb::IdbNet& net, std::vector<ClockWirePinMetal>& access) -> void
+{
+  // Flood only from actual terminal metal. Separate path legs and RECTs
+  // require contact, while both landings of one via are connected.
+  using Index = bgi::rtree<std::pair<IndexBox, size_t>, bgi::quadratic<16>>;
+  std::map<int32_t, Index> layers;
+  std::vector<std::vector<ClockWirePinMetal>> groups;
+  const auto append = [&](const ClockWirePinMetal& metal) {
+    layers[metal.layer_id].insert({indexBox(metal.rect), groups.size() - 1});
+    groups.back().push_back(metal);
+  };
+  for (auto* wire : net.get_special_wire_list()->get_wire_list()) {
+    for (auto* segment : wire->segments()) {
+      if (auto id = layerId(segment->get_layer())) {
+        for (const auto& rect : segment->get_metal_rects()) {
+          if (auto box = routingRect(&rect)) {
+            groups.emplace_back();
+            append({*id, *box});
+          }
+        }
+      }
+      for (auto* via : segment->get_via_list()) {
+        auto bottom = via->get_bottom_layer_shape();
+        auto top = via->get_top_layer_shape();
+        groups.emplace_back();
+        appendRoutingShape({&bottom}, append);
+        appendRoutingShape({&top}, append);
+      }
+    }
+  }
+  for (size_t i = 0; i < access.size(); ++i) {
+    const auto layer = layers.find(access[i].layer_id);
+    if (layer == layers.end()) {
+      continue;
+    }
+    const auto box = indexBox(access[i].rect);
+    for (auto it = layer->second.qbegin(bgi::intersects(box)); it != layer->second.qend(); ++it) {
+      auto& group = groups[it->second];
+      access.insert(access.end(), group.begin(), group.end());
+      group.clear();
+    }
+  }
+}
+
 auto copyPlacedPin(idb::IdbPin* pin, const Point<int>& canonical) -> std::optional<std::vector<ClockWirePinMetal>>
 {
   if (pin == nullptr || pin->get_average_coordinate() == nullptr) {
     return std::nullopt;
   }
-  return copyPlacedMetal(canonical, *pin->get_average_coordinate(), [&](const auto& visit) { pin->visit_port_shapes(visit); });
+  auto result = copyPlacedMetal(canonical, *pin->get_average_coordinate(), [&](const auto& visit) { pin->visit_port_shapes(visit); });
+  // Only the placed pin can touch the fixed trunk at its original coordinates.
+  if (auto* net = pin->get_net(); result && net && net->has_special_wires()
+      && canonical.get_x() == pin->get_average_coordinate()->get_x() && canonical.get_y() == pin->get_average_coordinate()->get_y()) {
+    appendConnectedTrunk(*net, *result);
+  }
+  return result;
 }
 
 auto mergeCollinearObstructions(std::vector<ClockWireRect>& rects, bool horizontal, bool merge_touching = true) -> void
@@ -612,29 +641,7 @@ auto Wrapper::collectSpecialNetRoutingMetal() const -> const std::vector<ClockWi
     if (net == nullptr || net->get_wire_list() == nullptr) {
       continue;
     }
-    for (auto* wire : net->get_wire_list()->get_wire_list()) {
-      if (wire == nullptr) {
-        continue;
-      }
-      for (auto* segment : wire->segments()) {
-        if (segment == nullptr) {
-          continue;
-        }
-        if (!segment->is_via()) {
-          if (const auto layer = layerId(segment->get_layer())) {
-            if (const auto rect = specialWireRect(*segment)) {
-              result.push_back({*layer, *rect});
-            }
-          }
-        }
-        if (auto* via = segment->get_via(); via != nullptr && via->get_instance() != nullptr) {
-          auto bottom = via->get_bottom_layer_shape();
-          auto top = via->get_top_layer_shape();
-          appendRoutingShape({&bottom}, append);
-          appendRoutingShape({&top}, append);
-        }
-      }
-    }
+    appendFixedMetal(*net->get_wire_list(), append);
   }
   return result;
 }
@@ -747,7 +754,8 @@ auto Wrapper::queryClockBypassFixedMetal(const ClockWireTechnology& technology, 
 }
 
 auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances,
-                                         const std::unordered_set<std::string_view>* relevant_instances) const
+                                         const std::unordered_set<std::string_view>* relevant_instances,
+                                         const ClockWireTechnology* technology) const
     -> std::optional<std::vector<ClockWireFixedMetal>>
 {
   if (_idb_design == nullptr || _idb_design->get_instance_list() == nullptr || _idb_design->get_io_pin_list() == nullptr)
@@ -797,6 +805,36 @@ auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movabl
       pin->visit_port_shapes([&](const idb::IdbPin::PortShape& port) {
         appendRoutingShape(port, [&](const ClockWirePinMetal& metal) { result.push_back({pin->get_pin_name(), pin->get_net_name(), metal, {}}); });
       });
+    }
+  }
+  // The global macro/bypass slabs have no net identity. Only the physical
+  // index can exempt a clock from its own fixed trunk on every routing layer.
+  if (auto* nets = _idb_design->get_net_list()) {
+    for (auto* net : nets->get_net_list()) {
+      if (net && (net->has_special_wires() || net->get_wire_list()->get_num())) {
+        const auto add_metal = [&](ClockWirePinMetal metal) {
+          // Base-layer detours test the actual wire footprint. Upper bypasses
+          // already include spacing in their search envelope. The index uses
+          // closed boxes, so a gap exactly equal to SPACING remains legal.
+          if (technology) {
+            for (const auto idx : {technology->horizontal_layer, technology->vertical_layer}) {
+              if (idx < technology->layers.size() && technology->layers[idx].id == metal.layer_id) {
+                const auto margin = std::max(0, technology->layers[idx].spacing_dbu.value_or(0) - 1);
+                metal.rect.xmin -= margin;
+                metal.rect.ymin -= margin;
+                metal.rect.xmax += margin;
+                metal.rect.ymax += margin;
+                break;
+              }
+            }
+          }
+          result.push_back({{}, net->get_net_name(), metal, {}, true});
+        };
+        appendFixedMetal(*net->get_special_wire_list(), add_metal);
+        // Existing foreign routed nets block a candidate; the index exempts
+        // the owner when its own ordinary routing is replaced.
+        appendFixedMetal(*net->get_wire_list(), add_metal);
+      }
     }
   }
   return result;

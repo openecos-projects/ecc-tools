@@ -120,6 +120,7 @@ IdbDesign::IdbDesign(IdbLayout* layout)
   _instance_list = new IdbInstanceList(true);
   _io_pin_list = new IdbPins();
   _net_list = new IdbNetList();
+  _net_list->set_lef_rules(layout ? &layout->get_non_default_rules() : nullptr);
   _via_list = new IdbVias();
   _blockage_list = new IdbBlockageList();
   _slot_list = new IdbSlotList();
@@ -706,10 +707,32 @@ bool IdbDesign::mergeNetInto(const std::string& target_net_name, const std::stri
   }
 
   if (move_wires && target_net->get_wire_list() != nullptr && source_net->get_wire_list() != nullptr) {
-    auto& target_wires = target_net->get_wire_list()->get_wire_list();
+    const auto& source_rule = source_net->get_non_default_rule_name();
+    if (target_net->get_non_default_rule_name().empty() && !source_rule.empty()) {
+      for (auto* wire : target_net->get_wire_list()->get_wire_list()) {
+        wire->preserve_rule_on_move("", source_rule);
+      }
+      target_net->set_non_default_rule_name(source_rule);
+    }
     auto& source_wires = source_net->get_wire_list()->get_wire_list();
-    target_wires.insert(target_wires.end(), source_wires.begin(), source_wires.end());
+    for (auto* wire : source_wires) {
+      wire->preserve_rule_on_move(source_rule, target_net->get_non_default_rule_name());
+      target_net->get_wire_list()->add_wire(wire);
+    }
     source_wires.clear();
+    auto& target_special = target_net->get_special_wire_list()->get_wire_list();
+    auto& source_special = source_net->get_special_wire_list()->get_wire_list();
+    target_special.insert(target_special.end(), source_special.begin(), source_special.end());
+    source_special.clear();
+    for (const auto& pattern : source_net->get_special_pin_patterns()) {
+      target_net->add_special_pin_pattern(pattern);
+    }
+    if (source_net->has_regular_def_section()) {
+      target_net->set_has_regular_def_section();
+    }
+    if (source_net->has_special_def_section()) {
+      target_net->set_has_special_def_section();
+    }
   }
 
   return removeNetSafe(source_net_name);

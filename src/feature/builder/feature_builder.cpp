@@ -249,44 +249,28 @@ SummaryLayers FeatureBuilder::buildSummaryLayers()
   double wire_total = 0;
   uint64_t via_total = 0;
   for (auto net : idb_design->get_net_list()->get_net_list()) {
-    for (auto wire : net->get_wire_list()->get_wire_list()) {
-      for (auto segment : wire->get_segment_list()) {
-        if (segment->is_wire()) {
-          int order = segment->get_layer()->get_order();
-          routing_layer_map[order].wire_num += 1;
-          routing_layer_map[order].wire_len += ((double) segment->length()) / dbu;
-
-          wire_total += ((double) segment->length()) / dbu;
-        }
-
-        if (segment->is_rect()) {
-          int order = segment->get_layer()->get_order();
-          routing_layer_map[order].patch_num += 1;
-          routing_layer_map[order].wire_len += ((double) segment->length()) / dbu;
-
-          wire_total += ((double) segment->length()) / dbu;
-        }
-
-        if (segment->is_via()) {
-          auto via_list = segment->get_via_list();
-          for (auto via : via_list) {
-            auto layer_shape = via->get_cut_layer_shape();
-
-            int order = layer_shape.get_layer()->get_order();
-            cut_layer_map[order].via_num += 1;
-
-            via_total += 1;
-          }
+    net->for_each_segment([&](auto* segment) {
+      if (auto* layer = segment->get_layer(); layer && (segment->is_wire() || segment->is_rect())) {
+        auto& stats = routing_layer_map[layer->get_order()];
+        stats.wire_num += segment->is_wire();
+        stats.patch_num += segment->is_rect();
+        const double length = static_cast<double>(segment->length()) / dbu;
+        stats.wire_len += length;
+        wire_total += length;
+      }
+      for (auto* via : segment->get_via_list()) {
+        if (auto* layer = via ? via->get_cut_layer_shape().get_layer() : nullptr) {
+          ++cut_layer_map[layer->get_order()].via_num;
+          ++via_total;
         }
       }
-    }
+    });
   }
 
   for (auto special_net : idb_design->get_special_net_list()->get_net_list()) {
     for (auto special_wire : special_net->get_wire_list()->get_wire_list()) {
       for (auto special_segment : special_wire->segments()) {
-        if (special_segment->is_via()) {
-          auto via = special_segment->get_via();
+        for (auto* via : special_segment->get_via_list()) {
           if (via == nullptr) {
             ECCLOG.warn(ecc::Loc::current(), "Skip malformed special via segment on net ", special_net->get_net_name(),
                         ": missing via object.");

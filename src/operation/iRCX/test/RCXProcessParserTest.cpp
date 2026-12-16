@@ -1,3 +1,5 @@
+#include "support/TestSupport.hpp"
+
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -13,10 +15,8 @@
 #include "ProcessReader.hpp"
 
 namespace {
-void require(bool condition, const std::string& message)
-{
-  if (!condition) throw std::runtime_error(message);
-}
+using ircx::test::require;
+
 void near(double actual, double expected)
 {
   require(std::isfinite(actual) && std::abs(actual - expected) < 1e-10, "unexpected normalized value");
@@ -58,7 +58,7 @@ int main(int argc, char** argv)
     }
     return failures ? 1 : 0;
   }
-  using Test = std::pair<std::string, std::function<void()>>;
+  using Test = ircx::test::TestCase;
   const std::vector<Test> tests{
       {"file read errors return diagnostics without exceptions",
        [] {
@@ -286,12 +286,14 @@ int main(int argc, char** argv)
       {"ITF layer metadata and density settings do not prevent loading",
        [] {
          auto model = parse(
-             "USE_SI_DENSITY=YES CONDUCTOR G1 {LAYER_TYPE=GATE THICKNESS=.1 RPSQ=4 GATE_TO_CONTACT_SMIN=.05}"
+             "USE_SI_DENSITY=YES CONDUCTOR G1 {LAYER_TYPE=GATE THICKNESS=.1 RPSQ=4 GATE_TO_CONTACT_SMIN=.05 SMIN=.06}"
              "CONDUCTOR D1 {LAYER_TYPE=DIFFUSION THICKNESS=.2 RPSQ=5}");
          require(model.conductors.size() == 2, "device conductor lost");
          require(model.use_si_density == true, "density setting lost");
          require(model.conductors[0].get_layer_type() == "GATE" && model.conductors[1].get_layer_type() == "DIFFUSION", "layer types lost");
          near(model.conductors[0].get_sheet_resistance(), 4);
+         near(model.conductors[0].get_min_spacing(), .06);
+         near(model.conductors[1].get_min_spacing(), 0);
          rejected("USE_SI_DENSITY=MAYBE CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12}", "invalid_value");
          rejected("USE_SI_DENSITY=YES USE_SI_DENSITY=NO CONDUCTOR M1 {THICKNESS=.1 RPSQ=.12}", "duplicate_field");
        }},
@@ -420,11 +422,10 @@ int main(int argc, char** argv)
        }},
       {"file extension does not select syntax",
        [] {
-         auto directory = (std::filesystem::temp_directory_path() / "ircx-parser-XXXXXX").string();
-         require(mkdtemp(directory.data()) != nullptr, "cannot create fixture directory");
+         const ircx::test::TemporaryDirectory directory("ircx-parser");
          for (const auto& input : {"metal M1 { Thickness .2 Resistance .12 }", "CONDUCTOR M1 { THICKNESS=.2 RPSQ=.12 }"}) {
            for (const auto& filename : {"process.itf", "process.tech", "process.txt", "process"}) {
-             const auto path = std::filesystem::path(directory) / filename;
+             const auto path = directory.path() / filename;
              { std::ofstream stream(path);
                stream << input;
              }
@@ -432,7 +433,6 @@ int main(int argc, char** argv)
              require(static_cast<bool>(result), "extension selected wrong parser");
            }
          }
-         std::filesystem::remove_all(directory);
        }},
       {"diagnostics retain source positions after BOM",
        [] {
@@ -503,10 +503,5 @@ int main(int argc, char** argv)
          near(parse("metal M1 { Thickness .2 Resistance .12 }").conductors[0].get_sheet_resistance(), .12);
        }},
   };
-  int failures = 0;
-  for (const auto& [name, test] : tests) {
-    try { test(); std::cout << "PASS: " << name << '\n'; }
-    catch (const std::exception& e) { ++failures; std::cerr << "FAIL: " << name << ": " << e.what() << '\n'; }
-  }
-  return failures ? 1 : 0;
+  return ircx::test::runTests(tests);
 }

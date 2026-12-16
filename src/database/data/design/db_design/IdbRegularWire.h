@@ -67,6 +67,10 @@ using std::vector;
 #define _POINT_START_ 0
 #define _POINT_SECOND_ 1
 #define _POINT_MAX_ 2
+class IdbNet;
+struct IdbNonDefaultRule;
+struct IdbNonDefaultLayer;
+
 class IdbRegularWireSegment
 {
  public:
@@ -77,7 +81,28 @@ class IdbRegularWireSegment
   const bool is_new_layer() { return _is_new_layer; }
   const string get_layer_name() const { return _layer_name; }
   IdbLayer* get_layer() { return _layer; }
-  //  const int32_t get_route_width() const {return _route_width;}
+  // The regular DEF reader starts a new segment for each edge and RECT.
+  int32_t get_mask() const { return _mask; }
+  void set_mask(int32_t mask) { _mask = mask; }
+  bool is_taper() const { return _is_taper; }
+  const string& get_taper_rule_name() const { return _taper_rule_name; }
+  void set_taper(bool taper = true)
+  {
+    _is_taper = taper;
+    if (taper) {
+      _taper_rule_name.clear();
+    }
+  }
+  void set_taper_rule_name(const string& name)
+  {
+    _taper_rule_name = name;
+    _is_taper = false;
+  }
+  const IdbNonDefaultRule* get_effective_rule() const;
+  const IdbNonDefaultLayer* get_effective_layer_rule() const;
+  int32_t get_effective_width() const;
+  int32_t get_default_extension() const;
+  int32_t get_effective_extension(IdbCoordinate<int32_t>* point);
   //  const IdbWireShapeType get_shape_type() const {return _shape_type;}
   //  const int32_t get_style() const {return _style;}
   vector<IdbCoordinate<int32_t>*>& get_point_list() { return _point_list; }
@@ -89,10 +114,22 @@ class IdbRegularWireSegment
   const bool is_wire() { return _point_list.size() >= _POINT_MAX_ ? true : false; }
   const bool is_via() { return _is_via; }
   vector<IdbVia*>& get_via_list() { return _via_list; }
+  bool is_manual_edit() const { return _manual_edit; }
+  void set_manual_edit(bool value = true) { _manual_edit = value; }
   const bool is_rect() { return _is_rect; }
   IdbRect* get_delta_rect() { return _delta_rect; }
   IdbRect get_segment_rect();
-  IdbRect get_wire_rect();
+  IdbRect get_wire_rect(size_t edge = 0);
+  // A VIRTUAL point suppresses the edge leading to it, not the following edge.
+  template <class Visitor>
+  void for_each_wire_rect(Visitor&& visit)
+  {
+    for (size_t i = 1; i < _point_list.size(); ++i) {
+      if (_point_list[i - 1] && _point_list[i] && !is_virtual(_point_list[i])) {
+        visit(i - 1, get_wire_rect(i - 1));
+      }
+    }
+  }
   std::optional<int32_t> get_point_ext(IdbCoordinate<int32_t>* point);
 
   // setter
@@ -121,9 +158,15 @@ class IdbRegularWireSegment
   bool isIntersection(IdbRegularWireSegment* segment);
 
  private:
+  friend class IdbRegularWire;
+  const IdbNet* _net = nullptr;
+  int32_t _mask = 0;
+  bool _is_taper = false;
+  string _taper_rule_name;
   bool _is_new_layer;
   bool _is_via;
   bool _is_rect;
+  bool _manual_edit = false;
 
   string _layer_name;
   IdbLayer* _layer;
@@ -156,6 +199,7 @@ class IdbRegularWire
 
   // getter
   vector<IdbRegularWireSegment*>& get_segment_list() { return _segment_list; }
+  const vector<IdbRegularWireSegment*>& segments() const { return _segment_list; }
   int32_t get_num() { return _segment_list.size(); }
   uint get_via_num();
   uint64_t get_wire_num()
@@ -197,9 +241,14 @@ class IdbRegularWire
   // operator
   void init(int32_t size) { _segment_list.reserve(size); }
   void clear_segment();
+  void preserve_rule_on_move(const string& source_rule, const string& target_rule);
+  bool is_fixed() const { return _wire_state == IdbWiringStatement::kFixed || _wire_state == IdbWiringStatement::kCover; }
   uint64_t wireLength();
 
  private:
+  friend class IdbRegularWireList;
+  void bind_net(const IdbNet* net);
+  const IdbNet* _net = nullptr;
   IdbWiringStatement _wire_state;
   string _shiled_name;
   vector<IdbRegularWireSegment*> _segment_list;
@@ -208,12 +257,13 @@ class IdbRegularWire
 class IdbRegularWireList
 {
  public:
-  IdbRegularWireList();
+  explicit IdbRegularWireList(const IdbNet* net = nullptr) : _net(net) {}
   ~IdbRegularWireList();
 
   // getter
   vector<IdbRegularWire*>& get_wire_list() { return _wire_list; }
   int32_t get_num() { return _wire_list.size(); }
+  bool has_fixed_wire() const;
   IdbRegularWire* find_wire(size_t index) { return _wire_list.size() > index ? _wire_list.at(index) : nullptr; }
 
   // setter
@@ -226,6 +276,7 @@ class IdbRegularWireList
   uint64_t wireLength();
 
  private:
+  const IdbNet* _net;
   vector<IdbRegularWire*> _wire_list;
 };
 

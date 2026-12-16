@@ -35,12 +35,6 @@ namespace icts {
 using FluteCoordinate = std::pair<Flute::DTYPE, Flute::DTYPE>;
 inline constexpr auto kNoFluteNode = std::numeric_limits<std::size_t>::max();
 
-inline void InitializeFlute()
-{
-  static std::once_flag initialized;
-  std::call_once(initialized, Flute::readLUT);
-}
-
 namespace detail {
 
 struct FluteNode
@@ -99,7 +93,7 @@ auto VisitRootedFluteTree(std::span<const FluteCoordinate> terminals, bool inclu
     }
   }
   const auto unique_terminals = nodes.size();
-  InitializeFlute();
+  Flute::LutLease lease;
   const auto tree = Flute::flute(static_cast<int>(terminals.size()), x.data(), y.data(), FLUTE_ACCURACY);
   for (int i = 0; i < 2 * tree.deg - 2; ++i) {
     const auto& from = tree.branch[i];

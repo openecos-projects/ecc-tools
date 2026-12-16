@@ -777,6 +777,54 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
     return candidates[lhs].instance_name < candidates[rhs].instance_name;
   });
 
+  struct RoutingSnapshot
+  {
+    std::vector<idb::IdbRegularWire*> regular;
+    std::string rule_name;
+    std::vector<std::pair<idb::IdbRegularWireSegment*, bool>> inherited;
+    std::vector<idb::IdbSpecialWire*> special;
+    std::vector<std::string> patterns;
+    bool regular_section;
+    bool special_section;
+
+    void capture(idb::IdbNet* net)
+    {
+      regular = net->get_wire_list()->get_wire_list();
+      rule_name = net->get_non_default_rule_name();
+      for (auto* wire : regular) {
+        for (auto* segment : wire->get_segment_list()) {
+          if (segment->get_taper_rule_name().empty()) {
+            inherited.emplace_back(segment, segment->is_taper());
+          }
+        }
+      }
+      special = net->get_special_wire_list()->get_wire_list();
+      patterns = net->get_special_pin_patterns();
+      regular_section = net->has_regular_def_section();
+      special_section = net->has_special_def_section();
+    }
+
+    void restore(idb::IdbNet* net) const
+    {
+      net->set_non_default_rule_name(rule_name);
+      net->get_wire_list()->get_wire_list().clear();
+      for (auto* wire : regular) {
+        net->get_wire_list()->add_wire(wire);
+      }
+      for (auto [segment, taper] : inherited) {
+        segment->set_taper_rule_name("");
+        segment->set_taper(taper);
+      }
+      net->get_special_wire_list()->get_wire_list() = special;
+      net->clear_special_pin_patterns();
+      for (const auto& pattern : patterns) {
+        net->add_special_pin_pattern(pattern);
+      }
+      net->set_has_regular_def_section(regular_section);
+      net->set_has_special_def_section(special_section);
+    }
+  };
+
   struct Removed
   {
     std::string instance_name;
@@ -799,8 +847,8 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
     // rollback recreates the instance and obtains fresh pin objects instead.
     std::vector<PinRef> input_pins;
     std::vector<PinRef> output_pins;
-    std::vector<idb::IdbRegularWire*> input_wires;
-    std::vector<idb::IdbRegularWire*> output_wires;
+    RoutingSnapshot input_wires;
+    RoutingSnapshot output_wires;
     bool instance_removed = false;
   };
   std::vector<Removed> removed;
@@ -848,10 +896,8 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
       }
       rollback_ok = _design->connectPinToNet(input_pin, input_net) && rollback_ok;
       rollback_ok = _design->connectPinToNet(output_pin, output_net) && rollback_ok;
-      auto& input_wires = input_net->get_wire_list()->get_wire_list();
-      auto& output_wires = output_net->get_wire_list()->get_wire_list();
-      input_wires = it->input_wires;
-      output_wires = it->output_wires;
+      it->input_wires.restore(input_net);
+      it->output_wires.restore(output_net);
     }
     return rollback_ok;
   };
@@ -889,8 +935,8 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
     record.orient = candidate.orient;
     record.x = candidate.x;
     record.y = candidate.y;
-    record.input_connect_type = input_net->get_connect_type();
-    record.output_connect_type = output_net->get_connect_type();
+    record.input_connect_type = input_net->get_declared_connect_type();
+    record.output_connect_type = output_net->get_declared_connect_type();
     for (auto* pin : input_net->get_instance_pin_list()->get_pin_list()) {
       if (pin != input_pin) {
         record.input_pins.push_back(make_pin_ref(pin));
@@ -907,8 +953,8 @@ py::dict PyPlaceDB::applyBufferRemovals(const py::list& actions)
     for (auto* pin : output_net->get_io_pins()->get_pin_list()) {
       record.output_pins.push_back(make_pin_ref(pin));
     }
-    record.input_wires = input_net->get_wire_list()->get_wire_list();
-    record.output_wires = output_net->get_wire_list()->get_wire_list();
+    record.input_wires.capture(input_net);
+    record.output_wires.capture(output_net);
     // OpenROAD preserves an output-port net when it removes a buffer from an
     // ordinary input net.  If both sides carry ports, keep the input side as
     // the conservative survivor, matching its feedthrough handling.

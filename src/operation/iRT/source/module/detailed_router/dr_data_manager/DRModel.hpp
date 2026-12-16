@@ -116,6 +116,7 @@ class DRModel
   bool get_clean_multi_ap_active() const { return _clean_multi_ap_active; }
   int32_t get_iter() const { return _iter; }
   DRIterParam& get_dr_iter_param() { return _dr_iter_param; }
+  const DRIterParam& get_dr_iter_param() const { return _dr_iter_param; }
   GridMap<DRBox>& get_dr_box_map() { return _dr_box_map; }
   std::vector<std::vector<DRBoxId>>& get_dr_box_id_list_list() { return _dr_box_id_list_list; }
   std::vector<int32_t>& get_gcell_x_box_idx_list() { return _gcell_x_box_idx_list; }

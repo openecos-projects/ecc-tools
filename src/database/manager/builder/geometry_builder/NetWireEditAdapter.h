@@ -9,6 +9,9 @@ class IdbDesign;
 
 namespace ecc::geometry {
 
+// Keep paths stable when the router replaces all ordinary wires on the same owner.
+inline constexpr uint32_t kSpecialWirePathBit = 1U << 31U;
+
 class NetWireEditAdapter
 {
  public:

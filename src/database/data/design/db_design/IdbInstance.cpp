@@ -462,7 +462,8 @@ void IdbInstance::visit_obs_shapes(const std::function<void(const IdbPin::PortSh
   } else if (_has_obs_geometry && _cell_master != nullptr) {
     for (auto* obs : _cell_master->get_obs_list()) {
       for (auto* layer : obs->get_obs_layer_list()) {
-        visit({layer->get_shape(), &_coordinate, _orient, _cell_master->get_width(), _cell_master->get_height()});
+        visit({layer->get_shape(), &_coordinate, _orient, static_cast<int32_t>(_cell_master->get_width()),
+               static_cast<int32_t>(_cell_master->get_height())});
       }
     }
   }

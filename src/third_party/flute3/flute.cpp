@@ -40,6 +40,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -94,8 +95,8 @@ typedef struct csoln*** LUT_TYPE;
 typedef int** NUMSOLN_TYPE;
 
 // Dynamically allocate LUTs.
-LUT_TYPE LUT;
-NUMSOLN_TYPE numsoln;
+LUT_TYPE LUT = nullptr;
+NUMSOLN_TYPE numsoln = nullptr;
 
 struct point
 {
@@ -214,12 +215,6 @@ static void initLUT(int to_d, LUT_TYPE LUT, NUMSOLN_TYPE numsoln);
 static std::string base64_decode(std::string const& encoded_string);
 static void checkLUT(LUT_TYPE LUT1, NUMSOLN_TYPE numsoln1, LUT_TYPE LUT2, NUMSOLN_TYPE numsoln2);
 
-// LUTs are initialized to this order at startup.
-// Callers hold a lease for the duration of routing. Fully initialize the
-// tables before publishing the first lease so routing only reads them.
-static std::mutex lut_mutex;
-static size_t lut_users = 0;
-
 // Use flute LUT file reader.
 #define LUT_FILE 1
 // Init LUTs from base64 encoded string variables.
@@ -236,73 +231,122 @@ static size_t lut_users = 0;
 extern std::string post9;
 extern std::string powv9;
 
-void readLUT()
+static std::mutex lut_mutex;
+static std::condition_variable lut_idle;
+static unsigned lut_readers = 0;
+
+static void readLUTLocked()
 {
-  const std::lock_guard<std::mutex> lock(lut_mutex);
-  if (lut_users != 0) {
-    ++lut_users;
+  if (LUT != nullptr) {
     return;
   }
-  makeLUT(LUT, numsoln);
+  LUT_TYPE next_lut = nullptr;
+  NUMSOLN_TYPE next_numsoln = nullptr;
+  try {
+    makeLUT(next_lut, next_numsoln);
 
 #if LUT_SOURCE == LUT_FILE
-  readLUTfiles(LUT, numsoln);
+    readLUTfiles(next_lut, next_numsoln);
 
 #elif LUT_SOURCE == LUT_VAR
-  initLUT(FLUTE_D, LUT, numsoln);
+    initLUT(FLUTE_D, next_lut, next_numsoln);
 
 #elif LUT_SOURCE == LUT_VAR_CHECK
-  readLUTfiles(LUT, numsoln);
-  // Temporaries to compare to file results.
-  LUT_TYPE LUT_;
-  NUMSOLN_TYPE numsoln_;
-  makeLUT(LUT_, numsoln_);
-  initLUT(FLUTE_D, LUT_, numsoln_);
-  checkLUT(LUT, numsoln, LUT_, numsoln_);
+    readLUTfiles(next_lut, next_numsoln);
+    // Temporaries to compare to file results.
+    LUT_TYPE LUT_ = nullptr;
+    NUMSOLN_TYPE numsoln_ = nullptr;
+    makeLUT(LUT_, numsoln_);
+    initLUT(FLUTE_D, LUT_, numsoln_);
+    checkLUT(next_lut, next_numsoln, LUT_, numsoln_);
 #endif
-  ++lut_users;
+  } catch (...) {
+    if (next_lut != nullptr || next_numsoln != nullptr) {
+      deleteLUT(next_lut, next_numsoln);
+    }
+    throw;
+  }
+  LUT = next_lut;
+  numsoln = next_numsoln;
 }
 
-static void makeLUT(LUT_TYPE& LUT, NUMSOLN_TYPE& numsoln)
+void readLUT()
 {
-  LUT = new struct csoln**[FLUTE_D + 1];
-  numsoln = new int*[FLUTE_D + 1];
-  for (int d = 4; d <= FLUTE_D; d++) {
-    LUT[d] = new struct csoln*[MGROUP];
-    for (int k = 0; k < MGROUP; k++) {
-      LUT[d][k] = nullptr;
-    }
-    numsoln[d] = new int[MGROUP];
+  std::lock_guard<std::mutex> lock(lut_mutex);
+  readLUTLocked();
+}
+
+LutLease::LutLease()
+{
+  std::lock_guard<std::mutex> lock(lut_mutex);
+  readLUTLocked();
+  ++lut_readers;
+}
+
+LutLease::~LutLease()
+{
+  std::lock_guard<std::mutex> lock(lut_mutex);
+  if (--lut_readers == 0) {
+    lut_idle.notify_all();
   }
 }
 
-void deleteLUT()
+static void
+makeLUT(LUT_TYPE &LUT,
+	NUMSOLN_TYPE &numsoln)
 {
-  const std::lock_guard<std::mutex> lock(lut_mutex);
-  if (lut_users != 0 && --lut_users == 0)
-    deleteLUT(LUT, numsoln);
+  LUT = new struct csoln**[FLUTE_D + 1]();
+  numsoln = new int*[FLUTE_D + 1]();
+  for (int d = 4; d <= FLUTE_D; d++) {
+    LUT[d] = new struct csoln*[MGROUP]();
+    numsoln[d] = new int[MGROUP]();
+  }
 }
 
-static void deleteLUT(LUT_TYPE& LUT, NUMSOLN_TYPE& numsoln)
+void
+deleteLUT()
+{
+  std::unique_lock<std::mutex> lock(lut_mutex);
+  lut_idle.wait(lock, [] { return lut_readers == 0; });
+  if (LUT == nullptr) {
+    return;
+  }
+  deleteLUT(LUT, numsoln);
+  LUT = nullptr;
+  numsoln = nullptr;
+}
+
+static void
+deleteLUT(LUT_TYPE &LUT,
+	  NUMSOLN_TYPE &numsoln)
 {
   std::set<struct csoln*> ref_set;
-  for (int d = 4; d <= FLUTE_D; d++) {
-    for (int k = 0; k < MGROUP; k++) {
-      if (LUT[d][k] != nullptr) {
-        ref_set.insert(LUT[d][k]);
+  if (LUT != nullptr) {
+    for (int d = 4; d <= FLUTE_D; d++) {
+      if (LUT[d] == nullptr) {
+        continue;
+      }
+      for (int k = 0; k < MGROUP; k++) {
+        if (LUT[d][k] != nullptr) {
+          ref_set.insert(LUT[d][k]);
+        }
       }
     }
   }
   for (struct csoln* ref : ref_set) {
-    delete[] ref;
+    delete [] ref;
   }
 
   for (int d = 4; d <= FLUTE_D; d++) {
-    delete[] LUT[d];
-    delete[] numsoln[d];
+    if (LUT != nullptr) {
+      delete[] LUT[d];
+    }
+    if (numsoln != nullptr) {
+      delete[] numsoln[d];
+    }
   }
-  delete[] numsoln;
-  delete[] LUT;
+  delete [] numsoln;
+  delete [] LUT;
 }
 
 static unsigned char charNum(unsigned char c)

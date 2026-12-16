@@ -120,12 +120,7 @@ void IdbBuilder::log()
   logModule("IO Pins : ", design->get_io_pin_list()->get_pin_num());
   logModule("Vias : ", design->get_via_list()->get_num_via());
   logModule("Nets : ", design->get_net_list()->get_num());
-  int32_t segment_number = 0;
-  for (IdbNet* net : design->get_net_list()->get_net_list()) {
-    for (IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
-      segment_number += wire->get_num();
-    }
-  }
+  auto segment_number = design->get_net_list()->get_segment_num();
   logNumber("Nets segment : ", segment_number);
   logModule("Special Nets : ", design->get_special_net_list()->get_num());
   segment_number = 0;

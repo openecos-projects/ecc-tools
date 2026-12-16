@@ -73,8 +73,7 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryTable()
   auto idb_core_box = idb_layout->get_core()->get_bounding_box();
   auto core_width = ((double) idb_core_box->get_width()) / dbu;
   auto core_height = ((double) idb_core_box->get_height()) / dbu;
-  *tbl << "CORE Area ( um^2 )" << ReportBase::format("%f = %03f * %03f", core_width * core_height, core_width, core_height)
-       << TABLE_ENDLINE;
+  *tbl << "CORE Area ( um^2 )" << ReportBase::format("%f = %03f * %03f", core_width * core_height, core_width, core_height) << TABLE_ENDLINE;
   *tbl << "CORE Usage" << ReportBase::format("%f", dmInst->coreUtilization()) << TABLE_ENDLINE;
 
   *tbl << TABLE_SKIP << TABLE_SKIP << TABLE_ENDLINE;
@@ -226,7 +225,9 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryLayers()
                                           "Net - Patch Number",
                                           "Special Net - Wire Length",
                                           "Special Net - Wire Number",
-                                          "Special Net - Via Number"};
+                                          "Special Net - Via Number",
+                                          "Net - Metal Rect Area Sum (dbu^2)",
+                                          "Special Net - Metal Rect Area Sum (dbu^2)"};
   auto tbl = std::make_shared<ecc::ReportTable>("Summary - Layer", header_list, static_cast<int>(ReportDBType::kSummaryLayer));
 
   auto idb_design = dmInst->get_idb_design();
@@ -248,61 +249,41 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryLayers()
     layer_specialnet_value_list.push_back(layer_value);
   }
 
-  for (auto net : idb_design->get_net_list()->get_net_list()) {
-    for (auto wire : net->get_wire_list()->get_wire_list()) {
-      for (auto segment : wire->get_segment_list()) {
-        size_t order = segment->get_layer()->get_order();
-        if (order >= layer_net_value_list.size()) {
-          continue;
-        }
-
-        if (segment->is_wire()) {
-          layer_net_value_list[order].seg_num += 1;
-          layer_net_value_list[order].wire_num += 1;
-          layer_net_value_list[order].wire_len += segment->length();
-        }
-
-        if (segment->is_rect()) {
-          layer_net_value_list[order].seg_num += 1;
-          layer_net_value_list[order].patch_num += 1;
-          layer_net_value_list[order].wire_len += segment->length();
-        }
-
-        if (segment->is_via()) {
-          auto via_list = segment->get_via_list();
-          for (auto via : via_list) {
-            auto layer_shape = via->get_cut_layer_shape();
-
-            order = layer_shape.get_layer()->get_order();
-            layer_net_value_list[order].seg_num += 1;
-            layer_net_value_list[order].via_num += 1;
-          }
+  auto record_segment = [](auto& values, auto* segment) {
+    const idb::IdbRoutingGeometry geometry(segment);
+    for (const auto& [layer, rect] : geometry.rectangles()) {
+      const size_t order = layer->get_order();
+      if (order < values.size()) {
+        values[order].metal_rect_area += rect.get_area();
+      }
+    }
+    if (auto* layer = segment->get_layer(); layer && (segment->is_wire() || segment->is_rect())) {
+      const size_t order = layer->get_order();
+      if (order < values.size()) {
+        auto& value = values[order];
+        ++value.seg_num;
+        value.wire_num += segment->is_wire();
+        value.patch_num += segment->is_rect();
+        value.wire_len += segment->length();
+      }
+    }
+    for (auto* via : segment->get_via_list()) {
+      if (auto* layer = via ? via->get_cut_layer_shape().get_layer() : nullptr) {
+        const size_t order = layer->get_order();
+        if (order < values.size()) {
+          ++values[order].seg_num;
+          ++values[order].via_num;
         }
       }
     }
+  };
+  for (auto* net : idb_design->get_net_list()->get_net_list()) {
+    net->for_each_segment([&](auto* segment) { record_segment(layer_net_value_list, segment); });
   }
-
-  for (auto special_net : idb_design->get_special_net_list()->get_net_list()) {
-    for (auto special_wire : special_net->get_wire_list()->get_wire_list()) {
-      for (auto special_segment : special_wire->segments()) {
-        size_t order = special_segment->get_layer()->get_order();
-        if (order < 0 || order >= layer_specialnet_value_list.size()) {
-          continue;
-        }
-
-        if (special_segment->is_line()) {
-          layer_specialnet_value_list[order].seg_num += 1;
-          layer_specialnet_value_list[order].wire_num += 1;
-          layer_specialnet_value_list[order].wire_len += special_segment->length();
-        }
-
-        if (special_segment->is_via()) {
-          auto via = special_segment->get_via();
-          auto layer_shape = via->get_cut_layer_shape();
-          order = layer_shape.get_layer()->get_order();
-          layer_specialnet_value_list[order].seg_num += 1;
-          layer_specialnet_value_list[order].via_num += 1;
-        }
+  for (auto* net : idb_design->get_special_net_list()->get_net_list()) {
+    for (auto* wire : net->get_wire_list()->get_wire_list()) {
+      for (auto* segment : wire->segments()) {
+        record_segment(layer_specialnet_value_list, segment);
       }
     }
   }
@@ -312,9 +293,9 @@ std::shared_ptr<ecc::ReportTable> ReportDB::createSummaryLayers()
   for (int i = 0; i < layer_num; i++) {
     auto net_value = layer_net_value_list[i];
     auto special_net_value = layer_specialnet_value_list[i];
-    *tbl << net_value.layer_name << net_value.wire_len << ((double) net_value.wire_len) / nets_len_all << net_value.wire_num
-         << net_value.via_num << net_value.patch_num << special_net_value.wire_len << special_net_value.wire_num
-         << special_net_value.via_num << TABLE_ENDLINE;
+    *tbl << net_value.layer_name << net_value.wire_len << (nets_len_all ? static_cast<double>(net_value.wire_len) / nets_len_all : 0.0)
+         << net_value.wire_num << net_value.via_num << net_value.patch_num << special_net_value.wire_len << special_net_value.wire_num
+         << special_net_value.via_num << net_value.metal_rect_area << special_net_value.metal_rect_area << TABLE_ENDLINE;
   }
   return tbl;
 }

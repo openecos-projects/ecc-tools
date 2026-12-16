@@ -54,18 +54,14 @@ Gds2JsonWrite::~Gds2JsonWrite()
 {
 }
 
-void set_discard(string option)
+void set_discard(const string& option)
 {
+  discard.clear();
   std::istringstream iss(option);
   std::string element;
-
   while (std::getline(iss, element, '/')) {
     discard.push_back(element);
   }
-
-  // for (const auto& ele : discard) {
-  //     ECCLOG.info(ecc::Loc::current(), ele);
-  // }
 }
 
 bool Gds2JsonWrite::writeDb(const char* file, string option)
@@ -112,6 +108,8 @@ std::map<string, int> activated_layers;
 
 void Gds2JsonWrite::activate_layer(IdbLayers* layer_list)
 {
+  // The layer names and filter options belong to the current export only.
+  activated_layers.clear();
   for (auto element : discard) {
     if (element == "met") {
       for (unsigned int i = 0; i < layer_list->get_layers().size(); i++) {
@@ -386,16 +384,17 @@ int32_t Gds2JsonWrite::write_track_grid()
   return kDbSuccess;
 }
 
-void Gds2JsonWrite::packLayerShape(JsonStruct* json_struct, IdbLayerShape* layer_shape)
+void Gds2JsonWrite::packLayerShape(JsonStruct* json_struct, IdbLayerShape* layer_shape, int32_t mask)
 {
   for (auto rect : layer_shape->get_rect_list()) {
-    packRect(json_struct, rect, layer_shape->get_layer());
+    packRect(json_struct, rect, layer_shape->get_layer(), mask);
   }
 }
 
-void Gds2JsonWrite::packRect(JsonStruct* json_struct, IdbRect* rect, int32_t layer_id)
+void Gds2JsonWrite::packRect(JsonStruct* json_struct, IdbRect* rect, int32_t layer_id, int32_t mask)
 {
   JsonBox box;
+  box.set_mask(mask);
   box.add_coord(transDB2Unit(rect->get_low_x()), transDB2Unit(rect->get_low_y()));
   box.add_coord(transDB2Unit(rect->get_high_x()), transDB2Unit(rect->get_low_y()));
   box.add_coord(transDB2Unit(rect->get_high_x()), transDB2Unit(rect->get_high_y()));
@@ -405,12 +404,12 @@ void Gds2JsonWrite::packRect(JsonStruct* json_struct, IdbRect* rect, int32_t lay
   json_struct->add_element(box);
 }
 
-void Gds2JsonWrite::packRect(JsonStruct* json_struct, IdbRect* rect, IdbLayer* layer)
+void Gds2JsonWrite::packRect(JsonStruct* json_struct, IdbRect* rect, IdbLayer* layer, int32_t mask)
 {
   IdbLayout* layout = _def_service->get_layout();
   auto layer_list = layout->get_layers();
   int32_t order = layer == nullptr ? layer_list->get_bottom_routing_layer()->get_order() : layer->get_order();
-  packRect(json_struct, rect, order);
+  packRect(json_struct, rect, order, mask);
 }
 
 void Gds2JsonWrite::packRect(JsonStruct* json_struct, int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y, IdbLayer* layer)
@@ -432,22 +431,22 @@ void Gds2JsonWrite::packVia(JsonStruct* json_struct, IdbVia* via)
 {
   /// top
   auto top_layer_shape = via->get_top_layer_shape();
-  packLayerShape(json_struct, &top_layer_shape);
+  packLayerShape(json_struct, &top_layer_shape, via->get_mask().top);
 
   /// cut
   auto cut_layer_shape = via->get_cut_layer_shape();
-  packLayerShape(json_struct, &cut_layer_shape);
+  packLayerShape(json_struct, &cut_layer_shape, via->get_mask().cut);
 
   /// bottom
   auto bottom_layer_shape = via->get_bottom_layer_shape();
-  packLayerShape(json_struct, &bottom_layer_shape);
+  packLayerShape(json_struct, &bottom_layer_shape, via->get_mask().bottom);
 }
 
 void Gds2JsonWrite::packPin(JsonStruct* json_struct, IdbPin* pin)
 {
   IdbTerm* term = pin->get_term();
-  if (term->is_port_exist()) {
-    /// there are "port" key word
+  // DEF top-level pins can have absolute boxes without an explicit PORT.
+  if (pin->is_io_pin() || (term && term->is_port_exist())) {
     for (auto layer_shape : pin->get_port_box_list()) {
       packLayerShape(json_struct, layer_shape);
     }
@@ -463,42 +462,6 @@ void Gds2JsonWrite::packPin(JsonStruct* json_struct, IdbPin* pin)
 /// @param routing_layer
 /// @param point_1
 /// @param point_2
-void Gds2JsonWrite::packSegment(JsonStruct* json_struct, IdbLayerRouting* routing_layer, IdbCoordinate<int32_t>* point_1,
-                                IdbCoordinate<int32_t>* point_2, int32_t width)
-{
-  int32_t routing_width = width > 0 ? width : routing_layer->get_width();
-
-  int32_t ll_x = 0;
-  int32_t ll_y = 0;
-  int32_t ur_x = 0;
-  int32_t ur_y = 0;
-  if (point_1->get_y() == point_2->get_y()) {
-    // horizontal
-    ll_x = std::min(point_1->get_x(), point_2->get_x()) - routing_width / 2;
-    ll_y = std::min(point_1->get_y(), point_2->get_y()) - routing_width / 2;
-    ur_x = std::max(point_1->get_x(), point_2->get_x()) + routing_width / 2;
-    ur_y = ll_y + routing_width;
-  } else if (point_1->get_x() == point_2->get_x()) {
-    // vertical
-    ll_x = std::min(point_1->get_x(), point_2->get_x()) - routing_width / 2;
-    ll_y = std::min(point_1->get_y(), point_2->get_y()) - routing_width / 2;
-    ur_x = ll_x + routing_width;
-    ur_y = std::max(point_1->get_y(), point_2->get_y()) + routing_width / 2;
-  } else {
-    // only support horizontal & vertical direction
-    ECCLOG.warn(ecc::Loc::current(),
-                "Error...Regular segment only support horizontal & "
-                "vertical direction... ");
-  }
-
-  packRect(json_struct, ll_x, ll_y, ur_x, ur_y, routing_layer);
-}
-
-int32_t Gds2JsonWrite::write_via()
-{
-  return kDbSuccess;
-}
-
 int32_t Gds2JsonWrite::write_row()
 {
   IdbLayout* layout = _def_service->get_layout();
@@ -642,50 +605,34 @@ int32_t Gds2JsonWrite::write_blockage()
   return kDbSuccess;
 }
 
-int32_t Gds2JsonWrite::write_specialnet_wire_segment_points(JsonStruct* json_struct, IdbSpecialWireSegment* segment)
-{
-  if (segment->get_point_list().size() < _POINT_MAX_) {
-    ECCLOG.info(ecc::Loc::current(), "Specialnet wire points are less than 2...");
-    return kDbFail;
-  }
-
-  if (segment->get_point_num() >= _POINT_MAX_) {
-    IdbLayerRouting* routing_layer = dynamic_cast<IdbLayerRouting*>(segment->get_layer());
-    int32_t routing_width = segment->get_route_width() == 0 ? routing_layer->get_width() : segment->get_route_width();
-
-    IdbCoordinate<int32_t>* point_1 = segment->get_point_start();
-    IdbCoordinate<int32_t>* point_2 = segment->get_point_second();
-
-    packSegment(json_struct, routing_layer, point_1, point_2, routing_width);
-  }
-
-  return kDbSuccess;
-}
-
-int32_t Gds2JsonWrite::write_specialnet_wire_segment_via(JsonStruct* json_struct, IdbSpecialWireSegment* segment)
-{
-  if (segment->get_point_list().size() <= 0 || segment->get_layer() == nullptr || segment->get_via() == nullptr) {
-    ECCLOG.info(ecc::Loc::current(), "No net wire segment via...");
-    return kDbFail;
-  }
-
-  packVia(json_struct, segment->get_via());
-
-  if (segment->get_point_list().size() >= _POINT_MAX_) {
-    return write_specialnet_wire_segment_points(json_struct, segment);
-  }
-
-  return kDbSuccess;
-}
-
 int32_t Gds2JsonWrite::write_specialnet_wire_segment(JsonStruct* json_struct, IdbSpecialWireSegment* segment)
 {
-  if (segment->is_via()) {
-    return write_specialnet_wire_segment_via(json_struct, segment);
-  } else {
-    return write_specialnet_wire_segment_points(json_struct, segment);
+  if (!segment) {
+    return kDbFail;
   }
-
+  for (auto* via : segment->get_via_list()) {
+    packVia(json_struct, via);
+  }
+  if (auto* layer = segment->get_layer()) {
+    if (segment->is_polygon()) {
+      JsonBoundary boundary;
+      boundary.layer = layer->get_order();
+      boundary.set_mask(segment->get_mask());
+      const auto& vertices = segment->get_polygon();
+      for (const auto& point : vertices) {
+        boundary.add_coord(transDB2Unit(point.get_x()), transDB2Unit(point.get_y()));
+      }
+      if (!(vertices.front() == vertices.back())) {
+        boundary.add_coord(transDB2Unit(vertices.front().get_x()), transDB2Unit(vertices.front().get_y()));
+      }
+      json_struct->add_element(boundary);
+      return kDbSuccess;
+    }
+    size_t edge = 0;
+    for (auto& rect : segment->get_metal_rects()) {
+      packRect(json_struct, &rect, layer, segment->get_mask(edge++));
+    }
+  }
   return kDbSuccess;
 }
 
@@ -760,6 +707,11 @@ int32_t Gds2JsonWrite::write_net()
   // #pragma omp parallel for schedule(dynamic)
 
   for (IdbNet* net : net_list->get_net_list()) {
+    // An empty logical supply must not shadow its physical group by name.
+    if ((net->is_power() || net->is_ground()) && net->get_segment_num() == 0
+        && design->get_special_net_list()->contains(net->get_net_name())) {
+      continue;
+    }
     omp_set_lock(&lck);
     /// @brief json format
     addSRefDefault(net->get_net_name());
@@ -767,6 +719,9 @@ int32_t Gds2JsonWrite::write_net()
 
     JsonStruct* json_struct = new JsonStruct(net->get_net_name());
 
+    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+      write_specialnet_wire(json_struct, wire);
+    }
     if (net->get_wire_list()->get_num() > 0) {
       for (IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
         write_net_wire(json_struct, wire);
@@ -825,13 +780,10 @@ int32_t Gds2JsonWrite::write_net_wire_segment_points(JsonStruct* json_struct, Id
     return kDbFail;
   }
 
-  IdbLayerRouting* routing_layer = dynamic_cast<IdbLayerRouting*>(segment->get_layer());
-
-  IdbCoordinate<int32_t>* point_1 = segment->get_point_start();
-  IdbCoordinate<int32_t>* point_2 = segment->get_point_second();
-
-  packSegment(json_struct, routing_layer, point_1, point_2);
-
+  if (!dynamic_cast<IdbLayerRouting*>(segment->get_layer())) {
+    return kDbFail;
+  }
+  segment->for_each_wire_rect([&](size_t, IdbRect rect) { packRect(json_struct, &rect, segment->get_layer(), segment->get_mask()); });
   return kDbSuccess;
 }
 
@@ -874,7 +826,7 @@ int32_t Gds2JsonWrite::write_net_wire_segment_rect(JsonStruct* json_struct, IdbR
   IdbRect* rect = new IdbRect(rect_delta);
   rect->moveByStep(coordinate->get_x(), coordinate->get_y());
 
-  packRect(json_struct, rect, layer);
+  packRect(json_struct, rect, layer, segment->get_mask());
 
   delete rect;
   rect = nullptr;

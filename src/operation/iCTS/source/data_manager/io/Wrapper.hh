@@ -68,6 +68,7 @@ class RawLibertyGeneration;
 namespace icts {
 
 class Clock;
+struct FastStaParasiticNetFact;
 class Config;
 class Design;
 class Inst;
@@ -455,7 +456,8 @@ class Wrapper
                                    ClockMacroBypassPolicy bypass_policy = ClockMacroBypassPolicy::kCapacityAwareUpperBypass) const -> ClockRouteObstructions;
   auto queryClockBypassFixedMetal(const ClockWireTechnology& technology, std::optional<double> wire_width_um) const -> std::vector<ClockWirePinMetal>;
   auto queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances = nullptr,
-                                  const std::unordered_set<std::string_view>* relevant_instances = nullptr) const
+                                  const std::unordered_set<std::string_view>* relevant_instances = nullptr,
+                                  const ClockWireTechnology* technology = nullptr) const
       -> std::optional<std::vector<ClockWireFixedMetal>>;
   auto queryClockPinAccessObstructions(const ClockWireTechnology& technology, std::optional<double> width_um) const -> ClockRouteObstructions;
   auto queryClockPinLayers(const Pin& pin) const -> std::vector<int32_t>;
@@ -501,6 +503,7 @@ class Wrapper
   auto countClockNetDrivers(const std::string& name) const -> std::size_t;
   auto hasOnlyClockDesignNetPins(const Design& design, const std::string& name) const -> bool;
   auto hasPreexistingNetRouting(const std::string& name) const -> bool;
+  auto hasSignalTrunk(const std::string& name) const -> bool;
   auto isPreexistingRoutedNet(const std::string& name) const -> bool;
   auto hasPreexistingClockEditName(const std::string& instance, const std::string& net) const -> bool;
   auto hasPreexistingRoutedInstConnection(const std::string& inst_name) const -> bool;
@@ -524,7 +527,8 @@ class Wrapper
   auto readClocks(Design& design, const std::vector<std::pair<std::string, std::string>>& clock_net_pairs) -> bool;
   auto readTraceClockTargets(Design& design, const std::vector<ClockTraceClockTarget>& clock_targets) -> bool;
   auto traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild;
-  auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary;
+  auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks, const ClockWireTechnology* technology = nullptr,
+                           std::span<const FastStaParasiticNetFact> routes = {}) -> WrapperWriteSummary;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
   auto queryInstOrientation(const std::string& name) const -> std::optional<CellOrientation>;

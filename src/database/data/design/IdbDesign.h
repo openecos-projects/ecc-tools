@@ -92,6 +92,8 @@ class IdbDesign
 
   IdbInstanceList* get_instance_list() { return _instance_list; }
   IdbPins* get_io_pin_list() { return _io_pin_list; }
+  IdbNonDefaultRules& get_non_default_rules() { return _net_list->get_non_default_rules(); }
+  const IdbNonDefaultRule* find_non_default_rule(const std::string& name) const { return _net_list->find_non_default_rule(name); }
   IdbNetList* get_net_list() { return _net_list; }
   IdbVias* get_via_list() { return _via_list; }
   IdbBlockageList* get_blockage_list() { return _blockage_list; }
@@ -132,6 +134,9 @@ class IdbDesign
     if (_net_list != net_list) {
       delete _net_list;
       _net_list = net_list;
+      if (_net_list) {
+        _net_list->set_lef_rules(_layout ? &_layout->get_non_default_rules() : nullptr);
+      }
     }
   }
   void set_via_list(IdbVias* via_list)

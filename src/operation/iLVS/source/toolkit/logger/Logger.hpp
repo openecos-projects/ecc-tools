@@ -30,6 +30,7 @@ class Logger
  public:
   static void initInst();
   static Logger& getInst();
+  static bool hasInst() { return _log_instance != nullptr; }
   static void destroyInst();
   // function
   void openLogFileStream(const std::string& log_file_path)

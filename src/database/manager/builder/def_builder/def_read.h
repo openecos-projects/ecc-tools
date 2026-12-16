@@ -37,6 +37,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "def_service.h"
@@ -87,6 +88,7 @@ class DefRead
   static int32_t componentNumberCallback(defrCallbackType_e type, int def_num, defiUserData data);
   static int32_t componentEndCallback(defrCallbackType_e type, void*, defiUserData data);
   static int32_t netBeginCallback(defrCallbackType_e type, int def_num, defiUserData data);
+  static int32_t nonDefaultRuleCallback(defrCallbackType_e type, defiNonDefault* rule, defiUserData data);
   static int32_t netCallback(defrCallbackType_e type, defiNet* def_net, defiUserData data);
   static int32_t netEndCallback(defrCallbackType_e type, void*, defiUserData data);
   static int32_t specialNetBeginCallback(defrCallbackType_e type, int def_num, defiUserData data);
@@ -124,11 +126,11 @@ class DefRead
   int32_t parse_component_number(int32_t def_component_num);
   int32_t parse_component(defiComponent* def_component);
   int32_t parse_net_number(int32_t def_net_num);
-  int32_t parse_net(defiNet* def_net, bool special_section = false);
+  int32_t parse_net(defiNet* def_net);
   int32_t parse_special_net(defiNet* def_net);
   int32_t parse_pdn(defiNet* def_net);
-  void parse_regular_path(defiPath* path, IdbRegularWireSegment* segment, bool warn = true);
-  void parse_special_paths(defiNet* def_net);
+  int32_t parse_pdn_wire(defiNet* def_net, IdbSpecialWireList* wire_list);
+  int32_t finish_special_paths(defiNet* def_net, IdbSpecialWireList* wire_list);
   bool append_simple_via(defiPath* path, IdbSpecialWire& wire);
   void reset_special_paths();
   int32_t parse_pdn_rects(defiNet* def_net, IdbSpecialWireList* wire_list);
@@ -178,8 +180,23 @@ class DefRead
   }
 
  private:
+  enum class NetSection
+  {
+    kNets,
+    kSpecialNets
+  };
+
+  struct SeenDefNet
+  {
+    std::string raw_name;
+    NetSection section;
+    int64_t line;
+  };
+
   static void parserErrorCallback(defiUserData data, const char* message);
 
+  int32_t parse_net(defiNet* def_net, NetSection section);
+  int32_t checkDefNetName(const char* raw_name, NetSection section);
   int32_t recordCallbackResult(std::string_view stage, int32_t status);
   void resetError(const char* file);
   void recordError(std::string_view stage, const char* message, int32_t status, int64_t line_number);
@@ -192,16 +209,10 @@ class DefRead
   IdbCellMaster* _cur_cell_master;
   std::string _file_path;
   std::optional<DefReadError> _last_error;
+  std::unordered_map<std::string, SeenDefNet> _seen_def_nets;
   std::vector<std::string> _pending_group_members;
 
-  struct SpecialPathWire
-  {
-    std::unique_ptr<IdbSpecialWire> wire;
-    // The SPECIALNETS USE clause may follow the wire. Keep the regular-net
-    // interpretation only for paths whose tokens cannot be recovered from a simple via.
-    std::vector<std::pair<size_t, std::unique_ptr<IdbRegularWireSegment>>> regular_paths;
-  };
-  std::vector<SpecialPathWire> _special_path_wires;
+  IdbSpecialWireList _special_path_wires;
   IdbSpecialWireList _special_rects;
   bool _continue_special_wire = false;
   bool _special_has_unmodeled_routing = false;

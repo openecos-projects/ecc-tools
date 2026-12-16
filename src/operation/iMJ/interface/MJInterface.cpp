@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "MJInterface.hpp"
 
+#include <type_traits>
+
 #include "AntennaChecker.hpp"
 #include "AntennaRepairer.hpp"
 #include "DEFCutter.hpp"
@@ -458,7 +460,7 @@ std::vector<DCLayerRect> MJInterface::wrapCutViaShapeList(idb::IdbVia* via)
   idb::IdbLayerShape top = via->get_top_layer_shape();
   for (idb::IdbLayerShape* shape : {&bottom, &top}) {
     for (idb::IdbRect* rect : shape->get_rect_list()) {
-      shape_list.emplace_back(shape->get_layer()->get_name(), wrapCutRect(rect));
+      shape_list.emplace_back(shape->get_layer()->get_name(), wrapCutRect(rect), shape == &bottom ? via->get_mask().bottom : via->get_mask().top);
     }
   }
   return shape_list;
@@ -558,71 +560,66 @@ std::set<std::string> MJInterface::wrapCutPinLayerNameSet(idb::IdbPin* pin)
 void MJInterface::wrapCutRouteList(DCNet& net)
 {
   idb::IdbDesign* design = dmInst->get_idb_design();
-  idb::IdbNet* regular_net = net.get_is_special() ? nullptr : design->get_net_list()->get_net_list()[net.get_source_idx()];
-  idb::IdbSpecialNet* special_net = net.get_is_special() ? design->get_special_net_list()->get_net_list()[net.get_source_idx()] : nullptr;
-  int32_t wire_num = net.get_is_special() ? special_net->get_wire_list()->get_num() : regular_net->get_wire_list()->get_wire_list().size();
-  for (int32_t wire_idx = 0; wire_idx < wire_num; wire_idx++) {
-    idb::IdbRegularWire* regular_wire = net.get_is_special() ? nullptr : regular_net->get_wire_list()->get_wire_list()[wire_idx];
-    idb::IdbSpecialWire* special_wire = net.get_is_special() ? special_net->get_wire_list()->get_wire_list()[wire_idx] : nullptr;
-    int32_t segment_num = net.get_is_special() ? special_wire->get_num() : regular_wire->get_num();
-    std::optional<idb::IdbSpecialWire::SegmentRange> special_segments;
-    if (special_wire != nullptr) {
-      special_segments.emplace(*special_wire);
-    }
-    for (int32_t segment_idx = 0; segment_idx < segment_num; segment_idx++) {
-      idb::IdbRegularWireSegment* regular = net.get_is_special() ? nullptr : regular_wire->get_segment_list()[segment_idx];
-      idb::IdbSpecialWireSegment* special = net.get_is_special() ? special_segments->at(segment_idx) : nullptr;
-      idb::IdbLayer* layer = net.get_is_special() ? special->get_layer() : regular->get_layer();
-      if (layer == nullptr || !layer->is_routing()) {
-        MJLOG.error(Loc::current(), "Missing routing layer on net ", net.get_name());
-      }
-      DCRoute route;
-      route.set_wire_idx(wire_idx);
-      route.set_segment_idx(segment_idx);
-      route.set_layer_name(layer->get_name());
-      bool is_rect = net.get_is_special() ? special->is_rect() : regular->is_rect();
-      if (is_rect) {
-        idb::IdbRect rect = net.get_is_special() ? *special->get_delta_rect() : regular->get_segment_rect();
-        route.set_rect(wrapCutRect(&rect));
-        net.get_route_list().push_back(route);
-      } else {
-        std::vector<idb::IdbCoordinate<int32_t>*>& points = net.get_is_special() ? special->get_point_list() : regular->get_point_list();
-        int32_t width = net.get_is_special() ? special->get_route_width() : dynamic_cast<idb::IdbLayerRouting*>(layer)->get_width();
-        for (int32_t point_idx = 1; point_idx < static_cast<int32_t>(points.size()); point_idx++) {
-          idb::IdbCoordinate<int32_t>* start = points[point_idx - 1];
-          idb::IdbCoordinate<int32_t>* end = points[point_idx];
-          if (!net.get_is_special() && (regular->is_virtual(start) || regular->is_virtual(end))) {
-            continue;
+  auto append = [&](auto* list) {
+    constexpr bool special = std::is_same_v<decltype(list), idb::IdbSpecialWireList*>;
+    const auto& wires = list->get_wire_list();
+    for (size_t i = 0; i < wires.size(); ++i) {
+      int32_t j = 0;
+      for (auto* segment : wires[i]->segments()) {
+        auto* layer = segment->get_layer();
+        if ((!layer || !layer->is_routing()) && !(special && !layer && segment->is_via() && segment->get_point_list().size() <= 1)) {
+          MJLOG.error(Loc::current(), "Missing routing layer on net ", net.get_name());
+        }
+        DCRoute route;
+        route.set_special_wire(special);
+        route.set_mask(segment->get_mask());
+        route.set_wire_idx(static_cast<int32_t>(i));
+        route.set_segment_idx(j++);
+        if (layer)
+          route.set_layer_name(layer->get_name());
+        if constexpr (special) {
+          int32_t edge = 0;
+          for (auto& rect : segment->get_metal_rects()) {
+            route.set_mask(segment->get_mask(edge));
+            route.set_edge_idx(edge < static_cast<int32_t>(segment->get_point_list().size()) - 1 ? edge : -1);
+            route.set_rect(wrapCutRect(&rect));
+            net.get_route_list().push_back(route);
+            ++edge;
           }
-          int32_t start_ext = (net.get_is_special() ? special->get_point_ext(start) : regular->get_point_ext(start)).value_or(width / 2);
-          int32_t end_ext = (net.get_is_special() ? special->get_point_ext(end) : regular->get_point_ext(end)).value_or(width / 2);
-          route.set_rect(wrapCutWireRect(start->get_x(), start->get_y(), end->get_x(), end->get_y(), width, start_ext, end_ext));
+        } else if (segment->is_rect()) {
+          auto rect = segment->get_segment_rect();
+          route.set_rect(wrapCutRect(&rect));
+          net.get_route_list().push_back(route);
+        } else {
+          segment->for_each_wire_rect([&](size_t edge, idb::IdbRect rect) {
+            auto* start = segment->get_point(edge);
+            auto* end = segment->get_point(edge + 1);
+            route.set_edge_idx(static_cast<int32_t>(edge));
+            if (segment->get_effective_width() <= 0 || (start->get_x() != end->get_x() && start->get_y() != end->get_y())) {
+              MJLOG.error(Loc::current(), "cut_def supports positive-width Manhattan wires only.");
+            }
+            route.set_rect(wrapCutRect(&rect));
+            net.get_route_list().push_back(route);
+          });
+        }
+        route.set_edge_idx(-1);
+        int32_t via_idx = 0;
+        for (auto* via : segment->get_via_list()) {
+          route.set_via_idx(via_idx++);
+          route.set_rect(wrapCutViaRect(via));
+          route.set_via_shape_list(wrapCutViaShapeList(via));
           net.get_route_list().push_back(route);
         }
       }
-      int32_t via_num = net.get_is_special() ? (special->is_via() ? 1 : 0) : regular->get_via_list().size();
-      for (int32_t via_idx = 0; via_idx < via_num; via_idx++) {
-        idb::IdbVia* via = net.get_is_special() ? special->get_via() : regular->get_via_list()[via_idx];
-        route.set_via_idx(via_idx);
-        route.set_rect(wrapCutViaRect(via));
-        route.set_via_shape_list(wrapCutViaShapeList(via));
-        net.get_route_list().push_back(route);
-      }
     }
+  };
+  if (net.get_is_special()) {
+    append(design->get_special_net_list()->get_net_list()[net.get_source_idx()]->get_wire_list());
+  } else {
+    auto* owner = design->get_net_list()->get_net_list()[net.get_source_idx()];
+    append(owner->get_wire_list());
+    append(owner->get_special_wire_list());
   }
-}
-
-DCRect MJInterface::wrapCutWireRect(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t width, int32_t ext1, int32_t ext2)
-{
-  if (width <= 0 || (x1 != x2 && y1 != y2)) {
-    MJLOG.error(Loc::current(), "cut_def supports positive-width Manhattan wires only.");
-  }
-  if (x1 > x2 || y1 > y2) {
-    std::swap(x1, x2);
-    std::swap(y1, y2);
-    std::swap(ext1, ext2);
-  }
-  return y1 == y2 ? DCRect(x1 - ext1, y1 - width / 2, x2 + ext2, y1 - width / 2 + width) : DCRect(x1 - width / 2, y1 - ext1, x1 - width / 2 + width, y2 + ext2);
 }
 
 #endif
