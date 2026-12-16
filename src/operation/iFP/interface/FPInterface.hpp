@@ -84,6 +84,7 @@ class FPInterface
 #if 1  // iFP
   void initFP(std::map<std::string, std::any> config_map);
   void runSimpleFP();
+  void runMacroPlacement();
   void runFP();
   void destroyFP();
   void debugInputMacro(std::map<std::string, std::any> config_map);
@@ -134,6 +135,7 @@ class FPInterface
   void outputMacroPlacement();
   void outputMacroHalo();
   void outputMacroRouteHalo();
+  void outputMacroRoutingBlockages();
   void outputNewInstanceList();
   void outputPGSegmentList();
   void adjustPGLineSegmentListByViaEnclosure();

@@ -16,9 +16,13 @@
 // ***************************************************************************************
 #include "MacroPlacer.hpp"
 
+#include <algorithm>
+#include <chrono>
+
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
 #include "Logger.hpp"
+#include "MPPlacementUtil.hpp"
 #include "Monitor.hpp"
 #include "RowBlockage.hpp"
 #include "Utility.hpp"
@@ -50,15 +54,151 @@ void MacroPlacer::destroyInst()
   }
 }
 
-// function
+// Place movable macros from the analytical seed and snap them to the manufacturing grid.
+void MacroPlacer::placeMacros()
+{
+  auto& database = FPDM.getDatabase();
+  const auto& config = FPDM.getConfig();
+  const auto& core = database.get_core();
+  const double dbu = database.get_micron_dbu();
+  auto& instances = database.get_instance_list();
+  _placed_macro_list.clear();
+  mp::DrcAwareOptions opts;
+  auto to_um = [dbu](const PlanarRect& rect) { return mp::Box{rect.get_ll_x() / dbu, rect.get_ll_y() / dbu, rect.get_ur_x() / dbu, rect.get_ur_y() / dbu}; };
+  std::vector<mp::MPMacro> macros;
+  for (size_t idx = 0; idx < instances.size(); ++idx) {
+    auto& cell = instances[idx];
+    if (cell.is_delete_instance() || !cell.get_macro() || mp::outsideCore(cell, core)) {
+      continue;
+    }
+    const auto& master = database.get_cell_master_map().at(cell.get_master_name());
+    if (mp::isPeripheral(master)) {
+      continue;
+    }
+    if (cell.get_fixed() && cell.get_placed()) {
+      _placed_macro_list.push_back(&cell);
+      const auto body = to_um(cell.get_bounding_rect());
+      const bool has_halo = cell.has_imported_placement_halo();
+      opts.fixed_obstacles.push_back({cell.get_name(), body, has_halo ? to_um(cell.get_imported_placement_halo_rect()) : body, has_halo});
+      continue;
+    }
+    if (master.get_width() > core.get_width() || master.get_height() > core.get_height()) {
+      FPLOG.error(Loc::current(), "Macro does not fit the input core: ", cell.get_name());
+    }
+    auto& macro = macros.emplace_back();
+    macro.instance_idx = idx;
+    macro.name = cell.get_name();
+    macro.master_name = cell.get_master_name();
+    macro.w = master.get_width() / dbu;
+    macro.h = master.get_height() / dbu;
+    macro.pin_side = mp::localPinSide(master);
+  }
+  if (macros.empty()) {
+    if (!_placed_macro_list.empty()) {
+      checkMacroInCore();
+      FPLOG.info(Loc::current(), "All in-core macros are already fixed.");
+    } else {
+      FPLOG.info(Loc::current(), "No in-core macros to place.");
+    }
+    return;
+  }
 
+  const auto start = std::chrono::steady_clock::now();
+  const auto macro_centers_um = mp::solveAnalyticalMacroPrior(database);
+  const double solve_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  opts.core_um = to_um(core);
+  const auto [xl, yl, xh, yh] = opts.core_um;
+  for (auto& macro : macros) {
+    auto found = macro_centers_um.find(macro.name);
+    auto [cx, cy] = found == macro_centers_um.end() ? mp::Point{(xl + xh) / 2, (yl + yh) / 2} : found->second;
+    macro.x = std::clamp(cx - macro.w / 2, xl, std::max(xl, xh - macro.w));
+    macro.y = std::clamp(cy - macro.h / 2, yl, std::max(yl, yh - macro.h));
+  }
+  const auto plan = mp::deriveAdaptiveHaloAndSpacing(database, config);
+  if (config.macro_adaptive_halo_spacing) {
+    opts.halo_um = plan.nonpin_halo_um;
+    opts.spacing_um = plan.spacing_um;
+    opts.pin_halo_um = plan.pin_halo_ref_um;
+    opts.edge_inset_um = plan.edge_inset_um;
+  } else {
+    opts.halo_um = opts.pin_halo_um = config.macro_placement_halo;
+    opts.spacing_um = config.macro_spacing_micron >= 0 ? config.macro_spacing_micron : std::max(plan.row_height_um, 2 * opts.halo_um);
+  }
+  opts.row_height_um = plan.row_height_um;
+  const auto site = database.get_site_map().find(core.get_core_site_name());
+  opts.site_width_um = site != database.get_site_map().end() && site->second.get_width() > 0 ? site->second.get_width() / dbu : plan.track_pitch_um;
+  opts.spacing_explicit = config.macro_spacing_micron >= 0;
+  const auto groups = mp::buildMacroGroups(macros, nullptr);
+  const bool has_array = std::any_of(groups.begin(), groups.end(), [&](const auto& group) { return !mp::independentArray(group, macros).empty(); });
+  auto conn = mp::extractMacroConnectivity(database, 100, has_array ? 16 : 8);
+  if (!opts.fixed_obstacles.empty()) {
+    std::map<std::string, mp::Point> fixed_centers;
+    for (const auto& obs : opts.fixed_obstacles) {
+      const auto& b = obs.body_um;
+      fixed_centers[obs.name] = {(b[0] + b[2]) / 2, (b[1] + b[3]) / 2};
+    }
+    std::set<std::string> movable;
+    for (const auto& macro : macros) {
+      movable.insert(macro.name);
+    }
+    auto add_anchor = [&](const std::string& fixed, const std::string& other, double weight) {
+      if (auto it = fixed_centers.find(fixed); it != fixed_centers.end() && movable.contains(other)) {
+        conn.boundary_anchors[other].push_back({fixed, it->second, 1, weight});
+      }
+    };
+    for (const auto& [names, weight] : mp::effectiveShared(&conn)) {
+      add_anchor(names.first, names.second, weight);
+      add_anchor(names.second, names.first, weight);
+    }
+  }
+  opts.connectivity = &conn;
+  opts.die_um = conn.boundary_die_um;
+  opts.has_die = database.get_die().get_width() > 0 && database.get_die().get_height() > 0;
+  const auto result = mp::placeDrcAware(macros, opts);
+
+  const int32_t grid = std::max(1, database.get_manufacture_grid());
+  auto align = [&](double coord, int32_t low, int32_t high) {
+    const int32_t value = static_cast<int32_t>(std::llround(coord * dbu));
+    const auto first = static_cast<int64_t>(std::ceil(static_cast<double>(low) / grid));
+    const auto last = static_cast<int64_t>(std::floor(static_cast<double>(high) / grid));
+    if (first > last) {
+      FPLOG.error(Loc::current(), "No legal manufacturing grid point inside core.");
+    }
+    return static_cast<int32_t>(grid * std::clamp<int64_t>(std::llround(static_cast<double>(value) / grid), first, last));
+  };
+  for (const auto& macro : result.macros) {
+    auto& cell = instances[macro.instance_idx];
+    const int32_t width = cell.get_width(), height = cell.get_height();
+    const int32_t x_dbu = align(macro.x, core.get_ll_x(), core.get_ur_x() - width);
+    const int32_t y_dbu = align(macro.y, core.get_ll_y(), core.get_ur_y() - height);
+    // Clear any imported absolute halo before moving the macro.
+    cell.set_has_imported_placement_halo(false);
+    cell.set_coord(x_dbu, y_dbu);
+    cell.set_orient(macro.orient);
+    cell.set_bounding_rect(x_dbu, y_dbu, x_dbu + width, y_dbu + height);
+    cell.set_placed(true);
+    cell.set_fixed(true);
+    cell.set_placement_updated(true);
+    _placed_macro_list.push_back(&cell);
+  }
+  checkMacroInCore();
+  FPLOG.info(Loc::current(), "Macro placement strategy: ", result.strategy, ", macros: ", macros.size(), ", arrays: ", result.array_count,
+             ", regime: ", config.macro_adaptive_halo_spacing ? plan.regime : "static", ", spacing (um): ", result.used_spacing_um,
+             ", halo (um): ", opts.halo_um, ", pin halo (um): ", opts.pin_halo_um, ", edge inset (um): ", opts.edge_inset_um,
+             ", row aligned: ", result.row_aligned_count, ", solve time (s): ", solve_seconds);
+}
+
+// Build halos and routing blockages for placed macros and cut placement rows.
 void MacroPlacer::place()
 {
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
-  MPComParam mp_com_param;
-  setMPComParam(mp_com_param);
+  const auto& config = FPDM.getConfig();
+  double placement_halo = config.macro_placement_halo;
+  const double routing_halo = config.macro_routing_halo;
+  FPLOG.info(Loc::current(), "placement_halo_micron: ", placement_halo);
+  FPLOG.info(Loc::current(), "routing_halo_micron: ", routing_halo);
   _placed_macro_list.clear();
   for (Instance& instance : FPDM.getDatabase().get_instance_list()) {
     if (instance.get_macro() && instance.get_placed() && !instance.is_delete_instance()) {
@@ -67,18 +207,30 @@ void MacroPlacer::place()
   }
   checkMacroPlacement();
   checkMacroInCore();
-  buildMacroHalos(mp_com_param);
+  auto& database = FPDM.getDatabase();
+  mp::AdaptiveHaloPlan plan;
+  if (config.macro_adaptive_halo_spacing || config.macro_dynamic_halo) {
+    plan = mp::deriveAdaptiveHaloAndSpacing(database, config);
+    if (config.macro_adaptive_halo_spacing) {
+      placement_halo = plan.nonpin_halo_um;
+      FPLOG.info(Loc::current(), "Macro halo regime: ", plan.regime, ", halo (um): ", plan.nonpin_halo_um, ", spacing (um): ", plan.spacing_um);
+    } else {
+      plan.nonpin_halo_um = config.macro_placement_halo;
+    }
+  }
+  buildMacroHalos(placement_halo, routing_halo);
+  if (config.macro_dynamic_halo) {
+    for (const auto& [idx, rect] : mp::computeDynamicMacroHalos(database, config, plan)) {
+      database.get_instance_list()[idx].set_placement_halo_rect(rect);
+    }
+  }
+  database.get_macro_routing_blockage_list().clear();
+  if (config.macro_sole_layer_blockage) {
+    database.get_macro_routing_blockage_list() = mp::computeSoleLayerBlockages(database, config);
+  }
   cutRowList();
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-}
-
-void MacroPlacer::setMPComParam(MPComParam& mp_com_param)
-{
-  mp_com_param.set_placement_halo_micron(FPDM.getConfig().macro_placement_halo);
-  mp_com_param.set_routing_halo_micron(FPDM.getConfig().macro_routing_halo);
-  FPLOG.info(Loc::current(), "placement_halo_micron: ", mp_com_param.get_placement_halo_micron());
-  FPLOG.info(Loc::current(), "routing_halo_micron: ", mp_com_param.get_routing_halo_micron());
 }
 
 void MacroPlacer::checkMacroPlacement()
@@ -121,7 +273,7 @@ void MacroPlacer::checkMacroInCore()
   }
 }
 
-void MacroPlacer::buildMacroHalos(const MPComParam& param)
+void MacroPlacer::buildMacroHalos(double placement_halo, double routing_halo)
 {
   auto halo_dbu = [](double micron) {
     const double dbu = std::round(micron * FPDM.getDatabase().get_micron_dbu());
@@ -134,10 +286,14 @@ void MacroPlacer::buildMacroHalos(const MPComParam& param)
     return PlanarRect(std::max<int64_t>(INT32_MIN, rect.get_ll_x() - margin), std::max<int64_t>(INT32_MIN, rect.get_ll_y() - margin),
                       std::min<int64_t>(INT32_MAX, rect.get_ur_x() + margin), std::min<int64_t>(INT32_MAX, rect.get_ur_y() + margin));
   };
-  const auto placement = halo_dbu(param.get_placement_halo_micron());
-  const auto routing = halo_dbu(param.get_routing_halo_micron());
+  const auto placement = halo_dbu(placement_halo);
+  const auto routing = halo_dbu(routing_halo);
   for (auto* macro : _placed_macro_list) {
-    macro->set_placement_halo_rect(expand(macro->get_bounding_rect(), placement));
+    if (macro->has_imported_placement_halo()) {
+      macro->set_placement_halo_rect(macro->get_imported_placement_halo_rect());
+    } else {
+      macro->set_placement_halo_rect(expand(macro->get_bounding_rect(), placement));
+    }
     macro->set_routing_halo_rect(expand(macro->get_bounding_rect(), routing));
   }
 }

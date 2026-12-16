@@ -22,6 +22,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "Config.hpp"
@@ -30,6 +31,7 @@
 #include "Database.hpp"
 #include "FPInterface.hpp"
 #include "IOCellPlacer.hpp"
+#include "IdbBlockages.h"
 #include "IdbDesign.h"
 #include "IdbHalo.h"
 #include "IdbLayout.h"
@@ -459,6 +461,9 @@ void FPInterface::output()
   outputMacroPlacement();
   outputMacroHalo();
   outputMacroRouteHalo();
+  if (!FPDM.getDatabase().get_macro_routing_blockage_list().empty()) {
+    outputMacroRoutingBlockages();
+  }
   outputNewInstanceList();
   outputPGNetList();
   outputPGIOPinList();
@@ -861,7 +866,7 @@ void FPInterface::outputMacroPlacement()
 {
   idb::IdbDesign* idb_design = dmInst->get_idb_design();
   for (Instance& instance : FPDM.getDatabase().get_instance_list()) {
-    if (!instance.is_placement_updated()) {
+    if (!instance.is_placement_updated() || !instance.get_macro()) {
       continue;
     }
     idb::IdbOrient orient = unwrapPlacementOrientation(instance.get_orient());
@@ -903,6 +908,33 @@ void FPInterface::outputMacroHalo()
     idb_halo->set_extend_right(extend_right);
     idb_halo->set_extend_top(extend_top);
     idb_instance->set_halo_coodinate();
+  }
+}
+
+void FPInterface::outputMacroRoutingBlockages()
+{
+  auto* blockages = dmInst->get_idb_design()->get_blockage_list();
+  auto* layers = dmInst->get_idb_layout()->get_layers();
+  std::set<std::tuple<std::string, bool, int32_t, int32_t, int32_t, int32_t>> seen;
+  for (auto* blockage : blockages->get_blockage_list()) {
+    if (auto* route = dynamic_cast<idb::IdbRoutingBlockage*>(blockage)) {
+      for (auto* rect : route->get_rect_list()) {
+        seen.emplace(route->get_layer_name(), route->is_except_pgnet(), rect->get_low_x(), rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+      }
+    }
+  }
+  for (const auto& [name, rect, except_pg] : FPDM.getDatabase().get_macro_routing_blockage_list()) {
+    auto* layer = layers->find_layer(name);
+    if (layer == nullptr || !layer->is_routing()) {
+      FPLOG.error(Loc::current(), "Invalid macro blockage routing layer '", name, "'.");
+      continue;
+    }
+    if (seen.emplace(name, except_pg, rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()).second) {
+      auto* route = blockages->add_blockage_routing(name);
+      route->set_layer(layer);
+      route->set_except_pgnet(except_pg);
+      route->add_rect(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y());
+    }
   }
 }
 

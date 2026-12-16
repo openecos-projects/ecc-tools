@@ -16,6 +16,7 @@
 #pragma once
 
 #include "FPHeader.hpp"
+#include "IOPinDirection.hpp"
 #include "InstancePinShape.hpp"
 #include "PGNetType.hpp"
 
@@ -34,6 +35,13 @@ class CellMaster
   bool get_pad_filler() const { return _pad_filler; }
   bool get_spacer() const { return _spacer; }
   bool get_corner() const { return _corner; }
+  bool get_block() const { return _block; }
+  bool get_sequential() const { return _sequential; }
+  int32_t get_signal_pin_count() const { return _signal_pin_count; }
+  std::vector<InstancePinShape>& get_signal_pin_shapes() { return _signal_pin_shapes; }
+  std::vector<InstancePinShape>& get_obs_only_shapes() { return _obs_only_shapes; }
+  std::map<std::string, IOPinDirection>& get_pin_directions() { return _pin_directions; }
+  std::map<std::string, std::pair<double, double>>& get_pin_centers_dbu() { return _pin_centers_dbu; }
   std::map<std::string, PGNetType>& get_pg_pin_types() { return _pg_pin_types; }
   const std::map<std::string, PGNetType>& get_pg_pin_types() const { return _pg_pin_types; }
   std::vector<InstancePinShape>& get_pg_pin_shapes() { return _pg_pin_shapes; }
@@ -45,6 +53,10 @@ class CellMaster
 
   // const getter
   const std::string& get_name() const { return _name; }
+  const std::vector<InstancePinShape>& get_signal_pin_shapes() const { return _signal_pin_shapes; }
+  const std::vector<InstancePinShape>& get_obs_only_shapes() const { return _obs_only_shapes; }
+  const std::map<std::string, IOPinDirection>& get_pin_directions() const { return _pin_directions; }
+  const std::map<std::string, std::pair<double, double>>& get_pin_centers_dbu() const { return _pin_centers_dbu; }
 
   // setter
   void set_name(std::string name) { _name = name; }
@@ -54,6 +66,13 @@ class CellMaster
   void set_pad_filler(bool pad_filler) { _pad_filler = pad_filler; }
   void set_spacer(bool spacer) { _spacer = spacer; }
   void set_corner(bool corner) { _corner = corner; }
+  void set_block(bool block) { _block = block; }
+  void set_sequential(bool sequential) { _sequential = sequential; }
+  void set_signal_pin_count(int32_t count) { _signal_pin_count = count; }
+  void set_signal_pin_shapes(const std::vector<InstancePinShape>& shapes) { _signal_pin_shapes = shapes; }
+  void set_obs_only_shapes(const std::vector<InstancePinShape>& shapes) { _obs_only_shapes = shapes; }
+  void set_pin_directions(const std::map<std::string, IOPinDirection>& directions) { _pin_directions = directions; }
+  void set_pin_centers_dbu(const std::map<std::string, std::pair<double, double>>& centers) { _pin_centers_dbu = centers; }
   void set_symmetry_x(bool value) { _symmetry_x = value; }
   void set_symmetry_y(bool value) { _symmetry_y = value; }
 
@@ -67,6 +86,13 @@ class CellMaster
   bool _pad_filler = false;
   bool _spacer = false;
   bool _corner = false;
+  bool _block = false;
+  bool _sequential = false;
+  int32_t _signal_pin_count = 0;
+  std::vector<InstancePinShape> _signal_pin_shapes;
+  std::vector<InstancePinShape> _obs_only_shapes;
+  std::map<std::string, IOPinDirection> _pin_directions;
+  std::map<std::string, std::pair<double, double>> _pin_centers_dbu;
   std::map<std::string, PGNetType> _pg_pin_types;
   std::vector<InstancePinShape> _pg_pin_shapes;
   std::vector<InstancePinShape> _obstruction_shapes;

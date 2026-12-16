@@ -66,6 +66,13 @@ class Config
   int32_t thread_number;                                   // optional
   double macro_placement_halo;                             // optional; used for row cutting and PDN stripe keepout
   double macro_routing_halo;                               // optional; used for outputting route halo
+  bool macro_adaptive_halo_spacing = false;
+  bool macro_dynamic_halo = false;
+  bool macro_sole_layer_blockage = false;
+  bool macro_placement_halo_explicit = false;
+  double macro_spacing_micron = -1.0;
+  std::string macro_route_bottom_layer;
+  std::string macro_route_top_layer;
   std::string input_macro_path;                            // optional; non-empty loads macro placement file
   DieMode die_mode;                                        // optional
   std::string die_site_name;                               // optional
