@@ -33,7 +33,10 @@ double PinCapacitanceCalculator::driverCapacitance(const std::string& pin_name, 
 double PinCapacitanceCalculator::pinCapacitance(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type)
 {
   Database& database = _database;
-  Pin& pin = database.network().pins()[pin_name];
+  const auto found = database.network().pins().find(pin_name);
+  if (found == database.network().pins().end())
+    return 0.;
+  const Pin& pin = found->second;
   if (pin.get_is_port()) {
     std::map<std::string, TimingPortConstraint>& port_constraint_map = database.sdc().get_port_constraint_map();
     if (port_constraint_map.count(pin_name) > 0 && port_constraint_map[pin_name].get_has_load()) {

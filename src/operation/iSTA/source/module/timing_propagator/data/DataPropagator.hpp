@@ -26,7 +26,7 @@ class DataPropagator
 {
  public:
   explicit DataPropagator(Database& database, DelayCalculator& delay, int threads = 1)
-      : _database(database), _data_arrival_propagator(database, threads), _data_slew_propagator(database, delay), _startpoint_timing(database, delay)
+      : _database(database), _data_arrival_propagator(database, threads), _data_slew_propagator(database, delay, threads), _startpoint_timing(database, delay)
   {
   }
   void propagate();

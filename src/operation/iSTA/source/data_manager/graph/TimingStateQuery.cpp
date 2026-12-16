@@ -224,7 +224,10 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
 bool TimingStateQuery::isSequentialClockPin(const std::string& pin_name)
 {
   Database& database = _database;
-  Pin& pin = database.network().pins()[pin_name];
+  const auto found = database.network().pins().find(pin_name);
+  if (found == database.network().pins().end())
+    return false;
+  const Pin& pin = found->second;
   if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
@@ -792,10 +795,12 @@ bool TimingStateQuery::isFinite(double value)
 
 double TimingStateQuery::getDataSlew(TimingPoint& timing_point, AnalysisType analysis_type, TransType trans_type)
 {
-  if (timing_point.get_data_slew_map().count(analysis_type) == 0 || timing_point.get_data_slew_map()[analysis_type].count(trans_type) == 0) {
+  const auto& slews = static_cast<const TimingPoint&>(timing_point).get_data_slew_map();
+  const auto mode = slews.find(analysis_type);
+  if (mode == slews.end() || !mode->second.contains(trans_type)) {
     return 0.0;
   }
-  return timing_point.get_data_slew_map()[analysis_type][trans_type];
+  return mode->second.at(trans_type);
 }
 
 bool TimingStateQuery::isConstrainedEndPoint(const std::string& end_point)

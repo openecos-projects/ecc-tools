@@ -50,6 +50,7 @@ class TimingPoint
   const std::string& launchClock() const { return _launch_clock; }
   std::size_t get_predecessor_arc_idx() const { return _predecessor_arc_idx; }
   std::map<AnalysisType, std::map<TransType, double>>& get_data_slew_map() { return _data_slew_map; }
+  const std::map<AnalysisType, std::map<TransType, double>>& get_data_slew_map() const { return _data_slew_map; }
   // Path tags retain startpoint, launch clock and ordered exception-match state.
   std::map<AnalysisType, std::map<PathSourceType, std::map<TransType, std::map<std::string, TimingPathState>>>>& get_path_state_map()
   {

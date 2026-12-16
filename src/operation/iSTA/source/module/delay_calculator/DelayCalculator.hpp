@@ -16,8 +16,11 @@
 // ***************************************************************************************
 #pragma once
 
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "ArnoldiResponseCalculator.hpp"
 #include "CellDelayCalculator.hpp"
@@ -42,7 +45,15 @@ class DelayCalculator
   friend class SparseTimingExportAdapter;
 
  public:
-  DelayCalculator(Database& database, const Config& config)
+  DelayCalculator(Database& database, const Config& config) : DelayCalculator(database, config, false) {}
+  DelayCalculator(const DelayCalculator&) = delete;
+  DelayCalculator& operator=(const DelayCalculator&) = delete;
+  static void initInst();
+  static DelayCalculator& getInst();
+  static void destroyInst();
+
+ private:
+  DelayCalculator(Database& database, const Config& config, bool shard)
       : _database(database),
         _execution_stats(database.timingExecutionStats()),
         _pin_capacitance(database),
@@ -58,21 +69,26 @@ class DelayCalculator
         _cell(database, _load, _dmp, _arnoldi, _selection),
         _wire(database, _rc, _dmp, _arnoldi, _input_port)
   {
+    // Partition from the beginning of the run, so clock/initialization entries
+    // remain available to slew and later wire arcs. No cache or DB is copied.
+    if (!shard && config.thread_number > 1)
+      for (int index = 0; index < 128; ++index)
+        _shards.emplace_back(new DelayCalculator(database, config, true));
   }
-  DelayCalculator(const DelayCalculator&) = delete;
-  DelayCalculator& operator=(const DelayCalculator&) = delete;
-  static void initInst();
-  static DelayCalculator& getInst();
-  static void destroyInst();
+
+ public:
   void clear()
   {
+    for (auto& shard : _shards)
+      shard->clear();
     _rc.clear();
     _models.clear();
     _dmp.clear();
     _arnoldi.clear();
     _input_port.clear();
   }
-  void initialize(Arc& arc) { initializeArcTiming(arc); }
+  void initialize(Arc& arc);
+  bool hasConcurrentCaches() const { return !_shards.empty(); }
   void initialize(Graph& graph);
   // Complete unvisited conditional variants after propagation, for SDF/export.
   // Does not update the aggregate delays used by timing paths.
@@ -80,18 +96,20 @@ class DelayCalculator
   // The same SDC electrical input drives both data and clock propagation.
   double inputPortSlew(std::string pin, AnalysisType analysis, TransType edge);
   std::optional<DelayResult> inputPortTiming(const std::string& pin, AnalysisType analysis, TransType edge);
-  double pinLoad(std::string pin, AnalysisType analysis, TransType edge) { return _load.pinLoad(pin, analysis, edge); }
+  double pinLoad(std::string pin, AnalysisType analysis, TransType edge);
   std::optional<DelayResult> arcDelay(Arc& arc, AnalysisType analysis, TransType input, TransType output, double slew,
                                       std::optional<double> output_slew_input = std::nullopt);
   std::optional<DelayResult> cellDelay(const std::string& pin, TimingCellArc& arc, AnalysisType analysis, TransType input, TransType output, double slew);
   double checkDelay(TimingCheckArc& arc, AnalysisType analysis, TransType clock, TransType data, double clock_slew, double data_slew);
   bool calculateDrivingCell(const std::string& pin, TimingCellArc& arc, AnalysisType analysis, TransType output, double rise_slew, double fall_slew,
-                            DelayResult& result)
-  {
-    return _cell.calculateDrivingCell(pin, arc, analysis, output, rise_slew, fall_slew, result);
-  }
+                            DelayResult& result);
 
  private:
+  // Same-net work shares one calculator and lock, independent nets may run
+  // concurrently. Inner calculators never route again or acquire nested locks.
+  DelayCalculator* shardForPin(const std::string& pin);
+  DelayCalculator* shardForArc(Arc& arc);
+  void completeCellArcDelay(Graph& graph, Arc& arc);
   void initializeArcTiming(Arc& arc);
   void initializeAnalysisArcTiming(Arc& arc, AnalysisType analysis_type);
   void initializeTransArcTiming(Arc& arc, AnalysisType analysis_type, TransType input_trans_type);
@@ -114,6 +132,8 @@ class DelayCalculator
   CheckDelayCalculator _check;
   CellDelayCalculator _cell;
   WireDelayCalculator _wire;
+  std::vector<std::unique_ptr<DelayCalculator>> _shards;
+  std::mutex _shard_mutex;
 };
 #define STADC (ista::DelayCalculator::getInst())
 }  // namespace ista

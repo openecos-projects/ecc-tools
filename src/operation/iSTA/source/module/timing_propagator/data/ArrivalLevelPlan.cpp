@@ -4,12 +4,20 @@
 #include "graph/TimingStateQuery.hpp"
 
 namespace ista::detail {
-ArrivalLevelPlan::ArrivalLevelPlan(Database& database)
+ArrivalLevelPlan::ArrivalLevelPlan(Database& database, Purpose purpose)
 {
   auto& graph = database.graph();
   const auto count = graph.vertices().size();
   if (graph.vertexOrder().size() != count || count < 256)
     return;
+  if (purpose == Purpose::kSlew)
+    for (const auto& [name, parasitic] : database.parasitics().nets()) {
+      const auto logical = database.network().nets().find(name);
+      // Re-rooted multi-driver RC models are order-sensitive across drivers;
+      // retain the original serial traversal for that uncommon case.
+      if (logical != database.network().nets().end() && logical->second.get_driver_pin_list().size() > 1)
+        return;
+    }
   TimingStateQuery query(database);
   std::vector<int32_t> levels(count, 0);
   std::vector<std::uint8_t> visited(count, 0), enabled(graph.arcs().size(), 0);
@@ -22,10 +30,15 @@ ArrivalLevelPlan::ArrivalLevelPlan(Database& database)
       if (index >= graph.arcs().size())
         return;
       auto& arc = graph.arcs()[index];
-      // These queries may use legacy mutable lookup APIs: prepare serially.
-      if (query.isDisableArc(arc) || query.shouldStopDataPropagation(arc))
+      if (query.isDisableArc(arc))
         continue;
-      if (const auto id = arc.libertyArcId(database.strings()); arc.get_type() == ArcType::kCell && id) {
+      // These queries may use legacy mutable lookup APIs: prepare serially.
+      const bool stop = purpose == Purpose::kArrival ? query.shouldStopDataPropagation(arc)
+          : arc.get_type() == ArcType::kNet && query.isSequentialClockPin(arc.get_sink_pin(database.strings()))
+              && graph.sinkPoint(arc).get_is_clock_point();
+      if (stop)
+        continue;
+      if (const auto id = arc.libertyArcId(database.strings()); purpose == Purpose::kArrival && arc.get_type() == ArcType::kCell && id) {
         const auto* cell = database.liberty().findCellArcView(*id);
         if (cell && cell->get_is_latch_data_arc()) {
           const auto& instance = database.network().instances().at(arc.get_owner_name(database.strings()));

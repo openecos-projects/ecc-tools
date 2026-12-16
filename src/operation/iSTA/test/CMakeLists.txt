@@ -458,4 +458,8 @@ set_tests_properties(ista_arnoldi_parallel PROPERTIES TIMEOUT 60 ENVIRONMENT "OM
 add_executable(test_ista_arrival_parallel EXCLUDE_FROM_ALL arrival_parallel_test.cpp)
 target_link_libraries(test_ista_arrival_parallel PRIVATE ista_data_arrival_propagator ista_required_propagator ista_timing_analyzer ista_delay_calculator OpenMP::OpenMP_CXX)
 add_test(NAME ista_arrival_parallel COMMAND test_ista_arrival_parallel)
+add_executable(test_ista_slew_parallel EXCLUDE_FROM_ALL slew_parallel_test.cpp)
+target_link_libraries(test_ista_slew_parallel PRIVATE ista_data_slew_propagator ista_graph_builder ista_delay_calculator OpenMP::OpenMP_CXX)
+add_test(NAME ista_slew_parallel COMMAND test_ista_slew_parallel)
+set_tests_properties(ista_slew_parallel PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_WAIT_POLICY=passive")
 set_tests_properties(ista_arrival_parallel PROPERTIES TIMEOUT 60 ENVIRONMENT "OMP_WAIT_POLICY=passive")

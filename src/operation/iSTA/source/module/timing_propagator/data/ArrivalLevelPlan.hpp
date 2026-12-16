@@ -17,7 +17,8 @@ namespace ista::detail {
 class ArrivalLevelPlan
 {
  public:
-  explicit ArrivalLevelPlan(Database& database);
+  enum class Purpose { kArrival, kSlew };
+  explicit ArrivalLevelPlan(Database& database, Purpose purpose = Purpose::kArrival);
   int workers(int threads) const
   {
     return !_valid || omp_in_parallel() ? 1 : std::max(1, std::min({threads, 32, static_cast<int>(_widest / 128), omp_get_thread_limit()}));

@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MulanPSL-2.0
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ArrivalLevelPlan.hpp"
+#include "DataSlewPropagator.hpp"
+#include "GraphBuilder.hpp"
+
+namespace {
+using namespace ista;
+void require(bool value, const char* message)
+{
+  if (!value)
+    throw std::runtime_error(message);
+}
+void same(double a, double b)
+{
+  require(std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b), "slew/delay changed bits");
+}
+template <typename K, typename V> void same(const std::map<K, V>& a, const std::map<K, V>& b)
+{
+  require(a.size() == b.size(), "timing map size changed");
+  for (const auto& [key, value] : a)
+    same(value, b.at(key));
+}
+
+Database fixture(int width, int depth, bool rc)
+{
+  Database db;
+  auto& cell = db.liberty().get_cell_map()["gate"];
+  cell.set_cell_name("gate");
+  cell.set_library_name("test");
+  cell.set_slew_derate_from_library(1.);
+  for (const std::string port : {"A", "B", "Y"}) {
+    auto& liberty_port = cell.get_port_map()[port];
+    liberty_port.set_is_output(port == "Y");
+    liberty_port.set_is_input(port != "Y");
+    liberty_port.set_capacitance(.005);
+  }
+  for (const std::string input : {"A", "B"}) {
+    TimingCellArc family;
+    family.set_source_port(input);
+    family.set_sink_port("Y");
+    family.set_is_timing_graph_arc(true);
+    for (int variant = 0; variant < 2; ++variant) {
+      TimingArc timing;
+      timing.set_arc_idx(variant);
+      timing.set_library_name("test");
+      timing.set_slew_derate(1.);
+      timing.set_sense(input == "A" ? TimingArcSense::kPositive : TimingArcSense::kNegative);
+      for (auto edge : {TransType::kRise, TransType::kFall}) {
+        for (auto* table : {&timing.get_delay_table_map()[edge], &timing.get_slew_table_map()[edge]}) {
+          table->set_variable_type1(TimingTableVariableType::kInputTransition);
+          table->set_variable_type2(TimingTableVariableType::kOutputCapacitance);
+          table->set_axis_list({{0., 1.}, {0., 1.}});
+          const double offset = variant * .75e-6 + (edge == TransType::kFall ? .001 : 0.);
+          table->set_value_list({.02 + offset, 2.02 + offset, .52 + offset, 2.52 + offset});
+        }
+      }
+      family.get_timing_arc_list().push_back(timing);
+    }
+    cell.get_cell_arc_list().push_back(family);
+  }
+  const auto pin = [&](const std::string& name, const std::string& instance, const std::string& port, bool output) {
+    auto& value = db.network().pins()[name];
+    value.set_full_name(db.strings(), name);
+    value.set_pin_name(db.strings(), port);
+    value.set_instance_name(db.strings(), instance);
+    value.set_is_port(instance.empty());
+    value.set_direction(output ? PinDirection::kOutput : PinDirection::kInput);
+  };
+  const auto instance = [](int layer, int lane) { return "g" + std::to_string(layer) + "_" + std::to_string(lane); };
+  for (int lane = 0; lane < width; ++lane) {
+    pin("in" + std::to_string(lane), "", "in" + std::to_string(lane), false);
+    pin("out" + std::to_string(lane), "", "out" + std::to_string(lane), true);
+    for (int layer = 0; layer < depth; ++layer) {
+      const auto name = instance(layer, lane);
+      auto& value = db.network().instances()[name];
+      value.set_instance_name(name);
+      value.set_cell_name("gate");
+      value.set_pin_name_list({name + ":A", name + ":B", name + ":Y"});
+      for (const std::string port : {"A", "B", "Y"})
+        pin(name + ":" + port, name, port, port == "Y");
+    }
+  }
+  for (int layer = -1; layer < depth; ++layer)
+    for (int lane = 0; lane < width; ++lane) {
+      const auto name = "n" + std::to_string(layer) + "_" + std::to_string(lane);
+      const auto source = layer == -1 ? "in" + std::to_string(lane) : instance(layer, lane) + ":Y";
+      std::vector<std::string> pins{source};
+      if (layer + 1 == depth)
+        pins.push_back("out" + std::to_string(lane));
+      else {
+        pins.push_back(instance(layer + 1, lane) + ":A");
+        pins.push_back(instance(layer + 1, (lane + 1) % width) + ":B");
+      }
+      auto& net = db.network().nets()[name];
+      net.set_net_name(name);
+      net.set_pin_name_list(pins);
+      for (const auto& member : pins)
+        db.network().pins().at(member).set_net_name(db.strings(), name);
+      // Include actual RC work among a wide level without spending minutes in
+      // thousands of small full-waveform fits in a functional regression.
+      if (rc && lane % 32 == 0) {
+        auto& parasitic = db.parasitics().nets()[name];
+        parasitic.set_net_name(name);
+        for (std::size_t index = 0; index < pins.size(); ++index) {
+          parasitic.get_node_map()[pins[index]].set_capacitance(.001 * (index + 1));
+          if (index) {
+            ParasiticResistor resistor;
+            resistor.set_source_node(source);
+            resistor.set_sink_node(pins[index]);
+            resistor.set_resistance(40. + index * 20.);
+            parasitic.get_resistor_list().push_back(resistor);
+          }
+        }
+      }
+    }
+  GraphBuilder(db).build();
+  for (int lane = 0; lane < width; ++lane)
+    for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
+      for (auto edge : {TransType::kRise, TransType::kFall})
+        db.graph().points().at("in" + std::to_string(lane)).get_data_slew_map()[mode][edge]
+            = .1 + (lane % 3) * .75e-6 + (mode == AnalysisType::kMin ? .01 : 0.);
+  return db;
+}
+
+void compare(Database& a, Database& b)
+{
+  require(a.network().pins().size() == b.network().pins().size(), "parallel lookup inserted a pin");
+  for (const auto& [name, point] : a.graph().points())
+    same(point.get_data_slew_map(), b.graph().points().at(name).get_data_slew_map());
+  require(a.graph().arcs().size() == b.graph().arcs().size(), "arc count changed");
+  for (std::size_t index = 0; index < a.graph().arcs().size(); ++index) {
+    auto& x = a.graph().arcs()[index];
+    auto& y = b.graph().arcs()[index];
+    same(x.get_graph_delay_map(), y.get_graph_delay_map());
+    same(x.get_timing_arc_delay_map(), y.get_timing_arc_delay_map());
+    same(x.get_input_output_delay_map(), y.get_input_output_delay_map());
+    same(x.get_trans_delay_map(), y.get_trans_delay_map());
+    for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
+      for (auto edge : {TransType::kRise, TransType::kFall})
+        require(x.rcFailed(mode, edge) == y.rcFailed(mode, edge), "RC failure flag changed");
+  }
+}
+
+double run(Database& db, int threads)
+{
+  Config config;
+  config.thread_number = threads;
+  config.small_net_limit_ps = 0.; // Exercise full Arnoldi on the RC fixture.
+  DelayCalculator delay(db, config);
+  delay.initialize(db.graph());
+  const auto begin = std::chrono::steady_clock::now();
+  DataSlewPropagator(db, delay, threads).propagate();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+}
+
+void benchmark(int width, int depth, bool rc)
+{
+  require(width > 0 && width <= 4096 && depth > 0 && depth <= 64, "benchmark bounds exceeded");
+  auto original = fixture(width, depth, rc);
+  auto reference = original;
+  const auto serial = run(reference, 1);
+  std::cout << "vertices,arcs,rc,threads,worker_cap,seconds,speedup,different_bits\n";
+  std::cout << original.graph().vertices().size() << ',' << original.graph().arcs().size() << ',' << rc << ",1,1," << serial << ",1,0\n";
+  for (int threads : {2, 4, 8, 16, 32}) {
+    auto parallel = original;
+    const auto elapsed = run(parallel, threads);
+    compare(reference, parallel);
+    const detail::ArrivalLevelPlan plan(parallel, detail::ArrivalLevelPlan::Purpose::kSlew);
+    std::cout << original.graph().vertices().size() << ',' << original.graph().arcs().size() << ',' << rc << ',' << threads << ','
+              << plan.workers(threads) << ',' << elapsed << ',' << serial / elapsed << ",0\n" << std::flush;
+  }
+}
+
+void regression()
+{
+  for (bool rc : {false, true}) {
+    auto original = fixture(256, 2, rc);
+    require(detail::ArrivalLevelPlan(original, detail::ArrivalLevelPlan::Purpose::kSlew).workers(8) > 1,
+            "fixture did not exercise parallel slew");
+    auto reference = original;
+    run(reference, 1);
+    if (rc) {
+      bool observed_rc = false;
+      for (auto& arc : reference.graph().arcs())
+        if (arc.get_type() == ArcType::kNet && reference.parasitics().nets().contains(arc.get_owner_name(reference.strings()))) {
+          require(!arc.rcFailed(AnalysisType::kMax, TransType::kRise), "RC fixture silently used failure fallback");
+          const auto mode = arc.get_graph_delay_map().find(AnalysisType::kMax);
+          if (mode != arc.get_graph_delay_map().end() && mode->second.contains(TransType::kRise)
+              && mode->second.at(TransType::kRise).contains(TransType::kRise)
+              && mode->second.at(TransType::kRise).at(TransType::kRise) > 0.)
+            observed_rc = true;
+        }
+      require(observed_rc, "RC fixture did not calculate positive wire delay");
+    }
+    for (int threads : {2, 8}) {
+      auto parallel = original;
+      run(parallel, threads);
+      compare(reference, parallel);
+      require(!parallel.graph().points().at("out0").get_data_slew_map().empty(), "slew did not reach output");
+    }
+  }
+  auto narrow = fixture(8, 4, false);
+  auto serial = narrow;
+  run(serial, 1);
+  run(narrow, 8);
+  compare(serial, narrow);
+  require(detail::ArrivalLevelPlan(narrow, detail::ArrivalLevelPlan::Purpose::kSlew).workers(8) == 1, "narrow fallback missing");
+
+  auto rich = fixture(256, 3, false);
+  // Reverse stored fanin and deliberately repeat an arc; the prepared plan
+  // must use the original source traversal order rather than incoming order.
+  for (auto& vertex : rich.graph().vertices())
+    std::reverse(vertex.get_incoming_arc_list().begin(), vertex.get_incoming_arc_list().end());
+  auto repeated = rich.graph().arcs().front();
+  const auto source = repeated.get_source_vertex_idx(), sink = repeated.get_sink_vertex_idx();
+  rich.graph().vertices()[source].get_outgoing_arc_list().push_back(rich.graph().arcs().size());
+  rich.graph().vertices()[sink].get_incoming_arc_list().push_back(rich.graph().arcs().size());
+  rich.graph().arcs().push_back(repeated);
+  auto disabled = repeated;
+  disabled.set_is_loop_disable(true);
+  disabled.set_source_vertex_idx(sink);
+  disabled.set_sink_vertex_idx(source);
+  disabled.set_source_pin(rich.strings(), repeated.get_sink_pin(rich.strings()));
+  disabled.set_sink_pin(rich.strings(), repeated.get_source_pin(rich.strings()));
+  rich.graph().vertices()[sink].get_outgoing_arc_list().push_back(rich.graph().arcs().size());
+  rich.graph().arcs().push_back(disabled);
+  auto ordered = rich;
+  run(ordered, 1);
+  run(rich, 8);
+  compare(ordered, rich);
+  auto partial = fixture(256, 2, false);
+  partial.graph().vertexOrder().pop_back();
+  auto partial_serial = partial;
+  run(partial_serial, 1);
+  run(partial, 8);
+  compare(partial_serial, partial);
+  require(detail::ArrivalLevelPlan(partial, detail::ArrivalLevelPlan::Purpose::kSlew).workers(8) == 1,
+          "incomplete topology did not fall back");
+
+  auto clock_sink = fixture(256, 2, false);
+  clock_sink.network().instances().at("g0_0").set_is_sequential(true);
+  clock_sink.network().instances().at("g0_0").set_clock_pin_name("g0_0:A");
+  for (bool is_clock : {false, true}) {
+    auto clock_case = clock_sink;
+    clock_case.graph().points().at("g0_0:A").set_is_clock_point(is_clock);
+    auto expected = clock_case;
+    run(expected, 1);
+    run(clock_case, 8);
+    compare(expected, clock_case);
+    require(clock_case.graph().points().at("g0_0:A").get_data_slew_map().empty() == is_clock,
+            "sequential clock sink stopping changed");
+  }
+  auto multiple_drivers = fixture(256, 2, false);
+  const auto name = multiple_drivers.network().nets().begin()->first;
+  multiple_drivers.network().nets().begin()->second.get_driver_pin_list().push_back("other");
+  multiple_drivers.parasitics().nets()[name].set_net_name(name);
+  require(detail::ArrivalLevelPlan(multiple_drivers, detail::ArrivalLevelPlan::Purpose::kSlew).workers(8) == 1,
+          "multi-driver RC did not preserve serial model re-rooting");
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+  try {
+    if (argc == 5 && std::string(argv[1]) == "--bench")
+      benchmark(std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]) != 0);
+    else
+      regression();
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

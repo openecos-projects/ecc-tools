@@ -23,6 +23,8 @@
 #include <vector>
 
 #include "DelayCalculator.hpp"
+#include "ArrivalLevelPlan.hpp"
+#include "Logger.hpp"
 #include "TimingTolerance.hpp"
 #include "TransitionFilter.hpp"
 #include "network/Network.hpp"
@@ -41,6 +43,19 @@ void DataSlewPropagator::propagate()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kDataSlew);
   Database& database = _database;
+  if (_threads > 1 && _delay.hasConcurrentCaches()) {
+    const detail::ArrivalLevelPlan plan(database, detail::ArrivalLevelPlan::Purpose::kSlew);
+    if (plan.execute(_threads, [&](int32_t vertex) {
+          // One writer owns this sink and each of its incoming arcs. Preserve
+          // the original source/outgoing order for tolerance-based reductions.
+          for (const auto index : plan.incoming(vertex))
+            propagateDataSlewDelayArc(index);
+        })) {
+      STALOG.info(Loc::current(), "Slew level execution: vertices=", database.graph().vertices().size(), ", levels=", plan.levelCount(),
+                  ", widest=", plan.widestLevel(), ", worker_cap=", plan.workers(_threads));
+      return;
+    }
+  }
   for (int32_t vertex_idx : database.graph().vertexOrder()) {
     for (std::size_t arc_idx : database.graph().vertices()[vertex_idx].get_outgoing_arc_list()) {
       if (_path_query.isDisableArc(database.graph().arcs()[arc_idx])) {
@@ -122,7 +137,9 @@ void DataSlewPropagator::updateDataSlew(TimingPoint& timing_point, AnalysisType 
 
 bool DataSlewPropagator::hasDataSlew(TimingPoint& timing_point, AnalysisType analysis_type, TransType trans_type)
 {
-  return timing_point.get_data_slew_map().count(analysis_type) > 0 && timing_point.get_data_slew_map()[analysis_type].count(trans_type) > 0;
+  const auto& slews = static_cast<const TimingPoint&>(timing_point).get_data_slew_map();
+  const auto mode = slews.find(analysis_type);
+  return mode != slews.end() && mode->second.contains(trans_type);
 }
 
 bool DataSlewPropagator::isBetterDelay(double candidate_delay, double current_delay, AnalysisType analysis_type)
