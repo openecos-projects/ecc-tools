@@ -340,7 +340,7 @@ void RequiredPropagator::updateSlack()
     }
   };
   auto& vertices = database.graph().vertices();
-  const int workers = omp_in_parallel() ? 1 : std::max(1, std::min({_threads, 32, static_cast<int>(std::min<std::size_t>(vertices.size() / 128, 32)), omp_get_thread_limit()}));
+  const int workers = omp_in_parallel() ? 1 : std::max(1, std::min({_threads, static_cast<int>(vertices.size() / 128), omp_get_thread_limit()}));
   if (workers == 1) {
     for (auto& vertex : vertices)
       update(vertex);

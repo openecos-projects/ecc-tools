@@ -177,6 +177,10 @@ void required(Database& db, int threads)
 }
 void regression()
 {
+  {
+    auto wide = fixture(8192, 2, 1, false);
+    require(detail::ArrivalLevelPlan(wide).workers(64) == std::min(64, omp_get_thread_limit()), "wide level capped below requested workers");
+  }
   // The map key remains the predecessor identity even for imported states
   // whose redundant stored tag is missing or different.
   auto aliases = fixture(1, 2, 1, false);

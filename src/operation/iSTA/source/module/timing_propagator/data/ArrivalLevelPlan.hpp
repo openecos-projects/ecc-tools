@@ -23,7 +23,7 @@ class ArrivalLevelPlan
   bool ownsFanout(std::size_t vertex) const { return _owns_fanout[vertex]; }
   int workers(int threads) const
   {
-    return !_valid || omp_in_parallel() ? 1 : std::max(1, std::min({threads, 32, static_cast<int>(_widest / 128), omp_get_thread_limit()}));
+    return !_valid || omp_in_parallel() ? 1 : std::max(1, std::min({threads, static_cast<int>(_widest / 128), omp_get_thread_limit()}));
   }
   std::size_t levelCount() const { return _levels.empty() ? 0 : _levels.size() - 1; }
   std::size_t widestLevel() const { return _widest; }

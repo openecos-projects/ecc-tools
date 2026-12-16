@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -71,9 +72,13 @@ class DelayCalculator
   {
     // Partition from the beginning of the run, so clock/startpoint entries
     // remain available to slew and later wire arcs. No cache or DB is copied.
-    if (!shard && config.thread_number > 1)
-      for (int index = 0; index < 128; ++index)
+    if (!shard && config.thread_number > 1) {
+      // Keep four independently lockable caches per worker on wide machines.
+      const int shards = 4 * std::clamp(config.thread_number, 32, 1024);
+      _shards.reserve(shards);
+      for (int index = 0; index < shards; ++index)
         _shards.emplace_back(new DelayCalculator(database, config, true));
+    }
   }
 
  public:
