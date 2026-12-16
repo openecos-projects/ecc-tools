@@ -39,30 +39,32 @@ bool isCutViolationType(ViolationType type)
   }
 }
 
-const std::set<ViolationType>& getExpandedCheckTypes(DENetType net_type, const std::set<ViolationType>& check_type_set)
+const std::set<ViolationType>& getExpandedCheckTypes(DENetType net_type, const std::set<ViolationType>& check_type_set,
+                                                     bool skip_single_net_violation)
 {
   if (!check_type_set.empty() || (net_type != DENetType::kRouteHybrid && net_type != DENetType::kPatchHybrid)) {
     return check_type_set;
   }
 
-  static const std::set<ViolationType> route_types = {ViolationType::kCornerFillSpacing,
-                                                      ViolationType::kCutEOLSpacing,
-                                                      ViolationType::kCutShort,
-                                                      ViolationType::kDifferentLayerCutSpacing,
-                                                      ViolationType::kEnclosureEdge,
-                                                      ViolationType::kEnclosureParallel,
-                                                      ViolationType::kEndOfLineSpacing,
-                                                      ViolationType::kJogToJogSpacing,
-                                                      ViolationType::kMacroObsSpacing,
-                                                      ViolationType::kMaxViaStack,
-                                                      ViolationType::kMetalShort,
-                                                      ViolationType::kMinHole,
-                                                      ViolationType::kMinimumArea,
-                                                      ViolationType::kMinStep,
-                                                      ViolationType::kNonsufficientMetalOverlap,
-                                                      ViolationType::kNotchSpacing,
-                                                      ViolationType::kParallelRunLengthSpacing,
-                                                      ViolationType::kSameLayerCutSpacing};
+  static const std::set<ViolationType> multi_net_types = {ViolationType::kCornerFillSpacing,
+                                                          ViolationType::kCutEOLSpacing,
+                                                          ViolationType::kCutShort,
+                                                          ViolationType::kDifferentLayerCutSpacing,
+                                                          ViolationType::kEnclosureEdge,
+                                                          ViolationType::kEndOfLineSpacing,
+                                                          ViolationType::kMacroObsSpacing,
+                                                          ViolationType::kMetalShort,
+                                                          ViolationType::kParallelRunLengthSpacing,
+                                                          ViolationType::kSameLayerCutSpacing};
+  if (skip_single_net_violation) {
+    return multi_net_types;
+  }
+  static const std::set<ViolationType> route_types = [] {
+    auto types = multi_net_types;
+    types.insert({ViolationType::kEnclosureParallel, ViolationType::kJogToJogSpacing, ViolationType::kMaxViaStack, ViolationType::kMinHole,
+                  ViolationType::kMinimumArea, ViolationType::kMinStep, ViolationType::kNonsufficientMetalOverlap, ViolationType::kNotchSpacing});
+    return types;
+  }();
   static const std::set<ViolationType> patch_types = [] {
     auto types = route_types;
     types.insert({ViolationType::kMaximumWidth, ViolationType::kMinimumWidth, ViolationType::kOffGridOrWrongWay, ViolationType::kOutOfDie});
@@ -114,7 +116,7 @@ void DRCEngine::init()
 std::vector<Violation> DRCEngine::getViolationList(DETask& de_task)
 {
   const auto& requested_check_types = de_task.get_check_type_set();
-  const auto& check_types = getExpandedCheckTypes(de_task.get_net_type(), requested_check_types);
+  const auto& check_types = getExpandedCheckTypes(de_task.get_net_type(), requested_check_types, de_task.get_skip_single_net_violation());
   auto violations
       = RTI.getViolationList(de_task.get_env_shape_list(), de_task.get_net_pin_shape_map(), de_task.get_net_result_map(), de_task.get_net_patch_map(),
                              check_types, de_task.get_check_region_list(), de_task.get_verification_options(), requested_check_types.empty());
@@ -127,11 +129,12 @@ std::vector<Violation> DRCEngine::getViolationList(const std::vector<ids::Shape>
                                                    const std::vector<ids::Shape>& ids_result_shape_list,
                                                    const std::set<int32_t>& need_checked_net_set, const std::set<ViolationType>& check_type_set,
                                                    const std::vector<LayerRect>& check_region_list, DEProcType proc_type, DENetType net_type,
-                                                   const ids::VerificationOptions* options, bool skip_single_net_violation)
+                                                   const ids::VerificationOptions* options, bool skip_single_net_violation,
+                                                   std::optional<size_t> checked_net_count)
 {
-  const auto& check_types = getExpandedCheckTypes(net_type, check_type_set);
+  const auto& check_types = getExpandedCheckTypes(net_type, check_type_set, skip_single_net_violation);
   return filterViolationList(RTI.getViolationList(ids_env_shape_list, ids_result_shape_list, check_types, check_region_list, options, check_type_set.empty()),
-                             need_checked_net_set, proc_type, net_type, skip_single_net_violation);
+                             need_checked_net_set, proc_type, net_type, skip_single_net_violation, checked_net_count);
 }
 
 void DRCEngine::destroy()
@@ -165,7 +168,8 @@ void DRCEngine::getViolationListByInterface(DETask& de_task)
 }
 
 std::vector<Violation> DRCEngine::filterViolationList(std::vector<Violation> violation_list, const std::set<int32_t>& need_checked_net_set,
-                                                      DEProcType proc_type, DENetType net_type, bool skip_single_net_violation)
+                                                      DEProcType proc_type, DENetType net_type, bool skip_single_net_violation,
+                                                      std::optional<size_t> checked_net_count)
 {
   ScaleAxis& gcell_axis = RTDM.getDatabase().get_gcell_axis();
 
@@ -186,7 +190,8 @@ std::vector<Violation> DRCEngine::filterViolationList(std::vector<Violation> vio
     bool exist_checked_net = false;
     {
       for (int32_t violation_net_idx : violation.get_violation_net_set()) {
-        if (RTUTIL.exist(need_checked_net_set, violation_net_idx)) {
+        if (checked_net_count ? violation_net_idx >= 0 && static_cast<size_t>(violation_net_idx) < *checked_net_count
+                              : need_checked_net_set.contains(violation_net_idx)) {
           exist_checked_net = true;
           break;
         }

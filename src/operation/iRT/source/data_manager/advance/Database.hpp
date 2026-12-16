@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <optional>
+
 #include "CutLayer.hpp"
 #include "Die.hpp"
 #include "Logger.hpp"
@@ -57,7 +59,16 @@ class Database
   Die& get_die() { return _die; }
   Row& get_row() { return _row; }
   std::vector<RoutingLayer>& get_routing_layer_list() { return _routing_layer_list; }
+  const auto& get_routing_layer_list() const { return _routing_layer_list; }
   std::vector<CutLayer>& get_cut_layer_list() { return _cut_layer_list; }
+  const auto& get_cut_layer_list() const { return _cut_layer_list; }
+  std::optional<int32_t> findRoutingIDBLayerId(int32_t routing_layer_idx) const
+  {
+    const auto it = std::ranges::find(_routing_idb_layer_id_to_idx_map, routing_layer_idx, &std::pair<const int32_t, int32_t>::second);
+    return it == _routing_idb_layer_id_to_idx_map.end() ? std::nullopt : std::optional{it->first};
+  }
+  std::optional<std::pair<int32_t, int32_t>>& get_max_via_stack_routing_range() { return _max_via_stack_routing_range; }
+  std::vector<bool>& get_cut_layer_has_fixed_pin() { return _cut_layer_has_fixed_pin; }
   std::map<int32_t, int32_t>& get_routing_idb_layer_id_to_idx_map() { return _routing_idb_layer_id_to_idx_map; }
   std::map<int32_t, int32_t>& get_cut_idb_layer_id_to_idx_map() { return _cut_idb_layer_id_to_idx_map; }
   std::map<std::string, int32_t>& get_routing_layer_name_to_idx_map() { return _routing_layer_name_to_idx_map; }
@@ -65,6 +76,7 @@ class Database
   std::map<std::string, int32_t>& get_cut_layer_name_to_idx_map() { return _cut_layer_name_to_idx_map; }
   std::map<int32_t, std::vector<int32_t>>& get_cut_to_adjacent_routing_map() { return _cut_to_adjacent_routing_map; }
   std::vector<std::vector<ViaMaster>>& get_layer_via_master_list() { return _layer_via_master_list; }
+  const auto& get_layer_via_master_list() const { return _layer_via_master_list; }
   std::map<int32_t, PlanarRect>& get_layer_enclosure_map() { return _layer_enclosure_map; }
   std::map<int32_t, PlanarRect>& get_layer_cut_shape_map() { return _layer_cut_shape_map; }
   std::vector<Obstacle>& get_routing_obstacle_list() { return _routing_obstacle_list; }
@@ -82,6 +94,7 @@ class Database
   std::vector<GridMap<RoutingEdge>>& get_routing_h_edge_map() { return _routing_h_edge_map; }
   std::vector<GridMap<RoutingEdge>>& get_routing_v_edge_map() { return _routing_v_edge_map; }
   std::array<std::map<int32_t, FixedRectRTree>, 2>& get_type_layer_fixed_rect_rtree_map() { return _type_layer_fixed_rect_rtree_map; }
+  const auto& get_type_layer_fixed_rect_rtree_map() const { return _type_layer_fixed_rect_rtree_map; }
   AccessPointRTree& get_access_point_rtree() { return _access_point_rtree; }
   GlobalResultRTree& get_global_result_rtree() { return _global_result_rtree; }
   ViolationRTree& get_violation_rtree() { return _violation_rtree; }
@@ -106,6 +119,8 @@ class Database
   Row _row;
   std::vector<RoutingLayer> _routing_layer_list;
   std::vector<CutLayer> _cut_layer_list;
+  std::optional<std::pair<int32_t, int32_t>> _max_via_stack_routing_range;
+  std::vector<bool> _cut_layer_has_fixed_pin;
   std::map<int32_t, int32_t> _routing_idb_layer_id_to_idx_map;
   std::map<int32_t, int32_t> _cut_idb_layer_id_to_idx_map;
   std::map<std::string, int32_t> _routing_layer_name_to_idx_map;

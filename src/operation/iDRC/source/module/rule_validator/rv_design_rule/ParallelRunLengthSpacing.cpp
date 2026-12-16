@@ -16,12 +16,220 @@
 // ***************************************************************************************
 #include <algorithm>
 #include <limits>
+#include <tuple>
 
 #include "RuleValidator.hpp"
 
 namespace idrc {
-
 namespace {
+
+size_t firstPositivePRLIndex(const ParallelRunLengthSpacingRule& rule)
+{
+  for (size_t index = 1; index < rule.parallel_length_list.size(); ++index) {
+    if (rule.parallel_length_list[index] > 0) {
+      return index;
+    }
+  }
+  return rule.parallel_length_list.size();
+}
+
+int32_t mergedPRLWidthThreshold(const ParallelRunLengthSpacingRule& rule, size_t first_pos)
+{
+  if (!rule.has_spacing_table || first_pos >= rule.parallel_length_list.size()) {
+    return std::numeric_limits<int32_t>::max();
+  }
+  for (size_t i = 0; i < rule.width_list.size(); ++i) {
+    auto row = rule.width_parallel_length_map[i];
+    if (row.back() > row[first_pos - 1]) {
+      return i == 0 ? -1 : rule.width_list[i];
+    }
+  }
+  return std::numeric_limits<int32_t>::max();
+}
+
+Orientation facingSide(const PlanarRect& anchor, const PlanarRect& target)
+{
+  if (anchor.get_ur_y() < target.get_ll_y()) {
+    return Orientation::kNorth;
+  }
+  if (target.get_ur_y() < anchor.get_ll_y()) {
+    return Orientation::kSouth;
+  }
+  return anchor.get_ur_x() < target.get_ll_x() ? Orientation::kEast : Orientation::kWest;
+}
+
+// Face-aligned coordinate system for the four sides of an anchor rectangle.
+struct PRLFace
+{
+  PRLFace(const PlanarRect& anchor, Orientation side)
+      : horizontal(side == Orientation::kNorth || side == Orientation::kSouth),
+        positive(side == Orientation::kNorth || side == Orientation::kEast),
+        lo(horizontal ? anchor.get_ll_x() : anchor.get_ll_y()),
+        hi(horizontal ? anchor.get_ur_x() : anchor.get_ur_y()),
+        edge(horizontal ? (positive ? anchor.get_ur_y() : anchor.get_ll_y()) : (positive ? anchor.get_ur_x() : anchor.get_ll_x()))
+  {
+  }
+
+  int32_t begin(const GTLRectInt& r) const { return horizontal ? gtl::xl(r) : gtl::yl(r); }
+  int32_t end(const GTLRectInt& r) const { return horizontal ? gtl::xh(r) : gtl::yh(r); }
+  int64_t gap(const GTLRectInt& r) const
+  {
+    return positive ? (horizontal ? gtl::yl(r) : gtl::xl(r)) - edge : edge - (horizontal ? gtl::yh(r) : gtl::xh(r));
+  }
+
+  PlanarRect strip(int32_t start, int32_t stop, int32_t near_gap, int32_t far_gap) const
+  {
+    const auto clamp = [](int64_t coord) {
+      return static_cast<int32_t>(std::clamp<int64_t>(coord, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
+    };
+    const int32_t low = clamp(positive ? edge + near_gap : edge - far_gap);
+    const int32_t high = clamp(positive ? edge + far_gap : edge - near_gap);
+    return horizontal ? PlanarRect(start, low, stop, high) : PlanarRect(low, start, high, stop);
+  }
+
+  bool horizontal;
+  bool positive;
+  int32_t lo;
+  int32_t hi;
+  int64_t edge;
+};
+
+struct PRLPiece
+{
+  int32_t lo;
+  int32_t hi;
+  int32_t gap;
+  int32_t width;
+  bool has_result_pair;
+};
+
+struct MergedPRL
+{
+  MergedPRL(const RVLayerData& layer, ParallelRunLengthSpacingRule& rule, size_t first_pos, bool env_pass)
+      : layer(layer), rule(rule), first_pos(first_pos), env_pass(env_pass)
+  {
+  }
+
+  const RVLayerData& layer;
+  ParallelRunLengthSpacingRule& rule;
+  const size_t first_pos;
+  bool env_pass;
+  std::set<std::tuple<int32_t, int32_t, Orientation>> visited;
+  std::vector<int32_t> spacings;
+  std::vector<std::pair<GTLRectInt, int32_t>> neighbors;
+  std::vector<std::pair<int32_t, int32_t>> blocked;
+  std::vector<PRLPiece> pieces;
+  std::vector<std::pair<int32_t, int32_t>> reported;
+
+  void addVisiblePieces(const PRLFace& face, int32_t anchor_id, int32_t contrib_id, PRLPiece piece)
+  {
+    const PlanarRect gap_rect = face.strip(piece.lo, piece.hi, 0, piece.gap);
+    blocked.clear();
+    for (const auto& [rect, id] : neighbors) {
+      if (id != anchor_id && id != contrib_id && DRCUTIL.isOpenOverlap(DRCUTIL.convertToPlanarRect(rect), gap_rect)) {
+        blocked.emplace_back(face.begin(rect), face.end(rect));
+      }
+    }
+    std::ranges::sort(blocked);
+    for (const auto& [lo, hi] : blocked) {
+      if (piece.lo < lo) {
+        pieces.push_back({piece.lo, lo, piece.gap, piece.width, piece.has_result_pair});
+      }
+      piece.lo = std::max(piece.lo, hi);
+      if (piece.lo >= piece.hi) {
+        return;
+      }
+    }
+    pieces.push_back(piece);
+  }
+
+  void collectPieces(const PRLFace& face, int32_t anchor_id, int32_t anchor_w, int32_t target_poly_id, int32_t spacing)
+  {
+    const bool anchor_env = layer.getMaxRect(anchor_id).isEnv;
+    const PlanarRect halo = face.strip(face.lo, face.hi, 1, spacing - 1);
+    neighbors.clear();
+    layer.queryMaxRects(DRCUTIL.convertToGTLRectInt(halo), std::back_inserter(neighbors));
+    pieces.clear();
+    for (const auto& [rect, id] : neighbors) {
+      const auto& contrib = layer.getMaxRect(id);
+      const bool result_pair = !(anchor_env && contrib.isEnv);
+      if (contrib.polygon_id != target_poly_id || (env_pass && result_pair)) {
+        continue;
+      }
+      const int32_t lo = std::max(face.lo, face.begin(rect));
+      const int32_t hi = std::min(face.hi, face.end(rect));
+      const int64_t gap = face.gap(rect);
+      if (lo < hi && gap > 0 && gap < spacing) {
+        const int32_t width = std::max(anchor_w, DRCUTIL.convertToPlanarRect(rect).getWidth());
+        addVisiblePieces(face, anchor_id, id, {lo, hi, static_cast<int32_t>(gap), width, result_pair});
+      }
+    }
+  }
+
+  void collect(int32_t anchor_id, const PlanarRect& anchor, int32_t target_poly_id, const PlanarRect& target, auto&& emit)
+  {
+    const Orientation side = facingSide(anchor, target);
+    const PRLFace face(anchor, side);
+    const auto& target_poly = layer.getPolygon(target_poly_id);
+    if (target_poly.max_rect_count < 2 || first_pos >= rule.parallel_length_list.size()
+        || face.hi - face.lo <= rule.parallel_length_list[first_pos] || !visited.emplace(anchor_id, target_poly_id, side).second) {
+      return;
+    }
+    const int32_t anchor_w = anchor.getWidth();
+    const int32_t probe_w = std::max(anchor_w, target_poly.max_rect_width);
+    const int32_t base = rule.getSpacing(anchor_w, 1);
+    spacings.clear();
+    for (size_t i = 0; i < rule.width_list.size(); ++i) {
+      if (i > 0 && rule.width_list[i] >= probe_w) {
+        break;
+      }
+      if (i + 1 < rule.width_list.size() && rule.width_list[i + 1] < anchor_w) {
+        continue;
+      }
+      const auto row = rule.width_parallel_length_map[i];
+      for (size_t j = first_pos - 1; j < rule.parallel_length_list.size(); ++j) {
+        if (j > 0 && rule.parallel_length_list[j] >= face.hi - face.lo) {
+          break;
+        }
+        const int32_t spacing = row[j];
+        if (spacing > base && spacing > 1) {
+          spacings.push_back(spacing);
+        }
+      }
+    }
+    std::ranges::sort(spacings, std::greater<>());
+    spacings.erase(std::unique(spacings.begin(), spacings.end()), spacings.end());
+    reported.clear();
+    for (int32_t spacing : spacings) {
+      collectPieces(face, anchor_id, anchor_w, target_poly_id, spacing);
+      std::ranges::sort(pieces, [](const PRLPiece& a, const PRLPiece& b) {
+        return std::tie(a.lo, a.hi) < std::tie(b.lo, b.hi);
+      });
+      for (size_t i = 0; i < pieces.size();) {
+        PRLPiece run = pieces[i++];
+        while (i < pieces.size() && pieces[i].lo <= run.hi) {
+          const auto& piece = pieces[i++];
+          run.hi = std::max(run.hi, piece.hi);
+          run.gap = std::max(run.gap, piece.gap);
+          run.width = std::max(run.width, piece.width);
+          run.has_result_pair |= piece.has_result_pair;
+        }
+        if (!env_pass && !run.has_result_pair) {
+          continue;
+        }
+        const int32_t required = rule.getSpacing(run.width, run.hi - run.lo);
+        const auto covers_run = [&](const auto& span) { return span.first <= run.lo && run.hi <= span.second; };
+        if (required < spacing || run.gap >= required || std::ranges::any_of(reported, covers_run)) {
+          continue;
+        }
+        if (emit(anchor_id, target_poly_id, required, face.strip(run.lo, run.hi, 0, run.gap)) && spacing != spacings.back()) {
+          reported.emplace_back(run.lo, run.hi);
+        }
+      }
+    }
+  }
+};
+
 using Source = std::pair<GTLRectInt, const DRCShape*>;
 using Requirement = std::pair<int32_t, bool>;  // required DBU, advisory only
 using SpacingMarker = std::pair<Requirement, PlanarRect>;
@@ -130,6 +338,8 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
     }
     const bgi::rtree<Source, bgi::quadratic<16>> ndr_index(sources);
     std::vector<Source> candidates;
+    const size_t first_pos = firstPositivePRLIndex(parallel_run_length_spacing_rule);
+    const int32_t merged_width_threshold = mergedPRLWidthThreshold(parallel_run_length_spacing_rule, first_pos);
 
     // Check both directions when clipping or shrinking can change which shapes cover the spacing rectangle.
     const auto obs_net = rv_layer_data.nets.find(-1);
@@ -148,6 +358,23 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
     std::set<int32_t> nets_needing_env_checks;
     std::vector<std::pair<GTLRectInt, int32_t>> neighbor_rect_id_list;
     const auto collect_violations = [&](bool env_pass) {
+      MergedPRL merged(rv_layer_data, parallel_run_length_spacing_rule, first_pos, env_pass);
+      auto& violations = env_pass ? env_net_required_violation_rect_map : net_required_violation_rect_map;
+      const auto emit = [&](int32_t anchor_id, int32_t target_poly_id, int32_t required, const PlanarRect& marker) {
+        std::set<int32_t> nets{rv_layer_data.getNetIdxByMaxRectId(anchor_id), rv_layer_data.getNetIdxByPolygonId(target_poly_id)};
+        const Requirement requirement{required, false};
+        if (env_pass) {
+          const auto it = net_required_violation_rect_map.find(nets);
+          if (it == net_required_violation_rect_map.end() || !it->second.contains(requirement)) {
+            return false;
+          }
+        }
+        auto& rects = violations[std::move(nets)][requirement];
+        if (std::ranges::find(rects, marker) == rects.end()) {
+          rects.push_back(marker);
+        }
+        return true;
+      };
       for (const auto& [net_idx, routing_net] : rv_layer_data.nets) {
         if (net_idx == -1 || (env_pass && (!routing_net.has_env || !nets_needing_env_checks.contains(net_idx)))
             || (!env_pass && symmetric_queries && !routing_net.has_result)) {
@@ -177,29 +404,53 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
               continue;
             }
 
-            PlanarRect violation_rect = DRCUTIL.getSpacingRect(rect, env_rect);
+            const int32_t max_w = std::max(rect.getWidth(), env_rect.getWidth());
+            const double dist = DRCUTIL.getEuclideanDistance(rect, env_rect);
             bool is_prl_violation = false, is_spacing_violation = false;
             int32_t real_prl_spacing = 0, real_spacing = 0;
             // prl rules
             if (has_spacing_table) {
-              int32_t prl = DRCUTIL.getParallelLength(rect, env_rect);
-              real_prl_spacing = parallel_run_length_spacing_rule.getSpacing(std::max(rect.getWidth(), env_rect.getWidth()), prl);
-              is_prl_violation = DRCUTIL.getEuclideanDistance(rect, env_rect) < real_prl_spacing;
+              const int32_t prl = DRCUTIL.getParallelLength(rect, env_rect);
+              real_prl_spacing = parallel_run_length_spacing_rule.getSpacing(max_w, prl);
+              is_prl_violation = dist < real_prl_spacing;
+              if (net_idx != env_net_idx && prl > 0) {
+                const auto try_merged = [&](int32_t anchor_id, const PlanarRect& anchor, int32_t target_poly_id, const PlanarRect& target) {
+                  const auto& target_poly = rv_layer_data.getPolygon(target_poly_id);
+                  if (target_poly.max_rect_count < 2) {
+                    return;
+                  }
+                  const int32_t probe_w = std::max(anchor.getWidth(), target_poly.max_rect_width);
+                  if (probe_w > merged_width_threshold) {
+                    const int32_t max_possible_spacing = parallel_run_length_spacing_rule.getSpacing(probe_w, std::numeric_limits<int32_t>::max());
+                    if (max_possible_spacing > real_prl_spacing && dist < max_possible_spacing) {
+                      merged.collect(anchor_id, anchor, target_poly_id, target, emit);
+                    }
+                  }
+                };
+                try_merged(env_max_rect_id, env_rect, max_rect_data.polygon_id, rect);
+                try_merged(curr_id, rect, other.polygon_id, env_rect);
+              }
             }
 
             // spacing rules
             if (has_spacing_list) {
-              real_spacing = parallel_run_length_spacing_rule.getSpacingWithWidth(std::max(rect.getWidth(), env_rect.getWidth()));
-              is_spacing_violation = DRCUTIL.getEuclideanDistance(rect, env_rect) < real_spacing;
+              real_spacing = parallel_run_length_spacing_rule.getSpacingWithWidth(max_w);
+              is_spacing_violation = dist < real_spacing;
             }
 
+            const bool check_ndr = !sources.empty() && (net_idx != env_net_idx || is_spacing_violation || is_prl_violation);
+            if (!check_ndr && !is_prl_violation && !is_spacing_violation) {
+              continue;
+            }
+
+            PlanarRect violation_rect = DRCUTIL.getSpacingRect(rect, env_rect);
             ndr_markers.clear();
-            if (!sources.empty() && (net_idx != env_net_idx || is_spacing_violation || is_prl_violation)) {
+            if (check_ndr) {
               candidates.clear();
               ndr_index.query(bgi::intersects(DRCUTIL.convertToGTLRectInt(violation_rect)), std::back_inserter(candidates));
               if (!candidates.empty()
-                  && collectNdrSpacing(candidates, net_idx, rect, env_net_idx, env_rect, violation_rect, std::max(real_prl_spacing, real_spacing),
-                                       ndr_markers)) {
+                  && collectNdrSpacing(candidates, net_idx, rect, env_net_idx, env_rect, violation_rect,
+                                       std::max(real_prl_spacing, real_spacing), ndr_markers)) {
                 is_prl_violation = is_spacing_violation = false;
               }
             }
@@ -293,7 +544,6 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
               }
             }
 
-            auto& violations = env_pass ? env_net_required_violation_rect_map : net_required_violation_rect_map;
             auto& required_rects = violations[std::move(violation_net_set)];
             for (const auto& [requirement, marker] : ndr_markers) {
               required_rects[requirement].push_back(marker);
@@ -340,6 +590,10 @@ void RuleValidator::verifyParallelRunLengthSpacing(RVCluster& rv_cluster)
 
     for (auto& [violation_net_set, required_violation_rect_map] : net_required_violation_rect_map) {
       for (auto& [required_size, violation_rect_list] : required_violation_rect_map) {
+        if (violation_rect_list.size() > 1) {
+          std::ranges::sort(violation_rect_list, CmpPlanarRectByXASC());
+          violation_rect_list.erase(std::unique(violation_rect_list.begin(), violation_rect_list.end()), violation_rect_list.end());
+        }
         for (PlanarRect& violation_rect : violation_rect_list) {
           bool is_inside = false;
           for (PlanarRect& other_violation_rect : violation_rect_list) {

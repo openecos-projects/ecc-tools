@@ -31,7 +31,6 @@ class PAShadow
   ~PAShadow() = default;
   // getter
   const RectRTree& get_fixed_rect_rtree() const { return _fixed_rect_rtree; }
-  const RectRTree& get_routed_rect_rtree() const { return _routed_rect_rtree; }
   const std::map<int32_t, std::map<PlanarRect, int32_t, CmpPlanarRectByXASC>>& get_net_routed_rect_map() const { return _net_routed_rect_map; }
   // function
   void addFixedRect(int32_t net_idx, const PlanarRect& rect)

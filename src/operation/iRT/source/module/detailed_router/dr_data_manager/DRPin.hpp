@@ -34,6 +34,7 @@ class DRPin
   bool get_is_core() const { return _pin->get_is_core(); }
   bool get_is_macro() const { return _pin->get_is_macro(); }
   MacroPinEdge get_macro_pin_edge() const { return _pin->get_macro_pin_edge(); }
+  const std::vector<EXTLayerRect>& get_routing_shape_list() const { return _pin->get_routing_shape_list(); }
   AccessPoint& get_access_point() { return _pin->get_access_point(); }
   const AccessPoint& get_access_point() const { return _pin->get_access_point(); }
   std::vector<AccessPoint>& get_candidate_access_point_list() { return _pin->get_candidate_access_point_list(); }

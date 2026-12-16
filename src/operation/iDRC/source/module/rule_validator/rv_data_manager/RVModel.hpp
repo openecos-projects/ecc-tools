@@ -17,9 +17,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "DRCShape.hpp"
 #include "RVCluster.hpp"
@@ -49,21 +51,61 @@ class RVModel
   const auto& get_shared_env_shapes() const { return _shared_env_shapes; }
   PlanarRect& get_env_bounds() { return _env_bounds; }
   PlanarRect& get_cluster_bounds() { return _cluster_bounds; }
+  const PlanarRect& get_env_bounds() const { return _env_bounds; }
+  const PlanarRect& get_cluster_bounds() const { return _cluster_bounds; }
   std::vector<DRCShape>& get_drc_result_shape_list() { return _drc_result_shape_list; }
   std::set<ViolationType>& get_drc_check_type_set() { return _drc_check_type_set; }
+  const std::set<ViolationType>& get_drc_check_type_set() const { return _drc_check_type_set; }
   std::vector<DRCShape>& get_drc_check_region_list() { return _drc_check_region_list; }
   RVComParam& get_rv_com_param() { return _rv_com_param; }
+  const RVComParam& get_rv_com_param() const { return _rv_com_param; }
+  bool hasCheckRegions() const { return !_drc_check_region_list.empty(); }
   std::vector<RVCluster>& get_rv_cluster_list() { return _rv_cluster_list; }
+  const std::vector<RVCluster>& get_rv_cluster_list() const { return _rv_cluster_list; }
   std::vector<Violation>& get_violation_list() { return _violation_list; }
   // setter
   void set_rv_com_param(const RVComParam& rv_com_param) { _rv_com_param = rv_com_param; }
   void set_rv_cluster_list(const std::vector<RVCluster>& rv_cluster_list) { _rv_cluster_list = rv_cluster_list; }
   void set_violation_list(const std::vector<Violation>& violation_list) { _violation_list = violation_list; }
 
-  void recordVerificationContext(uint64_t database_revision, const ids::VerificationOptions& options)
+  void setActiveClusterRange(int32_t lx, int32_t ly, int32_t ux, int32_t uy)
+  {
+    _active_cluster_lx = lx;
+    _active_cluster_ly = ly;
+    _active_cluster_ux = ux;
+    _active_cluster_uy = uy;
+  }
+  void clearActiveClusterRange() { setActiveClusterRange(0, 0, -1, -1); }
+  bool hasActiveClusterRange() const { return _active_cluster_lx <= _active_cluster_ux && _active_cluster_ly <= _active_cluster_uy; }
+  int32_t getActiveClusterXSize() const { return _active_cluster_ux - _active_cluster_lx + 1; }
+  int32_t getActiveClusterYSize() const { return _active_cluster_uy - _active_cluster_ly + 1; }
+
+  bool containsClusterRange(int32_t lx, int32_t ly, int32_t ux, int32_t uy) const
+  {
+    return hasActiveClusterRange() && _active_cluster_lx <= lx && ux <= _active_cluster_ux && _active_cluster_ly <= ly
+           && uy <= _active_cluster_uy;
+  }
+
+  std::pair<int32_t, int32_t> getClusterGridCoord(size_t local_idx) const
+  {
+    const size_t x_size = static_cast<size_t>(getActiveClusterXSize());
+    return {_active_cluster_lx + static_cast<int32_t>(local_idx % x_size), _active_cluster_ly + static_cast<int32_t>(local_idx / x_size)};
+  }
+
+  const RVCluster* findCluster(int32_t grid_x, int32_t grid_y) const
+  {
+    if (!containsClusterRange(grid_x, grid_y, grid_x, grid_y)) {
+      return nullptr;
+    }
+    const size_t local_idx = static_cast<size_t>(grid_x - _active_cluster_lx)
+                             + static_cast<size_t>(grid_y - _active_cluster_ly) * static_cast<size_t>(getActiveClusterXSize());
+    return local_idx < _rv_cluster_list.size() ? &_rv_cluster_list[local_idx] : nullptr;
+  }
+
+  void recordVerificationContext(uint64_t database_revision, const ids::VerificationOptions& options, bool retain_environment)
   {
     _database_revision = database_revision;
-    _env_cache_key = options.env_cache_key;
+    _env_cache_key = retain_environment ? options.env_cache_key : 0;
     if (_env_cache_key != 0 && !_shared_env_shapes) {
       _shared_env_shapes = std::make_shared<std::vector<DRCShape>>(std::move(_drc_env_shape_list));
     }
@@ -94,6 +136,10 @@ class RVModel
   std::shared_ptr<std::vector<DRCShape>> _shared_env_shapes;
   PlanarRect _env_bounds;
   PlanarRect _cluster_bounds;
+  int32_t _active_cluster_lx = 0;
+  int32_t _active_cluster_ly = 0;
+  int32_t _active_cluster_ux = -1;
+  int32_t _active_cluster_uy = -1;
   int32_t _minimum_area_net = -1;
   std::optional<std::set<int32_t>> _minimum_area_layers;
   std::vector<DRCShape> _drc_env_shape_list;
