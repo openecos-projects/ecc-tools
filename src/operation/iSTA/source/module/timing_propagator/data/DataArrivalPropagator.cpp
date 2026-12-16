@@ -181,10 +181,10 @@ void DataArrivalPropagator::propagateArrivalArc(std::size_t arc_idx)
     if (_path_query.isFinite(candidate_arrival)
         && (!_path_query.isFinite(sink_point.get_arrival()) || candidate_arrival > sink_point.get_arrival() + kEpsilon)) {
       sink_point.set_arrival(candidate_arrival);
-      sink_point.set_predecessor(database.strings(), arc.get_source_pin(_database.strings()));
+      sink_point.setPredecessorId(database.strings(), arc.get_source_pin_id());
       sink_point.set_predecessor_arc_idx(arc_idx);
       sink_point.set_launch_time(source_point.get_launch_time());
-      sink_point.setLaunchClock(database.strings(), source_point.launchClock());
+      sink_point.setLaunchClockId(database.strings(), source_point.launchClockId());
     }
   }
   propagatePathStateArc(arc_idx, AnalysisType::kMax, PathSourceType::kInput);

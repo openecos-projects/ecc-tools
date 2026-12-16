@@ -56,6 +56,7 @@ class TimingPathState
   const std::string& get_start_point() const { return _names.get(0); }
   const std::string& get_predecessor() const { return _names.get(1); }
   const std::string& get_clock_name() const { return _names.get(2); }
+  StringId clockNameId() const { return _names.ids[2]; }
   const std::string& get_crpr_clock_pin() const { return _names.get(3); }
   const std::string& get_path_state_tag() const { return _names.get(4); }
   const std::string& get_predecessor_path_state_tag() const { return _names.get(5); }

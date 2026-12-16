@@ -49,6 +49,7 @@ class TimingPoint
   // summary may instead describe a data path launched by another clock.
   const std::string& defaultClock() const { return _names.get(1); }
   const std::string& launchClock() const { return _names.get(2); }
+  StringId launchClockId() const { return _names.ids[2]; }
   std::size_t get_predecessor_arc_idx() const { return _predecessor_arc_idx; }
   AnalysisEdgeValues& get_data_slew_map() { return _data_slew_map; }
   const AnalysisEdgeValues& get_data_slew_map() const { return _data_slew_map; }
@@ -90,8 +91,10 @@ class TimingPoint
   void set_launch_time(const double launch_time) { _launch_time = launch_time; }
   void set_level(const int32_t level) { _level = level; }
   void set_predecessor(StringTable& strings, std::string_view predecessor) { _names.set(strings, 0, predecessor); }
+  void setPredecessorId(StringTable& strings, StringId predecessor) { _names.setId(strings, 0, predecessor); }
   void setDefaultClock(StringTable& strings, std::string_view clock) { _names.set(strings, 1, clock); }
   void setLaunchClock(StringTable& strings, std::string_view clock) { _names.set(strings, 2, clock); }
+  void setLaunchClockId(StringTable& strings, StringId clock) { _names.setId(strings, 2, clock); }
   void set_predecessor_arc_idx(const std::size_t predecessor_arc_idx) { _predecessor_arc_idx = predecessor_arc_idx; }
   void set_data_slew_map(const std::map<AnalysisType, std::map<TransType, double>>& data_slew_map) { _data_slew_map = data_slew_map; }
   template <typename Values> void set_path_state_map(const Values& path_state_map)

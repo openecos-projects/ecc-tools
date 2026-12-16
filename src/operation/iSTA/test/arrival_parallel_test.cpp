@@ -184,10 +184,17 @@ void regression()
   // The map key remains the predecessor identity even for imported states
   // whose redundant stored tag is missing or different.
   auto aliases = fixture(1, 2, 1, false);
+  auto& launch = aliases.graph().points().at("v0");
+  auto& sink = aliases.graph().points().at("v1");
+  launch.setLaunchClock(aliases.strings(), "scalar_clock");
+  sink.setDefaultClock(aliases.strings(), "reference_clock");
   auto& initial = aliases.graph().points().at("v0").get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise];
   const auto predecessor_key = initial.begin()->first;
   initial.begin()->second.set_path_state_tag(aliases.strings(), "");
   DataArrivalPropagator(aliases, 1).propagate();
+  require(sink.get_predecessor() == "v0" && sink.launchClock() == "scalar_clock"
+              && sink.launchClockId() == launch.launchClockId() && sink.defaultClock() == "reference_clock",
+          "arrival did not preserve the scalar winner and independent reference clock");
   bool checked = false;
   for (const auto& [tag, state] : aliases.graph().points().at("v1").get_path_state_map().at(AnalysisType::kMax).at(PathSourceType::kInput).at(TransType::kRise)) {
     require(state.get_predecessor_path_state_tag() == predecessor_key, "indexed predecessor used the stored tag instead of the map key");
@@ -342,6 +349,10 @@ void regression()
   TimingAnalyzer(full, parallel_delay, false, 4).analyze();
   require(detail::ArrivalLevelPlan(full).workers(4) == 4, "complete analyzer fixture missed parallel execution");
   compare(full_serial, full);
+  auto& endpoint = full.graph().points().at("output_0");
+  endpoint.setLaunchClock(full.strings(), "stale");
+  required(full, 4);
+  require(endpoint.launchClock() == "virtual", "slack did not restore the winning state's clock");
   require(full_serial.pathGroups().size() == full.pathGroups().size(), "full analysis changed path groups");
 }
 void benchmark(int width, int depth, int tags)

@@ -334,7 +334,7 @@ void RequiredPropagator::updateSlack()
       timing_point.set_required(required);
       timing_point.set_slack(slack);
       timing_point.set_launch_time(worst->get_launch_time());
-      timing_point.setLaunchClock(database.strings(), worst->get_clock_name());
+      timing_point.setLaunchClockId(database.strings(), worst->clockNameId());
       if (auto check = setup_checks.find(worst); check != setup_checks.end())
         timing_point.set_setup_check_time(check->second);
     }
