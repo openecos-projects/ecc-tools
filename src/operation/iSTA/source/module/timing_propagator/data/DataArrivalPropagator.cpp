@@ -29,6 +29,7 @@
 
 #include "ArrivalLevelPlan.hpp"
 #include "Logger.hpp"
+#include "PhaseProgress.hpp"
 #include "../PathStatePruning.hpp"
 #include "TransitionFilter.hpp"
 #include "network/Network.hpp"
@@ -39,6 +40,7 @@ void DataArrivalPropagator::propagate()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kDataArrival);
   Database& database = _database;
+  PhaseProgress arrival("data_arrival");
   _through_index.rebuild(database.sdc(), database.network());
   bool prune = _path_query.canPrunePathStates();
   auto& graph = database.graph();
@@ -137,6 +139,7 @@ void DataArrivalPropagator::propagate()
       graph.setPathStatesPruned(pruned.load(std::memory_order_relaxed));
       STALOG.info(Loc::current(), "Arrival level execution: vertices=", graph.vertices().size(), ", levels=", plan.levelCount(),
                   ", widest=", plan.widestLevel(), ", worker_cap=", plan.workers(_threads));
+      arrival.finish();
       return;
     }
   }
@@ -163,6 +166,7 @@ void DataArrivalPropagator::propagate()
       propagateArrivalArc(arc_idx);
     }
   }
+  arrival.finish();
 }
 
 void DataArrivalPropagator::propagateArrivalArc(std::size_t arc_idx)

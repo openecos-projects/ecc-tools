@@ -7,6 +7,7 @@
 #include <tuple>
 #include <vector>
 
+#include "PhaseProgress.hpp"
 #include "graph/SimValues.hpp"
 #include "graph/TimingStateQuery.hpp"
 #include "liberty/LibertyPort.hpp"
@@ -22,7 +23,9 @@ std::vector<FanoutCheck> FanoutChecker::check() const
   const auto& _sdc = _database.sdc();
   const auto& _sim_values = _database.graph().simValues();
   std::vector<FanoutCheck> checks;
+  PhaseProgress progress("fanout_check", "nets", _network.nets().size());
   for (const auto& [net_name, net] : _network.nets()) {
+    progress.visit();
     double fanout_load = 0.0;
     const std::set<std::string> loads(net.get_load_pin_list().begin(), net.get_load_pin_list().end());
     for (const std::string& load : loads) {
@@ -66,6 +69,7 @@ std::vector<FanoutCheck> FanoutChecker::check() const
     return std::make_tuple(lhs.get_slack(), lhs.get_driver_pin(), lhs.get_net_name())
            < std::make_tuple(rhs.get_slack(), rhs.get_driver_pin(), rhs.get_net_name());
   });
+  progress.finish();
   return checks;
 }
 

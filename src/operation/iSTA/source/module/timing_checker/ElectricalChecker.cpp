@@ -8,6 +8,7 @@
 #include <tuple>
 
 #include "DelayCalculator.hpp"
+#include "PhaseProgress.hpp"
 #include "graph/TimingStateQuery.hpp"
 
 namespace ista {
@@ -95,7 +96,9 @@ std::vector<ElectricalCheck> ElectricalChecker::check()
   };
   // A bidirectional pin has separate driver/receiver waveforms; both compete
   // for the single reported transition slack of the physical pin.
+  PhaseProgress transitions("electrical_transition", "vertices", db.graph().vertices().size());
   for (auto& vertex : db.graph().vertices()) {
+    transitions.visit();
     const auto& pin = db.network().pins().at(vertex.get_pin_name());
     if (isIdealClockPin(db, pin.get_full_name(_database.strings())))
       continue;
@@ -109,7 +112,10 @@ std::vector<ElectricalCheck> ElectricalChecker::check()
         for (const auto& [edge, slew] : edges)
           record(ElectricalRule::kTransition, pin, clock, true, analysis, edge, slew, limit(ElectricalRule::kTransition, pin, clock, true, edge));
   }
+  transitions.finish();
+  PhaseProgress capacitances("electrical_capacitance", "nets", db.network().nets().size());
   for (const auto& [name, net] : db.network().nets()) {
+    capacitances.visit();
     std::set<std::string> drivers(net.get_driver_pin_list().begin(), net.get_driver_pin_list().end());
     if (!net.get_driver_pin().empty())
       drivers.insert(net.get_driver_pin());
@@ -166,6 +172,7 @@ std::vector<ElectricalCheck> ElectricalChecker::check()
   std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
     return std::tuple{left.rule, left.slack(), left.pin} < std::tuple{right.rule, right.slack(), right.pin};
   });
+  capacitances.finish();
   return result;
 }
 }  // namespace ista

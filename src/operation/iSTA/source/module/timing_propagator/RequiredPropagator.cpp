@@ -33,6 +33,7 @@
 
 #include "CaptureRequiredFrontier.hpp"
 #include "ClockReconvergenceCalculator.hpp"
+#include "PhaseProgress.hpp"
 #include "TimingTolerance.hpp"
 #include "data/TransitionFilter.hpp"
 
@@ -42,6 +43,7 @@ void RequiredPropagator::propagate()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kRequired);
   Database& database = _database;
+  PhaseProgress required("required_propagation");
   _required.clear();
   _setup_checks.clear();
   _through_index.rebuild(database.sdc(), database.network());
@@ -52,7 +54,9 @@ void RequiredPropagator::propagate()
   if (exhaustive) {
     seedEndPointRequired(required_time);
 
+    PhaseProgress reverse("required_reverse", "vertices", database.graph().vertexOrder().size());
     for (auto iter = database.graph().vertexOrder().rbegin(); iter != database.graph().vertexOrder().rend(); ++iter) {
+      reverse.visit();
       for (std::size_t arc_idx : database.graph().vertices()[*iter].get_outgoing_arc_list()) {
         if (_query.isDisableArc(database.graph().arcs()[arc_idx])) {
           continue;
@@ -63,9 +67,11 @@ void RequiredPropagator::propagate()
         propagateRequiredArc(database.graph().arcs()[arc_idx]);
       }
     }
+    reverse.finish();
   }
   if (capture_required)
     propagateCaptureRequired(required_time);
+  required.finish();
   updateSlack();
 }
 
@@ -86,7 +92,9 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
   const ExceptionMatcher matcher(_database.sdc(), _database.network());
   // Only these endpoint cones have the single-capture guarantee. Other cones
   // retain every launch state and use ordinary required propagation above.
+  PhaseProgress seed("required_capture_seed", "endpoints", _database.graph().endpoints().size());
   for (const auto& endpoint : _database.graph().endpoints()) {
+    seed.visit();
     const auto& captures = _database.graph().captureRequiredClocks();
     if (!captures.empty() && !captures.contains(endpoint))
       continue;
@@ -121,8 +129,11 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
         }
       }
   }
+  seed.finish();
+  PhaseProgress consumers("required_capture_consumers", "vertices", _database.graph().vertexOrder().size());
   std::unordered_map<TimingPoint*, std::size_t> remaining_consumers;
   for (const auto vertex_idx : _database.graph().vertexOrder()) {
+    consumers.visit();
     auto& vertex_obj = _database.graph().vertices()[vertex_idx];
     const auto& point = vertex_obj.get_timing_point();
     if (point.get_path_state_map().find(AnalysisType::kMax) == point.get_path_state_map().end())
@@ -134,7 +145,10 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
       ++remaining_consumers[&_database.graph().sinkPoint(arc)];
     }
   }
+  consumers.finish();
+  PhaseProgress reverse("required_capture_reverse", "vertices", _database.graph().vertexOrder().size());
   for (auto vertex = _database.graph().vertexOrder().rbegin(); vertex != _database.graph().vertexOrder().rend(); ++vertex) {
+    reverse.visit();
     auto& point = _database.graph().vertices()[*vertex].get_timing_point();
     const auto mode = point.get_path_state_map().find(AnalysisType::kMax);
     if (mode == point.get_path_state_map().end())
@@ -222,25 +236,31 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
     if (!remaining_consumers.contains(&point) || target.empty())
       frontiers.erase(&point);
   }
+  reverse.finish();
 }
 
 double RequiredPropagator::resolveRequiredTime()
 {
   Database& database = _database;
   double worst_arrival = 0.0;
+  PhaseProgress progress("required_resolve", "endpoints", database.graph().endpoints().size());
   for (const std::string& end_point : database.graph().endpoints()) {
+    progress.visit();
     TimingPoint& timing_point = database.graph().points()[end_point];
     if (_query.isFinite(timing_point.get_arrival())) {
       worst_arrival = std::max(worst_arrival, timing_point.get_arrival());
     }
   }
+  progress.finish();
   return worst_arrival;
 }
 
 void RequiredPropagator::seedEndPointRequired(double required_time)
 {
   Database& database = _database;
+  PhaseProgress progress("required_seed", "endpoints", database.graph().endpoints().size());
   for (const std::string& end_point : database.graph().endpoints()) {
+    progress.visit();
     TimingPoint& point = database.graph().points()[end_point];
     auto mode = point.get_path_state_map().find(AnalysisType::kMax);
     if (mode == point.get_path_state_map().end()) {
@@ -257,6 +277,7 @@ void RequiredPropagator::seedEndPointRequired(double required_time)
             _required[&state] = required_time;
         }
   }
+  progress.finish();
 }
 
 void RequiredPropagator::propagateRequiredArc(Arc& arc)
@@ -341,27 +362,45 @@ void RequiredPropagator::updateSlack()
   };
   auto& vertices = database.graph().vertices();
   const int workers = omp_in_parallel() ? 1 : std::max(1, std::min({_threads, static_cast<int>(vertices.size() / 128), omp_get_thread_limit()}));
+  PhaseProgress progress("slack", "vertices", vertices.size());
   if (workers == 1) {
-    for (auto& vertex : vertices)
+    for (auto& vertex : vertices) {
+      progress.visit();
       update(vertex);
+    }
+    progress.finish();
     return;
   }
   std::vector<std::exception_ptr> errors(workers);
   std::atomic<bool> failed{false};
-#pragma omp parallel for num_threads(workers) schedule(static)
-  for (std::size_t index = 0; index < vertices.size(); ++index) {
-    if (failed.load(std::memory_order_relaxed))
-      continue;
+#pragma omp parallel num_threads(workers)
+  {
+    std::size_t pending = 0;
+#pragma omp for schedule(static) nowait
+    for (std::size_t index = 0; index < vertices.size(); ++index) {
+      if (failed.load(std::memory_order_relaxed))
+        continue;
+      try {
+        update(vertices[index]);
+        if (++pending == 256) {
+          progress.completeBatch(pending);
+          pending = 0;
+        }
+      } catch (...) {
+        errors[omp_get_thread_num()] = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
     try {
-      update(vertices[index]);
+      progress.completeBatch(pending);
     } catch (...) {
       errors[omp_get_thread_num()] = std::current_exception();
-      failed.store(true, std::memory_order_relaxed);
     }
   }
   for (const auto& error : errors)
     if (error)
       std::rethrow_exception(error);
+  progress.finish();
 }
 
 }  // namespace ista

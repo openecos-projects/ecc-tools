@@ -22,17 +22,21 @@
 #include "PathChecker.hpp"
 #include "PathGroupBuilder.hpp"
 #include "PathSearcher.hpp"
+#include "PhaseProgress.hpp"
 namespace ista {
 void PathAnalyzer::analyze()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kPathAnalysis);
+  PhaseProgress progress("path_analysis", "endpoints", _database.graph().endpoints().size());
   const ExceptionThroughIndex through_index(_database.sdc(), _database.network());
   PathSearcher search(_database, _check, through_index);
   PathGroupBuilder groups(_database);
   for (std::string& end_point : _database.graph().endpoints()) {
+    progress.visit();
     auto paths = search.findPathEnds(end_point);
     groups.addPathEnd(std::move(paths));
   }
   groups.publish();
+  progress.finish();
 }
 }  // namespace ista

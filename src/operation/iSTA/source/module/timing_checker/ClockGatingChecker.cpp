@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "Logger.hpp"
+#include "PhaseProgress.hpp"
 #include "graph/TimingStateQuery.hpp"
 
 namespace ista {
@@ -36,7 +37,9 @@ void ClockGatingChecker::infer()
         if (!state.is_source_path_only && (state.is_structural || !state.waveforms.empty()))
           pending.emplace_back(pin, clock);
   };
+  PhaseProgress seeds("clock_gating_seeds", "objects", network.instances().size() + network.pins().size());
   for (const auto& [name, instance] : network.instances()) {
+    seeds.visit();
     if (!instance.get_is_sequential() && !instance.get_is_clock_gating())
       continue;
     seed(instance.get_clock_pin_name());
@@ -48,6 +51,7 @@ void ClockGatingChecker::infer()
       for (const auto& target : definition.get_source_list())
         pending.emplace_back(target, definition.get_master_clock_name());
   for (const auto& [name, pin] : network.pins()) {
+    seeds.visit();
     if (!pin.get_is_port() || (pin.get_direction() != PinDirection::kOutput && pin.get_direction() != PinDirection::kInout))
       continue;
     bool primary_root = false;
@@ -71,7 +75,10 @@ void ClockGatingChecker::infer()
           pending.emplace_back(arc.get_source_pin(_database.strings()), clock);
     }
   }
+  seeds.finish();
+  PhaseProgress fanin("clock_gating_fanin", "discovered", pending.size());
   while (!pending.empty()) {
+    fanin.visitPending(pending.size());
     auto [pin, clock] = std::move(pending.back());
     pending.pop_back();
     if (!clock_fanin[pin].insert(clock).second)
@@ -90,8 +97,11 @@ void ClockGatingChecker::infer()
       pending.emplace_back(arc.get_source_pin(_database.strings()), clock);
     }
   }
+  fanin.finish();
   std::set<std::tuple<std::string, std::string, bool, std::string>> inferred;
+  PhaseProgress gating("clock_gating_check", "pins", clock_fanin.size());
   for (const auto& [output, output_clocks] : clock_fanin) {
+    gating.visit();
     const auto pin = network.pins().find(output);
     if (pin == network.pins().end() || pin->second.get_is_port())
       continue;
@@ -163,6 +173,7 @@ void ClockGatingChecker::infer()
       }
     }
   }
+  gating.finish();
   if (!graph.clockGatingChecks().empty())
     STALOG.info(Loc::current(), "Inferred combinational clock-gating endpoints: ", graph.clockGatingChecks().size());
 }
