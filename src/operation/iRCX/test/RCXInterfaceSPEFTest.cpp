@@ -258,16 +258,48 @@ void checkSpefWriter(bool check_names)
     pin.set_pin_name(R"(u\.x:B[3])");
     pin.set_direction(ircx::Direction::kInput);
     database.get_layout_data().get_net_list()[0].get_pin_list().push_back(pin);
+    database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, 0)).at(0) = 2.0;
     const std::string text = write_spef();
-    require(text.find("*I u\\.x:B[3] I") != std::string::npos, "writer changed an unmapped bus pin into a scalar name");
+    require(text.find("\n*3 u\\.x\n") != std::string::npos && text.find("*I *3:B[3] I") != std::string::npos
+                && text.find("\n*D_NET *1 ") != std::string::npos && text.find("\n*PORTS\n\n*2 I\n") != std::string::npos
+                && text.find("\n*CAP\n1 *2 ") != std::string::npos && text.find("\n2 *3:B[3] ") != std::string::npos
+                && text.find("\n*RES\n1 *2 *3:B[3] ") != std::string::npos,
+            "writer did not map the net, port and topology-only instance consistently");
     spef::SpefReader reader;
     require(reader.read(path.string()), "cannot read writer pin names");
+    require(text.find("*P *2 I") != std::string::npos && text.find("*2 port\\:1") != std::string::npos,
+            "writer dropped the port connection or changed its escaped colon");
+    const auto& file = *reader.getSpefFile();
+    const auto& net = file.nets.at(0);
+    const auto& connections = net.conns;
+    require(connections.size() == 2 && connections[0].pin_port_name == "*2" && connections[1].pin_port_name == "*3:B[3]",
+            "reader lost a mapped terminal before expansion");
     reader.expandName();
-    const auto& connections = reader.getSpefFile()->nets.at(0).conns;
-    require(connections.size() == 2 && connections[0].conn_type == spef::ConnectionType::kExternal
-                && connections[0].pin_port_name == R"(port\:1)" && connections[1].conn_type == spef::ConnectionType::kInternal
-                && connections[1].pin_port_name == "u.x:B[3]",
-            "writer treated an escaped colon in a port as a pin delimiter");
+    require(connections.size() == 2, "name expansion changed the connection count");
+    const auto& port = connections[0];
+    const auto& instance_pin = connections[1];
+    require(port.conn_type == spef::ConnectionType::kExternal && port.pin_port_name == R"(port\:1)",
+            "the literal colon in a mapped port was treated as a pin separator");
+    require(instance_pin.conn_type == spef::ConnectionType::kInternal && instance_pin.pin_port_name == "u.x:B[3]",
+            "mapped instance expansion changed the pin suffix");
+    require(file.ports.at(0).name == port.pin_port_name && net.caps.at(0).node1 == port.pin_port_name
+                && net.caps.at(1).node1 == instance_pin.pin_port_name && net.ress.at(0).node1 == port.pin_port_name
+                && net.ress.at(0).node2 == instance_pin.pin_port_name,
+            "port, connection and RC records disagree after name expansion");
+
+    names.get_net_name_list().clear();
+    names.get_port_name_list().clear();
+    names.get_port_direction_list().clear();
+    database.get_layout_data().get_net_list()[0].set_net_name("blk/u.$[2]");
+    nodes[1].set_pin_name("");
+    const auto topology_only = write_spef();
+    require(topology_only.find("\n*1 blk/u\\.\\$[2]\n") != std::string::npos,
+            "writer escaped the final bus index or dropped literal punctuation");
+    require(topology_only.find("\n*D_NET *1 ") != std::string::npos
+                && topology_only.find("\n*2 port\\:1\n") != std::string::npos && topology_only.find("\n*PORTS\n\n*2 B\n") != std::string::npos
+                && topology_only.find("\n*P *2 B ") != std::string::npos && topology_only.find("\n*N *1:2 ") != std::string::npos
+                && topology_only.find("\n1 *2 *1:2 ") != std::string::npos,
+            "topology-only names were not mapped in all sections");
   } else {
     auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, 0));
     require(ground.size() == 1, "writer fixture needs one capacitance edge");

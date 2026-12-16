@@ -19,6 +19,7 @@
 #include "DataManager.hpp"
 #include "Direction.hpp"
 #include <memory>
+#include <span>
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "Net.hpp"
@@ -68,10 +69,25 @@ class SPEFWriter
   void writePortList(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map);
   char getSPEFDirection(Direction direction);
   void writeLayerMap(SWModel& sw_model, std::ofstream& spef_file_stream);
+  struct NetCapacitanceSummary
+  {
+    std::vector<double> ground;
+    std::map<SWNodeCouplingKey, double> coupling;
+    double total = 0.0;
+  };
+
   void writeDNetList(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
                      int32_t corner_idx);
   void writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
                  int32_t corner_idx, int32_t net_idx);
+  NetCapacitanceSummary collectNetCapacitances(SWModel& sw_model, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
+                                               std::span<TopoNode> node_list, std::span<TopoEdge> edge_list);
+  void writeConnSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, Net& net, std::span<TopoNode> node_list,
+                        double micron_per_dbu);
+  void writeCapSection(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, std::span<TopoNode> node_list,
+                       const NetCapacitanceSummary& capacitances);
+  void writeResSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
+                       std::span<TopoEdge> edge_list, double micron_per_dbu);
   void getNearestNodePair(TopoEdge& self_edge, TopoEdge& other_edge, int32_t& self_node_idx, int32_t& other_node_idx);
   std::string getNodeSPEFName(SPEFNameMap& spef_name_map, TopoNode& node);
   Direction getPinDirection(Net& net, const std::string& pin_name);
