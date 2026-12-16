@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "../IdbOrientTransform.h"
 #include "../db_layout/IdbLayer.h"
 #include "IdbViaMaster.h"
 
@@ -80,6 +81,8 @@ IdbVia* IdbVia::clone()
 {
   IdbVia* via_new = new IdbVia();
   via_new->_name = _name;
+  via_new->_orient = _orient;
+  via_new->_mask = _mask;
   via_new->_master_instance = _master_instance;  //_via_instance->clone();
   via_new->_b_master_clone = true;
   via_new->_coordinate->set_xy(_coordinate->get_x(), _coordinate->get_y());
@@ -119,7 +122,9 @@ void IdbVia::reset_instance(IdbViaMaster* instance)
 
 void IdbVia::set_coordinate(IdbCoordinate<int32_t>* point)
 {
-  _coordinate->set_xy(point->get_x(), point->get_y());
+  if (point != nullptr) {
+    _coordinate->set_xy(point->get_x(), point->get_y());
+  }
   //   set_bounding_box();
 }
 
@@ -143,6 +148,19 @@ void IdbVia::set_coordinate(IdbCoordinate<int32_t>* point)
 //   return true;
 // }
 
+void IdbVia::place_shape(IdbLayerShape& shape) const
+{
+  shape.moveToLocation(_coordinate);
+  if (_orient == IdbOrient::kNone || _orient == IdbOrient::kN_R0) {
+    return;
+  }
+  // DEF via orientations rotate or mirror about the origin of this placement.
+  IdbOrientTransform transform(_orient, _coordinate, 0, 0);
+  for (auto* rect : shape.get_rect_list()) {
+    transform.transformRect(rect);
+  }
+}
+
 IdbLayerShape IdbVia::get_bottom_layer_shape()
 {
   if (_master_instance == nullptr || _coordinate == nullptr) {
@@ -155,7 +173,7 @@ IdbLayerShape IdbVia::get_bottom_layer_shape()
 
   IdbLayerShape via_shape;
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  place_shape(via_shape);
 
   return via_shape;
 }
@@ -178,7 +196,7 @@ IdbLayerShape IdbVia::get_top_layer_shape()
 
   IdbLayerShape via_shape;
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  place_shape(via_shape);
 
   return via_shape;
 }
@@ -202,7 +220,7 @@ IdbLayerShape IdbVia::get_cut_layer_shape()
   }
 
   layer_shape->clone(via_shape);
-  via_shape.moveToLocation(_coordinate);
+  place_shape(via_shape);
 
   return via_shape;
 }
@@ -357,12 +375,21 @@ IdbVia* IdbVias::createVia(string via_name, IdbLayerCut* layer_cut, int32_t widt
     cols = row_col_pair.second;
   }
 
+  return createViaArray(via_name, *via_rule, rows, cols, width_design, height_design, direction);
+}
+
+IdbVia* IdbVias::createViaArray(const string& via_name, IdbViaRuleGenerate& rule, int rows, int cols, int32_t width_design,
+                                int32_t height_design, IdbLayerDirection direction)
+{
+  auto* via_rule = &rule;
+  auto* layer_cut = rule.get_layer_cut();
   IdbLayerRouting* layer_bottom = via_rule->get_layer_bottom();
   IdbLayerRouting* layer_top = via_rule->get_layer_top();
 
   IdbVia* via_new = add_via(via_name);
 
   IdbViaMaster* master_instance = via_new->get_instance();
+  master_instance->set_name(via_name);
   master_instance->set_type_generate();
   IdbViaMasterGenerate* master_generate = master_instance->get_master_generate();
   master_generate->set_rule_name(via_rule->get_name());
@@ -402,8 +429,8 @@ IdbVia* IdbVias::createVia(string via_name, IdbLayerCut* layer_cut, int32_t widt
   int32_t top_enclosure_y = 0;
 
   auto process_bottom_horizontal = [&]() {
-    int32_t rule_bottom_enclosure_x = via_rule->get_enclosure_bottom()->get_overhang_1();
-    int32_t rule_bottom_enclosure_y = via_rule->get_enclosure_bottom()->get_overhang_2();
+    int32_t rule_bottom_enclosure_x = std::max(0, via_rule->get_enclosure_bottom()->get_overhang_1());
+    int32_t rule_bottom_enclosure_y = std::max(0, via_rule->get_enclosure_bottom()->get_overhang_2());
 
     /// calculate enclosure y
     int32_t height = height_design > 0 ? height_design
@@ -424,8 +451,8 @@ IdbVia* IdbVias::createVia(string via_name, IdbLayerCut* layer_cut, int32_t widt
     bottom_enclosure_x = std::max(bottom_enclosure_x, rule_bottom_enclosure_x);
   };
   auto process_bottom_vertical = [&]() {
-    int32_t rule_bottom_enclosure_x = via_rule->get_enclosure_bottom()->get_overhang_2();
-    int32_t rule_bottom_enclosure_y = via_rule->get_enclosure_bottom()->get_overhang_1();
+    int32_t rule_bottom_enclosure_x = std::max(0, via_rule->get_enclosure_bottom()->get_overhang_2());
+    int32_t rule_bottom_enclosure_y = std::max(0, via_rule->get_enclosure_bottom()->get_overhang_1());
 
     /// calculate enclosure x
     int32_t width = width_design > 0 ? width_design
@@ -460,8 +487,8 @@ IdbVia* IdbVias::createVia(string via_name, IdbLayerCut* layer_cut, int32_t widt
   }
 
   auto process_top_horizontal = [&]() {
-    int32_t rule_top_enclosure_x = via_rule->get_enclosure_top()->get_overhang_1();
-    int32_t rule_top_enclosure_y = via_rule->get_enclosure_top()->get_overhang_2();
+    int32_t rule_top_enclosure_x = std::max(0, via_rule->get_enclosure_top()->get_overhang_1());
+    int32_t rule_top_enclosure_y = std::max(0, via_rule->get_enclosure_top()->get_overhang_2());
 
     /// calculate enclosure y
     int32_t height = height_design > 0
@@ -481,8 +508,8 @@ IdbVia* IdbVias::createVia(string via_name, IdbLayerCut* layer_cut, int32_t widt
     top_enclosure_x = std::max(top_enclosure_x, rule_top_enclosure_x);
   };
   auto process_top_vertical = [&]() {
-    int32_t rule_top_enclosure_x = via_rule->get_enclosure_top()->get_overhang_2();
-    int32_t rule_top_enclosure_y = via_rule->get_enclosure_top()->get_overhang_1();
+    int32_t rule_top_enclosure_x = std::max(0, via_rule->get_enclosure_top()->get_overhang_2());
+    int32_t rule_top_enclosure_y = std::max(0, via_rule->get_enclosure_top()->get_overhang_1());
 
     /// calculate enclosure x
     int32_t width = width_design > 0
@@ -503,7 +530,7 @@ IdbVia* IdbVias::createVia(string via_name, IdbLayerCut* layer_cut, int32_t widt
   };
 
   if (direction == IdbLayerDirection::kNone) {
-    if (layer_bottom->is_horizontal()) {
+    if (layer_top->is_horizontal()) {
       process_top_horizontal();
     } else {
       process_top_vertical();
@@ -555,7 +582,7 @@ string IdbVias::createViaPatternString(int row_num, int col_num, IdbLayerCutArra
   if (_array_spacing != nullptr) {
     int array_cut_min = _array_spacing->get_array_cut_min_num();
 
-    if (array_cut_min > 0 && row_num > array_cut_min && col_num > array_cut_min) {
+    if (array_cut_min > 1 && row_num > array_cut_min && col_num > array_cut_min) {
       /// construct seperater
       string row_seperate_string = "1_R" + transIntToHexBy4Bits((col_num / array_cut_min) + 1) + "0";
 

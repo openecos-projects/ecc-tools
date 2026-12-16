@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "design/ClockLayout.hh"
-#include "spatial/Point.hh"
+#include "geometry/Point.hh"
 
 namespace icts {
 

@@ -22,10 +22,8 @@
 #include "IOPin.hpp"
 #include "Instance.hpp"
 #include "InstancePinShape.hpp"
-#include "PGConnectivity.hpp"
 #include "PGModel.hpp"
 #include "PGNet.hpp"
-#include "PGRepairGroup.hpp"
 #include "PGSegment.hpp"
 #include "PlanarCoord.hpp"
 #include "PlanarRect.hpp"
@@ -34,6 +32,11 @@
 namespace ifp {
 
 #define FPPG (ifp::PDNGenerator::getInst())
+
+struct PGAlignmentIndex;
+struct PGConnectivity;
+struct PGRepairGroup;
+class PGGeometryIndex;
 
 class PDNGenerator
 {
@@ -60,7 +63,7 @@ class PDNGenerator
   void pruneDeadEndStripes();
   void trimStripeEnds(bool preserve_io_core_ends = true, const std::string& report_name = "stripe_trim.rpt");
   void trimDanglingFollowPins();
-  void pruneUnneededMacroGapStripes(PGModel& pg_model);
+  void pruneUnneededMacroGapStripes();
 
   void buildPGNet(PGModel& pg_model);
   void resolveIOCoreConnectDefaults(PGModel& pg_model);
@@ -76,22 +79,26 @@ class PDNGenerator
   void addUnblockedLineSegment(std::string net_name, std::string layer_name, PGSegmentType segment_type, int32_t width, int32_t start_x, int32_t start_y,
                                int32_t end_x, int32_t end_y, bool macro_gap_candidate = false);
   std::vector<std::pair<int32_t, int32_t>> getMacroBlockageIntervalList(std::string layer_name, int32_t width, int32_t start_x, int32_t start_y, int32_t end_x,
-                                                                        int32_t end_y);
+                                                                        int32_t end_y, bool allow_perimeter_channel = true);
+  PlanarRect getMacroPGBlockageRect(Instance& instance, int32_t layer_spacing = 0, bool allow_perimeter_channel = true);
   int32_t getMacroTopLayerOrder(Instance& instance);
 
   void buildStripe(PGModel& pg_model);
   void reserveRailChannels(size_t first_stripe);
   void addUncoveredEdgeStripes(PGModel& pg_model);
   void alignStripeSegmentList();
-  void alignStripeSegment(PGSegment& stripe_segment);
-  int32_t getClosestRailEdgeCoord(PGSegment& stripe_segment, Instance& instance, bool high_side);
-  int32_t getClosestCrossStripeEdgeCoord(PGSegment& stripe_segment, Instance& instance, int32_t rail_coord, bool high_side);
-  void extendStripeToRail(PGSegment& stripe_segment);
+  void alignStripeSegment(PGSegment& stripe_segment, const PGAlignmentIndex& rails);
+  int32_t getClosestRailEdgeCoord(const PGSegment& stripe, const PlanarRect& blockage, bool high_side, const PGAlignmentIndex& rails);
+  int32_t getClosestCrossStripeEdgeCoord(const PGSegment& stripe, const PlanarRect& blockage, int32_t rail_coord, bool high_side,
+                                         const PGAlignmentIndex& alignment);
+  void extendStripeToRail(PGSegment& stripe_segment, const PGAlignmentIndex& rails);
   PlanarRect getOverlapRect(PlanarRect first_rect, PlanarRect second_rect);
   void initPowerLayerPair(PGModel& pg_model);
   void buildLayerConnect(PGModel& pg_model);
   bool addViaSegment(PGModel& pg_model, std::string net_name, std::string bottom_layer_name, std::string top_layer_name, std::string cut_layer_name, int32_t x,
-                     int32_t y, int32_t width, int32_t height);
+                     int32_t y, int32_t width, int32_t height, bool is_followpin_via = false, const PGGeometryIndex* geometry = nullptr,
+                     bool technology_rules = false);
+  bool viaClearsGeometry(PGSegment& via, const PGGeometryIndex& geometry, int32_t net, bool technology_rules);
 
   void buildIOCoreConnect(PGModel& pg_model);
   void buildMacroConnect(PGModel& pg_model);
@@ -102,24 +109,26 @@ class PDNGenerator
   bool isLayerPairConfigured(const std::string& first_layer_name, const std::string& second_layer_name) const;
   int32_t getRepairStripeWidth(const std::string& layer_name);
   using SupplyStripes = std::map<std::string, std::vector<PlanarRect>>;
+  using RepairObstacles = std::vector<std::pair<int32_t, PlanarRect>>;
   std::vector<PGRepairGroup> buildRepairGroupList(int32_t repair_width, const std::string& repair_layer, const std::vector<bool>& supplied);
   void buildRepairCandidateList(PGRepairGroup& group, const std::string& repair_layer_name, const std::string& top_layer_name, int32_t repair_width,
-                                const SupplyStripes& supplies, const std::vector<int32_t>& inherited_x_list = {});
-  bool isRepairSegmentLegal(const std::string& net_name, const std::string& layer_name, int32_t width, int32_t x, int32_t y1, int32_t y2);
+                                const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry, const RepairObstacles& obstacles,
+                                const std::vector<int32_t>& inherited_x_list = {});
+  bool isRepairSegmentLegal(const std::string& net_name, const std::string& layer_name, int32_t width, int32_t x, int32_t y1, int32_t y2,
+                            const PGGeometryIndex* repair_geometry = nullptr);
   std::vector<std::vector<int32_t>> buildRepairComponentList(const std::vector<PGRepairGroup>& group_list, int32_t spacing);
   bool isRepairRectConflict(const PlanarRect& first, const PlanarRect& second, int32_t spacing);
   bool selectRepairCandidateList(std::vector<PGRepairGroup>& group_list, const std::vector<int32_t>& group_idx_list, int32_t spacing);
-  bool isRepairCandidateCompatible(const PGSegment& candidate, const std::vector<PGRepairGroup>& group_list,
-                                   const std::vector<int32_t>& group_idx_list, int32_t spacing);
+  bool isRepairCandidateCompatible(const PGSegment& candidate, const std::vector<PGRepairGroup>& group_list, const std::vector<int32_t>& group_idx_list,
+                                   int32_t spacing);
   void splitRepairGroupList(std::vector<PGRepairGroup>& group_list, const std::set<int32_t>& split_group_idx_set, const std::string& repair_layer_name,
-                            const std::string& top_layer_name, int32_t repair_width, const SupplyStripes& supplies);
+                            const std::string& top_layer_name, int32_t repair_width, const SupplyStripes& supplies, const PGGeometryIndex& repair_geometry,
+                            const RepairObstacles& obstacles);
   void validatePGConnectivity(PGModel& pg_model);
   std::vector<bool> getSupplyReachability(const PGModel& pg_model);
   PGConnectivity buildPGConnectivity();
 
-#if 1  // output
   void outputPowerLocation(PGModel& pg_model);
-#endif
 
   std::vector<Instance*> _placed_macro_list;
   std::unordered_map<const Instance*, int32_t> _macro_top_layer_order;

@@ -50,18 +50,27 @@
 #include "db_layout/IdbTerm.h"
 #include "db_layout/IdbUnits.h"
 #include "db_layout/IdbViaMaster.h"
+#include "IdbNonDefaultRule.h"
 #include "db_layout/IdbViaRule.h"
 
 namespace idb {
+
+enum class IdbClearanceMeasure
+{
+  kEuclidean,
+  kMaxXY
+};
 
 class IdbLayout
 {
  public:
   IdbLayout();
   ~IdbLayout();
+  IdbNonDefaultRules& get_non_default_rules() { return _non_default_rules; }
 
   // getter
   int32_t get_munufacture_grid() { return _manufacture_grid; }
+  IdbClearanceMeasure get_clearance_measure() const { return _clearance_measure; }
   IdbDie* get_die() { return _die; }
   IdbCore* get_core();
   IdbUnits* get_units() { return _units; }
@@ -78,6 +87,7 @@ class IdbLayout
 
   // setter
   void set_manufacture_grid(int32_t value) { _manufacture_grid = value; }
+  void set_clearance_measure(IdbClearanceMeasure value) { _clearance_measure = value; }
   void set_die(IdbDie* die)
   {
     if (_die != die) {
@@ -178,6 +188,9 @@ class IdbLayout
                     int32_t num_y, int32_t step_x, int32_t step_y);
 
  private:
+  IdbNonDefaultRules _non_default_rules;
+  // LEF's documented default when CLEARANCEMEASURE is absent.
+  IdbClearanceMeasure _clearance_measure = IdbClearanceMeasure::kEuclidean;
   int32_t _manufacture_grid;  //<---------tbd---------------
   IdbUnits* _units;
   IdbDie* _die;

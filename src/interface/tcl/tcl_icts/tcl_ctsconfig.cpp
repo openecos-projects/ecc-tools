@@ -17,56 +17,59 @@
 #include "tcl_ctsconfig.h"
 
 #include <any>
-#include <iostream>
 #include <map>
 #include <string>
 #include <vector>
 
+#include "operation/iCTS/source/data_manager/config/Config.hh"
 #include "tcl_util.h"
-
 #include "utility/logger/Logger.hpp"
+
 namespace tcl {
 namespace {
 
-using ConfigOption = std::pair<std::string, ValueType>;
+const std::vector<std::pair<std::string, ValueType>> kSupportedCtsConfigOptions = {
+    {"-config_json_path", ValueType::kString}, {"-skew_bound", ValueType::kDouble},    {"-max_buf_tran", ValueType::kDouble},
+    {"-root_input_slew", ValueType::kDouble},  {"-max_sink_tran", ValueType::kDouble}, {"-max_cap", ValueType::kDouble},
+    {"-wire_width", ValueType::kDouble},       {"-max_fanout", ValueType::kInt},       {"-routing_layer", ValueType::kIntList},
+    {"-buffer_type", ValueType::kStringList},
+};
 
-auto MakeSupportedCtsConfigOptions() -> std::vector<ConfigOption>
+// The dispatcher marks switches as soon as it sees them, even without a value.
+class RetiredCtsConfigOption : public ecc::TclSwitchOption
 {
-  return {
-      {"-config_json_path", ValueType::kString},
-      {"-skew_bound", ValueType::kDouble},
-      {"-max_buf_tran", ValueType::kDouble},
-      {"-root_input_slew", ValueType::kDouble},
-      {"-max_sink_tran", ValueType::kDouble},
-      {"-max_cap", ValueType::kDouble},
-      {"-max_length", ValueType::kDouble},
-      {"-wirelength_unit_um", ValueType::kDouble},
-      {"-wirelength_iterations", ValueType::kInt},
-      {"-slew_steps", ValueType::kInt},
-      {"-cap_steps", ValueType::kInt},
-      {"-wire_width", ValueType::kDouble},
-      {"-max_fanout", ValueType::kInt},
-      {"-routing_layer", ValueType::kIntList},
-      {"-buffer_type", ValueType::kStringList},
-      {"-char_buf_redundancy_pct", ValueType::kDouble},
-      {"-force_branch_buffer", ValueType::kString},
-      {"-htree_depth_explore_window", ValueType::kInt},
-      {"-htree_topology_tolerance", ValueType::kDouble},
-      {"-enable_sink_clustering", ValueType::kString},
-  };
-}
+ public:
+  using ecc::TclSwitchOption::TclSwitchOption;
+
+  void setVal(const char* value) override
+  {
+    ecc::TclSwitchOption::setVal(value);
+    ECCLOG.warn(ecc::Loc::current(), "CTS config option \"", get_option_name(),
+                "\" is retired and has no effect in this iCTS version; remove it from the cts_config command.");
+  }
+};
 
 }  // namespace
 
 CmdCTSConfig::CmdCTSConfig(const char* cmd_name) : TclCmd(cmd_name)
 {
-  _config_list = MakeSupportedCtsConfigOptions();
-  TclUtil::addOption(this, _config_list);
+  TclUtil::addOption(this, kSupportedCtsConfigOptions);
+  for (const auto key : icts::kRetiredConfigKeys) {
+    const auto option_name = "-" + std::string(key);
+    addOption(new RetiredCtsConfigOption(option_name.c_str()));
+  }
 }
 
 unsigned CmdCTSConfig::exec()
 {
-  std::map<std::string, std::any> config_map = TclUtil::getConfigMap(this, _config_list);
+  for (const auto key : icts::kRetiredConfigKeys) {
+    const auto option_name = "-" + std::string(key);
+    if (getOptionOrArg(option_name.c_str())->is_set_val()) {
+      return 0;
+    }
+  }
+
+  std::map<std::string, std::any> config_map = TclUtil::getConfigMap(this, kSupportedCtsConfigOptions);
   if (config_map.empty()) {
     return 0;
   }

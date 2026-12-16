@@ -50,11 +50,13 @@ RTSummary FeatureBuilder::buildRTSummary()
   return summary;
 }
 
-CTSSummary FeatureBuilder::buildCTSSummary()
+std::optional<CTSSummary> FeatureBuilder::buildCTSSummary()
 {
-  CTSSummary summary = CTS_API_INST.outputSummary();
-
-  return summary;
+  const auto exported = icts::CTSAPI::outputSummaryResult();
+  if (!exported.ok()) {
+    return std::nullopt;
+  }
+  return exported.summary;
 }
 
 TimingOptSummary FeatureBuilder::buildTimingOptSummary()

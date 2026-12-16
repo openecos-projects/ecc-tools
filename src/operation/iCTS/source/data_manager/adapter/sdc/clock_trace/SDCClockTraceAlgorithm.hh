@@ -82,6 +82,8 @@ struct CaseConstraintSet
 {
   std::set<std::string> pin_names;
   std::set<std::string> net_names;
+  std::map<std::string, std::optional<bool>> pin_values;
+  std::map<std::string, std::optional<bool>> net_values;
 };
 
 struct ClockDeclView
@@ -116,7 +118,7 @@ auto ObjectKindName(SdcObjectKind kind) -> std::string;
 auto ResolvePortNet(idb::IdbDesign* idb_design, const std::string& port_name) -> idb::IdbNet*;
 auto ResolvePinNet(idb::IdbDesign* idb_design, const std::string& pin_name) -> idb::IdbNet*;
 auto ResolveRefNets(idb::IdbDesign* idb_design, const SdcObjectRef& ref) -> std::vector<idb::IdbNet*>;
-auto BuildCaseConstraintSet(const SdcClockData& clock_data) -> CaseConstraintSet;
+auto BuildCaseConstraintSet(idb::IdbDesign* design, const SdcClockData& clock_data) -> CaseConstraintSet;
 auto BuildGeneratedBoundaryOwners(idb::IdbDesign* idb_design, const SdcClockData& clock_data) -> std::unordered_map<idb::IdbNet*, std::string>;
 auto TraceClock(const SdcLibertyCellLookup& liberty_cell_lookup, idb::IdbDesign* idb_design, const SdcClockDecl& clock,
                 const CaseConstraintSet& case_constraints, const std::unordered_map<idb::IdbNet*, std::string>& generated_boundary_owner_by_net)

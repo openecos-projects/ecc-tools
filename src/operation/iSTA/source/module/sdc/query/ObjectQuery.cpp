@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -275,7 +276,9 @@ std::vector<std::string> findObjects(Tcl_Interp* interp, Database& database, con
   }
   const std::set<std::string> of_objects
       = options.of_objects.empty() ? std::set<std::string>{} : resolveRelatedObjects(interp, database, options.of_objects, type, options.leaf);
-  const std::vector<ObjectMatch> object_matches = collectObjectMatches(database, type);
+  const auto& network = database.network();
+  const bool prefer_canonical_net = type == QueryObjectType::kNet && options.exact && !options.hierarchical && !options.nocase && !options.has_of_objects;
+  std::optional<std::vector<ObjectMatch>> object_matches;
   std::set<std::string> found;
 
   auto isEligible = [&](const ObjectMatch& candidate) {
@@ -339,9 +342,18 @@ std::vector<std::string> findObjects(Tcl_Interp* interp, Database& database, con
   };
 
   for (const std::string& pattern : patterns) {
+    // An exact net name takes precedence over a flat top-level port alias.
+    const bool canonical_net = prefer_canonical_net && network.hasNet(pattern);
+    if (canonical_net && options.filter.empty()) {
+      found.insert(pattern);
+      continue;
+    }
+    if (!object_matches)
+      object_matches.emplace(collectObjectMatches(database, type));
+
     bool pattern_matched = false;
-    for (const ObjectMatch& candidate : object_matches) {
-      if (isEligible(candidate) && matches(candidate, pattern, false)) {
+    for (const ObjectMatch& candidate : *object_matches) {
+      if (isEligible(candidate) && (canonical_net ? candidate.object_name == pattern : matches(candidate, pattern, false))) {
         found.insert(candidate.object_name);
         pattern_matched = true;
       }
@@ -350,7 +362,7 @@ std::vector<std::string> findObjects(Tcl_Interp* interp, Database& database, con
     // Retry a non-regexp query with literal brackets when the normal glob pass
     // found nothing. This is required for names such as bus[0].
     if (!pattern_matched && !options.regexp && !options.exact && hasUnescapedBracket(pattern)) {
-      for (const ObjectMatch& candidate : object_matches) {
+      for (const ObjectMatch& candidate : *object_matches) {
         if (isEligible(candidate) && matches(candidate, pattern, true)) {
           found.insert(candidate.object_name);
         }

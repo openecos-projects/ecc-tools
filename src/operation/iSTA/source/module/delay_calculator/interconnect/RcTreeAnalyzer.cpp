@@ -53,12 +53,12 @@ double RcTreeAnalyzer::balancedDelay(ParasiticNet& net, const std::string& sourc
     if (count == 0)
       return 0.;
     double wire_cap = 0.;
-    for (const auto& [name, node] : net.get_node_map())
-      wire_cap += node.get_capacitance();
-    if (net.get_node_map().empty())
-      wire_cap = net.get_lumped_capacitance();
-    if (hasIncompleteNetwork(net, source))
+    if (net.get_node_map().empty() || hasIncompleteNetwork(net, source)) {
       wire_cap = wireCapacitance(net);
+    } else {
+      for (const auto& [name, node] : net.get_node_map())
+        wire_cap += node.get_capacitance();
+    }
     model = {totalResistance(net) * 1e-3 / count, wire_cap / count};
   }
   return model.resistance_per_load * (_pin_capacitance.pinCapacitance(sink, analysis, edge) + model.wire_capacitance_per_load);
@@ -66,7 +66,9 @@ double RcTreeAnalyzer::balancedDelay(ParasiticNet& net, const std::string& sourc
 
 double RcTreeAnalyzer::wireCapacitance(ParasiticNet& net) const
 {
-  if (net.get_lumped_capacitance() > 0.)
+  // Detailed networks use the actual CAP entries, even for isolated nodes.
+  // The D_NET total can differ from that sum.
+  if (net.get_resistor_list().empty() && net.get_lumped_capacitance() > 0.)
     return net.get_lumped_capacitance();
   double capacitance = 0.;
   for (const auto& [name, node] : net.get_node_map())
@@ -84,6 +86,14 @@ bool RcTreeAnalyzer::hasIncompleteNetwork(ParasiticNet& net, const std::string& 
     return false;
   auto root = nodeName(net, source);
   const auto& tree = rootedTree(net, root);
+  // A floating resistor branch or isolated capacitor requires the same
+  // balanced model even when the driver can reach every logical receiver.
+  if (!net.get_resistor_list().empty() && tree.nodes.size() < net.get_node_map().size()) {
+    STALOG.warn(Loc::current(), "Incomplete SPEF connectivity on ", net.get_net_name(),
+                ": disconnected RC nodes; using total wire R/C and all netlist loads in a balanced tree");
+    entry->second = true;
+    return true;
+  }
   const std::set<std::string> reachable(tree.nodes.begin(), tree.nodes.end());
   for (const auto& pin : logical->second.get_pin_name_list()) {
     const auto node = nodeName(net, pin);
@@ -108,15 +118,8 @@ double RcTreeAnalyzer::totalResistance(ParasiticNet& parasitic_net)
 
 double RcTreeAnalyzer::nodeCapacitance(ParasiticNet& parasitic_net, std::string& pin_name)
 {
-  std::string spef_pin_name = pin_name;
-  std::replace(spef_pin_name.begin(), spef_pin_name.end(), ':', '/');
-  if (parasitic_net.get_node_map().count(spef_pin_name) > 0) {
-    return parasitic_net.get_node_map()[spef_pin_name].get_capacitance();
-  }
-  if (parasitic_net.get_node_map().count(pin_name) > 0) {
-    return parasitic_net.get_node_map()[pin_name].get_capacitance();
-  }
-  return parasitic_net.get_lumped_capacitance();
+  const auto key = nodeName(parasitic_net, pin_name);
+  return key.empty() ? parasitic_net.get_lumped_capacitance() : parasitic_net.get_node_map().at(key).get_capacitance();
 }
 
 double RcTreeAnalyzer::nodeLoad(ParasiticNet& parasitic_net, std::string& node_name, AnalysisType analysis_type, TransType trans_type)

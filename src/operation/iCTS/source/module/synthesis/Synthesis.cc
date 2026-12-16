@@ -25,16 +25,20 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "ClockDAG.hh"
+#include "InstEditAuthorityReport.hh"
 #include "LogTable.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
@@ -47,12 +51,17 @@
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "io/Wrapper.hh"
-#include "synthesis/distribution/ClockDistribution.hh"
-#include "synthesis/htree/characterization/library/CharacterizationLibrary.hh"
-#include "synthesis/realization/ClockTreeRealization.hh"
-#include "synthesis/topology/Topology.hh"
-#include "synthesis/topology/layout/ClockLayoutBuilder.hh"
-#include "synthesis/trace/domain_status/DomainStatusRecorder.hh"
+#include "routing/Router.hh"
+#include "routing/legalization/ClockCellPlacement.hh"
+#include "synthesis/clustering/ClockTreeBuilder.hh"
+#include "synthesis/conditioning/ClockConditioner.hh"
+#include "synthesis/conditioning/SinkClassifier.hh"
+#include "synthesis/optimization/ClockOptimizer.hh"
+#include "synthesis/realization/ClockLayoutProjection.hh"
+#include "synthesis/realization/ClockNetlistOps.hh"
+#include "synthesis/realization/ClockTopology.hh"
+#include "synthesis/realization/SynthesisStatus.hh"
+#include "wire/ClockWireTechnology.hh"
 
 namespace icts {
 class FastSTA;
@@ -113,13 +122,45 @@ struct ClockSynthesisRunInput
   Design* design = nullptr;
   Wrapper* wrapper = nullptr;
   FastSTA* fast_sta = nullptr;
+  std::optional<std::size_t> clock_timing_context;
   Clock* clock = nullptr;
+  const Clock* timing_owner = nullptr;
   std::size_t clock_index = 0U;
   ClockLayout* clock_layout = nullptr;
   SynthesisTraceSummary* summary = nullptr;
   ClockSynthesisCounters* counters = nullptr;
-  CharacterizationLibrary* characterization_library = nullptr;
 };
+
+// Partition valid frontier sinks by their driving net, ordered deterministically by net
+// name while keeping per-net sink order stable. Any missing net or driver fails explicitly.
+auto GroupFrontierSinksByNet(const std::vector<Pin*>& sinks) -> std::optional<std::vector<std::vector<Pin*>>>
+{
+  struct NetGroup
+  {
+    Net* net = nullptr;
+    std::vector<Pin*> pins;
+  };
+  std::vector<NetGroup> groups;
+  std::unordered_map<const Net*, std::size_t> group_index_by_net;
+  for (auto* sink : sinks) {
+    auto* net = sink == nullptr ? nullptr : sink->get_net();
+    if (net == nullptr || net->get_driver() == nullptr) {
+      return std::nullopt;
+    }
+    const auto [iter, inserted] = group_index_by_net.emplace(net, groups.size());
+    if (inserted) {
+      groups.push_back(NetGroup{.net = net, .pins = {}});
+    }
+    groups[iter->second].pins.push_back(sink);
+  }
+  std::ranges::stable_sort(groups, {}, [](const NetGroup& group) -> std::string_view { return group.net->get_name(); });
+  std::vector<std::vector<Pin*>> result;
+  result.reserve(groups.size());
+  for (auto& group : groups) {
+    result.push_back(std::move(group.pins));
+  }
+  return result;
+}
 
 auto synthesisOutcomeName(SynthesisOutcome outcome) -> const char*
 {
@@ -145,18 +186,20 @@ auto RequireSynthesisSummary(SynthesisTraceSummary* summary) -> SynthesisTraceSu
 class ClockSynthesisRun
 {
  public:
-  explicit ClockSynthesisRun(const ClockSynthesisRunInput& input)
+  ClockSynthesisRun(const ClockSynthesisRunInput& input, clustering::ClockTreeBuilder& clock_tree_builder)
       : _config(input.config),
         _design(input.design),
         _wrapper(input.wrapper),
         _fast_sta(input.fast_sta),
+        _clock_timing_context(input.clock_timing_context),
         _clock(input.clock),
+        _timing_owner(input.timing_owner == nullptr ? input.clock : input.timing_owner),
+        _clock_tree_builder(&clock_tree_builder),
         _clock_index(input.clock_index),
         _clock_layout(input.clock_layout),
         _summary(input.summary),
-        _status_recorder(RequireSynthesisSummary(input.summary).domain_status),
-        _counters(input.counters),
-        _characterization_library(input.characterization_library)
+        _synthesis_status(RequireSynthesisSummary(input.summary).domain_status),
+        _counters(input.counters)
   {
     if (_config == nullptr) {
       CTSLOG.error(Loc::current(), "Synthesis: per-clock config is null.");
@@ -182,9 +225,6 @@ class ClockSynthesisRun
     if (_counters == nullptr) {
       CTSLOG.error(Loc::current(), "Synthesis: per-clock counters are null.");
     }
-    if (_characterization_library == nullptr) {
-      CTSLOG.error(Loc::current(), "Synthesis: per-clock characterization library is null.");
-    }
   }
 
   auto run() -> ClockSynthesisSummary;
@@ -192,7 +232,6 @@ class ClockSynthesisRun
  private:
   auto runClockTree() -> ClockSynthesisSummary;
   auto ensureClockSource() -> std::pair<Pin*, Net*>;
-  auto prepareSinkDomain(SinkDomainKind sink_domain, const std::vector<Pin*>& sinks, std::size_t valid_sinks) -> bool;
   auto formClockTopology(std::size_t valid_sinks) -> bool;
   auto synthesizeBoundaryRegions() -> bool;
 
@@ -200,15 +239,17 @@ class ClockSynthesisRun
   Design* _design = nullptr;
   Wrapper* _wrapper = nullptr;
   FastSTA* _fast_sta = nullptr;
+  std::optional<std::size_t> _clock_timing_context;
   Clock* _clock = nullptr;
+  const Clock* _timing_owner = nullptr;
+  clustering::ClockTreeBuilder* _clock_tree_builder;
   std::size_t _clock_index = 0U;
   ClockLayout* _clock_layout = nullptr;
   SynthesisTraceSummary* _summary = nullptr;
-  DomainStatusRecorder _status_recorder;
+  SynthesisStatus _synthesis_status;
   ClockSynthesisCounters* _counters = nullptr;
-  CharacterizationLibrary* _characterization_library = nullptr;
-  ClockLayout _per_clock_layout;
-  std::vector<ClockDistributionContext> _sink_domain_contexts;
+  ClockLayout _clock_layout_fragment;
+  std::vector<std::vector<Pin*>> _net_sink_groups;
 };
 
 auto ClockSynthesisRun::ensureClockSource() -> std::pair<Pin*, Net*>
@@ -222,50 +263,27 @@ auto ClockSynthesisRun::ensureClockSource() -> std::pair<Pin*, Net*>
   return {clock_source, clock_source_net};
 }
 
-auto ClockSynthesisRun::prepareSinkDomain(SinkDomainKind sink_domain, const std::vector<Pin*>& sinks, std::size_t valid_sinks) -> bool
-{
-  if (sinks.empty()) {
-    return true;
-  }
-  ++_counters->total_sink_domains;
-  auto context = ClockDistribution::prepare(ClockDistributionInput{
-      .design = _design,
-      .clock = _clock,
-      .wrapper = _wrapper,
-      .clock_index = _clock_index,
-      .sink_domain = sink_domain,
-      .sinks = sinks,
-      .valid_sinks = valid_sinks,
-      .root_buffer_types = _config->get_buffer_types(),
-      .status_recorder = &_status_recorder,
-  });
-  if (!context.has_value()) {
-    Topology::resetClockTopology(*_design, *_clock);
-    return false;
-  }
-  _sink_domain_contexts.push_back(std::move(*context));
-  return true;
-}
-
 auto ClockSynthesisRun::formClockTopology(std::size_t valid_sinks) -> bool
 {
-  if (!Topology::formClock(ClockTopologyInput{
+  if (!ClockTopology::formClock(ClockTopologyInput{
           .config = _config,
           .design = _design,
           .wrapper = _wrapper,
           .fast_sta = _fast_sta,
+          .clock_timing_context = _clock_timing_context,
           .clock = _clock,
           .clock_index = _clock_index,
-          .clock_layout = &_per_clock_layout,
+          .clock_layout = &_clock_layout_fragment,
           .summary = _summary,
-          .status_recorder = &_status_recorder,
-          .characterization_library = _characterization_library,
+          .synthesis_status = &_synthesis_status,
           .valid_sinks = valid_sinks,
-          .sink_domains = &_sink_domain_contexts,
+          .net_sink_groups = _net_sink_groups,
+          .timing_owner = _timing_owner,
+          .build_shared_net = [this](const ClockBuildRequest& request) -> ClockBuildResult { return _clock_tree_builder->buildForNet(request); },
       })) {
     return false;
   }
-  ClockLayoutBuilder::merge(*_clock_layout, _per_clock_layout);
+  ClockLayoutProjection::merge(*_clock_layout, _clock_layout_fragment);
   return true;
 }
 
@@ -280,29 +298,35 @@ auto ClockSynthesisRun::run() -> ClockSynthesisSummary
 
 auto ClockSynthesisRun::runClockTree() -> ClockSynthesisSummary
 {
-  _per_clock_layout.ensureClock(_clock->get_clock_name(), _clock->get_clock_net_name(), _clock_index);
+  _clock_layout_fragment.ensureClock(_clock->get_clock_name(), _clock->get_clock_net_name(), _clock_index);
 
-  const auto synthesis_frontier = ClockTreeRealization::deriveSynthesisFrontier(*_clock, _config->get_max_fanout());
-  if (synthesis_frontier.hasTracedTopology() && !_design->rebuildClockDAG()) {
-    _status_recorder.appendNoDomain(*_clock, DomainStatus::kFailed, _clock->get_loads().size(), _clock->get_loads().size(),
-                                    _design->get_clock_dag().get_status());
+  const bool has_traced_topology
+      = std::ranges::any_of(_clock->get_propagation_arcs(), [](const auto& arc) -> bool { return arc.origin == ClockPropagationOrigin::kTracedInput; });
+  if (has_traced_topology && !_design->rebuildClockDAG()) {
+    _synthesis_status.appendNoDomain(*_clock, SynthesisStatus::kFailed, _clock->get_loads().size(), _clock->get_loads().size(),
+                                     _design->get_clock_dag().get_status());
     return ClockSynthesisSummary{.success = false, .skipped = false};
   }
-  Topology::resetClockTopology(*_design, *_clock);
-
   const auto [clock_source, clock_source_net] = ensureClockSource();
   if (clock_source == nullptr) {
-    _status_recorder.appendNoDomain(*_clock, DomainStatus::kSkipped, 0U, 0U, "clock source is null");
+    _synthesis_status.appendNoDomain(*_clock, SynthesisStatus::kSkipped, 0U, 0U, "clock source is null");
     CTSLOG.warn(Loc::current(), "Synthesis: skip clock \"", _clock->get_clock_name(), "\" because clock source is null.");
     return ClockSynthesisSummary{.success = false, .skipped = true};
   }
   if (clock_source_net == nullptr) {
-    _status_recorder.appendNoDomain(*_clock, DomainStatus::kFailed, 0U, 0U, "clock source net is null");
+    _synthesis_status.appendNoDomain(*_clock, SynthesisStatus::kFailed, 0U, 0U, "clock source net is null");
     CTSLOG.warn(Loc::current(), "Synthesis: clock \"", _clock->get_clock_name(), "\" failed because the clock source net is null.");
     return ClockSynthesisSummary{.success = false, .skipped = false};
   }
 
-  const auto terminal_partition = ClockDistribution::partitionSinkDomains(*_clock);
+  EmitInstEditAuthorityReport(_clock->get_clock_name(), CollectInstEditAuthoritySummary(*_design, *_clock));
+  if (const auto failure = ConditionClockNetwork(*_design, *_clock, *_wrapper, *_config); !failure.empty()) {
+    _synthesis_status.appendNoDomain(*_clock, SynthesisStatus::kFailed, _clock->get_loads().size(), _clock->get_loads().size(), failure);
+    return ClockSynthesisSummary{.success = false, .skipped = false};
+  }
+  const auto synthesis_frontier = ClockNetlistOps::deriveSynthesisFrontier(*_clock, _config->get_max_fanout());
+
+  const auto terminal_partition = SinkClassifier::partitionClockSinks(*_clock);
   const auto valid_sinks = terminal_partition.valid_sink_count;
   _counters->hard_macro_sinks += terminal_partition.macro_sinks.size();
   _counters->regular_sinks += terminal_partition.regular_sinks.size();
@@ -311,47 +335,51 @@ auto ClockSynthesisRun::runClockTree() -> ClockSynthesisSummary
                {{_clock->get_clock_name(), _clock->get_clock_net_name(), ToLogTableCell(valid_sinks), ToLogTableCell(terminal_partition.macro_sinks.size()),
                  ToLogTableCell(terminal_partition.regular_sinks.size()), ToLogTableCell(synthesis_frontier.pins.size()), ToLogTableCell(active_domains)}});
   if (valid_sinks == 0U) {
-    _status_recorder.appendNoDomain(*_clock, DomainStatus::kSkipped, 0U, 0U, "no valid sinks");
+    _synthesis_status.appendNoDomain(*_clock, SynthesisStatus::kSkipped, 0U, 0U, "no valid sinks");
     CTSLOG.warn(Loc::current(), "Synthesis: skip clock \"", _clock->get_clock_name(), "\" because no valid sinks are available.");
     return ClockSynthesisSummary{.success = false, .skipped = true};
   }
-  ClockLayoutBuilder::appendSinkInsts(_per_clock_layout, *_clock, _clock_index, terminal_partition.macro_sinks, SinkDomainKind::kHardMacro);
-  ClockLayoutBuilder::appendSinkInsts(_per_clock_layout, *_clock, _clock_index, terminal_partition.regular_sinks, SinkDomainKind::kRegular);
+  ClockLayoutProjection::appendSinkInsts(_clock_layout_fragment, *_clock, _clock_index, terminal_partition.macro_sinks, SinkDomainKind::kHardMacro);
+  ClockLayoutProjection::appendSinkInsts(_clock_layout_fragment, *_clock, _clock_index, terminal_partition.regular_sinks, SinkDomainKind::kRegular);
 
   if (synthesis_frontier.isFullyCoveredTracedTopology()) {
     if (!_design->rebuildClockDAG()) {
-      _status_recorder.appendNoDomain(*_clock, DomainStatus::kFailed, valid_sinks, valid_sinks, _design->get_clock_dag().get_status());
+      _synthesis_status.appendNoDomain(*_clock, SynthesisStatus::kFailed, valid_sinks, valid_sinks, _design->get_clock_dag().get_status());
       return ClockSynthesisSummary{.success = false, .skipped = false};
     }
     if (!terminal_partition.macro_sinks.empty()) {
       ++_counters->total_sink_domains;
-      _status_recorder.append(*_clock, DomainStatus::kFinished, SinkDomainKind::kHardMacro, valid_sinks, terminal_partition.macro_sinks.size(),
-                              "traced_input_fully_covered");
+      _synthesis_status.append(*_clock, SynthesisStatus::kFinished, SinkDomainKind::kHardMacro, valid_sinks, terminal_partition.macro_sinks.size(),
+                               "traced_input_fully_covered");
     }
     if (!terminal_partition.regular_sinks.empty()) {
       ++_counters->total_sink_domains;
-      _status_recorder.append(*_clock, DomainStatus::kFinished, SinkDomainKind::kRegular, valid_sinks, terminal_partition.regular_sinks.size(),
-                              "traced_input_fully_covered");
+      _synthesis_status.append(*_clock, SynthesisStatus::kFinished, SinkDomainKind::kRegular, valid_sinks, terminal_partition.regular_sinks.size(),
+                               "traced_input_fully_covered");
     }
-    ClockLayoutBuilder::merge(*_clock_layout, _per_clock_layout);
+    ClockLayoutProjection::merge(*_clock_layout, _clock_layout_fragment);
     return ClockSynthesisSummary{.success = true, .skipped = false};
   }
 
   // Only uncovered terminal loads are synthesis sinks; top-level traced inputs are
   // boundary pins of the region's first stages and must not enter a sink domain.
-  const auto frontier_partition = ClockDistribution::partitionSinkDomains(synthesis_frontier.uncovered_terminal_loads);
+  const auto frontier_partition = SinkClassifier::partitionClockSinks(synthesis_frontier.uncovered_terminal_loads);
   if (frontier_partition.valid_sink_count == 0U) {
-    _status_recorder.appendNoDomain(*_clock, DomainStatus::kFailed, valid_sinks, 0U, "synthesis frontier has no valid loads");
+    _synthesis_status.appendNoDomain(*_clock, SynthesisStatus::kFailed, valid_sinks, 0U, "synthesis frontier has no valid loads");
     return ClockSynthesisSummary{.success = false, .skipped = false};
   }
 
-  _sink_domain_contexts.reserve(2U);
-  if (!prepareSinkDomain(SinkDomainKind::kHardMacro, frontier_partition.macro_sinks, valid_sinks)) {
+  _net_sink_groups.clear();
+  std::vector<Pin*> domain_sinks = frontier_partition.macro_sinks;
+  domain_sinks.insert(domain_sinks.end(), frontier_partition.regular_sinks.begin(), frontier_partition.regular_sinks.end());
+  auto grouped_sinks = GroupFrontierSinksByNet(domain_sinks);
+  if (!grouped_sinks.has_value() || grouped_sinks->empty()) {
+    _synthesis_status.append(*_clock, SynthesisStatus::kFailed, SinkDomainKind::kRegular, valid_sinks, domain_sinks.size(), "shared-net domain unavailable");
+    ClockTopology::resetClockTopology(*_design, *_clock);
     return ClockSynthesisSummary{.success = false, .skipped = false};
   }
-  if (!prepareSinkDomain(SinkDomainKind::kRegular, frontier_partition.regular_sinks, valid_sinks)) {
-    return ClockSynthesisSummary{.success = false, .skipped = false};
-  }
+  _net_sink_groups = std::move(*grouped_sinks);
+  _counters->total_sink_domains += _net_sink_groups.size();
   return ClockSynthesisSummary{.success = formClockTopology(valid_sinks), .skipped = false};
 }
 
@@ -399,8 +427,25 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
   std::ranges::sort(region_arcs, {}, [](const ClockPropagationArc& arc) -> std::string { return arc.inst->get_name(); });
 
   std::unordered_map<int, std::size_t> region_index_by_kind;
+  std::unordered_map<const Pin*, std::string> region_suffixes;
   for (const auto& stage : region_arcs) {
-    const auto stage_index = region_index_by_kind[static_cast<int>(stage.kind)]++;
+    const auto index = region_index_by_kind[static_cast<int>(stage.kind)]++;
+    region_suffixes.emplace(stage.output_pin, RegionSuffix(stage.kind, index));
+  }
+  if (region_arcs.size() > 1U) {
+    // Finish downstream regions first so an upstream load can inherit their
+    // new arrival window, including any preserved stages between the regions.
+    const auto pins = _design->get_clock_dag().topologicalPins(_clock);
+    std::unordered_map<const Pin*, std::size_t> order;
+    for (std::size_t index = 0U; index < pins.size(); ++index) {
+      order.emplace(pins[index], index + 1U);
+    }
+    std::ranges::stable_sort(region_arcs, std::ranges::greater{}, [&](const ClockPropagationArc& arc) -> std::size_t {
+      const auto position = order.find(arc.output_pin);
+      return position == order.end() ? 0U : position->second;
+    });
+  }
+  for (const auto& stage : region_arcs) {
     auto* source_net = stage.output_pin == nullptr ? nullptr : stage.output_pin->get_net();
     if (source_net == nullptr) {
       CTSLOG.warn(Loc::current(), "Synthesis: clock stage \"", stage.inst->get_name(), "\" has no output clock net.");
@@ -408,7 +453,7 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
     }
 
     Clock region(_clock->get_clock_name(), _clock->get_clock_net_name());
-    region.set_synthesis_region_suffix(RegionSuffix(stage.kind, stage_index));
+    region.set_synthesis_region_suffix(region_suffixes.at(stage.output_pin));
     region.set_clock_period_ns(_clock->get_clock_period_ns());
     region.set_clock_period_source(_clock->get_clock_period_source());
     region.set_clock_source(stage.output_pin);
@@ -433,8 +478,23 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
       }
       for (auto* load : net->get_loads()) {
         const auto next = propagation_by_input.find(load);
-        const bool crosses_traced_tree_stage
+        if (next != propagation_by_input.end() && next->second.origin == ClockPropagationOrigin::kSynthesized) {
+          continue;
+        }
+        bool crosses_traced_tree_stage
             = next != propagation_by_input.end() && IsTreeStage(next->second.kind) && next->second.origin == ClockPropagationOrigin::kTracedInput;
+        if (crosses_traced_tree_stage && next->second.kind == ClockPropagationKind::kInverter) {
+          const auto* branch = next->second.output_pin->get_net();
+          if (branch != nullptr && branch->get_loads().size() == 1U && branch->get_ignore_loads().empty()) {
+            const auto boundary = propagation_by_input.find(branch->get_loads().front());
+            // Keep the dedicated inverter-to-mux connection. The upstream region
+            // distributes to the inverter input along with the direct clock sinks.
+            if (boundary != propagation_by_input.end() && boundary->second.mode_selected_mux
+                && boundary->second.origin == ClockPropagationOrigin::kTracedInput) {
+              crosses_traced_tree_stage = false;
+            }
+          }
+        }
         if (!crosses_traced_tree_stage) {
           // A region distributes up to the next boundary stage; that stage's own region
           // continues from there. Walking through it would re-drive its input net and
@@ -451,7 +511,7 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
         pending_nets.push_back(next->second.output_pin->get_net());
       }
     }
-    if (region.get_loads().empty() || ClockDistribution::partitionSinkDomains(region).valid_sink_count == 0U) {
+    if (region.get_loads().empty() || SinkClassifier::partitionClockSinks(region).valid_sink_count == 0U) {
       // A stage whose output only feeds further stages distributes to no sink of its own.
       continue;
     }
@@ -459,18 +519,21 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
     ClockLayout region_layout;
     region_layout.set_design_dbu_per_um(_clock_layout->get_design_dbu_per_um());
     ClockSynthesisCounters region_counters;
-    ClockSynthesisRun region_run(ClockSynthesisRunInput{
-        .config = _config,
-        .design = _design,
-        .wrapper = _wrapper,
-        .fast_sta = _fast_sta,
-        .clock = &region,
-        .clock_index = _clock_index,
-        .clock_layout = &region_layout,
-        .summary = _summary,
-        .counters = &region_counters,
-        .characterization_library = _characterization_library,
-    });
+    ClockSynthesisRun region_run(
+        ClockSynthesisRunInput{
+            .config = _config,
+            .design = _design,
+            .wrapper = _wrapper,
+            .fast_sta = _fast_sta,
+            .clock_timing_context = _clock_timing_context,
+            .clock = &region,
+            .timing_owner = _timing_owner,
+            .clock_index = _clock_index,
+            .clock_layout = &region_layout,
+            .summary = _summary,
+            .counters = &region_counters,
+        },
+        *_clock_tree_builder);
     const auto region_result = region_run.runClockTree();
     if (!region_result.success && !region_result.skipped) {
       CTSLOG.warn(Loc::current(), "Synthesis: downstream region of clock stage \"", stage.inst->get_name(), "\" failed.");
@@ -509,13 +572,57 @@ auto ClockSynthesisRun::synthesizeBoundaryRegions() -> bool
   return true;
 }
 
+auto PlaceSynthesisCandidate(Design& design, Wrapper& wrapper, ClockLayout& layout) -> ClockCellPlacementStatus
+{
+  std::vector<ClockCellPlacementTarget> targets;
+  std::unordered_set<std::string> names;
+  for (const auto* clock : design.get_clocks()) {
+    if (clock == nullptr)
+      continue;
+    for (const auto& arc : clock->get_propagation_arcs()) {
+      if (arc.origin != ClockPropagationOrigin::kSynthesized)
+        continue;
+      if (arc.inst == nullptr)
+        return {.failure_reason = "synthesis_cell_binding_unavailable"};
+      if (names.insert(arc.inst->get_name()).second)
+        targets.push_back({.inst_name = arc.inst->get_name(), .required_pose = std::nullopt});
+    }
+  }
+  const auto plan = PlanClockCellPlacements(design, wrapper, targets);
+  if (!plan.success)
+    return {.failure_reason = plan.failure_reason};
+  auto applied = ApplyClockCellPlacementPlan(design, plan);
+  if (!applied.valid || plan.updates.empty())
+    return applied;
+  std::unordered_map<std::string, const ClockCellPlacementUpdate*> by_name;
+  for (const auto& update : plan.updates)
+    by_name.emplace(update.inst_name, &update);
+  for (auto& clock : layout.get_clocks())
+    for (auto& inst : clock.insts) {
+      const auto found = by_name.find(inst.inst_name);
+      if (found == by_name.end())
+        continue;
+      const auto& update = *found->second;
+      inst.cell_master = update.cell_master;
+      inst.origin = update.placement.origin;
+      inst.width_dbu = update.placement.geometry.width_dbu;
+      inst.height_dbu = update.placement.geometry.height_dbu;
+    }
+  const auto refreshed = ClockLayoutProjection::refreshNetGeometry(layout, design);
+  if (!refreshed.ok())
+    return {.failure_reason = refreshed.failure_reason};
+  CTSLOG.info(Loc::current(), "Synthesis feasible clock-cell anchors: cells=", plan.updates.size(),
+              ", input hard obstacles retained; final legalization remains external.");
+  return {.valid = true, .failure_reason = {}};
+}
+
 }  // namespace
 
 auto CommitSynthesisCandidate(DataManager& data_manager, std::unique_ptr<Design> design, ClockLayout clock_layout, SynthesisTraceSummary summary,
                               DataManagerStatus& commit_status) -> SynthesisTraceSummary
 {
   summary.commit_status = "committed";
-  commit_status = data_manager.commitSynthesis(std::move(design), std::move(clock_layout), summary);
+  commit_status = data_manager.commitSynthesis(std::move(design), std::move(clock_layout), summary, true);
   if (!commit_status.ok()) {
     summary.success = false;
     summary.outcome = SynthesisOutcome::kFailed;
@@ -525,21 +632,57 @@ auto CommitSynthesisCandidate(DataManager& data_manager, std::unique_ptr<Design>
   return summary;
 }
 
-auto Synthesis::run() -> SynthesisTraceSummary
+namespace {
+
+template <typename Callback>
+auto RunSynthesis(const Callback& on_synthesis_complete, bool track_sizing_edits) -> SynthesisTraceSummary
 {
   Monitor monitor;
   CTSLOG.info(Loc::current(), "Starting CTS synthesis...");
   auto local_design = CTSDM.cloneDesign();
   ClockLayout clock_layout;
-  CharacterizationLibrary char_library;
   const auto& config = CTSDM.getConfig();
   auto& design = *local_design;
   auto& wrapper = CTSDM.getWrapper();
   auto& fast_sta = CTSDM.getFastSTA();
   clock_layout.reset();
+  // A hard macro is closed to the clock wires of the layers it obstructs. Every tree built and
+  // every length measured from here on follows the routes those macros leave open.
+  {
+    const auto width = config.get_wire_width() > 0.0 ? std::optional{config.get_wire_width()} : std::nullopt;
+    Monitor obstruction_monitor;
+    auto obstructions = wrapper.queryClockRouteObstructions(config.get_routing_layers(), width);
+    const auto query_wall_s = obstruction_monitor.getElapsedSeconds();
+    std::set<std::int64_t> xs;
+    std::set<std::int64_t> ys;
+    for (const auto* regions : {&obstructions.vertical_blocked, &obstructions.horizontal_blocked, &obstructions.via_blocked}) {
+      for (const auto& rect : *regions) {
+        xs.insert({rect.xmin, rect.xmax});
+        ys.insert({rect.ymin, rect.ymax});
+      }
+    }
+    CTSLOG.info(Loc::current(), "Clock route obstructions: vertical_regions=", obstructions.vertical_blocked.size(),
+                " horizontal_regions=", obstructions.horizontal_blocked.size(), " via_regions=", obstructions.via_blocked.size(), " distinct_x=", xs.size(),
+                " distinct_y=", ys.size(), " query_wall_s=", query_wall_s);
+    for (const auto& rect : obstructions.vertical_blocked)
+      CTSLOG.info(Loc::current(), "Clock route obstruction: closed_to=vertical xmin=", rect.xmin, " ymin=", rect.ymin, " xmax=", rect.xmax,
+                  " ymax=", rect.ymax);
+    for (const auto& rect : obstructions.horizontal_blocked)
+      CTSLOG.info(Loc::current(), "Clock route obstruction: closed_to=horizontal xmin=", rect.xmin, " ymin=", rect.ymin, " xmax=", rect.xmax,
+                  " ymax=", rect.ymax);
+    Router::installClockRouteObstructions(std::move(obstructions.vertical_blocked), std::move(obstructions.horizontal_blocked),
+                                          std::move(obstructions.via_blocked));
+  }
   SynthesisTraceSummary summary;
   summary.domain_status.clear();
   auto clocks = design.get_clocks();
+  // Restore the candidate design before any clock starts rebuilding. Shared input
+  // branches must never expose a mix of previous-round and new synthesized cells.
+  for (auto* clock : clocks) {
+    if (clock != nullptr) {
+      ClockTopology::resetClockTopology(design, *clock);
+    }
+  }
   const std::size_t total_clocks = clocks.size();
   std::size_t successful_clocks = 0U;
   std::size_t skipped_clocks = 0U;
@@ -550,7 +693,7 @@ auto Synthesis::run() -> SynthesisTraceSummary
     auto* clock = clocks.at(clock_index);
     if (clock == nullptr) {
       ++skipped_clocks;
-      summary.domain_status.push_back(SynthesisTraceStatusRecord{
+      summary.domain_status.push_back(ClockSynthStatus{
           .clock_name = {},
           .clock_net_name = {},
           .status = "skipped",
@@ -562,13 +705,13 @@ auto Synthesis::run() -> SynthesisTraceSummary
       continue;
     }
 
-    const auto sink_partition = ClockDistribution::partitionSinkDomains(*clock);
+    const auto sink_partition = SinkClassifier::partitionClockSinks(*clock);
     if (sink_partition.valid_sink_count > 0U && wrapper.is_design_ready()) {
       const auto dbu_per_um = wrapper.queryDbUnit();
       if (!dbu_per_um.has_value()) {
         CTSLOG.warn(Loc::current(), "Synthesis: clock \"", clock->get_clock_name(), "\" failed because DBU-per-micron is unavailable.");
         ++failed_clocks;
-        summary.domain_status.push_back(SynthesisTraceStatusRecord{
+        summary.domain_status.push_back(ClockSynthStatus{
             .clock_name = clock->get_clock_name(),
             .clock_net_name = clock->get_clock_net_name(),
             .status = "failed",
@@ -582,19 +725,24 @@ auto Synthesis::run() -> SynthesisTraceSummary
       clock_layout.set_design_dbu_per_um(*dbu_per_um);
     }
 
-    ClockSynthesisRun clock_synthesis(ClockSynthesisRunInput{
-        .config = &config,
-        .design = &design,
-        .wrapper = &wrapper,
-        .fast_sta = &fast_sta,
-        .clock = clock,
-        .clock_index = clock_index,
-        .clock_layout = &clock_layout,
-        .summary = &summary,
-        .counters = &synthesis_counters,
-        .characterization_library = &char_library,
-    });
+    const auto clock_timing_context = CTSDM.getClockTimingContext(clock->get_clock_name(), clock->get_clock_net_name());
+    clustering::ClockTreeBuilder clock_tree_builder{CTSDM.getTimingConstraints()};
+    ClockSynthesisRun clock_synthesis(
+        ClockSynthesisRunInput{
+            .config = &config,
+            .design = &design,
+            .wrapper = &wrapper,
+            .fast_sta = &fast_sta,
+            .clock_timing_context = clock_timing_context,
+            .clock = clock,
+            .clock_index = clock_index,
+            .clock_layout = &clock_layout,
+            .summary = &summary,
+            .counters = &synthesis_counters,
+        },
+        clock_tree_builder);
     const auto clock_summary = clock_synthesis.run();
+    clock_tree_builder.logDriverPulls(clock->get_clock_name());
     if (clock_summary.success) {
       ++successful_clocks;
     } else if (clock_summary.skipped) {
@@ -626,7 +774,40 @@ auto Synthesis::run() -> SynthesisTraceSummary
   summary.total_sink_domains = synthesis_counters.total_sink_domains;
   summary.hard_macro_sinks = synthesis_counters.hard_macro_sinks;
   summary.regular_sinks = synthesis_counters.regular_sinks;
-  const auto synthesized_object_counts = CountSynthesizedObjects(design);
+  if (summary.success) {
+    const auto projection = ClockLayoutProjection::appendPreservedInputNets(clock_layout, design, CTSDM.getDesign(), wrapper);
+    if (!projection.ok()) {
+      summary.success = false;
+      summary.outcome = SynthesisOutcome::kFailed;
+      summary.failure_reason = projection.failure_reason;
+    }
+  }
+  if (summary.success) {
+    Monitor placement_monitor;
+    const auto placement = PlaceSynthesisCandidate(design, wrapper, clock_layout);
+    CTSLOG.info(Loc::current(), "CTS synthesis legalization: cpu_s=", placement_monitor.getCPUSeconds(), ", wall_s=", placement_monitor.getElapsedSeconds(),
+                ", success=", placement.valid);
+    if (!placement.valid) {
+      summary.success = false;
+      summary.outcome = SynthesisOutcome::kFailed;
+      summary.failure_reason = "synthesis_clock_cell_placement_failed:" + placement.failure_reason;
+    }
+  }
+  OptimizationSummary optimization_summary;
+  if (summary.success) {
+    if constexpr (!std::is_same_v<Callback, std::nullptr_t>) {
+      if (on_synthesis_complete) {
+        on_synthesis_complete();
+      }
+    }
+    optimization_summary = optimization::OptimizeClockTree(CTSDM, local_design, clock_layout, track_sizing_edits);
+    if (!optimization_summary.success) {
+      summary.success = false;
+      summary.outcome = SynthesisOutcome::kFailed;
+      summary.failure_reason = optimization_summary.reason;
+    }
+  }
+  const auto synthesized_object_counts = CountSynthesizedObjects(*local_design);
   summary.inserted_inst_count = synthesized_object_counts.insts;
   summary.inserted_net_count = synthesized_object_counts.nets;
   clock_layout.markSynthesisComplete(summary.success);
@@ -636,6 +817,9 @@ auto Synthesis::run() -> SynthesisTraceSummary
   if (summary.outcome != SynthesisOutcome::kFailed) {
     commit_attempted = true;
     summary = CommitSynthesisCandidate(CTSDM, std::move(local_design), std::move(clock_layout), std::move(summary), commit_status);
+    if (commit_status.ok() && summary.outcome == SynthesisOutcome::kFinished) {
+      CTSDM.setOptimizationSummary(std::move(optimization_summary));
+    }
   }
 
   EmitLogTable(Loc::current(), "CTS Clock Tree Synthesis Overview", {"Metric", "Value"},
@@ -648,12 +832,12 @@ auto Synthesis::run() -> SynthesisTraceSummary
                 {"Sink Domains", ToLogTableCell(summary.total_sink_domains)},
                 {"Hard Macro Sinks", ToLogTableCell(summary.hard_macro_sinks)},
                 {"Regular Sinks", ToLogTableCell(summary.regular_sinks)},
-                {"Selected HTree Levels", ToLogTableCell(summary.selected_htree_level_count)},
-                {"Selected HTree Depth", ToLogTableCell(summary.selected_htree_depth)},
+                {"Topology Levels", ToLogTableCell(summary.topology_level_count)},
+                {"Topology Depth", ToLogTableCell(summary.topology_depth)},
                 {"Inserted Instances", ToLogTableCell(summary.inserted_inst_count)},
                 {"Inserted Nets", ToLogTableCell(summary.inserted_net_count)},
-                {"Inserted HTree Buffers", ToLogTableCell(summary.htree_inserted_buffer_count)},
-                {"Inserted HTree Nets", ToLogTableCell(summary.htree_inserted_net_count)},
+                {"Inserted Topology Buffers", ToLogTableCell(summary.topology_inserted_buffer_count)},
+                {"Inserted Topology Nets", ToLogTableCell(summary.topology_inserted_net_count)},
                 {"Commit Status", summary.commit_status},
                 {"No-op Reason", summary.no_op_reason.empty() ? "n/a" : summary.no_op_reason},
                 {"Failure Reason", summary.failure_reason.empty() ? "n/a" : summary.failure_reason}});
@@ -682,6 +866,18 @@ auto Synthesis::run() -> SynthesisTraceSummary
   }
   CTSLOG.info(Loc::current(), "Completed CTS synthesis", monitor.getStatsInfo());
   return summary;
+}
+
+}  // namespace
+
+auto Synthesis::run() -> SynthesisTraceSummary
+{
+  return RunSynthesis(nullptr, false);
+}
+
+auto Synthesis::run(std::function<void()> on_synthesis_complete, bool track_sizing_edits) -> SynthesisTraceSummary
+{
+  return RunSynthesis(on_synthesis_complete, track_sizing_edits);
 }
 
 }  // namespace icts

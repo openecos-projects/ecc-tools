@@ -46,7 +46,9 @@ void RuleValidator::verifyOffGridOrWrongWay(RVCluster& rv_cluster)
     } else {
       routing_layer_idx = drc_shape->get_layer_idx();
     }
-    routing_net_gtl_poly_set_map[routing_layer_idx][drc_shape->get_net_idx()] += DRCUTIL.convertToGTLRectInt(drc_shape->get_rect());
+    if (rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      routing_net_gtl_poly_set_map[routing_layer_idx][drc_shape->get_net_idx()] += DRCUTIL.convertToGTLRectInt(drc_shape->get_rect());
+    }
   }
   for (const auto& [routing_layer_idx, net_gtl_poly_set_map] : routing_net_gtl_poly_set_map) {
     for (const auto& [net_idx, gtl_poly_set] : net_gtl_poly_set_map) {

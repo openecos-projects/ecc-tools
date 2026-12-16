@@ -430,6 +430,93 @@ TEST_F(GroundPowerTest, ZeroInternalPowerDoesNotHideUnknownRail)
   EXPECT_THROW(analyzeCell(), std::runtime_error);
 }
 
+TEST_F(GroundPowerTest, ZeroPwellBiasTablesAreIgnoredWithoutBreakingSingleGroundReturn)
+{
+  const auto path = directory / "well_bias.lib";
+  std::ofstream(path) << R"(library(well_bias_test) {
+    time_unit : "1ns"; capacitive_load_unit(1, pf);
+    voltage_unit : "1V"; leakage_power_unit : "1mW"; nom_voltage : 1.2;
+    voltage_map(VDD, 1.2); voltage_map(VNW, 1.2); voltage_map(VPW, 0); voltage_map(VSS, 0);
+    cell(INV) {
+      area : 1;
+      pg_pin(VDD) { pg_type : primary_power; voltage_name : VDD; }
+      pg_pin(VNW) { pg_type : nwell; voltage_name : VNW; }
+      pg_pin(VPW) { pg_type : pwell; voltage_name : VPW; }
+      pg_pin(VSS) { pg_type : primary_ground; voltage_name : VSS; }
+      leakage_power() { related_pg_pin : VDD; value : 3.0; }
+      leakage_power() { related_pg_pin : VNW; value : 1.0; }
+      leakage_power() { related_pg_pin : VPW; value : 0.0; }
+      pin(A) {
+        direction : input;
+        related_power_pin : VDD;
+        related_ground_pin : VSS;
+        internal_power() {
+          related_pg_pin : VDD;
+          rise_power(scalar) { values("2.0"); }
+          fall_power(scalar) { values("2.0"); }
+        }
+        internal_power() {
+          related_pg_pin : VPW;
+          rise_power(scalar) { values("0.0"); }
+          fall_power(scalar) { values("0.0"); }
+        }
+      }
+      pin(Y) { direction : output; function : "!A"; related_power_pin : VDD; related_ground_pin : VSS; }
+    }
+  })";
+  idb::LibertyReader reader(path.c_str());
+  ASSERT_TRUE(reader.readLib());
+  ASSERT_TRUE(reader.linkLib());
+  library = reader.takeLib();
+  auto* raw = library->findCell("INV");
+  ASSERT_NE(raw, nullptr);
+
+  ipw::TimingCell wrapped;
+  ASSERT_NO_THROW(ipw::wrapLibertySupplies(wrapped, *raw));
+  EXPECT_EQ(wrapped.get_power_supplies().at("VDD").ground_pin, "VSS");
+  EXPECT_EQ(wrapped.get_power_supplies().at("VNW").ground_pin, "VSS");
+  EXPECT_TRUE(wrapped.get_ground_pins().contains("VPW"));
+
+  ASSERT_NO_THROW(PWI.wrapTimingCell(raw));
+  auto& database = PWDM.getDatabase();
+  auto& instance = database.get_instance_map()["u0"];
+  instance.set_instance_name("u0");
+  instance.set_cell_name("INV");
+  database.resizePowerWorkspace(database.get_workspace());
+  PWPA.analyze();
+  auto& result = database.get_instance_power_list().at(0);
+  EXPECT_NEAR(result.get_supply_power().at("VDD").power.get_leakage_power(), 0.003, 1E-12);
+  EXPECT_NEAR(result.get_supply_power().at("VNW").power.get_leakage_power(), 0.001, 1E-12);
+  EXPECT_NEAR(result.get_power_value().get_leakage_power(), 0.004, 1E-12);
+}
+
+TEST_F(GroundPowerTest, RejectNonzeroUnmatchedPwellLeakage)
+{
+  const auto path = directory / "nonzero_pwell.lib";
+  std::ofstream(path) << R"(library(nonzero_pwell_test) {
+    time_unit : "1ns"; capacitive_load_unit(1, pf);
+    voltage_unit : "1V"; leakage_power_unit : "1mW"; nom_voltage : 1.2;
+    voltage_map(VDD, 1.2); voltage_map(VPW, 0); voltage_map(VSS, 0);
+    cell(INV) {
+      area : 1;
+      pg_pin(VDD) { pg_type : primary_power; voltage_name : VDD; }
+      pg_pin(VPW) { pg_type : pwell; voltage_name : VPW; }
+      pg_pin(VSS) { pg_type : primary_ground; voltage_name : VSS; }
+      leakage_power() { related_pg_pin : VDD; value : 3.0; }
+      leakage_power() { related_pg_pin : VPW; value : 0.5; }
+      pin(A) { direction : input; related_power_pin : VDD; related_ground_pin : VSS; }
+      pin(Y) { direction : output; function : "!A"; related_power_pin : VDD; related_ground_pin : VSS; }
+    }
+  })";
+  idb::LibertyReader reader(path.c_str());
+  ASSERT_TRUE(reader.readLib());
+  ASSERT_TRUE(reader.linkLib());
+  library = reader.takeLib();
+  auto* raw = library->findCell("INV");
+  ASSERT_NE(raw, nullptr);
+  EXPECT_THROW(PWI.wrapTimingCell(raw), std::runtime_error);
+}
+
 }  // namespace
 
 int main(int argc, char** argv)

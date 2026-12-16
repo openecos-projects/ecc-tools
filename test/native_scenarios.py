@@ -976,6 +976,29 @@ def sta(manifest: dict[str, Any]) -> dict[str, Path]:
     return {"report": reports[0]}
 
 
+def power(manifest: dict[str, Any]) -> dict[str, Path]:
+    _setup(manifest)
+    _read_design(manifest)
+    _load_sta_inputs(manifest)
+    output_dir = Path(manifest["output_dir"]) / "power"
+    output_dir.mkdir()
+    _require(
+        ecc_py.init_pw(
+            config_dict={"-temp_directory_path": str(output_dir), "-thread_number": "2"}
+        ),
+        "init_pw",
+    )
+    try:
+        _require(ecc_py.run_pw(), "run_pw")
+    finally:
+        ecc_py.destroy_pw()
+    report = output_dir / "power_reporter" / "power.rpt"
+    instance_power = output_dir / "power_reporter" / "instance_power.tsv"
+    for path in (report, instance_power):
+        _require_file(path)
+    return {"report": report, "instance_power": instance_power}
+
+
 def lvs(manifest: dict[str, Any]) -> dict[str, Path]:
     _setup(manifest)
     _read_design(manifest, lvs_verilog=True)
@@ -1033,7 +1056,12 @@ def _sta_options(manifest: dict[str, Any], options: dict[str, Any]) -> dict[str,
 
 
 def _run_rcx(manifest: dict[str, Any]) -> str:
-    _require(ecc_py.init_rcx(manifest["config"]["rcx_ecc"]), "init_rcx")
+    from runpy import run_path
+
+    fixture_path = Path(__file__).resolve().parents[1] / "src/operation/iRCX/test/native_fixture.py"
+    fixture = run_path(str(fixture_path))
+    config = fixture["prepare_rcx_config"](manifest)
+    _require(ecc_py.init_rcx(str(config)), "init_rcx")
     try:
         _require(ecc_py.run_rcx(), "run_rcx")
     finally:
@@ -1044,6 +1072,8 @@ def _run_rcx(manifest: dict[str, Any]) -> str:
     typical = [path for path in spefs if "TYPICAL" in path.name]
     selected = typical[0] if typical else spefs[0]
     _require_file(selected)
+    if manifest["name"] == "rcx":
+        fixture["check_nonzero_parasitics"](selected)
     return str(selected)
 
 
@@ -1083,6 +1113,7 @@ SCENARIOS = {
     "harden": harden,
     "lvs": lvs,
     "placement_map": placement_map,
+    "power": power,
     "pyplacedb_rows": pyplacedb_rows,
     "pyplacedb_timing": pyplacedb_timing,
     "sizing_mutation": sizing_mutation,

@@ -53,6 +53,8 @@ class JsonElemBase
   JsonElemType get_elem_type() const;
   const JsonXY& get_xy() const { return _xy; }
   const std::map<int16_t, std::string>& get_property_map() const;
+  int32_t get_mask() const { return _mask; }
+  void set_mask(int32_t mask) { _mask = mask; }
   JsonELFlags get_flags() const;
   bool is_external() const;
   bool is_template_data() const;
@@ -77,6 +79,7 @@ class JsonElemBase
 
  private:
   // members
+  int32_t _mask = 0;
   JsonELFlags _flags;
   JsonPlexType _plex;  //
   std::map<int16_t, std::string> _property_map;
@@ -135,6 +138,7 @@ inline void JsonElemBase::add_coord(const JXYCoordinate& c)
 
 inline JsonElemBase& JsonElemBase::operator=(const JsonElemBase& rhs)
 {
+  _mask = rhs._mask;
   _property_map = rhs._property_map;
   _type = rhs._type;
   _xy = rhs._xy;
@@ -180,6 +184,7 @@ inline bool JsonElemBase::is_template_data() const
 inline void JsonElemBase::reset_base()
 {
   _flags.reset();
+  _mask = 0;
   _property_map.clear();
   _xy.clear();
   _flags.reset();

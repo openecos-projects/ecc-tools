@@ -144,7 +144,7 @@ bool Def2GdsWrite::loadLayerMap(const char* layer_map_path)
   return true;
 }
 
-bool Def2GdsWrite::resolveLayer(IdbLayer* layer, const string& purpose, int32_t& layer_id, int32_t& datatype)
+bool Def2GdsWrite::resolveLayer(IdbLayer* layer, const string& purpose, int32_t& layer_id, int32_t& datatype, int32_t mask)
 {
   if (layer == nullptr) {
     _mapping_error = true;
@@ -152,7 +152,7 @@ bool Def2GdsWrite::resolveLayer(IdbLayer* layer, const string& purpose, int32_t&
     return false;
   }
   GdsLayerMapValue value;
-  if (!_layer_map.resolve(layer->get_name(), purpose, value)) {
+  if (!_layer_map.resolve(layer->get_name(), purpose, value, mask)) {
     _mapping_error = true;
     ECCLOG.warn(ecc::Loc::current(), "Missing GDS layer map entry: ", layer->get_name(), "/", purpose);
     return false;
@@ -186,11 +186,11 @@ bool Def2GdsWrite::resolveVirtualLayer(const string& layer_name, const string& p
   }
 }
 
-bool Def2GdsWrite::mapRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose)
+bool Def2GdsWrite::mapRect(gdstk::Cell* gds_cell, IdbRect* rect, IdbLayer* layer, const string& purpose, int32_t mask)
 {
   int32_t layer_id = 0;
   int32_t datatype = 0;
-  if (!resolveLayer(layer, purpose, layer_id, datatype)) {
+  if (!resolveLayer(layer, purpose, layer_id, datatype, mask)) {
     return false;
   }
   if (rect != nullptr) {
@@ -383,7 +383,7 @@ int32_t Def2GdsWrite::write_track_grid()
   return kDbSuccess;
 }
 
-void Def2GdsWrite::packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_shape, const string& purpose)
+void Def2GdsWrite::packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_shape, const string& purpose, int32_t mask)
 {
   if (gds_cell == nullptr || layer_shape == nullptr) {
     return;
@@ -399,7 +399,7 @@ void Def2GdsWrite::packLayerShape(gdstk::Cell* gds_cell, IdbLayerShape* layer_sh
   }
 
   for (auto rect : layer_shape->get_rect_list()) {
-    mapRect(gds_cell, rect, layer_shape->get_layer(), purpose);
+    mapRect(gds_cell, rect, layer_shape->get_layer(), purpose, mask);
   }
 }
 
@@ -469,18 +469,20 @@ void Def2GdsWrite::packVia(gdstk::Cell* gds_cell, IdbVia* via, const string& pur
     return;
   }
 
-  if (packGeneratedVia(gds_cell, via, purpose)) {
+  // The compact cut array is axis-aligned in the master orientation.
+  if (via->get_mask() == IdbViaMask{} && (via->get_orient() == IdbOrient::kNone || via->get_orient() == IdbOrient::kN_R0)
+      && packGeneratedVia(gds_cell, via, purpose)) {
     return;
   }
 
   auto top_layer_shape = via->get_top_layer_shape();
-  packLayerShape(gds_cell, &top_layer_shape, purpose);
+  packLayerShape(gds_cell, &top_layer_shape, purpose, via->get_mask().top);
 
   auto cut_layer_shape = via->get_cut_layer_shape();
-  packLayerShape(gds_cell, &cut_layer_shape, purpose);
+  packLayerShape(gds_cell, &cut_layer_shape, purpose, via->get_mask().cut);
 
   auto bottom_layer_shape = via->get_bottom_layer_shape();
-  packLayerShape(gds_cell, &bottom_layer_shape, purpose);
+  packLayerShape(gds_cell, &bottom_layer_shape, purpose, via->get_mask().bottom);
 }
 
 gdstk::Cell* Def2GdsWrite::getGeneratedViaCutCell(IdbViaMasterGenerate* master_generate, const string& purpose)
@@ -642,50 +644,6 @@ void Def2GdsWrite::packPin(gdstk::Cell* gds_cell, IdbPin* pin)
   }
 }
 
-void Def2GdsWrite::packSegment(gdstk::Cell* gds_cell, IdbLayerRouting* routing_layer, IdbCoordinate<int32_t>* point_1,
-                               IdbCoordinate<int32_t>* point_2, int32_t width, const string& purpose,
-                               std::optional<int32_t> ext_1, std::optional<int32_t> ext_2)
-{
-  if (gds_cell == nullptr || routing_layer == nullptr || point_1 == nullptr || point_2 == nullptr) {
-    return;
-  }
-
-  int32_t routing_width = width > 0 ? width : routing_layer->get_width();
-  const int32_t half_width = routing_width / 2;
-
-  int32_t ll_x = 0;
-  int32_t ll_y = 0;
-  int32_t ur_x = 0;
-  int32_t ur_y = 0;
-  auto get_endpoint_extension = [&](const std::optional<int32_t>& extension) {
-    return extension.value_or(purpose == "SPNET" ? 0 : half_width);
-  };
-  if (point_1->get_y() == point_2->get_y()) {
-    IdbCoordinate<int32_t>* point_low = point_1->get_x() <= point_2->get_x() ? point_1 : point_2;
-    IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
-    std::optional<int32_t> ext_low = point_low == point_1 ? ext_1 : ext_2;
-    std::optional<int32_t> ext_high = point_high == point_1 ? ext_1 : ext_2;
-    ll_x = point_low->get_x() - get_endpoint_extension(ext_low);
-    ll_y = std::min(point_1->get_y(), point_2->get_y()) - half_width;
-    ur_x = point_high->get_x() + get_endpoint_extension(ext_high);
-    ur_y = ll_y + routing_width;
-  } else if (point_1->get_x() == point_2->get_x()) {
-    IdbCoordinate<int32_t>* point_low = point_1->get_y() <= point_2->get_y() ? point_1 : point_2;
-    IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
-    std::optional<int32_t> ext_low = point_low == point_1 ? ext_1 : ext_2;
-    std::optional<int32_t> ext_high = point_high == point_1 ? ext_1 : ext_2;
-    ll_x = std::min(point_1->get_x(), point_2->get_x()) - half_width;
-    ll_y = point_low->get_y() - get_endpoint_extension(ext_low);
-    ur_x = ll_x + routing_width;
-    ur_y = point_high->get_y() + get_endpoint_extension(ext_high);
-  } else {
-    ECCLOG.warn(ecc::Loc::current(), "Error...Regular segment only support horizontal & vertical direction... ");
-    return;
-  }
-
-  packRect(gds_cell, ll_x, ll_y, ur_x, ur_y, routing_layer, purpose);
-}
-
 int32_t Def2GdsWrite::write_via()
 {
   return kDbSuccess;
@@ -782,70 +740,37 @@ int32_t Def2GdsWrite::write_blockage()
   return kDbSuccess;
 }
 
-int32_t Def2GdsWrite::write_specialnet_wire_segment_points(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
-{
-  if (segment->get_point_list().size() < _POINT_MAX_) {
-    ECCLOG.info(ecc::Loc::current(), "Specialnet wire points are less than 2...");
-    return kDbFail;
-  }
-
-  if (segment->get_point_num() >= _POINT_MAX_) {
-    IdbLayerRouting* routing_layer = dynamic_cast<IdbLayerRouting*>(segment->get_layer());
-    int32_t routing_width = segment->get_route_width() == 0 ? routing_layer->get_width() : segment->get_route_width();
-
-    IdbCoordinate<int32_t>* point_1 = segment->get_point_start();
-    IdbCoordinate<int32_t>* point_2 = segment->get_point_second();
-
-    packSegment(gds_cell, routing_layer, point_1, point_2, routing_width, "SPNET", segment->get_point_ext(point_1),
-                segment->get_point_ext(point_2));
-  }
-
-  return kDbSuccess;
-}
-
-int32_t Def2GdsWrite::write_specialnet_wire_segment_via(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
-{
-  if (segment->get_point_list().size() <= 0 || segment->get_layer() == nullptr || segment->get_via() == nullptr) {
-    ECCLOG.info(ecc::Loc::current(), "No net wire segment via...");
-    return kDbFail;
-  }
-
-  packVia(gds_cell, segment->get_via(), "VIA");
-
-  if (segment->get_point_list().size() >= _POINT_MAX_) {
-    return write_specialnet_wire_segment_points(gds_cell, segment);
-  }
-
-  return kDbSuccess;
-}
-
-int32_t Def2GdsWrite::write_specialnet_wire_segment_rect(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
-{
-  if (segment->get_layer() == nullptr || segment->get_delta_rect() == nullptr) {
-    ECCLOG.info(ecc::Loc::current(), "No special wire segment rect...");
-    return kDbFail;
-  }
-
-  IdbRect* rect = new IdbRect(segment->get_delta_rect());
-  packRect(gds_cell, rect, segment->get_layer(), "SPNET");
-  delete rect;
-
-  return kDbSuccess;
-}
-
 int32_t Def2GdsWrite::write_specialnet_wire_segment(gdstk::Cell* gds_cell, IdbSpecialWireSegment* segment)
 {
-  if (segment == nullptr) {
+  if (!segment) {
     return kDbFail;
   }
-
-  if (segment->is_via()) {
-    return write_specialnet_wire_segment_via(gds_cell, segment);
+  for (auto* via : segment->get_via_list()) {
+    packVia(gds_cell, via, "VIA");
   }
-  if (segment->is_rect()) {
-    return write_specialnet_wire_segment_rect(gds_cell, segment);
+  if (auto* layer = segment->get_layer()) {
+    if (segment->is_polygon()) {
+      int32_t layer_id = 0, datatype = 0;
+      if (!resolveLayer(layer, "SPNET", layer_id, datatype, segment->get_mask())) {
+        return kDbFail;
+      }
+      auto* boundary = static_cast<gdstk::Polygon*>(gdstk::allocate_clear(sizeof(gdstk::Polygon)));
+      boundary->tag = gdstk::make_tag(layer_id, datatype);
+      const auto& vertices = segment->get_polygon();
+      // GDS serialization adds the closing vertex.
+      const auto count = vertices.size() - (vertices.front() == vertices.back());
+      for (size_t i = 0; i < count; ++i) {
+        boundary->point_array.append({transDB2Unit(vertices[i].get_x()), transDB2Unit(vertices[i].get_y())});
+      }
+      gds_cell->polygon_array.append(boundary);
+      return kDbSuccess;
+    }
+    size_t edge = 0;
+    for (auto& rect : segment->get_metal_rects()) {
+      mapRect(gds_cell, &rect, layer, "SPNET", segment->get_mask(edge++));
+    }
   }
-  return write_specialnet_wire_segment_points(gds_cell, segment);
+  return kDbSuccess;
 }
 
 int32_t Def2GdsWrite::write_specialnet_wire(gdstk::Cell* gds_cell, IdbSpecialWire* wire)
@@ -916,6 +841,9 @@ int32_t Def2GdsWrite::write_net()
     auto* cell = createCell(net->get_net_name());
     addReferenceDefault(cell);
 
+    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+      write_specialnet_wire(cell, wire);
+    }
     if (net->get_wire_list() != nullptr && net->get_wire_list()->get_num() > 0) {
       for (IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
         write_net_wire(cell, wire);
@@ -966,12 +894,10 @@ int32_t Def2GdsWrite::write_net_wire_segment_points(gdstk::Cell* gds_cell, IdbRe
     return kDbFail;
   }
 
-  IdbLayerRouting* routing_layer = dynamic_cast<IdbLayerRouting*>(segment->get_layer());
-  IdbCoordinate<int32_t>* point_1 = segment->get_point_start();
-  IdbCoordinate<int32_t>* point_2 = segment->get_point_second();
-
-  packSegment(gds_cell, routing_layer, point_1, point_2, -1, "NET", segment->get_point_ext(point_1),
-              segment->get_point_ext(point_2));
+  if (!dynamic_cast<IdbLayerRouting*>(segment->get_layer())) {
+    return kDbFail;
+  }
+  segment->for_each_wire_rect([&](size_t, IdbRect rect) { mapRect(gds_cell, &rect, segment->get_layer(), "NET", segment->get_mask()); });
   return kDbSuccess;
 }
 
@@ -1007,7 +933,7 @@ int32_t Def2GdsWrite::write_net_wire_segment_rect(gdstk::Cell* gds_cell, IdbRegu
 
   IdbRect* rect = new IdbRect(rect_delta);
   rect->moveByStep(coordinate->get_x(), coordinate->get_y());
-  packRect(gds_cell, rect, segment->get_layer(), "NET");
+  mapRect(gds_cell, rect, segment->get_layer(), "NET", segment->get_mask());
   delete rect;
 
   return kDbSuccess;

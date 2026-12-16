@@ -11,13 +11,14 @@ from typing import Any
 INPUTS = {
     "antenna": ("route_in.def.gz", "route_in.v.gz"),
     "combined_io": ("route_in.def.gz", "route_in.v.gz"),
-    "cts": ("cts_in.def.gz", "cts_in.v.gz"),
+    "cts": ("cts_in.def.gz",),
     "def_round_trip": ("route_in.def.gz",),
     "drc": ("route_in.def.gz", "route_in.v.gz"),
     "floorplan": ("floorplan_in.v.gz",),
     "harden": ("harden_in.def.gz", "harden_in.v.gz"),
     "lvs": ("harden_in.def.gz", "harden_in.v.gz"),
     "placement_map": ("cts_in.def.gz",),
+    "power": ("route_in.def.gz", "route_in.v.gz"),
     "pyplacedb_rows": (),
     "pyplacedb_timing": ("route_in.def.gz", "route_in.v.gz"),
     "sizing_mutation": ("route_in.def.gz", "route_in.v.gz"),
@@ -227,8 +228,6 @@ def _rewrite_value(
         return str(roots.pdk_root / value.removeprefix("./icsprout55-pdk/"))
     if value.startswith("./fixtures/gcd/"):
         return str(roots.fixture_root / value.removeprefix("./fixtures/gcd/"))
-    if value.startswith("./fixtures/rcx/"):
-        return str(roots.repo_root / "test" / value.removeprefix("./"))
     if value == "./fixtures/gcd/config/gcd.sdc":
         return str(roots.fixture_root / "config" / "gcd.sdc")
     if value == "./output":

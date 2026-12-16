@@ -1,5 +1,15 @@
 #pragma once
 
+#include <omp.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <map>
+#include <utility>
+#include <vector>
+
 #include "EXTLayerRect.hpp"
 #include "LayerCoord.hpp"
 #include "Segment.hpp"
@@ -10,20 +20,130 @@ namespace irt {
 class DRModelResult
 {
  public:
+  DRModelResult() = default;
+  DRModelResult(const DRModelResult&) = default;
+  DRModelResult(DRModelResult&& other) noexcept { *this = std::move(other); }
+  DRModelResult& operator=(const DRModelResult& other);
+  DRModelResult& operator=(DRModelResult&& other) noexcept
+  {
+    if (this != &other) {
+      _valid = other._valid;
+      _full_violations_fresh = other._full_violations_fresh;
+      _net_detailed_result_map = std::move(other._net_detailed_result_map);
+      _net_detailed_patch_map = std::move(other._net_detailed_patch_map);
+      _route_violation_list = std::move(other._route_violation_list);
+      _geometry_version = std::exchange(other._geometry_version, 0);
+    }
+    return *this;
+  }
+
   bool get_valid() const { return _valid; }
+  // Call bumpGeometryVersion before editing either geometry map or its vectors.
   std::map<int32_t, std::vector<Segment<LayerCoord>>>& get_net_detailed_result_map() { return _net_detailed_result_map; }
   std::map<int32_t, std::vector<EXTLayerRect>>& get_net_detailed_patch_map() { return _net_detailed_patch_map; }
   std::vector<Violation>& get_route_violation_list() { return _route_violation_list; }
   const std::map<int32_t, std::vector<Segment<LayerCoord>>>& get_net_detailed_result_map() const { return _net_detailed_result_map; }
   const std::map<int32_t, std::vector<EXTLayerRect>>& get_net_detailed_patch_map() const { return _net_detailed_patch_map; }
   const std::vector<Violation>& get_route_violation_list() const { return _route_violation_list; }
+  bool get_full_violations_fresh() const { return _full_violations_fresh; }
+  uint64_t get_geometry_version() const { return _geometry_version; }
+  void bumpGeometryVersion()
+  {
+    // Use a shared counter so independent edits of identical snapshots get distinct geometry versions.
+    static std::atomic<uint64_t> next{1};
+    _geometry_version = next.fetch_add(1, std::memory_order_relaxed);
+  }
   void set_valid(bool valid) { _valid = valid; }
+  void set_full_route_violation_list(std::vector<Violation> violations)
+  {
+    _route_violation_list = std::move(violations);
+    _full_violations_fresh = true;
+  }
+  // Geometry edits and incremental checks invalidate the full DRC result.
+  void invalidateFullRouteViolations() { _full_violations_fresh = false; }
 
  private:
+  friend void assignResultParallel(DRModelResult& dst, const DRModelResult& src);
+
+  template <typename Map>
+  static void assignGeometryMap(Map& dst, const Map& src)
+  {
+    using List = typename Map::mapped_type;
+    std::vector<std::pair<List*, const List*>> pairs;
+    const bool parallel = !omp_in_parallel() && src.size() >= 1024;
+    if (parallel) {
+      pairs.reserve(src.size());
+    }
+    auto dest = dst.begin();
+    for (const auto& [net, list] : src) {
+      while (dest != dst.end() && dest->first < net) {
+        dest = dst.erase(dest);
+      }
+      if (dest == dst.end() || dest->first != net) {
+        dest = dst.try_emplace(dest, net);
+      }
+      if (list.empty()) {
+        dest->second.clear();
+      } else if (parallel) {
+        pairs.emplace_back(&dest->second, &list);
+      } else {
+        dest->second.assign(list.begin(), list.end());
+      }
+      ++dest;
+    }
+    dst.erase(dest, dst.end());
+    if (parallel) {
+      std::exception_ptr error;
+#pragma omp parallel for if (pairs.size() >= 1024) schedule(static)
+      for (std::size_t i = 0; i < pairs.size(); ++i) {
+        try {
+          const auto [target, source] = pairs[i];
+          target->assign(source->begin(), source->end());
+        } catch (...) {
+#pragma omp critical(irt_dr_result_copy)
+          {
+            if (!error) {
+              error = std::current_exception();
+            }
+          }
+        }
+      }
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+  }
+
   bool _valid = false;
+  bool _full_violations_fresh = false;
   std::map<int32_t, std::vector<Segment<LayerCoord>>> _net_detailed_result_map;
   std::map<int32_t, std::vector<EXTLayerRect>> _net_detailed_patch_map;
   std::vector<Violation> _route_violation_list;
+  uint64_t _geometry_version = 0;
 };
+
+inline void assignResultParallel(DRModelResult& dst, const DRModelResult& src)
+{
+  if (&dst == &src) {
+    return;
+  }
+  dst._full_violations_fresh = false;
+  if (dst._geometry_version == 0 || dst._geometry_version != src._geometry_version) {
+    dst._valid = false;
+    dst._geometry_version = 0;
+    DRModelResult::assignGeometryMap(dst._net_detailed_result_map, src._net_detailed_result_map);
+    DRModelResult::assignGeometryMap(dst._net_detailed_patch_map, src._net_detailed_patch_map);
+    dst._geometry_version = src._geometry_version;
+  }
+  dst._route_violation_list = src._route_violation_list;
+  dst._full_violations_fresh = src._full_violations_fresh;
+  dst._valid = src._valid;
+}
+
+inline DRModelResult& DRModelResult::operator=(const DRModelResult& other)
+{
+  assignResultParallel(*this, other);
+  return *this;
+}
 
 }  // namespace irt

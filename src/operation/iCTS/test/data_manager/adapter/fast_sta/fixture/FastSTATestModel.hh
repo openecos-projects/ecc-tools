@@ -28,9 +28,9 @@
 #include <vector>
 
 #include "FastSTA.hh"
-#include "clock_net_parasitic/FastSTAClockNetParasitic.hh"
-#include "clock_state/FastSTAClockState.hh"
-#include "liberty/FastSTALibertyModel.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
+#include "state/FastSTAClockNetParasitic.hh"
+#include "state/FastSTAClockState.hh"
 
 namespace icts_test {
 

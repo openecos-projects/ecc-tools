@@ -23,6 +23,10 @@
 #include "MTree.hpp"
 #include "Pin.hpp"
 
+namespace idb {
+class IdbNet;
+}
+
 namespace irt {
 
 class Net
@@ -31,6 +35,7 @@ class Net
   Net() = default;
   ~Net() = default;
   // getter
+  idb::IdbNet* get_idb_net() const { return _idb_net; }
   int32_t get_net_idx() const { return _net_idx; }
   std::string& get_net_name() { return _net_name; }
   ConnectType get_connect_type() const { return _connect_type; }
@@ -38,6 +43,7 @@ class Net
   BoundingBox& get_bounding_box() { return _bounding_box; }
 
   // setter
+  void set_idb_net(idb::IdbNet* idb_net) { _idb_net = idb_net; }
   void set_net_idx(const int32_t net_idx) { _net_idx = net_idx; }
   void set_net_name(const std::string& net_name) { _net_name = net_name; }
   void set_connect_type(const ConnectType& connect_type) { _connect_type = connect_type; }
@@ -45,6 +51,8 @@ class Net
   void set_bounding_box(const BoundingBox& bounding_box) { _bounding_box = bounding_box; }
 
  private:
+  // Borrowed from the IDB design for the lifetime of the routing session.
+  idb::IdbNet* _idb_net = nullptr;
   int32_t _net_idx = -1;
   std::string _net_name;
   ConnectType _connect_type = ConnectType::kNone;

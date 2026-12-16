@@ -26,6 +26,7 @@
 namespace icts {
 class Config;
 struct SdcElectricalLimit;
+struct SdcClockTransition;
 
 struct ConstraintBudget
 {
@@ -36,8 +37,22 @@ struct ConstraintBudget
   bool rejected = false;
 };
 
+struct ClockTransitionBudget
+{
+  std::string clock_name;
+  double value_ns = 0.0;
+  bool from_sdc = false;
+  bool rejected = false;
+};
+
 // Only native design-scoped facts can replace a single global budget. Local
 // facts remain in the owned snapshot and are never widened to the whole design.
 auto ApplyConstraintBudgets(const std::vector<SdcElectricalLimit>& limits, Config& config) -> std::vector<ConstraintBudget>;
+
+// A clock transition is a usable CTS budget only when native SDC gives one
+// consistent max transition for both clock edges. Edge-specific or conflicting
+// facts remain in the native timing snapshot and are not widened into a single
+// construction limit.
+auto ApplyClockTransitionBudgets(const std::vector<SdcClockTransition>& transitions, Config& config) -> std::vector<ClockTransitionBudget>;
 
 }  // namespace icts

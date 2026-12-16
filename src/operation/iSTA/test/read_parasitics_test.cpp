@@ -130,6 +130,7 @@ void checkConnectivity(const std::filesystem::path& file)
   require(dmInst->readSpef(file.string()), "hierarchical SPEF fixture failed to parse");
   reader.read();
   require(parasitics.nets().contains("n"), "valid hierarchical pin separator was rejected");
+  require(parasitics.nets().at("n").get_node_map().contains("block/load:A"), "hierarchical pin was not bound to the linked key");
   // Linking an assign can choose an internal net name while extraction keeps
   // the top-level port alias as *D_NET. All terminals still have to match.
   auto extracted = network.nets().extract("n");
@@ -147,6 +148,483 @@ void checkConnectivity(const std::filesystem::path& file)
   reader.read();
   require(parasitics.nets().empty(), "SPEF pin moved to another net retained stale parasitics");
 }
+
+void checkEscapedNamesAndCustomDelimiter(const std::filesystem::path& file)
+{
+  const auto run_case = [&](char delim) {
+    const std::string d(1, delim);
+    std::ofstream out(file);
+    out << "*SPEF \"IEEE 1481-1998\"\n"
+           "*DESIGN \"escape_test\"\n"
+           "*DIVIDER /\n"
+           "*DELIMITER "
+        << d
+        << "\n"
+           "*BUS_DELIMITER [ ]\n"
+           "*T_UNIT 1.0 PS\n"
+           "*C_UNIT 1.0 FF\n"
+           "*R_UNIT 1.0 OHM\n"
+           "*L_UNIT 1.0 UH\n"
+           "*NAME_MAP\n"
+           "*1 data\\[0\\]\n"
+           "*2 data[0]\n"
+           "*3 scalar_inst\n"
+           "*4 bus_inst\n"
+           "*PORTS\n"
+           "port\\[0\\] I\n"
+           "port[0] I\n"
+           "*D_NET *1 11.0\n"
+           "*CONN\n"
+           "*P port\\[0\\] I\n"
+           "*I *3"
+        << d
+        << "D\\[0\\] I\n"
+           "*CAP\n"
+           "1 port\\[0\\] 4.0\n"
+           "2 *3"
+        << d
+        << "D\\[0\\] 7.0\n"
+           "*RES\n"
+           "1 port\\[0\\] *3"
+        << d
+        << "D\\[0\\] 10.0\n"
+           "*END\n"
+           "*D_NET *2 29.0\n"
+           "*CONN\n"
+           "*P port[0] I\n"
+           "*I *4"
+        << d
+        << "D[0] I\n"
+           "*CAP\n"
+           "1 port[0] 13.0\n"
+           "2 *4"
+        << d
+        << "D[0] 16.0\n"
+           "*RES\n"
+           "1 port[0] *4"
+        << d
+        << "D[0] 20.0\n"
+           "*END\n";
+    out.close();
+
+    spef::SpefReader reader;
+    require(reader.read(file.string()), "escaped SPEF fixture failed to parse");
+    reader.expandName();
+    const auto* spef_file = reader.getSpefFile();
+    require(spef_file != nullptr && spef_file->nets.size() == 2, "expected 2 nets in escaped SPEF fixture");
+    require(spef_file->ports.size() == 2 && spef_file->ports[0].name == "port\\[0\\]" && spef_file->ports[1].name == "port[0]",
+            "escaped port name collided with bus port");
+    require(spef_file->nets[0].name == "data\\[0\\]" && spef_file->nets[1].name == "data[0]", "escaped scalar net collided with bus bit net");
+    require(spef_file->nets[0].conns.size() == 2 && spef_file->nets[0].conns[1].pin_port_name == ("scalar_inst" + d + "D\\[0\\]"),
+            "escaped instance pin expansion dropped suffix or escape");
+    require(spef_file->nets[1].conns.size() == 2 && spef_file->nets[1].conns[1].pin_port_name == ("bus_inst" + d + "D[0]"),
+            "bus instance pin expansion changed name");
+    require(spef_file->nets[0].caps.size() == 2 && spef_file->nets[0].caps[0].node1 == "port\\[0\\]"
+                && spef_file->nets[0].caps[1].node1 == ("scalar_inst" + d + "D\\[0\\]"),
+            "escaped cap nodes did not preserve escapes or delimiter");
+    require(spef_file->nets[0].ress.size() == 1 && spef_file->nets[0].ress[0].node1 == "port\\[0\\]"
+                && spef_file->nets[0].ress[0].node2 == ("scalar_inst" + d + "D\\[0\\]"),
+            "escaped res nodes did not preserve escapes or delimiter");
+    require(
+        spef_file->nets[1].caps.size() == 2 && spef_file->nets[1].caps[0].node1 == "port[0]" && spef_file->nets[1].caps[1].node1 == ("bus_inst" + d + "D[0]"),
+        "bus cap nodes changed name");
+    require(
+        spef_file->nets[1].ress.size() == 1 && spef_file->nets[1].ress[0].node1 == "port[0]" && spef_file->nets[1].ress[0].node2 == ("bus_inst" + d + "D[0]"),
+        "bus res nodes changed name");
+  };
+  run_case(':');
+  run_case('|');
+}
+
+void checkEscapedNetworkMatching(const std::filesystem::path& file)
+{
+  // iRCX escapes embedded brackets such as Memory[0]_7__reg_p as
+  // Memory\[0\]_7__reg_p in SPEF while iDB stores the unescaped Verilog name.
+  // Exact matches must still win when both data\[0\] and data[0] exist.
+  std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DESIGN "probe"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*NAME_MAP
+*1 icache\.data_0_ext\.Memory\[0\]_0_
+*2 icache\.tag_ext\.Memory\[0\]_7__reg_p
+*3 data\[0\]
+*4 data[0]
+*D_NET *1 18.0
+*CONN
+*P in I
+*I *2:D I
+*CAP
+1 in 6.0
+2 *1:1 4.0
+3 *2:D 8.0
+*RES
+1 in *1:1 12.0
+2 *1:1 *2:D 15.0
+*END
+*D_NET *3 10.0
+*CONN
+*P in I
+*I drv:Y O
+*CAP
+1 in 4.0
+2 drv:Y 6.0
+*RES
+1 in drv:Y 5.0
+*END
+*D_NET *4 20.0
+*CONN
+*P in I
+*I bus_drv:Y O
+*CAP
+1 in 9.0
+2 bus_drv:Y 11.0
+*RES
+1 in bus_drv:Y 7.0
+*END
+)";
+  require(dmInst->readSpef(file.string()), "escaped network SPEF fixture failed to parse");
+  ista::Network network;
+  const std::string unescaped_net = "icache.data_0_ext.Memory[0]_0_";
+  const std::string unescaped_pin = "icache.tag_ext.Memory[0]_7__reg_p:D";
+  network.nets()[unescaped_net].set_pin_name_list({"in", unescaped_pin});
+  network.nets()[R"(data\[0\])"].set_pin_name_list({"in", "drv:Y"});
+  network.nets()["data[0]"].set_pin_name_list({"in", "bus_drv:Y"});
+  ista::Parasitics parasitics;
+  ista::ReadParasitics reader(parasitics, network);
+  reader.read();
+
+  require(parasitics.nets().contains(unescaped_net), "escaped SPEF net failed to resolve to unescaped timing net");
+  auto& mem_net = parasitics.nets().at(unescaped_net);
+  require(mem_net.get_node_map().contains(unescaped_pin), "escaped SPEF terminal was not aliased to network pin name");
+  require(std::abs(mem_net.get_node_map().at(unescaped_pin).get_capacitance() - 0.008) < 1e-12,
+          "escaped SPEF terminal capacitance was not accumulated onto network pin");
+  require(mem_net.get_resistor_list().size() == 2 && mem_net.get_resistor_list()[1].get_sink_node() == unescaped_pin,
+          "escaped SPEF resistor sink was not aliased to network pin");
+
+  require(parasitics.nets().contains(R"(data\[0\])") && parasitics.nets().contains("data[0]"), "exact-match escaped scalar net collided with bus bit net");
+  require(std::abs(parasitics.nets().at(R"(data\[0\])").get_lumped_capacitance() - 0.010) < 1e-12
+              && std::abs(parasitics.nets().at("data[0]").get_lumped_capacitance() - 0.020) < 1e-12,
+          "exact-match escaped scalar net and bus bit net swapped parasitics");
+
+  // A genuinely stale escaped pin must still be rejected.
+  network.nets()[unescaped_net].set_pin_name_list({"in"});
+  reader.read();
+  require(!parasitics.nets().contains(unescaped_net), "stale escaped SPEF pin was incorrectly accepted");
+}
+
+void checkTerminalBinding(const std::filesystem::path& file)
+{
+  ista::Network network;
+  network.nets()["top[0]/net"].set_pin_name_list({"in", "q[0]_reg:D"});
+  network.nets()["other"].set_pin_name_list({"bad:D"});
+  network.pins()["in"].set_is_port(true);
+  network.pins()["q[0]_reg:D"].set_net_name("top[0]/net");
+  network.pins()["bad:D"].set_net_name("other");
+  ista::Parasitics parasitics;
+  ista::ReadParasitics reader(parasitics, network);
+  const auto read = [&](const std::string& conn, const std::string& cap, const std::string& res) {
+    std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DESIGN "probe"
+*DIVIDER /
+*DELIMITER |
+*BUS_DELIMITER []
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*NAME_MAP
+*1 top\[0\]/net
+*2 q\[0\]_reg
+*PORTS
+in I
+*D_NET *1 21
+)" << conn << "*CAP\n1 in 10\n2 " << cap << " 8\n3 bad|D *1|1 3\n*RES\n1 in *1|1 30\n2 " << res << " 40\n*END\n";
+    require(dmInst->readSpef(file.string()), "cannot parse terminal fixture");
+    reader.read();
+  };
+  for (const auto* conn : {"*CONN\n*P in I\n*I *2|D I\n", "", "*CONN\n*P in I\n*I bad|D I\n"}) {
+    read(conn, "q[0]_reg|D", "*1|1 *2|D");
+    require(parasitics.nets().size() == 1, "valid mapped RC endpoints were discarded");
+    auto& net = parasitics.nets().at("top[0]/net");
+    const auto& nodes = net.get_node_map();
+    require(nodes.size() == 3 && std::abs(nodes.at("q[0]_reg:D").get_capacitance() - .008) < 1e-12,
+            "mixed direct/mapped pins did not receive the same node capacitance");
+    auto& resistors = net.get_resistor_list();
+    require(resistors.size() == 2 && resistors.back().get_sink_node() == "q[0]_reg:D"
+                && std::abs(nodes.at(resistors.front().get_sink_node()).get_capacitance() - .003) < 1e-12,
+            "resistor or reversed coupling was bound to a foreign node");
+  }
+  const std::string conn = "*CONN\n*P in I\n*I *2|D I\n";
+  read(conn, "bad|D", "*1|1 *2|D");
+  require(parasitics.nets().empty(), "foreign ground CAP was accepted");
+  read(conn, "*2|D", "*1|1 bad|D");
+  require(parasitics.nets().empty(), "foreign resistor endpoint was accepted");
+  read(conn, "*2|D", "*1|2 *2|D");
+  require(parasitics.nets().contains("top[0]/net") && parasitics.nets().at("top[0]/net").get_resistor_list().size() == 2,
+          "broken branches must retain their resistors for balanced delay");
+  read("*CONN\n*P in I\n*I bad|D I\n", "*2|D", "*1|2 *2|D");
+  require(parasitics.nets().empty(), "incomplete resistors cannot establish conflicting terminal identity");
+  read(conn, "*2|D", "*1|1 *2x|D");
+  require(parasitics.nets().empty(), "malformed map index was partially consumed");
+  read(conn, "*2|D", "*1|1 *99|D");
+  require(parasitics.nets().empty(), "unknown map index was accepted");
+  read(conn, "*2|D", R"(*1|1 q[0]_reg\/D)");
+  require(parasitics.nets().empty(), "escaped slash was used as a pin boundary");
+  read("*CONN\n*P in I\n*I q[0]_reg\\/D I\n", R"(q[0]_reg\/D)", R"(*1|1 q[0]_reg\/D)");
+  require(parasitics.nets().contains("top[0]/net") && parasitics.nets().at("top[0]/net").get_resistor_list().back().get_sink_node() == "q[0]_reg:D",
+          "a complete instance path confirmed by CONN was rejected");
+  read(conn, "*2|D", "*1|1 *2|D 40\n3 *1|7 *1|8");
+  auto& island = parasitics.nets().at("top[0]/net");
+  require(island.get_resistor_list().size() == 3 && island.get_node_map().size() == 5,
+          "floating resistor island was lost during import");
+  read(conn + "*N *1|7 *C 2 3\n*N *1|1 *C 4 5\n", "*2|D", "*1|1 *2|D");
+  auto& located = parasitics.nets().at("top[0]/net");
+  require(located.get_node_map().size() == 3 && located.get_node_map().at(located.get_resistor_list()[0].get_sink_node()).get_x() == 4,
+          "an unused coordinate created a floating RC node or a real node lost its coordinates");
+
+  network.pins()["q[0]_reg:1"].set_net_name("other");
+  read(conn, "*2|D", "*1|1 *2|D 40\n3 *1|1 *2|1");
+  require(parasitics.nets().empty(), "foreign numeric pin was mistaken for a wire node");
+
+  auto linked = network.nets().extract("top[0]/net");
+  linked.key() = "physical";
+  network.nets().insert(std::move(linked));
+  network.pins()["q[0]_reg:D"].set_net_name("physical");
+  network.setNetSegments({{"top[0]/net", {"top[0]/net", "top[0]/", "physical", {}, {}}}});
+  read(conn, "*2|D", "*1|1 *2|D");
+  require(parasitics.nets().contains("physical"), "verified hierarchical net alias was discarded");
+}
+
+void checkNetIdentity(const std::filesystem::path& file)
+{
+  ista::Network network;
+  network.nets()["data[0]"].set_pin_name_list({"in", "b:D"});
+  network.nets()[R"(data\[0\])"].set_pin_name_list({"in2", "s:D"});
+  ista::Parasitics parasitics;
+  ista::ReadParasitics reader(parasitics, network);
+  const auto section = [](const std::string& name, const std::string& port, const std::string& pin, int cap) {
+    return "*D_NET " + name + " " + std::to_string(cap) + "\n*CONN\n*P " + port + " I\n*I " + pin
+           + " I\n*CAP\n1 x:1 " + std::to_string(cap) + "\n*RES\n1 " + port + " x:1 20\n2 x:1 " + pin + " 80\n*END\n";
+  };
+  const auto read = [&](const std::string& body) {
+    std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DESIGN "probe"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*NAME_MAP
+*1 data[0]
+*2 data\[0\]
+*3 data\[\0\]
+*4 \data\[0\]
+)" << body;
+    require(dmInst->readSpef(file.string()), "cannot parse net identity fixture");
+    reader.read();
+  };
+  for (bool mapped : {false, true}) {
+    const auto bus = mapped ? "*1" : "data[0]";
+    const auto scalar = mapped ? "*2" : R"(data\[0\])";
+    read(section(bus, "in", "b:D", 20) + section(scalar, "in2", "s:D", 21));
+    require(parasitics.nets().size() == 2 && std::abs(parasitics.nets().at(R"(data\[0\])").get_lumped_capacitance() - .021) < 1e-12,
+            "bus bit and escaped scalar were merged");
+    read(section(scalar, "in", "b:D", 20) + section(bus, "in2", "s:D", 21));
+    require(parasitics.nets().empty(), "exact name conflict incorrectly retried another spelling");
+  }
+  for (const auto& name : {R"(data\[0\])", "*3"}) {
+    read(section(name, "in", "b:D", 20));
+    require(parasitics.nets().contains("data[0]"), "ordinary bracket escapes were read as a literal scalar");
+  }
+  network.nets().erase(R"(data\[0\])");
+  read(section("*4", "in", "b:D", 20));
+  require(parasitics.nets().empty(), "combined two incompatible decodings of one map entry");
+  const auto a = section("*1", "in", "b:D", 21);
+  const auto b = section(R"(data\[0\])", "in", "b:D", 71);
+  for (const auto& body : {a + b, b + a}) {
+    read(body);
+    auto& net = parasitics.nets().at("data[0]");
+    auto& resistors = net.get_resistor_list();
+    require(std::abs(net.get_lumped_capacitance() - .092) < 1e-12 && net.get_node_map().size() == 4 && resistors.size() == 4
+                && resistors[0].get_sink_node() != resistors[2].get_sink_node(),
+            "repeated sections overwrote RC or shorted independent internal nodes");
+  }
+
+  // A flattened bus bit can also be reached through a scalar spelling.
+  // Unlike compatible sections above, these describe different loads.
+  network.nets()["data[0]"].set_pin_name_list({"in", "b:D", "s:D"});
+  const auto alias = section("*2", "in", "s:D", 32);
+  const auto checkWinner = [&](const std::string& body, double expected) {
+    read(body);
+    auto& net = parasitics.nets().at("data[0]");
+    require(std::abs(net.get_lumped_capacitance() - expected) < 1e-12 && net.get_node_map().contains("b:D") && !net.get_node_map().contains("s:D"),
+            "a conflicting alias displaced the exact net or its compatible sections");
+  };
+  checkWinner(alias + a, .021);
+  checkWinner(a + alias, .021);
+  checkWinner(alias + b + a, .092);
+  checkWinner(a + b + alias, .092);
+  const auto conflict = section("data[0]", "in", "s:D", 45);
+  for (const auto& body : {a + conflict, conflict + a, alias + conflict + a}) {
+    read(body);
+    require(parasitics.nets().empty(), "equally strong conflicting sections were bound by file order");
+  }
+  read(section("*1", "in", "removed:D", 22) + alias);
+  require(parasitics.nets().at("data[0]").get_node_map().contains("s:D"), "a stale exact section blocked a valid fallback");
+}
+
+void checkMappedBackslashes(const std::filesystem::path& file)
+{
+  ista::Network network;
+  ista::Parasitics parasitics;
+  ista::ReadParasitics reader(parasitics, network);
+  const auto read = [&](const std::string& net, const std::string& instance) {
+    const auto pin = instance + "|A";
+    std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DESIGN "probe"
+*DIVIDER /
+*DELIMITER |
+*BUS_DELIMITER []
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*NAME_MAP
+*1 lone\2
+*2 cell\3
+*3 lone2
+*4 cell3
+*D_NET )" << net << " 8\n*CONN\n*P in I\n*I "
+                        << pin << " I\n*CAP\n1 " << pin << " 8\n*RES\n1 in " << pin << " 15\n*END\n";
+    require(dmInst->readSpef(file.string()), "cannot parse literal backslash fixture");
+    reader.read();
+  };
+  const std::string literal = R"(lone\2)";
+  const std::string sink = R"(cell\3:A)";
+  network.nets()[literal].set_pin_name_list({"in", sink});
+  read("*1", "*2");
+  require(parasitics.nets().contains(literal), "mapped net lost the only linked spelling");
+  auto& net = parasitics.nets().at(literal);
+  require(net.get_resistor_list().at(0).get_sink_node() == sink && std::abs(net.get_node_map().at(sink).get_capacitance() - .008) < 1e-12,
+          "mapped pin fallback did not reach all RC endpoints");
+  read("*3", "*2");
+  require(parasitics.nets().empty(), "an unrelated map entry borrowed a net's backslash");
+  read("*1", "*4");
+  require(parasitics.nets().empty(), "an unrelated map entry borrowed a pin's backslash");
+  network.nets()["lone2"].set_pin_name_list({"in", "cell3:A"});
+  read("*1", "*2");
+  require(parasitics.nets().contains("lone2"), "literal spelling displaced a linked mapped name");
+  read(literal, R"(cell\3)");
+  require(parasitics.nets().contains(literal), "a direct name was decoded as a map value");
+}
+
+void checkReaderRecovery(const std::filesystem::path& file)
+{
+  std::ofstream(file) << "*SPEF \"IEEE 1481-1999\"\n*DESIGN \"probe\"\n*BUS_DELIMITER\n";
+  spef::SpefReader reader;
+  require(!reader.read(file.string()), "an empty bus delimiter must fail parsing");
+  std::ofstream(file) << "*BUS_DELIMITER /* interrupted header\n";
+  require(!reader.read(file.string()), "an incomplete header must fail parsing");
+  std::ofstream(file) << "*SPEF \"IEEE 1481-1999\"\n*D_NET recovered 0\n*END\n";
+  require(reader.read(file.string()) && reader.getSpefFile()->nets.size() == 1 && reader.getSpefFile()->nets.front().name == "recovered",
+          "lexer state from a failed parse affected the next SPEF file");
+}
+
+void checkMappedIdentifiers(const std::filesystem::path& file)
+{
+  ista::Network network;
+  network.nets()["n<2>"].set_pin_name_list({"blk/u:Y", "cell.foo:A"});
+  std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DESIGN "probe"
+*DIVIDER .
+*DELIMITER |
+*BUS_DELIMITER <>
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*NAME_MAP
+*1 n<2>
+*2 blk.u
+*3 cell.foo
+*D_NET *1 8
+*CONN
+*I *2|Y O
+*I *3|A I
+*CAP
+1 *3|A 8
+*RES
+1 *2|Y *3|A 15
+*END
+)";
+  require(dmInst->readSpef(file.string()), "cannot parse mapped hierarchy fixture");
+  ista::Parasitics parasitics;
+  ista::ReadParasitics(parasitics, network).read();
+  require(parasitics.nets().contains("n<2>"), "a mapped identifier was prematurely converted to a bus bit or a hierarchy path");
+  auto& resistor = parasitics.nets().at("n<2>").get_resistor_list().at(0);
+  require(resistor.get_source_node() == "blk/u:Y" && resistor.get_sink_node() == "cell.foo:A", "mapped hierarchy or literal dot lost");
+}
+
+void checkNameSources(const std::filesystem::path& file)
+{
+  std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DESIGN "probe"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER < >
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*NAME_MAP
+*1 p\lain
+*2 cell\:u
+*3 in<0>
+*PORTS
+*3 I
+*D_NET *1 10
+*CONN
+*P *3 I
+*I *2:A I
+*CAP
+1 *3 4
+2 cell\:u:A 3
+3 *1:1 other:7 3
+*END
+*D_NET p\lain 11
+*CONN
+*I *2:A I
+*END
+*D_NET bit\<0\> 12
+*END
+*D_NET n\:part 13
+*END
+*D_NET n:part 14
+*END
+*D_NET n\\x 15
+*END
+*D_NET pin 16
+*CONN
+*I *2:\B I
+*END
+)";
+  require(dmInst->readSpef(file.string()), "cannot parse direct and mapped names");
+  auto* spef = dmInst->get_spef_reader();
+  spef->expandName();
+  const auto& port = spef->getSpefFile()->ports.at(0);
+  require(port.name == "in<0>" && port.origin.mapped_prefix_length == port.name.size(), "lost mapped port identity on repeated expansion");
+  ista::Network network;
+  network.nets()["plain"].set_pin_name_list({"in[0]", "cell:u:A"});
+  network.nets()["pin"].set_pin_name_list({"cell:u:B"});
+  for (const auto* name : {"bit[0]", "n:part", R"(n\x)"})
+    network.nets()[name].set_pin_name_list({});
+  ista::Parasitics parasitics;
+  ista::ReadParasitics(parasitics, network).read();
+  require(parasitics.nets().size() == 3 && parasitics.nets().contains(R"(n\x)") && parasitics.nets().contains("n:part"),
+          "literal separator, alternate bus syntax or backslash changed identity");
+  const auto& nodes = parasitics.nets().at("plain").get_node_map();
+  require(nodes.contains("in[0]") && nodes.contains("cell:u:A") && nodes.contains("plain:1") && !nodes.contains("other:7"),
+          "coupling-only local node, literal colon or mapped port was misidentified");
+  require(std::abs(nodes.at("plain:1").get_capacitance() - .003) < 1e-12, "coupling-only node lost its capacitance");
+}
 }  // namespace
 
 int main()
@@ -158,6 +636,14 @@ int main()
     checkImport(directory / "net.spef", "0.001 PF", "0.001 KOHM");
     checkImport(directory / "net.spef", "1 FF", "1 KOHM", 1000.);
     checkConnectivity(directory / "stale.spef");
+    checkEscapedNamesAndCustomDelimiter(directory / "brackets.spef");
+    checkEscapedNetworkMatching(directory / "escaped_network.spef");
+    checkTerminalBinding(directory / "terminals.spef");
+    checkNetIdentity(directory / "identity.spef");
+    checkNameSources(directory / "sources.spef");
+    checkMappedBackslashes(directory / "mapped_backslashes.spef");
+    checkMappedIdentifiers(directory / "mapped_identifiers.spef");
+    checkReaderRecovery(directory / "recovery.spef");
   } catch (...) {
     std::filesystem::remove_all(directory);
     throw;

@@ -32,6 +32,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -54,7 +55,7 @@ class FeatureBuilder
   DBSummary buildDBSummary();
   PlaceSummary buildPLSummary(std::string step);
   RTSummary buildRTSummary();
-  CTSSummary buildCTSSummary();
+  std::optional<CTSSummary> buildCTSSummary();
   TimingOptSummary buildTimingOptSummary();
 
   TotalWLSummary buildWirelengthEvalSummary();

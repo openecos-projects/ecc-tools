@@ -27,7 +27,6 @@ class Database
 {
  public:
   Database() = default;
-  ~Database() = default;
 
   // getter
   NetlistData& get_netlist_data() { return _netlist_data; }

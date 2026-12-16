@@ -18,6 +18,4 @@ target_include_directories(
   # First, so the plain "Config.hh" this test includes is the CTS configuration
   # rather than the Liberty parser's identically named header.
   ${ICTS_SOURCE}/data_manager/config
-  ${ICTS_SOURCE}/data_manager/adapter/sdc
-  ${ICTS_SOURCE}/data_manager/adapter/sdc/clock_trace
 )

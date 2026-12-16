@@ -76,12 +76,12 @@ header_line:
     HEADER_KEY
     {
       context->startHeader(spef::tokenToString($1));
-      std::free($1);
     }
     header_values
     EOL
     {
       context->finishHeader();
+      std::free($1);
     }
   ;
 

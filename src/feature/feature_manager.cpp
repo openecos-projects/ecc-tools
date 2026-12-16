@@ -170,14 +170,13 @@ bool FeatureManager::save_timing_eval_summary(std::string path)
 bool FeatureManager::save_tools(std::string path, std::string step)
 {
   FeatureBuilder builder;
+  std::optional<CTSSummary> cts_summary;
   if (step == "placement" || step == "legalization" || (step == "filler")) {
     auto db = builder.buildPLSummary(step);
 
     _summary->set_ipl(db);
   } else if (step == "cts") {
-    auto db = builder.buildCTSSummary();
-
-    _summary->set_icts(db);
+    cts_summary = builder.buildCTSSummary();
   } else if (step == "optDrv") {
     auto db = builder.buildTimingOptSummary();
 
@@ -196,7 +195,11 @@ bool FeatureManager::save_tools(std::string path, std::string step)
   }
 
   FeatureParser feature_parser(_summary);
-  return feature_parser.buildTools(path, step);
+  const bool saved = feature_parser.buildTools(path, step, cts_summary);
+  if (saved && cts_summary) {
+    _summary->set_icts(*cts_summary);
+  }
+  return saved;
 }
 
 bool FeatureManager::save_eval_map(std::string path, int bin_cnt_x, int bin_cnt_y)

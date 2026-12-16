@@ -31,6 +31,7 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 #include "utility/logger/Logger.hpp"
 #include "IdbRegularWire.h"
+#include "IdbNet.h"
 
 #include <algorithm>
 
@@ -75,6 +76,7 @@ void IdbRegularWireSegment::clearPoints()
   _point_list.clear();
   std::vector<IdbCoordinate<int32_t>*>().swap(_point_list);
   _point_ext_map.clear();
+  _virtual_points.clear();
 }
 
 void IdbRegularWireSegment::clear()
@@ -92,7 +94,6 @@ void IdbRegularWireSegment::clear()
   _via_list.clear();
   vector<IdbVia*>().swap(_via_list);
 
-  _virtual_points.clear();
 }
 
 // void IdbRegularWireSegment::set_shape_type(string type)
@@ -157,31 +158,78 @@ idb::IdbRect IdbRegularWireSegment::get_segment_rect()
   }
 }
 
-/**
- * @brief metal rect of the wire branch: a point with a flush extension ends the metal
- * exactly ext beyond it, a point without ext extends half the routing width past it
- */
-idb::IdbRect IdbRegularWireSegment::get_wire_rect()
+const IdbNonDefaultRule* IdbRegularWireSegment::get_effective_rule() const
 {
-  int32_t routing_width = dynamic_cast<IdbLayerRouting*>(_layer)->get_width();
-  IdbCoordinate<int32_t>* point_1 = get_point_start();
-  IdbCoordinate<int32_t>* point_2 = get_point_second();
+  if (_is_taper || !_net) {
+    return nullptr;
+  }
+  return _taper_rule_name.empty() ? _net->get_non_default_rule() : _net->find_non_default_rule(_taper_rule_name);
+}
+
+const IdbNonDefaultLayer* IdbRegularWireSegment::get_effective_layer_rule() const
+{
+  const auto* rule = get_effective_rule();
+  return rule ? rule->find_layer(_layer ? _layer->get_name() : _layer_name) : nullptr;
+}
+
+namespace {
+struct WireDimensions
+{
+  int32_t width;
+  int32_t extension;
+};
+
+WireDimensions wire_dimensions(IdbLayer* layer, const IdbNonDefaultLayer* rule)
+{
+  const auto* routing = dynamic_cast<IdbLayerRouting*>(layer);
+  const int32_t width = rule && rule->width > 0 ? rule->width : (routing ? routing->get_width() : 0);
+  return {width, rule && rule->wire_ext ? *rule->wire_ext : width / 2};
+}
+}  // namespace
+
+int32_t IdbRegularWireSegment::get_effective_width() const
+{
+  return wire_dimensions(_layer, get_effective_layer_rule()).width;
+}
+
+int32_t IdbRegularWireSegment::get_default_extension() const
+{
+  return wire_dimensions(_layer, get_effective_layer_rule()).extension;
+}
+
+int32_t IdbRegularWireSegment::get_effective_extension(IdbCoordinate<int32_t>* point)
+{
+  if (auto ext = get_point_ext(point)) {
+    return *ext;
+  }
+  return get_default_extension();
+}
+
+idb::IdbRect IdbRegularWireSegment::get_wire_rect(size_t edge)
+{
+  if (edge >= _point_list.size() || edge + 1 >= _point_list.size()) {
+    return {};
+  }
+  auto* point_1 = _point_list[edge];
+  auto* point_2 = _point_list[edge + 1];
+  const auto [routing_width, default_extension] = wire_dimensions(_layer, get_effective_layer_rule());
+  const auto extension = [&](auto* point) { return get_point_ext(point).value_or(default_extension); };
 
   if (point_1->get_y() == point_2->get_y()) {
     // horizontal
     IdbCoordinate<int32_t>* point_low = point_1->get_x() <= point_2->get_x() ? point_1 : point_2;
     IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
-    int32_t ll_x = point_low->get_x() - get_point_ext(point_low).value_or(routing_width / 2);
+    int32_t ll_x = point_low->get_x() - extension(point_low);
     int32_t ll_y = std::min(point_1->get_y(), point_2->get_y()) - routing_width / 2;
-    int32_t ur_x = point_high->get_x() + get_point_ext(point_high).value_or(routing_width / 2);
+    int32_t ur_x = point_high->get_x() + extension(point_high);
     return idb::IdbRect(ll_x, ll_y, ur_x, ll_y + routing_width);
   } else {
     // vertical
     IdbCoordinate<int32_t>* point_low = point_1->get_y() <= point_2->get_y() ? point_1 : point_2;
     IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
     int32_t ll_x = std::min(point_1->get_x(), point_2->get_x()) - routing_width / 2;
-    int32_t ll_y = point_low->get_y() - get_point_ext(point_low).value_or(routing_width / 2);
-    int32_t ur_y = point_high->get_y() + get_point_ext(point_high).value_or(routing_width / 2);
+    int32_t ll_y = point_low->get_y() - extension(point_low);
+    int32_t ur_y = point_high->get_y() + extension(point_high);
     return idb::IdbRect(ll_x, ll_y, ll_x + routing_width, ur_y);
   }
 }
@@ -634,6 +682,7 @@ IdbRegularWireSegment* IdbRegularWire::add_segment(IdbRegularWireSegment* segmen
   if (psegment == nullptr) {
     psegment = new IdbRegularWireSegment();
   }
+  psegment->_net = _net;
   _segment_list.emplace_back(psegment);
 
   return psegment;
@@ -643,9 +692,7 @@ IdbRegularWireSegment* IdbRegularWire::add_segment(string layer_name)
 {
   IdbRegularWireSegment* segment = new IdbRegularWireSegment();
   segment->set_layer_name(layer_name);
-  _segment_list.emplace_back(segment);
-
-  return segment;
+  return add_segment(segment);
 }
 
 bool IdbRegularWire::delete_seg(IdbRegularWireSegment* seg_del)
@@ -687,13 +734,38 @@ uint64_t IdbRegularWire::wireLength()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-IdbRegularWireList::IdbRegularWireList()
+void IdbRegularWire::preserve_rule_on_move(const string& source_rule, const string& target_rule)
 {
+  if (source_rule == target_rule) {
+    return;
+  }
+  for (auto* segment : _segment_list) {
+    if (!segment->is_taper() && segment->get_taper_rule_name().empty()) {
+      if (source_rule.empty()) {
+        segment->set_taper();
+      } else {
+        segment->set_taper_rule_name(source_rule);
+      }
+    }
+  }
+}
+
+void IdbRegularWire::bind_net(const IdbNet* net)
+{
+  _net = net;
+  for (auto* segment : _segment_list) {
+    segment->_net = net;
+  }
 }
 
 IdbRegularWireList::~IdbRegularWireList()
 {
   clear();
+}
+
+bool IdbRegularWireList::has_fixed_wire() const
+{
+  return std::any_of(_wire_list.begin(), _wire_list.end(), [](auto* wire) { return wire && wire->is_fixed() && wire->get_num() > 0; });
 }
 
 void IdbRegularWireList::reset()
@@ -743,6 +815,7 @@ IdbRegularWire* IdbRegularWireList::add_wire(IdbRegularWire* wire)
   if (pWire == nullptr) {
     pWire = new IdbRegularWire();
   }
+  pWire->bind_net(_net);
   _wire_list.emplace_back(pWire);
 
   return pWire;

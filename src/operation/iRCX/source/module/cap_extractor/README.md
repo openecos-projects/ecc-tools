@@ -11,10 +11,11 @@ Invalid, empty and mixed-format tables fail during initialization.
 - `source/cap_table/grid/PatternGrid.hpp` owns parsing, validation and width/gap
   interpolation, exported through the `ircx_cap_table` CMake target.
 - `GridNeighborhood.hpp` selects the nearest physical neighbor on each side
-  within 8 um and assigns duplicate metal to one owner. `GridSides.hpp` computes
-  the nominal drawn gaps for lookup.
-- `CapExtractor` selects the corner grid, queries coefficients and assembles
-  ground and reciprocal coupling capacitance.
+  within 8 um and assigns duplicate metal to one owner.
+- `CapExtractor` applies the corner's capacitive etch to the neighboring wires.
+  It queries the grid with the resulting planar width and the gap between facing
+  sidewalls, then assembles ground and reciprocal coupling capacitance. The
+  grid uses nominal thickness.
 
 A section starts with `P master below above width`. All three layer fields use
 LEF/DEF design names (the mapping file's left column), with `SUBSTRATE` for an

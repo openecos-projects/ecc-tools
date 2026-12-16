@@ -45,6 +45,8 @@ class DRTask
   const std::vector<DRGroup>& get_dr_group_list() const { return _dr_group_list; }
   const std::vector<LayerCoord>& get_sort_coord_list() const { return _sort_coord_list; }
   const PlanarRect& get_bounding_box() const { return _bounding_box; }
+  uint64_t get_ta_layer_mask() const { return _ta_layer_mask; }
+  const std::vector<std::pair<uint32_t, uint64_t>>& get_ta_gcell_layer_mask_list() const { return _ta_gcell_layer_mask_list; }
   // setter
   void set_task_idx(int32_t task_idx) { _task_idx = task_idx; }
   void set_net_idx(const int32_t net_idx) { _net_idx = net_idx; }
@@ -67,6 +69,11 @@ class DRTask
     std::ranges::sort(_sort_coord_list, CmpLayerCoordByLayerASC());
   }
   void set_bounding_box(const PlanarRect& bounding_box) { _bounding_box = bounding_box; }
+  void set_ta_layer_masks(uint64_t ta_layer_mask, std::vector<std::pair<uint32_t, uint64_t>> ta_gcell_layer_mask_list)
+  {
+    _ta_layer_mask = ta_layer_mask;
+    _ta_gcell_layer_mask_list = std::move(ta_gcell_layer_mask_list);
+  }
 
  private:
   int32_t _task_idx = -1;
@@ -76,6 +83,8 @@ class DRTask
   std::vector<DRGroup> _dr_group_list;
   std::vector<LayerCoord> _sort_coord_list;
   PlanarRect _bounding_box;
+  uint64_t _ta_layer_mask = 0;
+  std::vector<std::pair<uint32_t, uint64_t>> _ta_gcell_layer_mask_list;
 };
 
 struct CmpDRTask

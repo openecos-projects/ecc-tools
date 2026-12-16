@@ -81,7 +81,7 @@ bool LefRead::createDb(const char* file_name)
   // lefrSetArrayEndCbk(arrayEndCB);
   // lefrSetBusBitCharsCbk(busBitCharsCB);
   // lefrSetCaseSensitiveCbk(caseSensCB);
-  // lefrSetClearanceMeasureCbk(clearanceCB);
+  lefrSetClearanceMeasureCbk(clearanceCB);
   // lefrSetDividerCharCbk(dividerCB);
   // lefrSetNoWireExtensionCbk(noWireExtCB);
   // lefrSetNoiseMarginCbk(noiseMarCB);
@@ -158,6 +158,22 @@ bool LefRead::createDb(const char* file_name)
     return false;
 
   return true;
+}
+
+int LefRead::clearanceCB(lefrCallbackType_e c, const char* measure, lefiUserData data)
+{
+  auto* reader = static_cast<LefRead*>(data);
+  if (reader == nullptr || !reader->check_type(c) || measure == nullptr)
+    return kDbFail;
+  const std::string value(measure);
+  auto* layout = reader->get_service()->get_layout();
+  if (value == "MAXXY")
+    layout->set_clearance_measure(IdbClearanceMeasure::kMaxXY);
+  else if (value == "EUCLIDEAN")
+    layout->set_clearance_measure(IdbClearanceMeasure::kEuclidean);
+  else
+    return kDbFail;
+  return kDbSuccess;
 }
 
 int LefRead::manufacturingCB(lefrCallbackType_e c, double lef_num, lefiUserData data)
@@ -1672,6 +1688,43 @@ int LefRead::nonDefaultCB(lefrCallbackType_e c, lefiNonDefault* def_nd, lefiUser
     return kDbFail;
   }
 
+  auto* reader = static_cast<LefRead*>(data);
+  IdbNonDefaultRule rule;
+  rule.name = def_nd->name();
+  rule.hard_spacing = def_nd->hasHardspacing();
+  for (int i = 0; i < def_nd->numLayers(); ++i) {
+    auto& layer = rule.layers.emplace_back();
+    layer.layer_name = def_nd->layerName(i);
+    if (def_nd->hasLayerWidth(i)) {
+      layer.width = reader->transUnitDB(def_nd->layerWidth(i));
+    }
+    if (def_nd->hasLayerDiagWidth(i)) {
+      layer.diag_width = reader->transUnitDB(def_nd->layerDiagWidth(i));
+    }
+    if (def_nd->hasLayerSpacing(i)) {
+      layer.spacing = reader->transUnitDB(def_nd->layerSpacing(i));
+    }
+    if (def_nd->hasLayerWireExtension(i)) {
+      layer.wire_ext = reader->transUnitDB(def_nd->layerWireExtension(i));
+    }
+  }
+  for (int i = 0; i < def_nd->numVias(); ++i) {
+    auto* via = def_nd->viaRule(i);
+    if (reader->parse_via(via) != kDbSuccess) {
+      return kDbFail;
+    }
+    rule.use_vias.emplace_back(via->name());
+  }
+  for (int i = 0; i < def_nd->numUseVia(); ++i) {
+    rule.use_vias.emplace_back(def_nd->viaName(i));
+  }
+  for (int i = 0; i < def_nd->numUseViaRule(); ++i) {
+    rule.use_via_rules.emplace_back(def_nd->viaRuleName(i));
+  }
+  for (int i = 0; i < def_nd->numMinCuts(); ++i) {
+    rule.min_cuts.emplace_back(def_nd->cutLayerName(i), def_nd->numCuts(i));
+  }
+  reader->get_service()->get_layout()->get_non_default_rules()[rule.name] = std::move(rule);
   return kDbSuccess;
 }
 }  // namespace idb

@@ -64,23 +64,25 @@ ProcessResult<std::vector<double>> segmentGeometryBreakpoints(const ProcessCondu
 }
 
 ProcessResult<double> integrateWireResistance(const ProcessConductor& conductor, const WireGeometryQuery& drawn, const EffectiveWireSegment& segment,
-                                              double start, double end, double temperature, double nominal_temperature)
+                                              double start, double end, double temperature, double nominal_temperature,
+    std::optional<WireResistanceModel> selection)
 {
+  const auto model = selection.value_or(conductor.get_resistance_model());
   if (!std::isfinite(start) || !std::isfinite(end) || start >= end || start < segment.start || end > segment.end)
     return std::string("invalid spatial resistance interval");
   const auto breakpoints = segmentGeometryBreakpoints(conductor, drawn, segment, ProcessEffectType::kResistance,
-                                                      conductor.get_resistance_model() == WireResistanceModel::kResistivityByWidthThickness
+                                                      model == WireResistanceModel::kResistivityByWidthThickness
                                                           ? conductor.get_resistivity_by_width_thickness_table().get_row_list()
                                                           : std::vector<double>{});
   if (!breakpoints)
     return breakpoints.error;
   if (!conductor.get_thickness_polynomial())
-    return evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, end - start, temperature, nominal_temperature);
+    return evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, end - start, temperature, nominal_temperature, model);
   auto resistance_per_length = [&](double point) -> ProcessResult<double> {
     const auto geometry = evaluateSegmentGeometry(conductor, drawn, segment, point, ProcessEffectType::kResistance);
     if (!geometry)
       return geometry.error;
-    return evaluateWireResistanceFromGeometry(conductor, drawn, *geometry, 1, temperature, nominal_temperature);
+    return evaluateWireResistanceFromGeometry(conductor, drawn, *geometry, 1, temperature, nominal_temperature, model);
   };
   auto simpson = [](double a, double b, double left, double middle, double right) { return (b - a) * (left / 6 + middle * (2.0 / 3) + right / 6); };
   // The absolute term is in ohms. Failure to attain the tolerance is reported;

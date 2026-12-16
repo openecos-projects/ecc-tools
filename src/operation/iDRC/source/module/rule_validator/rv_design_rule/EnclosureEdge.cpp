@@ -64,6 +64,7 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
 
   std::map<int32_t, std::vector<EnclosureEdgeRule>> cut_layer_sorted_rule_map;
   std::map<int32_t, std::vector<int32_t>> layer_width_ranges;
+  std::set<int32_t> layers_needing_convex_candidates;
   std::map<std::pair<int32_t, int32_t>, bgi::rtree<std::pair<GTLRectInt, int32_t>, bgi::quadratic<16>>> layer_width_rtrees;
   std::map<int32_t, std::vector<std::map<PlanarRect, std::vector<ConvexCandidate>, CmpPlanarRectByXASC>>> layer_polygon_convex_candidates;
 
@@ -83,7 +84,15 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
     std::vector<EnclosureEdgeRule> sorted_rules = getSortedEnclosureEdgeRules(cut_layer_list[cut_layer_idx].get_enclosure_edge_rule_list());
     cut_layer_sorted_rule_map[cut_layer_idx] = sorted_rules;
     for (const EnclosureEdgeRule& rule : sorted_rules) {
-      if (rule.has_convexcorners || rule.min_width <= 0) {
+      if (rule.has_convexcorners) {
+        for (int32_t routing_layer_idx : routing_layer_idx_list) {
+          if ((!rule.has_above || routing_layer_idx == above_routing_layer_idx) && (!rule.has_below || routing_layer_idx == below_routing_layer_idx)) {
+            layers_needing_convex_candidates.insert(routing_layer_idx);
+          }
+        }
+        continue;
+      }
+      if (rule.min_width <= 0) {
         continue;
       }
       if (!rule.has_below) {
@@ -103,7 +112,7 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
 
   // preprocess: build polygon convex candidates once, reuse during convex checks.
   for (const auto& [routing_layer_idx, rv_layer_data] : layer_data) {
-    if (rv_layer_data.polygon_pool.empty()) {
+    if (rv_layer_data.polygon_pool.empty() || !layers_needing_convex_candidates.contains(routing_layer_idx)) {
       continue;
     }
     auto& polygon_convex_candidate_list = layer_polygon_convex_candidates[routing_layer_idx];
@@ -175,21 +184,31 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
         filtered_polyset += max_rect_data.rect;
       }
 
+      if (gtl::empty(filtered_polyset)) {
+        continue;
+      }
       std::map<int32_t, GTLPolySetInt> width_polyset_map;
       GTLPolySetInt curr_width_polyset = filtered_polyset;
       for (auto width_it = width_ranges.rbegin(); width_it != width_ranges.rend(); width_it++) {
-        int32_t width = *width_it;
-        GTLPolySetInt next_width_polyset = curr_width_polyset;
-        int32_t resize_delta = width / 2;
-        gtl::resize(next_width_polyset, -resize_delta);
-        gtl::resize(next_width_polyset, resize_delta);
-        width_polyset_map[width] = next_width_polyset;
-        curr_width_polyset = next_width_polyset;
+        const int32_t width = *width_it;
+        const int32_t resize_delta = width / 2;
+        gtl::resize(curr_width_polyset, -resize_delta);
+        gtl::resize(curr_width_polyset, resize_delta);
+        // Process widths in ascending order and feed each result into the next width check.
+        if (gtl::empty(curr_width_polyset)) {
+          break;
+        }
+        width_polyset_map.emplace(width, curr_width_polyset);
       }
 
       int32_t last_width = std::numeric_limits<int32_t>::max();
       for (int32_t width : width_ranges) {
-        GTLPolySetInt remain_polyset = width_polyset_map[width];
+        auto width_polyset_it = width_polyset_map.find(width);
+        if (width_polyset_it == width_polyset_map.end()) {
+          last_width = width;
+          continue;
+        }
+        const GTLPolySetInt& remain_polyset = width_polyset_it->second;
 
         std::vector<GTLRectInt> gtl_rect_list;
         gtl::get_max_rectangles(gtl_rect_list, remain_polyset);
@@ -257,7 +276,7 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
 
   // check each cut.
   for (const auto& [cut_layer_idx, cut_layer_data] : layer_data) {
-    if (cut_layer_data.cut_pool.empty()) {
+    if (cut_layer_data.cut_pool.empty() || !rv_cluster.checksCutLayer(cut_layer_idx, true)) {
       continue;
     }
     const std::vector<int32_t>& routing_layer_idx_list = DRCDM.getAdjacentRoutingLayerIdxList(cut_layer_idx);
@@ -335,7 +354,6 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
             if (net_it == rv_layer_data.nets.end()) {
               continue;
             }
-            const GTLPolySetInt& poly_set = net_it->second.polyset;
 
             bool need_neighbor_check = false;
             for (Orientation orient : orientations) {
@@ -378,7 +396,7 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
                 int32_t neighbor_net_idx = rv_layer_data.getNetIdxByMaxRectId(neighbor_max_rect_id);
                 int32_t prl = DRCUTIL.getParallelLength(wide_rect, neighbor_rect);
                 if (net_idx == neighbor_net_idx && prl > curr_rule.par_length) {
-                  prl = DRCUTIL.getDirectPRL(poly_set, wide_rect, neighbor_rect);
+                  prl = DRCUTIL.getDirectPRL(net_it->second.getPolyset(), wide_rect, neighbor_rect);
                 }
                 if (prl <= curr_rule.par_length || DRCUTIL.getParallelLength(neighbor_rect, cut_rect) <= 0) {
                   continue;
@@ -406,7 +424,7 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
               violation.set_layer_idx(below_routing_layer_idx);
               violation.set_rect(cut_rect);
               violation.set_required_size(curr_rule.overhang);
-              rv_cluster.get_violation_list().push_back(violation);
+              rv_cluster.cutViolations(cut_layer_idx, true).push_back(std::move(violation));
             }
           }
         }
@@ -512,7 +530,7 @@ void RuleValidator::verifyEnclosureEdge(RVCluster& rv_cluster)
               violation.set_layer_idx(below_routing_layer_idx);
               violation.set_rect(cut_rect);
               violation.set_required_size(convex_rule.overhang);
-              rv_cluster.get_violation_list().push_back(violation);
+              rv_cluster.cutViolations(cut_layer_idx, true).push_back(std::move(violation));
             }
           }
         }

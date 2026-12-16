@@ -37,11 +37,7 @@
 #include <utility>
 #include <vector>
 
-namespace idb {
-class IdbPin;
-class IdbRegularWireSegment;
-class IdbNet;
-}  // namespace idb
+#include "IdbNet.h"
 
 using namespace idb;
 
@@ -67,66 +63,24 @@ enum class CheckInfo : int8_t
 class CheckNode
 {
  public:
-  CheckNode(int id) { _id = id; }
-  virtual ~CheckNode() = default;
+  template <class Object>
+  CheckNode(Object* object, int id, NodeType type) : _id(id), _type(type), _geometry(object)
+  {
+  }
+  CheckNode(IdbRoutingGeometry geometry, int id) : _id(id), _type(NodeType::kSegment), _geometry(std::move(geometry)) {}
+  bool is_pin() const { return _type == NodeType::kPin; }
+  int get_id() const { return _id; }
+  int get_graph_id() const { return _graph_id; }
+  bool is_visited() const { return _graph_id != -1; }
+  void set_graph_id(int graph_id) { _graph_id = graph_id; }
 
-  /// getter
-  NodeType get_type() { return _type; }
-  bool is_pin() { return _type == NodeType::kPin ? true : false; }
-  bool is_seg() { return _type == NodeType::kSegment ? true : false; }
-  int get_id() { return _id; }
-  int get_graph_id() { return _graph_id; }
-  bool is_visited() { return _graph_id == -1 ? false : true; }
-
-  /// setter
-  void set_type(NodeType type) { _type = type; }
-  void set_id(int id) { _id = id; }
-  void set_graph_id(int id) { _graph_id = id; }
-
-  virtual bool isIntersection(CheckNode* node_dst) = 0;
+  bool isIntersection(const CheckNode& other) const { return !(is_pin() && other.is_pin()) && _geometry.intersects(other._geometry); }
 
  private:
   int _graph_id = -1;
   int _id = -1;
   NodeType _type = NodeType::kNone;
-};
-
-class CheckNodePin : public CheckNode
-{
- public:
-  CheckNodePin(IdbPin* pin, int id) : CheckNode(id)
-  {
-    _pin = pin;
-    set_type(NodeType::kPin);
-  }
-  ~CheckNodePin() = default;
-
-  /// getter
-  IdbPin* get_pin() { return _pin; }
-
-  bool isIntersection(CheckNode* node_dst) override;
-
- private:
-  IdbPin* _pin = nullptr;
-};
-
-class CheckNodeSegment : public CheckNode
-{
- public:
-  CheckNodeSegment(IdbRegularWireSegment* segment, int id) : CheckNode(id)
-  {
-    _segment = segment;
-    set_type(NodeType::kSegment);
-  }
-  ~CheckNodeSegment() = default;
-
-  /// getter
-  IdbRegularWireSegment* get_segment() { return _segment; }
-
-  virtual bool isIntersection(CheckNode* node_dst) override;
-
- private:
-  IdbRegularWireSegment* _segment = nullptr;
+  IdbRoutingGeometry _geometry;
 };
 
 typedef boost::adjacency_list<boost::vecS, boost::vecS, boost::undirectedS> BglGraph;
@@ -189,7 +143,7 @@ class CheckNet
 {
  public:
   CheckNet(IdbNet* net) { wrapNet(net); }
-  ~CheckNet();
+  ~CheckNet() = default;
 
   CheckNet(const CheckNet&) = delete;
   CheckNet& operator=(const CheckNet&) = delete;
@@ -200,47 +154,12 @@ class CheckNet
 
  private:
   std::string _net_name;
-  std::vector<CheckNode*> _node_list;
+  std::vector<CheckNode> _node_list;
   std::vector<NetGraph> _graph_list;
   int _pin_num = -1;
 
-  /// getter
-  std::vector<CheckNode*> get_node_list(NodeType type);
-  int get_pin_num()
-  {
-    int num = 0;
-    for (auto node : _node_list) {
-      if (node->is_pin()) {
-        num++;
-      }
-    }
-    return num;
-  }
-
-  int get_segment_num()
-  {
-    int num = 0;
-    for (auto node : _node_list) {
-      if (node->is_seg()) {
-        num++;
-      }
-    }
-    return num;
-  }
-
-  /// build graph
-  void buildGraph();
-
-  ///  wrapper
   void wrapNet(IdbNet* net);
-  int wrapNetPinList(IdbNet* net);
-  int wrapNetSegmentList(IdbNet* net);
-
-  /// check
-  bool isIntersection(CheckNode* node_src, CheckNode* node_dst);
-
-  /// DFS
-  void buildGraphBFS(NetGraph& graph, CheckNode* check_node);
+  void buildGraph();
 };
 
 }  // namespace idm

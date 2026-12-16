@@ -16,7 +16,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 
 #include "GeometryDisplayWriter.h"
@@ -24,6 +26,12 @@
 namespace ieval {
 
 namespace {
+bool isMapLayoutCsvEnabled()
+{
+  const char* value = std::getenv("ECC_MAP_EXPORT_LAYOUT_CSV");
+  return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
+
 class LayoutPublishLock
 {
  public:
@@ -65,28 +73,46 @@ try {
     }
   } cleanup{pattern};
   const fs::path staging(pattern);
+  const bool emit_csv = isMapLayoutCsvEnabled();
   const auto csv = directory / "layout.csv", glayout = directory / "layout.glayout";
   const auto staged_csv = staging / csv.filename(), staged_glayout = staging / glayout.filename();
 
   std::ofstream layout_file;
-  layout_file.exceptions(std::ios::failbit | std::ios::badbit);
-  layout_file.open(staged_csv);
-  layout_file << "pixel_row,pixel_col,grid_x,grid_y,lx,ly,ux,uy\n";
+  if (emit_csv) {
+    layout_file.exceptions(std::ios::failbit | std::ios::badbit);
+    layout_file.open(staged_csv);
+    layout_file << "pixel_row,pixel_col,grid_x,grid_y,lx,ly,ux,uy\n";
+  }
   using Writer = ecc::geometry::GeometryDisplayWriter;
   Writer binary(staged_glayout, {{"kind", "layout"}, {"key", "layout"}, {"label", "layout"}}, Writer::Encoding::kCells);
   for (const auto& cell : cells) {
-    layout_file << cell.pixel_row << "," << cell.pixel_col << "," << cell.grid_x << "," << cell.grid_y << "," << cell.lx << "," << cell.ly
-                << "," << cell.ux << "," << cell.uy << "\n";
+    if (emit_csv) {
+      layout_file << cell.pixel_row << "," << cell.pixel_col << "," << cell.grid_x << "," << cell.grid_y << "," << cell.lx << "," << cell.ly
+                  << "," << cell.ux << "," << cell.uy << "\n";
+    }
     binary.cell(cell.pixel_row, cell.pixel_col, {cell.lx, cell.ly, cell.ux, cell.uy}, 0.0);
   }
-  layout_file.close();
+  if (emit_csv) {
+    layout_file.close();
+  }
   binary.finish();
 
   LayoutPublishLock lock(directory);
   const auto csv_status = fs::symlink_status(csv);
   const auto binary_status = fs::symlink_status(glayout);
-  if ((fs::exists(csv_status) && !fs::is_regular_file(csv_status)) || (fs::exists(binary_status) && !fs::is_regular_file(binary_status)))
+  if (fs::exists(binary_status) && !fs::is_regular_file(binary_status))
     return false;
+  if (emit_csv && fs::exists(csv_status) && !fs::is_regular_file(csv_status))
+    return false;
+
+  if (!emit_csv) {
+    fs::rename(staged_glayout, glayout);
+    if (fs::exists(csv_status) && fs::is_regular_file(csv_status)) {
+      std::error_code ec;
+      fs::remove(csv, ec);
+    }
+    return true;
+  }
 
   // Each rename is atomic. Keep the previous CSV available for rollback until
   // its binary counterpart has also been published.
@@ -189,8 +215,53 @@ void writeEGRMapDisplay(const std::string& csv_path, const std::string& gcell_in
 try {
   if (matrix.empty() || matrix.front().empty())
     return;
-  const auto map_dir = std::filesystem::path(csv_path).parent_path().string();
-  if (writeEGRLayoutCsv(map_dir, gcell_info_path, static_cast<int32_t>(matrix.front().size()), static_cast<int32_t>(matrix.size()))) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path gcell_path(gcell_info_path);
+  if (!fs::is_regular_file(gcell_path, ec)) {
+    return;
+  }
+  const auto map_dir_path = fs::path(csv_path).parent_path();
+  const auto map_dir = map_dir_path.string();
+  const int32_t cols = static_cast<int32_t>(matrix.front().size());
+  const int32_t rows = static_cast<int32_t>(matrix.size());
+  const bool emit_csv = isMapLayoutCsvEnabled();
+
+  struct EgrLayoutCache
+  {
+    std::string map_dir;
+    std::string gcell_path;
+    fs::file_time_type gcell_mtime{};
+    uintmax_t gcell_size = 0;
+    int32_t cols = 0;
+    int32_t rows = 0;
+    bool emit_csv = false;
+    bool valid = false;
+  };
+  static std::mutex cache_mutex;
+  static EgrLayoutCache cache;
+
+  const auto gcell_mtime = fs::last_write_time(gcell_path, ec);
+  const auto gcell_size = fs::file_size(gcell_path, ec);
+  bool layout_ready = false;
+  if (!ec) {
+    const auto glayout_path = map_dir_path / "layout.glayout";
+    const auto csv_layout_path = map_dir_path / "layout.csv";
+    std::lock_guard<std::mutex> guard(cache_mutex);
+    if (cache.valid && cache.map_dir == map_dir && cache.gcell_path == gcell_info_path && cache.gcell_mtime == gcell_mtime
+        && cache.gcell_size == gcell_size && cache.cols == cols && cache.rows == rows && cache.emit_csv == emit_csv
+        && fs::is_regular_file(glayout_path, ec) && (!emit_csv || fs::is_regular_file(csv_layout_path, ec))) {
+      layout_ready = true;
+    }
+  }
+  if (!layout_ready) {
+    layout_ready = writeEGRLayoutCsv(map_dir, gcell_info_path, cols, rows);
+    if (layout_ready && !ec) {
+      std::lock_guard<std::mutex> guard(cache_mutex);
+      cache = EgrLayoutCache{map_dir, gcell_info_path, gcell_mtime, gcell_size, cols, rows, emit_csv, true};
+    }
+  }
+  if (layout_ready) {
     writeMapDisplay(csv_path, matrix, false);
   }
 } catch (const std::exception& e) {

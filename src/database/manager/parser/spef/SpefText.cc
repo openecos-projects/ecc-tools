@@ -2,8 +2,11 @@
 
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
+
+#include "utility/logger/Logger.hpp"
 
 namespace spef {
 namespace {
@@ -215,6 +218,134 @@ ConnectionType parseConnectionType(const char* text)
   return ConnectionType::kInternal;
 }
 
+namespace {
+
+char firstNonSpace(const std::string& text, char fallback)
+{
+  for (unsigned char ch : text) {
+    if (!std::isspace(ch)) {
+      return static_cast<char>(ch);
+    }
+  }
+  return fallback;
+}
+
+char declaredPinDelimiter(const Exchange& exchange)
+{
+  for (const auto& entry : exchange.header) {
+    if (entry.key == "*DELIMITER") {
+      return firstNonSpace(entry.value, ':');
+    }
+  }
+  return ':';
+}
+
+std::string structuralDelimiters(const Exchange& exchange)
+{
+  char divider = '/';
+  char delimiter = ':';
+  std::string bus = "[]";
+  for (const auto& entry : exchange.header) {
+    if (entry.key == "*DIVIDER") {
+      divider = firstNonSpace(entry.value, divider);
+    } else if (entry.key == "*DELIMITER") {
+      delimiter = firstNonSpace(entry.value, delimiter);
+    } else if (entry.key == "*BUS_DELIMITER") {
+      std::string parsed;
+      for (unsigned char ch : entry.value) {
+        if (!std::isspace(ch)) {
+          parsed.push_back(static_cast<char>(ch));
+        }
+      }
+      if (!parsed.empty()) {
+        bus = std::move(parsed);
+      }
+    }
+  }
+  std::string delims;
+  delims.push_back(divider);
+  delims.push_back(delimiter);
+  delims.push_back('\\');
+  delims += bus;
+  return delims;
+}
+
+std::string unescapeNonStructural(std::string_view name, const std::string& structural, bool mapped = false,
+                                  bool* quoted_identifier = nullptr)
+{
+  std::string result;
+  result.reserve(name.size());
+  for (std::size_t idx = 0; idx < name.size(); ++idx) {
+    if (name[idx] == '\\' && idx + 1 < name.size()) {
+      const char next = name[idx + 1];
+      // An escape before an identifier character in a map value quotes that
+      // character. In a direct name or pin suffix the backslash is literal.
+      if (structural.find(next) != std::string::npos) {
+        result.push_back('\\');
+      } else if (std::isalnum(static_cast<unsigned char>(next)) || next == '_') {
+        if (!mapped)
+          result.push_back('\\');
+        else if (quoted_identifier)
+          *quoted_identifier = true;
+      }
+      result.push_back(next);
+      ++idx;
+      continue;
+    }
+    result.push_back(name[idx]);
+  }
+  return result;
+}
+
+// Distinct entries can expand to the same text. Key by the original map index.
+struct LiteralPrefixes
+{
+  std::vector<std::string>& names;
+  std::unordered_map<std::size_t, std::uint32_t> ids;
+
+  std::uint32_t intern(std::size_t index, const std::string& raw, const std::string& structural)
+  {
+    auto [it, inserted] = ids.try_emplace(index, names.size() + 1);
+    if (inserted)
+      names.push_back(unescapeNonStructural(raw, structural));
+    return it->second;
+  }
+};
+
+std::string expandNameWith(const Exchange& exchange, const std::string& name, char pin_delimiter, const std::string& structural,
+                           NameOrigin* origin = nullptr, LiteralPrefixes* literals = nullptr)
+{
+  if (!text::startsWithNameIndex(name)) {
+    return unescapeNonStructural(name, structural);
+  }
+
+  std::size_t index = 0;
+  const char* end = name.data() + name.size();
+  const auto [suffix, error] = std::from_chars(name.data() + 1, end, index);
+  const auto map_it = exchange.index_to_name_map.find(index);
+  if (error != std::errc{} || (suffix != end && (*suffix != pin_delimiter || suffix + 1 == end))
+      || map_it == exchange.index_to_name_map.end()) {
+    if (origin)
+      origin->mapped_prefix_length = NameOrigin::kUnresolved;
+    ECCLOG.warn(ecc::Loc::current(), exchange.file_name, " invalid or undefined NAME_MAP reference ", name);
+    return name;
+  }
+
+  bool quoted_identifier = false;
+  std::string expanded = unescapeNonStructural(map_it->second, structural, true, &quoted_identifier);
+  if (origin) {
+    origin->mapped_prefix_length = expanded.size();
+    if (quoted_identifier && literals)
+      origin->literal_prefix_id = literals->intern(index, map_it->second, structural);
+  }
+  if (suffix != end) {
+    expanded += unescapeNonStructural(std::string_view(suffix, end), structural);
+  }
+  return expanded;
+}
+
+}  // namespace
+
 std::string removeEscapes(const std::string& name)
 {
   std::string result;
@@ -230,69 +361,48 @@ std::string removeEscapes(const std::string& name)
 
 std::string expandName(const Exchange& exchange, const std::string& name)
 {
-  if (!text::startsWithNameIndex(name)) {
-    return removeEscapes(name);
-  }
-
-  const std::size_t begin = 1;
-  const std::size_t colon = name.find(':', begin);
-  const std::size_t index = static_cast<std::size_t>(
-      std::strtoull(name.substr(begin, colon - begin).c_str(), nullptr, 10));
-  const auto map_it = exchange.index_to_name_map.find(index);
-  if (map_it == exchange.index_to_name_map.end()) {
-    return name;
-  }
-
-  std::string expanded = removeEscapes(map_it->second);
-  if (colon != std::string::npos) {
-    expanded += removeEscapes(name.substr(colon));
-  }
-  return expanded;
+  return expandNameWith(exchange, name, declaredPinDelimiter(exchange), structuralDelimiters(exchange));
 }
 
 void expandAllNames(Exchange& exchange)
 {
+  if (exchange.names_expanded)
+    return;
+  const char pin_delimiter = declaredPinDelimiter(exchange);
+  const std::string structural = structuralDelimiters(exchange);
+  LiteralPrefixes literals{exchange.literal_prefixes, {}};
+  const auto expand = [&](const std::string& name, NameOrigin* origin = nullptr) {
+    return expandNameWith(exchange, name, pin_delimiter, structural, origin, &literals);
+  };
+
   for (auto& port : exchange.ports) {
-    port.name = expandName(exchange, port.name);
+    port.name = expand(port.name, &port.origin);
   }
 
   for (auto& net : exchange.nets) {
-    const std::string current_net_name = net.name;
-    net.name = expandName(exchange, net.name);
+    net.name = expand(net.name, &net.origin);
     for (auto& conn : net.conns) {
-      conn.pin_port_name = expandName(exchange, conn.pin_port_name);
+      conn.pin_port_name = expand(conn.pin_port_name, &conn.origin);
     }
-    for (auto& cap : net.caps) {
-      cap.node1 = expandName(exchange, cap.node1);
-      if (!cap.node2.empty()) {
-        cap.node2 = expandName(exchange, cap.node2);
-      } else if (cap.node1 == current_net_name) {
-        cap.node1 = net.name;
-      }
-    }
-    for (auto& res : net.ress) {
-      res.node1 = expandName(exchange, res.node1);
-      if (!res.node2.empty()) {
-        res.node2 = expandName(exchange, res.node2);
-      }
-    }
-    for (auto& inductance : net.inductances) {
-      inductance.node1 = expandName(exchange, inductance.node1);
-      if (!inductance.node2.empty()) {
-        inductance.node2 = expandName(exchange, inductance.node2);
+    for (auto* elements : {&net.caps, &net.ress, &net.inductances}) {
+      for (auto& element : *elements) {
+        element.node1 = expand(element.node1, &element.node1_origin);
+        if (!element.node2.empty())
+          element.node2 = expand(element.node2, &element.node2_origin);
       }
     }
   }
 
   for (auto& reduced_net : exchange.reduced_nets) {
-    reduced_net.name = expandName(exchange, reduced_net.name);
+    reduced_net.name = expand(reduced_net.name);
     for (auto& driver : reduced_net.drivers) {
-      driver.pin_name = expandName(exchange, driver.pin_name);
+      driver.pin_name = expand(driver.pin_name);
       for (auto& load : driver.loads) {
-        load.pin_name = expandName(exchange, load.pin_name);
+        load.pin_name = expand(load.pin_name);
       }
     }
   }
+  exchange.names_expanded = true;
 }
 
 std::string getSpefCapUnit(const Exchange& exchange)

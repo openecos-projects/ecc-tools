@@ -25,6 +25,7 @@ class IdbLayerRouting;
 class IdbNet;
 class IdbPin;
 class IdbRegularWireSegment;
+class IdbSpecialWireSegment;
 class IdbVia;
 }  // namespace idb
 
@@ -78,6 +79,7 @@ class RCXInterface
   void wrapPin(Net& net, idb::IdbPin* idb_pin, bool is_driver);
   std::string getSPEFName(std::string name);
   void wrapSegmentList(Net& net, idb::IdbNet* idb_net);
+  void wrapSpecialSegment(Net& net, idb::IdbSpecialWireSegment* segment);
   void wrapSegment(Net& net, idb::IdbRegularWireSegment* idb_segment);
   void wrapPatch(Net& net, idb::IdbRegularWireSegment* idb_segment);
   void wrapViaList(Net& net, idb::IdbRegularWireSegment* idb_segment);

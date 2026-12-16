@@ -1,6 +1,8 @@
 // Full precision solved IR samples for both the standalone viewer and Replay.
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -14,6 +16,14 @@
 #include "PowerNetType.hpp"
 
 namespace iemir {
+namespace {
+bool isFullEmirReportsEnabled()
+{
+  const char* value = std::getenv("ECC_EMIR_FULL_REPORTS");
+  return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
+}  // namespace
+
 void EMIRReporter::outputIRSpatial()
 {
   using Writer = ecc::geometry::GeometryDisplayWriter;
@@ -21,8 +31,8 @@ void EMIRReporter::outputIRSpatial()
   const auto directory = std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path);
   std::filesystem::create_directories(directory);
   std::set<std::filesystem::path> published;
-  // Retain the public text export for scripts and inspection, but stream nodes
-  // so compatibility output does not create a second in-memory result tree.
+  const bool emit_legacy_json = isFullEmirReportsEnabled();
+  // Emit binary .gdisplay unconditionally; only write legacy ir_drop.json when explicitly opted in.
   const auto text_path = directory / "ir_drop.json";
   const std::filesystem::path temporary = text_path.string() + ".tmp";
   struct Cleanup
@@ -35,9 +45,14 @@ void EMIRReporter::outputIRSpatial()
     }
   } cleanup{temporary};
   std::ofstream text;
-  text.exceptions(std::ios::failbit | std::ios::badbit);
-  text.open(temporary);
-  text << "{\"schema\":\"ecos.emir.ir.v1\",\"coordinate_unit\":\"dbu\",\"dbu_per_micron\":" << EMIRDM.getDatabase().get_micron_dbu() << ",\"views\":[";
+  if (emit_legacy_json) {
+    text.exceptions(std::ios::failbit | std::ios::badbit);
+    text.open(temporary);
+    text << "{\"schema\":\"ecos.emir.ir.v1\",\"coordinate_unit\":\"dbu\",\"dbu_per_micron\":" << EMIRDM.getDatabase().get_micron_dbu() << ",\"views\":[";
+  } else {
+    std::error_code ec;
+    std::filesystem::remove(text_path, ec);
+  }
   uint32_t network = 0;
   for (auto& [net, graph] : EMIRDM.getDatabase().get_power_graph_map()) {
     if (graph.get_node_list().empty())
@@ -60,14 +75,16 @@ void EMIRReporter::outputIRSpatial()
     const int64_t width = hx - lx, height = hy - ly;
     const int64_t pitch = std::max(int64_t(1), (std::max(width, height) + 127) / 128);
     const uint32_t cols = (width + pitch - 1) / pitch, rows = (height + pitch - 1) / pitch;
-    if (network)
-      text << ',';
-    text << "{\"kind\":\"ir\",\"basis\":\"final\",\"unit\":\"V\",\"label\":" << Json(net + " · IR drop").dump() << ",\"summary\":"
-         << Json({{"net", net},
-                  {"nodes", graph.get_node_list().size()},
-                  {"quantity", graph.get_net_type() == PowerNetType::kGround ? "ground_bounce" : "voltage_drop"}})
-                .dump()
-         << ",\"items\":[";
+    if (emit_legacy_json) {
+      if (network)
+        text << ',';
+      text << "{\"kind\":\"ir\",\"basis\":\"final\",\"unit\":\"V\",\"label\":" << Json(net + " · IR drop").dump() << ",\"summary\":"
+           << Json({{"net", net},
+                    {"nodes", graph.get_node_list().size()},
+                    {"quantity", graph.get_net_type() == PowerNetType::kGround ? "ground_bounce" : "voltage_drop"}})
+                  .dump()
+           << ",\"items\":[";
+    }
     bool first_node = true;
     const auto prefix = "ir-" + std::to_string(network++);
     Json common = {{"kind", "ir"},
@@ -109,18 +126,20 @@ void EMIRReporter::outputIRSpatial()
       const double value = getIRSeverity(graph, node);
       const auto it = layer_names.find(node.get_layer_idx());
       const auto layer = it == layer_names.end() ? "LAYER" + std::to_string(node.get_layer_idx()) : it->second;
-      if (!first_node)
-        text << ',';
-      first_node = false;
-      text << Json({{"label", net + ":" + std::to_string(node.get_node_id())},
-                    {"value", Writer::finiteOrNull(value)},
-                    {"bboxes", {{node.get_x(), node.get_y(), node.get_x(), node.get_y()}}},
-                    {"details",
-                     {{"voltage_v", Writer::finiteOrNull(node.get_voltage())},
-                      {"ideal_voltage_v", Writer::finiteOrNull(ideal)},
-                      {"source", node.get_is_source()},
-                      {"layer", layer}}}})
-                  .dump();
+      if (emit_legacy_json) {
+        if (!first_node)
+          text << ',';
+        first_node = false;
+        text << Json({{"label", net + ":" + std::to_string(node.get_node_id())},
+                      {"value", Writer::finiteOrNull(value)},
+                      {"bboxes", {{node.get_x(), node.get_y(), node.get_x(), node.get_y()}}},
+                      {"details",
+                       {{"voltage_v", Writer::finiteOrNull(node.get_voltage())},
+                        {"ideal_voltage_v", Writer::finiteOrNull(ideal)},
+                        {"source", node.get_is_source()},
+                        {"layer", layer}}}})
+                    .dump();
+      }
       raw.record({{"x", node.get_x()},
                   {"y", node.get_y()},
                   {"layer", layer},
@@ -139,7 +158,9 @@ void EMIRReporter::outputIRSpatial()
           it->second = std::max(it->second, value);
       }
     }
-    text << "]}";
+    if (emit_legacy_json) {
+      text << "]}";
+    }
     uint32_t layer_id = 0;
     for (const auto& [layer, cells] : grids) {
       auto meta = common;
@@ -160,9 +181,11 @@ void EMIRReporter::outputIRSpatial()
     raw.finish();
     published.emplace(raw_filename);
   }
-  text << "]}";
-  text.close();
-  std::filesystem::rename(temporary, text_path);
+  if (emit_legacy_json) {
+    text << "]}";
+    text.close();
+    std::filesystem::rename(temporary, text_path);
+  }
   removeStaleDisplays(directory, "ir-", published);
 }
 }  // namespace iemir

@@ -170,6 +170,13 @@ void IdbPin::set_grid_coordinate(int32_t x, int32_t y)
   }
 
   if (x == -1 || y == -1) {
+    if (_io_term != nullptr && (_io_term->is_power() || _io_term->is_ground()) && !_layer_shape_list.empty() && _via_list.empty()
+        && std::all_of(_layer_shape_list.begin(), _layer_shape_list.end(), [](IdbLayerShape* shape) {
+             const auto* layer = shape->get_layer();
+             return layer != nullptr && layer->get_type() == IdbLayerType::kLayerMasterslice;
+           })) {
+      return;
+    }
     calculateGridCoordinate();
 
   } else {
@@ -195,14 +202,16 @@ IdbLayerShape* IdbPin::get_bottom_routing_layer_shape()
   IdbLayerShape* bottom_layer = nullptr;
 
   for (IdbLayerShape* layer_shape : _layer_shape_list) {
-    if (layer_shape->get_layer()->is_routing()) {
-      if (bottom_layer == nullptr) {
-        bottom_layer = layer_shape;
-      } else {
-        if (bottom_layer->get_layer()->get_order() > layer_shape->get_layer()->get_order()) {
-          bottom_layer = layer_shape;
-        }
-      }
+    // A shape without a layer comes from a layer that failed to parse; it can
+    // never be the bottom routing shape and must not be dereferenced.
+    IdbLayer* layer = layer_shape == nullptr ? nullptr : layer_shape->get_layer();
+    if (layer == nullptr || !layer->is_routing()) {
+      continue;
+    }
+    if (bottom_layer == nullptr) {
+      bottom_layer = layer_shape;
+    } else if (bottom_layer->get_layer()->get_order() > layer->get_order()) {
+      bottom_layer = layer_shape;
     }
   }
 
