@@ -62,7 +62,7 @@ uint64_t DataManager::dieArea()
 
 double DataManager::dieAreaUm()
 {
-  int dbu = _design->get_units()->get_micron_dbu() < 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
+  int dbu = _design->get_units()->get_micron_dbu() <= 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
   return areaMicrons(dieArea(), dbu);
 }
 
@@ -78,7 +78,7 @@ uint64_t DataManager::coreArea()
 
 double DataManager::coreAreaUm()
 {
-  int dbu = _design->get_units()->get_micron_dbu() < 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
+  int dbu = _design->get_units()->get_micron_dbu() <= 0 ? _layout->get_units()->get_micron_dbu() : _design->get_units()->get_micron_dbu();
   return areaMicrons(coreArea(), dbu);
 }
 

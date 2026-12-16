@@ -8,6 +8,8 @@ from support import run_scenario
 def test_placement_map(test_roots):
     result = run_scenario(test_roots, "placement_map", timeout=480)
     summary = json.loads(result.output_path("feature").read_text(encoding="utf-8"))
+    assert summary["Wirelength"]["unit"] == "dbu"
+    assert summary["Wirelength"]["dbu_per_micron"] > 0
     maps = {}
     for direction, filename in summary["Congestion"]["map"]["egr"].items():
         with Path(filename).open(encoding="utf-8") as stream:

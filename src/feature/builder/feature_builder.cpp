@@ -78,14 +78,40 @@ SummaryLayout FeatureBuilder::buildSummaryLayout()
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
   layout.design_dbu = dbu;
   if (dbu <= 0) {
     return layout;
   }
   const auto usage = idm::placementUsage(*idb_layout, *idb_design);
+  if (usage.die_physical_occupancy) {
+    layout.unplaced_std_cells = usage.unplaced_std_cells;
+    layout.unplaced_macros = usage.unplaced_macros;
+    layout.placed_macros = usage.placed_macros;
+    layout.filler_count = usage.filler_count;
+    layout.unplaced_io_pins = usage.unplaced_io_pins;
+    layout.macro_overlap_pairs = usage.macro_overlap_pairs;
+    layout.macro_halo_conflicts = usage.macro_halo_conflicts;
+  }
+  const auto area_um2 = [dbu](std::optional<double> area) -> std::optional<double> {
+    if (!area) {
+      return std::nullopt;
+    }
+    return *area / dbu / dbu;
+  };
+  layout.std_cell_demand_area = area_um2(usage.std_cell_demand_area);
+  layout.row_area = area_um2(usage.row_area);
+  layout.usable_row_area = area_um2(usage.usable_row_area);
+  layout.filler_area = area_um2(usage.filler_area);
+  layout.overlap_excess_area = area_um2(usage.overlap_excess_area);
+  layout.outside_die_area = area_um2(usage.outside_die_area);
+  layout.macro_outside_core_area = area_um2(usage.macro_outside_core_area);
+  layout.std_cell_outside_core_area = area_um2(usage.std_cell_outside_core_area);
+  layout.std_cell_blocked_area = area_um2(usage.std_cell_blocked_area);
+  layout.std_cell_off_row_area = area_um2(usage.std_cell_off_row_area);
+  layout.uncovered_row_area = area_um2(usage.uncovered_row_area);
   layout.std_cell_utilization = usage.std_cell_utilization;
   layout.core_physical_occupancy = usage.core_physical_occupancy;
   layout.die_physical_occupancy = usage.die_physical_occupancy;
@@ -128,8 +154,8 @@ SummaryInstances FeatureBuilder::buildSummaryInstances()
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
   const double die_area = dmInst->dieAreaUm();
   const double core_area = dmInst->coreAreaUm();
@@ -169,8 +195,8 @@ SummaryNets FeatureBuilder::buildSummaryNets()
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
   summary_nets.num_total = idb_design->get_net_list()->get_num();
   summary_nets.num_signal = idb_design->get_net_list()->get_num_signal();
@@ -197,8 +223,8 @@ SummaryLayers FeatureBuilder::buildSummaryLayers()
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
   std::map<int, SummaryLayerRouting> routing_layer_map;
   std::map<int, SummaryLayerCut> cut_layer_map;

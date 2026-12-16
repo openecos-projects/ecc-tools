@@ -66,6 +66,20 @@ def antenna(manifest: dict[str, Any]) -> dict[str, Path]:
     return {"report": report_file}
 
 
+def filler_report(manifest: dict[str, Any]) -> dict[str, Path]:
+    manifest["pdk"]["lefs"] = [manifest["inputs"]["lef"]]
+    _setup(manifest)
+    _read_design(manifest)
+    before = _output(manifest, "before.json")
+    after = _output(manifest, "after.json")
+    _require(ecc_py.feature_tool(str(before), "filler"), "feature_tool")
+    _require(ecc_py.init_mj("", {"-temp_directory_path": str(_output(manifest, "mj"))}), "init_mj")
+    _require(ecc_py.insert_filler(), "insert_filler")
+    _require(ecc_py.destroy_mj(), "destroy_mj")
+    _require(ecc_py.feature_tool(str(after), "filler"), "feature_tool")
+    return {"before": before, "after": after}
+
+
 def utilization(manifest: dict[str, Any]) -> dict[str, Path]:
     manifest["pdk"]["lefs"].append(manifest["inputs"]["lef"])
     _setup(manifest)
@@ -927,10 +941,12 @@ def routing(manifest: dict[str, Any]) -> dict[str, Path]:
         _require(ecc_py.run_rt(), "run_rt")
     finally:
         ecc_py.destroy_rt()
+    summary = _output(manifest, "routing.step.json")
+    _require(ecc_py.feature_tool(str(summary), "routing"), "feature_tool")
     output = _output(manifest, "routing.def")
     _require(ecc_py.def_save(str(output)), "def_save")
     _require_file(output)
-    return {"def": output}
+    return {"def": output, "summary": summary}
 
 
 def drc(manifest: dict[str, Any]) -> dict[str, Path]:
@@ -1119,6 +1135,7 @@ SCENARIOS = {
     "cts": cts,
     "def_round_trip": def_round_trip,
     "utilization": utilization,
+    "filler_report": filler_report,
     "def_verify": def_verify,
     "drc": drc,
     "floorplan": floorplan,

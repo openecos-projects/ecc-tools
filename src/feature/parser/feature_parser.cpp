@@ -145,7 +145,13 @@ bool FeatureParser::buildTools(std::string json_path, std::string step, const st
   }
 
   json root;
-  root[step] = builder_it->second();
+  // These legacy builders have no algorithm measurements. Preserve the
+  // step key but never expose unmeasured scalar defaults as real data.
+  if (step == "placement" || step == "legalization" || step == "optDrv" || step == "optHold" || step == "optSetup") {
+    root[step] = nullptr;
+  } else {
+    root[step] = builder_it->second();
+  }
 
   return writeFeatureJson(json_path, root, "feature");
 }

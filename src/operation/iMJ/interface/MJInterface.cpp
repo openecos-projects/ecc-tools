@@ -74,11 +74,12 @@ void MJInterface::initMJ(std::map<std::string, std::any> config_map)
   MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void MJInterface::insertFiller(std::map<std::string, std::any> config_map)
+MJInterface::FillResult MJInterface::insertFiller(std::map<std::string, std::any> config_map)
 {
   FillerInserter::initInst();
-  MJFI.insert(config_map);
+  const auto stats = MJFI.insert(config_map);
   FillerInserter::destroyInst();
+  return {stats.inserted, stats.unfilled_sites, stats.short_gaps, stats.inserted_area_dbu2};
 }
 
 void MJInterface::insertMetal(std::map<std::string, std::any> config_map)
