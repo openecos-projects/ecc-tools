@@ -11,6 +11,10 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
+void InputPortResponseCalculator::releaseDriver(const std::string& pin) {
+  std::erase_if(_responses,[&](const auto& entry){return std::get<0>(entry.first)==pin;});
+}
+
 bool InputPortResponseCalculator::loadFailed(ParasiticNet& net, const std::string& source, const std::string& sink, AnalysisType analysis, TransType edge, double slew)
 {
   return response(net, source, analysis, edge, slew).loadFailed(sink);

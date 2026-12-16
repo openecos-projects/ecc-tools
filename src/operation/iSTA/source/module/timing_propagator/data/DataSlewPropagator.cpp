@@ -43,6 +43,8 @@ void DataSlewPropagator::propagate()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kDataSlew);
   Database& database = _database;
+  _delay.beginSlew(database.graph());
+  struct ReleaseWorkspace { DelayCalculator& delay; ~ReleaseWorkspace() { delay.clear(); } } release_workspace{_delay};
   if (_threads > 1 && _delay.hasConcurrentCaches()) {
     const detail::ArrivalLevelPlan plan(database, detail::ArrivalLevelPlan::Purpose::kSlew);
     if (plan.execute(_threads, [&](int32_t vertex) {
@@ -59,6 +61,7 @@ void DataSlewPropagator::propagate()
   for (int32_t vertex_idx : database.graph().vertexOrder()) {
     for (std::size_t arc_idx : database.graph().vertices()[vertex_idx].get_outgoing_arc_list()) {
       if (_path_query.isDisableArc(database.graph().arcs()[arc_idx])) {
+        _delay.finishSlewArc(database.graph().arcs()[arc_idx]);
         continue;
       }
       propagateDataSlewDelayArc(arc_idx);
@@ -72,6 +75,7 @@ void DataSlewPropagator::propagateDataSlewDelayArc(std::size_t arc_idx)
   propagateDataSlewDelayArc(arc_idx, AnalysisType::kMax, TransType::kFall);
   propagateDataSlewDelayArc(arc_idx, AnalysisType::kMin, TransType::kRise);
   propagateDataSlewDelayArc(arc_idx, AnalysisType::kMin, TransType::kFall);
+  _delay.finishSlewArc(_database.graph().arcs()[arc_idx]);
 }
 
 void DataSlewPropagator::propagateDataSlewDelayArc(std::size_t arc_idx, AnalysisType analysis_type, TransType input_trans_type)

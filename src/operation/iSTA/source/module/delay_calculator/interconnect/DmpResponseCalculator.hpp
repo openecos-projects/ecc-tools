@@ -22,6 +22,8 @@ class DmpResponseCalculator
   }
   DmpResponseCalculator(const DmpResponseCalculator&) = delete;
   DmpResponseCalculator& operator=(const DmpResponseCalculator&) = delete;
+  void releaseDriver(const std::string& pin);
+  std::size_t responseCount() const { return _responses.size(); }
   void clear()
   {
     _driver_responses.clear();
@@ -44,6 +46,7 @@ class DmpResponseCalculator
   RcModelBuilder& _models;
   ReceiverThresholdCalculator& _threshold;
   std::map<std::string, DriverResponse> _responses;
-  std::map<std::string, DriverResponse> _driver_responses;
+  // Non-owning index into stable _responses map nodes; cleared before their owners.
+  std::map<std::string, DriverResponse*> _driver_responses;
 };
 }  // namespace ista

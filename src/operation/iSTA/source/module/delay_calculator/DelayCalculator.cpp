@@ -30,17 +30,19 @@
 namespace ista {
 DelayCalculator* DelayCalculator::shardForPin(const std::string& pin)
 {
-  if (_shards.empty())
-    return nullptr;
   const auto found = _database.network().pins().find(pin);
   const auto& net = found == _database.network().pins().end() ? pin : found->second.get_net_name(_database.strings());
+  if (_shards.empty()) { activateNet(net.empty() ? pin : net); return nullptr; }
   return _shards[std::hash<std::string>{}(net.empty() ? pin : net) % _shards.size()].get();
 }
 
 DelayCalculator* DelayCalculator::shardForArc(Arc& arc)
 {
-  if (_shards.empty())
+  if (_shards.empty()) {
+    if (arc.get_type() == ArcType::kNet) activateNet(arc.get_owner_name(_database.strings()));
+    else shardForPin(arc.get_sink_pin(_database.strings()));
     return nullptr;
+  }
   if (arc.get_type() == ArcType::kNet)
     return _shards[std::hash<std::string>{}(arc.get_owner_name(_database.strings())) % _shards.size()].get();
   return shardForPin(arc.get_sink_pin(_database.strings()));
@@ -129,9 +131,43 @@ std::optional<DelayResult> DelayCalculator::inputPortTiming(const std::string& s
 void DelayCalculator::initialize(Graph& graph)
 {
   auto measurement = _execution_stats.measure(TimingPhase::kDelayGraphInitialization);
+  beginSlew(graph);
   for (Arc& arc : graph.arcs()) {
     initialize(arc);
+    finishSlewArc(arc);
   }
+}
+
+void DelayCalculator::beginSlew(Graph& graph) {
+  if (!_shards.empty()) {
+    for (auto& shard : _shards) shard->_remaining_driver_arcs.clear();
+    for (auto& vertex : graph.vertices()) for (const auto index : vertex.get_outgoing_arc_list()) {
+      auto& arc=graph.arcs().at(index);
+      if (arc.get_type()==ArcType::kNet) {
+        auto* shard=shardForArc(arc);
+        ++shard->_remaining_driver_arcs[arc.get_source_pin(_database.strings())];
+      }
+    }
+  } else {
+    _remaining_driver_arcs.clear();
+    for (auto& vertex : graph.vertices()) for (const auto index : vertex.get_outgoing_arc_list()) {
+      auto& arc=graph.arcs().at(index);
+      if (arc.get_type()==ArcType::kNet) ++_remaining_driver_arcs[arc.get_source_pin(_database.strings())];
+    }
+  }
+}
+void DelayCalculator::finishSlewArc(Arc& arc) {
+  if (arc.get_type()!=ArcType::kNet) return;
+  if (auto* shard=shardForArc(arc)) {
+    const std::lock_guard lock(shard->_shard_mutex);
+    return shard->finishSlewArc(arc);
+  }
+  const auto& source=arc.get_source_pin(_database.strings());
+  const auto entry=_remaining_driver_arcs.find(source);
+  if (entry==_remaining_driver_arcs.end() || entry->second==0 || --entry->second!=0) return;
+  _arnoldi.releaseDriver(source); _dmp.releaseDriver(source); _input_port.releaseDriver(source);
+  _rc.clear(); _models.clear();
+  _remaining_driver_arcs.erase(entry);
 }
 
 void DelayCalculator::completeCellArcDelays(Graph& graph)

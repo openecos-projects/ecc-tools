@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <unistd.h>
 
@@ -164,13 +165,13 @@ void checkInoutCapacitance()
   // Distributed wire capacitance must be retained in the receiver's report too.
   auto& parasitic = db.parasitics().nets()["pad_net"];
   parasitic.set_net_name("pad_net");
-  parasitic.get_node_map()["buf:Y"].set_capacitance(.03);
-  parasitic.get_node_map()["pad:PAD"].set_capacitance(.04);
+  ista::fixtureNodes(parasitic)["buf:Y"].set_capacitance(.03);
+  ista::fixtureNodes(parasitic)["pad:PAD"].set_capacitance(.04);
   ParasiticResistor resistor;
   resistor.set_source_node("buf:Y");
   resistor.set_sink_node("pad:PAD");
   resistor.set_resistance(10.);
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
   DelayCalculator delay(db, config);
   auto checkMode = [&](int enable) {
     db.sdc().get_case_analysis_map().erase("enable");
@@ -238,10 +239,10 @@ void checkInoutCapacitance()
   addPin("second:Y", "second", "Y", PinDirection::kInout);
   db.network().pins().at("second:Y").set_net_name(db.strings(), "pad_net");
   db.network().nets().at("pad_net").get_pin_name_list().push_back("second:Y");
-  parasitic.get_node_map()["second:Y"].set_capacitance(0.);
+  ista::fixtureNodes(parasitic)["second:Y"].set_capacitance(0.);
   resistor.set_source_node("buf:Y");
   resistor.set_sink_node("second:Y");
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
   delay.clear();
   db.graph() = Graph(db.network().stringStorage());
   GraphBuilder(db).build();

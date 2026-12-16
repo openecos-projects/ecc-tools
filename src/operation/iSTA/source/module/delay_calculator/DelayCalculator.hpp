@@ -86,10 +86,19 @@ class DelayCalculator
     _dmp.clear();
     _arnoldi.clear();
     _input_port.clear();
+    _remaining_driver_arcs.clear();
+    _active_net.clear();
   }
   void initialize(Arc& arc);
   bool hasConcurrentCaches() const { return !_shards.empty(); }
   void initialize(Graph& graph);
+  void beginSlew(Graph& graph);
+  void finishSlewArc(Arc& arc);
+  std::size_t responseCount() const {
+    std::size_t count=_arnoldi.responseCount()+_dmp.responseCount()+_input_port.responseCount();
+    for (const auto& shard : _shards) count+=shard->responseCount();
+    return count;
+  }
   // Complete unvisited conditional variants after propagation, for SDF/export.
   // Does not update the aggregate delays used by timing paths.
   void completeCellArcDelays(Graph& graph);
@@ -107,6 +116,9 @@ class DelayCalculator
  private:
   // Same-net work shares one calculator and lock, independent nets may run
   // concurrently. Inner calculators never route again or acquire nested locks.
+  void activateNet(const std::string& net) { if (_active_net != net) { _rc.clear(); _models.clear(); _active_net = net; } }
+  std::string _active_net;
+  std::map<std::string,std::size_t> _remaining_driver_arcs;
   DelayCalculator* shardForPin(const std::string& pin);
   DelayCalculator* shardForArc(Arc& arc);
   void completeCellArcDelay(Graph& graph, Arc& arc);

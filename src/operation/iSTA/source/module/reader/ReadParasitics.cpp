@@ -2,10 +2,16 @@
 #include "ReadParasitics.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "Logger.hpp"
@@ -16,188 +22,254 @@
 #include "spef/SpefParser.hh"
 
 namespace ista {
+namespace {
+double unitScale(const std::string& declaration, std::string_view target)
+{
+  if (declaration.empty())
+    return 1.;
+  std::istringstream input(declaration);
+  double value;
+  std::string unit;
+  if (!(input >> value >> unit) || !std::isfinite(value))
+    throw std::invalid_argument("Invalid SPEF unit: " + declaration);
+  std::transform(unit.begin(), unit.end(), unit.begin(), [](unsigned char c) { return std::toupper(c); });
+  if (unit == target)
+    return value;
+  if (target == "PF" && unit == "FF")
+    return value * 1e-3;
+  if (target == "PF" && unit == "F")
+    return value * 1e12;
+  if (target == "OHM" && unit == "KOHM")
+    return value * 1e3;
+  throw std::invalid_argument("Unsupported SPEF unit: " + declaration);
+}
+
+struct Endpoint
+{
+  StringId net;
+  RcNodeId node = kRcGround;
+  bool referenced = false;
+};
+
+class SpefImport
+{
+ public:
+  SpefImport(Parasitics& output, const Network& network) : _output(output), _network(network) {}
+
+  void read(const spef::Exchange& file)
+  {
+    if (!_syntax.read(file))
+      return;
+    _cap_scale = unitScale(spef::getSpefCapUnit(file), "PF");
+    _res_scale = unitScale(spef::getSpefResUnit(file), "OHM");
+    _output.set_capacitive_unit("1 PF");
+    _output.set_resistance_unit("1 OHM");
+
+    // Matches borrow the expanded input only for the duration of this import.
+    std::vector<SpefNetMatch> sections;
+    sections.reserve(file.nets.size());
+    auto* design = dmInst->get_idb_design();
+    std::size_t absent = 0;
+    for (const auto& source : file.nets) {
+      for (const auto& cap : source.caps) {
+        if (cap.node2.empty())
+          continue;
+        // Either side of a coupling may be written first.
+        _coupling.try_emplace(_syntax.couplingName(cap.node1, cap.node1_origin));
+        _coupling.try_emplace(_syntax.couplingName(cap.node2, cap.node2_origin));
+      }
+      if (source.conns.empty() && design) {
+        auto* net = design->get_net_list()->find_net(source.name);
+        if (net && net->is_pinless_special_net())
+          continue;
+      }
+      auto match = _syntax.findNet(_network, source);
+      if (match.target)
+        sections.push_back(match);
+      else
+        ++absent;
+    }
+    // Preserve file locality for ordinary single-section nets. Only groups
+    // with repeated targets need ordering by rank and original file position.
+    std::unordered_map<const std::string*, std::vector<SpefNetMatch>> repeated;
+    {
+      std::unordered_map<const std::string*, std::size_t> first;
+      first.reserve(sections.size());
+      for (std::size_t i = 0; i < sections.size(); ++i) {
+        const auto* target = sections[i].target;
+        auto [entry, added] = first.try_emplace(target, i);
+        if (!added) {
+          auto& group = repeated[target];
+          if (group.empty())
+            group.push_back(sections[entry->second]);
+          group.push_back(sections[i]);
+          sections[i].target = nullptr;
+        }
+      }
+    }
+    for (const auto& section : sections) {
+      if (!section.target)
+        continue;
+      auto group = repeated.find(section.target);
+      if (group == repeated.end()) {
+        importSections({&section, 1});
+      } else {
+        auto& items = group->second;
+        std::stable_sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.rank < b.rank; });
+        importSections(items);
+      }
+    }
+    resolveCoupling();
+    if (absent)
+      STALOG.warn(Loc::current(), "Ignored ", absent, " SPEF sections absent from the timing network");
+  }
+
+ private:
+  void importSections(std::span<const SpefNetMatch> sections)
+  {
+    const auto& target = *sections.front().target;
+    auto best = sections.front().rank;
+    std::unordered_set<std::string> names;
+    std::vector<SpefBinding> accepted;
+    double lumped = 0.;
+    for (const auto& section : sections) {
+      const auto& source = *section.source;
+      SpefBinding binding;
+      auto status = _syntax.bind(_network, source, target, accepted.empty() ? nullptr : &names, binding);
+      if (status == SpefBinding::Status::kConflict && section.rank == best)
+        return;
+      if (status != SpefBinding::Status::kAccepted)
+        continue;
+      if (accepted.empty())
+        best = section.rank;
+      lumped += source.lcap * _cap_scale;
+      if (!std::isfinite(lumped))
+        throw std::invalid_argument("Invalid SPEF lumped capacitance on " + target);
+      for (const auto& res : binding.ress) {
+        names.insert(res.node1);
+        names.insert(res.node2);
+      }
+      for (const auto& cap : binding.caps) {
+        if (cap.node1.empty())
+          continue;
+        names.insert(cap.node1);
+        if (!cap.remote && !cap.node2.empty())
+          names.insert(cap.node2);
+      }
+      // A coordinate-only *N is not an electrical node.
+      for (const auto& conn : binding.conns)
+        if (!conn.internal)
+          names.insert(conn.name);
+      accepted.push_back(std::move(binding));
+    }
+    if (accepted.empty())
+      return;
+
+    // Assign IDs once, after all accepted sections share their terminals.
+    // Lexical order keeps numeric reductions deterministic.
+    auto& net = _output.nets()[target];
+    net.setNameStorage(_network.stringStorage());
+    net.set_net_name(target);
+    const auto target_id = net.internNet(target);
+    net.set_lumped_capacitance(lumped);
+    std::vector<std::string_view> ordered(names.begin(), names.end());
+    std::sort(ordered.begin(), ordered.end());
+    std::unordered_map<std::string_view, RcNodeId> ids;
+    ids.reserve(ordered.size());
+    for (auto name : ordered)
+      ids.emplace(name, net.addNode());
+    for (const auto& pin : _network.nets().at(target).get_pin_name_list()) {
+      auto id = ids.find(pin);
+      if (id != ids.end())
+        net.bindPin(id->second, pin);
+    }
+    for (const auto& name : names) {
+      if (_network.hierarchyPins().contains(name))
+        net.bindPin(ids.at(name), name);
+      if (auto ref = _coupling.find(name); ref != _coupling.end())
+        ref->second = {target_id, ids.at(name), ref->second.referenced};
+    }
+    std::unordered_map<std::string_view, RcNodeId> foreign;
+    for (const auto& binding : accepted) {
+      for (const auto& res : binding.ress) {
+        const double resistance = res.res_or_cap * _res_scale;
+        if (!std::isfinite(resistance) || resistance < 0.)
+          throw std::invalid_argument("Invalid SPEF resistance on " + target);
+        net.resistors().push_back({ids.at(res.node1), ids.at(res.node2), resistance});
+      }
+      for (const auto& cap : binding.caps) {
+        if (cap.node1.empty())
+          continue;
+        RcNodeId other = kRcGround;
+        if (cap.remote) {
+          auto [it, added] = foreign.try_emplace(cap.node2, static_cast<RcNodeId>(foreign.size()));
+          if (added) {
+            if (cap.node2.empty())
+              throw std::runtime_error("Unresolved SPEF coupling endpoint on " + target);
+            net.externalNodes().push_back({});
+            auto& endpoint = _coupling.at(cap.node2);
+            endpoint.referenced = true;
+            _pending.push_back({&net, it->second, &endpoint});
+          }
+          other = kRcExternal | it->second;
+        } else if (!cap.node2.empty()) {
+          other = ids.at(cap.node2);
+        }
+        const double capacitance = cap.res_or_cap * _cap_scale;
+        if (!std::isfinite(capacitance))
+          throw std::invalid_argument("Invalid SPEF capacitance on " + target);
+        net.capacitors().push_back({ids.at(cap.node1), other, capacitance});
+      }
+    }
+    net.compact();
+  }
+
+  void resolveCoupling()
+  {
+    // Unmodeled nets retain a distinct identity. They never become ground or
+    // a local node, even when the other net was omitted from the SPEF.
+    std::unordered_map<std::string, RcNodeId> next;
+    for (auto& [name, endpoint] : _coupling) {
+      if (endpoint.node != kRcGround || !endpoint.referenced)
+        continue;
+      const auto owner = name.substr(0, name.rfind(':'));
+      auto [it, added] = next.try_emplace(owner, 0);
+      if (added && _output.nets().contains(owner))
+        it->second = _output.nets().at(owner).node_count();
+      endpoint.net = _network.stringStorage()->intern(owner);
+      endpoint.node = it->second++;
+    }
+    for (const auto& ref : _pending)
+      ref.net->externalNodes().at(ref.index) = {ref.target->net, ref.target->node};
+  }
+
+  struct Pending
+  {
+    ParasiticNet* net;
+    RcNodeId index;
+    Endpoint* target;
+  };
+  Parasitics& _output;
+  const Network& _network;
+  SpefNameSyntax _syntax;
+  std::unordered_map<std::string, Endpoint> _coupling;
+  std::vector<Pending> _pending;
+  double _cap_scale = 1.;
+  double _res_scale = 1.;
+};
+}  // namespace
 
 void ReadParasitics::read()
 {
-  _parasitics.set_spef_file_path(dmInst->get_config().get_spef_path());
-  _parasitics.nets().clear();
-  spef::SpefReader* spef_reader = dmInst->get_spef_reader();
-  if (spef_reader == nullptr || spef_reader->getSpefFile() == nullptr) {
-    return;
+  Parasitics candidate;
+  const auto* reader = dmInst->get_spef_reader();
+  if (reader) {
+    const auto* file = reader->getSpefFile();
+    if (!file)
+      throw std::runtime_error("Cannot import SPEF after a failed platform read");
+    candidate.set_spef_file_path(file->file_name);
+    SpefImport(candidate, _network).read(*file);
   }
-
-  _parasitics.set_capacitive_unit(spef_reader->getSpefCapUnit());
-  _parasitics.set_resistance_unit(spef_reader->getSpefResUnit());
-
-  const auto& file = *spef_reader->getSpefFile();
-  SpefNameSyntax syntax;
-  if (!syntax.read(file))
-    return;
-  auto* design = dmInst->get_idb_design();
-  std::vector<SpefNetMatch> matches;
-  matches.reserve(file.nets.size());
-  for (const auto& source : file.nets) {
-    // Physical-only conductors have their own D_NET. Their coupling is
-    // accounted for on the adjacent signal, without creating a timing net.
-    if (source.conns.empty() && design) {
-      auto* net = design->get_net_list()->find_net(source.name);
-      if (net && net->is_pinless_special_net())
-        continue;
-    }
-    auto match = syntax.findNet(_network, source);
-    if (!match.target) {
-      STALOG.warn(Loc::current(), "Ignoring SPEF net absent from the timing network: ", source.name);
-      continue;
-    }
-    matches.push_back(match);
-  }
-
-  // Group by physical net, strongest spelling first. Equal ranks retain
-  // file order because all source pointers refer to the same vector.
-  std::sort(matches.begin(), matches.end(), [](const SpefNetMatch& a, const SpefNetMatch& b) {
-    if (a.target != b.target)
-      return *a.target < *b.target;
-    return a.rank != b.rank ? a.rank < b.rank : a.source < b.source;
-  });
-  for (auto begin = matches.begin(); begin != matches.end();) {
-    const auto end = std::find_if(begin + 1, matches.end(), [&](const auto& match) { return match.target != begin->target; });
-    readSections(syntax, {begin, end});
-    begin = end;
-  }
+  _parasitics = std::move(candidate);
 }
-
-void ReadParasitics::readSections(const SpefNameSyntax& syntax, std::span<const SpefNetMatch> sections)
-{
-  auto& nets = _parasitics.nets();
-  auto accepted = nets.end();
-  auto best = sections.front().rank;
-  for (const auto& [target, source, rank] : sections) {
-    SpefBinding binding;
-    const auto status = syntax.bind(_network, *source, *target, accepted == nets.end() ? nullptr : &accepted->second, binding);
-    if (status == SpefBinding::Status::kConflict && rank == best) {
-      // Neither section uniquely identifies the linked net. A weaker alias
-      // must not break the tie or restore a partial RC network.
-      nets.erase(accepted);
-      return;
-    }
-    if (status != SpefBinding::Status::kAccepted)
-      continue;
-    if (accepted == nets.end()) {
-      best = rank;
-      accepted = nets.try_emplace(nets.end(), *target);
-      accepted->second.set_net_name(*target);
-    }
-    auto& net = accepted->second;
-    net.set_lumped_capacitance(net.get_lumped_capacitance() + readCapacitance(source->lcap));
-    readNet(net, binding);
-  }
-  if (accepted == nets.end())
-    return;
-  // Sum all sections before clamping nonpositive values. Preserve small positive capacitances.
-  for (auto& [name, node] : accepted->second.get_node_map())
-    node.set_capacitance(std::max(node.get_capacitance(), 0.0));
-}
-
-void ReadParasitics::readNet(ParasiticNet& parasitic_net, const SpefBinding& binding)
-{
-  for (const auto& resistance : binding.ress)
-    readResistance(parasitic_net, resistance);
-  for (const auto& cap : binding.caps) {
-    if (!cap.node1.empty())
-      readCapacitance(parasitic_net, cap);
-  }
-  for (const auto& connection : binding.conns) {
-    // An unused *N describes a location only. Creating a node here would
-    // turn a complete network into an apparent floating capacitor.
-    if (connection.internal && !parasitic_net.get_node_map().contains(connection.name))
-      continue;
-    auto& node = ensureNode(parasitic_net, connection.name);
-    node.set_x(connection.coordinate.x);
-    node.set_y(connection.coordinate.y);
-  }
-}
-
-void ReadParasitics::readCapacitance(ParasiticNet& parasitic_net, const SpefElement& spef_cap)
-{
-  double capacitance = readCapacitance(spef_cap.res_or_cap);
-  ParasiticNode& parasitic_node = ensureNode(parasitic_net, spef_cap.node1);
-  parasitic_node.set_capacitance(parasitic_node.get_capacitance() + capacitance);
-
-  if (spef_cap.remote || spef_cap.node2.empty()) {
-    return;
-  }
-  ParasiticNode& coupled_node = ensureNode(parasitic_net, spef_cap.node2);
-  coupled_node.set_capacitance(coupled_node.get_capacitance() + capacitance);
-}
-
-void ReadParasitics::readResistance(ParasiticNet& parasitic_net, const SpefElement& spef_res)
-{
-  ParasiticResistor parasitic_resistor;
-  parasitic_resistor.set_source_node(spef_res.node1);
-  parasitic_resistor.set_sink_node(spef_res.node2);
-  parasitic_resistor.set_resistance(readResistance(spef_res.res_or_cap));
-  parasitic_net.get_resistor_list().push_back(parasitic_resistor);
-  ensureNode(parasitic_net, spef_res.node1);
-  ensureNode(parasitic_net, spef_res.node2);
-}
-
-double ReadParasitics::readCapacitance(double spef_capacitance)
-{
-  std::string spef_unit = _parasitics.get_capacitive_unit();
-  std::string target_unit = "PF";
-  return spef_capacitance * unitScale(spef_unit, target_unit);
-}
-
-double ReadParasitics::readResistance(double spef_resistance)
-{
-  std::string spef_unit = _parasitics.get_resistance_unit();
-  std::string target_unit = "OHM";
-  // Preserve the extracted value. Ideal zero-resistance branches are handled
-  // by network contraction; invalid passive elements fail at the input boundary.
-  const double resistance = spef_resistance * unitScale(spef_unit, target_unit);
-  if (!std::isfinite(resistance) || resistance < 0.)
-    throw std::invalid_argument("SPEF resistance must be finite and nonnegative");
-  return resistance;
-}
-
-double ReadParasitics::unitScale(std::string& spef_unit, std::string& target_unit)
-{
-  double unit_value = 1.0;
-  std::string unit_name;
-  std::stringstream spef_unit_stream(spef_unit);
-  spef_unit_stream >> unit_value >> unit_name;
-  std::transform(unit_name.begin(), unit_name.end(), unit_name.begin(), ::toupper);
-  std::transform(target_unit.begin(), target_unit.end(), target_unit.begin(), ::toupper);
-
-  if (unit_name == target_unit) {
-    return unit_value;
-  }
-  if (unit_name == "FF" && target_unit == "PF") {
-    return unit_value * 1E-3;
-  }
-  if (unit_name == "PF" && target_unit == "FF") {
-    return unit_value * 1E3;
-  }
-  if (unit_name == "F" && target_unit == "PF") {
-    return unit_value * 1E12;
-  }
-  if (unit_name == "PF" && target_unit == "F") {
-    return unit_value * 1E-12;
-  }
-  if (unit_name == "KOHM" && target_unit == "OHM") {
-    return unit_value * 1E3;
-  }
-  if (unit_name == "OHM" && target_unit == "KOHM") {
-    return unit_value * 1E-3;
-  }
-  return unit_value;
-}
-
-ParasiticNode& ReadParasitics::ensureNode(ParasiticNet& parasitic_net, const std::string& node_name)
-{
-  ParasiticNode& parasitic_node = parasitic_net.get_node_map()[node_name];
-  parasitic_node.set_node_name(node_name);
-  return parasitic_node;
-}
-
 }  // namespace ista

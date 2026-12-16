@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <algorithm>
 #include <bit>
@@ -113,13 +114,13 @@ Database fixture(int width, int depth, bool rc)
         auto& parasitic = db.parasitics().nets()[name];
         parasitic.set_net_name(name);
         for (std::size_t index = 0; index < pins.size(); ++index) {
-          parasitic.get_node_map()[pins[index]].set_capacitance(.001 * (index + 1));
+          ista::fixtureNodes(parasitic)[pins[index]].set_capacitance(.001 * (index + 1));
           if (index) {
             ParasiticResistor resistor;
             resistor.set_source_node(source);
             resistor.set_sink_node(pins[index]);
             resistor.set_resistance(40. + index * 20.);
-            parasitic.get_resistor_list().push_back(resistor);
+            parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
           }
         }
       }
@@ -161,6 +162,7 @@ double run(Database& db, int threads)
   delay.initialize(db.graph());
   const auto begin = std::chrono::steady_clock::now();
   DataSlewPropagator(db, delay, threads).propagate();
+  require(delay.responseCount() == 0, "Slew retained consumed driver response workspace");
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
 }
 

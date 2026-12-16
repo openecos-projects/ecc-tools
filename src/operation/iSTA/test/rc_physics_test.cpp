@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <cmath>
 #include <bit>
@@ -35,13 +36,13 @@ void testDistinctRcBranches()
     pin.set_instance_name(db.strings(), pin_name.substr(0, pin_name.find(':')));
     pin.set_pin_name(db.strings(), pin_name.substr(pin_name.find(':') + 1));
     db.network().instances()[pin.get_instance_name(db.strings())].set_cell_name("cell");
-    parasitic.get_node_map()[pin_name].set_capacitance(index < 2 ? .01 : .02);
+    ista::fixtureNodes(parasitic)[pin_name].set_capacitance(index < 2 ? .01 : .02);
     if (index > 0) {
       ParasiticResistor resistor;
       resistor.set_source_node(source);
       resistor.set_sink_node(pin_name);
       resistor.set_resistance(index == 1 ? 10. : index == 2 ? 20. : 60.);
-      parasitic.get_resistor_list().push_back(resistor);
+      parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
     }
     ++index;
   }
@@ -70,9 +71,9 @@ void testDistinctRcBranches()
   // Distinct RC branches must retain distinct waveforms at every scale.
   // A topology-independent lumped delay would make all three receivers equal.
   for (double scale : {.05, .2, 1., 1.2}) {
-    parasitic.get_resistor_list()[0].set_resistance(10. * scale);
-    parasitic.get_resistor_list()[1].set_resistance(20. * scale);
-    parasitic.get_resistor_list()[2].set_resistance(60. * scale);
+    parasitic.resistors()[0].set_resistance(10. * scale);
+    parasitic.resistors()[1].set_resistance(20. * scale);
+    parasitic.resistors()[2].set_resistance(60. * scale);
     calculator.clear();
     models.clear();
     rc.clear();
@@ -106,15 +107,15 @@ void testIdealShortInLoop()
   net.set_net_name("short_loop");
   for (const auto& node : {source, tap, sink})
     db.network().pins()[node].set_is_port(true);
-  net.get_node_map()[source].set_capacitance(.1);
-  net.get_node_map()[tap].set_capacitance(.2);
-  net.get_node_map()[sink].set_capacitance(.4);
+  ista::fixtureNodes(net)[source].set_capacitance(.1);
+  ista::fixtureNodes(net)[tap].set_capacitance(.2);
+  ista::fixtureNodes(net)[sink].set_capacitance(.4);
   const auto add = [&](const std::string& a, const std::string& b, double resistance) {
     ParasiticResistor resistor;
     resistor.set_source_node(a);
     resistor.set_sink_node(b);
     resistor.set_resistance(resistance);
-    net.get_resistor_list().push_back(resistor);
+    net.resistors().push_back(ista::fixtureResistor(net,resistor));
   };
   add(source, tap, 0.);
   add(tap, sink, 100.);
@@ -155,14 +156,14 @@ void testParallelHighFanout()
     pin.set_net_name(db.strings(), name);
     pin.set_is_port(true);
     logical.get_pin_name_list().push_back(pin_name);
-    parasitic.get_node_map()[pin_name].set_capacitance(.001 + (index % 7) * .0001);
+    ista::fixtureNodes(parasitic)[pin_name].set_capacitance(.001 + (index % 7) * .0001);
     if (index) {
       logical.get_load_pin_list().push_back(pin_name);
       ParasiticResistor resistor;
       resistor.set_source_node(source);
       resistor.set_sink_node(pin_name);
       resistor.set_resistance(20. + index);
-      parasitic.get_resistor_list().push_back(resistor);
+      parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
     }
   }
   TimingArc timing;
@@ -257,13 +258,13 @@ void testScaledLadderAgainstNodalSolution()
     for (int node = 0; node < 4; ++node) {
       const auto name = "n" + std::to_string(node);
       db.network().pins()[name].set_is_port(true);
-      net.get_node_map()[name].set_capacitance(capacitances[node]);
+      ista::fixtureNodes(net)[name].set_capacitance(capacitances[node]);
       if (node > 0) {
         ParasiticResistor resistor;
         resistor.set_source_node("n" + std::to_string(node - 1));
         resistor.set_sink_node(name);
         resistor.set_resistance(branches[node - 1] * 1000. * scale);
-        net.get_resistor_list().push_back(resistor);
+        net.resistors().push_back(ista::fixtureResistor(net,resistor));
       }
     }
     const auto& model = models.arnoldiModel(net, source, AnalysisType::kMax, TransType::kRise);

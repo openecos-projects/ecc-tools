@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 #include "json.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <unistd.h>
@@ -78,13 +79,13 @@ static void failedReceiverPath()
   }
   auto& parasitic = db.parasitics().nets()["n1"];
   parasitic.set_net_name("n1");
-  parasitic.get_node_map()["in"].set_capacitance(.01);
-  parasitic.get_node_map()["u:A"].set_capacitance(.04);
+  ista::fixtureNodes(parasitic)["in"].set_capacitance(.01);
+  ista::fixtureNodes(parasitic)["u:A"].set_capacitance(.04);
   ParasiticResistor resistance;
   resistance.set_source_node("in");
   resistance.set_sink_node("u:A");
   resistance.set_resistance(100.);
-  parasitic.get_resistor_list().push_back(resistance);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistance));
   auto& clock = db.sdc().get_clock_map()["clk"];
   clock.set_clock_name("clk");
   clock.set_period(10.);

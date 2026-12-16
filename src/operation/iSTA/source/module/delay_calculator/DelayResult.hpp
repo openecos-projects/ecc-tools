@@ -49,6 +49,10 @@ class DriverResponse
 {
  public:
   DriverResponse() = default;
+  DriverResponse(const DriverResponse&) = default;
+  DriverResponse& operator=(const DriverResponse&) = default;
+  DriverResponse(DriverResponse&&) noexcept = default;
+  DriverResponse& operator=(DriverResponse&&) noexcept = default;
   ~DriverResponse() = default;
   // getter
   bool get_is_valid() const { return _is_valid; }

@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -290,13 +291,13 @@ void checkDriverLoad()
   database.sdc().get_net_load_map().clear();
   ParasiticNet& parasitic = database.parasitics().nets()["pad_net"];
   parasitic.set_net_name("pad_net");
-  parasitic.get_node_map()["external"].set_capacitance(0.01);
-  parasitic.get_node_map()["buffer:contact"].set_capacitance(0.02);
+  ista::fixtureNodes(parasitic)["external"].set_capacitance(0.01);
+  ista::fixtureNodes(parasitic)["buffer:contact"].set_capacitance(0.02);
   ParasiticResistor resistor;
   resistor.set_source_node("external");
   resistor.set_sink_node("buffer:contact");
   resistor.set_resistance(100.0);
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
   require(std::abs(STADC.pinLoad("buffer:contact", AnalysisType::kMax, TransType::kRise) - 0.13) < 1e-12,
           "SPEF inout driver lost its own input capacitance");
   require(std::abs(STADC.pinLoad("external", AnalysisType::kMax, TransType::kRise) - 0.13) < 1e-12,
@@ -322,7 +323,7 @@ void checkDriverLoad()
       STADC.clear();
       require(std::abs(STADC.pinLoad("buffer:contact", analysis, edge) - (0.10 + cap)) < 1e-12,
               "inout load ignored min/max rise/fall pin capacitance");
-      std::vector<std::string> nodes;
+      std::vector<ista::RcNodeId> nodes;
       std::vector<int32_t> parents;
       std::vector<double> resistances, caps;
       std::string root = "buffer:contact";
@@ -339,8 +340,8 @@ void checkDriverLoad()
               "DMP/Arnoldi tree misplaced input port capacitance on the far end");
     }
   }
-  parasitic.get_node_map().erase("buffer:contact");
-  parasitic.get_resistor_list().clear();
+  ista::fixtureNodes(parasitic).erase("buffer:contact");
+  parasitic.resistors().clear();
   STADC.clear();
   require(std::abs(STADC.pinLoad("buffer:contact", AnalysisType::kMax, TransType::kFall) - 0.13) < 1e-12,
           "partial SPEF fallback lost inout root capacitance");
@@ -374,7 +375,7 @@ void checkInputNetLoad()
     database.sdc().get_net_load_map().clear();
     auto& parasitic = database.parasitics().nets()["pad_net"];
     parasitic.set_net_name("pad_net");
-    parasitic.get_node_map()["buffer:contact"].set_capacitance(0.02);
+    ista::fixtureNodes(parasitic)["buffer:contact"].set_capacitance(0.02);
     STADC.clear();
     require(std::abs(STADC.pinLoad("external", AnalysisType::kMax, TransType::kRise) - 0.12) < 1e-12, "partial SPEF omitted the input port's capacitance");
     DelayCalculator::destroyInst();

@@ -123,9 +123,7 @@ double ModelExtractor::getPortCapacitance(Pin& pin)
     if (parasitic_net.get_lumped_capacitance() > 0.0) {
       port_capacitance += parasitic_net.get_lumped_capacitance();
     } else {
-      for (const auto& [node_name, node] : parasitic_net.get_node_map()) {
-        port_capacitance += node.get_capacitance();
-      }
+      port_capacitance += parasitic_net.totalCapacitance();
     }
   }
   return port_capacitance;

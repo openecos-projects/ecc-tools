@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "ArnoldiDelayCalculator.hpp"
@@ -15,6 +16,11 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
+void ArnoldiResponseCalculator::releaseDriver(const std::string& pin) {
+  std::erase_if(_driver_responses,[&](const auto& entry){return std::get<0>(entry.first)==pin;});
+  std::erase_if(_responses,[&](const auto& entry){return std::get<0>(entry.first)==pin;});
+}
+
 std::optional<DriverResponse> ArnoldiResponseCalculator::capacitiveResponse(TimingArc& timing_arc, AnalysisType analysis, TransType edge,
                                                                           double input_slew, ParasiticNet& parasitic_net,
                                                                           const ParasiticArnoldiModel& model)
@@ -34,22 +40,22 @@ std::optional<DriverResponse> ArnoldiResponseCalculator::capacitiveResponse(Timi
   for (const auto& pin : logical->second.get_load_pin_list())
     if (pin == pins.front() || !model.get_term_index_map().contains(pin))
       return std::nullopt;
-  for (const auto& resistor : parasitic_net.get_resistor_list())
+  for (const auto& resistor : parasitic_net.resistors())
     if (!(resistor.get_resistance() > 0.) || !std::isfinite(resistor.get_resistance()))
       return std::nullopt;
   const double time_bound = _rc.totalResistance(parasitic_net) * 1e-3 * capacitance;
   if (!(time_bound >= 0. && time_bound < limit))
     return std::nullopt;
-  for (const auto& [name, node] : parasitic_net.get_node_map())
-    if (!(node.get_capacitance() >= 0.) || !std::isfinite(node.get_capacitance()))
+  for (const double cap : parasitic_net.nodeCapacitances())
+    if (!(cap >= 0.) || !std::isfinite(cap))
       return std::nullopt;
   // Do not silently omit isolated internal parasitics when estimating the load.
-  std::vector<std::string> connected;
+  std::vector<RcNodeId> connected;
   std::vector<int32_t> parents;
   std::vector<double> resistances, capacitances;
   auto root = nodes.front();
   _rc.buildTree(parasitic_net, root, analysis, edge, connected, parents, resistances, capacitances);
-  if (connected.size() != parasitic_net.get_node_map().size())
+  if (connected.size() != parasitic_net.node_count())
     return std::nullopt;
   for (double value : capacitances)
     if (!(value >= 0.) || !std::isfinite(value))
@@ -126,10 +132,14 @@ DriverResponse& ArnoldiResponseCalculator::response(const std::string& output_pi
                                                     double input_slew)
 {
   TimingResultKey timing_result_key = timingKey(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
-  if (_responses.count(timing_result_key) == 0) {
-    _responses[timing_result_key] = calculate(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
+  auto found = _responses.find(timing_result_key);
+  if (found == _responses.end()) {
+    found = _responses.emplace(timing_result_key, calculate(output_pin, timing_arc, analysis_type, output_trans_type, input_slew)).first;
+    auto& result = found->second;
+    if (result.get_is_valid())
+      cacheDriverResponse(output_pin, analysis_type, output_trans_type, result.get_driver_slew(), result);
   }
-  return _responses[timing_result_key];
+  return found->second;
 }
 
 ArnoldiResponseCalculator::TimingResultKey ArnoldiResponseCalculator::timingKey(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type,
@@ -164,8 +174,7 @@ DriverResponse ArnoldiResponseCalculator::calculate(const std::string& output_pi
 
   ParasiticArnoldiModel& arnoldi_model = _models.arnoldiModel(parasitic_net, source_node_name, analysis_type, output_trans_type);
   if (auto compact = capacitiveResponse(timing_arc, analysis_type, output_trans_type, input_slew, parasitic_net, arnoldi_model)) {
-    cacheDriverResponse(output_pin, analysis_type, output_trans_type, compact->get_driver_slew(), *compact);
-    return *compact;
+    return std::move(*compact);
   }
   auto calculated = ArnoldiDelayCalculator{}.calculate(timing_arc, output_trans_type, input_slew, arnoldi_model, std::max(1, _config.thread_number));
   if (!calculated) {
@@ -228,7 +237,6 @@ DriverResponse ArnoldiResponseCalculator::calculate(const std::string& output_pi
     timing_result.get_wire_delay_map()[pin_name] = wire_delay;
     timing_result.get_load_slew_map()[pin_name] = load_slew;
   }
-  cacheDriverResponse(output_pin, analysis_type, output_trans_type, timing_result.get_driver_slew(), timing_result);
   return timing_result;
 }
 
@@ -236,7 +244,7 @@ void ArnoldiResponseCalculator::cacheDriverResponse(const std::string& output_pi
                                                     DriverResponse& timing_result)
 {
   DriverResultKey driver_result_key = driverKey(output_pin, analysis_type, output_trans_type, driver_slew);
-  _driver_responses[driver_result_key] = timing_result;
+  _driver_responses[driver_result_key] = &timing_result;
 }
 
 ArnoldiResponseCalculator::DriverResultKey ArnoldiResponseCalculator::driverKey(const std::string& output_pin, AnalysisType analysis_type,
@@ -251,7 +259,7 @@ bool ArnoldiResponseCalculator::loadFailed(Arc& arc, AnalysisType analysis, Tran
     return false;
   auto key = driverKey(arc.get_source_pin(_database.strings()), analysis, edge, slew);
   auto found = _driver_responses.find(key);
-  return found != _driver_responses.end() && found->second.loadFailed(arc.get_sink_pin(_database.strings()));
+  return found != _driver_responses.end() && found->second->loadFailed(arc.get_sink_pin(_database.strings()));
 }
 
 std::optional<double> ArnoldiResponseCalculator::wireDelay(Arc& arc, AnalysisType analysis_type, TransType trans_type, double input_slew)
@@ -264,7 +272,7 @@ std::optional<double> ArnoldiResponseCalculator::wireDelay(Arc& arc, AnalysisTyp
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
-  DriverResponse& timing_result = _driver_responses[driver_result_key];
+  DriverResponse& timing_result = *_driver_responses[driver_result_key];
   const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_wire_delay_map().count(sink_pin) == 0) {
     return std::nullopt;
@@ -282,7 +290,7 @@ std::optional<double> ArnoldiResponseCalculator::loadSlew(Arc& arc, AnalysisType
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
-  DriverResponse& timing_result = _driver_responses[driver_result_key];
+  DriverResponse& timing_result = *_driver_responses[driver_result_key];
   const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_load_slew_map().count(sink_pin) == 0) {
     return std::nullopt;

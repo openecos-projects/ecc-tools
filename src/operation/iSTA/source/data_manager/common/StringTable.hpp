@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <functional>
 #include <limits>
@@ -90,6 +91,13 @@ class StringTable
     _size.store(count + 1, std::memory_order_release);
     _slots[slot] = id;
     return id;
+  }
+  std::optional<StringId> find(std::string_view name) const
+  {
+    if (name.empty()) return StringId{};
+    std::lock_guard lock(_mutex);
+    const auto slot = findSlot(name, _slots);
+    return _slots[slot].value ? std::optional<StringId>(_slots[slot]) : std::nullopt;
   }
   const std::string& get(StringId id) const
   {

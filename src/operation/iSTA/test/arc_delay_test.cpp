@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <cmath>
 #include <exception>
@@ -46,13 +47,13 @@ static void design(Database& database, double resistance)
       load.set_load(mode, edge, 0.07, false);
   auto& parasitic = database.parasitics().nets()["pad_net"];
   parasitic.set_net_name("pad_net");
-  parasitic.get_node_map()["external"].set_capacitance(0.01);
-  parasitic.get_node_map()["buffer:contact"].set_capacitance(0.02);
+  ista::fixtureNodes(parasitic)["external"].set_capacitance(0.01);
+  ista::fixtureNodes(parasitic)["buffer:contact"].set_capacitance(0.02);
   ParasiticResistor resistor;
   resistor.set_source_node("external");
   resistor.set_sink_node("buffer:contact");
   resistor.set_resistance(resistance);
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
 }
 
 static double delay(Database& database, DelayCalculator& calculator, bool reverse)
@@ -170,8 +171,8 @@ static void checkDrivingCellSelection()
   database.network().pins().at("external").set_direction(PinDirection::kInput);
   database.liberty().get_cell_map().at("boundary").get_port_map().at("contact").set_capacitance(0.);
   auto& net = database.parasitics().nets().at("pad_net");
-  net.get_node_map().at("external").set_capacitance(1. / 64.);
-  net.get_node_map().at("buffer:contact").set_capacitance(1. / 256.);
+  ista::fixtureNodes(net).at("external").set_capacitance(1. / 64.);
+  ista::fixtureNodes(net).at("buffer:contact").set_capacitance(1. / 256.);
   database.sdc().get_port_constraint_map().clear();
   TimingCellArc driver;
   // Synthetic affine tables: the weak driver has eight times the load-delay
@@ -308,7 +309,7 @@ int main()
       require(std::abs(delay(first, a, reverse) - expected) < 1E-9, "driver-root cache reused another source");
       require(std::abs(delay(second, b, reverse) - 2 * expected) < 1E-9, "calculator read another database or cache");
     }
-    first.parasitics().nets().at("pad_net").get_resistor_list().front().set_resistance(300.0);
+    first.parasitics().nets().at("pad_net").resistors().front().set_resistance(300.0);
     a.clear();
     require(std::abs(delay(first, a, false) - 0.015 * std::log(2.0)) < 1E-9, "clear did not discard derived models");
     require(std::abs(delay(second, b, false) - 0.010 * std::log(2.0)) < 1E-9, "clear affected another calculator");

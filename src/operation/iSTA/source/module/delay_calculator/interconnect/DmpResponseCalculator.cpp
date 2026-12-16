@@ -13,14 +13,24 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
+void DmpResponseCalculator::releaseDriver(const std::string& pin) {
+  const auto prefix=pin+"|";
+  std::erase_if(_driver_responses,[&](const auto& entry){return entry.first.starts_with(prefix);});
+  std::erase_if(_responses,[&](const auto& entry){return entry.first.starts_with(prefix);});
+}
+
 DriverResponse& DmpResponseCalculator::response(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
                                                 double input_slew, double output_load)
 {
   std::string timing_result_key = timingKey(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
-  if (_responses.count(timing_result_key) == 0) {
-    _responses[timing_result_key] = calculate(output_pin, timing_arc, analysis_type, output_trans_type, input_slew, output_load);
+  auto found = _responses.find(timing_result_key);
+  if (found == _responses.end()) {
+    found = _responses.emplace(timing_result_key, calculate(output_pin, timing_arc, analysis_type, output_trans_type, input_slew, output_load)).first;
+    auto& result = found->second;
+    if (result.get_is_valid())
+      cacheDriverResponse(output_pin, analysis_type, output_trans_type, result.get_driver_slew(), result);
   }
-  return _responses[timing_result_key];
+  return found->second;
 }
 
 std::string DmpResponseCalculator::timingKey(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
@@ -106,7 +116,6 @@ DriverResponse DmpResponseCalculator::calculate(const std::string& output_pin, T
     timing_result.get_load_slew_map()[load_node_name] = load_slew;
     timing_result.get_load_slew_map()[load_pin_name] = load_slew;
   }
-  cacheDriverResponse(output_pin, analysis_type, output_trans_type, driver_slew, timing_result);
   return timing_result;
 }
 
@@ -114,7 +123,7 @@ void DmpResponseCalculator::cacheDriverResponse(const std::string& output_pin, A
                                                 DriverResponse& timing_result)
 {
   std::string driver_result_key = driverKey(output_pin, analysis_type, output_trans_type, driver_slew);
-  _driver_responses[driver_result_key] = timing_result;
+  _driver_responses[driver_result_key] = &timing_result;
 }
 
 std::string DmpResponseCalculator::driverKey(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew)
@@ -130,7 +139,7 @@ bool DmpResponseCalculator::loadFailed(Arc& arc, AnalysisType analysis, TransTyp
   if (!std::isfinite(slew))
     return false;
   const auto found = _driver_responses.find(driverKey(arc.get_source_pin(_database.strings()), analysis, edge, slew));
-  return found != _driver_responses.end() && found->second.loadFailed(arc.get_sink_pin(_database.strings()));
+  return found != _driver_responses.end() && found->second->loadFailed(arc.get_sink_pin(_database.strings()));
 }
 
 std::optional<double> DmpResponseCalculator::wireDelay(Arc& arc, AnalysisType analysis_type, TransType trans_type, double input_slew)
@@ -143,7 +152,7 @@ std::optional<double> DmpResponseCalculator::wireDelay(Arc& arc, AnalysisType an
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
-  DriverResponse& timing_result = _driver_responses[driver_result_key];
+  DriverResponse& timing_result = *_driver_responses[driver_result_key];
   const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_wire_delay_map().count(sink_pin) == 0) {
     return std::nullopt;
@@ -161,7 +170,7 @@ std::optional<double> DmpResponseCalculator::loadSlew(Arc& arc, AnalysisType ana
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
-  DriverResponse& timing_result = _driver_responses[driver_result_key];
+  DriverResponse& timing_result = *_driver_responses[driver_result_key];
   const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_load_slew_map().count(sink_pin) == 0) {
     return std::nullopt;

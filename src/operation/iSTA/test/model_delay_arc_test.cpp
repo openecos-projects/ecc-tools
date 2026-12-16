@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <cmath>
 #include <map>
@@ -220,8 +221,8 @@ void testPortCapacitance()
   auto& lump_spef = db.parasitics().nets()["clk_lumped"];
   lump_spef.set_net_name("clk_lumped");
   lump_spef.set_lumped_capacitance(0.025);
-  lump_spef.get_node_map()["clk_lumped"].set_capacitance(0.015);
-  lump_spef.get_node_map()["u_lump:A"].set_capacitance(0.010);
+  ista::fixtureNodes(lump_spef)["clk_lumped"].set_capacitance(0.015);
+  ista::fixtureNodes(lump_spef)["u_lump:A"].set_capacitance(0.010);
 
   // 2. Input port with distributed node_map SPEF only (lumped == 0).
   addPort(db, "clk_dist", PinDirection::kInput);
@@ -230,8 +231,8 @@ void testPortCapacitance()
   addCellLoadPin(db, "clk_dist", "u_dist", "BUF_DIST", "A", 0.012);
   auto& dist_spef = db.parasitics().nets()["clk_dist"];
   dist_spef.set_net_name("clk_dist");
-  dist_spef.get_node_map()["clk_dist"].set_capacitance(0.018);
-  dist_spef.get_node_map()["u_dist:A"].set_capacitance(0.007);
+  ista::fixtureNodes(dist_spef)["clk_dist"].set_capacitance(0.018);
+  ista::fixtureNodes(dist_spef)["u_dist:A"].set_capacitance(0.007);
 
   // 3. Input port without SPEF entry (pin cap only).
   addPort(db, "clk_no_spef", PinDirection::kInput);

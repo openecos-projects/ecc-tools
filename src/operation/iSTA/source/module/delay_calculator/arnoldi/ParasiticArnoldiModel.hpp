@@ -29,6 +29,10 @@ class ParasiticArnoldiModel
 {
  public:
   ParasiticArnoldiModel() = default;
+  ParasiticArnoldiModel(const ParasiticArnoldiModel&) = default;
+  ParasiticArnoldiModel& operator=(const ParasiticArnoldiModel&) = default;
+  ParasiticArnoldiModel(ParasiticArnoldiModel&&) noexcept = default;
+  ParasiticArnoldiModel& operator=(ParasiticArnoldiModel&&) noexcept = default;
   ~ParasiticArnoldiModel() = default;
   // getter
   bool get_is_valid() const { return _is_valid; }
@@ -85,6 +89,10 @@ class ParasiticArnoldiPoleResidue
 {
  public:
   ParasiticArnoldiPoleResidue() = default;
+  ParasiticArnoldiPoleResidue(const ParasiticArnoldiPoleResidue&) = default;
+  ParasiticArnoldiPoleResidue& operator=(const ParasiticArnoldiPoleResidue&) = default;
+  ParasiticArnoldiPoleResidue(ParasiticArnoldiPoleResidue&&) noexcept = default;
+  ParasiticArnoldiPoleResidue& operator=(ParasiticArnoldiPoleResidue&&) noexcept = default;
   ~ParasiticArnoldiPoleResidue() = default;
   // getter
   bool get_is_valid() const { return _is_valid; }

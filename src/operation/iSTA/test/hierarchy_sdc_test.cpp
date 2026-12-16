@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <exception>
 #include <iostream>
@@ -285,13 +286,13 @@ void testGeneratedInsertion()
   const auto net_name = db.network().pins().at("src:Y").get_net_name(db.strings());
   auto& parasitic = db.parasitics().nets()[net_name];
   parasitic.set_net_name(net_name);
-  parasitic.get_node_map()["src:Y"].set_capacitance(0.01);
-  parasitic.get_node_map()["b/inner/sink:A"].set_capacitance(0.02);
+  ista::fixtureNodes(parasitic)["src:Y"].set_capacitance(0.01);
+  ista::fixtureNodes(parasitic)["b/inner/sink:A"].set_capacitance(0.02);
   ParasiticResistor resistor;
   resistor.set_source_node("src:Y");
   resistor.set_sink_node("b/inner/sink:A");
   resistor.set_resistance(100.0);
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
   DelayCalculator::initInst();
   STADC.clear();
   GraphBuilder(STADM.getDatabase()).build();
