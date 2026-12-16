@@ -1,5 +1,15 @@
 #pragma once
 
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
 #include "GeometryDelta.h"
 #include "GeometryName.h"
 #include "GeometrySpatialIndex.h"
@@ -7,15 +17,6 @@
 #include "OwnerRef.h"
 #include "ShapeId.h"
 #include "ShapeTable.h"
-
-#include <cstddef>
-#include <functional>
-#include <map>
-#include <span>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
 
 namespace ecc::geometry {
 
@@ -81,6 +82,7 @@ class GeometryStore
   void add_owner_name(OwnerType type, OwnerId owner_id, std::string_view name);
   NameId add_local_name(std::string_view name);
   bool update_rect(ShapeId id, Rect32 rect, uint64_t command_id = 0);
+  bool update_rect(ShapeId id, Rect32 rect, uint64_t command_id, std::optional<uint16_t> flags);
   bool delete_shape(ShapeId id);
 
   const ShapeRecord* find_shape(ShapeId id) const;

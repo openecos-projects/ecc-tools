@@ -15,3 +15,9 @@ target_include_directories(py_ipw
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${HOME_UTILITY}/json
 )
+
+if(BUILD_TESTING AND UNIX)
+    add_executable(test_py_ipw_config test/PowerConfigTest.cpp)
+    target_link_libraries(test_py_ipw_config PRIVATE py_ipw)
+    add_test(NAME py_ipw_config COMMAND test_py_ipw_config)
+endif()

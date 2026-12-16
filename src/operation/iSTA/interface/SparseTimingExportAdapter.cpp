@@ -552,7 +552,8 @@ void compileSparse(TimingData& snapshot, bool force, bool structural_model, Anal
       }
 
       int32_t endpoint_arc = -1;
-      if (!check.capture_pin.empty() && !gate_window) {
+      // An SDC output delay can name a capture reference pin without selecting a Liberty check arc.
+      if (!check.capture_pin.empty() && !gate_window && !check.output_delay.has_value()) {
         const auto check_type = static_cast<int32_t>(check.type);
         const int32_t selected_library_arc
             = selectedCheckLibraryArcId(database, state.pin, check.capture_pin, check.type, check.capture_pin_transition, check.selected_check_arc_idx);
@@ -583,9 +584,7 @@ void compileSparse(TimingData& snapshot, bool force, bool structural_model, Anal
       if (chosen != nullptr && !exceptions.empty())
         row.constraint = static_cast<int32_t>(chosen - exceptions.data());
       if (row.valid) {
-        // Inferred gates have no Liberty constraint LUT. PathChecker has
-        // already selected the opening edge and applied the constant margin,
-        // uncertainty and exceptions; preserve that complete required time.
+        // For output delays and inferred gates, PathChecker supplies the complete required time.
         row.check_coefficient = endpoint_arc < 0 ? 0.0 : -1.0;
         row.clock_slew_ps = check.capture_pin.empty() ? 0.0
                                                       : state_query.getClockSlew(check.capture_pin, capture, AnalysisType::kMax, check.capture_pin_transition,

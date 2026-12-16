@@ -16,6 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
+#include <atomic>
+#include <mutex>
+
 #include "ChangeType.hpp"
 #include "Config.hpp"
 #include "Database.hpp"
@@ -23,6 +26,7 @@
 #include "Monitor.hpp"
 #include "NetShape.hpp"
 #include "SortStatus.hpp"
+#include "Utility.hpp"
 
 namespace irt {
 
@@ -38,14 +42,47 @@ class DataManager
   // function
   void input(std::map<std::string, std::any>& config_map);
   void output();
+  void releaseAfterDR();
+  void releaseAfterVR();
 
 #if 1  // 更新Database
+  bool hasFixedCuts() const { return !_database.get_type_layer_fixed_rect_rtree_map()[false].empty() || !_macro_cut_trees.empty(); }
+  bool hasFixedCutObstacleConflict(int32_t net_idx, const PlanarCoord& coord, const ViaMaster& via) const;
+  bool hasFixedCutObstacleConflict(int32_t net_idx, const AccessPoint& ap, int32_t below_layer) const;
+  bool hasDefaultCutObstacleConflict(int32_t net_idx, const LayerCoord& coord) const;
+  bool filterAccessPointVias(int32_t net_idx, AccessPoint& candidate) const;
   void rebuildAccessPointRTree();
   void rebuildGlobalResultRTree();
   void updateViolationToRTree(ChangeType change_type, const Violation& violation);
   void replaceViolationRTree(const std::vector<Violation>& violation_list);
   std::map<bool, std::map<int32_t, std::map<int32_t, std::set<EXTLayerRect*>>>> getTypeLayerNetFixedRectMap(EXTPlanarRect& region);
   std::map<int32_t, std::set<EXTLayerRect*>> getNetFixedRectMap(bool is_routing, EXTLayerRect& region);
+  template <typename Fn>
+  void forEachFixedRect(EXTPlanarRect& region, Fn&& fn)
+  {
+    const auto query = RTUTIL.convertToBGRectInt(RTUTIL.getEnlargedRect(region.get_real_rect(), _database.get_detection_distance()));
+    const auto& trees = _database.get_type_layer_fixed_rect_rtree_map();
+    for (bool is_routing : {false, true}) {
+      for (const auto& [layer_idx, tree] : trees[is_routing]) {
+        for (auto iter = tree.qbegin(bgi::intersects(query)); iter != tree.qend(); ++iter) {
+          fn(is_routing, layer_idx, iter->second.first, iter->second.second);
+        }
+      }
+    }
+  }
+  template <typename Fn>
+  void forEachFixedRect(bool is_routing, const LayerRect& region, Fn&& fn)
+  {
+    const auto& layer_trees = _database.get_type_layer_fixed_rect_rtree_map()[is_routing];
+    const auto tree = layer_trees.find(region.get_layer_idx());
+    if (tree == layer_trees.end()) {
+      return;
+    }
+    const auto query = RTUTIL.convertToBGRectInt(RTUTIL.getEnlargedRect(region, _database.get_detection_distance()));
+    for (auto iter = tree->second.qbegin(bgi::intersects(query)); iter != tree->second.qend(); ++iter) {
+      fn(iter->second.first, iter->second.second);
+    }
+  }
   std::map<int32_t, std::set<AccessPoint*, CmpAccessPoint>> getNetAccessPointMap(EXTPlanarRect& region);
   std::map<int32_t, std::vector<Segment<LayerCoord>>> getNetGlobalResultMap(EXTPlanarRect& region);
   std::map<int32_t, std::set<Segment<LayerCoord>*>> getNetDetailedResultMap(EXTPlanarRect& region);
@@ -58,6 +95,8 @@ class DataManager
 #if 1  // 获得NetShapeList
   std::vector<NetShape> getNetGlobalShapeList(int32_t net_idx, Segment<LayerCoord>& segment);
   std::vector<NetShape> getNetDetailedShapeList(int32_t net_idx, Segment<LayerCoord>& segment);
+  void getNetDetailedShapeList(int32_t net_idx, const Segment<LayerCoord>& segment, std::vector<NetShape>& shapes);
+  size_t getNetDetailedShapeCount(const Segment<LayerCoord>& segment);
 #endif
 
 #if 1  // 获得唯一的结果
@@ -74,6 +113,13 @@ class DataManager
   // config & database
   Config _config;
   Database _database;
+  using MacroCutTree = bgi::rtree<std::pair<BGRectInt, const MacroObsLayer*>, bgi::quadratic<16>>;
+  std::map<int32_t, MacroCutTree> _macro_cut_trees;
+  const ViaMaster* findViaMaster(int32_t below_layer, int32_t via_idx) const;
+  std::atomic<bool> _global_result_rtree_dirty{true};
+  std::mutex _global_result_rtree_mutex;
+
+  void ensureGlobalResultRTree();
 
   DataManager() = default;
   DataManager(const DataManager& other) = delete;
@@ -83,9 +129,19 @@ class DataManager
   DataManager& operator=(DataManager&& other) = delete;
 
   std::vector<NetShape> getNetGlobalShapeList(int32_t net_idx, LayerCoord& first_coord, LayerCoord& second_coord);
-  std::vector<NetShape> getNetDetailedShapeList(int32_t net_idx, LayerCoord& first_coord, LayerCoord& second_coord);
 
 #if 1  // build
+  class LayerIndexLookup
+  {
+   public:
+    explicit LayerIndexLookup(const std::map<int32_t, int32_t>& id_to_idx);
+    int32_t find(int32_t id) const;
+
+   private:
+    int32_t _first_id = 0;
+    std::vector<int32_t> _indices;
+  };
+
   void buildConfig();
   void buildDatabase();
   void buildLayerList();
@@ -116,8 +172,8 @@ class DataManager
   void makeObstacleList();
   void checkObstacleList();
   void buildNetList();
-  void buildPinList(Net& net);
-  void transPinList(Net& net);
+  void buildPinList(Net& net, const LayerIndexLookup& routing_layer_indices, const LayerIndexLookup& cut_layer_indices);
+  void transPinList(Net& net, const LayerIndexLookup& routing_layer_indices, const LayerIndexLookup& cut_layer_indices);
   void makePinList(Net& net);
   void checkPinList(Net& net);
   void buildDetectionDistance();

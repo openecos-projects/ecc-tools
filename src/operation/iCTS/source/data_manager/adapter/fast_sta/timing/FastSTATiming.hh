@@ -23,15 +23,45 @@
 
 #pragma once
 
+#include <array>
+#include <functional>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
-#include "FastSTA.hh"
+#include "FastSTATypes.hh"
 
 namespace icts {
 
 struct FastStaContext;
 struct FastStaDirtyRegion;
+
+// Only the clock facts consumed by sequential launch seeding. Driver-stage
+// provenance is refreshed on the clock graph; it is not a data-path seed.
+struct FastStaLaunchClockWaveform
+{
+  struct State
+  {
+    bool valid = false;
+    double arrival_ns = 0.0;
+    double slew_ns = 0.0;
+    FastStaTransition source_transition = FastStaTransition::kRise;
+    std::string clock_name;
+    auto operator==(const State&) const -> bool = default;
+  };
+  bool active = false;
+  bool scalar_valid = false;
+  std::array<std::array<State, 2U>, 2U> states;
+  auto operator==(const FastStaLaunchClockWaveform&) const -> bool = default;
+};
+
+struct FastStaLaunchClockSnapshot
+{
+  bool reusable = false;
+  std::unordered_map<std::string, bool> case_values;
+  std::unordered_map<FastStaNodeId, FastStaLaunchClockWaveform> clocks;
+};
 
 class FastStaTiming
 {
@@ -39,21 +69,15 @@ class FastStaTiming
   FastStaTiming() = delete;
 
   static auto update(FastStaContext& context) -> bool;
-  // Local branch uses the identical clock driver/load kernels, with measured four-state seeds.
-  static auto updateBranch(FastStaContext& context, FastStaNodeId input_node, const FastStaBranchStates& states) -> bool;
-  static auto updateClockTopology(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> bool;
-  static auto updateRegion(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> bool;
-  static auto collectAffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> std::optional<std::vector<FastStaNodeId>>;
-  static auto updateClockTrialRegion(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> bool;
-  static auto separate(const FastStaContext& context, const FastStaSeparationQuery& query) -> FastStaSeparationResult;
+  static auto updateClockProjection(FastStaContext& context, const FastStaContext& complete_source) -> bool;
+  static auto captureLaunchClocks(const FastStaContext& context) -> FastStaLaunchClockSnapshot;
+  static auto updateClockTopology(FastStaContext& context, const FastStaDirtyRegion& dirty_region,
+                                  const FastStaLaunchClockSnapshot* previous_launch_clocks = nullptr,
+                                  const std::function<void(const std::vector<bool>&)>& before_logic = {}) -> bool;
   static auto calcSkew(const FastStaContext& context) -> FastStaSkewSummary;
 
  private:
-  friend class FastStaChar;
-
-  static auto prepare(FastStaContext& context) -> bool;
-  // The char owner preserves topology, constraints and Liberty, and reduces
-  // every changed load net before requesting slew-dependent propagation.
+  static auto prepare(FastStaContext& context, const FastStaContext* complete_source = nullptr) -> bool;
   static auto updatePrepared(FastStaContext& context) -> bool;
 };
 

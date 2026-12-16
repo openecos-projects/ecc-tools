@@ -265,35 +265,20 @@ bool DefWrite::writeDb(const char* file)
     return false;
   }
 
+  bool written = false;
   switch (_type) {
-    case DefWriteType::kChip: {
-      writeChip();
+    case DefWriteType::kSynthesis:
+      written = writeDbSynthesis();
       break;
-    }
-    case DefWriteType::kSynthesis: {
-      writeDbSynthesis();
+    case DefWriteType::kLef:
+      written = writeLef();
       break;
-    }
-    case DefWriteType::kFloorplan:
-    case DefWriteType::kGlobalPlace:
-    case DefWriteType::kDetailPlace:
-    case DefWriteType::kGlobalRouting:
-    case DefWriteType::kDetailRouting: {
-      writeChip();
+    default:
+      written = writeChip();
       break;
-    }
-    case DefWriteType::kLef: {
-      writeLef();
-      break;
-    }
-
-    default: {
-      writeChip();
-      break;
-    }
   }
 
-  return closeFile();
+  return closeFile() && written;
 }
 
 /**
@@ -333,6 +318,7 @@ bool DefWrite::writeChip()
   write_track_grid();
   write_gcell_grid();
   write_via();
+  write_non_default_rules();
   write_component();
   write_pin();
   write_blockage();
@@ -340,7 +326,9 @@ bool DefWrite::writeChip()
   write_slot();
   write_group();
   write_fill();
-  write_special_net();
+  if (write_special_net() != kDbSuccess) {
+    return false;
+  }
   write_net();
 
   write_end();
@@ -357,6 +345,7 @@ bool DefWrite::writeDbSynthesis()
   write_version();
   write_design();
   write_units();
+  write_non_default_rules();
   write_component();
   write_pin();
   write_net();
@@ -595,6 +584,42 @@ int32_t DefWrite::write_row()
   return kDbSuccess;
 }
 
+void DefWrite::write_non_default_rules()
+{
+  const auto& rules = _def_service->get_design()->get_non_default_rules();
+  if (rules.empty()) {
+    return;
+  }
+  writestr("NONDEFAULTRULES %zu ;\n", rules.size());
+  for (const auto& [name, rule] : rules) {
+    writestr("- %s%s\n", name.c_str(), rule.hard_spacing ? " + HARDSPACING" : "");
+    for (const auto& layer : rule.layers) {
+      writestr("  + LAYER %s WIDTH %d", layer.layer_name.c_str(), layer.width);
+      if (layer.diag_width) {
+        writestr(" DIAGWIDTH %d", *layer.diag_width);
+      }
+      if (layer.spacing) {
+        writestr(" SPACING %d", *layer.spacing);
+      }
+      if (layer.wire_ext) {
+        writestr(" WIREEXT %d", *layer.wire_ext);
+      }
+      writestr("\n");
+    }
+    for (const auto& via : rule.use_vias) {
+      writestr("  + VIA %s\n", via.c_str());
+    }
+    for (const auto& via_rule : rule.use_via_rules) {
+      writestr("  + VIARULE %s\n", via_rule.c_str());
+    }
+    for (const auto& [layer, cuts] : rule.min_cuts) {
+      writestr("  + MINCUTS %s %d\n", layer.c_str(), cuts);
+    }
+    writestr(" ;\n");
+  }
+  writestr("END NONDEFAULTRULES\n\n");
+}
+
 int32_t DefWrite::write_component()
 {
   IdbDesign* design = _def_service->get_design();  // Def
@@ -780,137 +805,169 @@ int32_t DefWrite::write_blockage()
   return kDbSuccess;
 }
 
-int32_t DefWrite::write_specialnet_wire_segment_points(IdbSpecialWireSegment* segment, string& wire_new_str)
+static std::string metal_mask_text(int32_t mask)
 {
-  if (segment->get_point_list().size() < _POINT_MAX_) {
-    ECCLOG.warn(ecc::Loc::current(), "Error special net wire point...");
-    return kDbFail;
-  }
-
-  string shape = "";
-  if (segment->get_shape_type() > IdbWireShapeType::kNone && segment->get_shape_type() < IdbWireShapeType::kMax) {
-    shape = "+ SHAPE " + IdbEnum::GetInstance()->get_connect_property()->get_wire_shape_name(segment->get_shape_type());
-  }
-
-  IdbCoordinate<int32_t>* point_start = segment->get_point_start();
-  IdbCoordinate<int32_t>* point_second = segment->get_point_second();
-  std::string start_point = format_routing_point(std::to_string(point_start->get_x()), std::to_string(point_start->get_y()),
-                                                 segment->get_point_ext(point_start));
-  std::string second_point;
-  if (point_start->get_x() == point_second->get_x()) {
-    second_point = format_routing_point("*", std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
-  } else if (point_start->get_y() == point_second->get_y()) {
-    second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
-  } else {
-    second_point
-        = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
-  }
-  writestr(" %s%s %d %s %s %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_route_width(), shape.c_str(),
-           start_point.c_str(), second_point.c_str());
-  return kDbSuccess;
+  return mask ? "MASK " + std::to_string(mask) + " " : "";
 }
 
-int32_t DefWrite::write_specialnet_wire_segment_via(IdbSpecialWireSegment* segment, string& wire_new_str)
+static std::string via_mask_text(IdbVia* via)
 {
-  if (segment->get_point_list().size() <= 0 || segment->get_via() == nullptr) {
-    ECCLOG.warn(ecc::Loc::current(), "Error special wire segment via...");
-    return kDbFail;
+  const auto mask = via->get_mask();
+  if (mask == IdbViaMask{}) {
+    return {};
   }
-
-  string shape = "";
-  if (segment->get_shape_type() > IdbWireShapeType::kNone && segment->get_shape_type() < IdbWireShapeType::kMax) {
-    shape = "+ SHAPE " + IdbEnum::GetInstance()->get_connect_property()->get_wire_shape_name(segment->get_shape_type());
-  }
-
-  if (segment->get_point_list().size() == _POINT_MAX_) {
-    IdbCoordinate<int32_t>* point_start = segment->get_point_start();
-    IdbCoordinate<int32_t>* point_second = segment->get_point_second();
-    std::string start_point = format_routing_point(std::to_string(point_start->get_x()), std::to_string(point_start->get_y()),
-                                                   segment->get_point_ext(point_start));
-    std::string second_point;
-    if (point_start->get_x() == point_second->get_x()) {
-      second_point = format_routing_point("*", std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
-    } else if (point_start->get_y() == point_second->get_y()) {
-      second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
-    } else {
-      second_point = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()),
-                                           segment->get_point_ext(point_second));
-    }
-    writestr(" %s%s %d %s %s %s %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_route_width(),
-             shape.c_str(), start_point.c_str(), second_point.c_str(), segment->get_via()->get_name().c_str());
-  } else {
-    writestr(" %s%s %d %s ( %d %d ) %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_route_width(),
-             shape.c_str(), segment->get_point_start()->get_x(), segment->get_point_start()->get_y(),
-             segment->get_via()->get_name().c_str());
-  }
-
-  return kDbSuccess;
-}
-
-int32_t DefWrite::write_specialnet_wire_segment_rect(IdbSpecialWireSegment* segment, string& wire_new_str)
-{
-  if (segment->get_layer() == nullptr || segment->get_delta_rect() == nullptr) {
-    ECCLOG.warn(ecc::Loc::current(), "Error net wire segment rect...");
-    return kDbFail;
-  }
-
-  string shape = "";
-  if (segment->get_shape_type() > IdbWireShapeType::kNone && segment->get_shape_type() < IdbWireShapeType::kMax) {
-    shape = "+ SHAPE " + IdbEnum::GetInstance()->get_connect_property()->get_wire_shape_name(segment->get_shape_type());
-  }
-
-  writestr(" %s%s + RECT %s ( %d %d ) ( %d %d ) \n", wire_new_str.c_str(), shape.c_str(), segment->get_layer()->get_name().c_str(),
-           segment->get_delta_rect()->get_low_x(), segment->get_delta_rect()->get_low_y(), segment->get_delta_rect()->get_high_x(),
-           segment->get_delta_rect()->get_high_y());
-
-  return kDbSuccess;
+  return "MASK " + std::to_string(mask.top) + std::to_string(mask.cut) + std::to_string(mask.bottom) + " ";
 }
 
 int32_t DefWrite::write_specialnet_wire_segment(IdbSpecialWireSegment* segment, string& wire_new_str)
 {
-  if (segment->is_via()) {
-    return write_specialnet_wire_segment_via(segment, wire_new_str);
-  } else if (segment->is_rect()) {
-    return write_specialnet_wire_segment_rect(segment, wire_new_str);
-  } else {
-    return write_specialnet_wire_segment_points(segment, wire_new_str);
+  const auto shape = IdbEnum::GetInstance()->get_connect_property()->get_wire_shape_name(segment->get_shape_type());
+  const auto& points = segment->get_point_list();
+  auto* via = segment->get_via();
+  auto* rect = segment->get_delta_rect();
+  auto* layer = segment->get_layer();
+  const auto orientation = via ? IdbEnum::GetInstance()->get_site_property()->get_orient_name(via->get_orient()) : "";
+  const auto shape_text = shape.empty() ? "" : "+ SHAPE " + shape + " ";
+  if (!layer && via && points.size() <= 1) {
+    auto* origin = via->get_coordinate();
+    const auto mask = via_mask_text(via);
+    const auto attributes = shape_text + (mask.empty() ? "" : "+ " + mask);
+    writestr("%s%s+ VIA %s %s ( %d %d )\n", wire_new_str.c_str(), attributes.c_str(), via->get_name().c_str(), orientation.c_str(),
+             origin->get_x(), origin->get_y());
+    return kDbSuccess;
   }
-
+  if (!layer || (segment->is_via() && !via)) {
+    return kDbFail;
+  }
+  const auto attributes = shape_text + (segment->get_mask() ? "+ " + metal_mask_text(segment->get_mask()) : "");
+  if (segment->is_polygon()) {
+    writestr("%s%s+ POLYGON %s", wire_new_str.c_str(), attributes.c_str(), layer->get_name().c_str());
+    for (const auto& point : segment->get_polygon()) {
+      writestr(" ( %d %d )", point.get_x(), point.get_y());
+    }
+    writestr("\n");
+    return kDbSuccess;
+  }
+  if (rect && points.empty()) {
+    writestr("%s%s+ RECT %s ( %d %d ) ( %d %d )\n", wire_new_str.c_str(), attributes.c_str(), layer->get_name().c_str(), rect->get_low_x(),
+             rect->get_low_y(), rect->get_high_x(), rect->get_high_y());
+    return kDbSuccess;
+  }
+  if (points.empty()) {
+    return kDbFail;
+  }
+  const int32_t width = segment->get_route_width() < 0 ? segment->get_effective_width() : segment->get_route_width();
+  writestr("%s%s %d %s", wire_new_str.c_str(), layer->get_name().c_str(), width, shape_text.c_str());
+  if (segment->get_style() >= 0) {
+    writestr("+ STYLE %d ", segment->get_style());
+  }
+  IdbCoordinate<int32_t>* previous = nullptr;
+  size_t edge = 0;
+  for (auto* point : points) {
+    if (previous) {
+      writestr("%s", metal_mask_text(segment->get_mask(edge++)).c_str());
+    }
+    const auto x = previous && previous->get_x() == point->get_x() ? "*" : std::to_string(point->get_x());
+    const auto y = previous && previous->get_y() == point->get_y() ? "*" : std::to_string(point->get_y());
+    writestr("%s ", format_routing_point(x, y, segment->get_point_ext(point)).c_str());
+    previous = point;
+  }
+  if (via) {
+    writestr("%s%s", via_mask_text(via).c_str(), via->get_name().c_str());
+    if (!orientation.empty()) {
+      writestr(" %s", orientation.c_str());
+    }
+    const auto [nx, ny, dx, dy] = segment->get_via_array();
+    if (nx > 1 || ny > 1) {
+      writestr(" DO %d BY %d STEP %d %d", nx, ny, dx, dy);
+    }
+  }
+  if (rect) {
+    // A path RECT is relative to its anchor in DEF and absolute in iDB.
+    writestr(" %sRECT ( %d %d %d %d )", metal_mask_text(segment->get_mask(edge)).c_str(), rect->get_low_x() - previous->get_x(),
+             rect->get_low_y() - previous->get_y(), rect->get_high_x() - previous->get_x(), rect->get_high_y() - previous->get_y());
+  }
+  writestr("\n");
   return kDbSuccess;
 }
 
 int32_t DefWrite::write_specialnet_wire(IdbSpecialWire* wire)
 {
-  string wire_state = IdbEnum::GetInstance()->get_connect_property()->get_wiring_state_name(wire->get_wire_state());
-
+  auto state = IdbEnum::GetInstance()->get_connect_property()->get_wiring_state_name(wire->get_wire_state());
   if (wire->get_wire_state() == IdbWiringStatement::kShield) {
-    /// tbd do not support shield
-    return kDbFail;
-    wire_state = "  + " + wire_state + " " + wire->get_shiled_name() + " ";
-
-  } else {
-    wire_state = "  + " + wire_state + " ";
+    state += " " + wire->get_shiled_name();
   }
-
-  int32_t index = 0;
-  for (IdbSpecialWireSegment* segment : wire->get_segment_list()) {
-    string str_head = index == 0 ? wire_state : "    NEW ";
-    write_specialnet_wire_segment(segment, str_head);
-    index++;
+  string prefix = state.empty() ? "  " : "  + " + state + " ";
+  for (auto* segment : wire->get_segment_list()) {
+    if (write_specialnet_wire_segment(segment, prefix) != kDbSuccess) {
+      return kDbFail;
+    }
+    prefix = "    NEW ";
   }
-
   return kDbSuccess;
+}
+
+namespace {
+bool writeRegularSection(IdbNet* net)
+{
+  if (net->has_regular_def_section() || (!net->has_special_def_section() && !net->has_special_wires())) {
+    return true;
+  }
+  const auto& wires = net->get_wire_list()->get_wire_list();
+  return std::any_of(wires.begin(), wires.end(), [](auto* wire) { return wire->get_num() != 0; });
+}
+
+bool writeSpecialSection(IdbNet* net)
+{
+  return net->has_special_wires() || !writeRegularSection(net) || !net->get_special_pin_patterns().empty();
+}
+}  // namespace
+
+void DefWrite::write_net_connections(IdbNet* net)
+{
+  for (auto* pin : net->get_io_pins()->get_pin_list()) {
+    writestr(" ( PIN %s )", format_io_pin_name(pin->get_pin_name()).c_str());
+  }
+  for (auto* pin : net->get_instance_pin_list()->get_pin_list()) {
+    if ((pin->get_term()->is_power() || pin->get_term()->is_ground()) && has_regular_pg_connection(pin)) {
+      continue;
+    }
+    writestr(" ( %s %s )", format_instance_name(pin->get_instance()->get_name()).c_str(), pin->get_pin_name().c_str());
+  }
+}
+
+void DefWrite::write_net_attributes(IdbNet* net, bool use_only)
+{
+  const auto use = IdbEnum::GetInstance()->get_connect_property()->get_type_name(net->get_declared_connect_type());
+  if (!use.empty()) {
+    writestr("  + USE %s \n", use.c_str());
+  }
+  if (use_only) {
+    return;
+  }
+  if (net->get_source_type() != IdbInstanceType::kNone) {
+    const auto source = IdbEnum::GetInstance()->get_instance_property()->get_type_str(net->get_source_type());
+    writestr("  + SOURCE %s\n", source.c_str());
+  }
+  if (net->get_weight() != 0) {
+    writestr("  + WEIGHT %d\n", net->get_weight());
+  }
+  if (!net->get_original_net_name().empty()) {
+    writestr("  + ORIGINAL %s\n", net->get_original_net_name().c_str());
+  }
 }
 
 int32_t DefWrite::write_special_net()
 {
   IdbSpecialNetList* special_net_list = _def_service->get_design()->get_special_net_list();
-  if (special_net_list == nullptr || special_net_list->get_num() == 0) {
+  const auto& nets = _def_service->get_design()->get_net_list()->get_net_list();
+  const size_t count = special_net_list->get_num() + std::count_if(nets.begin(), nets.end(), writeSpecialSection);
+  if (count == 0) {
     ECCLOG.info(ecc::Loc::current(), "No SPECIALNETS...");
-    return kDbFail;
+    return kDbSuccess;
   }
 
-  writestr("SPECIALNETS %ld ;\n", special_net_list->get_num());
+  writestr("SPECIALNETS %zu ;\n", count);
 
   for (IdbSpecialNet* special_net : special_net_list->get_net_list()) {
     const std::string net_name = format_net_name(special_net->get_net_name());
@@ -939,9 +996,39 @@ int32_t DefWrite::write_special_net()
     writestr("  + USE %s \n", connect_str.c_str());
 
     for (IdbSpecialWire* wire : special_net->get_wire_list()->get_wire_list()) {
-      write_specialnet_wire(wire);
+      if (write_specialnet_wire(wire) != kDbSuccess) {
+        ECCLOG.warn(ecc::Loc::current(), "Invalid SPECIALNETS geometry on net ", special_net->get_net_name());
+        return kDbFail;
+      }
     }
 
+    writestr(" ;\n");
+  }
+
+  for (auto* net : nets) {
+    if (!writeSpecialSection(net)) {
+      continue;
+    }
+    writestr("- %s", format_net_name(net->get_net_name()).c_str());
+    for (const auto& pattern : net->get_special_pin_patterns()) {
+      writestr(" ( * %s )", pattern.c_str());
+    }
+    const bool mixed = writeRegularSection(net);
+    if (!mixed) {
+      write_net_connections(net);
+    }
+    writestr("\n");
+    // A PG use inherited from NETS belongs there. Repeating it here would
+    // move this IdbNet's special wires to a separate IdbSpecialNet on import.
+    if (!mixed || !net->is_pdn()) {
+      write_net_attributes(net, mixed);
+    }
+    for (auto* wire : net->get_special_wire_list()->get_wire_list()) {
+      if (write_specialnet_wire(wire) != kDbSuccess) {
+        ECCLOG.warn(ecc::Loc::current(), "Invalid SPECIALNETS geometry on net ", net->get_net_name());
+        return kDbFail;
+      }
+    }
     writestr(" ;\n");
   }
 
@@ -961,37 +1048,24 @@ int32_t DefWrite::write_net()
     return kDbFail;
   }
 
-  if (net_list->get_num() == 0) {
-    ECCLOG.info(ecc::Loc::current(), "NO NET ...");
-    return kDbFail;
+  const auto& nets = net_list->get_net_list();
+  const auto include = [&](IdbNet* net) { return _type == DefWriteType::kSynthesis || writeRegularSection(net); };
+  const size_t count = std::count_if(nets.begin(), nets.end(), include);
+  if (count == 0) {
+    return kDbSuccess;
   }
 
-  writestr("NETS %ld ;\n", net_list->get_num());
-
-  for (IdbNet* net : net_list->get_net_list()) {
-    std::string net_name = format_net_name(net->get_net_name());
-    writestr("- %s", net_name.c_str());
-
-    auto* io_pins = net->get_io_pins();
-    for (auto* io_pin : io_pins->get_pin_list()) {
-      const std::string pin_name = format_io_pin_name(io_pin->get_pin_name());
-      writestr(" ( PIN %s )", pin_name.c_str());
+  writestr("NETS %zu ;\n", count);
+  for (auto* net : nets) {
+    if (!include(net)) {
+      continue;
     }
-
-    for (IdbPin* instance : net->get_instance_pin_list()->get_pin_list()) {
-      if ((instance->get_term()->is_power() || instance->get_term()->is_ground()) && has_regular_pg_connection(instance)) {
-        continue;
-      }
-      const std::string instance_name = format_instance_name(instance->get_instance()->get_name());
-      writestr(" ( %s %s )", instance_name.c_str(), instance->get_pin_name().c_str());
-    }
-
+    writestr("- %s", format_net_name(net->get_net_name()).c_str());
+    write_net_connections(net);
     writestr("\n");
-
-    if (IdbConnectType::kNone < net->get_connect_type() && IdbConnectType::kMax > net->get_connect_type()) {
-      string use = IdbEnum::GetInstance()->get_connect_property()->get_type_name(net->get_connect_type());
-      writestr("  + USE %s \n", use.c_str());
-    } else {
+    write_net_attributes(net);
+    if (!net->get_non_default_rule_name().empty()) {
+      writestr("  + NONDEFAULTRULE %s\n", net->get_non_default_rule_name().c_str());
     }
 
     if (net->get_wire_list()->get_num() > 0) {
@@ -1034,73 +1108,45 @@ int32_t DefWrite::write_net_wire_segment(IdbRegularWireSegment* segment, string&
 {
   if (segment->is_rect()) {
     return write_net_wire_segment_rect(segment, wire_new_str);
-
-  } else if (segment->is_via()) {
-    return write_net_wire_segment_via(segment, wire_new_str);
-
-  } else {
-    // two points
-    return write_net_wire_segment_points(segment, wire_new_str);
   }
+  return write_net_wire_segment_points(segment, wire_new_str);
+}
 
-  return kDbFail;
+static std::string regular_path_header(IdbRegularWireSegment* segment)
+{
+  const auto& name = segment->get_layer()->get_name();
+  if (segment->is_taper()) {
+    return name + " TAPER";
+  }
+  if (!segment->get_taper_rule_name().empty()) {
+    return name + " TAPERRULE " + segment->get_taper_rule_name();
+  }
+  return name;
 }
 
 int32_t DefWrite::write_net_wire_segment_points(IdbRegularWireSegment* segment, string& wire_new_str)
 {
-  if (segment->get_point_list().size() < _POINT_MAX_ || segment->get_layer() == nullptr) {
-    // ECCLOG.warn(ecc::Loc::current(), "Net wire point is invalid.");
+  if (!segment->get_point_start() || !segment->get_layer() || (segment->is_via() && segment->get_via_list().empty())) {
     return kDbFail;
   }
-  bool is_virtual = segment->is_virtual(segment->get_point_second());
-  const char* virtual_str = is_virtual ? "VIRTUAL " : "";
-
-  IdbCoordinate<int32_t>* point_start = segment->get_point_start();
-  IdbCoordinate<int32_t>* point_second = segment->get_point_second();
-  std::string start_point = format_routing_point(std::to_string(point_start->get_x()), std::to_string(point_start->get_y()),
-                                                 segment->get_point_ext(point_start));
-  std::string second_point;
-  if (point_start->get_x() == point_second->get_x()) {
-    second_point = format_routing_point("*", std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
-  } else if (point_start->get_y() == point_second->get_y()) {
-    second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
-  } else {
-    second_point
-        = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
+  writestr("%s %s", wire_new_str.c_str(), regular_path_header(segment).c_str());
+  IdbCoordinate<int32_t>* previous = nullptr;
+  for (auto* point : segment->get_point_list()) {
+    const auto x = previous && previous->get_x() == point->get_x() ? "*" : std::to_string(point->get_x());
+    const auto y = previous && previous->get_y() == point->get_y() ? "*" : std::to_string(point->get_y());
+    const auto text = format_routing_point(x, y, segment->get_point_ext(point));
+    const auto mask = previous ? metal_mask_text(segment->get_mask()) : "";
+    writestr(" %s%s%s", mask.c_str(), segment->is_virtual(point) ? "VIRTUAL " : "", text.c_str());
+    previous = point;
   }
-  writestr("%s %s %s %s%s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), start_point.c_str(), virtual_str,
-           second_point.c_str());
-  return kDbSuccess;
-}
-
-int32_t DefWrite::write_net_wire_segment_via(IdbRegularWireSegment* segment, string& wire_new_str)
-{
-  if (segment->get_point_list().size() <= 0 || segment->get_layer() == nullptr || segment->get_via_list().size() <= 0) {
-    ECCLOG.warn(ecc::Loc::current(), "Error net wire segment via...");
-    return kDbFail;
-  }
-
-  if (segment->get_point_list().size() == _POINT_MAX_) {
-    IdbCoordinate<int32_t>* point_start = segment->get_point_start();
-    IdbCoordinate<int32_t>* point_second = segment->get_point_second();
-    std::string start_point = format_routing_point(std::to_string(point_start->get_x()), std::to_string(point_start->get_y()),
-                                                   segment->get_point_ext(point_start));
-    std::string second_point;
-    if (point_start->get_x() == point_second->get_x()) {
-      second_point = format_routing_point("*", std::to_string(point_second->get_y()), segment->get_point_ext(point_second));
-    } else if (point_start->get_y() == point_second->get_y()) {
-      second_point = format_routing_point(std::to_string(point_second->get_x()), "*", segment->get_point_ext(point_second));
-    } else {
-      second_point = format_routing_point(std::to_string(point_second->get_x()), std::to_string(point_second->get_y()),
-                                           segment->get_point_ext(point_second));
+  for (auto* via : segment->get_via_list()) {
+    const auto orientation = IdbEnum::GetInstance()->get_site_property()->get_orient_name(via->get_orient());
+    writestr(" %s%s", via_mask_text(via).c_str(), via->get_name().c_str());
+    if (!orientation.empty() && orientation != "N") {
+      writestr(" %s", orientation.c_str());
     }
-    writestr("%s %s %s %s %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), start_point.c_str(),
-             second_point.c_str(), segment->get_via_list().at(_POINT_START_)->get_name().c_str());
-  } else {
-    writestr("%s %s ( %d %d ) %s\n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(), segment->get_point_start()->get_x(),
-             segment->get_point_start()->get_y(), segment->get_via_list().at(_POINT_START_)->get_name().c_str());
   }
-
+  writestr("\n");
   return kDbSuccess;
 }
 
@@ -1111,9 +1157,10 @@ int32_t DefWrite::write_net_wire_segment_rect(IdbRegularWireSegment* segment, st
     return kDbFail;
   }
 
-  writestr("%s %s ( %d %d ) RECT ( %d %d %d %d ) \n", wire_new_str.c_str(), segment->get_layer()->get_name().c_str(),
-           segment->get_point_start()->get_x(), segment->get_point_start()->get_y(), segment->get_delta_rect()->get_low_x(),
-           segment->get_delta_rect()->get_low_y(), segment->get_delta_rect()->get_high_x(), segment->get_delta_rect()->get_high_y());
+  writestr("%s %s ( %d %d ) %sRECT ( %d %d %d %d ) \n", wire_new_str.c_str(), regular_path_header(segment).c_str(),
+           segment->get_point_start()->get_x(), segment->get_point_start()->get_y(), metal_mask_text(segment->get_mask()).c_str(),
+           segment->get_delta_rect()->get_low_x(), segment->get_delta_rect()->get_low_y(), segment->get_delta_rect()->get_high_x(),
+           segment->get_delta_rect()->get_high_y());
 
   return kDbSuccess;
 }
@@ -1350,7 +1397,7 @@ int32_t DefWrite::write_lef_macro_pins()
     }
 
     /// PORT
-    {
+    if (!idb_pin->get_port_box_list().empty()) {
       writestr("%s%sPORT\n", _spacer, _spacer);
 
       for (auto* layer_shape : idb_pin->get_port_box_list()) {

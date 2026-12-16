@@ -16,6 +16,9 @@
 // ***************************************************************************************
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 #include "Config.hpp"
 #include "Database.hpp"
 
@@ -34,6 +37,10 @@ class DRCInterface;
 class DataManager
 {
  public:
+  using MacroObsLayerId = std::pair<std::size_t, std::size_t>;
+  using MacroObsIndexBox = bg::model::box<bg::model::d2::point_xy<int64_t>>;
+  using MacroObsLayerRTree = bgi::rtree<std::pair<MacroObsIndexBox, MacroObsLayerId>, bgi::quadratic<16>>;
+
   static void initInst();
   static DataManager& getInst();
   static void destroyInst();
@@ -52,14 +59,18 @@ class DataManager
 
   Config& getConfig() { return _config; }
   Database& getDatabase() { return _database; }
+  uint64_t getDatabaseRevision() const { return _database_revision; }
+  const auto& getMacroObsLayerIndexes() const { return _macro_obs_layer_indexes; }
 
  private:
   friend class DRCInterface;
 
   static DataManager* _dm_instance;
+  static uint64_t _database_revision;
   // config & database
   Config _config;
   Database _database;
+  std::map<std::pair<bool, int32_t>, MacroObsLayerRTree> _macro_obs_layer_indexes;
   int32_t _only_pitch = -1;
 
   DataManager() = default;
@@ -78,6 +89,8 @@ class DataManager
   void wrapDesignRule();
   void wrapLayerList();
   void wrapMacroObsList();
+  void buildMacroObsLayerIndexes();
+  static MacroObsIndexBox getMacroObsIndexBox(const PlanarRect& rect);
   void wrapTrackAxis(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
   void wrapRoutingDesignRule(RoutingLayer& routing_layer, idb::IdbLayerRouting* idb_layer);
   void wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_layer);

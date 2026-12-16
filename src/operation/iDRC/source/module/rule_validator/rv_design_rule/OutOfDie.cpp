@@ -34,6 +34,9 @@ void RuleValidator::verifyOutOfDie(RVCluster& rv_cluster)
     } else {
       routing_layer_idx = drc_shape->get_layer_idx();
     }
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     GTLPolySetInt rect_poly_set;
     rect_poly_set += DRCUTIL.convertToGTLRectInt(drc_shape->get_rect());
     rect_poly_set -= DRCUTIL.convertToGTLRectInt(die);

@@ -33,7 +33,7 @@
 
 #include "Pin.hh"  // IWYU pragma: keep
 #include "data_manager/design/fixture/data/pin_factory/PinFactory.hh"
-#include "data_manager/spatial/Point.hh"
+#include "geometry/Point.hh"
 
 namespace icts_test::data_manager::fixture::data::distribution {
 namespace {

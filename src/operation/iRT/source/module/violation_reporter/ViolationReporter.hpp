@@ -20,7 +20,6 @@
 #include "DataManager.hpp"
 #include "Database.hpp"
 #include "Monitor.hpp"
-#include "VRModel.hpp"
 
 namespace irt {
 
@@ -46,21 +45,18 @@ class ViolationReporter
   ViolationReporter& operator=(const ViolationReporter& other) = delete;
   ViolationReporter& operator=(ViolationReporter&& other) = delete;
   // function
-  VRModel initVRModel();
-  std::vector<VRNet> convertToVRNetList(std::vector<Net>& net_list);
-  VRNet convertToVRNet(Net& net);
-  void uploadViolation(VRModel& vr_model);
-  std::vector<Violation> getViolationList(VRModel& vr_model);
+  void uploadViolation();
+  std::vector<Violation> getViolationList();
 
 #if 1  // exhibit
-  void updateSummary(VRModel& vr_model);
-  void printSummary(VRModel& vr_model);
-  void outputNetCSV(VRModel& vr_model);
-  void outputViolationCSV(VRModel& vr_model);
+  void updateSummary();
+  void printSummary();
+  void outputNetCSV();
+  void outputViolationCSV();
 #endif
 
 #if 1  // debug
-  void debugPlotVRModel(VRModel& vr_model, std::string flag);
+  void debugPlotVRModel(std::string flag);
 #endif
 };
 

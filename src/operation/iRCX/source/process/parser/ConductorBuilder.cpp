@@ -80,8 +80,8 @@ Result<ProcessConductor> buildConductor(const Field& layer, SyntaxKind kind, con
         return fail(field, "invalid_value", "LAYER_TYPE requires one name");
       model.set_layer_type(field.references.front());
     } else if (isOneOf(key, {"THICKNESS", "RPSQ", "RESISTANCE", "RHO", "T0", "TNOM", "CRT1", "COEFF_RT1", "CRT2", "COEFF_RT2", "ETCH", "RESISTIVE_ONLY_ETCH",
-                             "CAPACITIVE_ONLY_ETCH", "WIDTH_ADJUST"})) {
-      const auto dimension = isOneOf(key, {"THICKNESS", "ETCH", "RESISTIVE_ONLY_ETCH", "CAPACITIVE_ONLY_ETCH", "WIDTH_ADJUST"}) ? D::kLength
+                             "CAPACITIVE_ONLY_ETCH", "WIDTH_ADJUST", "FILL_SPACING", "SMIN"})) {
+      const auto dimension = isOneOf(key, {"THICKNESS", "ETCH", "RESISTIVE_ONLY_ETCH", "CAPACITIVE_ONLY_ETCH", "WIDTH_ADJUST", "FILL_SPACING", "SMIN"}) ? D::kLength
                              : isOneOf(key, {"RPSQ", "RESISTANCE"})                                                             ? D::kResistance
                              : key == "RHO"                                                                                     ? D::kResistivity
                                                                                                                                 : D::kScalar;
@@ -116,6 +116,10 @@ Result<ProcessConductor> buildConductor(const Field& layer, SyntaxKind kind, con
         model.set_resistive_only_etch(*value);
       else if (key == "CAPACITIVE_ONLY_ETCH")
         model.set_capacitive_only_etch(*value);
+      else if (key == "FILL_SPACING")
+        model.set_fill_spacing(*value);
+      else if (key == "SMIN")
+        model.set_min_spacing(*value);
     } else if (key == "RPSQ_VS_SI_WIDTH") {
       auto status = table1D(field, units, D::kLength, D::kResistance, model.get_sheet_resistance_by_width_table(), nullptr, true);
       if (!status)
@@ -194,7 +198,6 @@ Result<ProcessConductor> buildConductor(const Field& layer, SyntaxKind kind, con
     } else if (isOneOf(key, {"MINWIDTH",
                              "MINSPACE",
                              "WMIN",
-                             "SMIN",
                              "PITCH",
                              "HEIGHT",
                              "ABOVE",
@@ -205,7 +208,6 @@ Result<ProcessConductor> buildConductor(const Field& layer, SyntaxKind kind, con
                              "ILD_VS_WIDTH_AND_SPACING",
                              "T",
                              "CAP_DENSITY",
-                             "FILL_SPACING",
                              "FILL_WIDTH",
                              "FILL_TYPE",
                              "DROP_FACTOR",

@@ -24,18 +24,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
+#include "../../../feature/database/feature_icts.h"
 #include "CTSStatus.hh"
-
-namespace ecc_feature {
-struct CTSSummary;
-}  // namespace ecc_feature
 
 namespace icts {
 
 #define CTS_API_INST (icts::CTSAPI::getInst())
+
+struct CTSSummaryResult
+{
+  CTSStatus status;
+  ecc_feature::CTSSummary summary;
+
+  auto ok() const -> bool { return status.ok(); }
+};
 
 struct CTSTimingClock
 {
@@ -48,6 +54,14 @@ struct CTSTimingClock
   double max_insertion_latency_ns = 0.0;
   double mean_insertion_latency_ns = 0.0;
   bool target_met = false;
+};
+
+struct CTSClockTimingResult
+{
+  CTSStatus status;
+  std::vector<CTSTimingClock> clocks;
+
+  auto ok() const -> bool { return status.ok(); }
 };
 
 struct CTSClockGraphTimingState
@@ -111,6 +125,20 @@ struct CTSClockGraph
   std::vector<CTSClockNetwork> clocks;
 };
 
+struct CTSClockGraphResult
+{
+  CTSStatus status;
+  CTSClockGraph graph;
+
+  auto ok() const -> bool { return status.ok(); }
+};
+
+struct CTSStatusSnapshot
+{
+  CTSStatus status;
+  std::vector<std::string> init_diagnostics;
+};
+
 class CTSAPI
 {
  public:
@@ -129,11 +157,13 @@ class CTSAPI
   static auto destroyCTS() -> CTSStatus;
   static auto init(const std::string& config_file, const std::string& work_dir = "") -> CTSStatus;
   static auto lastStatus() -> CTSStatus;
+  static auto lastStatusSnapshot() -> CTSStatusSnapshot;
+  static auto initDiagnostics() -> std::vector<std::string>;
 
   // Feature API
-  static auto outputSummary() -> ecc_feature::CTSSummary;
-  static auto outputClockTiming() -> std::vector<CTSTimingClock>;
-  static auto outputClockGraph() -> CTSClockGraph;
+  static auto outputSummaryResult() -> CTSSummaryResult;
+  static auto outputClockTimingResult() -> CTSClockTimingResult;
+  static auto outputClockGraph() -> CTSClockGraphResult;
   CTSAPI(const CTSAPI& other) = delete;
   CTSAPI(CTSAPI&& other) = delete;
   auto operator=(const CTSAPI& other) -> CTSAPI& = delete;
@@ -144,8 +174,11 @@ class CTSAPI
   ~CTSAPI();
 
   auto setLastStatus(CTSStatus status) -> CTSStatus;
+  auto setLifecycleStatus(CTSStatus status) -> CTSStatus;
 
+  mutable std::mutex _status_mutex;
   CTSStatus _last_status;
+  std::vector<std::string> _init_diagnostics;
   bool _initialized = false;
 };
 

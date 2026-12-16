@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <mutex>
+
 #include "LogLevel.hpp"
 #include "RTHeader.hpp"
 
@@ -34,22 +36,31 @@ class Logger
   // function
   void openLogFileStream(const std::string& log_file_path)
   {
+    std::lock_guard lock(_output_mutex);
+    delete _log_file;
     _log_file_path = log_file_path;
     _log_file = new std::ofstream(_log_file_path);
   }
 
   void closeLogFileStream()
   {
+    std::lock_guard lock(_output_mutex);
     if (_log_file != nullptr) {
       _log_file->close();
       delete _log_file;
+      _log_file = nullptr;
     }
   }
 
   void printLogFilePath()
   {
-    if (!_log_file_path.empty()) {
-      info(Loc::current(), "The log file path is '", _log_file_path, "'!");
+    std::string path;
+    {
+      std::lock_guard lock(_output_mutex);
+      path = _log_file_path;
+    }
+    if (!path.empty()) {
+      info(Loc::current(), "The log file path is '", path, "'!");
     }
   }
 
@@ -83,6 +94,7 @@ class Logger
   // self
   static Logger* _log_instance;
   // config & database
+  std::mutex _output_mutex;
   std::string _log_file_path;
   std::ofstream* _log_file = nullptr;
   std::vector<std::string> _temp_log_list;
@@ -120,7 +132,10 @@ class Logger
     }
     const char* log_color_end = "\033[0m";
 
-    std::string file_name = std::filesystem::absolute(getString(location.file_name(), ":", location.line()));
+    std::string file_name = getString(location.file_name(), ":", location.line());
+    if (log_level == LogLevel::kError) {
+      file_name = std::filesystem::absolute(file_name).string();
+    }
     file_name.erase(remove(file_name.begin(), file_name.end(), '\"'), file_name.end());
     if (log_level != LogLevel::kError) {
       std::string::size_type pos = file_name.find_last_of('/') + 1;
@@ -133,6 +148,7 @@ class Logger
     std::string origin_log = getString(prefix, log_level_char, suffix, "] ", message, "\n");
     std::string color_log = getString(prefix, log_color_start, log_level_char, log_color_end, suffix, "] ", message, "\n");
 
+    std::lock_guard lock(_output_mutex);
     if (_log_file != nullptr) {
       if (!_temp_log_list.empty()) {
         for (std::string& temp_log : _temp_log_list) {
@@ -173,16 +189,13 @@ class Logger
 
   std::string getTimestamp()
   {
-    std::string timestamp;
-
-    time_t now = time(nullptr);
-    tm* t = localtime(&now);
-    char* buffer = new char[32];
-    strftime(buffer, 32, "%Y%m%d %H:%M:%S", t);
-    timestamp = buffer;
-    delete[] buffer;
-    buffer = nullptr;
-    return timestamp;
+    const time_t now = time(nullptr);
+    tm tm_buf{};
+    char buffer[32]{};
+    if (localtime_r(&now, &tm_buf)) {
+      strftime(buffer, sizeof(buffer), "%Y%m%d %H:%M:%S", &tm_buf);
+    }
+    return buffer;
   }
 
   std::string getCompressedBase62(uint64_t origin)

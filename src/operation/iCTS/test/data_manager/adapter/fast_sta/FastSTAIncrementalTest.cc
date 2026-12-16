@@ -21,8 +21,10 @@
  * @brief Incremental timing equivalence, batch rollback and scaling regressions.
  */
 
+#include <cmath>
 #include <cstddef>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -30,263 +32,305 @@
 #include <vector>
 
 #include "FastSTA.hh"
-#include "FastSTAClockSizingEdit.hh"
 #include "FastSTAClockTiming.hh"
-#include "FastSTAIncremental.hh"
+#include "FastSTAConstraints.hh"
+#include "FastSTADirtyRegion.hh"
+#include "FastSTADmpCeff.hh"
+#include "FastSTADriverResponseMemo.hh"
 #include "FastSTAPower.hh"
 #include "FastSTATiming.hh"
-#include "clock_state/FastSTAClockState.hh"
-#include "clock_state/FastSTAGraphImport.hh"
+#include "builder/FastSTAGraphImport.hh"
 #include "fixture/FastSTATestModel.hh"
 #include "gtest/gtest.h"
 #include "io/Wrapper.hh"
-#include "liberty/FastSTALibertyModel.hh"
+#include "liberty_model/FastSTACondition.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
+#include "state/FastSTAClockState.hh"
+#include "timing/FastSTAElectrical.hh"
 
 namespace icts_test {
 namespace {
 
-auto MakeScaleContext(std::size_t node_count) -> icts::FastStaContext
+TEST(FastSTATest, CompiledConditionSyntaxRetainsCurrentCaseFactsAndSwitchingPin)
 {
-  icts::FastStaContext context;
-  context.clock_name = "scale_clk";
-  context.clock_net_name = "scale_source_net";
-  context.clock_period_ns = 10.0;
-  context.root_input_slew_ns = 0.1;
-  context.liberty_cell_by_master["BUF_X1"] = MakeCell("BUF_X1", 0.20, 1.5, 0.01);
-  context.liberty_cell_by_master["BUF_X2"] = MakeCell("BUF_X2", 0.40, 2.5, 0.02);
+  std::unordered_map<std::string, bool> facts{{"A", true}, {"B", false}};
+  const auto lookup = [&](const std::string& name) -> std::optional<bool> {
+    const auto found = facts.find(name);
+    return found == facts.end() ? std::nullopt : std::optional<bool>{found->second};
+  };
+  using Value = icts::FastStaLogicValue;
+  EXPECT_EQ(icts::FastStaCondition::evaluate("A & B", lookup), Value::kZero);
+  facts["B"] = true;
+  EXPECT_EQ(icts::FastStaCondition::evaluate("A & B", lookup), Value::kOne);
+  facts.erase("A");
+  EXPECT_EQ(icts::FastStaCondition::evaluate("A & B", lookup), Value::kUnknown);
+  EXPECT_EQ(icts::FastStaCondition::isSensitized("A & B", "A", lookup), Value::kOne);
+  EXPECT_EQ(icts::FastStaCondition::isSensitized("A & B", "B", lookup), Value::kUnknown);
+  facts["B"] = false;
+  EXPECT_EQ(icts::FastStaCondition::isSensitized("A & B", "A", lookup), Value::kZero);
+  EXPECT_EQ(icts::FastStaCondition::evaluate("A &", lookup), Value::kInvalid);
+  facts["A"] = false;
+  EXPECT_EQ(icts::FastStaCondition::evaluate("A & B", lookup), Value::kZero);
+}
 
-  const auto buffer_count = (node_count - 2U) / 2U;
-  const auto buffer_input_id = [](std::size_t buffer_id) -> icts::FastStaNodeId { return 1U + 2U * buffer_id; };
-  const auto buffer_output_id = [](std::size_t buffer_id) -> icts::FastStaNodeId { return 2U + 2U * buffer_id; };
-  context.nodes.reserve(node_count);
-  context.nets.reserve(buffer_count + 1U);
-  context.node_id_by_name.reserve(node_count);
-  context.buffer_input_node_id_by_inst.reserve(buffer_count);
-  context.buffer_output_node_id_by_inst.reserve(buffer_count);
-  context.net_id_by_name.reserve(buffer_count + 1U);
+TEST(FastSTATest, ExactDriverMemoUsesModelValuesAndExactWaveKeysAcrossFrames)
+{
+  auto memo = std::make_shared<icts::FastStaDriverResponseMemo>();
+  auto cell = MakeCell("BUF_X1", 0.20, 1.5, 0.01);
+  cell.timing_arcs = {cell.timing_arc};
+  const auto original = cell;
+  const auto frame = memo->prepare({{cell.cell_master, cell}});
+  const icts::FastStaPiModel pi{.near_cap_pf = 0.01, .resistance_ohm = 20.0, .far_cap_pf = 0.03};
+  const auto cold = icts::FastStaDmpCeff::calcDriverTiming(cell, cell.timing_arcs.front(), pi, icts::FastStaTransition::kRise, 0.1);
+  ASSERT_TRUE(cold.valid);
+  EXPECT_EQ(frame.calculate(7U, cell, 0U, pi, icts::FastStaTransition::kRise, 0.1), cold);
+  EXPECT_EQ(memo->counters().hits, 0U);
+  const auto copied = cell;  // A new value-owned context must share the exact response.
+  const auto next = memo->prepare({{copied.cell_master, copied}});
+  EXPECT_EQ(next.calculate(7U, copied, 0U, pi, icts::FastStaTransition::kRise, 0.1), cold);
+  EXPECT_EQ(memo->counters().hits, 1U);
+  const auto nearby = std::nextafter(0.1, 1.0);
+  EXPECT_EQ(next.calculate(7U, copied, 0U, pi, icts::FastStaTransition::kRise, nearby),
+            icts::FastStaDmpCeff::calcDriverTiming(copied, copied.timing_arcs.front(), pi, icts::FastStaTransition::kRise, nearby));
+  EXPECT_EQ(memo->counters().hits, 1U);  // No rounding into a neighboring key.
+  auto changed_pi = pi;
+  changed_pi.resistance_ohm += 0.01;
+  EXPECT_EQ(next.calculate(7U, copied, 0U, changed_pi, icts::FastStaTransition::kRise, 0.1),
+            icts::FastStaDmpCeff::calcDriverTiming(copied, copied.timing_arcs.front(), changed_pi, icts::FastStaTransition::kRise, 0.1));
+  EXPECT_EQ(memo->counters().hits, 1U);
+  cell.output_threshold_rise -= 0.03;
+  cell.timing_arcs.front().delay_tables.front().values.front() += 0.05;
+  const auto changed = memo->prepare({{cell.cell_master, cell}});
+  const auto updated = icts::FastStaDmpCeff::calcDriverTiming(cell, cell.timing_arcs.front(), pi, icts::FastStaTransition::kRise, 0.1);
+  EXPECT_EQ(changed.calculate(7U, cell, 0U, pi, icts::FastStaTransition::kRise, 0.1), updated);
+  EXPECT_NE(updated, cold);
+  EXPECT_EQ(memo->counters().hits, 1U);
+  EXPECT_EQ(frame.calculate(7U, original, 0U, pi, icts::FastStaTransition::kRise, 0.1), cold);
+}
 
-  context.source_node_id = 0U;
-  context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kSource, "scale_source", "", "scale_source", "", {}, 0.0, icts::kInvalidFastStaNetId, {0U}));
-  context.node_id_by_name.emplace("scale_source", 0U);
-  for (std::size_t buffer_id = 0U; buffer_id < buffer_count; ++buffer_id) {
-    const auto inst_name = "scale_buf_" + std::to_string(buffer_id);
-    const auto input_name = inst_name + "/A";
-    const auto output_name = inst_name + "/Y";
-    const auto input_id = buffer_input_id(buffer_id);
-    const auto output_id = buffer_output_id(buffer_id);
-    const auto incoming_net_id = buffer_id == 0U ? 0U : (buffer_id - 1U) / 2U + 1U;
-    context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kBufferInput, input_name, inst_name, "A", "BUF_X1", {}, 0.20, incoming_net_id, {}));
-    context.nodes.push_back(
-        MakeNode(icts::FastStaNodeKind::kBufferOutput, output_name, inst_name, "Y", "BUF_X1", {}, 0.0, icts::kInvalidFastStaNetId, {buffer_id + 1U}));
-    context.node_id_by_name.emplace(input_name, input_id);
-    context.node_id_by_name.emplace(output_name, output_id);
-    context.buffer_input_node_id_by_inst.emplace(inst_name, input_id);
-    context.buffer_output_node_id_by_inst.emplace(inst_name, output_id);
+TEST(FastSTATest, ExactDriverMemoEvictionAndCompleteLogicRemainColdEquivalent)
+{
+  auto memo = std::make_shared<icts::FastStaDriverResponseMemo>();
+  auto cell = MakeCell("BUF_X1", 0.20, 1.5, 0.01);
+  cell.timing_arcs = {cell.timing_arc};
+  const auto frame = memo->prepare({{cell.cell_master, cell}});
+  const icts::FastStaPiModel pi{.near_cap_pf = 0.01, .resistance_ohm = 20.0, .far_cap_pf = 0.03};
+  for (const auto slew : {0.1, 0.2, 0.3, 0.4, 0.5, 0.1})
+    EXPECT_EQ(frame.calculate(7U, cell, 0U, pi, icts::FastStaTransition::kRise, slew),
+              icts::FastStaDmpCeff::calcDriverTiming(cell, cell.timing_arcs.front(), pi, icts::FastStaTransition::kRise, slew));
+  EXPECT_EQ(memo->counters().entries, 4U);
+  const auto make_context = []() -> icts::FastStaContext {
+    auto context = MakeClockAndLogicContext();
+    // The base fixture connects its launch directly to a cell arc. Add an
+    // actual RC net so this control exercises receiver waveform propagation.
+    const auto driver = context.timing_arcs.back().from_node_id;
+    const auto receiver = context.nodes.size();
+    const auto net_id = context.nets.size();
+    context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kBufferInput, "logic_input/A", "logic_input", "A", "BUF_X1", {}, 0.1, net_id, {}));
+    context.nodes.back().domain = icts::FastStaNodeDomain::kLogic;
+    context.node_id_by_name.emplace("logic_input/A", receiver);
+    context.nodes.at(driver).output_net_ids.push_back(net_id);
+    context.timing_arcs.back().from_node_id = receiver;
+    auto net = MakeNet("logic_wire", driver, {receiver}, 3.0,
+                       MakeParasitic({MakeRcNode("logic_wire@0", 0.01, 0.0, 0.01, 0.0, driver), MakeRcNode("logic_wire@1", 0.01, 0.1, 0.11, 0.0, receiver)},
+                                     {icts::FastStaRcEdge{.from = 0U, .to = 1U, .resistance_ohm = 100.0}}, 0U));
+    net.domain = icts::FastStaNetDomain::kLogic;
+    context.net_id_by_name.emplace(net.name, net_id);
+    context.nets.push_back(std::move(net));
+    return context;
+  };
+  auto cold = make_context();
+  ASSERT_TRUE(icts::FastStaTiming::update(cold));
+  auto first = make_context();
+  first.driver_response_memo = memo;
+  ASSERT_TRUE(icts::FastStaTiming::update(first));
+  EXPECT_TRUE(TimingStatesMatch(first, cold));
+  const auto before = memo->counters();
+  auto repeated = make_context();
+  repeated.driver_response_memo = memo;
+  ASSERT_TRUE(icts::FastStaTiming::update(repeated));
+  EXPECT_TRUE(TimingStatesMatch(repeated, cold));
+  EXPECT_GT(memo->counters().hits, before.hits);
+  EXPECT_GT(memo->counters().load_hits, before.load_hits);
+  repeated.root_input_slew_ns += 0.2;
+  auto changed_cold = repeated;
+  changed_cold.driver_response_memo.reset();
+  ASSERT_TRUE(icts::FastStaTiming::update(repeated));
+  ASSERT_TRUE(icts::FastStaTiming::update(changed_cold));
+  EXPECT_TRUE(TimingStatesMatch(repeated, changed_cold));
+  ASSERT_EQ(repeated.timing_relations.size(), changed_cold.timing_relations.size());
+  for (std::size_t i = 0U; i < repeated.timing_relations.size(); ++i) {
+    EXPECT_EQ(repeated.timing_relations[i].relation_id, changed_cold.timing_relations[i].relation_id);
+    EXPECT_DOUBLE_EQ(repeated.timing_relations[i].slack_ns, changed_cold.timing_relations[i].slack_ns);
   }
+  ASSERT_TRUE(icts::FastStaPower::update(repeated));
+  ASSERT_TRUE(icts::FastStaPower::update(changed_cold));
+  EXPECT_DOUBLE_EQ(repeated.power.total_power_w, changed_cold.power.total_power_w);
+}
 
-  const auto sink_node_id = context.nodes.size();
-  context.nodes.push_back(MakeNode(icts::FastStaNodeKind::kSink, "scale_sink/CLK", "scale_sink", "CLK", "", {}, 0.10, buffer_count, {}));
-  context.node_id_by_name.emplace("scale_sink/CLK", sink_node_id);
+TEST(FastSTATest, ExactLoadMemoVerifiesWaveformElmoreAndReceiverThresholdModel)
+{
+  icts::FastStaDriverResponseMemo memo;
+  auto cell = MakeCell("BUF_X1", 0.20, 1.5, 0.01);
+  cell.library_name = "driver_library";
+  cell.timing_arcs = {cell.timing_arc};
+  auto receiver = MakeCell("LOAD_X1", 0.20, 1.5, 0.01);
+  receiver.library_name = "receiver_library";
+  const auto frame = memo.prepare({{cell.cell_master, cell}, {receiver.cell_master, receiver}});
+  const icts::FastStaPiModel pi{.near_cap_pf = 0.01, .resistance_ohm = 20.0, .far_cap_pf = 0.03};
+  const auto waveform = frame.calculate(7U, cell, 0U, pi, icts::FastStaTransition::kRise, 0.1);
+  ASSERT_TRUE(waveform.valid);
+  const auto check = [&](const auto& view, const auto& wave, double elmore, const auto* load) -> void {
+    const auto expected = icts::FastStaDmpCeff::calcLoadDelaySlew(wave, elmore, load);
+    const auto actual = view.calculateLoad(7U, 8U, wave, elmore, load);
+    EXPECT_EQ(actual.valid, expected.valid);
+    EXPECT_DOUBLE_EQ(actual.wire_delay_ns, expected.wire_delay_ns);
+    EXPECT_DOUBLE_EQ(actual.load_slew_ns, expected.load_slew_ns);
+  };
+  check(frame, waveform, 0.03, &receiver);
+  EXPECT_EQ(memo.counters().load_hits, 0U);
+  check(frame, waveform, 0.03, &receiver);
+  EXPECT_EQ(memo.counters().load_hits, 1U);
+  check(frame, waveform, std::nextafter(0.03, 1.0), &receiver);
+  EXPECT_EQ(memo.counters().load_hits, 1U);
+  EXPECT_EQ(memo.counters().load_entries, 1U);  // RC changes replace this receiver's prior entry.
+  receiver.input_threshold_rise = 0.4;
+  receiver.slew_upper_threshold_rise = 0.8;
+  const auto changed = memo.prepare({{cell.cell_master, cell}, {receiver.cell_master, receiver}});
+  check(changed, waveform, 0.03, &receiver);
+  EXPECT_EQ(memo.counters().load_hits, 1U);
+  const auto changed_wave = changed.calculate(7U, cell, 0U, pi, icts::FastStaTransition::kRise, 0.2);
+  ASSERT_NE(changed_wave, waveform);
+  check(changed, changed_wave, 0.03, &receiver);
+  EXPECT_EQ(memo.counters().load_hits, 1U);
+  check(changed, changed_wave, 0.03, static_cast<const icts::FastStaLibertyCell*>(nullptr));
+  EXPECT_EQ(memo.counters().load_hits, 1U);
+}
 
-  context.nets.push_back(MakeNet("scale_source_net", 0U, {buffer_input_id(0U)}, 3.0));
-  context.net_id_by_name.emplace("scale_source_net", 0U);
-  for (std::size_t buffer_id = 0U; buffer_id < buffer_count; ++buffer_id) {
-    std::vector<icts::FastStaNodeId> load_node_ids;
-    const auto left_child = 2U * buffer_id + 1U;
-    const auto right_child = left_child + 1U;
-    if (left_child < buffer_count) {
-      load_node_ids.push_back(buffer_input_id(left_child));
+TEST(FastSTATest, ExactLoadMemoKeepsFiniteWaveHistoryAndRebuildsEvictedResponses)
+{
+  icts::FastStaDriverResponseMemo memo;
+  auto cell = MakeCell("BUF_X1", 0.20, 1.5, 0.01);
+  cell.timing_arcs = {cell.timing_arc};
+  const auto frame = memo.prepare({{cell.cell_master, cell}});
+  const icts::FastStaPiModel pi{.near_cap_pf = 0.01, .resistance_ohm = 20.0, .far_cap_pf = 0.03};
+  for (const auto slew : {0.1, 0.2, 0.3, 0.4, 0.5, 0.1}) {
+    const auto wave = frame.calculate(7U, cell, 0U, pi, icts::FastStaTransition::kRise, slew);
+    ASSERT_TRUE(wave.valid);
+    const auto expected = icts::FastStaDmpCeff::calcLoadDelaySlew(wave, 0.03, &cell);
+    const auto actual = frame.calculateLoad(7U, 8U, wave, 0.03, &cell);
+    EXPECT_EQ(actual.valid, expected.valid);
+    EXPECT_DOUBLE_EQ(actual.wire_delay_ns, expected.wire_delay_ns);
+    EXPECT_DOUBLE_EQ(actual.load_slew_ns, expected.load_slew_ns);
+  }
+  EXPECT_EQ(memo.counters().load_entries, 4U);
+}
+
+TEST(FastSTATest, CasePropagationSettlesReverseControlChainAndRebuildsChangedAssignments)
+{
+  auto context = MakeClockAndLogicContext();
+  constexpr std::size_t stages = 65U;
+  std::unordered_map<std::string, icts::FastStaNodeId> pins;
+  const auto append = [&](const std::string& inst, const std::string& port, const std::string& function) -> void {
+    auto node = MakeNode(icts::FastStaNodeKind::kSink, inst + "/" + port, inst, port, "", {}, 0.0, icts::kInvalidFastStaNetId, {});
+    node.domain = icts::FastStaNodeDomain::kLogic;
+    node.port_name = port;
+    node.logic_function = function;
+    const auto id = context.nodes.size();
+    pins.emplace(node.name, id);
+    context.node_id_by_name.emplace(node.name, id);
+    context.nodes.push_back(std::move(node));
+  };
+  // Place later stages first: correctness must not depend on storage order or
+  // on a fixed number of whole-graph sweeps through this control path.
+  for (auto stage = stages; stage > 0U; --stage) {
+    const auto inst = "control_" + std::to_string(stage - 1U);
+    append(inst, "A", "");
+    append(inst, "Y", "!A");
+  }
+  append("constant", "Y", "U | !U");
+  append("join", "A", "");
+  append("join", "B", "");
+  append("join", "Y", "A ^ B");
+  append("unknown", "Y", "U");
+  const auto connect = [&](const std::string& name, const std::string& from, const std::string& to) -> void {
+    icts::FastStaNet net;
+    net.name = name;
+    net.domain = icts::FastStaNetDomain::kLogic;
+    net.driver_node_id = pins.at(from);
+    net.load_node_ids = {pins.at(to)};
+    context.nets.push_back(std::move(net));
+  };
+  for (auto stage = stages - 1U; stage > 0U; --stage)
+    connect("control_net_" + std::to_string(stage), "control_" + std::to_string(stage - 1U) + "/Y", "control_" + std::to_string(stage) + "/A");
+  connect("join_from_chain", "control_64/Y", "join/A");
+  connect("join_from_constant", "constant/Y", "join/B");
+  for (const bool input : {false, true}) {
+    context.constraints.case_analyses
+        = {{.value = input ? icts::SdcCaseValue::kOne : icts::SdcCaseValue::kZero, .objects = {{icts::SdcObjectKind::kPin, "control_0/A"}}}};
+    const auto failure = icts::FastStaConstraints::prepare(context);
+    ASSERT_FALSE(failure.has_value()) << failure.value_or("");
+    for (std::size_t stage = 0U; stage < stages; ++stage) {
+      const bool expected = input != ((stage + 1U) % 2U != 0U);
+      EXPECT_EQ(context.nodes.at(pins.at("control_" + std::to_string(stage) + "/Y")).case_value, expected);
     }
-    if (right_child < buffer_count) {
-      load_node_ids.push_back(buffer_input_id(right_child));
+    EXPECT_EQ(context.nodes.at(pins.at("constant/Y")).case_value, true);
+    EXPECT_EQ(context.nodes.at(pins.at("join/Y")).case_value, input);
+    EXPECT_FALSE(context.nodes.at(pins.at("unknown/Y")).case_value.has_value());
+  }
+}
+
+TEST(FastSTATest, TopologyLaunchWaveformFilteringMatchesColdForUnchangedSlewAndCases)
+{
+  enum class Change
+  {
+    kUnchanged,
+    kSlew,
+    kCases
+  };
+  for (const auto change : {Change::kUnchanged, Change::kSlew, Change::kCases}) {
+    SCOPED_TRACE(static_cast<int>(change));
+    auto context = MakeClockAndLogicContext();
+    ASSERT_TRUE(icts::FastStaTiming::update(context)) << context.timing_summary.fallback_reason;
+    const auto previous = icts::FastStaTiming::captureLaunchClocks(context);
+    ASSERT_TRUE(previous.reusable);
+    if (change == Change::kSlew)
+      context.root_input_slew_ns += 0.2;
+    if (change == Change::kCases)
+      context.case_values["changed_control"] = true;
+    auto cold = context;
+    ASSERT_TRUE(icts::FastStaTiming::update(cold));
+    const icts::FastStaDirtyRegion region{.valid = true, .node_ids = {0U, 1U, 2U, 3U}, .net_ids = {0U, 1U}, .load_update_net_ids = {}, .start_node_ids = {}};
+    const auto prior_logic = context;
+    bool snapshot_called = false;
+    std::size_t journal_nodes = 0U;
+    const auto snapshot = [&](const std::vector<bool>& affected) -> void {
+      snapshot_called = true;
+      for (icts::FastStaNodeId id = 0U; id < context.nodes.size(); ++id) {
+        if (affected.at(id) && context.nodes.at(id).domain == icts::FastStaNodeDomain::kLogic) {
+          ++journal_nodes;
+          EXPECT_DOUBLE_EQ(context.nodes.at(id).timing.arrival_ns, prior_logic.nodes.at(id).timing.arrival_ns);
+          EXPECT_DOUBLE_EQ(context.nodes.at(id).timing.slew_ns, prior_logic.nodes.at(id).timing.slew_ns);
+        }
+      }
+    };
+    ASSERT_TRUE(icts::FastStaTiming::updateClockTopology(context, region, &previous, snapshot));
+    EXPECT_TRUE(snapshot_called);
+    EXPECT_EQ(journal_nodes, context.timing_summary.updated_logic_node_count);
+    EXPECT_TRUE(TimingStatesMatch(context, cold));
+    ASSERT_EQ(context.timing_relations.size(), cold.timing_relations.size());
+    for (std::size_t index = 0U; index < cold.timing_relations.size(); ++index) {
+      EXPECT_EQ(context.timing_relations[index].relation_id, cold.timing_relations[index].relation_id);
+      EXPECT_DOUBLE_EQ(context.timing_relations[index].slack_ns, cold.timing_relations[index].slack_ns);
     }
-    if (buffer_id + 1U == buffer_count) {
-      load_node_ids.push_back(sink_node_id);
-    }
-    const auto net_name = "scale_net_" + std::to_string(buffer_id);
-    context.nets.push_back(MakeNet(net_name, buffer_output_id(buffer_id), std::move(load_node_ids), 3.0));
-    context.net_id_by_name.emplace(net_name, buffer_id + 1U);
+    if (change == Change::kUnchanged)
+      EXPECT_EQ(context.timing_summary.updated_logic_node_count, 0U);
+    else
+      EXPECT_GT(context.timing_summary.updated_logic_node_count, 0U);
+    ASSERT_TRUE(icts::FastStaPower::update(context));
+    ASSERT_TRUE(icts::FastStaPower::update(cold));
+    EXPECT_DOUBLE_EQ(context.power.total_power_w, cold.power.total_power_w);
   }
-  return context;
-}
-
-auto MakeScaleChanges(std::size_t node_count) -> std::vector<icts::FastStaBufferMasterChange>
-{
-  const auto buffer_count = (node_count - 2U) / 2U;
-  const auto parent_buffer_id = buffer_count / 2U - 1U;
-  const auto left_child = 2U * parent_buffer_id + 1U;
-  const auto right_child = left_child + 1U;
-  return {
-      {.node_id = 1U + 2U * left_child, .cell_master = "BUF_X2"},
-      {.node_id = 1U + 2U * right_child, .cell_master = "BUF_X2"},
-  };
-}
-
-// A wide context has more chance of hiding an index that was not marked dirty than a three-level
-// fixture does, so the incremental result is compared against a full replay at scale.
-auto ScaleRoutesMatchFullReplay(const icts::FastStaContext& baseline_context, const std::vector<icts::FastStaBufferMasterChange>& changes) -> bool
-{
-  auto full_context = baseline_context;
-  const auto full_ok = icts::FastStaIncremental::changeBufferMasters(full_context, changes) && icts::FastStaTiming::update(full_context);
-
-  auto incremental_context = baseline_context;
-  const auto dirty_region = icts::FastStaIncremental::changeBufferMastersIncremental(incremental_context, changes);
-  const auto incremental_ok = dirty_region.has_value() && icts::FastStaTiming::updateRegion(incremental_context, dirty_region.value());
-
-  return full_ok && incremental_ok && TimingStatesMatch(full_context, incremental_context);
-}
-
-TEST(FastSTATest, IncrementalMasterChangeMatchesFullRecompute)
-{
-  auto incremental_context = MakeTwoLevelContext();
-  ASSERT_TRUE(icts::FastStaTiming::update(incremental_context));
-  ASSERT_TRUE(icts::FastStaPower::update(incremental_context));
-
-  auto full_context = incremental_context;
-
-  const auto dirty_region_opt = icts::FastStaIncremental::changeBufferMasterIncremental(incremental_context, 3U, "BUF_X2");
-  if (!dirty_region_opt.has_value()) {
-    ADD_FAILURE() << "Expected incremental dirty region.";
-    return;
-  }
-  const auto& dirty_region = *dirty_region_opt;
-  ASSERT_TRUE(dirty_region.valid);
-  EXPECT_EQ(dirty_region.start_node_id, 1U);
-  EXPECT_FALSE(dirty_region.net_ids.empty());
-
-  ASSERT_TRUE(icts::FastStaTiming::updateRegion(incremental_context, dirty_region));
-  ASSERT_TRUE(icts::FastStaPower::updateRegion(incremental_context, dirty_region));
-
-  ASSERT_TRUE(icts::FastStaIncremental::changeBufferMaster(full_context, 3U, "BUF_X2"));
-  ASSERT_TRUE(icts::FastStaTiming::update(full_context));
-  ASSERT_TRUE(icts::FastStaPower::update(full_context));
-
-  ASSERT_TRUE(incremental_context.skew.valid);
-  ASSERT_TRUE(full_context.skew.valid);
-  EXPECT_NEAR(incremental_context.nodes.at(3U).input_cap_pf, full_context.nodes.at(3U).input_cap_pf, 1e-12);
-  EXPECT_NEAR(incremental_context.nets.at(1U).load_cap_pf, full_context.nets.at(1U).load_cap_pf, 1e-12);
-  EXPECT_NEAR(incremental_context.nodes.at(5U).timing.arrival_ns, full_context.nodes.at(5U).timing.arrival_ns, 1e-12);
-  EXPECT_NEAR(incremental_context.nodes.at(5U).timing.slew_ns, full_context.nodes.at(5U).timing.slew_ns, 1e-12);
-  EXPECT_NEAR(incremental_context.power.switching_power_w, full_context.power.switching_power_w, 1e-18);
-  EXPECT_NEAR(incremental_context.power.internal_power_w, full_context.power.internal_power_w, 1e-18);
-  EXPECT_NEAR(incremental_context.power.leakage_power_w, full_context.power.leakage_power_w, 1e-18);
-  EXPECT_NEAR(incremental_context.power.area_um2, full_context.power.area_um2, 1e-12);
-}
-
-TEST(FastSTATest, BatchIncrementalMasterChangeAndRestoreMatchFullRecompute)
-{
-  auto original_context = MakeTwoLevelContext();
-  ASSERT_TRUE(icts::FastStaTiming::update(original_context));
-  auto incremental_context = original_context;
-  auto full_context = original_context;
-  const std::vector<icts::FastStaBufferMasterChange> changes{
-      {.node_id = 1U, .cell_master = "BUF_X2"},
-      {.node_id = 3U, .cell_master = "BUF_X2"},
-  };
-
-  ASSERT_TRUE(icts::FastStaIncremental::validateBufferMasterChanges(incremental_context, changes));
-  const auto changed_region = icts::FastStaIncremental::changeBufferMastersIncremental(incremental_context, changes);
-  if (!changed_region.has_value()) {
-    ADD_FAILURE() << "Expected a dirty region for the validated buffer-master batch.";
-    return;
-  }
-  ASSERT_TRUE(icts::FastStaTiming::updateRegion(incremental_context, *changed_region));
-  ASSERT_TRUE(icts::FastStaIncremental::changeBufferMasters(full_context, changes));
-  ASSERT_TRUE(icts::FastStaTiming::update(full_context));
-  EXPECT_TRUE(TimingStatesMatch(incremental_context, full_context));
-
-  const std::vector<icts::FastStaBufferMasterChange> restore{
-      {.node_id = 1U, .cell_master = "BUF_X1"},
-      {.node_id = 3U, .cell_master = "BUF_X1"},
-  };
-  ASSERT_TRUE(icts::FastStaIncremental::validateBufferMasterChanges(incremental_context, restore));
-  const auto restored_region = icts::FastStaIncremental::changeBufferMastersIncremental(incremental_context, restore);
-  if (!restored_region.has_value()) {
-    ADD_FAILURE() << "Expected a dirty region when restoring the original buffer masters.";
-    return;
-  }
-  ASSERT_TRUE(icts::FastStaTiming::updateRegion(incremental_context, *restored_region));
-  EXPECT_TRUE(TimingStatesMatch(incremental_context, original_context));
-}
-
-TEST(FastSTATest, MissingBufferPairIndexesFailClosedWithoutNameRecovery)
-{
-  auto context = MakeTwoLevelContext();
-  context.buffer_input_node_id_by_inst.clear();
-  context.buffer_output_node_id_by_inst.clear();
-  std::vector<std::string> original_masters;
-  original_masters.reserve(context.nodes.size());
-  for (const auto& node : context.nodes) {
-    original_masters.push_back(node.cell_master);
-  }
-  const std::vector<icts::FastStaBufferMasterChange> changes{
-      {.node_id = 2U, .cell_master = "BUF_X2"},
-      {.node_id = 3U, .cell_master = "BUF_X2"},
-  };
-
-  EXPECT_FALSE(icts::FastStaTiming::update(context));
-  EXPECT_FALSE(icts::FastStaPower::update(context));
-  EXPECT_FALSE(icts::FastStaIncremental::validateBufferMasterChanges(context, changes));
-  EXPECT_FALSE(icts::FastStaIncremental::changeBufferMastersIncremental(context, changes).has_value());
-  ASSERT_EQ(context.nodes.size(), original_masters.size());
-  for (std::size_t node_id = 0U; node_id < context.nodes.size(); ++node_id) {
-    EXPECT_EQ(context.nodes.at(node_id).cell_master, original_masters.at(node_id));
-  }
-}
-
-TEST(FastSTATest, BatchPrevalidationRejectsWholeChangeWithoutMutation)
-{
-  auto context = MakeTwoLevelContext();
-  ASSERT_TRUE(icts::FastStaTiming::update(context));
-  const auto original_context = context;
-  const std::vector<icts::FastStaBufferMasterChange> changes{
-      {.node_id = 1U, .cell_master = "BUF_X2"},
-      {.node_id = context.nodes.size(), .cell_master = "BUF_X2"},
-  };
-
-  EXPECT_FALSE(icts::FastStaIncremental::validateBufferMasterChanges(context, changes));
-  EXPECT_FALSE(icts::FastStaIncremental::changeBufferMastersIncremental(context, changes).has_value());
-  EXPECT_TRUE(TimingStatesMatch(context, original_context));
-}
-
-TEST(FastSTATest, BatchIncrementalAtScaleMatchesFullRecompute)
-{
-  constexpr std::size_t node_count = 10'000U;
-  auto baseline_context = MakeScaleContext(node_count);
-  ASSERT_EQ(baseline_context.nodes.size(), node_count);
-  ASSERT_TRUE(icts::FastStaTiming::update(baseline_context));
-
-  EXPECT_TRUE(ScaleRoutesMatchFullReplay(baseline_context, MakeScaleChanges(node_count)));
-}
-
-TEST(FastSTATest, DesignElectricalLimitsSurviveMasterSwitchesInBothDirections)
-{
-  auto context = MakeTwoLevelContext();
-  context.sdc_max_transition_ns = 0.2;
-  context.sdc_max_cap_pf = 0.4;
-  auto& loose = context.liberty_cell_by_master.at("BUF_X1");
-  loose.input_slew_limit_ns = 0.3;
-  loose.output_slew_limit_ns = 0.5;
-  loose.output_cap_limit_pf = 0.8;
-  auto& tight = context.liberty_cell_by_master.at("BUF_X2");
-  tight.input_slew_limit_ns = 0.05;
-  tight.output_slew_limit_ns = 0.07;
-  tight.output_cap_limit_pf = 0.1;
-  for (const auto* master : {"BUF_X2", "BUF_X1", "BUF_X2"}) {
-    const bool tighter = std::string(master) == "BUF_X2";
-    ASSERT_TRUE(icts::FastStaIncremental::changeBufferMaster(context, 3U, master));
-    EXPECT_DOUBLE_EQ(context.nodes.at(3U).max_slew_ns, tighter ? 0.05 : 0.2);
-    EXPECT_DOUBLE_EQ(context.nodes.at(4U).max_slew_ns, tighter ? 0.07 : 0.2);
-    EXPECT_DOUBLE_EQ(context.nets.at(2U).max_cap_pf, tighter ? 0.1 : 0.4);
-    EXPECT_EQ(context.nodes.at(3U).slew_limit_from_master, tighter);
-    EXPECT_EQ(context.nets.at(2U).cap_limit_from_master, tighter);
-  }
-  auto clone = context;
-  ASSERT_TRUE(icts::FastStaIncremental::changeBufferMaster(clone, 3U, "BUF_X1"));
-  EXPECT_DOUBLE_EQ(clone.nodes.at(3U).max_slew_ns, 0.2);
-  EXPECT_DOUBLE_EQ(context.nodes.at(3U).max_slew_ns, 0.05);
-  EXPECT_DOUBLE_EQ(clone.nets.at(2U).max_cap_pf, 0.4);
-  EXPECT_DOUBLE_EQ(context.nets.at(2U).max_cap_pf, 0.1);
 }
 
 TEST(FastSTATest, NativeDesignLimitsAlsoBoundImportedLogicPinsAndNets)
@@ -296,6 +340,8 @@ TEST(FastSTATest, NativeDesignLimitsAlsoBoundImportedLogicPinsAndNets)
   context.sdc_max_cap_pf = 0.4;
   context.liberty_cell_by_master.at("BUF_X1").output_cap_limit_pf = 0.1;
   icts::Wrapper wrapper;
+  context.wrapper = &wrapper;
+  context.electrical_limits = std::make_shared<icts::ScopedElectricalLimits>();
   icts::FastStaEnvironment environment{.wrapper = &wrapper, .max_fanout = 8};
   icts::WrapperTimingGraph graph;
   graph.status = icts::WrapperTimingGraphStatus::kComplete;
@@ -308,10 +354,10 @@ TEST(FastSTATest, NativeDesignLimitsAlsoBoundImportedLogicPinsAndNets)
   }
   std::string failure;
   ASSERT_TRUE(icts::fast_sta::AppendTimingGraph(environment, graph, context, failure)) << failure;
-  EXPECT_DOUBLE_EQ(context.nodes.at(1U).max_slew_ns, 0.2);
-  EXPECT_DOUBLE_EQ(context.nodes.at(3U).max_slew_ns, 0.05);
-  EXPECT_DOUBLE_EQ(context.nets.at(0U).max_cap_pf, 0.4);
-  EXPECT_DOUBLE_EQ(context.nets.at(1U).max_cap_pf, 0.1);
+  EXPECT_EQ(icts::fast_sta::ResolvePinSlewLimit(context, context.nodes.at(1U), {}, false, 0U).value, 0.2);
+  EXPECT_EQ(icts::fast_sta::ResolvePinSlewLimit(context, context.nodes.at(3U), {}, false, 0U).value, 0.05);
+  EXPECT_EQ(icts::fast_sta::ResolveNetCapLimit(context, context.nets.at(0U), {}, false, 0U).net.value, 0.4);
+  EXPECT_EQ(icts::fast_sta::ResolveNetCapLimit(context, context.nets.at(1U), {}, false, 0U).net.value, 0.1);
   EXPECT_DOUBLE_EQ(context.nets.at(1U).max_fanout, 8.0);
 }
 

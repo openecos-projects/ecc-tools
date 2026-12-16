@@ -6,6 +6,11 @@ tags
 
 
 bin
+# Local native extension dropped next to the package for in-tree imports.
+# CMake installs the real one into the wheel; never commit a host-specific
+# symlink or binary here.
+ecc_tools_bin/*.so
+ecc_tools_bin/*.pyd
 build
 catboost_info
 *.rpt

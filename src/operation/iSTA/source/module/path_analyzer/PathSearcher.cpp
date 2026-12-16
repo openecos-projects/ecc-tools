@@ -115,7 +115,11 @@ void PathSearcher::buildPathDiversionState(AnalysisType analysis_type, PathSourc
   Arc& diversion_arc = database.graph().arcs()[diversion_arc_idx];
   TransType sink_trans_type = path_trans_type_list[sink_idx];
   double diversion_arc_delay = _query.getDataArcDelay(diversion_arc, analysis_type, input_trans_type, sink_trans_type);
-  double arrival = _query.roundTime(source_path_state.get_arrival() + diversion_arc_delay);
+  const auto launch_arrival = _query.resolveDataArcLaunchArrival(diversion_arc, source_path_state, analysis_type, sink_trans_type, diversion_arc_delay);
+  if (!launch_arrival) {
+    return;
+  }
+  double arrival = _query.roundTime(*launch_arrival + diversion_arc_delay);
   std::string predecessor = diversion_arc.get_source_pin();
   TimingPathState* current_path_state = updateDiversionPathState(path_pin_name_list[sink_idx], analysis_type, source_type, sink_trans_type, source_path_state,
                                                                  predecessor, diversion_arc_idx, diversion_arc_delay, input_trans_type, arrival);
@@ -128,7 +132,11 @@ void PathSearcher::buildPathDiversionState(AnalysisType analysis_type, PathSourc
     TransType predecessor_trans_type = path_trans_type_list[path_idx - 1];
     TransType trans_type = path_trans_type_list[path_idx];
     double arc_delay = _query.getDataArcDelay(path_arc, analysis_type, predecessor_trans_type, trans_type);
-    arrival = _query.roundTime(arrival + arc_delay);
+    const auto path_launch = _query.resolveDataArcLaunchArrival(path_arc, *current_path_state, analysis_type, trans_type, arc_delay);
+    if (!path_launch) {
+      return;
+    }
+    arrival = _query.roundTime(*path_launch + arc_delay);
     std::string& path_predecessor = path_pin_name_list[path_idx - 1];
     current_path_state = updateDiversionPathState(path_pin_name_list[path_idx], analysis_type, source_type, trans_type, *current_path_state, path_predecessor,
                                                   path_arc_idx_list[path_idx - 1], arc_delay, predecessor_trans_type, arrival);

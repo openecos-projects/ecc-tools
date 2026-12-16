@@ -1,15 +1,18 @@
 add_library(
   icts_source_data_manager_design
+  ${ICTS_DATA_MANAGER_DESIGN}/CellPlacement.hh
   ${ICTS_DATA_MANAGER_DESIGN}/Clock.cc
   ${ICTS_DATA_MANAGER_DESIGN}/ClockDAG.cc
   ${ICTS_DATA_MANAGER_DESIGN}/ClockLayout.cc
   ${ICTS_DATA_MANAGER_DESIGN}/Design.cc
+  ${ICTS_DATA_MANAGER_DESIGN}/InstEditAuthority.cc
+  ${ICTS_DATA_MANAGER_DESIGN}/InstEditAuthorityReport.cc
 )
 
 target_link_libraries(
   icts_source_data_manager_design
   PUBLIC
-  icts_source_data_manager_spatial
+  icts_source_toolkit_geometry
   PRIVATE
   icts_source_data_manager_config
   icts_source_toolkit_logger

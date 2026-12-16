@@ -1,7 +1,6 @@
 #include "SpefParser.hh"
 
-#include <cctype>
-#include <cstdlib>
+#include <charconv>
 #include <utility>
 
 #include "SpefText.hh"
@@ -56,16 +55,19 @@ void ParserContext::finishHeader()
 
 void ParserContext::addNameMap(std::string index_name, std::string mapped_name)
 {
-  const std::size_t index = parseNameIndex(index_name);
+  const char* end = index_name.data() + index_name.size();
+  std::size_t index = 0;
+  const auto result = std::from_chars(index_name.data() + index_name.starts_with('*'), end, index);
+  if (result.ec != std::errc{} || result.ptr != end) {
+    setError("Invalid NAME_MAP index " + index_name);
+    return;
+  }
   exchange_.index_to_name_map[index] = mapped_name;
   exchange_.name_to_index_map[std::move(mapped_name)] = index;
 }
 
 void ParserContext::addPort(std::string name, ConnectionDirection direction, Coord coordinate)
 {
-  if (text::startsWithNameIndex(name)) {
-    name.erase(0, 1);
-  }
   exchange_.ports.push_back(PortEntry{std::move(name), direction, coordinate, false});
 }
 
@@ -389,14 +391,6 @@ void ParserContext::setError(std::string message)
   if (error_message_.empty()) {
     error_message_ = std::move(message);
   }
-}
-
-std::size_t ParserContext::parseNameIndex(const std::string& index_name)
-{
-  const std::size_t begin = index_name.front() == '*' ? 1 : 0;
-  const std::size_t end = index_name.find(':', begin);
-  return static_cast<std::size_t>(
-      std::strtoull(index_name.substr(begin, end - begin).c_str(), nullptr, 10));
 }
 
 }  // namespace spef

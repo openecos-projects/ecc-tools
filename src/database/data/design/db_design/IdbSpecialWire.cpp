@@ -33,12 +33,26 @@
 #include "IdbSpecialWire.h"
 
 #include <algorithm>
+#include <boost/polygon/polygon.hpp>
+#include <utility>
 
 namespace idb {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct IdbSpecialWireSegment::Placements
+{
+  std::vector<std::unique_ptr<IdbVia>> copies;
+  std::vector<IdbVia*> instances;
+};
+
+struct IdbSpecialWireSegment::PolygonData
+{
+  Polygon vertices;
+  std::vector<IdbRect> tiles;
+};
 
 IdbSpecialWireSegment::IdbSpecialWireSegment()
 {
@@ -117,7 +131,7 @@ IdbCoordinate<int32_t>* IdbSpecialWireSegment::add_flush_point(int32_t x, int32_
   return point;
 }
 
-std::optional<int32_t> IdbSpecialWireSegment::get_point_ext(IdbCoordinate<int32_t>* point)
+std::optional<int32_t> IdbSpecialWireSegment::get_point_ext(IdbCoordinate<int32_t>* point) const
 {
   auto iter = _point_ext_map.find(point);
   return iter == _point_ext_map.end() ? std::nullopt : std::optional<int32_t>(iter->second);
@@ -129,19 +143,138 @@ void IdbSpecialWireSegment::set_delta_rect(int32_t ll_x, int32_t ll_y, int32_t u
   _delta_rect = new IdbRect(ll_x, ll_y, ur_x, ur_y);
 }
 
+void IdbSpecialWireSegment::set_via(IdbVia* via)
+{
+  if (via != _via) {
+    delete release_via();
+    _via = via;
+  }
+}
+
+IdbVia* IdbSpecialWireSegment::release_via()
+{
+  _placements.reset();
+  _via_array = {};
+  return std::exchange(_via, nullptr);
+}
+
 IdbVia* IdbSpecialWireSegment::copy_via(IdbVia* via)
 {
-  if (via != nullptr) {
-    if (_via != nullptr) {
-      delete _via;
-    }
-
-    _via = via->clone();
-
-    return _via;
+  if (!via) {
+    return nullptr;
   }
+  set_via(via->clone());
+  return _via;
+}
 
-  return nullptr;
+std::span<IdbVia* const> IdbSpecialWireSegment::get_via_list() const
+{
+  if (_placements) {
+    return _placements->instances;
+  }
+  return {&_via, _via ? 1u : 0u};
+}
+
+bool IdbSpecialWireSegment::set_via_array(IdbViaArray array)
+{
+  const auto [nx, ny, dx, dy] = array;
+  // The pitch magnitude must also fit when a mirrored child is flattened.
+  if (!_via || nx < 1 || ny < 1 || dx == INT32_MIN || dy == INT32_MIN) {
+    return false;
+  }
+  const int64_t x = _via->get_coordinate()->get_x();
+  const int64_t y = _via->get_coordinate()->get_y();
+  // Validate the far corner before allocating any clones. STEP is in DEF
+  // coordinates, independent of the orientation of the via master.
+  if (!std::in_range<int32_t>(x + int64_t{nx - 1} * dx) || !std::in_range<int32_t>(y + int64_t{ny - 1} * dy)
+      || !std::in_range<uint32_t>(int64_t{nx} * ny)) {
+    return false;
+  }
+  std::unique_ptr<Placements> placements;
+  if (nx > 1 || ny > 1) {
+    placements = std::make_unique<Placements>();
+    const auto count = static_cast<size_t>(nx) * ny;
+    placements->instances.reserve(count);
+    placements->copies.reserve(count - 1);
+    placements->instances.push_back(_via);
+    for (int32_t iy = 0; iy < ny; ++iy) {
+      for (int32_t ix = (iy == 0 ? 1 : 0); ix < nx; ++ix) {
+        auto& via = placements->copies.emplace_back(_via->clone());
+        via->set_coordinate(static_cast<int32_t>(x + int64_t{ix} * dx), static_cast<int32_t>(y + int64_t{iy} * dy));
+        placements->instances.push_back(via.get());
+      }
+    }
+  }
+  _via_array = array;
+  _placements = std::move(placements);
+  return true;
+}
+
+int32_t IdbSpecialWireSegment::get_mask(size_t edge) const
+{
+  if (is_polygon()) {
+    edge = 0;
+  }
+  return edge < _masks.size() ? _masks[edge] : 0;
+}
+
+void IdbSpecialWireSegment::set_mask(int32_t mask, size_t edge)
+{
+  if (edge >= _masks.size()) {
+    if (mask == 0) {
+      return;
+    }
+    _masks.resize(edge + 1);
+  }
+  _masks[edge] = mask;
+}
+
+const IdbSpecialWireSegment::Polygon& IdbSpecialWireSegment::get_polygon() const
+{
+  static const Polygon empty;
+  return _polygon ? _polygon->vertices : empty;
+}
+
+void IdbSpecialWireSegment::set_polygon(Polygon points)
+{
+  namespace bp = boost::polygon;
+  _polygon.reset();
+  if (points.empty()) {
+    return;
+  }
+  _polygon = std::make_unique<PolygonData>();
+  _polygon->vertices = std::move(points);
+  const auto& vertices = _polygon->vertices;
+  auto lx = vertices.front().get_x(), hx = lx;
+  auto ly = vertices.front().get_y(), hy = ly;
+  bool orthogonal = true;
+  std::vector<bp::point_data<int32_t>> boundary;
+  const auto* prev = &vertices.back();
+  for (const auto& point : vertices) {
+    const auto x = point.get_x(), y = point.get_y();
+    lx = std::min(lx, x);
+    ly = std::min(ly, y);
+    hx = std::max(hx, x);
+    hy = std::max(hy, y);
+    orthogonal &= (prev->get_x() == x || prev->get_y() == y);
+    if (!(point == *prev)) {
+      boundary.emplace_back(x, y);
+    }
+    prev = &point;
+  }
+  if (orthogonal && boundary.size() >= 4) {
+    bp::polygon_90_data<int32_t> polygon;
+    bp::set_points(polygon, boundary.begin(), boundary.end());
+    std::vector<bp::rectangle_data<int32_t>> tiles;
+    bp::get_rectangles(tiles, polygon);
+    for (const auto& tile : tiles) {
+      _polygon->tiles.emplace_back(bp::xl(tile), bp::yl(tile), bp::xh(tile), bp::yh(tile));
+    }
+  }
+  if (_polygon->tiles.empty()) {
+    ECCLOG.warn(ecc::Loc::current(), "Nonorthogonal or degenerate SPECIALNETS POLYGON, using bounding box for rectangle consumers");
+    _polygon->tiles.emplace_back(lx, ly, hx, hy);
+  }
 }
 
 /// only copy segment information of stripe, not including via, point list
@@ -152,6 +285,7 @@ IdbSpecialWireSegment* IdbSpecialWireSegment::copy()
   }
 
   IdbSpecialWireSegment* segment_new = new IdbSpecialWireSegment();
+  segment_new->_masks = _masks;
   segment_new->_layer = _layer;
   segment_new->_route_width = _route_width;
   segment_new->_style = _style;
@@ -161,52 +295,61 @@ IdbSpecialWireSegment* IdbSpecialWireSegment::copy()
   return segment_new;
 }
 
-bool IdbSpecialWireSegment::set_bounding_box()
+int32_t IdbSpecialWireSegment::get_effective_width() const
 {
-  if (is_via() && _via != nullptr) {
-    IdbObject::set_bounding_box(_via->get_cut_bounding_box());
-    return true;
-  } else if (is_rect() && _delta_rect != nullptr) {
-    /// the delta rect of a special wire segment is in absolute coordinates
-    return IdbObject::set_bounding_box(_delta_rect->get_low_x(), _delta_rect->get_low_y(), _delta_rect->get_high_x(),
-                                       _delta_rect->get_high_y());
-  } else {
-    if (_point_list.size() >= 2) {
-      // ensure there are 2 point in a segment
-      //   IdbLayerRouting* routing_layer = dynamic_cast<IdbLayerRouting*>(_layer);
-      auto* routing_layer = dynamic_cast<IdbLayerRouting*>(_layer);
-      int32_t routing_width = _route_width > 0 ? _route_width : (routing_layer == nullptr ? 0 : routing_layer->get_width());
+  auto* layer = dynamic_cast<IdbLayerRouting*>(_layer);
+  return _route_width > 0 ? _route_width : (layer ? layer->get_width() : 0);
+}
 
-      IdbCoordinate<int32_t>* point_1 = get_point_start();
-      IdbCoordinate<int32_t>* point_2 = get_point_second();
-
-      int32_t ll_x = 0;
-      int32_t ll_y = 0;
-      int32_t ur_x = 0;
-      int32_t ur_y = 0;
-      if (point_1->get_y() == point_2->get_y()) {
-        // Horizontal: an absent ext keeps the legacy flush end at the point, an ext ends the metal exactly ext beyond it
-        IdbCoordinate<int32_t>* point_low = point_1->get_x() <= point_2->get_x() ? point_1 : point_2;
-        IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
-        ll_x = point_low->get_x() - get_point_ext(point_low).value_or(0);
-        ll_y = point_1->get_y() - routing_width / 2;
-        ur_x = point_high->get_x() + get_point_ext(point_high).value_or(0);
-        ur_y = ll_y + routing_width;
-      } else {
-        // Vertical
-        IdbCoordinate<int32_t>* point_low = point_1->get_y() <= point_2->get_y() ? point_1 : point_2;
-        IdbCoordinate<int32_t>* point_high = point_low == point_1 ? point_2 : point_1;
-        ll_x = point_1->get_x() - routing_width / 2;
-        ll_y = point_low->get_y() - get_point_ext(point_low).value_or(0);
-        ur_x = ll_x + routing_width;
-        ur_y = point_high->get_y() + get_point_ext(point_high).value_or(0);
-      }
-
-      return IdbObject::set_bounding_box(ll_x, ll_y, ur_x, ur_y);
+std::vector<IdbRect> IdbSpecialWireSegment::get_metal_rects() const
+{
+  if (_polygon) {
+    return _polygon->tiles;
+  }
+  std::vector<IdbRect> rects;
+  const auto width = get_effective_width();
+  for (size_t i = 1; i < _point_list.size(); ++i) {
+    auto* low = _point_list[i - 1];
+    auto* high = _point_list[i];
+    const bool horizontal = low->get_y() == high->get_y();
+    if (!horizontal && low->get_x() != high->get_x()) {
+      continue;
+    }
+    if (low->get_x() > high->get_x() || low->get_y() > high->get_y()) {
+      std::swap(low, high);
+    }
+    const int32_t start = get_point_ext(low).value_or(0);
+    const int32_t end = get_point_ext(high).value_or(0);
+    if (horizontal) {
+      const int32_t y = low->get_y() - width / 2;
+      rects.emplace_back(low->get_x() - start, y, high->get_x() + end, y + width);
     } else {
-      return IdbObject::set_bounding_box(0, 0, 0, 0);
+      const int32_t x = low->get_x() - width / 2;
+      rects.emplace_back(x, low->get_y() - start, x + width, high->get_y() + end);
     }
   }
+  if (_is_rect && _delta_rect) {
+    rects.push_back(*_delta_rect);
+  }
+  return rects;
+}
+
+bool IdbSpecialWireSegment::set_bounding_box()
+{
+  auto rects = get_metal_rects();
+  for (auto* via : get_via_list()) {
+    rects.push_back(via->get_cut_bounding_box());
+  }
+  if (rects.empty()) {
+    return IdbObject::set_bounding_box(0, 0, 0, 0);
+  }
+  auto box = rects.front();
+  for (const auto& rect : rects) {
+    box.set_rect(std::min(box.get_low_x(), rect.get_low_x()), std::min(box.get_low_y(), rect.get_low_y()),
+                 std::max(box.get_high_x(), rect.get_high_x()), std::max(box.get_high_y(), rect.get_high_y()));
+  }
+  IdbObject::set_bounding_box(box);
+  return true;
 }
 
 void IdbSpecialWireSegment::adjustStripe(IdbCoordinate<int32_t>* start, IdbCoordinate<int32_t>* end)
@@ -387,27 +530,13 @@ bool IdbSpecialWireSegment::is_vertical()
 
 int32_t IdbSpecialWireSegment::length()
 {
-  if (_point_list.size() == _POINT_MAX_) {
-    IdbCoordinate<int32_t>* pt1 = get_point_start();
-    IdbCoordinate<int32_t>* pt2 = get_point_second();
-
-    if (pt1->get_y() == pt2->get_y()) {
-      /// horizontal
-      return std::abs(pt1->get_x() - pt2->get_x());
-    } else if (pt1->get_x() == pt2->get_x()) {
-      /// vertical
-      return std::abs(pt1->get_y() - pt2->get_y());
-    } else {
-      ECCLOG.warn(ecc::Loc::current(), "[Idb Error} Net segment error.");
-    }
+  int64_t length = 0;
+  for (size_t i = 1; i < _point_list.size(); ++i) {
+    auto* a = _point_list[i - 1];
+    auto* b = _point_list[i];
+    length += std::abs(int64_t{a->get_x()} - b->get_x()) + std::abs(int64_t{a->get_y()} - b->get_y());
   }
-
-  if (is_via()) {
-    /// thickness
-    return 0;
-  }
-
-  return 0;
+  return static_cast<int32_t>(length);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -435,9 +564,7 @@ uint IdbSpecialWire::get_via_num()
 {
   uint number = 0;
   for (auto segment : _segment_list) {
-    if (segment->is_via()) {
-      number++;
-    }
+    number += segment->get_via_list().size();
   }
 
   return number;

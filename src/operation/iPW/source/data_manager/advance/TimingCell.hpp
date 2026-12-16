@@ -38,6 +38,8 @@ class TimingCell
   double get_nom_voltage() const { return _nom_voltage; }
   std::map<std::string, PowerSupply>& get_power_supplies() { return _power_supplies; }
   const std::map<std::string, PowerSupply>& get_power_supplies() const { return _power_supplies; }
+  std::set<std::string>& get_ground_pins() { return _ground_pins; }
+  const std::set<std::string>& get_ground_pins() const { return _ground_pins; }
   double get_cell_leakage_power() const { return _cell_leakage_power; }
   std::map<std::string, TimingCellPort>& get_port_map() { return _port_map; }
   std::vector<TimingCellArc>& get_cell_arc_list() { return _cell_arc_list; }
@@ -147,6 +149,7 @@ class TimingCell
   std::vector<TimingSequential> _sequentials;
   std::string _library_name;
   std::map<std::string, PowerSupply> _power_supplies;
+  std::set<std::string> _ground_pins;
   double _nom_voltage = 0.0;
   double _cell_leakage_power = 0.0;
   std::map<std::string, TimingCellPort> _port_map;

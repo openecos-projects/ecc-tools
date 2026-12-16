@@ -28,7 +28,7 @@
 namespace irt {
 
 #if 1  // astar
-enum class DRNodeState
+enum class DRNodeState : uint8_t
 {
   kNone = 0,
   kOpen = 1,
@@ -51,6 +51,13 @@ class DRNode : public LayerCoord
   OrientNetList get_orient_fixed_rect_list() const { return _fixed_rect_net_state.getOrientNetList(); }
   OrientNetList get_orient_routed_rect_list() const { return _routed_rect_net_state.getOrientNetList(); }
   uint8_t get_direction_mask() const { return _direction_mask; }
+  int16_t get_local_gcell_x() const { return _local_gcell_x; }
+  int16_t get_local_gcell_y() const { return _local_gcell_y; }
+  void set_local_gcell(int16_t local_gcell_x, int16_t local_gcell_y)
+  {
+    _local_gcell_x = local_gcell_x;
+    _local_gcell_y = local_gcell_y;
+  }
   // function
   static bool isNeighborOrientation(Orientation orientation) { return Orientation::kEast <= orientation && orientation <= Orientation::kBelow; }
   DRNode* getNeighborNode(Orientation orientation) const
@@ -85,7 +92,12 @@ class DRNode : public LayerCoord
   {
     return _routed_rect_net_state.getCost(net_idx, orientation, routed_rect_unit);
   }
-  double getViolationCost(Orientation orientation, double violation_unit) { return getViolationNumber(orientation) > 0 ? violation_unit : 0; }
+  double getViolationCost(Orientation orientation, double violation_unit)
+  {
+    constexpr int32_t kMaxViolationAccum = 6;
+    const int32_t count = getViolationNumber(orientation);
+    return count > 0 ? std::min(count, kMaxViolationAccum) * (0.25 * violation_unit) : 0.0;
+  }
   int32_t getViolationNumber(Orientation orientation) const
   {
     return isNeighborOrientation(orientation) ? _violation_number_list[getOrientationIdx(orientation)] : 0;
@@ -150,6 +162,8 @@ class DRNode : public LayerCoord
   uint8_t _on_track_direction_mask = 0;
 #endif
   uint8_t _neighbor_node_num = 0;
+  int16_t _local_gcell_x = 0;
+  int16_t _local_gcell_y = 0;
 #if 1  // astar
   int32_t _open_queue_idx = -1;
   DRNode* _parent_node = nullptr;

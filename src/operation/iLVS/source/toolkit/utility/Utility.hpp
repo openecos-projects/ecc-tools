@@ -64,31 +64,19 @@ class Utility
 
   static std::string formatSec(double sec)
   {
-    std::string sec_string;
-
-    int32_t integer_sec = static_cast<int32_t>(std::round(sec));
-    int32_t h = integer_sec / 3600;
-    int32_t m = (integer_sec % 3600) / 60;
-    int32_t s = (integer_sec % 3600) % 60;
-    char* buffer = new char[32];
-    sprintf(buffer, "%02d:%02d:%02d", h, m, s);
-    sec_string = buffer;
-    delete[] buffer;
-    buffer = nullptr;
-
-    return sec_string;
+    int64_t integer_sec = static_cast<int64_t>(std::llround(sec));
+    int64_t h = integer_sec / 3600;
+    int64_t m = (integer_sec % 3600) / 60;
+    int64_t s = (integer_sec % 3600) % 60;
+    char buffer[64] = {};
+    std::snprintf(buffer, sizeof(buffer), "%02lld:%02lld:%02lld", static_cast<long long>(h), static_cast<long long>(m), static_cast<long long>(s));
+    return std::string(buffer);
   }
   static std::string formatByTwoDecimalPlaces(double digit)
   {
-    std::string digit_string;
-
-    char* buffer = new char[32];
-    sprintf(buffer, "%02.2f", digit);
-    digit_string = buffer;
-    delete[] buffer;
-    buffer = nullptr;
-
-    return digit_string;
+    char buffer[64] = {};
+    std::snprintf(buffer, sizeof(buffer), "%02.2f", digit);
+    return std::string(buffer);
   }
   static std::string getIOName(const std::string& pin_name) { return "PIN/" + pin_name; }
   static std::string getInstancePinName(const std::string& instance_name, const std::string& pin_name) { return instance_name + "/" + pin_name; }
@@ -185,7 +173,13 @@ class Utility
 
 #if 1  // 文件工具函数
 
-  static void createDirByFile(std::string file_path) { createDir(dirname((char*) file_path.c_str())); }
+  static void createDirByFile(const std::string& file_path)
+  {
+    std::filesystem::path parent = std::filesystem::path(file_path).parent_path();
+    if (!parent.empty()) {
+      createDir(parent.string());
+    }
+  }
 
   static void createDir(std::string dir_path)
   {
@@ -209,6 +203,18 @@ class Utility
     }
   }
 
+  static void removeOutputFile(const std::filesystem::path& path)
+  {
+    std::error_code error;
+    if (std::filesystem::is_directory(std::filesystem::symlink_status(path, error))) {
+      LVSLOG.error(Loc::current(), "Output path is a directory: ", path.string());
+    }
+    std::filesystem::remove(path, error);
+    if (error) {
+      LVSLOG.error(Loc::current(), "Failed to remove output file '", path.string(), "': ", error.message());
+    }
+  }
+
   static std::string getSpaceByTabNum(int32_t tab_num)
   {
     std::string all = "";
@@ -227,6 +233,8 @@ class Utility
   {
     T* file = new T(file_path);
     if (!file->is_open()) {
+      delete file;
+      file = nullptr;
       LVSLOG.error(Loc::current(), "Failed to open file '", file_path, "'!");
     }
     return file;

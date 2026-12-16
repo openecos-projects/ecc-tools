@@ -40,7 +40,12 @@ struct WireGeometryInput
   double center;
   double width;
   std::vector<WireGeometrySpan> spans;
+  std::optional<std::size_t> owner;
 };
+inline bool sameWireOwner(const WireGeometryInput& a, const WireGeometryInput& b)
+{
+  return a.owner && b.owner && *a.owner == *b.owner;
+}
 struct EffectiveWireSegment
 {
   std::size_t source_span;

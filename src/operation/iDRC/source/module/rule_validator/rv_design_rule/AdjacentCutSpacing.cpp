@@ -24,6 +24,9 @@ void RuleValidator::verifyAdjacentCutSpacing(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
 
   for (const auto& [cut_layer_idx, cut_layer_data] : layer_data) {
+    if (!rv_cluster.checksCutLayer(cut_layer_idx, false)) {
+      continue;
+    }
     if (cut_layer_data.cut_pool.empty()) {
       continue;
     }
@@ -97,7 +100,7 @@ void RuleValidator::verifyAdjacentCutSpacing(RVCluster& rv_cluster)
       violation.set_layer_idx(routing_layer_idx);
       violation.set_rect(cut_rect);
       violation.set_required_size(adj_cut_rule.cut_spacing);
-      rv_cluster.get_violation_list().push_back(std::move(violation));
+      rv_cluster.cutViolations(cut_layer_idx, false).push_back(std::move(violation));
     }
   }
 }

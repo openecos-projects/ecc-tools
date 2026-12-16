@@ -84,6 +84,7 @@ void JsonTextWriter::flush()
 
 bool JsonTextWriter::begin(int i)
 {
+  _next_struct = 0;
   _has_data_entry = false;
   // <stream format>
   (*_stream) <<"{"<< std::endl;
@@ -293,83 +294,37 @@ extern std::map<std::string, int> activated_layers;
 std::vector<std::string> layer_temp;
 void JsonTextWriter::writeStruct(int i)
 {
-  static int t = 0,diearea=0;
-  std::string indent(4*i, ' ');
-  std::string indent2(4*(i+1), ' ');
-  std::string indent3(4*(i+2), ' ');
-  size_t structListSize = _data->get_struct_list().size();
-    // ECCLOG.info(ecc::Loc::current(), "Struct num: ", structListSize);
-  
-  for (size_t k = 0; t < structListSize;) {
-    JsonStruct* str = _data->get_struct_list()[t++];
-    myHash_temp[str->get_name()]=t-1;
-
-
-  if(t==1){
-    (*_stream) <<indent<< "\"version\" : \""<<dynamic_cast<JsonText*>(str->get_element_list()[0])->str<<"\"," << std::endl;
-    flush();
-    return;
-  }
-  else if(t==2){
-    (*_stream) <<indent<< "\"design name\" : \""<<dynamic_cast<JsonText*>(str->get_element_list()[0])->str<<"\"," << std::endl;
-    flush();
-    return;
-  }
-  else if(t==3){
-    // (*_stream) <<indent<< "\"pins\" : \"\"," << std::endl;
-    flush();
-    return;
-  }
-  else if(t==4){
-    (*_stream) <<indent<< "\"data\" : [" << std::endl;
-    // return;
-  }
-  // else if(t==4){
-    // (*_stream) <<indent<< "\"fills\" : \"\"," << std::endl;
-    // return;
-  // }
-  // else if(t==5){
-  //   (*_stream) <<indent<< "\"special_net\" : \"\"," << std::endl;
-  //   // (*_stream) <<indent<< "\"special_net\" : \""<<dynamic_cast<JsonText*>(str->get_element_list()[0])->str<<"\"," << std::endl;
-  //   t++;
-  //   return;
-  // }
-  // else if(t==6){
-  //   // (*_stream) <<indent<< "\"net\" : \""<<dynamic_cast<JsonText*>(str->get_element_list()[0])->str<<"\"," << std::endl;
-  //   (*_stream) <<indent<< "\"net\" : \"\"," << std::endl;
-  //   t++;
-  //   return;
-  // }
-
-  
-
-    // <structure>
+  const std::string indent(4 * i, ' ');
+  const std::string children_indent(4 * (i + 2), ' ');
+  const auto& structures = _data->get_struct_list();
+  while (_next_struct < structures.size()) {
+    JsonStruct* str = structures[_next_struct++];
+    myHash_temp[str->get_name()] = static_cast<int>(_next_struct - 1);
+    // Only the version and design name are metadata. The first data group
+    // contains the top-level pins, including DEF pins without a PORT block.
+    if (_next_struct <= 2) {
+      const char* key = _next_struct == 1 ? "version" : "design name";
+      (*_stream) << indent << "\"" << key << "\" : \"" << dynamic_cast<JsonText*>(str->get_element_list()[0])->str << "\",\n";
+      continue;
+    }
+    if (_next_struct == 3) {
+      (*_stream) << indent << "\"data\" : [\n";
+    }
     if (_has_data_entry) {
       (*_stream) << ",\n";
     }
-    write_bgnstr(str, i+1);
+    write_bgnstr(str, i + 1);
     write_strname(str, i + 2);
-
-    auto element_list = str->get_element_list();
-
-    temp=0;
-    for (size_t j = 0; j < element_list.size(); j++) {
-      // if(j!=0 )//&& activated_layers.find(layer_temp[element_list[j]->layer])!=activated_layers.end())
-        // (*_stream) << ",\n";
-      write_struct_element(element_list[j], i+2,temp!=0);
-
-      // if (j != element_list.size() - 1) {
-      // }
+    temp = 0;
+    for (auto* element : str->get_element_list()) {
+      write_struct_element(element, i + 2, temp != 0);
     }
-    // if(element_list.size()>1)
-      (*_stream) <<std::endl<<indent3<<"]";
-    write_endstr(i+1,0);
+    (*_stream) << '\n' << children_indent << "]";
+    write_endstr(i + 1, 0);
     _has_data_entry = true;
   }
-  /// @brief clear
   flush();
 }
-
 
 void JsonTextWriter::write_sref_expension(int i,int num)
 {
@@ -564,7 +519,7 @@ void JsonTextWriter::write_boundary(JsonBoundary* e,int i,bool out) const
     std::string indent(4*i, ' ');
     std::string indent2(4*(i+1), ' ');
     (*_stream) <<indent<< "{\n";
-    (*_stream) <<indent2<< "\"boundary\" : \"boundary\",\n";
+    (*_stream) << indent2 << "\"type\" : \"boundary\",\n";
     (*_stream) <<indent2<< "\"datatype\" : \"" << e->data_type <<"\",\n";
     write_elflags(e,i+1);
     write_plex(e,i+1);
@@ -759,6 +714,9 @@ void JsonTextWriter::write_property(JsonElemBase* e,int i) const
   if (!e)
     return;
 
+  if (e->get_mask() > 0) {
+    (*_stream) << std::string(4 * i, ' ') << "\"mask\" : " << e->get_mask() << ",\n";
+  }
   for (const auto& [attr, value] : e->get_property_map()) {
     if (attr < 0)
       continue;

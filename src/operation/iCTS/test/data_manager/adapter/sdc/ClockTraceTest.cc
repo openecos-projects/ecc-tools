@@ -402,6 +402,64 @@ TEST_F(ClockTraceFixtureInterface, ClockGateLatchAndMacroAreTerminalWhileAnUnpin
   EXPECT_EQ(findRecord(build, "clk", "mux_leaf", "trace_stop"), nullptr);
 }
 
+TEST_F(ClockTraceFixtureInterface, CaseSelectedMuxTracesTheInvertedInputAndDoesNotClaimOrdinaryGates)
+{
+  auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
+  auto* inverter_master = addMaster("INV_X1", {{"A"}, {"Y", idb::IdbConnectDirection::kOutput}}, LogicKind::kInverter);
+  auto* sink_master = addMaster("DFF_X1", {{"CK", idb::IdbConnectDirection::kInput, idb::IdbConnectType::kClock, true}});
+  auto* source = addInst("source", source_master);
+  auto* mode_source = addInst("mode_source", source_master);
+  auto* inverter = addInst("inv", inverter_master);
+  auto* direct_sink = addInst("direct_sink", sink_master, true);
+  auto* root = connect("root", {pin(source, "Y"), pin(inverter, "A"), pin(direct_sink, "CK")});
+  auto* mode = connect("mode", {pin(mode_source, "Y")});
+
+  const auto set_function = [&](const std::string& master, const char* function) -> void {
+    auto* port = _lib_cells.at(master)->get_cell_port_or_port_bus("Y");
+    port->set_func_expr(liberty_convert_expr(liberty_parse_expr(function)));
+    port->set_func_expr_str(function);
+  };
+  auto* mux_master = addMaster("MUX", {{"A"}, {"B"}, {"S"}, {"Y", idb::IdbConnectDirection::kOutput}});
+  set_function("MUX", "(A & !S) | (B & S)");
+  auto* mux = addInst("mux", mux_master);
+  auto* inverted_sink = addInst("inverted_sink", sink_master, true);
+  EXPECT_TRUE(_design.connectPinToNet(pin(mux, "B"), root));
+  EXPECT_TRUE(_design.connectPinToNet(pin(mux, "S"), mode));
+  connect("inverted", {pin(inverter, "Y"), pin(mux, "A")});
+  connect("mux_leaf", {pin(mux, "Y"), pin(inverted_sink, "CK")});
+
+  for (const auto& [name, function] : {std::pair{"and", "A & S"}, std::pair{"nand", "!(A & S)"}, std::pair{"xor", "A ^ S"}}) {
+    auto* master = addMaster(name, {{"A"}, {"S"}, {"Y", idb::IdbConnectDirection::kOutput}});
+    set_function(name, function);
+    auto* gate = addInst(name, master);
+    auto* sink = addInst(std::string(name) + "_sink", sink_master, true);
+    EXPECT_TRUE(_design.connectPinToNet(pin(gate, "A"), root));
+    EXPECT_TRUE(_design.connectPinToNet(pin(gate, "S"), mode));
+    connect(std::string(name) + "_leaf", {pin(gate, "Y"), pin(sink, "CK")});
+  }
+
+  auto data = clockData({primaryClock("clk", "root")});
+  for (const auto value : {icts::SdcCaseValue::kZero, icts::SdcCaseValue::kOne}) {
+    // A case on the actual driver constrains all of this net's selectors.
+    data.case_analyses = {{.value = value, .objects = {{.kind = icts::SdcObjectKind::kPin, .name = "mode_source/Y"}}}};
+    const auto build = trace(data);
+    ASSERT_TRUE(build.ok());
+    const auto* accepted = findRecord(build, "clk", "mux_leaf", "accepted");
+    ASSERT_NE(accepted, nullptr);
+    const bool inverted = value == icts::SdcCaseValue::kZero;
+    ASSERT_EQ(accepted->propagation_steps.size(), inverted ? 2U : 1U);
+    if (inverted) {
+      EXPECT_EQ(accepted->propagation_steps.front().kind, icts::ClockTracePropagationKind::kInverter);
+    }
+    const auto& step = accepted->propagation_steps.back();
+    EXPECT_EQ(step.input_pin_name, inverted ? "A" : "B");
+    EXPECT_EQ(step.kind, icts::ClockTracePropagationKind::kModeSelectedMux);
+    for (const auto* name : {"and_leaf", "nand_leaf", "xor_leaf"}) {
+      EXPECT_EQ(findRecord(build, "clk", name, "accepted"), nullptr) << name;
+    }
+  }
+}
+
 TEST_F(ClockTraceFixtureInterface, LibertyClockGateArcCrossesMisdeclaredLefOutput)
 {
   auto* source_master = addMaster("CLK_SOURCE", {{"Y", idb::IdbConnectDirection::kOutput}});
