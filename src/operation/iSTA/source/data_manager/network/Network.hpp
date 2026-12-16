@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -36,8 +37,9 @@ class Network
   const std::string& name() const { return _name; }
   std::map<std::string, Instance>& instances() { return _instances; }
   const std::map<std::string, Instance>& instances() const { return _instances; }
-  std::map<std::string, Pin>& pins() { return _pins; }
-  const std::map<std::string, Pin>& pins() const { return _pins; }
+  using PinMap = std::map<std::string, Pin, std::less<>>;
+  PinMap& pins() { return _pins; }
+  const PinMap& pins() const { return _pins; }
   std::map<std::string, Net>& nets() { return _nets; }
   const std::map<std::string, Net>& nets() const { return _nets; }
   std::map<std::string, HierarchyPin>& hierarchyPins() { return _hierarchy_pins; }
@@ -69,7 +71,7 @@ class Network
   std::unordered_map<std::string, std::vector<std::string>> _pin_nets;
   std::string _name;
   std::map<std::string, Instance> _instances;
-  std::map<std::string, Pin> _pins;
+  PinMap _pins;
   std::map<std::string, Net> _nets;
   std::map<std::string, HierarchyPin> _hierarchy_pins;
   std::unordered_map<std::string, size_t> _hierarchy_indices;

@@ -98,6 +98,11 @@ target_link_libraries(test_ista_path_groups PRIVATE ista_path_analyzer)
 add_test(NAME ista_path_groups COMMAND test_ista_path_groups)
 set_tests_properties(ista_path_groups PROPERTIES TIMEOUT 30)
 
+add_executable(test_ista_pin_lookup EXCLUDE_FROM_ALL pin_lookup_test.cpp)
+target_link_libraries(test_ista_pin_lookup PRIVATE ista_data_propagator)
+add_test(NAME ista_pin_lookup COMMAND test_ista_pin_lookup)
+set_tests_properties(ista_pin_lookup PROPERTIES TIMEOUT 30)
+
 add_executable(test_ista_search EXCLUDE_FROM_ALL search_test.cpp)
 target_link_libraries(test_ista_search PRIVATE ista_path_analyzer ista_required_propagator ista_delay_calculator ista_sdc)
 add_test(NAME ista_search COMMAND test_ista_search)
