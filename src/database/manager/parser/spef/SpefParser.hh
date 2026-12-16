@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -89,12 +90,23 @@ struct LayerMapEntry
   std::string raw_info;
 };
 
+// Structural escapes stay in the expanded string. Keep the map boundary too,
+// so a delimiter in an identifier cannot be confused with the pin suffix.
+struct NameOrigin
+{
+  std::uint32_t mapped_prefix_length = 0;
+  // One-based index in Exchange::literal_prefixes. Zero for ordinary names.
+  std::uint32_t literal_prefix_id = 0;
+  static constexpr std::uint32_t kUnresolved = UINT32_MAX;
+};
+
 struct PortEntry
 {
   std::string name;
   ConnectionDirection direction = ConnectionDirection::kUninitialized;
   Coord coordinate;
   bool physical = false;
+  NameOrigin origin{};
 };
 
 struct ConnEntry
@@ -110,6 +122,7 @@ struct ConnEntry
   Coord ll_coordinate;
   Coord ur_coordinate;
   GeometryAttr geometry;
+  NameOrigin origin{};
 };
 
 struct ResCap
@@ -120,6 +133,8 @@ struct ResCap
   ParValue value;
   GeometryAttr geometry;
   std::size_t index = 0;
+  NameOrigin node1_origin{};
+  NameOrigin node2_origin{};
 };
 
 struct Net
@@ -133,6 +148,7 @@ struct Net
   std::vector<ResCap> caps;
   std::vector<ResCap> ress;
   std::vector<ResCap> inductances;
+  NameOrigin origin{};
 };
 
 struct ReducedLoad
@@ -174,6 +190,10 @@ struct Exchange
   std::vector<PortEntry> ports;
   std::vector<Net> nets;
   std::vector<ReducedNet> reduced_nets;
+  // Only map entries that quote identifier characters need a second spelling.
+  // Share it across all references, including both endpoints of CAP and RES.
+  std::vector<std::string> literal_prefixes;
+  bool names_expanded = false;
 };
 
 #define FOREACH_SPEF_NET(spef_file, spef_net) \
@@ -253,8 +273,6 @@ class ParserContext
   const std::string& errorMessage() const { return error_message_; }
 
  private:
-  static std::size_t parseNameIndex(const std::string& index_name);
-
   Exchange exchange_;
   SectionType current_section_ = SectionType::kHeader;
   Net current_net_;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -118,6 +119,47 @@ int main()
     for (const auto& row : snapshot.sparse.checks)
       selected.push_back(row.endpoint_arc);
     require(selected == std::vector<int32_t>(4, expected), "check lookup lost exact identity or first-duplicate semantics");
+  }
+  auto missing = original;
+  missing.timing_check_arcs.clear();
+  SparseTimingExportAdapter::compileModel(missing);
+  require(std::find(missing.sparse.unsupported.begin(), missing.sparse.unsupported.end(), "missing max check LUT at ff:D") != missing.sparse.unsupported.end(),
+          "a missing Liberty setup LUT must still be reported");
+
+  auto& out = database.network().pins()["out"];
+  out.set_full_name("out");
+  out.set_pin_name("out");
+  out.set_is_port(true);
+  out.set_direction(PinDirection::kOutput);
+  database.graph().endpoints().push_back("out");
+  auto& path = database.graph().points()["out"].get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["data"];
+  path.set_path_state_tag("data");
+  path.set_start_point("in");
+  path.set_clock_name("launch");
+  path.set_launch_clock_trans_type(TransType::kRise);
+  path.set_trans_type(TransType::kRise);
+  path.set_arrival(3);
+  database.sdc().get_clock_map().at("capture").set_is_propagated(true);
+  capture.get_clock_state("capture").waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 1.25;
+  TimingIoDelay delay;
+  delay.set_clock_name("capture");
+  delay.set_clock_trans_type(TransType::kRise);
+  delay.set_reference_pin("ff:CK");
+  delay.set_analysis_type(AnalysisType::kMax);
+  delay.set_trans_type(TransType::kRise);
+  for (double value : {2.0, 0.0}) {
+    delay.set_delay(value);
+    database.sdc().get_port_constraint_map()["out"].set_output_delays({delay}, false);
+    for (auto compile : {SparseTimingExportAdapter::compile, SparseTimingExportAdapter::compileModel}) {
+      auto snapshot = TimingDataExporter::exportData(database, STADM.getConfig());
+      compile(snapshot);
+      require(snapshot.sparse.unsupported.empty(), snapshot.sparse.unsupported.empty() ? "" : snapshot.sparse.unsupported.front());
+      const auto& view = snapshot.sparse;
+      const auto row = std::find_if(view.checks.begin(), view.checks.end(), [&](const auto& entry) { return view.states.at(entry.state).pin == "out"; });
+      require(row != view.checks.end() && row->valid && row->endpoint_arc == -1 && row->check_coefficient == 0, "expected output delay without a Liberty LUT");
+      const double expected_ps = (10 + 1.25 - value) * snapshot.time_unit_ps;
+      require(row->reference_required_ps == expected_ps && row->intercept_ps == expected_ps, "lost reference pin arrival or output delay");
+    }
   }
   DataManager::destroyInst();
   Logger::destroyInst();

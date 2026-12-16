@@ -45,40 +45,36 @@ bool RouteDataBuilder::buildRouteData()
   for (IdbNet* net : net_list->get_net_list()) {
     auto pin_list = net->get_instance_pin_list();
 
-    for (IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
-      for (IdbRegularWireSegment* segment : wire->get_segment_list()) {
-        if (segment->is_via()) {
-          for (auto via : segment->get_via_list()) {
-            for (auto pin : pin_list->get_pin_list()) {
-              if (is_pa(pin, via)) {
-                auto instance = pin->get_instance();
-                auto cell_master_name = instance->get_cell_master()->get_name();
-                auto term_name = pin->get_term_name();
-                CellMasterPA pa;
-                pa.name = cell_master_name;
+    net->for_each_segment([&](auto* segment) {
+      for (auto* via : segment->get_via_list()) {
+        for (auto pin : pin_list->get_pin_list()) {
+          if (is_pa(pin, via)) {
+            auto instance = pin->get_instance();
+            auto cell_master_name = instance->get_cell_master()->get_name();
+            auto term_name = pin->get_term_name();
+            CellMasterPA pa;
+            pa.name = cell_master_name;
 
-                TermPA& term_pa = find_cell_term_pa(cell_master_name, term_name);
-                DbPinAccess pa_db;
+            TermPA& term_pa = find_cell_term_pa(cell_master_name, term_name);
+            DbPinAccess pa_db;
 
-                IdbOrientTransform db_transform(instance->get_orient(), instance->get_coordinate(),
-                                                instance->get_cell_master()->get_width(), instance->get_cell_master()->get_height());
+            IdbOrientTransform db_transform(instance->get_orient(), instance->get_coordinate(), instance->get_cell_master()->get_width(),
+                                            instance->get_cell_master()->get_height());
 
-                auto pa_coord = new IdbCoordinate<int32_t>(via->get_coordinate()->get_x(), via->get_coordinate()->get_y());
-                db_transform.cellMasterCoordinate(pa_coord);
+            auto pa_coord = new IdbCoordinate<int32_t>(via->get_coordinate()->get_x(), via->get_coordinate()->get_y());
+            db_transform.cellMasterCoordinate(pa_coord);
 
-                pa_db.layer = via->get_bottom_layer_shape().get_layer()->get_name();
-                pa_db.x = pa_coord->get_x();
-                pa_db.y = pa_coord->get_y();
+            pa_db.layer = via->get_bottom_layer_shape().get_layer()->get_name();
+            pa_db.x = pa_coord->get_x();
+            pa_db.y = pa_coord->get_y();
 
-                delete pa_coord;
+            delete pa_coord;
 
-                add_term_pa(term_pa, pa_db);
-              }
-            }
+            add_term_pa(term_pa, pa_db);
           }
         }
       }
-    }
+    });
   }
 
   return true;

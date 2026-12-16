@@ -49,6 +49,7 @@ class GeometryEditSession
   void reset();
 
   bool initialized() const { return _initialized; }
+  bool initialized_for(idb::IdbDesign& design) const { return _initialized && _design == &design; }
   GeometryStore& store() { return _store; }
   const GeometryStore& store() const { return _store; }
 

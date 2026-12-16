@@ -1,14 +1,32 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
+
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "Fixtures.hpp"
 #include "PDNGenerator.hpp"
 #include "idm.h"
-#include "test_pdn_fixtures.hpp"
 
 namespace ifp {
+
+namespace {
 
 bool testIOCoreStraightOnly(const std::string& directory)
 {
@@ -30,16 +48,21 @@ bool testIOCoreStraightOnly(const std::string& directory)
     kBlocked,
     kOffset,
     kOutsideCore,
+    kTwoPorts,
+    kSignalObstacle,
     kBlockedAdvisory
   };
   bool passed = true;
-  for (const auto scenario :
-       {Scenario::kBridge, Scenario::kExtension, Scenario::kBlocked, Scenario::kOffset, Scenario::kOutsideCore, Scenario::kBlockedAdvisory}) {
+  for (const auto scenario : {Scenario::kBridge, Scenario::kExtension, Scenario::kBlocked, Scenario::kOffset, Scenario::kOutsideCore, Scenario::kTwoPorts,
+                              Scenario::kSignalObstacle, Scenario::kBlockedAdvisory}) {
     const bool extension = scenario == Scenario::kExtension;
     const bool blocked = scenario == Scenario::kBlocked || scenario == Scenario::kBlockedAdvisory;
     const bool offset = scenario == Scenario::kOffset;
     const bool outside = scenario == Scenario::kOutsideCore;
-    const bool expected_connected = scenario == Scenario::kBridge || extension;
+    const bool signal_obstacle = scenario == Scenario::kSignalObstacle;
+    const bool two_ports = scenario == Scenario::kTwoPorts || signal_obstacle;
+    const int expected_connected = two_ports ? (signal_obstacle ? 1 : 2) : (scenario == Scenario::kBridge || extension);
+    const int expected_unresolved = (two_ports ? 2 : 1) - expected_connected;
     initFixture(directory);
     auto& database = FPDM.getDatabase();
     database.set_micron_dbu(1000);
@@ -50,7 +73,7 @@ bool testIOCoreStraightOnly(const std::string& directory)
     options.enabled = true;
     options.nets = {"VDD_A"};
     options.pin_layers = {"M10"};
-    options.fail_on_unresolved = scenario != Scenario::kBlockedAdvisory;
+    options.fail_on_unresolved = scenario != Scenario::kBlockedAdvisory && !signal_obstacle;
 
     CellMaster pad;
     pad.set_name("power_pad");
@@ -64,6 +87,28 @@ bool testIOCoreStraightOnly(const std::string& directory)
     rail.set_core_port(true);
     rail.set_rect(9000, 3000, 10000, 7000);
     pad.get_pg_pin_shapes().push_back(rail);
+    if (two_ports) {
+      // PORT 1 is a second CLASS CORE port; PORT 2 is an unflagged IO-ring/bump
+      // port that must neither be routed into core nor merged into PORT 0/1.
+      rail.set_port_idx(1);
+      rail.set_core_port(true);
+      rail.set_rect(8000, 8000, 9000, 9000);
+      pad.get_pg_pin_shapes().push_back(rail);
+      InstancePinShape ring_rail = rail;
+      ring_rail.set_port_idx(2);
+      ring_rail.set_core_port(false);
+      ring_rail.set_rect(6000, 1000, 7000, 2000);
+      pad.get_pg_pin_shapes().push_back(ring_rail);
+      ring_rail.set_layer_name("M2");
+      pad.get_pg_pin_shapes().push_back(ring_rail);
+      if (signal_obstacle) {
+        // The importer represents signal terminal metal as a named obstruction.
+        auto& signal = pad.get_obstruction_shapes().emplace_back();
+        signal.set_pin_name("DATA");
+        signal.set_layer_name("M10");
+        signal.set_rect(9500, 7800, 10000, 9200);
+      }
+    }
     database.get_cell_master_map()[pad.get_name()] = pad;
     Instance instance;
     instance.set_name("pad");
@@ -84,19 +129,21 @@ bool testIOCoreStraightOnly(const std::string& directory)
     if (extension) {
       addLine("VDD_A", "M10", PGSegmentType::kStripe, 30000, 45000, 80000, 45000, 1000);
       addLine("VDD_A", "M2", PGSegmentType::kStripe, 60000, 20000, 60000, 80000, 1000);
+      addLine("VSS_B", "M10", PGSegmentType::kStripe, 30000, 30000, 80000, 30000, 1000);
+      addLine("VSS_B", "M2", PGSegmentType::kStripe, 70000, 20000, 70000, 80000, 1000);
     } else {
       addLine("VDD_A", "M10", PGSegmentType::kStripe, 30000, offset ? 55000 : 20000, 30000, 80000, 1000);
       addLine("VDD_A", "M2", PGSegmentType::kStripe, 20000, 60000, 80000, 60000, 1000);
-    }
-    // The pad's rail is inside the core's Y range, but the opposite supply
-    // blocks every same-layer straight bridge to its own stripe.
-    const int32_t ground_x = blocked ? 25000 : 50000;
-    addLine("VSS_B", "M10", PGSegmentType::kStripe, ground_x, 20000, ground_x, 80000, 1000);
-    addLine("VSS_B", "M2", PGSegmentType::kStripe, 20000, 30000, 80000, 30000, 1000);
-    if (blocked) {
-      // Existing foreign IO metal must not be crossed or bypassed by a jog.
-      addLine("VSS_B", "M10", PGSegmentType::kIoWire, 18000, 40000, 18000, 60000, 1000);
-      addLine("VSS_B", "M10", PGSegmentType::kIoWire, 18000, 60000, ground_x, 60000, 1000);
+      // The pad's rail is inside the core's Y range, but the opposite supply
+      // blocks every same-layer straight bridge to its own stripe.
+      const int32_t ground_x = blocked ? 25000 : 50000;
+      addLine("VSS_B", "M10", PGSegmentType::kStripe, ground_x, 20000, ground_x, 80000, 1000);
+      addLine("VSS_B", "M2", PGSegmentType::kStripe, 20000, 30000, 80000, 30000, 1000);
+      if (blocked) {
+        // Existing foreign IO metal must not be crossed or bypassed by a jog.
+        addLine("VSS_B", "M10", PGSegmentType::kIoWire, 18000, 40000, 18000, 60000, 1000);
+        addLine("VSS_B", "M10", PGSegmentType::kIoWire, 18000, 60000, ground_x, 60000, 1000);
+      }
     }
     FPI.resetPGViaAdjustment();
     bool failed = false;
@@ -108,24 +155,32 @@ bool testIOCoreStraightOnly(const std::string& directory)
       passed = check(std::string(error.what()).find(expected_error) != std::string::npos, "Unconnected IO power must preserve the connectivity and PLOC gates")
                && passed;
     }
-    passed
-        = check(failed == !expected_connected, "Strict connectivity fails first; without it, zero connected supply pads still prevents PLOC output") && passed;
+    passed = check(failed == (expected_connected == 0), "Strict connectivity fails first; without it, zero connected supply pads still prevents PLOC output")
+             && passed;
 
     std::ifstream report(directory + "/io_core_connect.rpt");
     const std::string text{std::istreambuf_iterator<char>(report), std::istreambuf_iterator<char>()};
-    const std::string expected = expected_connected ? "Connected ports: 1\nUnresolved ports: 0\n" : "Connected ports: 0\nUnresolved ports: 1\n";
+    const std::string expected = "Connected ports: " + std::to_string(expected_connected) + "\nUnresolved ports: " + std::to_string(expected_unresolved) + "\n";
     passed = check(text.find(expected) != std::string::npos, "IO report must distinguish straight connections from unresolved ports") && passed;
     passed = check(text.find("policy=straight") != std::string::npos, "IO report must state the active routing policy") && passed;
     int32_t wire_count = 0;
+    bool second_wire = false;
     for (const auto& segment : database.get_pg_segment_list()) {
       if (segment.get_type() != PGSegmentType::kIoWire || segment.get_net_name() != "VDD_A")
         continue;
       ++wire_count;
-      passed = check(segment.get_layer_name() == "M10" && segment.is_horizontal() && segment.get_start_y() >= 43000 && segment.get_start_y() <= 47000,
+      const int32_t y = segment.get_start_y();
+      const bool on_second_port = two_ports && 48000 <= y && y <= 49000;
+      second_wire |= on_second_port;
+      passed = check(segment.get_layer_name() == "M10" && segment.is_horizontal() && ((43000 <= y && y <= 47000) || on_second_port),
                      "Every accepted left-pad access must stay on its same-layer horizontal line")
                && passed;
     }
-    passed = check((wire_count > 0) == expected_connected, "Only a legal straight connection may add IO access wires") && passed;
+    passed = check((wire_count > 0) == (expected_connected > 0), "Only a legal straight connection may add IO access wires") && passed;
+    if (two_ports) {
+      passed
+          = check(second_wire == !signal_obstacle, "The second port needs its own access wire and must stay unresolved when blocked by a signal pin") && passed;
+    }
   }
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);
@@ -163,8 +218,7 @@ bool testIOCoreCrossLayerBridge(const std::string& directory)
     options.nets = {"VDD_A", "VSS_B"};
     options.fail_on_unresolved = true;
 
-    for (const auto& [master_name, pin_name, net_type] :
-         {std::tuple{"vdd_pad", "PWR", PGNetType::kPower}, std::tuple{"vss_pad", "GND", PGNetType::kGround}}) {
+    for (const auto& [master_name, pin_name, net_type] : {std::tuple{"vdd_pad", "PWR", PGNetType::kPower}, std::tuple{"vss_pad", "GND", PGNetType::kGround}}) {
       CellMaster pad;
       pad.set_name(master_name);
       pad.set_width(10000);
@@ -223,9 +277,7 @@ bool testIOCoreCrossLayerBridge(const std::string& directory)
     passed = check(text.find("Connected ports: 2\nUnresolved ports: 0\n") != std::string::npos,
                    "Omitted pin_layers must connect both Left pads via M99->M10 cross-layer bridge")
              && passed;
-    passed = check(text.find("mode=cross_layer_bridge") != std::string::npos,
-                   "IO report must record cross_layer_bridge mode")
-             && passed;
+    passed = check(text.find("mode=cross_layer_bridge") != std::string::npos, "IO report must record cross_layer_bridge mode") && passed;
 
     bool has_vdd_m99_wire = false;
     bool has_vdd_cross_via = false;
@@ -309,9 +361,7 @@ bool testIOCoreCrossLayerBridge(const std::string& directory)
         has_m10_m2_via |= segment.get_bottom_layer_name() == "M10" && segment.get_top_layer_name() == "M2" && segment.get_start_y() == 28000;
       }
     }
-    passed = check(has_m10_wire && has_m10_m2_via,
-                   "Bottom pad straddling M10 stripes must bridge straight on M10 onto horizontal M2 stripe")
-             && passed;
+    passed = check(has_m10_wire && has_m10_m2_via, "Bottom pad straddling M10 stripes must bridge straight on M10 onto horizontal M2 stripe") && passed;
   }
 
   // Case 3: Blanket IO OBS carving + subsumed finger rail deduplication +
@@ -371,8 +421,7 @@ bool testIOCoreCrossLayerBridge(const std::string& directory)
     database.get_cell_master_map()[recessed_pad.get_name()] = recessed_pad;
 
     for (const auto& [name, master, net, pin, y] :
-         {std::tuple{"pad_blanket", "blanket_obs_pad", "VDD_A", "PWR", 30000},
-          std::tuple{"pad_recessed", "recessed_obs_pad", "VSS_B", "GND", 50000}}) {
+         {std::tuple{"pad_blanket", "blanket_obs_pad", "VDD_A", "PWR", 30000}, std::tuple{"pad_recessed", "recessed_obs_pad", "VSS_B", "GND", 50000}}) {
       Instance inst;
       inst.set_name(name);
       inst.set_master_name(master);
@@ -413,14 +462,22 @@ bool testIOCoreCrossLayerBridge(const std::string& directory)
         }
       }
     }
-    passed = check(has_recessed_wire && front_obs_respected,
-                   "Front-of-pin IO OBS within 3um of core edge must block M99 bridges on any PDK layer")
-             && passed;
+    passed = check(has_recessed_wire && front_obs_respected, "Front-of-pin IO OBS within 3um of core edge must block M99 bridges on any PDK layer") && passed;
   }
 
   FPInterface::destroyInst();
   dmInst->set_idb_def_service(previous_def);
   dmInst->set_idb_lef_service(previous_lef);
+  return passed;
+}
+
+}  // namespace
+
+bool testIOCore(const std::string& directory)
+{
+  bool passed = true;
+  passed = testIOCoreStraightOnly(directory) && passed;
+  passed = testIOCoreCrossLayerBridge(directory) && passed;
   return passed;
 }
 
@@ -493,10 +550,8 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
   addLine("VSS_B", "M99", PGSegmentType::kFollowPin, 20000, 78000, 100000, 78000, 400);
 
   for (const auto& [master_name, pin_name, net_type, horizontal_pad] :
-       {std::tuple{"left_vdd_pad", "PWR", PGNetType::kPower, true},
-        std::tuple{"left_vss_pad", "GND", PGNetType::kGround, true},
-        std::tuple{"bot_vdd_pad", "PWR", PGNetType::kPower, false},
-        std::tuple{"bot_vss_pad", "GND", PGNetType::kGround, false}}) {
+       {std::tuple{"left_vdd_pad", "PWR", PGNetType::kPower, true}, std::tuple{"left_vss_pad", "GND", PGNetType::kGround, true},
+        std::tuple{"bot_vdd_pad", "PWR", PGNetType::kPower, false}, std::tuple{"bot_vss_pad", "GND", PGNetType::kGround, false}}) {
     CellMaster pad;
     pad.set_name(master_name);
     pad.set_width(10000);
@@ -504,7 +559,8 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     pad.set_pad(true);
     pad.get_pg_pin_types()[pin_name] = net_type;
     for (const char* layer_name : {"M99", "M10"}) {
-      if (!horizontal_pad && std::string(layer_name) == "M99") continue;
+      if (!horizontal_pad && std::string(layer_name) == "M99")
+        continue;
       InstancePinShape bar;
       bar.set_pin_name(pin_name);
       bar.set_layer_name(layer_name);
@@ -691,18 +747,21 @@ bool testIOCoreMacroPerimeterChannel(const std::string& directory)
     FPI.adjustPGLineSegmentListByViaEnclosure();
     bool all_vias_covered = true;
     for (auto& seg : db2.get_pg_segment_list()) {
-      if (seg.get_type() != PGSegmentType::kVia) continue;
+      if (seg.get_type() != PGSegmentType::kVia)
+        continue;
       for (const auto& vshape : FPI.getPGViaShapes(seg)) {
         bool covered = false;
         for (const auto& line : db2.get_pg_segment_list()) {
-          if (!line.is_line() || line.get_net_name() != seg.get_net_name() || line.get_layer_name() != vshape.get_layer_name()) continue;
-          if (line.get_ll_x() <= vshape.get_ll_x() && vshape.get_ur_x() <= line.get_ur_x()
-              && line.get_ll_y() <= vshape.get_ll_y() && vshape.get_ur_y() <= line.get_ur_y()) {
+          if (!line.is_line() || line.get_net_name() != seg.get_net_name() || line.get_layer_name() != vshape.get_layer_name())
+            continue;
+          if (line.get_ll_x() <= vshape.get_ll_x() && vshape.get_ur_x() <= line.get_ur_x() && line.get_ll_y() <= vshape.get_ll_y()
+              && vshape.get_ur_y() <= line.get_ur_y()) {
             covered = true;
             break;
           }
         }
-        if (!covered) all_vias_covered = false;
+        if (!covered)
+          all_vias_covered = false;
       }
     }
     passed = check(all_vias_covered, "Post-pruning via enclosure adjustment must cover all remaining and newly added vias") && passed;

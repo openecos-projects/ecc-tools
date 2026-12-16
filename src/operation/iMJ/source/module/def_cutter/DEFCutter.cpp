@@ -16,7 +16,10 @@
 // ***************************************************************************************
 #include "DEFCutter.hpp"
 
+#include <boost/polygon/polygon.hpp>
+
 #include "DataManager.hpp"
+#include "IdbNetAttributes.hpp"
 #include "MJInterface.hpp"
 #include "Utility.hpp"
 #include "idm.h"
@@ -156,6 +159,8 @@ void DEFCutter::selectObjectList(std::vector<DCObject>& object_list, DCRect& bou
 
 void DEFCutter::cutNetList(DCModel& dc_model)
 {
+  auto* design = dmInst->get_idb_design();
+  std::map<std::string, idb::IdbConnectType> retained_rails;
   for (DCNet& net : dc_model.get_net_list()) {
     for (DCConnection& connection : net.get_connection_list()) {
       std::vector<DCObject>& objects = connection.get_is_io() ? dc_model.get_io_pin_list() : dc_model.get_instance_list();
@@ -184,9 +189,11 @@ void DEFCutter::cutNetList(DCModel& dc_model)
               continue;
             }
             DCRoute metal;
+            metal.set_special_wire(route.is_special_wire());
             metal.set_wire_idx(route.get_wire_idx());
             metal.set_segment_idx(route.get_segment_idx());
             metal.set_layer_name(shape.get_layer_name());
+            metal.set_mask(shape.get_mask());
             metal.set_rect(rect);
             metal.set_retained(true);
             via_metal_list.push_back(metal);
@@ -196,6 +203,7 @@ void DEFCutter::cutNetList(DCModel& dc_model)
         }
       } else {
         DCRect input_rect = route.get_rect();
+        route.set_clipped(!dc_model.get_die().contains(input_rect));
         route.set_rect(route.get_rect().intersect(dc_model.get_die()));
         route.set_retained(route.get_rect().isValid());
         if (route.get_retained()) {
@@ -205,6 +213,22 @@ void DEFCutter::cutNetList(DCModel& dc_model)
       net.set_retained(net.get_retained() || route.get_retained());
     }
     net.get_route_list().insert(net.get_route_list().end(), via_metal_list.begin(), via_metal_list.end());
+    if (net.get_retained() && net.get_is_special() && net.get_is_pg()) {
+      auto* rail = design->get_special_net_list()->get_net_list()[net.get_source_idx()];
+      retained_rails.emplace(net.get_name(), rail->get_connect_type());
+    }
+  }
+  // A NETS supply declaration may own no pins or metal of its own. Keep it
+  // with the matching physical rail, even when NETS was visited first.
+  for (DCNet& net : dc_model.get_net_list()) {
+    if (net.get_is_special() || !net.get_is_pg() || net.get_retained()) {
+      continue;
+    }
+    auto* logical = design->get_net_list()->get_net_list()[net.get_source_idx()];
+    auto rail = retained_rails.find(net.get_name());
+    if (logical->has_regular_def_section() && rail != retained_rails.end() && rail->second == logical->get_connect_type()) {
+      net.set_retained(true);
+    }
   }
 }
 
@@ -756,6 +780,7 @@ void DEFCutter::updateDesign(DCModel& dc_model)
   idb::IdbLayout layout;
   idb::IdbDesign design(dmInst->get_idb_layout());
   idb::IdbDesign* source = dmInst->get_idb_design();
+  design.get_non_default_rules() = source->get_non_default_rules();
   design.set_design_name(dc_model.get_design_name() + "_cut");
   design.set_version("5.8");
   design.get_units()->set_microns_dbu(dc_model.get_micron_dbu());
@@ -958,8 +983,62 @@ void DEFCutter::copyPin(idb::IdbPin* source, idb::IdbPin* pin)
   pin->set_bounding_box();
 }
 
+namespace {
+// Union the clipped disjoint tiles so each surviving connected component
+// has a legal standalone POLYGON. Preserve the input sequence if uncut.
+void copyClippedPolygon(idb::IdbSpecialWireList* output, idb::IdbSpecialWire* wire, idb::IdbSpecialWireSegment* segment, const DCRect& die)
+{
+  using Polygon = idb::IdbSpecialWireSegment::Polygon;
+  const auto append = [&](Polygon points) {
+    auto* result = output->add_wire();
+    result->set_wire_state(wire->get_wire_state());
+    result->set_shield_name(wire->get_shiled_name());
+    auto* part = result->add_segment();
+    part->set_layer(segment->get_layer());
+    part->set_shape_type(segment->get_shape_type());
+    part->set_mask(segment->get_mask());
+    part->set_polygon(std::move(points));
+    part->set_bounding_box();
+  };
+  namespace bp = boost::polygon;
+  bp::polygon_90_set_data<int32_t> pieces;
+  bool intact = true;
+  for (const auto& tile : segment->get_metal_rects()) {
+    const DCRect bounds(tile.get_low_x(), tile.get_low_y(), tile.get_high_x(), tile.get_high_y());
+    intact &= die.contains(bounds);
+    const auto rect = bounds.intersect(die);
+    if (rect.isValid()) {
+      pieces.insert(bp::rectangle_data<int32_t>(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()));
+    }
+  }
+  if (intact) {
+    append(segment->get_polygon());
+    return;
+  }
+  std::vector<bp::polygon_90_data<int32_t>> fragments;
+  pieces.get(fragments);
+  for (const auto& fragment : fragments) {
+    Polygon points;
+    for (auto it = bp::begin_points(fragment); it != bp::end_points(fragment); ++it) {
+      points.emplace_back(bp::x(*it), bp::y(*it));
+    }
+    append(std::move(points));
+  }
+}
+}  // namespace
+
 void DEFCutter::buildNetList(DCModel& dc_model, idb::IdbDesign* design)
 {
+  const auto copy_edge = [](auto* input, auto* output, int32_t edge) {
+    for (int32_t i : {edge, edge + 1}) {
+      auto* point = input->get_point(i);
+      if (auto ext = input->get_point_ext(point)) {
+        output->add_flush_point(point->get_x(), point->get_y(), *ext);
+      } else {
+        output->add_point(point->get_x(), point->get_y());
+      }
+    }
+  };
   idb::IdbDesign* source = dmInst->get_idb_design();
   for (DCNet& net : dc_model.get_net_list()) {
     if (!net.get_retained()) {
@@ -967,10 +1046,13 @@ void DEFCutter::buildNetList(DCModel& dc_model, idb::IdbDesign* design)
     }
     idb::IdbNet* source_net = net.get_is_special() ? nullptr : source->get_net_list()->get_net_list()[net.get_source_idx()];
     idb::IdbSpecialNet* source_pg_net = net.get_is_special() ? source->get_special_net_list()->get_net_list()[net.get_source_idx()] : nullptr;
-    idb::IdbNet* output_net = net.get_is_special() ? nullptr : design->get_net_list()->add_net(net.get_name(), source_net->get_connect_type());
+    idb::IdbNet* output_net = net.get_is_special() ? nullptr : design->get_net_list()->add_net(net.get_name(), source_net->get_declared_connect_type());
     idb::IdbSpecialNet* output_pg_net = net.get_is_special() ? design->get_special_net_list()->add_net(net.get_name()) : nullptr;
     if (net.get_is_special()) {
       output_pg_net->set_connect_type(source_pg_net->get_connect_type());
+    } else {
+      inheritNetAttributes(*output_net, *source_net);
+      output_net->set_non_default_rule_name(source_net->get_non_default_rule_name());
     }
     for (DCConnection& connection : net.get_connection_list()) {
       if (!connection.get_retained()) {
@@ -992,45 +1074,74 @@ void DEFCutter::buildNetList(DCModel& dc_model, idb::IdbDesign* design)
       connectPin(design, design->get_io_pin_list()->find_pin(dc_model.get_cut_pin_list()[net.get_cut_pin_idx()].get_name()), output_net, output_pg_net);
     }
     std::map<int32_t, idb::IdbRegularWire*> wire_map;
-    std::map<int32_t, idb::IdbSpecialWire*> pg_wire_map;
+    std::map<int32_t, idb::IdbSpecialWire*> special_wire_map;
+    std::set<idb::IdbSpecialWireSegment*> copied_polygons;
     for (DCRoute& route : net.get_route_list()) {
       if (!route.get_retained()) {
         continue;
       }
       DCRect& rect = route.get_rect();
-      if (net.get_is_special()) {
-        idb::IdbSpecialWire* source_wire = source_pg_net->get_wire_list()->get_wire_list()[route.get_wire_idx()];
-        idb::IdbSpecialWireSegment* source_segment = source_wire->get_segment_list()[route.get_segment_idx()];
-        if (!pg_wire_map.contains(route.get_wire_idx())) {
-          idb::IdbSpecialWire* wire = output_pg_net->get_wire_list()->add_wire();
+      if (route.is_special_wire()) {
+        auto* input = source_pg_net ? source_pg_net->get_wire_list() : source_net->get_special_wire_list();
+        auto* output = output_pg_net ? output_pg_net->get_wire_list() : output_net->get_special_wire_list();
+        auto* source_wire = input->get_wire_list()[route.get_wire_idx()];
+        auto* source_segment = source_wire->get_segment_list()[route.get_segment_idx()];
+        if (source_segment->is_polygon()) {
+          if (copied_polygons.insert(source_segment).second) {
+            copyClippedPolygon(output, source_wire, source_segment, dc_model.get_die());
+          }
+          continue;
+        }
+        auto*& wire = special_wire_map[route.get_wire_idx()];
+        // Each standalone DEF + RECT or + VIA needs its own statement.
+        if (!wire || source_wire->get_wire_state() == idb::IdbWiringStatement::kNone) {
+          wire = output->add_wire();
           wire->set_wire_state(source_wire->get_wire_state());
           wire->set_shield_name(source_wire->get_shiled_name());
-          pg_wire_map[route.get_wire_idx()] = wire;
         }
-        idb::IdbSpecialWireSegment* segment = pg_wire_map[route.get_wire_idx()]->add_segment();
-        segment->set_layer(dmInst->get_idb_layout()->get_layers()->find_layer(route.get_layer_name()));
+        auto* segment = wire->add_segment();
+        if (!route.get_layer_name().empty())
+          segment->set_layer(dmInst->get_idb_layout()->get_layers()->find_layer(route.get_layer_name()));
         segment->set_layer_as_new();
         segment->set_shape_type(source_segment->get_shape_type());
+        segment->set_style(source_segment->get_style());
+        segment->set_route_width(source_segment->get_route_width());
+        if (route.get_via_idx() < 0) {
+          segment->set_mask(route.get_mask());
+        }
         if (route.get_via_idx() >= 0) {
-          idb::IdbVia* via = source_segment->get_via()->clone();
           segment->set_is_via(true);
-          segment->set_via(via);
-          segment->set_route_width(0);
+          auto* via = segment->copy_via(source_segment->get_via_list()[route.get_via_idx()]);
           segment->add_point(via->get_coordinate()->get_x(), via->get_coordinate()->get_y());
+        } else if (route.get_edge_idx() < 0) {
+          // Standalone RECT or a clipped landing of a discarded via.
+          segment->set_is_rect(true);
+          // A standalone + RECT can carry a route status without a path.
+          // Within a multi-segment path DEF requires an anchor after NEW.
+          const bool standalone_rect = source_wire->get_num() == 1 && source_segment->is_rect() && source_segment->get_point_num() == 0;
+          if (wire->get_wire_state() != idb::IdbWiringStatement::kNone && !standalone_rect) {
+            segment->add_point(rect.get_ll_x(), rect.get_ll_y());
+          }
+          segment->set_delta_rect(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y());
+        } else if (!route.is_clipped()) {
+          copy_edge(source_segment, segment, route.get_edge_idx());
         } else {
-          // Explicit zero end extensions serialize the exact clipped rectangle.
-          if (rect.get_ur_x() - rect.get_ll_x() >= rect.get_ur_y() - rect.get_ll_y()) {
-            int32_t width = rect.get_ur_y() - rect.get_ll_y();
-            segment->set_route_width(width);
-            segment->add_flush_point(rect.get_ll_x(), rect.get_ll_y() + width / 2, 0);
-            segment->add_flush_point(rect.get_ur_x(), rect.get_ll_y() + width / 2, 0);
+          auto* a = source_segment->get_point(route.get_edge_idx());
+          auto* b = source_segment->get_point(route.get_edge_idx() + 1);
+          const bool horizontal = a->get_y() == b->get_y();
+          const auto width = horizontal ? rect.get_ur_y() - rect.get_ll_y() : rect.get_ur_x() - rect.get_ll_x();
+          segment->set_route_width(width);
+          if (horizontal) {
+            const int32_t y = rect.get_ll_y() + width / 2;
+            segment->add_flush_point(rect.get_ll_x(), y, 0);
+            segment->add_flush_point(rect.get_ur_x(), y, 0);
           } else {
-            int32_t width = rect.get_ur_x() - rect.get_ll_x();
-            segment->set_route_width(width);
-            segment->add_flush_point(rect.get_ll_x() + width / 2, rect.get_ll_y(), 0);
-            segment->add_flush_point(rect.get_ll_x() + width / 2, rect.get_ur_y(), 0);
+            const int32_t x = rect.get_ll_x() + width / 2;
+            segment->add_flush_point(x, rect.get_ll_y(), 0);
+            segment->add_flush_point(x, rect.get_ur_y(), 0);
           }
         }
+        segment->set_bounding_box();
       } else {
         idb::IdbRegularWire* source_wire = source_net->get_wire_list()->get_wire_list()[route.get_wire_idx()];
         idb::IdbRegularWireSegment* source_segment = source_wire->get_segment_list()[route.get_segment_idx()];
@@ -1041,6 +1152,11 @@ void DEFCutter::buildNetList(DCModel& dc_model, idb::IdbDesign* design)
           wire_map[route.get_wire_idx()] = wire;
         }
         idb::IdbRegularWireSegment* segment = wire_map[route.get_wire_idx()]->add_segment();
+        if (route.get_via_idx() < 0) {
+          segment->set_mask(route.get_mask());
+        }
+        segment->set_taper_rule_name(source_segment->get_taper_rule_name());
+        segment->set_taper(source_segment->is_taper());
         segment->set_layer(dmInst->get_idb_layout()->get_layers()->find_layer(route.get_layer_name()));
         segment->set_layer_as_new();
         if (route.get_via_idx() >= 0) {
@@ -1048,6 +1164,8 @@ void DEFCutter::buildNetList(DCModel& dc_model, idb::IdbDesign* design)
           segment->set_is_via(true);
           segment->copy_via(via);
           segment->add_point(via->get_coordinate()->get_x(), via->get_coordinate()->get_y());
+        } else if (route.get_edge_idx() >= 0 && !route.is_clipped()) {
+          copy_edge(source_segment, segment, route.get_edge_idx());
         } else {
           segment->set_is_rect(true);
           segment->add_point(rect.get_ll_x(), rect.get_ll_y());

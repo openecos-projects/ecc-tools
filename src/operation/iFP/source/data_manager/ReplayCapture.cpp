@@ -23,7 +23,9 @@ int64_t offset = 0;
 uint64_t sequence = 0;
 uint64_t generation = 0;
 using Json = nlohmann::json;
-template <typename Rect> Json bounds(const Rect& rect) {
+template <typename Rect>
+Json bounds(const Rect& rect)
+{
   return {rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y()};
 }
 void failure(const char* message) noexcept
@@ -93,7 +95,8 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
     auto& db = FPDM.getDatabase();
     Json objects = Json::object();
     auto put = [&](const std::string& id, const std::string& kind, Json bbox, const std::string& layer = "", const std::string& name = "") {
-      if (bbox[2].get<int64_t>() <= bbox[0].get<int64_t>() || bbox[3].get<int64_t>() <= bbox[1].get<int64_t>()) return;
+      if (bbox[2].get<int64_t>() <= bbox[0].get<int64_t>() || bbox[3].get<int64_t>() <= bbox[1].get<int64_t>())
+        return;
       objects[id] = {{"kind", kind}, {"bbox", bbox}, {"layer", layer}, {"name", name.empty() ? id : name}};
     };
     put("die", "die", bounds(db.get_die()));
@@ -104,7 +107,8 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
       put(keys.next("row:", Json{row.get_name(), rect}.dump()), "row", rect, "", row.get_name());
     }
     for (const auto& inst : db.get_instance_list()) {
-      if (!inst.get_placed() || inst.is_delete_instance()) continue;
+      if (inst.is_delete_instance())
+        continue;
       const auto id = "inst:" + inst.get_name();
       auto rect = bounds(inst.get_bounding_rect());
       // Newly placed physical cells have coordinates and master dimensions;
@@ -112,24 +116,29 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
       if (inst.is_new_instance()) {
         auto width = inst.get_width(), height = inst.get_height();
         const auto orient = inst.get_orient();
-        if (orient == PlacementOrientation::kE || orient == PlacementOrientation::kW
-            || orient == PlacementOrientation::kFE || orient == PlacementOrientation::kFW) {
+        if (orient == PlacementOrientation::kE || orient == PlacementOrientation::kW || orient == PlacementOrientation::kFE
+            || orient == PlacementOrientation::kFW) {
           std::swap(width, height);
         }
         rect = {inst.get_x(), inst.get_y(), inst.get_x() + width, inst.get_y() + height};
       }
-      put(id, inst.get_macro() ? "macro" : "instance", rect, "", inst.get_name());
-      if (!objects.contains(id)) continue;
+      // Full frames must retain unplaced instances so they are not interpreted as deletions.
+      if (!inst.get_placed()) {
+        rect = {0, 0, 0, 0};
+      }
+      objects[id]
+          = {{"kind", inst.get_macro() ? "macro" : "instance"}, {"bbox", rect}, {"layer", ""}, {"name", inst.get_name()}, {"placed", inst.get_placed()}};
       objects[id]["master"] = inst.get_master_name();
       objects[id]["orient"] = static_cast<int>(inst.get_orient());
       objects[id]["fixed"] = inst.get_fixed();
-      if (inst.get_macro()) {
+      if (inst.get_macro() && inst.get_placed()) {
         put("halo:" + inst.get_name(), "halo", bounds(inst.get_placement_halo_rect()), "", inst.get_name());
       }
     }
     // Newly generated ports are relative to their pin/port anchor.
     for (auto& pin : db.get_io_pin_list()) {
-      if (!pin.get_placed() && !pin.get_fixed()) continue;
+      if (!pin.get_placed() && !pin.get_fixed())
+        continue;
       size_t port_id = 0;
       if (pin.get_new_port_list().empty()) {
         for (const auto& port : pin.get_port_list())
@@ -155,8 +164,7 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
           }
         }
         const int64_t x = segment.get_start_x(), y = segment.get_start_y();
-        rect = {x - segment.get_via_width()/2, y - segment.get_via_height()/2,
-                x + segment.get_via_width()/2, y + segment.get_via_height()/2};
+        rect = {x - segment.get_via_width() / 2, y - segment.get_via_height() / 2, x + segment.get_via_width() / 2, y + segment.get_via_height() / 2};
       }
       auto key = keys.next("pg:", Json{segment.get_net_name(), layer, rect}.dump());
       put(key, "pdn", rect, layer, segment.get_net_name());
@@ -169,7 +177,8 @@ void captureReplay(std::string_view phase, std::string_view subflow, std::string
                   {"elapsed_ns", elapsed},  {"phase", phase},       {"subflow", stage},
                   {"state_domain", domain}, {"objects", objects},   {"metrics", {{"dbu_per_micron", db.get_micron_dbu()}, {"objects", objects.size()}}}};
     auto path = std::filesystem::path(directory) / (producer + "-" + std::to_string(sequence) + ".json");
-    auto temp = path; temp += ".tmp";
+    auto temp = path;
+    temp += ".tmp";
     try {
       std::ofstream out(temp);
       out.exceptions(std::ios::failbit | std::ios::badbit);

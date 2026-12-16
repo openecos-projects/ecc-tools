@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -19,6 +20,12 @@
 
 namespace ecc::geometry {
 namespace {
+
+bool isGeometryTextShadowEnabled()
+{
+  const char* value = std::getenv("ECC_GEOMETRY_EXPORT_TEXT");
+  return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
 
 struct SnapshotManifestPaths
 {
@@ -118,10 +125,12 @@ bool write_legacy_drc_file(const std::filesystem::path& path, const GeometryDrcD
 
 bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
 try {
-  auto text_path = path;
-  text_path.replace_extension(".json");
-  if (!write_legacy_drc_file(text_path, distribution))
-    return false;
+  if (isGeometryTextShadowEnabled()) {
+    auto text_path = path;
+    text_path.replace_extension(".json");
+    if (!write_legacy_drc_file(text_path, distribution))
+      return false;
+  }
   GeometryDisplayWriter writer(path, {{"kind", "drc"}, {"key", "drc"}, {"label", "DRC violations"}},
                                GeometryDisplayWriter::Encoding::kRecords);
   for (const auto& [type, layers] : distribution) {
@@ -578,16 +587,20 @@ bool write_grid_metadata_file(const std::filesystem::path& path, std::span<const
 
 bool write_connectivity_metadata_file(const std::filesystem::path& path, std::span<const GeometryConnectivityMetadata> connectivity)
 try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "net\tkind\tendpoint_type\tinstance\tpin\tmaster\n";
   }
 
   GeometryDisplayWriter binary(path, {{"kind", "connectivity"}, {"key", "connectivity"}, {"label", "connectivity"}},
                                GeometryDisplayWriter::Encoding::kRecords);
-  file << "net\tkind\tendpoint_type\tinstance\tpin\tmaster\n";
   for (const GeometryConnectivityMetadata& endpoint : connectivity) {
     binary.record({{"net_name", endpoint.net_name},
                    {"net_kind", endpoint.net_kind},
@@ -595,14 +608,18 @@ try {
                    {"instance_name", endpoint.instance_name},
                    {"pin_name", endpoint.pin_name},
                    {"master_name", endpoint.master_name}});
-    file << sanitize_layer_text(endpoint.net_name, "") << '\t' << sanitize_layer_text(endpoint.net_kind, "other") << '\t'
-         << sanitize_layer_text(endpoint.endpoint_type, "unknown") << '\t' << sanitize_layer_text(endpoint.instance_name, "") << '\t'
-         << sanitize_layer_text(endpoint.pin_name, "") << '\t' << sanitize_layer_text(endpoint.master_name, "") << '\n';
+    if (emit_text) {
+      file << sanitize_layer_text(endpoint.net_name, "") << '\t' << sanitize_layer_text(endpoint.net_kind, "other") << '\t'
+           << sanitize_layer_text(endpoint.endpoint_type, "unknown") << '\t' << sanitize_layer_text(endpoint.instance_name, "") << '\t'
+           << sanitize_layer_text(endpoint.pin_name, "") << '\t' << sanitize_layer_text(endpoint.master_name, "") << '\n';
+    }
   }
 
-  file.close();
-  if (!file)
-    return false;
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
   binary.finish();
   return true;
 } catch (...) {
@@ -611,23 +628,31 @@ try {
 
 bool write_net_metadata_file(const std::filesystem::path& path, std::span<const GeometryNetMetadata> nets)
 try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "name\tkind\n";
   }
 
   GeometryDisplayWriter binary(path, {{"kind", "net"}, {"key", "net"}, {"label", "net"}}, GeometryDisplayWriter::Encoding::kRecords);
-  file << "name\tkind\n";
   for (const GeometryNetMetadata& net : nets) {
     binary.record({{"name", net.name}, {"kind", net.kind}});
-    file << sanitize_layer_text(net.name, "") << '\t' << sanitize_layer_text(net.kind, "other") << '\n';
+    if (emit_text) {
+      file << sanitize_layer_text(net.name, "") << '\t' << sanitize_layer_text(net.kind, "other") << '\n';
+    }
   }
 
-  file.close();
-  if (!file)
-    return false;
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
   binary.finish();
   return true;
 } catch (...) {
@@ -636,15 +661,19 @@ try {
 
 bool write_bus_metadata_file(const std::filesystem::path& path, std::span<const GeometryBusMetadata> buses)
 try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins\n";
   }
 
   GeometryDisplayWriter binary(path, {{"kind", "bus"}, {"key", "bus"}, {"label", "bus"}}, GeometryDisplayWriter::Encoding::kRecords);
-  file << "name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins\n";
   for (const GeometryBusMetadata& bus : buses) {
     binary.record({{"name", bus.name},
                    {"bus_type", bus.bus_type},
@@ -654,14 +683,18 @@ try {
                    {"pin_count", bus.pin_count},
                    {"net_names", bus.net_names},
                    {"pin_names", bus.pin_names}});
-    file << sanitize_layer_text(bus.name, "") << '\t' << sanitize_layer_text(bus.bus_type, "unknown") << '\t' << bus.left << '\t'
-         << bus.right << '\t' << bus.net_count << '\t' << bus.pin_count << '\t' << join_metadata_names(bus.net_names) << '\t'
-         << join_metadata_names(bus.pin_names) << '\n';
+    if (emit_text) {
+      file << sanitize_layer_text(bus.name, "") << '\t' << sanitize_layer_text(bus.bus_type, "unknown") << '\t' << bus.left << '\t'
+           << bus.right << '\t' << bus.net_count << '\t' << bus.pin_count << '\t' << join_metadata_names(bus.net_names) << '\t'
+           << join_metadata_names(bus.pin_names) << '\n';
+    }
   }
 
-  file.close();
-  if (!file)
-    return false;
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
   binary.finish();
   return true;
 } catch (...) {
@@ -670,27 +703,35 @@ try {
 
 bool write_group_metadata_file(const std::filesystem::path& path, std::span<const GeometryGroupMetadata> groups)
 try {
-  auto text_path = path;
-  text_path.replace_extension(".txt");
-  std::ofstream file(text_path);
-  if (!file) {
-    return false;
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "name\tregion\tinstance_count\tinstances\n";
   }
 
   GeometryDisplayWriter binary(path, {{"kind", "group"}, {"key", "group"}, {"label", "group"}}, GeometryDisplayWriter::Encoding::kRecords);
-  file << "name\tregion\tinstance_count\tinstances\n";
   for (const GeometryGroupMetadata& group : groups) {
     binary.record({{"name", group.name},
                    {"region_name", group.region_name},
                    {"instance_count", group.instance_count},
                    {"instance_names", group.instance_names}});
-    file << sanitize_layer_text(group.name, "") << '\t' << sanitize_layer_text(group.region_name, "") << '\t' << group.instance_count
-         << '\t' << join_metadata_names(group.instance_names) << '\n';
+    if (emit_text) {
+      file << sanitize_layer_text(group.name, "") << '\t' << sanitize_layer_text(group.region_name, "") << '\t' << group.instance_count
+           << '\t' << join_metadata_names(group.instance_names) << '\n';
+    }
   }
 
-  file.close();
-  if (!file)
-    return false;
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
   binary.finish();
   return true;
 } catch (...) {

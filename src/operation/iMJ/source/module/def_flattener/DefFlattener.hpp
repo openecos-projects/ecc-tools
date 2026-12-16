@@ -134,10 +134,9 @@ class DefFlattener
                               idb::IdbRegularWireSegment* source_segment, DFTransform transform);
   void copySpecialNetWireList(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design,
                               std::string hierarchy_name, DFTransform transform, DFNetBinding& net_binding);
-  void copySpecialWire(idb::IdbDesign* output_design, idb::IdbSpecialNet* output_net, idb::IdbSpecialWire* source_wire,
-                       DFTransform transform);
-  void copySpecialWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWireSegment* output_segment,
-                              idb::IdbSpecialWireSegment* source_segment, DFTransform transform);
+  void copySpecialWire(idb::IdbDesign* output_design, idb::IdbSpecialWireList* output_wires, idb::IdbSpecialWire* source_wire, DFTransform transform);
+  void copySpecialWireSegment(idb::IdbDesign* output_design, idb::IdbSpecialWire* output_wire, idb::IdbSpecialWireSegment* source_segment,
+                              DFTransform transform);
   void copyBoundaryPinGeometry(DFModel& df_model, idb::IdbDesign* output_design, idb::IdbDesign* source_design,
                                std::string hierarchy_name, DFTransform transform, DFNetBinding& net_binding);
   void copyBoundaryPinShape(idb::IdbDesign* output_design, idb::IdbPin* source_pin, idb::IdbNet* output_net,

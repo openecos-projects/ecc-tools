@@ -19,9 +19,9 @@
 namespace iplf {
 
 // check if a endpoint of a segment is overlayed by the layer_shape
-static void checkSegPointsOverlay(std::set<std::pair<int32_t, int32_t>>& points, IdbRegularWireSegment* seg, IdbLayerShape* layer_shape)
+static void checkSegPointsOverlay(std::set<std::pair<int32_t, int32_t>>& points, auto* seg, IdbLayerShape* layer_shape)
 {
-  if (seg->is_rect()) {
+  if (seg->is_rect() && !seg->is_wire() && !seg->is_via()) {
     return;
   }
   IdbLayer* shapeLayer = layer_shape->get_layer();
@@ -30,6 +30,9 @@ static void checkSegPointsOverlay(std::set<std::pair<int32_t, int32_t>>& points,
     std::vector<std::pair<int32_t, int32_t>> pts;
     if (seg->is_via()) {
       for (auto* via : seg->get_via_list()) {
+        if (!via) {
+          continue;
+        }
         if (via->get_bottom_layer_shape().get_layer() == shapeLayer || via->get_top_layer_shape().get_layer() == shapeLayer) {
           if (rect->containPoint(via->get_coordinate())) {
             auto* coord = via->get_coordinate();
@@ -69,13 +72,11 @@ static int32_t pinLength(IdbPin* pin, IdbNet* net)
    */
   int32_t length = 0;
   std::set<std::pair<int32_t, int32_t>> points;
-  for (auto* wire : net->get_wire_list()->get_wire_list()) {
-    for (auto* seg : wire->get_segment_list()) {
-      for (auto* layer_shape : pin->get_port_box_list()) {
-        checkSegPointsOverlay(points, seg, layer_shape);
-      }
+  net->for_each_segment([&](auto* seg) {
+    for (auto* layer_shape : pin->get_port_box_list()) {
+      checkSegPointsOverlay(points, seg, layer_shape);
     }
-  }
+  });
   if (points.size() < 2) {
     return 0;
   }
@@ -105,29 +106,45 @@ NetStatistics NetStatistics::extractNetInfo(IdbNet* net)
     y1 = std::max(y1, y);
   };
 
-  for (auto* wires : net->get_wire_list()->get_wire_list()) {
-    for (auto* seg : wires->get_segment_list()) {
-      int layer_index = seg->get_layer()->get_id();
-      net_info.RouteLayerLength[layer_index] += seg->length();
-      for (auto* via : seg->get_via_list()) {
-        int cutlayer_index = via->get_cut_layer_shape().get_layer()->get_id();
-        net_info.CutLayerVias[cutlayer_index]++;
-        net_info.Vias[via->get_name()]++;
+  net->for_each_segment([&](auto* seg) {
+    auto* layer = seg->get_layer();
+    if (layer && static_cast<size_t>(layer->get_id()) < net_info.RouteLayerLength.size()) {
+      net_info.RouteLayerLength[layer->get_id()] += seg->length();
+    }
+    const idb::IdbRoutingGeometry geometry(seg);
+    for (const auto& [metal_layer, rect] : geometry.rectangles()) {
+      const size_t index = metal_layer->get_id();
+      if (index < net_info.RouteLayerArea.size()) {
+        net_info.RouteLayerArea[index] += rect.get_area();
       }
     }
-  }
+    for (auto* via : seg->get_via_list()) {
+      auto* cut = via ? via->get_cut_layer_shape().get_layer() : nullptr;
+      if (cut && static_cast<size_t>(cut->get_id()) < net_info.CutLayerVias.size()) {
+        ++net_info.CutLayerVias[cut->get_id()];
+        ++net_info.Vias[via->get_name()];
+      }
+    }
+  });
 
   auto& pinlist = net->get_instance_pin_list()->get_pin_list();
 
   for (auto* pin : pinlist) {
     if (pinlist.size() > 2) {
-      auto* layer = pin->get_bottom_routing_layer_shape()->get_layer();
-      net_info.RouteLayerLength[layer->get_id()] += pinLength(pin, net);
+      auto* shape = pin->get_bottom_routing_layer_shape();
+      auto* layer = shape ? shape->get_layer() : nullptr;
+      if (layer && static_cast<size_t>(layer->get_id()) < net_info.RouteLayerLength.size()) {
+        net_info.RouteLayerLength[layer->get_id()] += pinLength(pin, net);
+      }
     }
     auto* coord = pin->get_average_coordinate();
     hpwl(coord->get_x(), coord->get_y());
   }
-  net_info.HPWL = y1 - y0 + x1 - x0;
+  for (auto* pin : net->get_io_pins()->get_pin_list()) {
+    auto* coord = pin->get_average_coordinate();
+    hpwl(coord->get_x(), coord->get_y());
+  }
+  net_info.HPWL = net_info.PinNum ? y1 - y0 + x1 - x0 : 0;
   net_info.TotalLength = std::accumulate(net_info.RouteLayerLength.begin(), net_info.RouteLayerLength.end(), 0L);
   net_info.TotalVias = std::accumulate(net_info.CutLayerVias.begin(), net_info.CutLayerVias.end(), 0L);
   return net_info;
@@ -155,7 +172,7 @@ static vector<std::string_view> cutString(std::string_view str, int n, int width
   }
   int64_t str_size = str.size();
   if (str_size > n * width) {
-    width = (str_size + 1) / n;
+    width = (str_size + n - 1) / n;
   }
   vector<std::string_view> vec(n);
   int i = 0;
@@ -171,26 +188,56 @@ void ReportRoute::createNetReport(IdbNet* net)
 {
   double dbu = dmInst->get_idb_layout()->get_units()->get_micron_dbu();
   auto net_info = NetStatistics::extractNetInfo(net);
-  double ratio = static_cast<double>(net_info.TotalLength) / net_info.HPWL;
-  int size = std::max(net_info.RouteLayerLength.size(), net_info.CutLayerVias.size());
-  while (size > 0 && net_info.RouteLayerLength[size - 1] == 0 && net_info.CutLayerVias[size - 1] == 0) {
-    --size;
-  }
+  const auto ratio = net_info.HPWL ? formatDouble(static_cast<double>(net_info.TotalLength) / net_info.HPWL) : "N/A";
+  // Routing and cut layers have independent indices and may have different counts.
+  auto used_rows = [](const auto& values) {
+    size_t count = values.size();
+    while (count && values[count - 1] == 0) {
+      --count;
+    }
+    return count;
+  };
+  const size_t size
+      = std::max({used_rows(net_info.RouteLayerLength), used_rows(net_info.CutLayerVias), used_rows(net_info.RouteLayerArea)});
   auto routing_layers = dmInst->get_idb_layout()->get_layers()->get_routing_layers();
   auto cut_layers = dmInst->get_idb_layout()->get_layers()->get_cut_layers();
   const int NAME_LENGTH = 42;
   auto name_slice = cutString(net_info.Name, size + 1, NAME_LENGTH);
 
-  std::vector<std::string> header
-      = {"\nNet Name", "  HPWL\nLength", " Routing\nLayer", "\nLength", " Cut\nLayer", " Via\nCount", "Wire Length\n To HPWL\nLength Ratio",
-         "Fan_in",     "Fan_out"};
+  std::vector<std::string> header = {"\nNet Name",
+                                     "  HPWL\nLength",
+                                     " Routing\nLayer",
+                                     "\nLength",
+                                     " Cut\nLayer",
+                                     " Via\nCount",
+                                     "Wire Length\n To HPWL\nLength Ratio",
+                                     "Fan_in",
+                                     "Fan_out",
+                                     "Metal Rect\nArea Sum (dbu^2)"};
   auto net_tbl = std::make_shared<ecc::ReportTable>("Net Information", header, -1);
   *net_tbl << name_slice[0] << formatDouble(net_info.HPWL / dbu) << "Total" << formatDouble(net_info.TotalLength / dbu) << "Total"
-           << net_info.TotalVias << formatDouble(ratio) << net_info.FanIn << net_info.FanOut << TABLE_ENDLINE;
+           << net_info.TotalVias << ratio << net_info.FanIn << net_info.FanOut
+           << std::accumulate(net_info.RouteLayerArea.begin(), net_info.RouteLayerArea.end(), uint64_t{0}) << TABLE_ENDLINE;
 
-  for (int i = 0; i < size; ++i) {
-    *net_tbl << name_slice[i + 1] << TABLE_SKIP << routing_layers[i]->get_name() << formatDouble(net_info.RouteLayerLength[i] / dbu)
-             << cut_layers[i]->get_name() << net_info.CutLayerVias[i] << TABLE_SKIP << TABLE_SKIP << TABLE_SKIP << TABLE_ENDLINE;
+  for (size_t i = 0; i < size; ++i) {
+    *net_tbl << name_slice[i + 1] << TABLE_SKIP;
+    if (i < routing_layers.size() && i < net_info.RouteLayerLength.size()) {
+      *net_tbl << routing_layers[i]->get_name() << formatDouble(net_info.RouteLayerLength[i] / dbu);
+    } else {
+      *net_tbl << TABLE_SKIP << TABLE_SKIP;
+    }
+    if (i < cut_layers.size() && i < net_info.CutLayerVias.size()) {
+      *net_tbl << cut_layers[i]->get_name() << net_info.CutLayerVias[i];
+    } else {
+      *net_tbl << TABLE_SKIP << TABLE_SKIP;
+    }
+    *net_tbl << TABLE_SKIP << TABLE_SKIP << TABLE_SKIP;
+    if (i < net_info.RouteLayerArea.size()) {
+      *net_tbl << net_info.RouteLayerArea[i];
+    } else {
+      *net_tbl << TABLE_SKIP;
+    }
+    *net_tbl << TABLE_ENDLINE;
   }
   net_tbl->row(0).set_cell_text_align(fort::text_align::center);
   net_tbl->column(3).set_cell_text_align(fort::text_align::right);
@@ -239,7 +286,7 @@ void ReportRoute::createSummaryReport()
   }
   this->add_table(getDesignStatsTable(summary.PinNum));
   this->add_table(getPinStatsTable(net_pins, netlist.size()));
-  this->add_table(getWireLengthStatsTable(summary.RouteLayerLength));
+  this->add_table(getWireLengthStatsTable(summary.RouteLayerLength, summary.RouteLayerArea));
   this->add_table(getViaCutStatsTable(summary.CutLayerVias));
   this->add_table(getLengthRangeTable(lengths, 10000));
 }
@@ -248,28 +295,31 @@ std::shared_ptr<ecc::ReportTable> ReportRoute::getPinStatsTable(vector<int64_t>&
 {
   std::vector<std::string> header{"Number Of\nConnected Pins", "Number\nof Pins", "Percentage\nof Nets"};
   auto tbl = std::make_shared<ecc::ReportTable>("Net Pin Statistics :", header, -1);
-  for (size_t i = 1; i < net_pins.size() - 1; ++i) {
-    *tbl << i << net_pins[i] << formatDouble((100.0 * net_pins[i]) / nets) << TABLE_ENDLINE;
+  for (size_t i = 0; i < net_pins.size() - 1; ++i) {
+    *tbl << i << net_pins[i] << formatDouble(nets ? 100.0 * net_pins[i] / nets : 0.0) << TABLE_ENDLINE;
   }
   std::string pins = std::string(">=") + std::to_string(net_pins.size() - 1);
-  *tbl << pins << net_pins.back() << formatDouble((100.0 * net_pins.back()) / nets) << TABLE_ENDLINE;
+  *tbl << pins << net_pins.back() << formatDouble(nets ? 100.0 * net_pins.back() / nets : 0.0) << TABLE_ENDLINE;
   tbl->set_cell_text_align(fort::text_align::right);
   return tbl;
 }
 
-std::shared_ptr<ecc::ReportTable> ReportRoute::getWireLengthStatsTable(const std::vector<int64_t>& routing_layer_length)
+std::shared_ptr<ecc::ReportTable> ReportRoute::getWireLengthStatsTable(const std::vector<int64_t>& routing_layer_length,
+                                                                       const std::vector<uint64_t>& metal_area)
 {
   auto routing_layers = dmInst->get_idb_layout()->get_layers()->get_routing_layers();
   int32_t dbu = dmInst->get_idb_layout()->get_units()->get_micron_dbu();
-  std::vector<std::string> header{"Layer Name", "Wire Length(dbu)", "Wire Length(um)"};
+  std::vector<std::string> header{"Layer Name", "Wire Length(dbu)", "Wire Length(um)", "Metal Rect Area Sum (dbu^2)"};
   auto tbl = std::make_shared<ecc::ReportTable>("Wire Length Statistics :", header, -1);
   int64_t total = 0;
   for (size_t i = 0; i < routing_layers.size(); ++i) {
     int64_t layer_len = routing_layer_length[i];
     total += layer_len;
-    *tbl << routing_layers[i]->get_name() << layer_len << formatDouble(static_cast<double>(layer_len) / dbu) << TABLE_ENDLINE;
+    *tbl << routing_layers[i]->get_name() << layer_len << formatDouble(static_cast<double>(layer_len) / dbu) << metal_area[i]
+         << TABLE_ENDLINE;
   }
-  *tbl << TABLE_HEAD << "Total" << total << formatDouble(static_cast<double>(total) / dbu) << TABLE_ENDLINE;
+  *tbl << TABLE_HEAD << "Total" << total << formatDouble(static_cast<double>(total) / dbu)
+       << std::accumulate(metal_area.begin(), metal_area.end(), uint64_t{0}) << TABLE_ENDLINE;
   tbl->column(0).set_cell_text_align(fort::text_align::center);
   tbl->column(1).set_cell_text_align(fort::text_align::right);
   tbl->column(2).set_cell_text_align(fort::text_align::right);
@@ -322,6 +372,9 @@ std::shared_ptr<ecc::ReportTable> ReportRoute::getLengthRangeTable(std::vector<i
     *tbl << ss.str() << distribution[i] << TABLE_ENDLINE;
     std::stringstream().swap(ss);
   }
+  if (lengths.empty()) {
+    return tbl;
+  }
   ss << formatDouble(tail / dbu, 2) << " um ~ " << formatDouble(lengths.back() / dbu, 2) << " um";
   *tbl << ss.str() << distribution.back() << TABLE_ENDLINE;
 
@@ -335,6 +388,7 @@ NetStatistics& NetStatistics::operator+=(const NetStatistics& ref)
   TotalVias += ref.TotalVias;
   for (size_t i = 0; i < RouteLayerLength.size(); ++i) {
     RouteLayerLength[i] += ref.RouteLayerLength[i];
+    RouteLayerArea[i] += ref.RouteLayerArea[i];
   }
   for (size_t i = 0; i < CutLayerVias.size(); ++i) {
     CutLayerVias[i] += ref.CutLayerVias[i];

@@ -8,6 +8,10 @@ endif()
 
 add_library(ifp_pdn_generator
     ${IFP_MODULE}/pdn_generator/PDNGenerator.cpp
+    ${IFP_MODULE}/pdn_generator/Mesh.cpp
+    ${IFP_MODULE}/pdn_generator/Cleanup.cpp
+    ${IFP_MODULE}/pdn_generator/Connections.cpp
+    ${IFP_MODULE}/pdn_generator/Repair.cpp
     ${IFP_MODULE}/pdn_generator/IOCoreConnect.cpp
 )
 

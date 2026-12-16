@@ -2,8 +2,11 @@
 
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
+
+#include "utility/logger/Logger.hpp"
 
 namespace spef {
 namespace {
@@ -267,19 +270,25 @@ std::string structuralDelimiters(const Exchange& exchange)
   return delims;
 }
 
-std::string unescapeNonStructural(const std::string& name, const std::string& structural)
+std::string unescapeNonStructural(std::string_view name, const std::string& structural, bool mapped = false,
+                                  bool* quoted_identifier = nullptr)
 {
   std::string result;
   result.reserve(name.size());
   for (std::size_t idx = 0; idx < name.size(); ++idx) {
     if (name[idx] == '\\' && idx + 1 < name.size()) {
       const char next = name[idx + 1];
+      // An escape before an identifier character in a map value quotes that
+      // character. In a direct name or pin suffix the backslash is literal.
       if (structural.find(next) != std::string::npos) {
         result.push_back('\\');
-        result.push_back(next);
-      } else {
-        result.push_back(next);
+      } else if (std::isalnum(static_cast<unsigned char>(next)) || next == '_') {
+        if (!mapped)
+          result.push_back('\\');
+        else if (quoted_identifier)
+          *quoted_identifier = true;
       }
+      result.push_back(next);
       ++idx;
       continue;
     }
@@ -288,23 +297,49 @@ std::string unescapeNonStructural(const std::string& name, const std::string& st
   return result;
 }
 
-std::string expandNameWith(const Exchange& exchange, const std::string& name, char pin_delimiter, const std::string& structural)
+// Distinct entries can expand to the same text. Key by the original map index.
+struct LiteralPrefixes
+{
+  std::vector<std::string>& names;
+  std::unordered_map<std::size_t, std::uint32_t> ids;
+
+  std::uint32_t intern(std::size_t index, const std::string& raw, const std::string& structural)
+  {
+    auto [it, inserted] = ids.try_emplace(index, names.size() + 1);
+    if (inserted)
+      names.push_back(unescapeNonStructural(raw, structural));
+    return it->second;
+  }
+};
+
+std::string expandNameWith(const Exchange& exchange, const std::string& name, char pin_delimiter, const std::string& structural,
+                           NameOrigin* origin = nullptr, LiteralPrefixes* literals = nullptr)
 {
   if (!text::startsWithNameIndex(name)) {
     return unescapeNonStructural(name, structural);
   }
 
-  const std::size_t begin = 1;
-  const std::size_t sep = name.find(pin_delimiter, begin);
-  const std::size_t index = static_cast<std::size_t>(std::strtoull(name.substr(begin, sep - begin).c_str(), nullptr, 10));
+  std::size_t index = 0;
+  const char* end = name.data() + name.size();
+  const auto [suffix, error] = std::from_chars(name.data() + 1, end, index);
   const auto map_it = exchange.index_to_name_map.find(index);
-  if (map_it == exchange.index_to_name_map.end()) {
+  if (error != std::errc{} || (suffix != end && (*suffix != pin_delimiter || suffix + 1 == end))
+      || map_it == exchange.index_to_name_map.end()) {
+    if (origin)
+      origin->mapped_prefix_length = NameOrigin::kUnresolved;
+    ECCLOG.warn(ecc::Loc::current(), exchange.file_name, " invalid or undefined NAME_MAP reference ", name);
     return name;
   }
 
-  std::string expanded = unescapeNonStructural(map_it->second, structural);
-  if (sep != std::string::npos) {
-    expanded += unescapeNonStructural(name.substr(sep), structural);
+  bool quoted_identifier = false;
+  std::string expanded = unescapeNonStructural(map_it->second, structural, true, &quoted_identifier);
+  if (origin) {
+    origin->mapped_prefix_length = expanded.size();
+    if (quoted_identifier && literals)
+      origin->literal_prefix_id = literals->intern(index, map_it->second, structural);
+  }
+  if (suffix != end) {
+    expanded += unescapeNonStructural(std::string_view(suffix, end), structural);
   }
   return expanded;
 }
@@ -331,38 +366,29 @@ std::string expandName(const Exchange& exchange, const std::string& name)
 
 void expandAllNames(Exchange& exchange)
 {
+  if (exchange.names_expanded)
+    return;
   const char pin_delimiter = declaredPinDelimiter(exchange);
   const std::string structural = structuralDelimiters(exchange);
-  const auto expand = [&](const std::string& name) { return expandNameWith(exchange, name, pin_delimiter, structural); };
+  LiteralPrefixes literals{exchange.literal_prefixes, {}};
+  const auto expand = [&](const std::string& name, NameOrigin* origin = nullptr) {
+    return expandNameWith(exchange, name, pin_delimiter, structural, origin, &literals);
+  };
 
   for (auto& port : exchange.ports) {
-    port.name = expand(port.name);
+    port.name = expand(port.name, &port.origin);
   }
 
   for (auto& net : exchange.nets) {
-    const std::string current_net_name = net.name;
-    net.name = expand(net.name);
+    net.name = expand(net.name, &net.origin);
     for (auto& conn : net.conns) {
-      conn.pin_port_name = expand(conn.pin_port_name);
+      conn.pin_port_name = expand(conn.pin_port_name, &conn.origin);
     }
-    for (auto& cap : net.caps) {
-      cap.node1 = expand(cap.node1);
-      if (!cap.node2.empty()) {
-        cap.node2 = expand(cap.node2);
-      } else if (cap.node1 == current_net_name) {
-        cap.node1 = net.name;
-      }
-    }
-    for (auto& res : net.ress) {
-      res.node1 = expand(res.node1);
-      if (!res.node2.empty()) {
-        res.node2 = expand(res.node2);
-      }
-    }
-    for (auto& inductance : net.inductances) {
-      inductance.node1 = expand(inductance.node1);
-      if (!inductance.node2.empty()) {
-        inductance.node2 = expand(inductance.node2);
+    for (auto* elements : {&net.caps, &net.ress, &net.inductances}) {
+      for (auto& element : *elements) {
+        element.node1 = expand(element.node1, &element.node1_origin);
+        if (!element.node2.empty())
+          element.node2 = expand(element.node2, &element.node2_origin);
       }
     }
   }
@@ -376,6 +402,7 @@ void expandAllNames(Exchange& exchange)
       }
     }
   }
+  exchange.names_expanded = true;
 }
 
 std::string getSpefCapUnit(const Exchange& exchange)

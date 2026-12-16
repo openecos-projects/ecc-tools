@@ -132,19 +132,20 @@ void CapExtractor::extractCornerCapacitance(int32_t corner_idx)
 void CapExtractor::buildGridSections(CornerData& corner)
 {
   auto& database = RCXDM.getDatabase();
-  const double unit = 1.0 / database.get_layout_data().get_dbu_per_micron();
+  const double layout_unit = 1.0 / database.get_layout_data().get_dbu_per_micron();
+  const double unit = corner.get_half_node_scale_factor() * layout_unit;
   TopologyWires wires(database, corner, unit);
   std::vector<std::vector<bool>> duplicates(wires.inputs.size());
   for (std::size_t i = 0; i < wires.inputs.size(); ++i) {
     auto& edge = *wires.edges[i];
-    const auto& line = edge.get_line_segment();
-    for (const auto& piece : _neighborhood->pieces(edge, line.get_lower(), line.get_upper(), unit, false)) {
+    const auto line = edge.get_capacitance_line();
+    for (const auto& piece : _neighborhood->pieces(edge, line.get_lower(), line.get_upper(), layout_unit, false)) {
       const auto sides = pattern::gridSides(edge, piece, unit);
       wires.addSpan(i, piece.lo, piece.hi, sides.lower, sides.upper);
       if (!edge.get_is_special_net()) duplicates[i].push_back(piece.duplicate);
     }
   }
-  const auto etched = evaluateWireEtchProfiles(wires.inputs, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar);
+  const auto etched = evaluateCapacitanceGridProfiles(wires.inputs);
   if (!etched) RCXLOG.error(Loc::current(), "Invalid capacitance geometry: ", etched.error);
   _sections.clear();
   for (std::size_t i = 0; i < wires.inputs.size(); ++i) {
@@ -197,12 +198,12 @@ std::string CapExtractor::extractEdgeIntervalCapacitance(int32_t corner_idx, int
   Database& database = RCXDM.getDatabase();
   NetEnv& net_env = database.get_net_env_list()[net_idx];
   EdgeEnvInterval& env_interval = net_env.get_edge_interval_list(edge_idx)[interval_idx];
-  std::vector<int32_t> coord_list;
-  coord_list.push_back(env_interval.get_start_coord());
-  coord_list.push_back(env_interval.get_end_coord());
+  const auto& edge = database.get_topo_pool().get_net_edge_list(net_idx)[edge_idx];
+  const auto [lo, hi] = edge.get_capacitance_span(env_interval.get_start_coord(), env_interval.get_end_coord());
+  std::vector<int32_t> coord_list{lo, hi};
   for (CrossLayerOverlap& cross_layer_overlap : env_interval.get_cross_layer_overlap_list()) {
-    coord_list.push_back(std::max(env_interval.get_start_coord(), cross_layer_overlap.get_start_coord()));
-    coord_list.push_back(std::min(env_interval.get_end_coord(), cross_layer_overlap.get_end_coord()));
+    coord_list.push_back(std::max(lo, cross_layer_overlap.get_start_coord()));
+    coord_list.push_back(std::min(hi, cross_layer_overlap.get_end_coord()));
   }
   RCXUTIL.sortAndUnique(coord_list);
 
@@ -241,8 +242,26 @@ std::string CapExtractor::extractCapacitanceSpan(int32_t corner_idx, int32_t net
   for (; part != sections.end() && part->lo < end_coord; ++part) {
     const int32_t lo = std::max(start_coord, part->lo), hi = std::min(end_coord, part->hi);
     std::string error;
-    const auto caps = _grid->queryChecked(master, below, above, part->width, part->lower_spacing, part->upper_spacing, error);
+    const auto lower = pattern::gridFace(part->width, part->lower_spacing, part->lower != nullptr);
+    const auto upper = pattern::gridFace(part->width, part->upper_spacing, part->upper != nullptr);
+    // Etch and wall correction use process micrometres. Like the length
+    // integral, the P-grid axes are in layout micrometres.
+    const double scale = corner.get_half_node_scale_factor();
+    const double left = part->lower ? lower.spacing / scale : -1;
+    const double right = part->upper ? upper.spacing / scale : -1;
+    auto lookup = [&](double width) { return _grid->queryChecked(master, below, above, width / scale, left, right, error); };
+    auto caps = lookup(lower.width);
     if (!caps) return error;
+    if (lower.width != upper.width) {
+      // A closing gap changes only its facing wall. Use the table's
+      // directional ground and coupling contributions from each lookup.
+      const auto other = lookup(upper.width);
+      if (!other) return error;
+      caps->ground = caps->ground_low + other->ground_high;
+      caps->right = other->right;
+      caps->width_clamped |= other->width_clamped;
+      caps->gap_clamped |= other->gap_clamped;
+    }
     _neighborhood->recordGridCoverage(hi - lo, caps->width_clamped, caps->gap_clamped);
     const double length = unit * (hi - lo);
     ground[edge_idx] += length * caps->ground;

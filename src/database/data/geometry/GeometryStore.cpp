@@ -271,6 +271,12 @@ void GeometryStore::add_owner_name(OwnerType type, OwnerId owner_id, std::string
     return;
   }
 
+  const OwnerIndexKey owner_key = make_owner_key(type, owner_id);
+  auto& keys = _name_index[std::string{name}];
+  if (std::find(keys.begin(), keys.end(), owner_key) != keys.end()) {
+    return;
+  }
+
   GeometryNameRecord record;
   record.owner_type = type;
   record.owner_id = owner_id;
@@ -280,7 +286,7 @@ void GeometryStore::add_owner_name(OwnerType type, OwnerId owner_id, std::string
   const auto* name_begin = reinterpret_cast<const std::byte*>(name.data());
   _name_payloads.insert(_name_payloads.end(), name_begin, name_begin + name.size());
   _name_records.push_back(record);
-  _name_index[std::string{name}].push_back(make_owner_key(type, owner_id));
+  keys.push_back(owner_key);
 }
 
 NameId GeometryStore::add_local_name(std::string_view name)
@@ -303,6 +309,11 @@ NameId GeometryStore::add_local_name(std::string_view name)
 
 bool GeometryStore::update_rect(ShapeId id, Rect32 rect, uint64_t command_id)
 {
+  return update_rect(id, rect, command_id, std::nullopt);
+}
+
+bool GeometryStore::update_rect(ShapeId id, Rect32 rect, uint64_t command_id, std::optional<uint16_t> flags)
+{
   const ShapeRecord* current = _shapes.find(id);
   if (current == nullptr || current->state != ShapeState::kAlive || current->kind != ShapeKind::kRect) {
     return false;
@@ -314,6 +325,7 @@ bool GeometryStore::update_rect(ShapeId id, Rect32 rect, uint64_t command_id)
   ShapeRecord updated = old_record;
   updated.version = current->version + 1;
   updated.bbox = rect;
+  updated.flags = flags.value_or(old_record.flags);
 
   const RectPayload payload{rect};
   if (!_shapes.update(id, updated, payload)) {
