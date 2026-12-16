@@ -373,9 +373,9 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
   }
 
   params_.enable_layer_balance = true;
-  params_.layer_balance_weight = 8.0;
-  params_.layer_balance_start_util = 0.55;
-  params_.layer_balance_full_util = 0.80;
+  params_.layer_balance_weight = GRParams::kDefaultLayerBalanceWeight;
+  params_.layer_balance_start_util = GRParams::kDefaultLayerBalanceStartUtil;
+  params_.layer_balance_full_util = GRParams::kDefaultLayerBalanceFullUtil;
   if (resume_refinement) {
     RTInterface::loadBaseGRCheckpoint(checkpoint_dir, *this);
     grid_graph_.buildStaticConnectivity();
