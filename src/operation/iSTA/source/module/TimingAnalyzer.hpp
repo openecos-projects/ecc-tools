@@ -24,8 +24,8 @@ class DelayCalculator;
 class TimingAnalyzer
 {
  public:
-  TimingAnalyzer(Database& database, DelayCalculator& delay, bool check_constant_capacitance = false)
-      : _database(database), _delay(delay), _check_constant_capacitance(check_constant_capacitance)
+  TimingAnalyzer(Database& database, DelayCalculator& delay, bool check_constant_capacitance = false, int threads = 1)
+      : _database(database), _delay(delay), _check_constant_capacitance(check_constant_capacitance), _threads(threads)
   {
   }
   void prepareStructure();
@@ -36,5 +36,6 @@ class TimingAnalyzer
   Database& _database;
   DelayCalculator& _delay;
   bool _check_constant_capacitance;
+  int _threads;
 };
 }  // namespace ista

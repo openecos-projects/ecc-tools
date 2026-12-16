@@ -17,6 +17,9 @@
 #include "RequiredPropagator.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <omp.h>
 #include <cmath>
 #include <cstddef>
 #include <deque>
@@ -309,7 +312,9 @@ void RequiredPropagator::propagateRequiredArc(Arc& arc)
 void RequiredPropagator::updateSlack()
 {
   Database& database = _database;
-  for (GraphVertex& vertex : database.graph().vertices()) {
+  const auto& required_values = _required;
+  const auto& setup_checks = _setup_checks;
+  const auto update = [&](GraphVertex& vertex) {
     TimingPoint& timing_point = vertex.get_timing_point();
     const TimingPathState* worst = nullptr;
     double slack = std::numeric_limits<double>::infinity(), required = 0.0;
@@ -318,8 +323,8 @@ void RequiredPropagator::updateSlack()
       for (const auto& [source, edges] : mode->second)
         for (const auto& [edge, states] : edges)
           for (const auto& [tag, state] : states) {
-            const auto value = _required.find(&state);
-            if (value != _required.end() && value->second - state.get_arrival() < slack) {
+            const auto value = required_values.find(&state);
+            if (value != required_values.end() && value->second - state.get_arrival() < slack) {
               slack = value->second - state.get_arrival();
               required = value->second;
               worst = &state;
@@ -331,10 +336,33 @@ void RequiredPropagator::updateSlack()
       timing_point.set_slack(slack);
       timing_point.set_launch_time(worst->get_launch_time());
       timing_point.setLaunchClock(worst->get_clock_name());
-      if (auto check = _setup_checks.find(worst); check != _setup_checks.end())
+      if (auto check = setup_checks.find(worst); check != setup_checks.end())
         timing_point.set_setup_check_time(check->second);
     }
+  };
+  auto& vertices = database.graph().vertices();
+  const int workers = omp_in_parallel() ? 1 : std::max(1, std::min({_threads, 32, static_cast<int>(std::min<std::size_t>(vertices.size() / 128, 32)), omp_get_thread_limit()}));
+  if (workers == 1) {
+    for (auto& vertex : vertices)
+      update(vertex);
+    return;
   }
+  std::vector<std::exception_ptr> errors(workers);
+  std::atomic<bool> failed{false};
+#pragma omp parallel for num_threads(workers) schedule(static)
+  for (std::size_t index = 0; index < vertices.size(); ++index) {
+    if (failed.load(std::memory_order_relaxed))
+      continue;
+    try {
+      update(vertices[index]);
+    } catch (...) {
+      errors[omp_get_thread_num()] = std::current_exception();
+      failed.store(true, std::memory_order_relaxed);
+    }
+  }
+  for (const auto& error : errors)
+    if (error)
+      std::rethrow_exception(error);
 }
 
 }  // namespace ista

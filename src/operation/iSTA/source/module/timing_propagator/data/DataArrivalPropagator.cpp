@@ -17,6 +17,7 @@
 #include "DataArrivalPropagator.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -26,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include "ArrivalLevelPlan.hpp"
+#include "Logger.hpp"
 #include "../PathStatePruning.hpp"
 #include "TransitionFilter.hpp"
 #include "network/Network.hpp"
@@ -115,6 +118,28 @@ void DataArrivalPropagator::propagate()
     }
   }
   database.graph().setPathStatesPruned(false);
+  if (_threads > 1) {
+    const detail::ArrivalLevelPlan plan(database);
+    std::atomic<bool> pruned{false};
+    if (plan.execute(_threads, [&](int32_t vertex_idx) {
+          // Sink ownership and stable fanin order preserve tolerance decisions
+          // and the complete winning predecessor/tag, including seeded states.
+          for (const auto arc_idx : plan.incoming(vertex_idx))
+            propagateArrivalArc(arc_idx);
+          std::vector<std::string_view> allowed;
+          if (prune)
+            for (std::size_t clock = 0; clock < clocks.size(); ++clock)
+              if (reaches_safe[clock][vertex_idx] && !reaches_unsafe[clock][vertex_idx])
+                allowed.push_back(clocks[clock]);
+          if (!allowed.empty() && _path_query.prunePathStates(graph.vertices()[vertex_idx].get_timing_point(), remaining_arcs[vertex_idx], &allowed))
+            pruned.store(true, std::memory_order_relaxed);
+        })) {
+      graph.setPathStatesPruned(pruned.load(std::memory_order_relaxed));
+      STALOG.info(Loc::current(), "Arrival level execution: vertices=", graph.vertices().size(), ", levels=", plan.levelCount(),
+                  ", widest=", plan.widestLevel(), ", worker_cap=", plan.workers(_threads));
+      return;
+    }
+  }
   std::vector<std::string_view> allowed_clocks;
   allowed_clocks.reserve(clocks.size());
   for (int32_t vertex_idx : database.graph().vertexOrder()) {
@@ -209,12 +234,12 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
   }
 
   TimingPoint& sink_point = database.graph().sinkPoint(arc);
-  std::map<std::string, TimingPathState>& source_path_state_map = _path_query.getPathStateMap(source_point, analysis_type, source_type, input_trans_type);
+  const auto& source_path_state_map = static_cast<const TimingPoint&>(source_point).get_path_state_map().at(analysis_type).at(source_type).at(input_trans_type);
   // Arc delay depends on the analysis and transition pair, not the launch tag.
   // Query lazily so arcs with only invalid/filtered states still do no work.
   std::optional<double> shared_arc_delay;
-  for (std::pair<const std::string, TimingPathState>& source_path_state_pair : source_path_state_map) {
-    TimingPathState& source_path_state = source_path_state_pair.second;
+  for (const auto& source_path_state_pair : source_path_state_map) {
+    const TimingPathState& source_path_state = source_path_state_pair.second;
     if (!_path_query.isFinite(source_path_state.get_arrival())) {
       continue;
     }

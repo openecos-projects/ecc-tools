@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <cmath>
+#include <bit>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <Eigen/Eigenvalues>
@@ -134,6 +136,76 @@ void testIdealShortInLoop()
           "short contraction discarded a parallel conductive branch");
 }
 
+void testParallelHighFanout()
+{
+  using namespace ista;
+  Database db;
+  Config config;
+  config.small_net_limit_ps = 0.;  // Exercise the complete Arnoldi producer.
+  const std::string source = "source", name = "parallel_fanout";
+  auto& logical = db.network().nets()[name];
+  logical.set_net_name(name);
+  logical.set_driver_pin_list({source});
+  auto& parasitic = db.parasitics().nets()[name];
+  parasitic.set_net_name(name);
+  for (int index = 0; index <= 128; ++index) {
+    const auto pin_name = index == 0 ? source : "load" + std::to_string(index);
+    auto& pin = db.network().pins()[pin_name];
+    pin.set_full_name(db.strings(), pin_name);
+    pin.set_net_name(db.strings(), name);
+    pin.set_is_port(true);
+    logical.get_pin_name_list().push_back(pin_name);
+    parasitic.get_node_map()[pin_name].set_capacitance(.001 + (index % 7) * .0001);
+    if (index) {
+      logical.get_load_pin_list().push_back(pin_name);
+      ParasiticResistor resistor;
+      resistor.set_source_node(source);
+      resistor.set_sink_node(pin_name);
+      resistor.set_resistance(20. + index);
+      parasitic.get_resistor_list().push_back(resistor);
+    }
+  }
+  TimingArc timing;
+  for (auto edge : {TransType::kRise, TransType::kFall}) {
+    auto& delay = timing.get_delay_table_map()[edge];
+    delay.set_variable_type1(TimingTableVariableType::kOutputCapacitance);
+    delay.set_axis_list({{0., 1.}});
+    delay.set_value_list({.2, 3.2});
+    auto& slew = timing.get_slew_table_map()[edge];
+    slew.set_variable_type1(TimingTableVariableType::kOutputCapacitance);
+    slew.set_axis_list({{0., 1.}});
+    slew.set_value_list({.1, 4.1});
+  }
+  PinCapacitanceCalculator caps(db);
+  RcTreeAnalyzer rc(db, caps);
+  RcModelBuilder models(db, config, rc);
+  ReceiverThresholdCalculator thresholds(db);
+  ArnoldiResponseCalculator calculator(db, config, rc, models, thresholds);
+  const auto equal = [](double a, double b) {
+    require(std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b), "producer parallel result differs in bits");
+  };
+  for (auto analysis : {AnalysisType::kMin, AnalysisType::kMax})
+    for (auto edge : {TransType::kRise, TransType::kFall}) {
+      config.thread_number = 1;
+      calculator.clear();
+      const auto serial = calculator.response(source, timing, analysis, edge, .1);
+      require(serial.get_is_valid() && serial.get_wire_delay_map().size() == 129, "high-fanout producer failed");
+      require(models.arnoldiModel(parasitic, source, analysis, edge).get_term_node_list().size() == 129,
+              "high-fanout fixture missed the parallel threshold");
+      config.thread_number = 4;
+      calculator.clear();
+      const auto& parallel = calculator.response(source, timing, analysis, edge, .1);
+      require(parallel.get_is_valid(), "parallel high-fanout producer failed");
+      equal(serial.get_effective_capacitance(), parallel.get_effective_capacitance());
+      equal(serial.get_gate_delay(), parallel.get_gate_delay());
+      equal(serial.get_driver_slew(), parallel.get_driver_slew());
+      for (const auto& [pin, delay] : serial.get_wire_delay_map())
+        equal(delay, parallel.get_wire_delay_map().at(pin));
+      for (const auto& [pin, slew] : serial.get_load_slew_map())
+        equal(slew, parallel.get_load_slew_map().at(pin));
+    }
+}
+
 void testScaledLadderAgainstNodalSolution()
 {
   using namespace ista;
@@ -214,5 +286,6 @@ int main()
 {
   testDistinctRcBranches();
   testIdealShortInLoop();
+  testParallelHighFanout();
   testScaledLadderAgainstNodalSolution();
 }

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "ParasiticArnoldiModel.hpp"
@@ -38,8 +39,20 @@ struct ArnoldiDelayResult
 class ArnoldiDelayCalculator
 {
  public:
+  struct Request
+  {
+    const TimingArc* timing_arc;
+    TransType edge;
+    double input_slew;
+    const ParasiticArnoldiModel* model;
+  };
+  // Inputs are frozen for the call. Outputs retain request order; repeated
+  // keys are allowed and occupy independent slots. The caller owns cache
+  // deduplication/publication. Bounded batches never copy the session database.
+  static constexpr std::size_t kMaxBatchSize = 4096;
+  std::vector<std::optional<ArnoldiDelayResult>> calculateBatch(std::span<const Request> requests, int threads) const;
   std::optional<ArnoldiDelayResult> calculate(TimingArc& timing_arc, TransType output_trans_type, double input_slew,
-                                             const ParasiticArnoldiModel& arnoldi_model) const;
+                                             const ParasiticArnoldiModel& arnoldi_model, int terminal_threads = 1) const;
 
  private:
   static double tableDelay(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double output_load);

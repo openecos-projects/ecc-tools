@@ -159,12 +159,12 @@ void TimingAnalyzer::analyze(bool reuse_structure)
   database.graph().clearTiming();
   ClockPropagator(database, _delay).propagate();
   ClockGatingChecker(database).infer();
-  DataPropagator(database, _delay).propagate();
+  DataPropagator(database, _delay, _threads).propagate();
 
   {
     // Clock topology/waveforms stay fixed throughout required/path analysis.
     PathChecker check(database, _delay, ClockReconvergenceCalculator::CacheMode::kSnapshot);
-    RequiredPropagator(database, check).propagate();
+    RequiredPropagator(database, check, _threads).propagate();
     PathAnalyzer(database, check).analyze();
   }
   database.fanoutChecks() = FanoutChecker(database).check();

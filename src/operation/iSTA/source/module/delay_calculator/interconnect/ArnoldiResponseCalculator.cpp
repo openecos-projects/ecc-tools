@@ -167,7 +167,7 @@ DriverResponse ArnoldiResponseCalculator::calculate(const std::string& output_pi
     cacheDriverResponse(output_pin, analysis_type, output_trans_type, compact->get_driver_slew(), *compact);
     return *compact;
   }
-  auto calculated = ArnoldiDelayCalculator{}.calculate(timing_arc, output_trans_type, input_slew, arnoldi_model);
+  auto calculated = ArnoldiDelayCalculator{}.calculate(timing_arc, output_trans_type, input_slew, arnoldi_model, std::max(1, _config.thread_number));
   if (!calculated) {
     return timing_result;
   }

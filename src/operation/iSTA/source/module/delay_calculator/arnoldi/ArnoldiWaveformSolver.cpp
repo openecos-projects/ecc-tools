@@ -25,10 +25,54 @@
 #include <numeric>
 #include <utility>
 #include <vector>
+#include <stdexcept>
+
+#include <omp.h>
 
 #include "TimingTolerance.hpp"
 
 namespace ista {
+std::optional<InputPortDelayResult> ArnoldiWaveformSolver::terminalResponse(double ramp, double start,
+                                                                          const ParasiticArnoldiPoleResidue& waveform,
+                                                                          const WaveformThresholds& thresholds, int threads)
+{
+  if (threads < 1)
+    throw std::invalid_argument("Arnoldi terminal threads must be positive");
+  if (!waveform.get_is_valid() || !(ramp >= 0.) || !std::isfinite(ramp) || !std::isfinite(start)
+      || !(thresholds.delay > 0. && thresholds.delay < 1. && thresholds.lower > 0. && thresholds.upper < 1.
+           && thresholds.upper > thresholds.lower && thresholds.derate > 0.) || !std::isfinite(thresholds.derate))
+    return std::nullopt;
+  const auto count = waveform.get_residue_list().size();
+  InputPortDelayResult result{std::vector<double>(count, std::numeric_limits<double>::quiet_NaN()),
+                              std::vector<double>(count, std::numeric_limits<double>::quiet_NaN())};
+  std::vector<std::uint8_t> valid(count, 0);
+  // Avoid nested teams and team setup for ordinary small-fanout nets. Leave
+  // at least 32 terminals per worker even when the configured count is large.
+  const int workers = count < 128 || omp_in_parallel() ? 1
+      : std::min({threads, static_cast<int>(std::min<std::size_t>(count / 32, 1024)), omp_get_thread_limit()});
+  const auto solve = [&](std::size_t term) {
+    double early = 0., middle = 0., late = 0.;
+    crossingTime(ramp, waveform, term, thresholds.upper, early, thresholds.delay, middle, thresholds.lower, late);
+    if (!std::isfinite(early) || !std::isfinite(middle) || !std::isfinite(late) || late < early)
+      return;
+    result.delays[term] = middle + start;
+    result.slews[term] = (late - early) / thresholds.derate;
+    valid[term] = 1;
+  };
+  if (workers > 1) {
+#pragma omp parallel for num_threads(workers) schedule(static)
+    for (std::size_t term = 0; term < count; ++term)
+      solve(term);
+  } else {
+    for (std::size_t term = 0; term < count; ++term)
+      solve(term);
+  }
+  for (std::size_t term = 0; term < count; ++term)
+    if (!valid[term])
+      return std::nullopt;
+  return result;
+}
+
 namespace {
 // Integral from 0 to x of (1 - exp(-u)). Direct subtraction loses the
 // charge of slow modes when their time constant greatly exceeds the ramp.

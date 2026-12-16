@@ -46,6 +46,10 @@ struct InputPortDelayResult
 class ArnoldiWaveformSolver
 {
  public:
+  // Parallelize only independent terminal crossings after driver convergence.
+  // Small nets and calls within an outer parallel region stay serial.
+  static std::optional<InputPortDelayResult> terminalResponse(double ramp, double start, const ParasiticArnoldiPoleResidue& waveform,
+                                                              const WaveformThresholds& thresholds, int threads = 1);
   // Prescribed voltage source: nonnegative finite slew, no drive resistance.
   // Zero time constants retain their ideal-ramp contribution.
   static std::optional<InputPortDelayResult> inputPortResponse(const ParasiticArnoldiModel& model, TransType transition, double input_slew,

@@ -21,6 +21,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #include "ArnoldiWaveformSolver.hpp"
@@ -140,8 +141,10 @@ bool validModel(const ParasiticArnoldiModel& model)
 }  // namespace
 
 std::optional<ArnoldiDelayResult> ArnoldiDelayCalculator::calculate(TimingArc& timing_arc, TransType edge, double input_slew,
-                                                                   const ParasiticArnoldiModel& model) const
+                                                                   const ParasiticArnoldiModel& model, int terminal_threads) const
 {
+  if (terminal_threads < 1)
+    throw std::invalid_argument("Arnoldi terminal threads must be positive");
   if (!validModel(model) || !(input_slew >= 0.) || !std::isfinite(input_slew))
     return std::nullopt;
   const auto delay_table = timing_arc.get_delay_table_map().find(edge);
@@ -296,16 +299,11 @@ std::optional<ArnoldiDelayResult> ArnoldiDelayCalculator::calculate(TimingArc& t
   if (!state)
     return std::nullopt;
 
-  std::vector<double> delays, slews;
-  for (std::size_t term = 0; term < model.get_term_node_list().size(); ++term) {
-    double early = 0., middle = 0., late = 0.;
-    ArnoldiWaveformSolver::crossingTime(state->driver.ramp, state->waveform, term, upper, early, threshold, middle, lower, late);
-    if (!std::isfinite(early) || !std::isfinite(middle) || !std::isfinite(late) || late < early)
-      return std::nullopt;
-    delays.push_back(middle + state->driver.start);
-    slews.push_back((late - early) / derate);
-  }
-  return ArnoldiDelayResult{state->capacitance, state->driver.resistance, std::move(delays), std::move(slews),
+  auto terminals = ArnoldiWaveformSolver::terminalResponse(state->driver.ramp, state->driver.start, state->waveform,
+                                                          {threshold, lower, upper, derate}, terminal_threads);
+  if (!terminals)
+    return std::nullopt;
+  return ArnoldiDelayResult{state->capacitance, state->driver.resistance, std::move(terminals->delays), std::move(terminals->slews),
                            state->driver.ramp, std::move(state->waveform)};
 }
 

@@ -699,9 +699,15 @@ bool TimingStateQuery::hasPathState(TimingPoint& timing_point, AnalysisType anal
 
 bool TimingStateQuery::hasPathState(TimingPoint& timing_point, AnalysisType analysis_type, PathSourceType source_type, TransType trans_type)
 {
-  return timing_point.get_path_state_map().count(analysis_type) > 0 && timing_point.get_path_state_map()[analysis_type].count(source_type) > 0
-         && timing_point.get_path_state_map()[analysis_type][source_type].count(trans_type) > 0
-         && !timing_point.get_path_state_map()[analysis_type][source_type][trans_type].empty();
+  const auto& modes = static_cast<const TimingPoint&>(timing_point).get_path_state_map();
+  const auto mode = modes.find(analysis_type);
+  if (mode == modes.end())
+    return false;
+  const auto source = mode->second.find(source_type);
+  if (source == mode->second.end())
+    return false;
+  const auto edge = source->second.find(trans_type);
+  return edge != source->second.end() && !edge->second.empty();
 }
 
 std::map<std::string, TimingPathState>& TimingStateQuery::getPathStateMap(TimingPoint& timing_point, AnalysisType analysis_type, PathSourceType source_type,

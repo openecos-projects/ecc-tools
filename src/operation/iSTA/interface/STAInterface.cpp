@@ -252,7 +252,7 @@ void STAInterface::runSTA()
   STALOG.info(Loc::current(), "Starting...");
 
   try {
-    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0).analyze(_model_ready);
+    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0, STADM.getConfig().thread_number).analyze(_model_ready);
 
     TimingReporter(STADM.getDatabase(), STADM.getConfig()).report();
 
@@ -291,7 +291,7 @@ void STAInterface::extractLib()
   STALOG.info(Loc::current(), "Starting...");
 
   try {
-    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0).analyze();
+    TimingAnalyzer(STADM.getDatabase(), STADC, STADM.getConfig().check_constant_capacitance != 0, STADM.getConfig().thread_number).analyze();
 
     PathChecker check(STADM.getDatabase(), STADC);
     auto timing_model = ModelExtractor(STADM.getDatabase(), check).extract();
