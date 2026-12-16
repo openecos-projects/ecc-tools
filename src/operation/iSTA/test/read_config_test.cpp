@@ -2,6 +2,7 @@
 #include <omp.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <any>
 #include <cstdint>
 #include <filesystem>
@@ -27,9 +28,12 @@ int main()
   DataManager::initInst();
   Config& config = STADM.getConfig();
   std::map<std::string, std::any> options;
+  const int available_threads = std::min(omp_get_num_procs(), omp_get_thread_limit());
+  omp_set_num_threads(available_threads == 1 ? 2 : 1);
   STADM.readConfig(options);
   require(options.empty(), "default lookup mutated input");
-  require(config.temp_directory_path == "./sta_temp_directory" && config.thread_number == 128, "default execution config");
+  require(config.temp_directory_path == "./sta_temp_directory", "default output directory");
+  require(config.thread_number == available_threads && omp_get_max_threads() == available_threads, "default thread count ignored available CPUs");
   require(config.path_report_number == 1 && config.endpoint_path_report_number == 1 && !config.is_path_report_number_specified, "default report limits");
   require(config.output_timing_reports == 1 && config.output_timing_features == 1 && config.timing_path_limit == 20 && config.min_slew_degradation == 0
               && config.adjust_driver_resistance == 0 && config.timing_corner.empty(),
@@ -69,13 +73,15 @@ int main()
   require(config.has_timing_report_slack_lesser_than && config.has_timing_report_slack_greater_than && config.timing_report_slack_lesser_than == 0.25
               && config.timing_report_slack_greater_than == -0.75,
           "slack bounds changed");
-  require(config.temp_directory_path == "custom" && config.timing_corner == "slow" && omp_get_max_threads() == 2 && config.output_timing_reports == 0
+  require(config.thread_number == 2 && omp_get_max_threads() == 2, "explicit thread count ignored");
+  require(config.temp_directory_path == "custom" && config.timing_corner == "slow" && config.output_timing_reports == 0
               && config.output_timing_features == 0 && config.timing_path_limit == 9 && config.min_slew_degradation == 1
               && config.adjust_driver_resistance == 0,
           "explicit config changed");
   require(config.check_constant_capacitance == 1, "explicit calculation/check policy ignored");
   options.clear();
   STADM.readConfig(options);
+  require(config.thread_number == available_threads && omp_get_max_threads() == available_threads, "thread override leaked across initialization");
   require(config.check_constant_capacitance == 0, "calculation/check policy leaked across initialization");
   require(!config.has_timing_report_slack_lesser_than && !config.has_timing_report_slack_greater_than && config.timing_report_slack_lesser_than == 0.25
               && config.timing_report_slack_greater_than == -0.75,
