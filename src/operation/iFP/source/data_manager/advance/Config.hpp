@@ -30,12 +30,13 @@ namespace ifp {
 
 struct PGIOCoreConnectConfig
 {
-  // Only same-layer collinear direct extensions and straight bridges are
-  // enabled. Blocked or misaligned rails remain unresolved; no bend fallback.
+  // Only straight paths (collinear direct_extension, preferred-direction
+  // cross_layer_bridge with legal via landing, and same-layer straight_bridge)
+  // are enabled. Blocked or misaligned rails remain unresolved; no bend fallback.
   bool enabled = false;
   // Empty means the resolved core POWER/GROUND nets.
   std::vector<std::string> nets;
-  // Empty means the layers declared by the core stripe definitions.
+  // Empty allows all core-facing routing layers on the IO power pin.
   std::vector<std::string> pin_layers;
   bool fail_on_unresolved = false;
   // Electrical requirement; configurable.

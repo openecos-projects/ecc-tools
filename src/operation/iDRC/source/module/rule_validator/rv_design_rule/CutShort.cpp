@@ -23,6 +23,9 @@ void RuleValidator::verifyCutShort(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
 
   for (const auto& [cut_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksCutLayer(cut_layer_idx, false)) {
+      continue;
+    }
     if (rv_layer_data.cut_pool.empty()) {
       continue;
     }
@@ -80,7 +83,7 @@ void RuleValidator::verifyCutShort(RVCluster& rv_cluster)
         layer_violations.erase(last, layer_violations.end());
       }
 
-      auto& final_list = rv_cluster.get_violation_list();
+      auto& final_list = rv_cluster.cutViolations(cut_layer_idx, false);
       final_list.insert(final_list.end(), std::make_move_iterator(layer_violations.begin()), std::make_move_iterator(layer_violations.end()));
     }
   }

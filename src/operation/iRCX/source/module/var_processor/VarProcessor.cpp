@@ -16,11 +16,13 @@
 // ***************************************************************************************
 #include "VarProcessor.hpp"
 
-#include "Utility.hpp"
+#include "DensityGeometry.hpp"
+#include "LayoutMetal.hpp"
 #include "ProcessBinding.hpp"
+#include "ProcessEvaluator.hpp"
+#include "TopologyWires.hpp"
 
 namespace ircx {
-
 // public
 
 void VarProcessor::initInst()
@@ -53,8 +55,22 @@ void VarProcessor::process()
   Monitor monitor;
   RCXLOG.info(Loc::current(), "Starting...");
 
-  buildCornerNetEtchProfilePool();
-  applyCornerNetEffectiveGeometryList();
+  if (RCXDM.getDatabase().get_layout_data().get_dbu_per_micron() <= 0)
+    RCXLOG.error(Loc::current(), "invalid process geometry database unit");
+  for (const auto& corner : RCXDM.getDatabase().get_corner_data_list()) {
+    const double scale = corner.get_half_node_scale_factor();
+    if (!std::isfinite(scale) || scale <= 0)
+      RCXLOG.error(Loc::current(), "invalid process geometry HALF_NODE_SCALE_FACTOR");
+  }
+  auto& database = RCXDM.getDatabase();
+  const int32_t corners = static_cast<int32_t>(database.get_corner_data_list().size());
+  CornerNetPool<NetEtchProfile> profiles;
+  profiles.init(corners, database.get_layout_data().get_regular_net_num());
+  for (int32_t corner = 0; corner < corners; ++corner) {
+    const auto built = buildCornerEtchProfiles(corner, profiles);
+    if (!built) RCXLOG.error(Loc::current(), "Resistance geometry failed for corner ", corner, ": ", built.error);
+  }
+  database.get_corner_net_etch_profile_pool() = std::move(profiles);
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -63,125 +79,99 @@ void VarProcessor::process()
 
 VarProcessor* VarProcessor::_vp_instance = nullptr;
 
-void VarProcessor::buildCornerNetEtchProfilePool()
+ProcessResult<void, std::string> VarProcessor::buildCornerEtchProfiles(int32_t corner_idx, CornerNetPool<NetEtchProfile>& profiles)
 {
-  Database& database = RCXDM.getDatabase();
-  int32_t corner_num = static_cast<int32_t>(database.get_corner_data_list().size());
-  int32_t net_num = database.get_layout_data().get_regular_net_num();
-  CornerNetPool<NetEtchProfile>& corner_net_etch_profile_pool = database.get_corner_net_etch_profile_pool();
-  corner_net_etch_profile_pool.init(corner_num, net_num);
-
-  for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
-    int32_t thread_num = RCXUTIL.getThreadNum(net_num, RCXDM.getConfig().thread_number);
-#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
-    for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-      buildNetEtchProfile(corner_idx, net_idx);
+  auto& database = RCXDM.getDatabase();
+  auto& layout = database.get_layout_data();
+  auto& corner = database.get_corner_data_list()[corner_idx];
+  const double unit = corner.get_half_node_scale_factor() / layout.get_dbu_per_micron();
+  TopologyWires wires(database, corner, unit);
+  const auto& special_env = database.get_special_edge_env_list();
+  for (std::size_t i = 0; i < wires.edges.size(); ++i) {
+    const auto& edge = *wires.edges[i];
+    const int32_t edge_idx = edge.get_edge_idx();
+    std::span<const EdgeEnvInterval> environment;
+    if (edge.get_is_special_net()) {
+      const auto index = static_cast<std::size_t>(&edge - database.get_topo_pool().get_special_edge_pool().data());
+      if (index >= special_env.size()) return std::string("missing special-wire environment");
+      environment = special_env[index];
+    } else {
+      environment = database.get_net_env_list()[edge.get_net_idx()].get_edge_interval_list(edge_idx);
+    }
+    for (const auto& interval : environment)
+      wires.addSpan(i, interval.get_start_coord(), interval.get_end_coord(), interval.get_lower_adjacent_edge(), interval.get_upper_adjacent_edge());
+    if (environment.empty()) {
+      const auto& line = edge.get_line_segment();
+      wires.inputs[i].spans.push_back({line.get_lower() * unit, line.get_upper() * unit});
     }
   }
-}
+  constexpr auto effect = ProcessEffectType::kResistance;
+  auto etched = evaluateWireEtchProfiles(wires.inputs, effect);
+  if (!etched) return etched.error;
 
-void VarProcessor::buildNetEtchProfile(int32_t corner_idx, int32_t net_idx)
-{
-  Database& database = RCXDM.getDatabase();
-  CornerData& corner_data = database.get_corner_data_list()[corner_idx];
-  NetEtchProfile& net_etch_profile = database.get_corner_net_etch_profile_pool().get_item(CornerNetIdx(corner_idx, net_idx));
-  NetEnv& net_env = database.get_net_env_list()[net_idx];
-  std::span<TopoEdge> edge_list = database.get_topo_pool().get_net_edge_list(net_idx);
-  double micron_per_dbu = 1 / 1.0 / database.get_layout_data().get_dbu_per_micron();
-
-  for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(edge_list.size()); ++edge_idx) {
-    TopoEdge& edge = edge_list[edge_idx];
-    std::vector<EdgeEtchInterval> edge_interval_list;
-    if (!edge.get_is_via()) {
-      const ProcessConductor* conductor = getProcessConductor(corner_data, edge.get_layer_idx());
-      if (conductor != nullptr) {
-        std::span<EdgeEnvInterval> env_interval_list = net_env.get_edge_interval_list(edge_idx);
-        for (EdgeEnvInterval& env_interval : env_interval_list) {
-          EdgeEtchInterval edge_interval;
-          edge_interval.set_start_coord(env_interval.get_start_coord() * micron_per_dbu);
-          edge_interval.set_end_coord(env_interval.get_end_coord() * micron_per_dbu);
-          edge_interval.set_center(edge.get_line_segment().get_coord() * micron_per_dbu);
-          edge_interval.set_width(edge.get_width() * micron_per_dbu);
-          if (env_interval.get_lower_adjacent_edge() != nullptr) {
-            edge_interval.set_lower_spacing(
-                (env_interval.get_lower_spacing() - edge.get_half_width() - env_interval.get_lower_adjacent_edge()->get_half_width()) * micron_per_dbu);
-          }
-          if (env_interval.get_upper_adjacent_edge() != nullptr) {
-            edge_interval.set_upper_spacing(
-                (env_interval.get_upper_spacing() - edge.get_half_width() - env_interval.get_upper_adjacent_edge()->get_half_width()) * micron_per_dbu);
-          }
-          edge_interval.set_thickness(conductor->get_thickness());
-          edge_interval_list.push_back(std::move(edge_interval));
-        }
+  std::map<int32_t, const ProcessConductor*> wanted;
+  for (std::size_t i = 0; i < wires.inputs.size(); ++i) {
+    const auto& wire = wires.inputs[i];
+    const auto& model = wire.conductor->get_thickness_polynomial();
+    if (!model) continue;
+    for (const auto& segment : (*etched)[i]) {
+      const auto width = model->width_basis == GeometryBasis::kDrawn ? wire.width : segment.geometry.width;
+      if (polynomialNeedsDensity(*model, width)) {
+        wanted.emplace(wires.edges[i]->get_layer_idx(), wire.conductor);
+        break;
       }
     }
-    net_etch_profile.append_edge_interval_list(std::move(edge_interval_list));
   }
-}
-
-void VarProcessor::applyCornerNetEffectiveGeometryList()
-{
-  Database& database = RCXDM.getDatabase();
-  int32_t corner_num = static_cast<int32_t>(database.get_corner_data_list().size());
-  int32_t net_num = database.get_layout_data().get_regular_net_num();
-  int32_t thread_num = RCXUTIL.getThreadNum(net_num, RCXDM.getConfig().thread_number);
-
-  for (int32_t corner_idx = 0; corner_idx < corner_num; ++corner_idx) {
-#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
-    for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-      applyNetEffectiveGeometry(corner_idx, net_idx);
+  std::map<int32_t, MetalDensity> densities;
+  if (!wanted.empty()) {
+    const auto shapes = collectLayoutMetal(layout, corner.get_half_node_scale_factor());
+    if (!shapes) return shapes.error;
+    for (const auto& [layer, conductor] : wanted) {
+      const auto found = shapes->find(layer);
+      const auto metal = found == shapes->end() ? std::span<const DensityRect>{} : std::span<const DensityRect>(found->second);
+      auto index = conductor->get_thickness_polynomial()->density_basis == GeometryBasis::kFabricated
+          ? buildFabricatedMetalDensity(metal, *conductor, effect) : MetalDensity::build(metal);
+      if (!index) return index.error + " on " + conductor->get_layer_name();
+      densities.emplace(layer, std::move(*index));
     }
   }
-}
 
-void VarProcessor::applyNetEffectiveGeometry(int32_t corner_idx, int32_t net_idx)
-{
-  Database& database = RCXDM.getDatabase();
-  CornerData& corner_data = database.get_corner_data_list()[corner_idx];
-  NetEtchProfile& net_etch_profile = database.get_corner_net_etch_profile_pool().get_item(CornerNetIdx(corner_idx, net_idx));
-  std::span<TopoEdge> edge_list = database.get_topo_pool().get_net_edge_list(net_idx);
-
-  for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(edge_list.size()); ++edge_idx) {
-    TopoEdge& edge = edge_list[edge_idx];
-    if (edge.get_is_via()) {
-      continue;
-    }
-    const ProcessConductor* conductor = getProcessConductor(corner_data, edge.get_layer_idx());
-    if (conductor == nullptr) {
-      continue;
-    }
-    std::span<EdgeEtchInterval> edge_interval_list = net_etch_profile.get_edge_interval_list(edge_idx);
-    for (EdgeEtchInterval& edge_interval : edge_interval_list) {
-      applyEdgeEffectiveGeometry(*conductor, edge_interval);
+  std::vector<std::vector<EdgeEtchInterval>> intervals(wires.inputs.size());
+  bool has_taper = false;
+  for (std::size_t i = 0; i < wires.inputs.size(); ++i) {
+    const auto& wire = wires.inputs[i];
+    const auto& edge = *wires.edges[i];
+    const bool horizontal = edge.get_line_segment().get_is_horizontal();
+    const auto index = densities.find(edge.get_layer_idx());
+    const MetalDensity* density = index == densities.end() ? nullptr : &index->second;
+    const auto& model = wire.conductor->get_thickness_polynomial();
+    const bool silicon = model && model->density_basis == GeometryBasis::kFabricated;
+    auto finalized = finalizeDensityGeometry(wire, (*etched)[i], horizontal, silicon ? nullptr : density, silicon ? density : nullptr, effect);
+    if (!finalized) return finalized.error;
+    (*etched)[i] = std::move(*finalized);
+    for (const auto& segment : (*etched)[i]) {
+      has_taper |= segment.geometry.side_tangent != 0;
+      if (!edge.get_is_special_net())
+        intervals[i].emplace_back(wire.center, wires.drawnQuery(i, wire.spans[segment.source_span]), segment);
     }
   }
-}
-
-void VarProcessor::applyEdgeEffectiveGeometry(const ProcessConductor& conductor, EdgeEtchInterval& edge_interval)
-{
-  for (const ProcessEtchTable& etch_table : conductor.get_etch_table_list()) {
-    double lower_etch = 0.0;
-    std::optional<double> lower_etch_value = etch_table.get_table().query(edge_interval.get_width(), edge_interval.get_lower_spacing());
-    if (lower_etch_value.has_value()) {
-      lower_etch = lower_etch_value.value();
-    }
-
-    double upper_etch = 0.0;
-    std::optional<double> upper_etch_value = etch_table.get_table().query(edge_interval.get_width(), edge_interval.get_upper_spacing());
-    if (upper_etch_value.has_value()) {
-      upper_etch = upper_etch_value.value();
-    }
-
-    edge_interval.set_center(edge_interval.get_center() + 0.5 * lower_etch - 0.5 * upper_etch);
-    edge_interval.set_width(edge_interval.get_width() - lower_etch - upper_etch);
+  if (has_taper) {
+    const auto valid = validateWireGeometryProfiles(wires.inputs, *etched, effect);
+    if (!valid) return valid.error;
   }
-
-  edge_interval.set_thickness(conductor.get_thickness());
-}
-
-const ProcessConductor* VarProcessor::getProcessConductor(CornerData& corner_data, int32_t design_layer_idx)
-{
-  return findProcessConductor(corner_data, RCXDM.getDatabase().get_layer_table(), design_layer_idx);
+  for (int32_t net = 0; net < layout.get_regular_net_num(); ++net) {
+    auto& profile = profiles.get_item({corner_idx, net});
+    for (const auto& edge : database.get_topo_pool().get_net_edge_list(net)) {
+      if (!edge.get_is_wire()) {
+        profile.append_edge_interval_list({});
+        continue;
+      }
+      if (!findProcessConductor(corner, database.get_layer_table(), edge.get_layer_idx()))
+        return "missing conductor process binding for design layer " + std::to_string(edge.get_layer_idx());
+      profile.append_edge_interval_list(std::move(intervals[wires.index(&edge)]));
+    }
+  }
+  return {};
 }
 
 }  // namespace ircx

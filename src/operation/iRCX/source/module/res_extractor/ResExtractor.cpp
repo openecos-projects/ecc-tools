@@ -27,6 +27,8 @@
 #include "ProcessBinding.hpp"
 #include "ProcessConductor.hpp"
 #include "ProcessEffectType.hpp"
+#include "ProcessEvaluator.hpp"
+#include "ProcessSpatialEvaluator.hpp"
 #include "ProcessVia.hpp"
 #include "TopoEdge.hpp"
 #include "Utility.hpp"
@@ -34,6 +36,16 @@
 namespace ircx {
 namespace {
 constexpr double kMinPinPadResOhm = 1e-3;
+
+// Native process inputs may provide a nominal scalar alongside a spacing table.
+WireResistanceModel intervalResistanceModel(const ProcessConductor& conductor)
+{
+  if (!conductor.get_resistivity_by_width_thickness_table().get_is_empty()) return WireResistanceModel::kResistivityByWidthThickness;
+  if (conductor.get_resistivity() > 0) return WireResistanceModel::kResistivity;
+  if (!conductor.get_sheet_resistance_by_width_table().get_is_empty()) return WireResistanceModel::kSheetByWidth;
+  if (conductor.get_sheet_resistance() > 0) return WireResistanceModel::kSheet;
+  return conductor.get_resistance_model();
+}
 
 double temperatureFactor(double temperature, double nominal, double first, double second)
 {
@@ -209,6 +221,9 @@ std::string ResExtractor::extractNetResistance(int32_t corner_idx, int32_t net_i
     for (TopoEdge& e : edge_list) {
       ++node_total_degree[e.get_start_node_idx()];
       ++node_total_degree[e.get_end_node_idx()];
+      if (e.get_is_contact()) {
+        continue;
+      }
       if (e.get_is_via()) {
         node_has_via[e.get_start_node_idx()] = 1u;
         node_has_via[e.get_end_node_idx()] = 1u;
@@ -223,6 +238,10 @@ std::string ResExtractor::extractNetResistance(int32_t corner_idx, int32_t net_i
   const std::span<const GTLRectInt> empty_pins{};
   for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(edge_list.size()); ++edge_idx) {
     TopoEdge& edge = edge_list[edge_idx];
+    if (edge.get_is_contact()) {
+      resistance_list[edge_idx] = TopoEdge::kContactResistance;
+      continue;
+    }
     if (edge.get_is_via()) {
       const ProcessVia* via = getProcessVia(corner_data, edge.get_layer_idx());
       if (!via)
@@ -319,6 +338,9 @@ ProcessResult<double> ResExtractor::extractWireResistance(CornerData& corner_dat
   const double dbu_to_scaled_um = micron_per_dbu * scale;
   const double segment_start = seg_lo_dbu * dbu_to_scaled_um;
   const double segment_end = seg_hi_dbu * dbu_to_scaled_um;
+
+  const auto model = intervalResistanceModel(conductor);
+  if (model == WireResistanceModel::kNone) return 0.0;
 
   // Build active resistive spans in scaled microns after clipping standard-cell LEF PIN pads.
   std::vector<std::pair<double, double>> active_spans_um;
@@ -447,81 +469,63 @@ ProcessResult<double> ResExtractor::extractWireResistance(CornerData& corner_dat
 
   double resistance = 0.0;
   for (const EdgeEtchInterval& edge_interval : edge_interval_list) {
-    double overlap_start = std::max(edge_interval.get_start_coord() * scale, segment_start);
-    double overlap_end = std::min(edge_interval.get_end_coord() * scale, segment_end);
+    double overlap_start = std::max(edge_interval.get_start_coord(), segment_start);
+    double overlap_end = std::min(edge_interval.get_end_coord(), segment_end);
     if (overlap_end <= overlap_start) {
       continue;
     }
 
-    // Reconstruct and validate resistance geometry even when the wire is fully inside a stdcell pin pad.
-    double width = edge.get_width() * micron_per_dbu * scale;
-    const double lower_spacing
-        = edge_interval.get_lower_spacing() < 0.0 ? edge_interval.get_lower_spacing() : edge_interval.get_lower_spacing() * scale;
-    const double upper_spacing
-        = edge_interval.get_upper_spacing() < 0.0 ? edge_interval.get_upper_spacing() : edge_interval.get_upper_spacing() * scale;
-    for (const auto& etch : conductor.get_etch_table_list()) {
-      if (etch.get_effect_type() == ProcessEffectType::kCapacitance) {
-        continue;
-      }
-      const double lower_etch = etch.get_table().query(width, lower_spacing).value_or(0.0);
-      const double upper_etch = etch.get_table().query(width, upper_spacing).value_or(0.0);
-      width -= lower_etch + upper_etch;
-      if (!std::isfinite(width) || width <= 0.0) {
-        return "invalid resistance wire width after etch table on " + conductor.get_layer_name();
-      }
-    }
-    // ITF scalar etch is per sidewall and follows the width/spacing tables.
-    // Negative etch expands the conductor; CAPACITIVE_ONLY_ETCH does not enter R.
-    width -= 2.0 * (conductor.get_etch() + conductor.get_resistive_only_etch());
-    if (!std::isfinite(width) || width <= 0.0) {
-      return "invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH on " + conductor.get_layer_name();
-    }
-    double thickness = edge_interval.get_thickness();
-    if (thickness <= 0.0) {
-      continue;
-    }
+    const auto& drawn = edge_interval.get_drawn_geometry();
+    const auto& segment = edge_interval.get_resistance_segment();
 
-    double length = 0.0;
+    bool had_active_overlap = false;
     for (const auto& [act_lo, act_hi] : active_spans_um) {
       const double sub_lo = std::max(overlap_start, act_lo);
       const double sub_hi = std::min(overlap_end, act_hi);
-      if (sub_hi > sub_lo) {
-        length += (sub_hi - sub_lo);
+      if (sub_hi <= sub_lo) {
+        continue;
       }
+      had_active_overlap = true;
+      const auto value = conductor.get_thickness_polynomial()
+          ? integrateWireResistance(conductor, drawn, segment, sub_lo, sub_hi, corner_data.get_tmpr(), corner_data.get_global_tmpr(), model)
+          : evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, sub_hi - sub_lo, corner_data.get_tmpr(),
+                                               corner_data.get_global_tmpr(), model);
+      if (!value) return value.error;
+      resistance += *value;
     }
-    if (length <= 0.0) {
+
+    if (!had_active_overlap) {
+      const auto check_val = conductor.get_thickness_polynomial()
+          ? integrateWireResistance(conductor, drawn, segment, overlap_start, overlap_end, corner_data.get_tmpr(), corner_data.get_global_tmpr(), model)
+          : evaluateWireResistanceFromGeometry(conductor, drawn, segment.geometry, overlap_end - overlap_start, corner_data.get_tmpr(),
+                                               corner_data.get_global_tmpr(), model);
+      if (!check_val) return check_val.error;
       continue;
     }
+
+    auto add_via_pad_spreading = [&](double endpoint_pos) -> ProcessResult<double> {
+      EffectiveWireGeometry pad_geom = segment.geometry;
+      if (conductor.get_thickness_polynomial()) {
+        auto g = evaluateSegmentGeometry(conductor, drawn, segment, endpoint_pos, ProcessEffectType::kResistance);
+        if (!g) return g.error;
+        pad_geom = *g;
+      }
+      return evaluateWireResistanceFromGeometry(conductor, drawn, pad_geom, kViaLandingSquares * pad_geom.width,
+                                                corner_data.get_tmpr(), corner_data.get_global_tmpr(), model);
+    };
+
     if (apply_lo_via && !lo_via_applied && overlap_start <= segment_start + 1e-12) {
-      length += kViaLandingSquares * width;
+      const auto pad_val = add_via_pad_spreading(overlap_start);
+      if (!pad_val) return pad_val.error;
+      resistance += *pad_val;
       lo_via_applied = true;
     }
     if (apply_hi_via && !hi_via_applied && overlap_end >= segment_end - 1e-12) {
-      length += kViaLandingSquares * width;
+      const auto pad_val = add_via_pad_spreading(overlap_end);
+      if (!pad_val) return pad_val.error;
+      resistance += *pad_val;
       hi_via_applied = true;
     }
-
-    std::optional<double> resistivity = conductor.get_resistivity_by_width_thickness_table().query(thickness, width);
-    double resistivity_value = resistivity.has_value() ? resistivity.value() : conductor.get_resistivity();
-    double sheet_resistance = 0.0;
-    if (resistivity_value <= 0.0) {
-      std::optional<double> sheet_resistance_by_width = conductor.get_sheet_resistance_by_width_table().query(width);
-      sheet_resistance = sheet_resistance_by_width.has_value() ? sheet_resistance_by_width.value() : conductor.get_sheet_resistance();
-    }
-
-    double base_resistance = 0.0;
-    if (resistivity_value > 0.0) {
-      base_resistance = resistivity_value * length / (width * thickness);
-    }
-    if (sheet_resistance > 0.0) {
-      base_resistance += sheet_resistance * length / width;
-    }
-
-    double tmpr_coefficient1 = 0.0;
-    double tmpr_coefficient2 = 0.0;
-    conductor.query_tmpr_coefficient(width, tmpr_coefficient1, tmpr_coefficient2);
-    double nominal_tmpr = conductor.get_has_nominal_tmpr() ? conductor.get_nominal_tmpr() : corner_data.get_global_tmpr();
-    resistance += base_resistance * temperatureFactor(corner_data.get_tmpr(), nominal_tmpr, tmpr_coefficient1, tmpr_coefficient2);
   }
   if (touched_stdcell_pin && seg_hi_dbu > seg_lo_dbu && resistance < kMinPinPadResOhm) {
     resistance = kMinPinPadResOhm;
@@ -532,7 +536,7 @@ ProcessResult<double> ResExtractor::extractWireResistance(CornerData& corner_dat
 ProcessResult<double> ResExtractor::extractViaResistance(CornerData& corner_data, const ProcessVia& via, TopoEdge& edge)
 {
   Database& database = RCXDM.getDatabase();
-  double micron_per_dbu = 1 / 1.0 / database.get_layout_data().get_dbu_per_micron();
+  const double micron_per_dbu = 1.0 / database.get_layout_data().get_dbu_per_micron();
   GTLRectInt& via_shape = edge.get_shape();
   double x_span = (RCXUTIL.maxX(via_shape) - RCXUTIL.minX(via_shape)) * micron_per_dbu;
   double y_span = (RCXUTIL.maxY(via_shape) - RCXUTIL.minY(via_shape)) * micron_per_dbu;

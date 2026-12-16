@@ -113,7 +113,10 @@ vector<IdbCoordinate<int32_t>> getCandidatePointList(IdbPin* idb_pin)
   /// find first routing layer
   IdbLayerShape* first_layer_shape = nullptr;
   for (IdbLayerShape* layer_shape : layer_shape_list) {
-    if (layer_shape->get_layer()->is_routing()) {
+    // A shape without a layer comes from a layer that failed to parse; it is
+    // never a routing shape and must not be dereferenced.
+    IdbLayer* layer = layer_shape == nullptr ? nullptr : layer_shape->get_layer();
+    if (layer != nullptr && layer->is_routing()) {
       first_layer_shape = layer_shape;
       break;
     }

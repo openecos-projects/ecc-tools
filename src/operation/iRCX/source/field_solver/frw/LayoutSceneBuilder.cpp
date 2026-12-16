@@ -13,6 +13,7 @@
 #include "ProcessBinding.hpp"
 #include "ProcessConductor.hpp"
 #include "ProcessEffectType.hpp"
+#include "ProcessSpatialEvaluator.hpp"
 
 namespace ircx::field_solver {
 
@@ -146,6 +147,9 @@ int32_t findBestGlobalEdgeForRect(std::span<TopoEdge> edge_list,
 
   for (int32_t local_idx = 0; local_idx < static_cast<int32_t>(edge_list.size()); ++local_idx) {
     const TopoEdge& e = edge_list[local_idx];
+    if (e.get_is_contact()) {
+      continue;
+    }
     const GTLRectInt& er = e.get_shape();
     const int64_t dist = rectManhattanGap(er, query_rect);
     if (dist < best_any_dist) {
@@ -312,6 +316,9 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
 
     for (int32_t local_idx = 0; local_idx < static_cast<int32_t>(edge_list.size()); ++local_idx) {
       TopoEdge& edge = edge_list[local_idx];
+      if (edge.get_is_contact()) {
+        continue;
+      }
       const int32_t global_edge_idx = edge_offset + local_idx;
       const int32_t lidx = edge.get_layer_idx();
       const LayerElevation elev = resolveLayerElevation(stack, lidx);
@@ -326,9 +333,11 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
               ? findProcessConductor(*active_corner, database.get_layer_table(), lidx)
               : nullptr;
       const bool use_interval_profile =
-          (net_etch_profile != nullptr && !elev.is_via && hasCapacitiveEtchTables(conductor));
+          (net_etch_profile != nullptr && !elev.is_via &&
+           (hasCapacitiveEtchTables(conductor) ||
+            (conductor != nullptr && conductor->get_thickness_polynomial().has_value())));
 
-      if (use_interval_profile) {
+      if (use_interval_profile && xy_scale > 0.0) {
         std::span<const EdgeEtchInterval> iv_list = net_etch_profile->get_edge_interval_list(local_idx);
         const GTLRectInt& raw_shape = edge.get_shape();
         const int32_t shape_lo = is_horiz ? boost::polygon::xl(raw_shape) : boost::polygon::yl(raw_shape);
@@ -337,38 +346,47 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
           const EdgeEtchInterval& iv = iv_list[iv_i];
           int32_t lo_dbu = (iv_i == 0)
                                ? shape_lo
-                               : std::max(shape_lo, static_cast<int32_t>(std::llround(iv.get_start_coord() / micron_per_dbu)));
+                               : std::max(shape_lo, static_cast<int32_t>(std::llround(iv.get_start_coord() / xy_scale)));
           int32_t hi_dbu = (iv_i + 1 == iv_list.size())
                                ? shape_hi
-                               : std::min(shape_hi, static_cast<int32_t>(std::llround(iv.get_end_coord() / micron_per_dbu)));
+                               : std::min(shape_hi, static_cast<int32_t>(std::llround(iv.get_end_coord() / xy_scale)));
           if (hi_dbu <= lo_dbu) {
             continue;
           }
           double w_si = static_cast<double>(edge.get_width()) * xy_scale;
           double c_si = static_cast<double>(edge.get_line_segment().get_coord()) * xy_scale;
-          const double lo_sp_si = (iv.get_lower_spacing() < 0.0)
-                                      ? iv.get_lower_spacing()
-                                      : (iv.get_lower_spacing() * stack.geometry_scale);
-          const double hi_sp_si = (iv.get_upper_spacing() < 0.0)
-                                      ? iv.get_upper_spacing()
-                                      : (iv.get_upper_spacing() * stack.geometry_scale);
+          const double lo_sp_si = iv.get_lower_spacing();
+          const double hi_sp_si = iv.get_upper_spacing();
           for (const auto& etch : conductor->get_etch_table_list()) {
             if (etch.get_effect_type() == ProcessEffectType::kResistance) {
               continue;
             }
-            const double lo_e = etch.get_table().query(w_si, lo_sp_si).value_or(0.0);
-            const double hi_e = etch.get_table().query(w_si, hi_sp_si).value_or(0.0);
+            double lo_e = etch.get_table().query(w_si, lo_sp_si).value_or(0.0);
+            double hi_e = etch.get_table().query(w_si, hi_sp_si).value_or(0.0);
+            if (lo_sp_si >= 0.0 && lo_e < -0.5 * lo_sp_si) {
+              lo_e = -0.5 * lo_sp_si;
+            }
+            if (hi_sp_si >= 0.0 && hi_e < -0.5 * hi_sp_si) {
+              hi_e = -0.5 * hi_sp_si;
+            }
             c_si += 0.5 * (lo_e - hi_e);
             w_si -= (lo_e + hi_e);
           }
           w_si -= 2.0 * elev.capacitive_etch;
-          if (!(w_si > 1e-6) || !(xy_scale > 0.0)) {
+          if (!(w_si > 1e-6)) {
             continue;
           }
           const int32_t t_lo = static_cast<int32_t>(std::llround((c_si - 0.5 * w_si) / xy_scale));
           const int32_t t_hi = std::max(t_lo + 1, static_cast<int32_t>(std::llround((c_si + 0.5 * w_si) / xy_scale)));
-          const double z1_iv =
-              (iv.get_thickness() > 1e-6) ? (elev.z0 + iv.get_thickness()) : elev.z1;
+          double iv_thick = iv.get_resistance_geometry().thickness;
+          if (conductor != nullptr && conductor->get_thickness_polynomial()) {
+            const double mid_pos = 0.5 * (iv.get_start_coord() + iv.get_end_coord());
+            if (auto cap_g = evaluateSegmentGeometry(*conductor, iv.get_drawn_geometry(), iv.get_resistance_segment(),
+                                                     mid_pos, ProcessEffectType::kCapacitance)) {
+              iv_thick = cap_g->thickness;
+            }
+          }
+          const double z1_iv = (iv_thick > 1e-6) ? (elev.z0 + iv_thick) : elev.z1;
           edge_spans.push_back({is_horiz ? GTLRectInt(lo_dbu, t_lo, hi_dbu, t_hi)
                                          : GTLRectInt(t_lo, lo_dbu, t_hi, hi_dbu),
                                 elev.z0,
@@ -499,6 +517,9 @@ LayoutScene3D LayoutSceneBuilder::build(Database& database, const FieldStack& st
   }
 
   for (TopoEdge& sp_edge : topo_pool.get_special_edge_pool()) {
+    if (sp_edge.get_is_contact()) {
+      continue;
+    }
     const int32_t lidx = sp_edge.get_layer_idx();
     const LayerElevation elev = resolveLayerElevation(stack, lidx);
     if (!elev.valid) {

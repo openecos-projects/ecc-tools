@@ -1,11 +1,10 @@
-add_library(icts_source_module_routing_flute ${ICTS_MODULE_ROUTING}/flute/FLUTERouter.cc)
+add_library(icts_source_module_routing_flute FLUTERouter.cc SaltPinBuilder.cc)
 
 target_link_libraries(
   icts_source_module_routing_flute
   PUBLIC
-  icts_source_data_manager_routing
+  icts_source_data_manager_wire
   PRIVATE
-  icts_source_module_routing_helper
   icts_source_toolkit_geometry
   icts_source_toolkit_logger
   salt

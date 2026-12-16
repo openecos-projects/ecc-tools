@@ -21,9 +21,6 @@
 
 namespace python_interface {
 
-bool initPwConfigMapByJSON(const std::string& config, std::map<std::string, std::any>& config_map);
-void initPwConfigMapByDict(std::map<std::string, std::string>& config_dict, std::map<std::string, std::any>& config_map);
-
 bool initPW(const std::optional<std::filesystem::path>& config, std::map<std::string, std::string>& config_dict)
 {
   const std::string config_ = path_or_empty(config);

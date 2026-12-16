@@ -26,6 +26,7 @@
 
 #include "py_db.h"
 #include "py_db_op.h"
+#include "py_replay.h"
 namespace python_interface {
 namespace py = pybind11;
 
@@ -49,10 +50,15 @@ void register_idb(py::module& m)
         py::arg("is_add_space_for_escape_name") = false);
   m.def("gds_save", saveGDSII, py::arg("gds_name"), py::arg("layer_map_path"));
   m.def("json_save", saveJson, py::arg("path"));
+  m.def("replay_geometry", replayGeometry);
   m.def("geometry_snapshot_save", saveGeometrySnapshot, py::arg("output_dir"), py::arg("include_drc") = false,
         py::arg("thumbnail_path") = py::none(), py::arg("clock_tree_stage") = py::none(), py::arg("clock_tree_graph") = py::none());
   m.def("place_instance", placeInstance, py::arg("inst_name"), py::arg("llx"), py::arg("lly"), py::arg("orient"), py::arg("cellmaster"),
         py::arg("source") = "", py::arg("placement_status") = "fixed", py::arg("create_if_missing") = true);
+  m.def("layout_edit_inspect", layoutEditInspect);
+  m.def("layout_edit_apply", layoutEditApply, py::arg("patch_json"), py::arg("dry_run") = false, py::arg("snap_to_grid") = true);
+  m.def("sync_net_geometry", syncNetGeometry, py::arg("net_name"));
+  m.def("sync_special_net_geometry", syncSpecialNetGeometry, py::arg("net_name"));
   m.def("initialize_geometry_session", initializeGeometrySession);
   m.def("sync_instance_geometry", syncInstanceGeometry, py::arg("inst_name"));
   m.def("geometry_session_snapshot_save", saveGeometrySessionSnapshot, py::arg("output_dir"));
@@ -74,6 +80,9 @@ void register_idb_op(pybind11::module& m)
   m.def("create_inst", idbCreateInstance, py::arg("inst_name"), py::arg("cell_master"), py::arg("coord_x") = 0, py::arg("coord_y") = 0,
         py::arg("orient") = "", py::arg("type") = "", py::arg("status") = "");
   m.def("create_net", idbCreateNet, py::arg("net_name"), py::arg("conn_type") = "");
+  m.def("connect_pin_to_net", idbConnectPinToNet, py::arg("inst_name"), py::arg("pin_name"), py::arg("net_name"));
+  m.def("disconnect_pin_from_net", idbDisconnectPinFromNet, py::arg("inst_name"), py::arg("pin_name"));
+  m.def("net_pin_names", idbNetPinNames, py::arg("net_name"));
 
   pybind11::class_<idm::DataManager>(m, "DataManager").def(pybind11::init<>());
 

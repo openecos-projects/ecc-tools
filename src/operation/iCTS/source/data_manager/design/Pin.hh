@@ -25,7 +25,7 @@
 
 #include <string>
 
-#include "spatial/Point.hh"
+#include "geometry/Point.hh"
 namespace icts {
 
 class Inst;

@@ -17,6 +17,11 @@
 
 #include "AntennaChecker.hpp"
 
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <type_traits>
+
 #include "ACEdge.hpp"
 #include "ACGraphNode.hpp"
 #include "ACNormRect.hpp"
@@ -26,6 +31,7 @@
 #include "ACUFNode.hpp"
 #include "ACUnionFind.hpp"
 #include "DataManager.hpp"
+#include "GeometryDisplayWriter.h"
 #include "IdbDesign.h"
 #include "IdbInstance.h"
 #include "IdbLayer.h"
@@ -36,6 +42,7 @@
 #include "IdbTerm.h"
 #include "IdbUnits.h"
 #include "IdbVias.h"
+#include "ReplayCapture.h"
 #include "Utility.hpp"
 #include "idm.h"
 
@@ -76,9 +83,12 @@ void AntennaChecker::check(std::map<std::string, std::any> config_map)
 
   MJLOG.info(Loc::current(), "Starting...");
 
+  ecc::replay::analysisPhase("antenna_check_started", "check antenna");
   ACModel ac_model = initACModel(config_map);
   runACModel(ac_model);
+  ecc::replay::analysisPhase("antenna_check_completed", "check antenna");
   reportACModel(ac_model);
+  ecc::replay::analysisPhase("antenna_report_completed", "check antenna");
 
   MJLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -646,6 +656,7 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
     estimated_nodes += net->get_wire_list()->get_wire_list().size() * 4;
   }
 
+  estimated_nodes += net->get_special_wire_list()->get_num() * 4;
   nodes.reserve(estimated_nodes);
   all_edges.reserve(estimated_nodes * 2);
 
@@ -1100,112 +1111,71 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
     }
   }
 
-  if (net->get_wire_list() != nullptr) {
-    for (idb::IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
-      if (wire == nullptr) {
-        continue;
-      }
-
-      for (idb::IdbRegularWireSegment* seg : wire->get_segment_list()) {
-        if (seg == nullptr) {
-          continue;
-        }
-
-        if (seg->is_wire() || (seg->is_rect() && seg->get_delta_rect() != nullptr)) {
-          idb::IdbLayer* layer = seg->get_layer();
-
-          if (layer != nullptr) {
-            int order = static_cast<int>(layer->get_order());
-
-            if (isRoutingLike(layer, order)) {
-              if (order < 0 || order > max_layer_order) {
-                conductors_out_of_range.fetch_add(1, std::memory_order_relaxed);
-              } else {
-                std::vector<idb::IdbRect> rects;
-                rects.push_back(seg->get_segment_rect());
-                createConductorNode(order, true, false, rects);
-              }
-            } else {
-              skipped_segments.fetch_add(1, std::memory_order_relaxed);
-            }
-          } else {
-            skipped_segments.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-
-        if (seg->is_via()) {
-          for (idb::IdbVia* via : seg->get_via_list()) {
-            if (via == nullptr) {
-              continue;
-            }
-
-            auto collectShapeRects = [&](idb::IdbLayerShape& shape, int& order, bool& is_routing,
-                                         bool& is_cut) -> std::vector<idb::IdbRect> {
-              std::vector<idb::IdbRect> rects;
-              idb::IdbLayer* layer = shape.get_layer();
-              if (layer == nullptr) {
-                return rects;
-              }
-
-              order = static_cast<int>(layer->get_order());
-              is_routing = layer->is_routing();
-              is_cut = layer->is_cut();
-
-              if (order < 0 || order > max_layer_order) {
-                return rects;
-              }
-
-              for (idb::IdbRect* r : shape.get_rect_list()) {
-                if (r != nullptr) {
-                  rects.push_back(*r);
-                }
-              }
-
-              return rects;
-            };
-
-            idb::IdbLayerShape bottom_shape = via->get_bottom_layer_shape();
-            idb::IdbLayerShape cut_shape = via->get_cut_layer_shape();
-            idb::IdbLayerShape top_shape = via->get_top_layer_shape();
-
-            int bottom_order = -1;
-            bool bottom_routing = false;
-            bool bottom_cut = false;
-
-            int cut_order = -1;
-            bool cut_routing = false;
-            bool cut_is_cut = false;
-
-            int top_order = -1;
-            bool top_routing = false;
-            bool top_cut = false;
-
-            auto bottom_rects = collectShapeRects(bottom_shape, bottom_order, bottom_routing, bottom_cut);
-            auto cut_rects = collectShapeRects(cut_shape, cut_order, cut_routing, cut_is_cut);
-            auto top_rects = collectShapeRects(top_shape, top_order, top_routing, top_cut);
-
-            int b_id = createConductorNode(bottom_order, bottom_routing, bottom_cut, bottom_rects);
-            int c_id = createConductorNode(cut_order, cut_routing, cut_is_cut, cut_rects);
-            int t_id = createConductorNode(top_order, top_routing, top_cut, top_rects);
-
-            if (b_id >= 0 && c_id >= 0) {
-              addEdge(b_id, c_id, nodes[c_id].time);
-            }
-            if (c_id >= 0 && t_id >= 0) {
-              addEdge(c_id, t_id, nodes[t_id].time);
-            }
-            if (b_id >= 0 && t_id >= 0 && c_id < 0) {
-              addEdge(b_id, t_id, nodes[t_id].time);
-            }
-          }
-        }
-
-        if (!seg->is_wire() && !(seg->is_rect() && seg->get_delta_rect() != nullptr) && !seg->is_via()) {
-          skipped_segments.fetch_add(1, std::memory_order_relaxed);
-        }
+  auto addViaShape = [&](idb::IdbLayerShape& shape) {
+    auto* layer = shape.get_layer();
+    if (!layer || static_cast<int>(layer->get_order()) > max_layer_order) {
+      return -1;
+    }
+    std::vector<idb::IdbRect> rects;
+    for (auto* rect : shape.get_rect_list()) {
+      if (rect) {
+        rects.push_back(*rect);
       }
     }
-  }
+    return createConductorNode(layer->get_order(), layer->is_routing(), layer->is_cut(), rects);
+  };
+
+  net->for_each_segment([&](auto* seg) {
+    if (!seg) {
+      return;
+    }
+    std::vector<idb::IdbRect> rects;
+    if constexpr (std::is_same_v<decltype(seg), idb::IdbSpecialWireSegment*>) {
+      rects = seg->get_metal_rects();
+    } else {
+      if (dynamic_cast<idb::IdbLayerRouting*>(seg->get_layer())) {
+        seg->for_each_wire_rect([&](size_t, const idb::IdbRect& rect) { rects.push_back(rect); });
+      }
+      if (seg->is_rect() && seg->get_delta_rect()) {
+        rects.push_back(seg->get_segment_rect());
+      }
+    }
+
+    if (!rects.empty()) {
+      auto* layer = seg->get_layer();
+      const int order = layer ? static_cast<int>(layer->get_order()) : -1;
+      if (!layer || !isRoutingLike(layer, order)) {
+        skipped_segments.fetch_add(1, std::memory_order_relaxed);
+      } else if (order < 0 || order > max_layer_order) {
+        conductors_out_of_range.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        // Let overlap edges establish connectivity. A RECT can be disjoint from the path.
+        for (const auto& rect : rects) {
+          createConductorNode(order, true, false, {rect});
+        }
+      }
+    } else if (seg->get_via_list().empty()) {
+      skipped_segments.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    for (auto* via : seg->get_via_list()) {
+      if (!via) {
+        continue;
+      }
+      auto bottom = via->get_bottom_layer_shape();
+      auto cut = via->get_cut_layer_shape();
+      auto top = via->get_top_layer_shape();
+      const int b = addViaShape(bottom);
+      const int c = addViaShape(cut);
+      const int t = addViaShape(top);
+      if (b >= 0 && c >= 0) {
+        addEdge(b, c, nodes[c].time);
+      }
+      if (t >= 0 && (c >= 0 || b >= 0)) {
+        addEdge(c >= 0 ? c : b, t, nodes[t].time);
+      }
+    }
+  });
 
   if (nodes.empty()) {
     return;
@@ -1399,16 +1369,16 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
       cut_rects.clear();
 
       bool has_bbox = false;
-      int64_t bbox_lx = std::numeric_limits<int64_t>::max();
-      int64_t bbox_ly = std::numeric_limits<int64_t>::max();
-      int64_t bbox_hx = std::numeric_limits<int64_t>::min();
-      int64_t bbox_hy = std::numeric_limits<int64_t>::min();
+      int32_t bbox_lx = std::numeric_limits<int32_t>::max();
+      int32_t bbox_ly = std::numeric_limits<int32_t>::max();
+      int32_t bbox_hx = std::numeric_limits<int32_t>::min();
+      int32_t bbox_hy = std::numeric_limits<int32_t>::min();
 
       auto addRectToBBox = [&](const idb::IdbRect& r) {
-        int64_t lx = std::min(r.get_low_x(), r.get_high_x());
-        int64_t ly = std::min(r.get_low_y(), r.get_high_y());
-        int64_t hx = std::max(r.get_low_x(), r.get_high_x());
-        int64_t hy = std::max(r.get_low_y(), r.get_high_y());
+        int32_t lx = std::min(r.get_low_x(), r.get_high_x());
+        int32_t ly = std::min(r.get_low_y(), r.get_high_y());
+        int32_t hx = std::max(r.get_low_x(), r.get_high_x());
+        int32_t hy = std::max(r.get_low_y(), r.get_high_y());
 
         bbox_lx = std::min(bbox_lx, lx);
         bbox_ly = std::min(bbox_ly, ly);
@@ -1530,9 +1500,13 @@ void AntennaChecker::checkNet(ACModel& ac_model, idb::IdbDesign* design, idb::Id
           }
 
           if (has_bbox) {
+            v.bbox_lx = bbox_lx;
             v.lx = Utility::getRatio(bbox_lx, micron_dbu);
+            v.bbox_ly = bbox_ly;
             v.ly = Utility::getRatio(bbox_ly, micron_dbu);
+            v.bbox_hx = bbox_hx;
             v.hx = Utility::getRatio(bbox_hx, micron_dbu);
+            v.bbox_hy = bbox_hy;
             v.hy = Utility::getRatio(bbox_hy, micron_dbu);
           }
 
@@ -1969,25 +1943,17 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
   }
 
   if (!ac_model.get_step_json_path().empty()) {
+    constexpr size_t kMaxStepPreviewViolations = 100;
     const std::filesystem::path json_path(ac_model.get_step_json_path());
     if (!json_path.parent_path().empty()) {
       std::filesystem::create_directories(json_path.parent_path());
     }
-    nlohmann::json payload = {
-        {"schema_version", 1},
-        {"step", "antenna_check"},
-        {"antenna_check",
-         {{"violation_count", ac_model.get_violation_num()},
-          {"signal_net_count", ac_model.get_signal_net_cnt()},
-          {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
-          {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
-          {"components_without_gate", ac_model.get_comps_without_gate().load()},
-          {"skipped_segments", ac_model.get_skipped_segments().load()},
-          {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
-          {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
-        {"violations", nlohmann::json::array()}};
-    for (const ACViolation& violation : ac_model.get_violation_list()) {
-      payload["violations"].push_back({
+    const auto& violations = ac_model.get_violation_list();
+    std::map<std::string, std::map<std::string, int64_t>> distribution_counts;
+    nlohmann::json preview_violations = nlohmann::json::array();
+
+    auto build_violation_row = [](const ACViolation& violation) -> nlohmann::json {
+      return nlohmann::json{
           {"net", violation.net_name},
           {"layer", violation.layer_name},
           {"type", GetACViolationTypeName()(violation.type)},
@@ -2001,7 +1967,114 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
           {"side_area", violation.side_area},
           {"cut_area", violation.cut_area},
           {"location", {{"lx", violation.lx}, {"ly", violation.ly}, {"hx", violation.hx}, {"hy", violation.hy}}},
-      });
+      };
+    };
+
+    std::string detail_artifact;
+    std::ofstream detail_stream;
+    if (!ac_model.get_report_dir().empty()) {
+      const std::filesystem::path detail_path = std::filesystem::path(ac_model.get_report_dir()) / "antenna_violations.json";
+      if (!detail_path.parent_path().empty()) {
+        std::filesystem::create_directories(detail_path.parent_path());
+      }
+      detail_stream.open(detail_path);
+      if (detail_stream.is_open()) {
+        detail_stream << "{\"schema_version\":1,\"violation_count\":" << violations.size() << ",\"violations\":[";
+        std::error_code ec;
+        const auto rel = std::filesystem::relative(detail_path, json_path.parent_path(), ec);
+        detail_artifact = (!ec && !rel.empty()) ? rel.generic_string() : detail_path.filename().string();
+      }
+    }
+
+    std::optional<ecc::geometry::GeometryDisplayWriter> binary;
+    try {
+      auto binary_path = json_path;
+      binary_path.replace_extension(".gdisplay");
+      using Writer = ecc::geometry::GeometryDisplayWriter;
+      binary.emplace(binary_path,
+                     nlohmann::json{{"kind", "antenna"},
+                                    {"key", "antenna"},
+                                    {"label", "Antenna violations"},
+                                    {"coordinate_unit", "dbu"},
+                                    {"dbu_per_micron", ac_model.get_micron_dbu()}},
+                     Writer::Encoding::kRecords);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+    } catch (...) {
+      std::fputs("Warning: Antenna display export failed\n", stderr);
+    }
+
+    for (size_t i = 0; i < violations.size(); ++i) {
+      const auto& violation = violations[i];
+      const std::string type_name = GetACViolationTypeName()(violation.type);
+      ++distribution_counts[type_name][violation.layer_name];
+
+      nlohmann::json row = build_violation_row(violation);
+      if (detail_stream.is_open()) {
+        if (i > 0) {
+          detail_stream << ',';
+        }
+        detail_stream << '\n' << row.dump();
+      }
+      if (i < kMaxStepPreviewViolations) {
+        preview_violations.push_back(row);
+      }
+      if (binary) {
+        try {
+          row["location"] = {{"lx", violation.bbox_lx}, {"ly", violation.bbox_ly}, {"hx", violation.bbox_hx}, {"hy", violation.bbox_hy}};
+          binary->record(row);
+        } catch (const std::exception& e) {
+          binary.reset();
+          std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+        } catch (...) {
+          binary.reset();
+          std::fputs("Warning: Antenna display export failed\n", stderr);
+        }
+      }
+    }
+
+    if (detail_stream.is_open()) {
+      if (!violations.empty()) {
+        detail_stream << '\n';
+      }
+      detail_stream << "]}\n";
+      detail_stream.close();
+    }
+    if (binary) {
+      try {
+        binary->finish();
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "Warning: Antenna display export failed: %s\n", e.what());
+      } catch (...) {
+        std::fputs("Warning: Antenna display export failed\n", stderr);
+      }
+    }
+
+    nlohmann::json distribution = nlohmann::json::object();
+    for (const auto& [type_name, layers] : distribution_counts) {
+      nlohmann::json layer_obj = nlohmann::json::object();
+      for (const auto& [layer_name, count] : layers) {
+        layer_obj[layer_name] = {{"number", count}};
+      }
+      distribution[type_name] = {{"layers", std::move(layer_obj)}};
+    }
+
+    nlohmann::json payload = {{"schema_version", 1},
+                              {"step", "antenna_check"},
+                              {"antenna_check",
+                               {{"violation_count", ac_model.get_violation_num()},
+                                {"signal_net_count", ac_model.get_signal_net_cnt()},
+                                {"pins_missing_antenna_info", ac_model.get_pins_missing_antenna_info().load()},
+                                {"pins_with_gate_area", ac_model.get_pins_with_gate_area().load()},
+                                {"components_without_gate", ac_model.get_comps_without_gate().load()},
+                                {"skipped_segments", ac_model.get_skipped_segments().load()},
+                                {"conductors_out_of_range", ac_model.get_conductors_out_of_range().load()},
+                                {"partial_areas_dropped", ac_model.get_partial_areas_dropped().load()}}},
+                              {"distribution", std::move(distribution)},
+                              {"violations", std::move(preview_violations)},
+                              {"violations_truncated", violations.size() > kMaxStepPreviewViolations}};
+    if (!detail_artifact.empty()) {
+      payload["detail_artifact"] = detail_artifact;
     }
     std::ofstream output(json_path);
     if (!output.is_open()) {
@@ -2009,6 +2082,11 @@ void AntennaChecker::writeReport(const ACModel& ac_model) const
       return;
     }
     output << payload.dump(2) << '\n';
+    output.close();
+    if (!output) {
+      MJLOG.warn(Loc::current(), "Failed to finish antenna JSON: ", json_path.string());
+      return;
+    }
   }
 }
 

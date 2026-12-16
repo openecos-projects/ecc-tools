@@ -17,9 +17,11 @@
 #pragma once
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -27,8 +29,10 @@
 
 namespace idb {
 class IdbInstance;
+class IdbLayout;
 class IdbLayerCut;
 class IdbLayerRouting;
+class IdbPin;
 class IdbSpecialWire;
 class IdbVia;
 enum class IdbConnectDirection : uint8_t;
@@ -39,6 +43,7 @@ enum class IdbOrient : uint8_t;
 
 namespace ifp {
 
+class Config;
 class Instance;
 class InstancePinShape;
 class PGSegment;
@@ -121,6 +126,7 @@ class FPInterface
   idb::IdbOrient unwrapPlacementOrientation(PlacementOrientation orient);
   void outputTrackList();
   void outputPGNetList();
+  void outputPGIOPinList();
   void resetPGViaAdjustment();
   idb::IdbConnectDirection unwrapIOPinDirection(IOPinDirection io_pin_direction);
   void outputIOPinList();
@@ -137,11 +143,14 @@ class FPInterface
   std::pair<int32_t, int32_t> getPGViaMinSize(const std::string& bottom_layer_name, const std::string& top_layer_name);
   // Minimum square span that satisfies every cut rule between two layers.
   int32_t getPGViaMinSpan(const std::string& bottom_layer_name, const std::string& top_layer_name);
+  int32_t getRoutingLayerSpacing(const std::string& layer_name, int32_t width, int32_t parallel_length = 0);
   std::vector<InstancePinShape> getPGViaShapes(PGSegment& pg_segment);
   idb::IdbVia* buildIDBVia(std::string via_name, idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
   PGViaGeometry getIDBViaGeometry(idb::IdbLayerCut* idb_cut_layer, PGSegment& pg_segment);
-  bool adjustIDBViaEnclosureArea(idb::IdbLayerRouting* idb_layer, int32_t cut_width, int32_t cut_height, PGSegment& pg_segment,
-                                 int32_t& enclosure_x, int32_t& enclosure_y);
+  int32_t getCoreObsMaxViaHeight(idb::IdbLayerRouting* routing_layer, int32_t via_width = 0);
+  PGSegment resolveEffectiveViaSegment(idb::IdbLayerCut* idb_cut_layer, const PGSegment& pg_segment);
+  bool adjustIDBViaEnclosureArea(idb::IdbLayerRouting* idb_layer, int32_t cut_width, int32_t cut_height, PGSegment& pg_segment, int32_t& enclosure_x,
+                                 int32_t& enclosure_y);
   bool adjustLineSegmentByViaEnclosure(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y, int32_t enclosure_ur_x,
                                        int32_t enclosure_ur_y);
   bool outputPGVia(idb::IdbSpecialWire* idb_special_wire, PGSegment& pg_segment);
@@ -153,11 +162,21 @@ class FPInterface
 
  private:
   static FPInterface* _fp_interface_instance;
-  bool _run_failed = false;
+  enum class RunCommitState
+  {
+    kFailed,
+    kReady,
+    kPendingFullOutput,
+    kCommitted
+  };
+  RunCommitState _run_state = RunCommitState::kFailed;
+  int _previous_max_threads = 0;
   // Cleared when a new design is loaded; keyed by layer names / via geometry.
+  using CoreObsViaCapKey = std::tuple<const idb::IdbLayout*, const idb::IdbLayerRouting*, int32_t, size_t, size_t>;
   std::map<std::pair<std::string, std::string>, std::pair<int32_t, int32_t>> _pg_via_min_size_cache;
   std::map<std::string, std::vector<idb::IdbVia*>> _pg_via_stack_cache;
   std::map<std::string, std::vector<PGViaLayerRect>> _pg_via_shapes_cache;
+  std::map<CoreObsViaCapKey, int32_t> _core_obs_max_via_height_cache;
   size_t _adjusted_via_count = 0;
 
   FPInterface() = default;
@@ -167,6 +186,19 @@ class FPInterface
   FPInterface& operator=(const FPInterface& other) = delete;
   FPInterface& operator=(FPInterface&& other) = delete;
   // function
+  struct MacroPlacement
+  {
+    std::string name;
+    int32_t x;
+    int32_t y;
+    int32_t ur_x;
+    int32_t ur_y;
+    PlacementOrientation orient;
+  };
+  static std::vector<MacroPlacement> parseMacroPlacements(const std::string& path, int32_t dbu, bool debug_format);
+  static int32_t checkedMicronDBU();
+  static void validateMicronRanges(int32_t dbu);
+  static bool isPGIOPin(idb::IdbPin& pin, const Config& config);
   void inputMacroPlacement(const std::string& macro_place_file_path);
 };
 

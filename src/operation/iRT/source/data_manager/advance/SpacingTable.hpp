@@ -30,6 +30,8 @@ class SpacingTable
   std::vector<int32_t>& get_width_list() { return _width_list; }
   std::vector<int32_t>& get_parallel_length_list() { return _parallel_length_list; }
   GridMap<int32_t>& get_width_parallel_length_map() { return _width_parallel_length_map; }
+  const std::vector<int32_t>& get_width_list() const { return _width_list; }
+  const GridMap<int32_t>& get_width_parallel_length_map() const { return _width_parallel_length_map; }
   // setter
   void set_width_list(const std::vector<int32_t>& width_list) { _width_list = width_list; }
   void set_parallel_length_list(const std::vector<int32_t>& parallel_length_list) { _parallel_length_list = parallel_length_list; }

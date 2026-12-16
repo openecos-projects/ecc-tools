@@ -8,6 +8,7 @@ endif()
 
 add_library(ircx_env_builder
     ${IRCX_MODULE}/env_builder/EnvBuilder.cpp
+    ${IRCX_MODULE}/env_builder/eb_data_manager/DrawnRoutingShortChecker.cpp
 )
 
 target_link_libraries(ircx_env_builder

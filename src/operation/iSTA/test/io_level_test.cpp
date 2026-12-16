@@ -8,7 +8,7 @@ using namespace ista;
 
 int main()
 {
-  // 128-case SDC semantics regression matrix.
+  // PT U-2022.12-SP3, 128 cases, sdc-semantics-fixes/primetime/io-matrix.tsv.
   // Literal separation tables: rows are launch rise/fall x capture rise/fall.
   const double setup_edge[2][4] = {{10, 3, 7, 10}, {10, 7, 3, 10}};
   const double setup_level[2][4] = {{0, 3, 7, 0}, {0, 7, 3, 0}};

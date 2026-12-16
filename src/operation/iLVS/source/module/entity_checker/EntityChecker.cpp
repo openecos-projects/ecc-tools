@@ -16,12 +16,23 @@
 // ***************************************************************************************
 #include "EntityChecker.hpp"
 
-#include "ECSummary.hpp"
 #include "LVSHeader.hpp"
 #include "Logger.hpp"
+#include "Summary.hpp"
 #include "Utility.hpp"
 
 namespace ilvs {
+
+struct EntityChecker::ECModel
+{
+  std::vector<std::string> netlist_io_name_list;
+  std::vector<std::string> def_io_name_list;
+  std::vector<std::string> netlist_instance_name_list;
+  std::vector<std::string> def_instance_name_list;
+  std::vector<std::string> netlist_net_name_list;
+  std::vector<std::string> def_net_name_list;
+  std::vector<Violation> violation_list;
+};
 
 // public
 
@@ -64,21 +75,21 @@ void EntityChecker::check()
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-ECModel EntityChecker::initECModel()
+EntityChecker::ECModel EntityChecker::initECModel()
 {
   Database& database = LVSDM.getDatabase();
   NetlistData& netlist_data = database.get_netlist_data();
   DefData& def_data = database.get_def_data();
 
   ECModel ec_model;
-  ec_model.set_netlist_io_name_list(getComparedIONameList(netlist_data));
-  ec_model.set_def_io_name_list(getComparedIONameList(def_data));
-  ec_model.set_netlist_instance_name_list(
-      LVSUTIL.getSortedUniqueList(std::vector<std::string>(netlist_data.get_instance_name_set().begin(), netlist_data.get_instance_name_set().end())));
-  ec_model.set_def_instance_name_list(
-      LVSUTIL.getSortedUniqueList(std::vector<std::string>(def_data.get_instance_name_set().begin(), def_data.get_instance_name_set().end())));
-  ec_model.set_netlist_net_name_list(LVSUTIL.getSortedKeyNameList(netlist_data.get_net_map()));
-  ec_model.set_def_net_name_list(LVSUTIL.getSortedKeyNameList(def_data.get_net_map()));
+  ec_model.netlist_io_name_list = getComparedIONameList(netlist_data);
+  ec_model.def_io_name_list = getComparedIONameList(def_data);
+  ec_model.netlist_instance_name_list
+      = LVSUTIL.getSortedUniqueList(std::vector<std::string>(netlist_data.get_instance_name_set().begin(), netlist_data.get_instance_name_set().end()));
+  ec_model.def_instance_name_list
+      = LVSUTIL.getSortedUniqueList(std::vector<std::string>(def_data.get_instance_name_set().begin(), def_data.get_instance_name_set().end()));
+  ec_model.netlist_net_name_list = LVSUTIL.getSortedKeyNameList(netlist_data.get_net_map());
+  ec_model.def_net_name_list = LVSUTIL.getSortedKeyNameList(def_data.get_net_map());
   return ec_model;
 }
 
@@ -117,9 +128,9 @@ bool EntityChecker::isPowerGroundIO(const DesignData& design_data, const std::st
 
 void EntityChecker::checkIO(ECModel& ec_model)
 {
-  std::vector<std::string>& netlist_io_name_list = ec_model.get_netlist_io_name_list();
-  std::vector<std::string>& def_io_name_list = ec_model.get_def_io_name_list();
-  std::vector<Violation>& violation_list = ec_model.get_violation_list();
+  std::vector<std::string>& netlist_io_name_list = ec_model.netlist_io_name_list;
+  std::vector<std::string>& def_io_name_list = ec_model.def_io_name_list;
+  std::vector<Violation>& violation_list = ec_model.violation_list;
 
   std::vector<std::string> missing_io_name_list = getDifference(netlist_io_name_list, def_io_name_list);
   std::vector<std::string> unexpected_io_name_list = getDifference(def_io_name_list, netlist_io_name_list);
@@ -147,9 +158,9 @@ std::vector<std::string> EntityChecker::getDifference(const std::vector<std::str
 
 void EntityChecker::checkInstance(ECModel& ec_model)
 {
-  std::vector<std::string>& netlist_instance_name_list = ec_model.get_netlist_instance_name_list();
-  std::vector<std::string>& def_instance_name_list = ec_model.get_def_instance_name_list();
-  std::vector<Violation>& violation_list = ec_model.get_violation_list();
+  std::vector<std::string>& netlist_instance_name_list = ec_model.netlist_instance_name_list;
+  std::vector<std::string>& def_instance_name_list = ec_model.def_instance_name_list;
+  std::vector<Violation>& violation_list = ec_model.violation_list;
 
   std::vector<std::string> missing_instance_name_list = getDifference(netlist_instance_name_list, def_instance_name_list);
   std::vector<std::string> unexpected_instance_name_list = getDifference(def_instance_name_list, netlist_instance_name_list);
@@ -165,6 +176,23 @@ void EntityChecker::checkInstance(ECModel& ec_model)
     violation.set_instance_name(LVSUTIL.getString("DEF/", instance_name));
     violation_list.push_back(std::move(violation));
   }
+  const Database& database = LVSDM.getDatabase();
+  const auto& netlist_masters = database.get_netlist_data().get_instance_master_map();
+  const auto& def_data = database.get_def_data();
+  const auto& def_masters = def_data.get_instance_master_map();
+  for (const auto& instance_name : netlist_instance_name_list) {
+    const auto netlist_master = netlist_masters.find(instance_name);
+    const auto def_master = def_masters.find(instance_name);
+    if (!def_data.get_instance_name_set().contains(instance_name) || netlist_master == netlist_masters.end() || def_master == def_masters.end()
+        || netlist_master->second.empty() || def_master->second.empty() || netlist_master->second == def_master->second) {
+      continue;
+    }
+    Violation violation;
+    violation.set_violation_type(ViolationType::kInstance);
+    violation.set_instance_name(instance_name);
+    violation.set_terminal_name_list({LVSUTIL.getString("NETLIST/", netlist_master->second), LVSUTIL.getString("DEF/", def_master->second)});
+    violation_list.push_back(std::move(violation));
+  }
 }
 
 void EntityChecker::checkNet(ECModel& ec_model)
@@ -172,9 +200,9 @@ void EntityChecker::checkNet(ECModel& ec_model)
   Database& database = LVSDM.getDatabase();
   NetlistData& netlist_data = database.get_netlist_data();
   DefData& def_data = database.get_def_data();
-  std::vector<std::string>& netlist_net_name_list = ec_model.get_netlist_net_name_list();
-  std::vector<std::string>& def_net_name_list = ec_model.get_def_net_name_list();
-  std::vector<Violation>& violation_list = ec_model.get_violation_list();
+  std::vector<std::string>& netlist_net_name_list = ec_model.netlist_net_name_list;
+  std::vector<std::string>& def_net_name_list = ec_model.def_net_name_list;
+  std::vector<Violation>& violation_list = ec_model.violation_list;
 
   std::vector<std::string> missing_net_name_list = getDifference(netlist_net_name_list, def_net_name_list);
   std::vector<std::string> unexpected_net_name_list = getDifference(def_net_name_list, netlist_net_name_list);
@@ -213,6 +241,34 @@ void EntityChecker::checkNet(ECModel& ec_model)
     }
     violation_list.push_back(std::move(violation));
   }
+  const auto& def_pg_bindings = def_data.get_pg_terminal_net_map();
+  if (def_pg_bindings.empty()) {
+    return;
+  }
+  std::map<std::string, std::vector<std::string>> mismatched_pg_terminals;
+  for (const auto& [terminal, net] : netlist_data.get_pg_terminal_net_map()) {
+    // DEF top-level supply ports can be represented differently in NETS and SPECIALNETS.
+    if (LVSUTIL.isIOName(terminal)) {
+      continue;
+    }
+    const auto def_binding = def_pg_bindings.find(terminal);
+    if (def_binding == def_pg_bindings.end() || def_binding->second != net) {
+      mismatched_pg_terminals[net].push_back(terminal);
+    }
+  }
+  for (auto& [net, terminals] : mismatched_pg_terminals) {
+    std::sort(terminals.begin(), terminals.end());
+    Violation violation;
+    violation.set_violation_type(ViolationType::kNet);
+    violation.set_net_name(net);
+    for (const auto& terminal : terminals) {
+      violation.get_terminal_name_list().push_back(LVSUTIL.getString("NETLIST/", terminal));
+      if (const auto def_binding = def_pg_bindings.find(terminal); def_binding != def_pg_bindings.end()) {
+        violation.get_terminal_name_list().push_back(LVSUTIL.getString("DEF/", terminal, ":", def_binding->second));
+      }
+    }
+    violation_list.push_back(std::move(violation));
+  }
 }
 
 void EntityChecker::updateSummary(ECModel& ec_model)
@@ -220,14 +276,14 @@ void EntityChecker::updateSummary(ECModel& ec_model)
   ECSummary& ec_summary = LVSDM.getDatabase().get_summary().ec_summary;
   ec_summary.reset();
 
-  ec_summary.netlist_io_num = ec_model.get_netlist_io_name_list().size();
-  ec_summary.def_io_num = ec_model.get_def_io_name_list().size();
-  ec_summary.netlist_instance_num = ec_model.get_netlist_instance_name_list().size();
-  ec_summary.def_instance_num = ec_model.get_def_instance_name_list().size();
-  ec_summary.netlist_net_num = ec_model.get_netlist_net_name_list().size();
-  ec_summary.def_net_num = ec_model.get_def_net_name_list().size();
+  ec_summary.netlist_io_num = ec_model.netlist_io_name_list.size();
+  ec_summary.def_io_num = ec_model.def_io_name_list.size();
+  ec_summary.netlist_instance_num = ec_model.netlist_instance_name_list.size();
+  ec_summary.def_instance_num = ec_model.def_instance_name_list.size();
+  ec_summary.netlist_net_num = ec_model.netlist_net_name_list.size();
+  ec_summary.def_net_num = ec_model.def_net_name_list.size();
 
-  std::vector<Violation>& violation_list = ec_model.get_violation_list();
+  std::vector<Violation>& violation_list = ec_model.violation_list;
   for (Violation& violation : violation_list) {
     if (violation.get_violation_type() == ViolationType::kIO) {
       ec_summary.io_difference_num++;

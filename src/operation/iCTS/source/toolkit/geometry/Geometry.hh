@@ -32,9 +32,9 @@
 #include <type_traits>
 #include <vector>
 
-#include "spatial/Point.hh"
-#include "spatial/Rect.hh"
-#include "spatial/Region.hh"
+#include "Point.hh"
+#include "Rect.hh"
+#include "Region.hh"
 
 namespace icts::geometry {
 

@@ -16,6 +16,10 @@
 // ***************************************************************************************
 #include "SPEFWriter.hpp"
 
+#include <algorithm>
+
+#include "GeometryDisplayWriter.h"
+#include "ReplayCapture.h"
 #include "SPEFSanitizer.hpp"
 #include "Utility.hpp"
 
@@ -88,24 +92,43 @@ void SPEFWriter::writeSWModel(SWModel& sw_model)
 
 void SPEFWriter::buildNameMap(SPEFNameMap& spef_name_map)
 {
-  SPEFNameData& spef_context = RCXDM.getDatabase().get_spef_name_data();
-  for (std::string& net_name : spef_context.get_net_name_list()) {
-    int32_t spef_idx = spef_name_map.get_next_idx();
-    spef_name_map.get_net_name_to_idx_map()[net_name] = spef_idx;
-    spef_name_map.get_idx_to_net_name_map()[spef_idx] = net_name;
-    spef_name_map.set_next_idx(spef_idx + 1);
+  auto& database = RCXDM.getDatabase();
+  auto& context = database.get_spef_name_data();
+  auto& layout = database.get_layout_data();
+
+  for (const auto& name : context.get_net_name_list()) {
+    spef_name_map.addNet(name);
   }
-  for (std::string& port_name : spef_context.get_port_name_list()) {
-    int32_t spef_idx = spef_name_map.get_next_idx();
-    spef_name_map.get_port_name_to_idx_map()[port_name] = spef_idx;
-    spef_name_map.get_idx_to_port_name_map()[spef_idx] = port_name;
-    spef_name_map.set_next_idx(spef_idx + 1);
+  for (int32_t net_idx = 0; net_idx < layout.get_regular_net_num(); ++net_idx) {
+    spef_name_map.addNet(layout.get_net_list()[net_idx].get_net_name());
   }
-  for (std::string& instance_name : spef_context.get_instance_name_list()) {
-    int32_t spef_idx = spef_name_map.get_next_idx();
-    spef_name_map.get_instance_name_to_idx_map()[instance_name] = spef_idx;
-    spef_name_map.get_idx_to_instance_name_map()[spef_idx] = instance_name;
-    spef_name_map.set_next_idx(spef_idx + 1);
+
+  const auto& port_names = context.get_port_name_list();
+  const auto& port_directions = context.get_port_direction_list();
+  for (std::size_t index = 0; index < port_names.size(); ++index) {
+    const Direction direction = index < port_directions.size() ? port_directions[index] : Direction::kNone;
+    spef_name_map.addPort(port_names[index], direction);
+  }
+
+  for (const auto& name : context.get_instance_name_list()) {
+    spef_name_map.addInstance(name);
+  }
+
+  // Backfill any topology-only instances or ports absent from spef_name_data.
+  for (int32_t net_idx = 0; net_idx < layout.get_regular_net_num(); ++net_idx) {
+    auto& net = layout.get_net_list()[net_idx];
+    for (auto& node : database.get_topo_pool().get_net_node_list(net_idx)) {
+      if (!node.get_is_pin_node()) {
+        continue;
+      }
+      const auto& pin_name = node.get_pin_name();
+      const auto delimiter = findPinDelimiter(pin_name);
+      if (delimiter != std::string::npos) {
+        spef_name_map.addInstance(pin_name.substr(0, delimiter));
+      } else if (!spef_name_map.findPortIdx(pin_name)) {
+        spef_name_map.addPort(pin_name, getPinDirection(net, pin_name));
+      }
+    }
   }
 }
 
@@ -134,8 +157,23 @@ void SPEFWriter::writeSPEF(SWModel& sw_model, SPEFNameMap& spef_name_map, int32_
   writeNameMap(*spef_file_stream, spef_name_map);
   writePortList(*spef_file_stream, spef_name_map);
   writeLayerMap(sw_model, *spef_file_stream);
-  writeDNetList(sw_model, *spef_file_stream, spef_name_map, corner_idx);
+  using Display = ecc::geometry::GeometryDisplayWriter;
+  std::unique_ptr<Display> display;
+  ecc::replay::guarded([&] {
+    auto display_path = spef_file_path;
+    display_path.replace_extension(".gdisplay");
+    display = std::make_unique<Display>(display_path,
+                                        nlohmann::json{{"kind", "rcx"},
+                                                       {"key", "rcx:" + display_path.stem().string()},
+                                                       {"label", spef_file_path.stem().string() + " · SPEF extraction"},
+                                                       {"corner", corner_data.get_corner_name()},
+                                                       {"unit", "fF"}},
+                                        Display::Encoding::kRecords);
+  });
+  writeDNetList(display, sw_model, *spef_file_stream, spef_name_map, corner_idx);
   RCXUTIL.closeFileStream(spef_file_stream);
+  if (display)
+    ecc::replay::guarded([&] { display->finish(); });
   RCXLOG.info(Loc::current(), "Wrote SPEF: ", spef_file_path.string());
 }
 
@@ -240,34 +278,30 @@ void SPEFWriter::writeHeader(std::ofstream& spef_file_stream, int32_t corner_idx
 void SPEFWriter::writeNameMap(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map)
 {
   // IEEE 1481-1998 requires at least one entry in *NAME_MAP; omit when empty.
-  if (spef_name_map.get_idx_to_port_name_map().empty() && spef_name_map.get_idx_to_instance_name_map().empty()
-      && spef_name_map.get_idx_to_net_name_map().empty()) {
+  if (spef_name_map.empty()) {
     return;
   }
   spef_file_stream << "\n*NAME_MAP\n";
-  for (auto& [port_idx, port_name] : spef_name_map.get_idx_to_port_name_map()) {
-    spef_file_stream << "*" << port_idx << " " << escapeSPEFName(port_name) << "\n";
+  for (const auto& [port_idx, port] : spef_name_map.get_idx_to_port_map()) {
+    spef_file_stream << "*" << port_idx << " " << escapeSPEFName(port.name) << "\n";
   }
-  for (auto& [instance_idx, instance_name] : spef_name_map.get_idx_to_instance_name_map()) {
+  for (const auto& [instance_idx, instance_name] : spef_name_map.get_idx_to_instance_name_map()) {
     spef_file_stream << "*" << instance_idx << " " << escapeSPEFName(instance_name) << "\n";
   }
-  for (auto& [net_idx, net_name] : spef_name_map.get_idx_to_net_name_map()) {
+  for (const auto& [net_idx, net_name] : spef_name_map.get_idx_to_net_name_map()) {
     spef_file_stream << "*" << net_idx << " " << escapeSPEFName(net_name) << "\n";
   }
 }
 
 void SPEFWriter::writePortList(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map)
 {
-  SPEFNameData& spef_name_data = RCXDM.getDatabase().get_spef_name_data();
   // IEEE 1481-1998 requires *PORTS to contain at least one port entry.
-  if (spef_name_data.get_port_name_list().empty()) {
+  if (!spef_name_map.hasPorts()) {
     return;
   }
   spef_file_stream << "\n*PORTS\n\n";
-  for (int32_t port_idx = 0; port_idx < static_cast<int32_t>(spef_name_data.get_port_name_list().size()); ++port_idx) {
-    std::string& port_name = spef_name_data.get_port_name_list()[port_idx];
-    Direction port_direction = spef_name_data.get_port_direction_list()[port_idx];
-    spef_file_stream << "*" << spef_name_map.get_port_name_to_idx_map()[port_name] << " " << getSPEFDirection(port_direction) << "\n";
+  for (const auto& [port_idx, port] : spef_name_map.get_idx_to_port_map()) {
+    spef_file_stream << "*" << port_idx << " " << getSPEFDirection(port.direction) << "\n";
   }
 }
 
@@ -303,15 +337,17 @@ void SPEFWriter::writeLayerMap(SWModel& sw_model, std::ofstream& spef_file_strea
   }
 }
 
-void SPEFWriter::writeDNetList(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx)
+void SPEFWriter::writeDNetList(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
+                               int32_t corner_idx)
 {
   int32_t net_num = RCXDM.getDatabase().get_layout_data().get_regular_net_num();
   for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-    writeDNet(sw_model, spef_file_stream, spef_name_map, corner_idx, net_idx);
+    writeDNet(display, sw_model, spef_file_stream, spef_name_map, corner_idx, net_idx);
   }
 }
 
-void SPEFWriter::writeDNet(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx)
+void SPEFWriter::writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
+                           int32_t corner_idx, int32_t net_idx)
 {
   Database& database = RCXDM.getDatabase();
   Net& net = database.get_layout_data().get_net_list()[net_idx];
@@ -322,26 +358,51 @@ void SPEFWriter::writeDNet(SWModel& sw_model, std::ofstream& spef_file_stream, S
     return;
   }
 
-  std::string net_spef_name = net.get_net_name();
-  if (spef_name_map.get_net_name_to_idx_map().count(net_spef_name) != 0) {
-    net_spef_name = RCXUTIL.getString("*", spef_name_map.get_net_name_to_idx_map()[net_spef_name]);
-  } else {
-    net_spef_name = escapeSPEFName(net_spef_name);
+  const NetCapacitanceSummary capacitances = collectNetCapacitances(sw_model, spef_name_map, corner_idx, net_idx, node_list, edge_list);
+  if (display) {
+    try {
+      display->record(
+          {{"label", net.get_net_name()}, {"nets", {net.get_net_name()}}, {"value", ecc::geometry::GeometryDisplayWriter::finiteOrNull(capacitances.total)}});
+    } catch (const std::exception& error) {
+      ecc::replay::failure(error.what());
+      display.reset();
+    } catch (...) {
+      ecc::replay::failure("unknown SPEF display failure");
+      display.reset();
+    }
   }
 
-  int32_t node_offset = topo_pool.get_net_node_range(net_idx).get_offset();
-  std::vector<double> node_ground_capacitance_list(node_list.size(), 0.0);
-  std::vector<double>& ground_capacitance_list = database.get_rc_data().get_corner_net_ground_capacitance_list(CornerNetIdx(corner_idx, net_idx));
+  const auto net_spef_idx = spef_name_map.findNetIdx(net.get_net_name());
+  const std::string dnet_name = net_spef_idx ? RCXUTIL.getString("*", *net_spef_idx) : escapeSPEFName(net.get_net_name());
+  const double micron_per_dbu = 1.0 / database.get_layout_data().get_dbu_per_micron();
+
+  spef_file_stream << "\n*D_NET " << dnet_name << " " << std::fixed << std::setprecision(6) << capacitances.total << "\n\n";
+  writeConnSection(sw_model, spef_file_stream, spef_name_map, net, node_list, micron_per_dbu);
+  writeCapSection(spef_file_stream, spef_name_map, node_list, capacitances);
+  writeResSection(sw_model, spef_file_stream, spef_name_map, corner_idx, net_idx, edge_list, micron_per_dbu);
+  spef_file_stream << "*END\n";
+}
+
+SPEFWriter::NetCapacitanceSummary SPEFWriter::collectNetCapacitances(SWModel& sw_model, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
+                                                                     std::span<TopoNode> node_list, std::span<TopoEdge> edge_list)
+{
+  Database& database = RCXDM.getDatabase();
+  TopoPool& topo_pool = database.get_topo_pool();
+  const int32_t node_offset = topo_pool.get_net_node_range(net_idx).get_offset();
+
+  NetCapacitanceSummary summary;
+  summary.ground.assign(node_list.size(), 0.0);
+  const auto& ground_capacitance_list = database.get_rc_data().get_corner_net_ground_capacitance_list(CornerNetIdx(corner_idx, net_idx));
   for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(edge_list.size()); ++edge_idx) {
-    TopoEdge& edge = edge_list[edge_idx];
-    if (ground_capacitance_list[edge_idx] <= 0.0) {
+    const TopoEdge& edge = edge_list[edge_idx];
+    if (edge.get_is_contact() || ground_capacitance_list[edge_idx] <= 0.0) {
       continue;
     }
-    node_ground_capacitance_list[edge.get_start_node_idx() - node_offset] += ground_capacitance_list[edge_idx] / 2.0;
-    node_ground_capacitance_list[edge.get_end_node_idx() - node_offset] += ground_capacitance_list[edge_idx] / 2.0;
+    const double half_cap = ground_capacitance_list[edge_idx] / 2.0;
+    summary.ground[edge.get_start_node_idx() - node_offset] += half_cap;
+    summary.ground[edge.get_end_node_idx() - node_offset] += half_cap;
   }
 
-  std::map<SWNodeCouplingKey, double> node_coupling_capacitance_map;
   for (SPEFCouplingRef& coupling_ref : sw_model.get_net_coupling_ref_list()[net_idx]) {
     TopoEdge& self_edge = topo_pool.get_edge(coupling_ref.get_self_edge_idx());
     TopoEdge& other_edge = topo_pool.get_edge(coupling_ref.get_other_edge_idx());
@@ -354,75 +415,72 @@ void SPEFWriter::writeDNet(SWModel& sw_model, std::ofstream& spef_file_stream, S
     int32_t other_node_idx = -1;
     getNearestNodePair(self_edge, other_edge, self_node_idx, other_node_idx);
     TopoNode& other_node = topo_pool.get_node(other_node_idx);
-    node_coupling_capacitance_map[SWNodeCouplingKey(self_node_idx - node_offset, getNodeSPEFName(spef_name_map, other_node))]
+    summary.coupling[SWNodeCouplingKey(self_node_idx - node_offset, getNodeSPEFName(spef_name_map, other_node))]
         += coupling_ref.get_coupling_capacitance();
   }
 
-  double total_capacitance = 0.0;
-  for (double ground_capacitance : node_ground_capacitance_list) {
-    total_capacitance += ground_capacitance;
+  for (double ground_cap : summary.ground) {
+    summary.total += ground_cap;
   }
-  for (auto& [node_coupling_key, coupling_capacitance] : node_coupling_capacitance_map) {
-    total_capacitance += coupling_capacitance;
+  for (const auto& [key, coupling_cap] : summary.coupling) {
+    summary.total += coupling_cap;
   }
+  return summary;
+}
 
-  double micron_per_dbu = 1 / 1.0 / database.get_layout_data().get_dbu_per_micron();
-  spef_file_stream << "\n*D_NET " << net_spef_name << " " << std::fixed << std::setprecision(6) << total_capacitance << "\n\n";
+void SPEFWriter::writeConnSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, Net& net, std::span<TopoNode> node_list,
+                                  double micron_per_dbu)
+{
   // IEEE 1481-1998 requires *CONN to contain at least one *P or *I connection; omit *CONN on pinless nets.
-  bool has_pin_node = false;
-  for (const TopoNode& node : node_list) {
+  const bool has_pin_node = std::ranges::any_of(node_list, [](const TopoNode& node) { return node.get_is_pin_node(); });
+  if (!has_pin_node) {
+    return;
+  }
+
+  spef_file_stream << "*CONN\n";
+  for (TopoNode& node : node_list) {
+    if (!node.get_is_pin_node() || findPinDelimiter(node.get_pin_name()) != std::string::npos) {
+      continue;
+    }
+    const double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
+    const double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
+    const auto port_idx = spef_name_map.findPortIdx(node.get_pin_name());
+    const Direction port_direction = port_idx ? spef_name_map.getPortDirection(*port_idx) : getPinDirection(net, node.get_pin_name());
+    const std::string port_ref = port_idx ? RCXUTIL.getString("*", *port_idx) : escapeSPEFName(node.get_pin_name());
+    spef_file_stream << "*P " << port_ref << " " << getSPEFDirection(port_direction) << " *C " << std::fixed << std::setprecision(3) << x << " " << y;
+    writeNodeGeometry(sw_model, spef_file_stream, node, micron_per_dbu);
+    spef_file_stream << "\n";
+  }
+
+  for (TopoNode& node : node_list) {
+    if (!node.get_is_pin_node() || findPinDelimiter(node.get_pin_name()) == std::string::npos) {
+      continue;
+    }
+    const double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
+    const double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
+    spef_file_stream << "*I " << getNodeSPEFName(spef_name_map, node) << " " << getSPEFDirection(getPinDirection(net, node.get_pin_name())) << " *C "
+                     << std::fixed << std::setprecision(3) << x << " " << y;
+    writeNodeGeometry(sw_model, spef_file_stream, node, micron_per_dbu);
+    spef_file_stream << "\n";
+  }
+
+  for (TopoNode& node : node_list) {
     if (node.get_is_pin_node()) {
-      has_pin_node = true;
-      break;
+      continue;
     }
+    const double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
+    const double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
+    spef_file_stream << "*N " << getNodeSPEFName(spef_name_map, node) << " *C " << std::fixed << std::setprecision(3) << x << " " << y;
+    writeNodeGeometry(sw_model, spef_file_stream, node, micron_per_dbu);
+    spef_file_stream << "\n";
   }
-  if (has_pin_node) {
-    spef_file_stream << "*CONN\n";
-    for (TopoNode& node : node_list) {
-      if (!node.get_is_pin_node() || findPinDelimiter(node.get_pin_name()) != std::string::npos) {
-        continue;
-      }
-      double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
-      double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
-      Direction port_direction = Direction::kNone;
-      for (int32_t port_idx = 0; port_idx < static_cast<int32_t>(database.get_spef_name_data().get_port_name_list().size()); ++port_idx) {
-        if (database.get_spef_name_data().get_port_name_list()[port_idx] == node.get_pin_name()) {
-          port_direction = database.get_spef_name_data().get_port_direction_list()[port_idx];
-          break;
-        }
-      }
-      spef_file_stream << "*P " << getNodeSPEFName(spef_name_map, node) << " " << getSPEFDirection(port_direction) << " *C " << std::fixed << std::setprecision(3)
-                       << x << " " << y;
-      writeNodeGeometry(sw_model, spef_file_stream, node, micron_per_dbu);
-      spef_file_stream << "\n";
-    }
+}
 
-    for (TopoNode& node : node_list) {
-      if (!node.get_is_pin_node() || findPinDelimiter(node.get_pin_name()) == std::string::npos) {
-        continue;
-      }
-      double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
-      double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
-      spef_file_stream << "*I " << getNodeSPEFName(spef_name_map, node) << " " << getSPEFDirection(getPinDirection(net, node.get_pin_name())) << " *C "
-                       << std::fixed << std::setprecision(3) << x << " " << y;
-      writeNodeGeometry(sw_model, spef_file_stream, node, micron_per_dbu);
-      spef_file_stream << "\n";
-    }
-
-    for (TopoNode& node : node_list) {
-      if (node.get_is_pin_node()) {
-        continue;
-      }
-      double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
-      double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
-      spef_file_stream << "*N " << getNodeSPEFName(spef_name_map, node) << " *C " << std::fixed << std::setprecision(3) << x << " " << y;
-      writeNodeGeometry(sw_model, spef_file_stream, node, micron_per_dbu);
-      spef_file_stream << "\n";
-    }
-  }
-
+void SPEFWriter::writeCapSection(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, std::span<TopoNode> node_list,
+                                 const NetCapacitanceSummary& capacitances)
+{
   int32_t capacitance_idx = 1;
-  for (auto& [node_coupling_key, coupling_capacitance] : node_coupling_capacitance_map) {
+  for (const auto& [node_coupling_key, coupling_capacitance] : capacitances.coupling) {
     if (coupling_capacitance <= 0.0) {
       continue;
     }
@@ -433,17 +491,23 @@ void SPEFWriter::writeDNet(SWModel& sw_model, std::ofstream& spef_file_stream, S
                      << node_coupling_key.get_peer_node_name() << " " << std::setprecision(6) << coupling_capacitance << "\n";
   }
   for (int32_t node_idx = 0; node_idx < static_cast<int32_t>(node_list.size()); ++node_idx) {
-    if (node_ground_capacitance_list[node_idx] <= 0.0) {
+    if (capacitances.ground[node_idx] <= 0.0) {
       continue;
     }
     if (capacitance_idx == 1) {
       spef_file_stream << "\n*CAP\n";
     }
     spef_file_stream << capacitance_idx++ << " " << getNodeSPEFName(spef_name_map, node_list[node_idx]) << " " << std::setprecision(6)
-                     << node_ground_capacitance_list[node_idx] << "\n";
+                     << capacitances.ground[node_idx] << "\n";
   }
+}
 
-  std::vector<double>& resistance_list = database.get_rc_data().get_corner_net_resistance_list(CornerNetIdx(corner_idx, net_idx));
+void SPEFWriter::writeResSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
+                                 std::span<TopoEdge> edge_list, double micron_per_dbu)
+{
+  Database& database = RCXDM.getDatabase();
+  TopoPool& topo_pool = database.get_topo_pool();
+  const auto& resistance_list = database.get_rc_data().get_corner_net_resistance_list(CornerNetIdx(corner_idx, net_idx));
   int32_t resistance_idx = 1;
   for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(edge_list.size()); ++edge_idx) {
     TopoEdge& edge = edge_list[edge_idx];
@@ -460,7 +524,6 @@ void SPEFWriter::writeDNet(SWModel& sw_model, std::ofstream& spef_file_stream, S
     writeResGeometry(sw_model, spef_file_stream, corner_idx, edge, micron_per_dbu);
     spef_file_stream << "\n";
   }
-  spef_file_stream << "*END\n";
 }
 
 void SPEFWriter::getNearestNodePair(TopoEdge& self_edge, TopoEdge& other_edge, int32_t& self_node_idx, int32_t& other_node_idx)
@@ -486,28 +549,28 @@ void SPEFWriter::getNearestNodePair(TopoEdge& self_edge, TopoEdge& other_edge, i
 std::string SPEFWriter::getNodeSPEFName(SPEFNameMap& spef_name_map, TopoNode& node)
 {
   if (node.get_is_pin_node()) {
-    std::string& pin_name = node.get_pin_name();
-    size_t delimiter_pos = findPinDelimiter(pin_name);
+    const auto& pin_name = node.get_pin_name();
+    const auto delimiter_pos = findPinDelimiter(pin_name);
     if (delimiter_pos == std::string::npos) {
-      if (spef_name_map.get_port_name_to_idx_map().count(pin_name) != 0) {
-        return RCXUTIL.getString("*", spef_name_map.get_port_name_to_idx_map()[pin_name]);
+      if (const auto port_idx = spef_name_map.findPortIdx(pin_name)) {
+        return RCXUTIL.getString("*", *port_idx);
       }
       return escapeSPEFName(pin_name);
     }
 
-    std::string instance_name = pin_name.substr(0, delimiter_pos);
-    std::string instance_pin_name = pin_name.substr(delimiter_pos + 1);
-    if (spef_name_map.get_instance_name_to_idx_map().count(instance_name) != 0) {
-      return RCXUTIL.getString("*", spef_name_map.get_instance_name_to_idx_map()[instance_name], ":", escapeSPEFName(instance_pin_name));
+    const std::string instance_name = pin_name.substr(0, delimiter_pos);
+    const std::string_view pin_suffix = std::string_view(pin_name).substr(delimiter_pos + 1);
+    if (const auto instance_idx = spef_name_map.findInstanceIdx(instance_name)) {
+      return RCXUTIL.getString("*", *instance_idx, ":", escapeSPEFName(pin_suffix));
     }
-    return RCXUTIL.getString(escapeSPEFName(instance_name), ":", escapeSPEFName(instance_pin_name));
+    return RCXUTIL.getString(escapeSPEFName(instance_name), ":", escapeSPEFName(pin_suffix));
   }
 
   Net& node_net = RCXDM.getDatabase().get_layout_data().get_net_list()[node.get_net_idx()];
-  if (spef_name_map.get_net_name_to_idx_map().count(node_net.get_net_name()) != 0) {
-    return RCXUTIL.getString("*", spef_name_map.get_net_name_to_idx_map()[node_net.get_net_name()], ":", node.get_node_idx() + 1);
+  if (const auto net_idx = spef_name_map.findNetIdx(node_net.get_net_name())) {
+    return RCXUTIL.getString("*", *net_idx, ":", node.get_node_idx() + 1);
   }
-  return RCXUTIL.getString("*", escapeSPEFName(node_net.get_net_name()), ":", node.get_node_idx() + 1);
+  return RCXUTIL.getString(escapeSPEFName(node_net.get_net_name()), ":", node.get_node_idx() + 1);
 }
 
 Direction SPEFWriter::getPinDirection(Net& net, const std::string& pin_name)
@@ -539,6 +602,10 @@ void SPEFWriter::writeResGeometry(SWModel& sw_model, std::ofstream& spef_file_st
     return;
   }
 
+  if (edge.get_is_contact()) {
+    spef_file_stream << " //  $l=0 $w=0 $lvl=" << getReportLayerLevel(sw_model, edge.get_layer_idx());
+    return;
+  }
   GTLRectInt& shape = edge.get_shape();
   int32_t delta_x = RCXUTIL.maxX(shape) - RCXUTIL.minX(shape);
   int32_t delta_y = RCXUTIL.maxY(shape) - RCXUTIL.minY(shape);

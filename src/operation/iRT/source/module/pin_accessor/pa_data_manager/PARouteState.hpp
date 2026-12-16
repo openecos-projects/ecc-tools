@@ -63,7 +63,10 @@ class PARouteState
   {
     set_curr_route_task(nullptr);
     get_source_node_list().clear();
-    get_target_node_list().clear();
+    for (PANode* target_node : _target_node_list) {
+      target_node->set_is_target(false);
+    }
+    _target_node_list.clear();
     get_routing_segment_list().clear();
     get_source_node_access_point_map().clear();
   }

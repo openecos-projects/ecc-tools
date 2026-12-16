@@ -3,12 +3,15 @@
 // Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
 // Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
 // ***************************************************************************************
+#include <cmath>
+
 #include "IdbDesign.h"
 #include "IdbLayout.h"
 #include "Logger.hpp"
 #include "MJInterface.hpp"
 #include "Utility.hpp"
 #include "idm.h"
+#include "json.hpp"
 
 class AntennaReportingTest
 {
@@ -74,6 +77,7 @@ class AntennaReportingTest
     require(step_json.find("\"schema_version\": 1") != std::string::npos, "missing antenna step schema");
     require(step_json.find("\"step\": \"antenna_check\"") != std::string::npos, "missing antenna step name");
     require(step_json.find("\"violation_count\": 10") != std::string::npos, "wrong structured violation count");
+    checkDisplay(nlohmann::json::parse(step_json).at("violations"));
     require(step_json.find("\"net\": \"violating\"") != std::string::npos, "missing structured violation");
     require(report.find("Gate pin: driver/Y") == std::string::npos, "diffusion-only output reported as a gate");
     require(report.find("Gate pin: isolated/A") == std::string::npos, "disconnected gate selected");
@@ -94,6 +98,35 @@ class AntennaReportingTest
 
     MJI.checkAntenna({});
     require(report == readText(_output / "antenna_checker/antenna_check.rpt"), "repeated check changed its result");
+  }
+
+  void checkDisplay(const nlohmann::json& violations)
+  {
+    const auto bytes = readText(_output / "antennaCheck.step.gdisplay");
+    auto integer = [&](size_t offset, unsigned width) {
+      uint64_t value = 0;
+      for (unsigned i = 0; i < width; ++i)
+        value |= uint64_t(static_cast<uint8_t>(bytes.at(offset + i))) << (8 * i);
+      return value;
+    };
+    require(bytes.starts_with("ECOSDSP1") && integer(12, 4) == 2, "missing antenna records");
+    const auto meta_size = integer(16, 4);
+    const auto count = integer(24, 8);
+    const auto index = integer(32, 8);
+    const auto meta = nlohmann::json::parse(bytes.substr(40, meta_size));
+    constexpr int dbu = 1000;
+    require(meta.at("coordinate_unit") == "dbu" && meta.at("dbu_per_micron") == dbu, "wrong antenna coordinate units");
+    require(count == violations.size(), "wrong antenna display count");
+    for (size_t i = 0; i < count; ++i) {
+      const auto start = integer(index + i * 8, 8);
+      const auto end = integer(index + (i + 1) * 8, 8);
+      const auto loc = nlohmann::json::from_msgpack(bytes.substr(40 + meta_size + start, end - start)).at("location");
+      for (const auto* name : {"lx", "ly", "hx", "hy"}) {
+        const auto& micron = violations.at(i).at("location").at(name);
+        require(micron.is_number_float(), "antenna JSON location changed units");
+        require(loc.at(name).is_number_integer() && loc.at(name) == std::llround(micron.get<double>() * dbu), "wrong antenna DBU location");
+      }
+    }
   }
 
   std::string readText(const std::filesystem::path& path)

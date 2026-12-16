@@ -24,7 +24,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <exception>
@@ -42,27 +41,10 @@
 namespace icts {
 namespace {
 
-// The externally configurable surface: the values a design owner decides. The sweep
-// and iteration counts are not among them - how finely the characterization samples,
-// how many wirelength points it sweeps, and how many iterations it allows are
-// properties of the characterizer, not of the design - so a config naming one is
-// reported as an unrecognized key rather than silently taking effect.
-constexpr std::array<std::string_view, 15> kSupportedConfigKeys = {
-    "skew_bound",
-    "max_buf_tran",
-    "root_input_slew",
-    "max_sink_tran",
-    "max_cap",
-    "max_fanout",
-    "routing_layer",
-    "buffer_type",
-    "wirelength_unit_um",
-    "wire_width",
-    "char_buf_redundancy_pct",
-    "force_branch_buffer",
-    "htree_topology_tolerance",
-    "enable_analytical_htree",
-    "enable_sink_clustering",
+// The externally configurable surface: the values a design owner decides.
+// Unrecognized keys are reported as warnings and ignored.
+constexpr std::array<std::string_view, 9> kSupportedConfigKeys = {
+    "skew_bound", "max_buf_tran", "root_input_slew", "max_sink_tran", "max_cap", "max_fanout", "routing_layer", "buffer_type", "wire_width",
 };
 
 template <std::size_t N>
@@ -99,33 +81,6 @@ auto trim_copy(const std::string& value) -> std::string
   }
   const auto last = value.find_last_not_of(" \t\n\r");
   return value.substr(first, last - first + 1);
-}
-
-auto parse_bool(const nlohmann::json& value, bool default_value) -> std::optional<bool>
-{
-  if (value.is_boolean()) {
-    return value.get<bool>();
-  }
-  if (value.is_number_integer()) {
-    return value.get<int>() != 0;
-  }
-  if (value.is_string()) {
-    auto str = trim_copy(value.get<std::string>());
-    for (auto& character : str) {
-      character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-    }
-    if (str == "true" || str == "on" || str == "yes" || str == "1") {
-      return true;
-    }
-    if (str == "false" || str == "off" || str == "no" || str == "0") {
-      return false;
-    }
-    return std::nullopt;
-  }
-  if (value.is_null()) {
-    return default_value;
-  }
-  return std::nullopt;
 }
 
 auto parse_double(const nlohmann::json& value) -> std::optional<double>
@@ -272,21 +227,6 @@ auto ApplyUnsignedIfPresent(const nlohmann::json& json, const char* key, Config&
   return true;
 }
 
-auto ApplyBoolIfPresent(const nlohmann::json& json, const char* key, bool default_value, Config& config, void (Config::*setter)(bool),
-                        const std::string& json_file) -> bool
-{
-  if (json.contains(key)) {
-    const auto parsed = parse_bool(json.at(key), default_value);
-    if (!parsed.has_value()) {
-      config.set_last_error("invalid boolean value for key \"" + std::string(key) + "\" in " + json_file + ": " + json.at(key).dump());
-      CTSLOG.warn(Loc::current(), "CTS config parse failed: ", config.get_last_error());
-      return false;
-    }
-    (config.*setter)(*parsed);
-  }
-  return true;
-}
-
 auto ApplyRoutingLayersIfPresent(const nlohmann::json& json, Config& config, const std::string& json_file) -> bool
 {
   if (json.contains("routing_layer")) {
@@ -348,7 +288,12 @@ auto Config::parse(const std::string& json_file) -> bool
     if (containsKey(kSupportedConfigKeys, key)) {
       continue;
     }
-    _warnings.push_back(buildInvalidConfigKeyWarning(key, json_file));
+    if (containsKey(kRetiredConfigKeys, key)) {
+      _warnings.push_back("retired config key \"" + key + "\" in " + json_file
+                          + " has no effect in this iCTS version; remove the override to acknowledge migration.");
+    } else {
+      _warnings.push_back(buildInvalidConfigKeyWarning(key, json_file));
+    }
     CTSLOG.warn(Loc::current(), "CTS config warning: ", _warnings.back());
   }
 
@@ -367,9 +312,6 @@ auto Config::parse(const std::string& json_file) -> bool
   if (!ApplyDoubleIfPresent(json, "max_cap", *this, &Config::set_max_cap, json_file)) {
     return false;
   }
-  if (!ApplyDoubleIfPresent(json, "wirelength_unit_um", *this, &Config::set_wirelength_unit_um, json_file)) {
-    return false;
-  }
   if (!ApplyUnsignedIfPresent(json, "max_fanout", *this, &Config::set_max_fanout, json_file)) {
     return false;
   }
@@ -380,23 +322,6 @@ auto Config::parse(const std::string& json_file) -> bool
   if (!ApplyDoubleIfPresent(json, "wire_width", *this, &Config::set_wire_width, json_file)) {
     return false;
   }
-  if (!ApplyDoubleIfPresent(json, "char_buf_redundancy_pct", *this, &Config::set_char_buf_redundancy_pct, json_file)) {
-    return false;
-  }
-  if (!ApplyBoolIfPresent(json, "force_branch_buffer", is_force_branch_buffer(), *this, &Config::set_force_branch_buffer, json_file)) {
-    return false;
-  }
-  if (!ApplyDoubleIfPresent(json, "htree_topology_tolerance", *this, &Config::set_htree_topology_tolerance, json_file)) {
-    return false;
-  }
-  if (!ApplyBoolIfPresent(json, "enable_analytical_htree", is_enable_analytical_htree(), *this, &Config::set_enable_analytical_htree, json_file)) {
-    return false;
-  }
-  if (!ApplyBoolIfPresent(json, "enable_sink_clustering", is_enable_sink_clustering(), *this, &Config::set_enable_sink_clustering, json_file)) {
-    return false;
-  }
-  // The sweep and iteration counts stay at their defaults; a config naming one is
-  // reported as an unrecognized key by the loop above and parsed no further.
   SanitizeExposedValues();
   return true;
 }
@@ -432,11 +357,6 @@ auto Config::SanitizeExposedValues() -> void
                         + std::to_string(kMaxFanout) + "]; using " + std::to_string(kDefaultMaxFanout));
     CTSLOG.warn(Loc::current(), "CTS config warning: ", _warnings.back());
     _max_fanout = kDefaultMaxFanout;
-  }
-  if (_wirelength_unit_um > 0.0 && !std::isfinite(_wirelength_unit_um)) {
-    // A non-finite unit cannot be a length; zero already means "derive it", which is
-    // the safe reading of a value that describes no positive length.
-    _wirelength_unit_um = fall_back("wirelength_unit_um", _wirelength_unit_um, 0.0, "(0, inf) um or absent");
   }
 }
 

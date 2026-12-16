@@ -16,12 +16,18 @@
 // ***************************************************************************************
 #pragma once
 
-#include <filesystem>
-#include <optional>
-
 #include <tcl_util.h>
 
+#include <any>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+
 namespace python_interface {
+
+bool initPwConfigMapByJSON(const std::string& config, std::map<std::string, std::any>& config_map);
+void initPwConfigMapByDict(std::map<std::string, std::string>& config_dict, std::map<std::string, std::any>& config_map);
 
 bool initPW(const std::optional<std::filesystem::path>& config, std::map<std::string, std::string>& config_dict);
 bool runPW(const bool is_peak = false, const bool is_avg = false);

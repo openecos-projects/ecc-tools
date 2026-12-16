@@ -49,12 +49,7 @@ class VarProcessor
   VarProcessor& operator=(const VarProcessor& other) = delete;
   VarProcessor& operator=(VarProcessor&& other) = delete;
   // function
-  void buildCornerNetEtchProfilePool();
-  void buildNetEtchProfile(int32_t corner_idx, int32_t net_idx);
-  void applyCornerNetEffectiveGeometryList();
-  void applyNetEffectiveGeometry(int32_t corner_idx, int32_t net_idx);
-  void applyEdgeEffectiveGeometry(const ProcessConductor& conductor, EdgeEtchInterval& edge_interval);
-  const ProcessConductor* getProcessConductor(CornerData& corner_data, int32_t design_layer_idx);
+  ProcessResult<void, std::string> buildCornerEtchProfiles(int32_t corner_idx, CornerNetPool<NetEtchProfile>& profiles);
 };
 
 }  // namespace ircx

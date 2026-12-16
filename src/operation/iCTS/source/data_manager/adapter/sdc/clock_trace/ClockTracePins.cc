@@ -21,6 +21,7 @@
  * @brief Pin, liberty, and transition helpers for SDC clock tracing.
  */
 
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -33,9 +34,9 @@
 #include "IdbNet.h"
 #include "IdbPins.h"
 #include "IdbTerm.h"
+#include "Lib.hh"
 #include "SDCClockTraceAlgorithm.hh"
 #include "TimingConstraints.hh"
-#include "liberty/Lib.hh"
 
 namespace icts::clock_trace {
 

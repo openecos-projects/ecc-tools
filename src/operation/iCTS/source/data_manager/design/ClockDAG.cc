@@ -743,12 +743,6 @@ auto ClockDAG::findGraph(const Clock* clock) const -> const ClockGraph*
   return iter == _graphs_by_clock.end() ? nullptr : &iter->second;
 }
 
-auto ClockDAG::hasCycle(const Clock* clock) const -> bool
-{
-  const auto* graph = findGraph(clock);
-  return graph != nullptr && graph->has_cycle;
-}
-
 auto ClockDAG::topologicalPins(const Clock* clock) const -> std::vector<Pin*>
 {
   const auto* graph = findGraph(clock);
@@ -806,12 +800,6 @@ auto ClockDAG::reachableNets(const Clock* clock) const -> std::vector<Net*>
     }
   }
   return nets;
-}
-
-auto ClockDAG::graphForClock(const Clock* clock) const -> const ClockGraph*
-{
-  const auto* graph = findGraph(clock);
-  return graph != nullptr && graph->valid ? graph : nullptr;
 }
 
 auto ClockDAG::pathBufferStats(const Clock* clock) const -> PathBufferStats

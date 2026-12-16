@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
+#include <algorithm>
+
 #include "AdjacentCutSpacingRule.hpp"
 #include "IdbEnum.h"
 #include "Monitor.hpp"
@@ -71,7 +73,9 @@ void DataManager::inputDatabase(std::map<std::string, std::any>& config_map, Dat
   auto monitor = Monitor::create();
   DRCLOG.info(Loc::current(), "Starting...");
   wrapConfig(config_map);
+  ++_database_revision;
   _database = std::move(database);
+  buildMacroObsLayerIndexes();
   wrapLayerInfo();
   buildConfig();
   buildDatabase();
@@ -115,6 +119,7 @@ const std::vector<int32_t>& DataManager::getAdjacentRoutingLayerIdxList(int32_t 
 // private
 
 DataManager* DataManager::_dm_instance = nullptr;
+uint64_t DataManager::_database_revision = 0;
 
 void DataManager::wrapConfig(std::map<std::string, std::any>& config_map)
 {
@@ -127,6 +132,7 @@ void DataManager::wrapConfig(std::map<std::string, std::any>& config_map)
 
 void DataManager::wrapDatabase()
 {
+  ++_database_revision;
   wrapDBInfo();
   wrapMicronDBU();
   wrapManufactureGrid();
@@ -135,6 +141,7 @@ void DataManager::wrapDatabase()
   wrapLayerList();
   wrapLayerInfo();
   wrapMacroObsList();
+  buildMacroObsLayerIndexes();
 }
 
 void DataManager::wrapDBInfo()
@@ -598,21 +605,13 @@ void DataManager::wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_l
   }
   // SameLayerCutSpacingRule
   {
-    SameLayerCutSpacingRule& same_layer_cut_spacing_rule = cut_layer.get_same_layer_cut_spacing_rule();
-    if (!idb_layer->get_spacings().empty()) {
-      for (auto& cut_spacing : idb_layer->get_spacings()) {
-        if (cut_spacing->get_adjacent_cuts().has_value()) {
-          continue;
-        }
-        SameLayerCutSpacing same_layer_cut_spacing;
-        same_layer_cut_spacing.curr_spacing = cut_spacing->get_spacing();
-        same_layer_cut_spacing.curr_prl = -1;
-        same_layer_cut_spacing.curr_prl_spacing = -1;
-        same_layer_cut_spacing.has_same_net = cut_spacing->get_has_same_net();
-        same_layer_cut_spacing_rule.spacings.push_back(same_layer_cut_spacing);
+    auto& spacings = cut_layer.get_same_layer_cut_spacing_rule().spacings;
+    for (const auto* cut_spacing : idb_layer->get_spacings()) {
+      if (!cut_spacing->get_adjacent_cuts().has_value()) {
+        spacings.push_back({cut_spacing->get_spacing(), -1, -1, cut_spacing->get_has_same_net()});
       }
-      exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
-    } else if (!idb_layer->get_lef58_spacing_table().empty()) {
+    }
+    if (!idb_layer->get_lef58_spacing_table().empty() && std::ranges::all_of(spacings, &SameLayerCutSpacing::has_same_net)) {
       idb::cutlayer::Lef58SpacingTable* spacing_table = nullptr;
       for (std::shared_ptr<idb::cutlayer::Lef58SpacingTable>& spacing_table_ptr : idb_layer->get_lef58_spacing_table()) {
         if (spacing_table_ptr.get()->get_second_layer().has_value()) {
@@ -627,9 +626,11 @@ void DataManager::wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_l
         int32_t curr_spacing = cut_spacing.get_cut_spacing1().value();
         int32_t curr_prl = spacing_table->get_prl().value().get_prl();
         int32_t curr_prl_spacing = cut_spacing.get_cut_spacing2().value();
-        same_layer_cut_spacing_rule.spacings.push_back({curr_spacing, curr_prl, curr_prl_spacing, false});
-        exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
+        spacings.push_back({curr_spacing, curr_prl, curr_prl_spacing, false});
       }
+    }
+    if (!spacings.empty()) {
+      exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
     }
   }
 }
@@ -729,6 +730,32 @@ void DataManager::wrapMacroObsList()
     }
     macro_obs_list.push_back(std::move(macro_obs));
   }
+}
+
+void DataManager::buildMacroObsLayerIndexes()
+{
+  const auto& macro_obs_list = _database.get_macro_obs_list();
+  std::map<std::pair<bool, int32_t>, std::vector<MacroObsLayerRTree::value_type>> inputs_by_layer;
+  for (std::size_t macro_idx = 0; macro_idx < macro_obs_list.size(); ++macro_idx) {
+    const auto& obs_layers = macro_obs_list[macro_idx].obs_layer_list;
+    for (std::size_t obs_layer_idx = 0; obs_layer_idx < obs_layers.size(); ++obs_layer_idx) {
+      const auto& obs_layer = obs_layers[obs_layer_idx];
+      const PlanarRect check_rect = DRCUTIL.getEnlargedRect(obs_layer.bounding_box, obs_layer.min_spacing);
+      inputs_by_layer[{obs_layer.is_routing, obs_layer.layer_idx}].emplace_back(getMacroObsIndexBox(check_rect), MacroObsLayerId{macro_idx, obs_layer_idx});
+    }
+  }
+  _macro_obs_layer_indexes.clear();
+  for (const auto& [layer, inputs] : inputs_by_layer) {
+    _macro_obs_layer_indexes.try_emplace(layer, inputs);
+  }
+}
+
+DataManager::MacroObsIndexBox DataManager::getMacroObsIndexBox(const PlanarRect& rect)
+{
+  // Use wider coordinates because packed box centers and spans can exceed the input type.
+  MacroObsIndexBox box;
+  bg::convert(DRCUTIL.convertToBGRectInt(rect), box);
+  return box;
 }
 
 Direction DataManager::getDRCDirectionByDB(idb::IdbLayerDirection idb_direction)

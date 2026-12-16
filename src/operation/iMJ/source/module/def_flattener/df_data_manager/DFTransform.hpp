@@ -93,6 +93,9 @@ class DFTransform
   }
   idb::IdbOrient get_composed_orient(idb::IdbOrient orient) const
   {
+    if (orient == idb::IdbOrient::kNone) {
+      return get_orient();
+    }
     DFTransform orient_transform;
     orient_transform.set_instance_transform(orient, 0, 0, 1, 1, 0, 0);
     return get_composed(orient_transform).get_orient();

@@ -29,8 +29,12 @@
 #include "LogTable.hh"
 #include "Logger.hh"
 #include "Monitor.hh"
+#include "ReplayCapture.h"
 #include "data_manager/DataManager.hh"
 #include "design/Design.hh"
+#include "design/Clock.hh"
+#include "design/Net.hh"
+#include "idm.h"
 #include "io/Wrapper.hh"
 
 namespace icts {
@@ -51,7 +55,30 @@ auto Instantiation::run() -> InstantiationSummary
   };
   WrapperWriteSummary write_summary;
   if (summary.design_ready) {
-    write_summary = wrapper.writeClocksDetailed(design, design.get_clocks());
+    // Only publish physically assigned clock routes for existing signal trunks.
+    // Timing-only RC estimates do not carry layer identities.
+    std::vector<FastStaParasiticNetFact> routes;
+    const auto& layers = CTSDM.getConfig().get_routing_layers();
+    for (const auto* clock : design.get_clocks()) {
+      if (!clock || layers.empty()) {
+        continue;
+      }
+      const auto has_trunk = [&](const Net* net) { return net && wrapper.hasSignalTrunk(net->get_name()); };
+      if (!wrapper.hasSignalTrunk(clock->get_clock_net_name()) && !has_trunk(clock->get_clock_source_net())
+          && !std::ranges::any_of(clock->get_nets(), has_trunk)) {
+        continue;
+      }
+      if (const auto context = CTSDM.getClockTimingContext(clock->get_clock_name(), clock->get_clock_net_name())) {
+        for (auto& fact : CTSDM.getFastSTA().collectParasiticNetFacts(*context)) {
+          if (wrapper.hasSignalTrunk(fact.net_name) && !fact.edges.empty()
+              && std::ranges::all_of(fact.nodes, [](const auto& node) { return node.routing_layer >= 0; })) {
+            routes.push_back(std::move(fact));
+          }
+        }
+      }
+    }
+    const auto technology = routes.empty() ? std::nullopt : wrapper.queryClockWireTechnology(static_cast<int>(layers.front()), layers);
+    write_summary = wrapper.writeClocksDetailed(design, design.get_clocks(), technology ? &*technology : nullptr, routes);
     summary.success = write_summary.success;
     summary.inserted_inst_count = write_summary.inserted_inst_count;
     summary.inserted_net_count = write_summary.inserted_net_count;
@@ -70,6 +97,15 @@ auto Instantiation::run() -> InstantiationSummary
     if (!commit_status.ok()) {
       summary.success = false;
       summary.failure_reason = commit_status.message;
+    }
+  }
+  if (summary.success && ecc::replay::enabled()) {
+    auto* idb_design = dmInst->get_idb_design();
+    auto* idb_layout = dmInst->get_idb_layout();
+    if (idb_design && idb_layout) {
+      ecc::replay::database(*idb_design, *idb_layout, "clock_instantiation_committed", "run CTS");
+    } else {
+      ecc::replay::failure("CTS replay requires an iDB design and layout");
     }
   }
   EmitLogTable(Loc::current(), "CTS Instantiation Overview", {"Property", "Value"},

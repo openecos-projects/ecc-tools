@@ -24,6 +24,7 @@ namespace python_interface {
 bool CtsAutoRun(const std::filesystem::path& cts_config, const std::filesystem::path& cts_work_dir);
 bool CtsReport(const std::filesystem::path& path);
 bool CtsDestroy();
+pybind11::dict CtsLastStatus();
 pybind11::dict CtsTimingFeature();
 pybind11::dict CtsClockGraph();
 }  // namespace python_interface

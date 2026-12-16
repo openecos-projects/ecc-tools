@@ -1,4 +1,5 @@
 #include <limits>
+#include <type_traits>
 
 #include "DataManager.hpp"
 #include "Logger.hpp"
@@ -26,7 +27,7 @@ void RCXInterface::wrapDensityMetal()
     output.emplace_back(database.get_layer_table().get_design_idx(layer->get_name()),
                         GTLRectInt(static_cast<int32_t>(xl), static_cast<int32_t>(yl), static_cast<int32_t>(xh), static_cast<int32_t>(yh)));
   };
-  auto append_rectangle = [&](idb::IdbLayer* layer, idb::IdbRect* rect, int64_t dx = 0, int64_t dy = 0) {
+  auto append_rectangle = [&](idb::IdbLayer* layer, const idb::IdbRect* rect, int64_t dx = 0, int64_t dy = 0) {
     if (rect)
       append_bounds(layer, rect->get_low_x() + dx, rect->get_low_y() + dy, rect->get_high_x() + dx, rect->get_high_y() + dy);
   };
@@ -59,13 +60,19 @@ void RCXInterface::wrapDensityMetal()
           append_pin(pin);
   if (auto* nets = design->get_net_list())
     for (auto* net : nets->get_net_list())
-      if (net && net->get_wire_list())
-        for (auto* wire : net->get_wire_list()->get_wire_list())
-          if (wire)
-            for (auto* segment : wire->get_segment_list())
-              if (segment)
-                for (auto* via : segment->get_via_list())
-                  append_via(via);
+      if (net)
+        net->for_each_segment([&](auto* segment) {
+          if constexpr (std::is_same_v<decltype(segment), idb::IdbSpecialWireSegment*>) {
+            // Preserve every landing, including multi-rectangle enclosures. LayoutMetal
+            // unions this snapshot with routed edges, patches, pins and fills.
+            idb::IdbRoutingGeometry geometry(segment);
+            for (const auto& [layer, rect] : geometry.rectangles())
+              append_rectangle(layer, &rect);
+          } else {
+            for (auto* via : segment->get_via_list())
+              append_via(via);
+          }
+        });
   if (auto* nets = design->get_special_net_list())
     for (auto* net : nets->get_net_list())
       if (net && net->get_wire_list())
@@ -74,8 +81,12 @@ void RCXInterface::wrapDensityMetal()
             for (auto* segment : wire->get_segment_list()) {
               if (!segment)
                 continue;
-              if (segment->is_via())
-                append_via(segment->get_via());
+              for (auto* via : segment->get_via_list())
+                append_via(via);
+              if (segment->is_polygon()) {
+                for (const auto& rect : segment->get_metal_rects())
+                  append_rectangle(segment->get_layer(), &rect);
+              }
               if (segment->is_rect())
                 append_rectangle(segment->get_layer(), segment->get_delta_rect());
               auto* layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
@@ -161,7 +172,7 @@ void RCXInterface::wrapEnvGroundShapes()
                                    static_cast<int32_t>(yh)));
   };
 
-  auto append_rectangle = [&](idb::IdbLayer* layer, idb::IdbRect* rect, int64_t dx = 0, int64_t dy = 0) {
+  auto append_rectangle = [&](idb::IdbLayer* layer, const idb::IdbRect* rect, int64_t dx = 0, int64_t dy = 0) {
     if (rect) {
       append_bounds(layer,
                     rect->get_low_x() + dx,
@@ -254,8 +265,13 @@ void RCXInterface::wrapEnvGroundShapes()
           if (!segment) {
             continue;
           }
-          if (segment->is_via()) {
-            append_via_all_layers(segment->get_via());
+          for (auto* via : segment->get_via_list()) {
+            append_via_all_layers(via);
+          }
+          if (segment->is_polygon()) {
+            for (const auto& rect : segment->get_metal_rects()) {
+              append_rectangle(segment->get_layer(), &rect);
+            }
           }
           if (segment->is_rect()) {
             append_rectangle(segment->get_layer(), segment->get_delta_rect());

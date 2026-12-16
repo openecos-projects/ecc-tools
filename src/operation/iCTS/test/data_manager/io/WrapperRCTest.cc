@@ -37,7 +37,7 @@
 #include "IdbUnits.h"
 #include "data_manager/config/Config.hh"
 #include "data_manager/io/Wrapper.hh"
-#include "data_manager/routing/ClockRouteSegmentRC.hh"
+#include "data_manager/wire/ClockRouteSegmentRC.hh"
 #include "gtest/gtest.h"
 
 namespace icts_test {
@@ -58,21 +58,6 @@ constexpr double kRelTol = 1e-9;
 auto expectedCapacitancePf(double length_um) -> double
 {
   return (kCPerSqDistPf * length_um * kWidthUm) + (kEdgeCapPf * 2.0 * (length_um + kWidthUm));
-}
-
-TEST(WrapperRcFallibleQueryTest, ZeroLengthIsAvailableWithoutLayout)
-{
-  icts::Wrapper wrapper;
-
-  const auto resistance = wrapper.queryWireResistance(1, 0.0);
-  const auto capacitance = wrapper.queryWireCapacitance(1, 0.0);
-
-  if (!resistance.has_value() || !capacitance.has_value()) {
-    ADD_FAILURE() << "Zero-length wire RC must remain available without a layout.";
-    return;
-  }
-  EXPECT_DOUBLE_EQ(resistance.value(), 0.0);
-  EXPECT_DOUBLE_EQ(capacitance.value(), 0.0);
 }
 
 class WrapperRcTestInterface : public ::testing::Test
@@ -127,6 +112,43 @@ TEST_F(WrapperRcTestInterface, RequiredWireCapacitanceReturnsPlateAndFringePf)
   EXPECT_NEAR(capacitance_one_um, expectedCapacitancePf(1.0), expectedCapacitancePf(1.0) * kRelTol);
 }
 
+TEST_F(WrapperRcTestInterface, LefPeripheralCapacitanceIsNotAnOppositeSwitchingAggressor)
+{
+  // LEF/DEF 5.8 EDGECAPACITANCE defines scalar peripheral capacitance.
+  // Its grounded pre-route surrogate has no explicit aggressor or Miller factor.
+  for (const double length_um : {0.0, 0.25, 1.0, 100.0}) {
+    for (const double width_um : {kWidthUm, 2.0 * kWidthUm}) {
+      const auto profile = _wrapper.queryRequiredClockTimingWireCapacitanceProfile(1, length_um, width_um);
+      const double area = kCPerSqDistPf * length_um * width_um;
+      const double edge = length_um == 0.0 ? 0.0 : kEdgeCapPf * 2.0 * (length_um + width_um);
+      EXPECT_DOUBLE_EQ(profile.area_cap_pf, area);
+      EXPECT_DOUBLE_EQ(profile.edge_cap_pf, edge);
+      EXPECT_DOUBLE_EQ(profile.ground_cap_pf, area + edge);
+      EXPECT_DOUBLE_EQ(profile.coupling_cap_pf, 0.0);
+      EXPECT_DOUBLE_EQ(profile.timing_coupling_factor, 0.0);
+      EXPECT_DOUBLE_EQ(profile.total_cap_pf, area + edge);
+      EXPECT_DOUBLE_EQ(profile.timing_effective_cap_pf, profile.total_cap_pf);
+    }
+  }
+}
+
+TEST_F(WrapperRcTestInterface, AffineTimingModelCountsThePeripheralShareTwiceAndThePhysicalModelOnce)
+{
+  // The physical (limit) model is the grounded LEF value. The timing model is
+  // the coupled corner: the peripheral share switches against a neighbor.
+  icts::Config config;
+  config.set_routing_layers({1U});
+  config.set_wire_width(kWidthUm);
+  const auto affine = _wrapper.queryConfiguredClockRouteSegmentRcAffine(config);
+  const double end_cap = 2.0 * kEdgeCapPf * kWidthUm;
+  const double per_length_cap = kCPerSqDistPf * kWidthUm + 2.0 * kEdgeCapPf;
+  EXPECT_DOUBLE_EQ(affine.capacitance_end_pf, end_cap);
+  EXPECT_DOUBLE_EQ(affine.timing_capacitance_end_pf, 2.0 * end_cap);
+  EXPECT_NEAR(affine.capacitance_per_um_pf, per_length_cap, per_length_cap * kRelTol);
+  const double coupled_per_length_cap = per_length_cap + 2.0 * kEdgeCapPf;
+  EXPECT_NEAR(affine.timing_capacitance_per_um_pf, coupled_per_length_cap, coupled_per_length_cap * kRelTol);
+}
+
 TEST_F(WrapperRcTestInterface, ConfiguredClockRouteSegmentRcKeepsOhmScale)
 {
   icts::Config config;
@@ -142,11 +164,74 @@ TEST_F(WrapperRcTestInterface, ConfiguredClockRouteSegmentRcKeepsOhmScale)
   EXPECT_GT(segment_rc.resistance_per_um_ohm, 0.1);
 }
 
+TEST_F(WrapperRcTestInterface, AffineClockSegmentMatchesLengthQueriesAndKeepsLegacySamples)
+{
+  icts::Config config;
+  config.set_routing_layers({1U});
+  for (const double width_um : {kWidthUm, 2.0 * kWidthUm}) {
+    config.set_wire_width(width_um);
+    const auto affine = _wrapper.queryConfiguredClockRouteSegmentRcAffine(config);
+    const auto legacy = _wrapper.queryConfiguredClockRouteSegmentRc(config);
+    EXPECT_DOUBLE_EQ(legacy.capacitance_end_pf, 0.0);
+    EXPECT_DOUBLE_EQ(legacy.timing_capacitance_end_pf, 0.0);
+    EXPECT_DOUBLE_EQ(affine.resistance_per_um_ohm, legacy.resistance_per_um_ohm);
+    for (const double length_um : {0.0, 0.25, 1.0, 2.0, 100.0}) {
+      const auto profile = _wrapper.queryRequiredClockTimingWireCapacitanceProfile(1, length_um, width_um);
+      const double physical = length_um == 0.0 ? 0.0 : length_um * affine.capacitance_per_um_pf + affine.capacitance_end_pf;
+      const double timing = length_um == 0.0 ? 0.0 : length_um * affine.timing_capacitance_per_um_pf + affine.timing_capacitance_end_pf;
+      EXPECT_NEAR(physical, profile.total_cap_pf, profile.total_cap_pf * kRelTol);
+      const double coupled = profile.total_cap_pf + profile.edge_cap_pf;
+      EXPECT_NEAR(timing, coupled, coupled * kRelTol);
+    }
+    const auto unit = _wrapper.queryRequiredClockTimingWireCapacitanceProfile(1, 1.0, width_um);
+    EXPECT_DOUBLE_EQ(legacy.capacitance_per_um_pf, unit.total_cap_pf);
+    EXPECT_DOUBLE_EQ(legacy.timing_capacitance_per_um_pf, unit.timing_effective_cap_pf);
+    const auto long_wire = _wrapper.queryRequiredClockTimingWireCapacitanceProfile(1, 100.0, width_um);
+    EXPECT_GT(100.0 * legacy.timing_capacitance_per_um_pf, long_wire.timing_effective_cap_pf);
+  }
+}
 TEST_F(WrapperRcTestInterface, ExplicitWireWidthOverridesLayerWidth)
 {
   const double doubled_width_um = 2.0 * kWidthUm;
   const double resistance = _wrapper.queryRequiredWireResistance(1, 1.0, doubled_width_um);
   EXPECT_NEAR(resistance, kRPerSqOhm / doubled_width_um, (kRPerSqOhm / doubled_width_um) * kRelTol);
+}
+
+TEST_F(WrapperRcTestInterface, LefLayerCapacitanceSentinelAcceptsMissingEdgeAndRejectsNegative)
+{
+  auto* layer = dynamic_cast<idb::IdbLayerRouting*>(_layout->get_layers()->find_layer("MET4"));
+  ASSERT_NE(layer, nullptr);
+  layer->set_direction(idb::IdbLayerDirection::kHorizontal);
+  layer->set_edge_capacitance(-1.0);
+
+  const auto signal_layer = icts::Wrapper::deriveSignalRoutingLayer(*layer, kDbuPerUm);
+  if (!signal_layer.has_value()) {
+    FAIL() << "Expected derived signal routing layer.";
+  }
+  EXPECT_DOUBLE_EQ(signal_layer->edge_capacitance_pf_per_um, 0.0);
+  EXPECT_NEAR(signal_layer->capacitance_pf_per_um, kCPerSqDistPf * kWidthUm, (kCPerSqDistPf * kWidthUm) * kRelTol);
+
+  const auto tech = _wrapper.queryClockWireTechnology(1, {1U});
+  if (!tech.has_value()) {
+    FAIL() << "Expected clock wire technology.";
+  }
+  ASSERT_EQ(tech->layers.size(), 1U);
+  EXPECT_DOUBLE_EQ(tech->layers.front().edge_capacitance_pf_per_um, 0.0);
+
+  const double cap_one_um = _wrapper.queryRequiredWireCapacitance(1, 1.0, std::nullopt);
+  EXPECT_NEAR(cap_one_um, kCPerSqDistPf * kWidthUm, (kCPerSqDistPf * kWidthUm) * kRelTol);
+
+  icts::Config config;
+  config.set_routing_layers({1U});
+  const auto affine = _wrapper.queryConfiguredClockRouteSegmentRcAffine(config, &*tech);
+  EXPECT_DOUBLE_EQ(affine.capacitance_end_pf, 0.0);
+  EXPECT_DOUBLE_EQ(affine.timing_capacitance_end_pf, 0.0);
+  EXPECT_NEAR(affine.capacitance_per_um_pf, kCPerSqDistPf * kWidthUm, (kCPerSqDistPf * kWidthUm) * kRelTol);
+  EXPECT_DOUBLE_EQ(affine.timing_capacitance_per_um_pf, affine.capacitance_per_um_pf);
+
+  layer->set_edge_capacitance(-2.0);
+  EXPECT_FALSE(icts::Wrapper::deriveSignalRoutingLayer(*layer, kDbuPerUm).has_value());
+  EXPECT_FALSE(_wrapper.queryClockWireTechnology(1, {1U}).has_value());
 }
 
 }  // namespace

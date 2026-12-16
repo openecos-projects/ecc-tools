@@ -1,5 +1,8 @@
 """Check explicit DEF supply selection through real Tcl/Python solves."""
 import csv
+import json
+import struct
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +55,23 @@ END DESIGN
 
 
 def source_counts(directory):
+    networks = set()
+    for path in (directory / "emir_reporter").glob("ir-*-0.gdisplay"):
+        data = path.read_bytes()
+        magic, version, encoding, size, record_size, count, index = struct.unpack_from("<8sIIIIQQ", data)
+        assert (magic, version, encoding, record_size, index) == (b"ECOSDSP1", 1, 1, 32, 0)
+        meta = json.loads(data[40:40 + size])
+        assert meta["coordinate_unit"] == "dbu" and meta["dbu_per_micron"] == 1000
+        assert meta["unit"] == "V" and meta["layer"] == "" and count > 0
+        networks.add(meta["network"])
+        maximum = 0
+        for row, col, lx, ly, hx, hy, value in struct.iter_unpack("<IIiiiid", data[40 + size:]):
+            assert row < meta["rows"] and col < meta["columns"]
+            assert 100000 <= lx < hx and 200000 <= ly < hy
+            assert math.isfinite(value) and value >= 0
+            maximum = max(maximum, value)
+        assert abs(maximum - meta["maximum"]) < 1e-12
+    assert networks == {"VDD", "VSS"}
     with (directory / "ir_analyzer" / "solver_diagnostics.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     return {row["net"]: int(row["source_count"]) for row in rows}

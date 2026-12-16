@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #include "EnvBuilder.hpp"
 
+#include "DrawnRoutingShortChecker.hpp"
 #include "EnvTrackOverlapMerger.hpp"
 #include "Utility.hpp"
 
@@ -53,6 +54,7 @@ void EnvBuilder::build()
 
   EBModel eb_model;
   buildEBModel(eb_model);
+  reportDrawnRoutingShorts(RCXDM.getDatabase().get_layout_data());
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -94,13 +96,13 @@ bool EnvBuilder::buildNetEnvList(EBModel& eb_model)
     NetEnv& net_env = net_env_list[net_idx];
 
     for (TopoEdge& edge : topo_pool.get_net_edge_list(net_idx)) {
-      if (edge.get_is_via()) {
+      if (!edge.get_is_wire()) {
         net_env.append_edge_interval_list({});  // placeholder to keep idx aligned with TopoPool
         continue;
       }
 
       int32_t layer_idx = edge.get_layer_idx();
-      LineSegment& query_line_segment = edge.get_line_segment();
+      const auto query_line_segment = edge.get_capacitance_line();
 
       std::vector<EdgeEnvInterval> edge_env_interval_list = buildSameLayerEnv(eb_model, edge);
 
@@ -112,8 +114,8 @@ bool EnvBuilder::buildNetEnvList(EBModel& eb_model)
                          cross_layer_overlap_list);
 
       for (EdgeEnvInterval& edge_env_interval : edge_env_interval_list) {
-        edge_env_interval.set_cross_layer_overlap_list(
-            getClippedCrossLayerOverlapList(cross_layer_overlap_list, edge_env_interval.get_start_coord(), edge_env_interval.get_end_coord()));
+        const auto [lo, hi] = edge.get_capacitance_span(edge_env_interval.get_start_coord(), edge_env_interval.get_end_coord());
+        edge_env_interval.set_cross_layer_overlap_list(getClippedCrossLayerOverlapList(cross_layer_overlap_list, lo, hi));
       }
 
       net_env.append_edge_interval_list(std::move(edge_env_interval_list));
@@ -126,7 +128,7 @@ bool EnvBuilder::buildNetEnvList(EBModel& eb_model)
   special_env.resize(special_edges.size());
 #pragma omp parallel for schedule(dynamic) num_threads(thread_num)
   for (std::size_t i = 0; i < special_edges.size(); ++i) {
-    if (!special_edges[i].get_is_via()) special_env[i] = buildSameLayerEnv(eb_model, special_edges[i]);
+    if (special_edges[i].get_is_wire()) special_env[i] = buildSameLayerEnv(eb_model, special_edges[i]);
   }
 
   return true;
@@ -272,7 +274,7 @@ bool EnvBuilder::buildTrackIdxMap(EBModel& eb_model)
 
 void EnvBuilder::addTopoEdgeToTrackIdx(EBModel& eb_model, TopoEdge& edge)
 {
-  if (edge.get_is_via()) {
+  if (!edge.get_is_wire()) {
     return;
   }
 
@@ -387,7 +389,7 @@ bool EnvBuilder::buildPixelGridMap(EBModel& eb_model)
 
 void EnvBuilder::addTopoEdgeToPixelGrid(EBModel& eb_model, TopoEdge& edge)
 {
-  if (edge.get_is_via()) {
+  if (!edge.get_is_wire()) {
     return;
   }
 

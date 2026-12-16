@@ -31,9 +31,10 @@
 #include <utility>
 #include <vector>
 
-#include "FastSTALibertyModel.hh"
-#include "clock_net_parasitic/FastSTAClockNetParasitic.hh"
-#include "timing/FastSTAClockTiming.hh"
+#include "FastSTAClockNetParasitic.hh"
+#include "FastSTAClockTiming.hh"
+#include "liberty_model/FastSTALibertyModel.hh"
+#include "wire/ClockRouteSegmentRC.hh"
 
 namespace icts::fast_sta_dmp {
 
@@ -61,7 +62,7 @@ DriverRampSolver::DriverRampSolver(const FastStaLibertyCell& cell, const FastSta
       _input_slew_ns(std::max(0.0, input_slew_ns)),
       _near_cap_pf(std::max(0.0, pi.near_cap_pf)),
       _far_cap_pf(std::max(0.0, pi.far_cap_pf)),
-      _rpi_ns_per_pf(std::max(0.0, pi.resistance_ohm) * kOhmPfToNs),
+      _rpi_ns_per_pf(std::max(0.0, pi.resistance_ohm) * icts::kOhmPfToNs),
       _rd_ns_per_pf(estimateDriverResistanceNsPerPf(pi)),
       _output_threshold(OutputThreshold(cell, transition)),
       _slew_lower_threshold(SlewLowerThreshold(cell, transition)),
@@ -98,7 +99,10 @@ auto DriverRampSolver::estimateDriverResistanceNsPerPf(const FastStaPiModel& pi)
   if (!std::isfinite(delay1_ns) || !std::isfinite(delay2_ns) || vth <= 0.0) {
     return 0.0;
   }
-  return -std::log(vth) * std::abs(delay1_ns - delay2_ns) / kCapDeltaPf;
+  // A step-driven RC crosses vth at -R*C*log(1-vth) on a rise and
+  // -R*C*log(vth) on a fall. Invert that delay/load slope to recover R.
+  const auto threshold_factor = _transition == FastStaTransition::kRise ? -std::log1p(-vth) : -std::log(vth);
+  return std::abs(delay1_ns - delay2_ns) / (threshold_factor * kCapDeltaPf);
 }
 
 auto DriverRampSolver::solve() -> FastStaDmpDriverResult
@@ -118,12 +122,10 @@ auto DriverRampSolver::useCapAlgorithm() const -> bool
          || _rpi_ns_per_pf == 0.0;
 }
 
-auto DriverRampSolver::makeResult(FastStaDmpAlgorithm algorithm, double ceff_pf, double delay_ns, double slew_ns, bool waveform_valid,
-                                  double waveform_delay_ns) const -> FastStaDmpDriverResult
+auto DriverRampSolver::makeResult(FastStaDmpAlgorithm algorithm, double ceff_pf, double delay_ns, double slew_ns) const -> FastStaDmpDriverResult
 {
   return FastStaDmpDriverResult{
       .valid = true,
-      .driver_waveform_valid = waveform_valid,
       .algorithm = algorithm,
       .transition = _transition,
       .driver_library_name = _arc->library_name.empty() ? _cell->library_name : _arc->library_name,
@@ -131,7 +133,6 @@ auto DriverRampSolver::makeResult(FastStaDmpAlgorithm algorithm, double ceff_pf,
       .ceff_pf = std::max(0.0, ceff_pf),
       .gate_delay_ns = std::max(0.0, delay_ns),
       .driver_slew_ns = std::max(0.0, slew_ns),
-      .driver_waveform_delay_ns = std::max(0.0, waveform_delay_ns),
       .ramp_start_ns = _ramp_start_ns,
       .ramp_duration_ns = std::max(0.0, _ramp_duration_ns),
       .near_cap_pf = _near_cap_pf,
@@ -154,6 +155,35 @@ auto DriverRampSolver::makeResult(FastStaDmpAlgorithm algorithm, double ceff_pf,
   };
 }
 
+auto DriverRampSolver::makeWaveformResult(double table_delay_ns, double table_slew_ns) -> FastStaDmpDriverResult
+{
+  auto result = makeResult(_algorithm, _effective_capacitance_pf, table_delay_ns, table_slew_ns);
+  const auto driver_crossing = measureDriverThresholds();
+  if (!driver_crossing.has_value()) {
+    return result;
+  }
+  const auto capacitive_slew_ns = measureCapacitiveSlew();
+  if (!capacitive_slew_ns.has_value()) {
+    return result;
+  }
+  const auto [waveform_delay_ns, waveform_slew_ns] = *driver_crossing;
+  // The driver fit constrains delay and the lower slew crossing. Reference the
+  // measured slew to the same ramp on Ceff to remove the unconstrained
+  // upper-crossing error while preserving the effect of changing the load.
+  const auto slew_ns = table_slew_ns + (waveform_slew_ns - *capacitive_slew_ns);
+  if (!std::isfinite(slew_ns) || slew_ns <= 0.0) {
+    return result;
+  }
+  result.driver_waveform_valid = true;
+  result.driver_waveform_delay_ns = std::max(0.0, waveform_delay_ns);
+  result.driver_waveform_slew_ns = waveform_slew_ns;
+  result.driver_slew_ns = slew_ns;
+  if (_algorithm == FastStaDmpAlgorithm::kZeroNearCap) {
+    result.gate_delay_ns = result.driver_waveform_delay_ns;
+  }
+  return result;
+}
+
 auto DriverRampSolver::solveCap() -> FastStaDmpDriverResult
 {
   const auto ceff_pf = _near_cap_pf + _far_cap_pf;
@@ -162,7 +192,7 @@ auto DriverRampSolver::solveCap() -> FastStaDmpDriverResult
     return {};
   }
   const auto [delay_ns, slew_ns] = *gate_values;
-  return makeResult(FastStaDmpAlgorithm::kCap, ceff_pf, delay_ns, slew_ns, false);
+  return makeResult(FastStaDmpAlgorithm::kCap, ceff_pf, delay_ns, slew_ns);
 }
 
 auto DriverRampSolver::solvePi() -> FastStaDmpDriverResult
@@ -182,12 +212,7 @@ auto DriverRampSolver::solvePi() -> FastStaDmpDriverResult
     return {};
   }
   const auto [table_delay_ns, table_slew_ns] = *gate_values;
-  const auto driver_crossing = measureDriverThresholds();
-  if (!driver_crossing.has_value()) {
-    return makeResult(FastStaDmpAlgorithm::kPi, _effective_capacitance_pf, table_delay_ns, table_slew_ns, false);
-  }
-  const auto [waveform_delay_ns, waveform_slew_ns] = *driver_crossing;
-  return makeResult(FastStaDmpAlgorithm::kPi, _effective_capacitance_pf, table_delay_ns, waveform_slew_ns, true, waveform_delay_ns);
+  return makeWaveformResult(table_delay_ns, table_slew_ns);
 }
 
 auto DriverRampSolver::solveZeroNearCap() -> FastStaDmpDriverResult
@@ -195,26 +220,15 @@ auto DriverRampSolver::solveZeroNearCap() -> FastStaDmpDriverResult
   _algorithm = FastStaDmpAlgorithm::kZeroNearCap;
   _active_variable_count = 2U;
   _effective_capacitance_pf = _far_cap_pf;
+  const auto gate_values = lookupGateTiming(_far_cap_pf);
+  if (!gate_values.has_value()) {
+    return {};
+  }
+  const auto [table_delay_ns, table_slew_ns] = *gate_values;
   if (!initZeroNearCap() || !solveRampParameters(_far_cap_pf)) {
-    const auto gate_values = lookupGateTiming(_far_cap_pf);
-    if (!gate_values.has_value()) {
-      return {};
-    }
-    const auto [delay_ns, slew_ns] = *gate_values;
-    return makeResult(FastStaDmpAlgorithm::kZeroNearCap, _far_cap_pf, delay_ns, slew_ns, false);
+    return makeResult(FastStaDmpAlgorithm::kZeroNearCap, _far_cap_pf, table_delay_ns, table_slew_ns);
   }
-
-  const auto driver_crossing = measureDriverThresholds();
-  if (!driver_crossing.has_value()) {
-    const auto gate_values = lookupGateTiming(_far_cap_pf);
-    if (!gate_values.has_value()) {
-      return {};
-    }
-    const auto [delay_ns, slew_ns] = *gate_values;
-    return makeResult(FastStaDmpAlgorithm::kZeroNearCap, _far_cap_pf, delay_ns, slew_ns, false);
-  }
-  const auto [waveform_delay_ns, waveform_slew_ns] = *driver_crossing;
-  return makeResult(FastStaDmpAlgorithm::kZeroNearCap, _far_cap_pf, waveform_delay_ns, waveform_slew_ns, true, waveform_delay_ns);
+  return makeWaveformResult(table_delay_ns, table_slew_ns);
 }
 
 auto DriverRampSolver::initPi() -> bool

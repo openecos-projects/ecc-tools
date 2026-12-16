@@ -10,6 +10,7 @@ add_subdirectory(${IRT_MODULE}/track_assigner)
 add_subdirectory(${IRT_MODULE}/ta_router)
 add_subdirectory(${IRT_MODULE}/detailed_router)
 add_subdirectory(${IRT_MODULE}/violation_reporter)
+add_subdirectory(${IRT_MODULE}/spacing_optimizer)
 add_subdirectory(${IRT_MODULE}/early_router)
 
 add_library(irt_module INTERFACE)
@@ -28,5 +29,6 @@ target_link_libraries(irt_module
     irt_ta_router
     irt_detailed_router
     irt_violation_reporter
+    irt_spacing_optimizer
     irt_early_router
 )

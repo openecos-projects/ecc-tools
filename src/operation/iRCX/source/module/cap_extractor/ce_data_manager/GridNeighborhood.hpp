@@ -38,6 +38,48 @@ class GridNeighborhood
   std::optional<std::filesystem::path> report_directory_;
   static std::size_t owner(const ircx::TopoEdge& e) { return (std::size_t(e.get_is_special_net()) << 32) | std::uint32_t(e.get_net_idx()); }
 
+  // A perpendicular strip can fill part or all of the gap between two
+  // parallel legs. Only the open part of the slot has facing sidewalls.
+  void excludeBridges(const Entry& master, std::vector<NearestRun>& runs) const
+  {
+    auto same_net = [&](const NearestRun& run) {
+      return !run.ids.empty() && owner(*master.edge) == owner(*entries_[run.ids.front()].edge);
+    };
+    if (master.edge->get_is_special_net() || std::none_of(runs.begin(), runs.end(), same_net)) return;
+    const auto perpendicular = index_.find({master.edge->get_layer_idx(), !master.edge->get_line_segment().get_is_horizontal()});
+    if (perpendicular == index_.end()) return;
+    std::vector<SpatialValue> candidates;
+    std::vector<NearestRun> visible;
+    visible.reserve(runs.size());
+    for (auto& run : runs) {
+      if (!same_net(run)) {
+        visible.push_back(std::move(run));
+        continue;
+      }
+      const auto& other = entries_[run.ids.front()];
+      const auto low = std::min(master.x1, other.x1), high = std::max(master.x0, other.x0);
+      // The perpendicular index exchanges the span and transverse axes.
+      const Box gap(Point(low, run.lo), Point(high, run.hi));
+      candidates.clear();
+      if (low < high) perpendicular->second.spatial.query(boost::geometry::index::intersects(gap), std::back_inserter(candidates));
+      std::sort(candidates.begin(), candidates.end(), [&](const auto& a, const auto& b) {
+        return entries_[a.second].x0 < entries_[b.second].x0;
+      });
+      for (const auto& candidate : candidates) {
+        const auto& bridge = entries_[candidate.second];
+        const auto line = bridge.edge->get_capacitance_line();
+        if (owner(*master.edge) != owner(*bridge.edge) || line.get_lower() > low || line.get_upper() < high) continue;
+        const auto a = std::max(run.lo, bridge.x0), b = std::min(run.hi, bridge.x1);
+        if (a >= b) continue;
+        if (run.lo < a) visible.push_back({run.lo, a, run.ids});
+        visible.push_back({a, b, {}});
+        run.lo = b;
+      }
+      if (run.lo < run.hi) visible.push_back(std::move(run));
+    }
+    runs = std::move(visible);
+  }
+
  public:
   struct Piece
   {
@@ -51,7 +93,7 @@ class GridNeighborhood
     const char* output = std::getenv("IRCX_MULTI_OUTPUT");
     if (output && *output) report_directory_ = output;
     auto add = [&](auto& edge) {
-      if (edge.get_is_via())
+      if (!edge.get_is_wire())
         return;
       auto& r = edge.get_shape();
       auto a = edge.get_line_segment().get_is_horizontal() ? boost::polygon::yl(r) : boost::polygon::xl(r);
@@ -76,7 +118,7 @@ class GridNeighborhood
       values.reserve(index.ids.size());
       for (auto id : index.ids) {
         auto& entry = entries_[id];
-        const auto& line = entry.edge->get_line_segment();
+        const auto line = entry.edge->get_capacitance_line();
         values.push_back({Box(Point(line.get_lower(), entry.x0), Point(line.get_upper(), entry.x1)), id});
       }
       index.spatial = SpatialIndex(values.begin(), values.end());
@@ -98,10 +140,17 @@ class GridNeighborhood
     if (gap_clamped)
       grid_gap_clamped_dbu_ += length;
   }
-  std::vector<Piece> pieces(ircx::TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu)
+  // Only spans that reach capacitance extraction contribute to the optional report.
+  void recordQuery(ircx::TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu)
   {
-    ++spans_;
-    total_dbu_ += hi - lo;
+    if (report_directory_) pieces(master, lo, hi, micron_per_dbu);
+  }
+  std::vector<Piece> pieces(ircx::TopoEdge& master, std::int64_t lo, std::int64_t hi, double micron_per_dbu, bool record = true)
+  {
+    if (record) {
+      ++spans_;
+      total_dbu_ += hi - lo;
+    }
     auto& r = master.get_shape();
     const auto mx0 = master.get_line_segment().get_is_horizontal() ? boost::polygon::yl(r) : boost::polygon::xl(r),
                mx1 = master.get_line_segment().get_is_horizontal() ? boost::polygon::yh(r) : boost::polygon::xh(r);
@@ -116,14 +165,14 @@ class GridNeighborhood
     for (const auto& candidate : candidates) {
       const auto id = candidate.second;
       const auto& e = entries_[id];
-      if (e.edge == &master || e.edge->get_line_segment().get_lower() >= hi || e.edge->get_line_segment().get_upper() <= lo)
+      const auto line = e.edge->get_capacitance_line();
+      if (e.edge == &master || line.get_lower() >= hi || line.get_upper() <= lo)
         continue;
       int side = e.x1 <= mx0 ? 0 : (e.x0 >= mx1 ? 1 : -1);
       if (side < 0) {
         if (owner(*e.edge) == owner(master) && e.x0 == mx0 && e.x1 == mx1) {
           if (id < master_id)
-            masks.emplace_back(std::max<std::int64_t>(lo, e.edge->get_line_segment().get_lower()),
-                               std::min<std::int64_t>(hi, e.edge->get_line_segment().get_upper()));
+            masks.emplace_back(std::max<std::int64_t>(lo, line.get_lower()), std::min<std::int64_t>(hi, line.get_upper()));
         } else
           overlap = true;
         continue;
@@ -131,15 +180,17 @@ class GridNeighborhood
       double gap = side == 0 ? mx0 - e.x1 : e.x0 - mx1;
       if (gap > range)
         continue;
-      sides[side].push_back({e.edge->get_line_segment().get_lower(), e.edge->get_line_segment().get_upper(), id, e.x0, e.x1});
+      sides[side].push_back({line.get_lower(), line.get_upper(), id, e.x0, e.x1});
     }
-    if (overlap) {
+    if (record && overlap) {
       ++overlap_spans_;
       overlap_dbu_ += hi - lo;
     }
     std::sort(sides[0].begin(), sides[0].end(), [](auto a, auto b) { return a.x1 != b.x1 ? a.x1 > b.x1 : a.id < b.id; });
     std::sort(sides[1].begin(), sides[1].end(), [](auto a, auto b) { return a.x0 != b.x0 ? a.x0 < b.x0 : a.id < b.id; });
     auto left = nearestRuns(lo, hi, sides[0]), right = nearestRuns(lo, hi, sides[1]);
+    excludeBridges(entries_[master_id], left);
+    excludeBridges(entries_[master_id], right);
     std::vector<Piece> out;
     std::size_t i = 0, j = 0;
     while (i < left.size() && j < right.size()) {
@@ -166,8 +217,8 @@ class GridNeighborhood
         else
           merged.push_back(m);
       }
-      for (auto m : merged)
-        duplicate_dbu_ += m.second - m.first;
+      if (record)
+        for (auto m : merged) duplicate_dbu_ += m.second - m.first;
       std::vector<Piece> owned;
       for (const auto& part : out) {
         auto cursor = part.lo;
@@ -181,7 +232,11 @@ class GridNeighborhood
             copy.hi = a;
             owned.push_back(copy);
           }
-          owned.push_back({a, b, {}, true});
+          auto duplicate = part;
+          duplicate.lo = a;
+          duplicate.hi = b;
+          duplicate.duplicate = true;
+          owned.push_back(std::move(duplicate));
           cursor = b;
         }
         if (cursor < part.hi) {

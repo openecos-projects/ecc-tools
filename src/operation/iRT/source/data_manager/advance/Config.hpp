@@ -32,6 +32,7 @@ class Config
   std::string bottom_routing_layer;  // optional
   std::string top_routing_layer;     // optional
   int32_t output_inter_result;       // optional
+  std::string stop_after_stage;  // optional: "pa", "basegr", "gr", "ta", or "dr" (empty = full flow)
   /////////////////////////////////////////////
   // **********        RT         ********** //
   std::string log_file_path;         // building

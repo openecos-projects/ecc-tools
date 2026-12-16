@@ -243,11 +243,9 @@ json FeatureParser::buildSummaryPL(std::string step)
   return summary_pl;
 }
 
-json FeatureParser::buildSummaryCTS()
+json FeatureParser::buildSummaryCTS(const CTSSummary& summary)
 {
   json json_cts;
-
-  CTSSummary& summary = _summary->get_summary_icts();
 
   json_cts["buffer_num"] = summary.buffer_num;
   json_cts["buffer_area"] = summary.buffer_area.has_value() ? json(*summary.buffer_area) : json(nullptr);

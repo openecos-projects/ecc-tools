@@ -17,176 +17,70 @@
 #include "utility/logger/Logger.hpp"
 #include "check_connection.h"
 
-#include "../idm.h"
 #include "IdbNet.h"
 #include "IdbPins.h"
 #include "IdbRegularWire.h"
 
 namespace idm {
 
-CheckNet::~CheckNet()
-{
-  for (auto* node : _node_list) {
-    delete node;
-  }
-}
-
-bool CheckNodePin::isIntersection(CheckNode* node_dst)
-{
-  if (node_dst->is_seg()) {
-    CheckNodeSegment* seg_node = dynamic_cast<CheckNodeSegment*>(node_dst);
-
-    auto segment = seg_node->get_segment();
-
-    /// only segment of routing layer can be connected in pin
-    for (auto layer_shape : _pin->get_port_box_list()) {
-      if (segment->isIntersection(layer_shape)) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
-
-bool CheckNodeSegment::isIntersection(CheckNode* node_dst)
-{
-  if (node_dst->is_seg()) {
-    CheckNodeSegment* node_seg_dst = dynamic_cast<CheckNodeSegment*>(node_dst);
-
-    return _segment->isIntersection(node_seg_dst->get_segment());
-  }
-
-  return false;
-}
-
 void CheckNet::wrapNet(IdbNet* net)
 {
+  if (net->is_pinless_special_net()) {
+    return;
+  }
   _net_name = net->get_net_name();
   _pin_num = net->get_pin_number();
   _node_list.reserve(_pin_num + net->get_segment_num());
-  wrapNetPinList(net);
-  wrapNetSegmentList(net);
-}
-
-int CheckNet::wrapNetPinList(IdbNet* net)
-{
-  /// instance pin
-  for (auto pin : net->get_instance_pin_list()->get_pin_list()) {
-    CheckNodePin* node = new CheckNodePin(pin, _node_list.size());
-
-    _node_list.push_back(node);
-  }
-
-  /// IO pin
-  auto* io_pins = net->get_io_pins();
-  for (auto* io_pin : io_pins->get_pin_list()) {
-    CheckNodePin* node = new CheckNodePin(io_pin, _node_list.size());
-
-    _node_list.push_back(node);
-  }
-
-  return _node_list.size();
-}
-
-int CheckNet::wrapNetSegmentList(IdbNet* net)
-{
-  auto wire_list = net->get_wire_list();
-  if (wire_list != nullptr) {
-    for (auto wire : wire_list->get_wire_list()) {
-      for (auto seg : wire->get_segment_list()) {
-        CheckNodeSegment* node = new CheckNodeSegment(seg, _node_list.size());
-
-        _node_list.push_back(node);
-      }
+  for (auto* pins : {net->get_instance_pin_list(), net->get_io_pins()}) {
+    for (auto* pin : pins->get_pin_list()) {
+      _node_list.emplace_back(pin, _node_list.size(), NodeType::kPin);
     }
   }
-
-  return _node_list.size();
+  for (auto& geometry : net->get_routing_nodes()) {
+    _node_list.emplace_back(std::move(geometry), _node_list.size());
+  }
 }
 
 void CheckNet::buildGraph()
 {
-  int index = 0;
-  for (size_t i = 0; i < _node_list.size(); i++) {
-    if (_node_list[i]->is_visited()) {
+  // Visit iteratively so a long routed chain does not exhaust the call stack.
+  std::vector<int> queue;
+  for (auto& start : _node_list) {
+    if (start.is_visited()) {
       continue;
     }
-
-    NetGraph graph;
-    graph.set_id(index);
-
-    /// add vertex to graph
-    _node_list[i]->set_graph_id(index);
-    graph.add_vertex(i);
-
-    /// add pin to graph
-    if (_node_list[i]->is_pin()) {
-      graph.addConnectedPin(i);
-    }
-
-    buildGraphBFS(graph, _node_list[i]);
-
-    _graph_list.push_back(graph);
-
-    index++;
-
-    // ECCLOG.info(ecc::Loc::current(), "[CheckNet Info] Net = ", _net_name, ", graph_id = ", graph.get_id(),
-    //              ", vertex_num = ", graph.get_vertex_num(), ", edge_num = ", graph.get_edge_num(), ", pin_num = ", graph.get_pin_num());
-  }
-}
-
-void CheckNet::buildGraphBFS(NetGraph& graph, CheckNode* check_node)
-{
-  std::vector<CheckNode*> connected_node_list;
-  /// find connected vetex
-  for (size_t i = 0; i < _node_list.size(); i++) {
-    if (check_node == _node_list[i]) {
-      continue;
-    }
-
-    if (isIntersection(check_node, _node_list[i])) {
-      if (!_node_list[i]->is_visited()) {
-        _node_list[i]->set_graph_id(graph.get_id());
-        graph.add_vertex(_node_list[i]->get_id());
-        connected_node_list.push_back(_node_list[i]);
+    auto& graph = _graph_list.emplace_back();
+    graph.set_id(_graph_list.size() - 1);
+    start.set_graph_id(graph.get_id());
+    queue.clear();
+    queue.push_back(start.get_id());
+    for (size_t i = 0; i < queue.size(); ++i) {
+      auto& node = _node_list[queue[i]];
+      graph.add_vertex(node.get_id());
+      if (node.is_pin()) {
+        graph.addConnectedPin(node.get_id());
       }
-
-      if (_node_list[i]->get_graph_id() != graph.get_id()) {
-        continue;
-      }
-
-      /// Add every physical intersection once so ring checks use the real graph.
-      graph.add_edge(check_node->get_id(), _node_list[i]->get_id());
-
-      /// add pin to graph
-      if (_node_list[i]->is_pin()) {
-        graph.addConnectedPin(i);
+      for (auto& other : _node_list) {
+        if (&node == &other || (other.is_visited() && other.get_graph_id() != graph.get_id()) || !node.isIntersection(other)) {
+          continue;
+        }
+        if (!other.is_visited()) {
+          other.set_graph_id(graph.get_id());
+          queue.push_back(other.get_id());
+        }
+        // Include non-tree edges as well, so hasRing() sees the complete graph.
+        graph.add_edge(node.get_id(), other.get_id());
       }
     }
   }
-
-  /// BFS to process connected node
-  for (auto connect_node : connected_node_list) {
-    buildGraphBFS(graph, connect_node);
-  }
-}
-
-std::vector<CheckNode*> CheckNet::get_node_list(NodeType type)
-{
-  std::vector<CheckNode*> node_list;
-  for (auto pin_node : _node_list) {
-    if (pin_node->get_type() == type) {
-      node_list.push_back(pin_node);
-    }
-  }
-
-  return node_list;
 }
 
 CheckInfo CheckNet::checkNetConnection()
 {
-  if (get_pin_num() < 2 || get_segment_num() <= 0) {
+  if (_pin_num < 0) {
+    return CheckInfo::kNone;
+  }
+  if (_pin_num < 2 || _node_list.size() == static_cast<size_t>(_pin_num)) {
     return CheckInfo::kDisconnected;
   }
 
@@ -199,7 +93,7 @@ CheckInfo CheckNet::checkNetConnection()
 
 CheckInfo CheckNet::isAllPinConnected()
 {
-  for (auto net_graph : _graph_list) {
+  for (auto& net_graph : _graph_list) {
     if (_pin_num >= 0 && _pin_num == net_graph.get_pin_num()) {
       // ECCLOG.info(ecc::Loc::current(), "[CheckNet Info] Net ", _net_name, " is connected.");
       return CheckInfo::kConnected;
@@ -212,7 +106,7 @@ CheckInfo CheckNet::isAllPinConnected()
 
 bool CheckNet::hasRing()
 {
-  for (auto net_graph : _graph_list) {
+  for (auto& net_graph : _graph_list) {
     if (net_graph.has_ring()) {
       ECCLOG.warn(ecc::Loc::current(), "[CheckNet Error] Net ", _net_name, " has ring.", " vertex_num = ", net_graph.get_vertex_num(), " edge_num = ", net_graph.get_edge_num());
       return true;
@@ -221,38 +115,6 @@ bool CheckNet::hasRing()
 
   //   ECCLOG.info(ecc::Loc::current(), "[CheckNet Info] Net ", _net_name, " has no ring.");
   return false;
-}
-
-/**
- * @brief check node intersection, at least one of the two node must be segment
- *
- * @param node_src
- * @param node_dst
- * @return true
- * @return false
- */
-bool CheckNet::isIntersection(CheckNode* node_src, CheckNode* node_dst)
-{
-  /// 2 pin node can not be connected
-  if (node_src->is_pin() && node_dst->is_pin()) {
-    return false;
-  }
-
-  /// 1 pin, 1 segment
-  if (node_src->is_pin()) {
-    CheckNodePin* node_pin = dynamic_cast<CheckNodePin*>(node_src);
-    CheckNodeSegment* node_seg = dynamic_cast<CheckNodeSegment*>(node_dst);
-    return node_pin->isIntersection(node_seg);
-  }
-  /// 1 pin, 1 segment
-  if (node_dst->is_pin()) {
-    CheckNodePin* node_pin = dynamic_cast<CheckNodePin*>(node_dst);
-    CheckNodeSegment* node_seg = dynamic_cast<CheckNodeSegment*>(node_src);
-    return node_pin->isIntersection(node_seg);
-  }
-
-  /// 2 segment
-  return (dynamic_cast<CheckNodeSegment*>(node_src))->isIntersection(dynamic_cast<CheckNodeSegment*>(node_dst));
 }
 
 }  // namespace idm

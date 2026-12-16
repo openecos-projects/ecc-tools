@@ -54,8 +54,10 @@ target_include_directories(idm
 if(BUILD_TESTING)
     add_executable(check_connection_graph_test
         checker/check_connection_test.cpp
+        checker/check_connection.cpp
     )
 
+    target_link_libraries(check_connection_graph_test PRIVATE idb geometry_db ecc_logger)
     target_include_directories(check_connection_graph_test
         PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}

@@ -49,7 +49,7 @@ class IdbCoordinate
   IdbCoordinate(T x, T y) : _x(x), _y(y) {}
   ~IdbCoordinate() {}
 
-  bool operator==(const IdbCoordinate& other) { return (_x == other._x && _y == other._y); }
+  bool operator==(const IdbCoordinate& other) const { return (_x == other._x && _y == other._y); }
   bool operator!=(const IdbCoordinate& other) { return !((*this) == other); }
   IdbCoordinate operator=(const IdbCoordinate& other)
   {
@@ -61,6 +61,8 @@ class IdbCoordinate
   // getter
   T& get_x() { return _x; }
   T& get_y() { return _y; }
+  T get_x() const { return _x; }
+  T get_y() const { return _y; }
   bool is_negative() { return _x < 0 || _y < 0 ? true : false; }
 
   bool is_init() { return (_x == 0 && _y == 0) ? false : true; }

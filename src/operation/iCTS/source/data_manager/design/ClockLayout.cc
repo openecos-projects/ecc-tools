@@ -103,6 +103,16 @@ auto ClockLayout::findInst(std::size_t clock_index, const std::string& inst_name
 auto ClockLayout::addNet(const ClockLayoutNet& layout_net) -> void
 {
   auto& layout_clock = ensureClock(layout_net.clock_name, "", layout_net.clock_index);
+  // The projection of a net is its latest state. The source net in particular is
+  // re-projected once the source trunk has reworked it (the merge domain's tree and
+  // the trunk both touch that net), and keeping the earlier projection would
+  // double-model the net in the FastSTA route geometry with stale segments.
+  for (auto& existing_net : layout_clock.nets) {
+    if (existing_net.net_name == layout_net.net_name) {
+      existing_net = layout_net;
+      return;
+    }
+  }
   layout_clock.nets.push_back(layout_net);
 }
 
@@ -140,8 +150,8 @@ auto ToString(LayoutInstRole role) -> const char*
       return "clock_load";
     case LayoutInstRole::kRootBuffer:
       return "root_buffer";
-    case LayoutInstRole::kHTreeBuffer:
-      return "htree_buffer";
+    case LayoutInstRole::kTopologyBuffer:
+      return "topology_buffer";
     case LayoutInstRole::kSourceRootBuffer:
       return "source_root_buffer";
     case LayoutInstRole::kUnknown:
@@ -155,12 +165,10 @@ auto ToString(ClockLayoutPhase stage) -> const char*
   switch (stage) {
     case ClockLayoutPhase::kReadData:
       return "read_data";
-    case ClockLayoutPhase::kDownstreamHTree:
-      return "downstream_htree";
+    case ClockLayoutPhase::kDownstreamTopology:
+      return "downstream_topology";
     case ClockLayoutPhase::kSourceToRootSegment:
       return "source_to_root_segment";
-    case ClockLayoutPhase::kSourceToRootHTree:
-      return "source_to_root_htree";
     case ClockLayoutPhase::kUnknown:
       return "unknown";
   }

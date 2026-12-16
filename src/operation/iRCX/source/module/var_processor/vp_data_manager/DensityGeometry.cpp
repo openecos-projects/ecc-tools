@@ -10,8 +10,9 @@ namespace ircx {
 namespace {
 ProcessResult<std::pair<double, double>> endpointDensity(const std::vector<DensitySpan>& profile, double start, double end)
 {
-  const auto it
-      = std::lower_bound(profile.begin(), profile.end(), std::midpoint(start, end), [](const DensitySpan& span, double value) { return span.end < value; });
+  // The piece starts in a half-open density span. Its midpoint can round
+  // to the preceding span's end when two breakpoints are adjacent doubles.
+  const auto it = std::upper_bound(profile.begin(), profile.end(), start, [](double value, const DensitySpan& span) { return value < span.end; });
   if (it == profile.end() || it->start > start || it->end < end)
     return std::string("density profile does not cover the physical wire segment");
   auto at = [&](double position) { return std::lerp(it->density_start, it->density_end, (position - it->start) / (it->end - it->start)); };

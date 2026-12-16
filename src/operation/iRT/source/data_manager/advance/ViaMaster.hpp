@@ -40,6 +40,7 @@ class ViaMaster
   // const getter
   const LayerRect& get_above_enclosure() const { return _above_enclosure; }
   const LayerRect& get_below_enclosure() const { return _below_enclosure; }
+  const std::vector<PlanarRect>& get_cut_shape_list() const { return _cut_shape_list; }
   // setter
   void set_via_master_idx(const ViaMasterIdx& via_master_idx) { _via_master_idx = via_master_idx; }
   void set_via_master_idx(const int32_t below_layer_idx, const int32_t via_idx)
