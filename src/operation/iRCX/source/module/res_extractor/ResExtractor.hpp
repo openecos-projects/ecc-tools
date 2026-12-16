@@ -55,7 +55,11 @@ class ResExtractor
   void extractCornerResistance(int32_t corner_idx);
   std::string extractNetResistance(int32_t corner_idx, int32_t net_idx);
   ProcessResult<double> extractWireResistance(CornerData& corner_data, const ProcessConductor& conductor, TopoEdge& edge,
-                                              std::span<EdgeEtchInterval> edge_interval_list);
+                                              std::span<EdgeEtchInterval> edge_interval_list,
+                                              std::span<const GTLRectInt> same_layer_stdcell_pins,
+                                              bool start_has_perp_wire, bool end_has_perp_wire,
+                                              bool start_is_terminal, bool end_is_terminal,
+                                              bool start_via_landing = false, bool end_via_landing = false);
   ProcessResult<double> extractViaResistance(CornerData& corner_data, const ProcessVia& via, TopoEdge& edge);
   const ProcessVia* getProcessVia(CornerData& corner_data, int32_t design_layer_idx);
   const ProcessConductor* getProcessConductor(CornerData& corner_data, int32_t design_layer_idx);

@@ -23,4 +23,6 @@ target_include_directories(ircx_data_manager
     ${IRCX_DATA_MANAGER}/advance
     ${IRCX_DATA_MANAGER}/basic
     ${IRCX_DATA_MANAGER}
+    ${IRCX_SOURCE}/field_solver/model
+    ${IRCX_SOURCE}/field_solver/sfs/include
 )
