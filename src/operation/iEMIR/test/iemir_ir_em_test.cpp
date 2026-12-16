@@ -520,6 +520,7 @@ bool checkInstancePowerReader(const std::filesystem::path& directory)
 {
   std::filesystem::path file_path = directory / "instance_power.tsv";
   for (const std::string& comments : {std::string(), std::string("# iEMIR_INSTANCE_POWER_V1\n"),
+                                      std::string("# iEMIR_INSTANCE_POWER_V3\n"),
                                       std::string("\n  # instance power exported by another producer\n")}) {
     std::ofstream output(file_path);
     output << comments;

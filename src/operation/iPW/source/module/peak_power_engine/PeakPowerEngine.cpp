@@ -328,8 +328,14 @@ void PeakPowerEngine::updatePeakPower(const vcd::VcdWindowSignalActivity& window
       .update(database.get_power_summary().get_total_power_value(), window_begin_time, window_end_time, window_index);
   std::vector<InstancePower>& instance_power_list = database.get_instance_power_list();
   for (std::size_t instance_id = 0; instance_id < instance_power_list.size(); instance_id++) {
-    peak_power_summary.getOrCreateInstancePeakValue(static_cast<uint32_t>(instance_id))
-        .update(instance_power_list[instance_id].get_power_value(), window_begin_time, window_end_time, window_index);
+    InstancePower& instance_power = instance_power_list[instance_id];
+    PeakPowerValue& instance_peak = peak_power_summary.getOrCreateInstancePeakValue(static_cast<uint32_t>(instance_id));
+    instance_peak.update(instance_power.get_power_value(), window_begin_time, window_end_time, window_index);
+    // 每电源轨峰值与实例总值同窗竞争，但独立取峰：各轨可落在不同窗口。
+    for (auto& [power_pin, rail] : instance_power.get_supply_power()) {
+      instance_peak.getOrCreateRailPeakValue(power_pin)
+          .update(rail.power, window_begin_time, window_end_time, window_index);
+    }
   }
 }
 
