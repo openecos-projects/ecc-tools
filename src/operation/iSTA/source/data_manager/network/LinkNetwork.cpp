@@ -27,7 +27,7 @@ void LinkNetwork::linkInstancePins()
       continue;
     }
 
-    appendUnique(_network.instances()[pin.get_instance_name()].get_pin_name_list(), pin_pair.first);
+    appendUnique(_network.instances()[pin.get_instance_name(_network.strings())].get_pin_name_list(), pin_pair.first);
   }
 }
 
@@ -103,7 +103,7 @@ TimingCellArc* LinkNetwork::findClockToQArc(Instance& instance, LibertyCell& tim
     // A sequential master can expose both Q and QN.  The DEF may connect only
     // one of them; bind the clock-to-output metadata to that physical output
     // instead of whichever Liberty arc happens to be listed first.
-    if (pin != _network.pins().end() && !pin->second.get_net_name().empty())
+    if (pin != _network.pins().end() && !pin->second.get_net_name(_network.strings()).empty())
       return &timing_cell_arc;
   }
   return first_clock_arc;
@@ -139,7 +139,7 @@ void LinkNetwork::appendUnique(std::vector<std::string>& list, const std::string
 void LinkNetwork::linkNets()
 {
   for (std::pair<const std::string, Pin>& pin_pair : _network.pins()) {
-    pin_pair.second.get_net_name().clear();
+    pin_pair.second.set_net_name(_network.strings(), "");
   }
 
   for (std::pair<const std::string, Net>& net_pair : _network.nets()) {
@@ -155,7 +155,7 @@ void LinkNetwork::linkNet(const std::string& net_name, Net& net)
 
   for (std::string& pin_name : net.get_pin_name_list()) {
     Pin& pin = _network.pins()[pin_name];
-    pin.set_net_name(net_name);
+    pin.set_net_name(_network.strings(), net_name);
     appendUnique(net.get_load_pin_list(), pin_name);
   }
 }

@@ -32,14 +32,14 @@ LogicExpression expression(std::initializer_list<std::string> tokens)
 void pin(Network& network, const std::string& name, PinDirection direction, bool port = false)
 {
   auto& p = network.pins()[name];
-  p.set_full_name(name);
+  p.set_full_name(network.strings(), name);
   p.set_direction(direction);
   p.set_is_port(port);
   auto colon = name.find(':');
-  p.set_pin_name(colon == std::string::npos ? name : name.substr(colon + 1));
+  p.set_pin_name(network.strings(), colon == std::string::npos ? name : name.substr(colon + 1));
   if (colon != std::string::npos) {
     const auto instance = name.substr(0, colon);
-    p.set_instance_name(instance);
+    p.set_instance_name(network.strings(), instance);
     network.instances()[instance].set_instance_name(instance);
     network.instances()[instance].set_cell_name("cell");
     network.instances()[instance].get_pin_name_list().push_back(name);
@@ -152,29 +152,29 @@ void arcConditionsAndSequentialSensitivity()
   cell.get_cell_arc_list().push_back(conditional);
   Arc data;
   data.set_type(ArcType::kCell);
-  data.set_source_pin("u:A");
-  data.set_sink_pin("u:Y");
-  data.set_owner_name("u");
-  data.set_library_source_port("A");
-  data.set_library_sink_port("Y");
-  data.setLibertyArcId(LibertyArcId{"cell", 0});
+  data.set_source_pin(db.strings(), "u:A");
+  data.set_sink_pin(db.strings(), "u:Y");
+  data.set_owner_name(db.strings(), "u");
+  data.set_library_source_port(db.strings(), "A");
+  data.set_library_sink_port(db.strings(), "Y");
+  data.setLibertyArcId(db.strings(), LibertyArcId{"cell", 0});
   db.graph().arcs().push_back(data);
   Arc clock;
   clock.set_type(ArcType::kCell);
-  clock.set_source_pin("u:CLK");
-  clock.set_sink_pin("u:Q");
-  clock.set_owner_name("u");
-  clock.set_library_source_port("CLK");
-  clock.set_library_sink_port("Q");
+  clock.set_source_pin(db.strings(), "u:CLK");
+  clock.set_sink_pin(db.strings(), "u:Q");
+  clock.set_owner_name(db.strings(), "u");
+  clock.set_library_source_port(db.strings(), "CLK");
+  clock.set_library_sink_port(db.strings(), "Q");
   clock.set_is_clock_arc(true);
   db.graph().arcs().push_back(clock);
   TimingCellArc latch = conditional;
   latch.set_is_latch_data_arc(true);
   cell.get_cell_arc_list().push_back(latch);
   Arc latch_data = data;
-  latch_data.set_sink_pin("u:Q");
-  latch_data.set_library_sink_port("Q");
-  latch_data.setLibertyArcId(LibertyArcId{"cell", 1});
+  latch_data.set_sink_pin(db.strings(), "u:Q");
+  latch_data.set_library_sink_port(db.strings(), "Q");
+  latch_data.setLibertyArcId(db.strings(), LibertyArcId{"cell", 1});
   db.graph().arcs().push_back(latch_data);
 
   db.sdc().get_case_analysis_map()["u:EN"] = TimingCaseValue::kZero;

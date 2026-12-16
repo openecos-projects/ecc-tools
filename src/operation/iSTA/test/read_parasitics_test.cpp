@@ -115,7 +115,7 @@ void checkConnectivity(const std::filesystem::path& file)
   ista::Network network;
   network.nets()["n"].set_pin_name_list({"in", "block/load:A"});
   network.pins()["in"].set_is_port(true);
-  network.pins()["block/load:A"].set_pin_name("A");
+  network.pins()["block/load:A"].set_pin_name(network.strings(), "A");
   ista::Parasitics parasitics;
   ista::ReadParasitics reader(parasitics, network);
   reader.read();
@@ -140,7 +140,7 @@ void checkConnectivity(const std::filesystem::path& file)
   text.replace(text.find("*D_NET n "), 9, "*D_NET in ");
   std::ofstream(file) << text;
   require(dmInst->readSpef(file.string()), "port-alias SPEF fixture failed to parse");
-  network.pins()["in"].set_net_name("internal");
+  network.pins()["in"].set_net_name(network.strings(), "internal");
   reader.read();
   require(parasitics.nets().contains("internal") && !parasitics.nets().contains("in"), "top-level alias discarded a valid extracted RC network");
   require(parasitics.nets().at("internal").get_net_name() == "internal" && parasitics.nets().at("internal").get_resistor_list().size() == 1,
@@ -325,8 +325,8 @@ void checkTerminalBinding(const std::filesystem::path& file)
   network.nets()["top[0]/net"].set_pin_name_list({"in", "q[0]_reg:D"});
   network.nets()["other"].set_pin_name_list({"bad:D"});
   network.pins()["in"].set_is_port(true);
-  network.pins()["q[0]_reg:D"].set_net_name("top[0]/net");
-  network.pins()["bad:D"].set_net_name("other");
+  network.pins()["q[0]_reg:D"].set_net_name(network.strings(), "top[0]/net");
+  network.pins()["bad:D"].set_net_name(network.strings(), "other");
   ista::Parasitics parasitics;
   ista::ReadParasitics reader(parasitics, network);
   const auto read = [&](const std::string& conn, const std::string& cap, const std::string& res) {
@@ -387,14 +387,14 @@ in I
   require(located.get_node_map().size() == 3 && located.get_node_map().at(located.get_resistor_list()[0].get_sink_node()).get_x() == 4,
           "an unused coordinate created a floating RC node or a real node lost its coordinates");
 
-  network.pins()["q[0]_reg:1"].set_net_name("other");
+  network.pins()["q[0]_reg:1"].set_net_name(network.strings(), "other");
   read(conn, "*2|D", "*1|1 *2|D 40\n3 *1|1 *2|1");
   require(parasitics.nets().empty(), "foreign numeric pin was mistaken for a wire node");
 
   auto linked = network.nets().extract("top[0]/net");
   linked.key() = "physical";
   network.nets().insert(std::move(linked));
-  network.pins()["q[0]_reg:D"].set_net_name("physical");
+  network.pins()["q[0]_reg:D"].set_net_name(network.strings(), "physical");
   network.setNetSegments({{"top[0]/net", {"top[0]/net", "top[0]/", "physical", {}, {}}}});
   read(conn, "*2|D", "*1|1 *2|D");
   require(parasitics.nets().contains("physical"), "verified hierarchical net alias was discarded");

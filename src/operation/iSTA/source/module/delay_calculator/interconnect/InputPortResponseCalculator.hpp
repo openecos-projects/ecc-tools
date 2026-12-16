@@ -24,17 +24,17 @@ class InputPortResponseCalculator
   InputPortResponseCalculator(const InputPortResponseCalculator&) = delete;
   InputPortResponseCalculator& operator=(const InputPortResponseCalculator&) = delete;
   void clear() { _responses.clear(); }
-  bool loadFailed(ParasiticNet& net, std::string& source, std::string& sink, AnalysisType analysis, TransType edge, double slew);
-  std::optional<double> delay(ParasiticNet& parasitic_net, std::string& source_node_name, std::string& sink_node_name, AnalysisType analysis_type,
+  bool loadFailed(ParasiticNet& net, const std::string& source, const std::string& sink, AnalysisType analysis, TransType edge, double slew);
+  std::optional<double> delay(ParasiticNet& parasitic_net, const std::string& source_node_name, const std::string& sink_node_name, AnalysisType analysis_type,
                               TransType trans_type, double input_slew);
-  std::optional<double> slew(ParasiticNet& parasitic_net, std::string& source_node_name, std::string& sink_node_name, AnalysisType analysis_type,
+  std::optional<double> slew(ParasiticNet& parasitic_net, const std::string& source_node_name, const std::string& sink_node_name, AnalysisType analysis_type,
                              TransType trans_type, double input_slew);
 
  private:
   using ResponseKey = std::tuple<std::string, AnalysisType, TransType, double>;
 
-  DriverResponse& response(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type, double input_slew);
-  DriverResponse calculate(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type, double input_slew);
+  DriverResponse& response(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type, double input_slew);
+  DriverResponse calculate(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type, double input_slew);
   Database& _database;
   RcTreeAnalyzer& _rc;
   RcModelBuilder& _models;

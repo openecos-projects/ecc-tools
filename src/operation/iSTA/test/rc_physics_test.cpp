@@ -28,11 +28,11 @@ void testDistinctRcBranches()
   int index = 0;
   for (const auto& pin_name : net.get_pin_name_list()) {
     auto& pin = db.network().pins()[pin_name];
-    pin.set_full_name(pin_name);
-    pin.set_net_name(name);
-    pin.set_instance_name(pin_name.substr(0, pin_name.find(':')));
-    pin.set_pin_name(pin_name.substr(pin_name.find(':') + 1));
-    db.network().instances()[pin.get_instance_name()].set_cell_name("cell");
+    pin.set_full_name(db.strings(), pin_name);
+    pin.set_net_name(db.strings(), name);
+    pin.set_instance_name(db.strings(), pin_name.substr(0, pin_name.find(':')));
+    pin.set_pin_name(db.strings(), pin_name.substr(pin_name.find(':') + 1));
+    db.network().instances()[pin.get_instance_name(db.strings())].set_cell_name("cell");
     parasitic.get_node_map()[pin_name].set_capacitance(index < 2 ? .01 : .02);
     if (index > 0) {
       ParasiticResistor resistor;

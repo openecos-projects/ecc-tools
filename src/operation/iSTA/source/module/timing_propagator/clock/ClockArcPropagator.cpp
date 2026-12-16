@@ -32,7 +32,7 @@
 namespace ista {
 bool ClockArcPropagator::isDisableArc(Arc& arc)
 {
-  const auto* cell_arc = arc.libertyArcId() ? _database.liberty().findCellArc(*arc.libertyArcId()) : nullptr;
+  const auto* cell_arc = arc.libertyArcId(_database.strings()) ? _database.liberty().findCellArcView(*arc.libertyArcId(_database.strings())) : nullptr;
   return arc.get_is_disable_arc() || arc.get_is_loop_disable() || (cell_arc && cell_arc->isThreeStateArc());
 }
 
@@ -53,7 +53,7 @@ void ClockArcPropagator::propagateArrival(ClockSource& clock, std::size_t arc_id
   TimingPoint& source_point = database.graph().sourcePoint(arc);
   TimingPoint& sink_point = database.graph().sinkPoint(arc);
   if ((respect_boundaries && arc.get_type() == ArcType::kNet
-       && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(), arc.get_sink_pin()))
+       && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(database.strings()), arc.get_sink_pin(database.strings())))
       || (respect_boundaries && (!source_point.has_clock_state(clock.get_clock_name()) || !sink_point.has_clock_state(clock.get_clock_name())))
       || source_point.find_clock_state(clock.get_clock_name()) == nullptr || sink_point.find_clock_state(clock.get_clock_name()) == nullptr) {
     return;
@@ -76,13 +76,13 @@ void ClockArcPropagator::updateClockPathState(std::string_view clock_name, Trans
   if (found == _clock_arc_delays.end())
     return;
   const double delay = TimingStateQuery(_database).deratedDelay(found->second, analysis_type, true, output_trans_type,
-                                                                arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell, arc.get_source_pin());
+                                                                arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell, arc.get_source_pin(_database.strings()));
   const double arrival = roundTime(*source.physicalArrival(analysis_type, input_trans_type) + delay);
   const auto current = sink.physicalArrival(analysis_type, output_trans_type);
   if (!current || isBetterArrival(arrival, *current, analysis_type)) {
     sink.physical_arrival_map[analysis_type][output_trans_type] = arrival;
     sink.predecessor_source_map[analysis_type][output_trans_type] = source_edge;
-    sink.physical_predecessor_map[analysis_type][output_trans_type] = arc.get_source_pin();
+    sink.physical_predecessor_map[analysis_type][output_trans_type] = arc.get_source_pin(_database.strings());
     sink.predecessor_vertex_map[analysis_type][output_trans_type] = arc.get_source_vertex_idx();
     sink.physical_predecessor_arc_delay_map[analysis_type][output_trans_type] = delay;
     sink.physical_predecessor_trans_type_map[analysis_type][output_trans_type] = input_trans_type;
@@ -160,7 +160,7 @@ void ClockArcPropagator::propagateSlew(ClockSource& clock, std::size_t arc_idx, 
   TimingPoint& source_point = database.graph().sourcePoint(arc);
   TimingPoint& sink_point = database.graph().sinkPoint(arc);
   if ((respect_boundaries && arc.get_type() == ArcType::kNet
-       && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(), arc.get_sink_pin()))
+       && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(database.strings()), arc.get_sink_pin(database.strings())))
       || (respect_boundaries && (!source_point.has_clock_state(clock.get_clock_name()) || !sink_point.has_clock_state(clock.get_clock_name())))
       || source_point.find_clock_state(clock.get_clock_name()) == nullptr || sink_point.find_clock_state(clock.get_clock_name()) == nullptr) {
     return;

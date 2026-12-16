@@ -117,7 +117,7 @@ bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vecto
 }  // namespace
 
 
-ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type)
+ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type)
 {
   std::string dmp_model_key = getParasiticDmpModelKey(parasitic_net, source_node_name, analysis_type, trans_type);
   if (_parasitic_dmp_model_cache.count(dmp_model_key) == 0) {
@@ -126,7 +126,7 @@ ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, std::st
   return _parasitic_dmp_model_cache[dmp_model_key];
 }
 
-std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                     TransType trans_type)
 {
   std::stringstream key_stream;
@@ -135,7 +135,7 @@ std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net,
   return key_stream.str();
 }
 
-ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                          TransType trans_type)
 {
   ParasiticDmpModel dmp_model;
@@ -210,7 +210,7 @@ void RcModelBuilder::buildParasiticDmpPiModel(ParasiticDmpModel& dmp_model, std:
 
 void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, std::vector<std::string>& node_name_list,
                                                     std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
-                                                    std::vector<double>& capacitance_list, std::string& source_node_name)
+                                                    std::vector<double>& capacitance_list, const std::string& source_node_name)
 {
   Database& database = _database;
   std::vector<std::vector<double>> moment_list(4, std::vector<double>(node_name_list.size(), 0.0));
@@ -235,7 +235,7 @@ void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model
   }
 
   for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
-    std::string& node_name = node_name_list[node_idx];
+    const std::string& node_name = node_name_list[node_idx];
     if (node_name == source_node_name) {
       continue;
     }
@@ -291,7 +291,7 @@ ParasiticDmpLoadModel RcModelBuilder::buildParasiticDmpLoadModel(double moment1,
   return load_model;
 }
 
-ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                     TransType trans_type)
 {
   ArnoldiModelKey arnoldi_model_key = getParasiticArnoldiModelKey(parasitic_net, source_node_name, analysis_type, trans_type);
@@ -301,13 +301,13 @@ ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net,
   return _parasitic_arnoldi_model_cache[arnoldi_model_key];
 }
 
-RcModelBuilder::ArnoldiModelKey RcModelBuilder::getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, std::string& source_node_name,
+RcModelBuilder::ArnoldiModelKey RcModelBuilder::getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name,
                                                                             AnalysisType analysis_type, TransType trans_type)
 {
   return std::make_tuple(parasitic_net.get_net_name(), source_node_name, analysis_type, trans_type);
 }
 
-ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                                  TransType trans_type)
 {
   ParasiticArnoldiModel arnoldi_model;
@@ -326,7 +326,7 @@ ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& p
   }
 
   std::vector<std::size_t> term_point_idx_list;
-  for (std::string& term_node_name : arnoldi_model.get_term_node_list()) {
+  for (const std::string& term_node_name : arnoldi_model.get_term_node_list()) {
     for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
       if (node_name_list[node_idx] == term_node_name) {
         term_point_idx_list.push_back(node_idx);
@@ -351,14 +351,14 @@ ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& p
   return arnoldi_model;
 }
 
-void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, std::vector<std::string>& node_name_list, std::string& source_node_name)
+void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, std::vector<std::string>& node_name_list, const std::string& source_node_name)
 {
   Database& database = _database;
   arnoldi_model.get_term_node_list().push_back(source_node_name);
   arnoldi_model.get_term_pin_list().push_back(_rc.pinName(source_node_name));
   arnoldi_model.get_term_index_map()[source_node_name] = 0;
   arnoldi_model.get_term_index_map()[arnoldi_model.get_term_pin_list().front()] = 0;
-  for (std::string& node_name : node_name_list) {
+  for (const std::string& node_name : node_name_list) {
     if (node_name == source_node_name) {
       continue;
     }

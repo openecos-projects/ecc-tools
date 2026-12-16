@@ -71,7 +71,7 @@ void GraphOrderBuilder::cutLoops()
       if (colors[sink_idx] == GraphColor::kGray) {
         arc.set_is_loop_disable(true);
         ++disabled_loop_num;
-        STALOG.warn(Loc::current(), "Combinational loop cut: ", arc.get_source_pin(), " -> ", arc.get_sink_pin());
+        STALOG.warn(Loc::current(), "Combinational loop cut: ", arc.get_source_pin(_graph.strings()), " -> ", arc.get_sink_pin(_graph.strings()));
       } else if (colors[sink_idx] == GraphColor::kNone) {
         colors[sink_idx] = GraphColor::kGray;
         stack.emplace_back(sink_idx, 0);

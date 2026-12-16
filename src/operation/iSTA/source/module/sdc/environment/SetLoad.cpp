@@ -124,7 +124,7 @@ double getLibraryPinCapacitance(Database& database, const std::string& pin_name,
     return constraint != port_constraints.end() && constraint->second.get_has_load() ? constraint->second.get_load(analysis_type, trans_type) : 0.0;
   }
   Pin& pin = pin_iter->second;
-  const auto instance_iter = database.network().instances().find(pin.get_instance_name());
+  const auto instance_iter = database.network().instances().find(pin.get_instance_name(database.strings()));
   if (instance_iter == database.network().instances().end()) {
     return 0.0;
   }
@@ -132,7 +132,7 @@ double getLibraryPinCapacitance(Database& database, const std::string& pin_name,
   if (cell_iter == database.liberty().get_cell_map().end()) {
     return 0.0;
   }
-  const auto port_iter = cell_iter->second.get_port_map().find(pin.get_pin_name());
+  const auto port_iter = cell_iter->second.get_port_map().find(pin.get_pin_name(database.strings()));
   if (port_iter == cell_iter->second.get_port_map().end()) {
     return 0.0;
   }

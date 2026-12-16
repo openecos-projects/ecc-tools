@@ -187,7 +187,7 @@ SpefNetMatch SpefNameSyntax::findNet(const Network& network, const spef::Net& so
       // An assign can leave the extracted port and linked wire with different names.
       const auto port = network.pins().find(key);
       if (port != network.pins().end() && port->second.get_is_port())
-        it = nets.find(port->second.get_net_name());
+        it = nets.find(port->second.get_net_name(network.strings()));
     }
     return {it == nets.end() ? nullptr : &it->first, &source, rank == Rank::kExact ? Rank::kAlias : rank};
   };
@@ -432,7 +432,7 @@ SpefBinding::Status SpefNameSyntax::bind(const Network& network, const spef::Net
   // at least one local terminal in CONN, RES or CAP to confirm the match.
   if (!has_terminal && source.name != target) {
     const auto port = network.pins().find(source.name);
-    if (port != network.pins().end() && port->second.get_is_port() && port->second.get_net_name() == target)
+    if (port != network.pins().end() && port->second.get_is_port() && port->second.get_net_name(network.strings()) == target)
       return Status::kInvalid;
   }
   if (previous) {

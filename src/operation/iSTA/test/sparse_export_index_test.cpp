@@ -33,15 +33,15 @@ int main()
   for (const auto* name : {"CK", "D"}) {
     cell.get_port_map()[name].set_is_input(true);
     auto& pin = database.network().pins()[std::string("ff:") + name];
-    pin.set_instance_name("ff");
+    pin.set_instance_name(STADM.getDatabase().strings(), "ff");
     pin.set_is_port(false);
-    pin.set_pin_name(name);
-    pin.set_full_name(std::string("ff:") + name);
+    pin.set_pin_name(STADM.getDatabase().strings(), name);
+    pin.set_full_name(STADM.getDatabase().strings(), std::string("ff:") + name);
     pin.set_direction(PinDirection::kInput);
   }
   auto& input = database.network().pins()["in"];
-  input.set_full_name("in");
-  input.set_pin_name("in");
+  input.set_full_name(database.strings(), "in");
+  input.set_pin_name(database.strings(), "in");
   input.set_is_port(true);
   input.set_direction(PinDirection::kInput);
   for (const auto* name : {"launch", "capture"}) {
@@ -127,8 +127,8 @@ int main()
           "a missing Liberty setup LUT must still be reported");
 
   auto& out = database.network().pins()["out"];
-  out.set_full_name("out");
-  out.set_pin_name("out");
+  out.set_full_name(database.strings(), "out");
+  out.set_pin_name(database.strings(), "out");
   out.set_is_port(true);
   out.set_direction(PinDirection::kOutput);
   database.graph().endpoints().push_back("out");

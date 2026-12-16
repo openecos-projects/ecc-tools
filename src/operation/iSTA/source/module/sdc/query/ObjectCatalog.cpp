@@ -161,11 +161,11 @@ std::vector<ObjectMatch> collectObjectMatches(Database& database, QueryObjectTyp
     for (auto& [name, pin] : database.network().pins()) {
       if ((type == QueryObjectType::kPort && !pin.get_is_port()) || (type == QueryObjectType::kPin && pin.get_is_port()))
         continue;
-      const std::string display = pin.get_is_port() ? name : pin.get_instance_name() + "/" + pin.get_pin_name();
+      const std::string display = pin.get_is_port() ? name : pin.get_instance_name(database.strings()) + "/" + pin.get_pin_name(database.strings());
       std::map<std::string, std::string> attributes{{"direction", directionName(pin.get_direction())}, {"is_port", pin.get_is_port() ? "true" : "false"}};
       if (!pin.get_is_port()) {
-        attributes["pin_name"] = pin.get_pin_name();
-        const auto instance = database.network().instances().find(pin.get_instance_name());
+        attributes["pin_name"] = pin.get_pin_name(database.strings());
+        const auto instance = database.network().instances().find(pin.get_instance_name(database.strings()));
         if (instance != database.network().instances().end())
           attributes["ref_name"] = instance->second.get_cell_name();
       }
@@ -203,7 +203,7 @@ std::vector<ObjectMatch> collectObjectMatches(Database& database, QueryObjectTyp
         // Top-level port declarations still name the same connected net in SDC.
         for (const auto& pin_name : net.get_pin_name_list()) {
           const auto pin = database.network().pins().find(pin_name);
-          if (pin != database.network().pins().end() && pin->second.get_is_port() && pin->second.get_net_name() == name && pin_name != name)
+          if (pin != database.network().pins().end() && pin->second.get_is_port() && pin->second.get_net_name(database.strings()) == name && pin_name != name)
             matches.back().names.push_back(pin_name);
         }
       }
@@ -230,7 +230,7 @@ std::vector<ObjectMatch> collectObjectMatches(Database& database, QueryObjectTyp
       } else if (kind == "pin") {
         const auto hierarchy = database.network().hierarchyPins().find(match.object_name);
         const auto& instance = hierarchy != database.network().hierarchyPins().end() ? hierarchy->second.instance
-                                                                                     : database.network().pins().at(match.object_name).get_instance_name();
+                                                                                     : database.network().pins().at(match.object_name).get_instance_name(database.strings());
         if (const auto found = paths.find(instance); found != paths.end())
           match.path = found->second;
         match.path.push_back(match.attributes.at("pin_name"));
@@ -278,8 +278,8 @@ std::set<std::string> collectRelatedObjects(Database& database, const std::vecto
     if (network.netSegments().empty()) {
       if (network.isHierarchyPin(name))
         result.insert(network.checkedHierarchyPin(name).net);
-      else if (!network.pins().at(name).get_net_name().empty())
-        result.insert(network.pins().at(name).get_net_name());
+      else if (!network.pins().at(name).get_net_name(database.strings()).empty())
+        result.insert(network.pins().at(name).get_net_name(database.strings()));
       return;
     }
     for (const auto& net : network.pinNets(name)) {
@@ -327,11 +327,11 @@ std::set<std::string> collectRelatedObjects(Database& database, const std::vecto
     }
     if (source == QueryObjectType::kPin && target == QueryObjectType::kLibPin) {
       Pin& pin = database.network().pins().at(object_name);
-      auto instance = database.network().instances().find(pin.get_instance_name());
+      auto instance = database.network().instances().find(pin.get_instance_name(database.strings()));
       if (instance != database.network().instances().end()) {
         auto cell = database.liberty().get_cell_map().find(instance->second.get_cell_name());
         if (cell != database.liberty().get_cell_map().end())
-          result.insert(cell->second.get_library_name() + "/" + cell->first + "/" + pin.get_pin_name());
+          result.insert(cell->second.get_library_name() + "/" + cell->first + "/" + pin.get_pin_name(database.strings()));
       }
     }
     if (source == QueryObjectType::kLibPin && target == QueryObjectType::kLibCell)
@@ -348,16 +348,16 @@ std::set<std::string> collectRelatedObjects(Database& database, const std::vecto
     }
     if (source == QueryObjectType::kPin || source == QueryObjectType::kPort) {
       Pin& pin = database.network().pins().at(object_name);
-      if (target == QueryObjectType::kCell && !pin.get_instance_name().empty())
-        result.insert(pin.get_instance_name());
-      if (target == QueryObjectType::kNet && !pin.get_net_name().empty())
+      if (target == QueryObjectType::kCell && !pin.get_instance_name(database.strings()).empty())
+        result.insert(pin.get_instance_name(database.strings()));
+      if (target == QueryObjectType::kNet && !pin.get_net_name(database.strings()).empty())
         addPinNets(object_name);
     }
     if (source == QueryObjectType::kCell) {
       for (const std::string& pin_name : database.network().instances().at(object_name).get_pin_name_list()) {
         if (target == QueryObjectType::kPin)
           result.insert(pin_name);
-        if (target == QueryObjectType::kNet && database.network().pins().contains(pin_name) && !database.network().pins().at(pin_name).get_net_name().empty()) {
+        if (target == QueryObjectType::kNet && database.network().pins().contains(pin_name) && !database.network().pins().at(pin_name).get_net_name(database.strings()).empty()) {
           addPinNets(pin_name);
         }
       }
@@ -378,8 +378,8 @@ std::set<std::string> collectRelatedObjects(Database& database, const std::vecto
           result.insert(pin_name);
         }
         if (target == QueryObjectType::kCell && database.network().pins().contains(pin_name)
-            && !database.network().pins().at(pin_name).get_instance_name().empty()) {
-          result.insert(database.network().pins().at(pin_name).get_instance_name());
+            && !database.network().pins().at(pin_name).get_instance_name(database.strings()).empty()) {
+          result.insert(database.network().pins().at(pin_name).get_instance_name(database.strings()));
         }
       }
     }

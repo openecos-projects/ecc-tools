@@ -27,10 +27,10 @@ double PinCapacitanceCalculator::driverCapacitance(const std::string& pin_name, 
   if (pin == _database.network().pins().end() || (!pin->second.get_is_port() && pin->second.get_direction() != PinDirection::kInout)) {
     return 0.0;
   }
-  return pinCapacitance(pin->second.get_full_name(), analysis_type, trans_type);
+  return pinCapacitance(pin->second.get_full_name(_database.strings()), analysis_type, trans_type);
 }
 
-double PinCapacitanceCalculator::pinCapacitance(std::string& pin_name, AnalysisType analysis_type, TransType trans_type)
+double PinCapacitanceCalculator::pinCapacitance(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type)
 {
   Database& database = _database;
   Pin& pin = database.network().pins()[pin_name];
@@ -41,19 +41,19 @@ double PinCapacitanceCalculator::pinCapacitance(std::string& pin_name, AnalysisT
     }
     return 0.0;
   }
-  if (database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return 0.0;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   std::map<std::string, LibertyCell>& timing_cell_map = database.liberty().get_cell_map();
   if (timing_cell_map.count(instance.get_cell_name()) == 0) {
     return 0.0;
   }
   LibertyCell& timing_cell = timing_cell_map[instance.get_cell_name()];
-  if (timing_cell.get_port_map().count(pin.get_pin_name()) == 0) {
+  if (timing_cell.get_port_map().count(pin.get_pin_name(database.strings())) == 0) {
     return 0.0;
   }
-  LibertyPort& timing_cell_port = timing_cell.get_port_map()[pin.get_pin_name()];
+  LibertyPort& timing_cell_port = timing_cell.get_port_map()[pin.get_pin_name(database.strings())];
   if (timing_cell_port.get_trans_capacitance_map().count(analysis_type) > 0
       && timing_cell_port.get_trans_capacitance_map()[analysis_type].count(trans_type) > 0) {
     return timing_cell_port.get_trans_capacitance_map()[analysis_type][trans_type];

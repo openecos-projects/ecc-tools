@@ -29,7 +29,7 @@ namespace ista {
 namespace {
 bool isDisableArc(const Database& database, const Arc& arc)
 {
-  const auto* cell_arc = arc.libertyArcId() ? database.liberty().findCellArc(*arc.libertyArcId()) : nullptr;
+  const auto* cell_arc = arc.libertyArcId(database.strings()) ? database.liberty().findCellArcView(*arc.libertyArcId(database.strings())) : nullptr;
   return arc.get_is_disable_arc() || arc.get_is_loop_disable() || (cell_arc && cell_arc->isThreeStateArc());
 }
 }  // namespace
@@ -135,7 +135,7 @@ void ClockNetworkBuilder::markClock(ClockSource& clock)
       Arc& arc = database.graph().arcs()[arc_idx];
       if (isDisableArc(database, arc)
           || (arc.get_type() == ArcType::kNet
-              && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(), arc.get_sink_pin()))) {
+              && !database.sdc().clockAllowsNetArc(database.network(), std::string(clock.get_clock_name()), arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))) {
         continue;
       }
       pin_queue.push(arc.get_sink_vertex_idx());
@@ -147,10 +147,10 @@ bool ClockNetworkBuilder::stopsAt(const std::string& pin_name)
 {
   Database& database = _database;
   Pin& pin = database.network().pins()[pin_name];
-  if (pin.get_is_port() || !database.network().instances().contains(pin.get_instance_name())) {
+  if (pin.get_is_port() || !database.network().instances().contains(pin.get_instance_name(database.strings()))) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   return instance.get_is_sequential() && !instance.get_is_clock_gating() && pin_name == instance.get_clock_pin_name();
 }
 

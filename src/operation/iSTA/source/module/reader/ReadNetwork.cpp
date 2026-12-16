@@ -53,9 +53,9 @@ void readInstancePin(Network& network, idb::IdbInstance* idb_instance, idb::IdbP
 
   std::string full_name = instancePinName(idb_instance, idb_pin);
   Pin pin;
-  pin.set_pin_name(idb_pin->get_pin_name());
-  pin.set_full_name(full_name);
-  pin.set_instance_name(idb_instance->get_name());
+  pin.set_pin_name(network.strings(), idb_pin->get_pin_name());
+  pin.set_full_name(network.strings(), full_name);
+  pin.set_instance_name(network.strings(), idb_instance->get_name());
   pin.set_direction(pinDirection(idb_pin->get_term()->get_direction()));
   pin.set_constant_value(constantValue(idb_pin));
   readPinLocation(pin, idb_pin);
@@ -189,8 +189,8 @@ void readPort(Network& network, idb::IdbPin* idb_pin)
 
   std::string full_name = pinName(idb_pin);
   Pin pin;
-  pin.set_pin_name(idb_pin->get_pin_name());
-  pin.set_full_name(full_name);
+  pin.set_pin_name(network.strings(), idb_pin->get_pin_name());
+  pin.set_full_name(network.strings(), full_name);
   pin.set_direction(pinDirection(idb_pin->get_term()->get_direction()));
   pin.set_is_port(true);
   readPinLocation(pin, idb_pin);

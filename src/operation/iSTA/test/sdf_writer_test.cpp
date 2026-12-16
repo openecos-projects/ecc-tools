@@ -17,12 +17,12 @@ static void storedWireDelay()
   db.network().setName("independent");
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kNet);
-  arc.set_source_pin("in");
-  arc.set_sink_pin("out");
+  arc.set_source_pin(db.strings(), "in");
+  arc.set_sink_pin(db.strings(), "out");
   for (const auto* name : {"in", "out"}) {
     auto& pin = db.network().pins()[name];
     pin.set_is_port(true);
-    pin.set_pin_name(name);
+    pin.set_pin_name(db.strings(), name);
   }
   arc.get_graph_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = 0.25;
   arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = 9.0;
@@ -75,8 +75,8 @@ static void cellArcAndCheckValues()
   instance.set_cell_name("gate");
   for (const auto* port : {"A", "Y", "CK", "D"}) {
     auto& pin = db.network().pins()[std::string("u:") + port];
-    pin.set_pin_name(port);
-    pin.set_instance_name("u");
+    pin.set_pin_name(db.strings(), port);
+    pin.set_instance_name(db.strings(), "u");
   }
   auto& cell = db.liberty().get_cell_map()["gate"];
   auto& cell_arc = cell.get_cell_arc_list().emplace_back();
@@ -91,10 +91,10 @@ static void cellArcAndCheckValues()
   }
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kCell);
-  arc.set_owner_name("u");
-  arc.set_source_pin("u:A");
-  arc.set_sink_pin("u:Y");
-  arc.setLibertyArcId(LibertyArcId{"gate", 0});
+  arc.set_owner_name(db.strings(), "u");
+  arc.set_source_pin(db.strings(), "u:A");
+  arc.set_sink_pin(db.strings(), "u:Y");
+  arc.setLibertyArcId(db.strings(), LibertyArcId{"gate", 0});
   for (int index : {0, 1}) {
     auto& values = arc.get_timing_arc_delay_map()[index];
     values[AnalysisType::kMin][TransType::kRise][TransType::kRise] = 3.0 - index;
@@ -185,9 +185,9 @@ static void conditionalArcValues()
   }
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kCell);
-  arc.set_source_pin("u:A");
-  arc.set_sink_pin("u:Y");
-  arc.setLibertyArcId(LibertyArcId{"gate", 0});
+  arc.set_source_pin(db.strings(), "u:A");
+  arc.set_sink_pin(db.strings(), "u:Y");
+  arc.setLibertyArcId(db.strings(), LibertyArcId{"gate", 0});
   auto& point = db.graph().points()["u:A"];
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
     for (auto edge : {TransType::kRise, TransType::kFall}) {

@@ -37,8 +37,8 @@ static void registerChecks(bool reverse, bool split_tables, ista::AnalysisType m
   for (const auto* port : {"D", "CK", "CK2"}) {
     auto name = std::string("ff:") + port;
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_instance_name("ff");
+    pin.set_full_name(db.strings(), name);
+    pin.set_instance_name(db.strings(), "ff");
   }
   for (bool second : {false, true}) {
     const auto pin = second ? "ff:CK2" : "ff:CK";
@@ -147,8 +147,8 @@ static void asynchronousChecks()
     instance.set_clock_pin_name("ff:CK");
     for (auto name : {"ff:RN", "ff:CK"}) {
       auto& pin = db.network().pins()[name];
-      pin.set_full_name(name);
-      pin.set_instance_name("ff");
+      pin.set_full_name(db.strings(), name);
+      pin.set_instance_name(db.strings(), "ff");
     }
     auto& ck = db.graph().points()["ff:CK"];
     ck.set_is_clock_point(true);
@@ -202,8 +202,8 @@ static void checkSlewRange()
   instance.set_clock_pin_name("ff:CK");
   for (auto name : {"ff:D", "ff:CK"}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_instance_name("ff");
+    pin.set_full_name(db.strings(), name);
+    pin.set_instance_name(db.strings(), "ff");
   }
   auto& point = db.graph().points()["ff:CK"];
   point.set_is_clock_point(true);

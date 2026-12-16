@@ -14,7 +14,7 @@ int main()
     auto& instance = database.network().instances()[name];
     instance.set_cell_name(name);
     auto& pin = database.network().pins()[name];
-    pin.set_instance_name(name);
+    pin.set_instance_name(database.strings(), name);
     cells[name].set_library_name(name);
   }
   cells["driver"].set_slew_derate_from_library(0.5);

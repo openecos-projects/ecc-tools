@@ -26,7 +26,7 @@ static void inputSlew()
   for (const auto& name : starts) {
     db.graph().points()[name] = TimingPoint{};
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_is_port(true);
     pin.set_direction(name == "inout" ? PinDirection::kInout : PinDirection::kInput);
     auto& constraint = db.sdc().get_port_constraint_map()[name];
@@ -67,15 +67,15 @@ static void missingAndZeroClockSlew()
   DelayCalculator delay(db, config);
   const std::string name = "divider:CK";
   auto& pin = db.network().pins()[name];
-  pin.set_full_name(name);
-  pin.set_instance_name("divider");
+  pin.set_full_name(db.strings(), name);
+  pin.set_instance_name(db.strings(), "divider");
   auto& instance = db.network().instances()["divider"];
   instance.set_is_sequential(true);
   instance.set_clock_pin_name(name);
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kNet);
-  arc.set_source_pin("driver");
-  arc.set_sink_pin(name);
+  arc.set_source_pin(db.strings(), "driver");
+  arc.set_sink_pin(db.strings(), name);
   db.graph().incomingArcs()[name] = {0};
   std::vector<std::string> starts{name};
   auto& point = db.graph().points()[name];
@@ -117,7 +117,7 @@ static void bidirectionalIoClocks()
     Config config;
     DelayCalculator delay(db, config);
     auto& pin = db.network().pins()["io"];
-    pin.set_full_name("io");
+    pin.set_full_name(db.strings(), "io");
     pin.set_is_port(true);
     pin.set_direction(PinDirection::kInout);
     db.graph().driverPoints()["io"] = TimingPoint{};

@@ -94,7 +94,7 @@ void PathTracer::buildPathTrace(const std::string& end_point, AnalysisType analy
     std::size_t arc_idx = state->get_predecessor_arc_idx();
     Arc& arc = database.graph().arcs()[arc_idx];
     path_arc_idx_list.push_back(arc_idx);
-    pin_name = arc.get_source_pin();
+    pin_name = arc.get_source_pin(_database.strings());
     state = &_query.getPathState(database.graph().sourcePoint(arc), analysis_type, source_type, state->get_predecessor_trans_type(),
                                  state->get_predecessor_path_state_tag());
   }
@@ -152,19 +152,19 @@ TimingPathPoint PathTracer::makeTimingPathPoint(const std::string& pin_name, Arc
   TimingPathState& path_state = _query.getPathState(timing_point, analysis_type, source_type, trans_type, path_state_tag);
   TimingPathPoint path_point;
   path_point.set_pin_name(pin_name);
-  path_point.set_instance_name(pin.get_instance_name());
-  if (!pin.get_instance_name().empty()) {
-    path_point.set_cell_name(database.network().instances()[pin.get_instance_name()].get_cell_name());
+  path_point.set_instance_name(pin.get_instance_name(database.strings()));
+  if (!pin.get_instance_name(database.strings()).empty()) {
+    path_point.set_cell_name(database.network().instances()[pin.get_instance_name(_database.strings())].get_cell_name());
   }
-  path_point.set_net_name(pin.get_net_name());
+  path_point.set_net_name(pin.get_net_name(database.strings()));
   path_point.set_arrival(path_state.get_arrival());
   path_point.set_required(timing_point.get_required());
   path_point.set_slack(timing_point.get_slack());
   path_point.set_trans_type(trans_type);
   if (arc != nullptr) {
-    path_point.set_arc_name(arc->get_arc_name());
-    path_point.set_source_pin(arc->get_source_pin());
-    path_point.set_sink_pin(arc->get_sink_pin());
+    path_point.set_arc_name(arc->get_arc_name(_database.strings()));
+    path_point.set_source_pin(arc->get_source_pin(_database.strings()));
+    path_point.set_sink_pin(arc->get_sink_pin(_database.strings()));
     path_point.set_arc_type(arc->get_type());
     path_point.set_arc_delay(path_state.get_predecessor_arc_delay());
     path_point.setRcFailed(arc->rcFailed(analysis_type, trans_type));

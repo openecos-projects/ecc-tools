@@ -30,13 +30,13 @@ namespace ista {
 class CellDelayCalculator
 {
  public:
-  CellDelayCalculator(LoadCalculator& load, DmpResponseCalculator& dmp, ArnoldiResponseCalculator& arnoldi, LibertyArcSelector& selection)
-      : _load(load), _dmp(dmp), _arnoldi(arnoldi), _selection(selection)
+  CellDelayCalculator(Database& database, LoadCalculator& load, DmpResponseCalculator& dmp, ArnoldiResponseCalculator& arnoldi, LibertyArcSelector& selection)
+      : _database(database), _load(load), _dmp(dmp), _arnoldi(arnoldi), _selection(selection)
   {
   }
   CellDelayCalculator(const CellDelayCalculator&) = delete;
   CellDelayCalculator& operator=(const CellDelayCalculator&) = delete;
-  bool calculateDrivingCell(std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType output_trans_type,
+  bool calculateDrivingCell(const std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType output_trans_type,
                             double input_transition_rise, double input_transition_fall, DelayResult& timing_result);
   double calcTimingCellArcDelay(Arc& arc, TimingCellArc& timing_cell_arc, AnalysisType analysis_type);
   double calcTimingCellArcDelay(Arc& arc, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType input_trans_type);
@@ -49,23 +49,24 @@ class CellDelayCalculator
                                 double input_slew, double output_load);
   double calcTimingCellArcSlew(TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type,
                                double input_slew, double output_load);
-  double calcTimingCellArcDelay(std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType input_trans_type,
+  double calcTimingCellArcDelay(const std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType input_trans_type,
                                 TransType output_trans_type, double input_slew);
-  double calcTimingCellArcSlew(std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType input_trans_type,
+  double calcTimingCellArcSlew(const std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType input_trans_type,
                                TransType output_trans_type, double input_slew);
 
   // Evaluate an explicit Liberty variant, including a condition inactive in STA.
-  double calcTimingArcDelay(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type, double input_slew,
+  double calcTimingArcDelay(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type, double input_slew,
                             double output_load);
 
  private:
   void updateTimingArcDelay(Arc& arc, TimingArc& timing_arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double delay,
                             bool is_initialization = false);
   double convertOutputLoad(TimingArc& timing_arc, double output_load);
-  double calcTimingArcSlew(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type, double input_slew,
+  double calcTimingArcSlew(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type, double input_slew,
                            double output_load);
   double calcTimingArcDelayByLoad(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double output_load);
   double calcTimingArcSlewByLoad(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double output_load);
+  Database& _database;
   LoadCalculator& _load;
   DmpResponseCalculator& _dmp;
   ArnoldiResponseCalculator& _arnoldi;

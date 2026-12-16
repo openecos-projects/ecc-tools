@@ -28,12 +28,12 @@ Network makeNetwork()
   auto& input = network.pins()["in"];
   input.set_is_port(true);
   input.set_direction(PinDirection::kInput);
-  input.set_net_name("n");
+  input.set_net_name(network.strings(), "n");
   auto& load = network.pins()["b/u:A"];
-  load.set_instance_name("b/u");
-  load.set_pin_name("A");
+  load.set_instance_name(network.strings(), "b/u");
+  load.set_pin_name(network.strings(), "A");
   load.set_direction(PinDirection::kInput);
-  load.set_net_name("n");
+  load.set_net_name(network.strings(), "n");
   network.instances()["b/u"].set_cell_name("BUF");
   network.nets()["n"].set_pin_name_list({"in", "b/u:A"});
   network.hierarchyIndices()["b/u"] = 0;
@@ -52,7 +52,7 @@ void networkOwnership()
 {
   auto original = makeNetwork();
   auto copied = original;
-  original.pins().at("in").set_net_name("other");
+  original.pins().at("in").set_net_name(original.strings(), "other");
   Network moved = std::move(copied);
   const auto& network = moved;
   require(network.name() == "top", "network name lost on move");
@@ -72,8 +72,8 @@ void graphOwnership()
   graph.driverPoints()["io"].set_arrival(7.0);
   graph.points()["other"].set_arrival(3.0);
   Arc arc;
-  arc.set_source_pin("io");
-  arc.set_sink_pin("io");
+  arc.set_source_pin(graph.strings(), "io");
+  arc.set_sink_pin(graph.strings(), "io");
   arc.set_type(ArcType::kNet);
   require(&graph.sourcePoint(arc) == &graph.driverPoints().at("io"), "net source lost driver identity");
   require(&graph.sinkPoint(arc) == &graph.points().at("io"), "net sink lost receiver identity");
@@ -107,7 +107,7 @@ void fallingClock()
 {
   Network network;
   auto& output = network.pins()["ff:Q"];
-  output.set_instance_name("ff");
+  output.set_instance_name(network.strings(), "ff");
   auto& instance = network.instances()["ff"];
   instance.set_is_sequential(true);
   TimingArc arc;

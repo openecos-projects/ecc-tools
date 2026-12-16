@@ -55,7 +55,7 @@ class DelayCalculator
         _input_port(database, _rc, _models, _threshold),
         _selection(database),
         _check(_selection),
-        _cell(_load, _dmp, _arnoldi, _selection),
+        _cell(database, _load, _dmp, _arnoldi, _selection),
         _wire(database, _rc, _dmp, _arnoldi, _input_port)
   {
   }
@@ -79,13 +79,13 @@ class DelayCalculator
   void completeCellArcDelays(Graph& graph);
   // The same SDC electrical input drives both data and clock propagation.
   double inputPortSlew(std::string pin, AnalysisType analysis, TransType edge);
-  std::optional<DelayResult> inputPortTiming(std::string& pin, AnalysisType analysis, TransType edge);
+  std::optional<DelayResult> inputPortTiming(const std::string& pin, AnalysisType analysis, TransType edge);
   double pinLoad(std::string pin, AnalysisType analysis, TransType edge) { return _load.pinLoad(pin, analysis, edge); }
   std::optional<DelayResult> arcDelay(Arc& arc, AnalysisType analysis, TransType input, TransType output, double slew,
                                       std::optional<double> output_slew_input = std::nullopt);
-  std::optional<DelayResult> cellDelay(std::string& pin, TimingCellArc& arc, AnalysisType analysis, TransType input, TransType output, double slew);
+  std::optional<DelayResult> cellDelay(const std::string& pin, TimingCellArc& arc, AnalysisType analysis, TransType input, TransType output, double slew);
   double checkDelay(TimingCheckArc& arc, AnalysisType analysis, TransType clock, TransType data, double clock_slew, double data_slew);
-  bool calculateDrivingCell(std::string& pin, TimingCellArc& arc, AnalysisType analysis, TransType output, double rise_slew, double fall_slew,
+  bool calculateDrivingCell(const std::string& pin, TimingCellArc& arc, AnalysisType analysis, TransType output, double rise_slew, double fall_slew,
                             DelayResult& result)
   {
     return _cell.calculateDrivingCell(pin, arc, analysis, output, rise_slew, fall_slew, result);

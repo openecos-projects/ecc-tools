@@ -55,9 +55,9 @@ class SdfValueExtractor
   void updateDelay(SdfDelay& sdf_delay, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>& delay_map, TransType input_trans_type,
                    DerateDelay kind, const DerateContext& context);
   void derateDelay(SdfDelay& sdf_delay, DerateDelay kind, const DerateContext& context);
-  double dataSlew(std::string& pin_name, AnalysisType analysis_type, TransType trans_type);
+  double dataSlew(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type);
   double checkClockSlew(Instance& instance, TimingCheckArc& timing_check_arc, AnalysisType analysis_type, TransType data_trans_type);
-  double slew(std::string& pin_name, AnalysisType analysis_type, TransType trans_type);
+  double slew(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type);
   AnalysisType captureAnalysis(AnalysisType analysis_type);
   Database& _database;
 };

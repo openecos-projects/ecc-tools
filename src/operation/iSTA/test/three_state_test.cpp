@@ -73,12 +73,12 @@ void design(Database& db, const LibertyLibrary& library, const std::string& cell
     net.set_pin_name_list({port, full});
     for (const auto& name : {port, full}) {
       auto& pin = db.network().pins()[name];
-      pin.set_full_name(name);
-      pin.set_pin_name(name == port ? port : member);
+      pin.set_full_name(db.strings(), name);
+      pin.set_pin_name(db.strings(), name == port ? port : member);
       pin.set_is_port(name == port);
-      pin.set_instance_name(name == port ? "" : "u");
+      pin.set_instance_name(db.strings(), name == port ? "" : "u");
       pin.set_direction(port == "out" ? PinDirection::kOutput : PinDirection::kInput);
-      pin.set_net_name(port);
+      pin.set_net_name(db.strings(), port);
     }
     instance.get_pin_name_list().push_back(full);
   }
@@ -102,7 +102,7 @@ void selection(const LibertyLibrary& library)
           require(outputs.size() == (active ? (suffix.empty() ? 2U : 1U) : 0U), "wrong control edge or output lane count: " + cell);
           for (auto output : {TransType::kRise, TransType::kFall}) {
             const bool allowed = active && (suffix.empty() || (suffix == "_rise" ? output == TransType::kRise : output == TransType::kFall));
-            auto result = STADC.cellDelay(db.network().pins().at("u:Y").get_full_name(), arc, AnalysisType::kMax, input, output, .1);
+            auto result = STADC.cellDelay(db.network().pins().at("u:Y").get_full_name(db.strings()), arc, AnalysisType::kMax, input, output, .1);
             require(result.has_value() == allowed, "inactive three-state lane returned a fallback result: " + cell);
             if (result)
               require(std::abs(result->get_delay() - (output == TransType::kRise ? 2.1 : 4.2)) < 1e-9, "control slew/output table mismatch: " + cell);

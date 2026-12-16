@@ -42,7 +42,7 @@ static void inactiveExceptions()
 {
   Database db;
   const std::string sink(1024, 's');
-  db.network().pins()[sink].set_net_name("net");
+  db.network().pins()[sink].set_net_name(db.strings(), "net");
   ExceptionThroughIndex index;
   ExceptionMatcher matcher(db.sdc(), db.network());
   TimingException exception;
@@ -82,12 +82,12 @@ static std::size_t requiredAllocations(std::size_t name_size)
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 1.;
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMax][TransType::kRise] = 1.5;
   waveform.summarize();
-  db.network().pins()[capture].set_full_name(capture);
+  db.network().pins()[capture].set_full_name(graph.strings(), capture);
   db.network().pins()[capture].set_load_vertex_idx(count);
   for (std::size_t i = 0; i < count; ++i) {
     const auto name = "p" + std::to_string(i);
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_load_vertex_idx(i);
     auto& point = graph.points()[name];
     auto& vertex = graph.vertices().emplace_back();
@@ -105,8 +105,8 @@ static std::size_t requiredAllocations(std::size_t name_size)
     if (i + 1 < count) {
       Arc arc;
       arc.set_type(ArcType::kNet);
-      arc.set_source_pin(name);
-      arc.set_sink_pin("p" + std::to_string(i + 1));
+      arc.set_source_pin(db.strings(), name);
+      arc.set_sink_pin(db.strings(), "p" + std::to_string(i + 1));
       arc.set_source_vertex_idx(i);
       arc.set_sink_vertex_idx(i + 1);
       arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = .125;
@@ -168,14 +168,14 @@ static void diamondFrontierRetirement()
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 1.;
   waveform.waveforms[TransType::kRise].arrival_map[AnalysisType::kMax][TransType::kRise] = 1.5;
   waveform.summarize();
-  db.network().pins()[capture].set_full_name(capture);
+  db.network().pins()[capture].set_full_name(graph.strings(), capture);
   db.network().pins()[capture].set_load_vertex_idx(4);
 
   const std::string names[4] = {"p0", "p1", "p2", "p3"};
   const double arrivals[4] = {2.0, 2.2, 2.5, 3.0};
   for (std::size_t i = 0; i < 4; ++i) {
     auto& pin = db.network().pins()[names[i]];
-    pin.set_full_name(names[i]);
+    pin.set_full_name(db.strings(), names[i]);
     pin.set_load_vertex_idx(i);
     auto& point = graph.points()[names[i]];
     auto& vertex = graph.vertices().emplace_back();
@@ -194,8 +194,8 @@ static void diamondFrontierRetirement()
   const auto add_arc = [&](std::size_t src, std::size_t dst, double d) {
     Arc arc;
     arc.set_type(ArcType::kNet);
-    arc.set_source_pin(names[src]);
-    arc.set_sink_pin(names[dst]);
+    arc.set_source_pin(db.strings(), names[src]);
+    arc.set_sink_pin(db.strings(), names[dst]);
     arc.set_source_vertex_idx(src);
     arc.set_sink_vertex_idx(dst);
     arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = d;

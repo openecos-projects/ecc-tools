@@ -78,13 +78,13 @@ void fill(Database& db, const idb::verilog_import::VerilogImportPlan& plan)
   auto add = [&](std::string instance, const auto& p) {
     const std::string name = instance.empty() ? p.name : instance + ":" + p.name;
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(p.name);
-    pin.set_instance_name(instance);
+    pin.set_full_name(db.strings(), name);
+    pin.set_pin_name(db.strings(), p.name);
+    pin.set_instance_name(db.strings(), instance);
     pin.set_is_port(instance.empty());
     pin.set_direction(p.direction == idb::verilog::Direction::input ? PinDirection::kInput : PinDirection::kOutput);
     const std::string net_name = "physical_" + std::to_string(p.net);  // Deliberately different net names.
-    pin.set_net_name(net_name);
+    pin.set_net_name(db.strings(), net_name);
     auto& net = db.network().nets()[net_name];
     net.set_net_name(net_name);
     net.get_pin_name_list().push_back(name);
@@ -139,7 +139,7 @@ void testScopeAndBus()
 
   command("if {[get_nets clk] ne [get_nets -of_objects [get_ports clk]]} {error {top port net name was lost during flattening}}");
   command("set_load .2 [get_nets clk]");
-  require(db.sdc().get_net_load_map().contains(db.network().pins().at("clk").get_net_name()), "alias net load did not reach physical connectivity");
+  require(db.sdc().get_net_load_map().contains(db.network().pins().at("clk").get_net_name(db.strings())), "alias net load did not reach physical connectivity");
 
   command("if {[lindex [get_full_name [get_pins {b/C[0]}]] 0] ne {b/C[0]}} {error {boundary identity lost}}");
   command("if {[llength [get_pins -leaf {b/C[0]}]] != 0} {error {boundary became a leaf}}");
@@ -198,7 +198,7 @@ void testScopeAndBus()
           "nested pin collection lost objects");
   require(db.network().hierarchyDrivers("b:Y") == std::vector<std::string>{"b/inner/sink:Y"}, "output boundary picked wrong driver");
   require(db.network().crossesHierarchyPin(db.network().checkedHierarchyPin("b:Y"), "b/inner/sink:Y", "out"), "output boundary missed external load");
-  db.network().pins().at("b/inner/sink:A").set_net_name("changed");
+  db.network().pins().at("b/inner/sink:A").set_net_name(db.strings(), "changed");
   linkHierarchy(db.network(), *plan);
   rejects("create_clock -name bad -period 10 [get_pins {b/C[0]}]");
   DataManager::destroyInst();
@@ -219,7 +219,7 @@ void testNetSegments()
   require(matcher.advanceState(index, start, "b/inner/sink:A", TransType::kRise, "src:Y")[0] == 1, "net exception lost nested branch");
   require(matcher.advanceState(index, start, "b/fake:A", TransType::kRise, "src:Y")[0] == 0, "net exception crossed escaped root instance");
   command("set_load .7 [get_nets {b/C[0]}]");
-  const auto physical = db.network().pins().at("src:Y").get_net_name();
+  const auto physical = db.network().pins().at("src:Y").get_net_name(db.strings());
   require(db.sdc().get_net_load_map().at(physical).get(AnalysisType::kMax, TransType::kRise) == .7, "segment load missed physical net");
   command("set_timing_derate -late -net_delay 1.3 [get_nets {b/C[0]}]");
   const DerateContext context{"", "", physical};
@@ -282,7 +282,7 @@ void testGeneratedInsertion()
   command("create_generated_clock -name gen -source [get_pins {b/C[0]}] -master_clock master -divide_by 2 [get_pins b/inner/sink/A]");
   command("set_propagated_clock [all_clocks]");
   command("set_input_delay -clock master -max 100 [get_ports clk]");
-  const auto net_name = db.network().pins().at("src:Y").get_net_name();
+  const auto net_name = db.network().pins().at("src:Y").get_net_name(db.strings());
   auto& parasitic = db.parasitics().nets()[net_name];
   parasitic.set_net_name(net_name);
   parasitic.get_node_map()["src:Y"].set_capacitance(0.01);
@@ -418,7 +418,7 @@ module top(input [7:0] gpio); BUF sink(.A(gpio[7]),.B(gpio[6])); endmodule
           "nested get_ports collection lost its bus members");
   auto& literal = db.network().pins()["literal{bus[0]}"];
   literal.set_is_port(true);
-  literal.set_full_name("literal{bus[0]}");
+  literal.set_full_name(db.strings(), "literal{bus[0]}");
   command("set_false_path -from [list [get_ports -exact {literal{bus[0]}}]]");
   require(db.sdc().get_path_exception_list().back().get_from_objects() == ExceptionObjects{{ExceptionObjectType::kPort, "literal{bus[0]}"}},
           "typed scalar name was split as a collection");

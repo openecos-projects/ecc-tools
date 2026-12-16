@@ -13,7 +13,7 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
-DriverResponse& DmpResponseCalculator::response(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
+DriverResponse& DmpResponseCalculator::response(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
                                                 double input_slew, double output_load)
 {
   std::string timing_result_key = timingKey(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
@@ -23,7 +23,7 @@ DriverResponse& DmpResponseCalculator::response(std::string& output_pin, TimingA
   return _responses[timing_result_key];
 }
 
-std::string DmpResponseCalculator::timingKey(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
+std::string DmpResponseCalculator::timingKey(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
                                              double input_slew)
 {
   std::stringstream key_stream;
@@ -32,7 +32,7 @@ std::string DmpResponseCalculator::timingKey(std::string& output_pin, TimingArc&
   return key_stream.str();
 }
 
-DriverResponse DmpResponseCalculator::calculate(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
+DriverResponse DmpResponseCalculator::calculate(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
                                                 double input_slew, double output_load)
 {
   DriverResponse timing_result;
@@ -41,14 +41,14 @@ DriverResponse DmpResponseCalculator::calculate(std::string& output_pin, TimingA
     return timing_result;
   }
   Pin& output_pin_data = database.network().pins()[output_pin];
-  if (output_pin_data.get_net_name().empty() || database.parasitics().nets().count(output_pin_data.get_net_name()) == 0) {
+  if (output_pin_data.get_net_name(database.strings()).empty() || database.parasitics().nets().count(output_pin_data.get_net_name(database.strings())) == 0) {
     return timing_result;
   }
 
-  if (_rc.hasDisabledDriver(output_pin_data.get_net_name(), output_pin))
+  if (_rc.hasDisabledDriver(output_pin_data.get_net_name(database.strings()), output_pin))
     return timing_result;
 
-  ParasiticNet& parasitic_net = database.parasitics().nets()[output_pin_data.get_net_name()];
+  ParasiticNet& parasitic_net = database.parasitics().nets()[output_pin_data.get_net_name(database.strings())];
   if (_rc.hasIncompleteNetwork(parasitic_net, output_pin))
     return timing_result;
   std::string source_node_name = _rc.nodeName(parasitic_net, output_pin);
@@ -110,14 +110,14 @@ DriverResponse DmpResponseCalculator::calculate(std::string& output_pin, TimingA
   return timing_result;
 }
 
-void DmpResponseCalculator::cacheDriverResponse(std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew,
+void DmpResponseCalculator::cacheDriverResponse(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew,
                                                 DriverResponse& timing_result)
 {
   std::string driver_result_key = driverKey(output_pin, analysis_type, output_trans_type, driver_slew);
   _driver_responses[driver_result_key] = timing_result;
 }
 
-std::string DmpResponseCalculator::driverKey(std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew)
+std::string DmpResponseCalculator::driverKey(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew)
 {
   std::stringstream key_stream;
   key_stream << output_pin << "|" << static_cast<int32_t>(analysis_type) << "|" << static_cast<int32_t>(output_trans_type) << "|" << std::setprecision(17)
@@ -129,8 +129,8 @@ bool DmpResponseCalculator::loadFailed(Arc& arc, AnalysisType analysis, TransTyp
 {
   if (!std::isfinite(slew))
     return false;
-  const auto found = _driver_responses.find(driverKey(arc.get_source_pin(), analysis, edge, slew));
-  return found != _driver_responses.end() && found->second.loadFailed(arc.get_sink_pin());
+  const auto found = _driver_responses.find(driverKey(arc.get_source_pin(_database.strings()), analysis, edge, slew));
+  return found != _driver_responses.end() && found->second.loadFailed(arc.get_sink_pin(_database.strings()));
 }
 
 std::optional<double> DmpResponseCalculator::wireDelay(Arc& arc, AnalysisType analysis_type, TransType trans_type, double input_slew)
@@ -138,13 +138,13 @@ std::optional<double> DmpResponseCalculator::wireDelay(Arc& arc, AnalysisType an
   if (!std::isfinite(input_slew)) {
     return std::nullopt;
   }
-  std::string& source_pin = arc.get_source_pin();
+  const std::string& source_pin = arc.get_source_pin(_database.strings());
   std::string driver_result_key = driverKey(source_pin, analysis_type, trans_type, input_slew);
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
   DriverResponse& timing_result = _driver_responses[driver_result_key];
-  std::string& sink_pin = arc.get_sink_pin();
+  const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_wire_delay_map().count(sink_pin) == 0) {
     return std::nullopt;
   }
@@ -156,13 +156,13 @@ std::optional<double> DmpResponseCalculator::loadSlew(Arc& arc, AnalysisType ana
   if (!std::isfinite(input_slew)) {
     return std::nullopt;
   }
-  std::string& source_pin = arc.get_source_pin();
+  const std::string& source_pin = arc.get_source_pin(_database.strings());
   std::string driver_result_key = driverKey(source_pin, analysis_type, trans_type, input_slew);
   if (_driver_responses.count(driver_result_key) == 0) {
     return std::nullopt;
   }
   DriverResponse& timing_result = _driver_responses[driver_result_key];
-  std::string& sink_pin = arc.get_sink_pin();
+  const std::string& sink_pin = arc.get_sink_pin(_database.strings());
   if (timing_result.get_load_slew_map().count(sink_pin) == 0) {
     return std::nullopt;
   }

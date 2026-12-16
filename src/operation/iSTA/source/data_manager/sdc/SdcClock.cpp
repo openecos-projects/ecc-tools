@@ -31,11 +31,11 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
     const auto direction = pin.get_direction();
     const bool drives = direction == PinDirection::kInout || direction == (pin.get_is_port() ? PinDirection::kInput : PinDirection::kOutput);
     if (drives) {
-      const auto net = network.nets().find(pin.get_net_name());
+      const auto net = network.nets().find(pin.get_net_name(network.strings()));
       if (net != network.nets().end())
         for (const auto& load_name : net->second.get_pin_name_list()) {
           const auto load = network.pins().find(load_name);
-          if (load == network.pins().end() || load->second.get_net_name() != pin.get_net_name())
+          if (load == network.pins().end() || load->second.get_net_name(network.strings()) != pin.get_net_name(network.strings()))
             continue;
           const auto& value = load->second;
           if (value.get_direction() == PinDirection::kInout || value.get_direction() == (value.get_is_port() ? PinDirection::kOutput : PinDirection::kInput))
@@ -43,7 +43,7 @@ bool masterReachesSource(const Network& network, const TimingClock& master, cons
         }
     }
     if (!pin.get_is_port() && direction != PinDirection::kOutput) {
-      const auto cell = network.instances().find(pin.get_instance_name());
+      const auto cell = network.instances().find(pin.get_instance_name(network.strings()));
       if (cell == network.instances().end() || (cell->second.get_is_sequential() && cell->second.get_clock_pin_name() != name))
         continue;
       for (const auto& output_name : cell->second.get_pin_name_list()) {

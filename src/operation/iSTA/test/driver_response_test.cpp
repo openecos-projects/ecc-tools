@@ -65,11 +65,11 @@ void testDistinctRcBranches()
   int index = 0;
   for (const auto& pin_name : net.get_pin_name_list()) {
     auto& pin = db.network().pins()[pin_name];
-    pin.set_full_name(pin_name);
-    pin.set_net_name(name);
-    pin.set_instance_name(pin_name.substr(0, pin_name.find(':')));
-    pin.set_pin_name(pin_name.substr(pin_name.find(':') + 1));
-    db.network().instances()[pin.get_instance_name()].set_cell_name("cell");
+    pin.set_full_name(db.strings(), pin_name);
+    pin.set_net_name(db.strings(), name);
+    pin.set_instance_name(db.strings(), pin_name.substr(0, pin_name.find(':')));
+    pin.set_pin_name(db.strings(), pin_name.substr(pin_name.find(':') + 1));
+    db.network().instances()[pin.get_instance_name(db.strings())].set_cell_name("cell");
     parasitic.get_node_map()[pin_name].set_capacitance(index < 2 ? .01 : .02);
     if (index > 0) {
       ParasiticResistor resistor;
@@ -203,10 +203,10 @@ void testDisabledMultidriverFallback()
   std::string source = "driver:Y", sink = "receiver:PAD", net_name = "pad_wire";
   for (const auto& name : {source, sink}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_net_name(net_name);
-    pin.set_instance_name(name.substr(0, name.find(':')));
-    pin.set_pin_name(name.substr(name.find(':') + 1));
+    pin.set_full_name(db.strings(), name);
+    pin.set_net_name(db.strings(), net_name);
+    pin.set_instance_name(db.strings(), name.substr(0, name.find(':')));
+    pin.set_pin_name(db.strings(), name.substr(name.find(':') + 1));
   }
   db.network().instances()["driver"].set_cell_name("core");
   db.network().instances()["receiver"].set_cell_name("io");
@@ -240,9 +240,9 @@ void testDisabledMultidriverFallback()
     timing.get_slew_table_map()[edge].set_value_list({1.});
   }
   Arc arc;
-  arc.set_source_pin(source);
-  arc.set_sink_pin(sink);
-  arc.set_owner_name(net_name);
+  arc.set_source_pin(db.strings(), source);
+  arc.set_sink_pin(db.strings(), sink);
+  arc.set_owner_name(db.strings(), net_name);
   arc.set_type(ArcType::kNet);
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
     for (auto edge : {TransType::kRise, TransType::kFall}) {
@@ -313,9 +313,9 @@ void testDistributedVoltageDomains()
   config.min_slew_degradation = 1;
   std::string source = "port", sink = "u:A", name = "n";
   db.network().pins()[source].set_is_port(true);
-  db.network().pins()[source].set_net_name(name);
-  db.network().pins()[sink].set_instance_name("u");
-  db.network().pins()[sink].set_pin_name("A");
+  db.network().pins()[source].set_net_name(db.strings(), name);
+  db.network().pins()[sink].set_instance_name(db.strings(), "u");
+  db.network().pins()[sink].set_pin_name(db.strings(), "A");
   db.network().instances()["u"].set_cell_name("core");
   auto& cell = db.liberty().get_cell_map()["core"];
   cell.set_library_name("core_lib");
@@ -413,9 +413,9 @@ void testDistributedVoltageDomains()
   WireDelayCalculator wire(db, rc, dmp, arnoldi, input);
   Arc arc;
   arc.set_type(ArcType::kNet);
-  arc.set_owner_name(name);
-  arc.set_source_pin(source);
-  arc.set_sink_pin(sink);
+  arc.set_owner_name(db.strings(), name);
+  arc.set_source_pin(db.strings(), source);
+  arc.set_sink_pin(db.strings(), sink);
   wire.calcNetArcDelay(arc, AnalysisType::kMax, TransType::kRise, failed.get_driver_slew());
   require(arc.rcFailed(AnalysisType::kMax, TransType::kRise) && !arc.rcFailed(AnalysisType::kMin, TransType::kRise),
           "RC failure became a valid fallback or leaked across min/max");
@@ -423,8 +423,8 @@ void testDistributedVoltageDomains()
   // A receiver's voltage threshold is an observation of the circuit solution;
   // changing it cannot change the reachable waveforms at sibling terminals.
   std::string peer = "v:A";
-  db.network().pins()[peer].set_instance_name("v");
-  db.network().pins()[peer].set_pin_name("A");
+  db.network().pins()[peer].set_instance_name(db.strings(), "v");
+  db.network().pins()[peer].set_pin_name(db.strings(), "A");
   db.network().instances()["v"].set_cell_name("peer");
   db.liberty().get_cell_map()["peer"].set_nom_voltage(1.2);
   net.get_node_map()[peer].set_capacitance(.02);
@@ -442,9 +442,9 @@ void testDistributedVoltageDomains()
               "unreachable receiver invalidated a reachable sibling's waveform");
       Arc peer_arc;
       peer_arc.set_type(ArcType::kNet);
-      peer_arc.set_owner_name(name);
-      peer_arc.set_source_pin(source);
-      peer_arc.set_sink_pin(peer);
+      peer_arc.set_owner_name(db.strings(), name);
+      peer_arc.set_source_pin(db.strings(), source);
+      peer_arc.set_sink_pin(db.strings(), peer);
       require(wire.calcNetArcDelay(peer_arc, mode, edge, mixed.get_driver_slew()) == mixed.get_wire_delay_map().at(peer)
                   && wire.calcNetArcSlew(peer_arc, mode, edge, mixed.get_driver_slew()) == mixed.get_load_slew_map().at(peer)
                   && !peer_arc.rcFailed(mode, edge),
@@ -494,8 +494,8 @@ void testDistributedDriverLibraryConsistency()
   RcModelBuilder models(db, config, rc);
   std::string source = "driver", sink = "load";
   db.network().pins()[source].set_is_port(true);
-  db.network().pins()[sink].set_instance_name("receiver");
-  db.network().pins()[sink].set_pin_name("A");
+  db.network().pins()[sink].set_instance_name(db.strings(), "receiver");
+  db.network().pins()[sink].set_pin_name(db.strings(), "A");
   db.network().instances()["receiver"].set_cell_name("receiver_cell");
   db.liberty().get_cell_map()["receiver_cell"].get_port_map()["A"].set_capacitance(0.);
   ParasiticNet net;
@@ -629,8 +629,8 @@ void testShieldedLoadWithSlewLimitedDriver()
   std::string source = "driver", sink = "load";
   db.network().pins()[source].set_is_port(true);
   db.network().pins()[sink].set_is_port(false);
-  db.network().pins()[sink].set_instance_name("receiver");
-  db.network().pins()[sink].set_pin_name("A");
+  db.network().pins()[sink].set_instance_name(db.strings(), "receiver");
+  db.network().pins()[sink].set_pin_name(db.strings(), "A");
   db.network().instances()["receiver"].set_cell_name("receiver_cell");
   db.liberty().get_cell_map()["receiver_cell"].get_port_map()["A"].set_capacitance(0.);
   ParasiticNet net;
@@ -688,7 +688,7 @@ void testShieldedLoadWithSlewLimitedDriver()
               "shielded RC slew disagrees with the nodal-admittance solution");
 
   }
-  db.network().pins()[source].set_net_name("shielded");
+  db.network().pins()[source].set_net_name(db.strings(), "shielded");
   db.parasitics().nets()["shielded"] = net;
   ReceiverThresholdCalculator thresholds(db);
   ArnoldiResponseCalculator response(db, config, rc, models, thresholds);
@@ -847,9 +847,9 @@ void testOrdinaryDriverPolicy()
   RcModelBuilder models(db, config, rc);
   std::string source = "source", sink = "sink";
   db.network().pins()[source].set_is_port(true);
-  db.network().pins()[source].set_net_name("distributed");
-  db.network().pins()[sink].set_instance_name("receiver");
-  db.network().pins()[sink].set_pin_name("A");
+  db.network().pins()[source].set_net_name(db.strings(), "distributed");
+  db.network().pins()[sink].set_instance_name(db.strings(), "receiver");
+  db.network().pins()[sink].set_pin_name(db.strings(), "A");
   db.network().instances()["receiver"].set_cell_name("receiver_cell");
   auto& receiver = db.liberty().get_cell_map()["receiver_cell"];
   receiver.set_slew_derate_from_library(.5);
@@ -1156,8 +1156,8 @@ void testPortReceiverThresholds()
   db.network().pins()[source].set_is_port(true);
   auto& load = db.network().pins()[pin];
   load.set_is_port(false);
-  load.set_instance_name("hier/load");
-  load.set_pin_name("A");
+  load.set_instance_name(db.strings(), "hier/load");
+  load.set_pin_name(db.strings(), "A");
   db.network().instances()["hier/load"].set_cell_name("receiver");
   auto& cell = db.liberty().get_cell_map()["receiver"];
   cell.set_input_threshold_pct_rise(25.0);
@@ -1241,8 +1241,8 @@ void testIncompleteNetwork()
   for (const auto& name : net.get_pin_name_list()) {
     auto& pin = db.network().pins()[name];
     pin.set_is_port(true);
-    pin.set_full_name(name);
-    pin.set_net_name(net_name);
+    pin.set_full_name(db.strings(), name);
+    pin.set_net_name(db.strings(), net_name);
     for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
       for (auto edge : {TransType::kRise, TransType::kFall})
         db.sdc().get_port_constraint_map()[name].set_load(mode, edge, name == "missing" ? .2 : 0., false);
@@ -1278,15 +1278,15 @@ void testIncompleteNetwork()
   require(!dmp.response(source, timing, AnalysisType::kMax, TransType::kRise, .1, .241454).get_is_valid(), "incomplete network entered the pi driver solver");
   Arc arc;
   arc.set_type(ArcType::kNet);
-  arc.set_owner_name(net_name);
-  arc.set_source_pin(source);
+  arc.set_owner_name(db.strings(), net_name);
+  arc.set_source_pin(db.strings(), source);
   // In ord_000026 a missing output-port annotation uses a balanced tree for
   // every receiver, retaining its SDC capacitance.
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax})
     for (auto edge : {TransType::kRise, TransType::kFall}) {
       require(std::abs(load.pinLoad(source, mode, edge) - .241454) < 1e-12, "missing receiver lost its SDC load at the driver");
       for (const auto& sink : {"missing", "a"}) {
-        arc.set_sink_pin(sink);
+        arc.set_sink_pin(db.strings(), sink);
         double cap = std::string(sink) == "missing" ? .2 : 0.;
         double expected = .318515 / 3. * (cap + .041454 / 3.);
         require(std::abs(wire.calcNetArcDelay(arc, mode, edge, .1) - expected) < 1e-12, "incomplete RC did not use balanced total R/C for every load");
@@ -1335,8 +1335,8 @@ int main()
   ArnoldiResponseCalculator arnoldi(db, config, rc, models, threshold);
   InputPortResponseCalculator port(db, rc, models, threshold);
   Arc arc;
-  arc.set_source_pin("missing");
-  arc.set_sink_pin("receiver");
+  arc.set_source_pin(db.strings(), "missing");
+  arc.set_sink_pin(db.strings(), "receiver");
   TimingArc timing;
   std::string driver = "missing", sink = "receiver";
   ParasiticNet net;

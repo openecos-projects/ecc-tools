@@ -130,7 +130,7 @@ bool isActiveTimingVariant(Database& database, const TimingArc& timing_arc, cons
   for (const auto& term : timing_arc.get_when_expression().get_term_list()) {
     if (term.get_operation_type() != LogicOperationType::kPort)
       continue;
-    const auto value = database.graph().simValues().value(pin->second.get_instance_name() + ":" + term.get_port_name());
+    const auto value = database.graph().simValues().value(pin->second.get_instance_name(database.strings()) + ":" + term.get_port_name());
     if (value && (*value == TimingCaseValue::kZero || *value == TimingCaseValue::kOne))
       values[term.get_port_name()] = *value == TimingCaseValue::kOne;
   }
@@ -260,8 +260,8 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
     pin_ids.emplace(name, static_cast<int32_t>(snapshot.pins.size()));
     TimingPinData exported;
     exported.name = name;
-    exported.net_name = pin.get_net_name();
-    exported.instance_name = pin.get_instance_name();
+    exported.net_name = pin.get_net_name(database.strings());
+    exported.instance_name = pin.get_instance_name(database.strings());
     exported.direction = static_cast<int32_t>(pin.get_direction());
     exported.is_port = pin.get_is_port();
     if (exported.is_port && (pin.get_direction() == PinDirection::kOutput || pin.get_direction() == PinDirection::kInout)) {
@@ -372,7 +372,7 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
     if (cell_it == library.get_cell_map().end()) {
       continue;
     }
-    const auto port_it = cell_it->second.get_port_map().find(pin_it->second.get_pin_name());
+    const auto port_it = cell_it->second.get_port_map().find(pin_it->second.get_pin_name(database.strings()));
     if (port_it == cell_it->second.get_port_map().end()) {
       continue;
     }
@@ -417,28 +417,28 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
     if (arc.get_is_disable_arc() || arc.get_is_loop_disable()) {
       continue;
     }
-    const auto source_it = pin_ids.find(arc.get_source_pin());
-    const auto sink_it = pin_ids.find(arc.get_sink_pin());
+    const auto source_it = pin_ids.find(arc.get_source_pin(database.strings()));
+    const auto sink_it = pin_ids.find(arc.get_sink_pin(database.strings()));
     if (source_it == pin_ids.end() || sink_it == pin_ids.end()) {
       addDiagnostic("unsupported arc with missing pin identity");
       continue;
     }
     TimingGraphArcData exported;
-    exported.source_pin = arc.get_source_pin();
-    exported.sink_pin = arc.get_sink_pin();
-    exported.owner_name = arc.get_owner_name();
+    exported.source_pin = arc.get_source_pin(database.strings());
+    exported.sink_pin = arc.get_sink_pin(database.strings());
+    exported.owner_name = arc.get_owner_name(database.strings());
     exported.arc_type = arc.get_type() == ArcType::kCell ? 1 : arc.get_type() == ArcType::kNet ? 2 : 0;
     exported.is_clock_arc = arc.get_is_clock_arc();
     exported.delay_max_ps = normalizedTime(arc.get_delay_max(), time_unit, 0.0, used_non_finite_fallback);
     exported.delay_min_ps = normalizedTime(arc.get_delay_min(), time_unit, 0.0, used_non_finite_fallback);
     exported.level = exported.is_clock_arc ? 0 : database.graph().sinkPoint(arc).get_level();
-    const auto owner_it = database.network().instances().find(arc.get_owner_name());
-    if (!arc.get_owner_name().empty() && owner_it != database.network().instances().end()) {
+    const auto owner_it = database.network().instances().find(arc.get_owner_name(database.strings()));
+    if (!arc.get_owner_name(database.strings()).empty() && owner_it != database.network().instances().end()) {
       exported.library_cell = owner_it->second.get_cell_name();
-    } else if (arc.get_type() == ArcType::kCell && !arc.get_owner_name().empty()) {
-      addDiagnostic("unsupported arc owner identity: " + arc.get_owner_name());
+    } else if (arc.get_type() == ArcType::kCell && !arc.get_owner_name(database.strings()).empty()) {
+      addDiagnostic("unsupported arc owner identity: " + arc.get_owner_name(database.strings()));
     }
-    TimingCellArc* cell_arc = arc.libertyArcId() ? library.findCellArc(*arc.libertyArcId()) : nullptr;
+    TimingCellArc* cell_arc = arc.libertyArcId(database.strings()) ? library.findCellArcView(*arc.libertyArcId(database.strings())) : nullptr;
     if (cell_arc != nullptr) {
       const auto cell_it = cell_ids.find(exported.library_cell);
       if (cell_it != cell_ids.end()) {
@@ -451,7 +451,7 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
             if (&candidate == cell_arc) {
               matched_cell_arc = true;
               for (TimingArc& timing_arc : candidate.get_timing_arc_list()) {
-                if (index < cell.arcs.size() && isActiveTimingVariant(database, timing_arc, arc.get_sink_pin())) {
+                if (index < cell.arcs.size() && isActiveTimingVariant(database, timing_arc, arc.get_sink_pin(database.strings()))) {
                   TimingGraphArcData variant = exported;
                   variant.library_arc_id = static_cast<int32_t>(index);
                   variant.sense = senseCode(timing_arc.get_sense());
@@ -489,11 +489,11 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
     if (sink == database.network().pins().end())
       continue;
     auto& outputs = clock_outputs[arc.source_pin];
-    if (!sink->second.get_net_name().empty()) {
+    if (!sink->second.get_net_name(database.strings()).empty()) {
       outputs.erase(
           std::remove_if(outputs.begin(), outputs.end(), [&](const std::string& existing) {
             const auto existing_pin = database.network().pins().find(existing);
-            return existing_pin == database.network().pins().end() || existing_pin->second.get_net_name().empty();
+            return existing_pin == database.network().pins().end() || existing_pin->second.get_net_name(database.strings()).empty();
           }),
           outputs.end());
       if (std::find(outputs.begin(), outputs.end(), arc.sink_pin) == outputs.end()) {

@@ -27,8 +27,8 @@ int main(int argc, char** argv)
   auto cellDelay = [&](const std::string& cell) {
     Arc arc;
     arc.set_type(ArcType::kCell);
-    arc.set_source_pin(cell + ":A");
-    arc.set_sink_pin(cell + ":Y");
+    arc.set_source_pin(STADM.getDatabase().strings(), cell + ":A");
+    arc.set_sink_pin(STADM.getDatabase().strings(), cell + ":Y");
     arc.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = 2.;
     return TimingStateQuery(db).getDataArcDelay(arc, AnalysisType::kMax, TransType::kRise, TransType::kRise);
   };

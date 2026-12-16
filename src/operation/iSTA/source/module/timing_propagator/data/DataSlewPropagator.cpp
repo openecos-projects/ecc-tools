@@ -31,7 +31,7 @@
 namespace ista {
 bool DataSlewPropagator::shouldStopDataSlewPropagation(Arc& arc)
 {
-  if (arc.get_type() != ArcType::kNet || !_path_query.isSequentialClockPin(arc.get_sink_pin())) {
+  if (arc.get_type() != ArcType::kNet || !_path_query.isSequentialClockPin(arc.get_sink_pin(_database.strings()))) {
     return false;
   }
   return _database.graph().sinkPoint(arc).get_is_clock_point();
@@ -69,7 +69,7 @@ void DataSlewPropagator::propagateDataSlewDelayArc(std::size_t arc_idx, Analysis
   if (shouldStopDataSlewPropagation(arc)) {
     return;
   }
-  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(), input_trans_type, arc.get_type() == ArcType::kNet)) {
+  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(database.strings()), input_trans_type, arc.get_type() == ArcType::kNet)) {
     return;
   }
   TimingPoint& source_point = database.graph().sourcePoint(arc);
@@ -78,7 +78,7 @@ void DataSlewPropagator::propagateDataSlewDelayArc(std::size_t arc_idx, Analysis
   }
   TimingPoint& sink_point = database.graph().sinkPoint(arc);
   for (TransType output_trans_type : _path_query.getOutputTransTypeList(arc, analysis_type, input_trans_type)) {
-    if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(), output_trans_type, arc.get_type() == ArcType::kCell)) {
+    if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(_database.strings()), output_trans_type, arc.get_type() == ArcType::kCell)) {
       continue;
     }
     updateDataSlewDelay(arc, source_point, sink_point, analysis_type, input_trans_type, output_trans_type);
@@ -90,8 +90,8 @@ void DataSlewPropagator::updateDataSlewDelay(Arc& arc, TimingPoint& source_point
 {
   double input_slew = _path_query.getDataSlew(source_point, analysis_type, input_trans_type);
   std::optional<double> output_slew_input;
-  if (_path_query.isSequentialClockPin(arc.get_source_pin())) {
-    output_slew_input = _path_query.getClockSlew(arc.get_source_pin(), analysis_type, input_trans_type);
+  if (_path_query.isSequentialClockPin(arc.get_source_pin(_database.strings()))) {
+    output_slew_input = _path_query.getClockSlew(arc.get_source_pin(_database.strings()), analysis_type, input_trans_type);
   }
   auto dc_result = _delay.arcDelay(arc, analysis_type, input_trans_type, output_trans_type, input_slew, output_slew_input);
   if (!dc_result.has_value()) {

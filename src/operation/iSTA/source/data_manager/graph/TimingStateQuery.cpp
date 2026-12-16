@@ -37,11 +37,11 @@ bool TimingStateQuery::isDisableArc(Arc& arc)
 bool TimingStateQuery::shouldStopDataPropagation(Arc& arc)
 {
   if (arc.get_type() == ArcType::kNet)
-    return isSequentialClockPin(arc.get_sink_pin());
-  const auto* cell_arc = arc.libertyArcId() ? _database.liberty().findCellArc(*arc.libertyArcId()) : nullptr;
+    return isSequentialClockPin(arc.get_sink_pin(_database.strings()));
+  const auto* cell_arc = arc.libertyArcId(_database.strings()) ? _database.liberty().findCellArcView(*arc.libertyArcId(_database.strings())) : nullptr;
   if (cell_arc == nullptr || !cell_arc->get_is_latch_data_arc())
     return false;
-  const auto& instance = _database.network().instances().at(arc.get_owner_name());
+  const auto& instance = _database.network().instances().at(arc.get_owner_name(_database.strings()));
   const auto& enable = instance.get_clock_pin_name();
   const auto value = _database.graph().simValues().value(enable);
   // The static simulator already excludes a closed enable via Liberty's
@@ -61,14 +61,14 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
                                                                     TransType output_trans_type, double data_arc_delay)
 {
   const double source_arrival = source_path_state.get_arrival();
-  if (arc.get_type() != ArcType::kCell || !arc.libertyArcId()) {
+  if (arc.get_type() != ArcType::kCell || !arc.libertyArcId(_database.strings())) {
     return source_arrival;
   }
-  const auto* cell_arc = _database.liberty().findCellArc(*arc.libertyArcId());
+  const auto* cell_arc = _database.liberty().findCellArcView(*arc.libertyArcId(_database.strings()));
   if (cell_arc == nullptr || !cell_arc->get_is_latch_data_arc()) {
     return source_arrival;
   }
-  auto inst_it = _database.network().instances().find(arc.get_owner_name());
+  auto inst_it = _database.network().instances().find(arc.get_owner_name(_database.strings()));
   if (inst_it == _database.network().instances().end()) {
     return source_arrival;
   }
@@ -198,7 +198,7 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
   if (seeded && _database.graph().simValues().allowsTransition(enable, open_local_trans) && outgoing != _database.graph().outgoingArcs().end()) {
     for (const auto index : outgoing->second) {
       auto& clock_arc = _database.graph().arcs()[index];
-      if (!clock_arc.get_is_clock_arc() || isDisableArc(clock_arc) || clock_arc.get_sink_pin() != arc.get_sink_pin()) {
+      if (!clock_arc.get_is_clock_arc() || isDisableArc(clock_arc) || clock_arc.get_sink_pin(_database.strings()) != arc.get_sink_pin(_database.strings())) {
         continue;
       }
       const auto outputs = getOutputTransTypeList(clock_arc, analysis_type, open_local_trans);
@@ -225,10 +225,10 @@ bool TimingStateQuery::isSequentialClockPin(const std::string& pin_name)
 {
   Database& database = _database;
   Pin& pin = database.network().pins()[pin_name];
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   return instance.get_is_sequential() && pin_name == instance.get_clock_pin_name();
 }
 
@@ -643,7 +643,7 @@ double TimingStateQuery::getArcDelay(Arc& arc, AnalysisType analysis_type, Trans
 double TimingStateQuery::getDataArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type)
 {
   return deratedDelay(getArcDelay(arc, analysis_type, input_trans_type, output_trans_type), analysis_type, false, output_trans_type,
-                      arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell, arc.get_source_pin());
+                      arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell, arc.get_source_pin(_database.strings()));
 }
 
 DerateContext TimingStateQuery::derateContext(const std::string& pin_name) const
@@ -653,10 +653,10 @@ DerateContext TimingStateQuery::derateContext(const std::string& pin_name) const
   const auto pin = network.pins().find(pin_name);
   if (pin == network.pins().end())
     return context;
-  context.net = pin->second.get_net_name();
+  context.net = pin->second.get_net_name(network.strings());
   if (pin->second.get_is_port())
     return context;
-  context.instance = pin->second.get_instance_name();
+  context.instance = pin->second.get_instance_name(network.strings());
   const auto instance = network.instances().find(std::string(context.instance));
   if (instance != network.instances().end()) {
     const auto& cells = _database.liberty().get_cell_map();
@@ -677,7 +677,7 @@ double TimingStateQuery::maxDataArcDelay(Arc& arc)
 {
   const auto kind = arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell;
   const auto& derates = _database.sdc().timingDerates();
-  const auto context = derateContext(arc.get_source_pin());
+  const auto context = derateContext(arc.get_source_pin(_database.strings()));
   const bool rc_failed = arc.rcFailed(AnalysisType::kMax, TransType::kRise) || arc.rcFailed(AnalysisType::kMax, TransType::kFall);
   if (!rc_failed && derates.factor(AnalysisType::kMax, false, TransType::kRise, kind, context) == 1.
       && derates.factor(AnalysisType::kMax, false, TransType::kFall, kind, context) == 1.)
@@ -822,10 +822,10 @@ bool TimingStateQuery::isRegisterEndPoint(const std::string& end_point)
 {
   Database& database = _database;
   Pin& pin = database.network().pins()[end_point];
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   return instance.get_is_sequential() && hasClockPoint(instance.get_clock_pin_name()) && end_point == instance.get_data_pin_name();
 }
 
@@ -835,10 +835,10 @@ bool TimingStateQuery::isTimingCheckEndPoint(const std::string& end_point)
     return true;
   Database& database = _database;
   Pin& pin = database.network().pins()[end_point];
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   if (!instance.get_is_sequential() || !hasClockPoint(instance.get_clock_pin_name())) {
     return false;
   }

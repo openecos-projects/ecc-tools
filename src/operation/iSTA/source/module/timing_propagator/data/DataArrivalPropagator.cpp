@@ -155,7 +155,7 @@ void DataArrivalPropagator::propagateArrivalArc(std::size_t arc_idx)
     if (_path_query.isFinite(candidate_arrival)
         && (!_path_query.isFinite(sink_point.get_arrival()) || candidate_arrival > sink_point.get_arrival() + kEpsilon)) {
       sink_point.set_arrival(candidate_arrival);
-      sink_point.set_predecessor(arc.get_source_pin());
+      sink_point.set_predecessor(arc.get_source_pin(_database.strings()));
       sink_point.set_predecessor_arc_idx(arc_idx);
       sink_point.set_launch_time(source_point.get_launch_time());
       sink_point.setLaunchClock(source_point.launchClock());
@@ -180,11 +180,11 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
     return;
   }
   Arc& arc = database.graph().arcs()[arc_idx];
-  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(), input_trans_type, arc.get_type() == ArcType::kNet)) {
+  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(database.strings()), input_trans_type, arc.get_type() == ArcType::kNet)) {
     return;
   }
   for (TransType output_trans_type : _path_query.getOutputTransTypeList(arc, analysis_type, input_trans_type)) {
-    if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(), output_trans_type, arc.get_type() == ArcType::kCell)) {
+    if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(_database.strings()), output_trans_type, arc.get_type() == ArcType::kCell)) {
       continue;
     }
     propagatePathStateArc(arc_idx, analysis_type, source_type, input_trans_type, output_trans_type);
@@ -199,8 +199,8 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
   if (_path_query.isDisableArc(arc)) {
     return;
   }
-  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(), input_trans_type, arc.get_type() == ArcType::kNet)
-      || !allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(), output_trans_type, arc.get_type() == ArcType::kCell)) {
+  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(database.strings()), input_trans_type, arc.get_type() == ArcType::kNet)
+      || !allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(database.strings()), output_trans_type, arc.get_type() == ArcType::kCell)) {
     return;
   }
   TimingPoint& source_point = database.graph().sourcePoint(arc);
@@ -219,7 +219,7 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
       continue;
     }
     if (source_path_state.get_is_clock_source_path() && arc.get_type() == ArcType::kNet
-        && !database.sdc().clockAllowsNetArc(database.network(), source_path_state.get_clock_name(), arc.get_source_pin(), arc.get_sink_pin()))
+        && !database.sdc().clockAllowsNetArc(database.network(), source_path_state.get_clock_name(), arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))
       continue;
     if (!shared_arc_delay)
       shared_arc_delay = _path_query.getDataArcDelay(arc, analysis_type, input_trans_type, output_trans_type);
@@ -230,8 +230,8 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
     }
     double candidate_arrival = _path_query.roundTime(*launch_arrival + arc_delay);
     const std::vector<int32_t> exception_state_list = ExceptionMatcher(database.sdc(), database.network())
-                                                          .advanceState(_through_index, source_path_state.get_exception_state_list(), arc.get_sink_pin(),
-                                                                        output_trans_type, arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
+                                                          .advanceState(_through_index, source_path_state.get_exception_state_list(), arc.get_sink_pin(_database.strings()),
+                                                                        output_trans_type, arc.get_type() == ArcType::kNet ? arc.get_source_pin(_database.strings()) : "");
     const std::string path_state_tag
         = ExceptionMatcher(database.sdc(), database.network())
               .makePathStateTag(source_path_state.get_clock_name(), source_path_state.get_launch_clock_trans_type(), exception_state_list,
@@ -244,7 +244,7 @@ void DataArrivalPropagator::propagatePathStateArc(std::size_t arc_idx, AnalysisT
       sink_path_state.set_arrival(candidate_arrival);
       sink_path_state.set_slew(_path_query.getDataSlew(sink_point, analysis_type, output_trans_type));
       sink_path_state.set_start_point(source_path_state.get_start_point());
-      sink_path_state.set_predecessor(arc.get_source_pin());
+      sink_path_state.set_predecessor(arc.get_source_pin(_database.strings()));
       sink_path_state.set_predecessor_arc_idx(arc_idx);
       sink_path_state.set_predecessor_arc_delay(arc_delay);
       sink_path_state.set_launch_time(source_path_state.get_launch_time());

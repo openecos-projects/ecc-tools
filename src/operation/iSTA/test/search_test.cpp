@@ -30,8 +30,8 @@ void testCaptureClocks()
   ff.set_is_sequential(true);
   ff.set_clock_pin_name("ff:CK");
   ff.set_data_pin_name(endpoint);
-  db.network().pins()[endpoint].set_instance_name("ff");
-  db.network().pins()["ff:CK"].set_instance_name("ff");
+  db.network().pins()[endpoint].set_instance_name(db.strings(), "ff");
+  db.network().pins()["ff:CK"].set_instance_name(db.strings(), "ff");
   db.network().pins()["in"].set_is_port(true);
   auto& ck = db.graph().points()["ff:CK"];
   ck.set_is_clock_point(true);

@@ -59,7 +59,7 @@ class PathStatePruning
                 return false;
             }
         } else {
-          const auto instance = _database.network().instances().find(pin.get_instance_name());
+          const auto instance = _database.network().instances().find(pin.get_instance_name(_database.strings()));
           if (instance != _database.network().instances().end())
             for (const auto& arc : instance->second.get_check_arc_list()) {
               const auto type = arc.get_check_type();

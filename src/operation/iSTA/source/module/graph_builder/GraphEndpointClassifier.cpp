@@ -51,20 +51,20 @@ bool GraphEndpointClassifier::isStartPoint(const std::string& pin_name, Pin& pin
 bool GraphEndpointClassifier::isRegisterClockStartPoint(const std::string& pin_name, Pin& pin)
 {
   Database& database = _database;
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   return instance.get_is_sequential() && !instance.get_is_clock_gating() && pin_name == instance.get_clock_pin_name();
 }
 
 bool GraphEndpointClassifier::isClockPin(const std::string& pin_name, Pin& pin)
 {
   Database& database = _database;
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  return pin_name == database.network().instances()[pin.get_instance_name()].get_clock_pin_name();
+  return pin_name == database.network().instances()[pin.get_instance_name(database.strings())].get_clock_pin_name();
 }
 
 bool GraphEndpointClassifier::isClockSource(const std::string& pin_name)
@@ -100,10 +100,10 @@ bool GraphEndpointClassifier::isEndPoint(const std::string& pin_name, Pin& pin)
 bool GraphEndpointClassifier::isTimingCheckEndPoint(const std::string& pin_name, Pin& pin)
 {
   Database& database = _database;
-  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name()) == 0) {
+  if (pin.get_is_port() || database.network().instances().count(pin.get_instance_name(database.strings())) == 0) {
     return false;
   }
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   for (TimingCheckArc& timing_check_arc : instance.get_check_arc_list()) {
     if (timing_check_arc.get_data_port() == pin_name) {
       return true;

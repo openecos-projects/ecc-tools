@@ -4,10 +4,13 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "network/HierarchyPin.hpp"
@@ -33,6 +36,18 @@ struct NetSegment
 class Network
 {
  public:
+  Network() = default;
+  explicit Network(std::shared_ptr<StringTable> strings) : _strings(std::move(strings))
+  {
+    if (!_strings)
+      throw std::invalid_argument("iSTA network requires name storage");
+  }
+
+  // Copies retain the immutable name entries through shared ownership. Pin
+  // values themselves remain independent; interning only ever appends names.
+  StringTable& strings() { return *_strings; }
+  const StringTable& strings() const { return *_strings; }
+  const std::shared_ptr<StringTable>& stringStorage() const { return _strings; }
   std::string& name() { return _name; }
   const std::string& name() const { return _name; }
   std::map<std::string, Instance>& instances() { return _instances; }
@@ -66,6 +81,7 @@ class Network
   std::vector<std::string> hierarchyDrivers(const std::string& name) const;
 
  private:
+  std::shared_ptr<StringTable> _strings = std::make_shared<StringTable>();
   std::map<std::string, NetSegment> _net_segments;
   std::unordered_map<std::string, std::string> _net_query_names;
   std::unordered_map<std::string, std::vector<std::string>> _pin_nets;

@@ -71,8 +71,8 @@ std::uint64_t structureSignature(const Database& database)
   for (const auto& [name, pin] : network.pins()) {
     mixString(hash, name);
     mixValue(hash, static_cast<std::uint8_t>(pin.get_direction()));
-    mixString(hash, pin.get_instance_name());
-    mixString(hash, pin.get_net_name());
+    mixString(hash, pin.get_instance_name(database.strings()));
+    mixString(hash, pin.get_net_name(database.strings()));
     mixValue(hash, static_cast<std::uint8_t>(pin.get_is_port()));
   }
 
@@ -126,7 +126,7 @@ void TimingAnalyzer::prepareStructure()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kStructuralPreparation);
   _delay.clear();
-  _database.graph() = Graph{};
+  _database.graph() = Graph(_database.network().stringStorage());
   GraphBuilder(_database).build();
   _database.graph().setStructureSignature(structureSignature(_database));
   StructuralTimingStateBuilder::build(_database, _delay);
@@ -139,7 +139,7 @@ void TimingAnalyzer::analyze(bool reuse_structure)
   Database& database = _database;
   _delay.clear();
   if (!reuse_structure) {
-    database.graph() = Graph{};
+    database.graph() = Graph(database.network().stringStorage());
   } else {
     database.graph().clearTiming();
   }
@@ -150,7 +150,7 @@ void TimingAnalyzer::analyze(bool reuse_structure)
   database.clockChecks().clear();
   const bool can_reuse_structure = reuse_structure && isStructureCurrent();
   if (!can_reuse_structure) {
-    database.graph() = Graph{};
+    database.graph() = Graph(database.network().stringStorage());
     GraphBuilder(database).build();
     database.graph().setStructureSignature(structureSignature(database));
   }

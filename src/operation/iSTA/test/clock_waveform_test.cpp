@@ -19,10 +19,10 @@ int main()
         Config config;
         for (const auto* name : {"in", "out"}) {
           auto& pin = db.network().pins()[name];
-          pin.set_full_name(name);
-          pin.set_pin_name(name);
+          pin.set_full_name(db.strings(), name);
+          pin.set_pin_name(db.strings(), name);
           pin.set_is_port(true);
-          pin.set_net_name("wire");
+          pin.set_net_name(db.strings(), "wire");
           pin.set_direction(std::string(name) == "in" ? PinDirection::kInput : PinDirection::kOutput);
         }
         auto& net = db.network().nets()["wire"];

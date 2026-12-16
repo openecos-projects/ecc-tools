@@ -146,10 +146,10 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
       auto found = frontiers.find(&sink);
       if (found != frontiers.end()) {
         for (auto input : {TransType::kRise, TransType::kFall}) {
-          if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_source_pin(), input, arc.get_type() == ArcType::kNet))
+          if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_source_pin(_database.strings()), input, arc.get_type() == ArcType::kNet))
             continue;
           for (auto output : _query.getOutputTransTypeList(arc, AnalysisType::kMax, input)) {
-            if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_sink_pin(), output, arc.get_type() == ArcType::kCell))
+            if (!allowsTransition(_database.network(), _database.graph().simValues(), arc.get_sink_pin(_database.strings()), output, arc.get_type() == ArcType::kCell))
               continue;
             const double delay = _query.getDataArcDelay(arc, AnalysisType::kMax, input, output);
             for (const auto& [source, edges] : mode->second) {
@@ -166,10 +166,10 @@ void RequiredPropagator::propagateCaptureRequired(double required_time)
                 if (!visited.insert(group).second)
                   continue;
                 if (state.get_is_clock_source_path() && arc.get_type() == ArcType::kNet
-                    && !_database.sdc().clockAllowsNetArc(_database.network(), state.get_clock_name(), arc.get_source_pin(), arc.get_sink_pin()))
+                    && !_database.sdc().clockAllowsNetArc(_database.network(), state.get_clock_name(), arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))
                   continue;
-                const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(), output,
-                                                           arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
+                const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(_database.strings()), output,
+                                                           arc.get_type() == ArcType::kNet ? arc.get_source_pin(_database.strings()) : "");
                 const auto candidates = sink_edge->second.find(_query.pathStateGroup(state, &progress));
                 if (candidates == sink_edge->second.end())
                   continue;
@@ -285,10 +285,10 @@ void RequiredPropagator::propagateRequiredArc(Arc& arc)
         const double delay = _query.getDataArcDelay(arc, AnalysisType::kMax, input_edge, output_edge);
         for (auto& [tag, state] : states) {
           if (state.get_is_clock_source_path() && arc.get_type() == ArcType::kNet
-              && !database.sdc().clockAllowsNetArc(database.network(), state.get_clock_name(), arc.get_source_pin(), arc.get_sink_pin()))
+              && !database.sdc().clockAllowsNetArc(database.network(), state.get_clock_name(), arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))
             continue;
-          const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(), output_edge,
-                                                     arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
+          const auto progress = matcher.advanceState(_through_index, state.get_exception_state_list(), arc.get_sink_pin(_database.strings()), output_edge,
+                                                     arc.get_type() == ArcType::kNet ? arc.get_source_pin(_database.strings()) : "");
           const auto target_tag = matcher.makePathStateTag(state.get_clock_name(), state.get_launch_clock_trans_type(), progress,
                                                            state.get_is_clock_source_path(), state.crprPathTag(), state.get_launch_clock_edge_index());
           const auto target = sink_edge->second.find(target_tag);

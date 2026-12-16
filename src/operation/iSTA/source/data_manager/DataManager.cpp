@@ -36,6 +36,13 @@
 
 namespace ista {
 
+StringTable& Pin::sessionStrings()
+{
+  if (!DataManager::isInitialized())
+    throw std::logic_error("Pin name access without a table requires an active iSTA session");
+  return STADM.getStringTable();
+}
+
 // public
 
 void DataManager::initInst()

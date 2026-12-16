@@ -40,7 +40,7 @@ bool RcTreeAnalyzer::hasDisabledDriver(const std::string& name, const std::strin
          && std::any_of(drivers.begin(), drivers.end(), [&](const auto& pin) { return pin != source && _database.graph().simValues().isDriverDisabled(pin); });
 }
 
-double RcTreeAnalyzer::balancedDelay(ParasiticNet& net, const std::string& source, std::string& sink, AnalysisType analysis, TransType edge)
+double RcTreeAnalyzer::balancedDelay(ParasiticNet& net, const std::string& source, const std::string& sink, AnalysisType analysis, TransType edge)
 {
   auto [entry, inserted] = _balanced_models.try_emplace({net.get_net_name(), source});
   auto& model = entry->second;
@@ -116,13 +116,13 @@ double RcTreeAnalyzer::totalResistance(ParasiticNet& parasitic_net)
   return resistance;
 }
 
-double RcTreeAnalyzer::nodeCapacitance(ParasiticNet& parasitic_net, std::string& pin_name)
+double RcTreeAnalyzer::nodeCapacitance(ParasiticNet& parasitic_net, const std::string& pin_name)
 {
   const auto key = nodeName(parasitic_net, pin_name);
   return key.empty() ? parasitic_net.get_lumped_capacitance() : parasitic_net.get_node_map().at(key).get_capacitance();
 }
 
-double RcTreeAnalyzer::nodeLoad(ParasiticNet& parasitic_net, std::string& node_name, AnalysisType analysis_type, TransType trans_type)
+double RcTreeAnalyzer::nodeLoad(ParasiticNet& parasitic_net, const std::string& node_name, AnalysisType analysis_type, TransType trans_type)
 {
   Database& database = _database;
   double node_load = 0.0;
@@ -182,7 +182,7 @@ std::optional<double> RcTreeAnalyzer::impulse(const std::string& net, AnalysisTy
   return std::nullopt;
 }
 
-void RcTreeAnalyzer::analyze(ParasiticNet& net, std::string& root, AnalysisType analysis, TransType trans)
+void RcTreeAnalyzer::analyze(ParasiticNet& net, const std::string& root, AnalysisType analysis, TransType trans)
 {
   auto& values = _timing[net.get_net_name()][analysis][trans];
   if (values.root == root && !root.empty())
@@ -258,7 +258,7 @@ std::string RcTreeAnalyzer::nodeName(ParasiticNet& parasitic_net, const std::str
   return "";
 }
 
-std::string RcTreeAnalyzer::pinName(std::string& node_name)
+std::string RcTreeAnalyzer::pinName(const std::string& node_name)
 {
   Database& database = _database;
   if (database.network().pins().count(node_name) > 0) {
@@ -314,7 +314,7 @@ RcTreeAnalyzer::RcTree& RcTreeAnalyzer::rootedTree(ParasiticNet& net, const std:
   return tree;
 }
 
-void RcTreeAnalyzer::buildTree(ParasiticNet& net, std::string& root, AnalysisType analysis, TransType trans, std::vector<std::string>& names,
+void RcTreeAnalyzer::buildTree(ParasiticNet& net, const std::string& root, AnalysisType analysis, TransType trans, std::vector<std::string>& names,
                                std::vector<int32_t>& parents, std::vector<double>& resistances, std::vector<double>& capacitances)
 {
   auto& tree = rootedTree(net, root);

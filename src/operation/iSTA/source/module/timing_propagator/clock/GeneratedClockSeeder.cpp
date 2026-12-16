@@ -95,9 +95,9 @@ bool GeneratedClockSeeder::seedFromMaster(ClockSource& clock, const TimingClock&
     if (!database.network().hierarchyPins().contains(master_source))
       return true;
     const auto& boundary = database.network().checkedHierarchyPin(master_source);
-    return database.network().crossesHierarchyPin(boundary, arc.get_source_pin(), arc.get_sink_pin())
-           && database.sdc().clockAllowsNetArc(database.network(), master_name, arc.get_source_pin(), arc.get_sink_pin(),
-                                               database.network().hierarchyCrossingPosition(boundary, arc.get_source_pin(), arc.get_sink_pin()));
+    return database.network().crossesHierarchyPin(boundary, arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings()))
+           && database.sdc().clockAllowsNetArc(database.network(), master_name, arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings()),
+                                               database.network().hierarchyCrossingPosition(boundary, arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())));
   };
   auto isMasterSeed = [&](GraphVertex& vertex) {
     const std::string& pin = vertex.get_pin_name();
@@ -125,8 +125,8 @@ bool GeneratedClockSeeder::seedFromMaster(ClockSource& clock, const TimingClock&
         if (target.empty()) {
           if (source_path_arcs.contains(arc_idx))
             return true;
-        } else if (database.network().hierarchyCrossingPosition(database.network().checkedHierarchyPin(target), pin, arc.get_sink_pin())
-                   >= database.network().hierarchyCrossingPosition(database.network().checkedHierarchyPin(master_source), pin, arc.get_sink_pin()))
+        } else if (database.network().hierarchyCrossingPosition(database.network().checkedHierarchyPin(target), pin, arc.get_sink_pin(_database.strings()))
+                   >= database.network().hierarchyCrossingPosition(database.network().checkedHierarchyPin(master_source), pin, arc.get_sink_pin(_database.strings())))
           return true;
       }
       return false;
@@ -152,7 +152,7 @@ bool GeneratedClockSeeder::seedFromMaster(ClockSource& clock, const TimingClock&
       if (_clock_arc_propagator.isDisableArc(arc) || (combinational && arc.get_is_clock_arc()))
         continue;
       if (database.network().hierarchyPins().contains(master_source)
-          && database.sdc().matchesClockSource(database.network(), master_source, arc.get_source_pin()) && !validSourceArc(arc))
+          && database.sdc().matchesClockSource(database.network(), master_source, arc.get_source_pin(_database.strings())) && !validSourceArc(arc))
         continue;
       source_path_arcs.insert(arc_idx);
       pin_queue.push(arc.get_source_vertex_idx());

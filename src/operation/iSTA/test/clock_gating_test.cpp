@@ -37,9 +37,9 @@ Database design(bool high, bool invert_clock, bool invert_output)
   for (const auto& name : {"gate:C", "gate:E", "gate:Y", "ff:CK"}) {
     const std::string full = name;
     auto& pin = db.network().pins()[full];
-    pin.set_full_name(full);
-    pin.set_instance_name(full.substr(0, full.find(':')));
-    pin.set_pin_name(full.substr(full.find(':') + 1));
+    pin.set_full_name(db.strings(), full);
+    pin.set_instance_name(db.strings(), full.substr(0, full.find(':')));
+    pin.set_pin_name(db.strings(), full.substr(full.find(':') + 1));
     db.graph().points()[full];
   }
   db.network().pins()["in"].set_is_port(true);
@@ -63,8 +63,8 @@ Database design(bool high, bool invert_clock, bool invert_output)
   output.set_function_expression(expression);
   auto arc = [&](const char* from, const char* to, ArcType type) {
     Arc a;
-    a.set_source_pin(from);
-    a.set_sink_pin(to);
+    a.set_source_pin(db.strings(), from);
+    a.set_sink_pin(db.strings(), to);
     a.set_type(type);
     auto i = db.graph().arcs().size();
     db.graph().arcs().push_back(a);
@@ -421,9 +421,9 @@ int main()
 
       auto add_pin = [&](const std::string& name, const std::string& instance, const std::string& port, PinDirection direction, bool is_port) {
         auto& pin = latch_db.network().pins()[name];
-        pin.set_full_name(name);
-        pin.set_pin_name(port);
-        pin.set_instance_name(instance);
+        pin.set_full_name(latch_db.strings(), name);
+        pin.set_pin_name(latch_db.strings(), port);
+        pin.set_instance_name(latch_db.strings(), instance);
         pin.set_is_port(is_port);
         pin.set_direction(direction);
         if (!instance.empty()) {
@@ -435,7 +435,7 @@ int main()
         net.set_net_name(name);
         net.set_pin_name_list(std::move(pins));
         for (const auto& pin : net.get_pin_name_list()) {
-          latch_db.network().pins().at(pin).set_net_name(name);
+          latch_db.network().pins().at(pin).set_net_name(latch_db.strings(), name);
         }
       };
       auto make_arc = [](const std::string& src, const std::string& dst, double delay, bool is_clock, TransType trigger, bool is_latch_data) {
@@ -800,7 +800,7 @@ int main()
       TimingStateQuery query(latch_db);
       auto find_arc = [&](const std::string& source) -> Arc& {
         for (auto& arc : latch_db.graph().arcs()) {
-          if (arc.get_source_pin() == source && arc.get_sink_pin() == "latch:Q") {
+          if (arc.get_source_pin(latch_db.strings()) == source && arc.get_sink_pin(latch_db.strings()) == "latch:Q") {
             return arc;
           }
         }

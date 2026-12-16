@@ -103,15 +103,15 @@ int main()
   buffer.get_pin_name_list() = {"root"};
   auto& root_pin = database.network().pins()["root"];
   root_pin.set_is_port(false);
-  root_pin.set_instance_name("buffer");
-  root_pin.set_net_name("leaves");
+  root_pin.set_instance_name(graph.strings(), "buffer");
+  root_pin.set_net_name(graph.strings(), "leaves");
   root_pin.set_direction(PinDirection::kOutput);
   auto& net = database.network().nets()["leaves"];
   net.get_load_pin_list() = {"launch", "capture"};
   for (const auto* name : {"launch", "capture"}) {
     auto& pin = database.network().pins()[name];
     pin.set_is_port(false);
-    pin.set_instance_name(name);
+    pin.set_instance_name(database.strings(), name);
     auto& instance = database.network().instances()[name];
     instance.set_is_sequential(true);
     instance.set_clock_pin_name(name);

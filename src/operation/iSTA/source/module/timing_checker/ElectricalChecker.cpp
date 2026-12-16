@@ -47,15 +47,15 @@ std::optional<double> ElectricalChecker::limit(ElectricalRule rule, const Pin& p
   auto& db = _database;
   LibertyCell* cell = nullptr;
   std::string lib_pin;
-  const auto instance = db.network().instances().find(pin.get_instance_name());
+  const auto instance = db.network().instances().find(pin.get_instance_name(db.strings()));
   if (!pin.get_is_port() && instance != db.network().instances().end()) {
     const auto found = db.liberty().get_cell_map().find(instance->second.get_cell_name());
     if (found != db.liberty().get_cell_map().end()) {
       cell = &found->second;
-      lib_pin = cell->get_library_name() + "/" + found->first + "/" + pin.get_pin_name();
+      lib_pin = cell->get_library_name() + "/" + found->first + "/" + pin.get_pin_name(_database.strings());
     }
   }
-  auto result = db.sdc().electricalLimits().limit(rule, pin.get_full_name(), pin.get_is_port(), lib_pin, clock, clock_path, edge);
+  auto result = db.sdc().electricalLimits().limit(rule, pin.get_full_name(db.strings()), pin.get_is_port(), lib_pin, clock, clock_path, edge);
   if (rule == ElectricalRule::kTransition && result && cell) {
     // SDC transition limits use the main library's trip points. The stored
     // waveform and the cell's Liberty limit use the receiving pin's basis.
@@ -63,11 +63,11 @@ std::optional<double> ElectricalChecker::limit(ElectricalRule rule, const Pin& p
     if (std::isfinite(main_range) && main_range > 0. && std::isfinite(pin_range) && pin_range > 0.)
       *result *= pin_range / main_range;
   }
-  if (!db.sdc().electricalLimits().forcedLimit(rule, pin.get_full_name(), pin.get_is_port()))
+  if (!db.sdc().electricalLimits().forcedLimit(rule, pin.get_full_name(db.strings()), pin.get_is_port()))
     if (const auto* port = db.network().libertyPort(db.liberty(), pin))
       restrictLimit(result, rule == ElectricalRule::kTransition ? port->get_max_transition() : port->get_max_capacitance());
-  if (pin.get_is_port() && !db.sdc().electricalLimits().forcedLimit(rule, pin.get_full_name(), true))
-    for (const auto& [driver_cell, output] : db.sdc().drivingCellPorts(db.liberty(), pin.get_full_name())) {
+  if (pin.get_is_port() && !db.sdc().electricalLimits().forcedLimit(rule, pin.get_full_name(db.strings()), true))
+    for (const auto& [driver_cell, output] : db.sdc().drivingCellPorts(db.liberty(), pin.get_full_name(db.strings()))) {
       auto inherited = rule == ElectricalRule::kTransition ? output->get_max_transition() : output->get_max_capacitance();
       if (inherited && rule == ElectricalRule::kTransition) {
         const double main_range = slewRange(db.liberty(), edge), drive_range = slewRange(*driver_cell, edge);
@@ -87,7 +87,7 @@ std::vector<ElectricalCheck> ElectricalChecker::check()
                     std::optional<double> maximum) {
     if (!maximum || !std::isfinite(*maximum) || !std::isfinite(actual))
       return;
-    ElectricalCheck check{rule, pin.get_full_name(), pin.get_net_name(), clock, analysis, edge, clock_path, actual, *maximum};
+    ElectricalCheck check{rule, pin.get_full_name(_database.strings()), pin.get_net_name(_database.strings()), clock, analysis, edge, clock_path, actual, *maximum};
     const auto key = std::make_pair(rule, check.pin);
     const auto previous = worst.find(key);
     if (previous == worst.end() || check.slack() < previous->second.slack())
@@ -97,7 +97,7 @@ std::vector<ElectricalCheck> ElectricalChecker::check()
   // for the single reported transition slack of the physical pin.
   for (auto& vertex : db.graph().vertices()) {
     const auto& pin = db.network().pins().at(vertex.get_pin_name());
-    if (isIdealClockPin(db, pin.get_full_name()))
+    if (isIdealClockPin(db, pin.get_full_name(_database.strings())))
       continue;
     auto& point = vertex.get_timing_point();
     for (const auto& [analysis, edges] : point.get_data_slew_map())
@@ -131,7 +131,7 @@ std::vector<ElectricalCheck> ElectricalChecker::check()
             auto maximum = limit(ElectricalRule::kCapacitance, pin, clock, clock_path, edge);
             // A limit on a load pin or output port constrains the total net
             // capacitance seen by its driver, including pin and wire loads.
-            if (!db.sdc().electricalLimits().forcedLimit(ElectricalRule::kCapacitance, pin.get_full_name(), pin.get_is_port()))
+            if (!db.sdc().electricalLimits().forcedLimit(ElectricalRule::kCapacitance, pin.get_full_name(_database.strings()), pin.get_is_port()))
               for (const auto& load : net.get_load_pin_list())
                 restrictLimit(maximum, limit(ElectricalRule::kCapacitance, db.network().pins().at(load), clock, clock_path, edge));
             record(ElectricalRule::kCapacitance, pin, clock, clock_path, analysis, edge, capacitance, maximum);

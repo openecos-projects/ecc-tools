@@ -121,7 +121,7 @@ void PathSearcher::buildPathDiversionState(AnalysisType analysis_type, PathSourc
     return;
   }
   double arrival = _query.roundTime(*launch_arrival + diversion_arc_delay);
-  std::string predecessor = diversion_arc.get_source_pin();
+  std::string predecessor = diversion_arc.get_source_pin(database.strings());
   TimingPathState* current_path_state = updateDiversionPathState(path_pin_name_list[sink_idx], analysis_type, source_type, sink_trans_type, source_path_state,
                                                                  predecessor, diversion_arc_idx, diversion_arc_delay, input_trans_type, arrival);
   if (current_path_state == nullptr) {

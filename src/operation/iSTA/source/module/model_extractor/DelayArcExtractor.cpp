@@ -30,10 +30,10 @@ class DelayArcCandidate
   DelayArcCandidate() = default;
   ~DelayArcCandidate() = default;
   // getter
-  std::string& get_source_port() { return _source_port; }
-  std::string& get_sink_port() { return _sink_port; }
-  std::string& get_timing_type() { return _timing_type; }
-  std::string& get_timing_sense() { return _timing_sense; }
+  const std::string& get_source_port() { return _source_port; }
+  const std::string& get_sink_port() { return _sink_port; }
+  const std::string& get_timing_type() { return _timing_type; }
+  const std::string& get_timing_sense() { return _timing_sense; }
   double get_rise_delay() const { return _rise_delay; }
   double get_fall_delay() const { return _fall_delay; }
   bool get_has_rise_delay() const { return _has_rise_delay; }
@@ -110,8 +110,8 @@ double DelayArcExtractor::getWorseDelay(double current_delay, double delay, bool
   return std::max(current_delay, delay);
 }
 
-void DelayArcExtractor::buildDelayArc(CharacterizedLibrary& tc_lib, std::string& source_port, std::string& sink_port, std::string& timing_type,
-                                      std::string& timing_sense, double rise_delay, double fall_delay, bool has_rise_delay, bool has_fall_delay)
+void DelayArcExtractor::buildDelayArc(CharacterizedLibrary& tc_lib, const std::string& source_port, const std::string& sink_port, const std::string& timing_type,
+                                      const std::string& timing_sense, double rise_delay, double fall_delay, bool has_rise_delay, bool has_fall_delay)
 {
   if (source_port.empty() || sink_port.empty() || timing_type.empty() || (!has_rise_delay && !has_fall_delay)) {
     return;
@@ -155,7 +155,7 @@ TransType DelayArcExtractor::getRegisterClockTransType(TimingPath& timing_path)
 {
   Database& database = _database;
   Pin& pin = database.network().pins()[timing_path.get_start_point()];
-  Instance& instance = database.network().instances()[pin.get_instance_name()];
+  Instance& instance = database.network().instances()[pin.get_instance_name(database.strings())];
   if (instance.get_clock_to_q_arc().get_timing_arc_list().empty()) {
     return TransType::kRise;
   }

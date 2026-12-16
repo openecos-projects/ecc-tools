@@ -447,3 +447,7 @@ target_link_libraries(test_ista_sdc_derate_export PRIVATE ista_sdf_writer ista_s
 foreach(case delays fallback checks)
   add_test(NAME ista_sdc_derate_export_${case} COMMAND test_ista_sdc_derate_export ${case})
 endforeach()
+add_executable(test_ista_string_table EXCLUDE_FROM_ALL string_table_test.cpp)
+target_link_libraries(test_ista_string_table PRIVATE ista_data_manager)
+add_test(NAME ista_string_table COMMAND test_ista_string_table)
+set_tests_properties(ista_string_table PROPERTIES TIMEOUT 30)

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -50,8 +51,10 @@ class Graph
 {
  public:
   Graph() = default;
+  explicit Graph(std::shared_ptr<StringTable> strings) : _strings(std::move(strings)) {}
   Graph(const Graph& other)
-      : _structure_signature(other._structure_signature),
+      : _strings(other._strings),
+        _structure_signature(other._structure_signature),
         _sim_values(other._sim_values),
         _vertices(other._vertices),
         _vertex_order(other._vertex_order),
@@ -87,6 +90,14 @@ class Graph
   Graph(Graph&&) noexcept = default;
   Graph& operator=(Graph&&) noexcept = default;
 
+  StringTable& strings() { return *_strings; }
+  const StringTable& strings() const { return *_strings; }
+  void bindStrings(const std::shared_ptr<StringTable>& strings)
+  {
+    if (_strings != strings && !_arcs.empty())
+      throw std::logic_error("cannot rebind names of a populated timing graph");
+    _strings = strings;
+  }
   SimValues& simValues() { return _sim_values; }
   const SimValues& simValues() const { return _sim_values; }
   std::uint64_t structureSignature() const { return _structure_signature; }
@@ -133,8 +144,8 @@ class Graph
     auto iter = _driver_points.find(pin_name);
     return iter == _driver_points.end() ? _points.at(pin_name) : iter->second;
   }
-  TimingPoint& sourcePoint(const Arc& arc) { return arc.get_type() == ArcType::kNet ? driverPoint(arc.get_source_pin()) : _points.at(arc.get_source_pin()); }
-  TimingPoint& sinkPoint(const Arc& arc) { return arc.get_type() == ArcType::kCell ? driverPoint(arc.get_sink_pin()) : _points.at(arc.get_sink_pin()); }
+  TimingPoint& sourcePoint(const Arc& arc) { return arc.get_type() == ArcType::kNet ? driverPoint(arc.get_source_pin(strings())) : _points.at(arc.get_source_pin(strings())); }
+  TimingPoint& sinkPoint(const Arc& arc) { return arc.get_type() == ArcType::kCell ? driverPoint(arc.get_sink_pin(strings())) : _points.at(arc.get_sink_pin(strings())); }
   const TimingPoint& driverPoint(const std::string& pin_name) const
   {
     auto iter = _driver_points.find(pin_name);
@@ -142,11 +153,11 @@ class Graph
   }
   const TimingPoint& sourcePoint(const Arc& arc) const
   {
-    return arc.get_type() == ArcType::kNet ? driverPoint(arc.get_source_pin()) : _points.at(arc.get_source_pin());
+    return arc.get_type() == ArcType::kNet ? driverPoint(arc.get_source_pin(strings())) : _points.at(arc.get_source_pin(strings()));
   }
   const TimingPoint& sinkPoint(const Arc& arc) const
   {
-    return arc.get_type() == ArcType::kCell ? driverPoint(arc.get_sink_pin()) : _points.at(arc.get_sink_pin());
+    return arc.get_type() == ArcType::kCell ? driverPoint(arc.get_sink_pin(strings())) : _points.at(arc.get_sink_pin(strings()));
   }
 
   bool pathStatesPruned() const { return _path_states_pruned; }
@@ -180,6 +191,7 @@ class Graph
   }
 
  private:
+  std::shared_ptr<StringTable> _strings = std::make_shared<StringTable>();
   std::uint64_t _structure_signature = 0;
   SimValues _sim_values;
   std::vector<GraphVertex> _vertices;

@@ -41,7 +41,7 @@ class ModelExtractor
   void buildCharacterizedPort(CharacterizedLibrary& tc_lib, Pin& pin);
   double getPortCapacitance(Pin& pin);
   void extractClockArcs(CharacterizedLibrary& tc_lib);
-  void buildClockPathArc(CharacterizedLibrary& tc_lib, std::string& clock_port_name, std::string timing_type);
+  void buildClockPathArc(CharacterizedLibrary& tc_lib, const std::string& clock_port_name, std::string timing_type);
   double getDesignArea();
   Database& _database;
   PathChecker& _check;

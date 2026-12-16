@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "common/AnalysisType.hpp"
+#include "common/StringTable.hpp"
 #include "common/TransType.hpp"
 #include "graph/ArcType.hpp"
 #include "liberty/LibertyArcId.hpp"
@@ -35,6 +36,10 @@ class Arc
 {
  public:
   Arc() = default;
+  Arc(const Arc&) = default;
+  Arc& operator=(const Arc&) = default;
+  Arc(Arc&&) noexcept = default;
+  Arc& operator=(Arc&&) noexcept = default;
   ~Arc() = default;
   // getter
   bool rcFailed(AnalysisType mode, TransType edge) const { return _rc_failures.contains({mode, edge}); }
@@ -44,14 +49,20 @@ class Arc
   void clearRcFailures() { _rc_failures.clear(); }
   int32_t get_source_vertex_idx() const { return _source_vertex_idx; }
   int32_t get_sink_vertex_idx() const { return _sink_vertex_idx; }
-  std::string& get_arc_name() { return _arc_name; }
-  std::string& get_source_pin() { return _source_pin; }
-  const std::string& get_source_pin() const { return _source_pin; }
-  std::string& get_sink_pin() { return _sink_pin; }
-  const std::string& get_sink_pin() const { return _sink_pin; }
-  std::string& get_owner_name() { return _owner_name; }
-  std::string& get_library_source_port() { return _library_source_port; }
-  std::string& get_library_sink_port() { return _library_sink_port; }
+  std::string get_arc_name(const StringTable& strings) const
+  {
+    return _derive_arc_name ? get_owner_name(strings) + ":" + get_source_pin(strings) + "->" + get_sink_pin(strings) : strings.get(_arc_name);
+  }
+  const std::string& get_source_pin(const StringTable& strings) const { return strings.get(_source_pin); }
+  StringId get_source_pin_id() const { return _source_pin; }
+  const std::string& get_sink_pin(const StringTable& strings) const { return strings.get(_sink_pin); }
+  StringId get_sink_pin_id() const { return _sink_pin; }
+  const std::string& get_owner_name(const StringTable& strings) const { return strings.get(_owner_name); }
+  StringId get_owner_name_id() const { return _owner_name; }
+  const std::string& get_library_source_port(const StringTable& strings) const { return strings.get(_library_source_port); }
+  StringId get_library_source_port_id() const { return _library_source_port; }
+  const std::string& get_library_sink_port(const StringTable& strings) const { return strings.get(_library_sink_port); }
+  StringId get_library_sink_port_id() const { return _library_sink_port; }
   ArcType get_type() const { return _type; }
   double get_delay() const { return _delay; }
   double get_delay_max() const { return _delay_max; }
@@ -61,7 +72,12 @@ class Arc
   std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>& get_graph_delay_map() { return _graph_delay_map; }
   std::map<int32_t, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>>& get_timing_arc_delay_map() { return _timing_arc_delay_map; }
   std::map<TransType, TransType>& get_trans_type_map() { return _trans_type_map; }
-  const std::optional<LibertyArcId>& libertyArcId() const { return _liberty_arc_id; }
+  std::optional<LibertyArcView> libertyArcId(const StringTable& strings) const
+  {
+    if (!_liberty_arc_id)
+      return std::nullopt;
+    return LibertyArcView{strings.get(_liberty_arc_id->first), _liberty_arc_id->second};
+  }
   bool get_is_clock_arc() const { return _is_clock_arc; }
   bool get_is_disable_arc() const { return _is_disable_arc || _is_case_analysis_disable; }
   bool get_is_case_analysis_disable() const { return _is_case_analysis_disable; }
@@ -69,12 +85,17 @@ class Arc
   // setter
   void set_source_vertex_idx(int32_t idx) { _source_vertex_idx = idx; }
   void set_sink_vertex_idx(int32_t idx) { _sink_vertex_idx = idx; }
-  void set_arc_name(const std::string& arc_name) { _arc_name = arc_name; }
-  void set_source_pin(const std::string& source_pin) { _source_pin = source_pin; }
-  void set_sink_pin(const std::string& sink_pin) { _sink_pin = sink_pin; }
-  void set_owner_name(const std::string& owner_name) { _owner_name = owner_name; }
-  void set_library_source_port(const std::string& library_source_port) { _library_source_port = library_source_port; }
-  void set_library_sink_port(const std::string& library_sink_port) { _library_sink_port = library_sink_port; }
+  void set_arc_name(StringTable& strings, std::string_view arc_name)
+  {
+    _arc_name = strings.intern(arc_name);
+    _derive_arc_name = false;
+  }
+  void deriveArcName() { _derive_arc_name = true; _arc_name = {}; }
+  void set_source_pin(StringTable& strings, std::string_view source_pin) { _source_pin = strings.intern(source_pin); }
+  void set_sink_pin(StringTable& strings, std::string_view sink_pin) { _sink_pin = strings.intern(sink_pin); }
+  void set_owner_name(StringTable& strings, std::string_view owner_name) { _owner_name = strings.intern(owner_name); }
+  void set_library_source_port(StringTable& strings, std::string_view library_source_port) { _library_source_port = strings.intern(library_source_port); }
+  void set_library_sink_port(StringTable& strings, std::string_view library_sink_port) { _library_sink_port = strings.intern(library_sink_port); }
   void set_type(const ArcType& type) { _type = type; }
   void set_delay(const double delay) { _delay = delay; }
   void set_delay_max(const double delay_max) { _delay_max = delay_max; }
@@ -94,7 +115,13 @@ class Arc
     _timing_arc_delay_fallback_key_set.clear();
   }
   void set_trans_type_map(const std::map<TransType, TransType>& trans_type_map) { _trans_type_map = trans_type_map; }
-  void setLibertyArcId(std::optional<LibertyArcId> id) { _liberty_arc_id = std::move(id); }
+  void setLibertyArcId(StringTable& strings, std::optional<LibertyArcId> id)
+  {
+    if (id)
+      _liberty_arc_id = {strings.intern(id->cell), id->index};
+    else
+      _liberty_arc_id.reset();
+  }
   void set_is_clock_arc(const bool is_clock_arc) { _is_clock_arc = is_clock_arc; }
   void set_is_disable_arc(const bool is_disable_arc) { _is_disable_arc = is_disable_arc; }
   void set_is_case_analysis_disable(const bool value) { _is_case_analysis_disable = value; }
@@ -136,12 +163,12 @@ class Arc
   std::set<std::pair<AnalysisType, TransType>> _rc_failures;
   int32_t _source_vertex_idx = -1;
   int32_t _sink_vertex_idx = -1;
-  std::string _arc_name;
-  std::string _source_pin;
-  std::string _sink_pin;
-  std::string _owner_name;
-  std::string _library_source_port;
-  std::string _library_sink_port;
+  StringId _arc_name;
+  StringId _source_pin;
+  StringId _sink_pin;
+  StringId _owner_name;
+  StringId _library_source_port;
+  StringId _library_sink_port;
   ArcType _type = ArcType::kNone;
   double _delay = 1.0;
   double _delay_max = 1.0;
@@ -152,7 +179,8 @@ class Arc
   std::map<int32_t, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>> _timing_arc_delay_map;
   std::set<std::tuple<int32_t, AnalysisType, TransType, TransType>> _timing_arc_delay_fallback_key_set;
   std::map<TransType, TransType> _trans_type_map;
-  std::optional<LibertyArcId> _liberty_arc_id;
+  std::optional<std::pair<StringId, std::size_t>> _liberty_arc_id;
+  bool _derive_arc_name = false;
   bool _is_clock_arc = false;
   bool _is_disable_arc = false;
   bool _is_case_analysis_disable = false;

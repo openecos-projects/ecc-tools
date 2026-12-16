@@ -48,10 +48,10 @@ void addPin(const std::string& name, PinDirection direction, bool is_port)
   Pin& pin = database.network().pins()[name];
   pin.set_direction(direction);
   pin.set_is_port(is_port);
-  pin.set_pin_name(is_port ? name : name.substr(name.find(':') + 1));
-  pin.set_full_name(name);
+  pin.set_pin_name(database.strings(), is_port ? name : name.substr(name.find(':') + 1));
+  pin.set_full_name(database.strings(), name);
   if (!is_port) {
-    pin.set_instance_name("buffer");
+    pin.set_instance_name(database.strings(), "buffer");
     database.network().instances()["buffer"].get_pin_name_list().push_back(name);
   }
 }
@@ -63,7 +63,7 @@ void addNet(const std::string& name, const std::vector<std::string>& pins)
   net.set_net_name(name);
   net.set_pin_name_list(pins);
   for (const std::string& pin : pins) {
-    database.network().pins()[pin].set_net_name(name);
+    database.network().pins()[pin].set_net_name(database.strings(), name);
   }
 }
 
@@ -178,7 +178,7 @@ void checkMode(int32_t output_enable, bool clock_mode, bool constant_data = fals
   for (std::size_t index = 0; index < database.graph().arcs().size(); ++index) {
     auto& topology = connectivity.graph().arcs()[index];
     auto& full = database.graph().arcs()[index];
-    require(topology.get_arc_name() == full.get_arc_name() && topology.get_source_vertex_idx() == full.get_source_vertex_idx()
+    require(topology.get_arc_name(connectivity.strings()) == full.get_arc_name(connectivity.strings()) && topology.get_source_vertex_idx() == full.get_source_vertex_idx()
                 && topology.get_sink_vertex_idx() == full.get_sink_vertex_idx(),
             "full graph changed connectivity order or vertex bindings");
   }
@@ -193,12 +193,12 @@ void checkMode(int32_t output_enable, bool clock_mode, bool constant_data = fals
   bool has_output = false;
   for (Arc& arc : database.graph().arcs()) {
     require(!arc.get_is_loop_disable(), "bidirectional pin introduced a false loop");
-    require(arc.get_source_pin() != arc.get_sink_pin(), "bidirectional readback wire edge was inserted");
-    if (arc.get_source_pin() == "external" && arc.get_sink_pin() == "buffer:contact") {
+    require(arc.get_source_pin(connectivity.strings()) != arc.get_sink_pin(connectivity.strings()), "bidirectional readback wire edge was inserted");
+    if (arc.get_source_pin(connectivity.strings()) == "external" && arc.get_sink_pin(connectivity.strings()) == "buffer:contact") {
       has_input = !arc.get_is_case_analysis_disable();
       require(arc.get_sink_vertex_idx() == pad.get_load_vertex_idx(), "input wire misses receiver");
     }
-    if (arc.get_source_pin() == "buffer:contact" && arc.get_sink_pin() == "external") {
+    if (arc.get_source_pin(connectivity.strings()) == "buffer:contact" && arc.get_sink_pin(connectivity.strings()) == "external") {
       has_output = !arc.get_is_case_analysis_disable();
       require(arc.get_source_vertex_idx() == pad.get_driver_vertex_idx(), "output wire misses driver");
     }
@@ -304,9 +304,9 @@ void checkDriverLoad()
   for (bool reverse : {false, true, false}) {
     Arc arc;
     arc.set_type(ArcType::kNet);
-    arc.set_owner_name("pad_net");
-    arc.set_source_pin(reverse ? "buffer:contact" : "external");
-    arc.set_sink_pin(reverse ? "external" : "buffer:contact");
+    arc.set_owner_name(database.strings(), "pad_net");
+    arc.set_source_pin(database.strings(), reverse ? "buffer:contact" : "external");
+    arc.set_sink_pin(database.strings(), reverse ? "external" : "buffer:contact");
     auto result = STADC.arcDelay(arc, AnalysisType::kMax, TransType::kRise, TransType::kRise, std::numeric_limits<double>::quiet_NaN());
     // An ideal input-port step reaches the receiver threshold after ln(2) * RC.
     // The instance driver has no cell waveform here, so it uses Elmore delay.

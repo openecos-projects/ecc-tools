@@ -78,7 +78,7 @@ std::map<std::string, bool> LogicSimulator::constantInputs(const Instance& insta
     const auto value = _values.value(pin_name);
     if (pin == _network.pins().end() || !value || !isConstant(*value))
       continue;
-    values[pin->second.get_pin_name()] = *value == TimingCaseValue::kOne;
+    values[pin->second.get_pin_name(_network.strings())] = *value == TimingCaseValue::kOne;
   }
   return values;
 }
@@ -127,7 +127,7 @@ void LogicSimulator::propagateCaseValues()
     const auto& pin = _network.pins().at(name);
     const bool inout = pin.get_direction() == PinDirection::kInout;
     if (!driver_role || !inout) {
-      const auto instance = _network.instances().find(pin.get_instance_name());
+      const auto instance = _network.instances().find(pin.get_instance_name(_network.strings()));
       if (instance != _network.instances().end()) {
         if (!net_phase)
           next_instances.emplace(instance->first, &instance->second);
@@ -214,29 +214,29 @@ void LogicSimulator::disableInsensitiveArcs()
 {
   for (Arc& arc : _graph.arcs()) {
     arc.set_is_case_analysis_disable(false);
-    const Pin& source_pin = _network.pins().at(arc.get_source_pin());
-    const Pin& sink_pin = _network.pins().at(arc.get_sink_pin());
-    if ((arc.get_type() == ArcType::kNet && _values.isDriverDisabled(arc.get_source_pin()))
-        || (arc.get_type() == ArcType::kCell && _values.isDriverDisabled(arc.get_sink_pin()))) {
+    const Pin& source_pin = _network.pins().at(arc.get_source_pin(_network.strings()));
+    const Pin& sink_pin = _network.pins().at(arc.get_sink_pin(_network.strings()));
+    if ((arc.get_type() == ArcType::kNet && _values.isDriverDisabled(arc.get_source_pin(_network.strings())))
+        || (arc.get_type() == ArcType::kCell && _values.isDriverDisabled(arc.get_sink_pin(_network.strings())))) {
       arc.set_is_case_analysis_disable(true);
       continue;
     }
-    const auto source_value = _values.value(arc.get_source_pin(), arc.get_type() == ArcType::kNet && source_pin.get_direction() == PinDirection::kInout);
-    const auto sink_value = _values.value(arc.get_sink_pin(), arc.get_type() == ArcType::kCell && sink_pin.get_direction() == PinDirection::kInout);
+    const auto source_value = _values.value(arc.get_source_pin(_network.strings()), arc.get_type() == ArcType::kNet && source_pin.get_direction() == PinDirection::kInout);
+    const auto sink_value = _values.value(arc.get_sink_pin(_network.strings()), arc.get_type() == ArcType::kCell && sink_pin.get_direction() == PinDirection::kInout);
     if ((source_value && isStatic(*source_value)) || (sink_value && isStatic(*sink_value))) {
       arc.set_is_case_analysis_disable(true);
       continue;
     }
     if (arc.get_type() != ArcType::kCell)
       continue;
-    const auto instance = _network.instances().find(arc.get_owner_name());
+    const auto instance = _network.instances().find(arc.get_owner_name(_network.strings()));
     if (instance == _network.instances().end())
       continue;
     const auto cell = _liberty.get_cell_map().find(instance->second.get_cell_name());
     if (cell == _liberty.get_cell_map().end())
       continue;
     const auto values = constantInputs(instance->second);
-    const auto* cell_arc = arc.libertyArcId() ? _liberty.findCellArc(*arc.libertyArcId()) : nullptr;
+    const auto* cell_arc = arc.libertyArcId(_network.strings()) ? _liberty.findCellArcView(*arc.libertyArcId(_network.strings())) : nullptr;
     bool enabled = cell_arc == nullptr || cell_arc->get_timing_arc_list().empty();
     if (cell_arc != nullptr) {
       for (const TimingArc& timing_arc : cell_arc->get_timing_arc_list()) {
@@ -253,12 +253,12 @@ void LogicSimulator::disableInsensitiveArcs()
     // define both clock-to-Q and transparent latch data-to-Q sensitivity.
     if (arc.get_is_clock_arc() || (cell_arc != nullptr && cell_arc->get_is_latch_data_arc()))
       continue;
-    const auto output = cell->second.get_port_map().find(arc.get_library_sink_port());
+    const auto output = cell->second.get_port_map().find(arc.get_library_sink_port(_network.strings()));
     if (output == cell->second.get_port_map().end())
       continue;
     const auto& expression
         = cell_arc != nullptr && cell_arc->isThreeStateArc() ? output->second.get_three_state_expression() : output->second.get_function_expression();
-    if (!expression.get_is_empty() && !expression.is_sensitive_to(arc.get_library_source_port(), values)) {
+    if (!expression.get_is_empty() && !expression.is_sensitive_to(arc.get_library_source_port(_network.strings()), values)) {
       arc.set_is_case_analysis_disable(true);
     }
   }
