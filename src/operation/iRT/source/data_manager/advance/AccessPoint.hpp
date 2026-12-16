@@ -23,7 +23,7 @@
 #include <functional>
 #include <limits>
 #include <map>
-#include <set>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -109,16 +109,17 @@ inline bool accessPointRequiresNonDefaultVia(const AccessPoint& ap, int32_t min_
          || (has_other_layer && !other_layer_has_default);
 }
 
-inline int32_t selectDefaultEscapeTargetLayer(int32_t curr_layer_idx, int32_t top_routing_layer_idx, int32_t layer_num)
+inline int32_t selectDefaultEscapeTargetLayer(int32_t curr_layer_idx, int32_t bottom_routing_layer_idx, int32_t top_routing_layer_idx, int32_t layer_num)
 {
   if (layer_num <= 1) {
     return curr_layer_idx;
   }
+  const int32_t effective_bottom = std::clamp(bottom_routing_layer_idx, 0, layer_num - 1);
   const int32_t effective_top = std::clamp(top_routing_layer_idx, 0, layer_num - 1);
-  if (curr_layer_idx < effective_top && curr_layer_idx < layer_num - 1) {
+  if (curr_layer_idx < effective_bottom || curr_layer_idx < effective_top) {
     return curr_layer_idx + 1;
   }
-  return curr_layer_idx > 0 ? curr_layer_idx - 1 : curr_layer_idx + 1;
+  return curr_layer_idx > effective_bottom ? curr_layer_idx - 1 : curr_layer_idx;
 }
 
 struct StratifiedPlanarCoord
@@ -231,50 +232,102 @@ inline std::vector<LayerCoord> sampleStratifiedPlanarCoords(const std::vector<St
   return selected;
 }
 
-inline std::vector<AccessPoint> selectOnTrackCandidateAccessPoints(const AccessPoint& primary, const std::vector<AccessPoint>& all_candidates,
-                                                                  size_t max_candidates = 4, int32_t min_routing_layer_idx = 0,
-                                                                  int32_t max_routing_layer_idx = std::numeric_limits<int32_t>::max())
+struct PreferredCandidateVia
 {
-  if (max_candidates < 2 || accessPointRequiresNonDefaultVia(primary, min_routing_layer_idx, max_routing_layer_idx)) {
-    return {};
+  bool valid;
+  std::optional<ViaMasterIdx> via;
+};
+
+inline auto candidateViaRank(const ViaMasterIdx& via)
+{
+  return std::pair{via.get_via_idx(), via.get_below_layer_idx()};
+}
+
+inline PreferredCandidateVia selectPreferredCandidateVia(const AccessPoint& candidate, int32_t min_routing_layer_idx, int32_t max_routing_layer_idx)
+{
+  const auto& vias = candidate.get_candidate_via_list();
+  if (vias.empty()) {
+    return {true, std::nullopt};
   }
-  std::set<PlanarCoord, CmpPlanarCoordByXASC> alternates;
-  for (const AccessPoint& candidate : all_candidates) {
-    if (candidate.get_layer_idx() == primary.get_layer_idx()
-        && !accessPointRequiresNonDefaultVia(candidate, min_routing_layer_idx, max_routing_layer_idx) && candidate.get_init_cost() == 0.0
-        && candidate.get_grid_coord() == primary.get_grid_coord() && candidate.get_real_coord() != primary.get_real_coord()) {
-      alternates.insert(candidate.get_real_coord());
+  const int64_t layer = candidate.get_layer_idx();
+  bool has_above_default = false;
+  bool has_below_default = false;
+  std::optional<ViaMasterIdx> best;
+  for (const ViaMasterIdx& via : vias) {
+    const int64_t below = via.get_below_layer_idx();
+    if (!via.isValid() || (below != layer && below + 1 != layer)) {
+      continue;
+    }
+    const int64_t target = below == layer ? layer + 1 : below;
+    if (target < min_routing_layer_idx || target > max_routing_layer_idx) {
+      continue;
+    }
+    if (via.get_via_idx() == 0) {
+      (below == layer ? has_above_default : has_below_default) = true;
+    }
+    if (!best || candidateViaRank(via) < candidateViaRank(*best)) {
+      best = via;
     }
   }
-  if (alternates.empty()) {
-    return {};
+  if (has_above_default && has_below_default) {
+    return {true, std::nullopt};
+  }
+  return {best.has_value(), best};
+}
+
+inline void appendOnTrackAlternates(const AccessPoint& primary, const std::vector<AccessPoint>& candidates, size_t max_candidates,
+                                    int32_t min_routing_layer_idx, int32_t max_routing_layer_idx, bool clean_only, std::vector<AccessPoint>& selected)
+{
+  std::map<PlanarCoord, std::optional<ViaMasterIdx>, CmpPlanarCoordByXASC> alternates;
+  for (const AccessPoint& candidate : candidates) {
+    if (candidate.get_layer_idx() != primary.get_layer_idx() || candidate.get_init_cost() != 0.0
+        || candidate.get_grid_coord() != primary.get_grid_coord()
+        || std::any_of(selected.begin(), selected.end(), [&](const AccessPoint& point) { return point.get_real_coord() == candidate.get_real_coord(); })
+        || (clean_only && accessPointRequiresNonDefaultVia(candidate, min_routing_layer_idx, max_routing_layer_idx))) {
+      continue;
+    }
+    const auto [valid, via] = selectPreferredCandidateVia(candidate, min_routing_layer_idx, max_routing_layer_idx);
+    if (!valid) {
+      continue;
+    }
+    auto [it, inserted] = alternates.try_emplace(candidate.get_real_coord(), via);
+    if (!inserted && it->second && (!via || candidateViaRank(*via) < candidateViaRank(*it->second))) {
+      it->second = via;
+    }
   }
 
-  std::vector<AccessPoint> selected{primary};
-  selected.reserve(std::min(max_candidates, alternates.size() + 1));
-  while (selected.size() < max_candidates && !alternates.empty()) {
-    auto farthest = alternates.begin();
-    int64_t farthest_distance = -1;
-    for (auto it = alternates.begin(); it != alternates.end(); ++it) {
-      const PlanarCoord& coord = *it;
-      int64_t nearest_distance = std::numeric_limits<int64_t>::max();
-      for (const AccessPoint& point : selected) {
-        const int64_t dx = static_cast<int64_t>(coord.get_x()) - point.get_real_x();
-        const int64_t dy = static_cast<int64_t>(coord.get_y()) - point.get_real_y();
-        const int64_t distance = std::abs(dx) + std::abs(dy);
-        nearest_distance = std::min(nearest_distance, distance);
+  selected.reserve(std::min(max_candidates, selected.size() + alternates.size()));
+  for (bool non_default : {false, true}) {
+    while (selected.size() < max_candidates && !alternates.empty()) {
+      auto farthest = alternates.end();
+      int64_t farthest_distance = -1;
+      for (auto it = alternates.begin(); it != alternates.end(); ++it) {
+        const auto& [coord, via] = *it;
+        if ((via && via->get_via_idx() > 0) != non_default) {
+          continue;
+        }
+        int64_t nearest_distance = std::numeric_limits<int64_t>::max();
+        for (const AccessPoint& point : selected) {
+          const int64_t dx = static_cast<int64_t>(coord.get_x()) - point.get_real_x();
+          const int64_t dy = static_cast<int64_t>(coord.get_y()) - point.get_real_y();
+          nearest_distance = std::min(nearest_distance, std::abs(dx) + std::abs(dy));
+        }
+        if (nearest_distance > farthest_distance) {
+          farthest = it;
+          farthest_distance = nearest_distance;
+        }
       }
-      // Iteration in coordinate order resolves equal distances.
-      if (nearest_distance > farthest_distance) {
-        farthest = it;
-        farthest_distance = nearest_distance;
+      if (farthest == alternates.end()) {
+        break;
       }
+      AccessPoint& alternate = selected.emplace_back(primary.get_pin_idx(), LayerCoord(farthest->first, primary.get_layer_idx()));
+      alternate.set_grid_coord(primary.get_grid_coord());
+      if (farthest->second) {
+        alternate.get_candidate_via_list().push_back(*farthest->second);
+      }
+      alternates.erase(farthest);
     }
-    AccessPoint& alternate = selected.emplace_back(primary.get_pin_idx(), LayerCoord(*farthest, primary.get_layer_idx()));
-    alternate.set_grid_coord(primary.get_grid_coord());
-    alternates.erase(farthest);
   }
-  return selected;
 }
 
 struct TieredCandidateAccessPoints
@@ -287,48 +340,15 @@ inline TieredCandidateAccessPoints selectTieredOnTrackCandidateAccessPoints(
     const AccessPoint& primary, const std::vector<AccessPoint>& early_candidates, const std::vector<AccessPoint>& clean_candidates,
     size_t max_candidates = 4, int32_t min_routing_layer_idx = 0, int32_t max_routing_layer_idx = std::numeric_limits<int32_t>::max())
 {
-  if (max_candidates < 2 || accessPointRequiresNonDefaultVia(primary, min_routing_layer_idx, max_routing_layer_idx)) {
+  if (max_candidates < 2) {
     return {{}, 0};
   }
-  auto tier1 = selectOnTrackCandidateAccessPoints(primary, early_candidates, max_candidates, min_routing_layer_idx, max_routing_layer_idx);
-  std::vector<AccessPoint> selected;
-  if (!tier1.empty()) {
-    selected = std::move(tier1);
-  } else {
-    selected = {primary};
-  }
+  std::vector<AccessPoint> selected{primary};
+  appendOnTrackAlternates(primary, early_candidates, max_candidates, min_routing_layer_idx, max_routing_layer_idx, false, selected);
   const size_t early_count = selected.size();
-
-  std::set<PlanarCoord, CmpPlanarCoordByXASC> clean_alternates;
-  for (const AccessPoint& candidate : clean_candidates) {
-    if (candidate.get_layer_idx() == primary.get_layer_idx()
-        && !accessPointRequiresNonDefaultVia(candidate, min_routing_layer_idx, max_routing_layer_idx) && candidate.get_init_cost() == 0.0
-        && candidate.get_grid_coord() == primary.get_grid_coord()
-        && std::none_of(selected.begin(), selected.end(),
-                        [&](const AccessPoint& point) { return point.get_real_coord() == candidate.get_real_coord(); })) {
-      clean_alternates.insert(candidate.get_real_coord());
-    }
-  }
-  while (selected.size() < max_candidates && !clean_alternates.empty()) {
-    auto farthest = clean_alternates.begin();
-    int64_t farthest_distance = -1;
-    for (auto it = clean_alternates.begin(); it != clean_alternates.end(); ++it) {
-      const PlanarCoord& coord = *it;
-      int64_t nearest_distance = std::numeric_limits<int64_t>::max();
-      for (const AccessPoint& point : selected) {
-        const int64_t dx = static_cast<int64_t>(coord.get_x()) - point.get_real_x();
-        const int64_t dy = static_cast<int64_t>(coord.get_y()) - point.get_real_y();
-        const int64_t distance = std::abs(dx) + std::abs(dy);
-        nearest_distance = std::min(nearest_distance, distance);
-      }
-      if (nearest_distance > farthest_distance) {
-        farthest = it;
-        farthest_distance = nearest_distance;
-      }
-    }
-    AccessPoint& alternate = selected.emplace_back(primary.get_pin_idx(), LayerCoord(*farthest, primary.get_layer_idx()));
-    alternate.set_grid_coord(primary.get_grid_coord());
-    clean_alternates.erase(farthest);
+  if (early_count < max_candidates && !clean_candidates.empty()
+      && !accessPointRequiresNonDefaultVia(primary, min_routing_layer_idx, max_routing_layer_idx)) {
+    appendOnTrackAlternates(primary, clean_candidates, max_candidates, min_routing_layer_idx, max_routing_layer_idx, true, selected);
   }
   if (selected.size() < 2) {
     return {{}, 0};

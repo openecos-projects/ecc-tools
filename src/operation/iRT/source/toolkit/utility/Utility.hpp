@@ -2510,6 +2510,57 @@ class Utility
     return result_list;
   }
 
+  static std::vector<PlanarRect> normalizeMacroRoutingObstacles(const std::vector<PlanarRect>& raw_rects, bool* fell_back = nullptr)
+  {
+    if (fell_back) {
+      *fell_back = false;
+    }
+    if (raw_rects.size() < 2) {
+      return raw_rects;
+    }
+    using Entry = std::pair<BGRectInt, size_t>;
+    bgi::rtree<Entry, bgi::quadratic<16>> remaining;
+    for (size_t idx = 0; idx < raw_rects.size(); ++idx) {
+      remaining.insert({convertToBGRectInt(raw_rects[idx]), idx});
+    }
+    std::vector<PlanarRect> normalized;
+    normalized.reserve(raw_rects.size());
+    std::vector<PlanarRect> component;
+    std::vector<Entry> hits;
+    for (size_t seed = 0; seed < raw_rects.size(); ++seed) {
+      if (!remaining.remove({convertToBGRectInt(raw_rects[seed]), seed})) {
+        continue;
+      }
+      component.clear();
+      component.push_back(raw_rects[seed]);
+      for (size_t head = 0; head < component.size(); ++head) {
+        hits.clear();
+        remaining.query(bgi::intersects(convertToBGRectInt(component[head])), std::back_inserter(hits));
+        for (const auto& hit : hits) {
+          const auto& neighbor = raw_rects[hit.second];
+          if (isClosedOverlap(component[head], neighbor)) {
+            remaining.remove(hit);
+            component.push_back(neighbor);
+          }
+        }
+      }
+      if (component.size() == 1) {
+        normalized.push_back(component.front());
+        continue;
+      }
+      auto max_rects = getMaxRectList(component);
+      if (max_rects.empty() || max_rects.size() > std::max<size_t>(component.size() * 8, component.size() + 256)) {
+        normalized.insert(normalized.end(), component.begin(), component.end());
+        if (fell_back) {
+          *fell_back = true;
+        }
+      } else {
+        normalized.insert(normalized.end(), max_rects.begin(), max_rects.end());
+      }
+    }
+    return normalized;
+  }
+
 #endif
 
 #if 1  // double类型

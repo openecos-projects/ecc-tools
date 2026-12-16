@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <map>
 #include <span>
 
@@ -126,6 +127,23 @@ class PatchGeometry
       }
     }
     return Utility::convertToPlanarRect(best_rect);
+  }
+
+  static int32_t getMinAreaWireLength(int32_t min_area, int64_t cutting_area, int32_t cutting_span, int32_t wire_width, int32_t manufacture_grid)
+  {
+    if (wire_width <= 0 || manufacture_grid <= 0 || cutting_area < 0 || cutting_span < 0) {
+      RTLOG.error(Loc::current(), "Invalid minimum-area patch geometry or grid!");
+    }
+    const int64_t missing_area = std::max<int64_t>(0, static_cast<int64_t>(min_area) - cutting_area);
+    int64_t wire_length = (missing_area + wire_width - 1) / wire_width + cutting_span;
+    const int64_t remainder = wire_length % manufacture_grid;
+    if (remainder != 0) {
+      wire_length += manufacture_grid - remainder;
+    }
+    if (wire_length > std::numeric_limits<int32_t>::max()) {
+      RTLOG.error(Loc::current(), "Minimum-area patch length exceeds int32_t capacity!");
+    }
+    return static_cast<int32_t>(wire_length);
   }
 
   static std::vector<int32_t> getSampleCoordList(int32_t start_coord, int32_t end_coord, int32_t manufacture_grid, int32_t sample_step, bool is_initial_sample)

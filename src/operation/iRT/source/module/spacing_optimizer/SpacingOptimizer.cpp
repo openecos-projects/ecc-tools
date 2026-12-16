@@ -23,14 +23,19 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_set>
+#include <utility>
 
 #include <boost/geometry.hpp>
 #include <boost/geometry/index/rtree.hpp>
 
 #include "DRCEngine.hpp"
 #include "DataManager.hpp"
+#include "LayerRect.hpp"
 #include "Monitor.hpp"
 #include "RTInterface.hpp"
 #include "Utility.hpp"
@@ -42,11 +47,6 @@ namespace {
 using ViolationKey = std::tuple<ViolationType, bool, int32_t, int32_t, int32_t, int32_t, int32_t, std::set<int32_t>>;
 using Violations = std::set<ViolationKey>;
 using ViolationSignature = std::tuple<ViolationType, bool, int32_t, std::set<int32_t>>;
-
-bool shouldSkipScopedPrecheck(size_t total_nets, size_t modified_nets)
-{
-  return total_nets > Database::kMegaScaleNetThreshold && modified_nets >= 1024;
-}
 
 ViolationSignature violationSignature(const ViolationKey& violation)
 {
@@ -185,6 +185,7 @@ void parallelFor(size_t count, const Function& function, int chunk = 256)
 struct Edit
 {
   int32_t net;
+  bool active = true;
   std::vector<size_t> source_indices;
   std::vector<Wire> replacement;
   std::vector<Shift> shifts;
@@ -259,6 +260,7 @@ struct Gain
 {
   Span span;
   double reduction;
+  bool tight_origin = false;
 };
 
 class LayerOptimizer
@@ -274,9 +276,17 @@ class LayerOptimizer
         _keepout(std::max(Dbu{config.via_keepout_pitches} * rule.pitch, Dbu{2} * std::max(0, rule.eol_spacing) + rule.min_width)),
         _min_span(std::max<Dbu>(1, Dbu{config.min_shift_span_pitches} * rule.pitch)),
         _jog_gap(std::max(Dbu{config.min_jog_gap_pitches} * rule.pitch, 2 * _half_width + _corner)),
+        _cut_origin(0),
+        _cut_step(rule.manufacture_grid),
         _die(axes(rule.die_rect)),
         _query_spacing(_corner)
   {
+    if (rule.cut_grid_step > 0 && rule.cut_grid_step <= Dbu{4} * rule.pitch
+        && rule.cut_grid_step % rule.manufacture_grid == 0 && rule.cut_grid_origin % rule.manufacture_grid == 0) {
+      _cut_origin = rule.cut_grid_origin;
+      _cut_step = rule.cut_grid_step;
+    }
+
     _metal.reserve(obstacles.size() + input.via_anchors.size());
     for (const auto& obstacle : obstacles) {
       const auto rect = axes(obstacle.rect);
@@ -321,7 +331,7 @@ class LayerOptimizer
     std::vector<Edit> edits;
     for (auto& trunk : _trunks) {
       if (!trunk.shifts.empty()) {
-        edits.push_back({trunk.net, std::move(trunk.source_indices), replacement(trunk), std::move(trunk.shifts)});
+        edits.push_back({trunk.net, true, std::move(trunk.source_indices), replacement(trunk), std::move(trunk.shifts)});
       }
     }
     return edits;
@@ -390,6 +400,8 @@ class LayerOptimizer
   Dbu _keepout;
   Dbu _min_span;
   Dbu _jog_gap;
+  Dbu _cut_origin;
+  Dbu _cut_step;
   AxesRect _die;
   Dbu _query_spacing;
   using IndexValue = std::pair<Box, size_t>;
@@ -402,7 +414,7 @@ class LayerOptimizer
     for (int32_t pass = 0; pass < _config.max_passes; ++pass) {
       std::vector<std::pair<Dbu, size_t>> order;
       {
-        const Dbu limit = pass == 0 ? _rule.pitch : Dbu{3} * _rule.pitch / 2;
+        const Dbu limit = _rule.pitch;
         std::vector<Dbu> lengths(_trunks.size(), 0);
         parallelFor(_trunks.size(), [&](size_t idx) {
           const auto& trunk = _trunks[idx];
@@ -441,6 +453,8 @@ class LayerOptimizer
         _keepout(source._keepout),
         _min_span(source._min_span),
         _jog_gap(source._jog_gap),
+        _cut_origin(source._cut_origin),
+        _cut_step(source._cut_step),
         _die(source._die),
         _query_spacing(source._query_spacing)
   {
@@ -470,13 +484,18 @@ class LayerOptimizer
     }
   }
 
+  Dbu couplingLimit() const
+  {
+    return std::max<Dbu>(Dbu{2} * _rule.pitch, Dbu{_config.max_coupling_search_pitches} * _rule.pitch);
+  }
+
   bool optimizeStrips(const std::set<int32_t>& frozen, Dbu detection_distance)
   {
     const int threads = omp_get_max_threads();
     const auto cross = _die.cross;
     const Dbu span = cross.hi - cross.lo;
     const Dbu shift = (_config.enable_double_track ? 2 : 1) * Dbu{_rule.pitch};
-    const Dbu coupling = std::max<Dbu>(2, _config.max_coupling_search_pitches) * _rule.pitch;
+    const Dbu coupling = couplingLimit();
     // Cover both wire shifts, both wire half-widths, and the largest query radius.
     const Dbu halo = 1 + 2 * shift + 2 * _half_width + std::max(_query_spacing, coupling) + std::max<Dbu>(0, detection_distance);
     const Dbu width = std::max(4 * halo, span / (2 * Dbu{threads}));
@@ -699,7 +718,7 @@ class LayerOptimizer
 
   void couplingEvents(std::vector<CouplingEvent>& events, Span span, Dbu track, int32_t net, int profile) const
   {
-    const Dbu limit = Dbu{_config.max_coupling_search_pitches} * _rule.pitch;
+    const Dbu limit = couplingLimit();
     for (size_t id : query({span, {track - limit, track + limit}})) {
       const auto& metal = _metal[id];
       if (!metal.couples || metal.net == net) {
@@ -734,11 +753,15 @@ class LayerOptimizer
     couplingEvents(events, span, track + delta, net, 1);
     std::ranges::sort(events, {}, &CouplingEvent::p);
     std::multiset<double> active[2][2];
+    const Dbu limit = couplingLimit();
+    const double max_edge_gap = std::max<double>(double(_spacing) * 1.5, double(limit) - double(_rule.min_width));
+    const double cutoff_energy = double(_spacing) / max_edge_gap;
+    const double tight_edge_gap = std::max<double>(double(_spacing), double(_rule.pitch) - double(_rule.min_width)) + 1e-6;
     const auto energy = [&](int profile) {
       double value = 0;
       for (const auto& side : active[profile]) {
         if (!side.empty()) {
-          value += _spacing / *side.begin();
+          value += std::max(0.0, double(_spacing) / *side.begin() - cutoff_energy);
         }
       }
       return value;
@@ -747,7 +770,9 @@ class LayerOptimizer
     Dbu cursor = span.lo;
     for (const auto& event : events) {
       if (cursor < event.p) {
-        gain.push_back({{cursor, event.p}, energy(0) - energy(1)});
+        const bool tight_origin = (!active[0][0].empty() && *active[0][0].begin() <= tight_edge_gap)
+                                  || (!active[0][1].empty() && *active[0][1].begin() <= tight_edge_gap);
+        gain.push_back({{cursor, event.p}, energy(0) - energy(1), tight_origin});
         cursor = event.p;
       }
       auto& side = active[event.profile][event.side];
@@ -806,11 +831,10 @@ class LayerOptimizer
 
   void addCandidates(std::vector<Shift>& candidates, const std::vector<Gain>& gain, Span free, Dbu delta) const
   {
-    const Dbu grid = _rule.manufacture_grid;
     const auto first = std::partition_point(gain.begin(), gain.end(), [free](const Gain& piece) { return piece.span.hi <= free.lo; });
     std::vector<Span> coupled;
     for (auto it = first; it != gain.end() && it->span.lo < free.hi; ++it) {
-      if (it->reduction <= 0) {
+      if (it->reduction <= 0 || !it->tight_origin) {
         continue;
       }
       const Span overlap = intersection(it->span, free);
@@ -822,17 +846,24 @@ class LayerOptimizer
     }
 
     const auto scoreSpan = [&](Span span) {
-      span = {-floorToGrid(-span.lo, grid), floorToGrid(span.hi, grid)};
+      const Dbu lo = _cut_origin - floorToGrid(_cut_origin - span.lo, _cut_step);
+      const Dbu hi = _cut_origin + floorToGrid(span.hi - _cut_origin, _cut_step);
+      span = {lo, hi};
       if (span.hi - span.lo < _min_span) {
         return;
       }
       const auto start = std::partition_point(first, gain.end(), [span](const Gain& piece) { return piece.span.hi <= span.lo; });
       double score = -std::max(0.0, _config.jog_penalty_weight) * 2 * std::abs(delta);
+      Dbu tight_len = 0;
       for (auto it = start; it != gain.end() && it->span.lo < span.hi; ++it) {
         const Span overlap = intersection(span, it->span);
-        score += (overlap.hi - overlap.lo) * it->reduction;
+        const Dbu length = overlap.hi - overlap.lo;
+        score += length * it->reduction;
+        if (it->tight_origin && it->reduction > 0) {
+          tight_len += length;
+        }
       }
-      if (score > 0) {
+      if (tight_len >= _min_span && score > 0) {
         candidates.push_back({span, delta, score});
       }
     };
@@ -855,61 +886,64 @@ class LayerOptimizer
     const Dbu pitch = _rule.pitch;
     const Dbu grid = _rule.manufacture_grid;
     const Dbu half = floorToGrid(pitch / 2, grid);
-    std::vector<Dbu> steps{pitch};
-    if (_config.enable_half_track && half >= grid && ((2 * half == pitch) || half >= _rule.min_width)) {
-      steps.push_back(half);
-    }
-    if (ripple && _config.enable_double_track) {
-      steps.push_back(2 * pitch);
-    }
-
-    std::vector<Span> used;
-    for (const auto& previous : trunk.shifts) {
-      used.push_back({previous.span.lo - _jog_gap, previous.span.hi + _jog_gap});
-    }
-    std::vector<Shift> candidates;
-    for (Dbu step : steps) {
-      for (Dbu delta : {-step, step}) {
-        const Dbu c = trunk.track + delta;
-        const Dbu margin = _half_width + _spacing;
-        if (c % grid != 0 || c <= _die.cross.lo + margin || c >= _die.cross.hi - margin) {
-          continue;
-        }
-        for (Span stretch : trunk.stretches) {
-          stretch = intersection(stretch, {_die.parallel.lo + margin, _die.parallel.hi - margin});
-          for (Span unused : subtract(stretch, used)) {
-            if (unused.hi - unused.lo < _min_span) {
-              continue;
-            }
-            const auto gain = couplingGain(unused, trunk.track, delta, trunk.net);
-            for (Span free : carve(trunk, unused, delta)) {
-              addCandidates(candidates, gain, free, delta);
-            }
-          }
-        }
-      }
-    }
-    std::ranges::sort(candidates, [](const Shift& lhs, const Shift& rhs) {
-      return std::tuple{-lhs.score, std::abs(lhs.delta), lhs.span.lo, lhs.span.hi, lhs.delta}
-             < std::tuple{-rhs.score, std::abs(rhs.delta), rhs.span.lo, rhs.span.hi, rhs.delta};
-    });
-
+    const Dbu margin = _half_width + _spacing;
+    const size_t previous_count = trunk.shifts.size();
     std::map<Dbu, Dbu> occupied;
     for (const auto& shift : trunk.shifts) {
       occupied.emplace(shift.span.lo, shift.span.hi);
     }
-    const size_t previous_count = trunk.shifts.size();
-    for (const auto& candidate : candidates) {
-      const Span span = candidate.span;
-      const auto next = occupied.lower_bound(span.lo);
-      if ((next != occupied.end() && span.hi + _jog_gap > next->first) || (next != occupied.begin() && std::prev(next)->second + _jog_gap > span.lo)
-          || !clearPath(trunk, candidate)) {
-        continue;
-      }
 
-      occupied.emplace(span.lo, span.hi);
-      trunk.shifts.push_back(candidate);
-      addShiftMetal(trunk, candidate);
+    const auto trySteps = [&](const std::vector<Dbu>& steps) {
+      std::vector<Span> used;
+      for (const auto& shift : trunk.shifts) {
+        used.push_back({shift.span.lo - _jog_gap, shift.span.hi + _jog_gap});
+      }
+      std::vector<Shift> candidates;
+      for (Span stretch : trunk.stretches) {
+        stretch = intersection(stretch, {_die.parallel.lo + margin, _die.parallel.hi - margin});
+        for (Span unused : subtract(stretch, used)) {
+          if (unused.hi - unused.lo < _min_span) {
+            continue;
+          }
+          for (Dbu step : steps) {
+            for (Dbu delta : {-step, step}) {
+              const Dbu c = trunk.track + delta;
+              if (c % grid != 0 || c <= _die.cross.lo + margin || c >= _die.cross.hi - margin) {
+                continue;
+              }
+              const auto gain = couplingGain(unused, trunk.track, delta, trunk.net);
+              for (Span free : carve(trunk, unused, delta)) {
+                addCandidates(candidates, gain, free, delta);
+              }
+            }
+          }
+        }
+      }
+      std::ranges::sort(candidates, [](const Shift& lhs, const Shift& rhs) {
+        return std::tuple{-lhs.score, std::abs(lhs.delta), lhs.span.lo, lhs.span.hi, lhs.delta}
+               < std::tuple{-rhs.score, std::abs(rhs.delta), rhs.span.lo, rhs.span.hi, rhs.delta};
+      });
+
+      for (const auto& candidate : candidates) {
+        const Span span = candidate.span;
+        const auto next = occupied.lower_bound(span.lo);
+        if ((next != occupied.end() && span.hi + _jog_gap > next->first) || (next != occupied.begin() && std::prev(next)->second + _jog_gap > span.lo)
+            || !clearPath(trunk, candidate)) {
+          continue;
+        }
+        occupied.emplace(span.lo, span.hi);
+        trunk.shifts.push_back(candidate);
+        addShiftMetal(trunk, candidate);
+      }
+    };
+
+    std::vector<Dbu> on_track_steps{pitch};
+    if (ripple && _config.enable_double_track) {
+      on_track_steps.push_back(2 * pitch);
+    }
+    trySteps(on_track_steps);
+    if (_config.enable_half_track && half >= grid && ((2 * half == pitch) || half >= _rule.min_width)) {
+      trySteps({half});
     }
     if (previous_count == trunk.shifts.size()) {
       return false;
@@ -1103,28 +1137,136 @@ ViolationRectKey violationRectKey(const ViolationKey& violation)
   return {type, is_routing, layer, ll_x, ll_y, ur_x, ur_y};
 }
 
-auto wireKey(const Wire& wire)
+// Collect wire coverage differences per track.
+void collectChangedBoxes(std::vector<LayerRect>& boxes, const auto& before, const std::vector<Wire>& after)
 {
-  const auto endpoint = [](const LayerCoord& p) { return std::tuple{p.get_layer_idx(), p.get_x(), p.get_y()}; };
-  const auto& via = wire.get_via_master_idx();
-  auto a = endpoint(wire.get_first());
-  auto b = endpoint(wire.get_second());
-  if (b < a) {
-    std::swap(a, b);
+  using Endpoint = std::tuple<int32_t, bool, int32_t, Dbu>;
+  std::map<Endpoint, int64_t> events;
+  std::map<LayerRect, int64_t, CmpLayerRectByLayerASC> other_boxes;
+  const auto add = [&](const auto& wires, int delta) {
+    for (const auto& wire : wires) {
+      const auto& a = wire.get_first();
+      const auto& b = wire.get_second();
+      if (a.get_layer_idx() != b.get_layer_idx()) {
+        continue;
+      }
+      const bool horizontal = a.get_y() == b.get_y();
+      const bool vertical = a.get_x() == b.get_x();
+      if (horizontal == vertical) {
+        const auto x = ordered(a.get_x(), b.get_x());
+        const auto y = ordered(a.get_y(), b.get_y());
+        other_boxes[LayerRect(x.lo, y.lo, x.hi, y.hi, a.get_layer_idx())] += delta;
+        continue;
+      }
+      const int32_t track = horizontal ? a.get_y() : a.get_x();
+      const auto [lo, hi] = horizontal ? ordered(a.get_x(), b.get_x()) : ordered(a.get_y(), b.get_y());
+      events[{a.get_layer_idx(), horizontal, track, lo}] += delta;
+      events[{a.get_layer_idx(), horizontal, track, hi}] -= delta;
+    }
+  };
+  add(before, 1);
+  add(after, -1);
+  for (const auto& [rect, count] : other_boxes) {
+    if (count != 0) {
+      boxes.push_back(rect);
+    }
   }
-  return std::tuple{a, b, via.get_below_layer_idx(), via.get_via_idx()};
+
+  int64_t balance = 0;
+  Dbu start = 0;
+  for (const auto& [endpoint, delta] : events) {
+    const auto [layer, horizontal, track, pos] = endpoint;
+    if (balance != 0) {
+      if (horizontal) {
+        boxes.emplace_back(start, track, pos, track, layer);
+      } else {
+        boxes.emplace_back(track, start, track, pos, layer);
+      }
+    }
+    balance += delta;
+    start = pos;
+  }
+}
+
+using RegionIndex = bgi::rtree<Box, bgi::quadratic<16>>;
+
+AxesRect planarBounds(const PlanarRect& rect)
+{
+  return {{rect.get_ll_x(), rect.get_ur_x()}, {rect.get_ll_y(), rect.get_ur_y()}};
+}
+
+AxesRect wireBounds(const Wire& wire)
+{
+  const auto& first = wire.get_first();
+  const auto& second = wire.get_second();
+  return {ordered(first.get_x(), second.get_x()), ordered(first.get_y(), second.get_y())};
+}
+
+bool intersects(const RegionIndex& index, const Box& bounds)
+{
+  return !index.empty() && index.qbegin(bgi::intersects(bounds)) != index.qend();
+}
+
+ViolationKey violationKey(const Violation& violation)
+{
+  const auto& rect = violation.get_violation_shape().get_real_rect();
+  return {violation.get_violation_type(), violation.get_origin_is_routing(), violation.get_origin_layer_idx(), rect.get_ll_x(), rect.get_ll_y(),
+          rect.get_ur_x(), rect.get_ur_y(), violation.get_violation_net_set()};
+}
+
+int32_t violationUpperLayerSpan(ViolationType type, bool origin_is_routing)
+{
+  if (type == ViolationType::kDifferentLayerCutSpacing) {
+    return 2;
+  }
+  if (!origin_is_routing || type == ViolationType::kEnclosureEdge || type == ViolationType::kEnclosureParallel || type == ViolationType::kCutEOLSpacing) {
+    return 1;
+  }
+  return 0;
+}
+
+struct RollbackViolation
+{
+  int32_t upper_layer_span = 0;
+  int32_t layer_idx = -1;
+  PlanarRect rect;
+  std::set<int32_t> nets;
+  bool fail_closed = false;
+};
+
+std::vector<RollbackViolation> failClosed()
+{
+  RollbackViolation failure;
+  failure.fail_closed = true;
+  return {failure};
+}
+
+using NetGroups = std::set<std::set<int32_t>>;
+
+NetGroups affectedGroups(const std::vector<RollbackViolation>& violations)
+{
+  NetGroups groups;
+  for (const auto& violation : violations) {
+    groups.insert(violation.nets);
+  }
+  return groups;
 }
 
 class RouteVerifier
 {
  public:
-  RouteVerifier(Database& db, const Routes& original, int32_t max_pitch)
+  RouteVerifier(Database& db, const Routes& original, int32_t max_pitch, bool force_incremental = false, std::span<const SpacingLayerRule> rules = {})
       : _database(db),
         _original(original),
         _die(db.get_die().get_real_rect()),
-        _tile_size(Dbu{80} * max_pitch),
-        _halo(std::max(Dbu{6} * max_pitch, Dbu{db.get_detection_distance()}))
+        _max_pitch(std::max(1, max_pitch)),
+        _halo(std::max(Dbu{6} * _max_pitch, Dbu{db.get_detection_distance()})),
+        _mega_scale(db.get_net_list().size() > Database::kMegaScaleNetThreshold),
+        _force_incremental(force_incremental)
   {
+    for (const auto& rule : rules) {
+      _layer_pitches.emplace(rule.layer_idx, std::max(1, rule.pitch));
+    }
     for (const auto& net : db.get_net_list()) {
       _nets.emplace_hint(_nets.end(), net.get_net_idx());
     }
@@ -1140,266 +1282,488 @@ class RouteVerifier
     }
   }
 
-  Violations check(const Routes& routes, const std::vector<LayerRect>& regions = {}, const Routes& overlay = {})
+  Violations check(const std::vector<LayerRect>& regions = {}, const Routes& overlay = {}, Violations* scoped_before = nullptr,
+                   const ids::VerificationOptions* options = nullptr)
   {
-    using RegionIndex = bgi::rtree<Box, bgi::quadratic<16>>;
     RegionIndex scope;
     RegionIndex macro_scope;
     if (!regions.empty()) {
       const Dbu halo = std::max<Dbu>(_database.get_detection_distance(), Dbu{ids::kRuleClusterHaloPitchCount} * RTI.getDRCClusterPitch());
+      RegionIndex core;
       for (const auto& rect : regions) {
-        scope.insert(box(grow({{rect.get_ll_x(), rect.get_ur_x()}, {rect.get_ll_y(), rect.get_ur_y()}}, halo)));
+        const auto bounds = planarBounds(rect);
+        core.insert(box(bounds));
+        scope.insert(box(grow(bounds, halo)));
       }
       // Macro checks use the entire window of a macro touched by a region.
       for (const auto& macro : _database.get_macro_obs_list()) {
         for (const auto& layer : macro.obs_layer_list) {
-          const auto& rect = layer.bounding_box;
-          const auto expanded = box(grow({{rect.get_ll_x(), rect.get_ur_x()}, {rect.get_ll_y(), rect.get_ur_y()}}, layer.min_spacing));
-          if (std::ranges::any_of(regions, [&](const auto& region) {
-                return bg::intersects(expanded, box({{region.get_ll_x(), region.get_ur_x()}, {region.get_ll_y(), region.get_ur_y()}}));
-              })) {
+          const auto expanded = box(grow(planarBounds(layer.bounding_box), layer.min_spacing));
+          if (intersects(core, expanded)) {
             macro_scope.insert(expanded);
           }
         }
       }
     }
 
-    std::vector<ids::Shape> env_shapes;
-    std::vector<ids::Shape> result_shapes;
-    const auto in_scope = [](const RegionIndex& index, const Box& bounds) { return !index.empty() && index.qbegin(bgi::intersects(bounds)) != index.qend(); };
-    const auto add_result = [&](int32_t net, const LayerRect& rect, bool routing) {
-      const auto bounds = box({{rect.get_ll_x(), rect.get_ur_x()}, {rect.get_ll_y(), rect.get_ur_y()}});
-      if (regions.empty() || in_scope(scope, bounds) || in_scope(macro_scope, bounds)) {
-        result_shapes.push_back(RTI.getIDSShape(net, rect, routing));
+    const auto env_shapes = options && _full_cluster_cache ? std::vector<ids::Shape>{} : collectEnvironment(scope);
+    const auto verify_shapes = [&](const Routes& edits) {
+      const auto result_shapes = regions.empty() ? collectFullResults(edits) : collectScopedResults(edits, scope, macro_scope);
+      Violations keys;
+      for (const auto& violation : RTDE.getViolationList(env_shapes, result_shapes, _nets, {}, regions, DEProcType::kGet, DENetType::kPatchHybrid, options)) {
+        keys.insert(violationKey(violation));
       }
+      return keys;
     };
-    auto& trees = _database.get_type_layer_fixed_rect_rtree_map();
-    auto scope_bounds = RTUTIL.convertToBGRectInt(PlanarRect(0, 0, 0, 0));
-    if (regions.empty()) {
-      size_t fixed_count = 0;
-      for (const auto& layer_trees : trees) {
-        for (const auto& [layer, tree] : layer_trees) {
-          fixed_count += tree.size();
-        }
-      }
-      env_shapes.reserve(fixed_count);
-    } else {
-      const auto bounds = scope.bounds();
-      const auto clamp = [](double coord) { return static_cast<int32_t>(std::clamp<double>(coord, INT32_MIN, INT32_MAX)); };
-      scope_bounds = RTUTIL.convertToBGRectInt(PlanarRect(clamp(bg::get<bg::min_corner, 0>(bounds)), clamp(bg::get<bg::min_corner, 1>(bounds)),
-                                                          clamp(bg::get<bg::max_corner, 0>(bounds)), clamp(bg::get<bg::max_corner, 1>(bounds))));
+    if (scoped_before) {
+      *scoped_before = verify_shapes(Routes{});
     }
-    for (bool routing : {false, true}) {
-      for (const auto& [layer, tree] : trees[routing]) {
-        if (regions.empty()) {
-          for (const auto& [bounds, fixed] : tree) {
-            env_shapes.push_back(RTI.getIDSShape(fixed.first, fixed.second->getRealLayerRect(), routing));
-          }
-        } else {
-          for (auto it = tree.qbegin(bgi::intersects(scope_bounds)); it != tree.qend(); ++it) {
-            const auto& [net, fixed] = it->second;
-            const auto& rect = fixed->get_real_rect();
-            if (in_scope(scope, box({{rect.get_ll_x(), rect.get_ur_x()}, {rect.get_ll_y(), rect.get_ur_y()}}))) {
-              env_shapes.push_back(RTI.getIDSShape(net, fixed->getRealLayerRect(), routing));
-            }
-          }
-        }
-      }
-    }
-    if (_database.get_net_list().size() <= Database::kMegaScaleNetThreshold) {
-      std::ranges::stable_sort(env_shapes, {}, &ids::Shape::net_idx);
-    }
-
-    const auto visit_wires = [&](const auto& visit) {
-      auto delta = overlay.begin();
-      for (const auto& [net, wires] : routes) {
-        if (delta != overlay.end() && delta->first == net) {
-          visit(net, delta++->second);
-        } else {
-          visit(net, wires);
-        }
-      }
-    };
-    if (regions.empty()) {
-      size_t count = 0;
-      visit_wires([&](int32_t, const auto& wires) {
-        for (const auto& wire : wires) {
-          count += RTDM.getNetDetailedShapeCount(wire);
-        }
-      });
-      for (const auto& [net, patches] : _database.get_net_detailed_patch_map()) {
-        count += patches.size();
-      }
-      result_shapes.reserve(count);
-    }
-    std::vector<NetShape> shapes;
-    visit_wires([&](int32_t net, const auto& wires) {
-      for (const auto& wire : wires) {
-        RTDM.getNetDetailedShapeList(net, wire, shapes);
-        for (const auto& shape : shapes) {
-          add_result(net, LayerRect(shape), shape.get_is_routing());
-        }
-      }
-    });
-    for (const auto& [net, patches] : _database.get_net_detailed_patch_map()) {
-      for (auto& patch : patches) {
-        add_result(net, LayerRect(patch.get_real_rect(), patch.get_layer_idx()), true);
-      }
-    }
-
-    Violations keys;
-    for (const auto& violation : RTDE.getViolationList(env_shapes, result_shapes, _nets, {}, regions, DEProcType::kGet, DENetType::kPatchHybrid)) {
-      const auto& shape = violation.get_violation_shape();
-      const auto& rect = shape.get_real_rect();
-      keys.emplace(violation.get_violation_type(), violation.get_is_routing(), shape.get_layer_idx(), rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(),
-                   rect.get_ur_y(), violation.get_violation_net_set());
-    }
-    return keys;
+    return verify_shapes(overlay);
   }
 
   void establishBaseline()
   {
-    _baseline = check(_original);
+    _baseline = check();
     _after = _baseline.size();
   }
 
   const Violations& baseline() const { return _baseline; }
   Dbu after() const { return _after; }
 
-  std::vector<std::set<int32_t>> verify(const Routes& routes, const std::set<int32_t>& modified)
+  std::vector<RollbackViolation> verifyDetailed(const Routes& routes, const std::set<int32_t>& modified,
+                                                const std::vector<LayerRect>& reverted_regions)
   {
-    const bool mega_scale = _database.get_net_list().size() > Database::kMegaScaleNetThreshold;
-    const bool skip_scoped = shouldSkipScopedPrecheck(_database.get_net_list().size(), modified.size());
-    std::optional<Monitor> verification_monitor;
-    if (mega_scale) {
-      verification_monitor.emplace();
-    }
-    const auto log_verification = [&](const char* mode, size_t violation_count, size_t affected_count) {
-      if (verification_monitor) {
-        RTLOG.info(Loc::current(), "SpacingOptimizer ", mode, " verification of ", modified.size(), " modified nets found ", violation_count,
-                   " DRC violations and ", affected_count, " affected net groups (elapsed = ", verification_monitor->getElapsedTime(), ")");
-      }
-    };
-
+    const bool first_pass = std::exchange(_first_pass, false);
+    const bool skip_scoped = first_pass && (_force_incremental || (_mega_scale && modified.size() >= 1024));
     if (!skip_scoped) {
       std::set<Tile> dirty;
-      if (_tiles_by_net.empty()) {
+      if (first_pass) {
+        std::vector<LayerRect> boxes;
         for (int32_t net : modified) {
-          auto& tiles = _tiles_by_net[net];
-          collectTiles(tiles, _changed_boxes_by_net[net], _original.at(net), routes.at(net));
-          dirty.insert(tiles.begin(), tiles.end());
-        }
-      } else {
-        for (int32_t net : _previous_modified) {
-          if (!modified.contains(net)) {
-            const auto& tiles = _tiles_by_net.at(net);
-            dirty.insert(tiles.begin(), tiles.end());
+          boxes.clear();
+          collectChangedBoxes(boxes, _original.at(net), routes.at(net));
+          for (const auto& rect : boxes) {
+            addTiles(dirty, rect);
           }
         }
+      } else {
+        for (const auto& region : reverted_regions) {
+          addTiles(dirty, region);
+        }
+        for (const auto& [type, routing, layer, ll_x, ll_y, ur_x, ur_y, nets] : _pending_violations) {
+          forEachViolationLayer(layer, violationUpperLayerSpan(type, routing), [&](int32_t candidate) {
+            addTiles(dirty, LayerRect(PlanarRect(ll_x, ll_y, ur_x, ur_y), candidate));
+          });
+        }
       }
-      _previous_modified = modified;
 
-      if (!dirty.empty()) {
-        const auto regions = makeRegions(dirty);
-        if (!_scoped_baseline) {
-          // _scoped_baseline keeps the initial scoped violations for reuse after rollback.
-          _scoped_baseline = check(_original, regions);
+      const bool oversized = !first_pass && !dirty.empty() && !coversLessThanQuarterDie(dirty);
+      if (oversized && _mega_scale) {
+        RTLOG.info(Loc::current(), "SpacingOptimizer rollback covers at least a quarter of the routing area, aborting fail-closed");
+        _full_cluster_cache.reset();
+        return failClosed();
+      }
+      if (!dirty.empty() && !oversized) {
+        std::optional<Monitor> monitor;
+        if (_mega_scale) {
+          monitor.emplace();
         }
-        const auto scoped_after = check(_original, regions, routes);
-        auto new_local = differences(scoped_after, *_scoped_baseline, modified, false);
-        log_verification("scoped", scoped_after.size(), new_local.size());
-        if (!new_local.empty()) {
-          return new_local;
+        const auto regions = makeRegions(dirty);
+        Violations scoped_before;
+        const auto scoped_after = check(regions, routes, &scoped_before);
+        auto local_affected = differences(scoped_after, scoped_before, modified, false, routes);
+        if (monitor) {
+          RTLOG.info(Loc::current(), "SpacingOptimizer incremental scoped verification of ", dirty.size(), " tiles / ",
+                     regions.size(), " regions found ", scoped_after.size(), " DRC violations and ", affectedGroups(local_affected).size(),
+                     " affected net groups (elapsed = ", monitor->getElapsedTime(), ")");
+        }
+        if (!local_affected.empty()) {
+          return local_affected;
         }
       }
-    } else {
-      _previous_modified = modified;
     }
 
-    // Check the full die because violations can extend beyond the halo or omit the edited net.
-    const auto after = check(_original, {}, routes);
+    std::optional<Monitor> monitor;
+    if (_mega_scale) {
+      monitor.emplace();
+    }
+    ids::VerificationOptions options;
+    options.cluster_cache = &_full_cluster_cache;
+    options.env_cache_key = _env_cache_key;
+    ++_full_die_checks;
+    const auto after = check({}, routes, nullptr, &options);
     _after = after.size();
-    auto affected = differences(after, _baseline, modified, true, skip_scoped ? &routes : nullptr);
-    log_verification("full-die", after.size(), affected.size());
+    auto affected = differences(after, _baseline, modified, true, routes);
+    if (monitor) {
+      RTLOG.info(Loc::current(), "SpacingOptimizer full-die verification of ", modified.size(), " modified nets found ", after.size(), " DRC violations and ",
+                 affectedGroups(affected).size(), " affected net groups (elapsed = ", monitor->getElapsedTime(), ")");
+    }
+    if (affected.empty() || affected.front().fail_closed) {
+      _full_cluster_cache.reset();
+      return affected;
+    }
+    if (_full_die_checks >= kMaxFullDieChecks) {
+      RTLOG.info(Loc::current(), "SpacingOptimizer full-die verification budget exhausted, aborting fail-closed");
+      _full_cluster_cache.reset();
+      return failClosed();
+    }
     return affected;
   }
 
  private:
+  static constexpr int32_t kMaxFullDieChecks = 4;
   Database& _database;
   const Routes& _original;
   PlanarRect _die;
-  Dbu _tile_size;
+  Dbu _max_pitch;
+  std::map<int32_t, Dbu> _layer_pitches;
   Dbu _halo;
+  bool _mega_scale;
+  bool _force_incremental;
   std::set<int32_t> _nets;
   Violations _baseline;
   Dbu _after = 0;
-  std::optional<Violations> _scoped_baseline;
-  std::map<int32_t, std::set<Tile>> _tiles_by_net;
-  // Keep the initial geometry differences throughout the rollback passes.
-  std::map<int32_t, std::vector<LayerRect>> _changed_boxes_by_net;
-  std::set<int32_t> _previous_modified;
+  Violations _pending_violations;
+  bool _first_pass = true;
+  int32_t _full_die_checks = 0;
+  const uint64_t _env_cache_key = 1;
+  ids::RVClusterCache _full_cluster_cache;
+  std::vector<Routes::const_iterator> _route_blocks;
 
-  void collectChangedBoxes(std::vector<LayerRect>& changed_boxes, const std::vector<Wire>& before, const std::vector<Wire>& after) const
+  const auto& routeBlockStarts()
   {
-    using WireKey = decltype(wireKey(std::declval<Wire>()));
-    std::map<WireKey, int64_t> changed;
-    for (const auto& wire : before) {
-      ++changed[wireKey(wire)];
+    if (_route_blocks.empty()) {
+      _route_blocks = routeBlocks(_original);
     }
-    for (const auto& wire : after) {
-      --changed[wireKey(wire)];
+    return _route_blocks;
+  }
+
+  template <typename Visit>
+  void visitWires(Routes::const_iterator begin, Routes::const_iterator end, const Routes& overlay, const Visit& visit) const
+  {
+    if (begin == end) {
+      return;
     }
-    changed_boxes.clear();
-    for (const auto& [key, count] : changed) {
-      const auto& [a, b, below, via] = key;
-      const auto [layer, x1, y1] = a;
-      const auto [other_layer, x2, y2] = b;
-      if (count == 0 || layer != other_layer) {
-        continue;
+    auto edit = overlay.lower_bound(begin->first);
+    for (auto it = begin; it != end; ++it) {
+      if (edit != overlay.end() && edit->first == it->first) {
+        visit(it->first, edit++->second, it->second);
+      } else {
+        visit(it->first, it->second, it->second);
       }
-      const PlanarRect rect(std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2));
-      changed_boxes.emplace_back(rect, layer);
     }
   }
 
-  void collectTiles(std::set<Tile>& tiles, std::vector<LayerRect>& changed_boxes, const std::vector<Wire>& before, const std::vector<Wire>& after) const
+  std::vector<ids::Shape> collectEnvironment(const RegionIndex& scope) const
   {
-    collectChangedBoxes(changed_boxes, before, after);
-    for (const auto& rect : changed_boxes) {
-      const Dbu left = std::max<Dbu>(_die.get_ll_x(), Dbu{rect.get_ll_x()} - _halo);
-      const Dbu right = std::min<Dbu>(_die.get_ur_x(), Dbu{rect.get_ur_x()} + _halo);
-      const Dbu bottom = std::max<Dbu>(_die.get_ll_y(), Dbu{rect.get_ll_y()} - _halo);
-      const Dbu top = std::min<Dbu>(_die.get_ur_y(), Dbu{rect.get_ur_y()} + _halo);
-      for (Dbu x = left; x < right;) {
-        const Dbu ix = (x - _die.get_ll_x()) / _tile_size;
-        for (Dbu y = bottom; y < top;) {
-          const Dbu iy = (y - _die.get_ll_y()) / _tile_size;
-          tiles.emplace(rect.get_layer_idx(), ix, iy);
-          y = _die.get_ll_y() + (iy + 1) * _tile_size;
+    const auto& trees = _database.get_type_layer_fixed_rect_rtree_map();
+    std::vector<ids::Shape> shapes;
+    if (scope.empty()) {
+      size_t count = 0;
+      for (const auto& layer_trees : trees) {
+        for (const auto& [layer, tree] : layer_trees) {
+          count += tree.size();
         }
-        x = _die.get_ll_x() + (ix + 1) * _tile_size;
       }
+      shapes.reserve(count);
+    }
+
+    const auto clamp = [](double coord) { return static_cast<int32_t>(std::clamp<double>(coord, INT32_MIN, INT32_MAX)); };
+    std::vector<BGRectInt> queries;
+    queries.reserve(scope.size());
+    for (const auto& bounds : scope) {
+      queries.push_back(RTUTIL.convertToBGRectInt(PlanarRect(clamp(bg::get<bg::min_corner, 0>(bounds)), clamp(bg::get<bg::min_corner, 1>(bounds)),
+                                                             clamp(bg::get<bg::max_corner, 0>(bounds)), clamp(bg::get<bg::max_corner, 1>(bounds)))));
+    }
+    for (bool routing : {false, true}) {
+      for (const auto& [layer, tree] : trees[routing]) {
+        if (scope.empty()) {
+          for (const auto& [bounds, fixed] : tree) {
+            shapes.push_back(RTI.getIDSShape(fixed.first, fixed.second->getRealLayerRect(), routing));
+          }
+        } else {
+          std::unordered_set<const EXTLayerRect*> seen;
+          for (const auto& query : queries) {
+            for (auto it = tree.qbegin(bgi::intersects(query)); it != tree.qend(); ++it) {
+              const auto& [net, fixed] = it->second;
+              if (seen.insert(fixed).second) {
+                shapes.push_back(RTI.getIDSShape(net, fixed->getRealLayerRect(), routing));
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!scope.empty()) {
+      std::ranges::sort(shapes, {}, [](const ids::Shape& shape) {
+        return std::tuple{shape.net_idx, shape.is_routing, shape.layer_idx, shape.ll_x, shape.ll_y, shape.ur_x, shape.ur_y};
+      });
+    } else if (!_mega_scale) {
+      std::ranges::stable_sort(shapes, {}, &ids::Shape::net_idx);
+    }
+    return shapes;
+  }
+
+  std::vector<ids::Shape> collectFullResults(const Routes& overlay) const
+  {
+    const auto& patches = _database.get_net_detailed_patch_map();
+    size_t count = 0;
+    visitWires(_original.begin(), _original.end(), overlay, [&](int32_t, const auto& wires, const auto&) {
+      for (const auto& wire : wires) {
+        count += RTDM.getNetDetailedShapeCount(wire);
+      }
+    });
+    for (const auto& [net, rects] : patches) {
+      count += rects.size();
+    }
+    std::vector<ids::Shape> result;
+    result.reserve(count);
+    std::vector<NetShape> shapes;
+    visitWires(_original.begin(), _original.end(), overlay, [&](int32_t net, const auto& wires, const auto&) {
+      for (const auto& wire : wires) {
+        RTDM.getNetDetailedShapeList(net, wire, shapes);
+        for (const auto& shape : shapes) {
+          result.push_back(RTI.getIDSShape(net, LayerRect(shape), shape.get_is_routing()));
+        }
+      }
+    });
+    for (const auto& [net, rects] : patches) {
+      for (const auto& patch : rects) {
+        result.push_back(RTI.getIDSShape(net, LayerRect(patch.get_real_rect(), patch.get_layer_idx()), true));
+      }
+    }
+    return result;
+  }
+
+  std::vector<ids::Shape> collectScopedResults(const Routes& overlay, const RegionIndex& scope, const RegionIndex& macro_scope)
+  {
+    Dbu max_routing_half_width = 0;
+    Dbu max_via_reach = 0;
+    for (const auto& layer : _database.get_routing_layer_list()) {
+      max_routing_half_width = std::max(max_routing_half_width, Dbu{layer.get_min_width()} / 2);
+    }
+    const auto add_reach = [&](const PlanarRect& rect) {
+      max_via_reach = std::max(
+          {max_via_reach, std::abs(Dbu{rect.get_ll_x()}), std::abs(Dbu{rect.get_ll_y()}), std::abs(Dbu{rect.get_ur_x()}), std::abs(Dbu{rect.get_ur_y()})});
+    };
+    for (auto& masters : _database.get_layer_via_master_list()) {
+      for (auto& via : masters) {
+        add_reach(via.get_above_enclosure());
+        add_reach(via.get_below_enclosure());
+        for (const auto& cut : via.get_cut_shape_list()) {
+          add_reach(cut);
+        }
+      }
+    }
+
+    const auto& wire_blocks = routeBlockStarts();
+    const auto patch_blocks = routeBlocks(_database.get_net_detailed_patch_map());
+    const size_t wire_count = wire_blocks.size() - 1;
+    std::vector<std::vector<ids::Shape>> results(wire_count + patch_blocks.size() - 1);
+    const auto scope_bounds = scope.bounds();
+    const auto macro_bounds = macro_scope.bounds();
+    const auto in_scope = [&](const Box& bounds) {
+      return (bg::intersects(scope_bounds, bounds) && intersects(scope, bounds))
+             || (!macro_scope.empty() && bg::intersects(macro_bounds, bounds) && intersects(macro_scope, bounds));
+    };
+    parallelFor(
+        results.size(),
+        [&](size_t block) {
+          auto& result = results[block];
+          const auto add_shape = [&](int32_t net, const LayerRect& rect, bool routing) {
+            if (in_scope(box(planarBounds(rect)))) {
+              result.push_back(RTI.getIDSShape(net, rect, routing));
+            }
+          };
+          if (block < wire_count) {
+            std::vector<NetShape> shapes;
+            visitWires(wire_blocks[block], wire_blocks[block + 1], overlay, [&](int32_t net, const auto& wires, const auto&) {
+              for (const auto& wire : wires) {
+                const auto reach = wire.get_first().get_layer_idx() == wire.get_second().get_layer_idx() ? max_routing_half_width : max_via_reach;
+                if (!in_scope(box(grow(wireBounds(wire), reach)))) {
+                  continue;
+                }
+                RTDM.getNetDetailedShapeList(net, wire, shapes);
+                for (const auto& shape : shapes) {
+                  add_shape(net, LayerRect(shape), shape.get_is_routing());
+                }
+              }
+            });
+          } else {
+            const auto patch_block = block - wire_count;
+            for (auto it = patch_blocks[patch_block]; it != patch_blocks[patch_block + 1]; ++it) {
+              for (const auto& patch : it->second) {
+                add_shape(it->first, LayerRect(patch.get_real_rect(), patch.get_layer_idx()), true);
+              }
+            }
+          }
+        },
+        1);
+
+    size_t count = 0;
+    for (const auto& result : results) {
+      count += result.size();
+    }
+    std::vector<ids::Shape> shapes;
+    shapes.reserve(count);
+    for (const auto& result : results) {
+      shapes.insert(shapes.end(), result.begin(), result.end());
+    }
+    return shapes;
+  }
+
+  Dbu layerPitch(int32_t layer) const
+  {
+    const auto it = _layer_pitches.find(layer);
+    return it == _layer_pitches.end() ? _max_pitch : it->second;
+  }
+
+  Dbu tileSizeForLayer(int32_t layer) const
+  {
+    const Dbu die_w = std::max<Dbu>(1, Dbu{_die.get_ur_x()} - _die.get_ll_x());
+    const Dbu die_h = std::max<Dbu>(1, Dbu{_die.get_ur_y()} - _die.get_ll_y());
+    const Dbu die_cap = std::max<Dbu>(1, std::min(die_w, die_h) / 16);
+    const Dbu p = layerPitch(layer);
+    return std::min(Dbu{80} * p, std::max(Dbu{8} * p, die_cap));
+  }
+
+  LayerRect tileRegion(const Tile& tile) const
+  {
+    const auto& [layer, ix, iy] = tile;
+    const Dbu size = tileSizeForLayer(layer);
+    const Dbu x = _die.get_ll_x() + ix * size;
+    const Dbu y = _die.get_ll_y() + iy * size;
+    return LayerRect(x, y, std::min<Dbu>(x + size, _die.get_ur_x()), std::min<Dbu>(y + size, _die.get_ur_y()), layer);
+  }
+
+  bool coversLessThanQuarterDie(const std::set<Tile>& tiles) const
+  {
+    const auto area = [](const PlanarRect& rect) {
+      return uint64_t(Dbu{rect.get_ur_x()} - rect.get_ll_x()) * uint64_t(Dbu{rect.get_ur_y()} - rect.get_ll_y());
+    };
+    const uint64_t die_area = area(_die);
+    if (die_area == 0) {
+      return false;
+    }
+    const auto layers = _layer_pitches.empty() ? _database.get_routing_layer_list().size() : _layer_pitches.size();
+    const __uint128_t max_area = (__uint128_t{die_area} * std::max<size_t>(1, layers) - 1) / 4;
+    __uint128_t covered = 0;
+    for (const auto& tile : tiles) {
+      covered += area(tileRegion(tile));
+      if (covered > max_area) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void addTiles(std::set<Tile>& tiles, const LayerRect& rect) const
+  {
+    const int32_t layer = rect.get_layer_idx();
+    const Dbu tile_size = tileSizeForLayer(layer);
+    const Dbu halo = std::max<Dbu>(6 * layerPitch(layer), _database.get_detection_distance());
+    const Dbu left = std::max<Dbu>(_die.get_ll_x(), Dbu{rect.get_ll_x()} - halo);
+    const Dbu right = std::min<Dbu>(_die.get_ur_x(), Dbu{rect.get_ur_x()} + halo);
+    const Dbu bottom = std::max<Dbu>(_die.get_ll_y(), Dbu{rect.get_ll_y()} - halo);
+    const Dbu top = std::min<Dbu>(_die.get_ur_y(), Dbu{rect.get_ur_y()} + halo);
+    for (Dbu x = left; x < right;) {
+      const Dbu ix = (x - _die.get_ll_x()) / tile_size;
+      for (Dbu y = bottom; y < top;) {
+        const Dbu iy = (y - _die.get_ll_y()) / tile_size;
+        tiles.emplace(layer, ix, iy);
+        y = _die.get_ll_y() + (iy + 1) * tile_size;
+      }
+      x = _die.get_ll_x() + (ix + 1) * tile_size;
     }
   }
 
   std::vector<LayerRect> makeRegions(const std::set<Tile>& tiles) const
   {
     std::vector<LayerRect> regions;
-    for (const auto& [layer, ix, iy] : tiles) {
-      const Dbu x = _die.get_ll_x() + ix * _tile_size;
-      const Dbu y = _die.get_ll_y() + iy * _tile_size;
-      regions.emplace_back(PlanarRect(x, y, std::min<Dbu>(x + _tile_size, _die.get_ur_x()), std::min<Dbu>(y + _tile_size, _die.get_ur_y())), layer);
+    regions.reserve(tiles.size());
+    for (const auto& tile : tiles) {
+      regions.push_back(tileRegion(tile));
     }
     return regions;
   }
 
-  std::vector<std::set<int32_t>> differences(const Violations& after, const Violations& before, const std::set<int32_t>& modified, bool fail_closed,
-                                             const Routes* staged = nullptr)
+  void forEachViolationLayer(int32_t layer, int32_t span, const auto& visit) const
   {
-    using ChangedEntry = std::pair<Box, int32_t>;
-    using ChangedTree = bgi::rtree<ChangedEntry, bgi::quadratic<16>>;
+    const auto layer_count = static_cast<Dbu>(_database.get_routing_layer_list().size());
+    const Dbu upper = std::min(layer_count - 1, Dbu{layer} + span);
+    for (Dbu candidate = std::max(0, layer); candidate <= upper; ++candidate) {
+      visit(static_cast<int32_t>(candidate));
+    }
+  }
+
+  using ChangedEntry = std::pair<Box, int32_t>;
+  using ChangedTree = bgi::rtree<ChangedEntry, bgi::quadratic<16>>;
+
+  std::map<int32_t, ChangedTree> findIndirectChanges(const Violations& after, const Violations& before, const std::set<int32_t>& modified, const Routes& staged)
+  {
+    std::map<int32_t, RegionIndex> queries;
+    for (const auto& violation : after) {
+      const auto& [type, routing, layer, ll_x, ll_y, ur_x, ur_y, nets] = violation;
+      if (before.contains(violation) || std::ranges::any_of(nets, [&](int32_t net) { return modified.contains(net); })) {
+        continue;
+      }
+      const auto bounds = box(grow({{ll_x, ur_x}, {ll_y, ur_y}}, 2 * _halo));
+      forEachViolationLayer(layer, violationUpperLayerSpan(type, routing), [&](int32_t candidate) { queries[candidate].insert(bounds); });
+    }
+
+    const auto& query_index = queries;
+    const auto intersects_query = [&](int32_t layer, const Box& bounds) {
+      const auto query = query_index.find(layer);
+      return query != query_index.end() && bg::intersects(query->second.bounds(), bounds) && intersects(query->second, bounds);
+    };
+    const auto has_nearby_wire = [&](const auto& wires) {
+      return std::ranges::any_of(wires, [&](const Wire& wire) {
+        const auto layer = wire.get_first().get_layer_idx();
+        return layer == wire.get_second().get_layer_idx() && intersects_query(layer, box(wireBounds(wire)));
+      });
+    };
+
+    const auto& blocks = routeBlockStarts();
+    std::vector<std::vector<std::pair<int32_t, ChangedEntry>>> changes(blocks.size() - 1);
+    parallelFor(
+        changes.size(),
+        [&](size_t block) {
+          std::vector<LayerRect> boxes;
+          visitWires(blocks[block], blocks[block + 1], staged, [&](int32_t net, const auto& edited, const auto& original) {
+            if (&edited == &original || (!has_nearby_wire(edited) && !has_nearby_wire(original))) {
+              return;
+            }
+            boxes.clear();
+            collectChangedBoxes(boxes, original, edited);
+            for (const auto& rect : boxes) {
+              const auto bounds = box(planarBounds(rect));
+              if (intersects_query(rect.get_layer_idx(), bounds)) {
+                changes[block].emplace_back(rect.get_layer_idx(), ChangedEntry{bounds, net});
+              }
+            }
+          });
+        },
+        1);
+
+    std::map<int32_t, std::vector<ChangedEntry>> entries;
+    for (const auto& block : changes) {
+      for (const auto& [layer, entry] : block) {
+        entries[layer].push_back(entry);
+      }
+    }
+    std::map<int32_t, ChangedTree> trees;
+    for (const auto& [layer, boxes] : entries) {
+      trees.try_emplace(layer, boxes.begin(), boxes.end());
+    }
+    return trees;
+  }
+
+  std::vector<RollbackViolation> differences(const Violations& after, const Violations& before, const std::set<int32_t>& modified, bool fail_closed,
+                                             const Routes& staged)
+  {
+    _pending_violations.clear();
     std::optional<std::map<int32_t, ChangedTree>> changed_trees;
-    std::set<std::set<int32_t>> affected;
+    std::set<std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, std::set<int32_t>>> affected;
     const auto jitter_signatures = fail_closed ? frozenJitterSignatures(after, before) : std::set<ViolationSignature>{};
     std::map<ViolationRectKey, size_t> before_rect_counts;
     std::map<ViolationRectKey, size_t> after_rect_counts;
@@ -1423,63 +1787,27 @@ class RouteVerifier
         continue;
       }
       const auto& [type, is_routing, v_layer, ll_x, ll_y, ur_x, ur_y, nets] = violation;
+      const int32_t span = violationUpperLayerSpan(type, is_routing);
       if (std::ranges::any_of(nets, [&](int32_t net) { return modified.contains(net); })) {
-        affected.insert(nets);
+        _pending_violations.insert(violation);
+        affected.emplace(span, v_layer, ll_x, ll_y, ur_x, ur_y, nets);
         ++direct_count;
         continue;
       }
 
       if (!changed_trees) {
-        if (staged != nullptr) {
-          for (int32_t net : modified) {
-            if (_changed_boxes_by_net.contains(net)) {
-              continue;
-            }
-            const auto staged_it = staged->find(net);
-            const auto orig_it = _original.find(net);
-            if (staged_it != staged->end() && orig_it != _original.end()) {
-              collectChangedBoxes(_changed_boxes_by_net[net], orig_it->second, staged_it->second);
-            }
-          }
-        }
-        std::map<int32_t, std::vector<ChangedEntry>> entries;
-        for (int32_t net : modified) {
-          const auto changed = _changed_boxes_by_net.find(net);
-          if (changed == _changed_boxes_by_net.end()) {
-            continue;
-          }
-          for (const auto& rect : changed->second) {
-            entries[rect.get_layer_idx()].emplace_back(box({{rect.get_ll_x(), rect.get_ur_x()}, {rect.get_ll_y(), rect.get_ur_y()}}), net);
-          }
-        }
-        changed_trees.emplace();
-        for (const auto& [layer, boxes] : entries) {
-          changed_trees->try_emplace(layer, boxes.begin(), boxes.end());
-        }
+        changed_trees = findIndirectChanges(after, before, modified, staged);
       }
       const auto findNearby = [&](Dbu halo) {
         std::set<int32_t> nearby;
-        const auto exact_bounds = grow({{ll_x, ur_x}, {ll_y, ur_y}}, halo);
-        // The expanded query endpoints are exactly representable in double.
-        static_assert(std::numeric_limits<double>::digits >= std::numeric_limits<int32_t>::digits + 4);
-        const auto bounds = box(exact_bounds);
-        const auto queryLayer = [&](int32_t layer) {
+        const auto bounds = box(grow({{ll_x, ur_x}, {ll_y, ur_y}}, halo));
+        forEachViolationLayer(v_layer, span, [&](int32_t layer) {
           if (const auto tree = changed_trees->find(layer); tree != changed_trees->end()) {
             for (auto it = tree->second.qbegin(bgi::intersects(bounds)); it != tree->second.qend(); ++it) {
-              const auto& candidate = it->first;
-              if (static_cast<Dbu>(bg::get<bg::min_corner, 0>(candidate)) <= exact_bounds.parallel.hi
-                  && static_cast<Dbu>(bg::get<bg::max_corner, 0>(candidate)) >= exact_bounds.parallel.lo
-                  && static_cast<Dbu>(bg::get<bg::min_corner, 1>(candidate)) <= exact_bounds.cross.hi
-                  && static_cast<Dbu>(bg::get<bg::max_corner, 1>(candidate)) >= exact_bounds.cross.lo) {
-                nearby.insert(it->second);
-              }
+              nearby.insert(it->second);
             }
           }
-        };
-        queryLayer(v_layer);
-        if (!is_routing && v_layer < std::numeric_limits<int32_t>::max()) {
-          queryLayer(v_layer + 1);
-        }
+        });
         return nearby;
       };
       auto nearby = findNearby(_halo);
@@ -1496,15 +1824,15 @@ class RouteVerifier
           continue;
         }
       }
+      _pending_violations.insert(violation);
       if (!first_indirect) {
         first_indirect = &violation;
         first_nearby_count = nearby.size();
       }
       if (!nearby.empty()) {
-        affected.insert(std::move(nearby));
+        affected.emplace(span, v_layer, ll_x, ll_y, ur_x, ur_y, std::move(nearby));
         ++localized_count;
       } else if (fail_closed) {
-        affected.insert(modified);
         ++fail_closed_count;
       }
     }
@@ -1518,7 +1846,15 @@ class RouteVerifier
                  is_routing ? " (routing)" : " (cut)", ", rect=(", ll_x, ", ", ll_y, ", ", ur_x, ", ", ur_y, "), net_set size=", nets.size(),
                  ", nearby=", first_nearby_count);
     }
-    return {affected.begin(), affected.end()};
+    if (fail_closed_count > 0) {
+      return failClosed();
+    }
+    std::vector<RollbackViolation> result;
+    result.reserve(affected.size());
+    for (const auto& [span, layer, ll_x, ll_y, ur_x, ur_y, nets] : affected) {
+      result.push_back({span, layer, PlanarRect(ll_x, ll_y, ur_x, ur_y), nets});
+    }
+    return result;
   }
 };
 
@@ -1552,7 +1888,212 @@ void swapRouteOverlay(Routes& routes, Routes& overlay)
   }
 }
 
-using OverlayCheckFn = std::function<std::vector<std::set<int32_t>>(Routes&, const std::set<int32_t>&)>;
+struct LayerResult
+{
+  std::vector<Edit> edits;
+  Prl before;
+  Prl after;
+};
+
+std::vector<Wire> buildStagedNet(const std::vector<Wire>& original, const std::vector<Edit*>& edits)
+{
+  std::vector<const Edit*> sources(original.size(), nullptr);
+  size_t size = original.size();
+  for (const Edit* edit : edits) {
+    if (edit->active) {
+      size = size - edit->source_indices.size() + edit->replacement.size();
+      for (size_t index : edit->source_indices) {
+        sources[index] = edit;
+      }
+    }
+  }
+  std::vector<Wire> staged;
+  staged.reserve(size);
+  for (size_t i = 0; i < original.size(); ++i) {
+    const auto* edit = sources[i];
+    if (!edit) {
+      staged.push_back(original[i]);
+    } else if (i == edit->source_indices.front()) {
+      staged.insert(staged.end(), edit->replacement.begin(), edit->replacement.end());
+    }
+  }
+  return staged;
+}
+
+LayerRect editBbox(const std::vector<Wire>& original, const Edit& edit, int32_t layer)
+{
+  auto bounds = wireBounds(original[edit.source_indices.front()]);
+  const auto include = [&](const Wire& wire) {
+    const auto rect = wireBounds(wire);
+    bounds.parallel.lo = std::min(bounds.parallel.lo, rect.parallel.lo);
+    bounds.parallel.hi = std::max(bounds.parallel.hi, rect.parallel.hi);
+    bounds.cross.lo = std::min(bounds.cross.lo, rect.cross.lo);
+    bounds.cross.hi = std::max(bounds.cross.hi, rect.cross.hi);
+  };
+  for (size_t index : edit.source_indices) {
+    include(original[index]);
+  }
+  for (const auto& wire : edit.replacement) {
+    include(wire);
+  }
+  return {PlanarRect(bounds.parallel.lo, bounds.cross.lo, bounds.parallel.hi, bounds.cross.hi), layer};
+}
+
+struct NetEditRef
+{
+  Edit* edit;
+  LayerRect bbox;
+  bool selected = false;
+};
+
+void selectEdits(const RollbackViolation& violation, Dbu halo, const std::vector<std::span<NetEditRef>>& nets)
+{
+  const auto target = [&](int32_t layer) { return violation.layer_idx <= layer && layer <= Dbu{violation.layer_idx} + violation.upper_layer_span; };
+  const auto local
+      = [&](const LayerRect& rect, Dbu margin) { return bg::intersects(box(planarBounds(rect)), box(grow(planarBounds(violation.rect), margin))); };
+  const auto select = [](std::span<NetEditRef> refs, const auto& matches) {
+    bool found = false;
+    for (auto& ref : refs) {
+      if (matches(ref.bbox)) {
+        ref.selected = true;
+        found = true;
+      }
+    }
+    return found;
+  };
+
+  if (violation.layer_idx >= 0) {
+    const auto select_local = [&](const auto& matches) {
+      bool found = false;
+      for (auto refs : nets) {
+        found |= select(refs, matches);
+      }
+      return found;
+    };
+    for (Dbu margin : {halo, 2 * halo}) {
+      if (select_local([&](const LayerRect& rect) { return target(rect.get_layer_idx()) && local(rect, margin); })) {
+        return;
+      }
+    }
+    if (select_local([&](const LayerRect& rect) { return std::abs(Dbu{rect.get_layer_idx()} - violation.layer_idx) <= 1 && local(rect, 2 * halo); })) {
+      return;
+    }
+  }
+  for (auto refs : nets) {
+    if (violation.layer_idx >= 0 && select(refs, [&](const LayerRect& rect) { return target(rect.get_layer_idx()); })) {
+      continue;
+    }
+    for (auto& ref : refs) {
+      ref.selected = true;
+    }
+  }
+}
+
+void revertEdits(const Routes& original, const std::vector<SpacingLayerRule>& rules, std::vector<LayerResult>& results, Dbu halo,
+                 const std::vector<RollbackViolation>& violations, Routes& staged, std::set<int32_t>& modified, std::vector<LayerRect>& reverted)
+{
+  std::map<int32_t, std::vector<NetEditRef>> candidates;
+  for (const auto& violation : violations) {
+    std::vector<std::span<NetEditRef>> nets;
+    for (int32_t net : violation.nets) {
+      if (!modified.contains(net)) {
+        continue;
+      }
+      auto [it, inserted] = candidates.try_emplace(net);
+      if (inserted) {
+        const auto& wires = original.at(net);
+        for (size_t i = 0; i < results.size(); ++i) {
+          for (auto& edit : std::ranges::equal_range(results[i].edits, net, {}, &Edit::net)) {
+            if (edit.active) {
+              it->second.push_back({&edit, editBbox(wires, edit, rules[i].layer_idx)});
+            }
+          }
+        }
+      }
+      nets.emplace_back(it->second);
+    }
+    selectEdits(violation, halo, nets);
+  }
+
+  for (auto& [net, refs] : candidates) {
+    const auto& wires = original.at(net);
+    std::vector<Edit*> remaining;
+    for (auto& ref : refs) {
+      if (ref.selected) {
+        ref.edit->active = false;
+        const auto source = ref.edit->source_indices | std::views::transform([&](size_t index) -> const Wire& { return wires[index]; });
+        collectChangedBoxes(reverted, source, ref.edit->replacement);
+      } else {
+        remaining.push_back(ref.edit);
+      }
+    }
+    if (remaining.empty()) {
+      modified.erase(net);
+      staged.erase(net);
+    } else if (remaining.size() != refs.size()) {
+      staged.at(net) = buildStagedNet(wires, remaining);
+    }
+  }
+}
+
+using OverlayCheckFn = std::function<std::vector<RollbackViolation>(Routes&, const std::set<int32_t>&, const std::vector<LayerRect>&)>;
+
+std::vector<RollbackViolation> wholeNetViolations(std::vector<std::set<int32_t>> groups)
+{
+  std::vector<RollbackViolation> result;
+  result.reserve(groups.size());
+  for (auto& group : groups) {
+    result.emplace_back().nets = std::move(group);
+  }
+  return result;
+}
+
+// Return whether any staged geometry was discarded, including partial nets.
+bool rollbackRoutes(const Routes& original, const std::vector<SpacingLayerRule>& rules, std::vector<LayerResult>& results, Dbu halo,
+                    Routes& staged, std::set<int32_t>& modified, const SpacingOptimizerConfig& config, const OverlayCheckFn& check)
+{
+  const int32_t max_iterations = config.enable_drc_rollback ? std::max<int32_t>(1, config.max_drc_rollback_iterations) : 1;
+  std::vector<LayerRect> reverted;
+  size_t initial_groups = 0;
+  size_t previous_groups = 0;
+  int32_t consecutive_growth = 0;
+  for (int32_t iteration = 0; iteration < max_iterations; ++iteration) {
+    if (modified.empty()) {
+      return iteration > 0;
+    }
+    const auto violations = check(staged, modified, reverted);
+    if (violations.empty()) {
+      return iteration > 0;
+    }
+    if (violations.front().fail_closed) {
+      break;
+    }
+    const size_t current_groups = affectedGroups(violations).size();
+    if (iteration == 0) {
+      initial_groups = current_groups;
+    } else {
+      consecutive_growth = current_groups > previous_groups ? consecutive_growth + 1 : 0;
+    }
+    previous_groups = current_groups;
+    if (iteration >= 6 && consecutive_growth >= 4 && current_groups > std::max<size_t>(256, 4 * initial_groups)) {
+      RTLOG.info(Loc::current(), "SpacingOptimizer rollback diverging (iteration ", iteration, ", ", initial_groups, " -> ", current_groups,
+                 " affected net groups, ", consecutive_growth, " consecutive increases), aborting fail-closed");
+      break;
+    }
+    if (iteration + 1 == max_iterations) {
+      break;
+    }
+    reverted.clear();
+    const size_t count = modified.size();
+    revertEdits(original, rules, results, halo, violations, staged, modified, reverted);
+    if (reverted.empty() && modified.size() == count) {
+      break;
+    }
+  }
+  staged.clear();
+  modified.clear();
+  return true;
+}
 
 SpacingOptimizerStats optimizeRoutes(const std::vector<SpacingLayerRule>& layer_rules,
                                      const std::map<int32_t, std::vector<SpacingStaticObstacle>>& layer_obstacles, const std::set<int32_t>& frozen_nets,
@@ -1560,13 +2101,6 @@ SpacingOptimizerStats optimizeRoutes(const std::vector<SpacingLayerRule>& layer_
                                      Dbu detection_distance)
 {
   const bool mega_scale = net_count > Database::kMegaScaleNetThreshold;
-  struct LayerResult
-  {
-    std::vector<Edit> edits;
-    Prl before;
-    Prl after;
-  };
-
   auto inputs = collectInputs(layer_rules, net_result_map);
   const std::vector<SpacingStaticObstacle> no_obstacles;
   const auto obstaclesFor = [&](int32_t layer) -> const std::vector<SpacingStaticObstacle>& {
@@ -1596,65 +2130,47 @@ SpacingOptimizerStats optimizeRoutes(const std::vector<SpacingLayerRule>& layer_
 
   inputs.clear();
 
-  std::map<int32_t, std::map<size_t, const Edit*>> edits_by_net;
-  for (const auto& result : results) {
-    for (const auto& edit : result.edits) {
-      for (size_t source : edit.source_indices) {
-        edits_by_net[edit.net].emplace(source, &edit);
-      }
-    }
-  }
-
   SpacingOptimizerStats stats;
   measureRoutes(net_result_map, stats.wire_length_before_dbu, stats.via_count_before);
   std::set<int32_t> modified;
   Routes staged;
-  if (!edits_by_net.empty()) {
-    for (const auto& [net, edits] : edits_by_net) {
-      modified.insert(net);
-      auto& replacement = staged[net];
-      const auto& wires = net_result_map.at(net);
-      for (size_t i = 0; i < wires.size(); ++i) {
-        const auto it = edits.find(i);
-        if (it == edits.end()) {
-          replacement.push_back(wires[i]);
-        } else if (i == it->second->source_indices.front()) {
-          const auto& path = it->second->replacement;
-          replacement.insert(replacement.end(), path.begin(), path.end());
+  std::vector<size_t> next(results.size());
+  std::vector<Edit*> refs;
+  Dbu total_edits = 0;
+  Dbu halo = detection_distance;
+  for (size_t i = 0; i < results.size(); ++i) {
+    total_edits += results[i].edits.size();
+    halo = std::max(halo, Dbu{2} * layer_rules[i].pitch);
+  }
+  if (total_edits > 0) {
+    for (const auto& [net, wires] : net_result_map) {
+      refs.clear();
+      for (size_t i = 0; i < results.size(); ++i) {
+        auto& edits = results[i].edits;
+        while (next[i] < edits.size() && edits[next[i]].net == net) {
+          refs.push_back(&edits[next[i]++]);
         }
+      }
+      if (!refs.empty()) {
+        modified.emplace_hint(modified.end(), net);
+        staged.emplace_hint(staged.end(), net, buildStagedNet(wires, refs));
+      }
+    }
+    for (size_t i = 0; i < results.size(); ++i) {
+      if (next[i] != results[i].edits.size()) {
+        throw std::logic_error("Spacing edits must be ordered by net");
       }
     }
   }
 
-  const auto rollback = [&](int32_t net) {
-    staged.erase(net);
-    ++stats.drc_rollback_nets;
-  };
-  if (config.enable_drc_rollback && check) {
-    for (int iteration = 0; iteration < 4 && !modified.empty(); ++iteration) {
-      const auto violations = check(staged, modified);
-      if (violations.empty()) {
-        break;
-      }
-      const auto count = modified.size();
-      for (const auto& nets : violations) {
-        for (int32_t net : nets) {
-          if (modified.erase(net)) {
-            rollback(net);
-          }
-        }
-      }
-      if (iteration == 3 || modified.size() == count) {
-        // Roll back every remaining staged route if verification cannot clear the batch.
-        for (int32_t net : modified) {
-          rollback(net);
-        }
-        modified.clear();
-      }
-    }
+  const auto initial_count = modified.size();
+  bool rolled_back = false;
+  if (check) {
+    rolled_back = rollbackRoutes(net_result_map, layer_rules, results, halo, staged, modified, config, check);
   }
+  stats.drc_rollback_nets = initial_count - modified.size();
 
-  if (stats.drc_rollback_nets > 0) {
+  if (rolled_back) {
     if (modified.empty()) {
       for (auto& result : results) {
         result.after = result.before;
@@ -1691,8 +2207,11 @@ SpacingOptimizerStats optimizeRoutes(const std::vector<SpacingLayerRule>& layer_
     stats.prl_1p_long10_after_dbu += result.after.long_ten;
     stats.prl_1p_long20_before_dbu += result.before.long_twenty;
     stats.prl_1p_long20_after_dbu += result.after.long_twenty;
+    if (modified.empty()) {
+      continue;
+    }
     for (const auto& edit : result.edits) {
-      if (!modified.contains(edit.net)) {
+      if (!edit.active) {
         continue;
       }
       ++stats.shifted_trunks;
@@ -1707,6 +2226,9 @@ SpacingOptimizerStats optimizeRoutes(const std::vector<SpacingLayerRule>& layer_
     }
   }
 
+  if (total_edits > stats.shifted_trunks) {
+    RTLOG.info(Loc::current(), "SpacingOptimizer rolled back ", total_edits - stats.shifted_trunks, " edits (", stats.drc_rollback_nets, " full nets)");
+  }
   stats.modified_nets = modified.size();
   if (!stats.prl_after_exact) {
     stats.prl_1p_after_dbu = stats.prl_1p5_after_dbu = stats.prl_1p_long10_after_dbu = stats.prl_1p_long20_after_dbu = -1;
@@ -1724,12 +2246,12 @@ SpacingOptimizerStats SpacingOptimizer::optimizeDetailedRoutes(const std::vector
                                                                const SpacingOptimizerConfig& config, const SpacingDRCCheckFn& drc_check_fn)
 {
   OverlayCheckFn check;
-  if (drc_check_fn) {
-    check = [&](Routes& overlay, const std::set<int32_t>& modified) {
+  if (config.enable_drc_rollback && drc_check_fn) {
+    check = [&](Routes& overlay, const std::set<int32_t>& modified, const std::vector<LayerRect>&) {
       // The public callback sees the full route map without copying unedited nets.
       swapRouteOverlay(net_result_map, overlay);
       try {
-        auto violations = drc_check_fn(net_result_map, modified);
+        auto violations = wholeNetViolations(drc_check_fn(net_result_map, modified));
         swapRouteOverlay(net_result_map, overlay);
         return violations;
       } catch (...) {
@@ -1761,16 +2283,27 @@ SpacingOptimizerStats SpacingOptimizer::optimize(const SpacingOptimizerConfig& c
     }
     auto& grids = layer.getPreferTrackGridList();
     const auto grid = std::ranges::max_element(grids, {}, &ScaleGrid::get_step_num);
+    auto& cut_grids = layer.getNonPreferTrackGridList();
+    const auto cut_grid = std::ranges::max_element(cut_grids, {}, &ScaleGrid::get_step_num);
+    const bool has_cut_grid = cut_grid != cut_grids.end() && cut_grid->get_step_length() > 0;
     const auto width = layer.get_min_width();
     const int32_t pitch = grid != grids.end() && grid->get_step_length() > 0 ? grid->get_step_length() : RTDM.getOnlyPitch();
     max_pitch = std::max(max_pitch, pitch);
     rules.push_back({idx, layer.isPreferH(), pitch, width, layer.getPRLSpacing(width), layer.get_eol_spacing(), layer.get_notch_spacing(),
-                     db.get_manufacture_grid(), db.get_die().get_real_rect(), [&layer](int32_t w) { return layer.getPRLSpacing(w); }});
+                     db.get_manufacture_grid(), db.get_die().get_real_rect(), [&layer](int32_t w) { return layer.getPRLSpacing(w); },
+                     has_cut_grid ? cut_grid->get_start_line() : 0, has_cut_grid ? cut_grid->get_step_length() : 0});
     obstacles.try_emplace(idx);
   }
 
   auto& routes = db.get_net_detailed_result_map();
   std::set<int32_t> frozen;
+  if (config.freeze_clock_nets) {
+    for (const auto& net : db.get_net_list()) {
+      if (net.get_connect_type() == ConnectType::kClock) {
+        frozen.insert(net.get_net_idx());
+      }
+    }
+  }
   const auto& region_route = db.get_region_route();
   if (region_route.get_enable()) {
     for (const auto& [net, wires] : routes) {
@@ -1786,8 +2319,8 @@ SpacingOptimizerStats SpacingOptimizer::optimize(const SpacingOptimizerConfig& c
     }
   }
 
-  RouteVerifier verifier(db, routes, max_pitch);
-  if (config.enable_drc_rollback || config.skip_existing_violation_nets) {
+  RouteVerifier verifier(db, routes, max_pitch, !config.enable_drc_rollback, rules);
+  {
     std::optional<Monitor> baseline_monitor;
     if (mega_scale) {
       baseline_monitor.emplace();
@@ -1885,27 +2418,19 @@ SpacingOptimizerStats SpacingOptimizer::optimize(const SpacingOptimizerConfig& c
       },
       1);
 
-  const auto stats_callback = [&](const Routes& staged, const std::set<int32_t>& modified) {
-    if (mega_scale) {
-      obstacles.clear();
-    }
-    return verifier.verify(staged, modified);
+  const auto stats_callback = [&](const Routes& staged, const std::set<int32_t>& modified, const std::vector<LayerRect>& reverted) {
+    obstacles.clear();
+    return verifier.verifyDetailed(staged, modified, reverted);
   };
   auto stats = optimizeRoutes(rules, obstacles, frozen, routes, config, stats_callback, db.get_net_list().size(), db.get_detection_distance());
   stats.drc_before = verifier.baseline().size();
   stats.drc_after = stats.modified_nets == 0 ? stats.drc_before : verifier.after();
-  if (!config.enable_drc_rollback && config.skip_existing_violation_nets && stats.modified_nets > 0) {
-    obstacles.clear();
-    stats.drc_after = verifier.check(routes).size();
-  }
-  if (stats.prl_after_exact) {
-    RTLOG.info(Loc::current(), "SpacingOptimizer modified ", stats.modified_nets, " nets, shifted ", stats.shifted_subintervals, " intervals, rolled back ",
-               stats.drc_rollback_nets, " nets. PRL within one pitch ", stats.prl_1p_before_dbu, " -> ", stats.prl_1p_after_dbu, " DBU. DRC ", stats.drc_before,
-               " -> ", stats.drc_after);
-  } else {
-    RTLOG.info(Loc::current(), "SpacingOptimizer modified ", stats.modified_nets, " nets, shifted ", stats.shifted_subintervals, " intervals, rolled back ",
-               stats.drc_rollback_nets, " nets. Final PRL measurement skipped after partial rollback. DRC ", stats.drc_before, " -> ", stats.drc_after);
-  }
+  const auto prl_summary = stats.prl_after_exact
+                               ? RTUTIL.getString("PRL within one pitch ", stats.prl_1p_before_dbu, " -> ", stats.prl_1p_after_dbu, " DBU.")
+                               : "Final PRL measurement skipped after partial rollback.";
+  RTLOG.info(Loc::current(), "SpacingOptimizer modified ", stats.modified_nets, " nets, shifted ", stats.shifted_subintervals, " intervals (full=",
+             stats.full_pitch_shifts, ", double=", stats.double_pitch_shifts, ", half=", stats.half_pitch_shifts, "), rolled back ", stats.drc_rollback_nets,
+             " full nets. ", prl_summary, " DRC ", stats.drc_before, " -> ", stats.drc_after);
   RTLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
   return stats;
 }

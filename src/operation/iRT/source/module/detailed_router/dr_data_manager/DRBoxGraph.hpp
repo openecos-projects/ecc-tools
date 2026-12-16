@@ -402,6 +402,21 @@ class DRBoxGraph
   int16_t yLocalGCell(int32_t y) const { return _y_local_gcell[y]; }
   bool xOnTrack(int32_t z, int32_t x) const { return _layer_x_on_track[static_cast<size_t>(z) * _nx + x] != 0; }
   bool yOnTrack(int32_t z, int32_t y) const { return _layer_y_on_track[static_cast<size_t>(z) * _ny + y] != 0; }
+  bool isLayerPreferOnTrack(int32_t z, int32_t x, int32_t y) const
+  {
+    const DRLayerSearchParam& param = _layer_params[z];
+    if (param.prefer_horizontal) {
+      return yOnTrack(z, y);
+    }
+    if (param.prefer_vertical) {
+      return xOnTrack(z, x);
+    }
+    return xOnTrack(z, x) && yOnTrack(z, y);
+  }
+  bool isViaOnTrack(int32_t zu, int32_t zv, int32_t x, int32_t y) const
+  {
+    return isLayerPreferOnTrack(zu, x, y) && isLayerPreferOnTrack(zv, x, y);
+  }
   const std::array<int32_t, 6>& strides() const { return _strides; }
   void setCutSpacingTable(std::vector<std::vector<DRCutSpacingTarget>> table) { _cut_spacing_table = std::move(table); }
   const std::vector<DRCutSpacingTarget>& cutSpacingTargets(int32_t cut_layer_idx) const { return _cut_spacing_table[cut_layer_idx]; }

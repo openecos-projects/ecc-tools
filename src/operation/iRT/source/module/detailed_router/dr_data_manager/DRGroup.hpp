@@ -18,6 +18,7 @@
 
 #include "Direction.hpp"
 #include "LayerCoord.hpp"
+#include "ViaMasterIdx.hpp"
 
 namespace irt {
 
@@ -28,8 +29,10 @@ class DRGroup
   ~DRGroup() = default;
   // getter
   std::map<LayerCoord, std::set<Direction>, CmpLayerCoordByXASC>& get_coord_direction_map() { return _coord_direction_map; }
+  std::map<LayerCoord, ViaMasterIdx, CmpLayerCoordByXASC>& get_coord_via_master_map() { return _coord_via_master_map; }
   // const getter
   const std::map<LayerCoord, std::set<Direction>, CmpLayerCoordByXASC>& get_coord_direction_map() const { return _coord_direction_map; }
+  const std::map<LayerCoord, ViaMasterIdx, CmpLayerCoordByXASC>& get_coord_via_master_map() const { return _coord_via_master_map; }
   // setter
   void set_coord_direction_map(const std::map<LayerCoord, std::set<Direction>, CmpLayerCoordByXASC>& coord_direction_map)
   {
@@ -39,6 +42,7 @@ class DRGroup
 
  private:
   std::map<LayerCoord, std::set<Direction>, CmpLayerCoordByXASC> _coord_direction_map;
+  std::map<LayerCoord, ViaMasterIdx, CmpLayerCoordByXASC> _coord_via_master_map;
 };
 
 }  // namespace irt
