@@ -16,13 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <span>
 #include <string>
-
-namespace spef {
-struct ConnEntry;
-struct Net;
-struct ResCap;
-}  // namespace spef
 
 namespace ista {
 class ParasiticNet;
@@ -30,6 +25,10 @@ class ParasiticNode;
 
 class Parasitics;
 class Network;
+struct SpefBinding;
+struct SpefElement;
+struct SpefNameSyntax;
+struct SpefNetMatch;
 class ReadParasitics
 {
  public:
@@ -39,12 +38,11 @@ class ReadParasitics
  private:
   Parasitics& _parasitics;
   const Network& _network;
-  bool connectionsMatch(const spef::Net& net, const std::string& net_name) const;
-  void readNet(spef::Net& spef_net);
-  void readConnection(ParasiticNet& parasitic_net, spef::ConnEntry& spef_conn);
-  void readCapacitance(ParasiticNet& parasitic_net, spef::ResCap& spef_cap, const std::string& driver_instance,
-                      const std::string& driver_pin);
-  void readResistance(ParasiticNet& parasitic_net, spef::ResCap& spef_res);
+  void readSections(const SpefNameSyntax& syntax, std::span<const SpefNetMatch> sections);
+  void readNet(ParasiticNet& parasitic_net, const SpefBinding& binding);
+  void readCapacitance(ParasiticNet& parasitic_net, const SpefElement& spef_cap, const std::string& driver_instance,
+                       const std::string& driver_pin);
+  void readResistance(ParasiticNet& parasitic_net, const SpefElement& spef_res);
   double readCapacitance(double spef_capacitance);
   double readResistance(double spef_resistance);
   double unitScale(std::string& spef_unit, std::string& target_unit);

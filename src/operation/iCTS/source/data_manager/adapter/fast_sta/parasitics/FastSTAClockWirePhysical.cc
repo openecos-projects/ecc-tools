@@ -921,7 +921,7 @@ auto preparePhysicalEnvironment(FastStaContext& context, const ClockWireTechnolo
   }
   auto prepared = std::make_shared<FastStaClockWirePhysicalEnvironment>();
   std::unordered_set<std::string> movable_core_instances;
-  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances);
+  auto fixed = context.wrapper->queryPlacedPinRoutingMetal(&movable_core_instances, &technology);
   if (!fixed)
     return "layered_placed_pin_metal_unavailable";
   std::unordered_set<std::string> hard_obstacle_instances;

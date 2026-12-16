@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
+#include <algorithm>
+
 #include "AdjacentCutSpacingRule.hpp"
 #include "IdbEnum.h"
 #include "Monitor.hpp"
@@ -603,21 +605,13 @@ void DataManager::wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_l
   }
   // SameLayerCutSpacingRule
   {
-    SameLayerCutSpacingRule& same_layer_cut_spacing_rule = cut_layer.get_same_layer_cut_spacing_rule();
-    if (!idb_layer->get_spacings().empty()) {
-      for (auto& cut_spacing : idb_layer->get_spacings()) {
-        if (cut_spacing->get_adjacent_cuts().has_value()) {
-          continue;
-        }
-        SameLayerCutSpacing same_layer_cut_spacing;
-        same_layer_cut_spacing.curr_spacing = cut_spacing->get_spacing();
-        same_layer_cut_spacing.curr_prl = -1;
-        same_layer_cut_spacing.curr_prl_spacing = -1;
-        same_layer_cut_spacing.has_same_net = cut_spacing->get_has_same_net();
-        same_layer_cut_spacing_rule.spacings.push_back(same_layer_cut_spacing);
+    auto& spacings = cut_layer.get_same_layer_cut_spacing_rule().spacings;
+    for (const auto* cut_spacing : idb_layer->get_spacings()) {
+      if (!cut_spacing->get_adjacent_cuts().has_value()) {
+        spacings.push_back({cut_spacing->get_spacing(), -1, -1, cut_spacing->get_has_same_net()});
       }
-      exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
-    } else if (!idb_layer->get_lef58_spacing_table().empty()) {
+    }
+    if (!idb_layer->get_lef58_spacing_table().empty() && std::ranges::all_of(spacings, &SameLayerCutSpacing::has_same_net)) {
       idb::cutlayer::Lef58SpacingTable* spacing_table = nullptr;
       for (std::shared_ptr<idb::cutlayer::Lef58SpacingTable>& spacing_table_ptr : idb_layer->get_lef58_spacing_table()) {
         if (spacing_table_ptr.get()->get_second_layer().has_value()) {
@@ -632,9 +626,11 @@ void DataManager::wrapCutDesignRule(CutLayer& cut_layer, idb::IdbLayerCut* idb_l
         int32_t curr_spacing = cut_spacing.get_cut_spacing1().value();
         int32_t curr_prl = spacing_table->get_prl().value().get_prl();
         int32_t curr_prl_spacing = cut_spacing.get_cut_spacing2().value();
-        same_layer_cut_spacing_rule.spacings.push_back({curr_spacing, curr_prl, curr_prl_spacing, false});
-        exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
+        spacings.push_back({curr_spacing, curr_prl, curr_prl_spacing, false});
       }
+    }
+    if (!spacings.empty()) {
+      exist_rule_set.insert(ViolationType::kSameLayerCutSpacing);
     }
   }
 }

@@ -219,6 +219,10 @@ ConnectType classifyRegularNet(idb::IdbNet* idb_net, const std::unordered_map<st
   if (idb_net->is_ground()) {
     return ConnectType::kGround;
   }
+  // An omitted USE still permits a physical rail or pure PG terminals to identify the supply.
+  if (idb_net->has_explicit_non_pg_special_use()) {
+    return ConnectType::kNone;
+  }
   if (!special_nets_by_name.empty()) {
     auto iter = special_nets_by_name.find(idb_net->get_net_name());
     if (iter != special_nets_by_name.end()) {
@@ -254,6 +258,9 @@ ConnectType classifyRegularNet(idb::IdbNet* idb_net, const std::unordered_map<st
       }
     }
   }
+  // Verilog supply ports can lack a PG type. A DEF SPECIALNETS entry
+  // without USE needs consistent PG terminals when no physical rail matched.
+  const bool allow_untyped_io = !has_special_nets && !idb_net->has_special_def_section();
   bool has_untyped_io_term = false;
   if (idb::IdbPins* io_pins = idb_net->get_io_pins(); io_pins != nullptr) {
     for (idb::IdbPin* pin : io_pins->get_pin_list()) {
@@ -264,7 +271,7 @@ ConnectType classifyRegularNet(idb::IdbNet* idb_net, const std::unordered_map<st
         has_power_term = true;
       } else if (term->is_ground()) {
         has_ground_term = true;
-      } else if (!has_special_nets && (term->get_type() == idb::IdbConnectType::kSignal || term->get_type() == idb::IdbConnectType::kNone)) {
+      } else if (allow_untyped_io && (term->get_type() == idb::IdbConnectType::kSignal || term->get_type() == idb::IdbConnectType::kNone)) {
         has_untyped_io_term = true;
       } else {
         has_non_pg_term = true;
@@ -632,7 +639,8 @@ void LVSInterface::wrapNetList(idb::IdbDesign* design, DesignData& design_data, 
       if (idb_net == nullptr) {
         continue;
       }
-      if (cache.regular_net_connect_types.at(idb_net) != ConnectType::kNone) {
+      // wrapDefRoutingData independently retains pinless conductors for shorts.
+      if (cache.regular_net_connect_types.at(idb_net) != ConnectType::kNone || (idb_net->is_pinless_special_net() && !idb_net->has_unmodeled_def_routing())) {
         continue;
       }
       std::string net_name = getNormalizedNetName(idb_net->get_net_name());

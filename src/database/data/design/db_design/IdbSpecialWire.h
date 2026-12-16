@@ -32,7 +32,9 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -94,6 +96,15 @@ enum class SegmentType : int8_t
   kMax
 };
 
+struct IdbViaArray
+{
+  int32_t num_x = 1;
+  int32_t num_y = 1;
+  int32_t step_x = 0;
+  int32_t step_y = 0;
+  bool operator==(const IdbViaArray&) const = default;
+};
+
 class IdbSpecialWireSegment : public IdbObject
 {
  public:
@@ -103,7 +114,7 @@ class IdbSpecialWireSegment : public IdbObject
   // getter
   const bool is_new_layer() { return _is_new_layer; }
   //  const string get_layer_name()const {return _layer->get_name();}
-  IdbLayer* get_layer() { return _layer; }
+  IdbLayer* get_layer() const { return _layer; }
   const int32_t get_route_width() const { return _route_width; }
   const IdbWireShapeType get_shape_type() const { return _shape_type; }
   const int32_t get_style() const { return _style; }
@@ -111,18 +122,38 @@ class IdbSpecialWireSegment : public IdbObject
   bool is_follow_pin() { return _shape_type == IdbWireShapeType::kFollowPin ? true : false; }
   bool is_line() { return (is_tripe() || is_follow_pin()) && get_point_num() >= _POINT_MAX_ ? true : false; }
   vector<IdbCoordinate<int32_t>*>& get_point_list() { return _point_list; }
-  int32_t get_point_num() { return _point_list.size(); }
+  const auto& get_point_list() const { return _point_list; }
+  int32_t get_point_num() const { return _point_list.size(); }
+  bool is_wire() const { return _point_list.size() >= 2; }
+  // Path masks are indexed by edge, followed by the optional RECT. A polygon
+  // has one mask shared by every tile. Unspecified edges have mask zero.
+  int32_t get_mask(size_t edge = 0) const;
+  void set_mask(int32_t mask, size_t edge = 0);
+  const auto& get_masks() const { return _masks; }
+  void set_masks(const std::vector<int32_t>& masks) { _masks = masks; }
+  using Polygon = std::vector<IdbCoordinate<int32_t>>;
+  bool is_polygon() const { return _polygon != nullptr; }
+  const Polygon& get_polygon() const;
+  void set_polygon(Polygon points);
+  // Path legs and absolute RECT, or a disjoint decomposition of POLYGON.
+  std::vector<IdbRect> get_metal_rects() const;
+  int32_t get_effective_width() const;
   IdbCoordinate<int32_t>* get_point(uint32_t index);
   IdbCoordinate<int32_t>* get_point_start();
   IdbCoordinate<int32_t>* get_point_second();
   const bool is_via() { return _is_via; }
-  IdbVia* get_via() { return _via; }
+  // get_via() is the DEF anchor. Physical consumers iterate all placements
+  // with get_via_list(), in row-major order, including the anchor exactly once.
+  IdbVia* get_via() const { return _via; }
+  std::span<IdbVia* const> get_via_list() const;
+  IdbViaArray get_via_array() const { return _via_array; }
+  bool set_via_array(IdbViaArray array);
   IdbCoordinate<int32_t>* get_point_left();
   IdbCoordinate<int32_t>* get_point_right();
   IdbCoordinate<int32_t>* get_point_top();
   IdbCoordinate<int32_t>* get_point_bottom();
   IdbRect* get_delta_rect() { return _delta_rect; }
-  std::optional<int32_t> get_point_ext(IdbCoordinate<int32_t>* point);
+  std::optional<int32_t> get_point_ext(IdbCoordinate<int32_t>* point) const;
   bool is_manual_edit() const { return _manual_edit; }
   void set_manual_edit(bool value = true) { _manual_edit = value; }
   const bool is_rect() { return _is_rect; }
@@ -138,7 +169,9 @@ class IdbSpecialWireSegment : public IdbObject
   void set_shape_type(string shape_type);
   void set_style(int32_t style) { _style = style; }
   void set_is_via(bool is_via) { _is_via = is_via; }
-  void set_via(IdbVia* via) { _via = via; }
+  void set_via(IdbVia* via);
+  // Transfer the anchor to a new segment without destroying its master.
+  IdbVia* release_via();
   void set_is_rect(bool is_rect) { _is_rect = is_rect; }
   void set_delta_rect(int32_t ll_x, int32_t ll_y, int32_t ur_x, int32_t ur_y);
   IdbVia* copy_via(IdbVia* via);
@@ -159,6 +192,12 @@ class IdbSpecialWireSegment : public IdbObject
   // string _layer_name;
   IdbLayer* _layer;
   IdbVia* _via;
+  IdbViaArray _via_array;
+  struct Placements;
+  std::unique_ptr<Placements> _placements;
+  struct PolygonData;
+  std::unique_ptr<PolygonData> _polygon;
+  std::vector<int32_t> _masks;
   int32_t _route_width;
   int32_t _style;
   IdbWireShapeType _shape_type;
@@ -240,7 +279,8 @@ class IdbSpecialWireList
 
   // getter
   vector<IdbSpecialWire*>& get_wire_list() { return _wire_list; }
-  int32_t get_num() { return _wire_list.size(); }
+  const auto& get_wire_list() const { return _wire_list; }
+  int32_t get_num() const { return _wire_list.size(); }
   IdbSpecialWire* find_wire(size_t index) { return _wire_list.size() > 0 && _wire_list.size() > index ? _wire_list[index] : nullptr; };
 
   // setter

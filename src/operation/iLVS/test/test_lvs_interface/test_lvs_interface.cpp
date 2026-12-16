@@ -28,6 +28,7 @@
 #include "LVSHeader.hpp"
 #include "LVSInterface.hpp"
 #include "NetlistData.hpp"
+#include "PDNChecker.hpp"
 #include "RoutingChecker.hpp"
 #include "Utility.hpp"
 #include "def_read.h"
@@ -45,8 +46,101 @@ struct DataManagerTestAccess
 
 }  // namespace ilvs
 
+namespace {
+void checkSpecialNetUse()
+{
+  using Type = idb::IdbConnectType;
+  idb::IdbLayout layout;
+  layout.get_units()->set_microns_dbu(1000);
+  auto* m1 = layout.get_layers()->set_layer("M1", "ROUTING");
+  auto* m2 = layout.get_layers()->set_layer("M2", "ROUTING");
+  m1->set_order(1);
+  m2->set_order(2);
+  auto* via = layout.get_via_list()->add_via("V12")->get_instance();
+  via->set_name("V12");
+  via->set_type_fixed();
+  via->get_bottom_layer_shape()->set_layer(m1);
+  via->get_bottom_layer_shape()->add_rect(-50, -50, 50, 50);
+  via->get_top_layer_shape()->set_layer(m2);
+  via->get_top_layer_shape()->add_rect(-50, -50, 50, 50);
+  auto* master = layout.get_cell_master_list()->set_cell_master("TAP");
+  master->set_type(idb::CellMasterType::kCore);
+  master->set_width(200);
+  master->set_height(200);
+  auto* term = master->add_term("P");
+  auto* shape = term->add_port(nullptr)->add_layer_shape();
+  shape->set_layer(m1);
+  shape->add_rect(0, 0, 100, 100);
+
+  const auto check = [&](Type lef_use, const char* def_use, bool same_name_rail, Type expected) {
+    term->set_type(lef_use);
+    idb::IdbDefService service(&layout);
+    const auto path = std::filesystem::temp_directory_path() / "test_lvs_interface_special_use.def";
+    std::ofstream(path) << "VERSION 5.8 ;\nDESIGN top ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 4000 4000 ) ;\n"
+                           "COMPONENTS 1 ;\n- U1 TAP + FIXED ( 1000 1000 ) N ;\nEND COMPONENTS\n"
+                           "SPECIALNETS 1 ;\n- rail ( U1 P ) "
+                        << def_use << " + FIXED M1 400 ( 1000 1050 ) ( 2000 * ) V12 ;\nEND SPECIALNETS\nEND DESIGN\n";
+    assert(idb::DefRead(&service).createDb(path.c_str()));
+    std::filesystem::remove(path);
+    auto* design = service.get_design();
+    if (same_name_rail) {
+      design->createOrFindSpecialNet("rail", Type::kPower);
+    }
+    auto def = LVSI.wrapDefData(design);
+    if (expected == Type::kNone) {
+      assert(def.get_net_map().contains("rail"));
+      assert(!def.get_pg_terminal_net_map().contains("U1/P"));
+      return;
+    }
+    assert(!def.get_net_map().contains("rail"));
+    assert(def.get_pg_terminal_net_map().at("U1/P") == "rail");
+    assert(def.get_terminal_connect_type_map().at("U1/P") == (expected == Type::kPower ? ilvs::ConnectType::kPower : ilvs::ConnectType::kGround));
+
+    idb::IdbDesign reference(&layout);
+    reference.set_design_name("top");
+    auto* inst = reference.createInstance("U1", "TAP");
+    assert(reference.connectPinToNet(inst->get_pin_by_term("P"), reference.createOrFindNet("rail", expected)));
+    ilvs::DataManager::initInst();
+    auto& db = LVSDM.getDatabase();
+    db.set_netlist_data(LVSI.wrapNetlistData(&reference));
+    db.set_def_data(std::move(def));
+    ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+    ilvs::EntityChecker::initInst();
+    ilvs::RoutingChecker::initInst();
+    ilvs::PDNChecker::initInst();
+    LVSEC.check();
+    LVSRC.check();
+    LVSPC.check();
+    assert(db.get_summary().ec_summary.violation_list.empty());
+    assert(db.get_summary().rc_summary.violation_list.empty());
+    assert(db.get_summary().pc_summary.violation_list.empty());
+    ilvs::PDNChecker::destroyInst();
+    ilvs::RoutingChecker::destroyInst();
+    ilvs::EntityChecker::destroyInst();
+    ilvs::DataManager::destroyInst();
+    if (!same_name_rail) {
+      // A signal IO alongside the PG instance terminal makes this a mixed set.
+      auto* io = design->createOrFindIoPin("sense");
+      io->set_term()->set_name("sense");
+      io->get_term()->set_type(Type::kSignal);
+      assert(design->connectPinToNet(io, design->get_net_list()->find_net("rail")));
+      assert(LVSI.wrapDefData(design).get_net_map().contains("rail"));
+    }
+  };
+  check(Type::kPower, "+ USE SIGNAL", false, Type::kNone);
+  check(Type::kPower, "+ USE SIGNAL", true, Type::kNone);
+  check(Type::kPower, "+ USE CLOCK", true, Type::kNone);
+  check(Type::kPower, "+ USE ANALOG", true, Type::kNone);
+  check(Type::kSignal, "", false, Type::kNone);
+  check(Type::kPower, "", false, Type::kPower);
+  check(Type::kGround, "", false, Type::kGround);
+  check(Type::kSignal, "", true, Type::kPower);
+}
+}  // namespace
+
 int main()
 {
+  checkSpecialNetUse();
   assert(ilvs::Utility::getIOName("IN") == "PIN/IN");
   assert(ilvs::Utility::getInstancePinName("u0", "A") == "u0/A");
   assert(ilvs::Utility::isIOName("PIN/IN"));
@@ -172,6 +266,23 @@ int main()
   assert(vss_net->get_instance_pin_list()->get_pin_list().empty());
   assert(vdd_pin->get_special_net() == nullptr);
   assert(vss_pin->get_special_net() == nullptr);
+
+  // Logical supply connections may coexist with the wildcard physical rails.
+  assert(design.connectPinToNet(vdd_pin, design.createOrFindNet("VDD", idb::IdbConnectType::kPower)));
+  assert(design.connectPinToNet(vss_pin, design.createOrFindNet("VSS", idb::IdbConnectType::kGround)));
+  auto dual = LVSI.wrapDefData(&design);
+  assert(dual.get_physical_graph().get_power_instance_pin_net_map() == physical_graph.get_power_instance_pin_net_map());
+  assert(dual.get_physical_graph().get_ground_instance_pin_net_map() == physical_graph.get_ground_instance_pin_net_map());
+  assert(dual.get_physical_graph().get_net_routing_graph_list().size() == 3);
+
+  // Explicit non-PG SPECIALNETS routing must take precedence over LEF-only supply inference.
+  auto* control = design.createOrFindNet("control", idb::IdbConnectType::kSignal);
+  control->set_has_special_def_section();
+  auto* tap = instance->addPin("TAP");
+  tap->set_term()->set_name("TAP");
+  tap->get_term()->set_type(idb::IdbConnectType::kPower);
+  assert(design.connectPinToNet(tap, control));
+  assert(!LVSI.wrapDefData(&design).get_physical_graph().get_power_instance_pin_net_map().contains("u0/TAP"));
 
   // Supply-role metadata follows LEF classes, not net/pin/instance spelling.
   auto* pad_site = layout.get_sites()->add_site_list("pad_site");
@@ -726,12 +837,20 @@ int main()
              "DIEAREA ( 0 0 ) ( 10000 10000 ) ;\n"
              "COMPONENTS 0 ;\n"
              "END COMPONENTS\n"
-             "SPECIALNETS 1 ;\n"
+             "SPECIALNETS 5 ;\n"
+             "  - bridge + FIXED MET1 100 ( 7600 7600 ) VIA12_SPLIT DO 2 BY 2 STEP 600 600\n"
+             "    + FIXED + MASK 2 + POLYGON MET1 ( 6000 5900 ) ( 8120 5900 ) ( 8120 8250 ) ( 7900 8250 ) ( 7900 6100 ) ( 6000 6100 ) ;\n"
+             "  - notch + RECT MET1 ( 6500 6300 ) ( 6800 6700 ) ;\n"
+             "  - decoration + FIXED MET1 400 ( 1250 7401 ) ( 1750 * ) ;\n"
+             "  - clk + USE CLOCK + ROUTED MET1 400 ( 1000 7000 ) ( 2000 * )\n"
+             "    + RECT MET1 ( 3000 6800 ) ( 3100 7200 ) + VIA VIA12_SPLIT W ( 3100 7000 ) ;\n"
              "  - VDD + USE POWER\n"
              "    + ROUTED MET2 0 ( 1000 1000 150 ) ( 3000 1000 ) VIA12_SPLIT\n"
              "      NEW MET1 100 + SHAPE RING ( 0 0 ) ( 400 0 ) ( 400 400 ) ;\n"
              "END SPECIALNETS\n"
-             "NETS 2 ;\n"
+             "NETS 4 ;\n"
+             "  - clk + USE CLOCK + ROUTED MET1 ( 2000 7000 ) ( 3000 * ) ;\n"
+             "  - VDD + USE POWER ;\n"
              "  - n_virt\n"
              "    + ROUTED MET1 ( 100 500 ) ( 300 500 ) VIRTUAL ( 2000 500 ) ( 2200 500 ) RECT ( -20 -20 20 20 ) ;\n"
              "  - n_pin_via ;\n"
@@ -774,6 +893,32 @@ int main()
     pv_seg->set_layer(gm2);
     pv_seg->add_point(5000, 5000);
     pv_seg->add_point(5250, 5000);
+
+    auto* clk = g_design->get_net_list()->find_net("clk");
+    auto add_clock_pin = [&](idb::IdbInstance* instance, const char* name, int x, idb::IdbConnectDirection direction) {
+      auto* pin = instance->addPin(name);
+      pin->set_term()->set_name(name);
+      pin->get_term()->set_direction(direction);
+      auto* shape = new idb::IdbLayerShape();
+      shape->set_layer(gm1);
+      shape->add_rect(x - 25, 6975, x + 25, 7025);
+      pin->get_port_box_list().push_back(shape);
+      assert(g_design->connectPinToNet(pin, clk));
+    };
+    add_clock_pin(u_pin_via, "CLKOUT", 1000, idb::IdbConnectDirection::kOutput);
+    add_clock_pin(u_sink, "CLKIN", 3000, idb::IdbConnectDirection::kInput);
+    auto* bridge = g_design->get_net_list()->find_net("bridge");
+    for (bool sink : {false, true}) {
+      auto* pin = (sink ? u_sink : u_pin_via)->addPin("ARRAY");
+      pin->set_term()->set_name("ARRAY");
+      pin->get_term()->set_direction(sink ? idb::IdbConnectDirection::kInput : idb::IdbConnectDirection::kOutput);
+      auto* shape = new idb::IdbLayerShape();
+      shape->set_layer(sink ? gm2 : gm1);
+      const int c = sink ? 8200 : 6000;
+      shape->add_rect(c - 20, c - 20, c + 20, c + 20);
+      pin->get_port_box_list().push_back(shape);
+      assert(g_design->connectPinToNet(pin, bridge));
+    }
 
     ilvs::DataManager::initInst();
     ilvs::RoutingChecker::initInst();
@@ -832,6 +977,84 @@ int main()
     LVSRC.check();
     // n_pin_via connects u_pv/Y (MET1 + internal VIA12_SPLIT) -> MET2 wire -> u_sink/A (MET2) with 0 opens!
     assert(LVSDM.getDatabase().get_summary().rc_summary.open_net_num == 0);
+
+    auto& db = LVSDM.getDatabase();
+    const auto& graph = db.get_def_data().get_physical_graph();
+    const auto* stripe = graph.getNetRoutingGraph("decoration");
+    assert(stripe && stripe->get_routing_shape_list().size() == 1);
+    assert(!db.get_def_data().get_net_map().contains("decoration"));
+    assert(db.get_def_data().get_net_map().contains("n_virt"));  // Ordinary NETS remain subject to logical checks.
+    assert(graph.get_power_instance_pin_net_map().empty() && graph.get_ground_instance_pin_net_map().empty());
+    assert(graph.get_power_net_name_set().size() == 1 && graph.get_power_net_name_set().contains("VDD"));
+    const auto* clock_graph = graph.getNetRoutingGraph("clk");
+    assert(clock_graph && clock_graph->get_via_shape_idx_pair_list().size() == 2);
+    assert(clock_graph->get_routing_shape_list().size() == 8);  // 2 pins, 2 wires, RECT and 3 rotated landings
+    const auto check_clock = [&] {
+      db.get_def_data() = LVSI.wrapDefData(g_design);
+      ilvs::DataManagerTestAccess::buildPhysicalGraph(LVSDM);
+      LVSRC.check();
+    };
+    check_clock();
+    const auto& routing = db.get_summary().rc_summary;
+    assert(routing.violation_list.empty());
+    auto* array = bridge->get_special_wire_list()->find_wire(0)->get_segment(0);
+    assert(bridge->checkConnection() && array->set_via_array({2, 1, 600, 600}));
+    check_clock();
+    assert(routing.short_net_num == 0 && routing.open_net_num == 1);
+    assert(routing.violation_list.front().get_net_name() == "bridge");
+    assert(array->set_via_array({2, 2, 600, 600}));
+    check_clock();
+    assert(routing.violation_list.empty());
+    // A 2W regular clock touches the probe at y=7100. A TAPER leaves 50 DBU.
+    auto& wide = g_design->get_non_default_rules()["W2S2"];
+    wide.name = "W2S2";
+    wide.layers.push_back({"MET1", 200, {}, 180, 120});
+    clk->set_non_default_rule_name("W2S2");
+    auto* regular = clk->get_wire_list()->find_wire(0)->get_segment_list().at(0);
+    auto* ndr_probe = g_design->get_net_list()->find_net("decoration")->get_special_wire_list()->find_wire(0)->get_segment(0);
+    ndr_probe->get_point_start()->set_xy(2350, 7301);
+    ndr_probe->get_point_second()->set_xy(2750, 7301);
+    check_clock();
+    assert(routing.violation_list.empty());
+    ndr_probe->get_point_start()->set_xy(2350, 7300);
+    ndr_probe->get_point_second()->set_xy(2750, 7300);
+    check_clock();
+    assert(routing.open_net_num == 0 && routing.short_net_num == 1);
+    regular->set_taper();
+    check_clock();
+    assert(routing.violation_list.empty());
+    regular->set_taper(false);
+    clk->set_non_default_rule_name("");
+    // Closing the 1 DBU gap must still short the pinless stripe to clk.
+    auto* decoration = g_design->get_net_list()->find_net("decoration");
+    auto* segment = decoration->get_special_wire_list()->find_wire(0)->get_segment(0);
+    segment->get_point_start()->set_xy(1250, 7400);
+    segment->get_point_second()->set_xy(1750, 7400);
+    check_clock();
+    assert(routing.short_net_num == 1);
+    assert(routing.violation_list.front().get_related_net_name_list() == std::vector<std::string>({"clk", "decoration"}));
+    decoration->clear_special_wire_list();
+    auto* other = g_design->createOrFindNet("other");
+    auto* probe = other->get_wire_list()->add_wire()->add_segment();
+    probe->set_layer(gm1);
+    probe->add_point(1250, 7250);
+    probe->add_point(1750, 7250);
+    check_clock();
+    assert(routing.open_net_num == 0 && routing.short_net_num == 1);
+    assert(routing.violation_list.front().get_violation_type() == ilvs::ViolationType::kRoutingShort);
+    assert(routing.violation_list.front().get_related_net_name_list() == std::vector<std::string>({"clk", "other"}));
+    clk->clear_special_wire_list();
+    check_clock();
+    assert(routing.short_net_num == 0 && routing.open_net_num == 1);
+    assert(routing.violation_list.front().get_violation_type() == ilvs::ViolationType::kRoutingOpen);
+    assert(routing.violation_list.front().get_net_name() == "clk");
+    assert(routing.violation_list.front().get_terminal_name_list() == std::vector<std::string>{"u_sink/CLKIN"});
+    auto* restored = clk->get_special_wire_list()->add_wire()->add_segment();
+    restored->set_layer(gm1);
+    restored->set_route_width(400);
+    restored->add_point(1000, 7000);
+    restored->add_point(2000, 7000);
+    other->clear_wire_list();
 
     n_pin_via->set_has_unmodeled_def_routing(true);
     g_design->get_net_list()->find_net("n_virt")->set_has_unmodeled_def_routing(true);

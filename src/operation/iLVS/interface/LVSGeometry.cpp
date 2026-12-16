@@ -14,6 +14,8 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
+#include <type_traits>
+
 #include "DefData.hpp"
 #include "IdbDesign.h"
 #include "IdbDie.h"
@@ -316,40 +318,25 @@ void LVSInterface::wrapNetWireData(idb::IdbDesign* design, DefData& def_data)
       if (routing_graph == nullptr) {
         continue;
       }
-      if (idb::IdbRegularWireList* wire_list = idb_net->get_wire_list(); wire_list != nullptr) {
-        for (idb::IdbRegularWire* wire : wire_list->get_wire_list()) {
-          if (wire == nullptr) {
-            continue;
+      idb_net->for_each_segment([&](auto* segment) {
+        if (!segment || !segment->get_layer() || !segment->get_layer()->is_routing()) {
+          return;
+        }
+        if constexpr (std::is_same_v<decltype(segment), idb::IdbSpecialWireSegment*>) {
+          for (const auto& rect : segment->get_metal_rects()) {
+            appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), rect));
           }
-          for (idb::IdbRegularWireSegment* segment : wire->get_segment_list()) {
-            if (segment == nullptr || segment->get_layer() == nullptr || !segment->get_layer()->is_routing()) {
-              continue;
+        } else {
+          segment->for_each_wire_rect([&](size_t, idb::IdbRect rect) { appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), rect)); });
+          if (segment->is_rect() && segment->get_delta_rect() != nullptr) {
+            idb::IdbRect patch_rect(segment->get_delta_rect());
+            if (idb::IdbCoordinate<int32_t>* anchor = segment->get_point_end(); anchor != nullptr) {
+              patch_rect.moveByStep(anchor->get_x(), anchor->get_y());
             }
-            const auto& point_list = segment->get_point_list();
-            if (point_list.size() >= 2) {
-              auto* routing_layer = dynamic_cast<idb::IdbLayerRouting*>(segment->get_layer());
-              int32_t routing_width = routing_layer == nullptr ? 0 : std::max(routing_layer->get_width(), 0);
-              for (size_t idx = 0; idx + 1 < point_list.size(); ++idx) {
-                idb::IdbCoordinate<int32_t>* point_1 = point_list[idx];
-                idb::IdbCoordinate<int32_t>* point_2 = point_list[idx + 1];
-                if (point_1 == nullptr || point_2 == nullptr || segment->is_virtual(point_2)) {
-                  continue;
-                }
-                idb::IdbRect wire_rect = makeWireRect(*point_1, *point_2, routing_width, segment->get_point_ext(point_1).value_or(routing_width / 2),
-                                                      segment->get_point_ext(point_2).value_or(routing_width / 2));
-                appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), wire_rect));
-              }
-            }
-            if (segment->is_rect() && segment->get_delta_rect() != nullptr) {
-              idb::IdbRect patch_rect(segment->get_delta_rect());
-              if (idb::IdbCoordinate<int32_t>* anchor = segment->get_point_end(); anchor != nullptr) {
-                patch_rect.moveByStep(anchor->get_x(), anchor->get_y());
-              }
-              appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), patch_rect));
-            }
+            appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), patch_rect));
           }
         }
-      }
+      });
     }
   }
 }
@@ -369,21 +356,13 @@ void LVSInterface::wrapNetViaData(idb::IdbDesign* design, DefData& def_data)
       if (routing_graph == nullptr) {
         continue;
       }
-      if (idb::IdbRegularWireList* wire_list = idb_net->get_wire_list(); wire_list != nullptr) {
-        for (idb::IdbRegularWire* wire : wire_list->get_wire_list()) {
-          if (wire == nullptr) {
-            continue;
-          }
-          for (idb::IdbRegularWireSegment* segment : wire->get_segment_list()) {
-            if (segment == nullptr || !segment->is_via()) {
-              continue;
-            }
-            for (idb::IdbVia* via : segment->get_via_list()) {
-              wrapRoutingDataVia(via, *routing_graph);
-            }
+      idb_net->for_each_segment([&](auto* segment) {
+        if (segment) {
+          for (auto* via : segment->get_via_list()) {
+            wrapRoutingDataVia(via, *routing_graph);
           }
         }
-      }
+      });
     }
   }
 }
@@ -629,7 +608,11 @@ void LVSInterface::wrapSpecialNetWireData(idb::IdbDesign* design, DefData& def_d
                 appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), wire_rect));
               }
             }
-            if (segment->is_rect() && segment->get_delta_rect() != nullptr) {
+            if (segment->is_polygon()) {
+              for (const auto& rect : segment->get_metal_rects()) {
+                appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), rect));
+              }
+            } else if (segment->is_rect() && segment->get_delta_rect() != nullptr) {
               appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), *segment->get_delta_rect()));
             }
           }
@@ -661,7 +644,9 @@ void LVSInterface::wrapSpecialNetViaData(idb::IdbDesign* design, DefData& def_da
           }
           for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
             if (segment != nullptr && segment->is_via()) {
-              wrapRoutingDataVia(segment->get_via(), *routing_graph);
+              for (auto* via : segment->get_via_list()) {
+                wrapRoutingDataVia(via, *routing_graph);
+              }
             }
           }
         }

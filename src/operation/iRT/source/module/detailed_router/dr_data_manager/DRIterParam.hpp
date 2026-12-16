@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace irt {
@@ -36,6 +37,7 @@ class DRIterParam
     _via_unit = via_unit;
     _size = size;
     _offset = offset;
+    _offset_y = offset;
     _schedule_interval = schedule_interval;
     _fixed_rect_unit = fixed_rect_unit;
     _routed_rect_unit = routed_rect_unit;
@@ -54,6 +56,8 @@ class DRIterParam
   double get_via_unit() const { return _via_unit; }
   int32_t get_size() const { return _size; }
   int32_t get_offset() const { return _offset; }
+  int32_t get_offset_x() const { return _offset; }
+  int32_t get_offset_y() const { return _offset_y; }
   int32_t get_schedule_interval() const { return _schedule_interval; }
   double get_fixed_rect_unit() const { return _fixed_rect_unit; }
   double get_routed_rect_unit() const { return _routed_rect_unit; }
@@ -69,11 +73,23 @@ class DRIterParam
   void set_final_clean(bool enabled = true) { _final_clean = enabled; }
   bool get_allow_pin_short_jog() const { return _allow_pin_short_jog; }
   void set_allow_pin_short_jog(bool enabled = true) { _allow_pin_short_jog = enabled; }
+  void set_reroute_clean_box(bool enabled) { _reroute_clean_box = enabled; }
+  void retain_routing_effort(const DRIterParam& previous)
+  {
+    _fixed_rect_unit = std::max(_fixed_rect_unit, previous._fixed_rect_unit);
+    _routed_rect_unit = std::max(_routed_rect_unit, previous._routed_rect_unit);
+    _violation_unit = std::max(_violation_unit, previous._violation_unit);
+    _max_routed_times = std::max(_max_routed_times, previous._max_routed_times);
+    _all_violation_update |= previous._all_violation_update;
+  }
   // Change one cleanup window's phase without mutating the shared schedule.
-  DRIterParam with_offset(int32_t offset) const
+  DRIterParam with_offset(int32_t offset) const { return with_window(_size, offset, offset); }
+  DRIterParam with_window(int32_t size, int32_t offset_x, int32_t offset_y) const
   {
     DRIterParam result = *this;
-    result._offset = offset;
+    result._size = size;
+    result._offset = offset_x;
+    result._offset_y = offset_y;
     return result;
   }
 
@@ -85,6 +101,7 @@ class DRIterParam
   double _via_unit = 0;
   int32_t _size = -1;
   int32_t _offset = -1;
+  int32_t _offset_y = -1;
   int32_t _schedule_interval = -1;
   double _fixed_rect_unit = 0;
   double _routed_rect_unit = 0;
