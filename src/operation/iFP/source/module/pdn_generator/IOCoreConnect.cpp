@@ -36,10 +36,13 @@
 
 namespace ifp {
 
-inline int32_t pinRouteWidth(const InstancePinShape& pin, const RoutingLayer* layer, int32_t target_width)
+inline int32_t pinRouteWidth(const InstancePinShape& pin, DieSide side, const RoutingLayer* layer, int32_t target_width)
 {
-  const int32_t span = std::min(pin.get_width(), pin.get_height());
-  return (target_width <= span && target_width >= layer->get_min_width()) ? target_width : 0;
+  if (layer == nullptr || target_width < layer->get_min_width() || (layer->get_max_width() > 0 && target_width > layer->get_max_width())) {
+    return 0;
+  }
+  const int32_t span = (side == DieSide::kLeft || side == DieSide::kRight) ? pin.get_height() : pin.get_width();
+  return target_width <= span ? target_width : 0;
 }
 
 inline PGSegment makeIOLine(const std::string& net, const std::string& layer, int32_t width, const PlanarCoord& start, const PlanarCoord& end)
@@ -114,13 +117,20 @@ inline PlanarCoord ioRouteStart(DieSide side, const InstancePinShape& pin, int32
                                          : snapIOTangentInside(tangent, pin.get_ll_x(), pin.get_ur_x(), width, grid);
   if (tangent_coord == INT32_MIN)
     return PlanarCoord(INT32_MIN, INT32_MIN);
-  if (side == DieSide::kLeft)
-    return PlanarCoord(pin.get_ur_x() - width, tangent_coord);
-  if (side == DieSide::kRight)
-    return PlanarCoord(pin.get_ll_x() + width, tangent_coord);
-  if (side == DieSide::kBottom)
-    return PlanarCoord(tangent_coord, pin.get_ur_y() - width);
-  return PlanarCoord(tangent_coord, pin.get_ll_y() + width);
+  if (side == DieSide::kLeft) {
+    const int32_t x = FPUTIL.alignUp(std::max(pin.get_ll_x(), pin.get_ur_x() - width), grid);
+    return x < pin.get_ur_x() ? PlanarCoord(x, tangent_coord) : PlanarCoord(INT32_MIN, INT32_MIN);
+  }
+  if (side == DieSide::kRight) {
+    const int32_t x = FPUTIL.alignDown(std::min(pin.get_ur_x(), pin.get_ll_x() + width), grid);
+    return x > pin.get_ll_x() ? PlanarCoord(x, tangent_coord) : PlanarCoord(INT32_MIN, INT32_MIN);
+  }
+  if (side == DieSide::kBottom) {
+    const int32_t y = FPUTIL.alignUp(std::max(pin.get_ll_y(), pin.get_ur_y() - width), grid);
+    return y < pin.get_ur_y() ? PlanarCoord(tangent_coord, y) : PlanarCoord(INT32_MIN, INT32_MIN);
+  }
+  const int32_t y = FPUTIL.alignDown(std::min(pin.get_ur_y(), pin.get_ll_y() + width), grid);
+  return y > pin.get_ll_y() ? PlanarCoord(tangent_coord, y) : PlanarCoord(INT32_MIN, INT32_MIN);
 }
 
 inline PlanarCoord ioInnerBoundaryPoint(DieSide side, const PlanarRect& box, int32_t tangent)
@@ -263,17 +273,42 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
   {
     kDirectExtension,
     kCrossLayerBridge,
-    kStraightBridge
+    kStraightBridge,
+    kStepUpExtension,
+    kStepUpBridge
   };
   const auto route_name = [](RouteMode mode) {
-    if (mode == RouteMode::kDirectExtension)
-      return "direct_extension";
-    return mode == RouteMode::kCrossLayerBridge ? "cross_layer_bridge" : "straight_bridge";
+    switch (mode) {
+      case RouteMode::kDirectExtension:
+        return "direct_extension";
+      case RouteMode::kCrossLayerBridge:
+        return "cross_layer_bridge";
+      case RouteMode::kStraightBridge:
+        return "straight_bridge";
+      case RouteMode::kStepUpExtension:
+        return "step_up_extension";
+      case RouteMode::kStepUpBridge:
+        return "step_up_bridge";
+    }
+    return "straight_bridge";
+  };
+
+  auto stack_max_width = [&](const RoutingLayer& first, const RoutingLayer& second) {
+    const int32_t low_order = std::min(first.get_order(), second.get_order());
+    const int32_t high_order = std::max(first.get_order(), second.get_order());
+    int32_t cap = INT32_MAX;
+    for (const auto& layer : database.get_routing_layer_list()) {
+      if (layer.get_order() >= low_order && layer.get_order() <= high_order && layer.get_max_width() > 0) {
+        cap = std::min(cap, layer.get_max_width());
+      }
+    }
+    return cap;
   };
 
   auto access_separation = [&](const RoutingLayer& layer, int32_t width, const PlanarCoord& start, const PlanarCoord& end) {
-    int32_t separation = std::max(grid, layer.get_io_spacing());
-    const int32_t gap = (std::abs(end.get_x() - start.get_x()) + std::abs(end.get_y() - start.get_y())) - width;
+    const int32_t length = std::abs(end.get_x() - start.get_x()) + std::abs(end.get_y() - start.get_y());
+    int32_t separation = std::max({grid, layer.get_io_spacing(), FPI.getRoutingLayerSpacing(layer.get_name(), width, length)});
+    const int32_t gap = length - width;
     if (gap > 0 && layer.get_min_enclosed_area() > 0) {
       separation = std::max(separation, static_cast<int32_t>((int64_t(layer.get_min_enclosed_area()) + gap - 1) / gap));
     }
@@ -320,6 +355,190 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
              || (options.require_each_pin_layer && task.layers[pin_layer_name].count() == 0);
     };
 
+    const auto& die = database.get_die();
+    auto check_wire = [&](const RoutingLayer& layer, int32_t width, const PlanarCoord& p1, const PlanarCoord& p2, int32_t separation,
+                          const PlanarRect* shared_target, bool standalone_min_shape, auto& reject) -> std::optional<PGSegment> {
+      if (width < layer.get_min_width() || (layer.get_max_width() > 0 && width > layer.get_max_width())) {
+        reject("ILLEGAL_WIDTH");
+        return std::nullopt;
+      }
+      if (width % (2 * grid) != 0) {
+        reject("OFF_GRID_WIDTH");
+        return std::nullopt;
+      }
+      if (p1 == p2) {
+        reject("ALREADY_TOUCHING");
+        return std::nullopt;
+      }
+      if (p1.get_x() % grid || p1.get_y() % grid || p2.get_x() % grid || p2.get_y() % grid) {
+        reject("OFF_GRID_PATH");
+        return std::nullopt;
+      }
+      auto line = makeIOLine(net_name, layer.get_name(), width, p1, p2);
+      const PlanarRect box = wireRect(line);
+      if (box.get_ll_x() < die.get_ll_x() || box.get_ll_y() < die.get_ll_y() || box.get_ur_x() > die.get_ur_x() || box.get_ur_y() > die.get_ur_y()) {
+        reject("OUTSIDE_DIE");
+        return std::nullopt;
+      }
+      const int32_t length = std::abs(p2.get_x() - p1.get_x()) + std::abs(p2.get_y() - p1.get_y());
+      if (standalone_min_shape && length < layer.get_min_width()) {
+        reject("MIN_AREA");
+        return std::nullopt;
+      }
+      const int64_t area = int64_t(width) * (standalone_min_shape ? length : (length + width));
+      if (area < layer.get_min_area()) {
+        reject("MIN_AREA");
+        return std::nullopt;
+      }
+      if (!geometry.clear(layer.get_name(), box, net_idx, separation)) {
+        reject("FOREIGN_METAL_OR_OBS");
+        return std::nullopt;
+      }
+      if (!io_paths.clear(layer.get_name(), box, -2, separation, shared_target)) {
+        reject("BRIDGE_BLOCKED_SPACING");
+        return std::nullopt;
+      }
+      return line;
+    };
+
+    auto fit_crossing_via = [&](const RoutingLayer& first_layer, const PlanarRect& first_rect, const RoutingLayer& second_layer,
+                                const PlanarRect& second_rect, int32_t same_net_via_clearance, auto& reject) -> std::optional<PGSegment> {
+      const bool first_lower = first_layer.get_order() < second_layer.get_order();
+      const std::string& bottom_layer = first_lower ? first_layer.get_name() : second_layer.get_name();
+      const std::string& top_layer = first_lower ? second_layer.get_name() : first_layer.get_name();
+      const PlanarRect& bottom_rect = first_lower ? first_rect : second_rect;
+      const PlanarRect& top_rect = first_lower ? second_rect : first_rect;
+      const PlanarRect overlap = getOverlapRect(first_rect, second_rect);
+      if (overlap.get_width() <= 0 || overlap.get_height() <= 0) {
+        reject("CROSS_LAYER_VIA_INFEASIBLE");
+        return std::nullopt;
+      }
+
+      int32_t via_x = FPUTIL.alignDown((overlap.get_ll_x() + overlap.get_ur_x()) / 2, grid);
+      int32_t via_y = FPUTIL.alignDown((overlap.get_ll_y() + overlap.get_ur_y()) / 2, grid);
+      int32_t via_w = overlap.get_width();
+      int32_t via_h = overlap.get_height();
+      const auto [min_w, min_h] = FPI.getPGViaMinSize(bottom_layer, top_layer);
+      if (min_w > 0 && min_h > 0) {
+        const auto landing = fitLayerCrossingVia(bottom_layer, bottom_rect, top_layer, top_rect, overlap, min_w, min_h, grid);
+        if (!landing.has_value()) {
+          reject("CROSS_LAYER_VIA_INFEASIBLE");
+          return std::nullopt;
+        }
+        via_x = landing->x;
+        via_y = landing->y;
+        via_w = landing->width;
+        via_h = landing->height;
+      } else {
+        via_w = FPUTIL.alignDown(via_w, 2 * grid);
+        via_h = FPUTIL.alignDown(via_h, 2 * grid);
+        if (via_w <= 0 || via_h <= 0) {
+          reject("CROSS_LAYER_VIA_INFEASIBLE");
+          return std::nullopt;
+        }
+      }
+      PGSegment probe_via;
+      probe_via.set_net_name(net_name);
+      probe_via.set_type(PGSegmentType::kVia);
+      probe_via.set_bottom_layer_name(bottom_layer);
+      probe_via.set_top_layer_name(top_layer);
+      probe_via.set_start_coord(via_x, via_y);
+      probe_via.set_end_coord(via_x, via_y);
+      probe_via.set_generated(true);
+      if (!fitVia(probe_via, via_w, via_h)) {
+        reject("CROSS_LAYER_VIA_INFEASIBLE");
+        return std::nullopt;
+      }
+      auto contained = [](const PlanarRect& inner, const PlanarRect& outer) {
+        return inner.get_ll_x() >= outer.get_ll_x() && inner.get_ll_y() >= outer.get_ll_y() && inner.get_ur_x() <= outer.get_ur_x()
+               && inner.get_ur_y() <= outer.get_ur_y();
+      };
+      for (const auto& shape : viaLayerShapes(probe_via, technology_rules)) {
+        auto* via_layer = findRoutingLayer(shape.get_layer_name());
+        if (via_layer == nullptr || (via_layer->get_max_width() > 0 && std::min(shape.get_width(), shape.get_height()) > via_layer->get_max_width())
+            || (shape.get_layer_name() == bottom_layer && !contained(shape, bottom_rect))
+            || (shape.get_layer_name() == top_layer && !contained(shape, top_rect))) {
+          reject("CROSS_LAYER_VIA_INFEASIBLE");
+          return std::nullopt;
+        }
+        const int32_t via_spacing = std::max(0, FPI.getRoutingLayerSpacing(via_layer->get_name(), std::min(shape.get_width(), shape.get_height()),
+                                                                           std::max(shape.get_width(), shape.get_height())));
+        const int32_t via_keepout = std::max(via_spacing, same_net_via_clearance);
+        if (shape.get_ll_x() < die.get_ll_x() || shape.get_ll_y() < die.get_ll_y() || shape.get_ur_x() > die.get_ur_x() || shape.get_ur_y() > die.get_ur_y()
+            || !geometry.clear(shape.get_layer_name(), shape, net_idx, via_spacing) || !io_paths.clear(shape.get_layer_name(), shape, -2, via_keepout)
+            || !existing_vias.clear(shape.get_layer_name(), shape, -2, via_keepout)) {
+          reject("CROSS_LAYER_VIA_BLOCKED");
+          return std::nullopt;
+        }
+      }
+      return probe_via;
+    };
+
+    auto commit_via = [&](const PGSegment& spec) {
+      const size_t before_via = database.get_pg_segment_list().size();
+      if (!addViaSegment(pg_model, net_name, spec.get_bottom_layer_name(), spec.get_top_layer_name(), "", spec.get_start_x(), spec.get_start_y(),
+                         spec.get_via_width(), spec.get_via_height())) {
+        return false;
+      }
+      if (database.get_pg_segment_list().size() > before_via) {
+        PGSegment& added_via = database.get_pg_segment_list().back();
+        for (const auto& shape : viaLayerShapes(added_via, technology_rules)) {
+          geometry.add(shape.get_layer_name(), shape, net_idx);
+          io_paths.add(shape.get_layer_name(), shape, -1);
+          existing_vias.add(shape.get_layer_name(), shape, -1);
+        }
+      }
+      return true;
+    };
+
+    auto commit_wire = [&](PGSegment& line) {
+      const PlanarRect box = wireRect(line);
+      database.get_pg_segment_list().push_back(line);
+      addPGSegmentGeometry(geometry, database, database.get_pg_segment_list().back(), technology_rules);
+      io_paths.add(line.get_layer_name(), box, -1);
+    };
+
+    auto record_contact = [&](const std::string& pin_layer_name, const RoutingLayer& pin_layer, const std::string& route_layer_name,
+                              const IOStripeTarget& target, int32_t pin_width, int32_t route_width, int32_t segments_count, int32_t separation,
+                              const PlanarCoord& start, const PlanarCoord& io_inner, const PlanarCoord& end, const PlanarRect& pin_contact_box,
+                              const PlanarRect& stripe_contact_box, RouteMode mode, bool has_via) {
+      auto& stats = task.layers[pin_layer_name];
+      const int32_t tangent = normal_x ? start.get_y() : start.get_x();
+      task.access_points[pin_layer_name].push_back({tangent, pin_width, separation});
+      ++task.contacts;
+      ++task.routes_per_stripe[target.database_index];
+      stats.stripes.insert(target.database_index);
+      if (mode == RouteMode::kDirectExtension) {
+        ++stats.direct;
+        ++route_stats.direct_connections;
+      } else {
+        ++stats.bridge;
+        ++route_stats.bridge_connections;
+        if (has_via)
+          ++route_stats.cross_layer_connections;
+      }
+
+      const int32_t pad_x = std::midpoint(start.get_x(), io_inner.get_x());
+      const int32_t pad_y = std::midpoint(start.get_y(), io_inner.get_y());
+      const auto& box = instance.get_bounding_rect();
+      const int64_t center_distance = std::abs(2LL * pad_x - box.get_ll_x() - box.get_ur_x()) + std::abs(2LL * pad_y - box.get_ll_y() - box.get_ur_y());
+      const IOPowerLocation candidate{net_name, pin_layer_name, pin_layer.get_order(), pad_x, pad_y, center_distance};
+      auto [best, inserted] = pg_model.get_io_power_locations().try_emplace(instance.get_name(), candidate);
+      if (!inserted && candidate.preferredTo(best->second))
+        best->second = candidate;
+
+      const bool direct_like = mode == RouteMode::kDirectExtension || mode == RouteMode::kStepUpExtension;
+      contact_details.push_back(FPUTIL.getString(
+          instance.get_name(), "/", instance.get_io_cell_pin_name(), " PORT ", port, " net=", net_name, " mode=", route_name(mode),
+          " pin_layer=", pin_layer_name, " route_layer=", route_layer_name, " target_layer=", target.segment.get_layer_name(),
+          " lateral_layer=NA stripe_id=", target.database_index, " width=", route_width, " segments=", segments_count, " spacing=", separation, " start=(",
+          start.get_x(), ",", start.get_y(), ") end=(", end.get_x(), ",", end.get_y(), ")", " io_inner=(", io_inner.get_x(), ",", io_inner.get_y(), ")",
+          " stripe_inner=", direct_like ? std::string("NA") : FPUTIL.getString("(", end.get_x(), ",", end.get_y(), ")"),
+          " pin_box=", pin_contact_box.get_ll_x(), ",", pin_contact_box.get_ll_y(), ",", pin_contact_box.get_ur_x(), ",", pin_contact_box.get_ur_y(),
+          " stripe_box=", stripe_contact_box.get_ll_x(), ",", stripe_contact_box.get_ll_y(), ",", stripe_contact_box.get_ur_x(), ",",
+          stripe_contact_box.get_ur_y()));
+    };
+
     auto try_straight_path = [&](const InstancePinShape& pin, const IOStripeTarget& target, int32_t width, const PlanarCoord& start,
                                  const PlanarCoord& io_inner, const PlanarCoord& end, RouteMode mode) {
       const std::string& pin_layer_name = pin.get_layer_name();
@@ -340,15 +559,8 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
       const bool cross_layer = mode == RouteMode::kCrossLayerBridge;
       if (!cross_layer && pin_layer_name != target_layer_name)
         return reject("SAME_LAYER_REQUIRED");
-      if (width < route_layer->get_min_width() || (route_layer->get_max_width() > 0 && width > route_layer->get_max_width())) {
-        return reject("ILLEGAL_WIDTH");
-      }
       if (!cross_layer && width != target.segment.get_width())
         return reject("ILLEGAL_WIDTH");
-      if (width % (2 * grid) != 0)
-        return reject("OFF_GRID_WIDTH");
-      if (start == end)
-        return reject("ALREADY_TOUCHING");
 
       const int32_t first_axis = normal_x ? start.get_x() : start.get_y();
       const int32_t mid_axis = normal_x ? io_inner.get_x() : io_inner.get_y();
@@ -365,10 +577,10 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
           return reject("STRIPE_INNER_BOUNDARY_NOT_REACHED");
         }
       }
-
-      if (start.get_x() % grid || start.get_y() % grid || io_inner.get_x() % grid || io_inner.get_y() % grid || end.get_x() % grid || end.get_y() % grid) {
+      if (io_inner.get_x() % grid || io_inner.get_y() % grid) {
         return reject("OFF_GRID_PATH");
       }
+
       const int32_t tangent = normal_x ? start.get_y() : start.get_x();
       const int32_t separation = access_separation(*route_layer, width, start, end);
       for (const auto& access : task.access_points[pin_layer_name]) {
@@ -377,136 +589,224 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
         }
       }
 
-      const auto& die = database.get_die();
-      auto full_line = makeIOLine(net_name, pin_layer_name, width, start, end);
-      const PlanarRect wire_box = wireRect(full_line);
-      if (wire_box.get_ll_x() < die.get_ll_x() || wire_box.get_ll_y() < die.get_ll_y() || wire_box.get_ur_x() > die.get_ur_x()
-          || wire_box.get_ur_y() > die.get_ur_y()) {
-        return reject("OUTSIDE_DIE");
-      }
-      const int64_t area = int64_t(width) * (std::abs(end.get_x() - start.get_x()) + std::abs(end.get_y() - start.get_y()) + width);
-      if (area < route_layer->get_min_area())
-        return reject("MIN_AREA");
-      if (!geometry.clear(pin_layer_name, wire_box, net_idx, separation))
-        return reject("FOREIGN_METAL_OR_OBS");
       const PlanarRect target_seg_box = segmentRect(target.segment);
-      if (!io_paths.clear(pin_layer_name, wire_box, -2, separation, cross_layer ? nullptr : &target_seg_box)) {
-        return reject("BRIDGE_BLOCKED_SPACING");
-      }
+      auto line = check_wire(*route_layer, width, start, end, separation, cross_layer ? nullptr : &target_seg_box, false, reject);
+      if (!line)
+        return false;
+      const PlanarRect wire_box = wireRect(*line);
       const int32_t same_net_via_clearance = std::max(
           {separation, route_layer->get_spacing(), target_layer->get_spacing(), route_layer->get_prefer_track_pitch(), target_layer->get_prefer_track_pitch()});
       if (cross_layer && !existing_vias.clear(pin_layer_name, wire_box, -2, same_net_via_clearance)) {
         return reject("SAME_NET_VIA_SPACING");
       }
 
-      const PlanarRect pin_contact_box = segmentRect(full_line);
+      const PlanarRect pin_contact_box = segmentRect(*line);
       if (!coversPinCrossSection(pin_contact_box, pin, side)) {
         ++route_stats.pin_cross_section_failures;
         return reject("PIN_CROSS_SECTION_NOT_COVERED");
       }
-      const PlanarRect stripe_contact_box = cross_layer ? wire_box : ioContactBox(full_line);
+      const PlanarRect stripe_contact_box = cross_layer ? wire_box : ioContactBox(*line);
       if (!coversStripeCrossSection(stripe_contact_box, target.segment)) {
         ++route_stats.stripe_cross_section_failures;
         return reject("STRIPE_CROSS_SECTION_NOT_COVERED");
       }
 
+      std::optional<PGSegment> target_via;
       if (cross_layer) {
-        const bool pin_lower = route_layer->get_order() < target_layer->get_order();
-        const std::string& bottom_layer = pin_lower ? pin_layer_name : target_layer_name;
-        const std::string& top_layer = pin_lower ? target_layer_name : pin_layer_name;
-        const PlanarRect target_wire_box = wireRect(target.segment);
-        const PlanarRect& bottom_rect = pin_lower ? wire_box : target_wire_box;
-        const PlanarRect& top_rect = pin_lower ? target_wire_box : wire_box;
-        const PlanarRect overlap = getOverlapRect(wire_box, target_wire_box);
-        if (overlap.get_width() <= 0 || overlap.get_height() <= 0)
-          return reject("CROSS_LAYER_VIA_INFEASIBLE");
-
-        int32_t via_x = FPUTIL.alignDown((overlap.get_ll_x() + overlap.get_ur_x()) / 2, grid);
-        int32_t via_y = FPUTIL.alignDown((overlap.get_ll_y() + overlap.get_ur_y()) / 2, grid);
-        int32_t via_w = overlap.get_width();
-        int32_t via_h = overlap.get_height();
-        const auto [min_w, min_h] = FPI.getPGViaMinSize(bottom_layer, top_layer);
-        if (min_w > 0 && min_h > 0) {
-          const auto landing = fitLayerCrossingVia(bottom_layer, bottom_rect, top_layer, top_rect, overlap, min_w, min_h, grid);
-          if (!landing.has_value())
+        target_via = fit_crossing_via(*route_layer, wire_box, *target_layer, wireRect(target.segment), same_net_via_clearance, reject);
+        if (!target_via || !commit_via(*target_via)) {
+          if (target_via)
             return reject("CROSS_LAYER_VIA_INFEASIBLE");
-          via_x = landing->x;
-          via_y = landing->y;
-          via_w = landing->width;
-          via_h = landing->height;
-        }
-        PGSegment probe_via;
-        probe_via.set_net_name(net_name);
-        probe_via.set_type(PGSegmentType::kVia);
-        probe_via.set_bottom_layer_name(bottom_layer);
-        probe_via.set_top_layer_name(top_layer);
-        probe_via.set_start_coord(via_x, via_y);
-        probe_via.set_generated(true);
-        if (!fitVia(probe_via, via_w, via_h))
-          return reject("CROSS_LAYER_VIA_INFEASIBLE");
-        for (const auto& shape : viaLayerShapes(probe_via, technology_rules)) {
-          auto* via_layer = findRoutingLayer(shape.get_layer_name());
-          if (via_layer == nullptr)
-            return reject("CROSS_LAYER_VIA_INFEASIBLE");
-          const int32_t via_spacing = std::max(0, via_layer->get_spacing());
-          const int32_t via_keepout = std::max(via_spacing, same_net_via_clearance);
-          if (shape.get_ll_x() < die.get_ll_x() || shape.get_ll_y() < die.get_ll_y() || shape.get_ur_x() > die.get_ur_x() || shape.get_ur_y() > die.get_ur_y()
-              || !geometry.clear(shape.get_layer_name(), shape, net_idx, via_spacing) || !io_paths.clear(shape.get_layer_name(), shape, -2, via_keepout)
-              || !existing_vias.clear(shape.get_layer_name(), shape, -2, via_keepout)) {
-            return reject("CROSS_LAYER_VIA_BLOCKED");
-          }
-        }
-        const size_t before_via = database.get_pg_segment_list().size();
-        if (!addViaSegment(pg_model, net_name, bottom_layer, top_layer, "", via_x, via_y, via_w, via_h)) {
-          return reject("CROSS_LAYER_VIA_INFEASIBLE");
-        }
-        if (database.get_pg_segment_list().size() > before_via) {
-          PGSegment& added_via = database.get_pg_segment_list().back();
-          for (const auto& shape : viaLayerShapes(added_via, technology_rules)) {
-            geometry.add(shape.get_layer_name(), shape, net_idx);
-            io_paths.add(shape.get_layer_name(), shape, -1);
-            existing_vias.add(shape.get_layer_name(), shape, -1);
-          }
+          return false;
         }
       }
 
-      database.get_pg_segment_list().push_back(full_line);
-      addPGSegmentGeometry(geometry, database, full_line, technology_rules);
-      io_paths.add(full_line.get_layer_name(), wire_box, -1);
-
-      task.access_points[pin_layer_name].push_back({tangent, width, separation});
-      ++task.contacts;
-      ++task.routes_per_stripe[target.database_index];
-      stats.stripes.insert(target.database_index);
-      if (mode == RouteMode::kDirectExtension) {
-        ++stats.direct;
-        ++route_stats.direct_connections;
-      } else {
-        ++stats.bridge;
-        ++route_stats.bridge_connections;
-        if (cross_layer)
-          ++route_stats.cross_layer_connections;
-      }
-
-      const int32_t pad_x = std::midpoint(start.get_x(), io_inner.get_x());
-      const int32_t pad_y = std::midpoint(start.get_y(), io_inner.get_y());
-      const auto& box = instance.get_bounding_rect();
-      const int64_t center_distance = std::abs(2LL * pad_x - box.get_ll_x() - box.get_ur_x()) + std::abs(2LL * pad_y - box.get_ll_y() - box.get_ur_y());
-      const IOPowerLocation candidate{net_name, pin_layer_name, route_layer->get_order(), pad_x, pad_y, center_distance};
-      auto [best, inserted] = pg_model.get_io_power_locations().try_emplace(instance.get_name(), candidate);
-      if (!inserted && candidate.preferredTo(best->second))
-        best->second = candidate;
-
-      contact_details.push_back(FPUTIL.getString(
-          instance.get_name(), "/", instance.get_io_cell_pin_name(), " PORT ", port, " net=", net_name, " mode=", route_name(mode),
-          " pin_layer=", pin_layer_name, " route_layer=", pin_layer_name, " target_layer=", target_layer_name,
-          " lateral_layer=NA stripe_id=", target.database_index, " width=", width, " segments=1 spacing=", separation, " start=(", start.get_x(), ",",
-          start.get_y(), ") end=(", end.get_x(), ",", end.get_y(), ")", " io_inner=(", io_inner.get_x(), ",", io_inner.get_y(), ")",
-          " stripe_inner=", mode == RouteMode::kDirectExtension ? std::string("NA") : FPUTIL.getString("(", end.get_x(), ",", end.get_y(), ")"),
-          " pin_box=", pin_contact_box.get_ll_x(), ",", pin_contact_box.get_ll_y(), ",", pin_contact_box.get_ur_x(), ",", pin_contact_box.get_ur_y(),
-          " stripe_box=", stripe_contact_box.get_ll_x(), ",", stripe_contact_box.get_ll_y(), ",", stripe_contact_box.get_ur_x(), ",",
-          stripe_contact_box.get_ur_y()));
+      commit_wire(*line);
+      record_contact(pin_layer_name, *route_layer, pin_layer_name, target, width, width, 1, separation, start, io_inner, end, pin_contact_box,
+                     stripe_contact_box, mode, cross_layer);
       return true;
+    };
+
+    auto try_step_up_path = [&](const InstancePinShape& pin, const RoutingLayer& upper_layer, const IOStripeTarget& target, int32_t pin_width,
+                                int32_t upper_width, const PlanarCoord& start, const PlanarCoord& io_inner, const PlanarCoord& end, bool collinear_upper) {
+      const std::string& pin_layer_name = pin.get_layer_name();
+      const std::string& upper_layer_name = upper_layer.get_name();
+      const std::string& target_layer_name = target.segment.get_layer_name();
+      auto& stats = task.layers[pin_layer_name];
+      if (!can_add(pin_layer_name, target.database_index))
+        return false;
+      auto* pin_layer = findRoutingLayer(pin_layer_name);
+      auto* target_layer = findRoutingLayer(target_layer_name);
+      if (pin_layer == nullptr || target_layer == nullptr)
+        return false;
+
+      const bool cross_target = upper_layer_name != target_layer_name;
+      const bool forward = side == DieSide::kLeft || side == DieSide::kBottom;
+      const int32_t first_axis = normal_x ? start.get_x() : start.get_y();
+      const int32_t io_axis = normal_x ? io_inner.get_x() : io_inner.get_y();
+      const int32_t end_axis = normal_x ? end.get_x() : end.get_y();
+      if (forward ? (io_axis <= first_axis || end_axis <= io_axis) : (io_axis >= first_axis || end_axis >= io_axis)) {
+        return false;
+      }
+
+      const auto [min_vw, min_vh] = FPI.getPGViaMinSize(pin_layer_name, upper_layer_name);
+      const int32_t min_via_n = std::max(grid, normal_x ? min_vw : min_vh);
+      const int32_t min_via_t = normal_x ? min_vh : min_vw;
+      const int32_t overlap_t = std::min(pin_width, upper_width);
+      if (min_via_t > 0 && overlap_t < min_via_t) {
+        return false;
+      }
+
+      const int32_t tangent = normal_x ? start.get_y() : start.get_x();
+      const PlanarRect target_wire_box = wireRect(target.segment);
+      const PlanarRect target_seg_box = segmentRect(target.segment);
+      const RouteMode mode = collinear_upper ? RouteMode::kStepUpExtension : RouteMode::kStepUpBridge;
+      std::string last_reason = "STEP_UP_BLOCKED";
+      auto capture_reject = [&](const std::string& reason) { last_reason = reason; };
+      auto access_clear = [&](int32_t sep) {
+        return std::all_of(task.access_points[pin_layer_name].begin(), task.access_points[pin_layer_name].end(), [&](const auto& access) {
+          return std::abs(tangent - access.tangent) >= (pin_width + access.width) / 2 + std::max(sep, access.separation);
+        });
+      };
+
+      const int32_t pin_sep_est = access_separation(*pin_layer, pin_width, start, io_inner);
+      if (!access_clear(pin_sep_est)) {
+        ++stats.candidates;
+        ++stats.rejected["ACCESS_SPACING_OR_HOLE_AREA"];
+        return false;
+      }
+      ++stats.candidates;
+
+      auto try_candidate = [&](const std::optional<PlanarCoord>& pin_end, const PlanarCoord& upper_start, const PlanarRect& pin_landing_cap) {
+        std::optional<PGSegment> pin_line;
+        int32_t pin_sep = pin_sep_est;
+        if (pin_end) {
+          pin_sep = access_separation(*pin_layer, pin_width, start, *pin_end);
+          if (!access_clear(pin_sep)) {
+            last_reason = "ACCESS_SPACING_OR_HOLE_AREA";
+            return false;
+          }
+          pin_line = check_wire(*pin_layer, pin_width, start, *pin_end, pin_sep, nullptr, true, capture_reject);
+          if (!pin_line)
+            return false;
+        }
+
+        const int32_t upper_sep = access_separation(upper_layer, upper_width, upper_start, end);
+        auto upper_line
+            = check_wire(upper_layer, upper_width, upper_start, end, upper_sep, cross_target ? nullptr : &target_seg_box, cross_target, capture_reject);
+        if (!upper_line)
+          return false;
+
+        const PlanarRect pin_box = pin_line ? wireRect(*pin_line) : pin_landing_cap;
+        const PlanarRect upper_wire_box = wireRect(*upper_line);
+        const int32_t step_via_clearance = std::max(
+            {pin_sep, upper_sep, pin_layer->get_spacing(), upper_layer.get_spacing(), pin_layer->get_prefer_track_pitch(), upper_layer.get_prefer_track_pitch()});
+        if (!existing_vias.clear(pin_layer_name, pin_box, -2, step_via_clearance)
+            || (cross_target && !existing_vias.clear(upper_layer_name, upper_wire_box, -2, step_via_clearance))) {
+          last_reason = "SAME_NET_VIA_SPACING";
+          return false;
+        }
+
+        const PlanarRect pin_contact_box = pin_line ? segmentRect(*pin_line) : pin_landing_cap;
+        if (!coversPinCrossSection(pin_line ? pin_contact_box : upper_wire_box, pin, side)) {
+          last_reason = "PIN_CROSS_SECTION_NOT_COVERED";
+          return false;
+        }
+        const PlanarRect stripe_contact_box = cross_target ? upper_wire_box : ioContactBox(*upper_line);
+        if (!coversStripeCrossSection(stripe_contact_box, target.segment)) {
+          last_reason = "STRIPE_CROSS_SECTION_NOT_COVERED";
+          return false;
+        }
+
+        auto step_via = fit_crossing_via(*pin_layer, pin_box, upper_layer, upper_wire_box, step_via_clearance, capture_reject);
+        if (!step_via)
+          return false;
+
+        std::optional<PGSegment> target_via;
+        if (cross_target) {
+          const int32_t target_via_clearance = std::max(
+              {upper_sep, upper_layer.get_spacing(), target_layer->get_spacing(), upper_layer.get_prefer_track_pitch(), target_layer->get_prefer_track_pitch()});
+          target_via = fit_crossing_via(upper_layer, upper_wire_box, *target_layer, target_wire_box, target_via_clearance, capture_reject);
+          if (!target_via)
+            return false;
+          if (positiveOverlap(viaFootprint(*step_via), viaFootprint(*target_via))) {
+            last_reason = "CROSS_LAYER_VIA_BLOCKED";
+            return false;
+          }
+        }
+
+        if (!commit_via(*step_via) || (target_via && !commit_via(*target_via))) {
+          last_reason = "CROSS_LAYER_VIA_INFEASIBLE";
+          return false;
+        }
+        if (pin_line)
+          commit_wire(*pin_line);
+        commit_wire(*upper_line);
+        record_contact(pin_layer_name, *pin_layer, upper_layer_name, target, pin_width, upper_width, pin_line ? 2 : 1, pin_sep,
+                       pin_line ? start : upper_start, io_inner, end, pin_contact_box, stripe_contact_box, mode, true);
+        return true;
+      };
+
+      // Priority 1: Punch the pin_layer -> upper_layer via directly on the IO pin
+      // so the IO-to-core connection is a single upper_layer IOWIRE.
+      const int32_t pin_back = normal_x ? (forward ? FPUTIL.alignUp(pin.get_ll_x(), grid) : FPUTIL.alignDown(pin.get_ur_x(), grid))
+                                        : (forward ? FPUTIL.alignUp(pin.get_ll_y(), grid) : FPUTIL.alignDown(pin.get_ur_y(), grid));
+      const int32_t pin_front = normal_x ? (forward ? FPUTIL.alignDown(pin.get_ur_x(), grid) : FPUTIL.alignUp(pin.get_ll_x(), grid))
+                                         : (forward ? FPUTIL.alignDown(pin.get_ur_y(), grid) : FPUTIL.alignUp(pin.get_ll_y(), grid));
+      const int32_t pin_depth = forward ? (pin_front - pin_back) : (pin_back - pin_front);
+      if (pin_depth >= min_via_n) {
+        const PlanarCoord upper_on_pin = normal_x ? PlanarCoord(pin_back, tangent) : PlanarCoord(tangent, pin_back);
+        const PlanarRect pin_landing = normal_x ? PlanarRect(std::min(pin_back, pin_front), tangent - pin_width / 2, std::max(pin_back, pin_front),
+                                                             tangent + pin_width / 2)
+                                                : PlanarRect(tangent - pin_width / 2, std::min(pin_back, pin_front), tangent + pin_width / 2,
+                                                             std::max(pin_back, pin_front));
+        if (try_candidate(std::nullopt, upper_on_pin, pin_landing)) {
+          return true;
+        }
+      }
+
+      // Priority 2: Fall back to stepping up inside the IO-to-core margin only if
+      // the IO pin itself is too shallow or obstructed on upper layers.
+      const auto& core = database.get_core();
+      const int32_t core_axis = normal_x ? (forward ? core.get_ll_x() : core.get_ur_x()) : (forward ? core.get_ll_y() : core.get_ur_y());
+      const int32_t target_near_axis
+          = normal_x ? (forward ? target_wire_box.get_ll_x() : target_wire_box.get_ur_x()) : (forward ? target_wire_box.get_ll_y() : target_wire_box.get_ur_y());
+      const int32_t margin_min = FPUTIL.alignUp(forward ? io_axis : std::max(core_axis, target_near_axis), grid);
+      const int32_t margin_max = FPUTIL.alignDown(forward ? std::min(core_axis, target_near_axis) : io_axis, grid);
+      const int32_t avail_margin = margin_max - margin_min;
+      int32_t overlap_n = FPUTIL.alignUp(std::max({overlap_t, min_via_n, pin_layer->get_min_width(), upper_layer.get_min_width()}), 2 * grid);
+      if (overlap_n > avail_margin) {
+        overlap_n = FPUTIL.alignDown(avail_margin, 2 * grid);
+      }
+      if (avail_margin >= min_via_n && overlap_n >= min_via_n && overlap_n > 0 && margin_min <= margin_max - overlap_n) {
+        const int32_t low_min = margin_min;
+        const int32_t low_max = margin_max - overlap_n;
+        std::vector<int32_t> candidate_lows;
+        auto push_low = [&](int32_t raw) {
+          const int32_t snapped = std::clamp(FPUTIL.alignDown(raw, grid), low_min, low_max);
+          if (snapped % grid == 0 && std::find(candidate_lows.begin(), candidate_lows.end(), snapped) == candidate_lows.end()) {
+            candidate_lows.push_back(snapped);
+          }
+        };
+        push_low((low_min + low_max) / 2);
+        push_low(low_min + (low_max - low_min) / 4);
+        push_low(low_min + 3 * (low_max - low_min) / 4);
+        push_low(low_min);
+        push_low(low_max);
+
+        for (int32_t step_low : candidate_lows) {
+          const int32_t step_high = step_low + overlap_n;
+          const PlanarCoord pin_end = normal_x ? PlanarCoord(forward ? step_high : step_low, tangent) : PlanarCoord(tangent, forward ? step_high : step_low);
+          const PlanarCoord upper_start
+              = normal_x ? PlanarCoord(forward ? step_low : step_high, tangent) : PlanarCoord(tangent, forward ? step_low : step_high);
+          if (try_candidate(pin_end, upper_start, PlanarRect())) {
+            return true;
+          }
+        }
+      }
+
+      ++stats.rejected[last_reason];
+      return false;
     };
 
     auto normal_gap_to_stripe = [&](const InstancePinShape& pin, const PGSegment& stripe) -> int64_t {
@@ -526,40 +826,138 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
       return pin.get_ll_y() >= stripe_box.get_ur_y() ? pin.get_ll_y() - stripe_box.get_ur_y() : INT64_MAX;
     };
 
+    auto run_collinear_targets = [&](const RoutingLayer& pin_layer, const RoutingLayer& route_layer, bool step_up) {
+      const std::string& pin_layer_name = pin_layer.get_name();
+      auto found = task.targets->find(route_layer.get_name());
+      if (found == task.targets->end())
+        return;
+      const int32_t pin_cap = step_up ? stack_max_width(pin_layer, route_layer) : INT32_MAX;
+      const auto& rails = task.rails.at(pin_layer_name);
+      for (const auto& target : found->second) {
+        const bool perpendicular = normal_x ? target.segment.is_horizontal() : target.segment.is_vertical();
+        if (!perpendicular || !can_add(pin_layer_name, target.database_index))
+          continue;
+        const int32_t route_w = target.segment.get_width();
+        if (step_up && (route_w < route_layer.get_min_width() || (route_layer.get_max_width() > 0 && route_w > route_layer.get_max_width())))
+          continue;
+        const int32_t desired_pin_w = step_up ? FPUTIL.alignDown(std::min(route_w, pin_cap), 2 * grid) : route_w;
+        for (const auto& pin : rails) {
+          const int32_t pin_w = pinRouteWidth(pin, side, &pin_layer, desired_pin_w);
+          if (pin_w == 0) {
+            ++task.layers[pin_layer_name].rejected["PIN_NARROWER_THAN_STRIPE"];
+            continue;
+          }
+          const int32_t low = normal_x ? pin.get_ll_y() : pin.get_ll_x();
+          const int32_t high = normal_x ? pin.get_ur_y() : pin.get_ur_x();
+          const int32_t half = std::max(pin_w, route_w) / 2;
+          const int32_t first = FPUTIL.alignUp(low + half, grid);
+          const int32_t last = FPUTIL.alignDown(high - half, grid);
+          const int32_t coordinate = normal_x ? target.segment.get_start_y() : target.segment.get_start_x();
+          if (coordinate < first || coordinate > last)
+            continue;
+          const auto start = ioRouteStart(side, pin, pin_w, coordinate, grid);
+          if (start.get_x() == INT32_MIN || start.get_y() == INT32_MIN)
+            continue;
+          const auto io_inner = ioInnerBoundaryPoint(side, pin, normal_x ? start.get_y() : start.get_x());
+          const auto end = directExtensionTarget(side, target.segment, start);
+          if (end.get_x() == INT32_MIN || end.get_y() == INT32_MIN)
+            continue;
+          if (step_up) {
+            try_step_up_path(pin, route_layer, target, pin_w, route_w, start, io_inner, end, true);
+          } else {
+            try_straight_path(pin, target, pin_w, start, io_inner, end, RouteMode::kDirectExtension);
+          }
+        }
+      }
+    };
+
+    auto run_parallel_targets = [&](const RoutingLayer& pin_layer, const RoutingLayer& route_layer, const RoutingLayer& target_layer, bool step_up) {
+      const std::string& pin_layer_name = pin_layer.get_name();
+      const bool cross_target = route_layer.get_name() != target_layer.get_name();
+      std::vector<IOStripeTarget> targets;
+      for (const auto& t : task.targets->at(target_layer.get_name())) {
+        if (normal_x ? t.segment.is_vertical() : t.segment.is_horizontal())
+          targets.push_back(t);
+      }
+      const int32_t route_target_cap = cross_target ? stack_max_width(route_layer, target_layer) : INT32_MAX;
+      const int32_t pin_route_cap = step_up ? stack_max_width(pin_layer, route_layer) : INT32_MAX;
+
+      for (const auto& pin : task.rails.at(pin_layer_name)) {
+        std::stable_sort(targets.begin(), targets.end(), [&](const IOStripeTarget& a, const IOStripeTarget& b) {
+          return normal_gap_to_stripe(pin, a.segment) < normal_gap_to_stripe(pin, b.segment);
+        });
+        int64_t depth_cap = INT64_MAX;
+        if (!cross_target) {
+          for (const auto& candidate : targets)
+            depth_cap = std::min(depth_cap, normal_gap_to_stripe(pin, candidate.segment));
+        }
+        for (const auto& target : targets) {
+          const int64_t gap = normal_gap_to_stripe(pin, target.segment);
+          if (gap == INT64_MAX || gap > depth_cap)
+            break;
+          if (!can_add(pin_layer_name, target.database_index))
+            continue;
+
+          const int32_t route_w
+              = cross_target ? FPUTIL.alignDown(std::min(target.segment.get_width(), route_target_cap), 2 * grid) : target.segment.get_width();
+          if (step_up && (route_w < route_layer.get_min_width() || (route_layer.get_max_width() > 0 && route_w > route_layer.get_max_width())))
+            continue;
+          const int32_t desired_pin_w = step_up ? FPUTIL.alignDown(std::min(route_w, pin_route_cap), 2 * grid) : route_w;
+          const int32_t pin_w = pinRouteWidth(pin, side, &pin_layer, desired_pin_w);
+          if (pin_w == 0) {
+            ++task.layers[pin_layer_name].rejected["PIN_NARROWER_THAN_STRIPE"];
+            continue;
+          }
+          const PlanarRect target_box = wireRect(target.segment);
+          const int32_t pin_low = normal_x ? pin.get_ll_y() : pin.get_ll_x();
+          const int32_t pin_high = normal_x ? pin.get_ur_y() : pin.get_ur_x();
+          const bool clamp_to_target = step_up || cross_target;
+          const int32_t low = clamp_to_target ? std::max(pin_low, normal_x ? target_box.get_ll_y() : target_box.get_ll_x()) : pin_low;
+          const int32_t high = clamp_to_target ? std::min(pin_high, normal_x ? target_box.get_ur_y() : target_box.get_ur_x()) : pin_high;
+          const int32_t half = std::max(pin_w, route_w) / 2;
+          const int32_t first = FPUTIL.alignUp(low + half, grid);
+          const int32_t last = FPUTIL.alignDown(high - half, grid);
+          if (first > last)
+            continue;
+
+          const int32_t separation = std::max({grid, pin_layer.get_io_spacing(), route_layer.get_io_spacing(), configured_bridge_spacing});
+          const int32_t accept_step = FPUTIL.alignUp(std::max(pin_w, route_w) + separation, grid);
+          const int32_t fine_step = std::max(grid, FPUTIL.alignUp(std::max({grid, pin_layer.get_spacing(), route_layer.get_spacing()}) / 2, grid));
+          const int32_t reject_step = clamp_to_target ? fine_step : accept_step;
+          bool any_on_target = false;
+          for (int64_t tangent = first; tangent <= last;) {
+            if (!can_add(pin_layer_name, target.database_index))
+              break;
+            const auto start = ioRouteStart(side, pin, pin_w, static_cast<int32_t>(tangent), grid);
+            if (start.get_x() == INT32_MIN || start.get_y() == INT32_MIN) {
+              tangent += reject_step;
+              continue;
+            }
+            const auto io_inner = ioInnerBoundaryPoint(side, pin, normal_x ? start.get_y() : start.get_x());
+            const auto end
+                = cross_target ? crossLayerBridgeOuterBoundary(side, target.segment, start, route_w, grid) : bridgeInnerBoundary(side, target.segment, start);
+            if (end.get_x() == INT32_MIN || end.get_y() == INT32_MIN) {
+              ++task.layers[pin_layer_name].rejected["NO_STRAIGHT_PATH"];
+              tangent += reject_step;
+              continue;
+            }
+            const bool ok = step_up ? try_step_up_path(pin, route_layer, target, pin_w, route_w, start, io_inner, end, false)
+                                    : try_straight_path(pin, target, pin_w, start, io_inner, end,
+                                                        cross_target ? RouteMode::kCrossLayerBridge : RouteMode::kStraightBridge);
+            any_on_target |= ok;
+            tangent += ok ? accept_step : reject_step;
+          }
+          if (cross_target && any_on_target)
+            depth_cap = gap;
+        }
+      }
+    };
+
     // Pass 1: Same-layer collinear direct extensions (zero vias).
     if (config.pg_io_core_connect.allow_direct_extension) {
       for (const auto& [layer_name, rails] : task.rails) {
-        auto found = task.targets->find(layer_name);
-        if (found == task.targets->end())
-          continue;
-        auto* layer = findRoutingLayer(layer_name);
-        for (const auto& target : found->second) {
-          const bool perpendicular = normal_x ? target.segment.is_horizontal() : target.segment.is_vertical();
-          if (!perpendicular || !can_add(layer_name, target.database_index))
-            continue;
-          for (const auto& pin : rails) {
-            const int32_t width = pinRouteWidth(pin, layer, target.segment.get_width());
-            if (width == 0) {
-              ++task.layers[layer_name].rejected["PIN_NARROWER_THAN_STRIPE"];
-              continue;
-            }
-            const int32_t low = normal_x ? pin.get_ll_y() : pin.get_ll_x();
-            const int32_t high = normal_x ? pin.get_ur_y() : pin.get_ur_x();
-            const int32_t first = FPUTIL.alignUp(low + width / 2, grid);
-            const int32_t last = FPUTIL.alignDown(high - width / 2, grid);
-            const int32_t coordinate = normal_x ? target.segment.get_start_y() : target.segment.get_start_x();
-            if (coordinate < first || coordinate > last)
-              continue;
-            const auto start = ioRouteStart(side, pin, width, coordinate, grid);
-            if (start.get_x() == INT32_MIN || start.get_y() == INT32_MIN)
-              continue;
-            const auto io_inner = ioInnerBoundaryPoint(side, pin, normal_x ? start.get_y() : start.get_x());
-            const auto end = directExtensionTarget(side, target.segment, start);
-            if (end.get_x() == INT32_MIN || end.get_y() == INT32_MIN)
-              continue;
-            try_straight_path(pin, target, width, start, io_inner, end, RouteMode::kDirectExtension);
-          }
-        }
+        if (auto* layer = findRoutingLayer(layer_name))
+          run_collinear_targets(*layer, *layer, false);
       }
     }
 
@@ -609,79 +1007,85 @@ void PDNGenerator::buildIOCoreConnect(PGModel& pg_model)
       std::sort(pairs.begin(), pairs.end());
 
       for (const auto& pair : pairs) {
-        if (port_satisfied(task) && (!config.pg_io_core_connect.require_each_pin_layer || task.layers[pair.pin_layer].count() > 0)) {
+        if (port_satisfied(task) && (!config.pg_io_core_connect.require_each_pin_layer || task.layers[pair.pin_layer].count() > 0))
           continue;
-        }
-        const bool cross_layer = pair.same_layer == 0;
         auto* pin_layer = findRoutingLayer(pair.pin_layer);
-        const auto& rails = task.rails.at(pair.pin_layer);
-        std::vector<IOStripeTarget> targets;
-        for (const auto& t : task.targets->at(pair.target_layer)) {
-          if (normal_x ? t.segment.is_vertical() : t.segment.is_horizontal())
-            targets.push_back(t);
+        auto* target_layer = findRoutingLayer(pair.target_layer);
+        if (pin_layer != nullptr && target_layer != nullptr)
+          run_parallel_targets(*pin_layer, *pin_layer, *target_layer, false);
+      }
+    }
+
+    // Pass 3: Monotonic margin step-up straight fallback when core-boundary
+    // obstacles block pin_layer entry while upper-layer core stripes remain clear.
+    if (config.pg_io_core_connect.allow_bridge && !port_satisfied(task)) {
+      struct StepUpChoice
+      {
+        int32_t mode_rank = 0;
+        int32_t pin_non_pref = 0;
+        int32_t step_jump = 0;
+        int32_t target_jump = 0;
+        int32_t neg_pin_order = 0;
+        bool collinear = false;
+        std::string pin_layer;
+        std::string upper_layer;
+        std::string target_layer;
+        bool operator<(const StepUpChoice& other) const
+        {
+          return std::tie(mode_rank, pin_non_pref, step_jump, target_jump, neg_pin_order, pin_layer, upper_layer, target_layer)
+                 < std::tie(other.mode_rank, other.pin_non_pref, other.step_jump, other.target_jump, other.neg_pin_order, other.pin_layer, other.upper_layer,
+                            other.target_layer);
         }
-
-        for (const auto& pin : rails) {
-          std::stable_sort(targets.begin(), targets.end(), [&](const IOStripeTarget& a, const IOStripeTarget& b) {
-            return normal_gap_to_stripe(pin, a.segment) < normal_gap_to_stripe(pin, b.segment);
-          });
-          int64_t depth_cap = INT64_MAX;
-          if (!cross_layer) {
-            for (const auto& candidate : targets)
-              depth_cap = std::min(depth_cap, normal_gap_to_stripe(pin, candidate.segment));
-          }
-          for (const auto& target : targets) {
-            const int64_t gap = normal_gap_to_stripe(pin, target.segment);
-            if (gap == INT64_MAX || gap > depth_cap)
-              break;
-            if (!can_add(pair.pin_layer, target.database_index))
+      };
+      std::vector<StepUpChoice> choices;
+      const Direction desired_dir = normal_x ? Direction::kHorizontal : Direction::kVertical;
+      for (const auto& [pin_layer_name, rails] : task.rails) {
+        auto* pin_layer = findRoutingLayer(pin_layer_name);
+        if (pin_layer == nullptr)
+          continue;
+        const int32_t pin_non_pref = pin_layer->get_prefer_direction() == desired_dir ? 0 : 1;
+        for (const auto& upper_layer : database.get_routing_layer_list()) {
+          if (upper_layer.get_order() <= pin_layer->get_order() || !can_connect_layers(*pin_layer, upper_layer))
+            continue;
+          const bool upper_pref = upper_layer.get_prefer_direction() == desired_dir;
+          for (const auto& [target_layer_name, targets] : *task.targets) {
+            if (targets.empty())
               continue;
-
-            const int32_t max_pin_w = (cross_layer && pin_layer->get_max_width() > 0) ? pin_layer->get_max_width() : target.segment.get_width();
-            const int32_t desired_w = cross_layer ? FPUTIL.alignDown(std::min(target.segment.get_width(), max_pin_w), 2 * grid) : target.segment.get_width();
-            const int32_t width = pinRouteWidth(pin, pin_layer, desired_w);
-            if (width == 0) {
-              ++task.layers[pair.pin_layer].rejected["PIN_NARROWER_THAN_STRIPE"];
+            auto* target_layer = findRoutingLayer(target_layer_name);
+            if (target_layer == nullptr || target_layer->get_order() < upper_layer.get_order() || !can_connect_layers(upper_layer, *target_layer))
               continue;
+            const bool same_upper_target = upper_layer.get_name() == target_layer_name;
+            const bool has_perpendicular = same_upper_target && std::any_of(targets.begin(), targets.end(), [&](const IOStripeTarget& t) {
+                                             return normal_x ? t.segment.is_horizontal() : t.segment.is_vertical();
+                                           });
+            const bool has_parallel = std::any_of(targets.begin(), targets.end(),
+                                                  [&](const IOStripeTarget& t) { return normal_x ? t.segment.is_vertical() : t.segment.is_horizontal(); });
+            if (has_perpendicular) {
+              choices.push_back({upper_pref ? 0 : 2, pin_non_pref, upper_layer.get_order() - pin_layer->get_order(), 0, -pin_layer->get_order(), true,
+                                 pin_layer_name, upper_layer.get_name(), target_layer_name});
             }
-            const PlanarRect target_box = wireRect(target.segment);
-            const int32_t low = cross_layer ? std::max(normal_x ? pin.get_ll_y() : pin.get_ll_x(), normal_x ? target_box.get_ll_y() : target_box.get_ll_x())
-                                            : (normal_x ? pin.get_ll_y() : pin.get_ll_x());
-            const int32_t high = cross_layer ? std::min(normal_x ? pin.get_ur_y() : pin.get_ur_x(), normal_x ? target_box.get_ur_y() : target_box.get_ur_x())
-                                             : (normal_x ? pin.get_ur_y() : pin.get_ur_x());
-            const int32_t first = FPUTIL.alignUp(low + width / 2, grid);
-            const int32_t last = FPUTIL.alignDown(high - width / 2, grid);
-            if (first > last)
-              continue;
-
-            const int32_t separation = std::max({grid, pin_layer->get_io_spacing(), configured_bridge_spacing});
-            const int32_t accept_step = FPUTIL.alignUp(width + separation, grid);
-            const int32_t reject_step = cross_layer ? std::max(grid, FPUTIL.alignUp(std::max(grid, pin_layer->get_spacing()) / 2, grid)) : accept_step;
-            bool any_on_target = false;
-            for (int64_t tangent = first; tangent <= last;) {
-              if (!can_add(pair.pin_layer, target.database_index))
-                break;
-              const auto start = ioRouteStart(side, pin, width, static_cast<int32_t>(tangent), grid);
-              if (start.get_x() == INT32_MIN || start.get_y() == INT32_MIN) {
-                tangent += reject_step;
-                continue;
-              }
-              const auto io_inner = ioInnerBoundaryPoint(side, pin, normal_x ? start.get_y() : start.get_x());
-              const auto end
-                  = cross_layer ? crossLayerBridgeOuterBoundary(side, target.segment, start, width, grid) : bridgeInnerBoundary(side, target.segment, start);
-              if (end.get_x() == INT32_MIN || end.get_y() == INT32_MIN) {
-                ++task.layers[pair.pin_layer].rejected["NO_STRAIGHT_PATH"];
-                tangent += reject_step;
-                continue;
-              }
-              const bool ok
-                  = try_straight_path(pin, target, width, start, io_inner, end, cross_layer ? RouteMode::kCrossLayerBridge : RouteMode::kStraightBridge);
-              any_on_target |= ok;
-              tangent += ok ? accept_step : reject_step;
+            if (has_parallel && (same_upper_target || upper_pref)) {
+              choices.push_back({same_upper_target ? 3 : 1, pin_non_pref, upper_layer.get_order() - pin_layer->get_order(),
+                                 target_layer->get_order() - upper_layer.get_order(), -pin_layer->get_order(), false, pin_layer_name, upper_layer.get_name(),
+                                 target_layer_name});
             }
-            if (cross_layer && any_on_target)
-              depth_cap = gap;
           }
+        }
+      }
+      std::sort(choices.begin(), choices.end());
+
+      for (const auto& choice : choices) {
+        if (port_satisfied(task) && (!config.pg_io_core_connect.require_each_pin_layer || task.layers[choice.pin_layer].count() > 0))
+          continue;
+        auto* pin_layer = findRoutingLayer(choice.pin_layer);
+        auto* upper_layer = findRoutingLayer(choice.upper_layer);
+        auto* target_layer = findRoutingLayer(choice.target_layer);
+        if (pin_layer == nullptr || upper_layer == nullptr || target_layer == nullptr)
+          continue;
+        if (choice.collinear) {
+          run_collinear_targets(*pin_layer, *upper_layer, true);
+        } else {
+          run_parallel_targets(*pin_layer, *upper_layer, *target_layer, true);
         }
       }
     }
