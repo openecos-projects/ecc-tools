@@ -176,7 +176,8 @@ void DataArrivalPropagator::propagateArrivalArc(std::size_t arc_idx)
   TimingPoint& source_point = database.graph().sourcePoint(arc);
   TimingPoint& sink_point = database.graph().sinkPoint(arc);
   if (_path_query.isFinite(source_point.get_arrival())) {
-    const double candidate_arrival = source_point.get_arrival() + _path_query.maxDataArcDelay(arc);
+    const auto delay = _path_query.maxDataArcDelay(arc);
+    const double candidate_arrival = delay ? source_point.get_arrival() + *delay : -std::numeric_limits<double>::infinity();
     if (_path_query.isFinite(candidate_arrival)
         && (!_path_query.isFinite(sink_point.get_arrival()) || candidate_arrival > sink_point.get_arrival() + kEpsilon)) {
       sink_point.set_arrival(candidate_arrival);

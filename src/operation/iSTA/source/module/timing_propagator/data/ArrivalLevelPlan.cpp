@@ -8,7 +8,7 @@ ArrivalLevelPlan::ArrivalLevelPlan(Database& database, Purpose purpose)
 {
   auto& graph = database.graph();
   const auto count = graph.vertices().size();
-  if (graph.vertexOrder().size() != count || count < 256)
+  if (graph.vertexOrder().size() != count || !count || (purpose == Purpose::kArrival && count < 256))
     return;
   if (purpose == Purpose::kSlew)
     for (const auto& [name, parasitic] : database.parasitics().nets()) {
@@ -67,7 +67,7 @@ ArrivalLevelPlan::ArrivalLevelPlan(Database& database, Purpose purpose)
     _widest = std::max(_widest, _levels[index]);
     _levels[index] += _levels[index - 1];
   }
-  if (_widest < 256)
+  if (purpose == Purpose::kArrival && _widest < 256)
     return;
   for (std::size_t index = 1; index <= count; ++index)
     _offsets[index] += _offsets[index - 1];
@@ -77,6 +77,30 @@ ArrivalLevelPlan::ArrivalLevelPlan(Database& database, Purpose purpose)
     for (const auto index : graph.vertices()[vertex].get_outgoing_arc_list())
       if (enabled[index])
         _incoming[cursor[graph.arcs()[index].get_sink_vertex_idx()]++] = index;
+  if (purpose == Purpose::kSlew) {
+    // A net may be evaluated at its source only when each active load has
+    // one writer. The load's own consumers remain in strictly later levels.
+    _owns_fanout.resize(count);
+    for (const auto vertex : graph.vertexOrder()) {
+      bool driver = false, exclusive = true;
+      bool has_net_input = false;
+      for (const auto index : incoming(vertex)) {
+        driver |= graph.arcs()[index].get_type() == ArcType::kCell;
+        has_net_input |= graph.arcs()[index].get_type() == ArcType::kNet;
+      }
+      if (driver && has_net_input)
+        return;  // Do not reorder mixed cell/net reductions.
+      for (const auto index : graph.vertices()[vertex].get_outgoing_arc_list()) {
+        auto& arc = graph.arcs()[index];
+        if (arc.get_type() != ArcType::kNet)
+          continue;
+        driver = true;
+        if (enabled[index] && incoming(arc.get_sink_vertex_idx()).size() != 1)
+          exclusive = false;
+      }
+      _owns_fanout[vertex] = driver && exclusive;
+    }
+  }
   cursor = _levels;
   _vertices.resize(count);
   for (const auto vertex : graph.vertexOrder())

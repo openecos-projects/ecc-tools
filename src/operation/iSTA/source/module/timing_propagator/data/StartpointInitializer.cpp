@@ -40,6 +40,10 @@ void StartpointInitializer::seed(std::vector<std::string>& startpoints)
   Database& database = _database;
   _through_index.rebuild(database.sdc(), database.network());
   for (std::string& start_point : startpoints) {
+    // A static driver has no launch event, even when it has no incoming arcs.
+    if (!allowsTransition(database.network(), database.graph().simValues(), start_point, TransType::kRise, true)
+        && !allowsTransition(database.network(), database.graph().simValues(), start_point, TransType::kFall, true))
+      continue;
     TimingPoint& timing_point = database.graph().driverPoint(start_point);
     timing_point.set_arrival(getStartPointArrival(start_point, AnalysisType::kMax));
     timing_point.set_launch_time(getStartPointLaunchTime(start_point, AnalysisType::kMax));

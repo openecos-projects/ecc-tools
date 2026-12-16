@@ -23,6 +23,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "common/AnalysisType.hpp"
 #include "common/StringTable.hpp"
@@ -85,6 +86,46 @@ class Arc
   bool get_is_disable_arc() const { return _is_disable_arc || _is_case_analysis_disable; }
   bool get_is_case_analysis_disable() const { return _is_case_analysis_disable; }
   bool get_is_loop_disable() const { return _is_loop_disable; }
+  // Legal transitions guide waveform propagation. Only a measured or explicitly
+  // supplied delay may be used by arrival and required-time propagation.
+  void supportLane(AnalysisType mode, TransType input, TransType output) { _supported |= TimingArcValues::bit(mode, input, output); }
+  std::optional<double> laneDelay(AnalysisType mode, TransType input, TransType output) const
+  {
+    for (const auto* values : {&_graph_delay_map, &_input_output_delay_map})
+      if (values->contains(mode) && values->at(mode).contains(input) && values->at(mode).at(input).contains(output))
+        return values->at(mode).at(input).at(output);
+    return std::nullopt;
+  }
+  std::optional<double> extremeDelay(AnalysisType mode) const
+  {
+    std::optional<double> result;
+    for (auto input : {TransType::kRise, TransType::kFall})
+      for (auto output : {TransType::kRise, TransType::kFall})
+        if (auto delay = laneDelay(mode, input, output); delay && (!result || (mode == AnalysisType::kMax ? *delay > *result : *delay < *result)))
+          result = delay;
+    return result;
+  }
+  std::vector<TransType> outputTransitions(AnalysisType mode, TransType input) const
+  {
+    std::vector<TransType> result;
+    const auto& values = _input_output_delay_map;
+    for (auto output : {TransType::kRise, TransType::kFall})
+      if ((_supported & TimingArcValues::bit(mode, input, output))
+          || (values.contains(mode) && values.at(mode).contains(input) && values.at(mode).at(input).contains(output)))
+        result.push_back(output);
+    return result;
+  }
+  void resetDelays()
+  {
+    clearRcFailures();
+    _supported = 0;
+    _input_output_delay_map.clear();
+    _graph_delay_map.clear();
+    _timing_arc_delay_map.clear();
+    _trans_delay_map.clear();
+    _trans_type_map.clear();
+    _delay = _delay_max = _delay_min = 1.;
+  }
   // setter
   void set_source_vertex_idx(int32_t idx) { _source_vertex_idx = idx; }
   void set_sink_vertex_idx(int32_t idx) { _sink_vertex_idx = idx; }
@@ -173,6 +214,7 @@ class Arc
   StringId _owner_name;
   StringId _library_source_port;
   StringId _library_sink_port;
+  std::uint32_t _supported = 0;
   ArcType _type = ArcType::kNone;
   double _delay = 1.0;
   double _delay_max = 1.0;

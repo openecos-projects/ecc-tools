@@ -16,9 +16,14 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
-void ArnoldiResponseCalculator::releaseDriver(const std::string& pin) {
-  std::erase_if(_driver_responses,[&](const auto& entry){return std::get<0>(entry.first)==pin;});
-  std::erase_if(_responses,[&](const auto& entry){return std::get<0>(entry.first)==pin;});
+void ArnoldiResponseCalculator::releaseDriver(const std::string& pin)
+{
+  auto driver = _driver_responses.lower_bound(DriverResultKey{pin, {}, {}, {}});
+  while (driver != _driver_responses.end() && std::get<0>(driver->first) == pin)
+    driver = _driver_responses.erase(driver);
+  auto entry = _responses.lower_bound(TimingResultKey{pin, {}, {}, {}, {}});
+  while (entry != _responses.end() && std::get<0>(entry->first) == pin)
+    entry = _responses.erase(entry);
 }
 
 std::optional<DriverResponse> ArnoldiResponseCalculator::capacitiveResponse(TimingArc& timing_arc, AnalysisType analysis, TransType edge,
@@ -134,6 +139,7 @@ DriverResponse& ArnoldiResponseCalculator::response(const std::string& output_pi
   TimingResultKey timing_result_key = timingKey(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
   auto found = _responses.find(timing_result_key);
   if (found == _responses.end()) {
+    ++_solves;
     found = _responses.emplace(timing_result_key, calculate(output_pin, timing_arc, analysis_type, output_trans_type, input_slew)).first;
     auto& result = found->second;
     if (result.get_is_valid())

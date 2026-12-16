@@ -430,8 +430,8 @@ TimingData TimingDataExporter::exportData(Database& database, const Config& conf
     exported.owner_name = arc.get_owner_name(database.strings());
     exported.arc_type = arc.get_type() == ArcType::kCell ? 1 : arc.get_type() == ArcType::kNet ? 2 : 0;
     exported.is_clock_arc = arc.get_is_clock_arc();
-    exported.delay_max_ps = normalizedTime(arc.get_delay_max(), time_unit, 0.0, used_non_finite_fallback);
-    exported.delay_min_ps = normalizedTime(arc.get_delay_min(), time_unit, 0.0, used_non_finite_fallback);
+    exported.delay_max_ps = normalizedTime(arc.extremeDelay(AnalysisType::kMax).value_or(0.), time_unit, 0.0, used_non_finite_fallback);
+    exported.delay_min_ps = normalizedTime(arc.extremeDelay(AnalysisType::kMin).value_or(0.), time_unit, 0.0, used_non_finite_fallback);
     exported.level = exported.is_clock_arc ? 0 : database.graph().sinkPoint(arc).get_level();
     const auto owner_it = database.network().instances().find(arc.get_owner_name(database.strings()));
     if (!arc.get_owner_name(database.strings()).empty() && owner_it != database.network().instances().end()) {

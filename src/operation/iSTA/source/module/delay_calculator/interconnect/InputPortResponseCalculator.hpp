@@ -24,6 +24,12 @@ class InputPortResponseCalculator
   InputPortResponseCalculator(const InputPortResponseCalculator&) = delete;
   InputPortResponseCalculator& operator=(const InputPortResponseCalculator&) = delete;
   void releaseDriver(const std::string& pin);
+  std::size_t takeSolveCount()
+  {
+    const auto count = _solves;
+    _solves = 0;
+    return count;
+  }
   std::size_t responseCount() const { return _responses.size(); }
   void clear() { _responses.clear(); }
   bool loadFailed(ParasiticNet& net, const std::string& source, const std::string& sink, AnalysisType analysis, TransType edge, double slew);
@@ -33,6 +39,7 @@ class InputPortResponseCalculator
                              TransType trans_type, double input_slew);
 
  private:
+  std::size_t _solves = 0;
   using ResponseKey = std::tuple<std::string, AnalysisType, TransType, double>;
 
   DriverResponse& response(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type, double input_slew);

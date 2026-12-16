@@ -69,7 +69,7 @@ class DelayCalculator
         _cell(database, _load, _dmp, _arnoldi, _selection),
         _wire(database, _rc, _dmp, _arnoldi, _input_port)
   {
-    // Partition from the beginning of the run, so clock/initialization entries
+    // Partition from the beginning of the run, so clock/startpoint entries
     // remain available to slew and later wire arcs. No cache or DB is copied.
     if (!shard && config.thread_number > 1)
       for (int index = 0; index < 128; ++index)
@@ -86,17 +86,32 @@ class DelayCalculator
     _dmp.clear();
     _arnoldi.clear();
     _input_port.clear();
-    _remaining_driver_arcs.clear();
     _active_net.clear();
   }
   void initialize(Arc& arc);
   bool hasConcurrentCaches() const { return !_shards.empty(); }
+  // Reset old results and prepare transition masks without evaluating delays.
   void initialize(Graph& graph);
-  void beginSlew(Graph& graph);
-  void finishSlewArc(Arc& arc);
-  std::size_t responseCount() const {
-    std::size_t count=_arnoldi.responseCount()+_dmp.responseCount()+_input_port.responseCount();
-    for (const auto& shard : _shards) count+=shard->responseCount();
+  void releaseDriver(const std::string& pin);
+  void reportWork(const char* phase);
+  // Use the same workspace as clock/startpoint seeding. Once locked, inner
+  // requests do not route again or acquire a second lock.
+  template <class Function> void withDriver(const std::string& pin, Function&& work)
+  {
+    if (auto* shard = shardForPin(pin)) {
+      const std::lock_guard lock(shard->_shard_mutex);
+      work(*shard);
+      shard->releaseDriver(pin);
+    } else {
+      work(*this);
+      releaseDriver(pin);
+    }
+  }
+  std::size_t responseCount() const
+  {
+    std::size_t count = _arnoldi.responseCount() + _dmp.responseCount() + _input_port.responseCount();
+    for (const auto& shard : _shards)
+      count += shard->responseCount();
     return count;
   }
   // Complete unvisited conditional variants after propagation, for SDF/export.
@@ -118,17 +133,14 @@ class DelayCalculator
   // concurrently. Inner calculators never route again or acquire nested locks.
   void activateNet(const std::string& net) { if (_active_net != net) { _rc.clear(); _models.clear(); _active_net = net; } }
   std::string _active_net;
-  std::map<std::string,std::size_t> _remaining_driver_arcs;
+  struct Work
+  {
+    std::uint64_t propagated = 0, candidates = 0, released = 0, peak = 0, release_ns = 0;
+  } _work;
   DelayCalculator* shardForPin(const std::string& pin);
   DelayCalculator* shardForArc(Arc& arc);
   void completeCellArcDelay(Graph& graph, Arc& arc);
-  void initializeArcTiming(Arc& arc);
-  void initializeAnalysisArcTiming(Arc& arc, AnalysisType analysis_type);
-  void initializeTransArcTiming(Arc& arc, AnalysisType analysis_type, TransType input_trans_type);
   double calcArcSlew(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double input_slew);
-  double calcArcDelay(Arc& arc);
-  double calcCellArcDelay(Arc& arc, AnalysisType analysis_type);
-  double calcCellArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type);
   double calcArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double input_slew);
   Database& _database;
   TimingExecutionStats& _execution_stats;

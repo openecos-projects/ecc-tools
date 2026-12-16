@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
+#include <cstdint>
 #include <map>
+#include <tuple>
 #include <optional>
 #include <string>
 
@@ -23,6 +25,12 @@ class DmpResponseCalculator
   DmpResponseCalculator(const DmpResponseCalculator&) = delete;
   DmpResponseCalculator& operator=(const DmpResponseCalculator&) = delete;
   void releaseDriver(const std::string& pin);
+  std::size_t takeSolveCount()
+  {
+    const auto count = _solves;
+    _solves = 0;
+    return count;
+  }
   std::size_t responseCount() const { return _responses.size(); }
   void clear()
   {
@@ -36,17 +44,20 @@ class DmpResponseCalculator
   bool loadFailed(Arc& arc, AnalysisType analysis, TransType edge, double slew);
 
  private:
-  std::string timingKey(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type, double input_slew);
+  std::size_t _solves = 0;
+  using TimingResultKey = std::tuple<std::string, std::uintptr_t, AnalysisType, TransType, std::uint64_t>;
+  using DriverResultKey = std::tuple<std::string, AnalysisType, TransType, std::uint64_t>;
+  TimingResultKey timingKey(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type, double input_slew);
   DriverResponse calculate(const std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type, double input_slew,
                            double output_load);
   void cacheDriverResponse(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew, DriverResponse& timing_result);
-  std::string driverKey(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew);
+  DriverResultKey driverKey(const std::string& output_pin, AnalysisType analysis_type, TransType output_trans_type, double driver_slew);
   Database& _database;
   RcTreeAnalyzer& _rc;
   RcModelBuilder& _models;
   ReceiverThresholdCalculator& _threshold;
-  std::map<std::string, DriverResponse> _responses;
+  std::map<TimingResultKey, DriverResponse> _responses;
   // Non-owning index into stable _responses map nodes; cleared before their owners.
-  std::map<std::string, DriverResponse*> _driver_responses;
+  std::map<DriverResultKey, DriverResponse*> _driver_responses;
 };
 }  // namespace ista

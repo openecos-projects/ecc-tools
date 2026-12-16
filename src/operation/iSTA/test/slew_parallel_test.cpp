@@ -143,6 +143,8 @@ void compare(Database& a, Database& b)
   for (std::size_t index = 0; index < a.graph().arcs().size(); ++index) {
     auto& x = a.graph().arcs()[index];
     auto& y = b.graph().arcs()[index];
+    same(x.get_delay_max(), y.get_delay_max());
+    same(x.get_delay_min(), y.get_delay_min());
     same(x.get_graph_delay_map(), y.get_graph_delay_map());
     same(x.get_timing_arc_delay_map(), y.get_timing_arc_delay_map());
     same(x.get_input_output_delay_map(), y.get_input_output_delay_map());
@@ -184,8 +186,54 @@ void benchmark(int width, int depth, bool rc)
   }
 }
 
+void waveformRegression()
+{
+  auto original = fixture(256, 2, true);
+  // A real step and a missing waveform must not share a sentinel.
+  original.graph().points().at("in0").get_data_slew_map()[AnalysisType::kMin][TransType::kRise] = 0.;
+  original.graph().points().at("in1").get_data_slew_map().clear();
+  auto reference = original;
+  run(reference, 1);
+  for (int threads : {1, 8}) {
+    auto actual = original;
+    Config config;
+    config.small_net_limit_ps = 0.;
+    config.thread_number = threads;
+    DelayCalculator delay(actual, config);
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass) {
+        actual.graph().clearTiming();
+        for (auto& [name, point] : actual.graph().points())
+          point.get_data_slew_map() = original.graph().points().at(name).get_data_slew_map();
+      }
+      delay.initialize(actual.graph());
+      require(delay.responseCount() == 0, "initialization retained responses");
+      for (auto& arc : actual.graph().arcs()) {
+        require(arc.get_input_output_delay_map().empty() && arc.get_graph_delay_map().empty() && arc.get_timing_arc_delay_map().empty(),
+                "preparation materialized or retained an old delay");
+        require(!arc.outputTransitions(AnalysisType::kMin, TransType::kRise).empty(), "legal transition lost during preparation");
+      }
+      DataSlewPropagator(actual, delay, threads).propagate();
+      require(delay.responseCount() == 0, "driver response survived propagation");
+      bool step = false, missing = false;
+      for (auto& arc : actual.graph().arcs()) {
+        require(arc.get_input_output_delay_map().empty(), "unexpected synthetic delay");
+        if (arc.get_source_pin(actual.strings()) == "in0")
+          step |= arc.laneDelay(AnalysisType::kMin, TransType::kRise, TransType::kRise).has_value();
+        if (arc.get_source_pin(actual.strings()) == "in1") {
+          require(arc.get_graph_delay_map().empty(), "missing waveform propagated");
+          missing = true;
+        }
+      }
+      require(step && missing, "expected both a real step and a missing waveform");
+      compare(reference, actual);
+    }
+  }
+}
+
 void regression()
 {
+  waveformRegression();
   for (bool rc : {false, true}) {
     auto original = fixture(256, 2, rc);
     require(detail::ArrivalLevelPlan(original, detail::ArrivalLevelPlan::Purpose::kSlew).workers(8) > 1,

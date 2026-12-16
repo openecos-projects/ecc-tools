@@ -121,14 +121,7 @@ double ClockArcPropagator::roundTime(double time)
 
 std::vector<TransType> ClockArcPropagator::getOutputTransTypeList(Arc& arc, AnalysisType analysis_type, TransType input_trans_type)
 {
-  std::vector<TransType> output_trans_type_list;
-  if (arc.get_input_output_delay_map().count(analysis_type) == 0 || arc.get_input_output_delay_map()[analysis_type].count(input_trans_type) == 0) {
-    return output_trans_type_list;
-  }
-  for (auto& delay_pair : arc.get_input_output_delay_map()[analysis_type][input_trans_type]) {
-    output_trans_type_list.push_back(delay_pair.first);
-  }
-  return output_trans_type_list;
+  return arc.outputTransitions(analysis_type, input_trans_type);
 }
 
 bool ClockArcPropagator::isBetterArrival(double candidate_arrival, double current_arrival, AnalysisType analysis_type)

@@ -17,6 +17,7 @@
 #include "DelayCalculator.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -50,11 +51,23 @@ DelayCalculator* DelayCalculator::shardForArc(Arc& arc)
 
 void DelayCalculator::initialize(Arc& arc)
 {
-  if (auto* shard = shardForArc(arc)) {
-    const std::lock_guard lock(shard->_shard_mutex);
-    return shard->initialize(arc);
+  arc.resetDelays();
+  auto* family = arc.get_type() == ArcType::kCell ? _selection.cellArc(arc) : nullptr;
+  for (auto mode : {AnalysisType::kMax, AnalysisType::kMin}) {
+    if (family && !family->supportsAnalysis(mode))
+      continue;
+    for (auto input : {TransType::kRise, TransType::kFall}) {
+      if (!family || family->get_timing_arc_list().empty()) {
+        arc.supportLane(mode, input, input);
+        continue;
+      }
+      if (!_selection.isClockArcTriggerTrans(*family, input))
+        continue;
+      for (auto output : _selection.getOutputTransTypeList(*family, input))
+        if (!_selection.cellCandidates(*family, input, output, arc.get_sink_pin(_database.strings()), mode).empty())
+          arc.supportLane(mode, input, output);
+    }
   }
-  initializeArcTiming(arc);
 }
 
 double DelayCalculator::pinLoad(std::string pin, AnalysisType analysis, TransType edge)
@@ -131,55 +144,82 @@ std::optional<DelayResult> DelayCalculator::inputPortTiming(const std::string& s
 void DelayCalculator::initialize(Graph& graph)
 {
   auto measurement = _execution_stats.measure(TimingPhase::kDelayGraphInitialization);
-  beginSlew(graph);
+  clear();
+  const auto started = std::chrono::steady_clock::now();
+  auto last_report = started;
+  const auto total = graph.arcs().size();
+  std::uint64_t completed = 0, cell_arcs = 0, net_arcs = 0;
   for (Arc& arc : graph.arcs()) {
     initialize(arc);
-    finishSlewArc(arc);
+    ++completed;
+    if (arc.get_type() == ArcType::kCell) ++cell_arcs;
+    if (arc.get_type() == ArcType::kNet) net_arcs++;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_report >= std::chrono::seconds(30)) {
+      const double elapsed = std::chrono::duration<double>(now - started).count();
+      const double rate = elapsed > 0. ? completed / elapsed : 0.;
+      const double eta = rate > 0. ? (total - completed) / rate : 0.;
+      STALOG.info(Loc::current(), "STA_PROGRESS phase=arc_transitions completed_arcs=", completed, '/', total,
+                  " percent=", total ? (100.0 * completed / total) : 100.0, " cell_arcs=", cell_arcs, " net_arcs=", net_arcs,
+                  " elapsed_s=", elapsed, " arcs_per_s=", rate,
+                  " eta_s=", eta);
+      last_report = now;
+    }
   }
+  reportWork("arc_transitions");
+  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  STALOG.info(Loc::current(), "STA_PROGRESS_DONE phase=arc_transitions completed_arcs=", completed, '/', total,
+              " cell_arcs=", cell_arcs, " net_arcs=", net_arcs,
+              " elapsed_s=", elapsed);
 }
 
-void DelayCalculator::beginSlew(Graph& graph) {
-  if (!_shards.empty()) {
-    for (auto& shard : _shards) shard->_remaining_driver_arcs.clear();
-    for (auto& vertex : graph.vertices()) for (const auto index : vertex.get_outgoing_arc_list()) {
-      auto& arc=graph.arcs().at(index);
-      if (arc.get_type()==ArcType::kNet) {
-        auto* shard=shardForArc(arc);
-        ++shard->_remaining_driver_arcs[arc.get_source_pin(_database.strings())];
-      }
-    }
-  } else {
-    _remaining_driver_arcs.clear();
-    for (auto& vertex : graph.vertices()) for (const auto index : vertex.get_outgoing_arc_list()) {
-      auto& arc=graph.arcs().at(index);
-      if (arc.get_type()==ArcType::kNet) ++_remaining_driver_arcs[arc.get_source_pin(_database.strings())];
-    }
-  }
-}
-void DelayCalculator::finishSlewArc(Arc& arc) {
-  if (arc.get_type()!=ArcType::kNet) return;
-  if (auto* shard=shardForArc(arc)) {
+void DelayCalculator::releaseDriver(const std::string& pin)
+{
+  if (auto* shard = shardForPin(pin)) {
     const std::lock_guard lock(shard->_shard_mutex);
-    return shard->finishSlewArc(arc);
+    return shard->releaseDriver(pin);
   }
-  const auto& source=arc.get_source_pin(_database.strings());
-  const auto entry=_remaining_driver_arcs.find(source);
-  if (entry==_remaining_driver_arcs.end() || entry->second==0 || --entry->second!=0) return;
-  _arnoldi.releaseDriver(source); _dmp.releaseDriver(source); _input_port.releaseDriver(source);
-  _rc.clear(); _models.clear();
-  _remaining_driver_arcs.erase(entry);
+  const auto start = std::chrono::steady_clock::now();
+  const auto count = responseCount();
+  _work.peak = std::max<std::uint64_t>(_work.peak, count);
+  _arnoldi.releaseDriver(pin);
+  _dmp.releaseDriver(pin);
+  _input_port.releaseDriver(pin);
+  _work.released += count - responseCount();
+  _rc.clear();
+  _models.clear();
+  _work.release_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+void DelayCalculator::reportWork(const char* phase)
+{
+  auto arnoldi = _arnoldi.takeSolveCount(), dmp = _dmp.takeSolveCount(), port = _input_port.takeSolveCount();
+  Work total = _work;
+  _work = {};
+  for (auto& shard : _shards) {
+    arnoldi += shard->_arnoldi.takeSolveCount();
+    dmp += shard->_dmp.takeSolveCount();
+    port += shard->_input_port.takeSolveCount();
+    auto& work = shard->_work;
+    total.propagated += work.propagated;
+    total.candidates += work.candidates;
+    total.released += work.released;
+    total.peak = std::max(total.peak, work.peak);
+    total.release_ns += work.release_ns;
+    work = {};
+  }
+  STALOG.info(Loc::current(), "STA_DELAY_WORK phase=", phase, " propagated_lanes=", total.propagated, " propagated_candidates=", total.candidates,
+              " released_responses=", total.released, " peak_shard_before_release=", total.peak,
+              " release_worker_s=", total.release_ns * 1.e-9, " arnoldi_attempts=", arnoldi, " dmp_attempts=", dmp, " port_attempts=", port);
 }
 
 void DelayCalculator::completeCellArcDelays(Graph& graph)
 {
   for (auto& arc : graph.arcs()) {
-    if (auto* shard = shardForArc(arc)) {
-      const std::lock_guard lock(shard->_shard_mutex);
-      shard->completeCellArcDelay(graph, arc);
-    } else {
+    if (arc.get_type() == ArcType::kCell)
       completeCellArcDelay(graph, arc);
-    }
   }
+  reportWork("sdf");
 }
 
 void DelayCalculator::completeCellArcDelay(Graph& graph, Arc& arc)
@@ -229,62 +269,10 @@ void DelayCalculator::completeCellArcDelay(Graph& graph, Arc& arc)
       }
     }
   }
-}
-
-void DelayCalculator::initializeArcTiming(Arc& arc)
-{
-  arc.clearRcFailures();
-  initializeAnalysisArcTiming(arc, AnalysisType::kMax);
-  initializeAnalysisArcTiming(arc, AnalysisType::kMin);
-  arc.set_delay_max(std::max(arc.get_trans_delay_map()[AnalysisType::kMax][TransType::kRise], arc.get_trans_delay_map()[AnalysisType::kMax][TransType::kFall]));
-  arc.set_delay_min(std::min(arc.get_trans_delay_map()[AnalysisType::kMin][TransType::kRise], arc.get_trans_delay_map()[AnalysisType::kMin][TransType::kFall]));
-  arc.set_delay(arc.get_delay_max());
-}
-
-void DelayCalculator::initializeAnalysisArcTiming(Arc& arc, AnalysisType analysis_type)
-{
-  initializeTransArcTiming(arc, analysis_type, TransType::kRise);
-  initializeTransArcTiming(arc, analysis_type, TransType::kFall);
-}
-
-void DelayCalculator::initializeTransArcTiming(Arc& arc, AnalysisType analysis_type, TransType input_trans_type)
-{
-  if (arc.get_type() == ArcType::kNet) {
-    double delay = _wire.calcNetArcDelay(arc, analysis_type, input_trans_type);
-    arc.get_input_output_delay_map()[analysis_type][input_trans_type][input_trans_type] = delay;
-    arc.get_trans_delay_map()[analysis_type][input_trans_type] = delay;
-    arc.get_trans_type_map()[input_trans_type] = input_trans_type;
-    return;
-  }
-
-  TimingCellArc* timing_cell_arc = _selection.cellArc(arc);
-  if (timing_cell_arc && !timing_cell_arc->supportsAnalysis(analysis_type))
-    return;
-  if (timing_cell_arc == nullptr || timing_cell_arc->get_timing_arc_list().empty()) {
-    double delay = calcCellArcDelay(arc, analysis_type, input_trans_type);
-    arc.get_input_output_delay_map()[analysis_type][input_trans_type][input_trans_type] = delay;
-    arc.get_trans_delay_map()[analysis_type][input_trans_type] = delay;
-    arc.get_trans_type_map()[input_trans_type] = input_trans_type;
-    return;
-  }
-  if (!_selection.isClockArcTriggerTrans(*timing_cell_arc, input_trans_type)) {
-    return;
-  }
-
-  for (TransType output_trans_type : _selection.getOutputTransTypeList(*timing_cell_arc, input_trans_type)) {
-    if (!timing_cell_arc->get_timing_arc_list().empty()
-        && _selection.cellCandidates(*timing_cell_arc, input_trans_type, output_trans_type, arc.get_sink_pin(_database.strings()), analysis_type).empty()) {
-      continue;
-    }
-    double delay = _cell.calcTimingCellArcDelay(arc, *timing_cell_arc, analysis_type, input_trans_type, output_trans_type, 0.0, true);
-    arc.get_input_output_delay_map()[analysis_type][input_trans_type][output_trans_type] = delay;
-    if (arc.get_trans_delay_map()[analysis_type].count(input_trans_type) == 0
-        || (analysis_type == AnalysisType::kMin && delay < arc.get_trans_delay_map()[analysis_type][input_trans_type])
-        || (analysis_type == AnalysisType::kMax && delay > arc.get_trans_delay_map()[analysis_type][input_trans_type])) {
-      arc.get_trans_delay_map()[analysis_type][input_trans_type] = delay;
-      arc.get_trans_type_map()[input_trans_type] = output_trans_type;
-    }
-  }
+  _arnoldi.clear();
+  _dmp.clear();
+  _models.clear();
+  _rc.clear();
 }
 
 double DelayCalculator::calcArcSlew(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double input_slew)
@@ -297,36 +285,6 @@ double DelayCalculator::calcArcSlew(Arc& arc, AnalysisType analysis_type, TransT
     return _cell.calcTimingCellArcSlew(arc, *timing_cell_arc, analysis_type, input_trans_type, output_trans_type, input_slew);
   }
   return input_slew;
-}
-
-double DelayCalculator::calcArcDelay(Arc& arc)
-{
-  if (arc.get_type() == ArcType::kCell) {
-    return calcCellArcDelay(arc, AnalysisType::kMax);
-  }
-  if (arc.get_type() == ArcType::kNet) {
-    return _wire.calcNetArcDelay(arc);
-  }
-  return 0.0;
-}
-
-double DelayCalculator::calcCellArcDelay(Arc& arc, AnalysisType analysis_type)
-{
-  return calcCellArcDelay(arc, analysis_type, TransType::kRise);
-}
-
-double DelayCalculator::calcCellArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type)
-{
-  if (arc.get_type() == ArcType::kNet) {
-    arc.get_trans_type_map()[input_trans_type] = input_trans_type;
-    return _wire.calcNetArcDelay(arc, analysis_type, input_trans_type);
-  }
-  TimingCellArc* timing_cell_arc = _selection.cellArc(arc);
-  if (timing_cell_arc != nullptr) {
-    return _cell.calcTimingCellArcDelay(arc, *timing_cell_arc, analysis_type, input_trans_type);
-  }
-  arc.get_trans_type_map()[input_trans_type] = input_trans_type;
-  return 1.0;
 }
 
 double DelayCalculator::calcArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double input_slew)
@@ -383,8 +341,15 @@ std::optional<DelayResult> DelayCalculator::arcDelay(Arc& arc, AnalysisType anal
     return std::nullopt;
   if (cell_arc && !_selection.isClockArcTriggerTrans(*cell_arc, input))
     return std::nullopt;
-  if (cell_arc && !cell_arc->get_timing_arc_list().empty() && _selection.cellCandidates(*cell_arc, input, output, arc.get_sink_pin(_database.strings()), analysis).empty())
-    return std::nullopt;
+  if (cell_arc && !cell_arc->get_timing_arc_list().empty()) {
+    auto candidates = _selection.cellCandidates(*cell_arc, input, output, arc.get_sink_pin(_database.strings()), analysis);
+    if (candidates.empty())
+      return std::nullopt;
+    ++_work.propagated;
+    _work.candidates += candidates.size();
+    if ((!output_slew_input || *output_slew_input == slew) && !arc.rcFailed(analysis, output) && _selection.isMatchTimingType(*cell_arc, output))
+      return _cell.evaluate(arc, *cell_arc, candidates, analysis, input, output, slew);
+  }
   DelayResult result;
   result.set_output_trans_type(output);
   result.set_delay(calcArcDelay(arc, analysis, input, output, slew));

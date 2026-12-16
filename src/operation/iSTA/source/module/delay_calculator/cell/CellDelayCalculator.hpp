@@ -17,6 +17,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "ArnoldiResponseCalculator.hpp"
 #include "Database.hpp"
@@ -36,6 +37,8 @@ class CellDelayCalculator
   }
   CellDelayCalculator(const CellDelayCalculator&) = delete;
   CellDelayCalculator& operator=(const CellDelayCalculator&) = delete;
+  DelayResult evaluate(Arc& arc, TimingCellArc& family, const std::vector<TimingArc*>& candidates, AnalysisType mode,
+                       TransType input, TransType output, double input_slew);
   bool calculateDrivingCell(const std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType output_trans_type,
                             double input_transition_rise, double input_transition_fall, DelayResult& timing_result);
   double calcTimingCellArcDelay(Arc& arc, TimingCellArc& timing_cell_arc, AnalysisType analysis_type);
@@ -59,6 +62,7 @@ class CellDelayCalculator
                             double output_load);
 
  private:
+  DriverResponse* driverResponse(const std::string& pin, TimingArc& variant, AnalysisType mode, TransType output, double slew, double load);
   void updateTimingArcDelay(Arc& arc, TimingArc& timing_arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type, double delay,
                             bool is_initialization = false);
   double convertOutputLoad(TimingArc& timing_arc, double output_load);

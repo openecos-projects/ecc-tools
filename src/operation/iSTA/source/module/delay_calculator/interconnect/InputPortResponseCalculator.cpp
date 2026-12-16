@@ -11,13 +11,17 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
-void InputPortResponseCalculator::releaseDriver(const std::string& pin) {
-  std::erase_if(_responses,[&](const auto& entry){return std::get<0>(entry.first)==pin;});
+void InputPortResponseCalculator::releaseDriver(const std::string& pin)
+{
+  auto entry = _responses.lower_bound(ResponseKey{pin, {}, {}, {}});
+  while (entry != _responses.end() && std::get<0>(entry->first) == pin)
+    entry = _responses.erase(entry);
 }
 
 bool InputPortResponseCalculator::loadFailed(ParasiticNet& net, const std::string& source, const std::string& sink, AnalysisType analysis, TransType edge, double slew)
 {
-  return response(net, source, analysis, edge, slew).loadFailed(sink);
+  const auto pin = _database.network().pins().find(_rc.pinName(source));
+  return pin != _database.network().pins().end() && pin->second.get_is_port() && response(net, source, analysis, edge, slew).loadFailed(sink);
 }
 
 std::optional<double> InputPortResponseCalculator::delay(ParasiticNet& parasitic_net, const std::string& source_node_name, const std::string& sink_node_name,
@@ -41,6 +45,7 @@ DriverResponse& InputPortResponseCalculator::response(ParasiticNet& parasitic_ne
   double slew = std::isfinite(input_slew) ? std::abs(input_slew) : 0.0;
   ResponseKey key{source_node_name, analysis_type, trans_type, slew};
   if (!_responses.contains(key)) {
+    ++_solves;
     _responses[key] = calculate(parasitic_net, source_node_name, analysis_type, trans_type, slew);
   }
   return _responses.at(key);

@@ -29,6 +29,7 @@ class TimingAnalyzer
   {
   }
   void prepareStructure();
+  // Standalone clients may read/export scalar arc minima immediately.
   void analyze(bool reuse_structure = false);
   bool isStructureCurrent() const;
 

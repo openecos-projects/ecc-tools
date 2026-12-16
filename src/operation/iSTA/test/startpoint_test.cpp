@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MulanPSL-2.0
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,6 +36,11 @@ static void inputSlew()
     constraint.set_input_transition(AnalysisType::kMin, TransType::kRise, 0.1);
     constraint.set_input_transition(AnalysisType::kMin, TransType::kFall, 0.2);
   }
+  starts.push_back("pi");
+  auto& pi = db.network().pins()["pi"];
+  pi.set_is_port(true);
+  pi.set_direction(PinDirection::kInput);
+  db.graph().points()["pi"] = TimingPoint{};
   db.graph().driverPoints()["inout"] = TimingPoint{};
   db.graph().simValues().setValue("blocked", TimingCaseValue::kOne);
   db.graph().simValues().setValue("inout", TimingCaseValue::kZero);
@@ -46,6 +52,13 @@ static void inputSlew()
               && slew.at(AnalysisType::kMin).at(TransType::kRise) == 0.1 && slew.at(AnalysisType::kMin).at(TransType::kFall) == 0.2,
           "source slew lost mode or transition");
   require(db.graph().driverPoint("blocked").get_data_slew_map().empty(), "case-constant source acquired slew");
+  const auto& blocked = db.graph().driverPoint("blocked");
+  require(!std::isfinite(blocked.get_arrival()) && blocked.get_path_state_map().empty(), "constant acquired a launch event");
+  const auto& input = db.graph().driverPoint("pi");
+  require(input.get_arrival() == 0., "PI without constraints lost default arrival");
+  for (auto mode : {AnalysisType::kMax, AnalysisType::kMin})
+    for (auto edge : {TransType::kRise, TransType::kFall})
+      require(input.get_data_slew_map().at(mode).at(edge) == 0., "PI without constraints lost default transition");
   const auto& inout = db.graph().driverPoint("inout").get_data_slew_map();
   require(inout.at(AnalysisType::kMin).at(TransType::kRise) == 0.1 && !inout.at(AnalysisType::kMin).contains(TransType::kFall),
           "inout source did not use its separate driver transition mask");

@@ -155,7 +155,6 @@ void TimingAnalyzer::analyze(bool reuse_structure)
     database.graph().setStructureSignature(structureSignature(database));
   }
   _delay.initialize(database.graph());
-
   database.graph().clearTiming();
   ClockPropagator(database, _delay).propagate();
   ClockGatingChecker(database).infer();

@@ -26,6 +26,12 @@ class ArnoldiResponseCalculator
   ArnoldiResponseCalculator(const ArnoldiResponseCalculator&) = delete;
   ArnoldiResponseCalculator& operator=(const ArnoldiResponseCalculator&) = delete;
   void releaseDriver(const std::string& pin);
+  std::size_t takeSolveCount()
+  {
+    const auto count = _solves;
+    _solves = 0;
+    return count;
+  }
   std::size_t responseCount() const { return _responses.size(); }
   void clear()
   {
@@ -38,6 +44,7 @@ class ArnoldiResponseCalculator
   std::optional<double> loadSlew(Arc& arc, AnalysisType analysis_type, TransType trans_type, double input_slew);
 
  private:
+  std::size_t _solves = 0;
   using TimingResultKey = std::tuple<std::string, std::uintptr_t, AnalysisType, TransType, double>;
   using DriverResultKey = std::tuple<std::string, AnalysisType, TransType, double>;
 

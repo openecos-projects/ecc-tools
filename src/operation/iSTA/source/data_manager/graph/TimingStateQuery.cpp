@@ -605,42 +605,19 @@ double TimingStateQuery::roundTime(double time)
 
 std::vector<TransType> TimingStateQuery::getOutputTransTypeList(Arc& arc, AnalysisType analysis_type, TransType input_trans_type)
 {
-  std::vector<TransType> output_trans_type_list;
-  if (arc.get_input_output_delay_map().count(analysis_type) == 0 || arc.get_input_output_delay_map()[analysis_type].count(input_trans_type) == 0) {
-    return output_trans_type_list;
-  }
-  for (auto& delay_pair : arc.get_input_output_delay_map()[analysis_type][input_trans_type]) {
-    output_trans_type_list.push_back(delay_pair.first);
-  }
-  return output_trans_type_list;
-}
-
-double TimingStateQuery::getArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type)
-{
-  if (arc.rcFailed(analysis_type, input_trans_type))
-    return 0.;
-  if (arc.get_trans_delay_map().count(analysis_type) > 0 && arc.get_trans_delay_map()[analysis_type].count(input_trans_type) > 0) {
-    return arc.get_trans_delay_map()[analysis_type][input_trans_type];
-  }
-  if (analysis_type == AnalysisType::kMin) {
-    return arc.get_delay_min();
-  }
-  return arc.get_delay_max();
+  std::vector<TransType> outputs;
+  for (auto output : {TransType::kRise, TransType::kFall})
+    if (arc.laneDelay(analysis_type, input_trans_type, output))
+      outputs.push_back(output);
+  return outputs;
 }
 
 double TimingStateQuery::getArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type)
 {
   if (arc.rcFailed(analysis_type, output_trans_type))
     return 0.;
-  if (arc.get_graph_delay_map().count(analysis_type) > 0 && arc.get_graph_delay_map()[analysis_type].count(input_trans_type) > 0
-      && arc.get_graph_delay_map()[analysis_type][input_trans_type].count(output_trans_type) > 0) {
-    return arc.get_graph_delay_map()[analysis_type][input_trans_type][output_trans_type];
-  }
-  if (arc.get_input_output_delay_map().count(analysis_type) > 0 && arc.get_input_output_delay_map()[analysis_type].count(input_trans_type) > 0
-      && arc.get_input_output_delay_map()[analysis_type][input_trans_type].count(output_trans_type) > 0) {
-    return arc.get_input_output_delay_map()[analysis_type][input_trans_type][output_trans_type];
-  }
-  return getArcDelay(arc, analysis_type, input_trans_type);
+  // Callers either enumerated computed lanes or are retracing an existing path.
+  return arc.laneDelay(analysis_type, input_trans_type, output_trans_type).value();
 }
 
 double TimingStateQuery::getDataArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type)
@@ -676,15 +653,8 @@ double TimingStateQuery::deratedDelay(double nominal, AnalysisType analysis, boo
   return _database.sdc().timingDerates().apply(nominal, analysis, clock_path, edge, kind, derateContext(pin_name));
 }
 
-double TimingStateQuery::maxDataArcDelay(Arc& arc)
+std::optional<double> TimingStateQuery::maxDataArcDelay(Arc& arc)
 {
-  const auto kind = arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell;
-  const auto& derates = _database.sdc().timingDerates();
-  const auto context = derateContext(arc.get_source_pin(_database.strings()));
-  const bool rc_failed = arc.rcFailed(AnalysisType::kMax, TransType::kRise) || arc.rcFailed(AnalysisType::kMax, TransType::kFall);
-  if (!rc_failed && derates.factor(AnalysisType::kMax, false, TransType::kRise, kind, context) == 1.
-      && derates.factor(AnalysisType::kMax, false, TransType::kFall, kind, context) == 1.)
-    return arc.get_delay();
   std::optional<double> worst;
   for (auto input : {TransType::kRise, TransType::kFall})
     for (auto output : getOutputTransTypeList(arc, AnalysisType::kMax, input)) {
@@ -692,7 +662,7 @@ double TimingStateQuery::maxDataArcDelay(Arc& arc)
       if (!worst || delay > *worst)
         worst = delay;
     }
-  return worst.value_or(rc_failed ? 0. : arc.get_delay());
+  return worst;
 }
 
 bool TimingStateQuery::hasPathState(TimingPoint& timing_point, AnalysisType analysis_type, PathSourceType source_type)

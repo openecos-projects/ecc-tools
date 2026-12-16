@@ -19,6 +19,8 @@ class ArrivalLevelPlan
  public:
   enum class Purpose { kArrival, kSlew };
   explicit ArrivalLevelPlan(Database& database, Purpose purpose = Purpose::kArrival);
+  bool valid() const { return _valid; }
+  bool ownsFanout(std::size_t vertex) const { return _owns_fanout[vertex]; }
   int workers(int threads) const
   {
     return !_valid || omp_in_parallel() ? 1 : std::max(1, std::min({threads, 32, static_cast<int>(_widest / 128), omp_get_thread_limit()}));
@@ -34,6 +36,9 @@ class ArrivalLevelPlan
     const int workers = this->workers(threads);
     if (workers < 2)
       return false;
+    // A driver task includes RC fitting and all receivers. A few such tasks
+    // already amortize scheduling on levels too narrow for arrival batching.
+    const int chunk = _owns_fanout.empty() ? 32 : 4;
     std::vector<std::exception_ptr> errors(workers);
     std::atomic<bool> failed{false};
     const auto visit = [&](std::size_t index) {
@@ -50,8 +55,8 @@ class ArrivalLevelPlan
     {
       for (std::size_t level = 0; level + 1 < _levels.size(); ++level) {
         const auto begin = _levels[level], end = _levels[level + 1];
-        if (end - begin >= static_cast<std::size_t>(workers) * 64) {
-#pragma omp for schedule(dynamic, 32)
+        if (end - begin >= static_cast<std::size_t>(workers) * 2 * chunk) {
+#pragma omp for schedule(dynamic, chunk)
           for (std::size_t index = begin; index < end; ++index)
             visit(index);
         } else {
@@ -71,6 +76,7 @@ class ArrivalLevelPlan
 
  private:
   bool _valid = false;
+  std::vector<std::uint8_t> _owns_fanout;
   std::size_t _widest = 0;
   std::vector<std::size_t> _offsets, _incoming, _levels;
   std::vector<int32_t> _vertices;
