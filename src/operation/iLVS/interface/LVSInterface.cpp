@@ -19,26 +19,325 @@
 #include "ConnectType.hpp"
 #include "DataManager.hpp"
 #include "EntityChecker.hpp"
+#include "IdbBusBitChars.h"
 #include "IdbDesign.h"
-#include "IdbDie.h"
 #include "IdbInstance.h"
-#include "IdbLayout.h"
 #include "IdbNet.h"
 #include "IdbPins.h"
-#include "IdbSite.h"
 #include "IdbSpecialNet.h"
-#include "IdbVias.h"
 #include "LVSHeader.hpp"
 #include "LVSReporter.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PDNChecker.hpp"
+#include "ReplayCapture.h"
 #include "RoutingChecker.hpp"
-#include "RoutingShape.hpp"
 #include "Utility.hpp"
+#include "VerilogConstantNet.hh"
 #include "idm.h"
 
 namespace ilvs {
+
+namespace {
+
+bool hasEscapedBusDelimiter(std::string_view name, char left_delim, char right_delim)
+{
+  for (size_t idx = 0; idx + 1 < name.size(); ++idx) {
+    if (name[idx] == '\\' && (name[idx + 1] == left_delim || name[idx + 1] == right_delim)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string unescapeBusDelimiters(std::string_view name, char left_delim, char right_delim)
+{
+  std::string out;
+  out.reserve(name.size());
+  for (size_t idx = 0; idx < name.size(); ++idx) {
+    if (name[idx] == '\\' && idx + 1 < name.size() && (name[idx + 1] == left_delim || name[idx + 1] == right_delim)) {
+      out.push_back(name[++idx]);
+      continue;
+    }
+    out.push_back(name[idx]);
+  }
+  return out;
+}
+
+std::unordered_map<std::string, std::string> buildCollisionSafeRenameMap(const std::vector<std::string>& raw_names, char left_delim, char right_delim)
+{
+  std::unordered_set<std::string> unique_raw_names(raw_names.begin(), raw_names.end());
+  std::unordered_map<std::string, size_t> target_counts;
+  std::vector<std::pair<std::string, std::string>> candidates;
+  for (const std::string& raw : unique_raw_names) {
+    if (!hasEscapedBusDelimiter(raw, left_delim, right_delim)) {
+      continue;
+    }
+    std::string candidate = unescapeBusDelimiters(raw, left_delim, right_delim);
+    ++target_counts[candidate];
+    candidates.emplace_back(raw, std::move(candidate));
+  }
+  if (candidates.empty()) {
+    return {};
+  }
+  for (const std::string& raw : unique_raw_names) {
+    if (hasEscapedBusDelimiter(raw, left_delim, right_delim)) {
+      continue;
+    }
+    auto iter = target_counts.find(raw);
+    if (iter != target_counts.end()) {
+      ++iter->second;
+    }
+  }
+
+  std::unordered_map<std::string, std::string> rename_map;
+  rename_map.reserve(candidates.size());
+  for (auto& [raw, candidate] : candidates) {
+    if (target_counts[candidate] == 1) {
+      rename_map.emplace(std::move(raw), std::move(candidate));
+    }
+  }
+  return rename_map;
+}
+
+Config wrapConfig(std::map<std::string, std::any>& config_map)
+{
+  Config config;
+  config.temp_directory_path = LVSUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./lvs_temp_directory");
+  config.thread_number = LVSUTIL.getConfigValue<int32_t>(config_map, "-thread_number", 128);
+  return config;
+}
+
+}  // namespace
+
+struct LVSInterface::DesignNameNormalizer
+{
+  char left_delimiter = '[';
+  char right_delimiter = ']';
+  std::unordered_map<std::string, std::string> instance_rename_map;
+  std::unordered_map<std::string, std::string> io_pin_rename_map;
+  std::unordered_map<std::string, std::string> net_rename_map;
+
+  DesignNameNormalizer(idb::IdbDesign* design, const idb::IdbBusBitChars* bus_bit_chars)
+  {
+    const idb::IdbBusBitChars* effective_bus_chars = bus_bit_chars != nullptr ? bus_bit_chars : (design != nullptr ? design->get_bus_bit_chars() : nullptr);
+    if (effective_bus_chars != nullptr) {
+      left_delimiter = effective_bus_chars->getLeftDelimiter();
+      right_delimiter = effective_bus_chars->getRightDelimiter();
+    }
+    if (design == nullptr) {
+      return;
+    }
+
+    if (idb::IdbInstanceList* instance_list = design->get_instance_list(); instance_list != nullptr) {
+      bool any_escaped = false;
+      for (idb::IdbInstance* instance : instance_list->get_instance_list()) {
+        if (instance != nullptr && hasEscapedBusDelimiter(instance->get_name(), left_delimiter, right_delimiter)) {
+          any_escaped = true;
+          break;
+        }
+      }
+      if (any_escaped) {
+        std::vector<std::string> raw_names;
+        raw_names.reserve(instance_list->get_instance_list().size());
+        for (idb::IdbInstance* instance : instance_list->get_instance_list()) {
+          if (instance != nullptr) {
+            raw_names.push_back(instance->get_name());
+          }
+        }
+        instance_rename_map = buildCollisionSafeRenameMap(raw_names, left_delimiter, right_delimiter);
+      }
+    }
+
+    if (idb::IdbPins* io_pin_list = design->get_io_pin_list(); io_pin_list != nullptr) {
+      bool any_escaped = false;
+      for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
+        if (pin != nullptr && hasEscapedBusDelimiter(pin->get_pin_name(), left_delimiter, right_delimiter)) {
+          any_escaped = true;
+          break;
+        }
+      }
+      if (any_escaped) {
+        std::vector<std::string> raw_names;
+        raw_names.reserve(io_pin_list->get_pin_list().size());
+        for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
+          if (pin != nullptr) {
+            raw_names.push_back(pin->get_pin_name());
+          }
+        }
+        io_pin_rename_map = buildCollisionSafeRenameMap(raw_names, left_delimiter, right_delimiter);
+      }
+    }
+
+    bool any_escaped_net = false;
+    if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
+      for (idb::IdbNet* net : net_list->get_net_list()) {
+        if (net != nullptr && hasEscapedBusDelimiter(net->get_net_name(), left_delimiter, right_delimiter)) {
+          any_escaped_net = true;
+          break;
+        }
+      }
+    }
+    if (!any_escaped_net && design->get_special_net_list() != nullptr) {
+      for (idb::IdbSpecialNet* special_net : design->get_special_net_list()->get_net_list()) {
+        if (special_net != nullptr && hasEscapedBusDelimiter(special_net->get_net_name(), left_delimiter, right_delimiter)) {
+          any_escaped_net = true;
+          break;
+        }
+      }
+    }
+    if (any_escaped_net) {
+      std::vector<std::string> raw_net_names;
+      if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
+        raw_net_names.reserve(net_list->get_net_list().size());
+        for (idb::IdbNet* net : net_list->get_net_list()) {
+          if (net != nullptr) {
+            raw_net_names.push_back(net->get_net_name());
+          }
+        }
+      }
+      if (idb::IdbSpecialNetList* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
+        for (idb::IdbSpecialNet* special_net : special_net_list->get_net_list()) {
+          if (special_net != nullptr) {
+            raw_net_names.push_back(special_net->get_net_name());
+          }
+        }
+      }
+      net_rename_map = buildCollisionSafeRenameMap(raw_net_names, left_delimiter, right_delimiter);
+    }
+  }
+};
+
+namespace {
+
+ConnectType classifyRegularNet(idb::IdbNet* idb_net, const std::unordered_map<std::string_view, idb::IdbSpecialNet*>& special_nets_by_name,
+                               bool has_special_nets)
+{
+  if (idb_net->is_power()) {
+    return ConnectType::kPower;
+  }
+  if (idb_net->is_ground()) {
+    return ConnectType::kGround;
+  }
+  if (!special_nets_by_name.empty()) {
+    auto iter = special_nets_by_name.find(idb_net->get_net_name());
+    if (iter != special_nets_by_name.end()) {
+      if (iter->second->is_vdd()) {
+        return ConnectType::kPower;
+      }
+      if (iter->second->is_vss()) {
+        return ConnectType::kGround;
+      }
+    }
+  }
+  if (idb_net->get_connect_type() != idb::IdbConnectType::kSignal && idb_net->get_connect_type() != idb::IdbConnectType::kNone) {
+    return ConnectType::kNone;
+  }
+
+  bool has_power_term = false;
+  bool has_ground_term = false;
+  bool has_instance_pg_term = false;
+  bool has_non_pg_term = false;
+  if (idb::IdbPins* instance_pins = idb_net->get_instance_pin_list(); instance_pins != nullptr) {
+    for (idb::IdbPin* pin : instance_pins->get_pin_list()) {
+      idb::IdbTerm* term = pin == nullptr ? nullptr : pin->get_term();
+      if (term == nullptr) {
+        has_non_pg_term = true;
+      } else if (term->is_power()) {
+        has_power_term = true;
+        has_instance_pg_term = true;
+      } else if (term->is_ground()) {
+        has_ground_term = true;
+        has_instance_pg_term = true;
+      } else {
+        has_non_pg_term = true;
+      }
+    }
+  }
+  bool has_untyped_io_term = false;
+  if (idb::IdbPins* io_pins = idb_net->get_io_pins(); io_pins != nullptr) {
+    for (idb::IdbPin* pin : io_pins->get_pin_list()) {
+      idb::IdbTerm* term = pin == nullptr ? nullptr : pin->get_term();
+      if (term == nullptr) {
+        has_non_pg_term = true;
+      } else if (term->is_power()) {
+        has_power_term = true;
+      } else if (term->is_ground()) {
+        has_ground_term = true;
+      } else if (!has_special_nets && (term->get_type() == idb::IdbConnectType::kSignal || term->get_type() == idb::IdbConnectType::kNone)) {
+        has_untyped_io_term = true;
+      } else {
+        has_non_pg_term = true;
+      }
+    }
+  }
+  if (has_untyped_io_term && !has_instance_pg_term) {
+    has_non_pg_term = true;
+  }
+  if (!has_non_pg_term && has_power_term != has_ground_term) {
+    return has_power_term ? ConnectType::kPower : ConnectType::kGround;
+  }
+  return ConnectType::kNone;
+}
+
+}  // namespace
+
+LVSInterface::WrapConnectivityCache::WrapConnectivityCache(idb::IdbDesign* design)
+{
+  if (design == nullptr) {
+    return;
+  }
+
+  bool has_special_nets = false;
+  std::unordered_map<std::string_view, idb::IdbSpecialNet*> special_nets_by_name;
+  if (auto* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
+    has_special_nets = !special_net_list->get_net_list().empty();
+    special_nets_by_name.reserve(special_net_list->get_net_list().size());
+    for (idb::IdbSpecialNet* net : special_net_list->get_net_list()) {
+      if (net == nullptr) {
+        continue;
+      }
+      special_nets_by_name.try_emplace(net->get_net_name(), net);
+      if (net->has_wildcard_instance_pins()) {
+        wildcard_pins_by_special_net.try_emplace(net);
+        wildcard_special_net_list.push_back(net);
+      }
+    }
+  }
+  if (auto* net_list = design->get_net_list(); net_list != nullptr) {
+    regular_net_connect_types.reserve(net_list->get_net_list().size());
+    for (idb::IdbNet* net : net_list->get_net_list()) {
+      if (net != nullptr) {
+        regular_net_connect_types.emplace(net, classifyRegularNet(net, special_nets_by_name, has_special_nets));
+      }
+    }
+  }
+  if (!wildcard_pins_by_special_net.empty() && design->get_instance_list() != nullptr) {
+    for (idb::IdbInstance* instance : design->get_instance_list()->get_instance_list()) {
+      if (instance == nullptr || instance->get_pin_list() == nullptr) {
+        continue;
+      }
+      for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
+        if (pin == nullptr || pin->is_io_pin() || pin->get_term() == nullptr) {
+          continue;
+        }
+        if (idb::IdbSpecialNet* special_net = pin->get_special_net(); special_net != nullptr) {
+          if (auto iter = wildcard_pins_by_special_net.find(special_net); iter != wildcard_pins_by_special_net.end()) {
+            iter->second.push_back(pin);
+          }
+          continue;
+        }
+        const std::string term_name = pin->get_term_name();
+        for (idb::IdbSpecialNet* net : wildcard_special_net_list) {
+          if (net->matches_wildcard_instance_pin(term_name)) {
+            wildcard_pins_by_special_net.at(net).push_back(pin);
+            break;
+          }
+        }
+      }
+    }
+  }
+}
 
 // public
 
@@ -58,12 +357,9 @@ void LVSInterface::destroyInst()
   }
 }
 
-#if 1  // 外部调用LVS的API
-
-#if 1  // iLVS
-
 void LVSInterface::initLVS(std::map<std::string, std::any> config_map)
 {
+  destroyLVS();
   Logger::initInst();
   // clang-format off
   LVSLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
@@ -81,8 +377,15 @@ void LVSInterface::initLVS(std::map<std::string, std::any> config_map)
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
-  DataManager::initInst();
-  LVSDM.input(config_map);
+  try {
+    DataManager::initInst();
+    Config config = wrapConfig(config_map);
+    LVSDM.build(std::move(config), wrapDatabase());
+  } catch (...) {
+    DataManager::destroyInst();
+    Logger::destroyInst();
+    throw;
+  }
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -92,31 +395,58 @@ void LVSInterface::runLVS()
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
-  EntityChecker::initInst();
-  LVSEC.check();
-  EntityChecker::destroyInst();
+  try {
+    ecc::replay::analysisPhase("entity_check_started", "run LVS");
+    EntityChecker::initInst();
+    LVSEC.check();
+    EntityChecker::destroyInst();
+    ecc::replay::analysisPhase("entity_check_completed", "run LVS");
 
-  RoutingChecker::initInst();
-  LVSRC.check();
-  RoutingChecker::destroyInst();
+    ecc::replay::analysisPhase("routing_check_started", "run LVS");
+    RoutingChecker::initInst();
+    LVSRC.check();
+    RoutingChecker::destroyInst();
+    ecc::replay::analysisPhase("routing_check_completed", "run LVS");
 
-  PDNChecker::initInst();
-  LVSPC.check();
-  PDNChecker::destroyInst();
+    ecc::replay::analysisPhase("pdn_check_started", "run LVS");
+    PDNChecker::initInst();
+    LVSPC.check();
+    PDNChecker::destroyInst();
+    ecc::replay::analysisPhase("pdn_check_completed", "run LVS");
 
-  LVSReporter::initInst();
-  LVSLR.report();
-  LVSReporter::destroyInst();
+    LVSReporter::initInst();
+    LVSLR.report();
+    LVSReporter::destroyInst();
+    ecc::replay::analysisPhase("lvs_report_completed", "run LVS");
+  } catch (...) {
+    EntityChecker::destroyInst();
+    RoutingChecker::destroyInst();
+    PDNChecker::destroyInst();
+    LVSReporter::destroyInst();
+    throw;
+  }
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
 void LVSInterface::destroyLVS()
 {
+  if (!Logger::hasInst()) {
+    DataManager::destroyInst();
+    return;
+  }
   Monitor monitor;
   LVSLOG.info(Loc::current(), "Starting...");
 
-  LVSDM.output();
+  try {
+    if (DataManager::hasInst()) {
+      LVSDM.destroyLVS();
+    }
+  } catch (...) {
+    DataManager::destroyInst();
+    Logger::destroyInst();
+    throw;
+  }
   DataManager::destroyInst();
 
   LVSLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -133,30 +463,7 @@ void LVSInterface::destroyLVS()
   Logger::destroyInst();
 }
 
-#endif
-
-#endif
-
-#if 1  // LVS调用外部的API
-
-#if 1  // 顶层数据
-
-#if 1  // 输入
-
-void LVSInterface::input(std::map<std::string, std::any>& config_map)
-{
-  wrapConfig(config_map);
-  wrapDatabase();
-}
-
-void LVSInterface::wrapConfig(std::map<std::string, std::any>& config_map)
-{
-  LVSDM.getConfig().temp_directory_path = LVSUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./lvs_temp_directory");
-  LVSDM.getConfig().thread_number = LVSUTIL.getConfigValue<int32_t>(config_map, "-thread_number", 128);
-  omp_set_num_threads(std::max(LVSDM.getConfig().thread_number, 1));
-}
-
-void LVSInterface::wrapDatabase()
+Database LVSInterface::wrapDatabase()
 {
   Monitor wrap_monitor;
   if (dmInst->get_config().get_def_path().empty()) {
@@ -168,12 +475,17 @@ void LVSInterface::wrapDatabase()
   if (netlist_idb_design == nullptr || def_idb_design == nullptr) {
     LVSLOG.error(Loc::current(), "Direct iLVS requires both netlist and DEF IDB design views.");
   }
+  if (netlist_idb_design == def_idb_design) {
+    LVSLOG.error(Loc::current(), "Direct iLVS requires independent netlist and DEF IDB views; one shared view makes the comparison vacuous.");
+  }
 
+  const idb::IdbBusBitChars* bus_bit_chars
+      = def_idb_design->get_bus_bit_chars() != nullptr ? def_idb_design->get_bus_bit_chars() : netlist_idb_design->get_bus_bit_chars();
   Monitor netlist_monitor;
-  NetlistData netlist_data = wrapNetlistData(netlist_idb_design);
+  NetlistData netlist_data = wrapNetlistData(netlist_idb_design, bus_bit_chars);
   LVSLOG.info(Loc::current(), "Wrapped netlist IDB view", netlist_monitor.getStatsInfo());
   Monitor def_monitor;
-  DefData def_data = wrapDefData(def_idb_design);
+  DefData def_data = wrapDefData(def_idb_design, bus_bit_chars);
   LVSLOG.info(Loc::current(), "Wrapped DEF IDB view", def_monitor.getStatsInfo());
   if (netlist_data.get_design_name().empty() || def_data.get_design_name().empty()) {
     LVSLOG.error(Loc::current(), "Direct iLVS IDB views must both contain a design name.");
@@ -182,59 +494,67 @@ void LVSInterface::wrapDatabase()
     LVSLOG.error(Loc::current(), "Direct iLVS IDB design names differ: netlist='", netlist_data.get_design_name(), "' def='", def_data.get_design_name(), "'.");
   }
 
-  Database& database = LVSDM.getDatabase();
+  Database database;
   Monitor transfer_monitor;
   database.set_netlist_data(std::move(netlist_data));
   database.set_def_data(std::move(def_data));
   LVSLOG.info(Loc::current(), "Installed iLVS IDB views", transfer_monitor.getStatsInfo());
-  if (netlist_idb_design == def_idb_design) {
-    LVSLOG.info(Loc::current(), "Using the temporary shared DEF IDB design for both netlist and DEF views.");
-  }
   LVSLOG.info(Loc::current(), "Wrapped direct iLVS IDB views: netlist_nets=", database.get_netlist_data().get_net_map().size(),
               " def_nets=", database.get_def_data().get_net_map().size(),
-              " def_routing_nets=", database.get_def_data().get_physical_graph().get_net_routing_graph_list().size(), ".",
-              wrap_monitor.getStatsInfo());
+              " def_routing_nets=", database.get_def_data().get_physical_graph().get_net_routing_graph_list().size(), ".", wrap_monitor.getStatsInfo());
+  return database;
 }
 
-NetlistData LVSInterface::wrapNetlistData(idb::IdbDesign* design)
+NetlistData LVSInterface::wrapNetlistData(idb::IdbDesign* design, const idb::IdbBusBitChars* bus_bit_chars)
 {
+  DesignNameNormalizer normalizer(design, bus_bit_chars);
+  DesignNameNormalizer* prev_normalizer = _active_name_normalizer;
+  _active_name_normalizer = &normalizer;
+  struct RestoreGuard
+  {
+    DesignNameNormalizer*& slot;
+    DesignNameNormalizer* prev;
+    ~RestoreGuard() { slot = prev; }
+  } guard{_active_name_normalizer, prev_normalizer};
+
+  const WrapConnectivityCache cache(design);
   NetlistData netlist_data;
-  wrapDesignData(design, netlist_data);
-  wrapPowerGroundTerminal(design, netlist_data);
+  wrapDesignData(design, netlist_data, cache);
+  wrapPowerGroundTerminal(design, netlist_data, cache);
   return netlist_data;
 }
 
-DefData LVSInterface::wrapDefData(idb::IdbDesign* design)
+DefData LVSInterface::wrapDefData(idb::IdbDesign* design, const idb::IdbBusBitChars* bus_bit_chars)
 {
+  DesignNameNormalizer normalizer(design, bus_bit_chars);
+  DesignNameNormalizer* prev_normalizer = _active_name_normalizer;
+  _active_name_normalizer = &normalizer;
+  struct RestoreGuard
+  {
+    DesignNameNormalizer*& slot;
+    DesignNameNormalizer* prev;
+    ~RestoreGuard() { slot = prev; }
+  } guard{_active_name_normalizer, prev_normalizer};
+
+  const WrapConnectivityCache cache(design);
   DefData def_data;
-  wrapDesignData(design, def_data);
+  wrapDesignData(design, def_data, cache);
+  wrapPowerGroundTerminal(design, def_data, cache);
   wrapDie(design, def_data);
-  wrapDefRoutingData(design, def_data);
+  wrapDefRoutingData(design, def_data, cache);
   return def_data;
 }
 
-void LVSInterface::wrapDie(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr || design->get_layout() == nullptr || design->get_layout()->get_die() == nullptr) {
-    return;
-  }
-
-  idb::IdbDie* idb_die = design->get_layout()->get_die();
-  Die& die = def_data.get_die();
-  die.set_real_ll(idb_die->get_llx(), idb_die->get_lly());
-  die.set_real_ur(idb_die->get_urx(), idb_die->get_ury());
-}
-
-void LVSInterface::wrapDesignData(idb::IdbDesign* design, DesignData& design_data)
+void LVSInterface::wrapDesignData(idb::IdbDesign* design, DesignData& design_data, const WrapConnectivityCache& cache)
 {
   if (design == nullptr) {
     return;
   }
 
-  design_data.set_design_name(design->get_design_name());
+  design_data.set_design_name(getNormalizedDesignName(design->get_design_name()));
   wrapInstanceList(design, design_data);
   wrapIOPinList(design, design_data);
-  wrapNetList(design, design_data);
+  wrapNetList(design, design_data, cache);
 }
 
 void LVSInterface::wrapInstanceList(idb::IdbDesign* design, DesignData& design_data)
@@ -256,7 +576,11 @@ void LVSInterface::wrapInstanceList(idb::IdbDesign* design, DesignData& design_d
 void LVSInterface::wrapInstance(idb::IdbInstance* instance, DesignData& design_data)
 {
   if (instance != nullptr) {
-    design_data.get_instance_name_set().insert(instance->get_name());
+    std::string instance_name = getNormalizedInstanceName(instance->get_name());
+    design_data.get_instance_name_set().insert(instance_name);
+    if (auto* master = instance->get_cell_master(); master != nullptr && !master->get_name().empty()) {
+      design_data.get_instance_master_map()[instance_name] = master->get_name();
+    }
   }
 }
 
@@ -296,7 +620,7 @@ std::string LVSInterface::wrapDesignTerminal(idb::IdbPin* pin)
   return terminal_name;
 }
 
-void LVSInterface::wrapNetList(idb::IdbDesign* design, DesignData& design_data)
+void LVSInterface::wrapNetList(idb::IdbDesign* design, DesignData& design_data, const WrapConnectivityCache& cache)
 {
   if (design == nullptr) {
     return;
@@ -308,7 +632,10 @@ void LVSInterface::wrapNetList(idb::IdbDesign* design, DesignData& design_data)
       if (idb_net == nullptr) {
         continue;
       }
-      std::string net_name = idb_net->get_net_name();
+      if (cache.regular_net_connect_types.at(idb_net) != ConnectType::kNone) {
+        continue;
+      }
+      std::string net_name = getNormalizedNetName(idb_net->get_net_name());
       Net net;
       wrapNetPinList(idb_net->get_io_pins(), net);
       wrapNetPinList(idb_net->get_instance_pin_list(), net);
@@ -328,20 +655,38 @@ void LVSInterface::wrapNetPinList(idb::IdbPins* pin_list, Net& net)
     if (terminal_name.empty()) {
       continue;
     }
-    net.get_terminal_name_list().push_back(terminal_name);
+    net.get_terminal_name_list().push_back(std::move(terminal_name));
   }
 }
 
-void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& design_data)
+bool LVSInterface::isVerilogConstantSupplyNet(idb::IdbNet* idb_net)
 {
-  if (design == nullptr || design->get_special_net_list() == nullptr) {
+  if (idb_net == nullptr) {
+    return false;
+  }
+  const std::string net_name = idb_net->get_net_name();
+  return (net_name == idb::verilogZeroNet && idb_net->is_ground()) || (net_name == idb::verilogOneNet && idb_net->is_power());
+}
+
+void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& design_data, const WrapConnectivityCache& cache)
+{
+  if (design == nullptr) {
     return;
   }
 
   size_t power_ground_net_num = 0;
-  for (idb::IdbSpecialNet* special_net : design->get_special_net_list()->get_net_list()) {
-    if (special_net != nullptr && (special_net->is_vdd() || special_net->is_vss())) {
-      power_ground_net_num++;
+  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
+    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
+      if (idb_net != nullptr && !isVerilogConstantSupplyNet(idb_net) && cache.regular_net_connect_types.at(idb_net) != ConnectType::kNone) {
+        power_ground_net_num++;
+      }
+    }
+  }
+  if (idb::IdbSpecialNetList* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
+    for (idb::IdbSpecialNet* special_net : special_net_list->get_net_list()) {
+      if (special_net != nullptr && (special_net->is_vdd() || special_net->is_vss())) {
+        power_ground_net_num++;
+      }
     }
   }
   if (power_ground_net_num > 0 && design->get_instance_list() != nullptr) {
@@ -349,38 +694,59 @@ void LVSInterface::wrapPowerGroundTerminal(idb::IdbDesign* design, DesignData& d
     size_t reserve_net_num = std::min(power_ground_net_num, kTypicalPowerGroundNetNum);
     design_data.get_terminal_connect_type_map().reserve(design->get_instance_list()->get_instance_list().size() * reserve_net_num);
   }
+  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
+    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
+      if (idb_net == nullptr || isVerilogConstantSupplyNet(idb_net)) {
+        continue;
+      }
+      ConnectType connect_type = cache.regular_net_connect_types.at(idb_net);
+      if (connect_type != ConnectType::kPower && connect_type != ConnectType::kGround) {
+        continue;
+      }
+      const std::string net_name = getNormalizedNetName(idb_net->get_net_name());
+      std::unordered_set<idb::IdbPin*> regular_pin_set;
+      if (idb::IdbPins* io_pin_list = idb_net->get_io_pins(); io_pin_list != nullptr) {
+        for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
+          wrapPowerGroundPin(pin, design_data, net_name, connect_type, regular_pin_set);
+        }
+      }
+      if (idb::IdbPins* instance_pin_list = idb_net->get_instance_pin_list(); instance_pin_list != nullptr) {
+        for (idb::IdbPin* pin : instance_pin_list->get_pin_list()) {
+          wrapPowerGroundPin(pin, design_data, net_name, connect_type, regular_pin_set);
+        }
+      }
+    }
+  }
+  if (design->get_special_net_list() == nullptr) {
+    return;
+  }
   for (idb::IdbSpecialNet* special_net : design->get_special_net_list()->get_net_list()) {
     if (special_net == nullptr || (!special_net->is_vdd() && !special_net->is_vss())) {
       continue;
     }
     ConnectType connect_type = special_net->is_vdd() ? ConnectType::kPower : ConnectType::kGround;
+    const std::string net_name = getNormalizedNetName(special_net->get_net_name());
     std::unordered_set<idb::IdbPin*> special_pin_set;
     if (idb::IdbPins* io_pin_list = special_net->get_io_pins(); io_pin_list != nullptr) {
       for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
-        wrapPowerGroundPin(pin, design_data, connect_type, special_pin_set);
+        wrapPowerGroundPin(pin, design_data, net_name, connect_type, special_pin_set);
       }
     }
     if (idb::IdbPins* instance_pin_list = special_net->get_instance_pin_list(); instance_pin_list != nullptr) {
       for (idb::IdbPin* pin : instance_pin_list->get_pin_list()) {
-        wrapPowerGroundPin(pin, design_data, connect_type, special_pin_set);
+        wrapPowerGroundPin(pin, design_data, net_name, connect_type, special_pin_set);
       }
     }
-    if (special_net->has_wildcard_instance_pins() && design->get_instance_list() != nullptr) {
-      for (idb::IdbInstance* instance : design->get_instance_list()->get_instance_list()) {
-        if (instance == nullptr || instance->get_pin_list() == nullptr) {
-          continue;
-        }
-        for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
-          if (design->findSpecialNetForInstancePin(pin) == special_net) {
-            wrapPowerGroundPin(pin, design_data, connect_type, special_pin_set);
-          }
-        }
+    if (auto iter = cache.wildcard_pins_by_special_net.find(special_net); iter != cache.wildcard_pins_by_special_net.end()) {
+      for (idb::IdbPin* pin : iter->second) {
+        wrapPowerGroundPin(pin, design_data, net_name, connect_type, special_pin_set);
       }
     }
   }
 }
 
-void LVSInterface::wrapPowerGroundPin(idb::IdbPin* pin, DesignData& design_data, const ConnectType connect_type, std::unordered_set<idb::IdbPin*>& pin_set)
+void LVSInterface::wrapPowerGroundPin(idb::IdbPin* pin, DesignData& design_data, const std::string& net_name, const ConnectType connect_type,
+                                      std::unordered_set<idb::IdbPin*>& pin_set)
 {
   if (pin == nullptr || !pin_set.insert(pin).second) {
     return;
@@ -390,444 +756,47 @@ void LVSInterface::wrapPowerGroundPin(idb::IdbPin* pin, DesignData& design_data,
     return;
   }
   design_data.get_terminal_connect_type_map()[terminal_name] = connect_type;
+  design_data.get_pg_terminal_net_map()[terminal_name] = net_name;
 }
-
-void LVSInterface::wrapDefRoutingData(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr) {
-    return;
-  }
-
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  std::vector<std::string> net_name_list;
-  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
-    net_name_list.reserve(net_list->get_net_list().size());
-    for (idb::IdbNet* net : net_list->get_net_list()) {
-      if (net != nullptr) {
-        net_name_list.push_back(net->get_net_name());
-      }
-    }
-  }
-  if (idb::IdbSpecialNetList* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
-    for (idb::IdbSpecialNet* net : special_net_list->get_net_list()) {
-      if (net != nullptr) {
-        net_name_list.push_back(net->get_net_name());
-      }
-    }
-  }
-  net_name_list = LVSUTIL.getSortedUniqueList(std::move(net_name_list));
-  physical_graph.reserveNetNum(net_name_list.size());
-  for (const std::string& net_name : net_name_list) {
-    physical_graph.getOrCreateNetId(net_name);
-  }
-
-  wrapNetTerminalData(design, def_data);
-  wrapSpecialNetTerminalData(design, def_data);
-  for (NetRoutingGraph& routing_graph : physical_graph.get_net_routing_graph_list()) {
-    routing_graph.set_terminal_routing_shape_num(static_cast<int32_t>(routing_graph.get_routing_shape_list().size()));
-  }
-  wrapNetWireData(design, def_data);
-  wrapSpecialNetWireData(design, def_data);
-  wrapNetViaData(design, def_data);
-  wrapSpecialNetViaData(design, def_data);
-}
-
-void LVSInterface::wrapNetTerminalData(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr) {
-    return;
-  }
-
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
-    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
-      if (idb_net == nullptr) {
-        continue;
-      }
-      std::string net_name = idb_net->get_net_name();
-      int32_t net_id = physical_graph.getNetId(net_name);
-      NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_id);
-      if (routing_graph == nullptr) {
-        continue;
-      }
-      if (idb_net->get_pin_number() > 0) {
-        if (idb::IdbPin* driving_pin = idb_net->get_driving_pin(); driving_pin != nullptr) {
-          routing_graph->set_driver_terminal_name(getTerminalName(driving_pin));
-        }
-      }
-      std::vector<std::pair<std::string, idb::IdbPin*>> pin_list;
-      if (idb::IdbPins* io_pins = idb_net->get_io_pins(); io_pins != nullptr) {
-        for (idb::IdbPin* pin : io_pins->get_pin_list()) {
-          pin_list.emplace_back(getTerminalName(pin), pin);
-        }
-      }
-      if (idb::IdbPins* instance_pins = idb_net->get_instance_pin_list(); instance_pins != nullptr) {
-        for (idb::IdbPin* pin : instance_pins->get_pin_list()) {
-          pin_list.emplace_back(getTerminalName(pin), pin);
-        }
-      }
-      std::sort(pin_list.begin(), pin_list.end(), [](const auto& first, const auto& second) { return first.first < second.first; });
-      for (auto& [terminal_name, pin] : pin_list) {
-        wrapRoutingDataPin(net_name, net_id, terminal_name, pin, false, false, def_data);
-      }
-    }
-  }
-}
-
-void LVSInterface::wrapNetWireData(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr) {
-    return;
-  }
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
-    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
-      if (idb_net == nullptr) {
-        continue;
-      }
-      NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(idb_net->get_net_name());
-      if (routing_graph == nullptr) {
-        continue;
-      }
-      if (idb::IdbRegularWireList* wire_list = idb_net->get_wire_list(); wire_list != nullptr) {
-        for (idb::IdbRegularWire* wire : wire_list->get_wire_list()) {
-          if (wire == nullptr) {
-            continue;
-          }
-          for (idb::IdbRegularWireSegment* segment : wire->get_segment_list()) {
-            if (segment == nullptr) {
-              continue;
-            }
-            if (segment->get_layer() != nullptr && segment->get_layer()->is_routing() && (segment->is_wire() || segment->is_rect())) {
-              appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), getPhysicalSegmentRect(segment)));
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-void LVSInterface::wrapNetViaData(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr) {
-    return;
-  }
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  if (idb::IdbNetList* net_list = design->get_net_list(); net_list != nullptr) {
-    for (idb::IdbNet* idb_net : net_list->get_net_list()) {
-      if (idb_net == nullptr) {
-        continue;
-      }
-      NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(idb_net->get_net_name());
-      if (routing_graph == nullptr) {
-        continue;
-      }
-      if (idb::IdbRegularWireList* wire_list = idb_net->get_wire_list(); wire_list != nullptr) {
-        for (idb::IdbRegularWire* wire : wire_list->get_wire_list()) {
-          if (wire == nullptr) {
-            continue;
-          }
-          for (idb::IdbRegularWireSegment* segment : wire->get_segment_list()) {
-            if (segment == nullptr || !segment->is_via()) {
-              continue;
-            }
-            for (idb::IdbVia* via : segment->get_via_list()) {
-              wrapRoutingDataVia(via, *routing_graph);
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-void LVSInterface::wrapRoutingDataPin(const std::string& net_name, const int32_t net_id, const std::string& terminal_name, idb::IdbPin* pin,
-                                      const bool is_power_net, const bool is_ground_net, DefData& def_data)
-{
-  if (pin == nullptr) {
-    return;
-  }
-
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(net_id);
-  if (routing_graph == nullptr) {
-    return;
-  }
-  if (terminal_name.empty()) {
-    return;
-  }
-  if (is_power_net) {
-    def_data.get_terminal_connect_type_map()[terminal_name] = ConnectType::kPower;
-  } else if (is_ground_net) {
-    def_data.get_terminal_connect_type_map()[terminal_name] = ConnectType::kGround;
-  }
-  // Well/implant terminals have no metal connection to the routing graph.
-  // Keep their logical supply assignment, and report the missing extraction
-  // coverage separately. Empty, unknown, cut-only, and mixed metal pins still
-  // participate in PDN checks so malformed or disconnected power pins fail.
-  bool substrate_only = !pin->get_port_box_list().empty();
-  for (idb::IdbLayerShape* shape : pin->get_port_box_list()) {
-    auto* layer = shape == nullptr ? nullptr : shape->get_layer();
-    if (layer == nullptr || shape->get_rect_list().empty()
-        || (layer->get_type() != idb::IdbLayerType::kLayerMasterslice && layer->get_type() != idb::IdbLayerType::kLayerImplant)) {
-      substrate_only = false;
-      break;
-    }
-  }
-  if ((is_power_net || is_ground_net) && substrate_only) {
-    physical_graph.get_non_routing_supply_pin_net_map()[terminal_name] = net_name;
-    return;
-  }
-  if (!pin->is_io_pin()) {
-    if (is_power_net) {
-      physical_graph.get_power_instance_pin_net_map()[terminal_name] = net_name;
-    } else if (is_ground_net) {
-      physical_graph.get_ground_instance_pin_net_map()[terminal_name] = net_name;
-    }
-    if ((is_power_net || is_ground_net) && pin->get_instance() != nullptr) {
-      auto* master = pin->get_instance()->get_cell_master();
-      if (master != nullptr
-          && (master->is_io_cell() || (master->is_endcap() && master->get_site() != nullptr && master->get_site()->is_pad_site()))) {
-        physical_graph.get_io_supply_terminal_set().insert(terminal_name);
-      }
-    }
-  }
-
-  if (routing_graph->get_terminal_shape_idx_map().find(terminal_name) != routing_graph->get_terminal_shape_idx_map().end()) {
-    return;
-  }
-  std::vector<int32_t> terminal_shape_idx_list;
-  for (idb::IdbLayerShape* layer_shape : pin->get_port_box_list()) {
-    if (layer_shape == nullptr || layer_shape->get_layer() == nullptr || !layer_shape->get_layer()->is_routing()) {
-      continue;
-    }
-    for (idb::IdbRect* rect : layer_shape->get_rect_list()) {
-      if (rect == nullptr) {
-        continue;
-      }
-      terminal_shape_idx_list.push_back(appendRoutingShape(*routing_graph, wrapRoutingDataShape(layer_shape->get_layer(), *rect)));
-    }
-  }
-  if (!terminal_shape_idx_list.empty()) {
-    routing_graph->get_terminal_shape_idx_map()[terminal_name] = std::move(terminal_shape_idx_list);
-  }
-}
-
-RoutingShape LVSInterface::wrapRoutingDataShape(idb::IdbLayer* layer, const idb::IdbRect& rect)
-{
-  RoutingShape routing_shape;
-  routing_shape.set_shape(wrapShape(layer->get_id(), rect));
-  routing_shape.set_layer_order(layer->get_order());
-  return routing_shape;
-}
-
-int32_t LVSInterface::appendRoutingShape(NetRoutingGraph& net_routing_graph, RoutingShape routing_shape)
-{
-  net_routing_graph.get_routing_shape_list().push_back(std::move(routing_shape));
-  return static_cast<int32_t>(net_routing_graph.get_routing_shape_list().size()) - 1;
-}
-
-void LVSInterface::wrapRoutingDataVia(idb::IdbVia* via, NetRoutingGraph& net_routing_graph)
-{
-  if (via == nullptr) {
-    return;
-  }
-
-  idb::IdbLayerShape bottom_shape = via->get_bottom_layer_shape();
-  idb::IdbLayerShape top_shape = via->get_top_layer_shape();
-  if (bottom_shape.get_layer() == nullptr || top_shape.get_layer() == nullptr || !bottom_shape.get_layer()->is_routing()
-      || !top_shape.get_layer()->is_routing()) {
-    return;
-  }
-
-  int32_t bottom_shape_idx = appendRoutingShape(net_routing_graph, wrapRoutingDataShape(bottom_shape.get_layer(), bottom_shape.get_bounding_box()));
-  int32_t top_shape_idx = appendRoutingShape(net_routing_graph, wrapRoutingDataShape(top_shape.get_layer(), top_shape.get_bounding_box()));
-  net_routing_graph.get_via_shape_idx_pair_list().emplace_back(bottom_shape_idx, top_shape_idx);
-}
-
-void LVSInterface::wrapSpecialNetTerminalData(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr) {
-    return;
-  }
-
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  if (idb::IdbSpecialNetList* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
-    if (design->get_instance_list() != nullptr) {
-      size_t instance_num = design->get_instance_list()->get_instance_list().size();
-      physical_graph.get_power_instance_pin_net_map().reserve(instance_num);
-      physical_graph.get_ground_instance_pin_net_map().reserve(instance_num);
-    }
-    for (idb::IdbSpecialNet* special_net : special_net_list->get_net_list()) {
-      if (special_net == nullptr) {
-        continue;
-      }
-      std::string net_name = special_net->get_net_name();
-      int32_t net_id = physical_graph.getNetId(net_name);
-      bool is_power_net = special_net->is_vdd();
-      bool is_ground_net = special_net->is_vss();
-      if (is_power_net) {
-        physical_graph.get_power_net_name_set().insert(net_name);
-      } else if (is_ground_net) {
-        physical_graph.get_ground_net_name_set().insert(net_name);
-      }
-
-      std::unordered_set<idb::IdbPin*> special_pin_set;
-      std::vector<std::pair<std::string, idb::IdbPin*>> pin_list;
-      if (idb::IdbPins* io_pin_list = special_net->get_io_pins(); io_pin_list != nullptr) {
-        for (idb::IdbPin* pin : io_pin_list->get_pin_list()) {
-          if (pin != nullptr && special_pin_set.insert(pin).second) {
-            pin_list.emplace_back(getTerminalName(pin), pin);
-          }
-        }
-      }
-      if (idb::IdbPins* instance_pin_list = special_net->get_instance_pin_list(); instance_pin_list != nullptr) {
-        for (idb::IdbPin* pin : instance_pin_list->get_pin_list()) {
-          if (pin != nullptr && special_pin_set.insert(pin).second) {
-            pin_list.emplace_back(getTerminalName(pin), pin);
-          }
-        }
-      }
-      if (special_net->has_wildcard_instance_pins() && design->get_instance_list() != nullptr) {
-        for (idb::IdbInstance* instance : design->get_instance_list()->get_instance_list()) {
-          if (instance == nullptr || instance->get_pin_list() == nullptr) {
-            continue;
-          }
-          for (idb::IdbPin* pin : instance->get_pin_list()->get_pin_list()) {
-            if (pin == nullptr || design->findSpecialNetForInstancePin(pin) != special_net || !special_pin_set.insert(pin).second) {
-              continue;
-            }
-            pin_list.emplace_back(getTerminalName(pin), pin);
-          }
-        }
-      }
-      std::sort(pin_list.begin(), pin_list.end(), [](const auto& first, const auto& second) { return first.first < second.first; });
-      for (auto& [terminal_name, pin] : pin_list) {
-        wrapRoutingDataPin(net_name, net_id, terminal_name, pin, is_power_net, is_ground_net, def_data);
-      }
-    }
-  }
-}
-
-void LVSInterface::wrapSpecialNetWireData(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr) {
-    return;
-  }
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  if (idb::IdbSpecialNetList* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
-    for (idb::IdbSpecialNet* special_net : special_net_list->get_net_list()) {
-      if (special_net == nullptr) {
-        continue;
-      }
-      NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(special_net->get_net_name());
-      if (routing_graph == nullptr) {
-        continue;
-      }
-      if (idb::IdbSpecialWireList* wire_list = special_net->get_wire_list(); wire_list != nullptr) {
-        for (idb::IdbSpecialWire* wire : wire_list->get_wire_list()) {
-          if (wire == nullptr) {
-            continue;
-          }
-          for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
-            if (segment == nullptr) {
-              continue;
-            }
-            const bool is_routing_layer = segment->get_layer() != nullptr && segment->get_layer()->is_routing();
-            if (is_routing_layer && !segment->is_via() && !segment->is_rect() && segment->get_point_start() != nullptr
-                && segment->get_point_second() != nullptr) {
-              appendRoutingShape(*routing_graph, wrapRoutingDataShape(
-                                                     segment->get_layer(), idb::IdbRect(segment->get_point_start(), segment->get_point_second(),
-                                                                                      segment->get_route_width())));
-            } else if (is_routing_layer && segment->is_rect() && segment->get_delta_rect() != nullptr) {
-              appendRoutingShape(*routing_graph, wrapRoutingDataShape(segment->get_layer(), *segment->get_delta_rect()));
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-void LVSInterface::wrapSpecialNetViaData(idb::IdbDesign* design, DefData& def_data)
-{
-  if (design == nullptr) {
-    return;
-  }
-  PhysicalGraph& physical_graph = def_data.get_physical_graph();
-  if (idb::IdbSpecialNetList* special_net_list = design->get_special_net_list(); special_net_list != nullptr) {
-    for (idb::IdbSpecialNet* special_net : special_net_list->get_net_list()) {
-      if (special_net == nullptr) {
-        continue;
-      }
-      NetRoutingGraph* routing_graph = physical_graph.getNetRoutingGraph(special_net->get_net_name());
-      if (routing_graph == nullptr) {
-        continue;
-      }
-      if (idb::IdbSpecialWireList* wire_list = special_net->get_wire_list(); wire_list != nullptr) {
-        for (idb::IdbSpecialWire* wire : wire_list->get_wire_list()) {
-          if (wire == nullptr) {
-            continue;
-          }
-          for (idb::IdbSpecialWireSegment* segment : wire->get_segment_list()) {
-            if (segment != nullptr && segment->is_via()) {
-              wrapRoutingDataVia(segment->get_via(), *routing_graph);
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-Shape LVSInterface::wrapShape(const int32_t layer_idx, idb::IdbRect idb_rect)
-{
-  Shape shape;
-  shape.set_layer_idx(layer_idx);
-  shape.set_ll_x(idb_rect.get_low_x());
-  shape.set_ll_y(idb_rect.get_low_y());
-  shape.set_ur_x(idb_rect.get_high_x());
-  shape.set_ur_y(idb_rect.get_high_y());
-  return shape;
-}
-
-idb::IdbRect LVSInterface::getPhysicalSegmentRect(idb::IdbRegularWireSegment* idb_segment)
-{
-  // DEF path RECT coordinates are offsets from the preceding path point, resolved by get_segment_rect().
-  return idb_segment->get_segment_rect();
-}
-
-std::string LVSInterface::getTerminalName(idb::IdbPin* pin)
-{
-  if (pin == nullptr) {
-    return "";
-  }
-  if (pin->is_io_pin()) {
-    return LVSUTIL.getIOName(pin->get_pin_name());
-  }
-  if (idb::IdbInstance* instance = pin->get_instance(); instance != nullptr) {
-    return LVSUTIL.getInstancePinName(instance->get_name(), pin->get_pin_name());
-  }
-  return LVSUTIL.getIOName(pin->get_pin_name());
-}
-
-#endif
-
-#if 1  // 输出
-
-void LVSInterface::output()
-{
-}
-
-#endif
-
-#endif
-
-#endif
 
 // private
 
 LVSInterface* LVSInterface::_lvs_interface_instance = nullptr;
+
+std::string LVSInterface::getNormalizedDesignName(const std::string& design_name) const
+{
+  if (_active_name_normalizer == nullptr
+      || !hasEscapedBusDelimiter(design_name, _active_name_normalizer->left_delimiter, _active_name_normalizer->right_delimiter)) {
+    return design_name;
+  }
+  return unescapeBusDelimiters(design_name, _active_name_normalizer->left_delimiter, _active_name_normalizer->right_delimiter);
+}
+
+std::string LVSInterface::getNormalizedInstanceName(const std::string& instance_name) const
+{
+  if (_active_name_normalizer == nullptr) {
+    return instance_name;
+  }
+  auto iter = _active_name_normalizer->instance_rename_map.find(instance_name);
+  return iter != _active_name_normalizer->instance_rename_map.end() ? iter->second : instance_name;
+}
+
+std::string LVSInterface::getNormalizedIOPinName(const std::string& io_pin_name) const
+{
+  if (_active_name_normalizer == nullptr) {
+    return io_pin_name;
+  }
+  auto iter = _active_name_normalizer->io_pin_rename_map.find(io_pin_name);
+  return iter != _active_name_normalizer->io_pin_rename_map.end() ? iter->second : io_pin_name;
+}
+
+std::string LVSInterface::getNormalizedNetName(const std::string& net_name) const
+{
+  if (_active_name_normalizer == nullptr) {
+    return net_name;
+  }
+  auto iter = _active_name_normalizer->net_rename_map.find(net_name);
+  return iter != _active_name_normalizer->net_rename_map.end() ? iter->second : net_name;
+}
 
 }  // namespace ilvs

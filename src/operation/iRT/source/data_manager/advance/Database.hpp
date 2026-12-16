@@ -38,6 +38,8 @@ namespace irt {
 class Database
 {
  public:
+  static constexpr size_t kMegaScaleNetThreshold = 200000;
+
   using FixedRectRTree = bgi::rtree<std::pair<BGRectInt, std::pair<int32_t, EXTLayerRect*>>, bgi::quadratic<16>>;
   using AccessPointRTree = bgi::rtree<std::pair<BGRectInt, std::pair<int32_t, AccessPoint*>>, bgi::quadratic<16>>;
   using GlobalResultRTree = bgi::rtree<std::pair<BGRectInt, std::pair<int32_t, int32_t>>, bgi::quadratic<16>>;

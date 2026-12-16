@@ -22,9 +22,10 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
-#include "stage/StageSummary.hh"
+#include "summary/StageSummary.hh"
 
 namespace icts {
 
@@ -42,6 +43,7 @@ class Synthesis
   Synthesis() = delete;
 
   static auto run() -> SynthesisTraceSummary;
+  static auto run(std::function<void()> on_synthesis_complete, bool track_sizing_edits = false) -> SynthesisTraceSummary;
 };
 
 }  // namespace icts

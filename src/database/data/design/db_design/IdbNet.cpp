@@ -133,8 +133,9 @@ IdbPin* IdbNet::get_driving_pin()
 {
   /// 1st step : check if exist instance output pin, if existed, it is driving pin
   for (IdbPin* pin : _instance_pin_list->get_pin_list()) {
-    if (pin->get_term()->get_direction() == IdbConnectDirection::kOutput
-        || pin->get_term()->get_direction() == IdbConnectDirection::kOutputTriState) {
+    if (pin != nullptr && pin->get_term() != nullptr
+        && (pin->get_term()->get_direction() == IdbConnectDirection::kOutput
+            || pin->get_term()->get_direction() == IdbConnectDirection::kOutputTriState)) {
       return pin;
     }
   }
@@ -142,7 +143,7 @@ IdbPin* IdbNet::get_driving_pin()
   /// 2nd step : if instance output pin not exist, find io pin with input direction
   for (IdbPin* io_pin : _io_pin_list->get_pin_list()) {
     // case 2
-    if (io_pin->get_term()->get_direction() == IdbConnectDirection::kInput) {
+    if (io_pin != nullptr && io_pin->get_term() != nullptr && io_pin->get_term()->get_direction() == IdbConnectDirection::kInput) {
       return io_pin;
     }
   }
@@ -150,7 +151,7 @@ IdbPin* IdbNet::get_driving_pin()
   /// 3nd step, if io input pin not exist, find io pin with inout direction
   for (IdbPin* io_pin : _io_pin_list->get_pin_list()) {
     // case 2
-    if (io_pin->get_term()->get_direction() == IdbConnectDirection::kInOut) {
+    if (io_pin != nullptr && io_pin->get_term() != nullptr && io_pin->get_term()->get_direction() == IdbConnectDirection::kInOut) {
       return io_pin;
     }
   }

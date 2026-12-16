@@ -24,6 +24,9 @@ void RuleValidator::verifyMaximumWidth(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
 
   for (const auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     int32_t max_width = routing_layer_list[routing_layer_idx].get_maximum_width_rule().max_width;
     for (const auto& [net_idx, routing_net] : rv_layer_data.nets) {
       if (net_idx == -1) {

@@ -113,25 +113,27 @@ auto FastStaEvents::relation(const FastStaContext& context, const FastStaTimingC
   auto identity = data.clock_name + "|" + capture.clock_name + "|" + launch_name + "|" + endpoint_name + "|" + (check.clock_gating ? "gating_" : "")
                   + (setup ? "setup" : "hold") + "|" + edge_name(transition) + "|" + edge_name(data.launch_clock_transition) + "|"
                   + edge_name(capture.launch_clock_transition);
-  return FastStaTimingRelationFact{.relation_id = std::move(identity),
-                                   .launch_pin_name = launch_name,
-                                   .capture_pin_name = endpoint_name,
-                                   .launch_node_id = data.launch_node_id,
-                                   .capture_node_id = check.data_node_id,
-                                   .launch_clock_node_id = data.launch_clock_node_id,
-                                   .capture_clock_node_id = check.clock_node_id,
-                                   .check = check.kind,
-                                   .data_transition = transition,
-                                   .launch_clock_transition = data.launch_clock_transition,
-                                   .capture_clock_transition = capture.launch_clock_transition,
-                                   .slack_ns = setup ? required - arrival : arrival - required,
-                                   .uncertainty = {.numerical_ns = 1.0e-12},
-                                   .launch_clock_name = data.clock_name,
-                                   .capture_clock_name = capture.clock_name,
-                                   .arrival_ns = arrival,
-                                   .required_ns = required,
-                                   .requirement_ns = requirement_ns,
-                                   .clock_gating = check.clock_gating};
+  return FastStaTimingRelationFact{
+      .relation_id = std::move(identity),
+      .launch_pin_name = launch_name,
+      .capture_pin_name = endpoint_name,
+      .launch_node_id = data.launch_node_id,
+      .capture_node_id = check.data_node_id,
+      .launch_clock_node_id = data.launch_clock_node_id,
+      .capture_clock_node_id = check.clock_node_id,
+      .check = check.kind,
+      .data_transition = transition,
+      .launch_clock_transition = data.launch_clock_transition,
+      .capture_clock_transition = capture.launch_clock_transition,
+      .slack_ns = setup ? required - arrival : arrival - required,
+      .uncertainty = {.numerical_ns = 1.0e-12},
+      .launch_clock_name = data.clock_name,
+      .capture_clock_name = capture.clock_name,
+      .arrival_ns = arrival,
+      .required_ns = required,
+      .requirement_ns = requirement_ns,
+      .clock_gating = check.clock_gating,
+      .adverse_clock_skew_ns = (setup ? 1.0 : -1.0) * (data.launch_clock_arrival_ns - capture.arrival_ns - delta(clock_deltas, check.clock_node_id))};
 }
 
 }  // namespace icts

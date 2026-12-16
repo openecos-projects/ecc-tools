@@ -60,6 +60,15 @@ typedef struct {
 } Tree;
 
 // User-Callable Functions
+// Keeps the shared tables resident during a batch of concurrent tree builds.
+class LutLease
+{
+ public:
+  LutLease();
+  ~LutLease();
+  LutLease(const LutLease&) = delete;
+  LutLease& operator=(const LutLease&) = delete;
+};
 void readLUT();
 void deleteLUT();
 DTYPE flute_wl(int d, DTYPE x[], DTYPE y[], int acc);

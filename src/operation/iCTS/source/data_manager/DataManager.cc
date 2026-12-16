@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -44,15 +45,15 @@
 #include "Monitor.hh"
 #include "QOR.hh"
 #include "Wrapper.hh"
-#include "adapter/sdc/ClockTrace.hh"
-#include "adapter/sdc/IstaConstraintReader.hh"
+#include "adapter/sdc/clock_trace/ClockTrace.hh"
+#include "adapter/sdc/reader/IstaConstraintReader.hh"
 #include "design/Clock.hh"
 #include "design/Inst.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "dm_config.h"
 #include "idm.h"
-#include "routing/ClockRouteSegmentRC.hh"
+#include "wire/ClockRouteSegmentRC.hh"
 
 namespace icts {
 namespace {
@@ -180,18 +181,7 @@ auto logRuntimeConfiguration(const Config& config, const Wrapper& wrapper, const
                 {"Routing Layer", ToLogTableCell(routing_layer)},
                 {"Routing Layer Count", ToLogTableCell(routing_layers.size())},
                 {"Wire Width (um)", ToLogTableCell(config.get_wire_width())},
-                {"Buffer Master Count", ToLogTableCell(config.get_buffer_types().size())},
-                {"Sink Clustering", ToLogTableCell(config.is_enable_sink_clustering())},
-                {"Analytical HTree", ToLogTableCell(config.is_enable_analytical_htree())}});
-
-  EmitLogTable(Loc::current(), "Characterization Configuration", {"Option", "Value"},
-               {{"Wirelength Unit (um)", ToLogTableCell(config.get_wirelength_unit_um())},
-                {"Wirelength Iterations", ToLogTableCell(config.get_wirelength_iterations())},
-                {"Slew Steps", ToLogTableCell(config.get_slew_steps())},
-                {"Capacitance Steps", ToLogTableCell(config.get_cap_steps())},
-                {"Buffer Redundancy (%)", ToLogTableCell(config.get_char_buf_redundancy_pct())},
-                {"Force Branch Buffer", ToLogTableCell(config.is_force_branch_buffer())},
-                {"HTree Topology Tolerance", ToLogTableCell(config.get_htree_topology_tolerance())}});
+                {"Buffer Master Count", ToLogTableCell(config.get_buffer_types().size())}});
 
   EmitLogTable(Loc::current(), "Runtime Routing / Wire RC", {"Property", "Value"},
                {{"Routing Setup Source", "Runtime Configuration"},
@@ -242,22 +232,6 @@ auto logClockTraceSummary(const SdcClockData& clock_data, const ClockTraceBuild&
   }
   EmitLogTable(Loc::current(), "SDC Clock Ownership Overview",
                {"Clock", "Kind", "Master", "Period (ns)", "Resolved", "Targets", "Sources", "Trace", "Accepted", "Nets", "Virtual"}, ownership_rows);
-}
-
-// A dissolved stage is gone from iDB, so the rows are the only record of what the input
-// netlist carried and what placement forbade touching.
-auto logClockTreeDissolve(const WrapperClockTreeDissolveResult& dissolve) -> void
-{
-  if (dissolve.clocks.empty()) {
-    return;
-  }
-  LogTableRows dissolve_rows;
-  dissolve_rows.reserve(dissolve.clocks.size() + 1U);
-  for (const auto& clock : dissolve.clocks) {
-    dissolve_rows.push_back({clock.clock_name, ToLogTableCell(clock.dissolved), ToLogTableCell(clock.preserved), ToLogTableCell(clock.skipped)});
-  }
-  dissolve_rows.push_back({"TOTAL", ToLogTableCell(dissolve.dissolved), ToLogTableCell(dissolve.preserved), ToLogTableCell(dissolve.skipped)});
-  EmitLogTable(Loc::current(), "Clock Tree Dissolve", {"Clock", "Dissolved", "Preserved", "Skipped"}, dissolve_rows);
 }
 
 auto logDesignDistribution(const Design& design) -> void
@@ -383,6 +357,11 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
   reset();
 
   const bool config_loaded = _config.init(input_data.config_file);
+  const auto with_config_warnings = [&](DataManagerStatus status) {
+    const auto& warnings = _config.get_warnings();
+    status.diagnostics.insert(status.diagnostics.end(), warnings.begin(), warnings.end());
+    return status;
+  };
   const auto work_dir = std::filesystem::path(input_data.work_dir.empty() ? _config.get_work_dir() : input_data.work_dir);
   _config.set_work_dir(work_dir.string());
   _config.set_log_file((work_dir / "cts.log").string());
@@ -394,25 +373,21 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
       || !ensureDirectory(_config.get_statistics_dir(), directory_error)) {
     _state = CTSRunState::kFailed;
     CTSLOG.warn(Loc::current(), "CTS data input failed: ", directory_error);
-    auto status = failureStatus(DataManagerStatusCode::kConfigError, directory_error);
-    status.diagnostics = _config.get_warnings();
-    return status;
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, directory_error));
   }
   CTSLOG.openLogFileStream(_config.get_log_file());
 
   if (!config_loaded) {
     _state = CTSRunState::kFailed;
     CTSLOG.warn(Loc::current(), "CTS data input failed for config file ", input_data.config_file, ": ", _config.get_last_error());
-    auto status = failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error());
-    status.diagnostics = _config.get_warnings();
-    return status;
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kConfigError, _config.get_last_error()));
   }
 
   auto* idb_builder = dmInst->get_idb_builder();
   if (idb_builder == nullptr) {
     _state = CTSRunState::kFailed;
     CTSLOG.warn(Loc::current(), "CTS data input failed because the iDB builder is unavailable.");
-    return failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable.");
+    return with_config_warnings(failureStatus(DataManagerStatusCode::kExternalDataError, "iDB builder is unavailable."));
   }
   _wrapper.init(idb_builder);
   logRuntimeConfiguration(_config, _wrapper, input_data.config_file);
@@ -421,10 +396,7 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
   if (status.ok()) {
     status = initializeTiming();
   }
-  const auto& config_warnings = _config.get_warnings();
-  status.diagnostics.insert(status.diagnostics.end(), config_warnings.begin(), config_warnings.end());
   if (!status.ok()) {
-    discardOptimizationTiming();
     releaseTimingContexts(_timing_contexts);
     _fast_sta.reset();
     _timing_graph.reset();
@@ -432,12 +404,12 @@ auto DataManager::input(const DataManagerInput& input_data) -> DataManagerStatus
     (*_design).reset();
     _wrapper.clearCtsBindings();
     _state = CTSRunState::kFailed;
-    return status;
+    return with_config_warnings(std::move(status));
   }
 
   _state = CTSRunState::kInputReady;
   CTSLOG.info(Loc::current(), "CTS data input completed with ", _design->get_clocks().size(), " clock(s)", monitor.getStatsInfo());
-  return status;
+  return with_config_warnings(std::move(status));
 }
 
 auto DataManager::readClockData() -> DataManagerStatus
@@ -463,6 +435,19 @@ auto DataManager::readClockData() -> DataManagerStatus
   // The design rules are settled before anything downstream reads a budget, because
   // SDC is their authority and the configuration is only the fallback.
   applyDesignRules(sdc_clock_data.electrical_limits, _config);
+  LogTableRows clock_transition_rows;
+  for (const auto& row : ApplyClockTransitionBudgets(sdc_clock_data.clock_transitions, _config)) {
+    if (row.from_sdc) {
+      CTSLOG.info(Loc::current(), "CTS clock transition budget: clock=", row.clock_name, " SDC ", row.value_ns, " ns.");
+    } else if (row.rejected) {
+      CTSLOG.warn(Loc::current(), "CTS clock transition budget for clock=", row.clock_name,
+                  " is edge-specific, conflicting, or invalid; retaining the configured construction limit.");
+    }
+    clock_transition_rows.push_back({row.clock_name, ToLogTableCell(row.value_ns), row.from_sdc ? "sdc" : "not applied"});
+  }
+  if (!clock_transition_rows.empty()) {
+    EmitLogTable(Loc::current(), "CTS Clock Transition Budgets", {"Clock", "Value (ns)", "Source"}, clock_transition_rows);
+  }
   std::set<std::string> traceable_clock_names;
   std::map<std::string, double> period_by_clock;
   std::map<std::string, bool> period_resolved_by_clock;
@@ -484,19 +469,6 @@ auto DataManager::readClockData() -> DataManagerStatus
         .clock_data = &sdc_clock_data,
         .max_fanout = _config.get_max_fanout(),
     });
-    // A fanout scaffold is not a clock tree. Bypass every stage the trace crossed that
-    // placement does not pin, then trace again so the targets, the materialized clocks and
-    // the tree CTS builds all describe the netlist CTS owns.
-    if (trace.ok()) {
-      const auto dissolve = _wrapper.dissolveSynthesisClockBuffers(trace.output.clock_targets);
-      logClockTreeDissolve(dissolve);
-      if (dissolve.dissolved > 0U) {
-        trace = _wrapper.traceSdcClocks(SdcClockTraceInput{
-            .clock_data = &sdc_clock_data,
-            .max_fanout = _config.get_max_fanout(),
-        });
-      }
-    }
     // A stage whose select is not pinned can be driven by more than one declared clock.
     // Ownership stays with the primary clock, but the tree downstream of that stage must
     // satisfy the tightest clock that can reach it, so its budget is taken from the
@@ -569,9 +541,34 @@ auto DataManager::readClockData() -> DataManagerStatus
   if (!clock_targets.empty() && !_wrapper.readTraceClockTargets(*_design, clock_targets)) {
     return failureStatus(DataManagerStatusCode::kExternalDataError, "clock_materialization_failed");
   }
+  _design->applyEditConstraints(sdc_clock_data);
+  if (!sdc_path.empty()) {
+    CTSLOG.info(Loc::current(), "CTS SDC edit constraints: resolved=", sdc_clock_data.edit_constraints_resolved,
+                ", dont_touch_insts=", sdc_clock_data.dont_touch_insts.size(), ", size_only_insts=", sdc_clock_data.size_only_insts.size(),
+                ", dont_touch_nets=", sdc_clock_data.dont_touch_nets.size(), ", constrained_nets=", sdc_clock_data.constrained_nets.size());
+    for (const auto& diagnostic : sdc_clock_data.diagnostics) {
+      CTSLOG.info(Loc::current(), diagnostic);
+    }
+  }
 
   if (!_design->rebuildClockDAG()) {
     return makeClockGraphFailureStatus(DataManagerStatusCode::kExternalDataError, "clock_input_graph_invalid", _design->get_clock_dag());
+  }
+  for (const auto* clock : _design->get_clocks()) {
+    if (clock == nullptr) {
+      continue;
+    }
+    if (const auto* source_net = clock->get_clock_source_net(); source_net != nullptr && _wrapper.isPreexistingRoutedNet(source_net->get_name())) {
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "preexisting_routed_clock_net_unsupported:" + source_net->get_name());
+    }
+    if (!clock->get_clock_net_name().empty() && _wrapper.isPreexistingRoutedNet(clock->get_clock_net_name())) {
+      return failureStatus(DataManagerStatusCode::kExternalDataError, "preexisting_routed_clock_net_unsupported:" + clock->get_clock_net_name());
+    }
+    for (const auto* net : clock->get_nets()) {
+      if (net != nullptr && _wrapper.isPreexistingRoutedNet(net->get_name())) {
+        return failureStatus(DataManagerStatusCode::kExternalDataError, "preexisting_routed_clock_net_unsupported:" + net->get_name());
+      }
+    }
   }
 
   for (auto* clock : _design->get_clocks()) {
@@ -607,19 +604,6 @@ auto DataManager::initializeTiming() -> DataManagerStatus
       || (_config.has_max_cap() && (!std::isfinite(_config.get_max_cap()) || _config.get_max_cap() <= 0.0))) {
     return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_environment_unavailable");
   }
-  _fast_sta.bindEnvironment(FastStaEnvironment{
-      .wrapper = &_wrapper,
-      .dbu_per_um = *dbu_per_um,
-      .routing_layer = static_cast<int>(routing_layers.front()),
-      .wire_width_um = _config.get_wire_width() > 0.0 ? std::optional<double>{_config.get_wire_width()} : std::nullopt,
-      .root_input_slew_ns = root_slew_ns,
-      .max_cap_pf = _config.has_max_cap() ? std::optional<double>{_config.get_max_cap()} : std::nullopt,
-      .sdc_max_cap_pf = _config.has_sdc_max_cap() ? std::optional<double>{_config.get_sdc_max_cap_pf()} : std::nullopt,
-      .max_sink_tran_ns = max_sink_tran_ns,
-      .sdc_max_transition_ns = _config.has_sdc_max_transition() ? std::optional<double>{_config.get_sdc_max_transition_ns()} : std::nullopt,
-      .max_fanout = static_cast<double>(_config.get_max_fanout()),
-      .worker_count = Wrapper::queryParallelWorkerCount(),
-  });
   Monitor graph_monitor;
   _timing_graph = _wrapper.collectTimingGraph();
   const double graph_wall_s = graph_monitor.getElapsedSeconds();
@@ -628,6 +612,26 @@ auto DataManager::initializeTiming() -> DataManagerStatus
     return failureStatus(DataManagerStatusCode::kExternalDataError, "fast_sta_graph_unavailable:" + _timing_graph->diagnostic);
   }
   const auto& graph = *_timing_graph;
+  auto technology = _wrapper.queryClockWireTechnology(static_cast<int>(routing_layers.front()), routing_layers);
+  const auto occupancy = technology ? _wrapper.queryClockWireOccupancy(*technology, &graph) : nullptr;
+  _fast_sta.bindEnvironment(FastStaEnvironment{
+      .wrapper = &_wrapper,
+      .dbu_per_um = *dbu_per_um,
+      .routing_layer = static_cast<int>(routing_layers.front()),
+      .wire_width_um = _config.get_wire_width() > 0.0 ? std::optional<double>{_config.get_wire_width()} : std::nullopt,
+      .root_input_slew_ns = root_slew_ns,
+      .max_cap_pf = _config.has_max_cap() ? std::optional<double>{_config.get_max_cap()} : std::nullopt,
+      .sdc_max_cap_pf = _config.has_sdc_max_cap() ? std::optional<double>{_config.get_sdc_max_cap_pf()} : std::nullopt,
+      .max_fanout_count = _config.get_max_fanout() > 0U ? std::optional<std::size_t>{_config.get_max_fanout()} : std::nullopt,
+      .max_buf_tran_ns = _config.get_max_buf_tran(),
+      .max_sink_tran_ns = max_sink_tran_ns,
+      .sdc_max_transition_ns = _config.has_sdc_max_transition() ? std::optional<double>{_config.get_sdc_max_transition_ns()} : std::nullopt,
+      .sdc_clock_transitions_ns = _config.get_sdc_clock_transitions(),
+      .max_fanout = static_cast<double>(_config.get_max_fanout()),
+      .worker_count = Wrapper::queryParallelWorkerCount(),
+      .clock_wire_technology = technology ? std::make_shared<const ClockWireTechnology>(std::move(*technology)) : nullptr,
+      .clock_wire_occupancy = occupancy,
+  });
   CTSLOG.info(Loc::current(), "FastSTA timing graph: nodes=", graph.nodes.size(), ", nets=", graph.nets.size(), ", arcs=", graph.arcs.size(),
               ", launches=", graph.launches.size(), ", checks=", graph.checks.size(), ", graph_construction_runtime_s=", graph.graph_construction_runtime_s,
               ", logic_rc_construction_runtime_s=", graph.logic_rc_construction_runtime_s, ", snapshot_wall_s=", graph_wall_s, ", snapshot_cpu_s=", graph_cpu_s,
@@ -725,7 +729,7 @@ auto DataManager::buildTimingContexts(const Design& design, const ClockLayout& c
   return okStatus("CTS timing candidates are valid.");
 }
 
-auto DataManager::synchronizeTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts) -> DataManagerStatus
+auto DataManager::prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts) -> DataManagerStatus
 {
   if (!_timing_graph.has_value()) {
     return design.get_clocks().empty() && !hasTimingConstraints(_timing_constraints)
@@ -792,76 +796,29 @@ auto DataManager::synchronizeTimingContexts(const Design& design, const ClockLay
     }
     candidate.unclocked = result.context_id;
   }
-  for (const auto& [identity, id] : candidate.clocks) {
-    if (!_fast_sta.commitContextTransaction(id)) {
-      CTSLOG.error(Loc::current(), "FastSTA: validated synthesis transaction commit failed for ", identity.first, ".");
-    }
-  }
-  if (candidate.unclocked.has_value() && !_fast_sta.commitContextTransaction(*candidate.unclocked)) {
-    CTSLOG.error(Loc::current(), "FastSTA: validated unclocked synthesis transaction commit failed.");
-  }
   contexts = std::move(candidate);
-  return okStatus("CTS clock topology and affected timing synchronized.");
+  return okStatus("CTS clock topology and affected timing prepared.");
 }
 
-auto DataManager::pendingTimingContextsValid(bool require_power) const -> bool
+auto DataManager::commitPreparedTimingContexts(TimingContextSet& contexts) -> DataManagerStatus
 {
-  const auto valid_context = [&](FastStaContextId context_id) -> bool {
-    const auto status = _fast_sta.queryAnalysisStatus(context_id);
-    return status.has_value() && status->timing_valid && (!require_power || status->power_valid);
-  };
-  for (const auto& [identity, context_id] : _optimization_timing_contexts.clocks) {
-    (void) identity;
-    if (!valid_context(context_id)) {
-      return false;
-    }
-  }
-  return !_optimization_timing_contexts.unclocked.has_value() || valid_context(*_optimization_timing_contexts.unclocked);
-}
-
-auto DataManager::timingContextsMatchDesign(const TimingContextSet& contexts, const Design& design, const ClockLayout& layout) const -> bool
-{
-  for (const auto* clock : design.get_clocks()) {
-    if (clock == nullptr || !contexts.clocks.contains({clock->get_clock_name(), clock->get_clock_net_name()})) {
-      return false;
-    }
-  }
-  for (const auto& clock_context : contexts.clocks) {
-    const auto& identity = clock_context.first;
-    const auto id = clock_context.second;
-    const Clock* owner = nullptr;
-    for (const auto* clock : design.get_clocks()) {
-      if (identity == std::pair{clock->get_clock_name(), clock->get_clock_net_name()}) {
-        owner = clock;
-        break;
-      }
-    }
-    // Same property as the synthesis commit check: a declaration-scoped context has no
-    // owning clock and no net name, whether the declaration is virtual or is a declared
-    // clock with no materialized tree.
-    if (owner == nullptr && !std::ranges::any_of(_timing_constraints.clocks, [&](const auto& declaration) -> bool {
-          return declaration.clock_name == identity.first && identity.second.empty();
-        })) {
-      return false;
-    }
-    if (!_fast_sta.matchesClockInput(
-            id,
-            {.clock = owner, .constraints = &_timing_constraints, .committed_design = &design, .committed_layout = &layout, .propagate_all_clocks = true})) {
-      return false;
-    }
+  std::vector<FastStaContextId> pending_ids;
+  pending_ids.reserve(contexts.clocks.size() + static_cast<std::size_t>(contexts.unclocked.has_value()));
+  for (const auto& [identity, id] : contexts.clocks) {
+    pending_ids.push_back(id);
   }
   if (contexts.unclocked.has_value()) {
-    return design.get_clocks().empty() && contexts.clocks.empty()
-           && _fast_sta.matchesClockInput(
-               *contexts.unclocked,
-               {.constraints = &_timing_constraints, .committed_design = &design, .committed_layout = &layout, .propagate_all_clocks = true});
+    pending_ids.push_back(*contexts.unclocked);
   }
-  return !contexts.clocks.empty() || (!_timing_graph.has_value() && design.get_clocks().empty());
-}
-
-auto DataManager::getClockTimingContext(std::string_view clock_name) const -> std::optional<FastStaContextId>
-{
-  return findTimingContext(_timing_contexts, clock_name);
+  if (pending_ids.empty()) {
+    return okStatus("CTS has no pending timing contexts to commit.");
+  }
+  if (!_fast_sta.commitContextTransactions(pending_ids)) {
+    releaseTimingContexts(contexts);
+    CTSLOG.warn(Loc::current(), "FastSTA: validated synthesis transaction commit failed.");
+    return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_transaction_commit_failed");
+  }
+  return okStatus("CTS clock topology and affected timing committed.");
 }
 
 auto DataManager::getClockTimingContext(std::string_view clock_name, std::string_view clock_net_name) const -> std::optional<FastStaContextId>
@@ -870,117 +827,49 @@ auto DataManager::getClockTimingContext(std::string_view clock_name, std::string
   return iter == _timing_contexts.clocks.end() ? std::nullopt : std::optional<FastStaContextId>{iter->second};
 }
 
-auto DataManager::beginOptimizationTiming(const Design& design, const ClockLayout& clock_layout) -> DataManagerStatus
-{
-  if (_state != CTSRunState::kSynthesisCommitted) {
-    return failureStatus(DataManagerStatusCode::kInvalidState, "optimization timing requires synthesized state.");
-  }
-
-  if (!_optimization_timing_contexts.clocks.empty() || _optimization_timing_contexts.unclocked.has_value()) {
-    return failureStatus(DataManagerStatusCode::kInvalidState, "fast_sta_optimization_transaction_already_active");
-  }
-  Monitor prepare_monitor;
-  if (!timingContextsMatchDesign(_timing_contexts, design, clock_layout)) {
-    return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_optimization_input_changed");
-  }
-  const auto begin_one = [&](FastStaContextId committed_id) -> FastStaBuildResult {
-    const auto status = _fast_sta.queryAnalysisStatus(committed_id);
-    if (!status.has_value() || !status->timing_valid || (!status->power_valid && !_fast_sta.updatePower(committed_id))) {
-      return {.failure_reason = "fast_sta_complete_power_unavailable"};
-    }
-    return _fast_sta.beginContextTransaction(committed_id);
-  };
-  for (const auto& [identity, id] : _timing_contexts.clocks) {
-    const auto pending = begin_one(id);
-    if (!pending.context_id.has_value()) {
-      discardOptimizationTiming();
-      return failureStatus(DataManagerStatusCode::kCommitError, pending.failure_reason);
-    }
-    _optimization_timing_contexts.clocks.emplace(identity, *pending.context_id);
-  }
-  if (_timing_contexts.unclocked.has_value()) {
-    const auto pending = begin_one(*_timing_contexts.unclocked);
-    if (!pending.context_id.has_value()) {
-      discardOptimizationTiming();
-      return failureStatus(DataManagerStatusCode::kCommitError, pending.failure_reason);
-    }
-    _optimization_timing_contexts.unclocked = pending.context_id;
-  }
-  CTSLOG.info(Loc::current(), "FastSTA optimization timing reuse: wall_s=", prepare_monitor.getElapsedSeconds(), ", cpu_s=", prepare_monitor.getCPUSeconds(),
-              ".");
-  return okStatus("CTS optimization reuses prepared timing in an isolated transaction.");
-}
-
-auto DataManager::updateOptimizationTiming(const std::vector<FastStaInstanceMasterChange>& changes) -> DataManagerStatus
-{
-  if (_state != CTSRunState::kSynthesisCommitted || !pendingTimingContextsValid(true)) {
-    return failureStatus(DataManagerStatusCode::kInvalidState, "fast_sta_pending_complete_timing_unavailable");
-  }
-  for (const auto& [identity, id] : _optimization_timing_contexts.clocks) {
-    if (!_fast_sta.changeInstanceMasters(id, changes)) {
-      discardOptimizationTiming();
-      return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_accepted_update_failed:" + identity.first);
-    }
-  }
-  if (_optimization_timing_contexts.unclocked.has_value() && !_fast_sta.changeInstanceMasters(*_optimization_timing_contexts.unclocked, changes)) {
-    discardOptimizationTiming();
-    return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_accepted_update_failed:unclocked");
-  }
-  return okStatus("CTS accepted masters updated complete timing and power.");
-}
-
-auto DataManager::buildClockSizingContext(const Design& design, const ClockLayout& clock_layout, std::size_t clock_index) -> FastStaBuildResult
+auto DataManager::buildClockProposalContext(const Design& design, const ClockLayout& clock_layout, std::size_t clock_index,
+                                            std::optional<FastStaContextId> prepared_context, bool require_power) -> FastStaBuildResult
 {
   const auto clocks = design.get_clocks();
-  if (clock_index >= clocks.size() || clocks.at(clock_index) == nullptr) {
-    return FastStaBuildResult{.failure_reason = "fast_sta_clock_index_invalid"};
-  }
-  const auto* layout_clock = clock_layout.findClock(clock_index);
-  const bool has_route = layout_clock != nullptr && std::ranges::any_of(layout_clock->nets, [](const auto& net) -> bool {
-                           return std::ranges::any_of(net.routed_segments, [](const auto& segment) -> bool { return segment.routed && !segment.degraded; });
-                         });
-  const auto layout_dbu = clock_layout.get_design_dbu_per_um();
-  if (has_route && (layout_dbu <= 0 || layout_dbu != _wrapper.queryDbUnit().value_or(0))) {
-    return FastStaBuildResult{.failure_reason = "fast_sta_route_geometry_dbu_mismatch"};
-  }
-  const auto source_context = getOptimizationTimingContext(clocks.at(clock_index)->get_clock_name(), clocks.at(clock_index)->get_clock_net_name());
-  if (!source_context.has_value()) {
-    return FastStaBuildResult{.failure_reason = "fast_sta_source_context_unavailable"};
-  }
-  return _fast_sta.buildClockSizingContext(*source_context, FastStaBuildInput{
-                                                                .clock = clocks.at(clock_index),
-                                                                .timing_graph = nullptr,
-                                                                .constraints = &_timing_constraints,
-                                                                .require_power = true,
-                                                                .committed_design = &design,
-                                                                .committed_layout = &clock_layout,
-                                                                .propagate_all_clocks = true,
-                                                            });
+  if ((_state != CTSRunState::kInputReady && _state != CTSRunState::kSynthesisCommitted) || clock_index >= clocks.size() || clocks[clock_index] == nullptr)
+    return {.failure_reason = "clock_proposal_input_unavailable"};
+  auto source = getClockTimingContext(clocks[clock_index]->get_clock_name(), clocks[clock_index]->get_clock_net_name());
+  if (!source)
+    return {.failure_reason = "clock_proposal_complete_context_unavailable"};
+  return _fast_sta.buildClockProposalContext(*source,
+                                             {.clock = clocks[clock_index],
+                                              .timing_graph = nullptr,
+                                              .constraints = &_timing_constraints,
+                                              .require_power = require_power,
+                                              .committed_design = &design,
+                                              .committed_layout = &clock_layout,
+                                              .propagate_all_clocks = true},
+                                             prepared_context);
 }
 
-auto DataManager::getOptimizationTimingContext(std::string_view clock_name) const -> std::optional<FastStaContextId>
+auto DataManager::buildClockProposalBatch(const Design& design, const ClockLayout& clock_layout, std::optional<FastStaContextId> prepared_context,
+                                          bool require_power) -> FastStaClockProposalBatch
 {
-  return findTimingContext(_optimization_timing_contexts, clock_name);
-}
-
-auto DataManager::getOptimizationTimingContext(std::string_view clock_name, std::string_view clock_net_name) const -> std::optional<FastStaContextId>
-{
-  const auto iter = _optimization_timing_contexts.clocks.find(std::pair{std::string(clock_name), std::string(clock_net_name)});
-  return iter == _optimization_timing_contexts.clocks.end() ? std::nullopt : std::optional<FastStaContextId>{iter->second};
-}
-
-auto DataManager::findTimingContext(const TimingContextSet& contexts, std::string_view clock_name) -> std::optional<FastStaContextId>
-{
-  std::optional<FastStaContextId> result;
-  for (const auto& [identity, id] : contexts.clocks) {
-    if (identity.first == clock_name) {
-      if (result.has_value()) {
-        return std::nullopt;
-      }
-      result = id;
+  const auto fail_batch = [](std::string reason) -> FastStaClockProposalBatch {
+    return FastStaClockProposalBatch{.shared_context_id = std::nullopt, .clock_context_ids = {}, .failure_reason = std::move(reason)};
+  };
+  const auto& clocks = design.get_clocks();
+  if ((_state != CTSRunState::kInputReady && _state != CTSRunState::kSynthesisCommitted) || clocks.empty()) {
+    return fail_batch("clock_proposal_input_unavailable");
+  }
+  std::vector<FastStaContextId> source_ids;
+  source_ids.reserve(clocks.size());
+  for (const auto* clock : clocks) {
+    if (clock == nullptr) {
+      return fail_batch("clock_proposal_input_unavailable");
     }
+    const auto source = getClockTimingContext(clock->get_clock_name(), clock->get_clock_net_name());
+    if (!source.has_value()) {
+      return fail_batch("clock_proposal_complete_context_unavailable");
+    }
+    source_ids.push_back(*source);
   }
-  return result;
+  return _fast_sta.buildClockProposalBatch(source_ids, design, clock_layout, _timing_constraints, prepared_context, require_power);
 }
 
 void DataManager::releaseTimingContexts(TimingContextSet& contexts)
@@ -994,12 +883,8 @@ void DataManager::releaseTimingContexts(TimingContextSet& contexts)
   contexts = {};
 }
 
-void DataManager::discardOptimizationTiming()
-{
-  releaseTimingContexts(_optimization_timing_contexts);
-}
-
-auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary) -> DataManagerStatus
+auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical)
+    -> DataManagerStatus
 {
   Monitor commit_monitor;
   if (_state != CTSRunState::kInputReady && _state != CTSRunState::kSynthesisCommitted) {
@@ -1013,13 +898,36 @@ auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout cl
   }
   TimingContextSet contexts;
   Monitor timing_monitor;
-  auto timing_status = synchronizeTimingContexts(*design, clock_layout, contexts);
+  auto timing_status = prepareTimingContexts(*design, clock_layout, contexts);
   const double timing_wall_s = timing_monitor.getElapsedSeconds();
   const double timing_cpu_s = timing_monitor.getCPUSeconds();
   CTSLOG.info(Loc::current(), "FastSTA synthesis commit timing: operation=clock_topology_synchronization, wall_s=", timing_wall_s, ", cpu_s=", timing_cpu_s,
               ", success=", timing_status.ok(), ".");
   if (!timing_status.ok()) {
     return timing_status;
+  }
+  if (verify_clock_electrical) {
+    for (const auto* clock : design->get_clocks()) {
+      const auto id = contexts.clocks.at({clock->get_clock_name(), clock->get_clock_net_name()});
+      const auto scope = _fast_sta.queryClockElectricalScope(id);
+      const bool nets_legal = scope && std::ranges::all_of(scope->net_ids, [&](auto net) -> bool {
+                                const auto cap = _fast_sta.queryCapStatus(id, net);
+                                const auto fanout = _fast_sta.queryFanoutStatus(id, net);
+                                return cap && fanout && !cap->violated && !fanout->violated;
+                              });
+      const bool pins_legal = scope && std::ranges::all_of(scope->node_ids, [&](auto pin) -> bool {
+                                const auto slew = _fast_sta.querySlewStatus(id, pin);
+                                return slew && !slew->violated;
+                              });
+      if (!nets_legal || !pins_legal) {
+        releaseTimingContexts(contexts);
+        return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_synthesis_electrical_failed:" + clock->get_clock_name());
+      }
+    }
+  }
+  const auto commit_status = commitPreparedTimingContexts(contexts);
+  if (!commit_status.ok()) {
+    return commit_status;
   }
   replaceCommittedDesign(std::move(design), std::move(clock_layout), std::move(contexts));
   _synthesis_summary = summary;
@@ -1028,51 +936,10 @@ auto DataManager::commitSynthesis(std::unique_ptr<Design> design, ClockLayout cl
   return okStatus("CTS synthesis result committed.");
 }
 
-auto DataManager::commitOptimization(std::unique_ptr<Design> design, ClockLayout clock_layout, const OptimizationSummary& summary) -> DataManagerStatus
-{
-  if (_state != CTSRunState::kSynthesisCommitted) {
-    return failureStatus(DataManagerStatusCode::kInvalidState, "optimization commit requires synthesized state.");
-  }
-  if (design == nullptr || !summary.success) {
-    discardOptimizationTiming();
-    return failureStatus(DataManagerStatusCode::kCommitError, "optimization result is not committable.");
-  }
-  if (!design->rebuildClockDAG()) {
-    discardOptimizationTiming();
-    return makeClockGraphFailureStatus(DataManagerStatusCode::kCommitError, "optimization result is not a valid clock DAG", design->get_clock_dag());
-  }
-  TimingContextSet contexts;
-  if (!_optimization_timing_contexts.clocks.empty() || _optimization_timing_contexts.unclocked.has_value()) {
-    // Optimization refreshes this candidate after every accepted edit. Move
-    // the validated pending contexts into the committed slot instead of
-    // rebuilding the same complete FastSTA graph a third time.
-    if (!timingContextsMatchDesign(_optimization_timing_contexts, *design, clock_layout) || !pendingTimingContextsValid(true)) {
-      discardOptimizationTiming();
-      return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_pending_context_invalid");
-    }
-    for (const auto& [identity, id] : _optimization_timing_contexts.clocks) {
-      if (!_fast_sta.commitContextTransaction(id)) {
-        CTSLOG.error(Loc::current(), "FastSTA: validated optimization transaction commit failed for ", identity.first, ".");
-      }
-    }
-    if (_optimization_timing_contexts.unclocked.has_value() && !_fast_sta.commitContextTransaction(*_optimization_timing_contexts.unclocked)) {
-      CTSLOG.error(Loc::current(), "FastSTA: validated unclocked transaction commit failed.");
-    }
-    contexts = std::move(_optimization_timing_contexts);
-    _optimization_timing_contexts = {};
-  } else if (_timing_graph.has_value() || !design->get_clocks().empty()) {
-    return failureStatus(DataManagerStatusCode::kCommitError, "fast_sta_optimization_transaction_missing");
-  }
-  replaceCommittedDesign(std::move(design), std::move(clock_layout), std::move(contexts));
-  _optimization_summary = summary;
-  _state = CTSRunState::kOptimizationCommitted;
-  return okStatus("CTS optimization result committed.");
-}
-
 auto DataManager::commitInstantiation(const InstantiationSummary& summary) -> DataManagerStatus
 {
-  if (_state != CTSRunState::kOptimizationCommitted && _state != CTSRunState::kSynthesisCommitted) {
-    return failureStatus(DataManagerStatusCode::kInvalidState, "instantiation commit requires synthesized or optimized state.");
+  if (_state != CTSRunState::kSynthesisCommitted) {
+    return failureStatus(DataManagerStatusCode::kInvalidState, "instantiation commit requires synthesized state.");
   }
   if (!summary.success) {
     return failureStatus(DataManagerStatusCode::kCommitError, "instantiation result is not committable.");
@@ -1108,7 +975,6 @@ auto DataManager::getCommittedEvaluationState() const -> const EvaluationState*
 
 void DataManager::replaceCommittedDesign(std::unique_ptr<Design> design, ClockLayout clock_layout, TimingContextSet contexts)
 {
-  releaseTimingContexts(_optimization_timing_contexts);
   releaseTimingContexts(_timing_contexts);
   _wrapper.clearCtsBindings();
   _design = std::move(design);
@@ -1123,7 +989,6 @@ void DataManager::reset()
   _optimization_summary = OptimizationSummary{};
   _synthesis_summary = SynthesisTraceSummary{};
   _clock_layout.reset();
-  discardOptimizationTiming();
   releaseTimingContexts(_timing_contexts);
   _fast_sta.reset();
   _timing_graph.reset();

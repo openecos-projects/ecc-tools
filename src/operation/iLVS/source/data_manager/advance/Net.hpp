@@ -23,13 +23,12 @@ class Net
 {
  public:
   Net() = default;
-  ~Net() = default;
   // getter
   std::vector<std::string>& get_terminal_name_list() { return _terminal_name_list; }
   // const getter
   const std::vector<std::string>& get_terminal_name_list() const { return _terminal_name_list; }
   // setter
-  void set_terminal_name_list(const std::vector<std::string>& terminal_name_list) { _terminal_name_list = terminal_name_list; }
+  void set_terminal_name_list(std::vector<std::string> terminal_name_list) { _terminal_name_list = std::move(terminal_name_list); }
 
  private:
   std::vector<std::string> _terminal_name_list;

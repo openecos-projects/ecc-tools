@@ -17,5 +17,6 @@ ProcessResult<std::vector<double>> segmentGeometryBreakpoints(const ProcessCondu
 // Density clipping, thickness bounds and resistivity interpolation occur at
 // the integration points, after the ordered etch snapshot has been finalized.
 ProcessResult<double> integrateWireResistance(const ProcessConductor& conductor, const WireGeometryQuery& drawn, const EffectiveWireSegment& segment,
-                                              double start, double end, double temperature, double nominal_temperature);
+                                              double start, double end, double temperature, double nominal_temperature,
+    std::optional<WireResistanceModel> selection = std::nullopt);
 }  // namespace ircx

@@ -16,6 +16,17 @@
 // ***************************************************************************************
 #include "RuleValidator.hpp"
 
+#include "../../../../../database/interaction/RT_DRC/RuleRegionFilter.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <utility>
+
 #include "DRCHeader.hpp"
 #include "GDSPlotter.hpp"
 #include "Monitor.hpp"
@@ -27,16 +38,31 @@ namespace idrc {
 
 namespace {
 
-using MetalShortNetPolysetMap = std::map<int32_t, std::map<int32_t, GTLPolySetInt>>;
-using MetalShortObsPolysetMap = std::map<int32_t, GTLPolySetInt>;
 using IndexedRect = std::pair<GTLRectInt, int32_t>;
 using RectRTree = bgi::rtree<GTLRectInt, bgi::quadratic<16>>;
+
+bool sameShape(const DRCShape* lhs, const DRCShape* rhs)
+{
+  return lhs->get_rect() == rhs->get_rect() && lhs->get_layer_idx() == rhs->get_layer_idx() && lhs->get_net_idx() == rhs->get_net_idx()
+         && lhs->get_is_routing() == rhs->get_is_routing() && lhs->get_is_obs() == rhs->get_is_obs()
+         && lhs->get_is_special_net() == rhs->get_is_special_net() && lhs->get_source_type() == rhs->get_source_type();
+}
+
+template <typename Fn>
+void forEachLayer(uint64_t mask, Fn visit)
+{
+  while (mask) {
+    visit(std::countr_zero(mask));
+    mask &= mask - 1;
+  }
+}
 
 // Temporary geometry used only while materializing one routing net.
 struct NetPrepareContext
 {
   bool has_delta_geometry = false;
-  RectRTree delta_rect_rtree;
+  std::optional<RectRTree> delta_rect_rtree;
+  std::vector<GTLRectInt> delta_rect_list;
   std::vector<GTLRectInt> delta_overlap_list;
 };
 
@@ -123,74 +149,152 @@ void addShapeToLayerData(std::map<int32_t, RVLayerData>& layer_data, DRCShape* d
     return;
   }
 
+  rv_layer_data.has_obs_shapes |= drc_shape->get_is_obs();
   RVRoutingNet& routing_net = rv_layer_data.nets[drc_shape->get_net_idx()];
+  routing_net.has_obs |= drc_shape->get_is_obs();
+  routing_net.has_non_obs |= !drc_shape->get_is_obs();
   if (is_env_shape) {
     routing_net.env_rect_list.push_back(gtl_rect);
   } else {
     routing_net.result_rect_list.push_back(gtl_rect);
+    routing_net.result_is_special = drc_shape->get_is_special_net();
   }
 }
 
-void addShapeToMetalShortData(MetalShortNetPolysetMap& metal_polysets, MetalShortObsPolysetMap& obs_polysets, MetalShortNetPolysetMap& fixed_polysets,
-                              DRCShape* drc_shape, bool is_env_shape)
+bool hasOpenArea(const GTLRectInt& rect)
 {
-  if (!drc_shape->get_is_routing()) {
-    return;
-  }
-  GTLRectInt rect = DRCUTIL.convertToGTLRectInt(drc_shape->get_rect());
-  if (drc_shape->get_is_obs()) {
-    obs_polysets[drc_shape->get_layer_idx()] += rect;
-    return;
-  }
-  metal_polysets[drc_shape->get_layer_idx()][drc_shape->get_net_idx()] += rect;
-  if (is_env_shape && drc_shape->get_net_idx() != -1) {
-    fixed_polysets[drc_shape->get_layer_idx()][drc_shape->get_net_idx()] += rect;
-  }
+  return gtl::xl(rect) < gtl::xh(rect) && gtl::yl(rect) < gtl::yh(rect);
 }
 
-void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& rv_layer_data,
-                       std::vector<std::pair<GTLRectInt, int32_t>>& env_rect_rtree_inputs, bool need_polygon_only)
+bool isClosedOverlap(const GTLRectInt& lhs, const GTLRectInt& rhs)
 {
-  NetPrepareContext prepare_context;
+  return gtl::xl(lhs) <= gtl::xh(rhs) && gtl::xl(rhs) <= gtl::xh(lhs) && gtl::yl(lhs) <= gtl::yh(rhs) && gtl::yl(rhs) <= gtl::yh(lhs);
+}
+
+template <typename Range, typename ToRect>
+bool arePairwiseDisjoint(const Range& rects, ToRect to_rect)
+{
+  for (size_t idx = 1; idx < rects.size(); ++idx) {
+    for (size_t prev = 0; prev < idx; ++prev) {
+      if (isClosedOverlap(to_rect(rects[idx]), to_rect(rects[prev]))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+auto polygonSweepKey(const GTLHolePolyInt& polygon)
+{
+  std::pair<int32_t, int32_t> key{INT32_MIN, INT32_MIN};
+  for (const auto& point : polygon) {
+    key = std::max(key, std::pair{gtl::y(point), gtl::x(point)});
+  }
+  return key;
+}
+
+void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& rv_layer_data, std::vector<IndexedRect>& env_rect_rtree_inputs,
+                       bool need_polygon_only, bool need_metal_short)
+{
   std::vector<GTLRectInt> env_rect_list = std::move(routing_net.env_rect_list);
   std::vector<GTLRectInt> result_rect_list = std::move(routing_net.result_rect_list);
-  bool has_env = !env_rect_list.empty();
-  bool has_result = !result_rect_list.empty();
+  const bool has_env = !env_rect_list.empty();
+  const bool has_result = !result_rect_list.empty();
+  routing_net.has_env = has_env;
+  routing_net.has_result = has_result;
 
-  routing_net.polyset.insert(env_rect_list.begin(), env_rect_list.end());
-  routing_net.polyset.insert(result_rect_list.begin(), result_rect_list.end());
-
-  GTLPolySetInt env_polyset;
-  if (has_env && has_result) {
-    env_polyset.insert(env_rect_list.begin(), env_rect_list.end());
-  }
-  if (has_env && has_result && !need_polygon_only) {
-    std::vector<GTLRectInt> env_max_rect_list;
-    gtl::get_max_rectangles(env_max_rect_list, env_polyset);
-    for (const GTLRectInt& env_max_rect : env_max_rect_list) {
-      env_rect_rtree_inputs.emplace_back(env_max_rect, net_idx);
-    }
-  }
-
-  // result - env equals (env union result) - env without rebuilding result.
-  if (has_env && has_result && !need_polygon_only) {
-    GTLPolySetInt delta_polyset = routing_net.polyset - env_polyset;
-    prepare_context.has_delta_geometry = !gtl::empty(delta_polyset);
-    if (prepare_context.has_delta_geometry) {
-      std::vector<GTLRectInt> delta_rect_list;
-      gtl::get_max_rectangles(delta_rect_list, delta_polyset);
-      prepare_context.delta_rect_rtree = RectRTree(delta_rect_list);
-    }
-  }
-
-  // Materialize combined geometry into contiguous layer pools.
   routing_net.polygon_begin = static_cast<int32_t>(rv_layer_data.polygon_pool.size());
   routing_net.max_rect_begin = static_cast<int32_t>(rv_layer_data.max_rect_pool.size());
   routing_net.boundary_begin = static_cast<int32_t>(rv_layer_data.boundary_pool.size());
 
-  std::vector<GTLHolePolyInt> hole_poly_list;
-  routing_net.polyset.get(hole_poly_list);
-  for (GTLHolePolyInt& hole_poly : hole_poly_list) {
+  const auto finish = [&] {
+    routing_net.polygon_count = static_cast<int32_t>(rv_layer_data.polygon_pool.size()) - routing_net.polygon_begin;
+    routing_net.max_rect_count = static_cast<int32_t>(rv_layer_data.max_rect_pool.size()) - routing_net.max_rect_begin;
+    routing_net.boundary_count = static_cast<int32_t>(rv_layer_data.boundary_pool.size()) - routing_net.boundary_begin;
+    if (need_metal_short && has_env && has_result) {
+      routing_net.result_rect_list = std::move(result_rect_list);
+    }
+  };
+  const auto append_rect = [&](const GTLRectInt& rect, bool is_env) {
+    const int32_t polygon_id = static_cast<int32_t>(rv_layer_data.polygon_pool.size());
+    auto& polygon = rv_layer_data.polygon_pool.emplace_back();
+    polygon.net_id = net_idx;
+    polygon.isEnv = is_env;
+    polygon.max_rect_begin = static_cast<int32_t>(rv_layer_data.max_rect_pool.size());
+    polygon.boundary_begin = static_cast<int32_t>(rv_layer_data.boundary_pool.size());
+    // Start at the lower left and traverse the rectangle counterclockwise.
+    const std::array<GTLPointInt, 4> vertices = {GTLPointInt(gtl::xl(rect), gtl::yl(rect)), GTLPointInt(gtl::xh(rect), gtl::yl(rect)),
+                                                 GTLPointInt(gtl::xh(rect), gtl::yh(rect)), GTLPointInt(gtl::xl(rect), gtl::yh(rect))};
+    polygon.hole_poly.set(vertices.begin(), vertices.end());
+    if (!need_polygon_only) {
+      rv_layer_data.max_rect_pool.push_back({rect, polygon_id, is_env});
+      if (is_env) {
+        env_rect_rtree_inputs.emplace_back(rect, net_idx);
+      }
+      collectBoundaryEdges(polygon.hole_poly, false, polygon_id, rv_layer_data.boundary_pool);
+      polygon.max_rect_count = 1;
+      polygon.boundary_count = static_cast<int32_t>(rv_layer_data.boundary_pool.size()) - polygon.boundary_begin;
+    }
+  };
+  const size_t rect_count = env_rect_list.size() + result_rect_list.size();
+  if (rect_count == 1) {
+    const auto& rect = has_env ? env_rect_list.front() : result_rect_list.front();
+    if (hasOpenArea(rect)) {
+      routing_net.deferPolyset(rect);
+      append_rect(rect, has_env);
+      finish();
+      return;
+    }
+  }
+  if (rect_count >= 2 && rect_count <= 16) {
+    std::array<std::pair<GTLRectInt, bool>, 16> entries;
+    size_t count = 0;
+    for (const auto* rects : {&env_rect_list, &result_rect_list}) {
+      for (const auto& rect : *rects) {
+        if (hasOpenArea(rect)) {
+          entries[count++] = {rect, rects == &env_rect_list};
+        }
+      }
+    }
+    std::span disjoint(entries.data(), count);
+    if (arePairwiseDisjoint(disjoint, [](const auto& entry) -> const auto& { return entry.first; })) {
+      std::ranges::sort(disjoint, {}, [](const auto& entry) { return std::pair{gtl::yh(entry.first), gtl::xh(entry.first)}; });
+      std::vector<GTLRectInt> deferred_rects;
+      deferred_rects.reserve(count);
+      for (const auto& [rect, is_env] : disjoint) {
+        append_rect(rect, is_env);
+        deferred_rects.push_back(rect);
+      }
+      routing_net.deferPolyset(std::move(deferred_rects));
+      finish();
+      return;
+    }
+  }
+
+  NetPrepareContext prepare_context;
+  GTLPolySetInt env_polyset;
+  if (has_env && has_result) {
+    env_polyset.insert(env_rect_list.begin(), env_rect_list.end());
+  }
+  const bool separate = has_env && has_result && !need_polygon_only && env_rect_list.size() <= 256 / result_rect_list.size()
+                        && std::ranges::none_of(env_rect_list, [&](const auto& env_rect) {
+                             return hasOpenArea(env_rect) && std::ranges::any_of(result_rect_list, [&](const auto& result_rect) {
+                                      return hasOpenArea(result_rect) && isClosedOverlap(env_rect, result_rect);
+                                    });
+                           });
+  if (has_env && has_result && !need_polygon_only && !separate) {
+    if (env_rect_list.size() == 1 && hasOpenArea(env_rect_list.front())) {
+      env_rect_rtree_inputs.emplace_back(env_rect_list.front(), net_idx);
+    } else {
+      std::vector<GTLRectInt> env_max_rect_list;
+      gtl::get_max_rectangles(env_max_rect_list, env_polyset);
+      for (const GTLRectInt& env_max_rect : env_max_rect_list) {
+        env_rect_rtree_inputs.emplace_back(env_max_rect, net_idx);
+      }
+    }
+  }
+
+  const auto append_polygon = [&](GTLHolePolyInt& hole_poly, bool from_env) {
     int32_t polygon_id = static_cast<int32_t>(rv_layer_data.polygon_pool.size());
     rv_layer_data.polygon_pool.push_back(
         {net_idx, static_cast<int32_t>(rv_layer_data.max_rect_pool.size()), 0, static_cast<int32_t>(rv_layer_data.boundary_pool.size()), 0});
@@ -204,7 +308,7 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
         GTLPolySetInt delta_polyset = polygon_hole_poly - env_polyset;
         polygon_data.isEnv = gtl::empty(delta_polyset);
       }
-      continue;
+      return;
     }
     std::vector<GTLRectInt> rect_list;
     if (polygon_hole_poly.size() == 4 && polygon_hole_poly.begin_holes() == polygon_hole_poly.end_holes()) {
@@ -214,15 +318,19 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
       gtl::get_max_rectangles(rect_list, polygon_hole_poly);
     }
     // A polygon is env only when it is nonempty and every max rectangle decomposed from it is env.
-    bool is_polygon_env = has_env && !rect_list.empty();
+    bool is_polygon_env = from_env && !rect_list.empty();
     for (const GTLRectInt& gtl_rect : rect_list) {
       // A max rectangle is env unless it has an open-area overlap with result-only geometry (result - env).
-      bool is_env = has_env;
+      bool is_env = from_env;
       if (is_env && prepare_context.has_delta_geometry) {
-        prepare_context.delta_overlap_list.clear();
-        prepare_context.delta_rect_rtree.query(bgi::intersects(gtl_rect), std::back_inserter(prepare_context.delta_overlap_list));
+        const auto* delta_rects = &prepare_context.delta_rect_list;
+        if (prepare_context.delta_rect_rtree) {
+          prepare_context.delta_overlap_list.clear();
+          prepare_context.delta_rect_rtree->query(bgi::intersects(gtl_rect), std::back_inserter(prepare_context.delta_overlap_list));
+          delta_rects = &prepare_context.delta_overlap_list;
+        }
         PlanarRect max_rect = DRCUTIL.convertToPlanarRect(gtl_rect);
-        for (const GTLRectInt& delta_rect : prepare_context.delta_overlap_list) {
+        for (const GTLRectInt& delta_rect : *delta_rects) {
           if (DRCUTIL.isOpenOverlap(DRCUTIL.convertToPlanarRect(delta_rect), max_rect)) {
             is_env = false;
             break;
@@ -230,7 +338,7 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
         }
       }
       rv_layer_data.max_rect_pool.push_back({gtl_rect, polygon_id, is_env});
-      if (has_env && !has_result) {
+      if (from_env && (!has_result || separate)) {
         env_rect_rtree_inputs.emplace_back(gtl_rect, net_idx);
       }
       is_polygon_env = is_polygon_env && is_env;
@@ -246,11 +354,44 @@ void prepareRoutingNet(int32_t net_idx, RVRoutingNet& routing_net, RVLayerData& 
       collectBoundaryEdges(check_hole_poly, true, polygon_id, rv_layer_data.boundary_pool);
     }
     polygon_data.boundary_count = static_cast<int32_t>(rv_layer_data.boundary_pool.size()) - polygon_data.boundary_begin;
-  }
+  };
 
-  routing_net.polygon_count = static_cast<int32_t>(rv_layer_data.polygon_pool.size()) - routing_net.polygon_begin;
-  routing_net.max_rect_count = static_cast<int32_t>(rv_layer_data.max_rect_pool.size()) - routing_net.max_rect_begin;
-  routing_net.boundary_count = static_cast<int32_t>(rv_layer_data.boundary_pool.size()) - routing_net.boundary_begin;
+  std::vector<GTLHolePolyInt> polygons;
+  if (separate) {
+    GTLPolySetInt result_polyset;
+    result_polyset.insert(result_rect_list.begin(), result_rect_list.end());
+    std::vector<GTLHolePolyInt> result_polygons;
+    env_polyset.get(polygons);
+    result_polyset.get(result_polygons);
+    auto env = polygons.begin();
+    auto result = result_polygons.begin();
+    while (env != polygons.end() || result != result_polygons.end()) {
+      if (result == result_polygons.end() || (env != polygons.end() && polygonSweepKey(*env) < polygonSweepKey(*result))) {
+        append_polygon(*env++, true);
+      } else {
+        append_polygon(*result++, false);
+      }
+    }
+    env_rect_list.insert(env_rect_list.end(), result_rect_list.begin(), result_rect_list.end());
+    routing_net.deferPolyset(std::move(env_rect_list));
+  } else {
+    const auto& combined_polyset = routing_net.buildPolyset(env_rect_list, result_rect_list);
+    if (has_env && has_result && !need_polygon_only) {
+      GTLPolySetInt delta_polyset = combined_polyset - env_polyset;
+      prepare_context.has_delta_geometry = !gtl::empty(delta_polyset);
+      if (prepare_context.has_delta_geometry) {
+        gtl::get_max_rectangles(prepare_context.delta_rect_list, delta_polyset);
+        if (prepare_context.delta_rect_list.size() > 16) {
+          prepare_context.delta_rect_rtree.emplace(prepare_context.delta_rect_list);
+        }
+      }
+    }
+    combined_polyset.get(polygons);
+    for (auto& polygon : polygons) {
+      append_polygon(polygon, has_env);
+    }
+  }
+  finish();
 }
 
 void buildLayerSpatialIndexes(RVLayerData& rv_layer_data, const std::vector<std::pair<GTLRectInt, int32_t>>& env_rect_rtree_inputs)
@@ -274,38 +415,40 @@ void buildLayerSpatialIndexes(RVLayerData& rv_layer_data, const std::vector<std:
   rv_layer_data.cut_rtrees = decltype(rv_layer_data.cut_rtrees)(rv_layer_data.cut_pool);
 }
 
-void buildMetalShortSpatialIndexes(int32_t layer_idx, RVLayerData& rv_layer_data, MetalShortNetPolysetMap& metal_polysets,
-                                   MetalShortObsPolysetMap& obs_polysets, MetalShortNetPolysetMap& fixed_polysets)
+struct MetalShortInputs
+{
+  std::map<int32_t, GTLPolySetInt> mixed_metal;
+  std::vector<GTLRectInt> obs_rects;
+};
+
+void buildMetalShortSpatialIndexes(RVLayerData& rv_layer_data, MetalShortInputs& inputs)
 {
   std::vector<IndexedRect> metal_rtree_inputs;
-  auto layer_metal_it = metal_polysets.find(layer_idx);
-  if (layer_metal_it != metal_polysets.end()) {
-    for (auto& [net_idx, polyset] : layer_metal_it->second) {
-      std::vector<GTLRectInt> max_rect_list;
-      gtl::get_max_rectangles(max_rect_list, polyset);
-      for (const GTLRectInt& max_rect : max_rect_list) {
+  std::vector<GTLRectInt> max_rect_list;
+  for (const auto& [net_idx, net] : rv_layer_data.nets) {
+    if (!net.has_obs) {
+      for (const auto& max_rect : rv_layer_data.getMaxRects(net)) {
+        metal_rtree_inputs.emplace_back(max_rect.rect, net_idx);
+      }
+    } else if (net.has_non_obs) {
+      max_rect_list.clear();
+      gtl::get_max_rectangles(max_rect_list, inputs.mixed_metal.at(net_idx));
+      for (const auto& max_rect : max_rect_list) {
         metal_rtree_inputs.emplace_back(max_rect, net_idx);
       }
     }
   }
-  rv_layer_data.metal_short_metal_rtree = decltype(rv_layer_data.metal_short_metal_rtree)(metal_rtree_inputs);
+  rv_layer_data.metal_short_metal_rtree = RVLayerData::MetalShortMetalRTree(metal_rtree_inputs);
 
-  std::vector<GTLRectInt> obs_rtree_inputs;
-  auto layer_obs_it = obs_polysets.find(layer_idx);
-  if (layer_obs_it != obs_polysets.end()) {
-    gtl::get_max_rectangles(obs_rtree_inputs, layer_obs_it->second);
+  auto& obs_rects = inputs.obs_rects;
+  std::erase_if(obs_rects, [](const auto& rect) { return !hasOpenArea(rect); });
+  if (obs_rects.size() > 16 || !arePairwiseDisjoint(obs_rects, std::identity{})) {
+    GTLPolySetInt obs_polyset;
+    obs_polyset.insert(obs_rects.begin(), obs_rects.end());
+    obs_rects.clear();
+    gtl::get_max_rectangles(obs_rects, obs_polyset);
   }
-  rv_layer_data.metal_short_obs_rtree = decltype(rv_layer_data.metal_short_obs_rtree)(obs_rtree_inputs);
-
-  auto layer_fixed_it = fixed_polysets.find(layer_idx);
-  if (layer_fixed_it != fixed_polysets.end()) {
-    for (auto& [net_idx, polyset] : layer_fixed_it->second) {
-      std::vector<GTLRectInt> max_rect_list;
-      gtl::get_max_rectangles(max_rect_list, polyset);
-      std::vector<GTLRectInt>& fixed_rect_list = rv_layer_data.metal_short_fixed_rects[net_idx];
-      fixed_rect_list.insert(fixed_rect_list.end(), max_rect_list.begin(), max_rect_list.end());
-    }
-  }
+  rv_layer_data.metal_short_obs_rtree = RectRTree(obs_rects);
 }
 
 }  // namespace
@@ -338,22 +481,38 @@ void RuleValidator::destroyInst()
 
 // function
 std::vector<Violation> RuleValidator::verify(std::vector<DRCShape> drc_env_shape_list, std::vector<DRCShape> drc_result_shape_list,
-                                             std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list)
+                                             std::set<ViolationType> drc_check_type_set, std::vector<DRCShape> drc_check_region_list,
+                                             const ids::VerificationOptions* options, std::shared_ptr<std::vector<DRCShape>> shared_env_shapes)
 {
   auto monitor = Monitor::create();
   DRCLOG.info(Loc::current(), "Starting...");
-  if (drc_env_shape_list.empty() && drc_result_shape_list.empty()) {
+  auto* cache = options ? options->cluster_cache : nullptr;
+  if (drc_env_shape_list.empty() && (!shared_env_shapes || shared_env_shapes->empty()) && drc_result_shape_list.empty()) {
+    if (cache) {
+      cache->reset();
+    }
     DRCLOG.info(Loc::current(), "Completed", monitor ? monitor->getStatsInfo() : "");
     return {};
   }
-  RVModel rv_model(std::move(drc_env_shape_list), std::move(drc_result_shape_list), std::move(drc_check_type_set), std::move(drc_check_region_list));
+  RVModel model_storage(std::move(drc_env_shape_list), std::move(drc_result_shape_list), std::move(drc_check_type_set), std::move(drc_check_region_list),
+                        std::move(shared_env_shapes));
+  // Allocate the cached model before clusters take pointers into it.
+  auto retained = cache ? std::make_shared<RVModel>(std::move(model_storage)) : nullptr;
+  RVModel& rv_model = retained ? *retained : model_storage;
+  if (retained) {
+    retained->recordVerificationContext(DRCDM.getDatabaseRevision(), *options);
+  }
   setRVComParam(rv_model);
-  buildRVClusterList(rv_model);
-  verifyRVModel(rv_model);
+  buildRVClusterList(rv_model, cache ? cache->get() : nullptr, options);
+  verifyRVModel(rv_model, cache ? cache->get() : nullptr, options);
   buildViolationList(rv_model);
   // debugPlotRVModel(rv_model, "best");
+  auto violations = std::move(rv_model.get_violation_list());
+  if (cache) {
+    *cache = std::move(retained);
+  }
   DRCLOG.info(Loc::current(), "Completed", monitor ? monitor->getStatsInfo() : "");
-  return std::move(rv_model.get_violation_list());
+  return violations;
 }
 
 // private
@@ -363,8 +522,8 @@ RuleValidator* RuleValidator::_rv_instance = nullptr;
 void RuleValidator::setRVComParam(RVModel& rv_model)
 {
   int32_t only_pitch = DRCDM.getOnlyPitch();
-  int32_t cluster_size = 100 * only_pitch;
-  int32_t expand_size = 5 * only_pitch;
+  int32_t cluster_size = ids::kRuleClusterPitchCount * only_pitch;
+  int32_t expand_size = ids::kRuleClusterHaloPitchCount * only_pitch;
   /**
    * cluster_size, expand_size
    */
@@ -376,93 +535,132 @@ void RuleValidator::setRVComParam(RVModel& rv_model)
   rv_model.set_rv_com_param(rv_com_param);
 }
 
-void RuleValidator::buildRVClusterList(RVModel& rv_model)
+void RuleValidator::buildRVClusterList(RVModel& rv_model, RVModel* previous, const ids::VerificationOptions* options)
 {
-  std::vector<RVCluster>& rv_cluster_list = rv_model.get_rv_cluster_list();
-  int32_t cluster_size = rv_model.get_rv_com_param().get_cluster_size();
-  int32_t expand_size = rv_model.get_rv_com_param().get_expand_size();
-
-  PlanarRect bounding_box(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN);
-  int32_t offset_x = -1;
-  int32_t offset_y = -1;
-  int32_t grid_x_size = -1;
-  int32_t grid_y_size = -1;
-  {
-    if (rv_model.get_drc_check_region_list().empty()) {
-      for (DRCShape& drc_env_shape : rv_model.get_drc_env_shape_list()) {
-        bounding_box.set_ll_x(std::min(bounding_box.get_ll_x(), drc_env_shape.get_ll_x()));
-        bounding_box.set_ll_y(std::min(bounding_box.get_ll_y(), drc_env_shape.get_ll_y()));
-        bounding_box.set_ur_x(std::max(bounding_box.get_ur_x(), drc_env_shape.get_ur_x()));
-        bounding_box.set_ur_y(std::max(bounding_box.get_ur_y(), drc_env_shape.get_ur_y()));
+  auto& rv_cluster_list = rv_model.get_rv_cluster_list();
+  const int32_t cluster_size = rv_model.get_rv_com_param().get_cluster_size();
+  const int32_t expand_size = rv_model.get_rv_com_param().get_expand_size();
+  auto& env = rv_model.get_drc_env_shape_list();
+  auto& result = rv_model.get_drc_result_shape_list();
+  const auto& regions = rv_model.get_drc_check_region_list();
+  const bool parallel = env.size() + result.size() >= 16384 && !omp_in_parallel() && (!options || options->max_threads != 1);
+  const int threads = options && options->max_threads > 0 ? options->max_threads : omp_get_max_threads();
+  const PlanarRect empty(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN);
+  const auto bounds_of = [&](const auto& shapes) {
+    PlanarRect bounds = empty;
+    if (!parallel || shapes.size() < 8192) {
+      for (const auto& shape : shapes) {
+        ids::extendRegionBounds(bounds, shape.get_rect());
       }
-      for (DRCShape& drc_result_shape : rv_model.get_drc_result_shape_list()) {
-        bounding_box.set_ll_x(std::min(bounding_box.get_ll_x(), drc_result_shape.get_ll_x()));
-        bounding_box.set_ll_y(std::min(bounding_box.get_ll_y(), drc_result_shape.get_ll_y()));
-        bounding_box.set_ur_x(std::max(bounding_box.get_ur_x(), drc_result_shape.get_ur_x()));
-        bounding_box.set_ur_y(std::max(bounding_box.get_ur_y(), drc_result_shape.get_ur_y()));
-      }
-    } else {
-      for (DRCShape& check_region : rv_model.get_drc_check_region_list()) {
-        PlanarRect region_rect = DRCUTIL.getEnlargedRect(check_region.get_rect(), expand_size);
-        bounding_box.set_ll_x(std::min(bounding_box.get_ll_x(), region_rect.get_ll_x()));
-        bounding_box.set_ll_y(std::min(bounding_box.get_ll_y(), region_rect.get_ll_y()));
-        bounding_box.set_ur_x(std::max(bounding_box.get_ur_x(), region_rect.get_ur_x()));
-        bounding_box.set_ur_y(std::max(bounding_box.get_ur_y(), region_rect.get_ur_y()));
-      }
+      return bounds;
     }
-    offset_x = bounding_box.get_ll_x();
-    offset_y = bounding_box.get_ll_y();
-    grid_x_size = bounding_box.getXSpan() / cluster_size + 1;
-    grid_y_size = bounding_box.getYSpan() / cluster_size + 1;
+    int32_t lx = INT32_MAX, ly = INT32_MAX, ux = INT32_MIN, uy = INT32_MIN;
+#pragma omp parallel for schedule(static) num_threads(threads) reduction(min : lx, ly) reduction(max : ux, uy)
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      lx = std::min(lx, shapes[i].get_ll_x());
+      ly = std::min(ly, shapes[i].get_ll_y());
+      ux = std::max(ux, shapes[i].get_ur_x());
+      uy = std::max(uy, shapes[i].get_ur_y());
+    }
+    return PlanarRect(lx, ly, ux, uy);
+  };
+  PlanarRect bounding_box = empty;
+  const bool shared_env = previous && rv_model.get_shared_env_shapes() && rv_model.get_shared_env_shapes() == previous->get_shared_env_shapes();
+  if (regions.empty()) {
+    rv_model.get_env_bounds() = shared_env && previous->get_drc_check_region_list().empty() ? previous->get_env_bounds() : bounds_of(env);
+    bounding_box = rv_model.get_env_bounds();
+    ids::extendRegionBounds(bounding_box, bounds_of(result));
+  } else {
+    for (const auto& region : regions) {
+      ids::extendRegionBounds(bounding_box, Utility::getEnlargedRect(region.get_rect(), expand_size));
+    }
   }
+  rv_model.get_cluster_bounds() = bounding_box;
+  const int64_t offset_x = bounding_box.get_ll_x();
+  const int64_t offset_y = bounding_box.get_ll_y();
+  const int32_t grid_x_size = static_cast<int32_t>((bounding_box.get_ur_x() - offset_x) / cluster_size + 1);
+  const int32_t grid_y_size = static_cast<int32_t>((bounding_box.get_ur_y() - offset_y) / cluster_size + 1);
+  const bool reuse_bins = shared_env && previous->get_cluster_bounds() == bounding_box && previous->get_rv_com_param().get_cluster_size() == cluster_size
+                          && previous->get_rv_com_param().get_expand_size() == expand_size && rv_model.hasSameRegionFilter(*previous)
+                          && previous->get_database_revision() == rv_model.get_database_revision();
+  const auto grid_edge = [cluster_size](int64_t offset, int64_t index) {
+    const int64_t coord = offset + index * cluster_size;
+    return static_cast<int32_t>(std::clamp<int64_t>(coord, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
+  };
   rv_cluster_list.resize(grid_x_size * grid_y_size);
   for (int32_t grid_x = 0; grid_x < grid_x_size; grid_x++) {
     for (int32_t grid_y = 0; grid_y < grid_y_size; grid_y++) {
       RVCluster& rv_cluster = rv_cluster_list[grid_x + grid_y * grid_x_size];
       rv_cluster.set_cluster_idx(grid_x + grid_y * grid_x_size);
-      rv_cluster.get_cluster_rect_list().emplace_back(grid_x * cluster_size + offset_x, grid_y * cluster_size + offset_y,
-                                                      (grid_x + 1) * cluster_size + offset_x, (grid_y + 1) * cluster_size + offset_y);
+      rv_cluster.get_cluster_rect_list().emplace_back(grid_edge(offset_x, grid_x), grid_edge(offset_y, grid_y),
+                                                      grid_edge(offset_x, grid_x + 1), grid_edge(offset_y, grid_y + 1));
       rv_cluster.set_rv_com_param(&rv_model.get_rv_com_param());
     }
   }
-  for (DRCShape& drc_env_shape : rv_model.get_drc_env_shape_list()) {
-    PlanarRect searched_rect = DRCUTIL.getEnlargedRect(drc_env_shape.get_rect(), expand_size);
-    if (!DRCUTIL.isClosedOverlap(searched_rect, bounding_box)) {
-      continue;
+  const auto visit_bins = [&](const DRCShape& shape, auto visit) {
+    const PlanarRect enlarged = Utility::getEnlargedRect(shape.get_rect(), expand_size);
+    if (!Utility::isClosedOverlap(enlarged, bounding_box)) {
+      return;
     }
-    searched_rect = DRCUTIL.getRegularRect(searched_rect, bounding_box);
-    int32_t grid_ll_x = (searched_rect.get_ll_x() - offset_x) / cluster_size;
-    int32_t grid_ll_y = (searched_rect.get_ll_y() - offset_y) / cluster_size;
-    int32_t grid_ur_x = (searched_rect.get_ur_x() - offset_x) / cluster_size;
-    int32_t grid_ur_y = (searched_rect.get_ur_y() - offset_y) / cluster_size;
-    for (int32_t grid_x = grid_ll_x; grid_x <= grid_ur_x; grid_x++) {
-      for (int32_t grid_y = grid_ll_y; grid_y <= grid_ur_y; grid_y++) {
-        int32_t cluster_idx = grid_x + grid_y * grid_x_size;
-        if (static_cast<int32_t>(rv_cluster_list.size()) <= cluster_idx) {
-          DRCLOG.error(Loc::current(), "rv_cluster_list.size() <= cluster_idx!");
-        }
-        rv_cluster_list[cluster_idx].get_drc_env_shape_list().push_back(&drc_env_shape);
+    const auto rect = Utility::getRegularRect(enlarged, bounding_box);
+    const int32_t lx = (rect.get_ll_x() - offset_x) / cluster_size;
+    const int32_t ly = (rect.get_ll_y() - offset_y) / cluster_size;
+    const int32_t ux = (rect.get_ur_x() - offset_x) / cluster_size;
+    const int32_t uy = (rect.get_ur_y() - offset_y) / cluster_size;
+    for (int32_t x = lx; x <= ux; ++x) {
+      for (int32_t y = ly; y <= uy; ++y) {
+        visit(x + y * grid_x_size);
       }
     }
+  };
+  const auto bin = [&](auto& shapes, auto shape_list) {
+    if (!parallel || shapes.size() < 8192 || threads == 1) {
+      for (auto& shape : shapes) {
+        visit_bins(shape, [&](size_t idx) { shape_list(rv_cluster_list[idx]).push_back(&shape); });
+      }
+      return;
+    }
+    // Give each worker disjoint per-cluster slices and preserve input order across slices.
+    const size_t clusters = rv_cluster_list.size();
+    const size_t ranges = std::min<size_t>(threads, (shapes.size() + 4095) / 4096);
+    std::vector<size_t> offsets(ranges * clusters);
+#pragma omp parallel num_threads(ranges)
+    {
+#pragma omp for schedule(static)
+      for (size_t range = 0; range < ranges; ++range) {
+        auto* counts = offsets.data() + range * clusters;
+        for (size_t i = shapes.size() * range / ranges; i < shapes.size() * (range + 1) / ranges; ++i) {
+          visit_bins(shapes[i], [&](size_t idx) { ++counts[idx]; });
+        }
+      }
+#pragma omp for schedule(static)
+      for (size_t idx = 0; idx < clusters; ++idx) {
+        size_t count = 0;
+        for (size_t range = 0; range < ranges; ++range) {
+          auto& offset = offsets[range * clusters + idx];
+          const size_t next = count + offset;
+          offset = count;
+          count = next;
+        }
+        shape_list(rv_cluster_list[idx]).resize(count);
+      }
+#pragma omp for schedule(static)
+      for (size_t range = 0; range < ranges; ++range) {
+        auto* cursors = offsets.data() + range * clusters;
+        for (size_t i = shapes.size() * range / ranges; i < shapes.size() * (range + 1) / ranges; ++i) {
+          visit_bins(shapes[i], [&](size_t idx) { shape_list(rv_cluster_list[idx])[cursors[idx]++] = &shapes[i]; });
+        }
+      }
+    }
+  };
+  if (!reuse_bins) {
+    bin(env, [](RVCluster& cluster) -> auto& { return cluster.get_mutable_env_shape_list(); });
   }
-  for (DRCShape& drc_result_shape : rv_model.get_drc_result_shape_list()) {
-    PlanarRect searched_rect = DRCUTIL.getEnlargedRect(drc_result_shape.get_rect(), expand_size);
-    if (!DRCUTIL.isClosedOverlap(searched_rect, bounding_box)) {
-      continue;
-    }
-    searched_rect = DRCUTIL.getRegularRect(searched_rect, bounding_box);
-    int32_t grid_ll_x = (searched_rect.get_ll_x() - offset_x) / cluster_size;
-    int32_t grid_ll_y = (searched_rect.get_ll_y() - offset_y) / cluster_size;
-    int32_t grid_ur_x = (searched_rect.get_ur_x() - offset_x) / cluster_size;
-    int32_t grid_ur_y = (searched_rect.get_ur_y() - offset_y) / cluster_size;
-    for (int32_t grid_x = grid_ll_x; grid_x <= grid_ur_x; grid_x++) {
-      for (int32_t grid_y = grid_ll_y; grid_y <= grid_ur_y; grid_y++) {
-        int32_t cluster_idx = grid_x + grid_y * grid_x_size;
-        if (static_cast<int32_t>(rv_cluster_list.size()) <= cluster_idx) {
-          DRCLOG.error(Loc::current(), "rv_cluster_list.size() <= cluster_idx!");
-        }
-        rv_cluster_list[cluster_idx].get_drc_result_shape_list().push_back(&drc_result_shape);
-      }
+  bin(result, [](RVCluster& cluster) -> auto& { return cluster.get_drc_result_shape_list(); });
+  if (reuse_bins) {
+    const auto& old_clusters = previous->get_rv_cluster_list();
+    for (size_t idx = 0; idx < rv_cluster_list.size(); ++idx) {
+      rv_cluster_list[idx].set_shared_env_shapes(old_clusters[idx].get_shared_env_shapes());
     }
   }
   for (RVCluster& rv_cluster : rv_cluster_list) {
@@ -476,57 +674,88 @@ void RuleValidator::buildRVClusterList(RVModel& rv_model)
   }
 }
 
-void RuleValidator::verifyRVModel(RVModel& rv_model)
+void RuleValidator::verifyRVModel(RVModel& rv_model, RVModel* previous, const ids::VerificationOptions* options)
 {
   auto monitor = Monitor::create();
   DRCLOG.info(Loc::current(), "Starting...");
+  auto& clusters = rv_model.get_rv_cluster_list();
+  const bool can_reuse = previous && previous->get_drc_check_type_set() == rv_model.get_drc_check_type_set() && previous->hasSameVerificationContext(rv_model);
+  auto* previous_clusters = can_reuse ? &previous->get_rv_cluster_list() : nullptr;
+  std::optional<ids::RuleRegionFilter<PlanarRect>> filter;
+  const auto& regions = rv_model.get_drc_check_region_list();
+  if (!regions.empty()) {
+    const int32_t expand_size = rv_model.get_rv_com_param().get_expand_size();
+    filter.emplace(regions.size());
+    for (const DRCShape& region : regions) {
+      const int32_t layer = region.get_layer_idx();
+      filter->add(DRCUTIL.getEnlargedRect(region.get_rect(), expand_size), layer, DRCDM.getAdjacentCutLayerIdxList(layer));
+    }
+    filter->buildIndex();
+  }
+  const auto verify_cluster = [&](size_t idx) {
+    RVCluster& cluster = clusters[idx];
+    const bool env_already_filtered = bool(cluster.get_shared_env_shapes());
+    buildRVCluster(cluster, filter ? &*filter : nullptr, env_already_filtered);
+    if (!env_already_filtered && rv_model.get_env_cache_key() != 0) {
+      cluster.shareEnvironment();
+    }
+    if (previous_clusters && idx < previous_clusters->size()) {
+      RVCluster& old = (*previous_clusters)[idx];
+      // Compare all ordered shapes because removed geometry and unreported nets can affect cached violations.
+      if (cluster.get_cluster_rect_list() == old.get_cluster_rect_list()
+          && ((cluster.get_shared_env_shapes() && cluster.get_shared_env_shapes() == old.get_shared_env_shapes())
+              || std::ranges::equal(cluster.get_drc_env_shape_list(), old.get_drc_env_shape_list(), sameShape))) {
+        if (std::ranges::equal(cluster.get_drc_result_shape_list(), old.get_drc_result_shape_list(), sameShape)) {
+          cluster.set_violation_list(old.get_violation_list());
+          cluster.shareCachedViolations(old);
+          return;
+        }
+        if (old.getCachedViolations() && needVerifying(cluster)) {
+          if (const auto selection = selectDirtyLayers(cluster, old)) {
+            buildViolationList(cluster, options, &old, &*selection);
+            return;
+          }
+        }
+      }
+    }
+    if (needVerifying(cluster)) {
+      buildViolationList(cluster, options);
+    }
+  };
+  if ((options && options->max_threads == 1) || clusters.size() <= 1) {
+    for (size_t idx = 0; idx < clusters.size(); ++idx) {
+      verify_cluster(idx);
+    }
+  } else if (options && options->max_threads > 1) {
+    const int num_threads = std::min<int>(options->max_threads, static_cast<int>(clusters.size()));
+#pragma omp parallel for schedule(dynamic) num_threads(num_threads)
+    for (size_t idx = 0; idx < clusters.size(); ++idx) {
+      verify_cluster(idx);
+    }
+  } else {
 #pragma omp parallel for schedule(dynamic)
-  for (RVCluster& rv_cluster : rv_model.get_rv_cluster_list()) {
-    buildRVCluster(rv_cluster);
-    if (needVerifying(rv_cluster)) {
-      buildViolationList(rv_cluster);
+    for (size_t idx = 0; idx < clusters.size(); ++idx) {
+      verify_cluster(idx);
     }
   }
   DRCLOG.info(Loc::current(), "Completed", monitor ? monitor->getStatsInfo() : "");
 }
 
-void RuleValidator::buildRVCluster(RVCluster& rv_cluster)
+void RuleValidator::buildRVCluster(RVCluster& rv_cluster, const ids::RuleRegionFilter<PlanarRect>* filter, bool env_already_filtered)
 {
-  std::vector<DRCShape>* drc_check_region_list = rv_cluster.get_drc_check_region_list();
-  int32_t expand_size = rv_cluster.get_rv_com_param()->get_expand_size();
-
-  if (!drc_check_region_list->empty()) {
-    std::vector<DRCShape*> drc_env_shape_list;
-    std::vector<DRCShape*> drc_result_shape_list;
-    for (DRCShape& drc_check_region : *drc_check_region_list) {
-      PlanarRect searched_rect = DRCUTIL.getEnlargedRect(drc_check_region.get_rect(), expand_size);
-      std::map<bool, std::set<int32_t>> type_layer_idx_map;
-      {
-        int32_t layer_idx = drc_check_region.get_layer_idx();
-        type_layer_idx_map[true].insert({layer_idx - 1, layer_idx, layer_idx + 1});
-        const std::vector<int32_t>& cut_layer_idx_list = DRCDM.getAdjacentCutLayerIdxList(layer_idx);
-        type_layer_idx_map[false].insert(cut_layer_idx_list.begin(), cut_layer_idx_list.end());
-      }
-      for (DRCShape* drc_shape : rv_cluster.get_drc_env_shape_list()) {
-        if (DRCUTIL.exist(type_layer_idx_map[drc_shape->get_is_routing()], drc_shape->get_layer_idx())
-            && DRCUTIL.isClosedOverlap(searched_rect, drc_shape->get_rect())) {
-          drc_env_shape_list.push_back(drc_shape);
-        }
-      }
-      for (DRCShape* drc_shape : rv_cluster.get_drc_result_shape_list()) {
-        if (DRCUTIL.exist(type_layer_idx_map[drc_shape->get_is_routing()], drc_shape->get_layer_idx())
-            && DRCUTIL.isClosedOverlap(searched_rect, drc_shape->get_rect())) {
-          drc_result_shape_list.push_back(drc_shape);
-        }
-      }
-    }
-    std::sort(drc_env_shape_list.begin(), drc_env_shape_list.end());
-    drc_env_shape_list.erase(std::unique(drc_env_shape_list.begin(), drc_env_shape_list.end()), drc_env_shape_list.end());
-    std::sort(drc_result_shape_list.begin(), drc_result_shape_list.end());
-    drc_result_shape_list.erase(std::unique(drc_result_shape_list.begin(), drc_result_shape_list.end()), drc_result_shape_list.end());
-    rv_cluster.set_drc_env_shape_list(drc_env_shape_list);
-    rv_cluster.set_drc_result_shape_list(drc_result_shape_list);
+  if (!filter) {
+    return;
   }
+
+  // Each cluster receives a shape once in model order, which filtering must preserve.
+  const auto outside_regions = [&](const DRCShape* shape) {
+    return !filter->matches(shape->get_rect(), shape->get_is_routing(), shape->get_layer_idx(),
+                           [](const PlanarRect& a, const PlanarRect& b) { return DRCUTIL.isClosedOverlap(a, b); });
+  };
+  if (!env_already_filtered) {
+    std::erase_if(rv_cluster.get_mutable_env_shape_list(), outside_regions);
+  }
+  std::erase_if(rv_cluster.get_drc_result_shape_list(), outside_regions);
 }
 
 bool RuleValidator::needVerifying(RVCluster& rv_cluster)
@@ -544,10 +773,171 @@ bool RuleValidator::needVerifying(RVCluster& rv_cluster)
   return false;
 }
 
-void RuleValidator::buildViolationList(RVCluster& rv_cluster)
+std::optional<RVLayerSelection> RuleValidator::selectDirtyLayers(RVCluster& cluster, RVCluster& old)
 {
-  prepareRVCluster(rv_cluster);
-  verifyRVCluster(rv_cluster);
+  const auto& old_results = old.get_drc_result_shape_list();
+  const auto& results = cluster.get_drc_result_shape_list();
+  const auto& env = cluster.get_drc_env_shape_list();
+  uint64_t routing_layers = 0, cut_layers = 0, old_cut_layers = 0;
+  const auto collect_layers = [](const auto& shapes, uint64_t& routing, uint64_t& cut) {
+    for (const auto* shape : shapes) {
+      const uint64_t bit = layerBit(shape->get_layer_idx());
+      if (!bit) {
+        return false;
+      }
+      (shape->get_is_routing() ? routing : cut) |= bit;
+    }
+    return true;
+  };
+  uint64_t unused_routing = 0;
+  if (!collect_layers(env, routing_layers, cut_layers)) {
+    return {};
+  }
+  old_cut_layers = cut_layers;
+  if (!collect_layers(results, routing_layers, cut_layers) || !collect_layers(old_results, unused_routing, old_cut_layers)) {
+    return {};
+  }
+
+  const auto group = [](const auto* shape) { return shape->get_layer_idx() + (shape->get_is_routing() ? 0 : 64); };
+  std::array<size_t, 129> ends{};
+  for (const auto* shape : old_results) {
+    ++ends[group(shape) + 1];
+  }
+  std::partial_sum(ends.begin(), ends.end(), ends.begin());
+  auto cursors = ends;
+  std::vector<const DRCShape*> grouped_old(old_results.size());
+  for (const auto* shape : old_results) {
+    grouped_old[cursors[group(shape)]++] = shape;
+  }
+  cursors = ends;
+  RVLayerSelection selection;
+  const auto mark_dirty = [&](int32_t bucket) { (bucket < 64 ? selection.routing : selection.cut) |= layerBit(bucket % 64); };
+  for (const auto* shape : results) {
+    const auto bucket = group(shape);
+    auto& cursor = cursors[bucket];
+    if (cursor == ends[bucket + 1] || !sameShape(shape, grouped_old[cursor])) {
+      mark_dirty(bucket);
+    }
+    if (cursor < ends[bucket + 1]) {
+      ++cursor;
+    }
+  }
+  for (size_t bucket = 0; bucket + 1 < ends.size(); ++bucket) {
+    if (cursors[bucket] != ends[bucket + 1]) {
+      mark_dirty(static_cast<int32_t>(bucket));
+    }
+  }
+
+  const bool edge = needVerifying(cluster, ViolationType::kEnclosureEdge);
+  const bool cut_eol = needVerifying(cluster, ViolationType::kCutEOLSpacing);
+  const bool cut_with_routing = edge || cut_eol || needVerifying(cluster, ViolationType::kEnclosure)
+                                || needVerifying(cluster, ViolationType::kEnclosureParallel) || needVerifying(cluster, ViolationType::kMinimumCut);
+  const bool eol = needVerifying(cluster, ViolationType::kEndOfLineSpacing);
+  const bool cut_as_routing = needVerifying(cluster, ViolationType::kOutOfDie) || needVerifying(cluster, ViolationType::kOffGridOrWrongWay);
+  const bool all_cuts = selection.cut && (needVerifying(cluster, ViolationType::kDifferentLayerCutSpacing)
+                                         || needVerifying(cluster, ViolationType::kMaxViaStack));
+  const auto& database_cut_map = DRCDM.getDatabase().get_cut_to_adjacent_routing_map();
+  std::array<uint64_t, 64> adjacent_routing{};
+  uint64_t edge_width_context = 0, seen_cut_eol_upper = 0;
+  bool valid = true;
+  const uint64_t geometry_dirty_routing = selection.routing;
+  forEachLayer(old_cut_layers | cut_layers, [&](int32_t cut_layer) {
+    const auto bit = layerBit(cut_layer);
+    const auto found = database_cut_map.find(cut_layer);
+    if (found == database_cut_map.end() || found->second.empty()) {
+      valid = false;
+      return;
+    }
+    const auto& adjacent = found->second;
+    for (int32_t routing_layer : adjacent) {
+      const auto routing_bit = layerBit(routing_layer);
+      valid &= routing_bit != 0;
+      adjacent_routing[cut_layer] |= routing_bit;
+    }
+    if (cut_as_routing && (selection.cut & bit)) {
+      selection.routing |= layerBit(*std::min_element(adjacent.begin(), adjacent.end()));
+    }
+    if (cut_with_routing && ((selection.cut & bit) || (geometry_dirty_routing & adjacent_routing[cut_layer]))) {
+      selection.cut_with_routing |= bit;
+    }
+    if (edge && ((old_cut_layers ^ cut_layers) & bit)) {
+      edge_width_context |= adjacent_routing[cut_layer];
+    }
+    if (cut_eol) {
+      const auto upper = layerBit(*std::max_element(adjacent.begin(), adjacent.end()));
+      valid &= !(seen_cut_eol_upper & upper);
+      seen_cut_eol_upper |= upper;
+    }
+  });
+  if (!valid) {
+    return {};
+  }
+
+  auto& routing = DRCDM.getDatabase().get_routing_layer_list();
+  if (eol) {
+    forEachLayer(routing_layers, [&](int32_t layer) {
+      if (!std::ranges::any_of(routing[layer].get_end_of_line_spacing_rule_list(), [](const auto& rule) { return rule.has_enclose_cut; })) {
+        return;
+      }
+      const auto& adjacent = DRCDM.getAdjacentCutLayerIdxList(layer);
+      const auto bit = layerBit(*std::min_element(adjacent.begin(), adjacent.end()));
+      if (selection.cut & bit) {
+        selection.routing |= layerBit(layer);
+      }
+      if (selection.routing & layerBit(layer)) {
+        selection.prepare_cut |= bit;
+      }
+    });
+  }
+  selection.prepare_routing = selection.routing;
+  forEachLayer(old_cut_layers | cut_layers, [&](int32_t layer) {
+    const auto bit = layerBit(layer);
+    if (adjacent_routing[layer] & edge_width_context) {
+      selection.cut_with_routing |= bit;
+    }
+    if ((selection.cut_with_routing & bit) && (cut_layers & bit)) {
+      selection.prepare_routing |= adjacent_routing[layer];
+    }
+  });
+  selection.prepare_cut |= selection.cut | selection.cut_with_routing | (all_cuts ? cut_layers : 0);
+  if (edge && selection.cut_with_routing) {
+    forEachLayer(cut_layers, [&](int32_t layer) {
+      if (adjacent_routing[layer] & selection.prepare_routing) {
+        selection.prepare_cut |= layerBit(layer);
+      }
+    });
+  }
+  if ((routing_layers & ~selection.prepare_routing) == 0 && (cut_layers & ~selection.prepare_cut) == 0) {
+    return {};
+  }
+  return selection;
+}
+
+void RuleValidator::buildViolationList(RVCluster& rv_cluster, const ids::VerificationOptions* options, const RVCluster* old,
+                                       const RVLayerSelection* selection)
+{
+  auto* cached = options && options->cluster_cache ? &rv_cluster.createCachedViolations() : nullptr;
+  rv_cluster.setLayerSelection(selection);
+  if (selection) {
+    const auto& previous = *old->getCachedViolations();
+    for (const auto& [layer, violations] : previous.routing) {
+      if (!rv_cluster.checksRoutingLayer(layer)) {
+        cached->routing.emplace_hint(cached->routing.end(), layer, violations);
+      }
+    }
+    for (const auto& [layer, violations] : previous.cut) {
+      if (!rv_cluster.checksCutLayer(layer.first, layer.second)) {
+        cached->cut.emplace_hint(cached->cut.end(), layer, violations);
+      }
+    }
+    if (!selection->cut) {
+      cached->diff_layer_cut = previous.diff_layer_cut;
+      cached->max_via_stack = previous.max_via_stack;
+    }
+  }
+  prepareRVCluster(rv_cluster, options, selection);
+  verifyRVCluster(rv_cluster, cached, selection);
+  rv_cluster.setLayerSelection(nullptr);
 
   // destroy cluster cache after verify
   rv_cluster.get_layer_data().clear();
@@ -556,26 +946,50 @@ void RuleValidator::buildViolationList(RVCluster& rv_cluster)
 }
 
 
-void RuleValidator::prepareRVCluster(RVCluster& rv_cluster)
+void RuleValidator::prepareRVCluster(RVCluster& rv_cluster, const ids::VerificationOptions* options, const RVLayerSelection* selection)
 {
   const std::set<ViolationType>& check_type_set = *rv_cluster.get_drc_check_type_set();
   const bool need_polygon_only = check_type_set.size() == 1 && check_type_set.contains(ViolationType::kMinimumArea);
   const bool need_metal_short = needVerifying(rv_cluster, ViolationType::kMetalShort);
   std::map<int32_t, RVLayerData>& layer_data = rv_cluster.get_layer_data();
   layer_data.clear();
-  MetalShortNetPolysetMap metal_short_metal_polysets;
-  MetalShortObsPolysetMap metal_short_obs_polysets;
-  MetalShortNetPolysetMap metal_short_fixed_polysets;
+  std::map<int32_t, MetalShortInputs> metal_short_inputs;
+  const auto needs_layer_data = [&](const DRCShape* shape) {
+    if (selection && !((shape->get_is_routing() ? selection->prepare_routing : selection->prepare_cut) & layerBit(shape->get_layer_idx()))) {
+      return false;
+    }
+    return !need_polygon_only || !options
+           || ((options->minimum_area_net < 0 || shape->get_net_idx() == options->minimum_area_net)
+               && (!options->minimum_area_layers || options->minimum_area_layers->contains(shape->get_layer_idx())));
+  };
   for (DRCShape* drc_shape : rv_cluster.get_drc_env_shape_list()) {
-    addShapeToLayerData(layer_data, drc_shape, true);
-    if (need_metal_short) {
-      addShapeToMetalShortData(metal_short_metal_polysets, metal_short_obs_polysets, metal_short_fixed_polysets, drc_shape, true);
+    if (needs_layer_data(drc_shape)) {
+      addShapeToLayerData(layer_data, drc_shape, true);
     }
   }
   for (DRCShape* drc_shape : rv_cluster.get_drc_result_shape_list()) {
-    addShapeToLayerData(layer_data, drc_shape, false);
-    if (need_metal_short) {
-      addShapeToMetalShortData(metal_short_metal_polysets, metal_short_obs_polysets, metal_short_fixed_polysets, drc_shape, false);
+    if (needs_layer_data(drc_shape)) {
+      addShapeToLayerData(layer_data, drc_shape, false);
+    }
+  }
+
+  if (need_metal_short && std::ranges::any_of(layer_data, [](const auto& entry) { return entry.second.has_obs_shapes; })) {
+    const auto& results = rv_cluster.get_drc_result_shape_list();
+    for (const auto* shapes : {&rv_cluster.get_drc_env_shape_list(), &results}) {
+      for (const DRCShape* shape : *shapes) {
+        if (!shape->get_is_routing() || !needs_layer_data(shape)) {
+          continue;
+        }
+        const auto& layer = layer_data.at(shape->get_layer_idx());
+        if (!layer.has_obs_shapes) {
+          continue;
+        }
+        if (shape->get_is_obs()) {
+          metal_short_inputs[shape->get_layer_idx()].obs_rects.push_back(DRCUTIL.convertToGTLRectInt(shape->get_rect()));
+        } else if (layer.nets.at(shape->get_net_idx()).has_obs) {
+          metal_short_inputs[shape->get_layer_idx()].mixed_metal[shape->get_net_idx()] += DRCUTIL.convertToGTLRectInt(shape->get_rect());
+        }
+      }
     }
   }
 
@@ -590,96 +1004,89 @@ void RuleValidator::prepareRVCluster(RVCluster& rv_cluster)
     std::vector<std::pair<GTLRectInt, int32_t>> env_rect_rtree_inputs;
     env_rect_rtree_inputs.reserve(env_rect_count);
     for (auto& [net_idx, routing_net] : rv_layer_data.nets) {
-      prepareRoutingNet(net_idx, routing_net, rv_layer_data, env_rect_rtree_inputs, need_polygon_only);
+      prepareRoutingNet(net_idx, routing_net, rv_layer_data, env_rect_rtree_inputs, need_polygon_only, need_metal_short);
     }
     if (!need_polygon_only) {
       buildLayerSpatialIndexes(rv_layer_data, env_rect_rtree_inputs);
     }
-    if (need_metal_short) {
-      buildMetalShortSpatialIndexes(layer_entry.first, rv_layer_data, metal_short_metal_polysets, metal_short_obs_polysets, metal_short_fixed_polysets);
+    if (auto inputs = metal_short_inputs.find(layer_entry.first); inputs != metal_short_inputs.end()) {
+      buildMetalShortSpatialIndexes(rv_layer_data, inputs->second);
     }
   }
 }
 
-void RuleValidator::verifyRVCluster(RVCluster& rv_cluster)
+void RuleValidator::verifyRVCluster(RVCluster& rv_cluster, CachedViolations* cached, const RVLayerSelection* selection)
 {
-  if (needVerifying(rv_cluster, ViolationType::kAdjacentCutSpacing)) {
-    verifyAdjacentCutSpacing(rv_cluster);
+  using Rule = std::pair<ViolationType, void (RuleValidator::*)(RVCluster&)>;
+  static constexpr Rule routing_rules[] = {{ViolationType::kCornerFillSpacing, &RuleValidator::verifyCornerFillSpacing},
+                                           {ViolationType::kCornerSpacing, &RuleValidator::verifyCornerSpacing},
+                                           {ViolationType::kEndOfLineSpacing, &RuleValidator::verifyEndOfLineSpacing},
+                                           {ViolationType::kFloatingPatch, &RuleValidator::verifyFloatingPatch},
+                                           {ViolationType::kJogToJogSpacing, &RuleValidator::verifyJogToJogSpacing},
+                                           {ViolationType::kMaximumWidth, &RuleValidator::verifyMaximumWidth},
+                                           {ViolationType::kMetalShort, &RuleValidator::verifyMetalShort},
+                                           {ViolationType::kMinHole, &RuleValidator::verifyMinHole},
+                                           {ViolationType::kMinimumArea, &RuleValidator::verifyMinimumArea},
+                                           {ViolationType::kMinimumWidth, &RuleValidator::verifyMinimumWidth},
+                                           {ViolationType::kMinStep, &RuleValidator::verifyMinStep},
+                                           {ViolationType::kNonsufficientMetalOverlap, &RuleValidator::verifyNonsufficientMetalOverlap},
+                                           {ViolationType::kNotchSpacing, &RuleValidator::verifyNotchSpacing},
+                                           {ViolationType::kOffGridOrWrongWay, &RuleValidator::verifyOffGridOrWrongWay},
+                                           {ViolationType::kOutOfDie, &RuleValidator::verifyOutOfDie},
+                                           {ViolationType::kParallelRunLengthSpacing, &RuleValidator::verifyParallelRunLengthSpacing}};
+  static constexpr Rule cut_rules[] = {{ViolationType::kAdjacentCutSpacing, &RuleValidator::verifyAdjacentCutSpacing},
+                                       {ViolationType::kCutShort, &RuleValidator::verifyCutShort},
+                                       {ViolationType::kSameLayerCutSpacing, &RuleValidator::verifySameLayerCutSpacing}};
+  static constexpr Rule cut_with_routing_rules[] = {{ViolationType::kCutEOLSpacing, &RuleValidator::verifyCutEOLSpacing},
+                                                    {ViolationType::kEnclosure, &RuleValidator::verifyEnclosure},
+                                                    {ViolationType::kEnclosureEdge, &RuleValidator::verifyEnclosureEdge},
+                                                    {ViolationType::kEnclosureParallel, &RuleValidator::verifyEnclosureParallel},
+                                                    {ViolationType::kMinimumCut, &RuleValidator::verifyMinimumCut}};
+  const auto run = [&](Rule rule) {
+    if (needVerifying(rv_cluster, rule.first)) {
+      (this->*rule.second)(rv_cluster);
+    }
+  };
+  auto& violations = rv_cluster.get_violation_list();
+  if (!selection || selection->routing) {
+    for (Rule rule : routing_rules) {
+      run(rule);
+    }
+    if (cached) {
+      for (auto& violation : violations) {
+        cached->routing[violation.get_layer_idx()].push_back(std::move(violation));
+      }
+      violations.clear();
+    }
   }
-  if (needVerifying(rv_cluster, ViolationType::kCornerFillSpacing)) {
-    verifyCornerFillSpacing(rv_cluster);
+  if (!selection || selection->cut) {
+    for (Rule rule : cut_rules) {
+      run(rule);
+    }
+    run({ViolationType::kDifferentLayerCutSpacing, &RuleValidator::verifyDifferentLayerCutSpacing});
+    if (cached) {
+      cached->diff_layer_cut = std::exchange(violations, {});
+    }
+    run({ViolationType::kMaxViaStack, &RuleValidator::verifyMaxViaStack});
+    if (cached) {
+      cached->max_via_stack = std::exchange(violations, {});
+    }
   }
-  if (needVerifying(rv_cluster, ViolationType::kCornerSpacing)) {
-    verifyCornerSpacing(rv_cluster);
+  if (!selection || selection->cut_with_routing) {
+    for (Rule rule : cut_with_routing_rules) {
+      run(rule);
+    }
   }
-  if (needVerifying(rv_cluster, ViolationType::kCutEOLSpacing)) {
-    verifyCutEOLSpacing(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kCutShort)) {
-    verifyCutShort(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kDifferentLayerCutSpacing)) {
-    verifyDifferentLayerCutSpacing(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kEnclosure)) {
-    verifyEnclosure(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kEnclosureEdge)) {
-    verifyEnclosureEdge(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kEnclosureParallel)) {
-    verifyEnclosureParallel(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kEndOfLineSpacing)) {
-    verifyEndOfLineSpacing(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kFloatingPatch)) {
-    verifyFloatingPatch(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kJogToJogSpacing)) {
-    verifyJogToJogSpacing(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMaximumWidth)) {
-    verifyMaximumWidth(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMaxViaStack)) {
-    verifyMaxViaStack(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMetalShort)) {
-    verifyMetalShort(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMinHole)) {
-    verifyMinHole(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMinimumArea)) {
-    verifyMinimumArea(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMinimumCut)) {
-    verifyMinimumCut(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMinimumWidth)) {
-    verifyMinimumWidth(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kMinStep)) {
-    verifyMinStep(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kNonsufficientMetalOverlap)) {
-    verifyNonsufficientMetalOverlap(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kNotchSpacing)) {
-    verifyNotchSpacing(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kOffGridOrWrongWay)) {
-    verifyOffGridOrWrongWay(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kOutOfDie)) {
-    verifyOutOfDie(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kParallelRunLengthSpacing)) {
-    verifyParallelRunLengthSpacing(rv_cluster);
-  }
-  if (needVerifying(rv_cluster, ViolationType::kSameLayerCutSpacing)) {
-    verifySameLayerCutSpacing(rv_cluster);
+  if (cached) {
+    const auto append = [&](const auto& bucket) { violations.insert(violations.end(), bucket.begin(), bucket.end()); };
+    for (const auto& [layer, bucket] : cached->routing) {
+      append(bucket);
+    }
+    for (const auto& [layer, bucket] : cached->cut) {
+      append(bucket);
+    }
+    append(cached->diff_layer_cut);
+    append(cached->max_via_stack);
   }
 }
 

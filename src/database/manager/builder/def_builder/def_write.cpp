@@ -1350,7 +1350,7 @@ int32_t DefWrite::write_lef_macro_pins()
     }
 
     /// PORT
-    {
+    if (!idb_pin->get_port_box_list().empty()) {
       writestr("%s%sPORT\n", _spacer, _spacer);
 
       for (auto* layer_shape : idb_pin->get_port_box_list()) {

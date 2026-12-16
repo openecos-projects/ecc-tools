@@ -299,6 +299,24 @@ LibertyCell ReadLiberty::readCell(idb::LibCell* lib_cell)
     }
   }
 
+  for (const auto& sequential : lib_cell->get_sequentials()) {
+    LibertySequentialGroup group;
+    group.is_latch = sequential.is_latch;
+    group.state_variables = sequential.state_variables;
+    for (const auto& [name, value] : sequential.attributes) {
+      if (name == "clocked_on" || name == "clocked_on_also" || name == "next_state" || name == "data_in" || name == "enable"
+          || name == "enable_also" || name == "clear" || name == "preset" || name == "power_down_function") {
+        LogicExpression expression = readLogicExpression(value);
+        if (!expression.get_is_empty()) {
+          group.expressions.emplace(name, std::move(expression));
+          continue;
+        }
+      }
+      group.raw_attributes.emplace(name, value);
+    }
+    timing_cell.get_sequential_groups().push_back(std::move(group));
+  }
+
   readCellInfo(timing_cell);
   return timing_cell;
 }

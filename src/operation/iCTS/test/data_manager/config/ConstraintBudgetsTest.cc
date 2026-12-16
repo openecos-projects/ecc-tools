@@ -22,12 +22,13 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ConstraintBudgets.hh"
+#include "constraints/TimingConstraints.hh"
 #include "data_manager/config/Config.hh"
 #include "gtest/gtest.h"
-#include "timing/TimingConstraints.hh"
 
 namespace icts_test {
 namespace {
@@ -37,6 +38,12 @@ auto limits(double fanout, double transition, double cap) -> std::vector<icts::S
   return {{.rule = icts::SdcElectricalRule::kFanout, .object_name = "top", .value = fanout},
           {.rule = icts::SdcElectricalRule::kTransition, .object_name = "top", .value = transition},
           {.rule = icts::SdcElectricalRule::kCapacitance, .object_name = "top", .value = cap}};
+}
+
+auto clockTransition(std::string name, double value, icts::SdcTransition transition = icts::SdcTransition::kBoth, bool min = true, bool max = true)
+    -> icts::SdcClockTransition
+{
+  return {.clocks = {{.kind = icts::SdcObjectKind::kClock, .name = std::move(name)}}, .value_ns = value, .transition = transition, .min = min, .max = max};
 }
 
 TEST(ConstraintBudgetsTest, NativeDesignRulesOverrideBothTighterAndLooserConfiguration)
@@ -136,6 +143,60 @@ TEST(ConstraintBudgetsTest, ResetDropsConstraintProvenance)
   EXPECT_FALSE(config.has_sdc_max_transition());
   EXPECT_FALSE(config.has_sdc_max_cap());
   EXPECT_EQ(config.get_max_fanout(), 32U);
+}
+
+TEST(ConstraintBudgetsTest, ConsistentNativeClockTransitionBecomesPerClockBudget)
+{
+  icts::Config config;
+  config.set_max_buf_tran(0.5);
+  config.set_max_sink_tran(0.5);
+  const auto rows = icts::ApplyClockTransitionBudgets({clockTransition("clk_sys", 0.2)}, config);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_TRUE(rows.front().from_sdc);
+  EXPECT_FALSE(rows.front().rejected);
+  const auto budget = config.get_sdc_clock_transition_ns("clk_sys");
+  if (!budget.has_value()) {
+    FAIL() << "Expected clk_sys transition budget.";
+  }
+  EXPECT_DOUBLE_EQ(*budget, 0.2);
+  EXPECT_DOUBLE_EQ(config.get_max_buf_tran(), 0.5);
+  EXPECT_DOUBLE_EQ(config.get_max_sink_tran(), 0.5);
+}
+
+TEST(ConstraintBudgetsTest, EdgeSpecificOrConflictingClockTransitionIsNotWidened)
+{
+  for (const auto& transitions : {std::vector<icts::SdcClockTransition>{clockTransition("clk_sys", 0.2, icts::SdcTransition::kRise)},
+                                  std::vector<icts::SdcClockTransition>{clockTransition("clk_sys", 0.2, icts::SdcTransition::kRise),
+                                                                        clockTransition("clk_sys", 0.3, icts::SdcTransition::kFall)}}) {
+    icts::Config config;
+    const auto rows = icts::ApplyClockTransitionBudgets(transitions, config);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_FALSE(rows.front().from_sdc);
+    EXPECT_TRUE(rows.front().rejected);
+    EXPECT_FALSE(config.has_sdc_clock_transition("clk_sys"));
+  }
+}
+
+TEST(ConstraintBudgetsTest, MatchingRiseAndFallClockTransitionIsUsable)
+{
+  icts::Config config;
+  const auto rows = icts::ApplyClockTransitionBudgets(
+      {clockTransition("clk_sys", 0.2, icts::SdcTransition::kRise), clockTransition("clk_sys", 0.2, icts::SdcTransition::kFall)}, config);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_TRUE(rows.front().from_sdc);
+  const auto budget = config.get_sdc_clock_transition_ns("clk_sys");
+  if (!budget.has_value()) {
+    FAIL() << "Expected clk_sys transition budget.";
+  }
+  EXPECT_DOUBLE_EQ(*budget, 0.2);
+}
+
+TEST(ConstraintBudgetsTest, MinOnlyClockTransitionDoesNotBecomeMaxBudget)
+{
+  icts::Config config;
+  const auto rows = icts::ApplyClockTransitionBudgets({clockTransition("clk_sys", 0.2, icts::SdcTransition::kBoth, true, false)}, config);
+  EXPECT_TRUE(rows.empty());
+  EXPECT_FALSE(config.has_sdc_clock_transition("clk_sys"));
 }
 
 }  // namespace

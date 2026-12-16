@@ -103,46 +103,92 @@ void copyArcTables(TimingArc& arc, LibertyArcData& result)
 }
 
 // Flattened form of a Liberty logic expression, for signature comparison.
-std::string expressionSignature(const LogicExpression& expression)
+std::string expressionSignature(
+    const LogicExpression& expression,
+    const std::map<std::string, std::string>& state_aliases = {})
 {
   std::string result;
-  for (const auto& term : expression.get_term_list())
-    result += ":" + std::to_string(static_cast<int>(term.get_operation_type())) + ":" + term.get_port_name();
+  for (const auto& term : expression.get_term_list()) {
+    const auto alias = state_aliases.find(term.get_port_name());
+    const std::string& name = alias == state_aliases.end() ? term.get_port_name() : alias->second;
+    result += ":" + std::to_string(static_cast<int>(term.get_operation_type())) + ":" + name;
+  }
   return result;
 }
 
 // Logic signature shared by interchangeable masters: output functions and
-// their tri-state enables, pin directions and arc kinds. Macros, sequential
-// cells and cells without an output function stay singletons; this interface
-// cannot prove equivalence of state or reset behavior.
+// their tri-state enables, sequential state equations (canonicalized over
+// internal state-variable names), pin directions and arc kinds. Macros, clock
+// gates, and sequential cells without complete ff/latch state equations stay
+// singletons.
 std::optional<std::string> logicSignature(const LibertyCellData& cell, const LibertyLibrary& library)
 {
   const auto liberty = library.get_cell_map().find(cell.name);
-  if (cell.is_macro || cell.is_sequential || liberty == library.get_cell_map().end())
+  if (cell.is_macro || liberty == library.get_cell_map().end() || liberty->second.get_is_clock_gating())
     return std::nullopt;
+  std::map<std::string, std::string> state_aliases;
+  std::string sequential_signature;
+  if (cell.is_sequential) {
+    const auto& groups = liberty->second.get_sequential_groups();
+    if (groups.empty())
+      return std::nullopt;
+    for (std::size_t group_index = 0; group_index < groups.size(); ++group_index) {
+      const auto& group = groups[group_index];
+      if (group.state_variables.empty())
+        return std::nullopt;
+      for (std::size_t var_index = 0; var_index < group.state_variables.size(); ++var_index) {
+        const auto& var = group.state_variables[var_index];
+        if (var.empty() || liberty->second.get_port_map().count(var) != 0
+            || !state_aliases.emplace(var, "\x01" + std::to_string(group_index) + ":" + std::to_string(var_index)).second)
+          return std::nullopt;
+      }
+    }
+    for (const auto& group : groups) {
+      if (group.is_latch) {
+        if (group.expressions.count("enable") == 0 || group.expressions.count("data_in") == 0)
+          return std::nullopt;
+      } else {
+        if (group.expressions.count("clocked_on") == 0 || group.expressions.count("next_state") == 0)
+          return std::nullopt;
+      }
+      sequential_signature += "|seq:" + std::to_string(group.is_latch) + ":" + std::to_string(group.state_variables.size());
+      for (const auto& [name, expr] : group.expressions)
+        sequential_signature += "|sexpr:" + name + expressionSignature(expr, state_aliases);
+      for (const auto& [name, value] : group.raw_attributes)
+        sequential_signature += "|sattr:" + name + ":" + value;
+    }
+  } else if (!liberty->second.get_sequential_groups().empty()) {
+    return std::nullopt;
+  }
   std::string signature;
   for (const auto& [name, port] : liberty->second.get_port_map()) {
     if (!port.get_is_output())
       continue;
     if (port.get_function_expression().get_is_empty())
       return std::nullopt;
-    signature += "|function:" + name + expressionSignature(port.get_function_expression());
+    signature += "|function:" + name + expressionSignature(port.get_function_expression(), state_aliases);
     // Output enable is part of what the cell computes: masters agreeing on the
     // data function but disabling on opposite conditions are not substitutes,
     // and a plain driver is not a substitute for a tri-state one.
     const auto& enable = port.get_three_state_expression();
     if (!enable.get_is_empty())
-      signature += "|three_state:" + name + expressionSignature(enable);
+      signature += "|three_state:" + name + expressionSignature(enable, state_aliases);
   }
   if (signature.empty())
     return std::nullopt;
+  signature += sequential_signature;
   for (const auto& port : cell.ports) {
     signature += "|" + port.name + ":" + std::to_string(port.is_input) + std::to_string(port.is_output) + std::to_string(port.is_clock);
   }
+  std::vector<std::string> arc_tokens;
+  arc_tokens.reserve(cell.arcs.size());
   for (const auto& arc : cell.arcs) {
-    signature += "|" + arc.source_port + ":" + arc.sink_port + ":" + std::to_string(arc.sense) + ":" + std::to_string(arc.trigger) + ":"
-                 + std::to_string(arc.check_type);
+    arc_tokens.push_back(arc.source_port + ":" + arc.sink_port + ":" + std::to_string(arc.sense) + ":" + std::to_string(arc.trigger) + ":"
+                         + std::to_string(arc.check_type));
   }
+  std::sort(arc_tokens.begin(), arc_tokens.end());
+  for (const auto& token : arc_tokens)
+    signature += "|" + token;
   return signature;
 }
 

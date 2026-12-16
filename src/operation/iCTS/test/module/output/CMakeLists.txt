@@ -5,5 +5,5 @@ icts_add_test_executable(
     ${ICTS_TEST}/module/output/OutputTest.cc
   LIBS
     icts_source_module_output
-    icts_source_module_output_qor
+    icts_source_module_output_report
 )

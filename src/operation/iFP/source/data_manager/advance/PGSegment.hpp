@@ -44,6 +44,7 @@ class PGSegment
   bool is_rail_repair() const { return _rail_repair; }
   bool is_macro_gap_stripe() const { return _macro_gap_stripe; }
   bool is_macro_pin_via() const { return _macro_pin_via; }
+  bool is_followpin_via() const { return _followpin_via; }
 
   // const getter
   const std::string& get_net_name() const { return _net_name; }
@@ -80,6 +81,7 @@ class PGSegment
   void mark_rail_repair() { _rail_repair = true; }
   void mark_macro_gap_stripe() { _macro_gap_stripe = true; }
   void mark_macro_pin_via() { _macro_pin_via = true; }
+  void mark_followpin_via() { _followpin_via = true; }
 
   // function
   bool is_line() const { return _type != PGSegmentType::kNone && _type != PGSegmentType::kVia; }
@@ -108,6 +110,7 @@ class PGSegment
   bool _rail_repair = false;
   bool _macro_gap_stripe = false;
   bool _macro_pin_via = false;
+  bool _followpin_via = false;
 };
 
 }  // namespace ifp

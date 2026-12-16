@@ -63,6 +63,16 @@ jobs:
           cmake --build build --target test_ipw_supply_power iemir_supply_current_test iemir_ir_em_test liberty_statement_terminator_test --parallel 2
           ctest --test-dir build -R '^(ipw_supply_power|iemir_supply_current_test|iemir_ir_em_test|liberty_statement_terminator_test)$' --output-on-failure --no-tests=error
 
+      - name: Run iCTS regressions
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          cmake --build build --target \
+            icts_test_data_manager_config icts_test_data_manager_design \
+            icts_test_data_manager_adapter_fast_sta icts_test_data_manager_lifecycle \
+            UnifiedClusterTest UnifiedOptTest icts_test_module_synthesis icts_test_module_output --parallel 2
+          ctest --test-dir build -R '^(icts_test_data_manager_(config|design|adapter_fast_sta|lifecycle)|Unified(Cluster|Opt)Test|icts_test_module_(synthesis|output))$' --output-on-failure --no-tests=error
+
       - name: Upload repaired wheel
         uses: actions/upload-artifact@v4
         with:

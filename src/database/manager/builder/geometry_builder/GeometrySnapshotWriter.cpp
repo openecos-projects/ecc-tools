@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -13,11 +14,18 @@
 #include <vector>
 
 #include "ClockTreeSchema.h"
+#include "GeometryDisplayWriter.h"
 #include "GeometrySnapshotSchema.h"
 #include "json.hpp"
 
 namespace ecc::geometry {
 namespace {
+
+bool isGeometryTextShadowEnabled()
+{
+  const char* value = std::getenv("ECC_GEOMETRY_EXPORT_TEXT");
+  return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
 
 struct SnapshotManifestPaths
 {
@@ -78,7 +86,7 @@ bool write_file_bytes(const std::filesystem::path& path, const std::vector<char>
   return static_cast<bool>(file);
 }
 
-bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
+bool write_legacy_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
 {
   nlohmann::json drc;
   drc["number"] = 0;
@@ -113,6 +121,39 @@ bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribu
   }
   file << nlohmann::json{{"drc", std::move(drc)}}.dump() << '\n';
   return static_cast<bool>(file);
+}
+
+bool write_drc_file(const std::filesystem::path& path, const GeometryDrcDistribution& distribution)
+try {
+  if (isGeometryTextShadowEnabled()) {
+    auto text_path = path;
+    text_path.replace_extension(".json");
+    if (!write_legacy_drc_file(text_path, distribution))
+      return false;
+  }
+  GeometryDisplayWriter writer(path, {{"kind", "drc"}, {"key", "drc"}, {"label", "DRC violations"}},
+                               GeometryDisplayWriter::Encoding::kRecords);
+  for (const auto& [type, layers] : distribution) {
+    for (const auto& [layer, violations] : layers) {
+      for (const auto& violation : violations) {
+        nlohmann::json entry = {{"type", type},
+                                {"layer", layer},
+                                {"llx", violation.bbox.lx},
+                                {"lly", violation.bbox.ly},
+                                {"urx", violation.bbox.hx},
+                                {"ury", violation.bbox.hy},
+                                {"net", violation.nets},
+                                {"inst", violation.instances}};
+        if (violation.required_size)
+          entry["required_size"] = *violation.required_size;
+        writer.record(entry);
+      }
+    }
+  }
+  writer.finish();
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool file_bytes_equal(const std::filesystem::path& path, const std::vector<char>& bytes)
@@ -545,68 +586,156 @@ bool write_grid_metadata_file(const std::filesystem::path& path, std::span<const
 }
 
 bool write_connectivity_metadata_file(const std::filesystem::path& path, std::span<const GeometryConnectivityMetadata> connectivity)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
+try {
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "net\tkind\tendpoint_type\tinstance\tpin\tmaster\n";
   }
 
-  file << "net\tkind\tendpoint_type\tinstance\tpin\tmaster\n";
+  GeometryDisplayWriter binary(path, {{"kind", "connectivity"}, {"key", "connectivity"}, {"label", "connectivity"}},
+                               GeometryDisplayWriter::Encoding::kRecords);
   for (const GeometryConnectivityMetadata& endpoint : connectivity) {
-    file << sanitize_layer_text(endpoint.net_name, "") << '\t' << sanitize_layer_text(endpoint.net_kind, "other") << '\t'
-         << sanitize_layer_text(endpoint.endpoint_type, "unknown") << '\t' << sanitize_layer_text(endpoint.instance_name, "") << '\t'
-         << sanitize_layer_text(endpoint.pin_name, "") << '\t' << sanitize_layer_text(endpoint.master_name, "") << '\n';
+    binary.record({{"net_name", endpoint.net_name},
+                   {"net_kind", endpoint.net_kind},
+                   {"endpoint_type", endpoint.endpoint_type},
+                   {"instance_name", endpoint.instance_name},
+                   {"pin_name", endpoint.pin_name},
+                   {"master_name", endpoint.master_name}});
+    if (emit_text) {
+      file << sanitize_layer_text(endpoint.net_name, "") << '\t' << sanitize_layer_text(endpoint.net_kind, "other") << '\t'
+           << sanitize_layer_text(endpoint.endpoint_type, "unknown") << '\t' << sanitize_layer_text(endpoint.instance_name, "") << '\t'
+           << sanitize_layer_text(endpoint.pin_name, "") << '\t' << sanitize_layer_text(endpoint.master_name, "") << '\n';
+    }
   }
 
-  return static_cast<bool>(file);
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
+  binary.finish();
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool write_net_metadata_file(const std::filesystem::path& path, std::span<const GeometryNetMetadata> nets)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
+try {
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "name\tkind\n";
   }
 
-  file << "name\tkind\n";
+  GeometryDisplayWriter binary(path, {{"kind", "net"}, {"key", "net"}, {"label", "net"}}, GeometryDisplayWriter::Encoding::kRecords);
   for (const GeometryNetMetadata& net : nets) {
-    file << sanitize_layer_text(net.name, "") << '\t' << sanitize_layer_text(net.kind, "other") << '\n';
+    binary.record({{"name", net.name}, {"kind", net.kind}});
+    if (emit_text) {
+      file << sanitize_layer_text(net.name, "") << '\t' << sanitize_layer_text(net.kind, "other") << '\n';
+    }
   }
 
-  return static_cast<bool>(file);
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
+  binary.finish();
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool write_bus_metadata_file(const std::filesystem::path& path, std::span<const GeometryBusMetadata> buses)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
+try {
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins\n";
   }
 
-  file << "name\ttype\tleft\tright\tnet_count\tpin_count\tnets\tpins\n";
+  GeometryDisplayWriter binary(path, {{"kind", "bus"}, {"key", "bus"}, {"label", "bus"}}, GeometryDisplayWriter::Encoding::kRecords);
   for (const GeometryBusMetadata& bus : buses) {
-    file << sanitize_layer_text(bus.name, "") << '\t' << sanitize_layer_text(bus.bus_type, "unknown") << '\t' << bus.left << '\t'
-         << bus.right << '\t' << bus.net_count << '\t' << bus.pin_count << '\t' << join_metadata_names(bus.net_names) << '\t'
-         << join_metadata_names(bus.pin_names) << '\n';
+    binary.record({{"name", bus.name},
+                   {"bus_type", bus.bus_type},
+                   {"left", bus.left},
+                   {"right", bus.right},
+                   {"net_count", bus.net_count},
+                   {"pin_count", bus.pin_count},
+                   {"net_names", bus.net_names},
+                   {"pin_names", bus.pin_names}});
+    if (emit_text) {
+      file << sanitize_layer_text(bus.name, "") << '\t' << sanitize_layer_text(bus.bus_type, "unknown") << '\t' << bus.left << '\t'
+           << bus.right << '\t' << bus.net_count << '\t' << bus.pin_count << '\t' << join_metadata_names(bus.net_names) << '\t'
+           << join_metadata_names(bus.pin_names) << '\n';
+    }
   }
 
-  return static_cast<bool>(file);
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
+  binary.finish();
+  return true;
+} catch (...) {
+  return false;
 }
 
 bool write_group_metadata_file(const std::filesystem::path& path, std::span<const GeometryGroupMetadata> groups)
-{
-  std::ofstream file(path);
-  if (!file) {
-    return false;
+try {
+  const bool emit_text = isGeometryTextShadowEnabled();
+  std::ofstream file;
+  if (emit_text) {
+    auto text_path = path;
+    text_path.replace_extension(".txt");
+    file.open(text_path);
+    if (!file) {
+      return false;
+    }
+    file << "name\tregion\tinstance_count\tinstances\n";
   }
 
-  file << "name\tregion\tinstance_count\tinstances\n";
+  GeometryDisplayWriter binary(path, {{"kind", "group"}, {"key", "group"}, {"label", "group"}}, GeometryDisplayWriter::Encoding::kRecords);
   for (const GeometryGroupMetadata& group : groups) {
-    file << sanitize_layer_text(group.name, "") << '\t' << sanitize_layer_text(group.region_name, "") << '\t' << group.instance_count
-         << '\t' << join_metadata_names(group.instance_names) << '\n';
+    binary.record({{"name", group.name},
+                   {"region_name", group.region_name},
+                   {"instance_count", group.instance_count},
+                   {"instance_names", group.instance_names}});
+    if (emit_text) {
+      file << sanitize_layer_text(group.name, "") << '\t' << sanitize_layer_text(group.region_name, "") << '\t' << group.instance_count
+           << '\t' << join_metadata_names(group.instance_names) << '\n';
+    }
   }
 
-  return static_cast<bool>(file);
+  if (emit_text) {
+    file.close();
+    if (!file)
+      return false;
+  }
+  binary.finish();
+  return true;
+} catch (...) {
+  return false;
 }
 
 std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
@@ -635,7 +764,7 @@ std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
 }  // namespace
 
 SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const SnapshotWriteOptions& options) const
-{
+try {
   SnapshotWriteResult result;
   result.shape_count = static_cast<uint64_t>(store.records().size());
   result.owner_count = static_cast<uint64_t>(store.owners().size());
@@ -655,6 +784,20 @@ SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const Sn
   if (result.epoch == 0) {
     return result;
   }
+
+  // Only a published manifest can reference this newly allocated epoch.
+  struct UnpublishedEpoch
+  {
+    const std::filesystem::path& path;
+    bool published = false;
+    ~UnpublishedEpoch()
+    {
+      if (!published) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+      }
+    }
+  } epoch{epoch_dir};
 
   result.dirty_lod_tile_count = static_cast<uint64_t>(store.dirty_lod_tile_count());
   store.rebuild_dirty_lod_tiles();
@@ -749,12 +892,12 @@ SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const Sn
   paths.masters = (std::filesystem::path(file_prefix) / "geometry.masters.txt").generic_string();
   paths.vias = (std::filesystem::path(file_prefix) / "geometry.vias.txt").generic_string();
   paths.grids = (std::filesystem::path(file_prefix) / "geometry.grids.txt").generic_string();
-  paths.connectivity = (std::filesystem::path(file_prefix) / "geometry.connectivity.txt").generic_string();
-  paths.nets = (std::filesystem::path(file_prefix) / "geometry.nets.txt").generic_string();
-  paths.buses = (std::filesystem::path(file_prefix) / "geometry.buses.txt").generic_string();
-  paths.groups = (std::filesystem::path(file_prefix) / "geometry.groups.txt").generic_string();
+  paths.connectivity = (std::filesystem::path(file_prefix) / "geometry.connectivity.gdisplay").generic_string();
+  paths.nets = (std::filesystem::path(file_prefix) / "geometry.nets.gdisplay").generic_string();
+  paths.buses = (std::filesystem::path(file_prefix) / "geometry.buses.gdisplay").generic_string();
+  paths.groups = (std::filesystem::path(file_prefix) / "geometry.groups.gdisplay").generic_string();
   if (options.drc) {
-    paths.drc = (std::filesystem::path(file_prefix) / "geometry.drc.json").generic_string();
+    paths.drc = (std::filesystem::path(file_prefix) / "geometry.drc.gdisplay").generic_string();
   }
   bool wrote_clock_tree = true;
   if (options.clock_tree) {
@@ -807,8 +950,11 @@ SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const Sn
                            && wrote_connectivity && wrote_nets && wrote_buses && wrote_groups && wrote_drc && wrote_clock_tree;
   const bool wrote_manifest = wrote_files && publish_manifest(options.output_dir, result, paths, options);
 
-  result.ok = wrote_files && wrote_manifest;
+  epoch.published = wrote_manifest;
+  result.ok = wrote_manifest;
   return result;
+} catch (...) {
+  return {};
 }
 
 }  // namespace ecc::geometry

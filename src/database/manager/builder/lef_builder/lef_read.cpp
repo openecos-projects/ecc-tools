@@ -81,7 +81,7 @@ bool LefRead::createDb(const char* file_name)
   // lefrSetArrayEndCbk(arrayEndCB);
   // lefrSetBusBitCharsCbk(busBitCharsCB);
   // lefrSetCaseSensitiveCbk(caseSensCB);
-  // lefrSetClearanceMeasureCbk(clearanceCB);
+  lefrSetClearanceMeasureCbk(clearanceCB);
   // lefrSetDividerCharCbk(dividerCB);
   // lefrSetNoWireExtensionCbk(noWireExtCB);
   // lefrSetNoiseMarginCbk(noiseMarCB);
@@ -158,6 +158,22 @@ bool LefRead::createDb(const char* file_name)
     return false;
 
   return true;
+}
+
+int LefRead::clearanceCB(lefrCallbackType_e c, const char* measure, lefiUserData data)
+{
+  auto* reader = static_cast<LefRead*>(data);
+  if (reader == nullptr || !reader->check_type(c) || measure == nullptr)
+    return kDbFail;
+  const std::string value(measure);
+  auto* layout = reader->get_service()->get_layout();
+  if (value == "MAXXY")
+    layout->set_clearance_measure(IdbClearanceMeasure::kMaxXY);
+  else if (value == "EUCLIDEAN")
+    layout->set_clearance_measure(IdbClearanceMeasure::kEuclidean);
+  else
+    return kDbFail;
+  return kDbSuccess;
 }
 
 int LefRead::manufacturingCB(lefrCallbackType_e c, double lef_num, lefiUserData data)

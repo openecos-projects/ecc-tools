@@ -23,26 +23,14 @@
 #include "init_egr.h"
 #include "init_idb.h"
 #include "map_layout_writer.h"
-#include "wirelength_lut.h"
-
 #include "utility/logger/Logger.hpp"
+#include "wirelength_lut.h"
 namespace ieval {
 
 #define EVAL_INIT_EGR_INST (ieval::InitEGR::getInst())
 #define EVAL_INIT_IDB_INST (ieval::InitIDB::getInst())
 
 CongestionEval* CongestionEval::_congestion_eval = nullptr;
-
-namespace {
-void writeEGRLayoutCsv(const std::string& rt_dir_path, const std::string& map_dir, const std::vector<std::vector<double>>& matrix)
-{
-  if (matrix.empty() || matrix.front().empty()) {
-    return;
-  }
-  ieval::writeEGRLayoutCsv(map_dir, rt_dir_path + "/early_router/gcell.info", static_cast<int32_t>(matrix.front().size()),
-                          static_cast<int32_t>(matrix.size()));
-}
-}  // namespace
 
 CongestionEval::CongestionEval()
 {
@@ -264,7 +252,7 @@ string CongestionEval::evalEGR(string rt_dir_path, string egr_type, string outpu
     out_file << "\n";
   }
   out_file.close();
-  writeEGRLayoutCsv(rt_dir_path, map_dir, sum_matrix);
+  writeEGRMapDisplay(output_path, rt_dir_path + "/early_router/gcell.info", sum_matrix);
 
   return output_path;
 }
@@ -362,7 +350,9 @@ string CongestionEval::evalRUDY(CongestionNets nets, CongestionRegion region, in
   }
 
   csv_file.close();
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy)) {
+    writeMapDisplay(output_path, density_grid, true);
+  }
 
   return getAbsoluteFilePath(output_path);
 }
@@ -483,7 +473,9 @@ string CongestionEval::evalLUTRUDY(CongestionNets nets, CongestionRegion region,
   }
 
   csv_file.close();
-  writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy);
+  if (writeMapLayoutCsv(map_dir, grid_cols, grid_rows, grid_size, region.lx, region.ly, region.ux, region.uy)) {
+    writeMapDisplay(output_path, density_grid, true);
+  }
 
   return getAbsoluteFilePath(output_path);
 }
@@ -644,7 +636,6 @@ int32_t CongestionEval::evalMaxOverflow(string stage, string rt_dir_path, string
     return -1;
   }
   std::string file_path_str = dmInst->get_config().get_feature_path() + "/egr_congestion_map/" + file_name;
-
 
   std::ifstream file(file_path_str);
   if (!file.is_open()) {

@@ -25,15 +25,24 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include "spatial/Point.hh"
+#include "constraints/ElectricalLimits.hh"
+#include "design/CellPlacement.hh"
+#include "geometry/Point.hh"
+#include "wire/ClockWireTechnology.hh"
 
 namespace idb {
 class IdbBuilder;
@@ -64,24 +73,6 @@ struct SdcClockTraceInput;
 struct ClockTraceBuild;
 struct ClockTraceClockTarget;
 struct ClockRouteSegmentRc;
-
-// What the input clock network carried before CTS rebuilt it. `preserved` counts stages
-// placement pins (FIXED/COVER), `skipped` counts stages the dissolve could not act on.
-struct WrapperClockTreeDissolveClock
-{
-  std::string clock_name;
-  std::size_t dissolved = 0U;
-  std::size_t preserved = 0U;
-  std::size_t skipped = 0U;
-};
-
-struct WrapperClockTreeDissolveResult
-{
-  std::vector<WrapperClockTreeDissolveClock> clocks;
-  std::size_t dissolved = 0U;
-  std::size_t preserved = 0U;
-  std::size_t skipped = 0U;
-};
 struct WrapperCellGeometry
 {
   std::string name;
@@ -91,6 +82,30 @@ struct WrapperCellGeometry
   int32_t height_dbu = 0;
 };
 
+// Physical master geometry is an owned spatial value, never a borrowed IDB object.
+using WrapperClockBufferGeometry = ClockCellGeometry;
+
+struct WrapperCellMasterGeometry
+{
+  ClockCellGeometry footprint;
+  std::map<std::string, Point<int>> signal_pin_offsets;
+  auto oriented(CellOrientation orientation) const -> std::optional<WrapperCellMasterGeometry>;
+};
+
+struct WrapperInputDriverNet
+{
+  std::string net_name;
+  std::string driver_master;
+  std::string driver_port;
+  std::vector<std::string> driver_input_ports;
+  Point<int> original_input_location;
+  Point<int> driver_location;
+  double other_load_cap_pf = 0.0;
+  double other_wire_cap_pf = 0.0;
+  std::optional<double> driver_cap_limit_pf;
+  std::optional<double> driver_slew_limit_ns;
+  bool top_level = false;
+};
 struct WrapperWriteSummary
 {
   bool success = false;
@@ -106,6 +121,12 @@ enum class WrapperRoutingDirection
 {
   kHorizontal,
   kVertical
+};
+
+enum class ClockMacroBypassPolicy
+{
+  kCapacityAwareUpperBypass,
+  kConfiguredLayersOnly
 };
 
 struct WrapperSignalRoutingLayer
@@ -194,14 +215,17 @@ struct WrapperTimingNode
   std::string cell_master = "";
   int32_t x_dbu = 0;
   int32_t y_dbu = 0;
+  std::optional<CellOrientation> physical_orientation = std::nullopt;
   double input_cap_pf = 0.0;
   std::array<std::array<double, 2U>, 2U> input_cap_pf_by_timing{};
   double max_slew_ns = 0.0;
   bool input = false;
   bool output = false;
+  bool inout = false;
   bool top_level = false;
   std::string port_name = "";
   std::string logic_function = "";
+  std::string three_state_function = "";
   bool clock_pin = false;
   bool input_cap_profile_available = false;
   bool slew_limit_from_master = false;
@@ -324,21 +348,6 @@ class Wrapper
   auto reset() -> void;
   auto clearCtsBindings() -> void;
 
-  struct RootDriverCost
-  {
-    bool valid = false;
-    bool power_available = false;
-    std::string method;
-    std::string cell_master;
-    double input_slew_ns = 0.0;
-    double output_load_pf = 0.0;
-    double cell_delay_ns = 0.0;
-    double output_slew_ns = 0.0;
-    double internal_power_w = 0.0;
-    double leakage_power_w = 0.0;
-    double cell_power_w = 0.0;
-  };
-
   struct BufferPorts
   {
     std::string input;
@@ -363,6 +372,9 @@ class Wrapper
     std::optional<double> sdc_max_transition_ns = std::nullopt;
   };
 
+  // LEF-only area/perimeter queries form a grounded pre-route surrogate.
+  // Zero modeled coupling does not assert zero extracted coupling or SI parity.
+  // timing_effective_cap_pf is the modeled driver wire load, not solved Ceff.
   struct WireCapacitanceProfile
   {
     double area_cap_pf = 0.0;
@@ -374,14 +386,18 @@ class Wrapper
     double timing_effective_cap_pf = 0.0;
   };
 
+  struct LefCapacitanceWarningLog
+  {
+    std::mutex mutex;
+    std::set<std::string> reported;
+  };
+
   auto queryDbUnit() const -> std::optional<int32_t>;
   auto queryCellSupplyVoltage(const std::string& cell_master) const -> std::optional<double>;
   auto queryLibertyRevision() const -> std::uint64_t;
   static auto queryParallelWorkerCount() -> std::size_t;
   auto is_design_ready() const -> bool { return _idb_design != nullptr; }
   auto is_layout_ready() const -> bool { return _idb != nullptr && _idb_layout != nullptr; }
-  auto queryWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
-  auto queryWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> std::optional<double>;
   auto queryRequiredWireResistance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> double;
   auto queryRequiredWireCapacitance(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const -> double;
   auto queryRequiredWireCapacitanceProfile(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const
@@ -389,64 +405,112 @@ class Wrapper
   auto queryRequiredClockTimingWireCapacitanceProfile(int routing_layer, double length_um, std::optional<double> wire_width_um = std::nullopt) const
       -> WireCapacitanceProfile;
   auto queryConfiguredClockRouteSegmentRc(const Config& config) const -> ClockRouteSegmentRc;
+  auto queryConfiguredClockRouteSegmentRcAffine(const Config& config, const ClockWireTechnology* technology = nullptr) const -> ClockRouteSegmentRc;
   auto queryConfiguredSignalRoutingAuthority() const -> WrapperSignalRoutingAuthority;
+  auto queryClockWireTechnology(int configured_layer, const std::vector<unsigned>& clock_layers = {}) const -> std::optional<ClockWireTechnology>;
+  auto queryClockWireOccupancy(const ClockWireTechnology& technology, const WrapperTimingGraph* signal_graph = nullptr) const
+      -> std::shared_ptr<const ClockWireOccupancyMap>;
+  auto queryPinRoutingLayers(const std::string& master, const std::string& pin_name) const -> std::vector<int32_t>;
+  // A caller needing immutable obstacles can collect movable-cell identities
+  // separately, without materializing their discarded routing rectangles.
+  // Where the placed hard macros close the configured clock layers (1-based routing-layer orders)
+  // to a vertical wire and to a horizontal one: the box of a macro's obstructions on those layers.
+  auto queryClockRouteObstructions(const std::vector<unsigned>& clock_layers, std::optional<double> wire_width_um = std::nullopt,
+                                   ClockMacroBypassPolicy bypass_policy = ClockMacroBypassPolicy::kCapacityAwareUpperBypass) const -> ClockRouteObstructions;
+  auto queryClockBypassFixedMetal(const ClockWireTechnology& technology, std::optional<double> wire_width_um) const -> std::vector<ClockWirePinMetal>;
+  auto queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances = nullptr) const -> std::optional<std::vector<ClockWireFixedMetal>>;
+  auto queryClockPinAccessObstructions(const ClockWireTechnology& technology, std::optional<double> width_um) const -> ClockRouteObstructions;
+  auto queryClockPinLayers(const Pin& pin) const -> std::vector<int32_t>;
+  auto queryClockPinAccess(const std::string& inst_name, const std::string& master, const std::string& pin_name, const Point<int>& canonical_location,
+                           std::optional<CellOrientation> orientation) const -> std::optional<std::vector<ClockWirePinMetal>>;
   auto querySignalRoutingAuthority(std::string_view anchor_name) const -> WrapperSignalRoutingAuthority;
   static auto deriveSignalRoutingLayer(idb::IdbLayerRouting& layer, int32_t dbu_per_um) -> std::optional<WrapperSignalRoutingLayer>;
-  auto queryCellOutPinCapLimit(const std::string& cell_master) const -> std::optional<double>;
   auto queryCellOutPinCapTableAxisMax(const std::string& cell_master) const -> std::optional<double>;
   auto queryClockSourceDriveCapLimit(const ClockSourceDriveCapLimitInput& input) const -> std::optional<double>;
   auto queryClockSourceDriveCapLimit(const Config& config, const Pin* clock_source) const -> std::optional<double>;
-  auto queryCellInPinSlewLimit(const std::string& cell_master) const -> std::optional<double>;
-  auto queryCellInPinSlewTableAxisMax(const std::string& cell_master) const -> std::optional<double>;
-  auto queryCellHeightUm(const std::string& cell_master) const -> std::optional<double>;
   auto queryCellAreaUm2(const std::string& cell_master) const -> std::optional<double>;
-  auto queryCharInputPinCap(const std::string& cell_master) const -> std::optional<double>;
   auto queryPinCapacitance(const Pin* pin) const -> std::optional<double>;
   auto queryPinCapacitance(const Pin* pin, bool early, WrapperTimingTransition transition) const -> std::optional<double>;
   auto queryPinSlewLimit(const PinSlewLimitInput& input) const -> std::optional<double>;
   // The receiving pin's own Liberty transition rule, or nothing when the cell, the pin
   // or its rule is unavailable.
   auto queryLibertyPinSlewLimit(const Pin* pin) const -> std::optional<double>;
+  auto queryLibertyElectricalPin(std::string_view master, std::string_view port) const -> const LibertyElectricalPin&;
   // The clock source's own Liberty output capacitance limit, or nothing when the cell,
   // the pin or its rule is unavailable.
   auto queryLibertyClockSourceDriveCapLimit(const Pin* clock_source) const -> std::optional<double>;
   auto queryPinSlewLimit(const Config& config, const Pin* pin) const -> std::optional<double>;
-  auto queryRootDriverCostDirect(const std::string& cell_master, double input_slew_ns, double output_load_pf, double clock_period_ns) const -> RootDriverCost;
   auto queryBufferPorts(const std::string& cell_master) const -> std::optional<BufferPorts>;
+  auto queryClockBufferGeometry(const std::string& cell_master, const std::string& input_pin, const std::string& output_pin) const
+      -> std::optional<WrapperClockBufferGeometry>;
+  auto queryCellMasterGeometry(const std::string& master_name) const -> std::optional<WrapperCellMasterGeometry>;
+  auto queryCompatibleMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const -> std::vector<std::string>;
+  auto queryInstInputDriverNet(const std::string& instance, const std::string& port) const -> std::optional<WrapperInputDriverNet>;
+  auto queryMasterPinCapacitance(const std::string& master, const std::string& port) const -> std::optional<double>;
+  auto countClockNetDrivers(const std::string& name) const -> std::size_t;
+  auto hasOnlyClockDesignNetPins(const Design& design, const std::string& name) const -> bool;
+  auto hasPreexistingNetRouting(const std::string& name) const -> bool;
+  auto isPreexistingRoutedNet(const std::string& name) const -> bool;
+  auto hasPreexistingRoutedInstConnection(const std::string& inst_name) const -> bool;
+  auto hasNonPgSpecialNetConnection(const std::string& inst_name) const -> bool;
   auto findLibertyCell(const std::string& cell_master) const -> idb::LibCell*;
 
   // Setter
-  auto set_idb_design(idb::IdbDesign* design) -> void { _idb_design = design; }
-  auto set_idb_layout(idb::IdbLayout* layout) -> void { _idb_layout = layout; }
+  auto set_idb_design(idb::IdbDesign* design) -> void
+  {
+    _idb_design = design;
+    clearClockWireGeometry();
+  }
+  auto set_idb_layout(idb::IdbLayout* layout) -> void
+  {
+    _idb_layout = layout;
+    clearClockWireGeometry();
+  }
 
   // Interface
   auto read(Design& design) -> void;
   auto readClocks(Design& design, const std::vector<std::pair<std::string, std::string>>& clock_net_pairs) -> bool;
   auto readTraceClockTargets(Design& design, const std::vector<ClockTraceClockTarget>& clock_targets) -> bool;
   auto traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild;
-  // Bypass the combinational BUF/INV stages the trace crossed on the clock network, except
-  // the ones placement pins (FIXED/COVER), so the tree CTS synthesizes is built from the
-  // real clock sinks instead of from a synthesis fanout scaffold.
-  auto dissolveSynthesisClockBuffers(const std::vector<ClockTraceClockTarget>& clock_targets) -> WrapperClockTreeDissolveResult;
-  auto writeClock(Design& design, Clock& clock) -> bool;
   auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary;
-  auto writeClocks(Design& design, const std::vector<Clock*>& clocks) -> bool;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
+  auto queryInstOrientation(const std::string& name) const -> std::optional<CellOrientation>;
   auto collectTimingGraph() const -> WrapperTimingGraph;
-  auto withinCore(int32_t point_x, int32_t point_y) const -> std::optional<bool>;
+  auto rebuildSignalNetRc(const std::vector<Point<int>>& terminal_locations, WrapperTimingNet& net) const -> bool;
+
+  auto queryClockPlacementEnvironment() const -> std::optional<CellPlacementEnvironment>;
+  auto queryInstFenceRects(const std::string& inst_name) const -> std::optional<std::vector<Rect<int>>>;
 
  private:
   class CtsClockReader;
   class CtsClockIdbWriter;
   friend class CtsClockReader;
   friend class CtsClockIdbWriter;
+  using MacroBypassKeepouts = std::map<std::string, std::vector<ClockWirePinMetal>>;
+  struct ClockBypassCache
+  {
+    std::vector<int32_t> configured_ids;
+    std::optional<double> wire_width_um;
+    MacroBypassKeepouts keepouts;
+  };
+
+  auto clearClockWireGeometry() -> void
+  {
+    _clock_wire_occupancy.reset();
+    _clock_signal_bounds.reset();
+    _special_net_routing_metal.reset();
+    _clock_bypass_cache.reset();
+  }
+
+  auto collectFixedMacroObstructions() const -> std::vector<ClockWirePinMetal>;
+  auto collectSpecialNetRoutingMetal() const -> const std::vector<ClockWirePinMetal>&;
+  auto collectSignalNetBounds(const WrapperTimingGraph* signal_graph) const -> std::vector<ClockWireRect>;
+  auto placedSignalNetBounds() const -> const std::vector<ClockWireRect>&;
+  auto collectSaturatedMacroBypassKeepouts(const ClockWireTechnology& technology, std::optional<double> wire_width_um) const -> const MacroBypassKeepouts&;
 
   // DB to CTS
   static auto idbToCts(idb::IdbCoordinate<int32_t>& coord) -> Point<int>;
-
-  // CTS to DB
-  static auto ctsToIdb(const Point<int>& loc) -> idb::IdbCoordinate<int32_t>;
 
   // cross reference
   auto crossRef(idb::IdbPin* idb_pin, Pin* cts_pin) -> void
@@ -470,10 +534,16 @@ class Wrapper
   idb::IdbBuilder* _idb = nullptr;
   idb::IdbDesign* _idb_design = nullptr;
   idb::IdbLayout* _idb_layout = nullptr;
+  mutable std::optional<std::shared_ptr<const ClockWireOccupancyMap>> _clock_wire_occupancy;
+  mutable std::optional<std::vector<ClockWireRect>> _clock_signal_bounds;
+  mutable std::optional<std::vector<ClockWirePinMetal>> _special_net_routing_metal;
+  mutable std::optional<ClockBypassCache> _clock_bypass_cache;
   mutable bool _liberty_loaded = false;
   mutable std::uint64_t _liberty_revision = 0U;
   mutable std::shared_ptr<const idm::RawLibertyGeneration> _liberty_generation;
   mutable std::unordered_map<std::string, idb::LibCell*> _lib_cell_by_master;
+  mutable std::map<std::string, std::map<std::string, LibertyElectricalPin, std::less<>>, std::less<>> _liberty_electrical_pins;
+  mutable LefCapacitanceWarningLog _lef_capacitance_warning_log;
 
   std::unordered_map<Inst*, idb::IdbInstance*> _cts2idb_inst_map;
   std::unordered_map<idb::IdbInstance*, Inst*> _idb2cts_inst_map;

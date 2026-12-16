@@ -98,9 +98,12 @@ void RuleValidator::verifyCornerSpacing(RVCluster& rv_cluster)
 
   std::map<int32_t, GTLPolySetInt> layer_merged_polyset_map;
   for (const auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     for (const auto& net_entry : rv_layer_data.nets) {
       const RVRoutingNet& routing_net = net_entry.second;
-      layer_merged_polyset_map[routing_layer_idx] += routing_net.polyset;
+      layer_merged_polyset_map[routing_layer_idx] += routing_net.getPolyset();
     }
   }
 
@@ -196,7 +199,7 @@ void RuleValidator::verifyCornerSpacing(RVCluster& rv_cluster)
       component_polyset += gtl_hole_poly;
 
       RVRoutingNet& routing_net = merged_layer_data.nets[component_idx];
-      routing_net.polyset = component_polyset;
+      routing_net.setPolyset(component_polyset);
       routing_net.polygon_begin = static_cast<int32_t>(merged_layer_data.polygon_pool.size());
       routing_net.max_rect_begin = static_cast<int32_t>(merged_layer_data.max_rect_pool.size());
       routing_net.boundary_begin = static_cast<int32_t>(merged_layer_data.boundary_pool.size());
@@ -243,6 +246,9 @@ void RuleValidator::verifyCornerSpacing(RVCluster& rv_cluster)
   }
 
   for (auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     auto merged_layer_it = merged_layer_data_map.find(routing_layer_idx);
     if (merged_layer_it == merged_layer_data_map.end()) {
       continue;

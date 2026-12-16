@@ -16,25 +16,32 @@
 // ***************************************************************************************
 #pragma once
 
-#include "EXTLayerRect.hpp"
-#include "LayerCoord.hpp"
+#include <memory>
+
 #include "Pin.hpp"
 
 namespace irt {
 
-class DRPin : public Pin
+class DRPin
 {
  public:
-  DRPin() = default;
-  explicit DRPin(const Pin& pin) : Pin(pin) {}
-  ~DRPin() = default;
-  // getter
+  DRPin() : _pin(std::make_shared<Pin>()) {}
+  explicit DRPin(const Pin& pin) : _pin(std::make_shared<Pin>(pin)) {}
+  // The empty-owner alias borrows the database pin without taking ownership.
+  explicit DRPin(Pin* pin) : _pin(std::shared_ptr<Pin>{}, pin) {}
 
-  // setter
-
-  // function
+  int32_t get_pin_idx() const { return _pin->get_pin_idx(); }
+  bool get_is_core() const { return _pin->get_is_core(); }
+  bool get_is_macro() const { return _pin->get_is_macro(); }
+  MacroPinEdge get_macro_pin_edge() const { return _pin->get_macro_pin_edge(); }
+  AccessPoint& get_access_point() { return _pin->get_access_point(); }
+  const AccessPoint& get_access_point() const { return _pin->get_access_point(); }
+  std::vector<AccessPoint>& get_candidate_access_point_list() { return _pin->get_candidate_access_point_list(); }
+  const std::vector<AccessPoint>& get_candidate_access_point_list() const { return _pin->get_candidate_access_point_list(); }
+  size_t get_early_candidate_access_point_count() const { return _pin->get_early_candidate_access_point_count(); }
 
  private:
+  std::shared_ptr<Pin> _pin;
 };
 
 }  // namespace irt

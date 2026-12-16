@@ -38,7 +38,7 @@
 #include "data_manager/io/Wrapper.hh"
 #include "data_manager/realtech/asset/RealTechAssetLoader.hh"
 #include "data_manager/realtech/setup/RealTechDesignSetup.hh"
-#include "data_manager/spatial/Point.hh"
+#include "geometry/Point.hh"
 #include "idm.h"
 
 namespace icts_test::data_manager::realtech::asset {

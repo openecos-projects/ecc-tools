@@ -1,5 +1,8 @@
 #pragma once
 
+#include <map>
+#include <span>
+
 #include "Utility.hpp"
 
 namespace irt {
@@ -7,6 +10,107 @@ namespace irt {
 class PatchGeometry
 {
  public:
+  struct AreaRect
+  {
+    PlanarRect rect;
+    PlanarRect cluster_range;
+    bool is_env = false;
+  };
+
+  static bool hasMinimumAreaWitnesses(std::span<const AreaRect> rects, int64_t min_area)
+  {
+    if (min_area <= 0) {
+      return true;
+    }
+    std::vector<size_t> witnesses;
+    std::vector<size_t> small_rects;
+    for (size_t i = 0; i < rects.size(); ++i) {
+      const PlanarRect& rect = rects[i].rect;
+      const int64_t area = static_cast<int64_t>(rect.getXSpan()) * rect.getYSpan();
+      if (area >= min_area) {
+        witnesses.push_back(i);
+      } else if (area > 0) {
+        small_rects.push_back(i);
+      }
+    }
+    for (size_t i = 0; i < witnesses.size() && !small_rects.empty(); ++i) {
+      const AreaRect& witness = rects[witnesses[i]];
+      std::erase_if(small_rects, [&](size_t idx) {
+        const AreaRect& small = rects[idx];
+        if (!Utility::isClosedOverlap(witness.rect, small.rect) || !Utility::isInside(witness.cluster_range, small.cluster_range)) {
+          return false;
+        }
+        // Boost polygon keeps point-touching rectangles in separate polygons.
+        const bool positive_x_overlap = std::max(witness.rect.get_ll_x(), small.rect.get_ll_x())
+                                        < std::min(witness.rect.get_ur_x(), small.rect.get_ur_x());
+        const bool positive_y_overlap = std::max(witness.rect.get_ll_y(), small.rect.get_ll_y())
+                                        < std::min(witness.rect.get_ur_y(), small.rect.get_ur_y());
+        if (positive_x_overlap || positive_y_overlap) {
+          witnesses.push_back(idx);
+          return true;
+        }
+        return false;
+      });
+    }
+    return std::ranges::all_of(small_rects, [&](size_t idx) { return rects[idx].is_env; });
+  }
+
+  static bool hasMinimumAreaInClusters(std::span<const AreaRect> rects, int64_t min_area)
+  {
+    struct ClusterGeometry
+    {
+      GTLPolySetInt metal;
+      GTLPolySetInt env;
+    };
+    std::map<std::pair<int32_t, int32_t>, ClusterGeometry> clusters;
+    for (const AreaRect& shape : rects) {
+      if (shape.is_env) {
+        continue;
+      }
+      const GTLRectInt rect = Utility::convertToGTLRectInt(shape.rect);
+      const PlanarRect& range = shape.cluster_range;
+      for (int32_t x = range.get_ll_x(); x <= range.get_ur_x(); ++x) {
+        for (int32_t y = range.get_ll_y(); y <= range.get_ur_y(); ++y) {
+          clusters[{x, y}].metal.insert(rect);
+        }
+      }
+    }
+    for (const AreaRect& shape : rects) {
+      if (!shape.is_env) {
+        continue;
+      }
+      const GTLRectInt rect = Utility::convertToGTLRectInt(shape.rect);
+      const PlanarRect& range = shape.cluster_range;
+      for (auto& [coord, cluster] : clusters) {
+        const auto [x, y] = coord;
+        if (range.get_ll_x() <= x && x <= range.get_ur_x() && range.get_ll_y() <= y && y <= range.get_ur_y()) {
+          cluster.metal.insert(rect);
+          cluster.env.insert(rect);
+        }
+      }
+    }
+    std::vector<GTLHolePolyInt> polygons;
+    for (auto& entry : clusters) {
+      ClusterGeometry& cluster = entry.second;
+      polygons.clear();
+      cluster.metal.get(polygons);
+      for (const GTLHolePolyInt& polygon : polygons) {
+        if (gtl::area(polygon) >= min_area) {
+          continue;
+        }
+        if (gtl::empty(cluster.env)) {
+          return false;
+        }
+        // Treat polygon metal fully covered by fixed shapes as environment, even if it includes result shapes.
+        GTLPolySetInt delta = polygon - cluster.env;
+        if (!gtl::empty(delta)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   static PlanarRect getCuttingRect(const std::vector<GTLRectInt>& rect_list, Direction direction)
   {
     if (rect_list.empty() || (direction != Direction::kHorizontal && direction != Direction::kVertical)) {

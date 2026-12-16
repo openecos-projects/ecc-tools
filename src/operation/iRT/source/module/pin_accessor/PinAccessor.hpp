@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #pragma once
 
+#include <optional>
+
 #include "ChangeType.hpp"
 #include "Config.hpp"
 #include "DataManager.hpp"
@@ -99,11 +101,12 @@ class PinAccessor
   // Model and candidate preparation.
   PAModel initPAModel();
   std::vector<PANet> convertToPANetList(std::vector<Net>& net_list);
-  PANet convertToPANet(Net& net);
+  void convertToPANet(Net& net, PANet& pa_net);
   void setPAComParam(PAModel& pa_model);
   void initAccessPointList(PAModel& pa_model, bool enable_via_candidates);
   std::vector<PALegalShape> getLegalShapeList(int32_t net_idx, PAPin& pa_pin, const std::map<int32_t, std::vector<ViaMaster*>>& selected_via_master_list_map);
   std::vector<PALegalShape> getPlanarLegalShapeList(int32_t curr_net_idx, const std::vector<EXTLayerRect>& pin_shape_list, ViaMaster* via_master);
+  PlanarRect getDefaultAccessEnclosure(int32_t curr_layer_idx, int32_t target_layer_idx);
   std::array<int32_t, 2> getAccessObstacleLayerList(int32_t curr_layer_idx, ViaMaster* via_master);
   std::vector<PlanarRect> getAccessObstacleList(int32_t curr_net_idx, int32_t curr_layer_idx, int32_t obs_layer_idx,
                                                 const std::vector<PlanarRect>& shrinked_rect_list, ViaMaster* via_master);
@@ -117,7 +120,7 @@ class PinAccessor
                                                        const std::map<LayerCoord, int32_t, CmpLayerCoordByXASC>& coord_track_num_map);
   double getAccessPointInitCost(int32_t track_num, double violation_unit);
   int32_t getTargetLayerIdx(bool is_core, int32_t curr_layer_idx);
-  void buildPinTargetCoordList(PAPin& pa_pin);
+  void buildPinTargetCoordList(const PAPin& pa_pin, const PlanarRect& box_rect, std::vector<LayerCoord>& target_coord_list);
   void buildLayerTargetCoordList(RoutingLayer& source_layer, int32_t target_layer_idx, const std::vector<PlanarRect>& region_list,
                                  std::vector<LayerCoord>& target_coord_list);
   std::vector<ViaMaster*> getSelectedViaMasterList(PAModel& pa_model, int32_t routing_layer_idx);
@@ -131,6 +134,7 @@ class PinAccessor
   void buildPinOwner(PAModel& pa_model);
   PABoxId getPABoxId(PAModel& pa_model, const PlanarCoord& coord);
   std::set<PABoxId, CmpPABoxId> getPABoxIdSet(PAModel& pa_model, PlanarRect real_rect);
+  std::optional<PlanarRect> getPABoxIndexRect(PAModel& pa_model, const PlanarRect& real_rect);
   void buildBoxSchedule(PAModel& pa_model);
   void splitPAResult(PAModel& pa_model);
   void freePABoxMap(PAModel& pa_model);
@@ -139,6 +143,9 @@ class PinAccessor
                                 Segment<LayerCoord>& segment);
   void addPAPatchToEnvironment(PAModel& pa_model, GridMap<bool>& active_box_map, GridMap<omp_lock_t>& environment_lock_map, int32_t net_idx, int32_t pin_idx,
                                EXTLayerRect& patch);
+  std::optional<PlanarRect> getPAEnvironmentIndexRect(PAModel& pa_model, PABox& owner_box);
+  void buildPAEnvironmentIndex(PAModel& pa_model);
+  void updatePAEnvironmentIndex(PAModel& pa_model, const std::vector<PABoxId>& pa_box_id_list);
   void buildFixedRect(PABox& pa_box);
   void buildAccessPoint(PAModel& pa_model, PABox& pa_box);
   void initPATaskList(PAModel& pa_model, PABox& pa_box);
@@ -219,7 +226,13 @@ class PinAccessor
   void updateBestResult(PAModel& pa_model);
   bool stopIteration(PAModel& pa_model, std::vector<PAIterParam>& pa_iter_param_list);
   void selectBestResult(PAModel& pa_model);
+  using MacroObsRTree = bgi::rtree<std::pair<BGRectInt, std::pair<const MacroObsLayer*, int32_t>>, bgi::quadratic<16>>;
+  std::vector<MacroObsRTree> buildMacroObsRTreeList();
   void uploadAccessPoint(PAModel& pa_model);
+  std::vector<AccessPoint> getWireLegalOnTrackAccessPoints(int32_t net_idx, const PAPin& pa_pin, const AccessPoint& primary_ap,
+                                                           const BoundingBox& bounding_box, int32_t primary_lb_x, int32_t primary_lb_y,
+                                                          const PlanarRect& die_valid_rect,
+                                                          const std::vector<MacroObsRTree>& macro_obs_rtree_list);
   void uploadAccessResult(PAModel& pa_model);
   void uploadAccessPatch(PAModel& pa_model);
   void uploadViolation(PAModel& pa_model);

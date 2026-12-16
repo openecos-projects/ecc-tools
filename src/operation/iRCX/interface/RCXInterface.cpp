@@ -28,6 +28,7 @@
 #include "Monitor.hpp"
 #include "PlotSpefTool.hh"
 #include "RCXHeader.hpp"
+#include "RCXReplay.hpp"
 #include "ResExtractor.hpp"
 #include "RunRCXFromTopologyTool.hh"
 #include "SPEFSanitizer.hpp"
@@ -139,31 +140,38 @@ void RCXInterface::initRCX(std::map<std::string, std::any> config_map)
 
 void RCXInterface::runRCX()
 {
+  replay::phase("rc_extraction_started");
   Monitor monitor;
   RCXLOG.info(Loc::current(), "Starting...");
 
   TopoBuilder::initInst();
   RCXTB.build();
+  replay::phase("rc_topology_complete");
   TopoBuilder::destroyInst();
 
   EnvBuilder::initInst();
   RCXEB.build();
+  replay::phase("rc_environment_complete");
   EnvBuilder::destroyInst();
 
   VarProcessor::initInst();
   RCXVP.process();
+  replay::phase("rc_variation_complete");
   VarProcessor::destroyInst();
 
   ResExtractor::initInst();
   RCXRE.extract();
+  replay::phase("resistance_extraction_complete");
   ResExtractor::destroyInst();
 
   CapExtractor::initInst();
   RCXCE.extract();
+  replay::phase("capacitance_extraction_complete");
   CapExtractor::destroyInst();
 
   SPEFWriter::initInst();
   RCXSW.write();
+  replay::phase("spef_export_complete");
   SPEFWriter::destroyInst();
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -251,24 +259,30 @@ void RCXInterface::runRCXFromTopo(std::map<std::string, std::any> config_map)
     return;
   }
 
+  replay::phase("rc_topology_loaded");
   EnvBuilder::initInst();
   RCXEB.build();
+  replay::phase("rc_environment_complete");
   EnvBuilder::destroyInst();
 
   VarProcessor::initInst();
   RCXVP.process();
+  replay::phase("rc_variation_complete");
   VarProcessor::destroyInst();
 
   ResExtractor::initInst();
   RCXRE.extract();
+  replay::phase("resistance_extraction_complete");
   ResExtractor::destroyInst();
 
   CapExtractor::initInst();
   RCXCE.extract();
+  replay::phase("capacitance_extraction_complete");
   CapExtractor::destroyInst();
 
   SPEFWriter::initInst();
   RCXSW.write();
+  replay::phase("spef_export_complete");
   SPEFWriter::destroyInst();
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -725,28 +739,28 @@ void RCXInterface::wrapVia(Net& net, idb::IdbVia* idb_via)
   idb::IdbLayerShape idb_top_layer_shape = idb_via->get_top_layer_shape();
   idb::IdbLayerShape idb_cut_layer_shape = idb_via->get_cut_layer_shape();
   idb::IdbLayerShape idb_bottom_layer_shape = idb_via->get_bottom_layer_shape();
-  if (idb_top_layer_shape.get_layer() == nullptr || idb_cut_layer_shape.get_layer() == nullptr || idb_bottom_layer_shape.get_layer() == nullptr
-      || idb_top_layer_shape.get_rect_list().size() != 1 || idb_cut_layer_shape.get_rect_list().size() != 1
-      || idb_bottom_layer_shape.get_rect_list().size() != 1) {
+  if (!idb_top_layer_shape.get_layer() || !idb_cut_layer_shape.get_layer() || !idb_bottom_layer_shape.get_layer() || idb_top_layer_shape.get_rect_list().empty()
+      || idb_cut_layer_shape.get_rect_list().empty() || idb_bottom_layer_shape.get_rect_list().empty()) {
     return;
   }
 
+  auto bounds = [](idb::IdbLayerShape& shape) {
+    auto rect = shape.get_bounding_box();
+    return LayerShape(RCXDM.getDatabase().get_layer_table().get_design_idx(shape.get_layer()->get_name()),
+                      GTLRectInt(rect.get_low_x(), rect.get_low_y(), rect.get_high_x(), rect.get_high_y()));
+  };
   Via via;
   via.set_via_name(getSPEFName(idb_via->get_name()));
   via.set_point(GTLPointInt(idb_via->get_coordinate()->get_x(), idb_via->get_coordinate()->get_y()));
-
-  idb::IdbRect* idb_top_shape = idb_top_layer_shape.get_rect_list().front();
-  idb::IdbRect* idb_cut_shape = idb_cut_layer_shape.get_rect_list().front();
-  idb::IdbRect* idb_bottom_shape = idb_bottom_layer_shape.get_rect_list().front();
-  via.set_top_layer_shape(
-      LayerShape(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_top_layer_shape.get_layer()->get_name()),
-                 GTLRectInt(idb_top_shape->get_low_x(), idb_top_shape->get_low_y(), idb_top_shape->get_high_x(), idb_top_shape->get_high_y())));
-  via.set_cut_layer_shape(
-      LayerShape(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_cut_layer_shape.get_layer()->get_name()),
-                 GTLRectInt(idb_cut_shape->get_low_x(), idb_cut_shape->get_low_y(), idb_cut_shape->get_high_x(), idb_cut_shape->get_high_y())));
-  via.set_bottom_layer_shape(
-      LayerShape(RCXDM.getDatabase().get_layer_table().get_design_idx(idb_bottom_layer_shape.get_layer()->get_name()),
-                 GTLRectInt(idb_bottom_shape->get_low_x(), idb_bottom_shape->get_low_y(), idb_bottom_shape->get_high_x(), idb_bottom_shape->get_high_y())));
+  via.set_top_layer_shape(bounds(idb_top_layer_shape));
+  via.set_cut_layer_shape(bounds(idb_cut_layer_shape));
+  via.set_bottom_layer_shape(bounds(idb_bottom_layer_shape));
+  if (idb_cut_layer_shape.get_rect_list().size() > 1) {
+    for (auto* cut : idb_cut_layer_shape.get_rect_list()) {
+      if (cut)
+        via.get_cut_rects().emplace_back(cut->get_low_x(), cut->get_low_y(), cut->get_high_x(), cut->get_high_y());
+    }
+  }
   net.get_via_list().push_back(std::move(via));
 }
 

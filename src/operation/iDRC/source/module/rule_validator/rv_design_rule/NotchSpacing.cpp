@@ -24,6 +24,9 @@ void RuleValidator::verifyNotchSpacing(RVCluster& rv_cluster)
   const auto& layer_data = rv_cluster.get_layer_data();
 
   for (auto& [routing_layer_idx, rv_layer_data] : layer_data) {
+    if (!rv_cluster.checksRoutingLayer(routing_layer_idx)) {
+      continue;
+    }
     RoutingLayer& routing_layer = routing_layer_list[routing_layer_idx];
     NotchSpacingRule& notch_spacing_rule = routing_layer.get_notch_spacing_rule();
     int32_t notch_spacing = notch_spacing_rule.notch_spacing;
@@ -35,6 +38,9 @@ void RuleValidator::verifyNotchSpacing(RVCluster& rv_cluster)
       }
       GTLPolySetInt violation_poly_set;
       for (const PolygonData& polygon_data : rv_layer_data.getPolygons(routing_net)) {
+        if (polygon_data.boundary_count < (concave_ends.has_value() ? 10 : 8)) {
+          continue;
+        }
         std::vector<PlanarRect> origin_rect_list;
         {
           for (const MaxRectData& max_rect_data : rv_layer_data.getMaxRects(polygon_data)) {
@@ -43,20 +49,21 @@ void RuleValidator::verifyNotchSpacing(RVCluster& rv_cluster)
           }
         }
 
-        std::set<int32_t> visited_boundary_ids;
+        std::vector<uint8_t> visited_boundary_ids(polygon_data.boundary_count);
         for (const BoundaryData& seed_boundary : rv_layer_data.getBoundaries(polygon_data)) {
           int32_t seed_boundary_id = rv_layer_data.getBoundaryId(seed_boundary);
-          if (DRCUTIL.exist(visited_boundary_ids, seed_boundary_id)) {
+          if (visited_boundary_ids[seed_boundary_id - polygon_data.boundary_begin]) {
             continue;
           }
 
           std::vector<int32_t> ring_boundary_ids;
           int32_t boundary_id = seed_boundary_id;
           do {
-            if (DRCUTIL.exist(visited_boundary_ids, boundary_id)) {
+            auto& visited = visited_boundary_ids[boundary_id - polygon_data.boundary_begin];
+            if (visited) {
               break;
             }
-            visited_boundary_ids.insert(boundary_id);
+            visited = 1;
             ring_boundary_ids.push_back(boundary_id);
             boundary_id = rv_layer_data.getBoundary(boundary_id).next_boundary_id;
           } while (boundary_id != seed_boundary_id);

@@ -23,7 +23,11 @@
 
 #pragma once
 
+#include <cstddef>
+#include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +40,43 @@
 namespace icts {
 
 class Clock;
+struct InstEditContext;
+
+struct DesignTopologyRetirementStatus
+{
+  bool valid = false;
+  std::size_t retirement_id = 0U;
+  std::string failure_reason;
+};
+struct SdcClockData;
+
+struct PreexistingInstEdit
+{
+  std::string inst_name;
+  std::string original_master;
+  std::string new_master;
+  Point<int> original_location;
+  Point<int> new_location;
+  std::optional<CellOrientation> original_orientation;
+  std::optional<CellOrientation> new_orientation;
+};
+
+struct AbsorbedPreexistingInst
+{
+  std::string inst_name;
+  std::set<std::string> pin_names;
+};
+
+struct PreexistingClockEdits
+{
+  std::map<std::string, PreexistingInstEdit> inst_edits;
+  std::map<std::string, AbsorbedPreexistingInst> absorbed_insts;
+  std::set<std::string> absorbed_preexisting_net_names;
+  std::set<std::string> rewired_preexisting_net_names;
+
+  [[nodiscard]] auto absorbsPin(const std::string& pin_name) const -> bool;
+};
+
 class Design
 {
  public:
@@ -54,6 +95,7 @@ class Design
 
   // Getter
   auto get_clocks() const -> std::vector<Clock*>;
+  auto hasNullClock() const -> bool;
   auto get_insts() const -> std::vector<Inst*>;
   auto get_pins() const -> std::vector<Pin*>;
   auto get_nets() const -> std::vector<Net*>;
@@ -68,24 +110,41 @@ class Design
   auto commitPin(std::unique_ptr<Pin> pin) -> Pin*;
   auto indexPin(Pin* pin) -> bool;
   auto findPin(const std::string& pin_full_name) const -> Pin*;
-  auto renamePin(Pin* pin, const std::string& name) -> bool;
   auto makeNet(const std::string& name) -> Net*;
   auto commitNet(std::unique_ptr<Net> net) -> Net*;
   auto findNet(const std::string& name) const -> Net*;
   auto clearClocks() -> void;
   auto clearTopologyObjects() -> void;
-  auto removeClockMembershipObjects(Clock& clock) -> void;
   auto removeClockSynthesizedObjects(Clock& clock) -> void;
+  // Ownership transfer only, after the complete reconnection has detached the
+  // stage input and emptied its output net. Retired objects are NOT active design
+  // members, but remain alive in this Design until reset/destruction so enclosing
+  // timing undo journals cannot retain dangling instance/pin/net references.
+  auto retireDisconnectedClockBuffer(Clock& clock, Inst& inst, Net& output_net, const InstEditContext& constraints) -> DesignTopologyRetirementStatus;
+  auto applyEditConstraints(const SdcClockData& constraints) -> void;
+  auto edit_constraints_resolved() const -> bool { return _edit_constraints_resolved; }
+  auto dont_touch_insts() const -> const std::set<std::string>& { return _dont_touch_insts; }
+  auto size_only_insts() const -> const std::set<std::string>& { return _size_only_insts; }
+  auto dont_touch_nets() const -> const std::set<std::string>& { return _dont_touch_nets; }
+  auto constrained_nets() const -> const std::set<std::string>& { return _constrained_nets; }
+  auto preexisting_clock_edits() const -> const PreexistingClockEdits& { return _preexisting_clock_edits; }
+  auto absorbPreexistingClockBuffer(Clock& clock, Inst& inst, Net& retired_net, const InstEditContext& context) -> bool;
+  auto absorbPreexistingInverterPair(Clock& clock, Inst& first, Inst& second, const InstEditContext& context) -> bool;
+  auto editPreexistingClockMux(Clock& clock, Inst& inst, PreexistingInstEdit edit, const std::map<std::string, Point<int>>& pin_locations,
+                               const InstEditContext& context) -> bool;
   auto get_clock_dag() const -> const ClockDAG& { return _clock_dag; }
   auto rebuildClockDAG() -> bool;
-  auto clearClockDAG() -> void;
   static auto getPinFullName(const Pin* pin) -> std::string;
 
  private:
+  friend struct DesignClockGraphTestAccess;
+
   auto removeInst(Inst* inst) -> void;
   auto removePin(Pin* pin) -> void;
   auto removeNet(Net* net) -> void;
 
+  struct RetiredClockBuffer;
+  std::vector<std::unique_ptr<RetiredClockBuffer>> _retired_clock_buffers;
   std::vector<std::unique_ptr<Clock>> _clocks;
   std::vector<std::unique_ptr<Inst>> _insts;
   std::vector<std::unique_ptr<Pin>> _pins;
@@ -98,6 +157,12 @@ class Design
   std::unordered_map<std::string, Net*> _net_by_name;
   std::unordered_map<const Net*, std::string> _net_name_by_net;
   ClockDAG _clock_dag;
+  bool _edit_constraints_resolved = false;
+  std::set<std::string> _dont_touch_insts;
+  std::set<std::string> _size_only_insts;
+  std::set<std::string> _dont_touch_nets;
+  std::set<std::string> _constrained_nets;
+  PreexistingClockEdits _preexisting_clock_edits;
 };
 
 }  // namespace icts

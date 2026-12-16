@@ -23,6 +23,7 @@
 #include "Wrapper.hh"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -34,15 +35,16 @@
 #include "IdbGeometry.h"
 #include "IdbInstance.h"
 #include "IdbLayout.h"
+#include "IdbTerm.h"
 #include "IdbUnits.h"
 #include "Logger.hh"
-#include "adapter/sdc/ClockTrace.hh"
+#include "adapter/sdc/clock_trace/ClockTrace.hh"
 #include "builder.h"
 #include "def_service.h"
 #include "design/Clock.hh"
 #include "design/Design.hh"
+#include "geometry/Point.hh"
 #include "lef_service.h"
-#include "spatial/Point.hh"
 
 namespace icts {
 namespace {
@@ -84,6 +86,7 @@ auto Wrapper::init(idb::IdbBuilder* idb) -> void
   _idb = idb;
   _idb_design = _idb->get_def_service()->get_design();
   _idb_layout = _idb->get_lef_service()->get_layout();
+  _clock_wire_occupancy.reset();
 }
 
 auto Wrapper::reset() -> void
@@ -91,9 +94,14 @@ auto Wrapper::reset() -> void
   _idb = nullptr;
   _idb_design = nullptr;
   _idb_layout = nullptr;
+  _clock_wire_occupancy.reset();
   _liberty_loaded = false;
   _lib_cell_by_master.clear();
   _liberty_generation.reset();
+  {
+    std::scoped_lock lock(_lef_capacitance_warning_log.mutex);
+    _lef_capacitance_warning_log.reported.clear();
+  }
   _cts2idb_inst_map.clear();
   _idb2cts_inst_map.clear();
   _cts2idb_net_map.clear();
@@ -121,19 +129,6 @@ auto Wrapper::queryDbUnit() const -> std::optional<int32_t>
   return dbu_per_um > 0 ? std::optional<int32_t>{dbu_per_um} : std::nullopt;
 }
 
-auto Wrapper::withinCore(int32_t point_x, int32_t point_y) const -> std::optional<bool>
-{
-  if (_idb_layout == nullptr) {
-    return std::nullopt;
-  }
-  auto* core = _idb_layout->get_core();
-  if (core == nullptr || core->get_bounding_box() == nullptr) {
-    return std::nullopt;
-  }
-  auto* core_box = core->get_bounding_box();
-  return point_x >= core_box->get_low_x() && point_x <= core_box->get_high_x() && point_y >= core_box->get_low_y() && point_y <= core_box->get_high_y();
-}
-
 auto Wrapper::read(Design& design) -> void
 {
   std::vector<std::pair<std::string, std::string>> clock_net_pairs;
@@ -151,11 +146,6 @@ auto Wrapper::read(Design& design) -> void
 auto Wrapper::idbToCts(idb::IdbCoordinate<int32_t>& coord) -> Point<int>
 {
   return {coord.get_x(), coord.get_y()};
-}
-
-auto Wrapper::ctsToIdb(const Point<int>& loc) -> idb::IdbCoordinate<int32_t>
-{
-  return {loc.get_x(), loc.get_y()};
 }
 
 auto Wrapper::traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild
@@ -212,6 +202,70 @@ auto Wrapper::queryInstGeometry(const std::string& inst_name) const -> std::opti
     return std::nullopt;
   }
   return BuildCellGeometry(idb_inst);
+}
+
+auto Wrapper::queryClockBufferGeometry(const std::string& cell_master, const std::string& input_pin, const std::string& output_pin) const
+    -> std::optional<WrapperClockBufferGeometry>
+{
+  if (_idb_layout == nullptr || _idb_layout->get_cell_master_list() == nullptr || cell_master.empty() || input_pin.empty() || output_pin.empty()
+      || input_pin == output_pin) {
+    return std::nullopt;
+  }
+  auto* master = _idb_layout->get_cell_master_list()->find_cell_master(cell_master);
+  if (master == nullptr || master->get_width() == 0 || master->get_height() == 0
+      || master->get_width() > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())
+      || master->get_height() > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    return std::nullopt;
+  }
+  const auto offset = [master](const std::string& name, idb::IdbConnectDirection direction) -> std::optional<Point<int>> {
+    for (auto* term : master->get_term_list()) {
+      if (term == nullptr || term->get_name() != name) {
+        continue;
+      }
+      auto* box = term->get_bounding_box();
+      if (term->get_direction() != direction || box == nullptr || box->get_width() <= 0 || box->get_height() <= 0) {
+        return std::nullopt;
+      }
+      bool has_geometry = false;
+      for (auto* port : term->get_port_list()) {
+        if (port == nullptr) {
+          continue;
+        }
+        has_geometry = has_geometry || !port->get_via_list().empty();
+        for (auto* shape : port->get_layer_shape()) {
+          if (shape == nullptr) {
+            continue;
+          }
+          for (auto* rect : shape->get_rect_list()) {
+            has_geometry = has_geometry || (rect != nullptr && rect->get_width() > 0 && rect->get_height() > 0);
+          }
+        }
+      }
+      if (!has_geometry) {
+        return std::nullopt;
+      }
+      auto average = term->get_average_position();
+      if (average.get_x() < box->get_low_x() || average.get_x() > box->get_high_x() || average.get_y() < box->get_low_y()
+          || average.get_y() > box->get_high_y()) {
+        return std::nullopt;
+      }
+      return Point<int>(average.get_x(), average.get_y());
+    }
+    return std::nullopt;
+  };
+  const auto input = offset(input_pin, idb::IdbConnectDirection::kInput);
+  const auto output = offset(output_pin, idb::IdbConnectDirection::kOutput);
+  if (!input.has_value() || !output.has_value()) {
+    return std::nullopt;
+  }
+  return WrapperClockBufferGeometry{.width_dbu = static_cast<int32_t>(master->get_width()),
+                                    .height_dbu = static_cast<int32_t>(master->get_height()),
+                                    .input_offset_dbu = *input,
+                                    .output_offset_dbu = *output,
+                                    .site_name = master->get_site() == nullptr ? std::string{} : master->get_site()->get_name(),
+                                    .symmetry_x = master->is_symmetry_x(),
+                                    .symmetry_y = master->is_symmetry_y(),
+                                    .symmetry_r90 = master->is_symmetry_R90()};
 }
 
 }  // namespace icts

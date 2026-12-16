@@ -166,8 +166,8 @@ ProcessResult<void, std::string> validateWireGeometryProfiles(std::span<const Wi
           continue;
         const auto& neighbor = wires[neighbor_index];
         const double drawn_distance = lower ? wire.center - neighbor.center : neighbor.center - wire.center;
-        // Existing contacts are not new intersections created by this model.
-        if (drawn_distance - (wire.width + neighbor.width) / 2 <= 1e-12)
+        // Existing contacts and same-net wire jogs are not different-net shorts.
+        if (sameWireOwner(wire, neighbor) || drawn_distance - (wire.width + neighbor.width) / 2 <= 1e-12)
           continue;
         const auto& adjacent = profiles[neighbor_index];
         auto it = std::lower_bound(adjacent.begin(), adjacent.end(), segment.start, [](const auto& item, double value) { return item.end <= value; });
