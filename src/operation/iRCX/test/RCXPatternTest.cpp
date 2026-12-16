@@ -19,6 +19,14 @@ TopoEdge edge(int net, int x0, int y0, int x1, int y1)
 int main()
 {
   setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
+  const auto closed = pattern::gridFace(.108, -.0135, true);
+  assert(std::abs(closed.width - .10125) < 1e-12 && closed.spacing == .00001);
+  const auto contact = pattern::gridFace(.108, 0, true);
+  assert(contact.width == .108 && contact.spacing == .00001);
+  const auto open = pattern::gridFace(.108, .0009, true);
+  assert(open.width == .108 && open.spacing == .0009);
+  const auto absent = pattern::gridFace(.108, -1, false);
+  assert(absent.width == .108 && absent.spacing == -1);
   std::istringstream grid_data("P M1 SUBSTRATE - 1\n-1 -1 8 0 0\n-1 1 5 0 3\n-1 3 6 0 2\n1 -1 5 3 0\n1 1 2 3 3\n1 3 3 3 2\n3 -1 6 2 0\n3 1 3 2 3\n3 3 4 2 2\n");
   pattern::PatternGrid grid;
   grid.read(grid_data);
@@ -85,9 +93,11 @@ int main()
   long owned_length = 0, masked = 0;
   for (int i = 1; i <= 2; ++i)
     for (auto& part : canonical.pieces(duplicate.get_edge(i), i == 1 ? 0 : 400, i == 1 ? 600 : 1000, .001)) {
-      if (part.duplicate)
+      if (part.duplicate) {
         masked += part.hi - part.lo;
-      else
+        const auto sides = pattern::gridSides(duplicate.get_edge(i), part, .001);
+        assert(sides.upper == &duplicate.get_edge(0) && std::abs(sides.upper_spacing - .1) < 1e-12);
+      } else
         owned_length += part.hi - part.lo;
     }
   assert(owned_length == 1000 && masked == 200);
@@ -103,6 +113,60 @@ int main()
   const auto mixed_sides = pattern::gridSides(mixed.get_edge(0), mixed_parts.front(), .001);
   assert(mixed_sides.lower == &mixed.get_special_edge_pool()[0]);
   assert(mixed_sides.upper == &mixed.get_edge(1));
+  // A U-shaped path keeps its exposed slot. A wire from a different
+  // net crossing the projection cannot fill that slot.
+  TopoPool slot;
+  slot.add_net({}, {edge(0, 0, 0, 1000, 100), edge(0, 0, 105, 1000, 205), edge(0, 900, 0, 1000, 205)});
+  slot.add_net({}, {edge(1, 0, 0, 100, 205)});
+  pattern::GridNeighborhood slot_cache(slot);
+  for (int i = 0; i < 2; ++i) {
+    const auto spans = slot_cache.pieces(slot.get_edge(i), 0, 1000, .001);
+    assert(spans.size() == 2 && spans.front().lo == 0 && spans.front().hi == 900);
+    assert(spans.front().neighbors == std::vector<TopoEdge*>{&slot.get_edge(1 - i)});
+    assert(spans.back().lo == 900 && spans.back().hi == 1000 && spans.back().neighbors.empty());
+  }
+  // Covered ends and a real protrusion have different projections. Check
+  // both the query and the spatial index as seen by an outside wire.
+  for (int extension : {0, 25, 50, 75}) {
+    TopoPool turn;
+    auto arm = edge(0, 0, 0, 950 + extension, 100);
+    auto leg = edge(0, 900, 0, 1000, 205);
+    arm.set_end_node_idx(0);
+    leg.set_start_node_idx(0);
+    turn.add_net({TopoNode(0)}, {arm, leg});
+    turn.add_net({}, {edge(1, 0, -200, 1500, -100)});
+    const int end = std::max(1000, 950 + extension);
+    const auto& wire = turn.get_edge(0);
+    assert(wire.get_line_segment().get_upper() == 950 + extension);
+    assert(wire.get_capacitance_line().get_upper() == end);
+    assert(wire.get_capacitance_span(0, 800).second == 800);
+    assert(wire.get_capacitance_span(800, 950 + extension).second == end);
+    pattern::GridNeighborhood cache(turn);
+    const auto spans = cache.pieces(turn.get_edge(2), 0, 1500, .001);
+    assert(spans.size() == 2 && spans.front().hi == end && spans.back().lo == end);
+    assert(spans.front().neighbors == std::vector<TopoEdge*>{&turn.get_edge(0)} && spans.back().neighbors.empty());
+  }
+  // A different layer, a partially covered arm and a branch do not define
+  // a continuous outside edge through a unique turn.
+  auto projectedEnd = [](int layer, int bottom, bool branch) {
+    auto arm = edge(0, 0, 0, 950, 100);
+    auto leg = edge(0, 900, bottom, 1000, 205);
+    leg.set_layer_idx(layer);
+    arm.set_end_node_idx(0);
+    leg.set_start_node_idx(0);
+    std::vector<TopoEdge> edges{arm, leg};
+    if (branch) {
+      edges.push_back(edge(0, 950, 0, 1500, 100));
+      edges.back().set_start_node_idx(0);
+    }
+    TopoPool pool;
+    pool.add_net({TopoNode(0)}, std::move(edges));
+    return pool.get_edge(0).get_capacitance_line().get_upper();
+  };
+  assert(projectedEnd(1, 0, false) == 1000);
+  assert(projectedEnd(2, 0, false) == 950);
+  assert(projectedEnd(1, 50, false) == 950);
+  assert(projectedEnd(1, 0, true) == 950);
   // Compare the spatial-index selection with independently enumerated slices.
   std::mt19937 random(17);
   for (int trial = 0; trial < 30; ++trial) {
@@ -166,6 +230,21 @@ int main()
   const auto interpolated = grid.query("M2", "M1", "M3", 2, -1, -1);
   assert(interpolated.ground == 12 && interpolated.ground_low == 4.5 && interpolated.ground_high == 7.5);
   assert(interpolated.left == 0 && interpolated.right == 0);
+  // A characterisation may sample several master widths for one context.  Every
+  // header adds an entry to that context's width axis, so a query between two of
+  // them interpolates instead of clamping to whichever width happened to be first.
+  std::istringstream width_axis("P M1 SUBSTRATE - 0.1\n-1 -1 10 0 0\n-1 0.1 10 0 2\n0.1 -1 10 2 0\n0.1 0.1 10 2 2\n"
+                                "P M1 SUBSTRATE - 0.3\n-1 -1 30 0 0\n-1 0.1 30 0 6\n0.1 -1 30 6 0\n0.1 0.1 30 6 6\n");
+  grid.read(width_axis);
+  const auto midway = grid.query("M1", "SUBSTRATE", "", 0.2, 0.1, 0.1);
+  assert(midway.ground == 20 && midway.left == 4 && midway.right == 4);
+  assert(!midway.width_clamped);
+  const auto at_low = grid.query("M1", "SUBSTRATE", "", 0.1, -1, -1);
+  assert(at_low.ground == 10 && !at_low.width_clamped);
+  const auto at_high = grid.query("M1", "SUBSTRATE", "", 0.3, -1, -1);
+  assert(at_high.ground == 30 && !at_high.width_clamped);
+  const auto beyond = grid.query("M1", "SUBSTRATE", "", 0.5, -1, -1);
+  assert(beyond.width_clamped && beyond.ground == 30);
   std::istringstream aggregate("P M1 SUBSTRATE - 1\n-1 -1 8 0 0\n-1 1 5 0 3\n1 -1 5 3 0\n1 1 2 3 3\n");
   grid.read(aggregate);
   const auto reloaded = grid.query("M1", "SUBSTRATE", "", 1, -1, -1);

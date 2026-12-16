@@ -30,6 +30,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "FixedRouting.h"
 #include "flute.h"
 #include "idm.h"
 
@@ -708,7 +709,7 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     layers.push_back({horizontal, pitch, std::max(0.0, spacing), std::max(0.0, static_cast<double>(layer->get_min_width()))});
   }
 
-  auto pushRect = [&](idb::IdbLayer* layer, idb::IdbRect* rect, bool is_macro) {
+  auto pushRect = [&](idb::IdbLayer* layer, const idb::IdbRect* rect, bool is_macro) {
     auto it = layer_id_map.find(layer);
     if (rect != nullptr && it != layer_id_map.end()) {
       rects.push_back({
@@ -745,11 +746,12 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     }
     return count;
   };
+  const auto routeSignal = [](idb::IdbNet* net) { return net && !net->is_clock() && !net->is_pdn() && !preserveFixedRouting(*net); };
   auto pushInactivePin = [&](idb::IdbPin* pin, bool is_macro) {
     if (pin == nullptr) {
       return;
     }
-    if (pin->get_net() != nullptr && !pin->get_net()->is_pdn() && !pin->get_net()->is_clock() && countNetPins(pin->get_net()) > 1) {
+    if (routeSignal(pin->get_net()) && countNetPins(pin->get_net()) > 1) {
       return;
     }
     for (auto* shape : pin->get_port_box_list()) {
@@ -760,25 +762,26 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     }
   };
 
-  if (auto* special_nets = design->get_special_net_list()) {
-    for (auto* net : special_nets->get_net_list()) {
-      if (net == nullptr || net->get_wire_list() == nullptr) {
+  // FastEGR estimates aggregate track supply, including occupied signal tracks.
+  const auto pushFixed = [&](auto* wires) {
+    for (auto* wire : wires->get_wire_list()) {
+      if (!wire) {
         continue;
       }
-      for (auto* wire : net->get_wire_list()->get_wire_list()) {
-        if (wire == nullptr) {
-          continue;
-        }
-        for (auto* seg : wire->get_segment_list()) {
-          if (seg == nullptr) {
-            continue;
-          }
-          if (seg->is_via()) {
-            pushVia(seg->get_via());
-          } else {
-            pushRect(seg->get_layer(), seg->get_bounding_box(), false);
+      for (auto* segment : wire->get_segment_list()) {
+        if (segment) {
+          const idb::IdbRoutingGeometry geometry(segment);
+          for (const auto& [layer, rect] : geometry.rectangles()) {
+            pushRect(layer, &rect, false);
           }
         }
+      }
+    }
+  };
+  if (auto* special_nets = design->get_special_net_list()) {
+    for (auto* net : special_nets->get_net_list()) {
+      if (net && net->get_wire_list()) {
+        pushFixed(net->get_wire_list());
       }
     }
   }
@@ -788,6 +791,15 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
   const std::vector<idb::IdbNet*> empty_signals;
   const auto& instances = design->get_instance_list() ? design->get_instance_list()->get_instance_list() : empty_instances;
   const auto& signals = design->get_net_list() ? design->get_net_list()->get_net_list() : empty_signals;
+  for (auto* net : signals) {
+    if (!net) {
+      continue;
+    }
+    pushFixed(net->get_special_wire_list());
+    if (net->get_wire_list()->get_num() && (net->get_wire_list()->has_fixed_wire() || !routeSignal(net) || countNetPins(net) <= 1)) {
+      pushFixed(net->get_wire_list());
+    }
+  }
   if (config.build_netlist_from_idb) {
     instance_node_map.reserve(instances.size());
     netlist.node_x.reserve(instances.size());
@@ -795,7 +807,7 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     netlist.node_movable.reserve(instances.size());
     size_t pin_count = 0;
     for (auto* net : signals) {
-      if (net != nullptr && !net->is_clock() && !net->is_pdn()) {
+      if (routeSignal(net)) {
         pin_count += static_cast<size_t>(countNetPins(net));
       }
     }
@@ -850,7 +862,7 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
   }
   if (config.build_netlist_from_idb) {
     for (auto* net : signals) {
-      if (net != nullptr && !net->is_clock() && !net->is_pdn()) {
+      if (routeSignal(net)) {
         for (auto* pin_list : {net->get_instance_pin_list(), net->get_io_pins()}) {
           if (pin_list != nullptr) {
             for (auto* pin : pin_list->get_pin_list()) {

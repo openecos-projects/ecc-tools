@@ -93,19 +93,26 @@ inline DieSide getInstanceDieSide(const Database& database, const Instance& inst
   const int32_t bottom = std::abs(box.get_ll_y() - die.get_ll_y());
   const int32_t top = std::abs(die.get_ur_y() - box.get_ur_y());
   const int32_t min_distance = std::min({left, right, bottom, top});
-  if (min_distance == left) return DieSide::kLeft;
-  if (min_distance == right) return DieSide::kRight;
-  if (min_distance == bottom) return DieSide::kBottom;
+  if (min_distance == left)
+    return DieSide::kLeft;
+  if (min_distance == right)
+    return DieSide::kRight;
+  if (min_distance == bottom)
+    return DieSide::kBottom;
   return DieSide::kTop;
 }
 
 inline int32_t coreFacingCoordinate(const InstancePinShape& shape, DieSide side)
 {
   switch (side) {
-    case DieSide::kLeft: return shape.get_ur_x();
-    case DieSide::kRight: return -shape.get_ll_x();
-    case DieSide::kBottom: return shape.get_ur_y();
-    case DieSide::kTop: return -shape.get_ll_y();
+    case DieSide::kLeft:
+      return shape.get_ur_x();
+    case DieSide::kRight:
+      return -shape.get_ll_x();
+    case DieSide::kBottom:
+      return shape.get_ur_y();
+    case DieSide::kTop:
+      return -shape.get_ll_y();
   }
   return 0;
 }
@@ -123,36 +130,29 @@ inline std::vector<PlanarRect> subtractRectFromList(const std::vector<PlanarRect
       result.push_back(r);
       continue;
     }
-    if (r.get_ll_x() < lx) result.emplace_back(r.get_ll_x(), r.get_ll_y(), lx, r.get_ur_y());
-    if (ux < r.get_ur_x()) result.emplace_back(ux, r.get_ll_y(), r.get_ur_x(), r.get_ur_y());
-    if (r.get_ll_y() < ly) result.emplace_back(lx, r.get_ll_y(), ux, ly);
-    if (uy < r.get_ur_y()) result.emplace_back(lx, uy, ux, r.get_ur_y());
+    if (r.get_ll_x() < lx)
+      result.emplace_back(r.get_ll_x(), r.get_ll_y(), lx, r.get_ur_y());
+    if (ux < r.get_ur_x())
+      result.emplace_back(ux, r.get_ll_y(), r.get_ur_x(), r.get_ur_y());
+    if (r.get_ll_y() < ly)
+      result.emplace_back(lx, r.get_ll_y(), ux, ly);
+    if (uy < r.get_ur_y())
+      result.emplace_back(lx, uy, ux, r.get_ur_y());
   }
   return result;
 }
 
-inline void collectIOCorePortTasks(
-    Database& database,
-    const Config& config,
-    const std::map<std::pair<std::string, std::string>, int32_t>& bindings,
-    std::map<int32_t, IOStripeMap>& stripe_targets,
-    PGGeometryIndex& geometry,
-    PGGeometryIndex& /*io_paths*/,
-    std::vector<IOPortTask>& tasks,
-    std::vector<IOCoreFailure>& failures)
+inline void collectIOCorePortTasks(Database& database, const Config& config, const PGPinBindings& bindings, std::map<int32_t, IOStripeMap>& stripe_targets,
+                                   PGGeometryIndex& geometry, std::vector<IOPortTask>& tasks, std::vector<IOCoreFailure>& failures)
 {
   auto is_io_core_net = [&](const std::string& net_name) {
-    return std::find(config.pg_io_core_connect.nets.begin(), config.pg_io_core_connect.nets.end(), net_name)
-           != config.pg_io_core_connect.nets.end();
+    return std::find(config.pg_io_core_connect.nets.begin(), config.pg_io_core_connect.nets.end(), net_name) != config.pg_io_core_connect.nets.end();
   };
-  auto has_routing_layer = [&](const std::string& layer_name) {
-    return database.get_routing_layer_name_to_idx_map().contains(layer_name);
-  };
-  const int32_t configured_bridge_spacing = config.pg_io_core_connect.bridge_min_spacing_micron > 0.0
-                                                ? static_cast<int32_t>(std::ceil(
-                                                      config.pg_io_core_connect.bridge_min_spacing_micron
-                                                      * static_cast<double>(database.get_micron_dbu())))
-                                                : 0;
+  auto has_routing_layer = [&](const std::string& layer_name) { return database.get_routing_layer_name_to_idx_map().contains(layer_name); };
+  const int32_t configured_bridge_spacing
+      = config.pg_io_core_connect.bridge_min_spacing_micron > 0.0
+            ? static_cast<int32_t>(std::ceil(config.pg_io_core_connect.bridge_min_spacing_micron * static_cast<double>(database.get_micron_dbu())))
+            : 0;
   auto layer_lateral_clear = [&](const std::string& layer_name) {
     auto it = database.get_routing_layer_name_to_idx_map().find(layer_name);
     if (it == database.get_routing_layer_name_to_idx_map().end()) {
@@ -184,10 +184,16 @@ inline void collectIOCorePortTasks(
       geometry.add(shape.get_layer_name(), shape, binding == bindings.end() ? -1 : binding->second);
       pins_by_layer[shape.get_layer_name()].push_back(&shape);
     }
+    if (instance.get_macro()) {
+      for (const auto& shape : instance.get_pin_shape_list()) {
+        geometry.add(shape.get_layer_name(), shape, pinNet(bindings, instance, shape));
+      }
+    }
     const DieSide side = getInstanceDieSide(database, instance);
     const PlanarRect& cell_box = instance.get_bounding_rect();
     for (const auto& shape : FPI.getPlacedShapes(instance, master.get_obstruction_shapes())) {
-      if (io_master && !shape.get_pin_name().empty()) {
+      if (!shape.get_pin_name().empty()) {
+        geometry.add(shape.get_layer_name(), shape, pinNet(bindings, instance, shape));
         continue;
       }
       if (!io_master) {
@@ -199,25 +205,21 @@ inline void collectIOCorePortTasks(
       if (pin_it != pins_by_layer.end()) {
         const int32_t lateral = layer_lateral_clear(shape.get_layer_name());
         for (const InstancePinShape* pin : pin_it->second) {
-          const bool overlaps_pin = shape.get_ll_x() < pin->get_ur_x() && pin->get_ll_x() < shape.get_ur_x()
-                                    && shape.get_ll_y() < pin->get_ur_y() && pin->get_ll_y() < shape.get_ur_y();
+          const bool overlaps_pin = shape.get_ll_x() < pin->get_ur_x() && pin->get_ll_x() < shape.get_ur_x() && shape.get_ll_y() < pin->get_ur_y()
+                                    && pin->get_ll_y() < shape.get_ur_y();
           const int32_t pad_lateral = overlaps_pin ? lateral : 0;
           // Carve the pin itself and any cell-internal OBS strictly shielded
           // behind it, while preserving all OBS in front of recessed pins and
           // unpinned lateral flanks on every PDK routing layer.
           PlanarRect cutout = *pin;
           if (side == DieSide::kLeft) {
-            cutout.set_rect(std::min(cell_box.get_ll_x(), shape.get_ll_x()), pin->get_ll_y() - pad_lateral,
-                            pin->get_ur_x(), pin->get_ur_y() + pad_lateral);
+            cutout.set_rect(std::min(cell_box.get_ll_x(), shape.get_ll_x()), pin->get_ll_y() - pad_lateral, pin->get_ur_x(), pin->get_ur_y() + pad_lateral);
           } else if (side == DieSide::kRight) {
-            cutout.set_rect(pin->get_ll_x(), pin->get_ll_y() - pad_lateral,
-                            std::max(cell_box.get_ur_x(), shape.get_ur_x()), pin->get_ur_y() + pad_lateral);
+            cutout.set_rect(pin->get_ll_x(), pin->get_ll_y() - pad_lateral, std::max(cell_box.get_ur_x(), shape.get_ur_x()), pin->get_ur_y() + pad_lateral);
           } else if (side == DieSide::kBottom) {
-            cutout.set_rect(pin->get_ll_x() - pad_lateral, std::min(cell_box.get_ll_y(), shape.get_ll_y()),
-                            pin->get_ur_x() + pad_lateral, pin->get_ur_y());
+            cutout.set_rect(pin->get_ll_x() - pad_lateral, std::min(cell_box.get_ll_y(), shape.get_ll_y()), pin->get_ur_x() + pad_lateral, pin->get_ur_y());
           } else {
-            cutout.set_rect(pin->get_ll_x() - pad_lateral, pin->get_ll_y(),
-                            pin->get_ur_x() + pad_lateral, std::max(cell_box.get_ur_y(), shape.get_ur_y()));
+            cutout.set_rect(pin->get_ll_x() - pad_lateral, pin->get_ll_y(), pin->get_ur_x() + pad_lateral, std::max(cell_box.get_ur_y(), shape.get_ur_y()));
           }
           obs_pieces = subtractRectFromList(obs_pieces, cutout);
           if (obs_pieces.empty()) {
@@ -289,38 +291,14 @@ inline void collectIOCorePortTasks(
         ports[shape.get_port_idx()].push_back(&shape);
       }
     }
-    bool has_core_port = false;
-    for (const auto& [port, port_shapes] : ports) {
-      if (std::any_of(port_shapes.begin(), port_shapes.end(), [](const auto* shape) { return shape->is_core_port(); })) {
-        has_core_port = true;
-        break;
-      }
-    }
+    const bool has_core_port = std::any_of(ports.begin(), ports.end(), [](const auto& entry) {
+      return std::any_of(entry.second.begin(), entry.second.end(), [](const auto* shape) { return shape->is_core_port(); });
+    });
     if (has_core_port) {
-      std::set<std::string> core_layers;
-      int32_t core_port_idx = -1;
-      for (const auto& [port, port_shapes] : ports) {
-        const bool core_port = std::any_of(port_shapes.begin(), port_shapes.end(), [](const auto* shape) { return shape->is_core_port(); });
-        if (!core_port) continue;
-        if (core_port_idx < 0) core_port_idx = port;
-        for (const auto* shape : port_shapes) core_layers.insert(shape->get_layer_name());
-      }
-      for (auto port_it = ports.begin(); port_it != ports.end();) {
-        const bool core_port = std::any_of(port_it->second.begin(), port_it->second.end(), [](const auto* shape) { return shape->is_core_port(); });
-        if (core_port) {
-          ++port_it;
-          continue;
-        }
-        std::vector<const InstancePinShape*> kept;
-        for (const auto* shape : port_it->second) {
-          if (!core_layers.contains(shape->get_layer_name())) kept.push_back(shape);
-        }
-        if (!kept.empty() && core_port_idx >= 0) {
-          auto& core_shapes = ports[core_port_idx];
-          core_shapes.insert(core_shapes.end(), kept.begin(), kept.end());
-        }
-        port_it = ports.erase(port_it);
-      }
+      std::erase_if(ports, [](auto& entry) {
+        std::erase_if(entry.second, [](const auto* shape) { return !shape->is_core_port(); });
+        return entry.second.empty();
+      });
     }
     if (ports.empty()) {
       failures.push_back({terminal, "NO_ROUTING_SHAPE"});
@@ -332,7 +310,8 @@ inline void collectIOCorePortTasks(
     for (const auto& [port, shapes] : ports) {
       std::map<std::string, std::vector<const InstancePinShape*>> layer_shapes;
       for (const auto* shape : shapes) {
-        if (!has_routing_layer(shape->get_layer_name())) continue;
+        if (!has_routing_layer(shape->get_layer_name()))
+          continue;
         if (!config.pg_io_core_connect.pin_layers.empty()
             && std::find(config.pg_io_core_connect.pin_layers.begin(), config.pg_io_core_connect.pin_layers.end(), shape->get_layer_name())
                    == config.pg_io_core_connect.pin_layers.end()) {
@@ -348,7 +327,8 @@ inline void collectIOCorePortTasks(
       std::map<std::string, std::vector<InstancePinShape>> rails;
       for (auto& [layer, candidates] : layer_shapes) {
         int32_t outer_edge = INT32_MIN;
-        for (const auto* shape : candidates) outer_edge = std::max(outer_edge, coreFacingCoordinate(*shape, side));
+        for (const auto* shape : candidates)
+          outer_edge = std::max(outer_edge, coreFacingCoordinate(*shape, side));
         auto normal_interval = [&](const InstancePinShape& shape) {
           return normal_x ? std::pair{shape.get_ll_x(), shape.get_ur_x()} : std::pair{shape.get_ll_y(), shape.get_ur_y()};
         };
@@ -358,12 +338,14 @@ inline void collectIOCorePortTasks(
           return std::pair{normal_interval(*a), tangent_low(*a)} < std::pair{normal_interval(*b), tangent_low(*b)};
         });
         for (const auto* shape : candidates) {
-          if (config.pg_io_core_connect.select_outermost_pin && coreFacingCoordinate(*shape, side) != outer_edge) continue;
+          if (config.pg_io_core_connect.select_outermost_pin && coreFacingCoordinate(*shape, side) != outer_edge)
+            continue;
           auto& merged = rails[layer];
-          if (!merged.empty() && normal_interval(merged.back()) == normal_interval(*shape)
-              && tangent_low(*shape) <= tangent_high(merged.back())) {
-            if (normal_x) merged.back().set_ur_y(std::max(merged.back().get_ur_y(), shape->get_ur_y()));
-            else merged.back().set_ur_x(std::max(merged.back().get_ur_x(), shape->get_ur_x()));
+          if (!merged.empty() && normal_interval(merged.back()) == normal_interval(*shape) && tangent_low(*shape) <= tangent_high(merged.back())) {
+            if (normal_x)
+              merged.back().set_ur_y(std::max(merged.back().get_ur_y(), shape->get_ur_y()));
+            else
+              merged.back().set_ur_x(std::max(merged.back().get_ur_x(), shape->get_ur_x()));
           } else {
             merged.push_back(*shape);
           }
@@ -378,9 +360,8 @@ inline void collectIOCorePortTasks(
         deduped.reserve(rails[layer].size());
         for (const auto& candidate_rail : rails[layer]) {
           const bool subsumed = std::any_of(deduped.begin(), deduped.end(), [&](const InstancePinShape& kept) {
-            return coreFacingCoordinate(kept, side) == coreFacingCoordinate(candidate_rail, side)
-                   && tangent_low(kept) <= tangent_low(candidate_rail) && tangent_high(candidate_rail) <= tangent_high(kept)
-                   && min_span(kept) >= min_span(candidate_rail);
+            return coreFacingCoordinate(kept, side) == coreFacingCoordinate(candidate_rail, side) && tangent_low(kept) <= tangent_low(candidate_rail)
+                   && tangent_high(candidate_rail) <= tangent_high(kept) && min_span(kept) >= min_span(candidate_rail);
           });
           if (!subsumed) {
             deduped.push_back(candidate_rail);
@@ -391,7 +372,8 @@ inline void collectIOCorePortTasks(
 
       std::set<std::string> required_layers;
       for (const auto& [layer, layer_rails] : rails) {
-        if (!layer_rails.empty()) required_layers.insert(layer);
+        if (!layer_rails.empty())
+          required_layers.insert(layer);
       }
       if (required_layers.empty()) {
         failures.push_back({terminal + " PORT " + std::to_string(port), "PIN_LAYER_UNAVAILABLE"});
@@ -404,21 +386,24 @@ inline void collectIOCorePortTasks(
         continue;
       }
 
-      bool outside_core = outermost_rail_outside_core(side, rails);
-      for (const auto& task : tasks) {
-        if (task.instance == &instance && task.outside_core) {
-          outside_core = true;
-          break;
-        }
-      }
+      const bool outside_core = outermost_rail_outside_core(side, rails);
       tasks.push_back({&instance, port, net_idx, side, &target_it->second, std::move(rails), {}, {}, 0, {}, outside_core});
-      if (outside_core) {
-        for (auto& task : tasks) {
-          if (task.instance == &instance) task.outside_core = true;
-        }
-      }
     }
   }
 }
+
+struct IOCoreRouteStats
+{
+  int32_t direct_connections = 0;
+  int32_t bridge_connections = 0;
+  int32_t cross_layer_connections = 0;
+  int32_t pin_cross_section_failures = 0;
+  int32_t stripe_cross_section_failures = 0;
+  int32_t io_inner_boundary_failures = 0;
+  int32_t stripe_inner_boundary_failures = 0;
+};
+
+void reportIOCoreConnect(const Config& config, std::vector<IOPortTask>& tasks, std::vector<IOCoreFailure>& failures, const IOCoreRouteStats& stats,
+                         const std::vector<std::string>& contact_details);
 
 }  // namespace ifp

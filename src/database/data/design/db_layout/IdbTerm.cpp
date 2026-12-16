@@ -148,6 +148,9 @@ void IdbPort::set_io_bounding_box()
   int32_t bounding_box_ur_x = INT_MIN;
   int32_t bounding_box_ur_y = INT_MIN;
   for (IdbLayerShape* layer_shape : _layer_shape_list) {
+    if (!layer_shape || layer_shape->get_rect_list().empty()) {
+      continue;
+    }
     IdbRect rect = layer_shape->get_bounding_box();
     bounding_box_ll_x = std::min(bounding_box_ll_x, rect.get_low_x());
     bounding_box_ll_y = std::min(bounding_box_ll_y, rect.get_low_y());
@@ -155,6 +158,11 @@ void IdbPort::set_io_bounding_box()
     bounding_box_ur_y = std::max(bounding_box_ur_y, rect.get_high_y());
   }
 
+  // A DEF port can be placed before its first shape has been added.
+  if (bounding_box_ll_x > bounding_box_ur_x || bounding_box_ll_y > bounding_box_ur_y) {
+    _io_bounding_box->set_rect(_coordinate->get_x(), _coordinate->get_y(), _coordinate->get_x(), _coordinate->get_y());
+    return;
+  }
   _io_bounding_box->set_rect(_coordinate->get_x() + bounding_box_ll_x, _coordinate->get_y() + bounding_box_ll_y,
                              _coordinate->get_x() + bounding_box_ur_x, _coordinate->get_y() + bounding_box_ur_y);
 }

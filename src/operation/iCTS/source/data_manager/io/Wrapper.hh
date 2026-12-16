@@ -31,6 +31,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -64,6 +65,7 @@ class RawLibertyGeneration;
 namespace icts {
 
 class Clock;
+struct FastStaParasiticNetFact;
 class Config;
 class Design;
 class Inst;
@@ -418,7 +420,8 @@ class Wrapper
   auto queryClockRouteObstructions(const std::vector<unsigned>& clock_layers, std::optional<double> wire_width_um = std::nullopt,
                                    ClockMacroBypassPolicy bypass_policy = ClockMacroBypassPolicy::kCapacityAwareUpperBypass) const -> ClockRouteObstructions;
   auto queryClockBypassFixedMetal(const ClockWireTechnology& technology, std::optional<double> wire_width_um) const -> std::vector<ClockWirePinMetal>;
-  auto queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances = nullptr) const -> std::optional<std::vector<ClockWireFixedMetal>>;
+  auto queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances = nullptr,
+                                  const ClockWireTechnology* technology = nullptr) const -> std::optional<std::vector<ClockWireFixedMetal>>;
   auto queryClockPinAccessObstructions(const ClockWireTechnology& technology, std::optional<double> width_um) const -> ClockRouteObstructions;
   auto queryClockPinLayers(const Pin& pin) const -> std::vector<int32_t>;
   auto queryClockPinAccess(const std::string& inst_name, const std::string& master, const std::string& pin_name, const Point<int>& canonical_location,
@@ -450,6 +453,7 @@ class Wrapper
   auto countClockNetDrivers(const std::string& name) const -> std::size_t;
   auto hasOnlyClockDesignNetPins(const Design& design, const std::string& name) const -> bool;
   auto hasPreexistingNetRouting(const std::string& name) const -> bool;
+  auto hasSignalTrunk(const std::string& name) const -> bool;
   auto isPreexistingRoutedNet(const std::string& name) const -> bool;
   auto hasPreexistingRoutedInstConnection(const std::string& inst_name) const -> bool;
   auto hasNonPgSpecialNetConnection(const std::string& inst_name) const -> bool;
@@ -472,7 +476,8 @@ class Wrapper
   auto readClocks(Design& design, const std::vector<std::pair<std::string, std::string>>& clock_net_pairs) -> bool;
   auto readTraceClockTargets(Design& design, const std::vector<ClockTraceClockTarget>& clock_targets) -> bool;
   auto traceSdcClocks(const SdcClockTraceInput& input) const -> ClockTraceBuild;
-  auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks) -> WrapperWriteSummary;
+  auto writeClocksDetailed(Design& design, const std::vector<Clock*>& clocks, const ClockWireTechnology* technology = nullptr,
+                           std::span<const FastStaParasiticNetFact> routes = {}) -> WrapperWriteSummary;
   auto collectLogicCellGeometries() const -> std::vector<WrapperCellGeometry>;
   auto queryInstGeometry(const std::string& inst_name) const -> std::optional<WrapperCellGeometry>;
   auto queryInstOrientation(const std::string& name) const -> std::optional<CellOrientation>;

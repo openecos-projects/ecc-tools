@@ -40,6 +40,7 @@ struct OwnerRef
   uint32_t path2 = 0;
   uint32_t path3 = 0;
   NameId name_id = 0;
+  int32_t mask = 0;  // DEF mask of this metal or via layer, zero if uncolored.
 };
 
 inline std::string_view owner_type_label(OwnerType type)

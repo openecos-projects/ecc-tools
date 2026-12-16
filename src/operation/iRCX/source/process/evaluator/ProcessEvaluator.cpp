@@ -72,7 +72,9 @@ ProcessResult<EffectiveWireGeometry> scalarEtch(const ProcessConductor& conducto
       ? conductor.get_resistive_only_etch() : conductor.get_capacitive_only_etch());
   geometry.width -= 2 * scalar;
   if (!positive(geometry.width))
-    return "invalid width after scalar etch on " + conductor.get_layer_name();
+    return std::string(domain == ProcessEffectType::kResistance ? "invalid resistance wire width after ETCH/RESISTIVE_ONLY_ETCH on "
+                                                                 : "invalid capacitance wire width after ETCH/CAPACITIVE_ONLY_ETCH on ")
+           + conductor.get_layer_name();
   return geometry;
 }
 }
@@ -106,6 +108,7 @@ ProcessResult<EffectiveWireGeometry> evaluateWireGeometry(const ProcessConductor
     return "final sidewalls overlap fixed neighbors on " + conductor.get_layer_name();
   return geometry;
 }
+
 namespace {
 const EffectiveWireSegment* segmentAt(const std::vector<EffectiveWireSegment>& segments, double coordinate)
 {
@@ -113,8 +116,11 @@ const EffectiveWireSegment* segmentAt(const std::vector<EffectiveWireSegment>& s
       [](const EffectiveWireSegment& segment, double point) { return segment.end <= point; });
   return it != segments.end() && it->start <= coordinate ? &*it : nullptr;
 }
+
+enum class ProfileView { kDrawn, kEtched, kCapacitanceGrid };
+
 ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput> wires, const WireGeometryProfiles& profiles,
-    std::size_t wire_index, const EffectiveWireSegment& segment, bool drawn)
+    std::size_t wire_index, const EffectiveWireSegment& segment, ProfileView view)
 {
   const auto& wire = wires[wire_index];
   const auto& span = wire.spans[segment.source_span];
@@ -124,7 +130,7 @@ ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput>
     if (neighbor_index == kNoWireNeighbor) continue;
     const auto& neighbor = wires[neighbor_index];
     const EffectiveWireSegment* adjacent = nullptr;
-    if (!drawn) {
+    if (view != ProfileView::kDrawn) {
       adjacent = segmentAt(profiles[neighbor_index], (segment.start + segment.end) / 2);
       if (!adjacent || adjacent->start > segment.start + 1e-12 || adjacent->end < segment.end - 1e-12)
         return std::string("neighbor geometry does not cover wire span");
@@ -134,18 +140,18 @@ ProcessResult<WireGeometryQuery> profileQuery(std::span<const WireGeometryInput>
     const double neighbor_width = adjacent ? adjacent->geometry.width : neighbor.width;
     const double gap = (lower ? center - neighbor_center : neighbor_center - center) - (segment.geometry.width + neighbor_width) / 2;
     const double drawn_gap = (lower ? wire.center - neighbor.center : neighbor.center - wire.center) - (wire.width + neighbor.width) / 2;
-    if (!std::isfinite(gap) || (drawn_gap > 1e-12 && gap < -1e-12))
+    const bool grid = view == ProfileView::kCapacitanceGrid;
+    if (!std::isfinite(gap) || (!grid && drawn_gap > 1e-12 && gap < -1e-12 && !sameWireOwner(wire, neighbor)))
       return std::string("etch creates overlapping or nonfinite adjacent wire geometry");
-    // Existing overlapping rectangles have a contact boundary, not an absent
-    // neighbor. This lookup convention does not merge their electrical topology.
-    (lower ? query.lower_spacing : query.upper_spacing) = std::max(0.0, gap);
+    // Only a spacing closed by the capacitance model needs a wall correction.
+    // Existing contacts keep their zero boundary in both representations.
+    (lower ? query.lower_spacing : query.upper_spacing) = grid && drawn_gap > 1e-12 ? gap : std::max(0.0, gap);
   }
   return query;
 }
 
-
-}
-ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain)
+ProcessResult<WireGeometryProfiles> etchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain,
+                                                 EtchDimensions dimensions, ProfileView output)
 {
   if (domain != ProcessEffectType::kResistance && domain != ProcessEffectType::kCapacitance)
     return std::string("geometry query requires one effect domain");
@@ -173,11 +179,13 @@ ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const Wir
     for (std::size_t j = 0; j < wire.spans.size(); ++j) {
       const auto& span = wire.spans[j];
       EffectiveWireSegment segment{j, span.start, span.end, {wire.width, wire.conductor->get_thickness()}};
-      const auto query = profileQuery(wires, profiles, i, segment, true);
-      if (!query) return query.error + " on wire " + std::to_string(i);
-      const auto geometry = initialGeometry(*wire.conductor, *query, domain);
-      if (!geometry) return geometry.error;
-      segment.geometry = *geometry;
+      if (dimensions == EtchDimensions::kCrossSection) {
+        const auto query = profileQuery(wires, profiles, i, segment, ProfileView::kDrawn);
+        if (!query) return query.error + " on wire " + std::to_string(i);
+        const auto geometry = initialGeometry(*wire.conductor, *query, domain);
+        if (!geometry) return geometry.error;
+        segment.geometry = *geometry;
+      }
       profiles[i].push_back(segment);
     }
   }
@@ -187,6 +195,9 @@ ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const Wir
     for (std::size_t i = 0; i < wires.size(); ++i) {
       const auto& wire = wires[i];
       const auto& tables = wire.conductor->get_etch_table_list();
+      // A following etch table needs physical spacing. Once this layer's
+      // tables finish, additional stages on other layers must not affect it.
+      const auto view = stage < tables.size() ? ProfileView::kEtched : output;
       for (const auto& segment : profiles[i]) {
         const auto& span = wire.spans[segment.source_span];
         std::vector<double> boundaries{segment.start, segment.end};
@@ -206,7 +217,7 @@ ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const Wir
           auto piece = segment;
           piece.start = boundaries[j - 1];
           piece.end = boundaries[j];
-          const auto query = profileQuery(wires, profiles, i, piece, false);
+          const auto query = profileQuery(wires, profiles, i, piece, view);
           if (!query) return query.error + " on wire " + std::to_string(i);
           if (stage < tables.size() && applies(tables[stage].get_effect_type(), domain)) {
             const auto geometry = etchStep(tables[stage], piece.geometry, query->lower_spacing, query->upper_spacing);
@@ -227,6 +238,18 @@ ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const Wir
   }
   return profiles;
 }
+}  // namespace
+
+ProcessResult<WireGeometryProfiles> evaluateWireEtchProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain, EtchDimensions dimensions)
+{
+  return etchProfiles(wires, domain, dimensions, ProfileView::kEtched);
+}
+
+ProcessResult<WireGeometryProfiles> evaluateCapacitanceGridProfiles(std::span<const WireGeometryInput> wires)
+{
+  return etchProfiles(wires, ProcessEffectType::kCapacitance, EtchDimensions::kPlanar, ProfileView::kCapacitanceGrid);
+}
+
 ProcessResult<WireGeometryProfiles> evaluateWireGeometryProfiles(std::span<const WireGeometryInput> wires, ProcessEffectType domain)
 {
   auto profiles = evaluateWireEtchProfiles(wires, domain);
@@ -251,8 +274,10 @@ ProcessResult<double> evaluateWireResistance(const ProcessConductor& conductor, 
   return evaluateWireResistanceFromGeometry(conductor, query, *geometry, length, temperature, nominal_temperature);
 }
 ProcessResult<double> evaluateWireResistanceFromGeometry(const ProcessConductor& conductor, const WireGeometryQuery& query,
-    const EffectiveWireGeometry& geometry, double length, double temperature, double nominal_temperature)
+    const EffectiveWireGeometry& geometry, double length, double temperature, double nominal_temperature,
+    std::optional<WireResistanceModel> selection)
 {
+  const auto model = selection.value_or(conductor.get_resistance_model());
   if (const auto* issue = findEvaluationIssue(conductor.get_evaluation_issues(), ProcessEffectType::kResistance))
     return "cannot evaluate conductor " + conductor.get_layer_name() + ": " + issue->field + ": " + issue->message;
   if (!positive(geometry.width) || !positive(geometry.thickness))
@@ -267,7 +292,7 @@ ProcessResult<double> evaluateWireResistanceFromGeometry(const ProcessConductor&
   double rho = 0, sheet = 0;
   std::optional<double> table;
   bool rho_table = false;
-  switch (conductor.get_resistance_model()) {
+  switch (model) {
     case WireResistanceModel::kResistivity: rho = conductor.get_resistivity(); break;
     case WireResistanceModel::kSheet: sheet = conductor.get_sheet_resistance(); break;
     case WireResistanceModel::kSheetByWidth:
@@ -287,7 +312,7 @@ ProcessResult<double> evaluateWireResistanceFromGeometry(const ProcessConductor&
     case WireResistanceModel::kNone:
       return "missing resistance model on " + name;
   }
-  if (conductor.get_resistance_model() != WireResistanceModel::kResistivity && conductor.get_resistance_model() != WireResistanceModel::kSheet) {
+  if (model != WireResistanceModel::kResistivity && model != WireResistanceModel::kSheet) {
     if (!table)
       return "missing or out-of-range resistance table on " + name;
     if (!positive(*table))

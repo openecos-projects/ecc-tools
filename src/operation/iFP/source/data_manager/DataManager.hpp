@@ -35,8 +35,7 @@ class DataManager
   // setter
 
   // function
-  void input(std::map<std::string, std::any>& config_map);
-  void output();
+  void finalizeInput();
 
  private:
   // self

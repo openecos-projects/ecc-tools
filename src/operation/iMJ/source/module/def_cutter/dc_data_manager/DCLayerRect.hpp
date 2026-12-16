@@ -24,7 +24,8 @@ class DCLayerRect
 {
  public:
   DCLayerRect() = default;
-  DCLayerRect(const std::string& layer_name, const DCRect& rect) : _layer_name(layer_name), _rect(rect) {}
+  DCLayerRect(const std::string& layer_name, const DCRect& rect, int32_t mask = 0) : _layer_name(layer_name), _rect(rect), _mask(mask) {}
+  int32_t get_mask() const { return _mask; }
   ~DCLayerRect() = default;
   // getter
   std::string& get_layer_name() { return _layer_name; }
@@ -40,6 +41,7 @@ class DCLayerRect
  private:
   std::string _layer_name;
   DCRect _rect;
+  int32_t _mask = 0;
 };
 
 }  // namespace imj

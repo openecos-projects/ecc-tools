@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "SupplyCurrent.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 
 #include "Logger.hpp"
 
 namespace iemir {
+namespace {
+bool isFullEmirReportsEnabled()
+{
+  const char* value = std::getenv("ECC_EMIR_FULL_REPORTS");
+  return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
+}  // namespace
 
 double graphSourceVoltage(PowerGraph& graph, std::map<uint64_t, InstancePower>& powers)
 {
@@ -91,11 +100,18 @@ void reportSupplyCoverage(Database& database, const std::string& path, bool allo
       }
     }
   }
-  std::ofstream output(path);
-  if (!output) {
-    throw std::runtime_error("Cannot create supply coverage report: " + path);
+  const bool emit_tsv = isFullEmirReportsEnabled();
+  std::ofstream output;
+  if (emit_tsv) {
+    output.open(path);
+    if (!output) {
+      throw std::runtime_error("Cannot create supply coverage report: " + path);
+    }
+    output << "instance_id\tpower_pin\tground_pin\tvoltage_v\tcurrent_a\tpower_net\tground_net\tpower_analyzed\tground_analyzed\n" << std::setprecision(17);
+  } else {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
   }
-  output << "instance_id\tpower_pin\tground_pin\tvoltage_v\tcurrent_a\tpower_net\tground_net\tpower_analyzed\tground_analyzed\n" << std::setprecision(17);
   double total = 0.0;
   double analyzed = 0.0;
   double incomplete_power = 0.0;
@@ -132,8 +148,10 @@ void reportSupplyCoverage(Database& database, const std::string& path, bool allo
       incomplete_power += (!power_active || !ground_active) ? supply.voltage * supply.current : 0.0;
       unmapped_power_current += power_active ? 0.0 : supply.current;
       unmapped_ground_current += ground_active ? 0.0 : supply.current;
-      output << id << '\t' << pin << '\t' << supply.ground_pin << '\t' << supply.voltage << '\t' << supply.current << '\t' << power_net << '\t' << ground_net
-             << '\t' << power_active << '\t' << ground_active << '\n';
+      if (emit_tsv) {
+        output << id << '\t' << pin << '\t' << supply.ground_pin << '\t' << supply.voltage << '\t' << supply.current << '\t' << power_net << '\t' << ground_net
+               << '\t' << power_active << '\t' << ground_active << '\n';
+      }
     }
   }
   const auto summary_path = std::filesystem::path(path).replace_extension(".rpt");

@@ -86,7 +86,7 @@ auto Wrapper::init(idb::IdbBuilder* idb) -> void
   _idb = idb;
   _idb_design = _idb->get_def_service()->get_design();
   _idb_layout = _idb->get_lef_service()->get_layout();
-  _clock_wire_occupancy.reset();
+  clearClockWireGeometry();
 }
 
 auto Wrapper::reset() -> void
@@ -94,7 +94,7 @@ auto Wrapper::reset() -> void
   _idb = nullptr;
   _idb_design = nullptr;
   _idb_layout = nullptr;
-  _clock_wire_occupancy.reset();
+  clearClockWireGeometry();
   _liberty_loaded = false;
   _lib_cell_by_master.clear();
   _liberty_generation.reset();

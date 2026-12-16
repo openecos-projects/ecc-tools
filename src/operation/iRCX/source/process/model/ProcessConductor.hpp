@@ -57,6 +57,11 @@ class ProcessConductor
   double get_etch() const { return _etch; }
   double get_resistive_only_etch() const { return _resistive_only_etch; }
   double get_capacitive_only_etch() const { return _capacitive_only_etch; }
+  // Average lateral spacing between signal wires and metal fill, in micrometres.
+  // Parsed metadata; currently not used in geometry calculations.
+  double get_fill_spacing() const { return _fill_spacing; }
+  // Minimum routing spacing in micrometres (SMIN).
+  double get_min_spacing() const { return _min_spacing; }
   ProcessTable1D& get_sheet_resistance_by_width_table() { return _sheet_resistance_by_width_table; }
   const ProcessTable1D& get_sheet_resistance_by_width_table() const { return _sheet_resistance_by_width_table; }
   ProcessTable1D& get_tmpr_coefficient1_by_width_table() { return _tmpr_coefficient1_by_width_table; }
@@ -93,6 +98,8 @@ class ProcessConductor
   void set_etch(double etch) { _etch = etch; }
   void set_resistive_only_etch(double resistive_only_etch) { _resistive_only_etch = resistive_only_etch; }
   void set_capacitive_only_etch(double capacitive_only_etch) { _capacitive_only_etch = capacitive_only_etch; }
+  void set_fill_spacing(double fill_spacing) { _fill_spacing = fill_spacing; }
+  void set_min_spacing(double min_spacing) { _min_spacing = min_spacing; }
   // function
   void query_tmpr_coefficient(double width, double& tmpr_coefficient1, double& tmpr_coefficient2) const
   {
@@ -126,6 +133,8 @@ class ProcessConductor
   double _etch = 0.0;
   double _resistive_only_etch = 0.0;
   double _capacitive_only_etch = 0.0;
+  double _fill_spacing = 0.0;
+  double _min_spacing = 0.0;
   ProcessTable1D _sheet_resistance_by_width_table;
   ProcessTable1D _tmpr_coefficient1_by_width_table;
   ProcessTable1D _tmpr_coefficient2_by_width_table;

@@ -34,7 +34,6 @@
 #include "IdbLayout.h"
 #include "IdbNet.h"
 #include "IdbPins.h"
-#include "IdbRegularWire.h"
 #include "LocalStubRouter.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
@@ -127,35 +126,21 @@ std::vector<LayerShapeBox> collectGoalShapesForNet(idb::IdbNet* net, const std::
       pushLayerShape(&tsh);
     }
   }
-  if (net && net->get_wire_list()) {
-    for (idb::IdbRegularWire* wire : net->get_wire_list()->get_wire_list()) {
-      if (!wire) {
-        continue;
+  if (net) {
+    // Both sections are legal contact targets. RepairTransaction writes only ordinary ROUTED segments.
+    net->for_each_segment([&](auto* seg) {
+      if (!seg) {
+        return;
       }
-      for (idb::IdbRegularWireSegment* seg : wire->get_segment_list()) {
-        if (!seg) {
-          continue;
-        }
-        if ((seg->is_wire() || seg->is_rect()) && seg->get_layer()) {
-          const int order = static_cast<int>(seg->get_layer()->get_order());
-          const int li = (order <= max_route_order) ? router.layerIdxByOrder(order) : -1;
-          if (li >= 0) {
-            goals.push_back({li, seg->get_segment_rect()});
-          }
-        }
-        if (seg->is_via()) {
-          for (idb::IdbVia* via : seg->get_via_list()) {
-            if (!via) {
-              continue;
-            }
-            idb::IdbLayerShape bsh = via->get_bottom_layer_shape();
-            idb::IdbLayerShape tsh = via->get_top_layer_shape();
-            pushLayerShape(&bsh);
-            pushLayerShape(&tsh);
-          }
+      const idb::IdbRoutingGeometry geometry(seg);
+      for (const auto& [layer, rect] : geometry.rectangles()) {
+        const int order = static_cast<int>(layer->get_order());
+        const int li = order <= max_route_order ? router.layerIdxByOrder(order) : -1;
+        if (li >= 0) {
+          goals.push_back({li, rect});
         }
       }
-    }
+    });
   }
   return goals;
 }

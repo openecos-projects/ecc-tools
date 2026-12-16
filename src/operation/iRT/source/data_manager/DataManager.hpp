@@ -46,6 +46,11 @@ class DataManager
   void releaseAfterVR();
 
 #if 1  // 更新Database
+  bool hasFixedCuts() const { return !_database.get_type_layer_fixed_rect_rtree_map()[false].empty() || !_macro_cut_trees.empty(); }
+  bool hasFixedCutObstacleConflict(int32_t net_idx, const PlanarCoord& coord, const ViaMaster& via) const;
+  bool hasFixedCutObstacleConflict(int32_t net_idx, const AccessPoint& ap, int32_t below_layer) const;
+  bool hasDefaultCutObstacleConflict(int32_t net_idx, const LayerCoord& coord) const;
+  bool filterAccessPointVias(int32_t net_idx, AccessPoint& candidate) const;
   void rebuildAccessPointRTree();
   void rebuildGlobalResultRTree();
   void updateViolationToRTree(ChangeType change_type, const Violation& violation);
@@ -108,6 +113,9 @@ class DataManager
   // config & database
   Config _config;
   Database _database;
+  using MacroCutTree = bgi::rtree<std::pair<BGRectInt, const MacroObsLayer*>, bgi::quadratic<16>>;
+  std::map<int32_t, MacroCutTree> _macro_cut_trees;
+  const ViaMaster* findViaMaster(int32_t below_layer, int32_t via_idx) const;
   std::atomic<bool> _global_result_rtree_dirty{true};
   std::mutex _global_result_rtree_mutex;
 

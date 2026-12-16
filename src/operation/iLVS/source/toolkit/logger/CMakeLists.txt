@@ -10,12 +10,8 @@ add_library(ilvs_logger
     ${ILVS_TOOLKIT}/logger/Logger.cpp
 )
 
-target_link_libraries(ilvs_logger
-    PUBLIC
-    ilvs_data_manager
-)
-
 target_include_directories(ilvs_logger
     PUBLIC
     ${ILVS_TOOLKIT}/logger
+    ${ILVS_DATA_MANAGER}/advance
 )
