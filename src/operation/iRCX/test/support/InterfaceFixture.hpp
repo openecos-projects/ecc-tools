@@ -216,6 +216,7 @@ void checkPatternGridInput(const std::string& scenario);
 void checkGridGeometry(const std::string& scenario);
 void checkPartitionedCapacitance();
 void checkSpefEscaping();
+void checkGzipSpef();
 void checkSpefWriter(bool check_names);
 
 }  // namespace ircx::test

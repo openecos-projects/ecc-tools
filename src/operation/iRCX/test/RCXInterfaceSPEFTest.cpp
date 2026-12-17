@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "support/InterfaceFixture.hpp"
 
+#include "json.hpp"
+
 namespace ircx::test {
 
 bool hasUnescapedDollar(const std::string& text)
@@ -227,6 +229,58 @@ void checkSpefEscaping()
     saw_escaped_sig |= (cfg_line == "*D_NET sig_\\$x 1.0");
   }
   require(saw_escaped_sig, "config-relative sanitizer failed to escape relative output dir SPEF");
+}
+
+void checkGzipSpef()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  const auto config_path = fixture.directory() / "ircx.config";
+  auto config = nlohmann::json::parse(std::ifstream(config_path));
+  config["compress_spef"] = true;
+  config["report_geometry"] = true;
+  std::ofstream(config_path) << config;
+  fixture.init();
+  setenv("ECC_REPLAY_CAPTURE_DIR", fixture.directory().c_str(), 1);
+  RCXI.runRCX();
+  unsetenv("ECC_REPLAY_CAPTURE_DIR");
+  RCXI.destroyRCX();
+
+  const auto directory = fixture.directory() / "output/spef_writer";
+  const std::string stem = "interface_test_TYPICAL_25C";
+  const auto path = directory / (stem + ".spef.gz");
+  auto read_bytes = [](const auto& file) {
+    std::ifstream stream(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(stream), {});
+  };
+  const auto bytes = read_bytes(path);
+  require(bytes.starts_with("\x1f\x8b") && !std::filesystem::exists(directory / (stem + ".spef")), "missing gzip output");
+  const auto display = read_bytes(directory / (stem + ".gdisplay"));
+  require(display.starts_with("ECOSDSP1") && !std::filesystem::exists(directory / (stem + ".spef.gdisplay")), "wrong display path");
+  uint32_t metadata_size = 0;
+  for (unsigned i = 0; i < 4; ++i)
+    metadata_size |= uint32_t{static_cast<uint8_t>(display.at(16 + i))} << (8 * i);
+  const auto metadata = nlohmann::json::parse(display.substr(40, metadata_size));
+  require(metadata.at("key") == "rcx:" + stem && metadata.at("label") == stem + " · SPEF extraction", "wrong display identity");
+
+  spef::SpefReader reader;
+  require(reader.read(path.string()), "compressed writer output failed to parse");
+  const auto* exchange = reader.getSpefFile();
+  require(exchange->nets.size() == 1 && !exchange->layer_map.empty(), "gzip lost nets or geometry annotations");
+  const auto line = exchange->nets.front().line_no;
+  ircx::compare_spef::Data data;
+  require(ircx::compare_spef::SpefReader().read(path.string(), data) && data.nets.size() == 1, "compare SPEF rejected gzip");
+
+  const auto bad = directory / "bad.spef.gz";
+  std::ofstream(bad, std::ios::binary) << bytes.substr(0, bytes.size() - 1);
+  require(!reader.read(bad.string()), "missing trailer accepted");
+  auto corrupt = bytes;
+  corrupt[corrupt.size() - 8] ^= 1;
+  std::ofstream(bad, std::ios::binary) << corrupt;
+  require(!reader.read(bad.string()), "incorrect gzip CRC accepted");
+  std::ofstream(bad) << "*D_NET n 0\n*END\n";
+  require(!reader.read(bad.string()), "plain file with gzip extension accepted");
+  require(reader.read(path.string()) && reader.getSpefFile()->nets.front().line_no == line, "lexer state survived a failed read");
 }
 
 void checkSpefWriter(bool check_names)

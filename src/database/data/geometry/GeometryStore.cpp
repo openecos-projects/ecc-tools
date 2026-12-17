@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -21,6 +22,9 @@ OwnerShapeKey make_owner_shape_key(OwnerRef owner)
 
 bool are_valid_name_records(const std::vector<GeometryNameRecord>& name_records, const std::vector<std::byte>& name_payloads)
 {
+  if (name_records.size() > std::numeric_limits<NameId>::max()) {
+    return false;
+  }
   for (const GeometryNameRecord& record : name_records) {
     const uint64_t name_end = record.name_offset + record.name_size;
     if (name_end < record.name_offset || name_end > name_payloads.size()) {
@@ -73,6 +77,8 @@ void GeometryStore::clear()
   _owner_index.clear();
   _preserved_shapes_by_owner_path.clear();
   _name_index.clear();
+  _local_name_ids.clear();
+  _interned_name_payloads.clear();
 }
 
 void GeometryStore::clear_preserving_shape_ids()
@@ -118,6 +124,10 @@ bool GeometryStore::replace_snapshot(std::vector<ShapeRecord> records, std::vect
   }
 
   clear();
+  // Older snapshots may contain unspecified bytes in the former alignment gap.
+  for (auto& owner : owners) {
+    owner.reserved_padding0 = 0;
+  }
   _owners = std::move(owners);
   _shapes = std::move(loaded_shapes);
   replace_names(std::move(name_records), std::move(name_payloads));
@@ -188,6 +198,7 @@ ShapeId GeometryStore::add_rect(LayerId layer_id, Rect32 rect, OwnerRef owner, u
   const AllocatedShapeIdentity identity =
       allocate_shape_identity(owner, layer_id, ShapeKind::kRect, record_flags, rect);
   const uint32_t owner_index = static_cast<uint32_t>(_owners.size());
+  owner.reserved_padding0 = 0;
   _owners.push_back(owner);
 
   ShapeRecord record;
@@ -215,6 +226,7 @@ ShapeId GeometryStore::add_point(LayerId layer_id, PointPayload point, OwnerRef 
   const AllocatedShapeIdentity identity =
       allocate_shape_identity(owner, layer_id, ShapeKind::kPoint, record_flags, bbox);
   const uint32_t owner_index = static_cast<uint32_t>(_owners.size());
+  owner.reserved_padding0 = 0;
   _owners.push_back(owner);
 
   ShapeRecord record;
@@ -246,6 +258,7 @@ ShapeId GeometryStore::add_line(LayerId layer_id, LinePayload line, OwnerRef own
   const AllocatedShapeIdentity identity =
       allocate_shape_identity(owner, layer_id, ShapeKind::kLine, record_flags, bbox);
   const uint32_t owner_index = static_cast<uint32_t>(_owners.size());
+  owner.reserved_padding0 = 0;
   _owners.push_back(owner);
 
   ShapeRecord record;
@@ -265,28 +278,42 @@ ShapeId GeometryStore::add_line(LayerId layer_id, LinePayload line, OwnerRef own
   return record.id;
 }
 
-void GeometryStore::add_owner_name(OwnerType type, OwnerId owner_id, std::string_view name)
+NameId GeometryStore::append_name(OwnerType type, OwnerId owner_id, const std::string& name)
 {
-  if (name.empty()) {
-    return;
+  if (_name_records.size() >= std::numeric_limits<NameId>::max()) {
+    throw std::length_error("Too many geometry name records");
   }
 
-  const OwnerIndexKey owner_key = make_owner_key(type, owner_id);
-  auto& keys = _name_index[std::string{name}];
-  if (std::find(keys.begin(), keys.end(), owner_key) != keys.end()) {
-    return;
+  auto [it, inserted] = _interned_name_payloads.try_emplace(name, _name_payloads.size(), static_cast<uint32_t>(name.size()));
+  if (inserted) {
+    const auto* bytes = reinterpret_cast<const std::byte*>(name.data());
+    _name_payloads.insert(_name_payloads.end(), bytes, bytes + name.size());
   }
-
   GeometryNameRecord record;
   record.owner_type = type;
   record.owner_id = owner_id;
-  record.name_offset = static_cast<uint64_t>(_name_payloads.size());
-  record.name_size = static_cast<uint32_t>(name.size());
-
-  const auto* name_begin = reinterpret_cast<const std::byte*>(name.data());
-  _name_payloads.insert(_name_payloads.end(), name_begin, name_begin + name.size());
+  record.name_offset = it->second.first;
+  record.name_size = it->second.second;
   _name_records.push_back(record);
-  keys.push_back(owner_key);
+  return static_cast<NameId>(_name_records.size());
+}
+
+void GeometryStore::add_owner_name(OwnerType type, OwnerId owner_id, std::string_view name)
+{
+  if (name.empty() || type == OwnerType::kNone) {
+    return;
+  }
+  if (name.size() > std::numeric_limits<uint32_t>::max()) {
+    throw std::length_error("Geometry name too long");
+  }
+
+  const OwnerIndexKey owner_key = make_owner_key(type, owner_id);
+  auto it = _name_index.try_emplace(std::string{name}).first;
+  auto& keys = it->second;
+  if (std::find(keys.begin(), keys.end(), owner_key) == keys.end()) {
+    append_name(type, owner_id, it->first);
+    keys.push_back(owner_key);
+  }
 }
 
 NameId GeometryStore::add_local_name(std::string_view name)
@@ -294,17 +321,17 @@ NameId GeometryStore::add_local_name(std::string_view name)
   if (name.empty()) {
     return 0;
   }
+  if (name.size() > std::numeric_limits<uint32_t>::max()) {
+    throw std::length_error("Geometry name too long");
+  }
 
-  GeometryNameRecord record;
-  record.owner_type = OwnerType::kNone;
-  record.owner_id = 0;
-  record.name_offset = static_cast<uint64_t>(_name_payloads.size());
-  record.name_size = static_cast<uint32_t>(name.size());
-
-  const auto* name_begin = reinterpret_cast<const std::byte*>(name.data());
-  _name_payloads.insert(_name_payloads.end(), name_begin, name_begin + name.size());
-  _name_records.push_back(record);
-  return static_cast<NameId>(_name_records.size());
+  std::string key{name};
+  if (auto it = _local_name_ids.find(key); it != _local_name_ids.end()) {
+    return it->second;
+  }
+  const NameId id = append_name(OwnerType::kNone, 0, key);
+  _local_name_ids.emplace(std::move(key), id);
+  return id;
 }
 
 bool GeometryStore::update_rect(ShapeId id, Rect32 rect, uint64_t command_id)
@@ -540,21 +567,25 @@ bool GeometryStore::replace_names(std::vector<GeometryNameRecord> name_records, 
 void GeometryStore::rebuild_name_index()
 {
   _name_index.clear();
+  _local_name_ids.clear();
+  _interned_name_payloads.clear();
 
-  for (const GeometryNameRecord& record : _name_records) {
+  for (size_t i = 0; i < _name_records.size(); ++i) {
+    auto& record = _name_records[i];
+    record.reserved_padding0 = 0;
     if (record.name_size == 0) {
       continue;
     }
 
-    const uint64_t name_end = record.name_offset + record.name_size;
-    if (name_end < record.name_offset || name_end > _name_payloads.size()) {
-      continue;
+    const char* data = reinterpret_cast<const char*>(_name_payloads.data() + record.name_offset);
+    const std::string name(data, record.name_size);
+    // Preserve duplicate legacy records and resolve new references to the first occurrence.
+    _interned_name_payloads.try_emplace(name, record.name_offset, record.name_size);
+    if (record.owner_type != OwnerType::kNone) {
+      _name_index[name].push_back(make_owner_key(record.owner_type, record.owner_id));
+    } else if (record.owner_id == 0) {
+      _local_name_ids.try_emplace(name, static_cast<NameId>(i + 1));
     }
-
-    const size_t offset = static_cast<size_t>(record.name_offset);
-    const size_t size = static_cast<size_t>(record.name_size);
-    const char* name_data = reinterpret_cast<const char*>(_name_payloads.data() + offset);
-    _name_index[std::string{name_data, size}].push_back(make_owner_key(record.owner_type, record.owner_id));
   }
 }
 

@@ -19,6 +19,7 @@ target_link_libraries(ircx_spef_writer
     ircx_toolkit
     PRIVATE
     geometry_builder
+    ecc_gzip
 )
 
 target_include_directories(ircx_spef_writer

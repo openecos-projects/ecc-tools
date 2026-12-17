@@ -57,3 +57,7 @@ endif()
 add_executable(iemir_supply_current_test ${IEMIR_TEST}/supply_current_test.cpp)
 target_link_libraries(iemir_supply_current_test PRIVATE iemir_ir_analyzer iemir_graph_builder iemir_toolkit gtest)
 add_test(NAME iemir_supply_current_test COMMAND iemir_supply_current_test)
+
+add_executable(iemir_instance_power_test instance_power_test.cpp)
+target_link_libraries(iemir_instance_power_test PRIVATE iemir_data_manager ecc_gzip)
+add_test(NAME iemir_instance_power_test COMMAND iemir_instance_power_test)

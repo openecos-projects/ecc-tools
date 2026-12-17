@@ -3974,6 +3974,32 @@ void test_geometry_snapshot_writer_publishes_hierarchical_drc_in_same_epoch()
   const std::filesystem::path manifest = output_dir / "geometry.manifest";
   const std::string default_drc_path = manifest_value(manifest, "drc");
   assert(!default_drc_path.empty());
+  const auto standalone = output_dir / "standalone.gdisplay";
+  assert(export_geometry_drc_display(standalone, *options.drc));
+  const std::string bytes = read_text_file(standalone);
+  assert(bytes == read_text_file(output_dir / default_drc_path));
+  assert(bytes.starts_with("ECOSDSP1") && bytes.size() > 40);
+  auto integer = [&](size_t offset, size_t size) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < size; ++i)
+      value |= uint64_t{static_cast<uint8_t>(bytes.at(offset + i))} << (8 * i);
+    return value;
+  };
+  assert(integer(8, 4) == 1 && integer(12, 4) == 2 && integer(24, 8) == 2);
+  const auto metadata_size = integer(16, 4);
+  const auto metadata = nlohmann::json::parse(bytes.substr(40, metadata_size));
+  assert(metadata.at("kind") == "drc" && metadata.at("key") == "drc");
+  const auto index = integer(32, 8);
+  assert(index + 24 == bytes.size() && integer(index, 8) == 0);
+  const auto first_record = bytes.begin() + 40 + metadata_size;
+  const auto entry = nlohmann::json::from_msgpack(first_record, first_record + integer(index + 8, 8));
+  assert(entry.at("type") == "MetalShort" && entry.at("layer") == "MET1" && entry.at("required_size") == 12);
+  assert(entry.at("llx") == 10 && entry.at("lly") == 20 && entry.at("urx") == 30 && entry.at("ury") == 40);
+  assert(entry.at("net") == nlohmann::json::array({"clk", "vdd"}));
+  assert(export_geometry_drc_display(standalone, {}));
+  assert(read_text_file(standalone)[24] == 0);
+  assert(!export_geometry_drc_display(output_dir, *options.drc));
+  assert(std::filesystem::is_directory(output_dir));
   assert(std::filesystem::exists(output_dir / default_drc_path));
   assert(!std::filesystem::exists(std::filesystem::path(output_dir / default_drc_path).replace_extension(".json")));
 
@@ -4069,6 +4095,9 @@ void test_geometry_snapshot_reader_round_trips_core_binary_files()
   line_owner.owner_id = 2002;
   line_owner.path0 = 1;
   line_owner.path1 = 2;
+  line_owner.mask = 0x12345678;
+  line_owner.name_id = store.add_local_name("clk");
+  assert(store.add_local_name("clk") == line_owner.name_id);
   const ShapeId line_id = store.add_line(11, line, line_owner);
   store.add_owner_name(OwnerType::kInstanceBBox, 1001, "u_round_trip");
   store.add_owner_name(OwnerType::kNetWireSegment, 2002, "clk");
@@ -4080,6 +4109,17 @@ void test_geometry_snapshot_reader_round_trips_core_binary_files()
   GeometrySnapshotWriter writer;
   const SnapshotWriteResult write_result = writer.write(store, SnapshotWriteOptions{output_dir});
   assert(write_result.ok);
+  for (const auto* key : {"owners", "name_index", "sidmap"}) {
+    const auto data = read_text_file(output_dir / manifest_value(write_result.manifest_path, key));
+    const auto header = read_header(output_dir / manifest_value(write_result.manifest_path, key));
+    for (size_t i = 0; i < header.record_count; ++i) {
+      const size_t start = sizeof(GeometryFileHeader) + i * header.record_size
+                           + (header.file_kind == GeometryFileKind::kSidMap ? sizeof(ShapeId) : 0);
+      assert(data.substr(start + 4, 4) == std::string(4, '\0'));
+      if (header.file_kind != GeometryFileKind::kNameIndex && i == 1)
+        assert(data.substr(start + 36, 4) == std::string(reinterpret_cast<const char*>(&line_owner.mask), 4));
+    }
+  }
 
   GeometryStore loaded;
   GeometrySnapshotReader reader;
@@ -4092,7 +4132,10 @@ void test_geometry_snapshot_reader_round_trips_core_binary_files()
   assert(loaded.records().size() == 2);
   assert(loaded.owners().size() == 2);
   assert(loaded.payloads().size() == write_result.payload_size);
-  assert(loaded.name_records().size() == 2);
+  assert(loaded.owner_of(line_id).mask == line_owner.mask);
+  assert(loaded.owner_of(line_id).name_id == loaded.add_local_name("clk"));
+  assert(loaded.name_records().size() == 3);
+  assert(loaded.name_records()[0].name_offset == loaded.name_records()[2].name_offset);
   assert(loaded.name_payloads().size() == 15);
 
   const ShapeRecord* loaded_rect = loaded.find_shape(rect_id);

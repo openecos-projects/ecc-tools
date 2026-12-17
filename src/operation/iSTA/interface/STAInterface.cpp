@@ -19,6 +19,7 @@
 #include <any>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,7 @@
 #include "PathChecker.hpp"
 #include "SdcCommand.hpp"
 #include "SdcReader.hpp"
+#include "SdfValueExtractor.hpp"
 #include "SdfWriter.hpp"
 #include "TimingAnalyzer.hpp"
 #include "TimingReporter.hpp"
@@ -252,8 +254,14 @@ void STAInterface::runSTA()
 
     TimingReporter(STADM.getDatabase(), STADM.getConfig()).report();
 
-    STADC.completeCellArcDelays(STADM.getDatabase().graph());
-    SdfWriter(STADM.getDatabase(), STADM.getConfig()).write();
+    const char* slew_path = std::getenv("ISTA_DUMP_PIN_SLEW");
+    if (STADM.getConfig().output_sdf || (slew_path && *slew_path)) {
+      STADC.completeCellArcDelays(STADM.getDatabase().graph());
+      if (STADM.getConfig().output_sdf)
+        SdfWriter(STADM.getDatabase(), STADM.getConfig()).write();
+      else
+        SdfValueExtractor(STADM.getDatabase()).dumpPinSlew(slew_path);
+    }
 
     STADC.clear();
 
@@ -261,6 +269,7 @@ void STAInterface::runSTA()
     _timing_ready = true;
     _model_ready = true;
   } catch (...) {
+    STADC.clear();
     _timing_ready = false;
     _model_ready = false;
     throw;

@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "GzipStream.h"
 #include "LayerTable.hpp"
 #include "LayoutData.hpp"
 #include "SPEFSanitizer.hpp"
@@ -188,6 +189,13 @@ void checkConsumers(bool topology_only)
     config.output_resistance = true;
     const auto model = ircx::plot_spef::ModelBuilder().build(*reader.getSpefFile(), config);
     require(model.nets.at(0).resistors.at(0).has_box, "plot geometry scan decoded a name twice");
+    config.spef_file += ".gz";
+    ecc::GzipOutputStream gzip(config.spef_file);
+    gzip << Fixture::read(path);
+    require(gzip.finish() && reader.read(config.spef_file), "cannot read gzip plot fixture");
+    reader.expandName();
+    const auto compressed = ircx::plot_spef::ModelBuilder().build(*reader.getSpefFile(), config);
+    require(compressed.nets.at(0).resistors.at(0).has_box, "gzip plot lost resistor geometry");
     const auto visible = ircx::plot_spef::makeVisibleObjects(model, *reader.getSpefFile(), config);
     require(visible.netVisible(0) && visible.nets.at(0).resistorVisible(0), "plot filter decoded a name twice");
     return;

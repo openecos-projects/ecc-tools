@@ -7,6 +7,8 @@
 // ***************************************************************************************
 #include "InstancePowerReader.hpp"
 
+#include "GzipStream.h"
+
 namespace {
 
 constexpr const char* kHeader
@@ -70,7 +72,7 @@ std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& fi
       throw std::runtime_error("supply_ground_pins requires distinct, nonempty power/ground pin names");
     }
   }
-  std::ifstream input(file_path);
+  ecc::BufferedGzipInput input(file_path);
   if (!input.is_open()) {
     throw std::runtime_error("Cannot open Instance power file: " + file_path);
   }
@@ -81,11 +83,9 @@ std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& fi
   std::size_t line_number = 0;
   bool saw_header = false;
   bool per_supply = false;
-  while (std::getline(input, line)) {
+  bool ok;
+  while (input.getline(line, ok)) {
     line_number++;
-    if (!line.empty() && line.back() == '\r') {
-      line.pop_back();
-    }
     if (!saw_header && (line == kHeader || line == std::string(kHeader) + "\tpower_pin\tground_pin")) {
       saw_header = true;
       per_supply = line != kHeader;
@@ -146,6 +146,9 @@ std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& fi
                                + "; provide supply_ground_pins explicitly (Liberty has no unambiguous related_ground_pin)");
     }
     records.push_back(std::move(record));
+  }
+  if (!input.finish() || !ok) {
+    throw std::runtime_error("Failed to read instance power file: " + file_path);
   }
   if (!saw_header) {
     throw std::runtime_error("Missing instance-power column header in " + file_path);
