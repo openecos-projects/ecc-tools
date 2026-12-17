@@ -23,6 +23,7 @@ inline constexpr SceneFeatureFlags kLateralOrTopGrounded = 1u << 3;
 inline constexpr SceneFeatureFlags kNeumannBoundary      = 1u << 4;
 inline constexpr SceneFeatureFlags kPeriodicBoundary     = 1u << 5;
 inline constexpr SceneFeatureFlags kExplicitDomain       = 1u << 6;
+inline constexpr SceneFeatureFlags kConductorShields     = 1u << 7;
 }  // namespace SceneFeature
 
 std::string format_scene_features(SceneFeatureFlags flags);

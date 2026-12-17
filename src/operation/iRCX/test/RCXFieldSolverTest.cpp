@@ -33,9 +33,7 @@
 #include "Utility.hpp"
 #include "grid/PatternGrid.hpp"
 #include "idm.h"
-#include "sfs/fdm/FDM2DSolver.hpp"
-#include "sfs/frw/CompiledScene3D.hpp"
-#include "sfs/frw/FRW3DSolver.hpp"
+#include "sfs/sfs.hpp"
 #include "../../source/field_solver/sfs/src/sfs/frw/GreenTable.hpp"
 #include "../../source/field_solver/sfs/src/sfs/frw/LayeredGreenTable.hpp"
 
@@ -220,6 +218,111 @@ VIA V1 { FROM = M1 TO = M2 AREA = 0.006561 RPV = 2.0 }
   require(c_si.has_value(), "unscaled PatternGrid lookup failed: " + qerr);
   require(nearVal(c_drawn->ground, 0.9 * c_si->ground, 1e-5), "drawn ground cap/um must equal 0.9 * silicon cap/um");
   require(nearVal(c_drawn->left, 0.9 * c_si->left, 1e-5), "drawn left cap/um must equal 0.9 * silicon cap/um");
+}
+
+void testFDM3DLayeredPlates()
+{
+  sfs::Scene3D scene;
+  scene.boundary = sfs::DomainBoundary3D::all_neumann(sfs::Box3D(0, 0, 0, 1, 0.5, 1));
+  scene.dielectric_layers = {{-0.5, 0.5, 4.0}, {0.5, 1.5, 2.0}};
+  scene.conductors.emplace_back(0, 0, 0.875, 1, 0.5, 1, "top");
+  scene.conductors.emplace_back(0, 0, 0, 1, 0.5, 0.125, "bottom");
+  const double expected = sfs::EPS0 * 0.5 / (0.375 / 4.0 + 0.375 / 2.0);
+
+  const auto config = sfs::ConfigBuilder::fdm3d({{"h_min", 0.125}, {"preset", "fast"}, {"use_uniform_grid", true},
+                                                 {"rtol", 1e-11}, {"num_threads", 2}});
+  sfs::fdm::FDM3DSolver solver(config);
+  const auto top = solver.solve(scene);
+  require(top.stats.converged && top.stats.achieved_error <= config.rtol && top.stats.num_unknowns == 9 * 5 * 5,
+          "FDM3D must clip the dielectric stack at the closed domain and respect explicit grid overrides");
+  require(nearVal(top.capacitances[0], expected, 1e-8 * expected) && nearVal(top.capacitances[1], -expected, 1e-8 * expected),
+          "FDM3D series dielectric plate charge must agree with the analytic solution");
+
+  require(!solver.apply_config({{"h_min", 0.01}, {"linear_solver", "hypre"}}).ok() && solver.config() == config,
+          "unsupported backends must not partially apply a configuration");
+  solver.set_config(sfs::ParamTable{{"solver_3d", "ldlt"}, {"num_threads", 1}});
+  const auto bottom = solver.solve(scene, 1);
+  require(bottom.stats.converged && nearVal(bottom.capacitances[0], top.capacitances[1], 1e-8 * expected)
+              && nearVal(bottom.total_self_capacitance(), expected, 1e-8 * expected),
+          "FDM3D direct and iterative solves must agree under reciprocal excitation");
+
+  scene.ground_shields.emplace_back(0, 0, 0.375, 1, 0.5, 0.5);
+  const auto screened = solver.solve(scene);
+  require(nearVal(screened.capacitances[1], 0.0, 1e-12)
+              && nearVal(screened.ground_capacitance(), sfs::EPS0 * 2.0 * 0.5 / 0.375, 1e-12),
+          "a full grounded screen must terminate the upper plate flux without coupling to the lower plate");
+  scene.conductors[0].shield_blocks.emplace_back(0, 0, 0.75, 1, 0.5, 0.875);
+  require(solver.check_support(scene).code == sfs::ErrorCode::UnsupportedFeature,
+          "FDM3D must not silently ignore passive pin shields");
+}
+
+void testFDM3DWireSlice()
+{
+  sfs::Scene2D section;
+  section.dielectric_layers = {{0, 0.4, 3.9}, {0.4, 1.2, 2.7}};
+  section.conductors.emplace_back(-0.1, 0.4, 0.1, 0.65);
+  section.conductors.emplace_back(0.25, 0.4, 0.45, 0.65);
+  section.conductors.emplace_back(-0.5, 0.9, 0.5, 1.1);
+  constexpr double length = 0.8;
+  sfs::Scene3D slice;
+  slice.boundary = sfs::DomainBoundary3D::wire_slice_y();
+  slice.dielectric_layers = section.dielectric_layers;
+  for (const auto& cond : section.conductors) {
+    const auto& box = cond.blocks.front();
+    slice.conductors.emplace_back(box.xl, 0, box.zl, box.xr, length, box.zr);
+  }
+
+  auto cfg = sfs::fdm::FDM3DConfig::balanced();
+  cfg.grid.h_min = 0.08;
+  cfg.grid.open_padding_z = 0.75;
+  cfg.linear_solver = sfs::fdm::LinearSolver3D::EIGEN_ICCG;
+  cfg.rtol = 1e-10;
+  sfs::fdm::FDM2DConfig cfg2;
+  cfg2.grid = cfg.grid;
+  const auto ref = sfs::fdm::FDM2DSolver(cfg2).solve(section);
+  sfs::fdm::FDM3DSolver solver(cfg.to_table());
+  const auto row = solver.solve(slice);
+  require(row.stats.converged, "nonuniform FDM3D wire slice must converge");
+  for (std::size_t j = 0; j < section.conductors.size(); ++j) {
+    require(nearVal(row.capacitances[j] / length, ref.capacitances[j], 1e-7 * ref.total_self_capacitance()),
+            "Y-Neumann FDM3D slice must reproduce the 2D Maxwell row per micron");
+  }
+  solver.set_config(sfs::ParamTable{{"max_iters", 1}});
+  const auto limited = solver.solve(slice);
+  require(!limited.stats.converged && limited.stats.has_warning(sfs::SolveWarning::kMaxItersReached)
+              && limited.stats.iterations == 1 && limited.stats.achieved_error > cfg.rtol,
+          "an exhausted ICCG iteration budget must be reported, not retried with a larger budget");
+}
+
+void testFDM3DBoundaries()
+{
+  sfs::Scene3D scene;
+  scene.dielectric_layers = {{0, 0.5, 3.0}};
+  scene.conductors.emplace_back(0, 0, 0, 0.25, 0.25, 0.25);
+  scene.boundary = sfs::DomainBoundary3D::all_neumann();
+  scene.boundary.zr = sfs::BoundaryMode::Open;
+  sfs::fdm::FDM3DSolver solver({{"h_min", 0.25}, {"use_uniform_grid", true}, {"open_padding_z", 0.25}});
+  // The four equivalent open-face nodes have one vertical cell in series with a Robin length r^2 / r_z.
+  const double eps_area = sfs::EPS0 * 3.0 * 0.25 * 0.25;
+  const double robin_length = (2 * 0.125 * 0.125 + 0.375 * 0.375) / 0.375;
+  const auto open = solver.solve(scene);
+  require(nearVal(open.ground_capacitance(), eps_area / (0.25 + robin_length), 1e-12),
+          "open top must include the far-field Robin term");
+  scene.boundary.zr = sfs::BoundaryMode::Grounded;
+  const auto closed = solver.solve(scene);
+  require(closed.stats.num_unknowns == 0 && closed.stats.converged && nearVal(closed.ground_capacitance(), eps_area / 0.25, 1e-12),
+          "fixed-to-fixed flux must be retained even with no free grid nodes");
+
+  // Both a product of individually small axes and a single oversized axis must fail before grid allocation.
+  for (const auto& box : {sfs::Box3D(0, 0, 0, 1024, 1024, 1024), sfs::Box3D(0, 0, 0, 1e9, 1, 1)}) {
+    scene.conductors[0].blocks[0] = box;
+    try {
+      solver.solve(scene);
+      require(false, "FDM3D grid exceeding the index range was accepted");
+    } catch (const sfs::OutOfRangeError& error) {
+      require(error.error_code() == sfs::ErrorCode::IndexOutOfRange, "oversized grid must report an index error");
+    }
+  }
 }
 
 void testInterfaceCommandsAndFRWPipeline()
@@ -1066,6 +1169,9 @@ int main()
 {
   testFieldStackAdapter();
   testCaptabGeneratorAndScaling();
+  testFDM3DLayeredPlates();
+  testFDM3DWireSlice();
+  testFDM3DBoundaries();
   testInterfaceCommandsAndFRWPipeline();
   testPinShieldsViaEnclosuresAndEnvGround();
   testAsymmetricNetPairCouplingSymmetrization();

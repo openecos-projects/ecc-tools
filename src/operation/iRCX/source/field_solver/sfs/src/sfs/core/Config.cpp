@@ -347,10 +347,6 @@ Status parse_linear_solver_3d(std::string_view text, LinearSolver3D& out) noexce
     out = LinearSolver3D::AUTO;
     return Status::success();
   }
-  if (low == "hypre_amg_pcg" || low == "hypre") {
-    out = LinearSolver3D::HYPRE_AMG_PCG;
-    return Status::success();
-  }
   if (low == "eigen_iccg" || low == "iccg") {
     out = LinearSolver3D::EIGEN_ICCG;
     return Status::success();
@@ -362,15 +358,13 @@ Status parse_linear_solver_3d(std::string_view text, LinearSolver3D& out) noexce
   return Status::error(
       ErrorCode::InvalidConfig,
       "sfs::fdm: invalid linear_solver '" + std::string(text) +
-          "' (expected: auto | hypre_amg_pcg | eigen_iccg | eigen_ldlt)");
+          "' (expected: auto | eigen_iccg | eigen_ldlt)");
 }
 
 std::string_view linear_solver_3d_name(LinearSolver3D solver) noexcept {
   switch (solver) {
     case LinearSolver3D::AUTO:
       return "auto";
-    case LinearSolver3D::HYPRE_AMG_PCG:
-      return "hypre_amg_pcg";
     case LinearSolver3D::EIGEN_ICCG:
       return "eigen_iccg";
     case LinearSolver3D::EIGEN_LDLT:

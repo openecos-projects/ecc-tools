@@ -8,10 +8,9 @@
 namespace sfs::fdm {
 
 enum class LinearSolver3D {
-  AUTO,
-  HYPRE_AMG_PCG,
-  EIGEN_ICCG,     // Eigen ConjugateGradient + IncompleteCholesky
-  EIGEN_LDLT
+  AUTO,        // Use ICCG; never switch a large grid to direct factorization implicitly.
+  EIGEN_ICCG,  // ConjugateGradient + IncompleteCholesky
+  EIGEN_LDLT   // SimplicialLDLT for small reference problems
 };
 
 Status parse_linear_solver_3d(std::string_view text, LinearSolver3D& out) noexcept;

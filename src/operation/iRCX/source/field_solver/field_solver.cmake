@@ -1,4 +1,4 @@
-# Source-level integration of SFS 2D FDM + 3D FRW field solver into iRCX (no standalone libsfs.a/.so)
+# Build the 2D/3D FDM and FRW solvers directly into iRCX.
 set(IRCX_FIELD_SOLVER_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
 set(IRCX_FIELD_SOLVER_SOURCES
@@ -10,6 +10,8 @@ set(IRCX_FIELD_SOLVER_SOURCES
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/internal/OctreeCand3D.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/TensorGrid.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/FDM2DSolver.cpp
+    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/FDM3DSolver.cpp
+    ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/fdm/LinearSolver3D.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/SpatialIndex.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/GreenTable.cpp
     ${IRCX_FIELD_SOLVER_DIR}/sfs/src/sfs/frw/LayeredGreenTable.cpp
