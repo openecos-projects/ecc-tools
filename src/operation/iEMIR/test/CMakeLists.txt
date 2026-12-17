@@ -21,6 +21,10 @@ add_test(NAME iemir_power_source_test COMMAND iemir_power_source_test)
 
 find_program(IEMIR_TEST_PYTHON NAMES python3)
 if(IEMIR_TEST_PYTHON)
+    add_test(NAME iemir_window_power_tcl_test
+        COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/window_power_flow_test.py --tcl $<TARGET_FILE:ecc_bin>)
+    add_test(NAME iemir_window_ir_command_test
+        COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/window_ir_command_test.py $<TARGET_FILE:ecc_bin>)
     add_test(NAME iemir_ploc_command_test
         COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/ploc_command_test.py
                 $<TARGET_FILE:ecc_bin>)
@@ -28,6 +32,8 @@ if(IEMIR_TEST_PYTHON)
         COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/def_source_command_test.py
                 $<TARGET_FILE:ecc_bin>)
     if(BUILD_PYTHON)
+        add_test(NAME iemir_window_power_flow_test
+            COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/window_power_flow_test.py $<TARGET_FILE_DIR:ecc_py>)
         add_test(NAME iemir_ploc_python_test
             COMMAND ${IEMIR_TEST_PYTHON} ${IEMIR_TEST}/ploc_command_test.py
                     $<TARGET_FILE:ecc_bin> $<TARGET_FILE_DIR:ecc_py>)

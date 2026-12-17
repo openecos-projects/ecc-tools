@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
+#include <limits>
 #include <map>
 #include <string>
 
@@ -36,7 +37,7 @@ class PeakPowerValue
   double get_begin_time() const { return _begin_time; }
   double get_end_time() const { return _end_time; }
   std::size_t get_window_index() const { return _window_index; }
-  // 每电源轨峰值：按 power pin 名索引；仅有多电源轨的实例写入。
+  // 每电源轨峰值按 power pin 名索引。
   const std::map<std::string, PeakPowerValue>& get_rail_peak_value_list() const { return _rail_peak_value_list; }
   PeakPowerValue* findRailPeakValue(const std::string& power_pin)
   {
@@ -51,9 +52,16 @@ class PeakPowerValue
   PeakPowerValue& getOrCreateRailPeakValue(const std::string& power_pin) { return _rail_peak_value_list[power_pin]; }
   // setter
   // function
-  void update(PowerValue& power_value, const double begin_time, const double end_time, const std::size_t window_index)
+  void update(
+      const PowerValue& power_value,
+      const double begin_time,
+      const double end_time,
+      const std::size_t window_index
+  )
   {
-    if (power_value.get_total_power() <= _power_value.get_total_power()) {
+    const double power = power_value.get_total_power();
+    if (_window_index != kNoWindow
+        && (power < get_power() || (power == get_power() && window_index >= _window_index))) {
       return;
     }
     _power_value = power_value;
@@ -67,32 +75,22 @@ class PeakPowerValue
   // different window than its instance total.
   void merge(const PeakPowerValue& other)
   {
-    mergePower(other);
+    if (other._window_index != kNoWindow) {
+      update(other._power_value, other._begin_time, other._end_time, other._window_index);
+    }
     for (const auto& [power_pin, rail_peak] : other._rail_peak_value_list) {
       getOrCreateRailPeakValue(power_pin).merge(rail_peak);
     }
   }
 
  private:
-  void mergePower(const PeakPowerValue& other)
-  {
-    if (other._power_value.get_total_power() < _power_value.get_total_power()) {
-      return;
-    }
-    if (other._power_value.get_total_power() == _power_value.get_total_power()
-        && other._window_index >= _window_index) {
-      return;
-    }
-    _power_value = other._power_value;
-    _begin_time = other._begin_time;
-    _end_time = other._end_time;
-    _window_index = other._window_index;
-  }
-
+  // Zero is a valid load, and signed design power can be negative. An idle
+  // worker must never contribute a fictitious zero-power window.
+  static constexpr std::size_t kNoWindow = std::numeric_limits<std::size_t>::max();
   PowerValue _power_value;
   double _begin_time = 0.0;
   double _end_time = 0.0;
-  std::size_t _window_index = 0;
+  std::size_t _window_index = kNoWindow;
   std::map<std::string, PeakPowerValue> _rail_peak_value_list;
 };
 

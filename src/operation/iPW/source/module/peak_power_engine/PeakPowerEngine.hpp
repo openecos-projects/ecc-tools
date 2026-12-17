@@ -24,6 +24,8 @@ namespace ipw {
 
 #define PWPE (ipw::PeakPowerEngine::getInst())
 
+class PowerDatasetWriter;
+
 class PeakPowerEngine
 {
  public:
@@ -31,7 +33,7 @@ class PeakPowerEngine
   static PeakPowerEngine& getInst();
   static void destroyInst();
   // function
-  void run(const std::string& vcd_file_path);
+  void run(const std::string& vcd_file_path, double window_length, const PowerDatasetWriter& writer);
 
  private:
   // Windows are handed out round-robin, so every worker walks the waveform but analyzes only its
@@ -55,17 +57,16 @@ class PeakPowerEngine
   PeakPowerEngine& operator=(const PeakPowerEngine& other) = delete;
   PeakPowerEngine& operator=(PeakPowerEngine&& other) = delete;
   // function
-  double check(const std::string& vcd_file_path);
   // 峰值流程用 time_based 口径（X 折算、初始 X 处理见 VcdTransitionModel.hh）。
   vcd::ActivityModelOptions buildActivityModelOptions() const;
-  double resolveWindowLength();
   int32_t resolveThreadNum();
   WindowWorkerResult analyzeWindows(
       const std::string& vcd_file_path,
       const double window_length,
       const int32_t worker_id,
       const int32_t worker_num,
-      Database::PowerWorkspace& workspace
+      Database::PowerWorkspace& workspace,
+      const PowerDatasetWriter& writer
   );
   void mergeWorkerResults(
       const std::vector<WindowWorkerResult>& worker_result_list,

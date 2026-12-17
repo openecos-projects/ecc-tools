@@ -18,6 +18,7 @@
 
 #include "Config.hpp"
 #include "Database.hpp"
+#include "InstancePowerReader.hpp"
 
 namespace iemir {
 
@@ -35,7 +36,13 @@ class DataManager
   // setter
 
   // function
-  void input(std::map<std::string, std::any>& config_map);
+  void input(std::map<std::string, std::any>& config_map, std::vector<InstancePowerWindow> windows);
+  const std::vector<InstancePowerWindow>& getPowerWindows() const { return _power_windows; }
+  const InstancePowerWindow* getSelectedPowerWindow() const
+  {
+    return _power_windows.empty() || _power_windows.front().mode == ecc::PowerMode::kAverage ? nullptr : &_power_windows.at(_selected_window);
+  }
+  void loadPowerWindow(std::size_t index);
   void output();
 
  private:
@@ -44,6 +51,10 @@ class DataManager
   // config & database
   Config _config;
   Database _database;
+  std::vector<InstancePowerWindow> _power_windows;
+  std::size_t _selected_window = 0;
+  // A rail may have zero current in any window. Its identity and voltage stay fixed.
+  std::map<std::pair<std::string, std::string>, std::pair<std::string, double>> _window_supplies;
 
   DataManager() = default;
   DataManager(const DataManager& other) = delete;
@@ -54,7 +65,7 @@ class DataManager
   // function
   void buildConfig();
   void buildDatabase();
-  void readInstancePower();
+  void readInstancePower(const InstancePowerWindow& window);
   void readPowerSourceFile();
   void readEMTech();
   void readTechnologyFile(const std::string& technology_file_path);

@@ -10,6 +10,9 @@ import tempfile
 
 from emir_command_fixture import write_lef
 
+POWER_HEADER = ("window_index\tbegin_time_ns\tend_time_ns\tinstance_name\tpower_pin\tground_pin\t"
+                "voltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\n")
+
 
 def write_inputs(root):
     write_lef(root)
@@ -45,9 +48,7 @@ END DESIGN
     (root / "no_io.def").write_text(design.format(pins="", power_io="", ground_io=""))
     (root / "supply.ploc").write_text("supply 108 203 M1 VDD\nreturn 108 211 M1 VSS\n")
     (root / "power.tsv").write_text(
-        "# iEMIR_INSTANCE_POWER_V1\n"
-        "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a\n"
-        "u0\t1\t0.001\t0\t0\t0.001\t0.001\n"
+        "# mode=average\n" + POWER_HEADER + "0\t\t\tu0\t\t\t1\t0.001\t0\t0\n"
     )
     (root / "tech.txt").write_text("METAL M1 { RESISTANCE 0.1 EM 1 }\nMETAL M2 { RESISTANCE 0.1 EM 1 }\n")
     (root / "protected").mkdir()
@@ -86,7 +87,7 @@ proc must_fail {command pattern} {
 }
 tech_lef_init -path pads.lef
 def_init -path io.def
-set common [list -instance_power_file_path power.tsv -technology_file_path tech.txt -thread_number 1]
+set common [list -power power.tsv -technology_file_path tech.txt -thread_number 1]
 must_fail {init_emir {*}$common -temp_directory_path protected} {*supply*add_ploc_from_top_def*}
 must_fail {init_emir {*}$common -temp_directory_path protected -add_ploc_from_top_def 0} {*supply*add_ploc_from_top_def*}
 must_fail {init_emir {*}$common -temp_directory_path protected -add_ploc_from_top_def 2} {*0 or 1*}
@@ -121,7 +122,7 @@ flow_exit
     # Opt-in does not invent a source when DEF has only routed PG geometry.
     script.write_text("""tech_lef_init -path pads.lef
 def_init -path no_io.def
-init_emir -temp_directory_path no_io -instance_power_file_path power.tsv -technology_file_path tech.txt -thread_number 1 -add_ploc_from_top_def 1
+init_emir -temp_directory_path no_io -power power.tsv -technology_file_path tech.txt -thread_number 1 -add_ploc_from_top_def 1
 run_emir
 flow_exit
 """)
@@ -135,7 +136,7 @@ def check_python(module_dir, root):
 
     ecc_py.tech_lef_init(str(root / "pads.lef"))
     ecc_py.def_init(str(root / "io.def"))
-    common = dict(instance_power_file_path=str(root / "power.tsv"), technology_file_path=str(root / "tech.txt"), thread_number=1)
+    common = dict(power=str(root / "power.tsv"), technology_file_path=str(root / "tech.txt"), thread_number=1)
     for options, detail in (({}, "add_ploc_from_top_def"), ({"add_ploc_from_top_def": False}, "add_ploc_from_top_def"),
                             ({"add_ploc_from_top_def": True, "pad_files": [str(root / "supply.ploc")]}, "mutually exclusive")):
         try:

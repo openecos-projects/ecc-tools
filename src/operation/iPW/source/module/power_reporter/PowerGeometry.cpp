@@ -1,4 +1,4 @@
-// Opt-in spatial publication of the exact instance_power.tsv values.
+// Spatial display of average power or independent per-instance peaks.
 #include "PowerReporter.hpp"
 
 #include "DataManager.hpp"
@@ -69,7 +69,7 @@ void PowerReporter::outputInstancePowerGeometry()
   auto& database = PWDM.getDatabase();
   auto& powers = database.get_instance_power_list();
   auto& peak = database.get_peak_power_summary();
-  const bool is_peak = peak.get_is_enabled();
+  const bool windowed = peak.get_is_enabled();
   size_t reported = 0, matched = 0;
   struct Row
   {
@@ -80,7 +80,7 @@ void PowerReporter::outputInstancePowerGeometry()
   std::vector<Row> matched_rows;
   for (auto& [name, instance] : database.get_instance_map()) {
     PowerValue* value;
-    if (is_peak) {
+    if (windowed) {
       auto* p = peak.findInstancePeakValue(instance.get_instance_id());
       if (!p)
         continue;
@@ -125,7 +125,8 @@ void PowerReporter::outputInstancePowerGeometry()
             {"component", components[i]},
             {"rows", matched_rows.size()},
             {"columns", 1},
-            {"basis", is_peak ? "per_instance_peak" : "average"}},
+            {"basis", windowed ? "per_instance_peak" : "average"}
+        },
         Writer::Encoding::kCells
     );
   }

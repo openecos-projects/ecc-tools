@@ -35,10 +35,9 @@ bool initPW(const std::optional<std::filesystem::path>& config, std::map<std::st
   return true;
 }
 
-bool runPW(const bool is_peak, const bool is_avg)
+ecc::PowerDataset runPW(const std::string& mode, std::optional<double> window_ns)
 {
-  PWI.runPW(is_peak, is_avg);
-  return true;
+  return PWI.runPW(ecc::parsePowerMode(mode), window_ns);
 }
 
 bool destroyPW()

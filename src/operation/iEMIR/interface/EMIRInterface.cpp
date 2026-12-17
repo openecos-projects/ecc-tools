@@ -24,6 +24,7 @@
 #include "GraphBuilder.hpp"
 #include "IRAnalyzer.hpp"
 #include "IRLinearSolver.hpp"
+#include "InstancePowerReader.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
 #include "PowerNet.hpp"
@@ -83,7 +84,11 @@ void EMIRInterface::initEMIR(std::map<std::string, std::any> config_map)
       EMIRUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./emir_temp_directory"))).lexically_normal();
   if (output.filename().empty()) output = output.parent_path();
   std::vector<std::string> inputs = pad_files;
-  for (const char* key : {"-ploc_file_path", "-instance_power_file_path", "-technology_file_path", "-em_limit_file_path"}) {
+  const auto power_path = EMIRUTIL.getConfigValue<std::string>(config_map, "-power", "");
+  if (power_path.empty())
+    throw std::invalid_argument("power is required");
+  inputs.push_back(power_path);
+  for (const char* key : {"-ploc_file_path", "-technology_file_path", "-em_limit_file_path"}) {
     auto path = EMIRUTIL.getConfigValue<std::string>(config_map, key, "");
     if (!path.empty()) inputs.push_back(path);
   }
@@ -104,6 +109,7 @@ void EMIRInterface::initEMIR(std::map<std::string, std::any> config_map)
     }
     if (!fs::is_regular_file(input)) throw std::invalid_argument("cannot read input file: " + path);
   }
+  auto windows = InstancePowerReader::readWindowIndex(power_path);
   if (!dmInst->get_idb_design() || !dmInst->get_idb_layout())
     throw std::invalid_argument("load DEF/LEF before initializing EMIR");
   // clang-format off
@@ -124,7 +130,7 @@ void EMIRInterface::initEMIR(std::map<std::string, std::any> config_map)
 
   IRAnalyzer::destroyInst();
   DataManager::initInst();
-  EMIRDM.input(config_map);
+  EMIRDM.input(config_map, std::move(windows));
 
   EMIRLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -140,7 +146,7 @@ void EMIRInterface::runEMIR()
 
   IRAnalyzer::initInst();
   EMIRIA.analyze();
-  for (const auto* name : {"supply_coverage.tsv", "supply_coverage.rpt"}) {
+  for (const auto* name : {"supply_coverage.tsv", "supply_coverage.rpt", "ir_windows.tsv"}) {
     const auto source_path = std::filesystem::path(EMIRDM.getConfig().ia_temp_directory_path) / name;
     const auto target_path = std::filesystem::path(EMIRDM.getConfig().er_temp_directory_path) / name;
     if (std::filesystem::exists(source_path)) {
@@ -206,7 +212,7 @@ void EMIRInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 {
   /////////////////////////////////////////////
   EMIRDM.getConfig().temp_directory_path = EMIRUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./emir_temp_directory");
-  EMIRDM.getConfig().instance_power_file_path = EMIRUTIL.getConfigValue<std::string>(config_map, "-instance_power_file_path", "");
+  EMIRDM.getConfig().power_path = EMIRUTIL.getConfigValue<std::string>(config_map, "-power", "");
   EMIRDM.getConfig().supply_ground_pins = EMIRUTIL.getConfigValue<std::map<std::string, std::string>>(config_map, "-supply_ground_pins", {});
   EMIRDM.getConfig().allow_unmapped_pg_pins = EMIRUTIL.getConfigValue<bool>(config_map, "-allow_unmapped_pg_pins", false);
   EMIRDM.getConfig().ploc_file_path = EMIRUTIL.getConfigValue<std::string>(config_map, "-ploc_file_path", "");

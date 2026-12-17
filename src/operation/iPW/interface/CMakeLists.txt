@@ -4,6 +4,7 @@ add_library(ipw_interface
 )
 
 target_link_libraries(ipw_interface
+    PUBLIC power_dataset
     PRIVATE
     ipw_source
     ipw_sdc_command

@@ -101,6 +101,14 @@ bool isFullEmirReportsEnabled()
 constexpr std::size_t kDefaultIrTopNodesPerNet = 1000;
 constexpr std::size_t kDefaultEmTopEdges = 1000;
 
+void writeWindowContext(std::ostream& output)
+{
+  if (const auto* window = EMIRDM.getSelectedPowerWindow()) {
+    output << "# Worst resistive IR window " << window->index << " [" << std::setprecision(17) << window->begin_ns << ", " << window->end_ns
+           << ") ns. Currents are averages over this window.\n";
+  }
+}
+
 }  // namespace
 
 namespace iemir {
@@ -197,6 +205,7 @@ void EMIRReporter::outputIRReportFile(const std::string& report_file_path)
 void EMIRReporter::outputIRReportHeader(std::ofstream* ir_report_file)
 {
   (*ir_report_file) << "# iEMIR static IR report\n";
+  writeWindowContext(*ir_report_file);
   if (EMIRDM.getConfig().allow_unmapped_pg_pins) {
     (*ir_report_file) << "# EXPLORATORY: unmapped PG pins allowed; see supply_coverage.rpt. Not full-chip signoff.\n";
   }
@@ -468,6 +477,7 @@ void EMIRReporter::outputEMReport(ERModel& er_model)
 void EMIRReporter::outputEMReportHeader(std::ofstream* em_report_file, bool worst_only)
 {
   (*em_report_file) << "# iEMIR static EM/current report\n";
+  writeWindowContext(*em_report_file);
   if (EMIRDM.getConfig().allow_unmapped_pg_pins) {
     (*em_report_file) << "# EXPLORATORY: unmapped PG pins allowed; see supply_coverage.rpt. Not full-chip signoff.\n";
   }
@@ -621,6 +631,7 @@ void EMIRReporter::outputResNetworkReportFile(const std::string& report_file_pat
 void EMIRReporter::outputResNetworkReportHeader(std::ofstream* res_network_report_file)
 {
   (*res_network_report_file) << "# iEMIR resistance/current/EM network report\n";
+  writeWindowContext(*res_network_report_file);
   (*res_network_report_file) << "Design : " << EMIRDM.getDatabase().get_design_name() << "\n\n";
   (*res_network_report_file) << "# For Wire-segments\n";
   (*res_network_report_file)

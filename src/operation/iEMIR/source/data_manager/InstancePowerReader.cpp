@@ -7,12 +7,22 @@
 // ***************************************************************************************
 #include "InstancePowerReader.hpp"
 
+#include <charconv>
+#include <optional>
+
 #include "GzipStream.h"
 
 namespace {
 
-constexpr const char* kHeader
-    = "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a";
+bool isGzipInput(const std::string& file_path)
+{
+  if (file_path.ends_with(".gz")) {
+    return true;
+  }
+  std::ifstream probe(file_path, std::ios::binary);
+  unsigned char magic[2] = {0, 0};
+  return probe.read(reinterpret_cast<char*>(magic), 2).gcount() == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+}
 
 std::string trim(const std::string& text)
 {
@@ -43,119 +53,209 @@ std::vector<std::string> splitTab(const std::string& line)
 
 double parseNonnegative(const std::string& text, const std::string& field, std::size_t line_number)
 {
-  std::size_t parsed = 0;
   double value = 0.0;
-  try {
-    value = std::stod(text, &parsed);
-  } catch (const std::exception&) {
-    throw std::runtime_error("Invalid " + field + " at line " + std::to_string(line_number) + ": " + text);
-  }
-  if (parsed != text.size() || !std::isfinite(value) || value < 0.0) {
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) || value < 0.0) {
     throw std::runtime_error("Invalid " + field + " at line " + std::to_string(line_number) + ": " + text);
   }
   return value;
 }
 
-bool closeEnough(double lhs, double rhs)
+bool skipLine(std::string& line)
 {
-  return std::abs(lhs - rhs) <= std::max(1.0e-18, 1.0e-6 * std::max(std::abs(lhs), std::abs(rhs)));
+  if (!line.empty() && line.back() == '\r')
+    line.pop_back();
+  auto first = line.find_first_not_of(" \t");
+  return first == std::string::npos || line[first] == '#';
+}
+
+iemir::InstancePowerWindow parseWindow(const std::vector<std::string>& fields, ecc::PowerMode mode, std::size_t number, std::streamoff offset)
+{
+  if (fields.size() != 10)
+    throw std::runtime_error("Expected ten power columns at line " + std::to_string(number));
+  std::size_t index = 0;
+  const auto& id = fields[0];
+  const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), index);
+  if (error != std::errc{} || end != id.data() + id.size() || (mode == ecc::PowerMode::kAverage && index != 0)) {
+    throw std::runtime_error("Invalid window_index at line " + std::to_string(number));
+  }
+  if (mode == ecc::PowerMode::kAverage && fields[1].empty() && fields[2].empty()) {
+    return {mode, index, 0, 0, offset, number};
+  }
+  const double begin = parseNonnegative(fields[1], "begin_time_ns", number);
+  const double finish = parseNonnegative(fields[2], "end_time_ns", number);
+  if (begin >= finish)
+    throw std::runtime_error("Invalid window bounds at line " + std::to_string(number));
+  return {mode, index, begin, finish, offset, number};
 }
 
 }  // namespace
 
 namespace iemir {
 
-std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& file_path, const std::map<std::string, std::string>& supply_ground_pins)
+std::vector<InstancePowerWindow> InstancePowerReader::readWindowIndex(const std::string& file_path)
+{
+  std::vector<InstancePowerWindow> windows;
+  std::optional<ecc::PowerMode> mode;
+  std::string line;
+  std::size_t number = 0;
+  bool header = false;
+  std::string prefix;
+  auto processLine = [&](std::string& current, std::streamoff offset) {
+    if (skipLine(current)) {
+      if (current.starts_with("# mode=")) {
+        if (mode || header)
+          throw std::runtime_error("Duplicate power mode in " + file_path);
+        try {
+          mode = ecc::parsePowerMode(current.substr(7));
+        } catch (const std::invalid_argument& error) {
+          throw std::runtime_error("Invalid power mode in " + file_path + ": " + error.what());
+        }
+      }
+      return;
+    }
+    if (!header) {
+      if (!mode || current != ecc::kPowerColumns)
+        throw std::runtime_error("Expected power mode and ten-column dataset header in " + file_path);
+      header = true;
+      return;
+    }
+    // All rows in a producer window share the exact same time prefix.
+    if (prefix.empty() || !current.starts_with(prefix)) {
+      const auto fields = splitTab(current);
+      auto window = parseWindow(fields, *mode, number, offset);
+      if (windows.empty() || window.index != windows.back().index) {
+        if (window.index != windows.size() || (!windows.empty() && window.begin_ns != windows.back().end_ns)) {
+          throw std::runtime_error("Non-contiguous power windows at line " + std::to_string(number));
+        }
+        windows.push_back(window);
+      } else if (window.begin_ns != windows.back().begin_ns || window.end_ns != windows.back().end_ns) {
+        throw std::runtime_error("Inconsistent time bounds in power window " + std::to_string(window.index));
+      }
+      prefix = fields[0] + '\t' + fields[1] + '\t' + fields[2] + '\t';
+    }
+    ++windows.back().row_count;
+  };
+
+  if (isGzipInput(file_path)) {
+    ecc::BufferedGzipInput input(file_path);
+    if (!input.is_open())
+      throw std::runtime_error("Cannot open power dataset " + file_path);
+    bool ok = false;
+    while (input.getline(line, ok)) {
+      ++number;
+      processLine(line, -1);
+    }
+    if (!input.finish() || !ok)
+      throw std::runtime_error("Failed to read power dataset " + file_path);
+  } else {
+    std::ifstream input(file_path, std::ios::binary);
+    if (!input)
+      throw std::runtime_error("Cannot open power dataset " + file_path);
+    std::streamoff next_offset = 0;
+    while (std::getline(input, line)) {
+      const auto offset = next_offset;
+      next_offset += static_cast<std::streamoff>(line.size()) + 1;
+      ++number;
+      processLine(line, offset);
+    }
+    if (input.bad())
+      throw std::runtime_error("Failed to read power dataset " + file_path);
+  }
+  if (windows.empty())
+    throw std::runtime_error("Empty or unreadable power dataset " + file_path);
+  for (const auto& window : windows) {
+    if (window.row_count != windows.front().row_count) {
+      throw std::runtime_error("Power window " + std::to_string(window.index) + " has a different row count");
+    }
+  }
+  return windows;
+}
+
+std::vector<InstancePowerRecord> InstancePowerReader::read(const std::string& file_path, const InstancePowerWindow& window,
+                                                           const std::map<std::string, std::string>& supply_ground_pins)
 {
   for (const auto& [power, ground] : supply_ground_pins) {
     if (power.empty() || ground.empty() || power == ground) {
       throw std::runtime_error("supply_ground_pins requires distinct, nonempty power/ground pin names");
     }
   }
-  ecc::BufferedGzipInput input(file_path);
-  if (!input.is_open()) {
-    throw std::runtime_error("Cannot open Instance power file: " + file_path);
-  }
-
   std::vector<InstancePowerRecord> records;
+  records.reserve(window.row_count);
   std::map<std::string, std::set<std::string>> instance_pins;
   std::string line;
-  std::size_t line_number = 0;
-  bool saw_header = false;
-  bool per_supply = false;
-  bool ok;
-  while (input.getline(line, ok)) {
-    line_number++;
-    if (!saw_header && (line == kHeader || line == std::string(kHeader) + "\tpower_pin\tground_pin")) {
-      saw_header = true;
-      per_supply = line != kHeader;
-      continue;
-    }
-    std::string stripped = trim(line);
-    if (stripped.empty() || stripped.front() == '#') {
-      continue;
-    }
-    if (!saw_header) {
-      throw std::runtime_error("Missing instance-power column header before line " + std::to_string(line_number));
-    }
-
-    std::vector<std::string> fields = splitTab(line);
-    if (fields.size() != (per_supply ? 9U : 7U)) {
-      throw std::runtime_error("Invalid instance-power field count at line " + std::to_string(line_number));
+  auto processRow = [&](const std::string& current, std::size_t number) {
+    const auto fields = splitTab(current);
+    const auto actual = parseWindow(fields, window.mode, number, 0);
+    if (actual.index != window.index || actual.begin_ns != window.begin_ns || actual.end_ns != window.end_ns) {
+      throw std::runtime_error("Power dataset changed at line " + std::to_string(number));
     }
     InstancePowerRecord record;
-    record.instance_name = trim(fields[0]);
-    if (record.instance_name.empty()) {
-      throw std::runtime_error("Empty instance name at line " + std::to_string(line_number));
+    record.instance_name = trim(fields[3]);
+    record.power_pin = trim(fields[4]);
+    record.ground_pin = trim(fields[5]);
+    if (record.instance_name.empty())
+      throw std::runtime_error("Empty instance name at line " + std::to_string(number));
+    if (!record.power_pin.empty() && record.ground_pin.empty()) {
+      auto ground = supply_ground_pins.find(record.power_pin);
+      if (ground != supply_ground_pins.end())
+        record.ground_pin = ground->second;
     }
-    if (per_supply) {
-      record.power_pin = trim(fields[7]);
-      record.ground_pin = trim(fields[8]);
-      if (!record.power_pin.empty() && record.ground_pin.empty()) {
-        auto ground = supply_ground_pins.find(record.power_pin);
-        if (ground != supply_ground_pins.end()) {
-          record.ground_pin = ground->second;
-        }
-      }
-      if ((record.power_pin.empty() && !record.ground_pin.empty()) || (!record.power_pin.empty() && record.power_pin == record.ground_pin)) {
-        throw std::runtime_error("Invalid power/ground pin pair at line " + std::to_string(line_number));
-      }
+    if (!record.ground_pin.empty() && (record.power_pin.empty() || record.power_pin == record.ground_pin)) {
+      throw std::runtime_error("Invalid power/ground pin pair at line " + std::to_string(number));
     }
     auto& pins = instance_pins[record.instance_name];
     if ((!pins.empty() && (record.power_pin.empty() || pins.contains(""))) || !pins.insert(record.power_pin).second) {
       throw std::runtime_error("Duplicate or mixed generic/per-supply power for instance " + record.instance_name);
     }
-    record.voltage = parseNonnegative(fields[1], "voltage_v", line_number);
-    record.internal_power = parseNonnegative(fields[2], "internal_power_w", line_number);
-    record.switching_power = parseNonnegative(fields[3], "switching_power_w", line_number);
-    record.leakage_power = parseNonnegative(fields[4], "leakage_power_w", line_number);
-    record.total_power = parseNonnegative(fields[5], "total_power_w", line_number);
-    record.average_current = parseNonnegative(fields[6], "average_current_a", line_number);
-    if (record.voltage <= 0.0) {
-      throw std::runtime_error("Non-positive voltage at line " + std::to_string(line_number));
+    record.voltage = parseNonnegative(fields[6], "voltage_v", number);
+    record.internal_power = parseNonnegative(fields[7], "internal_power_w", number);
+    record.switching_power = parseNonnegative(fields[8], "switching_power_w", number);
+    record.leakage_power = parseNonnegative(fields[9], "leakage_power_w", number);
+    if (record.voltage <= 0.0 || !std::isfinite(record.averageCurrent())) {
+      throw std::runtime_error("Invalid voltage or derived current at line " + std::to_string(number));
     }
-    double component_power = record.internal_power + record.switching_power + record.leakage_power;
-    if (!closeEnough(component_power, record.total_power)) {
-      throw std::runtime_error("Power components do not match total_power_w at line " + std::to_string(line_number));
-    }
-    if (!closeEnough(record.voltage * record.average_current, record.total_power)) {
-      throw std::runtime_error("voltage_v * average_current_a does not match total_power_w at line " + std::to_string(line_number));
-    }
-    if (!record.power_pin.empty() && record.ground_pin.empty() && record.average_current != 0.0) {
-      throw std::runtime_error("Missing return ground for " + record.instance_name + "/" + record.power_pin
-                               + "; provide supply_ground_pins explicitly (Liberty has no unambiguous related_ground_pin)");
+    if (!record.power_pin.empty() && record.ground_pin.empty() && record.averageCurrent() != 0.0) {
+      throw std::runtime_error("Missing return ground for " + record.instance_name + "/" + record.power_pin + ". Provide supply_ground_pins.");
     }
     records.push_back(std::move(record));
+  };
+
+  if (window.offset >= 0 && !isGzipInput(file_path)) {
+    std::ifstream input(file_path, std::ios::binary);
+    if (!input.seekg(window.offset))
+      throw std::runtime_error("Cannot seek in power dataset " + file_path);
+    std::size_t number = window.line_number - 1;
+    while (records.size() < window.row_count && std::getline(input, line)) {
+      ++number;
+      if (skipLine(line))
+        continue;
+      processRow(line, number);
+    }
+    if (input.bad())
+      throw std::runtime_error("Failed to read power dataset " + file_path);
+  } else {
+    ecc::BufferedGzipInput input(file_path);
+    if (!input.is_open())
+      throw std::runtime_error("Cannot open power dataset " + file_path);
+    bool ok = false;
+    std::size_t number = 0;
+    while (number + 1 < window.line_number && input.getline(line, ok)) {
+      ++number;
+    }
+    if (!ok && number + 1 < window.line_number)
+      throw std::runtime_error("Failed to read power dataset " + file_path);
+    while (records.size() < window.row_count && input.getline(line, ok)) {
+      ++number;
+      if (skipLine(line))
+        continue;
+      processRow(line, number);
+    }
+    if (!ok)
+      throw std::runtime_error("Failed to read power dataset " + file_path);
   }
-  if (!input.finish() || !ok) {
-    throw std::runtime_error("Failed to read instance power file: " + file_path);
-  }
-  if (!saw_header) {
-    throw std::runtime_error("Missing instance-power column header in " + file_path);
-  }
-  if (records.empty()) {
-    throw std::runtime_error("No Instance power records in " + file_path);
-  }
+  if (records.size() != window.row_count)
+    throw std::runtime_error("Truncated power dataset " + file_path);
   return records;
 }
 

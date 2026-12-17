@@ -35,7 +35,7 @@ class Config
   /////////////////////////////////////////////
   // **********       EMIR        ********** //
   std::string temp_directory_path;
-  std::string instance_power_file_path;
+  std::string power_path;
   std::map<std::string, std::string> supply_ground_pins;
   bool allow_unmapped_pg_pins = false;
   std::string ploc_file_path;

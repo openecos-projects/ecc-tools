@@ -8,8 +8,20 @@
 #pragma once
 
 #include "EMIRHeader.hpp"
+#include "PowerDataset.hpp"
 
 namespace iemir {
+
+struct InstancePowerWindow
+{
+  ecc::PowerMode mode;
+  std::size_t index;
+  double begin_ns;
+  double end_ns;
+  std::streamoff offset;
+  std::size_t line_number;
+  std::size_t row_count = 0;
+};
 
 struct InstancePowerRecord
 {
@@ -18,16 +30,20 @@ struct InstancePowerRecord
   double internal_power = 0.0;
   double switching_power = 0.0;
   double leakage_power = 0.0;
-  double total_power = 0.0;
-  double average_current = 0.0;
   std::string power_pin;
   std::string ground_pin;
+
+  double totalPower() const { return internal_power + switching_power + leakage_power; }
+  double averageCurrent() const { return totalPower() / voltage; }
 };
 
 class InstancePowerReader
 {
  public:
-  static std::vector<InstancePowerRecord> read(const std::string& file_path, const std::map<std::string, std::string>& supply_ground_pins = {});
+  // Scan the time columns once and retain offsets, never the whole waveform.
+  static std::vector<InstancePowerWindow> readWindowIndex(const std::string& file_path);
+  static std::vector<InstancePowerRecord> read(const std::string& file_path, const InstancePowerWindow& window,
+                                               const std::map<std::string, std::string>& supply_ground_pins = {});
 };
 
 }  // namespace iemir

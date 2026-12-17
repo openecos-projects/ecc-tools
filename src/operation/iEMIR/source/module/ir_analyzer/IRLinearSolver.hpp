@@ -36,6 +36,8 @@ struct IRSolverStats
   double solve_seconds = 0;
   double relative_residual = 0;
   double max_abs_residual = 0;
+  double l2_residual = 0;
+  double residual_sum = 0;
 };
 
 // Owns the effective SPD operator and its preparation. Call prepare when the

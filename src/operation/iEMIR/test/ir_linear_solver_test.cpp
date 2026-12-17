@@ -112,10 +112,19 @@ void check_fallback_and_warm_start()
   solver.solve(b);
   require(solver.stats().iterations <= 1, "warm start did not reuse converged solution");
   require(solver.solve(Eigen::VectorXd::Zero(a.rows())).isZero(0), "zero RHS preserved previous voltage");
+  // A strictly grounded mesh needs no direct factorization until ICCG fails.
+  a.diagonal().array() += 0.1;
   options.max_iterations = 1;
   solver.prepare(a, points, options);
+  solver.solve(Eigen::VectorXd::Zero(a.rows()));
+  const auto preparations = solver.stats().numeric_preparations;
   x = solver.solve(b);
   require(solver.stats().fallback, "forced iterative failure did not fall back");
+  require(!solver.stats().reused_matrix && !solver.stats().reused_symbolic, "fallback reported reused factors");
+  require(solver.stats().numeric_preparations == preparations + 1, "expected direct preparation after idle window");
+  solver.solve(b);
+  require(solver.stats().reused_matrix && solver.stats().reused_symbolic, "direct factors were not reused");
+  require(solver.stats().prepare_seconds == 0.0, "repeated RHS charged a new preparation");
   require((x - reference(a, b)).norm() < 1.e-10, "fallback failed accuracy");
 }
 

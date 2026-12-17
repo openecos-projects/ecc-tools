@@ -20,7 +20,7 @@ def main():
             script = root / "run.tcl"
             script.write_text(f'''tech_lef_init -path pads.lef
 def_init -path io.def
-init_emir -temp_directory_path {name} -instance_power_file_path power.tsv -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
+init_emir -temp_directory_path {name} -power power.tsv -technology_file_path tech.txt -add_ploc_from_top_def 1 -thread_number 1
 run_emir
 destroy_emir
 flow_exit
@@ -45,7 +45,7 @@ flow_exit
             script = root / "run.tcl"
             script.write_text(f'''tech_lef_init -path pads.lef
 def_init -path io.def
-init_emir -temp_directory_path {name} -instance_power_file_path power.tsv -technology_file_path tech.txt -em_limit_file_path em_limits.txt -add_ploc_from_top_def 1 -thread_number 1
+init_emir -temp_directory_path {name} -power power.tsv -technology_file_path tech.txt -em_limit_file_path em_limits.txt -add_ploc_from_top_def 1 -thread_number 1
 run_emir
 destroy_emir
 flow_exit
