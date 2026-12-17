@@ -28,7 +28,6 @@
 #include <string>
 #include <vector>
 
-#include "../../../feature/database/feature_icts.h"
 #include "CTSStatus.hh"
 
 
@@ -39,14 +38,6 @@ struct QorSummary;
 class CtsDesignSource;
 
 #define CTS_API_INST (icts::CTSAPI::getInst())
-
-struct CTSSummaryResult
-{
-  CTSStatus status;
-  ecc_feature::CTSSummary summary;
-
-  auto ok() const -> bool { return status.ok(); }
-};
 
 struct CTSTimingClock
 {
@@ -59,14 +50,6 @@ struct CTSTimingClock
   double max_insertion_latency_ns = 0.0;
   double mean_insertion_latency_ns = 0.0;
   bool target_met = false;
-};
-
-struct CTSClockTimingResult
-{
-  CTSStatus status;
-  std::vector<CTSTimingClock> clocks;
-
-  auto ok() const -> bool { return status.ok(); }
 };
 
 struct CTSClockGraphTimingState
@@ -130,20 +113,6 @@ struct CTSClockGraph
   std::vector<CTSClockNetwork> clocks;
 };
 
-struct CTSClockGraphResult
-{
-  CTSStatus status;
-  CTSClockGraph graph;
-
-  auto ok() const -> bool { return status.ok(); }
-};
-
-struct CTSStatusSnapshot
-{
-  CTSStatus status;
-  std::vector<std::string> init_diagnostics;
-};
-
 class CTSAPI
 {
  public:
@@ -167,8 +136,6 @@ class CTSAPI
   static auto abortCTS() -> CTSStatus;
   static auto init(const std::string& config_file, const std::string& work_dir = "") -> CTSStatus;
   static auto lastStatus() -> CTSStatus;
-  static auto lastStatusSnapshot() -> CTSStatusSnapshot;
-  static auto initDiagnostics() -> std::vector<std::string>;
 
   // Feature API
   static auto outputSummary() -> QorSummary;
@@ -184,9 +151,7 @@ class CTSAPI
   ~CTSAPI();
 
   auto setLastStatus(CTSStatus status) -> CTSStatus;
-  auto setLifecycleStatus(CTSStatus status) -> CTSStatus;
 
-  mutable std::mutex _status_mutex;
   CTSStatus _last_status;
   std::shared_ptr<CtsDesignSource> _design_source;
   bool _initialized = false;

@@ -6,12 +6,10 @@ else()
     set(CMAKE_BUILD_TYPE "Release")
 endif()
 
-set(IRT_DETAILED_ROUTER ${IRT_MODULE}/detailed_router)
-
 add_library(irt_detailed_router
+    ## module detailed_router
     ${IRT_MODULE}/detailed_router/DetailedRouter.cpp
-    ${IRT_DETAILED_ROUTER}/DRReplay.cpp
-    ${IRT_DETAILED_ROUTER}/refinement/DRRefinement.cpp
+    ${IRT_MODULE}/detailed_router/DRReplay.cpp
 )
 
 target_link_libraries(irt_detailed_router

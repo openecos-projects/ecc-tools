@@ -25,26 +25,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <set>
-#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
 
-#include "constraints/ElectricalLimits.hh"
-#include "design/CellPlacement.hh"
-#include "geometry/Point.hh"
-#include "wire/ClockWireTechnology.hh"
+#include "spatial/Point.hh"
 
 namespace idb {
 class LibCell;
@@ -54,7 +44,6 @@ namespace icts {
 
 class CtsDesignSource;
 class Clock;
-struct FastStaParasiticNetFact;
 class Config;
 class Design;
 class Inst;
@@ -64,7 +53,24 @@ struct SdcClockTraceInput;
 struct ClockTraceBuild;
 struct ClockTraceClockTarget;
 struct ClockRouteSegmentRc;
-struct PreexistingInstEdit;
+
+// What the input clock network carried before CTS rebuilt it. `preserved` counts stages
+// placement pins (FIXED/COVER), `skipped` counts stages the dissolve could not act on.
+struct WrapperClockTreeDissolveClock
+{
+  std::string clock_name;
+  std::size_t dissolved = 0U;
+  std::size_t preserved = 0U;
+  std::size_t skipped = 0U;
+};
+
+struct WrapperClockTreeDissolveResult
+{
+  std::vector<WrapperClockTreeDissolveClock> clocks;
+  std::size_t dissolved = 0U;
+  std::size_t preserved = 0U;
+  std::size_t skipped = 0U;
+};
 struct WrapperCellGeometry
 {
   std::string name;
@@ -74,37 +80,6 @@ struct WrapperCellGeometry
   int32_t height_dbu = 0;
 };
 
-// Physical master geometry is an owned spatial value, never a borrowed IDB object.
-using WrapperClockBufferGeometry = ClockCellGeometry;
-
-struct WrapperCellMasterGeometry
-{
-  ClockCellGeometry footprint;
-  std::map<std::string, Point<int>> signal_pin_offsets;
-  auto oriented(CellOrientation orientation) const -> std::optional<WrapperCellMasterGeometry>;
-};
-
-struct WrapperCombinationalClockGate
-{
-  std::string control_port;
-  bool active_clock_level;
-  bool active_control_level;
-};
-
-struct WrapperInputDriverNet
-{
-  std::string net_name;
-  std::string driver_master;
-  std::string driver_port;
-  std::vector<std::string> driver_input_ports;
-  Point<int> original_input_location;
-  Point<int> driver_location;
-  double other_load_cap_pf = 0.0;
-  double other_wire_cap_pf = 0.0;
-  std::optional<double> driver_cap_limit_pf;
-  std::optional<double> driver_slew_limit_ns;
-  bool top_level = false;
-};
 struct WrapperWriteSummary
 {
   bool success = false;
@@ -120,12 +95,6 @@ enum class WrapperRoutingDirection
 {
   kHorizontal,
   kVertical
-};
-
-enum class ClockMacroBypassPolicy
-{
-  kCapacityAwareUpperBypass,
-  kConfiguredLayersOnly
 };
 
 struct WrapperSignalRoutingLayer
@@ -214,17 +183,14 @@ struct WrapperTimingNode
   std::string cell_master = "";
   int32_t x_dbu = 0;
   int32_t y_dbu = 0;
-  std::optional<CellOrientation> physical_orientation = std::nullopt;
   double input_cap_pf = 0.0;
   std::array<std::array<double, 2U>, 2U> input_cap_pf_by_timing{};
   double max_slew_ns = 0.0;
   bool input = false;
   bool output = false;
-  bool inout = false;
   bool top_level = false;
   std::string port_name = "";
   std::string logic_function = "";
-  std::string three_state_function = "";
   bool clock_pin = false;
   bool input_cap_profile_available = false;
   bool slew_limit_from_master = false;
@@ -362,6 +328,21 @@ class Wrapper
   // Reset wrapper
   auto reset() -> void;
 
+  struct RootDriverCost
+  {
+    bool valid = false;
+    bool power_available = false;
+    std::string method;
+    std::string cell_master;
+    double input_slew_ns = 0.0;
+    double output_load_pf = 0.0;
+    double cell_delay_ns = 0.0;
+    double output_slew_ns = 0.0;
+    double internal_power_w = 0.0;
+    double leakage_power_w = 0.0;
+    double cell_power_w = 0.0;
+  };
+
   struct BufferPorts
   {
     std::string input;
@@ -386,9 +367,6 @@ class Wrapper
     std::optional<double> sdc_max_transition_ns = std::nullopt;
   };
 
-  // LEF-only area/perimeter queries form a grounded pre-route surrogate.
-  // Zero modeled coupling does not assert zero extracted coupling or SI parity.
-  // timing_effective_cap_pf is the modeled driver wire load, not solved Ceff.
   struct WireCapacitanceProfile
   {
     double area_cap_pf = 0.0;
@@ -398,12 +376,6 @@ class Wrapper
     double timing_coupling_factor = 0.0;
     double total_cap_pf = 0.0;
     double timing_effective_cap_pf = 0.0;
-  };
-
-  struct LefCapacitanceWarningLog
-  {
-    std::mutex mutex;
-    std::set<std::string> reported;
   };
 
   auto queryDbUnit() const -> std::optional<int32_t>;
@@ -425,47 +397,23 @@ class Wrapper
   auto queryCellOutPinCapTableAxisMax(const std::string& cell_master) const -> std::optional<double>;
   auto queryClockSourceDriveCapLimit(const ClockSourceDriveCapLimitInput& input) const -> std::optional<double>;
   auto queryClockSourceDriveCapLimit(const Config& config, const Pin* clock_source) const -> std::optional<double>;
+  auto queryCellInPinSlewLimit(const std::string& cell_master) const -> std::optional<double>;
+  auto queryCellInPinSlewTableAxisMax(const std::string& cell_master) const -> std::optional<double>;
+  auto queryCellHeightUm(const std::string& cell_master) const -> std::optional<double>;
   auto queryCellAreaUm2(const std::string& cell_master) const -> std::optional<double>;
+  auto queryCharInputPinCap(const std::string& cell_master) const -> std::optional<double>;
   auto queryPinCapacitance(const Pin* pin) const -> std::optional<double>;
   auto queryPinCapacitance(const Pin* pin, bool early, WrapperTimingTransition transition) const -> std::optional<double>;
   auto queryPinSlewLimit(const PinSlewLimitInput& input) const -> std::optional<double>;
   // The receiving pin's own Liberty transition rule, or nothing when the cell, the pin
   // or its rule is unavailable.
   auto queryLibertyPinSlewLimit(const Pin* pin) const -> std::optional<double>;
-  auto queryLibertyElectricalPin(std::string_view master, std::string_view port) const -> const LibertyElectricalPin&;
-  // The timing build has already bound the Liberty generation. This lookup
-  // reads that generation without modifying the wrapper's electrical cache.
-  auto readLibertyElectricalPin(std::string_view master, std::string_view port) const -> LibertyElectricalPin;
   // The clock source's own Liberty output capacitance limit, or nothing when the cell,
   // the pin or its rule is unavailable.
   auto queryLibertyClockSourceDriveCapLimit(const Pin* clock_source) const -> std::optional<double>;
   auto queryPinSlewLimit(const Config& config, const Pin* pin) const -> std::optional<double>;
+  auto queryRootDriverCostDirect(const std::string& cell_master, double input_slew_ns, double output_load_pf, double clock_period_ns) const -> RootDriverCost;
   auto queryBufferPorts(const std::string& cell_master) const -> std::optional<BufferPorts>;
-  auto queryClockBufferGeometry(const std::string& cell_master, const std::string& input_pin, const std::string& output_pin) const
-      -> std::optional<WrapperClockBufferGeometry>;
-  auto queryCellMasterGeometry(const std::string& master_name) const -> std::optional<WrapperCellMasterGeometry>;
-  auto queryCompatibleMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const -> std::vector<std::string>;
-  auto queryCombinationalClockGate(const std::string& master, const std::string& clock_port, const std::string& output_port) const
-      -> std::optional<WrapperCombinationalClockGate>;
-  auto queryClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const -> std::vector<std::string>;
-  void preloadClockResizeMasters(std::span<const PreexistingInstEdit> edits) const;
-  auto queryIntegratedClockGateControls(const std::string& master, const std::string& clock_port, const std::string& output_port) const
-      -> std::optional<std::vector<std::string>>;
-  auto queryClockResizePulseMargin(const std::string& master, const std::string& port, bool high, double slew_ns, double other_slew_ns, double width_ns,
-                                   double period_ns) const -> std::optional<double>;
-  auto queryLibertyFanoutLoad(const std::string& master, const std::string& port) const -> std::optional<double>;
-  auto queryLibertyFanoutLimit(const std::string& master, const std::string& port) const -> std::optional<double>;
-  auto captureClockResizePinBindings(PreexistingInstEdit& edit) const -> bool;
-  auto queryInstInputDriverNet(const std::string& instance, const std::string& port) const -> std::optional<WrapperInputDriverNet>;
-  auto queryMasterPinCapacitance(const std::string& master, const std::string& port) const -> std::optional<double>;
-  auto countClockNetDrivers(const std::string& name) const -> std::size_t;
-  auto hasOnlyClockDesignNetPins(const Design& design, const std::string& name) const -> bool;
-  auto hasPreexistingNetRouting(const std::string& name) const -> bool;
-  auto hasSignalTrunk(const std::string& name) const -> bool;
-  auto isPreexistingRoutedNet(const std::string& name) const -> bool;
-  auto hasPreexistingClockEditName(const std::string& instance, const std::string& net) const -> bool;
-  auto hasPreexistingRoutedInstConnection(const std::string& inst_name) const -> bool;
-  auto hasNonPgSpecialNetConnection(const std::string& inst_name) const -> bool;
   auto findLibertyCell(const std::string& cell_master) const -> idb::LibCell*;
 
   // Setter

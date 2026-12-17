@@ -1,23 +1,30 @@
 set(ICTS_DATA_MANAGER_ADAPTER ${ICTS_DATA_MANAGER}/adapter)
+set(ICTS_DATA_MANAGER_CHARACTERIZATION ${ICTS_DATA_MANAGER}/characterization)
 set(ICTS_DATA_MANAGER_CONFIG ${ICTS_DATA_MANAGER}/config)
-set(ICTS_DATA_MANAGER_CONSTRAINTS ${ICTS_DATA_MANAGER}/constraints)
 set(ICTS_DATA_MANAGER_DESIGN ${ICTS_DATA_MANAGER}/design)
 set(ICTS_DATA_MANAGER_IO ${ICTS_DATA_MANAGER}/io)
-set(ICTS_DATA_MANAGER_SUMMARY ${ICTS_DATA_MANAGER}/summary)
-set(ICTS_DATA_MANAGER_WIRE ${ICTS_DATA_MANAGER}/wire)
+set(ICTS_DATA_MANAGER_QOR ${ICTS_DATA_MANAGER}/qor)
+set(ICTS_DATA_MANAGER_ROUTING ${ICTS_DATA_MANAGER}/routing)
+set(ICTS_DATA_MANAGER_SPATIAL ${ICTS_DATA_MANAGER}/spatial)
+set(ICTS_DATA_MANAGER_TIMING ${ICTS_DATA_MANAGER}/timing)
 
 add_subdirectory(${ICTS_DATA_MANAGER_ADAPTER})
+add_subdirectory(${ICTS_DATA_MANAGER_CHARACTERIZATION})
 add_subdirectory(${ICTS_DATA_MANAGER_CONFIG})
-add_subdirectory(${ICTS_DATA_MANAGER_CONSTRAINTS})
 add_subdirectory(${ICTS_DATA_MANAGER_DESIGN})
 add_subdirectory(${ICTS_DATA_MANAGER_IO})
-add_subdirectory(${ICTS_DATA_MANAGER_SUMMARY})
-add_subdirectory(${ICTS_DATA_MANAGER_WIRE})
+add_subdirectory(${ICTS_DATA_MANAGER_QOR})
+add_subdirectory(${ICTS_DATA_MANAGER_ROUTING})
+add_subdirectory(${ICTS_DATA_MANAGER_SPATIAL})
+add_subdirectory(${ICTS_DATA_MANAGER_TIMING})
 
-add_library(
+add_library(icts_source_data_manager ${ICTS_DATA_MANAGER}/DataManager.cc)
+
+target_sources(
   icts_source_data_manager
-  DataManager.cc
-  DataManager.hh
+  PUBLIC
+  ${ICTS_DATA_MANAGER}/DataManager.hh
+  ${ICTS_DATA_MANAGER}/stage/StageSummary.hh
 )
 
 target_include_directories(
@@ -26,22 +33,28 @@ target_include_directories(
   ${ICTS_SOURCE}
   ${ICTS_DATA_MANAGER}
   ${ICTS_DATA_MANAGER_ADAPTER}
+  ${ICTS_DATA_MANAGER_CHARACTERIZATION}
   ${ICTS_DATA_MANAGER_CONFIG}
-  ${ICTS_DATA_MANAGER_CONSTRAINTS}
   ${ICTS_DATA_MANAGER_DESIGN}
   ${ICTS_DATA_MANAGER_IO}
-  ${ICTS_DATA_MANAGER_SUMMARY}
-  ${ICTS_DATA_MANAGER_WIRE}
+  ${ICTS_DATA_MANAGER_QOR}
+  ${ICTS_DATA_MANAGER_ROUTING}
+  ${ICTS_DATA_MANAGER_SPATIAL}
+  ${ICTS_DATA_MANAGER_TIMING}
 )
 
 target_link_libraries(
   icts_source_data_manager
   PUBLIC
   icts_source_data_manager_adapter
+  icts_source_data_manager_characterization
   icts_source_data_manager_config
-  icts_source_data_manager_constraints
+  icts_source_data_manager_design
   icts_source_data_manager_io
-  icts_source_data_manager_summary
+  icts_source_data_manager_qor
+  icts_source_data_manager_routing
+  icts_source_data_manager_spatial
+  icts_source_data_manager_timing
   PRIVATE
   icts_source_toolkit_logger
   icts_source_toolkit_monitor

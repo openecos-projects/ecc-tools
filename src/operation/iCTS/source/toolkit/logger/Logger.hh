@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <experimental/source_location>
 #include <fstream>
 #include <memory>
@@ -32,7 +33,6 @@
 #include <utility>
 #include <vector>
 
-#include "CtsError.hh"
 #include "LogLevel.hh"
 
 namespace icts {
@@ -83,9 +83,9 @@ class Logger final
   template <typename T, typename... Args>
   [[noreturn]] void error(Loc location, T&& value, Args&&... args)
   {
-    const auto message = buildString(std::forward<T>(value), std::forward<Args>(args)...);
-    writeLog(LogLevel::kError, location, message);
-    throw CtsError(message);
+    printLog(LogLevel::kError, location, std::forward<T>(value), std::forward<Args>(args)...);
+    closeLogFileStream();
+    std::exit(EXIT_FAILURE);
   }
 
   Logger(const Logger& other) = delete;

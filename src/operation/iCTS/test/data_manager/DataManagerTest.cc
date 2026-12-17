@@ -36,7 +36,7 @@
 #include "data_manager/DataManager.hh"
 #include "gtest/gtest.h"
 #include "module/synthesis/Synthesis.hh"
-#include "summary/StageSummary.hh"
+#include "stage/StageSummary.hh"
 
 namespace icts_test {
 namespace {

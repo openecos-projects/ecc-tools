@@ -37,16 +37,14 @@ class PATask
   ~PATask() = default;
   // getter
   int32_t get_net_idx() { return _net_idx; }
-  int32_t get_task_idx() const { return _task_idx; }
+  int32_t get_task_idx() { return _task_idx; }
   PAPin* get_pa_pin() { return _pa_pin; }
   ConnectType& get_connect_type() { return _connect_type; }
   PlanarRect& get_bounding_box() { return _bounding_box; }
   int32_t get_routed_times() { return _routed_times; }
-  std::vector<AccessPoint*>& get_source_access_points() { return _source_access_points; }
   AccessPoint* get_selected_access_point() { return _selected_access_point; }
   // const getter
-  const PAPin* get_pa_pin() const { return _pa_pin; }
-  int32_t get_net_idx() const { return _net_idx; }
+  const int32_t get_net_idx() const { return _net_idx; }
   const ConnectType& get_connect_type() const { return _connect_type; }
   const std::vector<PAGroup>& get_pa_group_list() const { return _pa_group_list; }
   const std::vector<LayerCoord>& get_sort_coord_list() const { return _sort_coord_list; }
@@ -83,7 +81,6 @@ class PATask
   PAPin* _pa_pin = nullptr;
   ConnectType _connect_type = ConnectType::kNone;
   std::vector<PAGroup> _pa_group_list;
-  std::vector<AccessPoint*> _source_access_points;
   std::vector<LayerCoord> _sort_coord_list;
   PlanarRect _bounding_box;
   int32_t _routed_times = 0;

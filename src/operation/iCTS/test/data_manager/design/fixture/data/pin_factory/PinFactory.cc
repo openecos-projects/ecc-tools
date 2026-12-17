@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "data_manager/design/Pin.hh"
-#include "geometry/Point.hh"
+#include "data_manager/spatial/Point.hh"
 
 namespace icts_test::data_manager::fixture::data::pin_factory {
 

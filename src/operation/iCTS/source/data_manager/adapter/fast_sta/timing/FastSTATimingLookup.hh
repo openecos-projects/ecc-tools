@@ -28,8 +28,8 @@
 #include <boost/container/small_vector.hpp>
 #include <cstddef>
 
-#include "FastSTAClockState.hh"
-#include "liberty_model/FastSTALibertyModel.hh"
+#include "clock_state/FastSTAClockState.hh"
+#include "liberty/FastSTALibertyModel.hh"
 
 namespace icts::fast_sta {
 

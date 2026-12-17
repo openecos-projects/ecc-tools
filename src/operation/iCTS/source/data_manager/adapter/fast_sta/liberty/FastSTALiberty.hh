@@ -27,16 +27,21 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <string_view>
-#include <unordered_map>
 
-#include "liberty_model/FastSTACondition.hh"
-#include "liberty_model/FastSTALibertyModel.hh"
+#include "FastSTACondition.hh"
+#include "FastSTALibertyModel.hh"
+
+namespace icts {
+enum class FastStaTransition;
+}
+
+namespace icts {
+enum class FastStaTimingCheckKind;
+}
 
 namespace icts {
 
 class Wrapper;
-enum class FastStaTimingCheckKind : std::uint8_t;
 
 enum class FastStaCheckStatus
 {
@@ -57,9 +62,7 @@ class FastStaLiberty
  public:
   FastStaLiberty() = delete;
 
-  // Read the receiving waveform convention without requiring a driver arc.
-  static auto extractReceiverCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>;
-  static auto extractBufferCell(Wrapper& wrapper, const std::string& cell_master, std::string_view* diagnostic = nullptr) -> std::optional<FastStaLibertyCell>;
+  static auto extractBufferCell(Wrapper& wrapper, const std::string& cell_master) -> std::optional<FastStaLibertyCell>;
   static auto extractCellArc(Wrapper& wrapper, const std::string& cell_master, const std::string& input_port, const std::string& output_port)
       -> std::optional<FastStaLibertyCell>;
   static auto extractLaunchArc(Wrapper& wrapper, const std::string& cell_master, const std::string& clock_port, const std::string& output_port,
@@ -69,15 +72,6 @@ class FastStaLiberty
                                double data_slew_ns, std::size_t& conditional_fallback_count, std::size_t& conditional_extrema_count,
                                const FastStaCondition::PinValueLookup& case_lookup, bool asynchronous = false, bool require_characterized = false)
       -> FastStaCheckValue;
-};
-
-class FastStaReceiverCellCache
-{
- public:
-  auto get(Wrapper& wrapper, const std::string& cell_master) -> const FastStaLibertyCell*;
-
- private:
-  std::unordered_map<std::string, std::optional<FastStaLibertyCell>> _cells;
 };
 
 }  // namespace icts

@@ -16,15 +16,12 @@
 // ***************************************************************************************
 #pragma once
 
-#include <array>
-#include <memory>
-#include <optional>
-
 #include "FPHeader.hpp"
 #include "IOEdgeType.hpp"
-#include "IOPort.hpp"
 #include "Instance.hpp"
 #include "PlacementOrientation.hpp"
+
+#include <array>
 
 namespace ifp {
 
@@ -34,21 +31,20 @@ struct IOSideCapacity
 {
   IOEdgeType edge = IOEdgeType::kNone;
   std::string edge_name;
-  int64_t line_length = 0;
-  int64_t package_span = 0;
-  int64_t group_count = 0;
-  int64_t power_length = 0;
-  int64_t signal_length = 0;
-  int64_t free_length = 0;
-  int64_t deficit = 0;
-  int64_t required_line = 0;
+  int32_t line_length = 0;
+  int32_t package_span = 0;
+  int32_t group_count = 0;
+  int32_t power_length = 0;
+  int32_t signal_length = 0;
+  int32_t free_length = 0;
+  int32_t deficit = 0;
+  int32_t required_line = 0;
   std::string error;
 };
 
 struct IOCapacityReport
 {
   bool fits = true;
-  bool active_spans_fit = true;
   std::string error;
   std::array<IOSideCapacity, 4> sides;
   int32_t required_die_width_dbu = -1;
@@ -61,8 +57,6 @@ class IOCellPlacer
   explicit IOCellPlacer(const Config& config) : _config(config) {}
   bool place();
   IOCapacityReport checkCapacity();
-  static std::optional<IOPort> buildEmbeddedPadPort(const Instance& instance, const std::vector<InstancePinShape>& local_shapes, const std::string& pin_name,
-                                                    bool prefer_non_core_port = false);
 
  private:
   const Config& _config;
@@ -71,14 +65,6 @@ class IOCellPlacer
     std::string master_name;
     std::string pin_name;
     std::vector<std::string> net_patterns;
-    std::string net_name;
-    std::string prefix;
-  };
-
-  struct IOCellRingMember
-  {
-    std::string master_name;
-    int32_t count = 1;
   };
 
   struct IOCellFillerMaster
@@ -92,90 +78,86 @@ class IOCellPlacer
     std::string corner_master_name;
     std::vector<std::string> signal_master_names;
     std::vector<IOCellPowerMember> power_members;
-    std::vector<IOCellRingMember> ring_members;
     std::vector<IOCellFillerMaster> filler_masters;
   };
 
-  struct Edge
+  struct Segment
   {
-    IOEdgeType type;
-    const char* name;
-    const char* corner_name;
-    PlacementOrientation orient;
-    bool horizontal;
-    bool reverse_package;
-    int64_t length() const;
-  };
-  static constexpr std::array<Edge, 4> kEdges{{{IOEdgeType::kBottom, "bottom", "IO_CORNER_BL", PlacementOrientation::kN, true, false},
-                                               {IOEdgeType::kRight, "right", "IO_CORNER_BR", PlacementOrientation::kW, false, true},
-                                               {IOEdgeType::kTop, "top", "IO_CORNER_TR", PlacementOrientation::kS, true, true},
-                                               {IOEdgeType::kLeft, "left", "IO_CORNER_TL", PlacementOrientation::kE, false, false}}};
-
-  enum class Role
-  {
-    kSignal,
-    kPower,
-    kRing,
-    kFiller,
-    kFile
-  };
-  struct CellRun
-  {
-    Role role;
-    std::string master;
-    int64_t offset;  // From the die corner in counterclockwise traversal order.
-    int32_t count = 1;
-    int32_t instance_idx = -1;
-    std::string name{};
-    PlacementOrientation orient = PlacementOrientation::kNone;
-  };
-  struct SidePlan
-  {
-    std::vector<CellRun> runs;
-    int64_t depth = 0;
-    int64_t active_span = 0;
-  };
-  struct IORingPlan
-  {
-    PlanarRect die;
-    IOCapacityReport capacity;
-    std::array<SidePlan, 4> sides;
+    int32_t begin = 0;
+    int32_t end = 0;
   };
 
-  static bool isRotated(PlacementOrientation orient);
-  const IOCellPowerMember* powerMember(const std::string& master) const;
-  bool isRingMaster(const std::string& master) const;
-  bool isSignalMaster(const std::string& master) const;
-  bool isIOMaster(const std::string& master) const;
-  void loadDefinition(IOCellDefinition& definition);
-  void validateDefinition(IOCellDefinition& definition);
-  void prepareDefinition();
+  struct SideLayout
+  {
+    int32_t corner_span = 0;
+    int32_t line_begin = 0;
+    int32_t line_end = 0;
+    int32_t line_length = 0;
+    int32_t package_span = 0;
+    int32_t group_count = 0;
+    int32_t dbu_spacing = 0;
+    std::vector<const IOCellPowerMember*> package;
+    std::vector<int32_t> anchors;
+    // Signals stay contiguous in netlist order; one entry per signal.  Power
+    // packages separate chunks whose accumulated length would exceed the
+    // target spacing, and the free tail is filled afterwards.
+    std::vector<int32_t> signal_offsets;
+    std::vector<Segment> filler_segments;
+    std::string error;
+  };
+
+  static bool isPowerMaster(const IOCellDefinition& definition, const std::string& master);
+  static bool isSignalMaster(const IOCellDefinition& definition, const std::string& master);
+  bool loadDefinition(IOCellDefinition& definition);
+  bool validateDefinition(const IOCellDefinition& definition);
+  bool prepareDefinition();
+  std::string resolvePowerNetName(const IOCellPowerMember& member);
   std::set<std::string> powerGroundIOPinNames() const;
-  void warnUnusedPowerPads() const;
+  void warnUnusedPowerPads(const IOCellDefinition& definition) const;
+  bool placeAuto(const IOCellDefinition& definition);
+  bool placeFromFile(const IOCellDefinition& definition);
+  bool placeCorners(const IOCellDefinition& definition);
+  bool placeSide(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices);
+  std::array<std::vector<int32_t>, 4> buildSignalSideIndices(const IOCellDefinition& definition) const;
+  bool buildSideLayout(IOEdgeType edge, const IOCellDefinition& definition, const std::vector<int32_t>& signal_indices,
+                       SideLayout& layout) const;
+  std::vector<int32_t> signalSpans(const std::vector<int32_t>& signal_indices, IOEdgeType edge) const;
+  int32_t fillerWidth(const IOCellFillerMaster& filler) const;
+  bool normalizePowerInstanceNames(const IOCellDefinition& definition);
+  bool bindIOPins(const IOCellDefinition& definition);
+  bool updateIOPinPorts();
+  bool placeCell(Instance& instance, IOEdgeType edge, int32_t along, PlacementOrientation orient, bool fixed = true);
+  Instance* findOrCreatePowerInstance(const IOCellPowerMember& member);
+  Instance* createPhysicalInstance(const std::string& name, const std::string& master_name);
+  bool fillSegment(IOEdgeType edge, const Segment& segment, const IOCellDefinition& definition, int32_t& filler_index);
+  std::vector<int32_t> solveFiller(int32_t gap, const std::vector<int32_t>& widths) const;
+  int32_t getCellSpan(const Instance& instance, IOEdgeType edge, PlacementOrientation orient) const;
+  int32_t getOrientedWidth(const Instance& instance, PlacementOrientation orient) const;
+  int32_t getOrientedHeight(const Instance& instance, PlacementOrientation orient) const;
   int32_t micronToDbu(double micron) const;
-
-  IORingPlan buildRingPlan() const;
-  IORingPlan planFromFile() const;
-  void validateFileSide(const Edge& edge, SidePlan& side) const;
-  void placeAuto(const IORingPlan& plan);
-  void placeFromFile(const IORingPlan& plan);
-  void placeCorners();
-  void placeCell(Instance& instance, const Edge& edge, int64_t offset, PlacementOrientation orient);
-  Instance& createPhysicalInstance(const std::string& name, const std::string& master_name);
-  void normalizePowerInstanceNames();
-  void bindIOPins();
-  void resetExistingPlacement();
-  void verifyPlacement() const;
+  PlacementOrientation edgeOrientation(IOEdgeType edge) const;
+  int32_t sideLength(IOEdgeType edge) const;
+  int32_t sideStart(IOEdgeType edge) const;
+  std::string edgeName(IOEdgeType edge) const;
+  void resetExistingPlacement(const IOCellDefinition& definition);
 
   // Indices stay valid when createPhysicalInstance grows the instance vector;
   // raw pointers would dangle after the next reallocation.
   std::vector<int32_t> _power_instance_indices;
-  std::vector<int32_t> _ring_instance_indices;
+  std::set<std::string> _used_instance_names;
+  int32_t _next_power_temp_id = 0;
   // The definition file is parsed once per placer; checkCapacity() may run
   // several resize attempts against the same technology data.
   IOCellDefinition _definition;
   bool _definition_ready = false;
-  std::unique_ptr<const IORingPlan> _plan;
+  std::map<std::string, std::string> _power_net_cache;
+  // Keep the instance and its terminal together; a net may also connect internal macros.
+  struct PortBinding
+  {
+    std::string instance_name;
+    std::string pin_name;
+  };
+  std::map<std::string, std::vector<PortBinding>> _port_bindings;
 };
 
 }  // namespace ifp

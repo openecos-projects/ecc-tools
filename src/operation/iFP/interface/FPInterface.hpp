@@ -17,12 +17,10 @@
 #pragma once
 
 #include <any>
-#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -35,7 +33,6 @@
 
 namespace ifp {
 
-class Config;
 class Instance;
 class InstancePinShape;
 class PGSegment;
@@ -110,7 +107,6 @@ class FPInterface
   std::pair<int32_t, int32_t> getPGViaMinSize(const std::string& bottom_layer_name, const std::string& top_layer_name);
   // Minimum square span that satisfies every cut rule between two layers.
   int32_t getPGViaMinSpan(const std::string& bottom_layer_name, const std::string& top_layer_name);
-  int32_t getRoutingLayerSpacing(const std::string& layer_name, int32_t width, int32_t parallel_length = 0);
   std::vector<InstancePinShape> getPGViaShapes(PGSegment& pg_segment);
   bool adjustLineSegmentByViaEnclosure(std::vector<PGSegment*>& line_segment_list, int32_t enclosure_ll_x, int32_t enclosure_ll_y, int32_t enclosure_ur_x,
                                        int32_t enclosure_ur_y);
@@ -122,15 +118,7 @@ class FPInterface
 
  private:
   static FPInterface* _fp_interface_instance;
-  enum class RunCommitState
-  {
-    kFailed,
-    kReady,
-    kPendingFullOutput,
-    kCommitted
-  };
-  RunCommitState _run_state = RunCommitState::kFailed;
-  int _previous_max_threads = 0;
+  bool _run_failed = false;
   // Cleared when a new design is loaded; keyed by layer names / via geometry.
   size_t _adjusted_via_count = 0;
   std::shared_ptr<FPDesignSource> _design_source;
@@ -142,19 +130,6 @@ class FPInterface
   FPInterface& operator=(const FPInterface& other) = delete;
   FPInterface& operator=(FPInterface&& other) = delete;
   // function
-  struct MacroPlacement
-  {
-    std::string name;
-    int32_t x;
-    int32_t y;
-    int32_t ur_x;
-    int32_t ur_y;
-    PlacementOrientation orient;
-  };
-  static std::vector<MacroPlacement> parseMacroPlacements(const std::string& path, int32_t dbu, bool debug_format);
-  static int32_t checkedMicronDBU();
-  static void validateMicronRanges(int32_t dbu);
-  static bool isPGIOPin(idb::IdbPin& pin, const Config& config);
   void inputMacroPlacement(const std::string& macro_place_file_path);
 };
 

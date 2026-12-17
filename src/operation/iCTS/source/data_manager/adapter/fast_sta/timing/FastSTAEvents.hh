@@ -25,7 +25,7 @@
 #include <optional>
 #include <unordered_map>
 
-#include "FastSTATypes.hh"
+#include "FastSTA.hh"
 
 namespace icts {
 struct FastStaTimingPoint;

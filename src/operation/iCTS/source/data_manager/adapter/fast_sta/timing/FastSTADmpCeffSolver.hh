@@ -30,8 +30,8 @@
 #include <tuple>
 #include <utility>
 
-#include "FastSTAClockTiming.hh"
-#include "FastSTATypes.hh"
+#include "FastSTA.hh"
+#include "timing/FastSTAClockTiming.hh"
 
 namespace icts {
 struct FastStaLibertyTable;
@@ -53,6 +53,7 @@ struct FastStaPiModel;
 
 namespace icts::fast_sta_dmp {
 
+constexpr double kOhmPfToNs = 1e-3;
 constexpr double kCapDeltaPf = 1e-3;
 constexpr double kSmallRdNsPerPf = 1e-5;
 constexpr double kEpsilon = 1e-18;
@@ -119,8 +120,8 @@ class DriverRampSolver
   auto lookupGateTiming(double ceff_pf) const -> std::optional<std::pair<double, double>>;
   auto estimateDriverResistanceNsPerPf(const FastStaPiModel& pi) const -> double;
   auto useCapAlgorithm() const -> bool;
-  auto makeResult(FastStaDmpAlgorithm algorithm, double ceff_pf, double delay_ns, double slew_ns) const -> FastStaDmpDriverResult;
-  auto makeWaveformResult(double table_delay_ns, double table_slew_ns) -> FastStaDmpDriverResult;
+  auto makeResult(FastStaDmpAlgorithm algorithm, double ceff_pf, double delay_ns, double slew_ns, bool waveform_valid, double waveform_delay_ns = 0.0) const
+      -> FastStaDmpDriverResult;
   auto solveCap() -> FastStaDmpDriverResult;
   auto solvePi() -> FastStaDmpDriverResult;
   auto solveZeroNearCap() -> FastStaDmpDriverResult;
@@ -141,7 +142,6 @@ class DriverRampSolver
   auto factorJacobian() -> bool;
   auto solveNewtonStep() -> bool;
   auto measureDriverThresholds() -> std::optional<std::pair<double, double>>;
-  auto measureCapacitiveSlew() const -> std::optional<double>;
   auto findDriverThresholdTime(double threshold, double lower, double upper) -> std::optional<double>;
   auto driverRampResponse(double t_ns) const -> std::pair<double, double>;
   auto driverRampIntegral(double t_ns) const -> std::pair<double, double>;

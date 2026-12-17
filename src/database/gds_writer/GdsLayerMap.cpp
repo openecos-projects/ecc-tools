@@ -111,19 +111,12 @@ bool GdsLayerMap::load(const std::string& path)
       return false;
     }
 
-    // A trailing :MASK:n qualifies the entire list, e.g. NET,SPNET,PIN:MASK:1.
-    std::string purposes = normalize(fields[1]);
-    std::string suffix;
-    const auto mask_pos = purposes.find(":MASK:");
-    if (mask_pos != std::string::npos && purposes.find(',', mask_pos) == std::string::npos) {
-      suffix = purposes.substr(mask_pos);
-      purposes.resize(mask_pos);
-    }
+    std::string purposes = fields[1];
     size_t begin = 0;
     while (begin <= purposes.size()) {
       size_t end = purposes.find(',', begin);
       std::string purpose = purposes.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
-      if (!add_entry(fields[0], purpose + suffix, value, line_number)) {
+      if (!add_entry(fields[0], purpose, value, line_number)) {
         return false;
       }
       if (end == std::string::npos) {
@@ -140,15 +133,8 @@ bool GdsLayerMap::load(const std::string& path)
   return true;
 }
 
-bool GdsLayerMap::resolve(const std::string& layer_name, const std::string& purpose, GdsLayerMapValue& value, int32_t mask) const
+bool GdsLayerMap::resolve(const std::string& layer_name, const std::string& purpose, GdsLayerMapValue& value) const
 {
-  if (mask > 0) {
-    auto colored = _entries.find(make_key(layer_name, purpose + ":MASK:" + std::to_string(mask)));
-    if (colored != _entries.end()) {
-      value = colored->second;
-      return true;
-    }
-  }
   auto it = _entries.find(make_key(layer_name, purpose));
   if (it != _entries.end()) {
     value = it->second;

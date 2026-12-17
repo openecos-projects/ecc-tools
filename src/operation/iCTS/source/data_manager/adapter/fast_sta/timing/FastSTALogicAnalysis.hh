@@ -29,8 +29,6 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
-#include <cstdint>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -42,10 +40,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "FastSTAClockState.hh"
+#include "FastSTA.hh"
 #include "FastSTAClockTiming.hh"
-#include "FastSTADriverResponseMemo.hh"
-#include "FastSTATypes.hh"
+#include "clock_state/FastSTAClockState.hh"
 
 namespace icts {
 struct FastStaDirtyRegion;
@@ -922,43 +919,9 @@ struct LogicSlewSnapshot
 
 struct LogicResponseCache
 {
-  struct DriverKey
-  {
-    const FastStaLibertyCell* cell = nullptr;
-    std::size_t arc = 0U;
-    FastStaPiModel pi;
-    FastStaTransition transition = FastStaTransition::kRise;
-    double slew_ns = 0.0;
-    auto operator==(const DriverKey&) const -> bool = default;
-  };
-
-  using DriverEntry = std::pair<DriverKey, FastStaDmpDriverResult>;
-  // Workers own separate storage for this analysis. Results depend only on
-  // the electrical inputs, so equal inputs can share responses across pins.
-  mutable std::vector<std::vector<DriverEntry>> local_drivers;
-  std::optional<FastStaDriverResponseMemo::Frame> driver_memo = std::nullopt;
-  LogicScratchRows<CellResponses> cell_responses;
-  LogicScratchRows<std::array<double, 4U>> cell_slews;
-  std::vector<FastStaPointIndex> cell_response_index;
-  std::vector<std::size_t> cell_response_level_end;
-  std::vector<FastStaPointIndex> net_load_begin;
-  std::vector<std::size_t> net_response_level_end;
-  std::vector<unsigned char> complete_nets;
-  using LoadEdges = std::array<std::array<double, 2U>, 2U>;
-  LogicScratchRows<LoadEdges> load_delays;
-  LogicScratchRows<LoadEdges> load_slews;
-
-  LogicResponseCache() = default;
-  explicit LogicResponseCache(const FastStaContext& context);
-
-  // Arrival reduction uses the selected slew snapshot once all incoming
-  // responses for a point are merged. Keep the delays and drop the electrical
-  // slew samples that can no longer affect that reduction.
-  auto releaseSlewSamples() -> void
-  {
-    cell_slews.reset(0U);
-    load_slews.reset(0U);
-  }
+  std::vector<std::vector<CellResponse>> cell_responses;
+  std::vector<std::array<std::array<std::optional<FastStaDmpDriverResult>, 2U>, 2U>> net_drivers;
+  std::vector<std::array<std::array<std::vector<FastStaDmpLoadResult>, 2U>, 2U>> net_loads;
 };
 
 auto LogicNetLoad(const FastStaContext& context, const FastStaNet& net) -> double;
@@ -966,21 +929,14 @@ auto ProposedDelta(const std::unordered_map<FastStaNodeId, double>& deltas, Fast
 auto TimingSources(const LogicAnalysis& analysis, FastStaNodeId node, std::size_t transition, bool early, FastStaTimingPoint& scratch)
     -> std::span<const FastStaTimingPoint>;
 auto MakeLogicPreparation(const FastStaContext& context) -> std::shared_ptr<const FastStaLogicPreparation>;
-auto PrepareLogicTopology(FastStaContext& context) -> bool;
-auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result,
-                     const LogicResponseCache* response_cache = nullptr) -> bool;
-auto SeedLogicRootSlew(const FastStaContext& context, const LogicTraversal& traversal, LogicAnalysis& result) -> void;
+auto SeedLogicTiming(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas, LogicAnalysis& result) -> bool;
+auto SeedLogicRootSlew(const FastStaContext& context, const std::vector<std::size_t>& indegree, LogicAnalysis& result) -> void;
 auto PropagateLogicTiming(const FastStaContext& context, const LogicTraversal& traversal, LogicAnalysis& result, LogicResponseCache* response_cache = nullptr,
-                          LogicSlewSnapshot* slew_snapshot = nullptr, LogicSlewSnapshot* retained_slew = nullptr) -> bool;
-auto CollectDeferredClockPathLimits(const FastStaContext& context, std::span<const FastStaNodeId> late, std::span<const FastStaNodeId> early)
-    -> std::optional<FastStaClockPathLimits>;
-auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas,
-                  std::span<FastStaClockPathCapture> path_limits = {}, bool compact_checks = false, bool compact_replacement = false) -> LogicAnalysis;
-auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const FastStaLogicAdjacency<LogicEdge>& outgoing,
-                        const std::vector<FastStaNodeId>* changed_launch_clocks = nullptr) -> std::vector<bool>;
-auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region,
-                        const std::vector<FastStaNodeId>* changed_launch_clocks = nullptr, std::span<FastStaClockPathCapture> path_limits = {},
-                        bool compact_checks = false) -> LogicAnalysis;
+                          const LogicAnalysis* slew_analysis = nullptr) -> bool;
+auto AnalyzeLogic(const FastStaContext& context, const std::unordered_map<FastStaNodeId, double>& clock_deltas) -> LogicAnalysis;
+auto AffectedLogicNodes(const FastStaContext& context, const FastStaDirtyRegion& dirty_region, const std::vector<std::vector<LogicEdge>>& outgoing)
+    -> std::vector<bool>;
+auto AnalyzeLogicRegion(const FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> LogicAnalysis;
 auto FillLogicSummary(const FastStaContext& context, const LogicAnalysis& analysis, FastStaTimingSummary& summary) -> void;
 
 struct PendingLogicPublication

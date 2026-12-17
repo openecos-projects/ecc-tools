@@ -30,10 +30,6 @@ class CutLayer
   int32_t get_layer_idx() const { return _layer_idx; }
   int32_t get_layer_order() const { return _layer_order; }
   std::string& get_layer_name() { return _layer_name; }
-  bool get_has_enclosure_edge() const { return _has_enclosure_edge; }
-  bool get_has_enclosure_parallel() const { return _has_enclosure_parallel; }
-  void set_has_enclosure_edge(bool has_rule) { _has_enclosure_edge = has_rule; }
-  void set_has_enclosure_parallel(bool has_rule) { _has_enclosure_parallel = has_rule; }
   int32_t get_curr_spacing() const { return _curr_spacing; }
   int32_t get_curr_prl() const { return _curr_prl; }
   int32_t get_curr_prl_spacing() const { return _curr_prl_spacing; }
@@ -68,8 +64,6 @@ class CutLayer
   int32_t _layer_order = -1;
   std::string _layer_name;
   // curr prl
-  bool _has_enclosure_edge = false;
-  bool _has_enclosure_parallel = false;
   int32_t _curr_spacing = -1;
   int32_t _curr_prl = -1;
   int32_t _curr_prl_spacing = -1;

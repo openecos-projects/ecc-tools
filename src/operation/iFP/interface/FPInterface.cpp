@@ -14,16 +14,11 @@
 //
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
-
 #include "FPInterface.hpp"
 
-#include <omp.h>
-
-#include <cmath>
-#include <filesystem>
+#include <algorithm>
 #include <fstream>
-#include <initializer_list>
-#include <limits>
+#include <cmath>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -38,7 +33,6 @@
 #include "Monitor.hpp"
 #include "PDNGenerator.hpp"
 #include "PhyPlacer.hpp"
-#include "ReplayCapture.hpp"
 #include "Utility.hpp"
 
 namespace ifp {
@@ -98,12 +92,6 @@ void FPInterface::destroyInst()
 
 void FPInterface::initFP(std::map<std::string, std::any> config_map)
 {
-  _run_state = RunCommitState::kFailed;
-  if (_previous_max_threads == 0) {
-    _previous_max_threads = omp_get_max_threads();
-  } else {
-    Logger::destroyInst();
-  }
   ReplayCaptureGuard replay_capture;
   beginReplayCapture();
   _run_failed = false;
@@ -118,22 +106,24 @@ void FPInterface::initFP(std::map<std::string, std::any> config_map)
   FPLOG.info(Loc::current(), "/_/  /_/      /_/          /____/ /_/    /_/  |_/_/ |_| /_/       ");
   FPLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
   // clang-format on
+  FPLOG.printLogFilePath();
+  //////////////////////////////////////////////////////
+  //////////////////////////////////////////////////////
+  //////////////////////////////////////////////////////
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
   DataManager::initInst();
-  input(config_map);
-  FPDM.finalizeInput();
+  FPDM.input(config_map);
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-  _run_state = RunCommitState::kReady;
   replay_capture.release();
 }
 
 void FPInterface::runFP()
 {
   ReplayCaptureGuard replay_capture;
-  _run_state = RunCommitState::kFailed;
+  _run_failed = true;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
 
@@ -144,6 +134,7 @@ void FPInterface::runFP()
   IOPlacer::initInst();
   if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell && !FPIP.planDieForIO()) {
     FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping floorplan.");
+    _run_failed = true;
     IOPlacer::destroyInst();
     return;
   }
@@ -164,8 +155,8 @@ void FPInterface::runFP()
   captureReplay("pdn_complete", "PDN");
   PDNGenerator::destroyInst();
 
+  _run_failed = false;
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-  _run_state = RunCommitState::kPendingFullOutput;
   replay_capture.release();
 }
 
@@ -181,7 +172,6 @@ void FPInterface::runMacroPlacement()
 
 void FPInterface::runSimpleFP()
 {
-  _run_state = RunCommitState::kFailed;
   ReplayCaptureGuard replay_capture;
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
@@ -193,6 +183,7 @@ void FPInterface::runSimpleFP()
   IOPlacer::initInst();
   if (FPDM.getConfig().io_placer_mode == IOPlacerMode::kIOCell && !FPIP.planDieForIO()) {
     FPLOG.error(Loc::current(), "IO cell capacity check failed; stopping simple floorplan.");
+    _run_failed = true;
     IOPlacer::destroyInst();
     return;
   }
@@ -201,31 +192,14 @@ void FPInterface::runSimpleFP()
   IOPlacer::destroyInst();
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-  _run_state = RunCommitState::kCommitted;
   replay_capture.release();
 }
 
 void FPInterface::destroyFP()
 {
   ReplayCaptureGuard replay_capture;
-  // Teardown must run even when an IDB write fails in an embedded host.
-  struct Cleanup
-  {
-    int previous_max_threads;
-    ~Cleanup()
-    {
-      DieBuilder::destroyInst();
-      IOPlacer::destroyInst();
-      MacroPlacer::destroyInst();
-      PhyPlacer::destroyInst();
-      PDNGenerator::destroyInst();
-      DataManager::destroyInst();
-      Logger::destroyInst();
-      if (previous_max_threads > 0) {
-        omp_set_num_threads(previous_max_threads);
-      }
-    }
-  } cleanup{std::exchange(_previous_max_threads, 0)};
+  Monitor monitor;
+  FPLOG.info(Loc::current(), "Starting...");
 
   if (_run_failed) {
     FPLOG.warn(Loc::current(), "Skipping floorplan output because the run failed.");
@@ -239,11 +213,18 @@ void FPInterface::destroyFP()
   }
   DataManager::destroyInst();
 
-    output();
-    _run_state = RunCommitState::kCommitted;
-
-    FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
-  }
+  FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+  FPLOG.printLogFilePath();
+  // clang-format off
+  FPLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
+  FPLOG.info(Loc::current(), "______________________     _____________________   _____________________  __ ");
+  FPLOG.info(Loc::current(), "___(_)__  ____/__  __ \\    ___  ____/___  _/__  | / /___  _/_  ___/__  / / /");
+  FPLOG.info(Loc::current(), "__  /__  /_   __  /_/ /    __  /_    __  / __   |/ / __  / _____ \\__  /_/ / ");
+  FPLOG.info(Loc::current(), "_  / _  __/   _  ____/     _  __/   __/ /  _  /|  / __/ /  ____/ /_  __  /   ");
+  FPLOG.info(Loc::current(), "/_/  /_/      /_/          /_/      /___/  /_/ |_/  /___/  /____/ /_/ /_/    ");
+  FPLOG.info(Loc::current(), ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
+  // clang-format on
+  Logger::destroyInst();
 }
 
 void FPInterface::abortFP()
@@ -254,42 +235,125 @@ void FPInterface::abortFP()
 
 
 
-std::string resolveTempDirectory(const std::filesystem::path& config_file, const std::string& setting)
+void FPInterface::inputMacroPlacement(const std::string& macro_place_file_path)
 {
-  namespace fs = std::filesystem;
-  const auto directory = config_file.parent_path();
-  const auto resolved = fs::weakly_canonical(directory / setting);
-  auto is_ancestor = [](const fs::path& candidate, fs::path child) {
-    for (; !child.empty(); child = child.parent_path()) {
-      if (child == candidate) {
-        return true;
-      }
-      if (child == child.root_path()) {
-        break;
-      }
-    }
-    return false;
-  };
-  auto contains_config = [&](const fs::path& candidate) {
-    return is_ancestor(candidate, fs::weakly_canonical(directory)) || is_ancestor(candidate, fs::weakly_canonical(config_file).parent_path());
-  };
-  if (setting.empty() || setting == "." || contains_config(resolved)) {
-    const auto fallback = directory / "fp_temp_directory";
-    if (contains_config(fs::weakly_canonical(fallback))) {
-      FPLOG.error(Loc::current(), "The default iFP temporary directory resolves to a config ancestor.");
-    }
-    return fallback.string();
+  if (macro_place_file_path.empty()) {
+    return;
   }
-  return resolved.string();
-}
 
-int32_t positiveInteger(const nlohmann::json& value, const char* path)
-{
-  if (!value.is_number_integer() || value < 1 || value > std::numeric_limits<int32_t>::max()) {
-    FPLOG.error(Loc::current(), path, " must be a positive 32-bit integer.");
+  Database& database = FPDM.getDatabase();
+  std::map<std::string, Instance*> instance_map;
+  int32_t macro_num = 0;
+  for (Instance& instance : database.get_instance_list()) {
+    instance_map[instance.get_name()] = &instance;
+    macro_num += instance.get_macro() ? 1 : 0;
   }
-  return value.get<int32_t>();
-}
+  int32_t micron_dbu = database.get_micron_dbu();
+  if (micron_dbu <= 0) {
+    FPLOG.error(Loc::current(), "Cannot load macro placement with an invalid micron DBU value: ", micron_dbu, ".");
+  }
+
+  std::ifstream macro_place_file(macro_place_file_path);
+  if (!macro_place_file.is_open()) {
+    FPLOG.error(Loc::current(), "Failed to open macro placement file '", macro_place_file_path, "'!");
+  }
+
+  std::set<std::string> placed_macro_names;
+  std::vector<MacroPlacement> placement_list;
+  int32_t line_num = 0;
+  std::string line;
+  while (std::getline(macro_place_file, line)) {
+    ++line_num;
+    size_t first_character = line.find_first_not_of(" \t\r");
+    if (first_character == std::string::npos || line[first_character] == '#') {
+      continue;
+    }
+
+    std::istringstream line_stream(line);
+    std::string command;
+    line_stream >> command;
+    if (command == "setInstancePlacementStatus") {
+      std::string status, status_value, name_option, status_name, trailing_token;
+      if (!(line_stream >> status >> status_value >> name_option >> status_name)
+          || status != "-status" || status_value != "fixed" || name_option != "-name"
+          || (line_stream >> trailing_token && trailing_token[0] != '#')) {
+        FPLOG.error(Loc::current(), "Malformed placement status at line ", line_num, " in '", macro_place_file_path, "'.");
+      }
+      if (!placed_macro_names.contains(status_name)) {
+        FPLOG.error(Loc::current(), "Placement status refers to macro before placeInstance at line ", line_num, " in '",
+                    macro_place_file_path, "'.");
+      }
+      continue;
+    }
+    if (command != "placeInstance") {
+      FPLOG.error(Loc::current(), "Unsupported command '", command, "' at line ", line_num, " in '", macro_place_file_path, "'.");
+    }
+    std::string instance_name;
+    std::string orient_name;
+    std::string trailing_token;
+    double x_micron = 0.0;
+    double y_micron = 0.0;
+    if (!(line_stream >> instance_name >> x_micron >> y_micron >> orient_name)
+        || (line_stream >> trailing_token && trailing_token[0] != '#')) {
+      FPLOG.error(Loc::current(), "Malformed macro placement at line ", line_num, " in '", macro_place_file_path,
+                  "'. Expected: instance_name x_micron y_micron orientation.");
+    }
+    if (!std::isfinite(x_micron) || !std::isfinite(y_micron)) {
+      FPLOG.error(Loc::current(), "Non-finite macro coordinate at line ", line_num, " in '", macro_place_file_path, "'!");
+    }
+
+    auto instance_iter = instance_map.find(instance_name);
+    if (instance_iter == instance_map.end()) {
+      FPLOG.error(Loc::current(), "Unknown macro '", instance_name, "' at line ", line_num, " in '", macro_place_file_path, "'!");
+    }
+    Instance& instance = *instance_iter->second;
+    if (!instance.get_macro()) {
+      FPLOG.error(Loc::current(), "Instance '", instance_name, "' at line ", line_num, " in '", macro_place_file_path,
+                  "' is not a block macro!");
+    }
+    if (!placed_macro_names.insert(instance_name).second) {
+      FPLOG.error(Loc::current(), "Duplicate macro '", instance_name, "' at line ", line_num, " in '", macro_place_file_path, "'!");
+    }
+
+    static const std::map<std::string, std::string> orient_map = {
+        {"R0", "N"}, {"R90", "W"}, {"R180", "S"}, {"R270", "E"},
+        {"MX", "FS"}, {"MY", "FN"}, {"MX90", "FW"}, {"MY90", "FE"}};
+    auto orient_iter = orient_map.find(orient_name);
+    if (orient_iter == orient_map.end()) {
+      FPLOG.error(Loc::current(), "Unsupported macro orientation '", orient_name, "' at line ", line_num, " in '", macro_place_file_path,
+                  "'!");
+    }
+    PlacementOrientation orient = GetPlacementOrientationByName()(orient_iter->second);
+    if (orient == PlacementOrientation::kNone) {
+      FPLOG.error(Loc::current(), "Unsupported macro orientation '", orient_name, "' at line ", line_num, " in '", macro_place_file_path,
+                  "'!");
+    }
+
+    double x_dbu = std::round(x_micron * micron_dbu);
+    double y_dbu = std::round(y_micron * micron_dbu);
+    constexpr double kMinCoordinate = static_cast<double>(std::numeric_limits<int32_t>::min());
+    constexpr double kMaxCoordinate = static_cast<double>(std::numeric_limits<int32_t>::max());
+    double max_dimension = static_cast<double>(std::max(instance.get_width(), instance.get_height()));
+    if (x_dbu < kMinCoordinate || x_dbu > kMaxCoordinate || y_dbu < kMinCoordinate || y_dbu > kMaxCoordinate
+        || x_dbu + max_dimension > kMaxCoordinate || y_dbu + max_dimension > kMaxCoordinate) {
+      FPLOG.error(Loc::current(), "Macro coordinate is outside the supported DBU range at line ", line_num, " in '", macro_place_file_path,
+                  "'!");
+    }
+
+    placement_list.push_back({&instance, static_cast<int32_t>(x_dbu), static_cast<int32_t>(y_dbu), orient});
+  }
+
+  if (static_cast<int32_t>(placement_list.size()) != macro_num) {
+    std::string missing_macro_names;
+    for (const auto& [instance_name, instance] : instance_map) {
+      if (!instance->get_macro() || placed_macro_names.contains(instance_name)) {
+        continue;
+      }
+      missing_macro_names += (missing_macro_names.empty() ? "" : ", ") + instance_name;
+    }
+    FPLOG.error(Loc::current(), "Macro placement file '", macro_place_file_path, "' contains ", placement_list.size(),
+                " unique macro(s), but the design has ", macro_num, ". Missing: ", missing_macro_names, ".");
+  }
 
   for (const MacroPlacement& placement : placement_list) {
     Instance& instance = *placement.instance;
@@ -338,21 +402,52 @@ void FPInterface::input(std::map<std::string, std::any>& config_map)
   wrapDatabase();
 }
 
-}  // namespace
-
 void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
 {
-  Config config{};
+  Config& config = FPDM.getConfig();
+  config.temp_directory_path = "./fp_temp_directory";
+  config.thread_number = 128;
+  config.macro_placement_halo = -1.0;
+  config.macro_routing_halo = -1.0;
+  config.input_macro_path.clear();
+  config.die_mode = DieMode::kNone;
+  config.die_site_name = "";
   config.die_aspect_ratio = -1.0;
   config.die_utilization = -1.0;
   config.die_width_micron = -1.0;
   config.die_height_micron = -1.0;
+  config.die_margin_left_micron = -1.0;
+  config.die_margin_right_micron = -1.0;
+  config.die_margin_top_micron = -1.0;
+  config.die_margin_bottom_micron = -1.0;
+  config.io_placer_mode = IOPlacerMode::kIOPin;
+  config.io_pin_placement_mode = PlacementMode::kAuto;
+  config.io_pin_layer_name_list.clear();
+  config.input_io_pin_path.clear();
+  config.pg_connect_list.clear();
+  config.core_power_net.clear();
+  config.core_ground_net.clear();
+  config.pg_io_core_connect = {};
+  config.pg_required_net_list.clear();
+  config.pg_connect_pads = false;
+  config.pg_require_connected_pins = true;
+  config.pg_access_layer_list.clear();
+  config.pg_rail_list.clear();
+  config.pg_stripe_list.clear();
+  config.pg_layer_pair_list.clear();
+  config.tapcell_name = "";
+  config.tap_distance_micron = -1.0;
+  config.left_endcap_name = "";
+  config.right_endcap_name = "";
+  config.top_endcap_name_list.clear();
+  config.bottom_endcap_name_list.clear();
+  config.top_boundary_tap_name_list.clear();
+  config.bottom_boundary_tap_name_list.clear();
+  config.boundary_tap_rule_micron = -1.0;
+  config.phy_orientations.clear();
+  config.corner_cell_names.clear();
 
-  const auto config_path = FPUTIL.getConfigValue<std::string>(config_map, "-config", "");
-  if (config_path.empty()) {
-    FPLOG.error(Loc::current(), "The iFP config file path is empty.");
-  }
-  const auto config_file_path = std::filesystem::absolute(config_path);
+  std::filesystem::path config_file_path = std::filesystem::absolute(FPUTIL.getConfigValue<std::string>(config_map, "-config", ""));
   std::ifstream config_file_stream(config_file_path);
   if (!config_file_stream.is_open()) {
     FPLOG.error(Loc::current(), "Failed to open config file '", config_file_path.string(), "'!");
@@ -379,217 +474,152 @@ void FPInterface::wrapConfig(std::map<std::string, std::any>& config_map)
     if (mode != "auto" && mode != "file") {
       FPLOG.error(Loc::current(), "Unknown macro_placer.mode '", mode, "'. Expected auto or file.");
     }
-
-    nlohmann::json& io_placer_json = config_json["io_placer"];
-    checkKeys(io_placer_json, {"mode", "file_path", "io_layer_list", "io_pin", "io_cell"}, "io_placer");
-    if (io_placer_json.contains("io_pin")) {
-      checkKeys(io_placer_json["io_pin"], {"mode", "file_path", "io_layer_list"}, "io_placer.io_pin");
-    }
-    const std::string io_mode = io_placer_json.value("mode", "io_pin");
-    const bool legacy_io_pin_schema = io_mode == "auto" || io_mode == "file";
-    config.io_placer_mode = legacy_io_pin_schema ? IOPlacerMode::kIOPin : GetIOPlacerModeByName()(io_mode);
-
-    // Keep the old flat schema working while accepting the independent io_pin/io_cell schema.
-    nlohmann::json io_pin_json
-        = io_placer_json.contains("io_pin") ? io_placer_json["io_pin"] : (legacy_io_pin_schema ? io_placer_json : nlohmann::json::object());
-    config.io_pin_placement_mode = GetPlacementModeByName()(io_pin_json.value("mode", "auto"));
-    std::string io_pin_file_path = io_pin_json.value("file_path", "");
-    config.input_io_pin_path = io_pin_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, io_pin_file_path);
-    if (io_pin_json.contains("io_layer_list")) {
-      for (const nlohmann::json& layer_name_json : optionalArray(io_pin_json, "io_layer_list", "io_placer.io_pin")) {
-        config.io_pin_layer_name_list.push_back(layer_name_json.get<std::string>());
-      }
-    }
-
-    if (io_placer_json.contains("io_cell")) {
-      nlohmann::json& io_cell_json = io_placer_json["io_cell"];
-      checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "auto_resize"}, "io_placer.io_cell");
-      if (io_cell_json.contains("power")) {
-        checkKeys(io_cell_json["power"], {"target_group_spacing"}, "io_placer.io_cell.power");
-      }
-      if (io_cell_json.contains("auto_resize")) {
-        checkKeys(io_cell_json["auto_resize"], {"enable"}, "io_placer.io_cell.auto_resize");
-      }
-      config.io_cell_mode = GetPlacementModeByName()(io_cell_json.value("mode", "auto"));
-      std::string io_cell_file_path = io_cell_json.value("file_path", "");
-      std::string definition_file_path = io_cell_json.value("definition_file_path", "");
-      config.io_cell_file = io_cell_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, io_cell_file_path);
-      config.io_cell_definition_file = definition_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, definition_file_path);
-      nlohmann::json power_json = io_cell_json.value("power", nlohmann::json::object());
-      config.io_cell_power_spacing_micron
-          = number(power_json.value("target_group_spacing", nlohmann::json(1000.0)), "io_placer.io_cell.power.target_group_spacing", 0.0, false);
-      nlohmann::json auto_resize_json = io_cell_json.value("auto_resize", nlohmann::json::object());
-      config.io_cell_auto_resize = auto_resize_json.value("enable", true);
-    }
-
-    nlohmann::json& phy_placer_json = config_json["phy_placer"];
-    checkKeys(phy_placer_json, {"orientations", "corner_cells", "well_tap", "side_endcap", "edge_endcap", "boundary_tap"}, "phy_placer");
-    const auto orientations = phy_placer_json.value("orientations", nlohmann::json::object());
-    if (!orientations.is_object()) {
-      FPLOG.error(Loc::current(), "phy_placer.orientations must be an object.");
-    }
-    for (const auto& [role, mappings] : orientations.items()) {
-      if (!mappings.is_object()) {
-        FPLOG.error(Loc::current(), "Physical-cell orientation mapping for '", role, "' must be an object.");
-      }
-      for (const auto& [row, orient] : mappings.items()) {
-        const auto row_orient = GetPlacementOrientationByName()(row);
-        const auto cell_orient = GetPlacementOrientationByName()(orient.get<std::string>());
-        if (row_orient == PlacementOrientation::kNone || cell_orient == PlacementOrientation::kNone) {
-          FPLOG.error(Loc::current(), "Invalid physical-cell orientation for role '", role, "'.");
-        }
-        config.phy_orientations[role][row_orient] = cell_orient;
-      }
-    }
-    if (phy_placer_json.contains("corner_cells") && !phy_placer_json["corner_cells"].is_object()) {
-      FPLOG.error(Loc::current(), "phy_placer.corner_cells must be an object.");
-    }
-    config.corner_cell_names = phy_placer_json.value("corner_cells", std::map<std::string, std::string>{});
-    nlohmann::json& well_tap_json = phy_placer_json["well_tap"];
-    checkKeys(well_tap_json, {"cell_name", "distance_micron"}, "phy_placer.well_tap");
-    config.tapcell_name = well_tap_json["cell_name"].get<std::string>();
-    config.tap_distance_micron = number(well_tap_json.at("distance_micron"), "phy_placer.well_tap.distance_micron", -std::numeric_limits<double>::max());
-    nlohmann::json& side_endcap_json = phy_placer_json["side_endcap"];
-    checkKeys(side_endcap_json, {"left_cell_name", "right_cell_name"}, "phy_placer.side_endcap");
-    config.left_endcap_name = side_endcap_json["left_cell_name"].get<std::string>();
-    config.right_endcap_name = side_endcap_json["right_cell_name"].get<std::string>();
-    nlohmann::json& edge_endcap_json = phy_placer_json["edge_endcap"];
-    checkKeys(edge_endcap_json, {"top_cell_name_list", "bottom_cell_name_list"}, "phy_placer.edge_endcap");
-    for (const nlohmann::json& cell_name_json : optionalArray(edge_endcap_json, "top_cell_name_list", "phy_placer.edge_endcap")) {
-      config.top_endcap_name_list.push_back(cell_name_json.get<std::string>());
-    }
-    for (const nlohmann::json& cell_name_json : optionalArray(edge_endcap_json, "bottom_cell_name_list", "phy_placer.edge_endcap")) {
-      config.bottom_endcap_name_list.push_back(cell_name_json.get<std::string>());
-    }
-    nlohmann::json& boundary_tap_json = phy_placer_json["boundary_tap"];
-    checkKeys(boundary_tap_json, {"top_cell_name_list", "bottom_cell_name_list", "rule_micron"}, "phy_placer.boundary_tap");
-    for (const nlohmann::json& cell_name_json : optionalArray(boundary_tap_json, "top_cell_name_list", "phy_placer.boundary_tap")) {
-      config.top_boundary_tap_name_list.push_back(cell_name_json.get<std::string>());
-    }
-    for (const nlohmann::json& cell_name_json : optionalArray(boundary_tap_json, "bottom_cell_name_list", "phy_placer.boundary_tap")) {
-      config.bottom_boundary_tap_name_list.push_back(cell_name_json.get<std::string>());
-    }
-    config.boundary_tap_rule_micron = number(boundary_tap_json.at("rule_micron"), "phy_placer.boundary_tap.rule_micron", -std::numeric_limits<double>::max());
-
-    nlohmann::json& pdn_generator_json = config_json["pdn_generator"];
-    checkKeys(pdn_generator_json,
-              {"global_connect", "rail", "stripe", "connect_layers", "core_power_net", "core_ground_net", "io_core_connect", "required_nets", "connect_pads",
-               "require_connected_pins", "access_layers"},
-              "pdn_generator");
-    config.core_power_net = pdn_generator_json.value("core_power_net", "");
-    config.core_ground_net = pdn_generator_json.value("core_ground_net", "");
-    config.pg_required_net_list = optionalArray(pdn_generator_json, "required_nets", "pdn_generator").get<std::vector<std::string>>();
-    config.pg_connect_pads = pdn_generator_json.value("connect_pads", false);
-    config.pg_require_connected_pins = pdn_generator_json.value("require_connected_pins", true);
-    config.pg_access_layer_list = optionalArray(pdn_generator_json, "access_layers", "pdn_generator").get<std::vector<std::string>>();
-    if (pdn_generator_json.contains("io_core_connect")) {
-      const auto& io_core = pdn_generator_json["io_core_connect"];
-      checkKeys(io_core, {"enable", "nets", "pin_layers", "min_contacts_per_port", "bridge_min_spacing_micron", "fail_on_unresolved"},
-                "pdn_generator.io_core_connect");
-      config.pg_io_core_connect.enabled = io_core.value("enable", true);
-      config.pg_io_core_connect.nets = optionalArray(io_core, "nets", "pdn_generator.io_core_connect").get<std::vector<std::string>>();
-      config.pg_io_core_connect.pin_layers = optionalArray(io_core, "pin_layers", "pdn_generator.io_core_connect").get<std::vector<std::string>>();
-      config.pg_io_core_connect.fail_on_unresolved = io_core.value("fail_on_unresolved", false);
-      config.pg_io_core_connect.min_contacts_per_port
-          = positiveInteger(io_core.value("min_contacts_per_port", nlohmann::json(1)), "pdn_generator.io_core_connect.min_contacts_per_port");
-      config.pg_io_core_connect.bridge_min_spacing_micron
-          = number(io_core.value("bridge_min_spacing_micron", nlohmann::json(0.0)), "pdn_generator.io_core_connect.bridge_min_spacing_micron", 0.0);
-    }
-    if (config.pg_io_core_connect.enabled) {
-      std::set<std::string> unique_nets(config.pg_io_core_connect.nets.begin(), config.pg_io_core_connect.nets.end());
-      if (!config.pg_io_core_connect.nets.empty() && unique_nets.size() != config.pg_io_core_connect.nets.size()) {
-        FPLOG.error(Loc::current(), "io_core_connect.nets contains duplicate networks.");
-      }
-    }
-    for (const nlohmann::json& pg_connect_json : optionalArray(pdn_generator_json, "global_connect", "pdn_generator")) {
-      checkKeys(pg_connect_json, {"net_name", "instance_pin_name", "is_power", "instance_pattern", "master_pattern"}, "pdn_generator.global_connect[]");
-      PGGlobalConnect pg_connect;
-      pg_connect.set_net_name(pg_connect_json["net_name"].get<std::string>());
-      pg_connect.set_pin_name(pg_connect_json["instance_pin_name"].get<std::string>());
-      pg_connect.set_net_type(pg_connect_json["is_power"].get<bool>() ? PGNetType::kPower : PGNetType::kGround);
-      pg_connect.set_instance_pattern(pg_connect_json.value("instance_pattern", "*"));
-      pg_connect.set_master_pattern(pg_connect_json.value("master_pattern", "*"));
-      config.pg_connect_list.push_back(pg_connect);
-    }
-    for (const nlohmann::json& pg_rail_json : optionalArray(pdn_generator_json, "rail", "pdn_generator")) {
-      checkKeys(pg_rail_json, {"routing_layer_name", "width_micron"}, "pdn_generator.rail[]");
-      PGRail pg_rail;
-      pg_rail.set_layer_name(pg_rail_json["routing_layer_name"].get<std::string>());
-      pg_rail.set_width_micron(number(pg_rail_json.at("width_micron"), "pdn_generator.rail[].width_micron", 0.0, false));
-      config.pg_rail_list.push_back(pg_rail);
-    }
-    for (const nlohmann::json& pg_stripe_json : optionalArray(pdn_generator_json, "stripe", "pdn_generator")) {
-      checkKeys(pg_stripe_json, {"routing_layer_name", "width_micron", "pitch_micron", "offset_micron"}, "pdn_generator.stripe[]");
-      PGStripe pg_stripe;
-      pg_stripe.set_layer_name(pg_stripe_json["routing_layer_name"].get<std::string>());
-      pg_stripe.set_width_micron(number(pg_stripe_json.at("width_micron"), "pdn_generator.stripe[].width_micron", 0.0, false));
-      pg_stripe.set_pitch_micron(number(pg_stripe_json.at("pitch_micron"), "pdn_generator.stripe[].pitch_micron", 0.0, false));
-      pg_stripe.set_offset_micron(number(pg_stripe_json.at("offset_micron"), "pdn_generator.stripe[].offset_micron", 0.0));
-      config.pg_stripe_list.push_back(pg_stripe);
-    }
-    for (const nlohmann::json& layer_connect_json : optionalArray(pdn_generator_json, "connect_layers", "pdn_generator")) {
-      checkKeys(layer_connect_json, {"bottom_routing_layer_name", "top_routing_layer_name"}, "pdn_generator.connect_layers[]");
-      PGLayerPair pg_layer_pair;
-      pg_layer_pair.set_first_layer_name(layer_connect_json["bottom_routing_layer_name"].get<std::string>());
-      pg_layer_pair.set_second_layer_name(layer_connect_json["top_routing_layer_name"].get<std::string>());
-      config.pg_layer_pair_list.push_back(pg_layer_pair);
-    }
-
-  } catch (const nlohmann::json::exception& error) {
-    FPLOG.error(Loc::current(), "Invalid iFP config '", config_file_path.string(), "'. ", error.what());
   }
-  FPDM.getConfig() = std::move(config);
-  omp_set_num_threads(FPDM.getConfig().thread_number);
-}
-
-std::vector<FPInterface::MacroPlacement> FPInterface::parseMacroPlacements(const std::string& path, int32_t dbu, bool debug_format)
-{
-  auto* instances = dmInst->get_idb_design()->get_instance_list();
-  const auto instance_label = [&](int line) { return FPUTIL.getString(" at line ", line, " in '", path, "'."); };
-  std::ifstream input(path);
-  if (!input.is_open()) {
-    FPLOG.error(Loc::current(), "Failed to open macro placement file '", path, "'.");
+  std::string macro_file_path = macro_placer_json.value("file_path", "");
+  config.input_macro_path = macro_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, macro_file_path);
+  config.macro_placement_halo = macro_placer_json["macro_placement_halo"].get<double>();
+  config.macro_routing_halo = macro_placer_json["macro_routing_halo"].get<double>();
+  if (config.macro_placement_halo < 0.0) {
+    FPLOG.error(Loc::current(), "The macro placement halo must not be negative!");
   }
 
-  std::set<std::string> names;
-  std::vector<MacroPlacement> placements;
-  int line_number = 0;
-  for (std::string line; std::getline(input, line);) {
-    ++line_number;
-    const auto first = line.find_first_not_of(" \t\r");
-    if (first == std::string::npos || line[first] == '#') {
-      continue;
-    }
-    std::istringstream stream(line);
-    std::string command, name, orientation, trailing;
-    stream >> command;
-    if (command == "setInstancePlacementStatus") {
-      std::string status, value, name_option;
-      if (!(stream >> status >> value >> name_option >> name) || status != "-status" || value != "fixed" || name_option != "-name" || !names.contains(name)
-          || (stream >> trailing && trailing[0] != '#')) {
-        FPLOG.error(Loc::current(), "Invalid fixed placement status", instance_label(line_number));
-      }
-      continue;
-    }
-    if (command == "placeInstance") {
-      stream >> name;
-    } else if (debug_format) {
-      name = command;
-    } else {
-      FPLOG.error(Loc::current(), "Expected placeInstance", instance_label(line_number));
-    }
-    double x_micron, y_micron;
-    if (!(stream >> x_micron >> y_micron >> orientation) || (stream >> trailing && trailing[0] != '#')) {
-      FPLOG.error(Loc::current(), "Malformed macro placement", instance_label(line_number));
-    }
+  nlohmann::json& die_builder_json = config_json["die_builder"];
+  checkKeys(die_builder_json, {"mode", "site_name", "margin", "die_util", "die_size"}, "die_builder");
+  config.die_mode = GetDieModeByName()(die_builder_json["mode"].get<std::string>());
+  config.die_site_name = die_builder_json["site_name"].get<std::string>();
+  nlohmann::json& die_margin_json = die_builder_json["margin"];
+  checkKeys(die_margin_json, {"left_micron", "right_micron", "top_micron", "bottom_micron"}, "die_builder.margin");
+  config.die_margin_left_micron = die_margin_json["left_micron"].get<double>();
+  config.die_margin_right_micron = die_margin_json["right_micron"].get<double>();
+  config.die_margin_top_micron = die_margin_json["top_micron"].get<double>();
+  config.die_margin_bottom_micron = die_margin_json["bottom_micron"].get<double>();
+  if (config.die_mode == DieMode::kDieUtil) {
+    nlohmann::json& die_util_json = die_builder_json["die_util"];
+    checkKeys(die_util_json, {"aspect_ratio", "utilization"}, "die_builder.die_util");
+    config.die_aspect_ratio = die_util_json["aspect_ratio"].get<double>();
+    config.die_utilization = die_util_json["utilization"].get<double>();
+  } else if (config.die_mode == DieMode::kDieSize) {
+    nlohmann::json& die_size_json = die_builder_json["die_size"];
+    checkKeys(die_size_json, {"width_micron", "height_micron"}, "die_builder.die_size");
+    config.die_width_micron = die_size_json["width_micron"].get<double>();
+    config.die_height_micron = die_size_json["height_micron"].get<double>();
+  }
 
-    auto* instance = instances->find_instance(name);
-    auto* master = instance != nullptr ? instance->get_cell_master() : nullptr;
-    if (master == nullptr || !master->is_block()) {
-      FPLOG.error(Loc::current(), "Unknown or non-block macro '", name, "'", instance_label(line_number));
+  nlohmann::json& io_placer_json = config_json["io_placer"];
+  checkKeys(io_placer_json, {"mode", "file_path", "io_layer_list", "io_pin", "io_cell"}, "io_placer");
+  if (io_placer_json.contains("io_pin")) {
+    checkKeys(io_placer_json["io_pin"], {"mode", "file_path", "io_layer_list"}, "io_placer.io_pin");
+  }
+  const std::string io_mode = io_placer_json.value("mode", "io_pin");
+  const bool legacy_io_pin_schema = io_mode == "auto" || io_mode == "file";
+  config.io_placer_mode = legacy_io_pin_schema ? IOPlacerMode::kIOPin : GetIOPlacerModeByName()(io_mode);
+
+  // Keep the old flat schema working while accepting the independent io_pin/io_cell schema.
+  nlohmann::json io_pin_json = io_placer_json.contains("io_pin")
+                                   ? io_placer_json["io_pin"]
+                                   : (legacy_io_pin_schema ? io_placer_json : nlohmann::json::object());
+  config.io_pin_placement_mode = GetPlacementModeByName()(io_pin_json.value("mode", "auto"));
+  std::string io_pin_file_path = io_pin_json.value("file_path", "");
+  config.input_io_pin_path = io_pin_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, io_pin_file_path);
+  if (io_pin_json.contains("io_layer_list")) {
+    for (const nlohmann::json& layer_name_json : io_pin_json["io_layer_list"]) {
+      config.io_pin_layer_name_list.push_back(layer_name_json.get<std::string>());
     }
-    if (!names.insert(name).second) {
-      FPLOG.error(Loc::current(), "Duplicate macro '", name, "'", instance_label(line_number));
+  }
+
+  if (io_placer_json.contains("io_cell")) {
+    nlohmann::json& io_cell_json = io_placer_json["io_cell"];
+    checkKeys(io_cell_json, {"mode", "file_path", "definition_file_path", "power", "auto_resize"}, "io_placer.io_cell");
+    if (io_cell_json.contains("power")) {
+      checkKeys(io_cell_json["power"], {"target_group_spacing"}, "io_placer.io_cell.power");
+    }
+    if (io_cell_json.contains("auto_resize")) {
+      checkKeys(io_cell_json["auto_resize"], {"enable"}, "io_placer.io_cell.auto_resize");
+    }
+    config.io_cell_mode = GetPlacementModeByName()(io_cell_json.value("mode", "auto"));
+    std::string io_cell_file_path = io_cell_json.value("file_path", "");
+    std::string definition_file_path = io_cell_json.value("definition_file_path", "");
+    config.io_cell_file = io_cell_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, io_cell_file_path);
+    config.io_cell_definition_file = definition_file_path.empty() ? "" : FPUTIL.getAbsolutePath(config_directory_path, definition_file_path);
+    nlohmann::json power_json = io_cell_json.value("power", nlohmann::json::object());
+    config.io_cell_power_spacing_micron = power_json.value("target_group_spacing", 1000.0);
+    nlohmann::json auto_resize_json = io_cell_json.value("auto_resize", nlohmann::json::object());
+    config.io_cell_auto_resize = auto_resize_json.value("enable", true);
+  }
+
+  nlohmann::json& phy_placer_json = config_json["phy_placer"];
+  checkKeys(phy_placer_json, {"orientations", "corner_cells", "well_tap", "side_endcap", "edge_endcap", "boundary_tap"}, "phy_placer");
+  const auto orientations = phy_placer_json.value("orientations", nlohmann::json::object());
+  for (const auto& [role, mappings] : orientations.items()) {
+    for (const auto& [row, orient] : mappings.items()) {
+      const auto row_orient = GetPlacementOrientationByName()(row);
+      const auto cell_orient = GetPlacementOrientationByName()(orient.get<std::string>());
+      if (row_orient == PlacementOrientation::kNone || cell_orient == PlacementOrientation::kNone) {
+        FPLOG.error(Loc::current(), "Invalid physical-cell orientation for role '", role, "'.");
+      }
+      config.phy_orientations[role][row_orient] = cell_orient;
+    }
+  }
+  config.corner_cell_names = phy_placer_json.value("corner_cells", std::map<std::string, std::string>{});
+  nlohmann::json& well_tap_json = phy_placer_json["well_tap"];
+  checkKeys(well_tap_json, {"cell_name", "distance_micron"}, "phy_placer.well_tap");
+  config.tapcell_name = well_tap_json["cell_name"].get<std::string>();
+  config.tap_distance_micron = well_tap_json["distance_micron"].get<double>();
+  nlohmann::json& side_endcap_json = phy_placer_json["side_endcap"];
+  checkKeys(side_endcap_json, {"left_cell_name", "right_cell_name"}, "phy_placer.side_endcap");
+  config.left_endcap_name = side_endcap_json["left_cell_name"].get<std::string>();
+  config.right_endcap_name = side_endcap_json["right_cell_name"].get<std::string>();
+  nlohmann::json& edge_endcap_json = phy_placer_json["edge_endcap"];
+  checkKeys(edge_endcap_json, {"top_cell_name_list", "bottom_cell_name_list"}, "phy_placer.edge_endcap");
+  for (nlohmann::json& cell_name_json : edge_endcap_json["top_cell_name_list"]) {
+    config.top_endcap_name_list.push_back(cell_name_json.get<std::string>());
+  }
+  for (nlohmann::json& cell_name_json : edge_endcap_json["bottom_cell_name_list"]) {
+    config.bottom_endcap_name_list.push_back(cell_name_json.get<std::string>());
+  }
+  nlohmann::json& boundary_tap_json = phy_placer_json["boundary_tap"];
+  checkKeys(boundary_tap_json, {"top_cell_name_list", "bottom_cell_name_list", "rule_micron"}, "phy_placer.boundary_tap");
+  for (nlohmann::json& cell_name_json : boundary_tap_json["top_cell_name_list"]) {
+    config.top_boundary_tap_name_list.push_back(cell_name_json.get<std::string>());
+  }
+  for (nlohmann::json& cell_name_json : boundary_tap_json["bottom_cell_name_list"]) {
+    config.bottom_boundary_tap_name_list.push_back(cell_name_json.get<std::string>());
+  }
+  config.boundary_tap_rule_micron = boundary_tap_json["rule_micron"].get<double>();
+
+  nlohmann::json& pdn_generator_json = config_json["pdn_generator"];
+  checkKeys(pdn_generator_json,
+            {"global_connect", "rail", "stripe", "connect_layers", "core_power_net", "core_ground_net", "io_core_connect",
+             "required_nets", "connect_pads", "require_connected_pins", "access_layers"},
+            "pdn_generator");
+  config.core_power_net = pdn_generator_json.value("core_power_net", "");
+  config.core_ground_net = pdn_generator_json.value("core_ground_net", "");
+  config.pg_required_net_list = pdn_generator_json.value("required_nets", std::vector<std::string>{});
+  config.pg_connect_pads = pdn_generator_json.value("connect_pads", false);
+  config.pg_require_connected_pins = pdn_generator_json.value("require_connected_pins", true);
+  config.pg_access_layer_list = pdn_generator_json.value("access_layers", std::vector<std::string>{});
+  if (pdn_generator_json.contains("io_core_connect")) {
+    const auto& io_core = pdn_generator_json["io_core_connect"];
+    checkKeys(io_core, {"enable", "nets", "pin_layers", "min_contacts_per_port", "bridge_min_spacing_micron", "fail_on_unresolved"},
+              "pdn_generator.io_core_connect");
+    config.pg_io_core_connect.enabled = io_core.value("enable", true);
+    config.pg_io_core_connect.nets = io_core.value("nets", std::vector<std::string>{});
+    config.pg_io_core_connect.pin_layers = io_core.value("pin_layers", std::vector<std::string>{});
+    config.pg_io_core_connect.fail_on_unresolved = io_core.value("fail_on_unresolved", false);
+    config.pg_io_core_connect.min_contacts_per_port = io_core.value("min_contacts_per_port", 1);
+    config.pg_io_core_connect.bridge_min_spacing_micron = io_core.value("bridge_min_spacing_micron", 0.0);
+  }
+  if (config.pg_io_core_connect.enabled) {
+    if (config.pg_io_core_connect.min_contacts_per_port < 1) {
+      FPLOG.error(Loc::current(), "io_core_connect.min_contacts_per_port must be at least 1.");
+    }
+    if (!std::isfinite(config.pg_io_core_connect.bridge_min_spacing_micron)
+        || config.pg_io_core_connect.bridge_min_spacing_micron < 0.0) {
+      FPLOG.error(Loc::current(), "io_core_connect.bridge_min_spacing_micron must be finite and non-negative.");
+    }
+    std::set<std::string> unique_nets(config.pg_io_core_connect.nets.begin(), config.pg_io_core_connect.nets.end());
+    if (!config.pg_io_core_connect.nets.empty() && unique_nets.size() != config.pg_io_core_connect.nets.size()) {
+      FPLOG.error(Loc::current(), "io_core_connect.nets contains duplicate networks.");
     }
   }
   for (nlohmann::json& pg_connect_json : pdn_generator_json["global_connect"]) {

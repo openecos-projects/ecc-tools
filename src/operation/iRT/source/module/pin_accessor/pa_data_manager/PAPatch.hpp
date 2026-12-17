@@ -38,7 +38,7 @@ class PAPatch
   double get_fixed_rect_cost() const { return _fixed_rect_cost; }
   double get_routed_rect_cost() const { return _routed_rect_cost; }
   Direction get_direction() const { return _direction; }
-  int64_t get_overlap_area() const { return _overlap_area; }
+  int32_t get_overlap_area() const { return _overlap_area; }
   // const getter
   const EXTLayerRect& get_patch() const { return _patch; }
   // setter
@@ -46,7 +46,7 @@ class PAPatch
   void set_fixed_rect_cost(const double fixed_rect_cost) { _fixed_rect_cost = fixed_rect_cost; }
   void set_routed_rect_cost(const double routed_rect_cost) { _routed_rect_cost = routed_rect_cost; }
   void set_direction(const Direction& direction) { _direction = direction; }
-  void set_overlap_area(const int64_t overlap_area) { _overlap_area = overlap_area; }
+  void set_overlap_area(const int32_t overlap_area) { _overlap_area = overlap_area; }
   // function
   double getTotalCost() { return (_fixed_rect_cost + _routed_rect_cost); }
 
@@ -55,7 +55,7 @@ class PAPatch
   double _fixed_rect_cost = 0.0;
   double _routed_rect_cost = 0.0;
   Direction _direction = Direction::kNone;
-  int64_t _overlap_area = 0;
+  int32_t _overlap_area = 0;
 };
 
 struct CmpPAPatch
@@ -101,8 +101,8 @@ struct CmpPAPatch
     }
     // 重叠面积降序
     if (sort_status == SortStatus::kEqual) {
-      int64_t a_overlap_area = a.get_overlap_area();
-      int64_t b_overlap_area = b.get_overlap_area();
+      int32_t a_overlap_area = a.get_overlap_area();
+      int32_t b_overlap_area = b.get_overlap_area();
       if (a_overlap_area > b_overlap_area) {
         sort_status = SortStatus::kTrue;
       } else if (a_overlap_area == b_overlap_area) {

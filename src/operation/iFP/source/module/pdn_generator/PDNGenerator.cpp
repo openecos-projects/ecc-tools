@@ -14,17 +14,361 @@
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "PDNGenerator.hpp"
-
+#include "ReplayCapture.hpp"
+#include <array>
+#include <cmath>
 #include <fnmatch.h>
+#include <numeric>
+#include <optional>
+#include <queue>
 
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
-#include "ReplayCapture.hpp"
 #include "Utility.hpp"
 
 namespace ifp {
+
+namespace {
+
+// A small per-layer spatial index keeps pin-access checks independent of mesh size.
+class PGGeometryIndex
+{
+ public:
+  explicit PGGeometryIndex(int32_t bin_size) : _bin_size(std::max(1, bin_size)) {}
+
+  void add(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t owner = -1)
+  {
+    visit(rect, [&](int32_t x, int32_t y) { _layers[layer][key(x, y)].push_back({rect, net, owner}); });
+  }
+
+  std::set<int32_t> touching(const std::string& layer, const PlanarRect& rect) const
+  {
+    std::set<int32_t> result;
+    auto layer_it = _layers.find(layer);
+    if (layer_it == _layers.end()) {
+      return result;
+    }
+    visit(rect, [&](int32_t x, int32_t y) {
+      auto bin = layer_it->second.find(key(x, y));
+      if (bin == layer_it->second.end()) {
+        return;
+      }
+      for (const auto& obstacle : bin->second) {
+        const auto& box = obstacle.rect;
+        const int32_t dx = std::min(rect.get_ur_x(), box.get_ur_x()) - std::max(rect.get_ll_x(), box.get_ll_x());
+        const int32_t dy = std::min(rect.get_ur_y(), box.get_ur_y()) - std::max(rect.get_ll_y(), box.get_ll_y());
+        if (dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)) {
+          result.insert(obstacle.net);
+        }
+      }
+    });
+    return result;
+  }
+
+  std::set<int32_t> touchingOwners(const std::string& layer, const PlanarRect& rect, int32_t net) const
+  {
+    std::set<int32_t> result;
+    auto layer_it = _layers.find(layer);
+    if (layer_it == _layers.end()) {
+      return result;
+    }
+    visit(rect, [&](int32_t x, int32_t y) {
+      auto bin = layer_it->second.find(key(x, y));
+      if (bin == layer_it->second.end()) {
+        return;
+      }
+      for (const auto& obstacle : bin->second) {
+        const auto& box = obstacle.rect;
+        const int32_t dx = std::min(rect.get_ur_x(), box.get_ur_x()) - std::max(rect.get_ll_x(), box.get_ll_x());
+        const int32_t dy = std::min(rect.get_ur_y(), box.get_ur_y()) - std::max(rect.get_ll_y(), box.get_ll_y());
+        if (obstacle.net == net && dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)) {
+          result.insert(obstacle.owner);
+        }
+      }
+    });
+    return result;
+  }
+
+  bool clear(const std::string& layer, const PlanarRect& rect, int32_t net, int32_t spacing,
+             const PlanarRect* shared_contact = nullptr, int32_t ignore_owner = -1) const
+  {
+    auto layer_it = _layers.find(layer);
+    if (layer_it == _layers.end()) {
+      return true;
+    }
+    PlanarRect query(rect.get_ll_x() - spacing, rect.get_ll_y() - spacing, rect.get_ur_x() + spacing, rect.get_ur_y() + spacing);
+    bool clear = true;
+    visit(query, [&](int32_t x, int32_t y) {
+      if (!clear) {
+        return;
+      }
+      auto bin = layer_it->second.find(key(x, y));
+      if (bin == layer_it->second.end()) {
+        return;
+      }
+      for (const auto& obstacle : bin->second) {
+        const auto& box = obstacle.rect;
+        // Only the owning macro's OBS is ignored (the pin is the landing
+        // metal); its foreign-net pins still block.  owner == -1 means "no
+        // owner", so it must never match the default ignore_owner == -1.
+        const bool ignored_obstruction = ignore_owner >= 0 && obstacle.owner == ignore_owner && obstacle.net < 0;
+        if (obstacle.net != net && !ignored_obstruction && query.get_ll_x() < box.get_ur_x() && box.get_ll_x() < query.get_ur_x()
+            && query.get_ll_y() < box.get_ur_y() && box.get_ll_y() < query.get_ur_y()) {
+          // Independent IO paths may meet inside their destination stripe.
+          // An overlapping trunk outside that stripe is still rejected.
+          if (shared_contact) {
+            auto outside_contact = [&](const PlanarRect& r) {
+              const int32_t lx = std::max(r.get_ll_x(), shared_contact->get_ll_x());
+              const int32_t ly = std::max(r.get_ll_y(), shared_contact->get_ll_y());
+              const int32_t ux = std::min(r.get_ur_x(), shared_contact->get_ur_x());
+              const int32_t uy = std::min(r.get_ur_y(), shared_contact->get_ur_y());
+              if (lx >= ux || ly >= uy) return std::vector<PlanarRect>{r};
+              std::vector<PlanarRect> pieces;
+              if (r.get_ll_x() < lx) pieces.emplace_back(r.get_ll_x(), r.get_ll_y(), lx, r.get_ur_y());
+              if (ux < r.get_ur_x()) pieces.emplace_back(ux, r.get_ll_y(), r.get_ur_x(), r.get_ur_y());
+              if (r.get_ll_y() < ly) pieces.emplace_back(lx, r.get_ll_y(), ux, ly);
+              if (uy < r.get_ur_y()) pieces.emplace_back(lx, uy, ux, r.get_ur_y());
+              return pieces;
+            };
+            bool separated = true;
+            for (const auto& a : outside_contact(rect)) {
+              for (const auto& b : outside_contact(box)) {
+                if (a.get_ll_x() - spacing < b.get_ur_x() && b.get_ll_x() < a.get_ur_x() + spacing
+                    && a.get_ll_y() - spacing < b.get_ur_y() && b.get_ll_y() < a.get_ur_y() + spacing) separated = false;
+              }
+            }
+            if (separated) continue;
+          }
+          clear = false;
+          break;
+        }
+      }
+    });
+    return clear;
+  }
+
+ private:
+  struct Obstacle { PlanarRect rect; int32_t net; int32_t owner = -1; };
+  static uint64_t key(int32_t x, int32_t y) { return (uint64_t(uint32_t(x)) << 32) | uint32_t(y); }
+  int32_t bin(int32_t coord) const { return coord >= 0 ? coord / _bin_size : (coord + 1) / _bin_size - 1; }
+  template <typename Fn> void visit(const PlanarRect& rect, Fn fn) const
+  {
+    for (int32_t x = bin(rect.get_ll_x()); x <= bin(rect.get_ur_x()); ++x) {
+      for (int32_t y = bin(rect.get_ll_y()); y <= bin(rect.get_ur_y()); ++y) {
+        fn(x, y);
+      }
+    }
+  }
+  int32_t _bin_size;
+  std::map<std::string, std::unordered_map<uint64_t, std::vector<Obstacle>>> _layers;
+};
+
+PlanarRect segmentRect(const PGSegment& segment)
+{
+  return {segment.get_ll_x(), segment.get_ll_y(), segment.get_ur_x(), segment.get_ur_y()};
+}
+
+// segmentRect() expands both axes by half the wire width, which also extends
+// an axis-aligned wire past its endpoints.  Clearance checks need the real
+// wire body: the width applies only perpendicular to the wire.
+PlanarRect wireRect(const PGSegment& segment)
+{
+  if (segment.is_horizontal()) {
+    return {std::min(segment.get_start_x(), segment.get_end_x()), segment.get_start_y() - segment.get_width() / 2,
+            std::max(segment.get_start_x(), segment.get_end_x()), segment.get_start_y() + segment.get_width() / 2};
+  }
+  if (segment.is_vertical()) {
+    return {segment.get_start_x() - segment.get_width() / 2, std::min(segment.get_start_y(), segment.get_end_y()),
+            segment.get_start_x() + segment.get_width() / 2, std::max(segment.get_start_y(), segment.get_end_y())};
+  }
+  return segmentRect(segment);
+}
+
+// Shared by the macro and IO-core geometry indexes: a line uses the real wire
+// body, a via contributes every layer shape of its stack.
+int32_t addPGSegmentGeometry(PGGeometryIndex& geometry, const Database& database, PGSegment& segment)
+{
+  auto net_iter = database.get_pg_net_name_to_idx_map().find(segment.get_net_name());
+  if (net_iter == database.get_pg_net_name_to_idx_map().end()) {
+    return -1;
+  }
+  const int32_t net = net_iter->second;
+  if (segment.is_line()) {
+    geometry.add(segment.get_layer_name(), wireRect(segment), net);
+  } else if (segment.get_type() == PGSegmentType::kVia) {
+    for (const auto& shape : FPI.getPGViaShapes(segment)) {
+      geometry.add(shape.get_layer_name(), shape, net);
+    }
+  }
+  return net;
+}
+
+struct ManhattanPathCandidate
+{
+  PlanarCoord bend;
+  bool horizontal_first = true;
+};
+
+std::array<ManhattanPathCandidate, 2> makeManhattanPathCandidates(const PlanarCoord& start, const PlanarCoord& end)
+{
+  return {{{PlanarCoord(end.get_x(), start.get_y()), true}, {PlanarCoord(start.get_x(), end.get_y()), false}}};
+}
+
+const PlanarRect& getMacroPGBlockageRect(const Instance& instance)
+{
+  return instance.get_placement_halo_rect();
+}
+
+PlanarRect viaFeasibleCenters(const std::string& bottom_layer, const PlanarRect& bottom_rect, const std::string& top_layer,
+                              const PlanarRect& top_rect, const PlanarRect& overlap, const std::vector<InstancePinShape>& via_shapes)
+{
+  PlanarRect centers = overlap;
+  for (const auto& shape : via_shapes) {
+    const auto& layer = shape.get_layer_name();
+    if (layer == bottom_layer || layer == top_layer) {
+      const PlanarRect& landing = layer == top_layer ? top_rect : bottom_rect;
+      centers = {std::max(centers.get_ll_x(), landing.get_ll_x() - shape.get_ll_x()),
+                 std::max(centers.get_ll_y(), landing.get_ll_y() - shape.get_ll_y()),
+                 std::min(centers.get_ur_x(), landing.get_ur_x() - shape.get_ur_x()),
+                 std::min(centers.get_ur_y(), landing.get_ur_y() - shape.get_ur_y())};
+    }
+  }
+  return centers;
+}
+
+struct ContainedViaLanding
+{
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t width = 0;
+  int32_t height = 0;
+};
+
+std::optional<ContainedViaLanding> fitLayerCrossingVia(const std::string& bottom_layer, const PlanarRect& bottom_rect,
+                                                       const std::string& top_layer, const PlanarRect& top_rect, const PlanarRect& overlap,
+                                                       int32_t min_width, int32_t min_height, int32_t grid)
+{
+  const int32_t overlap_width = overlap.get_width();
+  const int32_t overlap_height = overlap.get_height();
+  const int32_t center_x0 = (overlap.get_ll_x() + overlap.get_ur_x()) / 2;
+  const int32_t center_y0 = (overlap.get_ll_y() + overlap.get_ur_y()) / 2;
+
+  auto place_coord = [&](int32_t target, int32_t low, int32_t high) {
+    if (low <= target && target <= high) {
+      return target;
+    }
+    const int32_t min_grid = FPUTIL.alignUp(low, grid);
+    const int32_t max_grid = FPUTIL.alignDown(high, grid);
+    if (min_grid <= max_grid) {
+      return std::clamp(FPUTIL.alignDown(target, grid), min_grid, max_grid);
+    }
+    return std::clamp(target, low, high);
+  };
+
+  PGSegment probe;
+  probe.set_bottom_layer_name(bottom_layer);
+  probe.set_top_layer_name(top_layer);
+  probe.set_start_coord(0, 0);
+
+  struct ScoredLanding
+  {
+    ContainedViaLanding landing;
+    int64_t shift = INT64_MAX;
+    int32_t margin = INT32_MIN;
+  };
+  auto evaluate = [&](int32_t width, int32_t height) -> std::optional<ScoredLanding> {
+    if (width <= 0 || height <= 0) {
+      return std::nullopt;
+    }
+    probe.set_via_width(width);
+    probe.set_via_height(height);
+    const auto shapes = FPI.getPGViaShapes(probe);
+    if (shapes.empty()) {
+      return std::nullopt;
+    }
+    const PlanarRect centers = viaFeasibleCenters(bottom_layer, bottom_rect, top_layer, top_rect, overlap, shapes);
+    if (centers.get_ll_x() > centers.get_ur_x() || centers.get_ll_y() > centers.get_ur_y()) {
+      return std::nullopt;
+    }
+    const int32_t x = place_coord(center_x0, centers.get_ll_x(), centers.get_ur_x());
+    const int32_t y = place_coord(center_y0, centers.get_ll_y(), centers.get_ur_y());
+    const int64_t shift = std::abs(int64_t(x) - center_x0) + std::abs(int64_t(y) - center_y0);
+    const int32_t margin = std::min({x - centers.get_ll_x(), centers.get_ur_x() - x, y - centers.get_ll_y(), centers.get_ur_y() - y});
+    return ScoredLanding{{x, y, width, height}, shift, margin};
+  };
+
+  // Prefer the exact overlap footprint whenever it produces a contained via.
+  if (const auto exact = evaluate(overlap_width, overlap_height)) {
+    return exact->landing;
+  }
+
+  auto pick_best = [&](const std::array<std::pair<int32_t, int32_t>, 2>& candidates) -> std::optional<ContainedViaLanding> {
+    std::optional<ScoredLanding> best;
+    for (size_t idx = 0; idx < candidates.size(); ++idx) {
+      const auto [width, height] = candidates[idx];
+      if ((width == overlap_width && height == overlap_height) || (idx == 1 && candidates[1] == candidates[0])) {
+        continue;
+      }
+      const auto scored = evaluate(width, height);
+      if (!scored) {
+        continue;
+      }
+      if (!best || scored->shift < best->shift || (scored->shift == best->shift && scored->margin > best->margin)) {
+        best = scored;
+      }
+    }
+    return best ? std::optional<ContainedViaLanding>(best->landing) : std::nullopt;
+  };
+
+  if (const auto grown = pick_best({{{std::max(overlap_width, min_width), std::max(overlap_height, min_height)},
+                                     {std::max(overlap_width, min_height), std::max(overlap_height, min_width)}}})) {
+    return grown;
+  }
+  return pick_best({{{min_width, min_height}, {min_height, min_width}}});
+}
+
+bool fitVia(PGSegment& via, int32_t width, int32_t height)
+{
+  if (width <= 0 || height <= 0) {
+    return false;
+  }
+  const auto [min_width, min_height] = FPI.getPGViaMinSize(via.get_bottom_layer_name(), via.get_top_layer_name());
+  if (min_width == 0 || min_height == 0) {
+    via.set_via_width(width);
+    via.set_via_height(height);
+    return true;
+  }
+  via.set_via_width(width);
+  via.set_via_height(height);
+  if (!FPI.getPGViaShapes(via).empty()) {
+    return true;
+  }
+  const int32_t grown_width = std::max(width, min_width);
+  const int32_t grown_height = std::max(height, min_height);
+  if (grown_width == width && grown_height == height) {
+    return false;
+  }
+  via.set_via_width(grown_width);
+  via.set_via_height(grown_height);
+  return !FPI.getPGViaShapes(via).empty();
+}
+
+bool viaFits(const std::string& bottom, const std::string& top, int32_t width, int32_t height)
+{
+  if (width <= 0 || height <= 0) {
+    return false;
+  }
+  PGSegment via;
+  via.set_bottom_layer_name(bottom);
+  via.set_top_layer_name(top);
+  return fitVia(via, width, height);
+}
+
+}  // namespace
+
+// public
 
 void PDNGenerator::initInst()
 {
@@ -61,7 +405,7 @@ void PDNGenerator::generate()
   _rejected_via_count = 0;
   _grown_via_counts.clear();
   for (Instance& instance : FPDM.getDatabase().get_instance_list()) {
-    if (instance.get_macro() && instance.get_placed() && !instance.is_delete_instance()) {
+    if (instance.get_macro() && instance.get_placed()) {
       _placed_macro_list.push_back(&instance);
     }
   }
@@ -104,150 +448,252 @@ void PDNGenerator::generatePDN(PGModel& pg_model)
   trimStripeEnds(false, "stripe_trim_after_io.rpt");
   mergeOverlappingViaStacks();
   trimDanglingFollowPins();
-  pruneUnneededMacroGapStripes();
-  // Validate the same wire endpoints that the DEF exporter will use.
-  FPI.adjustPGLineSegmentListByViaEnclosure();
+  pruneUnneededMacroGapStripes(pg_model);
   validatePGConnectivity(pg_model);
 }
 
-void PDNGenerator::buildPGNet(PGModel& pg_model)
+void PDNGenerator::pruneDeadEndStripes()
 {
   Monitor monitor;
   FPLOG.info(Loc::current(), "Starting...");
-
-  Database& database = FPDM.getDatabase();
-  Config& config = FPDM.getConfig();
-  database.get_pg_net_list().clear();
-  database.get_pg_net_name_to_idx_map().clear();
-  for (PGGlobalConnect& pg_connect : FPDM.getConfig().pg_connect_list) {
-    if (pg_connect.get_net_name().empty() || pg_connect.get_pin_name().empty() || pg_connect.get_net_type() == PGNetType::kNone) {
-      FPLOG.error(Loc::current(), "PG connection requires a net, terminal and POWER/GROUND type.");
-    }
-    std::map<std::string, int32_t>::iterator pg_net_iter = database.get_pg_net_name_to_idx_map().find(pg_connect.get_net_name());
-    if (pg_net_iter == database.get_pg_net_name_to_idx_map().end()) {
-      PGNet pg_net;
-      pg_net.set_name(pg_connect.get_net_name());
-      pg_net.set_type(pg_connect.get_net_type());
-      int32_t pg_net_idx = static_cast<int32_t>(database.get_pg_net_list().size());
-      database.get_pg_net_list().push_back(pg_net);
-      database.get_pg_net_name_to_idx_map()[pg_connect.get_net_name()] = pg_net_idx;
-    }
-    PGNet& pg_net = getPGNet(pg_connect.get_net_name());
-    if (pg_net.get_type() != pg_connect.get_net_type()) {
-      FPLOG.error(Loc::current(), "Conflicting POWER/GROUND types for '", pg_net.get_name(), "'.");
-    }
+  auto& database = FPDM.getDatabase();
+  auto& segments = database.get_pg_segment_list();
+  if (segments.empty()) {
+    FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+    return;
   }
 
-  using Terminal = std::pair<std::string, std::string>;
-  std::map<Terminal, std::string> bindings;
-  auto bind = [&](const Instance& instance, const std::string& pin_name, const std::string& net_name) {
-    if (instance.is_delete_instance()) {
-      return;
-    }
-    auto master = database.get_cell_master_map().find(instance.get_master_name());
-    if (master != database.get_cell_master_map().end()) {
-      auto pin_type = master->second.get_pg_pin_types().find(pin_name);
-      if (pin_type == master->second.get_pg_pin_types().end() || pin_type->second != getPGNet(net_name).get_type()) {
-        FPLOG.error(Loc::current(), "PG type mismatch or missing terminal '", instance.get_name(), "/", pin_name, "' on '", net_name, "'.");
-      }
-    }
-    auto [iter, inserted] = bindings.emplace(Terminal{instance.get_name(), pin_name}, net_name);
-    if (!inserted && iter->second != net_name) {
-      FPLOG.error(Loc::current(), "Conflicting PG nets '", iter->second, "' and '", net_name, "' for '", instance.get_name(), "/", pin_name, "'.");
-    }
+  auto overlaps = [](const PlanarRect& first, const PlanarRect& second) {
+    return first.get_ll_x() <= second.get_ur_x() && second.get_ll_x() <= first.get_ur_x()
+           && first.get_ll_y() <= second.get_ur_y() && second.get_ll_y() <= first.get_ur_y();
   };
 
-  // Import explicit netlist connections before applying global rules.
-  for (Net& net : database.get_net_list()) {
-    if (!database.get_pg_net_name_to_idx_map().contains(net.get_name())) {
+  // PG pin shapes of placed macros/pads.  Standard-cell PG pins are on the
+  // lower layers and are irrelevant to a MET4/T4M2/RDL stripe.
+  std::map<std::string, std::vector<InstancePinShape>> pin_shapes_by_layer;
+  for (auto& instance : database.get_instance_list()) {
+    if (!instance.get_placed() || instance.is_delete_instance()) {
       continue;
     }
-    PGNet& pg_net = getPGNet(net.get_name());
-    net.set_pdn(true);
-    net.set_power(pg_net.get_type() == PGNetType::kPower);
-    net.set_ground(pg_net.get_type() == PGNetType::kGround);
-    for (const NetPin& pin : net.get_net_pin_list()) {
-      if (pin.get_io()) {
-        pg_net.add_io_pin(pin.get_pin_name(), IOPinDirection::kInOut);
-      } else {
-        auto instance = database.get_instance_name_to_idx_map().find(pin.get_instance_name());
-        if (instance == database.get_instance_name_to_idx_map().end()) {
-          FPLOG.error(Loc::current(), "Unknown instance '", pin.get_instance_name(), "' on PG net '", net.get_name(), "'.");
-        }
-        bind(database.get_instance_list()[instance->second], pin.get_pin_name(), net.get_name());
-      }
-    }
-  }
-  std::map<std::string, std::vector<const PGGlobalConnect*>> rules_by_pin;
-  for (const PGGlobalConnect& rule : config.pg_connect_list) {
-    rules_by_pin[rule.get_pin_name()].push_back(&rule);
-  }
-  auto matches = [](const std::string& pattern, const std::string& value) { return pattern == "*" || fnmatch(pattern.c_str(), value.c_str(), 0) == 0; };
-  for (const Instance& instance : database.get_instance_list()) {
-    if (instance.is_delete_instance()) {
+    auto master_it = database.get_cell_master_map().find(instance.get_master_name());
+    if (master_it == database.get_cell_master_map().end()) {
       continue;
     }
-    if (!instance.get_io_cell_net_name().empty()) {
-      if (!database.get_pg_net_name_to_idx_map().contains(instance.get_io_cell_net_name())) {
-        FPLOG.error(Loc::current(), "Generated supply cell '", instance.get_name(), "' uses undeclared PG net '", instance.get_io_cell_net_name(), "'.");
-      }
-      bind(instance, instance.get_io_cell_pin_name(), instance.get_io_cell_net_name());
+    const CellMaster& master = master_it->second;
+    if (!instance.get_macro() && !master.get_pad() && !master.get_pad_filler() && !master.get_corner()) {
+      continue;
     }
-    auto master_iter = database.get_cell_master_map().find(instance.get_master_name());
-    if (master_iter == database.get_cell_master_map().end()) {
-      for (const auto& pin_shape : instance.get_pin_shape_list()) {
-        auto rule_iter = rules_by_pin.find(pin_shape.get_pin_name());
-        if (rule_iter == rules_by_pin.end()) {
-          continue;
+    for (const auto& shape : FPI.getPlacedShapes(instance, master.get_pg_pin_shapes())) {
+      pin_shapes_by_layer[shape.get_layer_name()].push_back(shape);
+    }
+  }
+
+  std::map<std::pair<std::string, std::string>, std::vector<size_t>> lines_by_net_layer;
+  for (size_t index = 0; index < segments.size(); ++index) {
+    if (segments[index].is_line()) {
+      lines_by_net_layer[{segments[index].get_net_name(), segments[index].get_layer_name()}].push_back(index);
+    }
+  }
+
+  const int32_t dbu = std::max(1, database.get_micron_dbu());
+  const int64_t max_dead_end_length = static_cast<int64_t>(10) * dbu;
+  std::vector<bool> remove(segments.size(), false);
+  std::ofstream report;
+  const Config& config = FPDM.getConfig();
+  if (!config.pg_temp_directory_path.empty()) {
+    report.open(config.pg_temp_directory_path + "/dead_end_stripes.rpt");
+    report << "net layer direction fixed_coord begin end length\n";
+  }
+
+  int32_t pruned = 0;
+  for (size_t index = 0; index < segments.size(); ++index) {
+    const PGSegment& stripe = segments[index];
+    if (stripe.get_type() != PGSegmentType::kStripe) {
+      continue;
+    }
+    const bool horizontal = stripe.is_horizontal();
+    const int32_t begin = horizontal ? stripe.get_start_x() : stripe.get_start_y();
+    const int32_t end = horizontal ? stripe.get_end_x() : stripe.get_end_y();
+    const int64_t length = std::abs(static_cast<int64_t>(end) - begin);
+    if (length >= max_dead_end_length) {
+      continue;
+    }
+
+    const PlanarRect stripe_rect = wireRect(stripe);
+    bool has_contact = false;
+    auto pin_iter = pin_shapes_by_layer.find(stripe.get_layer_name());
+    if (pin_iter != pin_shapes_by_layer.end()) {
+      for (const auto& shape : pin_iter->second) {
+        if (overlaps(stripe_rect, shape)) {
+          has_contact = true;
+          break;
         }
-        for (const PGGlobalConnect* rule : rule_iter->second) {
-          if (matches(rule->get_instance_pattern(), instance.get_name()) && matches(rule->get_master_pattern(), instance.get_master_name())) {
-            bind(instance, pin_shape.get_pin_name(), rule->get_net_name());
+      }
+    }
+    if (!has_contact) {
+      auto line_iter = lines_by_net_layer.find({stripe.get_net_name(), stripe.get_layer_name()});
+      if (line_iter != lines_by_net_layer.end()) {
+        for (size_t other_index : line_iter->second) {
+          if (other_index == index) {
+            continue;
+          }
+          if (overlaps(stripe_rect, wireRect(segments[other_index]))) {
+            has_contact = true;
+            break;
           }
         }
       }
+    }
+    if (!has_contact) {
+      for (const auto& layer_pair : config.pg_layer_pair_list) {
+        std::string other_layer;
+        if (layer_pair.get_first_layer_name() == stripe.get_layer_name()) {
+          other_layer = layer_pair.get_second_layer_name();
+        } else if (layer_pair.get_second_layer_name() == stripe.get_layer_name()) {
+          other_layer = layer_pair.get_first_layer_name();
+        } else {
+          continue;
+        }
+        auto other_iter = lines_by_net_layer.find({stripe.get_net_name(), other_layer});
+        if (other_iter == lines_by_net_layer.end()) {
+          continue;
+        }
+        for (size_t other_index : other_iter->second) {
+          if (overlaps(stripe_rect, wireRect(segments[other_index]))) {
+            has_contact = true;
+            break;
+          }
+        }
+        if (has_contact) {
+          break;
+        }
+      }
+    }
+    if (has_contact) {
       continue;
     }
-    const auto& pin_types = master_iter->second.get_pg_pin_types();
-    for (const auto& pin_entry : pin_types) {
-      const std::string& pin_name = pin_entry.first;
-      auto rule_iter = rules_by_pin.find(pin_name);
-      if (rule_iter == rules_by_pin.end()) {
+
+    remove[index] = true;
+    ++pruned;
+    if (report) {
+      report << stripe.get_net_name() << ' ' << stripe.get_layer_name() << ' ' << (horizontal ? "H" : "V") << ' '
+             << (horizontal ? stripe.get_start_y() : stripe.get_start_x()) << ' ' << begin << ' ' << end << ' ' << length << '\n';
+    }
+  }
+
+  if (pruned == 0) {
+    FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+    return;
+  }
+  std::vector<PGSegment> kept;
+  kept.reserve(segments.size() - pruned);
+  for (size_t index = 0; index < segments.size(); ++index) {
+    if (!remove[index]) {
+      kept.push_back(std::move(segments[index]));
+    }
+  }
+  segments = std::move(kept);
+  FPLOG.info(Loc::current(), "Pruned ", pruned, " dead-end stripe segment(s) without a pin or same-layer connection.");
+  FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+}
+
+void PDNGenerator::trimStripeEnds(bool preserve_io_core_ends, const std::string& report_name)
+{
+  auto& database = FPDM.getDatabase();
+  auto& segments = database.get_pg_segment_list();
+  struct Candidate {
+    size_t index;
+    bool start = false;
+    bool end = false;
+    int32_t first_contact = INT32_MAX;
+    int32_t last_contact = INT32_MIN;
+  };
+  std::vector<Candidate> candidates;
+  using Key = std::tuple<std::string, std::string, bool>;
+  std::map<Key, std::map<int32_t, std::vector<size_t>>> by_coord;
+  int32_t max_half_width = 0;
+  // Keep core-boundary stripe ends reachable for IO power cells.  Otherwise
+  // trimStripeEnds can move the end to a macro pin via, and the IO-core
+  // connector is then forced to land on the macro edge.
+  const Config& config = FPDM.getConfig();
+  const bool keep_io_core_ends = preserve_io_core_ends && config.pg_io_core_connect.enabled;
+  struct IoExtent {
+    int32_t low;
+    int32_t high;
+  };
+  std::vector<IoExtent> left_io_extents, right_io_extents, bottom_io_extents, top_io_extents;
+  if (keep_io_core_ends) {
+    const auto& die = database.get_die();
+    for (const Instance& instance : database.get_instance_list()) {
+      if (!instance.get_placed() || instance.is_delete_instance() || instance.get_io_cell_net_name().empty()) {
         continue;
       }
-      for (const PGGlobalConnect* rule : rule_iter->second) {
-        if (matches(rule->get_instance_pattern(), instance.get_name()) && matches(rule->get_master_pattern(), instance.get_master_name())) {
-          bind(instance, pin_name, rule->get_net_name());
+      const auto& box = instance.get_bounding_rect();
+      const int32_t left = std::abs(box.get_ll_x() - die.get_ll_x());
+      const int32_t right = std::abs(die.get_ur_x() - box.get_ur_x());
+      const int32_t bottom = std::abs(box.get_ll_y() - die.get_ll_y());
+      const int32_t top = std::abs(die.get_ur_y() - box.get_ur_y());
+      const int32_t min_distance = std::min({left, right, bottom, top});
+      if (min_distance == left) {
+        left_io_extents.push_back({box.get_ll_y(), box.get_ur_y()});
+      } else if (min_distance == right) {
+        right_io_extents.push_back({box.get_ll_y(), box.get_ur_y()});
+      } else if (min_distance == bottom) {
+        bottom_io_extents.push_back({box.get_ll_x(), box.get_ur_x()});
+      } else {
+        top_io_extents.push_back({box.get_ll_x(), box.get_ur_x()});
+      }
+    }
+  }
+  auto has_io_overlap = [](const std::vector<IoExtent>& extents, int32_t coordinate, int32_t half) {
+    for (const auto& extent : extents) {
+      if (coordinate + half > extent.low && extent.high > coordinate - half) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (size_t i = 0; i < segments.size(); ++i) {
+    const auto& stripe = segments[i];
+    if (!stripe.get_generated() || stripe.get_type() != PGSegmentType::kStripe || stripe.is_rail_repair()) {
+      continue;
+    }
+    const bool horizontal = stripe.is_horizontal();
+    const int32_t half = stripe.get_width() / 2;
+    Candidate candidate{i};
+    if (!preserve_io_core_ends) {
+      // Final cleanup pass: every generated stripe end is a candidate.  All
+      // real contacts, including IO wires and vias, are frozen below, so this
+      // only removes tails that no connection uses.
+      candidate.start = true;
+      candidate.end = true;
+    } else {
+      const auto& core = database.get_core();
+      bool core_start = horizontal ? stripe.get_start_x() == core.get_ll_x() : stripe.get_start_y() == core.get_ll_y();
+      bool core_end = horizontal ? stripe.get_end_x() == core.get_ur_x() : stripe.get_end_y() == core.get_ur_y();
+      if (keep_io_core_ends
+          && std::find(config.pg_io_core_connect.pin_layers.begin(), config.pg_io_core_connect.pin_layers.end(), stripe.get_layer_name())
+                 != config.pg_io_core_connect.pin_layers.end()) {
+        const int32_t tangent = horizontal ? stripe.get_start_y() : stripe.get_start_x();
+        if (horizontal) {
+          core_start = core_start && !has_io_overlap(left_io_extents, tangent, half);
+          core_end = core_end && !has_io_overlap(right_io_extents, tangent, half);
+        } else {
+          core_start = core_start && !has_io_overlap(bottom_io_extents, tangent, half);
+          core_end = core_end && !has_io_overlap(top_io_extents, tangent, half);
         }
       }
+      candidate.start = core_start;
+      candidate.end = core_end;
     }
-  }
-  for (const auto& [terminal, net_name] : bindings) {
-    getPGNet(net_name).add_instance_pin(terminal.first, terminal.second);
-  }
-  for (const PGGlobalConnect& rule : config.pg_connect_list) {
-    // Scoped rules stay explicit, so DEF reimport cannot widen their domain.
-    if (rule.get_instance_pattern() == "*" && rule.get_master_pattern() == "*") {
-      auto& names = getPGNet(rule.get_net_name()).get_instance_pin_name_list();
-      if (std::find(names.begin(), names.end(), rule.get_pin_name()) == names.end()) {
-        names.push_back(rule.get_pin_name());
+    for (auto* instance : _placed_macro_list) {
+      if (findRoutingLayer(stripe.get_layer_name())->get_order() > getMacroTopLayerOrder(*instance)) {
+        continue;
       }
-    }
-  }
-  auto core_net = [&](const std::string& requested, PGNetType type) {
-    if (!requested.empty()) {
-      if (!database.get_pg_net_name_to_idx_map().contains(requested) || getPGNet(requested).get_type() != type) {
-        FPLOG.error(Loc::current(), "Invalid core PG net '", requested, "'.");
-      }
-      return requested;
-    }
-    std::string result;
-    for (const PGNet& net : database.get_pg_net_list()) {
-      if (net.get_type() == type) {
-        if (!result.empty() && (!config.pg_rail_list.empty() || !config.pg_stripe_list.empty())) {
-          FPLOG.error(Loc::current(), "Multiple PG domains require explicit core_power_net and core_ground_net.");
-        }
-        result = net.get_name();
+      const auto& halo = instance->get_routing_halo_rect();
+      if (horizontal ? (stripe.get_ur_y() <= halo.get_ll_y() || halo.get_ur_y() <= stripe.get_ll_y())
+                     : (stripe.get_ur_x() <= halo.get_ll_x() || halo.get_ur_x() <= stripe.get_ll_x())) {
+        continue;
       }
       candidate.start |= horizontal ? stripe.get_start_x() == halo.get_ur_x() + half : stripe.get_start_y() == halo.get_ur_y() + half;
       candidate.end |= horizontal ? stripe.get_end_x() == halo.get_ll_x() - half : stripe.get_end_y() == halo.get_ll_y() - half;
@@ -4415,89 +4861,409 @@ void PDNGenerator::buildRepairCandidateList(PGRepairGroup& group, const std::str
     if (min_x <= x && x <= max_x && x % grid == 0) {
       x_list.push_back(x);
     }
-    return result;
   };
-  pg_model.set_default_power_net_name(core_net(config.core_power_net, PGNetType::kPower));
-  pg_model.set_default_ground_net_name(core_net(config.core_ground_net, PGNetType::kGround));
-  if ((!config.pg_rail_list.empty() || !config.pg_stripe_list.empty())
-      && (pg_model.get_default_power_net_name().empty() || pg_model.get_default_ground_net_name().empty())) {
-    FPLOG.error(Loc::current(), "Rails and stripes require both core POWER and GROUND nets.");
+  for (const auto& target : targets->second) {
+    add_x(FPUTIL.alignUp(target.get_ll_x(), grid));
+    add_x(FPUTIL.alignDown(target.get_ur_x(), grid));
+    add_x(FPUTIL.alignUp(target.get_ll_x() + repair_width / 2, grid));
+    add_x(FPUTIL.alignDown(target.get_ur_x() - repair_width / 2, grid));
   }
-  resolveIOCoreConnectDefaults(pg_model);
-  if (config.pg_io_core_connect.enabled) {
-    for (const auto& net_name : config.pg_io_core_connect.nets) {
-      auto net_it = database.get_pg_net_name_to_idx_map().find(net_name);
-      if (net_it == database.get_pg_net_name_to_idx_map().end()) {
-        FPLOG.error(Loc::current(), "io_core_connect refers to undeclared PG net '", net_name, "'.");
-      }
-      if (net_name != pg_model.get_default_power_net_name() && net_name != pg_model.get_default_ground_net_name()) {
-        FPLOG.error(Loc::current(), "io_core_connect net '", net_name, "' is not the resolved core POWER/GROUND net.");
-      }
-    }
-    for (const auto& layer_name : config.pg_io_core_connect.pin_layers) {
-      if (findRoutingLayer(layer_name) == nullptr) {
-        FPLOG.error(Loc::current(), "io_core_connect refers to unknown pin layer '", layer_name, "'.");
-      }
+  for (int32_t x : inherited_x_list) {
+    add_x(x);
+  }
+  for (auto* macro : _placed_macro_list) {
+    if (getMacroTopLayerOrder(*macro) >= layer.get_order()) {
+      const auto& rect = getMacroPGBlockageRect(*macro);
+      add_x(FPUTIL.alignDown(rect.get_ll_x() - repair_width / 2, grid));
+      add_x(FPUTIL.alignUp(rect.get_ur_x() + repair_width / 2, grid));
     }
   }
-  for (const auto& net_name : config.pg_required_net_list) {
-    if (!database.get_pg_net_name_to_idx_map().contains(net_name)) {
-      FPLOG.error(Loc::current(), "required_nets refers to undeclared PG net '", net_name, "'.");
+  for (int32_t offset = 0; offset <= max_x - min_x; offset += step) {
+    x_list.push_back(min_x + offset);
+    x_list.push_back(max_x - offset);
+  }
+  // Include clearance boundaries so narrow legal slots do not depend on the sampling pitch.
+  for (const PGSegment& segment : database.get_pg_segment_list()) {
+    if (!segment.is_line() || segment.get_layer_name() != repair_layer_name || segment.get_net_name() == group.get_net_name()) {
+      continue;
+    }
+    PlanarRect rect = wireRect(segment);
+    int32_t left_x = FPUTIL.alignDown(rect.get_ll_x() - std::max(0, layer.get_spacing()) - repair_width / 2, grid);
+    int32_t right_x = FPUTIL.alignUp(rect.get_ur_x() + std::max(0, layer.get_spacing()) + repair_width / 2, grid);
+    add_x(left_x);
+    add_x(right_x);
+  }
+  for (int32_t x = min_x; x <= max_x; x += FPUTIL.alignUp(repair_width, grid)) {
+    x_list.push_back(x);
+  }
+  int32_t track_pitch = layer.get_prefer_track_pitch();
+  if (track_pitch > 0) {
+    int32_t start_x = layer.get_prefer_track_offset() + FPUTIL.alignUp(min_x - layer.get_prefer_track_offset(), track_pitch);
+    for (int32_t x = start_x; x <= max_x; x += track_pitch) {
+      if (x % grid == 0) {
+        x_list.push_back(x);
+      }
     }
   }
-  FPLOG.info(Loc::current(), "Resolved ", bindings.size(), " instance PG terminals on ", database.get_pg_net_list().size(), " nets.");
+  std::sort(x_list.begin(), x_list.end(), [center_x](int32_t first, int32_t second) {
+    if (std::abs(first - center_x) != std::abs(second - center_x)) {
+      return std::abs(first - center_x) < std::abs(second - center_x);
+    }
+    return first < second;
+  });
+  x_list.erase(std::unique(x_list.begin(), x_list.end()), x_list.end());
+
+  for (int32_t x : x_list) {
+    std::set<std::pair<int32_t, int32_t>> spans;
+    for (const auto& target : targets->second) {
+      const int32_t y1 = std::min(rail_rect.get_ll_y(), target.get_ll_y());
+      const int32_t y2 = std::max(rail_rect.get_ur_y(), target.get_ur_y());
+      const int32_t overlap_width = std::min(x + repair_width / 2, target.get_ur_x()) - std::max(x - repair_width / 2, target.get_ll_x());
+      if (viaFits(repair_layer_name, top_layer_name, overlap_width, target.get_height())) {
+        spans.emplace(y2 - y1, y1);
+      }
+    }
+    for (const auto& [length, y1] : spans) {
+      const int32_t y2 = y1 + length;
+      if (!isRepairSegmentLegal(group.get_net_name(), repair_layer_name, repair_width, x, y1, y2)) {
+        continue;
+      }
+      auto& candidates = group.get_candidate_list();
+      if (std::any_of(candidates.begin(), candidates.end(),
+                      [&](const PGSegment& existing) { return existing.get_start_x() == x && y1 <= existing.get_start_y() && existing.get_end_y() <= y2; })) {
+        continue;
+      }
+      PGSegment& candidate = candidates.emplace_back();
+      candidate.set_net_name(group.get_net_name());
+      candidate.set_layer_name(repair_layer_name);
+      candidate.set_type(PGSegmentType::kStripe);
+      candidate.set_width(repair_width);
+      candidate.set_start_coord(x, y1);
+      candidate.set_end_coord(x, y2);
+    }
+  }
+}
+
+bool PDNGenerator::isRepairSegmentLegal(const std::string& net_name, const std::string& layer_name, int32_t width, int32_t x, int32_t y1,
+                                       int32_t y2)
+{
+  if (y1 == y2 || width <= 0) {
+    return false;
+  }
+  if (!getMacroBlockageIntervalList(layer_name, width, x, y1, x, y2).empty()) {
+    return false;
+  }
+  RoutingLayer* routing_layer = findRoutingLayer(layer_name);
+  int32_t spacing = routing_layer == nullptr ? 0 : std::max(0, routing_layer->get_spacing());
+  PlanarRect repair_rect(x - width / 2, std::min(y1, y2), x + width / 2, std::max(y1, y2));
+  for (const PGSegment& pg_segment : FPDM.getDatabase().get_pg_segment_list()) {
+    if (!pg_segment.is_line() || pg_segment.get_net_name() == net_name || pg_segment.get_layer_name() != layer_name) {
+      continue;
+    }
+    PlanarRect segment_rect = wireRect(pg_segment);
+    if (isRepairRectConflict(repair_rect, segment_rect, spacing)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<std::vector<int32_t>> PDNGenerator::buildRepairComponentList(const std::vector<PGRepairGroup>& group_list, int32_t spacing)
+{
+  PGConnectivity connectivity(static_cast<int32_t>(group_list.size()));
+  std::vector<PlanarRect> bounds;
+  for (const PGRepairGroup& group : group_list) {
+    PlanarRect rect = group.get_rail_rect();
+    for (const PGSegment& candidate : group.get_candidate_list()) {
+      rect.set_rect(std::min(rect.get_ll_x(), candidate.get_ll_x()), std::min(rect.get_ll_y(), candidate.get_ll_y()),
+                    std::max(rect.get_ur_x(), candidate.get_ur_x()), std::max(rect.get_ur_y(), candidate.get_ur_y()));
+    }
+    bounds.push_back(rect);
+  }
+  for (int32_t first = 0; first < static_cast<int32_t>(group_list.size()); first++) {
+    for (int32_t second = first + 1; second < static_cast<int32_t>(group_list.size()); second++) {
+      if (group_list[first].get_net_name() != group_list[second].get_net_name() && isRepairRectConflict(bounds[first], bounds[second], spacing)) {
+        connectivity.connect(first, second);
+      }
+    }
+  }
+  std::map<int32_t, std::vector<int32_t>> component_map;
+  for (int32_t idx = 0; idx < static_cast<int32_t>(group_list.size()); idx++) {
+    component_map[connectivity.getRoot(idx)].push_back(idx);
+  }
+  std::vector<std::vector<int32_t>> component_list;
+  for (auto& [root, group_idx_list] : component_map) {
+    component_list.push_back(std::move(group_idx_list));
+  }
+  return component_list;
+}
+
+bool PDNGenerator::isRepairRectConflict(const PlanarRect& first, const PlanarRect& second, int32_t spacing)
+{
+  return first.get_ll_x() < second.get_ur_x() + spacing && second.get_ll_x() < first.get_ur_x() + spacing
+         && first.get_ll_y() < second.get_ur_y() + spacing && second.get_ll_y() < first.get_ur_y() + spacing;
+}
+
+bool PDNGenerator::selectRepairCandidateList(std::vector<PGRepairGroup>& group_list, const std::vector<int32_t>& group_idx_list, int32_t spacing)
+{
+  int32_t next_idx = -1;
+  std::vector<int32_t> next_candidate_list;
+  // Forward checking avoids committing a stripe that leaves another net no legal candidate.
+  for (int32_t group_idx : group_idx_list) {
+    PGRepairGroup& group = group_list[group_idx];
+    if (group.get_selected_idx() >= 0) {
+      continue;
+    }
+    std::vector<int32_t> candidate_list;
+    for (int32_t idx = 0; idx < static_cast<int32_t>(group.get_candidate_list().size()); idx++) {
+      if (isRepairCandidateCompatible(group.get_candidate_list()[idx], group_list, group_idx_list, spacing)) {
+        candidate_list.push_back(idx);
+      }
+    }
+    if (candidate_list.empty()) {
+      return false;
+    }
+    if (next_idx < 0 || candidate_list.size() < next_candidate_list.size()) {
+      next_idx = group_idx;
+      next_candidate_list = std::move(candidate_list);
+    }
+  }
+  if (next_idx < 0) {
+    return true;
+  }
+  PGRepairGroup& next = group_list[next_idx];
+  for (int32_t candidate_idx : next_candidate_list) {
+    next.set_selected_idx(candidate_idx);
+    if (selectRepairCandidateList(group_list, group_idx_list, spacing)) {
+      return true;
+    }
+    next.set_selected_idx(-1);
+  }
+  return false;
+}
+
+bool PDNGenerator::isRepairCandidateCompatible(const PGSegment& candidate, const std::vector<PGRepairGroup>& group_list,
+                                              const std::vector<int32_t>& group_idx_list, int32_t spacing)
+{
+  for (int32_t group_idx : group_idx_list) {
+    const PGRepairGroup& group = group_list[group_idx];
+    if (group.get_selected_idx() < 0 || group.get_net_name() == candidate.get_net_name()) {
+      continue;
+    }
+    if (isRepairRectConflict(wireRect(candidate), wireRect(group.get_candidate_list()[group.get_selected_idx()]), spacing)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void PDNGenerator::splitRepairGroupList(std::vector<PGRepairGroup>& group_list, const std::set<int32_t>& split_group_idx_set,
+                                        const std::string& repair_layer_name, const std::string& top_layer_name, int32_t repair_width,
+                                        const SupplyStripes& supplies)
+{
+  std::vector<PGRepairGroup> split_group_list;
+  for (int32_t group_idx = 0; group_idx < static_cast<int32_t>(group_list.size()); group_idx++) {
+    PGRepairGroup& group = group_list[group_idx];
+    if (!split_group_idx_set.contains(group_idx)) {
+      split_group_list.push_back(std::move(group));
+      continue;
+    }
+    std::vector<int32_t> inherited_x_list;
+    for (const PGSegment& candidate : group.get_candidate_list()) {
+      inherited_x_list.push_back(candidate.get_start_x());
+    }
+    for (const PlanarRect& rail_rect : group.get_rail_rect_list()) {
+      PGRepairGroup split_group;
+      split_group.set_net_name(group.get_net_name());
+      split_group.set_rail_rect(rail_rect);
+      split_group.get_rail_rect_list().push_back(rail_rect);
+      buildRepairCandidateList(split_group, repair_layer_name, top_layer_name, repair_width, supplies, inherited_x_list);
+      split_group_list.push_back(std::move(split_group));
+    }
+  }
+  group_list = std::move(split_group_list);
+}
+
+std::vector<bool> PDNGenerator::getSupplyReachability(const PGModel& pg_model)
+{
+  const auto& segments = FPDM.getDatabase().get_pg_segment_list();
+  PGConnectivity connectivity = buildPGConnectivity();
+  std::set<int32_t> supply_root_set;
+  const std::string& supply_layer = pg_model.get_power_layer_pair().get_second_layer_name();
+  for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
+    const PGSegment& segment = segments[idx];
+    if (segment.get_type() == PGSegmentType::kStripe && (supply_layer.empty() || segment.get_layer_name() == supply_layer)) {
+      supply_root_set.insert(connectivity.getRoot(idx));
+    }
+  }
+  std::vector<bool> supplied(segments.size());
+  for (size_t index = 0; index < segments.size(); ++index) {
+    supplied[index] = supply_root_set.contains(connectivity.getRoot(index));
+  }
+  return supplied;
+}
+
+void PDNGenerator::validatePGConnectivity(PGModel& pg_model)
+{
+  auto& database = FPDM.getDatabase();
+  const auto& segments = database.get_pg_segment_list();
+  const auto supplied = getSupplyReachability(pg_model);
+  int32_t isolated_rail_num = 0;
+  for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
+    const PGSegment& segment = segments[idx];
+    if (segment.get_type() != PGSegmentType::kFollowPin || supplied[idx]) {
+      continue;
+    }
+    if (isolated_rail_num == 0) {
+      FPLOG.warn(Loc::current(), "Unconnected PDN rail: net=", segment.get_net_name(), " layer=", segment.get_layer_name(), " rect=(",
+                 segment.get_ll_x(), ",", segment.get_ll_y(), ")-(", segment.get_ur_x(), ",", segment.get_ur_y(), ").");
+    }
+    isolated_rail_num++;
+  }
+  if (isolated_rail_num > 0) {
+    FPLOG.error(Loc::current(), "Found ", isolated_rail_num,
+                " PDN follow-pin rail segment(s) without a physical connection to the supply mesh. Floorplan output is stopped.");
+  }
+
+  int32_t missing_rail_num = 0;
+  std::string first_missing_instance_name;
+  for (const Instance& instance : database.get_instance_list()) {
+    if (!instance.get_placed() || instance.get_macro() || instance.is_delete_instance() || !instance.is_new_instance() || instance.get_width() <= 0
+        || instance.get_height() <= 0) {
+      continue;
+    }
+    auto master_iter = database.get_cell_master_map().find(instance.get_master_name());
+    if (master_iter == database.get_cell_master_map().end()) {
+      continue;
+    }
+    const CellMaster& master = master_iter->second;
+    if (master.get_pad() || master.get_pad_filler() || master.get_corner()) {
+      continue;
+    }
+    const Row* instance_row = nullptr;
+    for (const Row& row : database.get_row_list()) {
+      if (row.get_y() == instance.get_y() && row.get_ll_x() <= instance.get_x() && instance.get_x() + instance.get_width() <= row.get_ur_x()
+          && instance.get_y() + instance.get_height() <= row.get_ur_y()) {
+        instance_row = &row;
+        break;
+      }
+    }
+    if (instance_row == nullptr) {
+      missing_rail_num++;
+      if (first_missing_instance_name.empty()) {
+        first_missing_instance_name = instance.get_name();
+      }
+      continue;
+    }
+    bool flat_row = instance_row->get_orient() == PlacementOrientation::kN || instance_row->get_orient() == PlacementOrientation::kFN;
+    const std::string& bottom_net_name = flat_row ? pg_model.get_default_ground_net_name() : pg_model.get_default_power_net_name();
+    const std::string& top_net_name = flat_row ? pg_model.get_default_power_net_name() : pg_model.get_default_ground_net_name();
+    int32_t instance_ll_x = instance.get_x();
+    int32_t instance_ur_x = instance.get_x() + instance.get_width();
+    auto has_rail = [&](const std::string& net_name, int32_t y_coord) {
+      for (const PGSegment& pg_segment : database.get_pg_segment_list()) {
+        if (pg_segment.get_type() != PGSegmentType::kFollowPin || pg_segment.get_net_name() != net_name || pg_segment.get_start_y() != y_coord) {
+          continue;
+        }
+        PlanarRect rail_rect = wireRect(pg_segment);
+        if (rail_rect.get_ll_x() <= instance_ll_x && instance_ur_x <= rail_rect.get_ur_x()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!has_rail(bottom_net_name, instance_row->get_y()) || !has_rail(top_net_name, instance_row->get_ur_y())) {
+      missing_rail_num++;
+      if (first_missing_instance_name.empty()) {
+        first_missing_instance_name = instance.get_name();
+      }
+    }
+  }
+  if (missing_rail_num > 0) {
+    FPLOG.error(Loc::current(), "Found ", missing_rail_num, " placed phy cell(s) outside usable rows or without complete PDN rail coverage, first: ",
+                first_missing_instance_name, ". Floorplan output is stopped.");
+  }
+}
+
+PGConnectivity PDNGenerator::buildPGConnectivity()
+{
+  Database& database = FPDM.getDatabase();
+  std::vector<PGSegment>& segments = database.get_pg_segment_list();
+  PGConnectivity connectivity(static_cast<int32_t>(segments.size()));
+  std::map<std::string, PGGeometryIndex> net_geometry_map;
+  for (int32_t idx = 0; idx < static_cast<int32_t>(segments.size()); idx++) {
+    PGSegment& segment = segments[idx];
+    std::vector<InstancePinShape> shapes;
+    if (segment.is_line()) {
+      InstancePinShape shape;
+      shape.set_layer_name(segment.get_layer_name());
+      PlanarRect rect = wireRect(segment);
+      shape.set_rect(rect.get_ll_x(), rect.get_ll_y(), rect.get_ur_x(), rect.get_ur_y());
+      shapes.push_back(shape);
+    } else if (segment.get_type() == PGSegmentType::kVia) {
+      shapes = FPI.getPGViaShapes(segment);
+      // Geometry-only clients have no IDB technology; use their explicit stack footprint.
+      if (shapes.empty() && FPI.getPGViaMinSize(segment.get_bottom_layer_name(), segment.get_top_layer_name()) == std::make_pair(0, 0)) {
+        for (const std::string& layer : {segment.get_bottom_layer_name(), segment.get_top_layer_name()}) {
+          InstancePinShape shape;
+          shape.set_layer_name(layer);
+          shape.set_rect(segment.get_start_x() - segment.get_via_width() / 2, segment.get_start_y() - segment.get_via_height() / 2,
+                         segment.get_start_x() + segment.get_via_width() / 2, segment.get_start_y() + segment.get_via_height() / 2);
+          shapes.push_back(shape);
+        }
+      }
+    }
+    PGGeometryIndex& geometry = net_geometry_map.try_emplace(segment.get_net_name(), std::max(1, database.get_micron_dbu() * 10)).first->second;
+    for (const InstancePinShape& shape : shapes) {
+      for (int32_t other_idx : geometry.touching(shape.get_layer_name(), shape)) {
+        connectivity.connect(idx, other_idx);
+      }
+      geometry.add(shape.get_layer_name(), shape, idx);
+    }
+  }
+  return connectivity;
+}
+
+void PDNGenerator::outputPowerLocation(PGModel& pg_model)
+{
+  Monitor monitor;
+  FPLOG.info(Loc::current(), "Starting...");
+
+  int32_t micron_dbu = FPDM.getDatabase().get_micron_dbu();
+  const auto& io_connect = FPDM.getConfig().pg_io_core_connect;
+  const auto& pads = pg_model.get_io_power_locations();
+  if (io_connect.enabled) {
+    for (const auto& net : io_connect.nets) {
+      if (std::none_of(pads.begin(), pads.end(), [&](const auto& entry) { return entry.second.net_name == net; })) {
+        FPLOG.error(Loc::current(), "Cannot write power.ploc: no connected IO power cell for net '", net, "'.");
+      }
+    }
+  }
+  std::ofstream* power_file = FPUTIL.getOutputFileStream(FPUTIL.getString(FPDM.getConfig().pg_temp_directory_path, "power.ploc"));
+  power_file->precision(std::numeric_limits<double>::max_digits10);
+  FPUTIL.pushStream(power_file, "# name x_um y_um layer net\n");
+  for (auto& [net_name, coord_set] : pg_model.get_power_net_coord_map()) {
+    int32_t source_idx = 0;
+    for (const auto& [x, y] : coord_set) {
+      FPUTIL.pushStream(power_file, net_name, "_", source_idx++, " ", x / 1.0 / micron_dbu, " ", y / 1.0 / micron_dbu, " ",
+                        pg_model.get_power_layer_pair().get_second_layer_name(), " ", net_name, "\n");
+    }
+  }
+  if (io_connect.enabled) {
+    power_file->precision(std::numeric_limits<double>::digits10);
+    for (const auto& [name, pad] : pads) {
+      FPUTIL.pushStream(power_file, name, " ", static_cast<double>(pad.x) / micron_dbu, " ", static_cast<double>(pad.y) / micron_dbu, " ", pad.layer_name,
+                        " ", pad.net_name, "\n");
+    }
+  }
+  FPUTIL.closeFileStream(power_file);
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
-void PDNGenerator::resolveIOCoreConnectDefaults(PGModel& pg_model)
-{
-  auto& config = FPDM.getConfig();
-  if (!config.pg_io_core_connect.enabled) {
-    return;
-  }
+#endif
 
-  auto& options = config.pg_io_core_connect;
-  if (options.nets.empty()) {
-    const auto& power_net = pg_model.get_default_power_net_name();
-    const auto& ground_net = pg_model.get_default_ground_net_name();
-    if (power_net.empty() || ground_net.empty()) {
-      FPLOG.error(Loc::current(), "io_core_connect requires resolvable core POWER and GROUND nets when 'nets' is omitted.");
-    }
-    options.nets.push_back(power_net);
-    if (ground_net != power_net) {
-      options.nets.push_back(ground_net);
-    }
-  }
-
-  if (config.pg_required_net_list.empty()) {
-    config.pg_required_net_list = options.nets;
-  }
-}
-
-PGNet& PDNGenerator::getPGNet(std::string net_name)
-{
-  Database& database = FPDM.getDatabase();
-  return database.get_pg_net_list()[database.get_pg_net_name_to_idx_map()[net_name]];
-}
-
-RoutingLayer* PDNGenerator::findRoutingLayer(std::string layer_name)
-{
-  Database& database = FPDM.getDatabase();
-  std::map<std::string, int32_t>::iterator routing_layer_iter = database.get_routing_layer_name_to_idx_map().find(layer_name);
-  if (routing_layer_iter == database.get_routing_layer_name_to_idx_map().end()) {
-    return nullptr;
-  }
-  return &database.get_routing_layer_list()[routing_layer_iter->second];
-}
-
-PlanarRect PDNGenerator::getOverlapRect(PlanarRect first_rect, PlanarRect second_rect)
-{
-  PlanarRect overlap_rect;
-  overlap_rect.set_rect(std::max(first_rect.get_ll_x(), second_rect.get_ll_x()), std::max(first_rect.get_ll_y(), second_rect.get_ll_y()),
-                        std::min(first_rect.get_ur_x(), second_rect.get_ur_x()), std::min(first_rect.get_ur_y(), second_rect.get_ur_y()));
-  return overlap_rect;
-}
+// private
 
 PDNGenerator* PDNGenerator::_pg_instance = nullptr;
 

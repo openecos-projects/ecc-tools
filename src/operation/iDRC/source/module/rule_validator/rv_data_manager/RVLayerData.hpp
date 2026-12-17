@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -102,13 +101,6 @@ struct PolygonData
   int32_t boundary_count = 0;
   GTLHolePolyInt hole_poly;
   bool isEnv = false;
-  int32_t max_rect_width = 0;
-
-  void updateMaxRectWidth(const GTLRectInt& rect)
-  {
-    const int32_t width = std::min(gtl::xh(rect) - gtl::xl(rect), gtl::yh(rect) - gtl::yl(rect));
-    max_rect_width = std::max(max_rect_width, width);
-  }
 };
 
 struct RVRoutingNet
@@ -163,8 +155,6 @@ struct RVRoutingNet
   mutable std::optional<GTLRectInt> _polyset_rect;
   mutable std::vector<GTLRectInt> _deferred_rects;
 };
-
-class DRCShape;
 
 struct RVLayerData
 {

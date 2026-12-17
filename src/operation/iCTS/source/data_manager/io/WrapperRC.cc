@@ -25,15 +25,16 @@
 #include <cstddef>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Logger.hh"
 #include "Wrapper.hh"
 #include "CtsDesignSource.hh"
 #include "config/Config.hh"
-#include "wire/ClockRouteSegmentRC.hh"
-#include "wire/ClockWireGeometry.hh"
+#include "routing/ClockRouteSegmentRC.hh"
 
 namespace icts {
 namespace {
@@ -221,35 +222,7 @@ auto Wrapper::queryConfiguredClockRouteSegmentRc(const Config& config) const -> 
       .dbu_per_um = *dbu_per_um,
       .resistance_per_um_ohm = queryRequiredWireResistance(routing_layer, 1.0, wire_width_um),
       .capacitance_per_um_pf = queryRequiredWireCapacitance(routing_layer, 1.0, wire_width_um),
-      .timing_capacitance_per_um_pf = queryRequiredClockTimingWireCapacitanceProfile(routing_layer, 1.0, wire_width_um).timing_effective_cap_pf,
   };
-}
-
-auto Wrapper::queryConfiguredClockRouteSegmentRcAffine(const Config& config, const ClockWireTechnology* technology) const -> ClockRouteSegmentRc
-{
-  auto rc = queryConfiguredClockRouteSegmentRc(config);
-  const auto routing_layer = requireRoutingLayer(config);
-  auto* layer = queryRoutingLayer(_idb_layout, routing_layer, "capacitance");
-  const double width_um = resolveWidthUm(_idb_layout, layer, resolveWireWidth(config));
-  // LEF perimeter capacitance is 2 * edge_cap * (length + width).
-  // Only its length term scales with a branch; its width term occurs once.
-  const double edge_capacitance = requireDefinedLayerCapacitance(layer->get_edge_capacitance(), layer, "EDGECAPACITANCE", _lef_capacitance_warning_log);
-  rc.capacitance_end_pf = 2.0 * edge_capacitance * width_um;
-  rc.capacitance_per_um_pf -= rc.capacitance_end_pf;
-  // The driver load is the coupled (late) corner that FastSTA balances against:
-  // the lateral (edge) share switches against an opposing neighbor and counts
-  // twice. Legality and distributed wire delay keep the grounded LEF value.
-  rc.timing_capacitance_end_pf = 2.0 * rc.capacitance_end_pf;
-  rc.timing_capacitance_per_um_pf = rc.capacitance_per_um_pf + 2.0 * edge_capacitance;
-  const auto index = static_cast<std::size_t>(routing_layer - 1);
-  if (!technology)
-    rc.access_stack_pf = accessStack(_idb_layout, routing_layer, rc.dbu_per_um);
-  if (technology != nullptr && index < technology->layers.size()) {
-    rc.configured_width_um = resolveWireWidth(config);
-    rc.coupling_layer = DescribeClockWireCoupling(*technology, index);
-    rc.metal_width_um = static_cast<double>(std::llround(ClockWireWidthDbu(*technology, index, rc.configured_width_um))) / technology->dbu_per_um;
-  }
-  return rc;
 }
 
 }  // namespace icts

@@ -114,6 +114,7 @@ class ClockDAG
   auto get_issues() const -> const std::vector<ClockGraphIssue>& { return _issues; }
   auto primaryIssue() const -> const ClockGraphIssue* { return _issues.empty() ? nullptr : &_issues.front(); }
 
+  auto hasCycle(const Clock* clock) const -> bool;
   auto topologicalPins(const Clock* clock) const -> std::vector<Pin*>;
   auto reachablePins(const Clock* clock) const -> std::vector<Pin*>;
   auto reachablePinsFrom(const Clock* clock, Pin* start_pin) const -> std::vector<Pin*>;
@@ -144,6 +145,8 @@ class ClockDAG
     std::vector<Pin*> topological_pins;
     BuildWorkStats build_work;
   };
+
+  auto graphForClock(const Clock* clock) const -> const ClockGraph*;
 
  private:
   auto findGraph(const Clock* clock) const -> const ClockGraph*;

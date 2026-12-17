@@ -16,12 +16,7 @@
 // ***************************************************************************************
 #pragma once
 
-#include <array>
-#include <bit>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
-#include <type_traits>
+#include <boost/container/flat_map.hpp>
 
 #include "Direction.hpp"
 #include "LayerCoord.hpp"
@@ -44,62 +39,35 @@ enum class PANodeState
 class PANode : public LayerCoord
 {
  public:
+  using OrientNetSet = boost::container::flat_set<std::pair<Orientation, int32_t>>;
+  using OrientNetCountMap = boost::container::flat_map<std::pair<Orientation, int32_t>, int32_t>;
+
   static constexpr std::array<Orientation, 6> kOrientationList
       = {Orientation::kEast, Orientation::kWest, Orientation::kSouth, Orientation::kNorth, Orientation::kAbove, Orientation::kBelow};
 
-  static_assert(static_cast<size_t>(Orientation::kEast) == 1);
-  static_assert(static_cast<size_t>(Orientation::kWest) == 2);
-  static_assert(static_cast<size_t>(Orientation::kSouth) == 3);
-  static_assert(static_cast<size_t>(Orientation::kNorth) == 4);
-  static_assert(static_cast<size_t>(Orientation::kAbove) == 5);
-  static_assert(static_cast<size_t>(Orientation::kBelow) == 6);
-  static constexpr size_t getOrientationIdx(Orientation orientation) { return static_cast<size_t>(orientation) - 1; }
-  static constexpr uint8_t getOrientationBit(Orientation orientation) { return uint8_t{1} << getOrientationIdx(orientation); }
-
   PANode() = default;
   ~PANode() = default;
-  void reset(int32_t x, int32_t y, int32_t layer_idx)
-  {
-    set_x(x);
-    set_y(y);
-    set_layer_idx(layer_idx);
-    _neighbor_mask = 0;
-    _fixed_rect_net_state.fill(kNoOrientNetIdx);
-    _routed_rect_net_state.fill(kNoOrientNetIdx);
-    _routed_rect_single_count.fill(0);
-    _orient_violation_number_list.fill(0);
-    _state = PANodeState::kNone;
-    _is_target = false;
-    _parent_node = nullptr;
-    _parent_via_master_idx = ViaMasterIdx();
-    _known_cost = 0.0;
-    _estimated_cost = 0.0;
-    _open_queue_idx = -1;
-  }
-  int32_t get_neighbor_node_num() const
-  {
-    static constexpr std::array<uint8_t, 64> kPopcount64 = []() {
-      std::array<uint8_t, 64> table{};
-      for (uint32_t mask = 0; mask < 64; ++mask) {
-        table[mask] = static_cast<uint8_t>(std::popcount(mask));
-      }
-      return table;
-    }();
-    return kPopcount64[_neighbor_mask & 63U];
-  }
-  bool hasNeighbor(Orientation orientation) const { return (_neighbor_mask & getOrientationBit(orientation)) != 0; }
-  void set_neighbor_mask(uint8_t mask) { _neighbor_mask = mask; }
+  // getter
+  const OrientNetSet& get_orient_fixed_rect_set() const { return _orient_fixed_rect_set; }
+  const OrientNetCountMap& get_orient_routed_rect_map() const { return _orient_routed_rect_map; }
+  int32_t get_neighbor_node_num() const { return _neighbor_node_num; }
   int32_t getViolationNumber(Orientation orientation) const { return _orient_violation_number_list[getOrientationIdx(orientation)]; }
-  void addViolationNumber(Orientation orientation)
+  // function
+  PANode* getNeighborNode(Orientation orientation) const { return _neighbor_node_list[getOrientationIdx(orientation)]; }
+  void setNeighborNode(Orientation orientation, PANode* neighbor_node)
   {
-    uint16_t& count = _orient_violation_number_list[getOrientationIdx(orientation)];
-    if (count < std::numeric_limits<uint16_t>::max()) {
-      ++count;
+    PANode*& curr_neighbor_node = _neighbor_node_list[getOrientationIdx(orientation)];
+    if (curr_neighbor_node == nullptr && neighbor_node != nullptr) {
+      _neighbor_node_num++;
+    } else if (curr_neighbor_node != nullptr && neighbor_node == nullptr) {
+      _neighbor_node_num--;
     }
+    curr_neighbor_node = neighbor_node;
   }
+  void addViolationNumber(Orientation orientation) { _orient_violation_number_list[getOrientationIdx(orientation)]++; }
   bool hasViolation() const
   {
-    for (uint16_t violation_number : _orient_violation_number_list) {
+    for (int32_t violation_number : _orient_violation_number_list) {
       if (violation_number != 0) {
         return true;
       }
@@ -122,6 +90,41 @@ class PANode : public LayerCoord
     }
     return cost;
   }
+  void addFixedRectNet(Orientation orientation, int32_t net_idx) { addOrientNet(_orient_fixed_rect_set, _fixed_rect_net_state, orientation, net_idx); }
+  void addRoutedRectNet(Orientation orientation, int32_t net_idx)
+  {
+    auto [iter, inserted] = _orient_routed_rect_map.emplace(std::make_pair(orientation, net_idx), 1);
+    if (!inserted) {
+      iter->second++;
+      return;
+    }
+    int32_t& net_state = _routed_rect_net_state[getOrientationIdx(orientation)];
+    net_state = (net_state == kNoOrientNetIdx) ? net_idx : kManyOrientNetIdx;
+  }
+  void delFixedRectNet(Orientation orientation, int32_t net_idx) { delOrientNet(_orient_fixed_rect_set, _fixed_rect_net_state, orientation, net_idx); }
+  void delRoutedRectNet(Orientation orientation, int32_t net_idx)
+  {
+    auto iter = _orient_routed_rect_map.find({orientation, net_idx});
+    if (iter == _orient_routed_rect_map.end()) {
+      RTLOG.error(Loc::current(), "The PA node has no routed contribution to remove!");
+    }
+    if (--iter->second > 0) {
+      return;
+    }
+    _orient_routed_rect_map.erase(iter);
+    int32_t& net_state = _routed_rect_net_state[getOrientationIdx(orientation)];
+    if (net_state != kManyOrientNetIdx) {
+      net_state = kNoOrientNetIdx;
+      return;
+    }
+    iter = _orient_routed_rect_map.lower_bound({orientation, std::numeric_limits<int32_t>::min()});
+    if (iter == _orient_routed_rect_map.end() || iter->first.first != orientation) {
+      net_state = kNoOrientNetIdx;
+      return;
+    }
+    auto next_iter = std::next(iter);
+    net_state = (next_iter == _orient_routed_rect_map.end() || next_iter->first.first != orientation) ? iter->first.second : kManyOrientNetIdx;
+  }
   bool hasFixedRectOrient(Orientation orientation) const { return _fixed_rect_net_state[getOrientationIdx(orientation)] != kNoOrientNetIdx; }
 #if 1  // astar
   // single path
@@ -130,14 +133,12 @@ class PANode : public LayerCoord
   ViaMasterIdx& get_parent_via_master_idx() { return _parent_via_master_idx; }
   double get_known_cost() const { return _known_cost; }
   double get_estimated_cost() const { return _estimated_cost; }
-  bool get_is_target() const { return _is_target; }
   int32_t get_open_queue_idx() const { return _open_queue_idx; }
   void set_state(PANodeState state) { _state = state; }
   void set_parent_node(PANode* parent_node) { _parent_node = parent_node; }
   void set_parent_via_master_idx(const ViaMasterIdx& parent_via_master_idx) { _parent_via_master_idx = parent_via_master_idx; }
   void set_known_cost(const double known_cost) { _known_cost = known_cost; }
   void set_estimated_cost(const double estimated_cost) { _estimated_cost = estimated_cost; }
-  void set_is_target(bool is_target) { _is_target = is_target; }
   void set_open_queue_idx(int32_t open_queue_idx) { _open_queue_idx = open_queue_idx; }
   // function
   bool isNone() { return _state == PANodeState::kNone; }
@@ -147,32 +148,70 @@ class PANode : public LayerCoord
 #endif
 
  private:
-  friend class PABox;
-
   static constexpr int32_t kNoOrientNetIdx = std::numeric_limits<int32_t>::min();
   static constexpr int32_t kManyOrientNetIdx = kNoOrientNetIdx + 1;
+  static constexpr size_t getOrientationIdx(Orientation orientation) { return static_cast<size_t>(orientation) - 1; }
+  static void addOrientNet(OrientNetSet& orient_net_set, std::array<int32_t, 6>& orient_net_state_list, Orientation orientation, int32_t net_idx)
+  {
+    if (orient_net_state_list[getOrientationIdx(orientation)] == net_idx) {
+      return;
+    }
+    if (!orient_net_set.insert({orientation, net_idx}).second) {
+      return;
+    }
+    int32_t& orient_net_state = orient_net_state_list[getOrientationIdx(orientation)];
+    if (orient_net_state == kNoOrientNetIdx) {
+      orient_net_state = net_idx;
+    } else if (orient_net_state != net_idx) {
+      orient_net_state = kManyOrientNetIdx;
+    }
+  }
+  static void delOrientNet(OrientNetSet& orient_net_set, std::array<int32_t, 6>& orient_net_state_list, Orientation orientation, int32_t net_idx)
+  {
+    if (orient_net_set.erase({orientation, net_idx}) == 0) {
+      return;
+    }
+    int32_t& orient_net_state = orient_net_state_list[getOrientationIdx(orientation)];
+    if (orient_net_state != kManyOrientNetIdx) {
+      orient_net_state = kNoOrientNetIdx;
+      return;
+    }
+    auto iter = orient_net_set.lower_bound({orientation, std::numeric_limits<int32_t>::min()});
+    if (iter == orient_net_set.end() || iter->first != orientation) {
+      orient_net_state = kNoOrientNetIdx;
+      return;
+    }
+    auto next_iter = iter;
+    ++next_iter;
+    orient_net_state = (next_iter == orient_net_set.end() || next_iter->first != orientation) ? iter->second : kManyOrientNetIdx;
+  }
   static double getOrientNetCost(const std::array<int32_t, 6>& orient_net_state_list, int32_t net_idx, Orientation orientation, double unit)
   {
     int32_t orient_net_state = orient_net_state_list[getOrientationIdx(orientation)];
     return (orient_net_state == kNoOrientNetIdx || orient_net_state == net_idx) ? 0 : unit;
   }
 
-  int32_t _open_queue_idx = -1;
+  std::array<PANode*, 6> _neighbor_node_list{};
+  int32_t _neighbor_node_num = 0;
+  // obstacle & pin_shape
+  OrientNetSet _orient_fixed_rect_set;
+  std::array<int32_t, 6> _fixed_rect_net_state = {kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx};
+  // net_result
+  // Dynamic shape contributions must survive removal of overlapping shapes of the same net.
+  OrientNetCountMap _orient_routed_rect_map;
+  std::array<int32_t, 6> _routed_rect_net_state = {kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx};
+  // violation
+  std::array<int32_t, 6> _orient_violation_number_list{};
+#if 1  // astar
+  // single path
+  PANodeState _state = PANodeState::kNone;
   PANode* _parent_node = nullptr;
+  ViaMasterIdx _parent_via_master_idx;
   double _known_cost = 0.0;  // include curr
   double _estimated_cost = 0.0;
-  std::array<int32_t, 6> _fixed_rect_net_state = {kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx};
-  std::array<int32_t, 6> _routed_rect_net_state = {kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx, kNoOrientNetIdx};
-  std::array<uint16_t, 6> _routed_rect_single_count{};
-  std::array<uint16_t, 6> _orient_violation_number_list{};
-  ViaMasterIdx _parent_via_master_idx;
-  PANodeState _state = PANodeState::kNone;
-  uint8_t _neighbor_mask = 0;
-  bool _is_target = false;
+  int32_t _open_queue_idx = -1;
+#endif
 };
-
-static_assert(std::is_trivially_destructible_v<PANode>);
-static_assert(sizeof(PANode) <= 136);
 
 #if 1  // astar
 struct CmpPANodeCost

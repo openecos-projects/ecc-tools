@@ -57,7 +57,8 @@ bool TimingStateQuery::shouldStopDataPropagation(Arc& arc)
   return true;
 }
 
-std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, const TimingPathState& source_path_state, AnalysisType analysis_type)
+std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, const TimingPathState& source_path_state, AnalysisType analysis_type,
+                                                                    TransType output_trans_type, double data_arc_delay)
 {
   const double source_arrival = source_path_state.get_arrival();
   if (arc.get_type() != ArcType::kCell || !arc.libertyArcId()) {
@@ -111,21 +112,49 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
   } else {
     launch_edge = source_path_state.get_launch_clock_trans_type() == TransType::kFall ? clk.get_fall_edge() : clk.get_rise_edge();
   }
+  if (!std::isfinite(period) || period <= 0.0 || !std::isfinite(launch_edge) || !std::isfinite(source_arrival)) {
+    return source_arrival;
+  }
 
   constexpr double kLatchOpeningEpsilon = 1e-12;
   const ClockState& clock_state = state_it->second;
   std::optional<double> earliest_open;
-  auto consider_edge = [&](TransType src_trans, double arrival_offset) {
+  std::size_t opening_index = 0;
+  bool transparent = false;
+  bool missing_closing = false;
+  const auto close_local_trans = open_local_trans == TransType::kRise ? TransType::kFall : TransType::kRise;
+  auto consider_edge = [&](TransType src_trans, double arrival_offset, std::optional<double> closing_offset) {
+    if (!std::isfinite(arrival_offset)) {
+      return;
+    }
+    missing_closing |= !closing_offset || !std::isfinite(*closing_offset);
     const std::size_t first = src_trans == TransType::kFall ? 1 : 0;
     const std::size_t count = clk.edgeCount();
     for (std::size_t index = first; index < count; index += 2) {
       double edge = clk.edge(index).time;
-      if (std::isfinite(edge) && std::isfinite(launch_edge) && std::isfinite(period) && period > 0.0 && edge + kLatchOpeningEpsilon < launch_edge) {
+      if (!std::isfinite(edge)) {
+        continue;
+      }
+      if (closing_offset && std::isfinite(*closing_offset)) {
+        // Pair adjacent source edges before adding their distinct local latencies.
+        // A late closing edge can keep the preceding window open for early data.
+        double close = clk.edge((index + 1) % count).time;
+        if (close <= edge) {
+          close += period;
+        }
+        const double open = edge + arrival_offset;
+        close += *closing_offset;
+        const double cycle = std::floor((source_arrival - open + kLatchOpeningEpsilon) / period);
+        transparent |= source_arrival + kLatchOpeningEpsilon >= open + cycle * period && source_arrival < close + cycle * period - kLatchOpeningEpsilon;
+      }
+      // Keep the launch-cycle anchor: late paths must not be folded into a later cycle.
+      if (edge + kLatchOpeningEpsilon < launch_edge) {
         edge += std::ceil((launch_edge - edge - kLatchOpeningEpsilon) / period) * period;
       }
       const double candidate = edge + arrival_offset;
       if (std::isfinite(candidate) && (!earliest_open || candidate < *earliest_open)) {
         earliest_open = candidate;
+        opening_index = index;
       }
     }
   };
@@ -134,19 +163,59 @@ std::optional<double> TimingStateQuery::resolveDataArcLaunchArrival(Arc& arc, co
     if (!wave.arrival(analysis_type, open_local_trans).has_value()) {
       continue;
     }
-    consider_edge(src_trans, getClockArrival(enable, source_clock, analysis_type, open_local_trans, src_trans));
+    const auto close_source = src_trans == TransType::kRise ? TransType::kFall : TransType::kRise;
+    const auto* close_wave = clock_state.waveform(close_source);
+    std::optional<double> closing_offset;
+    if (close_wave && close_wave->arrival(AnalysisType::kMax, close_local_trans)) {
+      closing_offset = getClockArrival(enable, source_clock, AnalysisType::kMax, close_local_trans, close_source);
+    }
+    consider_edge(src_trans, getClockArrival(enable, source_clock, analysis_type, open_local_trans, src_trans), closing_offset);
   }
   if (!earliest_open) {
     if (const auto direct_arrival = clock_state.arrival(analysis_type, open_local_trans)) {
-      consider_edge(open_local_trans, *direct_arrival);
+      consider_edge(open_local_trans, *direct_arrival, clock_state.arrival(AnalysisType::kMax, close_local_trans));
     }
   }
-  if (!earliest_open || source_arrival + kLatchOpeningEpsilon >= *earliest_open) {
+  if (!earliest_open || missing_closing || transparent || source_arrival + kLatchOpeningEpsilon >= *earliest_open) {
     return source_arrival;
   }
-  const bool has_seeded_clock_to_q = instance.get_is_sequential() && !instance.get_output_pin_name().empty() && point_it->second.get_is_clock_point()
-                                     && (instance.get_clock_to_q_arc().get_is_clock_arc() || !instance.get_clock_to_q_arc().get_timing_arc_list().empty());
-  if (has_seeded_clock_to_q) {
+
+  // Only an actual seeded clock launch and an enabled, evaluated clock-to-Q arc
+  // can replace this data path. Cell metadata alone does not establish either.
+  bool seeded = false;
+  if (hasPathState(point_it->second, analysis_type, PathSourceType::kRegister, open_local_trans)) {
+    const auto& states = getPathStateMap(point_it->second, analysis_type, PathSourceType::kRegister, open_local_trans);
+    for (const auto& [tag, state] : states) {
+      const auto index = state.get_launch_clock_edge_index().value_or(state.get_launch_clock_trans_type() == TransType::kFall ? 1 : 0);
+      if (state.get_clock_name() == source_clock && index == opening_index && state.get_predecessor().empty() && std::isfinite(state.get_arrival())) {
+        seeded = true;
+        break;
+      }
+    }
+  }
+  std::optional<double> clock_to_q_delay;
+  const auto outgoing = _database.graph().outgoingArcs().find(enable);
+  if (seeded && _database.graph().simValues().allowsTransition(enable, open_local_trans) && outgoing != _database.graph().outgoingArcs().end()) {
+    for (const auto index : outgoing->second) {
+      auto& clock_arc = _database.graph().arcs()[index];
+      if (!clock_arc.get_is_clock_arc() || isDisableArc(clock_arc) || clock_arc.get_sink_pin() != arc.get_sink_pin()) {
+        continue;
+      }
+      const auto outputs = getOutputTransTypeList(clock_arc, analysis_type, open_local_trans);
+      if (std::find(outputs.begin(), outputs.end(), output_trans_type) == outputs.end()) {
+        continue;
+      }
+      const double delay = getDataArcDelay(clock_arc, analysis_type, open_local_trans, output_trans_type);
+      if (std::isfinite(delay) && (!clock_to_q_delay || isBetterArrival(delay, *clock_to_q_delay, analysis_type))) {
+        clock_to_q_delay = delay;
+      }
+    }
+  }
+  if (clock_to_q_delay) {
+    // Negative borrowing: an early D can still produce the later Q candidate.
+    if (source_arrival + data_arc_delay > *earliest_open + *clock_to_q_delay + kLatchOpeningEpsilon) {
+      return source_arrival;
+    }
     return std::nullopt;
   }
   return *earliest_open;

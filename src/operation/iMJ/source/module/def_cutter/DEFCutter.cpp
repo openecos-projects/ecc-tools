@@ -16,10 +16,7 @@
 // ***************************************************************************************
 #include "DEFCutter.hpp"
 
-#include <boost/polygon/polygon.hpp>
-
 #include "DataManager.hpp"
-#include "IdbNetAttributes.hpp"
 #include "MJInterface.hpp"
 #include "Utility.hpp"
 
@@ -158,8 +155,6 @@ void DEFCutter::selectObjectList(std::vector<DCObject>& object_list, DCRect& bou
 
 void DEFCutter::cutNetList(DCModel& dc_model)
 {
-  auto* design = dmInst->get_idb_design();
-  std::map<std::string, idb::IdbConnectType> retained_rails;
   for (DCNet& net : dc_model.get_net_list()) {
     for (DCConnection& connection : net.get_connection_list()) {
       std::vector<DCObject>& objects = connection.get_is_io() ? dc_model.get_io_pin_list() : dc_model.get_instance_list();
@@ -188,11 +183,9 @@ void DEFCutter::cutNetList(DCModel& dc_model)
               continue;
             }
             DCRoute metal;
-            metal.set_special_wire(route.is_special_wire());
             metal.set_wire_idx(route.get_wire_idx());
             metal.set_segment_idx(route.get_segment_idx());
             metal.set_layer_name(shape.get_layer_name());
-            metal.set_mask(shape.get_mask());
             metal.set_rect(rect);
             metal.set_retained(true);
             via_metal_list.push_back(metal);
@@ -202,7 +195,6 @@ void DEFCutter::cutNetList(DCModel& dc_model)
         }
       } else {
         DCRect input_rect = route.get_rect();
-        route.set_clipped(!dc_model.get_die().contains(input_rect));
         route.set_rect(route.get_rect().intersect(dc_model.get_die()));
         route.set_retained(route.get_rect().isValid());
         if (route.get_retained()) {
@@ -212,22 +204,6 @@ void DEFCutter::cutNetList(DCModel& dc_model)
       net.set_retained(net.get_retained() || route.get_retained());
     }
     net.get_route_list().insert(net.get_route_list().end(), via_metal_list.begin(), via_metal_list.end());
-    if (net.get_retained() && net.get_is_special() && net.get_is_pg()) {
-      auto* rail = design->get_special_net_list()->get_net_list()[net.get_source_idx()];
-      retained_rails.emplace(net.get_name(), rail->get_connect_type());
-    }
-  }
-  // A NETS supply declaration may own no pins or metal of its own. Keep it
-  // with the matching physical rail, even when NETS was visited first.
-  for (DCNet& net : dc_model.get_net_list()) {
-    if (net.get_is_special() || !net.get_is_pg() || net.get_retained()) {
-      continue;
-    }
-    auto* logical = design->get_net_list()->get_net_list()[net.get_source_idx()];
-    auto rail = retained_rails.find(net.get_name());
-    if (logical->has_regular_def_section() && rail != retained_rails.end() && rail->second == logical->get_connect_type()) {
-      net.set_retained(true);
-    }
   }
 }
 

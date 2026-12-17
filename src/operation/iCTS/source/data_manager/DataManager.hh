@@ -40,7 +40,7 @@
 #include "design/Design.hh"
 #include "io/CtsDesignSource.hh"
 #include "io/Wrapper.hh"
-#include "summary/StageSummary.hh"
+#include "stage/StageSummary.hh"
 
 namespace icts {
 
@@ -76,6 +76,7 @@ enum class CTSRunState
   kEmpty,
   kInputReady,
   kSynthesisCommitted,
+  kOptimizationCommitted,
   kInstantiationCommitted,
   kEvaluationCommitted,
   kFailed
@@ -92,14 +93,12 @@ class DataManager final
 
   static void initInst();
   static auto getInst() -> DataManager&;
-  static auto hasInst() -> bool { return _instance != nullptr; }
   static void destroyInst();
 
   auto setDesignSource(std::shared_ptr<CtsDesignSource> source) -> void;
 
   auto input(const DataManagerInput& input) -> DataManagerStatus;
   void reset();
-  void markFailed() { _state = CTSRunState::kFailed; }
 
   auto getState() const -> CTSRunState { return _state; }
   auto isInputReady() const -> bool { return _state >= CTSRunState::kInputReady && _state != CTSRunState::kFailed; }
@@ -114,28 +113,26 @@ class DataManager final
   auto getWrapper() const -> const Wrapper& { return _wrapper; }
   auto getFastSTA() -> FastSTA& { return _fast_sta; }
   auto getFastSTA() const -> const FastSTA& { return _fast_sta; }
-  auto getTimingConstraints() const -> const SdcClockData& { return _timing_constraints; }
   auto getClockLayout() -> ClockLayout& { return _clock_layout; }
   auto getClockLayout() const -> const ClockLayout& { return _clock_layout; }
 
+  auto getClockTimingContext(std::string_view clock_name) const -> std::optional<FastStaContextId>;
   auto getClockTimingContext(std::string_view clock_name, std::string_view clock_net_name) const -> std::optional<FastStaContextId>;
   auto getUnclockedTimingContext() const -> std::optional<FastStaContextId> { return _timing_contexts.unclocked; }
-  // Temporary clock-only analysis of a physical proposal. It may reject work
-  // before complete logic propagation; it is never a publication authority.
-  auto buildClockProposalContext(const Design& design, const ClockLayout& clock_layout, std::size_t clock_index,
-                                 std::optional<FastStaContextId> prepared_context = std::nullopt, bool require_power = true) -> FastStaBuildResult;
-  auto buildClockProposalBatch(const Design& design, const ClockLayout& clock_layout, std::optional<FastStaContextId> prepared_context = std::nullopt,
-                               bool require_power = false, const std::unordered_set<std::string>* dirty_nets = nullptr) -> FastStaClockProposalBatch;
+  auto beginOptimizationTiming(const Design& design, const ClockLayout& clock_layout) -> DataManagerStatus;
+  auto updateOptimizationTiming(const std::vector<FastStaInstanceMasterChange>& changes) -> DataManagerStatus;
+  auto buildClockSizingContext(const Design& design, const ClockLayout& clock_layout, std::size_t clock_index) -> FastStaBuildResult;
+  auto getOptimizationTimingContext(std::string_view clock_name) const -> std::optional<FastStaContextId>;
+  auto getOptimizationTimingContext(std::string_view clock_name, std::string_view clock_net_name) const -> std::optional<FastStaContextId>;
+  void discardOptimizationTiming();
 
-  auto commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary, bool verify_clock_electrical = false,
-                       ScopedFastStaContext* reusable_routes = nullptr, OptimizationSummary* optimization = nullptr, bool reject_electrical_regression = false,
-                       ScopedFastStaContext* verified_timing = nullptr) -> DataManagerStatus;
+  auto commitSynthesis(std::unique_ptr<Design> design, ClockLayout clock_layout, const SynthesisTraceSummary& summary) -> DataManagerStatus;
+  auto commitOptimization(std::unique_ptr<Design> design, ClockLayout clock_layout, const OptimizationSummary& summary) -> DataManagerStatus;
   auto commitInstantiation(const InstantiationSummary& summary) -> DataManagerStatus;
   auto commitEvaluation(EvaluationState state) -> DataManagerStatus;
 
   auto getSynthesisSummary() const -> const SynthesisTraceSummary& { return _synthesis_summary; }
   auto getOptimizationSummary() const -> const OptimizationSummary& { return _optimization_summary; }
-  void setOptimizationSummary(OptimizationSummary summary) { _optimization_summary = std::move(summary); }
   auto getInstantiationSummary() const -> const InstantiationSummary& { return _instantiation_summary; }
   auto getEvaluationState() const -> const EvaluationState& { return _evaluation_state; }
   auto hasCommittedEvaluation() const -> bool;
@@ -150,7 +147,6 @@ class DataManager final
 
  private:
   friend struct std::default_delete<DataManager>;
-  friend struct DataManagerTestAccess;
 
   ~DataManager() = default;
 
@@ -165,10 +161,11 @@ class DataManager final
   auto readClockData() -> DataManagerStatus;
   auto initializeTiming() -> DataManagerStatus;
   auto buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts) -> DataManagerStatus;
-  auto prepareTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts, ScopedFastStaContext* reusable_routes = nullptr,
-                             ScopedFastStaContext* verified_timing = nullptr) -> DataManagerStatus;
-  auto commitPreparedTimingContexts(TimingContextSet& contexts) -> DataManagerStatus;
+  auto synchronizeTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts) -> DataManagerStatus;
+  auto timingContextsMatchDesign(const TimingContextSet& contexts, const Design& design, const ClockLayout& layout) const -> bool;
+  auto pendingTimingContextsValid(bool require_power) const -> bool;
   auto releaseTimingContexts(TimingContextSet& contexts) -> void;
+  static auto findTimingContext(const TimingContextSet& contexts, std::string_view clock_name) -> std::optional<FastStaContextId>;
   auto replaceCommittedDesign(std::unique_ptr<Design> design, ClockLayout clock_layout, TimingContextSet contexts) -> void;
   static auto okStatus(std::string message) -> DataManagerStatus;
   static auto failureStatus(DataManagerStatusCode code, std::string message) -> DataManagerStatus;
@@ -180,6 +177,7 @@ class DataManager final
   FastSTA _fast_sta;
   SdcClockData _timing_constraints;
   TimingContextSet _timing_contexts;
+  TimingContextSet _optimization_timing_contexts;
   ClockLayout _clock_layout;
   SynthesisTraceSummary _synthesis_summary;
   OptimizationSummary _optimization_summary;

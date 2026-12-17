@@ -662,14 +662,15 @@ void RuleValidator::buildRVClusterList(RVModel& rv_model, RVModel* previous, con
     for (size_t idx = 0; idx < rv_cluster_list.size(); ++idx) {
       rv_cluster_list[idx].set_shared_env_shapes(old_clusters[idx].get_shared_env_shapes());
     }
-  };
-  if (!env_bins) {
-    bin(env, [](RVCluster& cluster) -> auto& { return cluster.get_mutable_env_shape_list(); });
   }
-  bin(result, [](RVCluster& cluster) -> auto& { return cluster.get_drc_result_shape_list(); });
   for (RVCluster& rv_cluster : rv_cluster_list) {
     rv_cluster.set_drc_check_type_set(&rv_model.get_drc_check_type_set());
     rv_cluster.set_drc_check_region_list(&rv_model.get_drc_check_region_list());
+  }
+  for (DRCShape& drc_result_shape : rv_model.get_drc_result_shape_list()) {
+    if (drc_result_shape.get_net_idx() < 0) {
+      DRCLOG.error(Loc::current(), "The drc_result_shape_list exist idx < 0!");
+    }
   }
 }
 
@@ -1095,15 +1096,11 @@ bool RuleValidator::needVerifying(RVCluster& rv_cluster, ViolationType violation
 
   std::set<ViolationType>* drc_check_type_set = rv_cluster.get_drc_check_type_set();
 
-  if (!drc_check_type_set->empty() && !drc_check_type_set->contains(violation_type)) {
-    return false;
+  if (drc_check_type_set->empty()) {
+    return DRCUTIL.exist(exist_rule_set, violation_type);
+  } else {
+    return (DRCUTIL.exist(*drc_check_type_set, violation_type) && DRCUTIL.exist(exist_rule_set, violation_type));
   }
-  if (exist_rule_set.contains(violation_type)) {
-    return true;
-  }
-  // An NDR may be the only spacing rule in a minimal technology.
-  return violation_type == ViolationType::kParallelRunLengthSpacing
-         && std::ranges::any_of(rv_cluster.get_layer_data(), [](const auto& layer) { return !layer.second.ndr_shapes.empty(); });
 }
 
 void RuleValidator::processRVCluster(RVCluster& rv_cluster)

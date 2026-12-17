@@ -22,8 +22,10 @@ ProcessResult<LayerMetalShapes> collectLayoutMetal(LayoutData& layout, double sc
     for (auto& pin : net.get_pin_list())
       for (const auto& shape : pin.get_layer_shape_list())
         append(shape.get_layer_idx(), shape.get_shape());
-    for (const auto& via : net.get_via_list())
-      via.for_each_enclosure([&](const LayerShape& shape) { append(shape.get_layer_idx(), shape.get_shape()); });
+    for (auto& via : net.get_via_list()) {
+      for (const auto* shape : {&via.get_bottom_layer_shape(), &via.get_top_layer_shape()})
+        append(shape->get_layer_idx(), shape->get_shape());
+    }
   };
   for (auto& net : layout.get_net_list())
     append_net(net);

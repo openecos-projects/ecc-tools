@@ -29,275 +29,49 @@
 
 #include "DataManager.hpp"
 #include "DieBuilder.hpp"
-#include "FPInterface.hpp"
 #include "IOCellPlacer.hpp"
 #include "Logger.hpp"
 #include "Monitor.hpp"
+#include "Utility.hpp"
 
 namespace ifp {
 
 namespace {
 
-struct EdgeAxis
+struct InputPinPlacement
 {
-  const char* name;
-  bool vertical;
-  bool increasing;
-  int64_t along_low;
-  int64_t along_high;
-  int64_t low;
-  int64_t high;
-};
-
-struct PinShape
-{
-  IOPin* pin;
-  std::string layer;
-  PlanarRect rect;
-  int32_t x;
-  int32_t y;
-  int32_t spacing;
-};
-
-struct PinTracks
-{
-  EdgeAxis axis;
-  std::string layer;
-  int32_t width;
-  int32_t depth;
-  int32_t spacing;
-  int64_t pitch;
-  int64_t first;
-  int64_t last;
-  int64_t stride;
-  int64_t count = 0;
-  int64_t capacity() const { return last < first ? 0 : (last - first) / stride + 1; }
-
-  PinShape shape(IOPin& pin, int64_t along) const
-  {
-    if (along < first || along > last || (along - first) % pitch != 0) {
-      FPLOG.error(Loc::current(), "IO pin '", pin.get_name(), "' is outside the legal tracks on ", axis.name, ".");
-    }
-    const int32_t a = along - width / 2;
-    const int32_t b = axis.increasing ? axis.low : axis.high - depth;
-    const int32_t center = axis.increasing ? axis.low + depth / 2 : axis.high - depth / 2;
-    const int32_t coord = along;
-    if (axis.vertical) {
-      return {&pin, layer, {b, a, b + depth, a + width}, center, coord, spacing};
-    }
-    return {&pin, layer, {a, b, a + width, b + depth}, coord, center, spacing};
-  }
-};
-
-int32_t trackPitch(const RoutingLayer& layer)
-{
-  const auto pitch = layer.get_prefer_direction() == Direction::kHorizontal ? layer.get_pitch_y() : layer.get_pitch_x();
-  return pitch > 0 ? pitch : layer.get_prefer_track_pitch();
-}
-
-int64_t snapTrack(int64_t value, const RoutingLayer& layer, bool up)
-{
-  const int64_t pitch = trackPitch(layer);
-  const auto offset = layer.get_prefer_direction() == Direction::kHorizontal ? layer.get_offset_y() : layer.get_offset_x();
-  const auto origin = offset < 0 ? std::max(layer.get_prefer_track_offset(), 0) : offset;
-  const int64_t mod = ((value - origin) % pitch + pitch) % pitch;
-  return value - mod + (up && mod ? pitch : 0);
-}
-
-PinTracks makeTracks(const EdgeAxis& axis, const RoutingLayer& layer, const RoutingLayer& access, bool from_file)
-{
-  const int32_t width = layer.get_min_width();
-  const int64_t pitch = trackPitch(layer);
-  const int64_t half = (int64_t{width} + 1) / 2;
-  const int64_t min_depth = (int64_t{layer.get_min_area()} + width - 1) / width;
-  const int64_t distance = std::max(half, min_depth - half);
-  const auto boundary = axis.increasing ? axis.low : axis.high;
-  const auto track = snapTrack(boundary + (axis.increasing ? distance : -distance), access, axis.increasing);
-  const int64_t depth = std::abs(track - boundary) + half;
-  if (depth > INT32_MAX || depth > axis.high - axis.low) {
-    FPLOG.error(Loc::current(), "Cannot fit IO pin depth on ", axis.name, " for layer '", layer.get_name(), "'.");
-  }
-  const int32_t spacing = std::max(layer.get_spacing(), FPI.getRoutingLayerSpacing(layer.get_name(), width, depth));
-  const int64_t stride = (int64_t{width} + spacing + pitch - 1) / pitch * pitch;
-  const auto& die = FPDM.getDatabase().get_die();
-  const int64_t guard = from_file ? 0 : trackPitch(access);
-  const int64_t lo = std::max(axis.along_low, (axis.vertical ? die.get_ll_y() : die.get_ll_x()) + guard);
-  const int64_t hi = std::min(axis.along_high, (axis.vertical ? die.get_ur_y() : die.get_ur_x()) - guard);
-  const int64_t first = snapTrack(lo + width / 2, layer, true);
-  const int64_t last = snapTrack(hi - half, layer, false);
-  if (first < INT32_MIN || first > INT32_MAX || last < INT32_MIN || last > INT32_MAX || stride <= 0) {
-    FPLOG.error(Loc::current(), "IO track bounds outside the supported DBU range on ", axis.name, ".");
-  }
-  return {axis, layer.get_name(), width, static_cast<int32_t>(depth), spacing, pitch, first, last, stride};
-}
-
-using EdgeTracks = std::array<std::vector<PinTracks>, 4>;
-
-EdgeTracks buildTracks(bool from_file)
-{
-  const auto& db = FPDM.getDatabase();
-  const auto& core = db.get_core();
-  const auto& die = db.get_die();
-  const EdgeAxis axes[] = {{"LEFT", true, true, core.get_ll_y(), core.get_ur_y(), die.get_ll_x(), die.get_ur_x()},
-                           {"RIGHT", true, false, core.get_ll_y(), core.get_ur_y(), die.get_ll_x(), die.get_ur_x()},
-                           {"BOTTOM", false, true, core.get_ll_x(), core.get_ur_x(), die.get_ll_y(), die.get_ur_y()},
-                           {"TOP", false, false, core.get_ll_x(), core.get_ur_x(), die.get_ll_y(), die.get_ur_y()}};
-  std::vector<const RoutingLayer*> horizontal, vertical;
-  std::set<std::string> seen;
-  for (const auto& name : FPDM.getConfig().io_pin_layer_name_list) {
-    auto it = db.get_routing_layer_name_to_idx_map().find(name);
-    if (!seen.insert(name).second || it == db.get_routing_layer_name_to_idx_map().end()) {
-      continue;
-    }
-    const auto& layer = db.get_routing_layer_list().at(it->second);
-    if (layer.get_min_width() <= 0 || trackPitch(layer) <= 0 || layer.get_prefer_direction() == Direction::kNone) {
-      FPLOG.warn(Loc::current(), "Ignoring invalid IO pin layer '", name, "'.");
-      continue;
-    }
-    (layer.get_prefer_direction() == Direction::kHorizontal ? horizontal : vertical).push_back(&layer);
-  }
-  if (horizontal.empty() || vertical.empty()) {
-    FPLOG.error(Loc::current(), "IO pins require horizontal and vertical routing layers.");
-  }
-  EdgeTracks tracks;
-  for (size_t i = 0; i < tracks.size(); ++i) {
-    const auto& axis = axes[i];
-    const auto& access = axis.vertical ? vertical.front() : horizontal.front();
-    for (const auto* layer : axis.vertical ? horizontal : vertical) {
-      tracks[i].push_back(makeTracks(axis, *layer, *access, from_file));
-    }
-  }
-  return tracks;
-}
-
-std::vector<PinShape> placeIOPinsFromFile(const EdgeTracks& tracks, size_t signal_count)
-{
-  auto& db = FPDM.getDatabase();
-  const auto& path = FPDM.getConfig().input_io_pin_path;
-  std::ifstream file(path);
-  if (!file) {
-    FPLOG.error(Loc::current(), "Failed to open IO pin placement file '", path, "'.");
-  }
-  std::vector<PinShape> shapes;
-  std::set<std::string> seen;
-  std::string line;
+  int32_t pin_idx = -1;
   int32_t line_num = 0;
-  while (std::getline(file, line)) {
-    ++line_num;
-    std::istringstream input(line.substr(0, line.find('#')));
-    std::string name, edge, layer, extra;
-    double micron;
-    if (!(input >> name)) {
-      continue;
-    }
-    if (!(input >> edge >> micron >> layer) || input >> extra) {
-      FPLOG.error(Loc::current(), "Malformed IO pin placement at line ", line_num, ".");
-    }
-    const auto it = db.get_io_pin_name_to_idx_map().find(name);
-    if (it == db.get_io_pin_name_to_idx_map().end() || !seen.insert(name).second) {
-      FPLOG.error(Loc::current(), "Unknown or duplicate IO pin '", name, "'.");
-    }
-    auto& pin = db.get_io_pin_list().at(it->second);
-    if (pin.get_special_net()) {
-      FPLOG.error(Loc::current(), "Special-net pin '", name, "' cannot be placed as a signal pin.");
-    }
-    const double dbu = micron * db.get_micron_dbu();
-    if (!std::isfinite(dbu) || dbu < INT32_MIN || dbu > INT32_MAX) {
-      FPLOG.error(Loc::current(), "IO pin offset outside supported range at line ", line_num, ".");
-    }
-    std::transform(edge.begin(), edge.end(), edge.begin(), [](unsigned char c) { return std::toupper(c); });
-    const PinTracks* selected = nullptr;
-    for (const auto& candidates : tracks) {
-      for (const auto& candidate : candidates) {
-        if (edge == candidate.axis.name && layer == candidate.layer) {
-          selected = &candidate;
-        }
-      }
-    }
-    if (!selected) {
-      FPLOG.error(Loc::current(), "Invalid edge or layer for IO pin '", name, "'.");
-    }
-    shapes.push_back(selected->shape(pin, std::llround(dbu)));
-  }
-  if (shapes.size() != signal_count) {
-    FPLOG.error(Loc::current(), "Expected ", signal_count, " signal IO pins in '", path, "', found ", shapes.size(), ".");
-  }
-  return shapes;
-}
+  IOEdgeType edge_type = IOEdgeType::kNone;
+  int32_t along_coord = 0;
+  int32_t width = 0;
+  int32_t depth = 0;
+  std::string layer_name;
+};
 
-std::vector<PinShape> autoPlacePins(EdgeTracks& tracks, const std::vector<IOPin*>& pins)
+IOEdgeType getIOEdgeType(std::string edge_name)
 {
-  std::array<int64_t, 4> slots{}, counts{};
-  int64_t total = 0;
-  for (size_t i = 0; i < tracks.size(); ++i) {
-    for (const auto& layer : tracks[i]) {
-      slots[i] += layer.capacity();
-    }
-    total += slots[i];
+  std::transform(edge_name.begin(), edge_name.end(), edge_name.begin(),
+                 [](unsigned char character) { return static_cast<char>(std::toupper(character)); });
+  if (edge_name == "LEFT") {
+    return IOEdgeType::kLeft;
   }
-  const int64_t num = pins.size();
-  if (num > total) {
-    FPLOG.error(Loc::current(), "IO pins exceed legal track capacity (", num, " pins, ", total, " slots).");
+  if (edge_name == "RIGHT") {
+    return IOEdgeType::kRight;
   }
-  int64_t remaining = num;
-  for (size_t i = 0; i < counts.size(); ++i) {
-    counts[i] = static_cast<int64_t>(static_cast<long double>(num) * slots[i] / total);
-    remaining -= counts[i];
+  if (edge_name == "BOTTOM") {
+    return IOEdgeType::kBottom;
   }
-  for (size_t i = 0; remaining > 0; i = (i + 1) % counts.size()) {
-    if (counts[i] < slots[i]) {
-      ++counts[i];
-      --remaining;
-    }
+  if (edge_name == "TOP") {
+    return IOEdgeType::kTop;
   }
-  std::vector<PinShape> shapes;
-  for (size_t i = 0; i < tracks.size(); ++i) {
-    auto& layers = tracks[i];
-    for (size_t j = 0; counts[i] > 0; j = (j + 1) % layers.size()) {
-      if (layers[j].count < layers[j].capacity()) {
-        ++layers[j].count;
-        --counts[i];
-      }
-    }
-    for (const auto& layer : layers) {
-      const int64_t n = layer.count;
-      if (!n) {
-        continue;
-      }
-      const auto span = std::min(layer.capacity() - 1, (n - 1) * 10);
-      const int64_t start = n == 1 ? layer.capacity() / 2 : (layer.capacity() - 1 - span) / 2;
-      for (int64_t j = 0; j < n; ++j) {
-        const int64_t index = n == 1 ? start : start + j * (span / (n - 1)) + std::min(j, span % (n - 1));
-        shapes.push_back(layer.shape(*pins[shapes.size()], layer.first + index * layer.stride));
-      }
-    }
-  }
-  return shapes;
-}
-
-void checkPinSpacing(const std::vector<PinShape>& shapes)
-{
-  for (size_t i = 0; i < shapes.size(); ++i) {
-    const auto& a = shapes[i];
-    for (size_t j = 0; j < i; ++j) {
-      const auto& b = shapes[j];
-      if (a.layer != b.layer) {
-        continue;
-      }
-      const int64_t spacing = std::max(a.spacing, b.spacing);
-      const int64_t dx = int64_t{std::max(a.rect.get_ll_x(), b.rect.get_ll_x())} - std::min(a.rect.get_ur_x(), b.rect.get_ur_x());
-      const int64_t dy = int64_t{std::max(a.rect.get_ll_y(), b.rect.get_ll_y())} - std::min(a.rect.get_ur_y(), b.rect.get_ur_y());
-      if (dx >= spacing || dy >= spacing) {
-        continue;
-      }
-      if (dx <= 0 || dy <= 0 || dx * dx + dy * dy < spacing * spacing) {
-        FPLOG.error(Loc::current(), "IO pins '", a.pin->get_name(), "' and '", b.pin->get_name(), "' overlap or violate spacing on ", a.layer, ".");
-      }
-    }
-  }
+  return IOEdgeType::kNone;
 }
 
 }  // namespace
+
+// public
+
 void IOPlacer::initInst()
 {
   if (_ip_instance == nullptr) {
@@ -332,7 +106,9 @@ void IOPlacer::place()
   if (config.io_placer_mode == IOPlacerMode::kIOCell) {
     placeIOCell();
   } else {
-    placePins(config.io_pin_placement_mode == PlacementMode::kFile);
+    buildNetIOPinIndex();
+    resetIOPinPlacement();
+    placeIOPin();
   }
 
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
@@ -349,7 +125,12 @@ void IOPlacer::placeAuto()
     FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
     return;
   }
-  placePins(false);
+  buildNetIOPinIndex();
+  resetIOPinPlacement();
+  if (!config.io_pin_layer_name_list.empty()) {
+    autoPlacePins(config.io_pin_layer_name_list);
+  }
+
   FPLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
@@ -377,15 +158,17 @@ bool IOPlacer::planDieForIO()
   if (!config.ip_temp_directory_path.empty()) {
     report_file.open(config.ip_temp_directory_path + "io_capacity.rpt");
   }
-  auto write_report = [&](const IOCapacityReport& current, double die_width, double die_height) {
+  auto write_report = [&](const IOCapacityReport& current) {
     if (!report_file.is_open()) {
       return;
     }
+    const double die_width = (database.get_die().get_ur_x() - database.get_die().get_ll_x()) / dbu;
+    const double die_height = (database.get_die().get_ur_y() - database.get_die().get_ll_y()) / dbu;
     report_file << "IO capacity check\n";
     report_file << "die " << die_width << " x " << die_height << " um\n";
     for (const auto& side : current.sides) {
-      report_file << side.edge_name << " (DBU): line=" << side.line_length << " power=" << side.power_length << " signal=" << side.signal_length
-                  << " free=" << side.free_length << " deficit=" << side.deficit;
+      report_file << side.edge_name << " (DBU): line=" << side.line_length << " power=" << side.power_length
+                  << " signal=" << side.signal_length << " free=" << side.free_length << " deficit=" << side.deficit;
       if (!side.error.empty()) {
         report_file << " error=" << side.error;
       }
@@ -395,17 +178,19 @@ bool IOPlacer::planDieForIO()
     report_file.flush();
   };
 
-  // Recheck after site rounding, ring redistribution and exact filler alignment.
+  // One planning pass normally suffices; the extra attempts only absorb
+  // site-alignment rounding after a die_util scale.
   constexpr int32_t kMaxAttempts = 4;
   for (int32_t attempt = 0; attempt < kMaxAttempts; ++attempt) {
-    const double die_width = (int64_t{database.get_die().get_ur_x()} - database.get_die().get_ll_x()) / dbu;
-    const double die_height = (int64_t{database.get_die().get_ur_y()} - database.get_die().get_ll_y()) / dbu;
-    write_report(report, die_width, die_height);
+    const double die_width = (database.get_die().get_ur_x() - database.get_die().get_ll_x()) / dbu;
+    const double die_height = (database.get_die().get_ur_y() - database.get_die().get_ll_y()) / dbu;
+    write_report(report);
     if (!report.error.empty()) {
       FPLOG.error(Loc::current(), report.error);
       return false;
     }
-    FPLOG.info(Loc::current(), "IO capacity check (attempt ", attempt, "): ", report.fits ? "PASS" : "FAIL", " (die ", die_width, " x ", die_height, " um).");
+    FPLOG.info(Loc::current(), "IO capacity check (attempt ", attempt, "): ", report.fits ? "PASS" : "FAIL", " (die ",
+               die_width, " x ", die_height, " um).");
     if (report.fits) {
       return true;
     }
@@ -415,7 +200,8 @@ bool IOPlacer::planDieForIO()
     }
     for (const auto& side : report.sides) {
       if (side.deficit > 0) {
-        FPLOG.warn(Loc::current(), "  ", side.edge_name, ": line=", side.line_length, " required=", side.required_line, " deficit=", side.deficit);
+        FPLOG.warn(Loc::current(), "  ", side.edge_name, ": line=", side.line_length, " required=", side.required_line,
+                   " deficit=", side.deficit);
       }
     }
     if (attempt + 1 == kMaxAttempts) {
@@ -424,35 +210,57 @@ bool IOPlacer::planDieForIO()
 
     const double required_die_width = report.required_die_width_dbu > 0 ? report.required_die_width_dbu / dbu : die_width;
     const double required_die_height = report.required_die_height_dbu > 0 ? report.required_die_height_dbu / dbu : die_height;
+    bool resized = false;
+
     if (config.die_mode == DieMode::kDieSize) {
-      config.die_width_micron = required_die_width;
-      config.die_height_micron = required_die_height;
+      // Each axis grows only as much as its own sides require.
+      const double new_width = std::max(die_width, required_die_width);
+      const double new_height = std::max(die_height, required_die_height);
+      if (new_width > die_width + 1e-9 || new_height > die_height + 1e-9) {
+        config.die_width_micron = new_width;
+        config.die_height_micron = new_height;
+        resized = true;
+        FPLOG.info(Loc::current(), "Resized die_size for IO capacity: ", new_width, " x ", new_height, " um.");
+      }
     } else if (config.die_mode == DieMode::kDieUtil) {
       const Core& core = database.get_core();
-      const double core_width = core.get_width() / dbu;
-      const double core_height = core.get_height() / dbu;
+      const double core_width = (core.get_ur_x() - core.get_ll_x()) / dbu;
+      const double core_height = (core.get_ur_y() - core.get_ll_y()) / dbu;
       if (core_width <= 0.0 || core_height <= 0.0) {
         FPLOG.error(Loc::current(), "Cannot grow die_util with an invalid core size.");
+        return false;
       }
-      const double dx = required_die_width - die_width;
-      const double dy = required_die_height - die_height;
-      if (report.active_spans_fit) {
-        // Site pitch and filler gcd can be incompatible. Keep the core intact
-        // and extend just the upper margins to close the remaining filler gaps.
-        config.die_margin_right_micron = std::round(config.die_margin_right_micron * dbu) / dbu + dx;
-        config.die_margin_top_micron = std::round(config.die_margin_top_micron * dbu) / dbu + dy;
-      } else {
-        const double scale = 1.0 + std::max(dx / core_width, dy / core_height);
-        const double utilization = config.die_utilization / (scale * scale);
-        if (!std::isfinite(utilization) || utilization <= 0) {
-          FPLOG.error(Loc::current(), "Invalid adjusted IO die utilization.");
+      // Die = core + margins, so subtract the margins before scaling the core.
+      const double margin_width = std::max(0.0, die_width - core_width);
+      const double margin_height = std::max(0.0, die_height - core_height);
+      const double required_core_width = std::max(0.0, required_die_width - margin_width);
+      const double required_core_height = std::max(0.0, required_die_height - margin_height);
+      double scale = 1.0;
+      if (required_core_width > core_width) {
+        scale = std::max(scale, required_core_width / core_width);
+      }
+      if (required_core_height > core_height) {
+        scale = std::max(scale, required_core_height / core_height);
+      }
+      if (scale > 1.0 + 1e-9) {
+        // Uniform scaling keeps the configured aspect ratio; utilization drops by scale^2.
+        const double new_utilization = config.die_utilization / (scale * scale);
+        if (new_utilization <= 0.0) {
+          FPLOG.error(Loc::current(), "IO capacity requires an invalid die utilization ", new_utilization, ".");
+          return false;
         }
-        config.die_utilization = utilization;
+        config.die_utilization = new_utilization;
+        resized = true;
+        FPLOG.info(Loc::current(), "Grew die_util uniformly by ", scale, "; utilization ", new_utilization, ".");
       }
     } else {
       FPLOG.error(Loc::current(), "IO cell capacity is insufficient and die_builder.mode is not set.");
+      return false;
     }
 
+    if (!resized) {
+      break;
+    }
     DieBuilder::initInst();
     FPDB.build();
     DieBuilder::destroyInst();
@@ -468,23 +276,151 @@ void IOPlacer::placeIOCell()
   if (_io_cell_placer == nullptr) {
     _io_cell_placer = std::make_unique<IOCellPlacer>(FPDM.getConfig());
   }
-  _io_cell_placer->place();
+  if (!_io_cell_placer->place()) {
+    FPLOG.error(Loc::current(), "IO Cell placement failed.");
+  }
 }
 
-void IOPlacer::placePins(bool from_file)
+void IOPlacer::placeIOPin()
 {
-  auto& db = FPDM.getDatabase();
-  std::vector<IOPin*> signals;
-  for (auto& pin : db.get_io_pin_list()) {
-    if (!pin.get_special_net()) {
-      signals.push_back(&pin);
+  Config& config = FPDM.getConfig();
+  if (config.io_pin_placement_mode == PlacementMode::kFile) {
+    if (config.input_io_pin_path.empty()) {
+      FPLOG.error(Loc::current(), "IO placer mode is 'file', but io_placer.file_path is empty!");
     }
-  }
-  if (!from_file && (signals.empty() || FPDM.getConfig().io_pin_layer_name_list.empty())) {
+    placeIOPinsFromFile(config.input_io_pin_path);
     return;
   }
-  if (db.get_micron_dbu() <= 0) {
-    FPLOG.error(Loc::current(), "Invalid micron DBU for IO pins.");
+  if (config.io_pin_layer_name_list.empty()) {
+    return;
+  }
+
+  autoPlacePins(config.io_pin_layer_name_list);
+}
+
+void IOPlacer::resetIOPinPlacement()
+{
+  for (IOPin& io_pin : FPDM.getDatabase().get_io_pin_list()) {
+    io_pin.set_coord(-1, -1);
+    io_pin.set_placed(false);
+    io_pin.set_fixed(false);
+    io_pin.set_direct_location(false);
+    io_pin.get_port_list().clear();
+    io_pin.get_new_port_list().clear();
+    io_pin.set_updated(false);
+  }
+}
+
+void IOPlacer::placeIOPinsFromFile(const std::string& file_path)
+{
+  Database& database = FPDM.getDatabase();
+  Config& config = FPDM.getConfig();
+  if (config.io_pin_layer_name_list.empty()) {
+    FPLOG.error(Loc::current(), "IO pin layer list must not be empty when using input file '", file_path, "'!");
+  }
+
+  std::string horizontal_layer_name;
+  std::string vertical_layer_name;
+  for (const std::string& layer_name : config.io_pin_layer_name_list) {
+    auto layer_iter = database.get_routing_layer_name_to_idx_map().find(layer_name);
+    if (layer_iter == database.get_routing_layer_name_to_idx_map().end()) {
+      continue;
+    }
+    RoutingLayer& layer = database.get_routing_layer_list()[layer_iter->second];
+    if (layer.get_prefer_direction() == Direction::kHorizontal && horizontal_layer_name.empty()) {
+      horizontal_layer_name = layer_name;
+    } else if (layer.get_prefer_direction() == Direction::kVertical && vertical_layer_name.empty()) {
+      vertical_layer_name = layer_name;
+    }
+  }
+  if (horizontal_layer_name.empty() || vertical_layer_name.empty()) {
+    FPLOG.error(Loc::current(), "Input IO pin placement requires horizontal and vertical routing layers!");
+  }
+
+  std::ifstream placement_file(file_path);
+  if (!placement_file.is_open()) {
+    FPLOG.error(Loc::current(), "Failed to open IO pin placement file '", file_path, "'!");
+  }
+
+  std::vector<IOPin>& io_pin_list = database.get_io_pin_list();
+  const std::map<std::string, int32_t>& pin_name_to_idx = database.get_io_pin_name_to_idx_map();
+  std::set<std::string> placed_pin_names;
+  std::vector<InputPinPlacement> placement_list;
+  int32_t line_num = 0;
+  std::string line;
+  while (std::getline(placement_file, line)) {
+    ++line_num;
+    size_t first_character = line.find_first_not_of(" \t\r");
+    if (first_character == std::string::npos || line[first_character] == '#') {
+      continue;
+    }
+
+    std::istringstream line_stream(line);
+    std::string pin_name;
+    std::string edge_name;
+    std::string layer_name;
+    std::string trailing_token;
+    double offset_micron = 0.0;
+    if (!(line_stream >> pin_name >> edge_name >> offset_micron >> layer_name)
+        || (line_stream >> trailing_token && trailing_token[0] != '#')) {
+      FPLOG.error(Loc::current(), "Malformed IO pin placement at line ", line_num, " in '", file_path,
+                  "'. Expected: pin_name edge offset_micron layer.");
+    }
+    if (!std::isfinite(offset_micron)) {
+      FPLOG.error(Loc::current(), "Non-finite IO pin offset at line ", line_num, " in '", file_path, "'!");
+    }
+
+    auto pin_iter = pin_name_to_idx.find(pin_name);
+    if (pin_iter == pin_name_to_idx.end()) {
+      FPLOG.error(Loc::current(), "Unknown IO pin '", pin_name, "' at line ", line_num, " in '", file_path, "'!");
+    }
+    if (!placed_pin_names.insert(pin_name).second) {
+      FPLOG.error(Loc::current(), "Duplicate IO pin '", pin_name, "' at line ", line_num, " in '", file_path, "'!");
+    }
+    if (std::find(config.io_pin_layer_name_list.begin(), config.io_pin_layer_name_list.end(), layer_name)
+        == config.io_pin_layer_name_list.end()) {
+      FPLOG.error(Loc::current(), "IO pin '", pin_name, "' uses layer '", layer_name, "' outside io_layer_list!");
+    }
+
+    auto layer_iter = database.get_routing_layer_name_to_idx_map().find(layer_name);
+    if (layer_iter == database.get_routing_layer_name_to_idx_map().end()) {
+      FPLOG.error(Loc::current(), "Unknown routing layer '", layer_name, "' for IO pin '", pin_name, "'!");
+    }
+    RoutingLayer& layer = database.get_routing_layer_list()[layer_iter->second];
+    IOEdgeType edge_type = getIOEdgeType(edge_name);
+    bool vertical_edge = edge_type == IOEdgeType::kLeft || edge_type == IOEdgeType::kRight;
+    if (edge_type == IOEdgeType::kNone
+        || (vertical_edge && layer.get_prefer_direction() != Direction::kHorizontal)
+        || (!vertical_edge && layer.get_prefer_direction() != Direction::kVertical)) {
+      FPLOG.error(Loc::current(), "Invalid edge/layer combination for IO pin '", pin_name, "' at line ", line_num, "!");
+    }
+
+    double offset_dbu = offset_micron * database.get_micron_dbu();
+    if (offset_dbu < std::numeric_limits<int32_t>::min() || offset_dbu > std::numeric_limits<int32_t>::max()) {
+      FPLOG.error(Loc::current(), "IO pin offset is outside the supported coordinate range at line ", line_num, " in '", file_path,
+                  "'!");
+    }
+
+    int32_t width = layer.get_min_width();
+    int32_t track_pitch = getTrackPitch(layer_name);
+    int32_t track_offset = getTrackOffset(layer_name);
+    int32_t along_coord = FPUTIL.transMicronToDBU(offset_micron, database.get_micron_dbu());
+    if (width <= 0 || track_pitch <= 0 || (static_cast<int64_t>(along_coord) - track_offset) % track_pitch != 0) {
+      FPLOG.error(Loc::current(), "IO pin '", pin_name, "' is not on a valid track at line ", line_num, "!");
+    }
+
+    Core& core = database.get_core();
+    int32_t range_low = vertical_edge ? core.get_ll_y() : core.get_ll_x();
+    int32_t range_high = vertical_edge ? core.get_ur_y() : core.get_ur_x();
+    int32_t lower_half_width = width / 2;
+    int32_t upper_half_width = width - lower_half_width;
+    if (static_cast<int64_t>(along_coord) - lower_half_width < range_low
+        || static_cast<int64_t>(along_coord) + upper_half_width > range_high) {
+      FPLOG.error(Loc::current(), "IO pin '", pin_name, "' is outside the legal core-edge range at line ", line_num, "!");
+    }
+
+    int32_t depth = calculatePinDepth(edge_type, width, layer_name, vertical_edge ? vertical_layer_name : horizontal_layer_name);
+    placement_list.push_back({pin_iter->second, line_num, edge_type, along_coord, width, depth, layer_name});
   }
 
   if (placement_list.size() != io_pin_list.size()) {
@@ -899,6 +835,8 @@ void IOPlacer::syncPinLocation(IOPin& io_pin, IOPort& io_port, int32_t x, int32_
   } else {
     io_pin.set_direct_location(true);
   }
+  io_pin.set_coord(x, y);
+  io_pin.set_orient(PlacementOrientation::kN);
 }
 
 void IOPlacer::buildNetIOPinIndex()

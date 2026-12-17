@@ -49,8 +49,7 @@ enum class ViolationType
   kOffGridOrWrongWay,
   kOutOfDie,
   kParallelRunLengthSpacing,
-  kSameLayerCutSpacing,
-  kCount
+  kSameLayerCutSpacing
 };
 
 struct GetViolationTypeName

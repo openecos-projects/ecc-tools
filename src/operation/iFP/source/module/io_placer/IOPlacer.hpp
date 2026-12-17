@@ -16,14 +16,14 @@
 // ***************************************************************************************
 #pragma once
 
-#include <memory>
-#include <unordered_map>
-
 #include "Core.hpp"
 #include "IOEdgeType.hpp"
 #include "IOPin.hpp"
 #include "NetPin.hpp"
 #include "RoutingLayer.hpp"
+
+#include <memory>
+#include <unordered_map>
 
 namespace ifp {
 

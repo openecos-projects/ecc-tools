@@ -21,8 +21,10 @@
  * @brief Tests for the iCTS runtime Logger contract.
  */
 
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -150,26 +152,20 @@ TEST_F(LoggerTestInterface, ConcurrentWritersEmitCompleteLines)
   EXPECT_EQ(line_count, thread_count * lines_per_thread);
 }
 
-TEST_F(LoggerTestInterface, ErrorLogsAndThrowsCtsErrorWithoutExiting)
+TEST_F(LoggerTestInterface, ErrorTerminatesWithFailureStatus)
 {
-  const auto log_path = _output_dir / "cts.log";
-  Logger::destroyInst();
-  Logger::initInst();
-  CTSLOG.openLogFileStream(log_path.string());
+  const auto child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    Logger::destroyInst();
+    Logger::initInst();
+    CTSLOG.error(icts::Loc::current(), "terminal invariant");
+  }
 
-  EXPECT_NO_THROW(CTSLOG.error(icts::Loc::current(), Logger::NonFatal{}, "residual electrical violation"));
-  EXPECT_THROW(
-      try { CTSLOG.error(icts::Loc::current(), "terminal invariant"); } catch (const CtsError& ex) {
-        EXPECT_EQ(std::string(ex.what()), "terminal invariant");
-        throw;
-      },
-      CtsError);
-
-  CTSLOG.closeLogFileStream();
-  const auto content = readFile(log_path);
-  EXPECT_NE(content.find(" Error "), std::string::npos);
-  EXPECT_NE(content.find("terminal invariant"), std::string::npos);
-  EXPECT_NE(content.find("] residual electrical violation"), std::string::npos);
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), EXIT_FAILURE);
 }
 
 }  // namespace

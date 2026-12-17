@@ -23,10 +23,7 @@
 
 #pragma once
 
-#include <array>
-#include <cstdint>
-
-#include "FastSTAClockTiming.hh"
+#include "timing/FastSTAClockTiming.hh"
 
 namespace icts {
 

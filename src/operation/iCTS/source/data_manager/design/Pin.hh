@@ -26,7 +26,7 @@
 #include <limits>
 #include <string>
 
-#include "geometry/Point.hh"
+#include "spatial/Point.hh"
 namespace icts {
 
 class Inst;

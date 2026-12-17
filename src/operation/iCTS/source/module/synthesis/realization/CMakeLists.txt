@@ -1,25 +1,22 @@
 add_library(
   icts_source_module_synthesis_realization
-  STATIC
-  BufferInsertion.cc
-  ClockLayoutProjection.cc
-  ClockNetlistOps.cc
-  ClockTopology.cc
-  SynthesisStatus.cc
+  OBJECT
+  ${ICTS_MODULE_SYNTHESIS_REALIZATION}/ClockTreeRealization.cc
 )
 
 target_link_libraries(
   icts_source_module_synthesis_realization
-  PUBLIC
-  icts_source_module_synthesis_model
   PRIVATE
-  icts_source_data_manager_io
-  icts_source_data_manager_summary
-  icts_source_module_routing
   icts_source_toolkit_logger
 )
 
-target_include_directories(icts_source_module_synthesis_realization PUBLIC ${ICTS_MODULE})
+target_include_directories(
+  icts_source_module_synthesis_realization
+  PUBLIC
+  ${ICTS_MODULE}
+  PRIVATE
+  ${ICTS_DATA_MANAGER}
+)
 
 if(DEBUG_ICTS_SOURCE_MODULE_SYNTHESIS_REALIZATION)
   if(MSVC)

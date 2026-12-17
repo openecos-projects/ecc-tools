@@ -1822,11 +1822,11 @@ void EarlyRouter::updateERCandidate(ERModel& er_model, ERCandidate& er_candidate
       if (!edge_map.isInside(edge_x, edge_y)) {
         RTLOG.error(Loc::current(), "The planar routing edge is outside the map!");
       }
-      EREdge* edge = &edge_map[edge_x][edge_y];
-      if (candidate_edge_set.insert(edge).second) {
-        total_overflow_cost += getEdgeCost(*edge, curr_net_idx, overflow_unit, is_path_blocked);
-      }
+      candidate_edge_set.insert(&edge_map[edge_x][edge_y]);
     }
+  }
+  for (EREdge* edge : candidate_edge_set) {
+    total_overflow_cost += getEdgeCost(*edge, curr_net_idx, overflow_unit, is_path_blocked);
   }
   er_candidate.set_total_wire_length(total_wire_length);
   er_candidate.set_is_path_blocked(is_path_blocked);

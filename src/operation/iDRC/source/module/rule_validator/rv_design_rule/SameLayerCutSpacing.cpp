@@ -71,18 +71,21 @@ void RuleValidator::verifySameLayerCutSpacing(RVCluster& rv_cluster)
       }
       for (const CutData& overlap_cut_data : overlap_cut_list) {
         int32_t env_net_idx = overlap_cut_data.net_idx;
-        const bool use_same_net = env_net_idx == net_idx && has_same_net;
-        const int32_t net_spacing = use_same_net ? curr_same_net_spacing : curr_spacing;
+        int32_t net_spacing = curr_spacing;
         PlanarRect env_rect = DRCUTIL.convertToPlanarRect(overlap_cut_data.rect);
         PlanarRect violation_rect = DRCUTIL.getSpacingRect(cut_rect, env_rect);
+        if ((env_net_idx == net_idx) && has_same_net) {
+          net_spacing = curr_same_net_spacing;
+        }
         //  ignore cutShort
         if (DRCUTIL.isClosedOverlap(cut_rect, env_rect)) {
           continue;
         }
-        const bool use_prl_spacing = !use_same_net && curr_prl_spacing != -1
-                                     && (DRCUTIL.isOpenOverlap(checking_region_horizontal, env_rect)
-                                         || DRCUTIL.isOpenOverlap(checking_region_vertical, env_rect));
-        if (!use_prl_spacing && DRCUTIL.getEuclideanDistance(cut_rect, env_rect) >= net_spacing) {
+        bool use_prl_spacing = false, use_spaing = false;
+        use_prl_spacing = DRCUTIL.isOpenOverlap(checking_region_horizontal, env_rect) || DRCUTIL.isOpenOverlap(checking_region_vertical, env_rect);
+        use_prl_spacing &= (curr_prl_spacing != -1);
+        use_spaing = DRCUTIL.getEuclideanDistance(cut_rect, env_rect) < net_spacing;
+        if (!use_prl_spacing && !use_spaing) {
           continue;
         }
         Violation violation;

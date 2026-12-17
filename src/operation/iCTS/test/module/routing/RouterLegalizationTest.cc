@@ -27,11 +27,11 @@
 
 #include "data_manager/design/Inst.hh"
 #include "data_manager/design/Pin.hh"
-#include "geometry/Point.hh"
-#include "geometry/Rect.hh"
-#include "geometry/Region.hh"
+#include "data_manager/spatial/Point.hh"
+#include "data_manager/spatial/Rect.hh"
+#include "data_manager/spatial/Region.hh"
 #include "gtest/gtest.h"
-#include "routing/Router.hh"
+#include "module/routing/router/Router.hh"
 
 namespace icts_test {
 namespace {

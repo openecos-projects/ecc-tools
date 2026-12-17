@@ -16,12 +16,12 @@
 // ***************************************************************************************
 #pragma once
 
-#include <unordered_map>
-
 #include "CellMaster.hpp"
 #include "Instance.hpp"
 #include "PPModel.hpp"
 #include "Row.hpp"
+
+#include <unordered_map>
 
 namespace ifp {
 
@@ -50,11 +50,11 @@ class PhyPlacer
 
   void placePhyCell(PPModel& pp_model);
   void adjustTapDistance(int32_t& inst_space);
-  void seedOccupancy(PPModel& pp_model);
-  void occupy(PPModel& pp_model, int32_t y, int32_t start, int32_t end);
+  int32_t getPdnRailMargin() const;
 
   int32_t buildPPRegionList(PPModel& pp_model);
   void buildPPRegionInRow(PPModel& pp_model, Row& row, int32_t row_idx);
+  std::vector<std::pair<int32_t, int32_t>> getMacroBlockageIntervalList(Row& row);
   void addPPRegion(PPModel& pp_model, Row& row, int32_t row_idx, int32_t start_coord, int32_t end_coord);
 
   void buildPPBoundaryRegionList(PPModel& pp_model);
@@ -62,9 +62,10 @@ class PhyPlacer
 
   void insertSideEndcap(PPModel& pp_model, int32_t& endcap_idx);
   void insertCornerEndcap(PPModel& pp_model, int32_t& endcap_idx);
-  PlacementOrientation cellOrientation(const PPRegion& region, const std::string& role) const;
+  int32_t getCellMasterWidthByOrient(CellMaster& cell_master, PlacementOrientation orient);
   void addPhyCell(PPModel& pp_model, PPRegion& pp_region, std::string instance_name, std::string cell_master_name, int32_t x_coord,
                   const std::string& role = "tap");
+  bool isPhyCellOnSite(PPRegion& pp_region, CellMaster& cell_master, int32_t x_coord);
 
   void insertWellTap(PPModel& pp_model, int32_t tap_distance, int32_t& tapcell_idx);
   void insertWellTapInRegion(PPModel& pp_model, PPRegion& pp_region, int32_t tap_distance, int32_t tap_offset, int32_t& tapcell_idx);
@@ -79,7 +80,7 @@ class PhyPlacer
   std::vector<PPRegion> getEmptyPPRegionList(PPModel& pp_model, PPRegion& boundary_region);
   void fillEdgeEndcap(PPModel& pp_model, PPRegion& empty_region, std::vector<std::string>& endcap_name_list, int32_t& endcap_idx);
 
-  std::vector<PlanarRect> _macro_halos;
+  std::vector<int32_t> _placed_macro_idx_list;
   std::unordered_map<int32_t, std::vector<size_t>> _occupied_region_indices;
 };
 

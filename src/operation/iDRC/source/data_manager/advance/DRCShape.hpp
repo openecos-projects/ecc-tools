@@ -39,13 +39,6 @@ class DRCShape : public LayerRect
   bool get_is_obs() const { return _is_obs; }
   bool get_is_special_net() const { return _is_special_net; }
   ids::Shape::SourceType get_source_type() const { return _source_type; }
-  int32_t get_ndr_spacing() const { return _ndr_spacing; }
-  bool has_hard_spacing() const { return _hard_spacing; }
-  void set_ndr_spacing(int32_t spacing, bool hard)
-  {
-    _ndr_spacing = spacing;
-    _hard_spacing = hard;
-  }
   // setter
   void set_net_idx(const int32_t net_idx) { _net_idx = net_idx; }
   void set_is_routing(const bool is_routing) { _is_routing = is_routing; }
@@ -64,8 +57,6 @@ class DRCShape : public LayerRect
 
  private:
   int32_t _net_idx = -1;
-  int32_t _ndr_spacing = 0;
-  bool _hard_spacing = false;
   bool _is_routing = true;
   bool _is_obs = false;
   bool _is_special_net = false;

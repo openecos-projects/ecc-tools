@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-#include "geometry/Point.hh"
+#include "spatial/Point.hh"
 
 namespace icts {
 
@@ -48,7 +48,7 @@ enum class LayoutInstRole
   kClockSource = 2,
   kClockLoad = 3,
   kRootBuffer = 4,
-  kTopologyBuffer = 5,
+  kHTreeBuffer = 5,
   kSourceRootBuffer = 6
 };
 
@@ -56,8 +56,9 @@ enum class ClockLayoutPhase
 {
   kUnknown,
   kReadData,
-  kDownstreamTopology,
-  kSourceToRootSegment
+  kDownstreamHTree,
+  kSourceToRootSegment,
+  kSourceToRootHTree
 };
 
 enum class SinkDomainKind

@@ -20,7 +20,6 @@
 
 #include <any>
 #include <cstdint>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <set>
@@ -107,7 +106,7 @@ class RTInterface
 #endif
 
 #if 1  // output
-  void output(bool release_routes = false);
+  void output();
   void outputTrackGrid();
   void outputGCellGrid();
   void outputNetList();
@@ -121,37 +120,17 @@ class RTInterface
 #if 1  // iDRC
   void initIDRC();
   void destroyIDRC();
-  int32_t getDRCClusterPitch();
-  std::vector<int32_t> getDRCEnvOnlyRoutingLayers();
   std::vector<Violation> getViolationList(std::vector<std::pair<EXTLayerRect*, bool>>& env_shape_list,
                                           std::map<int32_t, std::vector<std::pair<EXTLayerRect*, bool>>>& net_pin_shape_map,
                                           std::map<int32_t, std::vector<Segment<LayerCoord>*>>& net_result_map,
-                                          std::map<int32_t, std::vector<EXTLayerRect*>>& net_patch_map, const std::set<ViolationType>& check_type_set,
-                                          std::vector<LayerRect>& check_region_list, const ids::VerificationOptions* options = nullptr,
-                                          bool check_default_macro = false);
-  std::vector<Violation> getViolationList(const std::vector<ids::Shape>& ids_env_shape_list, const std::vector<ids::Shape>& ids_result_shape_list,
-                                          const std::set<ViolationType>& check_type_set, const std::vector<LayerRect>& check_region_list,
-                                          const ids::VerificationOptions* options = nullptr, bool check_default_macro = false);
-  void flattenDRCEnvironment(const std::vector<std::pair<EXTLayerRect*, bool>>& env_shape_list,
-                                        const std::map<int32_t, std::vector<std::pair<EXTLayerRect*, bool>>>& net_pin_shape_map,
-                                        std::vector<ids::Shape>& ids_env_shape_list);
-  void appendIDSShapes(int32_t net_idx, Segment<LayerCoord>& segment, std::vector<ids::Shape>& shape_list);
+                                          std::map<int32_t, std::vector<EXTLayerRect*>>& net_patch_map, std::set<ViolationType>& check_type_set,
+                                          std::vector<LayerRect>& check_region_list);
   ids::Shape getIDSShape(int32_t net_idx, LayerRect layer_rect, bool is_routing);
 #endif
 
 #endif
 
  private:
-  friend class GlobalRouter;
-  friend class DetailedRouter;
-  friend struct DRRefinementImpl;
-  static void saveDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result,
-                               DRCheckpointMetadata metadata, DRMiddleCheckpoint* middle = nullptr);
-  static DRCheckpointMetadata loadDRCheckpoint(const std::filesystem::path& directory, DRCheckpointStage stage, DRModelResult& result,
-                                               DRMiddleCheckpoint* middle = nullptr);
-  static void saveBaseGRCheckpoint(const std::filesystem::path& directory, const GlobalRouter& router);
-  static void loadBaseGRCheckpoint(const std::filesystem::path& directory, GlobalRouter& router);
-
   static RTInterface* _rt_interface_instance;
   std::shared_ptr<RTDesignSource> _design_source;
   EarlyRouteCongestionGrid _early_route_congestion;

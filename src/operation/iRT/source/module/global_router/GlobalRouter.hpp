@@ -17,8 +17,6 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,14 +28,11 @@
 #include "GRMaze.hpp"
 #include "GRNet.hpp"
 #include "GRParams.hpp"
-#include "GRSupplyTrial.hpp"
 #include "GRTreeBuilder.hpp"
 #include "LayerRect.hpp"
 #include "json.hpp"
 
 namespace irt {
-
-class GRCommittedUsage;
 
 #define RTGR (irt::GlobalRouter::getInst())
 
@@ -47,11 +42,9 @@ class GlobalRouter
   static void initInst();
   static GlobalRouter& getInst();
   static void destroyInst();
-  bool route(const std::filesystem::path& checkpoint_dir = {}, bool resume_refinement = false, bool stop_after_basegr = false);
+  bool route();
 
  private:
-  friend class RTInterface;
-  friend struct GlobalRouterTestAccess;
   static GlobalRouter* gr_instance_;
 
   GlobalRouter() = default;
@@ -75,23 +68,12 @@ class GlobalRouter
   void refreshNetExemptEdgeSet();
   void patternRoute(const std::string& stage);
   void detourRoute();
-  std::vector<double> getNetOverflowList() const;
   std::vector<size_t> getOverflowNetIndexList() const;
   void mazeRouteFailedNets();
   void mazeRerouteOverflowNets();
   double getTotalRoutingCost() const;
-  struct MazeCandidate
-  {
-    GRTree tree;
-    std::optional<GRTree> reweighted;
-    bool built = false;
-  };
   bool routeNetByMaze(GRNet& net);
-  MazeCandidate buildMazeCandidate(const GRNet& net, const GRParams& params, GRMazeWorkspace& workspace) const;
-  void finishMazeCandidate(const GRNet& net, const GRParams& params, MazeCandidate& candidate, GRDemandOverride* demand,
-                           GRReadRecorder* recorder, GRCommittedUsage& usage);
-  size_t routeMazeCandidates(const std::vector<size_t>& indices, const GRParams& search_params, bool cleanup, double accept_length_ratio,
-                             const std::string& label);
+  bool buildNetMazeTree(const GRNet& net, const GRParams& params, GRTree& tree);
   void fallbackRoute();
   void cleanupDetourNets();
 
@@ -107,7 +89,6 @@ class GlobalRouter
 
   GRParams params_;
   GRGridGraph grid_graph_;
-  GRSupplyTrial supply_trial_;
   std::vector<GRNet> net_list_;
   GRMazeCostContext maze_cost_context_;
   GRMazeWorkspace maze_workspace_;

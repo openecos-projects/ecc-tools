@@ -23,7 +23,6 @@
 #include "Wrapper.hh"
 
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -113,70 +112,6 @@ auto Wrapper::collectTimingGraph(std::optional<unsigned> routing_layer, std::str
     return {};
   }
   return _design_source->collectTimingGraph(routing_anchor_name, routing_layer);
-}
-
-auto Wrapper::queryClockBufferGeometry(const std::string& cell_master, const std::string& input_pin, const std::string& output_pin) const
-    -> std::optional<WrapperClockBufferGeometry>
-{
-  if (_idb_layout == nullptr || _idb_layout->get_cell_master_list() == nullptr || cell_master.empty() || input_pin.empty() || output_pin.empty()
-      || input_pin == output_pin) {
-    return std::nullopt;
-  }
-  auto* master = _idb_layout->get_cell_master_list()->find_cell_master(cell_master);
-  if (master == nullptr || master->get_width() == 0 || master->get_height() == 0
-      || master->get_width() > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())
-      || master->get_height() > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
-    return std::nullopt;
-  }
-  const auto offset = [master](const std::string& name, idb::IdbConnectDirection direction) -> std::optional<Point<int>> {
-    for (auto* term : master->get_term_list()) {
-      if (term == nullptr || term->get_name() != name) {
-        continue;
-      }
-      auto* box = term->get_bounding_box();
-      if (term->get_direction() != direction || box == nullptr || box->get_width() <= 0 || box->get_height() <= 0) {
-        return std::nullopt;
-      }
-      bool has_geometry = false;
-      for (auto* port : term->get_port_list()) {
-        if (port == nullptr) {
-          continue;
-        }
-        has_geometry = has_geometry || !port->get_via_list().empty();
-        for (auto* shape : port->get_layer_shape()) {
-          if (shape == nullptr) {
-            continue;
-          }
-          for (auto* rect : shape->get_rect_list()) {
-            has_geometry = has_geometry || (rect != nullptr && rect->get_width() > 0 && rect->get_height() > 0);
-          }
-        }
-      }
-      if (!has_geometry) {
-        return std::nullopt;
-      }
-      auto average = term->get_average_position();
-      if (average.get_x() < box->get_low_x() || average.get_x() > box->get_high_x() || average.get_y() < box->get_low_y()
-          || average.get_y() > box->get_high_y()) {
-        return std::nullopt;
-      }
-      return Point<int>(average.get_x(), average.get_y());
-    }
-    return std::nullopt;
-  };
-  const auto input = offset(input_pin, idb::IdbConnectDirection::kInput);
-  const auto output = offset(output_pin, idb::IdbConnectDirection::kOutput);
-  if (!input.has_value() || !output.has_value()) {
-    return std::nullopt;
-  }
-  return WrapperClockBufferGeometry{.width_dbu = static_cast<int32_t>(master->get_width()),
-                                    .height_dbu = static_cast<int32_t>(master->get_height()),
-                                    .input_offset_dbu = *input,
-                                    .output_offset_dbu = *output,
-                                    .site_name = master->get_site() == nullptr ? std::string{} : master->get_site()->get_name(),
-                                    .symmetry_x = master->is_symmetry_x(),
-                                    .symmetry_y = master->is_symmetry_y(),
-                                    .symmetry_r90 = master->is_symmetry_R90()};
 }
 
 }  // namespace icts

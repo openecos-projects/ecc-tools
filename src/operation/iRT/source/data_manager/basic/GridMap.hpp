@@ -16,10 +16,6 @@
 // ***************************************************************************************
 #pragma once
 
-#include <limits>
-#include <memory>
-#include <stdexcept>
-
 #include "Logger.hpp"
 #include "RTHeader.hpp"
 
@@ -33,23 +29,17 @@ class GridMap
   GridMap(int32_t x_size, int32_t y_size) { init(x_size, y_size); }
   GridMap(int32_t x_size, int32_t y_size, T value) { init(x_size, y_size, value); }
   GridMap(const GridMap& other) { copy(other); }
-  GridMap(GridMap&& other) noexcept { swap(other); }
-  ~GridMap() = default;
+  GridMap(GridMap&& other) { move(std::forward<GridMap>(other)); }
+  ~GridMap() { free(); }
   GridMap& operator=(const GridMap& other)
   {
-    if (this != &other) {
-      GridMap copy(other);
-      swap(copy);
-    }
-    return *this;
+    copy(other);
+    return (*this);
   }
-  GridMap& operator=(GridMap&& other) noexcept
+  GridMap& operator=(GridMap&& other)
   {
-    if (this != &other) {
-      GridMap moved(std::move(other));
-      swap(moved);
-    }
-    return *this;
+    move(std::forward<GridMap>(other));
+    return (*this);
   }
 
   template <typename U>
@@ -101,18 +91,7 @@ class GridMap
   inline void init(int32_t x_size, int32_t y_size);
   inline void init(size_t x_size, size_t y_size, T value);
   inline void init(int32_t x_size, int32_t y_size, T value);
-  // Borrow an existing element slab and row buffer for the lifetime of this view.
-  void attachExternal(size_t x_size, size_t y_size, T* elements, T** rows)
-  {
-    GridMap view;
-    view.setShape(checkedDimension(x_size), checkedDimension(y_size), elements, rows);
-    swap(view);
-  }
-  void free()
-  {
-    GridMap empty_map;
-    swap(empty_map);
-  }
+  inline void free();
   inline bool empty() const;
   inline bool isInside(int32_t x, int32_t y) const;
 
@@ -120,91 +99,57 @@ class GridMap
   int32_t _x_size = 0;
   int32_t _y_size = 0;
   T** _data_map = nullptr;
-  std::unique_ptr<T[]> _elements;
-  std::unique_ptr<T*[]> _rows;
-
-  static int32_t checkedDimension(size_t size)
-  {
-    if (size > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::length_error("GridMap dimension exceeds int32_t");
-    }
-    return static_cast<int32_t>(size);
-  }
-  void setShape(int32_t x_size, int32_t y_size, T* elements, T** rows)
-  {
-    _x_size = x_size;
-    _y_size = y_size;
-    _data_map = empty() ? nullptr : rows;
-    if (_data_map != nullptr) {
-      for (int32_t i = 0; i < _x_size; ++i) {
-        _data_map[i] = elements + static_cast<size_t>(i) * _y_size;
-      }
-    }
-  }
-  void allocate(int32_t x_size, int32_t y_size)
-  {
-    if (x_size < 0 || y_size < 0) {
-      RTLOG.error(Loc::current(), "The map size setting error!");
-    }
-    if (x_size != 0 && y_size != 0) {
-      _elements.reset(new T[static_cast<size_t>(x_size) * y_size]);
-      _rows.reset(new T*[x_size]);
-    }
-    setShape(x_size, y_size, _elements.get(), _rows.get());
-  }
-  void swap(GridMap& other) noexcept
-  {
-    std::swap(_x_size, other._x_size);
-    std::swap(_y_size, other._y_size);
-    std::swap(_data_map, other._data_map);
-    _elements.swap(other._elements);
-    _rows.swap(other._rows);
-  }
-  void copy(const GridMap& other)
-  {
-    allocate(other._x_size, other._y_size);
-    if (!empty()) {
-      std::copy_n(other._data_map[0], static_cast<size_t>(_x_size) * _y_size, _elements.get());
-    }
-  }
-  void assignDataMap(const T& value)
-  {
-    if (!empty()) {
-      std::fill_n(_elements.get(), static_cast<size_t>(_x_size) * _y_size, value);
-    }
-  }
+  // function
+  inline void copy(const GridMap& other);
+  inline void move(GridMap&& other);
+  inline void initDataMap();
+  inline void copyDataMap(T** other_data_map);
+  inline void freeDataMap();
+  inline void assignDataMap(T value);
 };
+
+// public
 
 template <typename T>
 inline void GridMap<T>::init(size_t x_size, size_t y_size)
 {
-  init(checkedDimension(x_size), checkedDimension(y_size));
+  init(static_cast<int32_t>(x_size), static_cast<int32_t>(y_size));
 }
 
 template <typename T>
 inline void GridMap<T>::init(int32_t x_size, int32_t y_size)
 {
-  GridMap map;
-  map.allocate(x_size, y_size);
-  if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, double>) {
-    map.assignDataMap(0);
+  freeDataMap();
+  _x_size = x_size;
+  _y_size = y_size;
+  initDataMap();
+  if constexpr (std::is_same<T, int32_t>::value || std::is_same<T, double>::value) {
+    assignDataMap(0);
   }
-  swap(map);
 }
 
 template <typename T>
 inline void GridMap<T>::init(size_t x_size, size_t y_size, T value)
 {
-  init(checkedDimension(x_size), checkedDimension(y_size), value);
+  init(static_cast<int32_t>(x_size), static_cast<int32_t>(y_size), value);
 }
 
 template <typename T>
 inline void GridMap<T>::init(int32_t x_size, int32_t y_size, T value)
 {
-  GridMap map;
-  map.allocate(x_size, y_size);
-  map.assignDataMap(value);
-  swap(map);
+  freeDataMap();
+  _x_size = x_size;
+  _y_size = y_size;
+  initDataMap();
+  assignDataMap(value);
+}
+
+template <typename T>
+void GridMap<T>::free()
+{
+  _x_size = 0;
+  _y_size = 0;
+  freeDataMap();
 }
 
 template <typename T>
@@ -217,6 +162,75 @@ template <typename T>
 inline bool GridMap<T>::isInside(int32_t x, int32_t y) const
 {
   return 0 <= x && x < _x_size && 0 <= y && y < _y_size;
+}
+
+// private
+
+template <typename T>
+inline void GridMap<T>::copy(const GridMap& other)
+{
+  freeDataMap();
+  _x_size = other._x_size;
+  _y_size = other._y_size;
+  initDataMap();
+  copyDataMap(other._data_map);
+}
+
+template <typename T>
+inline void GridMap<T>::move(GridMap&& other)
+{
+  freeDataMap();
+  _x_size = std::move(other._x_size);
+  _y_size = std::move(other._y_size);
+  _data_map = other._data_map;
+  other._data_map = nullptr;
+}
+
+template <typename T>
+inline void GridMap<T>::initDataMap()
+{
+  if (_x_size < 0 || _y_size < 0) {
+    RTLOG.error(Loc::current(), "The map size setting error!");
+  }
+  if (_x_size == 0 || _y_size == 0) {
+    _data_map = nullptr;
+    return;
+  }
+  _data_map = new T*[_x_size];
+  _data_map[0] = new T[static_cast<size_t>(_x_size) * static_cast<size_t>(_y_size)];
+  for (int32_t i = 1; i < _x_size; i++) {
+    _data_map[i] = _data_map[i - 1] + _y_size;
+  }
+}
+
+template <typename T>
+inline void GridMap<T>::copyDataMap(T** other_data_map)
+{
+  for (int32_t i = 0; i < _x_size; i++) {
+    for (int32_t j = 0; j < _y_size; j++) {
+      _data_map[i][j] = other_data_map[i][j];
+    }
+  }
+}
+
+template <typename T>
+inline void GridMap<T>::freeDataMap()
+{
+  if (_data_map) {
+    delete[] _data_map[0];
+  }
+  delete[] _data_map;
+  _data_map = nullptr;
+}
+
+template <typename T>
+inline void GridMap<T>::assignDataMap(T value)
+{
+  for (int32_t i = 0; i < _x_size; i++) {
+    for (int32_t j = 0; j < _y_size; j++) {
+      _data_map[i][j] = value;
+    }
+  }
 }
 
 }  // namespace irt

@@ -16,9 +16,6 @@
 // ***************************************************************************************
 #include "RCXInterface.hpp"
 
-#include <type_traits>
-#include <unordered_set>
-
 #include "CapExtractor.hpp"
 #include "CaptabGenerator.hpp"
 #include "CompareSpefTool.hh"

@@ -22,13 +22,10 @@
  */
 #include <algorithm>
 #include <cstddef>
-#include <cstdint>
-#include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -42,7 +39,7 @@
 #include "design/InstEditAuthority.hh"
 #include "design/Net.hh"
 #include "design/Pin.hh"
-#include "geometry/Point.hh"
+#include "spatial/Point.hh"
 
 namespace icts {
 
@@ -64,7 +61,7 @@ auto Wrapper::writeClocksDetailed(Design& design, const std::vector<Clock*>& clo
 
 auto Wrapper::writeClocks(Design& design, const std::vector<Clock*>& clocks) -> bool
 {
-  return CtsClockIdbWriter(*this, design).writeClocksDetailed(clocks, technology, routes);
+  return writeClocksDetailed(design, clocks).success;
 }
 
 }  // namespace icts

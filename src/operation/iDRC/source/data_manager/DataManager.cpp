@@ -16,8 +16,6 @@
 // ***************************************************************************************
 #include "DataManager.hpp"
 
-#include <algorithm>
-
 #include "AdjacentCutSpacingRule.hpp"
 #include "Monitor.hpp"
 #include "ParallelRunLengthSpacingRule.hpp"

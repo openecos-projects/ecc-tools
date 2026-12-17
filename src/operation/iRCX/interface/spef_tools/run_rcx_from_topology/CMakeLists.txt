@@ -1,7 +1,6 @@
 add_library(ircx_tool_run_rcx_from_topology
   RunRCXFromTopologyTool.cc
   config/RunRCXFromTopologyConfig.cc
-  topology/SpefNameResolver.cc
   topology/SpefTopologyBuilder.cc
 )
 

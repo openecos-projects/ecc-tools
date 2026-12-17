@@ -26,15 +26,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,7 +43,6 @@
 #include "CtsDesignSource.hh"
 #include "Lib.hh"
 #include "config/Config.hh"
-#include "constraints/ElectricalLimits.hh"
 #include "design/Design.hh"
 #include "design/Inst.hh"
 #include "design/Pin.hh"
@@ -54,6 +50,8 @@
 namespace icts {
 namespace {
 
+constexpr double kMilliwattToWatt = 1.0 / 1000.0;
+constexpr double kClockToggleDensityNumerator = 2.0;
 constexpr std::array<idb::LibTable::TableType, 4> kCharArcTableTypes = {
     idb::LibTable::TableType::kCellRise,
     idb::LibTable::TableType::kCellFall,
@@ -284,6 +282,117 @@ auto queryConfiguredMaxCapBoundaryPf(std::optional<double> configured_max_cap_pf
   return std::nullopt;
 }
 
+auto flipTrans(idb::TransType trans_type) -> idb::TransType
+{
+  return trans_type == idb::TransType::kRise ? idb::TransType::kFall : idb::TransType::kRise;
+}
+
+auto lookupRootCellDelayNs(idb::LibCell* lib_cell, idb::LibArcSet* timing_arc_set, double input_slew_ns, double output_load_pf) -> std::optional<double>
+{
+  if (lib_cell == nullptr || timing_arc_set == nullptr || input_slew_ns < 0.0 || output_load_pf < 0.0) {
+    return std::nullopt;
+  }
+
+  const double output_load = convertPfLoadToLibUnit(lib_cell, output_load_pf);
+  double worst_delay_ns = 0.0;
+  bool has_delay = false;
+  for (const auto input_trans : {idb::TransType::kRise, idb::TransType::kFall}) {
+    const auto output_trans = timing_arc_set->isNegativeArc() != 0U ? flipTrans(input_trans) : input_trans;
+    if (!timing_arc_set->isMatchTimingType(output_trans)) {
+      continue;
+    }
+    const auto delay_values = timing_arc_set->getDelayOrConstrainCheckNs(input_trans, output_trans, input_slew_ns, output_load);
+    for (const double delay_ns : delay_values) {
+      if (!std::isfinite(delay_ns)) {
+        continue;
+      }
+      worst_delay_ns = has_delay ? std::max(worst_delay_ns, delay_ns) : delay_ns;
+      has_delay = true;
+    }
+  }
+  return has_delay ? std::optional<double>{worst_delay_ns} : std::nullopt;
+}
+
+auto lookupRootCellOutputSlewNs(idb::LibCell* lib_cell, idb::LibArcSet* timing_arc_set, double input_slew_ns, double output_load_pf) -> std::optional<double>
+{
+  if (lib_cell == nullptr || timing_arc_set == nullptr || input_slew_ns < 0.0 || output_load_pf < 0.0) {
+    return std::nullopt;
+  }
+
+  const double output_load = convertPfLoadToLibUnit(lib_cell, output_load_pf);
+  double worst_slew_ns = 0.0;
+  bool has_slew = false;
+  for (const auto input_trans : {idb::TransType::kRise, idb::TransType::kFall}) {
+    const auto output_trans = timing_arc_set->isNegativeArc() != 0U ? flipTrans(input_trans) : input_trans;
+    if (!timing_arc_set->isMatchTimingType(output_trans)) {
+      continue;
+    }
+    const auto slew_values = timing_arc_set->getSlewNs(input_trans, output_trans, input_slew_ns, output_load);
+    for (const double slew_ns : slew_values) {
+      if (!std::isfinite(slew_ns)) {
+        continue;
+      }
+      worst_slew_ns = has_slew ? std::max(worst_slew_ns, slew_ns) : slew_ns;
+      has_slew = true;
+    }
+  }
+  return has_slew ? std::optional<double>{worst_slew_ns} : std::nullopt;
+}
+
+auto lookupInternalPowerW(idb::LibCell* lib_cell, idb::LibPowerArcSet* power_arc_set, double input_slew_ns, double output_load_pf, double clock_period_ns)
+    -> std::optional<double>
+{
+  if (lib_cell == nullptr || power_arc_set == nullptr || input_slew_ns < 0.0 || output_load_pf < 0.0 || clock_period_ns <= 0.0) {
+    return std::nullopt;
+  }
+
+  const double output_load = convertPfLoadToLibUnit(lib_cell, output_load_pf);
+  const double output_toggle_per_ns = kClockToggleDensityNumerator / clock_period_ns;
+  double power_mw = 0.0;
+  bool has_power = false;
+
+  for (const auto& power_arc_ptr : power_arc_set->get_power_arcs()) {
+    auto* power_arc = power_arc_ptr.get();
+    if (power_arc == nullptr || power_arc->get_internal_power_info() == nullptr) {
+      continue;
+    }
+    auto* internal_power_info = power_arc->get_internal_power_info().get();
+    const double rise_energy_mw_ns
+        = lib_cell->convertInternalPowerTableToMwNs(internal_power_info->gatePower(idb::TransType::kRise, input_slew_ns, output_load));
+    const double fall_energy_mw_ns
+        = lib_cell->convertInternalPowerTableToMwNs(internal_power_info->gatePower(idb::TransType::kFall, input_slew_ns, output_load));
+    const double average_energy_mw_ns = (rise_energy_mw_ns + fall_energy_mw_ns) / 2.0;
+    if (std::isfinite(average_energy_mw_ns)) {
+      power_mw += output_toggle_per_ns * average_energy_mw_ns;
+      has_power = true;
+    }
+  }
+
+  return has_power ? std::optional<double>{power_mw * kMilliwattToWatt} : std::nullopt;
+}
+
+auto lookupLeakagePowerW(idb::LibCell* lib_cell) -> std::optional<double>
+{
+  if (lib_cell == nullptr) {
+    return std::nullopt;
+  }
+
+  const double default_leakage_power_w = lib_cell->get_cell_leakage_power();
+  if (lib_cell->has_cell_leakage_power()) {
+    return std::isfinite(default_leakage_power_w) && default_leakage_power_w >= 0.0 ? std::optional<double>{default_leakage_power_w} : std::nullopt;
+  }
+
+  double unconditional_leakage_power_w = 0.0;
+  bool has_unconditional_leakage = false;
+  for (auto* leakage_power : lib_cell->getLeakagePowerList()) {
+    if (leakage_power != nullptr && leakage_power->get_when().empty() && std::isfinite(leakage_power->get_value())) {
+      unconditional_leakage_power_w += leakage_power->get_value();
+      has_unconditional_leakage = true;
+    }
+  }
+  return has_unconditional_leakage ? std::optional<double>{unconditional_leakage_power_w} : std::nullopt;
+}
+
 }  // namespace
 
 
@@ -314,6 +423,28 @@ auto Wrapper::findLibertyCell(const std::string& cell_master) const -> idb::LibC
   return nullptr;
 }
 
+auto Wrapper::queryCellOutPinCapLimit(const std::string& cell_master) const -> std::optional<double>
+{
+  auto* lib_cell = findLibertyCell(cell_master);
+  if (lib_cell == nullptr) {
+    return std::nullopt;
+  }
+
+  idb::LibPort* input = nullptr;
+  idb::LibPort* output = nullptr;
+  lib_cell->bufferPorts(input, output);
+  if (output == nullptr) {
+    return std::nullopt;
+  }
+
+  auto cap_limit = output->get_port_cap_limit(idb::AnalysisMode::kMax);
+  if (!cap_limit.has_value() || !std::isfinite(*cap_limit) || *cap_limit <= 0.0) {
+    return std::nullopt;
+  }
+  const double cap_limit_pf = convertLibCapToPf(lib_cell, *cap_limit);
+  return std::isfinite(cap_limit_pf) && cap_limit_pf > 0.0 ? std::optional<double>{cap_limit_pf} : std::nullopt;
+}
+
 auto Wrapper::queryCellOutPinCapTableAxisMax(const std::string& cell_master) const -> std::optional<double>
 {
   return queryBufferTableAxisMax(findLibertyCell(cell_master), {idb::LibLutTableTemplate::Variable::TOTAL_OUTPUT_NET_CAPACITANCE,
@@ -334,9 +465,6 @@ auto Wrapper::queryLibertyClockSourceDriveCapLimit(const Pin* clock_source) cons
 
 auto Wrapper::queryClockSourceDriveCapLimit(const ClockSourceDriveCapLimitInput& input) const -> std::optional<double>
 {
-  if (input.configured_max_cap_pf.has_value() && (!std::isfinite(*input.configured_max_cap_pf) || *input.configured_max_cap_pf <= 0.0)) {
-    return std::nullopt;
-  }
   const auto* clock_source = input.clock_source;
   if (clock_source == nullptr) {
     return std::nullopt;
@@ -354,7 +482,7 @@ auto Wrapper::queryClockSourceDriveCapLimit(const ClockSourceDriveCapLimitInput&
     }
   }
   if (liberty_limit.has_value()) {
-    return input.configured_max_cap_pf.has_value() ? std::min(*liberty_limit, *input.configured_max_cap_pf) : liberty_limit;
+    return liberty_limit;
   }
 
   if (clock_source->get_inst() == nullptr && !clock_source->is_io()) {
@@ -371,6 +499,35 @@ auto Wrapper::queryClockSourceDriveCapLimit(const Config& config, const Pin* clo
       .configured_max_cap_pf = config.has_max_cap() && config.get_max_cap() > 0.0 ? std::optional<double>{config.get_max_cap()} : std::nullopt,
       .sdc_max_cap_pf = config.has_sdc_max_cap() && config.get_sdc_max_cap_pf() > 0.0 ? std::optional<double>{config.get_sdc_max_cap_pf()} : std::nullopt,
   });
+}
+
+auto Wrapper::queryCellInPinSlewLimit(const std::string& cell_master) const -> std::optional<double>
+{
+  auto* lib_cell = findLibertyCell(cell_master);
+  if (lib_cell == nullptr) {
+    return std::nullopt;
+  }
+
+  idb::LibPort* input = nullptr;
+  idb::LibPort* output = nullptr;
+  lib_cell->bufferPorts(input, output);
+  if (input == nullptr) {
+    return std::nullopt;
+  }
+
+  auto slew_limit = input->get_port_slew_limit(idb::AnalysisMode::kMax);
+  if (!slew_limit.has_value() || !std::isfinite(*slew_limit) || *slew_limit <= 0.0) {
+    return std::nullopt;
+  }
+  const double slew_limit_ns = convertLibTimeToNs(lib_cell, *slew_limit);
+  return std::isfinite(slew_limit_ns) && slew_limit_ns > 0.0 ? std::optional<double>{slew_limit_ns} : std::nullopt;
+}
+
+auto Wrapper::queryCellInPinSlewTableAxisMax(const std::string& cell_master) const -> std::optional<double>
+{
+  return queryBufferTableAxisMax(findLibertyCell(cell_master),
+                                 {idb::LibLutTableTemplate::Variable::INPUT_NET_TRANSITION, idb::LibLutTableTemplate::Variable::RELATED_PIN_TRANSITION,
+                                  idb::LibLutTableTemplate::Variable::INPUT_TRANSITION_TIME, idb::LibLutTableTemplate::Variable::CONSTRAINED_PIN_TRANSITION});
 }
 
 auto Wrapper::queryPinSlewLimit(const PinSlewLimitInput& input) const -> std::optional<double>
@@ -439,44 +596,6 @@ auto Wrapper::queryLibertyPinSlewLimit(const Pin* pin) const -> std::optional<do
   return std::nullopt;
 }
 
-auto Wrapper::queryLibertyElectricalPin(std::string_view master, std::string_view port) const -> const LibertyElectricalPin&
-{
-  static const LibertyElectricalPin empty;
-  if (master.empty()) {
-    return empty;
-  }
-  loadLibertyIfNeeded();
-  if (const auto cell_iter = _liberty_electrical_pins.find(master); cell_iter != _liberty_electrical_pins.end()) {
-    if (const auto port_iter = cell_iter->second.find(port); port_iter != cell_iter->second.end()) {
-      return port_iter->second;
-    }
-  }
-  return _liberty_electrical_pins[std::string(master)].emplace(std::string(port), readLibertyElectricalPin(master, port)).first->second;
-}
-
-auto Wrapper::readLibertyElectricalPin(std::string_view master, std::string_view port) const -> LibertyElectricalPin
-{
-  const auto& cells = std::as_const(_lib_cell_by_master);
-  const auto lib_iter = cells.find(std::string(master));
-  auto* cell = lib_iter == cells.end() ? nullptr : lib_iter->second;
-  auto* library = cell == nullptr ? nullptr : cell->get_owner_lib();
-  LibertyElectricalPin facts;
-  if (library != nullptr) {
-    facts.library_name = library->get_lib_name();
-    facts.slew_range = {
-        LibertySlewRange(library->get_slew_lower_threshold_pct_rise(), library->get_slew_upper_threshold_pct_rise(), library->get_slew_derate_from_library()),
-        LibertySlewRange(library->get_slew_lower_threshold_pct_fall(), library->get_slew_upper_threshold_pct_fall(), library->get_slew_derate_from_library())};
-    if (auto* lib_port = cell->get_cell_port_or_port_bus(normalizePortName(std::string(port)).c_str()); lib_port != nullptr) {
-      facts.max_slew_ns = lib_port->get_port_slew_limit(idb::AnalysisMode::kMax);
-      if (!facts.max_slew_ns) {
-        facts.max_slew_ns = library->get_default_max_transition();
-      }
-      facts.max_cap_pf = lib_port->get_port_cap_limit(idb::AnalysisMode::kMax);
-    }
-  }
-  return facts;
-}
-
 auto Wrapper::queryPinSlewLimit(const Config& config, const Pin* pin) const -> std::optional<double>
 {
   return queryPinSlewLimit(PinSlewLimitInput{
@@ -502,91 +621,19 @@ auto Wrapper::queryCellAreaUm2(const std::string& cell_master) const -> std::opt
   return std::nullopt;
 }
 
-auto Wrapper::queryLibertyFanoutLoad(const std::string& master, const std::string& port) const -> std::optional<double>
+auto Wrapper::queryCharInputPinCap(const std::string& cell_master) const -> std::optional<double>
 {
-  constexpr double default_fanout_load = 1.0;  // Same implicit Liberty load as the iSTA reader.
-  if (master.empty()) {
-    return default_fanout_load;
-  }
-  auto* cell = findLibertyCell(master);
-  auto* pin = cell == nullptr ? nullptr : cell->get_cell_port_or_port_bus(port.c_str());
-  if (pin == nullptr || cell->get_owner_lib() == nullptr) {
+  auto* lib_cell = findLibertyCell(cell_master);
+  if (lib_cell == nullptr) {
     return std::nullopt;
   }
-  const double value = pin->get_fanout_load().value_or(cell->get_owner_lib()->get_default_fanout_load().value_or(default_fanout_load));
-  return std::isfinite(value) && value >= 0.0 ? std::optional{value} : std::nullopt;
-}
-
-auto Wrapper::queryLibertyFanoutLimit(const std::string& master, const std::string& port) const -> std::optional<double>
-{
-  auto* cell = findLibertyCell(master);
-  auto* pin = cell == nullptr ? nullptr : cell->get_cell_port_or_port_bus(port.c_str());
-  if (pin == nullptr) {
+  idb::LibPort* input = nullptr;
+  idb::LibPort* output = nullptr;
+  lib_cell->bufferPorts(input, output);
+  if (input == nullptr) {
     return std::nullopt;
   }
-  auto limit = UsableElectricalLimit(pin->get_max_fanout().value_or(0.0));
-  if (!limit && cell->get_owner_lib() != nullptr) {
-    limit = UsableElectricalLimit(cell->get_owner_lib()->get_default_max_fanout().value_or(0.0));
-  }
-  return limit;
-}
-
-auto Wrapper::queryClockResizePulseMargin(const std::string& master, const std::string& port, bool high, double slew_ns, double other_slew_ns, double width_ns,
-                                          double period_ns) const -> std::optional<double>
-{
-  if (!(width_ns > 0.0) || !(width_ns < period_ns) || !std::isfinite(period_ns)) {
-    return std::nullopt;
-  }
-  if (master.empty()) {
-    return width_ns;
-  }
-  auto* cell = findLibertyCell(master);
-  auto* pin = cell == nullptr ? nullptr : cell->get_cell_port_or_port_bus(port.c_str());
-  if (pin == nullptr || cell->get_owner_lib() == nullptr) {
-    return std::nullopt;
-  }
-  const auto transition = high ? idb::TransType::kRise : idb::TransType::kFall;
-  auto width_limit = pin->get_min_pulse_width(transition).value_or(0.0);
-  auto period_limit = pin->get_min_period().value_or(0.0);
-  for (const auto& set : cell->get_cell_arcs()) {
-    for (const auto& arc : set->get_arcs()) {
-      if (arc == nullptr || arc->isDisableArc() || port != arc->get_snk_port()
-          || (!arc->isMpwArc() && arc->get_timing_type() != idb::LibArc::TimingType::kMinimunPeriod)) {
-        continue;
-      }
-      const auto type = high ? idb::LibTable::TableType::kRiseConstrain : idb::LibTable::TableType::kFallConstrain;
-      auto* model = arc->get_table_model();
-      if (model == nullptr || !model->isCheckModel()) {
-        return std::nullopt;
-      }
-      if (model->getTable(CAST_TYPE_TO_INDEX(type)) == nullptr) {
-        const auto opposite = high ? idb::LibTable::TableType::kFallConstrain : idb::LibTable::TableType::kRiseConstrain;
-        if (model->getTable(CAST_TYPE_TO_INDEX(opposite)) == nullptr) {
-          return std::nullopt;
-        }
-        continue;
-      }
-      auto* library = cell->get_owner_lib();
-      const double scale = library->convert_time_unit_to_ns(1.0);
-      const auto raw = model->gateCheckConstrain(transition, slew_ns / scale, other_slew_ns / scale);
-      if (!raw || !std::isfinite(*raw)) {
-        return std::nullopt;
-      }
-      auto& limit = arc->isMpwArc() ? width_limit : period_limit;
-      limit = std::max(limit, *raw * scale);
-    }
-  }
-  if (!std::isfinite(width_limit) || !std::isfinite(period_limit) || width_limit < 0.0 || period_limit < 0.0) {
-    return std::nullopt;
-  }
-  return std::min(width_ns - width_limit, period_ns - period_limit);
-}
-
-auto Wrapper::queryMasterPinCapacitance(const std::string& master, const std::string& port) const -> std::optional<double>
-{
-  auto* cell = findLibertyCell(master);
-  auto* pin = cell == nullptr ? nullptr : cell->get_cell_port_or_port_bus(port.c_str());
-  return queryLibPortCapacitancePf(cell, pin);
+  return queryLibPortCapacitancePf(lib_cell, input);
 }
 
 auto Wrapper::queryPinCapacitance(const Pin* pin) const -> std::optional<double>
@@ -636,6 +683,58 @@ auto Wrapper::queryPinCapacitance(const Pin* pin, bool early, WrapperTimingTrans
   }
   const auto nominal = lib_port->get_port_cap();
   return lib_port->has_port_cap() && std::isfinite(nominal) && nominal >= 0.0 ? std::optional<double>{nominal} : std::nullopt;
+}
+
+auto Wrapper::queryRootDriverCostDirect(const std::string& cell_master, double input_slew_ns, double output_load_pf, double clock_period_ns) const
+    -> RootDriverCost
+{
+  RootDriverCost cost{
+      .method = "direct",
+      .cell_master = cell_master,
+      .input_slew_ns = input_slew_ns,
+      .output_load_pf = output_load_pf,
+  };
+  if (cell_master.empty() || !std::isfinite(input_slew_ns) || !std::isfinite(output_load_pf) || !std::isfinite(clock_period_ns) || input_slew_ns < 0.0
+      || output_load_pf < 0.0 || clock_period_ns <= 0.0) {
+    return cost;
+  }
+  auto* lib_cell = findLibertyCell(cell_master);
+  if (lib_cell == nullptr) {
+    return cost;
+  }
+
+  idb::LibPort* input_port = nullptr;
+  idb::LibPort* output_port = nullptr;
+  lib_cell->bufferPorts(input_port, output_port);
+  if (input_port == nullptr || output_port == nullptr) {
+    return cost;
+  }
+
+  const auto timing_arc_set = findBufferArcSet(lib_cell);
+  auto power_arc_set = lib_cell->findLibertyPowerArcSet(input_port->get_port_name(), output_port->get_port_name());
+  if (!timing_arc_set.has_value() || *timing_arc_set == nullptr) {
+    return cost;
+  }
+  const auto cell_delay_ns = lookupRootCellDelayNs(lib_cell, *timing_arc_set, input_slew_ns, output_load_pf);
+  const auto output_slew_ns = lookupRootCellOutputSlewNs(lib_cell, *timing_arc_set, input_slew_ns, output_load_pf);
+  if (!cell_delay_ns.has_value() || !output_slew_ns.has_value()) {
+    return cost;
+  }
+  std::optional<double> internal_power_w;
+  if (power_arc_set.has_value() && *power_arc_set != nullptr) {
+    internal_power_w = lookupInternalPowerW(lib_cell, *power_arc_set, input_slew_ns, output_load_pf, clock_period_ns);
+  }
+  const auto leakage_power_w = lookupLeakagePowerW(lib_cell);
+  cost.valid = true;
+  cost.cell_delay_ns = *cell_delay_ns;
+  cost.output_slew_ns = *output_slew_ns;
+  if (internal_power_w.has_value() && leakage_power_w.has_value()) {
+    cost.power_available = true;
+    cost.internal_power_w = *internal_power_w;
+    cost.leakage_power_w = *leakage_power_w;
+    cost.cell_power_w = *internal_power_w + *leakage_power_w;
+  }
+  return cost;
 }
 
 auto Wrapper::queryBufferPorts(const std::string& cell_master) const -> std::optional<BufferPorts>

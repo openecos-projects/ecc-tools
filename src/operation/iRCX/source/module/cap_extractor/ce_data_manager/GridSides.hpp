@@ -1,23 +1,6 @@
 #pragma once
-#include <algorithm>
-
 #include "GridNeighborhood.hpp"
 namespace ircx::pattern {
-struct GridFace
-{
-  double width, spacing;
-};
-
-inline GridFace gridFace(double width, double gap, bool present)
-{
-  if (!present) return {width, -1};
-  if (gap > 1e-12) return {width, gap};
-  // At contact the two facing walls each give up half of the overlap.
-  // Keep a positive lookup spacing, in micrometres, for the closed gap.
-  constexpr double contact_spacing = 1e-5;
-  return {width + std::min(0.0, gap) / 2, contact_spacing};
-}
-
 struct GridSides
 {
   TopoEdge* lower = nullptr;

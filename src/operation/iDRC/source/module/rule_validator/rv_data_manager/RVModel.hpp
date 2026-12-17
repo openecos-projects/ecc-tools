@@ -51,13 +51,9 @@ class RVModel
   PlanarRect& get_cluster_bounds() { return _cluster_bounds; }
   std::vector<DRCShape>& get_drc_result_shape_list() { return _drc_result_shape_list; }
   std::set<ViolationType>& get_drc_check_type_set() { return _drc_check_type_set; }
-  const std::set<ViolationType>& get_drc_check_type_set() const { return _drc_check_type_set; }
   std::vector<DRCShape>& get_drc_check_region_list() { return _drc_check_region_list; }
   RVComParam& get_rv_com_param() { return _rv_com_param; }
-  const RVComParam& get_rv_com_param() const { return _rv_com_param; }
-  bool hasCheckRegions() const { return !_drc_check_region_list.empty(); }
   std::vector<RVCluster>& get_rv_cluster_list() { return _rv_cluster_list; }
-  const std::vector<RVCluster>& get_rv_cluster_list() const { return _rv_cluster_list; }
   std::vector<Violation>& get_violation_list() { return _violation_list; }
   // setter
   void set_rv_com_param(const RVComParam& rv_com_param) { _rv_com_param = rv_com_param; }

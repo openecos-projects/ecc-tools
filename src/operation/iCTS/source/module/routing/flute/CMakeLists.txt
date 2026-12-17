@@ -1,10 +1,11 @@
-add_library(icts_source_module_routing_flute FLUTERouter.cc)
+add_library(icts_source_module_routing_flute ${ICTS_MODULE_ROUTING}/flute/FLUTERouter.cc)
 
 target_link_libraries(
   icts_source_module_routing_flute
   PUBLIC
-  icts_source_data_manager_wire
+  icts_source_data_manager_routing
   PRIVATE
+  icts_source_module_routing_helper
   icts_source_toolkit_geometry
   icts_source_toolkit_logger
   flute

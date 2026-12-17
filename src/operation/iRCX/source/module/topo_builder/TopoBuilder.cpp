@@ -5,12 +5,13 @@
 //
 // iEDA is licensed under Mulan PSL v2.
 // You can use this software according to the terms and conditions of the Mulan PSL v2.
-// You may obtain a copy of the License at:
+// You may obtain a copy of Mulan PSL v2 at:
 // http://license.coscl.org.cn/MulanPSL2
 //
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #include "TopoBuilder.hpp"
@@ -24,221 +25,6 @@
 #include "Utility.hpp"
 
 namespace ircx {
-namespace {
-
-struct NetTopo
-{
-  std::vector<TopoNode> nodes;
-  std::vector<TopoEdge> edges;
-};
-
-GTLRectInt getSegmentEndpointShape(Segment& segment, const GTLPointInt& point)
-{
-  const bool is_horizontal = RCXUTIL.isHorizontalDominant(segment.get_start_point(), segment.get_end_point());
-  GTLRectInt& shape = segment.get_shape();
-  if (is_horizontal) {
-    return GTLRectInt(RCXUTIL.x(point), RCXUTIL.minY(shape), RCXUTIL.x(point), RCXUTIL.maxY(shape));
-  }
-  return GTLRectInt(RCXUTIL.minX(shape), RCXUTIL.y(point), RCXUTIL.maxX(shape), RCXUTIL.y(point));
-}
-
-void registerRouteAndViaNodes(NetNodeRegistry& nodes, std::vector<Segment>& segments, std::vector<Via>& vias)
-{
-  for (Segment& segment : segments) {
-    nodes.ensureNode(segment.get_layer_idx(), segment.get_start_point());
-    nodes.ensureNode(segment.get_layer_idx(), segment.get_end_point());
-  }
-  for (Via& via : vias) {
-    nodes.ensureNode(via.get_top_layer_shape().get_layer_idx(), via.get_point());
-    nodes.ensureNode(via.get_bottom_layer_shape().get_layer_idx(), via.get_point());
-  }
-}
-
-void appendSegmentEdge(int32_t net_idx, Segment& segment, NetNodeRegistry& nodes, std::vector<TopoEdge>& edges)
-{
-  const int32_t layer_idx = segment.get_layer_idx();
-  const auto& start = segment.get_start_point();
-  const auto& end = segment.get_end_point();
-  const int32_t start_node_idx = nodes.nodeIdx(layer_idx, start);
-  const int32_t end_node_idx = nodes.nodeIdx(layer_idx, end);
-  nodes.mergeShape(start_node_idx, getSegmentEndpointShape(segment, start));
-  nodes.mergeShape(end_node_idx, getSegmentEndpointShape(segment, end));
-
-  TopoEdge edge(net_idx);
-  edge.set_layer_idx(layer_idx);
-  const bool start_first = RCXUTIL.x(start) < RCXUTIL.x(end)
-                           || (RCXUTIL.x(start) == RCXUTIL.x(end) && RCXUTIL.y(start) <= RCXUTIL.y(end));
-  edge.set_start_node_idx(start_first ? start_node_idx : end_node_idx);
-  edge.set_end_node_idx(start_first ? end_node_idx : start_node_idx);
-  if (start.x() == end.x() && start.y() == end.y()) {
-    edge.set_shape(segment.get_shape());
-  } else {
-    edge.set_shape(segment.get_shape(), RCXUTIL.isHorizontalDominant(start, end));
-  }
-  edges.push_back(std::move(edge));
-}
-
-void appendMixedRouteContacts(int32_t net_idx, const std::vector<mixed_route::Line>& mixed_contacts,
-                              NetNodeRegistry& nodes, std::vector<TopoEdge>& edges,
-                              std::set<EndpointPair>& contact_endpoints)
-{
-  if (mixed_contacts.empty()) {
-    return;
-  }
-  std::set<EndpointPair> connected;
-  for (const auto& edge : edges) {
-    connected.emplace(std::minmax(edge.get_start_node_idx(), edge.get_end_node_idx()));
-  }
-  for (const auto& contact : mixed_contacts) {
-    const int32_t a = nodes.ensureNode(contact.layer, contact.a);
-    const int32_t b = nodes.ensureNode(contact.layer, contact.b);
-    const EndpointPair endpoints = std::minmax(a, b);
-    if (!connected.emplace(endpoints).second) {
-      continue;
-    }
-    contact_endpoints.emplace(endpoints);
-    auto& edge = edges.emplace_back(net_idx);
-    edge.set_layer_idx(contact.layer);
-    edge.set_start_node_idx(a);
-    edge.set_end_node_idx(b);
-    edge.set_is_contact(true);
-  }
-}
-
-void appendBridgeConnections(Net& net, NetNodeRegistry& nodes, std::vector<TopoNode>& node_list,
-                             std::vector<TopoEdge>& edges, const std::set<EndpointPair>& contact_endpoints)
-{
-  auto append_bridge = [&](Segment& bridge) {
-    const int32_t a = nodes.ensureNode(bridge.get_layer_idx(), bridge.get_start_point());
-    const int32_t b = nodes.ensureNode(bridge.get_layer_idx(), bridge.get_end_point());
-    if (!contact_endpoints.contains(std::minmax(a, b))) {
-      appendSegmentEdge(net.get_net_idx(), bridge, nodes, edges);
-    }
-  };
-  for (Segment& bridge : buildViaEnclosureConnections(net)) {
-    append_bridge(bridge);
-  }
-  for (Segment& bridge : buildPinToViaConnections(net, node_list, edges)) {
-    append_bridge(bridge);
-  }
-  for (Segment& bridge : buildOffsetPinViaConnections(net, node_list, edges)) {
-    append_bridge(bridge);
-  }
-}
-
-void appendViaEdges(int32_t net_idx, std::vector<Via>& vias, NetNodeRegistry& nodes, std::vector<TopoEdge>& edges)
-{
-  for (Via& via : vias) {
-    const int32_t top_layer_idx = via.get_top_layer_shape().get_layer_idx();
-    const int32_t bottom_layer_idx = via.get_bottom_layer_shape().get_layer_idx();
-    const int32_t top_node_idx = nodes.nodeIdx(top_layer_idx, via.get_point());
-    const int32_t bottom_node_idx = nodes.nodeIdx(bottom_layer_idx, via.get_point());
-    nodes.mergeShape(top_node_idx, via.get_top_layer_shape().get_shape());
-    nodes.mergeShape(bottom_node_idx, via.get_bottom_layer_shape().get_shape());
-
-    TopoEdge edge(net_idx);
-    edge.set_layer_idx(via.get_cut_layer_shape().get_layer_idx());
-    edge.set_start_node_idx(top_node_idx);
-    edge.set_end_node_idx(bottom_node_idx);
-    edge.set_shape(via.get_cut_layer_shape().get_shape());
-    edge.set_via_name(via.get_via_name());
-    if (via.get_cut_rects().empty()) {
-      edges.push_back(std::move(edge));
-    } else {
-      // Cuts share both electrical nodes. Extract parallel resistors using each
-      // cut's actual dimensions, including its individual etch correction.
-      for (const auto& cut : via.get_cut_rects()) {
-        edge.set_shape(cut);
-        edges.push_back(edge);
-      }
-    }
-  }
-}
-
-NetTopo buildNetTopo(Net& net)
-{
-  NetTopo net_topo;
-  NetNodeRegistry nodes(net, net_topo.nodes);
-
-  std::vector<mixed_route::Line> mixed_contacts;
-  auto segmented_routes = splitRoutes(net, mixed_contacts);
-  auto& segments = segmented_routes.empty() ? net.get_segment_list() : segmented_routes;
-  registerRouteAndViaNodes(nodes, segments, net.get_via_list());
-
-  const bool is_pin_only_net = segments.empty() && net.get_via_list().empty();
-  std::vector<Via> pin_vias;
-  if (is_pin_only_net) {
-    appendPinOnlyNetGeometry(RCXDM.getDatabase(), net, nodes, net_topo.edges, pin_vias);
-  }
-
-  for (Segment& segment : segments) {
-    appendSegmentEdge(net.get_net_idx(), segment, nodes, net_topo.edges);
-  }
-  auto contact_endpoints = is_pin_only_net ? std::set<EndpointPair>{} : mergeParallelRoutes(net_topo.edges, net_topo.nodes);
-  appendMixedRouteContacts(net.get_net_idx(), mixed_contacts, nodes, net_topo.edges, contact_endpoints);
-  appendBridgeConnections(net, nodes, net_topo.nodes, net_topo.edges, contact_endpoints);
-  appendViaEdges(net.get_net_idx(), is_pin_only_net ? pin_vias : net.get_via_list(), nodes, net_topo.edges);
-  return net_topo;
-}
-
-void buildRegularNetTopoList(TopoPool& topo_pool)
-{
-  LayoutData& layout_data = RCXDM.getDatabase().get_layout_data();
-  std::vector<Net>& net_list = layout_data.get_net_list();
-  int32_t net_num = layout_data.get_regular_net_num();
-
-  std::vector<NetTopo> net_topo_list(net_num);
-  const int32_t max_threads = RCXDM.getConfig().thread_number > 0 ? RCXDM.getConfig().thread_number : omp_get_max_threads();
-  const int32_t thread_num = RCXUTIL.getThreadNum(net_num, max_threads);
-#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
-  for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-    net_topo_list[net_idx] = buildNetTopo(net_list[net_idx]);
-  }
-
-  int32_t node_num = 0;
-  int32_t edge_num = 0;
-  for (const NetTopo& net_topo : net_topo_list) {
-    node_num += static_cast<int32_t>(net_topo.nodes.size());
-    edge_num += static_cast<int32_t>(net_topo.edges.size());
-  }
-
-  topo_pool.reserve(net_num, node_num, edge_num);
-  for (NetTopo& net_topo : net_topo_list) {
-    topo_pool.add_net(std::move(net_topo.nodes), std::move(net_topo.edges));
-  }
-
-#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
-  for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
-    std::span<TopoEdge> edge_list = topo_pool.get_net_edge_list(net_idx);
-    for (TopoEdge& edge : edge_list) {
-      edge.set_start_node_idx(topo_pool.get_node_idx(net_idx, edge.get_start_node_idx()));
-      edge.set_end_node_idx(topo_pool.get_node_idx(net_idx, edge.get_end_node_idx()));
-    }
-  }
-}
-
-void buildSpecialEdgeList(TopoPool& topo_pool)
-{
-  Net& special_net = RCXDM.getDatabase().get_layout_data().get_special_net();
-  std::vector<TopoEdge> special_edge_list;
-  special_edge_list.reserve(special_net.get_segment_list().size() + special_net.get_patch_list().size());
-
-  for (Segment& segment : special_net.get_segment_list()) {
-    TopoEdge edge;
-    edge.set_layer_idx(segment.get_layer_idx());
-    edge.set_shape(segment.get_shape());
-    special_edge_list.push_back(std::move(edge));
-  }
-  for (Patch& patch : special_net.get_patch_list()) {
-    TopoEdge edge;
-    edge.set_layer_idx(patch.get_layer_idx());
-    edge.set_shape(patch.get_shape());
-    special_edge_list.push_back(std::move(edge));
-  }
-  topo_pool.add_special_edge_list(std::move(special_edge_list));
-}
-
-}  // namespace
 
 namespace {
 using EndpointPair = std::pair<int32_t, int32_t>;
@@ -418,6 +204,8 @@ void TopoBuilder::destroyInst()
   }
 }
 
+// function
+
 void TopoBuilder::build()
 {
   Monitor monitor;
@@ -440,9 +228,12 @@ void TopoBuilder::buildRegularNetTopoList()
   LayoutData& layout_data = RCXDM.getDatabase().get_layout_data();
   std::vector<Net>& net_list = layout_data.get_net_list();
   int32_t net_num = layout_data.get_regular_net_num();
+  if (net_num == 0) {
+    return;
+  }
 
   std::vector<TBTopo> net_topo_list(net_num);
-  int32_t thread_num = RCXUTIL.getThreadNum(net_num, omp_get_max_threads());
+  int32_t thread_num = RCXUTIL.getThreadNum(net_num, RCXDM.getConfig().thread_number);
 #pragma omp parallel for schedule(dynamic) num_threads(thread_num)
   for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
     net_topo_list[net_idx] = buildNetTopo(net_list[net_idx]);
@@ -461,6 +252,7 @@ void TopoBuilder::buildRegularNetTopoList()
     topo_pool.add_net(std::move(net_topo.get_node_list()), std::move(net_topo.get_edge_list()));
   }
 
+#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
   for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
     std::span<TopoEdge> edge_list = topo_pool.get_net_edge_list(net_idx);
     for (TopoEdge& edge : edge_list) {
@@ -475,7 +267,8 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
   TBTopo net_topo;
   std::vector<TopoNode>& node_list = net_topo.get_node_list();
   std::vector<TopoEdge>& edge_list = net_topo.get_edge_list();
-  NetNodeRegistry nodes(net, node_list);
+  std::map<TBNodeKey, int32_t> node_key_to_idx_map;
+  std::set<std::string> consumed_pin_name_set;
 
   auto segmented_routes = splitRoutesAtViaCenters(net);
   auto& segments = segmented_routes.empty() ? net.get_segment_list() : segmented_routes;
@@ -596,13 +389,22 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
     append_bridge(bridge);
   }
 
-  for (Segment& segment : segments) {
-    appendSegmentEdge(net.get_net_idx(), segment, nodes, edge_list);
+  for (Via& via : net.get_via_list()) {
+    int32_t top_layer_idx = via.get_top_layer_shape().get_layer_idx();
+    int32_t bottom_layer_idx = via.get_bottom_layer_shape().get_layer_idx();
+    int32_t top_node_idx = node_key_to_idx_map[TBNodeKey(top_layer_idx, RCXUTIL.x(via.get_point()), RCXUTIL.y(via.get_point()))];
+    int32_t bottom_node_idx = node_key_to_idx_map[TBNodeKey(bottom_layer_idx, RCXUTIL.x(via.get_point()), RCXUTIL.y(via.get_point()))];
+    mergeNodeShape(node_list, top_node_idx, via.get_top_layer_shape().get_shape());
+    mergeNodeShape(node_list, bottom_node_idx, via.get_bottom_layer_shape().get_shape());
+
+    TopoEdge edge(net.get_net_idx());
+    edge.set_layer_idx(via.get_cut_layer_shape().get_layer_idx());
+    edge.set_start_node_idx(top_node_idx);
+    edge.set_end_node_idx(bottom_node_idx);
+    edge.set_shape(via.get_cut_layer_shape().get_shape());
+    edge.set_via_name(via.get_via_name());
+    edge_list.push_back(std::move(edge));
   }
-  auto contact_endpoints = is_pin_only_net ? std::set<EndpointPair>{} : mergeParallelRoutes(edge_list, node_list);
-  appendMixedRouteContacts(net.get_net_idx(), mixed_contacts, nodes, edge_list, contact_endpoints);
-  appendBridgeConnections(net, nodes, node_list, edge_list, contact_endpoints);
-  appendViaEdges(net.get_net_idx(), is_pin_only_net ? pin_vias : net.get_via_list(), nodes, edge_list);
   return net_topo;
 }
 

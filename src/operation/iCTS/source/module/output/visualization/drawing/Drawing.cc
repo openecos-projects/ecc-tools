@@ -41,7 +41,7 @@
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "io/Wrapper.hh"
-#include "routing/Router.hh"
+#include "router/Router.hh"
 
 namespace icts {
 namespace {
@@ -278,7 +278,7 @@ auto appendDegradedInsts(Design& design, Drawing& model) -> void
           .origin = inst->get_location(),
           .width_dbu = 0,
           .height_dbu = 0,
-          .role = LayoutInstRole::kTopologyBuffer,
+          .role = LayoutInstRole::kHTreeBuffer,
           .sink_domain = SinkDomainKind::kUnknown,
           .synthesis_phase = ClockLayoutPhase::kUnknown,
           .clock_index = clock_index,

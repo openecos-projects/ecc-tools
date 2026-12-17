@@ -26,7 +26,7 @@
 namespace icts {
 
 struct FastStaContext;
-struct FastStaPowerSummary;
+struct FastStaDirtyRegion;
 
 class FastStaPower
 {
@@ -34,7 +34,12 @@ class FastStaPower
   FastStaPower() = delete;
 
   static auto update(FastStaContext& context) -> bool;
-  static auto summarizeScope(const FastStaContext& context, double switching_power_w) -> FastStaPowerSummary;
+  static auto updateRegion(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> bool;
+
+ private:
+  friend class FastSTA;
+  // Authority journals prove unchanged nodes/nets already carry complete power.
+  static auto updatePreparedRegion(FastStaContext& context, const FastStaDirtyRegion& dirty_region) -> bool;
 };
 
 }  // namespace icts

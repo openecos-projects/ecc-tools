@@ -6,8 +6,11 @@ add_library(
 
 target_include_directories(
   icts_source_data_manager_adapter_sdc
-  INTERFACE
-  ${CMAKE_CURRENT_SOURCE_DIR}
+  PUBLIC
+  # First, so a plain "Config.hh" in this component means the CTS session
+  # configuration, not the Liberty parser's own Config.hh.
+  ${ICTS_DATA_MANAGER}/config
+  ${ICTS_DATA_MANAGER_ADAPTER_SDC}
   ${ICTS_DATA_MANAGER_ADAPTER}
   ${ICTS_DATA_MANAGER}
   PRIVATE
@@ -27,3 +30,12 @@ target_link_libraries(
   ista_interface
   ista_data_manager
 )
+
+if(DEBUG_ICTS_SOURCE_DATA_MANAGER_ADAPTER_SDC)
+  if(MSVC)
+    target_compile_options(icts_source_data_manager_adapter_sdc PRIVATE /Zi /Od /Ob0)
+    target_link_options(icts_source_data_manager_adapter_sdc PRIVATE /DEBUG)
+  else()
+    target_compile_options(icts_source_data_manager_adapter_sdc PRIVATE -g3 -O0 -fno-inline -fno-omit-frame-pointer)
+  endif()
+endif()

@@ -35,8 +35,8 @@
 #include "Logger.hh"
 #include "QOR.hh"
 #include "gtest/gtest.h"
-#include "output/report/QORReport.hh"
-#include "summary/StageSummary.hh"
+#include "output/qor/QORReport.hh"
+#include "stage/StageSummary.hh"
 
 namespace icts {
 namespace {

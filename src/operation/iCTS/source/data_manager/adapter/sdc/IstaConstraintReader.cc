@@ -1,0 +1,337 @@
+// ***************************************************************************************
+// Copyright (c) 2023-2025 Peng Cheng Laboratory
+// Copyright (c) 2023-2025 Institute of Computing Technology, Chinese Academy of Sciences
+// Copyright (c) 2023-2025 Beijing Institute of Open Source Chip
+//
+// iEDA is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+// http://license.coscl.org.cn/MulanPSL2
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+//
+// See the Mulan PSL v2 for more details.
+// ***************************************************************************************
+/**
+ * @file IstaConstraintReader.cc
+ * @brief Import native STA facts without retaining an engine or parser in CTS.
+ */
+#include "IstaConstraintReader.hh"
+
+#include <any>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "Database.hpp"
+#include "STAInterface.hpp"
+#include "TimingConstraints.hh"
+#include "common/AnalysisType.hpp"
+#include "common/TimingCaseValue.hpp"
+#include "common/TransType.hpp"
+#include "data_manager/DataManager.hpp"
+#include "network/Network.hpp"
+#include "network/Pin.hpp"
+#include "sdc/ElectricalLimits.hpp"
+#include "sdc/Sdc.hpp"
+#include "sdc/TimingClock.hpp"
+
+namespace icts {
+namespace {
+
+auto objectKind(ista::ClockSourceKind kind) -> SdcObjectKind
+{
+  switch (kind) {
+    case ista::ClockSourceKind::kPin:
+      return SdcObjectKind::kPin;
+    case ista::ClockSourceKind::kNet:
+      return SdcObjectKind::kNet;
+    case ista::ClockSourceKind::kPort:
+      return SdcObjectKind::kPort;
+  }
+  return SdcObjectKind::kUnknown;
+}
+
+auto exceptionObjectKind(ista::ExceptionObjectType kind) -> SdcObjectKind
+{
+  switch (kind) {
+    case ista::ExceptionObjectType::kPort:
+      return SdcObjectKind::kPort;
+    case ista::ExceptionObjectType::kPin:
+      return SdcObjectKind::kPin;
+    case ista::ExceptionObjectType::kNet:
+      return SdcObjectKind::kNet;
+    case ista::ExceptionObjectType::kClock:
+      return SdcObjectKind::kClock;
+    case ista::ExceptionObjectType::kCell:
+      return SdcObjectKind::kCell;
+  }
+  return SdcObjectKind::kUnknown;
+}
+
+auto exceptionType(ista::TimingExceptionType type) -> SdcExceptionType
+{
+  switch (type) {
+    case ista::TimingExceptionType::kFalsePath:
+      return SdcExceptionType::kFalsePath;
+    case ista::TimingExceptionType::kMaxDelay:
+      return SdcExceptionType::kMaxDelay;
+    case ista::TimingExceptionType::kMinDelay:
+      return SdcExceptionType::kMinDelay;
+    case ista::TimingExceptionType::kMulticycle:
+      return SdcExceptionType::kMulticycle;
+  }
+  return SdcExceptionType::kFalsePath;
+}
+
+auto objectName(const ista::Database& database, SdcObjectKind kind, const std::string& name) -> std::string;
+
+auto exceptionObjects(const ista::Database& database, const ista::ExceptionObjects& objects) -> std::vector<SdcObjectRef>
+{
+  std::vector<SdcObjectRef> result;
+  result.reserve(objects.size());
+  for (const auto& object : objects) {
+    const auto kind = exceptionObjectKind(object.type);
+    result.push_back({.kind = kind, .name = objectName(database, kind, object.name)});
+  }
+  return result;
+}
+
+auto electricalScope(ista::LimitObject scope) -> SdcElectricalScope
+{
+  switch (scope) {
+    case ista::LimitObject::kDesign:
+      return SdcElectricalScope::kDesign;
+    case ista::LimitObject::kPort:
+      return SdcElectricalScope::kPort;
+    case ista::LimitObject::kPin:
+      return SdcElectricalScope::kPin;
+    case ista::LimitObject::kLibPin:
+      return SdcElectricalScope::kLibPin;
+    case ista::LimitObject::kClock:
+      return SdcElectricalScope::kClock;
+  }
+  return SdcElectricalScope::kDesign;
+}
+
+auto transitionKind(ista::TransType edge) -> SdcTransition
+{
+  switch (edge) {
+    case ista::TransType::kRise:
+      return SdcTransition::kRise;
+    case ista::TransType::kFall:
+      return SdcTransition::kFall;
+    case ista::TransType::kNone:
+      return SdcTransition::kBoth;
+  }
+  return SdcTransition::kBoth;
+}
+
+auto caseValue(ista::TimingCaseValue value) -> SdcCaseValue
+{
+  switch (value) {
+    case ista::TimingCaseValue::kZero:
+      return SdcCaseValue::kZero;
+    case ista::TimingCaseValue::kOne:
+      return SdcCaseValue::kOne;
+    case ista::TimingCaseValue::kRise:
+      return SdcCaseValue::kRise;
+    case ista::TimingCaseValue::kFall:
+      return SdcCaseValue::kFall;
+    case ista::TimingCaseValue::kStatic:
+      return SdcCaseValue::kStatic;
+    case ista::TimingCaseValue::kNone:
+      return SdcCaseValue::kNone;
+  }
+  return SdcCaseValue::kNone;
+}
+
+auto objectName(const ista::Database& database, SdcObjectKind kind, const std::string& name) -> std::string
+{
+  if (kind != SdcObjectKind::kPin && kind != SdcObjectKind::kPort) {
+    return name;
+  }
+  const auto pin = database.network().pins().find(name);
+  if (pin == database.network().pins().end()) {
+    return name;
+  }
+  const auto& value = pin->second;
+  return value.get_is_port() ? value.get_pin_name() : value.get_instance_name() + "/" + value.get_pin_name();
+}
+
+auto clockDeclaration(const ista::Database& database, const std::string& name, const ista::TimingClock& clock) -> SdcClockDecl
+{
+  SdcClockDecl decl;
+  decl.clock_name = name;
+  decl.setup_uncertainty_ns = clock.get_setup_uncertainty();
+  decl.hold_uncertainty_ns = clock.get_hold_uncertainty();
+  decl.period_ns = clock.get_period();
+  decl.period_resolved = decl.period_ns > 0.0;
+  decl.is_virtual = clock.get_source_objects().empty();
+  const auto& generated = clock.get_generated_clock_definition();
+  decl.kind = generated.has_value() ? SdcClockDecl::Kind::kGenerated : SdcClockDecl::Kind::kPrimary;
+  decl.master_clock_name = clock.get_master_clock_name();
+  if (generated.has_value()) {
+    decl.divide_by = generated->divide_by.value_or(1.0);
+    decl.multiply_by = generated->multiply_by.value_or(1.0);
+    decl.divide_by_explicit = generated->divide_by.has_value();
+    decl.multiply_by_explicit = generated->multiply_by.has_value();
+    decl.invert = generated->invert;
+    decl.preinvert = generated->preinvert;
+    decl.combinational = generated->combinational;
+    decl.add = generated->add;
+    decl.duty_cycle_percent = generated->duty_cycle;
+    decl.generated_edges = generated->edges.value_or(std::vector<double>{});
+    decl.generated_edge_shifts_ns = generated->edge_shifts.value_or(std::vector<double>{});
+    if (!generated->master_source.empty()) {
+      decl.generated_sources.push_back({.kind = objectKind(generated->master_source_kind),
+                                        .name = objectName(database, objectKind(generated->master_source_kind), generated->master_source)});
+    }
+  }
+  decl.waveform_ns = clock.get_waveform();
+  decl.waveform_resolved = decl.period_resolved && !decl.waveform_ns.empty();
+  const auto& kinds = generated.has_value() ? generated->target_kinds : clock.get_source_kinds();
+  const auto& objects = clock.get_source_objects();
+  for (std::size_t index = 0U; index < objects.size(); ++index) {
+    const auto kind = index < kinds.size() ? objectKind(kinds[index]) : SdcObjectKind::kUnknown;
+    decl.targets.push_back({.kind = kind, .name = objectName(database, kind, objects[index])});
+  }
+  return decl;
+}
+
+auto rejected(SdcConstraintStatusCode status, const std::string& detail) -> SdcClockData
+{
+  SdcClockData data;
+  data.status = status;
+  data.issues.push_back({status, "native_sta_import", detail});
+  data.diagnostics.push_back("native_sta_import:" + detail);
+  return data;
+}
+
+struct OwnedStaSession
+{
+  ista::STAInterface* sta = nullptr;
+  ~OwnedStaSession() { sta->destroySTA(); }
+};
+
+}  // namespace
+
+
+auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
+{
+  SdcClockData data;
+  auto& sdc = database.sdc();
+  for (auto& [name, clock] : sdc.get_clock_map()) {
+    data.clocks.push_back(clockDeclaration(database, name, clock));
+    if (clock.get_is_propagated()) {
+      data.propagated_clocks.push_back({.kind = SdcObjectKind::kClock, .name = name});
+    }
+    for (const auto& [analysis, transitions] : clock.get_transition_map()) {
+      for (const auto& [transition, value] : transitions) {
+        data.clock_transitions.push_back({.clocks = {{.kind = SdcObjectKind::kClock, .name = name}},
+                                          .value_ns = value,
+                                          .transition = transitionKind(transition),
+                                          .min = analysis == ista::AnalysisType::kMin,
+                                          .max = analysis == ista::AnalysisType::kMax});
+      }
+    }
+  }
+  for (const auto& [name, value] : sdc.get_case_analysis_map()) {
+    data.case_analyses.push_back({.value = caseValue(value), .objects = {pinReference(database, name)}});
+  }
+  for (const auto& group : sdc.get_clock_group_list()) {
+    SdcClockGroupType type = SdcClockGroupType::kAsynchronous;
+    switch (group.get_type()) {
+      case ista::TimingClockGroupType::kAsynchronous:
+        type = SdcClockGroupType::kAsynchronous;
+        break;
+      case ista::TimingClockGroupType::kLogicallyExclusive:
+        type = SdcClockGroupType::kLogicallyExclusive;
+        break;
+      case ista::TimingClockGroupType::kPhysicallyExclusive:
+        type = SdcClockGroupType::kPhysicallyExclusive;
+        break;
+      case ista::TimingClockGroupType::kExclusive:
+        type = SdcClockGroupType::kExclusive;
+        break;
+    }
+    data.clock_groups.push_back(
+        {.groups = group.get_groups(), .type = type, .allow_paths = group.get_allow_paths(), .name = group.get_name(), .comment = group.get_comment()});
+  }
+  for (const auto& uncertainty : sdc.get_clock_uncertainty_list()) {
+    data.clock_uncertainties.push_back({.from_clocks = uncertainty.get_from_clocks(),
+                                        .to_clocks = uncertainty.get_to_clocks(),
+                                        .from_transition = transitionKind(uncertainty.get_from_trans_type()),
+                                        .to_transition = transitionKind(uncertainty.get_to_trans_type()),
+                                        .value_ns = uncertainty.get_value(),
+                                        .setup = uncertainty.get_setup(),
+                                        .hold = uncertainty.get_hold()});
+  }
+  for (const auto& [name, selectors] : sdc.clockPinConstraints()) {
+    for (const auto& [clock, constraint] : selectors) {
+      if (constraint.setup_uncertainty || constraint.hold_uncertainty) {
+        data.pin_uncertainties.push_back({pinReference(database, name), clock, constraint.setup_uncertainty, constraint.hold_uncertainty});
+      }
+    }
+  }
+  for (const auto& exception : sdc.get_path_exception_list()) {
+    SdcPathException fact{.type = exceptionType(exception.get_type()),
+                          .from_objects = exceptionObjects(database, exception.get_from_objects()),
+                          .through = {},
+                          .to_objects = exceptionObjects(database, exception.get_to_objects()),
+                          .from_transition = transitionKind(exception.get_from_trans_type()),
+                          .to_transition = transitionKind(exception.get_to_trans_type()),
+                          .setup_multiplier = exception.get_setup_multiplier(),
+                          .hold_multiplier = exception.get_hold_multiplier(),
+                          .delay_ns = exception.get_delay(),
+                          .setup = exception.get_setup(),
+                          .hold = exception.get_hold(),
+                          .rise = exception.get_rise(),
+                          .fall = exception.get_fall(),
+                          .ignore_clock_latency = exception.get_ignore_clock_latency(),
+                          .probe = exception.get_probe(),
+                          .setup_use_end_clock = exception.get_setup_use_end_clock(),
+                          .hold_use_end_clock = exception.get_hold_use_end_clock(),
+                          .comment = exception.get_comment()};
+    fact.through.reserve(exception.get_through_list().size());
+    for (const auto& through : exception.get_through_list()) {
+      fact.through.push_back({.objects = exceptionObjects(database, through.get_objects()), .transition = transitionKind(through.get_trans_type())});
+    }
+    data.path_exceptions.push_back(std::move(fact));
+  }
+  const auto fanout = sdc.get_max_fanout();
+  if (fanout.has_value()) {
+    data.electrical_limits.push_back(
+        {.rule = SdcElectricalRule::kFanout, .scope = SdcElectricalScope::kDesign, .object_name = database.network().name(), .value = *fanout});
+  }
+  for (const auto& [name, value] : sdc.get_port_max_fanout_map()) {
+    data.electrical_limits.push_back({.rule = SdcElectricalRule::kFanout, .scope = SdcElectricalScope::kPort, .object_name = name, .value = value});
+    data.ignored.push_back("scoped_fanout_limit_not_applied_to_global_budget:" + name);
+  }
+  // iSTA has already converted SDC values through the main Liberty units to ns/pF.
+  for (const auto& limit : sdc.electricalLimits().entries()) {
+    data.electrical_limits.push_back(
+        {.rule = limit.rule == ista::ElectricalRule::kTransition ? SdcElectricalRule::kTransition : SdcElectricalRule::kCapacitance,
+         .scope = electricalScope(limit.object),
+         .object_name = limit.object == ista::LimitObject::kPin ? objectName(database, SdcObjectKind::kPin, limit.name) : limit.name,
+         .value = limit.value,
+         .clock_path = limit.clock_path,
+         .transition = transitionKind(limit.edge),
+         .force = limit.force});
+    if (limit.object != ista::LimitObject::kDesign) {
+      data.ignored.push_back("scoped_electrical_limit_not_applied_to_global_budget:" + limit.name);
+    }
+  }
+  return data;
+}
+
+}  // namespace icts

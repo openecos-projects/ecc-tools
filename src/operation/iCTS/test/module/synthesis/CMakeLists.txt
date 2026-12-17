@@ -1,25 +1,7 @@
-icts_add_test_executable(
-  UnifiedClusterTest
-  SOURCES
-    ${ICTS_TEST}/module/synthesis/UnifiedClusterTest.cc
-  LIBS
-    icts_source_module_synthesis_clustering
-    icts_source_module_routing
-)
-
-icts_add_test_executable(
-  UnifiedOptTest
-  SOURCES
-    ${ICTS_TEST}/module/synthesis/UnifiedOptTest.cc
-  LIBS
-    icts_source_module_synthesis_clustering
-    icts_source_module_synthesis_optimization
-)
+add_subdirectory(htree)
 
 icts_add_test_executable(
   icts_test_module_synthesis
   SOURCES
     ${ICTS_TEST}/module/synthesis/TopologyTest.cc
-  LIBS
-    icts_source_module_synthesis_realization
 )

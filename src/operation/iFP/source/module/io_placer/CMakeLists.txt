@@ -8,7 +8,6 @@ endif()
 
 add_library(ifp_io_placer
     ${IFP_MODULE}/io_placer/IOPlacer.cpp
-    ${IFP_MODULE}/io_placer/PadDefinition.cpp
     ${IFP_MODULE}/io_placer/IOCellPlacer.cpp
 )
 

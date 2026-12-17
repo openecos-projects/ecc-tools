@@ -20,14 +20,13 @@
 #include <functional>
 #include <map>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
-#include <vector>
+
+#if 1  // 前置声明
 
 
 namespace ilvs {
 enum class ConnectType;
-class Database;
 class DefData;
 class DesignData;
 class NetRoutingGraph;
@@ -36,6 +35,8 @@ class Net;
 class RoutingShape;
 class Shape;
 }  // namespace ilvs
+
+#endif
 
 namespace ilvs {
 
@@ -47,6 +48,9 @@ class LVSInterface
   static LVSInterface& getInst();
   static void destroyInst();
 
+#if 1  // 外部调用LVS的API
+
+#if 1  // iLVS
   void initLVS(std::map<std::string, std::any> config_map);
   void runLVS();
   void destroyLVS();
@@ -54,15 +58,11 @@ class LVSInterface
   void abortLVS() noexcept;
 #endif
 
- private:
-  struct WrapConnectivityCache
-  {
-    explicit WrapConnectivityCache(idb::IdbDesign* design);
+#endif
 
-    std::unordered_map<idb::IdbNet*, ConnectType> regular_net_connect_types;
-    std::unordered_map<idb::IdbSpecialNet*, std::vector<idb::IdbPin*>> wildcard_pins_by_special_net;
-    std::vector<idb::IdbSpecialNet*> wildcard_special_net_list;
-  };
+#if 1  // LVS调用外部的API
+
+#if 1  // 顶层数据
 
 #if 1  // 输入
   void input(std::map<std::string, std::any>& config_map);
@@ -72,6 +72,15 @@ class LVSInterface
   void setDatabaseWrapper(std::function<void()> database_wrapper);
 #endif
 
+#if 1  // 输出
+  void output();
+#endif
+
+#endif
+
+#endif
+
+ private:
   static LVSInterface* _lvs_interface_instance;
   std::function<void()> _database_wrapper;
 

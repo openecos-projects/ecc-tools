@@ -32,10 +32,6 @@ class DRCInterface;
 class DataManager
 {
  public:
-  using MacroObsLayerId = std::pair<std::size_t, std::size_t>;
-  using MacroObsIndexBox = bg::model::box<bg::model::d2::point_xy<int64_t>>;
-  using MacroObsLayerRTree = bgi::rtree<std::pair<MacroObsIndexBox, MacroObsLayerId>, bgi::quadratic<16>>;
-
   static void initInst();
   static DataManager& getInst();
   static void destroyInst();
@@ -65,7 +61,6 @@ class DataManager
   // config & database
   Config _config;
   Database _database;
-  std::map<std::pair<bool, int32_t>, MacroObsLayerRTree> _macro_obs_layer_indexes;
   int32_t _only_pitch = -1;
 
   DataManager() = default;
