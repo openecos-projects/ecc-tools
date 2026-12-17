@@ -19,6 +19,7 @@
 #include <span>
 
 #include "MixedRouteContacts.hpp"
+#include "NetNodeRegistry.hpp"
 #include "OffsetPinViaConnections.hpp"
 #include "PinOnlyTopology.hpp"
 #include "PinToViaConnections.hpp"
@@ -38,90 +39,6 @@ GTLRectInt getSegmentEndpointShape(Segment& segment, const GTLPointInt& point)
   }
   return GTLRectInt(RCXUTIL.minX(shape), RCXUTIL.y(point), RCXUTIL.maxX(shape), RCXUTIL.y(point));
 }
-
-// Tracks unique (layer, x, y) topology nodes for one net, binding each logical
-// pin at most once and merging endpoint bounding shapes incrementally.
-class NetNodeRegistry
-{
- public:
-  NetNodeRegistry(Net& net, std::vector<TopoNode>& nodes) : _net(net), _nodes(nodes) {}
-
-  int32_t ensureNode(int32_t layer_idx, const GTLPointInt& point)
-  {
-    const TBNodeKey key(layer_idx, RCXUTIL.x(point), RCXUTIL.y(point));
-    if (const auto it = _key_to_idx.find(key); it != _key_to_idx.end()) {
-      return it->second;
-    }
-
-    TopoNode node(_net.get_net_idx());
-    node.set_layer_idx(layer_idx);
-    node.set_point(point);
-    if (!tryBindPin(node, layer_idx, point)) {
-      node.set_shape(GTLRectInt(RCXUTIL.x(point) - 1, RCXUTIL.y(point) - 1, RCXUTIL.x(point) + 1, RCXUTIL.y(point) + 1));
-    }
-
-    const int32_t idx = static_cast<int32_t>(_nodes.size());
-    _nodes.push_back(std::move(node));
-    _key_to_idx.emplace(key, idx);
-    return idx;
-  }
-
-  int32_t nodeIdx(int32_t layer_idx, const GTLPointInt& point) const
-  {
-    return _key_to_idx.at(TBNodeKey(layer_idx, point.x(), point.y()));
-  }
-
-  void mergeShape(int32_t node_idx, const GTLRectInt& shape)
-  {
-    TopoNode& node = _nodes[node_idx];
-    if (!node.get_is_shape_valid()) {
-      node.set_shape(shape);
-      node.set_is_shape_valid(true);
-      return;
-    }
-    node.set_shape(RCXUTIL.getBoundingRect(node.get_shape(), shape));
-  }
-
-  void resetShape(int32_t node_idx) { _nodes[node_idx].set_is_shape_valid(false); }
-
-  PinOnlyNodeCallbacks asPinOnlyCallbacks()
-  {
-    return {
-        [this](int32_t layer_idx, const GTLPointInt& point) { return ensureNode(layer_idx, point); },
-        [this](int32_t node_idx) { resetShape(node_idx); },
-        [this](int32_t node_idx, const GTLRectInt& shape) { mergeShape(node_idx, shape); },
-    };
-  }
-
- private:
-  bool tryBindPin(TopoNode& node, int32_t layer_idx, const GTLPointInt& point)
-  {
-    for (Pin& pin : _net.get_pin_list()) {
-      if (_consumed_pins.contains(pin.get_pin_name())) {
-        continue;
-      }
-      for (LayerShape& layer_shape : pin.get_layer_shape_list()) {
-        if (layer_shape.get_layer_idx() != layer_idx) {
-          continue;
-        }
-        GTLRectInt& pin_shape = layer_shape.get_shape();
-        if (RCXUTIL.rectContainsPoint(pin_shape, point)) {
-          _consumed_pins.insert(pin.get_pin_name());
-          node.set_pin_name(pin.get_pin_name());
-          node.set_shape(pin_shape);
-          node.set_is_shape_valid(true);
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  Net& _net;
-  std::vector<TopoNode>& _nodes;
-  std::map<TBNodeKey, int32_t> _key_to_idx;
-  std::set<std::string> _consumed_pins;
-};
 
 void registerRouteAndViaNodes(NetNodeRegistry& nodes, std::vector<Segment>& segments, std::vector<Via>& vias)
 {
@@ -268,8 +185,10 @@ void TopoBuilder::build()
   Monitor monitor;
   RCXLOG.info(Loc::current(), "Starting...");
 
-  buildRegularNetTopoList();
-  buildSpecialEdgeList();
+  TopoPool topo_pool;
+  buildRegularNetTopoList(topo_pool);
+  buildSpecialEdgeList(topo_pool);
+  RCXDM.getDatabase().get_topo_pool() = std::move(topo_pool);
 
   RCXLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
@@ -278,14 +197,15 @@ void TopoBuilder::build()
 
 TopoBuilder* TopoBuilder::_tb_instance = nullptr;
 
-void TopoBuilder::buildRegularNetTopoList()
+void TopoBuilder::buildRegularNetTopoList(TopoPool& topo_pool)
 {
   LayoutData& layout_data = RCXDM.getDatabase().get_layout_data();
   std::vector<Net>& net_list = layout_data.get_net_list();
   int32_t net_num = layout_data.get_regular_net_num();
 
   std::vector<TBTopo> net_topo_list(net_num);
-  int32_t thread_num = RCXUTIL.getThreadNum(net_num, omp_get_max_threads());
+  const int32_t max_threads = RCXDM.getConfig().thread_number > 0 ? RCXDM.getConfig().thread_number : omp_get_max_threads();
+  const int32_t thread_num = RCXUTIL.getThreadNum(net_num, max_threads);
 #pragma omp parallel for schedule(dynamic) num_threads(thread_num)
   for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
     net_topo_list[net_idx] = buildNetTopo(net_list[net_idx]);
@@ -298,12 +218,12 @@ void TopoBuilder::buildRegularNetTopoList()
     edge_num += static_cast<int32_t>(net_topo.get_edge_list().size());
   }
 
-  TopoPool& topo_pool = RCXDM.getDatabase().get_topo_pool();
   topo_pool.reserve(net_num, node_num, edge_num);
   for (TBTopo& net_topo : net_topo_list) {
     topo_pool.add_net(std::move(net_topo.get_node_list()), std::move(net_topo.get_edge_list()));
   }
 
+#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
   for (int32_t net_idx = 0; net_idx < net_num; ++net_idx) {
     std::span<TopoEdge> edge_list = topo_pool.get_net_edge_list(net_idx);
     for (TopoEdge& edge : edge_list) {
@@ -328,7 +248,7 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
   const bool is_pin_only_net = segments.empty() && net.get_via_list().empty();
   std::vector<Via> pin_vias;
   if (is_pin_only_net) {
-    appendPinOnlyNetGeometry(RCXDM.getDatabase(), net, nodes.asPinOnlyCallbacks(), edge_list, pin_vias);
+    appendPinOnlyNetGeometry(RCXDM.getDatabase(), net, nodes, edge_list, pin_vias);
   }
 
   for (Segment& segment : segments) {
@@ -341,7 +261,7 @@ TBTopo TopoBuilder::buildNetTopo(Net& net)
   return net_topo;
 }
 
-void TopoBuilder::buildSpecialEdgeList()
+void TopoBuilder::buildSpecialEdgeList(TopoPool& topo_pool)
 {
   Net& special_net = RCXDM.getDatabase().get_layout_data().get_special_net();
   std::vector<TopoEdge> special_edge_list;
@@ -359,7 +279,7 @@ void TopoBuilder::buildSpecialEdgeList()
     edge.set_shape(patch.get_shape());
     special_edge_list.push_back(std::move(edge));
   }
-  RCXDM.getDatabase().get_topo_pool().add_special_edge_list(std::move(special_edge_list));
+  topo_pool.add_special_edge_list(std::move(special_edge_list));
 }
 
 }  // namespace ircx

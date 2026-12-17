@@ -19,10 +19,12 @@
 #include <cstdlib>
 #include <map>
 
+#include "CEModel.hpp"
 #include "GridSides.hpp"
 #include "PatternCrossLayers.hpp"
 #include "ProcessBinding.hpp"
 #include "ProcessEvaluator.hpp"
+#include "ReciprocalCap.hpp"
 #include "TopologyWires.hpp"
 #include "Utility.hpp"
 

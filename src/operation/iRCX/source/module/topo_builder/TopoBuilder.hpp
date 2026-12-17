@@ -21,7 +21,6 @@
 #include "Net.hpp"
 #include "RCXHeader.hpp"
 #include "Segment.hpp"
-#include "TBModel.hpp"
 #include "TBNodeKey.hpp"
 #include "TBTopo.hpp"
 #include "TopoNode.hpp"
@@ -49,9 +48,9 @@ class TopoBuilder
   TopoBuilder& operator=(const TopoBuilder& other) = delete;
   TopoBuilder& operator=(TopoBuilder&& other) = delete;
 
-  void buildRegularNetTopoList();
+  void buildRegularNetTopoList(TopoPool& topo_pool);
   TBTopo buildNetTopo(Net& net);
-  void buildSpecialEdgeList();
+  void buildSpecialEdgeList(TopoPool& topo_pool);
 };
 
 }  // namespace ircx

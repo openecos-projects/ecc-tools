@@ -44,7 +44,9 @@ void reportDrawnRoutingShorts(LayoutData& layout)
     const SpatialIndex index(shapes.begin(), shapes.end());
     const auto& layer_name = routing_layers.at(layer).get_layer_name();
     std::set<std::pair<std::size_t, std::size_t>> reported;
-    for (const auto& [shape, net] : shapes) {
+    for (const auto& entry : shapes) {
+      const auto& shape = entry.first;
+      const std::size_t net = entry.second;
       const auto candidates = bgi::intersects(shape) && bgi::satisfies([net](const Shape& other) { return other.second < net; });
       for (auto it = index.qbegin(candidates); it != index.qend(); ++it) {
         const auto& [other, other_net] = *it;

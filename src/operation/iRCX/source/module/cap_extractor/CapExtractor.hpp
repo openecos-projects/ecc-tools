@@ -15,7 +15,6 @@
 // ***************************************************************************************
 #pragma once
 
-#include "CEModel.hpp"
 #include "CornerData.hpp"
 #include "CrossLayerOverlap.hpp"
 #include "DataManager.hpp"
@@ -24,10 +23,11 @@
 #include "Monitor.hpp"
 #include "ProcessConductor.hpp"
 #include "RCXHeader.hpp"
-#include "ReciprocalCap.hpp"
 #include "TopoEdge.hpp"
 
 namespace ircx {
+
+struct CEModel;
 
 #define RCXCE (ircx::CapExtractor::getInst())
 

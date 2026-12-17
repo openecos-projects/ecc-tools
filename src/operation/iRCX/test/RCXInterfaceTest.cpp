@@ -477,6 +477,74 @@ void checkOffsetPinToViaContact()
   }
 }
 
+void checkTopoRebuildAndPinOnlySpan()
+{
+  InterfaceFixture fixture;
+  fixture.prepare();
+  fixture.addNet("n1", 3000);
+  fixture.init();
+  auto& database = RCXDM.getDatabase();
+
+  // 1. Rebuilding TopoBuilder twice on a multi-net design must keep all node indices valid and stable.
+  TopoBuilder::initInst();
+  RCXTB.build();
+  const auto first_nodes_0 = database.get_topo_pool().get_net_node_list(0).size();
+  const auto first_nodes_1 = database.get_topo_pool().get_net_node_list(1).size();
+  RCXTB.build();
+  TopoBuilder::destroyInst();
+  auto& pool = database.get_topo_pool();
+  require(pool.get_net_node_list(0).size() == first_nodes_0 && pool.get_net_node_list(1).size() == first_nodes_1
+              && pool.get_node_pool().size() == first_nodes_0 + first_nodes_1,
+          "rebuilding TopoBuilder changed multi-net node counts");
+  const auto total_nodes = static_cast<int32_t>(pool.get_node_pool().size());
+  for (int32_t net_idx = 0; net_idx < 2; ++net_idx) {
+    for (const auto& edge : pool.get_net_edge_list(net_idx)) {
+      require(edge.get_start_node_idx() >= 0 && edge.get_start_node_idx() < total_nodes
+                  && edge.get_end_node_idx() >= 0 && edge.get_end_node_idx() < total_nodes,
+              "rebuilding TopoBuilder left out-of-range edge node indices");
+    }
+  }
+
+  // 2. Pin-only net: a disconnected wider same-layer pin shape must not shorten the narrow shape's span,
+  //    whereas a touching wider same-layer pin shape must shorten the crossing end by half width.
+  auto& net0 = database.get_layout_data().get_net_list().at(0);
+  const auto layer = net0.get_segment_list().front().get_layer_idx();
+  for (const bool touching : {false, true}) {
+    net0.get_segment_list().clear();
+    net0.get_via_list().clear();
+    net0.get_pin_list().clear();
+    Pin pin;
+    pin.set_pin_name("p_span");
+    pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(0, 0, 1000, 100));
+    if (touching) {
+      pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(-100, -100, 100, 200));
+    } else {
+      pin.get_layer_shape_list().emplace_back(layer, GTLRectInt(-100, 500, 100, 900));
+    }
+    net0.get_pin_list().push_back(std::move(pin));
+
+    TopoBuilder::initInst();
+    RCXTB.build();
+    TopoBuilder::destroyInst();
+    auto nodes = database.get_topo_pool().get_net_node_list(0);
+    bool has_x0 = false;
+    bool has_x50 = false;
+    for (auto& node : nodes) {
+      if (node.get_point() == GTLPointInt(0, 50)) {
+        has_x0 = true;
+      }
+      if (node.get_point() == GTLPointInt(50, 50)) {
+        has_x50 = true;
+      }
+    }
+    if (touching) {
+      require(!has_x0 && has_x50, "touching wider same-layer shape failed to shorten pin crossing end");
+    } else {
+      require(has_x0 && !has_x50, "disconnected wider same-layer shape falsely shortened pin span");
+    }
+  }
+}
+
 void checkMissingDatabase(bool has_lef, bool has_def, bool retry = false)
 {
   InterfaceFixture fixture;
@@ -519,6 +587,7 @@ int main(int argc, char** argv)
     } else if (scenario == "pin_via_contact") {
       checkPinToViaContact();
       checkOffsetPinToViaContact();
+      checkTopoRebuildAndPinOnlySpan();
     } else if (scenario == "touching_routes") {
       checkTouchingRoutes();
       checkDuplicateContacts();

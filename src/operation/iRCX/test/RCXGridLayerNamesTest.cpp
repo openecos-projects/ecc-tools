@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "CapExtractor.hpp"
+#include "grid/PatternGrid.hpp"
 #include "Utility.hpp"
 
 using namespace ircx;

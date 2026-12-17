@@ -17,6 +17,8 @@
 #include "SPEFWriter.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <limits>
 #include <fstream>
 #include <stdexcept>
 
@@ -128,7 +130,7 @@ void SPEFWriter::buildNameMap(SPEFNameMap& spef_name_map)
       const auto delimiter = findPinDelimiter(pin_name);
       if (delimiter != std::string::npos) {
         spef_name_map.addInstance(pin_name.substr(0, delimiter));
-      } else if (!spef_name_map.findPortIdx(pin_name)) {
+      } else if (!spef_name_map.hasPort(pin_name)) {
         spef_name_map.addPort(pin_name, getPinDirection(net, pin_name));
       }
     }
@@ -212,13 +214,14 @@ void SPEFWriter::buildNetCouplingRefList(SWModel& sw_model, int32_t corner_idx)
 
     int32_t first_edge_idx = coupling_key.get_first_edge_idx();
     int32_t second_edge_idx = coupling_key.get_second_edge_idx();
-    if (first_edge_idx >= static_cast<int32_t>(topo_pool.get_edge_pool().size()) || second_edge_idx >= static_cast<int32_t>(topo_pool.get_edge_pool().size())) {
+    const int32_t edge_pool_size = static_cast<int32_t>(topo_pool.get_edge_pool().size());
+    if (first_edge_idx < 0 || second_edge_idx < 0 || first_edge_idx >= edge_pool_size || second_edge_idx >= edge_pool_size) {
       continue;
     }
 
     TopoEdge& first_edge = topo_pool.get_edge(first_edge_idx);
     TopoEdge& second_edge = topo_pool.get_edge(second_edge_idx);
-    if (first_edge.get_net_idx() >= net_num || second_edge.get_net_idx() >= net_num) {
+    if (first_edge.get_net_idx() < 0 || second_edge.get_net_idx() < 0 || first_edge.get_net_idx() >= net_num || second_edge.get_net_idx() >= net_num) {
       continue;
     }
 
@@ -316,8 +319,12 @@ void SPEFWriter::writePortList(std::ostream& spef_file_stream, SPEFNameMap& spef
     return;
   }
   spef_file_stream << "\n*PORTS\n\n";
-  for (const auto& [port_idx, port] : spef_name_map.get_idx_to_port_map()) {
-    spef_file_stream << "*" << port_idx << " " << getSPEFDirection(port.direction) << "\n";
+  for (const auto& port : spef_name_map.get_ports()) {
+    if (port.index.has_value()) {
+      spef_file_stream << "*" << *port.index << " " << getSPEFDirection(port.direction) << "\n";
+    } else {
+      spef_file_stream << escapeSPEFName(port.name) << " " << getSPEFDirection(port.direction) << "\n";
+    }
   }
 }
 
@@ -461,7 +468,7 @@ void SPEFWriter::writeConnSection(SWModel& sw_model, std::ostream& spef_file_str
     const double x = RCXUTIL.x(node.get_point()) * micron_per_dbu;
     const double y = RCXUTIL.y(node.get_point()) * micron_per_dbu;
     const auto port_idx = spef_name_map.findPortIdx(node.get_pin_name());
-    const Direction port_direction = port_idx ? spef_name_map.getPortDirection(*port_idx) : getPinDirection(net, node.get_pin_name());
+    const Direction port_direction = spef_name_map.findPortDirection(node.get_pin_name()).value_or(getPinDirection(net, node.get_pin_name()));
     const std::string port_ref = port_idx ? RCXUTIL.getString("*", *port_idx) : escapeSPEFName(node.get_pin_name());
     spef_file_stream << "*P " << port_ref << " " << getSPEFDirection(port_direction) << " *C " << std::fixed << std::setprecision(3) << x << " " << y;
     writeNodeGeometry(sw_model, spef_file_stream, node, micron_per_dbu);
@@ -547,12 +554,16 @@ void SPEFWriter::getNearestNodePair(TopoEdge& self_edge, TopoEdge& other_edge, i
   TopoPool& topo_pool = RCXDM.getDatabase().get_topo_pool();
   int32_t self_node_idx_list[2] = {self_edge.get_start_node_idx(), self_edge.get_end_node_idx()};
   int32_t other_node_idx_list[2] = {other_edge.get_start_node_idx(), other_edge.get_end_node_idx()};
-  int32_t min_distance = INT32_MAX;
+  int64_t min_distance = std::numeric_limits<int64_t>::max();
   for (int32_t self_idx = 0; self_idx < 2; ++self_idx) {
     for (int32_t other_idx = 0; other_idx < 2; ++other_idx) {
       TopoNode& self_node = topo_pool.get_node(self_node_idx_list[self_idx]);
       TopoNode& other_node = topo_pool.get_node(other_node_idx_list[other_idx]);
-      int32_t distance = RCXUTIL.manhattanDistance(self_node.get_point(), other_node.get_point());
+      const auto& p1 = self_node.get_point();
+      const auto& p2 = other_node.get_point();
+      const int64_t dx = std::llabs(static_cast<int64_t>(RCXUTIL.x(p1)) - static_cast<int64_t>(RCXUTIL.x(p2)));
+      const int64_t dy = std::llabs(static_cast<int64_t>(RCXUTIL.y(p1)) - static_cast<int64_t>(RCXUTIL.y(p2)));
+      const int64_t distance = dx + dy;
       if (distance < min_distance) {
         min_distance = distance;
         self_node_idx = self_node_idx_list[self_idx];
