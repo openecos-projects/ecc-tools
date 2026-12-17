@@ -15,27 +15,19 @@
 // ***************************************************************************************
 #pragma once
 
-#include <functional>
 #include <vector>
 
 #include "Database.hpp"
 #include "Net.hpp"
+#include "NetNodeRegistry.hpp"
 #include "TopoEdge.hpp"
-#include "TopoNode.hpp"
 #include "Via.hpp"
 
 namespace ircx {
 
-struct PinOnlyNodeCallbacks
-{
-  std::function<int32_t(int32_t layer_idx, const GTLPointInt& point)> ensure_node;
-  std::function<void(int32_t node_idx)> reset_shape;
-  std::function<void(int32_t node_idx, const GTLRectInt& shape)> merge_shape;
-};
-
 // On unrouted (pin-only) nets, pin metal and LEF PORT cuts form the conductor.
 // Keep this synthesis local so routed nets never acquire secondary cell paths.
-void appendPinOnlyNetGeometry(Database& database, Net& net, const PinOnlyNodeCallbacks& callbacks,
+void appendPinOnlyNetGeometry(Database& database, Net& net, NetNodeRegistry& nodes,
                               std::vector<TopoEdge>& edges, std::vector<Via>& pin_vias);
 
 }  // namespace ircx

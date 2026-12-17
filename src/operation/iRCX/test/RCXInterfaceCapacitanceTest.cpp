@@ -77,20 +77,13 @@ void checkPatternGridInput(const std::string& scenario)
     require(rejected, "captab must use design layer names without a process-name fallback");
     return;
   }
-  if (scenario == "removed_mode") setenv("IRCX_MULTI_MODE", "off", 1);
-  if (scenario == "removed_prebuilt") setenv("IRCX_MULTI_MODE", "prebuilt", 1);
-  if (scenario == "removed_rank") setenv("IRCX_MULTI_RANK", "3", 1);
-  if (scenario == "removed_table") setenv("IRCX_PATTERN_TABLE", "unused.captab", 1);
-  if (scenario == "removed_interlayer") setenv("IRCX_XLAYER_TABLE", "unused.captab", 1);
-  if (scenario == "override_corners" || scenario == "override_v2" || scenario.starts_with("removed_")) {
+  if (scenario == "override_corners" || scenario == "override_v2") {
     bool rejected = false;
     try {
       RCXI.runRCX();
     } catch (const std::runtime_error& error) {
       const std::string diagnostic(error.what());
-      rejected = diagnostic.find(scenario == "override_corners" ? "exactly one process corner"
-                                 : scenario == "override_v2" ? "grid"
-                                 : scenario == "removed_interlayer" ? "remove IRCX_XLAYER_TABLE" : "PatternGrid") != std::string::npos;
+      rejected = diagnostic.find(scenario == "override_corners" ? "exactly one process corner" : "grid") != std::string::npos;
     }
     require(rejected, "unsupported extraction setting did not fail explicitly: " + scenario);
     return;

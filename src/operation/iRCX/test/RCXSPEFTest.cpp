@@ -370,6 +370,276 @@ void checkTopologyCustomDelimiters()
     require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, custom_path.string(), true),
             "topology import accepted an ambiguous duplicate pin in strict mode");
   }
+
+  // 5. Structural *DIVIDER '.' must NOT match a literal escaped dot ('blk\.net') when 'blk/net' is absent.
+  const auto dot_divider_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "dot_divider_no_fold"
+*DATE "2026-12-17"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER .
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET blk.net 0
+*CONN
+*N blk.net:1 *C 0 0 // $lvl=1
+*N blk.net:2 *C 1 0 // $lvl=1
+*RES
+1 blk.net:1 blk.net:2 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                                 "dot_divider_no_fold.spef");
+  {
+    ircx::LayoutData layout;
+    layout.set_dbu_per_micron(1000);
+    layout.get_routing_layer_map()[1] = ircx::RoutingLayer{};
+    ircx::Net literal_dot;
+    literal_dot.set_net_idx(0);
+    literal_dot.set_net_name(R"(blk\.net)");
+    layout.get_net_list().push_back(std::move(literal_dot));
+    ircx::TopoPool topology;
+    require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, dot_divider_path.string(), true),
+            "structural '.' divider falsely matched a literal escaped-dot net");
+  }
+
+  // 6. Escaped identifier character ('bus\x') must NOT fold into 'busx'.
+  const auto literal_backslash_path = fixture.write(R"(*D_NET bus\x 0
+*CONN
+*N bus\x:1 *C 0 0 // $lvl=1
+*N bus\x:2 *C 1 0 // $lvl=1
+*RES
+1 bus\x:1 bus\x:2 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)");
+  {
+    ircx::LayoutData layout;
+    layout.set_dbu_per_micron(1000);
+    layout.get_routing_layer_map()[1] = ircx::RoutingLayer{};
+    ircx::Net plain;
+    plain.set_net_idx(0);
+    plain.set_net_name("busx");
+    layout.get_net_list().push_back(std::move(plain));
+    ircx::TopoPool topology;
+    require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, literal_backslash_path.string(), true),
+            "literal backslash before identifier char falsely folded into plain net");
+  }
+
+  // 7. Mismatched <> header with signed square-bracket bus indices ('[-1]').
+  const auto signed_bus_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "signed_bus"
+*DATE "2026-12-17"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER < >
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET blk/bus[\-1] 0
+*CONN
+*I blk/u0:D[\-1] I *C 0 0 // $lvl=1
+*N blk/bus[\-1]:1 *C 1 0 // $lvl=1
+*RES
+1 blk/u0:D[\-1] blk/bus[\-1]:1 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                                "signed_bus.spef");
+  {
+    ircx::LayoutData layout;
+    layout.set_dbu_per_micron(1000);
+    layout.get_routing_layer_map()[1] = ircx::RoutingLayer{};
+    ircx::Net net;
+    net.set_net_idx(0);
+    net.set_net_name("blk/bus[-1]");
+    ircx::Pin pin;
+    pin.set_pin_name("blk/u0:D[-1]");
+    net.get_pin_list().push_back(std::move(pin));
+    layout.get_net_list().push_back(std::move(net));
+    ircx::TopoPool topology;
+    require(ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, signed_bus_path.string(), true),
+            "topology import failed on signed square bus index under <> header");
+    const auto nodes = topology.get_net_node_list(0);
+    require(nodes.size() == 2 && nodes[0].get_pin_name() == "blk/u0:D[-1]",
+            "signed square bus index lost canonical pin name");
+  }
+
+  // 8. Mixed <> and [] pins in the same SPEF must be rejected rather than silently dropping pins.
+  const auto mixed_bus_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "mixed_bus"
+*DATE "2026-12-17"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER < >
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET blk/plain 0
+*CONN
+*I blk/u0:D<1> I *C 0 0 // $lvl=1
+*I blk/u0:D[2] O *C 1 0 // $lvl=1
+*RES
+1 blk/u0:D<1> blk/u0:D[2] 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                               "mixed_bus.spef");
+  {
+    ircx::LayoutData layout;
+    layout.set_dbu_per_micron(1000);
+    layout.get_routing_layer_map()[1] = ircx::RoutingLayer{};
+    ircx::Net net;
+    net.set_net_idx(0);
+    net.set_net_name("blk/plain");
+    ircx::Pin pin1;
+    pin1.set_pin_name("blk/u0:D[1]");
+    ircx::Pin pin2;
+    pin2.set_pin_name("blk/u0:D[2]");
+    net.get_pin_list().push_back(std::move(pin1));
+    net.get_pin_list().push_back(std::move(pin2));
+    layout.get_net_list().push_back(std::move(net));
+    ircx::TopoPool topology_strict;
+    require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topology_strict).build(layout, layers, mixed_bus_path.string(), true),
+            "strict topology import accepted mixed <> and [] pin bus syntax");
+    ircx::TopoPool topology_nonstrict;
+    require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topology_nonstrict).build(layout, layers, mixed_bus_path.string(), false),
+            "non-strict topology import accepted mixed <> and [] pin bus syntax");
+  }
+
+  // 9. Non-strict mode: an unrelated missing net must not disable [] fallback, and net order must not affect ambiguity checks.
+  const auto nonstrict_fallback_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "nonstrict_fallback"
+*DATE "2026-12-17"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER < >
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET missing_net 0
+*CONN
+*N missing_net:1 *C 0 0 // $lvl=1
+*N missing_net:2 *C 1 0 // $lvl=1
+*RES
+1 missing_net:1 missing_net:2 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+*D_NET blk/bus[2] 0
+*CONN
+*I blk/u0:D[2] I *C 0 0 // $lvl=1
+*N blk/bus[2]:1 *C 1 0 // $lvl=1
+*RES
+1 blk/u0:D[2] blk/bus[2]:1 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                                        "nonstrict_fallback.spef");
+  {
+    auto layout = makeLayout();
+    ircx::TopoPool topology;
+    require(ircx::run_rcx_from_topology::SpefTopologyBuilder(topology).build(layout, layers, nonstrict_fallback_path.string(), false),
+            "non-strict topology import failed [] fallback when an unrelated missing net appeared first");
+    const auto nodes = topology.get_net_node_list(0);
+    require(nodes.size() == 2 && nodes[0].get_pin_name() == "blk/u0:D[2]",
+            "non-strict fallback lost canonical pin name");
+  }
+
+  const auto order_a_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "order_a"
+*DATE "2026-12-17"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER < >
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET missing_net 0
+*CONN
+*N missing_net:1 *C 0 0 // $lvl=1
+*N missing_net:2 *C 1 0 // $lvl=1
+*RES
+1 missing_net:1 missing_net:2 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+*D_NET blk/plain 0
+*CONN
+*I blk/u0:D<1> I *C 0 0 // $lvl=1
+*I blk/u0:D[2] O *C 1 0 // $lvl=1
+*RES
+1 blk/u0:D<1> blk/u0:D[2] 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                             "order_a.spef");
+  const auto order_b_path = fixture.writeRaw(R"(*SPEF "IEEE 1481-1999"
+*DESIGN "order_b"
+*DATE "2026-12-17"
+*VENDOR "iEDA"
+*PROGRAM "iRCX"
+*VERSION "test"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER < >
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+*D_NET blk/plain 0
+*CONN
+*I blk/u0:D<1> I *C 0 0 // $lvl=1
+*I blk/u0:D[2] O *C 1 0 // $lvl=1
+*RES
+1 blk/u0:D<1> blk/u0:D[2] 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+*D_NET missing_net 0
+*CONN
+*N missing_net:1 *C 0 0 // $lvl=1
+*N missing_net:2 *C 1 0 // $lvl=1
+*RES
+1 missing_net:1 missing_net:2 2 // $lvl=1 $llx=0 $lly=0 $urx=1 $ury=0.1
+*END
+)",
+                                             "order_b.spef");
+  {
+    ircx::LayoutData layout;
+    layout.set_dbu_per_micron(1000);
+    layout.get_routing_layer_map()[1] = ircx::RoutingLayer{};
+    ircx::Net net;
+    net.set_net_idx(0);
+    net.set_net_name("blk/plain");
+    ircx::Pin pin1;
+    pin1.set_pin_name("blk/u0:D[1]");
+    ircx::Pin pin2;
+    pin2.set_pin_name("blk/u0:D[2]");
+    net.get_pin_list().push_back(std::move(pin1));
+    net.get_pin_list().push_back(std::move(pin2));
+    layout.get_net_list().push_back(std::move(net));
+    ircx::TopoPool topo_a;
+    ircx::TopoPool topo_b;
+    require(!ircx::run_rcx_from_topology::SpefTopologyBuilder(topo_a).build(layout, layers, order_a_path.string(), false)
+                && !ircx::run_rcx_from_topology::SpefTopologyBuilder(topo_b).build(layout, layers, order_b_path.string(), false),
+            "mixed-syntax rejection depended on net ordering in non-strict mode");
+  }
 }
 
 }  // namespace

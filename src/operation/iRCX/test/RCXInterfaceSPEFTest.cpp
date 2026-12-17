@@ -354,6 +354,35 @@ void checkSpefWriter(bool check_names)
                 && topology_only.find("\n*P *2 B ") != std::string::npos && topology_only.find("\n*N *1:2 ") != std::string::npos
                 && topology_only.find("\n1 *2 *1:2 ") != std::string::npos,
             "topology-only names were not mapped in all sections");
+
+    // Backslash before identifier characters ('p\x', 'u\x:A') must round-trip without losing the literal backslash.
+    nodes[0].set_pin_name(R"(p\x)");
+    nodes[1].set_pin_name(R"(u\x:A)");
+    database.get_layout_data().get_net_list()[0].set_net_name(R"(n\x)");
+    const auto escaped_ident = write_spef();
+    require(escaped_ident.find(R"(*P p\x B )") != std::string::npos && escaped_ident.find(R"(*I u\x:A B )") != std::string::npos,
+            "writer lost literal backslash before identifier characters");
+    spef::SpefReader ident_reader;
+    require(ident_reader.read(path.string()), "cannot parse SPEF with backslash before identifier characters");
+    ident_reader.expandName();
+    const auto& ident_file = *ident_reader.getSpefFile();
+    const auto& ident_net = ident_file.nets.at(0);
+    require(ident_net.name == R"(n\x)" && ident_file.ports.size() == 1 && ident_file.ports.at(0).name == R"(p\x)"
+                && ident_net.conns.size() == 2 && ident_net.conns.at(0).pin_port_name == R"(p\x)"
+                && ident_net.conns.at(1).pin_port_name == R"(u\x:A)" && ident_net.caps.at(0).node1 == R"(p\x)"
+                && ident_net.ress.at(0).node1 == R"(p\x)" && ident_net.ress.at(0).node2 == R"(u\x:A)",
+            "literal backslash before identifier characters did not round-trip intact");
+
+    // Unnamed layout nets (with no topology nodes) must never produce an empty *NAME_MAP record.
+    ircx::Net empty_net;
+    empty_net.set_net_idx(1);
+    empty_net.set_net_name("");
+    database.get_layout_data().get_net_list().push_back(std::move(empty_net));
+    const auto with_empty_net = write_spef();
+    require(with_empty_net.find("*1 \n") == std::string::npos && with_empty_net.find("*2 \n") == std::string::npos,
+            "writer emitted an empty *NAME_MAP entry for an unnamed net");
+    spef::SpefReader empty_net_reader;
+    require(empty_net_reader.read(path.string()), "SPEF with an unnamed nodeless net failed to parse");
   } else {
     auto& ground = database.get_rc_data().get_corner_net_ground_capacitance_list(ircx::CornerNetIdx(0, 0));
     require(ground.size() == 1, "writer fixture needs one capacitance edge");

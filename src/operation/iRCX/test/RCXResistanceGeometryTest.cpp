@@ -167,9 +167,197 @@ std::vector<Test> wireTests()
            ETCH_VS_WIDTH_AND_SPACING { WIDTHS {0.2} SPACINGS {0.1} VALUES {-0.01} })", 0.12 / 0.22);
        }},
       {"wire expansion is independent of fill spacing metadata", [] {
-         // The same process steps give .22 regardless of the fill metadata.
+         // The declared sidewall expansion gives width .22 regardless of the fill metadata.
          checkWire(R"(RPSQ=0.12 FILL_SPACING=0.5
            ETCH_VS_WIDTH_AND_SPACING { WIDTHS {0.2} SPACINGS {0.1} VALUES {-0.01} })", 0.12 / 0.22);
+       }},
+      {"stdcell collinear pin pads clip resistance while top-level ports keep full span", [] {
+         ResistanceFixture fixture;
+         fixture.loadProcess("CONDUCTOR metal1 { THICKNESS=0.1 RPSQ=0.12 }");
+         fixture.addGeometry(false, 100, 200, false, false, true);
+         auto& database = RCXDM.getDatabase();
+         auto& net_list = database.get_layout_data().get_net_list();
+
+         // Net 0: 1.0um wire [0, 1000] x [-100, 100] with two collinear stdcell pins u1:Y [-100, 350] and u2:A [750, 1100]
+         // Exposed span = [350, 750] = 0.400um -> R = 0.12 * 0.4 / 0.2 = 0.24 ohm.
+         Pin p1;
+         p1.set_pin_name("u1:Y");
+         LayerShape ls1;
+         ls1.set_layer_idx(0);
+         ls1.set_shape(GTLRectInt(-100, -100, 350, 100));
+         p1.get_layer_shape_list().push_back(ls1);
+         Pin p2;
+         p2.set_pin_name("u2:A");
+         LayerShape ls2;
+         ls2.set_layer_idx(0);
+         ls2.set_shape(GTLRectInt(750, -100, 1100, 100));
+         p2.get_layer_shape_list().push_back(ls2);
+         net_list[0].get_pin_list().push_back(p1);
+         net_list[0].get_pin_list().push_back(p2);
+
+         // Net 1: 1.0um wire [0, 1000] x [200, 400] with top-level IO port "io_in" (no ':') -> unclipped R = 0.60 ohm.
+         Pin io_port;
+         io_port.set_pin_name("io_in");
+         LayerShape ls_port;
+         ls_port.set_layer_idx(0);
+         ls_port.set_shape(GTLRectInt(-100, 200, 350, 400));
+         io_port.get_layer_shape_list().push_back(ls_port);
+         net_list[1].get_pin_list().push_back(io_port);
+
+         RCXRE.extract();
+         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 0}).at(0), 0.24);
+         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 1}).at(0), 0.60);
+       }},
+      {"stdcell interior jog and <=1-square abutting pin bridge use 1e-3 ohm floor", [] {
+         ResistanceFixture fixture;
+         fixture.defer_geometry = true;
+         fixture.loadProcess("CONDUCTOR metal1 { THICKNESS=0.1 RPSQ=0.12 }");
+         fixture.addGeometry(false, 100, 200, false, false, false);
+         auto& database = RCXDM.getDatabase();
+         auto& net_list = database.get_layout_data().get_net_list();
+
+         // Net 0: completely inside collinear stdcell pin u1:Y [-50, 1050] -> 1e-3 ohm floor.
+         Pin p_full;
+         p_full.set_pin_name("u1:Y");
+         LayerShape ls_full;
+         ls_full.set_layer_idx(0);
+         ls_full.set_shape(GTLRectInt(-50, -100, 1050, 100));
+         p_full.get_layer_shape_list().push_back(ls_full);
+         net_list[0].get_pin_list().push_back(p_full);
+
+         // Net 1: 0.40um horizontal bridge [0, 400] (width 0.20um) between two perpendicular vertical pin bars
+         // [-100, 100] and [300, 500] (clear gap = 200 DBU <= width 200 DBU) -> 1e-3 ohm floor.
+         database.get_topo_pool().get_node(2).set_point(GTLPointInt(0, 300));
+         database.get_topo_pool().get_node(3).set_point(GTLPointInt(400, 300));
+         auto& edge1 = database.get_topo_pool().get_net_edge_list(1)[0];
+         edge1.set_start_node_idx(2);
+         edge1.set_end_node_idx(3);
+         edge1.set_shape(GTLRectInt(0, 200, 400, 400));
+         database.get_net_env_list()[1].get_edge_interval_list(0)[0].set_end_coord(400);
+         Pin p_left;
+         p_left.set_pin_name("u2:Y");
+         LayerShape ls_l;
+         ls_l.set_layer_idx(0);
+         ls_l.set_shape(GTLRectInt(-100, 100, 100, 600));
+         p_left.get_layer_shape_list().push_back(ls_l);
+         Pin p_right;
+         p_right.set_pin_name("u3:A");
+         LayerShape ls_r;
+         ls_r.set_layer_idx(0);
+         ls_r.set_shape(GTLRectInt(300, 100, 500, 600));
+         p_right.get_layer_shape_list().push_back(ls_r);
+         net_list[1].get_pin_list().push_back(p_left);
+         net_list[1].get_pin_list().push_back(p_right);
+
+         RCXVP.process();
+         RCXRE.extract();
+         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 0}).at(0), 1e-3);
+         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 1}).at(0), 1e-3);
+       }},
+      {"collinear short exit neck before L-turn and via landing 0.425-square spreading", [] {
+         ResistanceFixture fixture;
+         fixture.defer_geometry = true;
+         fixture.loadProcess(
+             "CONDUCTOR metal1 { THICKNESS=0.2 RPSQ=0.0914 } "
+             "CONDUCTOR metal2 { THICKNESS=0.2 RPSQ=0.0914 } "
+             "VIA via1 { FROM=metal1 TO=metal2 AREA=0.0081 RPV=2.0 }",
+             0.9);
+         auto& database = RCXDM.getDatabase();
+         auto& layout = database.get_layout_data();
+         database.get_layer_table().register_design_layer(2, "M2");
+
+         layout.get_net_list().assign(2, Net{});
+         auto& pool = database.get_topo_pool();
+         pool = TopoPool{};
+         database.get_net_env_list().assign(2, NetEnv{});
+
+         // Net 0: Vertical exit neck (0,0)->(0,220) (width 100) exiting collinear pin [0,-300..85]
+         //        and turning horizontally (0,220)->(500,220). Exposed neck = 135 DBU = 1.35 sq -> 0.12339 Ohm.
+         {
+           std::vector<TopoNode> nodes(3, TopoNode(0));
+           nodes[0].set_point(GTLPointInt(0, 0));
+           nodes[1].set_point(GTLPointInt(0, 220));
+           nodes[2].set_point(GTLPointInt(500, 220));
+
+           TopoEdge e0(0);
+           e0.set_layer_idx(0);
+           e0.set_start_node_idx(0);
+           e0.set_end_node_idx(1);
+           e0.set_shape(GTLRectInt(-50, -50, 50, 270));
+
+           TopoEdge e1(0);
+           e1.set_layer_idx(0);
+           e1.set_start_node_idx(1);
+           e1.set_end_node_idx(2);
+           e1.set_shape(GTLRectInt(-50, 170, 550, 270));
+
+           pool.add_net(std::move(nodes), {e0, e1});
+
+           EdgeEnvInterval iv0;
+           iv0.set_start_coord(0);
+           iv0.set_end_coord(220);
+           EdgeEnvInterval iv1;
+           iv1.set_start_coord(0);
+           iv1.set_end_coord(500);
+           database.get_net_env_list()[0].append_edge_interval_list({iv0});
+           database.get_net_env_list()[0].append_edge_interval_list({iv1});
+
+           Pin p_out;
+           p_out.set_pin_name("u_drv:Y");
+           LayerShape ls;
+           ls.set_layer_idx(0);
+           ls.set_shape(GTLRectInt(-50, -300, 50, 85));
+           p_out.get_layer_shape_list().push_back(ls);
+           layout.get_net_list()[0].get_pin_list().push_back(p_out);
+         }
+
+         // Net 1: 600 DBU horizontal jumper (0,0)->(600,0) (width 100) terminated by two vias at global nodes 3 and 4.
+         //        6.00 nominal squares + 2 * 0.425 via-landing squares = 6.85 * 0.0914 = 0.62609 Ohm.
+         {
+           std::vector<TopoNode> nodes(4, TopoNode(1));
+           nodes[0].set_point(GTLPointInt(0, 0));
+           nodes[1].set_point(GTLPointInt(600, 0));
+           nodes[2].set_point(GTLPointInt(0, 0));
+           nodes[3].set_point(GTLPointInt(600, 0));
+
+           TopoEdge ew(1);
+           ew.set_layer_idx(0);
+           ew.set_start_node_idx(0);
+           ew.set_end_node_idx(1);
+           ew.set_shape(GTLRectInt(-50, -50, 650, 50));
+
+           TopoEdge ev0(1);
+           ev0.set_layer_idx(1);
+           ev0.set_start_node_idx(2);
+           ev0.set_end_node_idx(0);
+           ev0.set_via_name("v_lo");
+           ev0.set_shape(GTLRectInt(-50, -50, 50, 50));
+
+           TopoEdge ev1(1);
+           ev1.set_layer_idx(1);
+           ev1.set_start_node_idx(1);
+           ev1.set_end_node_idx(3);
+           ev1.set_via_name("v_hi");
+           ev1.set_shape(GTLRectInt(550, -50, 650, 50));
+
+           pool.add_net(std::move(nodes), {ew, ev0, ev1});
+           for (TopoEdge& e : pool.get_net_edge_list(1)) {
+             e.set_start_node_idx(pool.get_node_idx(1, e.get_start_node_idx()));
+             e.set_end_node_idx(pool.get_node_idx(1, e.get_end_node_idx()));
+           }
+
+           EdgeEnvInterval ivw;
+           ivw.set_start_coord(0);
+           ivw.set_end_coord(600);
+           database.get_net_env_list()[1].append_edge_interval_list({ivw});
+           database.get_net_env_list()[1].append_edge_interval_list({});
+           database.get_net_env_list()[1].append_edge_interval_list({});
+         }
+
+         RCXVP.process();
+         RCXRE.extract();
+         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 0}).at(0), 0.12339);
+         expectNear(database.get_rc_data().get_corner_net_resistance_list({0, 1}).at(0), 0.62609);
        }},
   };
 }

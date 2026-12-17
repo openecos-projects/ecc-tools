@@ -120,8 +120,9 @@ bool isEndOnWiderSameLayerShape(Pin& pin, const LayerShape& layer_shape, bool is
     const int32_t peer_end_low = is_horizontal ? RCXUTIL.minX(peer_rect) : RCXUTIL.minY(peer_rect);
     const int32_t peer_end_high = is_horizontal ? RCXUTIL.maxX(peer_rect) : RCXUTIL.maxY(peer_rect);
     const bool is_covering_end = peer_end_low <= end_coord && end_coord <= peer_end_high;
+    const bool has_transverse_overlap = side_low <= own_side_high && side_high >= own_side_low;
     const bool is_reaching_sideways = side_low < own_side_low || side_high > own_side_high;
-    if (is_covering_end && is_reaching_sideways) {
+    if (is_covering_end && has_transverse_overlap && is_reaching_sideways) {
       return true;
     }
   }
@@ -203,7 +204,7 @@ void appendPinMetal(int32_t net_idx, const LayerShape& metal, bool start_crossin
 
 }  // namespace
 
-void appendPinOnlyNetGeometry(Database& database, Net& net, const PinOnlyNodeCallbacks& callbacks,
+void appendPinOnlyNetGeometry(Database& database, Net& net, NetNodeRegistry& nodes,
                               std::vector<TopoEdge>& edges, std::vector<Via>& pin_vias)
 {
   const auto& routing = database.get_layout_data().get_routing_layer_map();
@@ -216,9 +217,9 @@ void appendPinOnlyNetGeometry(Database& database, Net& net, const PinOnlyNodeCal
     // Bind terminals at the lower landing before visiting metal endpoints.
     for (Via& via : cuts) {
       for (const auto* face : {&via.get_bottom_layer_shape(), &via.get_top_layer_shape()}) {
-        const int32_t node = callbacks.ensure_node(face->get_layer_idx(), via.get_point());
+        const int32_t node = nodes.ensureNode(face->get_layer_idx(), via.get_point());
         // Rebuild bounds from the local cross-section and cut footprint.
-        callbacks.reset_shape(node);
+        nodes.resetShape(node);
       }
     }
 
@@ -230,10 +231,10 @@ void appendPinOnlyNetGeometry(Database& database, Net& net, const PinOnlyNodeCal
       const auto& rect = metal.get_shape();
       const bool horizontal = RCXUTIL.isHorizontalDominant(rect);
       const auto nodeAt = [&](const GTLPointInt& point) {
-        const int32_t node = callbacks.ensure_node(layer, point);
+        const int32_t node = nodes.ensureNode(layer, point);
         const auto section = horizontal ? GTLRectInt(point.x(), gtl::yl(rect), point.x(), gtl::yh(rect))
                                         : GTLRectInt(gtl::xl(rect), point.y(), gtl::xh(rect), point.y());
-        callbacks.merge_shape(node, section);
+        nodes.mergeShape(node, section);
         return node;
       };
       const bool start = isEndOnWiderSameLayerShape(pin, metal, horizontal, true);

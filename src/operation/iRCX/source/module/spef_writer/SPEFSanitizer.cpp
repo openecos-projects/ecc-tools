@@ -16,9 +16,6 @@
 // ***************************************************************************************
 #include "SPEFSanitizer.hpp"
 
-#include <unistd.h>
-
-#include <atomic>
 #include <cctype>
 #include <exception>
 #include <fstream>
@@ -26,6 +23,7 @@
 #include <iostream>
 #include <vector>
 
+#include "GzipStream.h"
 #include "Logger.hpp"
 #include "json.hpp"
 
@@ -147,15 +145,6 @@ std::string escapeUnquotedDollarLine(const SPEFLine& line, bool& changed)
   return escaped;
 }
 
-std::filesystem::path makeUniqueTempPath(const std::filesystem::path& target_path)
-{
-  static std::atomic<uint64_t> temp_seq{0};
-  const uint64_t seq = temp_seq.fetch_add(1, std::memory_order_relaxed);
-  std::filesystem::path tmp_path = target_path;
-  tmp_path += "." + std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq) + ".tmp";
-  return tmp_path;
-}
-
 bool endsPortsSection(std::string_view trimmed)
 {
   return startsWithAnyKeyword(trimmed, {"*D_NET", "*R_NET", "*D_PNET", "*R_PNET", "*PHYSICAL_PORTS", "*NAME_MAP", "*POWER_NETS",
@@ -174,6 +163,126 @@ enum class SectionState {
   kPendingConn,
   kPendingElements,
 };
+
+bool sanitizeSPEFStream(std::istream& in, std::ostream& out, bool& modified)
+{
+  auto emit_line = [&](const SPEFLine& line) {
+    out << escapeUnquotedDollarLine(line, modified) << '\n';
+  };
+
+  auto emit_comments = [&](const SPEFLine& line) {
+    // Removing a header or *N must not remove a block-comment opener/closer.
+    if (!trimAscii(line.comments).empty()) {
+      out << line.comments << '\n';
+    }
+  };
+
+  SectionState state = SectionState::kNormal;
+  SPEFLine header_line;
+  std::vector<SPEFLine> pending_lines;
+
+  auto flush_pending = [&](bool keep_header, bool drop_conn_nodes) {
+    if (keep_header) {
+      emit_line(header_line);
+    } else {
+      modified = true;
+      emit_comments(header_line);
+    }
+    for (const SPEFLine& pending : pending_lines) {
+      if (drop_conn_nodes && startsWithKeyword(trimAscii(pending.code), "*N")) {
+        modified = true;
+        emit_comments(pending);
+        continue;
+      }
+      emit_line(pending);
+    }
+    header_line = {};
+    pending_lines.clear();
+    state = SectionState::kNormal;
+  };
+
+  bool in_block_comment = false;
+  std::string text;
+  while (std::getline(in, text)) {
+    SPEFLine line = scanLine(text, in_block_comment);
+    bool reprocess = true;
+    while (reprocess) {
+      reprocess = false;
+      const std::string_view trimmed = trimAscii(line.code);
+
+      if (state == SectionState::kPendingNameMap) {
+        if (trimmed.empty()) {
+          pending_lines.push_back(std::move(line));
+          break;
+        }
+        const bool has_entry = trimmed.size() >= 2 && trimmed[0] == '*' && std::isdigit(static_cast<unsigned char>(trimmed[1])) != 0;
+        flush_pending(has_entry, false);
+        reprocess = true;
+        continue;
+      }
+
+      if (state == SectionState::kPendingPorts) {
+        if (trimmed.empty()) {
+          pending_lines.push_back(std::move(line));
+          break;
+        }
+        flush_pending(!endsPortsSection(trimmed), false);
+        reprocess = true;
+        continue;
+      }
+
+      if (state == SectionState::kPendingConn) {
+        if (endsConnSection(trimmed)) {
+          flush_pending(false, true);
+          reprocess = true;
+          continue;
+        }
+        if (startsWithAnyKeyword(trimmed, {"*P", "*I"})) {
+          flush_pending(true, false);
+          emit_line(line);
+          break;
+        }
+        pending_lines.push_back(std::move(line));
+        break;
+      }
+
+      if (state == SectionState::kPendingElements) {
+        if (trimmed.empty()) {
+          pending_lines.push_back(std::move(line));
+          break;
+        }
+        const bool has_entry = std::isdigit(static_cast<unsigned char>(trimmed.front())) != 0;
+        flush_pending(has_entry, false);
+        reprocess = true;
+        continue;
+      }
+
+      if (trimmed == "*NAME_MAP") {
+        state = SectionState::kPendingNameMap;
+        header_line = std::move(line);
+      } else if (trimmed == "*PORTS") {
+        state = SectionState::kPendingPorts;
+        header_line = std::move(line);
+      } else if (trimmed == "*CONN") {
+        state = SectionState::kPendingConn;
+        header_line = std::move(line);
+      } else if (trimmed == "*CAP" || trimmed == "*RES") {
+        state = SectionState::kPendingElements;
+        header_line = std::move(line);
+      } else {
+        emit_line(line);
+      }
+    }
+  }
+
+  if (state == SectionState::kPendingNameMap || state == SectionState::kPendingElements
+      || state == SectionState::kPendingPorts) {
+    flush_pending(false, false);
+  } else if (state == SectionState::kPendingConn) {
+    flush_pending(false, true);
+  }
+  return !in.bad() && out.good();
+}
 
 }  // namespace
 
@@ -224,160 +333,35 @@ bool sanitizeSPEFFile(const std::filesystem::path& spef_path)
     return false;
   }
 
-  const std::filesystem::path tmp_path = makeUniqueTempPath(spef_path);
-  std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+  ecc::AtomicOutputPath output(spef_path);
+  std::ofstream out(output.temporary(), std::ios::binary | std::ios::trunc);
   if (!out.is_open()) {
-    std::cerr << "[iRCX] Failed to create temporary SPEF file: " << tmp_path << "\n";
+    std::cerr << "[iRCX] Failed to create temporary SPEF file: " << output.temporary() << "\n";
     return false;
   }
 
-  auto cleanup_temp = [&]() {
-    if (out.is_open()) {
-      out.close();
-    }
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
-  };
-
-  auto emit_line = [&](const SPEFLine& line, bool& modified) {
-    const std::string escaped = escapeUnquotedDollarLine(line, modified);
-    out << escaped << '\n';
-  };
-
-  SectionState state = SectionState::kNormal;
-  SPEFLine header_line;
-  std::vector<SPEFLine> pending_lines;
   bool modified = false;
-
-  auto emit_comments = [&](const SPEFLine& line) {
-    // Removing a header or *N must not remove a block-comment opener/closer.
-    if (!trimAscii(line.comments).empty()) {
-      out << line.comments << '\n';
-    }
-  };
-
-  auto flush_pending = [&](bool keep_header, bool drop_conn_nodes) {
-    if (keep_header) {
-      emit_line(header_line, modified);
-    } else {
-      modified = true;
-      emit_comments(header_line);
-    }
-    for (const SPEFLine& pending : pending_lines) {
-      if (drop_conn_nodes && startsWithKeyword(trimAscii(pending.code), "*N")) {
-        modified = true;
-        emit_comments(pending);
-        continue;
-      }
-      emit_line(pending, modified);
-    }
-    header_line = {};
-    pending_lines.clear();
-    state = SectionState::kNormal;
-  };
-
-  bool in_block_comment = false;
-  std::string text;
-  while (std::getline(in, text)) {
-    SPEFLine line = scanLine(text, in_block_comment);
-    bool reprocess = true;
-    while (reprocess) {
-      reprocess = false;
-      const std::string_view trimmed = trimAscii(line.code);
-
-      if (state == SectionState::kPendingNameMap) {
-        if (trimmed.empty()) {
-          pending_lines.push_back(std::move(line));
-          break;
-        }
-        const bool has_entry = trimmed.size() >= 2 && trimmed[0] == '*' && std::isdigit(static_cast<unsigned char>(trimmed[1])) != 0;
-        flush_pending(has_entry, false);
-        reprocess = true;
-        continue;
-      }
-
-      if (state == SectionState::kPendingPorts) {
-        if (trimmed.empty()) {
-          pending_lines.push_back(std::move(line));
-          break;
-        }
-        const bool empty_ports = endsPortsSection(trimmed);
-        flush_pending(!empty_ports, false);
-        reprocess = true;
-        continue;
-      }
-
-      if (state == SectionState::kPendingConn) {
-        if (endsConnSection(trimmed)) {
-          flush_pending(false, true);
-          reprocess = true;
-          continue;
-        }
-        if (startsWithAnyKeyword(trimmed, {"*P", "*I"})) {
-          flush_pending(true, false);
-          emit_line(line, modified);
-          break;
-        }
-        pending_lines.push_back(std::move(line));
-        break;
-      }
-
-      if (state == SectionState::kPendingElements) {
-        if (trimmed.empty()) {
-          pending_lines.push_back(std::move(line));
-          break;
-        }
-        const bool has_entry = std::isdigit(static_cast<unsigned char>(trimmed.front())) != 0;
-        flush_pending(has_entry, false);
-        reprocess = true;
-        continue;
-      }
-
-      if (trimmed == "*NAME_MAP") {
-        state = SectionState::kPendingNameMap;
-        header_line = std::move(line);
-      } else if (trimmed == "*PORTS") {
-        state = SectionState::kPendingPorts;
-        header_line = std::move(line);
-      } else if (trimmed == "*CONN") {
-        state = SectionState::kPendingConn;
-        header_line = std::move(line);
-      } else if (trimmed == "*CAP" || trimmed == "*RES") {
-        state = SectionState::kPendingElements;
-        header_line = std::move(line);
-      } else {
-        emit_line(line, modified);
-      }
-    }
-  }
-
-  if (state == SectionState::kPendingNameMap || state == SectionState::kPendingElements) {
-    flush_pending(false, false);
-  } else if (state == SectionState::kPendingPorts) {
-    flush_pending(false, false);
-  } else if (state == SectionState::kPendingConn) {
-    flush_pending(false, true);
-  }
-
+  const bool stream_ok = sanitizeSPEFStream(in, out, modified);
+  const bool read_ok = stream_ok && !in.bad();
   in.close();
+  if (!read_ok) {
+    out.close();
+    std::cerr << "[iRCX] Failed while sanitizing SPEF file: " << spef_path << "\n";
+    return false;
+  }
   if (!modified) {
-    cleanup_temp();
+    out.close();
     return true;
   }
 
   out.flush();
+  out.close();
   if (!out.good()) {
-    std::cerr << "[iRCX] Failed while writing temporary SPEF file: " << tmp_path << "\n";
-    cleanup_temp();
+    std::cerr << "[iRCX] Failed while writing temporary SPEF file: " << output.temporary() << "\n";
     return false;
   }
-  out.close();
-
-  std::error_code rename_ec;
-  std::filesystem::rename(tmp_path, spef_path, rename_ec);
-  if (rename_ec) {
-    std::cerr << "[iRCX] Failed to replace SPEF file '" << spef_path << "': " << rename_ec.message() << "\n";
-    cleanup_temp();
+  if (!output.publish()) {
+    std::cerr << "[iRCX] Failed to replace SPEF file '" << spef_path << "'\n";
     return false;
   }
   return true;

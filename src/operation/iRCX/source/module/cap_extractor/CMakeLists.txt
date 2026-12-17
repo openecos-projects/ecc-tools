@@ -8,13 +8,13 @@ endif()
 
 add_library(ircx_cap_extractor
     ${IRCX_MODULE}/cap_extractor/CapExtractor.cpp
+    ${IRCX_MODULE}/cap_extractor/ce_data_manager/GridNeighborhood.cpp
 )
 
 target_link_libraries(ircx_cap_extractor
     PUBLIC
     ircx_data_manager
     ircx_process_evaluator
-    ircx_module
     ircx_toolkit
 )
 

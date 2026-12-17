@@ -143,7 +143,10 @@ std::set<EndpointPair> mergeParallelRoutes(std::vector<TopoEdge>& edges, std::ve
     }
     if (end != std::next(first)) {
       auto& anchor = edges[first->edge];
-      const auto& [layer, horizontal, start_axis, end_axis, lower_axis, upper_axis] = first->span;
+      const int32_t layer_idx = std::get<0>(first->span);
+      const bool horizontal = std::get<1>(first->span);
+      const int32_t lower_axis = std::get<4>(first->span);
+      const int32_t upper_axis = std::get<5>(first->span);
       anchor.set_shape(horizontal ? GTLRectInt(lower_axis, first->lower, upper_axis, upper)
                                   : GTLRectInt(first->lower, lower_axis, upper, upper_axis),
                        horizontal);
@@ -153,7 +156,7 @@ std::set<EndpointPair> mergeParallelRoutes(std::vector<TopoEdge>& edges, std::ve
           return;
         }
         TopoEdge contact(anchor.get_net_idx());
-        contact.set_layer_idx(layer);
+        contact.set_layer_idx(layer_idx);
         contact.set_start_node_idx(a);
         contact.set_end_node_idx(b);
         contact.set_is_contact(true);

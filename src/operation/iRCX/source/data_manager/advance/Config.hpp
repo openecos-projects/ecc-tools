@@ -17,6 +17,7 @@
 #pragma once
 
 #include "Corner.hpp"
+#include "FieldSolverConfig.hpp"
 #include "RCXHeader.hpp"
 
 namespace ircx {
@@ -35,6 +36,7 @@ class Config
   bool report_geometry = false;      // optional
   std::string mapping_file_path;      // required
   std::vector<Corner> corner_list;    // required
+  field_solver::FieldSolverConfig field_solver;
   /////////////////////////////////////////////
   // **********        RCX        ********** //
   std::string temp_directory_path;  // building
