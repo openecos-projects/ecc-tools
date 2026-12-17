@@ -15,6 +15,7 @@
 // ***************************************************************************************
 #pragma once
 
+#include <compare>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -22,7 +23,6 @@
 #include <vector>
 
 #include "Net.hpp"
-#include "TBNodeKey.hpp"
 #include "TopoNode.hpp"
 #include "Utility.hpp"
 
@@ -37,7 +37,7 @@ class NetNodeRegistry
 
   int32_t ensureNode(int32_t layer_idx, const GTLPointInt& point)
   {
-    const TBNodeKey key(layer_idx, RCXUTIL.x(point), RCXUTIL.y(point));
+    const NodeKey key{layer_idx, RCXUTIL.x(point), RCXUTIL.y(point)};
     if (const auto it = _key_to_idx.find(key); it != _key_to_idx.end()) {
       return it->second;
     }
@@ -57,7 +57,7 @@ class NetNodeRegistry
 
   int32_t nodeIdx(int32_t layer_idx, const GTLPointInt& point) const
   {
-    return _key_to_idx.at(TBNodeKey(layer_idx, point.x(), point.y()));
+    return _key_to_idx.at(NodeKey{layer_idx, point.x(), point.y()});
   }
 
   void mergeShape(int32_t node_idx, const GTLRectInt& shape)
@@ -97,9 +97,17 @@ class NetNodeRegistry
     return false;
   }
 
+  struct NodeKey
+  {
+    int32_t layer_idx = -1;
+    int32_t x = -1;
+    int32_t y = -1;
+    auto operator<=>(const NodeKey&) const = default;
+  };
+
   Net& _net;
   std::vector<TopoNode>& _nodes;
-  std::map<TBNodeKey, int32_t> _key_to_idx;
+  std::map<NodeKey, int32_t> _key_to_idx;
   std::set<std::string> _consumed_pins;
 };
 

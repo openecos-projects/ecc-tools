@@ -11,20 +11,9 @@
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
-
-#include "CornerData.hpp"
-#include "DataManager.hpp"
-#include "EdgeEtchInterval.hpp"
-#include "Logger.hpp"
-#include "Monitor.hpp"
-#include "ProcessConductor.hpp"
-#include "ProcessVia.hpp"
-#include "RCXHeader.hpp"
-#include "TopoEdge.hpp"
 
 namespace ircx {
 
@@ -36,11 +25,10 @@ class ResExtractor
   static void initInst();
   static ResExtractor& getInst();
   static void destroyInst();
-  // function
+
   void extract();
 
  private:
-  // self
   static ResExtractor* _re_instance;
 
   ResExtractor() = default;
@@ -49,19 +37,6 @@ class ResExtractor
   ~ResExtractor() = default;
   ResExtractor& operator=(const ResExtractor& other) = delete;
   ResExtractor& operator=(ResExtractor&& other) = delete;
-  // function
-  void extractResistance();
-  void extractCornerResistance(int32_t corner_idx);
-  std::string extractNetResistance(int32_t corner_idx, int32_t net_idx);
-  ProcessResult<double> extractWireResistance(CornerData& corner_data, const ProcessConductor& conductor, TopoEdge& edge,
-                                              std::span<EdgeEtchInterval> edge_interval_list,
-                                              std::span<const GTLRectInt> same_layer_stdcell_pins,
-                                              bool start_has_perp_wire, bool end_has_perp_wire,
-                                              bool start_is_terminal, bool end_is_terminal,
-                                              bool start_via_landing = false, bool end_via_landing = false);
-  ProcessResult<double> extractViaResistance(CornerData& corner_data, const ProcessVia& via, TopoEdge& edge);
-  const ProcessVia* getProcessVia(CornerData& corner_data, int32_t design_layer_idx);
-  const ProcessConductor* getProcessConductor(CornerData& corner_data, int32_t design_layer_idx);
 };
 
 }  // namespace ircx

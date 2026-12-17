@@ -15,28 +15,33 @@
 // ***************************************************************************************
 #pragma once
 
-#include "RCXHeader.hpp"
+#include <cstdint>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "NetResistanceContext.hpp"
 #include "TopoEdge.hpp"
-#include "TopoNode.hpp"
+#include "TopoPool.hpp"
 
 namespace ircx {
 
-class TBTopo
+struct ActiveWireSpans
 {
- public:
-  TBTopo() = default;
-  ~TBTopo() = default;
-  // getter
-  std::vector<TopoNode>& get_node_list() { return _node_list; }
-  std::vector<TopoEdge>& get_edge_list() { return _edge_list; }
-  // setter
-  void set_node_list(const std::vector<TopoNode>& node_list) { _node_list = node_list; }
-  void set_edge_list(const std::vector<TopoEdge>& edge_list) { _edge_list = edge_list; }
-  // function
-
- private:
-  std::vector<TopoNode> _node_list;
-  std::vector<TopoEdge> _edge_list;
+  double segment_start_um = 0.0;
+  double segment_end_um = 0.0;
+  int32_t seg_lo_dbu = 0;
+  int32_t seg_hi_dbu = 0;
+  bool touched_stdcell_pin = false;
+  bool lo_via_landing = false;
+  bool hi_via_landing = false;
+  std::vector<std::pair<double, double>> spans_um;
 };
+
+// Normalize wire endpoints and clip standard-cell pin pad masks, short
+// perpendicular pin bridges, and dangling terminal pin stubs to produce the
+// active resistive spans in scaled microns.
+ActiveWireSpans computeActiveWireSpans(TopoPool& topo_pool, TopoEdge& edge, const WireEndpoints& endpoints,
+                                       std::span<const GTLRectInt> same_layer_stdcell_pins, double dbu_to_scaled_um);
 
 }  // namespace ircx

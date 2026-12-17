@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "CapExtractor.hpp"
+#include "DataManager.hpp"
+#include "Logger.hpp"
 #include "grid/PatternGrid.hpp"
 #include "Utility.hpp"
 

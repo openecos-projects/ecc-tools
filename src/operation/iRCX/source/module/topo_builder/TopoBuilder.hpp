@@ -15,16 +15,6 @@
 // ***************************************************************************************
 #pragma once
 
-#include "DataManager.hpp"
-#include "Logger.hpp"
-#include "Monitor.hpp"
-#include "Net.hpp"
-#include "RCXHeader.hpp"
-#include "Segment.hpp"
-#include "TBNodeKey.hpp"
-#include "TBTopo.hpp"
-#include "TopoNode.hpp"
-
 namespace ircx {
 
 #define RCXTB (ircx::TopoBuilder::getInst())
@@ -47,10 +37,6 @@ class TopoBuilder
   ~TopoBuilder() = default;
   TopoBuilder& operator=(const TopoBuilder& other) = delete;
   TopoBuilder& operator=(TopoBuilder&& other) = delete;
-
-  void buildRegularNetTopoList(TopoPool& topo_pool);
-  TBTopo buildNetTopo(Net& net);
-  void buildSpecialEdgeList(TopoPool& topo_pool);
 };
 
 }  // namespace ircx

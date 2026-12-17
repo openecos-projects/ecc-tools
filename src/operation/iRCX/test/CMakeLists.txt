@@ -71,7 +71,7 @@ endforeach()
 
 ircx_test_target(ircx_interface_test
   SOURCES RCXInterfaceTest.cpp RCXInterfaceCapacitanceTest.cpp RCXInterfaceSPEFTest.cpp
-  LIBRARIES ircx_interface ircx_aux ircx_spef_writer ircx_data_manager ircx_utility idm spef)
+  LIBRARIES ircx_interface ircx_aux ircx_module ircx_data_manager ircx_utility idm spef)
 ircx_test_case(ircx_interface_test ircx_interface_test integration)
 foreach(scenario missing_database missing_lef missing_def retry_after_missing_database
     spef_gzip spef_escaping spef_writer_sections spef_writer_names density_metal multicut touching_routes interior_via pin_via_contact

@@ -22,6 +22,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "DataManager.hpp"
+#include "Logger.hpp"
 #include "RCXInterface.hpp"
 #include "ResExtractor.hpp"
 #include "Utility.hpp"

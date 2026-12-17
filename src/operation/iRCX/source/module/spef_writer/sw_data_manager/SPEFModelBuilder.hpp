@@ -11,35 +11,30 @@
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
 
-#include "RCXHeader.hpp"
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include "Database.hpp"
+#include "Direction.hpp"
+#include "SPEFModel.hpp"
+#include "SPEFNameMap.hpp"
 
 namespace ircx {
 
-class EnvAxis
-{
- public:
-  EnvAxis() = default;
-  EnvAxis(int32_t origin, int32_t count, int32_t step) : _origin(origin), _count(count), _step(step) {}
-  ~EnvAxis() = default;
-  // getter
-  int32_t get_origin() const { return _origin; }
-  int32_t get_count() const { return _count; }
-  int32_t get_step() const { return _step; }
-  // setter
-  void set_origin(int32_t origin) { _origin = origin; }
-  void set_count(int32_t count) { _count = count; }
-  void set_step(int32_t step) { _step = step; }
-  // function
+std::size_t findSPEFPinDelimiter(std::string_view name);
+Direction findNetPinDirection(Net& net, const std::string& pin_name);
+std::string formatNodeSPEFName(Database& database, const SPEFNameMap& name_map, TopoNode& node);
 
- private:
-  int32_t _origin = -1;
-  int32_t _count = -1;
-  int32_t _step = -1;
-};
+SPEFNameMap buildSPEFNameMap(Database& database);
+SPEFCornerModel buildSPEFCornerModel(Database& database, int32_t corner_idx, bool report_geometry);
+NetCapacitanceSummary collectNetCapacitances(Database& database, const SPEFCornerModel& model,
+                                             const SPEFNameMap& name_map, int32_t corner_idx, int32_t net_idx,
+                                             std::span<TopoNode> node_list, std::span<TopoEdge> edge_list);
 
 }  // namespace ircx

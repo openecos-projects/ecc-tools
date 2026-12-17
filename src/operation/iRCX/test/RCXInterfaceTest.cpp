@@ -543,6 +543,77 @@ void checkTopoRebuildAndPinOnlySpan()
       require(has_x0 && !has_x50, "disconnected wider same-layer shape falsely shortened pin span");
     }
   }
+
+  // 3. Independent R/C initialization: re-running CapExtractor must not double-accumulate,
+  //    re-running ResExtractor must not erase previously extracted ground or coupling
+  //    capacitance, and resistance-only extraction must leave RCData valid for SPEFWriter.
+  {
+    InterfaceFixture rc_fixture;
+    rc_fixture.prepare();
+    {
+      std::ofstream captab(rc_fixture.directory() / "typical.captab", std::ios::trunc);
+      captab << "P M1 SUBSTRATE - .2\n"
+             << "-1 -1 0.10 0 0\n"
+             << "-1 .2 0.08 0 0.05\n"
+             << ".2 -1 0.08 0.05 0\n"
+             << ".2 .2 0.06 0.05 0.05\n";
+    }
+    rc_fixture.addNet("n1", 1400);
+    rc_fixture.init();
+    RCXI.runRCX();
+    auto& rc = RCXDM.getDatabase().get_rc_data();
+    const double initial_res = rc.get_corner_net_resistance_list({0, 0}).at(0);
+    const double initial_cap = rc.get_corner_net_ground_capacitance_list({0, 0}).at(0);
+    const auto initial_coupling = rc.get_merged_coupling_capacitance_map();
+    require(initial_res > 0.0, "expected positive resistance for R/C re-run test");
+    require(initial_cap > 0.0, "expected positive ground capacitance for R/C re-run test");
+    require(!initial_coupling.empty() && initial_coupling.begin()->second.at(0) > 0.0,
+            "expected positive coupling capacitance for R/C re-run test");
+
+    CapExtractor::initInst();
+    RCXCE.extract();
+    CapExtractor::destroyInst();
+    require(rc.get_corner_net_ground_capacitance_list({0, 0}).at(0) == initial_cap,
+            "re-running CapExtractor changed ground capacitance");
+    require(rc.get_merged_coupling_capacitance_map() == initial_coupling,
+            "re-running CapExtractor changed coupling capacitance");
+    require(rc.get_corner_net_resistance_list({0, 0}).at(0) == initial_res,
+            "re-running CapExtractor altered resistance");
+
+    ResExtractor::initInst();
+    RCXRE.extract();
+    ResExtractor::destroyInst();
+    require(rc.get_corner_net_resistance_list({0, 0}).at(0) == initial_res,
+            "re-running ResExtractor changed resistance");
+    require(rc.get_corner_net_ground_capacitance_list({0, 0}).at(0) == initial_cap,
+            "re-running ResExtractor wiped ground capacitance");
+    require(rc.get_merged_coupling_capacitance_map() == initial_coupling,
+            "re-running ResExtractor wiped coupling capacitance");
+    RCXI.destroyRCX();
+
+    // Resistance-only extraction before SPEFWriter must keep capacitance pools safely initialized.
+    InterfaceFixture res_only_fixture;
+    res_only_fixture.prepare();
+    res_only_fixture.init();
+    TopoBuilder::initInst();
+    RCXTB.build();
+    TopoBuilder::destroyInst();
+    EnvBuilder::initInst();
+    RCXEB.build();
+    EnvBuilder::destroyInst();
+    VarProcessor::initInst();
+    RCXVP.process();
+    VarProcessor::destroyInst();
+    ResExtractor::initInst();
+    RCXRE.extract();
+    ResExtractor::destroyInst();
+    SPEFWriter::initInst();
+    RCXSW.write();
+    SPEFWriter::destroyInst();
+    require(std::filesystem::exists(res_only_fixture.directory() / "output/spef_writer/interface_test_TYPICAL_25C.spef"),
+            "resistance-only extraction followed by SPEFWriter failed to write SPEF");
+    RCXI.destroyRCX();
+  }
 }
 
 void checkMissingDatabase(bool has_lef, bool has_def, bool retry = false)

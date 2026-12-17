@@ -11,33 +11,45 @@
 // THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 // EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 // MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-//
 // See the Mulan PSL v2 for more details.
 // ***************************************************************************************
 #pragma once
 
-#include "RCXHeader.hpp"
+#include <climits>
+#include <cstdint>
+#include <vector>
 
 namespace ircx {
 
-class EnvPixelOverlap
-{
- public:
-  EnvPixelOverlap() = default;
-  EnvPixelOverlap(int32_t start_coord, int32_t end_coord) : _start_coord(start_coord), _end_coord(end_coord) {}
-  ~EnvPixelOverlap() = default;
-  // getter
-  int32_t get_start_coord() const { return _start_coord; }
-  int32_t get_end_coord() const { return _end_coord; }
-  // setter
-  void set_start_coord(int32_t start_coord) { _start_coord = start_coord; }
-  void set_end_coord(int32_t end_coord) { _end_coord = end_coord; }
-  // function
-  bool empty() const { return _end_coord <= _start_coord; }
+class TopoEdge;
 
- private:
-  int32_t _start_coord = 0;
-  int32_t _end_coord = 0;
+struct EnvAxis
+{
+  int32_t origin = -1;
+  int32_t count = -1;
+  int32_t step = -1;
+};
+
+struct EnvTrackOverlap
+{
+  int32_t start_coord = -1;
+  int32_t end_coord = -1;
+  int32_t spacing = INT32_MAX;
+  TopoEdge* edge = nullptr;
+};
+
+struct EnvPixelOverlap
+{
+  int32_t start_coord = -1;
+  int32_t end_coord = -1;
+
+  bool empty() const { return !(start_coord < end_coord); }
+};
+
+struct EnvLayerPixelOverlapList
+{
+  int32_t layer_idx = -1;
+  std::vector<EnvPixelOverlap> pixel_overlaps;
 };
 
 }  // namespace ircx

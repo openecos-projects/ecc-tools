@@ -417,12 +417,7 @@ void FRWCapExtractor::extract()
   const int32_t net_num = database.get_layout_data().get_regular_net_num();
   const int32_t effective_threads = config.field_solver.resolveThreads(config.thread_number);
 
-  if (rc_data.get_corner_num() != corner_num || rc_data.get_net_num() != net_num) {
-    rc_data.init(corner_num, net_num, database.get_topo_pool());
-  } else {
-    rc_data.get_net_coupling_cap_entry_list().assign(net_num, {});
-    rc_data.get_merged_coupling_capacitance_map().clear();
-  }
+  rc_data.initCapacitance(corner_num, net_num, database.get_topo_pool());
 
   // Group corners by underlying ProcessTechnology pointer so temperature corners sharing
   // the same physical dielectric/conductor stack reuse the exact 3D electrostatic solution.
