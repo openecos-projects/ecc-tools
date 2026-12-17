@@ -5,6 +5,8 @@ add_library(py_eccdb
     py_eccdb.cpp
     py_core_types.cpp
     py_design_api.cpp
+    RouteValidation.cpp
+    PlacementUsage.cpp
     py_design_views.cpp
     py_tech_lib.cpp
     py_geometry_view.cpp

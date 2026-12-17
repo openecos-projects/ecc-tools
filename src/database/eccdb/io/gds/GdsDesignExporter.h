@@ -35,7 +35,11 @@ class GdsDesignExporter
   }
 
   void write(std::ostream& stream, const GdsDesignExportOptions& options = {}, GdsDesignExportReport* report = nullptr) const;
+  void write(std::ostream& stream, const GdsDesignExportOptions& options, GdsDesignExportReport* report,
+             std::vector<std::string>* merged_masters) const;
   void write(const std::filesystem::path& path, const GdsDesignExportOptions& options = {}, GdsDesignExportReport* report = nullptr) const;
+  void write(const std::filesystem::path& path, const GdsDesignExportOptions& options, GdsDesignExportReport* report,
+             std::vector<std::string>* merged_masters) const;
 
  private:
   const TechStore& _technology;

@@ -565,7 +565,9 @@ TEST(GdsDesignExporterTest, ReportsAbstractMastersForPartialLibraryCoverage)
   GdsDesignExportReport report{{"stale"}};
   write_library({"INVX1"});
   std::ostringstream stream;
-  exporter.write(stream, options, &report);
+  std::vector<std::string> merged;
+  exporter.write(stream, options, &report, &merged);
+  EXPECT_EQ(merged, (std::vector<std::string>{"INVX1"}));
   EXPECT_EQ(report.abstract_masters, (std::vector<std::string>{"AA", "ZZ"}));
 
   const auto output = temporary.path("output.gds");

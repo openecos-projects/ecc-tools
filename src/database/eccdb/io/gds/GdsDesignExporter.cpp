@@ -352,8 +352,16 @@ class ExportGeometry
 
 void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions& options, GdsDesignExportReport* report) const
 {
+  write(stream, options, report, nullptr);
+}
+
+void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions& options, GdsDesignExportReport* report,
+                              std::vector<std::string>* merged_masters) const
+{
+  if (merged_masters)
+    merged_masters->clear();
   if (report)
-    report->abstract_masters.clear();
+    *report = {};
   if (!stream)
     throw std::invalid_argument("GDSII output stream is not writable");
   const PhysicalDesignService physical(_technology, _library, _design);
@@ -383,7 +391,7 @@ void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions
     else
       abstract_masters.emplace(reference->second.name, instance.master);
   });
-  const auto reachable = library.reachableStructures(std::move(referenced_lib_cells));
+  const auto reachable = library.reachableStructures(referenced_lib_cells);
   for (const auto& [name, id] : abstract_masters) {
     if (name == info.name || reachable.contains(name))
       throw std::runtime_error("GDSII abstract master name collides with another structure: " + name);
@@ -414,20 +422,33 @@ void GdsDesignExporter::write(std::ostream& stream, const GdsDesignExportOptions
       names.push_back(physical.master(id).name);
     report->abstract_masters = std::move(names);
   }
+  if (merged_masters)
+    merged_masters->assign(referenced_lib_cells.begin(), referenced_lib_cells.end());
 }
 
 void GdsDesignExporter::write(const std::filesystem::path& path, const GdsDesignExportOptions& options, GdsDesignExportReport* report) const
 {
+  write(path, options, report, nullptr);
+}
+
+void GdsDesignExporter::write(const std::filesystem::path& path, const GdsDesignExportOptions& options, GdsDesignExportReport* report,
+                              std::vector<std::string>* merged_masters) const
+{
+  if (merged_masters)
+    merged_masters->clear();
   if (report)
-    report->abstract_masters.clear();
+    *report = {};
   GdsDesignExportReport pending;
   std::ofstream stream(path, std::ios::binary);
-  write(stream, options, report ? &pending : nullptr);
+  std::vector<std::string> merged;
+  write(stream, options, report ? &pending : nullptr, merged_masters ? &merged : nullptr);
   stream.close();
   if (!stream)
     throw std::runtime_error("failed to close GDSII output: " + path.string());
   if (report)
     *report = std::move(pending);
+  if (merged_masters)
+    *merged_masters = std::move(merged);
 }
 
 }  // namespace eccdb

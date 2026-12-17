@@ -252,7 +252,9 @@ def test_write_gds_reports_partial_library_coverage(lefs, tmp_path):
 
     buf_only = eccdb.Database.open_lef_def(lefs, FIXTURE / "design.def")
     recursive = tmp_path / "buf-only.gds"
-    assert buf_only.write_gds(recursive, lib_gds_paths=libraries[:1], return_report=True) == {"abstract_masters": []}
+    assert buf_only.write_gds(recursive, lib_gds_paths=libraries[:1], return_report=True) == {
+        "abstract_masters": [], "merged_masters": ["BUF"],
+    }
     data = recursive.read_bytes()
     names = set()
     offset = 0
@@ -266,10 +268,10 @@ def test_write_gds_reports_partial_library_coverage(lefs, tmp_path):
 
     output = tmp_path / "design.gds"
     assert db.write_gds(output, lib_gds_paths=libraries[:1], return_report=True) == {
-        "abstract_masters": ["AA", "ZZ"],
+        "abstract_masters": ["AA", "ZZ"], "merged_masters": ["BUF"],
     }
     assert db.write_gds(output, lib_gds_paths=libraries, return_report=True) == {
-        "abstract_masters": [],
+        "abstract_masters": [], "merged_masters": ["AA", "BUF", "ZZ"],
     }
 
 
@@ -565,7 +567,14 @@ END FILL
 
     baseline = db.report_summary()
     filled = eccdb.Database.open_lef_def([tech_path, cells_path], filled_def).report_summary()
-    assert filled["Design Layout"] == baseline["Design Layout"]
+    assert filled["Design Layout"] == {
+        **baseline["Design Layout"],
+        "filler_area": 1.0,
+        "filler_count": 1,
+        "core_physical_occupancy": 1.0,
+        "die_physical_occupancy": 1.0,
+        "uncovered_row_area": 0.0,
+    }
     assert filled["Design Layout"]["core_usage"] == filled["Design Layout"]["die_usage"] == 0.5
     assert filled["Instances"]["logic"]["num"] == filled["Instances"]["logic"]["area"] == 2
     assert filled["Instances"]["total"]["num"] == filled["Design Statis"]["num_instances"] == 4

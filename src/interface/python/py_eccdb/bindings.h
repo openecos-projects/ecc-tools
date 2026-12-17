@@ -53,6 +53,9 @@ class Database : public std::enable_shared_from_this<Database>
   uint64_t _revision = 0;
 };
 
+py::dict placementUsage(Database& database);
+void validateRouteTranslations(Database& database, const std::vector<std::tuple<uint64_t, bool, uint32_t, int64_t, int64_t>>& changes);
+
 using DatabaseClass = py::class_<Database, std::shared_ptr<Database>>;
 
 // Resolve the current context on every call so existing Python views follow

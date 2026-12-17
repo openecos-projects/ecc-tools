@@ -329,13 +329,11 @@ py::dict reportSummary(Database& database)
   const auto dbu = physical.hasDesignInfo() ? physical.databaseUnitsPerMicron() : 0;
   const auto microns = [dbu](double value) { return dbu > 0 ? value / dbu : 0.0; };
   const auto die = physical.hasDieArea() ? physical.dieBounds() : Rect{};
-  const bool has_core = physical.hasCoreArea() || session.design().floorplanStorage().rowCount() != 0;
-  const auto core = has_core ? physical.coreBounds() : Rect{};
-  const auto die_area = microns(microns(die.area()));
-  const auto core_area = microns(microns(core.area()));
+  auto layout = placementUsage(database);
+  const auto die_area = layout["die_area"].cast<double>();
+  const auto core_area = layout["core_area"].cast<double>();
   enum Category { kTotal, kMacros, kLogic, kPads, kClock };
   std::array<InstanceMetrics, 5> metrics;
-  double functional_area = 0.0;
   physical.forEachInstance([&](auto, const DesignInstance& instance, auto terms) {
     using Type = LibraryCellMasterType;
     const auto& master = physical.master(instance.master);
@@ -349,7 +347,6 @@ py::dict reportSummary(Database& database)
     add(kTotal);
     const bool filler = instance.source == DesignInstanceSource::kDist || master.core_filler || master.pad_filler
                         || master.type == Type::kCoreSpacer || master.type == Type::kPadSpacer;
-    if (!filler) functional_area += area;
     if (master.type >= Type::kBlock && master.type <= Type::kBlockSoft) {
       add(kMacros);
     } else if (master.type >= Type::kPad && master.type <= Type::kPadAreaIo) {
@@ -379,10 +376,10 @@ py::dict reportSummary(Database& database)
   py::dict result;
   result["Design Information"] = py::dict("design_name"_a = physical.hasDesignInfo() ? physical.designInfo().name : "",
                                           "design_version"_a = "5.8", "eda_tool"_a = "ecc");
-  result["Design Layout"] = py::dict("design_dbu"_a = dbu, "die_area"_a = die_area, "core_area"_a = core_area,
-                                     "die_bounding_width"_a = microns(die.width()), "die_bounding_height"_a = microns(die.height()),
-                                     "core_bounding_width"_a = microns(core.width()), "core_bounding_height"_a = microns(core.height()),
-                                     "die_usage"_a = ratio(functional_area, die_area), "core_usage"_a = ratio(functional_area, core_area));
+  layout["design_dbu"] = dbu;
+  layout["die_bounding_width"] = microns(die.width());
+  layout["die_bounding_height"] = microns(die.height());
+  result["Design Layout"] = std::move(layout);
   result["Design Statis"] = py::dict("num_instances"_a = total.count, "num_iopins"_a = netlist.blockTermCount(),
                                      "num_nets"_a = netlist.regularNets().size(), "num_pdn"_a = netlist.specialNets().size());
   result["Instances"] = std::move(instances);
@@ -516,6 +513,7 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
       .def("replay_geometry", [](Database& database) {
         return ecc::replay::geometry(PhysicalDesignService{database.context()}).dump();
       })
+      .def("validate_route_translations", validateRouteTranslations)
       .def("report_summary", reportSummary)
       .def("placement_eval", placementEval)
       .def("eval_map", evalMap, "json_path"_a = py::none(), "work_dir"_a = py::none(), "threads"_a = 1)
@@ -539,9 +537,10 @@ void bindDesignApi(py::module_& module, DatabaseClass& db)
           [](Database& database, const Path& path, const Path& map, const std::vector<Path>& libraries, bool return_report) -> py::object {
             const auto& session = database.session();
             GdsDesignExportReport report;
+            std::vector<std::string> merged;
             GdsDesignExporter(session.technology(), session.library(), session.design())
-                .write(path, {map, libraries}, return_report ? &report : nullptr);
-            if (return_report) return py::dict("abstract_masters"_a = report.abstract_masters);
+                .write(path, {map, libraries}, return_report ? &report : nullptr, return_report ? &merged : nullptr);
+            if (return_report) return py::dict("abstract_masters"_a = report.abstract_masters, "merged_masters"_a = merged);
             return py::none();
           },
           "path"_a, "layer_map"_a = "", "lib_gds_paths"_a = py::tuple(), py::kw_only(), "return_report"_a = false)
