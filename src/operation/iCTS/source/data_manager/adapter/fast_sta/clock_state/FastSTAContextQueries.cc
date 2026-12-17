@@ -362,7 +362,11 @@ auto FastSTA::collectClockSinkArrivals(FastStaContextId context_id) const -> std
         || !context->clock_timing_valid || !node.timing.valid) {
       continue;
     }
-    sinks.push_back(FastStaClockSinkArrival{.node_id = node_id, .sink_name = node.name, .arrival_ns = node.timing.arrival_ns, .slew_ns = node.timing.slew_ns});
+    sinks.push_back(FastStaClockSinkArrival{.node_id = node_id,
+                                            .sink_name = node.name,
+                                            .arrival_ns = node.timing.arrival_ns,
+                                            .slew_ns = node.timing.slew_ns,
+                                            .is_leaf = node.kind == FastStaNodeKind::kSink});
   }
   return sinks;
 }

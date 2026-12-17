@@ -731,18 +731,18 @@ void runMj(eccdb::DatabaseContext& context, const Json& options, const ConfigMap
       interface.insertFiller(config);
     } else if (operation == "metal") {
       interface.insertMetal(config);
-    } else if (operation == "antenna") {
+    } else if (operation == "antenna" || operation == "repair_antenna") {
       const auto path = optionalString(options, "step_json").value_or("");
       auto antenna_config = config;
       if (!path.empty()) antenna_config["-step_json"] = path;
-      interface.checkAntenna(std::move(antenna_config));
-      if (!path.empty()) writeAntennaStep(path, interface.lastAntennaSummary());
-    } else if (operation == "flatten_def") {
-      interface.flattenDef(config);
-    } else if (operation == "repair_antenna") {
-      if (!interface.repairAntenna(config)) {
+      if (operation == "antenna") {
+        interface.checkAntenna(std::move(antenna_config));
+        if (!path.empty()) writeAntennaStep(path, interface.lastAntennaSummary());
+      } else if (!interface.repairAntenna(std::move(antenna_config))) {
         throw std::runtime_error("MJ antenna repair did not complete");
       }
+    } else if (operation == "flatten_def") {
+      interface.flattenDef(config);
     } else if (operation == "cut_def") {
       interface.cutDEF(config);
     } else if (operation == "analyze_driver") {

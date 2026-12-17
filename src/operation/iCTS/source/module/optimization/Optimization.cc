@@ -45,6 +45,7 @@
 #include "config/Config.hh"
 #include "data_manager/DataManager.hh"
 #include "design/Clock.hh"
+#include "design/ClockLeafTiming.hh"
 #include "design/Design.hh"
 #include "optimization/clock_sizing_edit/ClockSizingAcceptedEdit.hh"
 #include "optimization/model/ClockSizingOptimizationData.hh"
@@ -135,6 +136,7 @@ auto captureClockTimingSummary(const Clock& clock, const FastSTA& fast_sta, Fast
     total_arrival_ns += sink.arrival_ns;
   }
 
+  const auto leaves = measureLeafTiming(sink_arrivals, gateInputs(clock));
   return ClockTimingSummary{
       .clock = clock.get_clock_name(),
       .sink_count = sink_arrivals.size(),
@@ -145,6 +147,10 @@ auto captureClockTimingSummary(const Clock& clock, const FastSTA& fast_sta, Fast
       .max_insertion_latency_ns = max_arrival_ns,
       .mean_insertion_latency_ns = total_arrival_ns / static_cast<double>(sink_arrivals.size()),
       .target_met = optimization.target_met,
+      .leaf_sink_count = leaves.count,
+      .gate_input_count = leaves.gate_count,
+      .leaf_skew_ns = leaves.skew(),
+      .leaf_target_met = leaves.count > 0 && leaves.skew() <= target_skew_ns,
   };
 }
 

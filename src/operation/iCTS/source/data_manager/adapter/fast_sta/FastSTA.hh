@@ -148,6 +148,7 @@ struct FastStaClockSinkArrival
   std::string sink_name = "";
   double arrival_ns = 0.0;
   double slew_ns = 0.0;
+  bool is_leaf = true;
 };
 
 enum class FastStaClockPointKind

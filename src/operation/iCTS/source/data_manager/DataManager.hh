@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -104,6 +105,18 @@ class DataManager final
   auto isInputReady() const -> bool { return _state >= CTSRunState::kInputReady && _state != CTSRunState::kFailed; }
   auto getLogPath() const -> const std::string& { return _config.get_log_file(); }
 
+  struct ClockPreview
+  {
+    FastStaTimingSummary timing;
+    std::vector<FastStaClockSinkArrival> arrivals;
+    // A different launch can become critical after clock insertion. Compare
+    // coverage and worst slack by constrained capture endpoint, not launch ID.
+    using Endpoint = std::tuple<std::string, FastStaTimingCheckKind, FastStaTransition, bool>;
+    std::map<Endpoint, double> slack;
+    std::size_t gating_checks = 0;
+    auto preservesTiming(const ClockPreview& baseline) const -> bool;
+  };
+  auto previewClockTiming(const Design& design, const ClockLayout& layout, const Clock& clock) -> std::optional<ClockPreview>;
   auto getConfig() -> Config& { return _config; }
   auto getConfig() const -> const Config& { return _config; }
   auto getDesign() -> Design& { return *_design; }
@@ -161,6 +174,8 @@ class DataManager final
   auto readClockData() -> DataManagerStatus;
   auto initializeTiming() -> DataManagerStatus;
   auto buildTimingContexts(const Design& design, const ClockLayout& clock_layout, bool require_power, TimingContextSet& contexts) -> DataManagerStatus;
+  auto synchronizeClock(FastStaContextId committed, const Clock* owner, const Design& design, const ClockLayout& clock_layout, bool require_power = true)
+      -> FastStaBuildResult;
   auto synchronizeTimingContexts(const Design& design, const ClockLayout& clock_layout, TimingContextSet& contexts) -> DataManagerStatus;
   auto timingContextsMatchDesign(const TimingContextSet& contexts, const Design& design, const ClockLayout& layout) const -> bool;
   auto pendingTimingContextsValid(bool require_power) const -> bool;

@@ -317,6 +317,26 @@ auto ClockLayoutBuilder::makeSourceToRootLayout(const Clock& clock, std::size_t 
   return clock_layout;
 }
 
+auto ClockLayoutBuilder::appendBalanceStage(ClockLayout& layout, const Clock& clock, std::size_t index, const Net& parent, const Inst& buffer, const Net& child)
+    -> bool
+{
+  auto* tree = layout.findClock(index);
+  if (!tree) {
+    return false;
+  }
+  for (auto& net : tree->nets) {
+    if (net.net_name != parent.get_name()) {
+      continue;
+    }
+    net = makeLayoutNet(clock, index, parent, net.role, net.sink_domain, net.synthesis_phase, net.selected_depth, net.topology_level_count, net.topology_level);
+    constexpr auto phase = ClockLayoutPhase::kDownstreamHTree;
+    layout.addInst(makeLayoutInst(clock, index, buffer, LayoutInstRole::kHTreeBuffer, SinkDomainKind::kRegular, phase, -1, -1));
+    layout.addNet(makeLayoutNet(clock, index, child, LayoutNetRole::kSinkTree, SinkDomainKind::kRegular, phase, -1, 0, -1));
+    return true;
+  }
+  return false;
+}
+
 auto ClockLayoutBuilder::merge(ClockLayout& target, const ClockLayout& source) -> void
 {
   for (const auto& source_clock : source.get_clocks()) {

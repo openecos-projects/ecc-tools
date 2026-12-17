@@ -129,7 +129,7 @@ class Repair
   std::optional<imj::ARPlacedDiode> insert(const Diode& diode, const Site& site, DesignNetId net, TechRoutingLayerId layer,
       const std::vector<const imj::ACViolation*>& before, int64_t radius,
       const DrcSession& drc, const DrcViolations& baseline);
-  std::vector<imj::ACViolation> check() const;
+  std::vector<imj::ACViolation> check(imj::ARSummary* receipt = nullptr) const;
 
   DatabaseContext& _context;
   PhysicalDesignService _physical;
@@ -139,11 +139,17 @@ class Repair
   size_t _serial = 0;
 };
 
-std::vector<imj::ACViolation> Repair::check() const
+std::vector<imj::ACViolation> Repair::check(imj::ARSummary* receipt) const
 {
   imj::MJConfigMap options;
   std::vector<imj::ACViolation> result;
-  static_cast<void>(imj::checkAntennaEccdb(_context, options, &result));
+  const auto coverage = imj::checkAntennaEccdb(_context, options, &result);
+  if (receipt) {
+    receipt->checked = coverage.checked;
+    receipt->coverage_complete = coverage.coverage_complete;
+    receipt->signal_net_count = coverage.net_count;
+    receipt->rule_layer_count = coverage.rule_layer_count;
+  }
   return result;
 }
 
@@ -409,8 +415,8 @@ std::optional<imj::ARPlacedDiode> Repair::insert(const Diode& diode, const Site&
 
 imj::ARSummary Repair::run(const imj::ARConfig& config)
 {
-  auto violations = check();
   imj::ARSummary summary;
+  auto violations = check(&summary);
   summary.violations_before = violations.size();
   summary.violations_after = summary.violations_before;
   const auto masters = diodes(config.explicit_diode);
@@ -450,7 +456,7 @@ imj::ARSummary Repair::run(const imj::ARConfig& config)
         }
       }
       if (!progress) break;
-      violations = check();
+      violations = check(&summary);
     }
   }
   summary.diodes_inserted = summary.placed_diodes.size();

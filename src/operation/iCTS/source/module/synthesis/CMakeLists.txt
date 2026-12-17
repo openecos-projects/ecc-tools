@@ -10,7 +10,7 @@ add_subdirectory(${ICTS_MODULE_SYNTHESIS_HTREE})
 add_subdirectory(${ICTS_MODULE_SYNTHESIS_DISTRIBUTION})
 add_subdirectory(${ICTS_MODULE_SYNTHESIS_TOPOLOGY})
 
-add_library(icts_source_module_synthesis ${ICTS_MODULE_SYNTHESIS}/Synthesis.cc)
+add_library(icts_source_module_synthesis ${ICTS_MODULE_SYNTHESIS}/Synthesis.cc ${ICTS_MODULE_SYNTHESIS}/GatedBranchBalance.cc)
 
 target_link_libraries(
   icts_source_module_synthesis

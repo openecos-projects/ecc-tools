@@ -52,6 +52,7 @@
 #include "design/Net.hh"
 #include "design/Pin.hh"
 #include "io/Wrapper.hh"
+#include "synthesis/GatedBranchBalance.hh"
 #include "synthesis/distribution/ClockDistribution.hh"
 #include "synthesis/htree/characterization/library/CharacterizationLibrary.hh"
 #include "synthesis/realization/ClockTreeRealization.hh"
@@ -906,10 +907,13 @@ auto Synthesis::run() -> SynthesisTraceSummary
   summary.total_sink_domains = synthesis_counters.total_sink_domains;
   summary.hard_macro_sinks = synthesis_counters.hard_macro_sinks;
   summary.regular_sinks = synthesis_counters.regular_sinks;
-  const auto synthesized_object_counts = CountSynthesizedObjects(design);
+  clock_layout.markSynthesisComplete(summary.success);
+  if (summary.success) {
+    balanceGatedBranches(CTSDM, local_design, clock_layout);
+  }
+  const auto synthesized_object_counts = CountSynthesizedObjects(*local_design);
   summary.inserted_inst_count = synthesized_object_counts.insts;
   summary.inserted_net_count = synthesized_object_counts.nets;
-  clock_layout.markSynthesisComplete(summary.success);
 
   DataManagerStatus commit_status;
   bool commit_attempted = false;

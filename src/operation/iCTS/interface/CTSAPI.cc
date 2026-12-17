@@ -260,6 +260,10 @@ auto CTSAPI::outputClockTiming() -> std::vector<CTSTimingClock>
         .max_insertion_latency_ns = timing.max_insertion_latency_ns,
         .mean_insertion_latency_ns = timing.mean_insertion_latency_ns,
         .target_met = timing.target_met,
+        .leaf_sink_count = timing.leaf_sink_count,
+        .gate_input_count = timing.gate_input_count,
+        .leaf_skew_ns = timing.leaf_skew_ns,
+        .leaf_target_met = timing.leaf_target_met,
     });
   }
   return clock_timing;

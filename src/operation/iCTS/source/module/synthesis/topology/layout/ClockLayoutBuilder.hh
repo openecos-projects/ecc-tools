@@ -33,6 +33,7 @@ namespace icts {
 
 class Clock;
 class Net;
+class Inst;
 class Pin;
 struct ClockDistributionContext;
 namespace topology {
@@ -52,6 +53,7 @@ class ClockLayoutBuilder
                                    const Topology::Build& synthesis_build) -> ClockLayout;
   static auto makeSourceToRootLayout(const Clock& clock, std::size_t clock_index, const Net& source_net, const topology::SourceTrunkBuild& synthesis_build,
                                      ClockLayoutPhase synthesis_phase) -> ClockLayout;
+  static auto appendBalanceStage(ClockLayout& layout, const Clock& clock, std::size_t index, const Net& parent, const Inst& buffer, const Net& child) -> bool;
   static auto merge(ClockLayout& target, const ClockLayout& source) -> void;
 };
 

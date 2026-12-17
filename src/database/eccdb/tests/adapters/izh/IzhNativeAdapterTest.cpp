@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "json.hpp"
 #include "MJInterface.hpp"
 #include "MJInterfaceEccdb.h"
 #include "context/DatabaseContext.h"
@@ -530,8 +531,15 @@ TEST_F(ImjNativeAdapterTest, RepairsUpperMetalAndCutViolationsWithM1Diode)
     MJI.checkAntenna({});
     ASSERT_EQ(MJI.lastAntennaSummary().violation_count, 1U);
     EXPECT_NE(MJI.lastAntennaSummary().violations.front().find(name), std::string::npos);
-    ASSERT_TRUE(MJI.repairAntenna({{"-diode", std::string("DIODE")}, {"-max_iter", 1},
+    const auto receipt = temp.path + "/repair.json";
+    ASSERT_TRUE(MJI.repairAntenna({{"-step_json", receipt}, {"-diode", std::string("DIODE")}, {"-max_iter", 1},
                                    {"-temp_directory_path", temp.path}, {"-search_radius_um", 0.035}}));
+    const auto repair = nlohmann::json::parse(std::ifstream(receipt)).at("antenna_repair");
+    EXPECT_EQ(repair.at("checked"), true);
+    EXPECT_GT(repair.at("signal_net_count").get<int>(), 0);
+    EXPECT_EQ(repair.at("violations_before"), 1);
+    EXPECT_EQ(repair.at("violations_after"), 0);
+    EXPECT_EQ(repair.at("diodes_inserted"), 1);
     MJI.checkAntenna({});
     EXPECT_EQ(MJI.lastAntennaSummary().violation_count, 0U);
     const PhysicalDesignService physical(context);
@@ -580,6 +588,13 @@ TEST_F(ImjNativeAdapterTest, AntennaWritesReportWhenTechnologyHasNoRules)
   EXPECT_FALSE(summary.checked);
   EXPECT_FALSE(summary.coverage_complete);
   EXPECT_EQ(summary.rule_layer_count, 0u);
+  const TemporaryDirectory temp;
+  const auto receipt = temp.path + "/unchecked.json";
+  ASSERT_TRUE(MJI.repairAntenna({{"-step_json", receipt}, {"-temp_directory_path", temp.path}}));
+  const auto repair = nlohmann::json::parse(std::ifstream(receipt)).at("antenna_repair");
+  EXPECT_EQ(repair.at("checked"), false);
+  EXPECT_EQ(repair.at("coverage_complete"), false);
+  EXPECT_EQ(repair.at("rule_layer_count"), 0);
   EXPECT_EQ(summary.report_path, report.string());
   ASSERT_TRUE(std::filesystem::exists(report));
   std::ifstream input(report);

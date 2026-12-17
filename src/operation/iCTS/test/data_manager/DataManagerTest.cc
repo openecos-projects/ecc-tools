@@ -34,6 +34,7 @@
 #include "Design.hh"
 #include "QOR.hh"
 #include "data_manager/DataManager.hh"
+#include "design/ClockLeafTiming.hh"
 #include "gtest/gtest.h"
 #include "module/synthesis/Synthesis.hh"
 #include "stage/StageSummary.hh"
@@ -45,6 +46,47 @@ auto MakeUniqueOutputDir() -> std::filesystem::path
 {
   const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
   return std::filesystem::temp_directory_path() / ("icts_data_manager_" + std::to_string(suffix));
+}
+
+TEST(DataManagerTest, LeafSkewKeepsGateObservationsSeparate)
+{
+  const std::vector<icts::FastStaClockSinkArrival> arrivals{{.sink_name = "gate/CK", .arrival_ns = 0.1, .is_leaf = false},
+                                                            {.sink_name = "direct/CK", .arrival_ns = 0.55},
+                                                            {.sink_name = "gated/CK", .arrival_ns = 0.6}};
+  const auto leaves = icts::measureLeafTiming(arrivals, {"gate/CK"});
+  EXPECT_EQ(leaves.count, 2U);
+  EXPECT_EQ(leaves.gate_count, 1U);
+  EXPECT_NEAR(leaves.skew(), 0.05, 1e-12);
+  // A mux/pad boundary is also a non-leaf, even though it is not an ICG.
+  EXPECT_NEAR(icts::measureLeafTiming(arrivals, {}).skew(), 0.05, 1e-12);
+  EXPECT_EQ(icts::measureLeafTiming(std::vector<icts::FastStaClockSinkArrival>{arrivals.front()}, {}).count, 0U);
+}
+
+TEST(DataManagerTest, MixedBranchPreviewRejectsCoverageLossAndNewEndpointViolations)
+{
+  using Preview = icts::DataManager::ClockPreview;
+  Preview base;
+  base.timing.setup_relation_count = 1;
+  base.timing.hold_relation_count = 1;
+  base.gating_checks = 1;
+  const Preview::Endpoint gate{"gate/E", icts::FastStaTimingCheckKind::kHold, icts::FastStaTransition::kRise, true};
+  base.slack[gate] = 0.0;
+  auto trial = base;
+  EXPECT_TRUE(trial.preservesTiming(base));
+  trial.slack[gate] = -0.001;
+  EXPECT_FALSE(trial.preservesTiming(base));
+  trial = base;
+  trial.gating_checks = 0;
+  EXPECT_FALSE(trial.preservesTiming(base));
+  trial = base;
+  trial.timing.slew_violation_count = 1;
+  EXPECT_FALSE(trial.preservesTiming(base));
+  trial = base;
+  trial.timing.hold_relation_count = 0;
+  EXPECT_FALSE(trial.preservesTiming(base));
+  trial = base;
+  trial.slack.clear();
+  EXPECT_FALSE(trial.preservesTiming(base));
 }
 
 TEST(DataManagerTest, OwnsOneProcessWideCTSState)

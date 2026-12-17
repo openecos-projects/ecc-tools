@@ -95,8 +95,10 @@ struct ClockTimingSummary
   double max_insertion_latency_ns = 0.0;
   double mean_insertion_latency_ns = 0.0;
   bool target_met = false;
-  ClockElectricalViolations electrical_violations;
-  std::optional<ClockElectricalViolations> committed_electrical_violations;
+  std::size_t leaf_sink_count = 0U;
+  std::size_t gate_input_count = 0U;
+  double leaf_skew_ns = 0.0;
+  bool leaf_target_met = false;
 };
 
 struct OptimizationSummary
