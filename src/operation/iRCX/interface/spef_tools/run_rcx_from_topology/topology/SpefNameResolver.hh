@@ -106,7 +106,7 @@ class SpefNameResolver
  public:
   // Inspect exchange headers before SpefReader::expandName(), disambiguate
   // *BUS_DELIMITER if needed, and build the layout net lookup index.
-  bool prepare(LayoutData& layout, spef::Exchange& exchange);
+  bool prepare(LayoutData& layout, spef::Exchange& exchange, bool strict = true);
 
   LookupResult<int32_t> lookupNet(const std::string& raw_spef_name) const;
   UniqueNameIndex<const std::string*> buildPinIndex(Net& net) const;

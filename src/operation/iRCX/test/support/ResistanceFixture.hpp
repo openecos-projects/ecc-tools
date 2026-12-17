@@ -22,6 +22,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "DataManager.hpp"
+#include "Logger.hpp"
 #include "RCXInterface.hpp"
 #include "ResExtractor.hpp"
 #include "Utility.hpp"
@@ -69,13 +71,13 @@ class ResistanceFixture
   void loadProcess(const std::string& body, double scale = 1.0, double temperature = 25.0)
   {
     loadInput("GLOBAL_TEMPERATURE = 25\nHALF_NODE_SCALE_FACTOR = " + std::to_string(scale) + "\n" + body,
-              "process.itf", true, temperature);
+              "process.itf", temperature);
   }
 
-  void loadInput(const std::string& text, const std::string& filename = "process.data", bool legacy = false, double temperature = 25.0)
+  void loadInput(const std::string& text, const std::string& filename = "process.data", double temperature = 25.0)
   {
     write(filename, text);
-    loadConfiguration(std::string(R"([{"name":"TEST",")") + (legacy ? "itf_file" : "process_file") + "\":\"" + filename
+    loadConfiguration(std::string(R"([{"name":"TEST","process_file":")") + filename
                       + R"(","captab_file":"zero.captab","temperature":[)" + std::to_string(temperature) + "]}]");
     if (RCXDM.getDatabase().get_corner_data_list().size() != 1) {
       throw std::runtime_error("process was not loaded");

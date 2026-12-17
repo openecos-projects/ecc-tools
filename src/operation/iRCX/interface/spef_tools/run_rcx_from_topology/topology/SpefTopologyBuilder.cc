@@ -305,9 +305,9 @@ std::optional<NetTopo> buildNetTopo(LayoutData& layout_data, LayerTable& layer_t
       edge.set_is_contact(true);
     } else {
       edge.set_shape(geometry.has_box ? getEdgeRect(geometry, first_point, second_point, layout_data.get_dbu_per_micron())
-                                            : getFallbackEdgeRect(first_point, second_point));
+                                      : getFallbackEdgeRect(first_point, second_point));
     }
-    if (!is_routing_layer && (node_layer_diff || res.geometry.has_area)) {
+    if (!is_routing_layer && (node_layer_diff || geometry.has_area)) {
       edge.set_via_name("spef_via");
     }
     net_topo.edge_list.push_back(std::move(edge));
@@ -357,7 +357,7 @@ bool SpefTopologyBuilder::build(LayoutData& layout_data, LayerTable& layer_table
   }
 
   SpefNameResolver name_resolver;
-  if (!name_resolver.prepare(layout_data, *exchange)) {
+  if (!name_resolver.prepare(layout_data, *exchange, strict)) {
     RCXLOG.warn(Loc::current(), "run_rcx_from_topology failed: ambiguous SPEF bus names in ", spef_file_path, ".");
     return false;
   }

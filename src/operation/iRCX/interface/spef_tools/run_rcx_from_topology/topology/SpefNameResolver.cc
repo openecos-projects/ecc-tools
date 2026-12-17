@@ -17,19 +17,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace ircx::run_rcx_from_topology {
 namespace {
-
-enum class ProbeStatus
-{
-  kComplete,
-  kMissing,
-  kAmbiguous,
-};
 
 enum class BusSelection
 {
@@ -40,8 +34,9 @@ enum class BusSelection
 
 struct FileProbeResult
 {
-  ProbeStatus status = ProbeStatus::kComplete;
-  std::vector<int32_t> nets;
+  bool has_ambiguous = false;
+  std::size_t missing_net_count = 0;
+  std::vector<std::optional<int32_t>> nets;
   std::vector<const std::string*> pins;
   bool has_square_bus_bit = false;
 };
@@ -64,6 +59,11 @@ class ScopedHeaderValue
   std::string _saved;
 };
 
+bool isIdentifierChar(char ch)
+{
+  return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
+}
+
 bool hasSquareBusBit(std::string_view name)
 {
   for (std::size_t pos = 0; pos < name.size(); ++pos) {
@@ -74,12 +74,17 @@ bool hasSquareBusBit(std::string_view name)
     if (name[pos] != '[') {
       continue;
     }
-    const std::size_t first_digit = pos + 1;
-    std::size_t end = first_digit;
+    std::size_t digits = pos + 1;
+    if (digits + 1 < name.size() && name[digits] == '\\' && name[digits + 1] == '-') {
+      digits += 2;
+    } else if (digits < name.size() && name[digits] == '-') {
+      ++digits;
+    }
+    std::size_t end = digits;
     while (end < name.size() && name[end] >= '0' && name[end] <= '9') {
       ++end;
     }
-    if (end > first_digit && end < name.size() && name[end] == ']') {
+    if (end > digits && end < name.size() && name[end] == ']') {
       return true;
     }
   }
@@ -111,40 +116,40 @@ UniqueNameIndex<const std::string*> buildNetPinIndex(Net& net, const SpefDelimit
   return index;
 }
 
-LookupResult<int32_t> lookupNetInIndex(const UniqueNameIndex<int32_t>& net_index, const SpefDelimiters& delimiters,
-                                       const std::string& decoded_name)
-{
-  const auto exact = net_index.find(decoded_name);
-  if (!exact.isMissing()) {
-    return exact;
-  }
-  return net_index.find(delimiters.toFileKey(decoded_name));
-}
-
-FileProbeResult probeFileNames(LayoutData& layout, const spef::Exchange& exchange,
-                               const SpefDelimiters& delimiters)
+// Probe the entire file without early exit so missing nets never mask
+// ambiguities and results are independent of SPEF net ordering.
+FileProbeResult probeFileNames(LayoutData& layout, const spef::Exchange& exchange, const SpefDelimiters& delimiters)
 {
   FileProbeResult result;
   const auto net_index = buildNetIndex(layout, delimiters);
   std::vector<bool> seen_nets(layout.get_net_list().size(), false);
+  result.nets.reserve(exchange.nets.size());
 
   for (const auto& spef_net : exchange.nets) {
     const std::string decoded_net = spef::stripQuotes(spef::expandName(exchange, spef_net.name));
-    const auto net_lookup = lookupNetInIndex(net_index, delimiters, decoded_net);
+    const auto net_lookup = net_index.find(decoded_net);
+    std::optional<int32_t> matched_net;
     if (net_lookup.isMissing()) {
-      result.status = ProbeStatus::kMissing;
-      return result;
+      ++result.missing_net_count;
+    } else if (net_lookup.isAmbiguous() || seen_nets[net_lookup.value]) {
+      result.has_ambiguous = true;
+    } else {
+      seen_nets[net_lookup.value] = true;
+      matched_net = net_lookup.value;
+      result.has_square_bus_bit |= hasSquareBusBit(decoded_net);
     }
-    if (net_lookup.isAmbiguous() || seen_nets[net_lookup.value]) {
-      result.status = ProbeStatus::kAmbiguous;
-      return result;
+    result.nets.push_back(matched_net);
+
+    if (!matched_net.has_value()) {
+      for (const auto& conn : spef_net.conns) {
+        if (SpefNameResolver::isPinConnection(conn)) {
+          result.pins.push_back(nullptr);
+        }
+      }
+      continue;
     }
 
-    seen_nets[net_lookup.value] = true;
-    result.nets.push_back(net_lookup.value);
-    result.has_square_bus_bit |= hasSquareBusBit(decoded_net);
-
-    const auto pin_index = buildNetPinIndex(layout.get_net_list()[net_lookup.value], delimiters);
+    const auto pin_index = buildNetPinIndex(layout.get_net_list()[*matched_net], delimiters);
     std::unordered_set<const std::string*> seen_pins;
     for (const auto& conn : spef_net.conns) {
       if (!SpefNameResolver::isPinConnection(conn)) {
@@ -153,13 +158,13 @@ FileProbeResult probeFileNames(LayoutData& layout, const spef::Exchange& exchang
       const std::string terminal = spef::stripQuotes(spef::expandName(exchange, conn.pin_port_name));
       const auto pin_lookup = pin_index.find(terminal);
       if (pin_lookup.isAmbiguous()) {
-        result.status = ProbeStatus::kAmbiguous;
-        return result;
+        result.has_ambiguous = true;
+        result.pins.push_back(nullptr);
+        continue;
       }
       const std::string* matched_pin = pin_lookup.isUnique() ? pin_lookup.value : nullptr;
       if (matched_pin != nullptr && !seen_pins.insert(matched_pin).second) {
-        result.status = ProbeStatus::kAmbiguous;
-        return result;
+        result.has_ambiguous = true;
       }
       result.pins.push_back(matched_pin);
       result.has_square_bus_bit |= (matched_pin != nullptr && hasSquareBusBit(terminal));
@@ -169,21 +174,28 @@ FileProbeResult probeFileNames(LayoutData& layout, const spef::Exchange& exchang
 }
 
 // Compare declared "<>" vs fallback "[]" probes to decide whether the file
-// retains literal square-bracket bus indices despite declaring *BUS_DELIMITER <>.
-BusSelection selectBusSyntax(const FileProbeResult& declared, const FileProbeResult& square)
+// retains square-bracket bus indices despite declaring *BUS_DELIMITER <>.
+// Reject mixed syntax when adopting either convention would drop resolvable
+// nets or pins.
+BusSelection selectBusSyntax(const FileProbeResult& declared, const FileProbeResult& square, bool strict)
 {
-  if (square.status != ProbeStatus::kComplete || !square.has_square_bus_bit) {
-    return declared.status == ProbeStatus::kAmbiguous ? BusSelection::kAmbiguous : BusSelection::kKeepDeclared;
-  }
-  if (declared.status != ProbeStatus::kComplete) {
-    return BusSelection::kUseSquare;
-  }
-  if (declared.nets != square.nets) {
-    return BusSelection::kAmbiguous;
+  const bool square_usable = !square.has_ambiguous && square.has_square_bus_bit && (!strict || square.missing_net_count == 0);
+  if (!square_usable) {
+    return declared.has_ambiguous ? BusSelection::kAmbiguous : BusSelection::kKeepDeclared;
   }
 
-  bool declared_has_extra_pins = false;
-  bool square_has_extra_pins = false;
+  bool declared_has_extra = false;
+  bool square_has_extra = false;
+  for (std::size_t i = 0; i < square.nets.size(); ++i) {
+    if (declared.nets[i] == square.nets[i]) {
+      continue;
+    }
+    if (declared.nets[i].has_value() && square.nets[i].has_value()) {
+      return BusSelection::kAmbiguous;
+    }
+    declared_has_extra |= declared.nets[i].has_value();
+    square_has_extra |= square.nets[i].has_value();
+  }
   for (std::size_t i = 0; i < square.pins.size(); ++i) {
     if (declared.pins[i] == square.pins[i]) {
       continue;
@@ -191,13 +203,17 @@ BusSelection selectBusSyntax(const FileProbeResult& declared, const FileProbeRes
     if (declared.pins[i] != nullptr && square.pins[i] != nullptr) {
       return BusSelection::kAmbiguous;
     }
-    declared_has_extra_pins |= (declared.pins[i] != nullptr);
-    square_has_extra_pins |= (square.pins[i] != nullptr);
+    declared_has_extra |= (declared.pins[i] != nullptr);
+    square_has_extra |= (square.pins[i] != nullptr);
   }
-  if (declared_has_extra_pins && square_has_extra_pins) {
+
+  if (declared_has_extra && square_has_extra) {
     return BusSelection::kAmbiguous;
   }
-  return square_has_extra_pins ? BusSelection::kUseSquare : BusSelection::kKeepDeclared;
+  if (square_has_extra) {
+    return BusSelection::kUseSquare;
+  }
+  return declared.has_ambiguous ? BusSelection::kAmbiguous : BusSelection::kKeepDeclared;
 }
 
 }  // namespace
@@ -242,10 +258,15 @@ std::string SpefDelimiters::toFileKey(std::string_view layout_name) const
       if (bus.size() > 1) {
         key.push_back(bus[1]);
       }
-    } else {
-      if (ch == '\\' && i + 1 < layout_name.size()) {
-        ch = layout_name[++i];
+    } else if (ch == '\\' && i + 1 < layout_name.size()) {
+      const char next = layout_name[++i];
+      // Match SpefReader::expandName(): retain backslash escapes before
+      // structural delimiters and literal identifier characters.
+      if (next == '\\' || next == hierarchy || next == pin || bus.find(next) != std::string::npos || isIdentifierChar(next)) {
+        key.push_back('\\');
       }
+      key.push_back(next);
+    } else {
       if (ch == '\\' || ch == hierarchy || ch == pin || bus.find(ch) != std::string::npos) {
         key.push_back('\\');
       }
@@ -255,7 +276,7 @@ std::string SpefDelimiters::toFileKey(std::string_view layout_name) const
   return key;
 }
 
-bool SpefNameResolver::prepare(LayoutData& layout, spef::Exchange& exchange)
+bool SpefNameResolver::prepare(LayoutData& layout, spef::Exchange& exchange, bool strict)
 {
   _delimiters = SpefDelimiters::fromExchange(exchange);
 
@@ -272,7 +293,7 @@ bool SpefNameResolver::prepare(LayoutData& layout, spef::Exchange& exchange)
         square = probeFileNames(layout, exchange, square_delimiters);
       }
 
-      const BusSelection decision = selectBusSyntax(declared, square);
+      const BusSelection decision = selectBusSyntax(declared, square, strict);
       if (decision == BusSelection::kAmbiguous) {
         return false;
       }
@@ -289,8 +310,7 @@ bool SpefNameResolver::prepare(LayoutData& layout, spef::Exchange& exchange)
 
 LookupResult<int32_t> SpefNameResolver::lookupNet(const std::string& raw_spef_name) const
 {
-  const std::string decoded_name = spef::stripQuotes(raw_spef_name);
-  return lookupNetInIndex(_net_index, _delimiters, decoded_name);
+  return _net_index.find(spef::stripQuotes(raw_spef_name));
 }
 
 UniqueNameIndex<const std::string*> SpefNameResolver::buildPinIndex(Net& net) const
