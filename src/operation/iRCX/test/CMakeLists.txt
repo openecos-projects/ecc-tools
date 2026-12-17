@@ -99,3 +99,8 @@ endforeach()
 foreach(scenario wire_etch via_area invalid_geometry process_input logger_exit nominal_density interval_process)
   ircx_test_case(ircx_resistance_${scenario} ircx_resistance_geometry_test integration ${scenario})
 endforeach()
+
+ircx_test_target(ircx_field_solver_test
+  SOURCES RCXFieldSolverTest.cpp
+  LIBRARIES ircx_interface ircx_data_manager ircx_process_parser ircx_cap_table ircx_utility idm)
+ircx_test_case(ircx_field_solver_test ircx_field_solver_test integration)

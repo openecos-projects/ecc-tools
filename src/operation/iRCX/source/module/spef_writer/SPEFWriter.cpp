@@ -418,7 +418,7 @@ SPEFWriter::NetCapacitanceSummary SPEFWriter::collectNetCapacitances(SWModel& sw
   const auto& ground_capacitance_list = database.get_rc_data().get_corner_net_ground_capacitance_list(CornerNetIdx(corner_idx, net_idx));
   for (int32_t edge_idx = 0; edge_idx < static_cast<int32_t>(edge_list.size()); ++edge_idx) {
     const TopoEdge& edge = edge_list[edge_idx];
-    if (!edge.get_is_wire() || ground_capacitance_list[edge_idx] <= 0.0) {
+    if (edge.get_is_contact() || ground_capacitance_list[edge_idx] <= 0.0) {
       continue;
     }
     const double half_cap = ground_capacitance_list[edge_idx] / 2.0;
