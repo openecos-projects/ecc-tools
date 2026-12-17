@@ -7,7 +7,10 @@
 // ***************************************************************************************
 #include "InstancePowerReader.hpp"
 
+#include <locale.h>
+
 #include <charconv>
+#include <cstdlib>
 #include <optional>
 
 #include "GzipStream.h"
@@ -54,7 +57,17 @@ std::vector<std::string> splitTab(const std::string& line)
 double parseNonnegative(const std::string& text, const std::string& field, std::size_t line_number)
 {
   double value = 0.0;
-  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error == std::errc::result_out_of_range && end == text.data() + text.size() && !text.empty() && text.front() != '-') {
+    // GCC 11 libstdc++ returns result_out_of_range for representable subnormals (PR 103911).
+    static const locale_t c_locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    char* parsed = nullptr;
+    const double fallback = c_locale ? strtod_l(text.c_str(), &parsed, c_locale) : std::strtod(text.c_str(), &parsed);
+    if (parsed == text.c_str() + text.size() && std::isfinite(fallback) && fallback > 0.0) {
+      value = fallback;
+      error = std::errc{};
+    }
+  }
   if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) || value < 0.0) {
     throw std::runtime_error("Invalid " + field + " at line " + std::to_string(line_number) + ": " + text);
   }
