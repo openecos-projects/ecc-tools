@@ -60,6 +60,7 @@ struct ClockWireLeg
   bool fixed_layer = false;
   std::set<std::size_t> blocked_layers;
   std::map<std::size_t, std::vector<FastStaPoint>> layer_paths;
+  bool pin_access_escape = false;
 };
 
 struct ClockWireTerminal

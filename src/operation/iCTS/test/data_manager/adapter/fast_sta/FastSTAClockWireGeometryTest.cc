@@ -163,7 +163,7 @@ TEST(ClockWireGeometry, MissingUnconfiguredLayerRcCanonicalizesAffineSegments)
   ASSERT_FALSE(rc.rc_nodes.empty());
   EXPECT_EQ(rc.rc_edges.size(), rc.rc_nodes.size() - 1);
   EXPECT_EQ(rc.rc_nodes.at(rc.rootRcNodeId()).terminal_node_id, 0U);
-  const auto terminal = std::ranges::find_if(rc.rc_nodes, [](const auto& node) { return node.terminal_node_id == 2U; });
+  const auto terminal = std::ranges::find_if(rc.rc_nodes, [](const auto& node) -> bool { return node.terminal_node_id == 2U; });
   ASSERT_NE(terminal, rc.rc_nodes.end());
   EXPECT_EQ(terminal->details().terminals, (std::vector<FastStaNodeId>{2U, 3U}));
 
@@ -800,18 +800,275 @@ TEST(ClockWireGeometry, PinAccessPrefersOwnTrackAndFallsBackToOrthogonalTrack)
   context.clock_pin_access_by_key[pin_key(context.nodes[2])] = {{.layer_id = 0, .rect = {11140, 26110, 11260, 26290}}};
 
   const auto ortho_only = FastStaClockWire::pinAccess(context, technology, 0, {0});
-  ASSERT_TRUE(ortho_only.has_value());
+  if (!ortho_only.has_value()) {
+    FAIL() << "Expected orthogonal-track pin access.";
+  }
   EXPECT_EQ(ortho_only->layer, 0U);
   EXPECT_EQ(ortho_only->access_point.x_dbu, 11100);
   EXPECT_EQ(ortho_only->access_point.y_dbu, 26200);
 
   const auto prefer_own = FastStaClockWire::pinAccess(context, technology, 1, {0});
-  ASSERT_TRUE(prefer_own.has_value());
+  if (!prefer_own.has_value()) {
+    FAIL() << "Expected own-track pin access.";
+  }
   EXPECT_EQ(prefer_own->layer, 0U);
   EXPECT_EQ(prefer_own->access_point.x_dbu, 11100);
   EXPECT_EQ(prefer_own->access_point.y_dbu, 26300);
 
   EXPECT_FALSE(FastStaClockWire::pinAccess(context, technology, 2, {0}).has_value());
+}
+
+auto threeLayerCutoutTechnology() -> ClockWireTechnology
+{
+  ClockWireTechnology technology;
+  technology.dbu_per_um = 1000;
+  technology.vertical_layer = 1;
+  technology.horizontal_layer = 2;
+  technology.layers.resize(3);
+  for (std::size_t i = 0; i < 3; ++i) {
+    auto& layer = technology.layers[i];
+    layer.id = static_cast<int32_t>(i);
+    layer.name = "M" + std::to_string(i + 1);
+    layer.horizontal = (i != 1U);
+    layer.width_dbu = i == 0U ? 90 : 100;
+    layer.sheet_resistance_ohm = 0.1;
+    layer.area_capacitance_pf_per_um2 = 0.0001;
+    layer.edge_capacitance_pf_per_um = 0.00005;
+    layer.spacing_dbu = 100;
+    layer.tracks = {{true, 100, 200, std::nullopt}, {false, 100, 200, std::nullopt}};
+  }
+  technology.vias.emplace_back(ClockWireVia{.name = "V1", .resistance_ohm = 2.5, .bottom_metal = {{-85, -50, 85, 50}}, .top_metal = {{-50, -85, 50, 85}}});
+  technology.vias.emplace_back(ClockWireVia{.name = "V2", .resistance_ohm = 2.5, .bottom_metal = {{-50, -85, 50, 85}}, .top_metal = {{-85, -50, 85, 50}}});
+  return technology;
+}
+
+auto macroCutoutObstacles() -> std::vector<ClockWireFixedMetal>
+{
+  // Narrow pin pocket X in (240, 520), Y in [200, 660), open south (Y < 200).
+  // Off-track pin center sits at (380, 500); adjacent V-tracks are 300 and 500.
+  std::vector<ClockWireFixedMetal> metal;
+  for (const int32_t layer_id : {0, 1, 2}) {
+    metal.push_back({"", "", {layer_id, {-5000, 200, 240, 5000}}, "macro", true});
+    metal.push_back({"", "", {layer_id, {520, 200, 5000, 5000}}, "macro", true});
+    metal.push_back({"", "", {layer_id, {240, 660, 520, 5000}}, "macro", true});
+  }
+  return metal;
+}
+
+TEST(ClockWireGeometry, OffTrackMacroPinEscapesObsCutoutOnPreferredLayer)
+{
+  const auto technology = threeLayerCutoutTechnology();
+  const auto index = ClockWirePhysicalIndex::create(macroCutoutObstacles());
+  if (!index.has_value()) {
+    FAIL() << "Expected valid physical index.";
+  }
+  std::vector<ClockWireSite> sites{
+      {"macro/CLK@access", {380, 500}, {0}, {{0, 0, {380, 500}}}, {}},
+      {"route_corner", {300, 500}, {}, {}, {}},
+      {"driver", {300, -500}, {1}, {{1, 1, {300, -500}}}, {}},
+  };
+  std::vector<ClockWireLeg> wires{{0, 1, 2, false, {}, {}}, {1, 2, 1, false, {}, {}}};
+
+  const auto failure = FastStaClockWire::assignPhysicalLayers(technology, *index, "clock", sites, wires, std::nullopt);
+  ASSERT_FALSE(failure) << failure.value_or("");
+  ASSERT_FALSE(FastStaClockWire::realizePhysicalPaths(sites, wires));
+
+  // The virtual corner at (300, 500) must relocate outside the macro to (300, 100),
+  // inserting an elbow at (380, 100) connected to the off-track pin via a certified
+  // vertical MET2 escape stub.
+  EXPECT_EQ(sites[0].point.x_dbu, 380);
+  EXPECT_EQ(sites[0].point.y_dbu, 500);
+  EXPECT_EQ(sites[1].point.x_dbu, 300);
+  EXPECT_EQ(sites[1].point.y_dbu, 100);
+  bool found_escape_stub = false;
+  for (const auto& wire : wires) {
+    const auto a = sites[wire.from].point;
+    const auto b = sites[wire.to].point;
+    if (a.x_dbu == 380 && b.x_dbu == 380) {
+      found_escape_stub = true;
+      EXPECT_TRUE(wire.pin_access_escape);
+      EXPECT_EQ(wire.layer, technology.vertical_layer);
+      EXPECT_EQ(std::min(a.y_dbu, b.y_dbu), 100);
+      EXPECT_EQ(std::max(a.y_dbu, b.y_dbu), 500);
+    } else {
+      EXPECT_FALSE(wire.pin_access_escape);
+    }
+  }
+  EXPECT_TRUE(found_escape_stub);
+}
+
+TEST(ClockWireGeometry, OffTrackPinEscapeStubBlockedByObsIsRejected)
+{
+  const auto technology = threeLayerCutoutTechnology();
+  auto obstacles = macroCutoutObstacles();
+  // Seal the south mouth of the cutout on MET1..MET3 so the escape stub collides with OBS.
+  for (const int32_t layer_id : {0, 1, 2}) {
+    obstacles.push_back({"", "", {layer_id, {240, 200, 520, 350}}, "macro", true});
+  }
+  const auto index = ClockWirePhysicalIndex::create(obstacles);
+  if (!index.has_value()) {
+    FAIL() << "Expected valid physical index.";
+  }
+  std::vector<ClockWireSite> sites{
+      {"macro/CLK@access", {380, 500}, {0}, {{0, 0, {380, 500}}}, {}},
+      {"route_corner", {300, 500}, {}, {}, {}},
+      {"driver", {300, -500}, {1}, {{1, 1, {300, -500}}}, {}},
+  };
+  std::vector<ClockWireLeg> wires{{0, 1, 2, false, {}, {}}, {1, 2, 1, false, {}, {}}};
+  const auto before_sites = sites;
+  const auto before_wires = wires;
+
+  const auto failure = FastStaClockWire::assignPhysicalLayers(technology, *index, "clock", sites, wires, std::nullopt);
+  EXPECT_TRUE(failure.has_value());
+  // Failed physical assignment must not publish partial state.
+  EXPECT_EQ(sites.size(), before_sites.size());
+  EXPECT_EQ(wires.size(), before_wires.size());
+  EXPECT_EQ(sites[1].point.x_dbu, 300);
+  EXPECT_EQ(sites[1].point.y_dbu, 500);
+}
+
+TEST(ClockWireGeometry, OffTrackPinDetoursOutOfCutoutWhenApproachedHorizontally)
+{
+  const auto technology = threeLayerCutoutTechnology();
+  // Narrow pocket open south, with the driver located left of the macro on the same Y track.
+  std::vector<ClockWireFixedMetal> obstacles;
+  for (const int32_t layer_id : {0, 1, 2}) {
+    obstacles.push_back({"", "", {layer_id, {-1000, 200, 240, 5000}}, "macro", true});
+    obstacles.push_back({"", "", {layer_id, {520, 200, 2000, 5000}}, "macro", true});
+    obstacles.push_back({"", "", {layer_id, {240, 660, 520, 5000}}, "macro", true});
+  }
+  const auto index = ClockWirePhysicalIndex::create(obstacles);
+  if (!index.has_value()) {
+    FAIL() << "Expected valid physical index.";
+  }
+  std::vector<ClockWireSite> sites{
+      {"macro/CLK@access", {380, 500}, {0}, {{0, 0, {380, 500}}}, {}},
+      {"driver", {-1500, 500}, {2}, {{1, 2, {-1500, 500}}}, {}},
+  };
+  std::vector<ClockWireLeg> wires{{0, 1, 2, false, {}, {}}};
+
+  const auto failure = FastStaClockWire::assignPhysicalLayers(technology, *index, "clock", sites, wires, std::nullopt);
+  ASSERT_FALSE(failure) << failure.value_or("");
+  ASSERT_FALSE(FastStaClockWire::realizePhysicalPaths(sites, wires));
+  bool found_escape_stub = false;
+  for (const auto& wire : wires) {
+    const auto a = sites[wire.from].point;
+    const auto b = sites[wire.to].point;
+    const auto& layer = technology.layers[wire.layer];
+    const auto w = layer.width_dbu;
+    EXPECT_FALSE(index->overlaps(layer.id,
+                                 {2LL * std::min(a.x_dbu, b.x_dbu) - w, 2LL * std::min(a.y_dbu, b.y_dbu) - w, 2LL * std::max(a.x_dbu, b.x_dbu) + w,
+                                  2LL * std::max(a.y_dbu, b.y_dbu) + w},
+                                 "clock"));
+    if (a.x_dbu == 380 && b.x_dbu == 380) {
+      found_escape_stub = true;
+      EXPECT_TRUE(wire.pin_access_escape);
+      EXPECT_EQ(wire.layer, technology.vertical_layer);
+    }
+  }
+  EXPECT_TRUE(found_escape_stub);
+}
+
+TEST(ClockWireGeometry, RegularOffTrackInternalWiresAndGratuitousPinStubsAreRejected)
+{
+  const auto technology = threeLayerCutoutTechnology();
+  const auto empty_index = ClockWirePhysicalIndex::create({});
+  if (!empty_index.has_value()) {
+    FAIL() << "Expected valid physical index.";
+  }
+
+  // 1. Ordinary internal wire between two virtual sites off-track must always be rejected
+  //    by layering, and physical repair may never keep an internal wire off-track.
+  {
+    std::vector<ClockWireSite> sites{
+        {"source", {300, 500}, {2}, {{0, 2, {300, 500}}}, {}},
+        {"v1", {380, 500}, {}, {}, {}},
+        {"v2", {380, 100}, {}, {}, {}},
+        {"sink", {300, 100}, {2}, {{1, 2, {300, 100}}}, {}},
+    };
+    std::vector<ClockWireLeg> wires{{0, 1, 2, false, {}, {}}, {1, 2, 1, false, {}, {}}, {2, 3, 2, false, {}, {}}};
+    ASSERT_FALSE(FastStaClockWire::constrainPhysicalMetal(technology, *empty_index, "clock", sites, wires, std::nullopt));
+    EXPECT_FALSE(wires[1].pin_access_escape);
+    EXPECT_TRUE(FastStaClockWire::assignLayers(technology, sites, wires, std::nullopt).has_value());
+
+    // Even when assignPhysicalLayers runs full escape repair, no wire may remain off-track.
+    auto repaired_sites = sites;
+    auto repaired_wires = wires;
+    const auto failure = FastStaClockWire::assignPhysicalLayers(technology, *empty_index, "clock", repaired_sites, repaired_wires, std::nullopt);
+    if (!failure) {
+      for (const auto& wire : repaired_wires) {
+        EXPECT_FALSE(wire.pin_access_escape);
+        const auto a = repaired_sites[wire.from].point;
+        const auto b = repaired_sites[wire.to].point;
+        const bool vertical = a.x_dbu == b.x_dbu;
+        const auto coord = vertical ? a.x_dbu : a.y_dbu;
+        EXPECT_TRUE(FastStaClockWire::nearestTrack(technology.layers[wire.layer], vertical, coord, coord, coord).has_value());
+      }
+    }
+
+    // With a 2-layer stack (no escape reroute), assignPhysicalLayers strictly fails.
+    auto two_layer = technology;
+    two_layer.layers.erase(two_layer.layers.begin());
+    two_layer.vias.erase(two_layer.vias.begin());
+    two_layer.vertical_layer = 0;
+    two_layer.horizontal_layer = 1;
+    std::vector<ClockWireSite> two_sites{
+        {"source", {300, 500}, {1}, {{0, 1, {300, 500}}}, {}},
+        {"v1", {380, 500}, {}, {}, {}},
+        {"v2", {380, 100}, {}, {}, {}},
+        {"sink", {300, 100}, {1}, {{1, 1, {300, 100}}}, {}},
+    };
+    std::vector<ClockWireLeg> two_wires{{0, 1, 1, false, {}, {}}, {1, 2, 0, false, {}, {}}, {2, 3, 1, false, {}, {}}};
+    EXPECT_TRUE(FastStaClockWire::assignPhysicalLayers(two_layer, *empty_index, "clock", two_sites, two_wires, std::nullopt).has_value());
+  }
+
+  // 2. Off-track wire incident to an off-track pin in open space (no OBS confinement) must be rejected.
+  {
+    std::vector<ClockWireSite> sites{
+        {"pin", {380, 500}, {0}, {{0, 0, {380, 500}}}, {}},
+        {"elbow", {380, 100}, {}, {}, {}},
+        {"sink", {300, 100}, {2}, {{1, 2, {300, 100}}}, {}},
+    };
+    std::vector<ClockWireLeg> wires{{0, 1, 1, false, {}, {}}, {1, 2, 2, false, {}, {}}};
+    ASSERT_FALSE(FastStaClockWire::constrainPhysicalMetal(technology, *empty_index, "clock", sites, wires, std::nullopt));
+    EXPECT_FALSE(wires[0].pin_access_escape);
+    EXPECT_TRUE(FastStaClockWire::assignLayers(technology, sites, wires, std::nullopt).has_value());
+  }
+
+  // 3. Oversized off-track pin stub continuing past the first clear cutout exit (Y=100) to Y=-500 must be rejected.
+  {
+    const auto cutout_index = ClockWirePhysicalIndex::create(macroCutoutObstacles());
+    if (!cutout_index.has_value()) {
+      FAIL() << "Expected valid physical index.";
+    }
+    std::vector<ClockWireSite> sites{
+        {"pin", {380, 500}, {0}, {{0, 0, {380, 500}}}, {}},
+        {"far_elbow", {380, -500}, {}, {}, {}},
+        {"sink", {300, -500}, {2}, {{1, 2, {300, -500}}}, {}},
+    };
+    std::vector<ClockWireLeg> wires{{0, 1, 1, false, {}, {}}, {1, 2, 2, false, {}, {}}};
+    ASSERT_FALSE(FastStaClockWire::constrainPhysicalMetal(technology, *cutout_index, "clock", sites, wires, std::nullopt));
+    EXPECT_FALSE(wires[0].pin_access_escape);
+    EXPECT_TRUE(FastStaClockWire::assignLayers(technology, sites, wires, std::nullopt).has_value());
+  }
+
+  // 4. In open space, attachPinAccess chooses the on-track L-bend rather than creating an off-track pin stub.
+  {
+    FastStaContext context;
+    context.nodes.resize(2);
+    context.nodes[0].setName("pin");
+    context.nodes[1].setName("driver");
+    std::vector<ClockWireSite> sites{
+        {"route_pin", {300, 100}, {}, {{0, 0, {380, 500}}}, {}},
+        {"route_drv", {300, -500}, {}, {{1, 1, {300, -500}}}, {}},
+    };
+    std::vector<ClockWireLeg> wires{{0, 1, 1, false, {}, {}}};
+    ASSERT_FALSE(FastStaClockWire::attachPinAccess(context, technology, sites, wires));
+    ASSERT_FALSE(FastStaClockWire::assignPhysicalLayers(technology, *empty_index, "clock", sites, wires, std::nullopt));
+    for (const auto& wire : wires) {
+      EXPECT_FALSE(wire.pin_access_escape);
+    }
+  }
 }
 }  // namespace
 }  // namespace icts

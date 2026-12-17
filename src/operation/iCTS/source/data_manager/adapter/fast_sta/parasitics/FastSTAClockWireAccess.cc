@@ -293,10 +293,21 @@ auto FastStaClockWire::attachPinAccess(FastStaContext& context, const ClockWireT
         straight(access, i, true);
         continue;
       }
+      const auto& h_layer = technology.layers[technology.horizontal_layer];
+      const auto& v_layer = technology.layers[technology.vertical_layer];
+      const bool horizontal_on_track = nearestTrack(h_layer, false, point.y_dbu, point.y_dbu, point.y_dbu).has_value()
+                                       && nearestTrack(v_layer, true, route.x_dbu, route.x_dbu, route.x_dbu).has_value();
+      const bool vertical_on_track = nearestTrack(v_layer, true, point.x_dbu, point.x_dbu, point.x_dbu).has_value()
+                                     && nearestTrack(h_layer, false, route.y_dbu, route.y_dbu, route.y_dbu).has_value();
       const auto distance = [&](std::size_t layer) -> std::size_t { return layer < terminal.layer ? terminal.layer - layer : layer - terminal.layer; };
-      const auto first_layer
-          = distance(technology.horizontal_layer) < distance(technology.vertical_layer) ? technology.horizontal_layer : technology.vertical_layer;
-      const auto horizontal = technology.layers[first_layer].horizontal;
+      bool horizontal = false;
+      if (horizontal_on_track != vertical_on_track) {
+        horizontal = horizontal_on_track;
+      } else {
+        const auto first_layer
+            = distance(technology.horizontal_layer) < distance(technology.vertical_layer) ? technology.horizontal_layer : technology.vertical_layer;
+        horizontal = technology.layers[first_layer].horizontal;
+      }
       const auto bend = sites.size();
       sites.push_back({context.nodes[terminal.node].name() + "@escape",
                        horizontal ? FastStaPoint{route.x_dbu, point.y_dbu} : FastStaPoint{point.x_dbu, route.y_dbu},

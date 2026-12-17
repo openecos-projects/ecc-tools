@@ -99,6 +99,51 @@ auto pathLength(const std::vector<ClockWireSite>& sites, const ClockWireLeg& wir
   return length;
 }
 
+auto isValidPinAccessEscapeStub(const ClockWireTechnology& technology, const std::vector<ClockWireSite>& sites, const ClockWireLeg& wire) -> bool
+{
+  if (!wire.pin_access_escape)
+    return false;
+  const auto& from = sites[wire.from];
+  const auto& to = sites[wire.to];
+  if (from.terminals.empty() && to.terminals.empty())
+    return false;
+  const auto dx = std::abs(static_cast<int64_t>(from.point.x_dbu) - to.point.x_dbu);
+  const auto dy = std::abs(static_cast<int64_t>(from.point.y_dbu) - to.point.y_dbu);
+  if ((dx == 0) == (dy == 0))
+    return false;
+  const bool vertical = dx == 0;
+  const auto& base_layer = technology.layers[vertical ? technology.vertical_layer : technology.horizontal_layer];
+  const auto& ortho_layer = technology.layers[vertical ? technology.horizontal_layer : technology.vertical_layer];
+  const auto coord = vertical ? from.point.x_dbu : from.point.y_dbu;
+  if (FastStaClockWire::nearestTrack(base_layer, vertical, coord, coord, coord).has_value())
+    return false;
+  for (const auto endpoint : {wire.from, wire.to}) {
+    if (!sites[endpoint].terminals.empty())
+      continue;
+    const auto ortho_coord = vertical ? sites[endpoint].point.y_dbu : sites[endpoint].point.x_dbu;
+    if (!FastStaClockWire::nearestTrack(ortho_layer, !vertical, ortho_coord, ortho_coord, ortho_coord).has_value())
+      return false;
+  }
+  return true;
+}
+
+auto viaBlockedToLayer(const ClockWireSite& site, std::size_t target_layer) -> bool
+{
+  if (site.blocked_vias.empty())
+    return false;
+  auto low = target_layer;
+  auto high = target_layer;
+  for (const auto& terminal : site.terminals) {
+    low = std::min(low, terminal.layer);
+    high = std::max(high, terminal.layer);
+  }
+  for (auto via = low; via < high; ++via) {
+    if (site.blocked_vias.contains(via))
+      return true;
+  }
+  return false;
+}
+
 auto wireCosts(const ClockWireTechnology& technology, const std::vector<ClockWireSite>& sites, const ClockWireLeg& wire, std::optional<double> width_um,
                double jog_budget_ohm, const std::array<int64_t, 2>& run_length_dbu) -> WireCosts
 {
@@ -113,8 +158,9 @@ auto wireCosts(const ClockWireTechnology& technology, const std::vector<ClockWir
     const bool vertical = dx == 0;
     const auto coordinate = vertical ? a.x_dbu : a.y_dbu;
     const auto width = FastStaClockWire::wireWidthDbu(technology, wire.layer, width_um);
-    if ((dx == 0 || dy == 0) && vertical != metal.horizontal && std::isfinite(width) && width > 0 && !wire.blocked_layers.contains(wire.layer)
-        && FastStaClockWire::nearestTrack(metal, vertical, coordinate, coordinate, coordinate))
+    const bool track_ok = FastStaClockWire::nearestTrack(metal, vertical, coordinate, coordinate, coordinate).has_value()
+                          || (wire.layer <= std::max(layers[0], layers[1]) && isValidPinAccessEscapeStub(technology, sites, wire));
+    if ((dx == 0 || dy == 0) && vertical != metal.horizontal && std::isfinite(width) && width > 0 && !wire.blocked_layers.contains(wire.layer) && track_ok)
       result[kFixedLayer] = metal.sheet_resistance_ohm * static_cast<double>(dx + dy) / width;
     return result;
   }
@@ -149,8 +195,15 @@ auto wireCosts(const ClockWireTechnology& technology, const std::vector<ClockWir
         continue;
     } else {
       const auto track = FastStaClockWire::nearestTrack(layer, !horizontal, coordinate, coordinate, coordinate);
-      if (!track && dx + dy != 0)
-        continue;
+      if (!track && dx + dy != 0) {
+        const bool preferred_axis = layer.horizontal == horizontal;
+        const bool pin_escape = isValidPinAccessEscapeStub(technology, sites, wire);
+        const auto preferred_layer = horizontal ? technology.horizontal_layer : technology.vertical_layer;
+        const bool preferred_unavailable = (wire.blocked_layers.contains(preferred_layer) && !wire.layer_paths.contains(preferred_layer))
+                                           || viaBlockedToLayer(sites[wire.from], preferred_layer) || viaBlockedToLayer(sites[wire.to], preferred_layer);
+        if (!pin_escape || (!preferred_axis && !preferred_unavailable))
+          continue;
+      }
     }
     // An electrically cheaper short jog cannot cross another net's fixed pin
     // metal. If the preferred track is blocked, retain a clear alternate-layer
