@@ -22,6 +22,7 @@
 #include "Config.hpp"
 #include "DataManager.hpp"
 #include "FPInterface.hpp"
+#include "IdbArea.h"
 #include "IdbNet.h"
 #include "IdbObs.h"
 #include "IdbOrientTransform.h"
@@ -157,23 +158,8 @@ void FPInterface::wrapManufactureGrid()
 void FPInterface::wrapCellArea()
 {
   const auto io_corner = configuredIOCorner(FPDM.getConfig());
-  double cell_area = 0.0;
-  int32_t micron_dbu = FPDM.getDatabase().get_micron_dbu();
-  for (idb::IdbInstance* idb_instance : dmInst->get_idb_design()->get_instance_list()->get_instance_list()) {
-    idb::IdbCellMaster* idb_cell_master = idb_instance->get_cell_master();
-    // The die utilization target describes core logic, not the IO ring.  IO
-    // pads, fillers and corners are placed around the die edge and would
-    // otherwise inflate the area used by die_util, especially across repeated
-    // runs where the generated ring cells are already present in the IDB.
-    const bool corner_master = isCornerMaster(*idb_cell_master) || idb_cell_master->get_name() == io_corner;
-    if (idb_instance->is_physical() || idb_cell_master->is_pad() || idb_cell_master->is_pad_filler() || idb_cell_master->is_spacer() || corner_master) {
-      continue;
-    }
-    double width_micron = idb_cell_master->get_width() / 1.0 / micron_dbu;
-    double height_micron = idb_cell_master->get_height() / 1.0 / micron_dbu;
-    cell_area += width_micron * height_micron;
-  }
-  FPDM.getDatabase().set_cell_area(cell_area);
+  const auto area = idb::utilizationArea(dmInst->get_idb_design()->get_instance_list(), io_corner);
+  FPDM.getDatabase().set_cell_area(idb::areaMicrons(area, FPDM.getDatabase().get_micron_dbu()));
 }
 
 void FPInterface::wrapSiteMap()

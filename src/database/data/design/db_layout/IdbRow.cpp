@@ -32,10 +32,13 @@
 
 #include "IdbRow.h"
 
+#include "IdbRowGeometry.h"
+
 namespace idb {
 
 IdbRow::IdbRow()
 {
+  _orient = IdbOrient::kNone;
   _site = new IdbSite();
   _name = "";
   _row_num_x = -1;
@@ -87,8 +90,9 @@ bool IdbRow::set_bounding_box()
 {
   int32_t ll_x = _original_coordinate->get_x();
   int32_t ll_y = _original_coordinate->get_y();
-  int32_t ur_x = ll_x + _row_num_x * _step_x;
-  int32_t ur_y = ll_y + std::max(_site->get_height(), _row_num_y * _step_y);
+  const auto [width, height, nx, ny, dx, dy] = rowGeometry(*this);
+  const auto ur_x = ll_x + (nx - 1) * dx + width;
+  const auto ur_y = ll_y + (ny - 1) * dy + height;
   return IdbObject::set_bounding_box(ll_x, ll_y, ur_x, ur_y);
 }
 

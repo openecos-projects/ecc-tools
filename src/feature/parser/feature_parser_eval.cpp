@@ -132,6 +132,10 @@ json FeatureParser::buildSummaryWirelength()
 
   auto& total_wl_summary = _summary->get_summary_wirelength_eval();
 
+  wirelength_info["unit"] = "dbu";
+  const auto design_dbu = dmInst->get_idb_design()->get_units()->get_micron_dbu();
+  const auto dbu = design_dbu > 0 ? design_dbu : dmInst->get_idb_layout()->get_units()->get_micron_dbu();
+  wirelength_info["dbu_per_micron"] = dbu > 0 ? json(dbu) : json(nullptr);
   wirelength_info["HPWL"] = total_wl_summary.HPWL;
   wirelength_info["FLUTE"] = total_wl_summary.FLUTE;
   wirelength_info["HTree"] = total_wl_summary.HTree;

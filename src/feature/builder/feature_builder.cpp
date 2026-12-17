@@ -32,7 +32,9 @@
 
 #include <map>
 
+#include "IdbArea.h"
 #include "idm.h"
+#include "idm_placement.h"
 
 namespace ecc_feature {
 
@@ -71,16 +73,48 @@ SummaryInfo FeatureBuilder::buildSummaryInfo()
 
 SummaryLayout FeatureBuilder::buildSummaryLayout()
 {
-  SummaryLayout layout;
-  std::memset(&layout, 0, sizeof(SummaryLayout));
+  SummaryLayout layout{};
 
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
   layout.design_dbu = dbu;
+  if (dbu <= 0) {
+    return layout;
+  }
+  const auto usage = idm::placementUsage(*idb_layout, *idb_design);
+  if (usage.die_physical_occupancy) {
+    layout.unplaced_std_cells = usage.unplaced_std_cells;
+    layout.unplaced_macros = usage.unplaced_macros;
+    layout.placed_macros = usage.placed_macros;
+    layout.filler_count = usage.filler_count;
+    layout.unplaced_io_pins = usage.unplaced_io_pins;
+    layout.macro_overlap_pairs = usage.macro_overlap_pairs;
+    layout.macro_halo_conflicts = usage.macro_halo_conflicts;
+  }
+  const auto area_um2 = [dbu](std::optional<double> area) -> std::optional<double> {
+    if (!area) {
+      return std::nullopt;
+    }
+    return *area / dbu / dbu;
+  };
+  layout.std_cell_demand_area = area_um2(usage.std_cell_demand_area);
+  layout.row_area = area_um2(usage.row_area);
+  layout.usable_row_area = area_um2(usage.usable_row_area);
+  layout.filler_area = area_um2(usage.filler_area);
+  layout.overlap_excess_area = area_um2(usage.overlap_excess_area);
+  layout.outside_die_area = area_um2(usage.outside_die_area);
+  layout.macro_outside_core_area = area_um2(usage.macro_outside_core_area);
+  layout.std_cell_outside_core_area = area_um2(usage.std_cell_outside_core_area);
+  layout.std_cell_blocked_area = area_um2(usage.std_cell_blocked_area);
+  layout.std_cell_off_row_area = area_um2(usage.std_cell_off_row_area);
+  layout.uncovered_row_area = area_um2(usage.uncovered_row_area);
+  layout.std_cell_utilization = usage.std_cell_utilization;
+  layout.core_physical_occupancy = usage.core_physical_occupancy;
+  layout.die_physical_occupancy = usage.die_physical_occupancy;
   layout.die_area = dmInst->dieAreaUm();
   layout.die_usage = dmInst->dieUtilization();
   layout.die_bounding_width = ((double) idb_layout->get_die()->get_width()) / dbu;
@@ -120,61 +154,35 @@ SummaryInstances FeatureBuilder::buildSummaryInstances()
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
-  double die_area = ((double) idb_layout->get_die()->get_area()) / dbu / dbu;
-  double core_area = ((double) idb_layout->get_core()->get_bounding_box()->get_area()) / dbu / dbu;
+  const double die_area = dmInst->dieAreaUm();
+  const double core_area = dmInst->coreAreaUm();
+  auto* instances = idb_design->get_instance_list();
+  auto& total = summary_insts.total;
+  total.num = instances->get_num();
+  total.area = areaMicrons(instances->get_area(), dbu);
+  total.pin_num = instances->get_connected_pin_num();
 
-  /// all instances
-  summary_insts.total.num = idb_design->get_instance_list()->get_num();
-  summary_insts.total.num_ratio = (double) (1);  /// all instance
-  summary_insts.total.area = idb_design->get_instance_list()->get_area() / dbu / dbu;
-  summary_insts.total.area_ratio = (double) (1);
-  summary_insts.total.die_usage = (double) (summary_insts.total.area / die_area);
-  summary_insts.total.core_usage = (double) (summary_insts.total.area / core_area);
-  summary_insts.total.pin_num = idb_design->get_instance_list()->get_connected_pin_num();
-  summary_insts.total.pin_ratio = (double) (1);
-
-  /// all iopads
-  summary_insts.iopads.num = idb_design->get_instance_list()->get_num_pad();
-  summary_insts.iopads.num_ratio = ((double) summary_insts.iopads.num) / summary_insts.total.num;
-  summary_insts.iopads.area = ((double) idb_design->get_instance_list()->get_area_pad()) / dbu / dbu;
-  summary_insts.iopads.area_ratio = ((double) summary_insts.iopads.area) / summary_insts.total.area;
-  summary_insts.iopads.die_usage = (double) (summary_insts.iopads.area / die_area);
-  summary_insts.iopads.core_usage = (double) (summary_insts.iopads.area / core_area);
-  summary_insts.iopads.pin_num = idb_design->get_instance_list()->get_iopads_pin_num();
-  summary_insts.iopads.pin_ratio = ((double) summary_insts.iopads.pin_num) / summary_insts.total.pin_num;
-
-  /// all macros
-  summary_insts.macros.num = idb_design->get_instance_list()->get_num_block();
-  summary_insts.macros.num_ratio = ((double) summary_insts.macros.num) / summary_insts.total.num;
-  summary_insts.macros.area = ((double) idb_design->get_instance_list()->get_area_block()) / dbu / dbu;
-  summary_insts.macros.area_ratio = ((double) summary_insts.macros.area) / summary_insts.total.area;
-  summary_insts.macros.die_usage = (double) (summary_insts.macros.area / die_area);
-  summary_insts.macros.core_usage = (double) (summary_insts.macros.area / core_area);
-  summary_insts.macros.pin_num = idb_design->get_instance_list()->get_macro_pin_num();
-  summary_insts.macros.pin_ratio = ((double) summary_insts.macros.pin_num) / summary_insts.total.pin_num;
-
-  /// all logic cell including connected with signal net, clock net
-  summary_insts.logic.num = idb_design->get_instance_list()->get_num_core_logic();
-  summary_insts.logic.num_ratio = ((double) summary_insts.logic.num) / summary_insts.total.num;
-  summary_insts.logic.area = ((double) idb_design->get_instance_list()->get_area_core_logic()) / dbu / dbu;
-  summary_insts.logic.area_ratio = ((double) summary_insts.logic.area) / summary_insts.total.area;
-  summary_insts.logic.die_usage = (double) (summary_insts.logic.area / die_area);
-  summary_insts.logic.core_usage = (double) (summary_insts.logic.area / core_area);
-  summary_insts.logic.pin_num = idb_design->get_instance_list()->get_logic_pin_num();
-  summary_insts.logic.pin_ratio = ((double) summary_insts.logic.pin_num) / summary_insts.total.pin_num;
-
-  /// all clock tree cell
-  summary_insts.clock.num = idb_design->get_instance_list()->get_num_clockcell();
-  summary_insts.clock.num_ratio = ((double) summary_insts.clock.num) / summary_insts.total.num;
-  summary_insts.clock.area = ((double) idb_design->get_instance_list()->get_area_clock()) / dbu / dbu;
-  summary_insts.clock.area_ratio = ((double) summary_insts.clock.area) / summary_insts.total.area;
-  summary_insts.clock.die_usage = (double) (summary_insts.clock.area / die_area);
-  summary_insts.clock.core_usage = (double) (summary_insts.clock.area / core_area);
-  summary_insts.clock.pin_num = idb_design->get_instance_list()->get_clock_pin_num();
-  summary_insts.clock.pin_ratio = ((double) summary_insts.clock.pin_num) / summary_insts.total.pin_num;
+  // The total includes physical cells and IO, unlike Design Layout utilization.
+  auto populate = [&](SummaryInstance& group, uint num, uint64_t area, uint pins) {
+    group.num = num;
+    group.area = areaMicrons(area, dbu);
+    group.pin_num = pins;
+    group.num_ratio = areaRatio(group.num, total.num);
+    group.area_ratio = areaRatio(group.area, total.area);
+    group.pin_ratio = areaRatio(group.pin_num, total.pin_num);
+    group.die_usage = areaRatio(group.area, die_area);
+    group.core_usage = areaRatio(group.area, core_area);
+  };
+  total.num_ratio = total.area_ratio = total.pin_ratio = 1.0;
+  total.die_usage = areaRatio(total.area, die_area);
+  total.core_usage = areaRatio(total.area, core_area);
+  populate(summary_insts.iopads, instances->get_num_pad(), instances->get_area_pad(), instances->get_iopads_pin_num());
+  populate(summary_insts.macros, instances->get_num_block(), instances->get_area_block(), instances->get_macro_pin_num());
+  populate(summary_insts.logic, instances->get_num_core_logic(), instances->get_area_core_logic(), instances->get_logic_pin_num());
+  populate(summary_insts.clock, instances->get_num_clockcell(), instances->get_area_clock(), instances->get_clock_pin_num());
 
   return summary_insts;
 }
@@ -187,8 +195,8 @@ SummaryNets FeatureBuilder::buildSummaryNets()
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
   summary_nets.num_total = idb_design->get_net_list()->get_num();
   summary_nets.num_signal = idb_design->get_net_list()->get_num_signal();
@@ -201,9 +209,9 @@ SummaryNets FeatureBuilder::buildSummaryNets()
 
   summary_nets.wire_len = ((double) dmInst->allNetLength()) / dbu;
   summary_nets.wire_len_signal = ((double) dmInst->getSignalNetListLength()) / dbu;
-  summary_nets.ratio_signal = ((double) summary_nets.wire_len_signal) / summary_nets.wire_len;
+  summary_nets.ratio_signal = areaRatio(summary_nets.wire_len_signal, summary_nets.wire_len);
   summary_nets.wire_len_clock = ((double) dmInst->getClockNetListLength()) / dbu;
-  summary_nets.ratio_clock = ((double) summary_nets.wire_len_clock) / summary_nets.wire_len;
+  summary_nets.ratio_clock = areaRatio(summary_nets.wire_len_clock, summary_nets.wire_len);
 
   return summary_nets;
 }
@@ -215,8 +223,8 @@ SummaryLayers FeatureBuilder::buildSummaryLayers()
   auto idb_design = dmInst->get_idb_design();
   auto idb_layout = dmInst->get_idb_layout();
 
-  int dbu = idb_design->get_units()->get_micron_dbu() < 0 ? idb_layout->get_units()->get_micron_dbu()
-                                                          : idb_design->get_units()->get_micron_dbu();
+  int dbu = idb_design->get_units()->get_micron_dbu() <= 0 ? idb_layout->get_units()->get_micron_dbu()
+                                                           : idb_design->get_units()->get_micron_dbu();
 
   std::map<int, SummaryLayerRouting> routing_layer_map;
   std::map<int, SummaryLayerCut> cut_layer_map;
@@ -340,7 +348,7 @@ SummaryPins FeatureBuilder::buildSummaryPins()
   }
 
   for (int i = 0; i < (int) summary_pins.pin_distribution.size(); i++) {
-    summary_pins.pin_distribution[i].net_ratio = ((double) summary_pins.pin_distribution[i].net_num) / net_total;
+    summary_pins.pin_distribution[i].net_ratio = areaRatio(summary_pins.pin_distribution[i].net_num, net_total);
   }
 
   int inst_total = idb_design->get_instance_list()->get_instance_list().size();
@@ -356,7 +364,7 @@ SummaryPins FeatureBuilder::buildSummaryPins()
   }
 
   for (int i = 0; i < (int) summary_pins.pin_distribution.size(); i++) {
-    summary_pins.pin_distribution[i].inst_ratio = ((double) summary_pins.pin_distribution[i].inst_num) / inst_total;
+    summary_pins.pin_distribution[i].inst_ratio = areaRatio(summary_pins.pin_distribution[i].inst_num, inst_total);
   }
 
   return summary_pins;

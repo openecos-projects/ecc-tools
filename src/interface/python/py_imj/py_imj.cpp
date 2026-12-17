@@ -18,8 +18,10 @@
 
 #include <string>
 
-#include "py_path_utils.h"
 #include "MJInterface.hpp"
+#include "feature_manager.h"
+#include "idm.h"
+#include "py_path_utils.h"
 
 namespace python_interface {
 
@@ -55,12 +57,20 @@ bool insertFiller(const std::optional<std::filesystem::path>& config, std::map<s
 {
   const std::string config_ = path_or_empty(config);
   std::map<std::string, std::any> config_map;
+  auto& summary = featureInst->get_summary()->filler;
+  summary.reset();
   bool pass = config_.empty() ? true : initFillerConfigMapByJSON(config_, config_map);
   if (!pass) {
     return false;
   }
   initFillerConfigMapByDict(config_dict, config_map);
-  MJI.insertFiller(config_map);
+  const auto stats = MJI.insertFiller(config_map);
+  const auto design_dbu = dmInst->get_idb_design()->get_units()->get_micron_dbu();
+  const auto dbu = design_dbu > 0 ? design_dbu : dmInst->get_idb_layout()->get_units()->get_micron_dbu();
+  summary = ecc_feature::FeatureSummary::FillerSummary{stats.inserted, stats.unfilled_sites, stats.short_gaps, std::nullopt};
+  if (dbu > 0) {
+    summary->inserted_area_um2 = stats.inserted_area_dbu2 / dbu / dbu;
+  }
   return true;
 }
 

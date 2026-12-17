@@ -38,7 +38,7 @@ namespace ecc_feature {
 
 PlaceSummary FeatureBuilder::buildPLSummary(std::string step)
 {
-  PlaceSummary summary;
+  PlaceSummary summary{};
 
   return summary;
 }
@@ -61,7 +61,7 @@ std::optional<CTSSummary> FeatureBuilder::buildCTSSummary()
 
 TimingOptSummary FeatureBuilder::buildTimingOptSummary()
 {
-  TimingOptSummary summary;
+  TimingOptSummary summary{};
 
   return summary;
 }

@@ -90,7 +90,14 @@ class MJInterface
 
 #if 1  // iMJ
   void initMJ(std::map<std::string, std::any> config_map);
-  void insertFiller(std::map<std::string, std::any> config_map);
+  struct FillResult
+  {
+    int32_t inserted;
+    int64_t unfilled_sites;
+    int64_t short_gaps;
+    double inserted_area_dbu2;
+  };
+  FillResult insertFiller(std::map<std::string, std::any> config_map);
   void insertMetal(std::map<std::string, std::any> config_map);
   void checkAntenna(std::map<std::string, std::any> config_map);
   bool repairAntenna(std::map<std::string, std::any> config_map);
