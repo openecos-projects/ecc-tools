@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace sfs::fdm {
 
@@ -32,8 +33,11 @@ void subdivide_interval_uniform(double a,
   if (L <= 0.0) {
     return;
   }
-  const int n_seg =
-      (max_step > 0.0) ? std::max(1, static_cast<int>(std::ceil(L / max_step - 1e-12))) : 1;
+  const double segments = max_step > 0.0 ? std::ceil(L / max_step - 1e-12) : 1.0;
+  if (segments > std::numeric_limits<int>::max() - static_cast<double>(out_coords.size())) {
+    throw_status_error(Status::error(ErrorCode::IndexOutOfRange, "sfs::fdm: grid axis exceeds index range"));
+  }
+  const int n_seg = std::max(1, static_cast<int>(segments));
   const double step = L / static_cast<double>(n_seg);
 
   for (int i = 1; i < n_seg; ++i) {

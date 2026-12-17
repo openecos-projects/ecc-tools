@@ -18,7 +18,8 @@ class CompiledScene3D {
  public:
   static constexpr std::uint32_t kVersion = 2U;
 
-  static constexpr SceneFeatureFlags kSupportedFeatures = SceneFeature::kMultiLayerDiel;
+  static constexpr SceneFeatureFlags kSupportedFeatures =
+      SceneFeature::kMultiLayerDiel | SceneFeature::kConductorShields;
 
   CompiledScene3D() = default;
   explicit CompiledScene3D(const Scene3D& scene,

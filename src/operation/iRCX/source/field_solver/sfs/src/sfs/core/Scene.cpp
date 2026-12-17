@@ -55,6 +55,7 @@ std::string format_scene_features(SceneFeatureFlags flags) {
   append_flag(SceneFeature::kNeumannBoundary, "NeumannBoundary");
   append_flag(SceneFeature::kPeriodicBoundary, "PeriodicBoundary");
   append_flag(SceneFeature::kExplicitDomain, "ExplicitDomain");
+  append_flag(SceneFeature::kConductorShields, "ConductorShields");
   return out;
 }
 
@@ -218,6 +219,10 @@ std::size_t Scene3D::total_conductor_blocks() const noexcept {
 
 SceneFeatureFlags Scene3D::used_features() const noexcept {
   SceneFeatureFlags flags = SceneFeature::kNone;
+  if (std::any_of(conductors.begin(), conductors.end(),
+                  [](const Conductor3D& cond) { return !cond.shield_blocks.empty(); })) {
+    flags |= SceneFeature::kConductorShields;
+  }
   if (has_multiple_distinct_layers(dielectric_layers)) {
     flags |= SceneFeature::kMultiLayerDiel;
   }

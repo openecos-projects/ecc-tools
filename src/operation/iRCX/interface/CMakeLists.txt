@@ -18,11 +18,6 @@ add_library(ircx_interface
 
 add_subdirectory(${IRCX_INTERFACE}/spef_tools)
 
-target_compile_definitions(ircx_interface
-    PUBLIC
-    SFS_HAS_HYPRE=0
-)
-
 target_link_libraries(ircx_interface
     PUBLIC
     Eigen3::Eigen
