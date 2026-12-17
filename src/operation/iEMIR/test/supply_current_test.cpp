@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "DeviceLayerPins.hpp"
@@ -29,7 +30,7 @@ TEST(SupplyCurrent, MultiVoltagePadSharesCoreRailWithoutDuplicatingCurrent)
   std::map<uint64_t, InstancePower> powers;
   powers[0].get_supply_currents() = {{"VC", {"GC", 1.2, 0.002}}, {"VI", {"GI", 3.3, 0.003}}};
   powers[0].set_average_current(0.005);
-  powers[1].set_voltage(1.2);  // Ordinary V1 core cell shares VC, not VI.
+  powers[1].set_voltage(1.2);  // Generic core cell shares VC.
   auto core = graph("core", PowerNetType::kPower, "VC");
   core.get_instance_node_id_list_map()[1] = {2};
   auto io = graph("io", PowerNetType::kPower, "VI");
@@ -61,7 +62,7 @@ class SupplyFileTest : public testing::Test
 {
  protected:
   std::filesystem::path directory;
-  const std::string header = "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a";
+  const std::string header = "# mode=average\n" + std::string(ecc::kPowerColumns) + "\n";
   void SetUp() override
   {
     auto pattern = (std::filesystem::temp_directory_path() / "iemir-supply-XXXXXX").string();
@@ -69,45 +70,84 @@ class SupplyFileTest : public testing::Test
     directory = pattern;
   }
   void TearDown() override { std::filesystem::remove_all(directory); }
-  auto read(const std::string& data, bool v2 = true)
+  auto read(const std::string& data, const std::map<std::string, std::string>& returns = {})
   {
-    const auto path = directory / "power.tsv";
-    std::ofstream(path) << header << (v2 ? "\tpower_pin\tground_pin\n" : "\n") << data;
-    return InstancePowerReader::read(path.string());
+    const auto path = (directory / "power.tsv").string();
+    std::ofstream(path) << header << data;
+    const auto windows = InstancePowerReader::readWindowIndex(path);
+    return InstancePowerReader::read(path, windows.at(0), returns);
   }
 };
 
-TEST_F(SupplyFileTest, ReadsPerSupplyAndLegacyRowsAndChecksConservation)
+TEST_F(SupplyFileTest, WindowIndexRejectsGapsInvalidTimesAndMissingRows)
 {
-  const std::string core = "IO\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\tGC\n";
-  const std::string io = "IO\t3.3\t0\t0\t0.0099\t0.0099\t0.003\tVI\tGI\n";
-  auto records = read(core + io + "gate\t1.2\t0\t0\t0.0012\t0.0012\t0.001\t\t\n");
+  const auto path = (directory / "power.tsv").string();
+  auto load = [&](const std::string& rows) {
+    std::ofstream(path) << "# mode=windowed\n" << ecc::kPowerColumns << '\n' << rows;
+    return InstancePowerReader::readWindowIndex(path);
+  };
+  const std::string gate = "\tgate\t\t\t1.2\t0\t0\t0.0012\n";
+  const std::string first = "0\t0\t5" + gate;
+  EXPECT_THROW(load(""), std::runtime_error);
+  EXPECT_THROW(load("0\t0\t0" + gate), std::runtime_error);
+  EXPECT_THROW(load("0\t0\tnan" + gate), std::runtime_error);
+  EXPECT_THROW(load("0\t\t" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "2\t5\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1\t6\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1\t4\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "0\t0\t4" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1\t5\t10" + gate + "1\t5\t10" + gate), std::runtime_error);
+  EXPECT_THROW(load(first + "1junk\t5\t10" + gate), std::runtime_error);
+  auto windows = load(first + "1\t5\t10" + gate);
+  ASSERT_EQ(windows.size(), 2U);
+  EXPECT_EQ(windows[1].index, 1U);
+  EXPECT_DOUBLE_EQ(windows[1].begin_ns, 5.0);
+  EXPECT_DOUBLE_EQ(InstancePowerReader::read(path, windows[1]).front().averageCurrent(), 0.001);
+  EXPECT_THROW(read("1\t0\t5" + gate), std::runtime_error);
+}
+
+TEST_F(SupplyFileTest, AcceptsRepresentableSubnormalLoadsAndRejectsInvalidValues)
+{
+  auto load = [&](const std::string& value) { return read("0\t\t\tgate\t\t\t1\t0\t" + value + "\t0\n"); };
+  EXPECT_EQ(load("1e-310").front().switching_power, 1e-310);
+  EXPECT_EQ(load("4.9406564584124654e-324").front().averageCurrent(), std::numeric_limits<double>::denorm_min());
+  for (const auto* bad : {"-1e-310", "1e-999", "1e400", "nan", "inf", "2x", ""}) {
+    EXPECT_THROW(load(bad), std::runtime_error) << bad;
+  }
+}
+
+TEST_F(SupplyFileTest, DerivesPowerAndCurrentFromComponentsAndRejectsInvalidLoads)
+{
+  const std::string core = "0\t\t\tIO\tVC\tGC\t1.2\t0\t0\t0.0024\n";
+  const std::string io = "0\t\t\tIO\tVI\tGI\t3.3\t0\t0\t0.0099\n";
+  auto records = read(core + io + "0\t\t\tgate\t\t\t1.2\t0\t0\t0.0012\n");
   ASSERT_EQ(records.size(), 3U);
   EXPECT_EQ(records[0].power_pin, "VC");
   EXPECT_EQ(records[1].ground_pin, "GI");
   EXPECT_TRUE(records[2].power_pin.empty());
-  EXPECT_NEAR(records[0].total_power + records[1].total_power, 0.0123, 1E-15);
+  EXPECT_NEAR(records[0].totalPower() + records[1].totalPower(), 0.0123, 1E-15);
+  EXPECT_NEAR(records[0].averageCurrent(), 0.002, 1E-15);
+  EXPECT_NEAR(records[1].averageCurrent(), 0.003, 1E-15);
   EXPECT_THROW(read(core + core), std::runtime_error);
-  EXPECT_THROW(read(core + "IO\t1.2\t0\t0\t0\t0\t0\t\t\n"), std::runtime_error);
-  EXPECT_THROW(read("IO\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\t\n"), std::runtime_error);
-  EXPECT_THROW(read("IO\t1.2\t0\t0\t0.0024\t0.0024\t0.003\tVC\tGC\n"), std::runtime_error);
-  EXPECT_THROW(read("IO\tnan\t0\t0\t0\t0\t0\tVC\tGC\n"), std::runtime_error);
-  auto legacy = read("gate\t1.2\t0\t0\t0.0012\t0.0012\t0.001\n", false);
-  EXPECT_TRUE(legacy.front().power_pin.empty());
-  EXPECT_DOUBLE_EQ(legacy.front().average_current, 0.001);
+  EXPECT_THROW(read(core + "0\t\t\tIO\t\t\t1.2\t0\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\t\t1.2\t0\t0\t0.0024\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t1.2\t0\t0\t0.0024\t0.003\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\tnan\t0\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t0\t0\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t1\t-1\t0\t0\n"), std::runtime_error);
+  EXPECT_THROW(read("0\t\t\tIO\tVC\tGC\t1\t1e308\t1e308\t0\n"), std::runtime_error);
 }
 
 TEST_F(SupplyFileTest, ExplicitReturnsFillOnlyMissingLibertyMetadata)
 {
-  const auto path = directory / "power.tsv";
-  std::ofstream(path) << header << "\tpower_pin\tground_pin\n"
-                      << "pad\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\t\n"
-                      << "io\t1.2\t0\t0\t0.0024\t0.0024\t0.002\tVC\tlocal_ground\n";
-  auto rows = InstancePowerReader::read(path.string(), {{"VC", "GC"}});
+  const std::string data
+      = "0\t\t\tpad\tVC\t\t1.2\t0\t0\t0.0024\n"
+        "0\t\t\tio\tVC\tlocal_ground\t1.2\t0\t0\t0.0024\n";
+  auto rows = read(data, {{"VC", "GC"}});
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0].ground_pin, "GC");
   EXPECT_EQ(rows[1].ground_pin, "local_ground");
-  EXPECT_THROW(InstancePowerReader::read(path.string(), {{"VC", ""}}), std::runtime_error);
+  EXPECT_THROW(read(data, {{"VC", ""}}), std::runtime_error);
 }
 
 TEST_F(SupplyFileTest, UnselectedRailsAreReportedButMissingDefContactsFail)

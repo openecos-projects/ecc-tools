@@ -219,12 +219,15 @@ void DataManager::destroyInst()
 
 // function
 
-void DataManager::input(std::map<std::string, std::any>& config_map)
+void DataManager::input(std::map<std::string, std::any>& config_map, std::vector<InstancePowerWindow> windows)
 {
   Monitor monitor;
   EMIRLOG.info(Loc::current(), "Starting...");
 
   EMIRI.input(config_map);
+  _power_windows = std::move(windows);
+  _selected_window = 0;
+  _window_supplies.clear();
   buildConfig();
   buildDatabase();
   printConfig();
@@ -256,8 +259,8 @@ void DataManager::buildConfig()
   if (!_config.technology_file_path.empty()) {
     _config.technology_file_path = std::filesystem::absolute(_config.technology_file_path);
   }
-  if (!_config.instance_power_file_path.empty()) {
-    _config.instance_power_file_path = std::filesystem::absolute(_config.instance_power_file_path);
+  if (!_config.power_path.empty()) {
+    _config.power_path = std::filesystem::absolute(_config.power_path);
   }
   if (!_config.ploc_file_path.empty()) {
     _config.ploc_file_path = std::filesystem::absolute(_config.ploc_file_path);
@@ -298,7 +301,7 @@ void DataManager::buildConfig()
 
 void DataManager::buildDatabase()
 {
-  readInstancePower();
+  loadPowerWindow(0);
   readPowerSourceFile();
   readEMTech();
 }
@@ -314,26 +317,45 @@ void DataManager::readPowerSourceFile()
   EMIRLOG.info(Loc::current(), "Loaded ", source_list.size(), " absolute source locations");
 }
 
-void DataManager::readInstancePower()
+void DataManager::loadPowerWindow(std::size_t index)
 {
-  if (_config.instance_power_file_path.empty()) {
-    EMIRLOG.error(Loc::current(), "instance_power_file_path is required!");
-  }
-  std::vector<InstancePowerRecord> records;
+  const auto& window = _power_windows.at(index);
   try {
-    records = InstancePowerReader::read(_config.instance_power_file_path, _config.supply_ground_pins);
+    readInstancePower(window);
+    _selected_window = index;
   } catch (const std::exception& error) {
-    EMIRLOG.error(Loc::current(), error.what());
+    throw std::runtime_error("Power window " + std::to_string(index) + " (" + _config.power_path + "): " + error.what());
+  }
+}
+
+void DataManager::readInstancePower(const InstancePowerWindow& window)
+{
+  const auto records = InstancePowerReader::read(_config.power_path, window, _config.supply_ground_pins);
+  decltype(_window_supplies) initial_supplies;
+  if (window.mode == ecc::PowerMode::kWindowed) {
+    const bool first = _window_supplies.empty();
+    for (const auto& record : records) {
+      auto key = std::make_pair(record.instance_name, record.power_pin);
+      auto supply = std::make_pair(record.ground_pin, record.voltage);
+      if (first) {
+        initial_supplies.emplace(std::move(key), std::move(supply));
+      } else {
+        auto found = _window_supplies.find(key);
+        if (found == _window_supplies.end() || found->second != supply) {
+          throw std::runtime_error("Window supply changed for " + record.instance_name + "/" + record.power_pin);
+        }
+      }
+    }
   }
 
-  std::map<uint64_t, InstancePower>& instance_power_map = _database.get_instance_power_map();
+  // A rejected frame must leave the active loads and their window index paired.
+  std::map<uint64_t, InstancePower> instance_power_map;
   std::map<std::string, uint64_t>& instance_name_to_id_map = _database.get_instance_name_to_id_map();
-  instance_power_map.clear();
   std::size_t unknown_record_num = 0;
   double report_total_power = 0.0;
   double matched_total_power = 0.0;
   for (const InstancePowerRecord& record : records) {
-    report_total_power += record.total_power;
+    report_total_power += record.totalPower();
     auto instance_iter = instance_name_to_id_map.find(record.instance_name);
     if (instance_iter == instance_name_to_id_map.end() && !record.instance_name.empty() && record.instance_name.front() == '\\') {
       instance_iter = instance_name_to_id_map.find(record.instance_name.substr(1));
@@ -344,31 +366,41 @@ void DataManager::readInstancePower()
     }
     InstancePower& instance_power = instance_power_map[instance_iter->second];
     if (instance_power.get_has_average_current() && (record.power_pin.empty() || instance_power.get_supply_currents().empty())) {
-      EMIRLOG.error(Loc::current(), "Duplicate power records resolve to DEF instance ", record.instance_name);
+      throw std::runtime_error("Duplicate power records resolve to DEF instance " + record.instance_name);
     }
     instance_power.set_instance_id(instance_iter->second);
     if (record.power_pin.empty()) {
       instance_power.set_voltage(record.voltage);
     } else if (!instance_power.get_supply_currents()
-                    .emplace(record.power_pin, SupplyCurrent{record.ground_pin, record.voltage, record.average_current})
+                    .emplace(record.power_pin, SupplyCurrent{record.ground_pin, record.voltage, record.averageCurrent()})
                     .second) {
-      EMIRLOG.error(Loc::current(), "Duplicate supply power for DEF instance ", record.instance_name, "/", record.power_pin);
+      throw std::runtime_error("Duplicate supply power for DEF instance " + record.instance_name + "/" + record.power_pin);
     }
     instance_power.set_internal_power(instance_power.get_internal_power() + record.internal_power);
     instance_power.set_switching_power(instance_power.get_switching_power() + record.switching_power);
     instance_power.set_leakage_power(instance_power.get_leakage_power() + record.leakage_power);
-    instance_power.set_average_current(instance_power.get_average_current() + record.average_current);
-    matched_total_power += record.total_power;
+    instance_power.set_average_current(instance_power.get_average_current() + record.averageCurrent());
+    if (!std::isfinite(instance_power.get_average_current())) {
+      throw std::runtime_error("Non-finite total current for DEF instance " + record.instance_name);
+    }
+    matched_total_power += record.totalPower();
   }
-  if (instance_power_map.empty() || report_total_power <= 0.0 || matched_total_power <= 0.0) {
-    EMIRLOG.error(Loc::current(), "No non-zero Instance power matched the DEF design.");
+  // A quiet interval is a valid zero RHS and still needs a solve.
+  if (instance_power_map.empty() || (matched_total_power <= 0.0 && report_total_power > 0.0)) {
+    throw std::runtime_error("No non-zero Instance power matched the DEF design.");
   }
-  double power_coverage = 100.0 * matched_total_power / report_total_power;
+  if (!std::isfinite(report_total_power)) {
+    throw std::runtime_error("Non-finite total power in dataset");
+  }
+  const double power_coverage = report_total_power > 0.0 ? 100.0 * (matched_total_power / report_total_power) : 100.0;
   EMIRLOG.info(Loc::current(), "Loaded instance power: matched_instances=", instance_power_map.size(), ", unknown_records=", unknown_record_num,
-               ", power_coverage=", power_coverage, "% from ", _config.instance_power_file_path);
+               ", power_coverage=", power_coverage, "% from ", _config.power_path);
   if (power_coverage < 95.0) {
-    EMIRLOG.error(Loc::current(), "Instance power coverage is below 95%: ", power_coverage, "%");
+    throw std::runtime_error("Instance power coverage is below 95%: " + std::to_string(power_coverage) + "%");
   }
+  if (!initial_supplies.empty())
+    _window_supplies.swap(initial_supplies);
+  _database.get_instance_power_map().swap(instance_power_map);
 }
 
 void DataManager::readEMTech()
@@ -528,8 +560,8 @@ void DataManager::printConfig()
   EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(0), "EMIR_CONFIG_INPUT");
   EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(1), "temp_directory_path");
   EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(2), _config.temp_directory_path);
-  EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(1), "instance_power_file_path");
-  EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(2), _config.instance_power_file_path);
+  EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(1), "power_path");
+  EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(2), _config.power_path);
   EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(1), "ploc_file_path");
   EMIRLOG.info(Loc::current(), EMIRUTIL.getSpaceByTabNum(2), _config.ploc_file_path);
   for (const auto& path : _config.pad_files) EMIRLOG.info(Loc::current(), "pad_files: ", path);

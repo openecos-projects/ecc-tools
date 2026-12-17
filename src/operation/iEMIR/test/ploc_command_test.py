@@ -49,9 +49,9 @@ proc must_fail {command pattern} {
 if {[llength [info commands generate_ploc]] != 0} { error "obsolete generator command still registered" }
 lef_init -path {pads.lef}
 def_init -path io.def
-set common [list -instance_power_file_path power.tsv -technology_file_path tech.txt -thread_number 1]
-must_fail {init_emir -pad_files {{power supplies.ploc}} -ploc_file_path ground.ploc} {*mutually exclusive*}
-must_fail {init_emir -temp_directory_path protected_alias -pad_files {protected/supply.ploc}} {*inside*analysis*}
+set common [list -power power.tsv -technology_file_path tech.txt -thread_number 1]
+must_fail {init_emir {*}$common -pad_files {{power supplies.ploc}} -ploc_file_path ground.ploc} {*mutually exclusive*}
+must_fail {init_emir {*}$common -temp_directory_path protected_alias -pad_files {protected/supply.ploc}} {*inside*analysis*}
 if {![file exists protected/supply.ploc]} { error "initialization deleted a supply input" }
 must_fail {init_emir {*}$common -temp_directory_path linked_analysis -pad_files {linked_analysis/supply.ploc}} {*inside*analysis*}
 if {![file exists linked_analysis/supply.ploc]} { error "initialization deleted the input symlink" }
@@ -84,7 +84,7 @@ flow_exit
             assert not hasattr(ecc_py, "generate_ploc"), "obsolete Python generator still exported"
             ecc_py.lef_init([str(root / "pads.lef")])
             ecc_py.def_init(str(root / "io.def"))
-            common = dict(instance_power_file_path=str(root / "power.tsv"), thread_number=1,
+            common = dict(power=str(root / "power.tsv"), thread_number=1,
                           technology_file_path=str(root / "tech.txt"))
             for path in ("local.pad", "local.pcell", "mixed.txt"):
                 try:

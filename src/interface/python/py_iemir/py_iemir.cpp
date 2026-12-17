@@ -23,14 +23,12 @@
 
 namespace python_interface {
 
-bool init_emir(const std::optional<std::filesystem::path>& temp_directory_path,
-               const std::optional<std::filesystem::path>& instance_power_file_path, const int& thread_number,
-               const std::optional<std::filesystem::path>& technology_file_path, const std::optional<std::filesystem::path>& ploc_file_path,
-               const std::vector<std::filesystem::path>& pad_files, bool add_ploc_from_top_def,
-               const std::map<std::string, std::string>& supply_ground_pins, bool allow_unmapped_pg_pins)
+bool init_emir(const std::filesystem::path& power, const std::optional<std::filesystem::path>& temp_directory_path,
+               const int& thread_number, const std::optional<std::filesystem::path>& technology_file_path,
+               const std::optional<std::filesystem::path>& ploc_file_path, const std::vector<std::filesystem::path>& pad_files,
+               bool add_ploc_from_top_def, const std::map<std::string, std::string>& supply_ground_pins, bool allow_unmapped_pg_pins)
 {
   const std::string temp_directory_path_ = path_or_empty(temp_directory_path);
-  const std::string instance_power_file_path_ = path_or_empty(instance_power_file_path);
   const std::string technology_file_path_ = path_or_empty(technology_file_path);
   const std::string ploc_file_path_ = path_or_empty(ploc_file_path);
   std::vector<std::string> pad_files_;
@@ -43,9 +41,7 @@ bool init_emir(const std::optional<std::filesystem::path>& temp_directory_path,
   if (!temp_directory_path_.empty()) {
     config_map.insert(std::make_pair("-temp_directory_path", temp_directory_path_));
   }
-  if (!instance_power_file_path_.empty()) {
-    config_map.insert(std::make_pair("-instance_power_file_path", instance_power_file_path_));
-  }
+  config_map["-power"] = power.string();
   config_map.insert(std::make_pair("-thread_number", thread_number));
   if (!technology_file_path_.empty()) config_map["-technology_file_path"] = technology_file_path_;
   if (!ploc_file_path_.empty()) config_map["-ploc_file_path"] = ploc_file_path_;

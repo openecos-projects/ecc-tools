@@ -192,6 +192,7 @@ struct IRLinearSolver::Impl
   Eigen::VectorXd last;
   bool ready = false, direct_symbolic = false, cg_symbolic = false, lu_symbolic = false;
   bool direct_ready = false, force_direct = false;
+  bool prepared_since_solve = false;
   std::string selected;
 
   void prepareDirect()
@@ -231,6 +232,8 @@ struct IRLinearSolver::Impl
       return false;
     Eigen::VectorXd residual = matrix * x - b;
     double norm = residual.stableNorm();
+    stats.l2_residual = norm;
+    stats.residual_sum = residual.sum();
     stats.relative_residual = norm / std::max(b.stableNorm(), 1.e-300);
     stats.max_abs_residual = residual.size() ? residual.cwiseAbs().maxCoeff() : 0;
     return residual.allFinite() && std::isfinite(norm) && norm <= options.absolute_tolerance + options.relative_tolerance * b.stableNorm();
@@ -260,6 +263,7 @@ void IRLinearSolver::prepare(const Matrix& input, const Points& points, const IR
   auto start = Clock::now();
   auto& s = *_impl;
   bool was_ready = s.ready;
+  s.prepared_since_solve = true;
   s.ready = false;  // a failed preparation must not leave a stale usable operator
   validateOptions(options);
   if (input.rows() != input.cols())
@@ -351,6 +355,26 @@ Eigen::VectorXd IRLinearSolver::solve(const Eigen::VectorXd& rhs, const Eigen::V
     throw std::invalid_argument("Invalid IR current vector");
   if (initial_guess && (initial_guess->size() != rhs.size() || !initial_guess->allFinite()))
     throw std::invalid_argument("Invalid IR voltage initial guess");
+  // Repeated right hand sides need no preparation unless the iterative
+  // solver switches to a new factorization during this solve.
+  if (!s.prepared_since_solve) {
+    s.stats.reused_matrix = s.stats.reused_symbolic = true;
+    s.stats.prepare_seconds = 0.0;
+  }
+  s.prepared_since_solve = false;
+  double fallback_seconds = 0.0;
+  auto fallback = [&] {
+    s.force_direct = s.stats.fallback = true;
+    if (!s.direct_ready) {
+      const auto begin = Clock::now();
+      s.stats.reused_matrix = false;
+      s.stats.reused_symbolic = s.direct_symbolic;
+      s.prepareDirect();
+      fallback_seconds = elapsed(begin);
+      s.stats.prepare_seconds += fallback_seconds;
+    }
+    s.stats.method = "hierarchical";
+  };
   s.stats.iterations = 0;
   s.stats.method = s.force_direct ? "hierarchical" : s.selected;
   Eigen::VectorXd x;
@@ -361,10 +385,8 @@ Eigen::VectorXd IRLinearSolver::solve(const Eigen::VectorXd& rhs, const Eigen::V
     x = s.cg.solveWithGuess(rhs, guess);
     s.stats.iterations = s.cg.iterations();
     if (s.cg.info() != Eigen::Success || !s.acceptable(x, rhs)) {
-      s.force_direct = s.stats.fallback = true;
-      s.prepareDirect();
+      fallback();
       x = s.directSolve(rhs);
-      s.stats.method = "hierarchical";
     }
   } else if (s.selected == "sparse_lu") {
     x = s.lu.solve(rhs);
@@ -375,9 +397,7 @@ Eigen::VectorXd IRLinearSolver::solve(const Eigen::VectorXd& rhs, const Eigen::V
   }
   for (int refinement = 0; !s.acceptable(x, rhs) && refinement < 3; ++refinement) {
     if (s.selected == "iccg" && !s.force_direct) {
-      s.force_direct = s.stats.fallback = true;
-      s.prepareDirect();
-      s.stats.method = "hierarchical";
+      fallback();
     }
     Eigen::VectorXd residual = rhs - s.matrix * x;
     Eigen::VectorXd correction = s.selected == "sparse_lu" ? Eigen::VectorXd(s.lu.solve(residual)) : s.directSolve(residual);
@@ -387,7 +407,7 @@ Eigen::VectorXd IRLinearSolver::solve(const Eigen::VectorXd& rhs, const Eigen::V
     throw std::runtime_error("IR solve failed true-residual validation");
   s.last = x;
   ++s.stats.solves;
-  s.stats.solve_seconds = elapsed(start);
+  s.stats.solve_seconds = elapsed(start) - fallback_seconds;
   return x;
 }
 }  // namespace iemir

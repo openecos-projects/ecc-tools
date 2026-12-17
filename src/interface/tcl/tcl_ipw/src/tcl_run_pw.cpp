@@ -22,20 +22,32 @@ namespace tcl {
 
 TclRunPW::TclRunPW(const char* cmd_name) : TclCmd(cmd_name)
 {
-  addOption(new TclSwitchOption("-avg"));
-  addOption(new TclSwitchOption("-peak"));
+  addOption(new TclStringOption("-mode", 0));
+  addOption(new TclStringOption("-window_ns", 0));
 }
 
 unsigned TclRunPW::exec()
 {
-  if (!check()) {
+  if (!check())
+    return 0;
+  auto* interp = ScriptEngine::getOrCreateInstance()->get_interp();
+  auto* mode = getOptionOrArg("-mode");
+  auto* size = getOptionOrArg("-window_ns");
+  try {
+    std::optional<double> window_ns;
+    if (size->is_set_val()) {
+      double value = 0.0;
+      if (Tcl_GetDouble(interp, size->getStringVal(), &value) != TCL_OK)
+        return 0;
+      window_ns = value;
+    }
+    const auto dataset = PWI.runPW(ecc::parsePowerMode(mode->is_set_val() ? mode->getStringVal() : "average"), window_ns);
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(dataset.path.string().c_str(), -1));
+    return 1;
+  } catch (const std::exception& error) {
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(error.what(), -1));
     return 0;
   }
-  TclOption* avg_option = getOptionOrArg("-avg");
-  TclOption* peak_option = getOptionOrArg("-peak");
-
-  PWI.runPW(peak_option->is_set_val() != 0, avg_option->is_set_val() != 0);
-  return 1;
 }
 
 }  // namespace tcl

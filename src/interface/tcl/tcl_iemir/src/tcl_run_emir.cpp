@@ -16,6 +16,7 @@
 // ***************************************************************************************
 #include "EMIRInterface.hpp"
 #include "tcl_emir.h"
+#include "tcl_util.h"
 
 namespace tcl {
 
@@ -28,8 +29,13 @@ unsigned TclRunEMIR::exec()
   if (!check()) {
     return 0;
   }
-  EMIRI.runEMIR();
-  return 1;
+  try {
+    EMIRI.runEMIR();
+    return 1;
+  } catch (const std::exception& error) {
+    Tcl_SetObjResult(ScriptEngine::getOrCreateInstance()->get_interp(), Tcl_NewStringObj(error.what(), -1));
+    return 0;
+  }
 }
 
 }  // namespace tcl

@@ -1,4 +1,4 @@
-# iEMIR static IR/EM inputs
+# iEMIR static and windowed IR/EM inputs
 
 iEMIR reads the loaded LEF/DEF database into its own power network, imports
 instance power, builds and solves the network, and writes IR/EM reports. It does
@@ -14,7 +14,7 @@ file:
 ```tcl
 init_emir \
   -temp_directory_path ./emir_output \
-  -instance_power_file_path ./instance_power.tsv \
+  -power ./power.tsv \
   -pad_files {./design.ploc} \
   -technology_file_path ./process.tech \
   -temperature_c 25.0 \
@@ -26,7 +26,7 @@ destroy_emir
 
 | Input | Contract |
 | --- | --- |
-| `-instance_power_file_path` | Required. TSV with the seven columns below; `#` comment lines are ignored. |
+| `-power` | Required. The dataset returned by `run_pw` or a saved [power dataset](#power-input). |
 | `-pad_files` | List of pre-generated absolute PLOC files. Mutually exclusive with `-ploc_file_path` and enabled `-add_ploc_from_top_def`. |
 | `-ploc_file_path` | Legacy single PLOC input. Mutually exclusive with `-pad_files` and enabled `-add_ploc_from_top_def`. |
 | `-add_ploc_from_top_def` | Optional `0` or `1`, default `0`. Set to `1` to use top-level DEF P/G IO pins as sources. Mutually exclusive with either supply-file option. Connected physical pin geometry is required. |
@@ -37,24 +37,75 @@ destroy_emir
 | `-temp_directory_path` | Per-run output directory, recreated during initialization. Use a separate directory for each run. |
 | `-thread_number` | OpenMP thread count. |
 
-The `# iEMIR_INSTANCE_POWER_V1` line emitted by iPW is an optional comment,
-not a required format marker (V2 marks averaged per-supply export and V3 marks
-peak-window per-supply export; all are ignored). Blank lines and lines whose
-first non-whitespace character is `#` are ignored. The seven-column TSV header
-is required:
+## Power input
+
+Both modes use the [same dataset format](../../../docs/emir-supply-power.md#dataset-format).
+The first line gives the mode (`# mode=average` or `# mode=windowed`).
+The second line contains the following tab-separated names.
 
 ```text
-instance_name	voltage_v	internal_power_w	switching_power_w	leakage_power_w	total_power_w	average_current_a
+window_index	begin_time_ns	end_time_ns	instance_name	power_pin	ground_pin	voltage_v	internal_power_w	switching_power_w	leakage_power_w
 ```
 
-Fields use volts, watts and amperes. The reader checks component sums and
-`voltage_v * average_current_a == total_power_w` within its numerical tolerance;
-instance names are mapped to DEF instances. The file is a producer-independent
-instance-power table; iPW writes this format as `instance_power.tsv`.
+Each row describes one instance and power pin. Without PG metadata both
+pin fields are empty. iEMIR derives current from the sum of the three power
+components divided by voltage. A nonzero load with an ambiguous return
+needs an explicit `supply_ground_pins` entry in Python.
 
-Reference `.ir.full` and `.em.worst` files belong to the external comparison step;
-iEMIR does not read them to solve voltages or currents. Its own reports are
-written under `emir_reporter/`, with solver diagnostics under `ir_analyzer/`.
+The default `run_pw` mode is `average`. It produces a single interval and
+iEMIR performs one static solve. Use `run_pw -mode average` in Tcl or
+`ecc_py.run_pw(mode="average")` in Python to select this mode explicitly.
+Without a waveform both time fields are empty. The previous power tables
+must be regenerated before use.
+
+## Synchronized window analysis
+
+Load the design, Liberty, SDC and VCD first. Keep inputs outside the iEMIR
+output directory. This Tcl example selects top-level DEF supply pins.
+
+```tcl
+init_pw -temp_directory_path ./pw -thread_number 4
+set power [run_pw -mode windowed -window_ns 10]
+destroy_pw
+init_emir -power $power -temp_directory_path ./emir \
+  -technology_file_path ./process.tech -add_ploc_from_top_def 1
+run_emir
+destroy_emir
+```
+
+Python accepts the returned `PowerDataset` directly. Its `path` attribute
+can also be saved for a later run.
+
+```python
+ecc_py.init_pw(config_dict={"-temp_directory_path": "./pw", "-thread_number": "4"})
+power = ecc_py.run_pw(mode="windowed", window_ns=10.0)
+ecc_py.destroy_pw()
+ecc_py.init_emir(
+    power=power,
+    temp_directory_path="./emir",
+    technology_file_path="./process.tech",
+    add_ploc_from_top_def=True,
+)
+ecc_py.run_emir()
+ecc_py.destroy_emir()
+```
+
+Use a positive window length spanning a whole number of VCD ticks. Each
+complete window supplies simultaneous average currents. The final partial
+interval is skipped. iEMIR reuses the prepared resistive network across
+windows, including idle intervals. Independent rail peaks in `power_peaks.tsv`
+are [statistics only](../../../docs/emir-supply-power.md#reading-the-peaks).
+
+| Output | Interpretation |
+| --- | --- |
+| `emir_reporter/ir_windows.tsv` | One row per window and net. `load_current_a` is the magnitude of injected current. `max_drop_v` is the largest absolute deviation from that net's ideal voltage, including ground bounce. |
+| `ir_analyzer/windows/<index>/` | Solver diagnostics and supply coverage for that window. |
+| `emir_reporter/ir.rpt`, `em.rpt`, maps and top-level diagnostics | One snapshot at the largest `max_drop_v` across selected nets. Equal maxima keep the earliest window. EM describes the IR-selected interval only. |
+
+The result measures resistive drop at the window resolution. It cannot
+resolve shorter current pulses, capacitive discharge or inductive effects.
+EM limits evaluated at this snapshot cannot establish time-averaged or RMS
+EM over the trace.
 
 ## Supply file inputs
 
@@ -66,7 +117,7 @@ tech_lef_init -path ./tech.lef
 lef_init -path ./pads.lef
 def_init -path ./design.def
 init_emir -temp_directory_path ./emir_output \
-  -instance_power_file_path ./instance_power.tsv \
+  -power ./power.tsv \
   -technology_file_path ./process.tech \
   -pad_files {./power.ploc ./ground.ploc}
 run_emir
@@ -91,7 +142,7 @@ instead of passing supply files:
 
 ```tcl
 init_emir -temp_directory_path ./emir_output \
-  -instance_power_file_path ./instance_power.tsv \
+  -power ./power.tsv \
   -technology_file_path ./process.tech \
   -add_ploc_from_top_def 1
 run_emir
@@ -109,7 +160,7 @@ Python accepts the same absolute PLOC list after loading the physical database:
 
 ```python
 ecc_py.init_emir(temp_directory_path="./emir_output",
-                 instance_power_file_path="./instance_power.tsv",
+                 power="./power.tsv",
                  technology_file_path="./process.tech",
                  pad_files=["./power.ploc", "./ground.ploc"])
 ecc_py.run_emir()
@@ -190,10 +241,9 @@ wires at crossings, vias, sources, and pin contacts, then calculates each wire
 as `Rsheet(T) * length / width` and each via as `Rpercut / cut_count`. The solve
 path uses the internally extracted resistance network.
 
-The supported interface uses `-instance_power_file_path` and `-technology_file_path`;
-there is no PG SPEF import option or generated-source compatibility switch.
-It does not require a power SPEF in the shared SPEF reader. iSTA activity configuration is outside this
-module's change set.
+`-power` supplies the instance loads and `-technology_file_path` supplies
+the resistance data. Grid extraction uses the loaded design directly and
+requires no power SPEF.
 
 ## Reusable IR solver
 
@@ -241,16 +291,17 @@ An unchanged matrix reuses factors; changed values with the same pattern reuse
 symbolic analysis. Changed pattern, geometry or options rebuild preparation.
 Each net retains its solver across `run_emir` calls; `init_emir` and `destroy_emir`
 clear the cache, and removed nets are pruned. Static analysis still stamps and
-checks the matrix on each call. Future time-step callers should prepare once and
-call `solve` directly for each RHS. One solver instance must not be called
+checks the matrix on each call. Window analysis prepares the operator once
+per net at the first window and calls `solve` for each new current vector.
+One solver instance must not be called
 concurrently; independent instances have separate state.
 
 For later backward-Euler RC analysis, a caller can prepare `A = G + C/dt` and
 supply `I(t) + (C/dt)*V_previous`, with consistent boundary/offset terms. Fixed
 `dt` and components permit factor reuse; changing `dt` requires preparation
-again. A numerical test exercises this effective-operator interface. This change
-does not yet add capacitance/inductance extraction, current waveforms, time-step
-control, or a dynamic report. General RLC/MNA operators can be indefinite or
+again. A numerical test exercises this effective-operator interface. Windowed
+IR currently uses only the resistive operator and has no inter-window storage
+of charge. General RLC/MNA operators can be indefinite or
 nonsymmetric and are outside this SPD solver's contract.
 
 Build and verify using the normal project configuration:

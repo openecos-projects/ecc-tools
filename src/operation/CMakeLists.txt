@@ -1,3 +1,6 @@
+add_library(power_dataset INTERFACE)
+target_include_directories(power_dataset INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/power_dataset)
+
 add_subdirectory(iDRC)
 add_subdirectory(iFP)
 add_subdirectory(iPW)

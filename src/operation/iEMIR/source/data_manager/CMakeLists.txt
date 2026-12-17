@@ -14,6 +14,7 @@ add_library(iemir_data_manager
 
 target_link_libraries(iemir_data_manager
     PUBLIC
+    power_dataset
     iemir_toolkit
     PRIVATE ecc_gzip
 )

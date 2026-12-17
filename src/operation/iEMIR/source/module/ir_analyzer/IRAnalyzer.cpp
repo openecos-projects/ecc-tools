@@ -63,44 +63,52 @@ void IRAnalyzer::analyze()
 {
   Monitor monitor;
   EMIRLOG.info(Loc::current(), "Starting...");
-  reportSupplyCoverage(EMIRDM.getDatabase(), EMIRUTIL.getString(EMIRDM.getConfig().ia_temp_directory_path, "supply_coverage.tsv"),
-                       EMIRDM.getConfig().allow_unmapped_pg_pins);
+  const std::filesystem::path directory = EMIRDM.getConfig().ia_temp_directory_path;
+  if (!EMIRDM.getSelectedPowerWindow()) {
+    analyzeSnapshot(directory, false);
+  } else {
+    analyzeWindows(directory);
+  }
+  EMIRLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
+}
 
-  std::string diagnostics_path = EMIRUTIL.getString(EMIRDM.getConfig().ia_temp_directory_path, "solver_diagnostics.csv");
+void IRAnalyzer::analyzeSnapshot(const std::filesystem::path& directory, bool reuse_conductance)
+{
+  reportSupplyCoverage(EMIRDM.getDatabase(), (directory / "supply_coverage.tsv").string(), EMIRDM.getConfig().allow_unmapped_pg_pins);
+  const std::string diagnostics_path = (directory / "solver_diagnostics.csv").string();
   std::ofstream diagnostics_file(diagnostics_path);
   if (!diagnostics_file) {
-    EMIRLOG.error(Loc::current(), "Cannot create IR solver diagnostics: ", diagnostics_path);
+    throw std::runtime_error("Cannot create IR solver diagnostics: " + diagnostics_path);
   }
+  diagnostics_file.exceptions(std::ios::failbit | std::ios::badbit);
   diagnostics_file << "net,net_type,node_count,edge_count,source_count,pin_mapped_current_a,generic_current_a,pin_current_coverage_pct,"
                       "load_current_a,source_current_a,current_balance_error_a,"
                       "current_balance_relative,max_abs_residual_a,l2_residual_a,relative_l2_residual,"
                       "source_node_load_current_a,total_load_current_a,solver,prepare_seconds,solve_seconds,iterations,"
                       "matrix_reused,symbolic_reused,fallback,partition_count,partition_depth,"
                       "symbolic_preparations,numeric_preparations,solve_count\n";
-  analyzePowerGraphList(diagnostics_file);
+  analyzePowerGraphList(diagnostics_file, reuse_conductance);
   diagnostics_file.close();
   EMIRLOG.info(Loc::current(), "IR solver diagnostics: ", diagnostics_path);
-
-  EMIRLOG.info(Loc::current(), "Completed", monitor.getStatsInfo());
 }
 
 // private
 
 IRAnalyzer* IRAnalyzer::_ia_instance = nullptr;
 
-void IRAnalyzer::analyzePowerGraphList(std::ofstream& diagnostics_file)
+void IRAnalyzer::analyzePowerGraphList(std::ofstream& diagnostics_file, bool reuse_conductance)
 {
   const auto& graphs = EMIRDM.getDatabase().get_power_graph_map();
   std::erase_if(_solver_map, [&](const auto& entry) { return graphs.count(entry.first) == 0; });
   for (std::pair<const std::string, PowerGraph>& power_graph_pair : EMIRDM.getDatabase().get_power_graph_map()) {
-    analyzePowerGraph(power_graph_pair.second, diagnostics_file);
+    analyzePowerGraph(power_graph_pair.second, diagnostics_file, reuse_conductance);
   }
 }
 
-void IRAnalyzer::analyzePowerGraph(PowerGraph& power_graph, std::ofstream& diagnostics_file)
+void IRAnalyzer::analyzePowerGraph(PowerGraph& power_graph, std::ofstream& diagnostics_file, bool reuse_conductance)
 {
   IAModel ia_model = initIAModel(power_graph);
-  solveNodeVoltage(power_graph, ia_model, diagnostics_file);
+  solveNodeVoltage(power_graph, ia_model, diagnostics_file, reuse_conductance);
 }
 
 IAModel IRAnalyzer::initIAModel(PowerGraph& power_graph)
@@ -236,23 +244,10 @@ int32_t IRAnalyzer::getInstancePowerGraphNum(uint64_t instance_id, PowerNetType 
   return power_graph_num;
 }
 
-void IRAnalyzer::solveNodeVoltage(PowerGraph& power_graph, IAModel& ia_model, std::ofstream& diagnostics_file)
+static void prepareConductance(PowerGraph& power_graph, IAModel& ia_model, IRLinearSolver& solver)
 {
-  std::size_t matrix_size = ia_model.get_matrix_idx_to_node_id_list().size();
-  std::vector<double> node_voltage_list(matrix_size, ia_model.get_source_voltage());
-  if (matrix_size == 0) {
-    updatePowerNodeVoltage(power_graph, ia_model, node_voltage_list);
-    return;
-  }
-
+  const auto matrix_size = ia_model.get_matrix_idx_to_node_id_list().size();
   Eigen::SparseMatrix<double> conductance_matrix(matrix_size, matrix_size);
-  Eigen::VectorXd current_vector = Eigen::VectorXd::Zero(matrix_size);
-  for (std::pair<const std::size_t, double>& node_current_pair : ia_model.get_node_current_map()) {
-    if (ia_model.get_node_id_to_matrix_idx_map().count(node_current_pair.first) != 0) {
-      current_vector[ia_model.get_node_id_to_matrix_idx_map()[node_current_pair.first]] += node_current_pair.second;
-    }
-  }
-
   std::vector<Eigen::Triplet<double>> conductance_triplet_list;
   for (PowerEdge& power_edge : power_graph.get_edge_list()) {
     if (power_edge.get_resistance() <= EMIR_ERROR) {
@@ -292,28 +287,47 @@ void IRAnalyzer::solveNodeVoltage(PowerGraph& power_graph, IAModel& ia_model, st
       points[index->second] = {double(node.get_x()), double(node.get_y())};
     }
   }
-  auto& solver = _solver_map[power_graph.get_net_name()];
-  if (!solver)
-    solver = std::make_unique<IRLinearSolver>();
   IRSolverOptions options;
   options.method = EMIRDM.getConfig().ir_solver;
   options.relative_tolerance = EMIRDM.getConfig().ir_solver_tolerance;
   options.max_iterations = EMIRDM.getConfig().ir_solver_max_iterations;
-  Eigen::VectorXd voltage_vector;
-  try {
-    if (options.relative_tolerance > 1.e-8) {
-      throw std::invalid_argument("ir_solver_tolerance must be <= 1e-8 to preserve IR residual/current-balance checks");
-    }
-    solver->prepare(conductance_matrix, points, options);
-    voltage_vector = solver->solve(current_vector);
-  } catch (const std::exception& error) {
-    EMIRLOG.error(Loc::current(), "IR solve failed for net ", power_graph.get_net_name(), ": ", error.what());
+  if (options.relative_tolerance > 1.e-8) {
+    throw std::invalid_argument("ir_solver_tolerance must be <= 1e-8 to preserve IR residual/current-balance checks");
+  }
+  solver.prepare(conductance_matrix, points, options);
+}
+
+void IRAnalyzer::solveNodeVoltage(PowerGraph& power_graph, IAModel& ia_model, std::ofstream& diagnostics_file, bool reuse_conductance)
+{
+  const auto matrix_size = ia_model.get_matrix_idx_to_node_id_list().size();
+  std::vector<double> node_voltage_list(matrix_size, ia_model.get_source_voltage());
+  if (matrix_size == 0) {
+    updatePowerNodeVoltage(power_graph, ia_model, node_voltage_list);
     return;
   }
+  Eigen::VectorXd current_vector = Eigen::VectorXd::Zero(matrix_size);
+  for (const auto& [node_id, current] : ia_model.get_node_current_map()) {
+    const auto entry = ia_model.get_node_id_to_matrix_idx_map().find(node_id);
+    if (entry != ia_model.get_node_id_to_matrix_idx_map().end())
+      current_vector[entry->second] += current;
+  }
+
+  // A new run can rebuild the graph. Within a trace only the RHS changes.
+  auto& solver = _solver_map[power_graph.get_net_name()];
+  Eigen::VectorXd voltage_vector;
+  try {
+    if (!reuse_conductance || !solver) {
+      if (!solver)
+        solver = std::make_unique<IRLinearSolver>();
+      prepareConductance(power_graph, ia_model, *solver);
+    }
+    voltage_vector = solver->solve(current_vector);
+  } catch (const std::exception& error) {
+    throw std::runtime_error("IR solve failed for net " + power_graph.get_net_name() + ": " + error.what());
+  }
   const auto& stats = solver->stats();
-  Eigen::VectorXd residual_vector = conductance_matrix * voltage_vector - current_vector;
-  double max_abs_residual = residual_vector.size() == 0 ? 0.0 : residual_vector.cwiseAbs().maxCoeff();
-  double l2_residual = residual_vector.norm();
+  const double max_abs_residual = stats.max_abs_residual;
+  const double l2_residual = stats.l2_residual;
   double relative_l2_residual = l2_residual / std::max(current_vector.norm(), 1.0e-30);
 
   double load_current = 0.0;
@@ -325,7 +339,7 @@ void IRAnalyzer::solveNodeVoltage(PowerGraph& power_graph, IAModel& ia_model, st
       source_node_load_current += node_current_pair.second;
     }
   }
-  double current_balance_error = residual_vector.sum();
+  double current_balance_error = stats.residual_sum;
   double source_current = -load_current + current_balance_error;
   double current_balance_relative = std::abs(current_balance_error) / std::max(std::abs(load_current), 1.0e-30);
   double classified_current = ia_model.get_pin_mapped_current() + ia_model.get_generic_current();
@@ -343,7 +357,7 @@ void IRAnalyzer::solveNodeVoltage(PowerGraph& power_graph, IAModel& ia_model, st
                ", prepare=", stats.prepare_seconds, " s, solve=", stats.solve_seconds, " s, reused=", stats.reused_matrix, ", iterations=", stats.iterations,
                ", fallback=", stats.fallback);
   if (!std::isfinite(relative_l2_residual) || !std::isfinite(current_balance_relative) || relative_l2_residual > 1.0e-6 || current_balance_relative > 1.0e-4) {
-    EMIRLOG.error(Loc::current(), "IR solve failed residual/current-balance validation for net ", power_graph.get_net_name());
+    throw std::runtime_error("IR solve failed residual/current-balance validation for net " + power_graph.get_net_name());
   } else if (current_balance_relative > 1.0e-6) {
     EMIRLOG.warn(Loc::current(), "IR solve current-balance error exceeds 1 ppm for net ", power_graph.get_net_name(), ": ", current_balance_relative);
   }

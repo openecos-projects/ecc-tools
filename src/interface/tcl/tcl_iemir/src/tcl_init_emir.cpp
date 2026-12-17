@@ -26,8 +26,8 @@ TclInitEMIR::TclInitEMIR(const char* cmd_name) : TclCmd(cmd_name)
 {
   // std::string temp_directory_path;       // required
   _config_list.push_back(std::make_pair("-temp_directory_path", ValueType::kString));
-  // std::string instance_power_file_path;  // required
-  _config_list.push_back(std::make_pair("-instance_power_file_path", ValueType::kString));
+  // std::string power;  // required
+  _config_list.push_back(std::make_pair("-power", ValueType::kString));
   // std::string ploc_file_path;            // optional
   _config_list.push_back(std::make_pair("-ploc_file_path", ValueType::kString));
   _config_list.push_back(std::make_pair("-pad_files", ValueType::kStringList));
