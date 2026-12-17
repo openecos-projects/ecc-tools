@@ -222,8 +222,174 @@ struct FluteAxisCodec
   float value(int32_t encoded) const { return positions[std::lower_bound(codes.begin(), codes.end(), encoded) - codes.begin()]; }
 };
 
+constexpr int32_t kFastEgrFluteMaxDegree = 100;
+
+struct L1MstScratch
+{
+  struct CandidateEdge
+  {
+    int32_t u = 0;
+    int32_t v = 0;
+    double weight = 0.0;
+  };
+  struct BitNode
+  {
+    double best_val = std::numeric_limits<double>::infinity();
+    int32_t idx = -1;
+  };
+  std::vector<CandidateEdge> candidates;
+  std::vector<int32_t> order;
+  std::vector<double> tx;
+  std::vector<double> ty;
+  std::vector<double> comp_y;
+  std::vector<int32_t> y_rank;
+  std::vector<BitNode> bit;
+  std::vector<int32_t> parent;
+  std::vector<uint8_t> rank;
+  std::vector<std::pair<int32_t, int32_t>> edges;
+};
+
+// Build an exact L1 MST in O(K log K) via four planar octant sweeps and Kruskal.
+void buildExactL1Mst2D(const std::vector<std::tuple<float, float, int32_t>>& points, L1MstScratch& scratch)
+{
+  scratch.edges.clear();
+  const int32_t k = static_cast<int32_t>(points.size());
+  if (k <= 1) {
+    return;
+  }
+  if (k == 2) {
+    scratch.edges.emplace_back(0, 1);
+    return;
+  }
+
+  scratch.candidates.clear();
+  scratch.candidates.reserve(static_cast<size_t>(k) * 4);
+  scratch.order.resize(static_cast<size_t>(k));
+  scratch.tx.resize(static_cast<size_t>(k));
+  scratch.ty.resize(static_cast<size_t>(k));
+  scratch.y_rank.resize(static_cast<size_t>(k));
+
+  for (int32_t rot = 0; rot < 4; ++rot) {
+    scratch.comp_y.resize(static_cast<size_t>(k));
+    for (int32_t i = 0; i < k; ++i) {
+      const double x = static_cast<double>(std::get<0>(points[i]));
+      const double y = static_cast<double>(std::get<1>(points[i]));
+      switch (rot) {
+        case 0:
+          scratch.tx[i] = x;
+          scratch.ty[i] = y;
+          break;
+        case 1:
+          scratch.tx[i] = y;
+          scratch.ty[i] = x;
+          break;
+        case 2:
+          scratch.tx[i] = -x;
+          scratch.ty[i] = y;
+          break;
+        default:
+          scratch.tx[i] = y;
+          scratch.ty[i] = -x;
+          break;
+      }
+      scratch.comp_y[i] = scratch.ty[i];
+      scratch.order[i] = i;
+    }
+    std::sort(scratch.comp_y.begin(), scratch.comp_y.end());
+    scratch.comp_y.erase(std::unique(scratch.comp_y.begin(), scratch.comp_y.end()), scratch.comp_y.end());
+    const int32_t m = static_cast<int32_t>(scratch.comp_y.size());
+    for (int32_t i = 0; i < k; ++i) {
+      scratch.y_rank[i] = static_cast<int32_t>(std::lower_bound(scratch.comp_y.begin(), scratch.comp_y.end(), scratch.ty[i]) - scratch.comp_y.begin()) + 1;
+    }
+
+    std::sort(scratch.order.begin(), scratch.order.end(), [&](int32_t a, int32_t b) {
+      const double da = scratch.tx[a] - scratch.ty[a];
+      const double db = scratch.tx[b] - scratch.ty[b];
+      if (da != db) {
+        return da > db;
+      }
+      if (scratch.ty[a] != scratch.ty[b]) {
+        return scratch.ty[a] > scratch.ty[b];
+      }
+      return a > b;
+    });
+
+    scratch.bit.assign(static_cast<size_t>(m) + 1, L1MstScratch::BitNode{});
+    for (int32_t idx : scratch.order) {
+      const int32_t rev_r = m - scratch.y_rank[idx] + 1;
+      double best_val = std::numeric_limits<double>::infinity();
+      int32_t best_j = -1;
+      for (int32_t p = rev_r; p > 0; p -= (p & -p)) {
+        const auto& node = scratch.bit[p];
+        if (node.idx >= 0 && (node.best_val < best_val || (node.best_val == best_val && node.idx < best_j))) {
+          best_val = node.best_val;
+          best_j = node.idx;
+        }
+      }
+      if (best_j >= 0) {
+        const int32_t u = std::min(idx, best_j);
+        const int32_t v = std::max(idx, best_j);
+        const double w = std::abs(static_cast<double>(std::get<0>(points[u])) - static_cast<double>(std::get<0>(points[v])))
+                         + std::abs(static_cast<double>(std::get<1>(points[u])) - static_cast<double>(std::get<1>(points[v])));
+        scratch.candidates.push_back({u, v, w});
+      }
+      const double sum_val = scratch.tx[idx] + scratch.ty[idx];
+      for (int32_t p = rev_r; p <= m; p += (p & -p)) {
+        auto& node = scratch.bit[p];
+        if (node.idx < 0 || sum_val < node.best_val || (sum_val == node.best_val && idx < node.idx)) {
+          node.best_val = sum_val;
+          node.idx = idx;
+        }
+      }
+    }
+  }
+
+  std::sort(scratch.candidates.begin(), scratch.candidates.end(), [](const L1MstScratch::CandidateEdge& a, const L1MstScratch::CandidateEdge& b) {
+    if (a.weight != b.weight) {
+      return a.weight < b.weight;
+    }
+    if (a.u != b.u) {
+      return a.u < b.u;
+    }
+    return a.v < b.v;
+  });
+
+  scratch.parent.resize(static_cast<size_t>(k));
+  scratch.rank.assign(static_cast<size_t>(k), 0);
+  for (int32_t i = 0; i < k; ++i) {
+    scratch.parent[i] = i;
+  }
+  auto findRoot = [&](int32_t x) {
+    while (scratch.parent[x] != x) {
+      scratch.parent[x] = scratch.parent[scratch.parent[x]];
+      x = scratch.parent[x];
+    }
+    return x;
+  };
+
+  scratch.edges.reserve(static_cast<size_t>(k - 1));
+  for (const auto& edge : scratch.candidates) {
+    int32_t ru = findRoot(edge.u);
+    int32_t rv = findRoot(edge.v);
+    if (ru == rv) {
+      continue;
+    }
+    if (scratch.rank[ru] < scratch.rank[rv]) {
+      std::swap(ru, rv);
+    }
+    scratch.parent[rv] = ru;
+    if (scratch.rank[ru] == scratch.rank[rv]) {
+      ++scratch.rank[ru];
+    }
+    scratch.edges.emplace_back(edge.u, edge.v);
+    if (static_cast<int32_t>(scratch.edges.size()) == k - 1) {
+      break;
+    }
+  }
+}
+
 void buildFluteTrees(FastEgrResult& result, const int32_t* offsets, const int32_t* pin_ids, int32_t num_nets, const std::vector<uint8_t>& ignored_nets,
-                     int32_t degree_limit, int32_t accuracy, int32_t num_threads)
+                     int32_t accuracy, int32_t num_threads)
 {
   num_threads = std::max(1, num_threads);
   Flute::LutLease lease;
@@ -252,6 +418,7 @@ void buildFluteTrees(FastEgrResult& result, const int32_t* offsets, const int32_
     std::vector<int32_t> xs;
     std::vector<int32_t> ys;
     std::vector<int32_t> vertex_ids;
+    L1MstScratch mst_scratch;
     points.reserve(32);
     axis_x.positions.reserve(32);
     axis_y.positions.reserve(32);
@@ -275,7 +442,7 @@ void buildFluteTrees(FastEgrResult& result, const int32_t* offsets, const int32_
           const int32_t first = offsets[net_idx];
           const int32_t last = offsets[net_idx + 1];
           const int32_t deg = last - first;
-          if (deg < 2 || (degree_limit > 0 && deg > degree_limit) || (!ignored_nets.empty() && ignored_nets[net_idx])) {
+          if (deg < 2 || (!ignored_nets.empty() && ignored_nets[net_idx])) {
             continue;
           }
           auto addEdge = [&](int32_t u, int32_t v) {
@@ -397,6 +564,13 @@ void buildFluteTrees(FastEgrResult& result, const int32_t* offsets, const int32_
           }
           if (points.size() == 3) {
             emitThreePin(points[0], points[1], points[2]);
+            continue;
+          }
+          if (static_cast<int32_t>(points.size()) > kFastEgrFluteMaxDegree) {
+            buildExactL1Mst2D(points, mst_scratch);
+            for (const auto& [u, v] : mst_scratch.edges) {
+              addEdge(std::get<2>(points[u]), std::get<2>(points[v]));
+            }
             continue;
           }
           axis_x.positions.clear();
@@ -667,6 +841,11 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
       routing_layers.push_back(static_cast<idb::IdbLayerRouting*>(layer));
     }
   }
+  if (routing_layers.empty()) {
+    throw std::invalid_argument("FastEGR found zero routing layers");
+  }
+  std::stable_sort(routing_layers.begin(), routing_layers.end(),
+                   [](idb::IdbLayerRouting* a, idb::IdbLayerRouting* b) { return a->get_order() < b->get_order(); });
   auto findLayerIndex = [&](const std::string& name, int32_t fallback) {
     if (name.empty()) {
       return fallback;
@@ -693,11 +872,23 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     double pitch = layer->get_pitch_prefer();
     double spacing = 0.0;
     auto table = layer->get_spacing_table();
-    auto parallel = table ? table->get_parallel() : nullptr;
+    auto parallel = (table != nullptr && table->is_parallel()) ? table->get_parallel() : nullptr;
     if (parallel != nullptr && !parallel->get_spacing_table().empty() && !parallel->get_spacing_table()[0].empty()) {
-      spacing = parallel->get_spacing_table()[0][0];
+      const auto& prl_list = parallel->get_parallel_length_list();
+      const size_t n_cols = parallel->get_spacing_table()[0].size();
+      size_t prl_col = 0;
+      for (size_t c = 0; c < prl_list.size() && c < n_cols; ++c) {
+        if (prl_list[c] >= 0) {
+          prl_col = c;
+          break;
+        }
+      }
+      spacing = parallel->get_spacing_table()[0][prl_col];
     } else if (layer->get_spacing_list() != nullptr) {
       spacing = layer->get_spacing_list()->get_spacing(layer->get_min_width());
+    }
+    if (pitch <= 0.0) {
+      pitch = horizontal ? layer->get_pitch_y() : layer->get_pitch_x();
     }
     if (pitch <= 0.0) {
       pitch = horizontal ? layer->get_pitch_x() : layer->get_pitch_y();
@@ -710,8 +901,11 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
   }
 
   auto pushRect = [&](idb::IdbLayer* layer, const idb::IdbRect* rect, bool is_macro) {
+    if (rect == nullptr || rect->get_high_x() <= rect->get_low_x() || rect->get_high_y() <= rect->get_low_y()) {
+      return;
+    }
     auto it = layer_id_map.find(layer);
-    if (rect != nullptr && it != layer_id_map.end()) {
+    if (it != layer_id_map.end()) {
       rects.push_back({
           it->second,
           static_cast<double>(rect->get_low_x()),
@@ -723,30 +917,70 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     }
   };
   auto pushShape = [&](idb::IdbLayerShape* shape, bool is_macro) {
-    if (shape != nullptr) {
-      for (auto* rect : shape->get_rect_list()) {
-        pushRect(shape->get_layer(), rect, is_macro);
+    if (shape == nullptr) {
+      return;
+    }
+    auto it = layer_id_map.find(shape->get_layer());
+    if (it == layer_id_map.end()) {
+      return;
+    }
+    for (auto* rect : shape->get_rect_list()) {
+      if (rect != nullptr && rect->get_high_x() > rect->get_low_x() && rect->get_high_y() > rect->get_low_y()) {
+        rects.push_back({
+            it->second,
+            static_cast<double>(rect->get_low_x()),
+            static_cast<double>(rect->get_low_y()),
+            static_cast<double>(rect->get_high_x()),
+            static_cast<double>(rect->get_high_y()),
+            is_macro,
+        });
       }
     }
   };
   auto pushVia = [&](idb::IdbVia* via) {
-    if (via != nullptr) {
+    if (via != nullptr && via->peek_instance() != nullptr) {
       auto top_shape = via->get_top_layer_shape();
       auto bot_shape = via->get_bottom_layer_shape();
       pushShape(&top_shape, false);
       pushShape(&bot_shape, false);
     }
   };
-  auto countNetPins = [](idb::IdbNet* net) {
-    int64_t count = 0;
+  auto isPhysicalPin = [](idb::IdbPin* pin) -> bool { return pin != nullptr && pin->get_term() != nullptr && pin->get_term()->get_port_number() > 0; };
+  std::unordered_map<idb::IdbNet*, int32_t> net_pin_count_cache;
+  auto countNetPins = [&](idb::IdbNet* net) -> int32_t {
+    if (net == nullptr) {
+      return 0;
+    }
+    auto [it, inserted] = net_pin_count_cache.emplace(net, 0);
+    if (!inserted) {
+      return it->second;
+    }
+    int32_t count = 0;
     for (auto* pin_list : {net->get_instance_pin_list(), net->get_io_pins()}) {
       if (pin_list != nullptr) {
-        count += pin_list->get_pin_num();
+        for (auto* pin : pin_list->get_pin_list()) {
+          if (isPhysicalPin(pin)) {
+            ++count;
+          }
+        }
       }
     }
+    it->second = count;
     return count;
   };
-  const auto routeSignal = [](idb::IdbNet* net) { return net && !net->is_clock() && !net->is_pdn() && !preserveFixedRouting(*net); };
+  auto isIoPadDirectNet = [](idb::IdbNet* net) -> bool {
+    if (net == nullptr || !net->has_io_pins() || net->get_io_pins() == nullptr || net->get_io_pins()->get_pin_num() != 1
+        || net->get_instance_list() == nullptr) {
+      return false;
+    }
+    const auto& insts = net->get_instance_list()->get_instance_list();
+    if (insts.size() != 1 || insts.front() == nullptr) {
+      return false;
+    }
+    auto* master = insts.front()->get_cell_master();
+    return master != nullptr && master->is_pad();
+  };
+  const auto routeSignal = [&](idb::IdbNet* net) { return net && !net->is_clock() && !net->is_pdn() && !isIoPadDirectNet(net) && !preserveFixedRouting(*net); };
   auto pushInactivePin = [&](idb::IdbPin* pin, bool is_macro) {
     if (pin == nullptr) {
       return;
@@ -764,6 +998,9 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
 
   // FastEGR estimates aggregate track supply, including occupied signal tracks.
   const auto pushFixed = [&](auto* wires) {
+    if (!wires) {
+      return;
+    }
     for (auto* wire : wires->get_wire_list()) {
       if (!wire) {
         continue;
@@ -808,7 +1045,10 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     size_t pin_count = 0;
     for (auto* net : signals) {
       if (routeSignal(net)) {
-        pin_count += static_cast<size_t>(countNetPins(net));
+        const int32_t np = countNetPins(net);
+        if (np >= 2) {
+          pin_count += static_cast<size_t>(np);
+        }
       }
     }
     if (pin_count > INT32_MAX || instances.size() > INT32_MAX || signals.size() >= INT32_MAX) {
@@ -819,23 +1059,99 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
     netlist.pin_x.reserve(pin_count);
     netlist.pin_y.reserve(pin_count);
   }
+  struct MasterActiveFlags
+  {
+    bool has_active_obs = true;
+    bool has_active_pin = true;
+  };
+  std::unordered_map<idb::IdbCellMaster*, MasterActiveFlags> master_active_cache;
+  idb::IdbCellMaster* last_master = nullptr;
+  MasterActiveFlags last_master_flags{true, true};
+  auto queryMasterActive = [&](idb::IdbCellMaster* master) -> MasterActiveFlags {
+    if (master == nullptr) {
+      return {true, true};
+    }
+    if (master == last_master) {
+      return last_master_flags;
+    }
+    auto it = master_active_cache.find(master);
+    if (it != master_active_cache.end()) {
+      last_master = master;
+      last_master_flags = it->second;
+      return it->second;
+    }
+    MasterActiveFlags fl{false, false};
+    for (auto* obs : master->get_obs_list()) {
+      if (obs == nullptr) {
+        continue;
+      }
+      for (auto* obs_layer : obs->get_obs_layer_list()) {
+        if (obs_layer != nullptr && obs_layer->get_shape() != nullptr && layer_id_map.find(obs_layer->get_shape()->get_layer()) != layer_id_map.end()) {
+          fl.has_active_obs = true;
+          break;
+        }
+      }
+      if (fl.has_active_obs) {
+        break;
+      }
+    }
+    for (auto* term : master->get_term_list()) {
+      if (term == nullptr) {
+        continue;
+      }
+      for (auto* port : term->get_port_list()) {
+        if (port == nullptr) {
+          continue;
+        }
+        if (!port->get_via_list().empty()) {
+          fl.has_active_pin = true;
+          break;
+        }
+        for (auto* shape : port->get_layer_shape()) {
+          if (shape != nullptr && layer_id_map.find(shape->get_layer()) != layer_id_map.end()) {
+            fl.has_active_pin = true;
+            break;
+          }
+        }
+        if (fl.has_active_pin) {
+          break;
+        }
+      }
+      if (fl.has_active_pin) {
+        break;
+      }
+    }
+    master_active_cache.emplace(master, fl);
+    last_master = master;
+    last_master_flags = fl;
+    return fl;
+  };
+
   for (auto* inst : instances) {
     if (inst == nullptr) {
       throw std::invalid_argument("Missing IDB instance");
     }
-    const bool is_macro = inst->get_cell_master() != nullptr && inst->get_cell_master()->is_block();
-    if (is_macro || inst->is_fixed() || inst->is_cover()) {
-      for (auto* shape : inst->get_obs_box_list()) {
-        pushShape(shape, is_macro);
+    auto* master = inst->get_cell_master();
+    const bool is_macro = master != nullptr && master->is_block();
+    const bool is_io_cell = master != nullptr && master->is_io_cell();
+    const bool is_static = inst->is_fixed() || inst->is_cover() || (inst->is_placed() && (is_macro || is_io_cell));
+    if (is_static) {
+      const MasterActiveFlags fl = queryMasterActive(master);
+      if (fl.has_active_obs) {
+        for (auto* shape : inst->get_obs_box_list()) {
+          pushShape(shape, is_macro);
+        }
       }
-      if (auto* pin_list = inst->get_pin_list()) {
-        for (auto* pin : pin_list->get_pin_list()) {
-          pushInactivePin(pin, is_macro);
+      if (fl.has_active_pin) {
+        if (auto* pin_list = inst->get_pin_list()) {
+          for (auto* pin : pin_list->get_pin_list()) {
+            pushInactivePin(pin, is_macro);
+          }
         }
       }
     }
     if (config.build_netlist_from_idb) {
-      netlist.node_movable.push_back(static_cast<uint8_t>(!is_macro && !inst->is_fixed() && !inst->is_cover()));
+      netlist.node_movable.push_back(static_cast<uint8_t>(!is_static));
       instance_node_map[inst] = static_cast<int32_t>(netlist.node_x.size());
       auto* pos = inst->get_coordinate();
       if (pos == nullptr) {
@@ -862,11 +1178,15 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
   }
   if (config.build_netlist_from_idb) {
     for (auto* net : signals) {
-      if (routeSignal(net)) {
+      if (routeSignal(net) && countNetPins(net) >= 2) {
+        const size_t pin_start = netlist.pin_node.size();
         for (auto* pin_list : {net->get_instance_pin_list(), net->get_io_pins()}) {
           if (pin_list != nullptr) {
             for (auto* pin : pin_list->get_pin_list()) {
-              auto* coord = pin ? pin->get_average_coordinate() : nullptr;
+              if (!isPhysicalPin(pin)) {
+                continue;
+              }
+              auto* coord = pin->get_average_coordinate();
               if (coord == nullptr) {
                 continue;
               }
@@ -878,6 +1198,11 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
             }
           }
         }
+        if (netlist.pin_node.size() - pin_start < 2) {
+          netlist.pin_node.resize(pin_start);
+          netlist.pin_x.resize(pin_start);
+          netlist.pin_y.resize(pin_start);
+        }
       }
       netlist.offsets.push_back(static_cast<int32_t>(netlist.pin_node.size()));
     }
@@ -886,12 +1211,15 @@ void FastEgrSupplyBuilder::readIdb(FastEgrInitConfig& config, std::vector<FastEg
 
 // ======================== FastEgrFluteManager ========================
 
-void FastEgrFluteManager::build(FastEgrResult& result, const FastEgrNetlist& netlist, const float* node_x, const float* node_y, int32_t degree_limit,
-                                int32_t accuracy, int32_t num_threads)
+void FastEgrFluteManager::build(FastEgrResult& result, const FastEgrNetlist& netlist, const float* node_x, const float* node_y,
+                                const std::vector<uint8_t>& ignored_nets, int32_t accuracy, int32_t num_threads)
 {
   num_threads = std::max(1, num_threads);
   const int32_t num_pins = static_cast<int32_t>(netlist.pin_node.size());
-  const int32_t num_nets = static_cast<int32_t>(netlist.offsets.size()) - 1;
+  const int32_t num_nets = netlist.offsets.empty() ? 0 : static_cast<int32_t>(netlist.offsets.size()) - 1;
+  if (!ignored_nets.empty() && ignored_nets.size() != static_cast<size_t>(num_nets)) {
+    throw std::invalid_argument("Invalid ignored net mask size");
+  }
   result.steiner_x.resize(num_pins);
   result.steiner_y.resize(num_pins);
   std::atomic<bool> nonfinite{false};
@@ -909,11 +1237,11 @@ void FastEgrFluteManager::build(FastEgrResult& result, const FastEgrNetlist& net
   if (nonfinite.load(std::memory_order_relaxed)) {
     throw std::invalid_argument("Nonfinite pin position");
   }
-  buildFluteTrees(result, netlist.offsets.data(), nullptr, num_nets, {}, degree_limit, accuracy, num_threads);
+  buildFluteTrees(result, netlist.offsets.data(), nullptr, num_nets, ignored_nets, accuracy, num_threads);
 }
 
 void FastEgrFluteManager::buildFromPins(FastEgrResult& result, const FastEgrExternalPinNetlistInput& pin_netlist, const std::vector<uint8_t>& ignored_nets,
-                                        int32_t degree_limit, int32_t accuracy, int32_t num_threads)
+                                        int32_t accuracy, int32_t num_threads)
 {
   if (pin_netlist.num_pins < 0 || pin_netlist.num_net2pin < 0 || pin_netlist.num_nets < 0 || pin_netlist.flat_net2pin_start == nullptr
       || (pin_netlist.num_net2pin > 0 && pin_netlist.flat_net2pin == nullptr)
@@ -940,7 +1268,7 @@ void FastEgrFluteManager::buildFromPins(FastEgrResult& result, const FastEgrExte
   result.steiner_y.resize(pin_netlist.num_pins);
   std::copy_n(pin_netlist.pin_x, pin_netlist.num_pins, result.steiner_x.begin());
   std::copy_n(pin_netlist.pin_y, pin_netlist.num_pins, result.steiner_y.begin());
-  buildFluteTrees(result, starts, pin_netlist.flat_net2pin, pin_netlist.num_nets, ignored_nets, degree_limit, accuracy, num_threads);
+  buildFluteTrees(result, starts, pin_netlist.flat_net2pin, pin_netlist.num_nets, ignored_nets, accuracy, num_threads);
 }
 
 // ======================== FastEgrSession Helpers ========================
@@ -2270,7 +2598,8 @@ void FastEgrSession::resetHistory()
 FastEgrSession::~FastEgrSession() = default;
 
 FastEgrResult FastEgrSession::refresh(const float* node_x, const float* node_y, int32_t num_nodes, const FastEgrExternalSteinerInput* ext_steiner,
-                                      const FastEgrRefreshConfig& config, const FastEgrExternalPinNetlistInput* pin_netlist)
+                                      const FastEgrRefreshConfig& config, const FastEgrExternalPinNetlistInput* pin_netlist, const int32_t* ignored_net_ids,
+                                      int32_t num_ignored_nets)
 {
   std::lock_guard lock(_mutex);
   RefreshContext ctx(_grid, config, _supply, *_work);
@@ -2278,6 +2607,8 @@ FastEgrResult FastEgrSession::refresh(const float* node_x, const float* node_y, 
 
   validateRefreshConfig(config);
   require((node_x == nullptr) == (node_y == nullptr) && num_nodes >= 0 && (node_x != nullptr || num_nodes == 0), "Invalid node arrays");
+  require(num_ignored_nets >= 0 && (num_ignored_nets == 0 || ignored_net_ids != nullptr), "Invalid ignored nets");
+  require(num_ignored_nets == 0 || (ext_steiner == nullptr && pin_netlist == nullptr), "Conflicting ignored net inputs");
   if (num_nodes == 0) {
     node_x = nullptr;
     node_y = nullptr;
@@ -2313,7 +2644,7 @@ FastEgrResult FastEgrSession::refresh(const float* node_x, const float* node_y, 
       }
     }
     const double flute_begin = omp_get_wtime();
-    FastEgrFluteManager::buildFromPins(ctx.result, nl, ctx.ignored, config.ignore_net_degree, config.flute_accuracy, _threads);
+    FastEgrFluteManager::buildFromPins(ctx.result, nl, ctx.ignored, config.flute_accuracy, _threads);
     ctx.pin_topo_ms = (omp_get_wtime() - flute_begin) * 1000.0;
     ctx.topo_view = {
         ctx.result.steiner_x.data(), ctx.result.steiner_y.data(),   static_cast<int32_t>(ctx.result.steiner_x.size()), ctx.result.edge_from.data(),
@@ -2406,11 +2737,22 @@ FastEgrResult FastEgrSession::refresh(const float* node_x, const float* node_y, 
       }
     }
   }
+  if (pin_netlist == nullptr && ext_steiner == nullptr) {
+    const int32_t num_internal_nets = _nets.offsets.empty() ? 0 : static_cast<int32_t>(_nets.offsets.size()) - 1;
+    ctx.ignored.assign(num_internal_nets, 0);
+    for (int32_t i = 0; i < num_ignored_nets; ++i) {
+      const int32_t net_id = ignored_net_ids[i];
+      require(net_id >= 0, "Negative ignored net");
+      if (net_id < num_internal_nets) {
+        ctx.ignored[net_id] = 1;
+      }
+    }
+  }
   ctx.use_internal = pin_netlist == nullptr && (internal || (node_x == nullptr && ctx.ext == nullptr));
 
   computeMovablePinUsage(ctx);
   if (ctx.ext == nullptr) {
-    FastEgrFluteManager::build(ctx.result, _nets, ctx.pos_x, ctx.pos_y, config.ignore_net_degree, config.flute_accuracy, _threads);
+    FastEgrFluteManager::build(ctx.result, _nets, ctx.pos_x, ctx.pos_y, ctx.ignored, config.flute_accuracy, _threads);
     ctx.topo_view = {
         ctx.result.steiner_x.data(),
         ctx.result.steiner_y.data(),
@@ -2422,7 +2764,6 @@ FastEgrResult FastEgrSession::refresh(const float* node_x, const float* node_y, 
         static_cast<int32_t>(_nets.pin_node.size()),
     };
     ctx.ext = &ctx.topo_view;
-    ctx.ignored.resize(_nets.offsets.size() - 1);
   }
   buildNetEdgesAndStraights(ctx);
   solveEquilibrium(ctx);
@@ -2494,12 +2835,21 @@ void FastEgrSession::computeMovablePinUsage(RefreshContext& ctx)
 {
   const FastEgrRefreshConfig& config = ctx.config;
   FastEgrResult& result = ctx.result;
-  if (ctx.use_internal && ctx.ext != nullptr && ctx.ext->num_ignored_nets > 0) {
-    ctx.active_pin.assign(_nets.pin_node.size(), 1);
-    for (int32_t i = 0; i < ctx.ext->num_ignored_nets; ++i) {
-      const int32_t net_id = ctx.ext->ignored_net_ids[i];
-      if (static_cast<size_t>(net_id) + 1 < _nets.offsets.size()) {
-        std::fill(ctx.active_pin.begin() + _nets.offsets[net_id], ctx.active_pin.begin() + _nets.offsets[net_id + 1], 0);
+  if (ctx.use_internal) {
+    if (ctx.ext != nullptr && ctx.ext->num_ignored_nets > 0) {
+      ctx.active_pin.assign(_nets.pin_node.size(), 1);
+      for (int32_t i = 0; i < ctx.ext->num_ignored_nets; ++i) {
+        const int32_t net_id = ctx.ext->ignored_net_ids[i];
+        if (static_cast<size_t>(net_id) + 1 < _nets.offsets.size()) {
+          std::fill(ctx.active_pin.begin() + _nets.offsets[net_id], ctx.active_pin.begin() + _nets.offsets[net_id + 1], 0);
+        }
+      }
+    } else if (ctx.ext == nullptr && std::any_of(ctx.ignored.begin(), ctx.ignored.end(), [](uint8_t flag) { return flag != 0; })) {
+      ctx.active_pin.assign(_nets.pin_node.size(), 1);
+      for (size_t net_id = 0; net_id < ctx.ignored.size(); ++net_id) {
+        if (ctx.ignored[net_id] != 0) {
+          std::fill(ctx.active_pin.begin() + _nets.offsets[net_id], ctx.active_pin.begin() + _nets.offsets[net_id + 1], 0);
+        }
       }
     }
   }
