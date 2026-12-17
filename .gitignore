@@ -109,6 +109,7 @@ test
 test/**
 !test/eccdb_python/
 !test/eccdb_python/test_eccdb_thread_options.py
+!test/eccdb_python/test_placement_usage.py
 !test/conftest.py
 !test/native_scenarios.py
 !test/native/
