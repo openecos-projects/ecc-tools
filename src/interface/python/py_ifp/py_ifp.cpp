@@ -37,6 +37,12 @@ bool run_simple_fp()
   return true;
 }
 
+bool run_macro_placement()
+{
+  FPI.runMacroPlacement();
+  return true;
+}
+
 bool run_fp()
 {
   FPI.runFP();

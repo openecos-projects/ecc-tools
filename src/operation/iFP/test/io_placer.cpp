@@ -394,12 +394,20 @@ bool testSignalPins(const std::string& directory)
 
 int main(int argc, char* argv[])
 {
-  if (argc != 2) {
+  if (argc > 2) {
     return EXIT_FAILURE;
   }
   setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
-  const auto directory = std::filesystem::absolute(argv[1]).string();
-  std::filesystem::create_directories(directory);
+  std::string directory;
+  if (argc == 2) {
+    directory = std::filesystem::absolute(argv[1]).string();
+    std::filesystem::create_directories(directory);
+  } else {
+    directory = (std::filesystem::temp_directory_path() / "ifp-io-placer-XXXXXX").string();
+    if (!mkdtemp(directory.data())) {
+      return EXIT_FAILURE;
+    }
+  }
   ifp::DataManager::initInst();
   bool passed = ifp::testDeepPadCorners(directory);
   passed = ifp::testLargeFillerClosure(directory) && passed;
@@ -409,5 +417,8 @@ int main(int argc, char* argv[])
   ifp::DataManager::destroyInst();
   ifp::Utility::destroyInst();
   ifp::Logger::destroyInst();
+  if (argc == 1) {
+    std::filesystem::remove_all(directory);
+  }
   return passed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

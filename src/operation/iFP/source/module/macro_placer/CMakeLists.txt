@@ -6,8 +6,16 @@ else()
     set(CMAKE_BUILD_TYPE "Release")
 endif()
 
+find_package(Eigen3 REQUIRED NO_MODULE)
+
 add_library(ifp_macro_placer
     ${IFP_MODULE}/macro_placer/MacroPlacer.cpp
+    ${IFP_MODULE}/macro_placer/AdaptiveHalo.cpp
+    ${IFP_MODULE}/macro_placer/AnalyticalPrior.cpp
+    ${IFP_MODULE}/macro_placer/CornerGroups.cpp
+    ${IFP_MODULE}/macro_placer/SlotOptimization.cpp
+    ${IFP_MODULE}/macro_placer/ArrayPerimeter.cpp
+    ${IFP_MODULE}/macro_placer/ArrayWalls.cpp
 )
 
 target_link_libraries(ifp_macro_placer
@@ -15,6 +23,7 @@ target_link_libraries(ifp_macro_placer
     ifp_data_manager
     ifp_module
     ifp_toolkit
+    PRIVATE Eigen3::Eigen
 )
 
 target_include_directories(ifp_macro_placer
