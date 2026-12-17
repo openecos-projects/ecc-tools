@@ -42,6 +42,7 @@
 #include "data_manager/io/Wrapper.hh"
 #include "data_manager/spatial/Point.hh"
 #include "gtest/gtest.h"
+#include "module/synthesis/GatedBranchBalance.hh"
 #include "module/synthesis/realization/ClockTreeRealization.hh"
 #include "module/synthesis/topology/SourceTrunkStage.hh"
 #include "module/synthesis/topology/Topology.hh"
@@ -141,6 +142,32 @@ auto BuildTopologyForRootNet(icts::Net& root_net) -> icts::Topology::Build
           .log_context = {},
       },
       icts::Topology::Config{});
+}
+
+TEST(GatedBranchSearchTest, RevisitsIntermediateDepthAfterAnAcceptedOvershoot)
+{
+  icts::GatedBranchSearch search(30, 0.53, 0.08);
+  EXPECT_EQ(search.nextDepth(), 1);
+  EXPECT_TRUE(search.observe(0.49, true, false));
+  EXPECT_EQ(search.nextDepth(), 10);
+  EXPECT_TRUE(search.observe(0.14, true, true));
+  EXPECT_EQ(search.nextDepth(), 5);
+  EXPECT_FALSE(search.observe(0.23, true, false));
+  EXPECT_GT(search.nextDepth(), 5);
+  EXPECT_LT(search.nextDepth(), 10);
+  EXPECT_TRUE(search.observe(0.07, true, false));
+  EXPECT_EQ(search.nextDepth(), 0);
+}
+
+TEST(GatedBranchSearchTest, RejectsUnsafeOrNegligibleImprovement)
+{
+  icts::GatedBranchSearch unsafe(10, 0.50, 0.08);
+  EXPECT_FALSE(unsafe.observe(0.05, false, false));
+  EXPECT_EQ(unsafe.nextDepth(), 0);
+  icts::GatedBranchSearch noise(10, 0.50, 0.08);
+  EXPECT_FALSE(noise.observe(0.4999, true, false));
+  EXPECT_EQ(noise.nextDepth(), 0);
+  EXPECT_EQ(icts::GatedBranchSearch(0, 0.50, 0.08).nextDepth(), 0);
 }
 
 TEST(TopologyTest, RootNetWithNullDriverFailsWithoutInsertedObjects)

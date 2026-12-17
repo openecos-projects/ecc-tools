@@ -20,5 +20,22 @@ namespace icts {
 class DataManager;
 class Design;
 class ClockLayout;
+// The best accepted depth and the last under-compensated depth can differ.
+class GatedBranchSearch
+{
+ public:
+  GatedBranchSearch(int limit, double initial, double target);
+  auto nextDepth() const -> int { return _depth; }
+  auto observe(double skew, bool safe, bool overshot) -> bool;
+
+ private:
+  int _depth = 1;
+  int _lower = 0;
+  int _upper;
+  double _lower_skew;
+  double _best;
+  double _target;
+};
+
 auto balanceGatedBranches(DataManager& dm, std::unique_ptr<Design>& design, ClockLayout& layout) -> void;
 }  // namespace icts

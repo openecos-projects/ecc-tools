@@ -105,6 +105,46 @@ auto sinkNames(const DataManager::ClockPreview& preview) -> Names
 }
 }  // namespace
 
+GatedBranchSearch::GatedBranchSearch(int limit, double initial, double target)
+    : _upper(std::min(limit, 10) + 1), _lower_skew(initial), _best(initial), _target(target)
+{
+  if (limit < 1) {
+    _depth = 0;
+  }
+}
+
+auto GatedBranchSearch::observe(double skew, bool safe, bool overshot) -> bool
+{
+  // Do not buy another level of buffers for sub-picosecond extraction noise.
+  constexpr double kMinGainNs = 0.001;
+  const bool accept = safe && (skew <= _target || _best - skew >= kMinGainNs);
+  if (accept) {
+    _best = skew;
+    if (skew <= _target) {
+      _depth = 0;
+      return true;
+    }
+  }
+  if (!safe || overshot || _lower_skew - skew < kMinGainNs) {
+    _upper = _depth;
+    _depth = (_lower + _upper) / 2;
+  } else {
+    // An early midpoint may be worse than an accepted overshoot. It is still
+    // a lower bound. Estimate incremental delay from two early measurements.
+    const double gain = (_lower_skew - skew) / (_depth - _lower);
+    _lower_skew = skew;
+    _lower = _depth;
+    if (_upper > _lower + 1) {
+      const double estimate = std::ceil((skew - _target) / gain);
+      _depth = _lower + static_cast<int>(std::clamp(estimate, 1.0, static_cast<double>(_upper - _lower - 1)));
+    }
+  }
+  if (_depth <= _lower || _depth >= _upper) {
+    _depth = 0;
+  }
+  return accept;
+}
+
 auto balanceGatedBranches(DataManager& dm, std::unique_ptr<Design>& design, ClockLayout& layout) -> void
 {
   const auto clocks = design->get_clocks();
@@ -154,16 +194,12 @@ auto balanceGatedBranches(DataManager& dm, std::unique_ptr<Design>& design, Cloc
     return;
   }
   // One measured stage estimates delay. Bound both the search and the extra cell budget.
-  constexpr int kMaxStages = 10;
   constexpr int kMaxTrials = 5;
-  const int limit = static_cast<int>(std::min<std::size_t>(kMaxStages, leaves.count / (2 * branches.size())));
-  int depth = 1;
-  int lower = 0;
-  int upper = limit + 1;
-  double best = leaves.skew();
+  GatedBranchSearch search(static_cast<int>(leaves.count / (2 * branches.size())), leaves.skew(), target);
   std::unique_ptr<Design> selected;
   ClockLayout selected_layout;
-  for (int trial = 0; trial < kMaxTrials && depth > lower && depth < upper; ++trial) {
+  for (int trial = 0; trial < kMaxTrials && search.nextDepth() > 0; ++trial) {
+    const int depth = search.nextDepth();
     auto candidate = design->clone();
     auto routing = layout;
     if (!candidate || !insertStages(dm, *candidate, routing, branches, depth)) {
@@ -178,34 +214,11 @@ auto balanceGatedBranches(DataManager& dm, std::unique_ptr<Design>& design, Cloc
     CTSLOG.info(Loc::current(), "CTS mixed gate trial branches=", branches.size(), " stages=", depth, " leaf_skew_ns=", measured.skew(),
                 " initial_ns=", leaves.skew(), " safe=", safe, " gating_checks=", preview->gating_checks, " setup_ns=", preview->timing.setup_wns_ns,
                 " hold_ns=", preview->timing.hold_wns_ns, ".");
-    // Do not buy another level of buffers for sub-picosecond extraction noise.
-    constexpr double kMinGainNs = 0.001;
     const bool overshot = std::ranges::all_of(preview->arrivals,
                                               [&](const auto& sink) { return !direct.contains(sink.sink_name) || sink.arrival_ns > earliest_other + target; });
-    if (safe && (measured.skew() <= target || best - measured.skew() >= kMinGainNs)) {
+    if (search.observe(measured.skew(), safe, overshot)) {
       selected = std::move(candidate);
       selected_layout = std::move(routing);
-      // The first stage unloads the shared feeder. Subsequent stages only add
-      // buffer delay, so update the estimate from the last measured increment.
-      const double gain = (best - measured.skew()) / (depth - lower);
-      best = measured.skew();
-      if (best <= target) {
-        break;
-      }
-      if (overshot) {
-        upper = depth;
-        depth = (lower + upper) / 2;
-        continue;
-      }
-      lower = depth;
-      if (lower + 1 >= upper) {
-        break;
-      }
-      const double estimate = std::ceil((best - target) / gain);
-      depth = lower + static_cast<int>(std::clamp(estimate, 1.0, static_cast<double>(upper - lower - 1)));
-    } else {
-      upper = depth;
-      depth = (lower + upper) / 2;
     }
   }
   if (selected) {
