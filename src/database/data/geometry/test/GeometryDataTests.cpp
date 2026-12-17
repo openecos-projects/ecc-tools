@@ -255,10 +255,61 @@ void test_geometry_store_local_names_do_not_pollute_owner_name_queries()
   const ShapeId via_shape = store.add_rect(12, Rect32{0, 0, 4, 4}, via_owner);
 
   assert(local_name_id == 1);
+  assert(store.add_local_name("") == 0);
+  assert(store.add_local_name("via:VIA12") == local_name_id);
   assert(store.name_records().size() == 1);
   assert(store.name_payloads().size() == 9);
   assert(store.owner_of(via_shape).name_id == local_name_id);
   assert(store.query_owner_name("via:VIA12").empty());
+}
+
+void test_geometry_name_interning_and_legacy_ids()
+{
+  GeometryStore store;
+  store.add_owner_name(OwnerType::kVia, 99, "shared");
+  store.add_owner_name(OwnerType::kVia, 99, "shared");
+  assert(store.add_local_name("shared") == 2);
+  store.add_owner_name(OwnerType::kVia, 7, "shared");
+  assert(store.name_records().size() == 3);
+  assert(store.name_records()[0].owner_id == 99 && store.name_records()[2].owner_id == 7);
+  assert(store.name_payloads().size() == 6);
+  for (const auto& record : store.name_records()) {
+    assert(record.name_offset == 0 && record.name_size == 6);
+  }
+  for (int i = 0; i < 2000; ++i)
+    store.add_local_name("long local name " + std::to_string(i));
+  assert(store.add_local_name("shared") == 2);
+
+  store.clear();
+  assert(store.add_local_name("shared") == 1 && store.name_payloads().size() == 6);
+  store.add_owner_name(OwnerType::kVia, 99, "shared");
+  assert(store.name_payloads().size() == 6);
+  assert(store.add_local_name("only") == 3);
+
+  // A legacy duplicate can still be referenced by its original one-based ID.
+  std::vector<GeometryNameRecord> names(store.name_records().begin(), store.name_records().end());
+  names.push_back(names.front());
+  names.back().name_offset = 10;
+  names.back().reserved_padding0 = 0xffffffff;
+  std::vector<std::byte> bytes(store.name_payloads().begin(), store.name_payloads().end());
+  bytes.insert(bytes.end(), store.name_payloads().begin(), store.name_payloads().begin() + 6);
+  OwnerRef via{OwnerType::kVia};
+  via.owner_id = 99;
+  via.name_id = 4;
+  const auto id = store.add_rect(1, {0, 0, 1, 1}, via);
+  store.add_rect(1, {0, 0, 1, 1}, OwnerRef{});
+  GeometryStore loaded;
+  assert(loaded.replace_snapshot({store.records().begin(), store.records().end()}, {store.owners().begin(), store.owners().end()},
+                                 {store.payloads().begin(), store.payloads().end()}, names, bytes));
+  assert(loaded.owner_of(id).name_id == 4);
+  assert(loaded.name_records()[3].name_offset == 10 && loaded.name_records()[3].reserved_padding0 == 0);
+  assert(loaded.add_local_name("shared") == 1 && loaded.add_local_name("only") == 3);
+  assert(loaded.name_records().size() == 4);
+  assert(loaded.query_owner_name("only").empty());
+  assert(loaded.query_owner_name("shared") == std::vector<ShapeId>{id});
+  loaded.add_owner_name(OwnerType::kVia, 7, "shared");
+  assert(loaded.name_records().back().name_offset == 0);
+  assert(loaded.name_payloads().size() == bytes.size());
 }
 
 void test_geometry_store_counts_alive_shapes_by_owner_type_and_layer()
@@ -952,6 +1003,7 @@ int main()
   test_geometry_store_queries_alive_shapes_by_owner();
   test_geometry_store_queries_alive_shapes_by_owner_name();
   test_geometry_store_local_names_do_not_pollute_owner_name_queries();
+  test_geometry_name_interning_and_legacy_ids();
   test_geometry_store_counts_alive_shapes_by_owner_type_and_layer();
   test_owner_type_label_includes_instance_halo();
   test_geometry_spatial_index_returns_unique_layer_candidates();

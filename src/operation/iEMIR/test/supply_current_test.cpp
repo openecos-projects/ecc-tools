@@ -64,8 +64,9 @@ class SupplyFileTest : public testing::Test
   const std::string header = "instance_name\tvoltage_v\tinternal_power_w\tswitching_power_w\tleakage_power_w\ttotal_power_w\taverage_current_a";
   void SetUp() override
   {
-    char pattern[] = "/tmp/iemir-supply-XXXXXX";
-    directory = mkdtemp(pattern);
+    auto pattern = (std::filesystem::temp_directory_path() / "iemir-supply-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    directory = pattern;
   }
   void TearDown() override { std::filesystem::remove_all(directory); }
   auto read(const std::string& data, bool v2 = true)

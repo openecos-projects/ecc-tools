@@ -43,6 +43,7 @@ bool saveNetList(const std::filesystem::path& netlist_path, std::set<std::string
                  bool is_add_space_for_escape_name = false);
 bool saveGDSII(const std::filesystem::path& gds_name, const std::filesystem::path& layer_map_path);
 bool saveJson(const std::filesystem::path& path);
+bool exportGeometryDrcDisplay(const std::filesystem::path& output_path);
 bool saveGeometrySnapshot(const std::filesystem::path& output_dir, bool include_drc = false,
                           const std::optional<std::filesystem::path>& thumbnail_path = std::nullopt,
                           const std::optional<std::string>& clock_tree_stage = std::nullopt,

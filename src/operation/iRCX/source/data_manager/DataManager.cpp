@@ -271,6 +271,8 @@ void DataManager::printConfig()
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.thread_number);
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "output_directory_path");
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.output_directory_path);
+  RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "compress_spef");
+  RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.compress_spef);
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "report_geometry");
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(2), _config.report_geometry);
   RCXLOG.info(Loc::current(), RCXUTIL.getSpaceByTabNum(1), "mapping_file_path");

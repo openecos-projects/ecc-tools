@@ -15,6 +15,7 @@ add_library(iemir_data_manager
 target_link_libraries(iemir_data_manager
     PUBLIC
     iemir_toolkit
+    PRIVATE ecc_gzip
 )
 
 target_include_directories(iemir_data_manager

@@ -17,8 +17,11 @@
 #include "SPEFWriter.hpp"
 
 #include <algorithm>
+#include <fstream>
+#include <stdexcept>
 
 #include "GeometryDisplayWriter.h"
+#include "GzipStream.h"
 #include "ReplayCapture.h"
 #include "SPEFSanitizer.hpp"
 #include "Utility.hpp"
@@ -143,35 +146,48 @@ void SPEFWriter::writeSPEF(SWModel& sw_model, SPEFNameMap& spef_name_map, int32_
 {
   Database& database = RCXDM.getDatabase();
   CornerData& corner_data = database.get_corner_data_list()[corner_idx];
-  std::filesystem::path spef_file_path = std::filesystem::path(RCXDM.getConfig().sw_temp_directory_path)
-                                         / RCXUTIL.getString(database.get_design_name(), "_", corner_data.get_corner_name(), ".spef");
-  std::ofstream* spef_file_stream = RCXUTIL.getOutputFileStream(spef_file_path.string());
-  if (!spef_file_stream->is_open()) {
-    RCXUTIL.closeFileStream(spef_file_stream);
-    return;
-  }
+  const auto& config = RCXDM.getConfig();
+  const std::string stem = RCXUTIL.getString(database.get_design_name(), "_", corner_data.get_corner_name());
+  const std::filesystem::path directory(config.sw_temp_directory_path);
+  const auto spef_file_path = directory / (stem + (config.compress_spef ? ".spef.gz" : ".spef"));
 
   buildNetCouplingRefList(sw_model, corner_idx);
   buildReportLayerList(sw_model);
-  writeHeader(*spef_file_stream, corner_idx);
-  writeNameMap(*spef_file_stream, spef_name_map);
-  writePortList(*spef_file_stream, spef_name_map);
-  writeLayerMap(sw_model, *spef_file_stream);
   using Display = ecc::geometry::GeometryDisplayWriter;
   std::unique_ptr<Display> display;
-  ecc::replay::guarded([&] {
-    auto display_path = spef_file_path;
-    display_path.replace_extension(".gdisplay");
-    display = std::make_unique<Display>(display_path,
-                                        nlohmann::json{{"kind", "rcx"},
-                                                       {"key", "rcx:" + display_path.stem().string()},
-                                                       {"label", spef_file_path.stem().string() + " · SPEF extraction"},
-                                                       {"corner", corner_data.get_corner_name()},
-                                                       {"unit", "fF"}},
-                                        Display::Encoding::kRecords);
-  });
-  writeDNetList(display, sw_model, *spef_file_stream, spef_name_map, corner_idx);
-  RCXUTIL.closeFileStream(spef_file_stream);
+  auto write_stream = [&](std::ostream& stream) {
+    if (!stream)
+      throw std::runtime_error("Cannot open SPEF output: " + spef_file_path.string());
+    writeHeader(stream, corner_idx);
+    writeNameMap(stream, spef_name_map);
+    writePortList(stream, spef_name_map);
+    writeLayerMap(sw_model, stream);
+    ecc::replay::guarded([&] {
+      display = std::make_unique<Display>(directory / (stem + ".gdisplay"),
+                                          nlohmann::json{{"kind", "rcx"},
+                                                         {"key", "rcx:" + stem},
+                                                         {"label", stem + " · SPEF extraction"},
+                                                         {"corner", corner_data.get_corner_name()},
+                                                         {"unit", "fF"}},
+                                          Display::Encoding::kRecords);
+    });
+    writeDNetList(display, sw_model, stream, spef_name_map, corner_idx);
+  };
+
+  bool published;
+  if (config.compress_spef) {
+    ecc::GzipOutputStream stream(spef_file_path);
+    write_stream(stream);
+    published = stream.finish();
+  } else {
+    ecc::AtomicOutputPath output(spef_file_path);
+    std::ofstream stream(output.temporary());
+    write_stream(stream);
+    stream.close();
+    published = stream.good() && output.publish();
+  }
+  if (!published)
+    throw std::runtime_error("Failed to publish SPEF: " + spef_file_path.string());
   if (display)
     ecc::replay::guarded([&] { display->finish(); });
   RCXLOG.info(Loc::current(), "Wrote SPEF: ", spef_file_path.string());
@@ -245,7 +261,7 @@ void SPEFWriter::buildReportLayerList(SWModel& sw_model)
   }
 }
 
-void SPEFWriter::writeHeader(std::ofstream& spef_file_stream, int32_t corner_idx)
+void SPEFWriter::writeHeader(std::ostream& spef_file_stream, int32_t corner_idx)
 {
   CornerData& corner_data = RCXDM.getDatabase().get_corner_data_list()[corner_idx];
   std::time_t current_time = std::time(nullptr);
@@ -275,7 +291,7 @@ void SPEFWriter::writeHeader(std::ofstream& spef_file_stream, int32_t corner_idx
   }
 }
 
-void SPEFWriter::writeNameMap(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map)
+void SPEFWriter::writeNameMap(std::ostream& spef_file_stream, SPEFNameMap& spef_name_map)
 {
   // IEEE 1481-1998 requires at least one entry in *NAME_MAP; omit when empty.
   if (spef_name_map.empty()) {
@@ -293,7 +309,7 @@ void SPEFWriter::writeNameMap(std::ofstream& spef_file_stream, SPEFNameMap& spef
   }
 }
 
-void SPEFWriter::writePortList(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map)
+void SPEFWriter::writePortList(std::ostream& spef_file_stream, SPEFNameMap& spef_name_map)
 {
   // IEEE 1481-1998 requires *PORTS to contain at least one port entry.
   if (!spef_name_map.hasPorts()) {
@@ -321,7 +337,7 @@ char SPEFWriter::getSPEFDirection(Direction direction)
   }
 }
 
-void SPEFWriter::writeLayerMap(SWModel& sw_model, std::ofstream& spef_file_stream)
+void SPEFWriter::writeLayerMap(SWModel& sw_model, std::ostream& spef_file_stream)
 {
   if (!RCXDM.getConfig().report_geometry) {
     return;
@@ -337,7 +353,7 @@ void SPEFWriter::writeLayerMap(SWModel& sw_model, std::ofstream& spef_file_strea
   }
 }
 
-void SPEFWriter::writeDNetList(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
+void SPEFWriter::writeDNetList(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map,
                                int32_t corner_idx)
 {
   int32_t net_num = RCXDM.getDatabase().get_layout_data().get_regular_net_num();
@@ -346,7 +362,7 @@ void SPEFWriter::writeDNetList(std::unique_ptr<ecc::geometry::GeometryDisplayWri
   }
 }
 
-void SPEFWriter::writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
+void SPEFWriter::writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map,
                            int32_t corner_idx, int32_t net_idx)
 {
   Database& database = RCXDM.getDatabase();
@@ -428,7 +444,7 @@ SPEFWriter::NetCapacitanceSummary SPEFWriter::collectNetCapacitances(SWModel& sw
   return summary;
 }
 
-void SPEFWriter::writeConnSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, Net& net, std::span<TopoNode> node_list,
+void SPEFWriter::writeConnSection(SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map, Net& net, std::span<TopoNode> node_list,
                                   double micron_per_dbu)
 {
   // IEEE 1481-1998 requires *CONN to contain at least one *P or *I connection; omit *CONN on pinless nets.
@@ -476,7 +492,7 @@ void SPEFWriter::writeConnSection(SWModel& sw_model, std::ofstream& spef_file_st
   }
 }
 
-void SPEFWriter::writeCapSection(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, std::span<TopoNode> node_list,
+void SPEFWriter::writeCapSection(std::ostream& spef_file_stream, SPEFNameMap& spef_name_map, std::span<TopoNode> node_list,
                                  const NetCapacitanceSummary& capacitances)
 {
   int32_t capacitance_idx = 1;
@@ -502,7 +518,7 @@ void SPEFWriter::writeCapSection(std::ofstream& spef_file_stream, SPEFNameMap& s
   }
 }
 
-void SPEFWriter::writeResSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
+void SPEFWriter::writeResSection(SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
                                  std::span<TopoEdge> edge_list, double micron_per_dbu)
 {
   Database& database = RCXDM.getDatabase();
@@ -584,7 +600,7 @@ Direction SPEFWriter::getPinDirection(Net& net, const std::string& pin_name)
   return Direction::kNone;
 }
 
-void SPEFWriter::writeNodeGeometry(SWModel& sw_model, std::ofstream& spef_file_stream, TopoNode& node, double micron_per_dbu)
+void SPEFWriter::writeNodeGeometry(SWModel& sw_model, std::ostream& spef_file_stream, TopoNode& node, double micron_per_dbu)
 {
   if (!RCXDM.getConfig().report_geometry) {
     return;
@@ -596,7 +612,7 @@ void SPEFWriter::writeNodeGeometry(SWModel& sw_model, std::ofstream& spef_file_s
                    << " $ury=" << RCXUTIL.maxY(shape) * micron_per_dbu << " $lvl=" << getReportLayerLevel(sw_model, node.get_layer_idx());
 }
 
-void SPEFWriter::writeResGeometry(SWModel& sw_model, std::ofstream& spef_file_stream, int32_t corner_idx, TopoEdge& edge, double micron_per_dbu)
+void SPEFWriter::writeResGeometry(SWModel& sw_model, std::ostream& spef_file_stream, int32_t corner_idx, TopoEdge& edge, double micron_per_dbu)
 {
   if (!RCXDM.getConfig().report_geometry) {
     return;

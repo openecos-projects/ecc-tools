@@ -58,9 +58,8 @@ IdbLefServiceResult IdbLefService::LefFileInit(vector<string> lef_files)
       ECCLOG.warn(ecc::Loc::current(), "Can not open LEF file ( ", filename.c_str(), " )");
 
       return IdbLefServiceResult::kServiceFailed;
-    } else {
-      //   ECCLOG.info(ecc::Loc::current(), "Open LEF file success (", filename, ").");
     }
+    fclose(file);
   }
   // set lef files
   _lef_files.insert(_lef_files.end(), lef_files.begin(), lef_files.end());

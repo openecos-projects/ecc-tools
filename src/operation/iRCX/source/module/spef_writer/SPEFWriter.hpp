@@ -64,11 +64,11 @@ class SPEFWriter
   void writeSPEF(SWModel& sw_model, SPEFNameMap& spef_name_map, int32_t corner_idx);
   void buildNetCouplingRefList(SWModel& sw_model, int32_t corner_idx);
   void buildReportLayerList(SWModel& sw_model);
-  void writeHeader(std::ofstream& spef_file_stream, int32_t corner_idx);
-  void writeNameMap(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map);
-  void writePortList(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map);
+  void writeHeader(std::ostream& spef_file_stream, int32_t corner_idx);
+  void writeNameMap(std::ostream& spef_file_stream, SPEFNameMap& spef_name_map);
+  void writePortList(std::ostream& spef_file_stream, SPEFNameMap& spef_name_map);
   char getSPEFDirection(Direction direction);
-  void writeLayerMap(SWModel& sw_model, std::ofstream& spef_file_stream);
+  void writeLayerMap(SWModel& sw_model, std::ostream& spef_file_stream);
   struct NetCapacitanceSummary
   {
     std::vector<double> ground;
@@ -76,23 +76,23 @@ class SPEFWriter
     double total = 0.0;
   };
 
-  void writeDNetList(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
+  void writeDNetList(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map,
                      int32_t corner_idx);
-  void writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map,
+  void writeDNet(std::unique_ptr<ecc::geometry::GeometryDisplayWriter>& display, SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map,
                  int32_t corner_idx, int32_t net_idx);
   NetCapacitanceSummary collectNetCapacitances(SWModel& sw_model, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
                                                std::span<TopoNode> node_list, std::span<TopoEdge> edge_list);
-  void writeConnSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, Net& net, std::span<TopoNode> node_list,
+  void writeConnSection(SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map, Net& net, std::span<TopoNode> node_list,
                         double micron_per_dbu);
-  void writeCapSection(std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, std::span<TopoNode> node_list,
+  void writeCapSection(std::ostream& spef_file_stream, SPEFNameMap& spef_name_map, std::span<TopoNode> node_list,
                        const NetCapacitanceSummary& capacitances);
-  void writeResSection(SWModel& sw_model, std::ofstream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
+  void writeResSection(SWModel& sw_model, std::ostream& spef_file_stream, SPEFNameMap& spef_name_map, int32_t corner_idx, int32_t net_idx,
                        std::span<TopoEdge> edge_list, double micron_per_dbu);
   void getNearestNodePair(TopoEdge& self_edge, TopoEdge& other_edge, int32_t& self_node_idx, int32_t& other_node_idx);
   std::string getNodeSPEFName(SPEFNameMap& spef_name_map, TopoNode& node);
   Direction getPinDirection(Net& net, const std::string& pin_name);
-  void writeNodeGeometry(SWModel& sw_model, std::ofstream& spef_file_stream, TopoNode& node, double micron_per_dbu);
-  void writeResGeometry(SWModel& sw_model, std::ofstream& spef_file_stream, int32_t corner_idx, TopoEdge& edge, double micron_per_dbu);
+  void writeNodeGeometry(SWModel& sw_model, std::ostream& spef_file_stream, TopoNode& node, double micron_per_dbu);
+  void writeResGeometry(SWModel& sw_model, std::ostream& spef_file_stream, int32_t corner_idx, TopoEdge& edge, double micron_per_dbu);
   int32_t getReportLayerLevel(SWModel& sw_model, int32_t design_layer_idx);
 };
 

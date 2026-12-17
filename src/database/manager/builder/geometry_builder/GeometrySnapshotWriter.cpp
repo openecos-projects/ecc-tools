@@ -19,6 +19,9 @@
 #include "json.hpp"
 
 namespace ecc::geometry {
+
+static_assert(sizeof(GeometrySidMapRecord) == 48);
+
 namespace {
 
 bool isGeometryTextShadowEnabled()
@@ -763,6 +766,12 @@ std::vector<char> make_clock_tree_meta_bytes(const ClockTreeSnapshot& snapshot)
 
 }  // namespace
 
+bool export_geometry_drc_display(const std::filesystem::path& output_path, const GeometryDrcDistribution& distribution)
+{
+  // GeometryDisplayWriter::finish atomically publishes the completed sibling file.
+  return write_drc_file(output_path, distribution);
+}
+
 SnapshotWriteResult GeometrySnapshotWriter::write(GeometryStore& store, const SnapshotWriteOptions& options) const
 try {
   SnapshotWriteResult result;
@@ -936,7 +945,7 @@ try {
   const bool wrote_nets = write_net_metadata_file(output_dir / paths.nets, options.nets);
   const bool wrote_buses = write_bus_metadata_file(output_dir / paths.buses, options.buses);
   const bool wrote_groups = write_group_metadata_file(output_dir / paths.groups, options.groups);
-  const bool wrote_drc = !options.drc || write_drc_file(output_dir / paths.drc, *options.drc);
+  const bool wrote_drc = !options.drc || export_geometry_drc_display(output_dir / paths.drc, *options.drc);
   result.written_side_file_count += static_cast<uint64_t>(wrote_layers) + static_cast<uint64_t>(wrote_sites)
                                     + static_cast<uint64_t>(wrote_masters) + static_cast<uint64_t>(wrote_vias)
                                     + static_cast<uint64_t>(wrote_grids) + static_cast<uint64_t>(wrote_connectivity)

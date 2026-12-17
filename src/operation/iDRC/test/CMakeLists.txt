@@ -43,3 +43,7 @@ endforeach()
 
 add_test(NAME idrc_case_bad_no_expectation COMMAND idrc_case_runner ${IDRC_TEST}/cases/bad_no_expectation.drc)
 set_tests_properties(idrc_case_bad_no_expectation PROPERTIES PASS_REGULAR_EXPRESSION "no expectation; write 'expect none'")
+
+add_executable(idrc_summary_test drc_summary_test.cpp)
+target_link_libraries(idrc_summary_test PRIVATE idrc_interface idrc_data_manager idm)
+add_test(NAME idrc_summary_test COMMAND idrc_summary_test)

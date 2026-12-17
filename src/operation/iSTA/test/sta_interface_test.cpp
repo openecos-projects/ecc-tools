@@ -110,6 +110,15 @@ int main()
   require(!sta.isTimingReady(), "model-only export published numeric timing as ready");
   sta.runSTA();
   require(sta.isTimingReady(), "successful analysis is not ready");
+  const auto sdf_path = fixture.directory / "sdf_writer/interface_contract.sdf";
+  auto check_sdf = [&] {
+    std::ifstream file(sdf_path);
+    const std::string sdf(std::istreambuf_iterator<char>(file), {});
+    require(sdf.starts_with("(DELAYFILE") && sdf.find("(SDFVERSION \"3.0\")") != std::string::npos
+                && sdf.find("(DESIGN \"interface_contract\")") != std::string::npos && sdf.ends_with(")\n"),
+            "missing or invalid SDF");
+  };
+  check_sdf();
   const auto complete = sta.exportTimingData();
   require(complete.phase_calls
               == std::map<std::string, int64_t>{{"structural_preparation", 1},
@@ -151,7 +160,7 @@ int main()
 
   tcl::registerCmdSTA();
   auto* engine = ecc::ScriptEngine::getOrCreateInstance();
-  for (const auto* option : {"-small_rc_fanout_reduction", "-check_constant_capacitance"}) {
+  for (const auto* option : {"-small_rc_fanout_reduction", "-check_constant_capacitance", "-output_sdf"}) {
     const std::string command = std::string("init_sta ") + option + " 2";
     require(engine->evalString(command.c_str()) == TCL_ERROR, "invalid calculation/check switch was accepted by Tcl");
     require(sta.isTimingReady(), "invalid switch mutated the live timing session");
@@ -216,6 +225,31 @@ int main()
   require(sta.isTimingReady(), "successful model extraction lost completed timing");
   sta.destroySTA();
   require(!sta.isTimingReady(), "destroy retained ready timing");
+  const auto slew = fixture.directory / "slew.csv";
+  for (int32_t output_sdf : {0, 1}) {
+    unsetenv("ISTA_DUMP_PIN_SLEW");
+    require(sta.initSTA({{"-temp_directory_path", fixture.directory.string()},
+                         {"-thread_number", int32_t{1}},
+                         {"-output_sdf", output_sdf}}), "STA output fixture failed");
+    sta.runSTA();
+    require(sta.isTimingReady() && !sta.exportTimingData().pins.empty(), "missing timing metrics");
+    require(std::filesystem::file_size(fixture.directory / "timing_reporter/qor_summary.rpt") > 0
+                && std::filesystem::file_size(fixture.directory / "timing_reporter/qor_summary.json") > 0,
+            "missing timing reports");
+    if (output_sdf) {
+      check_sdf();
+    } else {
+      require(!std::filesystem::exists(sdf_path), "disabled SDF was written");
+      setenv("ISTA_DUMP_PIN_SLEW", slew.c_str(), 1);
+      sta.runSTA();
+      unsetenv("ISTA_DUMP_PIN_SLEW");
+      std::ifstream dump(slew);
+      std::string line;
+      require(std::getline(dump, line) && line.starts_with("pin,min_rise") && std::getline(dump, line)
+                  && !std::filesystem::exists(sdf_path), "pin slew dump requires SDF");
+    }
+    sta.destroySTA();
+  }
   const auto hierarchy = fixture.directory / "hierarchy.v";
   std::ofstream(hierarchy) << "module block(input a); endmodule\n"
                               "module interface_contract(input in, output out, output other);\n"

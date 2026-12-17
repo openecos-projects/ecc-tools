@@ -547,6 +547,8 @@ int main(int argc, char** argv)
       checkMissingDatabase(true, false);
     } else if (scenario == "retry_after_missing_database") {
       checkMissingDatabase(false, false, true);
+    } else if (scenario == "spef_gzip") {
+      checkGzipSpef();
     } else if (scenario == "spef_escaping") {
       checkSpefEscaping();
     } else if (scenario == "spef_writer_sections") {

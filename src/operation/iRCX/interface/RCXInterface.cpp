@@ -302,7 +302,8 @@ void RCXInterface::plotSpef(std::map<std::string, std::any> config_map)
   if (config.spef_file.empty() && !database.get_corner_data_list().empty()) {
     CornerData& corner_data = database.get_corner_data_list().front();
     config.spef_file = (std::filesystem::path(RCXDM.getConfig().sw_temp_directory_path)
-                        / RCXUTIL.getString(database.get_design_name(), "_", corner_data.get_corner_name(), ".spef"))
+                        / RCXUTIL.getString(database.get_design_name(), "_", corner_data.get_corner_name(),
+                                            RCXDM.getConfig().compress_spef ? ".spef.gz" : ".spef"))
                            .string();
   }
   config.output_dir = RCXUTIL.getConfigValue<std::string>(config_map, "-output_dir",
@@ -382,6 +383,9 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       config.temp_directory_path = config.output_directory_path;
     }
   }
+  if (config_json.contains("compress_spef") && !config_json.at("compress_spef").is_boolean())
+    RCXLOG.error(Loc::current(), "compress_spef must be a boolean");
+  config.compress_spef = config_json.value("compress_spef", false);
   if (config_json.contains("report_geometry")) {
     if (!config_json.at("report_geometry").is_boolean())
       RCXLOG.error(Loc::current(), "report_geometry must be a boolean");

@@ -4,6 +4,6 @@
 
 namespace spef {
 
-void augmentAnnotations(Exchange& exchange);
+bool augmentAnnotations(Exchange& exchange);
 
 }  // namespace spef
