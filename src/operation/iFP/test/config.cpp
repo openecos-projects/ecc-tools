@@ -296,7 +296,7 @@ bool testInstanceSyncAndRouteHaloAndTracks(const std::string& directory)
 
   auto* macro = design->createInstance("u_macro", "MACRO_WITH_CUT_PIN", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0,
                                        1000, 1000);
-  const bool pg_pin_was_lazy = macro != nullptr && macro->get_existing_pin_list()->get_pin_num() == 0;
+  const bool pg_pin_was_lazy = macro != nullptr && macro->find_existing_pin("VDD") == nullptr;
   design->createInstance("pad_pll_avdd", "PAD_AVDD", idb::IdbInstanceType::kDist, idb::IdbPlacementStatus::kFixed, idb::IdbOrient::kN_R0, 1000, 0);
 
   FPDM.getConfig() = Config();
