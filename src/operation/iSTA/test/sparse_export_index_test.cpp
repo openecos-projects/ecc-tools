@@ -33,15 +33,15 @@ int main()
   for (const auto* name : {"CK", "D"}) {
     cell.get_port_map()[name].set_is_input(true);
     auto& pin = database.network().pins()[std::string("ff:") + name];
-    pin.set_instance_name("ff");
+    pin.set_instance_name(STADM.getDatabase().strings(), "ff");
     pin.set_is_port(false);
-    pin.set_pin_name(name);
-    pin.set_full_name(std::string("ff:") + name);
+    pin.set_pin_name(STADM.getDatabase().strings(), name);
+    pin.set_full_name(STADM.getDatabase().strings(), std::string("ff:") + name);
     pin.set_direction(PinDirection::kInput);
   }
   auto& input = database.network().pins()["in"];
-  input.set_full_name("in");
-  input.set_pin_name("in");
+  input.set_full_name(database.strings(), "in");
+  input.set_pin_name(database.strings(), "in");
   input.set_is_port(true);
   input.set_direction(PinDirection::kInput);
   for (const auto* name : {"launch", "capture"}) {
@@ -52,14 +52,14 @@ int main()
   }
   auto& capture = database.graph().points()["ff:CK"];
   capture.set_is_clock_point(true);
-  capture.setDefaultClock("capture");
-  capture.setLaunchClock("capture");
+  capture.setDefaultClock(database.strings(), "capture");
+  capture.setLaunchClock(database.strings(), "capture");
   capture.get_clock_state("capture").waveforms[TransType::kRise].arrival_map[AnalysisType::kMin][TransType::kRise] = 0;
   for (auto edge : {TransType::kRise, TransType::kFall}) {
     auto& path = capture.get_path_state_map()[AnalysisType::kMax][PathSourceType::kRegister][edge]["clock"];
-    path.set_path_state_tag("clock");
-    path.set_start_point("ff:CK");
-    path.set_clock_name("capture");
+    path.set_path_state_tag(database.strings(), "clock");
+    path.set_start_point(database.strings(), "ff:CK");
+    path.set_clock_name(database.strings(), "capture");
     path.set_trans_type(edge);
     path.set_arrival(0);
   }
@@ -82,9 +82,9 @@ int main()
   for (auto edge : {TransType::kRise, TransType::kFall}) {
     for (const auto* tag : {"first", "second"}) {
       auto& path = database.graph().points()["ff:D"].get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][edge][tag];
-      path.set_path_state_tag(tag);
-      path.set_start_point("in");
-      path.set_clock_name("launch");
+      path.set_path_state_tag(database.strings(), tag);
+      path.set_start_point(database.strings(), "in");
+      path.set_clock_name(database.strings(), "launch");
       path.set_trans_type(edge);
       path.set_arrival(3);
     }
@@ -127,15 +127,15 @@ int main()
           "a missing Liberty setup LUT must still be reported");
 
   auto& out = database.network().pins()["out"];
-  out.set_full_name("out");
-  out.set_pin_name("out");
+  out.set_full_name(database.strings(), "out");
+  out.set_pin_name(database.strings(), "out");
   out.set_is_port(true);
   out.set_direction(PinDirection::kOutput);
   database.graph().endpoints().push_back("out");
   auto& path = database.graph().points()["out"].get_path_state_map()[AnalysisType::kMax][PathSourceType::kInput][TransType::kRise]["data"];
-  path.set_path_state_tag("data");
-  path.set_start_point("in");
-  path.set_clock_name("launch");
+  path.set_path_state_tag(database.strings(), "data");
+  path.set_start_point(database.strings(), "in");
+  path.set_clock_name(database.strings(), "launch");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   path.set_arrival(3);

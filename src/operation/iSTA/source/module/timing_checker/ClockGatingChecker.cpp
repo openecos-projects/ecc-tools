@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "Logger.hpp"
+#include "PhaseProgress.hpp"
 #include "graph/TimingStateQuery.hpp"
 
 namespace ista {
@@ -36,7 +37,9 @@ void ClockGatingChecker::infer()
         if (!state.is_source_path_only && (state.is_structural || !state.waveforms.empty()))
           pending.emplace_back(pin, clock);
   };
+  PhaseProgress seeds("clock_gating_seeds", "objects", network.instances().size() + network.pins().size());
   for (const auto& [name, instance] : network.instances()) {
+    seeds.visit();
     if (!instance.get_is_sequential() && !instance.get_is_clock_gating())
       continue;
     seed(instance.get_clock_pin_name());
@@ -48,6 +51,7 @@ void ClockGatingChecker::infer()
       for (const auto& target : definition.get_source_list())
         pending.emplace_back(target, definition.get_master_clock_name());
   for (const auto& [name, pin] : network.pins()) {
+    seeds.visit();
     if (!pin.get_is_port() || (pin.get_direction() != PinDirection::kOutput && pin.get_direction() != PinDirection::kInout))
       continue;
     bool primary_root = false;
@@ -67,11 +71,14 @@ void ClockGatingChecker::infer()
       const auto& point = graph.sourcePoint(arc);
       for (const auto& [clock, state] : point.get_clock_state_map())
         if (!state.is_source_path_only && (state.is_structural || !state.waveforms.empty())
-            && _database.sdc().clockAllowsNetArc(network, clock, arc.get_source_pin(), name))
-          pending.emplace_back(arc.get_source_pin(), clock);
+            && _database.sdc().clockAllowsNetArc(network, clock, arc.get_source_pin(_database.strings()), name))
+          pending.emplace_back(arc.get_source_pin(_database.strings()), clock);
     }
   }
+  seeds.finish();
+  PhaseProgress fanin("clock_gating_fanin", "discovered", pending.size());
   while (!pending.empty()) {
+    fanin.visitPending(pending.size());
     auto [pin, clock] = std::move(pending.back());
     pending.pop_back();
     if (!clock_fanin[pin].insert(clock).second)
@@ -81,27 +88,30 @@ void ClockGatingChecker::infer()
       continue;
     for (auto index : incoming->second) {
       auto& arc = graph.arcs()[index];
-      const auto* point = clockPoint(_database, arc.get_source_pin(), clock);
+      const auto* point = clockPoint(_database, arc.get_source_pin(_database.strings()), clock);
       const auto* state = point ? point->find_clock_state(clock) : nullptr;
       if (arc.get_is_clock_arc() || query.isDisableArc(arc) || !state || state->is_source_path_only || (!state->is_structural && state->waveforms.empty()))
         continue;
-      if (arc.get_type() == ArcType::kNet && !_database.sdc().clockAllowsNetArc(network, clock, arc.get_source_pin(), arc.get_sink_pin()))
+      if (arc.get_type() == ArcType::kNet && !_database.sdc().clockAllowsNetArc(network, clock, arc.get_source_pin(_database.strings()), arc.get_sink_pin(_database.strings())))
         continue;
-      pending.emplace_back(arc.get_source_pin(), clock);
+      pending.emplace_back(arc.get_source_pin(_database.strings()), clock);
     }
   }
+  fanin.finish();
   std::set<std::tuple<std::string, std::string, bool, std::string>> inferred;
+  PhaseProgress gating("clock_gating_check", "pins", clock_fanin.size());
   for (const auto& [output, output_clocks] : clock_fanin) {
+    gating.visit();
     const auto pin = network.pins().find(output);
     if (pin == network.pins().end() || pin->second.get_is_port())
       continue;
-    const auto& instance = network.instances().at(pin->second.get_instance_name());
+    const auto& instance = network.instances().at(pin->second.get_instance_name(_database.strings()));
     if (instance.get_is_sequential() || instance.get_is_clock_gating())
       continue;
     const auto cell = _database.liberty().get_cell_map().find(instance.get_cell_name());
     if (cell == _database.liberty().get_cell_map().end())
       continue;
-    const auto port = cell->second.get_port_map().find(pin->second.get_pin_name());
+    const auto port = cell->second.get_port_map().find(pin->second.get_pin_name(_database.strings()));
     if (port == cell->second.get_port_map().end() || !port->second.get_is_output())
       continue;
     const auto& function = port->second.get_function_expression();
@@ -120,10 +130,10 @@ void ClockGatingChecker::infer()
       continue;
     for (auto clock_index : incoming->second) {
       auto& clock_arc = graph.arcs()[clock_index];
-      const auto& clock_pin = clock_arc.get_source_pin();
+      const auto& clock_pin = clock_arc.get_source_pin(_database.strings());
       if (clock_arc.get_type() != ArcType::kCell || query.isDisableArc(clock_arc) || !clock_fanin.contains(clock_pin))
         continue;
-      const auto& clock_port = network.pins().at(clock_pin).get_pin_name();
+      const auto& clock_port = network.pins().at(clock_pin).get_pin_name(_database.strings());
       auto values = constants;
       values[clock_port] = false;
       const bool low_constant = function.evaluate_constant(values).has_value();
@@ -137,10 +147,10 @@ void ClockGatingChecker::infer()
       values[clock_port] = active_high;
       for (auto enable_index : incoming->second) {
         auto& enable_arc = graph.arcs()[enable_index];
-        const auto& enable = enable_arc.get_source_pin();
+        const auto& enable = enable_arc.get_source_pin(_database.strings());
         if (enable_arc.get_type() != ArcType::kCell || query.isDisableArc(enable_arc) || has_clock(enable))
           continue;
-        const auto& enable_port = network.pins().at(enable).get_pin_name();
+        const auto& enable_port = network.pins().at(enable).get_pin_name(_database.strings());
         if (constants.contains(enable_port) || !function.is_sensitive_to(enable_port, values))
           continue;
         // Explicit Liberty checks take precedence over inferred zero margins.
@@ -163,6 +173,7 @@ void ClockGatingChecker::infer()
       }
     }
   }
+  gating.finish();
   if (!graph.clockGatingChecks().empty())
     STALOG.info(Loc::current(), "Inferred combinational clock-gating endpoints: ", graph.clockGatingChecks().size());
 }

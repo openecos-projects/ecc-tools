@@ -65,24 +65,24 @@ double toNs(double value, TimingTimeUnit unit)
   }
 }
 
-std::string nodeName(const Pin& pin)
+std::string nodeName(const Pin& pin, const StringTable& strings)
 {
-  return pin.get_is_port() ? pin.get_pin_name() : pin.get_instance_name() + "/" + pin.get_pin_name();
+  return pin.get_is_port() ? pin.get_pin_name(strings) : pin.get_instance_name(strings) + "/" + pin.get_pin_name(strings);
 }
 
 const TimingPoint* timingPointFor(const Graph& graph, const Pin& pin)
 {
   if (pin.get_direction() == PinDirection::kOutput || pin.get_direction() == PinDirection::kInout) {
-    const auto driver = graph.driverPoints().find(pin.get_full_name());
+    const auto driver = graph.driverPoints().find(pin.get_full_name(graph.strings()));
     if (driver != graph.driverPoints().end()) {
       return &driver->second;
     }
   }
-  const auto point = graph.points().find(pin.get_full_name());
+  const auto point = graph.points().find(pin.get_full_name(graph.strings()));
   if (point != graph.points().end()) {
     return &point->second;
   }
-  const auto driver = graph.driverPoints().find(pin.get_full_name());
+  const auto driver = graph.driverPoints().find(pin.get_full_name(graph.strings()));
   return driver == graph.driverPoints().end() ? nullptr : &driver->second;
 }
 
@@ -125,7 +125,7 @@ std::string nodeKind(const Database& database, const Pin& pin, bool root, bool s
     return "other_boundary";
   }
 
-  const auto instance = database.network().instances().find(pin.get_instance_name());
+  const auto instance = database.network().instances().find(pin.get_instance_name(database.strings()));
   if (instance == database.network().instances().end()) {
     return "other_boundary";
   }
@@ -149,7 +149,7 @@ std::string nodeKind(const Database& database, const Pin& pin, bool root, bool s
 
 std::string cellRole(const Database& database, const Pin& pin)
 {
-  const auto instance = database.network().instances().find(pin.get_instance_name());
+  const auto instance = database.network().instances().find(pin.get_instance_name(database.strings()));
   if (instance == database.network().instances().end()) {
     return {};
   }
@@ -169,7 +169,7 @@ std::string cellRole(const Database& database, const Pin& pin)
 
 bool isNegativeUnate(const Database& database, const Arc& arc)
 {
-  const auto* cell_arc = arc.libertyArcId() ? database.liberty().findCellArc(*arc.libertyArcId()) : nullptr;
+  const auto* cell_arc = arc.libertyArcId(database.strings()) ? database.liberty().findCellArcView(*arc.libertyArcId(database.strings())) : nullptr;
   if (cell_arc == nullptr) {
     return false;
   }
@@ -186,21 +186,21 @@ std::string netNameForArc(const Network& network, const Arc& arc)
   if (arc.get_type() == ArcType::kCell) {
     return {};
   }
-  const auto sink = network.pins().find(arc.get_sink_pin());
-  if (sink != network.pins().end() && !sink->second.get_net_name().empty()) {
-    return sink->second.get_net_name();
+  const auto sink = network.pins().find(arc.get_sink_pin(network.strings()));
+  if (sink != network.pins().end() && !sink->second.get_net_name(network.strings()).empty()) {
+    return sink->second.get_net_name(network.strings());
   }
-  const auto source = network.pins().find(arc.get_source_pin());
-  return source == network.pins().end() ? std::string{} : source->second.get_net_name();
+  const auto source = network.pins().find(arc.get_source_pin(network.strings()));
+  return source == network.pins().end() ? std::string{} : source->second.get_net_name(network.strings());
 }
 
 std::string cellMasterForArc(const Database& database, const Arc& arc)
 {
-  const auto source = database.network().pins().find(arc.get_source_pin());
-  if (source == database.network().pins().end() || source->second.get_instance_name().empty()) {
+  const auto source = database.network().pins().find(arc.get_source_pin(database.strings()));
+  if (source == database.network().pins().end() || source->second.get_instance_name(database.strings()).empty()) {
     return {};
   }
-  const auto instance = database.network().instances().find(source->second.get_instance_name());
+  const auto instance = database.network().instances().find(source->second.get_instance_name(database.strings()));
   return instance == database.network().instances().end() ? std::string{} : instance->second.get_cell_name();
 }
 
@@ -272,15 +272,15 @@ ClockTreeGraphData exportClockTreeGraph(const Database& database)
 
     std::vector<ClockTreeEdgeData> edges;
     for (const Arc& arc : database.graph().arcs()) {
-      if (!containsName(point_names, arc.get_source_pin()) || !containsName(point_names, arc.get_sink_pin())) {
+      if (!containsName(point_names, arc.get_source_pin(mutable_database.strings())) || !containsName(point_names, arc.get_sink_pin(mutable_database.strings()))) {
         continue;
       }
-      if (arc.get_source_pin() == arc.get_sink_pin()) {
+      if (arc.get_source_pin(mutable_database.strings()) == arc.get_sink_pin(mutable_database.strings())) {
         continue;
       }
       ClockTreeEdgeData edge;
-      edge.from = nodeName(database.network().pins().at(arc.get_source_pin()));
-      edge.to = nodeName(database.network().pins().at(arc.get_sink_pin()));
+      edge.from = nodeName(database.network().pins().at(arc.get_source_pin(mutable_database.strings())), database.strings());
+      edge.to = nodeName(database.network().pins().at(arc.get_sink_pin(mutable_database.strings())), database.strings());
       edge.cell_arc = arc.get_type() == ArcType::kCell;
       edge.negative_unate = edge.cell_arc && isNegativeUnate(database, arc);
       edge.net_name = netNameForArc(database.network(), arc);
@@ -302,7 +302,7 @@ ClockTreeGraphData exportClockTreeGraph(const Database& database)
     }
     if (root_pins.empty()) {
       for (const std::string& name : point_names) {
-        if (!edge_indegree.contains(nodeName(database.network().pins().at(name)))) {
+        if (!edge_indegree.contains(nodeName(database.network().pins().at(name), database.strings()))) {
           root_pins.insert(name);
         }
       }
@@ -335,11 +335,11 @@ ClockTreeGraphData exportClockTreeGraph(const Database& database)
     for (std::size_t index = 0; index < point_names.size(); ++index) {
       const std::string& pin_key = point_names[index];
       const Pin& pin = database.network().pins().at(pin_key);
-      const auto instance = database.network().instances().find(pin.get_instance_name());
+      const auto instance = database.network().instances().find(pin.get_instance_name(mutable_database.strings()));
       ClockTreeNodeData node;
-      node.name = nodeName(pin);
-      node.instance_name = pin.get_instance_name();
-      node.pin_name = pin.get_pin_name();
+      node.name = nodeName(pin, database.strings());
+      node.instance_name = pin.get_instance_name(mutable_database.strings());
+      node.pin_name = pin.get_pin_name(mutable_database.strings());
       node.master = instance == database.network().instances().end() ? std::string{} : instance->second.get_cell_name();
       const bool root = root_pins.contains(pin_key);
       const bool sink = sink_pins.contains(pin_key);
@@ -369,7 +369,7 @@ ClockTreeGraphData exportClockTreeGraph(const Database& database)
               const auto name = predecessor->second.find(local);
               if (name != predecessor->second.end()) {
                 const auto pin = database.network().pins().find(name->second);
-                timing.predecessor = pin == database.network().pins().end() ? name->second : nodeName(pin->second);
+                timing.predecessor = pin == database.network().pins().end() ? name->second : nodeName(pin->second, database.strings());
               }
             }
             if (arrival.has_value()) {
@@ -389,7 +389,7 @@ ClockTreeGraphData exportClockTreeGraph(const Database& database)
     exported.edges = std::move(edges);
     for (const std::string& root : root_pins) {
       if (node_by_pin.contains(root)) {
-        exported.roots.push_back(nodeName(database.network().pins().at(root)));
+        exported.roots.push_back(nodeName(database.network().pins().at(root), database.strings()));
       }
     }
     std::sort(exported.roots.begin(), exported.roots.end());

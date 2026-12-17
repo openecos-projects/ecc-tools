@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 #include "json.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <unistd.h>
@@ -45,12 +46,12 @@ static void failedReceiverPath()
   config.timing_path_limit = 100;
   for (const auto& name : {std::string("in"), std::string("out"), std::string("u:A"), std::string("u:Y")}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
+    pin.set_full_name(db.strings(), name);
     pin.set_is_port(name == "in" || name == "out");
-    pin.set_pin_name(pin.get_is_port() ? name : name.substr(2));
-    pin.set_instance_name(pin.get_is_port() ? "" : "u");
+    pin.set_pin_name(db.strings(), pin.get_is_port() ? name : name.substr(2));
+    pin.set_instance_name(db.strings(), pin.get_is_port() ? "" : "u");
     pin.set_direction(name == "in" || name == "u:A" ? PinDirection::kInput : PinDirection::kOutput);
-    pin.set_net_name(name == "in" || name == "u:A" ? "n1" : "n2");
+    pin.set_net_name(db.strings(), name == "in" || name == "u:A" ? "n1" : "n2");
   }
   auto& instance = db.network().instances()["u"];
   instance.set_cell_name("io");
@@ -78,13 +79,13 @@ static void failedReceiverPath()
   }
   auto& parasitic = db.parasitics().nets()["n1"];
   parasitic.set_net_name("n1");
-  parasitic.get_node_map()["in"].set_capacitance(.01);
-  parasitic.get_node_map()["u:A"].set_capacitance(.04);
+  ista::fixtureNodes(parasitic)["in"].set_capacitance(.01);
+  ista::fixtureNodes(parasitic)["u:A"].set_capacitance(.04);
   ParasiticResistor resistance;
   resistance.set_source_node("in");
   resistance.set_sink_node("u:A");
   resistance.set_resistance(100.);
-  parasitic.get_resistor_list().push_back(resistance);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistance));
   auto& clock = db.sdc().get_clock_map()["clk"];
   clock.set_clock_name("clk");
   clock.set_period(10.);
@@ -133,15 +134,15 @@ static void clockPathJson()
   auto add_pin = [&](const std::string& name, const std::string& pin_name, const std::string& instance_name, bool is_port, PinDirection direction,
                      const std::string& net_name) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(pin_name);
-    pin.set_instance_name(instance_name);
+    pin.set_full_name(db.strings(), name);
+    pin.set_pin_name(db.strings(), pin_name);
+    pin.set_instance_name(db.strings(), instance_name);
     pin.set_is_port(is_port);
     pin.set_direction(direction);
-    pin.set_net_name(net_name);
+    pin.set_net_name(db.strings(), net_name);
     pin.set_load_vertex_idx(static_cast<int32_t>(db.graph().vertices().size()));
     auto& vertex = db.graph().vertices().emplace_back();
-    vertex.set_pin_name(name);
+    vertex.set_pin_name(db.strings(), name);
     vertex.set_timing_point(&db.graph().points()[name]);
   };
   add_pin("clk", "clk", "", true, PinDirection::kInput, "clk_root");
@@ -233,10 +234,10 @@ int main()
       Config config;
       for (const auto* name : {"in", "out"}) {
         auto& pin = db.network().pins()[name];
-        pin.set_full_name(name);
-        pin.set_pin_name(name);
+        pin.set_full_name(db.strings(), name);
+        pin.set_pin_name(db.strings(), name);
         pin.set_is_port(true);
-        pin.set_net_name("wire");
+        pin.set_net_name(db.strings(), "wire");
         pin.set_direction(std::string(name) == "in" ? PinDirection::kInput : PinDirection::kOutput);
       }
       auto& net = db.network().nets()["wire"];
@@ -257,11 +258,11 @@ int main()
         db.sdc().get_clock_map().at("capture").set_is_propagated(true);
       if (scenario >= 3) {
         auto& ref = db.network().pins()["ref"];
-        ref.set_full_name("ref");
-        ref.set_pin_name("ref");
+        ref.set_full_name(db.strings(), "ref");
+        ref.set_pin_name(db.strings(), "ref");
         ref.set_is_port(true);
         ref.set_direction(scenario == 4 ? PinDirection::kInout : PinDirection::kInput);
-        ref.set_net_name("reference");
+        ref.set_net_name(db.strings(), "reference");
         auto& ref_net = db.network().nets()["reference"];
         ref_net.set_net_name("reference");
         ref_net.set_pin_name_list({"ref"});

@@ -16,6 +16,8 @@
 // ***************************************************************************************
 #include "DataSlewPropagator.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -23,6 +25,8 @@
 #include <vector>
 
 #include "DelayCalculator.hpp"
+#include "ArrivalLevelPlan.hpp"
+#include "Logger.hpp"
 #include "TimingTolerance.hpp"
 #include "TransitionFilter.hpp"
 #include "network/Network.hpp"
@@ -31,7 +35,7 @@
 namespace ista {
 bool DataSlewPropagator::shouldStopDataSlewPropagation(Arc& arc)
 {
-  if (arc.get_type() != ArcType::kNet || !_path_query.isSequentialClockPin(arc.get_sink_pin())) {
+  if (arc.get_type() != ArcType::kNet || !_path_query.isSequentialClockPin(arc.get_sink_pin(_database.strings()))) {
     return false;
   }
   return _database.graph().sinkPoint(arc).get_is_clock_point();
@@ -40,15 +44,77 @@ bool DataSlewPropagator::shouldStopDataSlewPropagation(Arc& arc)
 void DataSlewPropagator::propagate()
 {
   auto measurement = _database.timingExecutionStats().measure(TimingPhase::kDataSlew);
-  Database& database = _database;
-  for (int32_t vertex_idx : database.graph().vertexOrder()) {
-    for (std::size_t arc_idx : database.graph().vertices()[vertex_idx].get_outgoing_arc_list()) {
-      if (_path_query.isDisableArc(database.graph().arcs()[arc_idx])) {
-        continue;
+  auto& graph = _database.graph();
+  struct ReleaseWorkspace {
+    DelayCalculator& delay;
+    ~ReleaseWorkspace() { delay.clear(); }
+  } release_workspace{_delay};
+  // Count completed vertices, including serial fallback, without reading
+  // mutable calculator counters while workers are active.
+  const auto start = std::chrono::steady_clock::now();
+  std::atomic<std::size_t> completed{0};
+  std::atomic<long long> next_report{30};
+  const auto progress = [&] {
+    const auto done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (done % 64 != 0)
+      return;
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    auto next = next_report.load(std::memory_order_relaxed);
+    if (elapsed >= next && next_report.compare_exchange_strong(next, static_cast<long long>(elapsed) + 30, std::memory_order_relaxed))
+      STALOG.info(Loc::current(), "STA_PROGRESS phase=data_slew completed_vertices=", done, '/', graph.vertexOrder().size(),
+                  " elapsed_s=", elapsed, " vertices_per_s=", done / elapsed);
+  };
+  const detail::ArrivalLevelPlan plan(_database, detail::ArrivalLevelPlan::Purpose::kSlew);
+  if (plan.valid()) {
+    const auto visit = [&](int32_t vertex) {
+      auto& point = graph.vertices()[vertex];
+      // Non-exclusive fanout keeps the original sink reduction order.
+      for (auto index : plan.incoming(vertex)) {
+        auto& arc = graph.arcs()[index];
+        if (arc.get_type() == ArcType::kNet && plan.ownsFanout(arc.get_source_vertex_idx()))
+          continue;
+        if (arc.get_type() != ArcType::kCell || !plan.ownsFanout(vertex))
+          propagateDataSlewDelayArc(index);
       }
-      propagateDataSlewDelayArc(arc_idx);
+      if (!plan.ownsFanout(vertex)) {
+        progress();
+        return;
+      }
+
+      _delay.withDriver(point.get_pin_name(), [&](DelayCalculator& workspace) {
+        DataSlewPropagator local(_database, workspace);
+        for (auto index : plan.incoming(vertex))
+          if (graph.arcs()[index].get_type() == ArcType::kCell)
+            local.propagateDataSlewDelayArc(index);
+        for (auto index : point.get_outgoing_arc_list())
+          if (graph.arcs()[index].get_type() == ArcType::kNet)
+            local.propagateDataSlewDelayArc(index);
+      });
+      progress();
+    };
+    if (!_delay.hasConcurrentCaches() || !plan.execute(_threads, visit)) {
+      for (auto vertex : graph.vertexOrder())
+        visit(vertex);
+    } else {
+      STALOG.info(Loc::current(), "Slew level execution: vertices=", graph.vertices().size(), ", levels=", plan.levelCount(),
+                  ", widest=", plan.widestLevel(), ", worker_cap=", plan.workers(_threads));
+    }
+  } else {
+    for (auto vertex : graph.vertexOrder()) {
+      auto& point = graph.vertices()[vertex];
+      bool driver = false;
+      for (auto index : point.get_outgoing_arc_list()) {
+        driver |= graph.arcs()[index].get_type() == ArcType::kNet;
+        propagateDataSlewDelayArc(index);
+      }
+      if (driver)
+        _delay.releaseDriver(point.get_pin_name());
+      progress();
     }
   }
+  STALOG.info(Loc::current(), "STA_PROGRESS_DONE phase=data_slew completed_vertices=", completed.load(), '/', graph.vertexOrder().size(),
+              " elapsed_s=", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+  _delay.reportWork("clock_and_data_slew");
 }
 
 void DataSlewPropagator::propagateDataSlewDelayArc(std::size_t arc_idx)
@@ -69,7 +135,7 @@ void DataSlewPropagator::propagateDataSlewDelayArc(std::size_t arc_idx, Analysis
   if (shouldStopDataSlewPropagation(arc)) {
     return;
   }
-  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(), input_trans_type, arc.get_type() == ArcType::kNet)) {
+  if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(database.strings()), input_trans_type, arc.get_type() == ArcType::kNet)) {
     return;
   }
   TimingPoint& source_point = database.graph().sourcePoint(arc);
@@ -77,8 +143,8 @@ void DataSlewPropagator::propagateDataSlewDelayArc(std::size_t arc_idx, Analysis
     return;
   }
   TimingPoint& sink_point = database.graph().sinkPoint(arc);
-  for (TransType output_trans_type : _path_query.getOutputTransTypeList(arc, analysis_type, input_trans_type)) {
-    if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(), output_trans_type, arc.get_type() == ArcType::kCell)) {
+  for (TransType output_trans_type : arc.outputTransitions(analysis_type, input_trans_type)) {
+    if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(_database.strings()), output_trans_type, arc.get_type() == ArcType::kCell)) {
       continue;
     }
     updateDataSlewDelay(arc, source_point, sink_point, analysis_type, input_trans_type, output_trans_type);
@@ -90,8 +156,8 @@ void DataSlewPropagator::updateDataSlewDelay(Arc& arc, TimingPoint& source_point
 {
   double input_slew = _path_query.getDataSlew(source_point, analysis_type, input_trans_type);
   std::optional<double> output_slew_input;
-  if (_path_query.isSequentialClockPin(arc.get_source_pin())) {
-    output_slew_input = _path_query.getClockSlew(arc.get_source_pin(), analysis_type, input_trans_type);
+  if (_path_query.isSequentialClockPin(arc.get_source_pin(_database.strings()))) {
+    output_slew_input = _path_query.getClockSlew(arc.get_source_pin(_database.strings()), analysis_type, input_trans_type);
   }
   auto dc_result = _delay.arcDelay(arc, analysis_type, input_trans_type, output_trans_type, input_slew, output_slew_input);
   if (!dc_result.has_value()) {
@@ -122,7 +188,9 @@ void DataSlewPropagator::updateDataSlew(TimingPoint& timing_point, AnalysisType 
 
 bool DataSlewPropagator::hasDataSlew(TimingPoint& timing_point, AnalysisType analysis_type, TransType trans_type)
 {
-  return timing_point.get_data_slew_map().count(analysis_type) > 0 && timing_point.get_data_slew_map()[analysis_type].count(trans_type) > 0;
+  const auto& slews = static_cast<const TimingPoint&>(timing_point).get_data_slew_map();
+  const auto mode = slews.find(analysis_type);
+  return mode != slews.end() && mode->second.contains(trans_type);
 }
 
 bool DataSlewPropagator::isBetterDelay(double candidate_delay, double current_delay, AnalysisType analysis_type)

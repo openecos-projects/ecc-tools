@@ -31,7 +31,7 @@ class DelayArcExtractor
 
  private:
   double getWorseDelay(double current_delay, double delay, bool has_delay, AnalysisType analysis_type);
-  void buildDelayArc(CharacterizedLibrary& tc_lib, std::string& source_port, std::string& sink_port, std::string& timing_type, std::string& timing_sense,
+  void buildDelayArc(CharacterizedLibrary& tc_lib, const std::string& source_port, const std::string& sink_port, const std::string& timing_type, const std::string& timing_sense,
                      double rise_delay, double fall_delay, bool has_rise_delay, bool has_fall_delay);
   std::string getDelayArcRelatedPin(TimingPath& timing_path);
   std::string getDelayArcTimingType(TimingPath& timing_path);

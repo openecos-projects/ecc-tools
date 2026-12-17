@@ -44,20 +44,20 @@ bool LibertyArcSelector::isClockArcTriggerTrans(TimingCellArc& timing_cell_arc, 
 TimingCellArc* LibertyArcSelector::cellArc(Arc& arc)
 {
   Database& database = _database;
-  if (arc.libertyArcId()) {
-    return database.liberty().findCellArc(*arc.libertyArcId());
+  if (arc.libertyArcId(database.strings())) {
+    return database.liberty().findCellArcView(*arc.libertyArcId(database.strings()));
   }
-  if (database.network().instances().count(arc.get_owner_name()) == 0) {
+  if (database.network().instances().count(arc.get_owner_name(database.strings())) == 0) {
     return nullptr;
   }
-  Instance& instance = database.network().instances()[arc.get_owner_name()];
+  Instance& instance = database.network().instances()[arc.get_owner_name(database.strings())];
   std::map<std::string, LibertyCell>& timing_cell_map = database.liberty().get_cell_map();
   if (timing_cell_map.count(instance.get_cell_name()) == 0) {
     return nullptr;
   }
   LibertyCell& timing_cell = timing_cell_map[instance.get_cell_name()];
   for (TimingCellArc& timing_cell_arc : timing_cell.get_cell_arc_list()) {
-    if (timing_cell_arc.get_source_port() == arc.get_library_source_port() && timing_cell_arc.get_sink_port() == arc.get_library_sink_port()) {
+    if (timing_cell_arc.get_source_port() == arc.get_library_source_port(_database.strings()) && timing_cell_arc.get_sink_port() == arc.get_library_sink_port(_database.strings())) {
       return &timing_cell_arc;
     }
   }
@@ -133,7 +133,7 @@ std::vector<TimingArc*> LibertyArcSelector::cellCandidates(TimingCellArc& timing
           if (term.get_operation_type() != LogicOperationType::kPort) {
             continue;
           }
-          const auto value = database.graph().simValues().value(pin->second.get_instance_name() + ":" + term.get_port_name());
+          const auto value = database.graph().simValues().value(pin->second.get_instance_name(_database.strings()) + ":" + term.get_port_name());
           if (value && (*value == TimingCaseValue::kZero || *value == TimingCaseValue::kOne)) {
             values[term.get_port_name()] = *value == TimingCaseValue::kOne;
           }

@@ -1,3 +1,4 @@
+#include "ParasiticFixture.hpp"
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <cmath>
 #include <exception>
@@ -29,12 +30,12 @@ static void design(Database& database, double resistance)
   contact.set_capacitance(0.03);
   for (const std::string name : {"external", "buffer:contact"}) {
     auto& pin = database.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(name == "external" ? name : "contact");
-    pin.set_instance_name(name == "external" ? "" : "buffer");
+    pin.set_full_name(database.strings(), name);
+    pin.set_pin_name(database.strings(), name == "external" ? name : "contact");
+    pin.set_instance_name(database.strings(), name == "external" ? "" : "buffer");
     pin.set_is_port(name == "external");
     pin.set_direction(PinDirection::kInout);
-    pin.set_net_name("pad_net");
+    pin.set_net_name(database.strings(), "pad_net");
   }
   auto& net = database.network().nets()["pad_net"];
   net.set_net_name("pad_net");
@@ -46,22 +47,22 @@ static void design(Database& database, double resistance)
       load.set_load(mode, edge, 0.07, false);
   auto& parasitic = database.parasitics().nets()["pad_net"];
   parasitic.set_net_name("pad_net");
-  parasitic.get_node_map()["external"].set_capacitance(0.01);
-  parasitic.get_node_map()["buffer:contact"].set_capacitance(0.02);
+  ista::fixtureNodes(parasitic)["external"].set_capacitance(0.01);
+  ista::fixtureNodes(parasitic)["buffer:contact"].set_capacitance(0.02);
   ParasiticResistor resistor;
   resistor.set_source_node("external");
   resistor.set_sink_node("buffer:contact");
   resistor.set_resistance(resistance);
-  parasitic.get_resistor_list().push_back(resistor);
+  parasitic.resistors().push_back(ista::fixtureResistor(parasitic,resistor));
 }
 
-static double delay(DelayCalculator& calculator, bool reverse)
+static double delay(Database& database, DelayCalculator& calculator, bool reverse)
 {
   Arc arc;
   arc.set_type(ArcType::kNet);
-  arc.set_owner_name("pad_net");
-  arc.set_source_pin(reverse ? "buffer:contact" : "external");
-  arc.set_sink_pin(reverse ? "external" : "buffer:contact");
+  arc.set_owner_name(database.strings(), "pad_net");
+  arc.set_source_pin(database.strings(), reverse ? "buffer:contact" : "external");
+  arc.set_sink_pin(database.strings(), reverse ? "external" : "buffer:contact");
   auto result = calculator.arcDelay(arc, AnalysisType::kMax, TransType::kRise, TransType::kRise, std::numeric_limits<double>::quiet_NaN());
   require(result.has_value(), "valid wire result missing");
   return result->get_delay();
@@ -74,9 +75,9 @@ static void checkClockToQ()
   auto& instance = database.network().instances()["ff"];
   instance.set_cell_name("flop");
   auto& pin = database.network().pins()["ff:Q"];
-  pin.set_full_name("ff:Q");
-  pin.set_instance_name("ff");
-  pin.set_pin_name("Q");
+  pin.set_full_name(database.strings(), "ff:Q");
+  pin.set_instance_name(database.strings(), "ff");
+  pin.set_pin_name(database.strings(), "Q");
   auto& cell = database.liberty().get_cell_map()["flop"];
   cell.get_port_map()["Q"].set_is_output(true);
   TimingCellArc cell_arc;
@@ -98,11 +99,11 @@ static void checkClockToQ()
   cell.get_cell_arc_list().push_back(cell_arc);
   Arc arc;
   arc.set_type(ArcType::kCell);
-  arc.set_owner_name("ff");
-  arc.set_source_pin("ff:CK");
-  arc.set_sink_pin("ff:Q");
-  arc.set_library_source_port("CK");
-  arc.set_library_sink_port("Q");
+  arc.set_owner_name(database.strings(), "ff");
+  arc.set_source_pin(database.strings(), "ff:CK");
+  arc.set_sink_pin(database.strings(), "ff:Q");
+  arc.set_library_source_port(database.strings(), "CK");
+  arc.set_library_sink_port(database.strings(), "Q");
   DelayCalculator calculator(database, config);
   require(!calculator.arcDelay(arc, AnalysisType::kMax, TransType::kFall, TransType::kRise, 0.5), "inactive clock edge produced a result");
   auto explicit_zero = calculator.arcDelay(arc, AnalysisType::kMax, TransType::kRise, TransType::kRise, 0.5, 0.0);
@@ -170,8 +171,8 @@ static void checkDrivingCellSelection()
   database.network().pins().at("external").set_direction(PinDirection::kInput);
   database.liberty().get_cell_map().at("boundary").get_port_map().at("contact").set_capacitance(0.);
   auto& net = database.parasitics().nets().at("pad_net");
-  net.get_node_map().at("external").set_capacitance(1. / 64.);
-  net.get_node_map().at("buffer:contact").set_capacitance(1. / 256.);
+  ista::fixtureNodes(net).at("external").set_capacitance(1. / 64.);
+  ista::fixtureNodes(net).at("buffer:contact").set_capacitance(1. / 256.);
   database.sdc().get_port_constraint_map().clear();
   TimingCellArc driver;
   // Synthetic affine tables: the weak driver has eight times the load-delay
@@ -230,9 +231,9 @@ static void checkConditionalCombinationalArc()
   db.network().instances()["mux"].set_cell_name("MUX");
   for (const auto* name : {"S0", "B", "Y"}) {
     auto& pin = db.network().pins()[std::string("mux:") + name];
-    pin.set_instance_name("mux");
-    pin.set_pin_name(name);
-    pin.set_full_name(std::string("mux:") + name);
+    pin.set_instance_name(db.strings(), "mux");
+    pin.set_pin_name(db.strings(), name);
+    pin.set_full_name(db.strings(), std::string("mux:") + name);
   }
   TimingCellArc cell_arc;
   cell_arc.set_source_port("S0");
@@ -261,17 +262,17 @@ static void checkConditionalCombinationalArc()
   db.graph().simValues().setValue("mux:B", TimingCaseValue::kZero);
   Arc arc;
   arc.set_type(ArcType::kCell);
-  arc.set_owner_name("mux");
-  arc.set_source_pin("mux:S0");
-  arc.set_sink_pin("mux:Y");
-  arc.set_library_source_port("S0");
-  arc.set_library_sink_port("Y");
+  arc.set_owner_name(db.strings(), "mux");
+  arc.set_source_pin(db.strings(), "mux:S0");
+  arc.set_sink_pin(db.strings(), "mux:Y");
+  arc.set_library_source_port(db.strings(), "S0");
+  arc.set_library_sink_port(db.strings(), "Y");
   DelayCalculator calculator(db, config);
   calculator.initialize(arc);
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
     for (auto input : {TransType::kRise, TransType::kFall}) {
       const auto output = input == TransType::kRise ? TransType::kFall : TransType::kRise;
-      require(!arc.get_input_output_delay_map().at(mode).at(input).contains(input), "false combinational condition created a timing lane");
+      require(arc.outputTransitions(mode, input) == std::vector<TransType>{output}, "false combinational condition created a timing lane");
       require(!calculator.arcDelay(arc, mode, input, input, .2), "disabled combinational lane returned a fallback delay");
       const auto valid = calculator.arcDelay(arc, mode, input, output, .2);
       require(valid && std::abs(valid->get_delay() - .1) < 1e-12, "active negative-unate condition was lost");
@@ -305,13 +306,13 @@ int main()
     DelayCalculator a(first, config), b(second, config);
     for (bool reverse : {false, true, false}) {
       double expected = reverse ? 0.008 : 0.005 * std::log(2.0);
-      require(std::abs(delay(a, reverse) - expected) < 1E-9, "driver-root cache reused another source");
-      require(std::abs(delay(b, reverse) - 2 * expected) < 1E-9, "calculator read another database or cache");
+      require(std::abs(delay(first, a, reverse) - expected) < 1E-9, "driver-root cache reused another source");
+      require(std::abs(delay(second, b, reverse) - 2 * expected) < 1E-9, "calculator read another database or cache");
     }
-    first.parasitics().nets().at("pad_net").get_resistor_list().front().set_resistance(300.0);
+    first.parasitics().nets().at("pad_net").resistors().front().set_resistance(300.0);
     a.clear();
-    require(std::abs(delay(a, false) - 0.015 * std::log(2.0)) < 1E-9, "clear did not discard derived models");
-    require(std::abs(delay(b, false) - 0.010 * std::log(2.0)) < 1E-9, "clear affected another calculator");
+    require(std::abs(delay(first, a, false) - 0.015 * std::log(2.0)) < 1E-9, "clear did not discard derived models");
+    require(std::abs(delay(second, b, false) - 0.010 * std::log(2.0)) < 1E-9, "clear affected another calculator");
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

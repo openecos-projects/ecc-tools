@@ -36,6 +36,13 @@
 
 namespace ista {
 
+StringTable& Pin::sessionStrings()
+{
+  if (!DataManager::isInitialized())
+    throw std::logic_error("Pin name access without a table requires an active iSTA session");
+  return STADM.getStringTable();
+}
+
 // public
 
 void DataManager::initInst()
@@ -71,7 +78,10 @@ void DataManager::readConfig(std::map<std::string, std::any>& config_map)
   Config& config = _config;
   /////////////////////////////////////////////
   config.temp_directory_path = STAUTIL.getConfigValue<std::string>(config_map, "-temp_directory_path", "./sta_temp_directory");
-  config.thread_number = STAUTIL.getConfigValue<int32_t>(config_map, "-thread_number", 128);
+  // Query available CPUs on each init. omp_get_max_threads() can still
+  // reflect an explicit thread count from the previous STA session.
+  const int available_threads = std::max(1, std::min(omp_get_num_procs(), omp_get_thread_limit()));
+  config.thread_number = STAUTIL.getConfigValue<int32_t>(config_map, "-thread_number", available_threads);
   config.output_timing_reports = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_reports", 1);
   config.output_timing_features = STAUTIL.getConfigValue<int32_t>(config_map, "-output_timing_features", 1);
   config.timing_path_limit = STAUTIL.getConfigValue<int32_t>(config_map, "-timing_path_limit", 20);

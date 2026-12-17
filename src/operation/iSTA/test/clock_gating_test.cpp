@@ -37,9 +37,9 @@ Database design(bool high, bool invert_clock, bool invert_output)
   for (const auto& name : {"gate:C", "gate:E", "gate:Y", "ff:CK"}) {
     const std::string full = name;
     auto& pin = db.network().pins()[full];
-    pin.set_full_name(full);
-    pin.set_instance_name(full.substr(0, full.find(':')));
-    pin.set_pin_name(full.substr(full.find(':') + 1));
+    pin.set_full_name(db.strings(), full);
+    pin.set_instance_name(db.strings(), full.substr(0, full.find(':')));
+    pin.set_pin_name(db.strings(), full.substr(full.find(':') + 1));
     db.graph().points()[full];
   }
   db.network().pins()["in"].set_is_port(true);
@@ -63,8 +63,8 @@ Database design(bool high, bool invert_clock, bool invert_output)
   output.set_function_expression(expression);
   auto arc = [&](const char* from, const char* to, ArcType type) {
     Arc a;
-    a.set_source_pin(from);
-    a.set_sink_pin(to);
+    a.set_source_pin(db.strings(), from);
+    a.set_sink_pin(db.strings(), to);
     a.set_type(type);
     auto i = db.graph().arcs().size();
     db.graph().arcs().push_back(a);
@@ -107,9 +107,9 @@ void checkExport(const Database& source, TimingPathState path)
         db = source;
         if (single_clock) {
           db.sdc().get_clock_map().erase("launch");
-          path.set_clock_name("clk");
+          path.set_clock_name(db.strings(), "clk");
         } else {
-          path.set_clock_name("launch");
+          path.set_clock_name(db.strings(), "launch");
         }
         if (structural)
           for (auto& [name, point] : db.graph().points())
@@ -130,14 +130,14 @@ void checkExport(const Database& source, TimingPathState path)
             auto& state = db.graph().points().at("gate:E").get_path_state_map()[mode][PathSourceType::kInput][edge]["gate"];
             state = path;
             state.set_trans_type(edge);
-            state.set_path_state_tag("gate");
+            state.set_path_state_tag(db.strings(), "gate");
             state.set_exception_state_list(ExceptionMatcher(db.sdc(), db.network()).initState("in", path.get_clock_name(), TransType::kRise, mode, edge));
             auto& launch = db.graph().points().at("ff:CK").get_path_state_map()[mode][PathSourceType::kRegister][edge]["clock"];
-            launch.set_start_point("ff:CK");
-            launch.set_clock_name("clk");
+            launch.set_start_point(db.strings(), "ff:CK");
+            launch.set_clock_name(db.strings(), "clk");
             launch.set_trans_type(edge);
             launch.set_arrival(0.);
-            launch.set_path_state_tag("clock");
+            launch.set_path_state_tag(db.strings(), "clock");
           }
         auto snapshot = TimingDataExporter::exportData(db, STADM.getConfig());
         if (structural) {
@@ -198,8 +198,8 @@ void checkGate(bool high, bool invert_clock, bool invert_output)
   DelayCalculator delay(db, config);
   PathChecker checker(db, delay);
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("launch");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "launch");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   path.set_slew(.03);
@@ -289,8 +289,8 @@ int main()
     DelayCalculator delay(db, config);
     PathChecker checker(db, delay);
     TimingPathState path;
-    path.set_start_point("in");
-    path.set_clock_name("launch");
+    path.set_start_point(db.strings(), "in");
+    path.set_clock_name(db.strings(), "launch");
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_trans_type(TransType::kRise);
     auto& launch = db.sdc().get_clock_map().at("launch");
@@ -318,8 +318,8 @@ int main()
     DelayCalculator delay(db, config);
     PathChecker checker(db, delay);
     TimingPathState path;
-    path.set_start_point("in");
-    path.set_clock_name("launch");
+    path.set_start_point(db.strings(), "in");
+    path.set_clock_name(db.strings(), "launch");
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_trans_type(TransType::kRise);
     for (double phase : {0., 1., 3.}) {
@@ -348,8 +348,8 @@ int main()
     DelayCalculator delay(db, config);
     PathChecker checker(db, delay);
     TimingPathState path;
-    path.set_start_point("in");
-    path.set_clock_name("launch");
+    path.set_start_point(db.strings(), "in");
+    path.set_clock_name(db.strings(), "launch");
     path.set_launch_clock_trans_type(TransType::kRise);
     path.set_trans_type(TransType::kRise);
     auto check = checker.checkPath(path, "gate:E", AnalysisType::kMin);
@@ -370,8 +370,8 @@ int main()
   DelayCalculator delay(db, config);
   PathChecker checker(db, delay);
   TimingPathState path;
-  path.set_start_point("in");
-  path.set_clock_name("launch");
+  path.set_start_point(db.strings(), "in");
+  path.set_clock_name(db.strings(), "launch");
   path.set_launch_clock_trans_type(TransType::kRise);
   path.set_trans_type(TransType::kRise);
   auto checks = checker.checkPathCandidates(path, "gate:E", AnalysisType::kMin);
@@ -421,9 +421,9 @@ int main()
 
       auto add_pin = [&](const std::string& name, const std::string& instance, const std::string& port, PinDirection direction, bool is_port) {
         auto& pin = latch_db.network().pins()[name];
-        pin.set_full_name(name);
-        pin.set_pin_name(port);
-        pin.set_instance_name(instance);
+        pin.set_full_name(latch_db.strings(), name);
+        pin.set_pin_name(latch_db.strings(), port);
+        pin.set_instance_name(latch_db.strings(), instance);
         pin.set_is_port(is_port);
         pin.set_direction(direction);
         if (!instance.empty()) {
@@ -435,7 +435,7 @@ int main()
         net.set_net_name(name);
         net.set_pin_name_list(std::move(pins));
         for (const auto& pin : net.get_pin_name_list()) {
-          latch_db.network().pins().at(pin).set_net_name(name);
+          latch_db.network().pins().at(pin).set_net_name(latch_db.strings(), name);
         }
       };
       auto make_arc = [](const std::string& src, const std::string& dst, double delay, bool is_clock, TransType trigger, bool is_latch_data) {
@@ -618,7 +618,7 @@ int main()
 
       if (timing.rise_latency != 0.0 || timing.fall_latency != 0.0 || timing.late_latency != 0.0) {
         for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
-          auto& latency = latch_db.sdc().clockPinConstraints()["latch:GN"]["clk"].network_latency[mode];
+          auto latency = latch_db.sdc().clockPinConstraints()["latch:GN"]["clk"].network_latency[mode];
           const double late = mode == AnalysisType::kMax ? timing.late_latency : 0.0;
           latency[TransType::kRise] = timing.rise_latency + late;
           latency[TransType::kFall] = timing.fall_latency + late;
@@ -800,7 +800,7 @@ int main()
       TimingStateQuery query(latch_db);
       auto find_arc = [&](const std::string& source) -> Arc& {
         for (auto& arc : latch_db.graph().arcs()) {
-          if (arc.get_source_pin() == source && arc.get_sink_pin() == "latch:Q") {
+          if (arc.get_source_pin(latch_db.strings()) == source && arc.get_sink_pin(latch_db.strings()) == "latch:Q") {
             return arc;
           }
         }

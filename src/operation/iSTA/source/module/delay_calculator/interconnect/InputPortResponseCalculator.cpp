@@ -11,12 +11,20 @@
 #include "ThresholdNormalizer.hpp"
 
 namespace ista {
-bool InputPortResponseCalculator::loadFailed(ParasiticNet& net, std::string& source, std::string& sink, AnalysisType analysis, TransType edge, double slew)
+void InputPortResponseCalculator::releaseDriver(const std::string& pin)
 {
-  return response(net, source, analysis, edge, slew).loadFailed(sink);
+  auto entry = _responses.lower_bound(ResponseKey{pin, {}, {}, {}});
+  while (entry != _responses.end() && std::get<0>(entry->first) == pin)
+    entry = _responses.erase(entry);
 }
 
-std::optional<double> InputPortResponseCalculator::delay(ParasiticNet& parasitic_net, std::string& source_node_name, std::string& sink_node_name,
+bool InputPortResponseCalculator::loadFailed(ParasiticNet& net, const std::string& source, const std::string& sink, AnalysisType analysis, TransType edge, double slew)
+{
+  const auto pin = _database.network().pins().find(_rc.pinName(source));
+  return pin != _database.network().pins().end() && pin->second.get_is_port() && response(net, source, analysis, edge, slew).loadFailed(sink);
+}
+
+std::optional<double> InputPortResponseCalculator::delay(ParasiticNet& parasitic_net, const std::string& source_node_name, const std::string& sink_node_name,
                                                          AnalysisType analysis_type, TransType trans_type, double input_slew)
 {
   Database& database = _database;
@@ -31,18 +39,19 @@ std::optional<double> InputPortResponseCalculator::delay(ParasiticNet& parasitic
   return result.get_wire_delay_map().at(sink_node_name);
 }
 
-DriverResponse& InputPortResponseCalculator::response(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+DriverResponse& InputPortResponseCalculator::response(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                       TransType trans_type, double input_slew)
 {
   double slew = std::isfinite(input_slew) ? std::abs(input_slew) : 0.0;
   ResponseKey key{source_node_name, analysis_type, trans_type, slew};
   if (!_responses.contains(key)) {
+    ++_solves;
     _responses[key] = calculate(parasitic_net, source_node_name, analysis_type, trans_type, slew);
   }
   return _responses.at(key);
 }
 
-DriverResponse InputPortResponseCalculator::calculate(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+DriverResponse InputPortResponseCalculator::calculate(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                       TransType trans_type, double input_slew)
 {
   DriverResponse result;
@@ -74,7 +83,7 @@ DriverResponse InputPortResponseCalculator::calculate(ParasiticNet& parasitic_ne
   std::vector<WaveformThresholds> loads;
   loads.reserve(model.get_term_node_list().size());
   for (std::size_t term_idx = 0; term_idx < model.get_term_node_list().size(); ++term_idx) {
-    std::string& node = model.get_term_node_list()[term_idx];
+    const std::string& node = model.get_term_node_list()[term_idx];
     std::string pin_name = _rc.pinName(node);
     LibertyCell* load_cell = _threshold.getThresholdTimingCell(pin_name);
     double load_threshold = normalizedThreshold(is_fall ? library.get_input_threshold_pct_fall() : library.get_input_threshold_pct_rise());
@@ -114,7 +123,7 @@ DriverResponse InputPortResponseCalculator::calculate(ParasiticNet& parasitic_ne
     return result;
   }
   for (std::size_t term_idx = 0; term_idx < model.get_term_node_list().size(); ++term_idx) {
-    std::string& node = model.get_term_node_list()[term_idx];
+    const std::string& node = model.get_term_node_list()[term_idx];
     std::string pin_name = _rc.pinName(node);
     if (result.loadFailed(node))
       continue;
@@ -127,7 +136,7 @@ DriverResponse InputPortResponseCalculator::calculate(ParasiticNet& parasitic_ne
   return result;
 }
 
-std::optional<double> InputPortResponseCalculator::slew(ParasiticNet& parasitic_net, std::string& source_node_name, std::string& sink_node_name,
+std::optional<double> InputPortResponseCalculator::slew(ParasiticNet& parasitic_net, const std::string& source_node_name, const std::string& sink_node_name,
                                                         AnalysisType analysis_type, TransType trans_type, double input_slew)
 {
   Database& database = _database;

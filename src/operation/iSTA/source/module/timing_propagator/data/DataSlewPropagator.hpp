@@ -28,7 +28,8 @@ namespace ista {
 class DataSlewPropagator
 {
  public:
-  explicit DataSlewPropagator(Database& database, DelayCalculator& delay) : _database(database), _delay(delay), _path_query(database) {}
+  explicit DataSlewPropagator(Database& database, DelayCalculator& delay, int threads = 1)
+      : _database(database), _delay(delay), _path_query(database), _threads(threads) {}
   void propagate();
 
  private:
@@ -45,5 +46,6 @@ class DataSlewPropagator
   Database& _database;
   DelayCalculator& _delay;
   TimingStateQuery _path_query;
+  int _threads;
 };
 }  // namespace ista

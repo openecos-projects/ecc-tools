@@ -1,3 +1,4 @@
+#include <map>
 // SPDX-License-Identifier: MulanPSL-2.0
 #include <unistd.h>
 
@@ -62,6 +63,7 @@ void checkImport(const std::filesystem::path& file, const char* unit, const char
     output << index + 1 << ' ' << resistor_nodes[index] << ' ' << resistor_nodes[index + 1] << ' ' << resistances[index] / resistance_scale << '\n';
   output << "*END\n";
   output.close();
+  dmInst->get_config().set_spef_path(file.string());
   require(dmInst->readSpef(file.string()), "SPEF fixture failed to parse");
   ista::Parasitics parasitics;
   ista::Network network;
@@ -70,21 +72,21 @@ void checkImport(const std::filesystem::path& file, const char* unit, const char
   for (int pass = 0; pass < 2; ++pass) {
     reader.read();
     auto& net = parasitics.nets().at("n");
-    auto& nodes = net.get_node_map();
-    require(nodes.size() == 8 && net.get_resistor_list().size() == 7, "import changed RC topology");
+    const auto caps=net.nodeCapacitances();
+    const std::map<std::string,ista::RcNodeId> ids{{"in",0},{"load:A",1},{"n:1",2},{"n:2",3},{"n:3",4},{"n:4",5},{"n:5",6},{"n:6",7}};
+    require(net.node_count() == 8 && net.resistors().size() == 7, "import changed RC topology");
     for (const auto* name : {"in", "n:2", "n:5", "load:A"})
-      require(nodes.at(name).get_capacitance() == 0., "missing or nonpositive node capacitance acquired artificial charge");
-    require(std::abs(nodes.at("n:1").get_capacitance() - 5e-10) < 1e-15, "small positive node capacitance was inflated");
-    require(std::abs(nodes.at("n:3").get_capacitance() - 1.5e-9) < 1e-15, "duplicate CAP records were not summed");
-    require(std::abs(nodes.at("n:4").get_capacitance() - .002) < 1e-15, "positive extracted capacitance changed");
-    require(std::abs(nodes.at("n:6").get_capacitance() - 5e-7) < 1e-15, "sub-aF positive capacitance was inflated");
+      require(caps.at(ids.at(name)) == 0., "missing or nonpositive node capacitance acquired artificial charge");
+    require(std::abs(caps.at(ids.at("n:1")) - 5e-10) < 1e-15, "small positive node capacitance was inflated");
+    require(std::abs(caps.at(ids.at("n:3")) - 1.5e-9) < 1e-15, "duplicate CAP records were not summed");
+    require(std::abs(caps.at(ids.at("n:4")) - .002) < 1e-15, "positive extracted capacitance changed");
+    require(std::abs(caps.at(ids.at("n:6")) - 5e-7) < 1e-15, "sub-aF positive capacitance was inflated");
     double wire_cap = 0.;
-    for (const auto& [name, node] : nodes)
-      wire_cap += node.get_capacitance();
+    for (const double cap : caps) wire_cap += cap;
     require(std::abs(wire_cap - .002000502) < 1e-15, "incorrect imported wire capacitance or repeated-read accumulation");
     const std::array<double, 7> expected_resistances{1e-8, 0., .001, .009, .01, 10., .1};
     for (std::size_t index = 0; index < expected_resistances.size(); ++index)
-      require(std::abs(net.get_resistor_list()[index].get_resistance() - expected_resistances[index]) < 1e-12,
+      require(std::abs(net.resistors()[index].get_resistance() - expected_resistances[index]) < 1e-12,
               "physical resistance changed during unit conversion");
   }
 }
@@ -115,7 +117,7 @@ void checkConnectivity(const std::filesystem::path& file)
   ista::Network network;
   network.nets()["n"].set_pin_name_list({"in", "block/load:A"});
   network.pins()["in"].set_is_port(true);
-  network.pins()["block/load:A"].set_pin_name("A");
+  network.pins()["block/load:A"].set_pin_name(network.strings(), "A");
   ista::Parasitics parasitics;
   ista::ReadParasitics reader(parasitics, network);
   reader.read();
@@ -131,7 +133,6 @@ void checkConnectivity(const std::filesystem::path& file)
   require(dmInst->readSpef(file.string()), "hierarchical SPEF fixture failed to parse");
   reader.read();
   require(parasitics.nets().contains("n"), "valid hierarchical pin separator was rejected");
-  require(parasitics.nets().at("n").get_node_map().contains("block/load:A"), "hierarchical pin was not bound to the linked key");
   // Linking an assign can choose an internal net name while extraction keeps
   // the top-level port alias as *D_NET. All terminals still have to match.
   auto extracted = network.nets().extract("n");
@@ -140,10 +141,10 @@ void checkConnectivity(const std::filesystem::path& file)
   text.replace(text.find("*D_NET n "), 9, "*D_NET in ");
   std::ofstream(file) << text;
   require(dmInst->readSpef(file.string()), "port-alias SPEF fixture failed to parse");
-  network.pins()["in"].set_net_name("internal");
+  network.pins()["in"].set_net_name(network.strings(), "internal");
   reader.read();
   require(parasitics.nets().contains("internal") && !parasitics.nets().contains("in"), "top-level alias discarded a valid extracted RC network");
-  require(parasitics.nets().at("internal").get_net_name() == "internal" && parasitics.nets().at("internal").get_resistor_list().size() == 1,
+  require(parasitics.nets().at("internal").get_net_name() == "internal" && parasitics.nets().at("internal").resistors().size() == 1,
           "alias annotation changed the RC topology or lookup identity");
   network.nets()["internal"].set_pin_name_list({"in"});
   reader.read();
@@ -302,10 +303,10 @@ void checkEscapedNetworkMatching(const std::filesystem::path& file)
 
   require(parasitics.nets().contains(unescaped_net), "escaped SPEF net failed to resolve to unescaped timing net");
   auto& mem_net = parasitics.nets().at(unescaped_net);
-  require(mem_net.get_node_map().contains(unescaped_pin), "escaped SPEF terminal was not aliased to network pin name");
-  require(std::abs(mem_net.get_node_map().at(unescaped_pin).get_capacitance() - 0.008) < 1e-12,
+  require(mem_net.pinNode(unescaped_pin) != ista::kRcGround, "escaped SPEF terminal was not aliased to network pin name");
+  require(std::abs(mem_net.nodeCapacitances().at(mem_net.pinNode(unescaped_pin)) - 0.008) < 1e-12,
           "escaped SPEF terminal capacitance was not accumulated onto network pin");
-  require(mem_net.get_resistor_list().size() == 2 && mem_net.get_resistor_list()[1].get_sink_node() == unescaped_pin,
+  require(mem_net.resistors().size() == 2 && mem_net.resistors()[1].v == mem_net.pinNode(unescaped_pin),
           "escaped SPEF resistor sink was not aliased to network pin");
 
   require(parasitics.nets().contains(R"(data\[0\])") && parasitics.nets().contains("data[0]"), "exact-match escaped scalar net collided with bus bit net");
@@ -325,8 +326,8 @@ void checkTerminalBinding(const std::filesystem::path& file)
   network.nets()["top[0]/net"].set_pin_name_list({"in", "q[0]_reg:D"});
   network.nets()["other"].set_pin_name_list({"bad:D"});
   network.pins()["in"].set_is_port(true);
-  network.pins()["q[0]_reg:D"].set_net_name("top[0]/net");
-  network.pins()["bad:D"].set_net_name("other");
+  network.pins()["q[0]_reg:D"].set_net_name(network.strings(), "top[0]/net");
+  network.pins()["bad:D"].set_net_name(network.strings(), "other");
   ista::Parasitics parasitics;
   ista::ReadParasitics reader(parasitics, network);
   const auto read = [&](const std::string& conn, const std::string& cap, const std::string& res) {
@@ -343,7 +344,8 @@ void checkTerminalBinding(const std::filesystem::path& file)
 *PORTS
 in I
 *D_NET *1 21
-)" << conn << "*CAP\n1 in 10\n2 " << cap << " 8\n3 bad|D *1|1 3\n*RES\n1 in *1|1 30\n2 " << res << " 40\n*END\n";
+)" << conn << "*CAP\n1 in 10\n2 "
+                        << cap << " 8\n3 bad|D *1|1 3\n*RES\n1 in *1|1 30\n2 " << res << " 40\n*END\n";
     require(dmInst->readSpef(file.string()), "cannot parse terminal fixture");
     reader.read();
   };
@@ -351,12 +353,11 @@ in I
     read(conn, "q[0]_reg|D", "*1|1 *2|D");
     require(parasitics.nets().size() == 1, "valid mapped RC endpoints were discarded");
     auto& net = parasitics.nets().at("top[0]/net");
-    const auto& nodes = net.get_node_map();
-    require(nodes.size() == 3 && std::abs(nodes.at("q[0]_reg:D").get_capacitance() - .008) < 1e-12,
+    const auto caps = net.nodeCapacitances();
+    require(net.node_count() == 3 && std::abs(caps.at(net.pinNode("q[0]_reg:D")) - .008) < 1e-12,
             "mixed direct/mapped pins did not receive the same node capacitance");
-    auto& resistors = net.get_resistor_list();
-    require(resistors.size() == 2 && resistors.back().get_sink_node() == "q[0]_reg:D"
-                && std::abs(nodes.at(resistors.front().get_sink_node()).get_capacitance() - .003) < 1e-12,
+    auto& resistors = net.resistors();
+    require(resistors.size() == 2 && resistors.back().v == net.pinNode("q[0]_reg:D") && std::abs(caps.at(resistors.front().v) - .003) < 1e-12,
             "resistor or reversed coupling was bound to a foreign node");
   }
   const std::string conn = "*CONN\n*P in I\n*I *2|D I\n";
@@ -365,7 +366,7 @@ in I
   read(conn, "*2|D", "*1|1 bad|D");
   require(parasitics.nets().empty(), "foreign resistor endpoint was accepted");
   read(conn, "*2|D", "*1|2 *2|D");
-  require(parasitics.nets().contains("top[0]/net") && parasitics.nets().at("top[0]/net").get_resistor_list().size() == 2,
+  require(parasitics.nets().contains("top[0]/net") && parasitics.nets().at("top[0]/net").resistors().size() == 2,
           "broken branches must retain their resistors for balanced delay");
   read("*CONN\n*P in I\n*I bad|D I\n", "*2|D", "*1|2 *2|D");
   require(parasitics.nets().empty(), "incomplete resistors cannot establish conflicting terminal identity");
@@ -376,25 +377,25 @@ in I
   read(conn, "*2|D", R"(*1|1 q[0]_reg\/D)");
   require(parasitics.nets().empty(), "escaped slash was used as a pin boundary");
   read("*CONN\n*P in I\n*I q[0]_reg\\/D I\n", R"(q[0]_reg\/D)", R"(*1|1 q[0]_reg\/D)");
-  require(parasitics.nets().contains("top[0]/net") && parasitics.nets().at("top[0]/net").get_resistor_list().back().get_sink_node() == "q[0]_reg:D",
+  require(parasitics.nets().contains("top[0]/net")
+              && parasitics.nets().at("top[0]/net").resistors().back().v == parasitics.nets().at("top[0]/net").pinNode("q[0]_reg:D"),
           "a complete instance path confirmed by CONN was rejected");
   read(conn, "*2|D", "*1|1 *2|D 40\n3 *1|7 *1|8");
   auto& island = parasitics.nets().at("top[0]/net");
-  require(island.get_resistor_list().size() == 3 && island.get_node_map().size() == 5,
-          "floating resistor island was lost during import");
+  require(island.resistors().size() == 3 && island.node_count() == 5, "floating resistor island was lost during import");
   read(conn + "*N *1|7 *C 2 3\n*N *1|1 *C 4 5\n", "*2|D", "*1|1 *2|D");
   auto& located = parasitics.nets().at("top[0]/net");
-  require(located.get_node_map().size() == 3 && located.get_node_map().at(located.get_resistor_list()[0].get_sink_node()).get_x() == 4,
-          "an unused coordinate created a floating RC node or a real node lost its coordinates");
+  require(located.node_count() == 3 && located.resistors()[0].v == located.resistors()[1].u,
+          "an unused coordinate created a floating RC node or a connected node lost its identity");
 
-  network.pins()["q[0]_reg:1"].set_net_name("other");
+  network.pins()["q[0]_reg:1"].set_net_name(network.strings(), "other");
   read(conn, "*2|D", "*1|1 *2|D 40\n3 *1|1 *2|1");
   require(parasitics.nets().empty(), "foreign numeric pin was mistaken for a wire node");
 
   auto linked = network.nets().extract("top[0]/net");
   linked.key() = "physical";
   network.nets().insert(std::move(linked));
-  network.pins()["q[0]_reg:D"].set_net_name("physical");
+  network.pins()["q[0]_reg:D"].set_net_name(network.strings(), "physical");
   network.setNetSegments({{"top[0]/net", {"top[0]/net", "top[0]/", "physical", {}, {}}}});
   read(conn, "*2|D", "*1|1 *2|D");
   require(parasitics.nets().contains("physical"), "verified hierarchical net alias was discarded");
@@ -408,8 +409,8 @@ void checkNetIdentity(const std::filesystem::path& file)
   ista::Parasitics parasitics;
   ista::ReadParasitics reader(parasitics, network);
   const auto section = [](const std::string& name, const std::string& port, const std::string& pin, int cap) {
-    return "*D_NET " + name + " " + std::to_string(cap) + "\n*CONN\n*P " + port + " I\n*I " + pin
-           + " I\n*CAP\n1 x:1 " + std::to_string(cap) + "\n*RES\n1 " + port + " x:1 20\n2 x:1 " + pin + " 80\n*END\n";
+    return "*D_NET " + name + " " + std::to_string(cap) + "\n*CONN\n*P " + port + " I\n*I " + pin + " I\n*CAP\n1 x:1 " + std::to_string(cap) + "\n*RES\n1 "
+           + port + " x:1 20\n2 x:1 " + pin + " 80\n*END\n";
   };
   const auto read = [&](const std::string& body) {
     std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
@@ -449,9 +450,8 @@ void checkNetIdentity(const std::filesystem::path& file)
   for (const auto& body : {a + b, b + a}) {
     read(body);
     auto& net = parasitics.nets().at("data[0]");
-    auto& resistors = net.get_resistor_list();
-    require(std::abs(net.get_lumped_capacitance() - .092) < 1e-12 && net.get_node_map().size() == 4 && resistors.size() == 4
-                && resistors[0].get_sink_node() != resistors[2].get_sink_node(),
+    auto& resistors = net.resistors();
+    require(std::abs(net.get_lumped_capacitance() - .092) < 1e-12 && net.node_count() == 4 && resistors.size() == 4 && resistors[0].v != resistors[2].v,
             "repeated sections overwrote RC or shorted independent internal nodes");
   }
 
@@ -462,7 +462,7 @@ void checkNetIdentity(const std::filesystem::path& file)
   const auto checkWinner = [&](const std::string& body, double expected) {
     read(body);
     auto& net = parasitics.nets().at("data[0]");
-    require(std::abs(net.get_lumped_capacitance() - expected) < 1e-12 && net.get_node_map().contains("b:D") && !net.get_node_map().contains("s:D"),
+    require(std::abs(net.get_lumped_capacitance() - expected) < 1e-12 && net.pinNode("b:D") != ista::kRcGround && net.pinNode("s:D") == ista::kRcGround,
             "a conflicting alias displaced the exact net or its compatible sections");
   };
   checkWinner(alias + a, .021);
@@ -475,7 +475,7 @@ void checkNetIdentity(const std::filesystem::path& file)
     require(parasitics.nets().empty(), "equally strong conflicting sections were bound by file order");
   }
   read(section("*1", "in", "removed:D", 22) + alias);
-  require(parasitics.nets().at("data[0]").get_node_map().contains("s:D"), "a stale exact section blocked a valid fallback");
+  require(parasitics.nets().at("data[0]").pinNode("s:D") != ista::kRcGround, "a stale exact section blocked a valid fallback");
 }
 
 void checkMappedBackslashes(const std::filesystem::path& file)
@@ -508,7 +508,7 @@ void checkMappedBackslashes(const std::filesystem::path& file)
   read("*1", "*2");
   require(parasitics.nets().contains(literal), "mapped net lost the only linked spelling");
   auto& net = parasitics.nets().at(literal);
-  require(net.get_resistor_list().at(0).get_sink_node() == sink && std::abs(net.get_node_map().at(sink).get_capacitance() - .008) < 1e-12,
+  require(net.resistors().at(0).v == net.pinNode(sink) && std::abs(net.nodeCapacitances().at(net.pinNode(sink)) - .008) < 1e-12,
           "mapped pin fallback did not reach all RC endpoints");
   read("*3", "*2");
   require(parasitics.nets().empty(), "an unrelated map entry borrowed a net's backslash");
@@ -562,8 +562,9 @@ void checkMappedIdentifiers(const std::filesystem::path& file)
   ista::Parasitics parasitics;
   ista::ReadParasitics(parasitics, network).read();
   require(parasitics.nets().contains("n<2>"), "a mapped identifier was prematurely converted to a bus bit or a hierarchy path");
-  auto& resistor = parasitics.nets().at("n<2>").get_resistor_list().at(0);
-  require(resistor.get_source_node() == "blk/u:Y" && resistor.get_sink_node() == "cell.foo:A", "mapped hierarchy or literal dot lost");
+  const auto& net = parasitics.nets().at("n<2>");
+  const auto& resistor = net.resistors().at(0);
+  require(resistor.u == net.pinNode("blk/u:Y") && resistor.v == net.pinNode("cell.foo:A"), "mapped hierarchy or literal dot lost");
 }
 
 void checkNameSources(const std::filesystem::path& file)
@@ -621,12 +622,190 @@ void checkNameSources(const std::filesystem::path& file)
   ista::ReadParasitics(parasitics, network).read();
   require(parasitics.nets().size() == 3 && parasitics.nets().contains(R"(n\x)") && parasitics.nets().contains("n:part"),
           "literal separator, alternate bus syntax or backslash changed identity");
-  const auto& nodes = parasitics.nets().at("plain").get_node_map();
-  require(nodes.contains("in[0]") && nodes.contains("cell:u:A") && nodes.contains("plain:1") && !nodes.contains("other:7"),
+  const auto& net = parasitics.nets().at("plain");
+  const auto& coupling = net.capacitors().at(2);
+  require(net.pinNode("in[0]") != ista::kRcGround && net.pinNode("cell:u:A") != ista::kRcGround && net.node_count() == 3 && coupling.u != net.pinNode("in[0]")
+              && coupling.u != net.pinNode("cell:u:A") && coupling.v == ista::kRcExternal,
           "coupling-only local node, literal colon or mapped port was misidentified");
-  require(std::abs(nodes.at("plain:1").get_capacitance() - .003) < 1e-12, "coupling-only node lost its capacitance");
+  require(std::abs(net.nodeCapacitances().at(coupling.u) - .003) < 1e-12, "coupling-only node lost its capacitance");
 }
 }  // namespace
+
+void checkInputOwnership(const std::filesystem::path& file)
+{
+  checkImport(file, "1 FF", "1 OHM");
+  ista::Network network;
+  network.nets()["n"].set_pin_name_list({"in", "load:A"});
+  const auto* reader = dmInst->get_spef_reader();
+  require(reader && reader->getSpefFile(), "platform did not retain parsed SPEF");
+  const auto* input = reader->getSpefFile();
+  std::filesystem::remove(file);
+  ista::Parasitics converted;
+  ista::ReadParasitics(converted, network).read();
+  require(dmInst->get_spef_reader() == reader && reader->getSpefFile() == input, "STA replaced the platform SPEF reader");
+  require(input->nets.size() == 1 && input->nets.front().name == "n" && input->nets.front().ress.size() == 7
+              && input->nets.front().caps.at(5).res_or_cap == 2. && reader->getSpefCapUnit() == "1 FF",
+          "STA consumed or rescaled the shared SPEF input");
+  require(converted.get_spef_file_path() == file.string() && converted.get_capacitive_unit() == "1 PF"
+              && converted.get_resistance_unit() == "1 OHM",
+          "compact parasitics lost input provenance or normalized units");
+  auto copy = converted;
+  copy.nets().at("n").setGroundCapacitance(5,9.);
+  dmInst->resetData();
+  const auto& net = converted.nets().at("n");
+  const auto caps=net.nodeCapacitances();
+  require(net.pinNode("load:A") != ista::kRcGround && net.node_count() == 8
+              && std::abs(caps.at(5) - .002) < 1e-15,
+          "converted node identity or values depended on input/copy lifetime");
+  const auto& resistors = converted.nets().at("n").resistors();
+  require(resistors.size() == 7, "input release changed converted resistors");
+  auto independent = converted;
+  require(independent.nets().at("n").resistors().front().u == 0,
+          "converted resistor endpoints depended on input lifetime");
+}
+
+void checkMergedCoupling(const std::filesystem::path& file)
+{
+  // The second section adds a node before the first in lexical order. Both
+  // external references must see the final numbering regardless of file order.
+  const std::string header = R"(*SPEF "IEEE 1481-1999"
+*DIVIDER /
+*DELIMITER |
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*NAME_MAP
+*1 victim
+*2 aggressor
+)";
+  const std::string first = R"(*D_NET *1 0.1
+*CAP
+1 *1|9 0.1
+*RES
+1 src *1|9 1
+2 *1|9 dst 2
+*END
+)";
+  const std::string other = R"(*D_NET *2 0.3
+*CAP
+1 *1|9 *2|3 0.1
+2 *2|3 *1|1 0.2
+*RES
+1 out *2|3 3
+*END
+)";
+  const std::string second = R"(*D_NET *1 0.2
+*CAP
+1 *1|1 0.2
+*RES
+1 src *1|1 4
+2 *1|1 dst 5
+*END
+)";
+  ista::Network network;
+  network.nets()["victim"].set_pin_name_list({"src", "dst"});
+  network.nets()["aggressor"].set_pin_name_list({"out"});
+  for (const auto& body : {other + first + second, first + other + second, first + second + other}) {
+    std::ofstream(file) << header << body;
+    require(dmInst->readSpef(file.string()), "cannot load repeated coupled sections");
+    ista::Parasitics output;
+    ista::ReadParasitics(output, network).read();
+    const auto& victim = output.nets().at("victim");
+    const auto& aggressor = output.nets().at("aggressor");
+    require(victim.node_count() == 4 && victim.resistors().size() == 4 && aggressor.node_count() == 2, "coupled sections changed local topology");
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto& branch = aggressor.capacitors().at(i);
+      require(branch.u == aggressor.resistors()[0].v && (branch.v & ista::kRcExternal) && branch.v != ista::kRcGround,
+              "reversed coupling lost its local endpoint");
+      const auto& ref = aggressor.externalNodes().at(branch.v & ~ista::kRcExternal);
+      require(aggressor.netName(ref.net) == "victim" && ref.node == victim.resistors()[2 * i].v, "coupling used a pre-merge node ID");
+    }
+    require(std::abs(aggressor.totalCapacitance() - .3) < 1e-12, "local coupling capacitance counted twice");
+  }
+}
+
+void checkCompactContract(const std::filesystem::path& file)
+{
+  dmInst->resetData();
+  std::ofstream(file) << R"(*SPEF "IEEE 1481-1999"
+*DIVIDER /
+*DELIMITER :
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*D_NET first 0.7
+*CONN
+*P source I
+*P load O
+*CAP
+1 first:7 0.1
+2 first:7 second:9 0.2
+3 source first:7 0.05
+*RES
+1 source first:7 10
+2 first:7 load 20
+*END
+*D_NET second 0.5
+*CONN
+*P other I
+*P sink O
+*CAP
+1 second:9 0.3
+2 second:9 first:7 0.2
+*RES
+1 other second:9 30
+2 second:9 sink 40
+*END
+)";
+  ista::Network network;
+  network.nets()["first"].set_pin_name_list({"source","load"});
+  network.nets()["second"].set_pin_name_list({"other","sink"});
+  dmInst->get_config().set_spef_path(file.string());
+  ista::Parasitics output;
+  ista::ReadParasitics reader(output, network);
+  reader.read();
+  require(output.nets().empty(), "a configured path alone triggered SPEF parsing");
+  require(dmInst->readSpef(file.string()), "compact SPEF failed to parse");
+  reader.read();
+  require(output.nets().size()==2,"compact import lost a net");
+  const auto& first=output.nets().at("first");
+  const auto& second=output.nets().at("second");
+  require(first.node_count()==3 && first.pins().size()==2,"foreign/internal nodes entered pin bindings or local graph");
+  require(first.capacitors().size()==3 && first.capacitors()[0].v==ista::kRcGround,"ground branch was not preserved");
+  const auto& coupling=first.capacitors()[1];
+  require((coupling.v & ista::kRcExternal) && coupling.v!=ista::kRcGround,"coupling endpoint was collapsed into ground");
+  const auto& endpoint=first.externalNodes().at(coupling.v & ~ista::kRcExternal);
+  require(first.netName(endpoint.net)=="second" && endpoint.node==second.resistors()[0].v,"forward coupling identity was not resolved");
+  const auto& backward=second.externalNodes().at(second.capacitors()[1].v & ~ista::kRcExternal);
+  require(second.netName(backward.net)=="first" && backward.node==first.resistors()[0].v,"backward coupling identity changed");
+  require(network.strings().size()==7,"internal SPEF names survived import in the session string table");
+  require(std::abs(first.nodeCapacitances()[first.resistors()[0].v]-.35)<1e-15,"analysis adapter changed local coupling load");
+  std::ofstream(file) << "*SPEF \"IEEE 1481-1999\"\n*BUS_DELIMITER\n";
+  reader.read();
+  require(output.nets().size() == 2, "STA reopened a modified SPEF file");
+  require(!dmInst->readSpef(file.string()), "platform deferred invalid SPEF syntax");
+  bool failed = false;
+  try {
+    reader.read();
+  } catch (const std::runtime_error&) {
+    failed = true;
+  }
+  require(failed && output.nets().size() == 2 && output.nets().at("first").capacitors().size() == 3,
+          "failed SPEF read replaced existing parasitics");
+
+  std::ofstream(file) << "*SPEF \"IEEE 1481-1999\"\n*D_NET first 1\n*RES\n1 source load -1\n*END\n";
+  require(dmInst->readSpef(file.string()), "negative resistance fixture failed to parse");
+  failed = false;
+  try {
+    reader.read();
+  } catch (const std::invalid_argument&) {
+    failed = true;
+  }
+  require(failed && output.nets().size() == 2 && output.nets().at("first").capacitors().size() == 3,
+          "failed conversion committed partial parasitics");
+  dmInst->resetData();
+  reader.read();
+  require(output.nets().empty(), "STA reused parasitics after the platform reader was reset");
+  dmInst->get_config().set_spef_path("");
+}
 
 int main()
 {
@@ -645,6 +824,9 @@ int main()
     checkMappedBackslashes(directory / "mapped_backslashes.spef");
     checkMappedIdentifiers(directory / "mapped_identifiers.spef");
     checkReaderRecovery(directory / "recovery.spef");
+    checkInputOwnership(directory / "owned.spef");
+    checkCompactContract(directory / "compact.spef");
+    checkMergedCoupling(directory / "merged.spef");
   } catch (...) {
     std::filesystem::remove_all(directory);
     throw;

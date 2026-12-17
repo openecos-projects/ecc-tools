@@ -38,8 +38,8 @@ TransType opposite(TransType transition)
 std::vector<TransType> cellOutputTransitions(Database& database, Arc& arc, TransType input)
 {
   std::set<TransType> result;
-  if (arc.libertyArcId()) {
-    if (auto* cell_arc = database.liberty().findCellArc(*arc.libertyArcId()); cell_arc != nullptr) {
+  if (arc.libertyArcId(database.strings())) {
+    if (auto* cell_arc = database.liberty().findCellArcView(*arc.libertyArcId(database.strings())); cell_arc != nullptr) {
       for (const TimingArc& timing_arc : cell_arc->get_timing_arc_list()) {
         const auto trigger = timing_arc.get_trigger_trans_type();
         if (trigger != TransType::kNone && trigger != input)
@@ -82,7 +82,7 @@ void propagate(Database& database, ExceptionThroughIndex& through_index)
       for (const auto analysis : {AnalysisType::kMax, AnalysisType::kMin}) {
         for (const auto source_type : {PathSourceType::kInput, PathSourceType::kRegister}) {
           for (const auto input_transition : {TransType::kRise, TransType::kFall}) {
-            if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(), input_transition, arc.get_type() == ArcType::kNet))
+            if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_source_pin(database.strings()), input_transition, arc.get_type() == ArcType::kNet))
               continue;
             const auto source_analysis = source.get_path_state_map().find(analysis);
             if (source_analysis == source.get_path_state_map().end())
@@ -99,11 +99,11 @@ void propagate(Database& database, ExceptionThroughIndex& through_index)
               if (source_state.get_is_clock_source_path())
                 continue;
               for (const auto output_transition : outputs) {
-                if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(), output_transition,
+                if (!allowsTransition(database.network(), database.graph().simValues(), arc.get_sink_pin(database.strings()), output_transition,
                                       arc.get_type() == ArcType::kCell))
                   continue;
-                const auto progress = matcher.advanceState(through_index, source_state.get_exception_state_list(), arc.get_sink_pin(), output_transition,
-                                                           arc.get_type() == ArcType::kNet ? arc.get_source_pin() : "");
+                const auto progress = matcher.advanceState(through_index, source_state.get_exception_state_list(), arc.get_sink_pin(database.strings()), output_transition,
+                                                           arc.get_type() == ArcType::kNet ? arc.get_source_pin(database.strings()) : "");
                 const auto tag
                     = matcher.makePathStateTag(source_state.get_clock_name(), source_state.get_launch_clock_trans_type(), progress,
                                                source_state.get_is_clock_source_path(), source_state.crprPathTag(), source_state.get_launch_clock_edge_index());
@@ -113,12 +113,12 @@ void propagate(Database& database, ExceptionThroughIndex& through_index)
                 TimingPathState target = source_state;
                 target.set_arrival(kModelReferenceArrival);
                 target.set_slew(kModelReferenceSlew);
-                target.set_predecessor(arc.get_source_pin());
+                target.set_predecessor(database.strings(), arc.get_source_pin(database.strings()));
                 target.set_predecessor_arc_idx(arc_index);
                 target.set_predecessor_arc_delay(0.0);
-                target.set_predecessor_path_state_tag(source_tag);
+                target.set_predecessor_path_state_tag(database.strings(), source_tag);
                 target.set_exception_state_list(progress);
-                target.set_path_state_tag(tag);
+                target.set_path_state_tag(database.strings(), tag);
                 target.set_trans_type(output_transition);
                 target.set_predecessor_trans_type(input_transition);
                 target_map.emplace(tag, std::move(target));

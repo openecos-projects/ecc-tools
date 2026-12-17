@@ -12,10 +12,10 @@ int main()
   DataManager::initInst();
   auto& database = STADM.getDatabase();
   auto& pin = database.network().pins()["in"];
-  pin.set_full_name("in");
+  pin.set_full_name(database.strings(), "in");
   pin.set_is_port(true);
   pin.set_direction(PinDirection::kInput);
-  pin.set_net_name("n");
+  pin.set_net_name(database.strings(), "n");
   auto& net = database.network().nets()["n"];
   net.set_net_name("n");
   net.set_driver_pin("in");

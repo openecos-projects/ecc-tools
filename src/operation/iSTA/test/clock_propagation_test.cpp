@@ -22,9 +22,9 @@ void generatedInsertion()
   constexpr double rise_delay = .1, fall_delay = .2, early = .8, late = 1.2;
   auto add_pin = [&](const std::string& name, const std::string& instance, PinDirection direction) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_pin_name(instance.empty() ? name : name.substr(instance.size() + 1));
-    pin.set_instance_name(instance);
+    pin.set_full_name(db.strings(), name);
+    pin.set_pin_name(db.strings(), instance.empty() ? name : name.substr(instance.size() + 1));
+    pin.set_instance_name(db.strings(), instance);
     pin.set_is_port(instance.empty());
     pin.set_direction(direction);
     if (!instance.empty())
@@ -66,7 +66,7 @@ void generatedInsertion()
     net.set_net_name(name);
     net.set_pin_name_list(pins);
     for (const auto& pin : pins)
-      db.network().pins().at(pin).set_net_name(name);
+      db.network().pins().at(pin).set_net_name(db.strings(), name);
   };
   add_net("clk", {"clk", "ci0:A"});
   add_net("common", {"ci0:Y", "launch:CK", "ci1:A"});
@@ -113,7 +113,7 @@ void sourceProbe()
   auto& pin = db.network().pins()["in"];
   pin.set_is_port(true);
   pin.set_direction(PinDirection::kInput);
-  pin.set_full_name("in");
+  pin.set_full_name(db.strings(), "in");
   db.graph().points()["in"] = TimingPoint{};
   for (const auto& name : {"a", "b"}) {
     auto& clock = db.sdc().get_clock_map()[name];
@@ -149,8 +149,8 @@ void sharedArc(bool slow_first, AnalysisType mode, TransType edge, bool derate =
   }
   for (const auto& name : {"u:A", "u:Y"}) {
     auto& pin = db.network().pins()[name];
-    pin.set_full_name(name);
-    pin.set_instance_name("u");
+    pin.set_full_name(db.strings(), name);
+    pin.set_instance_name(db.strings(), "u");
     db.graph().points()[name] = TimingPoint{};
   }
   TimingArc timing;
@@ -167,9 +167,9 @@ void sharedArc(bool slow_first, AnalysisType mode, TransType edge, bool derate =
   db.liberty().get_cell_map()["BUF"].get_cell_arc_list().push_back(cell);
   Arc arc;
   arc.set_type(ArcType::kCell);
-  arc.set_source_pin("u:A");
-  arc.set_sink_pin("u:Y");
-  arc.setLibertyArcId(LibertyArcId{"BUF", 0});
+  arc.set_source_pin(db.strings(), "u:A");
+  arc.set_sink_pin(db.strings(), "u:Y");
+  arc.setLibertyArcId(db.strings(), LibertyArcId{"BUF", 0});
   arc.get_input_output_delay_map()[mode][edge][output] = 0.;
   db.graph().arcs().push_back(arc);
   std::vector<std::string> sources{"u:A"};

@@ -2,5 +2,5 @@ add_subdirectory(clock)
 add_subdirectory(data)
 
 add_library(ista_required_propagator RequiredPropagator.cpp)
-target_link_libraries(ista_required_propagator PUBLIC ista_path_checker)
+target_link_libraries(ista_required_propagator PUBLIC ista_path_checker PRIVATE OpenMP::OpenMP_CXX)
 target_include_directories(ista_required_propagator PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

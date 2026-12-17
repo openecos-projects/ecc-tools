@@ -92,7 +92,10 @@ endforeach()
 if(TARGET ista_data_arrival_propagator)
   # Arrival consumes stored delays and slews; it does not run the delay_calculator/slew pass.
   ista_require_dependencies(ista_data_arrival_propagator
-    "^ista_(model|common|logger|monitor|utility|toolkit|graph_query|sdc|network|delay_data)$")
+    "^ista_(model|common|logger|monitor|utility|toolkit|graph_query|sdc|network|delay_data|propagation_level_plan)$")
+endif()
+if(TARGET ista_propagation_level_plan)
+  ista_require_dependencies(ista_propagation_level_plan "^ista_(model|common|logger|graph_query|delay_data)$")
 endif()
 
 # Session and interpreter setup do not belong to domain queries or writers.

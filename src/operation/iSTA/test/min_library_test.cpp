@@ -62,12 +62,12 @@ void design(Database& db)
     net.set_pin_name_list({member, full});
     for (const auto& name : {member, full}) {
       auto& pin = db.network().pins()[name];
-      pin.set_full_name(name);
-      pin.set_pin_name(member);
+      pin.set_full_name(db.strings(), name);
+      pin.set_pin_name(db.strings(), member);
       pin.set_is_port(name == member);
-      pin.set_instance_name(name == member ? "" : "u");
+      pin.set_instance_name(db.strings(), name == member ? "" : "u");
       pin.set_direction(member == "Y" ? PinDirection::kOutput : PinDirection::kInput);
-      pin.set_net_name(member);
+      pin.set_net_name(db.strings(), member);
     }
     instance.get_pin_name_list().push_back(full);
   }

@@ -18,9 +18,9 @@ int main()
   auto& cell = db.liberty().get_cell_map()["FF"];
   cell.set_library_name("lib");
   auto& pin = db.network().pins()["block/ff:CK"];
-  pin.set_full_name("block/ff:CK");
-  pin.set_instance_name("block/ff");
-  pin.set_pin_name("CK");
+  pin.set_full_name(db.strings(), "block/ff:CK");
+  pin.set_instance_name(db.strings(), "block/ff");
+  pin.set_pin_name(db.strings(), "CK");
   auto& clock = db.sdc().get_clock_map()["clk"];
   clock.set_clock_name("clk");
   clock.set_period(2.);

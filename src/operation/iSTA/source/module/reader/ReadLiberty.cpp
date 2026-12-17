@@ -99,9 +99,9 @@ void ReadLiberty::checkCellReferences() const
   for (const auto& [name, pin] : _network.pins()) {
     if (pin.get_is_port())
       continue;
-    const auto& instance = _network.instances().at(pin.get_instance_name());
+    const auto& instance = _network.instances().at(pin.get_instance_name(_network.strings()));
     if (!_liberty.get_cell_map().contains(instance.get_cell_name()))
-      missing[instance.get_cell_name()].insert(pin.get_instance_name());
+      missing[instance.get_cell_name()].insert(pin.get_instance_name(_network.strings()));
   }
   if (missing.empty())
     return;

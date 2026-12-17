@@ -42,24 +42,26 @@ class RcModelBuilder
     _parasitic_dmp_model_cache.clear();
     _parasitic_arnoldi_model_cache.clear();
   }
-  ParasiticDmpModel& dmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
-  ParasiticArnoldiModel& arnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
+  ParasiticDmpModel& dmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
+  ParasiticArnoldiModel& arnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
 
  private:
+  void selectNet(const std::string& net) { if (_active_net != net) { clear(); _active_net = net; } }
+  std::string _active_net;
   using ArnoldiModelKey = std::tuple<std::string, std::string, AnalysisType, TransType>;
 
-  std::string getParasiticDmpModelKey(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
-  ParasiticDmpModel buildParasiticDmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
+  std::string getParasiticDmpModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
+  ParasiticDmpModel buildParasiticDmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
   void buildParasiticDmpPiModel(ParasiticDmpModel& dmp_model, std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
                                 std::vector<double>& capacitance_list);
-  void buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, std::vector<std::string>& node_name_list, std::vector<int32_t>& parent_idx_list,
-                                      std::vector<double>& resistance_list, std::vector<double>& capacitance_list, std::string& source_node_name);
+  void buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list, std::vector<int32_t>& parent_idx_list,
+                                      std::vector<double>& resistance_list, std::vector<double>& capacitance_list, const std::string& source_node_name);
   ParasiticDmpLoadModel buildParasiticDmpLoadModel(double moment1, double moment2, double moment3);
-  ArnoldiModelKey getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
-  ParasiticArnoldiModel buildParasiticArnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+  ArnoldiModelKey getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type);
+  ParasiticArnoldiModel buildParasiticArnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                    TransType trans_type);
-  void initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, std::vector<std::string>& node_name_list, std::string& source_node_name);
-  void updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<std::string>& node_name_list,
+  void initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list, const std::string& source_node_name);
+  void updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list,
                                    std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list, std::vector<double>& capacitance_list,
                                    std::vector<std::size_t>& term_point_idx_list);
   void updateParasiticArnoldiProjection(ParasiticArnoldiModel& arnoldi_model, std::vector<double>& basis_list, std::vector<std::size_t>& term_point_idx_list,

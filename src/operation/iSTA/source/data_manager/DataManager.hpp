@@ -18,6 +18,7 @@
 
 #include <any>
 #include <map>
+#include <memory>
 #include <string>
 
 #include "Config.hpp"
@@ -41,13 +42,15 @@ class DataManager
 
   Config& getConfig() { return _config; }
   Database& getDatabase() { return _database; }
+  // Follow the live database even when a design reload replaces its network.
+  StringTable& getStringTable() { return _database.strings(); }
 
  private:
   static DataManager* _dm_instance;
 
   // config & database
   Config _config;
-  Database _database;
+  Database _database{std::make_shared<StringTable>()};
 
   DataManager() = default;
   DataManager(const DataManager& other) = delete;

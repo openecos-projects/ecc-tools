@@ -93,10 +93,9 @@ class TimingStateQuery
   bool prunePathStates(TimingPoint& point, std::size_t remaining_arcs, const std::vector<std::string_view>* allowed_clocks = nullptr) const;
   double roundTime(double time);
   std::vector<TransType> getOutputTransTypeList(Arc& arc, AnalysisType analysis_type, TransType input_trans_type);
-  double getArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type);
   double getArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type);
   double getDataArcDelay(Arc& arc, AnalysisType analysis_type, TransType input_trans_type, TransType output_trans_type);
-  double maxDataArcDelay(Arc& arc);
+  std::optional<double> maxDataArcDelay(Arc& arc);
   double deratedDelay(double nominal, AnalysisType analysis, bool clock_path, TransType edge, DerateDelay kind, const std::string& pin_name) const;
   bool hasPathState(TimingPoint& timing_point, AnalysisType analysis_type, PathSourceType source_type);
   bool hasPathState(TimingPoint& timing_point, AnalysisType analysis_type, PathSourceType source_type, TransType trans_type);

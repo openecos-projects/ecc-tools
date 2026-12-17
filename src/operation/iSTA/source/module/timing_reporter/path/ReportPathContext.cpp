@@ -83,7 +83,7 @@ bool ReportPathContext::isRegisterStartPoint(const std::string& name)
   const auto pin = _database.network().pins().find(name);
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return false;
-  const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (instance == _database.network().instances().end() || !instance->second.get_is_sequential() || !hasClockPoint(instance->second.get_clock_pin_name()))
     return false;
   return name == instance->second.get_output_pin_name();
@@ -94,7 +94,7 @@ bool ReportPathContext::isRegisterEndPoint(const std::string& name)
   const auto pin = _database.network().pins().find(name);
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return false;
-  const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (instance == _database.network().instances().end() || !instance->second.get_is_sequential() || !hasClockPoint(instance->second.get_clock_pin_name()))
     return false;
   for (const auto& check : instance->second.get_check_arc_list())
@@ -126,11 +126,11 @@ ReportEndpoint ReportPathContext::startPoint(TimingPath& path)
   if (pin == _database.network().pins().end())
     return result;
   const auto clock = getClockName(path);
-  const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (!pin->second.get_is_port() && instance != _database.network().instances().end()) {
     if (instance->second.get_is_sequential() && isInternalStartPoint(path))
       return {getReportPinName(instance->second.get_clock_pin_name()), "(internal path startpoint clocked by " + clock + ")"};
-    result.name = pin->second.get_instance_name();
+    result.name = pin->second.get_instance_name(_database.strings());
   }
   if (isClockSourceStartPoint(path.get_start_point()))
     result.description = "(clock source '" + clock + "')";
@@ -148,7 +148,7 @@ bool ReportPathContext::isInternalStartPoint(TimingPath& path)
   const auto pin = _database.network().pins().find(path.get_start_point());
   if (pin == _database.network().pins().end())
     return false;
-  const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (instance == _database.network().instances().end())
     return false;
   return path.get_start_point() == instance->second.get_clock_pin_name()
@@ -175,20 +175,20 @@ std::optional<bool> ReportPathContext::getTieDriverValue(const std::string& name
   const auto pin = _database.network().pins().find(name);
   if (pin == _database.network().pins().end())
     return std::nullopt;
-  const auto net = _database.network().nets().find(pin->second.get_net_name());
+  const auto net = _database.network().nets().find(pin->second.get_net_name(_database.strings()));
   if (net == _database.network().nets().end())
     return std::nullopt;
   for (const auto& driver_name : net->second.get_driver_pin_list()) {
     const auto driver = _database.network().pins().find(driver_name);
     if (driver == _database.network().pins().end() || driver->second.get_is_port())
       continue;
-    const auto instance = _database.network().instances().find(driver->second.get_instance_name());
+    const auto instance = _database.network().instances().find(driver->second.get_instance_name(_database.strings()));
     if (instance == _database.network().instances().end())
       continue;
     const auto cell = _database.liberty().get_cell_map().find(instance->second.get_cell_name());
     if (cell == _database.liberty().get_cell_map().end() || cell->second.get_is_sequential())
       continue;
-    const auto port = cell->second.get_port_map().find(driver->second.get_pin_name());
+    const auto port = cell->second.get_port_map().find(driver->second.get_pin_name(_database.strings()));
     if (port == cell->second.get_port_map().end() || !port->second.get_is_output())
       continue;
     const auto value = port->second.get_function_expression().evaluate_constant({});
@@ -207,7 +207,7 @@ ReportEndpoint ReportPathContext::endPoint(TimingPath& path)
   if (pin->second.get_is_port())
     result.description = "(output port clocked by " + path.get_capture_clock_name() + ")";
   else {
-    result.name = pin->second.get_instance_name();
+    result.name = pin->second.get_instance_name(_database.strings());
     result.description = getEndPointCheckText(path);
   }
   return result;
@@ -284,7 +284,7 @@ std::string ReportPathContext::getStartClockPin(TimingPath& path)
   const auto pin = _database.network().pins().find(path.get_start_point());
   if (pin == _database.network().pins().end() || pin->second.get_is_port())
     return {};
-  const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   return instance == _database.network().instances().end() ? std::string{} : instance->second.get_clock_pin_name();
 }
 
@@ -295,7 +295,7 @@ std::optional<std::size_t> ReportPathContext::getPinFanout(const std::string& pi
   if (pin_it == database.network().pins().end()) {
     return std::nullopt;
   }
-  auto net_it = database.network().nets().find(pin_it->second.get_net_name());
+  auto net_it = database.network().nets().find(pin_it->second.get_net_name(database.strings()));
   if (net_it == database.network().nets().end()) {
     return std::nullopt;
   }
@@ -365,7 +365,7 @@ std::string ReportPathContext::getPinLabel(const std::string& name)
   const auto pin = _database.network().pins().find(name);
   if (pin == _database.network().pins().end())
     return label;
-  const auto instance = _database.network().instances().find(pin->second.get_instance_name());
+  const auto instance = _database.network().instances().find(pin->second.get_instance_name(_database.strings()));
   if (instance != _database.network().instances().end())
     label += " (" + instance->second.get_cell_name() + ")";
   return label;

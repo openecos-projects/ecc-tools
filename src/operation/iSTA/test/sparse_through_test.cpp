@@ -34,9 +34,9 @@ static void command(const std::string& text)
 static void addPin(Database& database, const std::string& name, const std::string& instance, PinDirection direction)
 {
   auto& pin = database.network().pins()[name];
-  pin.set_full_name(name);
-  pin.set_pin_name(instance.empty() ? name : name.substr(name.find(':') + 1));
-  pin.set_instance_name(instance);
+  pin.set_full_name(database.strings(), name);
+  pin.set_pin_name(database.strings(), instance.empty() ? name : name.substr(name.find(':') + 1));
+  pin.set_instance_name(database.strings(), instance);
   pin.set_is_port(instance.empty());
   pin.set_direction(direction);
   if (!instance.empty())
@@ -80,7 +80,7 @@ static void addNet(Database& database, const std::string& name, std::vector<std:
   net.set_net_name(name);
   net.set_pin_name_list(std::move(pins));
   for (const auto& pin : net.get_pin_name_list())
-    database.network().pins().at(pin).set_net_name(name);
+    database.network().pins().at(pin).set_net_name(database.strings(), name);
 }
 
 static TimingData snapshot(bool model_only)

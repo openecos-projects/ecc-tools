@@ -11,6 +11,12 @@
 本目录的 `TimingDataExporter`、`LibertyDataExporter` 和 `EndpointQualifier` 负责从内部数据库生成这些值。
 `source/module/TimingAnalyzer` 编排建图、时钟、数据、路径和电气检查；报告与写出由入口按操作调用。消费者无需包含这些实现头。
 
+## 线程数
+
+每次调用 `init_sta` 或 `initSTA` 时，若省略 `-thread_number`，iSTA 使用 OpenMP 检测到的可用逻辑 CPU 数，
+并遵守 OpenMP 的线程上限。可用 `init_sta -thread_number 8` 显式指定线程数。
+上一轮的显式设置不会影响下一轮的默认值。实际并行度还取决于各阶段的工作量和拓扑层宽。
+
 ## C++ 与 CMake 用法
 
 ```cmake

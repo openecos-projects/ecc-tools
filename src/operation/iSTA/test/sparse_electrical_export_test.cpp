@@ -33,9 +33,9 @@ int main()
     for (const auto* port_name : {input, output}) {
       const std::string name = std::string(instance_name) + ":" + port_name;
       auto& pin = database.network().pins()[name];
-      pin.set_full_name(name);
-      pin.set_pin_name(port_name);
-      pin.set_instance_name(instance_name);
+      pin.set_full_name(database.strings(), name);
+      pin.set_pin_name(database.strings(), port_name);
+      pin.set_instance_name(database.strings(), instance_name);
       pin.set_direction(port_name == input ? PinDirection::kInput : PinDirection::kOutput);
       instance.get_pin_name_list().push_back(name);
       auto& port = cell.get_port_map()[port_name];
@@ -58,7 +58,7 @@ int main()
   net.set_net_name("connection");
   net.set_pin_name_list({"lat:Q", "merge:A"});
   for (const auto* name : {"lat:Q", "merge:A"})
-    database.network().pins().at(name).set_net_name("connection");
+    database.network().pins().at(name).set_net_name(database.strings(), "connection");
   snapshot.net_arcs.push_back({"lat:Q", "merge:A"});
   GraphBuilder(database).build();
 

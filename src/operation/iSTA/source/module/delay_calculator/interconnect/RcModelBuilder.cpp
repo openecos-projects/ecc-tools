@@ -40,12 +40,13 @@ namespace {
 // Ideal resistors identify voltages exactly. Contract their connected
 // components before forming conductances, preserving parallel branches and
 // every terminal's projection into the resulting network.
-bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vector<std::string>& names,
+bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vector<RcNodeId>& names,
                     std::vector<int32_t>& parents, std::vector<double>& resistances, std::vector<double>& capacitances,
                     std::vector<std::size_t>& terminals)
 {
   const auto count = names.size();
-  std::map<std::string, std::size_t> indices;
+  for (RcNodeId id = 0; id < original.node_count(); ++id) contracted.addNode();
+  std::map<RcNodeId, std::size_t> indices;
   std::vector<std::size_t> roots(count);
   for (std::size_t i = 0; i < count; ++i) {
     indices[names[i]] = i;
@@ -58,13 +59,13 @@ bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vecto
     }
     return node;
   };
-  for (auto& resistor : original.get_resistor_list()) {
-    if (!indices.contains(resistor.get_source_node()) || !indices.contains(resistor.get_sink_node()))
+  for (auto& resistor : original.resistors()) {
+    if (!indices.contains(resistor.u) || !indices.contains(resistor.v))
       continue;
     if (!(resistor.get_resistance() >= 0.) || !std::isfinite(resistor.get_resistance()))
       return false;
     if (resistor.get_resistance() == 0.) {
-      const auto a = root(indices.at(resistor.get_source_node())), b = root(indices.at(resistor.get_sink_node()));
+      const auto a = root(indices.at(resistor.u)), b = root(indices.at(resistor.v));
       roots[std::max(a, b)] = std::min(a, b);
     }
   }
@@ -72,18 +73,18 @@ bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vecto
   for (std::size_t i = 0; i < count; ++i)
     merged_caps[root(i)] += capacitances[i];
   std::vector<std::vector<std::pair<std::size_t, double>>> adjacency(count);
-  for (auto& resistor : original.get_resistor_list()) {
-    if (!indices.contains(resistor.get_source_node()) || !indices.contains(resistor.get_sink_node()))
+  for (auto& resistor : original.resistors()) {
+    if (!indices.contains(resistor.u) || !indices.contains(resistor.v))
       continue;
-    const auto a = root(indices.at(resistor.get_source_node())), b = root(indices.at(resistor.get_sink_node()));
+    const auto a = root(indices.at(resistor.u)), b = root(indices.at(resistor.v));
     if (a == b)
       continue;
     adjacency[a].emplace_back(b, resistor.get_resistance() * 1e-3);
     adjacency[b].emplace_back(a, resistor.get_resistance() * 1e-3);
     auto branch = resistor;
-    branch.set_source_node(names[a]);
-    branch.set_sink_node(names[b]);
-    contracted.get_resistor_list().push_back(std::move(branch));
+    branch.u = names[a];
+    branch.v = names[b];
+    contracted.resistors().push_back(std::move(branch));
   }
   std::vector<std::size_t> order{root(0)};
   std::vector<std::size_t> mapped(count, count);
@@ -105,7 +106,7 @@ bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vecto
     if (terminal == count)
       return false;
   }
-  std::vector<std::string> merged_names;
+  std::vector<RcNodeId> merged_names;
   capacitances.clear();
   for (const auto group : order) {
     merged_names.push_back(names[group]);
@@ -117,8 +118,9 @@ bool contractShorts(ParasiticNet& original, ParasiticNet& contracted, std::vecto
 }  // namespace
 
 
-ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type, TransType trans_type)
+ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type, TransType trans_type)
 {
+  selectNet(parasitic_net.get_net_name());
   std::string dmp_model_key = getParasiticDmpModelKey(parasitic_net, source_node_name, analysis_type, trans_type);
   if (_parasitic_dmp_model_cache.count(dmp_model_key) == 0) {
     _parasitic_dmp_model_cache[dmp_model_key] = buildParasiticDmpModel(parasitic_net, source_node_name, analysis_type, trans_type);
@@ -126,7 +128,7 @@ ParasiticDmpModel& RcModelBuilder::dmpModel(ParasiticNet& parasitic_net, std::st
   return _parasitic_dmp_model_cache[dmp_model_key];
 }
 
-std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                     TransType trans_type)
 {
   std::stringstream key_stream;
@@ -135,11 +137,11 @@ std::string RcModelBuilder::getParasiticDmpModelKey(ParasiticNet& parasitic_net,
   return key_stream.str();
 }
 
-ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                          TransType trans_type)
 {
   ParasiticDmpModel dmp_model;
-  std::vector<std::string> node_name_list;
+  std::vector<RcNodeId> node_name_list;
   std::vector<int32_t> parent_idx_list;
   std::vector<double> resistance_list;
   std::vector<double> capacitance_list;
@@ -152,7 +154,7 @@ ParasiticDmpModel RcModelBuilder::buildParasiticDmpModel(ParasiticNet& parasitic
   if (!dmp_model.get_is_valid()) {
     return dmp_model;
   }
-  buildParasiticDmpLoadModelList(dmp_model, node_name_list, parent_idx_list, resistance_list, capacitance_list, source_node_name);
+  buildParasiticDmpLoadModelList(dmp_model, parasitic_net, node_name_list, parent_idx_list, resistance_list, capacitance_list, source_node_name);
   return dmp_model;
 }
 
@@ -208,9 +210,9 @@ void RcModelBuilder::buildParasiticDmpPiModel(ParasiticDmpModel& dmp_model, std:
   dmp_model.set_load_capacitance(load_capacitance);
 }
 
-void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, std::vector<std::string>& node_name_list,
+void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list,
                                                     std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
-                                                    std::vector<double>& capacitance_list, std::string& source_node_name)
+                                                    std::vector<double>& capacitance_list, const std::string& source_node_name)
 {
   Database& database = _database;
   std::vector<std::vector<double>> moment_list(4, std::vector<double>(node_name_list.size(), 0.0));
@@ -235,7 +237,7 @@ void RcModelBuilder::buildParasiticDmpLoadModelList(ParasiticDmpModel& dmp_model
   }
 
   for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
-    std::string& node_name = node_name_list[node_idx];
+    const auto& node_name = _rc.pinName(parasitic_net,node_name_list[node_idx]);
     if (node_name == source_node_name) {
       continue;
     }
@@ -291,9 +293,10 @@ ParasiticDmpLoadModel RcModelBuilder::buildParasiticDmpLoadModel(double moment1,
   return load_model;
 }
 
-ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                     TransType trans_type)
 {
+  selectNet(parasitic_net.get_net_name());
   ArnoldiModelKey arnoldi_model_key = getParasiticArnoldiModelKey(parasitic_net, source_node_name, analysis_type, trans_type);
   if (_parasitic_arnoldi_model_cache.count(arnoldi_model_key) == 0) {
     _parasitic_arnoldi_model_cache[arnoldi_model_key] = buildParasiticArnoldiModel(parasitic_net, source_node_name, analysis_type, trans_type);
@@ -301,17 +304,17 @@ ParasiticArnoldiModel& RcModelBuilder::arnoldiModel(ParasiticNet& parasitic_net,
   return _parasitic_arnoldi_model_cache[arnoldi_model_key];
 }
 
-RcModelBuilder::ArnoldiModelKey RcModelBuilder::getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, std::string& source_node_name,
+RcModelBuilder::ArnoldiModelKey RcModelBuilder::getParasiticArnoldiModelKey(ParasiticNet& parasitic_net, const std::string& source_node_name,
                                                                             AnalysisType analysis_type, TransType trans_type)
 {
   return std::make_tuple(parasitic_net.get_net_name(), source_node_name, analysis_type, trans_type);
 }
 
-ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& parasitic_net, std::string& source_node_name, AnalysisType analysis_type,
+ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& parasitic_net, const std::string& source_node_name, AnalysisType analysis_type,
                                                                  TransType trans_type)
 {
   ParasiticArnoldiModel arnoldi_model;
-  std::vector<std::string> node_name_list;
+  std::vector<RcNodeId> node_name_list;
   std::vector<int32_t> parent_idx_list;
   std::vector<double> resistance_list;
   std::vector<double> capacitance_list;
@@ -320,15 +323,15 @@ ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& p
     return arnoldi_model;
   }
 
-  initParasiticArnoldiTerm(arnoldi_model, node_name_list, source_node_name);
+  initParasiticArnoldiTerm(arnoldi_model, parasitic_net, node_name_list, source_node_name);
   if (arnoldi_model.get_term_node_list().empty()) {
     return arnoldi_model;
   }
 
   std::vector<std::size_t> term_point_idx_list;
-  for (std::string& term_node_name : arnoldi_model.get_term_node_list()) {
+  for (const std::string& term_node_name : arnoldi_model.get_term_node_list()) {
     for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
-      if (node_name_list[node_idx] == term_node_name) {
+      if (node_name_list[node_idx] == parasitic_net.pinNode(term_node_name)) {
         term_point_idx_list.push_back(node_idx);
         break;
       }
@@ -338,7 +341,7 @@ ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& p
     return arnoldi_model;
   }
 
-  const bool has_short = std::any_of(parasitic_net.get_resistor_list().begin(), parasitic_net.get_resistor_list().end(),
+  const bool has_short = std::any_of(parasitic_net.resistors().begin(), parasitic_net.resistors().end(),
                                      [](const auto& resistor) { return resistor.get_resistance() == 0.; });
   if (has_short) {
     ParasiticNet contracted;
@@ -351,14 +354,15 @@ ParasiticArnoldiModel RcModelBuilder::buildParasiticArnoldiModel(ParasiticNet& p
   return arnoldi_model;
 }
 
-void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, std::vector<std::string>& node_name_list, std::string& source_node_name)
+void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list, const std::string& source_node_name)
 {
   Database& database = _database;
   arnoldi_model.get_term_node_list().push_back(source_node_name);
   arnoldi_model.get_term_pin_list().push_back(_rc.pinName(source_node_name));
   arnoldi_model.get_term_index_map()[source_node_name] = 0;
   arnoldi_model.get_term_index_map()[arnoldi_model.get_term_pin_list().front()] = 0;
-  for (std::string& node_name : node_name_list) {
+  for (const auto node_id : node_name_list) {
+    const auto& node_name = _rc.pinName(parasitic_net,node_id);
     if (node_name == source_node_name) {
       continue;
     }
@@ -374,7 +378,7 @@ void RcModelBuilder::initParasiticArnoldiTerm(ParasiticArnoldiModel& arnoldi_mod
   }
 }
 
-void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<std::string>& node_name_list,
+void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_model, ParasiticNet& parasitic_net, std::vector<RcNodeId>& node_name_list,
                                                  std::vector<int32_t>& parent_idx_list, std::vector<double>& resistance_list,
                                                  std::vector<double>& capacitance_list, std::vector<std::size_t>& term_point_idx_list)
 {
@@ -403,14 +407,14 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
     zero_capacitance_terms.push_back(capacitance_list[node] == 0.);
   std::vector<std::vector<double>> response_projection(order, std::vector<double>(term_point_idx_list.size()));
 
-  std::map<std::string, std::size_t> node_idx_map;
+  std::map<RcNodeId, std::size_t> node_idx_map;
   for (std::size_t node_idx = 0; node_idx < node_name_list.size(); node_idx++) {
     node_idx_map[node_name_list[node_idx]] = node_idx;
   }
   std::size_t network_resistance_num = 0;
-  for (ParasiticResistor& parasitic_resistor : parasitic_net.get_resistor_list()) {
-    if (node_idx_map.count(parasitic_resistor.get_source_node()) == 0 || node_idx_map.count(parasitic_resistor.get_sink_node()) == 0
-        || parasitic_resistor.get_source_node() == parasitic_resistor.get_sink_node()) {
+  for (const auto& parasitic_resistor : parasitic_net.resistors()) {
+    if (node_idx_map.count(parasitic_resistor.u) == 0 || node_idx_map.count(parasitic_resistor.v) == 0
+        || parasitic_resistor.u == parasitic_resistor.v) {
       continue;
     }
     network_resistance_num++;
@@ -421,12 +425,12 @@ void RcModelBuilder::updateParasiticArnoldiModel(ParasiticArnoldiModel& arnoldi_
   Eigen::ConjugateGradient<Eigen::SparseMatrix<double>, Eigen::Lower | Eigen::Upper, Eigen::IncompleteCholesky<double>> conductance_solver;
   if (has_resistance_loop) {
     std::vector<Eigen::Triplet<double>> conductance_triplet_list;
-    for (ParasiticResistor& parasitic_resistor : parasitic_net.get_resistor_list()) {
-      if (node_idx_map.count(parasitic_resistor.get_source_node()) == 0 || node_idx_map.count(parasitic_resistor.get_sink_node()) == 0) {
+    for (const auto& parasitic_resistor : parasitic_net.resistors()) {
+      if (node_idx_map.count(parasitic_resistor.u) == 0 || node_idx_map.count(parasitic_resistor.v) == 0) {
         continue;
       }
-      std::size_t source_idx = node_idx_map[parasitic_resistor.get_source_node()];
-      std::size_t sink_idx = node_idx_map[parasitic_resistor.get_sink_node()];
+      std::size_t source_idx = node_idx_map[parasitic_resistor.u];
+      std::size_t sink_idx = node_idx_map[parasitic_resistor.v];
       if (source_idx == sink_idx) {
         continue;
       }

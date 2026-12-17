@@ -25,7 +25,7 @@
 
 namespace ista {
 
-bool CellDelayCalculator::calculateDrivingCell(std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType output_trans_type,
+bool CellDelayCalculator::calculateDrivingCell(const std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type, TransType output_trans_type,
                                                double input_transition_rise, double input_transition_fall, DelayResult& timing_result)
 {
   timing_result.set_output_trans_type(output_trans_type);
@@ -95,11 +95,11 @@ double CellDelayCalculator::calcTimingCellArcDelay(Arc& arc, TimingCellArc& timi
   double input_slew = 0.0;
   double raw_output_load = _load.arcLoad(arc, analysis_type, output_trans_type);
   std::vector<double> delay_list;
-  for (TimingArc* timing_arc : _selection.cellCandidates(timing_cell_arc, input_trans_type, output_trans_type, arc.get_sink_pin(), analysis_type)) {
+  for (TimingArc* timing_arc : _selection.cellCandidates(timing_cell_arc, input_trans_type, output_trans_type, arc.get_sink_pin(_database.strings()), analysis_type)) {
     if (timing_arc->get_delay_table_map().count(output_trans_type) == 0) {
       continue;
     }
-    double delay = calcTimingArcDelay(arc.get_sink_pin(), *timing_arc, analysis_type, output_trans_type, input_slew, raw_output_load);
+    double delay = calcTimingArcDelay(arc.get_sink_pin(_database.strings()), *timing_arc, analysis_type, output_trans_type, input_slew, raw_output_load);
     updateTimingArcDelay(arc, *timing_arc, analysis_type, input_trans_type, output_trans_type, delay, false);
     delay_list.push_back(delay);
   }
@@ -133,11 +133,11 @@ double CellDelayCalculator::calcTimingCellArcDelay(Arc& arc, TimingCellArc& timi
   }
   double raw_output_load = _load.arcLoad(arc, analysis_type, output_trans_type);
   std::vector<double> delay_list;
-  for (TimingArc* timing_arc : _selection.cellCandidates(timing_cell_arc, input_trans_type, output_trans_type, arc.get_sink_pin(), analysis_type)) {
+  for (TimingArc* timing_arc : _selection.cellCandidates(timing_cell_arc, input_trans_type, output_trans_type, arc.get_sink_pin(_database.strings()), analysis_type)) {
     if (timing_arc->get_delay_table_map().count(output_trans_type) == 0) {
       continue;
     }
-    double delay = calcTimingArcDelay(arc.get_sink_pin(), *timing_arc, analysis_type, output_trans_type, input_slew, raw_output_load);
+    double delay = calcTimingArcDelay(arc.get_sink_pin(_database.strings()), *timing_arc, analysis_type, output_trans_type, input_slew, raw_output_load);
     updateTimingArcDelay(arc, *timing_arc, analysis_type, input_trans_type, output_trans_type, delay, is_initialization);
     delay_list.push_back(delay);
   }
@@ -168,13 +168,13 @@ double CellDelayCalculator::calcTimingCellArcSlew(Arc& arc, TimingCellArc& timin
   }
   double output_load = _load.arcLoad(arc, analysis_type, output_trans_type);
   std::vector<TimingArc*> candidate_arc_list
-      = _selection.cellCandidates(timing_cell_arc, input_trans_type, output_trans_type, arc.get_sink_pin(), analysis_type);
+      = _selection.cellCandidates(timing_cell_arc, input_trans_type, output_trans_type, arc.get_sink_pin(_database.strings()), analysis_type);
   std::vector<double> slew_list;
   for (TimingArc* timing_arc : candidate_arc_list) {
     if (timing_arc->get_slew_table_map().count(output_trans_type) == 0) {
       continue;
     }
-    double slew = calcTimingArcSlew(arc.get_sink_pin(), *timing_arc, analysis_type, output_trans_type, input_slew, output_load);
+    double slew = calcTimingArcSlew(arc.get_sink_pin(_database.strings()), *timing_arc, analysis_type, output_trans_type, input_slew, output_load);
     slew_list.push_back(slew);
   }
   if (slew_list.empty()) {
@@ -250,32 +250,65 @@ double CellDelayCalculator::convertOutputLoad(TimingArc& timing_arc, double outp
   return output_load * timing_arc.get_cap_unit_scale();
 }
 
-double CellDelayCalculator::calcTimingArcDelay(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
-                                               double input_slew, double output_load)
+DriverResponse* CellDelayCalculator::driverResponse(const std::string& pin, TimingArc& variant, AnalysisType mode, TransType output, double slew,
+                                                     double load)
 {
-  DriverResponse& timing_result = _arnoldi.response(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
-  if (timing_result.get_is_valid()) {
-    return timing_result.get_gate_delay();
-  }
-  DriverResponse& dmp_timing_result = _dmp.response(output_pin, timing_arc, analysis_type, output_trans_type, input_slew, output_load);
-  if (dmp_timing_result.get_is_valid()) {
-    return dmp_timing_result.get_gate_delay();
-  }
-  return calcTimingArcDelayByLoad(timing_arc, output_trans_type, input_slew, output_load);
+  const auto found = _database.network().pins().find(pin);
+  if (found == _database.network().pins().end() || !_database.parasitics().nets().contains(found->second.get_net_name(_database.strings())))
+    return nullptr;
+  auto& response = _arnoldi.response(pin, variant, mode, output, slew);
+  if (response.get_is_valid())
+    return &response;
+  auto& dmp = _dmp.response(pin, variant, mode, output, slew, load);
+  return dmp.get_is_valid() ? &dmp : nullptr;
 }
 
-double CellDelayCalculator::calcTimingArcSlew(std::string& output_pin, TimingArc& timing_arc, AnalysisType analysis_type, TransType output_trans_type,
-                                              double input_slew, double output_load)
+DelayResult CellDelayCalculator::evaluate(Arc& arc, TimingCellArc& family, const std::vector<TimingArc*>& candidates, AnalysisType mode,
+                                         TransType input, TransType output, double input_slew)
 {
-  DriverResponse& timing_result = _arnoldi.response(output_pin, timing_arc, analysis_type, output_trans_type, input_slew);
-  if (timing_result.get_is_valid()) {
-    return timing_result.get_driver_slew();
+  const auto& pin = arc.get_sink_pin(_database.strings());
+  const double load = _load.arcLoad(arc, mode, output);
+  std::optional<double> delay, slew;
+  const auto reduce = [mode](std::optional<double>& current, double value) {
+    if (!current || (mode == AnalysisType::kMin ? value < *current : value > *current))
+      current = value;
+  };
+
+  // Retain the original response insertion order for equal driver slews:
+  // delay-bearing variants first, then any slew-only variants.
+  for (auto* variant : candidates) {
+    if (!variant->get_delay_table_map().contains(output))
+      continue;
+    auto* response = driverResponse(pin, *variant, mode, output, input_slew, load);
+    const double value = response ? response->get_gate_delay() : calcTimingArcDelayByLoad(*variant, output, input_slew, load);
+    updateTimingArcDelay(arc, *variant, mode, input, output, value, false);
+    reduce(delay, value);
+    if (variant->get_slew_table_map().contains(output))
+      reduce(slew, response ? response->get_driver_slew() : calcTimingArcSlewByLoad(*variant, output, input_slew, load));
   }
-  DriverResponse& dmp_timing_result = _dmp.response(output_pin, timing_arc, analysis_type, output_trans_type, input_slew, output_load);
-  if (dmp_timing_result.get_is_valid()) {
-    return dmp_timing_result.get_driver_slew();
-  }
-  return calcTimingArcSlewByLoad(timing_arc, output_trans_type, input_slew, output_load);
+  for (auto* variant : candidates)
+    if (!variant->get_delay_table_map().contains(output) && variant->get_slew_table_map().contains(output))
+      reduce(slew, calcTimingArcSlew(pin, *variant, mode, output, input_slew, load));
+
+  DelayResult result;
+  result.set_output_trans_type(output);
+  result.set_delay(delay.value_or(family.get_delay()));
+  result.set_slew(slew.value_or(input_slew));
+  return result;
+}
+
+double CellDelayCalculator::calcTimingArcDelay(const std::string& pin, TimingArc& variant, AnalysisType mode, TransType output, double slew, double load)
+{
+  if (auto* response = driverResponse(pin, variant, mode, output, slew, load))
+    return response->get_gate_delay();
+  return calcTimingArcDelayByLoad(variant, output, slew, load);
+}
+
+double CellDelayCalculator::calcTimingArcSlew(const std::string& pin, TimingArc& variant, AnalysisType mode, TransType output, double slew, double load)
+{
+  if (auto* response = driverResponse(pin, variant, mode, output, slew, load))
+    return response->get_driver_slew();
+  return calcTimingArcSlewByLoad(variant, output, slew, load);
 }
 
 double CellDelayCalculator::calcTimingArcDelayByLoad(TimingArc& timing_arc, TransType output_trans_type, double input_slew, double output_load)
@@ -298,7 +331,7 @@ double CellDelayCalculator::calcTimingArcSlewByLoad(TimingArc& timing_arc, Trans
   return slew / timing_arc.get_time_unit_scale();
 }
 
-double CellDelayCalculator::calcTimingCellArcDelay(std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type,
+double CellDelayCalculator::calcTimingCellArcDelay(const std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type,
                                                    TransType input_trans_type, TransType output_trans_type, double input_slew)
 {
   if (timing_cell_arc.get_timing_arc_list().empty()) {
@@ -329,7 +362,7 @@ double CellDelayCalculator::calcTimingCellArcDelay(std::string& output_pin, Timi
   return delay_list.front();
 }
 
-double CellDelayCalculator::calcTimingCellArcSlew(std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type,
+double CellDelayCalculator::calcTimingCellArcSlew(const std::string& output_pin, TimingCellArc& timing_cell_arc, AnalysisType analysis_type,
                                                   TransType input_trans_type, TransType output_trans_type, double input_slew)
 {
   if (timing_cell_arc.get_timing_arc_list().empty()) {

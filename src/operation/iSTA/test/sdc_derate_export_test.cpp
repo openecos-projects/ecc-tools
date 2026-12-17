@@ -53,10 +53,10 @@ void delayFactors()
   variant.set_sense(TimingArcSense::kPositive);
   auto& arc = db.graph().arcs().emplace_back();
   arc.set_type(ArcType::kCell);
-  arc.set_owner_name("cdc/buf");
-  arc.set_source_pin("cdc/buf:A");
-  arc.set_sink_pin("cdc/buf:Y");
-  arc.setLibertyArcId(LibertyArcId{"COMB", 0});
+  arc.set_owner_name(db.strings(), "cdc/buf");
+  arc.set_source_pin(db.strings(), "cdc/buf:A");
+  arc.set_sink_pin(db.strings(), "cdc/buf:Y");
+  arc.setLibertyArcId(db.strings(), LibertyArcId{"COMB", 0});
   for (auto mode : {AnalysisType::kMin, AnalysisType::kMax}) {
     arc.get_graph_delay_map()[mode][TransType::kRise][TransType::kRise] = -2.;
     arc.get_graph_delay_map()[mode][TransType::kFall][TransType::kFall] = 4.;
@@ -99,8 +99,8 @@ void delayFactors()
 
   Arc wire;
   wire.set_type(ArcType::kNet);
-  wire.set_source_pin("cdc/buf:Y");
-  wire.set_sink_pin("cdc/reconv:A");
+  wire.set_source_pin(db.strings(), "cdc/buf:Y");
+  wire.set_sink_pin(db.strings(), "cdc/reconv:A");
   wire.get_input_output_delay_map()[AnalysisType::kMax][TransType::kRise][TransType::kRise] = 3.;
   eval("set_timing_derate -late -net_delay -rise 1.4 [get_nets buf_net]");
   near(*values.arcDelay(wire).get_rise_max_delay(), 4.2, "scoped net fallback factor");

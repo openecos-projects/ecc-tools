@@ -21,10 +21,10 @@ DerateContext derateContext(Database& database, const std::string& pin_name)
   const auto pin = network.pins().find(pin_name);
   if (pin == network.pins().end())
     return context;
-  context.net = pin->second.get_net_name();
+  context.net = pin->second.get_net_name(network.strings());
   if (pin->second.get_is_port())
     return context;
-  context.instance = pin->second.get_instance_name();
+  context.instance = pin->second.get_instance_name(network.strings());
   const auto instance = network.instances().find(std::string(context.instance));
   if (instance != network.instances().end()) {
     const auto& cells = database.liberty().get_cell_map();
@@ -82,7 +82,7 @@ inline bool adjustSdfHoldTimingCheckDelay(double minimum_setup_delay, double& mi
 SdfCellArcDelayMap SdfValueExtractor::graphCellArcDelays(Arc& arc)
 {
   SdfCellArcDelayMap values;
-  auto* cell_arc = arc.libertyArcId() ? _database.liberty().findCellArc(*arc.libertyArcId()) : nullptr;
+  auto* cell_arc = arc.libertyArcId(_database.strings()) ? _database.liberty().findCellArcView(*arc.libertyArcId(_database.strings())) : nullptr;
   const bool separate_families
       = cell_arc && std::any_of(cell_arc->get_timing_arc_list().begin(), cell_arc->get_timing_arc_list().end(), [&](TimingArc& timing) {
           return timing.isRetaining() || timing.get_sdf_cond() != cell_arc->get_timing_arc_list().front().get_sdf_cond();
@@ -284,7 +284,7 @@ SdfDelay SdfValueExtractor::arcDelay(Arc& arc, TransType input_trans_type)
 {
   SdfDelay sdf_delay;
   const DerateDelay kind = arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell;
-  const DerateContext context = derateContext(_database, arc.get_source_pin());
+  const DerateContext context = derateContext(_database, arc.get_source_pin(_database.strings()));
   if (!arc.get_graph_delay_map().empty()) {
     updateDelay(sdf_delay, arc.get_graph_delay_map(), input_trans_type, kind, context);
   }
@@ -308,7 +308,7 @@ SdfDelay SdfValueExtractor::timingArcDelay(Arc& arc, TimingArc& timing_arc, Tran
 {
   SdfDelay sdf_delay;
   const DerateDelay kind = arc.get_type() == ArcType::kNet ? DerateDelay::kNet : DerateDelay::kCell;
-  const DerateContext context = derateContext(_database, arc.get_source_pin());
+  const DerateContext context = derateContext(_database, arc.get_source_pin(_database.strings()));
   if (arc.get_timing_arc_delay_map().count(timing_arc.get_arc_idx()) > 0) {
     updateDelay(sdf_delay, arc.get_timing_arc_delay_map()[timing_arc.get_arc_idx()], input_trans_type, kind, context);
   }
@@ -339,20 +339,20 @@ SdfDelay SdfValueExtractor::cellArcDelay(TimingCellArc& timing_cell_arc, TimingA
   return sdf_delay;
 }
 
-void SdfValueExtractor::updateDelay(SdfDelay& sdf_delay, std::map<AnalysisType, std::map<TransType, std::map<TransType, double>>>& delay_map,
+void SdfValueExtractor::updateDelay(SdfDelay& sdf_delay, ArcDelayValues& delay_map,
                                     TransType input_trans_type, DerateDelay kind, const DerateContext& context)
 {
   const auto& derates = _database.sdc().timingDerates();
-  for (std::pair<const AnalysisType, std::map<TransType, std::map<TransType, double>>>& analysis_delay_pair : delay_map) {
+  for (auto& analysis_delay_pair : delay_map) {
     AnalysisType analysis_type = analysis_delay_pair.first;
     if (analysis_type != AnalysisType::kMin && analysis_type != AnalysisType::kMax) {
       continue;
     }
-    for (std::pair<const TransType, std::map<TransType, double>>& input_delay_pair : analysis_delay_pair.second) {
+    for (auto& input_delay_pair : analysis_delay_pair.second) {
       if (input_trans_type != TransType::kNone && input_delay_pair.first != input_trans_type) {
         continue;
       }
-      for (std::pair<const TransType, double>& output_delay_pair : input_delay_pair.second) {
+      for (auto& output_delay_pair : input_delay_pair.second) {
         if (output_delay_pair.first == TransType::kRise || output_delay_pair.first == TransType::kFall) {
           // Vary each alternative before the entries collapse into one number per
           // corner. A factor above one grows a negative delay toward zero, so the
@@ -417,7 +417,7 @@ double SdfValueExtractor::checkDelay(Instance& instance, TimingCheckArc& timing_
   return delay / timing_arc.get_time_unit_scale();
 }
 
-double SdfValueExtractor::dataSlew(std::string& pin_name, AnalysisType analysis_type, TransType trans_type)
+double SdfValueExtractor::dataSlew(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type)
 {
   Database& database = _database;
   if (database.graph().points().count(pin_name) == 0) {
@@ -443,7 +443,7 @@ double SdfValueExtractor::checkClockSlew(Instance& instance, TimingCheckArc& tim
   return slew(clock_pin_name, captureAnalysis(analysis_type), timing_check_arc.get_clock_trans_type());
 }
 
-double SdfValueExtractor::slew(std::string& pin_name, AnalysisType analysis_type, TransType trans_type)
+double SdfValueExtractor::slew(const std::string& pin_name, AnalysisType analysis_type, TransType trans_type)
 {
   Database& database = _database;
   if (database.graph().points().count(pin_name) == 0) {

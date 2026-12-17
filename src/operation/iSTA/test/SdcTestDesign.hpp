@@ -22,9 +22,9 @@ void addPin(const std::string& instance_name, const std::string& port_name, PinD
   Database& database = STADM.getDatabase();
   std::string name = instance_name.empty() ? port_name : instance_name + ":" + port_name;
   Pin& pin = database.network().pins()[name];
-  pin.set_full_name(name);
-  pin.set_pin_name(port_name);
-  pin.set_instance_name(instance_name);
+  pin.set_full_name(database.strings(), name);
+  pin.set_pin_name(database.strings(), port_name);
+  pin.set_instance_name(database.strings(), instance_name);
   pin.set_direction(direction);
   pin.set_is_port(instance_name.empty());
   if (!instance_name.empty()) {
@@ -71,7 +71,7 @@ void addNet(const std::string& name, const std::vector<std::string>& pins)
   net.set_pin_name_list(pins);
   // Deliberately leave driver/load lists empty, as during SDC input.
   for (const std::string& pin : pins) {
-    database.network().pins()[pin].set_net_name(name);
+    database.network().pins()[pin].set_net_name(database.strings(), name);
   }
 }
 
