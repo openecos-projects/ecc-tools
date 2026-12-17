@@ -301,8 +301,10 @@ void SPEFWriter::writeNameMap(std::ostream& spef_file_stream, SPEFNameMap& spef_
     return;
   }
   spef_file_stream << "\n*NAME_MAP\n";
-  for (const auto& [port_idx, port] : spef_name_map.get_idx_to_port_map()) {
-    spef_file_stream << "*" << port_idx << " " << escapeSPEFName(port.name) << "\n";
+  for (const auto& port : spef_name_map.get_ports()) {
+    if (port.index.has_value()) {
+      spef_file_stream << "*" << *port.index << " " << escapeSPEFName(port.name) << "\n";
+    }
   }
   for (const auto& [instance_idx, instance_name] : spef_name_map.get_idx_to_instance_name_map()) {
     spef_file_stream << "*" << instance_idx << " " << escapeSPEFName(instance_name) << "\n";

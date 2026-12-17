@@ -93,8 +93,7 @@ void checkLayerNames(const std::string& geometry)
 int main(int argc, char** argv)
 {
   setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1);
-  for (const char* name : {"IRCX_MULTI_MODE", "IRCX_MULTI_RANK", "IRCX_PATTERN_GRID", "IRCX_PATTERN_TABLE", "IRCX_MULTI_OUTPUT",
-                           "IRCX_XLAYER_TABLE"}) unsetenv(name);
+  for (const char* name : {"IRCX_PATTERN_GRID", "IRCX_MULTI_OUTPUT"}) unsetenv(name);
   Logger::initInst();
   Utility::initInst();
   CapExtractor::initInst();

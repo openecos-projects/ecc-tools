@@ -66,7 +66,7 @@ class InterfaceFixture
       "thread_num": 1,
       "output": "output",
       "mapping_file": "mapping.map",
-      "corners": [{"name":"TYPICAL", "itf_file":"typical.itf", "captab_file":"typical.captab"}]
+      "corners": [{"name":"TYPICAL", "process_file":"typical.itf", "captab_file":"typical.captab"}]
     })");
 
     connectDatabase(has_lef, has_def);

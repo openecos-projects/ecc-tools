@@ -24,7 +24,6 @@
 #include "ProcessConductor.hpp"
 #include "ProcessVia.hpp"
 #include "RCXHeader.hpp"
-#include "REModel.hpp"
 #include "TopoEdge.hpp"
 
 namespace ircx {

@@ -598,11 +598,7 @@ void RCXInterface::captabGen(std::map<std::string, std::any> config_map)
     }
   }
 
-  ProcessParseOptions parse_options;
-  if (has_dm && !RCXDM.getConfig().corner_list.empty()) {
-    parse_options = RCXDM.getConfig().corner_list.front().get_process_options();
-  }
-  auto parsed = readProcessFile(itf_path, parse_options);
+  auto parsed = readProcessFile(itf_path);
   std::ostringstream errors;
   for (const auto& diagnostic : parsed.diagnostics) {
     const auto message = diagnostic.source_name + ":" + std::to_string(diagnostic.begin.line) + ":"
@@ -915,41 +911,11 @@ void RCXInterface::wrapConfig(std::map<std::string, std::any>& config_map)
       }
       corner.set_tmpr_list(tmpr_list);
     }
-    const bool has_process = corner_json.contains("process_file");
-    const bool has_legacy = corner_json.contains("itf_file");
-    if (!has_process && !has_legacy)
-      RCXLOG.error(Loc::current(), "corner requires process_file");
-    const auto resolve = [&](const char* key) {
-      const auto path = string_field(corner_json, key);
-      if (path.empty())
-        RCXLOG.error(Loc::current(), std::string(key) + " must not be empty");
-      return std::filesystem::path(RCXUTIL.getAbsolutePath(config_directory_path, path)).lexically_normal().string();
-    };
-    const auto process_path = resolve(has_process ? "process_file" : "itf_file");
-    if (has_process && has_legacy && process_path != resolve("itf_file"))
-      RCXLOG.error(Loc::current(), "process_file and legacy itf_file refer to different files");
+    const auto raw_process_path = string_field(corner_json, "process_file");
+    if (raw_process_path.empty())
+      RCXLOG.error(Loc::current(), "process_file must not be empty");
+    const auto process_path = std::filesystem::path(RCXUTIL.getAbsolutePath(config_directory_path, raw_process_path)).lexically_normal().string();
     corner.set_process_file_path(process_path);
-    if (corner_json.contains("process_options")) {
-      ProcessParseOptions options;
-      const auto& settings = corner_json.at("process_options");
-      if (!settings.is_object())
-        RCXLOG.error(Loc::current(), "process_options must be an object");
-      for (auto it = settings.begin(); it != settings.end(); ++it)
-        if (it.key() != "extensions")
-          RCXLOG.error(Loc::current(), "unknown process option: " + it.key());
-      if (settings.contains("extensions")) {
-        if (!settings.at("extensions").is_array())
-          RCXLOG.error(Loc::current(), "process extensions must be an array");
-        for (const auto& extension : settings.at("extensions")) {
-          if (!extension.is_string())
-            RCXLOG.error(Loc::current(), "process extension must be a string");
-          if (extension.get<std::string>() != "dielectric_surface_fields")
-            RCXLOG.error(Loc::current(), "unknown process extension: " + extension.get<std::string>());
-          // Accepted for compatibility; surface fields are ordinary input now.
-        }
-      }
-      corner.set_process_options(options);
-    }
     corner.set_captab_file_path(RCXUTIL.getAbsolutePath(config_directory_path, string_field(corner_json, "captab_file")));
     if (corner.get_tmpr_list().empty())
       RCXLOG.error(Loc::current(), "corner temperature list must not be empty");

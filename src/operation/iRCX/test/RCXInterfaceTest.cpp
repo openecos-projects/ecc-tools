@@ -576,8 +576,7 @@ int main(int argc, char** argv)
   using namespace ircx::test;
   try {
     require(setenv("ECC_LOGGER_THROW_ON_ERROR", "1", 1) == 0, "cannot enable exception error reporting");
-    for (const char* name : {"IRCX_MULTI_MODE", "IRCX_MULTI_RANK", "IRCX_PATTERN_GRID", "IRCX_PATTERN_TABLE", "IRCX_MULTI_OUTPUT",
-                             "IRCX_XLAYER_TABLE"}) unsetenv(name);
+    for (const char* name : {"IRCX_PATTERN_GRID", "IRCX_MULTI_OUTPUT"}) unsetenv(name);
     const std::string scenario = argc > 1 ? argv[1] : "extract";
     if (scenario == "extract") {
       checkExtraction();

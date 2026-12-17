@@ -76,7 +76,6 @@ class SPEFNameMap
     if (canMapName(name)) {
       mapped_idx = _next_idx++;
       _port_name_to_idx_map.emplace(name, *mapped_idx);
-      _idx_to_port_map.emplace(*mapped_idx, Port{mapped_idx, name, direction});
     }
     _ports.push_back(Port{mapped_idx, name, direction});
     return mapped_idx;
@@ -110,14 +109,13 @@ class SPEFNameMap
 
   bool empty() const
   {
-    return _idx_to_port_map.empty() && _idx_to_instance_name_map.empty() && _idx_to_net_name_map.empty();
+    return _port_name_to_idx_map.empty() && _idx_to_instance_name_map.empty() && _idx_to_net_name_map.empty();
   }
 
   bool hasPorts() const { return !_ports.empty(); }
 
   const std::vector<Port>& get_ports() const { return _ports; }
   const std::map<int32_t, std::string>& get_idx_to_net_name_map() const { return _idx_to_net_name_map; }
-  const std::map<int32_t, Port>& get_idx_to_port_map() const { return _idx_to_port_map; }
   const std::map<int32_t, std::string>& get_idx_to_instance_name_map() const { return _idx_to_instance_name_map; }
 
  private:
@@ -149,7 +147,6 @@ class SPEFNameMap
   std::unordered_map<std::string, int32_t> _instance_name_to_idx_map;
   std::vector<Port> _ports;
   std::map<int32_t, std::string> _idx_to_net_name_map;
-  std::map<int32_t, Port> _idx_to_port_map;
   std::map<int32_t, std::string> _idx_to_instance_name_map;
   int32_t _next_idx = 1;
 };

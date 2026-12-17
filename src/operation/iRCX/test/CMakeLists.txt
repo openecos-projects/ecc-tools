@@ -81,7 +81,7 @@ foreach(scenario missing_database missing_lef missing_def retry_after_missing_da
   ircx_test_case(ircx_interface_${scenario} ircx_interface_test integration ${scenario})
 endforeach()
 foreach(scenario grid override corners coupling overlap process_names reject_a reject_b reject_empty reject_mixed reject_v2
-    override_corners override_v2 removed_mode removed_prebuilt removed_rank removed_table removed_interlayer)
+    override_corners override_v2)
   ircx_test_case(ircx_interface_captab_${scenario} ircx_interface_test integration captab_${scenario})
 endforeach()
 

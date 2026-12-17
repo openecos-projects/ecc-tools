@@ -29,30 +29,6 @@
 #include "Utility.hpp"
 
 namespace ircx {
-namespace {
-
-void validateLegacyEnvSwitches()
-{
-  // These former switches cannot select an alternate calculation anymore.
-  const char* mode = std::getenv("IRCX_MULTI_MODE");
-  if (mode && std::string(mode) != "grid") {
-    RCXLOG.error(Loc::current(), "only PatternGrid capacitance calculation is supported; remove IRCX_MULTI_MODE");
-  }
-  const char* rank = std::getenv("IRCX_MULTI_RANK");
-  if (rank && std::string(rank) != "1") {
-    RCXLOG.error(Loc::current(), "PatternGrid uses one neighbor per side; remove IRCX_MULTI_RANK");
-  }
-  const char* table = std::getenv("IRCX_PATTERN_TABLE");
-  if (table && *table) {
-    RCXLOG.error(Loc::current(), "only PatternGrid capacitance calculation is supported; remove IRCX_PATTERN_TABLE");
-  }
-  const char* interlayer_table = std::getenv("IRCX_XLAYER_TABLE");
-  if (interlayer_table && *interlayer_table) {
-    RCXLOG.error(Loc::current(), "only PatternGrid capacitance calculation is supported; remove IRCX_XLAYER_TABLE");
-  }
-}
-
-}  // namespace
 
 // public
 
@@ -83,8 +59,6 @@ void CapExtractor::extract()
 {
   Monitor monitor;
   RCXLOG.info(Loc::current(), "Starting...");
-
-  validateLegacyEnvSwitches();
 
   auto& database = RCXDM.getDatabase();
   CEModel ce_model;

@@ -23,7 +23,6 @@
 #include "Monitor.hpp"
 #include "ProcessConductor.hpp"
 #include "RCXHeader.hpp"
-#include "VPModel.hpp"
 
 namespace ircx {
 
