@@ -2,8 +2,10 @@
 # Copyright (c) 2026 Peng Cheng Laboratory
 
 import ctypes
+import gzip
 import json
 from pathlib import Path
+from runpy import run_path
 
 import ecc_py
 import pytest
@@ -89,7 +91,8 @@ def test_run_fp_with_thread_override(lefs, tmp_path, openmp, include_thread_numb
         {"thread_number": 2, "thread_num": 2},
     ],
 )
-def test_run_rcx_with_thread_override(lefs, tmp_path, options, openmp):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_run_rcx_with_thread_override(lefs, tmp_path, options, openmp, compressed):
     rcx_lefs = [tmp_path / lef.name for lef in lefs]
     for source, destination in zip(lefs, rcx_lefs, strict=True):
         destination.write_text(source.read_text().replace("M1", "MET1"))
@@ -105,13 +108,18 @@ def test_run_rcx_with_thread_override(lefs, tmp_path, options, openmp):
         )
     )
     db = eccdb.Database.open_lef_def(rcx_lefs, definition)
-    settings = json.loads((GCD_CONFIG / "rcx_ecc.json").read_text())
+    fixture = run_path(str(TEST_ROOT.parent / "src/operation/iRCX/test/native_fixture.py"))
+    config = fixture["prepare_rcx_config"](
+        {
+            "work_dir": str(tmp_path),
+            "output_dir": str(tmp_path / "output"),
+            "config": {"rcx_ecc": str(GCD_CONFIG / "rcx_ecc.json")},
+        }
+    )
+    settings = json.loads(config.read_text())
     settings["thread_num"] = None
-    settings["mapping_file"] = str(TEST_ROOT / settings["mapping_file"])
-    for corner in settings["corners"]:
-        for key in ("itf_file", "captab_file"):
-            corner[key] = str(TEST_ROOT / corner[key])
-    config = tmp_path / "rcx.json"
+    if compressed:
+        settings["compress_spef"] = True
     config.write_text(json.dumps(settings))
 
     db.run_rcx(config, options=options)
@@ -121,7 +129,13 @@ def test_run_rcx_with_thread_override(lefs, tmp_path, options, openmp):
     output = tmp_path / "output"
     log = (output / "rcx.log").read_text()
     assert "RCX config 'thread_num' must be a positive integer" not in log
-    assert (output / "spef_writer/top_TYPICAL_25C.spef").is_file()
+    spef = output / "spef_writer/top_TYPICAL_25C.spef"
+    if compressed:
+        assert not spef.exists()
+        with gzip.open(spef.with_suffix(".spef.gz"), "rt") as stream:
+            assert "*SPEF" in stream.read()
+    else:
+        assert "*SPEF" in spef.read_text()
 
 
 def test_run_rcx_rejects_conflicting_thread_aliases(db, tmp_path):
