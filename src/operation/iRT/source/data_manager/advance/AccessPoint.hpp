@@ -343,6 +343,10 @@ inline TieredCandidateAccessPoints selectTieredOnTrackCandidateAccessPoints(
   if (max_candidates < 2) {
     return {{}, 0};
   }
+  // Pin access pays extra for an off-track point, so the on-track ones were worse, for example too close to a neighbour's via.
+  if (primary.get_init_cost() > 0.0) {
+    return {{}, 0};
+  }
   std::vector<AccessPoint> selected{primary};
   appendOnTrackAlternates(primary, early_candidates, max_candidates, min_routing_layer_idx, max_routing_layer_idx, false, selected);
   const size_t early_count = selected.size();
