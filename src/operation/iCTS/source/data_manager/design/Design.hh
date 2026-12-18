@@ -42,6 +42,9 @@ namespace icts {
 
 class Clock;
 class ClockGateResize;
+class ClockPlacementCache;
+struct ClockCellPlacementPlan;
+struct ClockCellPlacementStatus;
 struct InstEditContext;
 
 namespace optimization {
@@ -77,6 +80,10 @@ struct PreexistingInstEdit
   std::string resize_input{};
   std::string resize_output{};
   std::map<std::string, PreexistingPinBinding> resize_pin_bindings{};
+  bool placement_only = false;
+  // A row insertion may consume at most its own width of whitespace.
+  // Zero denotes an edit outside the synthesis row allocator.
+  int slot_width_dbu = 0;
 };
 
 struct AbsorbedPreexistingInst
@@ -100,6 +107,7 @@ struct ClockGateResizeReceipt
   std::string gate;
   std::vector<std::string> resized_instances;
   std::vector<ClockGateBufferMove> buffer_moves;
+  std::vector<std::string> moved_neighbors;
 };
 
 struct PreexistingClockEdits
@@ -181,6 +189,8 @@ class Design
 
  private:
   friend class ClockGateResize;
+  friend class ClockRowRepair;
+  friend auto ApplyClockCellPlacementPlan(Design&, const ClockCellPlacementPlan&, ClockPlacementCache*) -> ClockCellPlacementStatus;
   friend class optimization::ClockPlacementJournal;
   auto stageClockGateResize(const Clock& clock, const PreexistingInstEdit& edit, bool gate, const std::map<std::string, Point<int>>& pin_locations) -> bool;
 

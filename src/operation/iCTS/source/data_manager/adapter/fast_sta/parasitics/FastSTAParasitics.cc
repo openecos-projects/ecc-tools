@@ -769,24 +769,7 @@ auto FastStaParasitics::rejectPreexistingRoutedClocks(const FastStaContext& cont
 
 namespace {
 
-struct MomentState
-{
-  double y1 = 0.0;
-  double y2 = 0.0;
-  double y3 = 0.0;
-  double downstream_cap = 0.0;
-};
-
-auto mergeMoments(MomentState& state, const MomentState& child_state, double resistance_ohm) -> void
-{
-  state.y1 += child_state.y1;
-  state.y2 += child_state.y2 - resistance_ohm * child_state.y1 * child_state.y1;
-  state.y3 += child_state.y3 - 2.0 * resistance_ohm * child_state.y1 * child_state.y2
-              + resistance_ohm * resistance_ohm * child_state.y1 * child_state.y1 * child_state.y1;
-  state.downstream_cap += child_state.downstream_cap;
-}
-
-auto reduceRootMoments(const MomentState& root_state) -> PiReductionResult
+auto reduceRootMoments(const FastStaRcMoments& root_state) -> PiReductionResult
 {
   PiReductionResult result{.total_cap_pf = root_state.y1, .pi = {}, .valid = true};
   if (std::abs(root_state.y2) <= 1e-18 || std::abs(root_state.y3) <= 1e-18) {
@@ -872,11 +855,11 @@ auto reduceBuiltNet(const FastStaContext& context, FastStaNet& net, std::string&
   auto reduce_pi_model
       = [&](bool use_driver_cap, std::size_t analysis_index, std::size_t transition_index, std::vector<double>& downstream_by_node) -> PiReductionResult {
     downstream_by_node.assign(parasitic.rc_nodes.size(), 0.0);
-    std::vector<MomentState> moments(parasitic.rc_nodes.size());
+    std::vector<FastStaRcMoments> moments(parasitic.rc_nodes.size());
     for (const auto node_id : traversal | std::views::reverse) {
       auto& node = parasitic.rc_nodes.at(node_id);
       const auto node_cap_pf = timingNodeCapPf(context, net, node, use_driver_cap, analysis_index, transition_index);
-      MomentState state{
+      FastStaRcMoments state{
           .y1 = node_cap_pf,
           .y2 = 0.0,
           .y3 = 0.0,
@@ -888,7 +871,7 @@ auto reduceBuiltNet(const FastStaContext& context, FastStaNet& net, std::string&
           continue;
         }
         const auto& child_state = moments.at(child_id);
-        mergeMoments(state, child_state, resistance_ohm);
+        state.merge(child_state, resistance_ohm);
       }
       if (!finiteNonnegative(state.y1) || !std::isfinite(state.y2) || !std::isfinite(state.y3) || !finiteNonnegative(state.downstream_cap)) {
         return PiReductionResult{};
@@ -1011,8 +994,8 @@ auto reduceSingleSignalEdge(const FastStaContext& context, FastStaNet& net, Fast
     for (std::size_t transition = 0; transition < 2U; ++transition) {
       const auto near = timingNodeCapPf(context, net, root, false, analysis, transition);
       const auto far = timingNodeCapPf(context, net, receiver, false, analysis, transition);
-      auto moments = MomentState{.y1 = near, .downstream_cap = near};
-      mergeMoments(moments, {.y1 = far, .downstream_cap = far}, edge.resistance_ohm);
+      auto moments = FastStaRcMoments{.y1 = near, .downstream_cap = near};
+      moments.merge({.y1 = far, .downstream_cap = far}, edge.resistance_ohm);
       const auto delay = 0.0 + edge.resistance_ohm * far * 1e-3;
       if (!finiteNonnegative(moments.y1) || !std::isfinite(moments.y2) || !std::isfinite(moments.y3) || !finiteNonnegative(delay)) {
         return false;
@@ -1101,6 +1084,21 @@ auto reduceNet(FastStaContext& context, FastStaNet& net, std::string& failure, F
 
 }  // namespace
 
+auto FastStaRcMoments::merge(const FastStaRcMoments& child_state, double resistance_ohm) -> void
+{
+  y1 += child_state.y1;
+  y2 += child_state.y2 - resistance_ohm * child_state.y1 * child_state.y1;
+  y3 += child_state.y3 - 2.0 * resistance_ohm * child_state.y1 * child_state.y2
+        + resistance_ohm * resistance_ohm * child_state.y1 * child_state.y1 * child_state.y1;
+  downstream_cap += child_state.downstream_cap;
+}
+
+auto FastStaRcMoments::driverPi() const -> std::optional<FastStaPiModel>
+{
+  const auto result = reduceRootMoments(*this);
+  return result.valid ? std::optional{result.pi} : std::nullopt;
+}
+
 auto FastStaParasitics::materializeSignalNet(const FastStaContext& context, FastStaNet& net) -> bool
 {
   std::string failure;
@@ -1165,6 +1163,9 @@ auto FastStaParasitics::reduceAllNets(FastStaContext& context, const FastStaCont
 {
   const auto workers = static_cast<int>(std::min<std::size_t>(context.worker_count, std::numeric_limits<int>::max()));
   const auto same_load = [&](FastStaNodeId id) {
+    if (id >= shared_live_graph->nodes.size()) {
+      return false;
+    }
     const auto& previous = shared_live_graph->nodes[id];
     const auto& current = context.nodes[id];
     return current.location == previous.location && current.inputCapPf() == previous.inputCapPf()
@@ -1179,11 +1180,12 @@ auto FastStaParasitics::reduceAllNets(FastStaContext& context, const FastStaCont
     if (net.domain == FastStaNetDomain::kAbsorbed || net.reuse_clock_reduction) {
       continue;
     }
-    if (shared_live_graph != nullptr && net.domain == FastStaNetDomain::kLogic && net.reducedSignal()
-        && &context.logicGraph() == &shared_live_graph->logicGraph()) {
+    if (shared_live_graph != nullptr && id < shared_live_graph->nets.size() && net.domain == FastStaNetDomain::kLogic && net.reducedSignal()) {
       const auto& prior = shared_live_graph->nets[id];
       if (prior.domain == net.domain && prior.signal_rc == net.signal_rc && prior.driver_node_id == net.driver_node_id && prior.load_begin == net.load_begin
-          && prior.load_count == net.load_count && same_load(net.driver_node_id) && std::ranges::all_of(context.netLoads(net), same_load)) {
+          && prior.load_count == net.load_count && same_load(net.driver_node_id)
+          && (&context.logicGraph() == &shared_live_graph->logicGraph() || std::ranges::equal(context.netLoads(net), shared_live_graph->netLoads(prior)))
+          && std::ranges::all_of(context.netLoads(net), same_load)) {
         continue;
       }
     }

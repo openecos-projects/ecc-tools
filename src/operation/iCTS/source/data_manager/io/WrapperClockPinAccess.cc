@@ -206,9 +206,9 @@ auto visitPinShapes(idb::IdbInstance& inst, idb::IdbPin* pin, idb::IdbTerm* term
   return done;
 }
 
-auto appendFixedMetal(auto& wires, const auto& append) -> void
+auto appendFixedMetal(const auto& wires, const auto& append) -> void
 {
-  for (auto* wire : wires.get_wire_list()) {
+  for (auto* wire : wires) {
     if (!wire)
       continue;
     for (auto* segment : wire->segments()) {
@@ -283,7 +283,7 @@ auto appendConnectedTrunk(idb::IdbNet& net, std::vector<ClockWirePinMetal>& acce
     layers[metal.layer_id].insert({indexBox(metal.rect), groups.size() - 1});
     groups.back().push_back(metal);
   };
-  for (auto* wire : net.get_special_wire_list()->get_wire_list()) {
+  for (auto* wire : net.special_wires()) {
     for (auto* segment : wire->segments()) {
       if (auto id = layerId(segment->get_layer())) {
         for (const auto& rect : segment->get_metal_rects()) {
@@ -323,8 +323,8 @@ auto copyPlacedPin(idb::IdbPin* pin, const Point<int>& canonical) -> std::option
   }
   auto result = copyPlacedMetal(canonical, *pin->get_average_coordinate(), [&](const auto& visit) { pin->visit_port_shapes(visit); });
   // Only the placed pin can touch the fixed trunk at its original coordinates.
-  if (auto* net = pin->get_net(); result && net && net->has_special_wires()
-      && canonical.get_x() == pin->get_average_coordinate()->get_x() && canonical.get_y() == pin->get_average_coordinate()->get_y()) {
+  if (auto* net = pin->get_net(); result && net && net->has_special_wires() && canonical.get_x() == pin->get_average_coordinate()->get_x()
+                                  && canonical.get_y() == pin->get_average_coordinate()->get_y()) {
     appendConnectedTrunk(*net, *result);
   }
   return result;
@@ -394,6 +394,7 @@ struct MacroRouteObstructions
   int64_t lower_halo;
   int64_t upper_halo;
   int64_t route_halo = 0;
+  std::vector<ClockWireRect> saturated_faces;
 
   auto channelBoxes() -> const std::vector<ClockWireRect>&
   {
@@ -473,11 +474,69 @@ auto appendPinchedChannels(std::vector<MacroRouteObstructions>& macros, bool ver
   }
 }
 
+auto appendSaturatedSlits(std::span<const MacroRouteObstructions> macros, bool vertical, const ClockWireTechnology& technology, const std::vector<int32_t>& ids,
+                          std::vector<ClockWireRect>& blocked) -> void
+{
+  std::vector<const ClockWireLayer*> layers;
+  int64_t pitch = std::numeric_limits<int64_t>::max();
+  for (const auto& layer : technology.layers) {
+    if (layer.preferred_pitch_dbu > 0 && std::ranges::find(ids, layer.id) != ids.end()) {
+      pitch = std::min<int64_t>(pitch, layer.preferred_pitch_dbu);
+      layers.push_back(&layer);
+    }
+  }
+  if (layers.empty()) {
+    return;
+  }
+  const auto across = [vertical](const ClockWireRect& box) { return vertical ? box : ClockWireRect{box.ymin, box.xmin, box.ymax, box.xmax}; };
+  using Face = std::pair<IndexBox, std::size_t>;
+  std::vector<Face> faces;
+  for (std::size_t macro = 0; macro < macros.size(); ++macro) {
+    for (const auto& face : macros[macro].saturated_faces) {
+      faces.emplace_back(indexBox(across(face)), macro);
+    }
+  }
+  // Index the facing edges so only nearby, overlapping faces compete for a track.
+  const auto near_edge = [](const Face& face) {
+    auto edge = face.first;
+    edge.max_corner().set<0>(edge.min_corner().get<0>());
+    return edge;
+  };
+  std::vector<Face> edges;
+  edges.reserve(faces.size());
+  for (const auto& face : faces) {
+    edges.emplace_back(near_edge(face), face.second);
+  }
+  const bgi::rtree<Face, bgi::quadratic<16>> index(edges.begin(), edges.end());
+  for (const auto& [face, owner] : faces) {
+    const auto low = face.max_corner().get<0>();
+    const auto ymin = face.min_corner().get<1>();
+    const auto ymax = face.max_corner().get<1>();
+    const auto window = indexBox({low + 1, ymin, low + pitch, ymax});
+    for (auto it = index.qbegin(bgi::intersects(window)); it != index.qend(); ++it) {
+      const auto high = it->first.min_corner().get<0>();
+      const auto bottom = std::max(ymin, it->first.min_corner().get<1>());
+      const auto top = std::min(ymax, it->first.max_corner().get<1>());
+      if (it->second == owner || bottom >= top || high - low >= pitch
+          || std::ranges::any_of(layers, [&](const ClockWireLayer* layer) { return NearestClockTrack(*layer, vertical, low, low, high).has_value(); })) {
+        continue;
+      }
+      // Absorb the shared faces into the open obstruction without widening its span.
+      blocked.push_back(across({low - 1, bottom, high + 1, top}));
+    }
+  }
+}
+
 // ClockRouteObstacles treats its stored bounds as open. At an integer
 // center just outside a closed physical keepout there is one DBU of room.
+auto physicalCenterlineKeepout(const ClockWireRect& metal, const ClockWireRect& footprint) -> ClockWireRect
+{
+  return {metal.xmin - footprint.xmax - 1, metal.ymin - footprint.ymax - 1, metal.xmax - footprint.xmin + 1, metal.ymax - footprint.ymin + 1};
+}
+
 auto centerlineKeepout(const ClockWireRect& metal, const ClockWireRect& footprint, const ClockWireTechnology& technology) -> ClockWireRect
 {
-  ClockWireRect result{metal.xmin - footprint.xmax - 1, metal.ymin - footprint.ymax - 1, metal.xmax - footprint.xmin + 1, metal.ymax - footprint.ymin + 1};
+  const auto result = physicalCenterlineKeepout(metal, footprint);
   const auto snap_outward = [&](int64_t coordinate, bool vertical, bool below) -> int64_t {
     const auto& layer = technology.layers[vertical ? technology.vertical_layer : technology.horizontal_layer];
     const auto low = below ? std::numeric_limits<int>::min() : coordinate;
@@ -641,7 +700,7 @@ auto Wrapper::collectSpecialNetRoutingMetal() const -> const std::vector<ClockWi
     if (net == nullptr || net->get_wire_list() == nullptr) {
       continue;
     }
-    appendFixedMetal(*net->get_wire_list(), append);
+    appendFixedMetal(net->get_wire_list()->get_wire_list(), append);
   }
   return result;
 }
@@ -754,8 +813,7 @@ auto Wrapper::queryClockBypassFixedMetal(const ClockWireTechnology& technology, 
 }
 
 auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances,
-                                         const std::unordered_set<std::string_view>* relevant_instances,
-                                         const ClockWireTechnology* technology) const
+                                         const std::unordered_set<std::string_view>* relevant_instances, const ClockWireTechnology* technology) const
     -> std::optional<std::vector<ClockWireFixedMetal>>
 {
   if (_idb_design == nullptr || _idb_design->get_instance_list() == nullptr || _idb_design->get_io_pin_list() == nullptr)
@@ -811,7 +869,7 @@ auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movabl
   // index can exempt a clock from its own fixed trunk on every routing layer.
   if (auto* nets = _idb_design->get_net_list()) {
     for (auto* net : nets->get_net_list()) {
-      if (net && (net->has_special_wires() || net->get_wire_list()->get_num())) {
+      if (net && (net->has_special_wires() || !net->wires().empty())) {
         const auto add_metal = [&](ClockWirePinMetal metal) {
           // Base-layer detours test the actual wire footprint. Upper bypasses
           // already include spacing in their search envelope. The index uses
@@ -830,10 +888,10 @@ auto Wrapper::queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movabl
           }
           result.push_back({{}, net->get_net_name(), metal, {}, true});
         };
-        appendFixedMetal(*net->get_special_wire_list(), add_metal);
+        appendFixedMetal(net->special_wires(), add_metal);
         // Existing foreign routed nets block a candidate; the index exempts
         // the owner when its own ordinary routing is replaced.
-        appendFixedMetal(*net->get_wire_list(), add_metal);
+        appendFixedMetal(net->wires(), add_metal);
       }
     }
   }
@@ -1075,12 +1133,35 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
       }
       blocked.insert(blocked.end(), common.begin(), common.end());
       const auto bounds = obstructionBounds(common);
+      std::vector<ClockWireRect> saturated_faces;
+      if (added_metal != nullptr) {
+        const auto first
+            = std::ranges::find_if(*added_metal, [&](const ClockWirePinMetal& metal) { return std::ranges::find(ids, metal.layer_id) != ids.end(); });
+        if (first != added_metal->end()) {
+          // All saturated upper layers of this direction carry copies of the
+          // same footprint. Use the smallest eligible clearance to test the
+          // physical slit before rounding the obstruction to the base grid.
+          const auto radius = [&] {
+            int64_t minimum = std::numeric_limits<int64_t>::max();
+            for (const auto id : ids) {
+              const auto margin = margins.find(id);
+              minimum = std::min(minimum, margin == margins.end() ? 0 : margin->second);
+            }
+            return minimum;
+          }();
+          for (const auto& metal : *added_metal) {
+            if (metal.layer_id == first->layer_id) {
+              saturated_faces.push_back(physicalCenterlineKeepout(metal.rect, {-radius, -radius, radius, radius}));
+            }
+          }
+        }
+      }
       if (layer_boxes.size() == 1 || !technology) {
         layer_boxes.clear();
         layer_boxes.push_back(std::move(common));
       }
       const auto route_halo = routeHaloDistance(inst->get_route_halo(), ids, layers);
-      macros.push_back({bounds, std::move(layer_boxes), lower_halo, upper_halo, route_halo});
+      macros.push_back({bounds, std::move(layer_boxes), lower_halo, upper_halo, route_halo, std::move(saturated_faces)});
     };
     append_blocked(vertical_ids, output.obstructions.vertical_blocked, output.vertical, hard_halo ? halo->get_extend_lef() : 0,
                    hard_halo ? halo->get_extend_right() : 0, false);
@@ -1112,6 +1193,10 @@ auto Wrapper::queryClockRouteObstructions(const std::vector<unsigned>& clock_lay
   }
   appendPinchedChannels(vertical_macros, true, result.vertical_blocked, false);
   appendPinchedChannels(horizontal_macros, false, result.horizontal_blocked, false);
+  if (capacity_aware && technology) {
+    appendSaturatedSlits(vertical_macros, true, *technology, vertical_ids, result.vertical_blocked);
+    appendSaturatedSlits(horizontal_macros, false, *technology, horizontal_ids, result.horizontal_blocked);
+  }
   const auto physical_vertical_count = result.vertical_blocked.size();
   const auto physical_horizontal_count = result.horizontal_blocked.size();
   appendPinchedChannels(vertical_macros, true, result.vertical_blocked, true);

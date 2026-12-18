@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -224,6 +225,25 @@ auto IntersectXIntervals(const std::vector<std::pair<Coord, Coord>>& lhs, const 
   return result;
 }
 
+// Both footprints are half-open. For a block [left,right), the last
+// permissible origin on its left is left-width, and the first on its right
+// is right. Work in wide coordinates before projecting onto the site grid.
+auto UnreservedOrigins(Coord lo, Coord hi, Coord width, const OriginSpans& blocks) -> OriginSpans
+{
+  OriginSpans result;
+  for (const auto& [left, right] : blocks) {
+    if (left >= hi + width)
+      break;
+    if (lo <= left - width)
+      result.emplace_back(lo, left - width);
+    lo = std::max(lo, right);
+    if (lo > hi)
+      return result;
+  }
+  result.emplace_back(lo, hi);
+  return result;
+}
+
 auto AllowedRegionOriginSpans(Coord lo, Coord hi, const ClockCellGeometry& geometry, int y, const std::vector<Rect<int>>& allowed_region_rects) -> OriginSpans
 {
   if (allowed_region_rects.empty()) {
@@ -302,8 +322,90 @@ struct LocalLegalization::PreparedCellEnvironment
   std::vector<WhitespaceIndex> whitespace;
   std::vector<int> prefix_max_y;
   std::vector<DensityLimit> densities;
+  // The row pointers in bands refer to the owning preparation. Keep that
+  // object alive and index only new obstacles in a derived preparation.
+  std::shared_ptr<const PreparedCellEnvironment> base;
+  std::unordered_map<std::size_t, OriginSpans> reserved;
   std::string failure_reason;
 };
+
+void LocalLegalization::OccupiedRows::insert(std::size_t id, const CellPlacement& pose)
+{
+  const auto& body = pose.geometry;
+  _width = std::max(_width, body.width_dbu);
+  _height = std::max(_height, body.height_dbu);
+  _sites[pose.origin.get_y()].insert_or_assign(Key{pose.origin.get_x(), id}, RectType{pose.origin, pose.origin + PointType{body.width_dbu, body.height_dbu}});
+}
+
+void LocalLegalization::OccupiedRows::erase(std::size_t id, const CellPlacement& pose)
+{
+  const auto row = _sites.find(pose.origin.get_y());
+  if (row != _sites.end()) {
+    row->second.erase({pose.origin.get_x(), id});
+    if (row->second.empty()) {
+      _sites.erase(row);
+    }
+  }
+}
+
+template <class Visitor>
+void LocalLegalization::OccupiedRows::visit(const CellPlacement& pose, std::int64_t halo, std::span<const std::size_t> moving, const Visitor& visitor) const
+{
+  const auto lower
+      = [halo](int origin, int span) { return static_cast<int>(std::max<Coord>(std::numeric_limits<int>::min(), Coord{origin} - span - halo + 1)); };
+  const Coord x = pose.origin.get_x();
+  const Coord y = pose.origin.get_y();
+  for (auto row = _sites.lower_bound(lower(pose.origin.get_y(), _height)); row != _sites.end() && row->first < y + pose.geometry.height_dbu + halo; ++row) {
+    const auto& sites = row->second;
+    for (auto it = sites.lower_bound({lower(pose.origin.get_x(), _width), 0U}); it != sites.end() && it->first.first < x + pose.geometry.width_dbu + halo;
+         ++it) {
+      const auto& [key, rect] = *it;
+      if (rect.get_max_x() > x - halo && rect.get_max_y() > y - halo && std::ranges::find(moving, key.second) == moving.end()) {
+        visitor(key.second, rect);
+      }
+    }
+  }
+}
+
+auto LocalLegalization::OccupiedRows::overlaps(const CellPlacement& pose, std::span<const std::size_t> moving) const -> std::size_t
+{
+  std::size_t hits = 0;
+  visit(pose, 0, moving, [&](auto, const auto&) { ++hits; });
+  return hits;
+}
+
+auto LocalLegalization::OccupiedRows::plan(CellProblem problem, std::span<const std::size_t> moving) const -> CellOutput
+{
+  // Each unsuccessful iteration adds at least one previously unseen obstacle.
+  // Nearby cells are batched to avoid walking a packed row site by site.
+  std::unordered_set<std::size_t> excluded;
+  for (;;) {
+    auto placed = planCellAnchors(problem);
+    if (!placed.success) {
+      return placed;
+    }
+    const auto previous = excluded.size();
+    const auto block = [&](std::size_t id, const RectType& rect) {
+      if (excluded.insert(id).second) {
+        problem.additional_reserved_rects.push_back(rect);
+      }
+    };
+    for (std::size_t i = 0; i < placed.placements.size(); ++i) {
+      const auto& cell = placed.placements[i];
+      const auto count = excluded.size();
+      visit(cell, 0, moving, block);
+      if (excluded.size() != count) {
+        const auto pin = cell.origin + cell.geometry.output_offset_dbu;
+        const auto& target = problem.cells[i].desired_output;
+        const Coord distance = std::abs(Coord{target.get_x()} - pin.get_x()) + std::abs(Coord{target.get_y()} - pin.get_y());
+        visit(cell, distance + cell.geometry.width_dbu + cell.geometry.height_dbu, moving, block);
+      }
+    }
+    if (excluded.size() == previous) {
+      return placed;
+    }
+  }
+}
 
 auto LocalLegalization::planCellAnchors(const CellProblem& problem) -> CellOutput
 {
@@ -419,6 +521,31 @@ auto LocalLegalization::prepareCellEnvironment(const CellPlacementEnvironment& e
   return prepared;
 }
 
+auto LocalLegalization::reserveCellPlacements(std::shared_ptr<const PreparedCellEnvironment> prepared, std::span<const CellPlacement> cells)
+    -> std::shared_ptr<const PreparedCellEnvironment>
+{
+  if (!prepared || !prepared->failure_reason.empty() || cells.empty()) {
+    return prepared;
+  }
+  auto overlay = std::make_shared<PreparedCellEnvironment>();
+  overlay->base = prepared->base ? prepared->base : prepared;
+  overlay->densities = prepared->densities;
+  overlay->reserved = prepared->reserved;
+  for (const auto& cell : cells) {
+    const auto& shape = cell.geometry;
+    const Rect<int> rect(cell.origin, cell.origin + Point<int>{shape.width_dbu, shape.height_dbu});
+    VisitIntersectingRows(overlay->base->bands, overlay->base->prefix_max_y, rect,
+                          [&](auto index) { overlay->reserved[index].emplace_back(rect.get_min_x(), rect.get_max_x()); });
+    for (auto& density : overlay->densities) {
+      density.used_area += AreaOverlap(rect, density.bounds);
+    }
+  }
+  for (auto& [index, spans] : overlay->reserved) {
+    std::ranges::sort(spans);
+  }
+  return overlay;
+}
+
 auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool reserve_cells) -> CellOutput
 {
   if (problem.cells.empty()) {
@@ -427,16 +554,34 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
   const auto prepared = problem.prepared_environment ? problem.prepared_environment : prepareCellEnvironment(problem.environment);
   if (!prepared || !prepared->failure_reason.empty())
     return {.failure_reason = prepared ? prepared->failure_reason : "cell_placement_environment_unavailable", .placements = {}};
-  const auto& core = prepared->core;
+  const auto& row_index = prepared->base ? *prepared->base : *prepared;
+  const auto& core = row_index.core;
   const bool reserve_between_cells = reserve_cells && problem.cells.size() > 1U;
-  const auto& bands = prepared->bands;
-  const auto& prefix_max_y = prepared->prefix_max_y;
-  // Each trial owns only the row intervals modified by its reservations.
+  const auto& bands = row_index.bands;
+  const auto& prefix_max_y = row_index.prefix_max_y;
+  // Keep trial cuts on fragmented rows instead of cloning an entire
+  // interval tree to reserve a small chain. For dense batches use the
+  // free list, so that the search does not scan every preceding cell.
+  const auto max_cuts = problem.additional_reserved_rects.size() + (reserve_between_cells ? problem.cells.size() : 0U);
+  std::unordered_map<std::size_t, OriginSpans> cuts;
   std::unordered_map<std::size_t, std::map<int, int>> reserved_rows;
   const auto reserve = [&](const Rect<int>& rect) {
     VisitIntersectingRows(bands, prefix_max_y, rect, [&](auto index) {
-      const auto row = reserved_rows.try_emplace(index, bands[index].free_intervals).first;
-      RemoveInterval(row->second, rect.get_min_x(), rect.get_max_x());
+      const auto& intervals = bands[index].free_intervals;
+      if (reserve_between_cells && intervals.size() <= max_cuts) {
+        const auto row = reserved_rows.try_emplace(index, intervals).first;
+        RemoveInterval(row->second, rect.get_min_x(), rect.get_max_x());
+        return;
+      }
+      auto [row, inserted] = cuts.try_emplace(index);
+      auto& blocks = row->second;
+      if (inserted) {
+        if (const auto prior = prepared->reserved.find(index); prior != prepared->reserved.end()) {
+          blocks = prior->second;
+        }
+      }
+      const OriginSpans::value_type cut{rect.get_min_x(), rect.get_max_x()};
+      blocks.insert(std::upper_bound(blocks.begin(), blocks.end(), cut), cut);
     });
   };
   auto local_densities = reserve_between_cells ? prepared->densities : std::vector<DensityLimit>{};
@@ -446,6 +591,7 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
       return {.failure_reason = "cell_placement_obstacle_invalid", .placements = {}};
     reserve(rect);
   }
+  const OriginSpans empty;
   std::set<std::string> identities;
   for (const auto& cell : problem.cells) {
     if (cell.name.empty() || (problem.cells.size() > 1U && !identities.insert(cell.name).second) || cell.geometry.site_name.empty()) {
@@ -566,8 +712,8 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
           || (cell.required_pose && facing != static_cast<std::size_t>(*cell.required_pose->orientation))) {
         continue;
       }
-      const auto site = prepared->bands_by_site.find(geometry[facing]->site_name);
-      if (site == prepared->bands_by_site.end()) {
+      const auto site = row_index.bands_by_site.find(geometry[facing]->site_name);
+      if (site == row_index.bands_by_site.end()) {
         continue;
       }
       const std::span<const std::size_t> rows = site->second[facing];
@@ -629,6 +775,9 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
                                     static_cast<Coord>(core.get_max_x()) - shape.output_offset_dbu.get_x());
       const auto reserved = reserved_rows.find(candidate.band);
       const auto& free = reserved == reserved_rows.end() ? band.free_intervals : reserved->second;
+      const auto& exclusions = cuts.contains(candidate.band) ? cuts : prepared->reserved;
+      const auto cut = exclusions.find(candidate.band);
+      const auto& blocks = cut == exclusions.end() ? empty : cut->second;
       const auto interval_at = [&](Coord x) {
         auto interval = free.upper_bound(static_cast<int>(std::clamp<Coord>(x, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())));
         return interval == free.begin() ? interval : std::prev(interval);
@@ -636,152 +785,164 @@ auto LocalLegalization::planCellAnchorsImpl(const CellProblem& problem, bool res
       const auto origin_span = [&](const auto& interval) {
         return std::pair{std::max<Coord>(interval.first, pin_lo), std::min<Coord>(static_cast<Coord>(interval.second) - shape.width_dbu, pin_hi)};
       };
+      // One shifted pin interval gives a lower bound on the sum of all
+      // horizontal net distances. For displacement alone it is a point.
+      // Keep ties so the existing overlap and displacement ordering applies.
+      const auto& box = cell.output_net_bounds ? cell.output_net_bounds : cell.input_net_bounds;
+      const Coord offset = cell.output_net_bounds ? shape.output_offset_dbu.get_x() : shape.input_offset_dbu.get_x();
+      const Coord left = box ? box->get_min_x() - offset : desired_x;
+      const Coord right = box ? box->get_max_x() - offset : desired_x;
+      const auto horizontal_cost = [&](Coord x) { return net_objective ? net_distance(shape, x, true) : std::abs(x - desired_x); };
       auto score_bound = best_distance;
       // A feasible grid seed gives a cost upper bound even before the
       // original ordered interval scan has selected its first placement.
-      if (!net_objective && !cell.required_pose && cell.allowed_region_rects.empty() && densities.empty() && !free.empty()) {
+      if (!cell.required_pose && cell.allowed_region_rects.empty() && densities.empty() && !free.empty()) {
         auto interval = interval_at(desired_x);
         for (std::size_t side = 0; interval != free.end() && side < 2U; ++side, ++interval) {
           const auto [lo, hi] = origin_span(*interval);
           if (lo > hi) {
             continue;
           }
-          const Coord pitch = band.row->count_x > 1 ? band.row->pitch_x_dbu : 1;
-          const Coord base = band.row->origin.get_x();
-          const Coord first = std::max<Coord>(0, -FloorDiv(base - lo, pitch));
-          const Coord last = std::min<Coord>(band.row->count_x - 1, FloorDiv(hi - base, pitch));
-          if (first <= last) {
-            const Coord near = FloorDiv(desired_x - base, pitch);
-            const Coord a = base + std::clamp(near, first, last) * pitch;
-            const Coord b = base + std::clamp(near + 1, first, last) * pitch;
-            score_bound = std::min(score_bound, candidate.distance_y + std::min(std::abs(desired_x - a), std::abs(desired_x - b)) + shape.width_dbu);
+          for (const auto& [start, end] : UnreservedOrigins(lo, hi, shape.width_dbu, blocks)) {
+            const Coord pitch = band.row->count_x > 1 ? band.row->pitch_x_dbu : 1;
+            const Coord base = band.row->origin.get_x();
+            const Coord first = std::max<Coord>(0, -FloorDiv(base - start, pitch));
+            const Coord last = std::min<Coord>(band.row->count_x - 1, FloorDiv(end - base, pitch));
+            if (first <= last) {
+              const Coord near = FloorDiv(desired_x - base, pitch);
+              const Coord a = base + std::clamp(near, first, last) * pitch;
+              const Coord b = base + std::clamp(near + 1, first, last) * pitch;
+              score_bound = std::min(score_bound, candidate.distance_y + std::min(horizontal_cost(a), horizontal_cost(b)) + shape.width_dbu);
+            }
           }
         }
       }
       auto interval = free.begin();
       if (cell.required_pose) {
         interval = interval_at(search_x);
-      } else if (!net_objective && score_bound != std::numeric_limits<Coord>::max()) {
-        interval = interval_at(desired_x - (score_bound - candidate.distance_y));
+      } else if (score_bound != std::numeric_limits<Coord>::max()) {
+        interval = interval_at(left - (score_bound - candidate.distance_y));
       }
       for (; interval != free.end(); ++interval) {
         score_bound = std::min(score_bound, best_distance);
-        if ((cell.required_pose && interval->first > search_x) || (!net_objective && interval->first - desired_x > score_bound - candidate.distance_y)) {
+        if ((cell.required_pose && interval->first > search_x) || interval->first - right > score_bound - candidate.distance_y) {
           break;
         }
         const auto [lo, hi] = origin_span(*interval);
-        if (lo > hi || (!net_objective && candidate.distance_y + std::abs(std::clamp(desired_x, lo, hi) - desired_x) > score_bound)) {
+        if (lo > hi || candidate.distance_y + std::max<Coord>({0, left - hi, lo - right}) > score_bound) {
           continue;
         }
-        for (const auto& [reg_lo, reg_hi] : AllowedRegionOriginSpans(lo, hi, shape, band.y, cell.allowed_region_rects)) {
-          for (const auto& [span_lo, span_hi] : AllowedOrigins(reg_lo, reg_hi, shape, band.y, densities)) {
-            const Coord pitch = band.row->count_x > 1 ? band.row->pitch_x_dbu : 1;
-            const Coord base = band.row->origin.get_x();
-            const Coord first = std::max<Coord>(0, -FloorDiv(base - span_lo, pitch));
-            const Coord last = std::min<Coord>(band.row->count_x - 1, FloorDiv(span_hi - base, pitch));
-            if (first > last) {
-              continue;
-            }
-            const auto consider_event = [&](const Coord event) {
-              const Coord nearest = FloorDiv(event - base, pitch);
-              Coord previous_slot = std::numeric_limits<Coord>::min();
-              for (const auto slot : {std::clamp(nearest, first, last), std::clamp(nearest + 1, first, last)}) {
-                if (slot == previous_slot)
-                  continue;
-                previous_slot = slot;
-                const Coord x = base + slot * pitch;
-                if (cell.required_pose.has_value() && x != cell.required_pose->origin.get_x()) {
-                  continue;
-                }
-                const Coord displacement
-                    = std::abs(static_cast<Coord>(band.y) + shape.output_offset_dbu.get_y() - cell.desired_output.get_y()) + std::abs(x - desired_x);
-                Coord overlap = shape.width_dbu;
-                const auto& whites = band.whitespace->intervals;
-                auto white = std::ranges::upper_bound(whites, x, {}, &WhitespaceIndex::Interval::second);
-                for (; white != whites.end() && white->first < x + shape.width_dbu; ++white)
-                  overlap -= std::max<Coord>(0, std::min<Coord>(x + shape.width_dbu, white->second) - std::max<Coord>(x, white->first));
-                // Projected occupied length is a geometry-derived movement-risk
-                // proxy in the same DBU units as wire/displacement cost. It cannot
-                // certify external legalization; that stage remains authoritative.
-                const Coord distance = candidate.distance_y + (net_objective ? net_distance(shape, x, true) : std::abs(x - desired_x)) + overlap;
-                if (distance < best_distance
-                    || (distance == best_distance && (overlap < best_overlap || (overlap == best_overlap && displacement < best_displacement)))) {
-                  best_distance = distance;
-                  best_overlap = overlap;
-                  best_displacement = displacement;
-                  best = CellPlacement{.origin = PointType(static_cast<int>(x), band.y), .orientation = band.row->orientation, .geometry = shape};
-                }
+        for (const auto& [start, end] : UnreservedOrigins(lo, hi, shape.width_dbu, blocks)) {
+          for (const auto& [reg_lo, reg_hi] : AllowedRegionOriginSpans(start, end, shape, band.y, cell.allowed_region_rects)) {
+            for (const auto& [span_lo, span_hi] : AllowedOrigins(reg_lo, reg_hi, shape, band.y, densities)) {
+              const Coord pitch = band.row->count_x > 1 ? band.row->pitch_x_dbu : 1;
+              const Coord base = band.row->origin.get_x();
+              const Coord first = std::max<Coord>(0, -FloorDiv(base - span_lo, pitch));
+              const Coord last = std::min<Coord>(band.row->count_x - 1, FloorDiv(span_hi - base, pitch));
+              if (first > last) {
+                continue;
               }
-            };
-            // The desired origin is the first event in the exhaustive
-            // ordering. Its actual overlap gives a bound before searching
-            // for whitespace. No later event can win when the nearest
-            // grid point attains the geometric lower bound at zero overlap.
-            consider_event(search_x);
-            const Coord nearest = FloorDiv(desired_x - base, pitch);
-            const Coord first_x = base + std::clamp(nearest, first, last) * pitch;
-            const Coord second_x = base + std::clamp(nearest + 1, first, last) * pitch;
-            const Coord lower_bound = candidate.distance_y + std::min(std::abs(first_x - desired_x), std::abs(second_x - desired_x));
-            if (!net_objective && (best_distance < lower_bound || (best_distance == lower_bound && best_overlap == 0))) {
-              continue;
-            }
-            constexpr std::size_t endpoints_per_net = 2U;
-            constexpr std::size_t geometric_events = 1U + endpoints_per_net * 2U;
-            constexpr std::size_t whitespace_events_per_seed = 2U;
-            boost::container::small_vector<Coord, geometric_events * (1U + whitespace_events_per_seed)> events{search_x};
-            const auto add_event = [&](Coord value) -> void {
-              if (std::ranges::find(events, value) == events.end())
-                events.push_back(value);
-            };
-            if (net_objective && !cell.required_pose.has_value()) {
-              for (const auto& [bounds, offset] :
-                   {std::pair{cell.output_net_bounds, shape.output_offset_dbu.get_x()}, std::pair{cell.input_net_bounds, shape.input_offset_dbu.get_x()}}) {
-                if (bounds.has_value()) {
-                  add_event(static_cast<Coord>(bounds->get_min_x()) - offset);
-                  add_event(static_cast<Coord>(bounds->get_max_x()) - offset);
+              const auto consider_event = [&](const Coord event) {
+                const Coord nearest = FloorDiv(event - base, pitch);
+                Coord previous_slot = std::numeric_limits<Coord>::min();
+                for (const auto slot : {std::clamp(nearest, first, last), std::clamp(nearest + 1, first, last)}) {
+                  if (slot == previous_slot)
+                    continue;
+                  previous_slot = slot;
+                  const Coord x = base + slot * pitch;
+                  if (cell.required_pose.has_value() && x != cell.required_pose->origin.get_x()) {
+                    continue;
+                  }
+                  const Coord displacement
+                      = std::abs(static_cast<Coord>(band.y) + shape.output_offset_dbu.get_y() - cell.desired_output.get_y()) + std::abs(x - desired_x);
+                  Coord overlap = shape.width_dbu;
+                  const auto& whites = band.whitespace->intervals;
+                  auto white = std::ranges::upper_bound(whites, x, {}, &WhitespaceIndex::Interval::second);
+                  for (; white != whites.end() && white->first < x + shape.width_dbu; ++white)
+                    overlap -= std::max<Coord>(0, std::min<Coord>(x + shape.width_dbu, white->second) - std::max<Coord>(x, white->first));
+                  // Projected occupied length is a geometry-derived movement-risk
+                  // proxy in the same DBU units as wire/displacement cost. It cannot
+                  // certify external legalization; that stage remains authoritative.
+                  const Coord distance = candidate.distance_y + horizontal_cost(x) + overlap;
+                  if (distance < best_distance
+                      || (distance == best_distance && (overlap < best_overlap || (overlap == best_overlap && displacement < best_displacement)))) {
+                    best_distance = distance;
+                    best_overlap = overlap;
+                    best_displacement = displacement;
+                    best = CellPlacement{.origin = PointType(static_cast<int>(x), band.y), .orientation = band.row->orientation, .geometry = shape};
+                  }
                 }
+              };
+              // The desired origin is the first event in the exhaustive
+              // ordering. Its actual overlap gives a bound before searching
+              // for whitespace. No later event can win when the nearest
+              // grid point attains the geometric lower bound at zero overlap.
+              consider_event(search_x);
+              const Coord nearest = FloorDiv(desired_x - base, pitch);
+              const Coord first_x = base + std::clamp(nearest, first, last) * pitch;
+              const Coord second_x = base + std::clamp(nearest + 1, first, last) * pitch;
+              const Coord lower_bound = candidate.distance_y + std::min(std::abs(first_x - desired_x), std::abs(second_x - desired_x));
+              if (!net_objective && (best_distance < lower_bound || (best_distance == lower_bound && best_overlap == 0))) {
+                continue;
               }
-            }
-            if (!cell.required_pose.has_value()) {
-              // Occupancy is a placement cost, not a hard exclusion. Consider the
-              // nearest fitting whitespace on either side of each geometric event;
-              // no whole-row candidate cloud or empirical distance limit is needed.
-              const auto seed_count = events.size();
-              for (std::size_t seed_index = 0U; seed_index < seed_count; ++seed_index) {
-                const Coord seed = events[seed_index];
-                const auto& index = *band.whitespace;
-                const auto& whites = index.intervals;
-                const auto pivot = static_cast<int>(std::clamp<Coord>(seed, span_lo, span_hi));
-                const auto middle = static_cast<std::size_t>(std::ranges::lower_bound(whites, pivot, {}, &WhitespaceIndex::Interval::first) - whites.begin());
-                auto low_end = span_lo + shape.width_dbu;
-                auto high_begin = span_hi;
-                if (!net_objective) {
-                  // Snapping an event to either neighboring grid slot can
-                  // move it by less than one pitch. Farther whitespace
-                  // cannot improve the current score, even at zero overlap.
-                  const Coord radius = best_distance - candidate.distance_y + pitch;
-                  low_end = std::max(low_end, desired_x - radius + shape.width_dbu);
-                  high_begin = std::min(high_begin, desired_x + radius);
-                }
-                // A gap can fit an origin in the span exactly when it
-                // meets both endpoint constraints and its own width fits.
-                const auto first_gap
-                    = static_cast<std::size_t>(std::ranges::lower_bound(whites, low_end, {}, &WhitespaceIndex::Interval::second) - whites.begin());
-                const auto after_last
-                    = static_cast<std::size_t>(std::ranges::upper_bound(whites, high_begin, {}, &WhitespaceIndex::Interval::first) - whites.begin());
-                const auto right = index.find(std::max(first_gap, middle), after_last, shape.width_dbu, false);
-                const auto left = index.find(first_gap, std::min(middle, after_last), shape.width_dbu, true);
-                for (const auto gap : {right, left}) {
-                  if (gap < whites.size()) {
-                    const Coord begin = std::max<Coord>(whites[gap].first, span_lo);
-                    const Coord end = std::min<Coord>(static_cast<Coord>(whites[gap].second) - shape.width_dbu, span_hi);
-                    add_event(std::clamp(seed, begin, end));
+              constexpr std::size_t endpoints_per_net = 2U;
+              constexpr std::size_t geometric_events = 1U + endpoints_per_net * 2U;
+              constexpr std::size_t whitespace_events_per_seed = 2U;
+              boost::container::small_vector<Coord, geometric_events * (1U + whitespace_events_per_seed)> events{search_x};
+              const auto add_event = [&](Coord value) -> void {
+                if (std::ranges::find(events, value) == events.end())
+                  events.push_back(value);
+              };
+              if (net_objective && !cell.required_pose.has_value()) {
+                for (const auto& [bounds, offset] :
+                     {std::pair{cell.output_net_bounds, shape.output_offset_dbu.get_x()}, std::pair{cell.input_net_bounds, shape.input_offset_dbu.get_x()}}) {
+                  if (bounds.has_value()) {
+                    add_event(static_cast<Coord>(bounds->get_min_x()) - offset);
+                    add_event(static_cast<Coord>(bounds->get_max_x()) - offset);
                   }
                 }
               }
-            }
-            for (const auto event : std::span<const Coord>(events).subspan(1U)) {
-              consider_event(event);
+              if (!cell.required_pose.has_value()) {
+                // Occupancy is a placement cost, not a hard exclusion. Consider the
+                // nearest fitting whitespace on either side of each geometric event;
+                // no whole-row candidate cloud or empirical distance limit is needed.
+                const auto seed_count = events.size();
+                for (std::size_t seed_index = 0U; seed_index < seed_count; ++seed_index) {
+                  const Coord seed = events[seed_index];
+                  const auto& index = *band.whitespace;
+                  const auto& whites = index.intervals;
+                  const auto pivot = static_cast<int>(std::clamp<Coord>(seed, span_lo, span_hi));
+                  const auto middle = static_cast<std::size_t>(std::ranges::lower_bound(whites, pivot, {}, &WhitespaceIndex::Interval::first) - whites.begin());
+                  auto low_end = span_lo + shape.width_dbu;
+                  auto high_begin = span_hi;
+                  if (!net_objective) {
+                    // Snapping an event to either neighboring grid slot can
+                    // move it by less than one pitch. Farther whitespace
+                    // cannot improve the current score, even at zero overlap.
+                    const Coord radius = best_distance - candidate.distance_y + pitch;
+                    low_end = std::max(low_end, desired_x - radius + shape.width_dbu);
+                    high_begin = std::min(high_begin, desired_x + radius);
+                  }
+                  // A gap can fit an origin in the span exactly when it
+                  // meets both endpoint constraints and its own width fits.
+                  const auto first_gap
+                      = static_cast<std::size_t>(std::ranges::lower_bound(whites, low_end, {}, &WhitespaceIndex::Interval::second) - whites.begin());
+                  const auto after_last
+                      = static_cast<std::size_t>(std::ranges::upper_bound(whites, high_begin, {}, &WhitespaceIndex::Interval::first) - whites.begin());
+                  const auto right = index.find(std::max(first_gap, middle), after_last, shape.width_dbu, false);
+                  const auto left = index.find(first_gap, std::min(middle, after_last), shape.width_dbu, true);
+                  for (const auto gap : {right, left}) {
+                    if (gap < whites.size()) {
+                      const Coord begin = std::max<Coord>(whites[gap].first, span_lo);
+                      const Coord end = std::min<Coord>(static_cast<Coord>(whites[gap].second) - shape.width_dbu, span_hi);
+                      add_event(std::clamp(seed, begin, end));
+                    }
+                  }
+                }
+              }
+              for (const auto event : std::span<const Coord>(events).subspan(1U)) {
+                consider_event(event);
+              }
             }
           }
         }

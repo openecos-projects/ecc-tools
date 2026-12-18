@@ -457,8 +457,7 @@ class Wrapper
   auto queryClockBypassFixedMetal(const ClockWireTechnology& technology, std::optional<double> wire_width_um) const -> std::vector<ClockWirePinMetal>;
   auto queryPlacedPinRoutingMetal(std::unordered_set<std::string>* movable_core_instances = nullptr,
                                   const std::unordered_set<std::string_view>* relevant_instances = nullptr,
-                                  const ClockWireTechnology* technology = nullptr) const
-      -> std::optional<std::vector<ClockWireFixedMetal>>;
+                                  const ClockWireTechnology* technology = nullptr) const -> std::optional<std::vector<ClockWireFixedMetal>>;
   auto queryClockPinAccessObstructions(const ClockWireTechnology& technology, std::optional<double> width_um) const -> ClockRouteObstructions;
   auto queryClockPinLayers(const Pin& pin) const -> std::vector<int32_t>;
   auto queryClockPinAccess(const std::string& inst_name, const std::string& master, const std::string& pin_name, const Point<int>& canonical_location,
@@ -491,6 +490,7 @@ class Wrapper
   auto queryCombinationalClockGate(const std::string& master, const std::string& clock_port, const std::string& output_port) const
       -> std::optional<WrapperCombinationalClockGate>;
   auto queryClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const -> std::vector<std::string>;
+  void preloadClockResizeMasters(std::span<const PreexistingInstEdit> edits) const;
   auto queryIntegratedClockGateControls(const std::string& master, const std::string& clock_port, const std::string& output_port) const
       -> std::optional<std::vector<std::string>>;
   auto queryClockResizePulseMargin(const std::string& master, const std::string& port, bool high, double slew_ns, double other_slew_ns, double width_ns,
@@ -618,6 +618,8 @@ class Wrapper
   mutable std::unordered_map<std::string, idb::LibCell*> _lib_cell_by_master;
   mutable std::vector<std::shared_ptr<const idm::RawLibertyGeneration>> _clock_replacement_liberty;
   void loadClockReplacementMasters(const std::set<std::string>& reference_masters) const;
+  auto resolveClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output,
+                                 std::set<std::string>* prefetch) const -> std::vector<std::string>;
   void loadMissingClockMasters(const std::set<std::string>& missing) const;
   mutable std::set<std::map<std::string, idb::IdbConnectDirection>> _loaded_replacement_signatures;
   mutable std::set<std::string> _requested_clock_replacement_masters;

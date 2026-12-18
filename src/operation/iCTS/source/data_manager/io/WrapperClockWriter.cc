@@ -62,8 +62,8 @@ namespace {
 
 // FastSTA's layered tree has one rectilinear leg or adjacent-layer via per edge.
 // Stage complete ordinary wires separately so failed edits never own the trunk.
-auto stageClockWire(idb::IdbLayout& layout, const ClockWireTechnology& technology, const FastStaParasiticNetFact& route,
-                    idb::IdbRegularWireList& output) -> bool
+auto stageClockWire(idb::IdbLayout& layout, const ClockWireTechnology& technology, const FastStaParasiticNetFact& route, idb::IdbRegularWireList& output)
+    -> bool
 {
   auto* wire = output.add_wire();
   wire->set_wire_state(idb::IdbWiringStatement::kRouted);
@@ -101,8 +101,8 @@ auto stageClockWire(idb::IdbLayout& layout, const ClockWireTechnology& technolog
 
 // The provisional timing search can omit movable cells and separately routed
 // trees. Check the final pin ownership and all published branches together.
-auto conflictingClockNet(idb::IdbDesign& design, const std::map<idb::IdbNet*, idb::IdbRegularWireList>& replacements,
-                         const ClockWireTechnology& technology) -> idb::IdbNet*
+auto conflictingClockNet(idb::IdbDesign& design, const std::map<idb::IdbNet*, idb::IdbRegularWireList>& replacements, const ClockWireTechnology& technology)
+    -> idb::IdbNet*
 {
   namespace bg = boost::geometry;
   namespace bgi = bg::index;
@@ -346,8 +346,8 @@ class Wrapper::CtsClockIdbWriter
  public:
   CtsClockIdbWriter(Wrapper& wrapper, Design& design) : _wrapper(&wrapper), _design(&design) {}
 
-  auto writeClocksDetailed(const std::vector<Clock*>& clocks, const ClockWireTechnology* technology,
-                           std::span<const FastStaParasiticNetFact> routes) -> WrapperWriteSummary
+  auto writeClocksDetailed(const std::vector<Clock*>& clocks, const ClockWireTechnology* technology, std::span<const FastStaParasiticNetFact> routes)
+      -> WrapperWriteSummary
   {
     WrapperWriteSummary result;
     if (!validateIdbWriteBoundary(result) || !rebuildAndValidateClockDAG(result)) {
@@ -401,6 +401,20 @@ class Wrapper::CtsClockIdbWriter
         CTSLOG.warn(Loc::current(), "CTS iDB clock-tree materialization failed for clock \"", result.failed_clock, "\", net \"", result.failed_net,
                     "\": ", _failure_reason.empty() ? result.reason : _failure_reason,
                     "; prior iDB state restored=", result.idb_clock_tree_restored ? "true" : "false", ".");
+        return result;
+      }
+    }
+
+    for (const auto& [name, edit] : _design->preexisting_clock_edits().inst_edits) {
+      if (!edit.placement_only) {
+        continue;
+      }
+      const auto orientation = edit.new_orientation ? ToIdbClockCellOrientation(*edit.new_orientation) : std::nullopt;
+      if (!orientation
+          || !_wrapper->_idb_design->placeInstance(name, edit.new_location.get_x(), edit.new_location.get_y(), *orientation,
+                                                   idb::IdbPlacementStatus::kPlaced)) {
+        result.reason = "clock_gate_neighbor_placement_failed";
+        result.idb_clock_tree_restored = restorePreexistingClockTreeIdbObjects(scope, restore_data);
         return result;
       }
     }
@@ -765,6 +779,30 @@ class Wrapper::CtsClockIdbWriter
   {
     const auto& edits = _design->preexisting_clock_edits();
     std::set<std::string> certified;
+    const auto validate_neighbor = [&](const std::string& name) {
+      const auto found = edits.inst_edits.find(name);
+      auto* original_inst = _wrapper->_idb_design->get_instance_list()->find_instance(name);
+      if (!certified.insert(name).second || found == edits.inst_edits.end() || original_inst == nullptr || original_inst->get_cell_master() == nullptr
+          || !original_inst->get_cell_master()->is_core() || _design->dont_touch_insts().contains(name) || _design->size_only_insts().contains(name)) {
+        return false;
+      }
+      const auto& edit = found->second;
+      auto live = edit;
+      if (!edit.placement_only || edit.original_master != edit.new_master || edit.original_orientation != edit.new_orientation
+          || edit.original_location == edit.new_location || edit.original_location.get_y() != edit.new_location.get_y()
+          || !_wrapper->captureClockResizePinBindings(live) || live.resize_pin_bindings != edit.resize_pin_bindings
+          || std::ranges::any_of(edit.resize_pin_bindings, [&](const auto& pin) { return _design->dont_touch_nets().contains(pin.second.net); })) {
+        return false;
+      }
+      return true;
+    };
+    for (const auto& [name, edit] : edits.inst_edits) {
+      if (edit.slot_width_dbu != 0
+          && (_design->findInst(name) != nullptr || !validate_neighbor(name)
+              || std::abs(static_cast<int64_t>(edit.new_location.get_x()) - edit.original_location.get_x()) > edit.slot_width_dbu)) {
+        return false;
+      }
+    }
     for (const auto& receipt : edits.gate_resizes) {
       if (!validatesGateResizeChain(receipt)) {
         return false;
@@ -790,6 +828,11 @@ class Wrapper::CtsClockIdbWriter
           }
         }
       }
+      for (const auto& name : receipt.moved_neighbors) {
+        if (!validate_neighbor(name)) {
+          return false;
+        }
+      }
       for (const auto& name : receipt.resized_instances) {
         const auto found = edits.inst_edits.find(name);
         const auto* inst = _design->findInst(name);
@@ -799,7 +842,7 @@ class Wrapper::CtsClockIdbWriter
         const auto& edit = found->second;
         const auto action = name == receipt.gate ? InstEditAction::kResizeClockGate : InstEditAction::kResize;
         auto live = edit;
-        if (edit.resize_input.empty() || edit.resize_output.empty() || edit.original_master == edit.new_master || edit.original_location != edit.new_location
+        if (edit.resize_input.empty() || edit.resize_output.empty() || edit.original_master == edit.new_master || inst->is_size_only()
             || edit.original_orientation != edit.new_orientation || (name == receipt.gate && !isProtectedGate(*inst, edit.original_master))
             || !JudgeInstEdit(*inst, action, {.constraints_unresolved = !_design->edit_constraints_resolved()}).allowed
             || !_wrapper->captureClockResizePinBindings(live) || live.resize_pin_bindings != edit.resize_pin_bindings
@@ -814,8 +857,11 @@ class Wrapper::CtsClockIdbWriter
       }
     }
     for (const auto& [name, edit] : edits.inst_edits) {
-      if ((!edit.resize_input.empty() || !edit.resize_pin_bindings.empty()) && !certified.contains(name)) {
+      if ((edit.placement_only || !edit.resize_input.empty() || !edit.resize_pin_bindings.empty()) && !certified.contains(name)) {
         return false;
+      }
+      if (edit.placement_only) {
+        continue;
       }
       const auto state = original.inst_states.find(name);
       const auto* inst = _design->findInst(name);
@@ -941,9 +987,24 @@ class Wrapper::CtsClockIdbWriter
       // Verify the pin lists still match the rollback snapshot after
       // instance writes, which can replace a master's physical pins.
       const auto fully_captured = [&](idb::IdbPins* pins, const std::vector<ClockTreeIdbPinKey>& keys) -> bool {
-        return pins != nullptr && std::ranges::equal(pins->get_pin_list(), keys, [&](idb::IdbPin* pin, const ClockTreeIdbPinKey& key) -> bool {
-                 return pin != nullptr && pin->get_net() == idb_net && ResolveIdbPin(design, key) == pin;
-               });
+        if (pins == nullptr || pins->get_pin_list().size() != keys.size()) {
+          return false;
+        }
+        // Replacing a master can reconnect its pin at the end of the old
+        // net's roster. Check membership independently of that ordering.
+        const auto& members = pins->get_pin_list();
+        if (std::ranges::equal(members, keys, [&](idb::IdbPin* pin, const ClockTreeIdbPinKey& key) {
+              return pin != nullptr && pin->get_net() == idb_net && ResolveIdbPin(design, key) == pin;
+            })) {
+          return true;
+        }
+        std::unordered_set<idb::IdbPin*> unmatched(members.begin(), members.end());
+        return std::ranges::all_of(keys,
+                                   [&](const ClockTreeIdbPinKey& key) {
+                                     auto* pin = ResolveIdbPin(design, key);
+                                     return pin != nullptr && pin->get_net() == idb_net && unmatched.erase(pin) == 1U;
+                                   })
+               && unmatched.empty();
       };
       if (fully_captured(idb_net->get_io_pins(), captured->second.io_pins) && fully_captured(idb_net->get_instance_pin_list(), captured->second.inst_pins)) {
         pending.insert(idb_net);
@@ -1389,6 +1450,10 @@ class Wrapper::CtsClockIdbWriter
     for (const auto& [net, order] : restore_data.special_pins) {
       auto& members = net->get_instance_pin_list()->get_pin_list();
       auto& instances = net->get_instance_list()->get_instance_list();
+      // Imported power nets can have unindexed reference lists. Build one
+      // membership index per list before restoring its original order.
+      const std::unordered_set<idb::IdbPin*> current_pins(members.begin(), members.end());
+      const std::unordered_set<idb::IdbInstance*> current_instances(instances.begin(), instances.end());
       const auto absorbed = [&](const auto& name) -> bool { return honor_absorption && _design->preexisting_clock_edits().absorbed_insts.contains(name); };
       std::vector<idb::IdbPin*> resolved;
       resolved.reserve(order.pins.size());
@@ -1397,7 +1462,7 @@ class Wrapper::CtsClockIdbWriter
           continue;
         }
         auto* pin = ResolveIdbPin(_wrapper->_idb_design, key);
-        if (pin == nullptr || pin->get_special_net() != net || !net->has_instance_pin(pin)) {
+        if (pin == nullptr || pin->get_special_net() != net || !current_pins.contains(pin)) {
           return false;
         }
         resolved.push_back(pin);
@@ -1409,7 +1474,7 @@ class Wrapper::CtsClockIdbWriter
           continue;
         }
         auto* inst = _wrapper->_idb_design->get_instance_list()->find_instance(name);
-        if (inst == nullptr || !net->has_instance(inst)) {
+        if (inst == nullptr || !current_instances.contains(inst)) {
           return false;
         }
         resolved_instances.push_back(inst);

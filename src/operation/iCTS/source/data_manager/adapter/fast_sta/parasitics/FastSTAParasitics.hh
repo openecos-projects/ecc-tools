@@ -28,12 +28,23 @@
 #include <string>
 #include <vector>
 
+#include "FastSTAClockNetParasitic.hh"
 #include "FastSTATypes.hh"
 
 namespace icts {
 
 struct FastStaContext;
 struct FastStaNet;
+
+struct FastStaRcMoments
+{
+  double y1 = 0.0;
+  double y2 = 0.0;
+  double y3 = 0.0;
+  double downstream_cap = 0.0;
+  auto merge(const FastStaRcMoments& child, double resistance_ohm) -> void;
+  [[nodiscard]] auto driverPi() const -> std::optional<FastStaPiModel>;
+};
 
 struct FastStaNetSegmentJob
 {

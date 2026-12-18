@@ -279,6 +279,7 @@ struct SdcClockData
   std::set<std::string> size_only_insts;
   std::set<std::string> dont_touch_nets;
   std::set<std::string> constrained_nets;
+  std::set<std::string> input_delay_ports;
   std::vector<SdcClockDecl> clocks;
   std::vector<SdcCaseAnalysis> case_analyses;
   std::vector<std::string> diagnostics;

@@ -941,6 +941,20 @@ TEST(RouterClockTreeTest, ConfiguredLayersOnlyClosesAnUnsaturatedMacroBypass)
   EXPECT_TRUE(extraction.direct(Point(150, 50), Point(150, 250)));
   EXPECT_FALSE(synthesis.direct(Point(350, 50), Point(350, 250)));
   EXPECT_FALSE(extraction.direct(Point(350, 50), Point(350, 250)));
+
+  auto* first = design.get_instance_list()->find_instance("block_100");
+  ASSERT_NE(first, nullptr);
+  auto* wide_stripe = design.get_special_net_list()->add_net("supply")->get_wire_list()->add_wire()->add_segment();
+  wide_stripe->set_layer(layers[1]);
+  wide_stripe->set_is_rect(true);
+  wide_stripe->set_delta_rect(100, 50, 400, 250);
+  for (const auto& [location, channel, clear] : {std::tuple{193, 296, false}, std::tuple{170, 280, true}}) {
+    first->set_coodinate(location, 100);
+    wrapper.set_idb_design(&design);
+    const auto keepouts = wrapper.queryClockRouteObstructions({1U}, std::nullopt, Policy::kCapacityAwareUpperBypass);
+    const icts::ClockRouteObstacles route(keepouts.vertical_blocked, {});
+    EXPECT_EQ(route.direct(Point(channel, 50), Point(channel, 250)), clear);
+  }
 }
 
 TEST(RouterClockTreeTest, CachedDetourBelongsToTheInstalledObstructions)

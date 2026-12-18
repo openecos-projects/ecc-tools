@@ -176,6 +176,7 @@ auto Design::clone(ClockGraphClone clock_graph) const -> std::unique_ptr<Design>
     auto* cloned_inst = cloned->makeInst(inst->get_name());
     cloned_inst->set_cell_master(inst->get_cell_master());
     cloned_inst->set_type(inst->get_type());
+    cloned_inst->set_boundary_delay(inst->is_boundary_delay());
     cloned_inst->set_location(inst->get_location());
     // The edit authority reads these three, so a clone that dropped them would report a different
     // answer than the original for the same cell.
@@ -563,8 +564,8 @@ auto Design::stageClockGateResize(const Clock& clock, const PreexistingInstEdit&
       || arc->input_pin == nullptr || arc->output_pin == nullptr || edit.resize_input != arc->input_pin->get_name()
       || edit.resize_output != arc->output_pin->get_name() || edit.resize_pin_bindings.empty() || _preexisting_clock_edits.inst_edits.contains(edit.inst_name)
       || !edit.new_orientation || edit.new_orientation != edit.original_orientation || edit.original_master != inst->get_cell_master()
-      || edit.original_location != inst->get_location() || edit.new_location != edit.original_location
-      || (inst->get_orientation() && inst->get_orientation() != edit.original_orientation) || edit.original_master == edit.new_master
+      || edit.original_location != inst->get_location() || edit.placement_only
+      || (inst->get_orientation() && inst->get_orientation() != edit.original_orientation) || edit.original_master == edit.new_master || inst->is_size_only()
       || !JudgeInstEdit(*inst, action, {.constraints_unresolved = !_edit_constraints_resolved}).allowed) {
     return false;
   }
@@ -574,6 +575,7 @@ auto Design::stageClockGateResize(const Clock& clock, const PreexistingInstEdit&
     }
   }
   inst->set_cell_master(edit.new_master);
+  inst->set_location(edit.new_location);
   inst->set_master_pin_geometry(*edit.new_orientation);
   for (auto* pin : inst->get_pins()) {
     pin->set_location(locations.at(pin->get_name()));

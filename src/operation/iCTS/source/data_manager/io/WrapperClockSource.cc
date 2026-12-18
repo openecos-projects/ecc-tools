@@ -56,9 +56,7 @@ auto signalTerm(idb::IdbTerm* term) -> bool
 
 auto hasRouting(idb::IdbNet* net) -> bool
 {
-  return net != nullptr
-         && (net->has_special_wires() || net->has_unmodeled_def_routing()
-             || (net->get_wire_list() != nullptr && !net->get_wire_list()->get_wire_list().empty()));
+  return net != nullptr && (net->has_special_wires() || net->has_unmodeled_def_routing() || !net->wires().empty());
 }
 
 auto pinName(idb::IdbPin& pin) -> std::string
@@ -220,14 +218,46 @@ auto pinShapes(idb::IdbTerm& term) -> std::optional<std::multiset<PinShape>>
   return shapes.empty() ? std::nullopt : std::optional{std::move(shapes)};
 }
 
-auto railSignature(const std::multiset<PinShape>& shapes, unsigned width) -> std::multiset<PinShape>
+auto boundaryRailSignature(const std::multiset<PinShape>& shapes, int width) -> std::multiset<PinShape>
 {
-  std::multiset<PinShape> result;
+  std::multiset<PinShape> rails;
   for (const auto& [layer, xmin, ymin, xmax, ymax] : shapes) {
-    const bool spans_cell = xmin <= 0 && xmax >= static_cast<int>(width);
-    result.emplace(layer, xmin, ymin, spans_cell ? xmax - static_cast<int>(width) : xmax, ymax);
+    if (xmin <= 0 && xmax >= width) {
+      rails.emplace(layer, xmin, ymin, xmax - width, ymax);
+    }
   }
-  return result;
+  return rails;
+}
+
+auto pgPinCompatible(const std::multiset<PinShape>& original, const std::multiset<PinShape>& replacement, int original_width, int replacement_width, int height)
+    -> bool
+{
+  const auto rails = boundaryRailSignature(original, original_width);
+  if (rails.empty() || rails != boundaryRailSignature(replacement, replacement_width)) {
+    return false;
+  }
+  // Preserve the whole boundary contact on its LEF layer. Interior taps can
+  // differ in size if the portion touching the boundary stays within the rail.
+  const auto covered = [&](const auto& shapes, int width) {
+    return std::ranges::all_of(shapes, [&](const PinShape& shape) {
+      const auto& [layer, xmin, ymin, xmax, ymax] = shape;
+      if (xmin <= 0 && xmax >= width) {
+        return true;
+      }
+      if (xmin <= 0 || xmax >= width) {
+        return false;
+      }
+      if (ymin > 0 && ymax < height) {
+        return true;
+      }
+      return std::ranges::any_of(rails, [&](const PinShape& rail) {
+        const auto& [rail_layer, rail_xmin, rail_ymin, rail_xmax, rail_ymax] = rail;
+        return layer == rail_layer && rail_xmin <= xmin && rail_xmax + width >= xmax && (ymin > 0 || (rail_ymin <= ymin && rail_ymax >= 0))
+               && (ymax < height || (rail_ymin <= height && rail_ymax >= ymax));
+      });
+    });
+  };
+  return covered(original, original_width) && covered(replacement, replacement_width);
 }
 
 auto compatibleLefPins(idb::IdbCellMaster& current, idb::IdbCellMaster& candidate) -> bool
@@ -246,25 +276,22 @@ auto compatibleLefPins(idb::IdbCellMaster& current, idb::IdbCellMaster& candidat
       return false;
     }
     if (!signalTerm(pin)) {
-      if (original != replacement && railSignature(*original, current.get_width()) != railSignature(*replacement, candidate.get_width())) {
+      if (original != replacement
+          && !pgPinCompatible(*original, *replacement, static_cast<int>(current.get_width()), static_cast<int>(candidate.get_width()),
+                              static_cast<int>(current.get_height()))) {
         return false;
       }
       continue;
     }
-    const auto accessible = [](idb::IdbTerm& term, const auto& shapes, idb::IdbCellMaster& master) -> bool {
-      auto point = term.get_average_position();
-      return std::ranges::all_of(shapes,
-                                 [&](const auto& shape) -> bool {
-                                   const auto& [layer, xmin, ymin, xmax, ymax] = shape;
-                                   return xmin >= 0 && ymin >= 0 && xmax <= static_cast<int>(master.get_width())
-                                          && ymax <= static_cast<int>(master.get_height());
-                                 })
-             && std::ranges::any_of(shapes, [&](const auto& shape) -> bool {
-                  const auto& [layer, xmin, ymin, xmax, ymax] = shape;
-                  return xmin <= point.get_x() && point.get_x() <= xmax && ymin <= point.get_y() && point.get_y() <= ymax;
-                });
+    // A LEF pin's arithmetic centroid can fall between valid rectangles.
+    // The physical route is evaluated with the individual pin shapes.
+    const auto inside = [](const auto& shapes, const idb::IdbCellMaster& master) -> bool {
+      return std::ranges::all_of(shapes, [&](const auto& shape) {
+        const auto& [layer, xmin, ymin, xmax, ymax] = shape;
+        return xmin >= 0 && ymin >= 0 && xmax <= static_cast<int>(master.get_width()) && ymax <= static_cast<int>(master.get_height());
+      });
     };
-    if (!accessible(*pin, *original, current) || !accessible(*other, *replacement, candidate)) {
+    if (!inside(*original, current) || !inside(*replacement, candidate)) {
       return false;
     }
   }
@@ -509,6 +536,21 @@ auto Wrapper::queryIntegratedClockGateControls(const std::string& master, const 
 auto Wrapper::queryClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output) const
     -> std::vector<std::string>
 {
+  return resolveClockResizeMasters(master, active_input, active_output, nullptr);
+}
+
+void Wrapper::preloadClockResizeMasters(std::span<const PreexistingInstEdit> edits) const
+{
+  std::set<std::string> missing;
+  for (const auto& edit : edits) {
+    resolveClockResizeMasters(edit.original_master, edit.resize_input, edit.resize_output, &missing);
+  }
+  loadMissingClockMasters(missing);
+}
+
+auto Wrapper::resolveClockResizeMasters(const std::string& master, const std::string& active_input, const std::string& active_output,
+                                        std::set<std::string>* prefetch) const -> std::vector<std::string>
+{
   auto* current = findLibertyCell(master);
   const auto footprint = queryCellMasterGeometry(master);
   if (current == nullptr || !footprint || current->has_unmodeled_resize_semantics() || !current->get_cell_buses().empty()) {
@@ -527,15 +569,26 @@ auto Wrapper::queryClockResizeMasters(const std::string& master, const std::stri
   auto* original_lef = masters->find_cell_master(master);
   const auto directions = lefSignalDirections(*original_lef);
   auto* original_library = current->get_owner_lib();
-  const auto can_load_from_owner = [&](const std::string& name) -> bool {
+  const auto same_library = [&](idb::LibLibrary* library) {
+    return library == original_library
+           || (library != nullptr && original_library != nullptr && std::string_view(library->get_file_name()) == original_library->get_file_name()
+               && std::string_view(library->get_lib_name()) == original_library->get_lib_name());
+  };
+  const auto same_operating_corner = [&](idb::LibLibrary* library) {
+    return same_library(library)
+           || (library != nullptr && original_library != nullptr && original_library->get_nom_process() && original_library->get_nom_temperature()
+               && original_library->get_nom_voltage() > 0.0 && library->get_nom_process() == original_library->get_nom_process()
+               && library->get_nom_temperature() == original_library->get_nom_temperature()
+               && library->get_nom_voltage() == original_library->get_nom_voltage());
+  };
+  const auto can_load = [&](const std::string& name) {
     if (_clock_liberty_generation == nullptr || _clock_liberty_generation != _liberty_generation) {
       return false;
     }
     const auto& libraries = _clock_liberty_generation->get_libraries();
     const auto found
         = std::ranges::find_if(libraries | std::views::reverse, [&](const auto& library) { return library != nullptr && library->declaresCell(name); });
-    if (found == std::ranges::rend(libraries) || original_library == nullptr || std::string_view((*found)->get_file_name()) != original_library->get_file_name()
-        || std::string_view((*found)->get_lib_name()) != original_library->get_lib_name()) {
+    if (found == std::ranges::rend(libraries) || !same_operating_corner(found->get())) {
       return false;
     }
     const auto* header = (*found)->findCellHeader(name);
@@ -545,6 +598,7 @@ auto Wrapper::queryClockResizeMasters(const std::string& master, const std::stri
   };
   std::vector<std::string> physical_candidates;
   std::set<std::string> missing;
+  std::map<std::string, std::size_t> liberty_rejections;
   for (auto* lef : masters->get_cell_master()) {
     if (lef == nullptr || lef == original_lef || lefSignalDirections(*lef) != directions) {
       continue;
@@ -558,24 +612,48 @@ auto Wrapper::queryClockResizeMasters(const std::string& master, const std::stri
       continue;
     }
     physical_candidates.push_back(name);
-    if (!_lib_cell_by_master.contains(name) && !_requested_clock_replacement_masters.contains(name) && can_load_from_owner(name)) {
-      missing.insert(name);
+    if (!_lib_cell_by_master.contains(name) && !_requested_clock_replacement_masters.contains(name)) {
+      if (can_load(name)) {
+        missing.insert(name);
+      } else {
+        ++liberty_rejections["no_compatible_library_header"];
+      }
     }
   }
+  if (prefetch != nullptr) {
+    prefetch->merge(missing);
+    return {};
+  }
   loadMissingClockMasters(missing);
-  const auto same_library = [&](idb::LibLibrary* library) {
-    auto* original = current->get_owner_lib();
-    return library == original
-           || (library != nullptr && original != nullptr && std::string_view(library->get_file_name()) == original->get_file_name()
-               && std::string_view(library->get_lib_name()) == original->get_lib_name());
-  };
   std::vector<std::string> compatible;
   for (const auto& name : physical_candidates) {
     auto* cell = findLibertyCell(name);
-    if (cell == nullptr || cell->isDontUse() || cell->has_unmodeled_resize_semantics() || !cell->get_cell_buses().empty()
-        || !same_library(cell->get_owner_lib()) || cell->get_cell_footprint() != current->get_cell_footprint()
-        || cell->get_threshold_voltage_group() != current->get_threshold_voltage_group() || cell->get_supply_pins() != current->get_supply_pins()
-        || signalPorts(*cell) != ports || portRoles(*cell) != roles || timingSignature(*cell) != signature || cell->isICG() != current->isICG()) {
+    if (cell == nullptr) {
+      ++liberty_rejections["missing_liberty_cell"];
+      continue;
+    }
+    if (cell->isDontUse()) {
+      ++liberty_rejections["dont_use"];
+      continue;
+    }
+    if (cell->has_unmodeled_resize_semantics() || !cell->get_cell_buses().empty()) {
+      ++liberty_rejections["unmodeled_semantics"];
+      continue;
+    }
+    if (!same_operating_corner(cell->get_owner_lib())) {
+      ++liberty_rejections["different_operating_corner"];
+      continue;
+    }
+    if (cell->get_cell_footprint() != current->get_cell_footprint() || cell->get_threshold_voltage_group() != current->get_threshold_voltage_group()) {
+      ++liberty_rejections["liberty_footprint"];
+      continue;
+    }
+    if (cell->get_supply_pins() != current->get_supply_pins()) {
+      ++liberty_rejections["supply_pins"];
+      continue;
+    }
+    if (signalPorts(*cell) != ports || portRoles(*cell) != roles || timingSignature(*cell) != signature || cell->isICG() != current->isICG()) {
+      ++liberty_rejections["pin_roles_or_timing_signature"];
       continue;
     }
     if (current->isICG() ? !sameIntegratedGateBehavior(*current, *cell)
@@ -712,8 +790,7 @@ auto Wrapper::isPreexistingRoutedNet(const std::string& name) const -> bool
   // An immutable trunk may receive new branches. Preserve the existing veto
   // for unmodeled routing, fixed ordinary wires and ordinary-only routed nets.
   if (net && !net->is_pdn() && net->has_special_wires() && !net->has_unmodeled_def_routing()) {
-    return std::ranges::any_of(net->get_wire_list()->get_wire_list(),
-                               [](auto* wire) { return !wire || wire->get_wire_statement() != idb::IdbWiringStatement::kRouted; });
+    return std::ranges::any_of(net->wires(), [](auto* wire) { return !wire || wire->get_wire_statement() != idb::IdbWiringStatement::kRouted; });
   }
   return hasRouting(net);
 }

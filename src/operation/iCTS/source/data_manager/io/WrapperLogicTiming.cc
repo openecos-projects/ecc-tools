@@ -117,13 +117,18 @@ auto canonicalPinName(idb::IdbPin* pin) -> std::string
     return {};
   }
   if (pin->is_io_pin()) {
-    return pin->get_pin_name();
+    return pin->get_pin_name_ref();
   }
   auto* instance = pin->get_instance();
   if (instance == nullptr || instance->get_name().empty() || pin->get_pin_name_ref().empty()) {
     return {};
   }
-  return instance->get_name() + "/" + pin->get_pin_name_ref();
+  std::string name;
+  name.reserve(instance->get_name().size() + 1U + pin->get_pin_name_ref().size());
+  name.append(instance->get_name());
+  name.push_back('/');
+  name.append(pin->get_pin_name_ref());
+  return name;
 }
 
 auto isCombinationalArc(idb::LibArc* arc) -> bool
@@ -560,7 +565,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
       return;
     }
     auto* driver = net->get_driving_pin();
-    const auto driver_name = canonicalPinName(driver);
+    auto driver_name = canonicalPinName(driver);
     if (driver == nullptr || driver_name.empty()) {
       roster.status = WrapperTimingGraphStatus::kConnectivityInvalid;
       roster.diagnostic = "signal net has no canonical driver pin: " + net->get_net_name();
@@ -568,7 +573,6 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     }
     auto& timing_net = roster.net;
     timing_net.net_name = net->get_net_name();
-    timing_net.driver_pin = driver_name;
     timing_net.source_net = consume ? net : nullptr;
     timing_net.source_driver = consume ? driver : nullptr;
     const auto append_location = [&](const std::string& name, idb::IdbPin* pin) -> bool {
@@ -587,6 +591,7 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     if (!append_location(driver_name, driver)) {
       return;
     }
+    timing_net.driver_pin = std::move(driver_name);
     struct OrderedLoad
     {
       std::string name;
@@ -599,8 +604,11 @@ auto Wrapper::collectTimingGraph(const std::function<bool(const WrapperTimingGra
     using Pins = std::span<idb::IdbPin* const>;
     for (const auto pins : {Pins(net->io_pins()), Pins(net->get_instance_pin_list()->get_pin_list())}) {
       for (auto* load : pins) {
+        if (load == driver) {
+          continue;
+        }
         auto load_name = canonicalPinName(load);
-        if (load == nullptr || load_name.empty() || load == driver) {
+        if (load_name.empty()) {
           continue;
         }
         if (!append_location(load_name, load)) {

@@ -257,6 +257,7 @@ TEST_F(NativeStaConstraintsTestInterface, TclControlFlowAndSourcedFilesStayNativ
   EXPECT_DOUBLE_EQ(data.electrical_limits.front().value, 7.0);
   ASSERT_EQ(data.clocks.size(), 1U);
   EXPECT_EQ(data.clocks.front().targets.front().name, "clk");
+  EXPECT_EQ(data.input_delay_ports, (std::set<std::string>{"mode"}));
 }
 
 TEST_F(NativeStaConstraintsTestInterface, ScopedLimitsKeepIdentitySelectorsAndForce)

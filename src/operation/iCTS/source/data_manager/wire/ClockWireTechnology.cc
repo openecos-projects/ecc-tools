@@ -20,10 +20,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <boost/polygon/polygon.hpp>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <span>
 #include <tuple>
@@ -409,33 +411,60 @@ auto ClockWireOccupancyMap::build(const ClockWireRect& die, std::span<const Cloc
     constexpr std::size_t batch_size = 65536U;
     using RowBins = std::array<std::vector<uint32_t>, kLongAxisTiles>;
     std::vector<RowBins> bins(demand_workers);
-#pragma omp parallel num_threads(demand_workers) reduction(|| : has_demand)
+    std::exception_ptr worker_exception;
+    std::atomic<bool> failed{false};
+#pragma omp parallel num_threads(workers) reduction(|| : has_demand)
     {
       for (std::size_t first = 0U; first < signal_bounds.size(); first += batch_size) {
         const auto batch = signal_bounds.subspan(first, std::min(batch_size, signal_bounds.size() - first));
 #pragma omp for schedule(static)
         for (int shard = 0; shard < demand_workers; ++shard) {
-          auto& rows = bins[shard];
-          for (auto& row : rows) {
-            row.clear();
+          if (failed.load(std::memory_order_acquire)) {
+            continue;
           }
-          for (auto index = batch.size() * shard / demand_workers; index < batch.size() * (shard + 1U) / demand_workers; ++index) {
-            const auto& bounds = batch[index];
-            const auto [min_row, max_row] = y_axis.range(bounds.ymin, bounds.ymax);
-            for (int row = min_row; row <= max_row; ++row) {
-              rows[row].push_back(static_cast<uint32_t>(index));
+          try {
+            auto& rows = bins[shard];
+            for (auto& row : rows) {
+              row.clear();
             }
+            for (auto index = batch.size() * shard / demand_workers; index < batch.size() * (shard + 1U) / demand_workers; ++index) {
+              const auto& bounds = batch[index];
+              const auto [min_row, max_row] = y_axis.range(bounds.ymin, bounds.ymax);
+              for (int row = min_row; row <= max_row; ++row) {
+                rows[row].push_back(static_cast<uint32_t>(index));
+              }
+            }
+          } catch (...) {
+#pragma omp critical
+            if (!worker_exception) {
+              worker_exception = std::current_exception();
+            }
+            failed.store(true, std::memory_order_release);
           }
         }
 #pragma omp for schedule(static)
         for (int row = 0; row < y_axis.count; ++row) {
-          for (const auto& shard : bins) {
-            for (const auto index : shard[row]) {
-              has_demand |= add_demand(batch[index], row, row);
+          if (failed.load(std::memory_order_acquire)) {
+            continue;
+          }
+          try {
+            for (const auto& shard : bins) {
+              for (const auto index : shard[row]) {
+                has_demand |= add_demand(batch[index], row, row);
+              }
             }
+          } catch (...) {
+#pragma omp critical
+            if (!worker_exception) {
+              worker_exception = std::current_exception();
+            }
+            failed.store(true, std::memory_order_release);
           }
         }
       }
+    }
+    if (worker_exception) {
+      std::rethrow_exception(worker_exception);
     }
   }
   if (!has_demand) {
@@ -461,10 +490,20 @@ auto ClockWireOccupancyMap::build(const ClockWireRect& die, std::span<const Cloc
     }
   }
   std::vector<std::vector<long double>> blocked(layers.size());
-  const auto layer_workers = std::max(1, std::min(workers, static_cast<int>(layers.size())));
-#pragma omp parallel for schedule(dynamic, 1) num_threads(layer_workers) if (!omp_in_parallel() && layer_workers > 1 && obstructions.size() >= 1024U)
+  std::exception_ptr blocked_exception;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers) if (!omp_in_parallel() && workers > 1 && layers.size() > 1U && obstructions.size() >= 1024U)
   for (std::ptrdiff_t i = 0; i < std::ssize(layers); ++i) {
-    blocked[i] = blockedTileFractions(x_axis, y_axis, boxes[i]);
+    try {
+      blocked[i] = blockedTileFractions(x_axis, y_axis, boxes[i]);
+    } catch (...) {
+#pragma omp critical
+      if (!blocked_exception) {
+        blocked_exception = std::current_exception();
+      }
+    }
+  }
+  if (blocked_exception) {
+    std::rethrow_exception(blocked_exception);
   }
   std::vector<ClockWireOccupancy> capacity(map._tiles.size());
   for (std::size_t layer = 0; layer < layers.size(); ++layer) {

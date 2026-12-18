@@ -423,6 +423,9 @@ auto IstaConstraintReader::snapshot(ista::Database& database) -> SdcClockData
     addPinOrNet(database, SdcObjectKind::kNet, net_name, data.constrained_nets);
   }
   for (const auto& [port_name, port_constraint] : sdc.get_port_constraint_map()) {
+    if (!port_constraint.get_input_delay_list().empty()) {
+      data.input_delay_ports.insert(objectName(database, SdcObjectKind::kPort, port_name));
+    }
     if (port_constraint.get_has_load()) {
       addPinOrNet(database, SdcObjectKind::kPort, port_name, data.constrained_nets);
     }

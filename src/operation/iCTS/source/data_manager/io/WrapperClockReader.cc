@@ -289,20 +289,6 @@ auto outputFunctionUsesInput(idb::LibCell* lib_cell, idb::IdbPin* output_pin, id
   return libertyExpressionUsesPort(output_port->get_func_expr(), termName(input_pin));
 }
 
-auto collectInputPins(idb::IdbInstance* idb_inst) -> std::vector<idb::IdbPin*>
-{
-  std::vector<idb::IdbPin*> input_pins;
-  if (idb_inst == nullptr || idb_inst->get_pin_list() == nullptr) {
-    return input_pins;
-  }
-  for (auto* idb_pin : idb_inst->get_pin_list()->get_pin_list()) {
-    if (isInputLike(idb_pin)) {
-      input_pins.push_back(idb_pin);
-    }
-  }
-  return input_pins;
-}
-
 auto collectOutputPins(idb::IdbInstance* idb_inst) -> std::vector<idb::IdbPin*>
 {
   std::vector<idb::IdbPin*> output_pins;
